@@ -1,0 +1,311 @@
+namespace freemix.studio
+
+priv fn t_prefs_long() -> StudioPreferences {
+    let prefs = studio_default_preferences()
+    prefs.workspace_name = .Some("Main studio wall with a deliberately long workspace name".clone())
+    prefs.last_project_path = .Some("/Users/operator/Shows/long-show-name.freemix".clone())
+    prefs.last_server_url = .Some("tcp://192.168.1.50:4000".clone())
+    prefs.language = .Some(StudioLanguage.Es)
+    prefs.hour_cycle = .Some(StudioHourCycle.H12)
+    prefs.ui_scale_percent = .Some(125)
+    prefs.high_contrast = .Some(true)
+    prefs.timeline_snapping = .Some(false)
+    prefs.default_transition_frames = 30
+    prefs.monitor_volume_percent = 65
+    prefs.program_volume_percent = 95
+    prefs.midi_enabled = true
+    prefs.midi_device = .Some("X-keys Stick".clone())
+    prefs.osc_enabled = true
+    prefs.osc_port = 9_100
+    prefs.osc_listen = .Some("127.0.0.1:9100".clone())
+    prefs.default_title_duration_frames = 300
+    prefs.crawl_speed_permille = 1_250
+    prefs.title_safe_guides = false
+    prefs.shortcut_profile = .Some("Booth".clone())
+    prefs
+}
+
+test "prefs: defaults are valid and bounded" {
+    let prefs = studio_default_preferences()
+    assert prefs.validate().is_valid()
+    assert prefs.schema_version == 1
+    assert prefs.auto_reconnect
+    assert prefs.default_transition_frames == 15
+    assert prefs.monitor_volume_percent == 80
+    assert prefs.program_volume_percent == 100
+    assert prefs.osc_port == 9000
+    assert prefs.default_title_duration_frames == 150
+    assert prefs.crawl_speed_permille == 1000
+    assert prefs.title_safe_guides
+    assert prefs.clamped() == prefs
+}
+
+test "prefs: ui scale clamping and parsing match appearance rules" {
+    assert studio_clamp_ui_scale(40) == 90
+    assert studio_clamp_ui_scale(-5) == 90
+    assert studio_clamp_ui_scale(120) == 120
+    assert studio_clamp_ui_scale(400) == 150
+    assert studio_parse_ui_scale("125") is .Some(125)
+    assert studio_parse_ui_scale(" 110% ") is .Some(110)
+    assert studio_parse_ui_scale("300") is .Some(150)
+    assert studio_parse_ui_scale("10") is .Some(90)
+    assert studio_parse_ui_scale("big") is .None
+    assert studio_parse_ui_scale("1.5") is .None
+    assert studio_parse_high_contrast("on") is .Some(true)
+    assert studio_parse_high_contrast("high") is .Some(true)
+    assert studio_parse_high_contrast("off") is .Some(false)
+    assert studio_parse_high_contrast("standard") is .Some(false)
+    assert studio_parse_high_contrast("maybe") is .None
+}
+
+test "prefs: validation reports out-of-range fields and clamped fixes all" {
+    let prefs = studio_default_preferences()
+    prefs.ui_scale_percent = .Some(10)
+    prefs.monitor_volume_percent = 200
+    prefs.program_volume_percent = 101
+    prefs.default_transition_frames = 0
+    prefs.default_title_duration_frames = 20_000
+    prefs.crawl_speed_permille = 50
+    prefs.osc_port = 0
+    prefs.window_width = 100
+    prefs.window_height = 9_000
+    let report = prefs.validate()
+    assert !report.is_valid()
+    assert report.issues.len() == 9
+    let fixed = prefs.clamped()
+    assert fixed.validate().is_valid()
+    assert fixed.ui_scale_percent is .Some(90)
+    assert fixed.monitor_volume_percent == 100
+    assert fixed.program_volume_percent == 100
+    assert fixed.default_transition_frames == 1
+    assert fixed.default_title_duration_frames == 9_000
+    assert fixed.crawl_speed_permille == 100
+    assert fixed.osc_port == 1
+    assert fixed.window_width == 640
+    assert fixed.window_height == 4_320
+    prefs.ui_scale_percent = .Some(400)
+    prefs.default_transition_frames = 9_999
+    prefs.crawl_speed_permille = 90_000
+    prefs.window_width = 90_000
+    prefs.window_height = 1
+    let high = prefs.clamped()
+    assert high.ui_scale_percent is .Some(150)
+    assert high.default_transition_frames == 600
+    assert high.crawl_speed_permille == 5_000
+    assert high.window_width == 7_680
+    assert high.window_height == 480
+}
+
+test "prefs: JSON roundtrip preserves every field" {
+    let prefs = t_prefs_long()
+    assert prefs.validate().is_valid()
+    let encoded = std.json.encode<StudioPreferences>(prefs.clone())
+    let decoded = std.json.decode<StudioPreferences>(encoded.clone())?
+    assert decoded == prefs
+    assert encoded.contains("\"schema_version\":1")
+    assert encoded.contains("Main studio wall")
+    assert encoded.contains("\"language\":\"Es\"")
+    assert encoded.contains("\"hour_cycle\":\"H12\"")
+    assert encoded.contains("\"default_transition_frames\":30")
+}
+
+test "prefs: missing JSON keys decode to defaults" {
+    let decoded = std.json.decode<StudioPreferences>("{}")?
+    let expected = studio_default_preferences()
+    assert decoded.schema_version == expected.schema_version
+    assert decoded.auto_reconnect == expected.auto_reconnect
+    assert decoded.default_transition_frames == 15
+    assert decoded.osc_port == 9000
+    assert decoded.language is .None
+    assert decoded.clamped() == decoded
+}
+
+test "prefs: MemFs save, load, missing file defaults, and shorter overwrite" {
+    provide { std.sys.MemFs } {
+        let path = "config/studio/studio.conf"
+        let defaults = studio_load_preferences(path)?
+        assert defaults == studio_default_preferences()
+        let long = t_prefs_long()
+        studio_save_preferences(path, long.clone())?
+        let long_text = std.sys.Fs.read_text(path)?
+        assert long_text.len() > 200
+        assert studio_load_preferences(path)? == long
+        let short = studio_default_preferences()
+        studio_save_preferences(path, short.clone())?
+        let short_text = std.sys.Fs.read_text(path)?
+        assert short_text.len() < long_text.len()
+        assert studio_load_preferences(path)? == short
+        assert !short_text.contains("Main studio wall")
+        assert !short_text.contains("long-show-name")
+    }
+}
+
+test "prefs: corrupt JSON fails with detail and leaves the file untouched" {
+    provide { std.sys.MemFs } {
+        let path = "studio/studio.conf"
+        std.sys.Fs.make_dir_all("studio")?
+        let broken = "{\"schema_version\": 1, \"language\": "
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(broken.clone()))?
+        let error: Option<StudioPrefsError> = try {
+            let _ = studio_load_preferences(path)?
+            Option.None
+        } catch {
+            caught => Option.Some(caught.clone())
+        }
+        match error {
+            .Some(StudioPrefsError.Corrupt { detail }) => assert detail.len() > 0,
+            .Some(_) => assert false,
+            .None => assert false,
+        }
+        let after = std.sys.Fs.read_text(path)?
+        assert after == broken
+    }
+}
+
+test "prefs: loading out-of-range JSON clamps values" {
+    provide { std.sys.MemFs } {
+        let path = "studio.conf"
+        let raw = "{\"ui_scale_percent\": 500, \"monitor_volume_percent\": 200, \"default_transition_frames\": 0, \"osc_port\": 0}"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(raw.clone()))?
+        let loaded = studio_load_preferences(path)?
+        assert loaded.ui_scale_percent is .Some(150)
+        assert loaded.monitor_volume_percent == 100
+        assert loaded.default_transition_frames == 1
+        assert loaded.osc_port == 1
+        assert loaded.validate().is_valid()
+    }
+}
+
+test "prefs: save rejects blank path" {
+    provide { std.sys.MemFs } {
+        let error: Option<StudioPrefsError> = try {
+            studio_save_preferences("  ", studio_default_preferences())?
+            Option.None
+        } catch {
+            caught => Option.Some(caught.clone())
+        }
+        match error {
+            .Some(StudioPrefsError.Io { detail }) => assert detail.contains("empty"),
+            _ => assert false,
+        }
+    }
+}
+
+test "prefs: preferences path resolution honors env, platform, and fallbacks" {
+    let env: Map<str, str> = Map.new()
+    env.insert("FREEMIX_STUDIO_PREFS".clone(), "/custom/studio.conf".clone())
+    env.insert("HOME".clone(), "/home/op".clone())
+    env.insert("APPDATA".clone(), "C:/Users/op/AppData/Roaming".clone())
+    env.insert("XDG_CONFIG_HOME".clone(), "/xdg".clone())
+    assert studio_preferences_path(env.clone(), false, true) is .Some("/custom/studio.conf")
+    let mac_env: Map<str, str> = Map.new()
+    mac_env.insert("HOME".clone(), "/Users/op".clone())
+    assert studio_preferences_path(mac_env.clone(), false, true) is .Some("/Users/op/Library/Application Support/FreeMix/studio.conf")
+    assert studio_preferences_path(mac_env.clone(), true, false) is .None
+    let win_env: Map<str, str> = Map.new()
+    win_env.insert("APPDATA".clone(), "C:/Users/op/AppData/Roaming".clone())
+    assert studio_preferences_path(win_env.clone(), true, false) is .Some("C:/Users/op/AppData/Roaming/FreeMix/studio.conf")
+    let linux_env: Map<str, str> = Map.new()
+    linux_env.insert("HOME".clone(), "/home/op".clone())
+    linux_env.insert("XDG_CONFIG_HOME".clone(), "/xdg".clone())
+    assert studio_preferences_path(linux_env.clone(), false, false) is .Some("/xdg/freemix/studio.conf")
+    let relative_xdg: Map<str, str> = Map.new()
+    relative_xdg.insert("HOME".clone(), "/home/op".clone())
+    relative_xdg.insert("XDG_CONFIG_HOME".clone(), "relative".clone())
+    assert studio_preferences_path(relative_xdg.clone(), false, false) is .Some("/home/op/.config/freemix/studio.conf")
+    let empty: Map<str, str> = Map.new()
+    empty.insert("HOME".clone(), "".clone())
+    assert studio_preferences_path(empty.clone(), false, false) is .None
+    let explicit_empty: Map<str, str> = Map.new()
+    explicit_empty.insert("FREEMIX_STUDIO_PREFS".clone(), "".clone())
+    explicit_empty.insert("HOME".clone(), "/home/op".clone())
+    assert studio_preferences_path(explicit_empty.clone(), false, true) is .Some("/home/op/Library/Application Support/FreeMix/studio.conf")
+}
+
+test "prefs: preference store debounces changes and flushes pending state" {
+    provide { std.sys.MemFs } {
+        let path = "prefs/studio.conf"
+        let saved = studio_default_preferences()
+        saved.hour_cycle = .Some(StudioHourCycle.H12)
+        let store = StudioPreferenceStore.new(.Some(path.clone()), saved.clone())
+        assert !store.is_pending()
+        let observed = StudioObservedUi {
+            language: .Some(StudioLanguage.Es)
+            hour_cycle: .Some(StudioHourCycle.H12)
+            ui_scale_percent: 110
+            high_contrast: true
+        }
+        let wait = studio_store_observe_at(mut store, 1_000, observed)?
+        assert wait is .Some(500)
+        assert store.is_pending()
+        assert !std.sys.Fs.exists(path)?
+        let done = studio_store_observe_at(mut store, 1_500, observed)?
+        assert done is .None
+        assert !store.is_pending()
+        assert std.sys.Fs.exists(path)?
+        let loaded = studio_load_preferences(path)?
+        assert loaded.language is .Some(StudioLanguage.Es)
+        assert loaded.hour_cycle is .Some(StudioHourCycle.H12)
+        assert loaded.ui_scale_percent is .Some(110)
+        assert loaded.high_contrast is .Some(true)
+        // A second observe with the same values writes nothing new.
+        let again = studio_store_observe_at(mut store, 5_000, observed)?
+        assert again is .None
+        // Snapping changes are noted separately and flushed on exit.
+        studio_store_note_snapping(mut store, 6_000, false)
+        assert store.is_pending()
+        studio_store_flush(mut store)?
+        assert !store.is_pending()
+        let after = studio_load_preferences(path)?
+        assert after.timeline_snapping is .Some(false)
+        assert after.language is .Some(StudioLanguage.Es)
+        // Only the changed language field is persisted; the saved clock survives.
+        let observed2 = StudioObservedUi {
+            language: .Some(StudioLanguage.En)
+            hour_cycle: .Some(StudioHourCycle.H12)
+            ui_scale_percent: 110
+            high_contrast: true
+        }
+        studio_store_observe(mut store, 7_000, observed2)?
+        let latest = studio_load_preferences(path)?
+        assert latest.language is .Some(StudioLanguage.En)
+        assert latest.hour_cycle is .Some(StudioHourCycle.H12)
+        assert latest.timeline_snapping is .Some(false)
+    }
+}
+
+test "prefs: clamping property holds over random preferences" (seed: u64, mut t: std.Tape) {
+    for _ in 0..80 {
+        let prefs = studio_default_preferences()
+        prefs.schema_version = t.uint_span(1, 10).to_u32()
+        let lang_pick = t.uint_span(0, 2)
+        if lang_pick == 1 { prefs.language = .Some(StudioLanguage.En) }
+        else if lang_pick == 2 { prefs.language = .Some(StudioLanguage.Es) }
+        let clock_pick = t.uint_span(0, 2)
+        if clock_pick == 1 { prefs.hour_cycle = .Some(StudioHourCycle.H23) }
+        else if clock_pick == 2 { prefs.hour_cycle = .Some(StudioHourCycle.H12) }
+        prefs.ui_scale_percent = .Some(t.uint_span(0, 500).to_u16())
+        prefs.monitor_volume_percent = t.uint_span(0, 255).to_u8()
+        prefs.program_volume_percent = t.uint_span(0, 255).to_u8()
+        prefs.default_transition_frames = t.uint_span(0, 2_000).to_u32()
+        prefs.default_title_duration_frames = t.uint_span(0, 12_000).to_u32()
+        prefs.crawl_speed_permille = t.uint_span(0, 9_000).to_u32()
+        prefs.osc_port = t.uint_span(0, 70_000).to_u16()
+        prefs.window_width = t.uint_span(0, 9_000).to_u32()
+        prefs.window_height = t.uint_span(0, 6_000).to_u32()
+        let clamped = prefs.clamped()
+        assert clamped.validate().is_valid()
+        let encoded = std.json.encode<StudioPreferences>(clamped.clone())
+        let decoded = std.json.decode<StudioPreferences>(encoded)?
+        assert decoded == clamped
+        match clamped.ui_scale_percent {
+            .Some(value) => assert value >= 90 && value <= 150,
+            .None => assert false,
+        }
+        assert clamped.monitor_volume_percent <= 100
+        assert clamped.program_volume_percent <= 100
+        assert clamped.default_transition_frames >= 1 && clamped.default_transition_frames <= 600
+        assert clamped.crawl_speed_permille >= 100 && clamped.crawl_speed_permille <= 5000
+        assert clamped.osc_port >= 1
+    }
+}

@@ -1,0 +1,1108 @@
+namespace freemix.plugins
+
+priv fn pid(text: str) -> freemix.plugin_api.PluginId {
+    freemix.plugin_api.PluginId.new(text)
+}
+
+priv fn iplim() -> IpcLimits { IpcLimits.new(4, 64) }
+priv fn spol() -> SupervisorPolicy { SupervisorPolicy.new(100, 1_000, 10, 40, 3) }
+priv fn zero_usage() -> ChildUsage { ChildUsage.none() }
+priv fn absf(x: f32) -> f32 { if x < 0.0 { -x } else { x } }
+
+priv fn discovery_policy() -> DiscoveryPolicy {
+    DiscoveryPolicy {
+        host_abi: freemix.plugin_api.ApiVersion.new(1, 0),
+        maximum_budget: ResourceBudget.new(2_048, 1_000, 100),
+    }
+}
+
+priv fn manifest_for(id_text: str) -> freemix.plugin_api.PluginManifest {
+    freemix.plugin_api.PluginManifest.new(
+        freemix.plugin_api.PluginId.new(id_text.clone()),
+        freemix.plugin_api.ApiVersion.new(1, 0),
+        freemix.plugin_api.StateVersion.new(1),
+    )
+}
+
+priv fn fs_read_grant() -> freemix.plugin_api.CapabilityGrant fails { freemix.plugin_api.ApiStatus } {
+    freemix.plugin_api.CapabilityGrant.new(
+        .Filesystem,
+        freemix.plugin_api.FILESYSTEM_READ,
+        "/media/a",
+    )?
+}
+
+priv fn fs_rw_grant() -> freemix.plugin_api.CapabilityGrant fails { freemix.plugin_api.ApiStatus } {
+    freemix.plugin_api.CapabilityGrant.new(
+        .Filesystem,
+        freemix.plugin_api.FILESYSTEM_READ | freemix.plugin_api.FILESYSTEM_WRITE,
+        "/media/a",
+    )?
+}
+
+priv fn fs_other_grant() -> freemix.plugin_api.CapabilityGrant fails { freemix.plugin_api.ApiStatus } {
+    freemix.plugin_api.CapabilityGrant.new(
+        .Filesystem,
+        freemix.plugin_api.FILESYSTEM_WRITE,
+        "/media/b",
+    )?
+}
+
+priv fn fs_read_policy() -> freemix.plugin_api.PermissionPolicy fails { freemix.plugin_api.ApiStatus } {
+    let policy = freemix.plugin_api.PermissionPolicy.new()
+    let rule = freemix.plugin_api.PolicyRule.new(
+        .Filesystem,
+        freemix.plugin_api.FILESYSTEM_READ,
+        "/media/*",
+        .Allow,
+    )?
+    freemix.plugin_api.PermissionPolicy.add_rule(mut policy, rule)?
+    policy
+}
+
+priv fn fs_rw_policy() -> freemix.plugin_api.PermissionPolicy fails { freemix.plugin_api.ApiStatus } {
+    let policy = freemix.plugin_api.PermissionPolicy.new()
+    let rule = freemix.plugin_api.PolicyRule.new(
+        .Filesystem,
+        freemix.plugin_api.FILESYSTEM_READ | freemix.plugin_api.FILESYSTEM_WRITE,
+        "/media/*",
+        .Allow,
+    )?
+    freemix.plugin_api.PermissionPolicy.add_rule(mut policy, rule)?
+    policy
+}
+
+priv fn deny_fs_policy() -> freemix.plugin_api.PermissionPolicy fails { freemix.plugin_api.ApiStatus } {
+    let policy = fs_rw_policy()?
+    let deny = freemix.plugin_api.PolicyRule.new(
+        .Filesystem,
+        freemix.plugin_api.FILESYSTEM_READ,
+        "/media/a",
+        .Deny,
+    )?
+    freemix.plugin_api.PermissionPolicy.add_rule(mut policy, deny)?
+    policy
+}
+
+priv fn managed(
+    id_text: str,
+    grants: Vec<freemix.plugin_api.CapabilityGrant>,
+) -> ManagedPlugin {
+    managed_budget(id_text, grants, ResourceBudget.new(1_024, 500, 50))
+}
+
+priv fn managed_budget(
+    id_text: str,
+    grants: Vec<freemix.plugin_api.CapabilityGrant>,
+    budget: ResourceBudget,
+) -> ManagedPlugin {
+    let argv: Vec<str> = Vec.new()
+    argv.push("--mode".clone())
+    argv.push("wasm".clone())
+    ManagedPlugin.new(
+        "/plugins/${id_text}",
+        id_text.clone(),
+        manifest_for(id_text),
+        budget,
+        argv,
+        grants,
+    )
+}
+
+priv fn supervisor_with(
+    policy: SupervisorPolicy,
+    permissions: freemix.plugin_api.PermissionPolicy,
+) -> Supervisor fails { SupervisorError } {
+    let sup = Supervisor.new(
+        policy,
+        iplim(),
+        permissions,
+        freemix.plugin_api.ApiVersion.new(1, 0),
+        freemix.plugin_api.ProtocolLimits.default_limits(),
+        freemix.plugin_api.StateEpoch.new(1),
+    )?
+    sup
+}
+
+priv fn frame_bytes(id: u64, payload: Vec<u8>) -> Vec<u8> fails { IpcError } {
+    encode_frame(IpcMessage.new(id, payload), iplim())?
+}
+
+// ---------------------------------------------------------------------------
+// Discovery
+// ---------------------------------------------------------------------------
+
+test "discovery scan reads plugin.ini under root and reports skipped bundles" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("plugins/alpha")?
+        std.sys.Fs.make_dir_all("plugins/bravo")?
+        std.sys.Fs.make_dir_all("plugins/empty")?
+        std.sys.Fs.make_dir_all("plugins/old")?
+        std.sys.Fs.make_dir_all("plugins/bad name")?
+        std.sys.Fs.write_atomic(
+            "plugins/alpha/plugin.ini",
+            std.bytes.of_str("id=test.alpha\nname=Alpha\napi_major=1\napi_minor=0\nstate_version=1\ncapability=audio.process\n"),
+        )?
+        std.sys.Fs.write_atomic(
+            "plugins/bravo/plugin.ini",
+            std.bytes.of_str("id=test.bravo\napi_major=1\napi_minor=0\nstate_version=2\n"),
+        )?
+        std.sys.Fs.write_atomic(
+            "plugins/old/plugin.ini",
+            std.bytes.of_str("id=test.old\napi_major=2\napi_minor=0\nstate_version=1\n"),
+        )?
+        std.sys.Fs.write_atomic(
+            "plugins/loose.txt",
+            std.bytes.of_str("not a plugin"),
+        )?
+
+        let report = scan_plugin_root("plugins", discovery_policy())
+        assert report.catalog.len() == 2
+        assert report.catalog.identifiers() == ["test.alpha".clone(), "test.bravo".clone()]
+        let alpha = report.catalog.plugin("test.alpha") ?? freemix.plugin_api.InstalledPlugin {
+            manifest: manifest_for(""),
+            name: "",
+        }
+        assert alpha.name == "Alpha"
+        let bravo = report.catalog.plugin("test.bravo") ?? alpha.clone()
+        assert bravo.name == "test.bravo"
+        let diagnostics = report.diagnostics
+        assert diagnostics.len() == 3
+        let saw_missing = false
+        let saw_old = false
+        let saw_bad_name = false
+        for diagnostic in diagnostics {
+            match diagnostic.reason {
+                .ManifestMissing => saw_missing = true
+                .UnsupportedApi { found_major, .. } => saw_old = found_major == 2
+                .InvalidDirectoryName { .. } => saw_bad_name = true
+                _ => {}
+            }
+        }
+        assert saw_missing && saw_old && saw_bad_name
+    }
+}
+
+test "discovery rejects oversized manifests and invalid root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("plugins/huge")?
+        let big = std.text.repeat("x", freemix.plugin_api.MAX_MANIFEST_BYTES + 1)
+        std.sys.Fs.write_atomic("plugins/huge/plugin.ini", std.bytes.of_str(big))?
+        let report = scan_plugin_root("plugins", discovery_policy())
+        assert report.catalog.is_empty()
+        assert report.diagnostics.len() == 1
+        match report.diagnostics[0].reason {
+            .ManifestTooLarge { size, maximum } => {
+                assert size > maximum && maximum == freemix.plugin_api.MAX_MANIFEST_BYTES
+            }
+            _ => assert false,
+        }
+
+        let bad_root = scan_plugin_root("../escape", discovery_policy())
+        assert bad_root.catalog.is_empty()
+        assert bad_root.diagnostics.len() == 1
+        assert bad_root.diagnostics[0].reason is .RootInvalid { .. }
+
+        let missing_root = scan_plugin_root("missing-root", discovery_policy())
+        assert missing_root.diagnostics.len() == 1
+        assert missing_root.diagnostics[0].reason is .RootUnavailable { .. }
+    }
+}
+
+test "discovery candidate sandbox rejects symlinks and bad names without filesystem" {
+    let entries: Vec<DirectoryCandidate> = [
+        DirectoryCandidate { name: "camera".clone(), is_dir: true, is_file: false, is_symlink: false, is_other: false },
+        DirectoryCandidate { name: "escape".clone(), is_dir: true, is_file: true, is_symlink: true, is_other: false },
+        DirectoryCandidate { name: "_bad".clone(), is_dir: true, is_file: false, is_symlink: false, is_other: false },
+        DirectoryCandidate { name: ".hidden".clone(), is_dir: true, is_file: false, is_symlink: false, is_other: false },
+        DirectoryCandidate { name: "readme.txt".clone(), is_dir: false, is_file: true, is_symlink: false, is_other: false },
+    ]
+    let scan = filter_directory_candidates(entries)
+    assert scan.directories == ["camera".clone()]
+    assert scan.diagnostics.len() == 3
+    let symlink_seen = false
+    let leading_dot_seen = false
+    let underscore_seen = false
+    for diagnostic in scan.diagnostics {
+        match diagnostic.reason {
+            .SymlinkEscape => symlink_seen = true
+            .InvalidDirectoryName { reason } => match reason {
+                .LeadingDot => leading_dot_seen = true
+                .InvalidByte { byte } => underscore_seen = byte == 95
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+    assert symlink_seen && leading_dot_seen && underscore_seen
+    assert try { validate_plugin_directory_name("good-1")?; true } catch { _ => false }
+    assert try { validate_plugin_directory_name("..")?; false } catch { _ => true }
+    assert !path_within_root("/plugins", "/plugins/../etc/passwd")
+    assert path_within_root("/plugins", "/plugins/camera/plugin.ini")
+    assert !path_within_root("/plugins", "/other/camera")
+    assert try { validate_plugin_root("/plugins")?; true } catch { _ => false }
+    assert try { validate_plugin_root("/plugins/../x")?; false } catch { _ => true }
+}
+
+test "discovery budgets and manifest policy validation" {
+    let policy = discovery_policy()
+    assert ResourceBudget.new(1_000, 500, 50).fits_within(policy.maximum_budget)
+    assert !ResourceBudget.new(0, 500, 50).fits_within(policy.maximum_budget)
+    let violation = ResourceBudget.first_violation(
+        ResourceBudget.new(1_000, 2_000, 50),
+        policy.maximum_budget,
+    )
+    match violation {
+        .Some(limit) => assert limit.resource == "fuel" && limit.requested == 2_000,
+        .None => assert false,
+    }
+    assert try { validate_budget_policy(ResourceBudget.new(1_000, 500, 50), policy)?; true } catch { _ => false }
+    let over = try {
+        validate_budget_policy(ResourceBudget.new(3_000, 500, 50), policy)?
+        false
+    } catch {
+        DiscoveryIssue.BudgetExceeded { resource, .. } => resource == "memory"
+        _ => false
+    }
+    assert over
+    let wrong_api = manifest_for("id")
+    assert try { validate_manifest_policy(wrong_api, policy)?; true } catch { _ => false }
+}
+
+test "discovery catalog duplicate ids and malformed manifests are skipped with diagnostics" {
+    let entries: Vec<(str, str)> = [
+        ("dup-a".clone(), "id=test.dup\napi_major=1\napi_minor=0\nstate_version=1\n".clone()),
+        ("dup-b".clone(), "id=test.dup\napi_major=1\napi_minor=0\nstate_version=1\n".clone()),
+        ("bad".clone(), "this is not a manifest\n".clone()),
+    ]
+    let catalog = freemix.plugin_api.scan_entries(entries)
+    assert catalog.len() == 1
+    let skipped = catalog.skipped()
+    assert skipped.len() == 2
+    let duplicate_seen = false
+    let syntax_seen = false
+    for entry in skipped {
+        match entry.reason {
+            .DuplicateId(_) => duplicate_seen = true
+            .Syntax(_) => syntax_seen = true
+            _ => {}
+        }
+    }
+    assert duplicate_seen && syntax_seen
+}
+
+// ---------------------------------------------------------------------------
+// IPC framing, stream decoder, bounded queue
+// ---------------------------------------------------------------------------
+
+test "ipc frame wire header matches documented layout and roundtrips" {
+    let payload: Vec<u8> = [1u8, 2u8, 3u8]
+    let message = IpcMessage.new(0x0102_0304_0506_0708, payload.clone())
+    let frame = encode_frame(message.clone(), IpcLimits.new(4, 64))?
+    assert frame.len() == IPC_HEADER_BYTES + 3
+    assert frame[0] == IPC_MAGIC_0 && frame[1] == IPC_MAGIC_1
+    assert frame[2] == IPC_MAGIC_2 && frame[3] == IPC_MAGIC_3
+    assert frame[4] == IPC_PROTOCOL_VERSION
+    assert frame[5] == 0x08u8 && frame[12] == 0x01u8
+    assert frame[13] == 3u8 && frame[16] == 0u8
+    let decoded = decode_exact(frame.view_of(), IpcLimits.new(4, 64))?
+    assert decoded.id == message.id && decoded.payload == payload
+    let parsed = decode_one(frame.view_of(), IpcLimits.new(4, 64))?
+    assert parsed.1 == frame.len()
+}
+
+test "ipc decoder rejects malformed headers and oversize frames with typed errors" {
+    let limits = IpcLimits.new(4, 8)
+    let good = encode_frame(IpcMessage.new(1, [1u8, 2u8].to_vec()), limits)?
+    let bad_magic = good.clone()
+    bad_magic[0] = 0u8
+    assert try { let _ = decode_exact(bad_magic.view_of(), limits)?; false } catch {
+        IpcError.BadMagic => true,
+        _ => false,
+    }
+    let bad_version = good.clone()
+    bad_version[4] = 2u8
+    assert try { let _ = decode_exact(bad_version.view_of(), limits)?; false } catch {
+        IpcError.UnsupportedVersion { version } => version == 2,
+        _ => false,
+    }
+    let oversize = encode_frame(IpcMessage.new(1, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8].to_vec()), IpcLimits.new(4, 1024))?
+    assert try { let _ = decode_exact(oversize.view_of(), limits)?; false } catch {
+        IpcError.MessageTooLarge { size, maximum } => size == 9 && maximum == 8,
+        _ => false,
+    }
+    let huge_header = good.clone()
+    huge_header[13] = 0xFFu8
+    huge_header[14] = 0xFFu8
+    huge_header[15] = 0xFFu8
+    huge_header[16] = 0xFFu8
+    assert try { let _ = decode_one(huge_header.view_of(), limits)?; false } catch {
+        IpcError.MessageTooLarge { .. } => true,
+        _ => false,
+    }
+    assert try { let _ = decode_one(good.view_of()[0..5], limits)?; false } catch {
+        IpcError.Incomplete => true,
+        _ => false,
+    }
+    let too_big_payload: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8]
+    assert try { encode_frame(IpcMessage.new(1, too_big_payload), limits)?; false } catch {
+        IpcError.MessageTooLarge { size, maximum } => size == 9 && maximum == 8,
+        _ => false,
+    }
+}
+
+test "ipc stream handles one-byte chunks, coalesced frames, poisoning, and reset" {
+    let limits = IpcLimits.new(8, 64)
+    let a = encode_frame(IpcMessage.new(10, [7u8, 8u8].to_vec()), limits)?
+    let b = encode_frame(IpcMessage.new(11, Vec.new()), limits)?
+    let c = encode_frame(IpcMessage.new(12, [9u8, 10u8, 11u8].to_vec()), limits)?
+    let all: Vec<u8> = Vec.new()
+    for byte in a.clone() { all.push(byte.clone()) }
+    for byte in b.clone() { all.push(byte.clone()) }
+    for byte in c.clone() { all.push(byte.clone()) }
+
+    let stream1 = IpcStream.new(limits)?
+    let got1: Vec<u64> = Vec.new()
+    for byte in all.clone() {
+        IpcStream.push(mut stream1, [byte])
+        while true_check_stream(mut stream1, mut got1, limits) {}
+    }
+    assert got1 == [10u64, 11u64, 12u64]
+    assert IpcStream.is_empty(stream1)
+
+    let stream2 = IpcStream.new(limits)?
+    IpcStream.push(mut stream2, all.view_of())
+    let got2 = decode_stream_all(mut stream2, limits)?
+    assert got2.len() == 3
+    assert got2[0].payload == [7u8, 8u8] && got2[1].payload.is_empty()
+    assert got2[2].payload == [9u8, 10u8, 11u8]
+
+    let poisoned = IpcStream.new(limits)?
+    let bad_header: Vec<u8> = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    IpcStream.push(mut poisoned, bad_header.view_of())
+    assert try { let _ = IpcStream.next_frame(mut poisoned)?; false } catch {
+        IpcError.BadMagic => true,
+        _ => false,
+    }
+    assert IpcStream.is_poisoned(poisoned)
+    assert try { let _ = IpcStream.next_frame(mut poisoned)?; false } catch {
+        IpcError.StreamPoisoned => true,
+        _ => false,
+    }
+    IpcStream.reset(mut poisoned)
+    IpcStream.push(mut poisoned, a.view_of())
+    let recovered: bool = try {
+        let next = IpcStream.next_frame(mut poisoned)?
+        next is .Some(_)
+    } catch {
+        _ => false
+    }
+    assert recovered
+}
+
+priv fn true_check_stream(
+    mut stream: IpcStream,
+    mut out: Vec<u64>,
+    limits: IpcLimits,
+) -> bool {
+    let next: Option<IpcMessage> = try {
+        IpcStream.next_frame(mut stream)?
+    } catch {
+        _ => .None
+    }
+    match next {
+        .Some(message) => {
+            out.push(message.id)
+            true
+        }
+        .None => false,
+    }
+}
+
+priv fn decode_stream_all(mut stream: IpcStream, limits: IpcLimits) -> Vec<IpcMessage> fails { IpcError } {
+    let out: Vec<IpcMessage> = Vec.new()
+    while true {
+        let next = IpcStream.next_frame(mut stream)?
+        match next {
+            .Some(message) => out.push(message.clone()),
+            .None => break,
+        }
+    }
+    out
+}
+
+test "bounded ipc queue enforces fifo and limits" {
+    let queue = BoundedIpcQueue.new(IpcLimits.new(2, 4))?
+    BoundedIpcQueue.push(mut queue, IpcMessage.new(1, [1u8, 2u8].to_vec()))?
+    BoundedIpcQueue.push(mut queue, IpcMessage.new(2, [3u8, 4u8, 5u8, 6u8].to_vec()))?
+    assert BoundedIpcQueue.len(queue) == 2
+    assert try { BoundedIpcQueue.push(mut queue, IpcMessage.new(3, Vec.new()))?; false } catch {
+        QueueError.Full { capacity } => capacity == 2,
+        _ => false,
+    }
+    assert try { BoundedIpcQueue.push(mut queue, IpcMessage.new(4, [1u8, 2u8, 3u8, 4u8, 5u8].to_vec()))?; false } catch {
+        QueueError.MessageTooLarge { size, maximum } => size == 5 && maximum == 4,
+        _ => false,
+    }
+    let front = BoundedIpcQueue.front(queue) ?? IpcMessage { id: 0, payload: Vec.new() }
+    assert front.id == 1
+    let popped = BoundedIpcQueue.pop(mut queue) ?? IpcMessage { id: 0, payload: Vec.new() }
+    assert popped.id == 1 && BoundedIpcQueue.len(queue) == 1
+    assert try { BoundedIpcQueue.new(IpcLimits.new(0, 4))?; false } catch {
+        QueueError.InvalidLimits => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capability negotiation
+// ---------------------------------------------------------------------------
+
+test "capability negotiation intersects requests with policy and default denies" {
+    let request = fs_read_grant()?
+    let denied = negotiate_capabilities([request.clone()], freemix.plugin_api.PermissionPolicy.new())
+    assert denied.granted_count == 0 && denied.denied_count == 1
+    assert denied.granted.is_empty()
+
+    let allowed = negotiate_capabilities([request.clone()], fs_read_policy()?)
+    assert allowed.granted_count == 1 && allowed.granted.len() == 1
+    assert allowed.granted[0].permissions == freemix.plugin_api.FILESYSTEM_READ
+    assert grants_within_policy(fs_read_policy()?, allowed.granted.clone())
+
+    let partial_request = fs_rw_grant()?
+    let partial = negotiate_capabilities([partial_request.clone()], fs_read_policy()?)
+    assert partial.granted.len() == 1
+    assert partial.granted[0].permissions == freemix.plugin_api.FILESYSTEM_READ
+    assert partial.decisions[0].status is .Partial
+
+    let explicit_deny = negotiate_capabilities([partial_request.clone()], deny_fs_policy()?)
+    assert explicit_deny.granted[0].permissions == freemix.plugin_api.FILESYSTEM_WRITE
+    assert explicit_deny.decisions[0].status is .Partial
+    assert grants_within_policy(deny_fs_policy()?, explicit_deny.granted.clone())
+
+    let other = negotiate_capabilities([fs_other_grant()?], fs_read_policy()?)
+    assert other.granted.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// Child host: CLI args, lifecycle, control lines, framed message loop
+// ---------------------------------------------------------------------------
+
+test "host args parse modes, grants, limits, and reject malformed invocations" {
+    let help: Vec<str> = ["--help".clone()]
+    let help_action = parse_host_args(help)?
+    assert help_action is .Help
+    let version: Vec<str> = ["-V".clone()]
+    let version_action = parse_host_args(version)?
+    assert version_action is .Version
+    let args: Vec<str> = ["--mode".clone(), "wasm".clone(), "--max-memory-bytes".clone(), "4096".clone(), "--allow-clock".clone(), "monotonic".clone()]
+    let action = parse_host_args(args)?
+    match action {
+        .Run(config) => {
+            assert config.mode is .Wasm
+            assert config.limits.max_memory_bytes == 4096 && config.limits.max_fuel == 10_000_000
+            assert HostCapabilityManifest.allows(
+                config.capabilities.clone(),
+                HostCapability.Clock { access: .Monotonic },
+            )
+            assert !HostCapabilityManifest.allows(
+                config.capabilities.clone(),
+                HostCapability.Clock { access: .Wall },
+            )
+        }
+        _ => assert false,
+    }
+    let empty: Vec<str> = Vec.new()
+    assert try { let _ = parse_host_args(empty)?; false } catch {
+        HostArgsError.MissingMode => true,
+        _ => false,
+    }
+    let unknown: Vec<str> = ["--wat".clone()]
+    assert try { let _ = parse_host_args(unknown)?; false } catch {
+        HostArgsError.UnknownOption { .. } => true,
+        _ => false,
+    }
+    let dup: Vec<str> = ["--mode".clone(), "native".clone(), "--mode".clone(), "wasm".clone()]
+    assert try { let _ = parse_host_args(dup)?; false } catch {
+        HostArgsError.DuplicateOption { .. } => true,
+        _ => false,
+    }
+    let zero: Vec<str> = ["--mode".clone(), "native".clone(), "--max-fuel".clone(), "0".clone()]
+    assert try { let _ = parse_host_args(zero)?; false } catch {
+        HostArgsError.InvalidLimits { .. } => true,
+        _ => false,
+    }
+    let denied = HostCapabilityManifest.deny_all()
+    let cap = HostCapability.Command { name: "switch.preview".clone() }
+    assert try { HostCapabilityManifest.require(denied, cap.clone())?; false } catch { _ => true }
+    HostCapabilityManifest.grant(mut denied, cap.clone())
+    assert HostCapabilityManifest.allows(denied.clone(), cap.clone())
+    HostCapabilityManifest.require(denied, cap)?
+}
+
+test "host lifecycle transitions and control lines match binary protocol" {
+    let lifecycle = HostLifecycle.new()
+    assert lifecycle.state is .Starting
+    lifecycle.transition(.Ready)?
+    let pong = handle_control_line(lifecycle.clone(), "ping")
+    assert pong == "pong"
+    assert handle_control_line(lifecycle.clone(), "status") == "status ready"
+    assert handle_control_line(lifecycle.clone(), "nope").contains("unknown control command")
+    let shutdown = handle_control_line(lifecycle.clone(), "shutdown")
+    assert shutdown == "shutting-down"
+    assert try { lifecycle.transition(.Starting)?; false } catch {
+        HostLifecycleError { from, to } => from is .Ready && to is .Starting,
+    }
+    let dead = HostLifecycle { state: .Stopped }
+    assert try { dead.transition(.Ready)?; false } catch { HostLifecycleError { .. } => true }
+    assert handle_control_line(lifecycle.clone(), " ").starts_with("error")
+    let long_line = std.text.repeat("x", 4096)
+    assert handle_control_line(lifecycle.clone(), long_line).contains("exceeds 4096")
+}
+
+priv fn child_state() -> ChildHostState fails { IpcError, SupervisorError, freemix.plugin_api.HostError } {
+    let host = freemix.plugin_api.PluginHost.new(
+        freemix.plugin_api.ApiVersion.new(1, 2),
+        freemix.plugin_api.ProtocolLimits.default_limits(),
+        freemix.plugin_api.StateEpoch.new(1),
+    )?
+    ChildHostState.new(
+        freemix.plugin_api.ApiVersion.new(1, 2),
+        host,
+        IpcLimits.new(16, 4096),
+    )?
+}
+
+priv fn reply_signal(reply: HostReply) -> ChildSignal {
+    decode_child_signal(reply.payload.clone())
+}
+
+test "child host handles hello, control, shutdown and plugin commands over frames" {
+    let limits = IpcLimits.new(16, 4096)
+    let state = child_state()?
+    let hello = encode_frame(IpcMessage.new(1, encode_host_hello(1, 2)), limits)?
+    let replies = handle_host_message(mut state, hello.view_of())
+    assert replies.len() == 1
+    assert reply_signal(replies[0].clone()) is .Ready
+    assert state.lifecycle.state is .Ready
+
+    let ping = encode_frame(IpcMessage.new(2, encode_host_control("ping")), limits)?
+    let ping_replies = handle_host_message(mut state, ping.view_of())
+    match reply_signal(ping_replies[0].clone()) {
+        .Reply { request_tag, ok, text } => {
+            assert request_tag == HOST_MSG_CONTROL.to_u32() && ok && text == "pong"
+        }
+        _ => assert false,
+    }
+    let status = encode_frame(IpcMessage.new(3, encode_host_control("status")), limits)?
+    let status_replies = handle_host_message(mut state, status.view_of())
+    match reply_signal(status_replies[0].clone()) {
+        .Reply { text, .. } => assert text == "status ready",
+        _ => assert false,
+    }
+
+    // Coalesced plugin commands in one stream chunk: discover, validate, load, start.
+    let stream = std.bytes.Bytes.new()
+    std.bytes.Bytes.push_bytes(mut stream, encode_frame(IpcMessage.new(10, encode_host_plugin_line("discover dev.mixer 1 2 3")), limits)?.view_of())
+    std.bytes.Bytes.push_bytes(mut stream, encode_frame(IpcMessage.new(11, encode_host_plugin_line("validate dev.mixer")), limits)?.view_of())
+    std.bytes.Bytes.push_bytes(mut stream, encode_frame(IpcMessage.new(12, encode_host_plugin_line("load dev.mixer")), limits)?.view_of())
+    std.bytes.Bytes.push_bytes(mut stream, encode_frame(IpcMessage.new(13, encode_host_plugin_line("start dev.mixer")), limits)?.view_of())
+    let batch = handle_host_message(mut state, std.bytes.Bytes.into_vec(move stream).view_of())
+    assert batch.len() == 4
+    let texts: Vec<str> = Vec.new()
+    for reply in batch {
+        match reply_signal(reply.clone()) {
+            .Reply { text, ok, .. } => {
+                assert ok
+                texts.push(text.clone())
+            }
+            _ => assert false,
+        }
+    }
+    assert texts[0] == "ok discovered" && texts[1] == "ok validated"
+    assert texts[2] == "ok loaded" && texts[3] == "ok started"
+    let record = freemix.plugin_api.PluginHost.require_plugin(state.host.clone(), pid("dev.mixer"))?
+    assert freemix.plugin_api.PluginRecord.state(record.clone()) is .Started
+
+    // Capability request/decide and heartbeat update the durable host record.
+    let request = encode_frame(IpcMessage.new(14, encode_host_plugin_line("request dev.mixer audio.process")), limits)?
+    let request_replies = handle_host_message(mut state, request.view_of())
+    match reply_signal(request_replies[0].clone()) {
+        .Reply { text, .. } => assert text == "ok capability-requested",
+        _ => assert false,
+    }
+    let decide = encode_frame(IpcMessage.new(15, encode_host_plugin_line("decide dev.mixer audio.process grant")), limits)?
+    let decide_replies = handle_host_message(mut state, decide.view_of())
+    match reply_signal(decide_replies[0].clone()) {
+        .Reply { text, .. } => assert text == "ok capability-decided",
+        _ => assert false,
+    }
+    let record2 = freemix.plugin_api.PluginHost.require_plugin(state.host.clone(), pid("dev.mixer"))?
+    assert freemix.plugin_api.PluginRecord.capability_decision(record2, freemix.plugin_api.CapabilityId.new("audio.process")) is .Granted
+
+    // Partial frames produce no reply until the rest arrives.
+    let shutdown = encode_frame(IpcMessage.new(16, encode_host_shutdown()), limits)?
+    let partial = handle_host_message(mut state, shutdown.view_of()[0..5])
+    assert partial.is_empty()
+    let rest = handle_host_message(mut state, shutdown.view_of()[5..shutdown.len()])
+    assert rest.len() == 1
+    match reply_signal(rest[0].clone()) {
+        .Reply { text, ok, .. } => assert ok && text == "shutting-down",
+        _ => assert false,
+    }
+    assert state.shutdown && state.lifecycle.state is .Stopped
+}
+
+test "child host reference DSP rack and malformed payload handling" {
+    let limits = IpcLimits.new(16, 4096)
+    let state = child_state()?
+    let hello = encode_frame(IpcMessage.new(1, encode_host_hello(1, 2)), limits)?
+    let _ = handle_host_message(mut state, hello.view_of())
+    let stages: Vec<RackStageSpec> = [
+        RackStageSpec.Trim { gain_millidb: 0, bypassed: false },
+        RackStageSpec.Polarity { bypassed: false },
+    ]
+    let samples: Vec<f32> = [0.25, -0.5]
+    let rack = encode_frame(IpcMessage.new(20, encode_host_process_rack(stages, samples.clone())), limits)?
+    let replies = handle_host_message(mut state, rack.view_of())
+    assert replies.len() == 1
+    match reply_signal(replies[0].clone()) {
+        .RackSamples { samples: out } => {
+            assert out.len() == 2
+            assert absf(out[0] - -0.25) < 0.00001
+            assert absf(out[1] - 0.5) < 0.00001
+        }
+        _ => assert false,
+    }
+    assert state.rack_stages.len() == 2
+
+    // Malformed host request payload yields a fatal child signal (no trap).
+    let bad_frame = encode_frame(IpcMessage.new(21, [99u8, 1u8].to_vec()), limits)?
+    let bad_replies = handle_host_message(mut state, bad_frame.view_of())
+    assert bad_replies.len() == 1
+    match reply_signal(bad_replies[0].clone()) {
+        .Fatal { .. } => assert true,
+        _ => assert false,
+    }
+
+    // Invalid UTF-8 control payload is answered with the typed error line.
+    let invalid = encode_frame(IpcMessage.new(22, [HOST_MSG_CONTROL, 0xFFu8, 0xFEu8].to_vec()), limits)?
+    let invalid_replies = handle_host_message(mut state, invalid.view_of())
+    match reply_signal(invalid_replies[0].clone()) {
+        .Reply { text, .. } => assert text.contains("not valid UTF-8"),
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Supervisor lifecycle (fully deterministic ChildProcess.Memory)
+// ---------------------------------------------------------------------------
+
+test "supervisor handshake, capability publication, queue flush, and budget kill" {
+    provide { ChildProcess.Memory } {
+        let sup = supervisor_with(spol(), fs_read_policy()?)?
+        let plugin = managed("dev.one", [fs_read_grant()?])
+        let id = pid("dev.one")
+        sup.register(plugin, 0)?
+        let status0 = sup.status(id.clone())?
+        assert status0.state is .Discovered
+        assert ChildProcess.spawn_count() == 0
+
+        sup.enqueue(id.clone(), IpcMessage.new(7, [1u8, 2u8].to_vec()), 4)?
+        sup.start(id.clone(), 5)?
+        let hand = sup.status(id.clone())?
+        assert hand.state is .Handshaking
+        let handle = hand.child ?? ChildHandle { pid: 0, generation: 0 }
+        assert handle.pid == 1 && handle.generation == 1
+        assert ChildProcess.spawn_count() == 1 && ChildProcess.sent_count(1) == 1
+        let hello_frame = ChildProcess.last_sent(1) ?? Vec.new()
+        let hello_msg = decode_exact(hello_frame.view_of(), iplim())?
+        assert hello_msg.id == 0
+        match decode_host_request(hello_msg.payload.clone()) {
+            .Hello { api_major, api_minor } => assert api_major == 1 && api_minor == 0,
+            _ => assert false,
+        }
+        assert hand.queued_messages == 1
+
+        sup.poll(6, [ChildEvent.Ready { child: handle }])
+        let running = sup.status(id.clone())?
+        assert running.state is .Running && running.published
+        assert running.granted.len() == 1
+        assert running.granted[0].permissions == freemix.plugin_api.FILESYSTEM_READ
+        assert running.queued_messages == 0
+        assert ChildProcess.sent_count(1) == 2
+        assert Supervisor.host_state(sup.clone(), id.clone()) is .Some(.Started)
+        let audit = sup.audit()
+        let queued_pos: Option<u64> = .None
+        let sent_pos: Option<u64> = .None
+        let mut_q: u64 = 0
+        let mut_s: u64 = 0
+        for record in audit {
+            match record.event {
+                .IpcQueued { .. } => mut_q = record.sequence
+                .IpcSent { .. } => mut_s = record.sequence
+                _ => {}
+            }
+        }
+        let _ = queued_pos
+        let _ = sent_pos
+        assert mut_q < mut_s
+
+        // Heartbeat exceeding the plugin budget kills the child and withdraws
+        // capabilities before scheduling a restart.
+        let usage = ChildUsage { memory_bytes: 2_000, fuel: 1, operation_ms: 1 }
+        sup.poll(7, [ChildEvent.Heartbeat { child: handle, usage }])
+        let status = sup.status(id.clone())?
+        assert status.state is .Restarting
+        assert status.restart_at_ms is .Some(17)
+        assert !status.published && status.granted.is_empty()
+        assert ChildProcess.kill_count() == 1
+        assert freemix.plugin_api.PluginHost.plugin(sup.host.clone(), id.clone()) is .Some(_)
+        assert Supervisor.host_state(sup.clone(), id.clone()) is .Some(.Stopped)
+    }
+}
+
+test "supervisor crash backoff quarantines and explicit release is required" {
+    provide { ChildProcess.Memory } {
+        let sup = supervisor_with(spol(), fs_read_policy()?)?
+        let id = pid("dev.crashy")
+        sup.register(managed("dev.crashy", [fs_read_grant()?]), 0)?
+        sup.start(id.clone(), 0)?
+        let h1 = (sup.status(id.clone())?).child ?? ChildHandle { pid: 0, generation: 0 }
+        sup.poll(1, [ChildEvent.Ready { child: h1 }])
+
+        sup.poll(2, [ChildEvent.Exited { child: h1, reason: "first".clone() }])
+        assert sup.status(id.clone())?.restart_at_ms is .Some(12)
+        sup.poll(11, Vec.new())
+        assert ChildProcess.spawn_count() == 1
+        sup.poll(12, Vec.new())
+        assert ChildProcess.spawn_count() == 2
+        let h2 = (sup.status(id.clone())?).child ?? ChildHandle { pid: 0, generation: 0 }
+        assert h2.generation == 2
+        sup.poll(13, [ChildEvent.Ready { child: h2 }])
+        sup.poll(14, [ChildEvent.Exited { child: h2, reason: "second".clone() }])
+        assert sup.status(id.clone())?.restart_at_ms is .Some(34)
+        sup.poll(34, Vec.new())
+        let h3 = (sup.status(id.clone())?).child ?? ChildHandle { pid: 0, generation: 0 }
+        assert h3.generation == 3
+        sup.poll(35, [ChildEvent.Ready { child: h3 }])
+        sup.poll(36, [ChildEvent.Exited { child: h3, reason: "third".clone() }])
+
+        let quarantined = sup.status(id.clone())?
+        assert quarantined.state is .Quarantined
+        assert quarantined.recent_crashes == 3
+        sup.poll(1_000, Vec.new())
+        assert ChildProcess.spawn_count() == 3
+        assert try { sup.start(id.clone(), 1_001)?; false } catch {
+            SupervisorError.InvalidState { state } => state is .Quarantined,
+            _ => false,
+        }
+        sup.stop(id.clone(), 1_002)?
+        assert sup.status(id.clone())?.state is .Quarantined
+        assert ChildProcess.spawn_count() == 3
+        sup.release_quarantine(id.clone(), 1_003)?
+        assert sup.status(id.clone())?.state is .Discovered
+        sup.start(id.clone(), 1_004)?
+        assert ChildProcess.spawn_count() == 4
+        let h4 = (sup.status(id.clone())?).child ?? ChildHandle { pid: 0, generation: 0 }
+        assert h4.generation == 4
+    }
+}
+
+test "supervisor heartbeat timeout and startup deadline enforce liveness" {
+    provide { ChildProcess.Memory } {
+        let sup = supervisor_with(spol(), fs_read_policy()?)?
+        let id = pid("dev.hb")
+        sup.register(managed("dev.hb", [fs_read_grant()?]), 0)?
+        sup.start(id.clone(), 0)?
+        let h1 = (sup.status(id.clone())?).child ?? ChildHandle { pid: 0, generation: 0 }
+        sup.poll(1, [ChildEvent.Ready { child: h1 }])
+        sup.poll(101, Vec.new())
+        assert sup.status(id.clone())?.state is .Running
+        sup.poll(102, Vec.new())
+        let status = sup.status(id.clone())?
+        assert status.state is .Restarting && status.restart_at_ms is .Some(112)
+        assert ChildProcess.kill_count() == 1
+        assert !status.published
+
+        // Restart at 112, never send Ready; budget deadline is 50ms.
+        sup.poll(112, Vec.new())
+        assert sup.status(id.clone())?.state is .Handshaking
+        sup.poll(162, Vec.new())
+        assert sup.status(id.clone())?.state is .Handshaking
+        sup.poll(163, Vec.new())
+        assert sup.status(id.clone())?.state is .Restarting
+        assert ChildProcess.kill_count() == 2
+    }
+}
+
+test "supervisor re-verifies permissions on spawn and policy change" {
+    provide { ChildProcess.Memory } {
+        let sup = supervisor_with(spol(), freemix.plugin_api.PermissionPolicy.new())?
+        let id = pid("dev.perm")
+        sup.register(managed("dev.perm", [fs_rw_grant()?]), 0)?
+        // Default-deny policy runs the plugin with zero granted capabilities.
+        sup.start(id.clone(), 0)?
+        let h1 = (sup.status(id.clone())?).child ?? ChildHandle { pid: 0, generation: 0 }
+        sup.poll(1, [ChildEvent.Ready { child: h1 }])
+        let s1 = sup.status(id.clone())?
+        assert s1.state is .Running && s1.published && s1.granted.is_empty()
+
+        sup.stop(id.clone(), 2)?
+        sup.replace_policy(fs_read_policy()?, 3)
+        sup.start(id.clone(), 4)?
+        let h2 = (sup.status(id.clone())?).child ?? ChildHandle { pid: 0, generation: 0 }
+        // Partial permission grant: requested READ|WRITE, only READ allowed.
+        sup.poll(5, [ChildEvent.Ready { child: h2 }])
+        let s2 = sup.status(id.clone())?
+        assert s2.granted.len() == 1
+        assert s2.granted[0].permissions == freemix.plugin_api.FILESYSTEM_READ
+        assert grants_within_policy(fs_read_policy()?, s2.granted.clone())
+
+        // Live policy tightening revokes the granted capability immediately.
+        sup.replace_policy(freemix.plugin_api.PermissionPolicy.new(), 6)
+        let s3 = sup.status(id.clone())?
+        assert s3.granted.is_empty()
+        assert grants_within_policy(freemix.plugin_api.PermissionPolicy.new(), s3.granted.clone())
+
+        // Explicit deny overrides allow on respawn.
+        sup.stop(id.clone(), 7)?
+        sup.replace_policy(deny_fs_policy()?, 8)
+        sup.start(id.clone(), 9)?
+        let h3 = (sup.status(id.clone())?).child ?? ChildHandle { pid: 0, generation: 0 }
+        sup.poll(10, [ChildEvent.Ready { child: h3 }])
+        let s4 = sup.status(id.clone())?
+        assert s4.granted.len() == 1
+        assert s4.granted[0].permissions == freemix.plugin_api.FILESYSTEM_WRITE
+    }
+}
+
+test "supervisor ignores stale child generation events across pid reuse" {
+    provide { ChildProcess.Memory } {
+        let sup = supervisor_with(spol(), fs_read_policy()?)?
+        let id = pid("dev.stale")
+        sup.register(managed("dev.stale", [fs_read_grant()?]), 0)?
+        sup.start(id.clone(), 0)?
+        let h1 = (sup.status(id.clone())?).child ?? ChildHandle { pid: 0, generation: 0 }
+        sup.poll(1, [ChildEvent.Ready { child: h1 }])
+        sup.poll(2, [ChildEvent.Exited { child: h1, reason: "crash".clone() }])
+
+        // Force pid reuse so the only thing distinguishing the replacement is
+        // its generation tag.
+        ChildProcess.configure_spawn(1)?
+        sup.poll(12, Vec.new())
+        let h2 = (sup.status(id.clone())?).child ?? ChildHandle { pid: 0, generation: 0 }
+        assert h2.pid == 1 && h2.generation == 2
+        assert Supervisor.handle_is_live(sup.clone(), id.clone(), h2)
+        assert !Supervisor.handle_is_live(sup.clone(), id.clone(), h1)
+
+        // Stale exit and stale ready from generation 1 are ignored.
+        sup.poll(13, [ChildEvent.Exited { child: h1, reason: "stale".clone() }])
+        assert sup.status(id.clone())?.state is .Handshaking
+        sup.poll(13, [ChildEvent.Ready { child: h1 }])
+        assert sup.status(id.clone())?.state is .Handshaking
+        assert ChildProcess.kill_count() == 0
+        sup.poll(14, [ChildEvent.Ready { child: h2 }])
+        assert sup.status(id.clone())?.state is .Running
+        let audit = sup.audit()
+        let stale_seen = false
+        for record in audit {
+            match record.event {
+                .StaleChildEvent { child } => {
+                    if child.generation == 1 { stale_seen = true }
+                }
+                _ => {}
+            }
+        }
+        assert stale_seen
+    }
+}
+
+test "supervisor queue flush, send failure retention, and service-driven signals" {
+    provide { ChildProcess.Memory } {
+        let sup = Supervisor.new(
+            SupervisorPolicy.new(100, 1_000, 10, 40, 5),
+            IpcLimits.new(2, 64),
+            fs_read_policy()?,
+            freemix.plugin_api.ApiVersion.new(1, 0),
+            freemix.plugin_api.ProtocolLimits.default_limits(),
+            freemix.plugin_api.StateEpoch.new(1),
+        )?
+        let id = pid("dev.queue")
+        sup.register(managed("dev.queue", [fs_read_grant()?]), 0)?
+        assert try { sup.enqueue(id.clone(), IpcMessage.new(1, [1u8, 2u8].to_vec()), 0)?; true } catch { _ => false }
+        assert try { sup.enqueue(id.clone(), IpcMessage.new(2, [3u8, 4u8].to_vec()), 0)?; true } catch { _ => false }
+        assert try { sup.enqueue(id.clone(), IpcMessage.new(3, Vec.new()), 0)?; false } catch {
+            SupervisorError.Queue { error } => error is .Full { .. },
+            _ => false,
+        }
+        let too_big = std.text.repeat("z", 65)
+        assert try { sup.enqueue(id.clone(), IpcMessage.new(4, std.bytes.of_str(too_big)), 0)?; false } catch {
+            SupervisorError.Queue { error } => error is .MessageTooLarge { .. },
+            _ => false,
+        }
+
+        sup.start(id.clone(), 1)?
+        let h1 = (sup.status(id.clone())?).child ?? ChildHandle { pid: 0, generation: 0 }
+        ChildProcess.script_incoming(1, frame_bytes(50, encode_child_ready())?)?
+        sup.poll(2, Vec.new())
+        assert sup.status(id.clone())?.state is .Running
+        // Hello + two queued frames were sent; queued messages drain in FIFO.
+        assert ChildProcess.sent_count(1) == 3
+        let sent_ids = sent_audit_ids(sup.clone())
+        assert sent_ids == [1u64, 2u64]
+
+        // A scripted send failure keeps the message in FIFO for restart retry.
+        sup.poll(3, [ChildEvent.Exited { child: h1, reason: "crash".clone() }])
+        sup.poll(13, Vec.new())
+        let h2 = (sup.status(id.clone())?).child ?? ChildHandle { pid: 0, generation: 0 }
+        let retry = IpcMessage.new(9, [9u8].to_vec())
+        sup.enqueue(id.clone(), retry, 14)?
+        ChildProcess.script_send_failure(h2.pid, "broken pipe".clone())?
+        sup.poll(15, [ChildEvent.Ready { child: h2 }])
+        let failed = sup.status(id.clone())?
+        assert failed.state is .Restarting
+        assert failed.queued_messages == 1
+        sup.poll(35, Vec.new())
+        let h3 = (sup.status(id.clone())?).child ?? ChildHandle { pid: 0, generation: 0 }
+        sup.poll(36, [ChildEvent.Ready { child: h3 }])
+        assert sup.status(id.clone())?.queued_messages == 0
+
+        // Child-side frame signals: heartbeat then fatal via scripted incoming.
+        let hb = encode_child_heartbeat(zero_usage())
+        ChildProcess.script_incoming(h3.pid, frame_bytes(51, hb)?)?
+        sup.poll(37, Vec.new())
+        assert sup.status(id.clone())?.state is .Running
+        ChildProcess.script_incoming(h3.pid, frame_bytes(52, encode_child_fatal("boom"))?)?
+        sup.poll(38, Vec.new())
+        assert sup.status(id.clone())?.state is .Restarting
+
+        // Scripted exit status also fails the current child.
+        sup.poll(78, Vec.new())
+        let h4 = (sup.status(id.clone())?).child ?? ChildHandle { pid: 0, generation: 0 }
+        sup.poll(79, [ChildEvent.Ready { child: h4 }])
+        ChildProcess.script_exit(h4.pid, 7)?
+        sup.poll(80, Vec.new())
+        assert sup.status(id.clone())?.state is .Restarting
+    }
+}
+
+priv fn sent_audit_ids(supervisor: Supervisor) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for record in supervisor.audit() {
+        match record.event {
+            .IpcSent { message_id } => out.push(message_id),
+            _ => {}
+        }
+    }
+    out
+}
+
+test "supervisor rejects invalid policy, limits, duplicate plugins, and host bridge works" {
+    provide { ChildProcess.Memory } {
+        assert try {
+            Supervisor.new(
+                SupervisorPolicy.new(0, 1_000, 10, 40, 3),
+                iplim(),
+                freemix.plugin_api.PermissionPolicy.new(),
+                freemix.plugin_api.ApiVersion.new(1, 0),
+                freemix.plugin_api.ProtocolLimits.default_limits(),
+                freemix.plugin_api.StateEpoch.new(1),
+            )?
+            false
+        } catch {
+            SupervisorError.InvalidPolicy => true,
+            _ => false,
+        }
+        let sup = supervisor_with(spol(), fs_read_policy()?)?
+        let plugin = managed("dev.dup", [fs_read_grant()?])
+        sup.register(plugin.clone(), 0)?
+        assert try { sup.register(plugin.clone(), 1)?; false } catch {
+            SupervisorError.DuplicatePlugin { .. } => true,
+            _ => false,
+        }
+        let bad_manifest = freemix.plugin_api.PluginManifest.new(
+            pid("dev.badapi"),
+            freemix.plugin_api.ApiVersion.new(2, 0),
+            freemix.plugin_api.StateVersion.new(1),
+        )
+        let empty_argv: Vec<str> = Vec.new()
+        let empty_grants: Vec<freemix.plugin_api.CapabilityGrant> = Vec.new()
+        let bad_plugin = ManagedPlugin.new(
+            "/plugins/dev.badapi",
+            "dev.badapi".clone(),
+            bad_manifest,
+            ResourceBudget.new(1_024, 500, 50),
+            empty_argv,
+            empty_grants,
+        )
+        assert try { sup.register(bad_plugin, 1)?; false } catch {
+            SupervisorError.HostRejected { .. } => true,
+            _ => false,
+        }
+        assert Supervisor.host_revision(sup.clone()) == 1
+        let id = pid("dev.dup")
+        // Host bridge validates and loads before spawn, starts on ready, stops
+        // on failure and can restart from the durable Stopped state.
+        sup.start(id.clone(), 2)?
+        assert Supervisor.host_state(sup.clone(), id.clone()) is .Some(.Loaded)
+        let handle = (sup.status(id.clone())?).child ?? ChildHandle { pid: 0, generation: 0 }
+        sup.poll(3, [ChildEvent.Ready { child: handle }])
+        assert Supervisor.host_state(sup.clone(), id.clone()) is .Some(.Started)
+        sup.stop(id.clone(), 4)?
+        assert Supervisor.host_state(sup.clone(), id.clone()) is .Some(.Stopped)
+        sup.start(id.clone(), 5)?
+        let handle2 = (sup.status(id.clone())?).child ?? ChildHandle { pid: 0, generation: 0 }
+        sup.poll(6, [ChildEvent.Ready { child: handle2 }])
+        assert Supervisor.host_state(sup.clone(), id.clone()) is .Some(.Started)
+        assert sup.status(id)?.state is .Running
+        assert ChildProcess.kill_count() == 1
+    }
+}
+
+test "supervisor crash window expiry forgives old crash history" {
+    provide { ChildProcess.Memory } {
+        let policy = SupervisorPolicy.new(1_000, 100, 10, 40, 3)
+        let sup = supervisor_with(policy, fs_read_policy()?)?
+        let id = pid("dev.window")
+        sup.register(managed("dev.window", [fs_read_grant()?]), 0)?
+        sup.start(id.clone(), 0)?
+        let h1 = (sup.status(id.clone())?).child ?? ChildHandle { pid: 0, generation: 0 }
+        sup.poll(1, [ChildEvent.Ready { child: h1 }])
+        sup.poll(2, [ChildEvent.Exited { child: h1, reason: "one".clone() }])
+        sup.poll(12, Vec.new())
+        let h2 = (sup.status(id.clone())?).child ?? ChildHandle { pid: 0, generation: 0 }
+        sup.poll(13, [ChildEvent.Ready { child: h2 }])
+        sup.poll(14, [ChildEvent.Exited { child: h2, reason: "two".clone() }])
+        sup.poll(34, Vec.new())
+        let h3 = (sup.status(id.clone())?).child ?? ChildHandle { pid: 0, generation: 0 }
+        sup.poll(35, [ChildEvent.Ready { child: h3 }])
+        // Both earlier crashes fall outside the 100ms window at now=220.
+        sup.poll(220, [ChildEvent.Exited { child: h3, reason: "three".clone() }])
+        let status = sup.status(id.clone())?
+        assert status.state is .Restarting
+        assert status.recent_crashes == 1
+        assert status.restart_at_ms is .Some(230)
+    }
+}
+
+test "supervisor repeated spawn failures quarantine without spawning a child" {
+    provide { ChildProcess.Memory } {
+        let sup = supervisor_with(spol(), fs_read_policy()?)?
+        let id = pid("dev.nospawn")
+        sup.register(managed("dev.nospawn", [fs_read_grant()?]), 0)?
+        ChildProcess.script_spawn_failure("launch failed".clone())?
+        ChildProcess.script_spawn_failure("launch failed".clone())?
+        ChildProcess.script_spawn_failure("launch failed".clone())?
+        sup.start(id.clone(), 0)?
+        assert sup.status(id.clone())?.state is .Restarting
+        sup.poll(10, Vec.new())
+        sup.poll(30, Vec.new())
+        assert sup.status(id.clone())?.state is .Quarantined
+        assert ChildProcess.spawn_count() == 0
+        sup.release_quarantine(id.clone(), 31)?
+        sup.start(id.clone(), 32)?
+        assert ChildProcess.spawn_count() == 1
+        assert sup.status(id.clone())?.state is .Handshaking
+    }
+}

@@ -1,0 +1,229 @@
+namespace freemix.host
+
+priv fn t_parent(path: str) -> str {
+    let bytes: [u8] = path
+    let i = bytes.len()
+    while i > 0 {
+        if bytes[i - 1u64] == '/' {
+            if i == 1u64 { return "/" }
+            return "${path[0..i - 1u64]}"
+        }
+        i -= 1u64
+    }
+    ""
+}
+
+priv fn t_mkdir(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(path)?
+}
+
+priv fn t_write(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = t_parent(path)
+    if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn t_write_bytes(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = t_parent(path)
+    if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn t_link(target: str, link: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = t_parent(link)
+    if parent.len() > 0 { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.symlink(target, link)?
+}
+
+priv fn t_usb_camera_tree() -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pci = "/sys/devices/pci0000:00/0000:00:14.0"
+    let usb_dev = "${pci}/usb1/1-4"
+    let iface = "${usb_dev}/1-4:1.0"
+    t_mkdir(iface)?
+    t_write("${usb_dev}/idVendor", "046d\n")?
+    t_write("${usb_dev}/idProduct", "0825\n")?
+    t_write("${usb_dev}/manufacturer", "Logitech\n")?
+    t_write("${usb_dev}/product", "HD Pro Webcam C920\n")?
+    t_write("${usb_dev}/serial", "ABC123\n")?
+    t_write("${iface}/video4linux/video0/name", "HD Pro Webcam C920\n")?
+    t_write("${iface}/video4linux/video0/index", "0\n")?
+    t_write("${iface}/video4linux/video0/dev", "81:0\n")?
+    t_link(iface, "${iface}/video4linux/video0/device")?
+    t_link("/sys/bus/usb/drivers/uvcvideo", "${iface}/driver")?
+    t_link("${iface}/video4linux/video0", "/sys/class/video4linux/video0")?
+
+    let card_iface = "${usb_dev}/1-4:1.2"
+    let card_dir = "${card_iface}/sound/card2"
+    t_mkdir(card_dir)?
+    t_write("${card_dir}/id", "CamMic\n")?
+    t_write("${card_dir}/pcmC2D0c", "")?
+    t_link(card_iface, "${card_dir}/device")?
+    t_link(card_dir, "/sys/class/sound/card2")?
+    ()
+}
+
+test "discovers USB V4L2 node with paired ALSA capture device" {
+    provide { std.sys.MemFs } {
+        t_usb_camera_tree()?
+        let inv = discover_video_inventory("/sys")
+        assert inv.backend is .Some("v4l2")
+        assert inv.error is .None
+        assert inv.devices.len() == 1u64
+        let dev = inv.devices[0].clone()
+        assert dev.stable_key == "v4l2:usb:1-4#HD Pro Webcam C920"
+        assert dev.name == "HD Pro Webcam C920"
+        assert dev.path == "/dev/video0"
+        assert dev.driver == "uvcvideo"
+        assert dev.bus == "usb"
+        assert dev.audio is .Some("hw:CARD=CamMic,DEV=0")
+        assert dev.formats.len() == 0u64
+
+        let report = discover_video_discovery("/sys", "/dev")
+        assert report.nodes.len() == 1u64
+        let node = report.nodes[0].clone()
+        assert node.node_number == 0u64
+        assert node.index == 0u64
+        assert node.capabilities.capture_node
+        assert node.capabilities.has_device_link
+        assert node.capabilities.has_paired_audio
+        assert node.capabilities.usb_bus && !node.capabilities.pci_bus
+        assert node.capabilities.has_serial
+        assert node.capabilities.has_index_attr && node.capabilities.has_name_attr
+        assert node.vendor_id is .Some("046d")
+        assert node.product_id is .Some("0825")
+        assert node.manufacturer is .Some("Logitech")
+        assert node.product is .Some("HD Pro Webcam C920")
+        assert node.serial is .Some("ABC123")
+        assert node.audio is .Some("hw:CARD=CamMic,DEV=0")
+    }
+}
+
+test "video nodes on one bus get stable ordered ordinal keys" {
+    provide { std.sys.MemFs } {
+        let iface = "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-4/1-4:1.0"
+        t_mkdir(iface)?
+        t_write("${iface}/video4linux/video0/name", "Main\n")?
+        t_write("${iface}/video4linux/video1/name", "Meta\n")?
+        t_link(iface, "${iface}/video4linux/video0/device")?
+        t_link(iface, "${iface}/video4linux/video1/device")?
+        t_link("${iface}/video4linux/video0", "/sys/class/video4linux/video0")?
+        t_link("${iface}/video4linux/video1", "/sys/class/video4linux/video1")?
+        let inv = discover_video_inventory("/sys")
+        assert inv.devices.len() == 2u64
+        assert inv.devices[0].stable_key == "v4l2:usb:1-4#Main"
+        assert inv.devices[1].stable_key == "v4l2:usb:1-4@2#Meta"
+        assert host_video_key_text("usb:1-4", 1u64, "Main") == "v4l2:usb:1-4#Main"
+        assert host_video_key_text("usb:1-4", 2u64, "Meta") == "v4l2:usb:1-4@2#Meta"
+        let parsed = host_video_key_parse("v4l2:usb:1-4@2#Meta")
+        assert parsed is .Some(("usb:1-4", 2u64, "Meta"))
+        assert host_video_key_parse("not-a-key") is .None
+        assert host_video_key_parse("v4l2:bus@1#card") is .None
+    }
+}
+
+test "missing attributes default and malformed index files skip cleanly" {
+    provide { std.sys.MemFs } {
+        t_mkdir("/sys/class/video4linux/video1")?
+        t_write("/sys/class/video4linux/video1/index", "not-a-number\n")?
+        t_mkdir("/sys/class/video4linux/video2")?
+        t_write_bytes("/sys/class/video4linux/video2/index", [255u8, 254u8].to_vec())?
+        t_mkdir("/sys/class/video4linux/video3")?
+        t_link("/sys/class/video4linux/video3", "/sys/class/video4linux/not-video")?
+        t_write_bytes("/sys/class/video4linux/video3/name", [255u8].to_vec())?
+        let inv = discover_video_inventory("/sys")
+        assert inv.devices.len() == 1u64
+        let dev = inv.devices[0].clone()
+        assert dev.stable_key == "v4l2:video3#video3"
+        assert dev.name == "video3"
+        assert dev.path == "/dev/video3"
+        assert dev.driver == "v4l2"
+        assert dev.audio is .None
+        let report = discover_video_discovery("/sys", "/dev")
+        let node = report.nodes[0].clone()
+        assert node.node_number == 3u64
+        assert node.index == 3u64
+        assert !node.capabilities.has_device_link
+        assert !node.capabilities.has_name_attr
+        assert !node.capabilities.has_index_attr
+        assert !node.capabilities.has_paired_audio
+    }
+}
+
+test "empty or missing sysfs yields empty inventory without error" {
+    provide { std.sys.MemFs } {
+        let missing = discover_video_inventory("/sys")
+        assert missing.backend is .Some("v4l2")
+        assert missing.error is .None
+        assert missing.devices.len() == 0u64
+        t_mkdir("/sys/class/video4linux")?
+        let empty = discover_video_inventory("/sys")
+        assert empty.error is .None
+        assert empty.devices.len() == 0u64
+        t_write("/sys/class/video4linux/not-a-node/name", "ignore\n")?
+        let ignored = discover_video_inventory("/sys")
+        assert ignored.devices.len() == 0u64
+    }
+}
+
+test "list failure other than missing reports bounded error" {
+    provide { std.sys.MemFs } {
+        t_write("/sys/class/video4linux", "not a directory")?
+        let inv = discover_video_inventory("/sys")
+        assert inv.backend is .Some("v4l2")
+        assert inv.devices.len() == 0u64
+        let err = inv.error ?? ""
+        assert err.len() > 0u64
+        assert err.contains("Not a directory")
+    }
+}
+
+priv fn t_alsa_cards() -> str {
+    " 0 [PCH            ]: HDA-Intel - HDA Intel PCH\n 1 [Headset        ]: USB-Audio - USB Headset\n"
+}
+
+priv fn t_alsa_pcm() -> str {
+    "00-00: ALC892 Analog : ALC892 Analog : playback 1 : capture 1\n00-02: ALC892 Alt Analog : ALC892 Alt Analog : capture 1\n00-03: HDMI 0 : HDMI 0 : playback 1\n01-00: USB Audio : USB Audio : playback 1 : capture 1\n07-00: Ghost : Ghost : playback 1\n"
+}
+
+priv fn t_alsa_stream() -> str {
+    "Logitech USB Headset at usb-0000:00:14.0-2, full speed : USB Audio\n\nPlayback:\n  Status: Stop\n  Interface 1\n    Altset 1\n    Format: S16_LE\n    Channels: 2\n    Rates: 44100, 48000\n\nCapture:\n  Interface 2\n    Channels: 6\n"
+}
+
+test "discovers ALSA playback devices from procfs fixture" {
+    provide { std.sys.MemFs } {
+        t_write("/proc/asound/cards", t_alsa_cards())?
+        t_write("/proc/asound/pcm", t_alsa_pcm())?
+        t_write("/proc/asound/card1/stream0", t_alsa_stream())?
+        let inv = discover_audio_inventory("/proc/asound")
+        assert inv.supported
+        assert inv.error is .None
+        assert inv.devices.len() == 4u64
+        assert inv.devices[0].device == "default"
+        assert inv.devices[0].description == "System default output"
+        assert inv.devices[0].default && inv.devices[0].channels is .None
+        assert inv.devices[1].device == "plughw:CARD=Headset,DEV=0"
+        assert inv.devices[1].description == "USB Headset: USB Audio"
+        assert inv.devices[1].channels is .Some(2u64)
+        assert !inv.devices[1].default
+        assert inv.devices[2].device == "plughw:CARD=PCH,DEV=0"
+        assert inv.devices[2].description == "HDA Intel PCH: ALC892 Analog"
+        assert inv.devices[2].channels is .None
+        assert inv.devices[3].device == "plughw:CARD=PCH,DEV=3"
+        assert inv.devices[3].description == "HDA Intel PCH: HDMI 0"
+        assert inv.devices[3].channels is .None
+    }
+}
+
+test "missing ALSA cards reports source error; missing pcm lists default only" {
+    provide { std.sys.MemFs } {
+        let missing = discover_audio_inventory("/proc/asound")
+        assert missing.supported
+        assert missing.devices.len() == 0u64
+        assert missing.error is .Some("no ALSA driver is loaded (no /proc/asound)")
+        t_write("/proc/asound/cards", t_alsa_cards())?
+        let only_cards = discover_audio_inventory("/proc/asound")
+        assert only_cards.error is .None
+        assert only_cards.devices.len() == 1u64
+        assert only_cards.devices[0].device == "default"
+    }
+}

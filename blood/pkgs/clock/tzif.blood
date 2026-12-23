@@ -1,0 +1,303 @@
+/// IANA `TZif` (zoneinfo) parsing: 64-bit transitions and local-time types.
+namespace freemix.clock
+
+/// Largest `TZif` file accepted, in bytes.
+pub const MAX_TZIF_BYTES: u64 = 256 * 1024
+/// Most transitions one file may carry.
+const MAX_TRANSITIONS: u64 = 100_000
+/// Most local-time types one file may carry.
+const MAX_TYPES: u64 = 256
+/// Most abbreviation bytes one file may carry.
+const MAX_ABBREVIATIONS: u64 = 64 * 1024
+
+/// One local-time type in a `TZif` table.
+@derive(Eq, Show)
+pub struct TzifType {
+    pub offset_seconds: i32
+    pub is_dst: bool
+    pub abbreviation: str
+}
+
+/// A parsed `TZif` zone.
+@derive(Eq, Show)
+pub struct TzifZone {
+    priv transitions: Vec<i64>
+    priv transition_types: Vec<u8>
+    priv types: Vec<TzifType>
+    priv first_standard: u64
+}
+
+@derive(Eq, Show)
+pub enum TzifError {
+    TooLarge { bytes: u64, maximum: u64 }
+    Header
+    Counts
+    TypeIndex
+    AbbreviationIndex
+}
+
+pub fn TzifZone.from_bytes(bytes: Vec<u8>) -> TzifZone fails { TzifError } {
+    let length = bytes.len()
+    if length > MAX_TZIF_BYTES {
+        fail TzifError.TooLarge { bytes: length, maximum: MAX_TZIF_BYTES }
+    }
+    let cursor = Cursor { bytes: bytes.clone(), position: 0, last_u8: Option.None, last_i32: Option.None, last_i64: Option.None }
+    let (version, first) = read_header(mut cursor)?
+    let wide = false
+    let counts = first
+    if version >= '2' {
+        let skip = data_len(first, false)?
+        let skipped = cursor.take(skip)
+        if skipped is .None {
+            fail TzifError.Counts
+        }
+        let (_, second) = read_header(mut cursor)?
+        counts = second
+        wide = true
+    }
+    let transitions: Vec<i64> = Vec.with_capacity(counts.timecnt)
+    let index: u64 = 0
+    while index < counts.timecnt {
+        if wide {
+            let maybe = cursor.i64()
+            if maybe is .None { fail TzifError.Counts }
+            transitions.push(cursor.last_i64 ?? 0i64)
+        } else {
+            let maybe = cursor.i32()
+            if maybe is .None { fail TzifError.Counts }
+            transitions.push((cursor.last_i32 ?? 0i32).to_i64())
+        }
+        index += 1
+    }
+    let transition_types: Vec<u8> = Vec.with_capacity(counts.timecnt)
+    index = 0
+    while index < counts.timecnt {
+        let maybe = cursor.u8()
+        if maybe is .None { fail TzifError.Counts }
+        let t = cursor.last_u8 ?? 0u8
+        if t.to_u64() >= counts.typecnt {
+            fail TzifError.TypeIndex
+        }
+        transition_types.push(t)
+        index += 1
+    }
+    let raw_offsets: Vec<i32> = Vec.with_capacity(counts.typecnt)
+    let raw_dst: Vec<u8> = Vec.with_capacity(counts.typecnt)
+    let raw_abbrev: Vec<u8> = Vec.with_capacity(counts.typecnt)
+    index = 0
+    while index < counts.typecnt {
+        let maybe_off = cursor.i32()
+        if maybe_off is .None { fail TzifError.Counts }
+        raw_offsets.push(cursor.last_i32 ?? 0i32)
+        let maybe_dst = cursor.u8()
+        if maybe_dst is .None { fail TzifError.Counts }
+        raw_dst.push(cursor.last_u8 ?? 0u8)
+        let maybe_abbr = cursor.u8()
+        if maybe_abbr is .None { fail TzifError.Counts }
+        raw_abbrev.push(cursor.last_u8 ?? 0u8)
+        index += 1
+    }
+    let abbreviations = cursor.take(counts.charcnt) ?? fail TzifError.Counts
+    let types: Vec<TzifType> = Vec.with_capacity(counts.typecnt)
+    index = 0
+    while index < counts.typecnt {
+        let start = raw_abbrev[index].to_u64()
+        if start >= abbreviations.len() {
+            fail TzifError.AbbreviationIndex
+        }
+        let end = find_zero(abbreviations, start) ?? fail TzifError.AbbreviationIndex
+        let text = slice_to_str(abbreviations, start, end) ?? fail TzifError.AbbreviationIndex
+        types.push(TzifType {
+            offset_seconds: raw_offsets[index],
+            is_dst: raw_dst[index] != 0u8,
+            abbreviation: text,
+        })
+        index += 1
+    }
+    let first_standard: u64 = 0
+    let found = false
+    index = 0
+    while index < types.len() {
+        if !types[index].is_dst && !found {
+            first_standard = index
+            found = true
+        }
+        index += 1
+    }
+    TzifZone { transitions, transition_types, types, first_standard }
+}
+
+priv fn find_zero(bytes: Vec<u8>, start: u64) -> Option<u64> {
+    let i = start
+    while i < bytes.len() {
+        if bytes[i] == 0u8 { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn slice_to_str(bytes: Vec<u8>, start: u64, end: u64) -> Option<str> {
+    let b = std.bytes.Bytes.with_capacity(end - start)
+    let i = start
+    while i < end {
+        let v = bytes[i]
+        if v >= 128u8 { return Option.None }
+        b.push_byte(v)
+        i += 1
+    }
+    Option.Some(b.to_str() ?? "")
+}
+
+/// The local-time type in effect at `unix_seconds`.
+pub fn TzifZone.offset_at(z: TzifZone, unix_seconds: i64) -> Option<TzifType> {
+    let reached: u64 = 0
+    let i: u64 = 0
+    while i < z.transitions.len() {
+        if z.transitions[i] <= unix_seconds { reached += 1 }
+        i += 1
+    }
+    let index: u64 = if reached == 0 {
+        z.first_standard
+    } else {
+        z.transition_types[reached - 1].to_u64()
+    }
+    if index < z.types.len() {
+        Option.Some(z.types[index].clone())
+    } else if z.types.len() > 0 {
+        Option.Some(z.types[0].clone())
+    } else {
+        Option.None
+    }
+}
+
+/// The local wall-clock seconds at UTC `unix_seconds`, when representable.
+pub fn TzifZone.local_at(z: TzifZone, unix_seconds: i64) -> Option<i64> {
+    let kind = z.offset_at(unix_seconds)?
+    try { Option.Some(unix_seconds.checked_add(kind.offset_seconds.to_i64())?) } catch {
+        std.Overflow {} => Option.None
+    }
+}
+
+/// How many transitions the file carries.
+pub fn TzifZone.transition_count(z: TzifZone) -> u64 { z.transitions.len() }
+
+/// The parsed local-time types, in file order.
+pub fn TzifZone.types(z: TzifZone) -> Vec<TzifType> { z.types.clone() }
+
+priv struct Counts {
+    pub timecnt: u64
+    pub typecnt: u64
+    pub charcnt: u64
+    pub leapcnt: u64
+    pub ttisstdcnt: u64
+    pub ttisgmtcnt: u64
+}
+
+priv struct Cursor {
+    pub bytes: Vec<u8>
+    pub position: u64
+    pub last_u8: Option<u8>
+    pub last_i32: Option<i32>
+    pub last_i64: Option<i64>
+}
+
+priv fn read_header(mut c: Cursor) -> (u8, Counts) fails { TzifError } {
+    let magic_bytes = c.take(4)
+    if magic_bytes is .None { fail TzifError.Header }
+    let magic_start = c.position - 4
+    if c.bytes[magic_start] != 'T' || c.bytes[magic_start + 1] != 'Z'
+        || c.bytes[magic_start + 2] != 'i' || c.bytes[magic_start + 3] != 'f'
+    {
+        fail TzifError.Header
+    }
+    let version_maybe = c.u8()
+    if version_maybe is .None { fail TzifError.Header }
+    let version = c.last_u8 ?? 0u8
+    let padding = c.take(15)
+    if padding is .None { fail TzifError.Header }
+    let ttisgmtcnt = c.read_u32()?
+    let ttisstdcnt = c.read_u32()?
+    let leapcnt = c.read_u32()?
+    let timecnt = c.read_u32()?
+    let typecnt = c.read_u32()?
+    let charcnt = c.read_u32()?
+    if typecnt == 0 || typecnt > MAX_TYPES || timecnt > MAX_TRANSITIONS || charcnt > MAX_ABBREVIATIONS {
+        fail TzifError.Counts
+    }
+    (version, Counts {
+        timecnt: timecnt.to_u64(),
+        typecnt: typecnt.to_u64(),
+        charcnt: charcnt.to_u64(),
+        leapcnt: leapcnt.to_u64(),
+        ttisstdcnt: ttisstdcnt.to_u64(),
+        ttisgmtcnt: ttisgmtcnt.to_u64(),
+    })
+}
+
+priv fn Cursor.read_u32(mut c: Cursor) -> u32 fails { TzifError } {
+    let raw_bytes = c.take(4)
+    if raw_bytes is .None { fail TzifError.Header }
+    let p = c.position - 4
+    let v: u32 = (c.bytes[p].to_u32() << 24)
+        | (c.bytes[p + 1].to_u32() << 16)
+        | (c.bytes[p + 2].to_u32() << 8)
+        | c.bytes[p + 3].to_u32()
+    v
+}
+
+priv fn data_len(counts: Counts, wide: bool) -> u64 fails { TzifError } {
+    let time: u64 = if wide { 8 } else { 4 }
+    let leap: u64 = if wide { 12 } else { 8 }
+    counts.timecnt * time
+        + counts.timecnt
+        + counts.typecnt * 6
+        + counts.charcnt
+        + counts.leapcnt * leap
+        + counts.ttisstdcnt
+        + counts.ttisgmtcnt
+}
+
+priv fn Cursor.take(mut c: Cursor, length: u64) -> Option<Vec<u8>> {
+    if c.position + length > c.bytes.len() { return Option.None }
+    let out = c.bytes.slice(c.position, c.position + length)
+    c.position += length
+    Option.Some(out)
+}
+
+priv fn Cursor.u8(mut c: Cursor) -> Option<u8> {
+    if c.position >= c.bytes.len() { return Option.None }
+    let v = c.bytes[c.position]
+    c.position += 1
+    c.last_u8 = Option.Some(v)
+    Option.Some(v)
+}
+
+priv fn Cursor.i32(mut c: Cursor) -> Option<i32> {
+    if c.position + 4 > c.bytes.len() { return Option.None }
+    let p = c.position
+    let raw: u32 = (c.bytes[p].to_u32() << 24)
+        | (c.bytes[p + 1].to_u32() << 16)
+        | (c.bytes[p + 2].to_u32() << 8)
+        | c.bytes[p + 3].to_u32()
+    c.position += 4
+    let v = raw.to_i32()
+    c.last_i32 = Option.Some(v)
+    Option.Some(v)
+}
+
+priv fn Cursor.i64(mut c: Cursor) -> Option<i64> {
+    if c.position + 8 > c.bytes.len() { return Option.None }
+    let p = c.position
+    let hi: u32 = (c.bytes[p].to_u32() << 24)
+        | (c.bytes[p + 1].to_u32() << 16)
+        | (c.bytes[p + 2].to_u32() << 8)
+        | c.bytes[p + 3].to_u32()
+    let lo: u32 = (c.bytes[p + 4].to_u32() << 24)
+        | (c.bytes[p + 5].to_u32() << 16)
+        | (c.bytes[p + 6].to_u32() << 8)
+        | c.bytes[p + 7].to_u32()
+    c.position += 8
+    let v = (hi.to_u64() << 32 | lo.to_u64()).to_i64()
+    c.last_i64 = Option.Some(v)
+    Option.Some(v)
+}

@@ -1,0 +1,595 @@
+namespace freemix.control
+
+// ---------------------------------------------------------------------------
+// Exhaustive CommandPayload -> EngineCommand mapping tests (all 22 variants).
+// ---------------------------------------------------------------------------
+
+priv fn mt_id(value: u64) -> freemix.protocol.WireInputId {
+    freemix.protocol.WireInputId { value }
+}
+
+priv fn mt_channel(number: u8) -> freemix.protocol.WireOverlayChannelId {
+    freemix.protocol.WireOverlayChannelId { number }
+}
+
+priv fn mt_recorder(slot: u8) -> freemix.protocol.WireRecorderSlot {
+    freemix.protocol.WireRecorderSlot { value: slot }
+}
+
+priv fn mt_target(value: u64) -> freemix.protocol.WireStreamTargetId {
+    freemix.protocol.WireStreamTargetId { value }
+}
+
+priv fn mt_plan(payload: freemix.protocol.CommandPayload) -> Result<ControlCommandPlan, ControlRefusal> {
+    command_payload_to_engine_plan(payload, freemix.engine.ShowState.demo(), 7)
+}
+
+test "mapping: input catalogue commands" {
+    match mt_plan(freemix.protocol.CommandPayload.ReorderInputs {
+        inputs: [mt_id(4), mt_id(3), mt_id(2), mt_id(1)].to_vec()
+    }) {
+        .Ok(plan) => match plan.commands[0] {
+            .ReorderInputs { inputs } => {
+                assert inputs.len() == 4
+                assert inputs[0].value == 4 && inputs[3].value == 1
+            }
+            _ => assert false,
+        }
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.ReorderInputs { inputs: [mt_id(0)].to_vec() }) {
+        .Err(refusal) => assert refusal.code == "invalid_command" && refusal.issue == "invalid_input_id",
+        .Ok(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.RenameInput { input: mt_id(3), name: "Wide".clone() }) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.RenameInput {
+            input: freemix.types.InputId { value: 3 }
+            name: "Wide".clone()
+        },
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.RemoveInput { input: mt_id(2) }) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.RemoveInput {
+            input: freemix.types.InputId { value: 2 }
+        },
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.AddInput {
+        input: mt_id(9)
+        name: "Nine".clone()
+        source: freemix.protocol.LiveInputSource.Solid { red: 10, green: 20, blue: 30, alpha: 255 }
+    }) {
+        .Ok(plan) => match plan.commands[0] {
+            .AddInput { input, name, source } => {
+                assert input.value == 9 && name == "Nine"
+                assert source == freemix.engine.EngineInputSource.Color { r: 10, g: 20, b: 30, a: 255 }
+            }
+            _ => assert false,
+        }
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.AddInput {
+        input: mt_id(10)
+        name: "Bars".clone()
+        source: freemix.protocol.LiveInputSource.Bars
+    }) {
+        .Ok(plan) => match plan.commands[0] {
+            .AddInput { source, .. } => assert source == freemix.engine.EngineInputSource.Bars,
+            _ => assert false,
+        }
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.AddInput {
+        input: mt_id(11)
+        name: "Net".clone()
+        source: freemix.protocol.LiveInputSource.NetworkStream { url: "rtsp://cam/live".clone() }
+    }) {
+        .Ok(plan) => match plan.commands[0] {
+            .AddInput { source, .. } => assert source == freemix.engine.EngineInputSource.Network { url: "rtsp://cam/live".clone() },
+            _ => assert false,
+        }
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.AddInput {
+        input: mt_id(12)
+        name: "Cam".clone()
+        source: freemix.protocol.LiveInputSource.Capture { device: "usb:0".clone() }
+    }) {
+        .Ok(plan) => match plan.commands[0] {
+            .AddInput { source, .. } => assert source == freemix.engine.EngineInputSource.Device { stable_key: "usb:0".clone() },
+            _ => assert false,
+        }
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.AddInput {
+        input: mt_id(13)
+        name: "SysAudio".clone()
+        source: freemix.protocol.LiveInputSource.SystemAudio { device: "default".clone() }
+    }) {
+        .Ok(plan) => match plan.commands[0] {
+            .AddInput { source, .. } => assert source == freemix.engine.EngineInputSource.Device {
+                stable_key: "system-audio:default".clone()
+            },
+            _ => assert false,
+        }
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.AddInput {
+        input: mt_id(14)
+        name: "Image".clone()
+        source: freemix.protocol.LiveInputSource.Image { uri: "asset://img/logo.png".clone() }
+    }) {
+        .Ok(plan) => match plan.commands[0] {
+            .AddInput { source, .. } => assert source == freemix.engine.EngineInputSource.Media {
+                asset_uri: "asset://img/logo.png".clone()
+            },
+            _ => assert false,
+        }
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.AddInput {
+        input: mt_id(15)
+        name: "Replay".clone()
+        source: freemix.protocol.LiveInputSource.Replay
+    }) {
+        .Ok(plan) => match plan.commands[0] {
+            .AddInput { source, .. } => assert source == freemix.engine.EngineInputSource.Replay,
+            _ => assert false,
+        }
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.AddInput {
+        input: mt_id(16)
+        name: "Feed".clone()
+        source: freemix.protocol.LiveInputSource.ProgramFeed
+    }) {
+        .Err(refusal) => assert refusal.code == "unsupported_command" && refusal.issue == "program_feed_unsupported",
+        .Ok(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.AddInput {
+        input: mt_id(17)
+        name: "PreviewFeed".clone()
+        source: freemix.protocol.LiveInputSource.PreviewFeed
+    }) {
+        .Err(refusal) => assert refusal.code == "unsupported_command" && refusal.issue == "preview_feed_unsupported",
+        .Ok(_) => assert false,
+    }
+}
+
+test "mapping: switching fade transition overlay fade-to-black and recorders" {
+    match mt_plan(freemix.protocol.CommandPayload.SelectPreview { input: mt_id(4) }) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.SelectPreview {
+            input: freemix.types.InputId { value: 4 }
+        },
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.Cut) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.Cut,
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.Fade { duration_frames: 30 }) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.Fade { duration_frames: 30 },
+        .Err(_) => assert false,
+    }
+    let kinds = [
+        freemix.protocol.AutoTransitionKind.Fade,
+        freemix.protocol.AutoTransitionKind.AlphaFade,
+        freemix.protocol.AutoTransitionKind.Wipe,
+        freemix.protocol.AutoTransitionKind.VerticalWipe,
+        freemix.protocol.AutoTransitionKind.Slide,
+        freemix.protocol.AutoTransitionKind.VerticalSlide,
+        freemix.protocol.AutoTransitionKind.Zoom,
+        freemix.protocol.AutoTransitionKind.Fly,
+        freemix.protocol.AutoTransitionKind.FlyRotate,
+        freemix.protocol.AutoTransitionKind.Cube,
+        freemix.protocol.AutoTransitionKind.CubeZoom,
+        freemix.protocol.AutoTransitionKind.CrossZoom,
+        freemix.protocol.AutoTransitionKind.Merge,
+    ].to_vec()
+    for kind in kinds {
+        match mt_plan(freemix.protocol.CommandPayload.Transition { kind: kind.clone(), duration_frames: 12 }) {
+            .Ok(plan) => match plan.commands[0] {
+                .Transition { kind: engine_kind, duration_frames } => {
+                    assert duration_frames == 12
+                    assert engine_kind == auto_transition_kind(kind.clone())
+                }
+                _ => assert false,
+            }
+            .Err(_) => assert false,
+        }
+    }
+    match mt_plan(freemix.protocol.CommandPayload.SetFadeToBlack { active: true, duration_frames: 24 }) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.SetFadeToBlack {
+            active: true
+            duration_frames: 24
+        },
+        .Err(_) => assert false,
+    }
+    // Overlay off, take, update, configure+fade, invalid source, invalid channel.
+    match mt_plan(freemix.protocol.CommandPayload.SetOverlay {
+        channel: mt_channel(1)
+        source: Option.None
+        active: false
+        duration_frames: 1
+    }) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.OverlayOff { channel: 1 },
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.SetOverlay {
+        channel: mt_channel(2)
+        source: Option.Some(mt_id(3))
+        active: true
+        duration_frames: 1
+    }) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.TakeOverlay {
+            channel: 2
+            source: freemix.types.InputId { value: 3 }
+        },
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.SetOverlay {
+        channel: mt_channel(2)
+        source: Option.Some(mt_id(3))
+        active: true
+        duration_frames: 10
+    }) {
+        .Ok(plan) => {
+            assert plan.commands.len() == 2
+            assert plan.commands[0] == freemix.engine.EngineCommand.ConfigureOverlayTransition {
+                channel: 2
+                transition: .Fade
+                duration_frames: 10
+            }
+            assert plan.commands[1] == freemix.engine.EngineCommand.TakeOverlay {
+                channel: 2
+                source: freemix.types.InputId { value: 3 }
+            }
+        }
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.SetOverlay {
+        channel: mt_channel(0)
+        source: Option.Some(mt_id(3))
+        active: true
+        duration_frames: 1
+    }) {
+        .Err(refusal) => assert refusal.code == "invalid_command" && refusal.issue == "invalid_overlay_channel",
+        .Ok(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.SetOverlay {
+        channel: mt_channel(1)
+        source: Option.None
+        active: true
+        duration_frames: 1
+    }) {
+        .Err(refusal) => assert refusal.code == "invalid_command" && refusal.issue == "missing_overlay_source",
+        .Ok(_) => assert false,
+    }
+    // Already showing source on channel 1 -> UpdateOverlay.
+    let show = freemix.engine.ShowState.demo()
+    show.switcher.overlays[0].source = Option.Some(freemix.types.InputId { value: 2 })
+    show.switcher.overlays[0].active = true
+    match command_payload_to_engine_plan(
+        freemix.protocol.CommandPayload.SetOverlay {
+            channel: mt_channel(1)
+            source: Option.Some(mt_id(2))
+            active: true
+            duration_frames: 1
+        },
+        show,
+        0,
+    ) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.UpdateOverlay {
+            channel: 1
+            source: freemix.types.InputId { value: 2 }
+        },
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.RecordStart { recorder: mt_recorder(1) }) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.RecordStart { recorder: 1 },
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.RecordStop { recorder: mt_recorder(2) }) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.RecordStop { recorder: 2 },
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.RecordStart { recorder: mt_recorder(0) }) {
+        .Err(refusal) => assert refusal.issue == "invalid_recorder_slot",
+        .Ok(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.StreamStart { target: mt_target(5) }) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.StreamStart { target: 5 },
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.StreamStop { target: mt_target(5) }) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.StreamStop { target: 5 },
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.StreamStart { target: mt_target(0) }) {
+        .Err(refusal) => assert refusal.issue == "invalid_stream_target",
+        .Ok(_) => assert false,
+    }
+    // Single-command façade.
+    match command_payload_to_engine(freemix.protocol.CommandPayload.Cut, freemix.engine.ShowState.demo(), 7) {
+        .Ok(command) => assert command == freemix.engine.EngineCommand.Cut,
+        .Err(_) => assert false,
+    }
+    match command_payload_to_engine(freemix.protocol.CommandPayload.SetOverlay {
+        channel: mt_channel(1)
+        source: Option.Some(mt_id(2))
+        active: true
+        duration_frames: 5
+    }, freemix.engine.ShowState.demo(), 7) {
+        .Ok(command) => match command {
+            .TakeOverlay { channel, source } => assert channel == 1 && source.value == 2,
+            _ => assert false,
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "mapping: page navigate playlist replay reel and scripts" {
+    match mt_plan(freemix.protocol.CommandPayload.PageNavigate {
+        input: mt_id(1)
+        navigation: freemix.protocol.PagedNavigation.Next
+    }) {
+        .Err(refusal) => assert refusal.code == "unsupported_command" && refusal.issue == "paged_unsupported",
+        .Ok(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.Playlist {
+        operation: freemix.protocol.PlaylistOperation.Start {
+            at: freemix.protocol.PlaylistStart.Now
+            from: Option.None
+        }
+    }) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.PlaylistControl {
+            operation: .Start
+            frame: 7
+        },
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.Playlist {
+        operation: freemix.protocol.PlaylistOperation.Start {
+            at: freemix.protocol.PlaylistStart.Now
+            from: Option.Some(9)
+        }
+    }) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.PlaylistControl {
+            operation: .Jump { entry: 9 }
+            frame: 7
+        },
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.Playlist {
+        operation: freemix.protocol.PlaylistOperation.Start {
+            at: freemix.protocol.PlaylistStart.After { frames: 30 }
+            from: Option.None
+        }
+    }) {
+        .Err(refusal) => assert refusal.issue == "scheduled_playlist_start_unsupported",
+        .Ok(_) => assert false,
+    }
+    let playlist_ops = [
+        freemix.protocol.PlaylistOperation.Stop,
+        freemix.protocol.PlaylistOperation.Pause,
+        freemix.protocol.PlaylistOperation.Resume,
+        freemix.protocol.PlaylistOperation.Next,
+        freemix.protocol.PlaylistOperation.Previous,
+        freemix.protocol.PlaylistOperation.Jump { entry: 4 },
+    ].to_vec()
+    for op in playlist_ops {
+        match mt_plan(freemix.protocol.CommandPayload.Playlist { operation: op.clone() }) {
+            .Ok(plan) => match plan.commands[0] {
+                .PlaylistControl { operation: engine_op, frame } => {
+                    assert frame == 7
+                    match (op.clone(), engine_op) {
+                        (.Stop, .Stop) => ()
+                        (.Pause, .Pause) => ()
+                        (.Resume, .Resume) => ()
+                        (.Next, .Next) => ()
+                        (.Previous, .Previous) => ()
+                        (.Jump { entry: a }, .Jump { entry: b }) => assert a == b
+                        _ => assert false,
+                    }
+                }
+                _ => assert false,
+            }
+            .Err(_) => assert false,
+        }
+    }
+    // Replay operations.
+    let replay_show = freemix.engine.ShowState.demo()
+    replay_show.replay.duration_ms = 1_000
+    replay_show.replay.position_ms = 100
+    match command_payload_to_engine_plan(
+        freemix.protocol.CommandPayload.Replay {
+            operation: freemix.protocol.ReplayOperation.Play {
+                input: mt_id(1)
+                speed: freemix.protocol.ReplaySpeed.Full
+            }
+        },
+        replay_show.clone(),
+        0,
+    ) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.ReplayControl { operation: .Play },
+        .Err(_) => assert false,
+    }
+    match command_payload_to_engine_plan(
+        freemix.protocol.CommandPayload.Replay {
+            operation: freemix.protocol.ReplayOperation.Play {
+                input: mt_id(1)
+                speed: freemix.protocol.ReplaySpeed.Half
+            }
+        },
+        replay_show.clone(),
+        0,
+    ) {
+        .Err(refusal) => assert refusal.issue == "replay_speed_unsupported",
+        .Ok(_) => assert false,
+    }
+    match command_payload_to_engine_plan(
+        freemix.protocol.CommandPayload.Replay {
+            operation: freemix.protocol.ReplayOperation.Pause { input: mt_id(1) }
+        },
+        replay_show.clone(),
+        0,
+    ) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.ReplayControl { operation: .Pause },
+        .Err(_) => assert false,
+    }
+    match command_payload_to_engine_plan(
+        freemix.protocol.CommandPayload.Replay {
+            operation: freemix.protocol.ReplayOperation.Step { input: mt_id(1), frames: 5 }
+        },
+        replay_show.clone(),
+        0,
+    ) {
+        .Ok(plan) => match plan.commands[0] {
+            .ReplayControl { operation: .Seek { position_ms } } => assert position_ms == 100 + 5 * 33,
+            _ => assert false,
+        }
+        .Err(_) => assert false,
+    }
+    match command_payload_to_engine_plan(
+        freemix.protocol.CommandPayload.Replay {
+            operation: freemix.protocol.ReplayOperation.Live { input: mt_id(1), live: true }
+        },
+        replay_show.clone(),
+        0,
+    ) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.ReplayControl { operation: .GoLive },
+        .Err(_) => assert false,
+    }
+    match command_payload_to_engine_plan(
+        freemix.protocol.CommandPayload.Replay {
+            operation: freemix.protocol.ReplayOperation.Live { input: mt_id(1), live: false }
+        },
+        replay_show.clone(),
+        0,
+    ) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.ReplayControl { operation: .SetMode { mode: .ReplayOutput } },
+        .Err(_) => assert false,
+    }
+    match command_payload_to_engine_plan(
+        freemix.protocol.CommandPayload.Replay {
+            operation: freemix.protocol.ReplayOperation.MarkIn
+        },
+        replay_show.clone(),
+        0,
+    ) {
+        .Err(refusal) => assert refusal.issue == "replay_event_operation_unsupported",
+        .Ok(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.Replay {
+        operation: freemix.protocol.ReplayOperation.Configure {
+            settings: freemix.protocol.ReplaySettings.default()
+        }
+    }) {
+        .Err(refusal) => assert refusal.issue == "replay_configure_unsupported",
+        .Ok(_) => assert false,
+    }
+    // Reel commands all honest unsupported.
+    let reel_ops = [
+        freemix.protocol.ReelOperation.Set { spec: freemix.protocol.ReelSpec { id: 1, name: "Reel".clone(), clips: [], music: Option.None } },
+        freemix.protocol.ReelOperation.Delete { reel: 1 },
+        freemix.protocol.ReelOperation.Export { job: 1, reel: 1, destination: "/tmp/out.mp4".clone() },
+        freemix.protocol.ReelOperation.CancelExport { job: 1 },
+        freemix.protocol.ReelOperation.ForgetExport { job: 1 },
+    ].to_vec()
+    for op in reel_ops {
+        match mt_plan(freemix.protocol.CommandPayload.Reel { operation: op.clone() }) {
+            .Err(refusal) => assert refusal.code == "unsupported_command" && refusal.issue == "reel_unsupported",
+            .Ok(_) => assert false,
+        }
+    }
+    // Scripts.
+    match mt_plan(freemix.protocol.CommandPayload.SetScript {
+        script: 3
+        spec: freemix.protocol.ScriptSpec { name: "Run".clone(), source: "cut".clone() }
+        position: Option.None
+    }) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.SetScript {
+            script: 3
+            name: "Run".clone()
+            source: "cut".clone()
+        },
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.SetScript {
+        script: 3
+        spec: freemix.protocol.ScriptSpec { name: "Run".clone(), source: "cut".clone() }
+        position: Option.Some(1)
+    }) {
+        .Err(refusal) => assert refusal.issue == "script_position_unsupported",
+        .Ok(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.RemoveScript { script: 3 }) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.RemoveScript { script: 3 },
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.RunScript { script: 3 }) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.RunScript { script: 3, frame: 7 },
+        .Err(_) => assert false,
+    }
+    match mt_plan(freemix.protocol.CommandPayload.StopScript { runs: [4u64, 5u64].to_vec() }) {
+        .Ok(plan) => assert plan.commands[0] == freemix.engine.EngineCommand.StopScript {
+            runs: [4u64, 5u64].to_vec()
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "mapping: protocol roles clamp to auth permission meet and table is documented" {
+    assert protocol_role_to_auth_role(.Viewer) == Option.Some(freemix.auth.Role.Viewer)
+    assert protocol_role_to_auth_role(.Graphics) == Option.Some(freemix.auth.Role.Graphics)
+    assert protocol_role_to_auth_role(.Audio) == Option.Some(freemix.auth.Role.Audio)
+    assert protocol_role_to_auth_role(.Replay) == Option.None
+    assert protocol_role_to_auth_role(.Operator) == Option.Some(freemix.auth.Role.Operator)
+    assert protocol_role_to_auth_role(.Admin) == Option.Some(freemix.auth.Role.Admin)
+
+    assert clamped_handshake_role(.Viewer, .Admin) == Option.Some(freemix.protocol.Role.Viewer)
+    assert clamped_handshake_role(.Audio, .Operator) == Option.Some(freemix.protocol.Role.Audio)
+    assert clamped_handshake_role(.Operator, .Admin) == Option.Some(freemix.protocol.Role.Operator)
+    assert clamped_handshake_role(.Operator, .Graphics) == Option.Some(freemix.protocol.Role.Viewer)
+    assert clamped_handshake_role(.Graphics, .Operator) == Option.Some(freemix.protocol.Role.Viewer)
+    assert clamped_handshake_role(.Graphics, .Graphics) == Option.Some(freemix.protocol.Role.Graphics)
+    assert clamped_handshake_role(.Admin, .Admin) == Option.Some(freemix.protocol.Role.Admin)
+    assert clamped_handshake_role(.Admin, .Audio) == Option.Some(freemix.protocol.Role.Audio)
+    assert clamped_handshake_role(.Admin, .Viewer) == Option.Some(freemix.protocol.Role.Viewer)
+    assert clamped_handshake_role(.Replay, .Viewer) == Option.None
+    assert clamped_handshake_role(.Admin, .Replay) == Option.None
+
+    let viewer = role_permission_tokens(.Viewer)
+    assert viewer.len() == 1 && viewer[0] == "view_status"
+    let operator = role_permission_tokens(.Operator)
+    assert operator.len() == 4
+    assert operator.contains("select_preview".clone())
+    assert operator.contains("transition".clone())
+    assert operator.contains("control_audio".clone())
+    assert !operator.contains("edit_project".clone())
+    let admin = role_permission_tokens(.Admin)
+    assert admin.len() == 6
+    assert admin.contains("manage_users".clone())
+    assert role_permission_tokens(.Replay).len() == 0
+
+    // Source-faithful command permission matrix.
+    let cut = freemix.protocol.CommandPayload.Cut
+    let preview = freemix.protocol.CommandPayload.SelectPreview { input: mt_id(2) }
+    let rename = freemix.protocol.CommandPayload.RenameInput { input: mt_id(2), name: "X".clone() }
+    let run_script = freemix.protocol.CommandPayload.RunScript { script: 1 }
+    assert !payload_permitted_for_role(.Viewer, cut.clone())
+    assert !payload_permitted_for_role(.Viewer, preview.clone())
+    assert !payload_permitted_for_role(.Viewer, rename.clone())
+    assert !payload_permitted_for_role(.Audio, cut.clone())
+    assert !payload_permitted_for_role(.Audio, preview.clone())
+    assert !payload_permitted_for_role(.Graphics, cut.clone())
+    assert payload_permitted_for_role(.Graphics, rename.clone())
+    assert payload_permitted_for_role(.Operator, cut.clone())
+    assert payload_permitted_for_role(.Operator, preview.clone())
+    assert !payload_permitted_for_role(.Operator, rename.clone())
+    assert payload_permitted_for_role(.Operator, run_script.clone())
+    assert payload_permitted_for_role(.Admin, cut.clone())
+    assert payload_permitted_for_role(.Admin, rename.clone())
+    assert payload_permitted_for_role(.Admin, run_script.clone())
+    assert !payload_permitted_for_role(.Replay, preview.clone())
+}

@@ -1,0 +1,365 @@
+namespace freemix.presentations
+
+// Pure-Blood ZIP reader for presentation packages.
+//
+// Finds entries through the central directory, reads the local header for
+// the data offset, supports stored (method 0) entries and deflated
+// (method 8) entries via `std.compress.deflate` raw inflate (pure Blood,
+// no FFI). Other compression methods fail cleanly with
+// `ZipError.UnsupportedCompression`. All reads are bounded by caller caps.
+
+@derive(Eq, Show)
+pub enum ZipError {
+    NotAZip
+    Truncated
+    MalformedDirectory
+    InvalidName
+    Encrypted { entry: str }
+    UnsupportedCompression { method: u16 }
+    InflateFailed { entry: str }
+    MissingLocalHeader { entry: str }
+}
+
+pub fn ZipError.message(e: ZipError) -> str {
+    match e {
+        .NotAZip => "not a zip package"
+        .Truncated => "the zip package is truncated"
+        .MalformedDirectory => "the zip central directory is malformed"
+        .InvalidName => "a zip entry name is not UTF-8"
+        .Encrypted { entry } => "zip entry ${entry} is encrypted"
+        .UnsupportedCompression { method } => "zip compression method ${method} is not supported"
+        .InflateFailed { entry } => "zip entry ${entry} cannot be inflated"
+        .MissingLocalHeader { entry } => "zip entry ${entry} has no readable local header"
+    }
+}
+
+pub const ZIP_METHOD_STORED: u16 = 0
+pub const ZIP_METHOD_DEFLATED: u16 = 8
+pub const ZIP_LOCAL_SIGNATURE: u32 = 0x0403_4b50
+pub const ZIP_CENTRAL_SIGNATURE: u32 = 0x0201_4b50
+pub const ZIP_EOCD_SIGNATURE: u32 = 0x0605_4b50
+
+@derive(Copy, Eq, Show)
+pub struct ZipEntryMeta {
+    pub method: u16,
+    pub flags: u16,
+    pub crc32: u32,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
+    pub local_header_offset: u64,
+}
+
+@derive(Eq, Show)
+pub struct ZipNamedEntry {
+    pub name: str,
+    pub meta: ZipEntryMeta,
+}
+
+@derive(Eq, Show)
+pub struct ZipArchive {
+    pub bytes: Vec<u8>,
+    pub entries: Vec<ZipNamedEntry>,
+}
+
+fn u16_at(bytes: [u8], at: u64) -> u16 {
+    std.bytes.load_u16_le(bytes, at)
+}
+
+fn u32_at(bytes: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(bytes, at)
+}
+
+fn has_bytes(bytes: [u8], at: u64, count: u64) -> bool {
+    at <= bytes.len() && bytes.len() - at >= count
+}
+
+// Standard IEEE 802.3 CRC-32 (same polynomial as zip).
+pub fn crc32(bytes: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFF
+    for b in bytes {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8 {
+            if crc & 1 == 1 {
+                crc = (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc = crc >> 1
+            }
+        }
+    }
+    return crc ^ 0xFFFF_FFFF
+}
+
+// Opens a zip archive from its bytes and indexes its central directory.
+pub fn open_zip(bytes: [u8]) -> ZipArchive fails { ZipError } {
+    let len = bytes.len()
+    if len < 22 { fail ZipError.NotAZip }
+    let max_back = if len - 22 > 65_535 { 65_535 } else { len - 22 }
+    let eocd: Option<u64> = .None
+    let back: u64 = 0
+    while back <= max_back {
+        let pos = len - 22 - back
+        if u32_at(bytes, pos) == ZIP_EOCD_SIGNATURE {
+            let comment_len = u16_at(bytes, pos + 20).to_u64()
+            if pos + 22 + comment_len == len {
+                eocd = .Some(pos)
+                break
+            }
+        }
+        back += 1
+    }
+    let eocd_at = match eocd {
+        .Some(v) => v
+        .None => { fail ZipError.NotAZip }
+    }
+    let total_entries = u16_at(bytes, eocd_at + 10).to_u64()
+    let cd_size = u32_at(bytes, eocd_at + 12).to_u64()
+    let cd_offset = u32_at(bytes, eocd_at + 16).to_u64()
+    if total_entries == 65_535 || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
+        fail ZipError.MalformedDirectory
+    }
+    if !has_bytes(bytes, cd_offset, cd_size) || cd_offset + cd_size > eocd_at {
+        fail ZipError.MalformedDirectory
+    }
+    let entries: Vec<ZipNamedEntry> = []
+    let cursor = cd_offset
+    let i: u64 = 0
+    while i < total_entries {
+        if !has_bytes(bytes, cursor, 46) { fail ZipError.MalformedDirectory }
+        if u32_at(bytes, cursor) != ZIP_CENTRAL_SIGNATURE { fail ZipError.MalformedDirectory }
+        let flags = u16_at(bytes, cursor + 8)
+        let method = u16_at(bytes, cursor + 10)
+        let crc = u32_at(bytes, cursor + 16)
+        let comp = u32_at(bytes, cursor + 20).to_u64()
+        let uncomp = u32_at(bytes, cursor + 24).to_u64()
+        let name_len = u16_at(bytes, cursor + 28).to_u64()
+        let extra_len = u16_at(bytes, cursor + 30).to_u64()
+        let comment_len = u16_at(bytes, cursor + 32).to_u64()
+        let local_offset = u32_at(bytes, cursor + 42).to_u64()
+        let name_at = cursor + 46
+        if !has_bytes(bytes, name_at, name_len) { fail ZipError.MalformedDirectory }
+        let name_slice = bytes[name_at..name_at + name_len]
+        let decoded: Result<str, std.Malformed> = try std.text.from_utf8_slice(name_slice)
+        let name = match decoded {
+            .Ok(v) => v.clone()
+            .Err(_) => { fail ZipError.InvalidName }
+        }
+        if flags & 1 != 0 { fail ZipError.Encrypted { entry: name } }
+        entries.push(ZipNamedEntry {
+            name,
+            meta: ZipEntryMeta {
+                method,
+                flags,
+                crc32: crc,
+                compressed_size: comp,
+                uncompressed_size: uncomp,
+                local_header_offset: local_offset,
+            },
+        })
+        cursor = name_at + name_len + extra_len + comment_len
+        if cursor > len { fail ZipError.MalformedDirectory }
+        i += 1
+    }
+    return ZipArchive { bytes: bytes.to_vec(), entries }
+}
+
+pub fn ZipArchive.entry(a: ZipArchive, name: str) -> Option<ZipEntryMeta> {
+    for e in a.entries {
+        if e.name == name { return .Some(e.meta) }
+    }
+    return .None
+}
+
+pub fn ZipArchive.has_entry(a: ZipArchive, name: str) -> bool {
+    for e in a.entries {
+        if e.name == name { return true }
+    }
+    return false
+}
+
+// Reads at most `cap` uncompressed bytes of entry `name`, or `.None` when
+// the archive has no such entry.
+pub fn ZipArchive.read_entry(a: ZipArchive, name: str, cap: u64) -> Option<Vec<u8>> fails { ZipError } {
+    let meta = match ZipArchive.entry(a, name) {
+        .Some(m) => m
+        .None => { return .None }
+    }
+    let len = a.bytes.len()
+    let off = meta.local_header_offset
+    if !has_bytes(a.bytes, off, 30) { fail ZipError.MissingLocalHeader { entry: name.clone() } }
+    if u32_at(a.bytes, off) != ZIP_LOCAL_SIGNATURE { fail ZipError.MissingLocalHeader { entry: name.clone() } }
+    let local_name_len = u16_at(a.bytes, off + 26).to_u64()
+    let local_extra_len = u16_at(a.bytes, off + 28).to_u64()
+    let data_at = off + 30 + local_name_len + local_extra_len
+    if !has_bytes(a.bytes, data_at, meta.compressed_size) { fail ZipError.Truncated }
+    let data_end = data_at + meta.compressed_size
+    if meta.method == ZIP_METHOD_STORED {
+        let available = meta.compressed_size
+        let take = if available > cap { cap } else { available }
+        let out: Vec<u8> = []
+        for i in 0..take { out.push(a.bytes[data_at + i]) }
+        return .Some(out)
+    }
+    if meta.method == ZIP_METHOD_DEFLATED {
+        let input = a.bytes[data_at..data_end].to_vec()
+        let options = std.compress.deflate.Options { max_out: cap }
+        let out: Vec<u8> = []
+        let inflate_result: Result<std.compress.deflate.InflatePrefix, std.compress.deflate.Error> = try std.compress.deflate.inflate_prefix_into(input.view_of(), options, std.compress.deflate.WINDOW, mut out)
+        let status = match inflate_result {
+            .Ok(v) => v
+            .Err(_) => { fail ZipError.InflateFailed { entry: name.clone() } }
+        }
+        match status {
+            .Complete { .. } => return .Some(out),
+            .PrefixReached { .. } => return .Some(out),
+            .NeedInput { .. } => { fail ZipError.Truncated }
+        }
+    }
+    fail ZipError.UnsupportedCompression { method: meta.method }
+}
+
+// Writes a stored-method zip package in memory (used by samples/tests).
+// `parts` are `(name, body)` pairs in order.
+pub fn write_stored_zip(parts: Vec<(str, str)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let central = std.bytes.Bytes.new()
+    let names: Vec<str> = []
+    let crcs: Vec<u32> = []
+    let sizes: Vec<u64> = []
+    let offsets: Vec<u64> = []
+    let count = parts.len()
+    for i in 0..parts.len() {
+        let name = parts[i].0.clone()
+        let body = parts[i].1.clone()
+        let data = std.bytes.of_str(body)
+        let crc = crc32(data.view_of())
+        let size = body.len()
+        let name_len = name.len().to_u16()
+        let offset = out.len()
+        names.push(name.clone())
+        crcs.push(crc)
+        sizes.push(size)
+        offsets.push(offset)
+
+        out.push_u32_le(ZIP_LOCAL_SIGNATURE)
+        out.push_u16_le(20)
+        out.push_u16_le(0)
+        out.push_u16_le(ZIP_METHOD_STORED)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u32_le(crc)
+        out.push_u32_le(size.to_u32())
+        out.push_u32_le(size.to_u32())
+        out.push_u16_le(name_len)
+        out.push_u16_le(0)
+        out.push_str(name)
+        out.push_bytes(data.view_of())
+    }
+    let cd_offset = out.len()
+    for i in 0..count {
+        let name = names[i]
+        central.push_u32_le(ZIP_CENTRAL_SIGNATURE)
+        central.push_u16_le(20)
+        central.push_u16_le(20)
+        central.push_u16_le(0)
+        central.push_u16_le(ZIP_METHOD_STORED)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u32_le(crcs[i])
+        central.push_u32_le(sizes[i].to_u32())
+        central.push_u32_le(sizes[i].to_u32())
+        central.push_u16_le(name.len().to_u16())
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u32_le(0)
+        central.push_u32_le(offsets[i].to_u32())
+        central.push_str(name)
+    }
+    let cd_size = central.len()
+    out.push_bytes(central.view_of())
+    out.push_u32_le(ZIP_EOCD_SIGNATURE)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(count.to_u16())
+    out.push_u16_le(count.to_u16())
+    out.push_u32_le(cd_size.to_u32())
+    out.push_u32_le(cd_offset.to_u32())
+    out.push_u16_le(0)
+    return std.bytes.Bytes.into_vec(move out)
+}
+
+// Writes a deflated-method zip package in memory using the pure-Blood
+// deflate encoder. `parts` are `(name, body)` pairs in order.
+pub fn write_deflated_zip(parts: Vec<(str, str)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let central = std.bytes.Bytes.new()
+    let names: Vec<str> = []
+    let crcs: Vec<u32> = []
+    let comp_sizes: Vec<u64> = []
+    let raw_sizes: Vec<u64> = []
+    let offsets: Vec<u64> = []
+    let count = parts.len()
+    for i in 0..parts.len() {
+        let name = parts[i].0.clone()
+        let body = parts[i].1.clone()
+        let data = std.bytes.of_str(body)
+        let crc = crc32(data.view_of())
+        let raw_size = body.len()
+        let compressed = std.compress.deflate.deflate(data.view_of())
+        let comp_size = compressed.len()
+        let offset = out.len()
+        names.push(name.clone())
+        crcs.push(crc)
+        comp_sizes.push(comp_size)
+        raw_sizes.push(raw_size)
+        offsets.push(offset)
+
+        out.push_u32_le(ZIP_LOCAL_SIGNATURE)
+        out.push_u16_le(20)
+        out.push_u16_le(0)
+        out.push_u16_le(ZIP_METHOD_DEFLATED)
+        out.push_u16_le(0)
+        out.push_u16_le(0)
+        out.push_u32_le(crc)
+        out.push_u32_le(comp_size.to_u32())
+        out.push_u32_le(raw_size.to_u32())
+        out.push_u16_le(name.len().to_u16())
+        out.push_u16_le(0)
+        out.push_str(name)
+        out.push_bytes(compressed.view_of())
+    }
+    let cd_offset = out.len()
+    for i in 0..count {
+        let name = names[i]
+        central.push_u32_le(ZIP_CENTRAL_SIGNATURE)
+        central.push_u16_le(20)
+        central.push_u16_le(20)
+        central.push_u16_le(0)
+        central.push_u16_le(ZIP_METHOD_DEFLATED)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u32_le(crcs[i])
+        central.push_u32_le(comp_sizes[i].to_u32())
+        central.push_u32_le(raw_sizes[i].to_u32())
+        central.push_u16_le(name.len().to_u16())
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u32_le(0)
+        central.push_u32_le(offsets[i].to_u32())
+        central.push_str(name)
+    }
+    let cd_size = central.len()
+    out.push_bytes(central.view_of())
+    out.push_u32_le(ZIP_EOCD_SIGNATURE)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(count.to_u16())
+    out.push_u16_le(count.to_u16())
+    out.push_u32_le(cd_size.to_u32())
+    out.push_u32_le(cd_offset.to_u32())
+    out.push_u16_le(0)
+    return std.bytes.Bytes.into_vec(move out)
+}

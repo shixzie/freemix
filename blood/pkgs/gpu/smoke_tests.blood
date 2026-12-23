@@ -1,0 +1,8 @@
+namespace freemix.gpu
+
+test "smoke gpu primitives import" {
+    let layout = gpu.RowLayout.new(4u32, 2u32, 4u32, 256u32)
+    let .Some(l) = layout else { return }
+    assert l.aligned_bpr() == 256u64
+    assert l.total_bytes() == 512u64
+}

@@ -1,0 +1,484 @@
+namespace freemix.presentations
+
+// Document sources for document inputs: format detection, PDF metadata,
+// document info, rendered-page math, and typed errors.
+//
+// Ported from `crates/features/fm-presentations/src/document.rs` and
+// `fm-types/src/paged.rs`. PDF rendering itself (hayro in the Rust crate)
+// is outside pure Blood; metadata probing, page fitting, compositing
+// geometry, and `decode_pdf_text` are ported.
+
+pub const MAX_DOCUMENT_BYTES: u64 = 512 * 1024 * 1024
+pub const MAX_RENDER_SIDE: u64 = 8_192
+pub const CONVERTER_UNAVAILABLE: str = "install LibreOffice on the server or export the presentation to PDF"
+pub const KEYNOTE_UNSUPPORTED: str = "export the Keynote presentation to PDF (File > Export To > PDF)"
+
+@derive(Copy, Eq, Hash, Ord, Show, std.Json)
+pub enum DocumentFormat {
+    Pdf
+    Pptx
+    Odp
+    Keynote
+}
+
+pub fn DocumentFormat.token(f: DocumentFormat) -> str {
+    match f {
+        .Pdf => "pdf"
+        .Pptx => "pptx"
+        .Odp => "odp"
+        .Keynote => "key"
+    }
+}
+
+pub fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { return b + 32 }
+    return b
+}
+
+pub fn DocumentFormat.from_token(token: str) -> Option<DocumentFormat> {
+    let lower = ascii_lower_str(token)
+    if lower == "pdf" { return .Some(.Pdf) }
+    if lower == "pptx" { return .Some(.Pptx) }
+    if lower == "odp" { return .Some(.Odp) }
+    if lower == "key" { return .Some(.Keynote) }
+    return .None
+}
+
+pub fn ascii_lower_str(text: str) -> str {
+    let out: str = ""
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        out.push(std.text.from_scalar(ascii_lower_byte(b).to_u32()))
+    }
+    return out
+}
+
+pub fn DocumentFormat.from_file_name(name: str) -> Option<DocumentFormat> {
+    let n = name.len()
+    let dot: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        if std.text.byte(name, i) == '.' { dot = .Some(i) }
+        i += 1
+    }
+    let at = match dot {
+        .Some(v) => v
+        .None => { return .None }
+    }
+    return DocumentFormat.from_token(name[at + 1..])
+}
+
+pub fn DocumentFormat.needs_conversion(f: DocumentFormat) -> bool {
+    match f {
+        .Pptx => true
+        .Odp => true
+        _ => false
+    }
+}
+
+pub fn DocumentFormat.all() -> Vec<DocumentFormat> {
+    let out: Vec<DocumentFormat> = []
+    out.push(.Pdf)
+    out.push(.Pptx)
+    out.push(.Odp)
+    out.push(.Keynote)
+    return out
+}
+
+@derive(Copy, Eq, Hash, Ord, Show, std.Json)
+pub enum DocumentState {
+    Loading
+    Converting
+    Ready
+    Unavailable
+    Failed
+}
+
+pub fn DocumentState.token(s: DocumentState) -> str {
+    match s {
+        .Loading => "loading"
+        .Converting => "converting"
+        .Ready => "ready"
+        .Unavailable => "unavailable"
+        .Failed => "failed"
+    }
+}
+
+@derive(Eq, Show)
+pub struct DocumentInfo {
+    pub format: DocumentFormat,
+    pub page_count: u64,
+    pub title: Option<str>,
+    pub notes: Vec<str>,
+}
+
+pub fn DocumentInfo.notes(info: DocumentInfo, page: u64) -> Option<str> {
+    if page < info.notes.len() {
+        let text = info.notes[page]
+        if text.len() > 0 { return .Some(text.clone()) }
+    }
+    return .None
+}
+
+@derive(Eq, Show)
+pub enum DocumentError {
+    Unsupported { format: DocumentFormat }
+    ConverterUnavailable
+    Malformed { detail: str }
+    Encrypted
+    TooManyPages { count: u64 }
+    TooLarge
+    NoSuchPage { page: u64 }
+    InvalidSize
+    ConversionFailed { detail: str }
+    ConversionTimedOut
+    ConversionCancelled
+    Io { detail: str }
+}
+
+pub fn DocumentError.state(e: DocumentError) -> DocumentState {
+    match e {
+        .Unsupported { .. } => .Unavailable
+        .ConverterUnavailable => .Unavailable
+        _ => .Failed
+    }
+}
+
+pub fn DocumentError.text(e: DocumentError) -> str {
+    match e {
+        .Unsupported { format } => {
+            match format {
+                .Keynote => KEYNOTE_UNSUPPORTED
+                _ => "${DocumentFormat.token(format)} documents cannot be shown"
+            }
+        }
+        .ConverterUnavailable => CONVERTER_UNAVAILABLE
+        .Malformed { detail } => "the document is damaged: ${detail}"
+        .Encrypted => "the PDF is password protected"
+        .TooManyPages { count } => "the document has ${count} pages; at most ${MAX_PAGED_PAGES} are shown"
+        .TooLarge => "the document is larger than ${MAX_DOCUMENT_BYTES / (1024 * 1024)} MiB"
+        .NoSuchPage { page } => "page ${page + 1} does not exist"
+        .InvalidSize => "the page size is empty or too large"
+        .ConversionFailed { detail } => "conversion to PDF failed: ${detail}"
+        .ConversionTimedOut => "conversion to PDF timed out"
+        .ConversionCancelled => "conversion to PDF was cancelled"
+        .Io { detail } => "the document cannot be read: ${detail}"
+    }
+}
+
+pub fn DocumentError.message(e: DocumentError) -> str {
+    return bounded_paged_text(DocumentError.text(e), MAX_PAGED_MESSAGE_BYTES, false)
+}
+
+// Reads a document's page count, title, and notes without rendering it.
+pub fn probe(format: DocumentFormat, bytes: [u8]) -> DocumentInfo fails { DocumentError } {
+    if bytes.len() > MAX_DOCUMENT_BYTES { fail DocumentError.TooLarge }
+    return match format {
+        .Pdf => {
+            let pdf = PdfDocument.open(bytes.to_vec())?
+            PdfDocument.info(pdf)
+        }
+        .Pptx => probe_presentation(format, bytes)?,
+        .Odp => probe_presentation(format, bytes)?,
+        .Keynote => { fail DocumentError.Unsupported { format } }
+    }
+}
+
+// One rendered page: `width` x `height` straight-alpha RGBA8, rows packed.
+@derive(Eq, Show)
+pub struct RenderedPage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+pub fn RenderedPage.pixel(page: RenderedPage, x: u32, y: u32) -> Option<[u8; 4]> {
+    if x >= page.width || y >= page.height { return .None }
+    let offset = (y.to_u64() * page.width.to_u64() + x.to_u64()) * 4
+    if offset + 4 > page.pixels.len() { return .None }
+    return .Some([page.pixels[offset], page.pixels[offset + 1], page.pixels[offset + 2], page.pixels[offset + 3]])
+}
+
+// A page of `page_width` x `page_height` points fitted inside `width` x
+// `height` pixels, aspect kept, each side at least one pixel.
+pub fn fit_page(page_width: f32, page_height: f32, width: u32, height: u32) -> (u32, u32) fails { DocumentError } {
+    if !page_width.is_finite() || !page_height.is_finite() || page_width <= 0.0 || page_height <= 0.0 {
+        fail DocumentError.Malformed { detail: "the page has no size" }
+    }
+    let pw = page_width.to_f64()
+    let ph = page_height.to_f64()
+    let tw = width.to_f64()
+    let th = height.to_f64()
+    let sx = tw / pw
+    let sy = th / ph
+    let scale = if sx < sy { sx } else { sy }
+    let fit_w = round_clamp(pw * scale, width)
+    let fit_h = round_clamp(ph * scale, height)
+    return (fit_w, fit_h)
+}
+
+fn round_clamp(value: f64, limit: u32) -> u32 {
+    let rounded = (value + 0.5).to_u64()
+    let lo: u64 = 1
+    let hi = limit.to_u64()
+    let clamped = if rounded < lo { lo } else if rounded > hi { hi } else { rounded }
+    return clamped.to_u32()
+}
+
+// Converts premultiplied RGBA8 pixels to straight alpha in place.
+pub fn unpremultiply(mut pixels: [u8]) {
+    let n = pixels.len() / 4
+    for i in 0..n {
+        let base = i * 4
+        let alpha = pixels[base + 3].to_u64()
+        if alpha == 0 || alpha == 255 { continue }
+        for c in 0..3 {
+            let channel = pixels[base + c].to_u64()
+            let straight = (channel * 255 + alpha / 2) / alpha
+            pixels[base + c] = if straight > 255 { 255 } else { straight.to_u8() }
+        }
+    }
+}
+
+// A PDF text string: UTF-16BE with a byte order mark, UTF-8 with one, or
+// (approximately) PDFDocEncoding as Latin-1.
+pub fn decode_pdf_text(raw: [u8]) -> str {
+    if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+        let out: str = ""
+        let i: u64 = 2
+        while i + 1 < raw.len() {
+            let hi = raw[i].to_u32()
+            let lo = raw[i + 1].to_u32()
+            let unit = (hi << 8) | lo
+            i += 2
+            if unit >= 0xD800 && unit <= 0xDBFF && i + 1 < raw.len() {
+                let hi2 = raw[i].to_u32()
+                let lo2 = raw[i + 1].to_u32()
+                let low = (hi2 << 8) | lo2
+                if low >= 0xDC00 && low <= 0xDFFF {
+                    unit = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+                    i += 2
+                }
+            }
+            if unit >= 0xD800 && unit <= 0xDFFF { unit = 0xFFFD }
+            out.push(std.text.from_scalar(unit))
+        }
+        return out
+    }
+    if raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+        let decoded: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw[3..])
+        match decoded {
+            .Ok(v) => return v.clone()
+            .Err(_) => return std.text.from_utf8_lossy(raw[3..])
+        }
+    }
+    let out: str = ""
+    for b in raw {
+        out.push(std.text.from_scalar(b.to_u32()))
+    }
+    return out
+}
+
+fn bytes_find(hay: [u8], needle: str, start: u64) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0 { return .Some(start) }
+    if start > hay.len() || hay.len() - start < nlen { return .None }
+    let lim = hay.len() - nlen
+    let i = start
+    while i <= lim {
+        let ok = true
+        let j: u64 = 0
+        while j < nlen {
+            if hay[i + j] != std.text.byte(needle, j) { ok = false; break }
+            j += 1
+        }
+        if ok { return .Some(i) }
+        i += 1
+    }
+    return .None
+}
+
+fn pdf_skip_ws(bytes: [u8], at: u64) -> u64 {
+    let i = at
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 0 { i += 1 } else { break }
+    }
+    return i
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    return .None
+}
+
+fn parse_pdf_literal(bytes: [u8], at: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let i = at
+    let depth: u64 = 1
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '\\' {
+            if i + 1 >= bytes.len() { return .None }
+            let esc = bytes[i + 1]
+            if esc == 'n' { out.push(10); i += 2; continue }
+            if esc == 'r' { out.push(13); i += 2; continue }
+            if esc == 't' { out.push(9); i += 2; continue }
+            if esc == 'b' { out.push(8); i += 2; continue }
+            if esc == 'f' { out.push(12); i += 2; continue }
+            if esc == '(' || esc == ')' || esc == '\\' { out.push(esc); i += 2; continue }
+            if esc >= '0' && esc <= '7' {
+                let v: u64 = 0
+                let k: u64 = 0
+                while k < 3 && i + 1 + k < bytes.len() {
+                    let d = bytes[i + 1 + k]
+                    if d < '0' || d > '7' { break }
+                    v = v * 8 + (d - '0').to_u64()
+                    k += 1
+                }
+                out.push((v % 256).to_u8())
+                i += 1 + if k > 0 { k } else { 1 }
+                continue
+            }
+            out.push(esc)
+            i += 2
+            continue
+        }
+        if b == '(' {
+            depth += 1
+            out.push(b)
+        } else if b == ')' {
+            depth -= 1
+            if depth == 0 { return .Some(out) }
+            out.push(b)
+        } else {
+            out.push(b)
+        }
+        i += 1
+    }
+    return .None
+}
+
+fn parse_pdf_hex(bytes: [u8], at: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let i = at
+    let hi: Option<u8> = .None
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '>' {
+            match hi {
+                .Some(h) => out.push(h * 16)
+                .None => {}
+            }
+            return .Some(out)
+        }
+        let nib = match hex_nibble(b) {
+            .Some(v) => v
+            .None => { return .None }
+        }
+        match hi {
+            .Some(h) => {
+                out.push(h * 16 + nib)
+                hi = .None
+            }
+            .None => hi = .Some(nib)
+        }
+        i += 1
+    }
+    return .None
+}
+
+// A parsed PDF's metadata (page count and title). Page rendering is not
+// performed in pure Blood.
+pub struct PdfDocument {
+    pub bytes: Vec<u8>,
+    pub page_count: u64,
+    pub title: Option<str>,
+}
+
+pub fn PdfDocument.open(bytes: Vec<u8>) -> PdfDocument fails { DocumentError } {
+    if bytes.len() > MAX_DOCUMENT_BYTES { fail DocumentError.TooLarge }
+    let header = match bytes_find(bytes.view_of(), "%PDF-", 0) {
+        .Some(at) => at <= 1024
+        .None => false
+    }
+    if !header { fail DocumentError.Malformed { detail: "not a readable PDF" } }
+    if bytes_find(bytes.view_of(), "/Encrypt", 0) is .Some(_) {
+        fail DocumentError.Encrypted
+    }
+    // Title from the document information dictionary.
+    let title: Option<str> = .None
+    if bytes_find(bytes.view_of(), "/Title", 0) is .Some(at) {
+        let after = pdf_skip_ws(bytes.view_of(), at + 6)
+        if after < bytes.len() {
+            let marker = bytes[after]
+            let raw: Option<Vec<u8>> = if marker == '(' {
+                parse_pdf_literal(bytes.view_of(), after + 1)
+            } else if marker == '<' {
+                parse_pdf_hex(bytes.view_of(), after + 1)
+            } else {
+                Option.None
+            }
+            match raw {
+                .Some(data) => {
+                    let text = decode_pdf_text(data)
+                    let cleaned = bounded_paged_text(text.trim(), MAX_PAGED_TITLE_BYTES, false)
+                    if cleaned.len() > 0 { title = .Some(cleaned) }
+                }
+                .None => {}
+            }
+        }
+    }
+    // Count page objects (/Type /Page, not /Pages).
+    let page_count: u64 = 0
+    let scan = 0
+    while scan < bytes.len() {
+        let hit = match bytes_find(bytes.view_of(), "/Type", scan) {
+            .Some(v) => v
+            .None => break
+        }
+        let at = pdf_skip_ws(bytes.view_of(), hit + 5)
+        if at + 5 <= bytes.len() && bytes[at] == '/' && bytes[at + 1] == 'P' && bytes[at + 2] == 'a' && bytes[at + 3] == 'g' && bytes[at + 4] == 'e' {
+            let next = if at + 5 < bytes.len() { bytes[at + 5] } else { 0 }
+            let word = (next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z')
+            if !word { page_count += 1 }
+            scan = at + 6
+        } else {
+            scan = at + 1
+        }
+    }
+    if page_count == 0 { fail DocumentError.Malformed { detail: "the PDF has no pages" } }
+    if page_count > MAX_PAGED_PAGES { fail DocumentError.TooManyPages { count: page_count } }
+    return PdfDocument { bytes: bytes.clone(), page_count, title }
+}
+
+pub fn PdfDocument.page_count(pdf: PdfDocument) -> u64 { pdf.page_count }
+
+pub fn PdfDocument.title(pdf: PdfDocument) -> Option<str> {
+    match pdf.title { .Some(t) => .Some(t.clone()), .None => .None }
+}
+
+pub fn PdfDocument.info(pdf: PdfDocument) -> DocumentInfo {
+    return DocumentInfo {
+        format: .Pdf,
+        page_count: pdf.page_count,
+        title: pdf.title(),
+        notes: [],
+    }
+}
+
+// Fits a page rendered at `page_width` x `page_height` into a target,
+// keeping the aspect ratio (the geometry part of `PdfDocument::render_page`).
+pub fn fit_render(
+    page_width: u32,
+    page_height: u32,
+    width: u32,
+    height: u32,
+) -> (u32, u32) fails { DocumentError } {
+    if width == 0 || height == 0 || width.to_u64() > MAX_RENDER_SIDE || height.to_u64() > MAX_RENDER_SIDE {
+        fail DocumentError.InvalidSize
+    }
+    return fit_page(page_width.to_f32(), page_height.to_f32(), width, height)?
+}

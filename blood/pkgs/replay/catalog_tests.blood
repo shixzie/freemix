@@ -1,0 +1,234 @@
+namespace freemix.replay
+
+priv fn cat_cam(v: u64) -> CameraId { CameraId { value: v } }
+priv fn cat_root_id(v: u64) -> StorageRootId { StorageRootId { value: v } }
+priv fn cat_seg_id(v: u64) -> SegmentId { SegmentId { value: v } }
+priv fn cat_event_id(v: u64) -> EventId { EventId { value: v } }
+priv fn cat_highlight_id(v: u64) -> HighlightId { HighlightId { value: v } }
+
+priv fn cat_root(v: u64) -> StorageRoot {
+    StorageRoot { id: cat_root_id(v), key: "root-${v}", capacity_bytes: 10_000_000 }
+}
+
+priv fn cat_segment(
+    id: u64,
+    camera: u64,
+    root: u64,
+    recorder: u64,
+    start_ns: i64,
+    end_ns: i64,
+    bytes: u64,
+    state: SegmentState,
+) -> SegmentMetadata {
+    SegmentMetadata {
+        id: cat_seg_id(id),
+        camera_id: cat_cam(camera),
+        storage_root_id: cat_root_id(root),
+        source_index: camera - 1,
+        track_index: 0,
+        recorder_segment_index: recorder,
+        start_pts_ns: start_ns,
+        end_pts_ns: end_ns,
+        file_key: "cam${camera}/${id}.mp4",
+        bytes,
+        state,
+        protections: Vec.new(),
+    }
+}
+
+priv fn cat_base() -> RollingSegmentCatalog fails { ReplayError } {
+    let catalog = RollingSegmentCatalog.new(60, 1_000_000)
+    RollingSegmentCatalog.add_root(mut catalog, cat_root(1))?
+    RollingSegmentCatalog.assign_camera(mut catalog, cat_cam(1), cat_root_id(1))?
+    RollingSegmentCatalog.assign_camera(mut catalog, cat_cam(2), cat_root_id(1))?
+    catalog
+}
+
+test "catalog coverage finds segments gaps and deterministic overlaps" {
+    let catalog = cat_base()?
+    RollingSegmentCatalog.insert_segment(mut catalog, cat_segment(1, 1, 1, 0, 0, 1000, 100, SegmentState.Closed))?
+    RollingSegmentCatalog.insert_segment(mut catalog, cat_segment(2, 1, 1, 1, 1000, 3000, 200, SegmentState.Closed))?
+    RollingSegmentCatalog.insert_segment(mut catalog, cat_segment(3, 1, 1, 2, 500, 1500, 50, SegmentState.Closed))?
+
+    let at0 = RollingSegmentCatalog.segment_at(catalog, cat_cam(1), 0) ?? cat_segment(99, 1, 1, 0, 0, 1, 0, SegmentState.Closed)
+    assert at0.id.value == 1
+    let at500 = RollingSegmentCatalog.segment_at(catalog, cat_cam(1), 500) ?? cat_segment(99, 1, 1, 0, 0, 1, 0, SegmentState.Closed)
+    assert at500.id.value == 1
+    let at1000 = RollingSegmentCatalog.segment_at(catalog, cat_cam(1), 1000) ?? cat_segment(99, 1, 1, 0, 0, 1, 0, SegmentState.Closed)
+    assert at1000.id.value == 3
+    let at1500 = RollingSegmentCatalog.segment_at(catalog, cat_cam(1), 1500) ?? cat_segment(99, 1, 1, 0, 0, 1, 0, SegmentState.Closed)
+    assert at1500.id.value == 2
+    assert RollingSegmentCatalog.segment_at(catalog, cat_cam(1), 3000) is Option.None
+
+    let full = RollingSegmentCatalog.coverage(catalog, cat_cam(1), TimelineRange { start_ns: 0, end_ns: 2500 })
+    assert SegmentCoverage.is_complete(full)
+    assert full.segments.len() == 3
+    assert full.segments[0].value == 1 && full.segments[1].value == 3 && full.segments[2].value == 2
+    assert RollingSegmentCatalog.is_available(catalog, cat_cam(1), 0, 2500)
+
+    let partial = RollingSegmentCatalog.coverage(catalog, cat_cam(1), TimelineRange { start_ns: 0, end_ns: 4000 })
+    assert !SegmentCoverage.is_complete(partial)
+    assert partial.gaps.len() == 1
+    assert partial.gaps[0].start_ns == 3000 && partial.gaps[0].end_ns == 4000
+    assert !RollingSegmentCatalog.is_available(catalog, cat_cam(1), 0, 4000)
+
+    let empty = RollingSegmentCatalog.coverage(catalog, cat_cam(1), TimelineRange { start_ns: -1000, end_ns: 0 })
+    assert empty.gaps.len() == 1 && !SegmentCoverage.is_complete(empty)
+    assert !RollingSegmentCatalog.is_available(catalog, cat_cam(1), -1000, 0)
+
+    let cam2 = RollingSegmentCatalog.coverage(catalog, cat_cam(2), TimelineRange { start_ns: 0, end_ns: 100 })
+    assert cam2.gaps.len() == 1 && cam2.segments.len() == 0
+
+    let bounds = RollingSegmentCatalog.coverage_bounds(catalog, cat_cam(1)) ?? TimelineRange { start_ns: 0, end_ns: 0 }
+    assert bounds.start_ns == 0 && bounds.end_ns == 3000
+
+    // Insert validation: duplicate segment, unknown camera, and camera/root mismatch.
+    assert try { RollingSegmentCatalog.insert_segment(mut catalog, cat_segment(1, 1, 1, 3, 0, 10, 1, SegmentState.Closed))?; false } catch { ReplayError.DuplicateSegment { .. } => true, _ => false }
+    assert try { RollingSegmentCatalog.insert_segment(mut catalog, cat_segment(9, 3, 1, 0, 0, 10, 1, SegmentState.Closed))?; false } catch { ReplayError.UnknownCamera { .. } => true, _ => false }
+}
+
+test "protected segments are never evicted until every reference releases" {
+    let catalog = cat_base()?
+    RollingSegmentCatalog.insert_segment(mut catalog, cat_segment(1, 1, 1, 0, 0, 1000, 100, SegmentState.Closed))?
+    RollingSegmentCatalog.insert_segment(mut catalog, cat_segment(2, 1, 1, 1, 1000, 2000, 100, SegmentState.Closed))?
+    RollingSegmentCatalog.insert_segment(mut catalog, cat_segment(3, 1, 1, 2, 3000, 4000, 100, SegmentState.Closed))?
+    let event_ref = ProtectionRef.Event(cat_event_id(1))
+    let highlight_ref = ProtectionRef.Highlight(cat_highlight_id(9))
+    let protected = RollingSegmentCatalog.protect_range(mut catalog, cat_cam(1), TimelineRange { start_ns: 0, end_ns: 2000 }, event_ref)
+    assert protected.len() == 2
+    let protected2 = RollingSegmentCatalog.protect_range(mut catalog, cat_cam(1), TimelineRange { start_ns: 1000, end_ns: 2000 }, highlight_ref)
+    assert protected2.len() == 1
+    assert RollingSegmentCatalog.segment_is_protected(catalog, cat_seg_id(2))
+
+    let first = RollingSegmentCatalog.reclaim(mut catalog, cat_root_id(1), 1000)?
+    assert first.deleted.len() == 1 && first.deleted[0].value == 3
+    assert first.reclaimed_bytes == 100
+    assert first.blocked_bytes == 900
+    assert first.protected_segments.contains(cat_seg_id(1)) && first.protected_segments.contains(cat_seg_id(2))
+    assert RollingSegmentCatalog.segment(catalog, cat_seg_id(3)) is Option.None
+
+    RollingSegmentCatalog.release_reference(mut catalog, event_ref)
+    assert !RollingSegmentCatalog.segment_is_protected(catalog, cat_seg_id(1))
+    assert RollingSegmentCatalog.segment_is_protected(catalog, cat_seg_id(2))
+    let second = RollingSegmentCatalog.reclaim(mut catalog, cat_root_id(1), 100)?
+    assert second.deleted.len() == 1 && second.deleted[0].value == 1
+    assert RollingSegmentCatalog.segment(catalog, cat_seg_id(2)) is .Some(_)
+
+    RollingSegmentCatalog.release_reference(mut catalog, highlight_ref)
+    assert !RollingSegmentCatalog.segment_is_protected(catalog, cat_seg_id(2))
+    let third = RollingSegmentCatalog.reclaim(mut catalog, cat_root_id(1), 100)?
+    assert third.deleted.len() == 1 && third.deleted[0].value == 2
+    assert RollingSegmentCatalog.segment_count(catalog) == 0
+
+    // Open segments are never evicted even when unprotected.
+    RollingSegmentCatalog.insert_segment(mut catalog, cat_segment(4, 1, 1, 4, 5000, 6000, 50, SegmentState.Open))?
+    let fourth = RollingSegmentCatalog.reclaim(mut catalog, cat_root_id(1), 50)?
+    assert fourth.deleted.len() == 0 && fourth.blocked_bytes == 50
+    assert fourth.protected_segments.contains(cat_seg_id(4))
+    assert RollingSegmentCatalog.segment_count(catalog) == 1
+}
+
+test "time capacity and byte cap evict oldest unpinned only" {
+    let catalog = RollingSegmentCatalog.new(10, 1000)
+    RollingSegmentCatalog.add_root(mut catalog, cat_root(1))?
+    RollingSegmentCatalog.assign_camera(mut catalog, cat_cam(1), cat_root_id(1))?
+    RollingSegmentCatalog.insert_segment(mut catalog, cat_segment(1, 1, 1, 0, 0, 5_000_000_000, 400, SegmentState.Closed))?
+    RollingSegmentCatalog.insert_segment(mut catalog, cat_segment(2, 1, 1, 1, 5_000_000_000, 10_000_000_000, 400, SegmentState.Closed))?
+    RollingSegmentCatalog.insert_segment(mut catalog, cat_segment(3, 1, 1, 2, 10_000_000_000, 15_000_000_000, 400, SegmentState.Closed))?
+    RollingSegmentCatalog.insert_segment(mut catalog, cat_segment(4, 1, 1, 3, 15_000_000_000, 16_000_000_000, 0, SegmentState.Open))?
+    let _ = RollingSegmentCatalog.protect_range(mut catalog, cat_cam(1), TimelineRange { start_ns: 5_000_000_000, end_ns: 10_000_000_000 }, ProtectionRef.Event(cat_event_id(7)))
+
+    // now = 25s, cache = 10s => cutoff 15s.
+    let time_report = RollingSegmentCatalog.apply_time_capacity(mut catalog, 25_000_000_000)
+    assert time_report.deleted.len() == 2
+    assert time_report.deleted[0].value == 1 && time_report.deleted[1].value == 3
+    assert time_report.reclaimed_bytes == 800
+    assert time_report.protected_segments.contains(cat_seg_id(2))
+    assert RollingSegmentCatalog.segment(catalog, cat_seg_id(2)) is .Some(_)
+    assert RollingSegmentCatalog.segment(catalog, cat_seg_id(4)) is .Some(_)
+
+    // Byte cap: 400 retained but max 300, oldest unprotected is protected seg2.
+    let cap_report = RollingSegmentCatalog.enforce_retained_bytes(mut catalog, cat_root_id(1), 300)?
+    assert cap_report.deleted.len() == 0
+    assert cap_report.blocked_bytes == 100
+    assert cap_report.protected_segments.contains(cat_seg_id(2))
+
+    // A newer unprotected segment is evicted before the protected older one.
+    RollingSegmentCatalog.insert_segment(mut catalog, cat_segment(5, 1, 1, 5, 20_000_000_000, 21_000_000_000, 600, SegmentState.Closed))?
+    let cap2 = RollingSegmentCatalog.enforce_retained_bytes(mut catalog, cat_root_id(1), 700)?
+    assert cap2.deleted.len() == 1 && cap2.deleted[0].value == 5
+    assert RollingSegmentCatalog.segment(catalog, cat_seg_id(5)) is Option.None
+    assert RollingSegmentCatalog.segment(catalog, cat_seg_id(2)) is .Some(_)
+
+    RollingSegmentCatalog.release_reference(mut catalog, ProtectionRef.Event(cat_event_id(7)))
+    let combined = RollingSegmentCatalog.apply_retention(mut catalog, 30_000_000_000, cat_root_id(1), 350)?
+    assert combined.deleted.len() == 1 && combined.deleted[0].value == 2
+    assert combined.reclaimed_bytes == 400
+}
+
+test "low space policy reclaims unprotected or reports protection and stops" {
+    let catalog = cat_base()?
+    RollingSegmentCatalog.insert_segment(mut catalog, cat_segment(1, 1, 1, 0, 0, 1000, 500, SegmentState.Closed))?
+    RollingSegmentCatalog.insert_segment(mut catalog, cat_segment(2, 1, 1, 1, 1000, 2000, 500, SegmentState.Closed))?
+    let _ = RollingSegmentCatalog.protect_range(mut catalog, cat_cam(1), TimelineRange { start_ns: 1000, end_ns: 2000 }, ProtectionRef.Highlight(cat_highlight_id(1)))
+
+    let delete_policy = LowSpacePolicy { reserve_bytes: 0, action: LowSpaceAction.DeleteOldestUnprotected }
+    let continue_decision = LowSpacePolicy.apply(delete_policy, mut catalog, cat_root_id(1), 1000, 500)?
+    assert continue_decision is LowSpaceDecision.Continue
+    let decision = LowSpacePolicy.apply(delete_policy, mut catalog, cat_root_id(1), 100, 800)?
+    match decision {
+        LowSpaceDecision.ProtectionBlocked(report) => {
+            assert report.deleted.len() == 1 && report.deleted[0].value == 1
+            assert report.reclaimed_bytes == 500 && report.blocked_bytes == 200
+        },
+        _ => assert false,
+    }
+    let stop_policy = LowSpacePolicy { reserve_bytes: 500, action: LowSpaceAction.StopRecording }
+    let stopped = LowSpacePolicy.apply(stop_policy, mut catalog, cat_root_id(1), 100, 100)?
+    assert stopped is LowSpaceDecision.StopRecording
+    let reject_policy = LowSpacePolicy { reserve_bytes: 0, action: LowSpaceAction.RejectNewWrites }
+    let rejected = LowSpacePolicy.apply(reject_policy, mut catalog, cat_root_id(1), 100, 200)?
+    assert rejected is LowSpaceDecision.RejectNewWrites
+
+    // Enough unprotected bytes reclaims and reports Reclaimed.
+    RollingSegmentCatalog.release_reference(mut catalog, ProtectionRef.Highlight(cat_highlight_id(1)))
+    let reclaim_policy = LowSpacePolicy { reserve_bytes: 0, action: LowSpaceAction.DeleteOldestUnprotected }
+    let reclaimed = LowSpacePolicy.apply(reclaim_policy, mut catalog, cat_root_id(1), 100, 400)?
+    match reclaimed {
+        LowSpaceDecision.Reclaimed(report) => {
+            assert report.deleted.len() == 1 && report.deleted[0].value == 2
+            assert report.reclaimed_bytes == 500
+        },
+        _ => assert false,
+    }
+}
+
+test "capacity prediction computes rate remaining time and low space" {
+    let sample = CapacitySample { free_bytes: 10_000, bytes_written: 1_000, elapsed_nanos: 1_000_000_000 }
+    let prediction = CapacityPrediction.from_sample(sample, 2_000)
+    assert prediction.bytes_per_second == 1_000
+    assert prediction.seconds_until_full is .Some(10)
+    assert prediction.seconds_until_low_space is .Some(8)
+    assert !prediction.low_space
+    let tight = CapacityPrediction.from_sample(CapacitySample { free_bytes: 1_500, bytes_written: 1_000, elapsed_nanos: 1_000_000_000 }, 2_000)
+    assert tight.low_space
+    assert tight.seconds_until_low_space is .Some(0)
+    let idle = CapacityPrediction.from_sample(CapacitySample { free_bytes: 10_000, bytes_written: 1_000, elapsed_nanos: 0 }, 2_000)
+    assert idle.bytes_per_second == 0
+    assert idle.seconds_until_full is Option.None && idle.seconds_until_low_space is Option.None
+}
+
+test "catalog supports open extend and close segments" {
+    let catalog = cat_base()?
+    RollingSegmentCatalog.insert_segment(mut catalog, cat_segment(1, 1, 1, 0, 100, 200, 0, SegmentState.Open))?
+    RollingSegmentCatalog.extend_open_segment(mut catalog, cat_seg_id(1), 300)?
+    let extended = RollingSegmentCatalog.segment(catalog, cat_seg_id(1)) ?? cat_segment(9, 1, 1, 9, 0, 1, 0, SegmentState.Open)
+    assert extended.end_pts_ns == 300
+    RollingSegmentCatalog.close_segment(mut catalog, cat_seg_id(1), 400, 777)?
+    let closed = RollingSegmentCatalog.segment(catalog, cat_seg_id(1)) ?? cat_segment(9, 1, 1, 9, 0, 1, 0, SegmentState.Open)
+    assert closed.state == SegmentState.Closed && closed.bytes == 777 && closed.end_pts_ns == 400
+    assert try { RollingSegmentCatalog.close_segment(mut catalog, cat_seg_id(1), 500, 10)?; false } catch { ReplayError.SegmentClosed { .. } => true, _ => false }
+    assert try { RollingSegmentCatalog.extend_open_segment(mut catalog, cat_seg_id(1), 600)?; false } catch { ReplayError.SegmentClosed { .. } => true, _ => false }
+    let removed = RollingSegmentCatalog.remove_camera_segments(mut catalog, cat_cam(1))
+    assert removed.len() == 1 && RollingSegmentCatalog.segment_count(catalog) == 0
+}

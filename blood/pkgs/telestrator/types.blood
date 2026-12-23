@@ -1,0 +1,598 @@
+namespace freemix.telestrator
+
+// Core value types and validation rules for the telestrator stroke model.
+// Ported from crates/features/fm-telestrator/src/lib.rs.
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct BoardId { pub value: u64 }
+pub fn BoardId.new(value: u64) -> BoardId { BoardId { value } }
+pub fn BoardId.get(id: BoardId) -> u64 { id.value }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct StrokeId { pub value: u64 }
+pub fn StrokeId.new(value: u64) -> StrokeId { StrokeId { value } }
+pub fn StrokeId.get(id: StrokeId) -> u64 { id.value }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct PointId { pub value: u64 }
+pub fn PointId.new(value: u64) -> PointId { PointId { value } }
+pub fn PointId.get(id: PointId) -> u64 { id.value }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct AuthorId { pub value: u64 }
+pub fn AuthorId.new(value: u64) -> AuthorId { AuthorId { value } }
+pub fn AuthorId.get(id: AuthorId) -> u64 { id.value }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct OperationId { pub value: u64 }
+pub fn OperationId.new(value: u64) -> OperationId { OperationId { value } }
+pub fn OperationId.get(id: OperationId) -> u64 { id.value }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ChannelId { pub value: u64 }
+pub fn ChannelId.new(value: u64) -> ChannelId { ChannelId { value } }
+pub fn ChannelId.get(id: ChannelId) -> u64 { id.value }
+
+/// Largest side of one image stamp, in pixels.
+pub const MAX_STAMP_DIMENSION: u64 = 4_096
+/// Most pixels one image stamp may carry.
+pub const MAX_STAMP_PIXELS: u64 = 4_194_304
+/// Longest text primitive, in UTF-8 bytes.
+pub const MAX_TEXT_BYTES: u64 = 512
+/// Number of production shortcut buttons.
+pub const SHORTCUT_SLOTS: u64 = 10
+/// Largest width or height, in pixels, that the renderer accepts.
+pub const MAX_RENDER_DIMENSION: u64 = 16_384
+
+@derive(Eq, Show, std.Json)
+pub enum ModelError {
+    InvalidPoint
+    InvalidWidth
+    InvalidOpacity
+    InvalidLimits
+    NotEnoughPoints
+    DuplicatePoint(PointId)
+    WrongBoard { expected: BoardId, actual: BoardId }
+    WrongAuthor
+    SequenceGap { expected: u64, actual: u64 }
+    SequenceConflict(u64)
+    SequenceExhausted
+    OperationTooOld(u64)
+    OperationIdConflict(OperationId)
+    AuthorLimitExceeded
+    RedoConflict(StrokeId)
+    InvalidShortcutSlot(u64)
+    ShortcutUnassigned(u64)
+    DuplicateStroke(StrokeId)
+    UnknownStroke(StrokeId)
+    StrokeFinalized(StrokeId)
+    PointLimitExceeded
+    StrokeLimitExceeded
+    UndoConflict(StrokeId)
+    InvalidImage
+    ImageTooLarge
+    ImageBytes
+    ImageRequired
+    ImageNotAllowed
+    InvalidText
+    TextRequired
+    TextNotAllowed
+}
+
+/// A point in normalized board coordinates, `(0, 0)` top-left and `(1, 1)`
+/// bottom-right.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Point {
+    pub id: PointId
+    pub x: f32
+    pub y: f32
+}
+
+pub fn point_is_valid(x: f32, y: f32) -> bool {
+    std.f32.is_finite(x) && std.f32.is_finite(y) && x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0
+}
+
+pub fn Point.new(id: PointId, x: f32, y: f32) -> Point fails { ModelError } {
+    let point = Point { id, x, y }
+    point_validate(point)?
+    point
+}
+
+priv fn point_validate(p: Point) -> () fails { ModelError } {
+    if !point_is_valid(p.x, p.y) {
+        fail ModelError.InvalidPoint
+    }
+}
+
+/// Non-premultiplied sRGB color channels.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Color {
+    pub red: u8
+    pub green: u8
+    pub blue: u8
+    pub alpha: u8
+}
+
+pub fn Color.rgba(red: u8, green: u8, blue: u8, alpha: u8) -> Color {
+    Color { red, green, blue, alpha }
+}
+
+/// Visual properties shared by every stroke shape.
+@derive(Copy, Eq, Show, std.Json)
+pub struct StrokeStyle {
+    pub color: Color
+    /// Width relative to the shorter board dimension, in `0.0..=1.0`.
+    pub width: f32
+    /// Additional alpha multiplier, in `0.0..=1.0`.
+    pub opacity: f32
+}
+
+pub fn stroke_style_validate(s: StrokeStyle) -> () fails { ModelError } {
+    if !std.f32.is_finite(s.width) || s.width <= 0.0 || s.width > 1.0 {
+        fail ModelError.InvalidWidth
+    }
+    if !std.f32.is_finite(s.opacity) || s.opacity < 0.0 || s.opacity > 1.0 {
+        fail ModelError.InvalidOpacity
+    }
+}
+
+pub fn StrokeStyle.new(color: Color, width: f32, opacity: f32) -> StrokeStyle fails { ModelError } {
+    let style = StrokeStyle { color, width, opacity }
+    stroke_style_validate(style)?
+    style
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum StrokeKind {
+    Freehand
+    Line
+    Arrow
+    Rectangle
+    Ellipse
+    Image
+    Text
+    Eraser
+}
+
+/// Whether a finalized stroke of this kind needs a start and an end point.
+pub fn StrokeKind.requires_two_points(kind: StrokeKind) -> bool {
+    !(kind is .Freehand | .Eraser)
+}
+
+/// A non-premultiplied RGBA8 image a stroke stamps into its bounding box.
+@derive(Eq)
+pub struct ImageStamp {
+    width: u64
+    height: u64
+    pixels: Vec<u8>
+}
+
+pub fn ImageStamp.new(width: u64, height: u64, pixels: Vec<u8>) -> ImageStamp fails { ModelError } {
+    if width == 0 || height == 0 || width > MAX_STAMP_DIMENSION || height > MAX_STAMP_DIMENSION {
+        fail ModelError.InvalidImage
+    }
+    let count = width * height
+    if count > MAX_STAMP_PIXELS {
+        fail ModelError.ImageTooLarge
+    }
+    let expected = count * 4
+    if pixels.len() != expected {
+        fail ModelError.ImageBytes
+    }
+    ImageStamp { width, height, pixels: pixels.clone() }
+}
+
+pub fn ImageStamp.width(image: ImageStamp) -> u64 { image.width }
+pub fn ImageStamp.height(image: ImageStamp) -> u64 { image.height }
+pub fn ImageStamp.pixels(image: ImageStamp) -> [u8] { image.pixels.view_of() }
+
+pub fn ImageStamp.pixel(image: ImageStamp, x: u64, y: u64) -> Option<[u8; 4]> {
+    if x >= image.width || y >= image.height {
+        return .None
+    }
+    let offset = (y * image.width + x) * 4
+    .Some([
+        image.pixels[offset],
+        image.pixels[offset + 1],
+        image.pixels[offset + 2],
+        image.pixels[offset + 3],
+    ])
+}
+
+/// A text primitive a stroke stamps into its bounding box: the text itself plus
+/// a caller-rasterized 8-bit coverage mask in row-major order.
+@derive(Eq)
+pub struct TextStamp {
+    text: str
+    width: u64
+    height: u64
+    coverage: Vec<u8>
+}
+
+pub fn TextStamp.new(text: str, width: u64, height: u64, coverage: Vec<u8>) -> TextStamp fails { ModelError } {
+    if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+        fail ModelError.InvalidText
+    }
+    for c in text.chars() {
+        if c < 32 || c == 127 {
+            fail ModelError.InvalidText
+        }
+    }
+    if width == 0 || height == 0 || width > MAX_STAMP_DIMENSION || height > MAX_STAMP_DIMENSION {
+        fail ModelError.InvalidImage
+    }
+    let count = width * height
+    if count > MAX_STAMP_PIXELS {
+        fail ModelError.ImageTooLarge
+    }
+    if coverage.len() != count {
+        fail ModelError.ImageBytes
+    }
+    TextStamp { text: text.clone(), width, height, coverage: coverage.clone() }
+}
+
+pub fn TextStamp.text(stamp: TextStamp) -> str { stamp.text.clone() }
+pub fn TextStamp.width(stamp: TextStamp) -> u64 { stamp.width }
+pub fn TextStamp.height(stamp: TextStamp) -> u64 { stamp.height }
+pub fn TextStamp.coverage(stamp: TextStamp) -> [u8] { stamp.coverage.view_of() }
+
+pub fn TextStamp.alpha(stamp: TextStamp, x: u64, y: u64) -> Option<u8> {
+    if x >= stamp.width || y >= stamp.height {
+        return .None
+    }
+    .Some(stamp.coverage[y * stamp.width + x])
+}
+
+/// One drawable object. Geometric shapes use their first and last points.
+@derive(Eq)
+pub struct Stroke {
+    priv id: StrokeId
+    priv author: AuthorId
+    priv kind: StrokeKind
+    priv style: StrokeStyle
+    priv points: Vec<Point>
+    priv image: Option<ImageStamp>
+    priv text: Option<TextStamp>
+    priv finalized: bool
+}
+
+priv fn validate_points(points: [Point]) -> () fails { ModelError } {
+    if points.is_empty() {
+        fail ModelError.NotEnoughPoints
+    }
+    let i: u64 = 0
+    while i < points.len() {
+        let point = points[i]
+        point_validate(point)?
+        let j: u64 = 0
+        while j < i {
+            if points[j].id.value == point.id.value {
+                fail ModelError.DuplicatePoint(point.id)
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+pub fn Stroke.new(
+    id: StrokeId,
+    author: AuthorId,
+    kind: StrokeKind,
+    style: StrokeStyle,
+    points: Vec<Point>,
+) -> Stroke fails { ModelError } {
+    if kind == .Image {
+        fail ModelError.ImageRequired
+    }
+    if kind == .Text {
+        fail ModelError.TextRequired
+    }
+    stroke_style_validate(style)?
+    validate_points(points.view_of())?
+    Stroke {
+        id,
+        author,
+        kind,
+        style,
+        points: points.clone(),
+        image: .None,
+        text: .None,
+        finalized: false,
+    }
+}
+
+pub fn Stroke.new_image(
+    id: StrokeId,
+    author: AuthorId,
+    style: StrokeStyle,
+    points: Vec<Point>,
+    image: ImageStamp,
+) -> Stroke fails { ModelError } {
+    stroke_style_validate(style)?
+    validate_points(points.view_of())?
+    Stroke {
+        id,
+        author,
+        kind: .Image,
+        style,
+        points: points.clone(),
+        image: .Some(image.clone()),
+        text: .None,
+        finalized: false,
+    }
+}
+
+pub fn Stroke.new_text(
+    id: StrokeId,
+    author: AuthorId,
+    style: StrokeStyle,
+    points: Vec<Point>,
+    text: TextStamp,
+) -> Stroke fails { ModelError } {
+    stroke_style_validate(style)?
+    validate_points(points.view_of())?
+    Stroke {
+        id,
+        author,
+        kind: .Text,
+        style,
+        points: points.clone(),
+        image: .None,
+        text: .Some(text.clone()),
+        finalized: false,
+    }
+}
+
+pub fn Stroke.image(stroke: Stroke) -> Option<ImageStamp> { stroke.image.clone() }
+pub fn Stroke.text(stroke: Stroke) -> Option<TextStamp> { stroke.text.clone() }
+pub fn Stroke.id(stroke: Stroke) -> StrokeId { stroke.id }
+pub fn Stroke.author(stroke: Stroke) -> AuthorId { stroke.author }
+pub fn Stroke.kind(stroke: Stroke) -> StrokeKind { stroke.kind }
+pub fn Stroke.style(stroke: Stroke) -> StrokeStyle { stroke.style }
+pub fn Stroke.points(stroke: Stroke) -> [Point] { stroke.points.view_of() }
+pub fn Stroke.is_finalized(stroke: Stroke) -> bool { stroke.finalized }
+
+pub fn stroke_validate(stroke: Stroke, max_points: u64) -> () fails { ModelError } {
+    stroke_style_validate(stroke.style)?
+    validate_points(stroke.points.view_of())?
+    if stroke.kind == .Image && stroke.image.is_none() {
+        fail ModelError.ImageRequired
+    }
+    if stroke.kind != .Image && stroke.image.is_some() {
+        fail ModelError.ImageNotAllowed
+    }
+    if stroke.kind == .Text && stroke.text.is_none() {
+        fail ModelError.TextRequired
+    }
+    if stroke.kind != .Text && stroke.text.is_some() {
+        fail ModelError.TextNotAllowed
+    }
+    if stroke.points.len() > max_points {
+        fail ModelError.PointLimitExceeded
+    }
+    if stroke.finalized && stroke.kind.requires_two_points() && stroke.points.len() < 2 {
+        fail ModelError.NotEnoughPoints
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum UndoScope {
+    /// Undo the latest retained mutation by this operation's author.
+    Author
+    /// Undo the latest retained mutation by any author.
+    Global
+}
+
+@derive(Eq)
+pub enum OperationKind {
+    Add(Stroke)
+    /// Appends points to an existing, non-finalized stroke.
+    Update { stroke_id: StrokeId, points: Vec<Point> }
+    Finalize { stroke_id: StrokeId }
+    Delete { stroke_id: StrokeId }
+    Clear
+    Undo(UndoScope)
+    Redo(UndoScope)
+}
+
+/// A totally ordered operation for one board.
+@derive(Eq)
+pub struct Operation {
+    pub id: OperationId
+    pub board_id: BoardId
+    pub sequence: u64
+    pub author_id: AuthorId
+    pub kind: OperationKind
+}
+
+pub fn Operation.new(
+    id: OperationId,
+    board_id: BoardId,
+    sequence: u64,
+    author_id: AuthorId,
+    kind: OperationKind,
+) -> Operation {
+    Operation { id, board_id, sequence, author_id, kind: kind.clone() }
+}
+
+/// Hard bounds for attacker-controlled collaborative state.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_points_per_stroke: u64
+    pub max_strokes: u64
+    /// Bound for the retained operation log and for each of the undo and redo stacks.
+    pub max_history: u64
+    /// Maximum distinct authors (drawing devices) that may touch the board.
+    pub max_authors: u64
+    /// How long a laser pointer stays visible after its last update.
+    pub laser_ttl_ms: u64
+}
+
+pub const Limits.DEFAULT: Limits = Limits {
+    max_points_per_stroke: 4_096
+    max_strokes: 1_024
+    max_history: 4_096
+    max_authors: 64
+    laser_ttl_ms: 1_500
+}
+
+pub fn limits_validated(l: Limits) -> Limits fails { ModelError } {
+    if l.max_points_per_stroke == 0
+        || l.max_strokes == 0
+        || l.max_history == 0
+        || l.max_authors == 0
+        || l.laser_ttl_ms == 0
+    {
+        fail ModelError.InvalidLimits
+    }
+    l
+}
+
+pub fn Limits.new(
+    max_points_per_stroke: u64,
+    max_strokes: u64,
+    max_history: u64,
+) -> Limits fails { ModelError } {
+    limits_validated(Limits {
+        max_points_per_stroke,
+        max_strokes,
+        max_history,
+        max_authors: 64,
+        laser_ttl_ms: 1_500,
+    })?
+}
+
+pub fn Limits.with_max_authors(l: Limits, max_authors: u64) -> Limits fails { ModelError } {
+    limits_validated(Limits { max_authors, ..l })?
+}
+
+pub fn Limits.with_laser_ttl_ms(l: Limits, laser_ttl_ms: u64) -> Limits fails { ModelError } {
+    limits_validated(Limits { laser_ttl_ms, ..l })?
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ApplyOutcome {
+    Applied
+    Duplicate
+    NothingToUndo
+    NothingToRedo
+}
+
+/// An ephemeral, non-undoable pointer shown on top of the strokes.
+@derive(Copy, Show, std.Json)
+pub struct LaserPointer {
+    pub x: f32
+    pub y: f32
+    pub color: Color
+    /// Diameter relative to the shorter render dimension, in `0.0..=1.0`.
+    pub width: f32
+    /// Caller-supplied monotonic timestamp of this pointer sample.
+    pub at_ms: u64
+}
+
+pub fn LaserPointer.new(
+    x: f32,
+    y: f32,
+    color: Color,
+    width: f32,
+    at_ms: u64,
+) -> LaserPointer fails { ModelError } {
+    let laser = LaserPointer { x, y, color, width, at_ms }
+    laser_validate(laser)?
+    laser
+}
+
+priv fn laser_validate(laser: LaserPointer) -> () fails { ModelError } {
+    if !point_is_valid(laser.x, laser.y) {
+        fail ModelError.InvalidPoint
+    }
+    stroke_style_validate(StrokeStyle { color: laser.color, width: laser.width, opacity: 1.0 })?
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LaserOutcome {
+    Updated
+    /// The sample is older than the pointer already held for the author.
+    Stale
+}
+
+/// A tool selection bound to a shortcut button.
+@derive(Copy, Eq, Show)
+pub struct ToolPreset {
+    pub kind: StrokeKind
+    pub style: StrokeStyle
+}
+
+pub fn ToolPreset.new(kind: StrokeKind, style: StrokeStyle) -> ToolPreset fails { ModelError } {
+    stroke_style_validate(style)?
+    ToolPreset { kind, style }
+}
+
+/// Ten fixed shortcut buttons, each optionally bound to a tool preset.
+pub struct ShortcutBank {
+    slots: [Option<ToolPreset>; 10]
+}
+
+pub fn ShortcutBank.empty() -> ShortcutBank {
+    ShortcutBank { slots: [Option<ToolPreset>.None; 10] }
+}
+
+/// The deterministic factory layout: four pens (red, yellow, white, cyan),
+/// red and yellow arrows, a red ellipse, a yellow rectangle, a white line, and
+/// an eraser.
+priv fn make_tool_preset(kind: StrokeKind, color: Color, width: f32) -> ToolPreset {
+    ToolPreset { kind, style: StrokeStyle { color, width, opacity: 1.0 } }
+}
+
+pub fn ShortcutBank.production_default() -> ShortcutBank {
+    let red = Color.rgba(255, 32, 32, 255)
+    let yellow = Color.rgba(255, 220, 0, 255)
+    let white = Color.rgba(255, 255, 255, 255)
+    let cyan = Color.rgba(0, 200, 255, 255)
+    ShortcutBank {
+        slots: [
+            .Some(make_tool_preset(.Freehand, red, 0.008)),
+            .Some(make_tool_preset(.Freehand, yellow, 0.008)),
+            .Some(make_tool_preset(.Freehand, white, 0.008)),
+            .Some(make_tool_preset(.Freehand, cyan, 0.008)),
+            .Some(make_tool_preset(.Arrow, red, 0.01)),
+            .Some(make_tool_preset(.Arrow, yellow, 0.01)),
+            .Some(make_tool_preset(.Ellipse, red, 0.01)),
+            .Some(make_tool_preset(.Rectangle, yellow, 0.01)),
+            .Some(make_tool_preset(.Line, white, 0.008)),
+            .Some(make_tool_preset(.Eraser, white, 0.04)),
+        ],
+    }
+}
+
+pub fn ShortcutBank.assign(mut bank: ShortcutBank, slot: u64, preset: Option<ToolPreset>) -> () fails { ModelError } {
+    if slot >= SHORTCUT_SLOTS {
+        fail ModelError.InvalidShortcutSlot(slot)
+    }
+    if preset is .Some(p) {
+        stroke_style_validate(p.style)?
+    }
+    bank.slots[slot] = preset
+}
+
+pub fn ShortcutBank.get(bank: ShortcutBank, slot: u64) -> Option<ToolPreset> fails { ModelError } {
+    if slot >= SHORTCUT_SLOTS {
+        fail ModelError.InvalidShortcutSlot(slot)
+    }
+    bank.slots[slot]
+}
+
+pub fn ShortcutBank.stroke(
+    bank: ShortcutBank,
+    slot: u64,
+    id: StrokeId,
+    author: AuthorId,
+    points: Vec<Point>,
+) -> Stroke fails { ModelError } {
+    let preset = match bank.get(slot)? {
+        .Some(p) => p
+        .None => fail ModelError.ShortcutUnassigned(slot),
+    }
+    Stroke.new(id, author, preset.kind, preset.style, points)?
+}

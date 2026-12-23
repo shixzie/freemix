@@ -1,0 +1,106 @@
+namespace freemix.ptz
+
+// Serial VISCA exchange framing, queueing, timeout, and counter tests.
+
+priv fn serial_vec(items: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for item in items { out.push(item) }
+    out
+}
+
+test "serial transaction writes a frame and parses the ack" {
+    let transport = ViscaSerialTransport.new(serial_vec([0x90, 0x41, 0xFF]), 5)
+    let pan_tilt = ViscaCommand.PanTiltHome.encode(visca_default_address())?
+    let reply = transport.transaction(pan_tilt.view_of())?
+    assert reply == ViscaReply.Ack { address: 1, socket: 1 }
+    assert transport.written() == pan_tilt
+    assert transport.timeout_ms() == 5
+    let counters = transport.counters()
+    assert counters.commands == 1
+    assert counters.replies == 1
+    assert counters.malformed_replies == 0
+    assert counters.timeouts == 0
+    assert counters.bytes_written == 5
+}
+
+test "serial replies completed in one read are kept in order" {
+    let transport = ViscaSerialTransport.new(
+        serial_vec([0x90, 0x41, 0xFF, 0x90, 0x51, 0xFF]), 5)
+    let pan_tilt = ViscaCommand.PanTiltHome.encode(visca_default_address())?
+    transport.send(pan_tilt.view_of())?
+    assert transport.receive()? == ViscaReply.Ack { address: 1, socket: 1 }
+    assert transport.receive()? == ViscaReply.Completion { address: 1, socket: 1, data: Vec.new() }
+    assert transport.counters().replies == 2
+    assert (try transport.receive()).is_err()
+}
+
+test "serial malformed and timed out replies are typed" {
+    let malformed = ViscaSerialTransport.new(serial_vec([0x01, 0xFF]), 5)
+    let pan_tilt = ViscaCommand.PanTiltHome.encode(visca_default_address())?
+    let result: Result<ViscaReply, ViscaSerialError> = try malformed.transaction(pan_tilt.view_of())
+    match result {
+        .Err(.Malformed(.TooShort)) => {}
+        _ => assert false
+    }
+    assert malformed.counters().malformed_replies == 1
+
+    let no_replies: Vec<u8> = Vec.new()
+    let blocked = ViscaSerialTransport.new(no_replies.view_of(), 5)
+    let timed_out = blocked.set_blocked(true)
+    let timeout: Result<ViscaReply, ViscaSerialError> = try timed_out.transaction(pan_tilt.view_of())
+    match timeout {
+        .Err(.Timeout) => {}
+        _ => assert false
+    }
+    assert timed_out.counters().timeouts == 1
+
+    let closed = ViscaSerialTransport.new(no_replies.view_of(), 5)
+    let io_error: Result<ViscaReply, ViscaSerialError> = try closed.transaction(pan_tilt.view_of())
+    match io_error {
+        .Err(.Io(_)) => {}
+        _ => assert false
+    }
+}
+
+test "serial only sends complete bounded frames" {
+    let transport = ViscaSerialTransport.new(serial_vec([0x90, 0x41, 0xFF]), 5)
+    let empty: Vec<u8> = Vec.new()
+    let too_many: Vec<u8> = Vec.new()
+    for _ in 0..17 { too_many.push(0x81) }
+    let bad_frames: Vec<Vec<u8>> = Vec.new()
+    bad_frames.push(empty)
+    bad_frames.push(serial_vec([0x81, 0x01]))
+    bad_frames.push(serial_vec([0x81, 0x01, 0x00, 0xFF, 0xFF]))
+    bad_frames.push(too_many)
+    for frame in bad_frames {
+        let result: Result<(), ViscaSerialError> = try transport.send(frame.view_of())
+        assert result.is_err()
+    }
+    transport.send(serial_vec([0x81, 0x01, 0x00, 0xFF]).view_of())?
+    assert transport.counters().commands == 1
+    assert transport.written() == serial_vec([0x81, 0x01, 0x00, 0xFF])
+}
+
+test "serial frame property accepts every encoded command" {
+    verify.property(.{ seed: 1451, trials: 100 }) { mut t =>
+        let address = ViscaAddress.make(t.uint_span(1, 7).to_u8())
+        let addr = match address { .Some(value) => value, .None => visca_default_address() }
+        let kinds = t.pick(6)
+        let command: ViscaCommand = if kinds == 0 { .PanTiltHome }
+            else if kinds == 1 { .ZoomDrive { speed: t.int_span(-7, 7).to_i8() } }
+            else if kinds == 2 { .FocusDrive { speed: t.int_span(-7, 7).to_i8() } }
+            else if kinds == 3 { .PanTiltDrive { pan: t.int_span(-24, 24).to_i8(), tilt: t.int_span(-20, 20).to_i8() } }
+            else if kinds == 4 { .Preset { action: .Recall, slot: t.uint_span(0, 254).to_u16() } }
+            else { .PanTiltAbsolute {
+                speeds: visca_default_speeds(),
+                pan: t.int_span(-2_448, 2_448).to_i32(),
+                tilt: t.int_span(-432, 1_296).to_i32(),
+            } }
+        let encoded_result: Result<Vec<u8>, ViscaEncodeError> = try command.encode(addr)
+        let encoded = match encoded_result { .Ok(value) => value, .Err(_) => return false }
+        let transport = ViscaSerialTransport.new(serial_vec([0x90, 0x41, 0xFF]), 1)
+        let sent: Result<(), ViscaSerialError> = try transport.send(encoded.view_of())
+        let reply: Result<ViscaReply, ViscaSerialError> = try transport.receive()
+        sent.is_ok() && reply.is_ok()
+    }
+}

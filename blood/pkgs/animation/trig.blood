@@ -1,0 +1,61 @@
+/// Deterministic fixed-point trigonometry for rotation renderers.
+namespace freemix.animation
+
+/// A full turn in millidegrees, the unit of `Property.Rotation`.
+pub const FULL_TURN_MILLIDEGREES: i64 = 360_000
+
+/// Q30 fixed-point `1.0`.
+pub const TRIG_ONE: i64 = 1_073_741_824
+
+/// `round(pi * 2^60)`.
+priv const PI_Q60_U64: u64 = 3_622_009_729_038_561_421
+
+/// `(sin, cos)` of `millidegrees` in Q30, deterministic on every host.
+pub fn sin_cos_q30(millidegrees: i64) -> (i64, i64) {
+    let angle = std.i64.rem_floor(millidegrees, FULL_TURN_MILLIDEGREES)
+    let quadrant = angle / 90_000
+    let remainder = angle % 90_000
+    let sin: i64 = 0
+    let cos: i64 = 0
+    if remainder == 0 {
+        sin = 0
+        cos = TRIG_ONE
+    } else {
+        let one = bi_u64(1).shl(60u64)
+        let x = try { bi_u64(remainder.to_u64()).mul(bi_u64(PI_Q60_U64)).div(bi_u64(180_000))? } catch { std.DivByZero {} => bi_zero() }
+        let square = x.mul(x).shr(60u64)
+        let sin_v = x.clone()
+        let sin_term = x.clone()
+        let cos_v = one.clone()
+        let cos_term = one.clone()
+        let k: u64 = 1
+        while k <= 12 {
+            let sin_den = bi_u64((2 * k) * (2 * k + 1))
+            let cos_den = bi_u64((2 * k - 1) * (2 * k))
+            let st = bdiv(sin_term.mul(square.clone()).shr(60u64), sin_den)
+            let ct = bdiv(cos_term.mul(square.clone()).shr(60u64), cos_den)
+            sin_term = st.neg()
+            cos_term = ct.neg()
+            sin_v = sin_v.add(sin_term.clone())
+            cos_v = cos_v.add(cos_term.clone())
+            k += 1
+        }
+        let half = bi_u64(1).shl(29u64)
+        let sin_rounded = bfloor_div(sin_v.add(half.clone()), bi_u64(1).shl(30u64))
+        let cos_rounded = bfloor_div(cos_v.add(half), bi_u64(1).shl(30u64))
+        sin = sat_trig(sin_rounded)
+        cos = sat_trig(cos_rounded)
+    }
+    match quadrant {
+        0 => (sin, cos)
+        1 => (cos, -sin)
+        2 => (-sin, -cos)
+        _ => (-cos, sin)
+    }
+}
+
+priv fn sat_trig(x: std.bigint.BigInt) -> i64 {
+    try { x.to_i64_checked()? } catch {
+        std.Overflow {} => if x.is_neg() { -9_223_372_036_854_775_808 } else { 9_223_372_036_854_775_807 }
+    }
+}

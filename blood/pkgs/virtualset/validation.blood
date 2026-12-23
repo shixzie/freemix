@@ -1,0 +1,285 @@
+namespace freemix.virtualset
+
+// Scene and shot validation. Ported from
+// crates/features/fm-virtual-set/src/validation.rs.
+
+pub const MAX_LAYERS: u64 = 64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BindingKind {
+    Background
+    Foreground
+    Talent
+    Key
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ValidationError {
+    TooManyLayers { actual: u64, maximum: u64 }
+    DuplicateLayerId(LayerId)
+    DuplicateTalentId(TalentId)
+    DuplicateCameraId(CameraId)
+    DuplicateZOrder { z_order: i64, first: LayerId, second: LayerId }
+    NonNormalizedGeometry(LayerId)
+    DegenerateGeometry(LayerId)
+    UnknownLayerTalent { layer_id: LayerId, talent_id: TalentId }
+    InvalidCameraPosition(CameraId)
+    InvalidCameraZoom(CameraId)
+    ShotSetMismatch { expected: SetId, actual: SetId }
+    MissingCamera(CameraId)
+    MissingBinding { layer_id: LayerId, kind: BindingKind }
+    MissingKeyBinding(TalentId)
+    DuplicateBinding { layer_id: LayerId, kind: BindingKind }
+    DuplicateKeyBinding(TalentId)
+    UnexpectedBinding { layer_id: LayerId, kind: BindingKind }
+    UnexpectedKeyBinding(TalentId)
+    BindingTalentMismatch { layer_id: LayerId, expected: TalentId, actual: TalentId }
+}
+
+@derive(Eq, Show)
+pub struct ValidationErrors {
+    priv items: Vec<ValidationError>
+}
+
+pub fn ValidationErrors.single(error: ValidationError) -> ValidationErrors {
+    let items: Vec<ValidationError> = Vec.new<ValidationError>()
+    items.push(error)
+    ValidationErrors { items }
+}
+
+pub fn ValidationErrors.errors(errors: ValidationErrors) -> [ValidationError] {
+    errors.items.view_of()
+}
+
+pub fn ValidationErrors.len(errors: ValidationErrors) -> u64 {
+    errors.items.len()
+}
+
+pub fn ValidationErrors.is_empty(errors: ValidationErrors) -> bool {
+    errors.items.is_empty()
+}
+
+priv fn finish(errors: Vec<ValidationError>) -> () fails { ValidationErrors } {
+    if errors.is_empty() {
+        ()
+    } else {
+        fail ValidationErrors { items: errors.clone() }
+    }
+}
+
+priv fn vec_has_layer(ids: Vec<LayerId>, id: LayerId) -> bool {
+    for item in ids {
+        if item.value == id.value { return true }
+    }
+    false
+}
+
+priv fn vec_has_talent(ids: Vec<TalentId>, id: TalentId) -> bool {
+    for item in ids {
+        if item.value == id.value { return true }
+    }
+    false
+}
+
+priv fn vec_has_camera(ids: Vec<CameraId>, id: CameraId) -> bool {
+    for item in ids {
+        if item.value == id.value { return true }
+    }
+    false
+}
+
+priv fn vec_has_key(ids: Vec<TalentId>, id: TalentId) -> bool {
+    vec_has_talent(ids, id)
+}
+
+/// Checks scene identity, geometry, layer ordering, talents, and camera presets.
+pub fn validate_scene(scene: VirtualSetScene) -> () fails { ValidationErrors } {
+    let errors: Vec<ValidationError> = Vec.new<ValidationError>()
+    if scene.layers.len() > MAX_LAYERS {
+        errors.push(.TooManyLayers { actual: scene.layers.len(), maximum: MAX_LAYERS })
+    }
+    let talents: Vec<TalentId> = Vec.new<TalentId>()
+    for t in scene.talents {
+        if vec_has_talent(talents, t) {
+            errors.push(.DuplicateTalentId(t))
+        } else {
+            talents.push(t)
+        }
+    }
+    let layer_ids: Vec<LayerId> = Vec.new<LayerId>()
+    let z_orders: Vec<(i64, LayerId)> = Vec.new<(i64, LayerId)>()
+    for layer in scene.layers {
+        if vec_has_layer(layer_ids, layer.id) {
+            errors.push(.DuplicateLayerId(layer.id))
+        } else {
+            layer_ids.push(layer.id)
+        }
+        let duplicate_z = false
+        for pair in z_orders {
+            if pair.0 == layer.z_order {
+                errors.push(.DuplicateZOrder {
+                    z_order: layer.z_order
+                    first: pair.1
+                    second: layer.id
+                })
+                duplicate_z = true
+            }
+        }
+        if !duplicate_z {
+            z_orders.push((layer.z_order, layer.id))
+        }
+        if !layer.plane.is_normalized() {
+            errors.push(.NonNormalizedGeometry(layer.id))
+        } else if layer.plane.is_degenerate() {
+            errors.push(.DegenerateGeometry(layer.id))
+        }
+        match layer.kind {
+            .Talent { talent_id, .. } => {
+                if !vec_has_talent(talents, talent_id) {
+                    errors.push(.UnknownLayerTalent { layer_id: layer.id, talent_id })
+                }
+            }
+            _ => ()
+        }
+    }
+    let cameras: Vec<CameraId> = Vec.new<CameraId>()
+    for preset in scene.camera_presets {
+        if vec_has_camera(cameras, preset.id) {
+            errors.push(.DuplicateCameraId(preset.id))
+        } else {
+            cameras.push(preset.id)
+        }
+        if !preset.position.is_normalized() {
+            errors.push(.InvalidCameraPosition(preset.id))
+        }
+        if !std.f32.is_finite(preset.zoom) || preset.zoom <= 0.0 {
+            errors.push(.InvalidCameraZoom(preset.id))
+        }
+    }
+    finish(errors)?
+}
+
+/// Checks that a shot targets the scene and completely binds its layers.
+pub fn validate_shot(scene: VirtualSetScene, shot: Shot) -> () fails { ValidationErrors } {
+    let errors: Vec<ValidationError> = Vec.new<ValidationError>()
+    if shot.set_id.value != scene.id.value {
+        errors.push(.ShotSetMismatch { expected: scene.id, actual: shot.set_id })
+    }
+    if scene.camera_preset(shot.camera_id) is .None {
+        errors.push(.MissingCamera(shot.camera_id))
+    }
+    let backgrounds: Vec<LayerId> = Vec.new<LayerId>()
+    for b in shot.bindings.backgrounds {
+        if vec_has_layer(backgrounds, b.layer_id) {
+            errors.push(.DuplicateBinding { layer_id: b.layer_id, kind: .Background })
+        } else {
+            backgrounds.push(b.layer_id)
+        }
+    }
+    let foregrounds: Vec<LayerId> = Vec.new<LayerId>()
+    for b in shot.bindings.foregrounds {
+        if vec_has_layer(foregrounds, b.layer_id) {
+            errors.push(.DuplicateBinding { layer_id: b.layer_id, kind: .Foreground })
+        } else {
+            foregrounds.push(b.layer_id)
+        }
+    }
+    let talent_layers: Vec<LayerId> = Vec.new<LayerId>()
+    for b in shot.bindings.talents {
+        if vec_has_layer(talent_layers, b.layer_id) {
+            errors.push(.DuplicateBinding { layer_id: b.layer_id, kind: .Talent })
+        } else {
+            talent_layers.push(b.layer_id)
+        }
+    }
+    let keys: Vec<TalentId> = Vec.new<TalentId>()
+    for b in shot.bindings.keys {
+        if vec_has_key(keys, b.talent_id) {
+            errors.push(.DuplicateKeyBinding(b.talent_id))
+        } else {
+            keys.push(b.talent_id)
+        }
+    }
+    let required_keys: Vec<TalentId> = Vec.new<TalentId>()
+    for layer in scene.layers {
+        match layer.kind {
+            .Background => {
+                if !vec_has_layer(backgrounds, layer.id) {
+                    errors.push(.MissingBinding { layer_id: layer.id, kind: .Background })
+                }
+            }
+            .Foreground => {
+                if !vec_has_layer(foregrounds, layer.id) {
+                    errors.push(.MissingBinding { layer_id: layer.id, kind: .Foreground })
+                }
+            }
+            .Talent { talent_id, key } => {
+                if !vec_has_layer(talent_layers, layer.id) {
+                    errors.push(.MissingBinding { layer_id: layer.id, kind: .Talent })
+                }
+                let binding_talent: Option<TalentId> = .None
+                for b in shot.bindings.talents {
+                    if b.layer_id.value == layer.id.value {
+                        binding_talent = .Some(b.talent_id)
+                    }
+                }
+                match binding_talent {
+                    .Some(actual) if actual.value != talent_id.value => {
+                        errors.push(.BindingTalentMismatch {
+                            layer_id: layer.id
+                            expected: talent_id
+                            actual
+                        })
+                    }
+                    _ => ()
+                }
+                if key == .Required {
+                    if !vec_has_talent(required_keys, talent_id) {
+                        required_keys.push(talent_id)
+                    }
+                    if !vec_has_key(keys, talent_id) {
+                        errors.push(.MissingKeyBinding(talent_id))
+                    }
+                }
+            }
+        }
+    }
+    // Reject bindings that target layers of another kind or unknown layers.
+    for layer_id in backgrounds {
+        let expected = false
+        for layer in scene.layers {
+            if layer.id.value == layer_id.value && layer.kind is .Background {
+                expected = true
+            }
+        }
+        if !expected {
+            errors.push(.UnexpectedBinding { layer_id, kind: .Background })
+        }
+    }
+    for layer_id in foregrounds {
+        let expected = false
+        for layer in scene.layers {
+            if layer.id.value == layer_id.value && layer.kind is .Foreground {
+                expected = true
+            }
+        }
+        if !expected {
+            errors.push(.UnexpectedBinding { layer_id, kind: .Foreground })
+        }
+    }
+    for layer_id in talent_layers {
+        let expected = false
+        for layer in scene.layers {
+            if layer.id.value == layer_id.value && layer.kind is .Talent { expected = true }
+        }
+        if !expected {
+            errors.push(.UnexpectedBinding { layer_id, kind: .Talent })
+        }
+    }
+    for talent_id in keys {
+        if !vec_has_talent(required_keys, talent_id) {
+            errors.push(.UnexpectedKeyBinding(talent_id))
+        }
+    }
+    finish(errors)?
+}

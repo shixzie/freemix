@@ -1,0 +1,278 @@
+namespace freemix.server
+
+/// How the server is operated. Development authentication is confined to
+/// loopback development runs, as in fm-server's `ServerMode`.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ServerMode {
+    Development,
+    Production,
+}
+
+/// Whether callers must present an authenticated token. Development mode
+/// only relaxes the loopback restriction; token resolution still goes
+/// through `RolePolicy` (default deny).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum AuthenticationMode {
+    Required,
+    Development,
+}
+
+/// Token-bucket rate shape: `per_second` replenishment and a `burst`
+/// capacity. Convert with `to_limiter_config` for `ratelimit.Limiter`.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct RateLimit {
+    pub per_second: u64,
+    pub burst: u64,
+}
+
+pub fn RateLimit.new(per_second: u64, burst: u64) -> RateLimit {
+    RateLimit { per_second, burst }
+}
+
+pub fn RateLimit.to_limiter_config(limit: RateLimit) -> ratelimit.Config {
+    ratelimit.Config {
+        rate: ratelimit.Rate.per_second(limit.per_second),
+        burst: limit.burst,
+    }
+}
+
+/// Converts a millisecond timestamp to nanoseconds with saturation instead
+/// of wrapping, for explicit `ratelimit` timestamps.
+pub fn ns_from_ms(ms: u64) -> u64 {
+    if ms > std.u64.MAX / 1_000_000 {
+        std.u64.MAX
+    } else {
+        ms * 1_000_000
+    }
+}
+
+priv fn eq_ignore_case(text: str, lower_literal: str) -> bool {
+    if text.len() != lower_literal.len() {
+        return false
+    }
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        let folded = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if folded != std.text.byte(lower_literal, i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_loopback_v4_prefix(host: str) -> bool {
+    if host.len() < 4 {
+        return false
+    }
+    std.text.byte(host, 0) == '1'
+        && std.text.byte(host, 1) == '2'
+        && std.text.byte(host, 2) == '7'
+        && std.text.byte(host, 3) == '.'
+}
+
+/// Whether `host` names only the local machine: `localhost`, the IPv4
+/// loopback range, or the IPv6 loopback literal.
+pub fn is_loopback_host(host: str) -> bool {
+    eq_ignore_case(host, "localhost")
+        || eq_ignore_case(host, "127.0.0.1")
+        || eq_ignore_case(host, "::1")
+        || eq_ignore_case(host, "[::1]")
+        || has_loopback_v4_prefix(host)
+}
+
+/// A syntactically valid bind host: an IP literal or host name without
+/// whitespace, slashes, or control bytes.
+pub fn bind_host_is_valid(host: str) -> bool {
+    if host.len() == 0 || host.len() > 255 {
+        return false
+    }
+    for i in 0..host.len() {
+        let b = std.text.byte(host, i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '-'
+            || b == '_'
+            || b == ':'
+            || b == '['
+            || b == ']'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a canonical control port. `0` means an ephemeral port, which the
+/// daemon's default control listener uses; `1..=65535` is an explicit port.
+pub fn parse_control_port(text: str) -> Option<u16> {
+    if text.len() == 0 || text.len() > 5 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        value = value * 10 + (b - '0').to_u64()
+    }
+    if value > 65_535 {
+        return .None
+    }
+    .Some(value.to_u16())
+}
+
+/// Complete server configuration. Defaults mirror fm-server's session
+/// limits and fm-daemon's raw/Web peer bounds.
+@derive(Eq, Hash, Show, std.Json)
+pub struct ServerConfig {
+    pub mode: ServerMode,
+    pub authentication: AuthenticationMode,
+    pub bind_host: str,
+    /// `0` selects an ephemeral port, as the daemon default does.
+    pub control_port: u16,
+    pub capabilities_digest: str,
+    /// Concurrent live sessions (handshaking, active, or draining).
+    pub max_sessions: u64,
+    /// Concurrent sessions still waiting for their handshake.
+    pub max_pending_handshakes: u64,
+    pub heartbeat_interval_ms: u64,
+    pub idle_timeout_ms: u64,
+    pub handshake_timeout_ms: u64,
+    /// Bounded inbound record size. Never exceeds the protocol line limit.
+    pub max_line_bytes: u64,
+    pub command_rate: RateLimit,
+    pub admission_rate: RateLimit,
+    pub max_outbound_messages: u64,
+    pub max_outbound_bytes: u64,
+    pub max_consecutive_protocol_errors: u32,
+}
+
+pub fn ServerConfig.default() -> ServerConfig {
+    ServerConfig {
+        mode: .Production,
+        authentication: .Required,
+        bind_host: "127.0.0.1",
+        control_port: 0,
+        capabilities_digest: "unknown",
+        max_sessions: 24,
+        max_pending_handshakes: 8,
+        heartbeat_interval_ms: 5_000,
+        idle_timeout_ms: 15_000,
+        handshake_timeout_ms: 5_000,
+        max_line_bytes: freemix.protocol.MAX_LINE_BYTES,
+        command_rate: RateLimit { per_second: 100, burst: 100 },
+        admission_rate: RateLimit { per_second: 64, burst: 32 },
+        max_outbound_messages: 256,
+        max_outbound_bytes: 4 * 1024 * 1024,
+        max_consecutive_protocol_errors: 3,
+    }
+}
+
+/// Sets the control port from an unbounded integer, enforcing the `u16`
+/// range. `0` remains an ephemeral port.
+pub fn ServerConfig.with_control_port(
+    config: ServerConfig,
+    port: u64,
+) -> ServerConfig fails { ConfigError } {
+    if port > 65_535 {
+        fail ConfigError.ControlPortOutOfRange { port }
+    }
+    let updated = config.clone()
+    updated.control_port = port.to_u16()
+    updated
+}
+
+/// Validates security invariants and bounded limits.
+pub fn ServerConfig.validate(config: ServerConfig) -> () fails { ConfigError } {
+    if config.authentication is .Development {
+        if config.mode is .Production {
+            fail ConfigError.DevelopmentAuthInProduction
+        }
+        if !is_loopback_host(config.bind_host) {
+            fail ConfigError.DevelopmentAuthRequiresLoopback
+        }
+    }
+    if !bind_host_is_valid(config.bind_host) {
+        fail ConfigError.InvalidBindHost { host: config.bind_host.clone() }
+    }
+    if config.max_sessions == 0 {
+        fail ConfigError.ZeroLimit { field: "max_sessions" }
+    }
+    if config.max_pending_handshakes == 0 {
+        fail ConfigError.ZeroLimit { field: "max_pending_handshakes" }
+    }
+    if config.heartbeat_interval_ms == 0 {
+        fail ConfigError.ZeroLimit { field: "heartbeat_interval_ms" }
+    }
+    if config.idle_timeout_ms == 0 {
+        fail ConfigError.ZeroLimit { field: "idle_timeout_ms" }
+    }
+    if config.handshake_timeout_ms == 0 {
+        fail ConfigError.ZeroLimit { field: "handshake_timeout_ms" }
+    }
+    if config.max_line_bytes == 0 {
+        fail ConfigError.ZeroLimit { field: "max_line_bytes" }
+    }
+    if config.max_line_bytes > freemix.protocol.MAX_LINE_BYTES {
+        fail ConfigError.LineLimitTooLarge {
+            bytes: config.max_line_bytes,
+            maximum: freemix.protocol.MAX_LINE_BYTES,
+        }
+    }
+    if config.command_rate.per_second == 0 {
+        fail ConfigError.ZeroLimit { field: "command_rate.per_second" }
+    }
+    if config.command_rate.burst == 0 {
+        fail ConfigError.ZeroLimit { field: "command_rate.burst" }
+    }
+    if config.admission_rate.per_second == 0 {
+        fail ConfigError.ZeroLimit { field: "admission_rate.per_second" }
+    }
+    if config.admission_rate.burst == 0 {
+        fail ConfigError.ZeroLimit { field: "admission_rate.burst" }
+    }
+    if config.max_outbound_messages == 0 {
+        fail ConfigError.ZeroLimit { field: "max_outbound_messages" }
+    }
+    if config.max_outbound_bytes == 0 {
+        fail ConfigError.ZeroLimit { field: "max_outbound_bytes" }
+    }
+    if config.max_consecutive_protocol_errors == 0 {
+        fail ConfigError.ZeroLimit { field: "max_consecutive_protocol_errors" }
+    }
+}
+
+@derive(Eq, Show)
+pub enum ConfigError {
+    DevelopmentAuthInProduction
+    DevelopmentAuthRequiresLoopback
+    InvalidBindHost { host: str }
+    ZeroLimit { field: str }
+    LineLimitTooLarge { bytes: u64, maximum: u64 }
+    ControlPortOutOfRange { port: u64 }
+}
+
+pub fn ConfigError.code(error: ConfigError) -> str {
+    match error {
+        .DevelopmentAuthInProduction => "development_auth_in_production",
+        .DevelopmentAuthRequiresLoopback => "development_auth_requires_loopback",
+        .InvalidBindHost { .. } => "invalid_bind_host",
+        .ZeroLimit { .. } => "zero_limit",
+        .LineLimitTooLarge { .. } => "line_limit_too_large",
+        .ControlPortOutOfRange { .. } => "control_port_out_of_range",
+    }
+}
+
+pub fn ConfigError.message(error: ConfigError) -> str {
+    match error {
+        .DevelopmentAuthInProduction => "development authentication is forbidden in production".clone(),
+        .DevelopmentAuthRequiresLoopback => "development authentication requires a loopback bind host".clone(),
+        .InvalidBindHost { host } => "bind host `${host}` is not a valid address or host name",
+        .ZeroLimit { field } => "server limit `${field}` must be nonzero",
+        .LineLimitTooLarge { bytes, maximum } => "max_line_bytes ${bytes} exceeds the protocol limit ${maximum}",
+        .ControlPortOutOfRange { port } => "control port ${port} is outside 0..=65535",
+    }
+}

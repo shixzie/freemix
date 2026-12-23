@@ -1,0 +1,545 @@
+namespace freemix.telestrator
+
+// Unit, property, and verify model tests for the telestrator package.
+
+const BOARD_A: BoardId = BoardId { value: 1 }
+const ALICE: AuthorId = AuthorId { value: 10 }
+const BOB: AuthorId = AuthorId { value: 11 }
+
+fn red() -> Color { Color.rgba(255, 0, 0, 255) }
+
+fn style(c: Color) -> StrokeStyle fails { ModelError } {
+    StrokeStyle.new(c, 0.2, 1.0)?
+}
+
+fn point(id: u64, x: f32, y: f32) -> Point fails { ModelError } {
+    Point.new(PointId.new(id), x, y)?
+}
+
+fn stroke(id: u64, author: AuthorId, kind: StrokeKind, points: Vec<Point>) -> Stroke fails { ModelError } {
+    Stroke.new(StrokeId.new(id), author, kind, style(red())?, points)?
+}
+
+fn op(seq: u64, author: AuthorId, kind: OperationKind) -> Operation {
+    Operation.new(OperationId.new(seq), BOARD_A, seq, author, kind)
+}
+
+test "point and style validation" {
+    let p = Point.new(PointId.new(1), 0.5, 0.5)?
+    assert p.x == 0.5
+    assert (try { Point.new(PointId.new(2), -0.1, 0.0)?; false } catch { ModelError.InvalidPoint => true, _ => false })
+    assert (try { Point.new(PointId.new(3), 0.0, 1.1)?; false } catch { ModelError.InvalidPoint => true, _ => false })
+    assert (try { StrokeStyle.new(red(), 0.0, 1.0)?; false } catch { ModelError.InvalidWidth => true, _ => false })
+    assert (try { StrokeStyle.new(red(), 0.1, 1.5)?; false } catch { ModelError.InvalidOpacity => true, _ => false })
+    assert StrokeKind.Freehand.requires_two_points() == false
+    assert StrokeKind.Eraser.requires_two_points() == false
+    assert StrokeKind.Line.requires_two_points()
+    assert StrokeKind.Rectangle.requires_two_points()
+}
+
+test "add update finalize delete clear" {
+    let b = Board.new(BOARD_A)
+    let s1 = stroke(1, ALICE, .Freehand, [point(1, 0.0, 0.0)?])?
+    assert b.apply(op(1, ALICE, .Add(s1)))? == .Applied
+    assert b.apply(op(2, ALICE, .Update { stroke_id: StrokeId.new(1), points: [point(2, 1.0, 1.0)?] }))? == .Applied
+    assert b.apply(op(3, ALICE, .Finalize { stroke_id: StrokeId.new(1) }))? == .Applied
+    assert b.stroke(StrokeId.new(1)) is .Some(_)
+    match b.stroke(StrokeId.new(1)) {
+        .Some(st) => {
+            assert st.is_finalized()
+            assert st.points().len() == 2
+        }
+        .None => assert false
+    }
+    assert b.apply(op(4, BOB, .Delete { stroke_id: StrokeId.new(1) }))? == .Applied
+    assert b.strokes().len() == 0
+    let s2 = stroke(2, BOB, .Line, [point(3, 0.0, 0.0)?, point(4, 1.0, 1.0)?])?
+    assert b.apply(op(5, BOB, .Add(s2)))? == .Applied
+    assert b.apply(op(6, ALICE, .Clear))? == .Applied
+    assert b.strokes().len() == 0
+}
+
+test "rejects gaps conflicts and accepts exact duplicates" {
+    let board = Board.new(BOARD_A)
+    let first = op(1, ALICE, .Clear)
+    assert board.apply(first.clone())? == .Applied
+    assert board.apply(first)? == .Duplicate
+    let conflict = Operation.new(OperationId.new(1), BOARD_A, 2, ALICE, .Clear)
+    assert (try { board.apply(conflict)?; false } catch { ModelError.OperationIdConflict(id) => id.value == 1, _ => false })
+    let gap = op(3, ALICE, .Clear)
+    assert (try { board.apply(gap)?; false } catch { ModelError.SequenceGap { expected, actual } => expected == 2 && actual == 3, _ => false })
+    assert board.last_sequence() == 1
+}
+
+test "author and global undo are independent and redo ordering holds" {
+    let board = Board.new(BOARD_A)
+    let s1 = stroke(1, ALICE, .Line, [point(1, 0.0, 0.0)?, point(2, 1.0, 1.0)?])?
+    let s2 = stroke(2, BOB, .Line, [point(3, 1.0, 0.0)?, point(4, 0.0, 1.0)?])?
+    assert board.apply(op(1, ALICE, .Add(s1)))? == .Applied
+    assert board.apply(op(2, BOB, .Add(s2)))? == .Applied
+    assert board.apply(op(3, ALICE, .Undo(.Author)))? == .Applied
+    assert board.strokes().len() == 1
+    assert board.strokes()[0].id().value == 2
+    assert board.apply(op(4, ALICE, .Undo(.Global)))? == .Applied
+    assert board.strokes().len() == 0
+    // Redo global restores Bob's stroke first, then Alice's.
+    assert board.apply(op(5, BOB, .Redo(.Author)))? == .Applied
+    assert board.strokes().len() == 1
+    assert board.strokes()[0].id().value == 2
+    assert board.apply(op(6, ALICE, .Redo(.Author)))? == .Applied
+    assert board.strokes().len() == 2
+    assert board.apply(op(7, BOB, .Redo(.Author)))? == .NothingToRedo
+}
+
+test "new mutation clears only that author's redo stack" {
+    let board = Board.new(BOARD_A)
+    let s1 = stroke(1, ALICE, .Line, [point(1, 0.0, 0.0)?, point(2, 1.0, 1.0)?])?
+    let s2 = stroke(2, BOB, .Line, [point(3, 1.0, 0.0)?, point(4, 0.0, 1.0)?])?
+    assert board.apply(op(1, ALICE, .Add(s1)))? == .Applied
+    assert board.apply(op(2, BOB, .Add(s2)))? == .Applied
+    assert board.apply(op(3, ALICE, .Undo(.Author)))? == .Applied
+    // Alice has redo; Bob's fresh mutation must keep it.
+    let s3 = stroke(3, BOB, .Freehand, [point(5, 0.5, 0.5)?])?
+    assert board.apply(op(4, BOB, .Add(s3)))? == .Applied
+    assert board.apply(op(5, ALICE, .Redo(.Author)))? == .Applied
+    assert board.strokes().len() == 3
+    // Now Alice undoes and does a fresh mutation, clearing her redo.
+    assert board.apply(op(6, ALICE, .Undo(.Author)))? == .Applied
+    let s4 = stroke(4, ALICE, .Freehand, [point(6, 0.2, 0.2)?])?
+    assert board.apply(op(7, ALICE, .Add(s4)))? == .Applied
+    assert board.apply(op(8, ALICE, .Redo(.Author)))? == .NothingToRedo
+}
+
+test "undo and redo at empty are no-ops" {
+    let board = Board.new(BOARD_A)
+    assert board.apply(op(1, ALICE, .Undo(.Author)))? == .NothingToUndo
+    assert board.apply(op(2, ALICE, .Redo(.Author)))? == .NothingToRedo
+    assert board.last_sequence() == 2
+    assert board.strokes().len() == 0
+}
+
+test "history and state bounds are enforced" {
+    let limits = Limits.new(2, 1, 2)?
+    let board = Board.with_limits(BOARD_A, limits)?
+    let s1 = stroke(1, ALICE, .Freehand, [point(1, 0.0, 0.0)?])?
+    assert board.apply(op(1, ALICE, .Add(s1)))? == .Applied
+    let s2 = stroke(2, BOB, .Freehand, [point(2, 0.0, 0.0)?])?
+    assert (try { board.apply(op(2, BOB, .Add(s2)))?; false } catch { ModelError.StrokeLimitExceeded => true, _ => false })
+    assert (try {
+        board.apply(op(2, ALICE, .Update { stroke_id: StrokeId.new(1), points: [point(2, 0.5, 0.5)?, point(3, 1.0, 1.0)?] }))?; false
+    } catch { ModelError.PointLimitExceeded => true, _ => false })
+    assert board.apply(op(2, BOB, .Clear))? == .Applied
+    assert board.apply(op(3, BOB, .Clear))? == .Applied
+    assert board.operation_history_len() == 2
+    assert board.undo_history_len() <= 2
+    assert (try { board.apply(op(1, ALICE, .Clear))?; false } catch { ModelError.OperationTooOld(1) => true, _ => false })
+}
+
+test "clear can be undone and redone" {
+    let board = Board.new(BOARD_A)
+    let s1 = stroke(1, ALICE, .Freehand, [point(1, 0.5, 0.5)?])?
+    assert board.apply(op(1, ALICE, .Add(s1)))? == .Applied
+    assert board.apply(op(2, BOB, .Clear))? == .Applied
+    assert board.strokes().len() == 0
+    assert board.apply(op(3, BOB, .Undo(.Author)))? == .Applied
+    assert board.strokes().len() == 1
+    assert board.apply(op(4, BOB, .Redo(.Author)))? == .Applied
+    assert board.strokes().len() == 0
+}
+
+test "laser pointers are ephemeral and ordered" {
+    let board = Board.new(BOARD_A)
+    let a = LaserPointer.new(0.25, 0.25, red(), 0.02, 100)?
+    let b = LaserPointer.new(0.75, 0.75, red(), 0.02, 100)?
+    assert board.set_laser(BOB, b)? == .Updated
+    assert board.set_laser(ALICE, a)? == .Updated
+    let stale = LaserPointer.new(0.1, 0.1, red(), 0.02, 50)?
+    assert board.set_laser(ALICE, stale)? == .Stale
+    let active = board.active_lasers(200)
+    assert active.len() == 2
+    assert active[0].0.value == 10
+    assert board.active_lasers(1700).len() == 0
+    assert board.prune_lasers(1700) == 2
+    assert board.clear_laser(ALICE) == false
+}
+
+test "shortcut bank production default and assignment" {
+    let bank = ShortcutBank.production_default()
+    assert bank.get(0)? is .Some(_)
+    assert bank.get(9)? is .Some(_)
+    assert (try { bank.get(10)?; false } catch { ModelError.InvalidShortcutSlot(10) => true, _ => false })
+    let assigned = ToolPreset.new(.Line, style(red())?)?
+    bank.assign(0, .Some(assigned))?
+    assert bank.stroke(0, StrokeId.new(7), ALICE, [point(1, 0.0, 0.0)?, point(2, 1.0, 1.0)?])?.kind() == .Line
+    bank.assign(1, .None)?
+    assert (try { bank.stroke(1, StrokeId.new(8), ALICE, [point(1, 0.0, 0.0)?])?; false } catch { ModelError.ShortcutUnassigned(1) => true, _ => false })
+}
+
+test "shapes render deterministically and clip edges" {
+    let kinds: Vec<StrokeKind> = [.Freehand, .Line, .Arrow, .Rectangle, .Ellipse]
+    for kind in kinds {
+        let board = Board.new(BOARD_A)
+        let s = stroke(1, ALICE, kind, [point(1, 0.0, 0.0)?, point(2, 1.0, 1.0)?])?
+        assert board.apply(op(1, ALICE, .Add(s)))? == .Applied
+        let layer = board.render(9, 9)?
+        assert layer.pixels().len() == 9 * 9 * 4
+        let any = false
+        let px = layer.pixels()
+        let i: u64 = 0
+        while i + 4 <= px.len() {
+            if px[i + 3] > 0 { any = true }
+            i += 4
+        }
+        assert any
+        assert layer.pixel(0, 0) is .Some(_)
+        let again = board.render(9, 9)?
+        assert again == layer
+    }
+}
+
+test "image and text stamps render and validate" {
+    let image = ImageStamp.new(2, 2, [
+        255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ])?
+    assert image.pixel(0, 0) == .Some([255, 0, 0, 255])
+    assert image.pixel(2, 0) is .None
+    assert (try { ImageStamp.new(1, 1, [0u8, 0, 0])?; false } catch { ModelError.ImageBytes => true, _ => false })
+    let board = Board.new(BOARD_A)
+    let s = Stroke.new_image(StrokeId.new(1), ALICE, style(Color.rgba(255, 255, 255, 255))?, [point(1, 0.0, 0.0)?, point(2, 1.0, 1.0)?], image)?
+    assert board.apply(op(1, ALICE, .Add(s)))? == .Applied
+    let layer = board.render(4, 4)?
+    assert layer.pixel(0, 0) == .Some([255, 0, 0, 255])
+    assert layer.pixel(3, 0) == .Some([0, 255, 0, 255])
+    assert layer.pixel(0, 3) == .Some([0, 0, 255, 255])
+    assert layer.pixel(3, 3) == .Some([255, 255, 255, 255])
+
+    let text = TextStamp.new("Hi", 2, 1, [255u8, 0])?
+    assert text.alpha(0, 0) == .Some(255)
+    assert text.alpha(1, 0) == .Some(0)
+    assert text.alpha(2, 0) is .None
+    assert (try { TextStamp.new("", 1, 1, [0u8])?; false } catch { ModelError.InvalidText => true, _ => false })
+    assert (try { TextStamp.new("a\nb", 1, 1, [0u8])?; false } catch { ModelError.InvalidText => true, _ => false })
+    let tboard = Board.new(BOARD_A)
+    let ts = Stroke.new_text(StrokeId.new(1), ALICE, style(red())?, [point(1, 0.0, 0.0)?, point(2, 1.0, 1.0)?], text)?
+    assert tboard.apply(op(1, ALICE, .Add(ts)))? == .Applied
+    let tl = tboard.render(4, 1)?
+    assert tl.pixel(0, 0) == .Some([255, 0, 0, 255])
+    assert tl.pixel(2, 0) == .Some([0, 0, 0, 0])
+}
+
+test "eraser clears destination and premultiply scales channels" {
+    let board = Board.new(BOARD_A)
+    let line = stroke(1, ALICE, .Line, [point(1, 0.0, 0.5)?, point(2, 1.0, 0.5)?])?
+    assert board.apply(op(1, ALICE, .Add(line)))? == .Applied
+    let before = board.render(5, 5)?
+    assert before.pixel(2, 2) == .Some([255, 0, 0, 255])
+    let eraser = stroke(2, ALICE, .Eraser, [point(3, 0.5, 0.0)?, point(4, 0.5, 1.0)?])?
+    assert board.apply(op(2, ALICE, .Add(eraser)))? == .Applied
+    let after = board.render(5, 5)?
+    assert after.pixel(2, 2) == .Some([0, 0, 0, 0])
+    let premul = before.to_premultiplied_rgba()
+    let offset = (2 * 5 + 2) * 4
+    assert premul[offset] == 255 && premul[offset + 3] == 255
+}
+
+test "filled rectangle and ellipse primitives paint" {
+    let layer = RenderLayer.blank(16, 16)?
+    let white = Color.rgba(255, 255, 255, 255)
+    layer.paint_rectangle_filled(2, 2, 5, 5, white, 255, .Over)
+    assert layer.pixel(2, 2) == .Some([255, 255, 255, 255])
+    assert layer.pixel(5, 5) == .Some([255, 255, 255, 255])
+    assert layer.pixel(6, 6) == .Some([0, 0, 0, 0])
+    let oval = RenderLayer.blank(16, 16)?
+    oval.paint_ellipse_filled(2, 2, 12, 12, white, 255, .Over)
+    assert oval.pixel(7, 7) == .Some([255, 255, 255, 255])
+    assert oval.pixel(2, 2) == .Some([0, 0, 0, 0])
+    let outline = RenderLayer.blank(16, 16)?
+    outline.paint_ellipse_outline(2, 2, 12, 12, 710, white, 255, .Over)
+    assert outline.pixel(7, 2) is .Some(_)
+}
+
+test "composite alpha over onto RawVideo" {
+    let overlay = RenderLayer.blank(2, 1)?
+    let red_half = Color.rgba(255, 0, 0, 128)
+    overlay.stamp_disc(0, 0, 710, red_half, 255, .Over)
+    let dims = freemix.types.VideoDimensions { width: 2, height: 1 }
+    let bg = freemix.types.RawVideo {
+        data: [0u8, 0, 255, 255, 10, 20, 30, 200]
+        format: freemix.types.VideoFormat {
+            dims
+            rate: freemix.types.FPS_60
+            pixel: .Rgba8
+            scan: .Progressive
+            color: freemix.types.BT709_LIMITED
+        }
+        pts_ns: 42
+        duration_ns: 16_666_666
+        keyframe: true
+    }
+    let out = composite_over(bg, overlay, 1000)?
+    assert out.pts_ns == 42
+    assert out.duration_ns == 16_666_666
+    assert out.data[0] > 100 && out.data[1] == 0
+    // Opacity zero leaves the layer unchanged.
+    let overlay2 = RenderLayer.blank(2, 1)?
+    overlay2.stamp_disc(0, 0, 710, red_half, 255, .Over)
+    let bg2 = freemix.types.RawVideo {
+        data: [0u8, 0, 255, 255, 10, 20, 30, 200]
+        format: freemix.types.VideoFormat {
+            dims
+            rate: freemix.types.FPS_60
+            pixel: .Rgba8
+            scan: .Progressive
+            color: freemix.types.BT709_LIMITED
+        }
+        pts_ns: 0
+        duration_ns: 0
+        keyframe: false
+    }
+    let out0 = composite_over(bg2, overlay2, 0)?
+    assert out0.data[0] == 0 && out0.data[2] == 255
+    assert (try { composite_over(bg, overlay, 1001)?; false } catch { CompositeError.OpacityOutOfRange(1001) => true, _ => false })
+}
+
+test "replay reveals strokes progressively and reports completion" {
+    let board = Board.new(BOARD_A)
+    let pts: Vec<Point> = [point(1, 0.0, 0.0)?, point(2, 0.5, 0.5)?, point(3, 1.0, 1.0)?]
+    let s = stroke(1, ALICE, .Freehand, pts)?
+    assert board.apply(op(1, ALICE, .Add(s)))? == .Applied
+    let timeline = ReplayTimeline.new()
+    timeline.add_cue(ReplayCue.new(StrokeId.new(1), 10, 20))?
+    assert timeline.end_frame() == 30
+    assert timeline.is_complete(29) == false
+    assert timeline.is_complete(30)
+    // Before the cue starts: nothing visible.
+    let f0 = timeline.sample(board, 9)?
+    assert f0.strokes.len() == 0
+    // At the start frame the freehand shows its first point.
+    let f1 = timeline.sample(board, 10)?
+    assert f1.strokes.len() == 1
+    assert f1.strokes[0].points().len() == 1
+    // Halfway through: partial path with an interpolated endpoint.
+    let f2 = timeline.sample(board, 20)?
+    assert f2.strokes[0].points().len() >= 2
+    let f3 = timeline.sample(board, 30)?
+    assert f3.strokes[0].points().len() == 3
+    assert f3.complete
+    // Shape strokes grow from first to interpolated last point.
+    let board2 = Board.new(BOARD_A)
+    let shape = stroke(2, ALICE, .Line, [point(1, 0.0, 0.0)?, point(2, 1.0, 0.0)?])?
+    assert board2.apply(op(1, ALICE, .Add(shape)))? == .Applied
+    let tl2 = ReplayTimeline.new()
+    tl2.add_cue(ReplayCue.new(StrokeId.new(2), 0, 10))?
+    let mid = tl2.sample(board2, 5)?
+    assert mid.strokes[0].points().len() == 2
+    assert mid.strokes[0].points()[1].x > 0.4 && mid.strokes[0].points()[1].x < 0.6
+    assert (try { tl2.add_cue(ReplayCue.new(StrokeId.new(2), 0, 1))?; false } catch { ReplayError.DuplicateCue(id) => id.value == 2, _ => false })
+    let missing = ReplayTimeline.new()
+    missing.add_cue(ReplayCue.new(StrokeId.new(99), 0, 0))?
+    assert (try { missing.sample(board2, 0)?; false } catch { ReplayError.UnknownStroke(id) => id.value == 99, _ => false })
+    assert render_replay_frame(f3, 5, 5)?.pixels().len() == 100
+}
+
+test "layer toggles and channel router" {
+    let t = LayerToggle.default_on()
+    assert t.is_visible()
+    let off = t.set_enabled(false)
+    assert off.is_visible() == false
+    assert off.set_enabled(true).toggle_live().is_visible() == false
+    let router = ChannelRouter.new()
+    let a = ChannelAssignment.new(ChannelId.new(1), BOARD_A, ALICE)
+    assert router.assign(a) is .None
+    assert router.lookup(ChannelId.new(1)) is .Some(_)
+    assert router.channel_for_board(BOARD_A) == .Some(ChannelId.new(1))
+    let a2 = ChannelAssignment.new(ChannelId.new(1), BOARD_A, BOB)
+    assert router.assign(a2) is .Some(_)
+    assert router.unassign(ChannelId.new(1)) is .Some(_)
+    assert router.unassign(ChannelId.new(1)) is .None
+    let board = Board.new(BOARD_A)
+    assert render_toggled_layer(board, off, 4, 4)? is .None
+}
+
+test "property: undo redo counts match reference state" (seed: u64, mut t: std.Tape) {
+    for trial in 0..32 {
+        let _ = trial
+        let limits = Limits.new(8, 64, 4)?
+        let board = Board.with_limits(BOARD_A, limits)?
+        let seq: u64 = 0
+        let strokes: u64 = 0
+        let undo: u64 = 0
+        let redo: u64 = 0
+        let next_id: u64 = 1
+        for step_i in 0..40 {
+            let _ = step_i
+            let action = t.uint_span(0, 2)
+            seq += 1
+            if action == 0 {
+                let s = stroke(next_id, ALICE, .Freehand, [point(next_id, 0.5, 0.5)?])?
+                let outcome = board.apply(op(seq, ALICE, .Add(s)))?
+                assert outcome == .Applied
+                strokes += 1
+                undo += 1
+                if undo > 4 { undo = 4 }
+                redo = 0
+                next_id += 1
+            } else if action == 1 {
+                let outcome = board.apply(op(seq, ALICE, .Undo(.Author)))?
+                if undo > 0 && strokes > 0 {
+                    assert outcome == .Applied
+                    undo -= 1
+                    if redo < 4 { redo += 1 }
+                    strokes -= 1
+                } else {
+                    assert outcome == .NothingToUndo
+                }
+            } else {
+                let outcome = board.apply(op(seq, ALICE, .Redo(.Author)))?
+                if redo > 0 {
+                    assert outcome == .Applied
+                    redo -= 1
+                    if undo < 4 { undo += 1 }
+                    strokes += 1
+                } else {
+                    assert outcome == .NothingToRedo
+                }
+            }
+            assert board.strokes().len() == strokes
+            assert board.undo_history_len() == undo
+            assert board.redo_history_len() == redo
+            assert board.last_sequence() == seq
+        }
+    }
+}
+
+test "property: replay visibility is monotonic in frame" (seed: u64, mut t: std.Tape) {
+    for trial in 0..24 {
+        let _ = trial
+        let board = Board.new(BOARD_A)
+        let npoints = t.uint_span(1, 5)
+        let pts: Vec<Point> = Vec.new<Point>()
+        for i in 0..npoints {
+            let x = t.uint_span(0, 1000).to_f32() / 1000.0
+            let y = t.uint_span(0, 1000).to_f32() / 1000.0
+            pts.push(point(i + 1, x, y)?)
+        }
+        let kind: StrokeKind = if t.bool() { .Freehand } else { .Line }
+        let s = stroke(1, ALICE, kind, pts)?
+        assert board.apply(op(1, ALICE, .Add(s)))? == .Applied
+        let start = t.uint_span(0, 100)
+        let duration = t.uint_span(1, 50)
+        let tl = ReplayTimeline.new()
+        tl.add_cue(ReplayCue.new(StrokeId.new(1), start, duration))?
+        let last_len: u64 = 0
+        let f: u64 = 0
+        while f <= start + duration {
+            let frame = tl.sample(board, f)?
+            let len = if frame.strokes.len() > 0 { frame.strokes[0].points().len() } else { 0 }
+            assert len >= last_len
+            last_len = len
+            f += 1
+        }
+        let final_frame = tl.sample(board, start + duration)?
+        assert final_frame.strokes[0].points().len() == npoints
+    }
+}
+
+test "property: rendering random lines is deterministic and bounded" (seed: u64, mut t: std.Tape) {
+    for trial in 0..16 {
+        let _ = trial
+        let x0 = t.uint_span(0, 1000).to_f32() / 1000.0
+        let y0 = t.uint_span(0, 1000).to_f32() / 1000.0
+        let x1 = t.uint_span(0, 1000).to_f32() / 1000.0
+        let y1 = t.uint_span(0, 1000).to_f32() / 1000.0
+        let width_permille = t.uint_span(1, 100)
+        let st = StrokeStyle.new(red(), width_permille.to_f32() / 1000.0, 1.0)?
+        let s = Stroke.new(StrokeId.new(1), ALICE, .Line, st, [point(1, x0, y0)?, point(2, x1, y1)?])?
+        let board = Board.new(BOARD_A)
+        assert board.apply(op(1, ALICE, .Add(s)))? == .Applied
+        let w = t.uint_span(2, 20)
+        let h = t.uint_span(2, 20)
+        let a = board.render(w, h)?
+        let b = board.render(w, h)?
+        assert a == b
+        assert a.pixels().len() == w * h * 4
+    }
+}
+
+// verify model: bounded single-author undo/redo state machine.
+@derive(Copy, std.Eq, std.Hash)
+priv enum UndoAct {
+    Add
+    Undo
+    Redo
+}
+
+@derive(Copy, std.Eq, std.Ord, std.Hash)
+priv struct UndoState {
+    pub strokes: u8
+    pub undo: u8
+    pub redo: u8
+}
+
+@derive(Copy)
+priv struct UndoModel {}
+
+impl verify.Named<UndoAct> for UndoModel {
+    fn action_name(m: Self, a: UndoAct) -> str {
+        let _ = m
+        match a {
+            .Add => "add"
+            .Undo => "undo"
+            .Redo => "redo"
+        }
+    }
+}
+
+impl verify.Model<UndoState, UndoAct> for UndoModel {
+    fn init(m: Self, mut out: Vec<UndoState>) {
+        let _ = m
+        out.push(UndoState { strokes: 0, undo: 0, redo: 0 })
+    }
+
+    fn actions(m: Self, s: UndoState, mut out: Vec<UndoAct>) {
+        let _ = m
+        if s.strokes < 2 { out.push(.Add) }
+        if s.undo > 0 && s.strokes > 0 { out.push(.Undo) }
+        if s.redo > 0 && s.strokes < 2 { out.push(.Redo) }
+    }
+
+    fn step(m: Self, s: UndoState, a: UndoAct) -> Option<UndoState> {
+        let _ = m
+        match a {
+            .Add => {
+                if s.strokes >= 2 { return .None }
+                let undo = s.undo + 1
+                if undo > 2 { undo = 2 }
+                .Some(UndoState { strokes: s.strokes + 1, undo, redo: 0 })
+            }
+            .Undo => {
+                if s.undo == 0 || s.strokes == 0 { return .None }
+                let redo = s.redo + 1
+                if redo > 2 { redo = 2 }
+                .Some(UndoState { strokes: s.strokes - 1, undo: s.undo - 1, redo })
+            }
+            .Redo => {
+                if s.redo == 0 || s.strokes >= 2 { return .None }
+                let undo = s.undo + 1
+                if undo > 2 { undo = 2 }
+                .Some(UndoState { strokes: s.strokes + 1, undo, redo: s.redo - 1 })
+            }
+        }
+    }
+
+    fn check(m: Self, s: UndoState, mut broken: Vec<verify.FailureId>) {
+        let _ = m
+        if s.undo > 2 || s.redo > 2 || s.strokes > 2 {
+            broken.push(verify.FailureId.in_suite("telestrator", "bounds", verify.FailureKind.Custom("undo/redo/stroke bound broken")))
+        }
+    }
+}
+
+test "verify model: undo redo bounds and pending redo clearing" {
+    let sp = verify.spec<UndoModel, UndoState, UndoAct>(UndoModel {})
+    let report = sp.try_explore(verify.ExploreOptions { name: "telestrator-undo-bounds", max_states: .Some(100_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}

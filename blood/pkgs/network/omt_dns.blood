@@ -1,0 +1,337 @@
+namespace freemix.network
+
+/// The DNS-SD service type every OMT sender advertises.
+pub const OMT_SERVICE_TYPE: str = "_omt._tcp"
+/// The service type with its DNS-SD domain.
+pub const OMT_DNS_SD_SERVICE: str = "_omt._tcp.local."
+/// The discovery server's default TCP port.
+pub const OMT_DISCOVERY_PORT: u16 = 6399
+/// The first source port OMT implementations try.
+pub const OMT_SOURCE_PORT_START: u16 = 6400
+/// The last source port OMT implementations try.
+pub const OMT_SOURCE_PORT_END: u16 = 6600
+/// Longest DNS label, in bytes.
+pub const OMT_MAX_DNS_LABEL_BYTES: u64 = 63
+/// Longest DNS name wire length (RFC 1035).
+pub const OMT_MAX_DNS_NAME_BYTES: u64 = 255
+/// Hard cap on compression-pointer jumps while decoding one name.
+pub const OMT_DNS_MAX_JUMPS: u64 = 64
+
+@derive(Eq, Show)
+pub enum OmtDnsError {
+    EmptyName
+    LabelTooLong
+    NameTooLong
+    InvalidCharacter
+    MalformedPacket
+    PointerLoop
+    TooManyJumps
+    InvalidTxtKey
+    InvalidTxtValue
+    TxtTooLong
+    InvalidServiceName
+    InvalidHostName
+    Utf8
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OmtDnsDecoded {
+    pub name: str
+    pub next_offset: u64
+    pub jumps: u64
+}
+
+pub fn OmtDnsName.encode(name: str) -> Vec<u8> fails { OmtDnsError } {
+    if name.is_empty() { fail OmtDnsError.EmptyName }
+    if name == "." { return [0] }
+    let body = if name.ends_with(".") { name[..name.len() - 1].clone() } else { name.clone() }
+    if body.is_empty() { fail OmtDnsError.EmptyName }
+    let labels = body.split(".")
+    let out = std.bytes.Bytes.with_capacity(body.len() + 2)
+    for label in labels {
+        if label.is_empty() { fail OmtDnsError.EmptyName }
+        if label.len() > OMT_MAX_DNS_LABEL_BYTES { fail OmtDnsError.LabelTooLong }
+        let i: u64 = 0
+        while i < label.len() {
+            let b = std.text.byte(label, i)
+            if b < 0x20 || b > 0x7e { fail OmtDnsError.InvalidCharacter }
+            i += 1
+        }
+        out.push_byte(label.len().to_u8())
+        out.push_str(label)
+        if out.len() + 1 > OMT_MAX_DNS_NAME_BYTES { fail OmtDnsError.NameTooLong }
+    }
+    out.push_byte(0)
+    if out.len() > OMT_MAX_DNS_NAME_BYTES { fail OmtDnsError.NameTooLong }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn OmtDnsName.decode(packet: [u8], start: u64) -> OmtDnsDecoded fails { OmtDnsError } {
+    if start >= packet.len() { fail OmtDnsError.MalformedPacket }
+    let visited: Vec<u8> = Vec.with_capacity(packet.len())
+    let z: u64 = 0
+    while z < packet.len() {
+        visited.push(0)
+        z += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    let pos = start
+    let next_offset = start
+    let jumped = false
+    let jumps: u64 = 0
+    let labels: u64 = 0
+    loop {
+        if pos >= packet.len() { fail OmtDnsError.MalformedPacket }
+        if visited[pos] != 0 { fail OmtDnsError.PointerLoop }
+        visited[pos] = 1
+        let b = packet[pos]
+        if b == 0 {
+            if !jumped {
+                next_offset = pos + 1
+            }
+            break
+        }
+        if (b & 0xC0) == 0xC0 {
+            if pos + 1 >= packet.len() { fail OmtDnsError.MalformedPacket }
+            let pointer = ((b & 0x3F).to_u64() << 8) | packet[pos + 1].to_u64()
+            if pointer >= packet.len() { fail OmtDnsError.MalformedPacket }
+            if !jumped {
+                next_offset = pos + 2
+                jumped = true
+            }
+            jumps += 1
+            if jumps > OMT_DNS_MAX_JUMPS { fail OmtDnsError.TooManyJumps }
+            pos = pointer
+        } else if (b & 0xC0) != 0 {
+            fail OmtDnsError.MalformedPacket
+        } else {
+            let len = b.to_u64()
+            if len > OMT_MAX_DNS_LABEL_BYTES { fail OmtDnsError.LabelTooLong }
+            if pos + 1 + len > packet.len() { fail OmtDnsError.MalformedPacket }
+            if labels > 0 { out.push_byte('.') }
+            let i: u64 = 0
+            while i < len {
+                let byte = packet[pos + 1 + i]
+                if byte < 0x20 || byte > 0x7e { fail OmtDnsError.InvalidCharacter }
+                out.push_byte(byte)
+                i += 1
+            }
+            if out.len() > OMT_MAX_DNS_NAME_BYTES { fail OmtDnsError.NameTooLong }
+            labels += 1
+            pos += 1 + len
+        }
+    }
+    let name = try { out.to_str()? } catch { std.Malformed { .. } => fail OmtDnsError.Utf8 }
+    OmtDnsDecoded { name, next_offset, jumps }
+}
+
+pub fn OmtDnsName.lower_ascii(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// The local machine's host name as a valid DNS-SD label, or `"freemix"`.
+pub fn OmtDnsName.local_hostname(raw: str) -> str {
+    let first = if raw.contains(".") {
+        let dot = omt_find(raw, ".") ?? 0
+        raw[..dot].clone()
+    } else {
+        raw.clone()
+    }
+    let lower = OmtDnsName.lower_ascii(first)
+    let label = std.bytes.Bytes.with_capacity(64)
+    let i: u64 = 0
+    while i < lower.len() {
+        let b = std.text.byte(lower, i)
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        let ch: u8 = if is_alnum { b } else { '-' }
+        let last_is_dash = label.len() > 0 && label.byte(label.len() - 1) == '-'
+        if !(ch == '-' && (label.len() == 0 || last_is_dash)) {
+            label.push_byte(ch)
+        }
+        i += 1
+    }
+    while label.len() > 0 && label.byte(label.len() - 1) == '-' {
+        label.truncate(label.len() - 1)
+    }
+    if label.len() == 0 { return "freemix" }
+    if label.len() > OMT_MAX_DNS_LABEL_BYTES {
+        label.truncate(OMT_MAX_DNS_LABEL_BYTES)
+        while label.len() > 0 && label.byte(label.len() - 1) == '-' {
+            label.truncate(label.len() - 1)
+        }
+    }
+    if label.len() == 0 { return "freemix" }
+    label.to_str() ?? "freemix"
+}
+
+// ---------------------------------------------------------------------------
+// DNS-SD TXT key=value records (length-prefixed character-strings)
+
+@derive(Eq, Show, std.Json)
+pub struct OmtDnsTxtEntry {
+    pub key: str
+    pub value: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OmtDnsTxt {
+    pub entries: Vec<OmtDnsTxtEntry>
+}
+
+pub fn OmtDnsTxt.new() -> OmtDnsTxt { OmtDnsTxt { entries: [] } }
+
+pub fn OmtDnsTxtEntry.valid_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 32 { return false }
+    let i: u64 = 0
+    while i < key.len() {
+        let b = std.text.byte(key, i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn OmtDnsTxt.encode(t: OmtDnsTxt) -> Vec<u8> fails { OmtDnsError } {
+    let out = std.bytes.Bytes.with_capacity(32)
+    for entry in t.entries {
+        if !OmtDnsTxtEntry.valid_key(entry.key) { fail OmtDnsError.InvalidTxtKey }
+        let i: u64 = 0
+        while i < entry.value.len() {
+            let b = std.text.byte(entry.value, i)
+            if b < 0x20 || b == 0x7f { fail OmtDnsError.InvalidTxtValue }
+            i += 1
+        }
+        let item = "${entry.key}=${entry.value}"
+        if item.len() > 255 { fail OmtDnsError.TxtTooLong }
+        out.push_byte(item.len().to_u8())
+        out.push_str(item)
+        if out.len() > OMT_MAX_METADATA_BYTES { fail OmtDnsError.TxtTooLong }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn OmtDnsTxt.decode(bytes: [u8]) -> OmtDnsTxt fails { OmtDnsError } {
+    let entries: Vec<OmtDnsTxtEntry> = []
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let len = bytes[pos].to_u64()
+        pos += 1
+        if pos + len > bytes.len() { fail OmtDnsError.MalformedPacket }
+        let raw = bytes[pos..pos + len]
+        let text = try { std.text.from_utf8_slice(raw)? } catch {
+            std.Malformed { .. } => fail OmtDnsError.Utf8,
+        }
+        let .Some(eq) = omt_find(text, "=") else {
+            fail OmtDnsError.InvalidTxtValue
+        }
+        let key = text[..eq].clone()
+        let value = text[eq + 1..].clone()
+        if !OmtDnsTxtEntry.valid_key(key) { fail OmtDnsError.InvalidTxtKey }
+        let i: u64 = 0
+        while i < value.len() {
+            let b = std.text.byte(value, i)
+            if b < 0x20 || b == 0x7f { fail OmtDnsError.InvalidTxtValue }
+            i += 1
+        }
+        entries.push(OmtDnsTxtEntry { key, value })
+        pos += len
+    }
+    OmtDnsTxt { entries }
+}
+
+// ---------------------------------------------------------------------------
+// OMT DNS-SD service record model
+
+@derive(Eq, Show, std.Json)
+pub struct OmtServiceInfo {
+    pub instance: str
+    pub hostname: str
+    pub port: u16
+    pub addresses: Vec<str>
+    pub txt: OmtDnsTxt
+}
+
+priv fn valid_dns_hostname(hostname: str) -> bool {
+    if hostname.is_empty() || hostname.len() > OMT_MAX_DNS_LABEL_BYTES { return false }
+    let i: u64 = 0
+    while i < hostname.len() {
+        let b = std.text.byte(hostname, i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn OmtServiceInfo.new(
+    hostname: str,
+    source: str,
+    port: u16,
+    addresses: Vec<str>,
+    txt: OmtDnsTxt,
+) -> OmtServiceInfo fails { OmtDnsError } {
+    let instance = "${hostname} (${source})"
+    if !OmtAddress.name_is_valid(instance) { fail OmtDnsError.InvalidServiceName }
+    if !valid_dns_hostname(hostname) { fail OmtDnsError.InvalidHostName }
+    for address in addresses {
+        if address.is_empty() || address.len() > 64 { fail OmtDnsError.InvalidServiceName }
+    }
+    OmtServiceInfo {
+        instance,
+        hostname: OmtDnsName.lower_ascii(hostname),
+        port,
+        addresses: addresses.clone(),
+        txt: txt.clone(),
+    }
+}
+
+pub fn OmtServiceInfo.fullname(s: OmtServiceInfo) -> str {
+    "${s.instance}.${OMT_SERVICE_TYPE}.local."
+}
+
+pub fn OmtServiceInfo.host_fqdn(s: OmtServiceInfo) -> str {
+    "${s.hostname}.local."
+}
+
+pub fn OmtServiceInfo.ptr_name(s: OmtServiceInfo) -> str {
+    "${OMT_SERVICE_TYPE}.local."
+}
+
+pub fn OmtServiceInfo.encode_instance(s: OmtServiceInfo) -> Vec<u8> fails { OmtDnsError } {
+    OmtDnsName.encode(s.fullname())?
+}
+
+pub fn OmtServiceInfo.encode_host(s: OmtServiceInfo) -> Vec<u8> fails { OmtDnsError } {
+    OmtDnsName.encode(s.host_fqdn())?
+}
+
+pub fn OmtServiceInfo.encode_txt(s: OmtServiceInfo) -> Vec<u8> fails { OmtDnsError } {
+    s.txt.encode()?
+}
+
+/// Strips the OMT service suffix from a browsed full name, matching `browse`.
+pub fn OmtServiceInfo.instance_from_fullname(fullname: str) -> Option<str> {
+    if fullname.ends_with(OMT_DNS_SD_SERVICE) {
+        let cut = fullname.len() - OMT_DNS_SD_SERVICE.len()
+        let name = fullname[..cut].trim()
+        while name.ends_with(".") {
+            name = name[..name.len() - 1].clone()
+        }
+        if OmtAddress.name_is_valid(name) { .Some(name.clone()) } else { .None }
+    } else {
+        let name = fullname.trim().clone()
+        while name.ends_with(".") {
+            name = name[..name.len() - 1].clone()
+        }
+        if OmtAddress.name_is_valid(name) { .Some(name) } else { .None }
+    }
+}

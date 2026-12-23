@@ -1,0 +1,11 @@
+Package {
+    name: "freemix.client"
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.protocol" }
+        Dep { name: "freemix.ingress" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

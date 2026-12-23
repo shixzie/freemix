@@ -1,0 +1,200 @@
+namespace freemix.titles
+
+/// Lifecycle of one title instance.
+///
+/// `Loaded` is freshly instantiated and not started; `Idle` is stopped before
+/// take; `In` plays the intro; `OnAir` holds the resting pose; `Out` plays the
+/// reverse outro; `OffAir` has finished leaving.
+@derive(Copy, Eq, Show, std.Json)
+pub enum RuntimeState { Loaded, Idle, In, OnAir, Out, OffAir }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PlaybackMode { Once, Loop }
+
+/// Largest playback speed accepted, in permille (`8000` = 8x).
+pub const MAX_SPEED_PERMILLE: u64 = 8_000
+
+/// Playback controller for one title instance.
+///
+/// Time is supplied by the caller in milliseconds (scaled by
+/// `speed_permille / 1000`); the controller reads no clock. Transitions:
+///
+/// * `Loaded`/`Idle`/`OffAir` + take -> `In` (or `OnAir` when the intro is
+///   zero-length).
+/// * `In` finishes -> `OnAir`.
+/// * `OnAir`/`In` + off_air -> `Out` (or `OffAir` when the outro is
+///   zero-length).
+/// * `Out` finishes -> `OffAir`; in `Loop` mode it restarts `In` instead.
+/// * Re-taking while `Out` restarts `In` from the first frame.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TitlePlayback {
+    pub state: RuntimeState
+    pub playing: bool
+    pub mode: PlaybackMode
+    pub speed_permille: u64
+    pub in_duration_ms: u64
+    pub out_duration_ms: u64
+    pub phase_elapsed_ms: u64
+    pub scene_time_ms: u64
+}
+
+pub fn TitlePlayback.new(in_duration_ms: u64, out_duration_ms: u64) -> TitlePlayback {
+    TitlePlayback {
+        state: .Loaded,
+        playing: false,
+        mode: .Once,
+        speed_permille: 1000,
+        in_duration_ms,
+        out_duration_ms,
+        phase_elapsed_ms: 0,
+        scene_time_ms: 0,
+    }
+}
+
+pub fn TitlePlayback.state(p: TitlePlayback) -> RuntimeState { p.state }
+pub fn TitlePlayback.is_playing(p: TitlePlayback) -> bool { p.playing }
+pub fn TitlePlayback.mode(p: TitlePlayback) -> PlaybackMode { p.mode }
+pub fn TitlePlayback.speed_permille(p: TitlePlayback) -> u64 { p.speed_permille }
+pub fn TitlePlayback.phase_elapsed_ms(p: TitlePlayback) -> u64 { p.phase_elapsed_ms }
+pub fn TitlePlayback.scene_time_ms(p: TitlePlayback) -> u64 { p.scene_time_ms }
+pub fn TitlePlayback.in_duration_ms(p: TitlePlayback) -> u64 { p.in_duration_ms }
+pub fn TitlePlayback.out_duration_ms(p: TitlePlayback) -> u64 { p.out_duration_ms }
+
+pub fn TitlePlayback.animation_phase(p: TitlePlayback) -> AnimationPhase {
+    match p.state {
+        .In => .In
+        .Out => .Out
+        _ => .Hold
+    }
+}
+
+pub fn TitlePlayback.set_speed_permille(mut p: TitlePlayback, speed_permille: u64) {
+    p.speed_permille = std.num.min(speed_permille, MAX_SPEED_PERMILLE)
+}
+
+pub fn TitlePlayback.set_mode(mut p: TitlePlayback, mode: PlaybackMode) {
+    p.mode = mode
+}
+
+pub fn TitlePlayback.set_durations(mut p: TitlePlayback, in_duration_ms: u64, out_duration_ms: u64) {
+    p.in_duration_ms = in_duration_ms
+    p.out_duration_ms = out_duration_ms
+}
+
+fn enter_in(mut p: TitlePlayback) {
+    p.phase_elapsed_ms = 0
+    p.scene_time_ms = 0
+    if p.in_duration_ms > 0 {
+        p.state = .In
+        p.playing = true
+    } else {
+        p.state = .OnAir
+        p.playing = true
+    }
+}
+
+/// Takes the title to air. Starts `In` (or `OnAir` when the intro is zero
+/// length); re-taking during `Out` restarts from the first frame.
+pub fn TitlePlayback.take_air(mut p: TitlePlayback) {
+    match p.state {
+        .Loaded | .Idle | .OffAir | .Out | .In | .OnAir => enter_in(mut p)
+    }
+}
+
+/// Alias for `take_air`, the usual transport command.
+pub fn TitlePlayback.play(mut p: TitlePlayback) {
+    match p.state {
+        .In | .OnAir | .Out => {
+            p.playing = true
+        }
+        .Loaded | .Idle | .OffAir => enter_in(mut p)
+    }
+}
+
+/// Pauses advancement without changing state.
+pub fn TitlePlayback.pause(mut p: TitlePlayback) {
+    p.playing = false
+}
+
+/// Returns to the idle state without playing an outro.
+pub fn TitlePlayback.idle(mut p: TitlePlayback) {
+    p.state = .Idle
+    p.playing = false
+    p.phase_elapsed_ms = 0
+    p.scene_time_ms = 0
+}
+
+/// Takes the title off air: starts `Out`, or becomes `OffAir` when the outro
+/// is zero length.
+pub fn TitlePlayback.off_air(mut p: TitlePlayback) {
+    match p.state {
+        .In | .OnAir => {
+            if p.out_duration_ms > 0 {
+                p.state = .Out
+                p.phase_elapsed_ms = 0
+                p.playing = true
+            } else {
+                p.state = .OffAir
+                p.playing = false
+                p.phase_elapsed_ms = 0
+            }
+        }
+        .Out | .Loaded | .Idle | .OffAir => {}
+    }
+}
+
+/// Positions the current phase at `time_ms` (also sets scene time).
+pub fn TitlePlayback.seek(mut p: TitlePlayback, time_ms: u64) {
+    p.phase_elapsed_ms = time_ms
+    p.scene_time_ms = time_ms
+    match p.state {
+        .In => {
+            if p.in_duration_ms == 0 || time_ms >= p.in_duration_ms {
+                p.state = .OnAir
+                p.phase_elapsed_ms = 0
+            }
+        }
+        .Out => {
+            if p.out_duration_ms == 0 || time_ms >= p.out_duration_ms {
+                p.state = .OffAir
+                p.playing = false
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Advances playback by `delta_ms` (scaled by `speed_permille`). Returns the
+/// effective milliseconds applied. A paused controller applies zero.
+pub fn TitlePlayback.advance(mut p: TitlePlayback, delta_ms: u64) -> u64 {
+    if !p.playing { return 0 }
+    let effective = delta_ms.saturating_mul(p.speed_permille) / 1000
+    if effective == 0 { return 0 }
+    p.scene_time_ms = p.scene_time_ms.saturating_add(effective)
+    match p.state {
+        .In => {
+            p.phase_elapsed_ms = p.phase_elapsed_ms.saturating_add(effective)
+            if p.phase_elapsed_ms >= p.in_duration_ms {
+                p.state = .OnAir
+                p.phase_elapsed_ms = 0
+            }
+        }
+        .OnAir => {}
+        .Out => {
+            p.phase_elapsed_ms = p.phase_elapsed_ms.saturating_add(effective)
+            if p.phase_elapsed_ms >= p.out_duration_ms {
+                if p.mode == .Loop {
+                    enter_in(mut p)
+                } else {
+                    p.state = .OffAir
+                    p.playing = false
+                    p.phase_elapsed_ms = p.out_duration_ms
+                }
+            }
+        }
+        .Loaded | .Idle | .OffAir => {
+            p.playing = false
+        }
+    }
+    effective
+}

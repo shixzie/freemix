@@ -1,0 +1,6 @@
+Package {
+    name: "freemix.command"
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

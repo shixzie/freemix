@@ -1,0 +1,688 @@
+namespace freemix_studio_main
+
+priv fn t_ready() -> StudioConsoleState needs { StudioHttp, StudioHttpMemoryCtrl } {
+    StudioHttpMemoryCtrl.route(
+        "GET",
+        "/api/status",
+        200u16,
+        studio_demo_status_json(3u64, 1u64, 2u64, false, Option.None),
+    )
+    let state = StudioConsoleState.new(Option.Some("test-token".clone()), freemix.protocol.Role.Operator)
+    let connected = studio_connect(state)
+    connected.state
+}
+
+priv fn t_pending(state: StudioConsoleState) -> u64 {
+    freemix.ui.CommandTracker.active_ids(state.model.clone().tracker).len()
+}
+
+test "console: connect pulls status into StudioModel and renders the operator status bar" {
+    provide { StudioHttp.Memory } {
+        let state = t_ready()
+        assert state.model.has_view
+        assert state.model.revision == 3u64
+        assert state.model.show_name == "Morning Show"
+        assert state.model.inputs.len() == 4u64
+        assert freemix.ui.studio_effective_program(state.model.clone()).value == 1u64
+        assert freemix.ui.studio_effective_preview(state.model.clone()).value == 2u64
+        let bar = studio_status_bar(state.clone())
+        assert bar.contains("show=\"Morning Show\"")
+        assert bar.contains("rev=3")
+        assert bar.contains("CONTROL READY")
+        assert bar.contains("role=operator")
+        assert bar.contains("pending=0")
+        assert bar.contains("PROGRAM 1 \"Cam 1\"")
+        assert bar.contains("PREVIEW 2 \"Cam 2\"")
+        assert bar.contains("FTB off (0/65535)")
+        assert bar.contains("OVERLAYS none")
+        let calls = StudioHttpMemoryCtrl.calls()
+        assert calls.len() == 1u64
+        assert calls[0].method == "GET" && calls[0].path == "/api/status"
+        match calls[0].token {
+            .Some(value) => assert value == "test-token",
+            .None => assert false,
+        }
+        let connected = studio_connect(state)
+        assert connected.output.contains("connected: freemixd status rev 3 show \"Morning Show\" role operator")
+    }
+}
+
+test "console: unreachable daemon fails gracefully, gates commands, and recovers on status" {
+    provide { StudioHttp.Memory } {
+        StudioHttpMemoryCtrl.fail_next("GET", "/api/status", "connection refused".clone())
+        let initial = StudioConsoleState.new(Option.None, freemix.protocol.Role.Operator)
+        let failed = studio_connect(initial)
+        assert failed.kind is .Error
+        assert failed.output.contains("status request failed: connection refused")
+        assert failed.output.contains("Connection failed")
+        assert failed.state.model.connection is .Failed
+        assert StudioHttpMemoryCtrl.calls().len() == 1u64
+        let refused = handle_operator_line(failed.state.clone(), "preview 2".clone())
+        assert refused.kind is .Refused
+        assert refused.output.contains("refused: the control connection failed")
+        assert StudioHttpMemoryCtrl.calls().len() == 1u64
+        StudioHttpMemoryCtrl.route(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(3u64, 1u64, 2u64, false, Option.None),
+        )
+        let recovered = handle_operator_line(refused.state.clone(), "status".clone())
+        assert recovered.kind is .Info
+        assert recovered.output.contains("status synced: rev 3 show \"Morning Show\"")
+        assert recovered.state.model.connection is .Ready
+        assert recovered.state.model.has_view
+        assert StudioHttpMemoryCtrl.calls().len() == 2u64
+    }
+}
+
+test "console: UI gate refusals emit notices and make zero HTTP calls" {
+    provide { StudioHttp.Memory } {
+        let state = t_ready()
+        let calls_before = StudioHttpMemoryCtrl.calls().len()
+        let on_program = handle_operator_line(state.clone(), "preview 1".clone())
+        assert on_program.kind is .Refused
+        assert on_program.output.contains("refused: this input is on Program")
+        let unknown = handle_operator_line(state.clone(), "select 99".clone())
+        assert unknown.kind is .Refused
+        assert unknown.output.contains("refused: the input no longer exists")
+        let zero_fade = handle_operator_line(state.clone(), "fade 0".clone())
+        assert zero_fade.kind is .Refused
+        assert zero_fade.output.contains("refused: fade duration:")
+        let bad_overlay = handle_operator_line(state.clone(), "overlay 9 2".clone())
+        assert bad_overlay.kind is .Error
+        assert bad_overlay.output.contains("overlay channel must be 1..=8")
+        let viewer = handle_operator_line(state.clone(), "role viewer".clone())
+        assert viewer.kind is .Info
+        assert viewer.state.role is .Viewer
+        let viewer_refused = handle_operator_line(viewer.state.clone(), "preview 2".clone())
+        assert viewer_refused.kind is .Refused
+        assert viewer_refused.output.contains("refused: this session lacks the select_preview permission")
+        assert StudioHttpMemoryCtrl.calls().len() == calls_before
+        assert freemix.ui.studio_effective_preview(viewer_refused.state.model.clone()).value == 2u64
+        assert studio_status_bar(viewer_refused.state.clone()).contains("role=viewer")
+        let restored = handle_operator_line(viewer_refused.state.clone(), "role operator".clone())
+        assert restored.state.role is .Operator
+        let preview_ok = handle_operator_line(restored.state.clone(), "preview 1".clone())
+        assert preview_ok.kind is .Refused
+        assert studio_stats_calls_unchanged(calls_before)
+    }
+}
+
+priv fn studio_stats_calls_unchanged(before: u64) -> bool needs { StudioHttpMemoryCtrl } {
+    StudioHttpMemoryCtrl.calls().len() == before
+}
+
+test "console: preview maps to POST /api/switch/preview then reconciles authoritative status" {
+    provide { StudioHttp.Memory } {
+        let state = t_ready()
+        StudioHttpMemoryCtrl.replace(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(4u64, 1u64, 3u64, false, Option.None),
+        )
+        StudioHttpMemoryCtrl.route("POST", "/api/switch/preview", 200u16, studio_ack_json(true, 4u64))
+        let result = handle_operator_line(state.clone(), "preview 3".clone())
+        assert result.kind is .Accepted
+        assert result.output.contains("accepted preview_select id=cmd-1 revision=4")
+        assert result.state.model.revision == 4u64
+        assert freemix.ui.studio_effective_preview(result.state.model.clone()).value == 3u64
+        assert t_pending(result.state.clone()) == 0u64
+        assert result.output.contains("PREVIEW 3 \"Slides\"")
+        assert result.output.contains("pending=0")
+        let calls = StudioHttpMemoryCtrl.calls()
+        assert calls.len() == 3u64
+        assert calls[1].method == "POST" && calls[1].path == "/api/switch/preview"
+        let body = std.json.decode<freemix.api.ApiPreviewRequest>(calls[1].body.clone())?
+        assert body.input == 3u64
+        assert calls[2].method == "GET" && calls[2].path == "/api/status"
+    }
+}
+
+test "console: preview without a token sends no Authorization token to the layer" {
+    provide { StudioHttp.Memory } {
+        StudioHttpMemoryCtrl.route(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(3u64, 1u64, 2u64, false, Option.None),
+        )
+        let state = StudioConsoleState.new(Option.None, freemix.protocol.Role.Operator)
+        let connected = studio_connect(state)
+        StudioHttpMemoryCtrl.replace(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(4u64, 1u64, 3u64, false, Option.None),
+        )
+        StudioHttpMemoryCtrl.route("POST", "/api/switch/preview", 200u16, studio_ack_json(true, 4u64))
+        let result = handle_operator_line(connected.state.clone(), "preview 3".clone())
+        assert result.kind is .Accepted
+        let calls = StudioHttpMemoryCtrl.calls()
+        assert calls.len() == 3u64
+        assert calls[0].token is .None
+        assert calls[1].token is .None
+    }
+}
+
+test "console: cut maps to POST /api/switch/cut and swaps Program/Preview" {
+    provide { StudioHttp.Memory } {
+        let state = t_ready()
+        StudioHttpMemoryCtrl.replace(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(4u64, 2u64, 1u64, false, Option.None),
+        )
+        StudioHttpMemoryCtrl.route("POST", "/api/switch/cut", 200u16, studio_ack_json(true, 4u64))
+        let result = handle_operator_line(state.clone(), "cut".clone())
+        assert result.kind is .Accepted
+        assert result.output.contains("accepted cut id=cmd-1 revision=4")
+        assert freemix.ui.studio_effective_program(result.state.model.clone()).value == 2u64
+        assert freemix.ui.studio_effective_preview(result.state.model.clone()).value == 1u64
+        assert result.output.contains("PROGRAM 2 \"Cam 2\"")
+        assert result.output.contains("PREVIEW 1 \"Cam 1\"")
+        let calls = StudioHttpMemoryCtrl.calls()
+        assert calls.len() == 3u64
+        assert calls[1].method == "POST" && calls[1].path == "/api/switch/cut"
+        let body = std.json.decode<freemix.api.ApiCutRequest>(calls[1].body.clone())?
+        assert body.expected_revision is .None
+    }
+}
+
+test "console: fade and transition map to milliseconds at the status frame rate" {
+    provide { StudioHttp.Memory } {
+        let state = t_ready()
+        StudioHttpMemoryCtrl.replace(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(4u64, 2u64, 1u64, false, Option.None),
+        )
+        StudioHttpMemoryCtrl.route("POST", "/api/switch/transition", 200u16, studio_ack_json(true, 4u64))
+        let faded = handle_operator_line(state.clone(), "fade 1000".clone())
+        assert faded.kind is .Accepted
+        assert faded.output.contains("accepted fade id=cmd-1 revision=4")
+        assert freemix.ui.studio_effective_program(faded.state.model.clone()).value == 2u64
+        let calls = StudioHttpMemoryCtrl.calls()
+        assert calls.len() == 3u64
+        assert calls[1].path == "/api/switch/transition"
+        let fade_body = std.json.decode<freemix.api.ApiTransitionRequest>(calls[1].body.clone())?
+        assert fade_body.kind == "fade"
+        match fade_body.duration_ms {
+            .Some(ms) => assert ms == 1000u32,
+            .None => assert false,
+        }
+        assert fade_body.input is .None
+        StudioHttpMemoryCtrl.replace(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(5u64, 1u64, 2u64, false, Option.None),
+        )
+        StudioHttpMemoryCtrl.replace(
+            "POST",
+            "/api/switch/transition",
+            200u16,
+            studio_ack_json(true, 5u64)
+        )
+        let transitioned = handle_operator_line(faded.state.clone(), "transition wipe 1000".clone())
+        assert transitioned.kind is .Accepted
+        assert transitioned.output.contains("accepted transition id=cmd-2 revision=5")
+        let calls2 = StudioHttpMemoryCtrl.calls()
+        assert calls2.len() == 5u64
+        let body2 = std.json.decode<freemix.api.ApiTransitionRequest>(calls2[3].body.clone())?
+        assert body2.kind == "wipe"
+        match body2.duration_ms {
+            .Some(ms) => assert ms == 1000u32,
+            .None => assert false,
+        }
+    }
+}
+
+test "console: overlay take and off map to /api/overlays and update overlay projection" {
+    provide { StudioHttp.Memory } {
+        let state = t_ready()
+        StudioHttpMemoryCtrl.replace(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(4u64, 1u64, 2u64, false, Option.Some(4u64)),
+        )
+        StudioHttpMemoryCtrl.route("POST", "/api/overlays", 200u16, studio_ack_json(true, 4u64))
+        let taken = handle_operator_line(state.clone(), "overlay 2 4".clone())
+        assert taken.kind is .Accepted
+        assert taken.output.contains("accepted overlay_set id=cmd-1 revision=4")
+        assert taken.output.contains("OVERLAYS ch2=on:Lower Third")
+        let calls = StudioHttpMemoryCtrl.calls()
+        assert calls.len() == 3u64
+        let take_body = std.json.decode<freemix.api.ApiOverlaySetRequest>(calls[1].body.clone())?
+        assert take_body.channel == 2u8 && take_body.active
+        match take_body.source {
+            .Some(source) => assert source == 4u64,
+            .None => assert false,
+        }
+        match take_body.duration_ms {
+            .Some(ms) => assert ms == 40u32,
+            .None => assert false,
+        }
+        match taken.state.model.overlay_panel.channel_view(
+            freemix.ui.OverlayGate.from_control(freemix.ui.studio_gate(taken.state.model.clone())),
+            2u8,
+        ) {
+            .Some(view) => assert view.desired_active,
+            .None => assert false,
+        }
+        StudioHttpMemoryCtrl.replace(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(5u64, 1u64, 2u64, false, Option.None),
+        )
+        StudioHttpMemoryCtrl.replace("POST", "/api/overlays", 200u16, studio_ack_json(true, 5u64))
+        let off = handle_operator_line(taken.state.clone(), "overlay 2 off".clone())
+        assert off.kind is .Accepted
+        assert off.output.contains("accepted overlay_set id=cmd-2 revision=5")
+        assert off.output.contains("OVERLAYS none")
+        let calls2 = StudioHttpMemoryCtrl.calls()
+        assert calls2.len() == 5u64
+        let off_body = std.json.decode<freemix.api.ApiOverlaySetRequest>(calls2[3].body.clone())?
+        assert off_body.channel == 2u8 && !off_body.active
+    }
+}
+
+test "console: fade-to-black uses vMix compat route, text OK ack, and UI state gating" {
+    provide { StudioHttp.Memory } {
+        let state = t_ready()
+        StudioHttpMemoryCtrl.route("GET", "/api?Function=FadeToBlack", 200u16, "OK".clone())
+        StudioHttpMemoryCtrl.replace(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(4u64, 1u64, 2u64, true, Option.None),
+        )
+        let turned_on = handle_operator_line(state.clone(), "ftb on".clone())
+        assert turned_on.kind is .Accepted
+        assert turned_on.output.contains("accepted fade_to_black id=cmd-1")
+        assert freemix.ui.studio_effective_ftb_target(turned_on.state.model.clone())
+        assert turned_on.output.contains("FTB on (65535/65535)")
+        assert t_pending(turned_on.state.clone()) == 0u64
+        let calls = StudioHttpMemoryCtrl.calls()
+        assert calls.len() == 3u64
+        assert calls[1].method == "GET" && calls[1].path == "/api?Function=FadeToBlack"
+        // Setting the same target again is refused by the UI gate with no HTTP.
+        let refused = handle_operator_line(turned_on.state.clone(), "ftb on".clone())
+        assert refused.kind is .Refused
+        assert refused.output.contains("refused: the current state does not allow it")
+        assert StudioHttpMemoryCtrl.calls().len() == 3u64
+        // Bare ftb toggles from on back to off.
+        StudioHttpMemoryCtrl.replace(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(5u64, 1u64, 2u64, false, Option.None),
+        )
+        let toggled = handle_operator_line(turned_on.state.clone(), "ftb".clone())
+        assert toggled.kind is .Accepted
+        assert !freemix.ui.studio_effective_ftb_target(toggled.state.model.clone())
+        assert toggled.output.contains("FTB off (0/65535)")
+        // Text error body from the compat endpoint rejects and rolls back optimistic state.
+        StudioHttpMemoryCtrl.replace(
+            "GET",
+            "/api?Function=FadeToBlack",
+            200u16,
+            "Error: fade to black locked".clone(),
+        )
+        let rejected = handle_operator_line(toggled.state.clone(), "ftb off".clone())
+        assert rejected.kind is .Refused
+        let locked = handle_operator_line(toggled.state.clone(), "ftb on".clone())
+        assert locked.kind is .Rejected
+        assert locked.output.contains("rejected fade_to_black command_rejected: Error: fade to black locked")
+        assert !freemix.ui.studio_effective_ftb_target(locked.state.model.clone())
+        assert t_pending(locked.state.clone()) == 0u64
+    }
+}
+
+test "console: server rejection rolls back optimistic state and records refusal" {
+    provide { StudioHttp.Memory } {
+        let state = t_ready()
+        StudioHttpMemoryCtrl.route(
+            "POST",
+            "/api/switch/preview",
+            409u16,
+            studio_problem_json(409u16, "Conflict".clone(), "revision conflict".clone()),
+        )
+        let rejected = handle_operator_line(state.clone(), "preview 4".clone())
+        assert rejected.kind is .Rejected
+        assert rejected.output.contains("rejected preview_select revision_conflict: revision conflict")
+        assert freemix.ui.studio_effective_preview(rejected.state.model.clone()).value == 2u64
+        assert rejected.state.model.preview.value == 2u64
+        assert rejected.state.model.tracker.entries.len() == 0u64
+        match rejected.state.model.tracker.last_rejection.clone() {
+            .Some(record) => {
+                assert record.code == "revision_conflict"
+                assert record.retryable
+                assert record.current_revision == 3u64
+            },
+            .None => assert false,
+        }
+        assert rejected.output.contains("pending=0")
+        let calls = StudioHttpMemoryCtrl.calls()
+        assert calls.len() == 2u64
+        assert calls[1].method == "POST" && calls[1].path == "/api/switch/preview"
+        let body = std.json.decode<freemix.api.ApiPreviewRequest>(calls[1].body.clone())?
+        assert body.input == 4u64
+    }
+}
+
+test "console: forbidden and transport failures reject commands cleanly" {
+    provide { StudioHttp.Memory } {
+        let state = t_ready()
+        StudioHttpMemoryCtrl.route(
+            "POST",
+            "/api/switch/cut",
+            403u16,
+            studio_problem_json(403u16, "Forbidden".clone(), "controller locked".clone()),
+        )
+        let forbidden = handle_operator_line(state.clone(), "cut".clone())
+        assert forbidden.kind is .Rejected
+        assert forbidden.output.contains("rejected cut permission_denied: controller locked")
+        match forbidden.state.model.tracker.last_rejection.clone() {
+            .Some(record) => {
+                assert record.code == "permission_denied"
+                assert !record.retryable
+                match record.reason {
+                    .Some(code) => assert code is .PermissionDenied,
+                    .None => assert false,
+                }
+            },
+            .None => assert false,
+        }
+        StudioHttpMemoryCtrl.fail_next("POST", "/api/switch/preview", "socket closed".clone())
+        let transport = handle_operator_line(forbidden.state.clone(), "preview 3".clone())
+        assert transport.kind is .Rejected
+        assert transport.output.contains("rejected preview_select transport_error: socket closed")
+        assert freemix.ui.studio_effective_preview(transport.state.model.clone()).value == 2u64
+        assert transport.state.model.connection is .Ready
+        assert t_pending(transport.state.clone()) == 0u64
+        assert StudioHttpMemoryCtrl.calls().len() == 3u64
+    }
+}
+
+test "console: status refresh failure marks connection failed and next status recovers" {
+    provide { StudioHttp.Memory } {
+        let state = t_ready()
+        StudioHttpMemoryCtrl.fail_next("GET", "/api/status", "link down".clone())
+        let failed = handle_operator_line(state.clone(), "status".clone())
+        assert failed.kind is .Error
+        assert failed.output.contains("status request failed: link down")
+        assert failed.output.contains("Connection failed")
+        assert failed.state.model.connection is .Failed
+        assert !failed.state.model.has_view
+        StudioHttpMemoryCtrl.replace(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(4u64, 1u64, 3u64, false, Option.None),
+        )
+        let recovered = handle_operator_line(failed.state.clone(), "status".clone())
+        assert recovered.kind is .Info
+        assert recovered.output.contains("status synced: rev 4 show \"Morning Show\"")
+        assert recovered.state.model.connection is .Ready
+        assert recovered.state.model.has_view
+        assert freemix.ui.studio_effective_preview(recovered.state.model.clone()).value == 3u64
+        assert StudioHttpMemoryCtrl.calls().len() == 3u64
+    }
+}
+
+test "console: run_once returns 0 ok, 1 refused/rejected, 2 usage" {
+    provide { StudioHttp.Memory } {
+        let state = t_ready()
+        let usage_pair = run_once(state.clone(), "bogus".clone())
+        let usage_outcome = usage_pair.1.clone()
+        assert usage_outcome.exit_code == 2u8
+        assert usage_outcome.stdout.contains("error: unknown command `bogus`")
+        let refused_pair = run_once(state.clone(), "preview 99".clone())
+        let refused_outcome = refused_pair.1.clone()
+        assert refused_outcome.exit_code == 1u8
+        assert refused_outcome.stdout.contains("refused: the input no longer exists")
+        assert StudioHttpMemoryCtrl.calls().len() == 1u64
+        StudioHttpMemoryCtrl.replace(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(4u64, 1u64, 3u64, false, Option.None),
+        )
+        StudioHttpMemoryCtrl.route("POST", "/api/switch/preview", 200u16, studio_ack_json(true, 4u64))
+        let ok_pair = run_once(state.clone(), "preview 3".clone())
+        let ok_outcome = ok_pair.1.clone()
+        assert ok_outcome.exit_code == 0u8
+        assert ok_outcome.stdout.contains("accepted preview_select id=cmd-1 revision=4")
+        StudioHttpMemoryCtrl.replace(
+            "POST",
+            "/api/switch/preview",
+            409u16,
+            studio_problem_json(409u16, "Conflict".clone(), "revision conflict".clone()),
+        )
+        let rejected_pair = run_once(ok_pair.0.clone(), "preview 4".clone())
+        let rejected_outcome = rejected_pair.1.clone()
+        assert rejected_outcome.exit_code == 1u8
+        assert rejected_outcome.stdout.contains("revision_conflict")
+    }
+}
+
+test "console: pure run_repl handles quit, unknown lines, empty input and EOF cleanly" {
+    provide { StudioHttp.Memory } {
+        StudioHttpMemoryCtrl.route(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(3u64, 1u64, 2u64, false, Option.None),
+        )
+        let initial = StudioConsoleState.new(Option.None, freemix.protocol.Role.Operator)
+        let quit_pair = run_repl(initial.clone(), "help\nstatus\nquit\n".clone())
+        let quit_outcome = quit_pair.1.clone()
+        assert quit_outcome.exit_code == 0u8
+        assert quit_outcome.stdout.contains("Operator commands:")
+        assert quit_outcome.stdout.contains("status synced: rev 3 show \"Morning Show\"")
+        assert quit_outcome.stdout.contains("bye")
+        assert quit_pair.0.done
+        let eof_pair = run_repl(initial.clone(), "bogus\nstatus\n".clone())
+        let eof_outcome = eof_pair.1.clone()
+        assert eof_outcome.exit_code == 0u8
+        assert eof_outcome.stdout.contains("error: unknown command `bogus`")
+        assert eof_outcome.stdout.contains("status synced")
+        assert !eof_pair.0.done
+        let empty_pair = run_repl(initial.clone(), "".clone())
+        let empty_outcome = empty_pair.1.clone()
+        assert empty_outcome.exit_code == 0u8
+        assert empty_outcome.stdout == ""
+        let lines_only = run_repl(initial.clone(), "quit\nstatus\n".clone())
+        assert lines_only.0.done
+        assert !lines_only.1.stdout.contains("status synced")
+    }
+}
+
+test "console: stdin line reader handles CRLF, partial last line and EOF without hanging" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("help\r\nquit\npartial")
+        match studio_read_stdin_line() {
+            .Some(line) => assert line == "help",
+            .None => assert false,
+        }
+        match studio_read_stdin_line() {
+            .Some(line) => assert line == "quit",
+            .None => assert false,
+        }
+        match studio_read_stdin_line() {
+            .Some(line) => assert line == "partial",
+            .None => assert false,
+        }
+        assert studio_read_stdin_line() is .None
+    }
+}
+
+test "console: run_console_session streams a piped REPL transcript and exits on EOF" {
+    provide { StudioHttp.Memory, std.sys.Stdio.Capture } {
+        StudioHttpMemoryCtrl.route_once(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(3u64, 1u64, 2u64, false, Option.None),
+        )
+        StudioHttpMemoryCtrl.route(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(4u64, 1u64, 3u64, false, Option.None),
+        )
+        StudioHttpMemoryCtrl.route("POST", "/api/switch/preview", 200u16, studio_ack_json(true, 4u64))
+        std.sys.Stdio.Capture.feed_text("help\npreview 3\nquit\n")
+        let opts = StudioCliOptions {
+            url: DEFAULT_STUDIO_URL.clone(),
+            token: Option.Some("pipe-token".clone()),
+            demo: false,
+            once: Option.None,
+            role: freemix.protocol.Role.Operator,
+        }
+        let code = run_console_session(opts)
+        assert code == 0u8
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert stdout.contains("connected: freemixd status rev 3 show \"Morning Show\" role operator")
+        assert stdout.contains("Operator commands:")
+        assert stdout.contains("accepted preview_select id=cmd-1 revision=4")
+        assert stdout.contains("bye")
+        let calls = StudioHttpMemoryCtrl.calls()
+        assert calls.len() == 3u64
+        match calls[0].token {
+            .Some(value) => assert value == "pipe-token",
+            .None => assert false,
+        }
+    }
+    provide { StudioHttp.Memory, std.sys.Stdio.Capture } {
+        StudioHttpMemoryCtrl.route(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(3u64, 1u64, 2u64, false, Option.None),
+        )
+        std.sys.Stdio.Capture.feed_text("help\n")
+        let opts = StudioCliOptions {
+            url: DEFAULT_STUDIO_URL.clone(),
+            token: Option.None,
+            demo: false,
+            once: Option.None,
+            role: freemix.protocol.Role.Operator,
+        }
+        let code = run_console_session(opts)
+        assert code == 0u8
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert stdout.contains("Operator commands:")
+    }
+    provide { StudioHttp.Memory, std.sys.Stdio.Capture } {
+        StudioHttpMemoryCtrl.route_once(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(3u64, 1u64, 2u64, false, Option.None),
+        )
+        StudioHttpMemoryCtrl.route(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(4u64, 2u64, 1u64, false, Option.None),
+        )
+        StudioHttpMemoryCtrl.route("POST", "/api/switch/cut", 200u16, studio_ack_json(true, 4u64))
+        std.sys.Stdio.Capture.feed_text("")
+        let opts = StudioCliOptions {
+            url: DEFAULT_STUDIO_URL.clone(),
+            token: Option.None,
+            demo: false,
+            once: Option.Some("cut".clone()),
+            role: freemix.protocol.Role.Operator,
+        }
+        let code = run_console_session(opts)
+        assert code == 0u8
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert stdout.contains("accepted cut id=cmd-1 revision=4")
+        assert stdout.contains("PROGRAM 2 \"Cam 2\"")
+    }
+    provide { StudioHttp.Memory, std.sys.Stdio.Capture } {
+        StudioHttpMemoryCtrl.route(
+            "GET",
+            "/api/status",
+            200u16,
+            studio_demo_status_json(3u64, 1u64, 2u64, false, Option.None),
+        )
+        std.sys.Stdio.Capture.feed_text("")
+        let opts = StudioCliOptions {
+            url: DEFAULT_STUDIO_URL.clone(),
+            token: Option.None,
+            demo: false,
+            once: Option.Some("bogus".clone()),
+            role: freemix.protocol.Role.Operator,
+        }
+        let code = run_console_session(opts)
+        assert code == 2u8
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert stdout.contains("error: unknown command `bogus`")
+    }
+}
+
+test "console: operator line parser accepts every operator command form" {
+    assert parse_operator_line("".clone()) is .Empty
+    assert parse_operator_line("   ".clone()) is .Empty
+    assert parse_operator_line("preview 3".clone()) == StudioOperatorCommand.Preview { input: 3u64 }
+    assert parse_operator_line("select 4".clone()) == StudioOperatorCommand.Preview { input: 4u64 }
+    assert parse_operator_line("cut".clone()) == StudioOperatorCommand.Cut
+    assert parse_operator_line("fade".clone()) == StudioOperatorCommand.Fade { ms: Option.None }
+    assert parse_operator_line("fade 750".clone()) == StudioOperatorCommand.Fade { ms: Option.Some(750u64) }
+    assert parse_operator_line("transition wipe 500".clone()) == StudioOperatorCommand.Transition {
+        kind: freemix.protocol.AutoTransitionKind.Wipe,
+        ms: Option.Some(500u64),
+    }
+    assert parse_operator_line("transition zoom".clone()) == StudioOperatorCommand.Transition {
+        kind: freemix.protocol.AutoTransitionKind.Zoom,
+        ms: Option.None,
+    }
+    assert parse_operator_line("ftb".clone()) == StudioOperatorCommand.FadeToBlack { target: Option.None }
+    assert parse_operator_line("ftb on".clone()) == StudioOperatorCommand.FadeToBlack { target: Option.Some(true) }
+    assert parse_operator_line("ftb off".clone()) == StudioOperatorCommand.FadeToBlack { target: Option.Some(false) }
+    assert parse_operator_line("overlay 2 4".clone()) == StudioOperatorCommand.OverlayTake { channel: 2u8, source: 4u64 }
+    assert parse_operator_line("overlay 8 off".clone()) == StudioOperatorCommand.OverlayOff { channel: 8u8 }
+    assert parse_operator_line("status".clone()) == StudioOperatorCommand.Status
+    assert parse_operator_line("help".clone()) == StudioOperatorCommand.Help
+    assert parse_operator_line("quit".clone()) == StudioOperatorCommand.Quit
+    assert parse_operator_line("exit".clone()) == StudioOperatorCommand.Quit
+    assert parse_operator_line("role admin".clone()) == StudioOperatorCommand.Role { role: freemix.protocol.Role.Admin }
+    assert parse_operator_line("preview".clone()) is .Invalid { .. }
+    assert parse_operator_line("preview abc".clone()) is .Invalid { .. }
+    assert parse_operator_line("preview 0".clone()) is .Invalid { .. }
+    assert parse_operator_line("fade nope".clone()) is .Invalid { .. }
+    assert parse_operator_line("transition wobble".clone()) is .Invalid { .. }
+    assert parse_operator_line("ftb maybe".clone()) is .Invalid { .. }
+    assert parse_operator_line("overlay 9 2".clone()) is .Invalid { .. }
+    assert parse_operator_line("overlay 2".clone()) is .Invalid { .. }
+    assert parse_operator_line("overlay 2 0".clone()) is .Invalid { .. }
+    assert parse_operator_line("role director".clone()) is .Invalid { .. }
+    assert parse_operator_line("bogus".clone()) is .Invalid { .. }
+}
+
+test "demo: scripted operator session verifies itself and exits zero" {
+    provide { StudioHttp.Memory } {
+        let outcome = run_demo_session("demo-token".clone())
+        assert outcome.exit_code == 0u8
+        assert outcome.stderr == ""
+        assert outcome.stdout.contains("demo verified: 12 HTTP calls")
+        assert outcome.stdout.contains("accepted preview_select id=cmd-1 revision=4")
+        assert outcome.stdout.contains("rejected preview_select revision_conflict: revision conflict")
+        assert outcome.stdout.contains("refused: this session lacks the select_preview permission")
+        assert outcome.stdout.contains("OVERLAYS ch2=on:Lower Third")
+    }
+    provide { StudioHttp.Memory } {
+        let outcome = run_demo_session("custom-demo-token".clone())
+        assert outcome.exit_code == 0u8
+        assert outcome.stderr == ""
+    }
+}

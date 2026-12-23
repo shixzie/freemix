@@ -1,0 +1,91 @@
+namespace freemix.persistence
+
+test "asset: content addressing dedupes identical bytes and round-trips exact content" {
+    provide { std.sys.MemFs } {
+        let root = "show.freemix"
+        let bytes = std.bytes.of_str("hello asset bytes")
+        let first = store_asset(root, bytes)?
+        let second = store_asset(root, bytes)?
+        assert first == second
+        assert first.size == 17
+        assert first.hash == sha256_text("hello asset bytes")
+        assert first.hash.len() == 64
+        let prefix = first.hash[0..2].clone()
+        assert first.key == "assets/${prefix}/${first.hash}"
+        assert first.uri == "asset://${prefix}/${first.hash}"
+        assert std.sys.Fs.exists("show.freemix/${first.key}")?
+        let bucket = std.sys.Fs.list("show.freemix/assets/${prefix}")?
+        assert bucket.len() == 1
+        let loaded = load_asset(root, first.hash.clone())?
+        assert loaded == bytes
+        let all = list_assets(root)?
+        assert all.len() == 1 && all[0] == first
+        assert verify_stored_asset(root, first.hash.clone())
+    }
+}
+
+test "asset: oversize refusal, missing hash, corrupt bytes, and invalid hash are typed" {
+    provide { std.sys.MemFs } {
+        let root = "show.freemix"
+        let small = std.bytes.of_str("123456789")
+        assert (try { store_asset_bounded(root, small, 8u64)?; false } catch { PersistenceError.AssetTooLarge { bytes, maximum } => bytes == 9 && maximum == 8, _ => false })
+        let ref = store_asset_bounded(root, small, 9u64)?
+        assert ref.size == 9
+        let missing = sha256_text("never stored")
+        assert (try { let _ = load_asset(root, missing.clone())?; false } catch { PersistenceError.MissingAsset { hash } => hash == missing, _ => false })
+        assert (try { let _ = load_asset(root, "not-a-hash")?; false } catch { PersistenceError.InvalidAssetHash { .. } => true, _ => false })
+        // Corrupt stored bytes: load hashes them and refuses.
+        std.sys.Fs.write("show.freemix/${ref.key}", std.bytes.of_str("tampered!"))?
+        assert (try { let _ = load_asset(root, ref.hash.clone())?; false } catch { PersistenceError.AssetCorrupt { hash, .. } => hash == ref.hash, _ => false })
+        assert !verify_stored_asset(root, ref.hash.clone())
+        // Re-importing over a corrupt slot refuses rather than silently overwriting.
+        assert (try { let _ = store_asset_bounded(root, small, 9u64)?; false } catch { PersistenceError.AssetCorrupt { .. } => true, _ => false })
+        // Different content gets a different hash and leaves the old file alone.
+        let other = store_asset(root, std.bytes.of_str("other content"))?
+        assert other.hash != ref.hash
+        assert load_asset(root, other.hash.clone())? == std.bytes.of_str("other content")
+    }
+}
+
+priv fn asset_lcg(state: u64) -> u64 {
+    state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+}
+
+test "asset: property store/load/content digest holds for seeded random byte inputs" {
+    provide { std.sys.MemFs } {
+        let root = "prop.freemix"
+        let seen: Vec<str> = Vec.new()
+        let state: u64 = 0x9e3779b97f4a7c15u64
+        for i in 0..12u64 {
+            state = asset_lcg(state)
+            let len = state % 301u64
+            let builder = std.bytes.Bytes.new()
+            for _ in 0..len {
+                state = asset_lcg(state)
+                builder.push_byte((state >> 32).to_u8())
+            }
+            let bytes = std.bytes.Bytes.into_vec(move builder)
+            let ref = store_asset(root, bytes.view_of())?
+            assert ref.hash == sha256_hex(bytes.view_of())
+            let loaded = load_asset(root, ref.hash.clone())?
+            assert loaded.len() == bytes.len()
+            for j in 0..bytes.len() {
+                assert loaded[j] == bytes[j]
+            }
+            // Dedupe: storing again returns the same reference.
+            let again = store_asset(root, bytes.view_of())?
+            assert again == ref
+            seen.push(ref.hash.clone())
+            let _ = i
+        }
+        let listed = list_assets(root)?
+        let unique: Vec<str> = Vec.new()
+        for h in seen {
+            if !unique.contains(h.clone()) {
+                unique.push(h.clone())
+            }
+        }
+        assert listed.len() == unique.len()
+        assert state != 0
+    }
+}

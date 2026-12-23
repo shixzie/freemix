@@ -1,0 +1,827 @@
+namespace freemix.script
+
+@derive(Copy, Eq, Show)
+pub enum Builtin {
+    Program,
+    Preview,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Neg,
+    Not,
+}
+
+@derive(Eq, Show)
+pub enum ExprKind {
+    Int(i64),
+    Str(str),
+    Bool(bool),
+    Var(str),
+    Builtin(Builtin),
+    Unary(UnaryOp, Box<Expr>),
+    Binary(BinaryOp, Box<Expr>, Box<Expr>),
+}
+
+@derive(Eq, Show)
+pub struct Expr {
+    pub kind: ExprKind,
+    pub at: Span,
+    /// Nodes on the longest path from this node to a leaf, so evaluating it
+    /// recurses at most this deep.
+    pub height: u64,
+}
+
+pub fn Expr.leaf(kind: ExprKind, at: Span) -> Expr {
+    Expr { kind: kind.clone(), at, height: 1 }
+}
+
+@derive(Eq, Show)
+pub enum StatementKind {
+    Let {
+        name: str,
+        value: Expr,
+    },
+    /// `if` and its `elif`s as one flat list of `(where, condition, body)`
+    /// arms, so a long `elif` chain never nests.
+    If {
+        arms: Vec<(Span, Expr, Vec<Statement>)>,
+        otherwise: Vec<Statement>,
+    },
+    Repeat {
+        count: Expr,
+        body: Vec<Statement>,
+    },
+    While {
+        condition: Expr,
+        body: Vec<Statement>,
+    },
+    Stop,
+    /// `wait EXPR`: suspends the run for that many frames.
+    Wait {
+        frames: Expr,
+    },
+    Action {
+        verb: Verb,
+        effect: Option<Effect>,
+        arguments: Vec<Expr>,
+    },
+}
+
+@derive(Eq, Show)
+pub struct Statement {
+    pub kind: StatementKind,
+    pub at: Span,
+}
+
+/// A parsed script, ready to run.
+@derive(Eq, Show)
+pub struct Program {
+    pub statements: Vec<Statement>,
+}
+
+priv fn syntax(at: Span, message: str) -> ScriptFailure {
+    ScriptFailure.new(FailureKind.Syntax, at, message)
+}
+
+/// One non-empty source line.
+priv struct Line {
+    tokens: Vec<Token>,
+}
+
+priv struct TerminatorHit {
+    word: str,
+    at: Span,
+    rest: Vec<Token>,
+}
+
+priv struct Parser {
+    lines: Vec<Line>,
+    next: u64,
+    end_line: u32,
+}
+
+priv fn clamp_u32(n: u64) -> u32 {
+    if n > std.u32.MAX.to_u64() { std.u32.MAX } else { n.to_u32() }
+}
+
+/// Parses `source`.
+pub fn parse(source: str) -> Result<Program, ScriptFailure> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Result.Err(syntax(
+            Span.new(1, 1),
+            "the script is longer than ${MAX_SOURCE_BYTES} bytes",
+        ))
+    }
+    let lines: Vec<Line> = []
+    let parts = source.split("\n")
+    let segments = parts.len()
+    let index: u64 = 0
+    while index < segments {
+        let text = parts[index].clone()
+        let number = clamp_u32(index + 1u64)
+        // A final newline ends the last line; it does not start another.
+        let final_newline = index > 0 && index + 1 == segments && text.is_empty()
+        if index >= MAX_SOURCE_LINES && !final_newline {
+            return Result.Err(syntax(
+                Span.new(number, 1),
+                "the script has more than ${MAX_SOURCE_LINES} lines",
+            ))
+        }
+        let tokens = tokenize(number, text)?
+        if tokens.len() > 0 {
+            lines.push(Line { tokens })
+        }
+        index += 1
+    }
+    let parser = Parser { lines, next: 0, end_line: clamp_u32(segments) }
+    let block_result = parser.block(0, [])?
+    let statements = block_result.0
+    Result.Ok(Program { statements })
+}
+
+/// The keyword that closed a block and where it stood.
+/// Parses statements until one of `terminators` (returned with the rest
+/// of its line) or the end of the source (only allowed at depth 0).
+priv fn Parser.block(
+    mut p: Parser,
+    depth: u64,
+    terminators: Vec<str>,
+) -> Result<(Vec<Statement>, Option<TerminatorHit>), ScriptFailure> {
+    let statements: Vec<Statement> = []
+    while p.next < p.lines.len() {
+        let tokens = p.lines[p.next].tokens.clone()
+        p.next += 1
+        let head = tokens[0].clone()
+        let word = match head.tok.clone() {
+            .Ident(word) => word,
+            _ => {
+                return Result.Err(syntax(
+                    head.at,
+                    "expected a statement, found ${head.tok.describe()}",
+                ))
+            }
+        }
+        let rest = tokens[1..tokens.len()]
+        if word == "end" || word == "else" || word == "elif" {
+            let hit = find_terminator(terminators.view_of(), word)
+            match hit {
+                .Some(found) => {
+                    return Result.Ok((
+                        statements,
+                        .Some(TerminatorHit {
+                            word: found.clone(),
+                            at: head.at,
+                            rest: rest.to_vec(),
+                        }),
+                    ))
+                }
+                .None => return Result.Err(syntax(head.at, "unexpected ${word}")),
+            }
+        }
+        if word == "if" {
+            let statement = p.if_statement(depth, head.at, rest)?
+            statements.push(statement)
+        } else if word == "repeat" || word == "while" {
+            if depth + 1u64 > MAX_BLOCK_DEPTH {
+                return Result.Err(syntax(
+                    head.at,
+                    "blocks nest deeper than ${MAX_BLOCK_DEPTH}",
+                ))
+            }
+            let condition = whole_expression(head.at, rest)?
+            let opened = p.block(depth + 1u64, ["end"].to_vec())?
+            let body = opened.0
+            match opened.1 {
+                .None => return Result.Err(p.missing_end(word, head.at)),
+                .Some(closed) => {
+                    no_trailing("end", closed.rest.view_of())?
+                }
+            }
+            let kind = if word == "repeat" {
+                StatementKind.Repeat { count: condition, body }
+            } else {
+                StatementKind.While { condition, body }
+            }
+            statements.push(Statement { kind, at: head.at })
+        } else if word == "let" {
+            statements.push(let_statement(head.at, rest)?)
+        } else if word == "wait" {
+            let frames = whole_expression(head.at, rest)?
+            statements.push(Statement {
+                kind: StatementKind.Wait { frames },
+                at: head.at,
+            })
+        } else if word == "stop" {
+            no_trailing("stop", rest)?
+            statements.push(Statement { kind: StatementKind.Stop, at: head.at })
+        } else {
+            match Verb.from_word(word) {
+                .Some(verb) => statements.push(action_statement(verb, head.at, rest)?),
+                .None => {
+                    return Result.Err(syntax(head.at, "unknown statement ${word}"))
+                }
+            }
+        }
+    }
+    Result.Ok((statements, .None))
+}
+
+priv fn Parser.missing_end(p: Parser, word: str, at: Span) -> ScriptFailure {
+    syntax(
+        Span.new(p.end_line, 1),
+        "the ${word} on line ${at.line} has no end",
+    )
+}
+
+priv fn Parser.if_statement(
+    mut p: Parser,
+    depth: u64,
+    at: Span,
+    rest: [Token],
+) -> Result<Statement, ScriptFailure> {
+    if depth + 1u64 > MAX_BLOCK_DEPTH {
+        return Result.Err(syntax(
+            at,
+            "blocks nest deeper than ${MAX_BLOCK_DEPTH}",
+        ))
+    }
+    let arms: Vec<(Span, Expr, Vec<Statement>)> = []
+    let otherwise: Vec<Statement> = []
+    let arm_at = at
+    let arm_condition = whole_expression(at, rest)?
+    let finished = false
+    while !finished {
+        let (body, closed) = p.block(depth + 1u64, ["elif", "else", "end"].to_vec())?
+        match closed {
+            .None => return Result.Err(p.missing_end("if", at)),
+            .Some(hit) => {
+                // The previous arm is now complete.
+                arms.push((arm_at, arm_condition.clone(), body))
+                if hit.word == "end" {
+                    no_trailing("end", hit.rest.view_of())?
+                    finished = true
+                } else if hit.word == "else" {
+                    no_trailing("else", hit.rest.view_of())?
+                    let (else_body, end_hit) = p.block(depth + 1u64, ["end"].to_vec())?
+                    match end_hit {
+                        .None => return Result.Err(p.missing_end("if", at)),
+                        .Some(end) => no_trailing("end", end.rest.view_of())?,
+                    }
+                    otherwise = else_body
+                    finished = true
+                } else {
+                    arm_at = hit.at
+                    arm_condition = whole_expression(hit.at, hit.rest.view_of())?
+                }
+            }
+        }
+    }
+    Result.Ok(Statement {
+        kind: StatementKind.If { arms, otherwise },
+        at,
+    })
+}
+
+priv fn find_terminator(terminators: [str], word: str) -> Option<str> {
+    for candidate in terminators {
+        if candidate == word { return .Some(candidate.clone()) }
+    }
+    .None
+}
+
+priv fn no_trailing(word: str, rest: [Token]) -> Result<(), ScriptFailure> {
+    if rest.len() == 0 { return Result.Ok(()) }
+    let token = rest[0].clone()
+    Result.Err(syntax(
+        token.at,
+        "unexpected ${token.tok.describe()} after ${word}",
+    ))
+}
+
+priv fn let_statement(at: Span, rest: [Token]) -> Result<Statement, ScriptFailure> {
+    if rest.len() == 0 {
+        return Result.Err(syntax(at, "expected a variable name after let"))
+    }
+    let first = rest[0].clone()
+    let name = match first.tok.clone() {
+        .Ident(name) => name,
+        _ => return Result.Err(syntax(first.at, "expected a variable name after let")),
+    }
+    if is_reserved(name) {
+        return Result.Err(syntax(first.at, "${name} is a reserved word"))
+    }
+    let eq_at = if rest.len() >= 2u64 {
+        let second = rest[1].clone()
+        if second.tok is Tok.Assign {
+            second.at
+        } else {
+            return Result.Err(syntax(
+                second.at,
+                "expected = after ${name}, found ${second.tok.describe()}",
+            ))
+        }
+    } else {
+        return Result.Err(syntax(first.at, "expected = after ${name}"))
+    }
+    let value = whole_expression(eq_at, rest[2..rest.len()])?
+    Result.Ok(Statement {
+        kind: StatementKind.Let { name, value },
+        at,
+    })
+}
+
+priv fn action_statement(verb: Verb, at: Span, rest: [Token]) -> Result<Statement, ScriptFailure> {
+    let start: u64 = 0
+    let effect: Option<Effect> = .None
+    if verb is Verb.Transition {
+        if rest.len() == 0 {
+            return Result.Err(syntax(at, "expected an effect name after transition"))
+        }
+        let first = rest[0].clone()
+        let word = match first.tok.clone() {
+            .Ident(w) => w,
+            _ => {
+                return Result.Err(syntax(
+                    first.at,
+                    "expected an effect name after transition",
+                ))
+            }
+        }
+        match Effect.from_word(word) {
+            .Some(found) => effect = .Some(found),
+            .None => {
+                return Result.Err(syntax(first.at, "unknown transition effect ${word}"))
+            }
+        }
+        if rest.len() == 1u64 {
+            start = 1u64
+        } else {
+            let second = rest[1].clone()
+            if second.tok is Tok.Comma {
+                start = 2u64
+            } else {
+                return Result.Err(syntax(
+                    second.at,
+                    "expected , after ${word}, found ${second.tok.describe()}",
+                ))
+            }
+        }
+    }
+    let arguments: Vec<Expr> = []
+    let remaining = rest[start..rest.len()]
+    if remaining.len() > 0 {
+        let cursor = Cursor {
+            tokens: remaining,
+            next: 0,
+            depth: 0,
+            fallback: at,
+        }
+        while true {
+            arguments.push(cursor.expression()?)
+            match cursor.peek() {
+                .None => break,
+                .Some(token) => match token.tok.clone() {
+                    .Comma => {
+                        cursor.next += 1
+                        match cursor.peek() {
+                            .None => {
+                                return Result.Err(syntax(
+                                    token.at,
+                                    "expected an argument after ,",
+                                ))
+                            }
+                            .Some(_) => {}
+                        }
+                    }
+                    _ => {
+                        return Result.Err(syntax(
+                            token.at,
+                            "unexpected ${token.tok.describe()}",
+                        ))
+                    }
+                },
+            }
+        }
+    }
+    let arity = verb.arity()
+    let minimum = arity.0
+    let maximum = arity.1
+    if arguments.len() < minimum || arguments.len() > maximum {
+        let expected = if minimum == maximum {
+            "${minimum}"
+        } else {
+            "${minimum} to ${maximum}"
+        }
+        let plural = if maximum == 1u64 { "" } else { "s" }
+        return Result.Err(syntax(
+            at,
+            "${verb.word()} takes ${expected} argument${plural}, found ${arguments.len()}",
+        ))
+    }
+    Result.Ok(Statement {
+        kind: StatementKind.Action {
+            verb,
+            effect,
+            arguments,
+        },
+        at,
+    })
+}
+
+/// Parses `tokens` as exactly one expression; `at` locates an empty one.
+priv fn whole_expression(at: Span, tokens: [Token]) -> Result<Expr, ScriptFailure> {
+    let cursor = Cursor {
+        tokens,
+        next: 0,
+        depth: 0,
+        fallback: at,
+    }
+    let expression = cursor.expression()?
+    match cursor.peek() {
+        .None => Result.Ok(expression),
+        .Some(token) => Result.Err(syntax(
+            token.at,
+            "unexpected ${token.tok.describe()}",
+        )),
+    }
+}
+
+priv struct Cursor {
+    tokens: [Token],
+    next: u64,
+    depth: u64,
+    /// Where an expression missing at the end of the line is reported.
+    fallback: Span,
+}
+
+priv fn Cursor.peek(c: Cursor) -> Option<Token> {
+    if c.next < c.tokens.len() {
+        .Some(c.tokens[c.next].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn Cursor.end_span(c: Cursor) -> Span {
+    if c.tokens.len() == 0 {
+        c.fallback
+    } else {
+        c.tokens[c.tokens.len() - 1u64].at
+    }
+}
+
+priv fn Cursor.enter(mut c: Cursor, at: Span) -> Result<(), ScriptFailure> {
+    c.depth += 1
+    if c.depth > MAX_EXPRESSION_DEPTH {
+        return Result.Err(syntax(
+            at,
+            "the expression nests deeper than ${MAX_EXPRESSION_DEPTH}",
+        ))
+    }
+    Result.Ok(())
+}
+
+priv fn Cursor.is_word(c: Cursor, word: str) -> bool {
+    match c.peek() {
+        .Some(token) => match token.tok {
+            .Ident(found) => found == word,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn Cursor.expression(mut c: Cursor) -> Result<Expr, ScriptFailure> {
+    let at = match c.peek() {
+        .Some(token) => token.at,
+        .None => c.fallback,
+    }
+    let saved = c.depth
+    c.enter(at)?
+    let result = c.or()
+    c.depth = saved
+    result
+}
+
+priv fn Cursor.or(mut c: Cursor) -> Result<Expr, ScriptFailure> {
+    let current = c.and()?
+    while c.is_word("or") {
+        let at = c.tokens[c.next].at
+        c.next += 1u64
+        c.enter(at)?
+        let right = c.and()?
+        current = make_binary(BinaryOp.Or, current, right, at)?
+    }
+    Result.Ok(current)
+}
+
+priv fn Cursor.and(mut c: Cursor) -> Result<Expr, ScriptFailure> {
+    let current = c.not()?
+    while c.is_word("and") {
+        let at = c.tokens[c.next].at
+        c.next += 1u64
+        c.enter(at)?
+        let right = c.not()?
+        current = make_binary(BinaryOp.And, current, right, at)?
+    }
+    Result.Ok(current)
+}
+
+priv fn Cursor.not(mut c: Cursor) -> Result<Expr, ScriptFailure> {
+    if c.is_word("not") {
+        let at = c.tokens[c.next].at
+        c.next += 1u64
+        c.enter(at)?
+        let operand = c.not()?
+        return make_unary(UnaryOp.Not, operand, at)
+    }
+    c.comparison()
+}
+
+priv fn Cursor.comparison(mut c: Cursor) -> Result<Expr, ScriptFailure> {
+    let left = c.sum()?
+    let token = match c.peek() {
+        .None => return Result.Ok(left),
+        .Some(token) => token,
+    }
+    let op = match token.tok.clone() {
+        .EqEq => BinaryOp.Eq,
+        .NotEq => BinaryOp.Ne,
+        .Lt => BinaryOp.Lt,
+        .Le => BinaryOp.Le,
+        .Gt => BinaryOp.Gt,
+        .Ge => BinaryOp.Ge,
+        .Assign => {
+            return Result.Err(syntax(
+                token.at,
+                "use == to compare (= only follows let)",
+            ))
+        }
+        _ => return Result.Ok(left),
+    }
+    c.next += 1u64
+    let right = c.sum()?
+    make_binary(op, left, right, token.at)
+}
+
+priv fn Cursor.sum(mut c: Cursor) -> Result<Expr, ScriptFailure> {
+    let current = c.term()?
+    while true {
+        let token = match c.peek() {
+            .None => return Result.Ok(current),
+            .Some(token) => token,
+        }
+        let op = match token.tok.clone() {
+            .Plus => BinaryOp.Add,
+            .Minus => BinaryOp.Sub,
+            _ => return Result.Ok(current),
+        }
+        c.next += 1u64
+        c.enter(token.at)?
+        let right = c.term()?
+        current = make_binary(op, current, right, token.at)?
+    }
+    Result.Ok(current)
+}
+
+priv fn Cursor.term(mut c: Cursor) -> Result<Expr, ScriptFailure> {
+    let current = c.unary()?
+    while true {
+        let token = match c.peek() {
+            .None => return Result.Ok(current),
+            .Some(token) => token,
+        }
+        let op = match token.tok.clone() {
+            .Star => BinaryOp.Mul,
+            .Slash => BinaryOp.Div,
+            .Percent => BinaryOp.Rem,
+            _ => return Result.Ok(current),
+        }
+        c.next += 1u64
+        c.enter(token.at)?
+        let right = c.unary()?
+        current = make_binary(op, current, right, token.at)?
+    }
+    Result.Ok(current)
+}
+
+priv fn Cursor.unary(mut c: Cursor) -> Result<Expr, ScriptFailure> {
+    let minus_at: Option<Span> = match c.peek() {
+        .Some(token) => match token.tok {
+            .Minus => .Some(token.at),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    match minus_at {
+        .None => c.atom(),
+        .Some(at) => {
+            c.next += 1u64
+            c.enter(at)?
+            let int_value: Option<(u64, Span)> = match c.peek() {
+                .Some(token) => {
+                    let token_at = token.at
+                    match token.tok {
+                        .Int(value) => .Some((value, token_at)),
+                        _ => .None,
+                    }
+                }
+                .None => .None,
+            }
+            match int_value {
+                .Some(pair) => {
+                    let value = pair.0
+                    let int_at = pair.1
+                    if value > std.i64.MAX.to_u64() {
+                        if value == 9_223_372_036_854_775_808u64 {
+                            c.next += 1u64
+                            return Result.Ok(Expr.leaf(ExprKind.Int(std.i64.MIN), at))
+                        }
+                        return Result.Err(syntax(
+                            int_at,
+                            "-${value} is too large",
+                        ))
+                    }
+                    c.next += 1u64
+                    Result.Ok(Expr.leaf(ExprKind.Int(-value.to_i64()), at))
+                }
+                .None => {
+                    let operand = c.unary()?
+                    make_unary(UnaryOp.Neg, operand, at)
+                }
+            }
+        }
+    }
+}
+
+priv fn Cursor.atom(mut c: Cursor) -> Result<Expr, ScriptFailure> {
+    let token = match c.peek() {
+        .None => return Result.Err(syntax(c.end_span(), "expected a value")),
+        .Some(token) => token,
+    }
+    c.next += 1u64
+    match token.tok.clone() {
+        .Int(value) => {
+            if value > std.i64.MAX.to_u64() {
+                return Result.Err(syntax(
+                    token.at,
+                    "${value} is too large",
+                ))
+            }
+            Result.Ok(Expr.leaf(ExprKind.Int(value.to_i64()), token.at))
+        }
+        .Str(value) => Result.Ok(Expr.leaf(ExprKind.Str(value), token.at)),
+        .Ident(word) => {
+            if word == "true" {
+                Result.Ok(Expr.leaf(ExprKind.Bool(true), token.at))
+            } else if word == "false" {
+                Result.Ok(Expr.leaf(ExprKind.Bool(false), token.at))
+            } else if word == "program" {
+                Result.Ok(Expr.leaf(ExprKind.Builtin(Builtin.Program), token.at))
+            } else if word == "preview" {
+                Result.Ok(Expr.leaf(ExprKind.Builtin(Builtin.Preview), token.at))
+            } else if is_reserved(word) {
+                Result.Err(syntax(token.at, "unexpected ${word}"))
+            } else {
+                Result.Ok(Expr.leaf(ExprKind.Var(word), token.at))
+            }
+        }
+        .LParen => {
+            let saved = c.depth
+            c.enter(token.at)?
+            let inner = c.or()?
+            c.depth = saved
+            match c.peek() {
+                .Some(next) => match next.tok {
+                    .RParen => {
+                        c.next += 1u64
+                        Result.Ok(inner)
+                    }
+                    _ => Result.Err(syntax(
+                        next.at,
+                        "expected ), found ${next.tok.describe()}",
+                    )),
+                },
+                .None => Result.Err(syntax(token.at, "this ( is never closed")),
+            }
+        }
+        other => Result.Err(syntax(
+            token.at,
+            "expected a value, found ${other.describe()}",
+        )),
+    }
+}
+
+priv fn make_binary(
+    op: BinaryOp,
+    left: Expr,
+    right: Expr,
+    at: Span,
+) -> Result<Expr, ScriptFailure> {
+    let tallest = if left.height > right.height { left.height } else { right.height }
+    let height = 1u64 + tallest
+    if height > MAX_EXPRESSION_DEPTH {
+        return Result.Err(syntax(
+            at,
+            "the expression nests deeper than ${MAX_EXPRESSION_DEPTH}",
+        ))
+    }
+    Result.Ok(Expr {
+        kind: ExprKind.Binary(op, Box.new(left.clone()), Box.new(right.clone())),
+        at,
+        height,
+    })
+}
+
+priv fn make_unary(op: UnaryOp, operand: Expr, at: Span) -> Result<Expr, ScriptFailure> {
+    let height = 1u64 + operand.height
+    if height > MAX_EXPRESSION_DEPTH {
+        return Result.Err(syntax(
+            at,
+            "the expression nests deeper than ${MAX_EXPRESSION_DEPTH}",
+        ))
+    }
+    Result.Ok(Expr {
+        kind: ExprKind.Unary(op, Box.new(operand.clone())),
+        at,
+        height,
+    })
+}
+
+/// Every action verb the program holds, in any branch or loop, in
+/// `Verb.all` order.
+pub fn Program.verbs(program: Program) -> Vec<Verb> {
+    let found: Vec<Verb> = []
+    collect_verbs(program.statements.view_of(), mut found)
+    let ordered: Vec<Verb> = []
+    for verb in Verb.all() {
+        if found.contains(verb) {
+            ordered.push(verb)
+        }
+    }
+    ordered
+}
+
+priv fn collect_verbs(statements: [Statement], mut found: Vec<Verb>) {
+    for statement in statements {
+        match statement.kind {
+            .Action { verb, .. } => {
+                if !found.contains(verb) {
+                    found.push(verb)
+                }
+            }
+            .If { arms, otherwise } => {
+                for arm in arms {
+                    collect_verbs(arm.2.view_of(), mut found)
+                }
+                collect_verbs(otherwise.view_of(), mut found)
+            }
+            .Repeat { body, .. } | .While { body, .. } => {
+                collect_verbs(body.view_of(), mut found)
+            }
+            .Let { .. } | .Stop | .Wait { .. } => {}
+        }
+    }
+}
+
+/// Whether the program holds a `wait`, in any branch or loop.
+pub fn Program.waits(program: Program) -> bool {
+    statements_have_wait(program.statements.view_of())
+}
+
+priv fn statements_have_wait(statements: [Statement]) -> bool {
+    for statement in statements {
+        match statement.kind {
+            .Wait { .. } => return true,
+            .If { arms, otherwise } => {
+                for arm in arms {
+                    if statements_have_wait(arm.2.view_of()) { return true }
+                }
+                if statements_have_wait(otherwise.view_of()) { return true }
+            }
+            .Repeat { body, .. } | .While { body, .. } => {
+                if statements_have_wait(body.view_of()) { return true }
+            }
+            .Let { .. } | .Stop | .Action { .. } => {}
+        }
+    }
+    false
+}

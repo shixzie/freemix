@@ -1,0 +1,977 @@
+namespace freemix.auth
+
+priv fn must_code(text: str) -> PairingCode {
+    match (try PairingCode.new(text)) {
+        .Ok(code) => code,
+        .Err(_) => {
+            assert false
+            PairingCode.generate_short(0)
+        }
+    }
+}
+
+priv fn must_validator(expected: str, issued_at_ms: u64, lifetime_ms: u64) -> PairingCodeValidator {
+    let code: PairingCode = must_code(expected)
+    match (try PairingCodeValidator.new(code, issued_at_ms, lifetime_ms)) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            pairing_validator_from_parts("000000", 0, false, 0)
+        }
+    }
+}
+
+priv fn must_registry_pairing(
+    mut registry: DeviceRegistry,
+    role: DeviceRole,
+    now_ms: u64,
+    lifetime_ms: u64,
+    entropy: u64,
+) -> DevicePairing {
+    match (try registry.request_pairing(role, now_ms, lifetime_ms, entropy)) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            DevicePairing {
+                short: must_code("000000"),
+                link: must_code("AAAAAAAAAAAAAAAA"),
+                role,
+                expires_at_ms: 0,
+                failed_attempts: 0,
+            }
+        }
+    }
+}
+
+priv fn must_issued(
+    mut registry: DeviceRegistry,
+    candidate: PairingCode,
+    name: str,
+    now_ms: u64,
+    id: str,
+    entropy: u64,
+) -> IssuedDevice {
+    match (try registry.redeem_issue(candidate, name, now_ms, id, entropy)) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            IssuedDevice {
+                device: PairedDevice {
+                    id: "x",
+                    name: "x",
+                    role: .Viewer,
+                    paired_at_ms: 0,
+                    last_seen_ms: .None,
+                    digest: TokenDigest.sim_from_token("x"),
+                    state: .Active,
+                },
+                token: "",
+            }
+        }
+    }
+}
+
+priv fn seeded_viewer_token(move seed: AuthSeed, token: str) -> AuthSeed fails { InvalidIdentity } {
+    let user: UserId = UserId.new("viewer-user")?
+    let session: SessionId = SessionId.new("viewer-session")?
+    let roles: Vec<Role> = []
+    roles.push(.Viewer)
+    seed.add_role_token(token, user, session, roles)
+    seed
+}
+
+priv fn seeded_operator_token(move seed: AuthSeed, token: str) -> AuthSeed fails { InvalidIdentity } {
+    let user: UserId = UserId.new("operator-user")?
+    let session: SessionId = SessionId.new("operator-session")?
+    let roles: Vec<Role> = []
+    roles.push(.Operator)
+    seed.add_role_token(token, user, session, roles)
+    seed
+}
+
+priv fn seeded_admin_token(move seed: AuthSeed, token: str) -> AuthSeed fails { InvalidIdentity } {
+    let user: UserId = UserId.new("admin-user")?
+    let session: SessionId = SessionId.new("admin-session")?
+    let roles: Vec<Role> = []
+    roles.push(.Admin)
+    seed.add_role_token(token, user, session, roles)
+    seed
+}
+
+priv fn private_fails_denied(token: str, action: Action) -> bool needs { AuthGate } {
+    try {
+        let _ = guarded_action(token, action)?
+        false
+    } catch {
+        AuthError.Unauthorized { .. } => true,
+        _ => false,
+    }
+}
+
+test "identity grammar matches id.rs" {
+    assert valid_identity("alice")
+    assert valid_identity("a")
+    assert valid_identity("alice-01_x")
+    assert !valid_identity("")
+    assert !valid_identity("Alice")
+    assert !valid_identity("1alice")
+    assert !valid_identity("alice.x")
+    assert (try UserId.new("Alice")) is .Err(.InvalidStart { found: 65 })
+    assert (try UserId.new("")) is .Err(.Empty)
+    assert (try SessionId.new("alice.x")) is .Err(.InvalidCharacter { found: 46 })
+    let user: UserId = UserId.new("alice")?
+    let session: SessionId = SessionId.new("session-1")?
+    assert user.as_str() == "alice"
+    assert session.as_str() == "session-1"
+    assert std.text.len(UserId.as_str(user)) == 5
+}
+
+test "device id and name validation and sanitizing match devices.rs" {
+    assert valid_device_id("a")
+    assert valid_device_id("tally-1")
+    assert valid_device_id("camera-2-phone")
+    assert std.text.len("a") <= MAX_DEVICE_ID_BYTES
+    assert !valid_device_id("")
+    assert !valid_device_id("1phone")
+    assert !valid_device_id("Phone")
+    assert !valid_device_id("bad_id")
+    assert !valid_device_id("bad name")
+    let over_id: str = "abcdefghijklmnopqrstuvwxyzabcdefg"
+    assert std.text.len(over_id) > MAX_DEVICE_ID_BYTES
+    assert !valid_device_id(over_id)
+
+    assert valid_device_name("Tally 1")
+    assert valid_device_name("Green Room")
+    assert !valid_device_name("")
+    assert !valid_device_name(" Tally")
+    assert !valid_device_name("Tally ")
+    assert !valid_device_name("Tally\n1")
+    let long_name: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV"
+    assert std.text.len(long_name) == MAX_DEVICE_NAME_BYTES
+    assert valid_device_name(long_name)
+    assert !valid_device_name("${long_name}X")
+
+    let cleaned: Option<str> = sanitize_device_name("  Front\tDesk\n")
+    assert cleaned == .Some("Front Desk")
+    let all_controls: Option<str> = sanitize_device_name("\n\t ")
+    assert all_controls is .None
+    let cut: Option<str> = sanitize_device_name("${long_name}EXTRA")
+    assert cut is .Some(_)
+    let cut_value: str = cut ?? ""
+    assert std.text.len(cut_value) == MAX_DEVICE_NAME_BYTES
+}
+
+test "token digest is deterministic, no-early-exit equal, and redaction boundary documented" {
+    let a: TokenDigest = TokenDigest.sim_from_token("token-a")
+    let b: TokenDigest = TokenDigest.sim_from_token("token-a")
+    let c: TokenDigest = TokenDigest.sim_from_token("token-b")
+    assert a.matches(b)
+    assert a == b
+    assert !a.matches(c)
+    assert a.as_bytes() == b.as_bytes()
+    assert a.as_bytes() != c.as_bytes()
+    let zeros: TokenDigest = TokenDigest.new([0u8; 32])
+    let ones: TokenDigest = TokenDigest.new([1u8; 32])
+    assert !zeros.matches(ones)
+    let empty: TokenDigest = TokenDigest.sim_from_token("")
+    assert empty.matches(TokenDigest.sim_from_token(""))
+    assert !empty.matches(a)
+    let token1: str = issue_device_token(7)
+    let token2: str = issue_device_token(7)
+    let token3: str = issue_device_token(8)
+    assert token1 == token2
+    assert token1 != token3
+    assert std.text.len(token1) == 64
+    let id_a: str = generate_device_id(42)
+    let id_b: str = generate_device_id(42)
+    let id_c: str = generate_device_id(43)
+    assert id_a == id_b
+    assert id_a != id_c
+    assert valid_device_id(id_a)
+    assert valid_device_id(id_c)
+    assert std.text.len(id_a) == 20
+}
+
+test "pairing code generation shapes match web protocol constants" {
+    let short0: PairingCode = PairingCode.generate_short(0)
+    let short42: PairingCode = PairingCode.generate_short(42)
+    let short999999: PairingCode = PairingCode.generate_short(999_999)
+    let short_wrap: PairingCode = PairingCode.generate_short(1_000_001)
+    assert short0.as_str() == "000000"
+    assert short42.as_str() == "000042"
+    assert short999999.as_str() == "999999"
+    assert short_wrap.as_str() == "000001"
+    assert short42.len() == PAIRING_CODE_DIGITS
+
+    let link_a: PairingCode = PairingCode.generate_link(9, 32)?
+    let link_b: PairingCode = PairingCode.generate_link(9, 32)?
+    let link_c: PairingCode = PairingCode.generate_link(10, 32)?
+    assert link_a.as_str() == link_b.as_str()
+    assert link_a.as_str() != link_c.as_str()
+    assert link_a.len() == 32
+    assert (try PairingCode.generate_link(1, 15)) is .Err(_)
+    assert (try PairingCode.generate_link(1, 65)) is .Err(_)
+    assert PairingCode.matches(link_a, link_b)
+    assert !PairingCode.matches(link_a, link_c)
+    assert (try PairingCode.new("")) is .Err(_)
+}
+
+test "pairing validator expiry, attempt budget, and one-use consumption" {
+    assert (try PairingCodeValidator.new(must_code("123456"), 0, 0)) is .Err(.LifetimeZero)
+    let too_long: bool = try {
+        let _ = PairingCodeValidator.new(
+            must_code("123456"),
+            0,
+            MAX_PAIRING_LIFETIME_MS + 1,
+        )?
+        false
+    } catch {
+        PairingConfigurationError.LifetimeTooLong { provided_ms, maximum_ms } => {
+            provided_ms == MAX_PAIRING_LIFETIME_MS + 1 && maximum_ms == MAX_PAIRING_LIFETIME_MS
+        }
+        _ => false,
+    }
+    assert too_long
+    assert (try PairingCodeValidator.new(must_code("123456"), std.u64.MAX, 1)) is .Err(.ExpiryOverflow)
+
+    let validator: PairingCodeValidator = must_validator("123456", 1_000, 1_000)
+    assert validator.expires_at_ms() == 2_000
+    assert validator.status(1_000) is .Active
+    validator.consume(must_code("123456"), 1_999)?
+    assert validator.is_consumed()
+    assert validator.status(1_999) is .Consumed
+    assert (try validator.consume(must_code("123456"), 1_999)) is .Err(.AlreadyConsumed)
+
+    let expired: PairingCodeValidator = must_validator("123456", 0, 100)
+    assert (try expired.consume(must_code("123456"), 100)) is .Err(.Expired)
+    assert !expired.is_consumed()
+    assert expired.failed_attempts() == 0
+    // An expired attempt neither consumes nor counts as a failure.
+    let still_expired: PairingCodeValidator = must_validator("123456", 0, 100)
+    assert (try still_expired.consume(must_code("999999"), 200)) is .Err(.Expired)
+    assert still_expired.failed_attempts() == 0
+
+    let guessing: PairingCodeValidator = must_validator("123456", 0, 10_000)
+    let a1: bool = try {
+        guessing.consume(must_code("000000"), 1)?
+        false
+    } catch {
+        PairingError.Invalid => true,
+        _ => false,
+    }
+    assert a1 && guessing.failed_attempts() == 1
+    let _ = try {
+        guessing.consume(must_code("000000"), 2)?
+        false
+    } catch {
+        PairingError.Invalid => true,
+        _ => false,
+    }
+    let _ = try {
+        guessing.consume(must_code("000000"), 3)?
+        false
+    } catch {
+        PairingError.Invalid => true,
+        _ => false,
+    }
+    let _ = try {
+        guessing.consume(must_code("000000"), 4)?
+        false
+    } catch {
+        PairingError.Invalid => true,
+        _ => false,
+    }
+    assert guessing.failed_attempts() == 4
+    let exhausted: bool = try {
+        guessing.consume(must_code("000000"), 5)?
+        false
+    } catch {
+        PairingError.AttemptsExhausted => true,
+        _ => false,
+    }
+    assert exhausted
+    assert guessing.failed_attempts() == MAX_PAIRING_FAILED_ATTEMPTS
+    assert guessing.is_exhausted()
+    assert guessing.status(6) is .Exhausted
+    // Even the correct code can never succeed after exhaustion.
+    let correct_after_exhausted: bool = try {
+        guessing.consume(must_code("123456"), 6)?
+        false
+    } catch {
+        PairingError.AttemptsExhausted => true,
+        _ => false,
+    }
+    assert correct_after_exhausted
+    assert !guessing.is_consumed()
+    // Exhausted takes priority over expired, matching source ordering.
+    assert (try guessing.consume(must_code("123456"), 20_000)) is .Err(.AttemptsExhausted)
+}
+
+test "pairing limiter wraps ratelimit with explicit now_ns per source and global ceilings" {
+    let defaults: PairingLimiter = PairingLimiter.new()?
+    assert defaults.config_summary() == (PAIRING_RATE_PER_SOURCE, PAIRING_RATE_GLOBAL, PAIRING_RATE_WINDOW_MS)
+    let limiter: PairingLimiter = PairingLimiter.new_with(1_000, 2, 3, 4)?
+    assert limiter.config_summary() == (2, 3, 1_000)
+    let ms: u64 = 1_000_000
+    assert limiter.check("10.0.0.1", 0)? is .Allowed
+    assert limiter.check("10.0.0.1", 0)? is .Allowed
+    let denied = limiter.check("10.0.0.1", 0)?
+    assert denied is .Denied { .. }
+    assert limiter.check("10.0.0.2", 0)? is .Allowed
+    // Global burst of 3 is now exhausted for every source.
+    assert limiter.check("10.0.0.3", 0)? is .Denied { .. }
+    // Per-source replenishment: rate is 2 tokens per 1000ms -> 1 token per 500ms.
+    assert limiter.check("10.0.0.1", 500 * ms)? is .Allowed
+    // Idle pruning and removal work with explicit nanosecond time.
+    assert limiter.tracked_sources() >= 2
+    assert limiter.remove_source("10.0.0.2")
+    assert !limiter.remove_source("10.0.0.2")
+    let pruned: u64 = limiter.retain_recent(10_000 * ms)
+    assert pruned >= 1
+
+    // Source cap is enforced when a new key would exceed max_keys.
+    let capped: PairingLimiter = PairingLimiter.new_with(60_000, 5, 50, 1)?
+    assert capped.check("a", 0)? is .Allowed
+    let cap_refused: bool = try {
+        let _ = capped.check("b", 0)?
+        false
+    } catch {
+        ratelimit.Error.KeyLimitReached => true,
+        _ => false,
+    }
+    assert cap_refused
+}
+
+test "device role grants and wire tokens match devices.rs and web_access.rs" {
+    assert DeviceRole.Viewer.granted_roles() == [Role.Viewer]
+    assert DeviceRole.Audio.granted_roles() == [Role.Viewer, Role.Audio]
+    assert DeviceRole.Operator.granted_roles() == [Role.Viewer, Role.Audio, Role.Operator]
+    assert DeviceRole.Graphics.granted_roles() == [Role.Viewer, Role.Graphics]
+    assert DeviceRole.Viewer.token() == "viewer"
+    assert DeviceRole.Audio.token() == "audio"
+    assert DeviceRole.Operator.token() == "operator"
+    assert DeviceRole.Graphics.token() == "graphics"
+    assert DeviceRole.from_token("graphics") is .Some(.Graphics)
+    assert DeviceRole.from_token("viewer") is .Some(.Viewer)
+    assert DeviceRole.from_token("admin") is .None
+    assert DeviceRole.Viewer.page_path() == "/tally"
+    assert DeviceRole.Audio.page_path() == "/operator"
+    assert DeviceRole.Operator.page_path() == "/operator"
+    assert DeviceRole.Graphics.page_path() == "/titles"
+    assert DeviceState.Active.token() == "active"
+    assert DeviceState.Disabled.token() == "disabled"
+    assert DeviceState.Revoked.token() == "revoked"
+}
+
+test "pairing request, consume once, issue token, and replay refusal" {
+    let registry: DeviceRegistry = DeviceRegistry.new()
+    let pairing: DevicePairing = must_registry_pairing(mut registry, .Operator, 1_000, DEFAULT_PAIRING_LIFETIME_MS, 77)
+    assert pairing.expires_at_ms == 121_000
+    assert pairing.short_code().len() == 6
+    assert pairing.link_code().len() == 32
+    assert pairing.role is .Operator
+    assert pairing.failed_attempts == 0
+    assert registry.contains("phone") == false
+    // Wrong code increments the shared budget and keeps pairing outstanding.
+    let wrong: bool = try {
+        let _ = registry.redeem(must_code("000000"), "Phone", 1_001, "phone", "tok")?
+        false
+    } catch {
+        RedeemError.Pairing(PairingError.Invalid) => true,
+        _ => false,
+    }
+    assert wrong
+    assert registry.pairing(1_001) is .Some(_)
+    let current: DevicePairing = registry.pairing(1_001) ?? fail NotFound {}
+    assert current.failed_attempts == 1
+
+    // Both the short and link codes are accepted; the link code consumes it.
+    let issued: IssuedDevice = must_issued(mut registry, must_code(pairing.link_code()), "Phone", 2_000, "phone", 900)
+    assert issued.token.len() == 64
+    assert issued.device.id == "phone"
+    assert issued.device.role is .Operator
+    assert issued.device.state is .Active
+    assert issued.device.paired_at_ms == 2_000
+    assert issued.device.last_seen_ms is .None
+    assert registry.contains("phone")
+    assert registry.pairing(2_000) is .None
+    assert registry.authenticate_token(issued.token, 3_000) is .Some(_)
+    let seen: PairedDevice = registry.device("phone") ?? fail NotFound {}
+    assert seen.last_seen_ms == .Some(3_000)
+
+    // Replay of the consumed pairing code fails permanently.
+    let replay: bool = try {
+        let _ = registry.redeem(must_code(pairing.link_code()), "Phone 2", 3_100, "phone-2", "tok-2")?
+        false
+    } catch {
+        RedeemError.Pairing(PairingError.Expired) => true,
+        _ => false,
+    }
+    assert replay
+    assert !registry.contains("phone-2")
+    assert registry.authenticate_token("tok-2", 3_200) is .None
+
+    // Expired pending pairing cannot be consumed and does not count a failure.
+    let registry2: DeviceRegistry = DeviceRegistry.new()
+    let p2: DevicePairing = must_registry_pairing(mut registry2, .Viewer, 0, 100, 11)
+    assert p2.expires_at_ms == 100
+    assert registry2.pairing(100) is .None
+    let expired: bool = try {
+        let _ = registry2.redeem(must_code(p2.short_code()), "Late", 100, "late", "tok")?
+        false
+    } catch {
+        RedeemError.Pairing(PairingError.Expired) => true,
+        _ => false,
+    }
+    assert expired
+    assert !registry2.contains("late")
+}
+
+test "fifth wrong pairing guess invalidates the code and drops the pairing" {
+    let registry: DeviceRegistry = DeviceRegistry.new()
+    let pairing: DevicePairing = must_registry_pairing(mut registry, .Viewer, 0, 60_000, 3)
+    let _ = pairing
+    for i in 0..4 {
+        let outcome: bool = try {
+            let _ = registry.redeem(must_code("999999"), "Phone", 10 + i, "phone", "tok")?
+            false
+        } catch {
+            RedeemError.Pairing(PairingError.Invalid) => true,
+            _ => false
+        }
+        assert outcome
+    }
+    let fourth: DevicePairing = registry.pairing(20) ?? fail NotFound {}
+    assert fourth.failed_attempts == 4
+    let final: bool = try {
+        let _ = registry.redeem(must_code("999999"), "Phone", 20, "phone", "tok")?
+        false
+    } catch {
+        RedeemError.Pairing(PairingError.AttemptsExhausted) => true,
+        _ => false
+    }
+    assert final
+    assert registry.pairing(20) is .None
+    let after: bool = try {
+        let _ = registry.redeem(must_code(fourth.short_code()), "Phone", 21, "phone", "tok")?
+        false
+    } catch {
+        RedeemError.Pairing(PairingError.Expired) => true,
+        _ => false
+    }
+    assert after
+    assert !registry.contains("phone")
+}
+
+test "device registry capacity, rename, disable, enable, revoke, and purge" {
+    let registry: DeviceRegistry = DeviceRegistry.new()
+    // Fill all 32 slots deterministically.
+    for i in 0..MAX_PAIRED_DEVICES {
+        let pairing: DevicePairing = must_registry_pairing(mut registry, .Viewer, 0, 60_000, i + 1)
+        let id: str = "phone-${i}"
+        let issued: IssuedDevice = must_issued(mut registry, must_code(pairing.short_code()), "Phone ${i}", 100 + i, id, i + 100)
+        assert issued.device.id == id
+    }
+    assert registry.active_count() == MAX_PAIRED_DEVICES
+    assert registry.len() == MAX_PAIRED_DEVICES
+    assert (try registry.start_pairing(must_code("111111"), must_code("222222"), .Viewer, 0, 100)) is .Err(.TooManyDevices)
+
+    // Disable/enable/rename one device.
+    let renamed: PairedDevice = registry.rename("phone-0", "Front Phone")?
+    assert renamed.name == "Front Phone"
+    assert (try registry.rename("phone-0", " Front")) is .Err(.InvalidName)
+    assert (try registry.rename("missing", "X")) is .Err(.UnknownDevice)
+    let disabled: PairedDevice = registry.disable("phone-0")?
+    assert disabled.state is .Disabled
+    let dev: PairedDevice = registry.device("phone-0") ?? fail NotFound {}
+    let token0: str = issue_device_token(100)
+    assert registry.authenticate_token(token0, 500) is .None
+    assert registry.find_by_digest(TokenDigest.sim_from_token(token0)) is .Some(_)
+    let enabled: PairedDevice = registry.enable("phone-0")?
+    assert enabled.state is .Active
+    assert registry.authenticate_token(token0, 501) is .Some(_)
+
+    // Revoke invalidates immediately, frees a capacity slot, but keeps audit record.
+    let revoked: PairedDevice = registry.revoke("phone-0")?
+    assert revoked.state is .Revoked
+    assert !registry.contains("phone-0")
+    assert registry.active_count() == MAX_PAIRED_DEVICES - 1
+    assert registry.revoked_count() == 1
+    assert registry.authenticate_token(token0, 600) is .None
+    assert (try registry.enable("phone-0")) is .Err(.DeviceRevoked)
+    assert (try registry.disable("phone-0")) is .Err(.DeviceRevoked)
+    assert (try registry.revoke("phone-0")) is .Err(.UnknownDevice)
+    assert registry.purge_revoked() == 1
+    assert registry.revoked_count() == 0
+    assert registry.active_count() == MAX_PAIRED_DEVICES - 1
+    let new_pairing: DevicePairing = must_registry_pairing(mut registry, .Audio, 700, 60_000, 55)
+    let issued_new: IssuedDevice = must_issued(mut registry, must_code(new_pairing.short_code()), "New Phone", 701, "phone-0", 56)
+    assert issued_new.device.role is .Audio
+    assert registry.active_count() == MAX_PAIRED_DEVICES
+    assert registry.find_by_digest(TokenDigest.sim_from_token(issued_new.token)) is .Some(_)
+}
+
+test "device registry lists records and rebuilds from stored devices" {
+    let registry: DeviceRegistry = DeviceRegistry.new()
+    let p1: DevicePairing = must_registry_pairing(mut registry, .Graphics, 0, 60_000, 41)
+    let issued: IssuedDevice = must_issued(mut registry, must_code(p1.short_code()), "Titles", 50, "titles", 42)
+    let listed: Vec<PairedDevice> = registry.list()
+    assert listed.len() == 1
+    assert listed[0].id == issued.device.id
+    assert listed[0].label() == "Titles"
+    assert listed[0].created_at_ms() == 50
+    assert listed[0].public_fingerprint() == issued.device.digest.as_bytes()
+    let rebuilt: DeviceRegistry = DeviceRegistry.with_devices(listed)?
+    assert rebuilt.len() == 1
+    assert rebuilt.contains("titles")
+    assert rebuilt.active_count() == 1
+    // Validation on stored records catches malformed ids/names.
+    let invalid: DeviceRegistry = DeviceRegistry.new()
+    let bad: PairedDevice = PairedDevice {
+        id: "Bad Id",
+        name: "Phone",
+        role: .Viewer,
+        paired_at_ms: 0,
+        last_seen_ms: .None,
+        digest: TokenDigest.sim_from_token("tok"),
+        state: .Active,
+    }
+    let stored: Vec<PairedDevice> = []
+    stored.push(bad)
+    let refused: bool = try {
+        let _ = DeviceRegistry.with_devices(stored)?
+        false
+    } catch {
+        DeviceError.InvalidId => true,
+        _ => false,
+    }
+    assert refused
+    assert invalid.len() == 0
+}
+
+test "duplicate device id and invalid name consume pairing like source" {
+    let registry: DeviceRegistry = DeviceRegistry.new()
+    let p1: DevicePairing = must_registry_pairing(mut registry, .Viewer, 0, 60_000, 1)
+    let _ = must_issued(mut registry, must_code(p1.short_code()), "Phone", 1, "phone", 2)
+    let p2: DevicePairing = must_registry_pairing(mut registry, .Viewer, 2, 60_000, 3)
+    let dup: bool = try {
+        let _ = registry.redeem(must_code(p2.short_code()), "Phone Two", 3, "phone", "tok")?
+        false
+    } catch {
+        RedeemError.Device(DeviceError.DuplicateId) => true,
+        _ => false
+    }
+    assert dup
+    assert registry.pairing(3) is .None
+    let p3: DevicePairing = must_registry_pairing(mut registry, .Viewer, 4, 60_000, 5)
+    let bad_name: bool = try {
+        let _ = registry.redeem(must_code(p3.short_code()), "", 5, "phone-2", "tok")?
+        false
+    } catch {
+        RedeemError.Device(DeviceError.InvalidName) => true,
+        _ => false
+    }
+    assert bad_name
+    assert registry.pairing(5) is .None
+    assert !registry.contains("phone-2")
+}
+
+test "production role matrix and command classes match policy.rs" {
+    let policy: Policy = Policy.production()
+    let viewer: PermissionSet = policy.permissions_for(.Viewer)
+    let graphics: PermissionSet = policy.permissions_for(.Graphics)
+    let audio: PermissionSet = policy.permissions_for(.Audio)
+    let operator: PermissionSet = policy.permissions_for(.Operator)
+    let admin: PermissionSet = policy.permissions_for(.Admin)
+    assert viewer.count() == 1 && viewer.contains(.ViewStatus)
+    assert graphics.count() == 2 && graphics.contains(.ViewStatus) && graphics.contains(.EditProject)
+    assert audio.count() == 2 && audio.contains(.ViewStatus) && audio.contains(.ControlAudio)
+    assert operator.count() == 4
+    assert operator.contains(.ViewStatus) && operator.contains(.SelectPreview)
+    assert operator.contains(.Transition) && operator.contains(.ControlAudio)
+    assert !operator.contains(.EditProject) && !operator.contains(.ManageUsers)
+    assert admin == PermissionSet.all()
+    assert !policy.allow_development()
+    assert Policy.development().allow_development()
+
+    let user: UserId = UserId.new("alice")?
+    let session: SessionId = SessionId.new("session")?
+    let p_viewer: Principal = Principal.for_role(user, session, .Viewer)
+    let p_graphics: Principal = Principal.for_role(user, session, .Graphics)
+    let p_audio: Principal = Principal.for_role(user, session, .Audio)
+    let p_operator: Principal = Principal.for_role(user, session, .Operator)
+    let p_admin: Principal = Principal.for_role(user, session, .Admin)
+
+    assert policy.can_command(p_viewer, .ViewStatus)
+    for command in [
+        CommandClass.SelectPreview,
+        CommandClass.Transition,
+        CommandClass.ControlAudio,
+        CommandClass.EditProject,
+        CommandClass.ManageUsers,
+    ] {
+        assert !policy.can_command(p_viewer, command)
+        assert !policy.can_command(p_audio, .ManageUsers)
+    }
+    assert policy.can_command(p_graphics, .EditProject)
+    assert !policy.can_command(p_graphics, .Transition)
+    assert policy.can_command(p_audio, .ControlAudio)
+    assert !policy.can_command(p_audio, .SelectPreview)
+    assert !policy.can_command(p_audio, .Transition)
+    assert policy.can_command(p_operator, .SelectPreview)
+    assert policy.can_command(p_operator, .Transition)
+    assert policy.can_command(p_operator, .ControlAudio)
+    assert !policy.can_command(p_operator, .EditProject)
+    assert !policy.can_command(p_operator, .ManageUsers)
+    for command in [
+        CommandClass.ViewStatus,
+        CommandClass.SelectPreview,
+        CommandClass.Transition,
+        CommandClass.ControlAudio,
+        CommandClass.EditProject,
+        CommandClass.ManageUsers,
+    ] {
+        assert policy.can_command(p_admin, command)
+    }
+    // Undo/redo and padlock follow the EditProject authorization matrix.
+    for role_principal in [p_viewer, p_graphics, p_audio, p_operator, p_admin] {
+        let expected: bool = role_principal.has_role(.Graphics) || role_principal.has_role(.Admin)
+        assert policy.can(role_principal, .Undo, AccessContext.local()) == expected
+        assert policy.can(role_principal, .Redo, AccessContext.local()) == expected
+        assert policy.can(role_principal, .SetEditLock, AccessContext.local()) == expected
+    }
+}
+
+test "fine-grained actions enforce seperation of duties and guest/script restrictions" {
+    let policy: Policy = Policy.production()
+    let user: UserId = UserId.new("alice")?
+    let session: SessionId = SessionId.new("session")?
+    let viewer: Principal = Principal.for_role(user, session, .Viewer)
+    let graphics: Principal = Principal.for_role(user, session, .Graphics)
+    let audio: Principal = Principal.for_role(user, session, .Audio)
+    let operator: Principal = Principal.for_role(user, session, .Operator)
+    let admin: Principal = Principal.for_role(user, session, .Admin)
+    let local: AccessContext = AccessContext.local()
+
+    // Title editing vs taking graphics live.
+    assert policy.can(graphics, .SetTitleFields, local)
+    assert policy.can(graphics, .SetTitleAnimation, local)
+    assert policy.can(graphics, .ProjectSave, local)
+    assert !policy.can(graphics, .TakeTitle, local)
+    assert !policy.can(graphics, .TakeTitleWithFields, local)
+    assert !policy.can(graphics, .TitleOffAir, local)
+    assert policy.can(operator, .TakeTitle, local)
+    assert policy.can(operator, .TitleOffAir, local)
+    assert !policy.can(operator, .SetTitleFields, local)
+    assert policy.can(admin, .TakeTitleWithFields, local)
+    assert !policy.can(operator, .TakeTitleWithFields, local)
+
+    // Switcher vs audio-only vs replay vs project vs device management.
+    assert policy.can(operator, .Cut, local)
+    assert policy.can(operator, .FadeToBlack, local)
+    assert policy.can(operator, .ReplayLive, local)
+    assert !policy.can(operator, .ReplayConfigure, local)
+    assert policy.can(audio, .AudioGain, local)
+    assert policy.can(audio, .AudioMute, local)
+    assert !policy.can(audio, .Cut, local)
+    assert !policy.can(graphics, .AudioGain, local)
+    assert policy.can(admin, .ReplayConfigure, local)
+    assert policy.can(admin, .ProjectSave, local)
+    assert policy.can(admin, .ProjectNew, local)
+    assert policy.can(admin, .ProjectOpen, local)
+    assert policy.can(admin, .ProjectClose, local)
+    assert !policy.can(graphics, .ProjectNew, local)
+    assert !policy.can(operator, .ProjectNew, local)
+    assert !policy.can(graphics, .DevicePairStart, local)
+    assert !policy.can(operator, .DeviceRevoke, local)
+    assert policy.can(admin, .DevicePairStart, local)
+    assert policy.can(admin, .DevicePairCancel, local)
+    assert policy.can(admin, .DeviceRevoke, local)
+    assert policy.can(admin, .RoleAssign, local)
+
+    // Automation: own transition class plus every action the script can run.
+    let empty: PermissionSet = PermissionSet.empty()
+    let operator_script: PermissionSet = PermissionSet
+        .single(.SelectPreview)
+        .with(.ControlAudio)
+    assert policy.can_run_automation(operator, operator_script, local)
+    assert !policy.can_run_automation(graphics, empty, local)
+    assert policy.can_run_automation(admin, PermissionSet.all(), local)
+    assert !policy.can_run_automation(operator, PermissionSet.single(.EditProject), local)
+    let script_denied: bool = try {
+        policy.authorize_automation(operator, PermissionSet.single(.EditProject), local)?
+        false
+    } catch {
+        ActionDenial { action, reason, .. } => action is .RunScript && reason is .MissingPermission,
+    }
+    assert script_denied
+
+    // Development identities are rejected by production policy.
+    let dev_admin: Principal = Principal.dev_for_role(user, session, .Admin)
+    assert !policy.can(dev_admin, .ViewStatus, local)
+    assert policy.check_action(dev_admin, .Cut, local) is .Some(.DevelopmentPrincipalDisabled)
+    let dev_denied: bool = try {
+        policy.authorize(dev_admin, .ViewStatus)?
+        false
+    } catch {
+        AuthorizationDenial { reason, .. } => reason is .DevelopmentPrincipalDisabled,
+    }
+    assert dev_denied
+    assert policy.can(dev_admin, .Cut, local) == false
+    let dev_policy: Policy = Policy.development()
+    assert dev_policy.can(dev_admin, .Cut, local)
+
+    // Remote guest context: only whitelisted guest actions pass, even for an Admin.
+    let guest: AccessContext = AccessContext.guest()
+    assert policy.can(admin, .ViewStatus, guest)
+    assert policy.can(admin, .GuestViewTally, guest)
+    assert policy.can(admin, .GuestViewProgram, guest)
+    assert policy.can(admin, .GuestRequestTalk, guest)
+    assert !policy.can(admin, .Cut, guest)
+    assert !policy.can(admin, .SelectPreview, guest)
+    assert !policy.can(admin, .ManageUsers, guest)
+    assert !policy.can(admin, .RunScript, guest)
+    assert policy.can(admin, .GuestRequestTalk, AccessContext.local())
+    assert policy.check_action(admin, .Cut, guest) is .Some(.GuestActionDenied)
+    assert !policy.can_role(.Admin, .Cut, guest)
+    assert policy.can_role(.Viewer, .GuestViewTally, guest)
+    assert !policy.can_run_automation(admin, empty, guest)
+
+    // Denial structure carries action and required set.
+    let denied: bool = try {
+        policy.authorize_action(viewer, .ManageUsers, local)?
+        false
+    } catch {
+        ActionDenial { action, required, reason } => {
+            action is .ManageUsers
+                && required == PermissionSet.single(.ManageUsers)
+                && reason is .MissingPermission
+        }
+    }
+    assert denied
+}
+
+test "role lattice monotonicity property: only assert orders the matrix guarantees" {
+    let policy: Policy = Policy.production()
+    let roles: [Role; 5] = [.Viewer, .Graphics, .Audio, .Operator, .Admin]
+    // Reflexive and transitive partial order from actual permission subsets.
+    for a in roles {
+        assert policy.role_dominates(a, a)
+        for b in roles {
+            for c in roles {
+                if policy.role_dominates(a, b) && policy.role_dominates(b, c) {
+                    assert policy.role_dominates(a, c)
+                }
+            }
+        }
+    }
+    // Viewer is a subset of every role; Admin is a superset of every role.
+    for role in roles {
+        assert policy.role_dominates(role, .Viewer)
+        assert policy.role_dominates(.Admin, role)
+        assert PermissionSet.is_subset_of(policy.permissions_for(.Viewer), policy.permissions_for(role))
+        assert PermissionSet.is_subset_of(policy.permissions_for(role), policy.permissions_for(.Admin))
+    }
+    // Strict guaranteed chains from policy.rs: Audio < Operator < Admin.
+    assert policy.role_dominates(.Operator, .Audio)
+    assert policy.role_dominates(.Admin, .Operator)
+    assert !policy.role_dominates(.Audio, .Operator)
+    // Incomparables: Graphics has EditProject, Operator has Transition/SelectPreview;
+    // neither dominates the other.
+    assert policy.role_dominates(.Admin, .Graphics)
+    assert !policy.role_dominates(.Graphics, .Audio)
+    assert !policy.role_dominates(.Audio, .Graphics)
+    assert !policy.role_dominates(.Graphics, .Operator)
+    assert !policy.role_dominates(.Operator, .Graphics)
+    assert !policy.role_dominates(.Viewer, .Graphics)
+    assert policy.role_dominates(.Audio, .Viewer)
+    assert policy.role_dominates(.Operator, .Viewer)
+    assert policy.role_dominates(.Admin, .Viewer)
+    assert !policy.role_dominates(.Viewer, .Audio)
+    assert !policy.role_dominates(.Viewer, .Operator)
+    assert !policy.role_dominates(.Viewer, .Admin)
+    // Property sweep over all role pairs: dominance agrees with subset relation.
+    verify.property(.{ seed: 712, trials: 100 }) { mut t =>
+        let a: Role = pick_role(t.pick(5))
+        let b: Role = pick_role(t.pick(5))
+        policy.role_dominates(a, b) == PermissionSet.is_subset_of(
+            policy.permissions_for(b),
+            policy.permissions_for(a),
+        )
+    }
+}
+
+priv fn pick_role(index: u64) -> Role {
+    match index {
+        0 => .Viewer,
+        1 => .Graphics,
+        2 => .Audio,
+        3 => .Operator,
+        _ => .Admin,
+    }
+}
+
+test "AuthGate.MemoryWith authenticates role tokens and enforces policy inside the authority" {
+    let seed: AuthSeed = AuthSeed.new()
+    let seed_v: AuthSeed = seeded_viewer_token(move seed, "viewer-token")?
+    let seed_o: AuthSeed = seeded_operator_token(move seed_v, "operator-token")?
+    let seed_a: AuthSeed = seeded_admin_token(move seed_o, "admin-token")?
+    assert seed_a.session_count() == 3
+
+    provide { AuthGate.MemoryWith(seed_a) } {
+        let viewer: Principal = AuthGate.authenticate("viewer-token")?
+        assert viewer.has_role(.Viewer) && viewer.kind() is .Authenticated
+        AuthGate.authorize(viewer, .ViewStatus)?
+        assert private_fails_denied("viewer-token", .Cut)
+        assert private_fails_denied("viewer-token", .ManageUsers)
+        assert guarded_action("operator-token", .Cut)? == "allowed"
+        assert guarded_action("admin-token", .ManageUsers)? == "allowed"
+        assert guarded_action("admin-token", .ProjectNew)? == "allowed"
+        assert private_fails_denied("operator-token", .ManageUsers)
+        assert private_fails_denied("operator-token", .SetTitleFields)
+        // Unknown token and empty table fail cleanly.
+        let bad: bool = try {
+            let _ = AuthGate.authenticate("nope")?
+            false
+        } catch {
+            AuthError.InvalidToken => true,
+            _ => false,
+        }
+        assert bad
+        // authorize only inspects the supplied principal through the authority.
+        let admin_principal: Principal = authorize_token("admin-token", .DevicePairStart)?
+        assert admin_principal.has_role(.Admin)
+        require_action(viewer, .ViewStatus)?
+        let denied: bool = try {
+            require_action(viewer, .Transition)?
+            false
+        } catch {
+            AuthError.Unauthorized { action, reason, .. } => {
+                action is .Transition && reason is .MissingPermission
+            },
+            _ => false,
+        }
+        assert denied
+    }
+
+    // Wrapping middleware cannot weaken the inner authority.
+    provide { AuthGate.MemoryWith(seed_a.clone()) } {
+        provide { AuthGate.Enforced } {
+            assert private_fails_denied("viewer-token", .ManageUsers)
+            assert guarded_action("admin-token", .ManageUsers)? == "allowed"
+        }
+    }
+
+    // Empty default layer: no tokens authenticate, so no handler can slip through.
+    provide { AuthDefault } {
+        let none: bool = try {
+            let _ = AuthGate.authenticate("viewer-token")?
+            false
+        } catch {
+            AuthError.InvalidToken => true,
+            _ => false,
+        }
+        assert none
+    }
+}
+
+test "AuthGate rejects revoked and disabled devices immediately and accepts active device tokens" {
+    let registry: DeviceRegistry = DeviceRegistry.new()
+    let active_pairing: DevicePairing = must_registry_pairing(mut registry, .Operator, 0, 60_000, 101)
+    let active: IssuedDevice = must_issued(mut registry, must_code(active_pairing.short_code()), "Active", 100, "active", 201)
+    let disabled_pairing: DevicePairing = must_registry_pairing(mut registry, .Audio, 0, 60_000, 102)
+    let disabled: IssuedDevice = must_issued(mut registry, must_code(disabled_pairing.short_code()), "Disabled", 100, "disabled", 202)
+    let revoked_pairing: DevicePairing = must_registry_pairing(mut registry, .Viewer, 0, 60_000, 103)
+    let revoked: IssuedDevice = must_issued(mut registry, must_code(revoked_pairing.short_code()), "Revoked", 100, "revoked", 203)
+    let _ = registry.disable("disabled")?
+    let _ = registry.revoke("revoked")?
+
+    let seed: AuthSeed = AuthSeed.new()
+    seed.set_registry(registry)
+    let seed = seeded_viewer_token(move seed, "session-token")?
+    provide { AuthGate.MemoryWith(seed) } {
+        let active_principal: Principal = AuthGate.authenticate(active.token)?
+        assert active_principal.has_role(.Operator)
+        assert active_principal.has_role(.Audio)
+        assert active_principal.has_role(.Viewer)
+        AuthGate.authorize(active_principal, .Cut)?
+        assert private_fails_denied(active.token, .ManageUsers)
+
+        let disabled_err: bool = try {
+            let _ = AuthGate.authenticate(disabled.token)?
+            false
+        } catch {
+            AuthError.DisabledDevice { device_id } => device_id == "disabled",
+            _ => false,
+        }
+        assert disabled_err
+        let revoked_err: bool = try {
+            let _ = AuthGate.authenticate(revoked.token)?
+            false
+        } catch {
+            AuthError.RevokedDevice { device_id } => device_id == "revoked",
+            _ => false,
+        }
+        assert revoked_err
+        let session_principal: Principal = AuthGate.authenticate("session-token")?
+        assert session_principal.has_role(.Viewer)
+    }
+}
+
+test "development policy gating through AuthGate memory and Development layer" {
+    let user: UserId = UserId.new("dev")?
+    let session: SessionId = SessionId.new("dev-session")?
+    let dev_principal: Principal = Principal.dev_for_role(user, session, .Admin)
+    let seed: AuthSeed = AuthSeed.new()
+    seed.add_session_token("dev-token", dev_principal)
+    provide { AuthGate.MemoryWith(seed.clone()) } {
+        let principal: Principal = AuthGate.authenticate("dev-token")?
+        assert principal.kind() is .DevelopmentOnly
+        let denied: bool = try {
+            AuthGate.authorize(principal, .ViewStatus)?
+            false
+        } catch {
+            AuthError.Unauthorized { reason, .. } => reason is .DevelopmentPrincipalDisabled,
+            _ => false,
+        }
+        assert denied
+    }
+    let dev_seed: AuthSeed = AuthSeed.development()
+    dev_seed.add_session_token("dev-token", dev_principal)
+    provide { AuthGate.MemoryWith(dev_seed) } {
+        let principal: Principal = AuthGate.authenticate("dev-token")?
+        assert principal.kind() is .DevelopmentOnly
+        AuthGate.authorize(principal, .ManageUsers)?
+        assert guarded_action("dev-token", .ViewStatus)? == "allowed"
+    }
+    provide { AuthGate.Development } {
+        let none: bool = try {
+            let _ = AuthGate.authenticate("dev-token")?
+            false
+        } catch {
+            AuthError.InvalidToken => true,
+            _ => false,
+        }
+        assert none
+    }
+}
+
+test "legacy authorize_command maps command classes through AuthGate" {
+    let seed: AuthSeed = AuthSeed.new()
+    let seed = seeded_operator_token(move seed, "op")?
+    provide { AuthGate.MemoryWith(seed) } {
+        let principal: Principal = AuthGate.authenticate("op")?
+        authorize_command(principal, .Transition)?
+        authorize_command(principal, .ControlAudio)?
+        let denied: bool = try {
+            authorize_command(principal, .EditProject)?
+            false
+        } catch {
+            AuthError.Unauthorized { action, required, .. } => {
+                action is .EditProject && required == PermissionSet.single(.EditProject)
+            },
+            _ => false,
+        }
+        assert denied
+    }
+}

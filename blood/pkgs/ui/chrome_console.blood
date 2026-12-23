@@ -1,0 +1,1410 @@
+/// Console chrome slice: dock layout and tab validation, multi-selection
+/// with anchor, bounded toast queue, shortcut chord map, appearance/theme
+/// tokens and cue list GO rules.
+namespace freemix.ui
+
+// ---------------------------------------------------------------------------
+// Dock layout
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum DockPanelId {
+    Preview,
+    Transitions,
+    Program,
+    InputBank,
+    Mixer,
+    Outputs,
+    Overlays,
+    Stingers,
+    Titles,
+    Playlist,
+    Media,
+    Cues,
+    Replay,
+}
+
+pub const DOCK_PANEL_COUNT: u64 = 13
+
+pub fn DockPanelId.key(panel: DockPanelId) -> str {
+    match panel {
+        .Preview => "preview",
+        .Transitions => "transitions",
+        .Program => "program",
+        .InputBank => "inputs",
+        .Mixer => "mixer",
+        .Outputs => "outputs",
+        .Overlays => "overlays",
+        .Stingers => "stingers",
+        .Titles => "titles",
+        .Playlist => "playlist",
+        .Media => "media",
+        .Cues => "cues",
+        .Replay => "replay",
+    }
+}
+
+pub fn dock_panel_from_key(key: str) -> Option<DockPanelId> {
+    match key {
+        "preview" => .Some(.Preview),
+        "transitions" => .Some(.Transitions),
+        "program" => .Some(.Program),
+        "inputs" => .Some(.InputBank),
+        "mixer" => .Some(.Mixer),
+        "outputs" => .Some(.Outputs),
+        "overlays" => .Some(.Overlays),
+        "stingers" => .Some(.Stingers),
+        "titles" => .Some(.Titles),
+        "playlist" => .Some(.Playlist),
+        "media" => .Some(.Media),
+        "cues" => .Some(.Cues),
+        "replay" => .Some(.Replay),
+        _ => .None,
+    }
+}
+
+pub fn DockPanelId.title(panel: DockPanelId) -> str {
+    match panel {
+        .Preview => "Preview",
+        .Transitions => "Transitions",
+        .Program => "Program",
+        .InputBank => "Inputs",
+        .Mixer => "Mixer",
+        .Outputs => "Outputs",
+        .Overlays => "Overlays",
+        .Stingers => "Stingers",
+        .Titles => "Titles",
+        .Playlist => "Playlist",
+        .Media => "Media",
+        .Cues => "Cues",
+        .Replay => "Replay",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum DockSide {
+    Left,
+    Right,
+    Bottom,
+    Center,
+}
+
+pub fn dock_home_side(panel: DockPanelId) -> DockSide {
+    match panel {
+        .Preview | .Transitions | .Program => .Center,
+        .InputBank | .Mixer => .Bottom,
+        .Outputs | .Overlays | .Stingers | .Titles | .Playlist | .Media | .Cues | .Replay => .Right,
+    }
+}
+
+/// One tab group on one dock side. `active` always indexes a panel of the
+/// group when valid.
+@derive(Eq, Show)
+pub struct DockTabGroup {
+    pub id: u64,
+    pub side: DockSide,
+    pub panels: Vec<DockPanelId>,
+    pub active: u64,
+}
+
+pub fn DockTabGroup.active_panel(group: DockTabGroup) -> Option<DockPanelId> {
+    if group.active >= group.panels.len() {
+        return .None
+    }
+    .Some(group.panels[group.active])
+}
+
+@derive(Copy, Eq, Show)
+pub enum DockError {
+    NotVisible
+    UnknownGroup
+    InvalidActiveTab
+    DuplicatePanel
+    EmptyGroup
+}
+
+@derive(Eq, Show)
+pub struct DockWorkspace {
+    pub groups: Vec<DockTabGroup>,
+    pub hidden: Vec<DockPanelId>,
+    pub next_group_id: u64,
+}
+
+pub fn DockWorkspace.new_default() -> DockWorkspace {
+    let center_panels: Vec<DockPanelId> = [.Preview, .Transitions, .Program]
+    let bottom_panels: Vec<DockPanelId> = [.InputBank, .Mixer]
+    let right_panels: Vec<DockPanelId> = [
+        .Outputs, .Replay, .Overlays, .Stingers, .Titles, .Playlist, .Media, .Cues,
+    ]
+    let groups: Vec<DockTabGroup> = [
+        DockTabGroup { id: 1, side: .Center, panels: center_panels, active: 0 },
+        DockTabGroup { id: 2, side: .Bottom, panels: bottom_panels, active: 0 },
+        DockTabGroup { id: 3, side: .Right, panels: right_panels, active: 0 },
+    ]
+    DockWorkspace { groups, hidden: [], next_group_id: 4 }
+}
+
+pub fn dock_find_group(ws: DockWorkspace, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < ws.groups.len() {
+        if ws.groups[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn dock_find_panel(ws: DockWorkspace, panel: DockPanelId) -> Option<(u64, u64)> {
+    let gi: u64 = 0
+    while gi < ws.groups.len() {
+        let pi: u64 = 0
+        while pi < ws.groups[gi].panels.len() {
+            if ws.groups[gi].panels[pi] == panel {
+                return .Some((gi, pi))
+            }
+            pi += 1
+        }
+        gi += 1
+    }
+    .None
+}
+
+pub fn dock_is_visible(ws: DockWorkspace, panel: DockPanelId) -> bool {
+    dock_find_panel(ws.clone(), panel) is .Some(_)
+}
+
+pub fn dock_is_hidden(ws: DockWorkspace, panel: DockPanelId) -> bool {
+    for candidate in ws.hidden {
+        if candidate == panel { return true }
+    }
+    false
+}
+
+pub fn dock_validate(ws: DockWorkspace) -> bool {
+    let seen: Vec<DockPanelId> = []
+    for group in ws.groups {
+        if group.panels.len() == 0 {
+            return false
+        }
+        if group.active >= group.panels.len() {
+            return false
+        }
+        for panel in group.panels {
+            for existing in seen {
+                if existing == panel { return false }
+            }
+            seen.push(panel)
+        }
+    }
+    for panel in ws.hidden {
+        for existing in ws.groups {
+            for candidate in existing.panels {
+                if candidate == panel { return false }
+            }
+        }
+        for existing in seen.clone() {
+            if existing == panel { return false }
+        }
+        seen.push(panel)
+    }
+    seen.len() == DOCK_PANEL_COUNT
+}
+
+/// Fixes an out-of-range active index to tab 0 and drops empty groups.
+pub fn dock_normalize(ws: DockWorkspace) -> DockWorkspace {
+    let groups: Vec<DockTabGroup> = Vec.with_capacity(ws.groups.len())
+    let base = ws.clone()
+    for raw in ws.groups.clone() {
+        let group = raw.clone();
+        if group.panels.len() > 0 {
+            let active = if group.active >= group.panels.len() { 0 } else { group.active }
+            groups.push(DockTabGroup { active, ..group })
+        }
+    }
+    DockWorkspace { groups, ..base }
+}
+
+/// Activates a visible panel's tab. Fails when the panel is hidden/closed.
+pub fn dock_activate_tab(ws: DockWorkspace, panel: DockPanelId) -> Result<DockWorkspace, DockError> {
+    let (gi, pi) = match dock_find_panel(ws.clone(), panel) {
+        .Some(found) => found,
+        .None => return Result.Err(DockError.NotVisible),
+    }
+    let groups: Vec<DockTabGroup> = Vec.with_capacity(ws.groups.len())
+    let i: u64 = 0
+    while i < ws.groups.len() {
+        let current = ws.groups[i].clone()
+        if i == gi {
+            groups.push(DockTabGroup { active: pi, ..current })
+        } else {
+            groups.push(current)
+        }
+        i += 1
+    }
+    let base = ws.clone()
+    Result.Ok(DockWorkspace { groups, ..base })
+}
+
+fn dock_remove_panel(ws: DockWorkspace, panel: DockPanelId) -> DockWorkspace {
+    let groups: Vec<DockTabGroup> = Vec.with_capacity(ws.groups.len())
+    for group in ws.groups.clone() {
+        let panels: Vec<DockPanelId> = Vec.with_capacity(group.panels.len())
+        let removed_before_active = false
+        let kept_index: u64 = 0
+        let active_panel_removed = false
+        let i: u64 = 0
+        while i < group.panels.len() {
+            let candidate = group.panels[i]
+            if candidate == panel {
+                if i == group.active { active_panel_removed = true }
+                if i < group.active { removed_before_active = true }
+            } else {
+                panels.push(candidate)
+                kept_index += 1
+            }
+            i += 1
+        }
+        if panels.len() == group.panels.len() {
+            groups.push(group.clone())
+        } else if panels.len() > 0 {
+            let active = group.active
+            if active_panel_removed {
+                active = if active > 0 { active - 1 } else { 0 }
+            } else if removed_before_active {
+                active = active - 1
+            }
+            if active >= panels.len() { active = panels.len() - 1 }
+            groups.push(DockTabGroup {
+                id: group.id,
+                side: group.side,
+                panels,
+                active,
+            })
+        }
+    }
+    let base = ws.clone()
+    DockWorkspace { groups, ..base }
+}
+
+fn dock_insert_panel(ws: DockWorkspace, panel: DockPanelId, side: DockSide) -> DockWorkspace {
+    let target_index: Option<u64> = .None
+    let gi: u64 = 0
+    while gi < ws.groups.len() {
+        if !(target_index is .Some(_)) && ws.groups[gi].side == side {
+            target_index = .Some(gi)
+        }
+        gi += 1
+    }
+    match target_index {
+        .Some(index) => {
+            let groups: Vec<DockTabGroup> = Vec.with_capacity(ws.groups.len())
+            let i: u64 = 0
+            while i < ws.groups.len() {
+                let current = ws.groups[i].clone()
+                if i == index {
+                    let panels = current.panels.clone()
+                    let at = panels.len()
+                    panels.push(panel)
+                    groups.push(DockTabGroup { panels, active: at, ..current })
+                } else {
+                    groups.push(current)
+                }
+                i += 1
+            }
+            let base = ws.clone()
+            DockWorkspace { groups, ..base }
+        }
+        .None => {
+            let id = ws.next_group_id
+            let panels: Vec<DockPanelId> = [panel]
+            let groups: Vec<DockTabGroup> = Vec.with_capacity(ws.groups.len() + 1)
+            let base = ws.clone()
+            for group in ws.groups.clone() {
+                groups.push(group.clone())
+            }
+            groups.push(DockTabGroup { id, side, panels, active: 0 })
+            DockWorkspace { groups, next_group_id: id + 1, ..base }
+        }
+    }
+}
+
+/// Toggles a panel's visibility, reopening hidden panels on their home side.
+pub fn dock_toggle_panel(ws: DockWorkspace, panel: DockPanelId) -> DockWorkspace {
+    if dock_is_visible(ws.clone(), panel) {
+        let removed = dock_remove_panel(ws.clone(), panel)
+        let hidden = removed.hidden.clone()
+        if !dock_is_hidden(removed.clone(), panel) {
+            hidden.push(panel)
+        }
+        let base = removed.clone()
+        return DockWorkspace { hidden, ..base }
+    }
+    let hidden: Vec<DockPanelId> = Vec.with_capacity(ws.hidden.len())
+    for candidate in ws.hidden.clone() {
+        if candidate != panel {
+            hidden.push(candidate)
+        }
+    }
+    let base = ws.clone()
+    let unhidden = DockWorkspace { hidden, ..base }
+    dock_insert_panel(unhidden, panel, dock_home_side(panel))
+}
+
+/// Moves a panel to a dock side, creating a group when needed.
+pub fn dock_move_panel(
+    ws: DockWorkspace,
+    panel: DockPanelId,
+    side: DockSide,
+) -> Result<DockWorkspace, DockError> {
+    if !dock_validate(ws.clone()) {
+        return Result.Err(DockError.DuplicatePanel)
+    }
+    let removed = dock_remove_panel(ws.clone(), panel)
+    let hidden: Vec<DockPanelId> = Vec.with_capacity(removed.hidden.len())
+    for candidate in removed.hidden.clone() {
+        if candidate != panel {
+            hidden.push(candidate)
+        }
+    }
+    let base = removed.clone()
+    let clean = DockWorkspace { hidden, ..base }
+    let moved = dock_insert_panel(clean, panel, side)
+    Result.Ok(moved)
+}
+
+// ---------------------------------------------------------------------------
+// Selection set with anchor and range selection
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct SelectionModifiers {
+    pub shift: bool,
+    pub toggle: bool,
+}
+
+pub fn SelectionModifiers.none() -> SelectionModifiers {
+    SelectionModifiers { shift: false, toggle: false }
+}
+
+@derive(Eq, Show)
+pub struct SelectionSet {
+    pub ids: Vec<freemix.types.InputId>,
+    pub anchor: Option<freemix.types.InputId>,
+}
+
+pub fn SelectionSet.empty() -> SelectionSet {
+    SelectionSet { ids: [], anchor: .None }
+}
+
+pub fn selection_contains(sel: SelectionSet, id: freemix.types.InputId) -> bool {
+    for candidate in sel.ids {
+        if candidate == id { return true }
+    }
+    false
+}
+
+fn selection_sort_unique(ids: Vec<freemix.types.InputId>) -> Vec<freemix.types.InputId> {
+    let sorted: Vec<freemix.types.InputId> = Vec.with_capacity(ids.len())
+    for id in ids {
+        let inserted = false
+        let out: Vec<freemix.types.InputId> = Vec.with_capacity(sorted.len() + 1)
+        for existing in sorted.clone() {
+            if existing == id {
+                inserted = true
+                out.push(existing)
+            } else if !inserted && id.value < existing.value {
+                out.push(id)
+                out.push(existing)
+                inserted = true
+            } else {
+                out.push(existing)
+            }
+        }
+        if !inserted {
+            out.push(id)
+        }
+        sorted = out
+    }
+    sorted
+}
+
+pub fn selection_single(id: freemix.types.InputId) -> SelectionSet {
+    let ids: Vec<freemix.types.InputId> = [id]
+    SelectionSet { ids, anchor: .Some(id) }
+}
+
+/// Applies a click with shift/toggle semantics against the visible order.
+pub fn selection_click(
+    sel: SelectionSet,
+    id: freemix.types.InputId,
+    mods: SelectionModifiers,
+    order: Vec<freemix.types.InputId>,
+) -> SelectionSet {
+    let visible = if order.len() > 0 { order } else {
+        let from_sel = sel.ids.clone()
+        from_sel.push(id)
+        selection_sort_unique(from_sel)
+    }
+    if mods.shift {
+        let anchor: freemix.types.InputId = match sel.anchor {
+            .Some(a) => a,
+            .None => return selection_single(id),
+        }
+        let anchor_pos: Option<u64> = .None
+        let id_pos: Option<u64> = .None
+        let i: u64 = 0
+        while i < visible.len() {
+            if visible[i] == anchor { anchor_pos = .Some(i) }
+            if visible[i] == id { id_pos = .Some(i) }
+            i += 1
+        }
+        match (anchor_pos, id_pos) {
+            (.Some(a), .Some(b)) => {
+                let low = if a < b { a } else { b }
+                let high = if a < b { b } else { a }
+                let range: Vec<freemix.types.InputId> = Vec.with_capacity(high - low + 1)
+                let j = low
+                while j <= high {
+                    range.push(visible[j])
+                    j += 1
+                }
+                let ids = if mods.toggle {
+                    let merged = sel.ids.clone()
+                    for candidate in range {
+                        merged.push(candidate)
+                    }
+                    selection_sort_unique(merged)
+                } else {
+                    selection_sort_unique(range)
+                }
+                return SelectionSet { ids, anchor: .Some(anchor) }
+            }
+            _ => return SelectionSet { ids: sel.ids.clone(), anchor: sel.anchor }
+        }
+    }
+    if mods.toggle {
+        let next_ids: Vec<freemix.types.InputId> = Vec.with_capacity(sel.ids.len() + 1)
+        if selection_contains(sel.clone(), id) {
+            for candidate in sel.ids.clone() {
+                if candidate != id {
+                    next_ids.push(candidate)
+                }
+            }
+            let anchor: Option<freemix.types.InputId> = match sel.anchor {
+                .Some(a) => if selection_contains(SelectionSet { ids: next_ids.clone(), anchor: .None }, a) {
+                    Option.Some(a)
+                } else if next_ids.len() > 0 {
+                    Option.Some(next_ids[next_ids.len() - 1])
+                } else {
+                    Option.None
+                }
+                .None => Option.None,
+            }
+            let sorted = selection_sort_unique(next_ids)
+            return SelectionSet { ids: sorted, anchor }
+        }
+        for candidate in sel.ids.clone() {
+            next_ids.push(candidate)
+        }
+        next_ids.push(id)
+        let sorted = selection_sort_unique(next_ids)
+        return SelectionSet { ids: sorted, anchor: .Some(id) }
+    }
+    selection_single(id)
+}
+
+// ---------------------------------------------------------------------------
+// Bounded toast queue
+// ---------------------------------------------------------------------------
+
+pub const TOAST_CAPACITY: u64 = 4
+pub const TOAST_NOTICE_MS: u32 = 5_000
+pub const TOAST_ERROR_MS: u32 = 8_000
+pub const TOAST_UNCERTAIN_MS: u32 = 10_000
+pub const TOAST_PENDING_MS: u32 = 20_000
+pub const TOAST_SUCCESS_MS: u32 = 5_000
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ToastKind {
+    Notice,
+    Error,
+    Uncertain,
+    Pending,
+    Success,
+}
+
+pub fn toast_lifetime_ms(kind: ToastKind) -> u32 {
+    match kind {
+        .Notice => TOAST_NOTICE_MS,
+        .Error => TOAST_ERROR_MS,
+        .Uncertain => TOAST_UNCERTAIN_MS,
+        .Pending => TOAST_PENDING_MS,
+        .Success => TOAST_SUCCESS_MS,
+    }
+}
+
+pub fn toast_severity_rank(kind: ToastKind) -> u8 {
+    match kind {
+        .Error => 4,
+        .Uncertain => 3,
+        .Pending => 2,
+        .Success => 1,
+        .Notice => 1,
+    }
+}
+
+pub fn toast_title(kind: ToastKind) -> str {
+    match kind {
+        .Notice => "NOTICE",
+        .Error => "ERROR",
+        .Uncertain => "OUTCOME UNCERTAIN",
+        .Pending => "PENDING",
+        .Success => "DONE",
+    }
+}
+
+@derive(Eq, Show)
+pub struct ToastItem {
+    pub id: u64,
+    pub kind: ToastKind,
+    pub message: str,
+    pub detail: Option<str>,
+    pub key: Option<str>,
+    pub created_ms: u64,
+    pub expires_at_ms: u64,
+    pub repeat_count: u32,
+}
+
+@derive(Eq, Show)
+pub struct ToastQueue {
+    pub items: Vec<ToastItem>,
+    pub next_id: u64,
+}
+
+pub fn ToastQueue.new() -> ToastQueue {
+    ToastQueue { items: [], next_id: 1 }
+}
+
+fn toast_prune(queue: ToastQueue, now_ms: u64) -> Vec<ToastItem> {
+    let alive: Vec<ToastItem> = Vec.with_capacity(queue.items.len())
+    for item in queue.items.clone() {
+        if now_ms < item.expires_at_ms {
+            alive.push(item.clone())
+        }
+    }
+    alive
+}
+
+fn toast_lowest_severity_index(items: Vec<ToastItem>) -> u64 {
+    let victim: u64 = 0
+    let victim_rank = toast_severity_rank(items[0].kind)
+    let i: u64 = 1
+    while i < items.len() {
+        let rank = toast_severity_rank(items[i].kind)
+        if rank < victim_rank || (rank == victim_rank && items[i].id < items[victim].id) {
+            victim = i
+            victim_rank = rank
+        }
+        i += 1
+    }
+    victim
+}
+
+pub fn toast_push(
+    queue: ToastQueue,
+    kind: ToastKind,
+    message: str,
+    detail: Option<str>,
+    now_ms: u64,
+) -> (ToastQueue, Option<u64>) {
+    let alive = toast_prune(queue.clone(), now_ms)
+    let lifetime = toast_lifetime_ms(kind).to_u64()
+    // Deduplicate an identical live message by bumping its repeat count.
+    let i: u64 = 0
+    while i < alive.len() {
+        let existing = alive[i].clone()
+        if existing.key is .None && existing.kind == kind && existing.message == message {
+            let updated: Vec<ToastItem> = Vec.with_capacity(alive.len())
+            let j: u64 = 0
+            while j < alive.len() {
+                if j == i {
+                    updated.push(ToastItem {
+                        expires_at_ms: now_ms.saturating_add(lifetime),
+                        repeat_count: existing.repeat_count + 1,
+                        detail: detail.clone(),
+                        ..existing.clone()
+                    })
+                } else {
+                    updated.push(alive[j].clone())
+                }
+                j += 1
+            }
+            let base = queue.clone()
+            return (
+                ToastQueue { items: updated, ..base },
+                Option.Some(existing.id),
+            )
+        }
+        i += 1
+    }
+    if alive.len() >= TOAST_CAPACITY {
+        let victim = toast_lowest_severity_index(alive.clone())
+        if toast_severity_rank(kind) < toast_severity_rank(alive[victim].kind) {
+            let base = queue.clone()
+            return (ToastQueue { items: alive, ..base }, Option.None)
+        }
+    }
+    let kept: Vec<ToastItem> = Vec.with_capacity(TOAST_CAPACITY)
+    let drop_index: Option<u64> = .None
+    if alive.len() >= TOAST_CAPACITY {
+        drop_index = .Some(toast_lowest_severity_index(alive.clone()))
+    }
+    let i: u64 = 0
+    while i < alive.len() {
+        match drop_index {
+            .Some(drop) => if i != drop { kept.push(alive[i].clone()) },
+            .None => kept.push(alive[i].clone()),
+        }
+        i += 1
+    }
+    let id = queue.next_id
+    kept.push(ToastItem {
+        id,
+        kind,
+        message: message.clone(),
+        detail: detail.clone(),
+        key: .None,
+        created_ms: now_ms,
+        expires_at_ms: now_ms.saturating_add(lifetime),
+        repeat_count: 1,
+    })
+    let base = queue.clone()
+    (
+        ToastQueue { items: kept, next_id: id + 1, ..base },
+        Option.Some(id),
+    )
+}
+
+/// Replaces the toast with `key` in place or pushes a new keyed toast.
+pub fn toast_upsert(
+    queue: ToastQueue,
+    key: str,
+    kind: ToastKind,
+    message: str,
+    detail: Option<str>,
+    now_ms: u64,
+) -> (ToastQueue, Option<u64>) {
+    let alive = toast_prune(queue.clone(), now_ms)
+    let lifetime = toast_lifetime_ms(kind).to_u64()
+    let i: u64 = 0
+    while i < alive.len() {
+        let existing = alive[i].clone();
+        if existing.key == Option.Some(key.clone()) {
+            let updated: Vec<ToastItem> = Vec.with_capacity(alive.len())
+            let j: u64 = 0
+            while j < alive.len() {
+                if j == i {
+                    updated.push(ToastItem {
+                        kind,
+                        message: message.clone(),
+                        detail: detail.clone(),
+                        expires_at_ms: now_ms.saturating_add(lifetime),
+                        repeat_count: 1,
+                        ..existing.clone()
+                    })
+                } else {
+                    updated.push(alive[j].clone())
+                }
+                j += 1
+            }
+            let base = queue.clone()
+            return (
+                ToastQueue { items: updated, ..base },
+                Option.Some(existing.id),
+            )
+        }
+        i += 1
+    }
+    let (queue2, id_opt) = toast_push(queue, kind, message, detail, now_ms)
+    match id_opt {
+        .Some(id) => {
+            let items: Vec<ToastItem> = Vec.with_capacity(queue2.items.len())
+            for raw in queue2.items.clone() {
+                let item = raw.clone();
+                if item.id == id {
+                    items.push(ToastItem { key: Option.Some(key.clone()), ..item })
+                } else {
+                    items.push(item.clone())
+                }
+            }
+            let base = queue2.clone()
+            (ToastQueue { items, ..base }, Option.Some(id))
+        }
+        .None => (queue2, Option.None),
+    }
+}
+
+pub fn toast_tick(queue: ToastQueue, now_ms: u64) -> ToastQueue {
+    let alive = toast_prune(queue.clone(), now_ms)
+    let base = queue.clone()
+    ToastQueue { items: alive, ..base }
+}
+
+pub fn toast_dismiss(queue: ToastQueue, id: u64) -> (ToastQueue, bool) {
+    let kept: Vec<ToastItem> = Vec.with_capacity(queue.items.len())
+    let removed = false
+    for item in queue.items.clone() {
+        if item.id == id {
+            removed = true
+        } else {
+            kept.push(item.clone())
+        }
+    }
+    let base = queue.clone()
+    (ToastQueue { items: kept, ..base }, removed)
+}
+
+pub fn toast_remaining_ms(item: ToastItem, now_ms: u64) -> u64 {
+    if now_ms >= item.expires_at_ms {
+        0
+    } else {
+        item.expires_at_ms - now_ms
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard shortcut map
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct KeyStroke {
+    pub key: str,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+pub fn key_stroke_valid(stroke: KeyStroke) -> bool {
+    if stroke.key.len() == 0 || stroke.key.len() > 32 {
+        return false
+    }
+    if stroke.key == "MouseMiddle" || stroke.key == "MouseBack" || stroke.key == "MouseForward" {
+        return true
+    }
+    if stroke.key.len() == 1 {
+        let b = std.text.byte(stroke.key, 0)
+        let alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        let digit = b >= '0' && b <= '9'
+        let punct = b == ',' || b == '.' || b == '/' || b == ';' || b == '\'' || b == '[' || b == ']' || b == '-' || b == '='
+        return alpha || digit || punct
+    }
+    // Named function keys F1..F24.
+    if stroke.key.starts_with("F") {
+        let digits = stroke.key[1..stroke.key.len()].clone()
+        if digits.len() >= 1 && digits.len() <= 2 {
+            let parsed: Option<u64> = try {
+                let n: u64 = std.num.parse_u64(digits)?
+                Option.Some(n)
+            } catch {
+                _ => Option.None
+            }
+            match parsed {
+                .Some(n) => return n >= 1 && n <= 24,
+                .None => return false,
+            }
+        }
+    }
+    false
+}
+
+pub fn KeyStroke.valid(stroke: KeyStroke) -> bool {
+    key_stroke_valid(stroke)
+}
+
+pub fn parse_key_stroke(text: str) -> Option<KeyStroke> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let rest: str = trimmed.clone()
+    let ctrl = false
+    let shift = false
+    let alt = false
+    let body: str = trimmed.clone()
+    if body.starts_with("Ctrl+") {
+        ctrl = true
+        body = body[5..body.len()].clone()
+    }
+    if body.starts_with("Shift+") {
+        shift = true
+        body = body[6..body.len()].clone()
+    }
+    if body.starts_with("Alt+") {
+        alt = true
+        body = body[4..body.len()].clone()
+    }
+    let stroke = KeyStroke { key: body, ctrl, shift, alt }
+    if !key_stroke_valid(stroke.clone()) {
+        return .None
+    }
+    .Some(stroke)
+}
+
+pub fn format_key_stroke(stroke: KeyStroke) -> str {
+    let mods = ""
+    if stroke.ctrl { mods = "${mods}Ctrl+" }
+    if stroke.shift { mods = "${mods}Shift+" }
+    if stroke.alt { mods = "${mods}Alt+" }
+    "${mods}${stroke.key}"
+}
+
+@derive(Eq, Show)
+pub struct KeyChord {
+    pub first: KeyStroke,
+    pub then: Option<KeyStroke>,
+}
+
+pub fn parse_key_chord(text: str) -> Option<KeyChord> {
+    let trimmed = text.trim()
+    let parts = trimmed.split(", ")
+    if parts.len() < 1 || parts.len() > 2 {
+        return .None
+    }
+    let first = parse_key_stroke(parts[0].clone())?
+    if parts.len() == 1 {
+        return .Some(KeyChord { first, then: .None })
+    }
+    let second = parse_key_stroke(parts[1].clone())?
+    .Some(KeyChord { first, then: .Some(second) })
+}
+
+pub fn format_key_chord(chord: KeyChord) -> str {
+    let first = format_key_stroke(chord.first.clone())
+    match chord.then {
+        .Some(second) => "${first}, ${format_key_stroke(second)}",
+        .None => first,
+    }
+}
+
+pub fn key_strokes_equal(a: KeyStroke, b: KeyStroke) -> bool {
+    a.key == b.key && a.ctrl == b.ctrl && a.shift == b.shift && a.alt == b.alt
+}
+
+pub fn key_chords_equal(a: KeyChord, b: KeyChord) -> bool {
+    if !key_strokes_equal(a.first.clone(), b.first.clone()) {
+        return false
+    }
+    match (a.then, b.then) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => key_strokes_equal(x, y),
+        _ => false,
+    }
+}
+
+/// Where a shortcut answers.
+@derive(Eq, Show)
+pub enum ShortcutScope {
+    Global,
+    Panel(str),
+    WhenTextEditing,
+}
+
+pub fn shortcut_scopes_overlap(a: ShortcutScope, b: ShortcutScope) -> bool {
+    match (a, b) {
+        (.Global, .WhenTextEditing) => false,
+        (.WhenTextEditing, .Global) => false,
+        (.WhenTextEditing, .WhenTextEditing) => true,
+        (.WhenTextEditing, .Panel(_)) => false,
+        (.Panel(_), .WhenTextEditing) => false,
+        (.Global, _) => true,
+        (_, .Global) => true,
+        (.Panel(x), .Panel(y)) => x == y,
+    }
+}
+
+@derive(Eq, Show)
+pub struct ShortcutBinding {
+    pub id: str,
+    pub chord: KeyChord,
+    pub scope: ShortcutScope,
+    pub label: str,
+}
+
+@derive(Eq, Show)
+pub struct ShortcutMap {
+    pub bindings: Vec<ShortcutBinding>,
+}
+
+pub fn ShortcutMap.empty() -> ShortcutMap {
+    ShortcutMap { bindings: [] }
+}
+
+@derive(Eq, Show)
+pub enum ShortcutBindError {
+    InvalidKey
+    Conflict { existing_id: str }
+}
+
+pub fn shortcut_bind(
+    map: ShortcutMap,
+    binding: ShortcutBinding,
+) -> Result<ShortcutMap, ShortcutBindError> {
+    if !key_stroke_valid(binding.chord.first.clone()) {
+        return Result.Err(ShortcutBindError.InvalidKey)
+    }
+    match binding.chord.then {
+        .Some(second) => if !key_stroke_valid(second) {
+            return Result.Err(ShortcutBindError.InvalidKey)
+        },
+        .None => {}
+    }
+    for existing in map.bindings.clone() {
+        if existing.id == binding.id {
+            continue
+        }
+        if key_chords_equal(existing.chord.clone(), binding.chord.clone())
+            && shortcut_scopes_overlap(existing.scope.clone(), binding.scope.clone()) {
+            return Result.Err(ShortcutBindError.Conflict { existing_id: existing.id.clone() })
+        }
+    }
+    let bindings: Vec<ShortcutBinding> = Vec.with_capacity(map.bindings.len() + 1)
+    let replaced = false
+    for existing in map.bindings.clone() {
+        if existing.id == binding.id {
+            bindings.push(binding.clone())
+            replaced = true
+        } else {
+            bindings.push(existing.clone())
+        }
+    }
+    if !replaced {
+        bindings.push(binding.clone())
+    }
+    let base = map.clone()
+    Result.Ok(ShortcutMap { bindings, ..base })
+}
+
+pub fn shortcut_unbind(map: ShortcutMap, id: str) -> ShortcutMap {
+    let bindings: Vec<ShortcutBinding> = Vec.with_capacity(map.bindings.len())
+    for existing in map.bindings.clone() {
+        if existing.id != id {
+            bindings.push(existing.clone())
+        }
+    }
+    let base = map.clone()
+    ShortcutMap { bindings, ..base }
+}
+
+@derive(Eq, Show)
+pub struct ShortcutContext {
+    pub editing_text: bool,
+    pub panel: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct ShortcutMatch {
+    pub id: str,
+    pub suppressed: bool,
+    pub reason: str,
+}
+
+fn shortcut_scope_score(scope: ShortcutScope, context: ShortcutContext) -> u8 {
+    match scope {
+        .WhenTextEditing => if context.editing_text { 3 } else { 0 },
+        .Panel(panel) => match context.panel {
+            .Some(current) => if current == panel { 2 } else { 0 },
+            .None => 0,
+        },
+        .Global => 1,
+    }
+}
+
+/// Resolves a chord in the given text-focus and panel context. A focused
+/// text field suppresses unmodified single-key shortcuts from Global/Panel
+/// scopes while explicit `WhenTextEditing` bindings and Ctrl/Alt chords still
+/// fire.
+pub fn shortcut_resolve(
+    map: ShortcutMap,
+    chord: KeyChord,
+    context: ShortcutContext,
+) -> Option<ShortcutMatch> {
+    let best_score: u8 = 0
+    let best_scope: Option<ShortcutScope> = .None
+    let best_id = ""
+    let found = false
+    for binding in map.bindings {
+        if !key_chords_equal(binding.chord.clone(), chord.clone()) {
+            continue
+        }
+        let score = shortcut_scope_score(binding.scope.clone(), context.clone())
+        if score > best_score {
+            best_score = score
+            best_scope = .Some(binding.scope.clone())
+            best_id = binding.id.clone()
+            found = true
+        }
+    }
+    if !found {
+        return .None
+    }
+    let single_unmodified = chord.first.key.len() == 1 && !chord.first.ctrl && !chord.first.alt
+    let explicit_text = match best_scope {
+        .Some(.WhenTextEditing) => true,
+        _ => false,
+    }
+    let suppressed = context.editing_text && single_unmodified && !explicit_text
+    let reason = if suppressed { "text input is focused" } else { "" }
+    .Some(ShortcutMatch { id: best_id.clone(), suppressed, reason })
+}
+
+// ---------------------------------------------------------------------------
+// Appearance and theme tokens
+// ---------------------------------------------------------------------------
+
+pub const MIN_UI_SCALE_PERCENT: u16 = 90
+pub const MAX_UI_SCALE_PERCENT: u16 = 150
+pub const DEFAULT_UI_SCALE_PERCENT: u16 = 100
+pub const UI_SCALE_PRESETS: [u16; 5] = [90, 100, 110, 125, 150]
+
+@derive(Copy, Eq, Show)
+pub struct UiAppearance {
+    pub ui_scale_percent: u16,
+    pub high_contrast: bool,
+}
+
+pub fn UiAppearance.default() -> UiAppearance {
+    UiAppearance { ui_scale_percent: DEFAULT_UI_SCALE_PERCENT, high_contrast: false }
+}
+
+pub fn ui_clamp_scale(percent: i64) -> u16 {
+    ui_clamp_i64(percent, MIN_UI_SCALE_PERCENT.to_i64(), MAX_UI_SCALE_PERCENT.to_i64()).to_u16()
+}
+
+pub fn UiAppearance.with_scale(appearance: UiAppearance, percent: i64) -> UiAppearance {
+    let base = appearance
+    UiAppearance { ui_scale_percent: ui_clamp_scale(percent), ..base }
+}
+
+pub fn UiAppearance.zoom_factor(appearance: UiAppearance) -> f64 {
+    ui_clamp_scale(appearance.ui_scale_percent.to_i64()).to_f64() / 100.0
+}
+
+pub fn UiAppearance.stepped_scale(appearance: UiAppearance, larger: bool) -> u16 {
+    let current = ui_clamp_scale(appearance.ui_scale_percent.to_i64())
+    if larger {
+        for preset in UI_SCALE_PRESETS {
+            if preset > current { return preset }
+        }
+        return current
+    }
+    let i: u64 = UI_SCALE_PRESETS.len()
+    while i > 0 {
+        i -= 1
+        let preset = UI_SCALE_PRESETS[i]
+        if preset < current { return preset }
+    }
+    current
+}
+
+pub fn parse_ui_scale_value(value: str) -> Option<u16> {
+    let trimmed = value.trim()
+    let digits = if trimmed.ends_with("%") {
+        trimmed[0..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    }
+    let parsed: Option<i64> = try {
+        let n: i64 = std.num.parse_i64(digits)?
+        Option.Some(n)
+    } catch {
+        _ => Option.None
+    }
+    match parsed {
+        .Some(n) => Option.Some(ui_clamp_scale(n)),
+        .None => Option.None,
+    }
+}
+
+pub fn parse_high_contrast_value(value: str) -> Option<bool> {
+    match value.trim() {
+        "on" | "true" | "high" => .Some(true),
+        "off" | "false" | "standard" => .Some(false),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ThemeColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ThemeTokens {
+    pub background: ThemeColor,
+    pub panel: ThemeColor,
+    pub surface: ThemeColor,
+    pub border: ThemeColor,
+    pub text: ThemeColor,
+    pub text_muted: ThemeColor,
+    pub accent: ThemeColor,
+    pub on_air: ThemeColor,
+    pub preview_tally: ThemeColor,
+    pub warning: ThemeColor,
+    pub error: ThemeColor,
+    pub success: ThemeColor,
+}
+
+pub fn theme_color(r: u8, g: u8, b: u8, a: u8) -> ThemeColor {
+    ThemeColor { r, g, b, a }
+}
+
+pub fn theme_tokens(high_contrast: bool) -> ThemeTokens {
+    if high_contrast {
+        ThemeTokens {
+            background: theme_color(0, 0, 0, 255),
+            panel: theme_color(16, 16, 16, 255),
+            surface: theme_color(28, 28, 28, 255),
+            border: theme_color(255, 255, 255, 255),
+            text: theme_color(255, 255, 255, 255),
+            text_muted: theme_color(210, 210, 210, 255),
+            accent: theme_color(0, 220, 255, 255),
+            on_air: theme_color(255, 40, 40, 255),
+            preview_tally: theme_color(40, 255, 80, 255),
+            warning: theme_color(255, 210, 0, 255),
+            error: theme_color(255, 90, 90, 255),
+            success: theme_color(80, 255, 120, 255),
+        }
+    } else {
+        ThemeTokens {
+            background: theme_color(18, 20, 24, 255),
+            panel: theme_color(26, 28, 34, 255),
+            surface: theme_color(36, 40, 48, 255),
+            border: theme_color(62, 68, 80, 255),
+            text: theme_color(230, 234, 242, 255),
+            text_muted: theme_color(140, 148, 164, 255),
+            accent: theme_color(72, 156, 255, 255),
+            on_air: theme_color(224, 52, 52, 255),
+            preview_tally: theme_color(52, 196, 96, 255),
+            warning: theme_color(230, 176, 48, 255),
+            error: theme_color(232, 80, 80, 255),
+            success: theme_color(76, 194, 128, 255),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cue list panel
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CueRowState {
+    Idle,
+    Standby,
+    Next,
+    Active,
+    Done,
+}
+
+@derive(Eq, Show)
+pub struct CueRow {
+    pub id: u64,
+    pub name: str,
+    pub duration_frames: u64,
+    pub state: CueRowState,
+}
+
+pub fn CueRow.new(id: u64, name: str, duration_frames: u64) -> CueRow {
+    CueRow { id, name: name.clone(), duration_frames, state: .Idle }
+}
+
+@derive(Eq, Show)
+pub struct CueListPanel {
+    pub rows: Vec<CueRow>,
+    pub active: Option<u64>,
+    pub standby: Option<u64>,
+    pub next: Option<u64>,
+    pub selected: Option<u64>,
+    pub armed: bool,
+    pub played: Vec<u64>,
+}
+
+pub fn CueListPanel.new() -> CueListPanel {
+    CueListPanel {
+        rows: [],
+        active: .None,
+        standby: .None,
+        next: .None,
+        selected: .None,
+        armed: false,
+        played: [],
+    }
+}
+
+pub fn cue_row_index(panel: CueListPanel, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < panel.rows.len() {
+        if panel.rows[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn cue_panel_refresh(panel: CueListPanel) -> CueListPanel {
+    let rows: Vec<CueRow> = Vec.with_capacity(panel.rows.len())
+    for row in panel.rows.clone() {
+        let state = if panel.active == Option.Some(row.id) {
+            CueRowState.Active
+        } else if panel.standby == Option.Some(row.id) {
+            CueRowState.Standby
+        } else if panel.next == Option.Some(row.id) {
+            CueRowState.Next
+        } else if cue_played_contains(panel.clone(), row.id) {
+            CueRowState.Done
+        } else {
+            CueRowState.Idle
+        }
+        let owned = row.clone()
+        rows.push(CueRow { state, ..owned })
+    }
+    let base = panel.clone()
+    CueListPanel { rows, ..base }
+}
+
+fn cue_played_contains(panel: CueListPanel, id: u64) -> bool {
+    for played in panel.played {
+        if played == id { return true }
+    }
+    false
+}
+
+pub fn cue_panel_add_row(
+    panel: CueListPanel,
+    id: u64,
+    name: str,
+    duration_frames: u64,
+) -> CueListPanel {
+    let rows = panel.rows.clone()
+    rows.push(CueRow.new(id, name, duration_frames))
+    let base = panel.clone()
+    let next = CueListPanel { rows, ..base }
+    if next.next is .None {
+        next.next = Option.Some(id)
+    }
+    cue_panel_refresh(next)
+}
+
+pub fn cue_panel_select(panel: CueListPanel, id: u64) -> Result<CueListPanel, str> {
+    match cue_row_index(panel.clone(), id) {
+        .None => Result.Err("unknown cue"),
+        .Some(_) => {
+            let base = panel.clone()
+            let next = CueListPanel {
+                selected: Option.Some(id),
+                standby: Option.Some(id),
+                ..base
+            }
+            Result.Ok(cue_panel_refresh(next))
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CueGoKind {
+    Go,
+    GoTo,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CueGoResult {
+    pub cue: u64,
+    pub kind: CueGoKind,
+}
+
+fn cue_apply_go(panel: CueListPanel, target: u64, kind: CueGoKind) -> CueListPanel {
+    let played = panel.played.clone()
+    match panel.active {
+        .Some(previous) => if !cue_played_contains(panel.clone(), previous) {
+            played.push(previous)
+        },
+        .None => {}
+    }
+    let index = cue_row_index(panel.clone(), target) ?? 0
+    let next_id: Option<u64> = if index + 1 < panel.rows.len() {
+        Option.Some(panel.rows[index + 1].id)
+    } else {
+        Option.None
+    }
+    let base = panel.clone()
+    let updated = CueListPanel {
+        active: Option.Some(target),
+        played,
+        next: next_id,
+        standby: Option.None,
+        selected: Option.None,
+        armed: false,
+        ..base
+    }
+    cue_panel_refresh(updated)
+}
+
+/// GO: falls back to GO-to when a non-active row is selected, else fires the
+/// next sequential cue.
+pub fn cue_panel_go(panel: CueListPanel) -> (CueListPanel, Option<CueGoResult>) {
+    let target: Option<(u64, CueGoKind)> = match panel.selected {
+        .Some(selected) => {
+            if panel.active == Option.Some(selected) {
+                match panel.next {
+                    .Some(next_id) => Option.Some((next_id, .Go)),
+                    .None => Option.None,
+                }
+            } else if cue_row_index(panel.clone(), selected) is .Some(_) {
+                Option.Some((selected, .GoTo))
+            } else {
+                Option.None
+            }
+        }
+        .None => match panel.next {
+            .Some(next_id) => Option.Some((next_id, .Go)),
+            .None => Option.None,
+        },
+    }
+    match target {
+        .None => (panel.clone(), Option.None),
+        .Some((cue, kind)) => {
+            let next = cue_apply_go(panel.clone(), cue, kind)
+            (next, Option.Some(CueGoResult { cue, kind }))
+        }
+    }
+}
+
+pub fn cue_panel_go_to(panel: CueListPanel, id: u64) -> (CueListPanel, Option<CueGoResult>) {
+    match cue_row_index(panel.clone(), id) {
+        .None => (panel.clone(), Option.None),
+        .Some(_) => {
+            let next = cue_apply_go(panel.clone(), id, .GoTo)
+            (next, Option.Some(CueGoResult { cue: id, kind: .GoTo }))
+        }
+    }
+}
+
+pub fn cue_panel_arm_toggle(panel: CueListPanel) -> CueListPanel {
+    let base = panel.clone()
+    CueListPanel { armed: !panel.armed, ..base }
+}
+
+pub fn cue_panel_reset(panel: CueListPanel) -> CueListPanel {
+    let next_id: Option<u64> = if panel.rows.len() > 0 { Option.Some(panel.rows[0].id) } else { Option.None }
+    let base = panel.clone()
+    let reset = CueListPanel {
+        active: Option.None,
+        standby: Option.None,
+        next: next_id,
+        selected: Option.None,
+        armed: false,
+        played: [],
+        ..base
+    }
+    cue_panel_refresh(reset)
+}

@@ -1,0 +1,363 @@
+namespace freemix.ptz
+
+// VISCA command/reply codec and VISCA-over-IP framing tests.
+
+priv fn vec8(items: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for item in items { out.push(item) }
+    out
+}
+
+priv fn assert_command_frame(bytes: Vec<u8>, address: u8) {
+    assert bytes.len() >= 3
+    assert bytes.len() <= VISCA_MAX_MESSAGE_LEN
+    assert bytes[bytes.len() - 1] == VISCA_TERMINATOR
+    for i in 0..bytes.len() - 1 {
+        assert bytes[i] != VISCA_TERMINATOR
+    }
+    if address == 0 {
+        assert bytes[0] == 0x88
+    } else {
+        assert bytes[0] == (0x80 | address)
+    }
+}
+
+test "visca broadcast and cancel commands use exact bytes" {
+    let addr = ViscaAddress.make(1) ?? visca_default_address()
+    let clear = ViscaCommand.IfClearBroadcast.encode(addr)?
+    assert clear == vec8([0x88, 0x01, 0x00, 0x01, 0xFF])
+    let set = ViscaCommand.AddressSetBroadcast.encode(addr)?
+    assert set == vec8([0x88, 0x30, 0x01, 0xFF])
+    assert ViscaCommand.CommandCancel { socket: 1 }.encode(addr)? == vec8([0x81, 0x21, 0xFF])
+    assert ViscaCommand.CommandCancel { socket: 2 }.encode(addr)? == vec8([0x81, 0x22, 0xFF])
+    assert (try ViscaCommand.CommandCancel { socket: 0 }.encode(addr)).is_err()
+    assert (try ViscaCommand.CommandCancel { socket: 3 }.encode(addr)).is_err()
+}
+
+test "visca pan tilt drive directions encode real bytes" {
+    let addr = ViscaAddress.make(1) ?? visca_default_address()
+    let up_right = ViscaCommand.PanTiltDrive { pan: 24, tilt: 20 }.encode(addr)?
+    assert up_right == vec8([0x81, 0x01, 0x06, 0x01, 0x18, 0x14, 0x02, 0x01, 0xFF])
+    let down_left = ViscaCommand.PanTiltDrive { pan: -10, tilt: -5 }.encode(addr)?
+    assert down_left == vec8([0x81, 0x01, 0x06, 0x01, 0x0A, 0x05, 0x01, 0x02, 0xFF])
+    let stop = ViscaCommand.PanTiltDrive { pan: 0, tilt: 0 }.encode(addr)?
+    assert stop == vec8([0x81, 0x01, 0x06, 0x01, 0x01, 0x01, 0x03, 0x03, 0xFF])
+    assert ViscaCommand.PanTiltHome.encode(addr)? == vec8([0x81, 0x01, 0x06, 0x04, 0xFF])
+    assert ViscaCommand.PanTiltReset.encode(addr)? == vec8([0x81, 0x01, 0x06, 0x05, 0xFF])
+    assert (try ViscaCommand.PanTiltDrive { pan: 25, tilt: 0 }.encode(addr)).is_err()
+    assert (try ViscaCommand.PanTiltDrive { pan: 0, tilt: 21 }.encode(addr)).is_err()
+}
+
+test "visca absolute and relative moves use two's complement nibbles" {
+    let addr = ViscaAddress.make(1) ?? visca_default_address()
+    let speeds = ViscaMoveSpeeds { pan: 0x18, tilt: 0x14 }
+    let absolute = ViscaCommand.PanTiltAbsolute { speeds, pan: 100, tilt: -50 }.encode(addr)?
+    assert absolute == vec8([
+        0x81, 0x01, 0x06, 0x02, 0x18, 0x14,
+        0x00, 0x00, 0x06, 0x04,
+        0x0F, 0x0F, 0x0C, 0x0E, 0xFF,
+    ])
+    let relative = ViscaCommand.PanTiltRelative { speeds, pan: -1, tilt: 1 }.encode(addr)?
+    assert relative == vec8([
+        0x81, 0x01, 0x06, 0x03, 0x18, 0x14,
+        0x0F, 0x0F, 0x0F, 0x0F,
+        0x00, 0x00, 0x00, 0x01, 0xFF,
+    ])
+    assert (try ViscaCommand.PanTiltAbsolute {
+        speeds: ViscaMoveSpeeds { pan: 0, tilt: 0x14 }, pan: 0, tilt: 0,
+    }.encode(addr)).is_err()
+    assert (try ViscaCommand.PanTiltAbsolute {
+        speeds: ViscaMoveSpeeds { pan: 0x18, tilt: 0 }, pan: 0, tilt: 0,
+    }.encode(addr)).is_err()
+    assert (try ViscaCommand.PanTiltAbsolute {
+        speeds, pan: 40_000, tilt: 0,
+    }.encode(addr)).is_err()
+}
+
+test "visca zoom focus and preset commands use exact bytes" {
+    let addr = ViscaAddress.make(1) ?? visca_default_address()
+    assert ViscaCommand.ZoomDrive { speed: 5 }.encode(addr)? == vec8([0x81, 0x01, 0x04, 0x07, 0x25, 0xFF])
+    assert ViscaCommand.ZoomDrive { speed: -3 }.encode(addr)? == vec8([0x81, 0x01, 0x04, 0x07, 0x33, 0xFF])
+    assert ViscaCommand.ZoomDrive { speed: 0 }.encode(addr)? == vec8([0x81, 0x01, 0x04, 0x07, 0x00, 0xFF])
+    assert (try ViscaCommand.ZoomDrive { speed: 8 }.encode(addr)).is_err()
+    assert ViscaCommand.ZoomDirect { position: 1_000 }.encode(addr)?
+        == vec8([0x81, 0x01, 0x04, 0x47, 0x00, 0x03, 0x0E, 0x08, 0xFF])
+    assert (try ViscaCommand.ZoomDirect { position: -1 }.encode(addr)).is_err()
+    assert ViscaCommand.FocusDrive { speed: 2 }.encode(addr)? == vec8([0x81, 0x01, 0x04, 0x08, 0x22, 0xFF])
+    assert ViscaCommand.FocusDrive { speed: -2 }.encode(addr)? == vec8([0x81, 0x01, 0x04, 0x08, 0x32, 0xFF])
+    assert ViscaCommand.FocusDirect { position: 4_095 }.encode(addr)?
+        == vec8([0x81, 0x01, 0x04, 0x48, 0x00, 0x0F, 0x0F, 0x0F, 0xFF])
+    assert ViscaCommand.FocusMode(.Auto).encode(addr)? == vec8([0x81, 0x01, 0x04, 0x38, 0x02, 0xFF])
+    assert ViscaCommand.FocusMode(.Manual).encode(addr)? == vec8([0x81, 0x01, 0x04, 0x38, 0x03, 0xFF])
+    assert ViscaCommand.Preset { action: .Set, slot: 58 }.encode(addr)?
+        == vec8([0x81, 0x01, 0x04, 0x3F, 0x01, 0x3A, 0xFF])
+    assert ViscaCommand.Preset { action: .Recall, slot: 58 }.encode(addr)?
+        == vec8([0x81, 0x01, 0x04, 0x3F, 0x02, 0x3A, 0xFF])
+    assert ViscaCommand.Preset { action: .Reset, slot: 0 }.encode(addr)?
+        == vec8([0x81, 0x01, 0x04, 0x3F, 0x00, 0x00, 0xFF])
+    assert (try ViscaCommand.Preset { action: .Set, slot: 255 }.encode(addr)).is_err()
+}
+
+test "visca addresses and inquiries frame correctly" {
+    let last = ViscaAddress.make(7) ?? visca_default_address()
+    assert last.get() == 7
+    assert last.command_header() == 0x87
+    assert last.reply_header() == 0xF0
+    assert ViscaAddress.make(0).is_none()
+    assert ViscaAddress.make(8).is_none()
+    assert ViscaInquiry.PanTiltPosition.encode(last) == vec8([0x87, 0x09, 0x06, 0x12, 0xFF])
+    assert ViscaInquiry.ZoomPosition.encode(last) == vec8([0x87, 0x09, 0x04, 0x47, 0xFF])
+    assert ViscaInquiry.FocusPosition.encode(last) == vec8([0x87, 0x09, 0x04, 0x48, 0xFF])
+}
+
+test "visca intent translation covers every intent" {
+    let speeds = visca_default_speeds()
+    let absolute = PtzIntent.MoveAbsolute(AbsoluteMove {
+        pan: 10,
+        tilt: -20,
+        zoom: .Some(300),
+        focus: .Some(40),
+    })
+    let absolute_commands = visca_commands_for_intent(absolute, speeds)?
+    assert absolute_commands.len() == 3
+    assert absolute_commands[0] is ViscaCommand.PanTiltAbsolute { .. }
+    assert absolute_commands[1] == ViscaCommand.ZoomDirect { position: 300 }
+    assert absolute_commands[2] == ViscaCommand.FocusDirect { position: 40 }
+
+    let relative = PtzIntent.MoveRelative(RelativeMove {
+        pan: 5, tilt: 5, zoom: .None, focus: .None,
+    })
+    let relative_commands = visca_commands_for_intent(relative, speeds)?
+    assert relative_commands.len() == 1
+    assert relative_commands[0] is ViscaCommand.PanTiltRelative { .. }
+    let bad_relative = PtzIntent.MoveRelative(RelativeMove {
+        pan: 0, tilt: 0, zoom: .Some(2), focus: .None,
+    })
+    assert (try visca_commands_for_intent(bad_relative, speeds)).is_err()
+
+    let continuous = PtzIntent.MoveContinuous(ContinuousMove {
+        source: .Joystick, pan: 3, tilt: -2, zoom: 1, focus: -1,
+    })
+    let continuous_commands = visca_commands_for_intent(continuous, speeds)?
+    assert continuous_commands.len() == 3
+    assert continuous_commands[0] == ViscaCommand.PanTiltDrive { pan: 3, tilt: -2 }
+    assert continuous_commands[1] == ViscaCommand.ZoomDrive { speed: 1 }
+    assert continuous_commands[2] == ViscaCommand.FocusDrive { speed: -1 }
+
+    let stop_commands = visca_commands_for_intent(PtzIntent.Stop, speeds)?
+    assert stop_commands.len() == 3
+    assert stop_commands[0] == ViscaCommand.PanTiltDrive { pan: 0, tilt: 0 }
+    assert visca_commands_for_intent(PtzIntent.Home, speeds)?[0] == ViscaCommand.PanTiltHome
+    let saved = visca_commands_for_intent(PtzIntent.SavePreset { id: PresetId.new(3), name: "Wide" }, speeds)?
+    assert saved[0] == ViscaCommand.Preset { action: .Set, slot: 3 }
+    let recalled = visca_commands_for_intent(PtzIntent.RecallPreset(PresetId.new(4)), speeds)?
+    assert recalled[0] == ViscaCommand.Preset { action: .Recall, slot: 4 }
+    let deleted = visca_commands_for_intent(PtzIntent.DeletePreset(PresetId.new(5)), speeds)?
+    assert deleted[0] == ViscaCommand.Preset { action: .Reset, slot: 5 }
+}
+
+test "visca replies parse ack completion error and broadcast" {
+    assert ViscaReply.parse(vec8([0x90, 0x41, 0xFF]))? == ViscaReply.Ack { address: 1, socket: 1 }
+    assert ViscaReply.parse(vec8([0x90, 0x51, 0xFF]))? == ViscaReply.Completion {
+        address: 1, socket: 1, data: Vec.new(),
+    }
+    let inquiry_reply = ViscaReply.parse(vec8([
+        0x90, 0x51, 0x00, 0x00, 0x06, 0x04, 0x0F, 0x0F, 0x0C, 0x0E, 0xFF,
+    ]))?
+    match inquiry_reply {
+        .Completion { data, .. } => {
+            let (pan, tilt) = decode_pan_tilt_position(data)?
+            assert pan == 100
+            assert tilt == -50
+        }
+        _ => assert false
+    }
+    let lens_reply = ViscaReply.parse(vec8([0x90, 0x51, 0x00, 0x03, 0x0E, 0x08, 0xFF]))?
+    match lens_reply {
+        .Completion { data, .. } => assert decode_lens_position(data)? == 1_000
+        _ => assert false
+    }
+    assert ViscaReply.parse(vec8([0x90, 0x61, 0x02, 0xFF]))? == ViscaReply.Error {
+        address: 1, socket: 1, code: .Syntax,
+    }
+    assert ViscaErrorCode.from_byte(0x01) == .MessageLength
+    assert ViscaErrorCode.from_byte(0x03) == .CommandBufferFull
+    assert ViscaErrorCode.from_byte(0x04) == .CommandCancelled
+    assert ViscaErrorCode.from_byte(0x05) == .NoSocket
+    assert ViscaErrorCode.from_byte(0x41) == .CommandNotExecutable
+    assert ViscaErrorCode.from_byte(0x7F) == .Other(0x7F)
+    assert ViscaReply.parse(vec8([0x90, 0x38, 0xFF]))? == ViscaReply.NetworkChange { address: 1 }
+    assert ViscaReply.parse(vec8([0x88, 0x30, 0x02, 0xFF]))? == ViscaReply.AddressSet { next_address: 2 }
+    assert ViscaReply.parse(vec8([0x88, 0x01, 0x00, 0x01, 0xFF]))? == ViscaReply.IfClear
+}
+
+test "visca reply parser refuses malformed framing" {
+    let too_short = vec8([0x90, 0xFF])
+    assert (try ViscaReply.parse(too_short)).is_err()
+    assert (try ViscaReply.parse(vec8([0x90]))).is_err()
+    assert (try ViscaReply.parse(vec8([0x90, 0x41, 0x00]))).is_err()
+    assert (try ViscaReply.parse(vec8([0x90, 0xFF, 0x41, 0xFF]))).is_err()
+    assert (try ViscaReply.parse(vec8([0x91, 0x41, 0xFF]))).is_err()
+    assert (try ViscaReply.parse(vec8([0x80, 0x41, 0xFF]))).is_err()
+    assert (try ViscaReply.parse(vec8([0x90, 0x70, 0xFF]))).is_err()
+    assert (try ViscaReply.parse(vec8([0x90, 0x61, 0x02, 0x00, 0xFF]))).is_err()
+    assert (try ViscaReply.parse(vec8([0x88, 0x31, 0xFF]))).is_err()
+    assert (try ViscaReply.parse(vec8([0x88, 0x01, 0x00, 0x02, 0xFF]))).is_err()
+    assert (try ViscaReply.parse(vec8([0x90, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0xFF]))).is_err()
+    assert (try decode_pan_tilt_position(vec8([0x00, 0x00, 0x06, 0x04]))).is_err()
+    assert (try decode_lens_position(vec8([0x10, 0x00, 0x03, 0x0E]))).is_err()
+}
+
+test "visca reply decoder splits a stream and bounds oversize input" {
+    let decoder = ViscaReplyDecoder.new()
+    let first = decoder.push(vec8([0x90, 0x41]))
+    assert first.len() == 0
+    assert decoder.pending() == 2
+    let second = decoder.push(vec8([0xFF, 0x90, 0x51, 0xFF]))
+    assert second.len() == 2
+    assert second[0] == ViscaDecoded.Reply(ViscaReply.Ack { address: 1, socket: 1 })
+    assert second[1] == ViscaDecoded.Reply(ViscaReply.Completion { address: 1, socket: 1, data: Vec.new() })
+    let oversized = vec8([0x90, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41])
+    let errors = decoder.push(oversized)
+    assert errors.len() == 1
+    assert errors[0] is ViscaDecoded.Malformed { .. }
+    assert decoder.push(vec8([0x41, 0xFF])).len() == 0
+    assert decoder.push(vec8([0x90, 0x41, 0xFF])).len() == 1
+}
+
+test "visca ip payload types and control payloads round trip" {
+    assert ViscaIpPayloadType.Command.code() == 0x0100
+    assert ViscaIpPayloadType.Inquiry.code() == 0x0110
+    assert ViscaIpPayloadType.Reply.code() == 0x0111
+    assert ViscaIpPayloadType.DeviceSetting.code() == 0x0120
+    assert ViscaIpPayloadType.ControlCommand.code() == 0x0200
+    assert ViscaIpPayloadType.ControlReply.code() == 0x0201
+    for kind in [
+        ViscaIpPayloadType.Command, ViscaIpPayloadType.Inquiry, ViscaIpPayloadType.Reply,
+        ViscaIpPayloadType.DeviceSetting, ViscaIpPayloadType.ControlCommand, ViscaIpPayloadType.ControlReply,
+    ] {
+        assert ViscaIpPayloadType.from_code(kind.code()) == .Some(kind)
+    }
+    assert ViscaIpPayloadType.from_code(0x9999).is_none()
+    assert ViscaIpControl.Reset.payload() == vec8([0x01])
+    assert ViscaIpControl.ResetAck.payload() == vec8([0x01])
+    assert ViscaIpControl.SequenceNumberError.payload() == vec8([0x0F, 0x01])
+    assert ViscaIpControl.MessageTypeError.payload() == vec8([0x0F, 0x02])
+    assert ViscaIpControl.decode(.ControlCommand, vec8([0x01])) == .Some(.Reset)
+    assert ViscaIpControl.decode(.ControlReply, vec8([0x01])) == .Some(.ResetAck)
+    assert ViscaIpControl.decode(.ControlReply, vec8([0x0F, 0x01])) == .Some(.SequenceNumberError)
+    assert ViscaIpControl.decode(.ControlReply, vec8([0x0F, 0x02])) == .Some(.MessageTypeError)
+    assert ViscaIpControl.decode(.Command, vec8([0x01])).is_none()
+    assert ViscaIpControl.decode(.ControlReply, vec8([0x0F, 0x03])).is_none()
+    assert ViscaIpControl.Reset.payload_type() == .ControlCommand
+    assert ViscaIpControl.ResetAck.payload_type() == .ControlReply
+}
+
+test "visca ip packets encode a big endian header and round trip" {
+    let payload = vec8([0x81, 0x01, 0x06, 0x01, 0x18, 0x14, 0x02, 0x01, 0xFF])
+    let packet = ViscaIpPacket { payload_type: .Command, sequence: 0x01020304, payload }
+    let encoded = packet.encode()?
+    assert encoded == vec8([
+        0x01, 0x00, 0x00, 0x09,
+        0x01, 0x02, 0x03, 0x04,
+        0x81, 0x01, 0x06, 0x01, 0x18, 0x14, 0x02, 0x01, 0xFF,
+    ])
+    let decoded = ViscaIpPacket.decode(encoded)?
+    assert decoded == packet
+    assert (try ViscaIpPacket.decode(vec8([0x01, 0x00]))).is_err()
+    assert (try ViscaIpPacket.decode(vec8([0x99, 0x99, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01]))).is_err()
+    assert (try ViscaIpPacket.decode(vec8([0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01]))).is_err()
+    assert (try ViscaIpPacket.decode(vec8([0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))).is_err()
+    assert (try ViscaIpPacket { payload_type: .Command, sequence: 0, payload: Vec.new() }.encode()).is_err()
+    let too_long: Vec<u8> = Vec.new()
+    for _ in 0..17 { too_long.push(0x01) }
+    assert (try ViscaIpPacket { payload_type: .Command, sequence: 0, payload: too_long }.encode()).is_err()
+}
+
+test "visca ip sequencer increments wraps and resets" {
+    let sequencer = ViscaIpSequencer.new()
+    assert sequencer.peek() == 0
+    let first = sequencer.wrap(.Command, vec8([0x81, 0xFF]))
+    assert first.sequence == 0
+    assert sequencer.peek() == 1
+    let second = sequencer.wrap(.Inquiry, vec8([0x81, 0xFF]))
+    assert second.sequence == 1
+    let near_max = ViscaIpSequencer.starting_at(4_294_967_295)
+    let last = near_max.wrap(.Command, vec8([0x81, 0xFF]))
+    assert last.sequence == 4_294_967_295
+    assert near_max.peek() == 0
+    let reset = sequencer.reset()
+    assert reset.payload_type == .ControlCommand
+    assert reset.sequence == 0
+    assert reset.payload == vec8([0x01])
+    assert sequencer.peek() == 1
+}
+
+test "visca ip packet property round trips and header is 8 bytes" {
+    verify.property(.{ seed: 911, trials: 120 }) { mut t =>
+        let kinds = [
+            ViscaIpPayloadType.Command, ViscaIpPayloadType.Inquiry, ViscaIpPayloadType.Reply,
+            ViscaIpPayloadType.DeviceSetting, ViscaIpPayloadType.ControlCommand, ViscaIpPayloadType.ControlReply,
+        ]
+        let kind = kinds[t.pick(6)]
+        let sequence = t.uint_span(0, 4_294_967_295).to_u32()
+        let len = t.uint_span(1, 16)
+        let payload: Vec<u8> = Vec.new()
+        for _ in 0..len {
+            payload.push(t.uint_span(0, 255).to_u8())
+        }
+        let encoded = (try ViscaIpPacket { payload_type: kind, sequence, payload: payload.clone() }.encode()).ok() ?? vec8([])
+        let decoded = (try ViscaIpPacket.decode(encoded)).ok() ?? ViscaIpPacket { payload_type: .Command, sequence: 0, payload: vec8([]) }
+        decoded.payload_type == kind && decoded.sequence == sequence && decoded.payload == payload && encoded.len() == VISCA_IP_HEADER_LEN + len
+    }
+}
+
+test "visca commands frame and parse back through the camera parser" {
+    verify.property(.{ seed: 404, trials: 160 }) { mut t =>
+        let address_byte = t.uint_span(1, 7).to_u8()
+        let command = random_visca_command(mut t)
+        let bytes = (try command.encode(ViscaAddress.make(address_byte) ?? visca_default_address())).ok() ?? vec8([])
+        if bytes.len() < 3 { return false }
+        if bytes[bytes.len() - 1] != VISCA_TERMINATOR { return false }
+        if bytes.len() > VISCA_MAX_MESSAGE_LEN { return false }
+        let parsed = (try parse_visca_frame(bytes.clone())).ok() ?? ParsedViscaFrame { address: 0, kind: ViscaFrameKind.Command(.PanTiltHome) }
+        match parsed.kind {
+            .Command(decoded) => decoded == command && parsed.address == address_byte
+            .BroadcastCommand(decoded) => decoded == command
+            .Inquiry(_) => false
+        }
+    }
+}
+
+priv fn random_visca_command(mut t: std.Tape) -> ViscaCommand {
+    let kind = t.pick(23)
+    if kind == 0 { return .IfClearBroadcast }
+    if kind == 1 { return .AddressSetBroadcast }
+    if kind == 2 { return .CommandCancel { socket: t.uint_span(1, 2).to_u8() } }
+    if kind == 3 { return .PanTiltDrive { pan: t.int_span(-24, 24).to_i8(), tilt: t.int_span(-20, 20).to_i8() } }
+    if kind == 4 {
+        return .PanTiltAbsolute {
+            speeds: ViscaMoveSpeeds { pan: t.uint_span(1, 24).to_u8(), tilt: t.uint_span(1, 20).to_u8() },
+            pan: t.int_span(-2_448, 2_448).to_i32(),
+            tilt: t.int_span(-432, 1_296).to_i32(),
+        }
+    }
+    if kind == 5 {
+        return .PanTiltRelative {
+            speeds: ViscaMoveSpeeds { pan: t.uint_span(1, 24).to_u8(), tilt: t.uint_span(1, 20).to_u8() },
+            pan: t.int_span(-2_448, 2_448).to_i32(),
+            tilt: t.int_span(-432, 1_296).to_i32(),
+        }
+    }
+    if kind == 6 { return .PanTiltHome }
+    if kind == 7 { return .PanTiltReset }
+    if kind == 8 { return .ZoomDrive { speed: t.int_span(-7, 7).to_i8() } }
+    if kind == 9 { return .ZoomDirect { position: t.int_span(0, 16_384).to_i32() } }
+    if kind == 10 { return .FocusDrive { speed: t.int_span(-7, 7).to_i8() } }
+    if kind == 11 { return .FocusDirect { position: t.int_span(0, 4_095).to_i32() } }
+    if kind == 12 { return .FocusMode(if t.pick(2) == 0 { .Auto } else { .Manual }) }
+    let action = if t.pick(3) == 0 { PresetAction.Reset }
+        else if t.pick(2) == 0 { PresetAction.Set }
+        else { PresetAction.Recall }
+    return ViscaCommand.Preset { action, slot: t.uint_span(0, 254).to_u16() }
+}

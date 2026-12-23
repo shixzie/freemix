@@ -1,0 +1,7 @@
+Package {
+    name: "freemix.ingress"
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.protocol" }
+    ]
+}

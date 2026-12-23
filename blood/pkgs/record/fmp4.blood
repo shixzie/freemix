@@ -1,0 +1,1156 @@
+namespace freemix.record
+
+/// Track handler kind in a fragmented MP4 movie.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Fmp4Kind {
+    Video
+    Audio
+}
+
+/// Sample entry codec written into `stsd`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Fmp4Codec {
+    Avc1
+    Mp4a
+    PcmS16Le
+}
+
+/// One track declared by the fragmented MP4 init segment.
+@derive(Eq, Show)
+pub struct Fmp4TrackConfig {
+    pub track_id: u32
+    pub kind: Fmp4Kind
+    pub timescale: u32
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub channels: u64 = 0
+    pub sample_rate: u64 = 0
+    pub codec: Fmp4Codec = .Avc1
+    pub config: Vec<u8> = []
+    pub language: u32 = 0x55C4
+}
+
+/// Builds a video track config (AVC1 with opaque `avcC` configuration bytes).
+pub fn Fmp4TrackConfig.video(track_id: u32, timescale: u32, width: u64, height: u64, avcc: [u8]) -> Fmp4TrackConfig {
+    Fmp4TrackConfig {
+        track_id,
+        kind: .Video,
+        timescale,
+        width,
+        height,
+        channels: 0,
+        sample_rate: 0,
+        codec: .Avc1,
+        config: avcc.to_vec(),
+        language: 0x55C4,
+    }
+}
+
+/// Builds an audio track config (AAC `mp4a`/`esds` or `sowt` PCM).
+pub fn Fmp4TrackConfig.audio(track_id: u32, timescale: u32, sample_rate: u64, channels: u64, codec: Fmp4Codec, config: [u8]) -> Fmp4TrackConfig {
+    Fmp4TrackConfig {
+        track_id,
+        kind: .Audio,
+        timescale,
+        width: 0,
+        height: 0,
+        channels,
+        sample_rate,
+        codec,
+        config: config.to_vec(),
+        language: 0x55C4,
+    }
+}
+
+pub fn Fmp4TrackConfig.validate(t: Fmp4TrackConfig) -> () fails { RecError } {
+    if t.track_id == 0 {
+        fail RecError.InvalidConfig { detail: "FMP4 track id must be nonzero" }
+    }
+    if t.timescale == 0 {
+        fail RecError.InvalidConfig { detail: "FMP4 timescale must be nonzero" }
+    }
+    match t.kind {
+        .Video => {
+            if !(t.codec is .Avc1) {
+                fail RecError.InvalidConfig { detail: "video FMP4 track requires the Avc1 codec entry" }
+            }
+            if t.width == 0 || t.width > 65_535 || t.height == 0 || t.height > 65_535 {
+                fail RecError.InvalidConfig { detail: "FMP4 video dimensions must be 1..=65535" }
+            }
+            if t.config.len() == 0 {
+                fail RecError.InvalidConfig { detail: "avc1 track requires non-empty avcC configuration" }
+            }
+        }
+        .Audio => {
+            if t.channels == 0 || t.channels > 65_535 {
+                fail RecError.InvalidConfig { detail: "FMP4 audio channel count must be 1..=65535" }
+            }
+            if t.sample_rate == 0 || t.sample_rate > 65_535 {
+                fail RecError.InvalidConfig { detail: "FMP4 audio sample rate must be 1..=65535" }
+            }
+            if t.codec is .Avc1 {
+                fail RecError.InvalidConfig { detail: "audio FMP4 track cannot use Avc1" }
+            }
+            if (t.codec is .Mp4a) && t.config.len() == 0 {
+                fail RecError.InvalidConfig { detail: "mp4a track requires non-empty AudioSpecificConfig" }
+            }
+        }
+    }
+}
+
+/// One sample of a fragment track run.
+@derive(Copy, Eq, Show)
+pub struct Fmp4Sample {
+    pub duration: u32
+    pub size: u32
+    pub flags: u32 = 0
+}
+
+/// Sample flags for a sync (key) sample.
+pub const FMP4_SAMPLE_FLAG_KEYFRAME: u32 = 0x0200_0000
+/// Sample flags for a non-sync (delta) sample.
+pub const FMP4_SAMPLE_FLAG_DELTA: u32 = 0x0101_0000
+
+/// One track's contribution to a `moof` + `mdat` fragment.
+@derive(Eq, Show)
+pub struct Fmp4FragmentTrack {
+    pub track_id: u32
+    pub base_decode_time: u64
+    pub samples: Vec<Fmp4Sample>
+    pub payload: Vec<u8>
+}
+
+pub fn Fmp4FragmentTrack.new(track_id: u32, base_decode_time: u64, samples: [Fmp4Sample], payload: [u8]) -> Fmp4FragmentTrack fails { RecError } {
+    if track_id == 0 {
+        fail RecError.InvalidConfig { detail: "fragment track id must be nonzero" }
+    }
+    if samples.len() == 0 {
+        fail RecError.InvalidConfig { detail: "fragment track run needs at least one sample" }
+    }
+    let sum: u64 = 0
+    for s in samples {
+        if s.duration == 0 {
+            fail RecError.InvalidConfig { detail: "fragment sample duration must be nonzero" }
+        }
+        sum += s.size.to_u64()
+    }
+    if sum != payload.len() {
+        fail RecError.InvalidConfig { detail: "fragment sample sizes do not sum to its payload length" }
+    }
+    Fmp4FragmentTrack { track_id, base_decode_time, samples: samples.to_vec(), payload: payload.to_vec() }
+}
+
+// --- Big-endian ISO BMFF box writer primitives ---
+
+priv fn begin_box(mut out: std.bytes.Bytes, kind: [u8; 4]) -> u64 {
+    let at = out.len()
+    out.push_u32_be(0)
+    out.push_bytes(kind)
+    at
+}
+
+priv fn end_box(mut out: std.bytes.Bytes, at: u64) {
+    let len = out.len() - at
+    out.put_u32_be(at, len.to_u32())
+}
+
+priv fn push_fullbox_header(mut out: std.bytes.Bytes, version: u8, flags: u32) {
+    out.push_byte(version)
+    out.push_u24_be(flags)
+}
+
+priv fn push_identity_matrix(mut out: std.bytes.Bytes) {
+    out.push_u32_be(0x0001_0000)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0x0001_0000)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0x4000_0000)
+}
+
+/// Builds the `ftyp` box (major brand isom, minor 512, compatible brands).
+pub fn build_ftyp() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32)
+    let at = begin_box(mut out, b"ftyp")
+    out.push_bytes(b"isom")
+    out.push_u32_be(512)
+    out.push_bytes(b"isom")
+    out.push_bytes(b"iso5")
+    out.push_bytes(b"iso6")
+    out.push_bytes(b"mp41")
+    end_box(mut out, at)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn append_mvhd(mut out: std.bytes.Bytes, timescale: u32, duration: u32, next_track_id: u32) {
+    let at = begin_box(mut out, b"mvhd")
+    push_fullbox_header(mut out, 0, 0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(timescale)
+    out.push_u32_be(duration)
+    out.push_u32_be(0x0001_0000)
+    out.push_u16_be(0x0100)
+    out.push_u16_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    push_identity_matrix(mut out)
+    let i: u64 = 0
+    while i < 6 {
+        out.push_u32_be(0)
+        i += 1
+    }
+    out.push_u32_be(next_track_id)
+    end_box(mut out, at)
+}
+
+priv fn append_tkhd(mut out: std.bytes.Bytes, t: Fmp4TrackConfig, duration: u32) {
+    let at = begin_box(mut out, b"tkhd")
+    push_fullbox_header(mut out, 0, 0x000007)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(t.track_id)
+    out.push_u32_be(0)
+    out.push_u32_be(duration)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    match t.kind {
+        .Audio => out.push_u16_be(0x0100)
+        .Video => out.push_u16_be(0)
+    }
+    out.push_u16_be(0)
+    push_identity_matrix(mut out)
+    out.push_u32_be((t.width.to_u32()) * 65_536)
+    out.push_u32_be((t.height.to_u32()) * 65_536)
+    end_box(mut out, at)
+}
+
+priv fn append_mdhd(mut out: std.bytes.Bytes, timescale: u32, duration: u32, language: u32) {
+    let at = begin_box(mut out, b"mdhd")
+    push_fullbox_header(mut out, 0, 0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(timescale)
+    out.push_u32_be(duration)
+    out.push_u16_be(language.to_u16())
+    out.push_u16_be(0)
+    end_box(mut out, at)
+}
+
+priv fn append_hdlr(mut out: std.bytes.Bytes, handler: [u8; 4], name: str) {
+    let at = begin_box(mut out, b"hdlr")
+    push_fullbox_header(mut out, 0, 0)
+    out.push_u32_be(0)
+    out.push_bytes(handler)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_str(name)
+    out.push_byte(0)
+    end_box(mut out, at)
+}
+
+priv fn append_vmhd(mut out: std.bytes.Bytes) {
+    let at = begin_box(mut out, b"vmhd")
+    push_fullbox_header(mut out, 0, 1)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    end_box(mut out, at)
+}
+
+priv fn append_smhd(mut out: std.bytes.Bytes) {
+    let at = begin_box(mut out, b"smhd")
+    push_fullbox_header(mut out, 0, 0)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    end_box(mut out, at)
+}
+
+priv fn append_dinf(mut out: std.bytes.Bytes) {
+    let at = begin_box(mut out, b"dinf")
+    let dref_at = begin_box(mut out, b"dref")
+    push_fullbox_header(mut out, 0, 0)
+    out.push_u32_be(1)
+    let url_at = begin_box(mut out, b"url ")
+    push_fullbox_header(mut out, 0, 1)
+    end_box(mut out, url_at)
+    end_box(mut out, dref_at)
+    end_box(mut out, at)
+}
+
+priv fn push_desc_len(mut out: std.bytes.Bytes, len: u64) {
+    if len < 128 {
+        out.push_byte(len.to_u8())
+    } else if len < 16_384 {
+        out.push_byte((0x80 | (len >> 7)).to_u8())
+        out.push_byte((len & 0x7F).to_u8())
+    } else {
+        out.push_byte((0x80 | ((len >> 14) & 0x7F)).to_u8())
+        out.push_byte((0x80 | ((len >> 7) & 0x7F)).to_u8())
+        out.push_byte((len & 0x7F).to_u8())
+    }
+}
+
+priv fn append_esds(mut out: std.bytes.Bytes, config: [u8]) {
+    let at = begin_box(mut out, b"esds")
+    push_fullbox_header(mut out, 0, 0)
+    let dsi_len = 2 + config.len()
+    let dcd_len = 13 + dsi_len
+    let es_len = 3 + dcd_len + 3
+    out.push_byte(0x03)
+    push_desc_len(mut out, es_len)
+    out.push_u16_be(0)
+    out.push_byte(0)
+    out.push_byte(0x04)
+    push_desc_len(mut out, dcd_len)
+    out.push_byte(0x40)
+    out.push_byte(0x15)
+    out.push_u24_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_byte(0x05)
+    push_desc_len(mut out, config.len())
+    out.push_bytes(config)
+    out.push_byte(0x06)
+    out.push_byte(1)
+    out.push_byte(0x02)
+    end_box(mut out, at)
+}
+
+priv fn append_avc1(mut out: std.bytes.Bytes, t: Fmp4TrackConfig) {
+    let at = begin_box(mut out, b"avc1")
+    let i: u64 = 0
+    while i < 6 {
+        out.push_byte(0)
+        i += 1
+    }
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u16_be(t.width.to_u16())
+    out.push_u16_be(t.height.to_u16())
+    out.push_u32_be(0x0048_0000)
+    out.push_u32_be(0x0048_0000)
+    out.push_u32_be(0)
+    out.push_u16_be(1)
+    let j: u64 = 0
+    while j < 32 {
+        out.push_byte(0)
+        j += 1
+    }
+    out.push_u16_be(0x0018)
+    out.push_u16_be(0xFFFF)
+    let avcc_at = begin_box(mut out, b"avcC")
+    out.push_bytes(t.config)
+    end_box(mut out, avcc_at)
+    end_box(mut out, at)
+}
+
+priv fn append_mp4a(mut out: std.bytes.Bytes, t: Fmp4TrackConfig) {
+    let at = begin_box(mut out, b"mp4a")
+    let i: u64 = 0
+    while i < 6 {
+        out.push_byte(0)
+        i += 1
+    }
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u32_be(0)
+    out.push_u16_be(t.channels.to_u16())
+    out.push_u16_be(16)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u32_be(t.sample_rate.to_u32() * 65_536)
+    append_esds(mut out, t.config)
+    end_box(mut out, at)
+}
+
+priv fn append_sowt(mut out: std.bytes.Bytes, t: Fmp4TrackConfig) {
+    let at = begin_box(mut out, b"sowt")
+    let i: u64 = 0
+    while i < 6 {
+        out.push_byte(0)
+        i += 1
+    }
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u32_be(0)
+    out.push_u16_be(t.channels.to_u16())
+    out.push_u16_be(16)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u32_be(t.sample_rate.to_u32() * 65_536)
+    end_box(mut out, at)
+}
+
+priv fn append_stsd(mut out: std.bytes.Bytes, t: Fmp4TrackConfig) {
+    let at = begin_box(mut out, b"stsd")
+    push_fullbox_header(mut out, 0, 0)
+    out.push_u32_be(1)
+    match t.kind {
+        .Video => append_avc1(mut out, t),
+        .Audio => match t.codec {
+            .Mp4a => append_mp4a(mut out, t),
+            .PcmS16Le => append_sowt(mut out, t),
+            .Avc1 => append_mp4a(mut out, t),
+        },
+    }
+    end_box(mut out, at)
+}
+
+priv fn append_empty_stts(mut out: std.bytes.Bytes) {
+    let at = begin_box(mut out, b"stts")
+    push_fullbox_header(mut out, 0, 0)
+    out.push_u32_be(0)
+    end_box(mut out, at)
+}
+
+priv fn append_empty_stsc(mut out: std.bytes.Bytes) {
+    let at = begin_box(mut out, b"stsc")
+    push_fullbox_header(mut out, 0, 0)
+    out.push_u32_be(0)
+    end_box(mut out, at)
+}
+
+priv fn append_empty_stsz(mut out: std.bytes.Bytes) {
+    let at = begin_box(mut out, b"stsz")
+    push_fullbox_header(mut out, 0, 0)
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    end_box(mut out, at)
+}
+
+priv fn append_empty_stco(mut out: std.bytes.Bytes) {
+    let at = begin_box(mut out, b"stco")
+    push_fullbox_header(mut out, 0, 0)
+    out.push_u32_be(0)
+    end_box(mut out, at)
+}
+
+priv fn append_stbl(mut out: std.bytes.Bytes, t: Fmp4TrackConfig) {
+    let at = begin_box(mut out, b"stbl")
+    append_stsd(mut out, t)
+    append_empty_stts(mut out)
+    append_empty_stsc(mut out)
+    append_empty_stsz(mut out)
+    append_empty_stco(mut out)
+    end_box(mut out, at)
+}
+
+priv fn append_minf(mut out: std.bytes.Bytes, t: Fmp4TrackConfig) {
+    let at = begin_box(mut out, b"minf")
+    match t.kind {
+        .Video => append_vmhd(mut out),
+        .Audio => append_smhd(mut out),
+    }
+    append_dinf(mut out)
+    append_stbl(mut out, t)
+    end_box(mut out, at)
+}
+
+priv fn append_mdia(mut out: std.bytes.Bytes, t: Fmp4TrackConfig) {
+    let at = begin_box(mut out, b"mdia")
+    append_mdhd(mut out, t.timescale, 0, t.language)
+    match t.kind {
+        .Video => append_hdlr(mut out, b"vide", "VideoHandler"),
+        .Audio => append_hdlr(mut out, b"soun", "SoundHandler"),
+    }
+    append_minf(mut out, t)
+    end_box(mut out, at)
+}
+
+priv fn append_trak(mut out: std.bytes.Bytes, t: Fmp4TrackConfig) {
+    let at = begin_box(mut out, b"trak")
+    append_tkhd(mut out, t, 0)
+    append_mdia(mut out, t)
+    end_box(mut out, at)
+}
+
+priv fn append_mvex(mut out: std.bytes.Bytes, tracks: [Fmp4TrackConfig]) {
+    let at = begin_box(mut out, b"mvex")
+    for t in tracks {
+        let trex_at = begin_box(mut out, b"trex")
+        push_fullbox_header(mut out, 0, 0)
+        out.push_u32_be(t.track_id)
+        out.push_u32_be(1)
+        out.push_u32_be(0)
+        out.push_u32_be(0)
+        out.push_u32_be(0)
+        end_box(mut out, trex_at)
+    }
+    end_box(mut out, at)
+}
+
+/// Builds the fragmented `moov` box: mvhd, one trak per track, and mvex/trex.
+pub fn build_moov(tracks: [Fmp4TrackConfig]) -> Vec<u8> fails { RecError } {
+    validate_tracks(tracks)?
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let at = begin_box(mut out, b"moov")
+    let next_track: u32 = 1
+    for t in tracks {
+        if t.track_id >= next_track { next_track = t.track_id + 1 }
+    }
+    append_mvhd(mut out, 1000, 0, next_track)
+    for t in tracks {
+        append_trak(mut out, t)
+    }
+    append_mvex(mut out, tracks)
+    end_box(mut out, at)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn validate_tracks(tracks: [Fmp4TrackConfig]) -> () fails { RecError } {
+    if tracks.len() == 0 || tracks.len() > MAX_FMP4_TRACKS {
+        fail RecError.InvalidConfig { detail: "FMP4 movie needs 1..=64 tracks" }
+    }
+    let i: u64 = 0
+    while i < tracks.len() {
+        tracks[i].validate()?
+        let j: u64 = 0
+        while j < i {
+            if tracks[j].track_id == tracks[i].track_id {
+                fail RecError.InvalidConfig { detail: "FMP4 track ids must be unique" }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+/// Builds the ftyp + moov init segment.
+pub fn build_init_segment(tracks: [Fmp4TrackConfig]) -> Vec<u8> fails { RecError } {
+    let ftyp = build_ftyp()
+    let moov = build_moov(tracks)?
+    let out = std.bytes.Bytes.with_capacity(ftyp.len() + moov.len())
+    out.push_bytes(ftyp)
+    out.push_bytes(moov)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn append_trun(mut out: std.bytes.Bytes, samples: [Fmp4Sample], data_offset: u32) {
+    let at = begin_box(mut out, b"trun")
+    push_fullbox_header(mut out, 0, 0x000701)
+    out.push_u32_be(samples.len().to_u32())
+    out.push_u32_be(data_offset)
+    for s in samples {
+        out.push_u32_be(s.duration)
+        out.push_u32_be(s.size)
+        out.push_u32_be(s.flags)
+    }
+    end_box(mut out, at)
+}
+
+priv fn build_moof_bytes(sequence_number: u32, tracks: [Fmp4FragmentTrack], offsets: [u64]) -> Vec<u8> fails { RecError } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let moof_at = begin_box(mut out, b"moof")
+    let mfhd_at = begin_box(mut out, b"mfhd")
+    push_fullbox_header(mut out, 0, 0)
+    out.push_u32_be(sequence_number)
+    end_box(mut out, mfhd_at)
+    let i: u64 = 0
+    while i < tracks.len() {
+        let tr = tracks[i]
+        let traf_at = begin_box(mut out, b"traf")
+        let tfhd_at = begin_box(mut out, b"tfhd")
+        push_fullbox_header(mut out, 0, 0x020000)
+        out.push_u32_be(tr.track_id)
+        end_box(mut out, tfhd_at)
+        let tfdt_at = begin_box(mut out, b"tfdt")
+        push_fullbox_header(mut out, 1, 0)
+        out.push_u64_be(tr.base_decode_time)
+        end_box(mut out, tfdt_at)
+        if offsets[i] > 2_147_483_647 {
+            fail RecError.SizeLimit { requested: offsets[i], limit: 2_147_483_647 }
+        }
+        append_trun(mut out, tr.samples, offsets[i].to_u32())
+        end_box(mut out, traf_at)
+        i += 1
+    }
+    end_box(mut out, moof_at)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds one complete fragmented MP4 unit: `moof` followed by `mdat`.
+pub fn build_fragment(sequence_number: u32, tracks: [Fmp4FragmentTrack]) -> Vec<u8> fails { RecError } {
+    if sequence_number == 0 {
+        fail RecError.InvalidConfig { detail: "fragment sequence number must be nonzero" }
+    }
+    if tracks.len() == 0 || tracks.len() > MAX_FMP4_TRACKS {
+        fail RecError.InvalidConfig { detail: "fragment needs 1..=64 tracks" }
+    }
+    let total_payload: u64 = 0
+    let i: u64 = 0
+    while i < tracks.len() {
+        let t = tracks[i]
+        if t.track_id == 0 {
+            fail RecError.InvalidConfig { detail: "fragment track id must be nonzero" }
+        }
+        if t.samples.len() == 0 {
+            fail RecError.InvalidConfig { detail: "fragment track run needs at least one sample" }
+        }
+        let sum: u64 = 0
+        for s in t.samples {
+            if s.duration == 0 {
+                fail RecError.InvalidConfig { detail: "fragment sample duration must be nonzero" }
+            }
+            sum += s.size.to_u64()
+        }
+        if sum != t.payload.len() {
+            fail RecError.InvalidConfig { detail: "fragment sample sizes do not match payload bytes" }
+        }
+        let j: u64 = 0
+        while j < i {
+            if tracks[j].track_id == t.track_id {
+                fail RecError.InvalidConfig { detail: "fragment track ids must be unique" }
+            }
+            j += 1
+        }
+        total_payload += sum
+        i += 1
+    }
+    let zero_offsets: Vec<u64> = Vec.with_capacity(tracks.len())
+    for _ in 0 .. tracks.len() { zero_offsets.push(0) }
+    let probe = build_moof_bytes(sequence_number, tracks, zero_offsets)?
+    let moof_len = probe.len()
+    let mdat_payload_base = moof_len + 8
+    let offsets: Vec<u64> = Vec.with_capacity(tracks.len())
+    let cursor: u64 = mdat_payload_base
+    for t in tracks {
+        offsets.push(cursor)
+        cursor += t.payload.len()
+    }
+    let moof = build_moof_bytes(sequence_number, tracks, offsets)?
+    if moof.len() != moof_len {
+        fail RecError.Malformed { detail: "moof length changed between offset passes" }
+    }
+    let out = std.bytes.Bytes.with_capacity(moof.len() + 8 + total_payload)
+    out.push_bytes(moof)
+    let mdat_at = begin_box(mut out, b"mdat")
+    for t in tracks {
+        out.push_bytes(t.payload)
+    }
+    end_box(mut out, mdat_at)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- Scanner / validation helper ---
+
+/// Top-level box span found by the scanner.
+@derive(Eq, Show)
+pub struct Fmp4BoxSpan {
+    pub kind: str
+    pub offset: u64
+    pub size: u64
+    pub header_size: u64
+}
+
+/// Track described by the init segment.
+@derive(Eq, Show)
+pub struct Fmp4TrackInfo {
+    pub track_id: u32
+    pub timescale: u32
+    pub handler: str
+    pub width: u64
+    pub height: u64
+}
+
+/// One parsed `traf` track run.
+@derive(Eq, Show)
+pub struct Fmp4TrunInfo {
+    pub track_id: u32
+    pub base_decode_time: u64
+    pub sample_count: u32
+    pub sample_sizes: Vec<u32>
+    pub sample_durations: Vec<u32>
+    pub sample_flags: Vec<u32>
+    pub data_offset: u64
+    pub sample_bytes: u64
+}
+
+/// One validated `moof` + `mdat` fragment.
+@derive(Eq, Show)
+pub struct Fmp4ParsedFragment {
+    pub offset: u64
+    pub length: u64
+    pub sequence_number: u32
+    pub tracks: Vec<Fmp4TrunInfo>
+    pub mdat_offset: u64
+    pub mdat_payload_offset: u64
+    pub mdat_payload_size: u64
+    pub trun_bytes: u64
+}
+
+/// Result of scanning a fragmented MP4 byte stream.
+@derive(Eq, Show)
+pub struct Fmp4ScanReport {
+    pub file_length: u64
+    pub boxes: Vec<Fmp4BoxSpan>
+    pub tracks: Vec<Fmp4TrackInfo>
+    pub fragments: Vec<Fmp4ParsedFragment>
+    pub error: Option<str>
+    pub valid_bytes: u64
+}
+
+priv struct BoxHeader {
+    pub kind: str
+    pub offset: u64
+    pub size: u64
+    pub header_size: u64
+}
+
+priv fn kind_at(bytes: [u8], at: u64) -> str {
+    std.bytes.to_str(bytes[at..at + 4]) ?? "????"
+}
+
+priv fn read_box_header(bytes: [u8], at: u64) -> BoxHeader fails { RecError } {
+    if at + 8 > bytes.len() {
+        fail RecError.Corrupt { offset: at, detail: "truncated box header" }
+    }
+    let size32 = std.bytes.load_u32_be(bytes, at).to_u64()
+    let kind = kind_at(bytes, at + 4)
+    if size32 == 1 {
+        if at + 16 > bytes.len() {
+            fail RecError.Corrupt { offset: at, detail: "truncated extended box header" }
+        }
+        let size64 = std.bytes.load_u64_be(bytes, at + 8)
+        if size64 < 16 {
+            fail RecError.Corrupt { offset: at, detail: "box size smaller than header" }
+        }
+        if size64 > bytes.len() - at {
+            fail RecError.Corrupt { offset: at, detail: "box extends past end of input" }
+        }
+        BoxHeader { kind, offset: at, size: size64, header_size: 16 }
+    } else {
+        let size: u64 = if size32 == 0 { bytes.len() - at } else { size32 }
+        if size < 8 {
+            fail RecError.Corrupt { offset: at, detail: "box size smaller than header" }
+        }
+        if size > bytes.len() - at {
+            fail RecError.Corrupt { offset: at, detail: "box extends past end of input" }
+        }
+        BoxHeader { kind, offset: at, size, header_size: 8 }
+    }
+}
+
+priv fn scan_children(bytes: [u8], start: u64, end: u64) -> Vec<BoxHeader> fails { RecError } {
+    let out: Vec<BoxHeader> = []
+    let at = start
+    while at < end {
+        let h = read_box_header(bytes, at)?
+        if at + h.size > end {
+            fail RecError.Corrupt { offset: at, detail: "child box escapes its parent" }
+        }
+        at += h.size
+        out.push(h)
+    }
+    if at != end {
+        fail RecError.Corrupt { offset: at, detail: "child boxes do not fill their parent" }
+    }
+    out
+}
+
+priv fn parse_tkhd(bytes: [u8], h: BoxHeader) -> (u32, u64, u64) fails { RecError } {
+    let payload = h.offset + h.header_size
+    let plen = h.size - h.header_size
+    if plen < 84 {
+        fail RecError.Corrupt { offset: h.offset, detail: "tkhd payload too short" }
+    }
+    let version = bytes[payload]
+    let track_id: u32 = if version == 1 {
+        if plen < 96 { fail RecError.Corrupt { offset: h.offset, detail: "tkhd v1 payload too short" } }
+        std.bytes.load_u32_be(bytes, payload + 20)
+    } else {
+        std.bytes.load_u32_be(bytes, payload + 12)
+    }
+    let width = std.bytes.load_u32_be(bytes, payload + plen - 8).to_u64() / 65_536
+    let height = std.bytes.load_u32_be(bytes, payload + plen - 4).to_u64() / 65_536
+    (track_id, width, height)
+}
+
+priv fn parse_mdhd(bytes: [u8], h: BoxHeader) -> u32 fails { RecError } {
+    let payload = h.offset + h.header_size
+    let plen = h.size - h.header_size
+    if plen < 24 { fail RecError.Corrupt { offset: h.offset, detail: "mdhd payload too short" } }
+    let version = bytes[payload]
+    if version == 1 {
+        if plen < 36 { fail RecError.Corrupt { offset: h.offset, detail: "mdhd v1 payload too short" } }
+        std.bytes.load_u32_be(bytes, payload + 20)
+    } else {
+        std.bytes.load_u32_be(bytes, payload + 12)
+    }
+}
+
+priv fn parse_hdlr(bytes: [u8], h: BoxHeader) -> str fails { RecError } {
+    let payload = h.offset + h.header_size
+    let plen = h.size - h.header_size
+    if plen < 12 { fail RecError.Corrupt { offset: h.offset, detail: "hdlr payload too short" } }
+    kind_at(bytes, payload + 8)
+}
+
+priv fn parse_moov_tracks(bytes: [u8], moov: BoxHeader) -> Vec<Fmp4TrackInfo> fails { RecError } {
+    let out: Vec<Fmp4TrackInfo> = []
+    let children = scan_children(bytes, moov.offset + moov.header_size, moov.offset + moov.size)?
+    for child in children {
+        if child.kind == "trak" {
+            let track_id: u32 = 0
+            let width: u64 = 0
+            let height: u64 = 0
+            let timescale: u32 = 0
+            let handler: str = ""
+            let trak_children = scan_children(bytes, child.offset + child.header_size, child.offset + child.size)?
+            for tc in trak_children {
+                if tc.kind == "tkhd" {
+                    let parsed = parse_tkhd(bytes, tc)?
+                    track_id = parsed.0
+                    width = parsed.1
+                    height = parsed.2
+                } else if tc.kind == "mdia" {
+                    let mdia_children = scan_children(bytes, tc.offset + tc.header_size, tc.offset + tc.size)?
+                    for mc in mdia_children {
+                        if mc.kind == "mdhd" {
+                            timescale = parse_mdhd(bytes, mc)?
+                        } else if mc.kind == "hdlr" {
+                            handler = parse_hdlr(bytes, mc)?
+                        }
+                    }
+                }
+            }
+            if track_id == 0 || timescale == 0 || handler.len() != 4 {
+                fail RecError.Corrupt { offset: child.offset, detail: "trak missing tkhd/mdhd/hdlr fields" }
+            }
+            out.push(Fmp4TrackInfo { track_id, timescale, handler, width, height })
+        }
+    }
+    out
+}
+
+priv struct ParsedTrun {
+    pub sample_count: u32
+    pub sizes: Vec<u32>
+    pub durations: Vec<u32>
+    pub flags: Vec<u32>
+    pub data_offset: u32
+}
+
+priv fn parse_trun(bytes: [u8], h: BoxHeader) -> ParsedTrun fails { RecError } {
+    let payload = h.offset + h.header_size
+    let plen = h.size - h.header_size
+    if plen < 8 { fail RecError.Corrupt { offset: h.offset, detail: "trun payload too short" } }
+    let flags = std.bytes.load_u24_be(bytes, payload + 1)
+    let count = std.bytes.load_u32_be(bytes, payload + 4)
+    let at = payload + 8
+    let end = h.offset + h.size
+    let data_offset: u32 = 0
+    let has_data_offset = (flags & 0x000001) != 0
+    let has_first_flags = (flags & 0x000004) != 0
+    let has_duration = (flags & 0x000100) != 0
+    let has_size = (flags & 0x000200) != 0
+    let has_flags = (flags & 0x000400) != 0
+    let has_cto = (flags & 0x000800) != 0
+    if has_data_offset {
+        if at + 4 > end { fail RecError.Corrupt { offset: h.offset, detail: "trun data_offset truncated" } }
+        data_offset = std.bytes.load_u32_be(bytes, at)
+        at += 4
+    }
+    if has_first_flags {
+        if at + 4 > end { fail RecError.Corrupt { offset: h.offset, detail: "trun first_sample_flags truncated" } }
+        at += 4
+    }
+    let sizes: Vec<u32> = Vec.with_capacity(count.to_u64())
+    let durations: Vec<u32> = Vec.with_capacity(count.to_u64())
+    let sample_flags: Vec<u32> = Vec.with_capacity(count.to_u64())
+    let i: u64 = 0
+    while i < count.to_u64() {
+        let duration: u32 = 0
+        let size: u32 = 0
+        let sflags: u32 = 0
+        if has_duration {
+            if at + 4 > end { fail RecError.Corrupt { offset: h.offset, detail: "trun duration truncated" } }
+            duration = std.bytes.load_u32_be(bytes, at)
+            at += 4
+        }
+        if has_size {
+            if at + 4 > end { fail RecError.Corrupt { offset: h.offset, detail: "trun size truncated" } }
+            size = std.bytes.load_u32_be(bytes, at)
+            at += 4
+        }
+        if has_flags {
+            if at + 4 > end { fail RecError.Corrupt { offset: h.offset, detail: "trun flags truncated" } }
+            sflags = std.bytes.load_u32_be(bytes, at)
+            at += 4
+        }
+        if has_cto {
+            if at + 4 > end { fail RecError.Corrupt { offset: h.offset, detail: "trun composition offset truncated" } }
+            at += 4
+        }
+        sizes.push(size)
+        durations.push(duration)
+        sample_flags.push(sflags)
+        i += 1
+    }
+    if at != end {
+        fail RecError.Corrupt { offset: h.offset, detail: "trun has trailing bytes" }
+    }
+    ParsedTrun { sample_count: count, sizes, durations, flags: sample_flags, data_offset }
+}
+
+priv struct ParsedMoof {
+    pub sequence_number: u32
+    pub tracks: Vec<Fmp4TrunInfo>
+}
+
+priv fn parse_moof(bytes: [u8], moof: BoxHeader) -> ParsedMoof fails { RecError } {
+    let sequence: u32 = 0
+    let tracks: Vec<Fmp4TrunInfo> = []
+    let children = scan_children(bytes, moof.offset + moof.header_size, moof.offset + moof.size)?
+    for child in children {
+        if child.kind == "mfhd" {
+            let payload = child.offset + child.header_size
+            let plen = child.size - child.header_size
+            if plen < 8 { fail RecError.Corrupt { offset: child.offset, detail: "mfhd payload too short" } }
+            sequence = std.bytes.load_u32_be(bytes, payload + 4)
+        } else if child.kind == "traf" {
+            let track_id: u32 = 0
+            let base_time: u64 = 0
+            let has_run = false
+            let run = ParsedTrun { sample_count: 0, sizes: [], durations: [], flags: [], data_offset: 0 }
+            let traf_children = scan_children(bytes, child.offset + child.header_size, child.offset + child.size)?
+            for tc in traf_children {
+                if tc.kind == "tfhd" {
+                    let payload = tc.offset + tc.header_size
+                    let plen = tc.size - tc.header_size
+                    if plen < 8 { fail RecError.Corrupt { offset: tc.offset, detail: "tfhd payload too short" } }
+                    track_id = std.bytes.load_u32_be(bytes, payload + 4)
+                } else if tc.kind == "tfdt" {
+                    let payload = tc.offset + tc.header_size
+                    let plen = tc.size - tc.header_size
+                    if plen < 8 { fail RecError.Corrupt { offset: tc.offset, detail: "tfdt payload too short" } }
+                    let version = bytes[payload]
+                    if version == 1 {
+                        if plen < 12 { fail RecError.Corrupt { offset: tc.offset, detail: "tfdt v1 payload too short" } }
+                        base_time = std.bytes.load_u64_be(bytes, payload + 4)
+                    } else {
+                        base_time = std.bytes.load_u32_be(bytes, payload + 4).to_u64()
+                    }
+                } else if tc.kind == "trun" {
+                    run = parse_trun(bytes, tc)?
+                    has_run = true
+                }
+            }
+            if track_id == 0 || !has_run {
+                fail RecError.Corrupt { offset: child.offset, detail: "traf missing tfhd/trun" }
+            }
+            let total: u64 = 0
+            for size in run.sizes {
+                total += size.to_u64()
+            }
+            tracks.push(Fmp4TrunInfo {
+                track_id,
+                base_decode_time: base_time,
+                sample_count: run.sample_count,
+                sample_sizes: run.sizes,
+                sample_durations: run.durations,
+                sample_flags: run.flags,
+                data_offset: run.data_offset.to_u64(),
+                sample_bytes: total,
+            })
+        }
+    }
+    if sequence == 0 {
+        fail RecError.Corrupt { offset: moof.offset, detail: "moof missing mfhd sequence number" }
+    }
+    ParsedMoof { sequence_number: sequence, tracks }
+}
+
+priv fn try_header(bytes: [u8], at: u64) -> Option<BoxHeader> {
+    try { .Some(read_box_header(bytes, at)?) } catch { _ => .None }
+}
+
+priv fn try_moov_tracks(bytes: [u8], h: BoxHeader) -> Option<Vec<Fmp4TrackInfo>> {
+    try { .Some(parse_moov_tracks(bytes, h)?) } catch { _ => .None }
+}
+
+priv fn try_moof(bytes: [u8], h: BoxHeader) -> Option<ParsedMoof> {
+    try { .Some(parse_moof(bytes, h)?) } catch { _ => .None }
+}
+
+/// Walks every top-level box, validates box sizes/overlaps, moov track headers,
+/// and each moof+mdat fragment's trun tables against the mdat payload bytes.
+pub fn scan_fmp4(bytes: [u8]) -> Fmp4ScanReport {
+    let boxes: Vec<Fmp4BoxSpan> = []
+    let tracks: Vec<Fmp4TrackInfo> = []
+    let fragments: Vec<Fmp4ParsedFragment> = []
+    let file_length = bytes.len()
+    let error: Option<str> = .None
+    let headers: Vec<BoxHeader> = []
+    let at: u64 = 0
+    while at < file_length {
+        let maybe = try_header(bytes, at)
+        let h = match maybe {
+            .Some(v) => v,
+            .None => {
+                error = .Some("truncated or invalid top-level box")
+                break
+            }
+        }
+        boxes.push(Fmp4BoxSpan { kind: h.kind.clone(), offset: h.offset, size: h.size, header_size: h.header_size })
+        at += h.size
+        headers.push(h)
+    }
+    if error is .None && at != file_length {
+        error = .Some("top-level boxes do not sum to file length")
+    }
+    // Parse moov tracks from every complete moov header.
+    let i: u64 = 0
+    while i < headers.len() {
+        let h = headers[i]
+        if h.kind == "moov" {
+            match try_moov_tracks(bytes, h) {
+                .Some(parsed) => { for t in move parsed { tracks.push(t) } },
+                .None => if error is .None { error = .Some("moov track header is malformed") },
+            }
+        }
+        i += 1
+    }
+    // Parse complete moof+mdat pairs; earlier complete fragments survive a torn tail.
+    let j: u64 = 0
+    while j < headers.len() {
+        let h = headers[j]
+        if h.kind == "moof" {
+            let parsed = match try_moof(bytes, h) {
+                .Some(p) => p,
+                .None => {
+                    if error is .None { error = .Some("moof box is malformed") }
+                    break
+                }
+            }
+            if j + 1 >= headers.len() {
+                if error is .None { error = .Some("moof is not followed by mdat") }
+                break
+            }
+            let mdat = headers[j + 1]
+            if !(mdat.kind == "mdat") {
+                if error is .None { error = .Some("moof is not followed by mdat") }
+                break
+            }
+            let payload_offset = mdat.offset + mdat.header_size
+            let payload_size = mdat.size - mdat.header_size
+            let total: u64 = 0
+            for tr in parsed.tracks {
+                total += tr.sample_bytes
+            }
+            if total != payload_size {
+                if error is .None { error = .Some("trun sample sizes do not match mdat payload size") }
+                break
+            }
+            let range_ok = true
+            let detail: str = ""
+            let k: u64 = 0
+            while k < parsed.tracks.len() {
+                let tr = parsed.tracks[k]
+                let abs = h.offset + tr.data_offset
+                if abs < payload_offset || abs > payload_offset + payload_size || tr.sample_bytes > payload_offset + payload_size - abs {
+                    range_ok = false
+                    detail = "trun data_offset escapes mdat payload"
+                    break
+                }
+                let m: u64 = k + 1
+                while m < parsed.tracks.len() {
+                    let other = parsed.tracks[m]
+                    let other_abs = h.offset + other.data_offset
+                    let a_end = abs + tr.sample_bytes
+                    let b_end = other_abs + other.sample_bytes
+                    if abs < b_end && other_abs < a_end {
+                        range_ok = false
+                        detail = "traf sample ranges overlap in mdat"
+                        break
+                    }
+                    m += 1
+                }
+                if !range_ok { break }
+                k += 1
+            }
+            if !range_ok {
+                if error is .None { error = .Some(detail) }
+                break
+            }
+            fragments.push(Fmp4ParsedFragment {
+                offset: h.offset,
+                length: h.size + mdat.size,
+                sequence_number: parsed.sequence_number,
+                tracks: parsed.tracks,
+                mdat_offset: mdat.offset,
+                mdat_payload_offset: payload_offset,
+                mdat_payload_size: payload_size,
+                trun_bytes: total,
+            })
+            j += 2
+        } else {
+            j += 1
+        }
+    }
+    let valid_bytes: u64 = if error is .Some(_) {
+        let v: u64 = 0
+        if fragments.len() > 0 {
+            let last = fragments[fragments.len() - 1]
+            v = last.offset + last.length
+        } else if tracks.len() > 0 {
+            let j2: u64 = 0
+            while j2 < headers.len() {
+                if headers[j2].kind == "moov" {
+                    v = headers[j2].offset + headers[j2].size
+                }
+                j2 += 1
+            }
+        } else {
+            v = 0
+        }
+        v
+    } else {
+        file_length
+    }
+    Fmp4ScanReport { file_length, boxes, tracks, fragments, error, valid_bytes }
+}
+
+/// Result of repairing a torn fragmented MP4 stream.
+@derive(Eq, Show)
+pub struct Fmp4Repair {
+    pub repaired: Vec<u8>
+    pub original_len: u64
+    pub truncated_bytes: u64
+    pub valid_bytes: u64
+    pub had_error: bool
+}
+
+/// Truncates a torn tail back to the last complete fragment (or init segment).
+pub fn repair_fmp4_bytes(bytes: [u8]) -> Fmp4Repair {
+    let report = scan_fmp4(bytes)
+    let valid = if report.error is .Some(_) { report.valid_bytes } else { report.file_length }
+    let repaired = bytes[0..valid].to_vec()
+    let had_error = report.error is .Some(_)
+    Fmp4Repair {
+        repaired,
+        original_len: report.file_length,
+        truncated_bytes: report.file_length - valid,
+        valid_bytes: valid,
+        had_error,
+    }
+}
+
+/// Returns true when the byte slice is a structurally valid fragmented MP4.
+pub fn validate_fmp4(bytes: [u8]) -> bool {
+    let report = scan_fmp4(bytes)
+    (report.error is .None) && report.boxes.len() > 0
+}

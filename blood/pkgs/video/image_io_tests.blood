@@ -1,0 +1,276 @@
+namespace freemix.video
+
+priv fn opaque_pattern_frame() -> FrameBuffer fails { VideoError } {
+    let pixels = [
+        10u8, 20, 30, 255, 40, 50, 60, 255,
+        70, 80, 90, 255, 100, 110, 120, 255,
+    ].to_vec()
+    FrameBuffer.from_packed(2, 2, move pixels)?
+}
+
+priv fn name_list(items: [str; 5]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(5)
+    let i: u64 = 0
+    while i < 5 {
+        out.push(items[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn image_package_ppm_roundtrip(ppm: [u8]) -> Option<Vec<u8>> {
+    try {
+        let img = image.decode(ppm, image.Caps.default())?
+        .Some(image.ppm_encode(img)?)
+    } catch {
+        _ => .None
+    }
+}
+
+test "sequence name parsing and formatting" {
+    let parsed = parse_sequence_name("shot_v2_0042.matte.png") ?? SequenceName { prefix: "", digits: "", infix: "", extension: "", number: 0 }
+    assert parsed.prefix == "shot_v2_"
+    assert parsed.digits == "0042"
+    assert parsed.infix == ".matte"
+    assert parsed.extension == "png"
+    assert parsed.number == 42
+    assert parsed.format() == "shot_v2_0042.matte.png"
+    let simple = parse_sequence_name("frame_9.PNG") ?? parsed
+    assert simple.number == 9 && simple.prefix == "frame_" && simple.infix == "" && simple.extension == "PNG"
+    assert parse_sequence_name("logo.png") is .None
+    assert parse_sequence_name("frame_.png") is .None
+    assert parse_sequence_name("frame_1234567890123456789.png") is .None
+    assert parse_sequence_name("frame_1.txt") is .None
+    assert is_still_file_name("clip.SVG") && !is_still_file_name(".png") && !is_still_file_name("notes.md")
+}
+
+test "sequence pattern parser formatter and roundtrip property" {
+    let p = parse_sequence_pattern("frame_%04d.png")?
+    assert p.prefix == "frame_" && p.padding == 4 && p.infix == "" && p.extension == "png"
+    assert format_sequence_pattern(p, 7) == "frame_0007.png"
+    assert format_sequence_pattern(p, 12_345) == "frame_12345.png"
+    let nested = parse_sequence_pattern("shot_%03d.matte.jpg")?
+    assert nested.prefix == "shot_" && nested.padding == 3 && nested.infix == ".matte" && nested.extension == "jpg"
+    assert format_sequence_pattern(nested, 9) == "shot_009.matte.jpg"
+    let parsed = parse_sequence_name(format_sequence_pattern(nested, 9)) ?? SequenceName { prefix: "", digits: "", infix: "", extension: "", number: 999 }
+    assert parsed.number == 9 && parsed.infix == ".matte" && parsed.extension == "jpg"
+    let short = parse_sequence_pattern("a_%d.tif")?
+    assert short.padding == 1 && format_sequence_pattern(short, 0) == "a_0.tif"
+
+    let no_pct = try { parse_sequence_pattern("frame_04d.png")?; false } catch { _ => true }
+    assert no_pct
+    let no_d = try { parse_sequence_pattern("frame_%04x.png")?; false } catch { _ => true }
+    assert no_d
+    let no_ext = try { parse_sequence_pattern("frame_%04d")?; false } catch { _ => true }
+    assert no_ext
+    let zero_pad = try { parse_sequence_pattern("frame_%00d.png")?; false } catch { _ => true }
+    assert zero_pad
+
+    let patterns: [str; 3] = ["frame_%04d.png", "a_%d.tif", "x%02d.y.png"]
+    let pi: u64 = 0
+    while pi < 3 {
+        let pat = parse_sequence_pattern(patterns[pi])?
+        let idx: u64 = 0
+        while idx < 250 {
+            let formatted = format_sequence_pattern(pat, idx)
+            let back = parse_sequence_name(formatted) ?? SequenceName { prefix: "", digits: "", infix: "", extension: "", number: 999_999 }
+            assert back.number == idx
+            assert back.prefix == pat.prefix
+            assert back.infix == pat.infix
+            assert back.extension == pat.extension
+            idx += 1
+        }
+        pi += 1
+    }
+}
+
+test "sequence discovery gap policies and padding" {
+    let names = name_list(["notes.txt", "sting_0001.png", "other_0001.png", "sting_0004.png", "sting_0002.png"])
+    let rejected = try { sequence_discover(names, "sting_0001.png", .Reject)?; false } catch { _ => true }
+    assert rejected
+    let held = sequence_discover(names, "sting_0001.png", .HoldPrevious)?
+    assert held.frame_count == 4 && held.files.len() == 3 && held.missing_numbers == 1
+    assert held.padding == .Fixed(4) && held.unrelated_images == 2
+    assert held.files[0].number == 1 && held.files[2].number == 4
+    assert held.file_index(0) == .Some(0)
+    assert held.file_index(2) == .Some(1)
+    assert held.file_index(3) == .Some(2)
+    assert held.file_index(4) is .None
+    let skipped = sequence_discover(names, "sting_0001.png", .Skip)?
+    assert skipped.frame_count == 3 && skipped.missing_numbers == 1
+    assert skipped.file_index(2) == .Some(2)
+    let missing_seed = try { sequence_discover(names, "sting_0003.png", .Skip)?; false } catch { _ => true }
+    assert missing_seed
+    let unnumbered = name_list(["notes.txt", "sting_0001.png", "other_0001.png", "sting_0004.png", "sting_0002.png"])
+    let unnumbered_seed = try { sequence_discover(unnumbered, "notes.txt", .Skip)?; false } catch { _ => true }
+    assert unnumbered_seed
+    let dup_names = name_list(["sting_1.png", "sting_001.png", "x", "y", "z"])
+    let dup = try { sequence_discover(dup_names, "sting_1.png", .Skip)?; false } catch { _ => true }
+    assert dup
+    let unpadded = name_list(["f_1.png", "f_2.png", "x", "y", "z"])
+    let seq = sequence_discover(unpadded, "f_1.png", .Skip)?
+    assert seq.padding == .Unpadded && seq.frame_count == 2
+}
+
+test "sequence clock honors rate, fractional output and end modes" {
+    let rate = freemix.types.FPS_30
+    let once = SequenceClock.new(rate, 4, .Once)?
+    assert once.position_at_output_frame(0, rate) is .Frame(0)
+    assert once.position_at_output_frame(3, rate) is .Frame(3)
+    assert once.position_at_output_frame(4, rate) is .Ended
+    let hold = SequenceClock.new(rate, 4, .Hold)?
+    assert hold.position_at_output_frame(4, rate) is .Frame(3)
+    let looping = SequenceClock.new(rate, 4, .Loop)?
+    assert looping.position_at_output_frame(5, rate) is .Frame(1)
+    let double = freemix.types.FrameRate.make(60, 1)?
+    assert once.position_at_output_frame(7, double) is .Frame(3)
+    assert once.position_at_output_frame(8, double) is .Ended
+    assert looping.position_at_output_frame(8, double) is .Frame(0)
+    assert once.output_frames_per_pass(double) == 8
+    assert once.position_at_ns(0) is .Frame(0)
+    assert once.position_at_ns(34_000_000) is .Frame(1)
+    assert once.position_at_ns(-1) is .BeforeStart
+    let upcoming = once.upcoming_frames(0, 2)
+    assert upcoming.len() == 3 && upcoming[0] == 0 && upcoming[2] == 2
+    let wrapped = looping.upcoming_frames(3, 2)
+    assert wrapped.len() == 3 && wrapped[0] == 3 && wrapped[1] == 0 && wrapped[2] == 1
+    let no_wrap = once.upcoming_frames(2, 5)
+    assert no_wrap.len() == 2 && no_wrap[1] == 3
+    let empty_err = try { SequenceClock.new(rate, 0, .Once)?; false } catch { _ => true }
+    assert empty_err
+}
+
+test "alpha coverage counts opaque and transparent pixels" {
+    let frame = FrameBuffer.from_packed(2, 2, move [255u8, 0, 0, 255, 0, 255, 0, 0, 1, 2, 3, 128, 4, 5, 6, 255].to_vec())?
+    let coverage = alpha_coverage(frame)?
+    assert coverage.opaque == 2 && coverage.transparent == 1 && coverage.total == 4
+    assert !coverage.is_fully_opaque()
+    let solid = FrameBuffer.solid(2, 1, Rgba8.white_opaque())?
+    assert alpha_coverage(solid)?.is_fully_opaque()
+}
+
+test "ppm encode decode and image package roundtrip" {
+    let frame = opaque_pattern_frame()?
+    let ppm = ppm_encode_rgba8(frame)?
+    assert ppm.len() == 23
+    assert ppm[0] == 'P' && ppm[1] == '6'
+    let (w, h, pixels) = ppm_decode_rgba8(ppm)?
+    assert w == 2 && h == 2
+    assert pixels[0] == 10 && pixels[1] == 20 && pixels[2] == 30 && pixels[3] == 255
+    assert pixels[12] == 100 && pixels[14] == 120
+    let via_package = image_package_ppm_roundtrip(ppm)
+    assert via_package is .Some(_)
+    if via_package is .Some(encoded) {
+        let (pw, ph, ppixels) = ppm_decode_rgba8(encoded)?
+        assert pw == 2 && ph == 2 && ppixels == pixels
+    }
+    let bad = try { ppm_decode_rgba8(b"P5\n1 1\n255\nA".to_vec())?; false } catch { _ => true }
+    assert bad
+    let short = try { ppm_decode_rgba8(b"P6\n2 2\n255\nAB".to_vec())?; false } catch { _ => true }
+    assert short
+}
+
+test "still decode png via image package and raw video conversion" {
+    let frame = opaque_pattern_frame()?
+    let png = png_encode_rgba8(frame.clone())?
+    assert png[0] == 0x89 && png[1] == 0x50 && png.len() > 8
+    assert sniff_still_format(png) == .Some(.Png)
+    let limits = StillDecodeLimits.default()
+    let still = decode_still(png, limits)?
+    assert still.format == .Png && still.frame.width == 2 && still.frame.height == 2
+    assert still.source_dimensions.width == 2 && still.source_dimensions.height == 2
+    assert still.frame.pixel(0, 0) == .Some(Rgba8.new(10, 20, 30, 255))
+    assert still.frame.pixel(1, 1) == .Some(Rgba8.new(100, 110, 120, 255))
+    assert still.frame.pixel(1, 0) == .Some(Rgba8.new(40, 50, 60, 255))
+    let placement = decode_still_for_output(png, limits, freemix.types.VideoDimensions { width: 4, height: 2 }, .Stretch)?
+    assert placement.frame.width == 4 && placement.frame.height == 2
+    let fmt = freemix.types.VideoFormat {
+        dims: freemix.types.VideoDimensions { width: 2, height: 2 },
+        rate: freemix.types.FPS_30,
+        pixel: .Rgba8,
+        scan: .Progressive,
+        color: freemix.types.BT709_LIMITED,
+    }
+    let raw = FrameBuffer.to_rgba8_raw(still.frame, fmt, 0, 33_000_000)?
+    assert raw.data.len() == 16 && raw.pts_ns == 0 && raw.format.pixel == .Rgba8
+    assert raw.data[0] == 10 && raw.data[2] == 30 && raw.data[3] == 255
+}
+
+test "png decode preserves straight alpha via image package" {
+    let frame = FrameBuffer.from_packed(2, 1, move [200u8, 100, 50, 128, 0, 0, 0, 0].to_vec())?
+    let png = png_encode_rgba8(frame)?
+    let still = decode_still(png, StillDecodeLimits.default())?
+    assert still.format == .Png && still.source_has_alpha
+    assert still.frame.pixel(0, 0) == .Some(Rgba8.new(200, 100, 50, 128))
+    assert still.frame.pixel(1, 0) == .Some(Rgba8.new(0, 0, 0, 0))
+    assert still.frame.width == 2 && still.frame.height == 1
+}
+
+test "still decode errors and bounds" {
+    let limits = StillDecodeLimits.default()
+    let empty_err = try { decode_still([], limits)?; false } catch { _ => true }
+    assert empty_err
+    let unsupported = try { decode_still(b"hello world".to_vec(), limits)?; false } catch { _ => true }
+    assert unsupported
+    let frame = opaque_pattern_frame()?
+    let png = png_encode_rgba8(frame)?
+    let bytes_limit = StillDecodeLimits { max_encoded_bytes: 1, ..limits }
+    let too_big = try { decode_still(png, bytes_limit)?; false } catch { _ => true }
+    assert too_big
+    let width_limit = StillDecodeLimits { max_width: 1, ..limits }
+    let too_wide = try { decode_still(png, width_limit)?; false } catch { _ => true }
+    assert too_wide
+    let dim_limit = StillDecodeLimits { max_decoded_rgba_bytes: 4, ..limits }
+    let too_many_bytes = try { decode_still(png, dim_limit)?; false } catch { _ => true }
+    assert too_many_bytes
+    let sniff_ppm = sniff_still_format(b"P6\n1 1\n255\nABC".to_vec())
+    assert sniff_ppm is .None
+}
+
+test "svg intrinsic size, policy and placeholder rendering" {
+    let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='4' height='3'><rect width='4' height='3'/></svg>".to_vec()
+    let (w, h) = svg_intrinsic_size(svg)?
+    assert w == 4 && h == 3
+    let vb = b"<svg viewBox=\"0 0 64 32\"></svg>".to_vec()
+    let (vw, vh) = svg_intrinsic_size(vb)?
+    assert vw == 64 && vh == 32
+    let plain = b"<svg></svg>".to_vec()
+    let (dw, dh) = svg_intrinsic_size(plain)?
+    assert dw == 300 && dh == 150
+    let policy = SvgRenderPolicy.default()
+    let placeholder = render_svg_placeholder(svg, 8, 6, policy)?
+    let again = render_svg_placeholder(svg, 8, 6, policy)?
+    assert placeholder == again
+    assert placeholder.pixel(0, 0) is .Some(_)
+    let corner = placeholder.pixel(0, 0) ?? Rgba8.transparent()
+    assert corner.a == 255
+    assert placeholder.pixel(4, 3) is .Some(_)
+    let different = render_svg_placeholder(b"<svg width='2' height='2'><circle/></svg>".to_vec(), 8, 6, policy)?
+    assert different != placeholder
+    let bad_href = b"<svg width='4' height='4'><image href='http://example.com/x.png'/></svg>".to_vec()
+    let refused = try { render_svg_placeholder(bad_href.clone(), 4, 4, policy)?; false } catch { _ => true }
+    assert refused
+    let lax = SvgRenderPolicy { allow_string_href: true, ..policy }
+    let allowed = render_svg_placeholder(bad_href, 4, 4, lax)?
+    assert allowed.width == 4
+    let data_href = b"<svg width='4' height='4'><image href='data:image/png;base64,xx'/></svg>".to_vec()
+    let no_embedded = SvgRenderPolicy { allow_embedded_raster: false, ..policy }
+    let data_refused = try { render_svg_placeholder(data_href.clone(), 4, 4, no_embedded)?; false } catch { _ => true }
+    assert data_refused
+    let data_ok = render_svg_placeholder(data_href, 4, 4, policy)?
+    assert data_ok.width == 4
+    let limit_policy = SvgRenderPolicy { max_width: 2, ..policy }
+    let too_wide = try { render_svg_placeholder(svg.clone(), 4, 4, limit_policy)?; false } catch { _ => true }
+    assert too_wide
+
+    let limits = StillDecodeLimits.default()
+    let still = decode_still(svg.clone(), limits)?
+    assert still.format == .Svg && still.source_dimensions.width == 4 && still.source_dimensions.height == 3
+    assert still.frame.width == 4 && still.frame.height == 3
+    let placed = decode_still_for_output(svg, limits, freemix.types.VideoDimensions { width: 8, height: 8 }, .Fit)?
+    assert placed.frame.width == 8 && placed.frame.height == 8
+    assert placed.frame.pixel(0, 0) == .Some(Rgba8.transparent())
+    let empty_bytes: Vec<u8> = []
+    let empty_svg = try { svg_intrinsic_size(empty_bytes)?; false } catch { _ => true }
+    assert empty_svg
+}

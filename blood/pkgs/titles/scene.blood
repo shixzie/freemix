@@ -1,0 +1,292 @@
+namespace freemix.titles
+
+/// One typed field update, applied atomically with the rest of its batch.
+@derive(Eq, Show, std.Json)
+pub struct FieldUpdate {
+    pub field: FieldId
+    pub value: FieldValue
+}
+
+pub fn FieldUpdate.new(field: FieldId, value: FieldValue) -> FieldUpdate {
+    FieldUpdate { field, value: value.clone() }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum UpdateError {
+    RevisionConflict { expected: u64, actual: u64 }
+    StaleField { field: FieldId, expected: u64, changed: u64 }
+    UnknownField(FieldId)
+    DuplicateField(FieldId)
+    TypeMismatch { field: FieldId, expected: FieldType, actual: FieldType }
+    EmptyImageAsset(FieldId)
+    TextTooLong { field: FieldId, chars: u64 }
+    ContentTooLarge { bytes: u64 }
+    RevisionExhausted
+}
+
+/// The typed, revisioned field values of one title, independent of layout.
+///
+/// Every template field has one value of its defined type. `revision` is an
+/// optimistic concurrency counter advancing once per accepted non-empty
+/// update; each field also records the title revision that last changed it,
+/// so edits to different fields made against the same revision all apply
+/// while a stale edit of a field someone else changed is refused.
+@derive(Eq, Show, std.Json)
+pub struct TitleFieldSet {
+    pub definitions: Vec<FieldDefinition>
+    pub values: Vec<FieldValue>
+    pub field_revisions: Vec<u64>
+    pub revision: u64
+}
+
+pub fn TitleFieldSet.from_template(template: TitleTemplate) -> TitleFieldSet {
+    let values: Vec<FieldValue> = []
+    let revisions: Vec<u64> = []
+    for field in template.fields {
+        values.push(field.default.clone())
+        revisions.push(0)
+    }
+    TitleFieldSet {
+        definitions: template.fields.clone(),
+        values,
+        field_revisions: revisions,
+        revision: 0,
+    }
+}
+
+pub fn TitleFieldSet.definitions(s: TitleFieldSet) -> Vec<FieldDefinition> {
+    s.definitions.clone()
+}
+
+pub fn TitleFieldSet.field_index(s: TitleFieldSet, field: FieldId) -> Option<u64> {
+    let i: u64 = 0
+    for definition in s.definitions {
+        if definition.id == field { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn TitleFieldSet.field_type(s: TitleFieldSet, field: FieldId) -> Option<FieldType> {
+    match s.field_index(field) {
+        .Some(i) => .Some(s.definitions[i].field_type())
+        .None => .None
+    }
+}
+
+pub fn TitleFieldSet.value(s: TitleFieldSet, field: FieldId) -> Option<FieldValue> {
+    match s.field_index(field) {
+        .Some(i) => .Some(s.values[i].clone())
+        .None => .None
+    }
+}
+
+pub fn TitleFieldSet.value_text(s: TitleFieldSet, field: FieldId) -> Option<str> {
+    match s.value(field) {
+        .Some(value) => value.display_text(),
+        .None => .None,
+    }
+}
+
+pub fn TitleFieldSet.color_value(s: TitleFieldSet, field: FieldId) -> Option<Color> {
+    match s.value(field) {
+        .Some(.Color(c)) => .Some(c)
+        _ => .None,
+    }
+}
+
+pub fn TitleFieldSet.image_asset(s: TitleFieldSet, field: FieldId) -> Option<str> {
+    match s.value(field) {
+        .Some(.Image(asset)) => .Some(asset),
+        _ => .None,
+    }
+}
+
+pub fn TitleFieldSet.field_revision(s: TitleFieldSet, field: FieldId) -> Option<u64> {
+    match s.field_index(field) {
+        .Some(i) => .Some(s.field_revisions[i]),
+        .None => .None,
+    }
+}
+
+pub fn TitleFieldSet.content_bytes(s: TitleFieldSet) -> u64 {
+    let total: u64 = 0
+    for value in s.values {
+        total = total.saturating_add(field_content_bytes(value.clone()))
+    }
+    total
+}
+
+pub fn TitleFieldSet.set_exposed(mut s: TitleFieldSet, field: FieldId, exposed: bool) -> bool {
+    let found = false
+    for definition in mut s.definitions {
+        if definition.id == field {
+            definition.exposed = exposed
+            found = true
+        }
+    }
+    found
+}
+
+fn check_value(field: FieldId, expected: FieldType, value: FieldValue) -> () fails { UpdateError } {
+    let actual = value.field_type()
+    if actual != expected {
+        fail UpdateError.TypeMismatch { field, expected, actual }
+    }
+    match value {
+        .Image(asset) if asset.trim().is_empty() => fail UpdateError.EmptyImageAsset(field)
+        .Text(text) => {
+            let chars = char_count(text)
+            if chars > MAX_TITLE_TEXT_CHARS {
+                fail UpdateError.TextTooLong { field, chars }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Atomically applies typed field updates made against `expected_revision`.
+pub fn TitleFieldSet.update(
+    mut s: TitleFieldSet,
+    expected_revision: u64,
+    updates: [FieldUpdate],
+) -> u64 fails { UpdateError } {
+    if expected_revision > s.revision {
+        fail UpdateError.RevisionConflict { expected: expected_revision, actual: s.revision }
+    }
+    if updates.len() == 0 {
+        return s.revision
+    }
+    let seen: Vec<FieldId> = []
+    for update in updates {
+        if seen.contains(update.field) {
+            fail UpdateError.DuplicateField(update.field)
+        }
+        seen.push(update.field)
+        let idx = match s.field_index(update.field) {
+            .Some(i) => i
+            .None => fail UpdateError.UnknownField(update.field)
+        }
+        let expected_type = s.definitions[idx].field_type()
+        check_value(update.field, expected_type, update.value.clone())?
+        let changed = s.field_revisions[idx]
+        if changed > expected_revision {
+            fail UpdateError.StaleField {
+                field: update.field,
+                expected: expected_revision,
+                changed,
+            }
+        }
+    }
+    // Final content size: replace each updated field's contribution once.
+    let bytes: u64 = s.content_bytes()
+    for update in updates {
+        let idx = s.field_index(update.field).unwrap_or(0)
+        let previous = field_content_bytes(s.values[idx].clone())
+        let next = field_content_bytes(update.value.clone())
+        bytes = bytes.saturating_sub(previous).saturating_add(next)
+    }
+    if bytes > MAX_TITLE_CONTENT_BYTES {
+        fail UpdateError.ContentTooLarge { bytes }
+    }
+    if s.revision == U64_MAX { fail UpdateError.RevisionExhausted }
+    let revision = s.revision + 1
+    for update in updates {
+        let idx = s.field_index(update.field).unwrap_or(0)
+        if s.values[idx] != update.value {
+            s.values[idx] = update.value.clone()
+            s.field_revisions[idx] = revision
+        }
+    }
+    s.revision = revision
+    revision
+}
+
+pub fn TitleFieldSet.update_one(
+    mut s: TitleFieldSet,
+    expected_revision: u64,
+    field: FieldId,
+    value: FieldValue,
+) -> u64 fails { UpdateError } {
+    let updates: Vec<FieldUpdate> = [FieldUpdate.new(field, value)]
+    s.update(expected_revision, updates)?
+}
+
+@derive(Eq, Show, std.Json)
+pub enum InstantiateError {
+    Invalid { errors: Vec<ValidationError> }
+}
+
+/// A live title instance: a template's design plus mutable field values.
+@derive(Eq, Show, std.Json)
+pub struct TitleScene {
+    pub id: TitleId
+    pub template_id: TemplateId
+    pub width: u32
+    pub height: u32
+    pub background: Color
+    pub fields: TitleFieldSet
+    pub elements: Vec<Element>
+    pub animation: TitleAnimation
+}
+
+pub fn TitleTemplate.instantiate(t: TitleTemplate, id: TitleId) -> TitleScene fails { InstantiateError } {
+    let errors = validate_template_structure(t)
+    if errors.len() > 0 {
+        fail InstantiateError.Invalid { errors }
+    }
+    TitleScene {
+        id,
+        template_id: t.id,
+        width: t.width,
+        height: t.height,
+        background: t.background,
+        fields: TitleFieldSet.from_template(t),
+        elements: t.elements.clone(),
+        animation: t.animation.clone(),
+    }
+}
+
+pub fn TitleScene.id(s: TitleScene) -> TitleId { s.id }
+pub fn TitleScene.template_id(s: TitleScene) -> TemplateId { s.template_id }
+pub fn TitleScene.width(s: TitleScene) -> u32 { s.width }
+pub fn TitleScene.height(s: TitleScene) -> u32 { s.height }
+pub fn TitleScene.background(s: TitleScene) -> Color { s.background }
+pub fn TitleScene.revision(s: TitleScene) -> u64 { s.fields.revision }
+pub fn TitleScene.field_set(s: TitleScene) -> TitleFieldSet { s.fields.clone() }
+pub fn TitleScene.value(s: TitleScene, field: FieldId) -> Option<FieldValue> { s.fields.value(field) }
+pub fn TitleScene.value_text(s: TitleScene, field: FieldId) -> Option<str> { s.fields.value_text(field) }
+pub fn TitleScene.animation(s: TitleScene) -> TitleAnimation { s.animation.clone() }
+
+pub fn TitleScene.element(s: TitleScene, id: ElementId) -> Option<Element> {
+    for element in s.elements {
+        if element.id == id { return .Some(element.clone()) }
+    }
+    .None
+}
+
+pub fn TitleScene.paint_order(s: TitleScene) -> Vec<ElementId> {
+    let order: Vec<ElementId> = []
+    for element in s.elements {
+        order.push(element.id)
+    }
+    sort_element_ids(mut order, s.elements.view_of())
+    order
+}
+
+pub fn TitleScene.update_fields(
+    mut s: TitleScene,
+    expected_revision: u64,
+    updates: [FieldUpdate],
+) -> u64 fails { UpdateError } {
+    s.fields.update(expected_revision, updates)?
+}
+
+pub fn TitleScene.update_field(
+    mut s: TitleScene,
+    expected_revision: u64,
+    field: FieldId,
+    value: FieldValue,
+) -> u64 fails { UpdateError } {
+    s.fields.update_one(expected_revision, field, value)?
+}

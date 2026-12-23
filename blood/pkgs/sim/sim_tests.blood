@@ -1,0 +1,917 @@
+namespace freemix.sim
+
+priv fn test_config(
+    sources: Vec<u64>,
+    rate: freemix.types.FrameRate,
+    sample_rate: u64,
+    channels: u64,
+    capacity: u64,
+    policy: OverflowPolicy,
+) -> PipelineConfig fails { SimError } {
+    let base = PipelineConfig.new(sources, rate, sample_rate, channels, capacity, policy)?
+    let quiet = base.quiet_small()
+    quiet
+}
+
+priv fn test_block(
+    planes: Vec<Vec<f32>>,
+    sample_rate: u64,
+    start_sample: u64,
+    end_sample: u64,
+    pts_ns: i64,
+) -> SimAudioBlock fails { SimError } {
+    SimAudioBlock.new(
+        planes.clone(),
+        sample_rate,
+        start_sample,
+        end_sample,
+        pts_ns,
+        SimMediaFlags.NONE,
+        1u64,
+        0u64,
+    )?
+}
+
+test "video frame encodes counter source marker and exact timestamps" {
+    let rate = freemix.types.FPS_2997
+    let f0 = sim_render_video_sized(0u64, rate, 64u64, 36u64, 7u64)?
+    let f1 = sim_render_video_sized(1001u64, rate, 64u64, 36u64, 7u64)?
+    assert sim_decode_frame_index(f0) == .Some(0u64)
+    assert sim_decode_frame_index(f1) == .Some(1001u64)
+    assert sim_decode_source_id(f0) == .Some(7u64)
+    assert f0.pts_ns == 0i64
+    assert f1.pts_ns == rate.pts_ns(1001u64)
+    assert f0.duration_ns == 33_366_666u64
+    assert f1.duration_ns.to_i64() == rate.pts_ns(1002u64) - rate.pts_ns(1001u64)
+    // 29.97 durations alternate, and cumulative PTS never drifts.
+    assert rate.pts_ns(1000u64) == 33_366_666_666i64
+    let (mx, my) = sim_marker_origin(1001u64, 64u64, 36u64)
+    let idx = (my * 64u64 + mx) * 4u64
+    assert f1.data[idx] == 255u8 && f1.data[idx + 1u64] == 255u8 && f1.data[idx + 2u64] == 255u8
+    // Distinct frames and repeated renders are digest-stable.
+    assert sim_video_digest(f0) != sim_video_digest(f1)
+    let f1_again = sim_render_video_sized(1001u64, rate, 64u64, 36u64, 7u64)?
+    assert sim_video_digest(f1) == sim_video_digest(f1_again)
+    assert f1 == f1_again
+    // One-byte pixel change flips the digest.
+    let mutated_data = f1.data.clone()
+    let mutated: freemix.types.RawVideo = freemix.types.RawVideo {
+        data: mutated_data,
+        format: f1.format,
+        pts_ns: f1.pts_ns,
+        duration_ns: f1.duration_ns,
+        keyframe: true,
+    }
+    let mid = (my * 64u64 + mx) * 4u64
+    // clone is a value copy; mutate through a new Vec built from it.
+    let bytes: Vec<u8> = Vec.with_capacity(mutated.data.len())
+    for i in 0..mutated.data.len() {
+        let v = mutated.data[i]
+        bytes.push(if i == mid { v ^ 1u8 } else { v })
+    }
+    let flipped: freemix.types.RawVideo = freemix.types.RawVideo {
+        data: bytes,
+        format: f1.format,
+        pts_ns: f1.pts_ns,
+        duration_ns: f1.duration_ns,
+        keyframe: true,
+    }
+    assert sim_video_digest(flipped) != sim_video_digest(f1)
+    let fmt = sim_video_format(64u64, 36u64, rate)
+    assert fmt.dims.width == 64u64 && fmt.dims.height == 36u64 && fmt.pixel == .Rgba8
+}
+
+test "sample allocation conservation property over rates and frame counts" (seed: u64, mut t: std.Tape) {
+    let r25 = freemix.types.FrameRate.make(25u64, 1u64)?
+    let r30 = freemix.types.FrameRate.make(30u64, 1u64)?
+    let r50 = freemix.types.FrameRate.make(50u64, 1u64)?
+    let r60 = freemix.types.FrameRate.make(60u64, 1u64)?
+    let r24 = freemix.types.FrameRate.make(24u64, 1u64)?
+    let rates: Vec<freemix.types.FrameRate> = [
+        r25,
+        r30,
+        r50,
+        r60,
+        r24,
+        freemix.types.FPS_2398,
+        freemix.types.FPS_2997,
+        freemix.types.FPS_5994,
+    ].to_vec()
+    for _ in 0..24u64 {
+        let idx = t.uint_span(0u64, rates.len() - 1u64)
+        let rate = rates[idx]
+        let frames = t.uint_span(0u64, 2_500u64)
+        let alloc = SimSampleAllocator.new(48_000u64, rate)?
+        let total = 0u64
+        let n: u64 = 0u64
+        while n < frames {
+            let s = alloc.next_samples()
+            total += s
+            // Each interval is either floor or ceil of the rational cadence.
+            let num = 48_000u64 * rate.den
+            assert s == num / rate.num || s == (num + rate.num - 1u64) / rate.num
+            n += 1u64
+        }
+        assert total == sim_samples_after(frames, 48_000u64, rate)
+        assert total == (frames * 48_000u64 * rate.den) / rate.num
+        assert alloc.allocated_samples() == total
+        assert alloc.allocated_frames() == frames
+    }
+    // Exact NTSC cadence: 48_000 * 1001 / 30_000 = 1601.6 samples/frame.
+    let ntsc = SimSampleAllocator.new(48_000u64, freemix.types.FPS_2997)?
+    assert ntsc.next_samples() == 1_601u64
+    assert ntsc.next_samples() == 1_602u64
+    let burst = SimSampleAllocator.new(48_000u64, freemix.types.FPS_2997)?
+    let sum = 0u64
+    let k: u64 = 0u64
+    while k < 1_000u64 {
+        sum += burst.next_samples()
+        k += 1u64
+    }
+    assert sum == 1_601_600u64
+    assert burst.allocated_samples() == 1_601_600u64
+    assert sim_samples_after(1_000u64, 48_000u64, freemix.types.FPS_2997) == 1_601_600u64
+    assert sim_samples_after(1_001u64, 48_000u64, freemix.types.FPS_2997) == 1_603_201u64
+}
+
+test "ntsc audio source conserves samples and phase across an underrun" {
+    let silent = SimTone.new(440.0f32, 0.0f32)
+    let tones: Vec<SimTone> = [silent].to_vec()
+    let clean = SimAudioSource.new(1u64, freemix.types.FPS_2997, 8_000u64, tones)?
+    let sum = 0u64
+    let frames: u64 = 0u64
+    while frames < 1_000u64 {
+        match clean.next_event()? {
+            .Block(block) => {
+                assert block.start_sample == sum
+                assert block.end_sample == sum + SimAudioBlock.sample_count(block)
+                assert SimAudioBlock.sample_count(block) == 266u64 || SimAudioBlock.sample_count(block) == 267u64
+                sum = block.end_sample
+            }
+            _ => assert false
+        }
+        frames += 1u64
+    }
+    assert sum == sim_samples_after(1_000u64, 8_000u64, freemix.types.FPS_2997)
+    assert sum == 266_933u64
+    assert SimAudioSource.cumulative_samples(clean) == sum
+
+    let clean2 = SimAudioSource.default(1u64, freemix.types.FPS_60, 48_000u64, 2u64)?
+    let events: Vec<FaultEvent> = [FaultEvent.audio_underrun(1u64, 1u64, 1u64)].to_vec()
+    let faulty0 = SimAudioSource.default(1u64, freemix.types.FPS_60, 48_000u64, 2u64)?
+    let faulty = faulty0.with_faults(FaultSchedule.from_events(events.view_of())?)
+    let c0: Vec<SimAudioBlock> = []
+    let c1: Vec<SimAudioBlock> = []
+    let c2: Vec<SimAudioBlock> = []
+    let c3: Vec<SimAudioBlock> = []
+    match clean2.next_event()? {
+        .Block(b) => { assert b.start_sample == 0u64 && b.end_sample == 800u64; c0.push(b) }
+        _ => assert false
+    }
+    match clean2.next_event()? {
+        .Block(b) => { assert b.start_sample == 800u64; c1.push(b) }
+        _ => assert false
+    }
+    match clean2.next_event()? {
+        .Block(b) => { assert b.start_sample == 1_600u64; c2.push(b) }
+        _ => assert false
+    }
+    match clean2.next_event()? {
+        .Block(b) => { assert b.start_sample == 2_400u64; c3.push(b) }
+        _ => assert false
+    }
+    let f0: Vec<SimAudioBlock> = []
+    let f2: Vec<SimAudioBlock> = []
+    match faulty.next_event()? {
+        .Block(b) => f0.push(b),
+        _ => assert false,
+    }
+    let underrun_start = 0u64
+    let underrun_end = 0u64
+    match faulty.next_event()? {
+        .Underrun { start_sample, end_sample, .. } => {
+            assert start_sample == 800u64 && end_sample == 1_600u64
+            underrun_start = start_sample
+            underrun_end = end_sample
+        }
+        _ => assert false,
+    }
+    assert underrun_start == 800u64 && underrun_end == 1_600u64
+    match faulty.next_event()? {
+        .Block(b) => {
+            assert b.start_sample == 1_600u64 && b.end_sample == 2_400u64
+            assert b.flags.contains(SimMediaFlags.DISCONTINUITY)
+            // Phase-continuous: the generator advanced through the underrun,
+            // so frame 2 is bit-identical to the clean source's frame 2.
+            assert b.planes == c2[0u64].planes
+            f2.push(b)
+        }
+        _ => assert false,
+    }
+    match faulty.next_event()? {
+        .Block(b) => {
+            assert b.start_sample == 2_400u64
+            assert b.flags.is_empty()
+            assert b.planes == c3[0u64].planes
+        }
+        _ => assert false,
+    }
+    assert SimAudioSource.cumulative_samples(faulty) == 3_200u64
+    assert f0.len() == 1u64 && f2.len() == 1u64
+}
+
+test "audio mixer applies per-channel gain clips and interleaves" {
+    let p0: Vec<f32> = [1.0f32, -1.0f32, 0.5f32].to_vec()
+    let p1: Vec<f32> = [0.25f32, 0.25f32, 0.25f32].to_vec()
+    let planes: Vec<Vec<f32>> = [p0.clone(), p1.clone()].to_vec()
+    let inter = sim_interleave_planes(planes.view_of())?
+    assert inter.len() == 6u64
+    assert inter[0u64] == 1.0f32 && inter[1u64] == 0.25f32
+    assert inter[2u64] == -1.0f32 && inter[3u64] == 0.25f32
+    let back = sim_deinterleave(inter.view_of(), 2u64)?
+    assert back.len() == 2u64
+    assert back[0u64] == p0 && back[1u64] == p1
+
+    let target: Vec<f32> = [0.9f32, -0.9f32, 0.0f32].to_vec()
+    let tslice: [f32] = target.slice_mut(0u64, 3u64)
+    let stats = sim_mix_plane_into_clipped(mut tslice, p0.view_of(), 0.5f32)
+    assert stats.samples_mixed == 3u64
+    assert stats.clipped_samples == 2u64
+    assert stats.peak_abs > 1.3f32 && stats.peak_abs < 1.5f32
+    assert target[0u64] == 1.0f32 && target[1u64] == -1.0f32 && target[2u64] == 0.25f32
+
+    let scaled: Vec<f32> = [0.6f32, -0.6f32].to_vec()
+    let sslice: [f32] = scaled.slice_mut(0u64, 2u64)
+    let ss = sim_scale_plane_clipped(mut sslice, 2.0f32)
+    assert ss.samples_mixed == 2u64 && ss.clipped_samples == 2u64
+    assert scaled[0u64] == 1.0f32 && scaled[1u64] == -1.0f32
+
+    let a = test_block([[0.5f32, 0.5f32].to_vec(), [0.5f32, 0.5f32].to_vec()].to_vec(), 48_000u64, 0u64, 2u64, 0i64)?
+    let b = test_block([[0.5f32, 0.5f32].to_vec(), [0.5f32, 0.5f32].to_vec()].to_vec(), 48_000u64, 0u64, 2u64, 0i64)?
+    let gains: Vec<f32> = [1.0f32, 0.5f32].to_vec()
+    let mixed = sim_mix_audio_blocks(a, .Some(b), 1u64, 2u64, gains.view_of())?
+    assert mixed.planes[0u64] == [0.5f32, 0.5f32].to_vec()
+    assert mixed.planes[1u64] == [0.25f32, 0.25f32].to_vec()
+
+    let raw = SimAudioBlock.to_raw(mixed)
+    assert raw.channels == 2u64 && raw.sample_rate == 48_000u64
+    assert raw.samples.len() == 4u64
+    let restored = sim_audio_block_from_raw(raw, 0u64, 2u64, SimMediaFlags.NONE, 1u64, 0u64)?
+    assert restored.planes == mixed.planes
+    assert sim_raw_audio_digest(raw) != 0u64
+}
+
+test "pipeline runs deterministically and is sensitive to frame drops" {
+    let scenario = SimScenario.clean_60fps()?
+    let p1 = SimPipeline.new(scenario.config.clone(), scenario.faults.clone())?
+    p1.start()?
+    let s1 = p1.run_frames(90u64)?
+    let p2 = SimPipeline.new(scenario.config.clone(), scenario.faults.clone())?
+    p2.start()?
+    let s2 = p2.run_frames(90u64)?
+    assert s1 == s2
+    assert s1.frames_ticked == 90u64
+    assert s1.video_emitted == 90u64
+    assert s1.audio_emitted == 90u64
+    assert s1.video_stream_digest == s2.video_stream_digest
+    assert s1.audio_stream_digest == s2.audio_stream_digest
+    assert s1.video_stream_digest != SIM_FNV_OFFSET
+    assert p1.video_sink_digest() == p2.video_sink_digest()
+    assert p1.audio_sink_digest() == p2.audio_sink_digest()
+    let vt = p1.video_sink_telemetry()
+    assert vt.received == 90u64 && vt.accepted == 90u64 && vt.dropped_oldest == 82u64
+    assert vt.high_watermark == 8u64
+    assert p1.video_sink_len() == 8u64
+    assert p1.video_sink_digest() == p1.video_sink_received_digest()
+    let frames = p1.video_frames()
+    assert frames.len() == 8u64
+    let prev_pts = -1i64
+    for i in 0..frames.len() {
+        assert frames[i].frame.pts_ns > prev_pts
+        prev_pts = frames[i].frame.pts_ns
+        assert sim_decode_frame_index(frames[i].frame) == .Some(frames[i].source_frame_index)
+    }
+
+    // Same configuration with two dropped frames: digest changes, PTS stays monotonic.
+    let drop_events: Vec<FaultEvent> = [FaultEvent.drop_video(30u64, 1u64, 2u64)].to_vec()
+    let faults = FaultSchedule.from_events(drop_events.view_of())?
+    let q = SimPipeline.new(scenario.config.clone(), faults)?
+    q.start()?
+    let sq = q.run_frames(90u64)?
+    assert sq.video_dropped == 2u64
+    assert sq.video_emitted == 88u64
+    assert sq.frames_ticked == 90u64
+    assert sq.video_stream_digest != s1.video_stream_digest
+    assert sq.audio_stream_digest == s1.audio_stream_digest
+    // Every emitted frame's source index is strictly increasing; dropped frames absent.
+    let emitted = q.video_frames()
+    assert emitted.len() == 8u64
+    let last_emitted_index = emitted[emitted.len() - 1u64].source_frame_index
+    assert last_emitted_index == 89u64
+    let contains_dropped = false
+    for f in emitted {
+        if f.source_frame_index == 30u64 || f.source_frame_index == 31u64 {
+            contains_dropped = true
+        }
+    }
+    assert !contains_dropped
+}
+
+test "pipeline determinism property across tape seeds" (seed: u64, mut t: std.Tape) {
+    for _ in 0..3u64 {
+        let frames = t.uint_span(2u64, 10u64)
+        let capacity = t.uint_span(1u64, 6u64)
+        let channels = t.uint_span(1u64, 2u64)
+        let policy = if t.uint_span(0u64, 2u64) == 0u64 {
+            OverflowPolicy.DropOldest
+        } else if t.uint_span(0u64, 1u64) == 0u64 {
+            OverflowPolicy.DropNewest
+        } else {
+            OverflowPolicy.Reject
+        }
+        let cfg = test_config([1u64].to_vec(), freemix.types.FPS_60, 48_000u64, channels, capacity, policy)?
+        let faults = if t.uint_span(0u64, 1u64) == 0u64 {
+            FaultSchedule.empty()
+        } else {
+            let events: Vec<FaultEvent> = [
+                FaultEvent.drop_video(t.uint_span(0u64, 10u64), 1u64, 1u64),
+            ].to_vec()
+            FaultSchedule.from_events(events.view_of())?
+        }
+        let a = SimPipeline.new(cfg.clone(), faults.clone())?
+        a.start()?
+        let sa = a.run_frames(frames)?
+        let b = SimPipeline.new(cfg.clone(), faults.clone())?
+        b.start()?
+        let sb = b.run_frames(frames)?
+        assert sa == sb
+        assert a.video_sink_digest() == b.video_sink_digest()
+        assert a.audio_sink_digest() == b.audio_sink_digest()
+        assert a.video_sink_len() <= capacity
+        assert a.audio_sink_len() <= capacity
+    }
+}
+
+test "bounded sinks stay bounded under sustained input and enforce policies" {
+    let sink = CollectingSink.new<u64>(8u64, .DropOldest)?
+    let i: u64 = 0u64
+    while i < 800u64 {
+        let outcome = sink.collect(i)
+        let ok = match outcome {
+            .Ok(.Collected) => true,
+            .Ok(.DroppedOldest(_)) => true,
+            .Ok(.DroppedNewest(_)) => false,
+            .Err(_) => false,
+        }
+        assert ok
+        assert sink.len() <= 8u64
+        i += 1u64
+    }
+    let t = sink.telemetry()
+    assert t.received == 800u64 && t.accepted == 800u64
+    assert t.dropped_oldest == 792u64 && t.dropped_newest == 0u64 && t.rejected == 0u64
+    assert t.high_watermark == 8u64 && t.dropped() == 792u64
+    assert sink.len() == 8u64
+    let items = CollectingSink.cloned_items(sink)
+    assert items.len() == 8u64
+    assert items[0u64] == 792u64 && items[7u64] == 799u64
+
+    let drop_newest = CollectingSink.new<u64>(8u64, .DropNewest)?
+    let j: u64 = 0u64
+    while j < 80u64 {
+        let _ = drop_newest.collect(j)
+        assert drop_newest.len() <= 8u64
+        j += 1u64
+    }
+    let tn = drop_newest.telemetry()
+    assert tn.accepted == 8u64 && tn.dropped_newest == 72u64 && tn.high_watermark == 8u64
+    let kept = CollectingSink.cloned_items(drop_newest)
+    assert kept[0u64] == 0u64 && kept[7u64] == 7u64
+
+    let reject = CollectingSink.new<u64>(8u64, .Reject)?
+    let rejected = 0u64
+    let k: u64 = 0u64
+    while k < 12u64 {
+        let ok = match reject.collect(k) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        assert reject.len() <= 8u64
+        if !ok { rejected += 1u64 }
+        k += 1u64
+    }
+    assert rejected == 4u64
+    let tr = reject.telemetry()
+    assert tr.accepted == 8u64 && tr.rejected == 4u64 && tr.high_watermark == 8u64
+    // Rejected items keep ownership in CollectError.Full.
+    let full = match reject.collect(99u64) {
+        .Err(.Full(item)) => item == 99u64,
+        _ => false,
+    }
+    assert full
+
+    let zero_refused: bool = try {
+        let _ = CollectingSink.new<u64>(0u64, .Reject)?
+        false
+    } catch {
+        SimError.ZeroCapacity => true,
+        _ => false,
+    }
+    assert zero_refused
+
+    // Typed video sink: 10x capacity input, bounded, deterministic digest.
+    let vs1 = SimVideoSink.new(8u64, .DropOldest)?
+    let vs2 = SimVideoSink.new(8u64, .DropOldest)?
+    let m: u64 = 0u64
+    while m < 80u64 {
+        let raw = sim_render_video_sized(m, freemix.types.FPS_60, 32u64, 8u64, 1u64)?
+        let p1 = SimProgramFrame {
+            frame: raw.clone(),
+            flags: SimMediaFlags.NONE,
+            source_id: 1u64,
+            source_frame_index: m,
+            secondary_source: 0u64,
+            composite: false,
+        }
+        let p2 = SimProgramFrame {
+            frame: raw,
+            flags: SimMediaFlags.NONE,
+            source_id: 1u64,
+            source_frame_index: m,
+            secondary_source: 0u64,
+            composite: false,
+        }
+        let _ = vs1.collect(move p1)
+        let _ = vs2.collect(move p2)
+        assert SimVideoSink.len(vs1) <= 8u64
+        m += 1u64
+    }
+    let vtel = SimVideoSink.telemetry(vs1)
+    assert vtel.received == 80u64 && vtel.dropped_oldest == 72u64 && vtel.high_watermark == 8u64
+    assert SimVideoSink.len(vs1) == 8u64
+    assert SimVideoSink.accepted_digest(vs1) == SimVideoSink.accepted_digest(vs2)
+    assert SimVideoSink.received_digest(vs1) == SimVideoSink.received_digest(vs2)
+    let tail = SimVideoSink.frames(vs1)
+    assert tail.len() == 8u64 && tail[0u64].source_frame_index == 72u64
+    assert SimVideoSink.newest_pts(vs1) == .Some(freemix.types.FPS_60.pts_ns(79u64))
+}
+
+test "fault schedules sort validate and resolve priorities" {
+    let events: Vec<FaultEvent> = [
+        FaultEvent.stall(20u64, 1u64, 3u64),
+        FaultEvent.drop_video(10u64, 1u64, 5u64),
+        FaultEvent.disconnect(30u64, 1u64, 0u64),
+        FaultEvent.recover(40u64, 1u64),
+    ].to_vec()
+    let s1 = FaultSchedule.from_events(events.view_of())?
+    let sorted_events: Vec<FaultEvent> = [
+        FaultEvent.drop_video(10u64, 1u64, 5u64),
+        FaultEvent.stall(20u64, 1u64, 3u64),
+        FaultEvent.disconnect(30u64, 1u64, 0u64),
+        FaultEvent.recover(40u64, 1u64),
+    ].to_vec()
+    let s2 = FaultSchedule.from_events(sorted_events.view_of())?
+    assert s1 == s2
+    let evs = FaultSchedule.events(s1)
+    assert evs[0u64].at_frame == 10u64
+    assert evs[1u64].at_frame == 20u64
+    assert evs[2u64].at_frame == 30u64
+    assert evs[3u64].at_frame == 40u64
+    assert FaultSchedule.active(s1, 1u64, 10u64).drop_video()
+    assert FaultSchedule.active(s1, 1u64, 14u64).drop_video()
+    assert !FaultSchedule.active(s1, 1u64, 15u64).any()
+    assert FaultSchedule.active(s1, 1u64, 20u64).stall()
+    assert FaultSchedule.active(s1, 1u64, 22u64).stall()
+    assert FaultSchedule.active(s1, 1u64, 30u64).disconnected()
+    assert FaultSchedule.active(s1, 1u64, 39u64).disconnected()
+    assert !FaultSchedule.active(s1, 1u64, 40u64).any()
+    assert !FaultSchedule.active(s1, 1u64, 999_999_999u64).any()
+    assert !FaultSchedule.active(s1, 9u64, 12u64).any()
+    assert FaultSchedule.sources(s1) == [1u64].to_vec()
+    assert FaultSchedule.len(s1) == 4u64
+
+    // Higher priority wins an overlap; lower priority resumes afterwards.
+    let high: Vec<FaultEvent> = [
+        FaultEvent.drop_video(10u64, 1u64, 5u64),
+        FaultEvent.with_priority(FaultEvent.stall(12u64, 1u64, 2u64), 99u64),
+    ].to_vec()
+    let sp = FaultSchedule.from_events(high.view_of())?
+    assert FaultSchedule.active(sp, 1u64, 10u64).drop_video()
+    assert FaultSchedule.active(sp, 1u64, 12u64).stall()
+    assert FaultSchedule.active(sp, 1u64, 13u64).stall()
+    assert FaultSchedule.active(sp, 1u64, 14u64).drop_video()
+    assert !FaultSchedule.active(sp, 1u64, 15u64).any()
+
+    // Validation failures.
+    let bad_source: bool = try {
+        let ev: Vec<FaultEvent> = [FaultEvent.drop_video(0u64, 0u64, 1u64)].to_vec()
+        let _ = FaultSchedule.from_events(ev.view_of())?
+        false
+    } catch {
+        SimError.InvalidSource { source: s } => s == 0u64,
+        _ => false,
+    }
+    assert bad_source
+    let bad_recover_duration: bool = try {
+        let ev: Vec<FaultEvent> = [FaultEvent.new(0u64, 1u64, .Recover, 1u64, 1u64)].to_vec()
+        let _ = FaultSchedule.from_events(ev.view_of())?
+        false
+    } catch {
+        SimError.InvalidFaultDuration { source: s, .. } => s == 1u64,
+        _ => false,
+    }
+    assert bad_recover_duration
+    let unclosed: bool = try {
+        let ev: Vec<FaultEvent> = [FaultEvent.disconnect(5u64, 1u64, 0u64)].to_vec()
+        let _ = FaultSchedule.from_events(ev.view_of())?
+        false
+    } catch {
+        SimError.UnclosedFault { source: s, at_frame: f } => s == 1u64 && f == 5u64,
+        _ => false,
+    }
+    assert unclosed
+    let orphan: bool = try {
+        let ev: Vec<FaultEvent> = [
+            FaultEvent.drop_video(2u64, 1u64, 2u64),
+            FaultEvent.recover(10u64, 1u64),
+        ].to_vec()
+        let _ = FaultSchedule.from_events(ev.view_of())?
+        false
+    } catch {
+        SimError.OrphanRecover { source: s, at_frame: f } => s == 1u64 && f == 10u64,
+        _ => false,
+    }
+    assert orphan
+    let overlap: bool = try {
+        let ev: Vec<FaultEvent> = [
+            FaultEvent.drop_video(10u64, 1u64, 5u64),
+            FaultEvent.stall(12u64, 1u64, 5u64),
+        ].to_vec()
+        let _ = FaultSchedule.from_events(ev.view_of())?
+        false
+    } catch {
+        SimError.FaultOverlap { source: s, at_frame: f } => s == 1u64 && f == 12u64,
+        _ => false,
+    }
+    assert overlap
+    let overflow: bool = try {
+        let ev: Vec<FaultEvent> = [FaultEvent.drop_video(std.u64.MAX, 1u64, 1u64)].to_vec()
+        let _ = FaultSchedule.from_events(ev.view_of())?
+        false
+    } catch {
+        SimError.TimelineOverflow => true,
+        _ => false,
+    }
+    assert overflow
+}
+
+test "fault injection recovery freezes drops and resumes monotonically" {
+    let scenario = SimScenario.intermittent_dropouts()?
+    let cfg = scenario.config.clone()
+    cfg.sink_capacity = 128u64
+    let pipe = SimPipeline.new(cfg, scenario.faults.clone())?
+    pipe.start()?
+    let stats = pipe.run_frames(120u64)?
+    assert stats.frames_ticked == 120u64
+    assert stats.video_dropped == 3u64
+    assert stats.video_disconnected == 12u64
+    assert stats.video_frozen == 4u64
+    assert stats.video_corrupted == 2u64
+    assert stats.audio_underruns == 2u64
+    assert stats.audio_disconnected == 12u64
+    assert stats.video_emitted == 105u64
+    assert stats.audio_emitted == 120u64
+    assert stats.video_emitted + stats.video_dropped + stats.video_disconnected == stats.frames_ticked
+    assert SimPipeline.video_source_sequence(pipe, 1u64) == .Some(120u64)
+    assert SimPipeline.video_source_sequence(pipe, 2u64) == .Some(120u64)
+    let audio_samples = SimPipeline.audio_source_samples(pipe, 1u64)
+    assert audio_samples == .Some(96_000u64)
+    assert pipe.audio_sink_received_digest() != SIM_FNV_OFFSET
+
+    // Video frames retained in the sink: PTS strictly increases and never rewinds.
+    let frames = pipe.video_frames()
+    assert frames.len() == 105u64
+    let prev_pts = -1i64
+    let prev_live_index = 0u64
+    let have_live = false
+    let recovered_disc_seen = false
+    let recovered_clean_seen = false
+    for i in 0..frames.len() {
+        let f = frames[i]
+        assert f.frame.pts_ns > prev_pts
+        prev_pts = f.frame.pts_ns
+        if f.flags.contains(SimMediaFlags.FROZEN) {
+            // Frozen frames repeat frame 19's picture (the last before stall) with fresh timing.
+            assert sim_decode_frame_index(f.frame) == .Some(19u64)
+        } else {
+            assert sim_decode_frame_index(f.frame) == .Some(f.source_frame_index)
+        }
+        if !f.flags.contains(SimMediaFlags.FROZEN) {
+            if have_live {
+                assert f.source_frame_index > prev_live_index
+            }
+            prev_live_index = f.source_frame_index
+            have_live = true
+        }
+        if f.source_frame_index == 72u64 {
+            assert f.flags.contains(SimMediaFlags.DISCONTINUITY)
+            assert !f.flags.contains(SimMediaFlags.CORRUPTED)
+            assert !f.flags.contains(SimMediaFlags.FROZEN)
+            recovered_disc_seen = true
+        }
+        if f.source_frame_index == 73u64 {
+            assert f.flags.is_empty()
+            recovered_clean_seen = true
+        }
+    }
+    assert have_live
+    assert recovered_disc_seen && recovered_clean_seen
+    // Corrupted frames carry the corruption flag.
+    let corrupted = 0u64
+    for f in frames {
+        if f.flags.contains(SimMediaFlags.CORRUPTED) {
+            corrupted += 1u64
+            assert f.source_frame_index == 30u64 || f.source_frame_index == 31u64
+        }
+    }
+    assert corrupted == 2u64
+
+    // Audio blocks: exact sample span conservation through underruns/disconnect.
+    let blocks = pipe.audio_blocks()
+    assert blocks.len() == 120u64
+    let expected_start = 0u64
+    for b in blocks {
+        assert b.start_sample == expected_start
+        assert SimAudioBlock.sample_count(b) == b.end_sample - b.start_sample
+        assert SimAudioBlock.sample_count(b) == 800u64
+        if b.frame_index == 40u64 || b.frame_index == 41u64 {
+            assert b.flags.contains(SimMediaFlags.UNDERRUN)
+        }
+        if b.frame_index >= 60u64 && b.frame_index < 72u64 {
+            assert b.flags.contains(SimMediaFlags.DISCONTINUITY)
+            assert !b.flags.contains(SimMediaFlags.UNDERRUN)
+            for ch in 0..b.planes.len() {
+                for s in 0..b.planes[ch].len() {
+                    assert b.planes[ch][s] == 0.0f32
+                }
+            }
+        }
+        expected_start = b.end_sample
+    }
+    assert expected_start == 96_000u64
+    let audio_telemetry = pipe.audio_sink_telemetry()
+    assert audio_telemetry.received == 120u64 && audio_telemetry.high_watermark == 120u64
+    assert pipe.video_sink_telemetry().high_watermark == 105u64
+}
+
+test "prebuilt scenarios cover drift backpressure and ntsc" {
+    let drift = SimScenario.audio_clock_drift()?
+    let pdrift = SimPipeline.new(drift.config.clone(), drift.faults.clone())?
+    pdrift.start()?
+    let stats = pdrift.run_frames(drift.frames)?
+    assert stats.frames_ticked == 1_000u64
+    assert stats.audio_emitted == 1_000u64
+    let cs = pdrift.clock_stats()
+    assert cs.frames == 1_000u64
+    assert cs.nominal_samples == 800_000u64
+    assert cs.actual_samples == sim_samples_after(1_000u64, 47_900u64, freemix.types.FPS_60)
+    assert cs.drift_samples == 798_333i64 - 800_000i64
+    assert cs.drift_ppm < -2_000i64 && cs.drift_ppm > -2_200i64
+    assert cs.resyncs >= 5u64
+    assert cs.inserted_samples > 0u64 && cs.dropped_samples == 0u64
+    assert cs.max_abs_buffer < 1_024i64
+    assert cs.buffer_samples >= -256i64 && cs.buffer_samples <= 0i64
+    assert cs.min_buffer_samples < 0i64
+    let dt = pdrift.audio_sink_telemetry()
+    assert dt.received == 1_000u64 && dt.accepted == 1_000u64 && dt.dropped_oldest == 992u64
+    assert dt.high_watermark == 8u64 && pdrift.audio_sink_len() == 8u64
+
+    // Positive drift recalibrates by dropping surplus samples.
+    let cfg = test_config([1u64].to_vec(), freemix.types.FPS_60, 48_000u64, 2u64, 4u64, .DropOldest)?
+    cfg.audio_actual_hz = 48_100u64
+    cfg.resync_threshold_samples = 256u64
+    let up = SimPipeline.new(cfg, FaultSchedule.empty())?
+    up.start()?
+    let _ = up.run_frames(1_000u64)?
+    let ups = up.clock_stats()
+    assert ups.drift_samples > 0i64
+    assert ups.drift_ppm > 0i64
+    assert ups.resyncs >= 5u64
+    assert ups.dropped_samples > 0u64 && ups.inserted_samples == 0u64
+
+    let back = SimScenario.backpressure()?
+    let pback = SimPipeline.new(back.config.clone(), back.faults.clone())?
+    pback.start()?
+    let bstats = pback.run_frames(back.frames)?
+    assert bstats.frames_ticked == 200u64
+    assert bstats.video_emitted == 200u64 && bstats.audio_emitted == 200u64
+    let bv = pback.video_sink_telemetry()
+    assert bv.received == 200u64 && bv.accepted == 200u64
+    assert bv.high_watermark == 4u64
+    assert bv.dropped_oldest > 100u64 && bv.dropped_newest == 0u64 && bv.rejected == 0u64
+    assert pback.video_sink_len() <= 4u64 && pback.video_sink_len() > 0u64
+    let ba = pback.audio_sink_telemetry()
+    assert ba.high_watermark == 4u64 && ba.dropped_oldest > 100u64
+    assert pback.audio_sink_len() <= 4u64
+
+    let ntsc = SimScenario.ntsc_2997()?
+    let ncfg = ntsc.config.clone()
+    ncfg.sink_capacity = 128u64
+    let pn = SimPipeline.new(ncfg, ntsc.faults.clone())?
+    pn.start()?
+    let ns = pn.run_frames(120u64)?
+    assert ns.video_emitted == 120u64
+    assert ns.audio_emitted == 120u64
+    let total_samples = 0u64
+    for b in pn.audio_blocks() {
+        total_samples += SimAudioBlock.sample_count(b)
+    }
+    assert total_samples == 192_192u64
+    assert SimPipeline.audio_source_samples(pn, 1u64) == .Some(192_192u64)
+    let last = pn.video_frames()
+    assert last[last.len() - 1u64].source_frame_index == 119u64
+    assert last[last.len() - 1u64].frame.pts_ns == freemix.types.FPS_2997.pts_ns(119u64)
+}
+
+test "reference compositor crossfades deterministically and validates mixes" {
+    let a = sim_render_video_sized(0u64, freemix.types.FPS_60, 32u64, 8u64, 1u64)?
+    let b = sim_render_video_sized(0u64, freemix.types.FPS_60, 32u64, 8u64, 2u64)?
+    let mid = sim_composite_video(a, .Some(b.clone()), 1u64, 2u64)?
+    let mid2 = sim_composite_video(a, .Some(b.clone()), 1u64, 2u64)?
+    assert mid == mid2
+    assert mid.data.len() == a.data.len()
+    assert mid.pts_ns == a.pts_ns
+    assert mid != a && mid != b
+    let zero = sim_composite_video(a.clone(), .Some(b.clone()), 0u64, 1u64)?
+    assert zero.data == a.data
+    let full = sim_composite_video(a.clone(), .Some(b.clone()), 1u64, 1u64)?
+    assert full.data == b.data
+    let identity = sim_composite_video(a.clone(), .None, 0u64, 1u64)?
+    assert identity.data == a.data
+    let flipped = sim_flip_video_horizontal(a.clone())
+    assert flipped.data != a.data
+    assert sim_flip_video_horizontal(flipped.clone()) == a
+    let bad: bool = try {
+        let _ = sim_composite_video(a, .Some(b), 3u64, 2u64)?
+        false
+    } catch {
+        SimError.InvalidMix { .. } => true,
+        _ => false,
+    }
+    assert bad
+
+    // A pipeline configured for a 1:1 composite emits secondary source metadata.
+    let cfg = test_config([1u64, 2u64].to_vec(), freemix.types.FPS_60, 48_000u64, 2u64, 4u64, .DropOldest)?
+    cfg.secondary_source = 2u64
+    cfg.mix_numerator = 1u64
+    cfg.mix_denominator = 2u64
+    let p = SimPipeline.new(cfg, FaultSchedule.empty())?
+    p.start()?
+    let _ = p.run_frames(6u64)?
+    let frames = p.video_frames()
+    let comp = frames[frames.len() - 1u64]
+    assert comp.composite
+    assert comp.secondary_source == 2u64
+    assert comp.source_id == 1u64
+    assert comp.source_frame_index == 5u64
+    assert frames[0u64].source_frame_index == 2u64
+}
+
+test "pipeline lifecycle transitions are enforced" {
+    assert lifecycle_transition(.Created, .Start)? == .Running
+    assert lifecycle_transition(.Running, .Pause)? == .Paused
+    assert lifecycle_transition(.Paused, .Resume)? == .Running
+    assert lifecycle_transition(.Running, .Stop)? == .Stopping
+    assert lifecycle_transition(.Paused, .Stop)? == .Stopping
+    assert lifecycle_transition(.Stopping, .FinishStop)? == .Stopped
+    assert lifecycle_transition(.Running, .Tick)? == .Running
+
+    let states = lifecycle_values()
+    let actions = pipeline_action_values()
+    let expected_valid = 7u64
+    let valid_count = 0u64
+    for s in states {
+        for a in actions {
+            let ok = lifecycle_can_transition(s, a)
+            if ok { valid_count += 1u64 }
+            let refused_match = try {
+                let next = lifecycle_transition(s, a)?
+                assert ok
+                let _ = next
+                false
+            } catch {
+                SimError.InvalidTransition { from, action } => from == s && action == a,
+                _ => false,
+            }
+            assert refused_match == !ok
+        }
+    }
+    assert valid_count == expected_valid
+
+    let scenario = SimScenario.clean_60fps()?
+    let p = SimPipeline.new(scenario.config.clone(), scenario.faults.clone())?
+    let created = SimPipeline.lifecycle(p)
+    assert created == .Created
+    let tick_before_start = try { let _ = p.tick()?; false } catch { SimError.InvalidTransition { from, action } => from == .Created && action == .Tick, _ => false }
+    assert tick_before_start
+    let stop_before_start = try { p.stop()?; false } catch { SimError.InvalidTransition { .. } => true, _ => false }
+    assert stop_before_start
+    p.start()?
+    assert SimPipeline.lifecycle(p) == .Running
+    let start_twice = try { p.start()?; false } catch { SimError.InvalidTransition { from, action } => from == .Running && action == .Start, _ => false }
+    assert start_twice
+    let _ = p.tick()?
+    assert SimPipeline.frame(p) == 1u64
+    p.pause()?
+    assert SimPipeline.lifecycle(p) == .Paused
+    let tick_paused = try { let _ = p.tick()?; false } catch { SimError.InvalidTransition { from, action } => from == .Paused && action == .Tick, _ => false }
+    assert tick_paused
+    assert SimPipeline.frame(p) == 1u64
+    p.resume()?
+    assert SimPipeline.lifecycle(p) == .Running
+    let _ = p.tick()?
+    p.stop()?
+    assert SimPipeline.lifecycle(p) == .Stopping
+    let tick_stopping = try { let _ = p.tick()?; false } catch { SimError.InvalidTransition { from, action } => from == .Stopping && action == .Tick, _ => false }
+    assert tick_stopping
+    p.finish_stop()?
+    assert SimPipeline.lifecycle(p) == .Stopped
+    let restart_refused = try { p.start()?; false } catch { SimError.InvalidTransition { from, action } => from == .Stopped && action == .Start, _ => false }
+    assert restart_refused
+}
+
+test "SimPipelineRig exposes deterministic caps adapters" {
+    provide { SimPipelineRig } {
+        let f0 = freemix.caps.VideoIn.pull(1u64)?
+        let f1 = freemix.caps.VideoIn.pull(1u64)?
+        assert sim_decode_frame_index(f0) == .Some(0u64)
+        assert sim_decode_frame_index(f1) == .Some(1u64)
+        assert sim_decode_source_id(f0) == .Some(1u64)
+        assert f1.pts_ns > f0.pts_ns
+        assert freemix.caps.VideoIn.count() == 8u64
+        let pushed = sim_pump_video(2u64, 7u64, 5u64)?
+        assert pushed == 5u64
+        assert freemix.caps.VideoOut.presented_count(7u64) == 5u64
+        assert freemix.caps.VideoOut.last_pts_ns(7u64) == freemix.types.FPS_60.pts_ns(4u64)
+        let bad_frame = freemix.types.RawVideo {
+            data: Vec.new<u8>(),
+            format: f0.format,
+            pts_ns: 0i64,
+            duration_ns: 1u64,
+            keyframe: true,
+        }
+        let bad_refused = try {
+            freemix.caps.VideoOut.present(7u64, bad_frame)?
+            false
+        } catch {
+            freemix.caps.SinkError.InvalidFrame => true,
+            _ => false,
+        }
+        assert bad_refused
+        assert freemix.caps.VideoOut.presented_count(7u64) == 5u64
+
+        let played = sim_pump_audio(1u64, freemix.types.FPS_60, 48_000u64, 2u64, 4u64)?
+        assert played == 4u64
+        assert freemix.caps.AudioOut.blocks_played() == 4u64
+        let bad_audio = freemix.types.RawAudio {
+            samples: Vec.new<f32>(),
+            channels: 2u64,
+            sample_rate: 48_000u64,
+            pts_ns: 0i64,
+        }
+        let audio_refused = try {
+            freemix.caps.AudioOut.play(bad_audio)?
+            false
+        } catch {
+            freemix.caps.SinkError.InvalidFrame => true,
+            _ => false,
+        }
+        assert audio_refused
+        assert freemix.caps.AudioOut.blocks_played() == 4u64
+    }
+}
+
+test "concurrent live driver matches sequential digests" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let scenario = SimScenario.clean_60fps()?
+        let seq = SimPipeline.new(scenario.config.clone(), scenario.faults.clone())?
+        seq.start()?
+        let seq_stats = seq.run_frames(40u64)?
+
+        let conc = SimPipeline.new(scenario.config.clone(), scenario.faults.clone())?
+        conc.start()?
+        let conc_stats = sim_run_concurrent(move conc, 17u64, 23u64)?
+        assert conc_stats == seq_stats
+        assert conc_stats.frames_ticked == 40u64
+        assert conc_stats.video_stream_digest == seq_stats.video_stream_digest
+        assert conc_stats.audio_stream_digest == seq_stats.audio_stream_digest
+
+        let live = SimPipeline.new(scenario.config.clone(), scenario.faults.clone())?
+        live.start()?
+        let live_stats = sim_run_live_yield(move live, 12u64)?
+        let seq_live = SimPipeline.new(scenario.config.clone(), scenario.faults.clone())?
+        seq_live.start()?
+        let seq_live_stats = seq_live.run_frames(12u64)?
+        assert live_stats == seq_live_stats
+    }
+}

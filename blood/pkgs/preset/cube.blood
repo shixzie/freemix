@@ -1,0 +1,312 @@
+namespace freemix.preset
+
+/// Largest accepted `.cube` source in bytes.
+pub const MAX_CUBE_INPUT_BYTES: u64 = 16_777_216
+/// Smallest 1D size or 3D edge.
+pub const MIN_CUBE_SIZE: u64 = 2
+/// Largest 3D edge.
+pub const MAX_CUBE_3D_EDGE: u64 = 65
+/// Largest 1D size.
+pub const MAX_CUBE_1D_SIZE: u64 = 65_536
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CubeLutKind {
+    OneD
+    ThreeD
+}
+
+@derive(Eq, Show)
+pub enum CubeError {
+    InputTooLarge { bytes: u64 }
+    MalformedKeyword { line: u64, keyword: str }
+    DuplicateKeyword { line: u64, keyword: str }
+    ConflictingSize { line: u64 }
+    KeywordAfterData { line: u64 }
+    DataBeforeSize { line: u64 }
+    MalformedRow { line: u64 }
+    NonFiniteValue { line: Option<u64> }
+    TooManyEntries { line: u64, expected: u64 }
+    MissingSize
+    SizeOutOfRange { kind: CubeLutKind, size: u64 }
+    InvalidDomain
+    EntryCount { expected: u64, actual: u64 }
+}
+
+pub fn CubeError.message(e: CubeError) -> str {
+    match e {
+        .InputTooLarge { bytes } => ".cube input has ${bytes} bytes; maximum is ${MAX_CUBE_INPUT_BYTES}"
+        .MalformedKeyword { line, keyword } => "line ${line}: malformed ${keyword}"
+        .DuplicateKeyword { line, keyword } => "line ${line}: duplicate ${keyword}"
+        .ConflictingSize { line } => "line ${line}: LUT_1D_SIZE and LUT_3D_SIZE are mutually exclusive"
+        .KeywordAfterData { line } => "line ${line}: keyword after LUT data"
+        .DataBeforeSize { line } => "line ${line}: LUT data before a size declaration"
+        .MalformedRow { line } => "line ${line}: LUT rows must contain exactly three numbers"
+        .NonFiniteValue { line } => match line {
+            .Some(number) => "line ${number}: LUT values must be finite"
+            .None => "LUT values must be finite"
+        }
+        .TooManyEntries { line, expected } => "line ${line}: LUT has more than the ${expected} declared entries"
+        .MissingSize => "LUT declares no LUT_1D_SIZE or LUT_3D_SIZE"
+        .SizeOutOfRange { kind, size } => "${kind} LUT size ${size} is out of range"
+        .InvalidDomain => "LUT domain must be finite with DOMAIN_MIN < DOMAIN_MAX"
+        .EntryCount { expected, actual } => "LUT has ${actual} entries; expected ${expected}"
+    }
+}
+
+/// A validated `.cube` header and entry count.
+@derive(Show)
+pub struct CubeInfo {
+    pub kind: CubeLutKind
+    pub size: u64
+    pub title: Option<str>
+    pub domain_min: [f64; 3]
+    pub domain_max: [f64; 3]
+    pub entries: u64
+    pub warnings: Vec<str>
+}
+
+pub fn split_ascii_whitespace(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < bytes.len() {
+        while i < bytes.len() {
+            let b = bytes[i]
+            if b == 32 || b == 9 || b == 13 || b == 10 || b == 11 || b == 12 {
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i >= bytes.len() {
+            break
+        }
+        let start = i
+        while i < bytes.len() {
+            let b = bytes[i]
+            if b == 32 || b == 9 || b == 13 || b == 10 || b == 11 || b == 12 {
+                break
+            }
+            i += 1
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+priv fn parse_float(token: str) -> Option<f64> {
+    try {
+        let value = std.num.parse_f64(token)?
+        .Some(value)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn looks_numeric(token: str) -> bool {
+    match parse_float(token) {
+        .Some(_) => true
+        .None => {
+            let lower = std.text.replace_ascii_byte(std.text.replace_ascii_byte(token, 65, 97), 69, 101)
+            lower == "nan" || lower == "+nan" || lower == "-nan" || lower == "inf" || lower == "+inf" || lower == "-inf" || lower == "infinity" || lower == "+infinity" || lower == "-infinity"
+        }
+    }
+}
+
+priv fn parse_three(tokens: Vec<str>) -> Option<[f64; 3]> {
+    if tokens.len() != 3 {
+        return .None
+    }
+    let a = parse_float(tokens[0])?
+    let b = parse_float(tokens[1])?
+    let c = parse_float(tokens[2])?
+    .Some([a, b, c])
+}
+
+fn finite3(values: [f64; 3]) -> bool {
+    std.f64.is_finite(values[0]) && std.f64.is_finite(values[1]) && std.f64.is_finite(values[2])
+}
+
+priv fn validate_cube_size(kind: CubeLutKind, size: u64) -> () fails { CubeError } {
+    let maximum = if kind == CubeLutKind.OneD { MAX_CUBE_1D_SIZE } else { MAX_CUBE_3D_EDGE }
+    if size < MIN_CUBE_SIZE || size > maximum {
+        fail CubeError.SizeOutOfRange { kind, size }
+    }
+}
+
+/// Parses an Adobe/Resolve-style `.cube` LUT, validating every header and
+/// data row bound (fm-grade::cube::parse_cube).
+pub fn parse_cube_info(source: str) -> CubeInfo fails { CubeError } {
+    if source.len() > MAX_CUBE_INPUT_BYTES {
+        fail CubeError.InputTooLarge { bytes: source.len() }
+    }
+    let text = if source.len() >= 3 && source.byte(0) == 0xef && source.byte(1) == 0xbb && source.byte(2) == 0xbf {
+        source[3..source.len()].clone()
+    } else {
+        source.clone()
+    }
+    let title: Option<str> = .None
+    let size_kind: Option<CubeLutKind> = .None
+    let size_value: Option<u64> = .None
+    let domain_min: Option<[f64; 3]> = .None
+    let domain_max: Option<[f64; 3]> = .None
+    let input_range: bool = false
+    let entries: Vec<[f64; 3]> = Vec.new()
+    let warnings: Vec<str> = Vec.new()
+    let expected: u64 = 0
+    let line_number: u64 = 0
+    for raw_line in text.lines() {
+        line_number += 1
+        let no_comment = strip_cube_comment(raw_line)
+        let content = no_comment.trim()
+        if content.is_empty() {
+            continue
+        }
+        let tokens = split_ascii_whitespace(content)
+        if tokens.len() == 0 {
+            continue
+        }
+        let first = tokens[0].clone()
+        if looks_numeric(first) {
+            match (size_kind, size_value) {
+                (.Some(kind), .Some(size)) => {
+                    if entries.len() == 0 {
+                        expected = if kind == CubeLutKind.OneD { size } else { size * size * size }
+                    }
+                    if entries.len() == expected {
+                        fail CubeError.TooManyEntries { line: line_number, expected }
+                    }
+                    let row = match parse_three(tokens) {
+                        .Some(values) => values
+                        .None => fail CubeError.MalformedRow { line: line_number }
+                    }
+                    if !finite3(row) {
+                        fail CubeError.NonFiniteValue { line: .Some(line_number) }
+                    }
+                    entries.push(row)
+                }
+                _ => fail CubeError.DataBeforeSize { line: line_number }
+            }
+            continue
+        }
+        if entries.len() > 0 {
+            fail CubeError.KeywordAfterData { line: line_number }
+        }
+        let arguments = if content.len() > first.len() {
+            content[first.len()..content.len()].trim().clone()
+        } else {
+            ""
+        }
+        if first == "TITLE" {
+            if title.is_some() {
+                fail CubeError.DuplicateKeyword { line: line_number, keyword: "TITLE" }
+            }
+            if arguments.len() < 2 || arguments.byte(0) != 34 || arguments.byte(arguments.len() - 1) != 34 {
+                fail CubeError.MalformedKeyword { line: line_number, keyword: "TITLE" }
+            }
+            let inner = arguments[1..arguments.len() - 1].clone()
+            let inner_bytes = std.bytes.of_str(inner)
+            for i in 0..inner_bytes.len() {
+                if inner_bytes[i] == 34 {
+                    fail CubeError.MalformedKeyword { line: line_number, keyword: "TITLE" }
+                }
+            }
+            title = .Some(inner)
+        } else if first == "LUT_1D_SIZE" || first == "LUT_3D_SIZE" {
+            let kind = if first == "LUT_1D_SIZE" { CubeLutKind.OneD } else { CubeLutKind.ThreeD }
+            if size_kind.is_some() {
+                match size_kind {
+                    .Some(existing) if existing == kind => fail CubeError.DuplicateKeyword { line: line_number, keyword: first.clone() }
+                    _ => fail CubeError.ConflictingSize { line: line_number }
+                }
+            }
+            let parts = split_ascii_whitespace(arguments)
+            if parts.len() != 1 {
+                fail CubeError.MalformedKeyword { line: line_number, keyword: first.clone() }
+            }
+            let size = try {
+                std.text.parse_u64(parts[0])?
+            } catch {
+                _ => fail CubeError.MalformedKeyword { line: line_number, keyword: first.clone() }
+            }
+            validate_cube_size(kind, size)?
+            size_kind = .Some(kind)
+            size_value = .Some(size)
+        } else if first == "DOMAIN_MIN" || first == "DOMAIN_MAX" {
+            let parts = split_ascii_whitespace(arguments)
+            let values = match parse_three(parts) {
+                .Some(values) => values
+                .None => fail CubeError.MalformedKeyword { line: line_number, keyword: first.clone() }
+            }
+            let is_min = first == "DOMAIN_MIN"
+            if input_range || (is_min && domain_min.is_some()) || (!is_min && domain_max.is_some()) {
+                fail CubeError.DuplicateKeyword { line: line_number, keyword: "DOMAIN_MIN/DOMAIN_MAX/LUT_*_INPUT_RANGE" }
+            }
+            if is_min {
+                domain_min = .Some(values)
+            } else {
+                domain_max = .Some(values)
+            }
+        } else if first == "LUT_1D_INPUT_RANGE" || first == "LUT_3D_INPUT_RANGE" {
+            let parts = split_ascii_whitespace(arguments)
+            if parts.len() != 2 {
+                fail CubeError.MalformedKeyword { line: line_number, keyword: first.clone() }
+            }
+            let minimum = match parse_float(parts[0]) {
+                .Some(v) => v
+                .None => fail CubeError.MalformedKeyword { line: line_number, keyword: first.clone() }
+            }
+            let maximum = match parse_float(parts[1]) {
+                .Some(v) => v
+                .None => fail CubeError.MalformedKeyword { line: line_number, keyword: first.clone() }
+            }
+            if input_range || domain_min.is_some() || domain_max.is_some() {
+                fail CubeError.DuplicateKeyword { line: line_number, keyword: "DOMAIN_MIN/DOMAIN_MAX/LUT_*_INPUT_RANGE" }
+            }
+            input_range = true
+            domain_min = .Some([minimum, minimum, minimum])
+            domain_max = .Some([maximum, maximum, maximum])
+        } else {
+            warnings.push("line ${line_number}: ignored unknown keyword ${first}")
+        }
+    }
+    let (kind, size) = match (size_kind, size_value) {
+        (.Some(kind), .Some(size)) => (kind, size)
+        _ => fail CubeError.MissingSize
+    }
+    let actual = entries.len()
+    expected = if kind == CubeLutKind.OneD { size } else { size * size * size }
+    if actual != expected {
+        fail CubeError.EntryCount { expected, actual }
+    }
+    let minimum: [f64; 3] = match domain_min {
+        .Some(values) => values
+        .None => [0.0, 0.0, 0.0]
+    }
+    let maximum: [f64; 3] = match domain_max {
+        .Some(values) => values
+        .None => [1.0, 1.0, 1.0]
+    }
+    if !finite3(minimum) || !finite3(maximum) || !(minimum[0] < maximum[0]) || !(minimum[1] < maximum[1]) || !(minimum[2] < maximum[2]) {
+        fail CubeError.InvalidDomain
+    }
+    CubeInfo {
+        kind
+        size
+        title
+        domain_min: minimum
+        domain_max: maximum
+        entries: actual
+        warnings
+    }
+}
+
+priv fn strip_cube_comment(line: str) -> str {
+    let bytes = std.bytes.of_str(line)
+    for i in 0..bytes.len() {
+        if bytes[i] == 35 {
+            return line[0..i].clone()
+        }
+    }
+    line.clone()
+}

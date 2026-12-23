@@ -1,0 +1,1126 @@
+/// Title editing drafts: local text/position/size/color drafts, dirty
+/// tracking against canonical live values, expected-revision CAS and
+/// concurrent-edit conflict prompts (keep mine / reload theirs).
+namespace freemix.ui
+
+pub const MAX_TITLE_GEOMETRY_EXTENT: i64 = 32_768
+pub const MAX_TITLE_CANVAS_DIMENSION: u64 = 8_192
+pub const MAX_TITLE_CONTENT_BYTES: u64 = 12_288
+
+@derive(Copy, Eq, Show)
+pub enum TitleDraftError {
+    UnknownTitle
+    UnknownField
+    InvalidNumber
+    InvalidColor
+    EmptyImage
+    TextTooLong
+    ImageTooLong
+    TypeMismatch { expected: freemix.titles.FieldType, actual: freemix.titles.FieldType }
+    FieldRemoved
+    Pending
+    Stale
+    InvalidDraft
+    NothingToSubmit
+    InvalidTakeChannel
+    InvalidLayout
+}
+
+fn title_hex_nibble(value: u8) -> Option<u8> {
+    if value >= '0' && value <= '9' { return .Some(value - '0') }
+    if value >= 'a' && value <= 'f' { return .Some(value - 'a' + 10) }
+    if value >= 'A' && value <= 'F' { return .Some(value - 'A' + 10) }
+    .None
+}
+
+fn title_hex_pair(high: u8, low: u8) -> Option<u8> {
+    let hi = title_hex_nibble(high)?
+    let lo = title_hex_nibble(low)?
+    .Some(hi * 16 + lo)
+}
+
+fn parse_title_color(text: str) -> Result<freemix.titles.Color, TitleDraftError> {
+    let trimmed = text.trim()
+    if !trimmed.starts_with("#") {
+        return Result.Err(TitleDraftError.InvalidColor)
+    }
+    let hex = if trimmed.len() == 7 {
+        trimmed[1..trimmed.len()].clone()
+    } else if trimmed.len() == 9 {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        return Result.Err(TitleDraftError.InvalidColor)
+    }
+    let r = match title_hex_pair(std.text.byte(hex, 0), std.text.byte(hex, 1)) {
+        .Some(v) => v,
+        .None => return Result.Err(TitleDraftError.InvalidColor),
+    }
+    let g = match title_hex_pair(std.text.byte(hex, 2), std.text.byte(hex, 3)) {
+        .Some(v) => v,
+        .None => return Result.Err(TitleDraftError.InvalidColor),
+    }
+    let b = match title_hex_pair(std.text.byte(hex, 4), std.text.byte(hex, 5)) {
+        .Some(v) => v,
+        .None => return Result.Err(TitleDraftError.InvalidColor),
+    }
+    let a = if trimmed.len() == 9 {
+        match title_hex_pair(std.text.byte(hex, 6), std.text.byte(hex, 7)) {
+            .Some(v) => v,
+            .None => return Result.Err(TitleDraftError.InvalidColor),
+        }
+    } else {
+        255
+    }
+    Result.Ok(freemix.titles.Color { r, g, b, a })
+}
+
+pub fn parse_title_field_input(
+    field_type: freemix.titles.FieldType,
+    input: str,
+) -> Result<freemix.titles.FieldValue, TitleDraftError> {
+    match field_type {
+        .Text => {
+            let chars = freemix.titles.char_count(input)
+            if chars > freemix.titles.MAX_TITLE_TEXT_CHARS {
+                return Result.Err(TitleDraftError.TextTooLong)
+            }
+            Result.Ok(freemix.titles.FieldValue.Text(input.clone()))
+        }
+        .Number => {
+            let trimmed = input.trim()
+            let parsed: Option<i64> = try {
+                let n: i64 = std.num.parse_i64(trimmed)?
+                Option.Some(n)
+            } catch {
+                _ => Option.None
+            }
+            match parsed {
+                .Some(n) => Result.Ok(freemix.titles.FieldValue.Number(n)),
+                .None => Result.Err(TitleDraftError.InvalidNumber),
+            }
+        }
+        .Color => {
+            let color = parse_title_color(input)?
+            Result.Ok(freemix.titles.FieldValue.Color(color))
+        }
+        .Image => {
+            let trimmed = input.trim()
+            if trimmed.len() == 0 {
+                return Result.Err(TitleDraftError.EmptyImage)
+            }
+            if trimmed.len() > 1_024 {
+                return Result.Err(TitleDraftError.ImageTooLong)
+            }
+            Result.Ok(freemix.titles.FieldValue.Image(trimmed.clone()))
+        }
+    }
+}
+
+fn title_hex_digit(value: u8) -> str {
+    match value {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "A",
+        11 => "B",
+        12 => "C",
+        13 => "D",
+        14 => "E",
+        _ => "F",
+    }
+}
+
+fn title_hex_byte(value: u8) -> str {
+    "${title_hex_digit(value / 16)}${title_hex_digit(value % 16)}"
+}
+
+pub fn format_title_field_value(value: freemix.titles.FieldValue) -> str {
+    match value {
+        .Text(text) => text.clone(),
+        .Number(n) => "${n}",
+        .Color(color) => {
+            if color.a == 255 {
+                "#${title_hex_byte(color.r)}${title_hex_byte(color.g)}${title_hex_byte(color.b)}"
+            } else {
+                "#${title_hex_byte(color.r)}${title_hex_byte(color.g)}${title_hex_byte(color.b)}${title_hex_byte(color.a)}"
+            }
+        }
+        .Image(asset) => asset.clone(),
+    }
+}
+
+/// Canonical layout fields of one title instance.
+@derive(Copy, Eq, Show)
+pub struct TitleLayout {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub color: freemix.titles.Color,
+}
+
+pub fn TitleLayout.default() -> TitleLayout {
+    TitleLayout {
+        x: 0,
+        y: 0,
+        width: 1_920,
+        height: 1_080,
+        color: freemix.titles.COLOR_WHITE,
+    }
+}
+
+pub fn title_layout_valid(layout: TitleLayout) -> bool {
+    layout.x.to_i64() >= -MAX_TITLE_GEOMETRY_EXTENT
+        && layout.x.to_i64() <= MAX_TITLE_GEOMETRY_EXTENT
+        && layout.y.to_i64() >= -MAX_TITLE_GEOMETRY_EXTENT
+        && layout.y.to_i64() <= MAX_TITLE_GEOMETRY_EXTENT
+        && layout.width >= 1
+        && layout.width.to_u64() <= MAX_TITLE_CANVAS_DIMENSION
+        && layout.height >= 1
+        && layout.height.to_u64() <= MAX_TITLE_CANVAS_DIMENSION
+}
+
+/// One field's canonical live value with its per-field revision.
+@derive(Eq, Show)
+pub struct TitleLiveField {
+    pub id: u64,
+    pub name: str,
+    pub field_type: freemix.titles.FieldType,
+    pub value: freemix.titles.FieldValue,
+    pub revision: u64,
+}
+
+/// The canonical server snapshot of one title.
+@derive(Eq, Show)
+pub struct TitleSnapshot {
+    pub title: freemix.types.InputId,
+    pub revision: u64,
+    pub name: str,
+    pub on_air: bool,
+    pub fields: Vec<TitleLiveField>,
+    pub layout: TitleLayout,
+}
+
+pub fn TitleSnapshot.field(snapshot: TitleSnapshot, field_id: u64) -> Option<TitleLiveField> {
+    let i: u64 = 0
+    while i < snapshot.fields.len() {
+        if snapshot.fields[i].id == field_id {
+            return Option.Some(snapshot.fields[i].clone())
+        }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn TitleSnapshot.field_by_name(snapshot: TitleSnapshot, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < snapshot.fields.len() {
+        if snapshot.fields[i].name == name {
+            return Option.Some(snapshot.fields[i].id)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+/// One dirty field draft. Invalid text stays as a draft with an error, the
+/// same way the server editor keeps it until fixed or discarded.
+@derive(Eq, Show)
+pub struct TitleFieldDraft {
+    pub id: u64,
+    pub name: str,
+    pub field_type: freemix.titles.FieldType,
+    pub input: str,
+    pub value: Option<freemix.titles.FieldValue>,
+    pub error: Option<TitleDraftError>,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TitleDraftNotice {
+    Conflict,
+    Rejected,
+    TypeMismatch { field: u64 },
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TitleDraftOperation {
+    UpdateFields,
+    Save,
+    Take,
+}
+
+@derive(Eq, Show)
+pub struct TitleFieldUpdate {
+    pub field: u64,
+    pub value: freemix.titles.FieldValue,
+}
+
+@derive(Eq, Show)
+pub struct TitleDraftCommand {
+    pub request_id: u64,
+    pub title: freemix.types.InputId,
+    pub operation: TitleDraftOperation,
+    pub expected_revision: u64,
+    pub fields: Vec<TitleFieldUpdate>,
+    pub layout: Option<TitleLayout>,
+}
+
+@derive(Eq, Show)
+pub struct TitlePendingDraft {
+    pub request_id: u64,
+    pub operation: TitleDraftOperation,
+    pub fields: Vec<TitleFieldUpdate>,
+    pub layout: Option<TitleLayout>,
+}
+
+/// Conflict prompt entry: the value the draft was based on vs the server's
+/// current value (none when the field was removed).
+@derive(Eq, Show)
+pub struct TitleFieldConflict {
+    pub field: u64,
+    pub base: Option<freemix.titles.FieldValue>,
+    pub theirs: Option<freemix.titles.FieldValue>,
+}
+
+@derive(Eq, Show)
+pub struct TitleDraftState {
+    pub title: freemix.types.InputId,
+    pub live: TitleSnapshot,
+    pub base: TitleSnapshot,
+    pub drafts: Vec<TitleFieldDraft>,
+    pub notice: Option<TitleDraftNotice>,
+    pub pending: Option<TitlePendingDraft>,
+    pub take_channel: u8,
+    pub generation: u64,
+    pub next_request: u64,
+    pub live_layout: TitleLayout,
+    pub draft_layout: TitleLayout,
+}
+
+pub fn TitleDraftState.new(snapshot: TitleSnapshot) -> TitleDraftState {
+    TitleDraftState {
+        title: snapshot.title,
+        live: snapshot.clone(),
+        base: snapshot.clone(),
+        drafts: [],
+        notice: .None,
+        pending: .None,
+        take_channel: 1,
+        generation: 0,
+        next_request: 0,
+        live_layout: snapshot.layout,
+        draft_layout: snapshot.layout,
+    }
+}
+
+fn title_draft_find_draft(state: TitleDraftState, field_id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < state.drafts.len() {
+        if state.drafts[i].id == field_id {
+            return Option.Some(i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+fn title_draft_changed_upstream(state: TitleDraftState, field_id: u64) -> bool {
+    match (TitleSnapshot.field(state.live.clone(), field_id), TitleSnapshot.field(state.base.clone(), field_id)) {
+        (.Some(live_field), .Some(base_field)) => {
+            live_field.revision > state.base.revision
+                || live_field.value != base_field.value
+                || live_field.field_type != base_field.field_type
+        }
+        (.None, .None) => false,
+        _ => true,
+    }
+}
+
+fn title_draft_layout_changed_upstream(state: TitleDraftState) -> bool {
+    state.draft_layout != state.base.layout
+        && state.live_layout != state.base.layout
+        && state.draft_layout != state.live_layout
+}
+
+pub fn title_draft_dirty(state: TitleDraftState) -> bool {
+    state.drafts.len() > 0 || state.draft_layout != state.base.layout
+}
+
+pub fn title_draft_stale(state: TitleDraftState) -> bool {
+    if title_draft_dirty(state.clone()) && state.live.revision < state.base.revision {
+        return true
+    }
+    for draft in state.drafts {
+        if title_draft_changed_upstream(state.clone(), draft.id) {
+            return true
+        }
+    }
+    title_draft_layout_changed_upstream(state)
+}
+
+pub fn title_draft_has_conflict(state: TitleDraftState) -> bool {
+    title_draft_stale(state)
+}
+
+pub fn title_draft_conflict_fields(state: TitleDraftState) -> Vec<TitleFieldConflict> {
+    let out: Vec<TitleFieldConflict> = Vec.with_capacity(state.drafts.len())
+    for draft in state.drafts {
+        if title_draft_changed_upstream(state.clone(), draft.id) {
+            out.push(TitleFieldConflict {
+                field: draft.id,
+                base: match TitleSnapshot.field(state.base.clone(), draft.id) {
+                    .Some(f) => Option.Some(f.value),
+                    .None => Option.None,
+                },
+                theirs: match TitleSnapshot.field(state.live.clone(), draft.id) {
+                    .Some(f) => Option.Some(f.value),
+                    .None => Option.None,
+                },
+            })
+        }
+    }
+    out
+}
+
+pub fn title_draft_invalid(state: TitleDraftState) -> bool {
+    for draft in state.drafts {
+        if draft.error is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+fn title_draft_touch(state: TitleDraftState) -> TitleDraftState {
+    let base = state.clone()
+    TitleDraftState { generation: state.generation + 1, ..base }
+}
+
+/// Re-parses every draft against the base fields and drops drafts equal to
+/// the base value.
+fn title_draft_revalidate(state: TitleDraftState) -> TitleDraftState {
+    let drafts: Vec<TitleFieldDraft> = Vec.with_capacity(state.drafts.len())
+    for raw in state.drafts.clone() {
+        let draft = raw.clone();
+        match TitleSnapshot.field(state.base.clone(), draft.id) {
+            .None => {
+                drafts.push(TitleFieldDraft {
+                    id: draft.id,
+                    name: draft.name.clone(),
+                    field_type: draft.field_type,
+                    input: draft.input.clone(),
+                    error: Option.Some(TitleDraftError.FieldRemoved),
+                    value: Option.None,
+                })
+            }
+            .Some(base_field) => {
+                let parsed = match parse_title_field_input(base_field.field_type, draft.input.clone()) {
+                    .Ok(value) => value,
+                    .Err(err) => {
+                        drafts.push(TitleFieldDraft {
+                            id: draft.id,
+                            name: draft.name.clone(),
+                            field_type: base_field.field_type,
+                            input: draft.input.clone(),
+                            error: Option.Some(err),
+                            value: Option.None,
+                        })
+                        continue
+                    }
+                }
+                if parsed == base_field.value {
+                    continue
+                }
+                drafts.push(TitleFieldDraft {
+                    id: draft.id,
+                    name: draft.name.clone(),
+                    field_type: base_field.field_type,
+                    input: draft.input.clone(),
+                    value: Option.Some(parsed),
+                    error: Option.None,
+                })
+            }
+        }
+    }
+    let layout_dirty = state.draft_layout != state.base.layout
+    let draft_layout = if layout_dirty { state.draft_layout } else { state.live.layout }
+    let base = state.clone()
+    TitleDraftState { drafts, draft_layout, ..base }
+}
+
+fn title_draft_catch_up(state: TitleDraftState) -> TitleDraftState {
+    if state.live.revision != state.base.revision && !title_draft_stale(state.clone()) {
+        let revalidated = title_draft_revalidate(TitleDraftState {
+            base: state.live.clone(),
+            live_layout: state.live.layout,
+            ..state.clone()
+        })
+        title_draft_touch(revalidated)
+    } else if state.live.revision == state.base.revision && !title_draft_stale(state.clone()) {
+        let base = state.clone()
+        let updated = TitleDraftState {
+            base: state.live.clone(),
+            live_layout: state.live.layout,
+            ..base
+        }
+        title_draft_touch(updated)
+    } else {
+        state
+    }
+}
+
+/// Records a newer server snapshot. Older revisions are ignored; changes to
+/// an unrelated field let the base catch up, while changes under a draft
+/// make the title stale/conflicted.
+pub fn title_draft_observe(state: TitleDraftState, snapshot: TitleSnapshot) -> TitleDraftState {
+    if snapshot.revision < state.live.revision {
+        return state.clone()
+    }
+    let base = state.clone()
+    let updated = TitleDraftState {
+        live: snapshot.clone(),
+        base: state.base.clone(),
+        live_layout: snapshot.layout,
+        ..base
+    }
+    title_draft_catch_up(updated)
+}
+
+/// Authoritative snapshot sync (adopts even an older revision and leaves
+/// any drafts stale).
+pub fn title_draft_adopt_authoritative(state: TitleDraftState, snapshot: TitleSnapshot) -> TitleDraftState {
+    let base = state.clone()
+    let updated = TitleDraftState {
+        live: snapshot.clone(),
+        live_layout: snapshot.layout,
+        ..base
+    }
+    title_draft_catch_up(updated)
+}
+
+pub fn title_draft_set_input(
+    state: TitleDraftState,
+    field_id: u64,
+    input: str,
+) -> Result<TitleDraftState, TitleDraftError> {
+    let base_field = match TitleSnapshot.field(state.base.clone(), field_id) {
+        .Some(f) => f,
+        .None => return Result.Err(TitleDraftError.UnknownField),
+    }
+    let parsed = parse_title_field_input(base_field.field_type, input.clone())
+    let existing = title_draft_find_draft(state.clone(), field_id)
+    let drafts: Vec<TitleFieldDraft> = Vec.with_capacity(state.drafts.len() + 1)
+    let replaced = false
+    let i: u64 = 0
+    while i < state.drafts.len() {
+        let current = state.drafts[i].clone()
+        if current.id == field_id {
+            replaced = true
+            match parsed.clone() {
+                .Ok(value) => if value == base_field.value {
+                    // Field equal to base clears the draft.
+                } else {
+                    drafts.push(TitleFieldDraft {
+                        id: field_id,
+                        name: base_field.name.clone(),
+                        field_type: base_field.field_type,
+                        input: input.clone(),
+                        value: Option.Some(value),
+                        error: .None,
+                    })
+                },
+                .Err(err) => drafts.push(TitleFieldDraft {
+                    id: field_id,
+                    name: base_field.name.clone(),
+                    field_type: base_field.field_type,
+                    input: input.clone(),
+                    value: .None,
+                    error: Option.Some(err),
+                }),
+            }
+        } else {
+            drafts.push(current)
+        }
+        i += 1
+    }
+    if !replaced && existing is .None {
+        match parsed {
+            .Ok(value) => if value != base_field.value {
+                drafts.push(TitleFieldDraft {
+                    id: field_id,
+                    name: base_field.name.clone(),
+                    field_type: base_field.field_type,
+                    input: input.clone(),
+                    value: Option.Some(value),
+                    error: .None,
+                })
+            },
+            .Err(err) => drafts.push(TitleFieldDraft {
+                id: field_id,
+                name: base_field.name.clone(),
+                field_type: base_field.field_type,
+                input: input.clone(),
+                value: .None,
+                error: Option.Some(err),
+            }),
+        }
+    }
+    let base = state.clone()
+    Result.Ok(title_draft_touch(TitleDraftState { drafts, ..base }))
+}
+
+/// Typed value edit: a value of the wrong type is kept as an invalid draft
+/// showing the type mismatch.
+pub fn title_draft_set_value(
+    state: TitleDraftState,
+    field_id: u64,
+    value: freemix.titles.FieldValue,
+) -> Result<TitleDraftState, TitleDraftError> {
+    let base_field = match TitleSnapshot.field(state.base.clone(), field_id) {
+        .Some(f) => f,
+        .None => return Result.Err(TitleDraftError.UnknownField),
+    }
+    let actual = value.field_type()
+    if actual != base_field.field_type {
+        let draft = TitleFieldDraft {
+            id: field_id,
+            name: base_field.name.clone(),
+            field_type: base_field.field_type,
+            input: format_title_field_value(value.clone()),
+            value: .None,
+            error: Option.Some(TitleDraftError.TypeMismatch { expected: base_field.field_type, actual }),
+        }
+        let drafts: Vec<TitleFieldDraft> = Vec.with_capacity(state.drafts.len() + 1)
+        let replaced = false
+        for current in state.drafts.clone() {
+            if current.id == field_id {
+                drafts.push(draft.clone())
+                replaced = true
+            } else {
+                drafts.push(current.clone())
+            }
+        }
+        if !replaced {
+            drafts.push(draft.clone())
+        }
+        let base = state.clone()
+        return Result.Ok(title_draft_touch(TitleDraftState { drafts, ..base }))
+    }
+    title_draft_set_input(state, field_id, format_title_field_value(value).clone())
+}
+
+/// Edits the layout draft (position/size/color), validating bounds.
+pub fn title_draft_set_layout(
+    state: TitleDraftState,
+    layout: TitleLayout,
+) -> Result<TitleDraftState, TitleDraftError> {
+    if !title_layout_valid(layout) {
+        return Result.Err(TitleDraftError.InvalidLayout)
+    }
+    let base = state.clone()
+    Result.Ok(title_draft_touch(TitleDraftState { draft_layout: layout, ..base }))
+}
+
+pub fn title_draft_discard_field(state: TitleDraftState, field_id: u64) -> TitleDraftState {
+    let drafts: Vec<TitleFieldDraft> = Vec.with_capacity(state.drafts.len())
+    for current in state.drafts.clone() {
+        if current.id != field_id {
+            drafts.push(current.clone())
+        }
+    }
+    let base = state.clone()
+    let cleared = TitleDraftState { drafts, ..base }
+    title_draft_catch_up(cleared)
+}
+
+pub fn title_draft_discard_all(state: TitleDraftState) -> TitleDraftState {
+    let base = state.clone()
+    let cleared = TitleDraftState {
+        drafts: [],
+        base: state.live.clone(),
+        draft_layout: state.live.layout,
+        live_layout: state.live.layout,
+        notice: .None,
+        ..base
+    }
+    title_draft_touch(cleared)
+}
+
+/// Keeps the operator's drafts on top of the server's current values.
+pub fn title_draft_keep_mine(state: TitleDraftState) -> Result<TitleDraftState, TitleDraftError> {
+    if state.pending is .Some(_) {
+        return Result.Err(TitleDraftError.Pending)
+    }
+    let base = state.clone()
+    let rebased = TitleDraftState {
+        base: state.live.clone(),
+        live_layout: state.live.layout,
+        notice: .None,
+        ..base
+    }
+    let revalidated = title_draft_revalidate(rebased)
+    Result.Ok(title_draft_touch(revalidated))
+}
+
+/// Drops every draft and adopts the server's current values.
+pub fn title_draft_reload_theirs(state: TitleDraftState) -> Result<TitleDraftState, TitleDraftError> {
+    if state.pending is .Some(_) {
+        return Result.Err(TitleDraftError.Pending)
+    }
+    Result.Ok(title_draft_discard_all(state))
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TitleConflictChoice {
+    KeepMine,
+    ReloadTheirs,
+}
+
+pub fn title_draft_resolve_conflict(
+    state: TitleDraftState,
+    choice: TitleConflictChoice,
+) -> Result<TitleDraftState, TitleDraftError> {
+    match choice {
+        .KeepMine => title_draft_keep_mine(state),
+        .ReloadTheirs => title_draft_reload_theirs(state),
+    }
+}
+
+/// Fields that a Take/Update would air: drafts applied on top of base.
+pub fn title_draft_preview_fields(state: TitleDraftState) -> Vec<TitleLiveField> {
+    let out: Vec<TitleLiveField> = Vec.with_capacity(state.base.fields.len())
+    for field in state.base.fields.clone() {
+        match title_draft_find_draft(state.clone(), field.id) {
+            .Some(index) => match state.drafts[index].value.clone() {
+                .Some(value) => out.push(TitleLiveField { value, ..field.clone() }),
+                .None => out.push(field.clone()),
+            },
+            .None => out.push(field.clone()),
+        }
+    }
+    out
+}
+
+/// Builds the CAS-protected `update_fields` command for the current drafts.
+/// The expected revision is the draft's base revision; no command is built
+/// while a command is pending, the base is stale/conflicted, a draft is
+/// invalid, or nothing is dirty.
+pub fn title_draft_request_update(
+    state: TitleDraftState,
+    operation: TitleDraftOperation,
+) -> Result<(TitleDraftState, TitleDraftCommand), TitleDraftError> {
+    if state.pending is .Some(_) {
+        return Result.Err(TitleDraftError.Pending)
+    }
+    if title_draft_stale(state.clone()) || title_draft_has_conflict(state.clone()) {
+        return Result.Err(TitleDraftError.Stale)
+    }
+    if title_draft_invalid(state.clone()) {
+        return Result.Err(TitleDraftError.InvalidDraft)
+    }
+    if !title_draft_dirty(state.clone()) && !(operation is .Take) {
+        return Result.Err(TitleDraftError.NothingToSubmit)
+    }
+    if !title_layout_valid(state.draft_layout) {
+        return Result.Err(TitleDraftError.InvalidLayout)
+    }
+    let fields: Vec<TitleFieldUpdate> = Vec.with_capacity(state.drafts.len())
+    for raw in state.drafts.clone() {
+        let draft = raw.clone();
+        match draft.value.clone() {
+            .Some(value) => fields.push(TitleFieldUpdate { field: draft.id, value }),
+            .None => return Result.Err(TitleDraftError.InvalidDraft),
+        }
+    }
+    let layout: Option<TitleLayout> = if state.draft_layout != state.base.layout {
+        Option.Some(state.draft_layout)
+    } else {
+        Option.None
+    }
+    let request_id = state.next_request + 1
+    let command = TitleDraftCommand {
+        request_id,
+        title: state.title,
+        operation,
+        expected_revision: state.base.revision,
+        fields: fields.clone(),
+        layout,
+    }
+    let pending = TitlePendingDraft { request_id, operation, fields, layout }
+    let base = state.clone()
+    let updated = TitleDraftState {
+        pending: Option.Some(pending),
+        notice: .None,
+        next_request: request_id,
+        ..base
+    }
+    Result.Ok((updated, command))
+}
+
+@derive(Eq, Show)
+pub enum TitleDraftReply {
+    Applied { snapshot: TitleSnapshot }
+    Conflict { current: TitleSnapshot }
+    Rejected { current: Option<TitleSnapshot>, type_mismatch_field: Option<u64> }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TitleReplyOutcome {
+    Applied,
+    Conflict,
+    Rejected,
+}
+
+fn title_draft_apply_snapshot(
+    state: TitleDraftState,
+    pending: TitlePendingDraft,
+    snapshot: TitleSnapshot,
+) -> TitleDraftState {
+    // Drafts the command carried clear unless edited since submission.
+    let drafts: Vec<TitleFieldDraft> = Vec.with_capacity(state.drafts.len())
+    for draft in state.drafts.clone() {
+        let applied_value = false
+        for submitted in pending.fields.clone() {
+            if submitted.field == draft.id && draft.value == Option.Some(submitted.value.clone()) {
+                applied_value = true
+            }
+        }
+        if !applied_value {
+            drafts.push(draft.clone())
+        }
+    }
+    // Build our own result at the base revision with the submitted fields.
+    let ours_fields: Vec<TitleLiveField> = Vec.with_capacity(state.base.fields.len())
+    for field in state.base.fields.clone() {
+        let value = field.value.clone()
+        let changed = false
+        for submitted in pending.fields.clone() {
+            if submitted.field == field.id {
+                value = submitted.value.clone()
+                changed = true
+            }
+        }
+        if changed {
+            ours_fields.push(TitleLiveField { value, ..field.clone() })
+        } else {
+            ours_fields.push(field.clone())
+        }
+    }
+    let ours_layout = match pending.layout {
+        .Some(layout) => layout,
+        .None => state.base.layout,
+    }
+    let ours = TitleSnapshot {
+        title: state.base.title,
+        revision: state.base.revision,
+        name: snapshot.name.clone(),
+        on_air: snapshot.on_air,
+        fields: ours_fields,
+        layout: ours_layout,
+    }
+    // Only another editor's change to a field still drafted conflicts.
+    let concurrent = false
+    for draft in drafts.clone() {
+        let ours_value: Option<freemix.titles.FieldValue> = match TitleSnapshot.field(ours.clone(), draft.id) {
+            .Some(f) => Option.Some(f.value),
+            .None => Option.None,
+        }
+        let theirs_value: Option<freemix.titles.FieldValue> = match TitleSnapshot.field(snapshot.clone(), draft.id) {
+            .Some(f) => Option.Some(f.value),
+            .None => Option.None,
+        }
+        if ours_value != theirs_value {
+            concurrent = true
+        }
+    }
+    if pending.layout is .Some(_) && ours.layout != snapshot.layout {
+        concurrent = true
+    }
+    let next_base = if concurrent && state.base.revision < snapshot.revision {
+        ours.clone()
+    } else {
+        snapshot.clone()
+    }
+    let base = state.clone()
+    let updated = TitleDraftState {
+        live: snapshot.clone(),
+        base: next_base,
+        drafts,
+        pending: .None,
+        notice: .None,
+        live_layout: snapshot.layout,
+        draft_layout: snapshot.layout,
+        ..base
+    }
+    title_draft_touch(title_draft_revalidate(updated))
+}
+
+/// Applies the authority reply to the pending update.
+pub fn title_draft_apply_reply(
+    state: TitleDraftState,
+    reply: TitleDraftReply,
+) -> Result<(TitleDraftState, TitleReplyOutcome), TitleDraftError> {
+    let pending = match state.pending {
+        .Some(p) => p.clone(),
+        .None => return Result.Err(TitleDraftError.Pending),
+    }
+    match reply {
+        .Applied { snapshot } => {
+            if snapshot.title != state.live.title {
+                return Result.Err(TitleDraftError.UnknownTitle)
+            }
+            let next = title_draft_apply_snapshot(state.clone(), pending, snapshot)
+            Result.Ok((next, TitleReplyOutcome.Applied))
+        }
+        .Conflict { current } => {
+            let observed = if current.title == state.live.title {
+                title_draft_observe(state.clone(), current)
+            } else {
+                state.clone()
+            }
+            let base = observed.clone()
+            let next = TitleDraftState {
+                pending: .None,
+                notice: Option.Some(TitleDraftNotice.Conflict),
+                ..base
+            }
+            Result.Ok((title_draft_touch(next), TitleReplyOutcome.Conflict))
+        }
+        .Rejected { current, type_mismatch_field } => {
+            let observed = match current {
+                .Some(snapshot) => if snapshot.title == state.live.title {
+                    title_draft_observe(state.clone(), snapshot)
+                } else {
+                    state.clone()
+                },
+                .None => state.clone(),
+            }
+            let drafts: Vec<TitleFieldDraft> = Vec.with_capacity(observed.drafts.len())
+            for raw in observed.drafts.clone() {
+                let draft = raw.clone();
+                match type_mismatch_field {
+                    .Some(field) => if draft.id == field {
+                        drafts.push(TitleFieldDraft {
+                            id: draft.id,
+                            name: draft.name.clone(),
+                            field_type: draft.field_type,
+                            input: draft.input.clone(),
+                            error: Option.Some(TitleDraftError.TypeMismatch {
+                                expected: draft.field_type,
+                                actual: draft.field_type,
+                            }),
+                            value: Option.None,
+                        })
+                    } else {
+                        drafts.push(draft.clone())
+                    },
+                    .None => drafts.push(draft.clone()),
+                }
+            }
+            let base = observed.clone()
+            let next = TitleDraftState {
+                drafts,
+                pending: .None,
+                notice: Option.Some(match type_mismatch_field {
+                    .Some(field) => TitleDraftNotice.TypeMismatch { field },
+                    .None => TitleDraftNotice.Rejected,
+                }),
+                ..base
+            }
+            Result.Ok((title_draft_touch(next), TitleReplyOutcome.Rejected))
+        }
+    }
+}
+
+pub fn title_draft_set_take_channel(
+    state: TitleDraftState,
+    channel: u8,
+) -> Result<TitleDraftState, TitleDraftError> {
+    if channel < 1 || channel > 8 {
+        return Result.Err(TitleDraftError.InvalidTakeChannel)
+    }
+    let base = state.clone()
+    Result.Ok(TitleDraftState { take_channel: channel, ..base })
+}
+
+@derive(Eq, Show)
+pub struct TitleDraftListEntry {
+    pub title: freemix.types.InputId,
+    pub name: str,
+    pub on_air: bool,
+    pub dirty: bool,
+    pub stale: bool,
+    pub pending: bool,
+}
+
+pub fn title_draft_list_entry(state: TitleDraftState) -> TitleDraftListEntry {
+    TitleDraftListEntry {
+        title: state.live.title,
+        name: state.live.name.clone(),
+        on_air: state.live.on_air,
+        dirty: title_draft_dirty(state.clone()),
+        stale: title_draft_stale(state.clone()),
+        pending: state.pending is .Some(_),
+    }
+}
+
+/// Aggregate title draft workflow across every visible title.
+@derive(Eq, Show)
+pub struct TitleWorkflow {
+    pub drafts: Vec<TitleDraftState>,
+    pub selected: Option<freemix.types.InputId>,
+}
+
+pub fn TitleWorkflow.new() -> TitleWorkflow {
+    TitleWorkflow { drafts: [], selected: .None }
+}
+
+pub fn title_workflow_index(workflow: TitleWorkflow, title: freemix.types.InputId) -> Option<u64> {
+    let i: u64 = 0
+    while i < workflow.drafts.len() {
+        if workflow.drafts[i].title == title {
+            return Option.Some(i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn title_workflow_observe(workflow: TitleWorkflow, snapshot: TitleSnapshot) -> TitleWorkflow {
+    let drafts: Vec<TitleDraftState> = Vec.with_capacity(workflow.drafts.len() + 1)
+    let replaced = false
+    for draft in workflow.drafts.clone() {
+        if draft.title == snapshot.title {
+            drafts.push(title_draft_observe(draft, snapshot.clone()))
+            replaced = true
+        } else {
+            drafts.push(draft.clone())
+        }
+    }
+    if !replaced {
+        drafts.push(TitleDraftState.new(snapshot.clone()))
+    }
+    let base = workflow.clone()
+    TitleWorkflow { drafts, ..base }
+}
+
+pub fn title_workflow_select(
+    workflow: TitleWorkflow,
+    title: freemix.types.InputId,
+) -> Option<TitleWorkflow> {
+    match title_workflow_index(workflow.clone(), title) {
+        .None => Option.None,
+        .Some(_) => {
+            let base = workflow.clone()
+            Option.Some(TitleWorkflow { selected: Option.Some(title), ..base })
+        }
+    }
+}
+
+pub fn title_workflow_selected(workflow: TitleWorkflow) -> Option<TitleDraftState> {
+    match workflow.selected {
+        .None => Option.None,
+        .Some(title) => match title_workflow_index(workflow, title) {
+            .Some(index) => Option.Some(workflow.drafts[index].clone()),
+            .None => Option.None,
+        },
+    }
+}
+
+pub fn title_workflow_apply_reply(
+    workflow: TitleWorkflow,
+    request_id: u64,
+    reply: TitleDraftReply,
+) -> Result<(TitleWorkflow, TitleReplyOutcome), TitleDraftError> {
+    let i: u64 = 0
+    while i < workflow.drafts.len() {
+        let draft = workflow.drafts[i].clone()
+        match draft.pending {
+            .Some(pending) => if pending.request_id == request_id {
+                let (updated, outcome) = title_draft_apply_reply(draft, reply)?;
+                let drafts: Vec<TitleDraftState> = Vec.with_capacity(workflow.drafts.len())
+                let j: u64 = 0
+                while j < workflow.drafts.len() {
+                    if j == i { drafts.push(updated.clone()) } else { drafts.push(workflow.drafts[j].clone()) }
+                    j += 1
+                }
+                let base = workflow.clone()
+                return Result.Ok((TitleWorkflow { drafts, ..base }, outcome))
+            },
+            .None => {}
+        }
+        i += 1
+    }
+    Result.Err(TitleDraftError.UnknownTitle)
+}
+
+// ---------------------------------------------------------------------------
+// Template design editor bridge (freemix.titles.TitleEditor)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct TitleTemplateEditorView {
+    pub editor: freemix.titles.TitleEditor,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub revision: u64,
+}
+
+pub fn title_template_create(
+    template: freemix.titles.TitleTemplate,
+) -> TitleTemplateEditorView fails { freemix.titles.EditError } {
+    let editor = freemix.titles.TitleEditor.new(template)?
+    TitleTemplateEditorView {
+        can_undo: freemix.titles.TitleEditor.can_undo(editor.clone()),
+        can_redo: freemix.titles.TitleEditor.can_redo(editor.clone()),
+        revision: freemix.titles.TitleEditor.revision(editor.clone()),
+        editor,
+    }
+}
+
+pub fn title_template_apply(
+    view: TitleTemplateEditorView,
+    edit: freemix.titles.TitleEdit,
+) -> TitleTemplateEditorView fails { freemix.titles.EditError } {
+    let editor = view.editor.clone()
+    let revision = editor.apply(edit)?
+    TitleTemplateEditorView {
+        can_undo: freemix.titles.TitleEditor.can_undo(editor.clone()),
+        can_redo: freemix.titles.TitleEditor.can_redo(editor.clone()),
+        revision,
+        editor,
+    }
+}
+
+pub fn title_template_undo(
+    view: TitleTemplateEditorView,
+) -> TitleTemplateEditorView fails { freemix.titles.EditError } {
+    let editor = view.editor.clone()
+    let revision = editor.undo()?
+    TitleTemplateEditorView {
+        can_undo: freemix.titles.TitleEditor.can_undo(editor.clone()),
+        can_redo: freemix.titles.TitleEditor.can_redo(editor.clone()),
+        revision,
+        editor,
+    }
+}
+
+pub fn title_template_redo(
+    view: TitleTemplateEditorView,
+) -> TitleTemplateEditorView fails { freemix.titles.EditError } {
+    let editor = view.editor.clone()
+    let revision = editor.redo()?
+    TitleTemplateEditorView {
+        can_undo: freemix.titles.TitleEditor.can_undo(editor.clone()),
+        can_redo: freemix.titles.TitleEditor.can_redo(editor.clone()),
+        revision,
+        editor,
+    }
+}

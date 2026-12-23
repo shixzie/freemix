@@ -1,0 +1,101 @@
+/// Live driver: `scope`/`fork` workers sharing a ticking pipeline behind a
+/// mutex. Intended for deterministic concurrency tests under
+/// `std.tasks.Tasks.Deterministic` + `std.tasks.SimClock` (or native PoolTasks).
+/// The pipeline's frame order stays sequential under the lock, so the final
+/// stream digests are identical to a single-threaded run of the same frame count.
+namespace freemix.sim
+
+fn sim_concurrent_worker(
+    move handle: std.sync.Shared<std.sync.Mutex<SimPipeline>>,
+    frames: u64,
+) -> u64 {
+    let failures = std.sync.Shared.with_mutex<SimPipeline, u64>(handle, |mut p: SimPipeline| -> u64 {
+        let errs: u64 = 0u64
+        let failures: u64 = 0u64
+        let i: u64 = 0u64
+        while i < frames {
+            let ok: bool = try {
+                let _ = p.tick()?
+                true
+            } catch {
+                _ => false
+            }
+            if !ok {
+                errs += 1u64
+                break
+            }
+            i += 1u64
+        }
+        errs
+    })
+    std.sync.Shared.release_mutex(move handle)
+    failures
+}
+
+/// Ticks `frames_a` and `frames_b` concurrently from two scoped forks. The
+/// pipeline must already be `Running`; the returned statistics match a
+/// sequential `run_frames(frames_a + frames_b)` run bit for bit.
+pub fn sim_run_concurrent(
+    move pipeline: SimPipeline,
+    frames_a: u64,
+    frames_b: u64,
+) -> SimPipelineStats needs { std.tasks.Tasks } fails { SimError } {
+    let state = SimPipeline.lifecycle(pipeline)
+    if state != .Running {
+        fail SimError.NotRunning { state }
+    }
+    let shared = std.sync.Shared.new_mutex<SimPipeline>(pipeline)
+    let failures = scope {
+        let t1 = fork {
+            let h = shared.share()
+            sim_concurrent_worker(move h, frames_a)
+        }
+        let t2 = fork {
+            let h = shared.share()
+            sim_concurrent_worker(move h, frames_b)
+        }
+        let a = t1.join_ok()
+        let b = t2.join_ok()
+        a + b
+    }
+    let stats = std.sync.Shared.with_mutex<SimPipeline, SimPipelineStats>(shared, |mut p: SimPipeline| -> SimPipelineStats {
+        p.stats()
+    })
+    std.sync.Shared.release_mutex(move shared)
+    if failures != 0u64 {
+        fail SimError.ConcurrentFailure
+    }
+    stats
+}
+
+/// Live driver with one tick per fork: useful to exercise repeated fiber
+/// suspension points with the same determinism guarantee.
+pub fn sim_run_live_yield(move pipeline: SimPipeline, frames: u64) -> SimPipelineStats needs { std.tasks.Tasks } fails { SimError } {
+    let state = SimPipeline.lifecycle(pipeline)
+    if state != .Running {
+        fail SimError.NotRunning { state }
+    }
+    let shared = std.sync.Shared.new_mutex<SimPipeline>(pipeline)
+    let failures = scope {
+        let failures: u64 = 0u64
+        let i: u64 = 0u64
+        while i < frames {
+            let worker = fork {
+                let h = shared.share()
+                std.tasks.fiber_yield()
+                sim_concurrent_worker(move h, 1u64)
+            }
+            failures = failures + worker.join_ok()
+            i += 1u64
+        }
+        failures
+    }
+    let stats = std.sync.Shared.with_mutex<SimPipeline, SimPipelineStats>(shared, |mut p: SimPipeline| -> SimPipelineStats {
+        p.stats()
+    })
+    std.sync.Shared.release_mutex(move shared)
+    if failures != 0u64 {
+        fail SimError.ConcurrentFailure
+    }
+    stats
+}

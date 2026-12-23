@@ -1,0 +1,148 @@
+namespace freemix.render
+
+priv fn st_frame(w: u64, h: u64, seed: u8, pts_ns: i64) -> freemix.types.RawVideo {
+    let data: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let r = ((x * 53u64 + y * 17u64 + seed.to_u64()) % 256u64).to_u8()
+            let g = ((x * 11u64 + y * 67u64 + seed.to_u64() * 3u64) % 256u64).to_u8()
+            let b = ((x * 97u64 + y * 29u64 + seed.to_u64() * 5u64) % 256u64).to_u8()
+            data.push(r)
+            data.push(g)
+            data.push(b)
+            data.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    freemix.types.RawVideo {
+        data,
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: w, height: h },
+            rate: freemix.types.FPS_25,
+            pixel: .Rgba8,
+            scan: .Progressive,
+            color: freemix.types.BT709_LIMITED,
+        },
+        pts_ns,
+        duration_ns: 40_000_000,
+        keyframe: true,
+    }
+}
+
+test "still export PNG metadata, naming, checksum and JSON roundtrip" {
+    let gallery = StillGallery.new()
+    let frame = st_frame(4u64, 3u64, 7u8, 120_000_000i64)
+    let meta = capture_still(mut gallery, frame.clone(), .Png, .Program, 9u64)?
+    assert meta.id == "still-0001.png"
+    assert meta.file_name == "still-0001.png"
+    assert meta.sequence == 1u64
+    assert meta.width == 4u64 && meta.height == 3u64
+    assert meta.format == StillExportFormat.Png
+    assert meta.captured_pts_ns == 120_000_000i64
+    assert meta.frame_number == 9u64 && meta.source == StillSource.Program
+    let record = match gallery.find(meta.id.clone()) {
+        .Some(record) => record
+        .None => return
+    }
+    assert meta.byte_len == record.encoded.len()
+    assert meta.byte_len > 8u64
+    assert record.encoded[0] == 0x89u8 && record.encoded[1] == 0x50u8
+    assert meta.checksum == fnv1a_64(record.encoded.view_of())
+    assert meta.crc32 == crc32_ieee(record.encoded.view_of())
+    assert verify_still(meta.clone(), record.encoded.view_of())
+    assert verify_still_record(record.clone())
+    let json = std.json.encode(meta.clone())
+    let decoded = std.json.decode<StillMetadata>(json)?
+    assert decoded == meta
+    // Decoding the exported PNG returns the source pixels.
+    let limits = freemix.video.StillDecodeLimits.default()
+    let decoded_png = freemix.video.decode_still(record.encoded.view_of(), limits)?
+    assert decoded_png.frame.width == 4u32 && decoded_png.frame.height == 3u32
+    assert decoded_png.frame.pixels == frame.data
+    // Integrity verification rejects corruption and truncation.
+    let corrupt = record.encoded.clone()
+    corrupt[8] = corrupt[8] ^ 255u8
+    assert !verify_still(meta.clone(), corrupt.view_of())
+    assert !verify_still(meta.clone(), record.encoded.view_of()[0..record.encoded.len() - 1u64])
+}
+
+test "still export PPM rounds trip for verification and bounded gallery eviction" {
+    let gallery = StillGallery.new().with_limits(2u64, 100_000u64)
+    let meta1 = capture_still(mut gallery, st_frame(4u64, 4u64, 1u8, 0i64), .Ppm, .Preview, 0u64)?
+    let meta2 = capture_still(mut gallery, st_frame(4u64, 4u64, 2u8, 40_000_000i64), .Ppm, .Preview, 1u64)?
+    let meta3 = capture_still(mut gallery, st_frame(4u64, 4u64, 3u8, 80_000_000i64), .Ppm, .CleanProgram, 2u64)?
+    assert meta1.file_name == "still-0001.ppm" && meta3.file_name == "still-0003.ppm"
+    assert gallery.len() == 2u64 && gallery.evicted == 1u64
+    assert gallery.total_captured == 3u64 && gallery.next_sequence == 4u64
+    assert gallery.find(meta1.id.clone()) is .None
+    let meta_list = gallery.metadata()
+    assert meta_list.len() == 2u64
+    assert meta_list[0].id == meta2.id && meta_list[1].id == meta3.id
+    let record3 = match gallery.find(meta3.id.clone()) {
+        .Some(record) => record
+        .None => return
+    }
+    assert verify_still_record(record3.clone())
+    let (ppm_w, ppm_h, ppm_pixels) = freemix.video.ppm_decode_rgba8(record3.encoded.view_of())?
+    assert ppm_w == 4u32 && ppm_h == 4u32 && ppm_pixels.len() == 64u64
+    assert crc32_ieee(std.bytes.of_str("123456789").view_of()) == 0xCBF4_3926u32
+}
+
+test "still gallery refuses frames larger than its byte budget" {
+    let gallery = StillGallery.new().with_limits(4u64, 20u64)
+    let refused = try {
+        let _ = capture_still(mut gallery, st_frame(4u64, 4u64, 9u8, 0i64), .Ppm, .Program, 0u64)?
+        false
+    } catch {
+        RenderError.StillTooLarge { .. } => true,
+        _ => false,
+    }
+    assert refused
+    assert gallery.len() == 0u64
+}
+
+test "crop and monitor downscale helpers use video fit functions" {
+    let frame = st_frame(8u64, 4u64, 3u8, 0i64)
+    let crop_rect = freemix.video.CropRect.new(2u32, 1u32, 4u32, 2u32)
+    let cropped = crop_still_region(frame.clone(), crop_rect)?
+    assert cropped.width == 4u32 && cropped.height == 2u32
+    // Cropped pixel (0,0) equals source pixel (2,1).
+    let source_at = (1u64 * 8u64 + 2u64) * 4u64
+    assert cropped.pixels[0] == frame.data[source_at]
+    assert cropped.pixels[1] == frame.data[source_at + 1u64]
+    let down = downscale_monitor_frame(frame.clone(), 4u64, 4u64)?
+    assert down.width == 4u32 && down.height == 2u32
+    let big = downscale_monitor_frame(frame.clone(), 16u64, 16u64)?
+    assert big.width == 8u32 && big.height == 4u32 && big.pixels == frame.data
+    let gallery = StillGallery.new()
+    let crop_meta = capture_crop_still(mut gallery, frame.clone(), crop_rect, .Png, .Display, 5u64)?
+    assert crop_meta.width == 4u64 && crop_meta.height == 2u64
+    assert verify_still_record(match gallery.find(crop_meta.id.clone()) {
+        .Some(r) => r
+        .None => return
+    })
+}
+
+test "property: captured still checksum and verification are deterministic" (seed: u64, mut t: std.Tape) {
+    for trial in 0..24u64 {
+        let w = t.uint_span(1u64, 4u64)
+        let h = t.uint_span(1u64, 4u64)
+        let seed_byte = t.uint_span(0u64, 255u64).to_u8()
+        let frame = st_frame(w, h, seed_byte, (trial * 40_000_000u64).to_i64())
+        let gallery_a = StillGallery.new()
+        let gallery_b = StillGallery.new()
+        let meta_a = capture_still(mut gallery_a, frame.clone(), .Ppm, .Program, trial)?
+        let meta_b = capture_still(mut gallery_b, frame.clone(), .Ppm, .Program, trial)?
+        assert meta_a.checksum == meta_b.checksum
+        assert meta_a.crc32 == meta_b.crc32
+        assert meta_a.byte_len == meta_b.byte_len
+        let record = match gallery_a.find(meta_a.id.clone()) {
+            .Some(r) => r
+            .None => return
+        }
+        assert verify_still_record(record)
+    }
+}

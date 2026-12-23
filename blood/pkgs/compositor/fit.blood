@@ -1,0 +1,167 @@
+namespace freemix.compositor
+
+// ---------------------------------------------------------------------------
+// Exact integer placement of a source picture inside an arbitrary canvas.
+// Port of fit.rs (no floating point anywhere).
+// ---------------------------------------------------------------------------
+
+/// A target rectangle in canvas pixels (half-open).
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct CanvasRect {
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+}
+
+pub fn CanvasRect.new(x: u64, y: u64, width: u64, height: u64) -> CanvasRect {
+    CanvasRect { x, y, width, height }
+}
+
+pub fn CanvasRect.full(width: u64, height: u64) -> CanvasRect {
+    CanvasRect { x: 0, y: 0, width, height }
+}
+
+/// The crop and transform that place one source inside its target.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SourcePlacement {
+    pub crop: Option<CropRect>
+    pub transform: Transform2D
+}
+
+/// The placed picture's canvas footprint after rotation: `(x, y, width, height)`.
+pub fn SourcePlacement.bounds(p: SourcePlacement) -> (i64, i64, u64, u64) {
+    let size = p.transform.footprint()
+    (p.transform.translation_x, p.transform.translation_y, size.0, size.1)
+}
+
+/// A layer drawing `slot` with this placement.
+pub fn SourcePlacement.layer(p: SourcePlacement, slot: u64, z: i64) -> LayerSpec {
+    let layer = LayerSpec.source(slot, z, p.transform)
+    match p.crop {
+        .Some(crop) => LayerSpec { crop: .Some(crop), ..layer }
+        .None => layer
+    }
+}
+
+/// The largest rectangle with aspect ratio `aspect_width:aspect_height`
+/// centered inside `width x height`, relative to its top-left.
+pub fn center_cut(
+    width: u64,
+    height: u64,
+    aspect_width: u64,
+    aspect_height: u64,
+) -> CropRect fails { FitError } {
+    if width == 0 || height == 0 || aspect_width == 0 || aspect_height == 0 {
+        fail FitError.ZeroDimension
+    }
+    let wide = width * aspect_height
+    let tall = height * aspect_width
+    let dims: (u64, u64) = if wide > tall {
+        (rounded_ratio(height, aspect_width, aspect_height, width), height)
+    } else if wide < tall {
+        (width, rounded_ratio(width, aspect_height, aspect_width, height))
+    } else {
+        (width, height)
+    }
+    let cut_width = dims.0
+    let cut_height = dims.1
+    CropRect.new((width - cut_width) / 2, (height - cut_height) / 2, cut_width, cut_height)
+}
+
+fn rounded_ratio(value: u64, numerator: u64, denominator: u64, maximum: u64) -> u64 {
+    let top = 2u64 * value * numerator
+    let rounded = (top + denominator) / (2u64 * denominator)
+    if rounded < 1u64 { 1u64 } else if rounded > maximum { maximum } else { rounded }
+}
+
+fn rotated_size(width: u64, height: u64, rotation: QuarterTurn) -> (u64, u64) {
+    if rotation.swaps_axes() { (height, width) } else { (width, height) }
+}
+
+/// Places a `source_width x source_height` source inside `target` by `policy`.
+/// `src_region` optionally restricts the source to a crop rectangle first.
+/// Rotation turns clockwise by quarter turns. `OutputScaling.OneToOne` places
+/// the src_region at its native size centred in the target (overflow is clipped by
+/// the output canvas).
+pub fn place_source(
+    source_width: u64,
+    source_height: u64,
+    src_region: Option<CropRect>,
+    target: CanvasRect,
+    rotation: QuarterTurn,
+    policy: freemix.types.OutputScaling,
+) -> SourcePlacement fails { FitError } {
+    if source_width == 0 || source_height == 0 {
+        fail FitError.ZeroDimension
+    }
+    if source_width > MAX_SCENE_WIDTH || source_height > MAX_SCENE_HEIGHT {
+        fail FitError.SourceTooLarge { width: source_width, height: source_height }
+    }
+    let active = match src_region {
+        .Some(rect) => {
+            if !rect.is_valid(source_width, source_height) {
+                fail FitError.RegionOutsideSource {
+                    src_region: rect,
+                    source_width,
+                    source_height,
+                }
+            }
+            rect
+        }
+        .None => CropRect.new(0, 0, source_width, source_height)
+    }
+    if target.width == 0 || target.height == 0 {
+        fail FitError.ZeroDimension
+    }
+    if target.width > MAX_SCENE_WIDTH || target.height > MAX_SCENE_HEIGHT {
+        fail FitError.TargetTooLarge { target }
+    }
+    if target.x + target.width > MAX_SCENE_WIDTH + 1 || target.y + target.height > MAX_SCENE_HEIGHT + 1 {
+        fail FitError.TargetOutOfRange { target }
+    }
+    let turned = rotated_size(target.width, target.height, rotation)
+    let geometry: (CropRect, u64, u64) = match policy {
+        .Stretch => (active, turned.0, turned.1),
+        .Fit => {
+            let picture = center_cut(turned.0, turned.1, active.width, active.height)?
+            (active, picture.width, picture.height)
+        }
+        .Fill => {
+            let cut = center_cut(active.width, active.height, turned.0, turned.1)?
+            (CropRect.new(active.x + cut.x, active.y + cut.y, cut.width, cut.height), turned.0, turned.1)
+        }
+        .OneToOne => (active, active.width, active.height),
+    }
+    let crop = geometry.0
+    let scale_width = geometry.1
+    let scale_height = geometry.2
+    let placed = rotated_size(scale_width, scale_height, rotation)
+    // Signed centring: target.x + (target.width - placed.0) / 2 when larger,
+    // truncating toward zero for an odd leftover pixel (left/top on overflow
+    // is clamped by the canvas clip).
+    let tx = center_offset(target.x, target.width, placed.0)
+    let ty = center_offset(target.y, target.height, placed.1)
+    let whole_source = crop.x == 0 && crop.y == 0 && crop.width == source_width && crop.height == source_height
+    SourcePlacement {
+        crop: if whole_source { .None } else { .Some(crop) },
+        transform: Transform2D.new(tx, ty, scale_width, scale_height, rotation),
+    }
+}
+
+fn center_offset(origin: u64, available: u64, placed: u64) -> i64 {
+    if placed <= available {
+        origin.to_i64() + (available - placed).to_i64() / 2
+    } else {
+        origin.to_i64() - (placed - available).to_i64() / 2
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FitError {
+    ZeroDimension
+    SourceTooLarge { width: u64, height: u64 }
+    RegionOutsideSource { src_region: CropRect, source_width: u64, source_height: u64 }
+    TargetTooLarge { target: CanvasRect }
+    TargetOutOfRange { target: CanvasRect }
+}

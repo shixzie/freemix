@@ -1,0 +1,234 @@
+namespace freemix.replay
+
+/// Replay controller surface: live passthrough vs replay output vs preview
+/// replay, channel assignment, multiview layout selection, music policy, and
+/// typed operator actions. Ported from `controller.rs` and integration points.
+pub const MAX_JOG_FRAMES: i64 = 100
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ControllerMode {
+    LivePassthrough
+    ReplayOutput
+    PreviewReplay
+}
+
+@derive(Copy, Eq, Show)
+pub enum ControllerAction {
+    MarkIn
+    MarkOut
+    Play(PlaybackRate)
+    Pause
+    Jog(i64)
+    Shuttle(PlaybackRate)
+    SelectAngle(CameraId)
+    SelectChannel(ReplayChannelId)
+    ToggleLive
+}
+
+@derive(Copy, Eq, Show)
+pub enum ControllerError {
+    PreviewNotCued
+    ProgramNotCued
+    NothingToRecall
+    InvalidJogStep(i64)
+    InvalidChannelAssignment
+}
+
+@derive(Eq, Show)
+pub struct ReplayController {
+    pub mode: ControllerMode,
+    pub program: ReplayChannelId,
+    pub preview: ReplayChannelId,
+    pub target: ReplayChannelId,
+    pub multiview: Option<MultiviewLayout>,
+    pub music: Option<MusicBedSpec>,
+}
+
+pub fn ReplayController.new() -> ReplayController {
+    ReplayController {
+        mode: ControllerMode.LivePassthrough,
+        program: ReplayChannelId.A,
+        preview: ReplayChannelId.B,
+        target: ReplayChannelId.A,
+        multiview: Option.None,
+        music: Option.None,
+    }
+}
+
+/// Assigns the program output channel, swapping preview when needed so the
+/// two roles never point at the same channel.
+pub fn ReplayController.assign_program(
+    mut controller: ReplayController,
+    channel: ReplayChannelId,
+) {
+    if controller.preview == channel {
+        let previous_program = controller.program
+        controller.preview = previous_program
+    }
+    controller.program = channel
+}
+
+pub fn ReplayController.assign_preview(
+    mut controller: ReplayController,
+    channel: ReplayChannelId,
+) {
+    if controller.program == channel {
+        let previous_preview = controller.preview
+        controller.program = previous_preview
+    }
+    controller.preview = channel
+}
+
+pub fn ReplayController.select_target(
+    mut controller: ReplayController,
+    channel: ReplayChannelId,
+) {
+    controller.target = channel
+}
+
+/// Canonical controller mode for the current deck states: a recorded program
+/// selects ReplayOutput, otherwise a recorded preview selects PreviewReplay,
+/// otherwise LivePassthrough.
+pub fn ReplayController.canonical_mode(controller: ReplayController, decks: ReplayDecks) -> ControllerMode {
+    let program_recorded = match ReplayDecks.channel(decks, controller.program).mode {
+        ChannelMode.Live => false,
+        ChannelMode.Recorded { .. } => true,
+    }
+    if program_recorded { return ControllerMode.ReplayOutput }
+    let preview_recorded = match ReplayDecks.channel(decks, controller.preview).mode {
+        ChannelMode.Live => false,
+        ChannelMode.Recorded { .. } => true,
+    }
+    if preview_recorded { ControllerMode.PreviewReplay } else { ControllerMode.LivePassthrough }
+}
+
+/// Checks that the controller mode matches the canonical mode implied by its
+/// deck states and that the program and preview roles are distinct channels.
+pub fn ReplayController.is_consistent(controller: ReplayController, decks: ReplayDecks) -> bool {
+    if controller.program == controller.preview { return false }
+    controller.mode == ReplayController.canonical_mode(controller, decks)
+}
+
+/// Re-derives the mode from deck states after an action changes a channel.
+pub fn ReplayController.reconcile_mode(mut controller: ReplayController, decks: ReplayDecks) -> ControllerMode {
+    let mode = ReplayController.canonical_mode(controller, decks)
+    controller.mode = mode
+    mode
+}
+
+/// Applies a mode transition to the decks, rejecting transitions that would
+/// strand a channel without cued media. Live passthrough always succeeds by
+/// returning both channels to live.
+pub fn ReplayController.set_mode(
+    mut controller: ReplayController,
+    mode: ControllerMode,
+    mut decks: ReplayDecks,
+    live_edge_ns: i64,
+) -> () fails { ControllerError } {
+    match mode {
+        ControllerMode.LivePassthrough => {
+            ReplayDecks.go_live(mut decks, controller.program, live_edge_ns)
+            ReplayDecks.go_live(mut decks, controller.preview, live_edge_ns)
+            controller.mode = mode
+        },
+        ControllerMode.ReplayOutput => {
+            let program_live = match ReplayDecks.channel(decks, controller.program).mode {
+                ChannelMode.Live => true,
+                ChannelMode.Recorded { .. } => false,
+            }
+            if program_live { fail ControllerError.ProgramNotCued }
+            controller.mode = mode
+        },
+        ControllerMode.PreviewReplay => {
+            let preview_live = match ReplayDecks.channel(decks, controller.preview).mode {
+                ChannelMode.Live => true,
+                ChannelMode.Recorded { .. } => false,
+            }
+            if preview_live { fail ControllerError.PreviewNotCued }
+            ReplayDecks.go_live(mut decks, controller.program, live_edge_ns)
+            controller.mode = mode
+        },
+    }
+}
+
+pub fn ReplayController.select_multiview(mut controller: ReplayController, layout: MultiviewLayout) {
+    controller.multiview = Option.Some(layout.clone())
+}
+
+pub fn ReplayController.clear_multiview(mut controller: ReplayController) {
+    controller.multiview = Option.None
+}
+
+pub fn ReplayController.set_music(mut controller: ReplayController, spec: Option<MusicBedSpec>) {
+    controller.music = spec.clone()
+}
+
+/// Plans the stored music bed under a program of `program_samples` with
+/// explicit duck intervals, if a policy is configured.
+pub fn ReplayController.plan_music(
+    controller: ReplayController,
+    program_samples: u64,
+    ducks: Vec<SampleRange>,
+) -> Option<MusicBedPlan> fails { ReplayError } {
+    match controller.music {
+        Option.Some(spec) => {
+            let plan = MusicBedSpec.plan_samples(spec.clone(), program_samples, ducks)?
+            Option.Some(plan)
+        },
+        Option.None => Option.None,
+    }
+}
+
+/// Applies one typed operator action to the target channel.
+pub fn ReplayController.apply_action(
+    mut controller: ReplayController,
+    action: ControllerAction,
+    mut decks: ReplayDecks,
+    mut marks: ReplayMarks,
+    live_edge_ns: i64,
+    frame_duration_ns: u64,
+    events: EventDatabase,
+    recall: Option<EventId>,
+) -> () fails { ReplayError, ControllerError } {
+    let channel = controller.target
+    let position = ReplayChannel.presented_position(ReplayDecks.channel(decks, channel), live_edge_ns)
+    match action {
+        ControllerAction.MarkIn => ReplayMarks.set_in(mut marks, position),
+        ControllerAction.MarkOut => ReplayMarks.set_out(mut marks, position),
+        ControllerAction.Play(rate) => ReplayDecks.play(mut decks, channel, rate),
+        ControllerAction.Pause => ReplayDecks.pause(mut decks, channel),
+        ControllerAction.Jog(frames) => {
+            if frames == 0 || frames > MAX_JOG_FRAMES || frames < 0 - MAX_JOG_FRAMES {
+                fail ControllerError.InvalidJogStep(frames)
+            }
+            ReplayDecks.jog(mut decks, channel, frames, frame_duration_ns)?
+        },
+        ControllerAction.Shuttle(rate) => ReplayDecks.shuttle(mut decks, channel, rate),
+        ControllerAction.SelectAngle(camera) => {
+            ReplayDecks.select_event_angle(mut decks, channel, camera, events)?
+        },
+        ControllerAction.SelectChannel(next) => {
+            controller.target = next
+        },
+        ControllerAction.ToggleLive => {
+            let live = match ReplayDecks.channel(decks, channel).mode {
+                ChannelMode.Live => true,
+                ChannelMode.Recorded { .. } => false,
+            }
+            if live {
+                let event_id = match recall {
+                    Option.Some(id) => id,
+                    Option.None => fail ControllerError.NothingToRecall,
+                }
+                let event = match EventDatabase.event(events, event_id) {
+                    Option.Some(v) => v,
+                    Option.None => fail ControllerError.NothingToRecall,
+                }
+                ReplayDecks.cue_event(mut decks, channel, event)
+            } else {
+                ReplayDecks.go_live(mut decks, channel, live_edge_ns)
+            }
+        },
+    }
+    let _ = ReplayController.reconcile_mode(mut controller, decks)
+}

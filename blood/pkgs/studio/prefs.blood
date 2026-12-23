@@ -1,0 +1,531 @@
+namespace freemix.studio
+
+pub const STUDIO_PREFS_ENV: str = "FREEMIX_STUDIO_PREFS"
+pub const STUDIO_PREFS_FILE_NAME: str = "studio.conf"
+pub const STUDIO_PREFS_SAVE_DELAY_MS: u64 = 500
+pub const STUDIO_UI_SCALE_MIN_PERCENT: u16 = 90
+pub const STUDIO_UI_SCALE_MAX_PERCENT: u16 = 150
+pub const STUDIO_UI_SCALE_DEFAULT_PERCENT: u16 = 100
+pub const STUDIO_DEFAULT_TRANSITION_FRAMES_MIN: u32 = 1
+pub const STUDIO_DEFAULT_TRANSITION_FRAMES_MAX: u32 = 600
+pub const STUDIO_DEFAULT_TRANSITION_FRAMES: u32 = 15
+pub const STUDIO_TITLE_DURATION_FRAMES_MIN: u32 = 1
+pub const STUDIO_TITLE_DURATION_FRAMES_MAX: u32 = 9_000
+pub const STUDIO_TITLE_DURATION_FRAMES_DEFAULT: u32 = 150
+pub const STUDIO_CRAWL_SPEED_PERMILLE_MIN: u32 = 100
+pub const STUDIO_CRAWL_SPEED_PERMILLE_MAX: u32 = 5_000
+pub const STUDIO_CRAWL_SPEED_PERMILLE_DEFAULT: u32 = 1_000
+pub const STUDIO_OSC_PORT_DEFAULT: u16 = 9_000
+pub const STUDIO_WINDOW_WIDTH_MIN: u32 = 640
+pub const STUDIO_WINDOW_WIDTH_MAX: u32 = 7_680
+pub const STUDIO_WINDOW_HEIGHT_MIN: u32 = 480
+pub const STUDIO_WINDOW_HEIGHT_MAX: u32 = 4_320
+
+/// Local Studio console preferences saved to `studio.conf` as JSON. These are
+/// local to this console and never sent to the daemon.
+@derive(Eq, Show, std.Json)
+pub struct StudioPreferences {
+    pub schema_version: u32 = 1
+    /// Console UI language; `None` defers to the environment.
+    pub language: Option<StudioLanguage> = Option.None
+    /// Top-bar clock cycle; `None` keeps the 24-hour broadcast clock.
+    pub hour_cycle: Option<StudioHourCycle> = Option.None
+    /// UI scale in percent, clamped to `90..=150`.
+    pub ui_scale_percent: Option<u16> = Option.None
+    /// High-contrast theme.
+    pub high_contrast: Option<bool> = Option.None
+    /// Animation timeline snapping (its Snapping toggle).
+    pub timeline_snapping: Option<bool> = Option.None
+    /// Name of the workspace / saved layout the operator last used.
+    pub workspace_name: Option<str> = Option.None
+    pub window_width: u32 = 1_280
+    pub window_height: u32 = 720
+    /// Last daemon address or server URL entered in the connection dialog.
+    pub last_server_url: Option<str> = Option.None
+    /// Last `.freemix` project bundle opened by this console.
+    pub last_project_path: Option<str> = Option.None
+    /// Whether the console reconnects automatically after a drop.
+    pub auto_reconnect: bool = true
+    /// Default auto-transition length in frames (`1..=600`).
+    pub default_transition_frames: u32 = 15
+    /// Monitor bus headphone level in percent (`0..=100`).
+    pub monitor_volume_percent: u8 = 80
+    /// Program bus master level in percent (`0..=100`).
+    pub program_volume_percent: u8 = 100
+    /// MIDI controller input enabled.
+    pub midi_enabled: bool = false
+    pub midi_device: Option<str> = Option.None
+    /// OSC control listener enabled.
+    pub osc_enabled: bool = false
+    /// OSC listener port (`1..=65535`).
+    pub osc_port: u16 = 9_000
+    /// OSC listener address text (loopback).
+    pub osc_listen: Option<str> = Option.None
+    /// Default title take duration in frames (`1..=9000`).
+    pub default_title_duration_frames: u32 = 150
+    /// Default crawl/ticker speed in permille (`100..=5000`).
+    pub crawl_speed_permille: u32 = 1_000
+    /// Generate title-safe area guides in the console.
+    pub title_safe_guides: bool = true
+    /// Console key profile last applied.
+    pub shortcut_profile: Option<str> = Option.None
+}
+
+pub fn studio_default_preferences() -> StudioPreferences {
+    StudioPreferences {
+        schema_version: 1
+        language: Option.None
+        hour_cycle: Option.None
+        ui_scale_percent: Option.None
+        high_contrast: Option.None
+        timeline_snapping: Option.None
+        workspace_name: Option.None
+        window_width: 1_280
+        window_height: 720
+        last_server_url: Option.None
+        last_project_path: Option.None
+        auto_reconnect: true
+        default_transition_frames: STUDIO_DEFAULT_TRANSITION_FRAMES
+        monitor_volume_percent: 80
+        program_volume_percent: 100
+        midi_enabled: false
+        midi_device: Option.None
+        osc_enabled: false
+        osc_port: STUDIO_OSC_PORT_DEFAULT
+        osc_listen: Option.None
+        default_title_duration_frames: STUDIO_TITLE_DURATION_FRAMES_DEFAULT
+        crawl_speed_permille: STUDIO_CRAWL_SPEED_PERMILLE_DEFAULT
+        title_safe_guides: true
+        shortcut_profile: Option.None
+    }
+}
+
+/// Clamps any requested UI scale into the supported `90..=150` range.
+pub fn studio_clamp_ui_scale(percent: i64) -> u16 {
+    if percent < STUDIO_UI_SCALE_MIN_PERCENT.to_i64() {
+        STUDIO_UI_SCALE_MIN_PERCENT
+    } else if percent > STUDIO_UI_SCALE_MAX_PERCENT.to_i64() {
+        STUDIO_UI_SCALE_MAX_PERCENT
+    } else {
+        percent.to_u16()
+    }
+}
+
+/// Reads a saved scale: a whole percent, optionally ending in `%`, clamped.
+pub fn studio_parse_ui_scale(value: str) -> Option<u16> {
+    let trimmed = value.trim()
+    let without_percent = if trimmed.ends_with("%") {
+        trimmed[0..trimmed.len() - 1].clone()
+    } else {
+        trimmed.clone()
+    }
+    let digits = without_percent.trim_end()
+    let parsed: Option<i64> = try {
+        .Some(std.text.parse_i64(digits.clone())?)
+    } catch {
+        _ => .None
+    }
+    match parsed {
+        .Some(percent) => Option.Some(studio_clamp_ui_scale(percent))
+        .None => Option.None,
+    }
+}
+
+pub fn studio_parse_high_contrast(value: str) -> Option<bool> {
+    match value.trim() {
+        "on" | "true" | "high" => Option.Some(true),
+        "off" | "false" | "standard" => Option.Some(false),
+        _ => Option.None,
+    }
+}
+
+/// Clamps every bounded field of the preferences into its supported range.
+pub fn StudioPreferences.clamped(prefs: StudioPreferences) -> StudioPreferences {
+    let ui_scale: Option<u16> = match prefs.ui_scale_percent {
+        .Some(percent) => Option.Some(studio_clamp_ui_scale(percent.to_i64())),
+        .None => Option.None,
+    }
+    let monitor = if prefs.monitor_volume_percent > 100 { 100 } else { prefs.monitor_volume_percent }
+    let program = if prefs.program_volume_percent > 100 { 100 } else { prefs.program_volume_percent }
+    let transition = if prefs.default_transition_frames < STUDIO_DEFAULT_TRANSITION_FRAMES_MIN {
+        STUDIO_DEFAULT_TRANSITION_FRAMES_MIN
+    } else if prefs.default_transition_frames > STUDIO_DEFAULT_TRANSITION_FRAMES_MAX {
+        STUDIO_DEFAULT_TRANSITION_FRAMES_MAX
+    } else {
+        prefs.default_transition_frames
+    }
+    let title_duration = if prefs.default_title_duration_frames < STUDIO_TITLE_DURATION_FRAMES_MIN {
+        STUDIO_TITLE_DURATION_FRAMES_MIN
+    } else if prefs.default_title_duration_frames > STUDIO_TITLE_DURATION_FRAMES_MAX {
+        STUDIO_TITLE_DURATION_FRAMES_MAX
+    } else {
+        prefs.default_title_duration_frames
+    }
+    let crawl = if prefs.crawl_speed_permille < STUDIO_CRAWL_SPEED_PERMILLE_MIN {
+        STUDIO_CRAWL_SPEED_PERMILLE_MIN
+    } else if prefs.crawl_speed_permille > STUDIO_CRAWL_SPEED_PERMILLE_MAX {
+        STUDIO_CRAWL_SPEED_PERMILLE_MAX
+    } else {
+        prefs.crawl_speed_permille
+    }
+    let osc_port = if prefs.osc_port == 0 { 1 } else { prefs.osc_port }
+    let window_width = if prefs.window_width < STUDIO_WINDOW_WIDTH_MIN {
+        STUDIO_WINDOW_WIDTH_MIN
+    } else if prefs.window_width > STUDIO_WINDOW_WIDTH_MAX {
+        STUDIO_WINDOW_WIDTH_MAX
+    } else {
+        prefs.window_width
+    }
+    let window_height = if prefs.window_height < STUDIO_WINDOW_HEIGHT_MIN {
+        STUDIO_WINDOW_HEIGHT_MIN
+    } else if prefs.window_height > STUDIO_WINDOW_HEIGHT_MAX {
+        STUDIO_WINDOW_HEIGHT_MAX
+    } else {
+        prefs.window_height
+    }
+    StudioPreferences {
+        schema_version: prefs.schema_version
+        language: prefs.language
+        hour_cycle: prefs.hour_cycle
+        ui_scale_percent: ui_scale
+        high_contrast: prefs.high_contrast
+        timeline_snapping: prefs.timeline_snapping
+        workspace_name: prefs.workspace_name.clone()
+        window_width
+        window_height
+        last_server_url: prefs.last_server_url.clone()
+        last_project_path: prefs.last_project_path.clone()
+        auto_reconnect: prefs.auto_reconnect
+        default_transition_frames: transition
+        monitor_volume_percent: monitor
+        program_volume_percent: program
+        midi_enabled: prefs.midi_enabled
+        midi_device: prefs.midi_device.clone()
+        osc_enabled: prefs.osc_enabled
+        osc_port
+        osc_listen: prefs.osc_listen.clone()
+        default_title_duration_frames: title_duration
+        crawl_speed_permille: crawl
+        title_safe_guides: prefs.title_safe_guides
+        shortcut_profile: prefs.shortcut_profile.clone()
+    }
+}
+
+/// Validation issues reported before clamping.
+@derive(Eq, Show)
+pub struct StudioPrefsValidation {
+    pub issues: Vec<str>
+}
+
+pub fn StudioPrefsValidation.is_valid(v: StudioPrefsValidation) -> bool {
+    v.issues.len() == 0
+}
+
+pub fn StudioPreferences.validate(prefs: StudioPreferences) -> StudioPrefsValidation {
+    let issues: Vec<str> = Vec.new()
+    match prefs.ui_scale_percent {
+        .Some(percent) => {
+            if percent < STUDIO_UI_SCALE_MIN_PERCENT || percent > STUDIO_UI_SCALE_MAX_PERCENT {
+                issues.push("ui_scale_percent must be in ${STUDIO_UI_SCALE_MIN_PERCENT}..=${STUDIO_UI_SCALE_MAX_PERCENT}")
+            }
+        }
+        .None => (),
+    }
+    if prefs.monitor_volume_percent > 100 {
+        issues.push("monitor_volume_percent must be in 0..=100")
+    }
+    if prefs.program_volume_percent > 100 {
+        issues.push("program_volume_percent must be in 0..=100")
+    }
+    if prefs.default_transition_frames < STUDIO_DEFAULT_TRANSITION_FRAMES_MIN
+        || prefs.default_transition_frames > STUDIO_DEFAULT_TRANSITION_FRAMES_MAX {
+        issues.push("default_transition_frames must be in ${STUDIO_DEFAULT_TRANSITION_FRAMES_MIN}..=${STUDIO_DEFAULT_TRANSITION_FRAMES_MAX}")
+    }
+    if prefs.default_title_duration_frames < STUDIO_TITLE_DURATION_FRAMES_MIN
+        || prefs.default_title_duration_frames > STUDIO_TITLE_DURATION_FRAMES_MAX {
+        issues.push("default_title_duration_frames must be in ${STUDIO_TITLE_DURATION_FRAMES_MIN}..=${STUDIO_TITLE_DURATION_FRAMES_MAX}")
+    }
+    if prefs.crawl_speed_permille < STUDIO_CRAWL_SPEED_PERMILLE_MIN
+        || prefs.crawl_speed_permille > STUDIO_CRAWL_SPEED_PERMILLE_MAX {
+        issues.push("crawl_speed_permille must be in ${STUDIO_CRAWL_SPEED_PERMILLE_MIN}..=${STUDIO_CRAWL_SPEED_PERMILLE_MAX}")
+    }
+    if prefs.osc_port == 0 {
+        issues.push("osc_port must be nonzero")
+    }
+    if prefs.window_width < STUDIO_WINDOW_WIDTH_MIN || prefs.window_width > STUDIO_WINDOW_WIDTH_MAX {
+        issues.push("window_width is outside its supported range")
+    }
+    if prefs.window_height < STUDIO_WINDOW_HEIGHT_MIN || prefs.window_height > STUDIO_WINDOW_HEIGHT_MAX {
+        issues.push("window_height is outside its supported range")
+    }
+    StudioPrefsValidation { issues }
+}
+
+@derive(Eq, Show)
+pub enum StudioPrefsError {
+    Io { detail: str }
+    Corrupt { detail: str }
+}
+
+pub fn StudioPrefsError.message(error: StudioPrefsError) -> str {
+    match error {
+        .Io { detail } => "studio preferences I/O failed: ${detail}"
+        .Corrupt { detail } => "studio preferences are corrupt: ${detail}"
+    }
+}
+
+priv fn studio_prefs_io_fail(detail: str) -> StudioPrefsError {
+    StudioPrefsError.Io { detail: detail.clone() }
+}
+
+priv fn studio_prefs_join(base: str, leaf: str) -> str {
+    if base.len() == 0 { return leaf.clone() }
+    if base.ends_with("/") || base.ends_with("\\") {
+        "${base}${leaf}"
+    } else {
+        "${base}/${leaf}"
+    }
+}
+
+/// The preferences file for this platform, resolved from an environment map.
+/// Mirrors `preferences_path` in `apps/freemix-studio/src/prefs.rs`.
+pub fn studio_preferences_path(env: Map<str, str>, windows: bool, macos: bool) -> Option<str> {
+    let explicit = studio_env_get(env.clone(), STUDIO_PREFS_ENV)
+    if explicit is .Some(path) { return Option.Some(path.clone()) }
+    if windows {
+        let appdata = studio_env_get(env.clone(), "APPDATA")
+        match appdata {
+            .Some(base) => Option.Some(studio_prefs_join(studio_prefs_join(base.clone(), "FreeMix"), STUDIO_PREFS_FILE_NAME)),
+            .None => Option.None,
+        }
+    } else if macos {
+        match studio_env_get(env.clone(), "HOME") {
+            .Some(home) => {
+                let support = studio_prefs_join(home.clone(), "Library")
+                let support = studio_prefs_join(support.clone(), "Application Support")
+                let directory = studio_prefs_join(support.clone(), "FreeMix")
+                Option.Some(studio_prefs_join(directory.clone(), STUDIO_PREFS_FILE_NAME))
+            }
+            .None => Option.None,
+        }
+    } else {
+        let xdg = studio_env_get(env.clone(), "XDG_CONFIG_HOME")
+        let base: Option<str> = match xdg {
+            .Some(value) if value.starts_with("/") => Option.Some(value.clone()),
+            _ => match studio_env_get(env.clone(), "HOME") {
+                .Some(home) => Option.Some(studio_prefs_join(home.clone(), ".config")),
+                .None => Option.None,
+            },
+        }
+        match base {
+            .Some(value) => {
+                let dir = studio_prefs_join(value.clone(), "freemix")
+                Option.Some(studio_prefs_join(dir.clone(), STUDIO_PREFS_FILE_NAME))
+            }
+            .None => Option.None,
+        }
+    }
+}
+
+priv fn studio_env_get(env: Map<str, str>, name: str) -> Option<str> {
+    match env.lookup(name.clone()) {
+        .Some(value) if value.len() > 0 => Option.Some(value.clone()),
+        _ => Option.None,
+    }
+}
+
+/// Loads preferences from `path`; a missing file yields defaults, while
+/// corrupt JSON fails without modifying (or deleting) the existing file.
+pub fn studio_load_preferences(path: str) -> StudioPreferences needs { std.sys.Fs } fails { StudioPrefsError } {
+    let exists = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        error => fail studio_prefs_io_fail(std.text.show(error))
+    }
+    if !exists {
+        return studio_default_preferences()
+    }
+    let bytes = try {
+        std.sys.Fs.read(path.clone())?
+    } catch {
+        error => fail studio_prefs_io_fail(std.text.show(error))
+    }
+    if bytes.len() > 1_048_576 {
+        fail StudioPrefsError.Corrupt { detail: "preferences file is too large" }
+    }
+    let text = try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        _ => fail StudioPrefsError.Corrupt { detail: "preferences file is not UTF-8" }
+    }
+    let decoded: StudioPreferences = try {
+        std.json.decode<StudioPreferences>(text.clone())?
+    } catch {
+        bad => fail StudioPrefsError.Corrupt { detail: std.text.show(bad.clone()) }
+    }
+    decoded.clamped()
+}
+
+/// Saves preferences atomically, creating the parent directory. The file is
+/// replaced completely, so a shorter document never keeps stale tail bytes.
+pub fn studio_save_preferences(path: str, prefs: StudioPreferences) -> () needs { std.sys.Fs } fails { StudioPrefsError } {
+    if path.trim().len() == 0 {
+        fail StudioPrefsError.Io { detail: "preferences path must not be empty" }
+    }
+    let normalized = prefs.clamped()
+    let parent = freemix.preset.path_parent(path.clone())
+    if parent != "." && parent.len() > 0 {
+        try {
+            std.sys.Fs.make_dir_all(parent.clone())?
+        } catch {
+            error => fail studio_prefs_io_fail(std.text.show(error))
+        }
+    }
+    let text = std.json.encode<StudioPreferences>(normalized)
+    try {
+        std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(text))?
+    } catch {
+        error => fail studio_prefs_io_fail(std.text.show(error))
+    }
+}
+
+/// UI values observed each frame; `StudioPreferenceStore` saves only fields
+/// that actually changed, preserving session-only `--lang`/`--clock` overrides.
+@derive(Copy, Eq, Show)
+pub struct StudioObservedUi {
+    pub language: Option<StudioLanguage>
+    pub hour_cycle: Option<StudioHourCycle>
+    pub ui_scale_percent: u16
+    pub high_contrast: bool
+}
+
+/// Debounced preference writer mirroring `PreferenceStore` in prefs.rs built
+/// on explicit `now_ms` instead of `Instant`.
+@derive(Eq, Show)
+pub struct StudioPreferenceStore {
+    pub path: Option<str>
+    pub saved: StudioPreferences
+    pub known_language: Option<StudioLanguage>
+    pub known_hour_cycle: Option<StudioHourCycle>
+    pub known_ui_scale: u16
+    pub known_high_contrast: bool
+    pub known_snapping: bool
+    pub pending_since_ms: Option<u64>
+}
+
+pub fn StudioPreferenceStore.new(path: Option<str>, saved: StudioPreferences) -> StudioPreferenceStore {
+    let normalized = saved.clamped()
+    StudioPreferenceStore {
+        path: path.clone()
+        saved: normalized.clone()
+        known_language: normalized.language
+        known_hour_cycle: normalized.hour_cycle
+        known_ui_scale: match normalized.ui_scale_percent {
+            .Some(percent) => percent
+            .None => STUDIO_UI_SCALE_DEFAULT_PERCENT
+        }
+        known_high_contrast: match normalized.high_contrast {
+            .Some(value) => value
+            .None => false
+        }
+        known_snapping: match normalized.timeline_snapping {
+            .Some(value) => value
+            .None => true
+        }
+        pending_since_ms: Option.None
+    }
+}
+
+pub fn StudioPreferenceStore.is_pending(store: StudioPreferenceStore) -> bool {
+    store.pending_since_ms is .Some(_)
+}
+
+/// Notes changed UI fields at `now_ms`; returns whether anything changed.
+pub fn studio_store_note_ui(mut store: StudioPreferenceStore, now_ms: u64, observed: StudioObservedUi) -> bool {
+    let changed = false
+    if observed.language != store.known_language {
+        store.known_language = observed.language
+        store.saved.language = observed.language
+        changed = true
+    }
+    if observed.hour_cycle != store.known_hour_cycle {
+        store.known_hour_cycle = observed.hour_cycle
+        store.saved.hour_cycle = observed.hour_cycle
+        changed = true
+    }
+    let scale = studio_clamp_ui_scale(observed.ui_scale_percent.to_i64())
+    if scale != store.known_ui_scale {
+        store.known_ui_scale = scale
+        store.saved.ui_scale_percent = .Some(scale)
+        changed = true
+    }
+    if observed.high_contrast != store.known_high_contrast {
+        store.known_high_contrast = observed.high_contrast
+        store.saved.high_contrast = .Some(observed.high_contrast)
+        changed = true
+    }
+    if changed {
+        store.pending_since_ms = Option.Some(now_ms)
+    }
+    changed
+}
+
+pub fn studio_store_note_snapping(mut store: StudioPreferenceStore, now_ms: u64, snapping: bool) {
+    if snapping != store.known_snapping {
+        store.known_snapping = snapping
+        store.saved.timeline_snapping = Option.Some(snapping)
+        store.pending_since_ms = Option.Some(now_ms)
+    }
+}
+
+/// Writes a pending change immediately (on exit).
+pub fn studio_store_flush(mut store: StudioPreferenceStore) -> () needs { std.sys.Fs } fails { StudioPrefsError } {
+    if store.pending_since_ms is .None { return () }
+    match store.path.clone() {
+        .Some(path) => studio_save_preferences(path.clone(), store.saved.clone())?,
+        .None => (),
+    }
+    store.pending_since_ms = Option.None
+}
+
+/// Notes UI changes and writes once they have stayed unchanged for
+/// `STUDIO_PREFS_SAVE_DELAY_MS`. Returns how long until a pending write is
+/// due, or `None` when nothing is pending.
+pub fn studio_store_observe_at(
+    mut store: StudioPreferenceStore,
+    now_ms: u64,
+    observed: StudioObservedUi,
+) -> Option<u64> needs { std.sys.Fs } fails { StudioPrefsError } {
+    let _ = studio_store_note_ui(mut store, now_ms, observed)
+    let since = match store.pending_since_ms {
+        .Some(value) => value
+        .None => return Option.None,
+    }
+    let elapsed = now_ms.saturating_sub(since)
+    if elapsed < STUDIO_PREFS_SAVE_DELAY_MS {
+        return Option.Some(STUDIO_PREFS_SAVE_DELAY_MS - elapsed)
+    }
+    let failure: Option<StudioPrefsError> = try {
+        studio_store_flush(mut store)?
+        Option.None
+    } catch {
+        error => Option.Some(error.clone()),
+    }
+    match failure {
+        .Some(error) => {
+            store.pending_since_ms = Option.Some(now_ms)
+            fail error
+        }
+        .None => Option.None,
+    }
+}
+
+/// Immediate observe + flush (Rust `PreferenceStore::observe`).
+pub fn studio_store_observe(
+    mut store: StudioPreferenceStore,
+    now_ms: u64,
+    observed: StudioObservedUi,
+) -> () needs { std.sys.Fs } fails { StudioPrefsError } {
+    let _ = studio_store_note_ui(mut store, now_ms, observed)
+    studio_store_flush(mut store)?
+}

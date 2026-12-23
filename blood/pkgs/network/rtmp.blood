@@ -1,0 +1,534 @@
+namespace freemix.network
+
+/// Minimum redactable stream key length.
+pub const RTMP_MIN_STREAM_KEY_BYTES: u64 = 4
+/// Maximum redactable stream key length.
+pub const RTMP_MAX_STREAM_KEY_BYTES: u64 = 512
+/// Maximum streaming destination URL length.
+pub const RTMP_MAX_DESTINATION_BYTES: u64 = 2_048
+/// RTMP handshake version byte.
+pub const RTMP_HANDSHAKE_VERSION: u8 = 3
+/// Default RTMP chunk size.
+pub const RTMP_DEFAULT_CHUNK_SIZE: u32 = 128
+/// Maximum RTMP message length representable in a 24-bit field.
+pub const RTMP_MAX_MESSAGE_LENGTH: u32 = 0xFF_FFFF
+/// Standard RTMP message type ids.
+pub const RTMP_MSG_SET_CHUNK_SIZE: u8 = 1
+pub const RTMP_MSG_ABORT: u8 = 2
+pub const RTMP_MSG_ACK: u8 = 3
+pub const RTMP_MSG_USER_CONTROL: u8 = 4
+pub const RTMP_MSG_WINDOW_ACK_SIZE: u8 = 5
+pub const RTMP_MSG_SET_PEER_BANDWIDTH: u8 = 6
+pub const RTMP_MSG_AUDIO: u8 = 8
+pub const RTMP_MSG_VIDEO: u8 = 9
+pub const RTMP_MSG_AMF3_DATA: u8 = 15
+pub const RTMP_MSG_AMF3_COMMAND: u8 = 17
+pub const RTMP_MSG_AMF0_DATA: u8 = 18
+pub const RTMP_MSG_AMF0_COMMAND: u8 = 20
+pub const RTMP_MSG_AGGREGATE: u8 = 22
+
+@derive(Eq, Show)
+pub enum RtmpConfigError {
+    InvalidStreamKey
+    InvalidSrtStreamId
+}
+
+/// One already-resolved stream key. `Show` never renders it.
+@derive(Eq)
+pub struct RtmpStreamKey {
+    priv value: str,
+}
+
+pub fn RtmpStreamKey.new(value: str) -> RtmpStreamKey fails { RtmpConfigError } {
+    let n = value.len()
+    if n < RTMP_MIN_STREAM_KEY_BYTES || n > RTMP_MAX_STREAM_KEY_BYTES {
+        fail RtmpConfigError.InvalidStreamKey
+    }
+    if !rtmp_printable_no_space(value) || value.contains("/") {
+        fail RtmpConfigError.InvalidStreamKey
+    }
+    RtmpStreamKey { value: value.clone() }
+}
+
+pub fn RtmpStreamKey.for_protocol(
+    protocol: NetworkOutputProtocol,
+    value: str,
+) -> RtmpStreamKey fails { RtmpConfigError } {
+    let key = RtmpStreamKey.new(value)?
+    if protocol == .Srt && (key.value.contains("&") || key.value.contains("?")) {
+        fail RtmpConfigError.InvalidSrtStreamId
+    }
+    key
+}
+
+pub fn RtmpStreamKey.len(k: RtmpStreamKey) -> u64 { k.value.len() }
+
+/// Explicit secret-resolution boundary.
+pub fn RtmpStreamKey.expose(k: RtmpStreamKey) -> str { k.value.clone() }
+
+impl std.Show for RtmpStreamKey {
+    fn show(x: Self, mut out: str) {
+        out.push("RtmpStreamKey(****)")
+    }
+}
+
+priv fn rtmp_printable_no_space(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        if b < 0x21 || b > 0x7e { return false }
+        i += 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Streaming destination URL validation and redaction
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum RtmpDestinationKind { Rtmp, Rtmps, Srt, Hls }
+
+@derive(Eq, Show)
+pub enum RtmpDestinationError {
+    Empty
+    TooLong
+    InvalidCharacter
+    UnsupportedScheme
+    MissingHost
+    EmbeddedCredentials
+    MissingStreamKey
+    StreamKeyTooShort
+    MalformedSrtUrl
+    PathNotAbsolute
+    MalformedHlsPath
+}
+
+@derive(Eq)
+pub struct RtmpDestination {
+    priv url: str
+    priv redacted: str
+    priv key_offset: u64
+    priv kind: RtmpDestinationKind
+}
+
+pub fn RtmpDestination.parse(url: str) -> RtmpDestination fails { RtmpDestinationError } {
+    if url.is_empty() { fail RtmpDestinationError.Empty }
+    if url.len() > RTMP_MAX_DESTINATION_BYTES { fail RtmpDestinationError.TooLong }
+    if !rtmp_printable_no_space(url) { fail RtmpDestinationError.InvalidCharacter }
+    let kind = RtmpDestinationKind.Rtmp
+    let rest: str = ""
+    if url.starts_with("rtmp://") {
+        kind = .Rtmp
+        rest = url[7..].clone()
+    } else if url.starts_with("rtmps://") {
+        kind = .Rtmps
+        rest = url[8..].clone()
+    } else if url.starts_with("srt://") {
+        kind = .Srt
+        rest = url[6..].clone()
+    } else if url.starts_with("hls://") {
+        kind = .Hls
+        rest = url[6..].clone()
+    } else {
+        fail RtmpDestinationError.UnsupportedScheme
+    }
+    let key: str = ""
+    if kind == .Rtmp || kind == .Rtmps {
+        key = rtmp_extract_rtmp_key(rest)?
+    } else if kind == .Srt {
+        match rtmp_extract_srt_stream_id(rest)? {
+            .Some(v) => key = v,
+            .None => key = "",
+        }
+    } else {
+        rtmp_validate_hls_directory(rest)?
+        key = ""
+    }
+    let key_offset = url.len() - key.len()
+    let redacted = if key.is_empty() {
+        url.clone()
+    } else {
+        "${url[..key_offset]}****"
+    }
+    RtmpDestination { url: url.clone(), redacted, key_offset, kind }
+}
+
+priv fn rtmp_split_once(text: str, needle: str) -> Option<(str, str)> {
+    let .Some(at) = omt_find(text, needle) else { return .None }
+    .Some((text[..at].clone(), text[at + needle.len()..].clone()))
+}
+
+priv fn rtmp_extract_rtmp_key(rest: str) -> str fails { RtmpDestinationError } {
+    let .Some((authority, path)) = rtmp_split_once(rest, "/") else {
+        fail RtmpDestinationError.MissingStreamKey
+    }
+    if authority.is_empty() { fail RtmpDestinationError.MissingHost }
+    if authority.contains("@") { fail RtmpDestinationError.EmbeddedCredentials }
+    let path_end = match omt_find(path, "?") {
+        .Some(at) => at,
+        .None => path.len(),
+    }
+    let before_query = path[..path_end].clone()
+    let key_start = match text_rfind(before_query, "/") {
+        .Some(at) => at + 1,
+        .None => fail RtmpDestinationError.MissingStreamKey,
+    }
+    let found_key = path[key_start..].clone()
+    if found_key.len() < RTMP_MIN_STREAM_KEY_BYTES { fail RtmpDestinationError.StreamKeyTooShort }
+    found_key
+}
+
+priv fn text_rfind(text: str, needle: str) -> Option<u64> {
+    if needle.len() > text.len() { return .None }
+    let at = text.len() - needle.len() + 1
+    let i = at
+    while i > 0 {
+        i -= 1
+        if std.text.matches_at(text, i, needle) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rtmp_extract_srt_stream_id(rest: str) -> Option<str> fails { RtmpDestinationError } {
+    let authority: str = rest.clone()
+    let query: Option<str> = .None
+    if rest.contains("?") {
+        let .Some((a, q)) = rtmp_split_once(rest, "?") else {
+            fail RtmpDestinationError.MalformedSrtUrl
+        }
+        if q.contains("?") || q.contains("&") { fail RtmpDestinationError.MalformedSrtUrl }
+        authority = a
+        query = .Some(q)
+    }
+    if authority.is_empty() { fail RtmpDestinationError.MissingHost }
+    if authority.contains("@") { fail RtmpDestinationError.EmbeddedCredentials }
+    if authority.contains("/") || (query is .Some(q) && q.contains("/")) {
+        fail RtmpDestinationError.MalformedSrtUrl
+    }
+    let .Some(q) = query else { return .None }
+    let .Some((name, value)) = rtmp_split_once(q, "=") else {
+        fail RtmpDestinationError.MalformedSrtUrl
+    }
+    if name != "streamid" { fail RtmpDestinationError.MalformedSrtUrl }
+    if value.len() < RTMP_MIN_STREAM_KEY_BYTES { fail RtmpDestinationError.StreamKeyTooShort }
+    .Some(value)
+}
+
+priv fn rtmp_validate_hls_directory(rest: str) -> () fails { RtmpDestinationError } {
+    if !rest.starts_with("/") { fail RtmpDestinationError.PathNotAbsolute }
+    if !valid_local_directory(rest) { fail RtmpDestinationError.MalformedHlsPath }
+}
+
+pub fn RtmpDestination.kind(d: RtmpDestination) -> RtmpDestinationKind { d.kind }
+pub fn RtmpDestination.redacted(d: RtmpDestination) -> str { d.redacted.clone() }
+pub fn RtmpDestination.local_directory(d: RtmpDestination) -> Option<str> {
+    if d.kind == .Hls { .Some(d.url[6..].clone()) } else { .None }
+}
+pub fn RtmpDestination.key(d: RtmpDestination) -> str { d.url[d.key_offset..].clone() }
+
+impl std.Show for RtmpDestination {
+    fn show(d: Self, mut out: str) {
+        out.push(d.redacted)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RTMP URL / TCUrl parsing
+
+@derive(Eq, Show, std.Json)
+pub struct RtmpUrlParts {
+    pub scheme: str
+    pub host: str
+    pub port: Option<u16>
+    pub app: str
+    pub playpath: str
+    pub tc_url: str,
+}
+
+/// Derives the application and stream name exactly as ffmpeg's RTMP
+/// protocol does from a URL path.
+pub fn rtmp_app_and_playpath(path: str) -> (str, str) {
+    let app: str = ""
+    let name: Option<str> = .None
+    if path.starts_with("/ondemand/") {
+        app = "ondemand"
+        name = .Some(path[10..].clone())
+    } else if path.len() >= 1 {
+        let next = path[1..].clone()
+        match omt_find(next, "/") {
+            .None => { app = next }
+            .Some(slash) => {
+                let after = next[slash + 1..].clone()
+                let colon = omt_find(after, ":")
+                match omt_find(after, "/") {
+                    .Some(second) if match colon { .None => true, .Some(c) => c > second } => {
+                        app = next[..slash + 1 + second].clone()
+                        name = .Some(after[second + 1..].clone())
+                    }
+                    _ => {
+                        app = next[..slash].clone()
+                        name = .Some(after)
+                    }
+                }
+            }
+        }
+    }
+    let .Some(playpath) = name else { return (app, "") }
+    let result = playpath.clone()
+    if result.ends_with(".flv") {
+        result = result[..result.len() - 4].clone()
+    } else if result.ends_with(".mp4") {
+        result = "mp4:${result[..result.len() - 4]}"
+    } else if result.ends_with(".f4v") {
+        result = "mp4:${result[..result.len() - 4]}"
+    }
+    (app, result)
+}
+
+pub fn RtmpUrlParts.parse(url: str) -> RtmpUrlParts fails { RtmpDestinationError } {
+    if url.is_empty() { fail RtmpDestinationError.Empty }
+    if url.len() > RTMP_MAX_DESTINATION_BYTES { fail RtmpDestinationError.TooLong }
+    if !rtmp_printable_no_space(url) { fail RtmpDestinationError.InvalidCharacter }
+    let scheme: str = ""
+    let rest: str = ""
+    if url.starts_with("rtmp://") {
+        scheme = "rtmp"
+        rest = url[7..].clone()
+    } else if url.starts_with("rtmps://") {
+        scheme = "rtmps"
+        rest = url[8..].clone()
+    } else {
+        fail RtmpDestinationError.UnsupportedScheme
+    }
+    let slash = omt_find(rest, "/")
+    let (authority, path) = match slash {
+        .Some(at) => (rest[..at].clone(), rest[at..].clone()),
+        .None => (rest.clone(), ""),
+    }
+    if authority.is_empty() { fail RtmpDestinationError.MissingHost }
+    if authority.contains("@") { fail RtmpDestinationError.EmbeddedCredentials }
+    let host: str = authority.clone()
+    let port: Option<u16> = .None
+    if authority.contains(":") {
+        let .Some((h, p)) = rtmp_split_once(authority, ":") else {
+            fail RtmpDestinationError.MissingHost
+        }
+        if h.is_empty() { fail RtmpDestinationError.MissingHost }
+        let .Some(pv) = hls_parse_digits(p) else { fail RtmpDestinationError.MissingHost }
+        if pv == 0 || pv > 65_535 { fail RtmpDestinationError.MissingHost }
+        host = h
+        port = .Some(pv.to_u16())
+    }
+    let (app, playpath) = rtmp_app_and_playpath(path)
+    let tc_url = if port is .Some(p) {
+        "${scheme}://${host}:${p}/${app}"
+    } else {
+        "${scheme}://${host}/${app}"
+    }
+    RtmpUrlParts {
+        scheme: scheme.clone(),
+        host,
+        port,
+        app,
+        playpath,
+        tc_url,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RTMP handshake (C0/C1/C2, S0/S1/S2), version 3 simple handshake
+
+@derive(Eq, Show, std.Json)
+pub struct RtmpHandshakeResponse {
+    pub s0: u8,
+    pub s1: Vec<u8>,
+    pub s2: Vec<u8>,
+}
+
+pub fn RtmpHandshake.client_c0() -> u8 { RTMP_HANDSHAKE_VERSION }
+
+pub fn RtmpHandshake.client_c1(timestamp: u32, random: [u8]) -> Vec<u8> fails { RtmpConfigError } {
+    if random.len() != 1528 { fail RtmpConfigError.InvalidStreamKey }
+    let out = std.bytes.Bytes.with_capacity(1536)
+    out.push_u32_be(timestamp)
+    out.push_u32_be(0)
+    out.push_bytes(random)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn RtmpHandshake.server_response(c1: [u8]) -> RtmpHandshakeResponse fails { RtmpConfigError } {
+    if c1.len() != 1536 { fail RtmpConfigError.InvalidStreamKey }
+    let s1 = std.bytes.Bytes.with_capacity(1536)
+    s1.push_u32_be(0)
+    s1.push_u32_be(0)
+    let i: u64 = 8
+    while i < 1536 {
+        s1.push_byte(c1[i].wrapping_add(1))
+        i += 1
+    }
+    let s1_bytes = std.bytes.Bytes.into_vec(move s1)
+    RtmpHandshakeResponse {
+        s0: RTMP_HANDSHAKE_VERSION,
+        s1: s1_bytes.clone(),
+        s2: c1.to_vec(),
+    }
+}
+
+pub fn RtmpHandshake.validate_version(version: u8) -> bool {
+    version == RTMP_HANDSHAKE_VERSION
+}
+
+pub fn RtmpHandshake.validate_c2(c1: [u8], c2: [u8]) -> bool {
+    if c1.len() != 1536 || c2.len() != 1536 { return false }
+    let i: u64 = 0
+    while i < 1536 {
+        if c1[i] != c2[i] { return false }
+        i += 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// RTMP chunk stream header codec
+
+@derive(Eq, Show)
+pub enum RtmpProtocolError {
+    InvalidFormat
+    InvalidChunkStreamId
+    Truncated
+    TimestampFieldOverflow
+    MessageTooLarge
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct RtmpChunkHeader {
+    pub fmt: u8
+    pub chunk_stream_id: u32
+    pub timestamp_or_delta: u32
+    pub message_length: u32
+    pub message_type_id: u8
+    pub message_stream_id: u32
+    pub extended_timestamp: bool
+    pub consumed: u64,
+}
+
+pub fn RtmpChunkHeader.encode(h: RtmpChunkHeader) -> Vec<u8> fails { RtmpProtocolError } {
+    if h.fmt > 3 { fail RtmpProtocolError.InvalidFormat }
+    if h.chunk_stream_id < 2 || h.chunk_stream_id > 65_599 {
+        fail RtmpProtocolError.InvalidChunkStreamId
+    }
+    if h.message_length > RTMP_MAX_MESSAGE_LENGTH { fail RtmpProtocolError.MessageTooLarge }
+    let out = std.bytes.Bytes.with_capacity(16)
+    let fmt_bits = h.fmt & 3
+    if h.chunk_stream_id < 64 {
+        out.push_byte((fmt_bits << 6) | h.chunk_stream_id.to_u8())
+    } else if h.chunk_stream_id < 320 {
+        out.push_byte((fmt_bits << 6) | 0)
+        out.push_byte((h.chunk_stream_id - 64).to_u8())
+    } else {
+        out.push_byte((fmt_bits << 6) | 1)
+        let v = h.chunk_stream_id - 64
+        out.push_byte((v & 0xFF).to_u8())
+        out.push_byte(((v >> 8) & 0xFF).to_u8())
+    }
+    let ts = h.timestamp_or_delta
+    let ext = h.extended_timestamp || ts >= 0xFF_FFFF
+    if ext { ts = 0xFF_FFFF }
+    if h.fmt <= 2 {
+        out.push_byte(((ts >> 16) & 0xFF).to_u8())
+        out.push_byte(((ts >> 8) & 0xFF).to_u8())
+        out.push_byte((ts & 0xFF).to_u8())
+    }
+    if h.fmt <= 1 {
+        out.push_byte(((h.message_length >> 16) & 0xFF).to_u8())
+        out.push_byte(((h.message_length >> 8) & 0xFF).to_u8())
+        out.push_byte((h.message_length & 0xFF).to_u8())
+        out.push_byte(h.message_type_id)
+    }
+    if h.fmt == 0 {
+        // message stream id is little-endian on the wire
+        out.push_byte((h.message_stream_id & 0xFF).to_u8())
+        out.push_byte(((h.message_stream_id >> 8) & 0xFF).to_u8())
+        out.push_byte(((h.message_stream_id >> 16) & 0xFF).to_u8())
+        out.push_byte(((h.message_stream_id >> 24) & 0xFF).to_u8())
+    }
+    if ext {
+        out.push_byte(((h.timestamp_or_delta >> 24) & 0xFF).to_u8())
+        out.push_byte(((h.timestamp_or_delta >> 16) & 0xFF).to_u8())
+        out.push_byte(((h.timestamp_or_delta >> 8) & 0xFF).to_u8())
+        out.push_byte((h.timestamp_or_delta & 0xFF).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn RtmpChunkHeader.decode(bytes: [u8]) -> RtmpChunkHeader fails { RtmpProtocolError } {
+    if bytes.len() < 1 { fail RtmpProtocolError.Truncated }
+    let first = bytes[0]
+    let fmt = first >> 6
+    if fmt > 3 { fail RtmpProtocolError.InvalidFormat }
+    let low = (first & 0x3F).to_u64()
+    let pos: u64 = 1
+    let csid: u32 = 0
+    if low == 0 {
+        if bytes.len() < 2 { fail RtmpProtocolError.Truncated }
+        csid = 64 + bytes[1].to_u32()
+        pos = 2
+    } else if low == 1 {
+        if bytes.len() < 3 { fail RtmpProtocolError.Truncated }
+        csid = 64 + bytes[1].to_u32() + bytes[2].to_u32() * 256
+        pos = 3
+    } else {
+        csid = low.to_u32()
+    }
+    if csid < 2 || csid > 65_599 { fail RtmpProtocolError.InvalidChunkStreamId }
+    let ts_field: u32 = 0
+    let msg_len: u32 = 0
+    let type_id: u8 = 0
+    let stream_id: u32 = 0
+    if fmt <= 2 {
+        if bytes.len() < pos + 3 { fail RtmpProtocolError.Truncated }
+        ts_field = bytes[pos].to_u32() * 65536 + bytes[pos + 1].to_u32() * 256 + bytes[pos + 2].to_u32()
+        pos += 3
+    }
+    if fmt <= 1 {
+        if bytes.len() < pos + 4 { fail RtmpProtocolError.Truncated }
+        msg_len = bytes[pos].to_u32() * 65536 + bytes[pos + 1].to_u32() * 256 + bytes[pos + 2].to_u32()
+        type_id = bytes[pos + 3]
+        pos += 4
+    }
+    if fmt == 0 {
+        if bytes.len() < pos + 4 { fail RtmpProtocolError.Truncated }
+        stream_id = bytes[pos].to_u32()
+            + bytes[pos + 1].to_u32() * 256
+            + bytes[pos + 2].to_u32() * 65536
+            + bytes[pos + 3].to_u32() * 16_777_216
+        pos += 4
+    }
+    let extended = ts_field == 0xFF_FFFF
+    if fmt == 3 && bytes.len() >= pos + 4 {
+        // fmt 3 may carry an extended timestamp when the stream's previous
+        // header used one; it is unambiguous only when those bytes remain and
+        // the caller knows the chunk size. We expose it as a hint.
+        extended = false
+    }
+    let timestamp = ts_field
+    if extended {
+        if bytes.len() < pos + 4 { fail RtmpProtocolError.Truncated }
+        timestamp = bytes[pos].to_u32() * 16_777_216
+            + bytes[pos + 1].to_u32() * 65536
+            + bytes[pos + 2].to_u32() * 256
+            + bytes[pos + 3].to_u32()
+        pos += 4
+    }
+    RtmpChunkHeader {
+        fmt,
+        chunk_stream_id: csid,
+        timestamp_or_delta: timestamp,
+        message_length: msg_len,
+        message_type_id: type_id,
+        message_stream_id: stream_id,
+        extended_timestamp: extended,
+        consumed: pos,
+    }
+}

@@ -1,0 +1,157 @@
+namespace freemix.titles
+
+/// Easing curves shared by every animated title property.
+///
+/// The power, expo, and back-out formulas mirror `fm_animation::easing`:
+/// `ExpoIn`/`ExpoOut` use `EXPO_RATE`, `EXPO_NORM`, and `EXPO_FLOOR` from the
+/// shared motion reference and `BackOut` uses `BACK_OVERSHOOT = 1.25`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Easing {
+    Linear
+    Smoothstep
+    QuadIn
+    QuadOut
+    QuadInOut
+    CubicIn
+    CubicOut
+    CubicInOut
+    SineIn
+    SineOut
+    SineInOut
+    ExpoIn
+    ExpoOut
+    ExpoInOut
+    BackIn
+    BackOut
+    BackInOut
+    ElasticIn
+    ElasticOut
+    ElasticInOut
+}
+
+/// `10 ln 2`, matching the reference easing implementation.
+pub const EXPO_RATE: f64 = 6.931_472
+/// `1 / (1 - 2^-10)`.
+pub const EXPO_NORM: f64 = 1.000_977_5
+/// `2^-10`.
+pub const EXPO_FLOOR: f64 = 0.000_976_562_5
+/// `BackOut` overshoot tension; peaks 5.7% past the target.
+pub const BACK_OVERSHOOT: f64 = 1.25
+
+const PI: f64 = 3.141_592_653_589_793
+const TWO_PI: f64 = 6.283_185_307_179_586
+
+priv fn clamp01(u: f64) -> f64 {
+    if u <= 0.0 { 0.0 } else if u >= 1.0 { 1.0 } else { u }
+}
+
+priv fn expo_in(u: f64) -> f64 {
+    let p: f64 = std.f64.pow(2.0, 10.0 * u - 10.0)
+    (p - EXPO_FLOOR) * EXPO_NORM
+}
+
+priv fn expo_out(u: f64) -> f64 {
+    let p: f64 = std.f64.pow(2.0, -10.0 * u)
+    (1.0 - p) * EXPO_NORM
+}
+
+priv fn elastic_out(u: f64) -> f64 {
+    if u <= 0.0 { return 0.0 }
+    if u >= 1.0 { return 1.0 }
+    let c4: f64 = TWO_PI / 3.0
+    std.f64.pow(2.0, -10.0 * u) * std.f64.sin((u * 10.0 - 0.75) * c4) + 1.0
+}
+
+/// Evaluates `easing` at normalized progress `u`, clamped to `[0, 1]`.
+pub fn ease(easing: Easing, u: f64) -> f64 {
+    let t = clamp01(u)
+    if t <= 0.0 { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    let w: f64 = 1.0 - t
+    match easing {
+        .Linear => t
+        .Smoothstep => t * t * (3.0 - 2.0 * t)
+        .QuadIn => t * t
+        .QuadOut => 1.0 - w * w
+        .QuadInOut => if t < 0.5 { 2.0 * t * t } else { 1.0 - 0.5 * (2.0 * w) * (2.0 * w) }
+        .CubicIn => t * t * t
+        .CubicOut => 1.0 - w * w * w
+        .CubicInOut => if t < 0.5 {
+            4.0 * t * t * t
+        } else {
+            let k: f64 = 2.0 * w
+            1.0 - 0.5 * k * k * k
+        }
+        .SineIn => 1.0 - std.f64.cos(t * PI / 2.0)
+        .SineOut => std.f64.sin(t * PI / 2.0)
+        .SineInOut => 0.5 * (1.0 - std.f64.cos(PI * t))
+        .ExpoIn => expo_in(t)
+        .ExpoOut => expo_out(t)
+        .ExpoInOut => if t < 0.5 {
+            0.5 * expo_in(2.0 * t)
+        } else {
+            0.5 + 0.5 * expo_out(2.0 * t - 1.0)
+        }
+        .BackIn => {
+            let c: f64 = BACK_OVERSHOOT + 1.0
+            c * t * t * t - BACK_OVERSHOOT * t * t
+        }
+        .BackOut => {
+            let c: f64 = BACK_OVERSHOOT + 1.0
+            1.0 - c * w * w * w + BACK_OVERSHOOT * w * w
+        }
+        .BackInOut => {
+            let c2: f64 = BACK_OVERSHOOT * 1.525
+            if t < 0.5 {
+                let k: f64 = 2.0 * t
+                k * k * ((c2 + 1.0) * k - c2) / 2.0
+            } else {
+                let k: f64 = 2.0 * t - 2.0
+                (k * k * ((c2 + 1.0) * k + c2) + 2.0) / 2.0
+            }
+        }
+        .ElasticIn => {
+            if t <= 0.0 { return 0.0 }
+            if t >= 1.0 { return 1.0 }
+            let c4: f64 = TWO_PI / 3.0
+            0.0 - std.f64.pow(2.0, 10.0 * t - 10.0) * std.f64.sin((t * 10.0 - 10.75) * c4)
+        }
+        .ElasticOut => elastic_out(t)
+        .ElasticInOut => {
+            if t <= 0.0 { return 0.0 }
+            if t >= 1.0 { return 1.0 }
+            let c5: f64 = TWO_PI / 4.5
+            if t < 0.5 {
+                0.0 - 0.5 * std.f64.pow(2.0, 20.0 * t - 10.0)
+                    * std.f64.sin((20.0 * t - 11.125) * c5)
+            } else {
+                0.5 * std.f64.pow(2.0, -20.0 * t + 10.0)
+                    * std.f64.sin((20.0 * t - 11.125) * c5) + 1.0
+            }
+        }
+    }
+}
+
+/// Linear interpolation from `a` to `b`.
+pub fn lerp(a: f64, b: f64, u: f64) -> f64 {
+    a + (b - a) * u
+}
+
+/// Eased interpolation from `a` to `b`.
+pub fn ease_between(a: f64, b: f64, easing: Easing, u: f64) -> f64 {
+    lerp(a, b, ease(easing, u))
+}
+
+/// Progress of `time_ms` through `[start_ms, start_ms + duration_ms]`, clamped
+/// to `[0, 1]`; a zero duration completes immediately once started.
+pub fn progress(time_ms: u64, start_ms: u64, duration_ms: u64) -> f64 {
+    if time_ms <= start_ms { return 0.0 }
+    if duration_ms == 0 { return 1.0 }
+    let elapsed = time_ms - start_ms
+    if elapsed >= duration_ms { 1.0 } else { elapsed.to_f64() / duration_ms.to_f64() }
+}
+
+/// Eased progress of `time_ms` through the window.
+pub fn eased_progress(easing: Easing, time_ms: u64, start_ms: u64, duration_ms: u64) -> f64 {
+    ease(easing, progress(time_ms, start_ms, duration_ms))
+}

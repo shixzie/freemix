@@ -1,0 +1,847 @@
+namespace freemix.audio
+
+// Wave 1 gap closure: bus-to-bus return routing with explicit acyclic graph
+// validation and click-free `StripDspChain` parameter glide wrappers.
+//
+// `BusReturnGraph` stores directed bus return sends among the eight mix buses.
+// Every mutation is validated by a dry-run preview first; a self-feedback,
+// out-of-range gain, route-limit overflow, or directed cycle (A -> B -> A or
+// longer) is rejected without mutating the graph or the wrapped mixer.
+//
+// `StripChainGlide` wraps a `StripDspChain` and glides filter frequencies in
+// the log domain and gains / Q / compressor threshold, ratio, knee, makeup,
+// and limiter ceiling linearly over `ramp_frames`, retuning the underlying
+// filter coefficients and dynamics parameters without clearing their state.
+// Stage enables, bypass, and time constants take effect immediately; overall
+// bypass still uses the chain's built-in wet/dry crossfade.
+
+// Number of mix buses routable by the return graph.
+pub const BUS_RETURN_BUS_COUNT: u64 = 8
+/// Maximum configured return routes (all ordered pairs of distinct buses).
+pub const BUS_RETURN_MAX_ROUTES: u64 = 56
+
+/// One directed bus-to-bus return send.
+@derive(Copy, Eq, Show, std.Json)
+pub struct BusReturnRoute {
+    pub from: MixBus
+    pub to: MixBus
+    pub enabled: bool
+    pub level_millidb: i64
+}
+
+/// Errors reported by bus return routing and rendering.
+@derive(Eq, Show)
+pub enum BusReturnError {
+    SelfFeedback { bus: MixBus }
+    InvalidGain { millidb: i64 }
+    RouteLimit { maximum: u64 }
+    Cycle { from: MixBus, to: MixBus }
+    BlockFramesOutOfRange { frames: u64, maximum: u64 }
+    BufferLengthMismatch { expected: u64, actual: u64 }
+    NonFiniteInput { sample: u64 }
+    NonFiniteOutput { sample: u64 }
+}
+
+/// Dry-run result of proposing a route. `accepted` is true only when applying
+/// the route would neither fail validation nor introduce a cycle.
+@derive(Copy, Eq, Show)
+pub struct BusReturnPreview {
+    pub accepted: bool
+    pub self_feedback: bool
+    pub invalid_gain: bool
+    pub limit_reached: bool
+    pub would_cycle: bool
+    pub duplicate: bool
+    pub route_index: u64
+    pub cycle_from: Option<MixBus>
+    pub cycle_to: Option<MixBus>
+    pub cycle_path: [MixBus; 16]
+    pub cycle_path_len: u64
+}
+
+/// Summary of one bus return render.
+@derive(Copy, Eq, Show)
+pub struct BusReturnRenderReport {
+    pub frames: u64
+    pub buses_processed: u64
+    pub routes_applied: u64
+    pub destinations_fed: u64
+}
+
+/// Acyclic graph of bus-to-bus return sends.
+pub struct BusReturnGraph {
+    routes: Vec<BusReturnRoute>
+}
+
+pub fn BusReturnGraph.new() -> BusReturnGraph {
+    BusReturnGraph { routes: Vec.with_capacity(BUS_RETURN_MAX_ROUTES) }
+}
+
+pub fn BusReturnGraph.route_count(g: BusReturnGraph) -> u64 { g.routes.len() }
+
+pub fn BusReturnGraph.routes(g: BusReturnGraph) -> Vec<BusReturnRoute> {
+    let out: Vec<BusReturnRoute> = Vec.with_capacity(g.routes.len())
+    for i in 0..g.routes.len() { out.push(g.routes[i]) }
+    out
+}
+
+pub fn BusReturnGraph.route_at(g: BusReturnGraph, index: u64) -> Option<BusReturnRoute> {
+    if index >= g.routes.len() { return .None }
+    .Some(g.routes[index])
+}
+
+pub fn BusReturnGraph.route_index(g: BusReturnGraph, from: MixBus, to: MixBus) -> Option<u64> {
+    for i in 0..g.routes.len() {
+        let r = g.routes[i]
+        if r.from == from && r.to == to { return .Some(i) }
+    }
+    .None
+}
+
+pub fn BusReturnGraph.route(g: BusReturnGraph, from: MixBus, to: MixBus) -> Option<BusReturnRoute> {
+    match BusReturnGraph.route_index(g, from, to) {
+        .Some(i) => .Some(g.routes[i]),
+        .None => .None,
+    }
+}
+
+pub fn BusReturnGraph.active_routes(g: BusReturnGraph) -> u64 {
+    let count: u64 = 0
+    for i in 0..g.routes.len() {
+        if g.routes[i].enabled { count += 1 }
+    }
+    count
+}
+
+priv fn bus_return_build_adjacency(g: BusReturnGraph, skip_from: MixBus, skip_to: MixBus, skip: bool, extra: BusReturnRoute, add_extra: bool) -> [bool; 64] {
+    let adj: [bool; 64] = [false; 64]
+    for i in 0..g.routes.len() {
+        let r = g.routes[i]
+        if !r.enabled { continue }
+        if skip && r.from == skip_from && r.to == skip_to { continue }
+        adj[r.from.index() * 8 + r.to.index()] = true
+    }
+    if add_extra && extra.enabled {
+        adj[extra.from.index() * 8 + extra.to.index()] = true
+    }
+    adj
+}
+
+priv fn bus_return_reachable(adj: [bool; 64], start: u64, target: u64) -> bool {
+    let reach: [bool; 8] = [false; 8]
+    reach[start] = true
+    let changed: bool = true
+    while changed {
+        changed = false
+        for u in 0..8 {
+            if reach[u] {
+                for v in 0..8 {
+                    if adj[u * 8 + v] && !reach[v] {
+                        reach[v] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    reach[target]
+}
+
+/// Dry-run a proposed route without changing the graph.
+pub fn BusReturnGraph.preview_set_route(g: BusReturnGraph, route: BusReturnRoute) -> BusReturnPreview {
+    let preview = BusReturnPreview {
+        accepted: false,
+        self_feedback: route.from == route.to,
+        invalid_gain: route.level_millidb < MIN_GAIN_MILLIDB || route.level_millidb > MAX_GAIN_MILLIDB,
+        limit_reached: false,
+        would_cycle: false,
+        duplicate: false,
+        route_index: g.routes.len(),
+        cycle_from: .None,
+        cycle_to: .None,
+        cycle_path: [MixBus.Master; 16],
+        cycle_path_len: 0,
+    }
+    match BusReturnGraph.route_index(g, route.from, route.to) {
+        .Some(idx) => {
+            preview.duplicate = true
+            preview.route_index = idx
+        }
+        .None => {
+            if g.routes.len() >= BUS_RETURN_MAX_ROUTES {
+                preview.limit_reached = true
+            }
+        }
+    }
+    if !preview.self_feedback && !preview.invalid_gain && !preview.limit_reached && route.enabled {
+        let adj = bus_return_build_adjacency(g, route.from, route.to, true, route, true)
+        let start = route.to.index()
+        let target = route.from.index()
+        if bus_return_reachable(adj, start, target) {
+            preview.would_cycle = true
+            preview.cycle_from = .Some(route.from)
+            preview.cycle_to = .Some(route.to)
+            // Reconstruct a shortest cycle path from `from` through `to` back.
+            let visited: [bool; 8] = [false; 8]
+            let parent: [u64; 8] = [99u64; 8]
+            let queue: [u64; 8] = [0u64; 8]
+            visited[start] = true
+            queue[0] = start
+            let head: u64 = 0
+            let tail: u64 = 1
+            while head < tail {
+                let u = queue[head]
+                head += 1
+                for v in 0..8 {
+                    if adj[u * 8 + v] && !visited[v] {
+                        visited[v] = true
+                        parent[v] = u
+                        queue[tail] = v
+                        tail += 1
+                    }
+                }
+            }
+            let temp: [u64; 8] = [0u64; 8]
+            let count: u64 = 0
+            let cur = target
+            while cur != start && count < 8 {
+                temp[count] = cur
+                count += 1
+                let p = parent[cur]
+                if p == 99 {
+                    count = 0
+                    break
+                }
+                cur = p
+            }
+            if count > 0 || cur == start {
+                temp[count] = start
+                count += 1
+            }
+            preview.cycle_path[0] = route.from
+            preview.cycle_path_len = 1
+            let k = count
+            while k > 0 && preview.cycle_path_len < 16 {
+                k -= 1
+                preview.cycle_path[preview.cycle_path_len] = MixBus.from_index(temp[k])
+                preview.cycle_path_len += 1
+            }
+        }
+    }
+    preview.accepted = !preview.self_feedback && !preview.invalid_gain && !preview.limit_reached && !preview.would_cycle
+    preview
+}
+
+/// Apply a route after dry-run validation. On failure nothing is mutated.
+pub fn BusReturnGraph.set_route(
+    mut g: BusReturnGraph,
+    route: BusReturnRoute,
+) -> BusReturnPreview fails { BusReturnError } {
+    let preview = BusReturnGraph.preview_set_route(g, route)
+    if preview.self_feedback {
+        fail BusReturnError.SelfFeedback { bus: route.from }
+    }
+    if preview.invalid_gain {
+        fail BusReturnError.InvalidGain { millidb: route.level_millidb }
+    }
+    if preview.limit_reached {
+        fail BusReturnError.RouteLimit { maximum: BUS_RETURN_MAX_ROUTES }
+    }
+    if preview.would_cycle {
+        fail BusReturnError.Cycle { from: route.from, to: route.to }
+    }
+    match BusReturnGraph.route_index(g, route.from, route.to) {
+        .Some(idx) => { g.routes[idx] = route }
+        .None => { g.routes.push(route) }
+    }
+    preview
+}
+
+/// Remove a route; returns true when one was removed.
+pub fn BusReturnGraph.remove_route(mut g: BusReturnGraph, from: MixBus, to: MixBus) -> bool {
+    match BusReturnGraph.route_index(g, from, to) {
+        .None => false,
+        .Some(idx) => {
+            let i = idx
+            while i + 1 < g.routes.len() {
+                g.routes[i] = g.routes[i + 1]
+                i += 1
+            }
+            // Remove the now-duplicated tail by rebuilding into a shorter Vec.
+            let trimmed: Vec<BusReturnRoute> = Vec.with_capacity(g.routes.len() - 1)
+            for k in 0..(g.routes.len() - 1) { trimmed.push(g.routes[k]) }
+            g.routes = trimmed
+            true
+        }
+    }
+}
+
+pub fn BusReturnGraph.clear(mut g: BusReturnGraph) {
+    let empty: Vec<BusReturnRoute> = Vec.with_capacity(BUS_RETURN_MAX_ROUTES)
+    g.routes = empty
+}
+
+/// Kahn topological order of enabled routes; None when a cycle exists.
+pub fn BusReturnGraph.topological_order(g: BusReturnGraph) -> Option<Vec<MixBus>> {
+    let adj: [bool; 64] = [false; 64]
+    for i in 0..g.routes.len() {
+        let r = g.routes[i]
+        if r.enabled { adj[r.from.index() * 8 + r.to.index()] = true }
+    }
+    let indegree: [u64; 8] = [0u64; 8]
+    for u in 0..8 {
+        for v in 0..8 {
+            if adj[u * 8 + v] { indegree[v] += 1 }
+        }
+    }
+    let emitted: [bool; 8] = [false; 8]
+    let order: Vec<MixBus> = Vec.with_capacity(8)
+    let placed: u64 = 0
+    while placed < 8 {
+        let picked: bool = false
+        let pick: u64 = 0
+        for u in 0..8 {
+            if !emitted[u] && indegree[u] == 0 && !picked {
+                picked = true
+                pick = u
+            }
+        }
+        if !picked { return .None }
+        emitted[pick] = true
+        order.push(MixBus.from_index(pick))
+        placed += 1
+        for v in 0..8 {
+            if adj[pick * 8 + v] { indegree[v] -= 1 }
+        }
+    }
+    .Some(order)
+}
+
+priv fn bus_return_find_cycle(g: BusReturnGraph) -> Option<(MixBus, MixBus)> {
+    for i in 0..g.routes.len() {
+        let r = g.routes[i]
+        if !r.enabled { continue }
+        if r.from == r.to { return .Some((r.from, r.to)) }
+        let adj = bus_return_build_adjacency(g, r.from, r.to, false, r, false)
+        if bus_return_reachable(adj, r.to.index(), r.from.index()) {
+            return .Some((r.from, r.to))
+        }
+    }
+    .None
+}
+
+/// Validate every route and the acyclic invariant.
+pub fn BusReturnGraph.validate(g: BusReturnGraph) -> () fails { BusReturnError } {
+    for i in 0..g.routes.len() {
+        let r = g.routes[i]
+        if r.from == r.to {
+            fail BusReturnError.SelfFeedback { bus: r.from }
+        }
+        if r.level_millidb < MIN_GAIN_MILLIDB || r.level_millidb > MAX_GAIN_MILLIDB {
+            fail BusReturnError.InvalidGain { millidb: r.level_millidb }
+        }
+    }
+    match bus_return_find_cycle(g) {
+        .Some((from, to)) => fail BusReturnError.Cycle { from: from, to: to },
+        .None => {}
+    }
+}
+
+/// Mixer wrapper carrying a `MixerState` plus bus return graph. The original
+/// mixer file is untouched; the wrapped mixer is never mutated by a rejected
+/// route.
+pub struct MixerWithReturns {
+    pub mixer: MixerState
+    pub returns: BusReturnGraph
+}
+
+pub fn MixerWithReturns.new(sample_rate_hz: u64) -> MixerWithReturns fails { AudioMixError } {
+    let mixer = MixerState.new(sample_rate_hz)?
+    MixerWithReturns { mixer: mixer, returns: BusReturnGraph.new() }
+}
+
+/// Dry-run a route against the wrapped mixer's return graph.
+pub fn MixerWithReturns.preview_route(m: MixerWithReturns, route: BusReturnRoute) -> BusReturnPreview {
+    BusReturnGraph.preview_set_route(m.returns, route)
+}
+
+/// Apply a bus return route, rejecting cycles/self-feedback/bad gains without
+/// touching the mixer or the return graph.
+pub fn MixerWithReturns.set_bus_return(
+    mut m: MixerWithReturns,
+    route: BusReturnRoute,
+) -> BusReturnPreview fails { BusReturnError } {
+    BusReturnGraph.set_route(mut m.returns, route)?
+}
+
+/// Render the eight buses with bus-to-bus returns in topological order.
+/// `bus_inputs` and `bus_outputs` are planar by bus with interleaved stereo
+/// frames per bus: bus `b` occupies `[b * frames * 2 .. (b + 1) * frames * 2]`.
+/// Each bus output is the direct input plus enabled returns from earlier
+/// buses, then scaled by that bus's fader/mute from the wrapped `MixerState`.
+pub fn MixerWithReturns.render_returns(
+    m: MixerWithReturns,
+    bus_inputs: [f32],
+    frames: u64,
+    mut bus_outputs: [f32],
+) -> BusReturnRenderReport fails { BusReturnError } {
+    BusReturnGraph.validate(m.returns)?
+    if frames == 0 || frames > MAX_BLOCK_FRAMES {
+        fail BusReturnError.BlockFramesOutOfRange { frames: frames, maximum: MAX_BLOCK_FRAMES }
+    }
+    let samples_per_bus = frames * 2
+    let expected = BUS_RETURN_BUS_COUNT * samples_per_bus
+    if bus_inputs.len() != expected {
+        fail BusReturnError.BufferLengthMismatch { expected: expected, actual: bus_inputs.len() }
+    }
+    if bus_outputs.len() != expected {
+        fail BusReturnError.BufferLengthMismatch { expected: expected, actual: bus_outputs.len() }
+    }
+    for i in 0..expected {
+        if !std.f32.is_finite(bus_inputs[i]) {
+            fail BusReturnError.NonFiniteInput { sample: i }
+        }
+    }
+    let order = match BusReturnGraph.topological_order(m.returns) {
+        .Some(o) => o,
+        .None => fail BusReturnError.Cycle { from: .Master, to: .Master },
+    }
+    for i in 0..expected { bus_outputs[i] = 0.0 }
+    let routes_applied = BusReturnGraph.active_routes(m.returns)
+    let destinations_fed: u64 = 0
+    for b in order {
+        let bi = b.index()
+        let has_incoming: bool = false
+        for r in 0..m.returns.routes.len() {
+            let route = m.returns.routes[r]
+            if route.enabled && route.to == b && route.from != b { has_incoming = true }
+        }
+        if has_incoming { destinations_fed += 1 }
+        let bus_state = m.mixer.buses[bi]
+        let bus_gain = if bus_state.muted { 0.0 } else { db_to_linear(bus_state.gain_millidb) }
+        let dst_base = bi * samples_per_bus
+        for s in 0..samples_per_bus {
+            let sum = bus_inputs[dst_base + s]
+            for r in 0..m.returns.routes.len() {
+                let route = m.returns.routes[r]
+                if route.enabled && route.to == b && route.from != b {
+                    let src_base = route.from.index() * samples_per_bus
+                    let g = db_to_linear(route.level_millidb)
+                    sum += bus_outputs[src_base + s] * g
+                }
+            }
+            let out = sum * bus_gain
+            if !std.f32.is_finite(out) {
+                fail BusReturnError.NonFiniteOutput { sample: dst_base + s }
+            }
+            bus_outputs[dst_base + s] = out
+        }
+    }
+    BusReturnRenderReport {
+        frames: frames,
+        buses_processed: BUS_RETURN_BUS_COUNT,
+        routes_applied: routes_applied,
+        destinations_fed: destinations_fed,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Click-free StripDspChain parameter glide wrapper.
+// ---------------------------------------------------------------------------
+
+/// Default glide time at 48 kHz, in frames (20 ms, matching the Rust live Dsp
+/// glide time constant).
+pub const STRIP_GLIDE_DEFAULT_FRAMES: u64 = 960
+/// Sub-block size between parameter retunes.
+pub const STRIP_GLIDE_SUB_BLOCK: u64 = 32
+
+/// Wrapper around `StripDspChain` that smoothly interpolates continuous
+/// parameters from the previous settings to a new target over `ramp_frames`.
+pub struct StripChainGlide {
+    pub chain: StripDspChain
+    pub sample_rate_hz: u64
+    pub from: StripChainConfig
+    pub current: StripChainConfig
+    pub target: StripChainConfig
+    pub ramp_frames: u64
+    pub elapsed_frames: u64
+    pub retargets: u64
+}
+
+pub fn StripChainGlide.new(config: StripChainConfig, sample_rate_hz: u64, ramp_frames: u64) -> StripChainGlide fails { AudioMixError } {
+    if ramp_frames == 0 {
+        fail AudioMixError.InvalidRamp { detail: "strip glide ramp_frames must be positive" }
+    }
+    let chain = StripDspChain.new(config, sample_rate_hz)?
+    StripChainGlide {
+        chain: chain,
+        sample_rate_hz: sample_rate_hz,
+        from: config,
+        current: config,
+        target: config,
+        ramp_frames: ramp_frames,
+        elapsed_frames: ramp_frames,
+        retargets: 0,
+    }
+}
+
+pub fn StripChainGlide.is_settled(g: StripChainGlide) -> bool {
+    g.elapsed_frames >= g.ramp_frames
+}
+
+pub fn StripChainGlide.progress_millionths(g: StripChainGlide) -> u64 {
+    if g.ramp_frames == 0 { return 1_000_000 }
+    if g.elapsed_frames >= g.ramp_frames { return 1_000_000 }
+    (g.elapsed_frames * 1_000_000) / g.ramp_frames
+}
+
+priv fn glide_lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+priv fn glide_lerp_hz(a: u64, b: u64, t: f64) -> u64 {
+    if a == b { return a }
+    let af = if a < 1 { 1.0f64 } else { a.to_f64() }
+    let bf = if b < 1 { 1.0f64 } else { b.to_f64() }
+    let v = std.f64.exp(af.ln() + (bf.ln() - af.ln()) * t)
+    let r = std.f64.round(v)
+    if r < 1.0 { 1 } else { r.to_u64() }
+}
+
+priv fn glide_lerp_u64(a: u64, b: u64, t: f64) -> u64 {
+    if a == b { return a }
+    let v = a.to_f64() + (b.to_f64() - a.to_f64()) * t
+    if v <= 0.0 { 0 } else { std.f64.round(v).to_u64() }
+}
+
+priv fn glide_lerp_i64(a: i64, b: i64, t: f64) -> i64 {
+    if a == b { return a }
+    std.f64.round(a.to_f64() + (b.to_f64() - a.to_f64()) * t).to_i64()
+}
+
+/// Interpolate a strip chain configuration at fraction `t` from the snapshot
+/// `from` (0) to `target` (1). Frequencies glide in the log domain, gains and
+/// dynamics thresholds/ratios/knee/makeup/ceiling glide linearly; enable flags,
+/// bypass, and time constants take their target at once.
+pub fn strip_glide_interpolate(from: StripChainConfig, target: StripChainConfig, t: f64) -> StripChainConfig {
+    let tt = if t <= 0.0 { 0.0 } else if t >= 1.0 { 1.0 } else { t }
+    if tt <= 0.0 { return from }
+    if tt >= 1.0 { return target }
+    StripChainConfig {
+        high_pass_enabled: target.high_pass_enabled,
+        high_pass_hz: glide_lerp_hz(from.high_pass_hz, target.high_pass_hz, tt),
+        low_pass_enabled: target.low_pass_enabled,
+        low_pass_hz: glide_lerp_hz(from.low_pass_hz, target.low_pass_hz, tt),
+        eq_enabled: target.eq_enabled,
+        eq_hz: glide_lerp_hz(from.eq_hz, target.eq_hz, tt),
+        eq_q_milli: glide_lerp_u64(from.eq_q_milli, target.eq_q_milli, tt),
+        eq_gain_db_milli: glide_lerp_i64(from.eq_gain_db_milli, target.eq_gain_db_milli, tt),
+        gate: GateConfig {
+            enabled: target.gate.enabled,
+            threshold_db_milli: glide_lerp_i64(from.gate.threshold_db_milli, target.gate.threshold_db_milli, tt),
+            range_db_milli: glide_lerp_i64(from.gate.range_db_milli, target.gate.range_db_milli, tt),
+            attack_us: target.gate.attack_us,
+            hold_us: target.gate.hold_us,
+            release_us: target.gate.release_us,
+        },
+        compressor: CompressorConfig {
+            enabled: target.compressor.enabled,
+            threshold_db_milli: glide_lerp_i64(from.compressor.threshold_db_milli, target.compressor.threshold_db_milli, tt),
+            ratio_milli: glide_lerp_u64(from.compressor.ratio_milli, target.compressor.ratio_milli, tt),
+            attack_us: target.compressor.attack_us,
+            release_us: target.compressor.release_us,
+            knee_db_milli: glide_lerp_i64(from.compressor.knee_db_milli, target.compressor.knee_db_milli, tt),
+            makeup_db_milli: glide_lerp_i64(from.compressor.makeup_db_milli, target.compressor.makeup_db_milli, tt),
+        },
+        limiter: LimiterConfig {
+            enabled: target.limiter.enabled,
+            ceiling_db_milli: glide_lerp_i64(from.limiter.ceiling_db_milli, target.limiter.ceiling_db_milli, tt),
+            release_us: target.limiter.release_us,
+        },
+        bypassed: target.bypassed,
+    }
+}
+
+/// Push the interpolated parameters into both channel DSP states without
+/// clearing filter or detector state.
+priv fn strip_glide_apply_channel(
+    mut ch: StripChannelDsp,
+    config: StripChainConfig,
+    sr_f32: f32,
+    sr_f64: f64,
+) {
+    ch.hp.set_params_at_sr(config.high_pass_hz.to_f32(), 0.707_106_8, sr_f32)
+    ch.lp.set_params_at_sr(config.low_pass_hz.to_f32(), 0.707_106_8, sr_f32)
+    let eq_coeffs = try {
+        biquad_peaking(
+            config.eq_hz.to_f32(),
+            config.eq_q_milli.to_f32() / 1_000.0,
+            config.eq_gain_db_milli.to_f32() / 1_000.0,
+            sr_f32,
+        )?
+    } catch {
+        _ => ch.eq_coeffs
+    }
+    ch.eq_coeffs = eq_coeffs
+    ch.gate.config = config.gate
+    ch.gate.threshold_linear = std.f64.pow(10.0, config.gate.threshold_db_milli.to_f64() / 20_000.0)
+    ch.gate.closed_gain = std.f64.pow(10.0, -config.gate.range_db_milli.to_f64() / 20_000.0)
+    ch.gate.attack_coeff = one_pole_coefficient(config.gate.attack_us, sr_f64)
+    ch.gate.release_coeff = one_pole_coefficient(config.gate.release_us, sr_f64)
+    ch.gate.hold_samples = std.f64.round(config.gate.hold_us.to_f64() / 1_000_000.0 * sr_f64).to_u64()
+    ch.compressor.config = config.compressor
+    ch.compressor.attack_coeff = one_pole_coefficient(config.compressor.attack_us, sr_f64)
+    ch.compressor.release_coeff = one_pole_coefficient(config.compressor.release_us, sr_f64)
+    ch.limiter.config = config.limiter
+    ch.limiter.ceiling_linear = std.f64.pow(10.0, config.limiter.ceiling_db_milli.to_f64() / 20_000.0)
+    ch.limiter.release_coeff = one_pole_coefficient(config.limiter.release_us, sr_f64)
+}
+
+priv fn strip_glide_apply_chain(
+    mut chain: StripDspChain,
+    config: StripChainConfig,
+    sr_f32: f32,
+    sr_f64: f64,
+) {
+    strip_glide_apply_channel(mut chain.left, config, sr_f32, sr_f64)
+    strip_glide_apply_channel(mut chain.right, config, sr_f32, sr_f64)
+}
+
+/// Retarget the chain; the move glides over `ramp_frames` from the current
+/// interpolated state. Validation happens before anything changes.
+pub fn StripChainGlide.retarget(mut g: StripChainGlide, target: StripChainConfig) -> () fails { AudioMixError } {
+    validate_strip_chain_config(target)?
+    let base = if g.elapsed_frames >= g.ramp_frames {
+        g.target
+    } else {
+        strip_glide_interpolate(g.from, g.target, g.elapsed_frames.to_f64() / g.ramp_frames.to_f64())
+    }
+    g.from = base
+    g.target = target
+    g.current = base
+    g.elapsed_frames = 0
+    g.retargets += 1
+    g.chain.wet_target = if target.bypassed { 0.0 } else { 1.0 }
+    if base == target {
+        g.elapsed_frames = g.ramp_frames
+        g.current = target
+    }
+    g.chain.config = base
+    let sr_f32 = g.sample_rate_hz.to_f32()
+    let sr_f64 = g.sample_rate_hz.to_f64()
+    strip_glide_apply_chain(mut g.chain, base, sr_f32, sr_f64)
+}
+
+/// Update gliding dynamics parameters on one channel for fraction `t`.
+/// Filter coefficients are retuned separately per sub-block; this runs per
+/// sample during a ramp so ratio/threshold/ceiling moves never zipper.
+priv fn strip_glide_update_dynamics(
+    mut ch: StripChannelDsp,
+    from: StripChainConfig,
+    target: StripChainConfig,
+    t: f64,
+    sr_f64: f64,
+) {
+    if from.gate.enabled || target.gate.enabled {
+        let gate_thr = glide_lerp_i64(from.gate.threshold_db_milli, target.gate.threshold_db_milli, t)
+        ch.gate.config.threshold_db_milli = gate_thr
+        ch.gate.threshold_linear = std.f64.pow(10.0, gate_thr.to_f64() / 20_000.0)
+        let gate_range = glide_lerp_i64(from.gate.range_db_milli, target.gate.range_db_milli, t)
+        ch.gate.config.range_db_milli = gate_range
+        ch.gate.closed_gain = std.f64.pow(10.0, -gate_range.to_f64() / 20_000.0)
+        ch.gate.attack_coeff = one_pole_coefficient(target.gate.attack_us, sr_f64)
+        ch.gate.release_coeff = one_pole_coefficient(target.gate.release_us, sr_f64)
+        ch.gate.hold_samples = std.f64.round(target.gate.hold_us.to_f64() / 1_000_000.0 * sr_f64).to_u64()
+        ch.gate.config.enabled = target.gate.enabled
+        ch.gate.config.attack_us = target.gate.attack_us
+        ch.gate.config.hold_us = target.gate.hold_us
+        ch.gate.config.release_us = target.gate.release_us
+    }
+    if from.compressor.enabled || target.compressor.enabled {
+        let comp_thr = glide_lerp_i64(from.compressor.threshold_db_milli, target.compressor.threshold_db_milli, t)
+        let comp_ratio = glide_lerp_u64(from.compressor.ratio_milli, target.compressor.ratio_milli, t)
+        let comp_knee = glide_lerp_i64(from.compressor.knee_db_milli, target.compressor.knee_db_milli, t)
+        let comp_makeup = glide_lerp_i64(from.compressor.makeup_db_milli, target.compressor.makeup_db_milli, t)
+        ch.compressor.config.threshold_db_milli = comp_thr
+        ch.compressor.config.ratio_milli = comp_ratio
+        ch.compressor.config.knee_db_milli = comp_knee
+        ch.compressor.config.makeup_db_milli = comp_makeup
+        ch.compressor.config.enabled = target.compressor.enabled
+        ch.compressor.config.attack_us = target.compressor.attack_us
+        ch.compressor.config.release_us = target.compressor.release_us
+        ch.compressor.attack_coeff = one_pole_coefficient(target.compressor.attack_us, sr_f64)
+        ch.compressor.release_coeff = one_pole_coefficient(target.compressor.release_us, sr_f64)
+    }
+    if from.limiter.enabled || target.limiter.enabled {
+        let ceil_db = glide_lerp_i64(from.limiter.ceiling_db_milli, target.limiter.ceiling_db_milli, t)
+        ch.limiter.config.ceiling_db_milli = ceil_db
+        ch.limiter.config.enabled = target.limiter.enabled
+        ch.limiter.config.release_us = target.limiter.release_us
+        ch.limiter.ceiling_linear = std.f64.pow(10.0, ceil_db.to_f64() / 20_000.0)
+        ch.limiter.release_coeff = one_pole_coefficient(target.limiter.release_us, sr_f64)
+    }
+}
+
+/// Advance the strip's bypass crossfade like `StripDspChain.process_*` does.
+priv fn strip_glide_advance_wet(mut chain: StripDspChain) -> (f32, f32) {
+    let wet = chain.wet_gain
+    if chain.wet_gain < chain.wet_target {
+        chain.wet_gain += chain.wet_step
+        if chain.wet_gain > chain.wet_target { chain.wet_gain = chain.wet_target }
+    } else if chain.wet_gain > chain.wet_target {
+        chain.wet_gain -= chain.wet_step
+        if chain.wet_gain < chain.wet_target { chain.wet_gain = chain.wet_target }
+    }
+    (wet, 1.0 - wet)
+}
+
+pub fn StripChainGlide.process_mono(mut g: StripChainGlide, mut samples: [f32]) -> DynamicsReading {
+    let total = samples.len()
+    if total == 0 {
+        return DynamicsReading {
+            gate_db_milli: 0,
+            compressor_db_milli: 0,
+            limiter_db_milli: 0,
+            bypass_active: g.current.bypassed,
+        }
+    }
+    if g.elapsed_frames >= g.ramp_frames && g.current == g.target {
+        return StripDspChain.process_mono(mut g.chain, mut samples)
+    }
+    let sr_f32 = g.sample_rate_hz.to_f32()
+    let sr_f64 = g.sample_rate_hz.to_f64()
+    let sub = STRIP_GLIDE_SUB_BLOCK
+    let offset: u64 = 0
+    let gate_max: f32 = 0.0
+    let comp_max: f32 = 0.0
+    let lim_max: f32 = 0.0
+    let bypass_active: bool = g.target.bypassed
+    while offset < total {
+        let remaining = total - offset
+        let len = if remaining < sub { remaining } else { sub }
+        let next_elapsed = g.elapsed_frames + len
+        let clamped = if next_elapsed > g.ramp_frames { g.ramp_frames } else { next_elapsed }
+        let frac = clamped.to_f64() / g.ramp_frames.to_f64()
+        let cfg = strip_glide_interpolate(g.from, g.target, frac)
+        g.current = cfg
+        g.chain.config = cfg
+        strip_glide_apply_chain(mut g.chain, cfg, sr_f32, sr_f64)
+        let end = offset + len
+        let i = offset
+        while i < end {
+            let sample_elapsed = g.elapsed_frames + (i - offset) + 1
+            let clamped_sample = if sample_elapsed > g.ramp_frames { g.ramp_frames } else { sample_elapsed }
+            let sf = clamped_sample.to_f64() / g.ramp_frames.to_f64()
+            strip_glide_update_dynamics(mut g.chain.left, g.from, g.target, sf, sr_f64)
+            strip_glide_update_dynamics(mut g.chain.right, g.from, g.target, sf, sr_f64)
+            let dry_s = samples[i]
+            let wet_s = g.chain.left.process(dry_s, cfg)
+            let (wet, dry) = strip_glide_advance_wet(mut g.chain)
+            let out_s = if bypass_active && wet == 0.0 { dry_s } else { wet_s * wet + dry_s * dry }
+            samples[i] = out_s
+            let gdb = g.chain.left.gate.attenuation_db()
+            if gdb > gate_max { gate_max = gdb }
+            let cdb = g.chain.left.compressor.current_reduction_db()
+            if cdb > comp_max { comp_max = cdb }
+            let ldb = g.chain.left.limiter.current_reduction_db()
+            if ldb > lim_max { lim_max = ldb }
+            i += 1
+        }
+        g.elapsed_frames = clamped
+        offset = end
+        if g.elapsed_frames >= g.ramp_frames {
+            g.current = g.target
+            g.chain.config = g.target
+            strip_glide_apply_chain(mut g.chain, g.target, sr_f32, sr_f64)
+        }
+    }
+    DynamicsReading {
+        gate_db_milli: (gate_max * 1_000.0).to_i64(),
+        compressor_db_milli: (comp_max * 1_000.0).to_i64(),
+        limiter_db_milli: (lim_max * 1_000.0).to_i64(),
+        bypass_active: bypass_active,
+    }
+}
+
+pub fn StripChainGlide.process_stereo(mut g: StripChainGlide, mut interleaved: [f32]) -> DynamicsReading fails { AudioMixError } {
+    if interleaved.len() % 2 != 0 {
+        fail AudioMixError.OutputLengthMismatch {
+            what: "stereo strip",
+            expected: interleaved.len() - 1,
+            actual: interleaved.len(),
+        }
+    }
+    let total = interleaved.len()
+    if total == 0 {
+        return DynamicsReading {
+            gate_db_milli: 0,
+            compressor_db_milli: 0,
+            limiter_db_milli: 0,
+            bypass_active: g.current.bypassed,
+        }
+    }
+    if g.elapsed_frames >= g.ramp_frames && g.current == g.target {
+        return StripDspChain.process_stereo(mut g.chain, mut interleaved)?
+    }
+    let frames = total / 2
+    let sr_f32 = g.sample_rate_hz.to_f32()
+    let sr_f64 = g.sample_rate_hz.to_f64()
+    let sub_frames = STRIP_GLIDE_SUB_BLOCK / 2
+    let offset: u64 = 0
+    let gate_max: f32 = 0.0
+    let comp_max: f32 = 0.0
+    let lim_max: f32 = 0.0
+    let bypass_active: bool = g.target.bypassed
+    while offset < frames {
+        let remaining = frames - offset
+        let len = if remaining < sub_frames { remaining } else { sub_frames }
+        let next_elapsed = g.elapsed_frames + len
+        let clamped = if next_elapsed > g.ramp_frames { g.ramp_frames } else { next_elapsed }
+        let frac = clamped.to_f64() / g.ramp_frames.to_f64()
+        let cfg = strip_glide_interpolate(g.from, g.target, frac)
+        g.current = cfg
+        g.chain.config = cfg
+        strip_glide_apply_chain(mut g.chain, cfg, sr_f32, sr_f64)
+        let end = offset + len
+        let f = offset
+        while f < end {
+            let frame_elapsed = g.elapsed_frames + (f - offset) + 1
+            let clamped_frame = if frame_elapsed > g.ramp_frames { g.ramp_frames } else { frame_elapsed }
+            let sf = clamped_frame.to_f64() / g.ramp_frames.to_f64()
+            strip_glide_update_dynamics(mut g.chain.left, g.from, g.target, sf, sr_f64)
+            strip_glide_update_dynamics(mut g.chain.right, g.from, g.target, sf, sr_f64)
+            let dry_l = interleaved[f * 2]
+            let dry_r = interleaved[f * 2 + 1]
+            let wet_l = g.chain.left.process(dry_l, cfg)
+            let wet_r = g.chain.right.process(dry_r, cfg)
+            let (wet, dry) = strip_glide_advance_wet(mut g.chain)
+            if bypass_active && wet == 0.0 {
+                interleaved[f * 2] = dry_l
+                interleaved[f * 2 + 1] = dry_r
+            } else {
+                interleaved[f * 2] = wet_l * wet + dry_l * dry
+                interleaved[f * 2 + 1] = wet_r * wet + dry_r * dry
+            }
+            let gdb = g.chain.left.gate.attenuation_db()
+            if gdb > gate_max { gate_max = gdb }
+            let cdb = g.chain.left.compressor.current_reduction_db()
+            if cdb > comp_max { comp_max = cdb }
+            let ldb = g.chain.left.limiter.current_reduction_db()
+            if ldb > lim_max { lim_max = ldb }
+            f += 1
+        }
+        g.elapsed_frames = clamped
+        offset = end
+        if g.elapsed_frames >= g.ramp_frames {
+            g.current = g.target
+            g.chain.config = g.target
+            strip_glide_apply_chain(mut g.chain, g.target, sr_f32, sr_f64)
+        }
+    }
+    DynamicsReading {
+        gate_db_milli: (gate_max * 1_000.0).to_i64(),
+        compressor_db_milli: (comp_max * 1_000.0).to_i64(),
+        limiter_db_milli: (lim_max * 1_000.0).to_i64(),
+        bypass_active: bypass_active,
+    }
+}

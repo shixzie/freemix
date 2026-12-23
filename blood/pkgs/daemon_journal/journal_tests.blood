@@ -1,0 +1,183 @@
+namespace freemix.daemon_journal
+
+test "registry tracks open recent and registered documents" {
+    let registry = DocumentRegistry.new(2)?
+    let a = registry.open("/shows/a.freemix", "Show A", 100)?
+    assert a.id.value == 1 && a.status == DocumentStatus.Open && !a.dirty
+    let b = registry.open("/shows/b.freemix", "Show B", 200)?
+    assert b.id.value == 2
+    let c = registry.open("/shows/c.freemix", "Show C", 300)?
+    assert c.id.value == 3
+    // Reopening the same path reuses its id and moves it to the front.
+    let a_again = registry.open("/shows/a.freemix", "Show A renamed", 350)?
+    assert a_again.id == a.id && a_again.opened_at_unix_ms == 350
+    assert registry.documents[0].id == a.id
+    let dirty = registry.mark_dirty(a.id, true, 360)?
+    assert dirty.dirty
+    match registry.get(a.id) {
+        .Some(found) => assert found.dirty,
+        .None => assert false,
+    }
+    // All open documents survive compaction even beyond the recent capacity.
+    assert registry.open_documents().len() == 3
+    let closed_a = registry.close(a.id, 400)?
+    let closed_b = registry.close(b.id, 401)?
+    let closed_c = registry.close(c.id, 402)?
+    assert closed_a.status == DocumentStatus.Recent
+    assert closed_b.status == DocumentStatus.Recent
+    assert closed_c.status == DocumentStatus.Recent
+    // Closing moves documents to the front and the newest two are kept.
+    assert registry.recent_documents().len() == 2
+    assert registry.recent_documents()[0].id == c.id
+    assert registry.get(a.id) is .None
+    let registered = registry.register("/shows/registered.freemix", "Registered", 500)?
+    assert registered.id.value == 4 && registered.status == DocumentStatus.Registered
+    assert registry.registered_documents().len() == 1
+    let found = registry.lookup("/shows/registered.freemix") ?? registered
+    assert found.id == registered.id
+    registry.validate()?
+}
+
+test "registry rejects an invalid capacity and unknown document" {
+    assert try { let _ = DocumentRegistry.new(0)?; false } catch { JournalError.InvalidCapacity { .. } => true, _ => false }
+    assert try { let _ = DocumentRegistry.new(MAX_RECENT_DOCUMENTS + 1)?; false } catch { JournalError.InvalidCapacity { .. } => true, _ => false }
+    let registry = DocumentRegistry.new(2)?
+    assert try { let _ = registry.open("", "x", 1)?; false } catch { JournalError.EmptyPath => true, _ => false }
+    assert try { let _ = registry.close(DocumentId { value: 99 }, 1)?; false } catch { JournalError.UnknownDocument { .. } => true, _ => false }
+}
+
+test "journal appends monotonic sequences, deduplicates open/restore, and compacts" {
+    let log = JournalLog.new(4)?
+    let doc = DocumentId { value: 7 }
+    let first = log.record_open(10, doc, "/shows/a.freemix")?
+    assert first.outcome == AppendOutcome.Appended && first.event.sequence == 1
+    let repeated = log.record_open(11, doc, "/shows/a.freemix")?
+    assert repeated.outcome == AppendOutcome.Deduplicated
+    assert repeated.event.sequence == 1 && repeated.last_sequence == 1
+    let restore = log.record_restore(12, doc, "/shows/a.freemix")?
+    assert restore.outcome == AppendOutcome.Appended && restore.event.sequence == 2
+    let restore_again = log.record_restore(13, doc, "/shows/a.freemix")?
+    assert restore_again.outcome == AppendOutcome.Deduplicated && log.last_sequence == 2
+    let closed = log.record_close(14, doc)?
+    assert closed.event.sequence == 3
+    // A close between restores means a later restore is a new event.
+    let restore_after_close = log.record_restore(15, doc, "/shows/a.freemix")?
+    assert restore_after_close.event.sequence == 4
+    let dirty = log.record_dirty(16, doc, true)?
+    assert dirty.event.sequence == 5 && dirty.evicted == 1
+    assert log.events.len() == 4
+    assert log.events[0].sequence == 2
+    assert log.compacted_events == 1
+    JournalLog.validate(log)?
+    let replayed = replay(log)
+    assert replayed.last_sequence == 5 && replayed.retained_events == 4
+    assert replayed.compacted_events == 1
+    let summary_value = summary(log)
+    assert summary_value.dirty_documents == 1
+    assert summary_value.open_documents == 1
+}
+
+test "replay projects documents, commands, revisions, and checkpoints" {
+    let log = JournalLog.new(32)?
+    let doc = DocumentId { value: 3 }
+    let _ = log.record_open(1, doc, "/shows/a.freemix")?
+    let _ = log.record_command(2, 4, "fade")?
+    let _ = log.record_dirty(3, doc, true)?
+    let _ = log.record_progress(4, 5)?
+    let _ = log.record_checkpoint(5, 5)?
+    let _ = log.record_close(6, doc)?
+    let projection = replay(log)
+    assert projection.revision == 5
+    assert projection.command_events == 1
+    assert projection.last_checkpoint_sequence == Option.Some(5)
+    assert projection.documents.len() == 1
+    assert projection.documents[0].path == "/shows/a.freemix"
+    assert !projection.documents[0].open && projection.documents[0].dirty
+    let summary_value = summary(log)
+    assert summary_value.last_sequence == 6 && summary_value.retained_events == 6
+    assert summary_value.command_events == 1 && summary_value.revision == 5
+}
+
+test "journal document JSON defaults optional fields and refuses schema mismatches" {
+    let wire = "{\"contract\":\"freemix.daemon-journal\",\"registry\":{\"capacity\":10,\"next_id\":7,\"documents\":[{\"id\":{\"value\":7},\"path\":\"/shows/a.freemix\",\"name\":\"A\",\"opened_at_unix_ms\":5}]},\"log\":{\"max_events\":16,\"last_sequence\":1,\"events\":[{\"sequence\":1,\"at_unix_ms\":10,\"kind\":\"OpenDocument\",\"document_id\":{\"value\":7}}]}}"
+    let file = decode_journal(wire)?
+    assert file.version == 1
+    assert file.registry.documents[0].status == DocumentStatus.Open
+    assert !file.registry.documents[0].dirty && file.registry.documents[0].last_seen_unix_ms == 0
+    assert file.log.events[0].path == "" && file.log.events[0].detail == ""
+    assert file.log.events[0].revision == 0
+    assert file.log.compacted_events == 0
+    let encoded = encode_journal(file)?
+    let round_tripped = decode_journal(encoded)?
+    assert round_tripped == file
+    let wrong_contract = std.text.replace(wire, "freemix.daemon-journal", "freemix.other")
+    assert try { let _ = decode_journal(wrong_contract)?; false } catch { JournalError.ContractMismatch { .. } => true, _ => false }
+    let wrong_version = std.text.replace(wire, "\"version\"", "\"version\"") // keep shape; build explicit version below
+    let _ = wrong_version
+    let newer = "{\"contract\":\"freemix.daemon-journal\",\"version\":2,\"registry\":{\"capacity\":10,\"next_id\":0,\"documents\":[]},\"log\":{\"max_events\":16,\"last_sequence\":0,\"events\":[]}}"
+    assert try { let _ = decode_journal(newer)?; false } catch { JournalError.UnsupportedVersion { found, .. } => found == 2, _ => false }
+    let gap = "{\"contract\":\"freemix.daemon-journal\",\"registry\":{\"capacity\":10,\"next_id\":0,\"documents\":[]},\"log\":{\"max_events\":16,\"last_sequence\":3,\"events\":[{\"sequence\":1,\"at_unix_ms\":1,\"kind\":\"Command\"},{\"sequence\":3,\"at_unix_ms\":2,\"kind\":\"Command\"}]}}"
+    assert try { let _ = decode_journal(gap)?; false } catch { JournalError.InvalidSequence { .. } => true, _ => false }
+}
+
+test "journal saves atomically through MemFs and loads back" {
+    provide { std.sys.MemFs } {
+        let registry = DocumentRegistry.new(2)?
+        let doc = registry.open("/shows/a.freemix", "Show A", 42)?
+        let log = JournalLog.new(8)?
+        let _ = log.record_open(42, doc.id, doc.path)?
+        let file = JournalFile {
+            contract: JOURNAL_CONTRACT.clone(),
+            version: CURRENT_JOURNAL_VERSION,
+            registry: registry,
+            log: log,
+        }
+        save("/state/journal.json", file)?
+        assert std.sys.Fs.exists("/state/journal.json")?
+        assert std.sys.Fs.list("/state")?.len() == 1
+        let loaded = load("/state/journal.json")?
+        assert loaded == file
+        let shorter = JournalFile.fresh(2)?
+        save("/state/journal.json", shorter)?
+        let replaced = load("/state/journal.json")?
+        assert replaced == shorter
+        assert std.sys.Fs.list("/state")?.len() == 1
+        let missing = load_or_fresh("/state/missing.json", 3)?
+        assert missing.registry.capacity == 3 && missing.log.events.len() == 0
+    }
+}
+
+test "journal sequences stay monotonic across random operations" (seed: u64, mut t: std.Tape) {
+    for _ in 0..12 {
+        let max_events = t.uint_span(1, 12)
+        let log = JournalLog.new(max_events)?
+        for step in 0..64 {
+            let op = t.uint_span(0, 5)
+            let doc = DocumentId { value: t.uint_span(1, 4) }
+            let path: str = if t.bool() { "/shows/a.freemix" } else { "/shows/b.freemix" }
+            let before = log.last_sequence
+            let result = match op {
+                0 => log.record_open(step, doc, path)?,
+                1 => log.record_restore(step, doc, path)?,
+                2 => log.record_close(step, doc)?,
+                3 => log.record_dirty(step, doc, t.bool())?,
+                4 => log.record_command(step, step + 1, "cmd")?,
+                _ => log.record_checkpoint(step, step + 1)?,
+            }
+            assert result.last_sequence >= before
+            if result.outcome == AppendOutcome.Appended {
+                assert result.event.sequence == before + 1
+                assert log.last_sequence == before + 1
+            } else {
+                assert log.last_sequence == before
+            }
+            assert log.events.len() <= log.max_events
+        }
+        JournalLog.validate(log)?
+        let replayed = replay(log)
+        assert replayed.last_sequence == log.last_sequence
+        assert replayed.retained_events == log.events.len()
+        assert replayed.open_documents <= replayed.documents.len()
+        assert replayed.dirty_documents <= replayed.documents.len()
+    }
+}

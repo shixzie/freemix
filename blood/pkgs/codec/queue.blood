@@ -1,0 +1,190 @@
+namespace freemix.codec
+
+/// Largest bounded adapter queue capacity.
+pub const QUEUE_CAPACITY_MAX: u64 = 65_536
+
+/// Refusal of a queue capacity value.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum QueueCapacityError {
+    Zero
+    TooLarge { actual: u64, maximum: u64 }
+}
+
+/// A validated nonzero bounded item limit.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct QueueCapacity {
+    priv value: u64
+}
+
+pub const QUEUE_CAPACITY_DEFAULT: QueueCapacity = QueueCapacity { value: 1 }
+
+pub fn QueueCapacity.new(value: u64) -> QueueCapacity fails { QueueCapacityError } {
+    if value == 0 { fail QueueCapacityError.Zero }
+    if value > QUEUE_CAPACITY_MAX {
+        fail QueueCapacityError.TooLarge { actual: value, maximum: QUEUE_CAPACITY_MAX }
+    }
+    QueueCapacity { value: value }
+}
+
+pub fn QueueCapacity.get(capacity: QueueCapacity) -> u64 {
+    capacity.value
+}
+
+/// What to do when a bounded queue is full.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OverflowPolicy {
+    Reject
+    DropOldest
+}
+
+/// Outcome of a bounded queue insertion. Every rejection or eviction keeps
+/// ownership of the affected item in the result.
+pub enum QueuePush<T> {
+    Accepted
+    AcceptedDropped { dropped: T }
+    Full { item: T }
+}
+
+pub fn QueuePush.is_accepted<T: ?Discard>(push: QueuePush<T>) -> bool {
+    match push {
+        .Accepted => true
+        .AcceptedDropped { .. } => true
+        .Full { .. } => false
+    }
+}
+
+pub fn QueuePush.into_option<T: ?Discard>(move push: QueuePush<T>) -> Option<T> {
+    match push {
+        .Accepted => .None
+        .AcceptedDropped { dropped } => .Some(dropped)
+        .Full { item } => .Some(item)
+    }
+}
+
+/// A bounded FIFO whose item count never exceeds its capacity (from
+/// `fm-codec-api::queue::BoundedQueue`, generalized with explicit policies).
+pub struct BoundedQueue<T> {
+    capacity: QueueCapacity
+    items: Vec<T>
+}
+
+pub fn BoundedQueue.new<T: ?Discard>(capacity: QueueCapacity) -> BoundedQueue<T> {
+    BoundedQueue { capacity: capacity, items: Vec.with_capacity<T>(capacity.get()) }
+}
+
+/// Pushes one item without evicting an older item.
+pub fn BoundedQueue.try_push<T: ?Discard>(mut queue: BoundedQueue<T>, move item: T) -> QueuePush<T> {
+    if queue.items.len() >= queue.capacity.get() {
+        QueuePush.Full { item: item }
+    } else {
+        queue.items.push(item)
+        QueuePush.Accepted
+    }
+}
+
+/// Pushes with an explicit overflow policy: `Reject` returns the new item
+/// unchanged, `DropOldest` returns the single evicted oldest item.
+pub fn BoundedQueue.try_push_with<T: ?Discard>(
+    mut queue: BoundedQueue<T>,
+    move item: T,
+    policy: OverflowPolicy,
+) -> QueuePush<T> {
+    if queue.items.len() < queue.capacity.get() {
+        queue.items.push(item)
+        return QueuePush.Accepted
+    }
+    match policy {
+        .Reject => QueuePush.Full { item: item }
+        .DropOldest => {
+            let dropped = match std.Vec.try_remove(mut queue.items, 0u64) {
+                .Some(value) => value
+                .None => {
+                    queue.items.push(item)
+                    return QueuePush.Accepted
+                }
+            }
+            queue.items.push(item)
+            QueuePush.AcceptedDropped { dropped: dropped }
+        }
+    }
+}
+
+pub fn BoundedQueue.pop<T: ?Discard>(mut queue: BoundedQueue<T>) -> Option<T> {
+    std.Vec.try_remove(mut queue.items, 0u64)
+}
+
+pub fn BoundedQueue.clear<T>(mut queue: BoundedQueue<T>) {
+    queue.items.clear()
+}
+
+pub fn BoundedQueue.capacity<T: ?Discard>(queue: BoundedQueue<T>) -> QueueCapacity {
+    queue.capacity
+}
+
+pub fn BoundedQueue.len<T: ?Discard>(queue: BoundedQueue<T>) -> u64 {
+    queue.items.len()
+}
+
+pub fn BoundedQueue.remaining<T: ?Discard>(queue: BoundedQueue<T>) -> u64 {
+    queue.capacity.get() - queue.items.len()
+}
+
+pub fn BoundedQueue.is_empty<T: ?Discard>(queue: BoundedQueue<T>) -> bool {
+    queue.items.len() == 0
+}
+
+pub fn BoundedQueue.is_full<T: ?Discard>(queue: BoundedQueue<T>) -> bool {
+    queue.items.len() == queue.capacity.get()
+}
+
+/// An encoded packet used by the reorder buffer and codec queues.
+@derive(Eq, Show, std.Json)
+pub struct EncodedPacket {
+    pub stream_id: u32
+    pub pts: i64
+    pub keyframe: bool
+    pub bytes: Vec<u8>
+}
+
+pub fn EncodedPacket.new(stream_id: u32, pts: i64, keyframe: bool, bytes: Vec<u8>) -> EncodedPacket {
+    EncodedPacket { stream_id: stream_id, pts: pts, keyframe: keyframe, bytes: bytes.clone() }
+}
+
+/// A decoded video frame payload used by the codec queues.
+@derive(Eq, Show, std.Json)
+pub struct DecodedFrame {
+    pub stream_id: u32
+    pub pts: i64
+    pub width: u64
+    pub height: u64
+    pub pixel_format: freemix.types.PixelFormat
+    pub bytes: Vec<u8>
+}
+
+pub fn DecodedFrame.new(
+    stream_id: u32,
+    pts: i64,
+    width: u64,
+    height: u64,
+    pixel_format: freemix.types.PixelFormat,
+    bytes: Vec<u8>,
+) -> DecodedFrame {
+    DecodedFrame {
+        stream_id: stream_id,
+        pts: pts,
+        width: width,
+        height: height,
+        pixel_format: pixel_format,
+        bytes: bytes.clone(),
+    }
+}
+
+/// Bounded decoder-input packet queue that preserves ownership on pressure.
+pub fn queue_packet(mut queue: BoundedQueue<EncodedPacket>, move packet: EncodedPacket) -> QueuePush<EncodedPacket> {
+    queue.try_push(move packet)
+}
+
+/// Bounded encoder-input frame queue that preserves ownership on pressure.
+pub fn queue_frame(mut queue: BoundedQueue<DecodedFrame>, move frame: DecodedFrame) -> QueuePush<DecodedFrame> {
+    queue.try_push(move frame)
+}

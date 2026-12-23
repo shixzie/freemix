@@ -1,0 +1,128 @@
+/// Stable external graph identifiers, capability keys and provider descriptors.
+namespace freemix.graph
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum InvalidGraphId {
+    Empty
+    InvalidStart(u8)
+    InvalidCharacter(u8)
+    EmptySegment
+    MissingHierarchy
+}
+
+priv fn lower(b: u8) -> bool { b >= 97u8 && b <= 122u8 }
+priv fn digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+pub fn is_graph_id_byte(b: u8) -> bool {
+    lower(b) || digit(b) || b == 95u8 || b == 45u8
+}
+
+/// Validates a lowercase graph identifier: `[a-z][a-z0-9_-]*`.
+pub fn validate_graph_id(value: str) -> () fails { InvalidGraphId } {
+    let len: u64 = value.len()
+    if len == 0u64 { fail InvalidGraphId.Empty }
+    let first: u8 = value.byte(0u64)
+    if !lower(first) { fail InvalidGraphId.InvalidStart(first) }
+    for i in 1..len {
+        let b: u8 = value.byte(i)
+        if !is_graph_id_byte(b) { fail InvalidGraphId.InvalidCharacter(b) }
+    }
+}
+
+/// A stable node identifier within an editable graph.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct NodeId { pub value: str }
+
+pub fn NodeId.new(value: str) -> NodeId fails { InvalidGraphId } {
+    validate_graph_id(value)?
+    NodeId { value: value.clone() }
+}
+
+pub fn NodeId.as_str(id: NodeId) -> view str { id.value }
+
+/// A stable port identifier local to a node.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct PortId { pub value: str }
+
+pub fn PortId.new(value: str) -> PortId fails { InvalidGraphId } {
+    validate_graph_id(value)?
+    PortId { value: value.clone() }
+}
+
+pub fn PortId.as_str(id: PortId) -> view str { id.value }
+
+/// Validates a capability stable id: dot-separated lowercase segments.
+pub fn validate_stable_segment(value: str) -> () fails { InvalidGraphId } {
+    let len: u64 = value.len()
+    if len == 0u64 { fail InvalidGraphId.EmptySegment }
+    if !lower(value.byte(0u64)) { fail InvalidGraphId.InvalidStart(value.byte(0u64)) }
+    for i in 1..len {
+        let b: u8 = value.byte(i)
+        if !is_graph_id_byte(b) { fail InvalidGraphId.InvalidCharacter(b) }
+    }
+}
+
+/// Validates a dot-separated stable identifier such as `video.raw`.
+pub fn validate_stable_id(value: str, require_hierarchy: bool) -> () fails { InvalidGraphId } {
+    let total: u64 = value.len()
+    if total == 0u64 { fail InvalidGraphId.Empty }
+    let start: u64 = 0u64
+    let segments: u64 = 0u64
+    for i in 0..=total {
+        let at_end: bool = i == total
+        let is_dot: bool = !at_end && value.byte(i) == 46u8
+        if at_end || is_dot {
+            let seg_len: u64 = i - start
+            if seg_len == 0u64 { fail InvalidGraphId.EmptySegment }
+            let first: u8 = value.byte(start)
+            if !lower(first) { fail InvalidGraphId.InvalidStart(first) }
+            for j in start + 1..i {
+                let b: u8 = value.byte(j)
+                if !is_graph_id_byte(b) { fail InvalidGraphId.InvalidCharacter(b) }
+            }
+            segments += 1u64
+            start = i + 1u64
+        }
+    }
+    if require_hierarchy && segments < 2u64 { fail InvalidGraphId.MissingHierarchy }
+}
+
+/// Stable identifier for node kinds and capability providers.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct StableId { pub value: str }
+
+pub fn StableId.new(value: str) -> StableId fails { InvalidGraphId } {
+    validate_stable_id(value, false)?
+    StableId { value: value.clone() }
+}
+
+pub fn StableId.as_str(id: StableId) -> view str { id.value }
+
+/// Hierarchical capability key with at least two dot-separated segments.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct CapabilityKey { pub value: str }
+
+pub fn CapabilityKey.new(value: str) -> CapabilityKey fails { InvalidGraphId } {
+    validate_stable_id(value, true)?
+    CapabilityKey { value: value.clone() }
+}
+
+pub fn CapabilityKey.as_str(key: CapabilityKey) -> view str { key.value }
+
+/// Opaque non-empty provider version string.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct ProviderVersion { pub value: str }
+
+pub fn ProviderVersion.new(value: str) -> ProviderVersion fails { InvalidGraphId } {
+    let len: u64 = value.len()
+    if len == 0u64 { fail InvalidGraphId.Empty }
+    let visible: bool = false
+    for i in 0..len {
+        let b: u8 = value.byte(i)
+        if !(b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8) { visible = true }
+    }
+    if !visible { fail InvalidGraphId.Empty }
+    ProviderVersion { value: value.clone() }
+}
+
+pub fn ProviderVersion.as_str(version: ProviderVersion) -> view str { version.value }

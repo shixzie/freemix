@@ -1,0 +1,245 @@
+namespace freemix.presentations
+
+// Parser-neutral presentation import contract and the built-in document
+// importer, ported from `import.rs` and `importer.rs`.
+//
+// `DocumentImporter` imports PDF, `.pptx`, and `.odp` by file name and
+// bytes through `probe`, producing one slide per shown page with its
+// presenter notes and an explicit fidelity report. Additional structured
+// importers (Markdown, JSON outline, HTML slide markup) live in
+// `outline.blood`.
+
+@derive(Eq, Show)
+pub struct ImportSource {
+    pub name: str,
+    pub bytes: Vec<u8>,
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PresentationFeature {
+    SlideImages
+    PresenterNotes
+    BuildSteps
+    Links
+    TimedAutoAdvance
+    Looping
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImportLossKind {
+    Downgraded
+    Dropped
+}
+
+@derive(Eq, Show)
+pub struct FeatureLoss {
+    pub feature: PresentationFeature
+    pub kind: ImportLossKind
+    pub detail: str
+    pub affected_slides: Vec<SlideId>
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnsupportedSurface {
+    DvdPlaybackAndAuthoring
+    InteractiveMenus
+    LegacyProprietaryFormats
+}
+
+@derive(Eq, Show)
+pub struct UnsupportedSurfaceReport {
+    pub surface: UnsupportedSurface
+    pub detail: str
+}
+
+pub fn UnsupportedSurfaceReport.explicit_contract_limits() -> Vec<UnsupportedSurfaceReport> {
+    let out: Vec<UnsupportedSurfaceReport> = []
+    out.push(UnsupportedSurfaceReport {
+        surface: .DvdPlaybackAndAuthoring,
+        detail: "DVD playback and authoring are outside the presentation import contract",
+    })
+    out.push(UnsupportedSurfaceReport {
+        surface: .InteractiveMenus,
+        detail: "interactive menu runtimes are not represented as slide navigation",
+    })
+    out.push(UnsupportedSurfaceReport {
+        surface: .LegacyProprietaryFormats,
+        detail: "legacy proprietary formats require an independently supplied lawful importer",
+    })
+    return out
+}
+
+@derive(Copy, Eq, Show)
+pub enum LegalScope {
+    ParserNeutralDataContract
+}
+
+@derive(Eq, Show)
+pub struct LegalScopeReport {
+    pub scope: LegalScope
+    pub proprietary_parser_included: bool
+    pub detail: str
+}
+
+pub fn LegalScopeReport.parser_neutral_contract() -> LegalScopeReport {
+    return LegalScopeReport {
+        scope: .ParserNeutralDataContract,
+        proprietary_parser_included: false,
+        detail: "importers are external adapters and are responsible for format rights and compliance",
+    }
+}
+
+@derive(Eq, Show)
+pub struct ImportReport {
+    pub supported_features: Vec<PresentationFeature>
+    pub losses: Vec<FeatureLoss>
+    pub unsupported_surfaces: Vec<UnsupportedSurfaceReport>
+    pub legal_scope: LegalScopeReport
+}
+
+pub fn ImportReport.new(supported: Vec<PresentationFeature>, losses: Vec<FeatureLoss>) -> ImportReport {
+    let unique: Vec<PresentationFeature> = []
+    for feature in supported {
+        if !unique.contains(feature) { unique.push(feature) }
+    }
+    unique.sort()
+    return ImportReport {
+        supported_features: unique,
+        losses: losses.clone(),
+        unsupported_surfaces: UnsupportedSurfaceReport.explicit_contract_limits(),
+        legal_scope: LegalScopeReport.parser_neutral_contract(),
+    }
+}
+
+pub fn ImportReport.supports(report: ImportReport, feature: PresentationFeature) -> bool {
+    return report.supported_features.contains(feature)
+}
+
+pub fn ImportReport.losses_for(report: ImportReport, feature: PresentationFeature) -> Vec<FeatureLoss> {
+    let out: Vec<FeatureLoss> = []
+    for loss in report.losses {
+        if loss.feature == feature { out.push(loss.clone()) }
+    }
+    return out
+}
+
+@derive(Eq, Show)
+pub enum ImportError {
+    Malformed { message: str }
+    UnsupportedFormat { format: str }
+    Importer { message: str }
+}
+
+pub fn ImportError.message(e: ImportError) -> str {
+    match e {
+        .Malformed { message } => "malformed presentation: ${message}"
+        .UnsupportedFormat { format } => "unsupported presentation format: ${format}"
+        .Importer { message } => "presentation importer failed: ${message}"
+    }
+}
+
+@derive(Eq, Show)
+pub struct ImportOutcome {
+    pub document: Document
+    pub report: ImportReport
+}
+
+// Creates an outcome after validating the normalized document.
+pub fn ImportOutcome.new(document: Document, report: ImportReport) -> ImportOutcome fails { ImportError } {
+    let valid: Result<(), ModelError> = try Document.validate(document)
+    if valid is .Err(err) {
+        let error = err
+        fail ImportError.Malformed { message: ModelError.message(error) }
+    }
+    return ImportOutcome { document: document.clone(), report: report.clone() }
+}
+
+// Imports PDFs, `.pptx`, and `.odp` files by name and bytes.
+pub fn import_document(name: str, bytes: [u8]) -> ImportOutcome fails { ImportError } {
+    let format = match DocumentFormat.from_file_name(name) {
+        .Some(f) => f
+        .None => {
+            let ext = file_extension(name)
+            fail ImportError.UnsupportedFormat { format: ext }
+        }
+    }
+    let probed: Result<DocumentInfo, DocumentError> = try probe(format, bytes)
+    let info = match probed {
+        .Ok(v) => v
+        .Err(err) => {
+            match err {
+                .Unsupported { format: f } => fail ImportError.UnsupportedFormat { format: DocumentFormat.token(f) },
+                .Malformed { detail } => fail ImportError.Malformed { message: detail },
+                other => fail ImportError.Importer { message: DocumentError.text(other) },
+            }
+        }
+    }
+    let slides: Vec<Slide> = []
+    for page in 0..info.page_count {
+        let slide = Slide.blank(SlideId { value: page + 1 })
+        match info.notes(page) {
+            .Some(notes) => slide.presenter_notes = .Some(PresenterNotes { text: notes })
+            .None => {}
+        }
+        slides.push(slide)
+    }
+    let title = match info.title { .Some(t) => t, .None => "" }
+    let decks: Vec<Deck> = []
+    decks.push(Deck {
+        id: DeckId.one(),
+        title: title.clone(),
+        slides,
+        looping: false,
+        dimensions: SlideDimensions.widescreen(),
+        theme: "default",
+    })
+    let document = Document {
+        id: DocumentId.one(),
+        title: title.clone(),
+        decks,
+    }
+    let supported: Vec<PresentationFeature> = []
+    supported.push(.SlideImages)
+    if format != .Pdf { supported.push(.PresenterNotes) }
+    let losses: Vec<FeatureLoss> = []
+    losses.push(FeatureLoss {
+        feature: .SlideImages,
+        kind: .Downgraded,
+        detail: "pages render on demand at the size they are shown",
+        affected_slides: [],
+    })
+    losses.push(FeatureLoss {
+        feature: .BuildSteps,
+        kind: .Dropped,
+        detail: "animations and builds show as the finished slide",
+        affected_slides: [],
+    })
+    losses.push(FeatureLoss {
+        feature: .Links,
+        kind: .Dropped,
+        detail: "links are not followed",
+        affected_slides: [],
+    })
+    losses.push(FeatureLoss {
+        feature: .TimedAutoAdvance,
+        kind: .Dropped,
+        detail: "slide timings are not read; the operator advances",
+        affected_slides: [],
+    })
+    let report = ImportReport.new(supported, losses)
+    return ImportOutcome.new(document, report)?
+}
+
+pub fn file_extension(name: str) -> str {
+    let n = name.len()
+    let dot: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        if std.text.byte(name, i) == '.' { dot = .Some(i) }
+        i += 1
+    }
+    match dot {
+        .Some(at) => return name[at + 1..].clone()
+        .None => return ""
+    }
+}

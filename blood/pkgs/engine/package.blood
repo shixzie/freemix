@@ -1,0 +1,16 @@
+Package {
+    name: "freemix.engine"
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.command" }
+        Dep { name: "freemix.switcher" }
+        Dep { name: "freemix.model" }
+        Dep { name: "freemix.script" }
+        Dep { name: "freemix.automation" }
+        Dep { name: "freemix.titles" }
+        Dep { name: "freemix.playback" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

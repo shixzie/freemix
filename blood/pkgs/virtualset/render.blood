@@ -1,0 +1,136 @@
+namespace freemix.virtualset
+
+// Resolution of a scene + shot into a stable compositor-independent layer list.
+// Ported from crates/features/fm-virtual-set/src/render.rs.
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct RenderCamera {
+    pub preset_id: CameraId
+    pub position: NormalizedPoint
+    pub zoom: f32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RenderBinding {
+    Background { source: freemix.types.InputId }
+    Foreground { source: freemix.types.InputId }
+    Talent {
+        talent_id: TalentId
+        source: freemix.types.InputId
+        key_source: Option<freemix.types.InputId>
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct RenderLayer {
+    pub id: LayerId
+    pub z_order: i64
+    pub plane: NormalizedPlane
+    pub binding: RenderBinding
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RenderDescription {
+    pub set_id: SetId
+    pub shot_id: ShotId
+    pub camera: RenderCamera
+    pub layers: Vec<RenderLayer>
+    pub transition: TransitionIntent
+}
+
+/// Resolves a scene and shot into a stable, compositor-independent layer list.
+/// Returns all scene errors, or all shot errors when the scene is valid.
+pub fn compile(scene: VirtualSetScene, shot: Shot) -> RenderDescription fails { ValidationErrors } {
+    validate_scene(scene)?
+    validate_shot(scene, shot)?
+    let preset = match scene.camera_preset(shot.camera_id) {
+        .Some(p) => p
+        .None => fail ValidationErrors.single(.MissingCamera(shot.camera_id)),
+    }
+    let layers: Vec<RenderLayer> = Vec.new<RenderLayer>()
+    for layer in scene.layers {
+        let binding: RenderBinding = match layer.kind {
+            .Background => {
+                let source = find_background_source(shot, layer.id)?
+                .Background { source }
+            }
+            .Foreground => {
+                let source = find_foreground_source(shot, layer.id)?
+                .Foreground { source }
+            }
+            .Talent { talent_id, .. } => {
+                let source = find_talent_source(shot, layer.id)?
+                let key_source: Option<freemix.types.InputId> = find_key_source(shot, talent_id)
+                .Talent { talent_id, source, key_source }
+            }
+        }
+        layers.push(RenderLayer {
+            id: layer.id
+            z_order: layer.z_order
+            plane: layer.plane
+            binding
+        })
+    }
+    layers.sort_by { (a: RenderLayer, b: RenderLayer) -> Ordering => compare_render_layer(a, b) }
+    RenderDescription {
+        set_id: scene.id
+        shot_id: shot.id
+        camera: RenderCamera {
+            preset_id: preset.id
+            position: preset.position
+            zoom: preset.zoom
+        }
+        layers
+        transition: shot.transition
+    }
+}
+
+priv fn compare_render_layer(a: RenderLayer, b: RenderLayer) -> Ordering {
+    if a.z_order < b.z_order {
+        .Less
+    } else if a.z_order > b.z_order {
+        .Greater
+    } else if a.id.value < b.id.value {
+        .Less
+    } else if a.id.value > b.id.value {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn find_background_source(shot: Shot, layer_id: LayerId) -> freemix.types.InputId fails { ValidationErrors } {
+    for b in shot.bindings.backgrounds {
+        if b.layer_id.value == layer_id.value {
+            return b.source
+        }
+    }
+    fail ValidationErrors.single(.MissingBinding { layer_id, kind: .Background })
+}
+
+priv fn find_foreground_source(shot: Shot, layer_id: LayerId) -> freemix.types.InputId fails { ValidationErrors } {
+    for b in shot.bindings.foregrounds {
+        if b.layer_id.value == layer_id.value {
+            return b.source
+        }
+    }
+    fail ValidationErrors.single(.MissingBinding { layer_id, kind: .Foreground })
+}
+
+priv fn find_talent_source(shot: Shot, layer_id: LayerId) -> freemix.types.InputId fails { ValidationErrors } {
+    for b in shot.bindings.talents {
+        if b.layer_id.value == layer_id.value {
+            return b.source
+        }
+    }
+    fail ValidationErrors.single(.MissingBinding { layer_id, kind: .Talent })
+}
+
+priv fn find_key_source(shot: Shot, talent_id: TalentId) -> Option<freemix.types.InputId> {
+    for b in shot.bindings.keys {
+        if b.talent_id.value == talent_id.value {
+            return .Some(b.source)
+        }
+    }
+    .None
+}

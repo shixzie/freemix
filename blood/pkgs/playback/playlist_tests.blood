@@ -1,0 +1,624 @@
+namespace freemix.playback
+
+priv fn expect_frame(frame: Option<PlaybackFrame>) -> PlaybackFrame {
+    match frame {
+        .Some(value) => value.clone(),
+        .None => PlaybackFrame { clip_id: ClipId.new(0), index: FrameIndex.new(0), value: 0, ended: false },
+    }
+}
+
+priv fn expect_transport(transport: Option<Transport>) -> Transport fails { ClipError } {
+    match transport {
+        .Some(value) => value.clone(),
+        .None => {
+            let clip = PlaybackClip.fixture(ClipId.new(0), [0])?
+            Transport.new(clip)
+        },
+    }
+}
+
+priv fn expect_item(item_opt: Option<PlaylistItem>) -> PlaylistItem {
+    match item_opt {
+        .Some(value) => value.clone(),
+        .None => PlaylistItem.new(ListItemId.new(0), PlaylistItemKind.Title { text: "" }, 1),
+    }
+}
+
+priv fn make_library() -> ClipLibrary fails { LibraryError, ClipError } {
+    let lib = ClipLibrary.new()
+    lib.insert(PlaybackClip.fixture(ClipId.new(1), [10, 11, 12, 13])?)?
+    lib.insert(PlaybackClip.fixture(ClipId.new(2), [20, 21, 22])?)?
+    lib.insert(PlaybackClip.fixture(ClipId.new(3), [30, 31])?)?
+    lib
+}
+
+test "media list validates bounds and duplicate ids" {
+    let options = ListOptions.new()
+    let empty: Vec<ListItem> = []
+    assert (try MediaList.new(empty, options)).is_err()
+    let a = ListItem.new(ListItemId.new(1), ClipId.new(1))
+    let dup = ListItem.new(ListItemId.new(1), ClipId.new(2))
+    assert (try MediaList.new([a, dup], options)).is_err()
+    let zero = ListItem.new(ListItemId.new(2), ClipId.new(1)).with_duration(0)
+    assert (try MediaList.new([a, zero], options)).is_err()
+    let list = MediaList.new([a], options)?
+    assert list.len() == 1
+    assert list.item(ListItemId.new(1)) != Option.None
+    assert list.item(ListItemId.new(9)) == Option.None
+}
+
+test "list player ticks, auto-advances and emits events" {
+    let lib = make_library()?
+    let options = ListOptions.new()
+    options.auto_next = true
+    let i1 = ListItem.new(ListItemId.new(1), ClipId.new(1))
+    let i2 = ListItem.new(ListItemId.new(2), ClipId.new(2))
+    let list = MediaList.new([i1, i2], options)?
+    let player = ListPlayer.new(lib, list)?
+    let idle = player.tick(ScheduleCoordinate.new(0))?
+    assert idle.frame == Option.None
+    assert player.is_playing() == false
+    player.control(.Play { item: ListItemId.new(1) })?
+    assert player.is_playing()
+    let t1 = player.tick(ScheduleCoordinate.new(1))?
+    assert t1.item == Option.Some(ListItemId.new(1))
+    assert expect_frame(t1.frame).index == FrameIndex.new(0)
+    let _ = player.tick(ScheduleCoordinate.new(2))?
+    let _ = player.tick(ScheduleCoordinate.new(3))?
+    let end = player.tick(ScheduleCoordinate.new(4))?
+    assert expect_frame(end.frame).index == FrameIndex.new(3)
+    assert expect_frame(end.frame).ended == true
+    assert end.events[0] is ListEvent.ItemEnded { .. }
+    assert end.events[1] is ListEvent.ItemActivated { .. }
+    let next_tick = player.tick(ScheduleCoordinate.new(5))?
+    assert next_tick.item == Option.Some(ListItemId.new(2))
+    assert expect_frame(next_tick.frame).index == FrameIndex.new(0)
+    assert player.cycle() == 0
+    assert (try player.tick(ScheduleCoordinate.new(5))).is_err()
+    player.pause()?
+    assert !player.is_playing()
+    player.resume()?
+    assert player.is_playing()
+}
+
+test "list player duration holds and loop auto_first" {
+    let lib = make_library()?
+    let options = ListOptions.new()
+    options.auto_next = true
+    options.loop_list = true
+    let i1 = ListItem.new(ListItemId.new(1), ClipId.new(1)).with_duration(2)
+    let i2 = ListItem.new(ListItemId.new(2), ClipId.new(2))
+    let list = MediaList.new([i1, i2], options)?
+    let player = ListPlayer.new(lib, list)?
+    player.control(.First)?
+    let t1 = player.tick(ScheduleCoordinate.new(1))?
+    assert expect_frame(t1.frame).ended == false
+    let t2 = player.tick(ScheduleCoordinate.new(2))?
+    assert expect_frame(t2.frame).ended == true
+    assert t2.events[0] is ListEvent.ItemEnded { .. }
+    assert t2.events[1] is ListEvent.ItemActivated { .. }
+    let t3 = player.tick(ScheduleCoordinate.new(3))?
+    assert t3.item == Option.Some(ListItemId.new(2))
+    assert expect_frame(t3.frame).index == FrameIndex.new(0)
+    let _ = player.tick(ScheduleCoordinate.new(4))?
+    let ends = player.tick(ScheduleCoordinate.new(5))?
+    assert ends.events[0] is ListEvent.ItemEnded { .. }
+    assert expect_frame(ends.frame).ended == true
+    assert player.cycle() == 1
+    let wrapped = player.tick(ScheduleCoordinate.new(6))?
+    assert wrapped.item == Option.Some(ListItemId.new(1))
+    assert expect_frame(wrapped.frame).index == FrameIndex.new(0)
+    // Previous on first with loop wraps to the last item.
+    player.control(.Previous)?
+    assert player.current_item() == Option.Some(ListItemId.new(2))
+    player.control(.Stop)?
+    assert !player.is_playing()
+}
+
+test "list player auto_first and malformed lists" {
+    let lib = make_library()?
+    let options = ListOptions.new()
+    options.auto_next = true
+    options.auto_first = true
+    let i1 = ListItem.new(ListItemId.new(1), ClipId.new(3))
+    let list = MediaList.new([i1], options)?
+    let player = ListPlayer.new(lib, list)?
+    player.control(.First)?
+    let a = player.tick(ScheduleCoordinate.new(0))?
+    assert expect_frame(a.frame).ended == false
+    let b = player.tick(ScheduleCoordinate.new(1))?
+    assert expect_frame(b.frame).ended == true
+    assert b.events.len() >= 2
+    assert player.is_playing() == false
+    assert player.current_item() == Option.Some(ListItemId.new(1))
+    let bad_item = ListItem.new(ListItemId.new(2), ClipId.new(99))
+    let bad_list = MediaList.new([bad_item], ListOptions.new())?
+    assert (try ListPlayer.new(lib, bad_list)).is_err()
+    let marks_item = ListItem.new(ListItemId.new(3), ClipId.new(3)).with_marks(Marks { mark_in: FrameIndex.new(0), mark_out: FrameIndex.new(9) })
+    let marks_list = MediaList.new([marks_item], ListOptions.new())?
+    assert (try ListPlayer.new(lib, marks_list)).is_err()
+}
+
+test "list player programmed GO scheduling idempotence and pruning" {
+    let lib = make_library()?
+    let options = ListOptions.new()
+    options.auto_next = true
+    let i1 = ListItem.new(ListItemId.new(1), ClipId.new(1))
+    let i2 = ListItem.new(ListItemId.new(2), ClipId.new(2))
+    let list = MediaList.new([i1, i2], options)?
+    let player = ListPlayer.new(lib, list)?
+    player.control(.Play { item: ListItemId.new(1) })?
+    let _ = player.tick(ScheduleCoordinate.new(1))?
+    let command = ListGo {
+        id: GoId.new(1),
+        coordinate: ScheduleCoordinate.new(5),
+        action: .Play { item: ListItemId.new(2) },
+    }
+    let sched_one = player.schedule_go(command)?
+    assert sched_one is GoScheduleOutcome.Scheduled
+    let sched_two = player.schedule_go(command)?
+    assert sched_two is GoScheduleOutcome.Unchanged { .. }
+    let conflict = ListGo { id: GoId.new(1), coordinate: ScheduleCoordinate.new(6), action: .Next }
+    assert (try player.schedule_go(conflict)).is_err()
+    let elapsed = ListGo { id: GoId.new(2), coordinate: ScheduleCoordinate.new(0), action: .Next }
+    assert (try player.schedule_go(elapsed)).is_err()
+    let missing = ListGo { id: GoId.new(3), coordinate: ScheduleCoordinate.new(7), action: .Play { item: ListItemId.new(9) } }
+    assert (try player.schedule_go(missing)).is_err()
+    assert player.pending_go_count() == 1
+    assert player.go_status(GoId.new(1)) == Option.Some(.Pending)
+    let tick = player.tick(ScheduleCoordinate.new(5))?
+    assert tick.item == Option.Some(ListItemId.new(2))
+    assert expect_frame(tick.frame).index == FrameIndex.new(0)
+    assert tick.events[0] is ListEvent.GoExecuted { .. }
+    assert player.pending_go_count() == 0
+    assert player.go_status(GoId.new(1)) == Option.Some(.Executed)
+    let cancel_a = player.cancel_go(GoId.new(1))?
+    assert cancel_a is CancelGoOutcome.AlreadyExecuted
+    let scheduled = player.schedule_go_in(GoId.new(4), 10, .Next)?
+    assert scheduled.0.coordinate == ScheduleCoordinate.new(15)
+    let cancel_b = player.cancel_go(GoId.new(4))?
+    assert cancel_b is CancelGoOutcome.Cancelled
+    let cancel_c = player.cancel_go(GoId.new(4))?
+    assert cancel_c is CancelGoOutcome.AlreadyCancelled
+    assert player.prune_go_history(ScheduleCoordinate.new(14)) >= 1
+    assert player.go_status(GoId.new(1)) == Option.None
+    assert player.go_status(GoId.new(4)) != Option.None
+}
+
+test "list play order is deterministic shuffle permutation" {
+    let a = list_play_order(8, Option.Some(42), 0)
+    let b = list_play_order(8, Option.Some(42), 0)
+    assert a == b
+    let c = list_play_order(8, Option.Some(43), 0)
+    assert a != c
+    let d = list_play_order(8, Option.Some(42), 1)
+    assert a != d
+    let identity = list_play_order(5, Option.None, 3)
+    assert identity == [0, 1, 2, 3, 4]
+    let seen: Vec<bool> = [false, false, false, false, false, false, false, false]
+    for index in a {
+        assert !seen[index]
+        seen[index] = true
+    }
+    assert list_play_order(1, Option.Some(9), 0) == [0]
+    assert list_play_order(0, Option.Some(9), 0).len() == 0
+}
+
+// ---------------------------------------------------------------------------
+// Playlist / PlaylistPlayer ports
+// ---------------------------------------------------------------------------
+
+test "playlist entry validation and next actions" {
+    let e1 = PlaylistEntry.new(PlaylistEntryId.new(1), ClipId.new(1)).with_end_action(.Loop)
+    let e2 = PlaylistEntry.new(PlaylistEntryId.new(2), ClipId.new(2))
+    let playlist = Playlist.new([e1, e2])?
+    assert playlist.len() == 2
+    assert playlist.first() == PlaylistEntryId.new(1)
+    assert playlist.entry(PlaylistEntryId.new(2)) != Option.None
+    assert playlist.entry(PlaylistEntryId.new(9)) == Option.None
+    let dangling = PlaylistEntry.new(PlaylistEntryId.new(1), ClipId.new(1)).with_end_action(.Next { entry: PlaylistEntryId.new(7) })
+    assert (try Playlist.new([dangling])).is_err()
+    let dup = PlaylistEntry.new(PlaylistEntryId.new(2), ClipId.new(2))
+    assert (try Playlist.new([e2, dup])).is_err()
+    let empty: Vec<PlaylistEntry> = []
+    assert (try Playlist.new(empty)).is_err()
+}
+
+test "playlist player loop stop next and reverse" {
+    let lib = make_library()?
+    let e1 = PlaylistEntry.new(PlaylistEntryId.new(1), ClipId.new(1)).with_end_action(.Loop)
+    let e2 = PlaylistEntry.new(PlaylistEntryId.new(2), ClipId.new(2))
+    let playlist = Playlist.new([e1, e2])?
+    let player = PlaylistPlayer.new(lib, playlist)?
+    assert (try player.pull_frame()).is_err()
+    player.go(PlaylistEntryId.new(1))?
+    assert player.current_entry() == Option.Some(PlaylistEntryId.new(1))
+    let f0 = player.pull_frame()?
+    assert f0.index == FrameIndex.new(0)
+    let _ = player.pull_frame()?
+    let _ = player.pull_frame()?
+    let end = player.pull_frame()?
+    assert end.index == FrameIndex.new(3)
+    assert end.ended
+    // Loop end action restarted entry 1.
+    assert player.current_entry() == Option.Some(PlaylistEntryId.new(1))
+    assert expect_transport(player.transport())?.cursor == FrameIndex.new(0)
+    let rev_entry = PlaylistEntry.new(PlaylistEntryId.new(3), ClipId.new(2)).with_speed(.Reverse1x)
+    let chain = Playlist.new([e2, rev_entry])?
+    let p2 = PlaylistPlayer.new(make_library()?, chain)?
+    p2.go(PlaylistEntryId.new(3))?
+    assert expect_transport(p2.transport())?.cursor == FrameIndex.new(2)
+    let r1 = p2.pull_frame()?
+    assert r1.index == FrameIndex.new(2)
+    let r2 = p2.pull_frame()?
+    assert r2.index == FrameIndex.new(1)
+    let r3 = p2.pull_frame()?
+    assert r3.index == FrameIndex.new(0)
+    assert expect_transport(p2.transport())?.state == .Stopped
+}
+
+test "playlist player scheduled go and errors" {
+    let lib = make_library()?
+    let e1 = PlaylistEntry.new(PlaylistEntryId.new(1), ClipId.new(1)).with_end_action(.Next { entry: PlaylistEntryId.new(2) })
+    let e2 = PlaylistEntry.new(PlaylistEntryId.new(2), ClipId.new(2))
+    let playlist = Playlist.new([e1, e2])?
+    let player = PlaylistPlayer.new(lib, playlist)?
+    let command = ProgrammedGo {
+        id: GoId.new(1),
+        coordinate: ScheduleCoordinate.new(4),
+        entry: PlaylistEntryId.new(2),
+    }
+    let sched_one = player.schedule_go(command)?
+    assert sched_one is GoScheduleOutcome.Scheduled
+    let sched_two = player.schedule_go(command)?
+    assert sched_two is GoScheduleOutcome.Unchanged { .. }
+    let conflict = ProgrammedGo { id: GoId.new(1), coordinate: ScheduleCoordinate.new(5), entry: PlaylistEntryId.new(2) }
+    assert (try player.schedule_go(conflict)).is_err()
+    assert player.pending_go_count() == 1
+    let executed = player.apply_scheduled(ScheduleCoordinate.new(4))?
+    assert executed == [GoId.new(1)]
+    assert player.current_entry() == Option.Some(PlaylistEntryId.new(2))
+    assert player.go_status(GoId.new(1)) == Option.Some(.Executed)
+    assert (try player.apply_scheduled(ScheduleCoordinate.new(3))).is_err()
+    let late = ProgrammedGo { id: GoId.new(2), coordinate: ScheduleCoordinate.new(4), entry: PlaylistEntryId.new(1) }
+    assert (try player.schedule_go(late)).is_err()
+    let unknown = ProgrammedGo { id: GoId.new(3), coordinate: ScheduleCoordinate.new(9), entry: PlaylistEntryId.new(9) }
+    assert (try player.schedule_go(unknown)).is_err()
+    assert player.prune_go_history(ScheduleCoordinate.new(4)) == 1
+    assert player.go_status(GoId.new(1)) == Option.None
+}
+
+// ---------------------------------------------------------------------------
+// High-level PlaylistController
+// ---------------------------------------------------------------------------
+
+priv fn item(id: u64, duration: u64) -> PlaylistItem {
+    PlaylistItem.new(ListItemId.new(id), PlaylistItemKind.FileClip { clip_id: ClipId.new(id) }, duration)
+}
+
+test "playlist transitions and kinds" {
+    let t = PlaylistTransition { kind: .Fade, duration_frames: 9 }
+    assert t.is_valid()
+    assert t.blend_frames() == 9
+    assert t.mix_basis_points(1) == 1_000
+    assert t.mix_basis_points(9) == 9_000
+    assert t.mix_basis_points(10) == 10_000
+    let cut = PLAYLIST_TRANSITION_CUT
+    assert cut.blend_frames() == 0
+    assert cut.mix_basis_points(1) == 10_000
+    assert !(PlaylistTransition { kind: .Fade, duration_frames: 0 }).is_valid()
+    assert !(PlaylistTransition { kind: .Fade, duration_frames: 601 }).is_valid()
+    let k1 = PlaylistItemKind.FileClip { clip_id: ClipId.new(1) }
+    assert k1.token() == "clip"
+    assert (PlaylistItemKind.ImageFolder { folder: "shots", frame_count: 2 }).token() == "folder"
+    assert (PlaylistItemKind.Title { text: "Hello" }).token() == "title"
+    assert (PlaylistItemKind.Still { clip_id: ClipId.new(1) }).token() == "still"
+    assert (PlaylistItemKind.ImageSequence { clip_id: ClipId.new(1) }).token() == "sequence"
+}
+
+test "playlist controller manual mode and pause stop" {
+    let a = item(1, 100)
+    a.transition = PlaylistTransition { kind: .Fade, duration_frames: 4 }
+    let b = item(2, 50)
+    let c = PlaylistController.new([a, b], .Manual)?
+    assert c.state() == .Idle
+    assert c.position() == Option.None
+    let _ = c.start()
+    assert c.state() is PlaylistRuntimeState.PlayingItem { .. }
+    let t1 = c.tick(40)
+    assert t1.position_ns == 40
+    assert t1.item == Option.Some(ListItemId.new(1))
+    let t2 = c.tick(70)
+    assert t2.position_ns == 100
+    assert t2.state is PlaylistRuntimeState.Paused { .. }
+    assert t2.events.len() >= 1
+    assert c.next()
+    assert c.position() == Option.Some(1)
+    assert expect_item(c.current_item()).id == ListItemId.new(2)
+    assert c.previous()
+    let _ = c.pause()
+    assert c.state() is PlaylistRuntimeState.Paused { .. }
+    let _ = c.play()
+    assert c.state() is PlaylistRuntimeState.PlayingItem { .. }
+    let _ = c.stop()
+    assert c.state() == .Idle
+    assert (try c.skip_to(ListItemId.new(9))).is_err()
+    c.skip_to(ListItemId.new(2))?
+    assert c.state() is PlaylistRuntimeState.PlayingItem { .. }
+}
+
+test "playlist controller auto-next hold-last loop and shuffle" {
+    let c1 = PlaylistController.new([item(1, 100), item(2, 50)], .AutoNext)?
+    let _ = c1.start()
+    let a = c1.tick(100)
+    assert a.item == Option.Some(ListItemId.new(2))
+    assert a.position_ns == 0
+    assert c1.position() == Option.Some(1)
+    let b = c1.tick(50)
+    assert b.state == .Finished
+    assert c1.cycle() == 0
+    assert !c1.next()
+
+    let c2 = PlaylistController.new([item(1, 100), item(2, 50)], .HoldLast)?
+    let _ = c2.start()
+    let _ = c2.tick(100)
+    let h = c2.tick(50)
+    assert h.state == .Finished
+    assert h.cycle == 0
+
+    let c3 = PlaylistController.new([item(1, 100), item(2, 50)], .LoopPlaylist)?
+    let _ = c3.start()
+    let _ = c3.tick(100)
+    assert c3.position() == Option.Some(1)
+    let wrap = c3.tick(50)
+    assert wrap.cycle == 1
+    assert wrap.position_ns == 0
+    assert c3.position() == Option.Some(0)
+    assert c3.state() is PlaylistRuntimeState.PlayingItem { .. }
+    assert wrap.events.len() >= 2
+    // Previous on first wraps to the last item.
+    let _ = c3.previous()
+    assert c3.position() == Option.Some(1)
+
+    let s1 = PlaylistController.new([item(1, 10), item(2, 10), item(3, 10), item(4, 10)], .Shuffle { seed: 7 })?
+    let s2 = PlaylistController.new([item(1, 10), item(2, 10), item(3, 10), item(4, 10)], .Shuffle { seed: 7 })?
+    assert s1.order() == s2.order()
+    assert s1.order().len() == 4
+    let _ = s1.start()
+    let first_id = expect_item(s1.current_item()).id
+    let step1 = s1.tick(10)
+    assert step1.item != Option.Some(first_id)
+    let _ = s1.tick(10)
+    let _ = s1.tick(10)
+    let wrap2 = s1.tick(10)
+    assert wrap2.cycle == 1
+    assert s1.order().len() == 4
+}
+
+test "playlist controller explicit order and triggers" {
+    let a = item(1, 100)
+    let b = item(2, 100)
+    let c = item(3, 100)
+    c.trigger = .OnLoad
+    let loop_ctrl = PlaylistController.new([a, b, c], .Manual)?
+    assert loop_ctrl.state() == .Idle
+    loop_ctrl.set_explicit_order([ListItemId.new(3), ListItemId.new(1)])?
+    assert loop_ctrl.order() == [ListItemId.new(3), ListItemId.new(1)]
+    let _ = loop_ctrl.start()
+    assert expect_item(loop_ctrl.current_item()).id == ListItemId.new(3)
+    assert loop_ctrl.next()
+    assert expect_item(loop_ctrl.current_item()).id == ListItemId.new(1)
+    assert !loop_ctrl.next()
+    assert (try loop_ctrl.set_explicit_order([ListItemId.new(9)])).is_err()
+    assert (try loop_ctrl.set_explicit_order([ListItemId.new(1), ListItemId.new(1)])).is_err()
+    loop_ctrl.clear_explicit_order()
+    assert loop_ctrl.order().len() == 3
+}
+
+test "playlist item trigger on load and loop item exact ns" {
+    let first = item(1, 100)
+    first.trigger = .OnLoad
+    let c = PlaylistController.new([first], .Manual)?
+    assert c.state() is PlaylistRuntimeState.PlayingItem { .. }
+    assert c.position() == Option.Some(0)
+    assert c.apply_load()
+    let s = PlaylistController.new([item(2, 100)], .Manual)?
+    assert !s.apply_load()
+
+    let looped = item(1, 100)
+    looped.loop_item = true
+    let l = PlaylistController.new([looped], .Manual)?
+    let _ = l.start()
+    let tick = l.tick(250)
+    assert l.item_loops() == 2
+    assert tick.position_ns == 50
+    assert tick.state is PlaylistRuntimeState.PlayingItem { .. }
+    assert tick.events.len() >= 4
+    let fade = item(3, 100)
+    fade.fade_in_frames = 10
+    fade.fade_out_frames = 10
+    assert fade_weight_basis_points(fade, 0, 100) == 0
+    assert fade_weight_basis_points(fade, 5, 100) == 5_000
+    assert fade_weight_basis_points(fade, 50, 100) == 10_000
+    assert fade_weight_basis_points(fade, 95, 100) == 5_000
+    assert fade_weight_basis_points(fade, 100, 100) == 0
+}
+
+test "playlist controller validation errors" {
+    let empty: Vec<PlaylistItem> = []
+    assert (try PlaylistController.new(empty, .Manual)).is_err()
+    assert (try PlaylistController.new([item(1, 0)], .Manual)).is_err()
+    assert (try PlaylistController.new([item(1, 10), item(1, 10)], .Manual)).is_err()
+    let bad = item(1, 10)
+    bad.transition = PlaylistTransition { kind: .Wipe, duration_frames: 0 }
+    assert (try PlaylistController.new([bad], .Manual)).is_err()
+}
+
+test "playlist controller property bounds" (seed: u64, mut t: std.Tape) {
+    for _ in 0..16 {
+        let items: Vec<PlaylistItem> = [item(1, 50), item(2, 80), item(3, 30)]
+        let mode = match t.pick(4) {
+            0 => PlaylistMode.AutoNext,
+            1 => PlaylistMode.LoopPlaylist,
+            2 => PlaylistMode.HoldLast,
+            _ => PlaylistMode.Shuffle { seed: t.uint_span(0, 100) },
+        }
+        let c = PlaylistController.new(items, mode)?
+        let _ = c.start()
+        for _ in 0..12 {
+            let elapsed = t.uint_span(0, 200)
+            let tick = c.tick(elapsed)
+            assert tick.position_ns <= 80
+            match tick.item {
+                .Some(id) => assert id.value >= 1 && id.value <= 3,
+                .None => {},
+            }
+            if t.pick(4) == 0 { let _ = c.next() }
+            if t.pick(4) == 0 { let _ = c.previous() }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// verify model checking for playlist auto-advance bounds
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct PlaylistModelState {
+    pub state_code: u8,
+    pub position: u64,
+    pub elapsed_ns: u64,
+    pub cycle: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PlayAct {
+    Start
+    Play
+    Pause
+    Stop
+    Next
+    Previous
+    Tick25
+    Tick60
+    Tick100
+    Tick300
+}
+
+@derive(Copy)
+priv struct PlaylistModel {}
+
+priv fn playlist_model_items() -> Vec<PlaylistItem> {
+    [item(1, 100), item(2, 100), item(3, 100)]
+}
+
+priv fn playlist_model_controller(s: PlaylistModelState) -> PlaylistController {
+    let items = playlist_model_items()
+    let id: ListItemId = match s.position {
+        0 => ListItemId.new(1),
+        1 => ListItemId.new(2),
+        _ => ListItemId.new(3),
+    }
+    let runtime: PlaylistRuntimeState = match s.state_code {
+        0 => .Idle,
+        1 => .PlayingItem { position: s.position, item: id },
+        2 => .Paused { position: s.position, item: id },
+        _ => .Finished,
+    }
+    PlaylistController {
+        items,
+        mode: .LoopPlaylist,
+        explicit_order: Option.None,
+        order: [0, 1, 2],
+        cycle: s.cycle,
+        state: runtime,
+        position_ns: s.elapsed_ns,
+        item_loops: 0,
+    }
+}
+
+priv fn playlist_model_snapshot(c: PlaylistController) -> PlaylistModelState {
+    match c.state {
+        .Idle => PlaylistModelState { state_code: 0, position: 0, elapsed_ns: c.position_ns, cycle: c.cycle },
+        .PlayingItem { position, .. } => PlaylistModelState { state_code: 1, position, elapsed_ns: c.position_ns, cycle: c.cycle },
+        .Paused { position, .. } => PlaylistModelState { state_code: 2, position, elapsed_ns: c.position_ns, cycle: c.cycle },
+        .Finished => PlaylistModelState { state_code: 3, position: 2, elapsed_ns: c.position_ns, cycle: c.cycle },
+    }
+}
+
+impl verify.Model<PlaylistModelState, PlayAct> for PlaylistModel {
+    fn init(m: PlaylistModel, mut out: Vec<PlaylistModelState>) {
+        out.push(PlaylistModelState { state_code: 0, position: 0, elapsed_ns: 0, cycle: 0 })
+        out.push(PlaylistModelState { state_code: 1, position: 0, elapsed_ns: 0, cycle: 0 })
+    }
+
+    fn actions(m: PlaylistModel, s: PlaylistModelState, mut out: Vec<PlayAct>) {
+        out.push(.Start)
+        out.push(.Play)
+        out.push(.Pause)
+        out.push(.Stop)
+        if s.cycle < 2 {
+            out.push(.Next)
+            out.push(.Previous)
+            out.push(.Tick25)
+            out.push(.Tick60)
+            out.push(.Tick100)
+            out.push(.Tick300)
+        }
+    }
+
+    fn step(m: PlaylistModel, s: PlaylistModelState, a: PlayAct) -> Option<PlaylistModelState> {
+        let c = playlist_model_controller(s)
+        match a {
+            .Start => { let _ = c.start(); .Some(playlist_model_snapshot(c)) },
+            .Play => { let _ = c.play(); .Some(playlist_model_snapshot(c)) },
+            .Pause => { let _ = c.pause(); .Some(playlist_model_snapshot(c)) },
+            .Stop => { let _ = c.stop(); .Some(playlist_model_snapshot(c)) },
+            .Next => { let _ = c.next(); .Some(playlist_model_snapshot(c)) },
+            .Previous => { let _ = c.previous(); .Some(playlist_model_snapshot(c)) },
+            .Tick25 => { let _ = c.tick(25); .Some(playlist_model_snapshot(c)) },
+            .Tick60 => { let _ = c.tick(60); .Some(playlist_model_snapshot(c)) },
+            .Tick100 => { let _ = c.tick(100); .Some(playlist_model_snapshot(c)) },
+            .Tick300 => { let _ = c.tick(300); .Some(playlist_model_snapshot(c)) },
+        }
+    }
+
+    fn check(m: PlaylistModel, s: PlaylistModelState, mut broken: Vec<verify.FailureId>) {
+        if s.state_code == 1 || s.state_code == 2 {
+            if s.position > 2 {
+                broken.push(verify.FailureId.in_suite("playlist", "auto_advance_bounds", verify.FailureKind.Custom("position out of bounds")))
+            }
+            if s.elapsed_ns > 100 {
+                broken.push(verify.FailureId.in_suite("playlist", "elapsed_bounds", verify.FailureKind.Custom("elapsed exceeds duration")))
+            }
+        }
+        if s.state_code == 0 || s.state_code == 3 {
+            if s.position > 2 {
+                broken.push(verify.FailureId.in_suite("playlist", "auto_advance_bounds", verify.FailureKind.Custom("inactive position out of bounds")))
+            }
+        }
+    }
+}
+
+impl verify.Named<PlayAct> for PlaylistModel {
+    fn action_name(m: PlaylistModel, a: PlayAct) -> str {
+        match a {
+            .Start => "start",
+            .Play => "play",
+            .Pause => "pause",
+            .Stop => "stop",
+            .Next => "next",
+            .Previous => "previous",
+            .Tick25 => "tick25",
+            .Tick60 => "tick60",
+            .Tick100 => "tick100",
+            .Tick300 => "tick300",
+        }
+    }
+}
+
+test "verify playlist auto-advance bounds model" {
+    let sp = verify.spec<PlaylistModel, PlaylistModelState, PlayAct>(PlaylistModel {})
+    let report = sp.try_explore(.{ name: "playlist-bounds", max_states: Option.Some(200_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}

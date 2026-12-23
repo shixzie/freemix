@@ -1,0 +1,217 @@
+/// Duration and time-of-day display formats, including SMPTE drop-frame timecode.
+namespace freemix.clock
+
+@derive(Copy, Eq, Show)
+pub enum DurationFormat {
+    HoursMinutesSeconds
+    MinutesSeconds
+    Seconds
+    HoursMinutesSecondsTenths
+    MinutesSecondsTenths
+    HoursMinutesSecondsMillis
+    HoursMinutesSecondsFrames(freemix.types.FrameRate)
+    HoursMinutesSecondsDropFrame(freemix.types.FrameRate)
+    Compact
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Rounding {
+    Floor
+    Ceil
+}
+
+@derive(Copy, Eq, Show)
+pub enum TimeOfDayFormat {
+    Hours24
+    Hours24Minutes
+    Hours12
+    Hours12Minutes
+    Date
+    Rfc3339
+}
+
+priv enum Grid {
+    Decimal(u64)
+    Frames { numerator: u64, denominator: u64 }
+}
+
+priv fn duration_grid(f: DurationFormat) -> Grid {
+    match f {
+        .HoursMinutesSeconds | .MinutesSeconds | .Seconds | .Compact => Grid.Decimal(1)
+        .HoursMinutesSecondsTenths | .MinutesSecondsTenths => Grid.Decimal(10)
+        .HoursMinutesSecondsMillis => Grid.Decimal(1_000)
+        .HoursMinutesSecondsFrames(rate) | .HoursMinutesSecondsDropFrame(rate) => {
+            Grid.Frames { numerator: rate.num, denominator: rate.den }
+        }
+    }
+}
+
+priv fn grid_div(n: std.bigint.BigInt, d: std.bigint.BigInt, rounding: Rounding) -> std.bigint.BigInt fails { std.DivByZero } {
+    match rounding {
+        .Floor => bi_floor_div(n, d)?
+        .Ceil => bi_ceil_div(n, d)?
+    }
+}
+
+priv fn big_to_i64_sat(x: std.bigint.BigInt) -> i64 {
+    try { x.to_i64_checked()? } catch {
+        std.Overflow {} => if x.is_neg() { std.i64.MIN } else { std.i64.MAX }
+    }
+}
+
+/// Rounds non-negative `nanos` to a count of grid units.
+priv fn grid_units(grid: Grid, nanos: u64, rounding: Rounding) -> i64 {
+    match grid {
+        .Decimal(per_second) => {
+            let n = bi_u64(nanos).mul(bi_u64(per_second))
+            let d = bi_u64(1_000_000_000)
+            let q = try { grid_div(n, d, rounding)? } catch { std.DivByZero {} => bi_zero() }
+            big_to_i64_sat(q)
+        }
+        .Frames { numerator, denominator } => {
+            let per_frame = bi_u64(denominator).mul(bi_u64(1_000_000_000))
+            let q = match rounding {
+                .Floor => {
+                    let n = bi_u64(nanos + 1).mul(bi_u64(numerator))
+                    let c = try { bi_ceil_div(n, per_frame)? } catch { std.DivByZero {} => bi_zero() }
+                    c.sub(bi_one())
+                }
+                .Ceil => {
+                    let n = bi_u64(nanos).mul(bi_u64(numerator))
+                    try { bi_ceil_div(n, per_frame)? } catch { std.DivByZero {} => bi_zero() }
+                }
+            }
+            big_to_i64_sat(q)
+        }
+    }
+}
+
+priv fn drop_frame_parameters(rate: freemix.types.FrameRate) -> Option<(u64, u64)> {
+    if rate.num == 30_000 && rate.den == 1_001 {
+        Option.Some((30u64, 2u64))
+    } else if rate.num == 60_000 && rate.den == 1_001 {
+        Option.Some((60u64, 4u64))
+    } else {
+        Option.None
+    }
+}
+
+priv fn drop_frame_parts(frame: u64, nominal: u64, drop: u64) -> (u64, u64, u64, u64) {
+    let frames_per_10_minutes = nominal * 600 - drop * 9
+    let frames_per_minute = nominal * 60 - drop
+    let ten_minutes = frame / frames_per_10_minutes
+    let remainder = frame % frames_per_10_minutes
+    let extra_minutes = if remainder > drop { (remainder - drop) / frames_per_minute } else { 0 }
+    let count = frame + drop * 9 * ten_minutes + drop * extra_minutes
+    let frames = count % nominal
+    let seconds = (count / nominal) % 60
+    let minutes = (count / (nominal * 60)) % 60
+    let hours = count / (nominal * 3_600)
+    (hours, minutes, seconds, frames)
+}
+
+pub fn pad2(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn pad3(n: u64) -> str {
+    if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" }
+}
+
+pub fn pad4(n: u64) -> str {
+    if n < 10 { "000$n" } else if n < 100 { "00$n" } else if n < 1_000 { "0$n" } else { "$n" }
+}
+
+/// Formats a signed clock value with a preset, rounding to the preset's smallest unit.
+pub fn format_duration(value: ClockValue, format: DurationFormat, rounding: Rounding) -> str {
+    let grid = duration_grid(format)
+    let magnitude_nanos = std.i64.unsigned_abs(value.as_nanos())
+    let units: i64 = if value.is_negative() {
+        let opposite = match rounding {
+            .Floor => Rounding.Ceil
+            .Ceil => Rounding.Floor
+        }
+        -grid_units(grid, magnitude_nanos, opposite)
+    } else {
+        grid_units(grid, magnitude_nanos, rounding)
+    }
+    let magnitude = std.i64.unsigned_abs(units)
+    if format is .HoursMinutesSecondsDropFrame(rate) {
+        if drop_frame_parameters(rate) is .Some(params) {
+            let (nominal, drop) = params
+            let (hours, minutes, secs, frames) = drop_frame_parts(magnitude, nominal, drop)
+            let sign = if units < 0 { "-" } else { "" }
+            return "${sign}${pad2(hours)}:${pad2(minutes)}:${pad2(secs)}:${pad2(frames)}"
+        }
+    }
+    let seconds: u64 = 0
+    let sub: u64 = 0
+    match grid {
+        .Decimal(per_second) => {
+            seconds = magnitude / per_second
+            sub = magnitude % per_second
+        }
+        .Frames { numerator, denominator } => {
+            seconds = magnitude * denominator / numerator
+            let first_frame_of_second = bi_div_or_zero(
+                bi_u64(seconds).mul(bi_u64(numerator)).add(bi_u64(denominator).sub(bi_one())),
+                bi_u64(denominator),
+            ).to_u64_wrapping()
+            sub = magnitude - first_frame_of_second
+        }
+    }
+    let hours = seconds / 3_600
+    let minutes = seconds / 60 % 60
+    let secs = seconds % 60
+    let total_minutes = seconds / 60
+    let sign = if units < 0 { "-" } else { "" }
+    let hours_u = hours
+    let minutes_u = minutes
+    let secs_u = secs
+    match format {
+        .HoursMinutesSeconds => "${sign}${pad2(hours_u)}:${pad2(minutes_u)}:${pad2(secs_u)}"
+        .MinutesSeconds => "${sign}${pad2(total_minutes)}:${pad2(secs_u)}"
+        .Seconds => "${sign}${seconds}"
+        .HoursMinutesSecondsTenths => "${sign}${pad2(hours_u)}:${pad2(minutes_u)}:${pad2(secs_u)}.${sub}"
+        .MinutesSecondsTenths => "${sign}${pad2(total_minutes)}:${pad2(secs_u)}.${sub}"
+        .HoursMinutesSecondsMillis => "${sign}${pad2(hours_u)}:${pad2(minutes_u)}:${pad2(secs_u)}.${pad3(sub)}"
+        .HoursMinutesSecondsFrames(_) | .HoursMinutesSecondsDropFrame(_) => {
+            "${sign}${pad2(hours_u)}:${pad2(minutes_u)}:${pad2(secs_u)}:${pad2(sub)}"
+        }
+        .Compact => {
+            if hours_u > 0 {
+                "${sign}${hours_u}:${pad2(minutes_u)}:${pad2(secs_u)}"
+            } else {
+                "${sign}${total_minutes}:${pad2(secs_u)}"
+            }
+        }
+    }
+}
+
+/// Formats a local date-time. Sub-second parts are truncated.
+pub fn format_time_of_day(local: LocalDateTime, format: TimeOfDayFormat) -> str {
+    let year = local.year.to_u64()
+    let month = local.month.to_u64()
+    let day = local.day.to_u64()
+    let hour = local.hour.to_u64()
+    let minute = local.minute.to_u64()
+    let second = local.second.to_u64()
+    let twelve = match hour % 12 {
+        0 => 12u64
+        other => other
+    }
+    let meridiem = if hour < 12 { "AM" } else { "PM" }
+    match format {
+        .Hours24 => "${pad2(hour)}:${pad2(minute)}:${pad2(second)}"
+        .Hours24Minutes => "${pad2(hour)}:${pad2(minute)}"
+        .Hours12 => "${twelve}:${pad2(minute)}:${pad2(second)} ${meridiem}"
+        .Hours12Minutes => "${twelve}:${pad2(minute)} ${meridiem}"
+        .Date => "${pad4(year)}-${pad2(month)}-${pad2(day)}"
+        .Rfc3339 => {
+            let offset = local.utc_offset_seconds
+            let sign = if offset < 0 { "-" } else { "+" }
+            let magnitude: i64 = if offset < 0 { -offset.to_i64() } else { offset.to_i64() }
+            let off_h = (magnitude / 3_600).to_u64()
+            let off_m = (magnitude / 60 % 60).to_u64()
+            "${pad4(year)}-${pad2(month)}-${pad2(day)}T${pad2(hour)}:${pad2(minute)}:${pad2(second)}${sign}${pad2(off_h)}:${pad2(off_m)}"
+        }
+    }
+}

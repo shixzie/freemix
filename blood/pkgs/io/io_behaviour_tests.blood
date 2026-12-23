@@ -1,0 +1,873 @@
+namespace freemix.io
+
+// ---------------------------------------------------------------------------
+// Screen capture model tests
+// ---------------------------------------------------------------------------
+
+priv fn bt_fixed_format(w: u64, h: u64) -> CaptureFormat {
+    CaptureFormat {
+        width: w,
+        height: h,
+        rate: freemix.types.FPS_30,
+        pixel_format: .Yuyv,
+        scan: .Progressive,
+    }
+}
+
+test "screen capture config validates bounds" {
+    let base = screen_capture_config_default()
+    base.validate()?
+    ScreenCaptureConfig.new(.Screen { index: 63 }).validate()?
+    let bad_screen = try {
+        ScreenCaptureConfig.new(.Screen { index: 64 }).validate()?
+        false
+    } catch { ScreenCaptureError.InvalidScreen => true, _ => false }
+    assert bad_screen
+    ScreenCaptureConfig.new(.Window { rule: WindowRule.exact("XTerm", "build", .None) }).validate()?
+    ScreenCaptureConfig.new(.Window { rule: WindowRule.picked() }).validate()?
+    let bad_rule = try {
+        ScreenCaptureConfig.new(.Window { rule: WindowRule.exact("XTerm", " lead", .None) }).validate()?
+        false
+    } catch { ScreenCaptureError.InvalidWindowRule => true, _ => false }
+    assert bad_rule
+    let bad_id = try {
+        ScreenCaptureConfig.new(.Window { rule: WindowRule.exact("XTerm", "build", .Some(0)) }).validate()?
+        false
+    } catch { ScreenCaptureError.InvalidWindowRule => true, _ => false }
+    assert bad_id
+    let bad_crop = ScreenCaptureConfig { crop: ScreenCaptureCrop { left: 16_385, top: 0, right: 0, bottom: 0 }, ..base.clone() }
+    let crop_err = try { bad_crop.validate()?; false } catch { ScreenCaptureError.InvalidCrop => true, _ => false }
+    assert crop_err
+    let bad_fps = ScreenCaptureConfig { fps: 61, ..base.clone() }
+    let fps_err = try { bad_fps.validate()?; false } catch { ScreenCaptureError.InvalidFps => true, _ => false }
+    assert fps_err
+    let bad_audio = ScreenCaptureConfig { audio: .Application, ..base.clone() }
+    let audio_err = try { bad_audio.validate()?; false } catch { ScreenCaptureError.InvalidAudio => true, _ => false }
+    assert audio_err
+    let ok_audio = ScreenCaptureConfig {
+        target: .Window { rule: WindowRule.exact("XTerm", "build", .None) },
+        audio: .Application,
+        ..base
+    }
+    ok_audio.validate()?
+    assert is_screen_capture_restore_token("abc_123-XYZ")
+    assert !is_screen_capture_restore_token("has space")
+    assert !is_screen_capture_restore_token("")
+}
+
+test "screen crop regions keep even sides and refuse degenerate crops" {
+    let crop = ScreenCaptureCrop { left: 10, top: 20, right: 0, bottom: 1 }
+    if crop.area(1280, 720) is .Some(area) {
+        assert area.x == 10 && area.y == 20
+        assert area.width == 1270 && area.height == 698
+    } else { assert false }
+    if screen_capture_crop_none().area(641, 401) is .Some(area) {
+        assert area.width == 640 && area.height == 400
+    } else { assert false }
+    assert ScreenCaptureCrop { left: 10, top: 0, right: 0, bottom: 0 }.area(5, 5) is .None
+    assert ScreenCaptureCrop { left: 0, top: 5, right: 0, bottom: 0 }.area(10, 4) is .None
+    assert screen_capture_crop_none().area(1, 1) is .None
+}
+
+test "screen inventory parses tab records and bounds fields" {
+    let listing = "S\t0\t1\t0\t0\t1512\t982\tDisplay 1\nW\t77\t501\t10\t40\t800\t600\tKeynote\tDeck\nEND\n"
+    let inv = ScreenCaptureInventory.from_records(listing, "screencapturekit")
+    assert inv.supported && inv.backend == "screencapturekit"
+    assert inv.screens.len() == 1
+    assert inv.screens[0].index == 0 && inv.screens[0].primary && inv.screens[0].name == "Display 1"
+    assert inv.windows.len() == 1
+    assert inv.windows[0].id == 77 && inv.windows[0].app == "Keynote"
+    assert inv.windows[0].title == "Deck" || inv.windows[0].title == "Keynote Deck"
+    let win_line = "W\t77\t0\t10\t40\t800\t600\tKeynote\tDeck\tTwo\n"
+    let inv2 = ScreenCaptureInventory.from_records(win_line, "x11")
+    assert inv2.windows.len() == 1
+    assert inv2.windows[0].title == "Deck Two"
+    assert inv2.windows[0].pid is .None
+    let bad_line = "S\tx\t1\t0\t0\t10\t10\tBad\n"
+    assert ScreenCaptureInventory.from_records(bad_line, "x11").screens.len() == 0
+    // Windows path names strip leading backslashes and dots.
+    let windows_name = "S\t0\t0\t0\t0\t800\t600\t\\\\.\\DISPLAY1\n"
+    let inv3 = ScreenCaptureInventory.from_records(windows_name, "gdigrab")
+    assert inv3.screens[0].name == "DISPLAY1"
+    // Dedup by id/index and bounding.
+    let duplicates = ScreenCaptureInventory {
+        supported: true,
+        backend: "x11",
+        screens: [
+            ScreenInfo { index: 1, name: "B", x: 0, y: 0, width: 800, height: 600, primary: false },
+            ScreenInfo { index: 0, name: "A", x: 0, y: 0, width: 800, height: 600, primary: true },
+            ScreenInfo { index: 0, name: "A2", x: 0, y: 0, width: 800, height: 600, primary: true },
+        ],
+        windows: [
+            WindowInfo { id: 5, app: "One", title: "First", pid: .None, x: 0, y: 0, width: 640, height: 480 },
+            WindowInfo { id: 5, app: "One", title: "Second", pid: .None, x: 0, y: 0, width: 640, height: 480 },
+            WindowInfo { id: 0, app: "Bad", title: "Zero", pid: .None, x: 0, y: 0, width: 640, height: 480 },
+        ],
+        error: .Some("  note\nline "),
+    }.fitted()
+    assert duplicates.screens.len() == 2
+    assert duplicates.screens[0].index == 0 && duplicates.screens[0].name == "A"
+    assert duplicates.windows.len() == 1 && duplicates.windows[0].title == "First"
+    assert duplicates.error == .Some("note line")
+    let unsupported = screen_capture_inventory_unsupported("no desktop")
+    assert !unsupported.supported && unsupported.error == .Some("no desktop")
+    assert ScreenCaptureInventory { supported: true, backend: "portal", screens: [], windows: [], error: .None }.picks_on_desktop()
+}
+
+test "screen window rules match exactly contains or any with id hints" {
+    let exact = WindowRule.exact("XTerm", "build", .Some(42))
+    assert exact.matches("xterm", "build")
+    assert !exact.matches("XTerm", "build log")
+    let contains = WindowRule { title_match: .Contains, ..exact.clone() }
+    assert contains.matches("XTerm", "The BUILD log")
+    let any = WindowRule { title: "", title_match: .Any, window_id: .None, app: "Firefox" }
+    assert any.matches("firefox", "anything")
+    assert !any.matches("Chrome", "anything")
+    let picked = WindowRule.picked()
+    assert picked.is_picked()
+    assert picked.matches("anything", "anything")
+    let windows: Vec<WindowInfo> = [
+        WindowInfo { id: 7, app: "XTerm", title: "first", pid: .None, x: 0, y: 0, width: 100, height: 100 },
+        WindowInfo { id: 9, app: "XTerm", title: "second", pid: .None, x: 0, y: 0, width: 100, height: 100 },
+    ]
+    assert screen_resolve_window(windows.clone(), WindowRule.exact("XTerm", "other", .Some(9))) == .Some(1)
+    assert screen_resolve_window(windows.clone(), WindowRule.exact("XTerm", "renamed", .Some(7))) == .Some(0)
+    assert screen_resolve_window(windows.clone(), WindowRule.exact("XTerm", "second", .None)) == .Some(1)
+    assert screen_resolve_window(windows, WindowRule.picked()) is .None
+    let info = windows_info_for_rule()
+    assert info.title == "" && info.title_match == .Any && info.window_id == .Some(3)
+}
+
+priv fn windows_info_for_rule() -> WindowRule {
+    WindowInfo { id: 3, app: "App", title: "", pid: .None, x: 0, y: 0, width: 10, height: 10 }.rule()
+}
+
+priv fn bt_screen_listing() -> DesktopListing {
+    DesktopListing {
+        inventory: ScreenCaptureInventory {
+            supported: true,
+            backend: "x11",
+            screens: [
+                ScreenInfo { index: 0, name: "DP-1", x: 0, y: 0, width: 1920, height: 1080, primary: true },
+                ScreenInfo { index: 1, name: "HDMI-1", x: 1920, y: 0, width: 1280, height: 720, primary: false },
+            ],
+            windows: [
+                WindowInfo { id: 0x40_0007, app: "XTerm", title: "build", pid: .Some(42), x: 100, y: 50, width: 641, height: 401 },
+                WindowInfo { id: 0x40_0009, app: "XTerm", title: "edge", pid: .None, x: -100, y: 900, width: 400, height: 400 },
+            ],
+            error: .None,
+        },
+        desktop: .Some((3200, 1080)),
+    }
+}
+
+test "screen targets resolve to cropped desktop regions" {
+    let config = ScreenCaptureConfig {
+        target: .Screen { index: 1 },
+        crop: ScreenCaptureCrop { left: 10, top: 20, right: 0, bottom: 1 },
+        ..screen_capture_config_default()
+    }
+    let result = screen_resolve(bt_screen_listing(), config)
+    match result {
+        .Found { area } => {
+            assert area.window_id is .None && area.screen == .Some(1)
+            assert area.origin_x == 1920 && area.origin_y == 0
+            assert area.target_width == 1280 && area.target_height == 720
+            assert area.x == 10 && area.y == 20 && area.width == 1270 && area.height == 698
+        }
+        _ => assert false,
+    }
+    let missing_config = ScreenCaptureConfig { target: .Screen { index: 4 }, ..screen_capture_config_default() }
+    assert screen_resolve(bt_screen_listing(), missing_config) is .Gone { .. }
+    let wayland_listing = bt_screen_listing()
+    wayland_listing.inventory.screens = []
+    wayland_listing.inventory.error = .Some(XWAYLAND_NOTE)
+    let missing_wayland = ScreenCaptureConfig { target: .Screen { index: 4 }, ..screen_capture_config_default() }
+    match screen_resolve(wayland_listing, missing_wayland) {
+        .Unsupported { reason } => assert reason == XWAYLAND_NOTE,
+        _ => assert false,
+    }
+    let unsupported = DesktopListing {
+        inventory: screen_capture_inventory_unsupported(NO_PIPEWIRE),
+        desktop: .None,
+    }
+    match screen_resolve(unsupported, ScreenCaptureConfig.new(.Window { rule: WindowRule.exact("XTerm", "build", .None) })) {
+        .Unsupported { reason } => assert reason == NO_PIPEWIRE,
+        _ => assert false,
+    }
+}
+
+test "screen windows resolve by rule and clip to the desktop" {
+    let config = ScreenCaptureConfig.new(.Window { rule: WindowRule.exact("XTerm", "build", .None) })
+    match screen_resolve(bt_screen_listing(), config) {
+        .Found { area } => {
+            assert area.window_id == .Some(0x40_0007) && area.screen is .None
+            assert area.origin_x == 100 && area.origin_y == 50
+            assert area.target_width == 641 && area.target_height == 401
+            assert area.x == 0 && area.y == 0 && area.width == 640 && area.height == 400
+        }
+        _ => assert false,
+    }
+    let edge = ScreenCaptureConfig.new(.Window { rule: WindowRule.exact("XTerm", "edge", .None) })
+    match screen_resolve(bt_screen_listing(), edge) {
+        .Found { area } => {
+            assert area.window_id == .Some(0x40_0009)
+            assert area.origin_x == -100 && area.origin_y == 900
+            assert area.x == 100 && area.y == 0 && area.width == 300 && area.height == 180
+        }
+        _ => assert false,
+    }
+    let gone = ScreenCaptureConfig.new(.Window { rule: WindowRule.exact("XTerm", "gone", .None) })
+    match screen_resolve(bt_screen_listing(), gone) {
+        .Gone { reason } => assert reason == "no XTerm window titled \"gone\" is open",
+        _ => assert false,
+    }
+    let any = ScreenCaptureConfig.new(.Window {
+        rule: WindowRule { title_match: .Any, ..WindowRule.exact("Firefox", "", .None) },
+    })
+    match screen_resolve(bt_screen_listing(), any) {
+        .Gone { reason } => assert reason == "no Firefox window is open",
+        _ => assert false,
+    }
+    let unclipped = bt_screen_listing()
+    unclipped.desktop = .None
+    let edge_unclipped = ScreenCaptureConfig.new(.Window { rule: WindowRule.exact("XTerm", "edge", .None) })
+    match screen_resolve(unclipped, edge_unclipped) {
+        .Found { area } => assert area.x == 0 && area.y == 0 && area.width == 400 && area.height == 400,
+        _ => assert false,
+    }
+}
+
+test "screen sessions cursor modes and capture rate follow the environment" {
+    assert screen_session_from(.Some(":0"), .None, .Some("x11"), false) == .X11 { display: ":0", wayland: false }
+    assert screen_session_from(.Some(":1"), .Some("wayland-0"), .None, false) == .X11 { display: ":1", wayland: true }
+    match screen_session_from(.None, .None, .Some("wayland"), false) {
+        .Unsupported { reason } => assert reason == NO_PIPEWIRE,
+        _ => assert false,
+    }
+    match screen_session_from(.Some(" "), .None, .None, true) {
+        .Unsupported { reason } => assert reason == NO_DISPLAY,
+        _ => assert false,
+    }
+    assert screen_session_from(.Some(":1"), .Some("wayland-0"), .None, true) == .Portal
+    assert screen_session_from(.None, .None, .Some("wayland"), true) == .Portal
+    let c1 = screen_cursor_mode(.Some(7), true)
+    assert c1.mode == .Some(2) && c1.honoured
+    let c2 = screen_cursor_mode(.Some(7), false)
+    assert c2.mode == .Some(1) && c2.honoured
+    let c3 = screen_cursor_mode(.Some(5), true)
+    assert c3.mode == .Some(1) && !c3.honoured
+    let c4 = screen_cursor_mode(.Some(2), false)
+    assert c4.mode is .None && !c4.honoured
+    let c5 = screen_cursor_mode(.None, true)
+    assert c5.mode is .None && c5.honoured
+    let config = ScreenCaptureConfig { fps: 60, ..screen_capture_config_default() }
+    assert screen_capture_rate(config.clone(), freemix.types.FPS_2997) == 30
+    let slow = ScreenCaptureConfig { fps: 5, ..screen_capture_config_default() }
+    assert screen_capture_rate(slow, freemix.types.FPS_50) == 5
+    assert screen_backoff_delay_ms(1, true, 0) == 30_000
+    assert screen_backoff_delay_ms(2, true, 0) == 60_000
+    assert screen_backoff_delay_ms(10, true, 0) == 300_000
+    assert screen_backoff_delay_ms(1, false, 0) == 500
+    let jittered = screen_backoff_delay_ms(3, false, 999_999)
+    assert jittered >= 1_500 && jittered <= 2_000
+    let portal = PortalCapabilities { version: 4, source_types: 3, cursor_modes: .Some(7) }
+    assert portal.supports_monitor() && portal.supports_window()
+    assert SourceKind.of_target(.Screen { index: 0 }) == .Monitor
+    assert SourceKind.Window.portal_bit() == 2
+}
+
+test "fractional scaling maps logical and physical rectangles" {
+    let monitor = ScreenOutputInfo {
+        id: "DP-1",
+        name: "Display 1",
+        logical: ScreenRect { x: 0, y: 0, width: 1920, height: 1080 },
+        scale_milli: 1_250,
+        primary: true,
+    }
+    assert monitor.physical_rect() == ScreenRect { x: 0, y: 0, width: 2400, height: 1350 }
+    let logical_back = screen_rect_to_logical(monitor.physical_rect(), 1_250)
+    assert logical_back.width == 1920 && logical_back.height == 1080
+    let hidpi = ScreenRect { x: 0, y: 0, width: 1512, height: 982 }
+    assert screen_rect_to_physical(hidpi, 1_500) == ScreenRect { x: 0, y: 0, width: 2268, height: 1473 }
+    let odd = ScreenRect { x: -10, y: 20, width: 1366, height: 100 }
+    let scaled = screen_rect_to_physical(odd, 1_250)
+    assert scaled.width == 1708 && scaled.height == 125
+    assert scaled.x == -13 && scaled.y == 25
+    assert screen_scale_milli_valid(1_000) && screen_scale_milli_valid(1_250)
+    assert !screen_scale_milli_valid(0) && !screen_scale_milli_valid(99)
+    assert monitor.wayland_fractional()
+    let integer_scale = ScreenOutputInfo { scale_milli: 2_000, ..monitor.clone() }
+    assert !integer_scale.wayland_fractional()
+    assert monitor.contains_logical_point(100, 100)
+    assert !monitor.contains_logical_point(1920, 100)
+    let out2 = ScreenOutputInfo {
+        id: "HDMI-1",
+        name: "Display 2",
+        logical: ScreenRect { x: 0, y: 0, width: 1280, height: 720 },
+        scale_milli: 2_000,
+        primary: false,
+    }
+    let window_phys = ScreenRect { x: 200, y: 100, width: 1000, height: 400 }
+    match screen_window_in_output(out2.clone(), window_phys) {
+        .Some(area) => {
+            assert area.x == 100 && area.y == 50 && area.width == 500 && area.height == 200
+        }
+        .None => assert false,
+    }
+    assert screen_window_in_output(out2.clone(), ScreenRect { x: 5000, y: 0, width: 10, height: 10 }) is .None
+    let clipped = screen_rect_intersection(
+        ScreenRect { x: 0, y: 0, width: 100, height: 100 },
+        ScreenRect { x: 50, y: 60, width: 100, height: 100 },
+    )
+    assert clipped is .Some(ScreenRect { x: 50, y: 60, width: 50, height: 40 })
+    let fit = screen_letterbox_fit(640, 360, 640, 360)
+    assert fit == .Some(ScreenLetterbox { left: 0, top: 0, width: 640, height: 360 })
+    if screen_letterbox_fit(640, 480, 1920, 1080) is .Some(box) {
+        assert box.width == 1440 && box.height == 1080 && box.left == 240 && box.top == 0
+    } else { assert false }
+    assert screen_letterbox_fit(0, 10, 10, 10) is .None
+}
+
+test "screen crop and scaling properties" (seed: u64, mut t: std.Tape) {
+    for _ in 0..32 {
+        let w = 2 + t.uint_span(0, 10_000)
+        let h = 2 + t.uint_span(0, 10_000)
+        let left = t.uint_span(0, w)
+        let top = t.uint_span(0, h)
+        let right = t.uint_span(0, w - left)
+        let bottom = t.uint_span(0, h - top)
+        let crop = ScreenCaptureCrop { left, top, right, bottom }
+        match crop.area(w, h) {
+            .Some(area) => {
+                assert area.width % 2 == 0 && area.height % 2 == 0
+                assert area.x + area.width <= w && area.y + area.height <= h
+            }
+            .None => assert w - left - right < 2 || h - top - bottom < 2,
+        }
+        let scale = 1_000 + t.uint_span(0, 2_000)
+        let rect = ScreenRect {
+            x: t.int_span(-1000, 1000),
+            y: t.int_span(-1000, 1000),
+            width: 1 + t.uint_span(0, 4000),
+            height: 1 + t.uint_span(0, 4000),
+        }
+        let back = screen_rect_to_logical(screen_rect_to_physical(rect, scale), scale)
+        assert std.i64.unsigned_abs(back.x - rect.x) <= 2
+        assert std.i64.unsigned_abs(back.y - rect.y) <= 2
+        let dw: i64 = back.width.to_i64() - rect.width.to_i64()
+        assert std.i64.unsigned_abs(dw) <= 2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capture supervisor tests
+// ---------------------------------------------------------------------------
+
+priv fn bt_probe_device(
+    path: str,
+    bus: str,
+    card: str,
+    formats: Vec<CaptureFormat>,
+    no_signal: bool,
+) -> V4l2ProbedDevice {
+    V4l2ProbedDevice {
+        info: CaptureDevice {
+            stable_key: "v4l2:${bus}#${card}",
+            name: card.clone(),
+            path: path.clone(),
+            driver: "uvcvideo",
+            bus: bus.clone(),
+            audio: .Some("hw:CARD=Cam,DEV=0"),
+            formats: formats.clone(),
+        },
+        no_signal,
+    }
+}
+
+priv fn bt_cam_devices() -> Vec<V4l2ProbedDevice> {
+    [bt_probe_device(
+        "/dev/video0",
+        "usb-1",
+        "Cam",
+        [bt_fixed_format(1920, 1080)],
+        false,
+    )]
+}
+
+priv fn bt_test_supervisor(settings: CaptureSettings, backoff: BackoffPolicy) -> CaptureSupervisor {
+    CaptureSupervisor.new(
+        "v4l2:usb-1#Cam",
+        settings,
+        capture_target(1920, 1080, freemix.types.FPS_30),
+        supervisor_timing_default(),
+        backoff,
+    )
+}
+
+test "supervisor phase machine opens streams stalls and recovers" {
+    let settings = CaptureSettings { format: .None, audio: .Paired, loss: .Black }
+    let sup = bt_test_supervisor(settings, backoff_policy_default())
+    assert sup.phase() == .Spawn
+    let devices = bt_cam_devices()
+    let step = sup.update(devices.clone(), .Idle, 1_000)
+    if step.request is .Some(request) {
+        assert request.device.path == "/dev/video0"
+        assert request.audio == .Some("hw:CARD=Cam,DEV=0")
+        assert request.width == 1920 && request.height == 1080
+        assert request.format.width == 1920
+        assert request.sample_rate == 48_000
+    } else { assert false }
+    assert step.phase == .Opening
+    assert step.status.device == .Some("/dev/video0")
+    assert step.status.state == .Starting
+    let run = sup.update(devices.clone(), .Running { audio_active: true, health: .Live, last_error: .None }, 1_100)
+    assert run.request is .None
+    assert run.status.audio
+    let pull = sup.pull(1_200, .Some([1u8, 2, 3, 4]), .None)
+    assert pull.picture == .New { picture: [1u8, 2, 3, 4] }
+    assert sup.status().state == .Live
+    assert sup.phase() == .Streaming
+    assert sup.status().frames == 1
+    // Stall past stall_after_ms: signal lost, slate shown once, then keep.
+    let stalled = sup.update(devices.clone(), .Running { audio_active: true, health: .Live, last_error: .None }, 2_300)
+    assert stalled.status.state == .SignalLost
+    assert stalled.status.reason == .Some(.Stalled)
+    let slate = sup.pull(2_300, .None, .None)
+    assert slate.picture == .Black && slate.audio is .None
+    let keep = sup.pull(2_400, .None, .None)
+    assert keep.picture == .Keep
+    // Recovery on the first new picture.
+    let recovered = sup.pull(2_500, .Some([9u8]), .None)
+    assert recovered.picture == .New { picture: [9u8] }
+    assert sup.status().state == .Live
+    assert sup.status().recoveries == 1
+    assert sup.status().losses == 1
+    assert sup.status().last_error is .None
+}
+
+test "supervisor unplug reopens and renumbers nodes" {
+    let settings = CaptureSettings { format: .None, audio: .None, loss: .Hold }
+    let sup = bt_test_supervisor(settings, backoff_policy_default())
+    let devices = bt_cam_devices()
+    let first = sup.update(devices.clone(), .Idle, 100)
+    assert first.request is .Some(_)
+    sup.update(devices.clone(), .Running { audio_active: false, health: .Live, last_error: .None }, 110)
+    sup.pull(120, .Some([1u8]), .None)
+    assert sup.phase() == .Streaming
+    let gone: Vec<V4l2ProbedDevice> = []
+    let unplugged = sup.update(gone, .Idle, 200)
+    assert unplugged.request is .None
+    assert unplugged.phase is .Restarting { .. }
+    assert unplugged.status.state == .SignalLost
+    assert unplugged.status.reason == .Some(.Unplugged)
+    assert unplugged.status.device is .None
+    // Device returns on another node path: request opens the new path.
+    let moved: Vec<V4l2ProbedDevice> = [bt_probe_device("/dev/video4", "usb-1", "Cam", [bt_fixed_format(1920, 1080)], false)]
+    let back = sup.update(moved.clone(), .Idle, 300)
+    if back.request is .Some(request) {
+        assert request.device.path == "/dev/video4"
+    } else { assert false }
+    assert back.phase == .Opening
+    // No signal is reported and held lost until source returns.
+    let no_sig: Vec<V4l2ProbedDevice> = [bt_probe_device("/dev/video4", "usb-1", "Cam", [bt_fixed_format(1920, 1080)], true)]
+    let lost = sup.update(no_sig, .Running { audio_active: false, health: .Live, last_error: .None }, 400)
+    assert lost.status.reason == .Some(.NoSignal)
+    let picture = sup.pull(410, .Some([7u8]), .None)
+    assert picture.picture == .New { picture: [7u8] } && picture.audio is .None
+    assert sup.status().state == .SignalLost
+    let returned = sup.update(moved, .Running { audio_active: false, health: .Live, last_error: .None }, 420)
+    assert returned.status.reason == .Some(.Stalled)
+    assert sup.pull(430, .Some([8u8]), .None).picture == .New { picture: [8u8] }
+    assert sup.status().state == .Live
+}
+
+test "supervisor failure budget enters backoff then stops without infinite retry" {
+    let policy = BackoffPolicy { base_ms: 500, max_ms: 5_000, max_consecutive_failures: 3, jitter: false }
+    let settings = CaptureSettings { format: .None, audio: .None, loss: .Hold }
+    let sup = bt_test_supervisor(settings, policy)
+    let devices = bt_cam_devices()
+    let first = sup.update(devices.clone(), .Idle, 1_000)
+    assert first.phase == .Opening
+    let failed = sup.update(devices.clone(), .OpenFailed { detail: "busy" }, 1_000)
+    assert failed.phase == .Backoff { attempt: 1, until_ms: 2_000 }
+    assert failed.status.state == .SignalLost && failed.status.reason == .Some(.Error)
+    assert failed.status.last_error == .Some("busy")
+    // Still backing off: no request.
+    let waiting = sup.update(devices.clone(), .Idle, 1_500)
+    assert waiting.request is .None && waiting.phase == .Backoff { attempt: 1, until_ms: 2_000 }
+    // Backoff expired: request emitted.
+    let retry1 = sup.update(devices.clone(), .Idle, 2_000)
+    assert retry1.request is .Some(_) && retry1.phase == .Opening
+    let failed2 = sup.update(devices.clone(), .OpenFailed { detail: "still busy" }, 2_000)
+    assert failed2.phase == .Backoff { attempt: 2, until_ms: 3_000 }
+    let retry2 = sup.update(devices.clone(), .Idle, 3_000)
+    assert retry2.request is .Some(_)
+    let failed3 = sup.update(devices.clone(), .OpenFailed { detail: "gone" }, 3_000)
+    assert failed3.phase == .Stopped && failed3.status.state == .Failed
+    let after = sup.update(devices, .Idle, 5_000)
+    assert after.request is .None && after.phase == .Stopped
+    // Backoff sequence is deterministic and capped.
+    let p = backoff_policy_default()
+    assert p.delay_ms(0, 0) == 0
+    assert p.delay_ms(1, 0) == 500
+    assert p.delay_ms(2, 0) == 1_000
+    assert p.delay_ms(3, 0) == 2_000
+    assert p.delay_ms(4, 0) == 4_000
+    assert p.delay_ms(5, 0) == 5_000
+    assert p.delay_ms(9, 0) == 5_000
+    let jittered = BackoffPolicy { base_ms: 500, max_ms: 5_000, max_consecutive_failures: 3, jitter: true }
+    assert jittered.delay_ms(1, 0) == 500
+    assert jittered.delay_ms(1, 125) == 375
+    assert jittered.delay_ms(2, 0) == 1_000
+    assert jittered.delay_ms(2, 250) == 750
+}
+
+test "supervisor permission refusal is typed and never retries" {
+    let settings = CaptureSettings { format: .None, audio: .None, loss: .Hold }
+    let sup = bt_test_supervisor(settings, backoff_policy_default())
+    sup.refuse_permission("screen recording permission missing")
+    assert sup.report_permission_refusal()
+    match sup.phase() {
+        .Refused { reason } => assert reason == "screen recording permission missing",
+        _ => assert false,
+    }
+    assert sup.status().state == .Failed
+    assert sup.status().last_error == .Some("screen recording permission missing")
+    let step = sup.update(bt_cam_devices(), .Idle, 1_000)
+    assert step.request is .None && step.phase is .Refused { .. }
+    let pull = sup.pull(1_100, .Some([1u8]), .None)
+    assert pull.picture == .Keep && pull.audio is .None
+}
+
+test "supervisor renegotiates when offered formats change and starts grace applies" {
+    let settings = CaptureSettings { format: .None, audio: .None, loss: .Hold }
+    let sup = bt_test_supervisor(settings, backoff_policy_default())
+    let devices = bt_cam_devices()
+    let first = sup.update(devices, .Idle, 1_000)
+    if first.request is .Some(request) { assert request.format.width == 1920 } else { assert false }
+    sup.update(bt_cam_devices(), .Running { audio_active: false, health: .Live, last_error: .None }, 1_100)
+    // No picture within start grace (6 s): signal stalled.
+    let stalled = sup.update(bt_cam_devices(), .Running { audio_active: false, health: .Live, last_error: .None }, 7_100)
+    assert stalled.status.state == .SignalLost
+    assert stalled.status.reason == .Some(.Stalled)
+    // Device now offers only 1280x720: renegotiation reopens at the new format.
+    let smaller: Vec<V4l2ProbedDevice> = [bt_probe_device("/dev/video0", "usb-1", "Cam", [bt_fixed_format(1280, 720)], false)]
+    let renegotiated = sup.update(smaller, .Idle, 7_200)
+    assert renegotiated.status.renegotiations == 1
+    if renegotiated.request is .Some(request) {
+        assert request.format.width == 1280 && request.format.height == 720
+    } else { assert false }
+    // Closing stops everything.
+    sup.set_closed(true)
+    assert sup.phase() == .Stopped
+    assert sup.status().state == .Idle
+    let closed_step = sup.update(bt_cam_devices(), .Idle, 9_000)
+    assert closed_step.request is .None
+    let closed_pull = sup.pull(9_000, .Some([1u8]), .None)
+    assert closed_pull.picture == .Keep && closed_pull.audio is .None
+    sup.set_closed(false)
+    assert sup.phase() == .Spawn
+}
+
+test "supervisor settings change reopens only for format or audio" {
+    let settings = CaptureSettings { format: .None, audio: .None, loss: .Hold }
+    let sup = bt_test_supervisor(settings.clone(), backoff_policy_default())
+    let devices = bt_cam_devices()
+    sup.update(devices.clone(), .Idle, 100)
+    sup.update(devices.clone(), .Running { audio_active: false, health: .Live, last_error: .None }, 110)
+    sup.pull(120, .Some([1u8]), .None)
+    sup.set_settings(CaptureSettings { loss: .Black, ..settings.clone() })
+    assert sup.phase() == .Streaming
+    sup.set_settings(CaptureSettings { audio: CaptureAudio.Paired, ..settings.clone() })
+    assert sup.phase() == .Spawn
+    sup.set_settings(CaptureSettings { format: .Some(bt_fixed_format(1280, 720)), loss: .Black, audio: .Paired })
+    assert sup.phase() == .Spawn
+}
+
+// ---------------------------------------------------------------------------
+// Service layer tests
+// ---------------------------------------------------------------------------
+
+test "capture service handles lifecycle generations faults and permissions" {
+    provide { IoRig } {
+        let source_id: u64 = 1
+        IoCapture.register_source(fake_source_descriptor(source_id, "Cam"))
+        let snapshot = IoCapture.discover()?
+        assert snapshot.generation == 1 && snapshot.sources.len() == 1
+        let options = fake_open_options(.Hold)
+        let stale_generation = try {
+            let _ = IoCapture.open_source(source_id, 0, options.clone())?
+            false
+        } catch { IoError.StaleGeneration { expected: 1, actual: 0 } => true, _ => false }
+        assert stale_generation
+        let unknown = try {
+            let _ = IoCapture.open_source(99, snapshot.generation, options.clone())?
+            false
+        } catch { IoError.UnknownEndpoint { id: 99 } => true, _ => false }
+        assert unknown
+        let handle = IoCapture.open_source(source_id, snapshot.generation, options.clone())?
+        assert IoCapture.lifecycle(handle) == .Open
+        IoCapture.start(handle)?
+        assert IoCapture.lifecycle(handle) == .Running
+        let media = fake_media(0, 0, [1u8, 2, 3, 4])
+        IoCapture.inject(handle, media.clone())?
+        let received = IoCapture.receive(handle)?
+        assert received == .Some(.Live(media.clone()))
+        IoCapture.inject(handle, fake_media(1, 10_000, [5u8]))?
+        let got2 = IoCapture.receive(handle)?
+        if got2 is .Some(.Live(m2)) { assert m2.bytes == [5u8] } else { assert false }
+        // Malformed timestamp sequence is rejected and does not advance state.
+        IoCapture.inject(handle, fake_media(1, 20_000, [6u8]))?
+        let malformed = try {
+            let _ = IoCapture.receive(handle)?
+            false
+        } catch { IoError.MalformedTimestamp { .. } => true, _ => false }
+        assert malformed
+        let errors = IoCapture.health(handle)
+        assert errors.is_usable()
+        let not_supported = try {
+            let _ = IoCapture.send(handle, media.clone())?
+            false
+        } catch { IoError.NotSupported { .. } => true, _ => false }
+        assert not_supported
+        // Signal loss fallback holds the last live picture.
+        IoCapture.simulate_signal_loss(handle)?
+        assert IoCapture.lifecycle(handle) == .Lost
+        let fallback = IoCapture.receive(handle)?
+        if fallback is .Some(.Fallback { kind: .Hold, media: held }) {
+            assert held.bytes == [5u8]
+        } else { assert false }
+        IoCapture.begin_recovery(handle)?
+        assert IoCapture.lifecycle(handle) == .Recovering
+        IoCapture.finish_recovery(handle)?
+        assert IoCapture.lifecycle(handle) == .Running
+        // Close is valid once (after stop); a second close and stale generations are refused.
+        IoCapture.stop(handle)?
+        IoCapture.close(handle)?
+        assert IoCapture.lifecycle(handle) == .Closed
+        let twice = try { IoCapture.close(handle)?; false } catch { IoError.InvalidState { operation: "close", state: .Closed } => true, _ => false }
+        assert twice
+        let stale = IoHandle.new(handle.id, handle.generation + 1)
+        let stale_close = try { IoCapture.close(stale)?; false } catch { IoError.StaleHandle { .. } => true, _ => false }
+        assert stale_close
+        let stale_start = try { IoCapture.start(stale)?; false } catch { IoError.StaleHandle { .. } => true, _ => false }
+        assert stale_start
+        let unknown_handle = IoHandle.new(999, 1)
+        let unknown_refusal = try { IoCapture.stop(unknown_handle)?; false } catch { IoError.StaleHandle { .. } => true, _ => false }
+        assert unknown_refusal
+        // Reopen yields a fresh generation distinct from the old handle.
+        let reopened = IoCapture.open_source(source_id, snapshot.generation, options.clone())?
+        assert reopened.id != handle.id && reopened.generation > handle.generation
+        // Scripted permission, driver, connected, and fault refusals.
+        IoCapture.script_permission(source_id, .Denied { remediation: .RequestPermission })
+        let denied = try {
+            let _ = IoCapture.open_source(source_id, snapshot.generation, options.clone())?
+            false
+        } catch { IoError.PermissionDenied { remediation: .RequestPermission } => true, _ => false }
+        assert denied
+        IoCapture.script_permission(source_id, .Granted)
+        IoCapture.script_driver(source_id, .Missing { remediation: .InstallDriver })
+        let no_driver = try {
+            let _ = IoCapture.open_source(source_id, snapshot.generation, options.clone())?
+            false
+        } catch { IoError.DriverUnavailable { remediation: .InstallDriver } => true, _ => false }
+        assert no_driver
+        IoCapture.script_driver(source_id, .Ready)
+        IoCapture.script_connected(source_id, false)
+        let offline = try {
+            let _ = IoCapture.open_source(source_id, snapshot.generation, options.clone())?
+            false
+        } catch { IoError.EndpointUnavailable { remediation: .ReconnectDevice } => true, _ => false }
+        assert offline
+        IoCapture.script_connected(source_id, true)
+        IoCapture.script_fault(.Open, IoError.AdapterFailure { detail: "busy", remediation: .None }, 1)
+        let faulted = try {
+            let _ = IoCapture.open_source(source_id, snapshot.generation, options.clone())?
+            false
+        } catch { IoError.AdapterFailure { detail: "busy", remediation: .None } => true, _ => false }
+        assert faulted
+        let after_fault = IoCapture.open_source(source_id, snapshot.generation, options)?
+        assert IoCapture.lifecycle(after_fault) == .Open
+        IoCapture.script_discover_failure(.Some(IoError.AdapterFailure { detail: "probe failed", remediation: .None }))
+        let discover_fail = try { let _ = IoCapture.discover()?; false } catch { IoError.AdapterFailure { detail: "probe failed", remediation: .None } => true, _ => false }
+        assert discover_fail
+        IoCapture.script_discover_failure(.None)
+        assert IoCapture.discover()?.sources.len() == 1
+    }
+}
+
+test "capture sink service queues delivers and recovers" {
+    provide { IoRig } {
+        IoCapture.register_sink(fake_sink_descriptor(2, "Monitor Out"))
+        let snapshot = IoCapture.discover()?
+        assert snapshot.sinks.len() == 1
+        let options = fake_open_options(.Stop)
+        let handle = IoCapture.open_sink(2, snapshot.generation, options)?
+        assert IoCapture.lifecycle(handle) == .Open
+        let before_start = try { IoCapture.send(handle, fake_media(0, 0, [1u8]))?; false } catch { IoError.InvalidState { operation: "send", state: .Open } => true, _ => false }
+        assert before_start
+        IoCapture.start(handle)?
+        IoCapture.send(handle, fake_media(0, 0, [1u8]))?
+        let sent = IoCapture.consume_sent(handle)?
+        if sent is .Some(m) { assert m.bytes == [1u8] } else { assert false }
+        IoCapture.send(handle, fake_media(1, 10_000, [2u8]))?
+        IoCapture.send(handle, fake_media(2, 20_000, [3u8]))?
+        let full = try { IoCapture.send(handle, fake_media(3, 30_000, [4u8]))?; false } catch { IoError.QueueFull => true, _ => false }
+        assert full
+        let one = IoCapture.consume_sent(handle)?
+        if one is .Some(m) { assert m.bytes == [2u8] } else { assert false }
+        IoCapture.send(handle, fake_media(3, 30_000, [4u8]))?
+        IoCapture.simulate_unplug(handle)?
+        assert IoCapture.lifecycle(handle) == .Lost
+        let health = IoCapture.health(handle)
+        assert health.state == .Failed && health.remediation == .Some(.ReconnectDevice)
+        let blocked = try { IoCapture.send(handle, fake_media(4, 40_000, [5u8]))?; false } catch { IoError.InvalidState { operation: "send", state: .Lost } => true, _ => false }
+        assert blocked
+        IoCapture.begin_recovery(handle)?
+        let offline = try { IoCapture.finish_recovery(handle)?; false } catch { IoError.EndpointUnavailable { .. } => true, _ => false }
+        assert offline
+        IoCapture.simulate_plug_in(handle)?
+        IoCapture.finish_recovery(handle)?
+        assert IoCapture.lifecycle(handle) == .Running
+        IoCapture.stop(handle)?
+        IoCapture.close(handle)?
+        let twice = try { IoCapture.close(handle)?; false } catch { IoError.InvalidState { operation: "close", state: .Closed } => true, _ => false }
+        assert twice
+        let receive_on_sink = try { let _ = IoCapture.receive(handle)?; false } catch { IoError.NotSupported { .. } => true, _ => false }
+        assert receive_on_sink
+    }
+}
+
+test "input service wraps supervisor handles and stale refusals" {
+    provide { IoRig } {
+        let settings = CaptureSettings { format: .None, audio: .None, loss: .Black }
+        let target = capture_target(1920, 1080, freemix.types.FPS_30)
+        let handle = IoInput.create("v4l2:usb-1#Cam", settings.clone(), target)?
+        let devices = bt_cam_devices()
+        let step = IoInput.update(handle, devices.clone(), .Idle, 1_000)?
+        assert step.request is .Some(_) && step.phase == .Opening
+        let step2 = IoInput.update(handle, devices.clone(), .Running { audio_active: false, health: .Live, last_error: .None }, 1_100)?
+        assert step2.request is .None
+        let pull = IoInput.pull(handle, 1_200, .Some([1u8, 2, 3, 4]), .None)?
+        assert pull.picture == .New { picture: [1u8, 2, 3, 4] }
+        assert IoInput.status(handle)?.state == .Live
+        assert IoInput.phase(handle)? == .Streaming
+        let gone: Vec<V4l2ProbedDevice> = []
+        let unplugged = IoInput.update(handle, gone, .Idle, 1_300)?
+        assert unplugged.phase is .Restarting { .. }
+        IoInput.set_closed(handle, true)?
+        assert IoInput.phase(handle)? == .Stopped
+        IoInput.destroy(handle)?
+        let stale = try {
+            let _ = IoInput.status(handle)?
+            false
+        } catch { IoError.StaleHandle { .. } => true, _ => false }
+        assert stale
+        let handle2 = IoInput.create("v4l2:usb-1#Cam", settings, target)?
+        IoInput.refuse_permission(handle2, "screen recording permission missing")?
+        match IoInput.phase(handle2)? {
+            .Refused { reason } => assert reason == "screen recording permission missing",
+            _ => assert false,
+        }
+        let refused_step = IoInput.update(handle2, devices, .Idle, 2_000)?
+        assert refused_step.request is .None
+    }
+}
+
+test "display service tracks simulated outputs and failures" {
+    provide { IoRig } {
+        let displays = IoDisplay.enumerate()?
+        assert displays.len() == 2
+        let cfg0 = DisplayOutputConfig.program_on(DisplaySelector.Id { id: DisplayId { value: "display-1" } })
+        let cfg1 = DisplayOutputConfig.program_on(DisplaySelector.Id { id: DisplayId { value: "display-2" } })
+        IoDisplay.reset_tracker([cfg0.clone(), cfg1.clone()], true)?
+        assert IoDisplay.tracker_len() == 2 && !IoDisplay.tracker_empty()
+        let changes = IoDisplay.reconcile()?
+        assert changes.len() == 2
+        if IoDisplay.state(0) is .Some(state0) {
+            if state0.active() is .Some(active) {
+                assert active.id.value == "display-1"
+                assert active.mode.width == 1920
+                assert active.hdr == .Sdr
+            } else { assert false }
+        } else { assert false }
+        let retarget = DisplayOutputConfig { source: .Preview, ..cfg0.clone() }
+        assert IoDisplay.configure(0, .Some(retarget)) == .Retargeted
+        assert IoDisplay.configure(0, .Some(cfg0.clone())) == .Retargeted
+        assert IoDisplay.set_source(1, .Preview)
+        assert IoDisplay.remove(DisplayId { value: "display-2" })
+        let after_remove = IoDisplay.reconcile()?
+        assert after_remove.len() == 1 && after_remove[0].output == 1
+        assert after_remove[0].current == .Waiting(.DisplayAbsent)
+        IoDisplay.set_failure(.Some("no display server"))
+        let failed = try { let _ = IoDisplay.reconcile()?; false } catch { DisplayEnumerationError { detail: "no display server" } => true, _ => false }
+        assert failed
+        let failed_changes = IoDisplay.enumeration_failed()
+        assert failed_changes.len() == 2
+        let duplicate = try {
+            let _ = IoDisplay.reset_tracker([cfg0.clone(), cfg0.clone()], false)?
+            false
+        } catch { DisplayConfigError.DuplicateSelector { .. } => true, _ => false }
+        assert duplicate
+        IoDisplay.set_failure(.None)
+        assert IoDisplay.configure(1, .None) == .Cleared
+        assert IoDisplay.configure(1, .None) == .Unchanged
+    }
+    provide { IoMemoryRig } {
+        assert IoDisplay.enumerate()?.len() == 0
+        let display = DisplayInfo.new(DisplayId { value: "manual" }, "Manual", DisplayMode.new(800, 600, 60_000))
+        IoDisplay.register(display)
+        assert IoDisplay.enumerate()?.len() == 1
+        assert IoCapture.discover()?.sources.len() == 0
+        assert IoAudioOutput.list().devices.len() == 3
+    }
+}
+
+test "audio output service lists opens writes closes and refuses faults" {
+    provide { IoRig } {
+        let inv = IoAudioOutput.list()
+        assert inv.devices.len() == 3
+        assert IoAudioOutput.present("plughw:CARD=Headset,DEV=0") == .Some(true)
+        assert IoAudioOutput.present("plughw:CARD=Gone,DEV=0") == .Some(false)
+        assert IoAudioOutput.present("default") is .None
+        let handle = IoAudioOutput.open("default", 48_000, 2)?
+        assert IoAudioOutput.lifecycle(handle) == .Running
+        IoAudioOutput.write(handle, [0.0f32, 0.5f32])?
+        assert IoAudioOutput.buffered(handle) == 2
+        let drained = IoAudioOutput.drain(handle)?
+        assert drained.len() == 2 && drained[1] == 0.5f32
+        assert IoAudioOutput.buffered(handle) == 0
+        let inf = std.f32.from_bits(0x7f80_0000u32)
+        let nonfinite = try { IoAudioOutput.write(handle, [inf])?; false } catch { IoError.AdapterFailure { detail: "audio sample is not finite", .. } => true, _ => false }
+        assert nonfinite
+        IoAudioOutput.close(handle)?
+        assert IoAudioOutput.lifecycle(handle) == .Closed
+        let twice = try { IoAudioOutput.close(handle)?; false } catch { IoError.InvalidState { operation: "close", state: .Closed } => true, _ => false }
+        assert twice
+        let stale = IoHandle.new(handle.id, handle.generation + 1)
+        let stale_refusal = try { IoAudioOutput.write(stale, [0.0f32])?; false } catch { IoError.StaleHandle { .. } => true, _ => false }
+        assert stale_refusal
+        let stale_close = try { IoAudioOutput.close(stale)?; false } catch { IoError.StaleHandle { .. } => true, _ => false }
+        assert stale_close
+        let absent = try { let _ = IoAudioOutput.open("plughw:CARD=Gone,DEV=0", 48_000, 2)?; false } catch { IoError.EndpointUnavailable { remediation: .ReconnectDevice } => true, _ => false }
+        assert absent
+        let bad_name = try { let _ = IoAudioOutput.open("bad name", 48_000, 2)?; false } catch { IoError.AdapterFailure { .. } => true, _ => false }
+        assert bad_name
+        let bad_rate = try { let _ = IoAudioOutput.open("default", 0, 2)?; false } catch { IoError.AdapterFailure { .. } => true, _ => false }
+        assert bad_rate
+        IoAudioOutput.script_fault(.Open, IoError.AdapterFailure { detail: "busy", remediation: .None }, 1)
+        let fault = try { let _ = IoAudioOutput.open("default", 48_000, 2)?; false } catch { IoError.AdapterFailure { detail: "busy", .. } => true, _ => false }
+        assert fault
+        let second = IoAudioOutput.open("default", 48_000, 2)?
+        assert IoAudioOutput.lifecycle(second) == .Running
+        let cards = " 1 [Headset ]: USB-Audio - USB Headset\n"
+        let pcm = "01-00: USB Audio : USB Audio : playback 1\n"
+        IoAudioOutput.set_alsa(.Some(cards), pcm)
+        assert IoAudioOutput.present("plughw:CARD=Headset,DEV=0") == .Some(true)
+        assert IoAudioOutput.present("plughw:CARD=Headset,DEV=2") == .Some(false)
+        assert IoAudioOutput.list().devices.len() == 2
+        IoAudioOutput.set_simulated()
+        assert IoAudioOutput.list().devices.len() == 3
+    }
+}

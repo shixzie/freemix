@@ -1,0 +1,263 @@
+namespace freemix.script
+
+/// One lexical token. A literal's magnitude is at most `2^63`: only a leading
+/// `-` brings that one into range (`-9223372036854775808`), and the parser
+/// refuses it anywhere else.
+@derive(Eq, Show)
+pub enum Tok {
+    Int(u64),
+    Str(str),
+    Ident(str),
+    Comma,
+    LParen,
+    RParen,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Assign,
+    EqEq,
+    NotEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+pub fn Tok.describe(t: Tok) -> str {
+    match t {
+        .Int(value) => "${value}",
+        .Str(_) => "a string",
+        .Ident(word) => word.clone(),
+        .Comma => ",",
+        .LParen => "(",
+        .RParen => ")",
+        .Plus => "+",
+        .Minus => "-",
+        .Star => "*",
+        .Slash => "/",
+        .Percent => "%",
+        .Assign => "=",
+        .EqEq => "==",
+        .NotEq => "!=",
+        .Lt => "<",
+        .Le => "<=",
+        .Gt => ">",
+        .Ge => ">=",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Token {
+    pub tok: Tok,
+    pub at: Span,
+}
+
+/// Whether `word` lexes as one name: an ASCII letter or `_`, then ASCII
+/// letters, digits, or `_`.
+pub fn is_identifier(word: str) -> bool {
+    let first = true
+    for c: u32 in word.chars() {
+        if first {
+            if !is_ascii_alpha(c) && c != 95u32 { return false }
+            first = false
+        } else if !is_ascii_alnum(c) && c != 95u32 {
+            return false
+        }
+    }
+    !first
+}
+
+priv fn is_ascii_digit(c: u32) -> bool { c >= 48u32 && c <= 57u32 }
+priv fn is_ascii_alpha(c: u32) -> bool {
+    (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+}
+priv fn is_ascii_alnum(c: u32) -> bool { is_ascii_alpha(c) || is_ascii_digit(c) }
+
+priv fn is_control(c: u32) -> bool {
+    c < 0x20u32 || (c >= 0x7Fu32 && c <= 0x9Fu32)
+}
+
+priv fn column(index: u64) -> u32 {
+    let n = index + 1u64
+    if n > std.u32.MAX.to_u64() { std.u32.MAX } else { n.to_u32() }
+}
+
+priv fn syntax_at(line: u32, index: u64, message: str) -> ScriptFailure {
+    ScriptFailure.new(FailureKind.Syntax, Span.new(line, column(index)), message)
+}
+
+priv fn scalar_text(c: u32) -> str {
+    if c == 9u32 { return "\\t" }
+    if c == 10u32 { return "\\n" }
+    if c == 13u32 { return "\\r" }
+    if c == 92u32 { return "\\\\" }
+    if c == 39u32 { return "\\'" }
+    if c == 34u32 { return "\\\"" }
+    if is_control(c) { return "\\u{${c}}" }
+    let s = ""
+    s.push_scalar(c)
+    s
+}
+
+priv fn chars_to_text(chars: [u32], start: u64, end: u64) -> str {
+    let out = ""
+    let i = start
+    while i < end {
+        out.push_scalar(chars[i])
+        i += 1
+    }
+    out
+}
+
+/// Tokenizes `text`, line `line` of the source. A `#` outside a string
+/// starts a comment.
+pub fn tokenize(line: u32, text: str) -> Result<Vec<Token>, ScriptFailure> {
+    let chars: Vec<u32> = []
+    for c: u32 in text.chars() {
+        chars.push(c)
+    }
+    let tokens: Vec<Token> = []
+    let index: u64 = 0
+    let n = chars.len()
+    while index < n {
+        let start = index
+        let at = Span.new(line, column(start))
+        let character = chars[index]
+        if character == 32u32 || character == 9u32 || character == 13u32 {
+            index += 1
+            continue
+        }
+        if character == 35u32 {
+            break
+        }
+        if is_ascii_digit(character) {
+            while index < n && is_ascii_digit(chars[index]) {
+                index += 1
+            }
+            if index < n && (is_ascii_alpha(chars[index]) || chars[index] == 95u32) {
+                return Result.Err(syntax_at(line, index, "a number must not run into a name"))
+            }
+            let digits = chars_to_text(chars.view_of(), start, index)
+            let max_lit: u64 = 9_223_372_036_854_775_808u64
+            let value: u64 = 0
+            let j = start
+            let overflow = false
+            while j < index {
+                let d = (chars[j] - 48u32).to_u64()
+                if value > (max_lit - d) / 10u64 {
+                    overflow = true
+                    break
+                }
+                value = value * 10u64 + d
+                j += 1
+            }
+            if overflow {
+                return Result.Err(syntax_at(line, start, "${digits} is too large"))
+            }
+            tokens.push(Token { tok: Tok.Int(value), at })
+            continue
+        }
+        if is_ascii_alpha(character) || character == 95u32 {
+            while index < n && (is_ascii_alnum(chars[index]) || chars[index] == 95u32) {
+                index += 1
+            }
+            let word = chars_to_text(chars.view_of(), start, index)
+            tokens.push(Token { tok: Tok.Ident(word), at })
+            continue
+        }
+        if character == 34u32 {
+            let result = lex_string(chars.view_of(), start, line)
+            match result {
+                .Err(failure) => return Result.Err(failure),
+                .Ok(pair) => {
+                    let value = pair.0
+                    index = pair.1
+                    tokens.push(Token { tok: Tok.Str(value), at })
+                    continue
+                }
+            }
+        }
+        let next: Option<u32> = if index + 1u64 < n { .Some(chars[index + 1u64]) } else { .None }
+        let decoded = lex_punctuation(character, next)
+        match decoded {
+            .None => {
+                return Result.Err(syntax_at(line, start, "unexpected character ${scalar_text(character)}"))
+            }
+            .Some(pair) => {
+                let tok = pair.0
+                let width = pair.1
+                index += width
+                tokens.push(Token { tok, at })
+            }
+        }
+    }
+    Result.Ok(tokens)
+}
+
+priv fn next_is(next: Option<u32>, code: u32) -> bool {
+    match next {
+        .Some(v) => v == code,
+        .None => false,
+    }
+}
+
+priv fn lex_punctuation(character: u32, next: Option<u32>) -> Option<(Tok, u64)> {
+    if character == 61u32 {
+        if next_is(next, 61u32) { return .Some((Tok.EqEq, 2)) }
+        return .Some((Tok.Assign, 1))
+    }
+    if character == 33u32 {
+        if next_is(next, 61u32) { return .Some((Tok.NotEq, 2)) }
+        return .None
+    }
+    if character == 60u32 {
+        if next_is(next, 61u32) { return .Some((Tok.Le, 2)) }
+        return .Some((Tok.Lt, 1))
+    }
+    if character == 62u32 {
+        if next_is(next, 61u32) { return .Some((Tok.Ge, 2)) }
+        return .Some((Tok.Gt, 1))
+    }
+    if character == 44u32 { return .Some((Tok.Comma, 1)) }
+    if character == 40u32 { return .Some((Tok.LParen, 1)) }
+    if character == 41u32 { return .Some((Tok.RParen, 1)) }
+    if character == 43u32 { return .Some((Tok.Plus, 1)) }
+    if character == 45u32 { return .Some((Tok.Minus, 1)) }
+    if character == 42u32 { return .Some((Tok.Star, 1)) }
+    if character == 47u32 { return .Some((Tok.Slash, 1)) }
+    if character == 37u32 { return .Some((Tok.Percent, 1)) }
+    .None
+}
+
+/// Lexes the string literal opening at `start`; returns its value and the
+/// index after its closing quote.
+priv fn lex_string(chars: [u32], start: u64, line: u32) -> Result<(str, u64), ScriptFailure> {
+    let index = start + 1u64
+    let value = ""
+    let n = chars.len()
+    while true {
+        if index >= n {
+            return Result.Err(syntax_at(line, start, "unterminated string"))
+        }
+        let next = chars[index]
+        index += 1
+        if next == 34u32 {
+            return Result.Ok((value, index))
+        }
+        if next == 92u32 {
+            if index < n && (chars[index] == 34u32 || chars[index] == 92u32) {
+                value.push_scalar(chars[index])
+                index += 1
+            } else {
+                return Result.Err(syntax_at(line, index - 1u64, "only \\\" and \\\\ escapes are allowed"))
+            }
+        } else if is_control(next) {
+            return Result.Err(syntax_at(line, index - 1u64, "control character in string"))
+        } else {
+            value.push_scalar(next)
+        }
+    }
+    Result.Err(syntax_at(line, start, "unterminated string"))
+}

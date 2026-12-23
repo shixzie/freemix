@@ -1,0 +1,945 @@
+/// Typed metric registry keyed by stable metric IDs and bounded label sets.
+///
+/// The registry is caller-owned and clock-free: every update carries a
+/// caller-supplied monotonic nanosecond timestamp. Series, metrics, labels,
+/// and histogram buckets are all bounded, and every rejected input returns an
+/// explicit `StatisticsError`.
+namespace freemix.observability
+
+/// Maximum byte length of a `MetricId` or rule identifier.
+pub const MAX_ID_BYTES: u64 = 64
+/// Maximum number of labels in one `LabelSet`.
+pub const MAX_LABELS: u64 = 8
+/// Maximum byte length of one label key.
+pub const MAX_LABEL_KEY_BYTES: u64 = 32
+/// Maximum byte length of one label value.
+pub const MAX_LABEL_VALUE_BYTES: u64 = 128
+/// Maximum number of edges in `HistogramBuckets` (so at most 32 buckets).
+pub const MAX_BUCKET_EDGES: u64 = 33
+
+/// Errors from the metric registry, histograms, and windowed statistics.
+@derive(Copy, Eq, Show, std.Json)
+pub enum StatisticsError {
+    InvalidMetricId
+    InvalidLabelKey
+    InvalidLabelValue
+    DuplicateLabel
+    TooManyLabels
+    InvalidBuckets
+    BucketMismatch
+    InvalidLimits
+    InvalidWindow
+    UnknownMetric
+    DescriptorConflict
+    KindMismatch { expected: SeriesKind, actual: SeriesKind }
+    MetricLimit
+    SeriesLimit
+    NonFinite
+    CounterOverflow
+    NegativeCounterDelta
+    OutOfOrder
+}
+
+pub fn StatisticsError.as_str(e: StatisticsError) -> str {
+    match e {
+        StatisticsError.InvalidMetricId => "metric id must match [a-z][a-z0-9_.]*",
+        StatisticsError.InvalidLabelKey => "label key must match [a-z][a-z0-9_]*",
+        StatisticsError.InvalidLabelValue => "label value must be bounded printable ascii",
+        StatisticsError.DuplicateLabel => "label key is already present",
+        StatisticsError.TooManyLabels => "label set exceeds its bound",
+        StatisticsError.InvalidBuckets => "histogram edges must be finite and strictly increasing",
+        StatisticsError.BucketMismatch => "histogram bucket layouts differ",
+        StatisticsError.InvalidLimits => "statistics limits must be non-zero",
+        StatisticsError.InvalidWindow => "window duration and capacity must be non-zero",
+        StatisticsError.UnknownMetric => "metric is not registered",
+        StatisticsError.DescriptorConflict => "metric is already registered with a different shape",
+        StatisticsError.KindMismatch { .. } => "metric kind does not match the operation",
+        StatisticsError.MetricLimit => "metric registry is full",
+        StatisticsError.SeriesLimit => "series limit reached",
+        StatisticsError.NonFinite => "statistic value must be finite",
+        StatisticsError.CounterOverflow => "counter would overflow",
+        StatisticsError.NegativeCounterDelta => "counter delta must be non-negative",
+        StatisticsError.OutOfOrder => "time is older than the latest update",
+    }
+}
+
+/// Validates `[a-z][a-z0-9_.]*`, no trailing or doubled `.`, at most `MAX_ID_BYTES` bytes.
+pub fn valid_identifier(value: str) -> bool {
+    let bytes: [u8] = value
+    let n = bytes.len
+    if n == 0 || n > MAX_ID_BYTES { return false }
+    let first = bytes[0]
+    if !(first >= 'a' && first <= 'z') { return false }
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
+        if !ok { return false }
+        if b == '.' {
+            if i + 1 == n { return false }
+            if bytes[i + 1] == '.' { return false }
+        }
+        i += 1
+    }
+    true
+}
+
+/// Stable metric identifier such as `output.frames_dropped`.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct MetricId {
+    pub value: str
+}
+
+pub fn MetricId.new(value: str) -> MetricId fails { StatisticsError } {
+    if !valid_identifier(value) { fail StatisticsError.InvalidMetricId }
+    MetricId { value: value.clone() }
+}
+
+pub fn MetricId.as_str(id: MetricId) -> str { id.value.clone() }
+
+pub fn MetricId.equal(a: MetricId, b: MetricId) -> bool { a.value == b.value }
+
+/// One label key/value pair.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct LabelPair {
+    pub key: str,
+    pub value: str,
+}
+
+/// Bounded, sorted set of label key/value pairs.
+///
+/// Keys match `[a-z][a-z0-9_]*` within `MAX_LABEL_KEY_BYTES`. Values are
+/// `1..=MAX_LABEL_VALUE_BYTES` bytes of printable ASCII excluding `"`, `\`,
+/// `{`, `}`, `,`, and `=` so the text exporter never needs escaping. Values
+/// are still passed through the `Redactor` at export time.
+@derive(Eq, Show, std.Json)
+pub struct LabelSet {
+    pub pairs: Vec<LabelPair>
+}
+
+pub fn LabelSet.new() -> LabelSet {
+    LabelSet { pairs: Vec.new() }
+}
+
+priv fn valid_label_key(key: str) -> bool {
+    let bytes: [u8] = key
+    let n = bytes.len
+    if n == 0 || n > MAX_LABEL_KEY_BYTES { return false }
+    let first = bytes[0]
+    if !(first >= 'a' && first <= 'z') { return false }
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn valid_label_value(value: str) -> bool {
+    let bytes: [u8] = value
+    let n = bytes.len
+    if n == 0 || n > MAX_LABEL_VALUE_BYTES { return false }
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b < 0x20 || b >= 0x7f { return false }
+        if b == '"' || b == '\\' || b == '{' || b == '}' || b == ',' || b == '=' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn compare_label_pair(a: LabelPair, b: LabelPair) -> std.Ordering {
+    std.text.cmp(a.key, b.key)
+}
+
+/// Adds one label in place.
+pub fn LabelSet.add(mut l: LabelSet, key: str, value: str) -> () fails { StatisticsError } {
+    if !valid_label_key(key) { fail StatisticsError.InvalidLabelKey }
+    if !valid_label_value(value) { fail StatisticsError.InvalidLabelValue }
+    let i: u64 = 0
+    while i < l.pairs.len() {
+        if l.pairs[i].key == key { fail StatisticsError.DuplicateLabel }
+        i += 1
+    }
+    if l.pairs.len() >= MAX_LABELS { fail StatisticsError.TooManyLabels }
+    l.pairs.push(LabelPair { key: key.clone(), value: value.clone() })
+    l.pairs.sort_by(|a: LabelPair, b: LabelPair| -> std.Ordering { compare_label_pair(a, b) })
+}
+
+/// Returns a copy with one more label.
+pub fn LabelSet.with(l: LabelSet, key: str, value: str) -> LabelSet fails { StatisticsError } {
+    let out = l.clone()
+    out.add(key, value)?
+    out
+}
+
+/// Builds a label set from pairs.
+pub fn LabelSet.from_pairs(pairs: Vec<LabelPair>) -> LabelSet fails { StatisticsError } {
+    let out = LabelSet.new()
+    for pair in pairs {
+        out.add(pair.key, pair.value)?
+    }
+    out
+}
+
+pub fn LabelSet.get(l: LabelSet, key: str) -> Option<str> {
+    let i: u64 = 0
+    while i < l.pairs.len() {
+        if l.pairs[i].key == key { return Option.Some(l.pairs[i].value.clone()) }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn LabelSet.len(l: LabelSet) -> u64 { l.pairs.len() }
+
+pub fn LabelSet.is_empty(l: LabelSet) -> bool { l.pairs.len() == 0 }
+
+/// Iterates labels in ascending key order.
+pub fn LabelSet.entries(l: LabelSet) -> Vec<LabelPair> { l.pairs.clone() }
+
+pub fn valid_label_key_text(key: str) -> bool { valid_label_key(key) }
+
+pub fn valid_label_value_text(value: str) -> bool { valid_label_value(value) }
+
+/// Unique identity of one series: metric ID plus label set.
+@derive(Eq, Show, std.Json)
+pub struct SeriesKey {
+    pub id: MetricId,
+    pub labels: LabelSet,
+}
+
+pub fn SeriesKey.new(id: MetricId, labels: LabelSet) -> SeriesKey {
+    SeriesKey { id: id.clone(), labels: labels.clone() }
+}
+
+/// Compares two series keys by metric ID then label set.
+pub fn compare_series_key(a: SeriesKey, b: SeriesKey) -> std.Ordering {
+    let by_id = std.text.cmp(a.id.value, b.id.value)
+    if by_id != .Equal { return by_id }
+    let n = std.num.min<u64>(a.labels.pairs.len(), b.labels.pairs.len())
+    let i: u64 = 0
+    while i < n {
+        let ka = a.labels.pairs[i].key
+        let kb = b.labels.pairs[i].key
+        let ck = std.text.cmp(ka, kb)
+        if ck != .Equal { return ck }
+        let cv = std.text.cmp(a.labels.pairs[i].value, b.labels.pairs[i].value)
+        if cv != .Equal { return cv }
+        i += 1
+    }
+    if a.labels.pairs.len() < b.labels.pairs.len() { .Less }
+    else if a.labels.pairs.len() > b.labels.pairs.len() { .Greater }
+    else { .Equal }
+}
+
+/// Type of a registered metric.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum SeriesKind {
+    Counter
+    FloatCounter
+    Gauge
+    Histogram
+}
+
+pub fn SeriesKind.as_str(k: SeriesKind) -> str {
+    match k {
+        SeriesKind.Counter => "counter",
+        SeriesKind.FloatCounter => "float_counter",
+        SeriesKind.Gauge => "gauge",
+        SeriesKind.Histogram => "histogram",
+    }
+}
+
+/// Fixed, strictly increasing, finite histogram bucket edges.
+///
+/// With edges `e0 < e1 < ... < eN`, bucket 0 is the closed interval `[e0, e1]`
+/// and bucket `i > 0` is the half-open interval `(e_i, e_{i+1}]`. Values below
+/// `e0` count as underflow and values above `eN` count as overflow.
+pub struct HistogramBuckets {
+    pub edges: Vec<f64>
+}
+
+pub fn HistogramBuckets.new(edges: [f64]) -> HistogramBuckets fails { StatisticsError } {
+    let n = edges.len
+    if n < 2 || n > MAX_BUCKET_EDGES { fail StatisticsError.InvalidBuckets }
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let v = edges[i]
+        if !std.f64.is_finite(v) { fail StatisticsError.InvalidBuckets }
+        if i > 0 {
+            if !(out[i - 1] < v) { fail StatisticsError.InvalidBuckets }
+        }
+        out.push(v)
+        i += 1
+    }
+    HistogramBuckets { edges: move out }
+}
+
+pub fn HistogramBuckets.edges(b: HistogramBuckets) -> Vec<f64> { b.edges.clone() }
+
+pub fn HistogramBuckets.bucket_count(b: HistogramBuckets) -> u64 { b.edges.len() - 1 }
+
+pub fn HistogramBuckets.equal(a: HistogramBuckets, b: HistogramBuckets) -> bool {
+    if a.edges.len() != b.edges.len() { return false }
+    let i: u64 = 0
+    while i < a.edges.len() {
+        if a.edges[i] != b.edges[i] { return false }
+        i += 1
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+priv enum Slot {
+    Underflow
+    Bucket(u64)
+    Overflow
+}
+
+priv fn locate(buckets: HistogramBuckets, value: f64) -> Slot {
+    let first = buckets.edges[0]
+    let last = buckets.edges[buckets.edges.len() - 1]
+    if value < first { return Slot.Underflow }
+    if value > last { return Slot.Overflow }
+    let i: u64 = 1
+    while i < buckets.edges.len() {
+        if value <= buckets.edges[i] { return Slot.Bucket(i - 1) }
+        i += 1
+    }
+    Slot.Overflow
+}
+
+/// Fixed-bucket histogram with exact counts, sum, and extrema.
+///
+/// Invariant: `count == underflow + sum(counts) + overflow`. Finite negative
+/// observations are accepted and fall into underflow when below the first edge.
+pub struct BucketHistogram {
+    pub buckets: HistogramBuckets,
+    pub counts: Vec<u64>,
+    pub underflow: u64,
+    pub overflow: u64,
+    pub count: u64,
+    pub sum: f64,
+    pub minimum: Option<f64>,
+    pub maximum: Option<f64>,
+}
+
+pub fn BucketHistogram.new(buckets: HistogramBuckets) -> BucketHistogram {
+    let n = buckets.bucket_count()
+    let counts: Vec<u64> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        counts.push(0u64)
+        i += 1
+    }
+    BucketHistogram {
+        buckets: buckets.clone(),
+        counts: move counts,
+        underflow: 0,
+        overflow: 0,
+        count: 0,
+        sum: 0.0,
+        minimum: Option.None,
+        maximum: Option.None,
+    }
+}
+
+/// Records one finite observation. The histogram is unchanged on error.
+pub fn BucketHistogram.observe(mut h: BucketHistogram, value: f64) -> () fails { StatisticsError } {
+    if !std.f64.is_finite(value) { fail StatisticsError.NonFinite }
+    let sum = h.sum + value
+    if !std.f64.is_finite(sum) { fail StatisticsError.NonFinite }
+    if h.count == std.u64.MAX { fail StatisticsError.CounterOverflow }
+    let count = h.count + 1
+    match locate(h.buckets, value) {
+        Slot.Underflow => {
+            if h.underflow == std.u64.MAX { fail StatisticsError.CounterOverflow }
+            h.underflow += 1
+        },
+        Slot.Overflow => {
+            if h.overflow == std.u64.MAX { fail StatisticsError.CounterOverflow }
+            h.overflow += 1
+        },
+        Slot.Bucket(index) => {
+            if h.counts[index] == std.u64.MAX { fail StatisticsError.CounterOverflow }
+            h.counts[index] += 1
+        },
+    }
+    h.count = count
+    h.sum = sum
+    match h.minimum {
+        Option.Some(lo) => if value < lo { h.minimum = Option.Some(value) },
+        Option.None => h.minimum = Option.Some(value),
+    }
+    match h.maximum {
+        Option.Some(hi) => if value > hi { h.maximum = Option.Some(value) },
+        Option.None => h.maximum = Option.Some(value),
+    }
+}
+
+/// Adds another histogram's counts into this one. Unchanged on error.
+pub fn BucketHistogram.merge(mut h: BucketHistogram, other: BucketHistogram) -> () fails { StatisticsError } {
+    if !HistogramBuckets.equal(h.buckets, other.buckets) { fail StatisticsError.BucketMismatch }
+    if h.count > std.u64.MAX - other.count { fail StatisticsError.CounterOverflow }
+    let sum = h.sum + other.sum
+    if !std.f64.is_finite(sum) { fail StatisticsError.NonFinite }
+    let i: u64 = 0
+    while i < h.counts.len() {
+        if h.counts[i] > std.u64.MAX - other.counts[i] { fail StatisticsError.CounterOverflow }
+        i += 1
+    }
+    if h.underflow > std.u64.MAX - other.underflow { fail StatisticsError.CounterOverflow }
+    if h.overflow > std.u64.MAX - other.overflow { fail StatisticsError.CounterOverflow }
+    i = 0
+    while i < h.counts.len() {
+        h.counts[i] += other.counts[i]
+        i += 1
+    }
+    h.underflow += other.underflow
+    h.overflow += other.overflow
+    h.count += other.count
+    h.sum = sum
+    match (h.minimum, other.minimum) {
+        (Option.Some(a), Option.Some(b)) => if b < a { h.minimum = Option.Some(b) },
+        (Option.None, Option.Some(b)) => h.minimum = Option.Some(b),
+        _ => (),
+    }
+    match (h.maximum, other.maximum) {
+        (Option.Some(a), Option.Some(b)) => if b > a { h.maximum = Option.Some(b) },
+        (Option.None, Option.Some(b)) => h.maximum = Option.Some(b),
+        _ => (),
+    }
+}
+
+pub fn BucketHistogram.buckets(h: BucketHistogram) -> HistogramBuckets { h.buckets.clone() }
+
+pub fn BucketHistogram.counts(h: BucketHistogram) -> Vec<u64> { h.counts.clone() }
+
+pub fn BucketHistogram.underflow(h: BucketHistogram) -> u64 { h.underflow }
+
+pub fn BucketHistogram.overflow(h: BucketHistogram) -> u64 { h.overflow }
+
+pub fn BucketHistogram.count(h: BucketHistogram) -> u64 { h.count }
+
+pub fn BucketHistogram.sum(h: BucketHistogram) -> f64 { h.sum }
+
+pub fn BucketHistogram.minimum(h: BucketHistogram) -> Option<f64> { h.minimum }
+
+pub fn BucketHistogram.maximum(h: BucketHistogram) -> Option<f64> { h.maximum }
+
+pub fn BucketHistogram.mean(h: BucketHistogram) -> Option<f64> {
+    if h.count == 0 { Option.None } else { Option.Some(h.sum / h.count.to_f64()) }
+}
+
+/// True when `count` equals the sum of underflow, finite bucket counts, and overflow.
+pub fn BucketHistogram.invariant_holds(h: BucketHistogram) -> bool {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < h.counts.len() {
+        if total > std.u64.MAX - h.counts[i] { return false }
+        total += h.counts[i]
+        i += 1
+    }
+    if total > std.u64.MAX - h.underflow { return false }
+    total += h.underflow
+    if total > std.u64.MAX - h.overflow { return false }
+    total += h.overflow
+    total == h.count
+}
+
+/// Estimates a percentile from bucket counts by linear interpolation.
+pub fn BucketHistogram.percentile(h: BucketHistogram, percentile: u8) -> Option<f64> {
+    if h.count == 0 || percentile == 0 || percentile > 100 { return Option.None }
+    let rank = h.count.to_f64() * percentile.to_f64() / 100.0
+    let edges = h.buckets.edges
+    let cumulative = h.underflow.to_f64()
+    if rank <= cumulative { return Option.Some(edges[0]) }
+    let i: u64 = 0
+    while i < h.counts.len() {
+        if h.counts[i] != 0 {
+            let c = h.counts[i].to_f64()
+            if rank <= cumulative + c {
+                let lower = edges[i]
+                let upper = edges[i + 1]
+                return Option.Some(lower + (upper - lower) * (rank - cumulative) / c)
+            }
+            cumulative += c
+        }
+        i += 1
+    }
+    Option.Some(edges[edges.len() - 1])
+}
+
+/// Registration-time shape of a metric.
+pub enum MetricDescriptor {
+    Counter
+    FloatCounter
+    Gauge
+    Histogram(HistogramBuckets)
+}
+
+pub fn MetricDescriptor.kind(d: MetricDescriptor) -> SeriesKind {
+    match d {
+        MetricDescriptor.Counter => SeriesKind.Counter,
+        MetricDescriptor.FloatCounter => SeriesKind.FloatCounter,
+        MetricDescriptor.Gauge => SeriesKind.Gauge,
+        MetricDescriptor.Histogram(_) => SeriesKind.Histogram,
+    }
+}
+
+priv fn descriptor_equal(a: MetricDescriptor, b: MetricDescriptor) -> bool {
+    match (a, b) {
+        (MetricDescriptor.Counter, MetricDescriptor.Counter) => true,
+        (MetricDescriptor.FloatCounter, MetricDescriptor.FloatCounter) => true,
+        (MetricDescriptor.Gauge, MetricDescriptor.Gauge) => true,
+        (MetricDescriptor.Histogram(ba), MetricDescriptor.Histogram(bb)) => HistogramBuckets.equal(ba, bb),
+        _ => false,
+    }
+}
+
+/// Current value of one series.
+pub enum SeriesValue {
+    Counter(u64)
+    FloatCounter(f64)
+    Gauge(f64)
+    Histogram(BucketHistogram)
+}
+
+pub fn SeriesValue.kind(v: SeriesValue) -> SeriesKind {
+    match v {
+        SeriesValue.Counter(_) => SeriesKind.Counter,
+        SeriesValue.FloatCounter(_) => SeriesKind.FloatCounter,
+        SeriesValue.Gauge(_) => SeriesKind.Gauge,
+        SeriesValue.Histogram(_) => SeriesKind.Histogram,
+    }
+}
+
+/// One series' value plus update bookkeeping.
+pub struct SeriesEntry {
+    pub key: SeriesKey,
+    pub value: SeriesValue,
+    /// Caller-supplied time of the latest accepted update.
+    pub updated_ns: u64,
+    /// Number of accepted updates.
+    pub updates: u64,
+    /// Registry-unique creation number. A series removed and created again
+    /// under the same key gets a new generation, so consumers holding state
+    /// derived from the old series (rate baselines) can detect the change.
+    pub generation: u64,
+    /// Process epoch tag for counter reset detection.
+    pub epoch: u64,
+}
+
+/// How the registry handles a new series beyond its limits.
+@derive(Copy, Eq, Show)
+pub enum OverflowPolicy {
+    /// Reject the update with `SeriesLimit` and count it in `dropped_series`.
+    Reject
+    /// Evict the least recently updated series for the metric (or globally)
+    /// and count the eviction in `dropped_series`.
+    EvictOldest
+}
+
+/// Registry bounds; every field must be non-zero.
+@derive(Copy, Eq, Show)
+pub struct RegistryLimits {
+    pub max_metrics: u64,
+    pub max_series: u64,
+    pub max_series_per_metric: u64,
+    pub overflow: OverflowPolicy,
+}
+
+pub fn RegistryLimits.default() -> RegistryLimits {
+    RegistryLimits {
+        max_metrics: 64,
+        max_series: 1_024,
+        max_series_per_metric: 64,
+        overflow: OverflowPolicy.Reject,
+    }
+}
+
+pub fn RegistryLimits.with_overflow(l: RegistryLimits, policy: OverflowPolicy) -> RegistryLimits {
+    RegistryLimits {
+        max_metrics: l.max_metrics,
+        max_series: l.max_series,
+        max_series_per_metric: l.max_series_per_metric,
+        overflow: policy,
+    }
+}
+
+/// Caller-owned typed metric registry with deterministic sorted iteration.
+pub struct MetricRegistry {
+    pub limits: RegistryLimits,
+    pub descriptors: Map<MetricId, MetricDescriptor>,
+    pub series: Vec<SeriesEntry>,
+    pub next_generation: u64,
+    pub epoch: u64,
+    pub dropped_series: u64,
+}
+
+pub fn MetricRegistry.new(limits: RegistryLimits) -> MetricRegistry fails { StatisticsError } {
+    if limits.max_metrics == 0 || limits.max_series == 0 || limits.max_series_per_metric == 0 {
+        fail StatisticsError.InvalidLimits
+    }
+    MetricRegistry {
+        limits: limits,
+        descriptors: Map.new(),
+        series: Vec.new(),
+        next_generation: 0,
+        epoch: 0,
+        dropped_series: 0,
+    }
+}
+
+pub fn MetricRegistry.with_default_limits() -> MetricRegistry {
+    MetricRegistry {
+        limits: RegistryLimits.default(),
+        descriptors: Map.new(),
+        series: Vec.new(),
+        next_generation: 0,
+        epoch: 0,
+        dropped_series: 0,
+    }
+}
+
+pub fn MetricRegistry.limits(r: MetricRegistry) -> RegistryLimits { r.limits }
+
+pub fn MetricRegistry.epoch(r: MetricRegistry) -> u64 { r.epoch }
+
+pub fn MetricRegistry.dropped_series(r: MetricRegistry) -> u64 { r.dropped_series }
+
+/// Registers a metric. Re-registering an identical descriptor is a no-op.
+pub fn MetricRegistry.register(mut r: MetricRegistry, id: MetricId, move descriptor: MetricDescriptor) -> () fails { StatisticsError } {
+    match r.descriptors.get_view(id.clone()) {
+        Option.Some(existing) => {
+            if descriptor_equal(existing.clone(), descriptor.clone()) {
+                return ()
+            }
+            fail StatisticsError.DescriptorConflict
+        },
+        Option.None => (),
+    }
+    if r.descriptors.len() >= r.limits.max_metrics { fail StatisticsError.MetricLimit }
+    r.descriptors.insert(id.clone(), move descriptor)
+}
+
+pub fn MetricRegistry.descriptor(r: MetricRegistry, id: MetricId) -> Option<MetricDescriptor> {
+    match r.descriptors.lookup(id) {
+        Option.Some(d) => Option.Some(d.clone()),
+        Option.None => Option.None,
+    }
+}
+
+pub fn MetricRegistry.metric_len(r: MetricRegistry) -> u64 { r.descriptors.len() }
+
+pub fn MetricRegistry.series_len(r: MetricRegistry) -> u64 { r.series.len() }
+
+priv fn find_series(r: MetricRegistry, key: SeriesKey) -> Option<u64> {
+    let i: u64 = 0
+    while i < r.series.len() {
+        if r.series[i].key == key { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn count_series_for(r: MetricRegistry, id: MetricId) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < r.series.len() {
+        if r.series[i].key.id == id { count += 1 }
+        i += 1
+    }
+    count
+}
+
+priv fn evict_oldest_for(mut r: MetricRegistry, id: Option<MetricId>) -> bool {
+    let victim: Option<u64> = Option.None
+    let best_time: u64 = std.u64.MAX
+    let i: u64 = 0
+    while i < r.series.len() {
+        let matches = match id {
+            Option.Some(target) => r.series[i].key.id == target,
+            Option.None => true,
+        }
+        if matches {
+            let t = r.series[i].updated_ns
+            if victim is Option.None || t < best_time {
+                victim = Option.Some(i)
+                best_time = t
+            }
+        }
+        i += 1
+    }
+    match victim {
+        Option.Some(index) => {
+            try { let _ = r.series.remove(index)? } catch { std.NotFound { .. } => () }
+            r.dropped_series += 1
+            true
+        },
+        Option.None => false,
+    }
+}
+
+/// Ensures a series exists for `(id, labels)` with the expected kind.
+/// Returns its index in `r.series`.
+priv fn entry_index(
+    mut r: MetricRegistry,
+    id: MetricId,
+    labels: LabelSet,
+    expected: SeriesKind,
+    at_ns: u64,
+) -> u64 fails { StatisticsError } {
+    let descriptor = match r.descriptors.lookup(id.clone()) {
+        Option.Some(d) => d.clone(),
+        Option.None => fail StatisticsError.UnknownMetric,
+    }
+    let actual = MetricDescriptor.kind(descriptor.clone())
+    if actual != expected {
+        fail StatisticsError.KindMismatch { expected: expected, actual: actual }
+    }
+    let key = SeriesKey.new(id.clone(), labels.clone())
+    match find_series(r, key.clone()) {
+        Option.Some(index) => {
+            if r.series[index].updates > 0 && at_ns < r.series[index].updated_ns {
+                fail StatisticsError.OutOfOrder
+            }
+            index
+        },
+        Option.None => {
+            let need_evict_global = r.series.len() >= r.limits.max_series
+            let need_evict_metric = count_series_for(r, id.clone()) >= r.limits.max_series_per_metric
+            if need_evict_global || need_evict_metric {
+                match r.limits.overflow {
+                    OverflowPolicy.EvictOldest => {
+                        if need_evict_metric {
+                            if !evict_oldest_for(mut r, Option.Some(id.clone())) {
+                                r.dropped_series += 1
+                                fail StatisticsError.SeriesLimit
+                            }
+                        } else if need_evict_global {
+                            if !evict_oldest_for(mut r, Option.None) {
+                                r.dropped_series += 1
+                                fail StatisticsError.SeriesLimit
+                            }
+                        }
+                    },
+                    OverflowPolicy.Reject => {
+                        r.dropped_series += 1
+                        fail StatisticsError.SeriesLimit
+                    },
+                }
+            }
+            let value = match descriptor {
+                MetricDescriptor.Counter => SeriesValue.Counter(0),
+                MetricDescriptor.FloatCounter => SeriesValue.FloatCounter(0.0),
+                MetricDescriptor.Gauge => SeriesValue.Gauge(0.0),
+                MetricDescriptor.Histogram(buckets) => SeriesValue.Histogram(BucketHistogram.new(buckets)),
+            }
+            let generation = r.next_generation
+            r.next_generation = r.next_generation.wrapping_add(1)
+            let index = r.series.len()
+            r.series.push(SeriesEntry {
+                key: key,
+                value: value,
+                updated_ns: at_ns,
+                updates: 0,
+                generation: generation,
+                epoch: r.epoch,
+            })
+            index
+        },
+    }
+}
+
+priv fn touch_entry(move entry: SeriesEntry, at_ns: u64) -> SeriesEntry {
+    SeriesEntry {
+        key: entry.key,
+        value: entry.value,
+        updated_ns: at_ns,
+        updates: entry.updates.saturating_add(1),
+        generation: entry.generation,
+        epoch: entry.epoch,
+    }
+}
+
+/// Adds `amount` to a counter series, creating it at zero if needed.
+pub fn MetricRegistry.increment_counter(
+    mut r: MetricRegistry,
+    id: MetricId,
+    labels: LabelSet,
+    at_ns: u64,
+    amount: u64,
+) -> () fails { StatisticsError } {
+    let index = entry_index(mut r, id, labels, SeriesKind.Counter, at_ns)?
+    let entry = r.series[index].clone()
+    let total = match entry.value {
+        SeriesValue.Counter(v) => v,
+        _ => fail StatisticsError.KindMismatch { expected: SeriesKind.Counter, actual: SeriesKind.Counter },
+    }
+    if total > std.u64.MAX - amount { fail StatisticsError.CounterOverflow }
+    let next = touch_entry(move entry, at_ns)
+    next.value = SeriesValue.Counter(total + amount)
+    r.series[index] = next
+}
+
+/// Adds `delta` to a cumulative f64 counter series. Deltas must be finite and
+/// non-negative; a negative delta is rejected as non-monotonic.
+pub fn MetricRegistry.add_float_counter(
+    mut r: MetricRegistry,
+    id: MetricId,
+    labels: LabelSet,
+    at_ns: u64,
+    delta: f64,
+) -> () fails { StatisticsError } {
+    if !std.f64.is_finite(delta) { fail StatisticsError.NonFinite }
+    if delta < 0.0 { fail StatisticsError.NegativeCounterDelta }
+    let index = entry_index(mut r, id, labels, SeriesKind.FloatCounter, at_ns)?
+    let entry = r.series[index].clone()
+    let total = match entry.value {
+        SeriesValue.FloatCounter(v) => v,
+        _ => 0.0,
+    }
+    let sum = total + delta
+    if !std.f64.is_finite(sum) { fail StatisticsError.NonFinite }
+    let next = touch_entry(move entry, at_ns)
+    next.value = SeriesValue.FloatCounter(sum)
+    r.series[index] = next
+}
+
+/// Sets a gauge series to a finite value at `at_ns`.
+pub fn MetricRegistry.set_gauge(
+    mut r: MetricRegistry,
+    id: MetricId,
+    labels: LabelSet,
+    at_ns: u64,
+    value: f64,
+) -> () fails { StatisticsError } {
+    if !std.f64.is_finite(value) { fail StatisticsError.NonFinite }
+    let index = entry_index(mut r, id, labels, SeriesKind.Gauge, at_ns)?
+    let entry = r.series[index].clone()
+    let next = touch_entry(move entry, at_ns)
+    next.value = SeriesValue.Gauge(value)
+    r.series[index] = next
+}
+
+/// Records one histogram observation.
+pub fn MetricRegistry.observe_histogram(
+    mut r: MetricRegistry,
+    id: MetricId,
+    labels: LabelSet,
+    at_ns: u64,
+    value: f64,
+) -> () fails { StatisticsError } {
+    if !std.f64.is_finite(value) { fail StatisticsError.NonFinite }
+    let index = entry_index(mut r, id, labels, SeriesKind.Histogram, at_ns)?
+    let entry = r.series[index].clone()
+    let hist = match entry.value {
+        SeriesValue.Histogram(h) => h,
+        _ => fail StatisticsError.KindMismatch { expected: SeriesKind.Histogram, actual: SeriesKind.Histogram },
+    }
+    let updated = hist.clone()
+    updated.observe(value)?
+    let next = touch_entry(move entry, at_ns)
+    next.value = SeriesValue.Histogram(updated)
+    r.series[index] = next
+}
+
+/// Removes a series, freeing its slot. Returns whether it existed.
+pub fn MetricRegistry.remove_series(mut r: MetricRegistry, key: SeriesKey) -> bool {
+    match find_series(r, key) {
+        Option.Some(index) => {
+            try { let _ = r.series.remove(index)? } catch { std.NotFound { .. } => () }
+            true
+        },
+        Option.None => false,
+    }
+}
+
+pub fn MetricRegistry.get(r: MetricRegistry, key: SeriesKey) -> Option<SeriesEntry> {
+    match find_series(r, key) {
+        Option.Some(index) => Option.Some(r.series[index].clone()),
+        Option.None => Option.None,
+    }
+}
+
+/// Series entries sorted by metric ID then label set (deterministic order).
+pub fn MetricRegistry.entries_sorted(r: MetricRegistry) -> Vec<SeriesEntry> {
+    let out: Vec<SeriesEntry> = r.series.clone()
+    out.sort_by(|a: SeriesEntry, b: SeriesEntry| -> std.Ordering {
+        compare_series_key(a.key.clone(), b.key.clone())
+    })
+    out
+}
+
+pub fn MetricRegistry.keys_sorted(r: MetricRegistry) -> Vec<SeriesKey> {
+    let out: Vec<SeriesKey> = Vec.with_capacity(r.series.len())
+    let i: u64 = 0
+    while i < r.series.len() {
+        out.push(r.series[i].key.clone())
+        i += 1
+    }
+    out.sort_by(|a: SeriesKey, b: SeriesKey| -> std.Ordering {
+        compare_series_key(a.clone(), b.clone())
+    })
+    out
+}
+
+/// Advances the process epoch, resetting all counters to zero and assigning
+/// fresh generations so rate/alert consumers detect the discontinuity.
+/// Returns the number of series touched. Epochs never move backwards.
+pub fn MetricRegistry.begin_epoch(mut r: MetricRegistry, epoch: u64) -> u64 {
+    if epoch <= r.epoch { return 0 }
+    r.epoch = epoch
+    let touched: u64 = 0
+    let i: u64 = 0
+    while i < r.series.len() {
+        let entry = r.series[i].clone()
+        let reset_value = match entry.value {
+            SeriesValue.Counter(_) => SeriesValue.Counter(0),
+            SeriesValue.FloatCounter(_) => SeriesValue.FloatCounter(0.0),
+            SeriesValue.Gauge(_) => entry.value.clone(),
+            SeriesValue.Histogram(_) => entry.value.clone(),
+        }
+        let generation = r.next_generation
+        r.next_generation = r.next_generation.wrapping_add(1)
+        r.series[i] = SeriesEntry {
+            key: entry.key,
+            value: reset_value,
+            updated_ns: entry.updated_ns,
+            updates: entry.updates,
+            generation: generation,
+            epoch: epoch,
+        }
+        touched += 1
+        i += 1
+    }
+    touched
+}
+
+/// Dual numeric view of a series value for rule readings and exports.
+pub fn series_value_as_f64(value: SeriesValue, reading: RuleReadingLite) -> Option<f64> {
+    match (value, reading) {
+        (SeriesValue.Counter(total), RuleReadingLite.Value) => Option.Some(total.to_f64()),
+        (SeriesValue.FloatCounter(total), RuleReadingLite.Value) => Option.Some(total),
+        (SeriesValue.Gauge(value), RuleReadingLite.Value) => Option.Some(value),
+        (SeriesValue.Histogram(hist), RuleReadingLite.Count) => Option.Some(hist.count.to_f64()),
+        (SeriesValue.Histogram(hist), RuleReadingLite.Percentile(p)) => hist.percentile(p),
+        _ => Option.None,
+    }
+}
+
+/// Small mirror of rule reading so registry stays usable without the rules module.
+@derive(Copy, Eq, Show)
+pub enum RuleReadingLite {
+    Value
+    Count
+    Percentile(u8)
+}
+
+pub fn cast_f64(v: u64) -> f64 { v.to_f64() }

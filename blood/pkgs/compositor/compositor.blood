@@ -1,0 +1,478 @@
+namespace freemix.compositor
+
+// ---------------------------------------------------------------------------
+// Deterministic CPU reference compositor. Pure, immutable plan in; RGBA8
+// premultiplied frame out. Row-band entry points allow disjoint parallel bands
+// because every band composes from scratch into its own rows.
+// ---------------------------------------------------------------------------
+
+fn default_output_format(width: u64, height: u64, inputs: [freemix.types.RawVideo]) -> freemix.types.VideoFormat {
+    let dims = freemix.types.VideoDimensions { width, height }
+    if inputs.len() > 0 {
+        return freemix.types.VideoFormat {
+            dims,
+            rate: inputs[0].format.rate,
+            pixel: .Rgba8,
+            scan: inputs[0].format.scan,
+            color: inputs[0].format.color,
+        }
+    }
+    freemix.types.VideoFormat {
+        dims,
+        rate: freemix.types.FPS_25,
+        pixel: .Rgba8,
+        scan: .Progressive,
+        color: freemix.types.BT709_LIMITED,
+    }
+}
+
+fn validate_inputs(plan: RenderPlan, inputs: [freemix.types.RawVideo]) -> () fails { CompositorError } {
+    for i in 0..inputs.len() {
+        let frame = inputs[i]
+        if frame.format.pixel != .Rgba8 {
+            fail CompositorError.UnsupportedPixelFormat { detail: "input frames must be Rgba8" }
+        }
+        let dims = frame.format.dims
+        if dims.width == 0u64 || dims.height == 0u64 {
+            fail CompositorError.UnsupportedPixelFormat { detail: "input frame has zero dimensions" }
+        }
+        let expected = dims.width * dims.height * 4u64
+        if frame.data.len() != expected {
+            fail CompositorError.BufferLayout { expected, actual: frame.data.len() }
+        }
+    }
+    for li in 0..plan.layers.len() {
+        let layer = plan.layers[li]
+        if layer.source_slot >= inputs.len() {
+            fail CompositorError.MissingSource { slot: layer.source_slot }
+        }
+        let dims = inputs[layer.source_slot].format.dims
+        if layer.crop is .Some(crop) {
+            if !crop.is_valid(dims.width, dims.height) {
+                fail CompositorError.InvalidCrop { layer: li }
+            }
+        }
+        validate_layer(li, layer)?
+    }
+}
+
+pub fn compose_band(
+    plan: RenderPlan,
+    inputs: [freemix.types.RawVideo],
+    mut band: [u8],
+    row_start: u64,
+    row_end: u64,
+) fails { CompositorError } {
+    validate_dimensions(plan.width, plan.height)?
+    validate_plan(plan)?
+    if row_start > row_end || row_end > plan.height {
+        fail CompositorError.InvalidRowRange { row_start, row_end, height: plan.height }
+    }
+    validate_inputs(plan, inputs)?
+    let rows = row_end - row_start
+    let expected = rows * plan.width * 4u64
+    if band.len() != expected {
+        fail CompositorError.BufferLayout { expected, actual: band.len() }
+    }
+    // Fill background for this band.
+    fill_band_background(plan, mut band, row_start, row_end)
+    for li in 0..plan.layers.len() {
+        let layer = plan.layers[li]
+        let opacity = opacity_u8(layer.opacity_bp)
+        if opacity == 0u8 { continue }
+        if layer.scale_width == 0u64 || layer.scale_height == 0u64 { continue }
+        let frame = inputs[layer.source_slot]
+        let src_region = match layer.crop {
+            .Some(c) => c,
+            .None => CropRect.new(0, 0, frame.format.dims.width, frame.format.dims.height),
+        }
+        let tilt = tilt_new(layer.transform(), layer.rotation_millidegrees)
+        match tilt {
+            .Some(t) => compose_tilted_layer_band(plan, layer, frame, src_region, opacity, t, mut band, row_start, row_end),
+            .None => compose_layer_band(plan, layer, frame, src_region, opacity, mut band, row_start, row_end),
+        }
+    }
+    draw_guide_outlines_band(plan, mut band, row_start, row_end)
+    draw_center_cross_band(plan, mut band, row_start, row_end)
+}
+
+fn fill_band_background(plan: RenderPlan, mut band: [u8], row_start: u64, row_end: u64) {
+    let bg = plan.background
+    let row_bytes = plan.width * 4u64
+    let y = row_start
+    while y < row_end {
+        let base = (y - row_start) * row_bytes
+        let x = 0u64
+        while x < plan.width {
+            set_pixel_at(mut band, base + x * 4u64, bg)
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
+fn source_prepared_pixel(
+    layer: LayerSpec,
+    frame: freemix.types.RawVideo,
+    src_region: CropRect,
+    local_x: u64,
+    local_y: u64,
+) -> Rgba8 {
+    let src_x = src_region.x + local_x
+    let src_y = src_region.y + local_y
+    let width = frame.format.dims.width
+    let offset = (src_y * width + src_x) * 4u64
+    let raw = pixel_at(frame.data, offset)
+    let matte_coverage = match layer.matte {
+        .Some(matte) => matte.coverage(local_x, local_y, src_region.width, src_region.height),
+        .None => 255u8,
+    }
+    prepare_source_pixel(
+        raw,
+        layer.key,
+        layer.mask,
+        matte_coverage,
+        layer.alpha_mode,
+        local_x,
+        local_y,
+    )
+}
+
+fn sample_nearest_scaled(
+    layer: LayerSpec,
+    frame: freemix.types.RawVideo,
+    src_region: CropRect,
+    scaled_x: u64,
+    scaled_y: u64,
+) -> Rgba8 {
+    let local_x = scaled_x * src_region.width / layer.scale_width
+    let local_y = scaled_y * src_region.height / layer.scale_height
+    let cx = if local_x >= src_region.width { src_region.width - 1u64 } else { local_x }
+    let cy = if local_y >= src_region.height { src_region.height - 1u64 } else { local_y }
+    source_prepared_pixel(layer, frame, src_region, cx, cy)
+}
+
+fn sample_bilinear_scaled(
+    layer: LayerSpec,
+    frame: freemix.types.RawVideo,
+    src_region: CropRect,
+    scaled_x: u64,
+    scaled_y: u64,
+) -> Rgba8 {
+    let raw_x = ((scaled_x * 2u64 + 1u64) * src_region.width * 128u64) / layer.scale_width
+    let raw_y = ((scaled_y * 2u64 + 1u64) * src_region.height * 128u64) / layer.scale_height
+    let qx0 = if raw_x >= 128u64 { raw_x - 128u64 } else { 0u64 }
+    let qy0 = if raw_y >= 128u64 { raw_y - 128u64 } else { 0u64 }
+    let max_x = (src_region.width - 1u64) * 256u64
+    let max_y = (src_region.height - 1u64) * 256u64
+    let qx = if qx0 > max_x { max_x } else { qx0 }
+    let qy = if qy0 > max_y { max_y } else { qy0 }
+    let x0 = qx >> 8u32
+    let y0 = qy >> 8u32
+    let fx = qx & 255u64
+    let fy = qy & 255u64
+    let x1 = if x0 + 1u64 < src_region.width { x0 + 1u64 } else { x0 }
+    let y1 = if y0 + 1u64 < src_region.height { y0 + 1u64 } else { y0 }
+    let p00 = source_prepared_pixel(layer, frame, src_region, x0, y0)
+    let p10 = source_prepared_pixel(layer, frame, src_region, x1, y0)
+    let p01 = source_prepared_pixel(layer, frame, src_region, x0, y1)
+    let p11 = source_prepared_pixel(layer, frame, src_region, x1, y1)
+    bilinear_mix(p00, p10, p01, p11, fx, fy)
+}
+
+fn sample_scaled(
+    layer: LayerSpec,
+    frame: freemix.types.RawVideo,
+    src_region: CropRect,
+    scaled_x: u64,
+    scaled_y: u64,
+) -> Rgba8 {
+    match layer.sampling {
+        .Nearest => sample_nearest_scaled(layer, frame, src_region, scaled_x, scaled_y),
+        .Bilinear => sample_bilinear_scaled(layer, frame, src_region, scaled_x, scaled_y),
+    }
+}
+
+fn border_hit(layer: LayerSpec, rx: u64, ry: u64, fw: u64, fh: u64) -> bool {
+    let thickness = layer.inset_border_width
+    if thickness == 0u64 { return false }
+    rx < thickness || fw - rx <= thickness || ry < thickness || fh - ry <= thickness
+}
+
+fn footprint_tap_pixel(
+    layer: LayerSpec,
+    frame: freemix.types.RawVideo,
+    src_region: CropRect,
+    px: i64,
+    py: i64,
+    fw: u64,
+    fh: u64,
+) -> Rgba8 {
+    if px < 0i64 || py < 0i64 || px >= fw.to_i64() || py >= fh.to_i64() {
+        return Rgba8.transparent()
+    }
+    let rx = px.to_u64()
+    let ry = py.to_u64()
+    if border_hit(layer, rx, ry, fw, fh) {
+        return Rgba8.new(255, 255, 255, 255)
+    }
+    let scaled = inverse_quarter_turn(rx, ry, layer.scale_width, layer.scale_height, layer.rotation)
+    sample_scaled(layer, frame, src_region, scaled.0, scaled.1)
+}
+
+fn write_blended(mut band: [u8], offset: u64, source: Rgba8, layer: LayerSpec) {
+    if source.a == 0u8 && source.r == 0u8 && source.g == 0u8 && source.b == 0u8 { return }
+    let dest = pixel_at(band, offset)
+    let blended = blend_pixel(source, dest, layer.blend_mode)
+    set_pixel_at(mut band, offset, blended)
+}
+
+fn compose_layer_band(
+    plan: RenderPlan,
+    layer: LayerSpec,
+    frame: freemix.types.RawVideo,
+    src_region: CropRect,
+    opacity: u8,
+    mut band: [u8],
+    row_start: u64,
+    row_end: u64,
+) {
+    let tx = layer.translation_x
+    let ty = layer.translation_y
+    let fp = layer.transform().footprint()
+    let fw = fp.0
+    let fh = fp.1
+    let right = tx + fw.to_i64()
+    let bottom = ty + fh.to_i64()
+    let x_start_i = if tx > 0i64 { tx } else { 0i64 }
+    let x_end_i = if right < plan.width.to_i64() { right } else { plan.width.to_i64() }
+    let y_start_i = if ty > row_start.to_i64() { ty } else { row_start.to_i64() }
+    let y_end_i = if bottom < row_end.to_i64() { bottom } else { row_end.to_i64() }
+    if x_start_i >= x_end_i || y_start_i >= y_end_i { return }
+    let y = y_start_i
+    while y < y_end_i {
+        let ry = (y - ty).to_u64()
+        let x_start = x_start_i.to_u64()
+        let x_end = x_end_i.to_u64()
+        let x = x_start
+        while x < x_end {
+            let rx = (x.to_i64() - tx).to_u64()
+            let pixel = Rgba8.transparent()
+            if border_hit(layer, rx, ry, fw, fh) {
+                pixel = Rgba8.new(255, 255, 255, 255)
+            } else {
+                let scaled = inverse_quarter_turn(rx, ry, layer.scale_width, layer.scale_height, layer.rotation)
+                pixel = sample_scaled(layer, frame, src_region, scaled.0, scaled.1)
+            }
+            if opacity < 255u8 {
+                pixel = with_opacity_premultiplied(pixel, opacity)
+            }
+            let offset = ((y.to_u64() - row_start) * plan.width + x) * 4u64
+            write_blended(mut band, offset, pixel, layer)
+            x += 1u64
+        }
+        y += 1i64
+    }
+}
+
+fn compose_tilted_layer_band(
+    plan: RenderPlan,
+    layer: LayerSpec,
+    frame: freemix.types.RawVideo,
+    src_region: CropRect,
+    opacity: u8,
+    tilt: Tilt,
+    mut band: [u8],
+    row_start: u64,
+    row_end: u64,
+) {
+    let x_start_i = if tilt.x0 > 0i64 { tilt.x0 } else { 0i64 }
+    let x_end_i = if tilt.x1 < plan.width.to_i64() { tilt.x1 } else { plan.width.to_i64() }
+    let y_start_i = if tilt.y0 > row_start.to_i64() { tilt.y0 } else { row_start.to_i64() }
+    let y_end_i = if tilt.y1 < row_end.to_i64() { tilt.y1 } else { row_end.to_i64() }
+    if x_start_i >= x_end_i || y_start_i >= y_end_i { return }
+    let y = y_start_i
+    while y < y_end_i {
+        let x = x_start_i
+        while x < x_end_i {
+            let q = tilt.source_q8(x, y)
+            let col = floor_div_256(q.0)
+            let row = floor_div_256(q.1)
+            let fx = (q.0 & 255i64).to_u64()
+            let fy = (q.1 & 255i64).to_u64()
+            if col >= -1i64 && row >= -1i64 && col < tilt.width.to_i64() && row < tilt.height.to_i64() {
+                let p00 = footprint_tap_pixel(layer, frame, src_region, col, row, tilt.width, tilt.height)
+                let p10 = footprint_tap_pixel(layer, frame, src_region, col + 1i64, row, tilt.width, tilt.height)
+                let p01 = footprint_tap_pixel(layer, frame, src_region, col, row + 1i64, tilt.width, tilt.height)
+                let p11 = footprint_tap_pixel(layer, frame, src_region, col + 1i64, row + 1i64, tilt.width, tilt.height)
+                let pixel = bilinear_mix(p00, p10, p01, p11, fx, fy)
+                if opacity < 255u8 {
+                    pixel = with_opacity_premultiplied(pixel, opacity)
+                }
+                let offset = ((y.to_u64() - row_start) * plan.width + x.to_u64()) * 4u64
+                write_blended(mut band, offset, pixel, layer)
+            }
+            x += 1i64
+        }
+        y += 1i64
+    }
+}
+
+fn floor_div_256(v: i64) -> i64 {
+    if v >= 0i64 {
+        v / 256i64
+    } else {
+        0i64 - ((0i64 - v + 255i64) / 256i64)
+    }
+}
+
+/// Validates and composes the full frame into a fresh `freemix.types.RawVideo`.
+pub fn compose_cpu(plan: RenderPlan, inputs: [freemix.types.RawVideo]) -> freemix.types.RawVideo fails { CompositorError } {
+    validate_dimensions(plan.width, plan.height)?
+    validate_plan(plan)?
+    let total = plan.width * plan.height * 4u64
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(total)
+    for _ in 0..total { bytes.push(0u8) }
+    let format = default_output_format(plan.width, plan.height, inputs)
+    let frame = freemix.types.RawVideo {
+        data: bytes,
+        format,
+        pts_ns: 0,
+        duration_ns: format.rate.frame_ns(),
+        keyframe: true,
+    }
+    compose_rows_cpu(plan, inputs, mut frame, 0u64, plan.height)?
+    frame
+}
+
+/// Alias for callers that want the pure entry point named `compose`.
+pub fn compose(plan: RenderPlan, inputs: [freemix.types.RawVideo]) -> freemix.types.RawVideo fails { CompositorError } {
+    compose_cpu(plan, inputs)?
+}
+
+/// Composes into an existing frame after validating its geometry and layout.
+pub fn compose_into(
+    plan: RenderPlan,
+    inputs: [freemix.types.RawVideo],
+    mut dst: freemix.types.RawVideo,
+) fails { CompositorError } {
+    compose_rows_cpu(plan, inputs, mut dst, 0u64, plan.height)?
+}
+
+/// Composes only rows `[row_start, row_end)` of an existing output frame.
+/// Disjoint row ranges may run concurrently on separate threads.
+pub fn compose_rows_cpu(
+    plan: RenderPlan,
+    inputs: [freemix.types.RawVideo],
+    mut dst: freemix.types.RawVideo,
+    row_start: u64,
+    row_end: u64,
+) fails { CompositorError } {
+    validate_plan(plan)?
+    if dst.format.pixel != .Rgba8 {
+        fail CompositorError.UnsupportedPixelFormat { detail: "destination frame must be Rgba8" }
+    }
+    let dims = dst.format.dims
+    if dims.width != plan.width || dims.height != plan.height {
+        fail CompositorError.DimensionMismatch {
+            expected_width: plan.width,
+            expected_height: plan.height,
+            actual_width: dims.width,
+            actual_height: dims.height,
+        }
+    }
+    if row_start > row_end || row_end > plan.height {
+        fail CompositorError.InvalidRowRange { row_start, row_end, height: plan.height }
+    }
+    let row_bytes = plan.width * 4u64
+    let start = row_start * row_bytes
+    let end = row_end * row_bytes
+    let expected = plan.width * plan.height * 4u64
+    if dst.data.len() != expected {
+        fail CompositorError.BufferLayout { expected, actual: dst.data.len() }
+    }
+    let band: [u8] = dst.data.slice_mut(start, end)
+    compose_band(plan, inputs, mut band, row_start, row_end)?
+}
+
+/// Convenience alias for `compose_rows_cpu`.
+pub fn compose_rows(
+    plan: RenderPlan,
+    inputs: [freemix.types.RawVideo],
+    mut dst: freemix.types.RawVideo,
+    row_start: u64,
+    row_end: u64,
+) fails { CompositorError } {
+    compose_rows_cpu(plan, inputs, mut dst, row_start, row_end)?
+}
+
+// ---------------------------------------------------------------------------
+// Compositor service and layers.
+// ---------------------------------------------------------------------------
+
+pub service Compositor default Compositor.Memory {
+    fn compose(plan: RenderPlan, inputs: Vec<freemix.types.RawVideo>) -> freemix.types.RawVideo fails { CompositorError }
+    fn compose_rows(
+        plan: RenderPlan,
+        inputs: Vec<freemix.types.RawVideo>,
+        row_start: u64,
+        row_end: u64,
+        mut dst: freemix.types.RawVideo,
+    ) fails { CompositorError }
+    fn frames_composed() -> u64
+}
+
+/// Stateless deterministic CPU reference layer.
+pub layer Compositor.Cpu: Compositor {
+    fn compose(plan: RenderPlan, inputs: Vec<freemix.types.RawVideo>) -> freemix.types.RawVideo fails { CompositorError } {
+        compose_cpu(plan, inputs)?
+    }
+    fn compose_rows(
+        plan: RenderPlan,
+        inputs: Vec<freemix.types.RawVideo>,
+        row_start: u64,
+        row_end: u64,
+        mut dst: freemix.types.RawVideo,
+    ) fails { CompositorError } {
+        compose_rows_cpu(plan, inputs, mut dst, row_start, row_end)?
+    }
+    fn frames_composed() -> u64 { 0u64 }
+}
+
+/// Default layer: composes on the CPU reference path and counts frames.
+pub layer Compositor.Memory: Compositor {
+    let frames: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn compose(plan: RenderPlan, inputs: Vec<freemix.types.RawVideo>) -> freemix.types.RawVideo fails { CompositorError } {
+        let out = compose_cpu(plan, inputs)?
+        frames.with { mut f => f += 1u64 }
+        out
+    }
+    fn compose_rows(
+        plan: RenderPlan,
+        inputs: Vec<freemix.types.RawVideo>,
+        row_start: u64,
+        row_end: u64,
+        mut dst: freemix.types.RawVideo,
+    ) fails { CompositorError } {
+        compose_rows_cpu(plan, inputs, mut dst, row_start, row_end)?
+        frames.with { mut f => f += 1u64 }
+    }
+    fn frames_composed() -> u64 {
+        frames.with { mut f => f }
+    }
+}
+
+pub bundle CompositorBundle = { Compositor.Cpu }
+
+pub bundle CompositorMemory = { Compositor.Memory }
+
+/// Renders a plan and presents it through `freemix.caps.VideoOut`.
+pub fn render_and_present(
+    output: u64,
+    plan: RenderPlan,
+    inputs: Vec<freemix.types.RawVideo>,
+) needs { Compositor, freemix.caps.VideoOut } fails { CompositorError, freemix.caps.SinkError } {
+    let frame = Compositor.compose(plan, inputs)?
+    freemix.caps.VideoOut.present(output, frame)?
+    ()
+}

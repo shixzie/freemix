@@ -1,0 +1,521 @@
+namespace freemix.server
+
+/// Browser control WebSocket subprotocol offered by the gateway.
+pub const WEB_CONTROL_SUBPROTOCOL: str = "freemix.control.v1"
+/// Prefix of the bearer WebSocket subprotocol used by browser pages.
+pub const WEB_BEARER_SUBPROTOCOL_PREFIX: str = "freemix.bearer."
+pub const MAX_WEB_HOST_BYTES: u64 = 255
+pub const MAX_WEB_TOKEN_BYTES: u64 = 256
+
+/// How a gateway upgrade presented its bearer token, ported from
+/// fm-daemon-web's `presented_token`.
+@derive(Eq, Show)
+pub enum WebTokenPresentation {
+    Header { token: str }
+    Subprotocol { token: str }
+    Malformed
+    Missing
+}
+
+/// The sanitized `Host` header authority (`host[:port]`), or `None` when it
+/// carries forbidden bytes or exceeds 255 bytes.
+pub fn sanitized_web_host(value: str) -> Option<str> {
+    let trimmed = std.text.trim(value)
+    if trimmed.len() == 0 || trimmed.len() > MAX_WEB_HOST_BYTES {
+        return .None
+    }
+    for i in 0..trimmed.len() {
+        let b = std.text.byte(trimmed, i)
+        let alnum = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+        let allowed = alnum || b == '.' || b == '-' || b == ':' || b == '[' || b == ']'
+        if !allowed {
+            return .None
+        }
+    }
+    .Some(trimmed.clone())
+}
+
+priv fn valid_web_port(port: str) -> bool {
+    if port.len() == 0 || port.len() > 5 {
+        return false
+    }
+    for i in 0..port.len() {
+        let b = std.text.byte(port, i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn web_host_name(authority: str) -> Option<str> {
+    if std.text.starts_with(authority, "[") {
+        let close: Option<u64> = .None
+        let i: u64 = 1
+        while i < authority.len() {
+            if std.text.byte(authority, i) == ']' {
+                close = .Some(i)
+                break
+            }
+            i += 1
+        }
+        let end = match close {
+            .Some(index) => index,
+            .None => return .None,
+        }
+        let address: str = authority[1..end].clone()
+        let rest: str = authority[(end + 1)..authority.len()].clone()
+        if rest.len() == 0 {
+            return .Some(address)
+        }
+        if !std.text.starts_with(rest, ":") {
+            return .None
+        }
+        let port: str = rest[1..rest.len()].clone()
+        if valid_web_port(port) {
+            .Some(address)
+        } else {
+            .None
+        }
+    } else {
+        let colon: Option<u64> = .None
+        let i: u64 = 0
+        while i < authority.len() {
+            if std.text.byte(authority, i) == ':' {
+                colon = .Some(i)
+                break
+            }
+            i += 1
+        }
+        match colon {
+            .None => .Some(authority.clone()),
+            .Some(index) => {
+                let port: str = authority[(index + 1)..authority.len()].clone()
+                let colon_ok = true
+                let j: u64 = index + 1
+                while j < authority.len() {
+                    if std.text.byte(authority, j) == ':' {
+                        colon_ok = false
+                    }
+                    j += 1
+                }
+                if colon_ok && valid_web_port(port) {
+                    .Some(authority[0..index].clone())
+                } else {
+                    .None
+                }
+            }
+        }
+    }
+}
+
+priv fn web_eq_ignore_case(left: str, right: str) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        let a = std.text.byte(left, i)
+        let b = std.text.byte(right, i)
+        let al = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+        let bl = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if al != bl {
+            return false
+        }
+    }
+    true
+}
+
+priv fn web_starts_with_ignore_case(text: str, prefix: str) -> bool {
+    if prefix.len() > text.len() {
+        return false
+    }
+    let head: str = text[0..prefix.len()].clone()
+    web_eq_ignore_case(head, prefix)
+}
+
+priv fn is_ipv4_literal(text: str) -> bool {
+    let dots: u64 = 0
+    let parts: u64 = 1
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if b == '.' {
+            dots += 1
+            parts += 1
+        } else if b < '0' || b > '9' {
+            return false
+        }
+    }
+    if dots != 3 || parts != 4 {
+        return false
+    }
+    let i: u64 = 0
+    let segment_len: u64 = 0
+    let value: u64 = 0
+    while i <= text.len() {
+        let at_end = i == text.len()
+        let dot = !at_end && std.text.byte(text, i) == '.'
+        if at_end || dot {
+            if segment_len == 0 || segment_len > 3 || value > 255 {
+                return false
+            }
+            segment_len = 0
+            value = 0
+        } else {
+            segment_len += 1
+            value = value * 10 + (std.text.byte(text, i) - '0').to_u64()
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_ip_literal(name: str) -> bool {
+    let has_colon = false
+    for i in 0..name.len() {
+        let b = std.text.byte(name, i)
+        if b == ':' {
+            has_colon = true
+        }
+    }
+    if has_colon {
+        if name.len() == 0 {
+            return false
+        }
+        for i in 0..name.len() {
+            let b = std.text.byte(name, i)
+            let hex = (b >= '0' && b <= '9')
+                || (b >= 'a' && b <= 'f')
+                || (b >= 'A' && b <= 'F')
+            if !hex && b != ':' && b != '.' && b != '%' {
+                return false
+            }
+        }
+        return true
+    }
+    is_ipv4_literal(name)
+}
+
+priv fn trim_trailing_dot(name: str) -> str {
+    let end = name.len()
+    while end > 0 && std.text.byte(name, end - 1) == '.' {
+        end -= 1
+    }
+    name[0..end].clone()
+}
+
+/// DNS-rebinding defence: only IP literals, `localhost`, and the operator's
+/// `--web-host` names are served.
+pub fn web_host_allowed(host: str, extra_names: Vec<str>) -> bool {
+    let authority = match sanitized_web_host(host) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let name = match web_host_name(authority) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let trimmed = trim_trailing_dot(name)
+    let lowered = std.text.ascii_lower_str(trimmed)
+    if is_ip_literal(lowered) || lowered == "localhost" {
+        return true
+    }
+    for extra in extra_names {
+        let extra_trimmed = trim_trailing_dot(extra)
+        if web_eq_ignore_case(lowered, extra_trimmed) {
+            return true
+        }
+    }
+    false
+}
+
+/// Same-origin rule for browser requests: `Origin` must be
+/// `<scheme>://<Host>`. A request without `Origin` is not browser-originated
+/// and passes unless `require` is true.
+pub fn web_same_origin(
+    host: Option<str>,
+    origin: Option<str>,
+    tls: bool,
+    require: bool,
+) -> bool {
+    let origin_value = match origin {
+        .None => return !require,
+        .Some(value) => value,
+    }
+    let host_value = match host {
+        .None => return false,
+        .Some(value) => value,
+    }
+    let sanitized = match sanitized_web_host(host_value) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let scheme = if tls { "https://" } else { "http://" }
+    if !std.text.starts_with(origin_value, scheme) {
+        return false
+    }
+    let authority: str = origin_value[scheme.len()..origin_value.len()].clone()
+    web_eq_ignore_case(authority, sanitized)
+}
+
+/// The DNS name an HTTPS answer may pin with HSTS: no IP literals, no
+/// `localhost`, and no `.localhost` names.
+pub fn web_strict_transport_host(host: str) -> Option<str> {
+    let authority = match sanitized_web_host(host) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let name = match web_host_name(authority) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let trimmed = trim_trailing_dot(name)
+    let lowered = std.text.ascii_lower_str(trimmed)
+    let pinnable = lowered.len() > 0
+        && !is_ip_literal(lowered)
+        && lowered != "localhost"
+        && !std.text.ends_with(lowered, ".localhost")
+    if pinnable {
+        .Some(lowered)
+    } else {
+        .None
+    }
+}
+
+/// Complete Host/Origin/HSTS policy for a gateway's configured host names.
+@derive(Eq, Hash, Show, std.Json)
+pub struct WebHostPolicy {
+    pub allowed_names: Vec<str>,
+}
+
+pub fn WebHostPolicy.new(allowed_names: Vec<str>) -> WebHostPolicy {
+    WebHostPolicy { allowed_names: allowed_names.clone() }
+}
+
+pub fn WebHostPolicy.allows_host(policy: WebHostPolicy, host: str) -> bool {
+    web_host_allowed(host, policy.allowed_names.clone())
+}
+
+pub fn WebHostPolicy.same_origin(
+    policy: WebHostPolicy,
+    host: Option<str>,
+    origin: Option<str>,
+    tls: bool,
+    require: bool,
+) -> bool {
+    let _ = policy
+    web_same_origin(host, origin, tls, require)
+}
+
+pub fn WebHostPolicy.strict_transport_host(
+    policy: WebHostPolicy,
+    host: str,
+) -> Option<str> {
+    let _ = policy
+    web_strict_transport_host(host)
+}
+
+/// Unpadded RFC 4648 base64url.
+pub fn web_base64url_encode(bytes: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out = std.bytes.Bytes.with_capacity((bytes.len() * 4 + 2) / 3)
+    let i: u64 = 0
+    while i + 3 <= bytes.len() {
+        let value: u32 = (bytes[i].to_u32() << 16)
+            | (bytes[i + 1].to_u32() << 8)
+            | bytes[i + 2].to_u32()
+        out.push_byte(std.text.byte(alphabet, ((value >> 18) & 0x3fu32).to_u64()))
+        out.push_byte(std.text.byte(alphabet, ((value >> 12) & 0x3fu32).to_u64()))
+        out.push_byte(std.text.byte(alphabet, ((value >> 6) & 0x3fu32).to_u64()))
+        out.push_byte(std.text.byte(alphabet, (value & 0x3fu32).to_u64()))
+        i += 3
+    }
+    let remaining = bytes.len() - i
+    if remaining == 1 {
+        let value: u32 = bytes[i].to_u32() << 16
+        out.push_byte(std.text.byte(alphabet, ((value >> 18) & 0x3fu32).to_u64()))
+        out.push_byte(std.text.byte(alphabet, ((value >> 12) & 0x3fu32).to_u64()))
+    } else if remaining == 2 {
+        let value: u32 = (bytes[i].to_u32() << 16) | (bytes[i + 1].to_u32() << 8)
+        out.push_byte(std.text.byte(alphabet, ((value >> 18) & 0x3fu32).to_u64()))
+        out.push_byte(std.text.byte(alphabet, ((value >> 12) & 0x3fu32).to_u64()))
+        out.push_byte(std.text.byte(alphabet, ((value >> 6) & 0x3fu32).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn web_sextet(byte: u8) -> Option<u32> {
+    if byte >= 'A' && byte <= 'Z' {
+        .Some((byte - 'A').to_u32())
+    } else if byte >= 'a' && byte <= 'z' {
+        .Some((byte - 'a' + 26u8).to_u32())
+    } else if byte >= '0' && byte <= '9' {
+        .Some((byte - '0' + 52u8).to_u32())
+    } else if byte == '-' {
+        .Some(62u32)
+    } else if byte == '_' {
+        .Some(63u32)
+    } else {
+        .None
+    }
+}
+
+/// Decodes unpadded base64url and accepts only the canonical encoding.
+pub fn web_base64url_decode(text: str) -> Option<Vec<u8>> {
+    if text.len() % 4 == 1 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(text.len() * 3 / 4)
+    let i: u64 = 0
+    while i < text.len() {
+        let remaining = text.len() - i
+        let chunk_len = if remaining >= 4 { 4 } else { remaining }
+        let value: u32 = 0
+        for k in 0..chunk_len {
+            let byte = std.text.byte(text, i + k)
+            match web_sextet(byte) {
+                .Some(sextet) => {
+                    let shift = (18u64 - 6 * k).to_u32()
+                    value |= sextet << shift
+                }
+                .None => return .None,
+            }
+        }
+        if chunk_len == 4 {
+            out.push(((value >> 16) & 0xffu32).to_u8())
+            out.push(((value >> 8) & 0xffu32).to_u8())
+            out.push((value & 0xffu32).to_u8())
+        } else if chunk_len == 3 {
+            out.push(((value >> 16) & 0xffu32).to_u8())
+            out.push(((value >> 8) & 0xffu32).to_u8())
+        } else if chunk_len == 2 {
+            out.push(((value >> 16) & 0xffu32).to_u8())
+        } else {
+            return .None
+        }
+        i += chunk_len
+    }
+    if web_base64url_encode(out.view_of()) == text {
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+/// Extracts the bearer token from an `Authorization` header.
+pub fn web_bearer_header_token(value: str) -> Option<str> {
+    if !std.text.starts_with(value, "Bearer ") {
+        return .None
+    }
+    let token: str = value[7..value.len()].clone()
+    if token.len() == 0 || token.len() > MAX_WEB_TOKEN_BYTES {
+        return .None
+    }
+    for i in 0..token.len() {
+        let b = std.text.byte(token, i)
+        if b < 0x21 || b > 0x7e {
+            return .None
+        }
+    }
+    .Some(token)
+}
+
+/// A browser page carries its token as exactly one
+/// `freemix.bearer.<base64url(token)>` subprotocol.
+pub fn web_bearer_subprotocol_token(protocol: str) -> Option<str> {
+    if !std.text.starts_with(protocol, WEB_BEARER_SUBPROTOCOL_PREFIX) {
+        return .None
+    }
+    let encoded: str = protocol[WEB_BEARER_SUBPROTOCOL_PREFIX.len()..protocol.len()].clone()
+    let decoded = match web_base64url_decode(encoded) {
+        .Some(bytes) => bytes,
+        .None => return .None,
+    }
+    let text = match (try std.text.from_utf8(decoded)) {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    if text.len() == 0 || text.len() > MAX_WEB_TOKEN_BYTES {
+        return .None
+    }
+    .Some(text)
+}
+
+/// Resolves the token presented on a WebSocket upgrade: an `Authorization`
+/// header wins; otherwise exactly one bearer subprotocol is decoded.
+pub fn presented_web_token(
+    authorization: Option<str>,
+    offered_subprotocols: Vec<str>,
+) -> WebTokenPresentation {
+    match authorization {
+        .Some(value) => {
+            if !std.text.starts_with(value, "Bearer ") {
+                return WebTokenPresentation.Malformed
+            }
+            let token: str = value[7..value.len()].clone()
+            WebTokenPresentation.Header { token }
+        }
+        .None => {
+            let found: Option<str> = .None
+            let count: u64 = 0
+            for protocol in offered_subprotocols {
+                if std.text.starts_with(protocol, WEB_BEARER_SUBPROTOCOL_PREFIX) {
+                    count += 1
+                    found = Option.Some(protocol.clone())
+                }
+            }
+            if count == 0 {
+                return WebTokenPresentation.Missing
+            }
+            if count > 1 {
+                return WebTokenPresentation.Malformed
+            }
+            let protocol = match found {
+                .Some(value) => value,
+                .None => return WebTokenPresentation.Missing,
+            }
+            match web_bearer_subprotocol_token(protocol) {
+                .Some(token) => WebTokenPresentation.Subprotocol { token },
+                .None => WebTokenPresentation.Malformed,
+            }
+        }
+    }
+}
+
+/// Maps a paired web device role to its protocol session role ceiling.
+pub fn web_device_role_to_protocol_role(
+    role: freemix.protocol.WebDeviceRole,
+) -> freemix.protocol.Role {
+    match role {
+        .Viewer => .Viewer,
+        .Audio => .Audio,
+        .Operator => .Operator,
+        .Graphics => .Graphics,
+    }
+}
+
+pub fn web_device_role_grant(
+    role: freemix.protocol.WebDeviceRole,
+    principal_id: u64,
+) -> RoleGrant {
+    RoleGrant {
+        principal_id,
+        max_role: web_device_role_to_protocol_role(role),
+    }
+}
+
+/// Web access management policy: only a raw control session holding
+/// `manage_users` may manage pairing/revocation; a web session is refused.
+pub fn web_access_refusal(
+    is_web_session: bool,
+    can_manage_users: bool,
+) -> Option<freemix.protocol.WebAccessRefusal> {
+    if is_web_session {
+        .Some(freemix.protocol.WebAccessRefusal.WebSession)
+    } else if !can_manage_users {
+        .Some(freemix.protocol.WebAccessRefusal.PermissionDenied)
+    } else {
+        .None
+    }
+}

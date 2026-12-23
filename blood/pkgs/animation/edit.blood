@@ -1,0 +1,532 @@
+/// Atomic keyframe edits: insert, remove, move, retime, stretch, easing, copy/paste.
+namespace freemix.animation
+
+/// One keyframe, identified by its track and frame.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct KeyRef<T> {
+    pub track: TrackKey<T>
+    pub frame: u32,
+}
+
+/// A set of selected keyframes.
+@derive(Eq, Show)
+pub struct KeySelection<T> {
+    pub keys: Vec<KeyRef<T>>
+}
+
+pub fn KeySelection.new<T: Copy + Ord>() -> KeySelection<T> {
+    KeySelection { keys: Vec.new<KeyRef<T>>() }
+}
+
+priv fn same_target<T: Ord>(a: T, b: T) -> bool {
+    !(a < b) && !(b < a)
+}
+
+pub fn KeySelection.contains<T: Copy + Ord>(s: KeySelection<T>, track: TrackKey<T>, frame: u32) -> bool {
+    let i: u64 = 0
+    while i < s.keys.len() {
+        let k = s.keys[i]
+        if k.frame == frame && same_target(k.track.target, track.target)
+            && k.track.phase == track.phase && k.track.property == track.property
+        {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn KeySelection.insert<T: Copy + Ord>(mut s: KeySelection<T>, track: TrackKey<T>, frame: u32) -> bool {
+    if s.contains(track, frame) { return false }
+    s.keys.push(KeyRef { track: TrackKey.new(track.target, track.phase, track.property), frame })
+    true
+}
+
+pub fn KeySelection.remove<T: Copy + Ord>(mut s: KeySelection<T>, track: TrackKey<T>, frame: u32) -> bool {
+    let i: u64 = 0
+    while i < s.keys.len() {
+        let k = s.keys[i]
+        if k.frame == frame && same_target(k.track.target, track.target)
+            && k.track.phase == track.phase && k.track.property == track.property
+        {
+            let removed: Option<KeyRef<T>> = try { Option.Some(s.keys.remove(i)?) } catch { std.NotFound {} => Option.None }
+            return removed is .Some(_)
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn KeySelection.len<T: Copy + Ord>(s: KeySelection<T>) -> u64 { s.keys.len() }
+
+pub fn KeySelection.is_empty<T: Copy + Ord>(s: KeySelection<T>) -> bool { s.keys.len() == 0 }
+
+pub fn KeySelection.to_vec<T: Copy + Ord>(s: KeySelection<T>) -> Vec<KeyRef<T>> {
+    let out: Vec<KeyRef<T>> = Vec.with_capacity(s.keys.len())
+    for i in 0..s.keys.len() {
+        out.push(s.keys[i].clone())
+    }
+    out
+}
+
+/// The earliest selected frame.
+pub fn KeySelection.first_frame<T: Copy + Ord>(s: KeySelection<T>) -> Option<u32> {
+    let out: Option<u32> = Option.None
+    for i in 0..s.keys.len() {
+        let frame = s.keys[i].frame
+        if out is .Some(current) {
+            if frame < current { out = Option.Some(frame) }
+        } else {
+            out = Option.Some(frame)
+        }
+    }
+    out
+}
+
+/// The latest selected frame.
+pub fn KeySelection.last_frame<T: Copy + Ord>(s: KeySelection<T>) -> Option<u32> {
+    let out: Option<u32> = Option.None
+    for i in 0..s.keys.len() {
+        let frame = s.keys[i].frame
+        if out is .Some(current) {
+            if frame > current { out = Option.Some(frame) }
+        } else {
+            out = Option.Some(frame)
+        }
+    }
+    out
+}
+
+/// One copied keyframe, relative to the earliest copied frame.
+@derive(Copy, Eq, Show)
+pub struct ClipboardKey<T> {
+    pub target: T
+    pub property: Property
+    pub offset: u32
+    pub value: Value
+    pub easing: Easing,
+}
+
+/// Copied keyframes, pasteable at any frame of either phase.
+@derive(Eq, Show)
+pub struct KeyClipboard<T> {
+    pub keys: Vec<ClipboardKey<T>>
+}
+
+pub fn KeyClipboard.new<T: Copy + Ord>() -> KeyClipboard<T> {
+    KeyClipboard { keys: Vec.new<ClipboardKey<T>>() }
+}
+
+pub fn KeyClipboard.len<T>(c: KeyClipboard<T>) -> u64 { c.keys.len() }
+
+/// An edit the timeline editor can apply atomically.
+pub enum AnimationEdit<T> {
+    SetKey { track: TrackKey<T>, key: Keyframe<Value> }
+    RemoveKeys(KeySelection<T>)
+    MoveKeys { selection: KeySelection<T>, delta: i64 }
+    StretchPhase { phase: Phase, frames: u32 }
+    SetPhaseFrames { phase: Phase, frames: u32 }
+    RetimeSelection { selection: KeySelection<T>, anchor: u32, old_span: u32, new_span: u32 }
+    SetEasing { selection: KeySelection<T>, easing: Easing }
+    Paste { clipboard: KeyClipboard<T>, phase: Phase, at: u32 }
+}
+
+/// `round_half_up(numerator / denominator)` for a positive denominator.
+pub fn round_half_up(numerator: i64, denominator: i64) -> i64 {
+    std.i64.div_floor(2 * numerator + denominator, 2 * denominator)
+}
+
+/// `round_half_up(frame * new_len / old_len)`; `0` when `old_len == 0`.
+pub fn stretch_frame(frame: u32, old_len: u32, new_len: u32) -> u32 {
+    if old_len == 0 { return 0 }
+    let value = round_half_up(frame.to_i64() * new_len.to_i64(), old_len.to_i64())
+    if value < 0 { 0u32 } else if value > 4_294_967_295 { 4_294_967_295u32 } else { value.to_u32() }
+}
+
+/// `anchor + round_half_up((frame - anchor) * new_span / old_span)`, clamped to `0..=limit`.
+pub fn retime_frame(frame: u32, anchor: u32, old_span: u32, new_span: u32, limit: u32) -> u32 {
+    let distance = frame.to_i64() - anchor.to_i64()
+    let divisor = if old_span == 0 { 1 } else { old_span.to_i64() }
+    let scaled = round_half_up(distance * new_span.to_i64(), divisor)
+    let raw = anchor.to_i64() + scaled
+    let clamped = if raw < 0 { 0 } else if raw > limit.to_i64() { limit.to_i64() } else { raw }
+    clamped.to_u32()
+}
+
+priv fn selected_has<T: Copy + Ord>(s: KeySelection<T>, track: TrackKey<T>, frame: u32) -> bool {
+    s.contains(track, frame)
+}
+
+priv fn offset_frame(frame: u32, delta: i64) -> u32 {
+    let value = frame.to_i64() + delta
+    if value < 0 { 0u32 } else if value > 4_294_967_295 { 4_294_967_295u32 } else { value.to_u32() }
+}
+
+priv fn track_same<T: Ord + Copy>(a: TrackKey<T>, b: TrackKey<T>) -> bool {
+    if a.target < b.target || b.target < a.target { return false }
+    if a.phase < b.phase || b.phase < a.phase { return false }
+    if a.property < b.property || b.property < a.property { return false }
+    true
+}
+
+priv fn upsert_key(keys: Vec<Keyframe<Value>>, key: Keyframe<Value>) -> Vec<Keyframe<Value>> {
+    let out: Vec<Keyframe<Value>> = copy_keys_value(keys)
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i].frame == key.frame {
+            out[i] = key
+            return out
+        }
+        if out[i].frame > key.frame {
+            try { let _ = out.insert(i, key)? } catch { std.NotFound {} => () }
+            return out
+        }
+        i += 1
+    }
+    out.push(key)
+    out
+}
+
+priv fn sort_keys(keys: Vec<Keyframe<Value>>) -> Vec<Keyframe<Value>> {
+    let remaining = copy_keys_value(keys)
+    let out: Vec<Keyframe<Value>> = Vec.with_capacity(remaining.len())
+    while remaining.len() > 0 {
+        let best: u64 = 0
+        let i: u64 = 1
+        while i < remaining.len() {
+            if remaining[i].frame < remaining[best].frame {
+                best = i
+            }
+            i += 1
+        }
+        let picked: Option<Keyframe<Value>> = try {
+            Option.Some(remaining.remove(best)?)
+        } catch { std.NotFound {} => Option.None }
+        let .Some(k) = picked else { break }
+        out.push(k)
+    }
+    out
+}
+
+priv fn sorted_without_duplicates<T: Copy>(track: TrackKey<T>, keys: Vec<Keyframe<Value>>) -> Vec<Keyframe<Value>> fails { ClipError } {
+    let sorted = sort_keys(keys)
+    let i: u64 = 1
+    while i < sorted.len() {
+        if sorted[i].frame == sorted[i - 1].frame {
+            fail ClipError.KeyCollision { track: error_track(track), frame: sorted[i].frame }
+        }
+        i += 1
+    }
+    sorted
+}
+
+priv fn require_selection<T: Copy + Ord>(c: Clip<T>, selection: KeySelection<T>) -> () fails { ClipError } {
+    for i in 0..selection.keys.len() {
+        let r: KeyRef<T> = selection.keys[i].clone()
+        if c.key(r.track, r.frame) is .None {
+            fail ClipError.UnknownKey { track: error_track(r.track), frame: r.frame }
+        }
+    }
+    ()
+}
+
+pub fn Clip.apply<T: Copy + Ord>(mut c: Clip<T>, edit: AnimationEdit<T>) -> KeySelection<T> fails { ClipError } {
+    match edit {
+        .SetKey { track, key } => {
+            c.set_key(track, key)?
+            let sel = KeySelection.new<T>()
+            sel.insert(track, key.frame)
+            sel
+        }
+        .RemoveKeys(selection) => {
+            c.remove_keys(selection)?
+            KeySelection.new<T>()
+        }
+        .MoveKeys { selection, delta } => c.move_keys(selection, delta)?,
+        .StretchPhase { phase, frames } => {
+            c.stretch_phase(phase, frames)?
+            KeySelection.new<T>()
+        }
+        .SetPhaseFrames { phase, frames } => {
+            c.set_phase_frames_keeping_keys(phase, frames)?
+            KeySelection.new<T>()
+        }
+        .RetimeSelection { selection, anchor, old_span, new_span } => {
+            c.retime_selection(selection, anchor, old_span, new_span)?
+        }
+        .SetEasing { selection, easing } => {
+            c.set_easing(selection.clone(), easing)?
+            selection.clone()
+        }
+        .Paste { clipboard, phase, at } => c.paste(clipboard, phase, at)?,
+    }
+}
+
+pub fn Clip.set_key<T: Copy + Ord>(mut c: Clip<T>, track: TrackKey<T>, key: Keyframe<Value>) -> () fails { ClipError } {
+    let next = clip_copy(c)
+    let existing: Vec<Keyframe<Value>> = match next.track(track) {
+        .Some(t) => t.keys,
+        .None => Vec.new<Keyframe<Value>>()
+    }
+    let keys = upsert_key(existing, key)
+    next.put_track(Track.new(track, keys))
+    next.validate()?
+    clip_commit(mut c, move next)
+    ()
+}
+
+pub fn Clip.remove_keys<T: Copy + Ord>(mut c: Clip<T>, selection: KeySelection<T>) -> () fails { ClipError } {
+    require_selection(c, selection)?
+    let next = clip_copy(c)
+    let tracks: Vec<Track<T>> = Vec.with_capacity(next.tracks.len())
+    for i in 0..next.tracks.len() {
+        let t: Track<T> = next.tracks[i].clone()
+        let kept: Vec<Keyframe<Value>> = Vec.with_capacity(t.keys.len())
+        for j in 0..t.keys.len() {
+            let k = t.keys[j]
+            if !selected_has(selection, t.key, k.frame) {
+                kept.push(k)
+            }
+        }
+        if kept.len() > 0 {
+            tracks.push(Track.new(t.key, kept))
+        }
+    }
+    next.tracks = tracks
+    next.validate()?
+    clip_commit(mut c, move next)
+    ()
+}
+
+pub fn Clip.set_easing<T: Copy + Ord>(mut c: Clip<T>, selection: KeySelection<T>, easing: Easing) -> () fails { ClipError } {
+    require_selection(c, selection)?
+    let next = clip_copy(c)
+    for i in 0..next.tracks.len() {
+        let key = next.tracks[i].key
+        for j in 0..next.tracks[i].keys.len() {
+            if selected_has(selection, key, next.tracks[i].keys[j].frame) {
+                next.tracks[i].keys[j].easing = easing
+            }
+        }
+    }
+    next.validate()?
+    clip_commit(mut c, move next)
+    ()
+}
+
+pub fn Clip.move_keys<T: Copy + Ord>(mut c: Clip<T>, selection: KeySelection<T>, delta: i64) -> KeySelection<T> fails { ClipError } {
+    require_selection(c, selection)?
+    let low: i64 = -9_223_372_036_854_775_808
+    let high: i64 = 9_223_372_036_854_775_807
+    for i in 0..selection.keys.len() {
+        let r: KeyRef<T> = selection.keys[i].clone()
+        let frame = r.frame.to_i64()
+        let limit = c.phase_frames(r.track.phase).to_i64()
+        if -frame > low { low = -frame }
+        if limit - frame < high { high = limit - frame }
+    }
+    let delta = if selection.keys.len() == 0 {
+        0
+    } else if delta < low {
+        low
+    } else if delta > high {
+        high
+    } else {
+        delta
+    }
+    let moved = KeySelection.new<T>()
+    let next = clip_copy(c)
+    for i in 0..next.tracks.len() {
+        let key = next.tracks[i].key
+        let keys: Vec<Keyframe<Value>> = Vec.with_capacity(next.tracks[i].keys.len())
+        for j in 0..next.tracks[i].keys.len() {
+            let k = next.tracks[i].keys[j]
+            if selected_has(selection, key, k.frame) {
+                k.frame = offset_frame(k.frame, delta)
+                moved.insert(key, k.frame)
+            }
+            keys.push(k)
+        }
+        let sorted = sorted_without_duplicates(key, keys)?
+        next.put_track(Track.new(key, sorted))
+    }
+    next.validate()?
+    clip_commit(mut c, move next)
+    moved
+}
+
+priv fn stretch_collision<T: Copy + Ord>(c: Clip<T>, phase: Phase, old_len: u32, new_len: u32) -> Option<TrackKey<T>> {
+    for i in 0..c.tracks.len() {
+        let t = c.tracks[i]
+        if t.key.phase != phase { continue }
+        let j: u64 = 1
+        while j < t.keys.len() {
+            let a = stretch_frame(t.keys[j - 1].frame, old_len, new_len)
+            let b = stretch_frame(t.keys[j].frame, old_len, new_len)
+            if b <= a {
+                return Option.Some(t.key)
+            }
+            j += 1
+        }
+    }
+    Option.None
+}
+
+pub fn Clip.stretch_phase<T: Copy + Ord>(mut c: Clip<T>, phase: Phase, frames: u32) -> () fails { ClipError } {
+    if frames > MAX_PHASE_FRAMES {
+        fail ClipError.PhaseTooLong { phase, frames }
+    }
+    let old_len = c.phase_frames(phase)
+    let collision = stretch_collision(c, phase, old_len, frames)
+    if collision is .Some(track) {
+        let upper = if old_len > frames { old_len } else { frames }
+        let min_len = upper
+        let candidate = frames + 1
+        let found = false
+        while candidate <= upper {
+            if stretch_collision(c, phase, old_len, candidate) is .None {
+                min_len = candidate
+                found = true
+                break
+            }
+            candidate += 1
+        }
+        let _ = found
+        fail ClipError.RetimeCollision { track: error_track(track), min_len }
+    }
+    let next = clip_copy(c)
+    for i in 0..next.tracks.len() {
+        if next.tracks[i].key.phase == phase {
+            for j in 0..next.tracks[i].keys.len() {
+                next.tracks[i].keys[j].frame = stretch_frame(next.tracks[i].keys[j].frame, old_len, frames)
+            }
+        }
+    }
+    next.set_phase_frames(phase, frames)
+    next.validate()?
+    clip_commit(mut c, move next)
+    ()
+}
+
+priv fn retime_collision<T: Copy + Ord>(
+    c: Clip<T>,
+    selection: KeySelection<T>,
+    anchor: u32,
+    old_span: u32,
+    new_span: u32,
+) -> Option<TrackKey<T>> {
+    for i in 0..c.tracks.len() {
+        let t = c.tracks[i]
+        let limit = c.phase_frames(t.key.phase)
+        let mapped: Vec<u32> = Vec.with_capacity(t.keys.len())
+        for j in 0..t.keys.len() {
+            let k = t.keys[j]
+            if selected_has(selection, t.key, k.frame) {
+                mapped.push(retime_frame(k.frame, anchor, old_span, new_span, limit))
+            } else {
+                mapped.push(k.frame)
+            }
+        }
+        mapped.sort()
+        let j: u64 = 1
+        while j < mapped.len() {
+            if mapped[j] == mapped[j - 1] {
+                return Option.Some(t.key)
+            }
+            j += 1
+        }
+    }
+    Option.None
+}
+
+pub fn Clip.retime_selection<T: Copy + Ord>(
+    mut c: Clip<T>,
+    selection: KeySelection<T>,
+    anchor: u32,
+    old_span: u32,
+    new_span: u32,
+) -> KeySelection<T> fails { ClipError } {
+    if old_span == 0 {
+        fail ClipError.ZeroSpan
+    }
+    require_selection(c, selection)?
+    let collision = retime_collision(c, selection, anchor, old_span, new_span)
+    if collision is .Some(track) {
+        let min_len = old_span
+        if new_span < old_span {
+            let candidate = new_span + 1
+            while candidate <= old_span {
+                if retime_collision(c, selection, anchor, old_span, candidate) is .None {
+                    min_len = candidate
+                    break
+                }
+                candidate += 1
+            }
+        }
+        fail ClipError.RetimeCollision { track: error_track(track), min_len }
+    }
+    let retimed = KeySelection.new<T>()
+    let next = clip_copy(c)
+    for i in 0..next.tracks.len() {
+        let key = next.tracks[i].key
+        let limit = next.phase_frames(key.phase)
+        let keys: Vec<Keyframe<Value>> = Vec.with_capacity(next.tracks[i].keys.len())
+        for j in 0..next.tracks[i].keys.len() {
+            let k = next.tracks[i].keys[j]
+            if selected_has(selection, key, k.frame) {
+                k.frame = retime_frame(k.frame, anchor, old_span, new_span, limit)
+                retimed.insert(key, k.frame)
+            }
+            keys.push(k)
+        }
+        let sorted = sorted_without_duplicates(key, keys)?
+        next.put_track(Track.new(key, sorted))
+    }
+    next.validate()?
+    clip_commit(mut c, move next)
+    retimed
+}
+
+pub fn Clip.copy_keys<T: Copy + Ord>(c: Clip<T>, selection: KeySelection<T>) -> KeyClipboard<T> fails { ClipError } {
+    require_selection(c, selection)?
+    let origin = selection.first_frame() ?? 0
+    let out = KeyClipboard.new<T>()
+    for i in 0..selection.keys.len() {
+        let r: KeyRef<T> = selection.keys[i].clone()
+        if c.key(r.track, r.frame) is .Some(k) {
+            out.keys.push(ClipboardKey {
+                target: r.track.target,
+                property: r.track.property,
+                offset: r.frame - origin,
+                value: k.value,
+                easing: k.easing,
+            })
+        }
+    }
+    out
+}
+
+pub fn Clip.paste<T: Copy + Ord>(
+    mut c: Clip<T>,
+    clipboard: KeyClipboard<T>,
+    phase: Phase,
+    at: u32,
+) -> KeySelection<T> fails { ClipError } {
+    let pasted = KeySelection.new<T>()
+    let next = clip_copy(c)
+    for i in 0..clipboard.keys.len() {
+        let entry: ClipboardKey<T> = clipboard.keys[i].clone()
+        let track = TrackKey.new(entry.target, phase, entry.property)
+        let frame = at.saturating_add(entry.offset)
+        let existing: Vec<Keyframe<Value>> = match next.track(track) {
+            .Some(t) => t.keys,
+            .None => Vec.new<Keyframe<Value>>()
+        }
+        let keys = upsert_key(existing, Keyframe.new(frame, entry.value, entry.easing))
+        next.put_track(Track.new(track, keys))
+        pasted.insert(track, frame)
+    }
+    next.validate()?
+    clip_commit(mut c, move next)
+    pasted
+}

@@ -1,0 +1,254 @@
+namespace freemix.network
+
+/// Parts per million saturation for impairment probabilities.
+pub const IMPAIRMENT_ONE_MILLION: u32 = 1_000_000
+
+@derive(Eq, Show)
+pub enum ImpairmentError {
+    ProbabilityOutOfRange
+    ZeroBandwidth
+}
+
+/// Deterministic network impairment model. Pure: never sleeps or performs I/O.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ImpairmentModel {
+    pub latency_ms: u64
+    pub jitter_ms: u64
+    pub loss_ppm: u32
+    pub reorder_ppm: u32
+    pub duplicate_ppm: u32
+    pub bandwidth_limit_bps: Option<u64>
+    pub disconnected: bool
+    pub dns_failure: bool
+    pub tls_failure: bool
+}
+
+pub fn ImpairmentModel.new(
+    latency_ms: u64,
+    jitter_ms: u64,
+    loss_ppm: u32,
+    reorder_ppm: u32,
+    duplicate_ppm: u32,
+    bandwidth_limit_bps: Option<u64>,
+    disconnected: bool,
+    dns_failure: bool,
+    tls_failure: bool,
+) -> ImpairmentModel fails { ImpairmentError } {
+    if loss_ppm > IMPAIRMENT_ONE_MILLION
+        || reorder_ppm > IMPAIRMENT_ONE_MILLION
+        || duplicate_ppm > IMPAIRMENT_ONE_MILLION
+    {
+        fail ImpairmentError.ProbabilityOutOfRange
+    }
+    if bandwidth_limit_bps is .Some(0) { fail ImpairmentError.ZeroBandwidth }
+    ImpairmentModel {
+        latency_ms,
+        jitter_ms,
+        loss_ppm,
+        reorder_ppm,
+        duplicate_ppm,
+        bandwidth_limit_bps,
+        disconnected,
+        dns_failure,
+        tls_failure,
+    }
+}
+
+/// Builds a model from permille probabilities (0..=1000).
+pub fn ImpairmentModel.from_permille(
+    latency_ms: u64,
+    jitter_ms: u64,
+    loss_permille: u16,
+    reorder_permille: u16,
+    duplicate_permille: u16,
+    bandwidth_limit_bps: Option<u64>,
+) -> ImpairmentModel fails { ImpairmentError } {
+    if loss_permille > 1000 || reorder_permille > 1000 || duplicate_permille > 1000 {
+        fail ImpairmentError.ProbabilityOutOfRange
+    }
+    ImpairmentModel.new(
+        latency_ms,
+        jitter_ms,
+        loss_permille.to_u32() * 1000,
+        reorder_permille.to_u32() * 1000,
+        duplicate_permille.to_u32() * 1000,
+        bandwidth_limit_bps,
+        false,
+        false,
+        false,
+    )?
+}
+
+/// SplitMix64 finalizer, matching the source model's `mix`.
+@overflow(wrap)
+pub fn impairment_mix(value: u64) -> u64 {
+    let v = value
+    v ^= v >> 30
+    let v2 = v.wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+    v2 ^= v2 >> 27
+    let v3 = v2.wrapping_mul(0x94d0_49bb_1331_11ebu64)
+    v3 ^ (v3 >> 31)
+}
+
+fn impairment_selected(sequence: u64, salt: u64, probability_ppm: u32) -> bool {
+    probability_ppm != 0
+        && impairment_mix(sequence ^ salt) % IMPAIRMENT_ONE_MILLION.to_u64() < probability_ppm.to_u64()
+}
+
+/// The decision for one packet sequence, stable without random state.
+pub fn ImpairmentModel.evaluate(x: ImpairmentModel, sequence: u64) -> ImpairmentDecision {
+    let delay: u64 = if x.jitter_ms == 0 {
+        x.latency_ms
+    } else {
+        let span: u64 = x.jitter_ms.saturating_mul(2).saturating_add(1)
+        let roll = impairment_mix(sequence) % span
+        if roll >= x.jitter_ms {
+            x.latency_ms.saturating_add(roll - x.jitter_ms)
+        } else {
+            x.latency_ms.saturating_sub(x.jitter_ms - roll)
+        }
+    }
+    ImpairmentDecision {
+        delay_ms: delay,
+        dropped: impairment_selected(sequence, 0x21, x.loss_ppm),
+        reordered: impairment_selected(sequence, 0x43, x.reorder_ppm),
+        duplicated: impairment_selected(sequence, 0x65, x.duplicate_ppm),
+        bandwidth_limit_bps: x.bandwidth_limit_bps,
+        disconnected: x.disconnected,
+        dns_failure: x.dns_failure,
+        tls_failure: x.tls_failure,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ImpairmentDecision {
+    pub delay_ms: u64
+    pub dropped: bool
+    pub reordered: bool
+    pub duplicated: bool
+    pub bandwidth_limit_bps: Option<u64>
+    pub disconnected: bool
+    pub dns_failure: bool
+    pub tls_failure: bool
+}
+
+/// One simulated packet carrying an opaque payload and sequence number.
+pub struct ImpairmentPacket {
+    pub sequence: u64
+    pub payload: Vec<u8>
+}
+
+/// Outcome of applying the impairment model to one packet with a caller seed.
+@derive(Eq, Show)
+pub enum ImpairmentOutcome {
+    Delivered { delay_ms: u64, duplicated: bool, payload: Vec<u8> }
+    Dropped { reason: ImpairmentDrop }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ImpairmentDrop {
+    Probability
+    Disconnected
+}
+
+/// Deterministic simulation state: a model plus a seeded sequence counter.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ImpairmentState {
+    pub model: ImpairmentModel
+    pub seed: u64
+    pub next_sequence: u64
+}
+
+pub fn ImpairmentState.new(model: ImpairmentModel, seed: u64) -> ImpairmentState {
+    ImpairmentState { model, seed, next_sequence: 0 }
+}
+
+/// Applies the model to one packet: the sequence is mixed with the state seed,
+/// so `apply` is a pure function of state, packet and seed.
+pub fn impairment_apply(state: ImpairmentState, packet: ImpairmentPacket, seed: u64) -> ImpairmentOutcome {
+    let mixed = state.seed ^ seed
+    let sequence = impairment_mix(packet.sequence ^ mixed)
+    let decision = stage_decision(state.model, sequence)
+    if decision.disconnected {
+        return ImpairmentOutcome.Dropped { reason: .Disconnected }
+    }
+    if decision.dropped {
+        return ImpairmentOutcome.Dropped { reason: .Probability }
+    }
+    ImpairmentOutcome.Delivered {
+        delay_ms: decision.delay_ms,
+        duplicated: decision.duplicated,
+        payload: packet.payload.clone(),
+    }
+}
+
+/// Like source `evaluate` but with an explicit PRNG salt folded into the
+/// sequence before selection; used by the simulator.
+fn stage_decision(model: ImpairmentModel, sequence: u64) -> ImpairmentDecision {
+    model.evaluate(sequence)
+}
+
+/// Applies and advances the state, returning the outcome and next state.
+pub fn ImpairmentState.step(
+    x: ImpairmentState,
+    packet: ImpairmentPacket,
+    seed: u64,
+) -> (ImpairmentOutcome, ImpairmentState) {
+    let outcome = impairment_apply(x, packet, seed)
+    let next = ImpairmentState {
+        model: x.model,
+        seed: x.seed,
+        next_sequence: x.next_sequence.saturating_add(1),
+    }
+    (outcome, next)
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ImpairmentTelemetry {
+    pub evaluated_packets: u64
+    pub dropped_packets: u64
+    pub reordered_packets: u64
+    pub duplicated_packets: u64
+    pub disconnect_events: u64
+    pub dns_failures: u64
+    pub tls_failures: u64
+    pub total_delay_ms: u64
+    pub maximum_delay_ms: u64
+    pub bandwidth_limit_bps: Option<u64>
+}
+
+pub fn ImpairmentTelemetry.empty() -> ImpairmentTelemetry {
+    ImpairmentTelemetry {
+        evaluated_packets: 0,
+        dropped_packets: 0,
+        reordered_packets: 0,
+        duplicated_packets: 0,
+        disconnect_events: 0,
+        dns_failures: 0,
+        tls_failures: 0,
+        total_delay_ms: 0,
+        maximum_delay_ms: 0,
+        bandwidth_limit_bps: .None,
+    }
+}
+
+pub fn ImpairmentTelemetry.observe(x: ImpairmentTelemetry, decision: ImpairmentDecision) -> ImpairmentTelemetry {
+    let next = x.clone()
+    next.evaluated_packets = next.evaluated_packets.saturating_add(1)
+    if decision.dropped { next.dropped_packets = next.dropped_packets.saturating_add(1) }
+    if decision.reordered { next.reordered_packets = next.reordered_packets.saturating_add(1) }
+    if decision.duplicated { next.duplicated_packets = next.duplicated_packets.saturating_add(1) }
+    if decision.disconnected { next.disconnect_events = next.disconnect_events.saturating_add(1) }
+    if decision.dns_failure { next.dns_failures = next.dns_failures.saturating_add(1) }
+    if decision.tls_failure { next.tls_failures = next.tls_failures.saturating_add(1) }
+    next.total_delay_ms = next.total_delay_ms.saturating_add(decision.delay_ms)
+    if decision.delay_ms > next.maximum_delay_ms { next.maximum_delay_ms = decision.delay_ms }
+    next.bandwidth_limit_bps = decision.bandwidth_limit_bps
+    next
+}
+
+pub fn ImpairmentTelemetry.average_delay_ms(x: ImpairmentTelemetry) -> Option<u64> {
+    if x.evaluated_packets == 0 { .None } else {
+        .Some(x.total_delay_ms / x.evaluated_packets)
+    }
+}

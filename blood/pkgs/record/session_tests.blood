@@ -1,0 +1,526 @@
+namespace freemix.record
+
+priv fn t_session_config(policy: SegmentPolicy) -> RecorderConfig {
+    RecorderConfig.new("rec", .Fmp4, policy) ?? RecorderConfig { name: "rec", format: .Fmp4, policy, queue: QueueLimits { max_events: 256, max_bytes: 67_108_864 } }
+}
+
+test "recorder session follows idle recording paused stopping stopped transitions" {
+    let s = RecorderSession.new(t_session_config(SegmentPolicy.by_frames(3)))?
+    assert s.state is .Idle
+    let idle_append = try { s.append_frame(RECORD_KIND_VIDEO, b"x", 1000)?; false } catch { RecError.InvalidState { .. } => true, _ => false }
+    assert idle_append
+    let idle_rotate = try { s.rotate()?; false } catch { RecError.InvalidState { .. } => true, _ => false }
+    assert idle_rotate
+    assert s.rotate_if_needed()? == false
+
+    s.start()?
+    assert s.state is .Recording
+    assert s.segment_index == 1 && s.segments.len() == 1
+    assert s.segments[0].name == "rec-0001.mp4"
+    assert s.segments[0].state is .Open
+    let double_start = try { s.start()?; false } catch { RecError.InvalidState { .. } => true, _ => false }
+    assert double_start
+
+    s.append_frame(RECORD_KIND_VIDEO, b"aa", 1000)?
+    s.append_frame(RECORD_KIND_AUDIO, b"bbbb", 1000)?
+    assert s.total_frames == 2 && s.segment_index == 1
+    let seg = s.current_segment() ?? (SegmentRecord { index: 0, name: "missing", state: .Open, frames: 0, bytes: 0, duration_ns: 0, data: [] })
+    assert seg.frames == 2 && seg.bytes > 0 && seg.duration_ns == 2000
+    let frames_before = s.total_frames
+    let bytes_before = s.total_bytes
+    let duration_before = s.total_duration_ns
+
+    s.pause()?
+    assert s.state is .Paused
+    let paused_append = try { s.append_frame(RECORD_KIND_VIDEO, b"z", 1000)?; false } catch { RecError.InvalidState { .. } => true, _ => false }
+    assert paused_append
+    s.tick(5000)
+    s.tick(7000)
+    assert s.paused_ns == 12_000
+    assert s.total_frames == frames_before
+    assert s.total_bytes == bytes_before
+    assert s.total_duration_ns == duration_before
+    s.resume()?
+    assert s.state is .Recording
+    s.append_frame(RECORD_KIND_VIDEO, b"cc", 1000)?
+    assert s.total_frames == 3
+
+    s.begin_stop()?
+    assert s.state is .Stopping
+    assert s.segments[0].state is .Committed
+    let commit_again = try { s.append_frame(RECORD_KIND_VIDEO, b"d", 1000)?; false } catch { RecError.InvalidState { .. } => true, _ => false }
+    assert commit_again
+    s.finish_stop()?
+    assert s.state is .Stopped
+    let stopped_append = try { s.append_frame(RECORD_KIND_VIDEO, b"d", 1000)?; false } catch { RecError.InvalidState { .. } => true, _ => false }
+    assert stopped_append
+}
+
+test "recorder session rotation by frames happens exactly once per boundary" {
+    let s = RecorderSession.new(t_session_config(SegmentPolicy.by_frames(3)))?
+    s.start()?
+    let expected_landed: [u64; 7] = [1, 1, 1, 2, 2, 2, 3]
+    for i in 0..7 {
+        let landed = s.record_frame(RECORD_KIND_VIDEO, [i.to_u8()], 1000)?
+        assert landed == expected_landed[i]
+    }
+    assert s.segments.len() == 3
+    assert s.rotations == 2
+    assert s.segment_index == 3
+    assert s.segments[0].index == 1 && s.segments[0].state is .Committed
+    assert s.segments[0].frames == 3
+    assert s.segments[1].index == 2 && s.segments[1].state is .Committed && s.segments[1].frames == 3
+    assert s.segments[2].index == 3 && s.segments[2].state is .Open && s.segments[2].frames == 1
+    assert s.segments[1].name == "rec-0002.mp4" && s.segments[2].name == "rec-0003.mp4"
+    assert s.total_frames == 7 && s.total_duration_ns == 7000
+    let scan0 = scan_record_frames(s.segments[0].data)
+    assert scan0.frames.len() == 3 && scan0.truncated_bytes == 0 && !scan0.corrupt
+    let scan2 = scan_record_frames(s.segments[2].data)
+    assert scan2.frames.len() == 1 && scan2.frames[0].kind == RECORD_KIND_VIDEO
+
+    // Exactly six frames leaves the second boundary committed and a fresh empty open segment.
+    let s2 = RecorderSession.new(t_session_config(SegmentPolicy.by_frames(3)))?
+    s2.start()?
+    for i in 0..6 {
+        let _ = s2.record_frame(RECORD_KIND_VIDEO, [i.to_u8()], 1000)?
+    }
+    assert s2.segments.len() == 3 && s2.rotations == 2
+    assert s2.segments[2].state is .Open && s2.segments[2].frames == 0
+    assert s2.segment_index == 3
+    let _ = s2.record_frame(RECORD_KIND_VIDEO, b"x", 1000)?
+    assert s2.segments[2].frames == 1 && s2.rotations == 2
+}
+
+test "recorder session rotates by byte size and duration policy boundaries" {
+    let by_bytes = RecorderSession.new(t_session_config(SegmentPolicy.by_bytes(60)))?
+    by_bytes.start()?
+    for i in 0..5 {
+        let _ = by_bytes.record_frame(RECORD_KIND_AUDIO, [i.to_u8(), 0, 0, 0], 100)?
+    }
+    // Each record frame is 24-byte header + 4 payload = 28 bytes; boundary at 60 means 3 frames.
+    assert by_bytes.segments.len() == 2
+    assert by_bytes.segments[0].frames == 3 && by_bytes.segments[0].bytes == 84
+    assert by_bytes.segments[1].frames == 2 && by_bytes.rotations == 1
+
+    // A single frame larger than a tiny byte limit rotates after one frame, never looping.
+    let tiny = RecorderSession.new(t_session_config(SegmentPolicy.by_bytes(1)))?
+    tiny.start()?
+    let _ = tiny.record_frame(RECORD_KIND_VIDEO, b"one", 10)?
+    assert tiny.segments.len() == 2 && tiny.segments[0].frames == 1 && tiny.segments[1].frames == 0
+    assert tiny.rotations == 1
+
+    let by_duration = RecorderSession.new(t_session_config(SegmentPolicy.by_duration(2500)))?
+    by_duration.start()?
+    for i in 0..4 {
+        let _ = by_duration.record_frame(RECORD_KIND_VIDEO, [i.to_u8()], 1000)?
+    }
+    assert by_duration.segments[0].frames == 3 && by_duration.segments[0].duration_ns == 3000
+    assert by_duration.segments[1].frames == 1 && by_duration.rotations == 1
+}
+
+test "recorder session failover preserves committed segments and re-homes data" {
+    let s = RecorderSession.new(t_session_config(SegmentPolicy.by_frames(2)))?
+    s.start()?
+    let _ = s.record_frame(RECORD_KIND_VIDEO, b"aa", 1000)?
+    let _ = s.record_frame(RECORD_KIND_VIDEO, b"bb", 1000)?
+    let _ = s.record_frame(RECORD_KIND_VIDEO, b"cc", 1000)?
+    assert s.segments.len() == 2 && s.segments[0].state is .Committed && s.segments[1].state is .Open
+    assert s.committed_segment_count() == 1
+    let committed_data = s.segments[0].data.clone()
+    let frames_before = s.total_frames
+    let bytes_before = s.total_bytes
+    let new_index = s.failover("disk full")?
+    assert new_index == 3 && s.segment_index == 3
+    assert s.segments.len() == 3
+    assert s.segments[0].state is .Committed && s.segments[0].data == committed_data
+    assert s.segments[1].state is .Incomplete
+    assert s.segments[2].state is .Open && s.segments[2].index == 3
+    assert s.failovers == 1
+    assert s.total_frames == frames_before && s.total_bytes == bytes_before
+    assert s.committed_segment_count() == 1
+    assert s.state is .Recording
+
+    let _ = s.record_frame(RECORD_KIND_VIDEO, b"dd", 1000)?
+    assert s.segments[2].frames == 1
+    let seg2_data = s.segments[2].data.clone()
+    let frames_now = s.total_frames
+    let new_index2 = s.failover_rehome("write error")?
+    assert new_index2 == 4
+    assert s.segments[2].state is .Incomplete
+    assert s.segments[3].state is .Open
+    assert s.segments[3].data == seg2_data
+    assert s.segments[3].frames == 1
+    assert s.total_frames == frames_now
+    assert s.committed_segment_count() == 1
+    assert s.segments[0].data == committed_data
+    assert s.segments[0].index < s.segments[1].index && s.segments[1].index < s.segments[2].index && s.segments[2].index < s.segments[3].index
+
+    s.stop()?
+    assert s.state is .Stopped
+    assert s.segments[3].state is .Committed
+    assert s.committed_segment_count() == 2
+
+    // Failed session marks the open segment incomplete and keeps prior commits.
+    let f = RecorderSession.new(t_session_config(SegmentPolicy.by_frames(2)))?
+    f.start()?
+    let _ = f.record_frame(RECORD_KIND_VIDEO, b"aa", 1000)?
+    let _ = f.record_frame(RECORD_KIND_VIDEO, b"bb", 1000)?
+    let _ = f.record_frame(RECORD_KIND_VIDEO, b"cc", 1000)?
+    f.fail("all roots exhausted")
+    assert f.state is .Failed
+    assert f.segments[0].state is .Committed && f.segments[1].state is .Incomplete
+    assert f.committed_segment_count() == 1
+    assert f.failure is .Some("all roots exhausted")
+}
+
+test "recorder session manifest JSON envelope roundtrips with checksum" {
+    let s = RecorderSession.new(t_session_config(SegmentPolicy.by_frames(2)))?
+    s.start()?
+    let _ = s.record_frame(RECORD_KIND_VIDEO, b"aa", 1000)?
+    let _ = s.record_frame(RECORD_KIND_AUDIO, b"bbbb", 500)?
+    let body = s.manifest_body()
+    assert body.version == 1 && body.name == "rec" && body.segments.len() == 2
+    assert body.total_frames == 2 && body.rotations == 1
+    let env = build_manifest_envelope(4, body)
+    let json = encode_manifest_envelope(env)
+    assert json.starts_with("{")
+    let back = decode_manifest_envelope(json)?
+    assert back == env
+    let bad = SessionManifestEnvelope { generation: 5, body: env.body.clone(), checksum: env.checksum.clone() }
+    let tamper = try { let _ = decode_manifest_envelope(encode_manifest_envelope(bad))?; false } catch { RecError.Corrupt { .. } => true, _ => false }
+    assert tamper
+    let garbage = try { let _ = decode_manifest_envelope("{not json")?; false } catch { RecError.Corrupt { .. } => true, _ => false }
+    assert garbage
+}
+
+priv fn t_bytes_eq(a: [u8], b: [u8]) -> bool { std.bytes.eq(a, b) }
+
+test "record frame format CRC, scan, truncation and naming helpers" {
+    assert crc32(std.bytes.of_str("123456789")) == 0xCBF4_3926
+    assert hex_u32(0xCBF4_3926) == "cbf43926"
+    assert parse_hex_u32("cbf43926") == .Some(0xCBF4_3926)
+    assert parse_hex_u32("CBF43926") == .Some(0xCBF4_3926)
+    assert parse_hex_u32("xyz") == Option.None
+    assert hex_decode("4d6173746572") == Option.Some(std.bytes.of_str("Master"))
+    assert hex_decode("abc") == Option.None
+
+    let f1 = encode_record_frame(RECORD_KIND_VIDEO, b"frame-one")?
+    let f2 = encode_record_frame(RECORD_KIND_AUDIO, b"frame-two!")?
+    assert f1.len() == 24 + 9 && f2.len() == 24 + 10
+    let stream = std.bytes.Bytes.with_capacity(64)
+    stream.push_bytes(f1.clone())
+    stream.push_bytes(f2.clone())
+    let scan = scan_record_frames(stream.view_of())
+    assert !scan.corrupt && scan.truncated_bytes == 0
+    assert scan.valid_bytes == stream.len()
+    assert scan.frames.len() == 2
+    assert scan.frames[0].kind == RECORD_KIND_VIDEO && scan.frames[0].offset == 0
+    assert std.bytes.eq(scan.frames[0].payload, b"frame-one")
+    assert scan.frames[1].kind == RECORD_KIND_AUDIO && scan.frames[1].offset == f1.len()
+    assert std.bytes.eq(scan.frames[1].payload, b"frame-two!")
+
+    // Torn trailing header: repaired bytes are exactly the valid prefix.
+    let torn = std.bytes.Bytes.with_capacity(64)
+    torn.push_bytes(f1.clone())
+    torn.push_bytes(f2.clone())
+    torn.push_bytes(b"FMRC\x01\x02")
+    let torn_scan = scan_record_frames(torn.view_of())
+    assert !torn_scan.corrupt
+    assert torn_scan.frames.len() == 2
+    assert torn_scan.valid_bytes == f1.len() + f2.len()
+    assert torn_scan.truncated_bytes == 6
+    let rep = repair_record_frames(torn.view_of())
+    assert rep.valid_bytes == f1.len() + f2.len()
+    assert rep.truncated_bytes == 6 && !rep.corrupt
+    assert t_bytes_eq(rep.repaired, stream.view_of())
+
+    // Corrupt payload checksum is reported, never silently hidden.
+    let bad = f1.clone()
+    bad[24] = bad[24] ^ 0xFF
+    let bad_scan = scan_record_frames(bad)
+    assert bad_scan.corrupt && bad_scan.frames.len() == 0
+    assert bad_scan.truncated_bytes == f1.len()
+    let bad_rep = repair_record_frames(bad)
+    assert bad_rep.corrupt && bad_rep.valid_bytes == 0
+
+    let zero_kind = try { let _ = encode_record_frame(0, b"x")?; false } catch { _ => true }
+    assert zero_kind
+
+    assert coordinator_segment_name(1) == "segment-00000000000000000001.fms"
+    assert parse_coordinator_segment_name("segment-00000000000000000001.fms") == Option.Some(1)
+    assert parse_coordinator_segment_name("segment-1.fms") == Option.None
+    assert parse_coordinator_segment_name("segment-00000000000000000001.fmx") == Option.None
+    assert parse_coordinator_segment_name("seg-00000000000000000001.fms") == Option.None
+    assert session_segment_name("take", 1, .Fmp4, false)? == "take-0001.mp4"
+    assert session_segment_name("take", 1, .Wav, true)? == "take.wav"
+    assert session_segment_name("take", 12, .Wav, true)? == "take-0012.wav"
+    assert parse_session_segment_name("take-0001.mp4", "take", .Fmp4, false) == Option.Some(1)
+    assert parse_session_segment_name("take.wav", "take", .Wav, true) == Option.Some(1)
+    assert parse_session_segment_name("take-0012.wav", "take", .Wav, false) == Option.Some(12)
+    assert parse_session_segment_name("take-1.mp4", "take", .Fmp4, false) == Option.None
+    assert parse_session_segment_name("other-0001.mp4", "take", .Fmp4, false) == Option.None
+    let bad_index = try { let _ = session_segment_name("take", 0, .Fmp4, false)?; false } catch { _ => true }
+    assert bad_index
+    assert session_manifest_name("take") == "take.fmsession"
+    assert session_lock_name("take") == ".take.fmsession.lock"
+    assert track_rollover_name("take", 3) == "take-0003.wav"
+    assert pcm_frame_align(24, 2) == 6
+}
+
+// --- verify model check of recorder coordinator state machine ---
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TCoordAct {
+    Start
+    Pause
+    Resume
+    Record
+    Tick
+    BeginStop
+    FinishStop
+    Failover
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TCoordState {
+    Idle
+    Recording
+    Paused
+    Stopping
+    Stopped
+    Failed
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TCoordModelState {
+    pub state: TCoordState
+    pub last_index: u64
+    pub committed: u64
+    pub frames: u64
+    pub bytes: u64
+    pub seg_frames: u64
+    pub paused_ns: u64
+    pub pause_mark_frames: u64
+    pub pause_mark_bytes: u64
+    pub failovers: u64
+}
+
+@derive(Copy)
+priv struct TCoordModel {}
+
+impl verify.Model<TCoordModelState, TCoordAct> for TCoordModel {
+    fn init(m: Self, mut out: Vec<TCoordModelState>) {
+        out.push(TCoordModelState {
+            state: .Idle,
+            last_index: 0,
+            committed: 0,
+            frames: 0,
+            bytes: 0,
+            seg_frames: 0,
+            paused_ns: 0,
+            pause_mark_frames: 0,
+            pause_mark_bytes: 0,
+            failovers: 0,
+        })
+    }
+    fn actions(m: Self, s: TCoordModelState, mut out: Vec<TCoordAct>) {
+        match s.state {
+            .Idle => out.push(.Start),
+            .Recording => {
+                out.push(.Pause)
+                out.push(.BeginStop)
+                if s.frames < 6 && s.last_index < 3 { out.push(.Record) }
+                if s.last_index < 3 && s.last_index > 0 { out.push(.Failover) }
+            }
+            .Paused => {
+                out.push(.Resume)
+                out.push(.BeginStop)
+                if s.paused_ns < 3 { out.push(.Tick) }
+                if s.last_index < 3 && s.last_index > 0 { out.push(.Failover) }
+            }
+            .Stopping => out.push(.FinishStop),
+            .Stopped => { }
+            .Failed => { }
+        }
+    }
+    fn step(m: Self, s: TCoordModelState, a: TCoordAct) -> Option<TCoordModelState> {
+        match a {
+            .Start => if s.state is .Idle {
+                .Some(TCoordModelState {
+                    state: .Recording,
+                    last_index: 1,
+                    committed: 0,
+                    frames: 0,
+                    bytes: 0,
+                    seg_frames: 0,
+                    paused_ns: 0,
+                    pause_mark_frames: 0,
+                    pause_mark_bytes: 0,
+                    failovers: 0,
+                })
+            } else { .None },
+            .Pause => if s.state is .Recording {
+                .Some(TCoordModelState {
+                    state: .Paused,
+                    last_index: s.last_index,
+                    committed: s.committed,
+                    frames: s.frames,
+                    bytes: s.bytes,
+                    seg_frames: s.seg_frames,
+                    paused_ns: s.paused_ns,
+                    pause_mark_frames: s.frames,
+                    pause_mark_bytes: s.bytes,
+                    failovers: s.failovers,
+                })
+            } else { .None },
+            .Resume => if s.state is .Paused {
+                .Some(TCoordModelState {
+                    state: .Recording,
+                    last_index: s.last_index,
+                    committed: s.committed,
+                    frames: s.frames,
+                    bytes: s.bytes,
+                    seg_frames: s.seg_frames,
+                    paused_ns: s.paused_ns,
+                    pause_mark_frames: s.pause_mark_frames,
+                    pause_mark_bytes: s.pause_mark_bytes,
+                    failovers: s.failovers,
+                })
+            } else { .None },
+            .Record => if s.state is .Recording && s.frames < 6 && s.last_index < 3 {
+                let next_frames = s.frames + 1
+                let next_bytes = s.bytes + 10
+                let next_seg_frames = s.seg_frames + 1
+                if next_seg_frames >= 3 {
+                    .Some(TCoordModelState {
+                        state: .Recording,
+                        last_index: s.last_index + 1,
+                        committed: s.committed + 1,
+                        frames: next_frames,
+                        bytes: next_bytes,
+                        seg_frames: 0,
+                        paused_ns: s.paused_ns,
+                        pause_mark_frames: s.frames,
+                        pause_mark_bytes: s.bytes,
+                        failovers: s.failovers,
+                    })
+                } else {
+                    .Some(TCoordModelState {
+                        state: .Recording,
+                        last_index: s.last_index,
+                        committed: s.committed,
+                        frames: next_frames,
+                        bytes: next_bytes,
+                        seg_frames: next_seg_frames,
+                        paused_ns: s.paused_ns,
+                        pause_mark_frames: s.pause_mark_frames,
+                        pause_mark_bytes: s.pause_mark_bytes,
+                        failovers: s.failovers,
+                    })
+                }
+            } else { .None },
+            .Tick => if s.state is .Paused && s.paused_ns < 3 {
+                .Some(TCoordModelState {
+                    state: .Paused,
+                    last_index: s.last_index,
+                    committed: s.committed,
+                    frames: s.frames,
+                    bytes: s.bytes,
+                    seg_frames: s.seg_frames,
+                    paused_ns: s.paused_ns + 1,
+                    pause_mark_frames: s.pause_mark_frames,
+                    pause_mark_bytes: s.pause_mark_bytes,
+                    failovers: s.failovers,
+                })
+            } else { .None },
+            .BeginStop => if s.state is .Recording || s.state is .Paused {
+                .Some(TCoordModelState {
+                    state: .Stopping,
+                    last_index: s.last_index,
+                    committed: s.committed + 1,
+                    frames: s.frames,
+                    bytes: s.bytes,
+                    seg_frames: s.seg_frames,
+                    paused_ns: s.paused_ns,
+                    pause_mark_frames: s.pause_mark_frames,
+                    pause_mark_bytes: s.pause_mark_bytes,
+                    failovers: s.failovers,
+                })
+            } else { .None },
+            .FinishStop => if s.state is .Stopping {
+                .Some(TCoordModelState {
+                    state: .Stopped,
+                    last_index: s.last_index,
+                    committed: s.committed,
+                    frames: s.frames,
+                    bytes: s.bytes,
+                    seg_frames: s.seg_frames,
+                    paused_ns: s.paused_ns,
+                    pause_mark_frames: s.pause_mark_frames,
+                    pause_mark_bytes: s.pause_mark_bytes,
+                    failovers: s.failovers,
+                })
+            } else { .None },
+            .Failover => if (s.state is .Recording || s.state is .Paused) && s.last_index < 3 && s.last_index > 0 {
+                .Some(TCoordModelState {
+                    state: s.state,
+                    last_index: s.last_index + 1,
+                    committed: s.committed,
+                    frames: s.frames,
+                    bytes: s.bytes,
+                    seg_frames: 0,
+                    paused_ns: s.paused_ns,
+                    pause_mark_frames: s.pause_mark_frames,
+                    pause_mark_bytes: s.pause_mark_bytes,
+                    failovers: s.failovers + 1,
+                })
+            } else { .None },
+        }
+    }
+    fn check(m: Self, s: TCoordModelState, mut broken: Vec<verify.FailureId>) {
+        if s.committed > s.last_index {
+            broken.push(verify.FailureId.invariant("committed_le_index", verify.FailureKind.Custom("committed exceeds last segment index")))
+        }
+        if s.state is .Idle && (s.last_index != 0 || s.committed != 0 || s.frames != 0 || s.bytes != 0 || s.failovers != 0) {
+            broken.push(verify.FailureId.invariant("no_rotation_while_idle", verify.FailureKind.Custom("idle state has segment activity")))
+        }
+        if !(s.state is .Idle) && s.last_index == 0 {
+            broken.push(verify.FailureId.invariant("started_has_segment", verify.FailureKind.Custom("started session has no segment")))
+        }
+        if s.state is .Paused && (s.frames != s.pause_mark_frames || s.bytes != s.pause_mark_bytes) {
+            broken.push(verify.FailureId.invariant("paused_counters_stable", verify.FailureKind.Custom("paused time advanced written counters")))
+        }
+        if s.bytes != s.frames * 10 {
+            broken.push(verify.FailureId.invariant("byte_counter_consistency", verify.FailureKind.Custom("byte counter drifted from frames")))
+        }
+        if s.failovers > 0 && s.last_index < s.failovers + 1 {
+            broken.push(verify.FailureId.invariant("failover_fresh_sequence", verify.FailureKind.Custom("failover reused a segment index")))
+        }
+        if s.state is .Stopping || s.state is .Stopped {
+            if s.committed == 0 || s.committed > s.last_index {
+                broken.push(verify.FailureId.invariant("stopped_has_commit", verify.FailureKind.Custom("stop left no committed segment")))
+            }
+        }
+    }
+}
+
+impl verify.Named<TCoordAct> for TCoordModel {
+    fn action_name(m: Self, a: TCoordAct) -> str {
+        match a {
+            .Start => "start",
+            .Pause => "pause",
+            .Resume => "resume",
+            .Record => "record",
+            .Tick => "tick",
+            .BeginStop => "begin_stop",
+            .FinishStop => "finish_stop",
+            .Failover => "failover",
+        }
+    }
+}
+
+test "coordinator state machine model invariants are proved" {
+    let sp = verify.spec<TCoordModel, TCoordModelState, TCoordAct>(TCoordModel {})
+    let report = sp.try_explore(.{ name: "recorder_coordinator", max_states: Option.Some(100_000) })
+    report.verdict.assert_proved()
+}

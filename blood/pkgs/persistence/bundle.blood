@@ -1,0 +1,138 @@
+namespace freemix.persistence
+
+/// A decoded `.freemix` bundle: its durable manifest plus the absolute root
+/// it lives at. `project.json` is the model's exact `ProjectDocument`
+/// (`schema_version` + `project`), schema 118.
+@derive(Eq, Show)
+pub struct LoadedBundle {
+    pub root: str
+    pub project: freemix.model.Project
+}
+
+/// Validates the bundle root naming rule (`<name>.freemix` or `.freemix`).
+pub fn require_bundle_root(root: str) -> () fails { PersistenceError } {
+    if !is_bundle_root(root) {
+        fail PersistenceError.InvalidRoot { root: root.clone() }
+    }
+}
+
+/// Validates a project before persistence; refuses unsupported schema
+/// versions and any model validation error.
+pub fn validate_persistable_project(project: freemix.model.Project) fails { PersistenceError } {
+    if project.schema_version != PROJECT_SCHEMA_VERSION {
+        fail PersistenceError.UnsupportedSchema { found: project.schema_version, expected: PROJECT_SCHEMA_VERSION }
+    }
+    let report = freemix.model.validate_project(project)
+    if !report.is_valid() {
+        let issues = report.errors.len()
+        let detail = if issues > 0 {
+            std.text.show(report.errors[0])
+        } else {
+            "unknown validation failure"
+        }
+        fail PersistenceError.InvalidProject { issues, detail }
+    }
+}
+
+/// Encodes the exact `project.json` document: `{"schema_version":118,"project":{...}}`.
+pub fn encode_project_document(project: freemix.model.Project) -> str fails { PersistenceError } {
+    validate_persistable_project(project)?
+    let doc = freemix.model.ProjectDocument { schema_version: PROJECT_SCHEMA_VERSION, project: project.clone() }
+    std.json.encode(doc)
+}
+
+/// Decodes and validates one `project.json` document. Any schema version
+/// other than 118, malformed JSON, or an invalid project is refused; there
+/// are no legacy migration paths.
+pub fn decode_project_document(source: str) -> freemix.model.Project fails { PersistenceError } {
+    let bytes = source.len()
+    if bytes > MAX_MANIFEST_BYTES {
+        fail PersistenceError.ManifestTooLarge { bytes, maximum: MAX_MANIFEST_BYTES }
+    }
+    let doc = try {
+        std.json.decode<freemix.model.ProjectDocument>(source)?
+    } catch {
+        e => fail PersistenceError.MalformedManifest { detail: std.text.show(e) }
+    }
+    if doc.schema_version != PROJECT_SCHEMA_VERSION {
+        fail PersistenceError.UnsupportedSchema { found: doc.schema_version, expected: PROJECT_SCHEMA_VERSION }
+    }
+    if doc.project.schema_version != PROJECT_SCHEMA_VERSION {
+        fail PersistenceError.UnsupportedSchema { found: doc.project.schema_version, expected: PROJECT_SCHEMA_VERSION }
+    }
+    validate_persistable_project(doc.project)?
+    doc.project
+}
+
+/// Atomically saves `project` to `<root>/project.json`, creating the bundle
+/// directory if needed. `std.sys.Fs.write_atomic` stages a temporary sibling
+/// and renames it over the manifest, so readers observe either the old or
+/// the new valid JSON, never a partial write. A clean save clears any
+/// pending autosave generations.
+pub fn save_project_bundle(root: str, project: freemix.model.Project) needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    let manifest = encode_project_document(project)?
+    let bytes = std.bytes.of_str(manifest)
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        fail PersistenceError.ManifestTooLarge { bytes: bytes.len(), maximum: MAX_MANIFEST_BYTES }
+    }
+    let root_kind: Option<std.sys.FileKind> = if path_exists(root)? {
+        let st = try {
+            std.sys.Fs.stat(root)?
+        } catch {
+            e => fail fs_io_detail(root, e)
+        }
+        .Some(st.kind)
+    } else {
+        .None
+    }
+    match root_kind {
+        .Some(kind) => {
+            if !(kind is std.sys.FileKind.Dir) {
+                fail PersistenceError.NotABundle { path: root.clone() }
+            }
+        },
+        .None => ensure_dir(root)?,
+    }
+    ensure_dir(root)?
+    write_text_atomic(manifest_path(root), manifest)?
+    clear_autosave_directory(root)?
+}
+
+/// Reads and validates `<root>/project.json` without touching the journal.
+/// A missing bundle fails `NotFound`; a regular file or directory without a
+/// manifest fails `NotABundle`.
+pub fn load_project_bundle(root: str) -> freemix.model.Project needs { std.sys.Fs } fails { PersistenceError } {
+    let root_stat = try {
+        std.sys.Fs.stat(root)?
+    } catch {
+        e => fail fs_io_error(root, e)
+    }
+    if !(root_stat.kind is std.sys.FileKind.Dir) {
+        fail PersistenceError.NotABundle { path: root.clone() }
+    }
+    require_bundle_root(root)?
+    let path = manifest_path(root)
+    let manifest_stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => match e.kind {
+            std.sys.IoKind.NotFound => fail PersistenceError.NotABundle { path: root.clone() }
+            _ => fail fs_io_detail(path, e)
+        }
+    }
+    if !(manifest_stat.kind is std.sys.FileKind.File) {
+        fail PersistenceError.NotABundle { path: root.clone() }
+    }
+    if manifest_stat.len > MAX_MANIFEST_BYTES {
+        fail PersistenceError.ManifestTooLarge { bytes: manifest_stat.len, maximum: MAX_MANIFEST_BYTES }
+    }
+    let manifest = read_text_bounded(path, MAX_MANIFEST_BYTES, "project manifest")?
+    decode_project_document(manifest)?
+}
+
+/// Like `load_project_bundle`, also returning the root path.
+pub fn open_project_bundle(root: str) -> LoadedBundle needs { std.sys.Fs } fails { PersistenceError } {
+    let project = load_project_bundle(root)?
+    LoadedBundle { root: root.clone(), project }
+}

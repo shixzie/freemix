@@ -1,0 +1,49 @@
+namespace freemix.model
+
+test "refinements and input names hold over random values" (seed: u64, mut t: std.Tape) {
+    for _ in 0..48 {
+        let channel = t.uint_span(0, 12)
+        assert (check_overlay_channel(channel) is .Some(_)) == (channel >= 1 && channel <= 8)
+        let mix = t.uint_span(0, 20)
+        assert (check_mix_bank_index(mix) is .Some(_)) == (mix >= 1 && mix <= 16)
+        let gain = t.uint_span(0, 130_000).to_i64() - 100_000
+        assert (check_input_gain_millidb(gain) is .Some(_)) == (gain >= -96_000 && gain <= 24_000)
+        let balance = t.uint_span(0, 22_000).to_i64() - 11_000
+        assert (check_balance_basis_points(balance) is .Some(_)) == (balance >= -10_000 && balance <= 10_000)
+        let len = t.uint_span(0, 140)
+        let name = std.text.repeat("a", len)
+        let accepted = try { validate_input_name(name)?; true } catch { _ => false }
+        assert accepted == (len >= 1 && len <= MAX_INPUT_NAME_BYTES)
+    }
+}
+
+test "media list play order is a deterministic permutation" (seed: u64, mut t: std.Tape) {
+    for _ in 0..32 {
+        let len = t.uint_span(0, 16)
+        let seed_value = t.uint_span(0, 1_000_000)
+        let cycle = t.uint_span(0, 1000)
+        let a = media_list_play_order(len, Option.Some(seed_value), cycle)
+        let b = media_list_play_order(len, Option.Some(seed_value), cycle)
+        assert a == b
+        assert a.len() == len
+        let counts: Vec<u64> = []
+        for i in 0..len { counts.push(0) }
+        for value in a {
+            assert value < len
+            counts[value] += 1
+        }
+        for count in counts {
+            assert count == 1
+        }
+    }
+}
+
+test "capability keys and asset URIs validate over random strings" (seed: u64, mut t: std.Tape) {
+    for _ in 0..32 {
+        let len = t.uint_span(0, 24)
+        let text = std.text.repeat("x", len)
+        let uri = "asset://${text}"
+        let uri_ok = validate_asset_uri(uri, 1024)
+        assert uri_ok == (len > 0)
+    }
+}

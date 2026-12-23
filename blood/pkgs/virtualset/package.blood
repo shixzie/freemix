@@ -1,0 +1,10 @@
+Package {
+    name: "freemix.virtualset"
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "math", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

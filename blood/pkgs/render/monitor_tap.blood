@@ -1,0 +1,315 @@
+/// Latest-wins monitor tap telemetry seam (ported from the daemon monitor
+/// worker's one-slot-per-tap `finished: [Option<Vec<u8>>; 2]` slot and
+/// `SIMULATED_MONITOR_INTERVAL`/`MIN_GAP` cadence). The pure slot model keeps
+/// at most one pending frame per tap, assigns monotonic sequence numbers,
+/// counts stale overwrites, never blocks the producer, and hands the consumer
+/// a complete frame (never a torn partial buffer). Scope telemetry is gated by
+/// a frame-bucket cadence and returns either a `ScopeMonitorReport` or a typed
+/// cadence-skip result.
+namespace freemix.render
+
+/// Scales `width`x`height` down (never up) to fit `max_width`x`max_height`
+/// preserving aspect ratio, floors the scaled side, every side at least one
+/// pixel. Port of `fit_within` in `fm-daemon-render/monitor_tap.rs`.
+pub fn fit_within(width: u64, height: u64, max_width: u64, max_height: u64) -> Option<(u16, u16)> {
+    if width == 0u64 || height == 0u64 || max_width == 0u64 || max_height == 0u64 { return .None }
+    let fitted_width: u64 = 0u64
+    let fitted_height: u64 = 0u64
+    if width <= max_width && height <= max_height {
+        fitted_width = width
+        fitted_height = height
+    } else if width * max_height >= height * max_width {
+        fitted_width = max_width
+        fitted_height = std.num.max(height * max_width / width, 1u64)
+    } else {
+        fitted_width = std.num.max(width * max_height / height, 1u64)
+        fitted_height = max_height
+    }
+    if fitted_width > 65_535u64 || fitted_height > 65_535u64 { return .None }
+    .Some((fitted_width.to_u16(), fitted_height.to_u16()))
+}
+
+/// Fits project dimensions to the protocol's 640x360 monitor frame cap.
+pub fn fit_monitor(width: u64, height: u64) -> Option<(u16, u16)> {
+    fit_within(width, height, MAX_MONITOR_FRAME_WIDTH, MAX_MONITOR_FRAME_HEIGHT)
+}
+
+/// Monitor cadence gate: first frame immediately, then steady interval, or a
+/// burst on state change once the minimum gap has passed.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MonitorCadenceState {
+    pub last_emit_ms: Option<u64>,
+    pub interval_ms: u64,
+    pub min_gap_ms: u64,
+    pub emitted: u64,
+}
+
+pub fn MonitorCadenceState.new() -> MonitorCadenceState {
+    MonitorCadenceState {
+        last_emit_ms: .None,
+        interval_ms: SIMULATED_MONITOR_INTERVAL_MS,
+        min_gap_ms: SIMULATED_MONITOR_MIN_GAP_MS,
+        emitted: 0u64,
+    }
+}
+
+pub fn MonitorCadenceState.with_interval(
+    state: MonitorCadenceState,
+    interval_ms: u64,
+    min_gap_ms: u64,
+) -> MonitorCadenceState {
+    MonitorCadenceState { interval_ms, min_gap_ms, ..state }
+}
+
+pub fn MonitorCadenceState.due(mut state: MonitorCadenceState, changed: bool, now_ms: u64) -> bool {
+    let eligible: bool = match state.last_emit_ms {
+        .Some(last) => {
+            let elapsed = if now_ms >= last { now_ms - last } else { 0u64 }
+            elapsed >= state.interval_ms || (changed && elapsed >= state.min_gap_ms)
+        }
+        .None => true,
+    }
+    if eligible {
+        state.last_emit_ms = .Some(now_ms)
+        state.emitted += 1u64
+    }
+    eligible
+}
+
+/// Monotonic tap selector.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MonitorTapKind {
+    Program
+    Preview
+}
+
+/// One complete monitor frame published by the producer.
+@derive(Eq, Show)
+pub struct MonitorTapFrame {
+    pub sequence: u64
+    pub generation: u64
+    pub frame: u64
+    pub pts_ns: i64
+    pub width: u64
+    pub height: u64
+    pub checksum: u64
+    pub pixels: Vec<u8>
+}
+
+/// Result of one producer publish.
+@derive(Eq, Show, std.Json)
+pub enum MonitorPublishOutcome {
+    Published { sequence: u64 }
+    OverwroteUnread { sequence: u64, overwritten: u64 }
+    Rejected { detail: str }
+}
+
+/// Pure latest-wins single-slot tap. The queue depth is structurally bounded
+/// at one: a producer publish replaces any unread frame (counting a stale
+/// overwrite) and never blocks; a consumer read takes the newest unread frame
+/// atomically and marks it consumed.
+@derive(Eq, Show)
+pub struct MonitorTapSlot {
+    pub kind: MonitorTapKind
+    pub generation: u64
+    pub latest: Option<MonitorTapFrame>
+    pub last_read_sequence: u64
+    pub published_sequence: u64
+    pub published: u64
+    pub reads: u64
+    pub stale_overwrites: u64
+    pub max_pending_depth: u64
+}
+
+pub fn MonitorTapSlot.new(kind: MonitorTapKind) -> MonitorTapSlot {
+    MonitorTapSlot {
+        kind,
+        generation: 0u64,
+        latest: .None,
+        last_read_sequence: 0u64,
+        published_sequence: 0u64,
+        published: 0u64,
+        reads: 0u64,
+        stale_overwrites: 0u64,
+        max_pending_depth: 0u64,
+    }
+}
+
+pub fn MonitorTapSlot.pending_depth(slot: MonitorTapSlot) -> u64 {
+    match slot.latest {
+        .Some(_) => 1u64
+        .None => 0u64
+    }
+}
+
+pub fn MonitorTapSlot.is_fresh(slot: MonitorTapSlot) -> bool {
+    match slot.latest {
+        .Some(frame) => frame.sequence > slot.last_read_sequence
+        .None => false,
+    }
+}
+
+/// Publishes a frame under `generation`/timestamp. Rejects malformed buffers
+/// (zero dimensions, length != width*height*4, out-of-order generation) so a
+/// torn write can never be published. Returns the assigned monotonic sequence
+/// number, or counts a stale overwrite when an unread frame is replaced.
+pub fn MonitorTapSlot.publish(
+    mut slot: MonitorTapSlot,
+    generation: u64,
+    frame_number: u64,
+    pts_ns: i64,
+    width: u64,
+    height: u64,
+    pixels: Vec<u8>,
+) -> MonitorPublishOutcome {
+    if width == 0u64 || height == 0u64 {
+        return .Rejected { detail: "zero frame dimensions".clone() }
+    }
+    let expected = width * height * 4u64
+    if pixels.len() != expected {
+        return .Rejected { detail: "pixel buffer length does not match dimensions".clone() }
+    }
+    if generation < slot.generation {
+        return .Rejected { detail: "generation went backwards".clone() }
+    }
+    let sequence = slot.published_sequence + 1u64
+    let checksum = fnv1a_64(pixels.view_of())
+    let frame = MonitorTapFrame {
+        sequence,
+        generation,
+        frame: frame_number,
+        pts_ns,
+        width,
+        height,
+        checksum,
+        pixels: pixels.clone(),
+    }
+    let outcome: MonitorPublishOutcome = match slot.latest.clone() {
+        .Some(previous) => .OverwroteUnread {
+            sequence,
+            overwritten: previous.sequence,
+        }
+        .None => .Published { sequence }
+    }
+    if slot.latest is .Some(_) {
+        slot.stale_overwrites += 1u64
+    }
+    slot.generation = generation
+    slot.published_sequence = sequence
+    slot.published += 1u64
+    slot.latest = .Some(frame)
+    if slot.pending_depth() > slot.max_pending_depth {
+        slot.max_pending_depth = slot.pending_depth()
+    }
+    outcome
+}
+
+/// Consumer read: returns the newest unread frame and clears the slot, or
+/// `None` when nothing new was published since the last read.
+pub fn MonitorTapSlot.read_latest(mut slot: MonitorTapSlot) -> Option<MonitorTapFrame> {
+    let pending = slot.latest.clone()
+    let .Some(frame) = pending else { return .None }
+    if frame.sequence <= slot.last_read_sequence { return .None }
+    slot.latest = .None
+    slot.last_read_sequence = frame.sequence
+    slot.reads += 1u64
+    .Some(frame)
+}
+
+/// Assesses whether `frame` is internally intact (dimensions, length, digest).
+@budget(max_heap_allocs: 0)
+pub fn monitor_frame_intact(frame: MonitorTapFrame) -> bool {
+    if frame.width == 0u64 || frame.height == 0u64 { return false }
+    if frame.pixels.len() != frame.width * frame.height * 4u64 { return false }
+    fnv1a_64(frame.pixels.view_of()) == frame.checksum
+}
+
+/// Scope feed state: one report per cadence bucket, strictly increasing report
+/// sequence numbers, explicit settings-change reset.
+@derive(Eq, Show)
+pub struct ScopeFeedState {
+    pub settings: freemix.color.ScopeMonitorSettings,
+    pub last_bucket: Option<u64>,
+    pub sequence: u64,
+    pub reports: u64,
+    pub skipped: u64,
+    pub invalid: u64,
+}
+
+pub fn ScopeFeedState.new(settings: freemix.color.ScopeMonitorSettings) -> ScopeFeedState {
+    ScopeFeedState {
+        settings,
+        last_bucket: .None,
+        sequence: 0u64,
+        reports: 0u64,
+        skipped: 0u64,
+        invalid: 0u64,
+    }
+}
+
+pub fn ScopeFeedState.set_settings(mut state: ScopeFeedState, settings: freemix.color.ScopeMonitorSettings) {
+    state.settings = settings
+    state.last_bucket = .None
+}
+
+/// Typed result of one scope feed step.
+@derive(Eq)
+pub enum ScopeFeedOutcome {
+    Reported { sequence: u64, report: freemix.color.ScopeMonitorReport }
+    Skipped { frame_index: u64, cadence_frames: u64, next_selected_frame: u64 }
+    InvalidSettings
+    AnalysisUnavailable { frame_index: u64 }
+}
+
+/// Feeds one RGBA8 frame into the configured scope monitor at the persisted
+/// cadence: reports on the first frame of each `cadence_frames` bucket, and
+/// returns a typed skip result for frames inside an already-reported bucket.
+pub fn scope_feed_step(
+    mut state: ScopeFeedState,
+    frame_index: u64,
+    pixels: [u8],
+    width: u64,
+    height: u64,
+) -> ScopeFeedOutcome {
+    if !state.settings.is_valid() {
+        state.invalid += 1u64
+        return .InvalidSettings
+    }
+    let cadence = std.num.max(state.settings.cadence_frames, 1u64)
+    let bucket = frame_index / cadence
+    let already_reported: bool = match state.last_bucket {
+        .Some(last) => last == bucket
+        .None => false
+    }
+    if already_reported {
+        state.skipped += 1u64
+        return .Skipped {
+            frame_index,
+            cadence_frames: cadence,
+            next_selected_frame: (bucket + 1u64) * cadence,
+        }
+    }
+    let config = try {
+        freemix.color.ScopeMonitorConfig.from_settings(state.settings)?
+    } catch { _ => {
+        state.invalid += 1u64
+        return .InvalidSettings
+    } }
+    // The daemon gates cadence by bucket above, then analyses every frame
+    // (cadence_frames = 1 inside the monitor session).
+    let config_one = freemix.color.ScopeMonitorConfig { cadence_frames: 1u64, ..config }
+    let monitor = try {
+        freemix.color.ScopeMonitor.new(config_one)?
+    } catch { _ => return .AnalysisUnavailable { frame_index } }
+    let analysed = monitor.analyse(frame_index, pixels, width, height)
+    match analysed {
+        .Some(report) => {
+            let sequence = state.sequence + 1u64
+            state.sequence = sequence
+            state.reports += 1u64
+            state.last_bucket = .Some(bucket)
+            .Reported { sequence, report }
+        }
+        .None => .AnalysisUnavailable { frame_index }
+    }
+}

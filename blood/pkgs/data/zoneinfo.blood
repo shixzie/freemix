@@ -1,0 +1,127 @@
+namespace freemix.data
+
+/// One explicit UTC-offset transition in a zone rule table.
+@derive(Eq, Show)
+pub struct ZoneTransition {
+    pub at_seconds: i64
+    pub offset_minutes: i32
+    pub abbreviation: str
+}
+
+/// A pure, explicit time-zone description: an initial offset plus a sorted
+/// transition table. No OS time-zone files or system clock are consulted.
+@derive(Eq, Show)
+pub struct ZoneInfo {
+    pub name: str
+    pub initial_offset_minutes: i32
+    pub initial_abbreviation: str
+    pub transitions: Vec<ZoneTransition>
+}
+
+@derive(Eq, Show)
+pub struct ZoneMoment {
+    pub offset_minutes: i32
+    pub abbreviation: str
+}
+
+pub fn ZoneInfo.fixed(name: str, offset_minutes: i32) -> ZoneInfo fails { FormatError } {
+    let offset = UtcOffset.from_minutes(offset_minutes)?
+    let abbreviation: str = if offset.minutes == 0i32 { "UTC".clone() } else { UtcOffset.text(offset) }
+    ZoneInfo {
+        name: name.clone()
+        initial_offset_minutes: offset.minutes
+        initial_abbreviation: abbreviation
+        transitions: []
+    }
+}
+
+pub fn ZoneInfo.utc() -> ZoneInfo {
+    ZoneInfo { name: "UTC", initial_offset_minutes: 0, initial_abbreviation: "UTC", transitions: [] }
+}
+
+/// Parses `UTC`, `Z`, `+HH`, `+HHMM`, `+HH:MM`, or `UTC+HH:MM`.
+pub fn ZoneInfo.parse_offset(label: str) -> ZoneInfo fails { FormatError } {
+    let invalid = FormatError.InvalidDateTime(label.clone())
+    let trimmed = std.text.trim(label.clone())
+    if trimmed == "UTC" || trimmed == "Z" || trimmed == "utc" { return ZoneInfo.utc() }
+    let body: str = if trimmed.starts_with("UTC+") || trimmed.starts_with("UTC-") {
+        trimmed[3u64..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    if body.len() < 3u64 { fail invalid }
+    let sign = std.text.byte(body, 0u64)
+    if sign != '+' && sign != '-' { fail invalid }
+    let hh: u32 = match parse_digits(body, 1u64, 2u64) { .Some(v) => v, .None => fail invalid }
+    let mm: u32 = if body.len() == 3u64 {
+        0u32
+    } else if body.len() == 5u64 {
+        match parse_digits(body, 3u64, 2u64) { .Some(v) => v, .None => fail invalid }
+    } else if body.len() == 6u64 && std.text.byte(body, 3u64) == ':' {
+        match parse_digits(body, 4u64, 2u64) { .Some(v) => v, .None => fail invalid }
+    } else {
+        fail invalid
+    }
+    if mm >= 60u32 { fail invalid }
+    let total = hh.to_i64() * 60i64 + mm.to_i64()
+    let signed = if sign == '-' { -total } else { total }
+    let minutes = signed.to_i32()
+    let _ = UtcOffset.from_minutes(minutes)?
+    ZoneInfo {
+        name: trimmed.clone()
+        initial_offset_minutes: minutes
+        initial_abbreviation: trimmed.clone()
+        transitions: []
+    }
+}
+
+pub fn ZoneInfo.validate(zone: ZoneInfo) -> () fails { FormatError } {
+    let _ = UtcOffset.from_minutes(zone.initial_offset_minutes)?
+    let prev: i64 = -9_223_372_036_854_775_807i64
+    let first: bool = true
+    for transition in zone.transitions {
+        let _ = UtcOffset.from_minutes(transition.offset_minutes)?
+        if !first && transition.at_seconds <= prev {
+            fail FormatError.InvalidDateTime(zone.name.clone())
+        }
+        prev = transition.at_seconds
+        first = false
+    }
+}
+
+/// Looks up the offset and abbreviation effective at `unix_seconds`.
+pub fn ZoneInfo.offset_at(zone: ZoneInfo, unix_seconds: i64) -> ZoneMoment {
+    let offset = zone.initial_offset_minutes
+    let abbreviation = zone.initial_abbreviation.clone()
+    for transition in zone.transitions {
+        if transition.at_seconds <= unix_seconds {
+            offset = transition.offset_minutes
+            abbreviation = transition.abbreviation.clone()
+        } else {
+            break
+        }
+    }
+    ZoneMoment { offset_minutes: offset, abbreviation }
+}
+
+pub fn ZoneInfo.offset_text(zone: ZoneInfo, unix_seconds: i64) -> str {
+    let moment = ZoneInfo.offset_at(zone, unix_seconds)
+    let text: str = ""
+    if moment.offset_minutes >= 0i32 { text.push("+") }
+    text.push("${moment.abbreviation}")
+    let minutes = if moment.offset_minutes < 0i32 { -moment.offset_minutes } else { moment.offset_minutes }
+    text.push("(${minutes})")
+    text
+}
+
+/// Renders a timestamp with the zone's offset and abbreviation.
+pub fn format_in_zone(pattern: DatePattern, instant: DataTimestamp, zone: ZoneInfo, locale: DateLocale) -> str fails { FormatError } {
+    let moment = ZoneInfo.offset_at(zone, instant.seconds)
+    DatePattern.render_with(
+        pattern
+        instant
+        moment.offset_minutes.to_i64() * 60i64
+        .Some(moment.abbreviation.clone())
+        locale
+    )?
+}

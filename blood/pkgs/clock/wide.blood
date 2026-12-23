@@ -1,0 +1,36 @@
+/// Exact wide-integer helpers built on `std.bigint.BigInt`.
+namespace freemix.clock
+
+priv fn bi_i64(n: i64) -> std.bigint.BigInt { std.bigint.BigInt.from_i64(n) }
+
+priv fn bi_u64(n: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(n) }
+
+priv fn bi_zero() -> std.bigint.BigInt { std.bigint.BigInt.zero() }
+
+priv fn bi_one() -> std.bigint.BigInt { std.bigint.BigInt.one() }
+
+/// Floor division for a positive denominator (BigInt division truncates toward zero).
+priv fn bi_floor_div(n: std.bigint.BigInt, d: std.bigint.BigInt) -> std.bigint.BigInt fails { std.DivByZero } {
+    let q = n.div(d)?
+    let r = n.rem(d)?
+    if r.is_neg() { q.sub(bi_one()) } else { q }
+}
+
+/// Ceiling division for a positive denominator.
+priv fn bi_ceil_div(n: std.bigint.BigInt, d: std.bigint.BigInt) -> std.bigint.BigInt fails { std.DivByZero } {
+    let q = n.div(d)?
+    let r = n.rem(d)?
+    if r.is_zero() { q } else if r.is_neg() { q } else { q.add(bi_one()) }
+}
+
+priv fn bi_to_i64_or_zero(x: std.bigint.BigInt) -> i64 {
+    try { x.to_i64_checked()? } catch { std.Overflow {} => 0i64 }
+}
+
+priv fn bi_div_or_zero(n: std.bigint.BigInt, d: std.bigint.BigInt) -> std.bigint.BigInt {
+    try { n.div(d)? } catch { std.DivByZero {} => bi_zero() }
+}
+
+priv fn bi_rem_or_zero(n: std.bigint.BigInt, d: std.bigint.BigInt) -> std.bigint.BigInt {
+    try { n.rem(d)? } catch { std.DivByZero {} => bi_zero() }
+}

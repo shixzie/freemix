@@ -1,0 +1,650 @@
+namespace freemix.io
+
+// Pure V4L2 probe model, fourcc codec, frame-size/interval validation, stable
+// keys, device resolution, and fake inventory parsing (ported from
+// fm-io-linux::probe, v4l2, and fake).
+
+pub const V4L2_KEY_PREFIX: str = "v4l2:"
+
+pub const V4L2_FIELD_ANY: u64 = 0
+pub const V4L2_FIELD_NONE: u64 = 1
+pub const V4L2_FIELD_TOP: u64 = 2
+pub const V4L2_FIELD_BOTTOM: u64 = 3
+pub const V4L2_FIELD_INTERLACED: u64 = 4
+pub const V4L2_FIELD_SEQ_TB: u64 = 5
+pub const V4L2_FIELD_SEQ_BT: u64 = 6
+pub const V4L2_FIELD_ALTERNATE: u64 = 7
+pub const V4L2_FIELD_INTERLACED_TB: u64 = 8
+pub const V4L2_FIELD_INTERLACED_BT: u64 = 9
+
+// A V4L2 fourcc packed little-endian: 'Y' | 'U'<<8 | 'Y'<<16 | 'V'<<24.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct V4l2Fourcc {
+    pub code: u32
+}
+
+pub fn v4l2_fourcc(a: u8, b: u8, c: u8, d: u8) -> V4l2Fourcc {
+    V4l2Fourcc {
+        code: a.to_u32()
+            | (b.to_u32() << 8)
+            | (c.to_u32() << 16)
+            | (d.to_u32() << 24),
+    }
+}
+
+pub fn v4l2_fourcc_from_str(s: str) -> Option<V4l2Fourcc> {
+    if s.len() != 4 { return .None }
+    .Some(v4l2_fourcc(s.byte(0), s.byte(1), s.byte(2), s.byte(3)))
+}
+
+pub fn V4l2Fourcc.text(f: V4l2Fourcc) -> str {
+    let out = std.bytes.Bytes.with_capacity(4)
+    out.push_byte(f.code.to_u64().to_u8())
+    out.push_byte((f.code.to_u64() >> 8).to_u8())
+    out.push_byte((f.code.to_u64() >> 16).to_u8())
+    out.push_byte((f.code.to_u64() >> 24).to_u8())
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn V4l2Fourcc.pixel_format(f: V4l2Fourcc) -> Option<CapturePixelFormat> {
+    CapturePixelFormat.from_fourcc(f.text())
+}
+
+pub fn V4l2Fourcc.is_known(f: V4l2Fourcc) -> bool {
+    f.pixel_format() is .Some(_)
+}
+
+// Compatibility names for callers wanting a u32 <-> string pair.
+pub fn v4l2_fourcc_to_u32(s: str) -> Option<u32> {
+    match v4l2_fourcc_from_str(s) {
+        .Some(f) => .Some(f.code),
+        .None => .None,
+    }
+}
+
+pub fn v4l2_u32_to_fourcc(code: u32) -> V4l2Fourcc {
+    V4l2Fourcc { code }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct V4l2Rate {
+    pub num: u64
+    pub den: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub enum V4l2RawIntervals {
+    Discrete { intervals: Vec<V4l2Rate> }
+    Range { min: V4l2Rate, max: V4l2Rate }
+}
+
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub struct V4l2Size {
+    pub width: u64
+    pub height: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct V4l2RawSize {
+    pub width: u64
+    pub height: u64
+    pub intervals: V4l2RawIntervals
+}
+
+@derive(Eq, Show, std.Json)
+pub struct V4l2RawFormat {
+    pub fourcc: u32
+    pub sizes: Vec<V4l2RawSize>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct V4l2CurrentFormat {
+    pub width: u64
+    pub height: u64
+    pub field: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct V4l2RawNode {
+    pub path: str
+    pub driver: str
+    pub card: str
+    pub bus_info: str
+    pub capture: bool
+    pub formats: Vec<V4l2RawFormat>
+    pub current: Option<V4l2CurrentFormat>
+    pub no_signal: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct V4l2ProbedDevice {
+    pub info: CaptureDevice
+    pub no_signal: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct V4l2Key {
+    pub bus: str
+    pub ordinal: u64
+    pub card: str
+}
+
+pub const V4L2_STANDARD_SIZES: [V4l2Size; 12] = [
+    V4l2Size { width: 640, height: 360 },
+    V4l2Size { width: 640, height: 480 },
+    V4l2Size { width: 720, height: 480 },
+    V4l2Size { width: 720, height: 576 },
+    V4l2Size { width: 960, height: 540 },
+    V4l2Size { width: 1024, height: 576 },
+    V4l2Size { width: 1280, height: 720 },
+    V4l2Size { width: 1600, height: 900 },
+    V4l2Size { width: 1920, height: 1080 },
+    V4l2Size { width: 2560, height: 1440 },
+    V4l2Size { width: 3840, height: 2160 },
+    V4l2Size { width: 4096, height: 2160 },
+]
+
+pub const V4L2_STANDARD_RATES: [V4l2Rate; 10] = [
+    V4l2Rate { num: 24_000, den: 1_001 },
+    V4l2Rate { num: 24, den: 1 },
+    V4l2Rate { num: 25, den: 1 },
+    V4l2Rate { num: 30_000, den: 1_001 },
+    V4l2Rate { num: 30, den: 1 },
+    V4l2Rate { num: 50, den: 1 },
+    V4l2Rate { num: 60_000, den: 1_001 },
+    V4l2Rate { num: 60, den: 1 },
+    V4l2Rate { num: 100, den: 1 },
+    V4l2Rate { num: 120, den: 1 },
+]
+
+pub fn V4l2Key.text(k: V4l2Key) -> str {
+    if k.ordinal <= 1 {
+        "v4l2:${k.bus}#${k.card}"
+    } else {
+        "v4l2:${k.bus}@${k.ordinal}#${k.card}"
+    }
+}
+
+pub fn v4l2_key_parse(key: str) -> Option<V4l2Key> {
+    let rest = io_strip_prefix(key, V4L2_KEY_PREFIX)?
+    let pair = io_split_once(rest, "#")?
+    let location = pair.before
+    let card = pair.after
+    let bus: Option<str> = .None
+    let ordinal: u64 = 1
+    let at_pair = io_rsplit_once(location, "@")
+    match at_pair {
+        .Some(parts) => {
+            if parts.after.len() > 0 && io_ascii_digits(parts.after) {
+                let n = io_parse_u64(parts.after)?
+                if n < 2 { return .None }
+                bus = .Some(parts.before)
+                ordinal = n
+            } else {
+                bus = .Some(location)
+                ordinal = 1
+            }
+        }
+        .None => {
+            bus = .Some(location)
+            ordinal = 1
+        }
+    }
+    match bus {
+        .Some(b) => {
+            if b.len() == 0 || card.len() == 0 { return .None }
+            .Some(V4l2Key { bus: b, ordinal, card })
+        }
+        .None => .None,
+    }
+}
+
+pub fn v4l2_key_text(bus: str, ordinal: u64, card: str) -> str {
+    V4l2Key { bus: bus.clone(), ordinal, card: card.clone() }.text()
+}
+
+// Key-safe text: bounded, control characters replaced, without # or @.
+pub fn v4l2_key_text_component(text: str) -> str {
+    let bounded = capture_bounded_text(text, MAX_CAPTURE_TEXT_BYTES)
+    let out = std.bytes.Bytes.with_capacity(bounded.len())
+    for i in 0..bounded.len() {
+        let b = bounded.byte(i)
+        if b == '#' || b == '@' { out.push_byte('_') } else { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn v4l2_fits(value: u64, min: u64, max: u64, step: u64) -> bool {
+    if value < min || value > max { return false }
+    if step <= 1 { return true }
+    (value - min) % step == 0
+}
+
+pub fn v4l2_stepwise_sizes(
+    min_width: u64,
+    max_width: u64,
+    step_width: u64,
+    min_height: u64,
+    max_height: u64,
+    step_height: u64,
+) -> Vec<V4l2Size> {
+    let sizes: Vec<V4l2Size> = []
+    for candidate in V4L2_STANDARD_SIZES {
+        if v4l2_fits(candidate.width, min_width, max_width, step_width)
+            && v4l2_fits(candidate.height, min_height, max_height, step_height)
+        {
+            sizes.push(candidate)
+        }
+    }
+    let largest = V4l2Size {
+        width: std.num.min<u64>(max_width, MAX_CAPTURE_DIMENSION),
+        height: std.num.min<u64>(max_height, MAX_CAPTURE_DIMENSION),
+    }
+    if largest.width >= min_width
+        && largest.height >= min_height
+        && !sizes.contains(largest)
+    {
+        sizes.push(largest)
+    }
+    sizes
+}
+
+priv fn v4l2_interval_rate(interval: V4l2Rate) -> Option<freemix.types.FrameRate> {
+    if interval.num == 0 || interval.den == 0 { return .None }
+    try { .Some(freemix.types.FrameRate.make(interval.den, interval.num)?) } catch { _ => .None }
+}
+
+priv fn v4l2_standard_rate(rate: V4l2Rate) -> Option<freemix.types.FrameRate> {
+    if rate.num == 0 || rate.den == 0 { return .None }
+    try { .Some(freemix.types.FrameRate.make(rate.num, rate.den)?) } catch { _ => .None }
+}
+
+pub fn v4l2_interval_rates(intervals: V4l2RawIntervals) -> Vec<freemix.types.FrameRate> {
+    let rates: Vec<freemix.types.FrameRate> = []
+    match intervals {
+        .Discrete { intervals: list } => {
+            for interval in list {
+                match v4l2_interval_rate(interval) {
+                    .Some(r) => rates.push(r),
+                    .None => (),
+                }
+            }
+        }
+        .Range { min, max } => {
+            let fastest = v4l2_interval_rate(min)
+            let slowest = v4l2_interval_rate(max)
+            match (fastest, slowest) {
+                (.Some(fast), .Some(slow)) => {
+                    let slow_mh = v4l2_rate_millihertz(slow)
+                    let fast_mh = v4l2_rate_millihertz(fast)
+                    for pair in V4L2_STANDARD_RATES {
+                        let r = match v4l2_standard_rate(pair) {
+                            .Some(x) => x,
+                            .None => continue,
+                        }
+                        let mh = v4l2_rate_millihertz(r)
+                        if mh >= slow_mh && mh <= fast_mh {
+                            rates.push(r)
+                        }
+                    }
+                    rates.push(fast)
+                }
+                _ => ()
+            }
+        }
+    }
+    let kept: Vec<freemix.types.FrameRate> = []
+    for r in rates {
+        let limit = MAX_CAPTURE_FPS * r.den
+        if r.num > limit { continue }
+        if !kept.contains(r) { kept.push(r) }
+    }
+    kept
+}
+
+priv fn v4l2_rate_millihertz(r: freemix.types.FrameRate) -> u64 {
+    let den = if r.den == 0 { 1 } else { r.den }
+    r.num * 1_000 / den
+}
+
+pub fn v4l2_field_scan(field: u64, height: u64) -> CaptureScan {
+    if field == V4L2_FIELD_INTERLACED_BT || field == V4L2_FIELD_SEQ_BT {
+        return .InterlacedBff
+    }
+    if (field == V4L2_FIELD_INTERLACED || field == V4L2_FIELD_ALTERNATE)
+        && (height == 480 || height == 486)
+    {
+        return .InterlacedBff
+    }
+    if field == V4L2_FIELD_INTERLACED_TB
+        || field == V4L2_FIELD_SEQ_TB
+        || field == V4L2_FIELD_INTERLACED
+        || field == V4L2_FIELD_ALTERNATE
+    {
+        return .InterlacedTff
+    }
+    .Progressive
+}
+
+pub fn v4l2_node_formats(node: V4l2RawNode) -> Vec<CaptureFormat> {
+    let formats: Vec<CaptureFormat> = []
+    let raw_format_count = node.formats.len()
+    for raw in node.formats {
+        let pixel = match (V4l2Fourcc { code: raw.fourcc }).pixel_format() {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let raw_size_count = raw.sizes.len()
+        for size in raw.sizes {
+            if size.width < MIN_CAPTURE_DIMENSION || size.width > MAX_CAPTURE_DIMENSION
+                || size.height < MIN_CAPTURE_DIMENSION || size.height > MAX_CAPTURE_DIMENSION
+            {
+                continue
+            }
+            let scan: CaptureScan = match node.current {
+                .Some(cur) if cur.width == size.width && cur.height == size.height => {
+                    v4l2_field_scan(cur.field, size.height)
+                }
+                .Some(cur) if raw_format_count == 1 && raw_size_count == 1 => {
+                    v4l2_field_scan(cur.field, size.height)
+                }
+                _ => CaptureScan.Progressive,
+            }
+            for rate in v4l2_interval_rates(size.intervals) {
+                let f = CaptureFormat {
+                    width: size.width,
+                    height: size.height,
+                    rate,
+                    pixel_format: pixel,
+                    scan,
+                }
+                if (try f.validate()).is_ok() && !formats.contains(f) {
+                    formats.push(f)
+                }
+            }
+        }
+    }
+    formats.sort_by(|a: CaptureFormat, b: CaptureFormat| -> std.Ordering {
+        let area_a = a.width.saturating_mul(a.height)
+        let area_b = b.width.saturating_mul(b.height)
+        a.pixel_format.cmp(b.pixel_format)
+            .then(area_b.cmp(area_a))
+            .then(b.millihertz().cmp(a.millihertz()))
+            .then(a.scan.cmp(b.scan))
+            .then(a.token().cmp(b.token()))
+    })
+    if formats.len() > MAX_CAPTURE_DEVICE_FORMATS {
+        formats.truncate(MAX_CAPTURE_DEVICE_FORMATS)
+    }
+    formats
+}
+
+@derive(Eq, Show, std.Json)
+pub struct V4l2AudioPair {
+    pub path: str
+    pub device: Option<str>
+}
+
+priv fn v4l2_audio_for(audio_by_path: Vec<V4l2AudioPair>, path: str) -> Option<str> {
+    for pair in audio_by_path {
+        if pair.path == path { return pair.device.clone() }
+    }
+    .None
+}
+
+priv fn v4l2_node_order_parts(path: str) -> V4l2NodeOrder {
+    let n = path.len()
+    let at = n
+    while at > 0 {
+        let b = path.byte(at - 1)
+        if b >= '0' && b <= '9' {
+            at -= 1
+        } else {
+            break
+        }
+    }
+    V4l2NodeOrder {
+        prefix: io_own(path[0..at]),
+        number: io_parse_u64(path[at..n]) ?? std.u64.MAX,
+    }
+}
+
+@derive(Eq, Show)
+priv struct V4l2NodeOrder {
+    prefix: str
+    number: u64
+}
+
+priv fn v4l2_node_order_cmp(a: str, b: str) -> std.Ordering {
+    let oa = v4l2_node_order_parts(a)
+    let ob = v4l2_node_order_parts(b)
+    oa.prefix.cmp(ob.prefix).then(oa.number.cmp(ob.number))
+}
+
+pub fn v4l2_devices_from_nodes(
+    nodes: Vec<V4l2RawNode>,
+    audio_by_path: Vec<V4l2AudioPair>,
+) -> Vec<V4l2ProbedDevice> {
+    let sorted: Vec<V4l2RawNode> = []
+    for node in nodes {
+        if node.capture {
+            sorted.push(node.clone())
+        }
+    }
+    sorted.sort_by(|a: V4l2RawNode, b: V4l2RawNode| -> std.Ordering {
+        v4l2_node_order_cmp(a.path, b.path)
+    })
+    let seen_buses: Vec<V4l2SeenBus> = []
+    let devices: Vec<V4l2ProbedDevice> = []
+    for node in sorted {
+        let formats = v4l2_node_formats(node.clone())
+        if formats.len() == 0 { continue }
+        let bus = if node.bus_info.trim().len() == 0 {
+            v4l2_key_text_component(node.path)
+        } else {
+            v4l2_key_text_component(node.bus_info)
+        }
+        let ordinal: u64 = 1
+        let found_bus = false
+        for i in 0..seen_buses.len() {
+            if seen_buses[i].bus == bus {
+                seen_buses[i].count += 1
+                ordinal = seen_buses[i].count
+                found_bus = true
+                break
+            }
+        }
+        if !found_bus {
+            seen_buses.push(V4l2SeenBus { bus: bus.clone(), count: 1 })
+        }
+        let card_text = v4l2_key_text_component(node.card)
+        let card = if card_text.len() == 0 { "camera".clone() } else { card_text }
+        let key = V4l2Key { bus: bus.clone(), ordinal, card: card.clone() }
+        let key_text = key.text()
+        let audio = v4l2_audio_for(audio_by_path.clone(), node.path)
+        devices.push(V4l2ProbedDevice {
+            info: CaptureDevice {
+                stable_key: key_text,
+                name: card,
+                path: capture_bounded_text(node.path, MAX_CAPTURE_TEXT_BYTES),
+                driver: capture_bounded_text(node.driver, MAX_CAPTURE_TEXT_BYTES),
+                bus,
+                audio,
+                formats,
+            },
+            no_signal: node.no_signal,
+        })
+    }
+    devices.sort_by(|a: V4l2ProbedDevice, b: V4l2ProbedDevice| -> std.Ordering {
+        a.info.stable_key.cmp(b.info.stable_key)
+    })
+    devices
+}
+
+@derive(Eq, Show)
+priv struct V4l2SeenBus {
+    bus: str
+    count: u64
+}
+
+// Resolves a device key to an index in `devices`: exact stable key; for a
+// V4L2 key, the unique device with the same card and ordinal; else a node
+// path match.
+pub fn v4l2_resolve(key: str, devices: Vec<V4l2ProbedDevice>) -> Option<u64> {
+    for i in 0..devices.len() {
+        if devices[i].info.stable_key == key { return .Some(i) }
+    }
+    match v4l2_key_parse(key) {
+        .Some(wanted) => {
+            let found: Option<u64> = .None
+            let count: u64 = 0
+            for i in 0..devices.len() {
+                match v4l2_key_parse(devices[i].info.stable_key) {
+                    .Some(candidate) => {
+                        if candidate.card == wanted.card && candidate.ordinal == wanted.ordinal {
+                            count += 1
+                            found = .Some(i)
+                        }
+                    }
+                    .None => (),
+                }
+            }
+            if count == 1 { found } else { .None }
+        }
+        .None => {
+            for i in 0..devices.len() {
+                if devices[i].info.path == key { return .Some(i) }
+            }
+            .None
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct V4l2FakeDevice {
+    pub info: CaptureDevice
+    pub rgba: u32
+    pub stalled: bool
+    pub no_signal: bool
+}
+
+priv fn v4l2_fake_inventory_error(line_num: u64, what: str) -> IoError {
+    IoError.AdapterFailure {
+        detail: "fake capture inventory line ${line_num}: ${what}",
+        remediation: .None,
+    }
+}
+
+// Parses the tab-separated fake capture inventory (fm-io-linux::fake). Each
+// line is `key=... name=... path=... formats=...` with optional driver, bus,
+// audio, rgba, stalled, no_signal fields.
+pub fn v4l2_parse_fake_inventory(text: str) -> Vec<V4l2FakeDevice> fails { IoError } {
+    let devices: Vec<V4l2FakeDevice> = []
+    let lines = text.split("\n")
+    let line_number: u64 = 1
+    for raw_line in lines {
+        let line_num = line_number
+        line_number += 1
+        let line = raw_line.trim_end()
+        let trimmed = line.trim()
+        if trimmed.len() == 0 || io_starts_with(trimmed, "#") { continue }
+        // field-error helper is a free function so no local closure is kept.
+        let key: Option<str> = .None
+        let name: Option<str> = .None
+        let path: Option<str> = .None
+        let driver = "fake".clone()
+        let bus: Option<str> = .None
+        let audio: Option<str> = .None
+        let formats: Option<Vec<CaptureFormat>> = .None
+        let rgba: u32 = 0x808080FF
+        let stalled = false
+        let no_signal = false
+        for field in line.split("\t") {
+            let pair = match io_split_once(field, "=") {
+                .Some(p) => p,
+                .None => fail v4l2_fake_inventory_error(line_num, "field `${field}` has no value"),
+            }
+            let field_name = pair.before
+            let value = pair.after
+            match field_name {
+                "key" => key = .Some(value.clone()),
+                "name" => name = .Some(value.clone()),
+                "path" => path = .Some(value.clone()),
+                "driver" => driver = value.clone(),
+                "bus" => bus = .Some(value.clone()),
+                "audio" => audio = .Some(value.clone()),
+                "formats" => {
+                    let parsed: Vec<CaptureFormat> = []
+                    for token in value.split(",") {
+                        match (try CaptureFormat.from_token(token)) {
+                            .Ok(f) => parsed.push(f),
+                            _ => fail v4l2_fake_inventory_error(line_num, "bad format `${token}`"),
+                        }
+                    }
+                    formats = .Some(parsed)
+                }
+                "rgba" => {
+                    if value.len() != 8 {
+                        fail v4l2_fake_inventory_error(line_num, "`rgba` must be 8 hex digits")
+                    }
+                    match io_parse_hex_u32(value) {
+                        .Some(v) => rgba = v,
+                        .None => fail v4l2_fake_inventory_error(line_num, "`rgba` must be 8 hex digits"),
+                    }
+                }
+                "stalled" => {
+                    if value == "1" { stalled = true } else if value == "0" { stalled = false } else { fail v4l2_fake_inventory_error(line_num, "`stalled` must be 0 or 1") }
+                }
+                "no_signal" => {
+                    if value == "1" { no_signal = true } else if value == "0" { no_signal = false } else { fail v4l2_fake_inventory_error(line_num, "`no_signal` must be 0 or 1") }
+                }
+                _ => fail v4l2_fake_inventory_error(line_num, "unknown field `${field_name}`"),
+            }
+        }
+        let key_text = match key {
+            .Some(k) => k,
+            .None => fail v4l2_fake_inventory_error(line_num, "missing `key`"),
+        }
+        let path_text = match path {
+            .Some(p) => p,
+            .None => fail v4l2_fake_inventory_error(line_num, "missing `path`"),
+        }
+        let formats_value = match formats {
+            .Some(f) => f,
+            .None => fail v4l2_fake_inventory_error(line_num, "missing `formats`"),
+        }
+        let parsed_key = v4l2_key_parse(key_text)
+        let device_name = match name {
+            .Some(n) => n,
+            .None => match parsed_key {
+                .Some(k) => k.card,
+                .None => key_text.clone(),
+            },
+        }
+        let device_bus = match bus {
+            .Some(b) => b,
+            .None => match parsed_key {
+                .Some(k) => k.bus,
+                .None => "".clone(),
+            },
+        }
+        devices.push(V4l2FakeDevice {
+            info: CaptureDevice {
+                name: device_name,
+                bus: device_bus,
+                stable_key: key_text,
+                path: path_text,
+                driver,
+                audio,
+                formats: formats_value,
+            },
+            rgba,
+            stalled,
+            no_signal,
+        })
+    }
+    devices.sort_by(|a: V4l2FakeDevice, b: V4l2FakeDevice| -> std.Ordering {
+        a.info.stable_key.cmp(b.info.stable_key)
+    })
+    devices
+}

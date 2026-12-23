@@ -1,0 +1,596 @@
+namespace freemix.video
+
+/// Signed destination rectangle in target pixels; port of `ScaledViewport`.
+@derive(Copy, Eq, Show, Hash)
+pub struct ScaledViewport {
+    pub x: i64,
+    pub y: i64,
+    pub width: u64,
+    pub height: u64,
+}
+
+/// Returns the placement rectangle for a source placed in a target raster,
+/// or `None` when any dimension is zero.
+/// Fit floors the fitted axis and splits bars with the odd pixel on the far
+/// side; Fill rounds the overflowing axis up so every target pixel is covered.
+pub fn output_scaling_viewport(
+    scaling: freemix.types.OutputScaling,
+    source_width: u64,
+    source_height: u64,
+    target_width: u64,
+    target_height: u64,
+) -> Option<ScaledViewport> {
+    if source_width == 0 || source_height == 0 || target_width == 0 || target_height == 0 {
+        return .None
+    }
+    let target_is_narrower = target_width * source_height <= target_height * source_width
+    let width: u64 = 0
+    let height: u64 = 0
+    match scaling {
+        .Stretch => {
+            width = target_width
+            height = target_height
+        }
+        .OneToOne => {
+            width = source_width
+            height = source_height
+        }
+        .Fit => {
+            if target_is_narrower {
+                width = target_width
+                height = max_u64((target_width * source_height) / source_width, 1)
+            } else {
+                width = max_u64((target_height * source_width) / source_height, 1)
+                height = target_height
+            }
+        }
+        .Fill => {
+            if target_is_narrower {
+                width = div_ceil_u64(target_height * source_width, source_height)
+                height = target_height
+            } else {
+                width = target_width
+                height = div_ceil_u64(target_width * source_height, source_width)
+            }
+        }
+    }
+    .Some(ScaledViewport {
+        x: centered_origin_i64(target_width, width),
+        y: centered_origin_i64(target_height, height),
+        width,
+        height,
+    })
+}
+
+fn div_ceil_u64(numerator: u64, denominator: u64) -> u64 {
+    if denominator == 0 { return 0 }
+    (numerator + denominator - 1) / denominator
+}
+
+fn centered_origin_i64(target: u64, extent: u64) -> i64 {
+    (target.to_i64() - extent.to_i64()) / 2
+}
+
+/// Center-nearest mapping used by viewport sampling.
+fn center_nearest(coordinate: u64, source: u64, destination: u64) -> u64 {
+    let value = ((2 * coordinate + 1) * source) / (2 * destination)
+    min_u64(value, source.saturating_sub(1))
+}
+
+pub fn ScaledViewport.source_pixel(viewport: ScaledViewport, source_width: u32, source_height: u32, x: u32, y: u32) -> Option<(u32, u32)> {
+    let local_x = x.to_i64() - viewport.x
+    let local_y = y.to_i64() - viewport.y
+    if local_x < 0 || local_y < 0 || local_x >= viewport.width.to_i64() || local_y >= viewport.height.to_i64() {
+        return .None
+    }
+    .Some((
+        center_nearest(local_x.to_u64(), source_width.to_u64(), viewport.width).to_u32(),
+        center_nearest(local_y.to_u64(), source_height.to_u64(), viewport.height).to_u32(),
+    ))
+}
+
+/// Largest aspect-preserving size that fits inside `max_width x max_height`.
+pub fn fit_dimensions(source_width: u64, source_height: u64, max_width: u64, max_height: u64) -> (u64, u64) {
+    if source_width == 0 || source_height == 0 || max_width == 0 || max_height == 0 {
+        return (0, 0)
+    }
+    if max_width * source_height <= max_height * source_width {
+        (max_width, max_u64((max_width * source_height) / source_width, 1))
+    } else {
+        (max_u64((max_height * source_width) / source_height, 1), max_height)
+    }
+}
+
+/// Smallest aspect-preserving size that covers `target_width x target_height`.
+pub fn fill_dimensions(source_width: u64, source_height: u64, target_width: u64, target_height: u64) -> (u64, u64) {
+    if source_width == 0 || source_height == 0 || target_width == 0 || target_height == 0 {
+        return (0, 0)
+    }
+    if target_width * source_height <= target_height * source_width {
+        (div_ceil_u64(target_height * source_width, source_height), target_height)
+    } else {
+        (target_width, div_ceil_u64(target_width * source_height, source_width))
+    }
+}
+
+/// Crop rectangle in source pixel coordinates.
+@derive(Copy, Eq, Show, Hash, std.Json)
+pub struct CropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub fn CropRect.new(x: u32, y: u32, width: u32, height: u32) -> CropRect {
+    CropRect { x, y, width, height }
+}
+
+/// Clamps the rectangle to `frame_width x frame_height`; returns `None` when
+/// the crop is empty or outside the frame.
+pub fn CropRect.clamp_to(rect: CropRect, frame_width: u32, frame_height: u32) -> Option<CropRect> {
+    if rect.width == 0 || rect.height == 0 { return .None }
+    if rect.x >= frame_width || rect.y >= frame_height { return .None }
+    let right = rect.x.to_u64() + rect.width.to_u64()
+    let bottom = rect.y.to_u64() + rect.height.to_u64()
+    let cw = min_u64(right, frame_width.to_u64()) - rect.x.to_u64()
+    let ch = min_u64(bottom, frame_height.to_u64()) - rect.y.to_u64()
+    if cw == 0 || ch == 0 { return .None }
+    .Some(CropRect { x: rect.x, y: rect.y, width: cw.to_u32(), height: ch.to_u32() })
+}
+
+/// Copies a validated rectangle out of a strided RGBA8 source into a tightly
+/// packed output frame.
+pub fn crop_rgba8(
+    source: [u8],
+    frame_width: u32,
+    frame_height: u32,
+    stride: u64,
+    rect: CropRect,
+) -> Vec<u8> fails { VideoError } {
+    if rect.width == 0 { fail VideoError.CropZeroWidth }
+    if rect.height == 0 { fail VideoError.CropZeroHeight }
+    let row_bytes = frame_width.to_u64() * 4
+    if stride < row_bytes {
+        fail VideoError.StrideTooSmall { minimum: row_bytes, actual: stride }
+    }
+    let total = stride * frame_height.to_u64()
+    if source.len() != total {
+        fail VideoError.BufferLengthMismatch { expected: total, actual: source.len() }
+    }
+    let right = rect.x.to_u64() + rect.width.to_u64()
+    let bottom = rect.y.to_u64() + rect.height.to_u64()
+    if right > 0xffff_ffff || bottom > 0xffff_ffff {
+        fail VideoError.CropBoundsOverflow
+    }
+    if right > frame_width.to_u64() || bottom > frame_height.to_u64() {
+        fail VideoError.CropOutOfBounds { frame_width: frame_width.to_u64(), frame_height: frame_height.to_u64() }
+    }
+    let out: Vec<u8> = Vec.filled(rect.width.to_u64() * rect.height.to_u64() * 4, 0u8)
+    let y: u64 = 0
+    while y < rect.height.to_u64() {
+        let x: u64 = 0
+        while x < rect.width.to_u64() {
+            let src_at = (rect.y.to_u64() + y) * stride + (rect.x.to_u64() + x) * 4
+            let dst_at = (y * rect.width.to_u64() + x) * 4
+            out[dst_at] = source[src_at]
+            out[dst_at + 1] = source[src_at + 1]
+            out[dst_at + 2] = source[src_at + 2]
+            out[dst_at + 3] = source[src_at + 3]
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+pub fn crop_frame(source: FrameBuffer, rect: CropRect) -> FrameBuffer fails { VideoError } {
+    validate_frame_rgba(source)?
+    let pixels = crop_rgba8(source.pixels, source.width, source.height, source.stride, rect)?
+    FrameBuffer.from_packed(rect.width, rect.height, move pixels)?
+}
+
+/// Clamps `rect` to the frame and crops it.
+pub fn crop_frame_clamped(source: FrameBuffer, rect: CropRect) -> FrameBuffer fails { VideoError } {
+    let .Some(clamped) = rect.clamp_to(source.width, source.height) else {
+        fail VideoError.CropOutOfBounds { frame_width: source.width.to_u64(), frame_height: source.height.to_u64() }
+    }
+    crop_frame(source, clamped)?
+}
+
+fn map_nearest(destination: u64, source_size: u64, destination_size: u64) -> u64 {
+    let mapped = destination * source_size / destination_size
+    min_u64(mapped, source_size - 1)
+}
+
+/// Scales a tightly packed RGBA8 frame with deterministic nearest-neighbor
+/// sampling (port of `geometry.rs::scale_nearest`).
+pub fn scale_nearest_rgba8(
+    source: [u8],
+    source_width: u32,
+    source_height: u32,
+    width: u32,
+    height: u32,
+) -> Vec<u8> fails { VideoError } {
+    if source_width == 0 || width == 0 { fail VideoError.ZeroWidth }
+    if source_height == 0 || height == 0 { fail VideoError.ZeroHeight }
+    let src_len = source_width.to_u64() * source_height.to_u64() * 4
+    if source.len() < src_len {
+        fail VideoError.BufferLengthMismatch { expected: src_len, actual: source.len() }
+    }
+    let out: Vec<u8> = Vec.filled(width.to_u64() * height.to_u64() * 4, 0u8)
+    let y: u64 = 0
+    while y < height.to_u64() {
+        let sy = map_nearest(y, source_height.to_u64(), height.to_u64())
+        let x: u64 = 0
+        while x < width.to_u64() {
+            let sx = map_nearest(x, source_width.to_u64(), width.to_u64())
+            let src_at = (sy * source_width.to_u64() + sx) * 4
+            let dst_at = (y * width.to_u64() + x) * 4
+            out[dst_at] = source[src_at]
+            out[dst_at + 1] = source[src_at + 1]
+            out[dst_at + 2] = source[src_at + 2]
+            out[dst_at + 3] = source[src_at + 3]
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum Rotation {
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub struct Transform {
+    pub translation_x: i64,
+    pub translation_y: i64,
+    pub scale_width: u32,
+    pub scale_height: u32,
+    pub rotation: Rotation,
+}
+
+pub fn Transform.new(
+    translation_x: i64,
+    translation_y: i64,
+    scale_width: u32,
+    scale_height: u32,
+    rotation: Rotation,
+) -> Transform {
+    Transform { translation_x, translation_y, scale_width, scale_height, rotation }
+}
+
+fn clipped_start(position: i64, transformed_size: u32) -> u64 {
+    let start = clamp_i64(-position, 0, transformed_size.to_i64())
+    start.to_u64()
+}
+
+fn clipped_end(position: i64, transformed_size: u32, output_size: u32) -> u64 {
+    let end = clamp_i64(output_size.to_i64() - position, 0, transformed_size.to_i64())
+    end.to_u64()
+}
+
+/// Maps a coordinate in a rotated scaled raster back to pre-rotation scaled
+/// coordinates (port of `geometry.rs::inverse_rotate`).
+pub fn inverse_rotate(x: u64, y: u64, width: u32, height: u32, rotation: Rotation) -> (u64, u64) {
+    match rotation {
+        .Deg0 => (x, y),
+        .Deg90 => (y, height.to_u64() - 1 - x),
+        .Deg180 => (width.to_u64() - 1 - x, height.to_u64() - 1 - y),
+        .Deg270 => (width.to_u64() - 1 - y, x),
+    }
+}
+
+/// Renders a translated, scaled and clockwise quarter-turned source onto a
+/// transparent output canvas with nearest-neighbor sampling. Scaling is
+/// applied before rotation; translation positions the top-left of the rotated
+/// bounds on the canvas; off-canvas pixels are clipped.
+pub fn transform_nearest(
+    source: FrameBuffer,
+    output_width: u32,
+    output_height: u32,
+    transform: Transform,
+) -> FrameBuffer fails { VideoError } {
+    if transform.scale_width == 0 { fail VideoError.ZeroScaleWidth }
+    if transform.scale_height == 0 { fail VideoError.ZeroScaleHeight }
+    if output_width == 0 { fail VideoError.ZeroWidth }
+    if output_height == 0 { fail VideoError.ZeroHeight }
+    validate_frame_rgba(source)?
+    let output = FrameBuffer.packed(output_width, output_height)?
+    let rotated_width = if transform.rotation == .Deg0 || transform.rotation == .Deg180 {
+        transform.scale_width
+    } else {
+        transform.scale_height
+    }
+    let rotated_height = if transform.rotation == .Deg0 || transform.rotation == .Deg180 {
+        transform.scale_height
+    } else {
+        transform.scale_width
+    }
+    let col_start = clipped_start(transform.translation_x, rotated_width)
+    let col_end = clipped_end(transform.translation_x, rotated_width, output_width)
+    let row_start = clipped_start(transform.translation_y, rotated_height)
+    let row_end = clipped_end(transform.translation_y, rotated_height, output_height)
+    let rot_y = row_start
+    while rot_y < row_end {
+        let rot_x = col_start
+        while rot_x < col_end {
+            let dest_x = transform.translation_x + rot_x.to_i64()
+            let dest_y = transform.translation_y + rot_y.to_i64()
+            let (scaled_x, scaled_y) = inverse_rotate(rot_x, rot_y, transform.scale_width, transform.scale_height, transform.rotation)
+            let source_x = map_nearest(scaled_x, source.width.to_u64(), transform.scale_width.to_u64())
+            let source_y = map_nearest(scaled_y, source.height.to_u64(), transform.scale_height.to_u64())
+            if source_x < source.width.to_u64() && source_y < source.height.to_u64() {
+                let src_at = source_y * source.stride + source_x * 4
+                let dst_at = dest_y.to_u64() * output.stride + dest_x.to_u64() * 4
+                output.pixels[dst_at] = source.pixels[src_at]
+                output.pixels[dst_at + 1] = source.pixels[src_at + 1]
+                output.pixels[dst_at + 2] = source.pixels[src_at + 2]
+                output.pixels[dst_at + 3] = source.pixels[src_at + 3]
+            }
+            rot_x += 1
+        }
+        rot_y += 1
+    }
+    output
+}
+
+@derive(Copy, Eq, Show)
+struct Span {
+    output_start: u64,
+    count: u64,
+    local_start: u64,
+}
+
+fn visible_span(origin: i64, extent: u64, target: u32) -> Option<Span> {
+    let start = max_i64(origin, 0)
+    let end = min_i64(origin + extent.to_i64(), target.to_i64())
+    if end <= start { return .None }
+    .Some(Span {
+        output_start: start.to_u64(),
+        count: (end - start).to_u64(),
+        local_start: (start - origin).to_u64(),
+    })
+}
+
+struct AxisWeights {
+    starts: Vec<u64>,
+    lengths: Vec<u64>,
+    weights: Vec<f32>,
+    taps: u64,
+}
+
+fn AxisWeights.taps_for(weights: AxisWeights, index: u64) -> (u64, u64) {
+    let offset = index * weights.taps
+    let _ = offset
+    (weights.starts[index], weights.lengths[index])
+}
+
+fn catmull_rom(x: f64) -> f64 {
+    let ax = x.abs()
+    if ax < 1.0 {
+        (1.5 * ax - 2.5) * ax * ax + 1.0
+    } else if ax < 2.0 {
+        ((-0.5 * ax + 2.5) * ax - 4.0) * ax + 2.0
+    } else {
+        0.0
+    }
+}
+
+fn axis_weights(source_len: u32, viewport_len: u32, span: Span) -> AxisWeights {
+    let source_count = source_len.to_u64()
+    let scale = source_len.to_f64() / viewport_len.to_f64()
+    let filter_scale = if scale > 1.0 { scale } else { 1.0 }
+    let support = 2.0 * filter_scale
+    let taps = std.f64.ceil(support * 2.0).to_u64() + 1
+    let starts: Vec<u64> = Vec.with_capacity<u64>(span.count)
+    let lengths: Vec<u64> = Vec.with_capacity<u64>(span.count)
+    let weights: Vec<f32> = Vec.filled(span.count * taps, 0.0f32)
+    let exact: Vec<f64> = Vec.filled(taps, 0.0f64)
+    let index: u64 = 0
+    while index < span.count {
+        let center = (span.local_start.to_f64() + index.to_f64() + 0.5) * scale
+        let first_f = std.f64.floor(center - support)
+        let first_raw = if first_f < 0.0 { 0u64 } else { first_f.to_u64() }
+        let first = min_u64(first_raw, source_count - 1)
+        let last_f = std.f64.ceil(center + support)
+        let last_raw = if last_f < 0.0 { 0u64 } else { last_f.to_u64() }
+        let last = min_u64(min_u64(last_raw, source_count), first + taps)
+        if last <= first { last = first + 1 }
+        let used = last - first
+        for i in 0..taps { exact[i] = 0.0 }
+        let source_index = first
+        while source_index < last {
+            let distance = (source_index.to_f64() + 0.5 - center) / filter_scale
+            exact[source_index - first] = catmull_rom(distance)
+            source_index += 1
+        }
+        let sum: f64 = 0.0
+        for i in 0..used { sum += exact[i] }
+        if sum.abs() < 1e-6 {
+            for i in 0..taps { exact[i] = 0.0 }
+            let nearest_f = std.f64.floor(center)
+            let nearest = if nearest_f < 0.0 { 0u64 } else { nearest_f.to_u64() }
+            nearest = clamp_u64(nearest, first, last - 1)
+            exact[nearest - first] = 1.0
+            sum = 1.0
+        }
+        let row = index * taps
+        for i in 0..used {
+            weights[row + i] = (exact[i] / sum).to_f32()
+        }
+        starts.push(first)
+        lengths.push(used)
+        index += 1
+    }
+    AxisWeights { starts, lengths, weights, taps }
+}
+
+fn load_premul_pixel(source: [u8], stride: u64, x: u64, y: u64) -> [f32; 4] {
+    let at = y * stride + x * 4
+    let alpha = source[at + 3].to_f64()
+    let scale = alpha / 255.0
+    [
+        (source[at].to_f64() * scale).to_f32(),
+        (source[at + 1].to_f64() * scale).to_f32(),
+        (source[at + 2].to_f64() * scale).to_f32(),
+        alpha.to_f32(),
+    ]
+}
+
+fn store_straight_channel(c: f32, alpha: f32, unscale: f64) -> u8 {
+    let cf = c.to_f64()
+    let alpha_f = alpha.to_f64()
+    let clamped = if cf < 0.0 { 0.0 } else if cf > alpha_f { alpha_f } else { cf }
+    let value = std.f64.min(clamped * unscale + 0.5, 255.0)
+    value.to_u8()
+}
+
+fn store_straight_premul(pixel: [f32; 4]) -> Rgba8 {
+    let alpha = pixel[3]
+    let alpha_f = if alpha < 0.0 { 0.0 } else if alpha > 255.0 { 255.0 } else { alpha }
+    let alpha_byte = (alpha_f + 0.5).to_i64()
+    let alpha_u8 = if alpha_byte >= 255 { 255u8 } else { alpha_byte.to_u8() }
+    if alpha_u8 == 0 {
+        return Rgba8 { r: 0, g: 0, b: 0, a: 0 }
+    }
+    let unscale = 255.0 / alpha.to_f64()
+    Rgba8 {
+        r: store_straight_channel(pixel[0], alpha, unscale),
+        g: store_straight_channel(pixel[1], alpha, unscale),
+        b: store_straight_channel(pixel[2], alpha, unscale),
+        a: alpha_u8,
+    }
+}
+
+fn resample_into(
+    source: [u8],
+    source_width: u32,
+    source_height: u32,
+    stride: u64,
+    viewport: ScaledViewport,
+    columns: Span,
+    rows: Span,
+    out_w: u64,
+    mut out: Vec<u8>,
+) {
+    let horizontal = axis_weights(source_width, viewport.width.to_u32(), columns)
+    let vertical = axis_weights(source_height, viewport.height.to_u32(), rows)
+    let row_index: u64 = 0
+    while row_index < rows.count {
+        let (v_start, v_len) = AxisWeights.taps_for(vertical, row_index)
+        let out_y = rows.output_start + row_index
+        let col_index: u64 = 0
+        while col_index < columns.count {
+            let (h_start, h_len) = AxisWeights.taps_for(horizontal, col_index)
+            let total: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+            let vt: u64 = 0
+            while vt < v_len {
+                let source_y = v_start + vt
+                let v_weight = vertical.weights[row_index * vertical.taps + vt]
+                let row_sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+                let ht: u64 = 0
+                while ht < h_len {
+                    let source_x = h_start + ht
+                    let h_weight = horizontal.weights[col_index * horizontal.taps + ht]
+                    let p = load_premul_pixel(source, stride, source_x, source_y)
+                    row_sum[0] += p[0] * h_weight
+                    row_sum[1] += p[1] * h_weight
+                    row_sum[2] += p[2] * h_weight
+                    row_sum[3] += p[3] * h_weight
+                    ht += 1
+                }
+                total[0] += row_sum[0] * v_weight
+                total[1] += row_sum[1] * v_weight
+                total[2] += row_sum[2] * v_weight
+                total[3] += row_sum[3] * v_weight
+                vt += 1
+            }
+            let color = store_straight_premul(total)
+            let out_x = columns.output_start + col_index
+            let at = (out_y * out_w + out_x) * 4
+            out[at] = color.r
+            out[at + 1] = color.g
+            out[at + 2] = color.b
+            out[at + 3] = color.a
+            col_index += 1
+        }
+        row_index += 1
+    }
+}
+
+/// Places a strided straight-alpha RGBA8 source into an `out_width` x
+/// `out_height` packed raster according to `scaling` (port of
+/// `fm-codec-image/fit.rs`, single-threaded). Equal-size placements copy
+/// pixels exactly; other placements resample with a separable Catmull-Rom
+/// filter in premultiplied alpha. Pixels outside the viewport are transparent
+/// black.
+pub fn fit_rgba8(
+    source: [u8],
+    source_width: u32,
+    source_height: u32,
+    stride: u64,
+    out_width: u32,
+    out_height: u32,
+    scaling: freemix.types.OutputScaling,
+) -> Vec<u8> fails { VideoError } {
+    if source_width == 0 || out_width == 0 { fail VideoError.ZeroWidth }
+    if source_height == 0 || out_height == 0 { fail VideoError.ZeroHeight }
+    let row_bytes = source_width.to_u64() * 4
+    if stride < row_bytes {
+        fail VideoError.StrideTooSmall { minimum: row_bytes, actual: stride }
+    }
+    let src_total = stride * source_height.to_u64()
+    if source.len() < src_total {
+        fail VideoError.BufferLengthMismatch { expected: src_total, actual: source.len() }
+    }
+    let out_len = out_width.to_u64() * out_height.to_u64() * 4
+    if out_len > MAX_FRAME_BYTES {
+        fail VideoError.FrameTooLarge { required: out_len, maximum: MAX_FRAME_BYTES }
+    }
+    let .Some(viewport) = output_scaling_viewport(scaling, source_width.to_u64(), source_height.to_u64(), out_width.to_u64(), out_height.to_u64()) else {
+        fail VideoError.InvalidDimensions { width: source_width.to_u64(), height: source_height.to_u64() }
+    }
+    if viewport.width > 0xffff_ffff || viewport.height > 0xffff_ffff {
+        fail VideoError.LayoutOverflow
+    }
+    let out: Vec<u8> = Vec.filled(out_len, 0u8)
+    let .Some(columns) = visible_span(viewport.x, viewport.width, out_width) else {
+        return out
+    }
+    let .Some(rows) = visible_span(viewport.y, viewport.height, out_height) else {
+        return out
+    }
+    if viewport.width == source_width.to_u64() && viewport.height == source_height.to_u64() {
+        let row: u64 = 0
+        while row < rows.count {
+            let sy = rows.local_start + row
+            let col: u64 = 0
+            while col < columns.count {
+                let sx = columns.local_start + col
+                let src_at = sy * stride + sx * 4
+                let dst_at = ((rows.output_start + row) * out_width.to_u64() + columns.output_start + col) * 4
+                out[dst_at] = source[src_at]
+                out[dst_at + 1] = source[src_at + 1]
+                out[dst_at + 2] = source[src_at + 2]
+                out[dst_at + 3] = source[src_at + 3]
+                col += 1
+            }
+            row += 1
+        }
+        return out
+    }
+    resample_into(source, source_width, source_height, stride, viewport, columns, rows, out_width.to_u64(), mut out)
+    out
+}
+
+pub fn fit_frame(source: FrameBuffer, out_width: u32, out_height: u32, scaling: freemix.types.OutputScaling) -> FrameBuffer fails { VideoError } {
+    validate_frame_rgba(source)?
+    let pixels = fit_rgba8(source.pixels, source.width, source.height, source.stride, out_width, out_height, scaling)?
+    FrameBuffer.from_packed(out_width, out_height, move pixels)?
+}

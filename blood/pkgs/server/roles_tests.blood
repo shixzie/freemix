@@ -1,0 +1,79 @@
+namespace freemix.server
+
+test "role grants clamp client roles to the policy ceiling" {
+    assert clamp_role(.Viewer, .Operator) is .Viewer
+    assert clamp_role(.Operator, .Operator) is .Operator
+    assert clamp_role(.Admin, .Operator) is .Operator
+    assert clamp_role(.Admin, .Viewer) is .Viewer
+    assert clamp_role(.Replay, .Audio) is .Audio
+    assert clamp_role(.Graphics, .Admin) is .Graphics
+}
+
+test "role token validation rejects blank and control-bearing tokens" {
+    assert RoleTokenEntry.is_valid(RoleTokenEntry.new("op-token", 7, .Operator))
+    assert !RoleTokenEntry.is_valid(RoleTokenEntry.new("", 7, .Operator))
+    assert !RoleTokenEntry.is_valid(RoleTokenEntry.new("bad token", 7, .Operator))
+    assert !RoleTokenEntry.is_valid(RoleTokenEntry.new("line\nbreak", 7, .Operator))
+    let long = std.text.repeat("a", 257)
+    assert !RoleTokenEntry.is_valid(RoleTokenEntry.new(long, 7, .Operator))
+}
+
+test "static role table resolves known tokens and denies unknown or empty ones" {
+    let entries: Vec<RoleTokenEntry> = Vec.with_capacity(3)
+    entries.push(RoleTokenEntry.new("viewer-token", 11, .Viewer))
+    entries.push(RoleTokenEntry.new("operator-token", 15, .Operator))
+    entries.push(RoleTokenEntry.new("admin-token", 16, .Admin))
+    let viewer = resolve_role_entries(entries, "viewer-token")
+    match viewer {
+        .Some(grant) => assert grant.principal_id == 11 && grant.max_role is .Viewer,
+        .None => assert false,
+    }
+    let op = resolve_role_entries(entries, "operator-token")
+    match op {
+        .Some(grant) => assert grant.principal_id == 15 && grant.max_role is .Operator,
+        .None => assert false,
+    }
+    assert resolve_role_entries(entries, "unknown-token").is_none()
+    assert resolve_role_entries(entries, "").is_none()
+    let dup: Vec<RoleTokenEntry> = Vec.with_capacity(2)
+    dup.push(RoleTokenEntry.new("same-token", 1, .Viewer))
+    dup.push(RoleTokenEntry.new("same-token", 2, .Admin))
+    let first = resolve_role_entries(dup, "same-token")
+    match first {
+        .Some(grant) => assert grant.principal_id == 1 && grant.max_role is .Viewer,
+        .None => assert false,
+    }
+}
+
+test "RolePolicy layers resolve tokens without leaking on misses" {
+    let fixed = RoleTokenEntry.new("op-token", 42, .Operator)
+    provide { RolePolicy.Fixed(fixed) } {
+        let found = RolePolicy.resolve("op-token")
+        match found {
+            .Some(grant) => assert grant.principal_id == 42 && grant.max_role is .Operator,
+            .None => assert false,
+        }
+        assert RolePolicy.resolve("wrong-token").is_none()
+        assert RolePolicy.resolve("").is_none()
+    }
+    let table: Vec<RoleTokenEntry> = Vec.with_capacity(2)
+    table.push(RoleTokenEntry.new("viewer-token", 11, .Viewer))
+    table.push(RoleTokenEntry.new("admin-token", 16, .Admin))
+    provide { RolePolicy.Table(table) } {
+        let viewer = RolePolicy.resolve("viewer-token")
+        match viewer {
+            .Some(grant) => assert grant.max_role is .Viewer,
+            .None => assert false,
+        }
+        let admin = RolePolicy.resolve("admin-token")
+        match admin {
+            .Some(grant) => assert grant.principal_id == 16 && grant.max_role is .Admin,
+            .None => assert false,
+        }
+        assert RolePolicy.resolve("nope").is_none()
+    }
+    provide { RolePolicy.DenyAll } {
+        assert RolePolicy.resolve("any-token").is_none()
+        assert RolePolicy.resolve("").is_none()
+    }
+}

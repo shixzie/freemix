@@ -1,0 +1,449 @@
+namespace freemix.codec
+
+/// Maximum length of a portable codec, profile, level, or container identifier.
+pub const MAX_IDENTIFIER_BYTES: u64 = 64
+/// Maximum attached codec initialization data (1 MiB).
+pub const MAX_CODEC_CONFIG_BYTES: u64 = 1_048_576
+/// Maximum channels in a decoded audio layout.
+pub const MAX_AUDIO_CHANNELS: u64 = 16
+/// Highest accepted audio sample rate.
+pub const MAX_SAMPLE_RATE_HZ: u64 = 192_000
+
+/// Media domain of a codec or stream.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MediaKind {
+    Audio
+    Video
+}
+
+/// Well-known portable codec identifiers from the source contract, plus
+/// the local-file adapter codecs used by the FFmpeg adapter.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum KnownCodec {
+    H264
+    H265
+    Av1
+    Vp9
+    Aac
+    Opus
+    Pcm
+    ProRes
+    Mjpeg
+}
+
+pub fn KnownCodec.as_str(codec: KnownCodec) -> str {
+    match codec {
+        .H264 => "video/h264"
+        .H265 => "video/h265"
+        .Av1 => "video/av1"
+        .Vp9 => "video/vp9"
+        .Aac => "audio/aac"
+        .Opus => "audio/opus"
+        .Pcm => "audio/pcm"
+        .ProRes => "video/prores"
+        .Mjpeg => "video/mjpeg"
+    }
+}
+
+/// Lowercases ASCII letters without locale or Unicode tables.
+pub fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        let lowered = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        out.push_byte(lowered)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn KnownCodec.media_kind(codec: KnownCodec) -> MediaKind {
+    match codec {
+        .Aac | .Opus | .Pcm => .Audio
+        _ => .Video
+    }
+}
+
+pub fn KnownCodec.ffmpeg_encoder(codec: KnownCodec) -> Option<str> {
+    match codec {
+        .H264 => .Some("libx264")
+        .H265 => .Some("libx265")
+        .Av1 => .Some("libaom-av1")
+        .Vp9 => .Some("libvpx-vp9")
+        .Aac => .Some("aac")
+        .Opus => .Some("libopus")
+        .Pcm => .Some("pcm_s16le")
+        .ProRes => .Some("prores_ks")
+        .Mjpeg => .Some("mjpeg")
+    }
+}
+
+/// Outcome of validating a portable identifier.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum FormatError {
+    EmptyProfile
+    ProfileTooLong { actual: u64, maximum: u64 }
+    InvalidProfile
+    EmptyLevel
+    LevelTooLong { actual: u64, maximum: u64 }
+    InvalidLevel
+    EmptyCodec
+    CodecTooLong { actual: u64, maximum: u64 }
+    InvalidCodec
+    CodecConfigTooLarge { actual: u64, maximum: u64 }
+    InvalidTimeBase { num: u64, den: u64 }
+    InvalidSampleRate { hz: u64 }
+    InvalidChannels { channels: u64 }
+}
+
+priv fn is_portable_byte(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z')
+        || (byte >= 'A' && byte <= 'Z')
+        || (byte >= '0' && byte <= '9')
+        || byte == '-'
+        || byte == '_'
+        || byte == '.'
+}
+
+fn portable_valid(value: str) -> bool {
+    let i: u64 = 0
+    let bytes: [u8] = value
+    while i < bytes.len() {
+        if !is_portable_byte(bytes[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Extensible codec identifier such as `video/h264`.
+@derive(Eq, Hash, Show, std.Json)
+pub struct CodecId {
+    priv raw: str
+}
+
+pub fn CodecId.new(value: str) -> CodecId fails { FormatError } {
+    if value.len() == 0 { fail FormatError.EmptyCodec }
+    if value.len() > MAX_IDENTIFIER_BYTES {
+        fail FormatError.CodecTooLong { actual: value.len(), maximum: MAX_IDENTIFIER_BYTES }
+    }
+    let bytes: [u8] = value
+    let i: u64 = 0
+    while i < bytes.len() {
+        let byte = bytes[i]
+        if !(is_portable_byte(byte) || byte == '/') { fail FormatError.InvalidCodec }
+        i += 1
+    }
+    CodecId { raw: value.clone() }
+}
+
+priv fn codec_id_unchecked(value: str) -> CodecId {
+    CodecId { raw: value.clone() }
+}
+
+pub fn CodecId.as_str(value: CodecId) -> str {
+    value.raw.clone()
+}
+
+pub fn KnownCodec.codec_id(codec: KnownCodec) -> CodecId {
+    codec_id_unchecked(codec.as_str())
+}
+
+/// Portable codec profile name (for example `high` or `main10`).
+@derive(Eq, Hash, Show, std.Json)
+pub struct CodecProfile {
+    priv raw: str
+}
+
+pub fn CodecProfile.new(value: str) -> CodecProfile fails { FormatError } {
+    if value.len() == 0 { fail FormatError.EmptyProfile }
+    if value.len() > MAX_IDENTIFIER_BYTES {
+        fail FormatError.ProfileTooLong { actual: value.len(), maximum: MAX_IDENTIFIER_BYTES }
+    }
+    if !portable_valid(value) { fail FormatError.InvalidProfile }
+    CodecProfile { raw: value.clone() }
+}
+
+pub fn CodecProfile.as_str(value: CodecProfile) -> str {
+    value.raw.clone()
+}
+
+/// Portable codec level name (for example `4.1`).
+@derive(Eq, Hash, Show, std.Json)
+pub struct CodecLevel {
+    priv raw: str
+}
+
+pub fn CodecLevel.new(value: str) -> CodecLevel fails { FormatError } {
+    if value.len() == 0 { fail FormatError.EmptyLevel }
+    if value.len() > MAX_IDENTIFIER_BYTES {
+        fail FormatError.LevelTooLong { actual: value.len(), maximum: MAX_IDENTIFIER_BYTES }
+    }
+    if !portable_valid(value) { fail FormatError.InvalidLevel }
+    CodecLevel { raw: value.clone() }
+}
+
+pub fn CodecLevel.as_str(value: CodecLevel) -> str {
+    value.raw.clone()
+}
+
+/// Exact rational media time base, numerator over nonzero denominator.
+@derive(Copy, Eq, Hash, Ord, Show, std.Json)
+pub struct TimeBase {
+    pub num: u64
+    pub den: u64
+}
+
+pub fn TimeBase.new(num: u64, den: u64) -> TimeBase fails { FormatError } {
+    if num == 0 || den == 0 { fail FormatError.InvalidTimeBase { num: num, den: den } }
+    TimeBase { num: num, den: den }
+}
+
+/// A compression format description used to configure a codec.
+@derive(Eq, Show, std.Json)
+pub struct EncodedFormat {
+    pub codec: CodecId
+    pub media_kind: MediaKind
+    pub profile: Option<CodecProfile>
+    pub level: Option<CodecLevel>
+    pub time_base: TimeBase
+    pub codec_config: Vec<u8>
+}
+
+pub fn EncodedFormat.new(codec: CodecId, media_kind: MediaKind, time_base: TimeBase) -> EncodedFormat {
+    EncodedFormat {
+        codec: codec.clone(),
+        media_kind: media_kind,
+        profile: .None,
+        level: .None,
+        time_base: time_base,
+        codec_config: [],
+    }
+}
+
+pub fn EncodedFormat.with_profile(move value: EncodedFormat, profile: CodecProfile) -> EncodedFormat {
+    value.profile = .Some(profile.clone())
+    value
+}
+
+pub fn EncodedFormat.with_level(move value: EncodedFormat, level: CodecLevel) -> EncodedFormat {
+    value.level = .Some(level.clone())
+    value
+}
+
+pub fn EncodedFormat.with_codec_config(move value: EncodedFormat, bytes: Vec<u8>) -> EncodedFormat fails { FormatError } {
+    if bytes.len() > MAX_CODEC_CONFIG_BYTES {
+        fail FormatError.CodecConfigTooLarge { actual: bytes.len(), maximum: MAX_CODEC_CONFIG_BYTES }
+    }
+    value.codec_config = bytes.clone()
+    value
+}
+
+pub fn EncodedFormat.media_kind(format: EncodedFormat) -> MediaKind {
+    format.media_kind
+}
+
+pub fn EncodedFormat.codec(format: EncodedFormat) -> CodecId {
+    format.codec.clone()
+}
+
+/// Decoded audio format: sample rate, channel count, and semantic layout.
+@derive(Eq, Show, std.Json)
+pub struct DecodedAudioFormat {
+    pub sample_rate: u64
+    pub channels: u64
+    pub layout: freemix.types.ChannelLayout
+}
+
+pub fn DecodedAudioFormat.new(sample_rate: u64, channels: u64, layout: freemix.types.ChannelLayout) -> DecodedAudioFormat fails { FormatError } {
+    if sample_rate == 0 || sample_rate > MAX_SAMPLE_RATE_HZ {
+        fail FormatError.InvalidSampleRate { hz: sample_rate }
+    }
+    if channels == 0 || channels > MAX_AUDIO_CHANNELS {
+        fail FormatError.InvalidChannels { channels: channels }
+    }
+    DecodedAudioFormat { sample_rate: sample_rate, channels: channels, layout: layout }
+}
+
+/// Decoded video format: pixel format and frame dimensions.
+@derive(Copy, Eq, Show, std.Json)
+pub struct DecodedVideoFormat {
+    pub pixel_format: freemix.types.PixelFormat
+    pub dimensions: freemix.types.VideoDimensions
+}
+
+pub fn DecodedVideoFormat.new(pixel_format: freemix.types.PixelFormat, dimensions: freemix.types.VideoDimensions) -> DecodedVideoFormat {
+    DecodedVideoFormat { pixel_format: pixel_format, dimensions: dimensions }
+}
+
+/// Either a decoded audio or decoded video format.
+@derive(Eq, Show, std.Json)
+pub enum DecodedFormat {
+    Audio(DecodedAudioFormat)
+    Video(DecodedVideoFormat)
+}
+
+pub fn DecodedFormat.media_kind(format: DecodedFormat) -> MediaKind {
+    match format {
+        .Audio(_) => .Audio
+        .Video(_) => .Video
+    }
+}
+
+pub fn DecodedFormat.audio(format: DecodedFormat) -> Option<DecodedAudioFormat> {
+    match format {
+        .Audio(audio) => .Some(audio)
+        .Video(_) => .None
+    }
+}
+
+pub fn DecodedFormat.video(format: DecodedFormat) -> Option<DecodedVideoFormat> {
+    match format {
+        .Audio(_) => .None
+        .Video(video) => .Some(video)
+    }
+}
+
+/// Preferred decoded pixel formats for negotiation, most preferred first.
+pub const PIXEL_FORMAT_PREFERENCE: [freemix.types.PixelFormat; 9] = [
+    freemix.types.PixelFormat.Rgba8,
+    freemix.types.PixelFormat.Bgra8,
+    freemix.types.PixelFormat.Argb8,
+    freemix.types.PixelFormat.Nv12,
+    freemix.types.PixelFormat.P010,
+    freemix.types.PixelFormat.I420,
+    freemix.types.PixelFormat.Gray8,
+    freemix.types.PixelFormat.Rgba16F,
+    freemix.types.PixelFormat.Rgba32F,
+]
+
+/// Negotiates a decoded video format from provider outputs. An exact
+/// dimension and preferred pixel format match wins; otherwise the first
+/// output with matching dimensions is selected. `None` when no output has
+/// the requested dimensions.
+pub fn negotiate_video_format(
+    outputs: [DecodedFormat],
+    dimensions: freemix.types.VideoDimensions,
+    preferred: [freemix.types.PixelFormat],
+) -> Option<DecodedVideoFormat> {
+    for pixel in preferred {
+        for output in outputs {
+            match output {
+                .Video(video) => {
+                    if video.dimensions == dimensions && video.pixel_format == pixel {
+                        return .Some(video)
+                    }
+                }
+                .Audio(_) => {}
+            }
+        }
+    }
+    for output in outputs {
+        match output {
+            .Video(video) => {
+                if video.dimensions == dimensions { return .Some(video) }
+            }
+            .Audio(_) => {}
+        }
+    }
+    .None
+}
+
+/// Negotiates a decoded audio format from provider outputs. Exact sample
+/// rate and channel count win; otherwise any output with the same channel
+/// count; otherwise `None`.
+pub fn negotiate_audio_format(
+    outputs: [DecodedFormat],
+    sample_rate: u64,
+    channels: u64,
+) -> Option<DecodedAudioFormat> {
+    let fallback: Option<DecodedAudioFormat> = .None
+    for output in outputs {
+        match output {
+            .Audio(audio) => {
+                if audio.sample_rate == sample_rate && audio.channels == channels {
+                    return .Some(audio)
+                }
+                if fallback.is_none() && audio.channels == channels {
+                    fallback = .Some(audio)
+                }
+            }
+            .Video(_) => {}
+        }
+    }
+    fallback
+}
+
+/// Builds a decoded format from a probed pixel format name and dimensions,
+/// rejecting unsupported or alpha/HDR source pixel formats.
+pub fn pixel_format_from_name(name: str) -> Option<freemix.types.PixelFormat> {
+    match name {
+        "nv12" => .Some(.Nv12),
+        "yuv420p" | "yuv422p" | "yuv444p" | "yuv420p10le" | "yuv422p10le" | "yuv444p10le"
+        | "yuv420p12le" | "yuv422p12le" | "yuv444p12le" | "rgb24" | "bgr24"
+        | "gbrp" | "gbrp10le" | "gray" | "gray10le" | "gray12le" => .Some(.I420),
+        "p010le" => .Some(.P010),
+        _ => .None,
+    }
+}
+
+/// Whether `value` is a supported non-alpha source pixel format.
+pub fn supported_non_alpha_pixel_format(value: str) -> bool {
+    match value {
+        "yuv420p" | "yuv422p" | "yuv444p" | "yuv420p10le" | "yuv422p10le"
+        | "yuv444p10le" | "yuv420p12le" | "yuv422p12le" | "yuv444p12le"
+        | "nv12" | "p010le" | "rgb24" | "bgr24" | "gbrp" | "gbrp10le"
+        | "gray" | "gray10le" | "gray12le" => true
+        _ => false
+    }
+}
+
+/// Whether `value` is a supported alpha source pixel format.
+pub fn supported_alpha_pixel_format(value: str) -> bool {
+    match value {
+        "yuva420p" | "yuva422p" | "yuva444p" | "yuva420p10le" | "yuva422p10le"
+        | "yuva444p10le" | "yuva420p12le" | "yuva422p12le" | "yuva444p12le"
+        | "gbrap" | "gbrap10le" | "gbrap12le" | "gbrap16le" | "rgba" | "bgra"
+        | "argb" | "abgr" | "ya8" | "ya16le" => true
+        _ => false
+    }
+}
+
+pub fn source_has_alpha(value: str) -> bool {
+    match value {
+        "rgba" | "bgra" | "argb" | "abgr" | "ya8" | "ya16le" => true
+        _ => value.starts_with("yuva") || value.starts_with("gbrap")
+    }
+}
+
+pub fn is_hdr_transfer(value: str) -> bool {
+    match value {
+        "smpte2084" | "arib-std-b67" => true
+        _ => false
+    }
+}
+
+/// Checks one dimension against zero and an upper limit.
+pub fn check_dimension(actual: u64, maximum: u64, kind: LimitKind) -> () fails { ProbeError } {
+    if actual == 0 { fail ProbeError.MalformedProbe }
+    if actual > maximum {
+        fail ProbeError.LimitExceeded { kind: kind, actual: actual, maximum: maximum }
+    }
+}
+
+/// Parses a `num/den` frame-rate string. `"N/A"`, `"0/0"`, and zero
+/// numerator or denominator return `.None` without division by zero.
+pub fn parse_frame_rate(raw: str) -> Option<freemix.types.FrameRate> {
+    let parts: Vec<str> = raw.split("/")
+    if parts.len() != 2 { return .None }
+    let num_opt: Option<u64> = try { .Some(std.num.parse_u64(parts[0].trim())?) } catch { _ => .None }
+    let den_opt: Option<u64> = try { .Some(std.num.parse_u64(parts[1].trim())?) } catch { _ => .None }
+    let .Some(num) = num_opt else { return .None }
+    let .Some(den) = den_opt else { return .None }
+    if num == 0 || den == 0 { return .None }
+    let rate_opt: Option<freemix.types.FrameRate> = try {
+        .Some(freemix.types.FrameRate.make(num, den)?)
+    } catch { _ => .None }
+    rate_opt
+}

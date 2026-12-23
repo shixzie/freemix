@@ -1,0 +1,254 @@
+namespace freemix.capture_node
+
+priv fn wt_engine() -> EngineIdentity {
+    EngineIdentity { engine_id: "engine-a".clone(), state_epoch: 7u64, log_id: "log-a".clone() }
+}
+
+priv fn wt_camera_ad() -> CameraAdvertisement {
+    CameraAdvertisement {
+        camera_id: 1u64,
+        stable_key: "fake:1".clone(),
+        name: "Camera One".clone(),
+        format: "1920x1080@30/1:yuyv:p".clone(),
+        width: 1920u64,
+        height: 1080u64,
+        rate_num: 30u64,
+        rate_den: 1u64,
+        audio: true,
+    }
+}
+
+priv fn wt_publication_ad() -> PublicationAdvertisement {
+    PublicationAdvertisement {
+        id: 1u64,
+        source: .Camera,
+        media_kind: .Video,
+        sequence: 3u64,
+        presentation_ns: 100_000_000i64,
+    }
+}
+
+priv fn wt_node_message(kind: u64) -> NodeToBroker {
+    match kind {
+        0u64 => NodeToBroker.Register {
+            protocol: BROKER_PROTOCOL_VERSION,
+            node_id: "node-a".clone(),
+            node_name: "Node A".clone(),
+            session_id: "user-7".clone(),
+            engine: wt_engine(),
+            cameras: [wt_camera_ad()],
+            publications: [wt_publication_ad()],
+        },
+        1u64 => NodeToBroker.Heartbeat { session: 1u64, generation: 2u64, sequence: 9u64, sent_at_ms: 1_000u64 },
+        2u64 => NodeToBroker.SubscriptionAck { session: 1u64, generation: 2u64, camera_id: 1u64, subscription_id: 4u64 },
+        3u64 => NodeToBroker.UnsubscribeAck { session: 1u64, generation: 2u64, camera_id: 1u64, subscription_id: 4u64 },
+        4u64 => NodeToBroker.FrameReady {
+            session: 1u64,
+            generation: 2u64,
+            camera_id: 1u64,
+            media: .Audio,
+            sequence: 12u64,
+            presentation_ns: 400_000_000i64,
+            byte_len: 4096u64,
+            keyframe: false,
+        },
+        5u64 => NodeToBroker.Logout { session: 1u64, generation: 2u64 },
+        _ => NodeToBroker.Error { session: 1u64, code: "subscription_limit".clone(), message: "camera full".clone() },
+    }
+}
+
+priv fn wt_broker_message(kind: u64) -> BrokerToNode {
+    match kind {
+        0u64 => BrokerToNode.Registered {
+            session: 1u64,
+            generation: 2u64,
+            heartbeat_interval_ms: 1_000u64,
+            heartbeat_timeout_ms: 3_000u64,
+        },
+        1u64 => BrokerToNode.RegisterRejected { code: "unknown_session".clone(), message: "session expired".clone() },
+        2u64 => BrokerToNode.Subscribe { session: 1u64, generation: 2u64, subscriber_id: 7u64, camera_id: 1u64, media: .Video },
+        3u64 => BrokerToNode.Unsubscribe { session: 1u64, generation: 2u64, subscriber_id: 7u64, camera_id: 1u64, media: .Video },
+        4u64 => BrokerToNode.HeartbeatAck { session: 1u64, generation: 2u64, sequence: 3u64, received_at_ms: 2_000u64 },
+        5u64 => BrokerToNode.SetPermission { session: 1u64, generation: 2u64, permission: .Camera, state: .Granted },
+        _ => BrokerToNode.Shutdown { session: 1u64, generation: 2u64, reason: "maintenance".clone() },
+    }
+}
+
+test "node-to-broker messages roundtrip through the line codec" {
+    let kind: u64 = 0u64
+    while kind < 7u64 {
+        let message = wt_node_message(kind)
+        let line = encode_node_message(message.clone())?
+        assert line.ends_with("\n")
+        let decoded = decode_node_message(line)?
+        assert decoded == message
+        kind += 1u64
+    }
+    let register_line = encode_node_message(wt_node_message(0u64))?
+    assert register_line.contains("\"Register\"")
+    assert register_line.contains("\"node_id\":\"node-a\"")
+    assert register_line.contains("\"session_id\":\"user-7\"")
+    assert register_line.contains("\"stable_key\":\"fake:1\"")
+}
+
+test "broker-to-node messages roundtrip through the line codec" {
+    let kind: u64 = 0u64
+    while kind < 7u64 {
+        let message = wt_broker_message(kind)
+        let line = encode_broker_message(message.clone())?
+        let decoded = decode_broker_message(line)?
+        assert decoded == message
+        kind += 1u64
+    }
+    let subscribe_line = encode_broker_message(wt_broker_message(2u64))?
+    assert subscribe_line.contains("\"Subscribe\"")
+    assert subscribe_line.contains("\"subscriber_id\":7")
+    assert subscribe_line.contains("\"media\":\"Video\"")
+}
+
+test "wire decode rejects empty malformed and oversized lines" {
+    let empty = try { let _ = decode_broker_message("  \n".clone())?; false } catch { BrokerWireError.Malformed { .. } => true, _ => false }
+    assert empty
+    let malformed = try { let _ = decode_node_message("{not json".clone())?; false } catch { BrokerWireError.Malformed { .. } => true, _ => false }
+    assert malformed
+    let wrong_direction = try { let _ = decode_node_message(encode_broker_message(wt_broker_message(0u64))?)?; false } catch { BrokerWireError.Malformed { .. } => true, _ => false }
+    assert wrong_direction
+    let huge = "x".repeat(MAX_BROKER_LINE_BYTES + 10u64)
+    let too_long = try { let _ = decode_broker_message(huge)?; false } catch { BrokerWireError.TooLong { bytes, maximum } => bytes > maximum && maximum == MAX_BROKER_LINE_BYTES, _ => false }
+    assert too_long
+    let huge_register = NodeToBroker.Error { session: 1u64, code: "ok".clone(), message: "x".repeat(MAX_BROKER_LINE_BYTES) }
+    let encode_too_long = try { let _ = encode_node_message(huge_register)?; false } catch { BrokerWireError.TooLong { .. } => true, _ => false }
+    assert encode_too_long
+}
+
+test "wire messages roundtrip for generated values" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let kind = t.uint_span(0u64, 6u64)
+        let message = if t.bool() {
+            NodeToBroker.Heartbeat {
+                session: t.uint_span(0u64, 1000u64),
+                generation: t.uint_span(0u64, 100u64),
+                sequence: t.uint_span(0u64, 1000u64),
+                sent_at_ms: t.uint_span(0u64, 1_000_000u64),
+            }
+        } else {
+            match kind {
+                0u64 => NodeToBroker.SubscriptionAck {
+                    session: t.uint_span(0u64, 100u64),
+                    generation: t.uint_span(0u64, 10u64),
+                    camera_id: t.uint_span(0u64, 16u64),
+                    subscription_id: t.uint_span(0u64, 16u64),
+                },
+                1u64 => NodeToBroker.UnsubscribeAck {
+                    session: t.uint_span(0u64, 100u64),
+                    generation: t.uint_span(0u64, 10u64),
+                    camera_id: t.uint_span(0u64, 16u64),
+                    subscription_id: t.uint_span(0u64, 16u64),
+                },
+                2u64 => NodeToBroker.FrameReady {
+                    session: t.uint_span(0u64, 100u64),
+                    generation: t.uint_span(0u64, 10u64),
+                    camera_id: t.uint_span(0u64, 16u64),
+                    media: if t.bool() { MediaKind.Video } else { MediaKind.Audio },
+                    sequence: t.uint_span(0u64, 10_000u64),
+                    presentation_ns: t.int_span(-1_000_000i64, 1_000_000_000i64),
+                    byte_len: t.uint_span(0u64, 100_000u64),
+                    keyframe: t.bool(),
+                },
+                3u64 => NodeToBroker.Logout {
+                    session: t.uint_span(0u64, 100u64),
+                    generation: t.uint_span(0u64, 10u64),
+                },
+                4u64 => NodeToBroker.Error {
+                    session: t.uint_span(0u64, 100u64),
+                    code: "code_${t.uint_span(0u64, 9u64)}".clone(),
+                    message: "message_${t.uint_span(0u64, 999u64)}".clone(),
+                },
+                _ => NodeToBroker.Heartbeat {
+                    session: t.uint_span(0u64, 100u64),
+                    generation: t.uint_span(0u64, 10u64),
+                    sequence: t.uint_span(0u64, 1000u64),
+                    sent_at_ms: t.uint_span(0u64, 1_000_000u64),
+                },
+            }
+        }
+        let decoded = decode_node_message(encode_node_message(message.clone())?)?
+        assert decoded == message
+        let broker_msg = BrokerToNode.Subscribe {
+            session: t.uint_span(0u64, 100u64),
+            generation: t.uint_span(0u64, 10u64),
+            subscriber_id: t.uint_span(0u64, 50u64),
+            camera_id: t.uint_span(0u64, 16u64),
+            media: if t.bool() { MediaKind.Video } else { MediaKind.Audio },
+        }
+        let broker_decoded = decode_broker_message(encode_broker_message(broker_msg.clone())?)?
+        assert broker_decoded == broker_msg
+    }
+}
+
+test "OMT video frame conversion roundtrips through the network codec" {
+    let format = freemix.io.CaptureFormat {
+        width: 4u64,
+        height: 4u64,
+        rate: freemix.types.FrameRate { num: 30u64, den: 1u64 },
+        pixel_format: .Yuyv,
+        scan: .Progressive,
+    }
+    let payload: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < 32u64 {
+        payload.push(i.to_u8())
+        i += 1u64
+    }
+    let frame = camera_omt_frame(format, 1u64, 33_000_000i64, payload.clone())?
+    assert frame.width == 4u32
+    assert frame.height == 4u32
+    assert frame.codec == freemix.network.OmtVideoCodec.Yuy2
+    assert frame.timestamp == 33_000_000i64
+    let encoded = encode_omt_video_frame(format, 33_000_000i64, payload.clone())?
+    let decoded = decode_omt_video_frame(encoded.view_of())?
+    assert decoded == frame
+    assert decoded.data == payload
+
+    let nv12 = freemix.io.CaptureFormat { pixel_format: .Nv12, ..format.clone() }
+    let nv_payload: Vec<u8> = []
+    let n: u64 = 0u64
+    while n < 24u64 {
+        nv_payload.push(7u8)
+        n += 1u64
+    }
+    let nv_frame = camera_omt_frame(nv12, 0u64, 0i64, nv_payload.clone())?
+    assert nv_frame.codec == freemix.network.OmtVideoCodec.Nv12
+
+    let mjpeg = freemix.io.CaptureFormat { pixel_format: .Mjpeg, ..format.clone() }
+    let compressed = camera_omt_frame(mjpeg, 0u64, 0i64, [1u8, 2u8, 3u8].to_vec())?
+    assert compressed.codec == freemix.network.OmtVideoCodec.Vmx1
+
+    let wrong_size = try { let _ = camera_omt_frame(format, 0u64, 0i64, [1u8, 2u8].to_vec())?; false } catch { freemix.network.OmtError.Video { .. } => true, _ => false }
+    assert wrong_size
+}
+
+test "OMT audio frame conversion validates channel planes" {
+    let left: Vec<f32> = [0.25f32, -0.5f32].to_vec()
+    let right: Vec<f32> = [0.0f32, 1.0f32].to_vec()
+    let planes: Vec<Vec<f32>> = []
+    planes.push(left)
+    planes.push(right)
+    let stereo = camera_omt_audio_frame(48_000u64, planes)?
+    assert stereo.sample_rate == 48_000u32
+    assert stereo.channels.len() == 2u64
+    assert stereo.samples_per_channel() == 2u64
+    let empty = try { let _ = camera_omt_audio_frame(48_000u64, Vec.new<Vec<f32>>())?; false } catch { freemix.network.OmtError.Audio { .. } => true, _ => false }
+    assert empty
+}
+
+test "simulated payloads and digests are deterministic and distinct" {
+    let a = simulated_frame_payload(1u64, 5u64)
+    let b = simulated_frame_payload(1u64, 5u64)
+    let c = simulated_frame_payload(1u64, 6u64)
+    let d = simulated_frame_payload(2u64, 5u64)
+    assert a == b
+    assert payload_digest(a.view_of()) == payload_digest(b.view_of())
+    assert payload_digest(a.view_of()) != payload_digest(c.view_of())
+    assert payload_digest(a.view_of()) != payload_digest(d.view_of())
+}

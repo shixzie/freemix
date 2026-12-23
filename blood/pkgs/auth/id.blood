@@ -1,0 +1,220 @@
+namespace freemix.auth
+
+/// Stable authenticated user identifier: lowercase ASCII start, then
+/// `[a-z0-9_-]` (ported from `crates/services/fm-auth/src/id.rs`).
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct UserId { priv value: str }
+
+/// Stable authenticated session identifier, same grammar as `UserId`.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct SessionId { priv value: str }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum InvalidIdentity {
+    Empty
+    InvalidStart { found: u8 }
+    InvalidCharacter { found: u8 }
+}
+
+/// Validates the stable identity grammar without allocating.
+pub fn valid_identity(value: str) -> bool {
+    let bytes: [u8] = value
+    let len: u64 = bytes.len
+    if len == 0 { return false }
+    if !std.text.is_ascii_lower(bytes[0]) { return false }
+    let i: u64 = 1
+    while i < len {
+        let b: u8 = bytes[i]
+        if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' || b == '-') {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn validate_identity(value: str) -> () fails { InvalidIdentity } {
+    let bytes: [u8] = value
+    let len: u64 = bytes.len
+    if len == 0 { fail InvalidIdentity.Empty }
+    if !std.text.is_ascii_lower(bytes[0]) {
+        fail InvalidIdentity.InvalidStart { found: bytes[0] }
+    }
+    let i: u64 = 1
+    while i < len {
+        let b: u8 = bytes[i]
+        if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' || b == '-') {
+            fail InvalidIdentity.InvalidCharacter { found: b }
+        }
+        i += 1
+    }
+}
+
+pub fn UserId.new(value: str) -> UserId fails { InvalidIdentity } {
+    validate_identity(value)?
+    UserId { value: value.clone() }
+}
+
+pub fn UserId.as_str(u: UserId) -> str { u.value.clone() }
+
+pub fn SessionId.new(value: str) -> SessionId fails { InvalidIdentity } {
+    validate_identity(value)?
+    SessionId { value: value.clone() }
+}
+
+pub fn SessionId.as_str(s: SessionId) -> str { s.value.clone() }
+
+/// The most paired devices a registry holds; pairing beyond it is refused.
+pub const MAX_PAIRED_DEVICES: u64 = 32
+/// The longest device name, in bytes.
+pub const MAX_DEVICE_NAME_BYTES: u64 = 48
+/// The longest device identifier, in bytes.
+pub const MAX_DEVICE_ID_BYTES: u64 = 32
+
+/// `[a-z0-9-]{1,32}` starting with a letter.
+pub fn valid_device_id(id: str) -> bool {
+    let bytes: [u8] = id
+    let len: u64 = bytes.len
+    if len == 0 || len > MAX_DEVICE_ID_BYTES { return false }
+    if !std.text.is_ascii_lower(bytes[0]) { return false }
+    let i: u64 = 1
+    while i < len {
+        let b: u8 = bytes[i]
+        if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-') {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// A non-empty name of at most [`MAX_DEVICE_NAME_BYTES`] bytes without control
+/// scalar values or surrounding whitespace.
+pub fn valid_device_name(name: str) -> bool {
+    let len: u64 = name.len()
+    if len == 0 || len > MAX_DEVICE_NAME_BYTES { return false }
+    if std.text.trim(name) != name { return false }
+    let at: u64 = 0
+    while at < len {
+        let decoded = std.text.decode_char(name, at)
+        let scalar: u32 = decoded.c
+        if scalar < 0x20 || (scalar >= 0x7f && scalar <= 0x9f) {
+            return false
+        }
+        at += decoded.len
+    }
+    true
+}
+
+/// Turns any submitted label into a valid device name, or `None` when
+/// nothing printable is left. Controls become spaces; the result is cut at
+/// a character boundary at [`MAX_DEVICE_NAME_BYTES`].
+pub fn sanitize_device_name(name: str) -> Option<str> {
+    let trimmed: str = std.text.trim(name)
+    let raw: [u8] = trimmed
+    let total: u64 = trimmed.len()
+    let out = std.bytes.Bytes.with_capacity(MAX_DEVICE_NAME_BYTES)
+    let at: u64 = 0
+    while at < total {
+        let decoded = std.text.decode_char(trimmed, at)
+        let scalar: u32 = decoded.c
+        let control: bool = scalar < 0x20 || (scalar >= 0x7f && scalar <= 0x9f)
+        let piece_len: u64 = if control { 1 } else { decoded.len }
+        if out.len() + piece_len > MAX_DEVICE_NAME_BYTES { break }
+        if control {
+            out.push_byte(' ')
+        } else {
+            out.push_bytes(raw[at..at + decoded.len])
+        }
+        at += decoded.len
+    }
+    let rendered: str = out.to_str() ?? ""
+    let cleaned: str = std.text.trim(rendered)
+    if valid_device_name(cleaned) { .Some(cleaned) } else { .None }
+}
+
+/// The digest of one device token (32 deterministic bytes in this pure
+/// simulation). Equality through [`TokenDigest.matches`] compares every byte
+/// without an early exit, mirroring the source's constant-time comparison.
+///
+/// Simulation boundary: this is a deterministic non-cryptographic digest for
+/// pure model/tests; it is NOT SHA-256 and must not be used as production
+/// credential storage. The daemon supplies real SHA-256 digests in production.
+@derive(Copy, Eq, Hash, Show)
+pub struct TokenDigest { priv bytes: [u8; 32] }
+
+pub fn TokenDigest.new(bytes: [u8; 32]) -> TokenDigest {
+    TokenDigest { bytes }
+}
+
+pub fn TokenDigest.as_bytes(d: TokenDigest) -> [u8; 32] { d.bytes }
+
+/// Constant-time comparison over all 32 bytes (no early exit).
+pub fn TokenDigest.matches(a: TokenDigest, b: TokenDigest) -> bool {
+    let left: [u8; 32] = a.bytes
+    let right: [u8; 32] = b.bytes
+    let difference: u8 = 0
+    for i in 0..32 {
+        difference = difference | (left[i] ^ right[i])
+    }
+    difference == 0
+}
+
+priv fn mix64(value: u64) -> u64 {
+    let y: u64 = value.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    let z: u64 = (y ^ (y >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    let w: u64 = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    w ^ (w >> 31)
+}
+
+/// Generates a valid device id deterministically from injected entropy:
+/// `dev-` plus 16 lowercase hex digits (`valid_device_id` always true).
+/// Simulation boundary: production callers generate real random ids; this
+/// stand-in keeps pairing tests and models reproducible.
+pub fn generate_device_id(entropy: u64) -> str {
+    let value: u64 = mix64(entropy ^ 0x243f_6a88_85a3_08d3)
+    let hex: str = "0123456789abcdef"
+    let chars: [u8] = hex
+    let out = std.bytes.Bytes.with_capacity(20)
+    out.push_str("dev-")
+    let i: u64 = 0
+    while i < 16 {
+        let shift: u64 = (15 - i) * 4
+        let nibble: u64 = (value >> shift) & 15
+        out.push_byte(chars[nibble])
+        i += 1
+    }
+    out.to_str() ?? "dev-0000000000000000"
+}
+
+/// Deterministic simulation digest: expands `token` into 32 bytes with a
+/// four-lane FNV-style mixing pass and an avalanche finalizer. Documented
+/// non-cryptographic stand-in for the daemon's SHA-256 token digest.
+pub fn TokenDigest.sim_from_token(token: str) -> TokenDigest {
+    let raw: [u8] = token
+    let prime: u64 = 0x0000_0100_0000_01b3
+    let h0: u64 = 0xcbf2_9ce4_8422_2325 ^ raw.len()
+    let h1: u64 = 0x9e37_79b9_7f4a_7c15 ^ raw.len()
+    let h2: u64 = 0x517c_c1b7_2722_0a95 ^ raw.len()
+    let h3: u64 = 0x2545_f491_4f6c_dd1d ^ raw.len()
+    for b in raw {
+        let x: u64 = b.to_u64()
+        h0 = (h0 ^ x).wrapping_mul(prime)
+        h1 = (h1 ^ (x.wrapping_add(0x9e37_79b9))).wrapping_mul(prime)
+        h2 = (h2 ^ (x.wrapping_mul(0x0100_0000_01b3))).wrapping_mul(prime)
+        h3 = (h3 ^ (x.wrapping_add(0x7f4a_7c15))).wrapping_mul(prime)
+    }
+    let h0f: u64 = mix64(h0)
+    let h1f: u64 = mix64(h1 ^ h0f)
+    let h2f: u64 = mix64(h2 ^ h1f)
+    let h3f: u64 = mix64(h3 ^ h2f)
+    let words: [u64; 4] = [h0f, h1f, h2f, h3f]
+    let out: [u8; 32] = [0u8; 32]
+    for w in 0..4 {
+        let v: u64 = words[w]
+        for i in 0..8 {
+            out[w * 8 + i] = (v >> (i * 8)).to_u8()
+        }
+    }
+    TokenDigest { bytes: out }
+}

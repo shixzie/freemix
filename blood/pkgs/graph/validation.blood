@@ -1,0 +1,238 @@
+/// Complete deterministic validation of an editable media graph.
+namespace freemix.graph
+
+/// Identifies which edge endpoint failed validation.
+@derive(Copy, Eq, Show, std.Json)
+pub enum EndpointRole {
+    Source
+    Destination
+}
+
+/// One actionable graph validation failure.
+@derive(Eq, Show)
+pub enum ValidationIssue {
+    MissingNode { edge: u64, endpoint: EndpointRole, node: NodeId }
+    MissingPort { edge: u64, endpoint: EndpointRole, node: NodeId, port: PortId }
+    DirectionMismatch {
+        edge: u64
+        endpoint: EndpointRole
+        node: NodeId
+        port: PortId
+        expected: PortDirection
+        actual: PortDirection
+    }
+    MediaMismatch { edge: u64, from: MediaKind, to: MediaKind }
+    DuplicateConnection { first_edge: u64, duplicate_edge: u64, connection: Edge }
+    UnboundedQueue { edge: u64 }
+    ZeroQueueDepth { edge: u64 }
+    ZeroMemoryBudget { edge: u64 }
+    InputCardinality {
+        node: NodeId
+        port: PortId
+        minimum: u64
+        maximum: Option<u64>
+        actual: u64
+    }
+    CapabilityMismatch { node: NodeId, report: CompatibilityReport }
+    Cycle { nodes: Vec<NodeId> }
+}
+
+/// Complete deterministic graph validation result.
+@derive(Eq, Show)
+pub struct GraphValidation {
+    pub issues: Vec<ValidationIssue>
+}
+
+pub fn GraphValidation.is_valid(validation: GraphValidation) -> bool {
+    validation.issues.len() == 0u64
+}
+
+@derive(Eq, Hash, Show)
+priv struct ConnectionKey {
+    from: Endpoint
+    to: Endpoint
+}
+
+@derive(Eq, Hash, Show)
+priv struct PortKey {
+    node: NodeId
+    port: PortId
+}
+
+pub fn GraphValidation.evaluate(graph: EditableGraph, capabilities: CapabilityRegistry) -> GraphValidation {
+    let issues: Vec<ValidationIssue> = []
+    validate_edges(graph, mut issues)
+    validate_inputs(graph, mut issues)
+    validate_capabilities(graph, capabilities, mut issues)
+    match find_cycle_witness(graph) {
+        .Some(nodes) => issues.push(ValidationIssue.Cycle { nodes }),
+        .None => {},
+    }
+    GraphValidation { issues }
+}
+
+priv fn validate_edges(graph: EditableGraph, mut issues: Vec<ValidationIssue>) {
+    let seen: Map<ConnectionKey, u64> = Map.new()
+    for index in 0..graph.edge_count() {
+        let edge: Edge = graph.edges()[index].clone()
+        let key: ConnectionKey = ConnectionKey { from: edge.from.clone(), to: edge.to.clone() }
+        match seen.lookup(key.clone()) {
+            .Some(first) => issues.push(ValidationIssue.DuplicateConnection {
+                first_edge: first,
+                duplicate_edge: index,
+                connection: edge.clone(),
+            }),
+            .None => seen.insert(key, index),
+        }
+        match edge.queue_depth {
+            .Unbounded => issues.push(ValidationIssue.UnboundedQueue { edge: index }),
+            .Bounded(0u64) => issues.push(ValidationIssue.ZeroQueueDepth { edge: index }),
+            .Bounded(_) => {},
+        }
+        if edge.memory_budget_bytes == 0u64 {
+            issues.push(ValidationIssue.ZeroMemoryBudget { edge: index })
+        }
+        let source: Option<MediaKind> = output_kind(graph, edge.from.clone(), index, .Source, mut issues)
+        let destination: Option<MediaKind> = input_kind(graph, edge.to.clone(), index, .Destination, mut issues)
+        match (source, destination) {
+            (.Some(from), .Some(to)) => if from != to {
+                issues.push(ValidationIssue.MediaMismatch { edge: index, from, to })
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn output_kind(
+    graph: EditableGraph,
+    endpoint: Endpoint,
+    edge: u64,
+    role: EndpointRole,
+    mut issues: Vec<ValidationIssue>,
+) -> Option<MediaKind> {
+    let node: Node = match graph.node(endpoint.node.clone()) {
+        .Some(node) => node,
+        .None => {
+            issues.push(ValidationIssue.MissingNode { edge, endpoint: role, node: endpoint.node.clone() })
+            return .None
+        },
+    }
+    match node.outputs.lookup(endpoint.port.clone()) {
+        .Some(port) => .Some(port.media_kind),
+        .None => if node.inputs.contains(endpoint.port.clone()) {
+            issues.push(ValidationIssue.DirectionMismatch {
+                edge,
+                endpoint: role,
+                node: endpoint.node.clone(),
+                port: endpoint.port.clone(),
+                expected: .Output,
+                actual: .Input,
+            })
+            .None
+        } else {
+            issues.push(ValidationIssue.MissingPort {
+                edge,
+                endpoint: role,
+                node: endpoint.node.clone(),
+                port: endpoint.port.clone(),
+            })
+            .None
+        },
+    }
+}
+
+priv fn input_kind(
+    graph: EditableGraph,
+    endpoint: Endpoint,
+    edge: u64,
+    role: EndpointRole,
+    mut issues: Vec<ValidationIssue>,
+) -> Option<MediaKind> {
+    let node: Node = match graph.node(endpoint.node.clone()) {
+        .Some(node) => node,
+        .None => {
+            issues.push(ValidationIssue.MissingNode { edge, endpoint: role, node: endpoint.node.clone() })
+            return .None
+        },
+    }
+    match node.inputs.lookup(endpoint.port.clone()) {
+        .Some(port) => .Some(port.media_kind),
+        .None => if node.outputs.contains(endpoint.port.clone()) {
+            issues.push(ValidationIssue.DirectionMismatch {
+                edge,
+                endpoint: role,
+                node: endpoint.node.clone(),
+                port: endpoint.port.clone(),
+                expected: .Input,
+                actual: .Output,
+            })
+            .None
+        } else {
+            issues.push(ValidationIssue.MissingPort {
+                edge,
+                endpoint: role,
+                node: endpoint.node.clone(),
+                port: endpoint.port.clone(),
+            })
+            .None
+        },
+    }
+}
+
+priv fn validate_inputs(graph: EditableGraph, mut issues: Vec<ValidationIssue>) {
+    let counts: Map<PortKey, u64> = Map.new()
+    for index in 0..graph.edge_count() {
+        let edge: Edge = graph.edges()[index].clone()
+        match graph.node(edge.to.node.clone()) {
+            .Some(node) => if node.inputs.contains(edge.to.port.clone()) {
+                let key: PortKey = PortKey { node: edge.to.node.clone(), port: edge.to.port.clone() }
+                let cur: u64 = counts.lookup(key.clone()) ?? 0u64
+                counts.insert(key, cur + 1u64)
+            },
+            .None => {},
+        }
+    }
+    let ids: Vec<NodeId> = sorted_node_ids(graph)
+    for i in 0..ids.len() {
+        let id: NodeId = ids[i].clone()
+        let node: Node = match graph.node(id.clone()) {
+            .Some(n) => n,
+            .None => continue,
+        }
+        let ports: Vec<PortId> = sorted_input_ids(node)
+        for j in 0..ports.len() {
+            let port_id: PortId = ports[j].clone()
+            let port: InputPort = match node.inputs.lookup(port_id.clone()) {
+                .Some(p) => p,
+                .None => continue,
+            }
+            let key: PortKey = PortKey { node: id.clone(), port: port_id.clone() }
+            let actual: u64 = counts.lookup(key) ?? 0u64
+            if !port.cardinality.accepts(actual) {
+                issues.push(ValidationIssue.InputCardinality {
+                    node: id.clone(),
+                    port: port_id,
+                    minimum: port.cardinality.minimum,
+                    maximum: port.cardinality.maximum,
+                    actual,
+                })
+            }
+        }
+    }
+}
+
+priv fn validate_capabilities(graph: EditableGraph, capabilities: CapabilityRegistry, mut issues: Vec<ValidationIssue>) {
+    let ids: Vec<NodeId> = sorted_node_ids(graph)
+    for i in 0..ids.len() {
+        let id: NodeId = ids[i].clone()
+        match graph.node(id.clone()) {
+            .Some(node) => {
+                let report: CompatibilityReport = evaluate_compatibility(capabilities, node.capabilities.clone())
+                if !report.is_compatible() {
+                    issues.push(ValidationIssue.CapabilityMismatch { node: id.clone(), report })
+                }
+            },
+            .None => {},
+        }
+    }
+}

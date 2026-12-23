@@ -1,0 +1,279 @@
+/// Health alert rule defaults, show settings, and severity vocabulary ported
+/// from `fm-types/src/alert_rules.rs` (`RC-015`).
+namespace freemix.observability
+
+/// How urgent an alert rule's notifications are.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum AlertSeverity {
+    Info
+    Warning
+    Critical
+}
+
+pub const ALL_ALERT_SEVERITIES: [AlertSeverity; 3] = [
+    AlertSeverity.Info,
+    AlertSeverity.Warning,
+    AlertSeverity.Critical,
+]
+
+pub fn AlertSeverity.token(s: AlertSeverity) -> str {
+    match s {
+        AlertSeverity.Info => "info",
+        AlertSeverity.Warning => "warning",
+        AlertSeverity.Critical => "critical",
+    }
+}
+
+pub fn AlertSeverity.as_str(s: AlertSeverity) -> str { AlertSeverity.token(s) }
+
+pub fn AlertSeverity.from_token(token: str) -> Option<AlertSeverity> {
+    if token == "info" { Option.Some(AlertSeverity.Info) }
+    else if token == "warning" { Option.Some(AlertSeverity.Warning) }
+    else if token == "critical" { Option.Some(AlertSeverity.Critical) }
+    else { Option.None }
+}
+
+/// The nine health alert rules in wire (rule ID) order.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum HealthAlertRule {
+    CpuSaturated
+    DiskLow
+    FrameLate
+    FramesDropped
+    GpuSaturated
+    OutputFailed
+    EncoderSaturated
+    StreamReconnecting
+    SyncDegraded
+}
+
+pub const ALL_HEALTH_ALERT_RULES: [HealthAlertRule; 9] = [
+    HealthAlertRule.CpuSaturated,
+    HealthAlertRule.DiskLow,
+    HealthAlertRule.FrameLate,
+    HealthAlertRule.FramesDropped,
+    HealthAlertRule.GpuSaturated,
+    HealthAlertRule.OutputFailed,
+    HealthAlertRule.EncoderSaturated,
+    HealthAlertRule.StreamReconnecting,
+    HealthAlertRule.SyncDegraded,
+]
+
+pub fn HealthAlertRule.token(rule: HealthAlertRule) -> str {
+    match rule {
+        HealthAlertRule.CpuSaturated => "cpu_saturated",
+        HealthAlertRule.DiskLow => "disk_low",
+        HealthAlertRule.FrameLate => "frame_late",
+        HealthAlertRule.FramesDropped => "frames_dropped",
+        HealthAlertRule.GpuSaturated => "gpu_saturated",
+        HealthAlertRule.OutputFailed => "output_failed",
+        HealthAlertRule.EncoderSaturated => "encoder_saturated",
+        HealthAlertRule.StreamReconnecting => "stream_reconnecting",
+        HealthAlertRule.SyncDegraded => "sync_degraded",
+    }
+}
+
+pub fn HealthAlertRule.from_token(token: str) -> Option<HealthAlertRule> {
+    let i: u64 = 0
+    while i < ALL_HEALTH_ALERT_RULES.len() {
+        let r = ALL_HEALTH_ALERT_RULES[i]
+        if HealthAlertRule.token(r) == token { return Option.Some(r) }
+        i += 1
+    }
+    Option.None
+}
+
+/// What an alert rule's reading measures.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum AlertReading {
+    Share
+    Bytes
+    PerSecond
+    Count
+}
+
+pub fn AlertReading.unit(r: AlertReading) -> str {
+    match r {
+        AlertReading.Share => "%",
+        AlertReading.Bytes => "GiB",
+        AlertReading.PerSecond => "/s",
+        AlertReading.Count => "",
+    }
+}
+
+pub const GIB_F64: f64 = 1073741824.0
+pub const MIB_MILLI: i64 = 1_048_576_000
+pub const GIB_MILLI: i64 = 1_073_741_824_000
+
+/// A threshold (reading times 1000) in the unit consoles show.
+pub fn AlertReading.shown(r: AlertReading, milli: i64) -> f64 {
+    let value = milli.to_f64() / 1000.0
+    match r {
+        AlertReading.Share => value * 100.0,
+        AlertReading.Bytes => value / GIB_F64,
+        AlertReading.PerSecond => value,
+        AlertReading.Count => value,
+    }
+}
+
+/// Inverse of `shown`, rounded to a whole milli unit and clamped.
+pub fn AlertReading.milli(r: AlertReading, shown: f64) -> i64 {
+    let value = match r {
+        AlertReading.Share => shown / 100.0,
+        AlertReading.Bytes => shown * GIB_F64,
+        AlertReading.PerSecond => shown,
+        AlertReading.Count => shown,
+    }
+    let scaled = std.f64.round(value * 1000.0)
+    if !std.f64.is_finite(scaled) { return 0 }
+    if scaled >= 9_000_000_000_000_000_000.0 { return 9_000_000_000_000_000_000 }
+    if scaled <= -9_000_000_000_000_000_000.0 { return -9_000_000_000_000_000_000 }
+    scaled.to_i64()
+}
+
+pub fn HealthAlertRule.reading(rule: HealthAlertRule) -> AlertReading {
+    match rule {
+        HealthAlertRule.CpuSaturated => AlertReading.Share,
+        HealthAlertRule.DiskLow => AlertReading.Bytes,
+        HealthAlertRule.FrameLate => AlertReading.Share,
+        HealthAlertRule.FramesDropped => AlertReading.PerSecond,
+        HealthAlertRule.GpuSaturated => AlertReading.Share,
+        HealthAlertRule.OutputFailed => AlertReading.Count,
+        HealthAlertRule.EncoderSaturated => AlertReading.Share,
+        HealthAlertRule.StreamReconnecting => AlertReading.Count,
+        HealthAlertRule.SyncDegraded => AlertReading.Count,
+    }
+}
+
+pub fn HealthAlertRule.fires_above(rule: HealthAlertRule) -> bool {
+    !(rule == HealthAlertRule.DiskLow)
+}
+
+/// A rule's severity, thresholds, and hold when the show sets none.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct AlertRuleDefaults {
+    pub severity: AlertSeverity,
+    pub trigger_milli: i64,
+    pub clear_milli: i64,
+    pub hold_ms: u32,
+}
+
+pub fn HealthAlertRule.defaults(rule: HealthAlertRule) -> AlertRuleDefaults {
+    let tuple: (AlertSeverity, i64, i64, u32) = match rule {
+        HealthAlertRule.CpuSaturated => (AlertSeverity.Warning, 900, 750, 10_000u32),
+        HealthAlertRule.DiskLow => (AlertSeverity.Critical, GIB_MILLI, 2 * GIB_MILLI, 0u32),
+        HealthAlertRule.FrameLate => (AlertSeverity.Warning, 250, 50, 5_000u32),
+        HealthAlertRule.FramesDropped => (AlertSeverity.Warning, 1_000, 0, 3_000u32),
+        HealthAlertRule.GpuSaturated => (AlertSeverity.Warning, 900, 700, 5_000u32),
+        HealthAlertRule.OutputFailed => (AlertSeverity.Critical, 1_000, 0, 0u32),
+        HealthAlertRule.EncoderSaturated => (AlertSeverity.Warning, 900, 600, 5_000u32),
+        HealthAlertRule.StreamReconnecting => (AlertSeverity.Warning, 1_000, 0, 10_000u32),
+        HealthAlertRule.SyncDegraded => (AlertSeverity.Warning, 1_000, 0, 10_000u32),
+    }
+    AlertRuleDefaults {
+        severity: tuple.0,
+        trigger_milli: tuple.1,
+        clear_milli: tuple.2,
+        hold_ms: tuple.3,
+    }
+}
+
+/// Smallest and largest threshold the rule takes, in milli units.
+pub fn HealthAlertRule.threshold_range(rule: HealthAlertRule) -> (i64, i64) {
+    match HealthAlertRule.reading(rule) {
+        AlertReading.Share => (0, 1_000),
+        AlertReading.Bytes => (MIB_MILLI, 64 * 1024 * 1024 * MIB_MILLI),
+        AlertReading.PerSecond => (0, 1_000_000),
+        AlertReading.Count => (0, 1_000_000),
+    }
+}
+
+/// Longest hold a rule takes before it fires: one hour.
+pub const MAX_ALERT_HOLD_MS: u32 = 3_600_000
+
+/// A show's setting for one alert rule.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct AlertRuleSetting {
+    pub rule: HealthAlertRule,
+    pub enabled: bool,
+    pub severity: AlertSeverity,
+    pub trigger_milli: i64,
+    pub clear_milli: i64,
+    pub hold_ms: u32,
+}
+
+pub fn AlertRuleSetting.default_for(rule: HealthAlertRule) -> AlertRuleSetting {
+    let d = HealthAlertRule.defaults(rule)
+    AlertRuleSetting {
+        rule: rule,
+        enabled: true,
+        severity: d.severity,
+        trigger_milli: d.trigger_milli,
+        clear_milli: d.clear_milli,
+        hold_ms: d.hold_ms,
+    }
+}
+
+pub fn AlertRuleSetting.is_default(s: AlertRuleSetting) -> bool {
+    s == AlertRuleSetting.default_for(s.rule)
+}
+
+/// Checks the setting's bounds and hysteresis band.
+pub fn AlertRuleSetting.check(s: AlertRuleSetting) -> () fails { AlertRuleError } {
+    let range = HealthAlertRule.threshold_range(s.rule)
+    let low = range.0
+    let high = range.1
+    if s.trigger_milli < low || s.trigger_milli > high || s.clear_milli < low || s.clear_milli > high {
+        fail AlertRuleError.OutOfRange
+    }
+    let banded = if HealthAlertRule.fires_above(s.rule) {
+        s.clear_milli < s.trigger_milli
+    } else {
+        s.clear_milli > s.trigger_milli
+    }
+    if !banded { fail AlertRuleError.Hysteresis }
+    if s.hold_ms > MAX_ALERT_HOLD_MS { fail AlertRuleError.Hold }
+}
+
+/// The setting each rule has in a show: its own, else the default.
+pub fn effective_setting(settings: Vec<AlertRuleSetting>, rule: HealthAlertRule) -> AlertRuleSetting {
+    let i: u64 = 0
+    while i < settings.len() {
+        if settings[i].rule == rule { return settings[i] }
+        i += 1
+    }
+    AlertRuleSetting.default_for(rule)
+}
+
+/// Checks a show's alert rule settings: each valid, at most one per rule, in
+/// rule order, none equal to its rule's default.
+pub fn check_settings(settings: Vec<AlertRuleSetting>) -> () fails { AlertRuleError } {
+    let i: u64 = 0
+    while i < settings.len() {
+        settings[i].check()?
+        if AlertRuleSetting.is_default(settings[i]) { fail AlertRuleError.Default }
+        if i > 0 && settings[i - 1].rule >= settings[i].rule { fail AlertRuleError.Order }
+        i += 1
+    }
+}
+
+/// Puts `setting` into `settings`, kept in rule order, dropping it when it is
+/// the rule's default.
+pub fn put_setting(mut settings: Vec<AlertRuleSetting>, setting: AlertRuleSetting) {
+    let kept: Vec<AlertRuleSetting> = Vec.new()
+    let i: u64 = 0
+    while i < settings.len() {
+        if settings[i].rule != setting.rule { kept.push(settings[i]) }
+        i += 1
+    }
+    if !AlertRuleSetting.is_default(setting) { kept.push(setting) }
+    kept.sort_by(|a: AlertRuleSetting, b: AlertRuleSetting| -> std.Ordering {
+        if a.rule < b.rule { .Less } else if a.rule > b.rule { .Greater } else { .Equal }
+    })
+    settings.clear()
+    let j: u64 = 0
+    while j < kept.len() {
+        settings.push(kept[j])
+        j += 1
+    }
+}

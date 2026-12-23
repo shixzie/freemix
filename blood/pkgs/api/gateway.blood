@@ -1,0 +1,757 @@
+namespace freemix.api
+
+/// The longest request head the web gateway reads.
+pub const MAX_REQUEST_HEAD: u64 = 8 * 1024
+/// The longest request body (`/v1/pair` form) the gateway reads.
+pub const MAX_REQUEST_BODY: u64 = 1024
+/// The gateway control WebSocket path.
+pub const CONTROL_PATH: str = "/v1/control"
+/// The phone tally page path.
+pub const TALLY_PATH: str = "/tally"
+/// The phone operator page path.
+pub const OPERATOR_PATH: str = "/operator"
+/// The browser title editor page path.
+pub const TITLES_PATH: str = "/titles"
+/// The gateway start page path.
+pub const INDEX_PATH: str = "/"
+/// Device pairing form path.
+pub const PAIR_PATH: str = "/v1/pair"
+/// Bearer identity probe path.
+pub const WHOAMI_PATH: str = "/v1/whoami"
+/// Title editor image list and upload path.
+pub const ASSETS_IMAGES_PATH: str = "/v1/assets/images"
+/// Single-picture asset path.
+pub const ASSETS_IMAGE_PATH: str = "/v1/assets/image"
+/// Browser control subprotocol.
+pub const CONTROL_SUBPROTOCOL: str = "freemix.control.v1"
+/// Browser bearer-token subprotocol prefix.
+pub const BEARER_SUBPROTOCOL_PREFIX: str = "freemix.bearer."
+/// HSTS header: one week, this host only.
+pub const STRICT_TRANSPORT: str = "Strict-Transport-Security: max-age=604800\r\n"
+/// Most concurrent Web clients.
+pub const MAX_WEB_CLIENTS: u64 = 16
+
+/// One parsed request header.
+@derive(Eq, Show)
+pub struct GatewayHeader {
+    pub name: str
+    pub value: str
+}
+
+/// One parsed gateway request head (through the blank line).
+@derive(Eq, Show)
+pub struct GatewayRequest {
+    pub method: str
+    pub path: str
+    pub query: Option<str>
+    pub headers: Vec<GatewayHeader>
+}
+
+pub fn gateway_has_header(request: GatewayRequest, name: str) -> bool {
+    for header in request.headers {
+        if header.name == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn gateway_header(request: GatewayRequest, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    let count: u64 = 0
+    for header in request.headers {
+        if header.name == name {
+            count += 1
+            if count == 1u64 {
+                found = .Some(header.value.clone())
+            }
+        }
+    }
+    if count == 1u64 {
+        found
+    } else {
+        .None
+    }
+}
+
+pub fn gateway_query_param(request: GatewayRequest, name: str) -> Option<str> {
+    let query = match request.query {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let matches: u64 = 0
+    let value: Option<str> = .None
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= query.len() {
+        if i == query.len() || std.text.byte(query, i) == '&' {
+            let pair = query[start..i]
+            let eq = gateway_find_byte(pair, '=')
+            let raw_key = match eq {
+                .Some(at) => pair[0..at],
+                .None => pair,
+            }
+            let raw_value = match eq {
+                .Some(at) => pair[at + 1..pair.len()],
+                .None => "",
+            }
+            match gateway_percent_decode(raw_key) {
+                .Some(key) => if key == name {
+                    matches += 1
+                    if matches == 1u64 {
+                        value = gateway_percent_decode(raw_value)
+                    }
+                },
+                .None => (),
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if matches == 1u64 {
+        value
+    } else {
+        .None
+    }
+}
+
+pub fn gateway_content_length(request: GatewayRequest) -> Option<u64> {
+    match gateway_header(request, "content-length") {
+        .Some(text) => parse_u64_exact(text),
+        .None => .None,
+    }
+}
+
+pub fn gateway_is_upgrade(request: GatewayRequest) -> bool {
+    for header in request.headers {
+        if header.name == "upgrade" && gateway_ascii_eq_ignore_case(header.value, "websocket") {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses a complete request head (through the blank line).
+pub fn parse_gateway_request(head: str) -> Option<GatewayRequest> {
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i + 1 < head.len() {
+        if std.text.byte(head, i) == 13u8 && std.text.byte(head, i + 1) == 10u8 {
+            lines.push(head[start..i].clone())
+            start = i + 2
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if lines.len() == 0 {
+        return .None
+    }
+    let first = lines[0].clone()
+    let (method, target, version) = match gateway_split_request_line(first) {
+        .Some(parts) => parts,
+        .None => return .None,
+    }
+    if method.len() == 0 || !gateway_all_uppercase(method) {
+        return .None
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return .None
+    }
+    let question = gateway_find_byte(target, '?')
+    let path = match question {
+        .Some(at) => target[0..at].clone(),
+        .None => target.clone(),
+    }
+    let query: Option<str> = match question {
+        .Some(at) => .Some(target[at + 1..target.len()].clone()),
+        .None => .None,
+    }
+    if !std.text.starts_with(path, "/") {
+        return .None
+    }
+    let headers: Vec<GatewayHeader> = []
+    for index in 1..lines.len() {
+        let line = lines[index].clone()
+        if line.len() == 0 {
+            break
+        }
+        let colon = match gateway_find_byte(line, ':') {
+            .Some(at) => at,
+            .None => return .None,
+        }
+        let name = line[0..colon].clone()
+        if name.len() == 0 || gateway_find_byte(name, ' ') is .Some(_) {
+            return .None
+        }
+        let value = std.text.trim(line[colon + 1..line.len()]).clone()
+        headers.push(GatewayHeader { name: gateway_ascii_lowercase(name), value })
+    }
+    .Some(GatewayRequest { method, path, query, headers })
+}
+
+/// The `Host` header value when it is a plain `host[:port]` authority.
+pub fn sanitized_host(value: str) -> Option<str> {
+    let trimmed = std.text.trim(value).clone()
+    if trimmed.len() == 0 || trimmed.len() > 255 {
+        return .None
+    }
+    for i in 0..trimmed.len() {
+        let byte = std.text.byte(trimmed, i)
+        let allowed = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+            || (byte >= '0' && byte <= '9') || byte == '.' || byte == '-' || byte == ':'
+            || byte == '[' || byte == ']'
+        if !allowed {
+            return .None
+        }
+    }
+    .Some(trimmed)
+}
+
+/// The host name of a `host[:port]` authority, brackets removed.
+pub fn gateway_host_name(authority: str) -> Option<str> {
+    if std.text.starts_with(authority, "[") {
+        let rest = authority[1..authority.len()]
+        let close = match gateway_find_byte(rest, ']') {
+            .Some(at) => at,
+            .None => return .None,
+        }
+        let address = rest[0..close].clone()
+        let after = rest[close + 1..rest.len()]
+        if after.len() == 0 {
+            return .Some(address)
+        }
+        if std.text.starts_with(after, ":") && gateway_valid_port(after[1..after.len()]) {
+            return .Some(address)
+        }
+        return .None
+    }
+    match gateway_find_byte(authority, ':') {
+        .Some(at) => {
+            let name = authority[0..at].clone()
+            let port = authority[at + 1..authority.len()]
+            if gateway_find_byte(name, ':') is .Some(_) {
+                return .None
+            }
+            if gateway_valid_port(port) {
+                .Some(name)
+            } else {
+                .None
+            }
+        }
+        .None => .Some(authority.clone()),
+    }
+}
+
+priv fn gateway_valid_port(port: str) -> bool {
+    if port.len() == 0 || port.len() > 5 {
+        return false
+    }
+    for i in 0..port.len() {
+        let byte = std.text.byte(port, i)
+        if byte < '0' || byte > '9' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn gateway_is_ip_literal(name: str) -> bool {
+    if gateway_find_byte(name, ':') is .Some(_) {
+        for i in 0..name.len() {
+            let byte = std.text.byte(name, i)
+            let allowed = (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f')
+                || (byte >= 'A' && byte <= 'F') || byte == ':' || byte == '.'
+            if !allowed {
+                return false
+            }
+        }
+        return name.len() > 2
+    }
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= name.len() {
+        if i == name.len() || std.text.byte(name, i) == '.' {
+            parts.push(name[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if parts.len() != 4u64 {
+        return false
+    }
+    for part in parts {
+        if part.len() == 0 || part.len() > 3 {
+            return false
+        }
+        let value = match parse_u64_exact(part) {
+            .Some(value) => value,
+            .None => return false,
+        }
+        if value > 255u64 {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether the gateway answers a request for `host` (the `Host` header).
+pub fn allowed_host(host: str, extra: Vec<str>) -> bool {
+    let authority = match sanitized_host(host) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let raw_name = match gateway_host_name(authority) {
+        .Some(name) => name,
+        .None => return false,
+    }
+    let name = gateway_lowercase_trim_dots(raw_name)
+    if gateway_is_ip_literal(name) {
+        return true
+    }
+    if name == "localhost" {
+        return true
+    }
+    for candidate in extra {
+        if candidate == name {
+            return true
+        }
+    }
+    false
+}
+
+/// The DNS name an HTTPS answer to `host` may pin with HSTS, if any.
+pub fn strict_transport_host(host: str) -> Option<str> {
+    let authority = sanitized_host(host)?
+    let raw_name = gateway_host_name(authority)?
+    let name = gateway_lowercase_trim_dots(raw_name)
+    if name.len() == 0 || gateway_is_ip_literal(name) {
+        return .None
+    }
+    if name == "localhost" || std.text.ends_with(name, ".localhost") {
+        return .None
+    }
+    .Some(name)
+}
+
+/// Inserts one header line after the response status line.
+pub fn gateway_with_header(response: str, header: str) -> str {
+    let end = match gateway_find_subtext(response, "\r\n") {
+        .Some(at) => at + 2u64,
+        .None => return response.clone(),
+    }
+    "${response[0..end]}${header}${response[end..response.len()]}"
+}
+
+/// Whether a browser request came from the page the gateway served.
+pub fn same_origin(request: GatewayRequest, tls: bool, require: bool) -> bool {
+    let origin = match gateway_header(request, "origin") {
+        .Some(value) => value,
+        .None => return !require,
+    }
+    let host_raw = match gateway_header(request, "host") {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let host = match sanitized_host(host_raw) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let scheme = if tls { "https://" } else { "http://" }
+    if !std.text.starts_with(origin, scheme) {
+        return false
+    }
+    let authority = origin[scheme.len()..origin.len()]
+    gateway_ascii_eq_ignore_case(authority, host)
+}
+
+/// One `application/x-www-form-urlencoded` field.
+pub fn form_field(body: str, name: str) -> Option<str> {
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= body.len() {
+        if i == body.len() || std.text.byte(body, i) == '&' {
+            let pair = body[start..i]
+            let eq = gateway_find_byte(pair, '=')
+            let raw_key = match eq {
+                .Some(at) => pair[0..at],
+                .None => pair,
+            }
+            let raw_value = match eq {
+                .Some(at) => pair[at + 1..pair.len()],
+                .None => "",
+            }
+            match gateway_percent_decode(raw_key) {
+                .Some(key) => if key == name {
+                    return gateway_percent_decode(raw_value)
+                },
+                .None => (),
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    .None
+}
+
+fn gateway_percent_decode(text: str) -> Option<str> {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = std.text.byte(text, i)
+        if byte == '+' {
+            bytes.push(32u8)
+            i += 1
+        } else if byte == '%' {
+            if i + 2 >= text.len() {
+                return .None
+            }
+            let high = match hex_nibble(std.text.byte(text, i + 1)) {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            let low = match hex_nibble(std.text.byte(text, i + 2)) {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            bytes.push((high << 4) | low)
+            i += 3
+        } else {
+            bytes.push(byte)
+            i += 1
+        }
+    }
+    try {
+        Option<str>.Some(std.text.from_utf8_slice(bytes.view_of())?)
+    } catch {
+        _ => Option<str>.None,
+    }
+}
+
+/// Escapes `text` as the inside of a JSON string, including its quotes.
+pub fn gateway_json_string(text: str) -> str {
+    let out = std.text.Builder.new()
+    out.push_byte(34u8)
+    for c in text.chars() {
+        if c == 34u32 {
+            out.push_str("\\\"")
+        } else if c == 92u32 {
+            out.push_str("\\\\")
+        } else if c == 60u32 {
+            out.push_str("\\u003c")
+        } else if c < 32u32 || (c >= 127u32 && c <= 159u32) {
+            out.push_str("\\u00")
+            gateway_push_hex_byte(mut out, ((c >> 4u32) & 15u32).to_u8())
+            gateway_push_hex_byte(mut out, (c & 15u32).to_u8())
+        } else {
+            let _ = out.push_scalar(c)
+        }
+    }
+    out.push_byte(34u8)
+    out.to_str()
+}
+
+priv fn gateway_push_hex_byte(mut out: std.text.Builder, nibble: u8) {
+    if nibble < 10u8 {
+        out.push_byte(nibble + 48u8)
+    } else {
+        out.push_byte(nibble + 87u8)
+    }
+}
+
+/// A JSON answer that is never cached or embedded elsewhere.
+pub fn gateway_json_response(status: str, body: str, extra_headers: str) -> str {
+    "HTTP/1.1 ${status}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n${extra_headers}Connection: close\r\n\r\n${body}"
+}
+
+/// An empty answer.
+pub fn gateway_empty_response(status: str, extra_headers: str) -> str {
+    "HTTP/1.1 ${status}\r\nContent-Length: 0\r\nCache-Control: no-store\r\n${extra_headers}Connection: close\r\n\r\n"
+}
+
+/// Served gateway pages.
+@derive(Copy, Eq, Show)
+pub enum GatewayPageKind {
+    Tally
+    Operator
+    Titles
+}
+
+/// Path-level gateway endpoint classification.
+@derive(Copy, Eq, Show)
+pub enum GatewayEndpoint {
+    Index
+    CaCert
+    Page(GatewayPageKind)
+    Pair
+    WhoAmI
+    AssetsImages
+    AssetImage
+    ControlUpgrade
+}
+
+pub fn gateway_page_for(path: str) -> Option<GatewayPageKind> {
+    match path {
+        "/tally" => .Some(GatewayPageKind.Tally),
+        "/operator" => .Some(GatewayPageKind.Operator),
+        "/titles" => .Some(GatewayPageKind.Titles),
+        _ => .None,
+    }
+}
+
+/// Simulated page bodies; the daemon's bundled HTML pages are not embedded here.
+pub fn gateway_page_body(kind: GatewayPageKind) -> str {
+    match kind {
+        .Tally => "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>FreeMix Tally</title></head><body><h1>FreeMix Tally</h1></body></html>".clone(),
+        .Operator => "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>FreeMix Operator</title></head><body><h1>FreeMix Operator</h1></body></html>".clone(),
+        .Titles => "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>FreeMix Titles</title></head><body><h1>FreeMix Title Editor</h1></body></html>".clone(),
+    }
+}
+
+pub fn gateway_index_page(ca: bool) -> str {
+    let certificate = if ca {
+        "<section><h2>Trust this computer</h2><p>Install the FreeMix certificate once so this phone opens the pages without a warning.</p><p><a class=\"button\" href=\"/freemix-ca.crt\" download>Download the certificate</a></p><p><b>iPhone, iPad:</b> open the download, then Settings &rsaquo; Profile Downloaded &rsaquo; Install, then Settings &rsaquo; General &rsaquo; About &rsaquo; Certificate Trust Settings and turn on full trust for it.</p><p><b>Android:</b> Settings &rsaquo; Security &rsaquo; Encryption &amp; credentials &rsaquo; Install a certificate &rsaquo; CA certificate, then pick the download.</p><p>Compare the fingerprint Studio shows before trusting it.</p></section>".clone()
+    } else {
+        ""
+    }
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>FreeMix</title></head><body><h1>FreeMix</h1><nav aria-label=\"Pages\"><a href=\"/operator\">Operator</a><a href=\"/tally\">Tally light</a><a href=\"/titles\">Title editor</a></nav>${certificate}</body></html>"
+}
+
+/// Renders headers and optional body for a page, with the same security
+/// headers and same-origin WebSocket CSP as the daemon gateway.
+pub fn gateway_page_response(host: Option<str>, tls: bool, page: str, body: bool) -> str {
+    let scheme = if tls { "wss" } else { "ws" }
+    let connect = match host {
+        .Some(value) => match sanitized_host(value) {
+            .Some(safe) => "'self' ${scheme}://${safe}",
+            .None => "'self'".clone(),
+        },
+        .None => "'self'".clone(),
+    }
+    let out = std.text.Builder.new()
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ")
+    out.push_u64(page.len())
+    out.push_str("\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nPermissions-Policy: camera=(), microphone=(), geolocation=()\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src ")
+    out.push_str(connect)
+    out.push_str("; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n")
+    if body {
+        out.push_str(page)
+    }
+    out.to_str()
+}
+
+/// Renders the local CA download response (a placeholder DER body supplied
+/// by the caller; this package never generates or parses certificates).
+pub fn gateway_ca_response(der: str, body: bool) -> str {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: application/x-x509-ca-cert\r\nContent-Disposition: attachment; filename=\"freemix-ca.crt\"\r\nContent-Length: ${der.len()}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
+    if body {
+        "${head}${der}"
+    } else {
+        head
+    }
+}
+
+pub fn gateway_endpoint_for(path: str, upgrade: bool) -> Option<GatewayEndpoint> {
+    if path == "/" {
+        return .Some(GatewayEndpoint.Index)
+    }
+    if path == "/freemix-ca.crt" {
+        return .Some(GatewayEndpoint.CaCert)
+    }
+    match gateway_page_for(path) {
+        .Some(page) => return .Some(GatewayEndpoint.Page(page)),
+        .None => (),
+    }
+    if path == "/v1/pair" {
+        return .Some(GatewayEndpoint.Pair)
+    }
+    if path == "/v1/whoami" {
+        return .Some(GatewayEndpoint.WhoAmI)
+    }
+    if path == "/v1/assets/images" {
+        return .Some(GatewayEndpoint.AssetsImages)
+    }
+    if path == "/v1/assets/image" {
+        return .Some(GatewayEndpoint.AssetImage)
+    }
+    if upgrade || path == "/v1/control" {
+        return .Some(GatewayEndpoint.ControlUpgrade)
+    }
+    .None
+}
+
+/// Whether the endpoint accepts `method` (`"GET"`, `"POST"`, `"HEAD"`).
+pub fn gateway_endpoint_allows(endpoint: GatewayEndpoint, method: str) -> bool {
+    match endpoint {
+        .Index => method == "GET" || method == "HEAD",
+        .CaCert => method == "GET" || method == "HEAD",
+        .Page(_) => method == "GET" || method == "HEAD",
+        .Pair => method == "POST",
+        .WhoAmI => method == "GET",
+        .AssetsImages => method == "GET" || method == "POST",
+        .AssetImage => method == "GET" || method == "HEAD",
+        .ControlUpgrade => method == "GET",
+    }
+}
+
+/// DNS-rebinding host gate: `Some((status, reason))` refuses the request.
+pub fn gateway_host_refusal(request: GatewayRequest, extra_hosts: Vec<str>) -> Option<(u16, str)> {
+    match gateway_header(request, "host") {
+        .Some(host) => if allowed_host(host, extra_hosts) {
+            .None
+        } else {
+            .Some((421u16, "Misdirected Request".clone()))
+        },
+        .None => .Some((421u16, "Misdirected Request".clone())),
+    }
+}
+
+/// Pairing request preflight, returning the refusal status or None to proceed.
+pub fn gateway_pair_refusal(request: GatewayRequest, tls: bool) -> Option<u16> {
+    if request.method != "POST" {
+        return .Some(405u16)
+    }
+    if !same_origin(request, tls, true) {
+        return .Some(403u16)
+    }
+    match gateway_content_length(request) {
+        .Some(length) => if length <= MAX_REQUEST_BODY {
+            .None
+        } else {
+            .Some(413u16)
+        },
+        .None => .Some(400u16),
+    }
+}
+
+/// Validates a pairing code shape before any redemption attempt.
+pub fn gateway_pair_code_valid(code: str) -> bool {
+    if code.len() == 0 || code.len() > 64 {
+        return false
+    }
+    for i in 0..code.len() {
+        let byte = std.text.byte(code, i)
+        let allowed = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+            || (byte >= '0' && byte <= '9') || byte == '-' || byte == '_'
+        if !allowed {
+            return false
+        }
+    }
+    true
+}
+
+/// Extracts the bearer token or browser control subprotocol credential.
+pub fn gateway_presented_token(
+    request: GatewayRequest,
+    offered: Vec<str>,
+) -> Option<str> {
+    match gateway_header(request, "authorization") {
+        .Some(authorization) => {
+            if std.text.starts_with(authorization, "Bearer ") && authorization.len() > 7 {
+                .Some(authorization[7..authorization.len()].clone())
+            } else {
+                .None
+            }
+        }
+        .None => {
+            let found: Option<str> = .None
+            let count: u64 = 0
+            for protocol in offered {
+                if std.text.starts_with(protocol, BEARER_SUBPROTOCOL_PREFIX) {
+                    count += 1
+                    if count == 1u64 {
+                        found = .Some(protocol[BEARER_SUBPROTOCOL_PREFIX.len()..protocol.len()].clone())
+                    }
+                }
+            }
+            if count == 1u64 {
+                found
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn gateway_split_request_line(line: str) -> Option<(str, str, str)> {
+    let first = gateway_find_byte(line, ' ')?
+    let method = line[0..first].clone()
+    let rest = line[first + 1..line.len()]
+    let second = gateway_find_byte(rest, ' ')?
+    let target = rest[0..second].clone()
+    let version = rest[second + 1..rest.len()].clone()
+    if gateway_find_byte(version, ' ') is .Some(_) {
+        return .None
+    }
+    .Some((method, target, version))
+}
+
+priv fn gateway_find_byte(text: str, byte: u8) -> Option<u64> {
+    for i in 0..text.len() {
+        if std.text.byte(text, i) == byte {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn gateway_find_subtext(text: str, needle: str) -> Option<u64> {
+    if needle.len() == 0 || needle.len() > text.len() {
+        return .None
+    }
+    for i in 0..=(text.len() - needle.len()) {
+        if std.text.matches_at(text, i, needle) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn gateway_all_uppercase(text: str) -> bool {
+    for i in 0..text.len() {
+        let byte = std.text.byte(text, i)
+        if byte < 'A' || byte > 'Z' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn gateway_ascii_lowercase(text: str) -> str {
+    let out = std.text.Builder.new()
+    for i in 0..text.len() {
+        let byte = std.text.byte(text, i)
+        if byte >= 'A' && byte <= 'Z' {
+            out.push_byte(byte + 32u8)
+        } else {
+            out.push_byte(byte)
+        }
+    }
+    out.to_str()
+}
+
+priv fn gateway_lowercase_trim_dots(text: str) -> str {
+    let mut_end = text.len()
+    while mut_end > 0 && std.text.byte(text, mut_end - 1) == '.' {
+        mut_end -= 1
+    }
+    gateway_ascii_lowercase(text[0..mut_end])
+}
+
+priv fn gateway_ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let ca = std.text.byte(a, i)
+        let cb = std.text.byte(b, i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}

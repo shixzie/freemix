@@ -1,0 +1,363 @@
+/// Bounded keyframe clip with In and Out phases in one timebase.
+namespace freemix.animation
+
+/// Most tracks one clip may hold.
+pub const MAX_CLIP_TRACKS: u64 = 256
+/// Most keyframes one track may hold.
+pub const MAX_TRACK_KEYS: u64 = 256
+/// Most keyframes one clip may hold across all tracks.
+pub const MAX_CLIP_KEYS: u64 = 4_096
+/// Longest phase, in frames (ten minutes at 60 fps).
+pub const MAX_PHASE_FRAMES: u32 = 36_000
+
+/// The track coordinates carried in a clip error (target is omitted so the error type is
+/// independent of the clip target).
+@derive(Copy, Eq, Show)
+pub struct ErrorTrack {
+    pub phase: Phase
+    pub property: Property
+}
+
+/// Why a clip or an edit was refused. Edits are atomic: a refused edit leaves the clip unchanged.
+@derive(Eq, Show)
+pub enum ClipError {
+    PhaseTooLong { phase: Phase, frames: u32 }
+    TooManyTracks { count: u64 }
+    TooManyTrackKeys { track: ErrorTrack, count: u64 }
+    TooManyKeys { count: u64 }
+    DuplicateTrack(ErrorTrack)
+    EmptyTrack(ErrorTrack)
+    NonIncreasingKeys { track: ErrorTrack, frame: u32 }
+    KeyOutsidePhase { track: ErrorTrack, frame: u32 }
+    InvalidValue { track: ErrorTrack, frame: u32 }
+    RetimeCollision { track: ErrorTrack, min_len: u32 }
+    KeyCollision { track: ErrorTrack, frame: u32 }
+    ZeroSpan
+    UnknownKey { track: ErrorTrack, frame: u32 }
+}
+
+priv fn error_track<T: Copy>(key: TrackKey<T>) -> ErrorTrack {
+    ErrorTrack { phase: key.phase, property: key.property }
+}
+
+/// Where in its life a clip is sampled.
+@derive(Eq, Show)
+pub enum ClipState {
+    Static
+    In(ClipPosition)
+    Hold
+    Out(ClipPosition)
+}
+
+/// Keyframed animation of targets `T` over an In and an Out phase.
+@derive(Eq, Show)
+pub struct Clip<T> {
+    pub timebase: Timebase
+    pub in_frames: u32
+    pub out_frames: u32
+    pub tracks: Vec<Track<T>>
+}
+
+pub fn Clip.new<T: Copy + Ord>(timebase: Timebase, in_frames: u32, out_frames: u32) -> Clip<T> fails { ClipError } {
+    Clip.from_tracks(timebase, in_frames, out_frames, Vec.new<Track<T>>())?
+}
+
+priv fn key_less<T: Ord + Copy>(a: TrackKey<T>, b: TrackKey<T>) -> bool {
+    if a.target < b.target { return true }
+    if b.target < a.target { return false }
+    if a.phase < b.phase { return true }
+    if b.phase < a.phase { return false }
+    a.property < b.property
+}
+
+priv fn key_equal<T: Ord + Copy>(a: TrackKey<T>, b: TrackKey<T>) -> bool {
+    !key_less(a, b) && !key_less(b, a)
+}
+
+pub fn copy_keys_value(keys: Vec<Keyframe<Value>>) -> Vec<Keyframe<Value>> {
+    keys.clone()
+}
+
+priv fn copy_tracks<T: Copy>(tracks: Vec<Track<T>>) -> Vec<Track<T>> {
+    let out: Vec<Track<T>> = Vec.with_capacity(tracks.len())
+    for i in 0..tracks.len() {
+        out.push(tracks[i].clone())
+    }
+    out
+}
+
+pub fn clip_copy<T: Copy + Ord>(c: Clip<T>) -> Clip<T> {
+    Clip {
+        timebase: c.timebase,
+        in_frames: c.in_frames,
+        out_frames: c.out_frames,
+        tracks: copy_tracks(c.tracks),
+    }
+}
+
+/// A clip from tracks in any order, validated as a whole.
+pub fn Clip.from_tracks<T: Copy + Ord>(
+    timebase: Timebase,
+    in_frames: u32,
+    out_frames: u32,
+    tracks: Vec<Track<T>>,
+) -> Clip<T> fails { ClipError } {
+    let remaining = copy_tracks(tracks)
+    let sorted: Vec<Track<T>> = Vec.with_capacity(remaining.len())
+    while remaining.len() > 0 {
+        let best: u64 = 0
+        let i: u64 = 1
+        while i < remaining.len() {
+            if key_less(remaining[i].key, remaining[best].key) {
+                best = i
+            }
+            i += 1
+        }
+        let picked: Option<Track<T>> = try {
+            Option.Some(remaining.remove(best)?)
+        } catch { std.NotFound {} => Option.None }
+        let .Some(item) = picked else { break }
+        sorted.push(item)
+    }
+    let clip = Clip { timebase, in_frames, out_frames, tracks: sorted }
+    clip.validate()?
+    clip
+}
+
+pub fn Clip.timebase<T>(c: Clip<T>) -> Timebase { c.timebase }
+pub fn Clip.in_frames<T>(c: Clip<T>) -> u32 { c.in_frames }
+pub fn Clip.out_frames<T>(c: Clip<T>) -> u32 { c.out_frames }
+
+pub fn Clip.phase_frames<T>(c: Clip<T>, phase: Phase) -> u32 {
+    match phase {
+        .In => c.in_frames
+        .Out => c.out_frames
+    }
+}
+
+pub fn Clip.set_phase_frames<T>(mut c: Clip<T>, phase: Phase, frames: u32) {
+    match phase {
+        .In => c.in_frames = frames
+        .Out => c.out_frames = frames
+    }
+}
+
+/// Every track, sorted by key.
+pub fn Clip.tracks<T: Copy + Ord>(c: Clip<T>) -> Vec<Track<T>> {
+    copy_tracks(c.tracks)
+}
+
+pub fn Clip.track<T: Copy + Ord>(c: Clip<T>, key: TrackKey<T>) -> Option<Track<T>> {
+    let i: u64 = 0
+    while i < c.tracks.len() {
+        if key_equal(c.tracks[i].key, key) {
+            let keys = copy_keys_value(c.tracks[i].keys)
+            let found_key = c.tracks[i].key
+            return Option.Some(Track { key: found_key, keys })
+        }
+        i += 1
+    }
+    Option.None
+}
+
+/// Total keyframes across all tracks.
+pub fn Clip.key_count<T>(c: Clip<T>) -> u64 {
+    let total: u64 = 0
+    for i in 0..c.tracks.len() {
+        total += c.tracks[i].keys.len()
+    }
+    total
+}
+
+/// Inserts or replaces one track, atomically.
+pub fn Clip.set_track<T: Copy + Ord>(mut c: Clip<T>, track: Track<T>) -> () fails { ClipError } {
+    let updated = clip_copy(c)
+    updated.put_track(track)
+    updated.validate()?
+    clip_commit(mut c, move updated)
+    ()
+}
+
+/// Removes a track, returning it.
+pub fn Clip.remove_track<T: Copy + Ord>(mut c: Clip<T>, key: TrackKey<T>) -> Option<Track<T>> {
+    let i: u64 = 0
+    while i < c.tracks.len() {
+        if key_equal(c.tracks[i].key, key) {
+            let removed: Option<Track<T>> = try { Option.Some(c.tracks.remove(i)?) } catch { std.NotFound {} => Option.None }
+            return removed
+        }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn Clip.put_track<T: Copy + Ord>(mut c: Clip<T>, track: Track<T>) {
+    let i: u64 = 0
+    while i < c.tracks.len() {
+        if key_equal(c.tracks[i].key, track.key) {
+            try { let _ = c.tracks.remove(i)? } catch { std.NotFound {} => () }
+            break
+        }
+        i += 1
+    }
+    let position = c.tracks.len()
+    let j: u64 = 0
+    while j < c.tracks.len() {
+        if key_less(track.key, c.tracks[j].key) {
+            position = j
+            break
+        }
+        j += 1
+    }
+    try { let _ = c.tracks.insert(position, track.clone())? } catch { std.NotFound {} => () }
+}
+
+/// Changes a phase length, keeping keys where they are.
+pub fn Clip.set_phase_frames_keeping_keys<T: Copy + Ord>(
+    mut c: Clip<T>,
+    phase: Phase,
+    frames: u32,
+) -> () fails { ClipError } {
+    let next = clip_copy(c)
+    next.set_phase_frames(phase, frames)
+    next.validate()?
+    clip_commit(mut c, move next)
+    ()
+}
+
+pub fn clip_commit<T: Copy + Ord>(mut c: Clip<T>, move next: Clip<T>) {
+    c.timebase = next.timebase
+    c.in_frames = next.in_frames
+    c.out_frames = next.out_frames
+    c.tracks = next.tracks
+}
+
+/// Checks every limit and structural rule.
+pub fn Clip.validate<T: Copy + Ord>(c: Clip<T>) -> () fails { ClipError } {
+    if c.in_frames > MAX_PHASE_FRAMES {
+        fail ClipError.PhaseTooLong { phase: Phase.In, frames: c.in_frames }
+    }
+    if c.out_frames > MAX_PHASE_FRAMES {
+        fail ClipError.PhaseTooLong { phase: Phase.Out, frames: c.out_frames }
+    }
+    if c.tracks.len() > MAX_CLIP_TRACKS {
+        fail ClipError.TooManyTracks { count: c.tracks.len() }
+    }
+    let total = c.key_count()
+    if total > MAX_CLIP_KEYS {
+        fail ClipError.TooManyKeys { count: total }
+    }
+    let pair: u64 = 1
+    while pair < c.tracks.len() {
+        if !key_less(c.tracks[pair - 1].key, c.tracks[pair].key) {
+            fail ClipError.DuplicateTrack(error_track(c.tracks[pair].key))
+        }
+        pair += 1
+    }
+    for i in 0..c.tracks.len() {
+        c.validate_track(c.tracks[i])?
+    }
+    ()
+}
+
+priv fn Clip.validate_track<T: Copy + Ord>(c: Clip<T>, track: Track<T>) -> () fails { ClipError } {
+    let key = track.key
+    let ekey = error_track(key)
+    if track.keys.len() == 0 {
+        fail ClipError.EmptyTrack(ekey)
+    }
+    if track.keys.len() > MAX_TRACK_KEYS {
+        fail ClipError.TooManyTrackKeys { track: ekey, count: track.keys.len() }
+    }
+    let length = c.phase_frames(key.phase)
+    let previous: Option<u32> = Option.None
+    let i: u64 = 0
+    while i < track.keys.len() {
+        let k = track.keys[i]
+        if previous is .Some(prev) {
+            if k.frame <= prev {
+                fail ClipError.NonIncreasingKeys { track: ekey, frame: k.frame }
+            }
+        }
+        if k.frame > length {
+            fail ClipError.KeyOutsidePhase { track: ekey, frame: k.frame }
+        }
+        if !key.property.accepts(k.value) {
+            fail ClipError.InvalidValue { track: ekey, frame: k.frame }
+        }
+        previous = Option.Some(k.frame)
+        i += 1
+    }
+    ()
+}
+
+pub fn Clip.sample_key<T: Copy + Ord>(c: Clip<T>, key: TrackKey<T>, at: ClipPosition) -> Option<Value> {
+    let i: u64 = 0
+    while i < c.tracks.len() {
+        if key_equal(c.tracks[i].key, key) {
+            return c.tracks[i].sample(at)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+/// The sampled value of `property` on `target` in `state`, clamped to the property range.
+pub fn Clip.sample<T: Copy + Ord>(c: Clip<T>, target: T, property: Property, state: ClipState) -> Option<Value> {
+    let phase = match state {
+        .Static => return Option.None
+        .In(_) => Phase.In
+        .Hold => Phase.In
+        .Out(_) => Phase.Out
+    }
+    let at = match state {
+        .Static => return Option.None
+        .In(pos) => pos
+        .Hold => ClipPosition.frame(c.in_frames)
+        .Out(pos) => pos
+    }
+    let key = TrackKey.new(target, phase, property)
+    let sam = c.sample_key(key, at)?
+    Option.Some(property.clamp(sam))
+}
+
+/// The In phase held at its last frame.
+pub fn Clip.sample_hold<T: Copy + Ord>(c: Clip<T>, target: T, property: Property) -> Option<Value> {
+    c.sample(target, property, ClipState.Hold)
+}
+
+/// Samples `phase` at `project_frame` frames into it for a project running at `project_rate`.
+pub fn Clip.sample_project<T: Copy + Ord>(
+    c: Clip<T>,
+    target: T,
+    property: Property,
+    phase: Phase,
+    project_frame: u64,
+    project_rate: freemix.types.FrameRate,
+) -> Option<Value> {
+    let at = c.timebase.position_at(project_frame, project_rate)
+    let state = match phase {
+        .In => ClipState.In(at)
+        .Out => ClipState.Out(at)
+    }
+    c.sample(target, property, state)
+}
+
+/// Every animated property of `target` in `state`, in property order.
+pub fn Clip.evaluate<T: Copy + Ord>(c: Clip<T>, target: T, state: ClipState) -> Vec<(Property, Value)> {
+    let out: Vec<(Property, Value)> = []
+    for i in 0..29u64 {
+        let property = Property.ALL[i]
+        if c.sample(target, property, state) is .Some(value) {
+            out.push((property, value))
+        }
+    }
+    out
+}
+
+/// The keyframe at exactly `frame` on `track`.
+pub fn Clip.key<T: Copy + Ord>(c: Clip<T>, track: TrackKey<T>, frame: u32) -> Option<Keyframe<Value>> {
+    let tracked = c.track(track)?
+    let idx = tracked.key_index(frame)?
+    Option.Some(tracked.keys[idx])
+}

@@ -1,0 +1,1010 @@
+namespace freemix.browser
+
+/// A non-zero browser identifier.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct BrowserId {
+    priv value: u64
+}
+
+pub fn BrowserId.new(value: u64) -> BrowserId fails { BrowserError } {
+    if value == 0u64 { fail BrowserError.InvalidId { value: value } }
+    BrowserId { value: value }
+}
+
+pub fn BrowserId.value(id: BrowserId) -> u64 { id.value }
+
+/// A non-zero profile identifier.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ProfileId {
+    priv value: u64
+}
+
+pub fn ProfileId.new(value: u64) -> ProfileId fails { BrowserError } {
+    if value == 0u64 { fail BrowserError.InvalidId { value: value } }
+    ProfileId { value: value }
+}
+
+pub fn ProfileId.value(id: ProfileId) -> u64 { id.value }
+
+/// A non-zero surface identifier.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct SurfaceId {
+    priv value: u64
+}
+
+pub fn SurfaceId.new(value: u64) -> SurfaceId fails { BrowserError } {
+    if value == 0u64 { fail BrowserError.InvalidId { value: value } }
+    SurfaceId { value: value }
+}
+
+pub fn SurfaceId.value(id: SurfaceId) -> u64 { id.value }
+
+/// A capability which relaxes one default-deny navigation rule.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub enum NavigationGrant {
+    File
+    PrivateNetwork
+    Scheme(str)
+}
+
+/// Why a navigation was denied before reaching a renderer.
+@derive(Eq, Show, std.Json)
+pub enum NavigationBlockReason {
+    MalformedUrl
+    UnsupportedScheme { scheme: str }
+    FileAccess
+    PrivateNetwork { host: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NavigationBlocked {
+    pub url: str
+    pub reason: NavigationBlockReason
+}
+
+priv fn blocked(url: str, reason: NavigationBlockReason) -> NavigationBlocked {
+    NavigationBlocked { url: url.clone(), reason: reason.clone() }
+}
+
+/// Default-deny navigation policy. HTTP and HTTPS are the only schemes enabled
+/// by default, and private hosts remain denied for those schemes.
+@derive(Eq, Show, std.Json)
+pub struct NavigationPolicy {
+    priv grants: Vec<NavigationGrant>
+}
+
+pub fn NavigationPolicy.new() -> NavigationPolicy {
+    NavigationPolicy { grants: [] }
+}
+
+pub fn NavigationPolicy.grant(mut policy: NavigationPolicy, grant: NavigationGrant) {
+    let normalized: NavigationGrant = match grant {
+        .Scheme(scheme) => NavigationGrant.Scheme(ascii_lower(scheme))
+        other => other.clone()
+    }
+    let i: u64 = 0
+    while i < policy.grants.len() {
+        if policy.grants[i] == normalized { return () }
+        i += 1
+    }
+    policy.grants.push(normalized)
+}
+
+pub fn NavigationPolicy.revoke(mut policy: NavigationPolicy, grant: NavigationGrant) -> bool {
+    let i: u64 = 0
+    while i < policy.grants.len() {
+        if policy.grants[i] == grant {
+            let _ = std.Vec.try_remove(mut policy.grants, i)
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn NavigationPolicy.grants(policy: NavigationPolicy) -> Vec<NavigationGrant> {
+    policy.grants.clone()
+}
+
+pub fn NavigationPolicy.has(policy: NavigationPolicy, grant: NavigationGrant) -> bool {
+    let i: u64 = 0
+    while i < policy.grants.len() {
+        if policy.grants[i] == grant { return true }
+        i += 1
+    }
+    false
+}
+
+/// Applies scheme, file, and private-network checks to a URL.
+pub fn NavigationPolicy.check(policy: NavigationPolicy, url: str) -> () fails { NavigationBlocked } {
+    let .Some(split) = split_scheme(url) else { fail blocked(url, .MalformedUrl) }
+    let scheme = ascii_lower(split.0)
+    let remainder = split.1
+    if scheme == "file" {
+        if !policy.has(.File) { fail blocked(url, .FileAccess) }
+        return ()
+    }
+    let built_in = scheme == "http" || scheme == "https"
+    if !built_in && !policy.has(.Scheme(scheme.clone())) {
+        fail blocked(url, .UnsupportedScheme { scheme: scheme.clone() })
+    }
+    let special = built_in || scheme == "ws" || scheme == "wss" || scheme == "ftp"
+    let host = authority_host(remainder)
+    if special && host.is_none() {
+        fail blocked(url, .MalformedUrl)
+    }
+    if host is .Some(host_value) {
+        if is_private_host(host_value) && !policy.has(.PrivateNetwork) {
+            fail blocked(url, .PrivateNetwork { host: host_value })
+        }
+    }
+    ()
+}
+
+/// Rechecks a policy-approved URL against all addresses returned by DNS.
+pub fn NavigationPolicy.check_resolved(
+    policy: NavigationPolicy,
+    url: str,
+    resolved_addresses: Vec<std.sys.IpAddr>,
+) -> () fails { NavigationBlocked } {
+    policy.check(url)?
+    if policy.has(.PrivateNetwork) { return () }
+    for address in resolved_addresses {
+        if is_private_ip(address) {
+            fail blocked(url, .PrivateNetwork { host: std.sys.IpAddr.text(address) })
+        }
+    }
+    ()
+}
+
+priv fn authority_host(remainder: str) -> Option<str> {
+    let after = match strip_prefix_opt(remainder, "//") {
+        .Some(value) => value
+        .None => return .None
+    }
+    let bytes: [u8] = after
+    let end = bytes.len()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 47u8 || b == 63u8 || b == 35u8 || b == 92u8 {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    let authority = slice_owned(after, 0u64, end)
+    if authority.len() == 0 { return .None }
+    let abytes: [u8] = authority
+    let j: u64 = 0
+    while j < abytes.len() {
+        let b = abytes[j]
+        if b <= 32u8 || b >= 127u8 { return .None }
+        j += 1u64
+    }
+    let host_port = match find_last_byte(authority, 64u8) {
+        .Some(at) => slice_owned(authority, at + 1u64, authority.len())
+        .None => authority.clone()
+    }
+    if host_port.len() == 0 { return .None }
+    let host = if host_port.starts_with("[") {
+        let inner = slice_owned(host_port, 1u64, host_port.len())
+        let close = match find_byte(inner, 93u8) {
+            .Some(index) => index
+            .None => return .None
+        }
+        let rest = slice_owned(inner, close + 1u64, inner.len())
+        if rest.len() != 0 && !rest.starts_with(":") { return .None }
+        slice_owned(inner, 0u64, close)
+    } else {
+        match find_byte(host_port, 58u8) {
+            .Some(colon) => slice_owned(host_port, 0u64, colon)
+            .None => host_port.clone()
+        }
+    }
+    let trimmed = trim_trailing_dots(host)
+    let lowered = ascii_lower(trimmed)
+    if lowered.len() == 0 || lowered.contains("%") { return .None }
+    .Some(lowered)
+}
+
+priv fn find_last_byte(text: str, needle: u8) -> Option<u64> {
+    let bytes: [u8] = text
+    let cursor = bytes.len()
+    while cursor > 0 {
+        cursor -= 1u64
+        if bytes[cursor] == needle { return .Some(cursor) }
+    }
+    .None
+}
+
+priv fn is_private_host(host: str) -> bool {
+    let ip_opt: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(host)?) } catch { _ => .None }
+    if ip_opt is .Some(ip) {
+        let addr = ip_opt ?? std.sys.IpAddr.V4(std.sys.Ipv4Addr.UNSPECIFIED)
+        return is_private_ip(addr)
+    }
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || !host.contains(".")
+    {
+        return true
+    }
+    match parse_whatwg_ipv4(host) {
+        .Some(addr) => is_private_ipv4(addr.octets())
+        .None => false
+    }
+}
+
+pub fn is_private_ip(address: std.sys.IpAddr) -> bool {
+    match address {
+        .V4(addr) => is_private_ipv4(addr.octets())
+        .V6(addr) => is_private_ipv6(addr.octets())
+    }
+}
+
+priv fn is_private_ipv4(octets: [u8; 4]) -> bool {
+    let a = octets[0].to_u64()
+    let b = octets[1].to_u64()
+    let c = octets[2].to_u64()
+    a == 0 || a == 10 || a == 127
+        || (a == 100 && b >= 64 && b <= 127)
+        || (a == 169 && b == 254)
+        || (a == 172 && b >= 16 && b <= 31)
+        || (a == 192 && b == 0 && (c == 0 || c == 2))
+        || (a == 192 && b == 168)
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 224
+}
+
+priv fn is_private_ipv6(octets: [u8; 16]) -> bool {
+    let s: [u16; 8] = [
+        (octets[0].to_u16() << 8) | octets[1].to_u16()
+        (octets[2].to_u16() << 8) | octets[3].to_u16()
+        (octets[4].to_u16() << 8) | octets[5].to_u16()
+        (octets[6].to_u16() << 8) | octets[7].to_u16()
+        (octets[8].to_u16() << 8) | octets[9].to_u16()
+        (octets[10].to_u16() << 8) | octets[11].to_u16()
+        (octets[12].to_u16() << 8) | octets[13].to_u16()
+        (octets[14].to_u16() << 8) | octets[15].to_u16()
+    ]
+    let first = s[0]
+    let unspecified = s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 && s[6] == 0 && s[7] == 0
+    let loopback = s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 && s[6] == 0 && s[7] == 1
+    if unspecified || loopback
+        || (first & 0xfe00) == 0xfc00
+        || (first & 0xffc0) == 0xfe80
+        || (first & 0xffc0) == 0xfec0
+        || (first & 0xff00) == 0xff00
+    {
+        return true
+    }
+    let low: [u8; 4] = [octets[12], octets[13], octets[14], octets[15]]
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && (s[5] == 0 || s[5] == 0xffff) {
+        return is_private_ipv4(low)
+    }
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0 {
+        return is_private_ipv4(low)
+    }
+    if first == 0x0064 && s[1] == 0xff9b {
+        if s[2] == 0x0001 { return true }
+        let mid_zero = s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0
+        if mid_zero { return is_private_ipv4(low) }
+    }
+    if first == 0x2002 {
+        return is_private_ipv4([octets[2], octets[3], octets[4], octets[5]])
+    }
+    first == 0x2001 && s[1] == 0
+}
+
+priv fn parse_ipv4_number(component: str) -> Option<u64> {
+    if component.len() == 0 { return .None }
+    let bytes: [u8] = component
+    let digits = component.clone()
+    let radix: u8 = 10u8
+    if bytes.len() >= 2 && bytes[0] == 48u8 && (bytes[1] == 120u8 || bytes[1] == 88u8) {
+        digits = slice_owned(component, 2u64, component.len())
+        radix = 16u8
+    } else if bytes.len() > 1 && bytes[0] == 48u8 {
+        digits = slice_owned(component, 1u64, component.len())
+        radix = 8u8
+    }
+    if digits.len() == 0 { return .Some(0u64) }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64_radix(digits, radix)?) } catch { _ => .None }
+    parsed
+}
+
+/// Browsers accept legacy integer, hexadecimal, octal, and shortened IPv4 forms.
+pub fn parse_whatwg_ipv4(host: str) -> Option<std.sys.Ipv4Addr> {
+    let trimmed = trim_trailing_dots(host)
+    let components = split_char(trimmed, 46u8)
+    if components.len() == 0 || components.len() > 4u64 { return .None }
+    let values: Vec<u64> = []
+    for component in components {
+        match parse_ipv4_number(component) {
+            .Some(value) => values.push(value)
+            .None => return .None
+        }
+    }
+    let count = values.len()
+    let last_bits = 8u64 * (5u64 - count)
+    let i: u64 = 0
+    while i + 1u64 < count {
+        if values[i] > 255u64 { return .None }
+        i += 1u64
+    }
+    if values[count - 1u64] >= (1u64 << last_bits) { return .None }
+    let result: u64 = 0u64
+    let j: u64 = 0
+    while j + 1u64 < count {
+        result = (result << 8u64) | values[j]
+        j += 1u64
+    }
+    result = (result << last_bits) | values[count - 1u64]
+    if result > 4_294_967_295u64 { return .None }
+    .Some(std.sys.Ipv4Addr.from_bits(result.to_u32()))
+}
+
+/// Resource limits for one browser-input session.
+@derive(Copy, Eq, Show, std.Json)
+pub struct BrowserLimits {
+    pub max_browsers: u64
+    pub max_profiles: u64
+    pub max_surfaces_per_browser: u64
+    pub max_width: u64
+    pub max_height: u64
+    pub max_frame_bytes: u64
+    pub max_css_bytes: u64
+    pub max_html_bytes: u64
+    pub max_interaction_text_bytes: u64
+    pub max_audio_samples_per_channel: u64
+    pub max_cookies_per_profile: u64
+    pub max_cookie_bytes: u64
+}
+
+pub const DEFAULT_BROWSER_LIMITS: BrowserLimits = BrowserLimits {
+    max_browsers: 8
+    max_profiles: 8
+    max_surfaces_per_browser: 16
+    max_width: 4096
+    max_height: 4096
+    max_frame_bytes: 64 * 1024 * 1024
+    max_css_bytes: 64 * 1024
+    max_html_bytes: 1024 * 1024
+    max_interaction_text_bytes: 16 * 1024
+    max_audio_samples_per_channel: 16_384
+    max_cookies_per_profile: 1024
+    max_cookie_bytes: 4096
+}
+
+pub fn default_browser_limits() -> BrowserLimits {
+    DEFAULT_BROWSER_LIMITS
+}
+
+/// Network resource limits per navigation.
+@derive(Copy, Eq, Show, std.Json)
+pub struct NetworkLimits {
+    pub max_requests_per_navigation: u64
+    pub max_response_bytes: u64
+    pub max_redirects: u64
+}
+
+pub const DEFAULT_NETWORK_LIMITS: NetworkLimits = NetworkLimits {
+    max_requests_per_navigation: 64
+    max_response_bytes: 16 * 1024 * 1024
+    max_redirects: 8
+}
+
+pub fn default_network_limits() -> NetworkLimits {
+    DEFAULT_NETWORK_LIMITS
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum NetworkLimitError {
+    RequestCount { requested: u64, maximum: u64 }
+    ResponseBytes { requested: u64, maximum: u64 }
+    RedirectCount { requested: u64, maximum: u64 }
+}
+
+/// Navigation network work accounted without partial consumption.
+@derive(Copy, Eq, Show, std.Json)
+pub struct NetworkBudget {
+    requests: u64
+    response_bytes: u64
+    redirects: u64
+}
+
+pub fn NetworkBudget.new() -> NetworkBudget {
+    NetworkBudget { requests: 0u64, response_bytes: 0u64, redirects: 0u64 }
+}
+
+pub fn NetworkBudget.requests(budget: NetworkBudget) -> u64 { budget.requests }
+pub fn NetworkBudget.response_bytes(budget: NetworkBudget) -> u64 { budget.response_bytes }
+pub fn NetworkBudget.redirects(budget: NetworkBudget) -> u64 { budget.redirects }
+
+pub fn NetworkBudget.consume(
+    mut budget: NetworkBudget,
+    limits: NetworkLimits,
+    requests: u64,
+    response_bytes: u64,
+    redirects: u64,
+) -> () fails { NetworkLimitError } {
+    let next_requests = std.u64.saturating_add(budget.requests, requests)
+    let next_bytes = std.u64.saturating_add(budget.response_bytes, response_bytes)
+    let next_redirects = std.u64.saturating_add(budget.redirects, redirects)
+    if next_requests > limits.max_requests_per_navigation {
+        fail NetworkLimitError.RequestCount { requested: next_requests, maximum: limits.max_requests_per_navigation }
+    }
+    if next_bytes > limits.max_response_bytes {
+        fail NetworkLimitError.ResponseBytes { requested: next_bytes, maximum: limits.max_response_bytes }
+    }
+    if next_redirects > limits.max_redirects {
+        fail NetworkLimitError.RedirectCount { requested: next_redirects, maximum: limits.max_redirects }
+    }
+    budget.requests = next_requests
+    budget.response_bytes = next_bytes
+    budget.redirects = next_redirects
+}
+
+/// Bounded zoom percentage.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct Zoom {
+    priv percent: u16
+}
+
+pub const ZOOM_ONE: Zoom = Zoom { percent: 100 }
+
+pub fn Zoom.new(percent: u16) -> Zoom fails { ZoomError } {
+    if percent < 25u16 || percent > 500u16 { fail ZoomError { percent: percent } }
+    Zoom { percent: percent }
+}
+
+pub fn Zoom.percent(zoom: Zoom) -> u16 { zoom.percent }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ZoomError {
+    pub percent: u16
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum InteractionMode {
+    Disabled
+    Enabled
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SurfaceConfig {
+    pub dimensions: freemix.types.VideoDimensions
+    pub transparent_background: bool
+    pub zoom: Zoom
+    pub refresh_on_activate: bool
+    pub interaction: InteractionMode
+    priv custom_css: Option<str>
+}
+
+pub fn SurfaceConfig.new(dimensions: freemix.types.VideoDimensions) -> SurfaceConfig {
+    SurfaceConfig {
+        dimensions: dimensions
+        transparent_background: false
+        zoom: ZOOM_ONE
+        refresh_on_activate: false
+        interaction: .Disabled
+        custom_css: .None
+    }
+}
+
+pub fn SurfaceConfig.custom_css(config: SurfaceConfig) -> Option<str> {
+    match config.custom_css {
+        .Some(css) => .Some(css.clone())
+        .None => .None
+    }
+}
+
+pub fn SurfaceConfig.set_custom_css(
+    mut config: SurfaceConfig,
+    css: Option<str>,
+    limits: BrowserLimits,
+) -> () fails { BrowserError } {
+    match css {
+        .None => config.custom_css = .None
+        .Some(text) => {
+            if text.len() > limits.max_css_bytes {
+                fail BrowserError.ResourceLimit {
+                    resource: "custom CSS bytes"
+                    requested: text.len()
+                    maximum: limits.max_css_bytes
+                }
+            }
+            let parsed_result: Result<CustomCss, CssError> = try {
+                .Ok(CustomCss.parse(text, limits)?)
+            } catch { error => .Err(error) }
+            let parsed = match parsed_result {
+                .Ok(value) => value
+                .Err(error) => fail BrowserError.Css { error: error }
+            }
+            config.custom_css = .Some(parsed.into_string())
+        }
+    }
+    ()
+}
+
+pub fn SurfaceConfig.validate(config: SurfaceConfig, limits: BrowserLimits) -> () fails { BrowserError } {
+    if config.dimensions.width > limits.max_width {
+        fail BrowserError.ResourceLimit {
+            resource: "surface width"
+            requested: config.dimensions.width
+            maximum: limits.max_width
+        }
+    }
+    if config.dimensions.height > limits.max_height {
+        fail BrowserError.ResourceLimit {
+            resource: "surface height"
+            requested: config.dimensions.height
+            maximum: limits.max_height
+        }
+    }
+    let bytes = std.u64.saturating_mul(
+        std.u64.saturating_mul(config.dimensions.width, config.dimensions.height),
+        4u64,
+    )
+    if bytes > limits.max_frame_bytes {
+        fail BrowserError.ResourceLimit {
+            resource: "video frame bytes"
+            requested: bytes
+            maximum: limits.max_frame_bytes
+        }
+    }
+    if config.custom_css is .Some(css) {
+        let text = config.custom_css ?? ""
+        if text.len() > limits.max_css_bytes {
+            fail BrowserError.ResourceLimit {
+                resource: "custom CSS bytes"
+                requested: text.len()
+                maximum: limits.max_css_bytes
+            }
+        }
+    }
+    ()
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MouseButton {
+    Primary
+    Auxiliary
+    Secondary
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum KeyState {
+    Pressed
+    Released
+}
+
+@derive(Eq, Show, std.Json)
+pub enum InteractionKind {
+    PointerMove { x: u64, y: u64 }
+    PointerButton { x: u64, y: u64, button: MouseButton, state: KeyState }
+    Scroll { delta_x: i64, delta_y: i64 }
+    Key { code: str, state: KeyState }
+    Text(str)
+    Focus(bool)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InteractionIntent {
+    pub surface_id: SurfaceId
+    pub kind: InteractionKind
+}
+
+/// Rendering child lifecycle with bounded crash restart/quarantine.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ChildLifecycle {
+    Stopped
+    Running
+    Crashed
+    RestartPending
+    Quarantined { until_nanos: u64 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct RestartPolicy {
+    pub max_restarts: u64
+    pub window_nanos: u64
+    pub quarantine_nanos: u64
+}
+
+pub const DEFAULT_RESTART_POLICY: RestartPolicy = RestartPolicy {
+    max_restarts: 3
+    window_nanos: 60_000_000_000
+    quarantine_nanos: 300_000_000_000
+}
+
+pub fn default_restart_policy() -> RestartPolicy {
+    DEFAULT_RESTART_POLICY
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CrashDisposition {
+    RestartPending
+    Quarantined { until_nanos: u64 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RestartError {
+    NotPending { state: ChildLifecycle }
+    Quarantined { until_nanos: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ChildSupervisor {
+    pub policy: RestartPolicy
+    pub state: ChildLifecycle
+    pub crashes: Vec<u64>
+}
+
+pub fn ChildSupervisor.new(policy: RestartPolicy) -> ChildSupervisor {
+    ChildSupervisor { policy: policy, state: .Stopped, crashes: [] }
+}
+
+pub fn ChildSupervisor.start(mut supervisor: ChildSupervisor) {
+    supervisor.state = .Running
+}
+
+pub fn ChildSupervisor.stop(mut supervisor: ChildSupervisor) {
+    supervisor.state = .Stopped
+    supervisor.crashes.clear()
+}
+
+pub fn ChildSupervisor.crash(mut supervisor: ChildSupervisor, now_nanos: u64) -> CrashDisposition {
+    supervisor.state = .Crashed
+    let earliest = std.u64.saturating_sub(now_nanos, supervisor.policy.window_nanos)
+    while supervisor.crashes.len() > 0 && supervisor.crashes[0] < earliest {
+        let _ = std.Vec.try_remove(mut supervisor.crashes, 0u64)
+    }
+    supervisor.crashes.push(now_nanos)
+    if supervisor.crashes.len() > supervisor.policy.max_restarts {
+        let until = std.u64.saturating_add(now_nanos, supervisor.policy.quarantine_nanos)
+        supervisor.state = .Quarantined { until_nanos: until }
+        .Quarantined { until_nanos: until }
+    } else {
+        supervisor.state = .RestartPending
+        .RestartPending
+    }
+}
+
+pub fn ChildSupervisor.restart(mut supervisor: ChildSupervisor, now_nanos: u64) -> () fails { RestartError } {
+    match supervisor.state {
+        .RestartPending => {
+            supervisor.state = .Running
+        }
+        .Quarantined { until_nanos } => {
+            if now_nanos >= until_nanos {
+                supervisor.crashes.clear()
+                supervisor.state = .Running
+            } else {
+                fail RestartError.Quarantined { until_nanos: until_nanos }
+            }
+        }
+        state => fail RestartError.NotPending { state: state }
+    }
+    ()
+}
+
+/// Cookie storage validation failure.
+@derive(Copy, Eq, Show, std.Json)
+pub enum CookieError {
+    InvalidName
+    TooLarge { actual: u64, maximum: u64 }
+    ProfileFull { maximum: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CookieEntry {
+    pub host: str
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct CookieJar {
+    priv values: Map<u64, Vec<CookieEntry>>
+}
+
+pub fn CookieJar.new() -> CookieJar {
+    CookieJar { values: Map.new() }
+}
+
+pub fn CookieJar.set(
+    mut jar: CookieJar,
+    profile_id: ProfileId,
+    host: str,
+    name: str,
+    value: str,
+    limits: BrowserLimits,
+) -> () fails { CookieError } {
+    let name_bytes: [u8] = name
+    if name.len() == 0 { fail CookieError.InvalidName }
+    let ni: u64 = 0
+    while ni < name_bytes.len() {
+        let b = name_bytes[ni]
+        if b <= 32u8 || b == 61u8 || b == 59u8 || b == 44u8 { fail CookieError.InvalidName }
+        ni += 1u64
+    }
+    let actual = std.u64.saturating_add(name.len(), value.len())
+    if actual > limits.max_cookie_bytes {
+        fail CookieError.TooLarge { actual: actual, maximum: limits.max_cookie_bytes }
+    }
+    let key = profile_id.value()
+    let normalized_host = ascii_lower(trim_trailing_dots(host))
+    let entries = jar.values.lookup(key) ?? []
+    let found = false
+    let existing_index: u64 = 0
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].host == normalized_host && entries[i].name == name.clone() {
+            found = true
+            existing_index = i
+            break
+        }
+        i += 1u64
+    }
+    if !found && entries.len() >= limits.max_cookies_per_profile {
+        fail CookieError.ProfileFull { maximum: limits.max_cookies_per_profile }
+    }
+    if found {
+        entries[existing_index].value = value.clone()
+    } else {
+        entries.push(CookieEntry { host: normalized_host, name: name.clone(), value: value.clone() })
+        // Keep deterministic host/name ordering.
+        entries.sort_by { a, b => if a.host == b.host { a.name.cmp(b.name) } else { a.host.cmp(b.host) } }
+    }
+    jar.values.insert(key, entries)
+    ()
+}
+
+pub fn CookieJar.get(jar: CookieJar, profile_id: ProfileId, host: str, name: str) -> Option<str> {
+    let normalized_host = ascii_lower(trim_trailing_dots(host))
+    let entries = jar.values.lookup(profile_id.value()) ?? []
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].host == normalized_host && entries[i].name == name.clone() {
+            return .Some(entries[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn CookieJar.profile(jar: CookieJar, profile_id: ProfileId) -> Vec<CookieEntry> {
+    let entries = jar.values.lookup(profile_id.value()) ?? []
+    entries.clone()
+}
+
+pub fn CookieJar.clear_profile(mut jar: CookieJar, profile_id: ProfileId) {
+    let _ = jar.values.remove(profile_id.value())
+}
+
+/// Browser child open/closed state.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum BrowserState {
+    Active
+    Closed
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SurfaceSnapshot {
+    pub browser_id: BrowserId
+    pub profile_id: ProfileId
+    pub config: SurfaceConfig
+    pub current_url: Option<str>
+    pub navigation_generation: u64
+    pub active: bool
+}
+
+/// One deterministic rendered frame and optional audio block.
+@derive(Eq, Show)
+pub struct RenderOutput {
+    pub video: freemix.types.RawVideo
+    pub audio: Option<freemix.types.RawAudio>
+    pub navigation_generation: u64
+}
+
+/// Browser-input error taxonomy.
+@derive(Eq, Show, std.Json)
+pub enum BrowserError {
+    InvalidId { value: u64 }
+    DuplicateBrowser { id: BrowserId }
+    DuplicateSurface { id: SurfaceId }
+    UnknownBrowser { id: BrowserId }
+    UnknownSurface { id: SurfaceId }
+    UnknownFixture { url: str }
+    Navigation { blocked: NavigationBlocked }
+    InteractionDisabled { id: SurfaceId }
+    InteractionOutOfBounds { surface_id: SurfaceId, x: u64, y: u64 }
+    ChildUnavailable { state: ChildLifecycle }
+    ResourceLimit { resource: str, requested: u64, maximum: u64 }
+    NetworkLimit { error: NetworkLimitError }
+    Cookie { error: CookieError }
+    Css { error: CssError }
+    NetworkPolicy { error: NetworkPolicyError }
+    InvalidFixture { detail: str }
+    Media { detail: str }
+    InvalidCapture { detail: str }
+    InvalidProfileName { name: str }
+    DuplicateProfile { name: str }
+    UnknownProfile { name: str }
+}
+
+/// Viewport size, capture rate, and audio capture toggle.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CapturePolicy {
+    pub viewport: freemix.types.VideoDimensions
+    pub fps: freemix.types.FrameRate
+    pub audio_capture: bool
+}
+
+pub fn CapturePolicy.new(
+    viewport: freemix.types.VideoDimensions,
+    fps: freemix.types.FrameRate,
+    audio_capture: bool,
+    limits: BrowserLimits,
+) -> CapturePolicy fails { BrowserError } {
+    if viewport.width == 0 || viewport.height == 0 {
+        fail BrowserError.InvalidCapture { detail: "viewport must be nonzero" }
+    }
+    if viewport.width > limits.max_width || viewport.height > limits.max_height {
+        fail BrowserError.ResourceLimit {
+            resource: "capture viewport"
+            requested: std.u64.saturating_mul(viewport.width, viewport.height)
+            maximum: std.u64.saturating_mul(limits.max_width, limits.max_height)
+        }
+    }
+    if fps.num == 0 || fps.den == 0 {
+        fail BrowserError.InvalidCapture { detail: "fps must be nonzero" }
+    }
+    CapturePolicy { viewport: viewport, fps: fps, audio_capture: audio_capture }
+}
+
+pub fn CapturePolicy.frame_period_ns(policy: CapturePolicy) -> u64 {
+    policy.fps.frame_ns()
+}
+
+/// Navigation state for one surface: idle, loading, ready, or error.
+@derive(Eq, Show, std.Json)
+pub enum NavigationState {
+    Idle
+    Loading { surface_id: SurfaceId, generation: u64, url: str }
+    Ready { surface_id: SurfaceId, generation: u64, url: str }
+    Error { surface_id: SurfaceId, generation: u64, url: str, message: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NavigationMachine {
+    pub state: NavigationState
+    pub next_generation: u64
+    pub last_surface: Option<SurfaceId>
+}
+
+pub fn NavigationMachine.new() -> NavigationMachine {
+    NavigationMachine { state: .Idle, next_generation: 0u64, last_surface: .None }
+}
+
+pub fn NavigationMachine.begin(mut machine: NavigationMachine, surface_id: SurfaceId, url: str) -> u64 {
+    machine.next_generation += 1u64
+    let generation = machine.next_generation
+    machine.last_surface = .Some(surface_id)
+    machine.state = .Loading { surface_id: surface_id, generation: generation, url: url.clone() }
+    generation
+}
+
+pub fn NavigationMachine.complete(mut machine: NavigationMachine) -> bool {
+    match machine.state {
+        .Loading { surface_id, generation, url } => {
+            machine.state = .Ready { surface_id: surface_id, generation: generation, url: url.clone() }
+            true
+        }
+        _ => false
+    }
+}
+
+pub fn NavigationMachine.fail(mut machine: NavigationMachine, message: str) -> bool {
+    match machine.state {
+        .Loading { surface_id, generation, url } => {
+            machine.state = .Error {
+                surface_id: surface_id
+                generation: generation
+                url: url.clone()
+                message: message.clone()
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+pub fn NavigationMachine.reset(mut machine: NavigationMachine) {
+    machine.state = .Idle
+}
+
+/// Shutdown lifecycle across browsers and surfaces.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ShutdownStage {
+    Running
+    Draining
+    Stopped
+    Failed
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ShutdownLifecycle {
+    pub stage: ShutdownStage
+    pub pending_browsers: u64
+    pub pending_surfaces: u64
+    pub detail: Option<str>
+}
+
+pub fn ShutdownLifecycle.new() -> ShutdownLifecycle {
+    ShutdownLifecycle { stage: .Running, pending_browsers: 0u64, pending_surfaces: 0u64, detail: .None }
+}
+
+pub fn ShutdownLifecycle.track_browser(mut lifecycle: ShutdownLifecycle) {
+    if lifecycle.stage is .Running { lifecycle.pending_browsers += 1u64 }
+}
+
+pub fn ShutdownLifecycle.track_surface(mut lifecycle: ShutdownLifecycle) {
+    if lifecycle.stage is .Running { lifecycle.pending_surfaces += 1u64 }
+}
+
+pub fn ShutdownLifecycle.begin(mut lifecycle: ShutdownLifecycle) -> bool {
+    if lifecycle.stage is .Running {
+        lifecycle.stage = .Draining
+        true
+    } else {
+        false
+    }
+}
+
+pub fn ShutdownLifecycle.surface_closed(mut lifecycle: ShutdownLifecycle) {
+    if lifecycle.pending_surfaces > 0u64 { lifecycle.pending_surfaces -= 1u64 }
+}
+
+pub fn ShutdownLifecycle.browser_closed(mut lifecycle: ShutdownLifecycle) {
+    if lifecycle.pending_browsers > 0u64 { lifecycle.pending_browsers -= 1u64 }
+}
+
+pub fn ShutdownLifecycle.finish(mut lifecycle: ShutdownLifecycle) -> bool {
+    if !(lifecycle.stage is .Draining) { return false }
+    if lifecycle.pending_browsers == 0u64 && lifecycle.pending_surfaces == 0u64 {
+        lifecycle.stage = .Stopped
+        true
+    } else {
+        false
+    }
+}
+
+pub fn ShutdownLifecycle.fail(mut lifecycle: ShutdownLifecycle, detail: str) {
+    lifecycle.stage = .Failed
+    lifecycle.detail = .Some(detail.clone())
+}
+
+/// Browser-input renderer contract. Real platform adapters and the bundled
+/// scripted fake implement this service.
+pub service BrowserRenderer {
+    fn register_fixture(url: str, fixture: HtmlFixture) -> () fails { BrowserError }
+    fn set_capture_policy(surface_id: SurfaceId, policy: CapturePolicy) -> () fails { BrowserError }
+    fn child_lifecycle() -> ChildLifecycle
+    fn create_browser(browser_id: BrowserId, profile_id: ProfileId) -> () fails { BrowserError }
+    fn create_surface(browser_id: BrowserId, surface_id: SurfaceId, config: SurfaceConfig) -> () fails { BrowserError }
+    fn navigate(surface_id: SurfaceId, url: str) -> () fails { BrowserError }
+    fn activate(surface_id: SurfaceId) -> () fails { BrowserError }
+    fn interact(intent: InteractionIntent) -> () fails { BrowserError }
+    fn render(surface_id: SurfaceId, pts_nanos: i64) -> RenderOutput fails { BrowserError }
+    fn close_browser(browser_id: BrowserId) -> () fails { BrowserError }
+    fn crash_child(now_nanos: u64) -> CrashDisposition
+    fn restart_child(now_nanos: u64) -> () fails { RestartError }
+    fn surface_snapshot(surface_id: SurfaceId) -> Option<SurfaceSnapshot>
+    fn network_budget(surface_id: SurfaceId) -> Option<NetworkBudget>
+    fn set_cookie(browser_id: BrowserId, host: str, name: str, value: str) -> () fails { BrowserError }
+    fn cookie(browser_id: BrowserId, host: str, name: str) -> Option<str>
+}

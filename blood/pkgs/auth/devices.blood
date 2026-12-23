@@ -1,0 +1,577 @@
+namespace freemix.auth
+
+/// The role a paired device is granted: what the web pages offer
+/// (`devices.rs`). Distinct from the control-session [`Role`] enum; each
+/// device role grants a set of session roles in its handshake.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum DeviceRole {
+    /// A tally light: watches only.
+    Viewer
+    /// Mutes strips and watches.
+    Audio
+    /// Switches, records, streams, and mutes.
+    Operator
+    /// Edits title text and other project content from the title editor
+    /// page (GX-006), and watches.
+    Graphics
+}
+
+/// Every role a session of this device may ask for in its handshake: an
+/// Operator device may also open the tally page as a Viewer.
+pub fn DeviceRole.granted_roles(role: DeviceRole) -> Vec<Role> {
+    let out: Vec<Role> = []
+    match role {
+        .Viewer => {
+            out.push(.Viewer)
+        }
+        .Audio => {
+            out.push(.Viewer)
+            out.push(.Audio)
+        }
+        .Operator => {
+            out.push(.Viewer)
+            out.push(.Audio)
+            out.push(.Operator)
+        }
+        .Graphics => {
+            out.push(.Viewer)
+            out.push(.Graphics)
+        }
+    }
+    out
+}
+
+pub fn DeviceRole.token(role: DeviceRole) -> str {
+    match role {
+        .Viewer => "viewer"
+        .Audio => "audio"
+        .Operator => "operator"
+        .Graphics => "graphics"
+    }
+}
+
+pub fn DeviceRole.from_token(token: str) -> Option<DeviceRole> {
+    match token {
+        "viewer" => .Some(.Viewer)
+        "audio" => .Some(.Audio)
+        "operator" => .Some(.Operator)
+        "graphics" => .Some(.Graphics)
+        _ => .None
+    }
+}
+
+/// The page a device of this role opens (web access protocol).
+pub fn DeviceRole.page_path(role: DeviceRole) -> str {
+    match role {
+        .Viewer => "/tally"
+        .Audio | .Operator => "/operator"
+        .Graphics => "/titles"
+    }
+}
+
+/// Enabled / disabled / revoked state. Disabled devices cannot authenticate
+/// until re-enabled; revoked devices remain visible for audit until purged
+/// and never authenticate.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum DeviceState {
+    Active
+    Disabled
+    Revoked
+}
+
+pub fn DeviceState.token(state: DeviceState) -> str {
+    match state {
+        .Active => "active"
+        .Disabled => "disabled"
+        .Revoked => "revoked"
+    }
+}
+
+/// One paired device as stored: never its token, only the token's digest.
+@derive(Eq, Show)
+pub struct PairedDevice {
+    pub id: str
+    pub name: str
+    pub role: DeviceRole
+    pub paired_at_ms: u64
+    pub last_seen_ms: Option<u64>
+    pub digest: TokenDigest
+    pub state: DeviceState
+}
+
+/// Checks the identifier and name bounds.
+pub fn PairedDevice.validate(device: PairedDevice) -> () fails { DeviceError } {
+    if !valid_device_id(device.id) { fail DeviceError.InvalidId }
+    if !valid_device_name(device.name) { fail DeviceError.InvalidName }
+}
+
+pub fn PairedDevice.label(device: PairedDevice) -> str { device.name.clone() }
+
+pub fn PairedDevice.is_active(device: PairedDevice) -> bool { device.state is .Active }
+
+pub fn PairedDevice.is_enabled(device: PairedDevice) -> bool {
+    device.state is .Active || device.state is .Disabled
+}
+
+pub fn PairedDevice.granted_roles(device: PairedDevice) -> Vec<Role> {
+    device.role.granted_roles()
+}
+
+pub fn PairedDevice.created_at_ms(device: PairedDevice) -> u64 { device.paired_at_ms }
+
+pub fn PairedDevice.public_fingerprint(device: PairedDevice) -> [u8; 32] {
+    device.digest.as_bytes()
+}
+
+/// Why a device operation was refused (`devices.rs`, plus the revocation
+/// and pairing-generation extensions used by this package).
+@derive(Copy, Eq, Show, std.Json)
+pub enum DeviceError {
+    InvalidId
+    InvalidName
+    DuplicateId
+    TooManyDevices
+    LifetimeTooLong
+    UnknownDevice
+    DeviceRevoked
+    InvalidPairing
+}
+
+/// Why redeeming a pairing code failed.
+@derive(Copy, Eq, Show, std.Json)
+pub enum RedeemError {
+    Pairing(PairingError)
+    Device(DeviceError)
+}
+
+/// The result of redeeming a code and issuing a fresh device token. The
+/// plaintext `token` is returned once; only its digest is stored on `device`.
+@derive(Eq, Show)
+pub struct IssuedDevice {
+    pub device: PairedDevice
+    pub token: str
+}
+
+/// Paired devices and the one outstanding pairing.
+@derive(Eq)
+pub struct DeviceRegistry {
+    priv devices: Vec<PairedDevice>
+    priv pairing: Option<DevicePairing>
+}
+
+pub fn DeviceRegistry.new() -> DeviceRegistry {
+    DeviceRegistry { devices: [], pairing: .None }
+}
+
+/// A registry holding previously stored devices.
+pub fn DeviceRegistry.with_devices(devices: Vec<PairedDevice>) -> DeviceRegistry fails { DeviceError } {
+    let registry: DeviceRegistry = DeviceRegistry.new()
+    for device in devices {
+        registry.add_device(device)?
+    }
+    registry
+}
+
+pub fn DeviceRegistry.list(registry: DeviceRegistry) -> Vec<PairedDevice> {
+    registry.devices.clone()
+}
+
+pub fn DeviceRegistry.list_active(registry: DeviceRegistry) -> Vec<PairedDevice> {
+    let out: Vec<PairedDevice> = []
+    for device in registry.devices {
+        if device.state is .Active { out.push(device.clone()) }
+    }
+    out
+}
+
+/// Number of records, including revoked ones kept for audit.
+pub fn DeviceRegistry.len(registry: DeviceRegistry) -> u64 {
+    registry.devices.len()
+}
+
+/// Number of devices occupying registry slots (everything not revoked).
+pub fn DeviceRegistry.active_count(registry: DeviceRegistry) -> u64 {
+    let n: u64 = 0
+    for device in registry.devices {
+        if !(device.state is .Revoked) { n += 1 }
+    }
+    n
+}
+
+pub fn DeviceRegistry.revoked_count(registry: DeviceRegistry) -> u64 {
+    let n: u64 = 0
+    for device in registry.devices {
+        if device.state is .Revoked { n += 1 }
+    }
+    n
+}
+
+pub fn DeviceRegistry.device(registry: DeviceRegistry, id: str) -> Option<PairedDevice> {
+    for device in registry.devices {
+        if device.id == id { return .Some(device.clone()) }
+    }
+    .None
+}
+
+/// Whether `id` is still paired (not revoked).
+pub fn DeviceRegistry.contains(registry: DeviceRegistry, id: str) -> bool {
+    for device in registry.devices {
+        if device.id == id && !(device.state is .Revoked) { return true }
+    }
+    false
+}
+
+priv fn DeviceRegistry.index_of(registry: DeviceRegistry, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < registry.devices.len() {
+        if registry.devices[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Stores `device`, validating id/name, uniqueness, and capacity. Capacity
+/// counts enabled/disabled devices; a revoked record with the same id must
+/// be purged first (`purge_revoked`).
+pub fn DeviceRegistry.add_device(mut registry: DeviceRegistry, device: PairedDevice) -> () fails { DeviceError } {
+    device.validate()?
+    if registry.active_count() >= MAX_PAIRED_DEVICES {
+        fail DeviceError.TooManyDevices
+    }
+    for known in registry.devices {
+        if known.id == device.id { fail DeviceError.DuplicateId }
+    }
+    registry.devices.push(device.clone())
+}
+
+/// Removes every revoked record, freeing their ids and slots.
+pub fn DeviceRegistry.purge_revoked(mut registry: DeviceRegistry) -> u64 {
+    let kept: Vec<PairedDevice> = []
+    let removed: u64 = 0
+    for device in registry.devices {
+        if device.state is .Revoked {
+            removed += 1
+        } else {
+            kept.push(device.clone())
+        }
+    }
+    registry.devices = kept
+    removed
+}
+
+priv fn DeviceRegistry.expire_pairing(mut registry: DeviceRegistry, now_ms: u64) {
+    let current: Option<DevicePairing> = registry.pairing.clone()
+    match current {
+        .Some(pairing) => {
+            if now_ms >= pairing.expires_at_ms || pairing.is_exhausted() {
+                registry.pairing = .None
+            }
+        }
+        .None => (),
+    }
+}
+
+/// The outstanding pairing, once expired or exhausted pairings are dropped at
+/// `now_ms`.
+pub fn DeviceRegistry.pairing(mut registry: DeviceRegistry, now_ms: u64) -> Option<DevicePairing> {
+    registry.expire_pairing(now_ms)
+    registry.pairing.clone()
+}
+
+/// Starts pairing with caller-supplied codes, replacing any outstanding
+/// pairing.
+pub fn DeviceRegistry.start_pairing(
+    mut registry: DeviceRegistry,
+    short: PairingCode,
+    link: PairingCode,
+    role: DeviceRole,
+    now_ms: u64,
+    lifetime_ms: u64,
+) -> DevicePairing fails { DeviceError } {
+    if lifetime_ms == 0 || lifetime_ms > MAX_PAIRING_LIFETIME_MS {
+        fail DeviceError.LifetimeTooLong
+    }
+    if registry.active_count() >= MAX_PAIRED_DEVICES {
+        fail DeviceError.TooManyDevices
+    }
+    let pairing: DevicePairing = DevicePairing {
+        short: short.clone(),
+        link: link.clone(),
+        role,
+        expires_at_ms: std.u64.saturating_add(now_ms, lifetime_ms),
+        failed_attempts: 0,
+    }
+    registry.pairing = .Some(pairing.clone())
+    pairing
+}
+
+/// Starts a pairing session by deterministically issuing both codes from
+/// injected `entropy` (the admin/local-console approval step). Use
+/// `PairingCode.generate_*` in production only as a simulation stand-in.
+pub fn DeviceRegistry.request_pairing(
+    mut registry: DeviceRegistry,
+    role: DeviceRole,
+    now_ms: u64,
+    lifetime_ms: u64,
+    entropy: u64,
+) -> DevicePairing fails { DeviceError } {
+    let short: PairingCode = PairingCode.generate_short(entropy)
+    let link_result = try PairingCode.generate_link(
+        entropy ^ 0x243f_6a88_85a3_08d3,
+        DEFAULT_LINK_CODE_BYTES,
+    )
+    let link: PairingCode = match link_result {
+        .Ok(code) => code,
+        .Err(_) => fail DeviceError.InvalidPairing,
+    }
+    registry.start_pairing(short.clone(), link.clone(), role, now_ms, lifetime_ms)?
+}
+
+/// Withdraws the outstanding pairing; `true` when there was one.
+pub fn DeviceRegistry.cancel_pairing(mut registry: DeviceRegistry) -> bool {
+    let had: bool = registry.pairing is .Some(_)
+    registry.pairing = .None
+    had
+}
+
+/// Redeems either code of the outstanding pairing and, on success, pairs the
+/// device whose token digest is derived from `token`. The pairing is consumed
+/// by success and invalidated by the [`MAX_PAIRING_FAILED_ATTEMPTS`]th wrong
+/// code; expiry drops it without counting a failure.
+pub fn DeviceRegistry.redeem(
+    mut registry: DeviceRegistry,
+    candidate: PairingCode,
+    name: str,
+    now_ms: u64,
+    new_id: str,
+    token: str,
+) -> PairedDevice fails { RedeemError } {
+    registry.expire_pairing(now_ms)
+    let current: Option<DevicePairing> = registry.pairing.clone()
+    let pairing: DevicePairing = match current {
+        .Some(value) => value,
+        .None => fail RedeemError.Pairing(.Expired),
+    }
+    let outcome: PairingRedemption = pairing.attempt(candidate, now_ms)
+    match outcome {
+        .Expired => {
+            registry.pairing = .None
+            fail RedeemError.Pairing(.Expired)
+        }
+        .AttemptsExhausted => {
+            registry.pairing = .None
+            fail RedeemError.Pairing(.AttemptsExhausted)
+        }
+        .Invalid => {
+            registry.pairing = .Some(pairing)
+            fail RedeemError.Pairing(.Invalid)
+        }
+        .Matched => {
+            let role: DeviceRole = pairing.role
+            registry.pairing = .None
+            let device: PairedDevice = PairedDevice {
+                id: new_id.clone(),
+                name: name.clone(),
+                role,
+                paired_at_ms: now_ms,
+                last_seen_ms: .None,
+                digest: TokenDigest.sim_from_token(token),
+                state: .Active,
+            }
+            let stored: PairedDevice = device.clone()
+            match (try registry.add_device(device)) {
+                .Ok(_) => stored,
+                .Err(error) => fail RedeemError.Device(error),
+            }
+        }
+    }
+}
+
+/// Deterministic hex device token from injected entropy. Simulation
+/// boundary: not a secure RNG; the daemon injects 32 random bytes and
+/// base64url-encodes them.
+pub fn issue_device_token(entropy: u64) -> str {
+    let seed: str = "freemix-device-token:${entropy}"
+    let digest: TokenDigest = TokenDigest.sim_from_token(seed)
+    let bytes: [u8; 32] = digest.as_bytes()
+    let hex: str = "0123456789abcdef"
+    let chars: [u8] = hex
+    let out = std.bytes.Bytes.with_capacity(64)
+    for b in bytes {
+        out.push_byte(chars[(b >> 4).to_u64()])
+        out.push_byte(chars[(b & 15).to_u64()])
+    }
+    out.to_str() ?? "0000000000000000000000000000000000000000000000000000000000000000"
+}
+
+/// Redeems a pairing and issues a fresh deterministic device token from
+/// `entropy`, returning it once alongside the stored device record.
+pub fn DeviceRegistry.redeem_issue(
+    mut registry: DeviceRegistry,
+    candidate: PairingCode,
+    name: str,
+    now_ms: u64,
+    new_id: str,
+    entropy: u64,
+) -> IssuedDevice fails { RedeemError } {
+    let token: str = issue_device_token(entropy)
+    let device: PairedDevice = registry.redeem(candidate, name, now_ms, new_id, token.clone())?
+    IssuedDevice { device, token }
+}
+
+/// Finds the device whose token has `digest` (constant-time per entry across
+/// every stored record), regardless of state.
+pub fn DeviceRegistry.find_by_digest(registry: DeviceRegistry, digest: TokenDigest) -> Option<PairedDevice> {
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < registry.devices.len() {
+        if registry.devices[i].digest.matches(digest) {
+            found = .Some(i)
+        }
+        i += 1
+    }
+    match found {
+        .Some(index) => .Some(registry.devices[index].clone()),
+        .None => .None,
+    }
+}
+
+/// The device whose token has `digest`, checked against every stored digest
+/// without an early exit; only an active device authenticates, and its
+/// `last_seen_ms` becomes `now_ms`. Disabled and revoked devices return
+/// `None` immediately on the next check.
+pub fn DeviceRegistry.authenticate(
+    mut registry: DeviceRegistry,
+    digest: TokenDigest,
+    now_ms: u64,
+) -> Option<PairedDevice> {
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < registry.devices.len() {
+        if registry.devices[i].digest.matches(digest) {
+            found = .Some(i)
+        }
+        i += 1
+    }
+    match found {
+        .Some(index) => {
+            if !(registry.devices[index].state is .Active) { return .None }
+            registry.devices[index].last_seen_ms = .Some(now_ms)
+            .Some(registry.devices[index].clone())
+        }
+        .None => .None,
+    }
+}
+
+pub fn DeviceRegistry.authenticate_token(
+    mut registry: DeviceRegistry,
+    token: str,
+    now_ms: u64,
+) -> Option<PairedDevice> {
+    let digest: TokenDigest = TokenDigest.sim_from_token(token)
+    registry.authenticate(digest, now_ms)
+}
+
+/// Builds a one-device registry in a chosen state for model exploration and
+/// tests (not part of the public API).
+priv fn device_registry_fixture(state: DeviceState, token: str) -> DeviceRegistry {
+    let device: PairedDevice = PairedDevice {
+        id: "phone",
+        name: "Phone",
+        role: .Viewer,
+        paired_at_ms: 0,
+        last_seen_ms: .None,
+        digest: TokenDigest.sim_from_token(token),
+        state,
+    }
+    let devices: Vec<PairedDevice> = []
+    devices.push(device)
+    DeviceRegistry { devices, pairing: .None }
+}
+
+/// Builds a registry with one outstanding pairing in a chosen state for
+/// model exploration and tests (not part of the public API).
+priv fn device_registry_pairing_fixture(
+    failed_attempts: u64,
+    expires_at_ms: u64,
+    short: str,
+    link: str,
+) -> DeviceRegistry {
+    let short_code: PairingCode = try {
+        PairingCode.new(short)?
+    } catch {
+        _ => PairingCode.generate_short(0)
+    }
+    let link_code: PairingCode = try {
+        PairingCode.new(link)?
+    } catch {
+        _ => PairingCode.generate_short(1)
+    }
+    let pairing: DevicePairing = DevicePairing {
+        short: short_code,
+        link: link_code,
+        role: .Viewer,
+        expires_at_ms,
+        failed_attempts,
+    }
+    DeviceRegistry { devices: [], pairing: .Some(pairing) }
+}
+
+/// Unpairs `id` immediately: sessions authenticate through the registry so
+/// the next check for this device fails. The record stays visible as
+/// `Revoked` until `purge_revoked`.
+pub fn DeviceRegistry.revoke(mut registry: DeviceRegistry, id: str) -> PairedDevice fails { DeviceError } {
+    match registry.index_of(id) {
+        .None => fail DeviceError.UnknownDevice,
+        .Some(index) => {
+            if registry.devices[index].state is .Revoked { fail DeviceError.UnknownDevice }
+            registry.devices[index].state = .Revoked
+            registry.devices[index].clone()
+        }
+    }
+}
+
+pub fn DeviceRegistry.rename(mut registry: DeviceRegistry, id: str, new_name: str) -> PairedDevice fails { DeviceError } {
+    if !valid_device_name(new_name) { fail DeviceError.InvalidName }
+    match registry.index_of(id) {
+        .None => fail DeviceError.UnknownDevice,
+        .Some(index) => {
+            if registry.devices[index].state is .Revoked { fail DeviceError.DeviceRevoked }
+            registry.devices[index].name = new_name.clone()
+            registry.devices[index].clone()
+        }
+    }
+}
+
+pub fn DeviceRegistry.enable(mut registry: DeviceRegistry, id: str) -> PairedDevice fails { DeviceError } {
+    match registry.index_of(id) {
+        .None => fail DeviceError.UnknownDevice,
+        .Some(index) => {
+            if registry.devices[index].state is .Revoked { fail DeviceError.DeviceRevoked }
+            registry.devices[index].state = .Active
+            registry.devices[index].clone()
+        }
+    }
+}
+
+pub fn DeviceRegistry.disable(mut registry: DeviceRegistry, id: str) -> PairedDevice fails { DeviceError } {
+    match registry.index_of(id) {
+        .None => fail DeviceError.UnknownDevice,
+        .Some(index) => {
+            if registry.devices[index].state is .Revoked { fail DeviceError.DeviceRevoked }
+            registry.devices[index].state = .Disabled
+            registry.devices[index].clone()
+        }
+    }
+}
+
+pub fn DeviceRegistry.set_role(mut registry: DeviceRegistry, id: str, role: DeviceRole) -> PairedDevice fails { DeviceError } {
+    match registry.index_of(id) {
+        .None => fail DeviceError.UnknownDevice,
+        .Some(index) => {
+            if registry.devices[index].state is .Revoked { fail DeviceError.DeviceRevoked }
+            registry.devices[index].role = role
+            registry.devices[index].clone()
+        }
+    }
+}

@@ -1,0 +1,312 @@
+namespace freemix.plugins
+
+// Process-control seam for the plugin supervisor. The supervisor never spawns
+// OS processes directly: every test runs deterministically against
+// `ChildProcess.Memory`, a scripted fake child table with injectable spawn
+// failures, outgoing sends, incoming frame chunks, exit statuses, and kills.
+
+pub service ChildProcess {
+    fn spawn(manifest_dir: str, argv: [str]) -> u64 fails { SupervisorError }
+    fn send(pid: u64, frame: [u8]) fails { SupervisorError }
+    fn recv(pid: u64) -> Option<Vec<u8>> fails { SupervisorError }
+    fn exit_status(pid: u64) -> Option<i64> fails { SupervisorError }
+    fn kill(pid: u64) fails { SupervisorError }
+
+    // Scripted-environment controls used by tests and deterministic harnesses.
+    fn configure_spawn(next_pid: u64) fails { SupervisorError }
+    fn script_spawn_failure(detail: str) fails { SupervisorError }
+    fn script_send_failure(pid: u64, detail: str) fails { SupervisorError }
+    fn script_incoming(pid: u64, bytes: Vec<u8>) fails { SupervisorError }
+    fn script_exit(pid: u64, status: i64) fails { SupervisorError }
+    fn spawn_count() -> u64
+    fn kill_count() -> u64
+    fn sent_count(pid: u64) -> u64
+    fn last_sent(pid: u64) -> Option<Vec<u8>>
+    fn is_killed(pid: u64) -> bool
+}
+
+@derive(Eq, Show)
+priv struct FakeChildProcess {
+    pid: u64,
+    manifest_dir: str,
+    argv: Vec<str>,
+    incoming: Vec<Vec<u8>>,
+    exit_status: Option<i64>,
+    send_failure: Option<str>,
+    killed: bool,
+    sent_count: u64,
+    last_sent: Option<Vec<u8>>,
+}
+
+@derive(Eq, Show)
+priv struct FakeChildTable {
+    next_pid: u64,
+    spawn_failures: Vec<str>,
+    processes: Vec<FakeChildProcess>,
+    spawn_count: u64,
+    kill_count: u64,
+}
+
+priv enum SpawnOutcome { Pid { pid: u64 }, Failed { detail: str } }
+priv enum SendOutcome { Ok, Missing, Failed { detail: str } }
+priv enum RecvOutcome { Chunk { bytes: Vec<u8> }, Empty, Missing }
+priv enum ExitOutcome { Status { status: i64 }, None, Missing }
+priv enum MutateOutcome { Ok, Missing, Failed { detail: str } }
+
+priv fn fake_table_new() -> FakeChildTable {
+    FakeChildTable {
+        next_pid: 1,
+        spawn_failures: Vec.new(),
+        processes: Vec.new(),
+        spawn_count: 0,
+        kill_count: 0,
+    }
+}
+
+priv fn copy_argv(argv: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < argv.len() {
+        out.push(argv[i].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn fake_index(table: FakeChildTable, pid: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < table.processes.len() {
+        if table.processes[i].pid == pid { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub layer ChildProcess.Memory: ChildProcess {
+    let state: std.sync.Mutex<FakeChildTable> = std.sync.Mutex.new(fake_table_new())
+
+    fn spawn(manifest_dir: str, argv: [str]) -> u64 fails { SupervisorError } {
+        let outcome: SpawnOutcome = state.with { mut s =>
+            if !s.spawn_failures.is_empty() {
+                let failures = s.spawn_failures.clone()
+                let failure = failures[0].clone()
+                let remaining: Vec<str> = Vec.new()
+                let drop_one = true
+                for item in failures {
+                    if drop_one {
+                        let _ = item
+                        drop_one = false
+                    } else {
+                        remaining.push(item.clone())
+                    }
+                }
+                s.spawn_failures = remaining
+                SpawnOutcome.Failed { detail: failure }
+            } else {
+                let pid = s.next_pid
+                s.next_pid = s.next_pid + 1
+                s.spawn_count = s.spawn_count + 1
+                s.processes.push(FakeChildProcess {
+                    pid,
+                    manifest_dir: manifest_dir.clone(),
+                    argv: copy_argv(argv),
+                    incoming: Vec.new(),
+                    exit_status: .None,
+                    send_failure: .None,
+                    killed: false,
+                    sent_count: 0,
+                    last_sent: .None,
+                })
+                SpawnOutcome.Pid { pid }
+            }
+        }
+        match outcome {
+            .Pid { pid } => pid,
+            .Failed { detail } => fail SupervisorError.SpawnFailed { detail: detail.clone() },
+        }
+    }
+
+    fn send(pid: u64, frame: [u8]) -> () fails { SupervisorError } {
+        let outcome: SendOutcome = state.with { mut s =>
+            match fake_index(s.clone(), pid) {
+                .None => SendOutcome.Missing,
+                .Some(index) => {
+                    let proc = s.processes[index].clone()
+                    if proc.killed {
+                        SendOutcome.Failed { detail: "child process is not running".clone() }
+                    } else if proc.send_failure is .Some(_) {
+                        let detail = match proc.send_failure { .Some(text) => text.clone(), .None => "send failed".clone() }
+                        SendOutcome.Failed { detail }
+                    } else {
+                        let updated = s.processes[index].clone()
+                        updated.sent_count = updated.sent_count + 1
+                        updated.last_sent = .Some(frame.to_vec())
+                        s.processes[index] = updated
+                        SendOutcome.Ok
+                    }
+                }
+            }
+        }
+        match outcome {
+            .Ok => (),
+            .Missing => fail SupervisorError.SendFailed { detail: "unknown child process".clone() },
+            .Failed { detail } => fail SupervisorError.SendFailed { detail: detail.clone() },
+        }
+    }
+
+    fn recv(pid: u64) -> Option<Vec<u8>> fails { SupervisorError } {
+        let outcome: RecvOutcome = state.with { mut s =>
+            match fake_index(s.clone(), pid) {
+                .None => RecvOutcome.Missing,
+                .Some(index) => {
+                    let proc = s.processes[index].clone()
+                    if proc.incoming.is_empty() {
+                        RecvOutcome.Empty
+                    } else {
+                        let bytes = proc.incoming[0].clone()
+                        let remaining: Vec<Vec<u8>> = Vec.new()
+                        let skipped = false
+                        let items = proc.incoming.clone()
+                        for item in items {
+                            if !skipped {
+                                skipped = true
+                            } else {
+                                remaining.push(item.clone())
+                            }
+                        }
+                        let updated = s.processes[index].clone()
+                        updated.incoming = remaining
+                        s.processes[index] = updated
+                        RecvOutcome.Chunk { bytes: bytes.clone() }
+                    }
+                }
+            }
+        }
+        match outcome {
+            .Chunk { bytes } => .Some(bytes.clone()),
+            .Empty => .None,
+            .Missing => fail SupervisorError.RecvFailed { detail: "unknown child process".clone() },
+        }
+    }
+
+    fn exit_status(pid: u64) -> Option<i64> fails { SupervisorError } {
+        let outcome: ExitOutcome = state.with { mut s =>
+            match fake_index(s.clone(), pid) {
+                .None => ExitOutcome.Missing,
+                .Some(index) => match s.processes[index].exit_status {
+                    .Some(status) => ExitOutcome.Status { status },
+                    .None => ExitOutcome.None,
+                }
+            }
+        }
+        match outcome {
+            .Status { status } => .Some(status),
+            .None => .None,
+            .Missing => fail SupervisorError.ExitStatusFailed { detail: "unknown child process".clone() },
+        }
+    }
+
+    fn kill(pid: u64) -> () fails { SupervisorError } {
+        let found: bool = state.with { mut s =>
+            match fake_index(s.clone(), pid) {
+                .None => false,
+                .Some(index) => {
+                    let updated = s.processes[index].clone()
+                    updated.killed = true
+                    s.processes[index] = updated
+                    s.kill_count = s.kill_count + 1
+                    true
+                }
+            }
+        }
+        if !found { fail SupervisorError.KillFailed { detail: "unknown child process".clone() } }
+    }
+
+    fn configure_spawn(next_pid: u64) -> () fails { SupervisorError } {
+        state.with { mut s => s.next_pid = next_pid }
+    }
+
+    fn script_spawn_failure(detail: str) -> () fails { SupervisorError } {
+        state.with { mut s => s.spawn_failures.push(detail.clone()) }
+    }
+
+    fn script_send_failure(pid: u64, detail: str) -> () fails { SupervisorError } {
+        let found: bool = state.with { mut s =>
+            match fake_index(s.clone(), pid) {
+                .None => false,
+                .Some(index) => {
+                    let updated = s.processes[index].clone()
+                    updated.send_failure = .Some(detail.clone())
+                    s.processes[index] = updated
+                    true
+                }
+            }
+        }
+        if !found { fail SupervisorError.UnknownProcess { pid } }
+    }
+
+    fn script_incoming(pid: u64, bytes: Vec<u8>) -> () fails { SupervisorError } {
+        let found: bool = state.with { mut s =>
+            match fake_index(s.clone(), pid) {
+                .None => false,
+                .Some(index) => {
+                    let updated = s.processes[index].clone()
+                    updated.incoming.push(bytes.clone())
+                    s.processes[index] = updated
+                    true
+                }
+            }
+        }
+        if !found { fail SupervisorError.UnknownProcess { pid } }
+    }
+
+    fn script_exit(pid: u64, status: i64) -> () fails { SupervisorError } {
+        let found: bool = state.with { mut s =>
+            match fake_index(s.clone(), pid) {
+                .None => false,
+                .Some(index) => {
+                    let updated = s.processes[index].clone()
+                    updated.exit_status = .Some(status)
+                    s.processes[index] = updated
+                    true
+                }
+            }
+        }
+        if !found { fail SupervisorError.UnknownProcess { pid } }
+    }
+
+    fn spawn_count() -> u64 {
+        state.with { mut s => s.spawn_count }
+    }
+
+    fn kill_count() -> u64 {
+        state.with { mut s => s.kill_count }
+    }
+
+    fn sent_count(pid: u64) -> u64 {
+        state.with { mut s =>
+            match fake_index(s.clone(), pid) {
+                .None => 0,
+                .Some(index) => s.processes[index].sent_count
+            }
+        }
+    }
+
+    fn last_sent(pid: u64) -> Option<Vec<u8>> {
+        state.with { mut s =>
+            match fake_index(s.clone(), pid) {
+                .None => .None,
+                .Some(index) => s.processes[index].last_sent.clone()
+            }
+        }
+    }
+
+    fn is_killed(pid: u64) -> bool {
+        state.with { mut s =>
+            match fake_index(s.clone(), pid) {
+                .None => false,
+                .Some(index) => s.processes[index].killed
+            }
+        }
+    }
+}

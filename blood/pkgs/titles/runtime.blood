@@ -1,0 +1,183 @@
+namespace freemix.titles
+
+/// One production clock element's current text.
+@derive(Eq, Show, std.Json)
+pub struct RuntimeClockText {
+    pub element: ElementId
+    pub clock: str
+    pub text: str
+}
+
+/// A live title instance: its scene and field values, playback state, and
+/// production clock elements evaluated at the current scene time.
+@derive(Eq, Show, std.Json)
+pub struct TitleRuntime {
+    pub scene: TitleScene
+    pub playback: TitlePlayback
+}
+
+pub fn TitleRuntime.load(template: TitleTemplate, id: TitleId) -> TitleRuntime fails { InstantiateError } {
+    let scene = template.instantiate(id)?
+    let playback = TitlePlayback.new(
+        template.animation.in_duration_ms,
+        template.animation.out_duration_ms,
+    )
+    TitleRuntime { scene: scene.clone(), playback }
+}
+
+pub fn TitleRuntime.from_scene(scene: TitleScene) -> TitleRuntime {
+    let playback = TitlePlayback.new(
+        scene.animation.in_duration_ms,
+        scene.animation.out_duration_ms,
+    )
+    TitleRuntime { scene: scene.clone(), playback }
+}
+
+pub fn TitleRuntime.id(r: TitleRuntime) -> TitleId { r.scene.id }
+pub fn TitleRuntime.state(r: TitleRuntime) -> RuntimeState { r.playback.state }
+pub fn TitleRuntime.is_playing(r: TitleRuntime) -> bool { r.playback.playing }
+pub fn TitleRuntime.scene_time_ms(r: TitleRuntime) -> u64 { r.playback.scene_time_ms }
+pub fn TitleRuntime.phase(r: TitleRuntime) -> AnimationPhase { r.playback.animation_phase() }
+pub fn TitleRuntime.revision(r: TitleRuntime) -> u64 { r.scene.revision() }
+pub fn TitleRuntime.scene(r: TitleRuntime) -> TitleScene { r.scene.clone() }
+pub fn TitleRuntime.playback(r: TitleRuntime) -> TitlePlayback { r.playback }
+
+pub fn TitleRuntime.take_air(mut r: TitleRuntime) {
+    r.playback.take_air()
+}
+
+pub fn TitleRuntime.play(mut r: TitleRuntime) {
+    r.playback.play()
+}
+
+pub fn TitleRuntime.pause(mut r: TitleRuntime) {
+    r.playback.pause()
+}
+
+pub fn TitleRuntime.off_air(mut r: TitleRuntime) {
+    r.playback.off_air()
+}
+
+pub fn TitleRuntime.idle(mut r: TitleRuntime) {
+    r.playback.idle()
+}
+
+pub fn TitleRuntime.seek(mut r: TitleRuntime, time_ms: u64) {
+    r.playback.seek(time_ms)
+}
+
+pub fn TitleRuntime.advance(mut r: TitleRuntime, delta_ms: u64) -> u64 {
+    r.playback.advance(delta_ms)
+}
+
+pub fn TitleRuntime.set_speed_permille(mut r: TitleRuntime, speed_permille: u64) {
+    r.playback.set_speed_permille(speed_permille)
+}
+
+pub fn TitleRuntime.set_mode(mut r: TitleRuntime, mode: PlaybackMode) {
+    r.playback.set_mode(mode)
+}
+
+pub fn TitleRuntime.value(r: TitleRuntime, field: FieldId) -> Option<FieldValue> {
+    r.scene.value(field)
+}
+
+pub fn TitleRuntime.value_text(r: TitleRuntime, field: FieldId) -> Option<str> {
+    r.scene.value_text(field)
+}
+
+/// Live field update: the scene revision advances once, the design does not
+/// rebuild.
+pub fn TitleRuntime.update_field(
+    mut r: TitleRuntime,
+    expected_revision: u64,
+    field: FieldId,
+    value: FieldValue,
+) -> u64 fails { UpdateError } {
+    r.scene.update_field(expected_revision, field, value)?
+}
+
+pub fn TitleRuntime.update_fields(
+    mut r: TitleRuntime,
+    expected_revision: u64,
+    updates: [FieldUpdate],
+) -> u64 fails { UpdateError } {
+    r.scene.update_fields(expected_revision, updates)?
+}
+
+/// Elements in paint order.
+pub fn TitleRuntime.paint_order(r: TitleRuntime) -> Vec<ElementId> {
+    r.scene.paint_order()
+}
+
+/// Samples an element's pose at the runtime's current scene time and phase.
+pub fn TitleRuntime.pose(r: TitleRuntime, element: ElementId) -> ElementPose {
+    sample_scene_pose(r.scene.clone(), element, r.playback.scene_time_ms, r.playback.animation_phase())
+}
+
+/// Samples an element's pose at an explicit title-local time.
+pub fn sample_scene_pose(
+    scene: TitleScene,
+    element: ElementId,
+    time_ms: u64,
+    phase: AnimationPhase,
+) -> ElementPose {
+    let index: u64 = 0
+    let found: u64 = 0
+    for candidate in scene.elements {
+        if candidate.id == element {
+            found = index
+            break
+        }
+        index += 1
+    }
+    sample_pose(scene.animation, element, found, time_ms, phase)
+}
+
+/// Text of every production-clock element in the scene, evaluated at the
+/// runtime's current scene time.
+pub fn TitleRuntime.production_clock_texts(r: TitleRuntime) -> Vec<RuntimeClockText> {
+    let out: Vec<RuntimeClockText> = []
+    let time_ms = r.playback.scene_time_ms
+    for element in r.scene.elements {
+        match element.kind {
+            .ProductionClock { spec } => {
+                out.push(RuntimeClockText {
+                    element: element.id,
+                    clock: spec.clock.clone(),
+                    text: evaluate_production_clock(spec, time_ms),
+                })
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Text of one production-clock element at the current scene time.
+pub fn TitleRuntime.clock_text(r: TitleRuntime, element: ElementId) -> Option<str> {
+    let time_ms = r.playback.scene_time_ms
+    for candidate in r.scene.elements {
+        if candidate.id == element {
+            match candidate.kind {
+                .ProductionClock { spec } => return .Some(evaluate_production_clock(spec, time_ms))
+                _ => return .None
+            }
+        }
+    }
+    .None
+}
+
+/// Text of one scene-clock element at the current scene time.
+pub fn TitleRuntime.scene_clock_text(r: TitleRuntime, element: ElementId) -> Option<str> {
+    let time_ms = r.playback.scene_time_ms
+    for candidate in r.scene.elements {
+        if candidate.id == element {
+            match candidate.kind {
+                .Clock { spec } => return .Some(evaluate_clock(spec, time_ms))
+                _ => return .None
+            }
+        }
+    }
+    .None
+}

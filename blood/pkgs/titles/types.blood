@@ -1,0 +1,668 @@
+namespace freemix.titles
+
+/// Largest canvas width or height, in pixels.
+pub const MAX_CANVAS_DIMENSION: u64 = 8_192
+/// Largest font size accepted for a text style or run.
+pub const MAX_FONT_SIZE_PX: u32 = 512
+/// Longest single text field value, run, or literal, in Unicode scalar values.
+pub const MAX_TITLE_TEXT_CHARS: u64 = 4_096
+/// Largest number of fields a title template may define.
+pub const MAX_TITLE_FIELDS: u64 = 128
+/// Largest number of elements a title template may hold.
+pub const MAX_TITLE_ELEMENTS: u64 = 1_024
+/// Largest number of rich text runs on one element.
+pub const MAX_TEXT_RUNS: u64 = 64
+/// Largest total of text values plus image asset names, in UTF-8 bytes.
+pub const MAX_TITLE_CONTENT_BYTES: u64 = 12_288
+/// Largest outline width a text style may request, in pixels.
+pub const MAX_TEXT_OUTLINE_PX: u32 = 8
+/// Largest absolute drop-shadow offset, in pixels.
+pub const MAX_TEXT_SHADOW_OFFSET_PX: i32 = 512
+/// Largest absolute element coordinate or extent accepted by validation.
+pub const MAX_GEOMETRY_EXTENT: i64 = 32_768
+/// Largest absolute letter spacing accepted for a text style, in pixels.
+pub const MAX_LETTER_SPACING_PX: i32 = 512
+/// Largest explicit line height accepted for a text style, in pixels.
+pub const MAX_LINE_HEIGHT_PX: u32 = 2_048
+/// Largest non-zero animation time, in milliseconds (one hour).
+pub const MAX_ANIMATION_MS: u64 = 3_600_000
+/// Largest clock value accepted, in milliseconds (100 hours).
+pub const MAX_CLOCK_MS: u64 = 100 * 60 * 60 * 1_000
+pub const U64_MAX: u64 = 18_446_744_073_709_551_615
+/// Largest ticker speed accepted, in pixels per second.
+pub const MAX_TICKER_SPEED: u32 = 100_000
+/// Largest ticker gap accepted, in pixels.
+pub const MAX_TICKER_GAP_PX: u32 = 4_096
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct TitleId { pub value: u64 }
+
+pub fn TitleId.new(value: u64) -> TitleId { TitleId { value } }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct TemplateId { pub value: u64 }
+
+pub fn TemplateId.new(value: u64) -> TemplateId { TemplateId { value } }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ElementId { pub value: u64 }
+
+pub fn ElementId.new(value: u64) -> ElementId { ElementId { value } }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct FieldId { pub value: u64 }
+
+pub fn FieldId.new(value: u64) -> FieldId { FieldId { value } }
+
+/// Straight-alpha RGBA colour. Each channel is its own full `u8` range.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Color {
+    pub r: u8 = 0
+    pub g: u8 = 0
+    pub b: u8 = 0
+    pub a: u8 = 255
+}
+
+pub const COLOR_TRANSPARENT: Color = Color { r: 0, g: 0, b: 0, a: 0 }
+pub const COLOR_BLACK: Color = Color { r: 0, g: 0, b: 0, a: 255 }
+pub const COLOR_WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 }
+pub const COLOR_RED: Color = Color { r: 255, g: 0, b: 0, a: 255 }
+pub const COLOR_GREEN: Color = Color { r: 0, g: 255, b: 0, a: 255 }
+pub const COLOR_BLUE: Color = Color { r: 0, g: 0, b: 255, a: 255 }
+
+pub fn Color.new(r: u8, g: u8, b: u8, a: u8) -> Color {
+    Color { r, g, b, a }
+}
+
+pub fn Color.rgb(r: u8, g: u8, b: u8) -> Color {
+    Color { r, g, b, a: 255 }
+}
+
+pub fn Color.with_alpha(c: Color, a: u8) -> Color {
+    Color { r: c.r, g: c.g, b: c.b, a }
+}
+
+pub fn Color.is_transparent(c: Color) -> bool {
+    c.a == 0
+}
+
+/// Half-open pixel rectangle on the title canvas.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Bounds {
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+}
+
+pub fn Bounds.new(x: i32, y: i32, width: u32, height: u32) -> Bounds {
+    Bounds { x, y, width, height }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum HorizontalAlignment { Start, Center, End }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum VerticalAlignment { Start, Center, End }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Alignment {
+    pub horizontal: HorizontalAlignment
+    pub vertical: VerticalAlignment
+}
+
+pub fn Alignment.start() -> Alignment {
+    Alignment { horizontal: .Start, vertical: .Start }
+}
+
+pub fn Alignment.center() -> Alignment {
+    Alignment { horizontal: .Center, vertical: .Center }
+}
+
+pub fn Alignment.top_center() -> Alignment {
+    Alignment { horizontal: .Center, vertical: .Start }
+}
+
+pub fn Alignment.bottom_right() -> Alignment {
+    Alignment { horizontal: .End, vertical: .End }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FontWeight { Light, Regular, Medium, Bold, Black }
+
+pub fn FontWeight.numeric(w: FontWeight) -> u64 {
+    match w {
+        .Light => 300
+        .Regular => 400
+        .Medium => 500
+        .Bold => 700
+        .Black => 900
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TextOutline {
+    pub color: Color
+    pub width_px: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TextShadow {
+    pub color: Color
+    pub offset_x_px: i32
+    pub offset_y_px: i32
+}
+
+/// Typography and layout style of one text, clock, or ticker element.
+@derive(Eq, Show, std.Json)
+pub struct TextStyle {
+    pub font_family: str
+    pub weight: FontWeight
+    pub size_px: u32
+    pub color: Color
+    pub letter_spacing_px: i32
+    /// `0` picks the built-in line height (nine eighths of the font size).
+    pub line_height_px: u32
+    pub alignment: Alignment
+    pub background: Option<Color>
+    pub outline: Option<TextOutline>
+    pub shadow: Option<TextShadow>
+    pub auto_fit_min_px: u32
+    /// `1000` is the nominal monospace advance; other values scale it.
+    pub char_width_factor_permille: u64
+    pub max_lines: u32
+    pub ellipsis: str
+}
+
+pub fn TextStyle.default() -> TextStyle {
+    TextStyle {
+        font_family: "Sans",
+        weight: .Regular,
+        size_px: 32,
+        color: COLOR_WHITE,
+        letter_spacing_px: 0,
+        line_height_px: 0,
+        alignment: Alignment.start(),
+        background: .None,
+        outline: .None,
+        shadow: .None,
+        auto_fit_min_px: 0,
+        char_width_factor_permille: 1000,
+        max_lines: 0,
+        ellipsis: "…",
+    }
+}
+
+pub fn TextStyle.new(font_family: str, size_px: u32, color: Color) -> TextStyle {
+    let base = TextStyle.default()
+    TextStyle { font_family: font_family.clone(), size_px, color, ..base }
+}
+
+/// One styled run of static text inside a rich text element.
+@derive(Eq, Show, std.Json)
+pub struct TextRun {
+    pub text: str
+    pub font_family: str
+    pub weight: FontWeight
+    pub size_px: u32
+    pub color: Color
+    pub letter_spacing_px: i32
+    pub line_height_px: u32
+}
+
+pub fn TextRun.plain(text: str) -> TextRun {
+    TextRun {
+        text: text.clone(),
+        font_family: "Sans",
+        weight: .Regular,
+        size_px: 32,
+        color: COLOR_WHITE,
+        letter_spacing_px: 0,
+        line_height_px: 0,
+    }
+}
+
+pub fn TextRun.styled(
+    text: str,
+    font_family: str,
+    weight: FontWeight,
+    size_px: u32,
+    color: Color,
+) -> TextRun {
+    TextRun {
+        text: text.clone(),
+        font_family: font_family.clone(),
+        weight,
+        size_px,
+        color,
+        letter_spacing_px: 0,
+        line_height_px: 0,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FieldType { Text, Number, Color, Image }
+
+@derive(Eq, Show, std.Json)
+pub enum FieldValue {
+    Text(str)
+    Number(i64)
+    Color(Color)
+    Image(str)
+}
+
+pub fn FieldValue.field_type(v: FieldValue) -> FieldType {
+    match v {
+        .Text(_) => .Text
+        .Number(_) => .Number
+        .Color(_) => .Color
+        .Image(_) => .Image
+    }
+}
+
+/// Text a renderer draws for a value, or `None` for non-text values.
+pub fn FieldValue.display_text(v: FieldValue) -> Option<str> {
+    match v {
+        .Text(text) => .Some(text.clone())
+        .Number(n) => .Some("${n}")
+        .Color(_) | .Image(_) => .None
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FieldDefinition {
+    pub id: FieldId
+    pub name: str
+    pub default: FieldValue
+    pub exposed: bool
+}
+
+pub fn FieldDefinition.new(id: FieldId, name: str, default: FieldValue) -> FieldDefinition {
+    FieldDefinition { id, name: name.clone(), default: default.clone(), exposed: true }
+}
+
+pub fn FieldDefinition.field_type(f: FieldDefinition) -> FieldType {
+    f.default.field_type()
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ImageFit { Stretch, Contain, Cover, None }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ShapeKind { Rectangle, Ellipse }
+
+/// Fill, stroke, and corner geometry of a shape element.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ShapeStyle {
+    pub kind: ShapeKind
+    pub fill: Color
+    pub stroke: Color
+    pub stroke_width_px: u32
+    pub corner_radius_px: u32
+}
+
+pub fn ShapeStyle.rect(fill: Color) -> ShapeStyle {
+    ShapeStyle {
+        kind: .Rectangle,
+        fill,
+        stroke: COLOR_TRANSPARENT,
+        stroke_width_px: 0,
+        corner_radius_px: 0,
+    }
+}
+
+pub fn ShapeStyle.rounded(fill: Color, corner_radius_px: u32) -> ShapeStyle {
+    ShapeStyle {
+        kind: .Rectangle,
+        fill,
+        stroke: COLOR_TRANSPARENT,
+        stroke_width_px: 0,
+        corner_radius_px,
+    }
+}
+
+pub fn ShapeStyle.outlined(fill: Color, stroke: Color, stroke_width_px: u32) -> ShapeStyle {
+    ShapeStyle {
+        kind: .Rectangle,
+        fill,
+        stroke,
+        stroke_width_px,
+        corner_radius_px: 0,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClockDirection { CountUp, CountDown }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClockFormat { MinutesSeconds, MinutesSecondsTenths, MinutesSecondsCompact }
+
+/// A scene-time clock that starts when the title's scene time does.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClockSpec {
+    pub direction: ClockDirection
+    pub start_value_ms: u64
+    pub starts_at_ms: u64
+    pub format: ClockFormat
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProductionClockSpec {
+    pub clock: str
+    pub direction: ClockDirection
+    pub start_value_ms: u64
+    pub starts_at_ms: u64
+    pub format: ClockFormat
+}
+
+pub fn ProductionClockSpec.new(clock: str, direction: ClockDirection, start_value_ms: u64) -> ProductionClockSpec {
+    ProductionClockSpec {
+        clock: clock.clone(),
+        direction,
+        start_value_ms,
+        starts_at_ms: 0,
+        format: .MinutesSeconds,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TickerDirection { Left, Right }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TickerSpec {
+    pub field: FieldId
+    pub direction: TickerDirection
+    pub pixels_per_second: u32
+    pub gap_px: u32
+    pub starts_at_ms: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ElementKind {
+    /// Dynamic text bound to a field, or static rich text runs.
+    Text { field: Option<FieldId>, runs: Vec<TextRun> }
+    /// Image slot: the field holds an asset reference; the renderer draws a
+    /// tinted placeholder when no decoded pixels are available.
+    Image { field: FieldId, fit: ImageFit, placeholder_color: Color }
+    /// Filled and optionally stroked rectangle or ellipse.
+    Shape { shape: ShapeStyle }
+    /// Scene-time clock bound to title-local time.
+    Clock { spec: ClockSpec }
+    /// Named production clock evaluated at title-local time.
+    ProductionClock { spec: ProductionClockSpec }
+    /// Horizontal ticker bound to a text or number field.
+    Ticker { spec: TickerSpec }
+}
+
+/// One z-ordered title element.
+@derive(Eq, Show, std.Json)
+pub struct Element {
+    pub id: ElementId
+    pub name: str
+    pub bounds: Bounds
+    pub z_index: i32
+    pub visible: bool
+    pub opacity: u8
+    pub style: TextStyle
+    /// Optional colour field overriding `style.color` and shape fill.
+    pub color_field: Option<FieldId>
+    pub kind: ElementKind
+}
+
+pub fn Element.new_text(
+    id: ElementId,
+    name: str,
+    bounds: Bounds,
+    field: FieldId,
+    style: TextStyle,
+) -> Element {
+    Element {
+        id,
+        name: name.clone(),
+        bounds,
+        z_index: 0,
+        visible: true,
+        opacity: 255,
+        style: style.clone(),
+        color_field: .None,
+        kind: ElementKind.Text { field: .Some(field), runs: [] },
+    }
+}
+
+pub fn Element.new_text_runs(
+    id: ElementId,
+    name: str,
+    bounds: Bounds,
+    runs: Vec<TextRun>,
+    style: TextStyle,
+) -> Element {
+    Element {
+        id,
+        name: name.clone(),
+        bounds,
+        z_index: 0,
+        visible: true,
+        opacity: 255,
+        style: style.clone(),
+        color_field: .None,
+        kind: ElementKind.Text { field: .None, runs: runs.clone() },
+    }
+}
+
+pub fn Element.new_image(
+    id: ElementId,
+    name: str,
+    bounds: Bounds,
+    field: FieldId,
+    placeholder_color: Color,
+) -> Element {
+    Element {
+        id,
+        name: name.clone(),
+        bounds,
+        z_index: 0,
+        visible: true,
+        opacity: 255,
+        style: TextStyle.default(),
+        color_field: .None,
+        kind: ElementKind.Image { field, fit: .Contain, placeholder_color },
+    }
+}
+
+pub fn Element.new_shape(
+    id: ElementId,
+    name: str,
+    bounds: Bounds,
+    shape: ShapeStyle,
+) -> Element {
+    Element {
+        id,
+        name: name.clone(),
+        bounds,
+        z_index: 0,
+        visible: true,
+        opacity: 255,
+        style: TextStyle.default(),
+        color_field: .None,
+        kind: ElementKind.Shape { shape },
+    }
+}
+
+pub fn Element.new_clock(
+    id: ElementId,
+    name: str,
+    bounds: Bounds,
+    spec: ClockSpec,
+    style: TextStyle,
+) -> Element {
+    Element {
+        id,
+        name: name.clone(),
+        bounds,
+        z_index: 0,
+        visible: true,
+        opacity: 255,
+        style: style.clone(),
+        color_field: .None,
+        kind: ElementKind.Clock { spec },
+    }
+}
+
+pub fn Element.new_production_clock(
+    id: ElementId,
+    name: str,
+    bounds: Bounds,
+    spec: ProductionClockSpec,
+    style: TextStyle,
+) -> Element {
+    Element {
+        id,
+        name: name.clone(),
+        bounds,
+        z_index: 0,
+        visible: true,
+        opacity: 255,
+        style: style.clone(),
+        color_field: .None,
+        kind: ElementKind.ProductionClock { spec: spec.clone() },
+    }
+}
+
+pub fn Element.new_ticker(
+    id: ElementId,
+    name: str,
+    bounds: Bounds,
+    spec: TickerSpec,
+    style: TextStyle,
+) -> Element {
+    Element {
+        id,
+        name: name.clone(),
+        bounds,
+        z_index: 0,
+        visible: true,
+        opacity: 255,
+        style: style.clone(),
+        color_field: .None,
+        kind: ElementKind.Ticker { spec },
+    }
+}
+
+/// The reusable title design. Instance state lives in `TitleScene`.
+@derive(Eq, Show, std.Json)
+pub struct TitleTemplate {
+    pub id: TemplateId
+    pub name: str
+    pub width: u32
+    pub height: u32
+    pub background: Color
+    pub fields: Vec<FieldDefinition>
+    pub elements: Vec<Element>
+    pub animation: TitleAnimation
+}
+
+pub fn TitleTemplate.new(
+    id: TemplateId,
+    name: str,
+    width: u32,
+    height: u32,
+    background: Color,
+) -> TitleTemplate {
+    TitleTemplate {
+        id,
+        name: name.clone(),
+        width,
+        height,
+        background,
+        fields: [],
+        elements: [],
+        animation: TitleAnimation.empty(),
+    }
+}
+
+pub fn TitleTemplate.field_by_name(t: TitleTemplate, name: str) -> Option<FieldId> {
+    for field in t.fields {
+        if field.name == name {
+            return .Some(field.id)
+        }
+    }
+    .None
+}
+
+pub fn TitleTemplate.field_definition(t: TitleTemplate, id: FieldId) -> Option<FieldDefinition> {
+    for field in t.fields {
+        if field.id == id {
+            return .Some(field.clone())
+        }
+    }
+    .None
+}
+
+pub fn TitleTemplate.element(t: TitleTemplate, id: ElementId) -> Option<Element> {
+    for element in t.elements {
+        if element.id == id {
+            return .Some(element.clone())
+        }
+    }
+    .None
+}
+
+/// Paint order: ascending `z_index`, ties keep template order.
+pub fn TitleTemplate.paint_order(t: TitleTemplate) -> Vec<ElementId> {
+    let order: Vec<ElementId> = []
+    for element in t.elements {
+        order.push(element.id)
+    }
+    sort_element_ids(mut order, t.elements.view_of())
+    order
+}
+
+pub fn sort_element_ids(mut ids: Vec<ElementId>, elements: [Element]) {
+    let n = ids.len()
+    let i: u64 = 1
+    while i < n {
+        let current = ids[i]
+        let current_z = element_z(elements, current)
+        let j: i64 = i.to_i64() - 1
+        let moving = true
+        while j >= 0 && moving {
+            let prev_id = ids[j.to_u64()]
+            let prev_z = element_z(elements, prev_id)
+            if prev_z > current_z {
+                ids[j.to_u64() + 1] = prev_id
+                j -= 1
+            } else {
+                break
+            }
+        }
+        let at: u64 = if j < 0 { 0 } else { j.to_u64() + 1 }
+        ids[at] = current
+        i += 1
+    }
+}
+
+fn element_z(elements: [Element], id: ElementId) -> i32 {
+    for element in elements {
+        if element.id == id {
+            return element.z_index
+        }
+    }
+    0
+}
+
+/// Bytes a value contributes to `MAX_TITLE_CONTENT_BYTES`.
+pub fn field_content_bytes(v: FieldValue) -> u64 {
+    match v {
+        .Text(text) => text.len()
+        .Image(asset) => asset.len()
+        .Number(_) | .Color(_) => 0
+    }
+}
+
+pub fn char_count(text: str) -> u64 {
+    let count: u64 = 0
+    for _c: u32 in text.chars() {
+        count += 1
+    }
+    count
+}

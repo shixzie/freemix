@@ -1,0 +1,228 @@
+namespace freemix.protocol
+
+/// Largest encoded monitor frame width in pixels.
+pub const MAX_MONITOR_FRAME_WIDTH: u16 = 640
+/// Largest encoded monitor frame height in pixels.
+pub const MAX_MONITOR_FRAME_HEIGHT: u16 = 360
+/// Largest raw (pre-base64url) payload carried by one monitor frame part.
+pub const MAX_MONITOR_FRAME_PART_BYTES: u64 = 32 * 1024
+/// Largest number of monitor frame parts in one frame group.
+pub const MAX_MONITOR_FRAME_PARTS: u16 = 32
+/// Largest input thumbnail width in pixels.
+pub const MAX_INPUT_THUMBNAIL_WIDTH: u16 = 160
+/// Largest input thumbnail height in pixels.
+pub const MAX_INPUT_THUMBNAIL_HEIGHT: u16 = 90
+/// Largest raw QOI payload of one input thumbnail record.
+pub const MAX_INPUT_THUMBNAIL_BYTES: u64 = 40 * 1024
+/// Largest media list item id.
+pub const MAX_MEDIA_LIST_ITEM_ID: u32 = 1_000_000
+
+/// Which monitor an encoded monitor frame belongs to.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum MonitorTap {
+    Preview,
+    Program,
+}
+
+pub fn MonitorTap.token(tap: MonitorTap) -> str {
+    match tap {
+        .Preview => "preview",
+        .Program => "program",
+    }
+}
+
+pub fn MonitorTap.from_token(token: str) -> Option<MonitorTap> {
+    match token {
+        "preview" => .Some(.Preview),
+        "program" => .Some(.Program),
+        _ => .None,
+    }
+}
+
+pub fn MonitorTap.index(tap: MonitorTap) -> u64 {
+    match tap {
+        .Preview => 0,
+        .Program => 1,
+    }
+}
+
+/// How the server produced an encoded monitor frame.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MonitorFrameOrigin {
+    Simulated,
+    Native,
+}
+
+pub fn MonitorFrameOrigin.token(origin: MonitorFrameOrigin) -> str {
+    match origin {
+        .Simulated => "simulated",
+        .Native => "native",
+    }
+}
+
+pub fn MonitorFrameOrigin.from_token(token: str) -> Option<MonitorFrameOrigin> {
+    match token {
+        "simulated" => .Some(.Simulated),
+        "native" => .Some(.Native),
+        _ => .None,
+    }
+}
+
+/// One lossy, non-resumable part of an encoded monitor frame. A frame is
+/// one QOI stream split into `parts` contiguous chunks of at most
+/// [`MAX_MONITOR_FRAME_PART_BYTES`] raw bytes; every part repeats the header.
+@derive(Eq, Show, std.Json)
+pub struct MonitorFrameMessage {
+    pub server: ServerIdentity,
+    pub tap: MonitorTap,
+    pub sequence: u64,
+    pub frame: u64,
+    pub input: WireInputId,
+    pub origin: MonitorFrameOrigin,
+    pub width: u16,
+    pub height: u16,
+    pub part: u16,
+    pub parts: u16,
+    pub data: Vec<u8>,
+}
+
+pub fn MonitorFrameMessage.validate(msg: MonitorFrameMessage) -> () fails { WireError } {
+    validate_monitor_frame(msg.width, msg.height, msg.part, msg.parts, msg.data.len())?
+}
+
+/// True when `width` x `height` fits the monitor frame cap.
+pub fn monitor_frame_size_valid(width: u16, height: u16) -> bool {
+    width != 0 && height != 0 && width <= MAX_MONITOR_FRAME_WIDTH && height <= MAX_MONITOR_FRAME_HEIGHT
+}
+
+/// Enforces the monitor frame bounds shared by sender and receiver.
+pub fn validate_monitor_frame(
+    width: u16,
+    height: u16,
+    part: u16,
+    parts: u16,
+    data_len: u64,
+) -> () fails { WireError } {
+    if width == 0 || width > MAX_MONITOR_FRAME_WIDTH {
+        fail WireError.OutOfBounds {
+            field: "width",
+            value: width.to_u64(),
+            maximum: MAX_MONITOR_FRAME_WIDTH.to_u64(),
+        }
+    }
+    if height == 0 || height > MAX_MONITOR_FRAME_HEIGHT {
+        fail WireError.OutOfBounds {
+            field: "height",
+            value: height.to_u64(),
+            maximum: MAX_MONITOR_FRAME_HEIGHT.to_u64(),
+        }
+    }
+    if parts == 0 || parts > MAX_MONITOR_FRAME_PARTS {
+        fail WireError.OutOfBounds {
+            field: "parts",
+            value: parts.to_u64(),
+            maximum: MAX_MONITOR_FRAME_PARTS.to_u64(),
+        }
+    }
+    if part >= parts {
+        fail WireError.InvalidField { field: "part", value: "${part}" }
+    }
+    if data_len == 0 || data_len > MAX_MONITOR_FRAME_PART_BYTES {
+        fail WireError.OutOfBounds {
+            field: "data",
+            value: data_len,
+            maximum: MAX_MONITOR_FRAME_PART_BYTES,
+        }
+    }
+}
+
+/// One fully assembled monitor frame payload, ready for display decode.
+@derive(Eq, Show, std.Json)
+pub struct MonitorImage {
+    pub tap: MonitorTap,
+    pub sequence: u64,
+    pub frame: u64,
+    pub input: WireInputId,
+    pub origin: MonitorFrameOrigin,
+    pub width: u16,
+    pub height: u16,
+    pub data: Vec<u8>,
+}
+
+/// Turns the input thumbnail feed on or off for this session.
+@derive(Copy, Eq, Show, std.Json)
+pub struct InputThumbnailSubscription {
+    pub enabled: bool,
+}
+
+/// One lossy input thumbnail: a whole three-channel QOI stream.
+@derive(Eq, Show, std.Json)
+pub struct InputThumbnailMessage {
+    pub server: ServerIdentity,
+    pub input: WireInputId,
+    pub item: Option<u32>,
+    pub sequence: u64,
+    pub origin: MonitorFrameOrigin,
+    pub age_ms: u32,
+    pub width: u16,
+    pub height: u16,
+    pub data: Vec<u8>,
+}
+
+pub fn InputThumbnailMessage.validate(msg: InputThumbnailMessage) -> () fails { WireError } {
+    validate_input_thumbnail(msg.width, msg.height, msg.data.len())?
+    match msg.item {
+        .None => (),
+        .Some(item) => {
+            if item == 0 || item > MAX_MEDIA_LIST_ITEM_ID {
+                fail WireError.OutOfBounds {
+                    field: "item",
+                    value: item.to_u64(),
+                    maximum: MAX_MEDIA_LIST_ITEM_ID.to_u64(),
+                }
+            }
+        }
+    }
+}
+
+/// One validated input thumbnail message without its server envelope.
+@derive(Eq, Show, std.Json)
+pub struct InputThumbnailImage {
+    pub input: WireInputId,
+    pub item: Option<u32>,
+    pub sequence: u64,
+    pub origin: MonitorFrameOrigin,
+    pub age_ms: u32,
+    pub width: u16,
+    pub height: u16,
+    pub data: Vec<u8>,
+}
+
+/// Whether `width` x `height` is a valid input thumbnail size.
+pub fn input_thumbnail_size_valid(width: u16, height: u16) -> bool {
+    width != 0
+        && height != 0
+        && width <= MAX_INPUT_THUMBNAIL_WIDTH
+        && height <= MAX_INPUT_THUMBNAIL_HEIGHT
+}
+
+pub fn validate_input_thumbnail(
+    width: u16,
+    height: u16,
+    data_len: u64,
+) -> () fails { WireError } {
+    if !input_thumbnail_size_valid(width, height) {
+        fail WireError.OutOfBounds {
+            field: "width",
+            value: width.to_u64(),
+            maximum: MAX_INPUT_THUMBNAIL_WIDTH.to_u64(),
+        }
+    }
+    if data_len == 0 || data_len > MAX_INPUT_THUMBNAIL_BYTES {
+        fail WireError.OutOfBounds {
+            field: "data",
+            value: data_len,
+            maximum: MAX_INPUT_THUMBNAIL_BYTES,
+        }
+    }
+}

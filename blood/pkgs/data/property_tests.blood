@@ -1,0 +1,103 @@
+namespace freemix.data
+
+test "csv serialize parse roundtrip on random tables" (seed: u64, mut t: std.Tape) {
+    let headers: Vec<str> = ["h1".clone(), "h2".clone(), "h3".clone()]
+    let _ = seed
+    for _ in 0..20 {
+        let row_count = t.uint_span(0u64, 4u64)
+        let rows: Vec<Vec<str>> = []
+        let r: u64 = 0u64
+        while r < row_count {
+            let row: Vec<str> = []
+            let c: u64 = 0u64
+            while c < 3u64 {
+                row.push(t.utf8(32u64))
+                c += 1u64
+            }
+            rows.push(row)
+            r += 1u64
+        }
+        let raw = RawCsv { headers: headers.clone(), rows }
+        let encoded = serialize_csv_raw(raw.clone(), ',', true)
+        let decoded = parse_csv(encoded.clone(), CsvOptions.default())?
+        assert decoded == raw
+        let encoded_tsv = serialize_csv_raw(raw.clone(), '\t', true)
+        let decoded_tsv = parse_csv(encoded_tsv, CsvOptions.tsv())?
+        assert decoded_tsv == raw
+    }
+}
+
+test "xml escaped text and attributes roundtrip through the parser" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0..24 {
+        let text = t.utf8(48u64)
+        let body = "x${text}y"
+        let escaped = xml_escape_text(body.clone())
+        let attr = xml_escape_attr(text.clone())
+        let doc = parse_xml("<r a=\"${attr}\">${escaped}</r>", ParseLimits.default())?
+        assert XmlNode.text_content(doc.clone()) == body
+        match XmlNode.attribute(doc.clone(), "a".clone()) {
+            .Some(found) => assert found == text
+            .None => assert false
+        }
+    }
+}
+
+test "concat template never traps on unmatched or nested braces" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let root_fields: Map<str, DataValue> = Map.new()
+    root_fields.insert("a".clone(), .String("A".clone()))
+    root_fields.insert("b".clone(), .Integer(3i64))
+    let root: DataValue = .Object(root_fields)
+    assert concat_template("{".clone(), root.clone())? == "{"
+    assert concat_template("}".clone(), root.clone())? == "}"
+    assert concat_template("{a".clone(), root.clone())? == "{a"
+    assert concat_template("a}".clone(), root.clone())? == "a}"
+    assert concat_template("{a}".clone(), root.clone())? == "A"
+    assert concat_template("{b}".clone(), root.clone())? == "3"
+    for _ in 0..64 {
+        let template = t.ascii(48u64)
+        let result = concat_template(template.clone(), root.clone())?
+        assert result.len() <= template.len() + 8u64
+    }
+}
+
+test "parsers reject arbitrary bytes without trapping" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let limits = ParseLimits { max_input_bytes: 4096u64, max_rows: 64u64, max_columns: 8u64, max_field_bytes: 256u64, max_depth: 8u64, max_nodes: 512u64 }
+    for _ in 0..24 {
+        let bytes = t.bytes(64u64)
+        let _ = try { let _ = parse_csv(bytes.view_of(), CsvOptions.default())?; true } catch { _ => false }
+        let _ = try { let _ = parse_json(bytes.view_of(), limits.clone())?; true } catch { _ => false }
+        let _ = try { let _ = parse_xml(bytes.view_of(), limits.clone())?; true } catch { _ => false }
+        let _ = try { let _ = parse_html_table(bytes.view_of(), limits.clone())?; true } catch { _ => false }
+        let _ = try { let _ = parse_feed(bytes.view_of(), limits.clone())?; true } catch { _ => false }
+        let text = t.utf8(48u64)
+        let _ = try { let _ = parse_xml(text.clone(), limits.clone())?; true } catch { _ => false }
+        let _ = try { let _ = parse_json(text.clone(), limits.clone())?; true } catch { _ => false }
+        let _ = try { let _ = parse_csv(text.clone(), CsvOptions.default())?; true } catch { _ => false }
+        let _ = try { let _ = concat_template(text.clone(), .Object(Map.new()))?; true } catch { _ => false }
+    }
+}
+
+test "decimal normalization and text roundtrip on random coefficients" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0..64 {
+        let coefficient = t.int_span(-1_000_000_000i64, 1_000_000_000i64)
+        let scale = t.uint_span(0u64, 18u64).to_u32()
+        let decimal = DataDecimal.new(coefficient, scale) ?? DataDecimal.zero()
+        let text = DataDecimal.text(decimal)
+        let parsed = DataDecimal.parse(text.clone())?
+        assert DataDecimal.compare(parsed, decimal) == 0i64
+        assert DataDecimal.text(parsed) == text
+    }
+}
+
+test "random xpath expressions never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let doc = parse_xml("<r><a id=\"1\">x</a><b><a id=\"2\">y</a></b></r>", ParseLimits.default())?
+    for _ in 0..48 {
+        let expression = t.ascii(24u64)
+        let _ = try { let _ = select_xml(doc.clone(), expression.clone())?; true } catch { _ => false }
+    }
+}

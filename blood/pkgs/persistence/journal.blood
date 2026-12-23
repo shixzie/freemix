@@ -1,0 +1,952 @@
+namespace freemix.persistence
+
+/// Maximum journal file size read or written: the unapplied byte bound plus
+/// one checkpoint record and framing slack.
+pub const MAX_JOURNAL_FILE_BYTES: u64 = MAX_UNAPPLIED_JOURNAL_BYTES + MAX_JOURNAL_CHECKPOINT_BYTES + 4096
+
+/// What a journal record does to durable state.
+/// - `DeclarativeMutation`: a committed declarative edit; advances revision by 1.
+/// - `IrreversibleActionOutcome`: an irreversible action that already fired
+///   (e.g. a take that started a transition); retains its outcome for idempotent
+///   retry but is never executed again during recovery, and does not move the
+///   durable revision.
+/// - `RejectedCommand`: a refusal receipt; does not move the revision.
+@derive(Copy, Eq, Show, std.Json)
+pub enum JournalEffect {
+    DeclarativeMutation
+    IrreversibleActionOutcome
+    RejectedCommand
+}
+
+/// Engine-independent persisted receipt outcome, mirroring `ReceiptOutcome`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub enum PersistedOutcome {
+    Accepted { revision: u64, target_frame: u64 = 0 }
+    Rejected { current_revision: u64, code: str, message: str, retryable: bool }
+}
+
+/// Durable command receipt indexed by idempotency key.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PersistedReceipt {
+    pub idempotency_key: str
+    pub command_id: str
+    pub outcome: PersistedOutcome
+}
+
+pub fn receipt_accepted(key: str, command_id: str, revision: u64, target_frame: u64) -> PersistedReceipt {
+    PersistedReceipt {
+        idempotency_key: key.clone(),
+        command_id: command_id.clone(),
+        outcome: PersistedOutcome.Accepted { revision, target_frame },
+    }
+}
+
+pub fn receipt_rejected(key: str, command_id: str, current_revision: u64, code: str, message: str, retryable: bool) -> PersistedReceipt {
+    PersistedReceipt {
+        idempotency_key: key.clone(),
+        command_id: command_id.clone(),
+        outcome: PersistedOutcome.Rejected { current_revision, code: code.clone(), message: message.clone(), retryable },
+    }
+}
+
+/// Validates one receipt's shape and bounds. Keys, command ids, rejection
+/// codes and messages are bounded and never empty.
+pub fn validate_receipt(receipt: PersistedReceipt) fails { PersistenceError } {
+    if receipt.idempotency_key.len() == 0 || receipt.idempotency_key.trim() == "" {
+        fail PersistenceError.InvalidReceipt { detail: "empty idempotency key" }
+    }
+    if receipt.idempotency_key.len() > MAX_IDEMPOTENCY_KEY_BYTES {
+        fail PersistenceError.InvalidReceipt { detail: "idempotency key exceeds ${MAX_IDEMPOTENCY_KEY_BYTES} bytes" }
+    }
+    if receipt.command_id.len() == 0 || receipt.command_id.trim() == "" {
+        fail PersistenceError.InvalidReceipt { detail: "empty command id" }
+    }
+    if receipt.command_id.len() > MAX_COMMAND_ID_BYTES {
+        fail PersistenceError.InvalidReceipt { detail: "command id exceeds ${MAX_COMMAND_ID_BYTES} bytes" }
+    }
+    match receipt.outcome {
+        .Rejected { code, message, .. } => {
+            if code.len() == 0 || code.trim() == "" || code.len() > MAX_RECEIPT_CODE_BYTES {
+                fail PersistenceError.InvalidReceipt { detail: "invalid rejection code" }
+            }
+            if message.len() > MAX_RECEIPT_MESSAGE_BYTES {
+                fail PersistenceError.InvalidReceipt { detail: "rejection message exceeds ${MAX_RECEIPT_MESSAGE_BYTES} bytes" }
+            }
+        },
+        .Accepted { .. } => {}
+    }
+}
+
+/// One passive mutation journal record. Persistence never executes payloads:
+/// `payload` is opaque declarative text (for example a JSON command/result
+/// record) preserved for the engine to interpret.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct JournalMutation {
+    pub sequence: u64
+    pub base_revision: u64
+    pub revision: u64
+    pub effect: JournalEffect
+    pub idempotency_key: str
+    pub command_id: str
+    pub payload: str
+    pub receipt: Option<PersistedReceipt> = Option.None
+    pub committed: bool = true
+}
+
+/// Durable checkpoint record written at the start of a journal and by
+/// compaction. Carries the compacted revision and bounded receipts.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct JournalCheckpoint {
+    pub contract: str = JOURNAL_CONTRACT
+    pub schema_version: u64 = PROJECT_SCHEMA_VERSION
+    pub sequence: u64 = 0
+    pub revision: u64 = 0
+    pub receipts: Vec<PersistedReceipt> = []
+}
+
+/// One newline-delimited journal entry. Each line carries a leading FNV-1a
+/// 32-bit checksum over the exact JSON text.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub enum JournalEntry {
+    Checkpoint(JournalCheckpoint)
+    Mutation(JournalMutation)
+}
+
+/// Result of scanning a journal byte image. `records` contains only committed
+/// records after the latest valid checkpoint; `receipts` is rebuilt from the
+/// checkpoint plus those records, newest last, bounded to 1024.
+@derive(Eq, Show)
+pub struct JournalScan {
+    pub checkpoint_sequence: u64
+    pub checkpoint_revision: u64
+    pub checkpoint_receipts: Vec<PersistedReceipt>
+    pub records: Vec<JournalMutation>
+    pub head_sequence: u64
+    pub head_revision: u64
+    pub receipts: Vec<PersistedReceipt>
+    /// Bytes of a final unterminated or checksum-invalid line ignored as a
+    /// torn tail (the whole partial tail, not the delta from a previous size).
+    pub truncated_tail_bytes: u64
+    pub skipped_uncommitted_records: u64
+    pub warnings: Vec<str>
+    pub total_bytes: u64
+    pub unapplied_bytes: u64
+}
+
+@derive(Eq, Show)
+pub struct CompactionReport {
+    pub applied_through_sequence: u64
+    pub revision: u64
+    pub removed_records: u64
+    pub retained_records: u64
+    pub receipt_count: u64
+}
+
+/// State recovered from a bundle: durable project manifest plus the journal
+/// prefix after the latest valid checkpoint. Recovery is pure state
+/// application; irreversible action outcomes are retained but never re-fired.
+@derive(Eq, Show)
+pub struct RecoveredState {
+    pub project: freemix.model.Project
+    pub last_revision: u64
+    pub receipts: Vec<PersistedReceipt>
+    /// Bytes of a final unterminated or checksum-invalid line ignored as a
+    /// torn tail (the whole partial tail, not the delta from a previous size).
+    pub truncated_tail_bytes: u64
+    pub skipped_uncommitted_records: u64
+    pub warnings: Vec<str>
+    pub head_sequence: u64
+    pub checkpoint_revision: u64
+    pub replayed_records: u64
+    pub irreversible_outcomes: Vec<JournalMutation>
+}
+
+pub fn empty_journal_scan() -> JournalScan {
+    JournalScan {
+        checkpoint_sequence: 0,
+        checkpoint_revision: 0,
+        checkpoint_receipts: Vec.new(),
+        records: Vec.new(),
+        head_sequence: 0,
+        head_revision: 0,
+        receipts: Vec.new(),
+        truncated_tail_bytes: 0,
+        skipped_uncommitted_records: 0,
+        warnings: Vec.new(),
+        total_bytes: 0,
+        unapplied_bytes: 0,
+    }
+}
+
+pub fn receipt_for_key(receipts: [PersistedReceipt], key: str) -> Option<PersistedReceipt> {
+    let i = receipts.len()
+    while i > 0 {
+        i -= 1
+        if receipts[i].idempotency_key == key {
+            return .Some(receipts[i].clone())
+        }
+    }
+    .None
+}
+
+/// Inserts a receipt by idempotency key (replacing an older receipt with the
+/// same key) and trims the table to the newest `MAX_RETAINED_RECEIPTS`.
+pub fn insert_receipt(receipts: [PersistedReceipt], receipt: PersistedReceipt) -> Vec<PersistedReceipt> {
+    let kept: Vec<PersistedReceipt> = Vec.new()
+    for i in 0..receipts.len() {
+        let existing = receipts[i]
+        if existing.idempotency_key != receipt.idempotency_key {
+            kept.push(existing.clone())
+        }
+    }
+    kept.push(receipt.clone())
+    while kept.len() > MAX_RETAINED_RECEIPTS {
+        let trimmed: Vec<PersistedReceipt> = Vec.new()
+        for i in 1..kept.len() {
+            trimmed.push(kept[i].clone())
+        }
+        kept = trimmed
+    }
+    kept
+}
+
+/// Trims a receipt table to the newest `MAX_RETAINED_RECEIPTS`.
+pub fn trim_receipts(move receipts: Vec<PersistedReceipt>) -> Vec<PersistedReceipt> {
+    if receipts.len() <= MAX_RETAINED_RECEIPTS {
+        return receipts
+    }
+    let drop_count = receipts.len() - MAX_RETAINED_RECEIPTS
+    let kept: Vec<PersistedReceipt> = Vec.new()
+    for i in drop_count..receipts.len() {
+        kept.push(receipts[i].clone())
+    }
+    kept
+}
+
+pub fn validate_mutation(mutation: JournalMutation) fails { PersistenceError } {
+    if mutation.idempotency_key.len() == 0 || mutation.idempotency_key.trim() == "" {
+        fail PersistenceError.InvalidRecord { detail: "mutation has an empty idempotency key" }
+    }
+    if mutation.idempotency_key.len() > MAX_IDEMPOTENCY_KEY_BYTES {
+        fail PersistenceError.InvalidRecord { detail: "mutation idempotency key exceeds ${MAX_IDEMPOTENCY_KEY_BYTES} bytes" }
+    }
+    if mutation.command_id.len() == 0 || mutation.command_id.trim() == "" {
+        fail PersistenceError.InvalidRecord { detail: "mutation has an empty command id" }
+    }
+    if mutation.command_id.len() > MAX_COMMAND_ID_BYTES {
+        fail PersistenceError.InvalidRecord { detail: "mutation command id exceeds ${MAX_COMMAND_ID_BYTES} bytes" }
+    }
+    if mutation.payload.len() > MAX_JOURNAL_RECORD_BYTES {
+        fail PersistenceError.RecordTooLarge { bytes: mutation.payload.len(), maximum: MAX_JOURNAL_RECORD_BYTES }
+    }
+    match mutation.effect {
+        .DeclarativeMutation => {
+            if mutation.revision != mutation.base_revision + 1 {
+                fail PersistenceError.JournalRevisionGap {
+                    sequence: mutation.sequence,
+                    expected_base: mutation.base_revision,
+                    base: mutation.base_revision,
+                    revision: mutation.revision,
+                }
+            }
+        },
+        .IrreversibleActionOutcome | .RejectedCommand => {
+            if mutation.revision != mutation.base_revision {
+                fail PersistenceError.JournalRevisionGap {
+                    sequence: mutation.sequence,
+                    expected_base: mutation.base_revision,
+                    base: mutation.base_revision,
+                    revision: mutation.revision,
+                }
+            }
+        },
+    }
+    if mutation.receipt.clone() is .Some(receipt) {
+        validate_receipt(receipt.clone())?
+        if receipt.idempotency_key != mutation.idempotency_key || receipt.command_id != mutation.command_id {
+            fail PersistenceError.InvalidReceipt { detail: "receipt key/command id does not match its mutation" }
+        }
+    }
+}
+
+pub fn accepted_mutation(
+    sequence: u64,
+    base_revision: u64,
+    key: str,
+    command_id: str,
+    payload: str,
+    target_frame: u64,
+) -> JournalMutation {
+    let receipt = receipt_accepted(key.clone(), command_id.clone(), base_revision + 1, target_frame)
+    JournalMutation {
+        sequence,
+        base_revision,
+        revision: base_revision + 1,
+        effect: JournalEffect.DeclarativeMutation,
+        idempotency_key: key.clone(),
+        command_id: command_id.clone(),
+        payload: payload.clone(),
+        receipt: .Some(receipt),
+        committed: true,
+    }
+}
+
+pub fn irreversible_mutation(
+    sequence: u64,
+    base_revision: u64,
+    key: str,
+    command_id: str,
+    payload: str,
+    target_frame: u64,
+) -> JournalMutation {
+    let receipt = receipt_accepted(key.clone(), command_id.clone(), base_revision, target_frame)
+    JournalMutation {
+        sequence,
+        base_revision,
+        revision: base_revision,
+        effect: JournalEffect.IrreversibleActionOutcome,
+        idempotency_key: key.clone(),
+        command_id: command_id.clone(),
+        payload: payload.clone(),
+        receipt: .Some(receipt),
+        committed: true,
+    }
+}
+
+pub fn rejected_mutation(
+    sequence: u64,
+    base_revision: u64,
+    key: str,
+    command_id: str,
+    payload: str,
+    code: str,
+    message: str,
+    retryable: bool,
+) -> JournalMutation {
+    let receipt = receipt_rejected(key.clone(), command_id.clone(), base_revision, code.clone(), message.clone(), retryable)
+    JournalMutation {
+        sequence,
+        base_revision,
+        revision: base_revision,
+        effect: JournalEffect.RejectedCommand,
+        idempotency_key: key.clone(),
+        command_id: command_id.clone(),
+        payload: payload.clone(),
+        receipt: .Some(receipt),
+        committed: true,
+    }
+}
+
+/// Encodes one journal entry as `<8-hex-checksum> <json>\\n`.
+pub fn encode_journal_entry(entry: JournalEntry) -> str fails { PersistenceError } {
+    let payload = std.json.encode(entry.clone())
+    let limit = match entry {
+        .Checkpoint(_) => MAX_JOURNAL_CHECKPOINT_BYTES,
+        .Mutation(_) => MAX_JOURNAL_RECORD_BYTES,
+    }
+    let line_len = JOURNAL_CHECKSUM_HEX_BYTES + 1 + payload.len() + 1
+    if line_len > limit {
+        fail PersistenceError.RecordTooLarge { bytes: line_len, maximum: limit }
+    }
+    let checksum = fnv1a32(std.bytes.of_str(payload))
+    "${hex_u32(checksum)} ${payload}\n"
+}
+
+/// Decodes one checksummed journal line (without its trailing newline).
+pub fn decode_journal_line(line: str, line_number: u64) -> JournalEntry fails { PersistenceError } {
+    if line.len() < JOURNAL_CHECKSUM_HEX_BYTES + 1 {
+        fail PersistenceError.JournalCorrupt { line: line_number, detail: "record line is too short" }
+    }
+    let checksum_text = line[0..JOURNAL_CHECKSUM_HEX_BYTES].clone()
+    if line.byte(JOURNAL_CHECKSUM_HEX_BYTES) != ' ' {
+        fail PersistenceError.JournalCorrupt { line: line_number, detail: "record line is missing checksum separator" }
+    }
+    let payload = line[JOURNAL_CHECKSUM_HEX_BYTES + 1..line.len()].clone()
+    if payload.len() + JOURNAL_CHECKSUM_HEX_BYTES + 2 > MAX_JOURNAL_CHECKPOINT_BYTES {
+        fail PersistenceError.RecordTooLarge { bytes: payload.len(), maximum: MAX_JOURNAL_CHECKPOINT_BYTES }
+    }
+    let expected = try {
+        parse_hex_u32(checksum_text)?
+    } catch {
+        _ => fail PersistenceError.JournalCorrupt { line: line_number, detail: "checksum is not lowercase hex" }
+    }
+    let actual = fnv1a32(std.bytes.of_str(payload))
+    if actual != expected {
+        fail PersistenceError.JournalCorrupt {
+            line: line_number,
+            detail: "checksum mismatch: expected ${hex_u32(expected)}, computed ${hex_u32(actual)}",
+        }
+    }
+    try {
+        std.json.decode<JournalEntry>(payload)?
+    } catch {
+        e => fail PersistenceError.JournalCorrupt { line: line_number, detail: "record JSON is invalid: ${std.text.show(e)}" }
+    }
+}
+
+priv fn validate_checkpoint(checkpoint: JournalCheckpoint) fails { PersistenceError } {
+    if checkpoint.contract != JOURNAL_CONTRACT {
+        fail PersistenceError.InvalidRecord { detail: "journal checkpoint contract mismatch" }
+    }
+    if checkpoint.schema_version != PROJECT_SCHEMA_VERSION {
+        fail PersistenceError.UnsupportedSchema { found: checkpoint.schema_version, expected: PROJECT_SCHEMA_VERSION }
+    }
+    if checkpoint.receipts.len() > MAX_RETAINED_RECEIPTS {
+        fail PersistenceError.InvalidRecord { detail: "checkpoint holds more than ${MAX_RETAINED_RECEIPTS} receipts" }
+    }
+    for receipt in checkpoint.receipts {
+        validate_receipt(receipt.clone())?
+    }
+}
+
+/// Pure journal scan over raw bytes. The last line may be torn (checksum or
+/// JSON failure) and is ignored/reported as `truncated_tail_bytes`; a torn
+/// or corrupt interior line fails `JournalCorrupt`. Replays only records
+/// after the latest valid checkpoint, rejecting sequence/revision gaps and
+/// stopping at the first uncommitted record.
+pub fn scan_journal_bytes(bytes: [u8]) -> JournalScan fails { PersistenceError } {
+    let len = bytes.len()
+    if len > MAX_JOURNAL_FILE_BYTES {
+        fail PersistenceError.JournalTooLarge { bytes: len, maximum: MAX_JOURNAL_FILE_BYTES }
+    }
+    let entries: Vec<JournalEntry> = Vec.new()
+    let entry_sizes: Vec<u64> = Vec.new()
+    let truncated: u64 = 0
+    let warnings: Vec<str> = Vec.new()
+    let line_number: u64 = 0
+    let pos: u64 = 0
+    while pos < len {
+        line_number += 1
+        let end = pos
+        while end < len && bytes[end] != '\n' {
+            end += 1
+        }
+        let has_newline = end < len
+        let is_last_line = !has_newline || end + 1 == len
+        let consumed = end - pos + (if has_newline { 1 } else { 0 })
+        let line_bytes: Vec<u8> = Vec.new()
+        for i in pos..end {
+            line_bytes.push(bytes[i])
+        }
+        let line: Option<str> = try {
+            .Some(std.text.from_utf8(line_bytes)?)
+        } catch {
+            _ => .None
+        }
+        let decoded: Option<JournalEntry> = match line {
+            .None => .None,
+            .Some(text) => try {
+                .Some(decode_journal_line(text, line_number)?)
+            } catch {
+                _ => .None
+            }
+        }
+        match decoded {
+            .Some(entry) => {
+                // A final line without its terminating newline is not a
+                // committed record: the durable append writes the newline with
+                // the record, so a crash that dropped it is a torn tail.
+                if !has_newline {
+                    truncated = consumed
+                    if consumed > 0 {
+                        warnings.push("ignored unterminated journal tail of ${consumed} byte(s)")
+                    }
+                    break
+                }
+                entries.push(entry)
+                entry_sizes.push(consumed)
+            },
+            .None => {
+                if is_last_line {
+                    truncated = consumed
+                    if consumed > 0 {
+                        warnings.push("ignored torn journal tail of ${consumed} byte(s)")
+                    }
+                    break
+                }
+                let detail = match line {
+                    .None => "line is not valid UTF-8",
+                    .Some(text) => {
+                        try {
+                            let _ = decode_journal_line(text, line_number)?
+                            "record is invalid"
+                        } catch {
+                            e => PersistenceError.message(e)
+                        }
+                    },
+                }
+                fail PersistenceError.JournalCorrupt { line: line_number, detail }
+            },
+        }
+        if !has_newline {
+            pos = len
+        } else {
+            pos = end + 1
+        }
+    }
+    let scan = empty_journal_scan()
+    scan.truncated_tail_bytes = truncated
+    scan.total_bytes = len
+    scan.warnings = warnings.clone()
+    if entries.len() == 0 {
+        return scan
+    }
+    // First entry must be the checkpoint that anchors the chain.
+    let first = entries[0].clone()
+    match first {
+        .Checkpoint(checkpoint) => {
+            validate_checkpoint(checkpoint.clone())?
+            scan.checkpoint_sequence = checkpoint.sequence
+            scan.checkpoint_revision = checkpoint.revision
+            scan.checkpoint_receipts = checkpoint.receipts.clone()
+            scan.receipts = trim_receipts(checkpoint.receipts.clone())
+            scan.head_sequence = checkpoint.sequence
+            scan.head_revision = checkpoint.revision
+        },
+        .Mutation(_) => {
+            fail PersistenceError.JournalCorrupt { line: 1, detail: "journal must begin with a checkpoint record" }
+        },
+    }
+    let uncommitted = false
+    let skipped: u64 = 0
+    let unapplied_bytes: u64 = 0
+    let line_index: u64 = 1
+    for entry in entries {
+        if line_index > 1 {
+            match entry {
+                .Checkpoint(_) => {
+                    fail PersistenceError.JournalCorrupt { line: line_index, detail: "unexpected second checkpoint record" }
+                },
+                .Mutation(mutation) => {
+                    if uncommitted {
+                        skipped += 1
+                        line_index += 1
+                        continue
+                    }
+                    validate_mutation(mutation.clone())?
+                    if !mutation.committed {
+                        uncommitted = true
+                        skipped += 1
+                        line_index += 1
+                        continue
+                    }
+                    let expected_sequence = scan.head_sequence + 1
+                    if mutation.sequence != expected_sequence {
+                        fail PersistenceError.JournalSequenceGap { expected: expected_sequence, found: mutation.sequence }
+                    }
+                    if mutation.base_revision != scan.head_revision {
+                        fail PersistenceError.JournalRevisionGap {
+                            sequence: mutation.sequence,
+                            expected_base: scan.head_revision,
+                            base: mutation.base_revision,
+                            revision: mutation.revision,
+                        }
+                    }
+                    if scan.records.len() >= MAX_UNAPPLIED_JOURNAL_BATCHES {
+                        fail PersistenceError.UnappliedLimit {
+                            count: scan.records.len() + 1,
+                            bytes: unapplied_bytes,
+                        }
+                    }
+                    let record_bytes = entry_sizes[line_index - 1]
+                    unapplied_bytes += record_bytes
+                    if unapplied_bytes > MAX_UNAPPLIED_JOURNAL_BYTES {
+                        fail PersistenceError.UnappliedLimit {
+                            count: scan.records.len() + 1,
+                            bytes: unapplied_bytes,
+                        }
+                    }
+                    scan.head_sequence = mutation.sequence
+                    scan.head_revision = mutation.revision
+                    if mutation.receipt is .Some(_) {
+                        let receipt = mutation.receipt.clone()
+                        match receipt {
+                            .Some(value) => scan.receipts = insert_receipt(scan.receipts.view_of(), value.clone()),
+                            .None => {}
+                        }
+                    }
+                    scan.records.push(mutation.clone())
+                },
+            }
+        }
+        line_index += 1
+    }
+    scan.skipped_uncommitted_records = skipped
+    scan.unapplied_bytes = unapplied_bytes
+    if skipped > 0 {
+        scan.warnings.push("skipped ${skipped} uncommitted journal record(s)")
+    }
+    scan
+}
+
+/// Renders a journal byte image from a checkpoint and ordered mutations.
+pub fn encode_journal_bytes(
+    checkpoint_sequence: u64,
+    checkpoint_revision: u64,
+    receipts: [PersistedReceipt],
+    records: [JournalMutation],
+) -> Vec<u8> fails { PersistenceError } {
+    let out = std.text.Builder.new()
+    let checkpoint = JournalCheckpoint {
+        contract: JOURNAL_CONTRACT,
+        schema_version: PROJECT_SCHEMA_VERSION,
+        sequence: checkpoint_sequence,
+        revision: checkpoint_revision,
+        receipts: receipts_copy_bounded(receipts)?,
+    }
+    out.push_str(encode_journal_entry(JournalEntry.Checkpoint(checkpoint))?.clone())
+    for record in records {
+        out.push_str(encode_journal_entry(JournalEntry.Mutation(record.clone()))?.clone())
+    }
+    let text = out.to_str()
+    if text.len() > MAX_JOURNAL_FILE_BYTES {
+        fail PersistenceError.JournalTooLarge { bytes: text.len(), maximum: MAX_JOURNAL_FILE_BYTES }
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let raw: Vec<u8> = Vec.new()
+    for i in 0..bytes.len() {
+        raw.push(bytes[i])
+    }
+    raw
+}
+
+priv fn receipts_copy_bounded(receipts: [PersistedReceipt]) -> Vec<PersistedReceipt> fails { PersistenceError } {
+    let out: Vec<PersistedReceipt> = Vec.new()
+    for r in receipts {
+        validate_receipt(r.clone())?
+        out.push(r.clone())
+        if out.len() > MAX_RETAINED_RECEIPTS {
+            fail PersistenceError.InvalidRecord { detail: "too many receipts for a checkpoint" }
+        }
+    }
+    out
+}
+
+/// Scans `<root>/journal/journal.log`. A missing journal is an empty scan
+/// (the manifest is the whole state); reads never create files.
+pub fn scan_journal(root: str) -> JournalScan needs { std.sys.Fs } fails { PersistenceError } {
+    let path = journal_path(root)
+    let exists = path_exists(path)?
+    if !exists {
+        return empty_journal_scan()
+    }
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail fs_io_error(path, e)
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail PersistenceError.JournalCorrupt { line: 0, detail: "journal path is not a regular file" }
+    }
+    if st.len > MAX_JOURNAL_FILE_BYTES {
+        fail PersistenceError.JournalTooLarge { bytes: st.len, maximum: MAX_JOURNAL_FILE_BYTES }
+    }
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail fs_io_error(path, e)
+    }
+    scan_journal_bytes(bytes.view_of())?
+}
+
+/// Writes the valid prefix (checkpoint + committed records after it) back
+/// atomically, discarding a torn tail and any skipped uncommitted records.
+pub fn heal_journal(root: str) needs { std.sys.Fs } fails { PersistenceError } {
+    let scan = scan_journal(root)?
+    if scan.truncated_tail_bytes == 0 && scan.skipped_uncommitted_records == 0 {
+        return
+    }
+    let bytes = encode_journal_bytes(
+        scan.checkpoint_sequence,
+        scan.checkpoint_revision,
+        scan.checkpoint_receipts.view_of(),
+        scan.records.view_of(),
+    )?
+    let path = journal_path(root)
+    ensure_dir(journal_directory(root))?
+    write_bytes_atomic(path, bytes)?
+}
+
+/// Rescan after physically healing a torn tail / uncommitted suffix.
+pub fn recover_journal(root: str) -> JournalScan needs { std.sys.Fs } fails { PersistenceError } {
+    let scan = scan_journal(root)?
+    if scan.truncated_tail_bytes > 0 || scan.skipped_uncommitted_records > 0 {
+        let bytes = encode_journal_bytes(
+            scan.checkpoint_sequence,
+            scan.checkpoint_revision,
+            scan.checkpoint_receipts.view_of(),
+            scan.records.view_of(),
+        )?
+        let path = journal_path(root)
+        ensure_dir(journal_directory(root))?
+        write_bytes_atomic(path, bytes)?
+    }
+    scan
+}
+
+/// Appends one validated mutation durably. If the existing journal has a torn
+/// tail or uncommitted suffix, that suffix is atomically trimmed first so a
+/// later append can never bury corruption in the interior. Checks sequence,
+/// revision chain, duplicate idempotency keys and unapplied bounds before
+/// writing; the file is created with a sequence-0 checkpoint when absent.
+pub fn append_record(root: str, mutation: JournalMutation) needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    validate_mutation(mutation.clone())?
+    let scan = scan_journal(root)?
+    if scan.truncated_tail_bytes > 0 || scan.skipped_uncommitted_records > 0 {
+        let healed = encode_journal_bytes(
+            scan.checkpoint_sequence,
+            scan.checkpoint_revision,
+            scan.checkpoint_receipts.view_of(),
+            scan.records.view_of(),
+        )?
+        let path = journal_path(root)
+        ensure_dir(journal_directory(root))?
+        write_bytes_atomic(path, healed)?
+    }
+    let expected_sequence = scan.head_sequence + 1
+    if mutation.sequence != expected_sequence {
+        fail PersistenceError.JournalSequenceGap { expected: expected_sequence, found: mutation.sequence }
+    }
+    if mutation.base_revision != scan.head_revision {
+        fail PersistenceError.JournalRevisionGap {
+            sequence: mutation.sequence,
+            expected_base: scan.head_revision,
+            base: mutation.base_revision,
+            revision: mutation.revision,
+        }
+    }
+    match mutation.effect {
+        .DeclarativeMutation => {
+            if mutation.revision != mutation.base_revision + 1 {
+                fail PersistenceError.JournalRevisionGap {
+                    sequence: mutation.sequence,
+                    expected_base: mutation.base_revision,
+                    base: mutation.base_revision,
+                    revision: mutation.revision,
+                }
+            }
+        },
+        _ => {
+            if mutation.revision != mutation.base_revision {
+                fail PersistenceError.JournalRevisionGap {
+                    sequence: mutation.sequence,
+                    expected_base: mutation.base_revision,
+                    base: mutation.base_revision,
+                    revision: mutation.revision,
+                }
+            }
+        },
+    }
+    if mutation.receipt.clone() is .Some(receipt) {
+        if receipt_for_key(scan.receipts.view_of(), receipt.idempotency_key).is_some() {
+            fail PersistenceError.InvalidRecord { detail: "idempotency key `${receipt.idempotency_key}` is already persisted" }
+        }
+    }
+    if scan.records.len() + 1 > MAX_UNAPPLIED_JOURNAL_BATCHES {
+        fail PersistenceError.UnappliedLimit { count: scan.records.len() + 1, bytes: scan.unapplied_bytes }
+    }
+    let line = encode_journal_entry(JournalEntry.Mutation(mutation.clone()))?
+    let line_bytes = std.bytes.of_str(line)
+    if scan.unapplied_bytes + line_bytes.len() > MAX_UNAPPLIED_JOURNAL_BYTES {
+        fail PersistenceError.UnappliedLimit { count: scan.records.len() + 1, bytes: scan.unapplied_bytes + line_bytes.len() }
+    }
+    let dir = journal_directory(root)
+    let path = journal_path(root)
+    ensure_dir(dir)?
+    let had_file = path_exists(path)? && scan.total_bytes > 0
+    if had_file {
+        let raw: Vec<u8> = Vec.new()
+        for i in 0..line_bytes.len() {
+            raw.push(line_bytes[i])
+        }
+        append_bytes_durable(path, raw)?
+    } else {
+        let out = std.text.Builder.new()
+        let checkpoint = JournalCheckpoint {
+            contract: JOURNAL_CONTRACT,
+            schema_version: PROJECT_SCHEMA_VERSION,
+            sequence: 0,
+            revision: 0,
+            receipts: [],
+        }
+        out.push_str(encode_journal_entry(JournalEntry.Checkpoint(checkpoint))?.clone())
+        out.push_str(line.clone())
+        let text = out.to_str()
+        let bytes: Vec<u8> = std.bytes.of_str(text)
+        let raw: Vec<u8> = Vec.new()
+        for i in 0..bytes.len() {
+            raw.push(bytes[i])
+        }
+        write_bytes_atomic(path, raw)?
+    }
+}
+
+/// Convenience for the engine write path: derives the next sequence from the
+/// journal head and appends one accepted declarative mutation. Fails with
+/// `JournalRevisionGap` when `base_revision` is stale.
+pub fn append_accepted(
+    root: str,
+    base_revision: u64,
+    key: str,
+    command_id: str,
+    payload: str,
+    target_frame: u64,
+) -> JournalMutation needs { std.sys.Fs } fails { PersistenceError } {
+    let scan = scan_journal(root)?
+    let mutation = accepted_mutation(scan.head_sequence + 1, base_revision, key, command_id, payload, target_frame)
+    append_record(root, mutation.clone())?
+    mutation
+}
+
+/// Appends an irreversible action outcome (accepted at the current revision
+/// without advancing it). Recovery retains the receipt/outcome but never
+/// re-fires the action.
+pub fn append_irreversible(
+    root: str,
+    base_revision: u64,
+    key: str,
+    command_id: str,
+    payload: str,
+    target_frame: u64,
+) -> JournalMutation needs { std.sys.Fs } fails { PersistenceError } {
+    let scan = scan_journal(root)?
+    let mutation = irreversible_mutation(scan.head_sequence + 1, base_revision, key, command_id, payload, target_frame)
+    append_record(root, mutation.clone())?
+    mutation
+}
+
+/// Appends a refused command receipt without moving the durable revision.
+pub fn append_refusal(
+    root: str,
+    base_revision: u64,
+    key: str,
+    command_id: str,
+    payload: str,
+    code: str,
+    message: str,
+    retryable: bool,
+) -> JournalMutation needs { std.sys.Fs } fails { PersistenceError } {
+    let scan = scan_journal(root)?
+    let mutation = rejected_mutation(scan.head_sequence + 1, base_revision, key, command_id, payload, code, message, retryable)
+    append_record(root, mutation.clone())?
+    mutation
+}
+
+/// Saves the manifest at `applied_through_sequence` first, then atomically
+/// rewrites the journal to a checkpoint plus only the records after that
+/// sequence. Crash windows preserve acknowledged records: a crash after the
+/// manifest write leaves the old journal intact (recovery sees a superset);
+/// a crash before the manifest write leaves both untouched. Never rewrites
+/// the manifest before validating the checkpoint sequence and project.
+pub fn checkpoint_and_compact(root: str, project: freemix.model.Project, applied_through_sequence: u64) -> CompactionReport needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    validate_persistable_project(project.clone())?
+    let scan = scan_journal(root)?
+    let checkpoint_sequence = scan.checkpoint_sequence
+    let checkpoint_revision = scan.checkpoint_revision
+    if applied_through_sequence < checkpoint_sequence {
+        fail PersistenceError.JournalUnknownCheckpoint { sequence: applied_through_sequence }
+    }
+    let applied_revision: u64 = if applied_through_sequence == checkpoint_sequence {
+        checkpoint_revision
+    } else {
+        let found = index_of_record(scan.records.view_of(), applied_through_sequence)
+        match found {
+            .Some(index) => scan.records[index].revision,
+            .None => fail PersistenceError.JournalUnknownCheckpoint { sequence: applied_through_sequence },
+        }
+    }
+    let receipts: Vec<PersistedReceipt> = Vec.new()
+    for i in 0..scan.checkpoint_receipts.len() {
+        receipts.push(scan.checkpoint_receipts[i].clone())
+    }
+    let retained: Vec<JournalMutation> = Vec.new()
+    let applied_records: u64 = 0
+    for i in 0..scan.records.len() {
+        let record = scan.records[i]
+        if record.sequence <= applied_through_sequence {
+            applied_records += 1
+            if record.receipt.clone() is .Some(receipt) {
+                receipts = insert_receipt(receipts.view_of(), receipt.clone())
+            }
+        } else {
+            retained.push(record.clone())
+        }
+    }
+    receipts = trim_receipts(move receipts)
+    // Save the manifest first: if this fails or crashes, the old journal still
+    // holds every acknowledged record.
+    save_project_bundle(root, project)?
+    let bytes = encode_journal_bytes(
+        applied_through_sequence,
+        applied_revision,
+        receipts.view_of(),
+        retained.view_of(),
+    )?
+    let path = journal_path(root)
+    ensure_dir(journal_directory(root))?
+    write_bytes_atomic(path, bytes)?
+    let removed = applied_records
+    CompactionReport {
+        applied_through_sequence,
+        revision: applied_revision,
+        removed_records: removed,
+        retained_records: retained.len(),
+        receipt_count: receipts.len(),
+    }
+}
+
+priv fn index_of_record(records: [JournalMutation], sequence: u64) -> Option<u64> {
+    for i in 0..records.len() {
+        if records[i].sequence == sequence {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Recovers a bundle: loads and validates `project.json`, heals a torn
+/// journal tail atomically, replays only committed records after the latest
+/// valid checkpoint, and returns the bounded receipt table. Pure state
+/// application by construction: no host side-effectful command is executed
+/// during recovery; irreversible outcomes are retained for idempotent replay
+/// and listed separately, never fired again.
+pub fn recover_bundle(root: str) -> RecoveredState needs { std.sys.Fs } fails { PersistenceError } {
+    let project = load_project_bundle(root)?
+    let scan = recover_journal(root)?
+    let irreversible: Vec<JournalMutation> = Vec.new()
+    let warnings: Vec<str> = Vec.new()
+    for i in 0..scan.warnings.len() {
+        warnings.push(scan.warnings[i].clone())
+    }
+    for i in 0..scan.records.len() {
+        let record = scan.records[i]
+        if record.effect is JournalEffect.IrreversibleActionOutcome {
+            irreversible.push(record.clone())
+        }
+    }
+    RecoveredState {
+        project,
+        last_revision: scan.head_revision,
+        receipts: scan.receipts.clone(),
+        truncated_tail_bytes: scan.truncated_tail_bytes,
+        skipped_uncommitted_records: scan.skipped_uncommitted_records,
+        warnings,
+        head_sequence: scan.head_sequence,
+        checkpoint_revision: scan.checkpoint_revision,
+        replayed_records: scan.records.len(),
+        irreversible_outcomes: irreversible,
+    }
+}
+
+/// Idempotent retry check against recovered receipts: returns the original
+/// receipt for `key` without re-applying any mutation.
+pub fn replay_receipt(recovered: RecoveredState, key: str) -> Option<PersistedReceipt> {
+    receipt_for_key(recovered.receipts.view_of(), key)
+}

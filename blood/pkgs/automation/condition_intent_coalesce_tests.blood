@@ -1,0 +1,228 @@
+namespace freemix.automation
+
+priv fn ci_input(value: u64) -> freemix.types.InputId {
+    freemix.types.InputId { value }
+}
+
+priv fn ci_bus(value: u64) -> freemix.types.BusId {
+    freemix.types.BusId { value }
+}
+
+priv fn ci_ctx() -> ConditionContext {
+    let c = ConditionContext.new()
+    c.set("on_air", Value.Bool(true))
+    c.set("level", Value.Number(42))
+    c.set("name", Value.Text("cam"))
+    c
+}
+
+test "condition predicates evaluate against context" {
+    let ctx = ci_ctx()
+    assert Condition.exists("on_air").evaluate(ctx)
+    assert !Condition.exists("missing").evaluate(ctx)
+    assert Condition.missing("missing").evaluate(ctx)
+    assert Condition.equal("on_air", Value.Bool(true)).evaluate(ctx)
+    assert !Condition.equal("on_air", Value.Bool(false)).evaluate(ctx)
+    assert Condition.not_equal("level", Value.Number(41)).evaluate(ctx)
+    assert !Condition.not_equal("missing", Value.Number(1)).evaluate(ctx)
+    assert Condition.greater_than("level", 41).evaluate(ctx)
+    assert Condition.greater_or_equal("level", 42).evaluate(ctx)
+    assert Condition.less_than("level", 43).evaluate(ctx)
+    assert Condition.less_or_equal("level", 42).evaluate(ctx)
+    assert !Condition.greater_than("name", 1).evaluate(ctx)
+    assert conditions_match([Condition.exists("name"), Condition.less_than("level", 50)], ctx)
+    assert !conditions_match([Condition.exists("name"), Condition.greater_than("level", 50)], ctx)
+    assert conditions_match([], ctx)
+}
+
+test "condition expression and or not compose postfix" {
+    let ctx = ci_ctx()
+    let on_air = ConditionExpr.test(Condition.exists("on_air"))
+    let high = ConditionExpr.test(Condition.greater_than("level", 100))
+    let low = ConditionExpr.test(Condition.less_than("level", 50))
+    assert on_air.evaluate(ctx)
+    assert ConditionExpr.and(on_air.clone(), low.clone()).evaluate(ctx)
+    assert !ConditionExpr.and(on_air.clone(), high.clone()).evaluate(ctx)
+    assert ConditionExpr.or(high.clone(), low.clone()).evaluate(ctx)
+    assert !ConditionExpr.not(on_air.clone()).evaluate(ctx)
+    assert ConditionExpr.and(on_air.clone(), ConditionExpr.not(high.clone())).evaluate(ctx)
+    assert ConditionExpr.all([Condition.exists("on_air"), Condition.exists("name")]).evaluate(ctx)
+    assert ConditionExpr.all([]).evaluate(ctx)
+    assert !ConditionExpr.any([]).evaluate(ctx)
+    assert ConditionExpr.any([Condition.exists("nope"), Condition.exists("name")]).evaluate(ctx)
+    // Malformed postfix expressions are rejected and evaluate false.
+    let malformed = ConditionExpr { tokens: [ConditionToken.Constant(true), ConditionToken.Constant(false)] }
+    assert !malformed.is_valid()
+    assert !malformed.evaluate(ctx)
+    let bad = ConditionExpr { tokens: [ConditionToken.And] }
+    assert !bad.is_valid()
+    assert !bad.evaluate(ctx)
+    // Deep unbalanced stack exceeds the bound.
+    let deep: Vec<ConditionToken> = []
+    for _ in 0..65 { deep.push(ConditionToken.Constant(true)) }
+    let too_deep = ConditionExpr { tokens: deep }
+    assert !too_deep.is_valid()
+    assert !too_deep.evaluate(ctx)
+}
+
+test "intent buffer coalesces continuous per scope and preserves discrete order" {
+    let buffer = IntentBuffer.new()
+    let a1 = Intent.discrete(Action.Record { on: true }, .None, 1)
+    let a2 = Intent.discrete(Action.Record { on: false }, .None, 2)
+    let c1 = Intent.continuous(Action.AudioGain { bus: ci_bus(1), gain_millidb: -100 }, .Bus(ci_bus(1)), "gain", 3)
+    let c2 = Intent.continuous(Action.AudioGain { bus: ci_bus(1), gain_millidb: -200 }, .Bus(ci_bus(1)), "gain", 4)
+    let other_scope = Intent.continuous(Action.AudioGain { bus: ci_bus(1), gain_millidb: -300 }, .Bus(ci_bus(1)), "gain", 5)
+    assert buffer.push("b1", a1.clone()) is .None
+    assert buffer.push("b1", a2.clone()) is .None
+    assert buffer.push("b1", c1.clone()) is .None
+    let superseded = buffer.push("b1", c2.clone())
+    assert superseded is .Some(_)
+    match superseded {
+        .Some(prev) => assert prev == c1
+        .None => assert false
+    }
+    assert buffer.push("b2", other_scope.clone()) is .None
+    assert buffer.discrete_len() == 2
+    assert buffer.continuous_len() == 2
+    let commit = Intent.commit(Action.AudioGain { bus: ci_bus(1), gain_millidb: -150 }, .Bus(ci_bus(1)), "gain", 6)
+    let committed_prev = buffer.push("b1", commit.clone())
+    assert committed_prev is .Some(_)
+    match committed_prev {
+        .Some(prev) => assert prev == c2
+        .None => assert false
+    }
+    assert buffer.continuous_len() == 1
+    assert buffer.discrete_len() == 3
+    let popped = buffer.pop_discrete()
+    match popped {
+        .Some(v) => assert v == a1
+        .None => assert false
+    }
+    let rest = buffer.drain_discrete()
+    assert rest.len() == 2
+    assert rest[0] == a2
+    assert rest[1] == commit
+    let continuous = buffer.drain_continuous()
+    assert continuous.len() == 1
+    assert continuous[0] == other_scope
+    assert buffer.continuous_len() == 0
+    assert buffer.pop_discrete() is .None
+}
+
+test "trigger coalescer first mode suppresses repeats inside window" {
+    let c = TriggerCoalescer.new(100, .First)
+    let first = c.offer("shortcut:go", "go", 1000)
+    assert first.disposition == .Emitted
+    match first.event {
+        .Some(e) => assert e.count == 1 && e.first_at_ms == 1000 && e.last_at_ms == 1000
+        .None => assert false
+    }
+    let repeat = c.offer("shortcut:go", "go", 1050)
+    assert repeat.disposition == .Suppressed
+    assert repeat.event is .None
+    // A different source has its own window.
+    assert c.offer("shortcut:stop", "stop", 1050).disposition == .Emitted
+    assert c.offer("shortcut:go", "go", 1100).disposition == .Emitted
+    assert c.telemetry().offered == 4
+    assert c.telemetry().emitted == 3
+    assert c.telemetry().suppressed == 1
+    assert c.poll(2000).len() == 0
+}
+
+test "trigger coalescer latest mode keeps newest per source until window settles" {
+    let c = TriggerCoalescer.new(100, .Latest)
+    assert c.offer("src:a", "first", 0).disposition == .Buffered
+    assert c.offer("src:a", "second", 40).disposition == .Replaced
+    assert c.offer("src:a", "third", 70).disposition == .Replaced
+    assert c.offer("src:b", "other", 10).disposition == .Buffered
+    assert c.pending_len() == 2
+    assert c.poll(109).len() == 0
+    let due2 = c.poll(110)
+    assert due2.len() == 1
+    assert due2[0].source == "src:b"
+    assert due2[0].kind == "other"
+    assert c.poll(169).len() == 0
+    let due = c.poll(170)
+    assert due.len() == 1
+    assert due[0].source == "src:a"
+    assert due[0].kind == "third"
+    assert due[0].first_at_ms == 0
+    assert due[0].last_at_ms == 70
+    assert due[0].count == 3
+    assert c.pending_len() == 0
+    // Flush emits remaining pending regardless of deadline.
+    assert c.offer("src:c", "x", 500).disposition == .Buffered
+    let flushed = c.flush()
+    assert flushed.len() == 1
+    assert flushed[0].kind == "x"
+    assert c.pending_len() == 0
+    // Zero window emits immediately in both modes.
+    let zero = TriggerCoalescer.new(0, .Latest)
+    assert zero.offer("s", "k", 1).disposition == .Emitted
+    assert zero.offer("s", "k", 1).disposition == .Emitted
+}
+
+test "control coalescer latest sum ordered policies" {
+    let c = ControlCoalescer.new(4)?
+    let cc = ControlEvent.new(.MidiCc { channel: MidiChannel { index: 0 }, controller: 7 }, .Absolute { raw: 10, max: 127 })
+    let cc2 = ControlEvent.new(.MidiCc { channel: MidiChannel { index: 0 }, controller: 7 }, .Absolute { raw: 90, max: 127 })
+    assert c.offer("port1", cc, 10)? == .Queued
+    assert c.offer("port1", cc2, 11)? == .Merged
+    let delta1 = ControlEvent.new(.Hid { usage_page: 1, usage: 2 }, .Delta { steps: 3 })
+    let delta2 = ControlEvent.new(.Hid { usage_page: 1, usage: 2 }, .Delta { steps: -1 })
+    assert c.offer("port1", delta1, 12)? == .Queued
+    assert c.offer("port1", delta2, 13)? == .Merged
+    let press1 = ControlEvent.new(.MidiNote { channel: MidiChannel { index: 0 }, note: 60 }, .Button { pressed: true, velocity: 100 })
+    let press2 = ControlEvent.new(.MidiNote { channel: MidiChannel { index: 0 }, note: 60 }, .Button { pressed: false, velocity: 0 })
+    assert c.offer("port1", press1, 14)? == .Queued
+    assert c.offer("port1", press2, 15)? == .Queued
+    assert c.pending() == 4
+    let drained = c.drain()
+    assert drained.len() == 4
+    assert drained[0].event.value.same(.Absolute { raw: 90, max: 127 })
+    assert drained[0].first_at_ms == 10 && drained[0].last_at_ms == 11 && drained[0].merged == 1
+    assert drained[1].event.value.same(.Delta { steps: 2 })
+    assert drained[2].event.value.same(.Button { pressed: true, velocity: 100 })
+    assert drained[3].event.value.same(.Button { pressed: false, velocity: 0 })
+    assert c.pending() == 0
+    assert c.telemetry().offered == 6
+    assert c.telemetry().merged == 2
+    assert c.telemetry().ticks == 1
+    // Policy override and capacity full.
+    let small = ControlCoalescer.new(1)?
+    small.set_policy("p", .MidiCc { channel: MidiChannel { index: 0 }, controller: 1 }, .Ordered)?
+    let abs1 = ControlEvent.new(.MidiCc { channel: MidiChannel { index: 0 }, controller: 1 }, .Absolute { raw: 1, max: 127 })
+    let abs2 = ControlEvent.new(.MidiCc { channel: MidiChannel { index: 0 }, controller: 1 }, .Absolute { raw: 2, max: 127 })
+    assert small.offer("p", abs1, 1)? == .Queued
+    let full = try { small.offer("p", abs2, 2)?; false } catch { CoalesceError.Full { .. } => true, _ => false }
+    assert full
+    // Sum saturates rather than wrapping.
+    let sat = ControlCoalescer.new(2)?
+    let big = ControlEvent.new(.Hid { usage_page: 1, usage: 9 }, .Delta { steps: 2_147_483_647 })
+    let big2 = ControlEvent.new(.Hid { usage_page: 1, usage: 9 }, .Delta { steps: 100 })
+    assert sat.offer("p", big, 1)? == .Queued
+    assert sat.offer("p", big2, 2)? == .Merged
+    let sat_out = sat.drain()
+    assert sat_out[0].event.value.same(.Delta { steps: 2_147_483_647 })
+}
+
+test "control coalescer validation and discard port" {
+    let bad_cap = try { let _ = ControlCoalescer.new(0)?; false } catch { CoalesceError.InvalidCapacity { .. } => true, _ => false }
+    assert bad_cap
+    let c = ControlCoalescer.new(4)?
+    let bad_port = try { c.offer("", ControlEvent.new(.Osc { address: "/a" }, .Integer { value: 1 }), 1)?; false }
+        catch { CoalesceError.InvalidPort { .. } => true, _ => false }
+    assert bad_port
+    let nan = try { c.offer("p", ControlEvent.new(.Osc { address: "/a" }, .Float { value: std.f32.NAN }), 1)?; false }
+        catch { CoalesceError.NonFiniteValue => true, _ => false }
+    assert nan
+    let e1 = ControlEvent.new(.Osc { address: "/a" }, .Integer { value: 1 })
+    let e2 = ControlEvent.new(.Osc { address: "/b" }, .Integer { value: 2 })
+    assert c.offer("p1", e1, 1)? == .Queued
+    assert c.offer("p2", e2, 2)? == .Queued
+    assert c.discard_port("p1") == 1
+    assert c.pending() == 1
+    let out = c.drain()
+    assert out.len() == 1
+    assert out[0].port == "p2"
+}

@@ -1,0 +1,1460 @@
+/// Deterministic, bounded video scope kernels and scope monitoring sessions.
+/// Kernels accumulate from zero-copy packed RGBA8 slices (or `RawVideo`
+/// wrappers) with bounds-checked bin indices; `@budget(max_heap_allocs: 0)`
+/// helpers perform all per-pixel sampling.
+namespace freemix.color
+
+pub const MAX_HORIZONTAL_BINS: u64 = 4096
+pub const MAX_LEVEL_BINS: u64 = 256
+pub const MAX_VECTOR_BINS: u64 = 1024
+pub const MAX_HISTOGRAM_BINS: u64 = 256
+pub const MAX_SCOPE_CELLS: u64 = 3 * 4096 * 256
+pub const DEFAULT_SCOPE_BINS: u64 = 64
+pub const MIN_CADENCE_FRAMES: u64 = 1
+pub const MAX_CADENCE_FRAMES: u64 = 3600
+pub const MAX_MONITOR_SCOPES: u64 = 4
+pub const SCOPE_SPLIT_FULL_BASIS_POINTS: u16 = 10_000
+
+/// Identifies a configurable scope dimension in validation errors.
+@derive(Copy, Eq, Show)
+pub enum BinDimension {
+    Horizontal
+    Level
+    Vector
+    Histogram
+}
+
+/// Errors returned by scope configuration and pixel probing.
+@derive(Copy, Eq, Show)
+pub enum ScopeError {
+    ZeroBins { dimension: BinDimension }
+    TooManyBins { dimension: BinDimension, requested: u64, maximum: u64 }
+    OutputTooLarge { requested: u64, maximum: u64 }
+    PixelOutOfBounds { x: u64, y: u64, width: u64, height: u64 }
+    InvalidDimensions
+    InvalidStride
+    UnsupportedPixelFormat
+    MalformedPixelBuffer { expected: u64, actual: u64 }
+}
+
+/// Source and color metadata carried by every scope result.
+@derive(Copy, Eq, Show)
+pub struct ScopeMetadata {
+    pub source_width: u64
+    pub source_height: u64
+    pub color: freemix.types.ColorMetadata
+}
+
+/// Exact signal statistics. Alpha is not included in scope measurements.
+@derive(Copy, Eq, Show)
+pub struct SignalStatistics {
+    pub minimum: u8
+    pub maximum: u8
+    pub sum: u64
+    pub sample_count: u64
+}
+
+pub fn SignalStatistics.mean(s: SignalStatistics) -> f64 {
+    if s.sample_count == 0 { 0.0 } else { s.sum.to_f64() / s.sample_count.to_f64() }
+}
+
+/// Occupancy statistics for a set of bins.
+@derive(Copy, Eq, Show)
+pub struct BinStatistics {
+    pub occupied_bins: u64
+    pub peak_count: u32
+    pub sample_count: u64
+}
+
+/// Configuration for a luma waveform.
+@derive(Copy, Eq, Show)
+pub struct WaveformConfig {
+    pub horizontal_bins: u64
+    pub level_bins: u64 = 256
+    pub color: freemix.types.ColorMetadata
+}
+
+/// Configuration for an RGB parade.
+@derive(Copy, Eq, Show)
+pub struct ParadeConfig {
+    pub horizontal_bins: u64
+    pub level_bins: u64 = 256
+    pub color: freemix.types.ColorMetadata
+}
+
+/// Configuration for a square vectorscope grid.
+@derive(Copy, Eq, Show)
+pub struct VectorscopeConfig {
+    pub bins: u64
+    pub color: freemix.types.ColorMetadata
+}
+
+/// Configuration for luma and RGB histograms.
+@derive(Copy, Eq, Show)
+pub struct HistogramConfig {
+    pub bins: u64 = 256
+    pub color: freemix.types.ColorMetadata
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn scope_round_u8(value: f32) -> u8 {
+    let v = std.f32.clamp(value, 0.0, 255.0)
+    let i = (v + 0.5).to_i64()
+    if i <= 0 { 0u8 } else { if i >= 255 { 255u8 } else { i.to_u8() } }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn scope_kr_kb(matrix: freemix.types.MatrixCoefficients) -> (f32, f32) {
+    match matrix {
+        freemix.types.MatrixCoefficients.Bt709 => (0.2126, 0.0722)
+        freemix.types.MatrixCoefficients.Bt2020Ncl => (0.2627, 0.0593)
+        freemix.types.MatrixCoefficients.Bt470Bg | freemix.types.MatrixCoefficients.Smpte170M => (0.299, 0.114)
+        freemix.types.MatrixCoefficients.Fcc => (0.30, 0.11)
+    }
+}
+
+/// Compute the 8-bit luma code of one RGB byte triple using the configured
+/// matrix and signal range. Allocation-free hot helper.
+@inline @budget(max_heap_allocs: 0)
+pub fn scope_luma_code(
+    r: u8,
+    g: u8,
+    b: u8,
+    color: freemix.types.ColorMetadata,
+) -> u8 {
+    let rn = r.to_f32() / 255.0
+    let gn = g.to_f32() / 255.0
+    let bn = b.to_f32() / 255.0
+    let (kr, kb) = scope_kr_kb(color.matrix)
+    let kg = 1.0 - kr - kb
+    let y = kr * rn + kg * gn + kb * bn
+    match color.range {
+        freemix.types.SignalRange.Full => scope_round_u8(y * 255.0)
+        freemix.types.SignalRange.Limited => scope_round_u8(16.0 + 219.0 * y)
+    }
+}
+
+/// Compute normalized YUV from normalized RGB without failing; non-finite
+/// channels sanitize to zero. Matches `rgb_to_yuv` but is allocation-free.
+@inline @budget(max_heap_allocs: 0)
+pub fn scope_normalized_rgb_to_yuv(
+    rgb: color.Rgb,
+    matrix: freemix.types.MatrixCoefficients,
+    range: freemix.types.SignalRange,
+) -> Yuv {
+    let r = if std.f32.is_finite(rgb.r) { rgb.r } else { 0.0 }
+    let g = if std.f32.is_finite(rgb.g) { rgb.g } else { 0.0 }
+    let b = if std.f32.is_finite(rgb.b) { rgb.b } else { 0.0 }
+    let (kr, kb) = scope_kr_kb(matrix)
+    let kg = 1.0 - kr - kb
+    let y = kr * r + kg * g + kb * b
+    let cb = (b - y) / (2.0 * (1.0 - kb))
+    let cr = (r - y) / (2.0 * (1.0 - kr))
+    match range {
+        freemix.types.SignalRange.Full => Yuv.new(y, cb + 0.5, cr + 0.5)
+        freemix.types.SignalRange.Limited => Yuv.new(
+            (16.0 + 219.0 * y) / 255.0,
+            (128.0 + 224.0 * cb) / 255.0,
+            (128.0 + 224.0 * cr) / 255.0,
+        )
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn scope_chroma_codes(
+    r: u8,
+    g: u8,
+    b: u8,
+    meta: freemix.types.ColorMetadata,
+) -> (u8, u8) {
+    let rgb = color.Rgb.new(r.to_f32() / 255.0, g.to_f32() / 255.0, b.to_f32() / 255.0)
+    let yuv = scope_normalized_rgb_to_yuv(rgb, meta.matrix, meta.range)
+    (scope_round_u8(yuv.u * 255.0), scope_round_u8(yuv.v * 255.0))
+}
+
+/// Polar chroma coordinates of a normalized U/V vectorscope position.
+@derive(Copy, Eq, Show)
+pub struct ChromaPolar {
+    pub angle_degrees: f32
+    pub radius: f32
+}
+
+pub fn chroma_polar(yuv: Yuv, range: freemix.types.SignalRange) -> ChromaPolar {
+    let (cb, cr) = match range {
+        freemix.types.SignalRange.Full => (yuv.u - 0.5, yuv.v - 0.5)
+        freemix.types.SignalRange.Limited => (
+            (yuv.u * 255.0 - 128.0) / 224.0,
+            (yuv.v * 255.0 - 128.0) / 224.0,
+        )
+    }
+    let angle = std.f32.atan2(cr, cb) * 180.0 / std.f32.PI
+    ChromaPolar { angle_degrees: angle, radius: std.f32.hypot(cb, cr) }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn scope_scale_code(code: u8, bins: u64) -> u64 {
+    code.to_u64() * bins / 256
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn scope_read_pixel(
+    pixels: [u8],
+    width: u64,
+    height: u64,
+    x: u64,
+    y: u64,
+    bgra: bool,
+) -> [u8; 4] {
+    let _ = height
+    let offset = (y * width + x) * 4
+    let b0 = pixels[offset]
+    let b1 = pixels[offset + 1]
+    let b2 = pixels[offset + 2]
+    let b3 = pixels[offset + 3]
+    if bgra {
+        [b2, b1, b0, b3]
+    } else {
+        [b0, b1, b2, b3]
+    }
+}
+
+priv fn scope_validate_bins(
+    requested: u64,
+    maximum: u64,
+    dimension: BinDimension,
+) -> () fails { ScopeError } {
+    if requested == 0 { fail ScopeError.ZeroBins { dimension } }
+    if requested > maximum {
+        fail ScopeError.TooManyBins { requested, maximum, dimension }
+    }
+}
+
+priv fn scope_validate_cells(width: u64, height: u64, planes: u64) -> u64 fails { ScopeError } {
+    if width == 0 || height == 0 { return 0 }
+    if width > MAX_SCOPE_CELLS || height > MAX_SCOPE_CELLS { fail ScopeError.OutputTooLarge { requested: MAX_SCOPE_CELLS + 1, maximum: MAX_SCOPE_CELLS } }
+    let cells = width * height * planes
+    if cells > MAX_SCOPE_CELLS {
+        fail ScopeError.OutputTooLarge { requested: cells, maximum: MAX_SCOPE_CELLS }
+    }
+    cells
+}
+
+priv fn scope_validate_image(pixels: [u8], width: u64, height: u64) -> () fails { ScopeError } {
+    if width == 0 || height == 0 { fail ScopeError.InvalidDimensions }
+    if width > 16_777_216 || height > 16_777_216 { fail ScopeError.InvalidDimensions }
+    let expected = width * height * 4
+    if pixels.len() < expected {
+        fail ScopeError.MalformedPixelBuffer { expected, actual: pixels.len() }
+    }
+}
+
+priv fn scope_zero_u32(count: u64) -> Vec<u32> {
+    let bins: Vec<u32> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        bins.push(0u32)
+        i += 1
+    }
+    bins
+}
+
+priv fn scope_stats(minimum: u8, maximum: u8, sum: u64, count: u64) -> SignalStatistics {
+    if count == 0 {
+        SignalStatistics { minimum: 0, maximum: 0, sum: 0, sample_count: 0 }
+    } else {
+        SignalStatistics { minimum, maximum, sum, sample_count: count }
+    }
+}
+
+priv fn scope_summarize(bins: [u32], start: u64, count: u64) -> BinStatistics {
+    let occupied: u64 = 0
+    let peak: u32 = 0
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let c = bins[start + i]
+        if c != 0 { occupied += 1 }
+        if c > peak { peak = c }
+        total += c.to_u64()
+        i += 1
+    }
+    BinStatistics { occupied_bins: occupied, peak_count: peak, sample_count: total }
+}
+
+/// A luma waveform in row-major `[level][horizontal]` order.
+@derive(Eq)
+pub struct LumaWaveform {
+    priv metadata: ScopeMetadata
+    priv horizontal_bins: u64
+    priv level_bins: u64
+    priv bins: Vec<u32>
+    priv signal: SignalStatistics
+    priv distribution: BinStatistics
+}
+
+pub fn LumaWaveform.metadata(w: LumaWaveform) -> ScopeMetadata { w.metadata }
+pub fn LumaWaveform.horizontal_bins(w: LumaWaveform) -> u64 { w.horizontal_bins }
+pub fn LumaWaveform.level_bins(w: LumaWaveform) -> u64 { w.level_bins }
+pub fn LumaWaveform.bins(w: LumaWaveform) -> [u32] { w.bins }
+pub fn LumaWaveform.signal_statistics(w: LumaWaveform) -> SignalStatistics { w.signal }
+pub fn LumaWaveform.bin_statistics(w: LumaWaveform) -> BinStatistics { w.distribution }
+
+pub fn LumaWaveform.bin(w: LumaWaveform, horizontal: u64, level: u64) -> Option<u32> {
+    if horizontal >= w.horizontal_bins || level >= w.level_bins { return Option.None }
+    Option.Some(w.bins[level * w.horizontal_bins + horizontal])
+}
+
+priv fn luma_waveform_steps(
+    pixels: [u8],
+    width: u64,
+    height: u64,
+    config: WaveformConfig,
+    column_step: u64,
+    row_step: u64,
+    bgra: bool,
+) -> LumaWaveform fails { ScopeError } {
+    scope_validate_bins(config.horizontal_bins, MAX_HORIZONTAL_BINS, BinDimension.Horizontal)?
+    scope_validate_bins(config.level_bins, MAX_LEVEL_BINS, BinDimension.Level)?
+    let cells = scope_validate_cells(config.horizontal_bins, config.level_bins, 1)?
+    if cells == 0 { fail ScopeError.ZeroBins { dimension: BinDimension.Horizontal } }
+    scope_validate_image(pixels, width, height)?
+    if column_step == 0 || row_step == 0 { fail ScopeError.InvalidStride }
+    let bins = scope_zero_u32(cells)
+    let minimum: u8 = 255
+    let maximum: u8 = 0
+    let sum: u64 = 0
+    let count: u64 = 0
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            let px = scope_read_pixel(pixels, width, height, x, y, bgra)
+            let luma = scope_luma_code(px[0], px[1], px[2], config.color)
+            let horizontal = (x * config.horizontal_bins) / width
+            let level = scope_scale_code(luma, config.level_bins)
+            let index = level * config.horizontal_bins + horizontal
+            if index < bins.len() { bins[index] += 1 }
+            if luma < minimum { minimum = luma }
+            if luma > maximum { maximum = luma }
+            sum += luma.to_u64()
+            count += 1
+            x += column_step
+        }
+        y += row_step
+    }
+    let distribution = scope_summarize(bins, 0, cells)
+    LumaWaveform {
+        metadata: ScopeMetadata { source_width: width, source_height: height, color: config.color }
+        horizontal_bins: config.horizontal_bins
+        level_bins: config.level_bins
+        bins
+        signal: scope_stats(minimum, maximum, sum, count)
+        distribution
+    }
+}
+
+/// Computes a deterministic luma waveform from packed RGBA8 pixels.
+pub fn luma_waveform_rgba(
+    pixels: [u8],
+    width: u64,
+    height: u64,
+    config: WaveformConfig,
+) -> LumaWaveform fails { ScopeError } {
+    let result = luma_waveform_steps(pixels, width, height, config, 1, 1, false)?
+    result
+}
+
+/// Waveform with explicit column/row sampling strides for large frames.
+pub fn luma_waveform_rgba_downsampled(
+    pixels: [u8],
+    width: u64,
+    height: u64,
+    config: WaveformConfig,
+    column_step: u64,
+    row_step: u64,
+) -> LumaWaveform fails { ScopeError } {
+    let result = luma_waveform_steps(pixels, width, height, config, column_step, row_step, false)?
+    result
+}
+
+/// Computes a luma waveform from an Rgba8 or Bgra8 `RawVideo`.
+pub fn luma_waveform_raw(
+    video: freemix.types.RawVideo,
+    config: WaveformConfig,
+) -> LumaWaveform fails { ScopeError } {
+    let bgra = match video.format.pixel {
+        freemix.types.PixelFormat.Rgba8 => false
+        freemix.types.PixelFormat.Bgra8 => true
+        _ => fail ScopeError.UnsupportedPixelFormat
+    }
+    let result = luma_waveform_steps(
+        video.data,
+        video.format.dims.width,
+        video.format.dims.height,
+        config,
+        1,
+        1,
+        bgra,
+    )?
+    result
+}
+
+/// RGB channel selection for parade results.
+@derive(Copy, Eq, Show)
+pub enum RgbChannel {
+    Red
+    Green
+    Blue
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn scope_rgb_channel_index(channel: RgbChannel) -> u64 {
+    match channel {
+        RgbChannel.Red => 0
+        RgbChannel.Green => 1
+        RgbChannel.Blue => 2
+    }
+}
+
+/// Three RGB waveforms stored as contiguous red, green, and blue planes.
+@derive(Eq)
+pub struct RgbParade {
+    priv metadata: ScopeMetadata
+    priv horizontal_bins: u64
+    priv level_bins: u64
+    priv bins: Vec<u32>
+    priv signals: [SignalStatistics; 3]
+    priv distributions: [BinStatistics; 3]
+}
+
+pub fn RgbParade.metadata(p: RgbParade) -> ScopeMetadata { p.metadata }
+pub fn RgbParade.horizontal_bins(p: RgbParade) -> u64 { p.horizontal_bins }
+pub fn RgbParade.level_bins(p: RgbParade) -> u64 { p.level_bins }
+pub fn RgbParade.signal_statistics(p: RgbParade, channel: RgbChannel) -> SignalStatistics {
+    p.signals[scope_rgb_channel_index(channel)]
+}
+pub fn RgbParade.bin_statistics(p: RgbParade, channel: RgbChannel) -> BinStatistics {
+    p.distributions[scope_rgb_channel_index(channel)]
+}
+pub fn RgbParade.bins(p: RgbParade, channel: RgbChannel) -> [u32] {
+    let plane_len = p.horizontal_bins * p.level_bins
+    let start = scope_rgb_channel_index(channel) * plane_len
+    p.bins[start..start + plane_len]
+}
+pub fn RgbParade.bin(p: RgbParade, channel: RgbChannel, horizontal: u64, level: u64) -> Option<u32> {
+    if horizontal >= p.horizontal_bins || level >= p.level_bins { return Option.None }
+    let start = scope_rgb_channel_index(channel) * p.horizontal_bins * p.level_bins
+    Option.Some(p.bins[start + level * p.horizontal_bins + horizontal])
+}
+
+priv fn rgb_parade_steps(
+    pixels: [u8],
+    width: u64,
+    height: u64,
+    config: ParadeConfig,
+    column_step: u64,
+    row_step: u64,
+    bgra: bool,
+) -> RgbParade fails { ScopeError } {
+    scope_validate_bins(config.horizontal_bins, MAX_HORIZONTAL_BINS, BinDimension.Horizontal)?
+    scope_validate_bins(config.level_bins, MAX_LEVEL_BINS, BinDimension.Level)?
+    let plane_len = scope_validate_cells(config.horizontal_bins, config.level_bins, 1)?
+    if plane_len == 0 { fail ScopeError.ZeroBins { dimension: BinDimension.Horizontal } }
+    let cells = scope_validate_cells(config.horizontal_bins, config.level_bins, 3)?
+    scope_validate_image(pixels, width, height)?
+    if column_step == 0 || row_step == 0 { fail ScopeError.InvalidStride }
+    let bins = scope_zero_u32(cells)
+    let mins: [u8; 3] = [255, 255, 255]
+    let maxs: [u8; 3] = [0, 0, 0]
+    let sums: [u64; 3] = [0, 0, 0]
+    let counts: [u64; 3] = [0, 0, 0]
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            let px = scope_read_pixel(pixels, width, height, x, y, bgra)
+            let codes: [u8; 3] = [px[0], px[1], px[2]]
+            let horizontal = (x * config.horizontal_bins) / width
+            let channel: u64 = 0
+            while channel < 3 {
+                let code = codes[channel]
+                let level = scope_scale_code(code, config.level_bins)
+                let index = channel * plane_len + level * config.horizontal_bins + horizontal
+                if index < bins.len() { bins[index] += 1 }
+                if code < mins[channel] { mins[channel] = code }
+                if code > maxs[channel] { maxs[channel] = code }
+                sums[channel] += code.to_u64()
+                counts[channel] += 1
+                channel += 1
+            }
+            x += column_step
+        }
+        y += row_step
+    }
+    let signals = [
+        scope_stats(mins[0], maxs[0], sums[0], counts[0]),
+        scope_stats(mins[1], maxs[1], sums[1], counts[1]),
+        scope_stats(mins[2], maxs[2], sums[2], counts[2])
+    ]
+    let distributions = [
+        scope_summarize(bins, 0, plane_len),
+        scope_summarize(bins, plane_len, plane_len),
+        scope_summarize(bins, 2 * plane_len, plane_len)
+    ]
+    RgbParade {
+        metadata: ScopeMetadata { source_width: width, source_height: height, color: config.color }
+        horizontal_bins: config.horizontal_bins
+        level_bins: config.level_bins
+        bins
+        signals
+        distributions
+    }
+}
+
+/// Computes deterministic red, green, and blue waveform planes.
+pub fn rgb_parade_rgba(
+    pixels: [u8],
+    width: u64,
+    height: u64,
+    config: ParadeConfig,
+) -> RgbParade fails { ScopeError } {
+    let result = rgb_parade_steps(pixels, width, height, config, 1, 1, false)?
+    result
+}
+
+/// Computes an RGB parade from an Rgba8 or Bgra8 `RawVideo`.
+pub fn rgb_parade_raw(
+    video: freemix.types.RawVideo,
+    config: ParadeConfig,
+) -> RgbParade fails { ScopeError } {
+    let bgra = match video.format.pixel {
+        freemix.types.PixelFormat.Rgba8 => false
+        freemix.types.PixelFormat.Bgra8 => true
+        _ => fail ScopeError.UnsupportedPixelFormat
+    }
+    let result = rgb_parade_steps(
+        video.data,
+        video.format.dims.width,
+        video.format.dims.height,
+        config,
+        1,
+        1,
+        bgra,
+    )?
+    result
+}
+
+/// Chroma occupancy in row-major `[V][U]` order.
+@derive(Eq)
+pub struct Vectorscope {
+    priv metadata: ScopeMetadata
+    priv dimension: u64
+    priv bins: Vec<u32>
+    priv u_signal: SignalStatistics
+    priv v_signal: SignalStatistics
+    priv distribution: BinStatistics
+}
+
+pub fn Vectorscope.metadata(v: Vectorscope) -> ScopeMetadata { v.metadata }
+pub fn Vectorscope.dimension(v: Vectorscope) -> u64 { v.dimension }
+pub fn Vectorscope.bins(v: Vectorscope) -> [u32] { v.bins }
+pub fn Vectorscope.u_statistics(v: Vectorscope) -> SignalStatistics { v.u_signal }
+pub fn Vectorscope.v_statistics(v: Vectorscope) -> SignalStatistics { v.v_signal }
+pub fn Vectorscope.bin_statistics(v: Vectorscope) -> BinStatistics { v.distribution }
+pub fn Vectorscope.bin(v: Vectorscope, u: u64, v_bin: u64) -> Option<u32> {
+    if u >= v.dimension || v_bin >= v.dimension { return Option.None }
+    Option.Some(v.bins[v_bin * v.dimension + u])
+}
+
+priv fn vectorscope_steps(
+    pixels: [u8],
+    width: u64,
+    height: u64,
+    config: VectorscopeConfig,
+    bgra: bool,
+) -> Vectorscope fails { ScopeError } {
+    scope_validate_bins(config.bins, MAX_VECTOR_BINS, BinDimension.Vector)?
+    let cells = scope_validate_cells(config.bins, config.bins, 1)?
+    scope_validate_image(pixels, width, height)?
+    let bins = scope_zero_u32(cells)
+    let u_min: u8 = 255
+    let u_max: u8 = 0
+    let u_sum: u64 = 0
+    let v_min: u8 = 255
+    let v_max: u8 = 0
+    let v_sum: u64 = 0
+    let count: u64 = 0
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            let px = scope_read_pixel(pixels, width, height, x, y, bgra)
+            let uv = scope_chroma_codes(px[0], px[1], px[2], config.color)
+            let ub = scope_scale_code(uv.0, config.bins)
+            let vb = scope_scale_code(uv.1, config.bins)
+            let index = vb * config.bins + ub
+            if index < bins.len() { bins[index] += 1 }
+            if uv.0 < u_min { u_min = uv.0 }
+            if uv.0 > u_max { u_max = uv.0 }
+            if uv.1 < v_min { v_min = uv.1 }
+            if uv.1 > v_max { v_max = uv.1 }
+            u_sum += uv.0.to_u64()
+            v_sum += uv.1.to_u64()
+            count += 1
+            x += 1
+        }
+        y += 1
+    }
+    let distribution = scope_summarize(bins, 0, cells)
+    Vectorscope {
+        metadata: ScopeMetadata { source_width: width, source_height: height, color: config.color }
+        dimension: config.bins
+        bins
+        u_signal: scope_stats(u_min, u_max, u_sum, count)
+        v_signal: scope_stats(v_min, v_max, v_sum, count)
+        distribution
+    }
+}
+
+/// Computes deterministic U/V vectorscope occupancy from packed RGBA8 pixels.
+pub fn vectorscope_rgba(
+    pixels: [u8],
+    width: u64,
+    height: u64,
+    config: VectorscopeConfig,
+) -> Vectorscope fails { ScopeError } {
+    let result = vectorscope_steps(pixels, width, height, config, false)?
+    result
+}
+
+/// Computes a vectorscope from an Rgba8 or Bgra8 `RawVideo`.
+pub fn vectorscope_raw(
+    video: freemix.types.RawVideo,
+    config: VectorscopeConfig,
+) -> Vectorscope fails { ScopeError } {
+    let bgra = match video.format.pixel {
+        freemix.types.PixelFormat.Rgba8 => false
+        freemix.types.PixelFormat.Bgra8 => true
+        _ => fail ScopeError.UnsupportedPixelFormat
+    }
+    let result = vectorscope_steps(
+        video.data,
+        video.format.dims.width,
+        video.format.dims.height,
+        config,
+        bgra,
+    )?
+    result
+}
+
+/// Histogram channel selection.
+@derive(Copy, Eq, Show)
+pub enum HistogramChannel {
+    Luma
+    Red
+    Green
+    Blue
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn scope_histogram_index(channel: HistogramChannel) -> u64 {
+    match channel {
+        HistogramChannel.Luma => 0
+        HistogramChannel.Red => 1
+        HistogramChannel.Green => 2
+        HistogramChannel.Blue => 3
+    }
+}
+
+/// Luma, red, green, and blue histogram planes.
+@derive(Eq)
+pub struct Histogram {
+    priv metadata: ScopeMetadata
+    priv bin_count: u64
+    priv bins: Vec<u32>
+    priv signals: [SignalStatistics; 4]
+    priv distributions: [BinStatistics; 4]
+}
+
+pub fn Histogram.metadata(h: Histogram) -> ScopeMetadata { h.metadata }
+pub fn Histogram.bin_count(h: Histogram) -> u64 { h.bin_count }
+pub fn Histogram.bins(h: Histogram, channel: HistogramChannel) -> [u32] {
+    let start = scope_histogram_index(channel) * h.bin_count
+    h.bins[start..start + h.bin_count]
+}
+pub fn Histogram.bin(h: Histogram, channel: HistogramChannel, bin: u64) -> Option<u32> {
+    if bin >= h.bin_count { return Option.None }
+    Option.Some(h.bins[scope_histogram_index(channel) * h.bin_count + bin])
+}
+pub fn Histogram.signal_statistics(h: Histogram, channel: HistogramChannel) -> SignalStatistics {
+    h.signals[scope_histogram_index(channel)]
+}
+pub fn Histogram.bin_statistics(h: Histogram, channel: HistogramChannel) -> BinStatistics {
+    h.distributions[scope_histogram_index(channel)]
+}
+
+priv fn histogram_steps(
+    pixels: [u8],
+    width: u64,
+    height: u64,
+    config: HistogramConfig,
+    bgra: bool,
+) -> Histogram fails { ScopeError } {
+    scope_validate_bins(config.bins, MAX_HISTOGRAM_BINS, BinDimension.Histogram)?
+    let cells = scope_validate_cells(config.bins, 4, 1)?
+    scope_validate_image(pixels, width, height)?
+    let bins = scope_zero_u32(cells)
+    let mins: [u8; 4] = [255, 255, 255, 255]
+    let maxs: [u8; 4] = [0, 0, 0, 0]
+    let sums: [u64; 4] = [0, 0, 0, 0]
+    let counts: [u64; 4] = [0, 0, 0, 0]
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            let px = scope_read_pixel(pixels, width, height, x, y, bgra)
+            let luma = scope_luma_code(px[0], px[1], px[2], config.color)
+            let codes: [u8; 4] = [luma, px[0], px[1], px[2]]
+            let channel: u64 = 0
+            while channel < 4 {
+                let code = codes[channel]
+                let bin = scope_scale_code(code, config.bins)
+                let index = channel * config.bins + bin
+                if index < bins.len() { bins[index] += 1 }
+                if code < mins[channel] { mins[channel] = code }
+                if code > maxs[channel] { maxs[channel] = code }
+                sums[channel] += code.to_u64()
+                counts[channel] += 1
+                channel += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    let signals = [
+        scope_stats(mins[0], maxs[0], sums[0], counts[0]),
+        scope_stats(mins[1], maxs[1], sums[1], counts[1]),
+        scope_stats(mins[2], maxs[2], sums[2], counts[2]),
+        scope_stats(mins[3], maxs[3], sums[3], counts[3])
+    ]
+    let distributions = [
+        scope_summarize(bins, 0, config.bins),
+        scope_summarize(bins, config.bins, config.bins),
+        scope_summarize(bins, 2 * config.bins, config.bins),
+        scope_summarize(bins, 3 * config.bins, config.bins)
+    ]
+    Histogram {
+        metadata: ScopeMetadata { source_width: width, source_height: height, color: config.color }
+        bin_count: config.bins
+        bins
+        signals
+        distributions
+    }
+}
+
+/// Computes deterministic luma and RGB histograms from packed RGBA8 pixels.
+pub fn histogram_rgba(
+    pixels: [u8],
+    width: u64,
+    height: u64,
+    config: HistogramConfig,
+) -> Histogram fails { ScopeError } {
+    let result = histogram_steps(pixels, width, height, config, false)?
+    result
+}
+
+/// Computes histograms from an Rgba8 or Bgra8 `RawVideo`.
+pub fn histogram_raw(
+    video: freemix.types.RawVideo,
+    config: HistogramConfig,
+) -> Histogram fails { ScopeError } {
+    let bgra = match video.format.pixel {
+        freemix.types.PixelFormat.Rgba8 => false
+        freemix.types.PixelFormat.Bgra8 => true
+        _ => fail ScopeError.UnsupportedPixelFormat
+    }
+    let result = histogram_steps(
+        video.data,
+        video.format.dims.width,
+        video.format.dims.height,
+        config,
+        bgra,
+    )?
+    result
+}
+
+/// An exact pixel sample in source RGB and interpreted YUV.
+@derive(Copy, Eq, Show)
+pub struct PixelProbe {
+    pub metadata: ScopeMetadata
+    pub x: u64
+    pub y: u64
+    pub rgba: [u8; 4]
+    pub yuv: Yuv
+    pub yuv_codes: [u8; 3]
+}
+
+/// Sample one packed RGBA8 pixel and attach explicit matrix/range metadata.
+pub fn pixel_probe_rgba(
+    pixels: [u8],
+    width: u64,
+    height: u64,
+    x: u64,
+    y: u64,
+    meta: freemix.types.ColorMetadata,
+) -> PixelProbe fails { ScopeError } {
+    scope_validate_image(pixels, width, height)?
+    if x >= width || y >= height {
+        fail ScopeError.PixelOutOfBounds { x, y, width, height }
+    }
+    let rgba = scope_read_pixel(pixels, width, height, x, y, false)
+    let normalized = color.Rgb.new(
+        rgba[0].to_f32() / 255.0,
+        rgba[1].to_f32() / 255.0,
+        rgba[2].to_f32() / 255.0,
+    )
+    let yuv = scope_normalized_rgb_to_yuv(normalized, meta.matrix, meta.range)
+    let y_code = scope_luma_code(rgba[0], rgba[1], rgba[2], meta)
+    let uv = scope_chroma_codes(rgba[0], rgba[1], rgba[2], meta)
+    PixelProbe {
+        metadata: ScopeMetadata { source_width: width, source_height: height, color: meta }
+        x
+        y
+        rgba
+        yuv
+        yuv_codes: [y_code, uv.0, uv.1]
+    }
+}
+
+/// Named band of the false-color luma palette.
+@derive(Copy, Eq, Show)
+pub enum FalseColorBand {
+    Purple
+    Blue
+    Green
+    Yellow
+    Orange
+    Red
+}
+
+pub const FALSE_COLOR_BAND_COUNT: u64 = 6
+
+pub fn false_color_band(luma: u8) -> FalseColorBand {
+    if luma <= 15 { FalseColorBand.Purple }
+    else if luma <= 63 { FalseColorBand.Blue }
+    else if luma <= 127 { FalseColorBand.Green }
+    else if luma <= 191 { FalseColorBand.Yellow }
+    else if luma <= 234 { FalseColorBand.Orange }
+    else { FalseColorBand.Red }
+}
+
+pub fn FalseColorBand.name(band: FalseColorBand) -> str {
+    match band {
+        FalseColorBand.Purple => "purple"
+        FalseColorBand.Blue => "blue"
+        FalseColorBand.Green => "green"
+        FalseColorBand.Yellow => "yellow"
+        FalseColorBand.Orange => "orange"
+        FalseColorBand.Red => "red"
+    }
+}
+
+pub fn FalseColorBand.code(band: FalseColorBand) -> u64 {
+    match band {
+        FalseColorBand.Purple => 0
+        FalseColorBand.Blue => 1
+        FalseColorBand.Green => 2
+        FalseColorBand.Yellow => 3
+        FalseColorBand.Orange => 4
+        FalseColorBand.Red => 5
+    }
+}
+
+pub fn FalseColorBand.min_code(band: FalseColorBand) -> u8 {
+    match band {
+        FalseColorBand.Purple => 0
+        FalseColorBand.Blue => 16
+        FalseColorBand.Green => 64
+        FalseColorBand.Yellow => 128
+        FalseColorBand.Orange => 192
+        FalseColorBand.Red => 235
+    }
+}
+
+pub fn FalseColorBand.max_code(band: FalseColorBand) -> u8 {
+    match band {
+        FalseColorBand.Purple => 15
+        FalseColorBand.Blue => 63
+        FalseColorBand.Green => 127
+        FalseColorBand.Yellow => 191
+        FalseColorBand.Orange => 234
+        FalseColorBand.Red => 255
+    }
+}
+
+/// Per-band pixel counts derived from one analysed frame.
+@derive(Copy, Eq, Show)
+pub struct FalseColorCounts {
+    priv counts: [u64; 6]
+}
+
+pub fn FalseColorCounts.count(c: FalseColorCounts, band: FalseColorBand) -> u64 {
+    c.counts[FalseColorBand.code(band)]
+}
+pub fn FalseColorCounts.total(c: FalseColorCounts) -> u64 {
+    c.counts[0] + c.counts[1] + c.counts[2] + c.counts[3] + c.counts[4] + c.counts[5]
+}
+pub fn FalseColorCounts.counts_array(c: FalseColorCounts) -> [u64; 6] {
+    c.counts
+}
+
+/// Tally false-color bands over packed RGBA8 pixels.
+pub fn false_color_counts_rgba(
+    pixels: [u8],
+    width: u64,
+    height: u64,
+    color: freemix.types.ColorMetadata,
+) -> FalseColorCounts fails { ScopeError } {
+    scope_validate_image(pixels, width, height)?
+    let counts: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            let px = scope_read_pixel(pixels, width, height, x, y, false)
+            let luma = scope_luma_code(px[0], px[1], px[2], color)
+            let idx = FalseColorBand.code(false_color_band(luma))
+            counts[idx] += 1
+            x += 1
+        }
+        y += 1
+    }
+    FalseColorCounts { counts }
+}
+
+/// Orientation of the boundary between the live picture and the scope surface.
+@derive(Copy, Eq, Show)
+pub enum SplitOrientation {
+    Horizontal
+    Vertical
+}
+
+/// How a live picture and a scope share an operator surface.
+@derive(Copy, Eq, Show)
+pub struct ScopeSplitView {
+    priv orientation: SplitOrientation
+    priv video_basis_points: u16
+    priv scope_basis_points: u16
+}
+
+pub fn ScopeSplitView.new(
+    orientation: SplitOrientation,
+    video_basis_points: u16,
+    scope_basis_points: u16,
+) -> ScopeSplitView fails { MonitorError } {
+    let view = ScopeSplitView { orientation, video_basis_points, scope_basis_points }
+    view.validate()?
+    view
+}
+
+pub fn ScopeSplitView.orientation(v: ScopeSplitView) -> SplitOrientation { v.orientation }
+pub fn ScopeSplitView.video_basis_points(v: ScopeSplitView) -> u16 { v.video_basis_points }
+pub fn ScopeSplitView.scope_basis_points(v: ScopeSplitView) -> u16 { v.scope_basis_points }
+
+priv fn split_view_validate(v: ScopeSplitView) -> () fails { MonitorError } {
+    let total = v.video_basis_points.to_u64() + v.scope_basis_points.to_u64()
+    if v.video_basis_points == 0 || v.scope_basis_points == 0 || total != SCOPE_SPLIT_FULL_BASIS_POINTS.to_u64() {
+        fail MonitorError.InvalidSplit {
+            video_basis_points: v.video_basis_points
+            scope_basis_points: v.scope_basis_points
+            expected: SCOPE_SPLIT_FULL_BASIS_POINTS
+        }
+    }
+}
+
+pub fn ScopeSplitView.validate(v: ScopeSplitView) -> () fails { MonitorError } {
+    split_view_validate(v)?
+}
+
+/// Errors returned by monitoring configuration.
+@derive(Copy, Eq, Show)
+pub enum MonitorError {
+    CadenceOutOfRange { requested: u64, minimum: u64, maximum: u64 }
+    InvalidSplit { video_basis_points: u16, scope_basis_points: u16, expected: u16 }
+    Scope(ScopeError)
+}
+
+/// The video point a monitoring session measures.
+@derive(Copy, Eq, Show)
+pub enum MonitoringPoint {
+    Program
+    Preview
+    Input(freemix.types.InputId)
+}
+
+/// A scope kind that can be selected for monitoring.
+@derive(Copy, Eq, Show)
+pub enum MonitorScopeKind {
+    Waveform
+    Parade
+    Vectorscope
+    Histogram
+}
+
+/// A bounded, ordered, deduplicated set of scope kinds.
+@derive(Copy, Eq, Show)
+pub struct MonitorScopeSelection {
+    priv kinds: [u8; 4]
+    priv count: u64
+}
+
+pub fn MonitorScopeSelection.none() -> MonitorScopeSelection {
+    MonitorScopeSelection { kinds: [255u8, 255u8, 255u8, 255u8], count: 0 }
+}
+
+pub fn MonitorScopeSelection.all() -> MonitorScopeSelection {
+    MonitorScopeSelection { kinds: [0u8, 1u8, 2u8, 3u8], count: 4 }
+}
+
+pub fn MonitorScopeSelection.default() -> MonitorScopeSelection {
+    MonitorScopeSelection.all()
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn scope_kind_index(kind: MonitorScopeKind) -> u64 {
+    match kind {
+        MonitorScopeKind.Waveform => 0
+        MonitorScopeKind.Parade => 1
+        MonitorScopeKind.Vectorscope => 2
+        MonitorScopeKind.Histogram => 3
+    }
+}
+
+pub fn MonitorScopeSelection.contains(s: MonitorScopeSelection, kind: MonitorScopeKind) -> bool {
+    let idx = scope_kind_index(kind).to_u8()
+    let i: u64 = 0
+    while i < s.count {
+        if s.kinds[i] == idx { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn MonitorScopeSelection.insert(mut s: MonitorScopeSelection, kind: MonitorScopeKind) -> bool {
+    if s.contains(kind) { return false }
+    if s.count >= MAX_MONITOR_SCOPES { return false }
+    s.kinds[s.count] = scope_kind_index(kind).to_u8()
+    s.count += 1
+    true
+}
+
+pub fn MonitorScopeSelection.len(s: MonitorScopeSelection) -> u64 { s.count }
+pub fn MonitorScopeSelection.is_empty(s: MonitorScopeSelection) -> bool { s.count == 0 }
+
+pub fn MonitorScopeSelection.kind_at(s: MonitorScopeSelection, index: u64) -> Option<MonitorScopeKind> {
+    if index >= s.count { return Option.None }
+    let idx = s.kinds[index]
+    Option.Some(match idx {
+        0 => MonitorScopeKind.Waveform
+        1 => MonitorScopeKind.Parade
+        2 => MonitorScopeKind.Vectorscope
+        _ => MonitorScopeKind.Histogram
+    })
+}
+
+/// Complete configuration for a scope monitoring session.
+@derive(Copy, Eq, Show)
+pub struct ScopeMonitorConfig {
+    pub point: MonitoringPoint
+    pub scopes: MonitorScopeSelection
+    pub split: Option<ScopeSplitView>
+    pub cadence_frames: u64
+    pub waveform: WaveformConfig
+    pub parade: ParadeConfig
+    pub vectorscope: VectorscopeConfig
+    pub histogram: HistogramConfig
+}
+
+pub fn ScopeMonitorConfig.default() -> ScopeMonitorConfig {
+    ScopeMonitorConfig {
+        point: MonitoringPoint.Program
+        scopes: MonitorScopeSelection.all()
+        split: Option.None
+        cadence_frames: MIN_CADENCE_FRAMES
+        waveform: WaveformConfig {
+            horizontal_bins: DEFAULT_SCOPE_BINS
+            level_bins: DEFAULT_SCOPE_BINS
+            color: freemix.types.BT709_LIMITED
+        }
+        parade: ParadeConfig {
+            horizontal_bins: DEFAULT_SCOPE_BINS
+            level_bins: DEFAULT_SCOPE_BINS
+            color: freemix.types.BT709_LIMITED
+        }
+        vectorscope: VectorscopeConfig {
+            bins: DEFAULT_SCOPE_BINS
+            color: freemix.types.BT709_LIMITED
+        }
+        histogram: HistogramConfig {
+            bins: DEFAULT_SCOPE_BINS
+            color: freemix.types.BT709_LIMITED
+        }
+    }
+}
+
+priv fn monitor_validate_cadence(cadence: u64) -> () fails { MonitorError } {
+    if cadence < MIN_CADENCE_FRAMES || cadence > MAX_CADENCE_FRAMES {
+        fail MonitorError.CadenceOutOfRange {
+            requested: cadence
+            minimum: MIN_CADENCE_FRAMES
+            maximum: MAX_CADENCE_FRAMES
+        }
+    }
+}
+
+priv fn monitor_validate_scope_bins(
+    requested: u64,
+    maximum: u64,
+    dimension: BinDimension,
+    planes: u64,
+) -> () fails { MonitorError } {
+    if requested == 0 {
+        fail MonitorError.Scope(ScopeError.ZeroBins { dimension })
+    }
+    if requested > maximum {
+        fail MonitorError.Scope(ScopeError.TooManyBins { requested, maximum, dimension })
+    }
+    if requested > MAX_SCOPE_CELLS / planes {
+        fail MonitorError.Scope(ScopeError.OutputTooLarge {
+            requested: requested * planes
+            maximum: MAX_SCOPE_CELLS
+        })
+    }
+}
+
+pub fn ScopeMonitorConfig.from_settings(settings: ScopeMonitorSettings) -> ScopeMonitorConfig fails { MonitorError } {
+    let scopes = MonitorScopeSelection.none()
+    if settings.scopes[0] { let _ = scopes.insert(MonitorScopeKind.Waveform) }
+    if settings.scopes[1] { let _ = scopes.insert(MonitorScopeKind.Parade) }
+    if settings.scopes[2] { let _ = scopes.insert(MonitorScopeKind.Vectorscope) }
+    if settings.scopes[3] { let _ = scopes.insert(MonitorScopeKind.Histogram) }
+    let base = ScopeMonitorConfig.default()
+    let config = ScopeMonitorConfig {
+        point: settings.point
+        scopes
+        split: settings.split
+        cadence_frames: settings.cadence_frames
+        ..base
+    }
+    config.validate()?
+    config
+}
+
+pub fn ScopeMonitorConfig.validate(config: ScopeMonitorConfig) -> () fails { MonitorError } {
+    monitor_validate_cadence(config.cadence_frames)?
+    if config.split is .Some(split) { split_view_validate(split)? }
+    monitor_validate_scope_bins(config.waveform.horizontal_bins, MAX_HORIZONTAL_BINS, BinDimension.Horizontal, 1)?
+    monitor_validate_scope_bins(config.waveform.level_bins, MAX_LEVEL_BINS, BinDimension.Level, 1)?
+    monitor_validate_scope_bins(config.parade.horizontal_bins, MAX_HORIZONTAL_BINS, BinDimension.Horizontal, 1)?
+    monitor_validate_scope_bins(config.parade.level_bins, MAX_LEVEL_BINS, BinDimension.Level, 1)?
+    monitor_validate_scope_bins(config.vectorscope.bins, MAX_VECTOR_BINS, BinDimension.Vector, 1)?
+    monitor_validate_scope_bins(config.histogram.bins, MAX_HISTOGRAM_BINS, BinDimension.Histogram, 1)?
+}
+
+/// Persisted-like monitor settings mirrored from `fm-types/scope_monitor.rs`.
+@derive(Copy, Eq, Show)
+pub struct ScopeMonitorSettings {
+    pub point: MonitoringPoint
+    pub scopes: [bool; 4]
+    pub split: Option<ScopeSplitView>
+    pub cadence_frames: u64
+}
+
+pub fn ScopeMonitorSettings.default() -> ScopeMonitorSettings {
+    ScopeMonitorSettings {
+        point: MonitoringPoint.Program
+        scopes: [true, true, true, true]
+        split: Option.None
+        cadence_frames: MIN_CADENCE_FRAMES
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn scope_digits_only(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0 { return false }
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] < 48u8 || raw[i] > 57u8 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn monitor_point_token(point: MonitoringPoint) -> str {
+    match point {
+        MonitoringPoint.Program => "program"
+        MonitoringPoint.Preview => "preview"
+        MonitoringPoint.Input(input) => "input:${input.value}"
+    }
+}
+
+priv fn monitor_parse_u16(token: str) -> Option<u16> {
+    if token.is_empty() || token.starts_with("0") || !scope_digits_only(token) { return Option.None }
+    try {
+        Option.Some(std.num.parse_u16(token)?)
+    } catch {
+        std.Malformed { .. } => Option.None
+        std.Overflow { .. } => Option.None
+    }
+}
+
+priv fn monitor_parse_point(token: str) -> Option<MonitoringPoint> {
+    if token == "program" { return Option.Some(MonitoringPoint.Program) }
+    if token == "preview" { return Option.Some(MonitoringPoint.Preview) }
+    if !token.starts_with("input:") { return Option.None }
+    let id_token = token[6..token.len()]
+    if id_token.is_empty() || id_token.starts_with("0") || !scope_digits_only(id_token) {
+        return Option.None
+    }
+    let parsed = try { std.num.parse_u64(id_token)? } catch {
+        std.Malformed { .. } => return Option.None
+        std.Overflow { .. } => return Option.None
+    }
+    if parsed == 0 { return Option.None }
+    Option.Some(MonitoringPoint.Input(freemix.types.InputId { value: parsed }))
+}
+
+priv fn monitor_parse_split(token: str) -> Option<ScopeSplitView> {
+    if token == "-" { return Option.None }
+    let parts = token.split(":")
+    if parts.len() != 3 { return Option.None }
+    let orientation = if parts[0] == "horizontal" {
+        SplitOrientation.Horizontal
+    } else if parts[0] == "vertical" {
+        SplitOrientation.Vertical
+    } else {
+        return Option.None
+    }
+    let video = match monitor_parse_u16(parts[1]) {
+        Option.Some(v) => v
+        Option.None => return Option.None
+    }
+    let scope = match monitor_parse_u16(parts[2]) {
+        Option.Some(v) => v
+        Option.None => return Option.None
+    }
+    let view = ScopeSplitView { orientation, video_basis_points: video, scope_basis_points: scope }
+    let valid = try { view.validate()?; true } catch { _ => false }
+    if !valid { return Option.None }
+    Option.Some(view)
+}
+
+pub fn ScopeMonitorSettings.tokens(settings: ScopeMonitorSettings) -> str {
+    let out = monitor_point_token(settings.point)
+    out.push(";")
+    let any = false
+    let i: u64 = 0
+    let names: [str; 4] = ["waveform", "parade", "vectorscope", "histogram"]
+    while i < 4 {
+        if settings.scopes[i] {
+            if any { out.push(",") }
+            out.push(names[i])
+            any = true
+        }
+        i += 1
+    }
+    if !any { out.push("-") }
+    out.push(";")
+    match settings.split {
+        Option.Some(split) => {
+            match split.orientation {
+                SplitOrientation.Horizontal => out.push("horizontal:")
+                SplitOrientation.Vertical => out.push("vertical:")
+            }
+            out.push(std.text.show(split.video_basis_points))
+            out.push(":")
+            out.push(std.text.show(split.scope_basis_points))
+        }
+        Option.None => out.push("-")
+    }
+    out.push(";")
+    out.push(std.text.show(settings.cadence_frames))
+    out
+}
+
+pub fn ScopeMonitorSettings.is_valid(settings: ScopeMonitorSettings) -> bool {
+    if settings.cadence_frames < MIN_CADENCE_FRAMES || settings.cadence_frames > MAX_CADENCE_FRAMES {
+        return false
+    }
+    match settings.split {
+        Option.Some(split) => try { split.validate()?; true } catch { _ => false }
+        Option.None => true
+    }
+}
+
+pub fn ScopeMonitorSettings.from_tokens(value: str) -> Option<ScopeMonitorSettings> {
+    let parts = value.split(";")
+    if parts.len() != 4 { return Option.None }
+    let point = match monitor_parse_point(parts[0]) {
+        Option.Some(p) => p
+        Option.None => return Option.None
+    }
+    let scopes: [bool; 4] = [false, false, false, false]
+    if parts[1] != "-" {
+        let kind_parts = parts[1].split(",")
+        let next_kind: u64 = 0
+        let k: u64 = 0
+        while k < kind_parts.len() {
+            let index = match kind_parts[k] {
+                "waveform" => 0
+                "parade" => 1
+                "vectorscope" => 2
+                "histogram" => 3
+                _ => return Option.None
+            }
+            if index < next_kind { return Option.None }
+            scopes[index] = true
+            next_kind = index + 1
+            k += 1
+        }
+    }
+    let split: Option<ScopeSplitView> = if parts[2] == "-" {
+        Option.None
+    } else {
+        let parsed = monitor_parse_split(parts[2])
+        if parsed is .None { return Option.None }
+        parsed
+    }
+    if parts[3].is_empty() || parts[3].starts_with("0") || !scope_digits_only(parts[3]) {
+        return Option.None
+    }
+    let cadence = try { std.num.parse_u64(parts[3])? } catch {
+        std.Malformed { .. } => return Option.None
+        std.Overflow { .. } => return Option.None
+    }
+    if cadence < MIN_CADENCE_FRAMES || cadence > MAX_CADENCE_FRAMES { return Option.None }
+    let settings = ScopeMonitorSettings { point, scopes, split, cadence_frames: cadence }
+    if settings.tokens() != value { return Option.None }
+    Option.Some(settings)
+}
+
+/// A bounded analysis result for one selected frame index.
+@derive(Eq)
+pub struct ScopeMonitorReport {
+    priv frame_index: u64
+    priv point: MonitoringPoint
+    priv split: Option<ScopeSplitView>
+    priv false_color: Option<FalseColorCounts>
+    priv waveform: Option<LumaWaveform>
+    priv parade: Option<RgbParade>
+    priv vectorscope: Option<Vectorscope>
+    priv histogram: Option<Histogram>
+}
+
+pub fn ScopeMonitorReport.frame_index(r: ScopeMonitorReport) -> u64 { r.frame_index }
+pub fn ScopeMonitorReport.point(r: ScopeMonitorReport) -> MonitoringPoint { r.point }
+pub fn ScopeMonitorReport.split(r: ScopeMonitorReport) -> Option<ScopeSplitView> { r.split }
+pub fn ScopeMonitorReport.false_color(r: ScopeMonitorReport) -> Option<FalseColorCounts> { r.false_color }
+pub fn ScopeMonitorReport.waveform(r: ScopeMonitorReport) -> Option<LumaWaveform> {
+    match r.waveform { Option.Some(w) => Option.Some(w.clone()), Option.None => Option.None }
+}
+pub fn ScopeMonitorReport.parade(r: ScopeMonitorReport) -> Option<RgbParade> {
+    match r.parade { Option.Some(p) => Option.Some(p.clone()), Option.None => Option.None }
+}
+pub fn ScopeMonitorReport.vectorscope(r: ScopeMonitorReport) -> Option<Vectorscope> {
+    match r.vectorscope { Option.Some(v) => Option.Some(v.clone()), Option.None => Option.None }
+}
+pub fn ScopeMonitorReport.histogram(r: ScopeMonitorReport) -> Option<Histogram> {
+    match r.histogram { Option.Some(h) => Option.Some(h.clone()), Option.None => Option.None }
+}
+pub fn ScopeMonitorReport.has_waveform(r: ScopeMonitorReport) -> bool { r.waveform is .Some(_) }
+pub fn ScopeMonitorReport.has_parade(r: ScopeMonitorReport) -> bool { r.parade is .Some(_) }
+pub fn ScopeMonitorReport.has_vectorscope(r: ScopeMonitorReport) -> bool { r.vectorscope is .Some(_) }
+pub fn ScopeMonitorReport.has_histogram(r: ScopeMonitorReport) -> bool { r.histogram is .Some(_) }
+
+/// A validated, deterministic scope monitoring session.
+pub struct ScopeMonitor {
+    priv config: ScopeMonitorConfig
+}
+
+pub fn ScopeMonitor.new(config: ScopeMonitorConfig) -> ScopeMonitor fails { MonitorError } {
+    config.validate()?
+    ScopeMonitor { config }
+}
+
+pub fn ScopeMonitor.config(m: ScopeMonitor) -> ScopeMonitorConfig { m.config }
+pub fn ScopeMonitor.point(m: ScopeMonitor) -> MonitoringPoint { m.config.point }
+pub fn ScopeMonitor.scopes(m: ScopeMonitor) -> MonitorScopeSelection { m.config.scopes }
+pub fn ScopeMonitor.split(m: ScopeMonitor) -> Option<ScopeSplitView> { m.config.split }
+pub fn ScopeMonitor.cadence_frames(m: ScopeMonitor) -> u64 { m.config.cadence_frames }
+
+pub fn ScopeMonitor.set_point(mut m: ScopeMonitor, point: MonitoringPoint) {
+    m.config.point = point
+}
+
+pub fn ScopeMonitor.set_cadence_frames(mut m: ScopeMonitor, cadence_frames: u64) -> () fails { MonitorError } {
+    monitor_validate_cadence(cadence_frames)?
+    m.config.cadence_frames = cadence_frames
+}
+
+/// True when `frame_index` is selected by `cadence_frames` (frame zero always).
+@inline @budget(max_heap_allocs: 0)
+pub fn cadence_selects(frame_index: u64, cadence_frames: u64) -> bool {
+    cadence_frames != 0 && frame_index % cadence_frames == 0
+}
+
+/// Analyses a packed RGBA8 frame when cadence selects it; otherwise returns None.
+pub fn ScopeMonitor.analyse(
+    m: ScopeMonitor,
+    frame_index: u64,
+    pixels: [u8],
+    width: u64,
+    height: u64,
+) -> Option<ScopeMonitorReport> {
+    if !cadence_selects(frame_index, m.config.cadence_frames) { return Option.None }
+    let scopes = m.config.scopes
+    let waveform: Option<LumaWaveform> = if scopes.contains(MonitorScopeKind.Waveform) {
+        try { Option.Some(luma_waveform_rgba(pixels, width, height, m.config.waveform)?) } catch {
+            _ => Option.None
+        }
+    } else {
+        Option.None
+    }
+    let parade: Option<RgbParade> = if scopes.contains(MonitorScopeKind.Parade) {
+        try { Option.Some(rgb_parade_rgba(pixels, width, height, m.config.parade)?) } catch {
+            _ => Option.None
+        }
+    } else {
+        Option.None
+    }
+    let vector: Option<Vectorscope> = if scopes.contains(MonitorScopeKind.Vectorscope) {
+        try { Option.Some(vectorscope_rgba(pixels, width, height, m.config.vectorscope)?) } catch {
+            _ => Option.None
+        }
+    } else {
+        Option.None
+    }
+    let hist: Option<Histogram> = if scopes.contains(MonitorScopeKind.Histogram) {
+        try { Option.Some(histogram_rgba(pixels, width, height, m.config.histogram)?) } catch {
+            _ => Option.None
+        }
+    } else {
+        Option.None
+    }
+    let false_color: Option<FalseColorCounts> = try {
+        Option.Some(false_color_counts_rgba(pixels, width, height, m.config.waveform.color)?)
+    } catch {
+        _ => Option.None
+    }
+    Option.Some(ScopeMonitorReport {
+        frame_index
+        point: m.config.point
+        split: m.config.split
+        false_color
+        waveform
+        parade
+        vectorscope: vector
+        histogram: hist
+    })
+}

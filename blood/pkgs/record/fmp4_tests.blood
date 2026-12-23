@@ -1,0 +1,284 @@
+namespace freemix.record
+
+priv fn t_find_tag(bytes: [u8], tag: [u8; 4]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 4 <= bytes.len() {
+        if std.bytes.eq(bytes[i..i + 4], tag) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn t_video_cfg() -> Fmp4TrackConfig {
+    Fmp4TrackConfig.video(1, 90_000, 1920, 1080, b"\x01\x42\x00\x1E\xFF")
+}
+
+priv fn t_audio_cfg() -> Fmp4TrackConfig {
+    Fmp4TrackConfig.audio(2, 48_000, 48_000, 2, .Mp4a, b"\x11\x90")
+}
+
+priv fn t_av_fragment(sequence: u32, base_video: u64, base_audio: u64) -> Vec<u8> fails { RecError } {
+    let v_samples: [Fmp4Sample] = [
+        Fmp4Sample { duration: 3000, size: 4, flags: FMP4_SAMPLE_FLAG_KEYFRAME },
+        Fmp4Sample { duration: 3000, size: 5, flags: FMP4_SAMPLE_FLAG_DELTA },
+    ]
+    let v_payload: [u8] = [0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06]
+    let video = Fmp4FragmentTrack.new(1, base_video, v_samples, v_payload)?
+    let a_samples: [Fmp4Sample] = [Fmp4Sample { duration: 1024, size: 6, flags: 0 }]
+    let a_payload: [u8] = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]
+    let audio = Fmp4FragmentTrack.new(2, base_audio, a_samples, a_payload)?
+    build_fragment(sequence, [video, audio])?
+}
+
+test "fmp4 init segment writes ftyp and moov with real track boxes" {
+    let video = t_video_cfg()
+    let audio = t_audio_cfg()
+    let pcm_spec = Fmp4TrackConfig.audio(3, 48_000, 48_000, 2, .PcmS16Le, b"")
+    let init = build_init_segment([video, audio, pcm_spec])?
+    let scan = scan_fmp4(init)
+    assert scan.error is .None
+    assert scan.boxes.len() == 2
+    assert scan.boxes[0].kind == "ftyp" && scan.boxes[0].offset == 0 && scan.boxes[0].size >= 24
+    assert scan.boxes[1].kind == "moov"
+    assert scan.boxes[0].size + scan.boxes[1].size == init.len()
+    assert scan.boxes[1].offset == scan.boxes[0].size
+    assert scan.tracks.len() == 3
+    let t0 = scan.tracks[0]
+    assert t0.track_id == 1 && t0.timescale == 90_000 && t0.handler == "vide"
+    assert t0.width == 1920 && t0.height == 1080
+    let t1 = scan.tracks[1]
+    assert t1.track_id == 2 && t1.timescale == 48_000 && t1.handler == "soun"
+    let t2 = scan.tracks[2]
+    assert t2.track_id == 3 && t2.handler == "soun" && t2.timescale == 48_000
+    assert t_find_tag(init, b"avc1").is_some()
+    assert t_find_tag(init, b"avcC").is_some()
+    assert t_find_tag(init, b"mp4a").is_some()
+    assert t_find_tag(init, b"esds").is_some()
+    assert t_find_tag(init, b"sowt").is_some()
+    assert t_find_tag(init, b"mvex").is_some()
+    assert t_find_tag(init, b"trex").is_some()
+    assert t_find_tag(init, b"stsd").is_some()
+    assert t_find_tag(init, b"stts").is_some()
+    assert t_find_tag(init, b"stsc").is_some()
+    assert t_find_tag(init, b"stsz").is_some()
+    assert t_find_tag(init, b"stco").is_some()
+    assert t_find_tag(init, b"mvhd").is_some()
+    assert t_find_tag(init, b"tkhd").is_some()
+    assert t_find_tag(init, b"mdhd").is_some()
+    assert t_find_tag(init, b"hdlr").is_some()
+    assert t_find_tag(init, b"vmhd").is_some()
+    assert t_find_tag(init, b"smhd").is_some()
+    assert validate_fmp4(init)
+}
+
+test "fmp4 fragment boxes tile the file and trun sizes match mdat payload" {
+    let init = build_init_segment([t_video_cfg(), t_audio_cfg()])?
+    let frag = t_av_fragment(1, 0, 0)?
+    let file = std.bytes.Bytes.with_capacity(init.len() + frag.len())
+    file.push_bytes(init)
+    file.push_bytes(frag)
+    let bytes = file.view_of()
+    let scan = scan_fmp4(bytes)
+    assert scan.error is .None
+    assert scan.boxes.len() == 4
+    assert scan.boxes[0].kind == "ftyp"
+    assert scan.boxes[1].kind == "moov"
+    assert scan.boxes[2].kind == "moof"
+    assert scan.boxes[3].kind == "mdat"
+    let cursor: u64 = 0
+    for b in scan.boxes {
+        assert b.offset == cursor
+        assert b.size >= b.header_size
+        cursor += b.size
+    }
+    assert cursor == bytes.len()
+    assert scan.fragments.len() == 1
+    let f = scan.fragments[0]
+    assert f.sequence_number == 1
+    assert f.length == f.tracks[0].sample_bytes + f.tracks[1].sample_bytes + 8 + scan.boxes[2].size
+    assert f.tracks.len() == 2
+    let tr0 = f.tracks[0]
+    assert tr0.track_id == 1 && tr0.base_decode_time == 0 && tr0.sample_count == 2
+    assert tr0.sample_bytes == 9
+    assert tr0.sample_sizes.len() == 2 && tr0.sample_sizes[0] == 4 && tr0.sample_sizes[1] == 5
+    assert tr0.sample_durations[0] == 3000 && tr0.sample_durations[1] == 3000
+    assert tr0.sample_flags[0] == FMP4_SAMPLE_FLAG_KEYFRAME
+    assert tr0.sample_flags[1] == FMP4_SAMPLE_FLAG_DELTA
+    let tr1 = f.tracks[1]
+    assert tr1.track_id == 2 && tr1.sample_count == 1 && tr1.sample_bytes == 6
+    assert f.trun_bytes == 15
+    assert f.mdat_payload_size == 15
+    assert f.trun_bytes == f.mdat_payload_size
+    assert f.mdat_payload_offset + f.mdat_payload_size == f.offset + f.length
+    let payload = bytes[f.mdat_payload_offset..f.mdat_payload_offset + f.mdat_payload_size]
+    let expected: [u8] = [0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]
+    assert std.bytes.eq(payload, expected)
+    assert validate_fmp4(bytes)
+}
+
+test "fmp4 multiple fragments preserve sequence and base decode time" {
+    let init = build_init_segment([t_video_cfg(), t_audio_cfg()])?
+    let f1 = t_av_fragment(1, 0, 0)?
+    let f2 = t_av_fragment(2, 6000, 1024)?
+    let out = std.bytes.Bytes.with_capacity(init.len() + f1.len() + f2.len())
+    out.push_bytes(init)
+    out.push_bytes(f1)
+    out.push_bytes(f2)
+    let scan = scan_fmp4(out.view_of())
+    assert scan.error is .None
+    assert scan.boxes.len() == 6
+    assert scan.fragments.len() == 2
+    assert scan.fragments[0].sequence_number == 1
+    assert scan.fragments[1].sequence_number == 2
+    assert scan.fragments[0].tracks[0].base_decode_time == 0
+    assert scan.fragments[1].tracks[0].base_decode_time == 6000
+    assert scan.fragments[0].tracks[1].base_decode_time == 0
+    assert scan.fragments[1].tracks[1].base_decode_time == 1024
+    assert scan.fragments[0].tracks[0].sample_flags[0] == FMP4_SAMPLE_FLAG_KEYFRAME
+    assert scan.fragments[1].offset == scan.fragments[0].offset + scan.fragments[0].length
+}
+
+test "fmp4 builder and scanner reject invalid tracks, sizes, and tampering" {
+    let bad_video = Fmp4TrackConfig.video(1, 90_000, 0, 1080, b"\x01\x42\x00\x1E\xFF")
+    let bad_init = try { let _ = build_init_segment([bad_video])?; false } catch { _ => true }
+    assert bad_init
+    let no_avcc = Fmp4TrackConfig.video(1, 90_000, 640, 360, b"")
+    let no_cfg = try { let _ = build_init_segment([no_avcc])?; false } catch { _ => true }
+    assert no_cfg
+    let dup = try { let _ = build_init_segment([t_video_cfg(), t_video_cfg()])?; false } catch { _ => true }
+    assert dup
+    let bad_seq = try {
+        let tr = Fmp4FragmentTrack.new(1, 0, [Fmp4Sample { duration: 10, size: 1, flags: 0 }], b"\x01")?
+        let _ = build_fragment(0, [tr])?
+        false
+    } catch { _ => true }
+    assert bad_seq
+    let size_mismatch = try {
+        let _ = Fmp4FragmentTrack.new(1, 0, [Fmp4Sample { duration: 10, size: 2, flags: 0 }], b"\x01")?
+        false
+    } catch { _ => true }
+    assert size_mismatch
+    let zero_duration = try {
+        let _ = Fmp4FragmentTrack.new(1, 0, [Fmp4Sample { duration: 0, size: 1, flags: 0 }], b"\x01")?
+        false
+    } catch { _ => true }
+    assert zero_duration
+
+    // Tamper with the first trun sample size; scanner must reject the mismatch.
+    let init = build_init_segment([t_video_cfg(), t_audio_cfg()])?
+    let frag = t_av_fragment(1, 0, 0)?
+    let file = std.bytes.Bytes.with_capacity(init.len() + frag.len())
+    file.push_bytes(init)
+    file.push_bytes(frag)
+    let tampered = file.view_of().to_vec()
+    let trun_at = t_find_tag(tampered, b"trun").get()?
+    let size_at = trun_at + 20
+    let old = std.bytes.load_u32_be(tampered, size_at)
+    std.bytes.store_u32_be_slice(mut tampered, size_at, old + 1)
+    let scan = scan_fmp4(tampered)
+    assert scan.error is .Some("trun sample sizes do not match mdat payload size")
+
+    // Truncated fragment and malformed top-level box are rejected.
+    let short = file.view_of()[0..file.len() - 1].to_vec()
+    let short_scan = scan_fmp4(short)
+    assert short_scan.error is .Some(_)
+    assert !validate_fmp4(short)
+    let garbage: [u8] = [0, 0, 0, 3, 65, 66, 67, 68, 0, 0]
+    let garbage_scan = scan_fmp4(garbage)
+    assert garbage_scan.error is .Some(_)
+}
+
+test "fmp4 repair truncates torn tail to last complete fragment" {
+    let init = build_init_segment([t_video_cfg(), t_audio_cfg()])?
+    let f1 = t_av_fragment(1, 0, 0)?
+    let f2 = t_av_fragment(2, 6000, 1024)?
+    let complete = std.bytes.Bytes.with_capacity(init.len() + f1.len() + f2.len())
+    complete.push_bytes(init.clone())
+    complete.push_bytes(f1.clone())
+    complete.push_bytes(f2.clone())
+    let valid_prefix = init.len() + f1.len()
+    let torn = complete.view_of()[0..complete.len() - 5].to_vec()
+    let before = scan_fmp4(torn)
+    assert before.error is .Some(_)
+    let rep = repair_fmp4_bytes(torn)
+    assert rep.had_error
+    assert rep.valid_bytes == valid_prefix
+    assert rep.repaired.len() == valid_prefix
+    assert rep.truncated_bytes == torn.len() - valid_prefix
+    let after = scan_fmp4(rep.repaired)
+    assert after.error is .None
+    assert after.fragments.len() == 1
+    assert after.boxes.len() == 4
+    assert validate_fmp4(rep.repaired)
+}
+
+test "fmp4 fragmented stream roundtrip property" (seed: u64, mut t: std.Tape) {
+    let init = build_init_segment([t_video_cfg()])?
+    for _ in 0..12 {
+        let frag_count = t.uint_span(1, 5)
+        let stream = std.bytes.Bytes.with_capacity(init.len() + 512)
+        stream.push_bytes(init)
+        let base: u64 = 0
+        let expected_bytes: u64 = 0
+        let seq: u64 = 1
+        while seq <= frag_count {
+            let n = t.uint_span(1, 6)
+            let sizes: Vec<u32> = Vec.with_capacity(n)
+            let durations: Vec<u32> = Vec.with_capacity(n)
+            let payload: Vec<u8> = Vec.with_capacity(n * 8)
+            let total: u64 = 0
+            let i: u64 = 0
+            while i < n {
+                let sz = t.uint_span(1, 12)
+                let dur = t.uint_span(1, 3000)
+                sizes.push(sz.to_u32())
+                durations.push(dur.to_u32())
+                let j: u64 = 0
+                while j < sz {
+                    payload.push(((i * 13 + j * 7 + seq) % 251).to_u8())
+                    j += 1
+                }
+                total += sz
+                i += 1
+            }
+            // Build samples from the vectors.
+            let samples: Vec<Fmp4Sample> = Vec.with_capacity(n)
+            let k: u64 = 0
+            while k < n {
+                samples.push(Fmp4Sample { duration: durations[k], size: sizes[k], flags: 0 })
+                k += 1
+            }
+            let track = Fmp4FragmentTrack.new(1, base, samples, payload)?
+            let frag = build_fragment(seq.to_u32(), [track])?
+            stream.push_bytes(frag)
+            expected_bytes += total
+            base += 3000
+            seq += 1
+        }
+        let bytes = stream.view_of()
+        let scan = scan_fmp4(bytes)
+        assert scan.error is .None
+        assert scan.boxes.len() == 2 + frag_count * 2
+        let cursor: u64 = 0
+        for b in scan.boxes {
+            assert b.offset == cursor
+            cursor += b.size
+        }
+        assert cursor == bytes.len()
+        assert scan.fragments.len() == frag_count
+        let total_trun: u64 = 0
+        let fseq: u64 = 1
+        for f in scan.fragments {
+            assert f.sequence_number == fseq.to_u32()
+            assert f.tracks.len() == 1
+            assert f.trun_bytes == f.mdat_payload_size
+            assert f.tracks[0].sample_bytes == f.mdat_payload_size
+            total_trun += f.trun_bytes
+            fseq += 1
+        }
+        assert total_trun == expected_bytes
+        assert validate_fmp4(bytes)
+    }
+}

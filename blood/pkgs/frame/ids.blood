@@ -1,0 +1,150 @@
+/// Stable non-zero identities shared by timing, lease, encoded and preview contracts.
+namespace freemix.frame
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FrameIdError {
+    Zero
+}
+
+/// Non-zero identity of a bridge connection.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct BridgeId { pub value: u64 }
+
+pub fn BridgeId.from_u64(value: u64) -> BridgeId fails { FrameIdError } {
+    if value == 0 { fail FrameIdError.Zero }
+    BridgeId { value }
+}
+
+pub fn BridgeId.get(id: BridgeId) -> u64 { id.value }
+
+/// Non-zero identity of a leased or owned media resource.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ResourceId { pub value: u64 }
+
+pub fn ResourceId.from_u64(value: u64) -> ResourceId fails { FrameIdError } {
+    if value == 0 { fail FrameIdError.Zero }
+    ResourceId { value }
+}
+
+pub fn ResourceId.get(id: ResourceId) -> u64 { id.value }
+
+/// Non-zero identity of one synchronization timeline.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct SynchronizationId { pub value: u64 }
+
+pub fn SynchronizationId.from_u64(value: u64) -> SynchronizationId fails { FrameIdError } {
+    if value == 0 { fail FrameIdError.Zero }
+    SynchronizationId { value }
+}
+
+pub fn SynchronizationId.get(id: SynchronizationId) -> u64 { id.value }
+
+/// Non-zero identity of the party responsible for signaling release.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ReleaseOwnerId { pub value: u64 }
+
+pub fn ReleaseOwnerId.from_u64(value: u64) -> ReleaseOwnerId fails { FrameIdError } {
+    if value == 0 { fail FrameIdError.Zero }
+    ReleaseOwnerId { value }
+}
+
+pub fn ReleaseOwnerId.get(id: ReleaseOwnerId) -> u64 { id.value }
+
+/// Non-zero identity of a media clock domain.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ClockDomainId { pub value: u64 }
+
+pub fn ClockDomainId.from_u64(value: u64) -> ClockDomainId fails { FrameIdError } {
+    if value == 0 { fail FrameIdError.Zero }
+    ClockDomainId { value }
+}
+
+pub fn ClockDomainId.get(id: ClockDomainId) -> u64 { id.value }
+
+/// Per-clock-domain sample or frame sequence number (zero allowed).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct SequenceNumber { pub value: u64 = 0 }
+
+pub fn SequenceNumber.new(value: u64) -> SequenceNumber { SequenceNumber { value } }
+pub fn SequenceNumber.get(seq: SequenceNumber) -> u64 { seq.value }
+
+pub fn SequenceNumber.checked_next(seq: SequenceNumber) -> Option<SequenceNumber> {
+    if seq.value == std.u64.MAX { .None } else { .Some(SequenceNumber { value: seq.value + 1 }) }
+}
+
+/// Non-zero identity of an encoded elementary stream within a configuration.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct StreamId { pub value: u64 }
+
+pub fn StreamId.from_u64(value: u64) -> StreamId fails { FrameIdError } {
+    if value == 0 { fail FrameIdError.Zero }
+    StreamId { value }
+}
+
+pub fn StreamId.get(id: StreamId) -> u64 { id.value }
+
+/// Non-zero codec configuration generation used to invalidate stale packets.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct CodecConfigGeneration { pub value: u64 }
+
+pub fn CodecConfigGeneration.from_u64(value: u64) -> CodecConfigGeneration fails { FrameIdError } {
+    if value == 0 { fail FrameIdError.Zero }
+    CodecConfigGeneration { value }
+}
+
+pub fn CodecConfigGeneration.get(gen: CodecConfigGeneration) -> u64 { gen.value }
+
+/// Stable identity for one local-preview stream subscription.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct PreviewStreamId { pub value: u64 }
+
+pub fn PreviewStreamId.from_u64(value: u64) -> PreviewStreamId fails { FrameIdError } {
+    if value == 0 { fail FrameIdError.Zero }
+    PreviewStreamId { value }
+}
+
+pub fn PreviewStreamId.get(id: PreviewStreamId) -> u64 { id.value }
+
+/// Stable identity for one running media-engine instance.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct EngineInstanceId { pub value: u64 }
+
+pub fn EngineInstanceId.from_u64(value: u64) -> EngineInstanceId fails { FrameIdError } {
+    if value == 0 { fail FrameIdError.Zero }
+    EngineInstanceId { value }
+}
+
+pub fn EngineInstanceId.get(id: EngineInstanceId) -> u64 { id.value }
+
+/// Opaque registration token for a physical adapter, not a native handle.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct PhysicalAdapterToken { pub value: u64 }
+
+pub fn PhysicalAdapterToken.from_u64(value: u64) -> PhysicalAdapterToken fails { FrameIdError } {
+    if value == 0 { fail FrameIdError.Zero }
+    PhysicalAdapterToken { value }
+}
+
+pub fn PhysicalAdapterToken.get(token: PhysicalAdapterToken) -> u64 { token.value }
+
+/// Stable identity for one local-preview lease.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct PreviewLeaseId { pub value: u64 }
+
+pub fn PreviewLeaseId.from_u64(value: u64) -> PreviewLeaseId fails { FrameIdError } {
+    if value == 0 { fail FrameIdError.Zero }
+    PreviewLeaseId { value }
+}
+
+pub fn PreviewLeaseId.get(id: PreviewLeaseId) -> u64 { id.value }
+
+/// Opaque registration for a duplicated OS-handle reference.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct OsHandleReferenceId { pub value: u64 }
+
+pub fn OsHandleReferenceId.from_u64(value: u64) -> OsHandleReferenceId fails { FrameIdError } {
+    if value == 0 { fail FrameIdError.Zero }
+    OsHandleReferenceId { value }
+}
+
+pub fn OsHandleReferenceId.get(id: OsHandleReferenceId) -> u64 { id.value }

@@ -1,0 +1,142 @@
+/// Bounded input queues with drop-oldest, drop-newest, and reject-producer policies.
+namespace freemix.scheduler
+
+@derive(Copy, Eq, Show)
+pub enum QueuePolicy {
+    DropOldest
+    DropNewest
+    BlockProducer
+}
+
+@derive(Copy, Eq, Show)
+pub enum QueueConfigError {
+    ZeroCapacity
+    DuplicateInput
+}
+
+@derive(Eq, Show)
+pub enum QueuePush<T> {
+    Enqueued { dropped: Option<T> }
+    DroppedNewest(T)
+}
+
+pub fn QueuePush.dropped<T>(p: QueuePush<T>) -> bool {
+    match p {
+        .Enqueued { dropped } => dropped is .Some(_),
+        .DroppedNewest(_) => true
+    }
+}
+
+@derive(Eq, Show)
+pub enum InputQueueError<T> {
+    UnknownInput(T)
+    WouldBlock(T)
+}
+
+pub struct BoundedQueue<T> {
+    pub capacity: u64
+    pub policy: QueuePolicy
+    pub items: Vec<T>
+}
+
+/// Creates a bounded queue.
+pub fn BoundedQueue.new<T>(capacity: u64, policy: QueuePolicy) -> BoundedQueue<T> fails { QueueConfigError } {
+    if capacity == 0 {
+        fail QueueConfigError.ZeroCapacity
+    }
+    BoundedQueue { capacity, policy, items: Vec.new<T>() }
+}
+
+pub fn BoundedQueue.capacity<T>(q: BoundedQueue<T>) -> u64 { q.capacity }
+pub fn BoundedQueue.len<T>(q: BoundedQueue<T>) -> u64 { q.items.len() }
+pub fn BoundedQueue.is_empty<T>(q: BoundedQueue<T>) -> bool { q.items.len() == 0 }
+
+pub fn BoundedQueue.pop<T>(mut q: BoundedQueue<T>) -> Option<T> {
+    if q.items.len() == 0 {
+        return Option.None
+    }
+    try { Option.Some(q.items.remove(0)?) } catch { std.NotFound {} => Option.None }
+}
+
+/// Enqueues an item according to the configured overflow policy.
+pub fn BoundedQueue.push<T>(mut q: BoundedQueue<T>, move item: T) -> Result<QueuePush<T>, InputQueueError<T>> {
+    if q.items.len() < q.capacity {
+        q.items.push(item)
+        Result.Ok(QueuePush.Enqueued { dropped: Option.None })
+    } else {
+        match q.policy {
+            .DropOldest => {
+                let dropped = q.pop()
+                q.items.push(item)
+                Result.Ok(QueuePush.Enqueued { dropped })
+            }
+            .DropNewest => Result.Ok(QueuePush.DroppedNewest(item)),
+            .BlockProducer => Result.Err(InputQueueError.WouldBlock(item)),
+        }
+    }
+}
+
+pub struct InputQueues<I, T> {
+    pub queues: Vec<(I, BoundedQueue<T>)>
+}
+
+pub fn InputQueues.new<I, T>() -> InputQueues<I, T> {
+    InputQueues { queues: Vec.new<(I, BoundedQueue<T>)>() }
+}
+
+/// Registers one independently bounded input queue.
+pub fn InputQueues.register<I: std.Clone + std.Eq, T>(
+    mut qs: InputQueues<I, T>,
+    input: I,
+    capacity: u64,
+    policy: QueuePolicy,
+) -> () fails { QueueConfigError } {
+    let i: u64 = 0
+    while i < qs.queues.len() {
+        if qs.queues[i].0 == input {
+            fail QueueConfigError.DuplicateInput
+        }
+        i += 1
+    }
+    let queue = BoundedQueue.new<T>(capacity, policy)?
+    qs.queues.push((input.clone(), queue))
+    ()
+}
+
+/// Pushes a frame into its input queue.
+pub fn InputQueues.push<I: std.Clone + std.Eq, T>(
+    mut qs: InputQueues<I, T>,
+    input: I,
+    move item: T,
+) -> Result<QueuePush<T>, InputQueueError<T>> {
+    let i: u64 = 0
+    while i < qs.queues.len() {
+        if qs.queues[i].0 == input {
+            return qs.queues[i].1.push(item)
+        }
+        i += 1
+    }
+    Result.Err(InputQueueError.UnknownInput(item))
+}
+
+pub fn InputQueues.pop<I: std.Clone + std.Eq, T>(mut qs: InputQueues<I, T>, input: I) -> Option<T> {
+    let i: u64 = 0
+    while i < qs.queues.len() {
+        if qs.queues[i].0 == input {
+            return qs.queues[i].1.pop()
+        }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn InputQueues.len<I: std.Clone + std.Eq, T>(qs: InputQueues<I, T>, input: I) -> Option<u64> {
+    let i: u64 = 0
+    while i < qs.queues.len() {
+        if qs.queues[i].0 == input {
+            return Option.Some(qs.queues[i].1.len())
+        }
+        i += 1
+    }
+    Option.None
+}

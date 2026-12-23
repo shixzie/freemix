@@ -1,0 +1,841 @@
+namespace freemix.audio
+
+// SDI-style 16-channel embedded audio (SMPTE ST 299-1 model): four groups of
+// four channels (two AES3 stereo pairs per group), mono/stereo/channel-mapping
+// extraction and insertion, group enable/insert routing, per-channel mute/gain
+// trims, and layout-preserving de-embed/embed roundtrips.
+//
+// Slot numbering is one-based group 1..=4 and channel 1..=4; slot index is
+// zero-based `(group - 1) * 4 + (channel - 1)` in `0..16`. Buffers are planar
+// (channel-major): channel `c` occupies `[c * frames .. (c + 1) * frames]`.
+//
+// Ported from FreeMix `crates/media/fm-audio/src/embedded_audio.rs` and
+// `channel_mapping.rs`.
+
+// Number of embedded audio groups (SDI/HDMI 4x4).
+pub const EMBEDDED_AUDIO_GROUPS: u64 = 4
+/// Channels per embedded group.
+pub const EMBEDDED_AUDIO_CHANNELS_PER_GROUP: u64 = 4
+/// Stereo pairs per embedded group.
+pub const EMBEDDED_AUDIO_PAIRS_PER_GROUP: u64 = 2
+/// Total embedded channel slots.
+pub const EMBEDDED_AUDIO_CHANNELS: u64 = 16
+/// Largest mapping side channel count.
+pub const EMBEDDED_AUDIO_MAX_CHANNELS: u64 = 16
+/// Maximum frames per block operation.
+pub const EMBEDDED_AUDIO_MAX_FRAMES: u64 = 65_536
+/// Maximum routes in one channel mapping.
+pub const EMBEDDED_AUDIO_MAX_ROUTES: u64 = 256
+/// Minimum embedded trim gain in milli-dB.
+pub const EMBEDDED_AUDIO_MIN_GAIN_MILLIDB: i64 = -96_000
+/// Maximum embedded trim gain in milli-dB.
+pub const EMBEDDED_AUDIO_MAX_GAIN_MILLIDB: i64 = 12_000
+
+/// Errors returned by embedded audio and channel mapping operations.
+@derive(Eq, Show)
+pub enum EmbeddedAudioError {
+    InvalidGroup { group: u64 }
+    InvalidChannel { channel: u64 }
+    InvalidPair { pair: u64 }
+    SlotOutOfRange { index: u64 }
+    SourceChannelsOutOfRange { channels: u64 }
+    DestinationChannelsOutOfRange { channels: u64 }
+    ChannelCountOutOfRange { channels: u64, maximum: u64 }
+    LayoutChannelsMismatch { layout_channels: u64, channels: u64 }
+    TooManyRoutes { actual: u64, maximum: u64 }
+    RouteSourceOutOfRange { route: u64, source: u64 }
+    RouteDestinationOutOfRange { route: u64, destination: u64 }
+    DuplicateRoute { source: u64, destination: u64 }
+    InvalidCoefficient { route: u64 }
+    NonFiniteInput { channel: u64, sample: u64 }
+    NonFiniteOutput { channel: u64, sample: u64 }
+    SampleCountMismatch { samples: u64, channels: u64 }
+    FramesOutOfRange { frames: u64, maximum: u64 }
+    BufferLengthMismatch { expected: u64, actual: u64 }
+    PermutationLengthMismatch { expected: u64, actual: u64 }
+    PermutationSourceOutOfRange { destination: u64, source: u64 }
+    PermutationDuplicateSource { source: u64 }
+    UnknownAssignment { index: u64 }
+    AssignmentOverflow { first_slot: u64, channels: u64 }
+    AssignmentMisaligned { first_slot: u64 }
+    AssignmentOverlap { slot: u64 }
+    MappingChannelMismatch { expected: u64, actual: u64 }
+    InvalidGain { millidb: i64 }
+}
+
+/// One embedded channel slot: group 1..=4, channel 1..=4.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct EmbeddedAudioSlot {
+    pub group: u64
+    pub channel: u64
+}
+
+pub fn EmbeddedAudioSlot.new(group: u64, channel: u64) -> EmbeddedAudioSlot fails { EmbeddedAudioError } {
+    if group < 1 || group > EMBEDDED_AUDIO_GROUPS {
+        fail EmbeddedAudioError.InvalidGroup { group: group }
+    }
+    if channel < 1 || channel > EMBEDDED_AUDIO_CHANNELS_PER_GROUP {
+        fail EmbeddedAudioError.InvalidChannel { channel: channel }
+    }
+    EmbeddedAudioSlot { group: group, channel: channel }
+}
+
+pub fn EmbeddedAudioSlot.from_index(index: u64) -> Option<EmbeddedAudioSlot> {
+    if index >= EMBEDDED_AUDIO_CHANNELS { return .None }
+    .Some(EmbeddedAudioSlot {
+        group: index / EMBEDDED_AUDIO_CHANNELS_PER_GROUP + 1,
+        channel: index % EMBEDDED_AUDIO_CHANNELS_PER_GROUP + 1,
+    })
+}
+
+pub fn EmbeddedAudioSlot.index(s: EmbeddedAudioSlot) -> u64 {
+    (s.group - 1) * EMBEDDED_AUDIO_CHANNELS_PER_GROUP + (s.channel - 1)
+}
+
+pub fn EmbeddedAudioSlot.group(s: EmbeddedAudioSlot) -> u64 { s.group }
+
+pub fn EmbeddedAudioSlot.channel(s: EmbeddedAudioSlot) -> u64 { s.channel }
+
+pub fn EmbeddedAudioSlot.pair(s: EmbeddedAudioSlot) -> EmbeddedAudioPair {
+    EmbeddedAudioPair { group: s.group, pair: (s.channel + 1) / 2 }
+}
+
+/// One embedded stereo pair: group 1..=4, pair 1..=2.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct EmbeddedAudioPair {
+    pub group: u64
+    pub pair: u64
+}
+
+pub fn EmbeddedAudioPair.new(group: u64, pair: u64) -> EmbeddedAudioPair fails { EmbeddedAudioError } {
+    if group < 1 || group > EMBEDDED_AUDIO_GROUPS {
+        fail EmbeddedAudioError.InvalidGroup { group: group }
+    }
+    if pair < 1 || pair > EMBEDDED_AUDIO_PAIRS_PER_GROUP {
+        fail EmbeddedAudioError.InvalidPair { pair: pair }
+    }
+    EmbeddedAudioPair { group: group, pair: pair }
+}
+
+pub fn EmbeddedAudioPair.left(p: EmbeddedAudioPair) -> EmbeddedAudioSlot {
+    EmbeddedAudioSlot { group: p.group, channel: p.pair * 2 - 1 }
+}
+
+pub fn EmbeddedAudioPair.right(p: EmbeddedAudioPair) -> EmbeddedAudioSlot {
+    EmbeddedAudioSlot { group: p.group, channel: p.pair * 2 }
+}
+
+pub fn EmbeddedAudioPair.left_index(p: EmbeddedAudioPair) -> u64 {
+    EmbeddedAudioSlot.index(EmbeddedAudioPair.left(p))
+}
+
+pub fn EmbeddedAudioPair.right_index(p: EmbeddedAudioPair) -> u64 {
+    EmbeddedAudioSlot.index(EmbeddedAudioPair.right(p))
+}
+
+priv fn embedded_audio_check_frames(frames: u64) -> () fails { EmbeddedAudioError } {
+    if frames > EMBEDDED_AUDIO_MAX_FRAMES {
+        fail EmbeddedAudioError.FramesOutOfRange { frames: frames, maximum: EMBEDDED_AUDIO_MAX_FRAMES }
+    }
+}
+
+priv fn embedded_audio_check_planes(buffer_len: u64, channels: u64, frames: u64) -> () fails { EmbeddedAudioError } {
+    let expected = channels * frames
+    if buffer_len != expected {
+        fail EmbeddedAudioError.BufferLengthMismatch { expected: expected, actual: buffer_len }
+    }
+}
+
+/// Copy one embedded slot into a mono planar buffer.
+pub fn embedded_audio_deembed_slot(
+    embedded: [f32],
+    frames: u64,
+    slot: EmbeddedAudioSlot,
+    mut output: [f32],
+) -> () fails { EmbeddedAudioError } {
+    embedded_audio_check_frames(frames)?
+    embedded_audio_check_planes(embedded.len(), EMBEDDED_AUDIO_CHANNELS, frames)?
+    embedded_audio_check_planes(output.len(), 1, frames)?
+    let base = EmbeddedAudioSlot.index(slot) * frames
+    for f in 0..frames { output[f] = embedded[base + f] }
+}
+
+/// Copy one stereo pair into `[left plane, right plane]`.
+pub fn embedded_audio_deembed_pair(
+    embedded: [f32],
+    frames: u64,
+    pair: EmbeddedAudioPair,
+    mut output: [f32],
+) -> () fails { EmbeddedAudioError } {
+    embedded_audio_check_frames(frames)?
+    embedded_audio_check_planes(embedded.len(), EMBEDDED_AUDIO_CHANNELS, frames)?
+    embedded_audio_check_planes(output.len(), 2, frames)?
+    let left_base = EmbeddedAudioPair.left_index(pair) * frames
+    let right_base = EmbeddedAudioPair.right_index(pair) * frames
+    for f in 0..frames {
+        output[f] = embedded[left_base + f]
+        output[frames + f] = embedded[right_base + f]
+    }
+}
+
+/// Copy all four channels of one embedded group into a four-plane buffer.
+pub fn embedded_audio_deembed_group(
+    embedded: [f32],
+    frames: u64,
+    group: u64,
+    mut output: [f32],
+) -> () fails { EmbeddedAudioError } {
+    if group < 1 || group > EMBEDDED_AUDIO_GROUPS {
+        fail EmbeddedAudioError.InvalidGroup { group: group }
+    }
+    embedded_audio_check_frames(frames)?
+    embedded_audio_check_planes(embedded.len(), EMBEDDED_AUDIO_CHANNELS, frames)?
+    embedded_audio_check_planes(output.len(), EMBEDDED_AUDIO_CHANNELS_PER_GROUP, frames)?
+    let first_slot = (group - 1) * EMBEDDED_AUDIO_CHANNELS_PER_GROUP
+    for offset in 0..EMBEDDED_AUDIO_CHANNELS_PER_GROUP {
+        let src_base = (first_slot + offset) * frames
+        let dst_base = offset * frames
+        for f in 0..frames {
+            output[dst_base + f] = embedded[src_base + f]
+        }
+    }
+}
+
+/// Copy a mono planar source into one embedded slot (other slots untouched).
+pub fn embedded_audio_embed_slot(
+    source: [f32],
+    frames: u64,
+    slot: EmbeddedAudioSlot,
+    mut embedded: [f32],
+) -> () fails { EmbeddedAudioError } {
+    embedded_audio_check_frames(frames)?
+    embedded_audio_check_planes(source.len(), 1, frames)?
+    embedded_audio_check_planes(embedded.len(), EMBEDDED_AUDIO_CHANNELS, frames)?
+    let base = EmbeddedAudioSlot.index(slot) * frames
+    for f in 0..frames { embedded[base + f] = source[f] }
+}
+
+/// Copy a stereo planar source `[left plane, right plane]` into one pair.
+pub fn embedded_audio_embed_pair(
+    source: [f32],
+    frames: u64,
+    pair: EmbeddedAudioPair,
+    mut embedded: [f32],
+) -> () fails { EmbeddedAudioError } {
+    embedded_audio_check_frames(frames)?
+    embedded_audio_check_planes(source.len(), 2, frames)?
+    embedded_audio_check_planes(embedded.len(), EMBEDDED_AUDIO_CHANNELS, frames)?
+    let left_base = EmbeddedAudioPair.left_index(pair) * frames
+    let right_base = EmbeddedAudioPair.right_index(pair) * frames
+    for f in 0..frames {
+        embedded[left_base + f] = source[f]
+        embedded[right_base + f] = source[frames + f]
+    }
+}
+
+/// Copy a four-plane group source into the four slots of one group.
+pub fn embedded_audio_embed_group(
+    source: [f32],
+    frames: u64,
+    group: u64,
+    mut embedded: [f32],
+) -> () fails { EmbeddedAudioError } {
+    if group < 1 || group > EMBEDDED_AUDIO_GROUPS {
+        fail EmbeddedAudioError.InvalidGroup { group: group }
+    }
+    embedded_audio_check_frames(frames)?
+    embedded_audio_check_planes(source.len(), EMBEDDED_AUDIO_CHANNELS_PER_GROUP, frames)?
+    embedded_audio_check_planes(embedded.len(), EMBEDDED_AUDIO_CHANNELS, frames)?
+    let first_slot = (group - 1) * EMBEDDED_AUDIO_CHANNELS_PER_GROUP
+    for offset in 0..EMBEDDED_AUDIO_CHANNELS_PER_GROUP {
+        let src_base = offset * frames
+        let dst_base = (first_slot + offset) * frames
+        for f in 0..frames {
+            embedded[dst_base + f] = source[src_base + f]
+        }
+    }
+}
+
+/// One explicit source-to-destination crosspoint route.
+@derive(Copy, Show)
+pub struct EmbeddedChannelRoute {
+    pub source: u64
+    pub destination: u64
+    pub coefficient: f32
+}
+
+/// Explicit, validated cross-point channel mapping (permutation / fan-out /
+/// mixing). Routes are sorted by destination then source so accumulation order
+/// is deterministic; destinations without routes are silent.
+pub struct EmbeddedChannelMapping {
+    source_channels: u64,
+    destination_channels: u64,
+    routes: Vec<EmbeddedChannelRoute>,
+}
+
+pub fn EmbeddedChannelMapping.new(
+    source_channels: u64,
+    destination_channels: u64,
+    routes: [EmbeddedChannelRoute],
+) -> EmbeddedChannelMapping fails { EmbeddedAudioError } {
+    if source_channels == 0 || source_channels > EMBEDDED_AUDIO_MAX_CHANNELS {
+        fail EmbeddedAudioError.SourceChannelsOutOfRange { channels: source_channels }
+    }
+    if destination_channels == 0 || destination_channels > EMBEDDED_AUDIO_MAX_CHANNELS {
+        fail EmbeddedAudioError.DestinationChannelsOutOfRange { channels: destination_channels }
+    }
+    if routes.len() > EMBEDDED_AUDIO_MAX_ROUTES {
+        fail EmbeddedAudioError.TooManyRoutes { actual: routes.len(), maximum: EMBEDDED_AUDIO_MAX_ROUTES }
+    }
+    let out: Vec<EmbeddedChannelRoute> = Vec.with_capacity(routes.len())
+    for r in 0..routes.len() {
+        let route = routes[r]
+        if route.source >= source_channels {
+            fail EmbeddedAudioError.RouteSourceOutOfRange { route: r, source: route.source }
+        }
+        if route.destination >= destination_channels {
+            fail EmbeddedAudioError.RouteDestinationOutOfRange { route: r, destination: route.destination }
+        }
+        if !std.f32.is_finite(route.coefficient) {
+            fail EmbeddedAudioError.InvalidCoefficient { route: r }
+        }
+        for prev in 0..r {
+            let existing = routes[prev]
+            if existing.source == route.source && existing.destination == route.destination {
+                fail EmbeddedAudioError.DuplicateRoute { source: route.source, destination: route.destination }
+            }
+        }
+        out.push(route)
+    }
+    // Stable insertion sort by (destination, source).
+    let i_start: u64 = 1
+    let i = i_start
+    while i < out.len() {
+        let key = out[i]
+        let j = i
+        while j > 0 {
+            let prev = out[j - 1]
+            if prev.destination > key.destination || (prev.destination == key.destination && prev.source > key.source) {
+                out[j] = prev
+                j -= 1
+            } else {
+                break
+            }
+        }
+        out[j] = key
+        i += 1
+    }
+    EmbeddedChannelMapping {
+        source_channels: source_channels,
+        destination_channels: destination_channels,
+        routes: out,
+    }
+}
+
+/// 1:1 identity map for `channels` channels.
+pub fn EmbeddedChannelMapping.identity(channels: u64) -> EmbeddedChannelMapping fails { EmbeddedAudioError } {
+    let routes: Vec<EmbeddedChannelRoute> = Vec.with_capacity(channels)
+    for c in 0..channels {
+        routes.push(EmbeddedChannelRoute { source: c, destination: c, coefficient: 1.0 })
+    }
+    EmbeddedChannelMapping.new(channels, channels, routes)?
+}
+
+/// 1:1 permutation map: destination `d` receives source `permutation[d]`.
+/// The destination length must match the permutation length and every source
+/// must appear exactly once (bijection).
+pub fn EmbeddedChannelMapping.permutation(
+    source_channels: u64,
+    destination_channels: u64,
+    permutation: [u64],
+) -> EmbeddedChannelMapping fails { EmbeddedAudioError } {
+    if permutation.len() != destination_channels {
+        fail EmbeddedAudioError.PermutationLengthMismatch { expected: destination_channels, actual: permutation.len() }
+    }
+    let routes: Vec<EmbeddedChannelRoute> = Vec.with_capacity(destination_channels)
+    for d in 0..destination_channels {
+        let src = permutation[d]
+        if src >= source_channels {
+            fail EmbeddedAudioError.PermutationSourceOutOfRange { destination: d, source: src }
+        }
+        for prev in 0..d {
+            if permutation[prev] == src {
+                fail EmbeddedAudioError.PermutationDuplicateSource { source: src }
+            }
+        }
+        routes.push(EmbeddedChannelRoute { source: src, destination: d, coefficient: 1.0 })
+    }
+    EmbeddedChannelMapping.new(source_channels, destination_channels, routes)?
+}
+
+/// Source channel count of the mapping.
+pub fn EmbeddedChannelMapping.source_channels(m: EmbeddedChannelMapping) -> u64 { m.source_channels }
+
+/// Destination channel count of the mapping.
+pub fn EmbeddedChannelMapping.destination_channels(m: EmbeddedChannelMapping) -> u64 { m.destination_channels }
+
+/// Number of explicit routes.
+pub fn EmbeddedChannelMapping.route_count(m: EmbeddedChannelMapping) -> u64 { m.routes.len() }
+
+/// Route at sorted index `i`, if any.
+pub fn EmbeddedChannelMapping.route(m: EmbeddedChannelMapping, i: u64) -> Option<EmbeddedChannelRoute> {
+    if i >= m.routes.len() { return .None }
+    .Some(m.routes[i])
+}
+
+/// Copy of the sorted route list.
+pub fn EmbeddedChannelMapping.routes(m: EmbeddedChannelMapping) -> Vec<EmbeddedChannelRoute> {
+    let out: Vec<EmbeddedChannelRoute> = Vec.with_capacity(m.routes.len())
+    for i in 0..m.routes.len() { out.push(m.routes[i]) }
+    out
+}
+
+/// Map planar source planes into planar output planes. Unmapped destinations
+/// are zeroed. The output is left untouched on any validation failure.
+pub fn EmbeddedChannelMapping.map_into(
+    m: EmbeddedChannelMapping,
+    input: [f32],
+    frames: u64,
+    mut output: [f32],
+) -> () fails { EmbeddedAudioError } {
+    embedded_audio_check_frames(frames)?
+    embedded_audio_check_planes(input.len(), m.source_channels, frames)?
+    embedded_audio_check_planes(output.len(), m.destination_channels, frames)?
+    for c in 0..m.source_channels {
+        let base = c * frames
+        for f in 0..frames {
+            let v = input[base + f]
+            if !std.f32.is_finite(v) {
+                fail EmbeddedAudioError.NonFiniteInput { channel: c, sample: f }
+            }
+        }
+    }
+    let total = m.destination_channels * frames
+    let rendered: Vec<f32> = Vec.filled(total, 0.0f32)
+    for r in 0..m.routes.len() {
+        let route = m.routes[r]
+        let src_base = route.source * frames
+        let dst_base = route.destination * frames
+        for f in 0..frames {
+            let v = rendered[dst_base + f] + input[src_base + f] * route.coefficient
+            if !std.f32.is_finite(v) {
+                fail EmbeddedAudioError.NonFiniteOutput { channel: route.destination, sample: f }
+            }
+            rendered[dst_base + f] = v
+        }
+    }
+    for i in 0..total { output[i] = rendered[i] }
+}
+
+/// Allocate a new planar output block and map into it.
+pub fn EmbeddedChannelMapping.map(
+    m: EmbeddedChannelMapping,
+    input: [f32],
+    frames: u64,
+) -> Vec<f32> fails { EmbeddedAudioError } {
+    let out: Vec<f32> = Vec.filled(m.destination_channels * frames, 0.0f32)
+    EmbeddedChannelMapping.map_into(m, input, frames, mut out)?
+    out
+}
+
+/// One layout assignment into consecutive embedded slots.
+@derive(Copy, Show)
+pub struct EmbeddedAudioAssignment {
+    pub layout: freemix.types.ChannelLayout
+    /// Resolved channel count for the assignment (layout channels, or the
+    /// explicit count for `Custom`).
+    pub channels: u64
+    pub first: EmbeddedAudioSlot
+}
+
+priv fn embedded_assignment_channels(layout: freemix.types.ChannelLayout, channels: u64) -> u64 fails { EmbeddedAudioError } {
+    if layout is .Custom {
+        if channels == 0 || channels > EMBEDDED_AUDIO_CHANNELS {
+            fail EmbeddedAudioError.ChannelCountOutOfRange { channels: channels, maximum: EMBEDDED_AUDIO_CHANNELS }
+        }
+        channels
+    } else {
+        let standard = layout.channels()
+        if channels != 0 && channels != standard {
+            fail EmbeddedAudioError.LayoutChannelsMismatch { layout_channels: standard, channels: channels }
+        }
+        standard
+    }
+}
+
+/// 16-slot embedding plan recording which layout occupies which slots so
+/// de-embedding restores the original layout order. Multichannel assignments
+/// must start on a pair boundary (even zero-based slot) so stereo pairs never
+/// straddle AES3 pairs; mono may use any slot; assignments may not overlap.
+pub struct EmbeddedAudioMap {
+    assignments: Vec<EmbeddedAudioAssignment>,
+    occupied: [bool; 16]
+}
+
+pub fn EmbeddedAudioMap.new() -> EmbeddedAudioMap {
+    EmbeddedAudioMap {
+        assignments: Vec.with_capacity(16),
+        occupied: [false; 16],
+    }
+}
+
+pub fn EmbeddedAudioMap.assign(
+    mut m: EmbeddedAudioMap,
+    layout: freemix.types.ChannelLayout,
+    channels: u64,
+    first: EmbeddedAudioSlot,
+) -> u64 fails { EmbeddedAudioError } {
+    let count = embedded_assignment_channels(layout, channels)?
+    let start = EmbeddedAudioSlot.index(first)
+    let end = start + count
+    if end > EMBEDDED_AUDIO_CHANNELS {
+        fail EmbeddedAudioError.AssignmentOverflow { first_slot: start, channels: count }
+    }
+    if count > 1 && start % 2 != 0 {
+        fail EmbeddedAudioError.AssignmentMisaligned { first_slot: start }
+    }
+    for slot in start..end {
+        if m.occupied[slot] {
+            fail EmbeddedAudioError.AssignmentOverlap { slot: slot }
+        }
+    }
+    for slot in start..end { m.occupied[slot] = true }
+    let index = m.assignments.len()
+    m.assignments.push(EmbeddedAudioAssignment { layout: layout, channels: count, first: first })
+    index
+}
+
+pub fn EmbeddedAudioMap.assignment_count(m: EmbeddedAudioMap) -> u64 { m.assignments.len() }
+
+pub fn EmbeddedAudioMap.assignment(m: EmbeddedAudioMap, index: u64) -> Option<EmbeddedAudioAssignment> {
+    if index >= m.assignments.len() { return .None }
+    .Some(m.assignments[index])
+}
+
+pub fn EmbeddedAudioMap.assignments(m: EmbeddedAudioMap) -> Vec<EmbeddedAudioAssignment> {
+    let out: Vec<EmbeddedAudioAssignment> = Vec.with_capacity(m.assignments.len())
+    for i in 0..m.assignments.len() { out.push(m.assignments[i]) }
+    out
+}
+
+pub fn EmbeddedAudioMap.slot_assigned(m: EmbeddedAudioMap, slot: u64) -> bool {
+    if slot >= EMBEDDED_AUDIO_CHANNELS { return false }
+    m.occupied[slot]
+}
+
+/// Copy source planes (in the assignment's layout order) into their embedded
+/// slots. Other slots are untouched.
+pub fn EmbeddedAudioMap.embed(
+    m: EmbeddedAudioMap,
+    assignment_index: u64,
+    source: [f32],
+    frames: u64,
+    mut embedded: [f32],
+) -> () fails { EmbeddedAudioError } {
+    let entry = match EmbeddedAudioMap.assignment(m, assignment_index) {
+        .Some(a) => a,
+        .None => fail EmbeddedAudioError.UnknownAssignment { index: assignment_index },
+    }
+    embedded_audio_check_frames(frames)?
+    embedded_audio_check_planes(source.len(), entry.channels, frames)?
+    embedded_audio_check_planes(embedded.len(), EMBEDDED_AUDIO_CHANNELS, frames)?
+    let first_slot = EmbeddedAudioSlot.index(entry.first)
+    for c in 0..entry.channels {
+        let src_base = c * frames
+        let dst_base = (first_slot + c) * frames
+        for f in 0..frames {
+            let v = source[src_base + f]
+            if !std.f32.is_finite(v) {
+                fail EmbeddedAudioError.NonFiniteInput { channel: c, sample: f }
+            }
+            embedded[dst_base + f] = v
+        }
+    }
+}
+
+/// Copy an assignment's slots back out in layout order; returns its layout.
+pub fn EmbeddedAudioMap.deembed(
+    m: EmbeddedAudioMap,
+    assignment_index: u64,
+    embedded: [f32],
+    frames: u64,
+    mut output: [f32],
+) -> freemix.types.ChannelLayout fails { EmbeddedAudioError } {
+    let entry = match EmbeddedAudioMap.assignment(m, assignment_index) {
+        .Some(a) => a,
+        .None => fail EmbeddedAudioError.UnknownAssignment { index: assignment_index },
+    }
+    embedded_audio_check_frames(frames)?
+    embedded_audio_check_planes(embedded.len(), EMBEDDED_AUDIO_CHANNELS, frames)?
+    embedded_audio_check_planes(output.len(), entry.channels, frames)?
+    let first_slot = EmbeddedAudioSlot.index(entry.first)
+    for c in 0..entry.channels {
+        let src_base = (first_slot + c) * frames
+        let dst_base = c * frames
+        for f in 0..frames {
+            let v = embedded[src_base + f]
+            if !std.f32.is_finite(v) {
+                fail EmbeddedAudioError.NonFiniteInput { channel: c, sample: f }
+            }
+            output[dst_base + f] = v
+        }
+    }
+    entry.layout
+}
+
+/// Write +0.0 into every unassigned embedded slot.
+pub fn EmbeddedAudioMap.silence_unassigned(
+    m: EmbeddedAudioMap,
+    mut embedded: [f32],
+    frames: u64,
+) -> () fails { EmbeddedAudioError } {
+    embedded_audio_check_frames(frames)?
+    embedded_audio_check_planes(embedded.len(), EMBEDDED_AUDIO_CHANNELS, frames)?
+    for slot in 0..EMBEDDED_AUDIO_CHANNELS {
+        if !m.occupied[slot] {
+            let base = slot * frames
+            for f in 0..frames { embedded[base + f] = 0.0 }
+        }
+    }
+}
+
+/// Per-embedded-channel trim state.
+@derive(Copy, Eq, Show, std.Json)
+pub struct EmbeddedAudioChannelTrim {
+    pub gain_millidb: i64
+    pub muted: bool
+}
+
+/// Report for one embedded/ strip bridge transfer.
+@derive(Copy, Eq, Show)
+pub struct EmbeddedAudioTransferReport {
+    pub frames: u64
+    pub active_embedded_channels: u64
+    pub active_strip_channels: u64
+    pub muted_slots: u64
+}
+
+/// Routes embedded groups and channel mappings to a mixer strip layout and
+/// back for record/ISO embedded tracks, with per-group enable and per-slot
+/// mute/gain trim.
+pub struct EmbeddedAudioBridge {
+    strip_channels: u64,
+    group_enabled: [bool; 4],
+    trims: [EmbeddedAudioChannelTrim; 16],
+    to_strip: EmbeddedChannelMapping,
+    from_strip: EmbeddedChannelMapping,
+}
+
+priv fn embedded_bridge_identity_routes(source_channels: u64, dest_channels: u64) -> Vec<EmbeddedChannelRoute> {
+    let count = if source_channels < dest_channels { source_channels } else { dest_channels }
+    let routes: Vec<EmbeddedChannelRoute> = Vec.with_capacity(count)
+    for c in 0..count {
+        routes.push(EmbeddedChannelRoute { source: c, destination: c, coefficient: 1.0 })
+    }
+    routes
+}
+
+pub fn EmbeddedAudioBridge.new(strip_channels: u64, group_enabled: [bool; 4]) -> EmbeddedAudioBridge fails { EmbeddedAudioError } {
+    if strip_channels == 0 || strip_channels > EMBEDDED_AUDIO_MAX_CHANNELS {
+        fail EmbeddedAudioError.ChannelCountOutOfRange { channels: strip_channels, maximum: EMBEDDED_AUDIO_MAX_CHANNELS }
+    }
+    let to_routes = embedded_bridge_identity_routes(EMBEDDED_AUDIO_CHANNELS, strip_channels)
+    let from_routes = embedded_bridge_identity_routes(strip_channels, EMBEDDED_AUDIO_CHANNELS)
+    let to_strip = EmbeddedChannelMapping.new(EMBEDDED_AUDIO_CHANNELS, strip_channels, to_routes)?
+    let from_strip = EmbeddedChannelMapping.new(strip_channels, EMBEDDED_AUDIO_CHANNELS, from_routes)?
+    let trims: [EmbeddedAudioChannelTrim; 16] = [
+        EmbeddedAudioChannelTrim { gain_millidb: 0, muted: false },
+        EmbeddedAudioChannelTrim { gain_millidb: 0, muted: false },
+        EmbeddedAudioChannelTrim { gain_millidb: 0, muted: false },
+        EmbeddedAudioChannelTrim { gain_millidb: 0, muted: false },
+        EmbeddedAudioChannelTrim { gain_millidb: 0, muted: false },
+        EmbeddedAudioChannelTrim { gain_millidb: 0, muted: false },
+        EmbeddedAudioChannelTrim { gain_millidb: 0, muted: false },
+        EmbeddedAudioChannelTrim { gain_millidb: 0, muted: false },
+        EmbeddedAudioChannelTrim { gain_millidb: 0, muted: false },
+        EmbeddedAudioChannelTrim { gain_millidb: 0, muted: false },
+        EmbeddedAudioChannelTrim { gain_millidb: 0, muted: false },
+        EmbeddedAudioChannelTrim { gain_millidb: 0, muted: false },
+        EmbeddedAudioChannelTrim { gain_millidb: 0, muted: false },
+        EmbeddedAudioChannelTrim { gain_millidb: 0, muted: false },
+        EmbeddedAudioChannelTrim { gain_millidb: 0, muted: false },
+        EmbeddedAudioChannelTrim { gain_millidb: 0, muted: false },
+    ]
+    EmbeddedAudioBridge {
+        strip_channels: strip_channels,
+        group_enabled: group_enabled,
+        trims: trims,
+        to_strip: to_strip,
+        from_strip: from_strip,
+    }
+}
+
+pub fn EmbeddedAudioBridge.strip_channels(b: EmbeddedAudioBridge) -> u64 { b.strip_channels }
+
+pub fn EmbeddedAudioBridge.set_group_enabled(mut b: EmbeddedAudioBridge, group: u64, enabled: bool) -> () fails { EmbeddedAudioError } {
+    if group < 1 || group > EMBEDDED_AUDIO_GROUPS {
+        fail EmbeddedAudioError.InvalidGroup { group: group }
+    }
+    b.group_enabled[group - 1] = enabled
+}
+
+pub fn EmbeddedAudioBridge.group_enabled(b: EmbeddedAudioBridge, group: u64) -> bool {
+    if group < 1 || group > EMBEDDED_AUDIO_GROUPS { return false }
+    b.group_enabled[group - 1]
+}
+
+pub fn EmbeddedAudioBridge.set_channel_trim(
+    mut b: EmbeddedAudioBridge,
+    slot: EmbeddedAudioSlot,
+    gain_millidb: i64,
+    muted: bool,
+) -> () fails { EmbeddedAudioError } {
+    if gain_millidb < EMBEDDED_AUDIO_MIN_GAIN_MILLIDB || gain_millidb > EMBEDDED_AUDIO_MAX_GAIN_MILLIDB {
+        fail EmbeddedAudioError.InvalidGain { millidb: gain_millidb }
+    }
+    b.trims[EmbeddedAudioSlot.index(slot)] = EmbeddedAudioChannelTrim {
+        gain_millidb: gain_millidb,
+        muted: muted,
+    }
+}
+
+pub fn EmbeddedAudioBridge.channel_trim(b: EmbeddedAudioBridge, slot: EmbeddedAudioSlot) -> EmbeddedAudioChannelTrim {
+    b.trims[EmbeddedAudioSlot.index(slot)]
+}
+
+pub fn EmbeddedAudioBridge.set_to_strip(
+    mut b: EmbeddedAudioBridge,
+    mapping: EmbeddedChannelMapping,
+) -> () fails { EmbeddedAudioError } {
+    if mapping.source_channels != EMBEDDED_AUDIO_CHANNELS || mapping.destination_channels != b.strip_channels {
+        fail EmbeddedAudioError.MappingChannelMismatch { expected: b.strip_channels, actual: mapping.destination_channels }
+    }
+    b.to_strip = mapping.clone()
+}
+
+pub fn EmbeddedAudioBridge.set_to_embedded(
+    mut b: EmbeddedAudioBridge,
+    mapping: EmbeddedChannelMapping,
+) -> () fails { EmbeddedAudioError } {
+    if mapping.source_channels != b.strip_channels || mapping.destination_channels != EMBEDDED_AUDIO_CHANNELS {
+        fail EmbeddedAudioError.MappingChannelMismatch { expected: b.strip_channels, actual: mapping.source_channels }
+    }
+    b.from_strip = mapping.clone()
+}
+
+pub fn EmbeddedAudioBridge.to_strip_mapping(b: EmbeddedAudioBridge) -> EmbeddedChannelMapping {
+    b.to_strip.clone()
+}
+
+pub fn EmbeddedAudioBridge.to_embedded_mapping(b: EmbeddedAudioBridge) -> EmbeddedChannelMapping {
+    b.from_strip.clone()
+}
+
+priv fn embedded_bridge_trim_applied(b: EmbeddedAudioBridge, slot: u64) -> (bool, f32) {
+    let group = slot / EMBEDDED_AUDIO_CHANNELS_PER_GROUP + 1
+    let trim = b.trims[slot]
+    if !b.group_enabled[group - 1] || trim.muted {
+        (false, 0.0)
+    } else {
+        (true, db_to_linear(trim.gain_millidb))
+    }
+}
+
+/// De-embed the 16-channel embedded stream into mixer strip channels through
+/// the configured mapping, applying group enable and per-slot trim.
+pub fn EmbeddedAudioBridge.deembed_to_strip(
+    b: EmbeddedAudioBridge,
+    embedded: [f32],
+    frames: u64,
+    mut strip: [f32],
+) -> EmbeddedAudioTransferReport fails { EmbeddedAudioError } {
+    embedded_audio_check_frames(frames)?
+    embedded_audio_check_planes(embedded.len(), EMBEDDED_AUDIO_CHANNELS, frames)?
+    embedded_audio_check_planes(strip.len(), b.strip_channels, frames)?
+    let total = EMBEDDED_AUDIO_CHANNELS * frames
+    let trimmed: Vec<f32> = Vec.filled(total, 0.0f32)
+    let active_embedded: u64 = 0
+    let muted_slots: u64 = 0
+    for slot in 0..EMBEDDED_AUDIO_CHANNELS {
+        let (active, gain) = embedded_bridge_trim_applied(b, slot)
+        let base = slot * frames
+        if active {
+            active_embedded += 1
+            for f in 0..frames {
+                let v = embedded[base + f]
+                if !std.f32.is_finite(v) {
+                    fail EmbeddedAudioError.NonFiniteInput { channel: slot, sample: f }
+                }
+                trimmed[base + f] = v * gain
+            }
+        } else {
+            muted_slots += 1
+        }
+    }
+    EmbeddedChannelMapping.map_into(b.to_strip, trimmed, frames, mut strip)?
+    let active_strip: u64 = 0
+    for c in 0..b.strip_channels {
+        let any: bool = false
+        let base = c * frames
+        for f in 0..frames {
+            if strip[base + f] != 0.0 { any = true }
+        }
+        if any { active_strip += 1 }
+    }
+    EmbeddedAudioTransferReport {
+        frames: frames,
+        active_embedded_channels: active_embedded,
+        active_strip_channels: active_strip,
+        muted_slots: muted_slots,
+    }
+}
+
+/// Embed mixer strip channels back into the 16-channel embedded stream through
+/// the configured mapping, applying group enable and per-slot trim.
+pub fn EmbeddedAudioBridge.embed_from_strip(
+    b: EmbeddedAudioBridge,
+    strip: [f32],
+    frames: u64,
+    mut embedded: [f32],
+) -> EmbeddedAudioTransferReport fails { EmbeddedAudioError } {
+    embedded_audio_check_frames(frames)?
+    embedded_audio_check_planes(strip.len(), b.strip_channels, frames)?
+    embedded_audio_check_planes(embedded.len(), EMBEDDED_AUDIO_CHANNELS, frames)?
+    let total = EMBEDDED_AUDIO_CHANNELS * frames
+    let mapped: Vec<f32> = Vec.filled(total, 0.0f32)
+    EmbeddedChannelMapping.map_into(b.from_strip, strip, frames, mut mapped)?
+    let active_embedded: u64 = 0
+    let muted_slots: u64 = 0
+    let active_strip: u64 = 0
+    for c in 0..b.strip_channels {
+        let any: bool = false
+        let base = c * frames
+        for f in 0..frames {
+            if strip[base + f] != 0.0 { any = true }
+        }
+        if any { active_strip += 1 }
+    }
+    for slot in 0..EMBEDDED_AUDIO_CHANNELS {
+        let (active, gain) = embedded_bridge_trim_applied(b, slot)
+        let base = slot * frames
+        if active {
+            active_embedded += 1
+            for f in 0..frames {
+                let scaled = mapped[base + f] * gain
+                if !std.f32.is_finite(scaled) {
+                    fail EmbeddedAudioError.NonFiniteOutput { channel: slot, sample: f }
+                }
+                embedded[base + f] = scaled
+            }
+        } else {
+            muted_slots += 1
+            for f in 0..frames { embedded[base + f] = 0.0 }
+        }
+    }
+    EmbeddedAudioTransferReport {
+        frames: frames,
+        active_embedded_channels: active_embedded,
+        active_strip_channels: active_strip,
+        muted_slots: muted_slots,
+    }
+}

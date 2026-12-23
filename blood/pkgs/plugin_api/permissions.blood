@@ -1,0 +1,608 @@
+namespace freemix.plugin_api
+
+/// The current permission manifest schema understood by this package.
+pub const MANIFEST_SCHEMA_VERSION: u32 = 1
+/// Maximum capability entries in a manifest or host grant set.
+pub const MAX_CAPABILITY_GRANTS: u64 = 32
+/// Maximum UTF-8 bytes in a capability resource scope.
+pub const MAX_CAPABILITY_RESOURCE_BYTES: u64 = 256
+/// Maximum rules in one deterministic permission policy.
+pub const MAX_POLICY_RULES: u64 = 256
+
+/// Granular capability families available to a plugin.
+@derive(Copy, Eq, Show)
+pub enum GrantCapability {
+    Filesystem
+    Network
+    Clock
+    Commands
+    Inputs
+    Audio
+    Outputs
+    Memory
+    Process
+    PluginHost
+}
+
+pub fn GrantCapability.code(capability: GrantCapability) -> u64 {
+    match capability {
+        .Filesystem => 1
+        .Network => 2
+        .Clock => 3
+        .Commands => 4
+        .Inputs => 5
+        .Audio => 6
+        .Outputs => 7
+        .Memory => 8
+        .Process => 9
+        .PluginHost => 10
+    }
+}
+
+pub fn GrantCapability.from_code(code: u64) -> Option<GrantCapability> {
+    match code {
+        1 => .Some(.Filesystem)
+        2 => .Some(.Network)
+        3 => .Some(.Clock)
+        4 => .Some(.Commands)
+        5 => .Some(.Inputs)
+        6 => .Some(.Audio)
+        7 => .Some(.Outputs)
+        8 => .Some(.Memory)
+        9 => .Some(.Process)
+        10 => .Some(.PluginHost)
+        _ => .None,
+    }
+}
+
+pub fn GrantCapability.is_known(capability: GrantCapability) -> bool {
+    GrantCapability.code(capability) >= 1 && GrantCapability.code(capability) <= 10
+}
+
+// Filesystem permission bits.
+pub const FILESYSTEM_READ: u32 = 1
+pub const FILESYSTEM_WRITE: u32 = 2
+pub const FILESYSTEM_CREATE: u32 = 4
+// Network permission bits.
+pub const NETWORK_CONNECT: u32 = 1
+pub const NETWORK_LISTEN: u32 = 2
+// Clock permission bits.
+pub const CLOCK_MONOTONIC: u32 = 1
+pub const CLOCK_WALL: u32 = 2
+// Command permission bits.
+pub const COMMANDS_INVOKE: u32 = 1
+pub const COMMANDS_REGISTER: u32 = 2
+// Input capture permission bits.
+pub const INPUTS_READ: u32 = 1
+pub const INPUTS_CONTROL: u32 = 2
+// Audio permission bits.
+pub const AUDIO_CAPTURE: u32 = 1
+pub const AUDIO_PLAYBACK: u32 = 2
+pub const AUDIO_PROCESS: u32 = 4
+// Output permission bits.
+pub const OUTPUTS_OPEN: u32 = 1
+pub const OUTPUTS_WRITE: u32 = 2
+// Memory permission bits.
+pub const MEMORY_ALLOCATE: u32 = 1
+pub const MEMORY_SHARE: u32 = 2
+pub const MEMORY_MAP: u32 = 4
+// Process permission bits.
+pub const PROCESS_SPAWN: u32 = 1
+pub const PROCESS_SIGNAL: u32 = 2
+pub const PROCESS_ISOLATE: u32 = 4
+// Plugin hosting permission bits.
+pub const PLUGIN_LOAD: u32 = 1
+pub const PLUGIN_CALL: u32 = 2
+pub const PLUGIN_REGISTER: u32 = 4
+
+pub fn GrantCapability.allowed_permissions(capability: GrantCapability) -> u32 {
+    match capability {
+        .Filesystem => FILESYSTEM_READ | FILESYSTEM_WRITE | FILESYSTEM_CREATE
+        .Network => NETWORK_CONNECT | NETWORK_LISTEN
+        .Clock => CLOCK_MONOTONIC | CLOCK_WALL
+        .Commands => COMMANDS_INVOKE | COMMANDS_REGISTER
+        .Inputs => INPUTS_READ | INPUTS_CONTROL
+        .Audio => AUDIO_CAPTURE | AUDIO_PLAYBACK | AUDIO_PROCESS
+        .Outputs => OUTPUTS_OPEN | OUTPUTS_WRITE
+        .Memory => MEMORY_ALLOCATE | MEMORY_SHARE | MEMORY_MAP
+        .Process => PROCESS_SPAWN | PROCESS_SIGNAL | PROCESS_ISOLATE
+        .PluginHost => PLUGIN_LOAD | PLUGIN_CALL | PLUGIN_REGISTER
+    }
+}
+
+/// Whether `permissions` is a non-empty subset of the capability's valid bits.
+pub fn GrantCapability.permits(capability: GrantCapability, permissions: u32) -> bool {
+    let allowed = GrantCapability.allowed_permissions(capability)
+    permissions != 0 && (permissions & (permissions ^ allowed)) == 0
+}
+
+/// A scoped capability and its permission bits.
+@derive(Eq, Show)
+pub struct CapabilityGrant {
+    pub capability: GrantCapability,
+    pub permissions: u32,
+    pub resource: str,
+}
+
+pub fn CapabilityGrant.new(
+    capability: GrantCapability,
+    permissions: u32,
+    resource: str,
+) -> CapabilityGrant fails { ApiStatus } {
+    let grant = CapabilityGrant {
+        capability,
+        permissions,
+        resource: resource.clone(),
+    }
+    grant.validate()?
+    grant
+}
+
+pub fn CapabilityGrant.validate(grant: CapabilityGrant) -> () fails { ApiStatus } {
+    if !GrantCapability.permits(grant.capability, grant.permissions) {
+        fail ApiStatus.InvalidArgument
+    }
+    validate_scope(grant.capability, grant.resource, false)?
+}
+
+/// Whether this exact grant includes all permissions and the exact resource of
+/// `requested`. Both sides must be valid, default-deny grants.
+pub fn CapabilityGrant.allows(grant: CapabilityGrant, requested: CapabilityGrant) -> bool {
+    let grant_ok = try { grant.validate()?; true } catch { _ => false }
+    let request_ok = try { requested.validate()?; true } catch { _ => false }
+    grant_ok
+        && request_ok
+        && grant.capability == requested.capability
+        && grant.resource == requested.resource
+        && (grant.permissions & requested.permissions) == requested.permissions
+}
+
+/// A bounded set of exact grants. An empty set is the default: access is denied
+/// unless explicitly granted.
+@derive(Eq, Show)
+pub struct GrantSet { pub grants: Vec<CapabilityGrant> }
+
+pub fn GrantSet.empty() -> GrantSet { GrantSet { grants: Vec.new() } }
+
+pub fn GrantSet.push(mut set: GrantSet, grant: CapabilityGrant) -> () fails { ApiStatus } {
+    grant.validate()?
+    if set.grants.len() >= MAX_CAPABILITY_GRANTS { fail ApiStatus.LimitExceeded }
+    for existing in set.grants {
+        if existing.capability == grant.capability && existing.resource == grant.resource {
+            fail ApiStatus.InvalidArgument
+        }
+    }
+    set.grants.push(grant.clone())
+}
+
+pub fn GrantSet.len(set: GrantSet) -> u64 { set.grants.len() }
+pub fn GrantSet.is_empty(set: GrantSet) -> bool { set.grants.is_empty() }
+
+pub fn GrantSet.validate(set: GrantSet) -> () fails { ApiStatus } {
+    if set.grants.len() > MAX_CAPABILITY_GRANTS { fail ApiStatus.ManifestInvalid }
+    let i: u64 = 0
+    while i < set.grants.len() {
+        let grant = set.grants[i]
+        grant.validate()?
+        let j: u64 = 0
+        while j < i {
+            let earlier = set.grants[j]
+            if earlier.capability == grant.capability && earlier.resource == grant.resource {
+                fail ApiStatus.ManifestInvalid
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+/// Whether any exact entry allows the request.
+pub fn GrantSet.allows(set: GrantSet, requested: CapabilityGrant) -> bool {
+    for grant in set.grants {
+        if CapabilityGrant.allows(grant, requested) { return true }
+    }
+    false
+}
+
+/// Whether every request entry is covered by an explicit exact grant.
+pub fn GrantSet.allows_all(set: GrantSet, requested: GrantSet) -> bool {
+    for request in requested.grants {
+        if !GrantSet.allows(set, request) { return false }
+    }
+    true
+}
+
+/// Explicit allow or deny rule in a deterministic policy.
+@derive(Copy, Eq, Show)
+pub enum PolicyEffect { Allow, Deny }
+
+/// One resource-pattern rule. Wildcard scopes are bounded: filesystem patterns
+/// may end with `/*`, network patterns may use a single leading `*.` host label
+/// and/or port `*`, and token scopes may end with `.*`. No other wildcards are
+/// accepted and matching is linear in scope length.
+@derive(Eq, Show)
+pub struct PolicyRule {
+    pub capability: GrantCapability,
+    pub permissions: u32,
+    pub resource_pattern: str,
+    pub effect: PolicyEffect,
+}
+
+pub fn PolicyRule.new(
+    capability: GrantCapability,
+    permissions: u32,
+    resource_pattern: str,
+    effect: PolicyEffect,
+) -> PolicyRule fails { ApiStatus } {
+    let rule = PolicyRule {
+        capability,
+        permissions,
+        resource_pattern: resource_pattern.clone(),
+        effect,
+    }
+    rule.validate()?
+    rule
+}
+
+pub fn PolicyRule.validate(rule: PolicyRule) -> () fails { ApiStatus } {
+    if !GrantCapability.permits(rule.capability, rule.permissions) {
+        fail ApiStatus.InvalidArgument
+    }
+    validate_scope(rule.capability, rule.resource_pattern, true)?
+}
+
+/// Outcome of evaluating one capability request against a policy.
+@derive(Copy, Eq, Show)
+pub enum PolicyReason { Allow, DefaultDeny, ExplicitDeny, InvalidRequest }
+
+@derive(Eq, Show)
+pub struct PolicyDecision {
+    pub allowed: bool,
+    pub effective_permissions: u32,
+    pub denied_permissions: u32,
+    pub reason: PolicyReason,
+}
+
+/// A deterministic permission policy.
+///
+/// Explicit allow rules union their permission bits. Explicit deny rules
+/// subtract their bits from the union, so a deny always overrides an allow for
+/// the overlapping permission bits. With no matching allow rule the decision
+/// is default-deny. Rules are validated at insertion and kept in order.
+@derive(Eq, Show)
+pub struct PermissionPolicy { pub rules: Vec<PolicyRule> }
+
+pub fn PermissionPolicy.new() -> PermissionPolicy { PermissionPolicy { rules: Vec.new() } }
+
+pub fn PermissionPolicy.add_rule(
+    mut policy: PermissionPolicy,
+    rule: PolicyRule,
+) -> () fails { ApiStatus } {
+    rule.validate()?
+    if policy.rules.len() >= MAX_POLICY_RULES { fail ApiStatus.LimitExceeded }
+    policy.rules.push(rule.clone())
+}
+
+pub fn PermissionPolicy.evaluate(
+    policy: PermissionPolicy,
+    request: CapabilityGrant,
+) -> PolicyDecision {
+    let valid = try { request.validate()?; true } catch { _ => false }
+    if !valid {
+        return PolicyDecision {
+            allowed: false,
+            effective_permissions: 0,
+            denied_permissions: request.permissions,
+            reason: .InvalidRequest,
+        }
+    }
+    let allowed_bits: u32 = 0
+    let denied_bits: u32 = 0
+    for rule in policy.rules {
+        if rule.capability == request.capability
+            && scope_matches(rule.capability, rule.resource_pattern, request.resource)
+        {
+            if rule.effect is .Allow {
+                allowed_bits = allowed_bits | rule.permissions
+            } else {
+                denied_bits = denied_bits | rule.permissions
+            }
+        }
+    }
+    let effective = allowed_bits & (allowed_bits ^ denied_bits)
+    let denied_hit = request.permissions & denied_bits
+    let all_allowed = (request.permissions & effective) == request.permissions
+    if all_allowed {
+        PolicyDecision {
+            allowed: true,
+            effective_permissions: effective,
+            denied_permissions: denied_hit,
+            reason: .Allow,
+        }
+    } else if denied_hit != 0 {
+        PolicyDecision {
+            allowed: false,
+            effective_permissions: effective,
+            denied_permissions: denied_hit,
+            reason: .ExplicitDeny,
+        }
+    } else {
+        PolicyDecision {
+            allowed: false,
+            effective_permissions: effective,
+            denied_permissions: 0,
+            reason: .DefaultDeny,
+        }
+    }
+}
+
+/// A plugin permission manifest containing identity, its exact ABI, and the
+/// access it requests. Requests are not grants.
+@derive(Eq, Show)
+pub struct PermissionManifest {
+    pub schema_version: u32,
+    pub plugin_id: PluginId128,
+    pub plugin_version: AbiVersion,
+    pub abi_version: AbiVersion,
+    pub name: str,
+    pub requested_capabilities: GrantSet,
+}
+
+pub fn PermissionManifest.new(
+    plugin_id: PluginId128,
+    plugin_version: AbiVersion,
+    abi_version: AbiVersion,
+    name: str,
+) -> PermissionManifest fails { ApiStatus } {
+    if name.len() > MAX_PLUGIN_NAME_BYTES { fail ApiStatus.LimitExceeded }
+    PermissionManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        plugin_id,
+        plugin_version,
+        abi_version,
+        name: name.clone(),
+        requested_capabilities: GrantSet.empty(),
+    }
+}
+
+pub fn PermissionManifest.validate(manifest: PermissionManifest) -> () fails { ApiStatus } {
+    if manifest.schema_version != MANIFEST_SCHEMA_VERSION
+        || !PluginId128.is_valid(manifest.plugin_id)
+        || manifest.name.is_empty()
+        || manifest.name.len() > MAX_PLUGIN_NAME_BYTES
+    {
+        fail ApiStatus.ManifestInvalid
+    }
+    manifest.requested_capabilities.validate()?
+}
+
+/// Validates the manifest against the exact current host ABI and explicit
+/// grants. Policy is default-deny: every request must be covered by an exact
+/// resource grant with a superset of permission bits.
+pub fn PermissionManifest.validate_current(
+    manifest: PermissionManifest,
+    host_abi: AbiVersion,
+    host_grants: GrantSet,
+) -> () fails { ApiStatus } {
+    manifest.validate()?
+    host_grants.validate()?
+    if manifest.abi_version != host_abi { fail ApiStatus.AbiIncompatible }
+    if !GrantSet.allows_all(host_grants, manifest.requested_capabilities) {
+        fail ApiStatus.PermissionDenied
+    }
+}
+
+/// Validates the manifest against a deterministic policy where explicit deny
+/// rules override allow rules and least-privilege default-deny applies.
+pub fn PermissionManifest.validate_with_policy(
+    manifest: PermissionManifest,
+    host_abi: AbiVersion,
+    policy: PermissionPolicy,
+) -> () fails { ApiStatus } {
+    manifest.validate()?
+    if manifest.abi_version != host_abi { fail ApiStatus.AbiIncompatible }
+    for request in manifest.requested_capabilities.grants {
+        let decision = PermissionPolicy.evaluate(policy, request)
+        if !decision.allowed { fail ApiStatus.PermissionDenied }
+    }
+}
+
+/// Whether a wildcard or exact policy pattern covers `resource`.
+pub fn scope_matches(
+    capability: GrantCapability,
+    pattern: str,
+    resource: str,
+) -> bool {
+    if capability is .Clock {
+        return pattern.is_empty() && resource.is_empty()
+    }
+    if capability is .Filesystem {
+        if pattern == resource { return true }
+        if pattern.ends_with("/*") {
+            let prefix_len = pattern.len() - 2
+            let prefix: view str = pattern[0..prefix_len]
+            if prefix.is_empty() { return resource.starts_with("/") }
+            if resource == prefix { return true }
+            if !resource.starts_with(prefix) { return false }
+            if resource.len() <= prefix.len() { return false }
+            return std.text.byte(resource, prefix.len()) == 47
+        }
+        return false
+    }
+    if capability is .Network {
+        let pattern_parts = split_host_port(pattern)
+        let resource_parts = split_host_port(resource)
+        if pattern_parts is .None || resource_parts is .None { return false }
+        let pp = pattern_parts ?? ("", "")
+        let rp = resource_parts ?? ("", "")
+        if !network_host_matches(pp.0, rp.0) { return false }
+        if pp.1 == "*" { return port_is_digits(rp.1) }
+        pp.1 == rp.1
+    } else {
+        if pattern == resource { return true }
+        if pattern.ends_with(".*") {
+            let prefix_len = pattern.len() - 1
+            let prefix: view str = pattern[0..prefix_len]
+            if !resource.starts_with(prefix) { return false }
+            return resource.len() > prefix.len()
+        }
+        false
+    }
+}
+
+priv fn network_host_matches(pattern: str, host: str) -> bool {
+    if pattern == host { return true }
+    if pattern.starts_with("*.") {
+        let suffix: view str = pattern[2..pattern.len()]
+        if suffix.is_empty() { return false }
+        if host.len() <= suffix.len() + 1 { return false }
+        if !host.ends_with(suffix) { return false }
+        let boundary = host.len() - suffix.len() - 1
+        return std.text.byte(host, boundary) == 46
+    }
+    false
+}
+
+priv fn port_is_digits(port: str) -> bool {
+    if port.is_empty() { return false }
+    let i: u64 = 0
+    while i < port.len() {
+        let b = std.text.byte(port, i)
+        if b < 48 || b > 57 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn split_host_port(value: str) -> Option<(str, str)> {
+    let i: u64 = value.len()
+    let colon = false
+    let at: u64 = 0
+    while i > 0 {
+        let pos = i - 1
+        if std.text.byte(value, pos) == 58 {
+            colon = true
+            at = pos
+            break
+        }
+        i -= 1
+    }
+    if !colon { return .None }
+    let host: view str = value[0..at]
+    let port: view str = value[at + 1..value.len()]
+    .Some((host.to_owned(), port.to_owned()))
+}
+
+priv fn contains_byte(value: str, needle: u8) -> bool {
+    let i: u64 = 0
+    while i < value.len() {
+        if std.text.byte(value, i) == needle { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn is_host_char(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 46
+}
+
+priv fn is_token_char(b: u8) -> bool {
+    is_host_char(b) || b == 95 || b == 58 || b == 47
+}
+
+priv fn valid_host_labels(host: str) -> bool {
+    if host.is_empty() || host.ends_with(".") || host.starts_with(".") || host.contains("..") {
+        return false
+    }
+    let i: u64 = 0
+    while i < host.len() {
+        let b = std.text.byte(host, i)
+        if !is_host_char(b) && b != 42 { return false }
+        i += 1
+    }
+    true
+}
+
+/// Validates an exact or (when allowed) bounded-wildcard resource scope.
+pub fn validate_scope(
+    capability: GrantCapability,
+    value: str,
+    allow_wildcard: bool,
+) -> () fails { ApiStatus } {
+    if value.len() > MAX_CAPABILITY_RESOURCE_BYTES { fail ApiStatus.InvalidArgument }
+    if contains_byte(value, 0) { fail ApiStatus.InvalidArgument }
+    if capability is .Clock {
+        if !value.is_empty() { fail ApiStatus.InvalidArgument }
+        return ()
+    }
+    if value.is_empty() { fail ApiStatus.InvalidArgument }
+    if capability is .Filesystem {
+        if !value.starts_with("/") { fail ApiStatus.InvalidArgument }
+        let segments = value.split("/")
+        let i: u64 = 0
+        while i < segments.len() {
+            let segment = segments[i]
+            if i == 0 {
+                if !segment.is_empty() { fail ApiStatus.InvalidArgument }
+            } else {
+                if segment.is_empty() || segment == "." || segment == ".." {
+                    fail ApiStatus.InvalidArgument
+                }
+                if segment == "*" {
+                    let last = i + 1 == segments.len()
+                    if !allow_wildcard || !last { fail ApiStatus.InvalidArgument }
+                } else if segment.contains("*") {
+                    fail ApiStatus.InvalidArgument
+                }
+            }
+            i += 1
+        }
+        return ()
+    }
+    if capability is .Network {
+        match split_host_port(value) {
+            .None => fail ApiStatus.InvalidArgument
+            .Some(hp) => {
+                let host = hp.0
+                let port = hp.1
+                if host.is_empty() || port.is_empty() { fail ApiStatus.InvalidArgument }
+                if port == "*" {
+                    if !allow_wildcard { fail ApiStatus.InvalidArgument }
+                } else if !port_is_digits(port) {
+                    fail ApiStatus.InvalidArgument
+                }
+                if host.starts_with("*.") {
+                    if !allow_wildcard { fail ApiStatus.InvalidArgument }
+                    let suffix: view str = host[2..host.len()]
+                    if !valid_host_labels(suffix) || contains_byte(suffix, 42) {
+                        fail ApiStatus.InvalidArgument
+                    }
+                } else if !valid_host_labels(host) || contains_byte(host, 42) {
+                    fail ApiStatus.InvalidArgument
+                }
+            }
+        }
+        return ()
+    }
+    // Token scopes: Commands, Inputs, Audio, Outputs, Memory, Process, PluginHost.
+    let token = value
+    let wildcard = token.ends_with(".*")
+    if token.contains("*") && !wildcard { fail ApiStatus.InvalidArgument }
+    if wildcard && !allow_wildcard { fail ApiStatus.InvalidArgument }
+    let body: view str = if wildcard {
+        let cut = token.len() - 2
+        let head: view str = token[0..cut]
+        if head.is_empty() { fail ApiStatus.InvalidArgument }
+        head
+    } else {
+        token
+    }
+    if body.starts_with(".") || body.ends_with(".") || body.contains("..") {
+        fail ApiStatus.InvalidArgument
+    }
+    let i: u64 = 0
+    while i < body.len() {
+        if !is_token_char(std.text.byte(body, i)) { fail ApiStatus.InvalidArgument }
+        i += 1
+    }
+}

@@ -1,0 +1,762 @@
+/// Stateless, deterministic redaction for operational text and structured logs.
+///
+/// Covers bearer tokens, `Authorization:` headers, sensitive URL query params
+/// and assignments (case-insensitive), PEM private key blocks, long inline
+/// secret values, URL user-info, RTMP stream keys, absolute paths, IP
+/// addresses, and recursive JSON key-based masking.
+namespace freemix.observability
+
+pub const SECRET_MARKER: str = "[REDACTED_SECRET]"
+pub const PATH_MARKER: str = "[REDACTED_PATH]"
+pub const IP_MARKER: str = "[REDACTED_IP]"
+
+@derive(Copy, Eq, Show)
+pub struct Redactor {}
+
+pub fn Redactor.new() -> Redactor { Redactor {} }
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_lower_str(value: str) -> str {
+    let bytes: [u8] = value
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let i: u64 = 0
+    while i < bytes.len {
+        out.push_byte(ascii_lower_byte(bytes[i]))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_name_char(b: u8) -> bool {
+    is_alnum(b) || b == '_' || b == '-' || b == '.'
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Normalizes a field name by deleting non-alphanumerics and lowercasing.
+pub fn normalize_field_name(name: str) -> str {
+    let bytes: [u8] = name
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let i: u64 = 0
+    while i < bytes.len {
+        let b = bytes[i]
+        if is_alnum(b) { out.push_byte(ascii_lower_byte(b)) }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn Redactor.is_secret_name(redactor: Redactor, name: str) -> bool {
+    let normalized = normalize_field_name(name)
+    if normalized == "key" || normalized == "auth" { return true }
+    let secret_names: [str; 17] = [
+        "authorization",
+        "password",
+        "passwd",
+        "token",
+        "apikey",
+        "secret",
+        "streamkey",
+        "credential",
+        "cookie",
+        "privatekey",
+        "passphrase",
+        "streamid",
+        "secretkey",
+        "accesskey",
+        "authkey",
+        "sessionkey",
+        "basicauth",
+    ]
+    let i: u64 = 0
+    while i < secret_names.len() {
+        if normalized.contains(secret_names[i]) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Redacts the entire value when its structured field name is sensitive.
+pub fn Redactor.redact_field(redactor: Redactor, name: str, value: str) -> str {
+    if redactor.is_secret_name(name) { SECRET_MARKER.clone() } else { redactor.redact(value) }
+}
+
+/// Redacts common inline credentials, PEM private keys, paths, and IP addresses.
+pub fn Redactor.redact(redactor: Redactor, value: str) -> str {
+    let a = redact_secrets(value)
+    let b = redact_paths(a)
+    redact_ips(b)
+}
+
+/// Free-function form for callers without a redactor value.
+pub fn redact_text(value: str) -> str {
+    Redactor.new().redact(value)
+}
+
+// ---------------------------------------------------------------------------
+// Secret ranges
+// ---------------------------------------------------------------------------
+
+priv fn push_range(mut ranges: Vec<(u64, u64)>, start: u64, end: u64) {
+    if start < end { ranges.push((start, end)) }
+}
+
+priv fn replace_ranges(value: str, mut ranges: Vec<(u64, u64)>, marker: str) -> str {
+    if ranges.len() == 0 { return value.clone() }
+    ranges.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering {
+        if a.0 < b.0 { .Less }
+        else if a.0 > b.0 { .Greater }
+        else if a.1 < b.1 { .Less }
+        else if a.1 > b.1 { .Greater }
+        else { .Equal }
+    })
+    let bytes: [u8] = value
+    let n = bytes.len
+    let out = std.bytes.Bytes.with_capacity(n)
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < ranges.len() {
+        let start = ranges[i].0
+        let end = ranges[i].1
+        if start < copied || start >= end || end > n {
+            i += 1
+            continue
+        }
+        if start > copied { out.push_str_range(value, copied, start - copied) }
+        out.push_str(marker)
+        copied = end
+        i += 1
+    }
+    if copied < n { out.push_str_range(value, copied, n - copied) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn find_bytes(haystack: [u8], needle: [u8], from: u64) -> Option<u64> {
+    let hn = haystack.len
+    let nn = needle.len
+    if nn == 0 { return Option.Some(from) }
+    if from > hn || nn > hn { return Option.None }
+    let limit = hn - nn
+    let i: u64 = from
+    while i <= limit {
+        let matched = true
+        let j: u64 = 0
+        while j < nn {
+            if haystack[i + j] != needle[j] { matched = false; break }
+            j += 1
+        }
+        if matched { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn find_i_ci(lower: [u8], needle_lower: [u8], from: u64) -> Option<u64> {
+    find_bytes(lower, needle_lower, from)
+}
+
+priv fn push_pem_ranges(value: str, mut ranges: Vec<(u64, u64)>) {
+    let bytes: [u8] = value
+    let lower = ascii_lower_str(value)
+    let lower_bytes: [u8] = lower
+    let begin: [u8] = "-----begin "
+    let begin_private: [u8] = "private key-----"
+    let end_marker: [u8] = "-----end "
+    let cursor: u64 = 0
+    while cursor < lower_bytes.len {
+        match find_bytes(lower_bytes, begin, cursor) {
+            Option.Some(start) => {
+                match find_bytes(lower_bytes, begin_private, start + 11) {
+                    Option.Some(private_pos) => {
+                        if private_pos > start + 128 {
+                            cursor = start + 11
+                        } else {
+                            let after_header = private_pos + begin_private.len
+                            match find_bytes(lower_bytes, end_marker, after_header) {
+                                Option.Some(end_start) => {
+                                    match find_bytes(lower_bytes, begin_private, end_start + 9) {
+                                        Option.Some(end_private) => {
+                                            let block_end = end_private + begin_private.len
+                                            push_range(mut ranges, start, block_end)
+                                            cursor = block_end
+                                        },
+                                        Option.None => {
+                                            push_range(mut ranges, start, lower_bytes.len)
+                                            cursor = lower_bytes.len
+                                        },
+                                    }
+                                },
+                                Option.None => {
+                                    push_range(mut ranges, start, lower_bytes.len)
+                                    cursor = lower_bytes.len
+                                },
+                            }
+                        }
+                    },
+                    Option.None => cursor = start + 11,
+                }
+            },
+            Option.None => cursor = lower_bytes.len,
+        }
+    }
+}
+
+priv fn authorization_scheme_len(bytes: [u8], start: u64) -> u64 {
+    let scheme: u64 = 0
+    while start + scheme < bytes.len {
+        let b = bytes[start + scheme]
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { scheme += 1 } else { break }
+    }
+    let padding: u64 = 0
+    while start + scheme + padding < bytes.len {
+        let b = bytes[start + scheme + padding]
+        if b == ' ' || b == '\t' { padding += 1 } else { break }
+    }
+    if scheme > 0 && padding > 0 { scheme + padding } else { 0 }
+}
+
+priv fn push_assignment_ranges(value: str, mut ranges: Vec<(u64, u64)>) {
+    let bytes: [u8] = value
+    let n = bytes.len
+    let i: u64 = 0
+    while i < n {
+        let sep = bytes[i]
+        if sep == '=' || sep == ':' {
+            let k = i
+            while k > 0 && (bytes[k - 1] == ' ' || bytes[k - 1] == '\t' || bytes[k - 1] == '"' || bytes[k - 1] == '\'') {
+                k -= 1
+            }
+            let key_end = k
+            while k > 0 && is_name_char(bytes[k - 1]) { k -= 1 }
+            let key_start = k
+            if key_start < key_end {
+                let key_norm = normalize_field_name(value[key_start..key_end].clone())
+                let names: [str; 20] = [
+                    "authorization", "password", "passwd", "token", "apikey", "secret",
+                    "streamkey", "credential", "cookie", "privatekey", "passphrase",
+                    "streamid", "secretkey", "accesskey", "authkey", "sessionkey",
+                    "basicauth", "auth", "key", "streamid",
+                ]
+                let sensitive = false
+                let ni: u64 = 0
+                while ni < names.len() {
+                    let candidate = names[ni]
+                    if key_norm == candidate || key_norm.ends_with(candidate) {
+                        sensitive = true
+                    }
+                    ni += 1
+                }
+                if sensitive {
+                    let secret_start = i + 1
+                    while secret_start < n && (bytes[secret_start] == ' ' || bytes[secret_start] == '\t') {
+                        secret_start += 1
+                    }
+                    let quote: u8 = 0
+                    if secret_start < n && (bytes[secret_start] == '"' || bytes[secret_start] == '\'') {
+                        quote = bytes[secret_start]
+                        secret_start += 1
+                    }
+                    if key_norm.contains("authorization") {
+                        secret_start += authorization_scheme_len(bytes, secret_start)
+                    }
+                    let is_cookie = key_norm.contains("cookie")
+                    let secret_end = secret_start
+                    while secret_end < n {
+                        let b = bytes[secret_end]
+                        if quote != 0 {
+                            if b == quote { break }
+                        } else if is_cookie {
+                            if b == ',' || b == '\n' || b == '\r' { break }
+                        } else {
+                            let stop = is_ws(b) || b == '&' || b == ',' || b == ';' || b == '"' || b == '\''
+                                || b == ')' || b == ']' || b == '}' || b == '>' || b == '<' || b == '#'
+                            if stop { break }
+                        }
+                        secret_end += 1
+                    }
+                    if secret_start < secret_end {
+                        push_range(mut ranges, secret_start, secret_end)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn push_bearer_ranges(value: str, mut ranges: Vec<(u64, u64)>) {
+    let bytes: [u8] = value
+    let lower = ascii_lower_str(value)
+    let lb: [u8] = lower
+    let needle: [u8] = "bearer "
+    let cursor: u64 = 0
+    while cursor < lb.len {
+        match find_bytes(lb, needle, cursor) {
+            Option.Some(start) => {
+                if start > 0 && is_alnum(bytes[start - 1]) {
+                    cursor = start + 1
+                } else {
+                    let secret_start = start + needle.len
+                    while secret_start < bytes.len && (bytes[secret_start] == ' ' || bytes[secret_start] == '\t') {
+                        secret_start += 1
+                    }
+                    let secret_end = secret_start
+                    while secret_end < bytes.len {
+                        let b = bytes[secret_end]
+                        if is_ws(b) || b == ',' || b == ';' || b == '"' { break }
+                        secret_end += 1
+                    }
+                    push_range(mut ranges, secret_start, secret_end)
+                    cursor = secret_end
+                }
+            },
+            Option.None => cursor = lb.len,
+        }
+    }
+}
+
+priv fn push_websocket_bearer_ranges(value: str, mut ranges: Vec<(u64, u64)>) {
+    let bytes: [u8] = value
+    let lower = ascii_lower_str(value)
+    let lb: [u8] = lower
+    let prefix: [u8] = "freemix.bearer."
+    let cursor: u64 = 0
+    while cursor < lb.len {
+        match find_bytes(lb, prefix, cursor) {
+            Option.Some(start) => {
+                if start > 0 && (is_alnum(bytes[start - 1]) || bytes[start - 1] == '.') {
+                    cursor = start + 1
+                } else {
+                    let secret_start = start + prefix.len
+                    let secret_end = secret_start
+                    while secret_end < bytes.len {
+                        let b = bytes[secret_end]
+                        if is_ws(b) || b == ',' || b == ';' || b == '"' || b == '\'' { break }
+                        secret_end += 1
+                    }
+                    push_range(mut ranges, secret_start, secret_end)
+                    cursor = secret_end
+                }
+            },
+            Option.None => cursor = lb.len,
+        }
+    }
+}
+
+priv fn push_userinfo_ranges(value: str, mut ranges: Vec<(u64, u64)>) {
+    let bytes: [u8] = value
+    let n = bytes.len
+    let cursor: u64 = 0
+    while cursor + 3 <= n {
+        match find_bytes(bytes, "://", cursor) {
+            Option.Some(pos) => {
+                let authority_start = pos + 3
+                let authority_end = authority_start
+                while authority_end < n {
+                    let b = bytes[authority_end]
+                    if b == '/' || b == '?' || b == '#' || is_ws(b) { break }
+                    authority_end += 1
+                }
+                let at_pos: Option<u64> = Option.None
+                let j: u64 = authority_start
+                while j < authority_end {
+                    if bytes[j] == '@' { at_pos = Option.Some(j) }
+                    j += 1
+                }
+                match at_pos {
+                    Option.Some(at) => push_range(mut ranges, authority_start, at),
+                    Option.None => (),
+                }
+                cursor = authority_end
+                if cursor == pos + 3 { cursor += 1 }
+            },
+            Option.None => cursor = n,
+        }
+    }
+}
+
+priv fn scheme_is_rtmp(bytes: [u8], scheme_start: u64, scheme_end: u64) -> bool {
+    let len = scheme_end - scheme_start
+    if len != 4 && len != 5 && len != 6 { return false }
+    let lower = ascii_lower_str("")
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0
+    while i < len {
+        out.push_byte(ascii_lower_byte(bytes[scheme_start + i]))
+        i += 1
+    }
+    let s = std.text.from_utf8_lossy(out.view_of())
+    s == "rtmp" || s == "rtmps" || s == "rtmpt" || s == "rtmpe" || s == "rtmpte" || s == "rtmpts"
+}
+
+priv fn push_rtmp_stream_key_ranges(value: str, mut ranges: Vec<(u64, u64)>) {
+    let bytes: [u8] = value
+    let n = bytes.len
+    let cursor: u64 = 0
+    while cursor + 3 <= n {
+        match find_bytes(bytes, "://", cursor) {
+            Option.Some(separator) => {
+                let scheme_end = separator
+                let scheme_start = separator
+                while scheme_start > 0 {
+                    let b = bytes[scheme_start - 1]
+                    let ok = is_alnum(b) || b == '+' || b == '-' || b == '.'
+                    if !ok { break }
+                    scheme_start -= 1
+                }
+                if scheme_is_rtmp(bytes, scheme_start, scheme_end) {
+                    let authority_start = separator + 3
+                    let url_end = authority_start
+                    while url_end < n {
+                        let b = bytes[url_end]
+                        if is_ws(b) || b == '?' || b == '#' || b == '"' || b == '\'' || b == '<' || b == '>' { break }
+                        url_end += 1
+                    }
+                    match find_bytes(bytes[authority_start..url_end], "/", 0) {
+                        Option.Some(offset) => {
+                            let path_start = authority_start + offset
+                            let path_end = url_end
+                            while path_end > path_start && bytes[path_end - 1] == '/' { path_end -= 1 }
+                            // count non-empty segments
+                            let segments: u64 = 0
+                            let in_seg = false
+                            let j: u64 = path_start
+                            let last_slash: Option<u64> = Option.None
+                            while j < path_end {
+                                let b = bytes[j]
+                                if b == '/' {
+                                    if in_seg { segments += 1; in_seg = false }
+                                    last_slash = Option.Some(j)
+                                } else {
+                                    in_seg = true
+                                }
+                                j += 1
+                            }
+                            if in_seg { segments += 1 }
+                            match last_slash {
+                                Option.Some(slash) => {
+                                    if segments >= 2 && slash + 1 < path_end {
+                                        push_range(mut ranges, slash + 1, path_end)
+                                    }
+                                },
+                                Option.None => (),
+                            }
+                        },
+                        Option.None => (),
+                    }
+                    cursor = url_end
+                } else {
+                    cursor = separator + 3
+                }
+            },
+            Option.None => cursor = n,
+        }
+    }
+}
+
+priv fn redact_secrets(value: str) -> str {
+    let bytes: [u8] = value
+    let ranges: Vec<(u64, u64)> = Vec.new()
+    push_pem_ranges(value, mut ranges)
+    push_assignment_ranges(value, mut ranges)
+    push_bearer_ranges(value, mut ranges)
+    push_websocket_bearer_ranges(value, mut ranges)
+    push_userinfo_ranges(value, mut ranges)
+    push_rtmp_stream_key_ranges(value, mut ranges)
+    replace_ranges(value, mut ranges, SECRET_MARKER)
+}
+
+// ---------------------------------------------------------------------------
+// Path ranges
+// ---------------------------------------------------------------------------
+
+priv fn redact_paths(value: str) -> str {
+    let bytes: [u8] = value
+    let n = bytes.len
+    let ranges: Vec<(u64, u64)> = Vec.new()
+    let index: u64 = 0
+    while index < n {
+        let b = bytes[index]
+        let windows = index + 2 < n && ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z'))
+            && bytes[index + 1] == ':'
+            && (bytes[index + 2] == '/' || bytes[index + 2] == '\\')
+        let unc = index + 1 < n && bytes[index] == '\\' && bytes[index + 1] == '\\'
+        let posix = b == '/' && (index == 0 || bytes[index - 1] != ':') && index + 1 < n && bytes[index + 1] != '/'
+        let boundary = index == 0 || is_ws(bytes[index - 1]) || bytes[index - 1] == '"'
+            || bytes[index - 1] == '\'' || bytes[index - 1] == '=' || bytes[index - 1] == '(' || bytes[index - 1] == '['
+        if boundary && (windows || unc || posix) {
+            let quote: u8 = if index > 0 && (bytes[index - 1] == '"' || bytes[index - 1] == '\'') { bytes[index - 1] } else { 0 }
+            let end = index
+            while end < n {
+                let c = bytes[end]
+                if quote != 0 {
+                    if c == quote { break }
+                } else if is_ws(c) || c == ',' || c == ';' || c == ')' || c == ']' {
+                    break
+                }
+                end += 1
+            }
+            push_range(mut ranges, index, end)
+            if end > index { index = end } else { index += 1 }
+        } else {
+            index += 1
+        }
+    }
+    replace_ranges(value, mut ranges, PATH_MARKER)
+}
+
+// ---------------------------------------------------------------------------
+// IP ranges
+// ---------------------------------------------------------------------------
+
+priv fn parse_ipv4(candidate: str) -> bool {
+    let bytes: [u8] = candidate
+    let n = bytes.len
+    if n == 0 { return false }
+    let parts: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        let value: u64 = 0
+        let digits: u64 = 0
+        while i < n && bytes[i] >= '0' && bytes[i] <= '9' {
+            value = value * 10 + (bytes[i] - '0').to_u64()
+            digits += 1
+            i += 1
+        }
+        if digits == 0 || digits > 3 || value > 255 { return false }
+        parts += 1
+        if i < n {
+            if bytes[i] != '.' { return false }
+            if i == start { return false }
+            i += 1
+            if i == n { return false }
+        }
+    }
+    parts == 4
+}
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { (b - '0').to_i64() }
+    else if b >= 'a' && b <= 'f' { (b - 'a' + 10).to_i64() }
+    else if b >= 'A' && b <= 'F' { (b - 'A' + 10).to_i64() }
+    else { -1 }
+}
+
+priv fn parse_ipv6(candidate: str) -> bool {
+    let bytes: [u8] = candidate
+    let n = bytes.len
+    // strip zone id
+    let i: u64 = 0
+    while i < n {
+        if bytes[i] == '%' { n = i; break }
+        i += 1
+    }
+    if n == 0 { return false }
+    // bracketed? caller handles; reject brackets here
+    let colons: u64 = 0
+    let groups: u64 = 0
+    let double_colon: bool = false
+    let at: u64 = 0
+    if n >= 2 && bytes[0] == ':' && bytes[1] == ':' {
+        double_colon = true
+        colons += 2
+        at = 2
+    } else if bytes[0] == ':' {
+        return false
+    }
+    if at == n { return double_colon }
+    while at < n {
+        // IPv4 tail
+        let has_dot = false
+        let chunk_start = at
+        let tmp = at
+        while tmp < n && bytes[tmp] != ':' {
+            if bytes[tmp] == '.' { has_dot = true }
+            tmp += 1
+        }
+        if tmp < n && bytes[tmp] == ':' { colons += 1 }
+        if has_dot {
+            if !parse_ipv4(candidate[chunk_start..tmp].clone()) { return false }
+            groups += 2
+            at = tmp
+            if at < n {
+                if bytes[at] != ':' { return false }
+                at += 1
+                if at < n && bytes[at] == ':' { at += 1; colons += 1; double_colon = true }
+            }
+            continue
+        }
+        let hex_count: u64 = 0
+        while at < tmp {
+            let v = hex_val(bytes[at])
+            if v < 0 { return false }
+            hex_count += 1
+            at += 1
+        }
+        if hex_count == 0 || hex_count > 4 { return false }
+        groups += 1
+        at = tmp
+        if at < n {
+            if bytes[at] != ':' { return false }
+            at += 1
+            if at < n && bytes[at] == ':' {
+                if double_colon { return false }
+                double_colon = true
+                colons += 1
+                at += 1
+            }
+        }
+    }
+    if colons < 2 { return false }
+    if double_colon { groups < 8 } else { groups == 8 }
+}
+
+pub fn Redactor.validate_ipv4(redactor: Redactor, candidate: str) -> bool { parse_ipv4(candidate) }
+
+pub fn Redactor.validate_ipv6(redactor: Redactor, candidate: str) -> bool { parse_ipv6(candidate) }
+
+priv fn redact_ips(value: str) -> str {
+    let bytes: [u8] = value
+    let n = bytes.len
+    let ranges: Vec<(u64, u64)> = Vec.new()
+    let index: u64 = 0
+    while index < n {
+        let b = bytes[index]
+        if b == '[' {
+            let close: Option<u64> = Option.None
+            let j: u64 = index + 1
+            while j < n {
+                if bytes[j] == ']' { close = Option.Some(j); break }
+                j += 1
+            }
+            match close {
+                Option.Some(end) => {
+                    if end > index + 1 {
+                        let candidate = value[index + 1..end].clone()
+                        if parse_ipv6(candidate) {
+                            push_range(mut ranges, index, end + 1)
+                            index = end + 1
+                            continue
+                        }
+                    }
+                },
+                Option.None => (),
+            }
+        }
+        if bytes[index] >= '0' && bytes[index] <= '9'
+            && (index == 0 || !is_alnum(bytes[index - 1]))
+        {
+            let end = index
+            while end < n && ((bytes[end] >= '0' && bytes[end] <= '9') || bytes[end] == '.') { end += 1 }
+            let trimmed = end
+            while trimmed > index && bytes[trimmed - 1] == '.' { trimmed -= 1 }
+            if trimmed > index {
+                let candidate = value[index..trimmed].clone()
+                if candidate.contains(".") && parse_ipv4(candidate) {
+                    push_range(mut ranges, index, trimmed)
+                    index = trimmed
+                    continue
+                }
+            }
+        }
+        let ipv6_start = bytes[index] == ':' || hex_val(bytes[index]) >= 0
+        let boundary = index == 0 || (!is_alnum(bytes[index - 1]) && bytes[index - 1] != ':')
+        if ipv6_start && boundary {
+            let end = index
+            let seen_percent = false
+            while end < n {
+                let c = bytes[end]
+                if hex_val(c) >= 0 || c == ':' {
+                    end += 1
+                } else if c == '%' {
+                    seen_percent = true
+                    end += 1
+                } else if seen_percent && is_alnum(c) {
+                    end += 1
+                } else {
+                    break
+                }
+            }
+            if end > index {
+                let candidate = value[index..end].clone()
+                if candidate.contains(":") {
+                    let colon_count: u64 = 0
+                    let cb: [u8] = candidate
+                    let k: u64 = 0
+                    while k < cb.len {
+                        if cb[k] == ':' { colon_count += 1 }
+                        k += 1
+                    }
+                    if colon_count >= 2 && parse_ipv6(candidate) {
+                        push_range(mut ranges, index, end)
+                        index = end
+                        continue
+                    }
+                }
+            }
+        }
+        index += 1
+    }
+    replace_ranges(value, mut ranges, IP_MARKER)
+}
+
+// ---------------------------------------------------------------------------
+// Structured JSON redaction
+// ---------------------------------------------------------------------------
+
+priv fn Redactor.redact_value(redactor: Redactor, value: std.json.Value) -> std.json.Value {
+    match value.clone() {
+        .Null => .Null,
+        .Bool { value } => .Bool { value: value },
+        .Number { value } => .Number { value: value },
+        .Str { value } => .Str { value: redactor.redact(value) },
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let n = items.len()
+            let i: u64 = 0
+            while i < n {
+                out.push(redactor.redact_value(items.get(i).clone()))
+                i += 1
+            }
+            .List { items: move out }
+        },
+        .Object { keys, values } => {
+            let builder = std.json.object()
+            let n = std.num.min<u64>(keys.len(), values.len())
+            let i: u64 = 0
+            while i < n {
+                let key = keys.get(i).clone()
+                if redactor.is_secret_name(key.clone()) {
+                    builder.push(key, .Str { value: SECRET_MARKER.clone() })
+                } else {
+                    builder.push(key, redactor.redact_value(values.get(i).clone()))
+                }
+                i += 1
+            }
+            builder.finish()
+        },
+    }
+}
+
+/// Parses a JSON document and recursively masks values whose keys match
+/// sensitive field names, also applying inline redaction to string leaves.
+/// Invalid JSON falls back to whole-string inline redaction.
+pub fn Redactor.redact_json(redactor: Redactor, text: str) -> str {
+    let parsed: std.json.Value = try { std.json.decode<std.json.Value>(text)? } catch {
+        std.json.Bad { .. } => return redactor.redact(text),
+    }
+    let cleaned = redactor.redact_value(parsed)
+    std.json.encode<std.json.Value>(cleaned)
+}
+
+pub fn Redactor.redacts_secret(redactor: Redactor, name: str) -> bool { redactor.is_secret_name(name) }

@@ -1,0 +1,482 @@
+namespace freemix.client
+
+@derive(Copy, Eq, Hash)
+priv struct ClientProtocolState {
+    priv phase: u8
+    priv revision: u64
+    priv issued: u8
+    priv pending: u8
+    priv revision_regressed: bool
+    priv capacity_exceeded: bool
+    priv duplicate_mutated: bool
+    priv gap_advanced: bool
+    priv idempotency_changed: bool
+    priv resume_cursor_wrong: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum ClientProtocolAct {
+    HandshakeAndSync
+    QueueCommand
+    AckOldestPending
+    DuplicateAck
+    Disconnect
+    ReconnectResume
+    ApplyEventNext
+    ApplyEventGap
+    ResyncSnapshot
+}
+
+@derive(Copy)
+priv struct ClientProtocolModel {}
+
+priv fn model_config() -> ClientConfig {
+    let config = ts_config()
+    config.client_id = "model".clone()
+    config.outbound_capacity = 8
+    config.pending_capacity = 2
+    config.completed_capacity = 8
+    config.command_timeout_ms = 0
+    config.liveness_timeout_ms = 0
+    config.resend_on_reconnect = true
+    config
+}
+
+priv fn model_build(state: ClientProtocolState) -> ClientSession fails { ClientError } {
+    let session = ClientSession.new(model_config())?
+    if state.phase == 0 {
+        session.start_connect(0)?
+        let _ = session.transport_connected(0)?
+        return session
+    }
+    session.start_connect(0)?
+    let _ = session.transport_connected(0)?
+    session.accept_handshake(
+        ts_handshake_snapshot(state.revision, freemix.protocol.SnapshotReason.NoCursor),
+        0,
+    )?
+    session.apply_snapshot(ts_snapshot(state.revision), 0)?
+    let issued_count = state.issued.to_u64()
+    let i: u64 = 0
+    while i < issued_count {
+        let _ = session.queue_command(
+            freemix.protocol.CommandPayload.Cut,
+            Option.None,
+            Option.None,
+            1,
+        )?
+        i += 1
+    }
+    let j: u64 = 0
+    while j < issued_count {
+        let _ = session.pop_outbound(2)
+        j += 1
+    }
+    let completed = state.issued - state.pending
+    let k: u64 = 0
+    while k < completed.to_u64() {
+        let sequence = k + 1
+        let id = "model:${sequence}"
+        let _ = session.reconcile_result(ts_accepted(id, state.revision), 3)?
+        k += 1
+    }
+    if state.phase == 2 {
+        let _ = session.transport_disconnected(10)
+    }
+    if state.phase == 3 {
+        let gap_event = ts_event(
+            state.revision + 2,
+            freemix.protocol.EventPayload.InputRemoved { input: ts_id(2) },
+        )
+        let _ = match (try session.apply_event(gap_event, 10)) {
+            .Ok(()) => (),
+            .Err(_) => (),
+        }
+    }
+    session
+}
+
+priv fn model_apply(
+    state: ClientProtocolState,
+    action: ClientProtocolAct,
+) -> ClientProtocolState fails { ClientError } {
+    let session = model_build(state)?
+    let revision_regressed = state.revision_regressed
+    let capacity_exceeded = state.capacity_exceeded
+    let duplicate_mutated = state.duplicate_mutated
+    let gap_advanced = state.gap_advanced
+    let idempotency_changed = state.idempotency_changed
+    let resume_cursor_wrong = state.resume_cursor_wrong
+
+    match action {
+        .HandshakeAndSync => {
+            session.accept_handshake(
+                ts_handshake_snapshot(state.revision, freemix.protocol.SnapshotReason.NoCursor),
+                1,
+            )?
+            session.apply_snapshot(ts_snapshot(state.revision), 2)?
+        }
+        .QueueCommand => {
+            let _ = session.queue_command(
+                freemix.protocol.CommandPayload.Cut,
+                Option.None,
+                Option.None,
+                4,
+            )?
+            let pending_now = session.pending_count()
+            if pending_now > 2 || pending_now != state.pending.to_u64() + 1 {
+                capacity_exceeded = true
+            }
+            if session.outbound_len() > 8 {
+                capacity_exceeded = true
+            }
+        }
+        .AckOldestPending => {
+            let completed = state.issued - state.pending
+            let sequence = completed + 1
+            let id = "model:${sequence}"
+            let intake = session.reconcile_result(ts_accepted(id, state.revision), 5)?
+            if intake != Intake.ResultReconciled {
+                duplicate_mutated = true
+            }
+            if state.pending > 0 && session.pending_count() != state.pending.to_u64() - 1 {
+                duplicate_mutated = true
+            }
+        }
+        .DuplicateAck => {
+            let before_retained = session.retained_command_count()
+            let before_pending = session.pending_count()
+            let intake = session.reconcile_result(ts_accepted("model:1", state.revision), 6)?
+            if intake != Intake.DuplicateResult {
+                duplicate_mutated = true
+            }
+            if session.retained_command_count() != before_retained
+                || session.pending_count() != before_pending
+            {
+                duplicate_mutated = true
+            }
+        }
+        .Disconnect => {
+            let before_revision = session.replica.revision
+            let _ = session.transport_disconnected(10)
+            if session.replica.revision != before_revision {
+                revision_regressed = true
+            }
+            if !(session.state is .Reconnecting { .. }) {
+                revision_regressed = true
+            }
+        }
+        .ReconnectResume => {
+            let completed = state.issued - state.pending
+            let expected_ids: Vec<str> = Vec.new()
+            let expected_keys: Vec<str> = Vec.new()
+            let pending_index: u8 = 0
+            while pending_index < state.pending {
+                let sequence = completed + 1 + pending_index
+                let id = "model:${sequence}"
+                match session.command_record(id) {
+                    .Some(record) => {
+                        expected_ids.push(id.clone())
+                        expected_keys.push(record.command.idempotency_key.clone())
+                    }
+                    .None => idempotency_changed = true,
+                }
+                pending_index += 1
+            }
+            session.start_connect(20)?
+            let request = session.transport_connected(20)?
+            let expected_cursor = ts_cursor(state.revision)
+            match request.resume_cursor.clone() {
+                .Some(cursor) => {
+                    if cursor != expected_cursor {
+                        resume_cursor_wrong = true
+                    }
+                    session.accept_handshake(ts_handshake_resume(state.revision, cursor), 21)?
+                }
+                .None => {
+                    resume_cursor_wrong = true
+                    session.accept_handshake(
+                        ts_handshake_snapshot(state.revision, freemix.protocol.SnapshotReason.NoCursor),
+                        21,
+                    )?
+                    session.apply_snapshot(ts_snapshot(state.revision), 21)?
+                }
+            }
+            if session.state != ConnectionState.Ready {
+                idempotency_changed = true
+            }
+            let check_index: u64 = 0
+            while check_index < expected_ids.len() {
+                let id = match expected_ids.get_cloned(check_index) {
+                    .Some(value) => value,
+                    .None => {
+                        idempotency_changed = true
+                        "missing".clone()
+                    }
+                }
+                let expected_key = match expected_keys.get_cloned(check_index) {
+                    .Some(value) => value,
+                    .None => "missing".clone()
+                }
+                match session.command_record(id) {
+                    .Some(record) => {
+                        if record.command.idempotency_key != expected_key {
+                            idempotency_changed = true
+                        }
+                    }
+                    .None => idempotency_changed = true,
+                }
+                check_index += 1
+            }
+            let popped_count: u64 = 0
+            loop {
+                match session.pop_outbound(22) {
+                    .None => break,
+                    .Some(item) => match item {
+                        .HeartbeatAcknowledgement(_) => idempotency_changed = true,
+                        .Command(command) => {
+                            popped_count += 1
+                            let matched = session_find_command(expected_ids, expected_keys, command.id.clone(), command.idempotency_key.clone())
+                            if !matched {
+                                idempotency_changed = true
+                            }
+                        }
+                    },
+                }
+            }
+            if popped_count != state.pending.to_u64() {
+                idempotency_changed = true
+            }
+        }
+        .ApplyEventNext => {
+            let next_revision = state.revision + 1
+            session.apply_event(ts_event(next_revision, freemix.protocol.EventPayload.InputRenamed {
+                input: ts_id(1),
+                name: "Next ${next_revision}",
+            }), 7)?
+            if session.replica.revision != next_revision {
+                revision_regressed = true
+            }
+        }
+        .ApplyEventGap => {
+            let before_revision = session.replica.revision
+            let gap_event = ts_event(
+                state.revision + 2,
+                freemix.protocol.EventPayload.InputRemoved { input: ts_id(2) },
+            )
+            match (try session.apply_event(gap_event, 8)) {
+                .Ok(()) => gap_advanced = true,
+                .Err(ClientError.ResyncRequired { .. }) => {
+                    if session.replica.revision != before_revision
+                        || !(session.state is .ResyncRequired { .. })
+                    {
+                        gap_advanced = true
+                    }
+                }
+                .Err(_) => gap_advanced = true,
+            }
+            if session.replica.revision > state.revision {
+                gap_advanced = true
+            }
+        }
+        .ResyncSnapshot => {
+            session.start_connect(30)?
+            let request = session.transport_connected(30)?
+            match request.resume_cursor {
+                .Some(_) => resume_cursor_wrong = true,
+                .None => (),
+            }
+            session.accept_handshake(
+                ts_handshake_snapshot(state.revision, freemix.protocol.SnapshotReason.HistoryUnavailable),
+                31,
+            )?
+            session.apply_snapshot(ts_snapshot(state.revision), 32)?
+        }
+    }
+
+    let next_phase: u8 = match session.state {
+        .Connecting | .Handshaking => 0,
+        .Ready => 1,
+        .Reconnecting { .. } => 2,
+        .ResyncRequired { .. } => 3,
+        _ => fail ClientError.InvalidState {
+            operation: "derive model phase".clone(),
+            state: session.state.clone(),
+        },
+    }
+    let next_revision = session.replica.revision
+    if next_revision < state.revision {
+        revision_regressed = true
+    }
+    let issued_now = session.issued_command_count()
+    let pending_now = session.pending_count()
+    if issued_now > 255 || pending_now > 255 {
+        fail ClientError.InvalidConfig { reason: "model command bound exceeded" }
+    }
+    if pending_now > 2 {
+        capacity_exceeded = true
+    }
+    ClientProtocolState {
+        phase: next_phase,
+        revision: next_revision,
+        issued: issued_now.to_u8(),
+        pending: pending_now.to_u8(),
+        revision_regressed,
+        capacity_exceeded,
+        duplicate_mutated,
+        gap_advanced,
+        idempotency_changed,
+        resume_cursor_wrong,
+    }
+}
+
+priv fn session_find_command(
+    ids: Vec<str>,
+    keys: Vec<str>,
+    id: str,
+    key: str,
+) -> bool {
+    let i: u64 = 0
+    while i < ids.len() {
+        match ids.get_cloned(i) {
+            .Some(candidate) => {
+                if candidate == id {
+                    match keys.get_cloned(i) {
+                        .Some(expected_key) => if expected_key == key { return true },
+                        .None => (),
+                    }
+                }
+            }
+            .None => (),
+        }
+        i += 1
+    }
+    false
+}
+
+impl verify.Model<ClientProtocolState, ClientProtocolAct> for ClientProtocolModel {
+    fn init(_m: Self, mut out: Vec<ClientProtocolState>) {
+        out.push(ClientProtocolState {
+            phase: 0,
+            revision: 0,
+            issued: 0,
+            pending: 0,
+            revision_regressed: false,
+            capacity_exceeded: false,
+            duplicate_mutated: false,
+            gap_advanced: false,
+            idempotency_changed: false,
+            resume_cursor_wrong: false,
+        })
+    }
+
+    fn actions(_m: Self, s: ClientProtocolState, mut out: Vec<ClientProtocolAct>) {
+        if s.phase == 0 {
+            out.push(.HandshakeAndSync)
+        }
+        if s.phase == 1 {
+            if s.pending < 2 && s.issued < 3 {
+                out.push(.QueueCommand)
+            }
+            if s.pending > 0 {
+                out.push(.AckOldestPending)
+            }
+            if s.issued > s.pending {
+                out.push(.DuplicateAck)
+            }
+            out.push(.Disconnect)
+            if s.revision < 2 {
+                out.push(.ApplyEventNext)
+                out.push(.ApplyEventGap)
+            }
+        }
+        if s.phase == 2 {
+            out.push(.ReconnectResume)
+        }
+        if s.phase == 3 {
+            out.push(.ResyncSnapshot)
+        }
+    }
+
+    fn step(_m: Self, s: ClientProtocolState, a: ClientProtocolAct) -> Option<ClientProtocolState> {
+        match (try model_apply(s, a)) {
+            .Ok(next) => Option.Some(next),
+            .Err(_) => Option.None,
+        }
+    }
+
+    fn check(_m: Self, s: ClientProtocolState, mut broken: Vec<verify.FailureId>) {
+        if s.revision_regressed {
+            broken.push(verify.FailureId.invariant(
+                "revision_monotonic",
+                verify.FailureKind.Custom("cursor revision decreased"),
+            ))
+        }
+        if s.capacity_exceeded {
+            broken.push(verify.FailureId.invariant(
+                "pending_capacity",
+                verify.FailureKind.Custom("pending commands exceeded capacity"),
+            ))
+        }
+        if s.duplicate_mutated {
+            broken.push(verify.FailureId.invariant(
+                "duplicate_ack_once",
+                verify.FailureKind.Custom("duplicate ack mutated state"),
+            ))
+        }
+        if s.gap_advanced {
+            broken.push(verify.FailureId.invariant(
+                "gap_never_advances",
+                verify.FailureKind.Custom("gap advanced past missing revision"),
+            ))
+        }
+        if s.idempotency_changed {
+            broken.push(verify.FailureId.invariant(
+                "idempotency_stable",
+                verify.FailureKind.Custom("reconnect changed command idempotency envelope"),
+            ))
+        }
+        if s.resume_cursor_wrong {
+            broken.push(verify.FailureId.invariant(
+                "resume_cursor",
+                verify.FailureKind.Custom("resume or resync handshake cursor policy violated"),
+            ))
+        }
+        if s.phase == 0 && (s.revision != 0 || s.issued != 0 || s.pending != 0) {
+            broken.push(verify.FailureId.invariant(
+                "phase_initial_bound",
+                verify.FailureKind.Custom("handshaking state carries commands"),
+            ))
+        }
+        if s.phase != 0 && s.pending > s.issued {
+            broken.push(verify.FailureId.invariant(
+                "pending_bound",
+                verify.FailureKind.Custom("pending exceeds issued"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<ClientProtocolAct> for ClientProtocolModel {
+    fn action_name(_m: Self, a: ClientProtocolAct) -> str {
+        match a {
+            .HandshakeAndSync => "handshake_and_sync",
+            .QueueCommand => "queue_command",
+            .AckOldestPending => "ack_oldest_pending",
+            .DuplicateAck => "duplicate_ack",
+            .Disconnect => "disconnect",
+            .ReconnectResume => "reconnect_resume",
+            .ApplyEventNext => "apply_event_next",
+            .ApplyEventGap => "apply_event_gap",
+            .ResyncSnapshot => "resync_snapshot",
+        }
+    }
+}
+
+test "verify model: client protocol session invariants" {
+    let spec = verify.spec<ClientProtocolModel, ClientProtocolState, ClientProtocolAct>(
+        ClientProtocolModel {},
+    )
+    let report = spec.try_explore(.{ name: "client-protocol", max_states: .Some(200_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}

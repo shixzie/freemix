@@ -1,0 +1,138 @@
+namespace freemix.model
+
+test "input resolution follows aliases and keeps only the requested crop" {
+    let p = sample_project()?
+    let r = p.resolve_input(iid(6))?
+    assert r.requested == iid(6)
+    assert r.concrete == iid(1)
+    assert r.alias_chain.len() == 1 && r.alias_chain[0] == iid(6)
+    assert r.crop is .None
+    match r.source {
+        InputRenderSource.Leaf { id } => assert id == iid(1),
+        _ => assert false,
+    }
+    let crop = CropRect { x: 10, y: 20, width: 640, height: 360 }
+    p.add_input(Input {
+        id: iid(20),
+        name: "Cropped Alias".clone(),
+        kind: InputKind.Alias { target: iid(6), crop: Option.Some(crop), effects: [], opacity: 255, mask: Option.None },
+        required_capabilities: [],
+    })?
+    let nested = p.resolve_input(iid(20))?
+    assert nested.alias_chain.len() == 2
+    assert nested.concrete == iid(1)
+    assert nested.crop == Option.Some(crop)
+    let direct = p.resolve_input(iid(6))?
+    assert direct.crop is .None
+    let scene_input = p.resolve_input(iid(5))?
+    assert scene_input.concrete == iid(5)
+    match scene_input.source {
+        InputRenderSource.Scene { id } => assert id == sid(2),
+        _ => assert false,
+    }
+    let title = p.resolve_input(iid(4))?
+    match title.source {
+        InputRenderSource.Title { id } => assert id == iid(4),
+        _ => assert false,
+    }
+    let feed = p.resolve_input(iid(7))?
+    match feed.source {
+        InputRenderSource.MixFeed { feed: f } => assert f == MixFeed.Program,
+        _ => assert false,
+    }
+}
+
+test "alias cycle is rejected by resolution" {
+    let p = sample_project()?
+    p.add_input(Input { id: iid(20), name: "A".clone(), kind: InputKind.Alias { target: iid(21), crop: Option.None, effects: [], opacity: 255, mask: Option.None }, required_capabilities: [] })?
+    p.add_input(Input { id: iid(21), name: "B".clone(), kind: InputKind.Alias { target: iid(20), crop: Option.None, effects: [], opacity: 255, mask: Option.None }, required_capabilities: [] })?
+    assert (try { p.resolve_input(iid(20))?; false } catch { ResolveError.AliasCycle { .. } => true, _ => false })
+    assert (try { p.resolve_input(iid(999))?; false } catch { ResolveError.UnknownInput { .. } => true, _ => false })
+}
+
+test "scene resolution returns enabled layers in persisted order" {
+    let p = sample_project()?
+    let resolved = p.resolve_scene(sid(1))?
+    assert resolved.scene == sid(1)
+    assert resolved.layers.len() == 2
+    assert resolved.layers[0].index == 0 && resolved.layers[0].layer_id == lid(1)
+    assert resolved.layers[1].index == 1 && resolved.layers[1].layer_id == lid(2)
+    match resolved.layers[0].source {
+        LayerRenderSource.Input { resolved: input } => {
+            assert input.concrete == iid(1)
+            match input.source {
+                InputRenderSource.Leaf { id } => assert id == iid(1),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    // Disable the first layer and add a nested scene layer.
+    p.scenes[0].layers[0].enabled = false
+    p.scenes[0].layers.push(Layer { id: lid(3), name: "Nested".clone(), source: SourceRef.Scene { id: sid(2) }, ..Layer {} })
+    let resolved2 = p.resolve_scene(sid(1))?
+    assert resolved2.layers.len() == 2
+    assert resolved2.layers[0].index == 1 && resolved2.layers[0].layer_id == lid(2)
+    match resolved2.layers[1].source {
+        LayerRenderSource.Scene { id } => assert id == sid(2),
+        _ => assert false,
+    }
+    assert (try { p.resolve_scene(sid(77))?; false } catch { ResolveError.UnknownScene { .. } => true, _ => false })
+}
+
+test "scene cycles are rejected by resolution" {
+    let p = sample_project()?
+    p.scenes[0].layers.push(Layer { id: lid(4), name: "Back".clone(), source: SourceRef.Scene { id: sid(1) }, ..Layer {} })
+    assert (try { p.resolve_scene(sid(1))?; false } catch { ResolveError.SceneCycle { .. } => true, _ => false })
+}
+
+test "audio route follows aliases, scene audio and silence rules" {
+    let p = sample_project()?
+    assert p.resolve_audio(iid(1))? == AudioRoute.Input { id: iid(1) }
+    assert p.resolve_audio(iid(6))? == AudioRoute.Input { id: iid(1) }
+    assert p.resolve_audio(iid(5))? == AudioRoute.Input { id: iid(2) }
+    assert p.resolve_audio(iid(7))? == AudioRoute.Silence
+    assert p.resolve_audio(iid(4))? == AudioRoute.Silence
+    assert p.resolve_audio(iid(12))? == AudioRoute.Input { id: iid(12) }
+    p.inputs[4].kind = InputKind.Scene { scene_id: sid(2), audio_source: Option.None }
+    assert p.resolve_audio(iid(5))? == AudioRoute.Silence
+    p.add_input(Input { id: iid(20), name: "Loop".clone(), kind: InputKind.Alias { target: iid(20), crop: Option.None, effects: [], opacity: 255, mask: Option.None }, required_capabilities: [] })?
+    assert (try { p.resolve_audio(iid(20))?; false } catch { ResolveError.AliasCycle { .. } => true, _ => false })
+}
+
+test "SoA strip and layer rows are dense column tables" {
+    let p = sample_project()?
+    let rows = build_strip_meter_rows(p.input_audio_strips)
+    assert rows.len() == 15
+    assert rows.input_id[0] == 1 && rows.input_id[14] == 15
+    assert rows.get_view(1) is .Some(_)
+    assert rows.get_view(15) is .None
+    let first = rows.swap_remove(0)?
+    assert first.input_id == 1 && first.follow_video
+    assert rows.len() == 14
+    let scene = match p.scene(sid(1)) { .Some(found) => found, .None => Scene { id: sid(999), ..Scene {} } }
+    assert scene.id == sid(1)
+    let layer_rows = scene.render_rows()
+    assert layer_rows.len() == 2
+    assert layer_rows.layer_id[0] == 1 && layer_rows.layer_id[1] == 2
+    assert layer_rows.enabled[0] && layer_rows.z_order[1] == 1
+    assert layer_rows.get_view(0) is .Some(_)
+}
+
+test "media list play order is deterministic and shuffles" {
+    let identity = media_list_play_order(5, Option.None, 0)
+    assert identity == [0u64, 1u64, 2u64, 3u64, 4u64]
+    let a = media_list_play_order(8, Option.Some(42), 0)
+    let b = media_list_play_order(8, Option.Some(42), 0)
+    assert a == b
+    assert a.len() == 8
+    let seen: Vec<u64> = []
+    for i in 0..8 { seen.push(0) }
+    for v in a {
+        assert v < 8
+        seen[v] += 1
+    }
+    for c in seen { assert c == 1 }
+    let next = media_list_play_order(8, Option.Some(42), 1)
+    assert next.len() == 8
+}

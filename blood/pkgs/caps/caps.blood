@@ -1,0 +1,189 @@
+namespace freemix.caps
+
+@derive(Eq, Show)
+pub enum SourceError {
+    Unavailable { source: u64 }
+    EndOfStream { source: u64 }
+    Disconnected
+}
+
+@derive(Eq, Show)
+pub enum SinkError {
+    Backpressure
+    Disconnected { output: u64 }
+    InvalidFrame
+}
+
+@derive(Eq, Show)
+pub enum CodecError {
+    Unsupported { what: str }
+    Corrupt
+    Capacity
+}
+
+@derive(Eq, Show)
+pub enum TransportError {
+    Closed
+    Timeout
+    Failed { detail: str }
+}
+
+pub service VideoIn default VideoIn.Sim {
+    fn pull(source: u64) -> freemix.types.RawVideo fails { SourceError }
+    fn count() -> u64
+}
+
+pub layer VideoIn.Sim: VideoIn {
+    let state: std.sync.Mutex<VideoInState> = std.sync.Mutex.new(VideoInState { next_by_source: Map.new() })
+    fn pull(source: u64) -> freemix.types.RawVideo fails { SourceError } {
+        let n = state.with { mut m =>
+            let cur = m.next_by_source.lookup(source) ?? 0
+            m.next_by_source.insert(source, cur + 1)
+            cur
+        }
+        let rate = freemix.types.FPS_60
+        let dims = freemix.types.VideoDimensions { width: 64, height: 36 }
+        let size = freemix.types.PixelFormat.Rgba8.frame_bytes(dims)
+        let bytes: Vec<u8> = []
+        for i in 0..size {
+            let stripe = (i / 4 + n * 3) % 4
+            let v: u8 = if stripe == 0 { 255 } else if stripe == 1 { 128 } else if stripe == 2 { 64 } else { 0 }
+            bytes.push(v)
+        }
+        freemix.types.RawVideo {
+            data: bytes,
+            format: freemix.types.VideoFormat {
+                dims,
+                rate,
+                pixel: .Rgba8,
+                scan: .Progressive,
+                color: freemix.types.BT709_LIMITED,
+            },
+            pts_ns: rate.pts_ns(n),
+            duration_ns: rate.frame_ns(),
+        }
+    }
+    fn count() -> u64 { 8 }
+}
+
+pub struct VideoInState {
+    pub next_by_source: Map<u64, u64>,
+}
+
+pub service VideoOut default VideoOut.Memory {
+    fn present(output: u64, frame: freemix.types.RawVideo) fails { SinkError }
+    fn presented_count(output: u64) -> u64
+    fn last_pts_ns(output: u64) -> i64
+}
+
+pub layer VideoOut.Memory: VideoOut {
+    let state: std.sync.Mutex<VideoOutState> = std.sync.Mutex.new(VideoOutState { counts: Map.new(), last_pts: Map.new() })
+    fn present(output: u64, frame: freemix.types.RawVideo) fails { SinkError } {
+        state.with { mut s =>
+            let c = s.counts.lookup(output) ?? 0
+            s.counts.insert(output, c + 1)
+            s.last_pts.insert(output, frame.pts_ns)
+        }
+    }
+    fn presented_count(output: u64) -> u64 {
+        state.with { mut s => s.counts.lookup(output) ?? 0 }
+    }
+    fn last_pts_ns(output: u64) -> i64 {
+        state.with { mut s => s.last_pts.lookup(output) ?? -1 }
+    }
+}
+
+pub struct VideoOutState {
+    pub counts: Map<u64, u64>,
+    pub last_pts: Map<u64, i64>,
+}
+
+pub service Encoder default Encoder.Sim {
+    fn encode(frame: freemix.types.RawVideo) -> Vec<u8> fails { CodecError }
+}
+
+pub layer Encoder.Sim: Encoder {
+    let counter: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn encode(frame: freemix.types.RawVideo) -> Vec<u8> fails { CodecError } {
+        if frame.data.is_empty() { fail CodecError.Corrupt }
+        let seq = counter.with { mut c => let v = c; c += 1; v }
+        let out = std.bytes.Bytes.with_capacity(32)
+        out.push_u32_le(seq.to_u32())
+        out.push_i64(frame.pts_ns)
+        out.push_byte('\n')
+        let take = std.num.min<u64>(frame.data.len(), 1024)
+        out.push_bytes(frame.data[..take])
+        std.bytes.Bytes.into_vec(move out)
+    }
+}
+
+pub service Decoder default Decoder.Sim {
+    fn decode(packet: [u8]) -> freemix.types.RawVideo fails { CodecError }
+}
+
+pub layer Decoder.Sim: Decoder {
+    fn decode(packet: [u8]) -> freemix.types.RawVideo fails { CodecError } {
+        if packet.len() < 8 { fail CodecError.Corrupt }
+        let dims = freemix.types.VideoDimensions { width: 64, height: 36 }
+        freemix.types.RawVideo {
+            data: packet[8..].to_vec(),
+            format: freemix.types.VideoFormat {
+                dims,
+                rate: freemix.types.FPS_60,
+                pixel: .Rgba8,
+                scan: .Progressive,
+                color: freemix.types.BT709_LIMITED,
+            },
+            pts_ns: 0,
+            duration_ns: 16_666_666,
+        }
+    }
+}
+
+pub service AudioOut default AudioOut.Memory {
+    fn play(block: freemix.types.RawAudio) fails { SinkError }
+    fn blocks_played() -> u64
+}
+
+pub layer AudioOut.Memory: AudioOut {
+    let played: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn play(block: freemix.types.RawAudio) fails { SinkError } {
+        if block.channels == 0 { fail SinkError.InvalidFrame }
+        played.with { mut p => p += 1 }
+    }
+    fn blocks_played() -> u64 { played.with { mut p => p } }
+}
+
+pub service Transport default Transport.Loopback {
+    fn send(channel: u64, bytes: [u8]) fails { TransportError }
+    fn recv(channel: u64) -> Vec<u8> fails { TransportError }
+}
+
+pub layer Transport.Loopback: Transport {
+    let queues: std.sync.Mutex<Map<u64, Vec<Vec<u8>>>> = std.sync.Mutex.new(Map.new())
+    fn send(channel: u64, bytes: [u8]) fails { TransportError } {
+        queues.with { mut q =>
+            let cur = q.get(channel) ?? []
+            cur.push(bytes.to_vec())
+            q.insert(channel, move cur)
+        }
+    }
+    fn recv(channel: u64) -> Vec<u8> fails { TransportError } {
+        let got: Option<Vec<u8>> = queues.with { mut q =>
+            let cur = q.get(channel) ?? []
+            if cur.is_empty() { .None } else {
+                let copy = cur
+                let first = copy[0].clone()
+                let rest = copy.slice(1, copy.len())
+                q.insert(channel, rest)
+                .Some(first)
+            }
+        }
+        match got {
+            .Some(v) => v,
+            .None => fail TransportError.Closed,
+        }
+    }
+}
+
+pub bundle SimHardware = { VideoIn.Sim, VideoOut.Memory, Encoder.Sim, Decoder.Sim, AudioOut.Memory, Transport.Loopback }

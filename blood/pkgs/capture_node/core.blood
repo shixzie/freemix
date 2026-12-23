@@ -1,0 +1,1136 @@
+namespace freemix.capture_node
+
+// Pure, value-owned capture-node reducer. The core owns broker session state,
+// camera slots, subscriptions and frame fan-out policy; every transition
+// returns `NodeEffect` values that a transport/runtime turns into socket or
+// hardware operations. No sockets or cameras are touched here.
+
+@derive(Eq, Show, std.Json)
+pub struct CameraConfigEntry {
+    pub camera_id: u64
+    pub stable_key: str
+    pub name: str
+    pub format: freemix.io.CaptureFormat
+    pub audio: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CaptureNodeConfig {
+    pub session_id: str
+    pub node_id: str
+    pub node_name: str
+    pub endpoint: str
+    pub engine: EngineIdentity
+    pub broker: BrokerTransport
+    pub cameras: Vec<CameraConfigEntry>
+    pub audio: AudioMixConfig
+    pub max_publications: u64
+    pub backoff: BackoffPolicy
+    pub heartbeat_interval_ms: u64
+    pub heartbeat_timeout_ms: u64
+    pub max_subscribers_per_camera: u64
+    pub subscriber_queue_limit: u64
+}
+
+pub fn CaptureNodeConfig.defaults(
+    session_id: str,
+    node_id: str,
+    node_name: str,
+    endpoint: str,
+    engine: EngineIdentity,
+) -> CaptureNodeConfig {
+    CaptureNodeConfig {
+        session_id: session_id.clone(),
+        node_id: node_id.clone(),
+        node_name: node_name.clone(),
+        endpoint: endpoint.clone(),
+        engine: engine.clone(),
+        broker: BrokerTransport.default_connect(),
+        cameras: [],
+        audio: AudioMixConfig.default_config(),
+        max_publications: DEFAULT_MAX_PUBLICATIONS,
+        backoff: BackoffPolicy {
+            initial_ms: DEFAULT_INITIAL_BACKOFF_MS,
+            maximum_ms: DEFAULT_MAX_BACKOFF_MS,
+        },
+        heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+        heartbeat_timeout_ms: DEFAULT_HEARTBEAT_TIMEOUT_MS,
+        max_subscribers_per_camera: DEFAULT_MAX_SUBSCRIBERS_PER_CAMERA,
+        subscriber_queue_limit: DEFAULT_SUBSCRIBER_QUEUE_LIMIT,
+    }
+}
+
+pub fn CaptureNodeConfig.from_serve(
+    serve: ServeConfig,
+    assignments: Vec<CameraAssignment>,
+    audio: AudioMixConfig,
+    engine: EngineIdentity,
+) -> CaptureNodeConfig {
+    let audio_paired = match serve.audio_input {
+        .Some(key) => key != "none",
+        .None => true,
+    }
+    let entries: Vec<CameraConfigEntry> = []
+    for assignment in assignments {
+        entries.push(CameraConfigEntry {
+            camera_id: assignment.slot + 1u64,
+            stable_key: assignment.stable_key.clone(),
+            name: assignment.name.clone(),
+            format: assignment.format,
+            audio: audio_paired,
+        })
+    }
+    CaptureNodeConfig {
+        session_id: serve.session_id.clone(),
+        node_id: serve.node_id.clone(),
+        node_name: serve.node_name.clone(),
+        endpoint: serve.endpoint.clone(),
+        engine: engine.clone(),
+        broker: serve.broker.clone(),
+        cameras: entries,
+        audio: audio.clone(),
+        max_publications: serve.max_publications,
+        backoff: serve.backoff,
+        heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+        heartbeat_timeout_ms: DEFAULT_HEARTBEAT_TIMEOUT_MS,
+        max_subscribers_per_camera: DEFAULT_MAX_SUBSCRIBERS_PER_CAMERA,
+        subscriber_queue_limit: DEFAULT_SUBSCRIBER_QUEUE_LIMIT,
+    }
+}
+
+@derive(Eq, Show)
+pub enum CaptureNodeError {
+    Broker(BrokerError)
+    Wire(BrokerWireError)
+    InvalidConfig { detail: str }
+    UnknownCamera { camera_id: u64 }
+    SubmissionLimit { camera_id: u64 }
+}
+
+pub fn CaptureNodeError.message(error: CaptureNodeError) -> str {
+    match error {
+        .Broker(inner) => inner.message(),
+        .Wire(inner) => inner.message(),
+        .InvalidConfig { detail } => "invalid capture node configuration: ${detail}",
+        .UnknownCamera { camera_id } => "camera ${camera_id} is not configured",
+        .SubmissionLimit { camera_id } => "camera ${camera_id} reached its subscriber limit",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CaptureFrame {
+    pub media: MediaKind
+    pub sequence: u64
+    pub presentation_ns: i64
+    pub keyframe: bool
+    pub payload: Vec<u8>
+}
+
+pub fn CaptureFrame.video(sequence: u64, presentation_ns: i64, payload: Vec<u8>) -> CaptureFrame {
+    CaptureFrame {
+        media: .Video,
+        sequence,
+        presentation_ns,
+        keyframe: true,
+        payload: payload.clone(),
+    }
+}
+
+pub fn CaptureFrame.audio(sequence: u64, presentation_ns: i64, payload: Vec<u8>) -> CaptureFrame {
+    CaptureFrame {
+        media: .Audio,
+        sequence,
+        presentation_ns,
+        keyframe: false,
+        payload: payload.clone(),
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CameraLinkState {
+    Closed
+    Opening
+    Streaming
+    Failed
+}
+
+@derive(Eq, Show)
+pub struct SubscriberState {
+    pub subscriber_id: u64
+    pub subscription_id: u64
+    pub media: MediaKind
+    pub queue_depth: u64
+    pub frames_delivered: u64
+    pub frames_dropped: u64
+    pub slow_drops: u64
+    pub last_sequence: u64
+}
+
+@derive(Eq, Show)
+pub struct CameraSlot {
+    pub camera_id: u64
+    pub stable_key: str
+    pub name: str
+    pub format: freemix.io.CaptureFormat
+    pub audio: bool
+    pub state: CameraLinkState
+    pub failure: Option<str>
+    pub reopen_at_ms: Option<u64>
+    pub frames_received: u64
+    pub frames_fanned_out: u64
+    pub next_subscription: u64
+    pub subscribers: Vec<SubscriberState>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum NodePhase {
+    Stopped
+    Connecting
+    AwaitingRegister
+    Registered { session: u64, generation: u64 }
+    Backoff { attempt: u32, until_ms: u64 }
+    LoggedOut
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct NodeStats {
+    pub frames_received: u64
+    pub frames_fanned_out: u64
+    pub frames_dropped_slow: u64
+    pub frames_dropped_unknown: u64
+    pub subscriptions_accepted: u64
+    pub subscriptions_rejected: u64
+    pub subscriptions_removed: u64
+    pub stale_token_drops: u64
+    pub protocol_errors: u64
+    pub heartbeats_sent: u64
+    pub heartbeats_acked: u64
+    pub reconnects: u64
+    pub unknown_camera_frames: u64
+    pub permission_updates: u64
+}
+
+pub fn NodeStats.zero() -> NodeStats {
+    NodeStats {
+        frames_received: 0u64,
+        frames_fanned_out: 0u64,
+        frames_dropped_slow: 0u64,
+        frames_dropped_unknown: 0u64,
+        subscriptions_accepted: 0u64,
+        subscriptions_rejected: 0u64,
+        subscriptions_removed: 0u64,
+        stale_token_drops: 0u64,
+        protocol_errors: 0u64,
+        heartbeats_sent: 0u64,
+        heartbeats_acked: 0u64,
+        reconnects: 0u64,
+        unknown_camera_frames: 0u64,
+        permission_updates: 0u64,
+    }
+}
+
+@derive(Eq, Show)
+pub enum NodeEffect {
+    ConnectBroker { endpoint: str, transport: BrokerTransport }
+    DisconnectBroker { reason: str }
+    SendBrokerLine { line: str }
+    OpenCamera { camera_id: u64, stable_key: str, format: freemix.io.CaptureFormat }
+    CloseCamera { camera_id: u64, reason: str }
+    SendFrameTo {
+        channel: str
+        camera_id: u64
+        subscriber_id: u64
+        subscription_id: u64
+        media: MediaKind
+        sequence: u64
+        presentation_ns: i64
+        keyframe: bool
+        payload: Vec<u8>
+    }
+    EmitHealth { live: bool, ready: bool, health: freemix.observability.ComponentHealth, detail: Option<str> }
+}
+
+@derive(Eq, Show)
+pub struct CaptureNodeCore {
+    pub config: CaptureNodeConfig
+    pub phase: NodePhase
+    pub broker: CaptureBroker
+    pub cameras: Vec<CameraSlot>
+    pub session: Option<SessionToken>
+    pub heartbeat_sequence: u64
+    pub next_heartbeat_ms: u64
+    pub last_broker_activity_ms: u64
+    pub last_heartbeat_ack_sequence: u64
+    pub reconnect_attempts: u32
+    pub stopped_at_ms: Option<u64>
+    pub stats: NodeStats
+}
+
+pub fn CaptureNodeCore.new(config: CaptureNodeConfig) -> CaptureNodeCore fails { CaptureNodeError } {
+    if cn_is_blank(config.session_id) {
+        fail CaptureNodeError.Broker(.BlankSessionId)
+    }
+    if cn_is_blank(config.node_id) {
+        fail CaptureNodeError.InvalidConfig { detail: "node id must not be blank" }
+    }
+    if cn_is_blank(config.node_name) {
+        fail CaptureNodeError.InvalidConfig { detail: "node name must not be blank" }
+    }
+    if cn_is_blank(config.endpoint) {
+        fail CaptureNodeError.InvalidConfig { detail: "endpoint must not be blank" }
+    }
+    if config.heartbeat_interval_ms == 0u64 {
+        fail CaptureNodeError.InvalidConfig { detail: "heartbeat interval must be nonzero" }
+    }
+    if config.heartbeat_timeout_ms < config.heartbeat_interval_ms {
+        fail CaptureNodeError.InvalidConfig { detail: "heartbeat timeout must be at least the heartbeat interval" }
+    }
+    if config.max_subscribers_per_camera == 0u64 || config.max_subscribers_per_camera > 32u64 {
+        fail CaptureNodeError.InvalidConfig { detail: "subscriber limit must be between 1 and 32" }
+    }
+    if config.subscriber_queue_limit == 0u64 || config.subscriber_queue_limit > 256u64 {
+        fail CaptureNodeError.InvalidConfig { detail: "subscriber queue limit must be between 1 and 256" }
+    }
+    match (try config.audio.validate()) {
+        .Ok(()) => ()
+        .Err(error) => fail CaptureNodeError.InvalidConfig { detail: error.message },
+    }
+    let used_ids = Set.new<u64>()
+    let slots: Vec<CameraSlot> = []
+    for entry in config.cameras {
+        if entry.camera_id == 0u64 {
+            fail CaptureNodeError.InvalidConfig { detail: "camera id must be nonzero" }
+        }
+        if !used_ids.insert(entry.camera_id) {
+            fail CaptureNodeError.InvalidConfig { detail: "camera id ${entry.camera_id} is duplicated" }
+        }
+        match (try entry.format.validate()) {
+            .Ok(()) => ()
+            .Err(error) => fail CaptureNodeError.InvalidConfig { detail: "camera ${entry.camera_id} format is invalid: ${std.text.show(error)}" }
+        }
+        slots.push(CameraSlot {
+            camera_id: entry.camera_id,
+            stable_key: entry.stable_key.clone(),
+            name: entry.name.clone(),
+            format: entry.format,
+            audio: entry.audio,
+            state: .Closed,
+            failure: .None,
+            reopen_at_ms: .None,
+            frames_received: 0u64,
+            frames_fanned_out: 0u64,
+            next_subscription: 1u64,
+            subscribers: [],
+        })
+    }
+    let broker = match (try CaptureBroker.new(
+        config.session_id.clone(),
+        config.max_publications,
+        config.backoff,
+    )) {
+        .Ok(value) => value
+        .Err(error) => fail CaptureNodeError.Broker(error),
+    }
+    CaptureNodeCore {
+        config: config.clone(),
+        phase: .Stopped,
+        broker,
+        cameras: slots,
+        session: .None,
+        heartbeat_sequence: 0u64,
+        next_heartbeat_ms: 0u64,
+        last_broker_activity_ms: 0u64,
+        last_heartbeat_ack_sequence: 0u64,
+        reconnect_attempts: 0u32,
+        stopped_at_ms: .None,
+        stats: NodeStats.zero(),
+    }
+}
+
+pub fn CaptureNodeCore.phase(core: CaptureNodeCore) -> NodePhase {
+    core.phase
+}
+
+pub fn CaptureNodeCore.session_token(core: CaptureNodeCore) -> Option<SessionToken> {
+    core.session
+}
+
+pub fn CaptureNodeCore.token_matches(core: CaptureNodeCore, session: u64, generation: u64) -> bool {
+    match core.session {
+        .Some(token) => token.session == session && token.generation == generation
+        .None => false,
+    }
+}
+
+pub fn CaptureNodeCore.camera_index(core: CaptureNodeCore, camera_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < core.cameras.len() {
+        if core.cameras[i].camera_id == camera_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn CaptureNodeCore.camera_slot(core: CaptureNodeCore, camera_id: u64) -> Option<CameraSlot> {
+    match core.camera_index(camera_id) {
+        .Some(index) => .Some(core.cameras[index].clone())
+        .None => .None,
+    }
+}
+
+pub fn CaptureNodeCore.subscriber_count(core: CaptureNodeCore, camera_id: u64) -> u64 {
+    match core.camera_slot(camera_id) {
+        .Some(slot) => slot.subscribers.len()
+        .None => 0u64,
+    }
+}
+
+pub fn CaptureNodeCore.subscriber_total(core: CaptureNodeCore) -> u64 {
+    let total: u64 = 0u64
+    for slot in core.cameras {
+        total += slot.subscribers.len()
+    }
+    total
+}
+
+priv fn message_effect(message: NodeToBroker) -> Option<NodeEffect> {
+    match (try encode_node_message(message)) {
+        .Ok(line) => .Some(NodeEffect.SendBrokerLine { line }),
+        .Err(_) => .None,
+    }
+}
+
+priv fn broker_error_effect(session: u64, code: str, message: str) -> Option<NodeEffect> {
+    message_effect(NodeToBroker.Error {
+        session,
+        code: code.clone(),
+        message: message.clone(),
+    })
+}
+
+priv fn register_line(core: CaptureNodeCore) -> str {
+    let advertisements: Vec<CameraAdvertisement> = []
+    for slot in core.cameras {
+        advertisements.push(CameraAdvertisement {
+            camera_id: slot.camera_id,
+            stable_key: slot.stable_key.clone(),
+            name: slot.name.clone(),
+            format: slot.format.token(),
+            width: slot.format.width,
+            height: slot.format.height,
+            rate_num: slot.format.rate.num,
+            rate_den: slot.format.rate.den,
+            audio: slot.audio,
+        })
+    }
+    let message = NodeToBroker.Register {
+        protocol: BROKER_PROTOCOL_VERSION,
+        node_id: core.config.node_id.clone(),
+        node_name: core.config.node_name.clone(),
+        session_id: core.config.session_id.clone(),
+        engine: core.config.engine.clone(),
+        cameras: advertisements,
+        publications: [],
+    }
+    match (try encode_node_message(message)) {
+        .Ok(line) => line
+        .Err(_) => ""
+    }
+}
+
+pub fn CaptureNodeCore.begin_register(mut core: CaptureNodeCore, now_ms: u64) -> Vec<NodeEffect> {
+    let effects: Vec<NodeEffect> = []
+    let line = register_line(core)
+    if line.len() == 0u64 {
+        core.stats.protocol_errors += 1u64
+        core.phase = .Connecting
+        return effects
+    }
+    core.phase = .AwaitingRegister
+    core.next_heartbeat_ms = now_ms.saturating_add(core.config.heartbeat_interval_ms)
+    core.last_broker_activity_ms = now_ms
+    effects.push(NodeEffect.SendBrokerLine { line })
+    effects
+}
+
+pub fn CaptureNodeCore.start(mut core: CaptureNodeCore, now_ms: u64) -> Vec<NodeEffect> {
+    let effects: Vec<NodeEffect> = []
+    if !(core.phase is .Stopped) {
+        return effects
+    }
+    core.phase = .Connecting
+    core.session = .None
+    core.stopped_at_ms = .None
+    core.stats = NodeStats.zero()
+    core.heartbeat_sequence = 0u64
+    core.reconnect_attempts = 0u32
+    let ci: u64 = 0u64
+    while ci < core.cameras.len() {
+        let slot = core.cameras[ci].clone()
+        if slot.state == CameraLinkState.Closed || slot.state == CameraLinkState.Failed {
+            let updated = slot.clone()
+            updated.state = .Opening
+            updated.failure = .None
+            updated.reopen_at_ms = .None
+            core.cameras[ci] = updated
+            effects.push(NodeEffect.OpenCamera {
+                camera_id: slot.camera_id,
+                stable_key: slot.stable_key.clone(),
+                format: slot.format,
+            })
+        }
+        ci += 1u64
+    }
+    effects.push(NodeEffect.ConnectBroker {
+        endpoint: core.config.endpoint.clone(),
+        transport: core.config.broker.clone(),
+    })
+    let registration = core.begin_register(now_ms)
+    for effect in move registration {
+        effects.push(effect)
+    }
+    effects
+}
+
+pub fn CaptureNodeCore.stop(mut core: CaptureNodeCore, now_ms: u64) -> Vec<NodeEffect> {
+    core.stop_with_reason(now_ms, "node stopped")
+}
+
+priv fn CaptureNodeCore.stop_with_reason(
+    mut core: CaptureNodeCore,
+    now_ms: u64,
+    reason: str,
+) -> Vec<NodeEffect> {
+    let effects: Vec<NodeEffect> = []
+    if core.phase is .Stopped || core.phase is .LoggedOut {
+        return effects
+    }
+    let token = core.session
+    let ci: u64 = 0u64
+    while ci < core.cameras.len() {
+        let slot = core.cameras[ci].clone()
+        let had_subscribers = slot.subscribers.len()
+        if had_subscribers > 0u64 {
+            core.stats.subscriptions_removed += had_subscribers
+        }
+        if slot.state != CameraLinkState.Closed {
+            let updated = slot.clone()
+            updated.state = .Closed
+            updated.failure = .None
+            updated.reopen_at_ms = .None
+            updated.subscribers = []
+            core.cameras[ci] = updated
+            effects.push(NodeEffect.CloseCamera {
+                camera_id: slot.camera_id,
+                reason: reason.clone(),
+            })
+        } else if had_subscribers > 0u64 {
+            let updated = slot.clone()
+            updated.subscribers = []
+            core.cameras[ci] = updated
+        }
+        ci += 1u64
+    }
+    if token is .Some(active) {
+        let logout_msg = NodeToBroker.Logout {
+            session: active.session,
+            generation: active.generation,
+        }
+        match message_effect(logout_msg) {
+            .Some(effect) => effects.push(effect)
+            .None => core.stats.protocol_errors += 1u64,
+        }
+    }
+    let disconnect_result = try core.broker.disconnect(now_ms, reason.clone())
+    match disconnect_result {
+        .Ok(()) => ()
+        .Err(_) => ()
+    }
+    core.session = .None
+    core.phase = .Stopped
+    core.stopped_at_ms = .Some(now_ms)
+    effects.push(NodeEffect.DisconnectBroker { reason: reason.clone() })
+    effects.push(NodeEffect.EmitHealth {
+        live: true,
+        ready: false,
+        health: .Degraded,
+        detail: .Some(reason.clone()),
+    })
+    effects
+}
+
+pub fn CaptureNodeCore.on_broker_line(
+    mut core: CaptureNodeCore,
+    line: str,
+    now_ms: u64,
+) -> Vec<NodeEffect> {
+    let effects: Vec<NodeEffect> = []
+    let decoded = try decode_broker_message(line)
+    let message = match decoded {
+        .Ok(value) => value
+        .Err(_) => {
+            core.stats.protocol_errors += 1u64
+            return effects
+        }
+    }
+    core.last_broker_activity_ms = now_ms
+    match message {
+        .Registered { session, generation, heartbeat_interval_ms, heartbeat_timeout_ms } => {
+            if !(core.phase is .AwaitingRegister) {
+                core.stats.protocol_errors += 1u64
+                return effects
+            }
+            core.session = .Some(SessionToken { session, generation })
+            core.phase = .Registered { session, generation }
+            if heartbeat_interval_ms > 0u64 {
+                core.config.heartbeat_interval_ms = heartbeat_interval_ms
+            }
+            if heartbeat_timeout_ms > 0u64 {
+                core.config.heartbeat_timeout_ms = heartbeat_timeout_ms
+            }
+            core.next_heartbeat_ms = now_ms.saturating_add(core.config.heartbeat_interval_ms)
+            core.reconnect_attempts = 0u32
+            let pair_result = try core.broker.pair(core.config.engine.clone())
+            match pair_result {
+                .Ok(()) => ()
+                .Err(_) => ()
+            }
+            effects.push(NodeEffect.EmitHealth {
+                live: true,
+                ready: true,
+                health: .Healthy,
+                detail: .Some("registered with broker"),
+            })
+        }
+        .RegisterRejected { code, message } => {
+            if !(core.phase is .AwaitingRegister) {
+                core.stats.protocol_errors += 1u64
+                return effects
+            }
+            core.session = .None
+            core.reconnect_attempts = std.u32.saturating_add(core.reconnect_attempts, 1u32)
+            let delay = core.config.backoff.delay_for_attempt(core.reconnect_attempts.to_u64())
+            core.phase = .Backoff {
+                attempt: core.reconnect_attempts,
+                until_ms: now_ms.saturating_add(delay),
+            }
+            core.stats.reconnects += 1u64
+            effects.push(NodeEffect.DisconnectBroker { reason: "register rejected: ${code}: ${message}" })
+            effects.push(NodeEffect.EmitHealth {
+                live: true,
+                ready: false,
+                health: .Degraded,
+                detail: .Some("register rejected: ${code}"),
+            })
+        }
+        .Subscribe { session, generation, subscriber_id, camera_id, media } => {
+            if !core.token_matches(session, generation) {
+                core.stats.stale_token_drops += 1u64
+                return effects
+            }
+            let index_opt = core.camera_index(camera_id)
+            let .Some(index) = index_opt else {
+                core.stats.subscriptions_rejected += 1u64
+                match broker_error_effect(session, "unknown_camera", "camera ${camera_id} is not configured") {
+                    .Some(effect) => effects.push(effect)
+                    .None => core.stats.protocol_errors += 1u64,
+                }
+                return effects
+            }
+            let slot = core.cameras[index].clone()
+            if slot.state == CameraLinkState.Closed || slot.state == CameraLinkState.Failed {
+                core.stats.subscriptions_rejected += 1u64
+                match broker_error_effect(session, "camera_unavailable", "camera ${camera_id} is not open") {
+                    .Some(effect) => effects.push(effect)
+                    .None => core.stats.protocol_errors += 1u64,
+                }
+                return effects
+            }
+            let duplicate = false
+            for sub in slot.subscribers {
+                if sub.subscriber_id == subscriber_id && sub.media == media {
+                    duplicate = true
+                }
+            }
+            if duplicate {
+                core.stats.subscriptions_rejected += 1u64
+                match broker_error_effect(session, "duplicate_subscription", "subscriber ${subscriber_id} already subscribed to ${media.token()}") {
+                    .Some(effect) => effects.push(effect)
+                    .None => core.stats.protocol_errors += 1u64,
+                }
+                return effects
+            }
+            if slot.subscribers.len() >= core.config.max_subscribers_per_camera {
+                core.stats.subscriptions_rejected += 1u64
+                match broker_error_effect(session, "subscription_limit", "camera ${camera_id} reached its subscriber limit") {
+                    .Some(effect) => effects.push(effect)
+                    .None => core.stats.protocol_errors += 1u64,
+                }
+                return effects
+            }
+            let subscription_id = slot.next_subscription
+            let updated = slot.clone()
+            updated.next_subscription = slot.next_subscription + 1u64
+            updated.subscribers.push(SubscriberState {
+                subscriber_id,
+                subscription_id,
+                media,
+                queue_depth: 0u64,
+                frames_delivered: 0u64,
+                frames_dropped: 0u64,
+                slow_drops: 0u64,
+                last_sequence: 0u64,
+            })
+            core.cameras[index] = updated
+            core.stats.subscriptions_accepted += 1u64
+            match message_effect(NodeToBroker.SubscriptionAck {
+                session,
+                generation,
+                camera_id,
+                subscription_id,
+            }) {
+                .Some(effect) => effects.push(effect)
+                .None => core.stats.protocol_errors += 1u64,
+            }
+        }
+        .Unsubscribe { session, generation, subscriber_id, camera_id, media } => {
+            if !core.token_matches(session, generation) {
+                core.stats.stale_token_drops += 1u64
+                return effects
+            }
+            let index_opt = core.camera_index(camera_id)
+            let .Some(index) = index_opt else {
+                match broker_error_effect(session, "unknown_camera", "camera ${camera_id} is not configured") {
+                    .Some(effect) => effects.push(effect)
+                    .None => core.stats.protocol_errors += 1u64,
+                }
+                return effects
+            }
+            let slot = core.cameras[index].clone()
+            let found: Option<u64> = .None
+            let removed_subscription: u64 = 0u64
+            let si: u64 = 0u64
+            while si < slot.subscribers.len() {
+                let sub = slot.subscribers[si].clone()
+                if sub.subscriber_id == subscriber_id && sub.media == media {
+                    found = .Some(si)
+                    removed_subscription = sub.subscription_id
+                }
+                si += 1u64
+            }
+            let .Some(sub_index) = found else {
+                match broker_error_effect(session, "unknown_subscription", "subscriber ${subscriber_id} has no ${media.token()} subscription on camera ${camera_id}") {
+                    .Some(effect) => effects.push(effect)
+                    .None => core.stats.protocol_errors += 1u64,
+                }
+                return effects
+            }
+            let kept: Vec<SubscriberState> = []
+            let k: u64 = 0u64
+            while k < slot.subscribers.len() {
+                if k != sub_index {
+                    kept.push(slot.subscribers[k].clone())
+                }
+                k += 1u64
+            }
+            let updated = slot.clone()
+            updated.subscribers = kept
+            core.cameras[index] = updated
+            core.stats.subscriptions_removed += 1u64
+            match message_effect(NodeToBroker.UnsubscribeAck {
+                session,
+                generation,
+                camera_id,
+                subscription_id: removed_subscription,
+            }) {
+                .Some(effect) => effects.push(effect)
+                .None => core.stats.protocol_errors += 1u64,
+            }
+        }
+        .HeartbeatAck { session, generation, sequence, received_at_ms } => {
+            if !core.token_matches(session, generation) {
+                core.stats.stale_token_drops += 1u64
+                return effects
+            }
+            let _ = received_at_ms
+            core.stats.heartbeats_acked += 1u64
+            if sequence > core.last_heartbeat_ack_sequence {
+                core.last_heartbeat_ack_sequence = sequence
+            }
+        }
+        .SetPermission { session, generation, permission, state } => {
+            if !core.token_matches(session, generation) {
+                core.stats.stale_token_drops += 1u64
+                return effects
+            }
+            let update = core.broker.update_permission(permission, state)
+            let _ = update
+            core.stats.permission_updates += 1u64
+            if permission == PermissionKind.Camera {
+                if state != PermissionState.Granted {
+                    let ci: u64 = 0u64
+                    while ci < core.cameras.len() {
+                        let slot = core.cameras[ci].clone()
+                        let had_subscribers = slot.subscribers.len()
+                        core.stats.subscriptions_removed += had_subscribers
+                        let updated = slot.clone()
+                        updated.subscribers = []
+                        if updated.state != CameraLinkState.Closed {
+                            updated.state = .Closed
+                            effects.push(NodeEffect.CloseCamera {
+                                camera_id: slot.camera_id,
+                                reason: "camera permission revoked".clone(),
+                            })
+                        }
+                        core.cameras[ci] = updated
+                        ci += 1u64
+                    }
+                    effects.push(NodeEffect.EmitHealth {
+                        live: true,
+                        ready: false,
+                        health: .Degraded,
+                        detail: .Some("camera permission revoked"),
+                    })
+                } else {
+                    let ci: u64 = 0u64
+                    while ci < core.cameras.len() {
+                        let slot = core.cameras[ci].clone()
+                        if slot.state == CameraLinkState.Closed {
+                            let updated = slot.clone()
+                            updated.state = .Opening
+                            updated.failure = .None
+                            updated.reopen_at_ms = .None
+                            core.cameras[ci] = updated
+                            effects.push(NodeEffect.OpenCamera {
+                                camera_id: slot.camera_id,
+                                stable_key: slot.stable_key.clone(),
+                                format: slot.format,
+                            })
+                        }
+                        ci += 1u64
+                    }
+                }
+            }
+        }
+        .Shutdown { session, generation, reason } => {
+            if !core.token_matches(session, generation) {
+                core.stats.stale_token_drops += 1u64
+                return effects
+            }
+            let stopped = core.stop_with_reason(now_ms, reason)
+            for effect in move stopped {
+                effects.push(effect)
+            }
+        }
+    }
+    effects
+}
+
+pub fn CaptureNodeCore.on_broker_disconnected(
+    mut core: CaptureNodeCore,
+    now_ms: u64,
+    reason: str,
+) -> Vec<NodeEffect> {
+    let effects: Vec<NodeEffect> = []
+    if core.phase is .Stopped || core.phase is .LoggedOut || core.phase is .Backoff { .. } {
+        return effects
+    }
+    let removed: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < core.cameras.len() {
+        let slot = core.cameras[ci].clone()
+        if slot.subscribers.len() > 0u64 {
+            removed += slot.subscribers.len()
+            let updated = slot.clone()
+            updated.subscribers = []
+            core.cameras[ci] = updated
+        }
+        ci += 1u64
+    }
+    core.stats.subscriptions_removed += removed
+    core.session = .None
+    let attempt: u32 = std.u32.saturating_add(core.reconnect_attempts, 1u32)
+    let reconnect_at = now_ms.saturating_add(core.config.backoff.delay_for_attempt(attempt.to_u64()))
+    let disconnect_result = try core.broker.disconnect(now_ms, reason.clone())
+    let scheduled_attempt = attempt
+    let scheduled_at = reconnect_at
+    match disconnect_result {
+        .Ok(()) => {
+            match core.broker.reconnect.pending_record() {
+                .Some(record) => {
+                    scheduled_attempt = record.attempt
+                    scheduled_at = record.reconnect_at_ms
+                }
+                .None => ()
+            }
+        }
+        .Err(_) => ()
+    }
+    core.reconnect_attempts = scheduled_attempt
+    core.phase = .Backoff { attempt: scheduled_attempt, until_ms: scheduled_at }
+    core.stats.reconnects += 1u64
+    effects.push(NodeEffect.DisconnectBroker { reason: reason.clone() })
+    effects.push(NodeEffect.EmitHealth {
+        live: true,
+        ready: false,
+        health: .Degraded,
+        detail: .Some("broker disconnected: ${reason}"),
+    })
+    effects
+}
+
+pub fn CaptureNodeCore.tick(mut core: CaptureNodeCore, now_ms: u64) -> Vec<NodeEffect> {
+    let effects: Vec<NodeEffect> = []
+    let ci: u64 = 0u64
+    while ci < core.cameras.len() {
+        let slot = core.cameras[ci].clone()
+        if slot.state == CameraLinkState.Failed {
+            match slot.reopen_at_ms {
+                .Some(until) => {
+                    if now_ms >= until {
+                        let updated = slot.clone()
+                        updated.state = .Opening
+                        updated.failure = .None
+                        updated.reopen_at_ms = .None
+                        core.cameras[ci] = updated
+                        effects.push(NodeEffect.OpenCamera {
+                            camera_id: slot.camera_id,
+                            stable_key: slot.stable_key.clone(),
+                            format: slot.format,
+                        })
+                    }
+                }
+                .None => ()
+            }
+        }
+        ci += 1u64
+    }
+    let phase = core.phase
+    match phase {
+        .Stopped | .LoggedOut | .Connecting => (),
+        .Backoff { attempt, until_ms } => {
+            let _ = attempt
+            if now_ms >= until_ms {
+                core.phase = .Connecting
+                effects.push(NodeEffect.ConnectBroker {
+                    endpoint: core.config.endpoint.clone(),
+                    transport: core.config.broker.clone(),
+                })
+                let registration = core.begin_register(now_ms)
+                for effect in move registration {
+                    effects.push(effect)
+                }
+            }
+        }
+        .AwaitingRegister => {
+            if now_ms.saturating_sub(core.last_broker_activity_ms) >= core.config.heartbeat_timeout_ms {
+                let disconnected = core.on_broker_disconnected(now_ms, "registration timed out")
+                for effect in move disconnected {
+                    effects.push(effect)
+                }
+            }
+        }
+        .Registered { session, generation } => {
+            if now_ms.saturating_sub(core.last_broker_activity_ms) >= core.config.heartbeat_timeout_ms {
+                let disconnected = core.on_broker_disconnected(now_ms, "heartbeat timed out")
+                for effect in move disconnected {
+                    effects.push(effect)
+                }
+            } else if now_ms >= core.next_heartbeat_ms {
+                let sequence = core.heartbeat_sequence
+                core.heartbeat_sequence += 1u64
+                core.stats.heartbeats_sent += 1u64
+                core.next_heartbeat_ms = now_ms.saturating_add(core.config.heartbeat_interval_ms)
+                let heartbeat = NodeToBroker.Heartbeat {
+                    session,
+                    generation,
+                    sequence,
+                    sent_at_ms: now_ms,
+                }
+                match message_effect(heartbeat) {
+                    .Some(effect) => effects.push(effect)
+                    .None => core.stats.protocol_errors += 1u64,
+                }
+            }
+        }
+    }
+    effects
+}
+
+pub fn CaptureNodeCore.on_camera_frame(
+    mut core: CaptureNodeCore,
+    camera_id: u64,
+    frame: CaptureFrame,
+    now_ms: u64,
+) -> Vec<NodeEffect> {
+    let _ = now_ms
+    let effects: Vec<NodeEffect> = []
+    let index_opt = core.camera_index(camera_id)
+    let .Some(index) = index_opt else {
+        core.stats.unknown_camera_frames += 1u64
+        core.stats.frames_dropped_unknown += 1u64
+        return effects
+    }
+    let slot = core.cameras[index].clone()
+    if slot.state == CameraLinkState.Closed || slot.state == CameraLinkState.Failed {
+        core.stats.unknown_camera_frames += 1u64
+        core.stats.frames_dropped_unknown += 1u64
+        return effects
+    }
+    if slot.state != CameraLinkState.Streaming {
+        slot.state = .Streaming
+        slot.failure = .None
+        slot.reopen_at_ms = .None
+    }
+    slot.frames_received += 1u64
+    core.stats.frames_received += 1u64
+    if core.session is .None {
+        core.cameras[index] = slot
+        return effects
+    }
+    let max_queue = core.config.subscriber_queue_limit
+    let si: u64 = 0u64
+    while si < slot.subscribers.len() {
+        let sub = slot.subscribers[si].clone()
+        if sub.media == frame.media {
+            if sub.queue_depth >= max_queue {
+                let updated = sub.clone()
+                updated.frames_dropped += 1u64
+                updated.slow_drops += 1u64
+                slot.subscribers[si] = updated
+                core.stats.frames_dropped_slow += 1u64
+            } else {
+                let updated = sub.clone()
+                updated.queue_depth += 1u64
+                updated.frames_delivered += 1u64
+                updated.last_sequence = frame.sequence
+                slot.subscribers[si] = updated
+                slot.frames_fanned_out += 1u64
+                core.stats.frames_fanned_out += 1u64
+                let channel = "${camera_id}/${sub.subscriber_id}/${frame.media.token()}"
+                effects.push(NodeEffect.SendFrameTo {
+                    channel,
+                    camera_id,
+                    subscriber_id: sub.subscriber_id,
+                    subscription_id: sub.subscription_id,
+                    media: frame.media,
+                    sequence: frame.sequence,
+                    presentation_ns: frame.presentation_ns,
+                    keyframe: frame.keyframe,
+                    payload: frame.payload.clone(),
+                })
+            }
+        }
+        si += 1u64
+    }
+    core.cameras[index] = slot
+    effects
+}
+
+pub fn CaptureNodeCore.on_frame_sent(
+    mut core: CaptureNodeCore,
+    camera_id: u64,
+    subscriber_id: u64,
+    media: MediaKind,
+) -> bool {
+    let index_opt = core.camera_index(camera_id)
+    let .Some(index) = index_opt else {
+        return false
+    }
+    let slot = core.cameras[index].clone()
+    let si: u64 = 0u64
+    let sent = false
+    while si < slot.subscribers.len() {
+        let sub = slot.subscribers[si].clone()
+        if sub.subscriber_id == subscriber_id && sub.media == media && sub.queue_depth > 0u64 {
+            let updated = sub.clone()
+            updated.queue_depth -= 1u64
+            let updated_slot = slot.clone()
+            updated_slot.subscribers[si] = updated
+            core.cameras[index] = updated_slot
+            sent = true
+            return sent
+        }
+        si += 1u64
+    }
+    sent
+}
+
+pub fn CaptureNodeCore.on_camera_error(
+    mut core: CaptureNodeCore,
+    camera_id: u64,
+    detail: str,
+    now_ms: u64,
+) -> Vec<NodeEffect> {
+    let effects: Vec<NodeEffect> = []
+    let index_opt = core.camera_index(camera_id)
+    let .Some(index) = index_opt else {
+        return effects
+    }
+    let slot = core.cameras[index].clone()
+    let removed = slot.subscribers.len()
+    core.stats.subscriptions_removed += removed
+    let updated = slot.clone()
+    updated.state = .Failed
+    updated.failure = .Some(detail.clone())
+    updated.reopen_at_ms = .Some(now_ms.saturating_add(core.config.backoff.initial_ms))
+    updated.subscribers = []
+    core.cameras[index] = updated
+    effects.push(NodeEffect.CloseCamera { camera_id, reason: detail.clone() })
+    effects.push(NodeEffect.EmitHealth {
+        live: true,
+        ready: false,
+        health: .Degraded,
+        detail: .Some("camera ${camera_id} failed: ${detail}"),
+    })
+    effects
+}
+
+pub fn CaptureNodeCore.invariants_hold(core: CaptureNodeCore) -> bool {
+    let phase = core.phase
+    let registered = phase is .Registered { .. }
+    if registered && core.session is .None {
+        return false
+    }
+    if !registered && core.session is .Some(_) {
+        return false
+    }
+    for slot in core.cameras {
+        if slot.subscribers.len() > core.config.max_subscribers_per_camera {
+            return false
+        }
+        if !registered && slot.subscribers.len() > 0u64 {
+            return false
+        }
+        if (slot.state == CameraLinkState.Closed || slot.state == CameraLinkState.Failed)
+            && slot.subscribers.len() > 0u64
+        {
+            return false
+        }
+        let si: u64 = 0u64
+        while si < slot.subscribers.len() {
+            let sub = slot.subscribers[si].clone()
+            if sub.queue_depth > core.config.subscriber_queue_limit {
+                return false
+            }
+            if sub.subscription_id == 0u64 || sub.subscription_id >= slot.next_subscription {
+                return false
+            }
+            let sj: u64 = si + 1u64
+            while sj < slot.subscribers.len() {
+                let other = slot.subscribers[sj].clone()
+                if other.subscriber_id == sub.subscriber_id && other.media == sub.media {
+                    return false
+                }
+                if other.subscription_id == sub.subscription_id {
+                    return false
+                }
+                sj += 1u64
+            }
+            si += 1u64
+        }
+    }
+    true
+}

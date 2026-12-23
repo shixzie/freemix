@@ -1,0 +1,338 @@
+namespace freemix.ptz
+
+// Deterministic in-memory PTZ adapter with common VISCA coordinate ranges.
+
+/// Configuration used to create one fake VISCA-like camera.
+@derive(Eq, Show)
+pub struct FakeViscaCamera {
+    pub id: CameraId
+    pub name: str
+    pub capabilities: CameraCapabilities
+    pub initial_position: CameraPosition
+}
+
+pub fn FakeViscaCamera.new(id: CameraId, name: str) -> FakeViscaCamera {
+    FakeViscaCamera {
+        id: id.clone(),
+        name: name.clone(),
+        capabilities: visca_camera_capabilities(),
+        initial_position: CameraPosition { pan: 0, tilt: 0, zoom: .Some(0), focus: .Some(0) },
+    }
+}
+
+priv struct FakeCameraState {
+    pub descriptor: CameraDescriptor
+    pub telemetry: Telemetry
+    pub presets: Map<PresetId, Preset>
+}
+
+/// Deterministic in-memory adapter.
+pub struct FakeViscaAdapter {
+    priv cameras: Map<CameraId, FakeCameraState>
+    priv camera_order: Vec<CameraId>
+    priv next_movement_id: u64
+}
+
+pub fn FakeViscaAdapter.new(cameras: Vec<FakeViscaCamera>) -> FakeViscaAdapter {
+    let map: Map<CameraId, FakeCameraState> = Map.new()
+    let order: Vec<CameraId> = Vec.new()
+    for camera in cameras {
+        let id = camera.id.clone()
+        let position = camera.initial_position.clamped(camera.capabilities)
+        let state = FakeCameraState {
+            descriptor: CameraDescriptor {
+                id: id.clone(),
+                name: camera.name.clone(),
+                capabilities: camera.capabilities,
+            },
+            telemetry: Telemetry {
+                connection: .Connected { generation: 1 },
+                position,
+                movement: .Idle,
+                commands_accepted: 0,
+                recovery: RecoveryTelemetry.empty(),
+                last_error: .None,
+            },
+            presets: Map.new(),
+        }
+        map.insert(id.clone(), state)
+        order.push(id)
+    }
+    order.sort_by { (a: CameraId, b: CameraId) -> std.Ordering => std.text.cmp(a.value, b.value) }
+    FakeViscaAdapter { cameras: map, camera_order: order, next_movement_id: 1 }
+}
+
+pub fn FakeViscaAdapter.cameras(adapter: FakeViscaAdapter) -> Vec<CameraDescriptor> {
+    let out: Vec<CameraDescriptor> = Vec.new()
+    for id in adapter.camera_order {
+        match adapter.cameras.lookup(id) {
+            .Some(camera) => out.push(camera.descriptor.clone())
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn FakeViscaAdapter.telemetry(
+    adapter: FakeViscaAdapter,
+    camera_id: CameraId,
+) -> Telemetry fails { AdapterError } {
+    match adapter.cameras.lookup(camera_id) {
+        .Some(camera) => camera.telemetry.clone()
+        .None => fail AdapterError.CameraNotFound(camera_id.clone())
+    }
+}
+
+pub fn FakeViscaAdapter.presets(
+    adapter: FakeViscaAdapter,
+    camera_id: CameraId,
+) -> Vec<Preset> fails { AdapterError } {
+    match adapter.cameras.lookup(camera_id) {
+        .None => fail AdapterError.CameraNotFound(camera_id.clone())
+        .Some(camera) => {
+            let out: Vec<Preset> = Vec.new()
+            for preset in camera.presets.values_view() {
+                out.push(preset.clone())
+            }
+            out.sort_by { (a: Preset, b: Preset) -> std.Ordering => a.id.cmp(b.id) }
+            out
+        }
+    }
+}
+
+priv fn disconnect_detail(reason: DisconnectReason) -> str {
+    match reason {
+        .Requested => "requested"
+        .TransportLost => "transport lost"
+        .Timeout => "timeout"
+        .DeviceRejected => "device rejected"
+    }
+}
+
+/// Simulates a transport failure without depending on a network stack.
+pub fn FakeViscaAdapter.disconnect(
+    mut adapter: FakeViscaAdapter,
+    camera_id: CameraId,
+    reason: DisconnectReason,
+) -> Telemetry fails { AdapterError } {
+    let camera = match adapter.cameras.lookup(camera_id) {
+        .Some(c) => c
+        .None => fail AdapterError.CameraNotFound(camera_id.clone())
+    }
+    camera.telemetry.connection = .Disconnected { reason }
+    if camera.telemetry.movement is .Moving { id, kind } {
+        camera.telemetry.movement = .Stopped { id, kind }
+    }
+    camera.telemetry.last_error = .Some("disconnected: ${disconnect_detail(reason)}")
+    let telemetry = camera.telemetry.clone()
+    adapter.cameras.insert(camera_id.clone(), camera)
+    telemetry
+}
+
+priv fn validate_optional_axes(
+    caps: CameraCapabilities,
+    zoom: Option<i32>,
+    focus: Option<i32>,
+) -> () fails { AdapterError } {
+    if zoom is .Some(_) && caps.zoom is .None {
+        fail AdapterError.UnsupportedAxis(.Zoom)
+    }
+    if focus is .Some(_) && caps.focus is .None {
+        fail AdapterError.UnsupportedAxis(.Focus)
+    }
+}
+
+priv fn validate_intent(
+    caps: CameraCapabilities,
+    intent: PtzIntent,
+) -> () fails { AdapterError } {
+    match intent.clone() {
+        .MoveAbsolute(movement) => {
+            if !caps.absolute_movement {
+                fail AdapterError.UnsupportedIntent("absolute movement")
+            }
+            validate_optional_axes(caps, movement.zoom, movement.focus)?
+        }
+        .MoveRelative(movement) => {
+            if !caps.relative_movement {
+                fail AdapterError.UnsupportedIntent("relative movement")
+            }
+            validate_optional_axes(caps, movement.zoom, movement.focus)?
+        }
+        .MoveContinuous(movement) => {
+            let zoom: Option<i32> = if movement.zoom != 0 { .Some(movement.zoom) } else { .None }
+            let focus: Option<i32> = if movement.focus != 0 { .Some(movement.focus) } else { .None }
+            validate_optional_axes(caps, zoom, focus)?
+        }
+        .Home => if !caps.home { fail AdapterError.UnsupportedIntent("home") }
+        .SavePreset { id, .. } => {
+            if !caps.supports_preset(id) { fail AdapterError.PresetOutOfRange(id) }
+        }
+        .RecallPreset(id) => {
+            if !caps.supports_preset(id) { fail AdapterError.PresetOutOfRange(id) }
+        }
+        .DeletePreset(id) => {
+            if !caps.supports_preset(id) { fail AdapterError.PresetOutOfRange(id) }
+        }
+        .Stop => {}
+    }
+}
+
+priv fn movement_needed(intent: PtzIntent) -> bool {
+    match intent {
+        .MoveAbsolute(_) | .MoveRelative(_) | .MoveContinuous(_) | .Home | .RecallPreset(_) => true
+        _ => false
+    }
+}
+
+pub fn FakeViscaAdapter.execute(
+    mut adapter: FakeViscaAdapter,
+    camera_id: CameraId,
+    intent: PtzIntent,
+) -> CommandOutcome fails { AdapterError } {
+    let camera = match adapter.cameras.lookup(camera_id) {
+        .Some(c) => c
+        .None => fail AdapterError.CameraNotFound(camera_id.clone())
+    }
+    if !(camera.telemetry.connection is .Connected { .. }) {
+        fail AdapterError.Disconnected(camera_id.clone())
+    }
+    validate_intent(camera.descriptor.capabilities, intent)?
+    let applied = intent.clamped(camera.descriptor.capabilities, camera.telemetry.position)
+    let movement_id: Option<MovementId> = if movement_needed(applied) {
+        let id = adapter.next_movement_id
+        if id == 18_446_744_073_709_551_615 {
+            fail AdapterError.MovementCounterExhausted
+        }
+        adapter.next_movement_id = id + 1
+        .Some(MovementId.new(id))
+    } else {
+        .None
+    }
+    let movement: MovementState = match applied.clone() {
+        .Stop => {
+            match camera.telemetry.movement {
+                .Moving { id, kind } => .Stopped { id, kind }
+                existing => existing
+            }
+        }
+        .SavePreset { id, name } => {
+            camera.presets.insert(id, Preset {
+                id,
+                name: name.clone(),
+                position: camera.telemetry.position,
+            })
+            camera.telemetry.movement
+        }
+        .DeletePreset(id) => {
+            match camera.presets.remove(id) {
+                .Some(_) => {}
+                .None => fail AdapterError.PresetNotFound(id)
+            }
+            camera.telemetry.movement
+        }
+        .MoveAbsolute(m) => {
+            camera.telemetry.position = CameraPosition {
+                pan: m.pan,
+                tilt: m.tilt,
+                zoom: m.zoom,
+                focus: m.focus,
+            }
+            let mid = movement_id ?? MovementId.new(0)
+            .Completed { id: mid, kind: .Absolute }
+        }
+        .MoveRelative(m) => {
+            apply_relative(mut camera.telemetry.position, m)
+            let mid = movement_id ?? MovementId.new(0)
+            .Completed { id: mid, kind: .Relative }
+        }
+        .MoveContinuous(_) => {
+            let mid = movement_id ?? MovementId.new(0)
+            .Moving { id: mid, kind: .Continuous }
+        }
+        .Home => {
+            let caps = camera.descriptor.capabilities
+            let zoom: Option<i32> = match caps.zoom {
+                .Some(axis) => .Some(axis.position.min)
+                .None => .None
+            }
+            let focus: Option<i32> = match caps.focus {
+                .Some(axis) => .Some(axis.position.min)
+                .None => .None
+            }
+            camera.telemetry.position = CameraPosition { pan: 0, tilt: 0, zoom, focus }.clamped(caps)
+            let mid = movement_id ?? MovementId.new(0)
+            .Completed { id: mid, kind: .Home }
+        }
+        .RecallPreset(id) => {
+            let position = match camera.presets.lookup(id) {
+                .Some(preset) => preset.position
+                .None => fail AdapterError.PresetNotFound(id)
+            }
+            camera.telemetry.position = position
+            let mid = movement_id ?? MovementId.new(0)
+            .Completed { id: mid, kind: .Preset }
+        }
+    }
+    camera.telemetry.movement = movement
+    camera.telemetry.commands_accepted = camera.telemetry.commands_accepted + 1
+    camera.telemetry.last_error = .None
+    let telemetry = camera.telemetry.clone()
+    adapter.cameras.insert(camera_id.clone(), camera)
+    CommandOutcome { applied, movement, telemetry }
+}
+
+priv fn apply_relative(mut position: CameraPosition, movement: RelativeMove) -> () {
+    position.pan += movement.pan
+    position.tilt += movement.tilt
+    if movement.zoom is .Some(delta) && position.zoom is .Some(current) {
+        position.zoom = .Some(current + delta)
+    }
+    if movement.focus is .Some(delta) && position.focus is .Some(current) {
+        position.focus = .Some(current + delta)
+    }
+}
+
+pub fn FakeViscaAdapter.begin_recovery(
+    mut adapter: FakeViscaAdapter,
+    camera_id: CameraId,
+) -> Telemetry fails { AdapterError } {
+    let camera = match adapter.cameras.lookup(camera_id) {
+        .Some(c) => c
+        .None => fail AdapterError.CameraNotFound(camera_id.clone())
+    }
+    let attempts: u32 = if camera.telemetry.recovery.attempts == 4_294_967_295 {
+        4_294_967_295
+    } else {
+        camera.telemetry.recovery.attempts + 1
+    }
+    camera.telemetry.recovery.attempts = attempts
+    camera.telemetry.connection = .Recovering { attempt: attempts }
+    let telemetry = camera.telemetry.clone()
+    adapter.cameras.insert(camera_id.clone(), camera)
+    telemetry
+}
+
+pub fn FakeViscaAdapter.complete_recovery(
+    mut adapter: FakeViscaAdapter,
+    camera_id: CameraId,
+) -> Telemetry fails { AdapterError } {
+    let camera = match adapter.cameras.lookup(camera_id) {
+        .Some(c) => c
+        .None => fail AdapterError.CameraNotFound(camera_id.clone())
+    }
+    if !(camera.telemetry.connection is .Recovering { .. }) {
+        fail AdapterError.RecoveryNotStarted(camera_id.clone())
+    }
+    let successes: u32 = if camera.telemetry.recovery.successes == 4_294_967_295 {
+        4_294_967_295
+    } else {
+        camera.telemetry.recovery.successes + 1
+    }
+    camera.telemetry.recovery.successes = successes
+    camera.telemetry.connection = .Connected { generation: successes.to_u64() + 1 }
+    camera.telemetry.last_error = .None
+    let telemetry = camera.telemetry.clone()
+    adapter.cameras.insert(camera_id.clone(), camera)
+    telemetry
+}

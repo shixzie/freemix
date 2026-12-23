@@ -1,0 +1,393 @@
+namespace freemix.capture_node
+
+// Abstract broker-session / subscription model mirroring CaptureNodeCore:
+// phase 0 stopped, 1 awaiting register, 2 registered, 3 backoff; two cameras
+// (open_mask bits) with up to two video subscribers each and queue limit 2.
+
+priv const MT_QUEUE_LIMIT: u8 = 2u8
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct ModelState {
+    phase: u8
+    token_gen: u8
+    open_mask: u8
+    subs0: u8
+    subs1: u8
+    q00: u8
+    q01: u8
+    q10: u8
+    q11: u8
+    delivered: u8
+    violated: bool
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum ModelAct {
+    Register
+    Tick
+    Disconnect
+    OpenCam { cam: u8 }
+    CloseCam { cam: u8 }
+    Subscribe { cam: u8, sub: u8 }
+    Unsubscribe { cam: u8, sub: u8 }
+    Drain { cam: u8, sub: u8 }
+    Frame { cam: u8 }
+}
+
+@derive(Copy)
+priv struct SessionModel {
+    broken: bool,
+}
+
+priv fn mt_popcount(v: u8) -> u64 {
+    let count: u64 = 0u64
+    if (v & 1u8) != 0u8 {
+        count += 1u64
+    }
+    if (v & 2u8) != 0u8 {
+        count += 1u64
+    }
+    count
+}
+
+priv fn mt_cam_open(s: ModelState, cam: u8) -> bool {
+    if cam == 0u8 {
+        (s.open_mask & 1u8) != 0u8
+    } else {
+        (s.open_mask & 2u8) != 0u8
+    }
+}
+
+priv fn mt_set_open(s: ModelState, cam: u8, open: bool) -> u8 {
+    let bit = if cam == 0u8 { 1u8 } else { 2u8 }
+    if open {
+        s.open_mask | bit
+    } else {
+        s.open_mask & (255u8 ^ bit)
+    }
+}
+
+priv fn mt_subs(s: ModelState, cam: u8) -> u8 {
+    if cam == 0u8 {
+        s.subs0
+    } else {
+        s.subs1
+    }
+}
+
+priv fn mt_has_sub(s: ModelState, cam: u8, sub: u8) -> bool {
+    let bit = if sub == 0u8 { 1u8 } else { 2u8 }
+    (mt_subs(s, cam) & bit) != 0u8
+}
+
+priv fn mt_q(s: ModelState, cam: u8, sub: u8) -> u8 {
+    if cam == 0u8 {
+        if sub == 0u8 { s.q00 } else { s.q01 }
+    } else {
+        if sub == 0u8 { s.q10 } else { s.q11 }
+    }
+}
+
+priv fn mt_with_q(s: ModelState, cam: u8, sub: u8, q: u8) -> ModelState {
+    let out = s
+    if cam == 0u8 {
+        if sub == 0u8 {
+            out.q00 = q
+        } else {
+            out.q01 = q
+        }
+    } else {
+        if sub == 0u8 {
+            out.q10 = q
+        } else {
+            out.q11 = q
+        }
+    }
+    out
+}
+
+impl verify.Model<ModelState, ModelAct> for SessionModel {
+    fn init(_m: Self, mut out: Vec<ModelState>) {
+        out.push(ModelState {
+            phase: 1u8,
+            token_gen: 0u8,
+            open_mask: 3u8,
+            subs0: 0u8,
+            subs1: 0u8,
+            q00: 0u8,
+            q01: 0u8,
+            q10: 0u8,
+            q11: 0u8,
+            delivered: 0u8,
+            violated: false,
+        })
+    }
+
+    fn actions(_m: Self, s: ModelState, mut out: Vec<ModelAct>) {
+        if s.phase == 1u8 && s.token_gen < 2u8 {
+            out.push(.Register)
+        }
+        if s.phase == 3u8 {
+            out.push(.Tick)
+        }
+        if s.phase == 2u8 {
+            out.push(.Disconnect)
+            let cam: u8 = 0u8
+            while cam < 2u8 {
+                if mt_cam_open(s, cam) {
+                    out.push(.CloseCam { cam })
+                    let subs = mt_subs(s, cam)
+                    if subs != 0u8 {
+                        out.push(.Frame { cam })
+                    }
+                    let sub: u8 = 0u8
+                    while sub < 2u8 {
+                        if mt_has_sub(s, cam, sub) {
+                            out.push(.Unsubscribe { cam, sub })
+                            if mt_q(s, cam, sub) > 0u8 {
+                                out.push(.Drain { cam, sub })
+                            }
+                        } else if mt_popcount(subs) < 2u64 {
+                            out.push(.Subscribe { cam, sub })
+                        }
+                        sub += 1u8
+                    }
+                } else {
+                    out.push(.OpenCam { cam })
+                }
+                cam += 1u8
+            }
+        }
+    }
+
+    fn step(m: Self, s: ModelState, a: ModelAct) -> Option<ModelState> {
+        match a {
+            .Register => {
+                if s.phase != 1u8 || s.token_gen >= 2u8 {
+                    .None
+                } else {
+                    let next = s
+                    next.phase = 2u8
+                    next.token_gen = s.token_gen + 1u8
+                    next.subs0 = 0u8
+                    next.subs1 = 0u8
+                    next.q00 = 0u8
+                    next.q01 = 0u8
+                    next.q10 = 0u8
+                    next.q11 = 0u8
+                    .Some(next)
+                }
+            }
+            .Tick => {
+                if s.phase != 3u8 {
+                    .None
+                } else {
+                    let next = s
+                    next.phase = 1u8
+                    .Some(next)
+                }
+            }
+            .Disconnect => {
+                if s.phase != 2u8 {
+                    .None
+                } else {
+                    let next = s
+                    next.phase = 3u8
+                    next.subs0 = 0u8
+                    next.subs1 = 0u8
+                    next.q00 = 0u8
+                    next.q01 = 0u8
+                    next.q10 = 0u8
+                    next.q11 = 0u8
+                    .Some(next)
+                }
+            }
+            .OpenCam { cam } => {
+                if s.phase != 2u8 || mt_cam_open(s, cam) {
+                    .None
+                } else {
+                    let next = s
+                    next.open_mask = mt_set_open(s, cam, true)
+                    .Some(next)
+                }
+            }
+            .CloseCam { cam } => {
+                if s.phase != 2u8 || !mt_cam_open(s, cam) {
+                    .None
+                } else {
+                    let next = s
+                    next.open_mask = mt_set_open(s, cam, false)
+                    if cam == 0u8 {
+                        next.subs0 = 0u8
+                        next.q00 = 0u8
+                        next.q01 = 0u8
+                    } else {
+                        next.subs1 = 0u8
+                        next.q10 = 0u8
+                        next.q11 = 0u8
+                    }
+                    .Some(next)
+                }
+            }
+            .Subscribe { cam, sub } => {
+                if s.phase != 2u8 || !mt_cam_open(s, cam) || mt_has_sub(s, cam, sub) {
+                    .None
+                } else if mt_popcount(mt_subs(s, cam)) >= 2u64 {
+                    .None
+                } else {
+                    let bit = if sub == 0u8 { 1u8 } else { 2u8 }
+                    let next = s
+                    if cam == 0u8 {
+                        next.subs0 = s.subs0 | bit
+                    } else {
+                        next.subs1 = s.subs1 | bit
+                    }
+                    let cleared = mt_with_q(next, cam, sub, 0u8)
+                    .Some(cleared)
+                }
+            }
+            .Unsubscribe { cam, sub } => {
+                if s.phase != 2u8 || !mt_has_sub(s, cam, sub) {
+                    .None
+                } else {
+                    let bit = if sub == 0u8 { 1u8 } else { 2u8 }
+                    let next = s
+                    if cam == 0u8 {
+                        next.subs0 = s.subs0 & (255u8 ^ bit)
+                    } else {
+                        next.subs1 = s.subs1 & (255u8 ^ bit)
+                    }
+                    let cleared = mt_with_q(next, cam, sub, 0u8)
+                    .Some(cleared)
+                }
+            }
+            .Drain { cam, sub } => {
+                let q = mt_q(s, cam, sub)
+                if s.phase != 2u8 || !mt_has_sub(s, cam, sub) || q == 0u8 {
+                    .None
+                } else {
+                    .Some(mt_with_q(s, cam, sub, q - 1u8))
+                }
+            }
+            .Frame { cam } => {
+                if s.phase != 2u8 || !mt_cam_open(s, cam) || mt_subs(s, cam) == 0u8 {
+                    .None
+                } else if mt_queue_limit_reached(s, cam) {
+                    .None
+                } else {
+                    .Some(mt_frame_step(m, s, cam))
+                }
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ModelState, mut broken: Vec<verify.FailureId>) {
+        if s.violated {
+            broken.push(verify.FailureId.invariant(
+                "fanout",
+                verify.FailureKind.Custom("slow_subscriber_blocked_other_subscriber"),
+            ))
+        }
+        if s.phase != 2u8 && (s.subs0 != 0u8 || s.subs1 != 0u8) {
+            broken.push(verify.FailureId.invariant(
+                "session",
+                verify.FailureKind.Custom("orphan_subscription_outside_registered_session"),
+            ))
+        }
+        if !mt_cam_open(s, 0u8) && s.subs0 != 0u8 {
+            broken.push(verify.FailureId.invariant(
+                "camera",
+                verify.FailureKind.Custom("subscription_references_closed_camera"),
+            ))
+        }
+        if !mt_cam_open(s, 1u8) && s.subs1 != 0u8 {
+            broken.push(verify.FailureId.invariant(
+                "camera",
+                verify.FailureKind.Custom("subscription_references_closed_camera"),
+            ))
+        }
+        if mt_popcount(s.subs0) > 2u64 || mt_popcount(s.subs1) > 2u64 {
+            broken.push(verify.FailureId.invariant(
+                "limit",
+                verify.FailureKind.Custom("subscriber_limit_exceeded"),
+            ))
+        }
+        if s.q00 > MT_QUEUE_LIMIT || s.q01 > MT_QUEUE_LIMIT || s.q10 > MT_QUEUE_LIMIT || s.q11 > MT_QUEUE_LIMIT {
+            broken.push(verify.FailureId.invariant(
+                "limit",
+                verify.FailureKind.Custom("subscriber_queue_limit_exceeded"),
+            ))
+        }
+        if s.token_gen > 2u8 {
+            broken.push(verify.FailureId.invariant(
+                "session",
+                verify.FailureKind.Custom("token_generation_out_of_bounds"),
+            ))
+        }
+    }
+}
+
+priv fn mt_queue_limit_reached(s: ModelState, cam: u8) -> bool {
+    if cam == 0u8 {
+        let sub0_full = !mt_has_sub(s, cam, 0u8) || s.q00 >= MT_QUEUE_LIMIT
+        let sub1_full = !mt_has_sub(s, cam, 1u8) || s.q01 >= MT_QUEUE_LIMIT
+        sub0_full && sub1_full
+    } else {
+        let sub0_full = !mt_has_sub(s, cam, 0u8) || s.q10 >= MT_QUEUE_LIMIT
+        let sub1_full = !mt_has_sub(s, cam, 1u8) || s.q11 >= MT_QUEUE_LIMIT
+        sub0_full && sub1_full
+    }
+}
+
+priv fn mt_frame_step(m: SessionModel, s: ModelState, cam: u8) -> ModelState {
+    let next = s
+    let has0 = mt_has_sub(s, cam, 0u8)
+    let has1 = mt_has_sub(s, cam, 1u8)
+    let q0 = mt_q(s, cam, 0u8)
+    let q1 = mt_q(s, cam, 1u8)
+    let slow0 = has0 && q0 >= MT_QUEUE_LIMIT
+    let slow1 = has1 && q1 >= MT_QUEUE_LIMIT
+    let deliver0 = has0 && !slow0
+    let deliver1 = has1 && !slow1
+    let bug = m.broken && ((slow0 && deliver1) || (slow1 && deliver0))
+    if bug {
+        next.violated = true
+        return next
+    }
+    let updated0 = mt_with_q(next, cam, 0u8, if deliver0 { q0 + 1u8 } else { q0 })
+    let updated = mt_with_q(updated0, cam, 1u8, if deliver1 { q1 + 1u8 } else { q1 })
+    if deliver0 || deliver1 {
+        if updated.delivered < 3u8 {
+            updated.delivered = updated.delivered + 1u8
+        }
+    }
+    updated
+}
+
+impl verify.Named<ModelAct> for SessionModel {
+    fn action_name(_m: Self, a: ModelAct) -> str {
+        match a {
+            .Register => "register"
+            .Tick => "tick"
+            .Disconnect => "disconnect"
+            .OpenCam { cam } => "open_camera_${cam}"
+            .CloseCam { cam } => "close_camera_${cam}"
+            .Subscribe { cam, sub } => "subscribe_${cam}_${sub}"
+            .Unsubscribe { cam, sub } => "unsubscribe_${cam}_${sub}"
+            .Drain { cam, sub } => "drain_${cam}_${sub}"
+            .Frame { cam } => "frame_${cam}"
+        }
+    }
+}
+
+test "verify model: subscriptions reference open cameras and reconnect clears tokens" {
+    let sp = verify.spec<SessionModel, ModelState, ModelAct>(SessionModel { broken: false })
+    let report = sp.try_explore(.{ name: "capture-node-broker-session", max_states: .Some(50_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+test "verify model: a slow subscriber blocking others is caught as violated" {
+    let sp = verify.spec<SessionModel, ModelState, ModelAct>(SessionModel { broken: true })
+    let report = sp.try_explore(.{ name: "capture-node-broker-session-broken", max_states: .Some(50_000) })
+    assert report.verdict is verify.Proof.Violated { .. }
+}

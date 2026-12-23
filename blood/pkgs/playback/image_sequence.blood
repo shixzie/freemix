@@ -1,0 +1,735 @@
+namespace freemix.playback
+
+/// Maximum number of timeline frames in one sequence (including held gaps).
+pub const MAX_SEQUENCE_FRAMES: u64 = 1_048_576
+/// Maximum digits in a frame number; longer runs cannot be sequence members.
+pub const MAX_SEQUENCE_DIGITS: u64 = 18
+
+priv fn owned_text_slice(s: str, start: u64, end: u64) -> str {
+    let out: str = ""
+    out.push(s[start..end])
+    out
+}
+
+/// A supported image name split around its frame number.
+@derive(Eq, Show, std.Json)
+pub struct SequenceName {
+    pub prefix: str,
+    pub digits: str,
+    pub infix: str,
+    pub extension: str,
+    pub number: u64,
+}
+
+/// Splits a supported still-image name around its frame number.
+/// The frame number is the last ASCII digit run before the final `.`.
+pub fn parse_sequence_name(name: str) -> Option<SequenceName> {
+    if !is_supported_image(name) { return .None }
+    let dot = match last_dot(name) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let stem: str = name[..dot]
+    let ext: str = owned_text_slice(name, dot + 1, name.len)
+    let stem_len = stem.len
+    if stem_len == 0 { return .None }
+    // Find the last digit in the stem.
+    let end: u64 = stem_len
+    let found_end = false
+    while end > 0 {
+        if is_digit_byte(stem.byte(end - 1)) {
+            found_end = true
+            break
+        }
+        end -= 1
+    }
+    if !found_end { return .None }
+    let start = end
+    while start > 0 && is_digit_byte(stem.byte(start - 1)) {
+        start -= 1
+    }
+    let digit_len = end - start
+    if digit_len > MAX_SEQUENCE_DIGITS { return .None }
+    let digits: str = owned_text_slice(stem, start, end)
+    let number = parse_digits_str(digits)
+    if number == Option.None { return .None }
+    let value = match number {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let prefix: str = owned_text_slice(stem, 0, start)
+    let infix: str = owned_text_slice(stem, end, stem_len)
+    .Some(SequenceName { prefix, digits, infix, extension: ext, number: value })
+}
+
+priv fn parse_digits_str(s: str) -> Option<u64> {
+    let n = s.len
+    if n == 0 { return .None }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if !is_digit_byte(b) { return .None }
+        value = value * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    .Some(value)
+}
+
+/// How missing frame numbers inside a sequence are treated.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum GapPolicy { Reject, HoldPrevious, Skip }
+
+/// Observed zero-padding of member frame numbers.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SequencePadding {
+    Fixed { digits: u64 }
+    Unpadded
+    Mixed
+}
+
+/// One file of a discovered sequence.
+@derive(Eq, Show, std.Json)
+pub struct SequenceFile {
+    pub name: str,
+    pub number: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ImageSequenceError {
+    Listing { error: FolderListingError }
+    SeedNotFound { seed: str }
+    SeedNotNumbered { name: str }
+    DuplicateNumber { number: u64, first: str, second: str }
+    Gap { first_missing: u64, last_missing: u64 }
+    TooManyFrames { frames: u64, maximum: u64 }
+}
+
+priv struct SeqMember {
+    number: u64,
+    name: str,
+    digits_len: u64,
+}
+
+/// A numbered still-image sequence discovered from one folder listing.
+pub struct ImageSequence {
+    files: Vec<SequenceFile>,
+    gap_policy: GapPolicy,
+    padding: SequencePadding,
+    frame_count: u64,
+    missing_numbers: u64,
+    unrelated: u64,
+}
+
+pub fn ImageSequence.discover(
+    names: Vec<str>,
+    seed: str,
+    gap_policy: GapPolicy,
+) -> ImageSequence fails { ImageSequenceError } {
+    let listing = try { ImageFolderListing.from_names(names)? } catch {
+        error => fail ImageSequenceError.Listing { error }
+    }
+    // Check the seed is listed.
+    let seed_present = false
+    // `names` was borrowed by from_names and is still readable.
+    for name in names {
+        if name == seed {
+            seed_present = true
+            break
+        }
+    }
+    if !seed_present { fail ImageSequenceError.SeedNotFound { seed: seed.clone() } }
+    let key = match parse_sequence_name(seed) {
+        .Some(value) => value,
+        .None => fail ImageSequenceError.SeedNotNumbered { name: seed.clone() },
+    }
+    let members: Vec<SeqMember> = []
+    let unrelated: u64 = 0
+    let any_leading_zero = false
+    let lengths: Vec<u64> = []
+    for name in listing.images() {
+        let parsed = match parse_sequence_name(name) {
+            .Some(value) => value,
+            .None => {
+                unrelated += 1
+                continue
+            },
+        }
+        if parsed.prefix != key.prefix || parsed.infix != key.infix
+            || !std.text.eq_ignore_ascii_case(parsed.extension, key.extension)
+        {
+            unrelated += 1
+            continue
+        }
+        for existing in members {
+            if existing.number == parsed.number {
+                fail ImageSequenceError.DuplicateNumber {
+                    number: parsed.number,
+                    first: existing.name.clone(),
+                    second: name.clone(),
+                }
+            }
+        }
+        let digits_len = parsed.digits.len
+        if digits_len > 1 && parsed.digits.byte(0) == '0' { any_leading_zero = true }
+        lengths.push(digits_len)
+        members.push(SeqMember { number: parsed.number, name: name.clone(), digits_len })
+    }
+    let padding = if !any_leading_zero {
+        SequencePadding.Unpadded
+    } else {
+        let first_len = lengths[0]
+        let all_equal = true
+        for length in lengths {
+            if length != first_len { all_equal = false }
+        }
+        if all_equal {
+            SequencePadding.Fixed { digits: first_len }
+        } else {
+            SequencePadding.Mixed
+        }
+    }
+    members.sort_by(|a: SeqMember, b: SeqMember| -> Ordering {
+        std.Ord.cmp(a.number, b.number)
+    })
+    let files: Vec<SequenceFile> = []
+    for member in members {
+        files.push(SequenceFile { name: member.name.clone(), number: member.number })
+    }
+    if files.len() == 0 { fail ImageSequenceError.SeedNotFound { seed: seed.clone() } }
+    let first = files[0].number
+    let last = files[files.len() - 1].number
+    let span = last - first + 1
+    let present = files.len()
+    let missing_numbers = span - present
+    if gap_policy == .Reject {
+        let i: u64 = 0
+        while i + 1 < files.len() {
+            if files[i + 1].number != files[i].number + 1 {
+                fail ImageSequenceError.Gap {
+                    first_missing: files[i].number + 1,
+                    last_missing: files[i + 1].number - 1,
+                }
+            }
+            i += 1
+        }
+    }
+    let frames = if gap_policy == .HoldPrevious { span } else { present }
+    if frames > MAX_SEQUENCE_FRAMES {
+        fail ImageSequenceError.TooManyFrames { frames, maximum: MAX_SEQUENCE_FRAMES }
+    }
+    ImageSequence {
+        files,
+        gap_policy,
+        padding,
+        frame_count: frames,
+        missing_numbers,
+        unrelated,
+    }
+}
+
+pub fn ImageSequence.files(seq: ImageSequence) -> Vec<SequenceFile> { seq.files.clone() }
+
+pub fn ImageSequence.gap_policy(seq: ImageSequence) -> GapPolicy { seq.gap_policy }
+
+pub fn ImageSequence.padding(seq: ImageSequence) -> SequencePadding { seq.padding }
+
+pub fn ImageSequence.frame_count(seq: ImageSequence) -> u64 { seq.frame_count }
+
+pub fn ImageSequence.missing_numbers(seq: ImageSequence) -> u64 { seq.missing_numbers }
+
+pub fn ImageSequence.unrelated_images(seq: ImageSequence) -> u64 { seq.unrelated }
+
+pub fn ImageSequence.file_index(seq: ImageSequence, frame: u64) -> Option<u64> {
+    if frame >= seq.frame_count { return .None }
+    match seq.gap_policy {
+        .Reject | .Skip => .Some(frame),
+        .HoldPrevious => {
+            let target = seq.files[0].number + frame
+            let result: u64 = 0
+            let i: u64 = 0
+            while i < seq.files.len() {
+                if seq.files[i].number <= target {
+                    result = i
+                } else {
+                    break
+                }
+                i += 1
+            }
+            .Some(result)
+        },
+    }
+}
+
+pub fn ImageSequence.file(seq: ImageSequence, frame: u64) -> Option<SequenceFile> {
+    match seq.file_index(frame) {
+        .Some(index) => .Some(seq.files[index].clone()),
+        .None => .None,
+    }
+}
+
+/// File indices to keep resident for timeline `frames`, nearest first, without repeats.
+pub fn prefetch_order(seq: ImageSequence, frames: Vec<u64>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for frame in frames {
+        match seq.file_index(frame) {
+            .Some(index) => {
+                let present = false
+                for seen in order {
+                    if seen == index { present = true }
+                }
+                if !present { order.push(index) }
+            },
+            .None => {},
+        }
+    }
+    order
+}
+
+/// Behavour after the last timeline frame.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SequenceEndMode { Once, Loop, Hold }
+
+/// Resolved sequence position for one presentation time.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SequencePosition { BeforeStart, Frame(u64), Ended }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SequenceClockError { EmptySequence }
+
+/// Rational time base: one tick is `num / den` seconds.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct TimeBase { pub numerator: u64, pub denominator: u64 }
+
+pub fn TimeBase.new(numerator: u64, denominator: u64) -> TimeBase {
+    TimeBase { numerator, denominator }
+}
+
+/// Exact mapping from media time to sequence frame at a rational rate.
+/// Timeline frame `k` is shown for media times `t` with `k = floor(t * rate)`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SequenceClock {
+    pub rate: freemix.types.FrameRate,
+    pub frame_count: u64,
+    pub end_mode: SequenceEndMode,
+}
+
+pub fn SequenceClock.new(
+    rate: freemix.types.FrameRate,
+    frame_count: u64,
+    end_mode: SequenceEndMode,
+) -> SequenceClock fails { SequenceClockError } {
+    if frame_count == 0 { fail SequenceClockError.EmptySequence }
+    if rate.num == 0 || rate.den == 0 {
+        fail SequenceClockError.EmptySequence
+    }
+    SequenceClock { rate, frame_count, end_mode }
+}
+
+/// Exact `floor(value * numerator / denominator)` with overflow-safe fallback.
+pub fn mul_div_floor(value: u64, numerator: u64, denominator: u64) -> u64 {
+    if denominator == 0 || numerator == 0 || value == 0 { return 0 }
+    if value <= 18_446_744_073_709_551_615 / numerator {
+        return (value * numerator) / denominator
+    }
+    let prod = std.bigint.BigInt.mul(std.bigint.BigInt.from_u64(value), std.bigint.BigInt.from_u64(numerator))
+    let q = std.bigint.BigInt.div(prod, std.bigint.BigInt.from_u64(denominator)) ?? std.bigint.BigInt.zero()
+    if std.bigint.BigInt.bit_len(q) > 64 { return 18_446_744_073_709_551_615 }
+    std.bigint.BigInt.to_u64_wrapping(q)
+}
+
+/// Exact floor of `value * a_num * b_num / (a_den * b_den)`.
+pub fn mul_div_ratio_floor(value: u64, a_num: u64, a_den: u64, b_num: u64, b_den: u64) -> u64 {
+    if a_den == 0 || b_den == 0 { return 0 }
+    let max = 18_446_744_073_709_551_615
+    if a_num <= max / 1 && b_num <= max / 1 {
+        if (a_num == 0 || a_num <= max / b_num) && (a_den == 0 || a_den <= max / b_den) {
+            let num = a_num * b_num
+            let den = a_den * b_den
+            return mul_div_floor(value, num, den)
+        }
+    }
+    let num = std.bigint.BigInt.mul(std.bigint.BigInt.from_u64(a_num), std.bigint.BigInt.from_u64(b_num))
+    let den = std.bigint.BigInt.mul(std.bigint.BigInt.from_u64(a_den), std.bigint.BigInt.from_u64(b_den))
+    let prod = std.bigint.BigInt.mul(std.bigint.BigInt.from_u64(value), num)
+    let q = std.bigint.BigInt.div(prod, den) ?? std.bigint.BigInt.zero()
+    if std.bigint.BigInt.bit_len(q) > 64 { return max }
+    std.bigint.BigInt.to_u64_wrapping(q)
+}
+
+/// Exact ceil of `value * a_num * b_num / (a_den * b_den)`.
+pub fn mul_div_ratio_ceil(value: u64, a_num: u64, a_den: u64, b_num: u64, b_den: u64) -> u64 {
+    if a_den == 0 || b_den == 0 { return 0 }
+    let max = 18_446_744_073_709_551_615
+    if (a_num == 0 || a_num <= max / b_num) && (a_den == 0 || a_den <= max / b_den) && value <= max / (a_num * b_num + 1) {
+        let num = value * a_num * b_num
+        let den = a_den * b_den
+        let q = num / den
+        if num % den == 0 { q } else { q + 1 }
+    } else {
+        let num = std.bigint.BigInt.mul(std.bigint.BigInt.from_u64(value),
+            std.bigint.BigInt.mul(std.bigint.BigInt.from_u64(a_num), std.bigint.BigInt.from_u64(b_num)))
+        let den = std.bigint.BigInt.mul(std.bigint.BigInt.from_u64(a_den), std.bigint.BigInt.from_u64(b_den))
+        let den_minus = std.bigint.BigInt.sub(den, std.bigint.BigInt.one())
+        let rounded = std.bigint.BigInt.add(num, den_minus)
+        let q = std.bigint.BigInt.div(rounded, den) ?? std.bigint.BigInt.zero()
+        if std.bigint.BigInt.bit_len(q) > 64 { max } else { std.bigint.BigInt.to_u64_wrapping(q) }
+    }
+}
+
+pub fn SequenceClock.rate(clock: SequenceClock) -> freemix.types.FrameRate { clock.rate }
+
+pub fn SequenceClock.frame_count(clock: SequenceClock) -> u64 { clock.frame_count }
+
+pub fn SequenceClock.end_mode(clock: SequenceClock) -> SequenceEndMode { clock.end_mode }
+
+/// Position at `ticks` of `time_base` after the sequence start.
+pub fn SequenceClock.position_at_time(clock: SequenceClock, ticks: i64, time_base: TimeBase) -> SequencePosition {
+    if ticks < 0 { return .BeforeStart }
+    let media_frame = mul_div_ratio_floor(
+        ticks.to_u64(),
+        time_base.numerator,
+        time_base.denominator,
+        clock.rate.num,
+        clock.rate.den,
+    )
+    clock.resolve(media_frame)
+}
+
+/// Position on output frame `output_frame` of an output running at `output_rate`.
+pub fn SequenceClock.position_at_output_frame(
+    clock: SequenceClock,
+    output_frame: u64,
+    output_rate: freemix.types.FrameRate,
+) -> SequencePosition {
+    let media_frame = mul_div_ratio_floor(
+        output_frame,
+        output_rate.den,
+        output_rate.num,
+        clock.rate.num,
+        clock.rate.den,
+    )
+    clock.resolve(media_frame)
+}
+
+/// Output frames until one pass completes.
+pub fn SequenceClock.output_frames_per_pass(clock: SequenceClock, output_rate: freemix.types.FrameRate) -> u64 {
+    mul_div_ratio_ceil(
+        clock.frame_count,
+        output_rate.num,
+        output_rate.den,
+        clock.rate.den,
+        clock.rate.num,
+    )
+}
+
+priv fn SequenceClock.resolve(clock: SequenceClock, media_frame: u64) -> SequencePosition {
+    if media_frame < clock.frame_count { return .Frame(media_frame) }
+    match clock.end_mode {
+        .Once => .Ended,
+        .Hold => .Frame(clock.frame_count - 1),
+        .Loop => .Frame(media_frame % clock.frame_count),
+    }
+}
+
+/// Timeline frames from `current` through `lookahead` following frames, in
+/// display order, honouring the end mode without repeats.
+pub fn SequenceClock.upcoming_frames(clock: SequenceClock, current: u64, lookahead: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if current >= clock.frame_count { return out }
+    let span = match clock.end_mode {
+        .Loop => std.num.min<u64>(lookahead, clock.frame_count - 1),
+        .Once | .Hold => std.num.min<u64>(lookahead, clock.frame_count - 1 - current),
+    }
+    let offset: u64 = 0
+    while offset <= span {
+        let frame = (current + offset) % clock.frame_count
+        out.push(frame)
+        offset += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Printf / brace frame-name patterns (%0Nd and {n:0Nd})
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PatternStyle { Printf, Brace }
+
+@derive(Eq, Show, std.Json)
+pub struct FramePattern {
+    pub style: PatternStyle,
+    pub prefix: str,
+    pub suffix: str,
+    pub width: u64,
+    pub zero_pad: bool,
+}
+
+/// Parses a single-placeholder frame pattern: `%d`, `%04d`, `%3d` or
+/// `{n}`, `{frame:04d}`, `{:04d}`.
+pub fn parse_frame_pattern(pattern: str) -> Option<FramePattern> {
+    let n = pattern.len
+    let i: u64 = 0
+    while i < n {
+        let b = pattern.byte(i)
+        if b == '%' {
+            let j = i + 1
+            if j >= n { return .None }
+            let zero_pad = false
+            if pattern.byte(j) == '0' {
+                zero_pad = true
+                j += 1
+            }
+            let width_start = j
+            while j < n && is_digit_byte(pattern.byte(j)) { j += 1 }
+            let width: u64 = 1
+            if j > width_start {
+                match parse_digits_str(pattern[width_start..j]) {
+                    .Some(value) => width = std.num.max<u64>(1, value),
+                    .None => return .None,
+                }
+            }
+            if j >= n || pattern.byte(j) != 'd' { return .None }
+            let prefix: str = owned_text_slice(pattern, 0, i)
+            let suffix: str = owned_text_slice(pattern, j + 1, n)
+            return .Some(FramePattern {
+                style: .Printf,
+                prefix,
+                suffix,
+                width,
+                zero_pad,
+            })
+        } else if b == '{' {
+            let j = i + 1
+            while j < n && pattern.byte(j) != '}' { j += 1 }
+            if j >= n { return .None }
+            let inner: str = owned_text_slice(pattern, i + 1, j)
+            let field: str = inner.clone()
+            let spec: str = ""
+            let k: u64 = 0
+            while k < inner.len {
+                if inner.byte(k) == ':' {
+                    field = owned_text_slice(inner, 0, k)
+                    spec = owned_text_slice(inner, k + 1, inner.len)
+                    break
+                }
+                k += 1
+            }
+            if field != "" && field != "n" && field != "frame" && field != "i" && field != "number" {
+                return .None
+            }
+            let zero_pad = false
+            let sp: u64 = 0
+            if spec.len > 0 && spec.byte(0) == '0' {
+                zero_pad = true
+                sp = 1
+            }
+            let width: u64 = 1
+            let width_start = sp
+            while sp < spec.len && is_digit_byte(spec.byte(sp)) { sp += 1 }
+            if sp > width_start {
+                match parse_digits_str(spec[width_start..sp]) {
+                    .Some(value) => width = std.num.max<u64>(1, value),
+                    .None => return .None,
+                }
+            }
+            if sp < spec.len {
+                let last = spec.byte(sp)
+                if last != 'd' && last != 'D' { return .None }
+                sp += 1
+                if sp != spec.len { return .None }
+            }
+            let prefix: str = owned_text_slice(pattern, 0, i)
+            let suffix: str = owned_text_slice(pattern, j + 1, n)
+            return .Some(FramePattern { style: .Brace, prefix, suffix, width, zero_pad })
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn pad_frame_number(number: u64, width: u64, zero_pad: bool) -> str {
+    let out: str = "$number"
+    while out.len < width {
+        out = if zero_pad { "0${out}" } else { " ${out}" }
+    }
+    out
+}
+
+/// Formats `number` with the pattern's prefix, padding and suffix.
+pub fn FramePattern.format(pattern: FramePattern, number: u64) -> str {
+    let digits = pad_frame_number(number, pattern.width, pattern.zero_pad)
+    "${pattern.prefix}${digits}${pattern.suffix}"
+}
+
+/// The frame number `name` encodes under this pattern, if it matches.
+pub fn FramePattern.matches(pattern: FramePattern, name: str) -> Option<u64> {
+    if !name.starts_with(pattern.prefix) || !name.ends_with(pattern.suffix) {
+        return .None
+    }
+    let plen = pattern.prefix.len
+    let slen = pattern.suffix.len
+    if name.len < plen + slen { return .None }
+    let middle: str = name[plen..name.len - slen]
+    let candidate: str = if pattern.zero_pad { middle } else { std.text.trim_start(middle) }
+    if candidate.len == 0 || candidate.len > MAX_SEQUENCE_DIGITS { return .None }
+    parse_digits_str(candidate)
+}
+
+// ---------------------------------------------------------------------------
+// Bounded prefetch cache for sequence files
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct PrefetchBudget { pub max_bytes: u64, pub max_entries: u64 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PrefetchBudgetError { ZeroBytes, ZeroEntries }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PrefetchStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub inserts: u64,
+    pub evictions: u64,
+    pub rejections: u64,
+    pub peak_resident_bytes: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PrefetchEntry {
+    pub index: u64,
+    pub value: u64,
+    pub bytes: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PrefetchCache {
+    pub budget: PrefetchBudget,
+    pub entries: Vec<PrefetchEntry>,
+    pub window_order: Vec<u64>,
+    pub resident_bytes: u64,
+    pub stats: PrefetchStats,
+}
+
+pub fn PrefetchCache.new(budget: PrefetchBudget) -> PrefetchCache fails { PrefetchBudgetError } {
+    if budget.max_bytes == 0 { fail PrefetchBudgetError.ZeroBytes }
+    if budget.max_entries == 0 { fail PrefetchBudgetError.ZeroEntries }
+    PrefetchCache {
+        budget,
+        entries: [],
+        window_order: [],
+        resident_bytes: 0,
+        stats: PrefetchStats {
+            hits: 0,
+            misses: 0,
+            inserts: 0,
+            evictions: 0,
+            rejections: 0,
+            peak_resident_bytes: 0,
+        },
+    }
+}
+
+pub fn PrefetchCache.set_window(mut cache: PrefetchCache, order: Vec<u64>) -> u64 {
+    cache.window_order = order.clone()
+    let current = cache.entries.clone()
+    let kept: Vec<PrefetchEntry> = []
+    let evicted: u64 = 0
+    for entry in move current {
+        let in_window = false
+        for index in order {
+            if index == entry.index { in_window = true }
+        }
+        if in_window {
+            kept.push(entry)
+        } else {
+            cache.resident_bytes -= entry.bytes
+            cache.stats.evictions += 1
+            evicted += 1
+        }
+    }
+    cache.entries = kept
+    evicted
+}
+
+pub fn PrefetchCache.missing(cache: PrefetchCache) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for index in cache.window_order {
+        let resident = false
+        for entry in cache.entries {
+            if entry.index == index { resident = true }
+        }
+        if !resident { out.push(index) }
+    }
+    out
+}
+
+pub fn PrefetchCache.get(mut cache: PrefetchCache, index: u64) -> Option<u64> {
+    for entry in cache.entries {
+        if entry.index == index {
+            cache.stats.hits += 1
+            return .Some(entry.value)
+        }
+    }
+    cache.stats.misses += 1
+    .None
+}
+
+pub fn PrefetchCache.contains(cache: PrefetchCache, index: u64) -> bool {
+    for entry in cache.entries {
+        if entry.index == index { return true }
+    }
+    false
+}
+
+pub fn PrefetchCache.insert(mut cache: PrefetchCache, index: u64, value: u64, bytes: u64) -> bool {
+    if cache.contains(index) { return false }
+    if bytes > cache.budget.max_bytes {
+        cache.stats.rejections += 1
+        return false
+    }
+    // Evict from the back of the window order (furthest ahead) until it fits.
+    while cache.resident_bytes + bytes > cache.budget.max_bytes || cache.entries.len() >= cache.budget.max_entries {
+        if cache.entries.len() == 0 { break }
+        // Choose resident with largest index as the victim.
+        let victim_idx: u64 = 0
+        let k: u64 = 1
+        while k < cache.entries.len() {
+            if cache.entries[k].index > cache.entries[victim_idx].index { victim_idx = k }
+            k += 1
+        }
+        let removed: PrefetchEntry = try { cache.entries.remove(victim_idx)? } catch { std.NotFound { .. } => PrefetchEntry { index: 0, value: 0, bytes: 0 } }
+        cache.resident_bytes -= removed.bytes
+        cache.stats.evictions += 1
+    }
+    if cache.resident_bytes + bytes > cache.budget.max_bytes || cache.entries.len() >= cache.budget.max_entries {
+        cache.stats.rejections += 1
+        return false
+    }
+    cache.entries.push(PrefetchEntry { index, value, bytes })
+    cache.resident_bytes += bytes
+    cache.stats.inserts += 1
+    if cache.resident_bytes > cache.stats.peak_resident_bytes {
+        cache.stats.peak_resident_bytes = cache.resident_bytes
+    }
+    true
+}
+
+
+pub fn PrefetchCache.budget(cache: PrefetchCache) -> PrefetchBudget { cache.budget }
+
+pub fn PrefetchCache.resident_bytes(cache: PrefetchCache) -> u64 { cache.resident_bytes }
+
+pub fn PrefetchCache.len(cache: PrefetchCache) -> u64 { cache.entries.len() }
+
+pub fn PrefetchCache.is_empty(cache: PrefetchCache) -> bool { cache.entries.len() == 0 }
+
+pub fn PrefetchCache.clear(mut cache: PrefetchCache) {
+    for entry in cache.entries {
+        cache.resident_bytes -= entry.bytes
+        cache.stats.evictions += 1
+    }
+    cache.entries = []
+}

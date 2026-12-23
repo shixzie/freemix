@@ -1,0 +1,140 @@
+namespace freemix.server
+
+/// What an authenticated bearer token proves: a principal id and the
+/// highest protocol role its session may hold.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct RoleGrant {
+    pub principal_id: u64,
+    pub max_role: freemix.protocol.Role,
+}
+
+pub fn RoleGrant.new(principal_id: u64, max_role: freemix.protocol.Role) -> RoleGrant {
+    RoleGrant { principal_id, max_role }
+}
+
+/// One row of a static token table. The plaintext token lives only in the
+/// policy layer; sessions store only the resolved grant.
+@derive(Eq, Hash, Show, std.Json)
+pub struct RoleTokenEntry {
+    pub token: str,
+    pub principal_id: u64,
+    pub max_role: freemix.protocol.Role,
+}
+
+pub fn RoleTokenEntry.new(
+    token: str,
+    principal_id: u64,
+    max_role: freemix.protocol.Role,
+) -> RoleTokenEntry {
+    RoleTokenEntry {
+        token: token.clone(),
+        principal_id,
+        max_role,
+    }
+}
+
+pub fn RoleTokenEntry.is_valid(entry: RoleTokenEntry) -> bool {
+    entry.token.len() > 0 && entry.token.len() <= 256 && ascii_graphic(entry.token)
+}
+
+priv fn ascii_graphic(text: str) -> bool {
+    if text.len() == 0 {
+        return false
+    }
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if b < 0x21 || b > 0x7e {
+            return false
+        }
+    }
+    true
+}
+
+priv fn token_matches(expected: str, presented: str) -> bool {
+    if expected.len() == 0 || presented.len() == 0 || expected.len() != presented.len() {
+        return false
+    }
+    let difference: u64 = 0
+    for i in 0..expected.len() {
+        difference |= (std.text.byte(expected, i) ^ std.text.byte(presented, i)).to_u64()
+    }
+    difference == 0
+}
+
+/// Resolves a token against a static table. Unknown, empty, or malformed
+/// entries are denied; duplicate tokens resolve to the first valid row.
+pub fn resolve_role_entries(entries: [RoleTokenEntry], token: str) -> Option<RoleGrant> {
+    if token.len() == 0 {
+        return .None
+    }
+    for entry in entries {
+        if RoleTokenEntry.is_valid(entry) && token_matches(entry.token, token) {
+            return .Some(RoleGrant {
+                principal_id: entry.principal_id,
+                max_role: entry.max_role,
+            })
+        }
+    }
+    .None
+}
+
+/// Clamps a client's desired role to the policy ceiling. Protocol roles are
+/// ordered from least to most privileged, so a client can never negotiate
+/// above its token's scope.
+pub fn clamp_role(
+    requested: freemix.protocol.Role,
+    max_role: freemix.protocol.Role,
+) -> freemix.protocol.Role {
+    if requested > max_role {
+        max_role
+    } else {
+        requested
+    }
+}
+
+/// Token-to-principal/role policy seam. Implemented by a daemon's auth
+/// package or by the static `.Fixed`/`.Table` layers here. The default
+/// layer denies every token.
+pub service RolePolicy default RolePolicy.DenyAll {
+    fn resolve(token: str) -> Option<RoleGrant>
+}
+
+/// Safe default: no token resolves, so every admission is refused.
+pub layer RolePolicy.DenyAll: RolePolicy {
+    fn resolve(token: str) -> Option<RoleGrant> {
+        let _ = token
+        .None
+    }
+}
+
+/// One preconfigured token and its grant.
+pub layer RolePolicy.Fixed(entry: RoleTokenEntry): RolePolicy {
+    fn resolve(token: str) -> Option<RoleGrant> {
+        if RoleTokenEntry.is_valid(entry) && token_matches(entry.token, token) {
+            .Some(RoleGrant {
+                principal_id: entry.principal_id,
+                max_role: entry.max_role,
+            })
+        } else {
+            .None
+        }
+    }
+}
+
+/// A static table of tokens. Lookup is a linear constant-time-per-row scan.
+pub layer RolePolicy.Table(entries: Vec<RoleTokenEntry>): RolePolicy {
+    fn resolve(token: str) -> Option<RoleGrant> {
+        if token.len() == 0 {
+            return .None
+        }
+        for entry in entries {
+            if RoleTokenEntry.is_valid(entry) && token_matches(entry.token, token) {
+                return .Some(RoleGrant {
+                    principal_id: entry.principal_id,
+                    max_role: entry.max_role,
+                })
+            }
+        }
+        .None
+    }
+}

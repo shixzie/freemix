@@ -1,0 +1,719 @@
+namespace freemix.plugin_api
+
+/// Why the engine-side lifecycle refused a plugin command.
+@derive(Copy, Eq, Show)
+pub enum HostRejectionCode {
+    NotFound
+    Conflict
+    InvalidCommand
+    Unavailable
+    ResourceExhausted
+    DeadlineExceeded
+}
+
+@derive(Eq, Show)
+pub struct HostRejection {
+    pub code: HostRejectionCode,
+    pub message: str,
+}
+
+pub fn HostRejection.new(code: HostRejectionCode, message: str) -> HostRejection {
+    HostRejection { code, message: message.clone() }
+}
+
+/// Typed host construction error.
+@derive(Eq, Show)
+pub enum HostError { InvalidLimits(ExchangeError) }
+
+/// The command-only mutation surface of the engine-side plugin host.
+@derive(Eq, Show)
+pub enum PluginCommand {
+    Discover(PluginManifest)
+    Validate { plugin_id: PluginId }
+    Load { plugin_id: PluginId, snapshot: Option<StateSnapshot> }
+    Start { plugin_id: PluginId }
+    Stop { plugin_id: PluginId }
+    RequestCapability { plugin_id: PluginId, capability: CapabilityId }
+    DecideCapability {
+        plugin_id: PluginId
+        capability: CapabilityId
+        decision: CapabilityDecision
+    }
+    StoreSnapshot(StateSnapshot)
+    Heartbeat { plugin_id: PluginId, heartbeat: HeartbeatMessage }
+    CheckHeartbeatDeadline { plugin_id: PluginId, deadline: Deadline }
+    Quarantine { plugin_id: PluginId, reason: QuarantineReason }
+    ReportCrash(CrashReport)
+}
+
+@derive(Eq, Show)
+pub enum PluginCommandResult {
+    Discovered
+    Validated
+    Loaded
+    Started
+    Stopped
+    CapabilityRequested
+    CapabilityDecided(CapabilityDecision)
+    SnapshotStored
+    HeartbeatRecorded
+    Quarantined
+}
+
+@derive(Eq, Show)
+pub enum PluginEvent {
+    StateChanged {
+        plugin_id: PluginId
+        from: Option<PluginState>
+        to: PluginState
+    }
+    CapabilityRequested { plugin_id: PluginId, capability: CapabilityId }
+    CapabilityDecided {
+        plugin_id: PluginId
+        capability: CapabilityId
+        decision: CapabilityDecision
+    }
+    SnapshotStored { plugin_id: PluginId, version: StateVersion }
+    HeartbeatRecorded { plugin_id: PluginId, sequence: u64 }
+    CrashReported(CrashReport)
+}
+
+@derive(Eq, Show)
+priv struct DecisionEntry {
+    capability: CapabilityId,
+    decision: CapabilityDecision,
+}
+
+/// The durable engine-side record of one discovered plugin.
+@derive(Eq, Show)
+pub struct PluginRecord {
+    manifest: PluginManifest,
+    state: PluginState,
+    requested_capabilities: Vec<CapabilityId>,
+    capability_decisions: Vec<DecisionEntry>,
+    snapshot: Option<StateSnapshot>,
+    last_heartbeat: Option<HeartbeatMessage>,
+    quarantine_reason: Option<QuarantineReason>,
+    crash_report: Option<CrashReport>,
+}
+
+pub fn PluginRecord.manifest(record: PluginRecord) -> PluginManifest {
+    record.manifest.clone()
+}
+
+pub fn PluginRecord.state(record: PluginRecord) -> PluginState { record.state }
+
+/// Effective decision: unrequested and undecided capabilities are denied.
+pub fn PluginRecord.capability_decision(
+    record: PluginRecord,
+    capability: CapabilityId,
+) -> CapabilityDecision {
+    for entry in record.capability_decisions {
+        if entry.capability == capability { return entry.decision }
+    }
+    .Denied
+}
+
+pub fn PluginRecord.capability_requested(
+    record: PluginRecord,
+    capability: CapabilityId,
+) -> bool {
+    for requested in record.requested_capabilities {
+        if requested == capability { return true }
+    }
+    false
+}
+
+pub fn PluginRecord.snapshot(record: PluginRecord) -> Option<StateSnapshot> {
+    record.snapshot.clone()
+}
+
+pub fn PluginRecord.last_heartbeat(record: PluginRecord) -> Option<HeartbeatMessage> {
+    record.last_heartbeat
+}
+
+pub fn PluginRecord.quarantine_reason(record: PluginRecord) -> Option<QuarantineReason> {
+    record.quarantine_reason.clone()
+}
+
+pub fn PluginRecord.crash_report(record: PluginRecord) -> Option<CrashReport> {
+    record.crash_report.clone()
+}
+
+/// Result of applying one command to a host.
+@derive(Eq, Show)
+pub struct ApplyOutcome {
+    pub applied: bool,
+    pub result: Option<PluginCommandResult>,
+    pub rejection: Option<HostRejection>,
+    pub events: Vec<PluginEvent>,
+    pub revision: u64,
+}
+
+pub fn ApplyOutcome.is_applied(outcome: ApplyOutcome) -> bool { outcome.applied }
+
+/// Deterministic engine-side plugin registry and lifecycle authority.
+@derive(Eq, Show)
+pub struct PluginHost {
+    plugins: Vec<PluginRecord>,
+    api_version: ApiVersion,
+    limits: ProtocolLimits,
+    revision: u64,
+    state_epoch: StateEpoch,
+}
+
+pub fn PluginHost.new(
+    api_version: ApiVersion,
+    limits: ProtocolLimits,
+    state_epoch: StateEpoch,
+) -> PluginHost fails { HostError } {
+    try {
+        limits.validate()?
+    } catch {
+        e => fail HostError.InvalidLimits(e)
+    }
+    PluginHost {
+        plugins: Vec.new(),
+        api_version,
+        limits,
+        revision: 0,
+        state_epoch,
+    }
+}
+
+pub fn PluginHost.plugin(host: PluginHost, plugin_id: PluginId) -> Option<PluginRecord> {
+    for record in host.plugins {
+        if record.manifest.id == plugin_id { return .Some(record.clone()) }
+    }
+    .None
+}
+
+pub fn PluginHost.require_plugin(
+    host: PluginHost,
+    plugin_id: PluginId,
+) -> PluginRecord fails { HostRejection } {
+    let found = plugin_index(host, plugin_id)
+    if found is .None {
+        fail rejection(.NotFound, "plugin was not discovered")
+    }
+    host.plugins[found ?? 0].clone()
+}
+
+pub fn PluginHost.plugins(host: PluginHost) -> Vec<PluginRecord> {
+    let out = host.plugins.clone()
+    let i: u64 = 1
+    while i < out.len() {
+        let key = out[i].clone()
+        let j: u64 = i
+        while j > 0
+            && std.text.cmp(out[j - 1].manifest.id.text, key.manifest.id.text) is .Greater
+        {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = key
+        i += 1
+    }
+    out
+}
+
+pub fn PluginHost.revision(host: PluginHost) -> u64 { host.revision }
+pub fn PluginHost.limits(host: PluginHost) -> ProtocolLimits { host.limits }
+pub fn PluginHost.state_epoch(host: PluginHost) -> StateEpoch { host.state_epoch }
+
+pub fn PluginHost.execute(
+    mut host: PluginHost,
+    command: PluginCommand,
+    now_millis: u64,
+) -> ApplyOutcome {
+    let events: Vec<PluginEvent> = Vec.new()
+    let outcome: Option<PluginCommandResult> = try {
+        .Some(apply_command(mut host, mut events, command, now_millis)?)
+    } catch {
+        rejection => {
+            return ApplyOutcome {
+                applied: false,
+                result: .None,
+                rejection: .Some(rejection),
+                events: Vec.new(),
+                revision: host.revision,
+            }
+        }
+    }
+    host.revision = host.revision + 1
+    ApplyOutcome {
+        applied: true,
+        result: outcome,
+        rejection: .None,
+        events,
+        revision: host.revision,
+    }
+}
+
+priv fn rejection(code: HostRejectionCode, message: str) -> HostRejection {
+    HostRejection { code, message: message.clone() }
+}
+
+priv fn exchange_rejection(error: ExchangeError) -> HostRejection {
+    let code: HostRejectionCode = match error {
+        .PayloadTooLarge { .. } | .BatchTooLarge { .. } => HostRejectionCode.ResourceExhausted
+        _ => HostRejectionCode.InvalidCommand
+    }
+    HostRejection { code, message: describe_exchange_error(error) }
+}
+
+priv fn describe_exchange_error(error: ExchangeError) -> str {
+    match error {
+        .InvalidLimits => "protocol limits are invalid"
+        .EmptyIdentifier { field } => "identifier is empty: ${field}"
+        .PayloadTooLarge { kind, actual, maximum } => "${kind} is ${actual} bytes, exceeding ${maximum}"
+        .BatchTooLarge { kind, actual, maximum } => "${kind} has ${actual} items, exceeding ${maximum}"
+        .DuplicateCapability => "capability appears more than once"
+    }
+}
+
+priv fn plugin_index(host: PluginHost, plugin_id: PluginId) -> Option<u64> {
+    let i: u64 = 0
+    while i < host.plugins.len() {
+        if host.plugins[i].manifest.id == plugin_id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn require_plugin_index(
+    host: PluginHost,
+    plugin_id: PluginId,
+) -> u64 fails { HostRejection } {
+    let found = plugin_index(host, plugin_id)
+    if found is .None {
+        fail rejection(.NotFound, "plugin was not discovered")
+    }
+    found ?? 0
+}
+
+priv fn insert_record_sorted(mut records: Vec<PluginRecord>, record: PluginRecord) {
+    let at: u64 = 0
+    while at < records.len() {
+        if std.text.cmp(records[at].manifest.id.text, record.manifest.id.text) is .Greater {
+            break
+        }
+        at += 1
+    }
+    records.push(record.clone())
+    let j = records.len() - 1
+    while j > at {
+        records[j] = records[j - 1].clone()
+        j -= 1
+    }
+    records[at] = record.clone()
+}
+
+priv fn state_allowed(state: PluginState, allowed: Vec<PluginState>) -> bool {
+    for candidate in allowed {
+        if candidate == state { return true }
+    }
+    false
+}
+
+priv fn require_state(
+    record: PluginRecord,
+    allowed: Vec<PluginState>,
+    to: PluginState,
+) -> () fails { HostRejection } {
+    if state_allowed(record.state, allowed) {
+        return ()
+    }
+    let detail = match (record.state, to) {
+        (.Discovered, _) => "discovered"
+        (.Validated, _) => "validated"
+        (.Loaded, _) => "loaded"
+        (.Started, _) => "started"
+        (.Stopped, _) => "stopped"
+        (.Quarantined, _) => "quarantined"
+    }
+    fail rejection(.Conflict, "invalid plugin lifecycle transition from ${detail}")
+}
+
+priv fn set_state(
+    mut record: PluginRecord,
+    mut events: Vec<PluginEvent>,
+    plugin_id: PluginId,
+    to: PluginState,
+) {
+    let from = record.state
+    record.state = to
+    events.push(PluginEvent.StateChanged {
+        plugin_id: plugin_id.clone(),
+        from: .Some(from),
+        to,
+    })
+}
+
+priv fn empty_snapshot() -> StateSnapshot {
+    StateSnapshot {
+        plugin_id: PluginId.new(""),
+        version: StateVersion.new(0),
+        data: Vec.new(),
+    }
+}
+
+priv fn validate_snapshot(
+    limits: ProtocolLimits,
+    plugin_id: PluginId,
+    snapshot: StateSnapshot,
+) -> () fails { HostRejection } {
+    if snapshot.plugin_id != plugin_id {
+        fail rejection(.InvalidCommand, "snapshot plugin identity does not match command plugin")
+    }
+    try {
+        ProtocolLimits.validate_payload("snapshot", snapshot.data.len(), limits.max_snapshot_bytes)?
+    } catch {
+        e => fail exchange_rejection(e)
+    }
+}
+
+priv fn apply_command(
+    mut host: PluginHost,
+    mut events: Vec<PluginEvent>,
+    command: PluginCommand,
+    now_millis: u64,
+) -> PluginCommandResult fails { HostRejection } {
+    match command {
+        .Discover(manifest) => discover(mut host, mut events, manifest)?,
+        .Validate { plugin_id } => validate_plugin(mut host, mut events, plugin_id)?,
+        .Load { plugin_id, snapshot } => {
+            load_plugin(mut host, mut events, plugin_id, snapshot)?
+        }
+        .Start { plugin_id } => transition(
+            mut host,
+            mut events,
+            plugin_id,
+            [.Loaded, .Stopped],
+            .Started,
+            .Started,
+        )?,
+        .Stop { plugin_id } => transition(
+            mut host,
+            mut events,
+            plugin_id,
+            [.Started],
+            .Stopped,
+            .Stopped,
+        )?,
+        .RequestCapability { plugin_id, capability } => {
+            request_capability(mut host, mut events, plugin_id, capability)?
+        }
+        .DecideCapability { plugin_id, capability, decision } => {
+            decide_capability(mut host, mut events, plugin_id, capability, decision)?
+        }
+        .StoreSnapshot(snapshot) => store_snapshot(mut host, mut events, snapshot)?,
+        .Heartbeat { plugin_id, heartbeat } => {
+            handle_heartbeat(mut host, mut events, plugin_id, heartbeat, now_millis)?
+        }
+        .CheckHeartbeatDeadline { plugin_id, deadline } => {
+            if !Deadline.is_exceeded_at(deadline, now_millis) {
+                fail rejection(.InvalidCommand, "heartbeat deadline has not expired")
+            }
+            quarantine(
+                mut host,
+                mut events,
+                plugin_id,
+                QuarantineReason.DeadlineMissed { deadline_millis: deadline.millis },
+                .None,
+            )?
+        }
+        .Quarantine { plugin_id, reason } => {
+            quarantine(mut host, mut events, plugin_id, reason, .None)?
+        }
+        .ReportCrash(report) => report_crash(mut host, mut events, report)?,
+    }
+}
+
+priv fn discover(
+    mut host: PluginHost,
+    mut events: Vec<PluginEvent>,
+    manifest: PluginManifest,
+) -> PluginCommandResult fails { HostRejection } {
+    try {
+        ProtocolLimits.validate_identifier(host.limits, "plugin_id", manifest.id.text)?
+        validate_capabilities(manifest.requested_capabilities.clone(), host.limits)?
+    } catch {
+        e => fail exchange_rejection(e)
+    }
+    if plugin_index(host, manifest.id) is .Some(_) {
+        fail rejection(.Conflict, "plugin has already been discovered")
+    }
+    let plugin_id = manifest.id.clone()
+    let requested = manifest.requested_capabilities.clone()
+    let record = PluginRecord {
+        manifest: manifest.clone(),
+        state: .Discovered,
+        requested_capabilities: requested,
+        capability_decisions: Vec.new(),
+        snapshot: .None,
+        last_heartbeat: .None,
+        quarantine_reason: .None,
+        crash_report: .None,
+    }
+    insert_record_sorted(mut host.plugins, record)
+    events.push(PluginEvent.StateChanged { plugin_id, from: .None, to: .Discovered })
+    PluginCommandResult.Discovered
+}
+
+priv fn validate_plugin(
+    mut host: PluginHost,
+    mut events: Vec<PluginEvent>,
+    plugin_id: PluginId,
+) -> PluginCommandResult fails { HostRejection } {
+    let index = require_plugin_index(host, plugin_id)?
+    let record = host.plugins[index].clone()
+    require_state(record, [.Discovered], .Validated)?
+    if record.manifest.api_version != host.api_version {
+        fail rejection(.InvalidCommand, "plugin API version is not supported")
+    }
+    let updated = host.plugins[index].clone()
+    set_state(mut updated, mut events, plugin_id, .Validated)
+    host.plugins[index] = updated
+    PluginCommandResult.Validated
+}
+
+priv fn load_plugin(
+    mut host: PluginHost,
+    mut events: Vec<PluginEvent>,
+    plugin_id: PluginId,
+    snapshot: Option<StateSnapshot>,
+) -> PluginCommandResult fails { HostRejection } {
+    let has_snapshot = snapshot is .Some(_)
+    let provided = snapshot.clone() ?? empty_snapshot()
+    if has_snapshot {
+        validate_snapshot(host.limits, plugin_id, provided)?
+    }
+    let index = require_plugin_index(host, plugin_id)?
+    let record = host.plugins[index].clone()
+    require_state(record, [.Validated], .Loaded)?
+    if has_snapshot {
+        if provided.version != record.manifest.state_version {
+            fail rejection(.InvalidCommand, "snapshot state version does not match the current manifest")
+        }
+    }
+    let updated = host.plugins[index].clone()
+    if has_snapshot { updated.snapshot = .Some(provided) }
+    set_state(mut updated, mut events, plugin_id, .Loaded)
+    host.plugins[index] = updated
+    PluginCommandResult.Loaded
+}
+
+priv fn transition(
+    mut host: PluginHost,
+    mut events: Vec<PluginEvent>,
+    plugin_id: PluginId,
+    allowed: Vec<PluginState>,
+    to: PluginState,
+    result: PluginCommandResult,
+) -> PluginCommandResult fails { HostRejection } {
+    let index = require_plugin_index(host, plugin_id)?
+    let record = host.plugins[index].clone()
+    require_state(record, allowed, to)?
+    let updated = host.plugins[index].clone()
+    set_state(mut updated, mut events, plugin_id, to)
+    host.plugins[index] = updated
+    result
+}
+
+priv fn request_capability(
+    mut host: PluginHost,
+    mut events: Vec<PluginEvent>,
+    plugin_id: PluginId,
+    capability: CapabilityId,
+) -> PluginCommandResult fails { HostRejection } {
+    try {
+        ProtocolLimits.validate_identifier(host.limits, "capability", capability.text)?
+    } catch {
+        e => fail exchange_rejection(e)
+    }
+    let index = require_plugin_index(host, plugin_id)?
+    let record = host.plugins[index].clone()
+    if record.state is .Quarantined {
+        fail rejection(.Unavailable, "quarantined plugin cannot request capabilities")
+    }
+    if !PluginRecord.capability_requested(record, capability.clone())
+        && record.requested_capabilities.len() >= host.limits.max_capabilities
+    {
+        fail rejection(.ResourceExhausted, "capability request limit exceeded")
+    }
+    let updated = host.plugins[index].clone()
+    if !PluginRecord.capability_requested(updated, capability.clone()) {
+        updated.requested_capabilities.push(capability.clone())
+    }
+    host.plugins[index] = updated
+    events.push(PluginEvent.CapabilityRequested {
+        plugin_id: plugin_id.clone(),
+        capability: capability.clone(),
+    })
+    PluginCommandResult.CapabilityRequested
+}
+
+priv fn decide_capability(
+    mut host: PluginHost,
+    mut events: Vec<PluginEvent>,
+    plugin_id: PluginId,
+    capability: CapabilityId,
+    decision: CapabilityDecision,
+) -> PluginCommandResult fails { HostRejection } {
+    let index = require_plugin_index(host, plugin_id)?
+    let record = host.plugins[index].clone()
+    if !PluginRecord.capability_requested(record, capability.clone()) {
+        fail rejection(.InvalidCommand, "capability must be requested before it can be decided")
+    }
+    if record.state is .Quarantined && decision is .Granted {
+        fail rejection(.Unavailable, "cannot grant capability to quarantined plugin")
+    }
+    let updated = host.plugins[index].clone()
+    let replaced = false
+    let i: u64 = 0
+    while i < updated.capability_decisions.len() {
+        if updated.capability_decisions[i].capability == capability {
+            updated.capability_decisions[i] = DecisionEntry {
+                capability: capability.clone(),
+                decision,
+            }
+            replaced = true
+            break
+        }
+        i += 1
+    }
+    if !replaced {
+        updated.capability_decisions.push(DecisionEntry {
+            capability: capability.clone(),
+            decision,
+        })
+    }
+    host.plugins[index] = updated
+    events.push(PluginEvent.CapabilityDecided {
+        plugin_id: plugin_id.clone(),
+        capability: capability.clone(),
+        decision,
+    })
+    PluginCommandResult.CapabilityDecided(decision)
+}
+
+priv fn store_snapshot(
+    mut host: PluginHost,
+    mut events: Vec<PluginEvent>,
+    snapshot: StateSnapshot,
+) -> PluginCommandResult fails { HostRejection } {
+    let plugin_id = snapshot.plugin_id.clone()
+    validate_snapshot(host.limits, plugin_id, snapshot)?
+    let index = require_plugin_index(host, plugin_id)?
+    let record = host.plugins[index].clone()
+    require_state(record, [.Loaded, .Started, .Stopped], .Quarantined)?
+    // `require_state` only audits state class; snapshots keep the current state.
+    let updated = host.plugins[index].clone()
+    if snapshot.version != updated.manifest.state_version {
+        fail rejection(.InvalidCommand, "snapshot state version does not match the manifest")
+    }
+    let version = snapshot.version
+    updated.snapshot = .Some(snapshot.clone())
+    host.plugins[index] = updated
+    events.push(PluginEvent.SnapshotStored { plugin_id, version })
+    PluginCommandResult.SnapshotStored
+}
+
+priv fn handle_heartbeat(
+    mut host: PluginHost,
+    mut events: Vec<PluginEvent>,
+    plugin_id: PluginId,
+    heartbeat: HeartbeatMessage,
+    now_millis: u64,
+) -> PluginCommandResult fails { HostRejection } {
+    if HeartbeatMessage.deadline_exceeded_at(heartbeat, now_millis) {
+        fail rejection(.DeadlineExceeded, "heartbeat reply deadline exceeded")
+    }
+    let index = require_plugin_index(host, plugin_id)?
+    let record = host.plugins[index].clone()
+    if !(record.state is .Started) {
+        fail rejection(.Conflict, "heartbeats are accepted only from started plugins")
+    }
+    let previous_ok = match record.last_heartbeat {
+        .Some(previous) => heartbeat.sequence > previous.sequence,
+        .None => true,
+    }
+    if !previous_ok {
+        fail rejection(.InvalidCommand, "heartbeat sequence must increase")
+    }
+    let updated = host.plugins[index].clone()
+    updated.last_heartbeat = .Some(heartbeat)
+    host.plugins[index] = updated
+    events.push(PluginEvent.HeartbeatRecorded {
+        plugin_id: plugin_id.clone(),
+        sequence: heartbeat.sequence,
+    })
+    PluginCommandResult.HeartbeatRecorded
+}
+
+priv fn quarantine(
+    mut host: PluginHost,
+    mut events: Vec<PluginEvent>,
+    plugin_id: PluginId,
+    reason: QuarantineReason,
+    crash_report: Option<CrashReport>,
+) -> PluginCommandResult fails { HostRejection } {
+    if reason is .Policy { .. } {
+        let message = match reason {
+            .Policy(text) => text.clone(),
+            _ => "".clone(),
+        }
+        try {
+            ProtocolLimits.validate_identifier(host.limits, "quarantine reason", message)?
+        } catch {
+            e => fail exchange_rejection(e)
+        }
+    }
+    let index = require_plugin_index(host, plugin_id)?
+    let record = host.plugins[index].clone()
+    require_state(
+        record,
+        [.Discovered, .Validated, .Loaded, .Started, .Stopped],
+        .Quarantined,
+    )?
+    let updated = host.plugins[index].clone()
+    updated.quarantine_reason = .Some(reason.clone())
+    updated.capability_decisions = Vec.new()
+    match crash_report {
+        .Some(report) => {
+            events.push(PluginEvent.CrashReported(report.clone()))
+            updated.crash_report = .Some(report.clone())
+        }
+        .None => {}
+    }
+    set_state(mut updated, mut events, plugin_id, .Quarantined)
+    host.plugins[index] = updated
+    PluginCommandResult.Quarantined
+}
+
+priv fn report_crash(
+    mut host: PluginHost,
+    mut events: Vec<PluginEvent>,
+    report: CrashReport,
+) -> PluginCommandResult fails { HostRejection } {
+    let plugin_id = report.plugin_id.clone()
+    try {
+        ProtocolLimits.validate_identifier(host.limits, "plugin_id", report.plugin_id.text)?
+        ProtocolLimits.validate_identifier(host.limits, "crash summary", report.summary)?
+        ProtocolLimits.validate_payload(
+            "crash report",
+            report.details.len(),
+            host.limits.max_crash_report_bytes,
+        )?
+    } catch {
+        e => fail exchange_rejection(e)
+    }
+    quarantine(
+        mut host,
+        mut events,
+        plugin_id,
+        QuarantineReason.Crashed,
+        .Some(report.clone()),
+    )?
+}

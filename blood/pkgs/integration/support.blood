@@ -1,0 +1,554 @@
+namespace freemix.integration
+
+/// Shared integration probe state backing the test `Authority` layer and
+/// exposing recorded handshakes/submissions to wire interop tests.
+pub struct IntegrationProbeState {
+    pub revision: u64
+    pub available_from_revision: u64
+    pub reject_keys: Vec<str>
+    pub handshakes: Vec<freemix.protocol.HandshakeRequest>
+    pub handshake_callers: Vec<freemix.ingress.CallerContext>
+    pub submissions: Vec<freemix.protocol.CommandMessage>
+    pub submit_callers: Vec<freemix.ingress.CallerContext>
+}
+
+/// In-memory probe service used to observe and steer the test Authority.
+pub service IntegrationProbe {
+    fn revision() -> u64
+    fn set_revision(value: u64)
+    fn available_from_revision() -> u64
+    fn set_available_from_revision(value: u64)
+    fn add_reject_key(key: str)
+    fn should_reject(key: str) -> bool
+    fn advance_revision() -> u64
+    fn record_handshake(caller: freemix.ingress.CallerContext, request: freemix.protocol.HandshakeRequest)
+    fn handshake_calls() -> u64
+    fn handshake_request_at(index: u64) -> Option<freemix.protocol.HandshakeRequest>
+    fn handshake_caller_at(index: u64) -> Option<freemix.ingress.CallerContext>
+    fn record_submission(caller: freemix.ingress.CallerContext, command: freemix.protocol.CommandMessage)
+    fn submission_count() -> u64
+    fn submission_at(index: u64) -> Option<freemix.protocol.CommandMessage>
+    fn submit_caller_at(index: u64) -> Option<freemix.ingress.CallerContext>
+}
+
+pub fn integration_probe_state() -> IntegrationProbeState {
+    IntegrationProbeState {
+        revision: 5,
+        available_from_revision: 1,
+        reject_keys: Vec.new(),
+        handshakes: Vec.new(),
+        handshake_callers: Vec.new(),
+        submissions: Vec.new(),
+        submit_callers: Vec.new(),
+    }
+}
+
+pub layer IntegrationProbe.Memory: IntegrationProbe {
+    let state: std.sync.Mutex<IntegrationProbeState> = std.sync.Mutex.new(integration_probe_state())
+
+    fn revision() -> u64 {
+        state.with { s => s.revision }
+    }
+
+    fn set_revision(value: u64) {
+        state.with { mut s => s.revision = value }
+    }
+
+    fn available_from_revision() -> u64 {
+        state.with { s => s.available_from_revision }
+    }
+
+    fn set_available_from_revision(value: u64) {
+        state.with { mut s => s.available_from_revision = value }
+    }
+
+    fn add_reject_key(key: str) {
+        state.with { mut s => s.reject_keys.push(key.clone()) }
+    }
+
+    fn should_reject(key: str) -> bool {
+        state.with { s => {
+            let found = false
+            for rejected in s.reject_keys {
+                if rejected == key {
+                    found = true
+                }
+            }
+            found
+        } }
+    }
+
+    fn advance_revision() -> u64 {
+        state.with { mut s => {
+            s.revision += 1
+            s.revision
+        } }
+    }
+
+    fn record_handshake(
+        caller: freemix.ingress.CallerContext,
+        request: freemix.protocol.HandshakeRequest,
+    ) {
+        state.with { mut s => {
+            s.handshake_callers.push(caller)
+            s.handshakes.push(request.clone())
+        } }
+    }
+
+    fn handshake_calls() -> u64 {
+        state.with { s => s.handshakes.len() }
+    }
+
+    fn handshake_request_at(index: u64) -> Option<freemix.protocol.HandshakeRequest> {
+        state.with { s => s.handshakes.get_cloned(index) }
+    }
+
+    fn handshake_caller_at(index: u64) -> Option<freemix.ingress.CallerContext> {
+        state.with { s => s.handshake_callers.get_cloned(index) }
+    }
+
+    fn record_submission(
+        caller: freemix.ingress.CallerContext,
+        command: freemix.protocol.CommandMessage,
+    ) {
+        state.with { mut s => {
+            s.submit_callers.push(caller)
+            s.submissions.push(command.clone())
+        } }
+    }
+
+    fn submission_count() -> u64 {
+        state.with { s => s.submissions.len() }
+    }
+
+    fn submission_at(index: u64) -> Option<freemix.protocol.CommandMessage> {
+        state.with { s => s.submissions.get_cloned(index) }
+    }
+
+    fn submit_caller_at(index: u64) -> Option<freemix.ingress.CallerContext> {
+        state.with { s => s.submit_callers.get_cloned(index) }
+    }
+}
+
+pub fn integration_project_id() -> freemix.types.ProjectId {
+    freemix.types.ProjectId { value: 1 }
+}
+
+pub fn integration_server_identity() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity {
+        engine_id: "engine-1".clone(),
+        project_id: "1".clone(),
+        state_epoch: 3,
+        log_id: "log-1".clone(),
+    }
+}
+
+pub fn integration_engine_identity() -> freemix.protocol.EngineIdentity {
+    freemix.protocol.EngineIdentity {
+        engine_id: "engine-1".clone(),
+        state_epoch: 3,
+        log_id: "log-1".clone(),
+    }
+}
+
+pub fn integration_caps() -> freemix.protocol.CapabilityReportSummary {
+    freemix.protocol.CapabilityReportSummary {
+        digest: "caps-digest".clone(),
+        total: 3,
+        available: 2,
+        degraded: 1,
+        unavailable: 0,
+    }
+}
+
+pub fn integration_input_id(value: u64) -> freemix.protocol.WireInputId {
+    freemix.protocol.WireInputId { value }
+}
+
+pub fn integration_input_status(
+    value: u64,
+    name: str,
+) -> freemix.protocol.InputStatus {
+    freemix.protocol.InputStatus {
+        input: integration_input_id(value),
+        name: name.clone(),
+        lifecycle: freemix.protocol.InputLifecycleStatus {
+            category: "camera".clone(),
+            color_label: "blue".clone(),
+            paused: false,
+            closed: false,
+            offline: Option.None,
+        },
+    }
+}
+
+pub fn integration_live_fade() -> freemix.protocol.FadeToBlackState {
+    freemix.protocol.FadeToBlackState {
+        target_active: false,
+        position: freemix.protocol.FadeToBlackPosition.live(),
+    }
+}
+
+pub fn integration_snapshot(revision: u64) -> freemix.protocol.SnapshotMessage {
+    freemix.protocol.SnapshotMessage {
+        engine: integration_engine_identity(),
+        revision,
+        show_name: "Interop Show".clone(),
+        inputs: [
+            integration_input_status(1, "CAM 1"),
+            integration_input_status(2, "CAM 2"),
+        ],
+        outputs: [freemix.protocol.OutputStatus {
+            output: freemix.protocol.WireOutputId { value: 1 },
+            name: "Program".clone(),
+            aux_bus: Option.None,
+            mix_minus: Option.None,
+        }],
+        desired_program: integration_input_id(1),
+        desired_preview: integration_input_id(2),
+        realized_program: integration_input_id(1),
+        realized_preview: integration_input_id(2),
+        desired_manual_transition: freemix.protocol.ManualTransitionStatus.Inactive,
+        realized_manual_transition: freemix.protocol.ManualTransitionStatus.Inactive,
+        desired_fade_to_black: integration_live_fade(),
+        realized_fade_to_black: integration_live_fade(),
+        streams: [],
+        recordings: [],
+        edit_locks: freemix.protocol.EditLockStatus { project: false, inputs: [] },
+        edit_history: freemix.protocol.EditHistoryStatus.empty(),
+        input_video_delays: [],
+        frame_rate: freemix.types.FPS_25,
+        playlist_follows: false,
+        media_states: 0,
+        paged_states: 0,
+        frozen_inputs: [],
+    }
+}
+
+pub fn integration_handshake_snapshot(
+    revision: u64,
+) -> freemix.protocol.HandshakeResponse {
+    freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        granted_role: freemix.protocol.Role.Operator,
+        permissions: ["view".clone(), "operate".clone()],
+        capabilities: integration_caps(),
+        server: integration_server_identity(),
+        current_revision: revision,
+        outcome: freemix.protocol.HandshakeOutcome.Snapshot {
+            reason: freemix.protocol.SnapshotReason.NoCursor,
+        },
+    }
+}
+
+pub fn integration_event(
+    revision: u64,
+    payload: freemix.protocol.EventPayload,
+) -> freemix.protocol.EventMessage {
+    freemix.protocol.EventMessage {
+        cursor: freemix.protocol.EventCursor {
+            engine: integration_engine_identity(),
+            revision,
+        },
+        payload: payload.clone(),
+        edit_history: freemix.protocol.EditHistoryStatus.empty(),
+    }
+}
+
+pub fn integration_desired_switcher_event(
+    revision: u64,
+    program: u64,
+    preview: u64,
+) -> freemix.protocol.EventMessage {
+    integration_event(revision, freemix.protocol.EventPayload.DesiredSwitcher {
+        program: integration_input_id(program),
+        preview: integration_input_id(preview),
+        manual_transition: freemix.protocol.ManualTransitionStatus.Inactive,
+        fade_to_black: integration_live_fade(),
+        overlays: [],
+    })
+}
+
+pub fn integration_batch(
+    revision: u64,
+    event_type: str,
+) -> freemix.protocol.DurableEventBatch {
+    freemix.protocol.DurableEventBatch {
+        cursor: freemix.protocol.ResumeCursor {
+            server: integration_server_identity(),
+            revision,
+        },
+        events: [freemix.protocol.DurableEvent {
+            sequence: 0,
+            event_type: event_type.clone(),
+            payload: "{}".clone(),
+        }],
+    }
+}
+
+pub fn integration_heartbeat(
+    sequence: u64,
+    sent_at_ms: u64,
+) -> freemix.protocol.HeartbeatMessage {
+    freemix.protocol.HeartbeatMessage {
+        server: integration_server_identity(),
+        sequence,
+        sent_at_ms,
+        last_applied: Option.None,
+    }
+}
+
+pub fn integration_error_message(
+    revision: u64,
+    code: str,
+) -> freemix.protocol.ErrorMessage {
+    freemix.protocol.ErrorMessage {
+        request_id: Option.None,
+        current_revision: Option.Some(revision),
+        error: freemix.protocol.StructuredError.new(
+            code.clone(),
+            "integration test error ${code}",
+            false,
+        ),
+    }
+}
+
+pub fn integration_server_config() -> freemix.server.ServerConfig {
+    freemix.server.ServerConfig {
+        heartbeat_interval_ms: 1_000,
+        idle_timeout_ms: 3_000,
+        handshake_timeout_ms: 5_000,
+        admission_rate: freemix.server.RateLimit { per_second: 1_000, burst: 1_000 },
+        command_rate: freemix.server.RateLimit { per_second: 1_000, burst: 1_000 },
+        ..freemix.server.ServerConfig.default()
+    }
+}
+
+pub fn integration_ready_core(
+    config: freemix.server.ServerConfig,
+) -> freemix.server.ServerCore fails { freemix.server.ConfigError, freemix.server.StatusTransitionError } {
+    let core = freemix.server.ServerCore.new(config)?
+    let _ = core.mark_ready()?
+    core
+}
+
+pub fn integration_admit(
+    mut core: freemix.server.ServerCore,
+    now_ms: u64,
+) -> u64 fails { freemix.server.AdmissionError } {
+    let admission = freemix.server.admit_session(
+        mut core,
+        Option.Some(freemix.server.RoleGrant {
+            principal_id: 7,
+            max_role: freemix.protocol.Role.Operator,
+        }),
+        now_ms,
+    )?
+    admission.session_id
+}
+
+pub fn integration_client_config() -> freemix.client.ClientConfig {
+    let config = freemix.client.ClientConfig.new(
+        "0.1.0".clone(),
+        freemix.protocol.ClientType.Studio,
+        freemix.protocol.Role.Operator,
+        "client".clone(),
+        integration_project_id(),
+    )
+    config.outbound_capacity = 16
+    config.pending_capacity = 8
+    config.completed_capacity = 8
+    config.initial_backoff_ms = 100
+    config.max_backoff_ms = 1_000
+    config.command_timeout_ms = 5_000
+    config.liveness_timeout_ms = 30_000
+    config
+}
+
+/// Test Authority shared by `server` and (when mounted) `client` interactions.
+/// It answers handshakes with snapshot or resume batches based on the probe's
+/// retained revision window, accepts submissions (advancing the durable
+/// revision) and refuses keys registered through the probe.
+pub layer WireAuthority: freemix.ingress.Authority needs { IntegrationProbe } {
+    fn handshake(
+        caller: freemix.ingress.CallerContext,
+        req: freemix.protocol.HandshakeRequest,
+    ) -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } {
+        IntegrationProbe.record_handshake(caller, req.clone())
+        let current = IntegrationProbe.revision()
+        let available_from = IntegrationProbe.available_from_revision()
+        let server = integration_server_identity()
+        let outcome = freemix.protocol.negotiate_handshake(
+            req.clone(),
+            server.clone(),
+            current,
+            available_from,
+        )
+        let initial: Option<freemix.ingress.InitialSync> = match outcome.clone() {
+            .Snapshot { .. } => Option.Some(
+                freemix.ingress.InitialSync.SnapshotData(integration_snapshot(current)),
+            ),
+            .Resume { cursor } => {
+                let batches: Vec<freemix.protocol.DurableEventBatch> = Vec.new()
+                let rev = cursor.revision + 1
+                while rev <= current {
+                    batches.push(integration_batch(rev, "cut".clone()))
+                    rev += 1
+                }
+                if batches.len() > 0 {
+                    Option.Some(freemix.ingress.InitialSync.ResumeBatches(batches))
+                } else {
+                    Option.None
+                }
+            }
+            .Rejected { .. } => Option.None,
+        }
+        let permissions: Vec<str> = Vec.new()
+        permissions.push("view".clone())
+        permissions.push("operate".clone())
+        freemix.ingress.HandshakeReply {
+            response: freemix.protocol.HandshakeResponse {
+                protocol: req.protocol,
+                granted_role: caller.role,
+                permissions,
+                capabilities: integration_caps(),
+                server,
+                current_revision: current,
+                outcome,
+            },
+            initial,
+        }
+    }
+
+    fn submit(
+        caller: freemix.ingress.CallerContext,
+        cmd: freemix.protocol.CommandMessage,
+    ) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        IntegrationProbe.record_submission(caller, cmd.clone())
+        if IntegrationProbe.should_reject(cmd.idempotency_key.clone()) {
+            return freemix.protocol.CommandResult.Rejected {
+                id: cmd.id.clone(),
+                code: "permission_denied".clone(),
+                message: "test authority refused command".clone(),
+                fields: Vec.new(),
+                current_revision: IntegrationProbe.revision(),
+                retryable: false,
+                reason: Option.Some(freemix.protocol.RefusalCode.PermissionDenied),
+            }
+        }
+        let revision = IntegrationProbe.advance_revision()
+        freemix.protocol.CommandResult.Accepted {
+            id: cmd.id.clone(),
+            revision,
+            scheduled_frame: Option.None,
+        }
+    }
+
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
+        integration_snapshot(IntegrationProbe.revision())
+    }
+
+    fn events_page(
+        after_revision: u64,
+        max_batches: u64,
+    ) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        let current = IntegrationProbe.revision()
+        let batches: Vec<freemix.protocol.DurableEventBatch> = Vec.new()
+        let rev = after_revision + 1
+        let limit = after_revision + max_batches
+        while rev <= current && rev <= limit {
+            batches.push(integration_batch(rev, "cut".clone()))
+            rev += 1
+        }
+        freemix.ingress.EventPage {
+            batches,
+            latest_revision: current,
+            available_from_revision: IntegrationProbe.available_from_revision(),
+            caught_up: true,
+        }
+    }
+}
+
+/// Drains every serialized client transport outbound line into `ServerCore`
+/// through the real server line dispatcher, returning each SubmitReport.
+pub fn pump_client_lines_to_core(
+    mut core: freemix.server.ServerCore,
+    session_id: u64,
+    now_ms: u64,
+) -> Vec<freemix.server.SubmitReport> needs { freemix.client.ClientTransport, freemix.ingress.Authority } {
+    let reports: Vec<freemix.server.SubmitReport> = Vec.new()
+    loop {
+        match freemix.client.take_outbound_line() {
+            .None => break,
+            .Some(line) => {
+                let report = freemix.server.dispatch_line(
+                    mut core,
+                    session_id,
+                    line.clone(),
+                    now_ms,
+                )
+                reports.push(report)
+            }
+        }
+    }
+    reports
+}
+
+/// Drains serialized client transport outbound lines into the SessionServer
+/// service facade, returning each SubmitReport.
+pub fn pump_client_lines_to_service(
+    session_id: u64,
+    now_ms: u64,
+) -> Vec<freemix.server.SubmitReport> needs { freemix.client.ClientTransport, freemix.server.SessionServer } {
+    let reports: Vec<freemix.server.SubmitReport> = Vec.new()
+    loop {
+        match freemix.client.take_outbound_line() {
+            .None => break,
+            .Some(line) => {
+                let report = freemix.server.SessionServer.submit_client_line(
+                    session_id,
+                    line.clone(),
+                    now_ms,
+                )
+                reports.push(report)
+            }
+        }
+    }
+    reports
+}
+
+/// Injects exact serialized server outbound lines into the client memory
+/// transport inbound queue without bypassing client line decoding.
+pub fn inject_server_lines(lines: Vec<str>) -> () needs { freemix.client.ClientTransport } fails { freemix.client.ClientError } {
+    for i in 0..lines.len() {
+        match lines.get_cloned(i) {
+            .Some(line) => freemix.client.enqueue_inbound_line(line)?,
+            .None => (),
+        }
+    }
+}
+
+/// Takes all server outbound lines for `session_id`, injects them into the
+/// client transport, and drains the client state machine.
+pub fn pump_server_to_client_core(
+    mut session: freemix.client.ClientSession,
+    mut core: freemix.server.ServerCore,
+    session_id: u64,
+    now_ms: u64,
+) -> freemix.client.DrainOutcome needs { freemix.client.ClientTransport } fails { freemix.client.ClientError } {
+    let batch = freemix.server.take_outbound(mut core, session_id)
+    inject_server_lines(batch.lines.clone())?
+    freemix.client.client_drain(mut session, now_ms)?
+}
+
+/// Takes all SessionServer outbound lines, injects them into the client
+/// transport, and drains the client state machine.
+pub fn pump_server_to_client_service(
+    mut session: freemix.client.ClientSession,
+    session_id: u64,
+    now_ms: u64,
+) -> freemix.client.DrainOutcome needs { freemix.client.ClientTransport, freemix.server.SessionServer } fails { freemix.client.ClientError } {
+    let batch = freemix.server.SessionServer.take_outbound(session_id)
+    inject_server_lines(batch.lines.clone())?
+    freemix.client.client_drain(mut session, now_ms)?
+}

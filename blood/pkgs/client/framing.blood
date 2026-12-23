@@ -1,0 +1,155 @@
+namespace freemix.client
+
+/// Client-side wrapper for command results. The Blood protocol package defines
+/// `CommandResult` but its `ServerMessage` enum has no result variant; this
+/// line envelope carries the result over the same newline-delimited seam.
+@derive(Eq, Show, std.Json)
+pub struct CommandResultEnvelope {
+    pub kind: str
+    pub result: freemix.protocol.CommandResult
+}
+
+/// One decoded inbound record: either a protocol `ServerMessage` line or a
+/// client `CommandResult` envelope line.
+@derive(Eq, Show)
+pub enum InboundFrame {
+    Server(freemix.protocol.ServerMessage)
+    CommandResult(freemix.protocol.CommandResult)
+}
+
+/// Encodes one command result as a bounded newline-terminated JSON record.
+pub fn encode_command_result_line(result: freemix.protocol.CommandResult) -> str fails { freemix.protocol.WireError } {
+    let json = std.json.encode<CommandResultEnvelope>(CommandResultEnvelope {
+        kind: "command_result".clone(),
+        result: result.clone(),
+    })
+    let total = json.len() + 1
+    if total > freemix.protocol.MAX_LINE_BYTES {
+        fail freemix.protocol.WireError.LineTooLong {
+            bytes: total,
+            maximum: freemix.protocol.MAX_LINE_BYTES,
+        }
+    }
+    "${json}\n"
+}
+
+/// Decodes exactly one newline-terminated inbound record. Protocol server
+/// messages are tried first; otherwise a command-result envelope is attempted.
+pub fn decode_inbound_line(line: str) -> InboundFrame fails { ClientError } {
+    match (try freemix.protocol.decode_server_line(line)) {
+        .Ok(message) => InboundFrame.Server(message),
+        .Err(wire_error) => {
+            let body: str = if line.len() > 0 && std.text.byte(line, line.len() - 1) == '\n' {
+                line[0..line.len() - 1].clone()
+            } else {
+                line.clone()
+            }
+            for index in 0..body.len() {
+                let byte = std.text.byte(body, index)
+                if byte == '\r' || byte == '\n' {
+                    fail ClientError.Wire { error: wire_error }
+                }
+            }
+            let parsed: CommandResultEnvelope = match (try std.json.decode<CommandResultEnvelope>(body)) {
+                .Ok(value) => value,
+                .Err(_) => fail ClientError.Wire { error: wire_error },
+            }
+            if parsed.kind != "command_result" {
+                fail ClientError.Wire { error: wire_error }
+            }
+            let result_id = command_result_id(parsed.result.clone())
+            if result_id.len() == 0 || result_id.len() > freemix.protocol.MAX_REQUEST_ID_BYTES {
+                fail ClientError.MalformedLine { detail: "command result has an invalid id" }
+            }
+            InboundFrame.CommandResult(parsed.result)
+        }
+    }
+}
+
+/// Incremental byte-level line decoder over the newline-delimited protocol.
+/// A record may be split at any chunk boundary; records over `max_line_bytes`
+/// clear the buffer and fail `ClientError.LineTooLarge` without unbounded growth.
+pub struct LineFrameDecoder {
+    pub buffer: Vec<u8>
+    pub max_line_bytes: u64
+}
+
+pub fn LineFrameDecoder.new() -> LineFrameDecoder {
+    LineFrameDecoder {
+        buffer: Vec.new(),
+        max_line_bytes: freemix.protocol.MAX_LINE_BYTES,
+    }
+}
+
+pub fn LineFrameDecoder.with_max(max_line_bytes: u64) -> LineFrameDecoder {
+    LineFrameDecoder {
+        buffer: Vec.new(),
+        max_line_bytes,
+    }
+}
+
+pub fn LineFrameDecoder.buffered_len(decoder: LineFrameDecoder) -> u64 {
+    decoder.buffer.len()
+}
+
+pub fn LineFrameDecoder.reset(mut decoder: LineFrameDecoder) {
+    decoder.buffer.clear()
+}
+
+/// Feeds an arbitrary chunk and returns every complete inbound record. On error
+/// the buffer is reset and earlier records from the same chunk are discarded,
+/// matching the reference stream decoder contract.
+pub fn LineFrameDecoder.push_chunk(
+    mut decoder: LineFrameDecoder,
+    chunk: [u8],
+) -> Vec<InboundFrame> fails { ClientError } {
+    let frames: Vec<InboundFrame> = Vec.new()
+    for i in 0..chunk.len() {
+        let byte = chunk[i]
+        if byte == '\n' {
+            if frames.len() >= freemix.protocol.MAX_MESSAGES_PER_PUSH {
+                decoder.buffer.clear()
+                fail ClientError.TooManyMessages { maximum: freemix.protocol.MAX_MESSAGES_PER_PUSH }
+            }
+            if decoder.buffer.len() + 1 > decoder.max_line_bytes {
+                let bytes = decoder.buffer.len() + 1
+                decoder.buffer.clear()
+                fail ClientError.LineTooLarge { bytes, maximum: decoder.max_line_bytes }
+            }
+            decoder.buffer.push_byte('\n')
+            let line: str = match (try std.text.from_utf8(decoder.buffer.clone())) {
+                .Ok(value) => value,
+                .Err(_) => {
+                    decoder.buffer.clear()
+                    fail ClientError.MalformedLine { detail: "line is not valid UTF-8" }
+                }
+            }
+            decoder.buffer.clear()
+            let frame = match (try decode_inbound_line(line)) {
+                .Ok(value) => value,
+                .Err(error) => fail error,
+            }
+            frames.push(frame)
+        } else {
+            if decoder.buffer.len() + 1 > decoder.max_line_bytes {
+                let bytes = decoder.buffer.len() + 1
+                decoder.buffer.clear()
+                fail ClientError.LineTooLarge { bytes, maximum: decoder.max_line_bytes }
+            }
+            decoder.buffer.push_byte(byte)
+            if decoder.buffer.len() == decoder.max_line_bytes {
+                let bytes = decoder.buffer.len() + 1
+                decoder.buffer.clear()
+                fail ClientError.LineTooLarge { bytes, maximum: decoder.max_line_bytes }
+            }
+        }
+    }
+    frames
+}
+
+/// Verifies the stream ended on a record boundary.
+pub fn LineFrameDecoder.finish(decoder: LineFrameDecoder) -> () fails { ClientError } {
+    if decoder.buffer.len() != 0 {
+        fail ClientError.TrailingData
+    }
+}

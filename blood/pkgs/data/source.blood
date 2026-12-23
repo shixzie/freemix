@@ -1,0 +1,610 @@
+namespace freemix.data
+
+/// An opaque identifier resolved by an integration-layer secret store.
+/// The identifier names a secret reference; descriptions never expose it.
+@derive(Eq, Ord, Hash)
+pub struct SecretRefId {
+    id: str
+}
+
+pub const MAX_SECRET_REF_BYTES: u64 = 128
+
+fn valid_secret_ref_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > MAX_SECRET_REF_BYTES { return false }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b = std.text.byte(name, i)
+        if b < 33u8 || b == 127u8 || b == '=' || b == '"' || b == '\'' || b == '\\' { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn SecretRefId.parse(name: str) -> SecretRefId fails { SourceSpecError } {
+    if !valid_secret_ref_name(name.clone()) { fail SourceSpecError.InvalidSecretRef }
+    SecretRefId { id: name.clone() }
+}
+
+pub fn SecretRefId.as_str(s: SecretRefId) -> str {
+    s.id.clone()
+}
+
+pub fn SecretRefId.describe(s: SecretRefId) -> str {
+    let _ = s
+    "SecretRefId([REDACTED])".clone()
+}
+
+/// How a source payload is parsed.
+@derive(Eq, Show)
+pub enum SourceFormat {
+    Csv(CsvOptions)
+    Tsv(CsvOptions)
+    Json(ParseLimits)
+    HtmlTable(ParseLimits)
+    Feed(ParseLimits)
+    Xlsx { sheet: Option<str> }
+    Ods { sheet: Option<str> }
+}
+
+/// Where source bytes come from.
+@derive(Eq, Show)
+pub enum SourceKind {
+    File { path: str }
+    Http { url: str }
+    Inline { payload: str }
+    Push
+}
+
+/// A complete data source configuration.
+@derive(Eq)
+pub struct SourceSpec {
+    pub id: str
+    pub kind: SourceKind
+    pub format: SourceFormat
+    pub polling_interval_ms: u64 = 1000u64
+    pub stale_ttl_ms: u64 = 30_000u64
+    pub auth_secret: Option<SecretRefId> = .None
+}
+
+@derive(Eq, Show)
+pub enum SourceSpecError {
+    EmptyId
+    IdTooLong { limit: u64, actual: u64 }
+    ControlCharacter
+    InvalidInterval
+    InvalidStaleTtl
+    EmptyPath
+    AbsolutePathNotAllowed(str)
+    PathEscapesRoot(str)
+    EmptyPathSegment
+    InvalidUrl(str)
+    SchemeNotAllowed(str)
+    UrlCredentialsNotAllowed
+    UrlTooLong { limit: u64, actual: u64 }
+    InvalidSecretRef
+    InlinePayloadTooLarge { limit: u64, actual: u64 }
+    MissingSecretRef
+}
+
+pub fn SourceSpecError.message(e: SourceSpecError) -> str {
+    match e {
+        .EmptyId => "source id is empty"
+        .IdTooLong { limit, actual } => "source id is ${actual} bytes; limit is ${limit}"
+        .ControlCharacter => "config contains a control character"
+        .InvalidInterval => "polling interval must be between 1 and 86400000 ms"
+        .InvalidStaleTtl => "stale TTL must be greater than zero"
+        .EmptyPath => "file path is empty"
+        .AbsolutePathNotAllowed(path) => "file path `${path}` must be relative"
+        .PathEscapesRoot(path) => "file path `${path}` escapes the allowed root"
+        .EmptyPathSegment => "file path has an empty segment"
+        .InvalidUrl(url) => "`${url}` is not a valid HTTP URL"
+        .SchemeNotAllowed(scheme) => "URL scheme `${scheme}` is not allowed"
+        .UrlCredentialsNotAllowed => "URL must not carry inline credentials; use a secret reference"
+        .UrlTooLong { limit, actual } => "URL is ${actual} bytes; limit is ${limit}"
+        .InvalidSecretRef => "secret reference name is invalid"
+        .InlinePayloadTooLarge { limit, actual } => "inline payload is ${actual} bytes; limit is ${limit}"
+        .MissingSecretRef => "missing secret reference"
+    }
+}
+
+pub fn text_has_control(text: str) -> bool {
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        if b < 32u8 || b == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn normalize_relative_path(relative: str) -> str fails { SourceSpecError } {
+    if relative.len() == 0u64 { fail SourceSpecError.EmptyPath }
+    if text_has_control(relative.clone()) { fail SourceSpecError.ControlCharacter }
+    if std.text.byte(relative, 0u64) == '/' { fail SourceSpecError.AbsolutePathNotAllowed(relative.clone()) }
+    if relative.len() >= 2u64 && std.text.byte(relative, 1u64) == ':' {
+        fail SourceSpecError.AbsolutePathNotAllowed(relative.clone())
+    }
+    // Split on '/' and normalize `.`/`..`; reject escaping the root.
+    let stack: Vec<str> = []
+    let n = relative.len()
+    let start: u64 = 0u64
+    let pos: u64 = 0u64
+    let scanning = true
+    while scanning {
+        if pos < n && std.text.byte(relative, pos) != '/' {
+            pos += 1u64
+            continue
+        }
+        let segment = relative[start..pos].clone()
+        if segment.len() == 0u64 {
+            if pos == n && start == n { scanning = false; break }
+            if pos == n {
+                // trailing slash
+                fail SourceSpecError.EmptyPathSegment
+            }
+            fail SourceSpecError.EmptyPathSegment
+        } else if segment == "." {
+            // skip
+        } else if segment == ".." {
+            if stack.len() == 0u64 { fail SourceSpecError.PathEscapesRoot(relative.clone()) }
+            let last = stack.len() - 1u64
+            stack.truncate(last)
+        } else {
+            if segment.len() > 0u64 && std.text.byte(segment, 0u64) == '\\' {
+                fail SourceSpecError.EmptyPathSegment
+            }
+            // Reject backslashes inside segments.
+            let j: u64 = 0u64
+            while j < segment.len() {
+                if std.text.byte(segment, j) == '\\' { fail SourceSpecError.PathEscapesRoot(relative.clone()) }
+                j += 1u64
+            }
+            stack.push(segment.clone())
+        }
+        if pos >= n { scanning = false } else { pos += 1u64; start = pos }
+    }
+    if stack.len() == 0u64 { fail SourceSpecError.PathEscapesRoot(relative.clone()) }
+    let joined: str = ""
+    let i: u64 = 0u64
+    while i < stack.len() {
+        if i > 0u64 { joined.push("/") }
+        joined.push(stack[i].clone())
+        i += 1u64
+    }
+    joined
+}
+
+/// Resolves `relative` inside `root`, refusing absolute paths, backslashes,
+/// and any `..` that would escape the root.
+pub fn resolve_file_path(root: str, relative: str) -> str fails { SourceSpecError } {
+    if root.len() == 0u64 { fail SourceSpecError.EmptyPath }
+    if text_has_control(root.clone()) { fail SourceSpecError.ControlCharacter }
+    let normalized = normalize_relative_path(relative)?
+    let trimmed_root = root.clone()
+    while trimmed_root.len() > 1u64 && std.text.byte(trimmed_root, trimmed_root.len() - 1u64) == '/' {
+        trimmed_root = trimmed_root[0..trimmed_root.len() - 1u64].clone()
+    }
+    if trimmed_root == "/" { "/${normalized}" } else { "${trimmed_root}/${normalized}" }
+}
+
+@derive(Eq, Show)
+pub struct SourceValidationOptions {
+    pub allowed_root: Option<str> = .None
+    pub allow_http: bool = true
+    pub allow_https: bool = true
+    pub max_inline_bytes: u64 = 1_048_576u64
+}
+
+pub fn SourceValidationOptions.default() -> SourceValidationOptions {
+    SourceValidationOptions {
+        allowed_root: .None
+        allow_http: true
+        allow_https: true
+        max_inline_bytes: 1_048_576u64
+    }
+}
+
+priv fn validate_http_url(url: str, allow_http: bool, allow_https: bool) -> () fails { SourceSpecError } {
+    if url.len() > 2048u64 {
+        fail SourceSpecError.UrlTooLong { limit: 2048u64, actual: url.len() }
+    }
+    if url.len() == 0u64 || text_has_control(url.clone()) { fail SourceSpecError.InvalidUrl(url.clone()) }
+    let i: u64 = 0u64
+    while i < url.len() {
+        let b = std.text.byte(url, i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { fail SourceSpecError.InvalidUrl(url.clone()) }
+        i += 1u64
+    }
+    let sep = find_sub(url, "://", 0u64)
+    let sep_pos = match sep {
+        .Some(v) => v
+        .None => { fail SourceSpecError.InvalidUrl(url.clone()) }
+    }
+    if sep_pos == 0u64 { fail SourceSpecError.InvalidUrl(url.clone()) }
+    let scheme = std.text.ascii_lower_str(url[0..sep_pos].clone())
+    let is_http = scheme == "http"
+    let is_https = scheme == "https"
+    if !is_http && !is_https { fail SourceSpecError.SchemeNotAllowed(scheme.clone()) }
+    if is_http && !allow_http { fail SourceSpecError.SchemeNotAllowed(scheme.clone()) }
+    if is_https && !allow_https { fail SourceSpecError.SchemeNotAllowed(scheme.clone()) }
+    let rest = url[sep_pos + 3u64..url.len()].clone()
+    if rest.len() == 0u64 { fail SourceSpecError.InvalidUrl(url.clone()) }
+    // Authority ends at the first '/', '?' or '#'.
+    let auth_end = rest.len()
+    let j: u64 = 0u64
+    while j < rest.len() {
+        let b = std.text.byte(rest, j)
+        if b == '/' || b == '?' || b == '#' { auth_end = j; break }
+        j += 1u64
+    }
+    let authority = rest[0..auth_end].clone()
+    if authority.len() == 0u64 { fail SourceSpecError.InvalidUrl(url.clone()) }
+    let at = find_sub(authority, "@", 0u64)
+    match at {
+        .Some(_) => { fail SourceSpecError.UrlCredentialsNotAllowed }
+        .None => {}
+    }
+    // Validate host and optional port.
+    let host: str = ""
+    let port: str = ""
+    if std.text.byte(authority, 0u64) == '[' {
+        match find_sub(authority, "]", 1u64) {
+            .Some(close) => {
+                host = authority[1u64..close].clone()
+                if close + 1u64 < authority.len() {
+                    if std.text.byte(authority, close + 1u64) != ':' { fail SourceSpecError.InvalidUrl(url.clone()) }
+                    port = authority[close + 2u64..authority.len()].clone()
+                }
+            }
+            .None => { fail SourceSpecError.InvalidUrl(url.clone()) }
+        }
+    } else {
+        match find_sub(authority, ":", 0u64) {
+            .Some(colon) => {
+                host = authority[0..colon].clone()
+                port = authority[colon + 1u64..authority.len()].clone()
+            }
+            .None => { host = authority.clone() }
+        }
+    }
+    if host.len() == 0u64 { fail SourceSpecError.InvalidUrl(url.clone()) }
+    if port.len() > 0u64 {
+        if port.len() > 5u64 { fail SourceSpecError.InvalidUrl(url.clone()) }
+        let parsed: u16 = try {
+            std.num.parse_u16(port)?
+        } catch {
+            _ => { fail SourceSpecError.InvalidUrl(url.clone()) }
+        }
+        if parsed == 0u16 { fail SourceSpecError.InvalidUrl(url.clone()) }
+    }
+}
+
+pub fn validate_source_spec(spec: SourceSpec, options: SourceValidationOptions) -> () fails { SourceSpecError } {
+    if spec.id.len() == 0u64 { fail SourceSpecError.EmptyId }
+    if spec.id.len() > 128u64 { fail SourceSpecError.IdTooLong { limit: 128u64, actual: spec.id.len() } }
+    if text_has_control(spec.id.clone()) { fail SourceSpecError.ControlCharacter }
+    if spec.polling_interval_ms == 0u64 || spec.polling_interval_ms > 86_400_000u64 {
+        fail SourceSpecError.InvalidInterval
+    }
+    if spec.stale_ttl_ms == 0u64 { fail SourceSpecError.InvalidStaleTtl }
+    match spec.auth_secret.clone() {
+        .Some(secret) => {
+            if !valid_secret_ref_name(secret.as_str()) { fail SourceSpecError.InvalidSecretRef }
+        }
+        .None => {}
+    }
+    match spec.kind {
+        .File { path } => {
+            if path.len() == 0u64 { fail SourceSpecError.EmptyPath }
+            match options.allowed_root.clone() {
+                .Some(root) => {
+                    let _ = resolve_file_path(root, path)?
+                }
+                .None => {
+                    // Without a configured root only a clean relative path is accepted.
+                    let _ = normalize_relative_path(path)?
+                }
+            }
+        }
+        .Http { url } => validate_http_url(url.clone(), options.allow_http, options.allow_https)?
+        .Inline { payload } => {
+            if payload.len() > options.max_inline_bytes {
+                fail SourceSpecError.InlinePayloadTooLarge { limit: options.max_inline_bytes, actual: payload.len() }
+            }
+        }
+        .Push => {}
+    }
+}
+
+// ---------------------------------------------------------------- redaction
+
+fn json_escape(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        if b == '"' { out.push("\\\"") }
+        else if b == '\\' { out.push("\\\\") }
+        else if b == '\n' { out.push("\\n") }
+        else if b == '\r' { out.push("\\r") }
+        else if b == '\t' { out.push("\\t") }
+        else if b < 32u8 {
+            out.push("\\u00")
+            let hi = b >> 4
+            let lo = b & 15u8
+            out.push(std.text.from_scalar((if hi < 10u8 { '0' + hi } else { 'a' + hi - 10u8 }).to_u32()))
+            out.push(std.text.from_scalar((if lo < 10u8 { '0' + lo } else { 'a' + lo - 10u8 }).to_u32()))
+        } else {
+            out.push(std.text.from_scalar(b.to_u32()))
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn source_format_name(format: SourceFormat) -> str {
+    match format {
+        .Csv(_) => "csv"
+        .Tsv(_) => "tsv"
+        .Json(_) => "json"
+        .HtmlTable(_) => "html_table"
+        .Feed(_) => "feed"
+        .Xlsx { .. } => "xlsx"
+        .Ods { .. } => "ods"
+    }
+}
+
+/// Persisted JSON: stores secret *reference names* only, never secret values.
+pub fn source_spec_to_json(spec: SourceSpec) -> str {
+    let secret_json: str = match spec.auth_secret.clone() {
+        .Some(secret) => "\"${json_escape(secret.as_str())}\""
+        .None => "null".clone()
+    }
+    let kind_json: str = match spec.kind.clone() {
+        .File { path } => "{\"kind\":\"file\",\"path\":\"${json_escape(path)}\"}"
+        .Http { url } => "{\"kind\":\"http\",\"url\":\"${json_escape(url)}\"}"
+        .Inline { payload } => "{\"kind\":\"inline\",\"bytes\":${payload.len()}}"
+        .Push => "{\"kind\":\"push\"}"
+    }
+    let format = source_format_name(spec.format.clone())
+    "{\"id\":\"${json_escape(spec.id)}\",\"source\":${kind_json},\"format\":\"${format}\",\"polling_interval_ms\":${spec.polling_interval_ms},\"stale_ttl_ms\":${spec.stale_ttl_ms},\"auth_secret_ref\":${secret_json}}"
+}
+
+/// Display/redacted JSON: secret reference names are replaced by `[REDACTED]`.
+pub fn source_spec_redacted_json(spec: SourceSpec) -> str {
+    let secret_json: str = match spec.auth_secret.clone() {
+        .Some(_) => "\"[REDACTED]\""
+        .None => "null".clone()
+    }
+    let kind_json: str = match spec.kind.clone() {
+        .File { path } => "{\"kind\":\"file\",\"path\":\"${json_escape(path)}\"}"
+        .Http { url } => "{\"kind\":\"http\",\"url\":\"${json_escape(url)}\"}"
+        .Inline { payload } => "{\"kind\":\"inline\",\"bytes\":${payload.len()}}"
+        .Push => "{\"kind\":\"push\"}"
+    }
+    let format = source_format_name(spec.format.clone())
+    "{\"id\":\"${json_escape(spec.id)}\",\"source\":${kind_json},\"format\":\"${format}\",\"polling_interval_ms\":${spec.polling_interval_ms},\"stale_ttl_ms\":${spec.stale_ttl_ms},\"auth_secret_ref\":${secret_json}}"
+}
+
+pub fn source_spec_describe(spec: SourceSpec) -> str {
+    let secret = match spec.auth_secret.clone() {
+        .Some(s) => SecretRefId.describe(s)
+        .None => "none".clone()
+    }
+    "SourceSpec(${spec.id}, ${source_format_name(spec.format)}, auth=${secret})"
+}
+
+// ---------------------------------------------------------------- service
+
+@derive(Eq, Show)
+pub enum DataError {
+    Unavailable { source_id: str }
+    Transport { source_id: str, detail: str }
+    HttpStatus { source_id: str, status: u16 }
+    Timeout { source_id: str }
+    Parse { source_id: str, detail: str }
+    Schema { source_id: str, detail: str }
+}
+
+pub fn DataError.message(e: DataError) -> str {
+    match e {
+        .Unavailable { source_id } => "source `${source_id}` is unavailable"
+        .Transport { source_id, detail } => "source `${source_id}` transport failed: ${detail}"
+        .HttpStatus { source_id, status } => "source `${source_id}` returned HTTP ${status}"
+        .Timeout { source_id } => "source `${source_id}` timed out"
+        .Parse { source_id, detail } => "source `${source_id}` payload could not be parsed: ${detail}"
+        .Schema { source_id, detail } => "source `${source_id}` payload failed schema validation: ${detail}"
+    }
+}
+
+@derive(Eq, Show)
+pub enum FetchScript {
+    Payload(str)
+    Fail(DataError)
+}
+
+/// Deterministic scripted data source service (no sockets).
+pub service DataSource default DataSource.Sim {
+    fn fetch(source_id: str) -> str fails { DataError }
+    fn queue(source_id: str, script: FetchScript) -> ()
+    fn queue_payload(source_id: str, payload: str) -> ()
+    fn queue_error(source_id: str, detail: str) -> ()
+    fn pending(source_id: str) -> u64
+    fn reset() -> ()
+}
+
+pub layer DataSource.Sim: DataSource {
+    let scripts: std.sync.Mutex<Map<str, Vec<FetchScript>>> = std.sync.Mutex.new(Map.new())
+
+    fn fetch(source_id: str) -> str fails { DataError } {
+        let script: Option<FetchScript> = scripts.with { mut m =>
+            match m.lookup_str(source_id.clone()) {
+                .Some(list) => {
+                    if list.len() == 0u64 {
+                        .None
+                    } else {
+                        let first = list[0].clone()
+                        list.drop_front(1u64)
+                        m.insert(source_id.clone(), list)
+                        .Some(first)
+                    }
+                }
+                .None => .None
+            }
+        }
+        match script {
+            .Some(.Payload(payload)) => payload.clone()
+            .Some(.Fail(error)) => fail error
+            .None => fail DataError.Unavailable { source_id: source_id.clone() }
+        }
+    }
+
+    fn queue(source_id: str, script: FetchScript) {
+        scripts.with { mut m =>
+            match m.lookup_str(source_id.clone()) {
+                .Some(list) => {
+                    list.push(script.clone())
+                    m.insert(source_id.clone(), list)
+                }
+                .None => {
+                    let list: Vec<FetchScript> = [script.clone()]
+                    m.insert(source_id.clone(), list)
+                }
+            }
+        }
+    }
+
+    fn queue_payload(source_id: str, payload: str) {
+        let script: FetchScript = .Payload(payload.clone())
+        scripts.with { mut m =>
+            match m.lookup_str(source_id.clone()) {
+                .Some(list) => {
+                    list.push(script.clone())
+                    m.insert(source_id.clone(), list)
+                }
+                .None => {
+                    let list: Vec<FetchScript> = [script.clone()]
+                    m.insert(source_id.clone(), list)
+                }
+            }
+        }
+    }
+
+    fn queue_error(source_id: str, detail: str) {
+        let script: FetchScript = .Fail(DataError.Transport { source_id: source_id.clone(), detail: detail.clone() })
+        scripts.with { mut m =>
+            match m.lookup_str(source_id.clone()) {
+                .Some(list) => {
+                    list.push(script.clone())
+                    m.insert(source_id.clone(), list)
+                }
+                .None => {
+                    let list: Vec<FetchScript> = [script.clone()]
+                    m.insert(source_id.clone(), list)
+                }
+            }
+        }
+    }
+
+    fn pending(source_id: str) -> u64 {
+        scripts.with { mut m =>
+            match m.lookup_str(source_id.clone()) {
+                .Some(list) => list.len()
+                .None => 0u64
+            }
+        }
+    }
+
+    fn reset() {
+        scripts.with { mut m => m.clear() }
+    }
+}
+
+pub layer DataSource.Memory: DataSource {
+    let scripts: std.sync.Mutex<Map<str, Vec<FetchScript>>> = std.sync.Mutex.new(Map.new())
+
+    fn fetch(source_id: str) -> str fails { DataError } {
+        let script: Option<FetchScript> = scripts.with { mut m =>
+            match m.lookup_str(source_id.clone()) {
+                .Some(list) => {
+                    if list.len() == 0u64 {
+                        .None
+                    } else {
+                        let first = list[0].clone()
+                        list.drop_front(1u64)
+                        m.insert(source_id.clone(), list)
+                        .Some(first)
+                    }
+                }
+                .None => .None
+            }
+        }
+        match script {
+            .Some(.Payload(payload)) => payload.clone()
+            .Some(.Fail(error)) => fail error
+            .None => fail DataError.Unavailable { source_id: source_id.clone() }
+        }
+    }
+
+    fn queue(source_id: str, script: FetchScript) {
+        scripts.with { mut m =>
+            match m.lookup_str(source_id.clone()) {
+                .Some(list) => {
+                    list.push(script.clone())
+                    m.insert(source_id.clone(), list)
+                }
+                .None => {
+                    let list: Vec<FetchScript> = [script.clone()]
+                    m.insert(source_id.clone(), list)
+                }
+            }
+        }
+    }
+
+    fn queue_payload(source_id: str, payload: str) {
+        let script: FetchScript = .Payload(payload.clone())
+        scripts.with { mut m =>
+            match m.lookup_str(source_id.clone()) {
+                .Some(list) => {
+                    list.push(script.clone())
+                    m.insert(source_id.clone(), list)
+                }
+                .None => {
+                    let list: Vec<FetchScript> = [script.clone()]
+                    m.insert(source_id.clone(), list)
+                }
+            }
+        }
+    }
+
+    fn queue_error(source_id: str, detail: str) {
+        let script: FetchScript = .Fail(DataError.Transport { source_id: source_id.clone(), detail: detail.clone() })
+        scripts.with { mut m =>
+            match m.lookup_str(source_id.clone()) {
+                .Some(list) => {
+                    list.push(script.clone())
+                    m.insert(source_id.clone(), list)
+                }
+                .None => {
+                    let list: Vec<FetchScript> = [script.clone()]
+                    m.insert(source_id.clone(), list)
+                }
+            }
+        }
+    }
+
+    fn pending(source_id: str) -> u64 {
+        scripts.with { mut m =>
+            match m.lookup_str(source_id.clone()) {
+                .Some(list) => list.len()
+                .None => 0u64
+            }
+        }
+    }
+
+    fn reset() {
+        scripts.with { mut m => m.clear() }
+    }
+}
+
+pub bundle DataSim = { DataSource.Sim }

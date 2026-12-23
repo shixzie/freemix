@@ -1,0 +1,467 @@
+namespace freemix.control
+
+// ---------------------------------------------------------------------------
+// ShowState -> protocol SnapshotMessage / desired-switcher projections.
+// ---------------------------------------------------------------------------
+
+pub fn snapshot_wire_input(id: freemix.types.InputId) -> freemix.protocol.WireInputId {
+    freemix.protocol.WireInputId { value: id.value }
+}
+
+pub fn snapshot_wire_output(id: freemix.types.OutputId) -> freemix.protocol.WireOutputId {
+    freemix.protocol.WireOutputId { value: id.value }
+}
+
+pub fn overlay_transition_wire(
+    kind: freemix.switcher.OverlayTransitionKind,
+) -> freemix.protocol.OverlayTransitionKind {
+    match kind {
+        .Cut => .Cut
+        .Fade => .Fade
+        .Wipe => .Wipe
+        .VerticalWipe => .VerticalWipe
+        .Slide => .Slide
+        .VerticalSlide => .VerticalSlide
+        .Zoom => .Zoom
+        .Fly => .Fly
+        .FlyRotate => .FlyRotate
+        .Cube => .Cube
+        .CubeZoom => .CubeZoom
+        .CrossZoom => .CrossZoom
+        .Merge => .Merge
+    }
+}
+
+pub fn overlay_position_wire(
+    position: freemix.switcher.OverlayPositionPreset,
+) -> freemix.protocol.OverlayPositionPreset {
+    match position {
+        .FullFrame => .FullFrame
+        .TopLeft => .TopLeft
+        .TopRight => .TopRight
+        .BottomLeft => .BottomLeft
+        .BottomRight => .BottomRight
+    }
+}
+
+pub fn overlay_border_wire(
+    border: freemix.switcher.OverlayBorderPreset,
+) -> freemix.protocol.OverlayBorderPreset {
+    match border {
+        .None => .None
+        .ThinWhite => .ThinWhite
+        .ThickWhite => .ThickWhite
+    }
+}
+
+pub fn manual_transition_kind_wire(
+    kind: freemix.switcher.TransitionKind,
+    clip_frames: u32,
+) -> freemix.protocol.ManualTransitionKind {
+    match kind {
+        .Fade => .Fade
+        .AlphaFade => .AlphaFade
+        .Wipe => .Wipe
+        .VerticalWipe => .VerticalWipe
+        .Slide => .Slide
+        .VerticalSlide => .VerticalSlide
+        .Zoom => .Zoom
+        .Fly => .Fly
+        .FlyRotate => .FlyRotate
+        .Cube => .Cube
+        .CubeZoom => .CubeZoom
+        .CrossZoom => .CrossZoom
+        .Merge => .Merge
+        .Stinger { slot } => .Stinger {
+            slot: freemix.protocol.WireStingerSlotId { number: slot }
+            duration_frames: clip_frames
+        },
+    }
+}
+
+pub fn manual_transition_position_wire(
+    basis_points: u16,
+) -> freemix.protocol.ManualTransitionPosition {
+    let clamped: u16 = if basis_points > 10_000 { 10_000 } else { basis_points }
+    match freemix.protocol.ManualTransitionPosition.new(clamped) {
+        .Some(value) => value,
+        .None => freemix.protocol.ManualTransitionPosition.start(),
+    }
+}
+
+pub fn overlay_statuses_from_show(show: freemix.engine.ShowState) -> Vec<freemix.protocol.OverlayStatus> {
+    let out: Vec<freemix.protocol.OverlayStatus> = Vec.new()
+    let i = 0
+    while i < show.switcher.overlays.len() && i < 8 {
+        let channel = show.switcher.overlays[i].clone()
+        let queued: Vec<freemix.protocol.WireInputId> = Vec.new()
+        for id in channel.queue {
+            queued.push(snapshot_wire_input(id))
+        }
+        let included: Vec<freemix.protocol.WireOutputId> = Vec.new()
+        for id in channel.included_outputs {
+            included.push(snapshot_wire_output(id))
+        }
+        out.push(freemix.protocol.OverlayStatus {
+            channel: freemix.protocol.WireOverlayChannelId { number: (i + 1).to_u8() }
+            source: match channel.source {
+                .Some(id) => .Some(snapshot_wire_input(id)),
+                .None => .None,
+            }
+            active: channel.active
+            opacity: channel.opacity
+            transition: overlay_transition_wire(channel.transition.clone())
+            duration_frames: channel.duration_frames
+            position: overlay_position_wire(channel.position.clone())
+            border: overlay_border_wire(channel.border.clone())
+            queued_sources: queued
+            included_outputs: included
+        })
+        i += 1
+    }
+    out
+}
+
+pub fn snapshot_first_input(show: freemix.engine.ShowState) -> freemix.types.InputId {
+    if show.inputs.len() > 0 {
+        return show.inputs[0].id
+    }
+    freemix.types.InputId { value: 1 }
+}
+
+pub fn desired_program_wire(show: freemix.engine.ShowState) -> freemix.protocol.WireInputId {
+    let program = match show.current_program() {
+        .Some(id) => id,
+        .None => snapshot_first_input(show),
+    }
+    snapshot_wire_input(program)
+}
+
+pub fn desired_preview_wire(show: freemix.engine.ShowState) -> freemix.protocol.WireInputId {
+    let program = match show.current_program() {
+        .Some(id) => id,
+        .None => snapshot_first_input(show),
+    }
+    let preview = match show.current_preview() {
+        .Some(id) => {
+            if id != program {
+                id
+            } else {
+                match show.inputs.len() > 1 {
+                    true => show.inputs[1].id,
+                    false => id,
+                }
+            }
+        }
+        .None => {
+            let found: Option<freemix.types.InputId> = .None
+            for input in show.inputs {
+                if input.id != program && found is .None {
+                    found = .Some(input.id)
+                }
+            }
+            match found {
+                .Some(id) => id,
+                .None => program,
+            }
+        }
+    }
+    snapshot_wire_input(preview)
+}
+
+pub fn desired_manual_transition_status(
+    show: freemix.engine.ShowState,
+) -> freemix.protocol.ManualTransitionStatus {
+    let mix = match show.switcher.mix(1) {
+        .Some(value) => value,
+        .None => return freemix.protocol.ManualTransitionStatus.Inactive,
+    }
+    let tbar = match mix.t_bar {
+        .Some(value) => value,
+        .None => return freemix.protocol.ManualTransitionStatus.Inactive,
+    }
+    let from = match tbar.from {
+        .Input(id) => id,
+        .Mix(_) => return freemix.protocol.ManualTransitionStatus.Inactive,
+    }
+    let to = match tbar.to {
+        .Input(id) => id,
+        .Mix(_) => return freemix.protocol.ManualTransitionStatus.Inactive,
+    }
+    freemix.protocol.ManualTransitionStatus.Active {
+        state: freemix.protocol.ManualTransitionState {
+            kind: manual_transition_kind_wire(tbar.kind.clone(), tbar.clip_frames)
+            from: snapshot_wire_input(from)
+            to: snapshot_wire_input(to)
+            interval_start: manual_transition_position_wire(tbar.interval_start)
+            position: manual_transition_position_wire(tbar.position)
+        }
+    }
+}
+
+pub fn desired_fade_to_black_state(
+    show: freemix.engine.ShowState,
+) -> freemix.protocol.FadeToBlackState {
+    let mix = match show.switcher.mix(1) {
+        .Some(value) => value,
+        .None => return freemix.protocol.FadeToBlackState {
+            target_active: false
+            position: freemix.protocol.FadeToBlackPosition.live()
+        },
+    }
+    let position = mix.fade_to_black.position
+    let numerator: u16 = if position > 65_535 { 65_535 } else { position.to_u16() }
+    freemix.protocol.FadeToBlackState {
+        target_active: freemix.switcher.FadeToBlackTarget.active(mix.fade_to_black.target)
+        position: freemix.protocol.FadeToBlackPosition { numerator }
+    }
+}
+
+pub fn desired_switcher_event(show: freemix.engine.ShowState) -> freemix.protocol.EventPayload {
+    freemix.protocol.EventPayload.DesiredSwitcher {
+        program: desired_program_wire(show)
+        preview: desired_preview_wire(show)
+        manual_transition: desired_manual_transition_status(show)
+        fade_to_black: desired_fade_to_black_state(show)
+        overlays: overlay_statuses_from_show(show)
+    }
+}
+
+fn snapshot_category_name(show: freemix.engine.ShowState, category: Option<u64>) -> str {
+    match category {
+        .None => "".clone(),
+        .Some(raw) => {
+            if raw < 1 {
+                return "".clone()
+            }
+            let id = freemix.model.InputCategoryId(raw)
+            for entry in show.categories {
+                if entry.id == id {
+                    return entry.name.clone()
+                }
+            }
+            "".clone()
+        }
+    }
+}
+
+fn snapshot_color_label(lifecycle: freemix.model.InputLifecycle) -> str {
+    match lifecycle.color {
+        .Some(label) => label.token(),
+        .None => "none".clone(),
+    }
+}
+
+fn sorted_wire_ids_ascending(ids: Vec<freemix.types.InputId>) -> Vec<freemix.protocol.WireInputId> {
+    let sorted: Vec<freemix.types.InputId> = Vec.new()
+    for id in ids {
+        let pos = sorted.len()
+        let i = 0
+        while i < sorted.len() {
+            if id.value < sorted[i].value {
+                pos = i
+                break
+            }
+            i += 1
+        }
+        let _ = try { sorted.insert(pos, id.clone())? } catch { _ => () }
+    }
+    let out: Vec<freemix.protocol.WireInputId> = Vec.new()
+    for id in sorted {
+        out.push(snapshot_wire_input(id))
+    }
+    out
+}
+
+fn sorted_wire_input_values(ids: Vec<u64>) -> Vec<freemix.protocol.WireInputId> {
+    let sorted: Vec<u64> = Vec.new()
+    for value in ids {
+        let pos = sorted.len()
+        let i = 0
+        while i < sorted.len() {
+            if value < sorted[i] {
+                pos = i
+                break
+            }
+            i += 1
+        }
+        let _ = try { sorted.insert(pos, value.clone())? } catch { _ => () }
+    }
+    let out: Vec<freemix.protocol.WireInputId> = Vec.new()
+    for value in sorted {
+        out.push(freemix.protocol.WireInputId { value })
+    }
+    out
+}
+
+pub fn edit_history_from_show(
+    show: freemix.engine.ShowState,
+    revision: u64,
+) -> freemix.protocol.EditHistoryStatus {
+    let undo_len = show.history.undo.len()
+    let redo_len = show.history.redo.len()
+    let undo_depth: u16 = if undo_len > 100 { 100u16 } else { undo_len.to_u16() }
+    let redo_depth: u16 = if redo_len > 100 { 100u16 } else { redo_len.to_u16() }
+    let next_undo: Option<u64> = if undo_len > 0 && revision >= 1 {
+        let raw_edit = show.history.undo[undo_len - 1].edit
+        let clamped = if raw_edit < 1 {
+            1
+        } else if raw_edit > revision {
+            revision
+        } else {
+            raw_edit
+        }
+        .Some(clamped)
+    } else {
+        .None
+    }
+    let next_redo: Option<u64> = if redo_len > 0 && revision >= 1 {
+        let raw_edit = show.history.redo[redo_len - 1].edit
+        let clamped = if raw_edit < 1 {
+            1
+        } else if raw_edit > revision {
+            revision
+        } else {
+            raw_edit
+        }
+        .Some(clamped)
+    } else {
+        .None
+    }
+    match (next_undo, next_redo) {
+        (.Some(u), .Some(r)) => if u == r {
+            next_redo = .Some(if r > 1 { r - 1 } else { revision })
+        },
+        _ => (),
+    }
+    freemix.protocol.EditHistoryStatus {
+        undo_depth
+        next_undo
+        redo_depth
+        next_redo
+    }
+}
+
+pub fn snapshot_streams(show: freemix.engine.ShowState) -> Vec<freemix.protocol.StreamStatus> {
+    let out: Vec<freemix.protocol.StreamStatus> = Vec.new()
+    for stream in show.switcher.streams {
+        let name = stream.name.clone()
+        out.push(freemix.protocol.StreamStatus {
+            target: freemix.protocol.WireStreamTargetId { value: stream.target }
+            name
+            desired_running: stream.running
+            realized: if stream.running { .Live } else { .Stopped }
+            detail: .None
+        })
+    }
+    out
+}
+
+pub fn snapshot_recordings(show: freemix.engine.ShowState) -> Vec<freemix.protocol.RecordingStatus> {
+    let out: Vec<freemix.protocol.RecordingStatus> = Vec.new()
+    for recorder in show.switcher.recorders {
+        if recorder.slot >= 1 && recorder.slot <= 2 {
+            let index = (recorder.slot - 1).to_u64()
+            let desired = if index < show.recording_desired.len() {
+                show.recording_desired[index] || recorder.running
+            } else {
+                recorder.running
+            }
+            out.push(freemix.protocol.RecordingStatus {
+                recorder: freemix.protocol.WireRecorderSlot { value: recorder.slot }
+                desired_active: desired
+            })
+        }
+    }
+    out
+}
+
+pub fn snapshot_outputs(show: freemix.engine.ShowState) -> Vec<freemix.protocol.OutputStatus> {
+    let out: Vec<freemix.protocol.OutputStatus> = Vec.new()
+    let slot = 0
+    while slot < show.switcher.logical_outputs.len() {
+        match show.switcher.logical_outputs[slot].clone() {
+            .Some(config) => out.push(freemix.protocol.OutputStatus {
+                output: snapshot_wire_output(config.output)
+                name: "Output ${slot + 1}".clone()
+                aux_bus: .None
+                mix_minus: .None
+            }),
+            .None => (),
+        }
+        slot += 1
+    }
+    out
+}
+
+/// Builds the complete snapshot honestly from `ShowState`. Fields the engine
+/// does not track separately (realized vs desired program/preview, realized
+/// manual transition/FTB) project the current desired/realized share state.
+pub fn snapshot_from_show(
+    show: freemix.engine.ShowState,
+    revision: u64,
+    engine: freemix.protocol.EngineIdentity,
+) -> freemix.protocol.SnapshotMessage {
+    let inputs: Vec<freemix.protocol.InputStatus> = Vec.new()
+    let delays: Vec<freemix.protocol.WireInputVideoDelay> = Vec.new()
+    let locked: Vec<freemix.types.InputId> = Vec.new()
+    let frozen_values: Vec<u64> = Vec.new()
+    for input in show.inputs {
+        inputs.push(freemix.protocol.InputStatus {
+            input: snapshot_wire_input(input.id)
+            name: input.name.clone()
+            lifecycle: freemix.protocol.InputLifecycleStatus {
+                category: snapshot_category_name(show, input.lifecycle.category)
+                color_label: snapshot_color_label(input.lifecycle)
+                paused: input.lifecycle.paused
+                closed: input.lifecycle.closed
+                offline: .None
+            }
+        })
+        let frames: u32 = if input.video_delay_frames > 600 { 600 } else { input.video_delay_frames }
+        delays.push(freemix.protocol.WireInputVideoDelay {
+            input: snapshot_wire_input(input.id)
+            frames
+        })
+        if input.locked {
+            locked.push(input.id)
+        }
+        if input.frozen {
+            frozen_values.push(input.id.value)
+        }
+    }
+    let program = desired_program_wire(show)
+    let preview = desired_preview_wire(show)
+    let manual = desired_manual_transition_status(show)
+    let fade = desired_fade_to_black_state(show)
+    let media_count = show.media.len()
+    let media_states: u16 = if media_count > 256 { 256u16 } else { media_count.to_u16() }
+    freemix.protocol.SnapshotMessage {
+        engine: engine.clone()
+        revision
+        show_name: show.name.clone()
+        inputs
+        outputs: snapshot_outputs(show)
+        desired_program: program.clone()
+        desired_preview: preview.clone()
+        realized_program: program
+        realized_preview: preview
+        desired_manual_transition: manual.clone()
+        realized_manual_transition: manual
+        desired_fade_to_black: fade.clone()
+        realized_fade_to_black: fade
+        streams: snapshot_streams(show)
+        recordings: snapshot_recordings(show)
+        edit_locks: freemix.protocol.EditLockStatus {
+            project: show.project_locked
+            inputs: sorted_wire_ids_ascending(locked)
+        }
+        edit_history: edit_history_from_show(show, revision)
+        input_video_delays: delays
+        frame_rate: show.frame_rate
+        playlist_follows: show.playlist.entries.len() > 0 || !(show.playlist.state is freemix.model.PlaylistRunState.Stopped) || !(show.playlist.loop_mode is freemix.model.PlaylistLoop.Off)
+        media_states
+        paged_states: 0u16
+        frozen_inputs: sorted_wire_input_values(frozen_values)
+    }
+}

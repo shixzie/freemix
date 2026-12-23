@@ -1,0 +1,183 @@
+namespace freemix.daemon_statistics
+
+/// Whether a statistics sample is due at `now_ms`, given the previous sample.
+pub fn statistics_due(now_ms: u64, last_sample_ms: Option<u64>) -> bool {
+    match last_sample_ms {
+        .None => true,
+        .Some(last) => now_ms.saturating_sub(last) >= STATISTICS_INTERVAL_MS,
+    }
+}
+
+/// GPU utilization proxy: timestamped render-pass time over wall time,
+/// clamped to `0..=1000`; `None` without wall time to divide by.
+pub fn gpu_utilization_permille(passes_ns: u64, wall_ns: u64) -> Option<u16> {
+    if wall_ns == 0 {
+        return .None
+    }
+    let share = passes_ns.to_f64() / wall_ns.to_f64()
+    let clamped = if share <= 0.0 { 0.0 } else if share >= 1.0 { 1.0 } else { share }
+    let scaled = std.f64.round(clamped * 1_000.0)
+    if scaled <= 0.0 {
+        .Some(0)
+    } else if scaled >= 1_000.0 {
+        .Some(1_000)
+    } else {
+        .Some(scaled.to_u16())
+    }
+}
+
+/// The daemon's stateful statistics collector. Each update keeps the previous
+/// counter baseline for the next delta and records the latest snapshot piece.
+@derive(Show)
+pub struct DaemonStatistics {
+    pub cpu_usage: CpuUsageSampler
+    pub process_cpu: CpuProcessSampler
+    pub load: LoadAverage
+    pub frames: FramePacingTracker
+    pub disk_alert: DiskSpaceAlert
+    pub last_net: Option<NetCounters>
+    pub last_cpu: Option<CpuUsageSample>
+    pub last_process_permille: Option<u16>
+    pub last_memory: Option<MemorySnapshot>
+    pub last_disk: Option<DiskSnapshot>
+    pub last_network: Option<NetworkSnapshot>
+}
+
+pub fn DaemonStatistics.new(
+    frame_capacity: u64,
+    target_interval_ns: u64,
+    cpus: u64,
+) -> DaemonStatistics fails { StatsError } {
+    DaemonStatistics {
+        cpu_usage: CpuUsageSampler.new(),
+        process_cpu: CpuProcessSampler.new(cpus),
+        load: LoadAverage.new(),
+        frames: FramePacingTracker.new(frame_capacity, target_interval_ns)?,
+        disk_alert: DiskSpaceAlert.new(),
+        last_net: .None,
+        last_cpu: .None,
+        last_process_permille: .None,
+        last_memory: .None,
+        last_disk: .None,
+        last_network: .None,
+    }
+}
+
+pub fn DaemonStatistics.update_cpu(
+    mut stats: DaemonStatistics,
+    snapshot: ProcStatSnapshot,
+) -> CpuUsageSample {
+    let sample = stats.cpu_usage.sample(snapshot)
+    stats.last_cpu = .Some(sample.clone())
+    sample
+}
+
+pub fn DaemonStatistics.update_process_cpu(
+    mut stats: DaemonStatistics,
+    now_ns: u64,
+    cpu_ns: Option<u64>,
+) -> Option<u16> {
+    let sample = stats.process_cpu.sample(now_ns, cpu_ns)
+    stats.last_process_permille = sample
+    sample
+}
+
+pub fn DaemonStatistics.update_memory(
+    mut stats: DaemonStatistics,
+    info: MemoryInfo,
+) -> MemorySnapshot {
+    let snapshot = memory_snapshot(info)
+    stats.last_memory = .Some(snapshot)
+    snapshot
+}
+
+pub fn DaemonStatistics.update_disk(
+    mut stats: DaemonStatistics,
+    total_bytes: u64,
+    available_bytes: u64,
+) -> DiskSnapshot {
+    let _ = stats.disk_alert.observe(available_bytes)
+    let snapshot = disk_snapshot(total_bytes, available_bytes, stats.disk_alert)
+    stats.last_disk = .Some(snapshot)
+    snapshot
+}
+
+pub fn DaemonStatistics.update_network(
+    mut stats: DaemonStatistics,
+    elapsed_ns: u64,
+    counters: NetCounters,
+) -> NetworkSnapshot {
+    let rates = match stats.last_net {
+        .Some(previous) => compute_net_rates(
+            previous.rx_bytes,
+            previous.tx_bytes,
+            counters.rx_bytes,
+            counters.tx_bytes,
+            elapsed_ns,
+        ),
+        .None => NetRates {
+            rx_bytes_delta: 0,
+            tx_bytes_delta: 0,
+            rx_bits_per_second: 0,
+            tx_bits_per_second: 0,
+        },
+    }
+    stats.last_net = .Some(counters)
+    let snapshot = NetworkSnapshot {
+        elapsed_ns: elapsed_ns,
+        rx_bytes_delta: rates.rx_bytes_delta,
+        tx_bytes_delta: rates.tx_bytes_delta,
+        rx_bits_per_second: rates.rx_bits_per_second,
+        tx_bits_per_second: rates.tx_bits_per_second,
+        rx_packets: counters.rx_packets,
+        tx_packets: counters.tx_packets,
+    }
+    stats.last_network = .Some(snapshot)
+    snapshot
+}
+
+pub fn DaemonStatistics.update_load(
+    mut stats: DaemonStatistics,
+    running: u64,
+    total_cpus: u64,
+    elapsed_ms: u64,
+) -> LoadAverage {
+    let sample = runnable_load(running, total_cpus)
+    let next = stats.load.update(sample, elapsed_ms)
+    stats.load = next
+    next
+}
+
+pub fn DaemonStatistics.observe_frame(mut stats: DaemonStatistics, interval_ns: u64) -> () {
+    stats.frames.observe(interval_ns)
+}
+
+pub fn DaemonStatistics.snapshot(
+    stats: DaemonStatistics,
+    uptime_ms: u64,
+) -> DaemonStatisticsSnapshot {
+    let cpu_aggregate: Option<u16> = .None
+    let cores: Vec<CpuCoreUsage> = Vec.new()
+    match stats.last_cpu.clone() {
+        .Some(sample) => {
+            cpu_aggregate = .Some(sample.aggregate_permille)
+            for i in 0..sample.cores.len() {
+                cores.push(sample.cores[i])
+            }
+        },
+        .None => (),
+    }
+    DaemonStatisticsSnapshot {
+        uptime_ms: uptime_ms,
+        cpu: CpuSnapshot {
+            process_permille: stats.last_process_permille,
+            aggregate_permille: cpu_aggregate,
+            cores: cores,
+        },
+        memory: stats.last_memory,
+        disk: stats.last_disk,
+        network: stats.last_network,
+        load: stats.load,
+        frames: stats.frames.summary(),
+    }
+}

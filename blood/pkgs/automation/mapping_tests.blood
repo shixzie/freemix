@@ -1,0 +1,136 @@
+namespace freemix.automation
+
+priv fn mp_ch(i: u8) -> MidiChannel {
+    MidiChannel { index: i }
+}
+
+priv fn mp_mapping(id: str, mode: ControlMode) -> ControlMapping {
+    ControlMapping {
+        id: id.clone()
+        device: "dev"
+        control: .MidiCc { channel: mp_ch(0), controller: 7 }
+        target: "gain"
+        input_range: ValueRange.unit()
+        output_range: ValueRange.unit()
+        velocity_range: .None
+        mode
+    }
+}
+
+test "mapping value ranges normalize and validate" {
+    let r = ValueRange.new(-100.0, 100.0)?
+    assert r.normalize(-100.0) == 0.0
+    assert r.normalize(0.0) == 0.5
+    assert r.normalize(100.0) == 1.0
+    assert r.normalize(500.0) == 1.0
+    assert r.denormalize(0.25) == -50.0
+    assert r.denormalize(2.0) == 100.0
+    let bad = try { let _ = ValueRange.new(1.0, 1.0)?; false }
+        catch { MappingError.InvalidRange => true, _ => false }
+    assert bad
+    let nonfinite = try { let _ = ValueRange.new(std.f64.NAN, 1.0)?; false }
+        catch { MappingError.NonFiniteValue => true, _ => false }
+    assert nonfinite
+}
+
+test "controller map button rising edge velocity and reconnect" {
+    let map = ControlMap.new()
+    let state = map.connect("dev", 100)?
+    assert state.connected && state.generation == 1
+    assert map.connect("dev", 110)?.generation == 1
+    let mut_mapping = ControlMapping {
+        id: "go"
+        device: "dev"
+        control: .MidiNote { channel: mp_ch(0), note: 60 }
+        target: "go"
+        input_range: ValueRange.unit()
+        output_range: ValueRange.new(0.0, 127.0)?
+        velocity_range: .Some(ValueRange.new(0.0, 127.0)?)
+        mode: .Button { threshold: 0.5 }
+    }
+    map.add_mapping(mut_mapping)?
+    let control = ControlId.MidiNote { channel: mp_ch(0), note: 60 }
+    assert map.map_input("dev", control.clone(), 0.3, .None, 120)?.len() == 0
+    let rising = map.map_input("dev", control.clone(), 0.6, .Some(64.0), 130)?
+    assert rising.len() == 1
+    assert rising[0].target == "go"
+    assert rising[0].value > 76.0 && rising[0].value < 77.0
+    match rising[0].velocity {
+        .Some(v) => assert v > 0.5 && v < 0.51
+        .None => assert false
+    }
+    assert map.map_input("dev", control.clone(), 0.8, .Some(64.0), 140)?.len() == 0
+    assert map.map_input("dev", control.clone(), 0.2, .None, 150)?.len() == 0
+    assert map.map_input("dev", control.clone(), 0.7, .None, 160)?.len() == 1
+    // Disconnect then reconnect increments generation and re-arms the edge.
+    let off = map.disconnect("dev", 200)?
+    assert !off.connected && off.generation == 1
+    let refused = try { let _ = map.map_input("dev", control.clone(), 0.7, .None, 210)?; false }
+        catch { MappingError.DeviceDisconnected { .. } => true, _ => false }
+    assert refused
+    let back = map.connect("dev", 220)?
+    assert back.connected && back.generation == 2
+    assert map.map_input("dev", control.clone(), 0.7, .None, 230)?.len() == 1
+    let state2 = map.device_state("dev")
+    match state2 {
+        .Some(s) => assert s.generation == 2 && s.last_seen_ms == 230
+        .None => assert false
+    }
+}
+
+test "controller map continuous and relative modes plus errors" {
+    let map = ControlMap.new()
+    let _ = map.connect("dev", 0)?
+    let gain = ControlMapping {
+        id: "fader"
+        device: "dev"
+        control: .MidiCc { channel: mp_ch(0), controller: 7 }
+        target: "gain"
+        input_range: ValueRange.new(0.0, 127.0)?
+        output_range: ValueRange.new(-96.0, 12.0)?
+        velocity_range: .None
+        mode: .Continuous
+    }
+    map.add_mapping(gain)?
+    let cc = ControlId.MidiCc { channel: mp_ch(0), controller: 7 }
+    let low = map.map_input("dev", cc.clone(), 0.0, .None, 1)?
+    assert low.len() == 1
+    assert low[0].value == -96.0
+    let high = map.map_input("dev", cc.clone(), 127.0, .Some(99.0), 2)?
+    assert high[0].value == 12.0
+    match high[0].velocity {
+        .Some(v) => assert v == 99.0
+        .None => assert false
+    }
+    // Relative mode emits only nonzero deltas scaled by `scale`.
+    let rel = ControlMapping {
+        id: "jog"
+        device: "dev"
+        control: .Hid { usage_page: 1, usage: 2 }
+        target: "offset"
+        input_range: ValueRange.unit()
+        output_range: ValueRange.unit()
+        velocity_range: .None
+        mode: .Relative { scale: 0.5 }
+    }
+    map.add_mapping(rel)?
+    let jog = ControlId.Hid { usage_page: 1, usage: 2 }
+    assert map.map_input("dev", jog.clone(), 10.0, .None, 3)?.len() == 0
+    let up = map.map_input("dev", jog.clone(), 14.0, .None, 4)?
+    assert up.len() == 1 && up[0].value == 2.0
+    assert map.map_input("dev", jog.clone(), 14.0, .None, 5)?.len() == 0
+    let down = map.map_input("dev", jog.clone(), 10.0, .None, 6)?
+    assert down.len() == 1 && down[0].value == -2.0
+    let dup = try { map.add_mapping(mp_mapping("fader", .Continuous))?; false }
+        catch { MappingError.DuplicateMapping { .. } => true, _ => false }
+    assert dup
+    let unknown_device = try { let _ = map.map_input("nope", cc.clone(), 1.0, .None, 7)?; false }
+        catch { MappingError.UnknownDevice { .. } => true, _ => false }
+    assert unknown_device
+    let nonfinite = try { let _ = map.map_input("dev", cc.clone(), std.f64.NAN, .None, 8)?; false }
+        catch { MappingError.NonFiniteValue => true, _ => false }
+    assert nonfinite
+    let bad_device = try { let _ = map.disconnect("ghost", 9)?; false }
+        catch { MappingError.UnknownDevice { .. } => true, _ => false }
+    assert bad_device
+}

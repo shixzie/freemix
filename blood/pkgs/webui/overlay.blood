@@ -1,0 +1,145 @@
+namespace freemix.webui
+
+// Port of apps/freemix-web/src/overlay.rs: the eight downstream overlay
+// channels and their exact command payloads.
+
+/// One of the eight downstream overlay controls.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct OverlayControl {
+    pub channel: u8
+}
+
+pub fn OverlayControl.new(channel: u8) -> Option<OverlayControl> {
+    if channel >= 1 && channel <= 8 {
+        .Some(OverlayControl { channel })
+    } else {
+        .None
+    }
+}
+
+pub fn OverlayControl.channel(control: OverlayControl) -> u8 {
+    control.channel
+}
+
+pub fn OverlayControl.accessibility_label(control: OverlayControl) -> str {
+    "Overlay channel ${control.channel}"
+}
+
+@derive(Copy)
+pub struct OverlayControls {}
+
+pub fn OverlayControls.default() -> OverlayControls {
+    OverlayControls {}
+}
+
+pub fn OverlayControls.control_state(
+    controls: OverlayControls,
+    connection: ConnectionState,
+    session: Option<Session>,
+) -> TransitionControlState {
+    if session_can_transition(connection, session) { .Enabled } else { .Disabled }
+}
+
+pub fn OverlayControls.take(
+    controls: OverlayControls,
+    control: OverlayControl,
+    source: freemix.types.InputId,
+    connection: ConnectionState,
+    session: Option<Session>,
+) -> Option<DaemonCommand> {
+    if !controls.control_state(connection, session).is_enabled() { return .None }
+    .Some(.TakeOverlay { channel: control.channel, source })
+}
+
+pub fn OverlayControls.update(
+    controls: OverlayControls,
+    control: OverlayControl,
+    source: freemix.types.InputId,
+    connection: ConnectionState,
+    session: Option<Session>,
+) -> Option<DaemonCommand> {
+    if !controls.control_state(connection, session).is_enabled() { return .None }
+    .Some(.UpdateOverlay { channel: control.channel, source })
+}
+
+pub fn OverlayControls.off(
+    controls: OverlayControls,
+    control: OverlayControl,
+    connection: ConnectionState,
+    session: Option<Session>,
+) -> Option<DaemonCommand> {
+    if !controls.control_state(connection, session).is_enabled() { return .None }
+    .Some(.OverlayOff { channel: control.channel })
+}
+
+pub fn OverlayControls.set_output_inclusion(
+    controls: OverlayControls,
+    control: OverlayControl,
+    output: freemix.types.OutputId,
+    included: bool,
+    connection: ConnectionState,
+    session: Option<Session>,
+) -> Option<DaemonCommand> {
+    if !controls.control_state(connection, session).is_enabled() { return .None }
+    .Some(.SetOverlayOutputInclusion { channel: control.channel, output, included })
+}
+
+pub fn OverlayControls.configure_transition(
+    controls: OverlayControls,
+    control: OverlayControl,
+    transition: OverlayTransitionKind,
+    duration_frames: u32,
+    connection: ConnectionState,
+    session: Option<Session>,
+) -> Option<DaemonCommand> {
+    if !controls.control_state(connection, session).is_enabled() { return .None }
+    .Some(.ConfigureOverlayTransition {
+        channel: control.channel,
+        transition,
+        duration_frames,
+    })
+}
+
+pub fn OverlayControls.configure_appearance(
+    controls: OverlayControls,
+    control: OverlayControl,
+    position: OverlayPositionPreset,
+    border: OverlayBorderPreset,
+    connection: ConnectionState,
+    session: Option<Session>,
+) -> Option<DaemonCommand> {
+    if !controls.control_state(connection, session).is_enabled() { return .None }
+    .Some(.ConfigureOverlayAppearance { channel: control.channel, position, border })
+}
+
+pub fn OverlayControls.queue(
+    controls: OverlayControls,
+    control: OverlayControl,
+    source: freemix.types.InputId,
+    connection: ConnectionState,
+    session: Option<Session>,
+) -> Option<DaemonCommand> {
+    if !controls.control_state(connection, session).is_enabled() { return .None }
+    .Some(.QueueOverlay { channel: control.channel, source })
+}
+
+pub fn OverlayControls.take_next(
+    controls: OverlayControls,
+    control: OverlayControl,
+    connection: ConnectionState,
+    session: Option<Session>,
+) -> Option<DaemonCommand> {
+    if !controls.control_state(connection, session).is_enabled() { return .None }
+    .Some(.TakeNextOverlay { channel: control.channel })
+}
+
+pub fn OverlayControls.status(
+    controls: OverlayControls,
+    control: OverlayControl,
+    overlays: [OverlayStatus],
+) -> Option<OverlayStatus> {
+    for status in overlays {
+        if status.channel == control.channel { return .Some(status.clone()) }
+    }
+    .None
+}

@@ -1,0 +1,295 @@
+namespace freemix.persistence
+
+/// Metadata returned after validating a title design/template JSON document.
+@derive(Eq, Show)
+pub struct TitleDocumentInfo {
+    pub name: str
+    pub width: u64
+    pub height: u64
+    pub bytes: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TitleDesignEnvelope {
+    contract: str = ""
+    schema_version: u64 = 0
+    id: std.json.Value
+    name: str
+    width: u64
+    height: u64
+    background: str
+    fields: std.json.Value
+    nodes: std.json.Value
+    roots: std.json.Value
+    children: std.json.Value
+    animation: std.json.Value
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TitleTemplateEnvelope {
+    schema_version: u64 = 0
+    template: std.json.Value
+    fonts: std.json.Value
+    clocks: std.json.Value
+}
+
+priv fn json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.get(value, key)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn is_hex_rgba(text: str) -> bool {
+    if text.len() != 9 || text.byte(0) != '#' {
+        return false
+    }
+    let bytes = std.bytes.of_str(text)
+    for i in 1..9 {
+        let b = bytes[i]
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn value_name_bounded(name: str) -> bool {
+    if name.len() == 0 || name.trim() == "" || name.len() > MAX_TITLE_NAME_BYTES {
+        return false
+    }
+    let bytes = std.bytes.of_str(name)
+    for i in 0..bytes.len() {
+        if bytes[i] < 0x20 || bytes[i] == 0x7f {
+            return false
+        }
+    }
+    true
+}
+
+priv fn value_nonzero_id(value: std.json.Value) -> bool {
+    match value {
+        .Number { value: number } => number.text != "0" && !number.text.starts_with("-"),
+        _ => false,
+    }
+}
+
+/// Strictly validates one `.fmdesign` JSON document: exact contract
+/// `freemix.title-design`, schema 118, bounded name, positive dimensions,
+/// `#rrggbbaa` background, array/object shapes for fields/nodes/roots/children/
+/// animation, and unknown top-level keys refused.
+pub fn validate_title_design_text(source: str) -> TitleDocumentInfo fails { PersistenceError } {
+    if source.len() > MAX_TITLE_DESIGN_BYTES {
+        fail PersistenceError.TitleTooLarge { bytes: source.len(), maximum: MAX_TITLE_DESIGN_BYTES }
+    }
+    let doc = try {
+        std.json.decode<TitleDesignEnvelope>(source)?
+    } catch {
+        e => fail PersistenceError.TitleInvalid { detail: std.text.show(e) }
+    }
+    if doc.contract != TITLE_DESIGN_CONTRACT {
+        fail PersistenceError.TitleContract { found: doc.contract }
+    }
+    if doc.schema_version != PROJECT_SCHEMA_VERSION {
+        fail PersistenceError.TitleSchema { found: doc.schema_version, expected: PROJECT_SCHEMA_VERSION }
+    }
+    if !value_nonzero_id(doc.id) {
+        fail PersistenceError.TitleInvalid { detail: "title design id must be a positive integer" }
+    }
+    if !value_name_bounded(doc.name.clone()) {
+        fail PersistenceError.TitleInvalid { detail: "title design name is blank or too long" }
+    }
+    if doc.width == 0 || doc.height == 0 || doc.width > 16384 || doc.height > 16384 {
+        fail PersistenceError.TitleInvalid { detail: "title design dimensions are out of range" }
+    }
+    if !is_hex_rgba(doc.background.clone()) {
+        fail PersistenceError.TitleInvalid { detail: "title design background must be #rrggbbaa" }
+    }
+    if !std.json.Value.is_array(doc.fields) || !std.json.Value.is_array(doc.nodes) || !std.json.Value.is_array(doc.roots) || !std.json.Value.is_array(doc.children) || !std.json.Value.is_object(doc.animation) {
+        fail PersistenceError.TitleInvalid { detail: "title design fields/nodes/roots/children must be arrays and animation an object" }
+    }
+    TitleDocumentInfo { name: doc.name.clone(), width: doc.width, height: doc.height, bytes: source.len() }
+}
+
+/// Strictly validates one stored `.fmtitle` JSON document: schema 118 and a
+/// `template` object with a bounded name, positive dimensions, `#rrggbbaa`
+/// background, fields/elements arrays and animation object; `fonts` and
+/// `clocks` must be arrays; font asset URIs must be strict `asset://` keys.
+pub fn validate_title_template_text(source: str) -> TitleDocumentInfo fails { PersistenceError } {
+    if source.len() > MAX_TITLE_TEMPLATE_BYTES {
+        fail PersistenceError.TitleTooLarge { bytes: source.len(), maximum: MAX_TITLE_TEMPLATE_BYTES }
+    }
+    let envelope = try {
+        std.json.decode<TitleTemplateEnvelope>(source)?
+    } catch {
+        e => fail PersistenceError.TitleInvalid { detail: std.text.show(e) }
+    }
+    if envelope.schema_version != PROJECT_SCHEMA_VERSION {
+        fail PersistenceError.TitleSchema { found: envelope.schema_version, expected: PROJECT_SCHEMA_VERSION }
+    }
+    if !std.json.Value.is_object(envelope.template) {
+        fail PersistenceError.TitleInvalid { detail: "title template `template` must be an object" }
+    }
+    let template = envelope.template.clone()
+    let id = match json_field(template.clone(), "id") {
+        .Some(v) => v,
+        .None => fail PersistenceError.TitleInvalid { detail: "title template is missing id" },
+    }
+    if !value_nonzero_id(id) {
+        fail PersistenceError.TitleInvalid { detail: "title template id must be a positive integer" }
+    }
+    let name = match json_field(template.clone(), "name") {
+        .Some(v) => std.json.Value.as_str(v) ?? "",
+        .None => "",
+    }
+    if !value_name_bounded(name.clone()) {
+        fail PersistenceError.TitleInvalid { detail: "title template name is blank or too long" }
+    }
+    let width = match json_field(template.clone(), "width") {
+        .Some(v) => std.json.Value.as_u64(v) ?? 0,
+        .None => 0,
+    }
+    let height = match json_field(template.clone(), "height") {
+        .Some(v) => std.json.Value.as_u64(v) ?? 0,
+        .None => 0,
+    }
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        fail PersistenceError.TitleInvalid { detail: "title template dimensions are out of range" }
+    }
+    let background = match json_field(template.clone(), "background") {
+        .Some(v) => std.json.Value.as_str(v) ?? "",
+        .None => "",
+    }
+    if !is_hex_rgba(background.clone()) {
+        fail PersistenceError.TitleInvalid { detail: "title template background must be #rrggbbaa" }
+    }
+    let fields = match json_field(template.clone(), "fields") {
+        .Some(v) => v,
+        .None => fail PersistenceError.TitleInvalid { detail: "title template is missing fields" },
+    }
+    let elements = match json_field(template.clone(), "elements") {
+        .Some(v) => v,
+        .None => fail PersistenceError.TitleInvalid { detail: "title template is missing elements" },
+    }
+    let animation = match json_field(template.clone(), "animation") {
+        .Some(v) => v,
+        .None => fail PersistenceError.TitleInvalid { detail: "title template is missing animation" },
+    }
+    if !std.json.Value.is_array(fields) || !std.json.Value.is_array(elements) || !std.json.Value.is_object(animation) {
+        fail PersistenceError.TitleInvalid { detail: "title template fields/elements must be arrays and animation an object" }
+    }
+    if !std.json.Value.is_array(envelope.fonts) || !std.json.Value.is_array(envelope.clocks) {
+        fail PersistenceError.TitleInvalid { detail: "title template fonts/clocks must be arrays" }
+    }
+    let fonts = envelope.fonts.clone()
+    match fonts {
+        .List { items } => {
+            for i in 0..items.len() {
+                let entry = items[i]
+                if !std.json.Value.is_object(entry) {
+                    fail PersistenceError.TitleInvalid { detail: "font entry must be an object" }
+                }
+                let family = match json_field(entry.clone(), "family") {
+                    .Some(v) => std.json.Value.as_str(v) ?? "",
+                    .None => "",
+                }
+                if family.len() == 0 || family.len() > MAX_TITLE_NAME_BYTES {
+                    fail PersistenceError.TitleInvalid { detail: "font family is blank or too long" }
+                }
+                let uri = match json_field(entry.clone(), "asset_uri") {
+                    .Some(v) => std.json.Value.as_str(v) ?? "",
+                    .None => "",
+                }
+                let _ = asset_uri_key(uri)?
+            }
+        },
+        _ => fail PersistenceError.TitleInvalid { detail: "title template fonts must be an array of {family, asset_uri}" },
+    }
+    TitleDocumentInfo { name: name.clone(), width, height, bytes: source.len() }
+}
+
+/// Stores a validated title design at `titles/<name>.fmdesign`. Existing
+/// documents fail `TitleAlreadyExists` unless `overwrite` is true.
+pub fn store_title_design(root: str, name: str, source: str, overwrite: bool) needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    let info = validate_title_design_text(source.clone())?
+    let path = title_design_path(root, name)?
+    if path_exists(path)? && !overwrite {
+        fail PersistenceError.TitleAlreadyExists { path: path.clone() }
+    }
+    ensure_dir(join_path(root, TITLE_DESIGN_DIRECTORY))?
+    write_text_atomic(path, source.clone())?
+    let _ = info
+}
+
+/// Loads and revalidates `titles/<name>.fmdesign`.
+pub fn load_title_design(root: str, name: str) -> str needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    let path = title_design_path(root, name)?
+    let exists = path_exists(path)?
+    if !exists {
+        fail PersistenceError.NotFound { path: path.clone() }
+    }
+    let text = read_text_bounded(path, MAX_TITLE_DESIGN_BYTES, "title design")?
+    let _ = validate_title_design_text(text.clone())?
+    text
+}
+
+/// Stores a validated title template at `assets/titles/<name>.fmtitle`.
+pub fn store_title_template(root: str, name: str, source: str, overwrite: bool) needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    let info = validate_title_template_text(source.clone())?
+    let path = title_template_path(root, name)?
+    if path_exists(path)? && !overwrite {
+        fail PersistenceError.TitleAlreadyExists { path: path.clone() }
+    }
+    ensure_dir(join_path(root, TITLE_TEMPLATE_DIRECTORY))?
+    write_text_atomic(path, source.clone())?
+    let _ = info
+}
+
+/// Loads and revalidates `assets/titles/<name>.fmtitle`.
+pub fn load_title_template(root: str, name: str) -> str needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    let path = title_template_path(root, name)?
+    let exists = path_exists(path)?
+    if !exists {
+        fail PersistenceError.NotFound { path: path.clone() }
+    }
+    let text = read_text_bounded(path, MAX_TITLE_TEMPLATE_BYTES, "title template")?
+    let _ = validate_title_template_text(text.clone())?
+    text
+}
+
+/// Lists title design names (without `.fmdesign`), sorted.
+pub fn list_title_designs(root: str) -> Vec<str> needs { std.sys.Fs } fails { PersistenceError } {
+    return list_named_documents(join_path(root, TITLE_DESIGN_DIRECTORY), ".${TITLE_DESIGN_EXTENSION}", root)?
+}
+
+/// Lists title template names (without `.fmtitle`), sorted.
+pub fn list_title_templates(root: str) -> Vec<str> needs { std.sys.Fs } fails { PersistenceError } {
+    return list_named_documents(join_path(root, TITLE_TEMPLATE_DIRECTORY), ".${TITLE_TEMPLATE_EXTENSION}", root)?
+}
+
+priv fn list_named_documents(dir: str, suffix: str, root: str) -> Vec<str> needs { std.sys.Fs } fails { PersistenceError } {
+    let out: Vec<str> = Vec.new()
+    require_bundle_root(root)?
+    if !path_exists(dir)? {
+        return out
+    }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => fail fs_io_detail(dir, e)
+    }
+    for entry in entries {
+        if entry.kind is std.sys.FileKind.File && entry.name.ends_with(suffix) && entry.name.len() > suffix.len() {
+            out.push(entry.name[0..entry.name.len() - suffix.len()].clone())
+        }
+    }
+    out.sort()
+    out
+}

@@ -1,0 +1,387 @@
+namespace freemix.api
+
+priv fn tcp_id(value: u64) -> freemix.protocol.WireInputId {
+    freemix.protocol.WireInputId { value }
+}
+
+priv fn tcp_fixture_state() -> VmixCompatState fails { VmixStateError } {
+    let state = VmixCompatState.new(
+        "29.0.0.1",
+        [
+            VmixCompatInput.new(tcp_id(1), "Camera 1", "Camera"),
+            VmixCompatInput.new(tcp_id(2), "Lower Third", "GT").with_text_fields([
+                VmixTextField.new("Headline.Text", "Breaking & <news>"),
+                VmixTextField.new("Sub.Text", "line one\r\nline two"),
+            ].to_vec()),
+            VmixCompatInput.new(tcp_id(3), "Logo", "Image"),
+            VmixCompatInput.new(tcp_id(4), "Spare 'quoted'", "Colour"),
+        ].to_vec(),
+        tcp_id(1),
+        tcp_id(2),
+    )?
+    state.set_overlay(1, .Some(tcp_id(3)))?
+    state
+}
+
+priv fn tcp_line(mut session: VmixTcpSession, request: str, state: VmixCompatState) -> str {
+    let reply = try {
+        session.handle_line(request, state)?
+    } catch {
+        error => return "SESSION ERROR ${VmixTcpSessionError.text(error)}"
+    }
+    match reply {
+        .Respond { payload, .. } => payload,
+        .Dispatch(_) => "DISPATCH".clone(),
+    }
+}
+
+priv fn tcp_failure(mut session: VmixTcpSession, request: str, state: VmixCompatState) -> Option<VmixTcpSessionError> {
+    try {
+        let _ = session.handle_line(request, state)?
+        Option<VmixTcpSessionError>.None
+    } catch {
+        error => Option<VmixTcpSessionError>.Some(error)
+    }
+}
+
+priv fn tcp_request_error(line: str) -> Option<VmixTcpRequestError> {
+    try {
+        let _ = parse_tcp_request(line)?
+        Option<VmixTcpRequestError>.None
+    } catch {
+        error => Option<VmixTcpRequestError>.Some(error)
+    }
+}
+
+priv fn tcp_request_invalid_command(line: str) -> Option<str> {
+    match tcp_request_error(line) {
+        .Some(error) => match error {
+            .InvalidArguments { command, .. } => .Some(command),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+test "vMix TCP request parser recognizes every command" {
+    match parse_tcp_request("FUNCTION Cut Input=2\r\n")? {
+        .Function { function, query } => assert function == "Cut" && query == "Input=2",
+        _ => assert false,
+    }
+    match parse_tcp_request("function Cut")? {
+        .Function { function, query } => assert function == "Cut" && query == "",
+        _ => assert false,
+    }
+    match parse_tcp_request("TALLY")? {
+        .Tally => assert true,
+        _ => assert false,
+    }
+    match parse_tcp_request("xml\r\n")? {
+        .Xml => assert true,
+        _ => assert false,
+    }
+    match parse_tcp_request("XMLTEXT vmix/inputs/input[1]/@title")? {
+        .XmlText { xpath } => assert xpath == "vmix/inputs/input[1]/@title",
+        _ => assert false,
+    }
+    match parse_tcp_request("SUBSCRIBE tally")? {
+        .Subscribe(topic) => assert topic == VmixSubscriptionTopic.Tally,
+        _ => assert false,
+    }
+    match parse_tcp_request("UNSUBSCRIBE ACTS")? {
+        .Unsubscribe(topic) => assert topic == VmixSubscriptionTopic.Acts,
+        _ => assert false,
+    }
+    match parse_tcp_request("ACTS Input Camera 1")? {
+        .Acts { activator, input } => assert activator == "Input" && input == .Some("Camera 1"),
+        _ => assert false,
+    }
+    match parse_tcp_request("ACTS Recording")? {
+        .Acts { activator, input } => assert activator == "Recording" && input == .None,
+        _ => assert false,
+    }
+    match parse_tcp_request("VERSION")? {
+        .Version => assert true,
+        _ => assert false,
+    }
+    match parse_tcp_request("QUIT\r\n")? {
+        .Quit => assert true,
+        _ => assert false,
+    }
+}
+
+test "vMix TCP request parser rejects malformed lines" {
+    assert tcp_request_error("HELLO") == Option<VmixTcpRequestError>.Some(VmixTcpRequestError.UnknownCommand)
+    assert tcp_request_error("") == Option<VmixTcpRequestError>.Some(VmixTcpRequestError.UnknownCommand)
+    assert tcp_request_error("TALLY\nXML") == Option<VmixTcpRequestError>.Some(VmixTcpRequestError.EmbeddedLineEnding)
+    assert tcp_request_error("TALLY\r\n\r\n") == Option<VmixTcpRequestError>.Some(VmixTcpRequestError.EmbeddedLineEnding)
+    let padding = "a".repeat(MAX_TCP_LINE_BYTES - 8)
+    let at_limit = "XMLTEXT ${padding}"
+    assert at_limit.len() == MAX_TCP_LINE_BYTES
+    let parsed = try { let _ = parse_tcp_request(at_limit)?; true } catch { _ => false }
+    assert parsed
+    assert tcp_request_error("${at_limit}a") == Option<VmixTcpRequestError>.Some(VmixTcpRequestError.LineTooLong)
+    for (input, command) in [
+        ("TALLY now", "TALLY"),
+        ("XML extra", "XML"),
+        ("QUIT now", "QUIT"),
+        ("VERSION 1", "VERSION"),
+        ("XMLTEXT", "XMLTEXT"),
+        ("FUNCTION", "FUNCTION"),
+        ("SUBSCRIBE", "SUBSCRIBE"),
+        ("UNSUBSCRIBE XML", "UNSUBSCRIBE"),
+        ("ACTS", "ACTS"),
+    ] {
+        assert tcp_request_invalid_command(input) == Option<str>.Some(command.clone())
+    }
+}
+
+test "vMix TCP error responses are framed in band" {
+    let state = tcp_fixture_state()?
+    let session = VmixTcpSession.new()
+    assert tcp_line(mut session, "HELLO", state) == "ERROR Unknown command\r\n"
+    assert tcp_line(mut session, "TALLY extra", state) == "TALLY ER Command takes no arguments\r\n"
+    assert tcp_line(mut session, "SUBSCRIBE XML", state) == "SUBSCRIBE ER Unknown subscription\r\n"
+    assert tcp_line(mut session, "A\nB", state) == "ERROR Embedded line ending\r\n"
+    assert !session.is_closed()
+}
+
+test "vMix TCP tally XML and version responses are exact" {
+    let state = tcp_fixture_state()?
+    let session = VmixTcpSession.new()
+    assert tcp_line(mut session, "TALLY\r\n", state) == "TALLY OK 1210\r\n"
+    let xml_line = tcp_line(mut session, "XML\r\n", state)
+    let expected_xml = state.xml()
+    assert xml_line == "XML ${expected_xml.len()}\r\n${expected_xml}"
+    assert xml_line == vmix_xml_response(state)
+    assert tcp_line(mut session, "VERSION", state) == "VERSION OK 29.0.0.1\r\n"
+}
+
+test "vMix TCP XML length counts UTF-8 bytes" {
+    let state = VmixCompatState.new(
+        "29",
+        [VmixCompatInput.new(tcp_id(9), "Kamera é🎥", "Camera")].to_vec(),
+        tcp_id(9),
+        tcp_id(9),
+    )?
+    let response = vmix_xml_response(state)
+    let split = response.find("\r\n")?
+    let header = response[0..split]
+    let payload = response[split + 2..response.len()]
+    assert header == "XML ${payload.len()}"
+    assert payload.len() > 20u64
+}
+
+test "vMix TCP function dispatch requires completion in order" {
+    let state = tcp_fixture_state()?
+    let session = VmixTcpSession.new()
+    let reply = session.handle_line("FUNCTION PreviewInput Input=Logo\r\n", state)?
+    match reply {
+        .Dispatch(translation) => assert translation == VmixTranslation.Protocol(
+            freemix.protocol.CommandPayload.SelectPreview { input: tcp_id(3) }
+        ),
+        _ => assert false,
+    }
+    assert session.function_pending()
+    assert tcp_failure(mut session, "TALLY", state) == Option<VmixTcpSessionError>.Some(VmixTcpSessionError.FunctionPending)
+    assert session.complete_function(.Ok(()))? == "FUNCTION OK Completed\r\n"
+    let none_pending = try { let _ = session.complete_function(.Ok(()))?; false } catch { VmixTcpSessionError.NoPendingFunction => true, _ => false }
+    assert none_pending
+    let reply2 = session.handle_line("FUNCTION Fade Input=4&Duration=500", state)?
+    match reply2 {
+        .Dispatch(translation) => assert translation == VmixTranslation.Compat(VmixIntent.Fade {
+            input: .Some(tcp_id(4)),
+            effect: freemix.protocol.TransitionFavoriteEffect.Mix(freemix.protocol.AutoTransitionKind.Fade),
+            duration_millis: 500,
+        }),
+        _ => assert false,
+    }
+    assert session.complete_function(.Err("engine\r\nrejected"))? == "FUNCTION ER engine  rejected\r\n"
+    assert !session.function_pending()
+}
+
+test "vMix TCP function errors answer immediately" {
+    let state = tcp_fixture_state()?
+    let session = VmixTcpSession.new()
+    assert tcp_line(mut session, "FUNCTION Nope", state) == "FUNCTION ER unknown function: Nope\r\n"
+    assert tcp_line(mut session, "FUNCTION PreviewInput Input=99", state) == "FUNCTION ER input not found: 99\r\n"
+    assert tcp_line(mut session, "FUNCTION AddInput", state) == "FUNCTION ER missing parameter: Value\r\n"
+    assert tcp_line(mut session, "FUNCTION Cut Mix=1", state) == "FUNCTION ER only the main mix (0) has a native switcher command\r\n"
+    assert !session.function_pending()
+    let long_name = "N".repeat(MAX_TCP_MESSAGE_BYTES * 2)
+    let response = tcp_line(mut session, "FUNCTION ${long_name}", state)
+    assert std.text.starts_with(response, "FUNCTION ER unknown function: NNN")
+    assert std.text.ends_with(response, "\r\n")
+    assert response.len() == "FUNCTION ER ".len() + MAX_TCP_MESSAGE_BYTES + 2
+}
+
+test "vMix TCP ACTS queries resolve inputs and report values" {
+    let state = tcp_fixture_state()?
+    state.recording = true
+    let session = VmixTcpSession.new()
+    for (request, expected) in [
+        ("ACTS Input 1", "ACTS OK Input 1 1\r\n"),
+        ("ACTS Input 2", "ACTS OK Input 2 0\r\n"),
+        ("ACTS Input -1", "ACTS OK Input 1 1\r\n"),
+        ("ACTS InputPreview 0", "ACTS OK InputPreview 2 1\r\n"),
+        ("ACTS InputPreview Lower Third", "ACTS OK InputPreview 2 1\r\n"),
+        ("ACTS Overlay1 Logo", "ACTS OK Overlay1 3 1\r\n"),
+        ("ACTS Overlay2 3", "ACTS OK Overlay2 3 0\r\n"),
+        ("ACTS Overlay8 00000000-0000-0000-0000-000000000004", "ACTS OK Overlay8 4 0\r\n"),
+        ("ACTS Recording", "ACTS OK Recording 1\r\n"),
+        ("ACTS Streaming", "ACTS OK Streaming 0\r\n"),
+        ("ACTS Input", "ACTS ER Missing input\r\n"),
+        ("ACTS Input 9", "ACTS ER input not found: 9\r\n"),
+        ("ACTS Recording 1", "ACTS ER Activator takes no input\r\n"),
+        ("ACTS Overlay9 1", "ACTS ER Unknown activator\r\n"),
+        ("ACTS input 1", "ACTS ER Unknown activator\r\n"),
+    ] {
+        assert tcp_line(mut session, request, state) == expected
+    }
+}
+
+test "vMix TCP subscriptions are idempotent and emit only changes" {
+    let state = tcp_fixture_state()?
+    let session = VmixTcpSession.new()
+    assert session.events(state).len() == 0
+    assert tcp_line(mut session, "SUBSCRIBE TALLY", state) == "SUBSCRIBE OK TALLY\r\n"
+    assert session.is_subscribed(VmixSubscriptionTopic.Tally)
+    assert !session.is_subscribed(VmixSubscriptionTopic.Acts)
+    assert session.events(state).len() == 0
+    state.active = tcp_id(2)
+    state.preview = tcp_id(4)
+    assert tcp_line(mut session, "subscribe tally", state) == "SUBSCRIBE OK TALLY\r\n"
+    assert session.events(state) == ["TALLY OK 0112\r\n"].to_vec()
+    assert session.events(state).len() == 0
+    assert tcp_line(mut session, "UNSUBSCRIBE TALLY", state) == "UNSUBSCRIBE OK TALLY\r\n"
+    assert tcp_line(mut session, "UNSUBSCRIBE TALLY", state) == "UNSUBSCRIBE OK TALLY\r\n"
+    state.active = tcp_id(1)
+    assert session.events(state).len() == 0
+}
+
+test "vMix TCP ACTS events have deterministic order" {
+    let state = tcp_fixture_state()?
+    let session = VmixTcpSession.new()
+    assert tcp_line(mut session, "SUBSCRIBE ACTS", state) == "SUBSCRIBE OK ACTS\r\n"
+    assert tcp_line(mut session, "SUBSCRIBE TALLY", state) == "SUBSCRIBE OK TALLY\r\n"
+    state.active = tcp_id(2)
+    state.preview = tcp_id(1)
+    state.set_overlay(1, .Some(tcp_id(4)))?
+    state.set_overlay(2, .Some(tcp_id(1)))?
+    state.recording = true
+    state.streaming = true
+    let expected = [
+        "TALLY OK 1101\r\n",
+        "ACTS OK Input 1 0\r\n",
+        "ACTS OK Input 2 1\r\n",
+        "ACTS OK InputPreview 2 0\r\n",
+        "ACTS OK InputPreview 1 1\r\n",
+        "ACTS OK Overlay1 3 0\r\n",
+        "ACTS OK Overlay1 4 1\r\n",
+        "ACTS OK Overlay2 1 1\r\n",
+        "ACTS OK Recording 1\r\n",
+        "ACTS OK Streaming 1\r\n",
+    ].to_vec()
+    assert session.events(state) == expected
+    assert session.events(state).len() == 0
+    let shrunk = VmixCompatState.new(
+        "29.0.0.1",
+        [VmixCompatInput.new(tcp_id(2), "Lower Third", "GT")].to_vec(),
+        tcp_id(2),
+        tcp_id(2),
+    )?
+    let shrunk_expected = [
+        "TALLY OK 1\r\n",
+        "ACTS OK Input 2 0\r\n",
+        "ACTS OK Input 1 1\r\n",
+        "ACTS OK Overlay1 4 0\r\n",
+        "ACTS OK Overlay2 1 0\r\n",
+        "ACTS OK Recording 0\r\n",
+        "ACTS OK Streaming 0\r\n",
+    ].to_vec()
+    assert session.events(shrunk) == shrunk_expected
+}
+
+test "vMix TCP quit closes session and clears subscriptions" {
+    let state = tcp_fixture_state()?
+    let session = VmixTcpSession.new()
+    let _ = tcp_line(mut session, "SUBSCRIBE TALLY", state)
+    match session.handle_line("QUIT\r\n", state)? {
+        .Respond { payload, close } => assert payload == "QUIT OK Bye\r\n" && close,
+        _ => assert false,
+    }
+    assert session.is_closed()
+    assert !session.is_subscribed(VmixSubscriptionTopic.Tally)
+    assert tcp_failure(mut session, "TALLY", state) == Option<VmixTcpSessionError>.Some(VmixTcpSessionError.Closed)
+}
+
+test "vMix TCP XMLTEXT responses stay single line" {
+    let state = tcp_fixture_state()?
+    let session = VmixTcpSession.new()
+    assert tcp_line(mut session, "XMLTEXT vmix/inputs/input[2]/text[2]", state) == "XMLTEXT OK line one  line two\r\n"
+    assert tcp_line(mut session, "XMLTEXT vmix/inputs/input[1]/@title", state) == "XMLTEXT OK Camera 1\r\n"
+    assert tcp_line(mut session, "XMLTEXT vmix/overlays/overlay[3]", state) == "XMLTEXT OK \r\n"
+    assert tcp_line(mut session, "XMLTEXT vmix/nothing", state) == "XMLTEXT ER XPath selected no node\r\n"
+    assert tcp_line(mut session, "XMLTEXT //input[1]/@title", state) == "XMLTEXT OK Camera 1\r\n"
+}
+
+test "vMix TCP hub bounds sessions and fans out in id order" {
+    let state = tcp_fixture_state()?
+    let hub = VmixTcpHub.new()
+    assert hub.is_empty()
+    let ids: Vec<VmixTcpSessionId> = []
+    for _ in 0..MAX_TCP_SESSIONS {
+        ids.push(hub.open()?)
+    }
+    assert hub.len() == MAX_TCP_SESSIONS
+    let too_many = try { let _ = hub.open()?; false } catch { VmixTcpSessionError.TooManySessions => true, _ => false }
+    assert too_many
+    assert ids[0].get() == 1
+    for i in 1..ids.len() {
+        assert ids[i - 1] < ids[i]
+    }
+    for i in 3..ids.len() {
+        assert hub.close(ids[i])
+    }
+    assert !hub.close(ids[5])
+    let late = hub.open()?
+    assert late.get() == MAX_TCP_SESSIONS + 1
+    let a = ids[0]
+    let b = ids[1]
+    let c = ids[2]
+    let _ = hub.handle_line(late, "SUBSCRIBE TALLY", state)?
+    let _ = hub.handle_line(a, "SUBSCRIBE ACTS", state)?
+    let _ = hub.handle_line(a, "SUBSCRIBE TALLY", state)?
+    let _ = hub.handle_line(c, "SUBSCRIBE TALLY", state)?
+    match hub.session(b) {
+        .Some(session) => assert !session.is_subscribed(VmixSubscriptionTopic.Tally) && !session.is_subscribed(VmixSubscriptionTopic.Acts),
+        .None => assert false,
+    }
+    assert hub.publish(state).len() == 0
+    state.recording = true
+    state.preview = tcp_id(3)
+    let events = hub.publish(state)
+    assert events.len() == 6u64
+    assert events[0] == VmixTcpEvent { session: a, payload: "TALLY OK 1010\r\n" }
+    assert events[1] == VmixTcpEvent { session: a, payload: "ACTS OK InputPreview 2 0\r\n" }
+    assert events[2] == VmixTcpEvent { session: a, payload: "ACTS OK InputPreview 3 1\r\n" }
+    assert events[3] == VmixTcpEvent { session: a, payload: "ACTS OK Recording 1\r\n" }
+    assert events[4] == VmixTcpEvent { session: c, payload: "TALLY OK 1010\r\n" }
+    assert events[5] == VmixTcpEvent { session: late, payload: "TALLY OK 1010\r\n" }
+    assert hub.publish(state).len() == 0
+    match hub.handle_line(b, "FUNCTION Cut", state)? {
+        .Dispatch(translation) => assert translation == VmixTranslation.Protocol(freemix.protocol.CommandPayload.Cut),
+        _ => assert false,
+    }
+    assert hub.complete_function(b, .Ok(()))? == "FUNCTION OK Completed\r\n"
+    match hub.handle_line(c, "QUIT", state)? {
+        .Respond { payload, close } => assert payload == "QUIT OK Bye\r\n" && close,
+        _ => assert false,
+    }
+    assert hub.session(c) is .None
+    let unknown_line = try { let _ = hub.handle_line(c, "TALLY", state)?; false } catch { VmixTcpSessionError.UnknownSession => true, _ => false }
+    assert unknown_line
+    let unknown_complete = try { let _ = hub.complete_function(c, .Ok(()))?; false } catch { VmixTcpSessionError.UnknownSession => true, _ => false }
+    assert unknown_complete
+    assert hub.len() == 3u64
+}

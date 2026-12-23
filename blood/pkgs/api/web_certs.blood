@@ -1,0 +1,190 @@
+namespace freemix.api
+
+/// How close to expiry a certificate begins reporting `Expiring`.
+pub const CERT_EXPIRY_WARNING_MS: u64 = 30 * 24 * 60 * 60 * 1_000
+
+/// Certificate and pin metadata shown by the gateway. This package performs
+/// no certificate generation, signing, parsing, or key handling; a future
+/// native crypto package supplies real values and the simulated layer leaves
+/// placeholders.
+@derive(Eq, Show, std.Json)
+pub struct GatewayCertMetadata {
+    pub tls: bool
+    pub trust: freemix.protocol.WebTrust
+    pub fingerprint: Option<str>
+    pub ca_fingerprint: Option<str>
+    pub cert_not_after_ms: Option<u64>
+    pub cert_problem: Option<freemix.protocol.WebCertProblem>
+    pub hosts: Vec<str>
+    pub simulated: bool
+}
+
+/// The pure facts about one validated leaf certificate.
+@derive(Eq, Show)
+pub struct CertLeafNames {
+    pub dns_names: Vec<str>
+    pub addresses: Vec<str>
+    pub not_before_ms: u64
+    pub not_after_ms: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum CertWindowStatus {
+    Valid
+    NotYetValid
+    Expired
+}
+
+/// Service seam for TLS metadata so a real TLS layer can plug in later.
+pub service TlsMetadata default TlsMetadata.Sim {
+    fn status() -> GatewayCertMetadata
+}
+
+/// Placeholder metadata layer: no TLS, no fingerprints, clearly simulated.
+pub layer TlsMetadata.Sim: TlsMetadata {
+    fn status() -> GatewayCertMetadata {
+        GatewayCertMetadata {
+            tls: false,
+            trust: freemix.protocol.WebTrust.Plain,
+            fingerprint: .None,
+            ca_fingerprint: .None,
+            cert_not_after_ms: .None,
+            cert_problem: .None,
+            hosts: [],
+            simulated: true,
+        }
+    }
+}
+
+/// Whether a leaf leaf's subject alternative names cover `host`, with a
+/// wildcard covering exactly one leftmost DNS label.
+pub fn cert_host_covers(leaf: CertLeafNames, host: str) -> bool {
+    let mut_trim = std.text.trim(host).clone()
+    if std.text.starts_with(mut_trim, "[") && std.text.ends_with(mut_trim, "]") && mut_trim.len() >= 2 {
+        mut_trim = mut_trim[1..mut_trim.len() - 1].clone()
+    }
+    let looks_ip = gateway_is_ip_literal(mut_trim)
+    if looks_ip {
+        for address in leaf.addresses {
+            if address == mut_trim {
+                return true
+            }
+        }
+        return false
+    }
+    let name = gateway_lowercase_trim_dots_pub(mut_trim)
+    for dns in leaf.dns_names {
+        let candidate = gateway_lowercase_trim_dots_pub(dns)
+        if std.text.starts_with(candidate, "*.") {
+            let suffix = candidate[2..candidate.len()]
+            let dot = match gateway_find_dot_pub(name) {
+                .Some(at) => at,
+                .None => continue,
+            }
+            if dot > 0 && name[dot + 1..name.len()] == suffix[..] {
+                return true
+            }
+        } else if candidate == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn cert_window_status(leaf: CertLeafNames, now_ms: u64) -> CertWindowStatus {
+    if now_ms < leaf.not_before_ms {
+        CertWindowStatus.NotYetValid
+    } else if now_ms >= leaf.not_after_ms {
+        CertWindowStatus.Expired
+    } else {
+        CertWindowStatus.Valid
+    }
+}
+
+pub fn cert_expiring(leaf: CertLeafNames, now_ms: u64, warning_ms: u64) -> bool {
+    if cert_window_status(leaf, now_ms) is .Valid {
+        leaf.not_after_ms - now_ms <= warning_ms
+    } else {
+        false
+    }
+}
+
+pub fn cert_problem_for(
+    leaf: CertLeafNames,
+    host: Option<str>,
+    now_ms: u64,
+    warning_ms: u64,
+) -> Option<freemix.protocol.WebCertProblem> {
+    if cert_window_status(leaf, now_ms) is .Expired {
+        return .Some(freemix.protocol.WebCertProblem.ReloadFailed)
+    }
+    match host {
+        .Some(name) => if !cert_host_covers(leaf, name) {
+            return .Some(freemix.protocol.WebCertProblem.HostMismatch)
+        },
+        .None => (),
+    }
+    if cert_expiring(leaf, now_ms, warning_ms) {
+        .Some(freemix.protocol.WebCertProblem.Expiring)
+    } else {
+        .None
+    }
+}
+
+pub fn cert_metadata_for(
+    leaf: CertLeafNames,
+    trust: freemix.protocol.WebTrust,
+    fingerprint: Option<str>,
+    ca_fingerprint: Option<str>,
+    host: Option<str>,
+    now_ms: u64,
+) -> GatewayCertMetadata {
+    let problem = cert_problem_for(leaf, host, now_ms, CERT_EXPIRY_WARNING_MS)
+    let mut_hosts: Vec<str> = []
+    for name in leaf.dns_names {
+        mut_hosts.push(name.clone())
+    }
+    for address in leaf.addresses {
+        mut_hosts.push(address.clone())
+    }
+    GatewayCertMetadata {
+        tls: true,
+        trust,
+        fingerprint: fingerprint.clone(),
+        ca_fingerprint: ca_fingerprint.clone(),
+        cert_not_after_ms: .Some(leaf.not_after_ms),
+        cert_problem: problem,
+        hosts: mut_hosts,
+        simulated: false,
+    }
+}
+
+pub fn cert_fingerprint_valid(fingerprint: str) -> bool {
+    freemix.protocol.valid_web_fingerprint(fingerprint)
+}
+
+priv fn gateway_lowercase_trim_dots_pub(text: str) -> str {
+    let mut_end = text.len()
+    while mut_end > 0 && std.text.byte(text, mut_end - 1) == '.' {
+        mut_end -= 1
+    }
+    let out = std.text.Builder.new()
+    for i in 0..mut_end {
+        let byte = std.text.byte(text, i)
+        if byte >= 'A' && byte <= 'Z' {
+            out.push_byte(byte + 32u8)
+        } else {
+            out.push_byte(byte)
+        }
+    }
+    out.to_str()
+}
+
+priv fn gateway_find_dot_pub(text: str) -> Option<u64> {
+    for i in 0..text.len() {
+        if std.text.byte(text, i) == '.' {
+            return .Some(i)
+        }
+    }
+    .None
+}

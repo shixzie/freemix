@@ -1,0 +1,694 @@
+namespace freemix.data
+
+priv fn mini_table(label: str) -> DataTable {
+    DataTable { headers: ["v".clone()], rows: [[.String(label.clone())]] }
+}
+
+priv fn sample_row() -> DataValue {
+    let fields: Map<str, DataValue> = Map.new()
+    fields.insert("first".clone(), .String("Ada".clone()))
+    fields.insert("last".clone(), .String("Lovelace".clone()))
+    fields.insert("score".clone(), .Integer(120i64))
+    fields.insert("ratio".clone(), .Decimal(DataDecimal.parse("12.5") ?? DataDecimal.zero()))
+    fields.insert("city".clone(), .String(" London ".clone()))
+    fields.insert("color".clone(), .String("#336699".clone()))
+    fields.insert("missing".clone(), .Null)
+    .Object(fields)
+}
+
+test "transforms cover strings, numbers, templates and errors" {
+    let row = sample_row()
+    assert Transform.apply(.Format("{value}%".clone()), .Integer(5i64), row.clone())? == .String("5%".clone())
+    assert Transform.apply(.Clamp { min: .Integer(0i64), max: .Integer(100i64) }, .Integer(150i64), row.clone())? == .Integer(100i64)
+    let clamp_dec = Transform.Clamp {
+        min: .Decimal(DataDecimal.parse("0.1")?),
+        max: .Decimal(DataDecimal.parse("10.25")?)
+    }
+    assert Transform.apply(clamp_dec, .Decimal(DataDecimal.parse("12.50")?), row.clone())? == .Decimal(DataDecimal.parse("10.25")?)
+    let concat = Transform.Concatenate {
+        parts: [.Path(DataPath.parse("first")?), .Path(DataPath.parse("last")?)],
+        separator: " ".clone()
+    }
+    assert Transform.apply(concat, .Null, row.clone())? == .String("Ada Lovelace".clone())
+    assert Transform.apply(.Fallback(.String("Unknown".clone())), .Null, row.clone())? == .String("Unknown".clone())
+    assert Transform.apply(.Fallback(.String("Unknown".clone())), .String("x".clone()), row.clone())? == .String("x".clone())
+    assert Transform.apply(.Trim, .String("  hi  ".clone()), row.clone())? == .String("hi".clone())
+    assert Transform.apply(.Upper, .String("abC".clone()), row.clone())? == .String("ABC".clone())
+    assert Transform.apply(.Lower, .String("AbC".clone()), row.clone())? == .String("abc".clone())
+    assert Transform.apply(.ConcatTemplate("Hi {first} {last}!".clone()), .Null, row.clone())? == .String("Hi Ada Lovelace!".clone())
+    assert Transform.apply(.ConcatTemplate("x {unknown} y".clone()), .Null, row.clone())? == .String("x  y".clone())
+    assert concat_template("a {first".clone(), row.clone())? == "a {first"
+    assert concat_template("a } b".clone(), row.clone())? == "a } b"
+    assert concat_template("{{first}}".clone(), row.clone())? == "{Ada}"
+    assert Transform.apply(.AddInteger(5i64), .Integer(7i64), row.clone())? == .Integer(12i64)
+    assert Transform.apply(.SubtractInteger(2i64), .Integer(7i64), row.clone())? == .Integer(5i64)
+    assert Transform.apply(.MultiplyInteger(3i64), .Integer(7i64), row.clone())? == .Integer(21i64)
+    let fmt = NumberFormat.fixed(1u32)
+    assert Transform.apply(.FormatNumber(fmt), .Decimal(DataDecimal.parse("2.34")?), row.clone())? == .String("2.3".clone())
+
+    let wrong_type: bool = try {
+        let _ = Transform.apply(.Trim, .Integer(1i64), row.clone())?; false
+    } catch { _ => true }
+    let bad_bounds: bool = try {
+        let _ = Transform.apply(.Clamp { min: .Integer(10i64), max: .Integer(1i64) }, .Integer(5i64), row.clone())?; false
+    } catch { _ => true }
+    let overflow_ok: bool = try {
+        let _ = Transform.apply(.AddInteger(1i64), .Integer(9_223_372_036_854_775_807i64), row.clone())?; false
+    } catch { _ => true }
+    let bad_path: bool = try {
+        let _ = Transform.apply(.Concatenate { parts: [.Path(DataPath.parse("nope")?)], separator: ",".clone() }, .Null, row)?; false
+    } catch { _ => true }
+    assert wrong_type && bad_bounds && overflow_ok && bad_path
+}
+
+test "table column operations filter, sort stably, deduplicate and template" {
+    let table = DataTable {
+        headers: ["name".clone(), "score".clone(), "city".clone()]
+        rows: [
+            [.String("Ada".clone()), .Integer(7i64), .String("London".clone())],
+            [.String("Grace".clone()), .Integer(9i64), .String("NYC".clone())],
+            [.String("Lin".clone()), .Null, .String("  London ".clone())],
+            [.String("Ada".clone()), .Integer(7i64), .String("Paris".clone())]
+        ]
+    }
+    assert DataTable.rename_column(table.clone(), "city".clone(), "place".clone())?.headers == ["name".clone(), "score".clone(), "place".clone()]
+    let selected = DataTable.select_columns(table.clone(), ["city".clone(), "name".clone()])?
+    assert selected.headers == ["city".clone(), "name".clone()]
+    assert DataTable.cell(selected.clone(), 0u64, 1u64) == .Some(.String("Ada".clone()))
+
+    let london = DataTable.filter_rows(table.clone(), .Contains { column: "city".clone(), needle: "London".clone() })?
+    assert london.rows.len() == 2u64
+    let high = DataTable.filter_rows(table.clone(), .GreaterThan { column: "score".clone(), value: .Integer(7i64) })?
+    assert high.rows.len() == 1u64
+    let nulls = DataTable.filter_rows(table.clone(), .IsNull { column: "score".clone() })?
+    assert nulls.rows.len() == 1u64 && nulls.rows[0][0] == .String("Lin".clone())
+    let not_null = DataTable.filter_rows(table.clone(), .NotNull { column: "score".clone() })?
+    assert not_null.rows.len() == 3u64
+    let non_empty = DataTable.filter_rows(table.clone(), .NonEmpty { column: "city".clone() })?
+    assert non_empty.rows.len() == 4u64
+
+    let trimmed = DataTable.map_column(table.clone(), "city".clone(), .Trim)?
+    assert DataTable.cell(trimmed.clone(), 2u64, 2u64) == .Some(.String("London".clone()))
+    let with_template = DataTable.add_concat_column(table.clone(), "label".clone(), "{name} ({score})".clone())?
+    assert with_template.headers[3] == "label"
+    assert DataTable.cell(with_template.clone(), 0u64, 3u64) == .Some(.String("Ada (7)".clone()))
+    assert DataTable.cell(with_template.clone(), 2u64, 3u64) == .Some(.String("Lin (null)".clone()))
+
+    let sorted_asc = DataTable.sort_by_column(table.clone(), "score".clone(), false)?
+    assert sorted_asc.rows[0][0] == .String("Ada".clone())
+    assert sorted_asc.rows[0][2] == .String("London".clone())
+    assert sorted_asc.rows[1][0] == .String("Ada".clone())
+    assert sorted_asc.rows[1][2] == .String("Paris".clone())
+    assert sorted_asc.rows[2][0] == .String("Grace".clone())
+    assert sorted_asc.rows[3][0] == .String("Lin".clone())
+    let sorted_desc = DataTable.sort_by_column(table.clone(), "score".clone(), true)?
+    assert sorted_desc.rows[0][0] == .String("Grace".clone())
+    assert sorted_desc.rows[3][0] == .String("Lin".clone())
+    // Equal keys keep their original order, even when descending.
+    assert sorted_desc.rows[1][2] == .String("London".clone())
+    assert sorted_desc.rows[2][2] == .String("Paris".clone())
+
+    let deduped = DataTable.deduplicate(table.clone(), ["name".clone()])?
+    assert deduped.rows.len() == 3u64
+    assert deduped.rows[0][2] == .String("London".clone())
+    let unknown: bool = try {
+        let _ = DataTable.select_columns(table.clone(), ["nope".clone()])?; false
+    } catch { _ => true }
+    let dup_rename: bool = try {
+        let _ = DataTable.rename_column(table.clone(), "city".clone(), "name".clone())?; false
+    } catch { _ => true }
+    assert unknown && dup_rename
+}
+
+test "field mapper reports missing, fallback, type and transform errors" {
+    let row = sample_row()
+    let name_binding = FieldBinding.new("display_name".clone(), DataPath.parse("first")?)
+        .with_expected(.String)
+        .with_transform(.Concatenate {
+            parts: [.Current, .Path(DataPath.parse("last")?)]
+            separator: " ".clone()
+        })
+    let score_binding = FieldBinding.new("score".clone(), DataPath.parse("score")?)
+        .with_transform(.Clamp { min: .Integer(0i64), max: .Integer(100i64) })
+        .with_transform(.Format("{value}%".clone()))
+    let city_binding = FieldBinding.new("city".clone(), DataPath.parse("city")?)
+        .with_transform(.Fallback(.String("Unknown".clone())))
+    let invalid = FieldBinding.new("invalid".clone(), DataPath.parse("score")?).with_expected(.Bool)
+    let optional_missing = FieldBinding.new("opt".clone(), DataPath.parse("nope")?).optional()
+    let required_missing = FieldBinding.new("req".clone(), DataPath.parse("nope")?)
+    let mapper = Mapper.new([name_binding, score_binding, city_binding, invalid, optional_missing, required_missing])
+    let report = Mapper.map(mapper, row)
+    assert report.output.get_cloned_str("display_name".clone()) == .Some(.String("Ada Lovelace".clone()))
+    assert report.output.get_cloned_str("score".clone()) == .Some(.String("100%".clone()))
+    assert report.output.get_cloned_str("city".clone()) == .Some(.String(" London ".clone()))
+    assert MappingReport.is_success(report.clone()) == false
+    assert report.fields.len() == 6u64
+    assert report.fields[3].status == MappingStatus.TypeError { expected: .Bool, actual: .Integer }
+    assert report.fields[4].status == MappingStatus.Missing
+    assert report.fields[5].status == MappingStatus.Missing
+    assert MappingReport.error_fields(report).len() == 3u64
+
+    let fallback_missing = FieldBinding.new("city".clone(), DataPath.parse("nope")?)
+        .with_transform(.Fallback(.String("Unknown".clone())))
+    let fallback_report = Mapper.map(Mapper.new([fallback_missing]), sample_row())
+    assert fallback_report.output.get_cloned_str("city".clone()) == .Some(.String("Unknown".clone()))
+}
+
+test "title value coercion handles text, number rounding, colors and images" {
+    let policy = CoercionPolicy.default()
+    assert coerce_title_value(.Integer(7i64), .Text, policy)? == .Text("7".clone())
+    assert coerce_title_value(.Bool(true), .Text, policy)? == .Text("true".clone())
+    assert coerce_title_value(.Integer(7i64), .Number, policy)? == .Number(7i64)
+    assert coerce_title_value(.String(" 42 ".clone()), .Number, policy)? == .Number(42i64)
+    let fractional: bool = try {
+        let _ = coerce_title_value(.Decimal(DataDecimal.parse("1.5")?), .Number, policy)?; false
+    } catch { _ => true }
+    let trunc_policy = CoercionPolicy { rounding: .Truncate, empty_string_is_missing: true, max_text_bytes: 64u64 }
+    assert coerce_title_value(.Decimal(DataDecimal.parse("1.9")?), .Number, trunc_policy)? == .Number(1i64)
+    let half_policy = CoercionPolicy { rounding: .HalfAwayFromZero, empty_string_is_missing: true, max_text_bytes: 64u64 }
+    assert coerce_title_value(.Decimal(DataDecimal.parse("-1.5")?), .Number, half_policy)? == .Number(-2i64)
+    assert coerce_title_value(.String("#abc".clone()), .Color, policy)? == .Color(TitleColor { r: 170u8, g: 187u8, b: 204u8, a: 255u8 })
+    assert coerce_title_value(.String("#11223344".clone()), .Color, policy)? == .Color(TitleColor { r: 17u8, g: 34u8, b: 51u8, a: 68u8 })
+    let bad_color: bool = try {
+        let _ = coerce_title_value(.String("#12".clone()), .Color, policy)?; false
+    } catch { _ => true }
+    assert coerce_title_value(.String(" images/logo.png ".clone()), .Image, policy)? == .Image("images/logo.png".clone())
+    let empty_image: bool = try {
+        let _ = coerce_title_value(.String("   ".clone()), .Image, policy)?; false
+    } catch { _ => true }
+    let control_image: bool = try {
+        let _ = coerce_title_value(.String("a\nb".clone()), .Image, policy)?; false
+    } catch { _ => true }
+    let too_long: bool = try {
+        let short = CoercionPolicy { rounding: .Reject, empty_string_is_missing: true, max_text_bytes: 2u64 }
+        let _ = coerce_title_value(.String("abc".clone()), .Text, short)?; false
+    } catch { _ => true }
+    assert fractional && bad_color && empty_image && control_image && too_long
+}
+
+test "title mapper validates bindings and maps rows with fallbacks and updates" {
+    let bindings: Vec<TitleFieldBinding> = [
+        TitleFieldBinding.new("headline".clone(), DataPath.parse("first")?, .Text)
+            .with_transform(.Upper),
+        TitleFieldBinding.new("score".clone(), DataPath.parse("score")?, .Number)
+            .with_fallback(.Number(0i64)),
+        TitleFieldBinding.new("accent".clone(), DataPath.parse("color")?, .Color).optional(),
+        TitleFieldBinding.new("badge".clone(), DataPath.parse("missing")?, .Text).optional()
+    ]
+    let mapper = TitleMapper.new(bindings, CoercionPolicy.default())?
+    let report = TitleMapper.map_row(mapper.clone(), sample_row())
+    assert TitleMappingReport.is_complete(report.clone())
+    assert report.values.get_cloned_str("headline".clone()) == .Some(.Text("ADA".clone()))
+    assert report.fields[0].status == .Mapped
+    assert report.fields[3].status == .Omitted
+    assert report.values.get_cloned_str("badge".clone()) is .None
+    let updates = TitleMappingReport.updates(report.clone())
+    assert updates.len() == 3u64
+    assert updates[0].field_id == "headline"
+    assert updates[0].value == .Text("ADA".clone())
+
+    let missing_report = TitleMapper.map_row(mapper.clone(), .Object(Map.new()))
+    assert missing_report.fields[0].status == .Missing
+    assert missing_report.fields[1].status == .Fallback
+    assert missing_report.values.get_cloned_str("score".clone()) == .Some(.Number(0i64))
+    assert TitleMappingReport.is_complete(missing_report.clone()) == false
+    assert TitleMappingReport.error_fields(missing_report).len() == 1u64
+
+    let duplicate_ok: bool = try {
+        let _ = TitleMapper.new([
+            TitleFieldBinding.new("x".clone(), DataPath.parse("first")?, .Text),
+            TitleFieldBinding.new("x".clone(), DataPath.parse("last")?, .Text)
+        ], CoercionPolicy.default())?; false
+    } catch { _ => true }
+    let empty_ok: bool = try {
+        let _ = TitleMapper.new([TitleFieldBinding.new("".clone(), DataPath.parse("first")?, .Text)], CoercionPolicy.default())?; false
+    } catch { _ => true }
+    let mismatch_ok: bool = try {
+        let _ = TitleMapper.new([
+            TitleFieldBinding.new("n".clone(), DataPath.parse("score")?, .Number).with_fallback(.Text("no".clone()))
+        ], CoercionPolicy.default())?; false
+    } catch { _ => true }
+    assert duplicate_ok && empty_ok && mismatch_ok
+
+    let table = DataTable {
+        headers: ["first".clone(), "score".clone(), "color".clone()]
+        rows: [[.String("Ada".clone()), .Integer(5i64), .String("#fff".clone())]]
+    }
+    let in_range = TitleMapper.apply_row(mapper.clone(), table.clone(), 0u64, Map.new(), .KeepPrevious)
+    assert !in_range.stale && in_range.updates.len() == 3u64
+
+    let previous: Map<str, TitleFieldValue> = Map.new()
+    previous.insert("headline".clone(), .Text("Prev".clone()))
+    let keep = TitleMapper.apply_row(mapper.clone(), table.clone(), 5u64, previous, .KeepPrevious)
+    assert keep.stale
+    assert keep.values.get_cloned_str("headline".clone()) == .Some(.Text("Prev".clone()))
+    assert keep.fields[0].status == .Retained
+    assert keep.fields[1].status == .Fallback
+
+    let cleared = TitleMapper.apply_row(mapper.clone(), table.clone(), 5u64, Map.new(), .Clear)
+    assert cleared.stale && cleared.updates.len() == 0u64
+    let fallback = TitleMapper.apply_row(mapper, table, 5u64, Map.new(), .UseBindingFallback)
+    assert fallback.stale
+    assert fallback.values.get_cloned_str("score".clone()) == .Some(.Number(0i64))
+}
+
+test "row cursor navigation, edge behavior, selection and rows_at" {
+    let cursor = RowCursor.new(3u64, .Stop)
+    assert cursor.navigate(.Next)? == 0u64
+    assert cursor.navigate(.Next)? == 1u64
+    assert cursor.navigate(.Last)? == 2u64
+    assert cursor.navigate(.Next)? == 2u64
+    assert cursor.navigate(.Previous)? == 1u64
+    let resized = cursor.set_len(2u64)
+    assert resized.selected == .Some(1u64)
+    let cleared_cursor = resized.set_len(0u64)
+    assert cleared_cursor.selected is .None
+    let empty_ok: bool = try { let _ = cleared_cursor.navigate(.Next)?; false } catch { _ => true }
+    let wrap = RowCursor.new(3u64, .Wrap)
+    assert wrap.navigate(.Last)? == 2u64
+    assert wrap.navigate(.Next)? == 0u64
+    assert wrap.navigate(.Previous)? == 2u64
+    let bad_cursor = RowCursor.new(2u64, .Stop)
+    let bad_index: bool = try { let _ = bad_cursor.navigate(.Index(5u64))?; false } catch { _ => true }
+    assert bad_index
+
+    let rows: Vec<DataValue> = [
+        .String("a".clone()),
+        .String("b".clone()),
+        .String("c".clone())
+    ]
+    let picker = RowCursor.new(3u64, .Stop)
+    assert picker.select_where(rows.clone(), DataPath.root(), .String("b".clone()))? == 1u64
+    assert picker.selected == .Some(1u64)
+    assert RowCursor.current(picker, rows.clone()) == .Some(.String("b".clone()))
+    let no_match: bool = try { let _ = picker.select_where(rows, DataPath.root(), .String("z".clone()))?; false } catch { _ => true }
+    assert no_match
+
+    let fields: Map<str, DataValue> = Map.new()
+    fields.insert("rows".clone(), .List([.String("x".clone())]))
+    let doc: DataValue = .Object(fields)
+    let found = rows_at(doc.clone(), DataPath.parse("rows")?)?
+    assert found.len() == 1u64
+    let not_list: bool = try { let _ = rows_at(doc, DataPath.root())?; false } catch { _ => true }
+    assert not_list
+}
+
+test "retry policy validates, backs off and records outcomes" {
+    let policy = RetryPolicy {
+        max_attempts: 4u32
+        initial_backoff_ms: 10u64
+        max_backoff_ms: 25u64
+        multiplier: 2u32
+    }
+    RetryPolicy.validate(policy)?
+    assert RetryPolicy.delay_before_ms(policy, 1u32) == 0u64
+    assert RetryPolicy.delay_before_ms(policy, 2u32) == 10u64
+    assert RetryPolicy.delay_before_ms(policy, 3u32) == 20u64
+    assert RetryPolicy.delay_before_ms(policy, 4u32) == 25u64
+    assert RetryPolicy.delay_before_ms(policy, 9u32) == 25u64
+    let retry = RetryState.new(policy)?
+    retry.record_failure("one".clone())?
+    retry.record_failure("two".clone())?
+    retry.record_failure("three".clone())?
+    retry.record_success()?
+    assert retry.records.len() == 4u64
+    assert retry.records[0].delay_before_ms == 0u64
+    assert retry.records[1].delay_before_ms == 10u64
+    assert retry.records[2].delay_before_ms == 20u64
+    assert retry.records[3].delay_before_ms == 25u64
+    assert retry.records[3].outcome == .Succeeded
+    assert retry.is_complete()
+    let late_ok: bool = try { retry.record_failure("late".clone())?; false } catch { _ => true }
+    assert late_ok
+    let zero_ok: bool = try { let _ = RetryState.new(RetryPolicy { max_attempts: 0u32, initial_backoff_ms: 0u64, max_backoff_ms: 0u64, multiplier: 1u32 })?; false } catch { _ => true }
+    let mult_ok: bool = try { let _ = RetryState.new(RetryPolicy { max_attempts: 1u32, initial_backoff_ms: 0u64, max_backoff_ms: 0u64, multiplier: 0u32 })?; false } catch { _ => true }
+    let range_ok: bool = try { let _ = RetryState.new(RetryPolicy { max_attempts: 1u32, initial_backoff_ms: 5u64, max_backoff_ms: 4u64, multiplier: 1u32 })?; false } catch { _ => true }
+    assert zero_ok && mult_ok && range_ok
+    let exhausted = RetryState.new(RetryPolicy { max_attempts: 2u32, initial_backoff_ms: 1u64, max_backoff_ms: 4u64, multiplier: 2u32 })?
+    exhausted.record_failure("a".clone())?
+    exhausted.record_failure("b".clone())?
+    assert exhausted.is_complete()
+    assert RetryState.next_delay(exhausted.clone()) is .None
+}
+
+test "bounded table cache evicts LRU and expires by caller time" {
+    let cache = BoundedTableCache.new(2u64, 100u64)?
+    let replaced1 = cache.insert("a".clone(), mini_table("a".clone()), 10u64)
+    assert replaced1 is .None
+    let _ = cache.insert("b".clone(), mini_table("b".clone()), 20u64)
+    assert cache.get("a".clone(), 30u64) is .Some(_)
+    let _ = cache.insert("c".clone(), mini_table("c".clone()), 40u64)
+    assert cache.get("b".clone(), 50u64) is .None
+    assert cache.get("a".clone(), 50u64) is .Some(_)
+    assert cache.len(50u64) == 2u64
+    assert cache.get("a".clone(), 110u64) is .None
+    assert cache.len(50u64) == 1u64
+    assert cache.remove("a".clone()) is .None
+    assert cache.remove("c".clone()) is .Some(_)
+    assert cache.is_empty(50u64)
+    let zero: bool = try { let _ = BoundedTableCache.new(0u64, 10u64)?; false } catch { _ => true }
+    assert zero
+    // Re-inserting an existing key returns the old value and never exceeds capacity.
+    let c2 = BoundedTableCache.new(1u64, 1000u64)?
+    let _ = c2.insert("k".clone(), mini_table("1".clone()), 0u64)
+    let old = c2.insert("k".clone(), mini_table("2".clone()), 1u64)
+    assert old is .Some(_) && c2.len(2u64) == 1u64
+    // Eviction bound property: capacity is never exceeded across many inserts.
+    let c3 = BoundedTableCache.new(3u64, 10_000u64)?
+    let i: u64 = 0u64
+    while i < 20u64 {
+        let _ = c3.insert("k${i}", mini_table("v${i}"), i)
+        assert c3.len(i) <= 3u64
+        i += 1u64
+    }
+}
+
+test "source specs enforce path sandbox, URL schemes, intervals and secret redaction" {
+    assert resolve_file_path("/data".clone(), "a/../b/c.csv".clone())? == "/data/b/c.csv"
+    assert resolve_file_path("/".clone(), "./x.csv".clone())? == "/x.csv"
+    let escape: bool = try { let _ = resolve_file_path("/data".clone(), "../etc/passwd".clone())?; false } catch { _ => true }
+    let absolute: bool = try { let _ = resolve_file_path("/data".clone(), "/etc/passwd".clone())?; false } catch { _ => true }
+    let backslash: bool = try { let _ = resolve_file_path("/data".clone(), "a\\b.csv".clone())?; false } catch { _ => true }
+    assert escape && absolute && backslash
+
+    let secret = SecretRefId.parse("production-api-key".clone())?
+    assert SecretRefId.as_str(secret.clone()) == "production-api-key"
+    assert SecretRefId.describe(secret.clone()) == "SecretRefId([REDACTED])"
+    assert !SecretRefId.describe(secret.clone()).contains("production-api-key")
+    let bad_secret: bool = try { let _ = SecretRefId.parse("a b".clone())?; false } catch { _ => true }
+    assert bad_secret
+
+    let opts = SourceValidationOptions { allowed_root: .Some("/srv/data".clone()), allow_http: true, allow_https: true, max_inline_bytes: 16u64 }
+    let file_spec = SourceSpec {
+        id: "file1".clone()
+        kind: .File { path: "feeds/a.csv".clone() }
+        format: .Csv(CsvOptions.default())
+        polling_interval_ms: 500u64
+        stale_ttl_ms: 5000u64
+        auth_secret: .Some(secret.clone())
+    }
+    validate_source_spec(file_spec.clone(), opts.clone())?
+    let escaped_spec = SourceSpec {
+        id: "bad".clone()
+        kind: .File { path: "../secret".clone() }
+        format: .Csv(CsvOptions.default())
+    }
+    let escaped_ok: bool = try { validate_source_spec(escaped_spec, opts.clone())?; false } catch { _ => true }
+    assert escaped_ok
+    let http_spec = SourceSpec {
+        id: "http1".clone()
+        kind: .Http { url: "https://example.com/data.csv?x=1".clone() }
+        format: .Csv(CsvOptions.default())
+    }
+    validate_source_spec(http_spec.clone(), opts.clone())?
+    let ftp_spec = SourceSpec {
+        id: "ftp".clone()
+        kind: .Http { url: "ftp://example.com/x".clone() }
+        format: .Csv(CsvOptions.default())
+    }
+    let ftp_ok: bool = try { validate_source_spec(ftp_spec, opts.clone())?; false } catch { _ => true }
+    let creds_spec = SourceSpec {
+        id: "creds".clone()
+        kind: .Http { url: "https://user:pass@example.com/x".clone() }
+        format: .Csv(CsvOptions.default())
+    }
+    let creds_ok: bool = try { validate_source_spec(creds_spec, opts.clone())?; false } catch { _ => true }
+    let no_http_opts = SourceValidationOptions { allowed_root: .None, allow_http: false, allow_https: false, max_inline_bytes: 16u64 }
+    let scheme_ok: bool = try { validate_source_spec(http_spec, no_http_opts)?; false } catch { _ => true }
+    let interval_spec = SourceSpec {
+        id: "int".clone()
+        kind: .Push
+        format: .Csv(CsvOptions.default())
+        polling_interval_ms: 0u64
+    }
+    let interval_ok: bool = try { validate_source_spec(interval_spec, opts.clone())?; false } catch { _ => true }
+    let inline_spec = SourceSpec {
+        id: "inline".clone()
+        kind: .Inline { payload: "0123456789".clone() }
+        format: .Csv(CsvOptions.default())
+    }
+    validate_source_spec(inline_spec.clone(), opts.clone())?
+    let json = source_spec_to_json(file_spec.clone())
+    assert json.contains("production-api-key")
+    let redacted = source_spec_redacted_json(file_spec.clone())
+    assert redacted.contains("[REDACTED]") && !redacted.contains("production-api-key")
+    assert !source_spec_describe(file_spec.clone()).contains("production-api-key")
+    assert source_spec_describe(file_spec).contains("[REDACTED]")
+    assert ftp_ok && creds_ok && scheme_ok && interval_ok
+}
+
+test "scripted DataSource service serves queued payloads and failures" {
+    provide { DataSim } {
+        DataSource.reset()
+        DataSource.queue_payload("feed".clone(), "a,b\n1,2\n".clone())
+        DataSource.queue_error("feed".clone(), "boom".clone())
+        DataSource.queue("feed".clone(), .Fail(DataError.Timeout { source_id: "feed".clone() }))
+        assert DataSource.pending("feed".clone()) == 3u64
+        let payload = DataSource.fetch("feed".clone())?
+        assert payload == "a,b\n1,2\n"
+        let transport_failed = try {
+            let _ = DataSource.fetch("feed".clone())?
+            false
+        } catch {
+            DataError.Transport { detail, .. } => detail == "boom"
+            _ => false
+        }
+        assert transport_failed
+        let timed_out = try {
+            let _ = DataSource.fetch("feed".clone())?
+            false
+        } catch {
+            DataError.Timeout { source_id } => source_id == "feed"
+            _ => false
+        }
+        assert timed_out
+        let unavailable = try {
+            let _ = DataSource.fetch("feed".clone())?
+            false
+        } catch {
+            DataError.Unavailable { source_id } => source_id == "feed"
+            _ => false
+        }
+        assert unavailable
+        assert DataSource.pending("feed".clone()) == 0u64
+    }
+}
+
+test "xml row adapter turns selected elements into typed columns" {
+    let doc = parse_xml("<feed><entry id=\"a\"><title>One <b>bold</b></title><link>u1</link><tag>x</tag><tag>y</tag></entry><entry id=\"b\"><title>Two</title><link>u2</link></entry></feed>", ParseLimits.default())?
+    let table = xml_rows(doc.clone(), "//entry".clone())?
+    assert table.headers == ["@id".clone(), "link".clone(), "tag".clone(), "title".clone()]
+    assert table.rows.len() == 2u64
+    assert DataTable.cell(table.clone(), 0u64, 0u64) == .Some(.String("a".clone()))
+    assert DataTable.cell(table.clone(), 0u64, 3u64) == .Some(.String("One bold".clone()))
+    let tags = DataTable.cell(table.clone(), 0u64, 2u64)
+    assert tags == .Some(.List([.String("x".clone()), .String("y".clone())]))
+    let adapter = XmlRowsAdapter.new(doc.clone(), "//entry".clone())
+    assert XmlRowsAdapter.representation(adapter)? == table
+    let not_element: bool = try { let _ = xml_rows(doc.clone(), "//entry/@id".clone())?; false } catch { _ => true }
+    assert not_element
+    let leaf_doc = parse_xml("<root><row>only</row></root>", ParseLimits.default())?
+    let leaf = xml_rows(leaf_doc, "//row".clone())?
+    assert DataTable.cell(leaf.clone(), 0u64, 0u64) == .Some(.String("only".clone()))
+}
+
+// ---------------------------------------------------------------- zip / xlsx / ods
+
+priv fn push_u16_le(mut out: Vec<u8>, value: u16) {
+    out.push((value & 255u16).to_u8())
+    out.push((value >> 8u16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, value: u32) {
+    out.push((value & 255u32).to_u8())
+    out.push(((value >> 8u32) & 255u32).to_u8())
+    out.push(((value >> 16u32) & 255u32).to_u8())
+    out.push((value >> 24u32).to_u8())
+}
+
+priv fn str_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < text.len() {
+        out.push(std.text.byte(text, i))
+        i += 1u64
+    }
+    out
+}
+
+priv struct ZipTestEntry {
+    name: str
+    data: Vec<u8>
+    deflated: bool
+}
+
+priv fn make_zip(entries: Vec<ZipTestEntry>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let central: Vec<u8> = []
+    let count: u16 = 0u16
+    for item in entries {
+        let offset = out.len().to_u32()
+        let name_bytes = str_bytes(item.name.clone())
+        let crc = crc32(item.data.view_of())
+        let method: u16 = if item.deflated { 8u16 } else { 0u16 }
+        let compressed: Vec<u8> = if item.deflated {
+            std.compress.deflate.deflate(item.data.view_of())
+        } else {
+            item.data.clone()
+        }
+        push_u32_le(mut out, 0x0403_4b50u32)
+        push_u16_le(mut out, 20u16)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, method)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 0u16)
+        push_u32_le(mut out, crc)
+        push_u32_le(mut out, compressed.len().to_u32())
+        push_u32_le(mut out, item.data.len().to_u32())
+        push_u16_le(mut out, name_bytes.len().to_u16())
+        push_u16_le(mut out, 0u16)
+        for b in name_bytes { out.push(b) }
+        for b in compressed { out.push(b) }
+
+        push_u32_le(mut central, 0x0201_4b50u32)
+        push_u16_le(mut central, 20u16)
+        push_u16_le(mut central, 20u16)
+        push_u16_le(mut central, 0u16)
+        push_u16_le(mut central, method)
+        push_u16_le(mut central, 0u16)
+        push_u16_le(mut central, 0u16)
+        push_u32_le(mut central, crc)
+        push_u32_le(mut central, compressed.len().to_u32())
+        push_u32_le(mut central, item.data.len().to_u32())
+        push_u16_le(mut central, name_bytes.len().to_u16())
+        push_u16_le(mut central, 0u16)
+        push_u16_le(mut central, 0u16)
+        push_u16_le(mut central, 0u16)
+        push_u16_le(mut central, 0u16)
+        push_u32_le(mut central, 0u32)
+        push_u32_le(mut central, offset)
+        for b in name_bytes { central.push(b) }
+        count += 1u16
+    }
+    let cd_offset = out.len().to_u32()
+    let cd_size = central.len().to_u32()
+    for b in central { out.push(b) }
+    push_u32_le(mut out, 0x0605_4b50u32)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, count)
+    push_u16_le(mut out, count)
+    push_u32_le(mut out, cd_size)
+    push_u32_le(mut out, cd_offset)
+    push_u16_le(mut out, 0u16)
+    out
+}
+
+priv fn zip_text(name: str, text: str) -> ZipTestEntry {
+    ZipTestEntry { name: name.clone(), data: str_bytes(text.clone()), deflated: false }
+}
+
+priv fn xlsx_package(deflated: bool) -> Vec<u8> {
+    let workbook = "<workbook xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Data\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"Other\" sheetId=\"2\" r:id=\"rId2\"/></sheets></workbook>"
+    let rels = "<Relationships><Relationship Id=\"rId1\" Type=\"worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"worksheet\" Target=\"/xl/worksheets/sheet2.xml\"/></Relationships>"
+    let shared = "<sst><si><t>Name</t></si><si><t>Score</t></si><si><t>Ada</t></si></sst>"
+    let styles = "<styleSheet><cellXfs><xf numFmtId=\"0\"/><xf numFmtId=\"14\"/></cellXfs></styleSheet>"
+    let sheet1 = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c><c r=\"C1\" t=\"inlineStr\"><is><t>Active</t></is></c><c r=\"D1\" t=\"inlineStr\"><is><t>When</t></is></c></row><row r=\"2\"><c r=\"A2\" t=\"s\"><v>2</v></c><c r=\"B2\"><v>7</v></c><c r=\"C2\" t=\"b\"><v>1</v></c><c r=\"D2\" s=\"1\"><v>45293</v></c></row></sheetData></worksheet>"
+    let sheet2 = "<worksheet><sheetData><row><c r=\"A1\" t=\"inlineStr\"><is><t>Label</t></is></c></row><row><c r=\"A2\" t=\"inlineStr\"><is><t>Other</t></is></c></row></sheetData></worksheet>"
+    let entries: Vec<ZipTestEntry> = [
+        ZipTestEntry { name: "xl/workbook.xml".clone(), data: str_bytes(workbook.clone()), deflated }
+        ZipTestEntry { name: "xl/_rels/workbook.xml.rels".clone(), data: str_bytes(rels.clone()), deflated }
+        ZipTestEntry { name: "xl/sharedStrings.xml".clone(), data: str_bytes(shared.clone()), deflated }
+        ZipTestEntry { name: "xl/styles.xml".clone(), data: str_bytes(styles.clone()), deflated }
+        ZipTestEntry { name: "xl/worksheets/sheet1.xml".clone(), data: str_bytes(sheet1.clone()), deflated }
+        ZipTestEntry { name: "xl/worksheets/sheet2.xml".clone(), data: str_bytes(sheet2.clone()), deflated }
+    ]
+    make_zip(entries)
+}
+
+test "zip reader supports stored and deflated entries and xlsx worksheets" {
+    let stored_zip = make_zip([
+        zip_text("hello.txt".clone(), "hello".clone()),
+        ZipTestEntry { name: "packed.txt".clone(), data: str_bytes("packed payload".clone()), deflated: true }
+    ])
+    let archive = open_zip(stored_zip.clone())?
+    assert ZipArchive.has_entry(archive.clone(), "hello.txt".clone())
+    assert ZipArchive.read_entry(archive.clone(), "hello.txt".clone(), 100u64)? == .Some(str_bytes("hello".clone()))
+    assert ZipArchive.read_entry(archive.clone(), "packed.txt".clone(), 100u64)? == .Some(str_bytes("packed payload".clone()))
+    let missing = ZipArchive.read_entry(archive, "nope".clone(), 100u64)?
+    assert missing is .None
+    let bad_zip: bool = try { let _ = open_zip([1u8, 2u8, 3u8])?; false } catch { _ => true }
+    assert bad_zip
+
+    let table = parse_xlsx(xlsx_package(false))?
+    assert table.headers == ["Name".clone(), "Score".clone(), "Active".clone(), "When".clone()]
+    assert DataTable.cell(table.clone(), 0u64, 0u64) == .Some(.String("Ada".clone()))
+    assert DataTable.cell(table.clone(), 0u64, 1u64) == .Some(.String("7".clone()))
+    assert DataTable.cell(table.clone(), 0u64, 2u64) == .Some(.String("TRUE".clone()))
+    assert DataTable.cell(table.clone(), 0u64, 3u64) == .Some(.String("2024-01-02".clone()))
+
+    let deflated = parse_xlsx(xlsx_package(true))?
+    assert deflated == table
+    let other = parse_xlsx_sheet(xlsx_package(false), "Other".clone())?
+    assert other.headers == ["Label".clone()]
+    assert DataTable.cell(other.clone(), 0u64, 0u64) == .Some(.String("Other".clone()))
+    let unknown_sheet: bool = try { let _ = parse_xlsx_sheet(xlsx_package(false), "Nope".clone())?; false } catch { _ => true }
+    assert unknown_sheet
+    let not_zip: bool = try { let _ = parse_xlsx([1u8, 2u8, 3u8])?; false } catch { _ => true }
+    assert not_zip
+    let missing_part = make_zip([zip_text("xl/workbook.xml".clone(), "<workbook><sheets/></workbook>".clone())])
+    let missing_ok: bool = try { let _ = parse_xlsx(missing_part)?; false } catch { _ => true }
+    assert missing_ok
+}
+
+priv fn ods_package() -> Vec<u8> {
+    let content = "<office:document-content xmlns:office=\"o\" xmlns:table=\"t\" xmlns:text=\"x\"><office:body><office:spreadsheet><table:table table:name=\"Data\"><table:table-row><table:table-cell office:value-type=\"string\"><text:p>Name</text:p></table:table-cell><table:table-cell office:value-type=\"string\"><text:p>Score</text:p></table:table-cell><table:table-cell office:value-type=\"string\"><text:p>Active</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type=\"string\"><text:p>Ada</text:p></table:table-cell><table:table-cell office:value-type=\"float\" office:value=\"7.5\"/><table:table-cell office:value-type=\"boolean\" office:boolean-value=\"true\"/></table:table-row></table:table><table:table table:name=\"Other\"><table:table-row><table:table-cell office:value-type=\"string\"><text:p>Label</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type=\"string\"><text:p>Second</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"
+    make_zip([zip_text("content.xml".clone(), content.clone())])
+}
+
+test "ods reader extracts typed cell text, named tables and refuses bad cells" {
+    let table = parse_ods(ods_package())?
+    assert table.headers == ["Name".clone(), "Score".clone(), "Active".clone()]
+    assert table.rows.len() == 1u64
+    assert DataTable.cell(table.clone(), 0u64, 0u64) == .Some(.String("Ada".clone()))
+    assert DataTable.cell(table.clone(), 0u64, 1u64) == .Some(.String("7.5".clone()))
+    assert DataTable.cell(table.clone(), 0u64, 2u64) == .Some(.String("TRUE".clone()))
+    let named = parse_ods_sheet(ods_package(), "Other".clone())?
+    assert DataTable.cell(named.clone(), 0u64, 0u64) == .Some(.String("Second".clone()))
+    let unknown: bool = try { let _ = parse_ods_sheet(ods_package(), "Nope".clone())?; false } catch { _ => true }
+    assert unknown
+    let no_content = make_zip([zip_text("other.xml".clone(), "<a/>".clone())])
+    let missing: bool = try { let _ = parse_ods(no_content)?; false } catch { _ => true }
+    assert missing
+    let bad_bool = "<office:document-content xmlns:office=\"o\" xmlns:table=\"t\"><office:body><office:spreadsheet><table:table table:name=\"S\"><table:table-row><table:table-cell office:value-type=\"string\"><text:p>H</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell office:value-type=\"boolean\" office:boolean-value=\"maybe\"/></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"
+    let bad_bool_pkg = make_zip([zip_text("content.xml".clone(), bad_bool.clone())])
+    let bad_bool_ok: bool = try { let _ = parse_ods(bad_bool_pkg)?; false } catch { _ => true }
+    assert bad_bool_ok
+    let repeated = "<office:document-content xmlns:office=\"o\" xmlns:table=\"t\" xmlns:text=\"x\"><office:body><office:spreadsheet><table:table table:name=\"S\"><table:table-row><table:table-cell office:value-type=\"string\"><text:p>A</text:p></table:table-cell><table:table-cell office:value-type=\"string\"><text:p>B</text:p></table:table-cell></table:table-row><table:table-row table:number-rows-repeated=\"2\"><table:table-cell office:value-type=\"string\"><text:p>x</text:p></table:table-cell><table:table-cell office:value-type=\"string\"><text:p>y</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"
+    let rep_table = parse_ods(make_zip([zip_text("content.xml".clone(), repeated.clone())]))?
+    assert rep_table.headers == ["A".clone(), "B".clone()]
+    assert rep_table.rows.len() == 2u64
+    let repeated_cols = "<office:document-content xmlns:office=\"o\" xmlns:table=\"t\" xmlns:text=\"x\"><office:body><office:spreadsheet><table:table table:name=\"S\"><table:table-row><table:table-cell office:value-type=\"string\"><text:p>A</text:p></table:table-cell><table:table-cell office:value-type=\"string\" table:number-columns-repeated=\"2\"><text:p>B</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"
+    let dup_header_ok: bool = try { let _ = parse_ods(make_zip([zip_text("content.xml".clone(), repeated_cols.clone())]))?; false } catch { _ => true }
+    assert dup_header_ok
+}
+
+test "parse_source_payload parses csv, json, html and feed payloads" {
+    let csv_table = parse_source_payload(.Csv(CsvOptions.default()), "a,b\nx,1\n".clone(), .None)?
+    assert DataTable.cell(csv_table.clone(), 0u64, 0u64) == .Some(.String("x".clone()))
+    let json_table = parse_source_payload(.Json(ParseLimits.default()), "[{\"b\":2,\"a\":\"x\"}]".clone(), .None)?
+    assert json_table.headers == ["a".clone(), "b".clone()]
+    assert DataTable.cell(json_table.clone(), 0u64, 0u64) == .Some(.String("x".clone()))
+    assert DataTable.cell(json_table.clone(), 0u64, 1u64) == .Some(.Integer(2i64))
+    let html_table = parse_source_payload(.HtmlTable(ParseLimits.default()), "<table><tr><th>K</th></tr><tr><td>v</td></tr></table>".clone(), .None)?
+    assert DataTable.cell(html_table.clone(), 0u64, 0u64) == .Some(.String("v".clone()))
+    let feed_table = parse_source_payload(.Feed(ParseLimits.default()), "<rss><channel><item><title>T</title></item></channel></rss>".clone(), .None)?
+    assert DataTable.cell(feed_table.clone(), 0u64, 0u64) == .Some(.String("T".clone()))
+    let schema = TableSchema {
+        columns: [ColumnSchema { name: "a".clone(), column_type: .Integer, required: true, nullable: false }]
+        mode: .Lenient
+        allow_extra_columns: true
+    }
+    let bad_schema: bool = try { let _ = parse_source_payload(.Csv(CsvOptions.default()), "a\nx\n".clone(), .Some(schema))?; false } catch { _ => true }
+    assert bad_schema
+}

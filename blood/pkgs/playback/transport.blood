@@ -1,0 +1,1223 @@
+namespace freemix.playback
+
+// ---------------------------------------------------------------------------
+// In-memory clip fixtures and encoded clip descriptors
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct FixtureClip {
+    pub id: ClipId,
+    pub frames: Vec<Option<u8>>,
+}
+
+pub fn FixtureClip.new(id: ClipId, frames: Vec<u8>) -> FixtureClip fails { ClipError } {
+    if frames.len() == 0 { fail ClipError.Empty }
+    let slots: Vec<Option<u8>> = []
+    for frame in frames {
+        slots.push(Option.Some(frame))
+    }
+    FixtureClip { id, frames: slots }
+}
+
+pub fn FixtureClip.from_slots(id: ClipId, move slots: Vec<Option<u8>>) -> FixtureClip fails { ClipError } {
+    if slots.len() == 0 { fail ClipError.Empty }
+    FixtureClip { id, frames: slots }
+}
+
+pub fn FixtureClip.frame_count(clip: FixtureClip) -> u64 { clip.frames.len() }
+
+pub fn FixtureClip.frame(clip: FixtureClip, index: FrameIndex) -> Option<u8> {
+    match clip.frames.get_cloned(index.value) {
+        .Some(slot) => slot,
+        .None => Option.None,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EncodedClip {
+    pub id: ClipId,
+    pub locator: str,
+    pub frame_count: u64,
+}
+
+pub fn EncodedClip.new(id: ClipId, locator: str, frame_count: u64) -> EncodedClip fails { ClipError } {
+    if frame_count == 0 { fail ClipError.Empty }
+    EncodedClip { id, locator: locator.clone(), frame_count }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum PlaybackClip {
+    Fixture { clip: FixtureClip }
+    Encoded { clip: EncodedClip }
+}
+
+pub fn PlaybackClip.clip_id(clip: PlaybackClip) -> ClipId {
+    match clip {
+        .Fixture { clip } => clip.id,
+        .Encoded { clip } => clip.id,
+    }
+}
+
+pub fn PlaybackClip.frame_count(clip: PlaybackClip) -> u64 {
+    match clip {
+        .Fixture { clip } => clip.frames.len(),
+        .Encoded { clip } => clip.frame_count,
+    }
+}
+
+pub fn PlaybackClip.fixture(id: ClipId, frames: Vec<u8>) -> PlaybackClip fails { ClipError } {
+    let clip = FixtureClip.new(id, frames)?
+    PlaybackClip.Fixture { clip }
+}
+
+pub fn PlaybackClip.encoded(id: ClipId, locator: str, frame_count: u64) -> PlaybackClip fails { ClipError } {
+    let clip = EncodedClip.new(id, locator, frame_count)?
+    PlaybackClip.Encoded { clip }
+}
+
+pub struct ClipLibrary {
+    clips: Vec<PlaybackClip>,
+}
+
+pub fn ClipLibrary.new() -> ClipLibrary { ClipLibrary { clips: [] } }
+
+pub fn ClipLibrary.len(lib: ClipLibrary) -> u64 { lib.clips.len() }
+
+pub fn ClipLibrary.is_empty(lib: ClipLibrary) -> bool { lib.clips.len() == 0 }
+
+pub fn ClipLibrary.insert(mut lib: ClipLibrary, clip: PlaybackClip) -> () fails { LibraryError } {
+    let id = clip.clip_id()
+    for existing in lib.clips {
+        if existing.clip_id() == id {
+            fail LibraryError.DuplicateClip { clip: id }
+        }
+    }
+    lib.clips.push(clip.clone())
+}
+
+pub fn ClipLibrary.get(lib: ClipLibrary, id: ClipId) -> Option<PlaybackClip> {
+    for clip in lib.clips {
+        if clip.clip_id() == id {
+            return Option.Some(clip.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn ClipLibrary.contains(lib: ClipLibrary, id: ClipId) -> bool {
+    for clip in lib.clips {
+        if clip.clip_id() == id { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Frame-accurate Transport (port of fm-playback transport.rs)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct Transport {
+    pub clip: PlaybackClip,
+    pub state: TransportState,
+    pub cursor: FrameIndex,
+    pub marks: Marks,
+    pub motion: Speed,
+    pub looping: bool,
+    pub end_behavior: EndBehavior,
+}
+
+pub fn Transport.new(clip: PlaybackClip) -> Transport {
+    let mark_in = FrameIndex.new(0)
+    let mark_out = FrameIndex.new(clip.frame_count() - 1)
+    Transport {
+        clip: clip.clone(),
+        state: .Stopped,
+        cursor: mark_in,
+        marks: Marks { mark_in, mark_out },
+        motion: .Forward1x,
+        looping: false,
+        end_behavior: .Hold,
+    }
+}
+
+pub fn Transport.clip_id(t: Transport) -> ClipId { t.clip.clip_id() }
+pub fn Transport.state(t: Transport) -> TransportState { t.state }
+pub fn Transport.cursor(t: Transport) -> FrameIndex { t.cursor }
+pub fn Transport.marks(t: Transport) -> Marks { t.marks }
+pub fn Transport.is_looping(t: Transport) -> bool { t.looping }
+pub fn Transport.end_behavior(t: Transport) -> EndBehavior { t.end_behavior }
+
+/// Returns pause when the transport is not advancing.
+pub fn Transport.speed(t: Transport) -> Speed {
+    if t.state == .Playing { t.motion } else { .Pause }
+}
+
+pub fn Transport.direction(t: Transport) -> SpeedDirection {
+    match t.motion.direction() {
+        .Some(direction) => direction,
+        .None => .Forward,
+    }
+}
+
+pub fn Transport.play(mut t: Transport) {
+    t.state = .Playing
+}
+
+pub fn Transport.pause(mut t: Transport) {
+    t.state = .Paused
+}
+
+/// Stops and rewinds to mark-in.
+pub fn Transport.stop(mut t: Transport) {
+    t.state = .Stopped
+    t.cursor = t.marks.mark_in
+}
+
+pub fn Transport.set_speed(mut t: Transport, speed: Speed) {
+    if speed == .Pause {
+        t.pause()
+    } else {
+        t.motion = speed
+        t.play()
+    }
+}
+
+pub fn Transport.set_looping(mut t: Transport, looping: bool) {
+    t.looping = looping
+}
+
+pub fn Transport.set_end_behavior(mut t: Transport, behavior: EndBehavior) {
+    t.end_behavior = behavior
+}
+
+pub fn Transport.set_marks(mut t: Transport, marks: Marks) -> () fails { PlaybackError } {
+    if marks.mark_in > marks.mark_out {
+        fail PlaybackError.InvalidMarks {
+            error: MarkError.Reversed { mark_in: marks.mark_in, mark_out: marks.mark_out },
+        }
+    }
+    if marks.mark_out.value >= t.clip.frame_count() {
+        fail PlaybackError.MarkOutOfRange {
+            mark_out: marks.mark_out,
+            frame_count: t.clip.frame_count(),
+        }
+    }
+    t.marks = marks
+    if t.cursor < marks.mark_in || t.cursor > marks.mark_out {
+        t.cursor = marks.mark_in
+    }
+}
+
+pub fn Transport.clear_marks(mut t: Transport) {
+    t.marks = Marks {
+        mark_in: FrameIndex.new(0),
+        mark_out: FrameIndex.new(t.clip.frame_count() - 1),
+    }
+}
+
+pub fn Transport.seek(mut t: Transport, frame: FrameIndex) -> () fails { PlaybackError } {
+    if frame < t.marks.mark_in || frame > t.marks.mark_out {
+        fail PlaybackError.SeekOutsideMarks { requested: frame, marks: t.marks }
+    }
+    t.cursor = frame
+}
+
+pub fn Transport.pull_frame(mut t: Transport) -> PlaybackFrame fails { PlaybackError } {
+    let index = t.cursor
+    let value = match t.clip {
+        .Fixture { clip } => match clip.frame(index) {
+            .Some(frame) => frame,
+            .None => fail PlaybackError.MissingFrame { clip: clip.id, frame: index },
+        },
+        .Encoded { clip } => fail PlaybackError.MissingCodec { clip: clip.id },
+    }
+    let ended = if t.state == .Playing {
+        advance_frame_transport(mut t)
+    } else {
+        false
+    }
+    PlaybackFrame { clip_id: t.clip.clip_id(), index, value, ended }
+}
+
+priv fn advance_frame_transport(mut t: Transport) -> bool {
+    let step = Speed.frame_step(t.motion)
+    let mark_in = t.marks.mark_in.value
+    let mark_out = t.marks.mark_out.value
+    let current = t.cursor.value
+    let range_len = mark_out - mark_in + 1
+    let dir = t.direction()
+    let crossed = match dir {
+        .Forward => step > mark_out || current > mark_out - step,
+        .Reverse => step > current - mark_in,
+    }
+    if !crossed {
+        match dir {
+            .Forward => { t.cursor = FrameIndex.new(current + step) }
+            .Reverse => { t.cursor = FrameIndex.new(current - step) }
+        }
+        return false
+    }
+    if t.looping {
+        let offset = current - mark_in
+        let delta = step % range_len
+        let next_offset = match dir {
+            .Forward if delta >= range_len - offset => delta - (range_len - offset),
+            .Forward => offset + delta,
+            .Reverse if delta > offset => range_len - (delta - offset),
+            .Reverse => offset - delta,
+        }
+        t.cursor = FrameIndex.new(mark_in + next_offset)
+    } else {
+        match t.end_behavior {
+            .Hold => {
+                match dir {
+                    .Forward => { t.cursor = t.marks.mark_out }
+                    .Reverse => { t.cursor = t.marks.mark_in }
+                }
+                t.state = .Paused
+            },
+            .Stop => {
+                t.cursor = t.marks.mark_in
+                t.state = .Stopped
+            },
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Nanosecond clip transport with trim, rate, reverse, scrub and end actions
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SeekMode { Reject, Clamp, Wrap }
+
+/// End-of-clip behaviour for the nanosecond clip transport.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClipEndBehavior {
+    /// Freeze on the last playable position (first position when reversing).
+    Freeze,
+    /// Advance to the end boundary; consumers present black.
+    ClearToBlack,
+    /// Rewind to trim-in and stop.
+    StopRewind,
+    /// Wrap inside the trim range and keep playing.
+    Loop,
+    /// Mark the clip ended and request the playlist to advance.
+    AutoAdvance,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClipEvent {
+    Ended { behavior: ClipEndBehavior }
+    Looped { count: u64 }
+    AutoAdvanceRequested
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClipTick {
+    pub position_ns: u64,
+    pub state: TransportState,
+    pub ended: bool,
+    pub cleared: bool,
+    pub auto_advance: bool,
+    pub loop_count: u64,
+    pub events: Vec<ClipEvent>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClipTransport {
+    pub clip_id: ClipId,
+    pub duration_ns: u64,
+    pub position_ns: u64,
+    pub trim_in_ns: u64,
+    pub trim_out_ns: u64,
+    pub state: TransportState,
+    pub rate: PlaybackRate,
+    pub rate_remainder: u64,
+    pub reverse: bool,
+    pub loop_enabled: bool,
+    pub end_behavior: ClipEndBehavior,
+    pub loop_count: u64,
+    pub ended: bool,
+    pub cleared: bool,
+    pub auto_advance_pending: bool,
+}
+
+pub fn ClipTransport.new(clip_id: ClipId, duration_ns: u64) -> ClipTransport fails { ClipError } {
+    if duration_ns == 0 { fail ClipError.Empty }
+    ClipTransport {
+        clip_id,
+        duration_ns,
+        position_ns: 0,
+        trim_in_ns: 0,
+        trim_out_ns: duration_ns,
+        state: .Stopped,
+        rate: NORMAL_PLAYBACK_RATE,
+        rate_remainder: 0,
+        reverse: false,
+        loop_enabled: false,
+        end_behavior: .Freeze,
+        loop_count: 0,
+        ended: false,
+        cleared: false,
+        auto_advance_pending: false,
+    }
+}
+
+pub fn ClipTransport.span(t: ClipTransport) -> u64 {
+    t.trim_out_ns - t.trim_in_ns
+}
+
+pub fn ClipTransport.position(t: ClipTransport) -> u64 { t.position_ns }
+
+pub fn ClipTransport.is_playing(t: ClipTransport) -> bool { t.state == .Playing }
+
+pub fn ClipTransport.set_trim(mut t: ClipTransport, trim_in_ns: u64, trim_out_ns: u64) -> () fails { PlaybackError } {
+    if trim_in_ns >= trim_out_ns {
+        fail PlaybackError.InvalidTrim { in_frame: trim_in_ns, out_frame: trim_out_ns }
+    }
+    if trim_out_ns > t.duration_ns {
+        fail PlaybackError.TrimBeyondSource { out_frame: trim_out_ns, frames: t.duration_ns }
+    }
+    t.trim_in_ns = trim_in_ns
+    t.trim_out_ns = trim_out_ns
+    t.ended = false
+    t.cleared = false
+    t.auto_advance_pending = false
+    if t.position_ns < trim_in_ns || t.position_ns >= trim_out_ns {
+        t.position_ns = trim_in_ns
+    }
+}
+
+pub fn ClipTransport.clear_trim(mut t: ClipTransport) {
+    t.trim_in_ns = 0
+    t.trim_out_ns = t.duration_ns
+    if t.position_ns >= t.trim_out_ns {
+        t.position_ns = 0
+    }
+    t.ended = false
+    t.cleared = false
+    t.auto_advance_pending = false
+}
+
+pub fn ClipTransport.play(mut t: ClipTransport) {
+    match t.state {
+        .Ended => {
+            t.position_ns = t.trim_in_ns
+            t.rate_remainder = 0
+            t.ended = false
+            t.cleared = false
+            t.auto_advance_pending = false
+            t.state = .Playing
+        },
+        .Paused => { t.state = .Playing },
+        .Stopped => {
+            if t.position_ns < t.trim_in_ns || t.position_ns >= t.trim_out_ns {
+                t.position_ns = t.trim_in_ns
+            }
+            t.rate_remainder = 0
+            t.ended = false
+            t.cleared = false
+            t.state = .Playing
+        },
+        .Playing => {},
+    }
+}
+
+pub fn ClipTransport.pause(mut t: ClipTransport) {
+    if t.state == .Playing { t.state = .Paused }
+}
+
+pub fn ClipTransport.stop(mut t: ClipTransport) {
+    t.state = .Stopped
+    t.position_ns = t.trim_in_ns
+    t.rate_remainder = 0
+    t.ended = false
+    t.cleared = false
+    t.auto_advance_pending = false
+}
+
+pub fn ClipTransport.set_rate(mut t: ClipTransport, rate: PlaybackRate) {
+    if t.rate != rate {
+        t.rate = rate
+        t.rate_remainder = 0
+    }
+}
+
+pub fn ClipTransport.set_reverse(mut t: ClipTransport, reverse: bool) {
+    if t.reverse != reverse {
+        t.reverse = reverse
+        t.rate_remainder = 0
+    }
+}
+
+pub fn ClipTransport.set_loop_enabled(mut t: ClipTransport, looping: bool) {
+    t.loop_enabled = looping
+}
+
+pub fn ClipTransport.set_end_behavior(mut t: ClipTransport, behavior: ClipEndBehavior) {
+    t.end_behavior = behavior
+    t.loop_enabled = behavior == .Loop
+}
+
+pub fn ClipTransport.seek_mode(mut t: ClipTransport, position_ns: u64, mode: SeekMode) -> () fails { PlaybackError } {
+    let span = t.span()
+    let target = match mode {
+        .Reject => {
+            if position_ns < t.trim_in_ns || position_ns >= t.trim_out_ns {
+                fail PlaybackError.SeekOutOfRange {
+                    requested: position_ns,
+                    start: t.trim_in_ns,
+                    end: t.trim_out_ns,
+                }
+            }
+            position_ns
+        },
+        .Clamp => {
+            if position_ns < t.trim_in_ns {
+                t.trim_in_ns
+            } else if position_ns >= t.trim_out_ns {
+                t.trim_out_ns - 1
+            } else {
+                position_ns
+            }
+        },
+        .Wrap => {
+            let offset = if position_ns >= t.trim_in_ns {
+                (position_ns - t.trim_in_ns) % span
+            } else {
+                let back = (t.trim_in_ns - position_ns) % span
+                if back == 0 { 0 } else { span - back }
+            }
+            t.trim_in_ns + offset
+        },
+    }
+    t.position_ns = target
+    t.rate_remainder = 0
+    t.ended = false
+    t.cleared = false
+    t.auto_advance_pending = false
+    if t.state == .Ended { t.state = .Paused }
+}
+
+pub fn ClipTransport.seek_clamped(mut t: ClipTransport, position_ns: u64) -> () fails { PlaybackError } {
+    t.seek_mode(position_ns, .Clamp)?
+}
+
+pub fn ClipTransport.seek_wrapped(mut t: ClipTransport, position_ns: u64) -> () fails { PlaybackError } {
+    t.seek_mode(position_ns, .Wrap)?
+}
+
+/// Moves the playhead by a signed delta without changing play/pause state.
+pub fn ClipTransport.scrub(mut t: ClipTransport, delta_ns: i64, mode: SeekMode) -> () fails { PlaybackError } {
+    let current = t.position_ns
+    let target = if delta_ns >= 0 {
+        current.saturating_add(delta_ns.to_u64())
+    } else {
+        let back = 0i64.wrapping_sub(delta_ns).to_u64()
+        if back > current { 0 } else { current - back }
+    }
+    t.seek_mode(target, mode)?
+}
+
+/// Advances the clip by `elapsed_ns` at `rate`, mutating the transport and
+/// returning the observable tick. All arithmetic is exact integer math.
+pub fn ClipTransport.tick(mut t: ClipTransport, elapsed_ns: u64, rate: PlaybackRate) -> ClipTick {
+    let events: Vec<ClipEvent> = []
+    if t.rate != rate {
+        t.rate = rate
+        t.rate_remainder = 0
+    }
+    if t.state != .Playing {
+        return ClipTick {
+            position_ns: t.position_ns,
+            state: t.state,
+            ended: t.ended,
+            cleared: t.cleared,
+            auto_advance: t.auto_advance_pending,
+            loop_count: t.loop_count,
+            events,
+        }
+    }
+    let den = rate.denominator
+    if den == 0 { return ClipTick { position_ns: t.position_ns, state: t.state, ended: t.ended, cleared: t.cleared, auto_advance: t.auto_advance_pending, loop_count: t.loop_count, events } }
+    let whole = elapsed_ns / den
+    let remainder_input = elapsed_ns % den
+    let high = whole.saturating_mul(rate.numerator)
+    let combined = remainder_input * rate.numerator + t.rate_remainder
+    let extra = combined / den
+    t.rate_remainder = combined % den
+    let delta = high.saturating_add(extra)
+    if delta == 0 {
+        return ClipTick {
+            position_ns: t.position_ns,
+            state: t.state,
+            ended: t.ended,
+            cleared: t.cleared,
+            auto_advance: t.auto_advance_pending,
+            loop_count: t.loop_count,
+            events,
+        }
+    }
+    let span = t.span()
+    let offset = t.position_ns - t.trim_in_ns
+    let looping = t.loop_enabled || t.end_behavior == .Loop
+    if !t.reverse {
+        let room = span - offset
+        if delta < room {
+            t.position_ns = t.position_ns + delta
+        } else if looping {
+            let delta_mod = delta % span
+            let next_offset = if delta_mod >= span - offset {
+                delta_mod - (span - offset)
+            } else {
+                offset + delta_mod
+            }
+            t.position_ns = t.trim_in_ns + next_offset
+            t.loop_count += 1
+            events.push(ClipEvent.Looped { count: t.loop_count })
+        } else {
+            apply_clip_end(mut t, .Forward, mut events)
+        }
+    } else if delta <= offset {
+        t.position_ns = t.position_ns - delta
+    } else if looping {
+        let delta_mod = delta % span
+        let next_offset = if delta_mod > offset {
+            span - (delta_mod - offset)
+        } else {
+            offset - delta_mod
+        }
+        t.position_ns = t.trim_in_ns + next_offset
+        t.loop_count += 1
+        events.push(ClipEvent.Looped { count: t.loop_count })
+    } else {
+        apply_clip_end(mut t, .Reverse, mut events)
+    }
+    ClipTick {
+        position_ns: t.position_ns,
+        state: t.state,
+        ended: t.ended,
+        cleared: t.cleared,
+        auto_advance: t.auto_advance_pending,
+        loop_count: t.loop_count,
+        events,
+    }
+}
+
+priv fn apply_clip_end(mut t: ClipTransport, dir: SpeedDirection, mut events: Vec<ClipEvent>) {
+    match t.end_behavior {
+        .Freeze => {
+            t.position_ns = match dir {
+                .Forward => t.trim_out_ns - 1,
+                .Reverse => t.trim_in_ns,
+            }
+            t.state = .Ended
+            t.ended = true
+            events.push(ClipEvent.Ended { behavior: .Freeze })
+        },
+        .ClearToBlack => {
+            t.position_ns = match dir {
+                .Forward => t.trim_out_ns,
+                .Reverse => t.trim_in_ns,
+            }
+            t.state = .Ended
+            t.ended = true
+            t.cleared = true
+            events.push(ClipEvent.Ended { behavior: .ClearToBlack })
+        },
+        .StopRewind => {
+            t.position_ns = t.trim_in_ns
+            t.state = .Stopped
+            t.ended = true
+            events.push(ClipEvent.Ended { behavior: .StopRewind })
+        },
+        .AutoAdvance => {
+            t.position_ns = match dir {
+                .Forward => t.trim_out_ns,
+                .Reverse => t.trim_in_ns,
+            }
+            t.state = .Ended
+            t.ended = true
+            t.auto_advance_pending = true
+            events.push(ClipEvent.Ended { behavior: .AutoAdvance })
+            events.push(ClipEvent.AutoAdvanceRequested)
+        },
+        .Loop => {
+            // Looping is handled by the caller; reaching here is defensive.
+            t.position_ns = t.trim_in_ns
+        },
+    }
+}
+
+/// The result of the pure `tick_clip(state, elapsed_ns, rate)` transition.
+pub struct ClipStep {
+    pub state: ClipTransport,
+    pub tick: ClipTick,
+}
+
+/// Pure, deterministic state transition function: advance `state` by
+/// `elapsed_ns` at `rate` and return the next state and tick.
+pub fn tick_clip(state: ClipTransport, elapsed_ns: u64, rate: PlaybackRate) -> ClipStep {
+    let next = state.clone()
+    let tick = next.tick(elapsed_ns, rate)
+    ClipStep { state: next, tick }
+}
+
+// ---------------------------------------------------------------------------
+// Rational frame-accurate media playback (port of media.rs)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct MediaPlayback {
+    pub source_rate: freemix.types.FrameRate,
+    pub output_rate: freemix.types.FrameRate,
+    pub available: u64,
+    pub complete: bool,
+    pub live_edge_offset: u64,
+    pub trim_in: u64,
+    pub trim_out: Option<u64>,
+    pub end_action: MediaEndAction,
+    pub end_trigger_lead: Option<u64>,
+    pub rate: PlaybackRate,
+    pub audio_policy: AudioSpeedPolicy,
+    pub state: MediaState,
+    pub units: u64,
+    pub step_units: u64,
+    pub denominator: u64,
+    pub output_tick: u64,
+    pub audio_cursor: Option<u64>,
+    pub audio_tracks: Vec<AudioTrack>,
+    pub selected_audio: Option<u32>,
+    pub last_presented: Option<u64>,
+    pub pending_discontinuity: bool,
+    pub lead_fired: bool,
+    pub loops: u64,
+    pub pending_events: Vec<MediaEvent>,
+}
+
+pub fn MediaPlayback.new(config: MediaSourceConfig) -> MediaPlayback fails { MediaControlError } {
+    match config.selected_audio {
+        .Some(index) => {
+            let found = false
+            for track in config.audio_tracks {
+                if track.stream_index == index { found = true }
+            }
+            if !found { fail MediaControlError.UnknownAudioTrack { index } }
+        },
+        .None => {},
+    }
+    let fraction = step_fraction(NORMAL_PLAYBACK_RATE, config.source_rate, config.output_rate)?
+    let state = MediaPlayback {
+        source_rate: config.source_rate,
+        output_rate: config.output_rate,
+        available: config.available_frames,
+        complete: config.complete,
+        live_edge_offset: 0,
+        trim_in: 0,
+        trim_out: Option.None,
+        end_action: .HoldLastFrame,
+        end_trigger_lead: Option.None,
+        rate: NORMAL_PLAYBACK_RATE,
+        audio_policy: .Mute,
+        state: .Stopped,
+        units: 0,
+        step_units: fraction.0,
+        denominator: fraction.1,
+        output_tick: 0,
+        audio_cursor: Option.None,
+        audio_tracks: config.audio_tracks.clone(),
+        selected_audio: config.selected_audio,
+        last_presented: Option.None,
+        pending_discontinuity: true,
+        lead_fired: false,
+        loops: 0,
+        pending_events: [],
+    }
+    state
+}
+
+pub fn MediaPlayback.position(m: MediaPlayback) -> FrameIndex {
+    FrameIndex.new(m.frame_of(m.units))
+}
+
+pub fn MediaPlayback.playable_end(m: MediaPlayback) -> FrameIndex {
+    FrameIndex.new(m.end_frame())
+}
+
+pub fn MediaPlayback.loop_count(m: MediaPlayback) -> u64 { m.loops }
+
+pub fn MediaPlayback.trim(m: MediaPlayback) -> (FrameIndex, Option<FrameIndex>) {
+    (
+        FrameIndex.new(m.trim_in),
+        match m.trim_out {
+            .Some(out) => Option.Some(FrameIndex.new(out)),
+            .None => Option.None,
+        },
+    )
+}
+
+pub fn MediaPlayback.audio_tracks(m: MediaPlayback) -> Vec<AudioTrack> { m.audio_tracks.clone() }
+
+pub fn MediaPlayback.selected_audio(m: MediaPlayback) -> Option<u32> { m.selected_audio }
+
+pub fn MediaPlayback.live_edge_offset(m: MediaPlayback) -> u64 { m.live_edge_offset }
+
+pub fn MediaPlayback.available_frames(m: MediaPlayback) -> u64 { m.available }
+
+pub fn MediaPlayback.is_complete(m: MediaPlayback) -> bool { m.complete }
+
+pub fn MediaPlayback.frames_per_tick(m: MediaPlayback) -> (u64, u64) {
+    (m.step_units, m.denominator)
+}
+
+pub fn MediaPlayback.position_time(m: MediaPlayback) -> RationalSeconds {
+    let numerator = m.units.saturating_mul(m.source_rate.den)
+    let denominator = m.denominator.saturating_mul(m.source_rate.num)
+    match RationalSeconds.new(numerator, denominator) {
+        .Some(seconds) => seconds,
+        .None => RationalSeconds { numerator: 0, denominator: 1 },
+    }
+}
+
+pub fn MediaPlayback.play(mut m: MediaPlayback) {
+    match m.state {
+        .Playing | .Waiting => {},
+        .Paused => { m.state = .Playing },
+        .Stopped | .Ended => {
+            if m.state == .Ended || m.frame_of(m.units) >= m.end_frame() {
+                reposition(mut m, m.trim_in)
+            }
+            m.state = .Playing
+        },
+    }
+}
+
+pub fn MediaPlayback.pause(mut m: MediaPlayback) {
+    if m.state == .Playing || m.state == .Waiting { m.state = .Paused }
+}
+
+pub fn MediaPlayback.stop(mut m: MediaPlayback) {
+    m.state = .Stopped
+    reposition(mut m, m.trim_in)
+}
+
+pub fn MediaPlayback.seek(mut m: MediaPlayback, frame: FrameIndex) -> () fails { MediaControlError } {
+    let end = m.end_frame()
+    if frame.value < m.trim_in || frame.value >= end {
+        fail MediaControlError.SeekOutOfRange {
+            requested: frame.value,
+            start: m.trim_in,
+            end,
+        }
+    }
+    reposition(mut m, frame.value)
+    match m.state {
+        .Ended => { m.state = .Paused },
+        .Waiting => { m.state = .Playing },
+        .Stopped | .Playing | .Paused => {},
+    }
+    m.pending_events.push(MediaEvent.Seeked { frame })
+}
+
+pub fn MediaPlayback.seek_time(mut m: MediaPlayback, time: RationalSeconds) -> () fails { MediaControlError } {
+    let num = time.numerator.saturating_mul(m.source_rate.num)
+    let den = time.denominator.saturating_mul(m.source_rate.den)
+    if den == 0 { fail MediaControlError.TimelineOverflow }
+    let frame = num / den
+    m.seek(FrameIndex.new(frame))?
+}
+
+pub fn MediaPlayback.set_trim(
+    mut m: MediaPlayback,
+    in_frame: FrameIndex,
+    out_frame: Option<FrameIndex>,
+) -> () fails { MediaControlError } {
+    match out_frame {
+        .Some(out) => {
+            if in_frame >= out {
+                fail MediaControlError.InvalidTrim { in_frame: in_frame.value, out_frame: out.value }
+            }
+            if m.complete && out.value > m.available {
+                fail MediaControlError.TrimBeyondSource { out_frame: out.value, frames: m.available }
+            }
+        },
+        .None => {},
+    }
+    if m.complete && in_frame.value >= m.available {
+        fail MediaControlError.TrimBeyondSource { out_frame: in_frame.value, frames: m.available }
+    }
+    m.trim_in = in_frame.value
+    m.trim_out = match out_frame {
+        .Some(out) => Option.Some(out.value),
+        .None => Option.None,
+    }
+    let current = m.frame_of(m.units)
+    let outside = current < m.trim_in || match m.trim_out {
+        .Some(out) => current >= out,
+        .None => false,
+    }
+    if outside { reposition(mut m, m.trim_in) }
+    m.lead_fired = false
+}
+
+pub fn MediaPlayback.clear_trim(mut m: MediaPlayback) {
+    m.trim_in = 0
+    m.trim_out = Option.None
+    m.lead_fired = false
+}
+
+pub fn MediaPlayback.set_rate(mut m: MediaPlayback, rate: PlaybackRate) -> () fails { MediaControlError } {
+    let fraction = step_fraction(rate, m.source_rate, m.output_rate)?
+    if m.denominator == 0 || (fraction.1 != 0 && m.units > 18_446_744_073_709_551_615 / fraction.1) {
+        fail MediaControlError.TimelineOverflow
+    }
+    let units = (m.units * fraction.1) / m.denominator
+    m.rate = rate
+    m.step_units = fraction.0
+    m.denominator = fraction.1
+    m.units = units
+    m.audio_cursor = Option.None
+    m.pending_events.push(MediaEvent.RateChanged {
+        numerator: rate.numerator,
+        denominator: rate.denominator,
+    })
+}
+
+pub fn MediaPlayback.set_end_action(mut m: MediaPlayback, action: MediaEndAction) {
+    m.end_action = action
+}
+
+pub fn MediaPlayback.set_end_trigger_lead(mut m: MediaPlayback, lead: Option<u64>) {
+    m.end_trigger_lead = lead
+    m.lead_fired = false
+}
+
+pub fn MediaPlayback.set_audio_policy(mut m: MediaPlayback, policy: AudioSpeedPolicy) {
+    m.audio_policy = policy
+}
+
+pub fn MediaPlayback.set_live_edge_offset(mut m: MediaPlayback, frames: u64) {
+    m.live_edge_offset = frames
+}
+
+pub fn MediaPlayback.select_audio_track(mut m: MediaPlayback, stream_index: Option<u32>) -> () fails { MediaControlError } {
+    match stream_index {
+        .Some(index) => {
+            let found = false
+            for track in m.audio_tracks {
+                if track.stream_index == index { found = true }
+            }
+            if !found { fail MediaControlError.UnknownAudioTrack { index } }
+        },
+        .None => {},
+    }
+    if m.selected_audio != stream_index {
+        m.pending_events.push(MediaEvent.AudioTrackChanged {
+            from: m.selected_audio,
+            to: stream_index,
+        })
+        m.selected_audio = stream_index
+        m.audio_cursor = Option.None
+    }
+}
+
+pub fn MediaPlayback.update_source(
+    mut m: MediaPlayback,
+    available_frames: u64,
+    complete: bool,
+) -> () fails { MediaControlError } {
+    if available_frames < m.available {
+        fail MediaControlError.SourceTruncated {
+            previous_frames: m.available,
+            frames: available_frames,
+        }
+    }
+    if m.complete && available_frames != m.available {
+        fail MediaControlError.CompletedSourceChanged {
+            frames: m.available,
+            reported: available_frames,
+        }
+    }
+    if available_frames > m.available {
+        m.pending_events.push(MediaEvent.SourceGrew { available_frames })
+    }
+    if complete && !m.complete {
+        m.pending_events.push(MediaEvent.SourceCompleted { frames: available_frames })
+    }
+    m.available = available_frames
+    m.complete = complete
+}
+
+pub fn MediaPlayback.tick(mut m: MediaPlayback) -> MediaTick {
+    let events: Vec<MediaEvent> = m.pending_events.clone()
+    m.pending_events = []
+    let output_tick = m.output_tick
+    m.output_tick = m.output_tick.saturating_add(1)
+    let end = m.end_frame()
+    let current = m.frame_of(m.units)
+    if m.state == .Waiting && current < end {
+        m.state = .Playing
+        events.push(MediaEvent.LiveEdgeResumed { frame: FrameIndex.new(current) })
+    }
+    let presented: Option<FrameIndex> = if end > m.trim_in {
+        let clamped = if current < m.trim_in { m.trim_in } else if current > end - 1 { end - 1 } else { current }
+        Option.Some(FrameIndex.new(clamped))
+    } else {
+        Option.None
+    }
+    let output_samples = m.output_samples(output_tick)
+    let pending_discontinuity = m.pending_discontinuity
+    m.pending_discontinuity = false
+    let audio = if m.state == .Playing && presented != Option.None {
+        let plan = m.audio_plan(output_samples, end)
+        m.advance(end, mut events)
+        plan
+    } else {
+        if m.state == .Playing { m.state = .Waiting }
+        m.audio_cursor = Option.None
+        m.silence(output_samples)
+    }
+    let discontinuity = pending_discontinuity || match (m.last_presented, presented) {
+        (.Some(previous), .Some(frame)) => frame.value < previous,
+        (.None, .Some(_)) => true,
+        _ => false,
+    }
+    let repeated = !discontinuity && presented != Option.None && m.last_presented == match presented {
+        .Some(frame) => Option.Some(frame.value),
+        .None => Option.None,
+    }
+    let dropped_frames = match (discontinuity, m.last_presented, presented) {
+        (false, .Some(previous), .Some(frame)) if frame.value > previous + 1 => frame.value - previous - 1,
+        _ => 0,
+    }
+    match presented {
+        .Some(frame) => { m.last_presented = Option.Some(frame.value) },
+        .None => { if pending_discontinuity { m.pending_discontinuity = true } },
+    }
+    MediaTick {
+        output_tick,
+        frame: presented,
+        repeated,
+        dropped_frames,
+        discontinuity,
+        state: m.state,
+        audio,
+        events,
+    }
+}
+
+priv fn MediaPlayback.advance(mut m: MediaPlayback, end: u64, mut events: Vec<MediaEvent>) {
+    let end_is_final = m.end_is_final()
+    m.units = m.units.saturating_add(m.step_units)
+    let next = m.frame_of(m.units)
+    match m.end_trigger_lead {
+        .Some(lead) if end_is_final && !m.lead_fired && end.saturating_sub(next) <= lead => {
+            m.lead_fired = true
+            events.push(MediaEvent.EndTrigger { remaining_frames: end.saturating_sub(next) })
+        },
+        _ => {},
+    }
+    if next < end { return }
+    if !end_is_final {
+        m.state = .Waiting
+        events.push(MediaEvent.LiveEdgeReached { frame: FrameIndex.new(end) })
+        return
+    }
+    events.push(MediaEvent.Ended { action: m.end_action })
+    m.audio_cursor = Option.None
+    m.lead_fired = false
+    match m.end_action {
+        .Loop => {
+            let start = m.trim_in * m.denominator
+            let length = (end - m.trim_in) * m.denominator
+            if length > 0 {
+                m.units = start + (m.units - start) % length
+            }
+            m.loops = m.loops.saturating_add(1)
+            m.pending_discontinuity = true
+            events.push(MediaEvent.Looped { count: m.loops })
+        },
+        .Stop => {
+            m.state = .Stopped
+            reposition(mut m, m.trim_in)
+        },
+        .HoldLastFrame => {
+            m.state = .Ended
+            if end > 0 { m.units = (end - 1) * m.denominator }
+        },
+        .ClearToBlack => {
+            m.state = .Ended
+            m.units = end * m.denominator
+        },
+        .AutoAdvance => {
+            m.state = .Ended
+            m.units = end * m.denominator
+        },
+    }
+}
+
+priv fn MediaPlayback.audio_plan(mut m: MediaPlayback, output_samples: Option<(u32, u32)>, end: u64) -> AudioPlan {
+    let track: u32 = match m.selected_audio {
+        .Some(value) => value,
+        .None => return AudioPlan.None,
+    }
+    let samples: u32 = match output_samples {
+        .Some(value) => value.0,
+        .None => return AudioPlan.None,
+    }
+    let sample_rate: u32 = match output_samples {
+        .Some(value) => value.1,
+        .None => return AudioPlan.None,
+    }
+    let limit = sample_at(m, end * m.denominator, sample_rate)
+    if m.rate.is_normal() {
+        let start = match m.audio_cursor {
+            .Some(cursor) => cursor,
+            .None => sample_at(m, m.units, sample_rate),
+        }
+        let next = start.saturating_add(samples.to_u64())
+        m.audio_cursor = Option.Some(next)
+        let end_sample = if limit > start { std.num.min<u64>(next, limit) } else { start }
+        return AudioPlan.Source {
+            track,
+            start_sample: start,
+            end_sample,
+            output_samples: samples,
+            resample: false,
+        }
+    }
+    m.audio_cursor = Option.None
+    match m.audio_policy {
+        .Mute => AudioPlan.Silence { track, output_samples: samples },
+        .Resample => {
+            let start = sample_at(m, m.units, sample_rate)
+            let finish_raw = sample_at(m, m.units.saturating_add(m.step_units), sample_rate)
+            let finish = if finish_raw > limit { limit } else { finish_raw }
+            let end_sample = if finish < start { start } else { finish }
+            AudioPlan.Source {
+                track,
+                start_sample: start,
+                end_sample,
+                output_samples: samples,
+                resample: true,
+            }
+        },
+    }
+}
+
+priv fn MediaPlayback.silence(m: MediaPlayback, output_samples: Option<(u32, u32)>) -> AudioPlan {
+    match (m.selected_audio, output_samples) {
+        (.Some(track), .Some(rate)) => AudioPlan.Silence { track, output_samples: rate.0 },
+        _ => AudioPlan.None,
+    }
+}
+
+priv fn MediaPlayback.output_samples(m: MediaPlayback, tick: u64) -> Option<(u32, u32)> {
+    let selected = match m.selected_audio {
+        .Some(index) => index,
+        .None => return Option.None,
+    }
+    let sample_rate: u32 = 0
+    let found = false
+    for track in m.audio_tracks {
+        if track.stream_index == selected {
+            sample_rate = track.sample_rate
+            found = true
+        }
+    }
+    if !found { return Option.None }
+    let sr = sample_rate.to_u64()
+    let out_num = m.output_rate.num
+    let out_den = m.output_rate.den
+    let boundary_a = ((tick.saturating_add(1)).saturating_mul(sr).saturating_mul(out_den)) / out_num
+    let boundary_b = (tick.saturating_mul(sr).saturating_mul(out_den)) / out_num
+    let samples = boundary_a.saturating_sub(boundary_b)
+    let capped = if samples > 4_294_967_295 { 4_294_967_295 } else { samples }
+    Option.Some((capped.to_u32(), sample_rate))
+}
+
+priv fn sample_at(m: MediaPlayback, units: u64, sample_rate: u32) -> u64 {
+    let numerator = units
+        .saturating_mul(sample_rate.to_u64())
+        .saturating_mul(m.source_rate.den)
+    let denominator = m.denominator.saturating_mul(m.source_rate.num)
+    if denominator == 0 { return 0 }
+    numerator / denominator
+}
+
+priv fn MediaPlayback.frame_of(m: MediaPlayback, units: u64) -> u64 {
+    if m.denominator == 0 { return 0 }
+    units / m.denominator
+}
+
+priv fn reposition(mut m: MediaPlayback, frame: u64) {
+    m.units = frame.saturating_mul(m.denominator)
+    m.pending_discontinuity = true
+    m.audio_cursor = Option.None
+    m.lead_fired = false
+}
+
+priv fn MediaPlayback.live_edge(m: MediaPlayback) -> u64 {
+    if m.complete {
+        m.available
+    } else {
+        m.available.saturating_sub(m.live_edge_offset)
+    }
+}
+
+priv fn MediaPlayback.end_frame(m: MediaPlayback) -> u64 {
+    let edge = m.live_edge()
+    match m.trim_out {
+        .Some(out) => std.num.min<u64>(out, edge),
+        .None => edge,
+    }
+}
+
+priv fn MediaPlayback.end_is_final(m: MediaPlayback) -> bool {
+    if m.complete { return true }
+    match m.trim_out {
+        .Some(out) => out <= m.live_edge(),
+        .None => false,
+    }
+}
+
+priv fn step_fraction(
+    rate: PlaybackRate,
+    source: freemix.types.FrameRate,
+    output: freemix.types.FrameRate,
+) -> (u64, u64) fails { MediaControlError } {
+    let numerator = rate.numerator * source.num * output.den
+    let denominator = rate.denominator * source.den * output.num
+    let divisor = gcd_u64(numerator, denominator)
+    if divisor == 0 { fail MediaControlError.TimelineOverflow }
+    (numerator / divisor, denominator / divisor)
+}
+
+/// Linear resample of one channel plane to exactly `output_len` samples.
+pub fn resample_linear(input: Vec<f32>, output_len: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if output_len == 0 { return out }
+    if input.len() == 0 {
+        for _ in 0..output_len { out.push(0.0) }
+        return out
+    }
+    if input.len() == output_len {
+        for value in input { out.push(value) }
+        return out
+    }
+    let input_len = input.len()
+    for index in 0..output_len {
+        let scaled = index * input_len
+        let whole = scaled / output_len
+        let remainder = scaled % output_len
+        let left_idx = std.num.min<u64>(whole, input_len - 1)
+        let right_idx = std.num.min<u64>(whole + 1, input_len - 1)
+        let left = input[left_idx]
+        let right = input[right_idx]
+        let fraction = (remainder.to_f64() / output_len.to_f64()).to_f32()
+        out.push((right - left) * fraction + left)
+    }
+    out
+}

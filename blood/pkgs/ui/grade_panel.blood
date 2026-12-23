@@ -1,0 +1,627 @@
+/// Colour grading editor draft state: scalar parameters, wheels, presets,
+/// LUT selection, gesture-scoped undo/redo, A/B slots and authority sync.
+namespace freemix.ui
+
+pub const GRADE_UNDO_LIMIT: u64 = 100
+
+@derive(Copy, Eq, Show)
+pub enum GradeEditorParam {
+    Temperature
+    Tint
+    Exposure
+    Contrast
+    Pivot
+    Saturation
+    WheelMaster(freemix.color.WheelKind)
+    LutStrength
+}
+
+pub const GRADE_SIMPLE_PARAMS: [GradeEditorParam; 5] = [
+    GradeEditorParam.Exposure,
+    GradeEditorParam.Contrast,
+    GradeEditorParam.Saturation,
+    GradeEditorParam.Temperature,
+    GradeEditorParam.Tint,
+]
+
+fn grade_symmetric(bound: i16) -> (i32, i32) {
+    (-bound.to_i32(), bound.to_i32())
+}
+
+pub fn grade_param_range(param: GradeEditorParam) -> (i32, i32) {
+    match param {
+        .Temperature | .Tint => grade_symmetric(freemix.color.MAX_WHITE_BALANCE),
+        .Exposure => grade_symmetric(freemix.color.MAX_EXPOSURE_MILLISTOPS),
+        .Contrast => grade_symmetric(freemix.color.MAX_CONTRAST_AMOUNT),
+        .Pivot => (0, freemix.color.MAX_PIVOT_BP.to_i32()),
+        .Saturation => (0, freemix.color.MAX_SATURATION_PERMILLE.to_i32()),
+        .WheelMaster(_) => grade_symmetric(freemix.color.MAX_WHEEL_MASTER),
+        .LutStrength => (0, freemix.color.MAX_LUT_STRENGTH_PERMILLE.to_i32()),
+    }
+}
+
+pub fn grade_param_default(param: GradeEditorParam) -> i32 {
+    match param {
+        .Pivot => 5_000,
+        .Saturation => 1_000,
+        .LutStrength => 1_000,
+        _ => 0,
+    }
+}
+
+pub fn grade_param_get(param: GradeEditorParam, grade: freemix.color.Grade) -> i32 {
+    match param {
+        .Temperature => grade.white_balance.temperature.to_i32(),
+        .Tint => grade.white_balance.tint.to_i32(),
+        .Exposure => grade.exposure_millistops.to_i32(),
+        .Contrast => grade.contrast.amount.to_i32(),
+        .Pivot => grade.contrast.pivot_bp.to_i32(),
+        .Saturation => grade.saturation_permille.to_i32(),
+        .WheelMaster(kind) => match kind {
+            .Lift => grade.wheels.lift.master.to_i32(),
+            .Gamma => grade.wheels.gamma.master.to_i32(),
+            .Gain => grade.wheels.gain.master.to_i32(),
+            .Offset => grade.wheels.offset.master.to_i32(),
+        },
+        .LutStrength => match grade.lut {
+            .Some(lut) => lut.strength_permille.to_i32(),
+            .None => 0,
+        },
+    }
+}
+
+/// Writes a clamped scalar value into the grade.
+pub fn grade_param_set(param: GradeEditorParam, grade: freemix.color.Grade, value: i32) -> freemix.color.Grade {
+    let range = grade_param_range(param)
+    let clamped = ui_clamp_i32(value, range.0, range.1)
+    let signed = clamped.to_i16()
+    let unsigned = clamped.to_u16()
+    let next = grade.clone()
+    match param {
+        .Temperature => {
+            next.white_balance.temperature = signed
+            next
+        }
+        .Tint => {
+            next.white_balance.tint = signed
+            next
+        }
+        .Exposure => {
+            next.exposure_millistops = signed
+            next
+        }
+        .Contrast => {
+            next.contrast.amount = signed
+            next
+        }
+        .Pivot => {
+            next.contrast.pivot_bp = unsigned
+            next
+        }
+        .Saturation => {
+            next.saturation_permille = unsigned
+            next
+        }
+        .WheelMaster(kind) => {
+            match kind {
+                .Lift => { next.wheels.lift.master = signed }
+                .Gamma => { next.wheels.gamma.master = signed }
+                .Gain => { next.wheels.gain.master = signed }
+                .Offset => { next.wheels.offset.master = signed }
+            }
+            next
+        }
+        .LutStrength => {
+            match next.lut {
+                .Some(lut) => {
+                    next.lut = .Some(freemix.color.GradeLut {
+                        asset_uri: lut.asset_uri.clone(),
+                        strength_permille: unsigned,
+                    })
+                }
+                .None => {}
+            }
+            next
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GradeEditorSection {
+    WhiteBalance
+    Exposure
+    Contrast
+    Saturation
+    Wheel(freemix.color.WheelKind)
+    Wheels
+    Lut
+    All
+}
+
+pub fn grade_section_reset(section: GradeEditorSection, grade: freemix.color.Grade) -> freemix.color.Grade {
+    let identity = freemix.color.Grade.identity()
+    let next = grade.clone()
+    match section {
+        .WhiteBalance => {
+            next.white_balance = identity.white_balance
+            next
+        }
+        .Exposure => {
+            next.exposure_millistops = 0
+            next
+        }
+        .Contrast => {
+            next.contrast = identity.contrast
+            next
+        }
+        .Saturation => {
+            next.saturation_permille = 1_000
+            next
+        }
+        .Wheel(kind) => {
+            match kind {
+                .Lift => { next.wheels.lift = freemix.color.Wheel.neutral() }
+                .Gamma => { next.wheels.gamma = freemix.color.Wheel.neutral() }
+                .Gain => { next.wheels.gain = freemix.color.Wheel.neutral() }
+                .Offset => { next.wheels.offset = freemix.color.Wheel.neutral() }
+            }
+            next
+        }
+        .Wheels => {
+            next.wheels = identity.wheels
+            next
+        }
+        .Lut => {
+            next.lut = .None
+            next
+        }
+        .All => {
+            let enabled = next.enabled
+            let reset = freemix.color.Grade.identity()
+            let out = reset.clone()
+            out.enabled = enabled
+            out
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GradePanelError {
+    Invalid
+    NothingToUndo
+    NothingToRedo
+    GestureActive
+    NoGesture
+    EmptyClipboard
+    EmptySlot(u8)
+    UnknownPreset
+}
+
+fn grade_is_valid(grade: freemix.color.Grade) -> bool {
+    try {
+        let _ = freemix.color.Grade.validate(grade.clone())?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+/// Local draft grade with bounded snapshot undo/redo and compare slots.
+@derive(Eq)
+pub struct GradeEditorDocument {
+    pub saved: freemix.color.Grade,
+    pub draft: freemix.color.Grade,
+    pub base_revision: u64,
+    pub generation: u64,
+    pub undo: Vec<freemix.color.Grade>,
+    pub redo: Vec<freemix.color.Grade>,
+    pub gesture: Option<freemix.color.Grade>,
+    pub clipboard: Option<freemix.color.Grade>,
+    pub slots: Vec<Option<freemix.color.Grade>>,
+    pub active_slot: u8,
+    pub selected_preset: Option<str>,
+    pub selected_lut: Option<str>,
+}
+
+pub fn GradeEditorDocument.new(grade: freemix.color.Grade, base_revision: u64) -> GradeEditorDocument {
+    let slots: Vec<Option<freemix.color.Grade>> = [Option.None, Option.None]
+    GradeEditorDocument {
+        saved: grade.clone(),
+        draft: grade.clone(),
+        base_revision,
+        generation: 0,
+        undo: [],
+        redo: [],
+        gesture: .None,
+        clipboard: .None,
+        slots,
+        active_slot: 0,
+        selected_preset: .None,
+        selected_lut: .None,
+    }
+}
+
+pub fn GradeEditorDocument.is_dirty(doc: GradeEditorDocument) -> bool {
+    doc.draft != doc.saved
+}
+
+pub fn GradeEditorDocument.can_undo(doc: GradeEditorDocument) -> bool {
+    doc.gesture is .None && doc.undo.len() > 0
+}
+
+pub fn GradeEditorDocument.can_redo(doc: GradeEditorDocument) -> bool {
+    doc.gesture is .None && doc.redo.len() > 0
+}
+
+pub fn GradeEditorDocument.is_bypassed(doc: GradeEditorDocument) -> bool {
+    !doc.draft.enabled
+}
+
+fn grade_push_undo(doc: GradeEditorDocument, before: freemix.color.Grade) -> GradeEditorDocument {
+    let base = doc.clone()
+    let undo: Vec<freemix.color.Grade> = Vec.with_capacity(doc.undo.len() + 1)
+    for entry in doc.undo.clone() {
+        undo.push(entry.clone())
+    }
+    undo.push(before.clone())
+    while undo.len() > GRADE_UNDO_LIMIT {
+        let _ = std.Vec.try_remove(mut undo, 0u64)
+    }
+    GradeEditorDocument { undo, redo: [], ..base }
+}
+
+fn grade_commit_change(doc: GradeEditorDocument, next: freemix.color.Grade) -> GradeEditorDocument {
+    if next == doc.draft {
+        return doc.clone()
+    }
+    let with_undo = grade_push_undo(doc.clone(), doc.draft.clone())
+    let next_gen = with_undo.generation + 1
+    let base = with_undo.clone()
+    GradeEditorDocument {
+        draft: next.clone(),
+        generation: next_gen,
+        selected_preset: .None,
+        ..base
+    }
+}
+
+pub fn grade_set_param(
+    doc: GradeEditorDocument,
+    param: GradeEditorParam,
+    value: i32,
+) -> Result<GradeEditorDocument, GradePanelError> {
+    if doc.gesture is .Some(_) {
+        return Result.Err(GradePanelError.GestureActive)
+    }
+    let next = grade_param_set(param, doc.draft.clone(), value)
+    if !grade_is_valid(next.clone()) {
+        return Result.Err(GradePanelError.Invalid)
+    }
+    Result.Ok(grade_commit_change(doc, next))
+}
+
+pub fn grade_reset_param(doc: GradeEditorDocument, param: GradeEditorParam) -> Result<GradeEditorDocument, GradePanelError> {
+    grade_set_param(doc, param, grade_param_default(param))
+}
+
+pub fn grade_reset_section(
+    doc: GradeEditorDocument,
+    section: GradeEditorSection,
+) -> Result<GradeEditorDocument, GradePanelError> {
+    if doc.gesture is .Some(_) {
+        return Result.Err(GradePanelError.GestureActive)
+    }
+    let next = grade_section_reset(section, doc.draft.clone())
+    if !grade_is_valid(next.clone()) {
+        return Result.Err(GradePanelError.Invalid)
+    }
+    Result.Ok(grade_commit_change(doc, next))
+}
+
+pub fn grade_begin_gesture(doc: GradeEditorDocument) -> Result<GradeEditorDocument, GradePanelError> {
+    if doc.gesture is .Some(_) {
+        return Result.Err(GradePanelError.GestureActive)
+    }
+    let base = doc.clone()
+    Result.Ok(GradeEditorDocument { gesture: .Some(doc.draft.clone()), ..base })
+}
+
+pub fn grade_update_gesture_param(
+    doc: GradeEditorDocument,
+    param: GradeEditorParam,
+    value: i32,
+) -> Result<GradeEditorDocument, GradePanelError> {
+    if doc.gesture is .None {
+        return Result.Err(GradePanelError.NoGesture)
+    }
+    let next = grade_param_set(param, doc.draft.clone(), value)
+    if !grade_is_valid(next.clone()) {
+        return Result.Err(GradePanelError.Invalid)
+    }
+    let base = doc.clone()
+    Result.Ok(GradeEditorDocument {
+        draft: next,
+        generation: doc.generation + 1,
+        selected_preset: .None,
+        ..base
+    })
+}
+
+pub fn grade_commit_gesture(doc: GradeEditorDocument) -> Result<GradeEditorDocument, GradePanelError> {
+    let before = match doc.gesture {
+        .Some(value) => value.clone(),
+        .None => return Result.Err(GradePanelError.NoGesture),
+    }
+    let base = doc.clone()
+    let cleared = GradeEditorDocument { gesture: .None, ..base }
+    if before != doc.draft {
+        let with_undo = grade_push_undo(cleared.clone(), before)
+        let base2 = with_undo.clone()
+        return Result.Ok(GradeEditorDocument { generation: doc.generation + 1, ..base2 })
+    }
+    Result.Ok(cleared)
+}
+
+pub fn grade_cancel_gesture(doc: GradeEditorDocument) -> Result<GradeEditorDocument, GradePanelError> {
+    let before = match doc.gesture {
+        .Some(value) => value.clone(),
+        .None => return Result.Err(GradePanelError.NoGesture),
+    }
+    let base = doc.clone()
+    Result.Ok(GradeEditorDocument {
+        draft: before,
+        gesture: .None,
+        generation: doc.generation + 1,
+        ..base
+    })
+}
+
+pub fn grade_set_lut(
+    doc: GradeEditorDocument,
+    lut: Option<freemix.color.GradeLut>,
+) -> Result<GradeEditorDocument, GradePanelError> {
+    if doc.gesture is .Some(_) {
+        return Result.Err(GradePanelError.GestureActive)
+    }
+    let next_grade = doc.draft.clone()
+    next_grade.lut = lut.clone()
+    if !grade_is_valid(next_grade.clone()) {
+        return Result.Err(GradePanelError.Invalid)
+    }
+    let next = grade_commit_change(doc.clone(), next_grade)
+    let selected: Option<str> = match lut {
+        .Some(value) => Option.Some(value.asset_uri.clone()),
+        .None => Option.None,
+    }
+    let base = next.clone()
+    let updated = GradeEditorDocument { selected_lut: selected, ..base }
+    Result.Ok(updated)
+}
+
+pub fn grade_set_bypass(doc: GradeEditorDocument, bypass: bool) -> Result<GradeEditorDocument, GradePanelError> {
+    if doc.gesture is .Some(_) {
+        return Result.Err(GradePanelError.GestureActive)
+    }
+    let next_grade = doc.draft.clone()
+    next_grade.enabled = !bypass
+    Result.Ok(grade_commit_change(doc, next_grade))
+}
+
+pub fn grade_apply_preset(doc: GradeEditorDocument, preset_id: str) -> Result<GradeEditorDocument, GradePanelError> {
+    if doc.gesture is .Some(_) {
+        return Result.Err(GradePanelError.GestureActive)
+    }
+    let preset = match freemix.color.builtin_preset(preset_id.clone()) {
+        .Some(p) => p,
+        .None => return Result.Err(GradePanelError.UnknownPreset),
+    }
+    let next_grade = preset.grade.clone()
+    let lut = doc.draft.lut.clone()
+    let enabled = doc.draft.enabled
+    next_grade.lut = lut
+    next_grade.enabled = enabled
+    if !grade_is_valid(next_grade.clone()) {
+        return Result.Err(GradePanelError.Invalid)
+    }
+    let next = grade_commit_change(doc.clone(), next_grade)
+    let base = next.clone()
+    let updated = GradeEditorDocument { selected_preset: Option.Some(preset.id.clone()), ..base }
+    Result.Ok(updated)
+}
+
+pub fn grade_set_wheel(
+    doc: GradeEditorDocument,
+    kind: freemix.color.WheelKind,
+    wheel: freemix.color.Wheel,
+) -> Result<GradeEditorDocument, GradePanelError> {
+    if doc.gesture is .Some(_) {
+        return Result.Err(GradePanelError.GestureActive)
+    }
+    let next_grade = doc.draft.clone()
+    match kind {
+        .Lift => { next_grade.wheels.lift = wheel }
+        .Gamma => { next_grade.wheels.gamma = wheel }
+        .Gain => { next_grade.wheels.gain = wheel }
+        .Offset => { next_grade.wheels.offset = wheel }
+    }
+    if !grade_is_valid(next_grade.clone()) {
+        return Result.Err(GradePanelError.Invalid)
+    }
+    Result.Ok(grade_commit_change(doc, next_grade))
+}
+
+pub fn grade_undo(doc: GradeEditorDocument) -> Result<GradeEditorDocument, GradePanelError> {
+    if doc.gesture is .Some(_) {
+        return Result.Err(GradePanelError.GestureActive)
+    }
+    if doc.undo.len() == 0 {
+        return Result.Err(GradePanelError.NothingToUndo)
+    }
+    let previous = doc.undo[doc.undo.len() - 1].clone()
+    let base = doc.clone()
+    let undo: Vec<freemix.color.Grade> = Vec.with_capacity(doc.undo.len() - 1)
+    let i: u64 = 0
+    while i + 1 < doc.undo.len() {
+        undo.push(doc.undo[i].clone())
+        i += 1
+    }
+    let redo: Vec<freemix.color.Grade> = Vec.with_capacity(doc.redo.len() + 1)
+    for entry in doc.redo.clone() {
+        redo.push(entry.clone())
+    }
+    redo.push(doc.draft.clone())
+    Result.Ok(GradeEditorDocument {
+        draft: previous,
+        undo,
+        redo,
+        generation: doc.generation + 1,
+        selected_preset: .None,
+        ..base
+    })
+}
+
+pub fn grade_redo(doc: GradeEditorDocument) -> Result<GradeEditorDocument, GradePanelError> {
+    if doc.gesture is .Some(_) {
+        return Result.Err(GradePanelError.GestureActive)
+    }
+    if doc.redo.len() == 0 {
+        return Result.Err(GradePanelError.NothingToRedo)
+    }
+    let next = doc.redo[doc.redo.len() - 1].clone()
+    let base = doc.clone()
+    let redo: Vec<freemix.color.Grade> = Vec.with_capacity(doc.redo.len() - 1)
+    let i: u64 = 0
+    while i + 1 < doc.redo.len() {
+        redo.push(doc.redo[i].clone())
+        i += 1
+    }
+    let undo: Vec<freemix.color.Grade> = Vec.with_capacity(doc.undo.len() + 1)
+    for entry in doc.undo.clone() {
+        undo.push(entry.clone())
+    }
+    undo.push(doc.draft.clone())
+    Result.Ok(GradeEditorDocument {
+        draft: next,
+        undo,
+        redo,
+        generation: doc.generation + 1,
+        selected_preset: .None,
+        ..base
+    })
+}
+
+pub fn grade_copy(doc: GradeEditorDocument) -> GradeEditorDocument {
+    let base = doc.clone()
+    GradeEditorDocument { clipboard: .Some(doc.draft.clone()), ..base }
+}
+
+pub fn grade_paste(doc: GradeEditorDocument) -> Result<GradeEditorDocument, GradePanelError> {
+    if doc.gesture is .Some(_) {
+        return Result.Err(GradePanelError.GestureActive)
+    }
+    let clip = match doc.clipboard {
+        .Some(value) => value.clone(),
+        .None => return Result.Err(GradePanelError.EmptyClipboard),
+    }
+    if !grade_is_valid(clip.clone()) {
+        return Result.Err(GradePanelError.Invalid)
+    }
+    Result.Ok(grade_commit_change(doc, clip))
+}
+
+pub fn grade_save_slot(doc: GradeEditorDocument, slot: u8) -> Result<GradeEditorDocument, GradePanelError> {
+    if slot > 1 {
+        return Result.Err(GradePanelError.EmptySlot(slot))
+    }
+    let base = doc.clone()
+    let slots: Vec<Option<freemix.color.Grade>> = Vec.with_capacity(2)
+    let i: u64 = 0
+    while i < 2 {
+        if i == slot.to_u64() {
+            slots.push(Option.Some(doc.draft.clone()))
+        } else {
+            slots.push(doc.slots[i].clone())
+        }
+        i += 1
+    }
+    Result.Ok(GradeEditorDocument { slots, ..base })
+}
+
+pub fn grade_recall_slot(doc: GradeEditorDocument, slot: u8) -> Result<GradeEditorDocument, GradePanelError> {
+    if slot > 1 {
+        return Result.Err(GradePanelError.EmptySlot(slot))
+    }
+    let stored = match doc.slots[slot.to_u64()].clone() {
+        .Some(grade) => grade,
+        .None => return Result.Err(GradePanelError.EmptySlot(slot)),
+    }
+    let base = doc.clone()
+    Result.Ok(GradeEditorDocument {
+        active_slot: slot,
+        draft: stored,
+        generation: doc.generation + 1,
+        selected_preset: .None,
+        ..base
+    })
+}
+
+pub fn grade_reset_from_authority(
+    doc: GradeEditorDocument,
+    grade: freemix.color.Grade,
+    revision: u64,
+) -> GradeEditorDocument {
+    let next = GradeEditorDocument.new(grade, revision)
+    next.selected_preset = doc.selected_preset.clone()
+    next.selected_lut = doc.selected_lut.clone()
+    next
+}
+
+pub fn grade_mark_saved(doc: GradeEditorDocument, revision: u64) -> GradeEditorDocument {
+    let base = doc.clone()
+    GradeEditorDocument {
+        saved: doc.draft.clone(),
+        base_revision: revision,
+        generation: doc.generation + 1,
+        ..base
+    }
+}
+
+pub fn grade_matching_preset_id(doc: GradeEditorDocument) -> Option<str> {
+    let presets = freemix.color.builtin_presets()
+    let i: u64 = 0
+    while i < presets.len() {
+        let preset = presets[i].clone()
+        if preset.grade == doc.draft {
+            return Option.Some(preset.id.clone())
+        }
+        i += 1
+    }
+    Option.None
+}
+
+/// Puck offset in the unit disc for a wheel: x right, y up.
+pub fn wheel_puck_offset(wheel: freemix.color.Wheel) -> (f64, f64) {
+    let radius = freemix.color.MAX_WHEEL_RADIUS.to_f64()
+    (wheel.x.to_f64() / radius, wheel.y.to_f64() / radius)
+}
+
+/// Wheel direction for a puck at unit-disc offset, clamped to the disc and
+/// rounded so the result always validates.
+pub fn wheel_direction_from_offset(x: f64, y: f64) -> (i16, i16) {
+    let u = if std.f64.is_finite(x) { x } else { 0.0 }
+    let v = if std.f64.is_finite(y) { y } else { 0.0 }
+    let length = std.f64.hypot(u, v)
+    if length > 1.0 {
+        u = u / length
+        v = v / length
+    }
+    let radius = freemix.color.MAX_WHEEL_RADIUS.to_f64()
+    let px = std.f64.round(u * radius).to_i64()
+    let py = std.f64.round(v * radius).to_i64()
+    let bound = freemix.color.MAX_WHEEL_RADIUS.to_i64() * freemix.color.MAX_WHEEL_RADIUS.to_i64()
+    while px * px + py * py > bound {
+        if px > 0 { px -= 1 } else if px < 0 { px += 1 }
+        if py > 0 { py -= 1 } else if py < 0 { py += 1 }
+    }
+    (px.to_i16(), py.to_i16())
+}

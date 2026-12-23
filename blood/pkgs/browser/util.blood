@@ -1,0 +1,202 @@
+namespace freemix.browser
+
+priv fn is_ascii_digit_b(byte: u8) -> bool {
+    byte >= 48u8 && byte <= 57u8
+}
+
+priv fn is_ascii_alpha_b(byte: u8) -> bool {
+    (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8)
+}
+
+priv fn is_ascii_alnum_b(byte: u8) -> bool {
+    is_ascii_alpha_b(byte) || is_ascii_digit_b(byte)
+}
+
+/// Lowercases ASCII letters.
+pub fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        let lowered = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        out.push_byte(lowered)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Borrows a byte range and copies it into an owned string.
+pub fn slice_owned(text: str, from: u64, to: u64) -> str {
+    let bytes: [u8] = text
+    let start = if from < bytes.len() { from } else { bytes.len() }
+    let end = if to < bytes.len() { to } else { bytes.len() }
+    let out = std.bytes.Bytes.with_capacity(if end > start { end - start } else { 0 })
+    let i = start
+    while i < end {
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn find_byte_from(text: str, needle: u8, from: u64) -> Option<u64> {
+    let bytes: [u8] = text
+    let i = from
+    while i < bytes.len() {
+        if bytes[i] == needle { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn find_byte(text: str, needle: u8) -> Option<u64> {
+    find_byte_from(text, needle, 0u64)
+}
+
+pub fn find_sub_from(text: str, needle: str, from: u64) -> Option<u64> {
+    let hay: [u8] = text
+    let ndl: [u8] = needle
+    if ndl.len() == 0 { return .Some(from) }
+    if hay.len() < ndl.len() { return .None }
+    let limit = hay.len() - ndl.len()
+    let i = from
+    while i <= limit {
+        let ok: bool = true
+        let j: u64 = 0
+        while j < ndl.len() {
+            if hay[i + j] != ndl[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn find_ignore_case_bytes(text: str, needle: str, from: u64) -> Option<u64> {
+    let hay: [u8] = text
+    let ndl: [u8] = needle
+    if ndl.len() == 0 { return .Some(from) }
+    if hay.len() < ndl.len() { return .None }
+    let limit = hay.len() - ndl.len()
+    let i = from
+    while i <= limit {
+        let ok: bool = true
+        let j: u64 = 0
+        while j < ndl.len() {
+            let a = hay[i + j]
+            let b = ndl[j]
+            let al = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+            let bl = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if al != bl {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn trim_trailing_dots(text: str) -> str {
+    let bytes: [u8] = text
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1u64] == 46u8 {
+        end -= 1u64
+    }
+    slice_owned(text, 0u64, end)
+}
+
+/// Splits an absolute URL scheme from its remainder (`http://x` ->
+/// `("http", "//x")`), matching `contract::split_scheme`.
+pub fn split_scheme(url: str) -> Option<(str, str)> {
+    let colon = match find_byte(url, 58u8) {
+        .Some(index) => index
+        .None => return .None
+    }
+    if colon == 0u64 { return .None }
+    let bytes: [u8] = url
+    if !is_ascii_alpha_b(bytes[0]) { return .None }
+    let i: u64 = 1u64
+    while i < colon {
+        let b = bytes[i]
+        let ok = is_ascii_alnum_b(b) || b == 43u8 || b == 45u8 || b == 46u8
+        if !ok { return .None }
+        i += 1u64
+    }
+    .Some((slice_owned(url, 0u64, colon), slice_owned(url, colon + 1u64, url.len())))
+}
+
+pub fn split_char(text: str, delimiter: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if bytes[i] == delimiter {
+            out.push(slice_owned(text, start, i))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(slice_owned(text, start, n))
+    out
+}
+
+pub fn strip_prefix_opt(text: str, prefix: str) -> Option<str> {
+    if text.len() < prefix.len() { return .None }
+    let i: u64 = 0
+    let hay: [u8] = text
+    let pre: [u8] = prefix
+    while i < pre.len() {
+        if hay[i] != pre[i] { return .None }
+        i += 1u64
+    }
+    .Some(slice_owned(text, pre.len(), text.len()))
+}
+
+pub fn strip_suffix_opt(text: str, suffix: str) -> Option<str> {
+    if text.len() < suffix.len() { return .None }
+    let hay: [u8] = text
+    let suf: [u8] = suffix
+    let offset = text.len() - suffix.len()
+    let i: u64 = 0
+    while i < suf.len() {
+        if hay[offset + i] != suf[i] { return .None }
+        i += 1u64
+    }
+    .Some(slice_owned(text, 0u64, offset))
+}
+
+pub fn parse_u64_opt(text: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(text)?) } catch { _ => .None }
+}
+
+pub fn parse_u16_opt(text: str) -> Option<u16> {
+    match parse_u64_opt(text) {
+        .Some(value) => if value <= 65535u64 { .Some(value.to_u16()) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn parse_u32_opt(text: str) -> Option<u32> {
+    match parse_u64_opt(text) {
+        .Some(value) => if value <= 4_294_967_295u64 { .Some(value.to_u32()) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn parse_i64_opt(text: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(text)?) } catch { _ => .None }
+}
+
+pub fn parse_f32_opt(text: str) -> Option<f32> {
+    try { .Some(std.num.parse_f32(text)?) } catch { _ => .None }
+}

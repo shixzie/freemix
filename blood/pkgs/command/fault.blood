@@ -1,0 +1,142 @@
+namespace freemix.command
+
+/// Longest `FaultDetail.message`, in UTF-8 bytes.
+pub const MAX_FAULT_MESSAGE_BYTES: u64 = 256
+
+/// Whether a Unicode scalar is a Rust `char::is_control` character
+/// (C0 controls U+0000..U+001F and C1 controls U+007F..U+009F).
+pub fn scalar_is_control(c: u32) -> bool {
+    c <= 0x1F || (c >= 0x7F && c <= 0x9F)
+}
+
+/// Whether a Unicode scalar is Unicode White_Space (used by `trim`).
+pub fn scalar_is_whitespace(c: u32) -> bool {
+    if c == 0x20 || (c >= 0x09 && c <= 0x0D) || c == 0x85 || c == 0xA0 || c == 0x1680 {
+        return true
+    }
+    if c >= 0x2000 && c <= 0x200A {
+        return true
+    }
+    c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn scalar_width(c: u32) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+priv fn trim_scalar_whitespace(text: str) -> str {
+    if text.len() == 0 {
+        return ""
+    }
+    let start: u64 = text.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    for c: u32 in text.chars() {
+        let w = scalar_width(c)
+        if !scalar_is_whitespace(c) {
+            if start == text.len() {
+                start = at
+            }
+            end = at + w
+        }
+        at += w
+    }
+    if start == text.len() {
+        return ""
+    }
+    let piece: view str = text[start..end]
+    piece.to_owned()
+}
+
+/// `text` made one line of at most `MAX_FAULT_MESSAGE_BYTES`: control
+/// characters (newlines included) become spaces, surrounding whitespace is
+/// trimmed, and a longer text is cut at a character boundary.
+pub fn bound_fault_message(text: str) -> str {
+    let out = ""
+    let started = false
+    let keep: u64 = 0
+    for c: u32 in text.chars() {
+        let normalized: u32 = if scalar_is_control(c) { 0x20 } else { c }
+        let ws = scalar_is_whitespace(normalized)
+        if !started && ws {
+            // drop leading whitespace
+        } else {
+            started = true
+            out.push_scalar(normalized)
+            if !ws {
+                keep = out.len()
+            }
+        }
+    }
+    let bounded = if keep < out.len() {
+        let piece: view str = out[0..keep]
+        piece.to_owned()
+    } else {
+        out
+    }
+    if bounded.len() <= MAX_FAULT_MESSAGE_BYTES {
+        return bounded
+    }
+    let end = bounded.floor_char_boundary(MAX_FAULT_MESSAGE_BYTES)
+    let cut: view str = bounded[0..end]
+    trim_scalar_whitespace(cut.to_owned())
+}
+
+/// The refusal that ended a deferred run or cue: the typed reason (when
+/// present) and one bounded English line, never blank.
+@derive(Eq, Hash, Show, std.Json)
+pub struct FaultDetail {
+    pub reason: Option<RefusalReason>,
+    pub message: str,
+}
+
+/// Builds a fault detail with `message` bounded; a message that bounds to
+/// nothing falls back to the reason's English text, or to a generic line.
+pub fn FaultDetail.new(reason: Option<RefusalReason>, message: str) -> FaultDetail {
+    let bounded = bound_fault_message(message)
+    let final_message = if bounded.len() == 0 {
+        let fallback = match reason {
+            .Some(r) => RefusalReason.message(r),
+            .None => "the action was refused",
+        }
+        bound_fault_message(fallback)
+    } else {
+        bounded
+    }
+    FaultDetail { reason: reason.clone(), message: final_message }
+}
+
+/// The detail of a refusal: its typed reason and its message.
+pub fn FaultDetail.of(rejection: Rejection) -> FaultDetail {
+    FaultDetail.new(rejection.reason.clone(), rejection.message)
+}
+
+/// Whether `message` is a valid fault message: not empty, at most
+/// `MAX_FAULT_MESSAGE_BYTES`, no control characters, and no leading or
+/// trailing whitespace.
+pub fn FaultDetail.message_is_valid(message: str) -> bool {
+    if message.len() == 0 || message.len() > MAX_FAULT_MESSAGE_BYTES {
+        return false
+    }
+    if trim_scalar_whitespace(message) != message {
+        return false
+    }
+    for c: u32 in message.chars() {
+        if scalar_is_control(c) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether the detail is valid: its message is valid and its reason (when
+/// present) has a canonical refusal token.
+pub fn FaultDetail.is_valid(detail: FaultDetail) -> bool {
+    if !FaultDetail.message_is_valid(detail.message) {
+        return false
+    }
+    match detail.reason {
+        .None => true,
+        .Some(reason) => RefusalReason.token(reason) is .Some(_),
+    }
+}

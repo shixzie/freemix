@@ -1,0 +1,283 @@
+namespace freemix_studio_main
+
+pub const STUDIO_CONSOLE_VERSION: str = "0.1.0"
+pub const DEFAULT_STUDIO_URL: str = "http://127.0.0.1:9000"
+pub const STUDIO_MAX_PORT: u64 = 65_535
+
+/// Argument parse failure (exit code 2, usage hint on stderr).
+@derive(Eq, Show)
+pub struct StudioUsageError {
+    pub message: str,
+}
+
+/// Parsed operator console command line (arguments exclude argv[0]).
+@derive(Eq, Show)
+pub enum StudioCliCommand {
+    Help
+    Version
+    Run(StudioCliOptions)
+}
+
+/// Operator console connection and session options.
+@derive(Eq, Show)
+pub struct StudioCliOptions {
+    pub url: str,
+    pub token: Option<str>,
+    pub demo: bool,
+    pub once: Option<str>,
+    pub role: freemix.protocol.Role,
+}
+
+pub fn StudioCliOptions.default() -> StudioCliOptions {
+    StudioCliOptions {
+        url: DEFAULT_STUDIO_URL.clone(),
+        token: .None,
+        demo: false,
+        once: .None,
+        role: freemix.protocol.Role.Operator,
+    }
+}
+
+/// Validates and normalizes a daemon base URL (`http(s)://host[:port]`, no path).
+pub fn validate_base_url(raw: str) -> Result<str, str> {
+    let text: str = std.text.trim(raw.clone())
+    if text.len == 0u64 {
+        return Result.Err("URL must not be empty")
+    }
+    let is_http: bool = text.starts_with("http://")
+    let is_https: bool = text.starts_with("https://")
+    if !is_http && !is_https {
+        return Result.Err("URL must start with http:// or https://")
+    }
+    let rest: str = if is_http {
+        text[7u64..text.len].clone()
+    } else {
+        text[8u64..text.len].clone()
+    }
+    let end: u64 = rest.len
+    // A trailing slash is harmless; strip it. Any other path is rejected.
+    while end > 0u64 && std.text.byte(rest, end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let authority: str = rest[0u64..end].clone()
+    if authority.len == 0u64 {
+        return Result.Err("URL is missing a host")
+    }
+    for i in 0u64..authority.len {
+        let b: u8 = std.text.byte(authority, i)
+        if b == '/' {
+            return Result.Err("URL must be a base origin without a path")
+        }
+        if b <= 32u8 || b >= 127u8 || b == '?' || b == '#' || b == '@' {
+            return Result.Err("URL contains an invalid character")
+        }
+    }
+    let host: str = ""
+    let port_text: Option<str> = .None
+    if authority.starts_with("[") {
+        let close: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < authority.len {
+            if close is .None && std.text.byte(authority, i) == ']' {
+                close = .Some(i)
+            }
+            i += 1u64
+        }
+        match close {
+            .None => return Result.Err("invalid bracketed IPv6 host in URL"),
+            .Some(at) => {
+                if at <= 1u64 {
+                    return Result.Err("URL is missing a host")
+                }
+                host = authority[1u64..at].clone()
+                if at + 1u64 < authority.len {
+                    if std.text.byte(authority, at + 1u64) != ':' {
+                        return Result.Err("invalid characters after bracketed host in URL")
+                    }
+                    port_text = .Some(authority[at + 2u64..authority.len].clone())
+                    if at + 2u64 >= authority.len {
+                        return Result.Err("URL is missing a port after `:`")
+                    }
+                }
+            },
+        }
+    } else {
+        let colon: Option<u64> = .None
+        let i: u64 = 0u64
+        while i < authority.len {
+            if std.text.byte(authority, i) == ':' {
+                if colon is .Some(_) {
+                    return Result.Err("unbracketed IPv6 hosts are not supported in --url")
+                }
+                colon = .Some(i)
+            }
+            i += 1u64
+        }
+        match colon {
+            .None => {
+                host = authority.clone()
+            },
+            .Some(at) => {
+                host = authority[0u64..at].clone()
+                port_text = .Some(authority[at + 1u64..authority.len].clone())
+                if at + 1u64 >= authority.len {
+                    return Result.Err("URL is missing a port after `:`")
+                }
+            },
+        }
+    }
+    if host.len == 0u64 {
+        return Result.Err("URL is missing a host")
+    }
+    match port_text {
+        .None => (),
+        .Some(text_port) => {
+            let port = try {
+                std.num.parse_u64(text_port.clone())?
+            } catch {
+                _ => return Result.Err("invalid port `${text_port}`: expected 1..=65535"),
+            }
+            if port < 1u64 || port > STUDIO_MAX_PORT {
+                return Result.Err("invalid port ${port}: expected 1..=65535")
+            }
+        },
+    }
+    let scheme: str = if is_http { "http://" } else { "https://" }
+    Result.Ok("${scheme}${authority}")
+}
+
+pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError } {
+    let url: str = DEFAULT_STUDIO_URL.clone()
+    let token: Option<str> = .None
+    let demo: bool = false
+    let once: Option<str> = .None
+    let role: freemix.protocol.Role = .Operator
+    let at: u64 = 0u64
+    while at < args.len() {
+        let arg: str = args[at].clone()
+        if arg == "--help" || arg == "-h" {
+            return StudioCliCommand.Help
+        }
+        if arg == "--version" || arg == "-V" {
+            return StudioCliCommand.Version
+        }
+        if arg == "--url" {
+            if at + 1u64 >= args.len() {
+                fail StudioUsageError { message: "missing value for --url" }
+            }
+            let raw: str = args[at + 1u64].clone()
+            match validate_base_url(raw.clone()) {
+                .Ok(normalized) => { url = normalized },
+                .Err(reason) => fail StudioUsageError { message: "invalid --url `${raw}`: ${reason}" },
+            }
+            at += 2u64
+        } else if arg == "--token" {
+            if at + 1u64 >= args.len() {
+                fail StudioUsageError { message: "missing value for --token" }
+            }
+            let value: str = args[at + 1u64].clone()
+            if value.trim().is_empty() {
+                fail StudioUsageError { message: "--token must not be blank" }
+            }
+            token = .Some(value.clone())
+            at += 2u64
+        } else if arg == "--role" {
+            if at + 1u64 >= args.len() {
+                fail StudioUsageError { message: "missing value for --role" }
+            }
+            let raw: str = args[at + 1u64].clone()
+            match freemix.protocol.Role.from_token(raw.clone()) {
+                .Some(parsed) => { role = parsed },
+                .None => fail StudioUsageError {
+                    message: "invalid --role `${raw}`: expected viewer, graphics, audio, replay, operator, or admin"
+                },
+            }
+            at += 2u64
+        } else if arg == "--demo" || arg == "--sim" {
+            demo = true
+            at += 1u64
+        } else if arg == "--once" {
+            if at + 1u64 >= args.len() {
+                fail StudioUsageError { message: "missing command line for --once" }
+            }
+            let line: str = ""
+            let k: u64 = at + 1u64
+            while k < args.len() {
+                if line.len > 0u64 { line.push(" ") }
+                line.push(args[k].clone())
+                k += 1u64
+            }
+            if line.trim().is_empty() {
+                fail StudioUsageError { message: "--once command line must not be blank" }
+            }
+            once = .Some(line.clone())
+            at = args.len()
+        } else {
+            fail StudioUsageError { message: "unexpected argument `${arg}` (use --help for usage)" }
+        }
+    }
+    if demo && once is .Some(_) {
+        fail StudioUsageError { message: "--demo/--sim cannot be combined with --once" }
+    }
+    StudioCliCommand.Run(StudioCliOptions { url, token, demo, once, role })
+}
+
+pub fn version_text() -> str {
+    "freemix-studio ${STUDIO_CONSOLE_VERSION} (Blood operator console)"
+}
+
+pub fn help_text() -> str {
+    let out: str = ""
+    out.push("FreeMix Studio operator console (pure Blood)\n\n")
+    out.push("Usage:\n")
+    out.push("  freemix-studio [OPTIONS]\n")
+    out.push("  freemix-studio --once <command-line> [OPTIONS]\n")
+    out.push("  freemix-studio --demo [--token <token>]\n")
+    out.push("  freemix-studio --help\n")
+    out.push("  freemix-studio --version\n\n")
+    out.push("Connection options:\n")
+    out.push("  --url <base>       freemixd HTTP base URL [default: ${DEFAULT_STUDIO_URL}]\n")
+    out.push("  --token <token>    Bearer token sent as `Authorization: Bearer <token>`\n")
+    out.push("  --role <role>      viewer, graphics, audio, replay, operator, or admin\n")
+    out.push("                     [default: operator]\n\n")
+    out.push("Session options:\n")
+    out.push("  --demo, --sim      Run a scripted operator session against the in-memory\n")
+    out.push("                     daemon HTTP layer (no sockets, exits 0 when verified)\n")
+    out.push("  --once <cmd...>    Execute one operator command, print the outcome and\n")
+    out.push("                     status bar, then exit (0 ok, 1 refused/rejected, 2 usage)\n")
+    out.push("  -h, --help         Print this help\n")
+    out.push("  -V, --version      Print version\n\n")
+    out.push("Operator commands (interactive REPL or --once):\n")
+    out.push("  preview <input>    Select the Preview input (alias: select <input>)\n")
+    out.push("  cut                Cut Preview to Program\n")
+    out.push("  fade [ms]          Fade transition (default 1000 ms, mapped to frames)\n")
+    out.push("  transition <kind> [ms]\n")
+    out.push("                     Transition by kind (fade, wipe, slide, zoom, cube, ...)\n")
+    out.push("  ftb [on|off]       Toggle or set Fade-to-Black\n")
+    out.push("  overlay <ch> <input|off>\n")
+    out.push("                     Take an input on overlay channel 1..=8, or turn it off\n")
+    out.push("  status             Refresh /api/status and print the operator status bar\n")
+    out.push("  role <role>        Switch the session role locally (viewer/operator/...)\n")
+    out.push("  help               Show operator command help\n")
+    out.push("  quit, exit         Exit cleanly (EOF on stdin also exits 0)\n")
+    out.push("\nHTTP routes used against freemixd:\n")
+    out.push("  GET  /api/status, POST /api/switch/preview, POST /api/switch/cut,\n")
+    out.push("  POST /api/switch/transition, POST /api/overlays, GET /api?Function=FadeToBlack\n")
+    out
+}
+
+pub fn operator_help_text() -> str {
+    let out: str = ""
+    out.push("Operator commands:\n")
+    out.push("  preview <input> | select <input>   select Preview input by numeric id\n")
+    out.push("  cut                                cut Preview to Program\n")
+    out.push("  fade [ms]                          fade transition (default 1000 ms)\n")
+    out.push("  transition <kind> [ms]             timed transition (fade, wipe, slide, zoom, cube, ...)\n")
+    out.push("  ftb [on|off]                       fade-to-black toggle or explicit target\n")
+    out.push("  overlay <1..8> <input|off>         take a source on an overlay channel or turn it off\n")
+    out.push("  status                             refresh daemon status\n")
+    out.push("  role <viewer|graphics|audio|replay|operator|admin>\n")
+    out.push("  help                               this help\n")
+    out.push("  quit | exit                        leave the console\n")
+    out
+}

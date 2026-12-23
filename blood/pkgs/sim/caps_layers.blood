@@ -1,0 +1,171 @@
+/// Adapters that expose the deterministic simulated sources through the frozen
+/// `freemix.caps` services. `SimPipelineRig` bundles all layers for one-line
+/// `provide { freemix.sim.SimPipelineRig } { ... }` wiring.
+namespace freemix.sim
+
+/// `freemix.caps.VideoIn` backed by `SimVideoSource` frame generation.
+/// Each source keeps its own monotonic frame counter under a mutex.
+pub layer freemix.caps.VideoIn.FromSim: freemix.caps.VideoIn {
+    let next_by_source: std.sync.Mutex<Map<u64, u64>> = std.sync.Mutex.new(Map.new())
+
+    fn pull(source: u64) -> freemix.types.RawVideo fails { freemix.caps.SourceError } {
+        let n = next_by_source.with { mut m =>
+            let cur = m.lookup(source) ?? 0u64
+            m.insert(source, cur + 1u64)
+            cur
+        }
+        let rate = freemix.types.FPS_60
+        let frame: freemix.types.RawVideo = try {
+            sim_render_video_sized(n, rate, SIM_VIDEO_WIDTH, SIM_VIDEO_HEIGHT, source)?
+        } catch {
+            _ => fail freemix.caps.SourceError.Unavailable { source }
+        }
+        frame
+    }
+
+    fn count() -> u64 { 8u64 }
+}
+
+pub struct SimVideoTapState {
+    pub counts: Map<u64, u64>
+    pub last_pts: Map<u64, i64>
+    pub digests: Map<u64, u64>
+    pub invalid: u64
+}
+
+/// `freemix.caps.VideoOut` that validates raw RGBA8 frames and keeps exact
+/// count / last PTS / rolling digest per output.
+pub layer freemix.caps.VideoOut.SimTap: freemix.caps.VideoOut {
+    let state: std.sync.Mutex<SimVideoTapState> = std.sync.Mutex.new(SimVideoTapState {
+        counts: Map.new(),
+        last_pts: Map.new(),
+        digests: Map.new(),
+        invalid: 0u64,
+    })
+
+    fn present(output: u64, frame: freemix.types.RawVideo) fails { freemix.caps.SinkError } {
+        let dims = frame.format.dims
+        if dims.width == 0u64 || dims.height == 0u64 {
+            state.with { mut s => s.invalid += 1u64 }
+            fail freemix.caps.SinkError.InvalidFrame
+        }
+        let expected = frame.format.pixel.frame_bytes(dims)
+        if expected == 0u64 || frame.data.len() != expected {
+            state.with { mut s => s.invalid += 1u64 }
+            fail freemix.caps.SinkError.InvalidFrame
+        }
+        let d = sim_video_digest(frame)
+        state.with { mut s =>
+            let c = s.counts.lookup(output) ?? 0u64
+            s.counts.insert(output, c + 1u64)
+            s.last_pts.insert(output, frame.pts_ns)
+            let prev = s.digests.lookup(output) ?? SIM_FNV_OFFSET
+            s.digests.insert(output, sim_digest_combine(prev, d))
+        }
+    }
+
+    fn presented_count(output: u64) -> u64 {
+        state.with { mut s => s.counts.lookup(output) ?? 0u64 }
+    }
+
+    fn last_pts_ns(output: u64) -> i64 {
+        state.with { mut s => s.last_pts.lookup(output) ?? -1i64 }
+    }
+}
+
+pub struct SimAudioTapState {
+    pub played: u64
+    pub total_samples: u64
+    pub last_pts: i64
+    pub digest: u64
+    pub invalid: u64
+}
+
+/// `freemix.caps.AudioOut` that validates interleaved blocks and counts plus
+/// digests every played block.
+pub layer freemix.caps.AudioOut.SimTap: freemix.caps.AudioOut {
+    let state: std.sync.Mutex<SimAudioTapState> = std.sync.Mutex.new(SimAudioTapState {
+        played: 0u64,
+        total_samples: 0u64,
+        last_pts: -1i64,
+        digest: SIM_FNV_OFFSET,
+        invalid: 0u64,
+    })
+
+    fn play(block: freemix.types.RawAudio) fails { freemix.caps.SinkError } {
+        if block.channels == 0u64 || block.channels > SIM_MAX_CHANNELS {
+            state.with { mut s => s.invalid += 1u64 }
+            fail freemix.caps.SinkError.InvalidFrame
+        }
+        if block.sample_rate == 0u64 || block.sample_rate > SIM_MAX_SAMPLE_RATE_HZ {
+            state.with { mut s => s.invalid += 1u64 }
+            fail freemix.caps.SinkError.InvalidFrame
+        }
+        if block.samples.len() == 0u64 || block.samples.len() % block.channels != 0u64 {
+            state.with { mut s => s.invalid += 1u64 }
+            fail freemix.caps.SinkError.InvalidFrame
+        }
+        let i: u64 = 0
+        while i < block.samples.len() {
+            if !std.f32.is_finite(block.samples[i]) {
+                state.with { mut s => s.invalid += 1u64 }
+                fail freemix.caps.SinkError.InvalidFrame
+            }
+            i += 1u64
+        }
+        let d = sim_raw_audio_digest(block)
+        state.with { mut s =>
+            s.played += 1u64
+            s.total_samples += block.samples.len()
+            s.last_pts = block.pts_ns
+            s.digest = sim_digest_combine(s.digest, d)
+        }
+    }
+
+    fn blocks_played() -> u64 { state.with { mut s => s.played } }
+}
+
+/// One-line rig: simulated VideoIn, validating VideoOut and AudioOut taps.
+pub bundle SimPipelineRig = {
+    freemix.caps.VideoIn.FromSim,
+    freemix.caps.VideoOut.SimTap,
+    freemix.caps.AudioOut.SimTap,
+}
+
+/// Convenience helper: pull `count` frames from a simulated source through
+/// the `freemix.caps.VideoIn` service and present them through `VideoOut`.
+pub fn sim_pump_video(source: u64, output: u64, count: u64) -> u64 needs {
+    freemix.caps.VideoIn, freemix.caps.VideoOut
+} fails { freemix.caps.SourceError, freemix.caps.SinkError } {
+    let i: u64 = 0
+    while i < count {
+        let frame = freemix.caps.VideoIn.pull(source)?
+        freemix.caps.VideoOut.present(output, frame)?
+        i += 1u64
+    }
+    i
+}
+
+/// Convenience helper: generate `frames` of audio from a default simulated
+/// source and play them through `freemix.caps.AudioOut`.
+pub fn sim_pump_audio(
+    source: u64,
+    rate: freemix.types.FrameRate,
+    sample_rate: u64,
+    channels: u64,
+    frames: u64,
+) -> u64 needs { freemix.caps.AudioOut } fails { SimError, freemix.caps.SinkError } {
+    let src = SimAudioSource.default(source, rate, sample_rate, channels)?
+    let i: u64 = 0
+    while i < frames {
+        match src.next_event()? {
+            .Block(block) => {
+                freemix.caps.AudioOut.play(SimAudioBlock.to_raw(block))?
+            }
+            .Underrun { .. } => {}
+            .Disconnected { .. } => {}
+        }
+        i += 1u64
+    }
+    i
+}

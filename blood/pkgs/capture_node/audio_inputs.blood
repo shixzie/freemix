@@ -1,0 +1,860 @@
+namespace freemix.capture_node
+
+// Audio input routing, channel mapping, gain/mute, exact resampling clock
+// math, silent-audio fallback, and the microphone discovery/smoke diagnostics
+// ported from apps/freemix-capture-node/src/audio_inputs.rs.
+
+pub const AUDIO_MAX_CHANNELS: u64 = 32
+pub const AUDIO_MIN_SAMPLE_RATE: u64 = 8_000
+pub const AUDIO_MAX_SAMPLE_RATE: u64 = 192_000
+pub const AUDIO_MAX_BLOCK_FRAMES: u64 = 65_536
+pub const AUDIO_GAIN_MIN_MILLIDB: i64 = -96_000
+pub const AUDIO_GAIN_MAX_MILLIDB: i64 = 12_000
+pub const AUDIO_FORMAT_KIND: u64 = 2
+
+@derive(Eq, Show, std.Json)
+pub struct AudioDiagnosticError {
+    pub message: str
+}
+
+pub fn AudioDiagnosticError.message(error: AudioDiagnosticError) -> str {
+    error.message.clone()
+}
+
+priv fn audio_error(message: str) -> AudioDiagnosticError {
+    AudioDiagnosticError { message: message.clone() }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SilentAudioPolicy {
+    EmitSilence
+    Omit
+}
+
+pub fn SilentAudioPolicy.token(policy: SilentAudioPolicy) -> str {
+    match policy {
+        .EmitSilence => "silence"
+        .Omit => "omit",
+    }
+}
+
+pub fn SilentAudioPolicy.from_token(token: str) -> Option<SilentAudioPolicy> {
+    match token {
+        "silence" | "emit" | "emit-silence" => .Some(.EmitSilence)
+        "omit" | "none" => .Some(.Omit)
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct AudioChannelRoute {
+    pub source: u64
+    pub dest: u64
+    pub gain_permille: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AudioChannelMap {
+    pub output_channels: u64
+    pub routes: Vec<AudioChannelRoute>
+}
+
+pub fn AudioChannelMap.validate(
+    map: AudioChannelMap,
+    input_channels: u64,
+    output_channels: u64,
+) -> () fails { AudioDiagnosticError } {
+    if output_channels < 1u64 || output_channels > AUDIO_MAX_CHANNELS {
+        fail audio_error("audio output channel count ${output_channels} must be between 1 and ${AUDIO_MAX_CHANNELS}")
+    }
+    if map.output_channels != output_channels {
+        fail audio_error("audio channel map produces ${map.output_channels} channels but ${output_channels} were requested")
+    }
+    for route in map.routes {
+        if route.source >= input_channels {
+            fail audio_error("audio channel map source ${route.source} is outside ${input_channels} input channels")
+        }
+        if route.dest >= output_channels {
+            fail audio_error("audio channel map destination ${route.dest} is outside ${output_channels} output channels")
+        }
+        if route.gain_permille > 1_000u64 {
+            fail audio_error("audio channel map route gain ${route.gain_permille} permille exceeds 1000")
+        }
+    }
+}
+
+pub fn audio_map_direct(input_channels: u64, output_channels: u64) -> AudioChannelMap {
+    let routes: Vec<AudioChannelRoute> = []
+    let limit = if input_channels < output_channels { input_channels } else { output_channels }
+    let i: u64 = 0
+    while i < limit {
+        routes.push(AudioChannelRoute { source: i, dest: i, gain_permille: 1_000u64 })
+        i += 1u64
+    }
+    AudioChannelMap { output_channels, routes }
+}
+
+/// Folds every input channel into one mono output with equal summed weight
+/// (the last route carries the rounding remainder so weights total 1000).
+pub fn audio_map_mono_fold(input_channels: u64) -> AudioChannelMap {
+    let routes: Vec<AudioChannelRoute> = []
+    if input_channels == 0u64 {
+        return AudioChannelMap { output_channels: 1u64, routes }
+    }
+    let each = 1_000u64 / input_channels
+    let assigned: u64 = 0
+    let i: u64 = 0
+    while i < input_channels {
+        let weight = if i + 1u64 == input_channels {
+            1_000u64 - assigned
+        } else {
+            let w = if each > 1_000u64 { 1_000u64 } else { each }
+            assigned = assigned + w
+            w
+        }
+        routes.push(AudioChannelRoute { source: i, dest: 0u64, gain_permille: weight })
+        i += 1u64
+    }
+    AudioChannelMap { output_channels: 1u64, routes }
+}
+
+/// Folds a multichannel input to stereo: channels 0/1 map directly, extras
+/// fold at -6 dB (500 permille) alternating left/right. A mono input is
+/// duplicated to both outputs.
+pub fn audio_map_stereo_fold(input_channels: u64) -> AudioChannelMap {
+    let routes: Vec<AudioChannelRoute> = []
+    if input_channels == 0u64 {
+        return AudioChannelMap { output_channels: 2u64, routes }
+    }
+    if input_channels == 1u64 {
+        routes.push(AudioChannelRoute { source: 0u64, dest: 0u64, gain_permille: 1_000u64 })
+        routes.push(AudioChannelRoute { source: 0u64, dest: 1u64, gain_permille: 1_000u64 })
+        return AudioChannelMap { output_channels: 2u64, routes }
+    }
+    routes.push(AudioChannelRoute { source: 0u64, dest: 0u64, gain_permille: 1_000u64 })
+    routes.push(AudioChannelRoute { source: 1u64, dest: 1u64, gain_permille: 1_000u64 })
+    let i: u64 = 2u64
+    while i < input_channels {
+        routes.push(AudioChannelRoute {
+            source: i,
+            dest: i % 2u64,
+            gain_permille: 500u64,
+        })
+        i += 1u64
+    }
+    AudioChannelMap { output_channels: 2u64, routes }
+}
+
+pub fn audio_map_swap_stereo() -> AudioChannelMap {
+    let routes: Vec<AudioChannelRoute> = []
+    routes.push(AudioChannelRoute { source: 1u64, dest: 0u64, gain_permille: 1_000u64 })
+    routes.push(AudioChannelRoute { source: 0u64, dest: 1u64, gain_permille: 1_000u64 })
+    AudioChannelMap { output_channels: 2u64, routes }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct AudioMapPair {
+    pub source: u64
+    pub dest: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub enum AudioMappingSpec {
+    Direct
+    MonoFold
+    StereoFold
+    SwapStereo
+    Explicit { pairs: Vec<AudioMapPair> }
+}
+
+pub fn AudioMappingSpec.label(spec: AudioMappingSpec) -> str {
+    match spec {
+        .Direct => "direct",
+        .MonoFold => "mono",
+        .StereoFold => "stereo",
+        .SwapStereo => "swap",
+        .Explicit { pairs } => {
+            let out = "map:"
+            let first = true
+            for pair in pairs {
+                if !first {
+                    out.push(",")
+                }
+                out.push("${pair.source}>${pair.dest}")
+                first = false
+            }
+            out
+        }
+    }
+}
+
+pub fn AudioMappingSpec.output_channel_count(
+    spec: AudioMappingSpec,
+    requested: u64,
+) -> u64 {
+    match spec {
+        .MonoFold => 1u64
+        .StereoFold => 2u64
+        .SwapStereo => 2u64
+        .Direct => requested
+        .Explicit { .. } => requested
+    }
+}
+
+pub fn AudioMappingSpec.parse(text: str) -> AudioMappingSpec fails { AudioDiagnosticError } {
+    let trimmed = text.trim()
+    if trimmed == "direct" || trimmed == "passthrough" {
+        return AudioMappingSpec.Direct
+    }
+    if trimmed == "mono" || trimmed == "monofold" {
+        return AudioMappingSpec.MonoFold
+    }
+    if trimmed == "stereo" || trimmed == "stereofold" {
+        return AudioMappingSpec.StereoFold
+    }
+    if trimmed == "swap" || trimmed == "swapstereo" {
+        return AudioMappingSpec.SwapStereo
+    }
+    if !trimmed.starts_with("map:") {
+        fail audio_error("unknown audio mapping `${text}`; expected direct, mono, stereo, swap, or map:SRC>DST,...")
+    }
+    let body: str = trimmed[4u64..trimmed.len()].clone()
+    if body.len() == 0u64 {
+        fail audio_error("audio mapping `map:` needs at least one SRC>DST pair")
+    }
+    let pairs: Vec<AudioMapPair> = []
+    let used_dest = Set.new<u64>()
+    for item in body.split(",") {
+        let piece = item.trim()
+        if piece.len() == 0u64 {
+            fail audio_error("audio mapping contains an empty pair")
+        }
+        let pair = try {
+            std.text.split_once(piece, ">")?
+        } catch {
+            std.NotFound { .. } => fail audio_error("audio mapping pair `${piece}` must use SRC>DST"),
+        }
+        let source = match cn_parse_u64(pair.before) {
+            .Some(value) => value
+            .None => fail audio_error("audio mapping source `${pair.before}` is not an integer"),
+        }
+        let dest = match cn_parse_u64(pair.after) {
+            .Some(value) => value
+            .None => fail audio_error("audio mapping destination `${pair.after}` is not an integer"),
+        }
+        if source >= AUDIO_MAX_CHANNELS {
+            fail audio_error("audio mapping source ${source} exceeds ${AUDIO_MAX_CHANNELS} channels")
+        }
+        if dest >= AUDIO_MAX_CHANNELS {
+            fail audio_error("audio mapping destination ${dest} exceeds ${AUDIO_MAX_CHANNELS} channels")
+        }
+        if !used_dest.insert(dest) {
+            fail audio_error("audio mapping destination channel ${dest} is listed twice")
+        }
+        pairs.push(AudioMapPair { source, dest })
+    }
+    AudioMappingSpec.Explicit { pairs }
+}
+
+pub fn AudioMappingSpec.build(
+    spec: AudioMappingSpec,
+    input_channels: u64,
+    requested_output_channels: u64,
+) -> AudioChannelMap fails { AudioDiagnosticError } {
+    if input_channels < 1u64 || input_channels > AUDIO_MAX_CHANNELS {
+        fail audio_error("audio input channel count ${input_channels} must be between 1 and ${AUDIO_MAX_CHANNELS}")
+    }
+    match spec {
+        .Direct => {
+            let output = requested_output_channels
+            let map = audio_map_direct(input_channels, output)
+            map.validate(input_channels, output)?
+            map
+        }
+        .MonoFold => {
+            let map = audio_map_mono_fold(input_channels)
+            map.validate(input_channels, 1u64)?
+            map
+        }
+        .StereoFold => {
+            let map = audio_map_stereo_fold(input_channels)
+            map.validate(input_channels, 2u64)?
+            map
+        }
+        .SwapStereo => {
+            if input_channels < 2u64 {
+                fail audio_error("swap mapping requires at least two input channels")
+            }
+            let map = audio_map_swap_stereo()
+            map.validate(input_channels, 2u64)?
+            map
+        }
+        .Explicit { pairs } => {
+            let output = requested_output_channels
+            if output < 1u64 || output > AUDIO_MAX_CHANNELS {
+                fail audio_error("audio output channel count ${output} must be between 1 and ${AUDIO_MAX_CHANNELS}")
+            }
+            let routes: Vec<AudioChannelRoute> = []
+            for pair in pairs {
+                if pair.source >= input_channels {
+                    fail audio_error("audio mapping source ${pair.source} is outside ${input_channels} input channels")
+                }
+                if pair.dest >= output {
+                    fail audio_error("audio mapping destination ${pair.dest} is outside ${output} output channels")
+                }
+                routes.push(AudioChannelRoute {
+                    source: pair.source,
+                    dest: pair.dest,
+                    gain_permille: 1_000u64,
+                })
+            }
+            let map = AudioChannelMap { output_channels: output, routes }
+            map.validate(input_channels, output)?
+            map
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AudioMixConfig {
+    pub input_channels: u64
+    pub output_channels: u64
+    pub block_frames: u64
+    pub sample_rate: u64
+    pub output_sample_rate: u64
+    pub map: AudioChannelMap
+    pub gain_millidb: i64
+    pub muted: bool
+    pub silent_fallback: SilentAudioPolicy
+}
+
+pub fn AudioMixConfig.default_config() -> AudioMixConfig {
+    AudioMixConfig {
+        input_channels: 2u64,
+        output_channels: 2u64,
+        block_frames: 480u64,
+        sample_rate: 48_000u64,
+        output_sample_rate: 48_000u64,
+        map: audio_map_direct(2u64, 2u64),
+        gain_millidb: 0i64,
+        muted: false,
+        silent_fallback: .EmitSilence,
+    }
+}
+
+pub fn AudioMixConfig.validate(config: AudioMixConfig) -> () fails { AudioDiagnosticError } {
+    if config.input_channels < 1u64 || config.input_channels > AUDIO_MAX_CHANNELS {
+        fail audio_error("audio input channel count ${config.input_channels} must be between 1 and ${AUDIO_MAX_CHANNELS}")
+    }
+    if config.output_channels < 1u64 || config.output_channels > AUDIO_MAX_CHANNELS {
+        fail audio_error("audio output channel count ${config.output_channels} must be between 1 and ${AUDIO_MAX_CHANNELS}")
+    }
+    if config.block_frames < 1u64 || config.block_frames > AUDIO_MAX_BLOCK_FRAMES {
+        fail audio_error("audio block frames ${config.block_frames} must be between 1 and ${AUDIO_MAX_BLOCK_FRAMES}")
+    }
+    if config.sample_rate < AUDIO_MIN_SAMPLE_RATE || config.sample_rate > AUDIO_MAX_SAMPLE_RATE {
+        fail audio_error("audio sample rate ${config.sample_rate} must be between ${AUDIO_MIN_SAMPLE_RATE} and ${AUDIO_MAX_SAMPLE_RATE} Hz")
+    }
+    if config.output_sample_rate < AUDIO_MIN_SAMPLE_RATE || config.output_sample_rate > AUDIO_MAX_SAMPLE_RATE {
+        fail audio_error("audio output sample rate ${config.output_sample_rate} must be between ${AUDIO_MIN_SAMPLE_RATE} and ${AUDIO_MAX_SAMPLE_RATE} Hz")
+    }
+    if config.gain_millidb < AUDIO_GAIN_MIN_MILLIDB || config.gain_millidb > AUDIO_GAIN_MAX_MILLIDB {
+        fail audio_error("audio gain ${config.gain_millidb} millidB must be between ${AUDIO_GAIN_MIN_MILLIDB} and ${AUDIO_GAIN_MAX_MILLIDB}")
+    }
+    config.map.validate(config.input_channels, config.output_channels)?
+}
+
+pub fn AudioMixConfig.from_cli(
+    input_channels: u64,
+    requested_output_channels: u64,
+    block_frames: u64,
+    sample_rate: u64,
+    output_sample_rate: u64,
+    mapping: AudioMappingSpec,
+    gain_millidb: i64,
+    muted: bool,
+    silent_fallback: SilentAudioPolicy,
+) -> AudioMixConfig fails { AudioDiagnosticError } {
+    let output_channels = mapping.output_channel_count(requested_output_channels)
+    let map = mapping.build(input_channels, output_channels)?
+    let config = AudioMixConfig {
+        input_channels,
+        output_channels,
+        block_frames,
+        sample_rate,
+        output_sample_rate,
+        map,
+        gain_millidb,
+        muted,
+        silent_fallback,
+    }
+    config.validate()?
+    config
+}
+
+pub fn millidb_to_linear(millidb: i64) -> f32 {
+    std.f32.pow(10.0f32, millidb.to_f32() / 20_000.0f32)
+}
+
+pub fn clamp_audio(sample: f32) -> f32 {
+    if sample > 1.0f32 {
+        1.0f32
+    } else if sample < -1.0f32 {
+        -1.0f32
+    } else {
+        sample
+    }
+}
+
+pub fn apply_audio_gain(sample: f32, gain_millidb: i64, muted: bool) -> f32 {
+    if muted {
+        0.0f32
+    } else {
+        clamp_audio(sample * millidb_to_linear(gain_millidb))
+    }
+}
+
+pub fn apply_gain_block(
+    channels: Vec<Vec<f32>>,
+    gain_millidb: i64,
+    muted: bool,
+) -> Vec<Vec<f32>> {
+    let gain = if muted { 0.0f32 } else { millidb_to_linear(gain_millidb) }
+    let out: Vec<Vec<f32>> = []
+    for plane in channels {
+        let copy: Vec<f32> = []
+        for sample in plane {
+            copy.push(clamp_audio(sample * gain))
+        }
+        out.push(copy)
+    }
+    out
+}
+
+pub fn silent_audio_block(config: AudioMixConfig) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    let c: u64 = 0
+    while c < config.output_channels {
+        let plane: Vec<f32> = []
+        let i: u64 = 0
+        while i < config.block_frames {
+            plane.push(0.0f32)
+            i += 1u64
+        }
+        out.push(plane)
+        c += 1u64
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub enum RoutedAudio {
+    Emitted { channels: Vec<Vec<f32>>, silent: bool, frames: u64 }
+    Omitted
+}
+
+/// Routes an optional captured block into the configured output layout. A
+/// missing block follows `silent_fallback` (zero-filled block or omission).
+pub fn route_audio_block(
+    source: Option<Vec<Vec<f32>>>,
+    config: AudioMixConfig,
+) -> RoutedAudio fails { AudioDiagnosticError } {
+    config.validate()?
+    match source {
+        .None => match config.silent_fallback {
+            .EmitSilence => RoutedAudio.Emitted {
+                channels: silent_audio_block(config),
+                silent: true,
+                frames: config.block_frames,
+            },
+            .Omit => RoutedAudio.Omitted,
+        },
+        .Some(input) => {
+            if input.len() != config.input_channels {
+                fail audio_error("audio source has ${input.len()} channels; expected ${config.input_channels}")
+            }
+            let frames = input[0].len()
+            let plane_index: u64 = 1u64
+            while plane_index < input.len() {
+                if input[plane_index].len() != frames {
+                    fail audio_error("audio source plane ${plane_index} has ${input[plane_index].len()} frames; expected ${frames}")
+                }
+                plane_index += 1u64
+            }
+            if frames > AUDIO_MAX_BLOCK_FRAMES {
+                fail audio_error("audio block has ${frames} frames, exceeding ${AUDIO_MAX_BLOCK_FRAMES}")
+            }
+            let output: Vec<Vec<f32>> = []
+            let c: u64 = 0
+            while c < config.output_channels {
+                let plane: Vec<f32> = []
+                let i: u64 = 0
+                while i < frames {
+                    plane.push(0.0f32)
+                    i += 1u64
+                }
+                output.push(plane)
+                c += 1u64
+            }
+            let any_nonzero = false
+            let pc: u64 = 0
+            while pc < input.len() {
+                let i: u64 = 0
+                while i < frames {
+                    if input[pc][i] != 0.0f32 {
+                        any_nonzero = true
+                    }
+                    i += 1u64
+                }
+                pc += 1u64
+            }
+            let silent = config.muted || !any_nonzero
+            if !silent {
+                let master = millidb_to_linear(config.gain_millidb)
+                for route in config.map.routes {
+                    let gain = master * (route.gain_permille.to_f32() / 1000.0f32)
+                    let i: u64 = 0
+                    while i < frames {
+                        output[route.dest][i] = output[route.dest][i] + input[route.source][i] * gain
+                        i += 1u64
+                    }
+                }
+                let oc: u64 = 0
+                while oc < output.len() {
+                    let i: u64 = 0
+                    while i < frames {
+                        output[oc][i] = clamp_audio(output[oc][i])
+                        i += 1u64
+                    }
+                    oc += 1u64
+                }
+            }
+            RoutedAudio.Emitted { channels: output, silent, frames }
+        }
+    }
+}
+
+/// Exact rational block resampling counter with no accumulated drift.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ResampleClock {
+    pub source_rate: u64
+    pub target_rate: u64
+    pub remainder: u64
+}
+
+pub fn ResampleClock.new(source_rate: u64, target_rate: u64) -> ResampleClock fails { AudioDiagnosticError } {
+    if source_rate == 0u64 || target_rate == 0u64 {
+        fail audio_error("resample rates must be nonzero")
+    }
+    ResampleClock { source_rate, target_rate, remainder: 0u64 }
+}
+
+pub fn ResampleClock.advance(mut clock: ResampleClock, source_frames: u64) -> u64 {
+    if clock.source_rate == clock.target_rate {
+        return source_frames
+    }
+    let scaled = std.u64.saturating_mul(source_frames, clock.target_rate)
+    let total = std.u64.saturating_add(scaled, clock.remainder)
+    let out = total / clock.source_rate
+    clock.remainder = total % clock.source_rate
+    out
+}
+
+pub fn ResampleClock.reset(mut clock: ResampleClock) -> () {
+    clock.remainder = 0u64
+}
+
+pub fn audio_frame_count(sample_rate: u64, duration_ms: u64) -> u64 {
+    if sample_rate == 0u64 {
+        return 0u64
+    }
+    std.u64.saturating_mul(sample_rate, duration_ms) / 1000u64
+}
+
+pub fn audio_block_duration_ns(sample_rate: u64, frames: u64) -> u64 {
+    if sample_rate == 0u64 {
+        return 0u64
+    }
+    std.u64.saturating_mul(frames, 1_000_000_000u64) / sample_rate
+}
+
+pub fn audio_frame_aligned(frames: u64, alignment: u64) -> u64 {
+    if alignment == 0u64 {
+        return frames
+    }
+    let rem = frames % alignment
+    if rem == 0u64 {
+        frames
+    } else {
+        std.u64.saturating_add(frames, alignment - rem)
+    }
+}
+
+pub fn resampled_frame_count(source_frames: u64, source_rate: u64, target_rate: u64) -> u64 {
+    if source_rate == 0u64 {
+        return 0u64
+    }
+    std.u64.saturating_mul(source_frames, target_rate) / source_rate
+}
+
+// ---------------------------------------------------------------------------
+// Microphone discovery and smoke diagnostics
+// ---------------------------------------------------------------------------
+
+pub fn format_audio_inputs_report(
+    permission: freemix.io.IoPermissionState,
+    snapshot: freemix.io.IoDiscoverySnapshot,
+    platform: str,
+) -> str {
+    let report = "FREEMIX_CAPTURE_AUDIO_INPUTS\tv=1\tplatform=${platform}\tpermission=${cn_permission_label(permission)}\tsources=${snapshot.sources.len()}\n"
+    let index: u64 = 0u64
+    for source in snapshot.sources {
+        report.push("FREEMIX_CAPTURE_AUDIO_INPUT\tv=1\tindex=${index}\tsource_id=${source.id}\tdevice_id=${source.device_id}\tstable_key=${cn_encode_report_field(source.stable_key)}\tformats=${source.capabilities.formats.len()}\tname=${cn_encode_report_field(source.name)}\n")
+        index += 1u64
+    }
+    report
+}
+
+@derive(Eq, Show)
+pub struct AudioSmokePlan {
+    pub stable_key: str
+    pub source_id: u64
+    pub device_id: u64
+    pub source_name: str
+    pub sample_rate: u32
+    pub channels: u8
+    pub format: freemix.io.IoFormat
+    pub open_options: freemix.io.IoOpenOptions
+    pub blocks: u64
+    pub timeout_ms: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct AudioSmokeMetrics {
+    pub requested_blocks: u64
+    pub received_blocks: u64
+    pub received_samples: u64
+    pub acquisition_elapsed_ms: u64
+    pub first_sequence: u64
+    pub last_sequence: u64
+    pub first_pts_ns: i64
+    pub last_pts_ns: i64
+    pub queue_overruns: u64
+    pub queue_peak: u64
+    pub peak_abs: f32
+}
+
+pub fn validate_audio_smoke_bounds(blocks: u64, timeout_ms: u64) -> () fails { AudioDiagnosticError } {
+    if blocks < 1u64 || blocks > MAX_AUDIO_SMOKE_BLOCKS {
+        fail audio_error("audio block count ${blocks} must be between 1 and ${MAX_AUDIO_SMOKE_BLOCKS}")
+    }
+    if timeout_ms < MIN_CAMERA_SMOKE_TIMEOUT_MS || timeout_ms > MAX_CAMERA_SMOKE_TIMEOUT_MS {
+        fail audio_error("audio acquisition timeout ${timeout_ms} must be between ${MIN_CAMERA_SMOKE_TIMEOUT_MS} and ${MAX_CAMERA_SMOKE_TIMEOUT_MS} ms")
+    }
+}
+
+pub fn plan_audio_smoke(
+    config: AudioSmokeConfig,
+    snapshot: freemix.io.IoDiscoverySnapshot,
+) -> AudioSmokePlan fails { AudioDiagnosticError } {
+    validate_audio_smoke_bounds(config.blocks, config.timeout_ms)?
+    if !cn_snapshot_permission(snapshot).is_granted() {
+        fail audio_error("microphone permission is not granted; run `freemix-capture-node audio-inputs --request-permission` from an interactive desktop session")
+    }
+    let source: Option<freemix.io.IoSourceDescriptor> = .None
+    for candidate in snapshot.sources {
+        if candidate.stable_key == config.stable_key {
+            source = .Some(candidate.clone())
+        }
+    }
+    let .Some(descriptor) = source else {
+        fail audio_error("audio source stable key `${config.stable_key}` is unavailable; discovery returned ${snapshot.sources.len()} sources")
+    }
+    if config.sample_rate == 0u32 {
+        fail audio_error("audio sample rate must be positive")
+    }
+    let format: Option<freemix.io.IoFormat> = .None
+    for candidate in descriptor.capabilities.formats {
+        if candidate.kind == AUDIO_FORMAT_KIND
+            && candidate.width == config.sample_rate.to_u64()
+            && candidate.height == config.channels.to_u64()
+        {
+            format = .Some(candidate.clone())
+        }
+    }
+    let .Some(exact_format) = format else {
+        fail audio_error("audio format ${config.sample_rate} Hz/${config.channels} channels was not advertised for the selected stable key")
+    }
+    if descriptor.capabilities.clocks.len() == 0u64 {
+        fail audio_error("audio source has no advertised clock")
+    }
+    let clock_domain = descriptor.capabilities.clocks[0u64].domain
+    let memory_domain = if descriptor.capabilities.memory_domains.len() > 0u64 {
+        descriptor.capabilities.memory_domains[0u64]
+    } else {
+        1u64
+    }
+    let open_options = freemix.io.IoOpenOptions {
+        format: exact_format,
+        clock_domain,
+        memory_domain,
+        queue_capacity: 16u64,
+        signal_loss: freemix.io.IoSignalLossPolicy.Stop,
+    }
+    AudioSmokePlan {
+        stable_key: descriptor.stable_key.clone(),
+        source_id: descriptor.id,
+        device_id: descriptor.device_id,
+        source_name: descriptor.name.clone(),
+        sample_rate: config.sample_rate,
+        channels: config.channels,
+        format: exact_format,
+        open_options,
+        blocks: config.blocks,
+        timeout_ms: config.timeout_ms,
+    }
+}
+
+pub fn format_audio_smoke_report(
+    plan: AudioSmokePlan,
+    platform: str,
+    metrics: AudioSmokeMetrics,
+) -> str {
+    "FREEMIX_CAPTURE_AUDIO_SMOKE\tv=1\tclassification=diagnostic-not-certification\tplatform=${platform}\tsource_id=${plan.source_id}\tsample_rate=${plan.sample_rate}\tchannels=${plan.channels}\trequested_blocks=${plan.blocks}\treceived_blocks=${metrics.received_blocks}\treceived_samples=${metrics.received_samples}\tacquisition_elapsed_ms=${metrics.acquisition_elapsed_ms}\tfirst_sequence=${metrics.first_sequence}\tlast_sequence=${metrics.last_sequence}\tfirst_pts_ns=${metrics.first_pts_ns}\tlast_pts_ns=${metrics.last_pts_ns}\tnative_drop_measurement=unavailable\tqueue_overruns=${metrics.queue_overruns}\tqueue_peak=${metrics.queue_peak}\tpeak_abs=${cn_fixed6(metrics.peak_abs)}\tname=${cn_encode_report_field(plan.source_name)}"
+}
+
+pub fn audio_diagnostics(
+    config: AudioConfig,
+    platform: str,
+) -> str needs { freemix.io.IoCapture } fails { AudioDiagnosticError } {
+    let requested = config.request_permission
+    let snapshot = match (try freemix.io.IoCapture.discover()) {
+        .Ok(value) => value
+        .Err(error) => fail audio_error(cn_io_error_message(error)),
+    }
+    if requested {
+        ()
+    }
+    format_audio_inputs_report(cn_snapshot_permission(snapshot), snapshot, platform)
+}
+
+pub fn audio_smoke_frames(
+    plan: AudioSmokePlan,
+    handle: freemix.io.IoHandle,
+    max_polls: u64,
+) -> AudioSmokeMetrics needs { freemix.io.IoCapture } fails { AudioDiagnosticError } {
+    let metrics = AudioSmokeMetrics {
+        requested_blocks: plan.blocks,
+        received_blocks: 0u64,
+        received_samples: 0u64,
+        acquisition_elapsed_ms: 0u64,
+        first_sequence: 0u64,
+        last_sequence: 0u64,
+        first_pts_ns: 0i64,
+        last_pts_ns: 0i64,
+        queue_overruns: 0u64,
+        queue_peak: 0u64,
+        peak_abs: 0.0f32,
+    }
+    let polls: u64 = 0u64
+    while metrics.received_blocks < plan.blocks && polls < max_polls {
+        polls += 1u64
+        let attempt = try freemix.io.IoCapture.receive(handle)
+        match attempt {
+            .Ok(got) => match got {
+                .Some(.Live(media)) => {
+                    if metrics.received_blocks == 0u64 {
+                        metrics.first_sequence = media.timing.sequence
+                        metrics.first_pts_ns = media.timing.presentation_ns
+                    }
+                    metrics.last_sequence = media.timing.sequence
+                    metrics.last_pts_ns = media.timing.presentation_ns
+                    metrics.received_blocks += 1u64
+                    let float_count = media.bytes.len() / 4u64
+                    let frames = if plan.channels > 0u8 {
+                        float_count / plan.channels.to_u64()
+                    } else {
+                        0u64
+                    }
+                    metrics.received_samples = std.u64.saturating_add(metrics.received_samples, frames)
+                    let peak = cn_peak_abs_le(media.bytes.view_of())
+                    if peak > metrics.peak_abs {
+                        metrics.peak_abs = peak
+                    }
+                }
+                .Some(.Fallback { .. }) => fail audio_error("audio smoke received fallback media"),
+                .None => (),
+            },
+            .Err(error) => fail audio_error(cn_io_error_message(error)),
+        }
+    }
+    if metrics.received_blocks < plan.blocks {
+        fail audio_error("audio acquisition timed out after ${plan.timeout_ms} ms with ${metrics.received_blocks}/${plan.blocks} blocks")
+    }
+    if metrics.last_pts_ns >= metrics.first_pts_ns {
+        let delta = std.i64.saturating_sub(metrics.last_pts_ns, metrics.first_pts_ns)
+        metrics.acquisition_elapsed_ms = delta.to_u64() / 1_000_000u64
+    }
+    metrics
+}
+
+priv fn cleanup_audio_handle(handle: freemix.io.IoHandle) -> Option<str> needs { freemix.io.IoCapture } {
+    let detail: Option<str> = .None
+    if freemix.io.IoCapture.lifecycle(handle) == freemix.io.IoLifecycleState.Running {
+        match (try freemix.io.IoCapture.stop(handle)) {
+            .Ok(()) => ()
+            .Err(error) => detail = .Some(cn_io_error_message(error)),
+        }
+    }
+    let lifecycle = freemix.io.IoCapture.lifecycle(handle)
+    if lifecycle == freemix.io.IoLifecycleState.Open || lifecycle == freemix.io.IoLifecycleState.Lost {
+        match (try freemix.io.IoCapture.close(handle)) {
+            .Ok(()) => ()
+            .Err(error) => {
+                if detail is .None {
+                    detail = .Some(cn_io_error_message(error))
+                }
+            }
+        }
+    }
+    let final_state = freemix.io.IoCapture.lifecycle(handle)
+    if final_state != freemix.io.IoLifecycleState.Closed && detail is .None {
+        detail = .Some("audio source cleanup ended in ${std.text.show(final_state)}")
+    }
+    detail
+}
+
+pub fn audio_smoke(
+    config: AudioSmokeConfig,
+    platform: str,
+    max_polls: u64,
+) -> str needs { freemix.io.IoCapture } fails { AudioDiagnosticError } {
+    validate_audio_smoke_bounds(config.blocks, config.timeout_ms)?
+    let snapshot = match (try freemix.io.IoCapture.discover()) {
+        .Ok(value) => value
+        .Err(error) => fail audio_error(cn_io_error_message(error)),
+    }
+    let plan = plan_audio_smoke(config, snapshot.clone())?
+    let handle = match (try freemix.io.IoCapture.open_source(plan.source_id, snapshot.generation, plan.open_options.clone())) {
+        .Ok(value) => value
+        .Err(error) => fail audio_error(cn_io_error_message(error)),
+    }
+    match (try freemix.io.IoCapture.start(handle)) {
+        .Ok(()) => ()
+        .Err(error) => {
+            let cleanup = cleanup_audio_handle(handle)
+            fail audio_error(cn_error_with_cleanup(cn_io_error_message(error), cleanup))
+        }
+    }
+    let outcome = try audio_smoke_frames(plan.clone(), handle, max_polls)
+    let cleanup = cleanup_audio_handle(handle)
+    match outcome {
+        .Ok(metrics) => {
+            if cleanup is .Some(problem) {
+                fail audio_error(problem)
+            }
+            format_audio_smoke_report(plan, platform, metrics)
+        }
+        .Err(error) => fail audio_error(cn_error_with_cleanup(error.message, cleanup)),
+    }
+}

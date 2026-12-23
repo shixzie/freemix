@@ -1,0 +1,89 @@
+namespace freemix.capabilities
+
+/// A rejected duplicate registration. The existing record remains unchanged.
+@derive(Eq, Show)
+pub struct DuplicateCapability {
+    pub key: CapabilityKey,
+    pub registered_provider: Provider,
+    pub rejected_provider: Provider,
+}
+
+/// A deterministic capability registry ordered by stable key.
+@derive(Eq, Show)
+pub struct CapabilityRegistry {
+    pub entries: Vec<Capability>,
+}
+
+pub fn CapabilityRegistry.new() -> CapabilityRegistry {
+    CapabilityRegistry { entries: Vec.new() }
+}
+
+/// Index of `key` in the sorted entry list, or the insertion position.
+priv fn registry_position(entries: Vec<Capability>, key: CapabilityKey) -> (u64, bool) {
+    let i: u64 = 0
+    while i < entries.len() {
+        let candidate = entries[i]
+        if candidate.key == key { return (i, true) }
+        if CapabilityKey.compare(candidate.key, key) is .Greater { return (i, false) }
+        i += 1
+    }
+    (entries.len(), false)
+}
+
+/// Registers a capability, rejecting an existing key without replacing it.
+pub fn CapabilityRegistry.register(
+    mut registry: CapabilityRegistry,
+    capability: Capability,
+) -> () fails { DuplicateCapability } {
+    let (position, exists) = registry_position(registry.entries, capability.key)
+    if exists {
+        let existing = registry.entries[position]
+        fail DuplicateCapability {
+            key: capability.key.clone(),
+            registered_provider: existing.provider.clone(),
+            rejected_provider: capability.provider.clone(),
+        }
+    }
+    insert_registry_entry(mut registry.entries, position, capability.clone())
+}
+
+priv fn insert_registry_entry(mut entries: Vec<Capability>, at: u64, capability: Capability) {
+    entries.push(capability.clone())
+    let j = entries.len() - 1
+    while j > at {
+        entries[j] = entries[j - 1].clone()
+        j -= 1
+    }
+    entries[at] = capability.clone()
+}
+
+pub fn CapabilityRegistry.get(
+    registry: CapabilityRegistry,
+    key: CapabilityKey,
+) -> Option<Capability> {
+    let (position, exists) = registry_position(registry.entries, key)
+    if !exists { return .None }
+    .Some(registry.entries[position].clone())
+}
+
+pub fn CapabilityRegistry.contains(registry: CapabilityRegistry, key: CapabilityKey) -> bool {
+    let (_, exists) = registry_position(registry.entries, key)
+    exists
+}
+
+pub fn CapabilityRegistry.len(registry: CapabilityRegistry) -> u64 {
+    registry.entries.len()
+}
+
+pub fn CapabilityRegistry.is_empty(registry: CapabilityRegistry) -> bool {
+    registry.entries.is_empty()
+}
+
+/// Keys in deterministic lexicographic order.
+pub fn CapabilityRegistry.keys(registry: CapabilityRegistry) -> Vec<CapabilityKey> {
+    let out: Vec<CapabilityKey> = Vec.new()
+    for entry in registry.entries {
+        out.push(entry.key.clone())
+    }
+    out
+}

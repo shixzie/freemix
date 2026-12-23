@@ -1,0 +1,190 @@
+/// Tone-mapping policies ported from `fm-color/src/tone_map.rs`, extended with
+/// filmic and source-aware HDR-to-SDR curves. Working value `1.0` is 100 cd/m2.
+namespace freemix.color
+
+
+/// Tone-map operator applied to linear BT.2020 RGB.
+@derive(Copy, Show)
+pub enum ToneMapPolicy {
+    None
+    Clip
+    /// Luminance-preserving extended Reinhard mapping.
+    Reinhard { source_peak_nits: f32, target_peak_nits: f32 }
+    /// Hable filmic shoulder and toe, parameterized by exposure bias and white point.
+    Filmic { exposure_bias: f32, white_point: f32 }
+    /// Per-source HDR-to-SDR curve: PQ uses extended Reinhard, HLG uses the
+    /// BT.2390-style knee shoulder, others fall back to clip/Reinhard scaling.
+    HdrToSdr { source: freemix.types.TransferFunction, source_peak_nits: f32, target_peak_nits: f32 }
+}
+
+/// Errors returned by tone mapping.
+@derive(Copy, Eq, Show)
+pub enum ToneMapError {
+    InvalidPeakLuminance
+    NonFiniteSample
+    InvalidFilmicParameter
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn tone_finite_rgb(rgb: color.Rgb) -> bool {
+    std.f32.is_finite(rgb.r) && std.f32.is_finite(rgb.g) && std.f32.is_finite(rgb.b)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn tone_finite_positive(x: f32) -> bool {
+    std.f32.is_finite(x) && x > 0.0
+}
+
+/// Extended Reinhard luminance mapping. `source_peak_nits` and
+/// `target_peak_nits` must be finite and positive. Matches the Rust reference
+/// arithmetic in f64 so bright highlights stay finite.
+pub fn reinhard_rgb(
+    rgb: color.Rgb,
+    source_peak_nits: f32,
+    target_peak_nits: f32,
+) -> color.Rgb fails { ToneMapError } {
+    if !tone_finite_rgb(rgb) { fail ToneMapError.NonFiniteSample }
+    if !tone_finite_positive(source_peak_nits) || !tone_finite_positive(target_peak_nits) {
+        fail ToneMapError.InvalidPeakLuminance
+    }
+    let sr = std.f32.max(rgb.r, 0.0)
+    let sg = std.f32.max(rgb.g, 0.0)
+    let sb = std.f32.max(rgb.b, 0.0)
+    let luminance = 0.2627 * sr.to_f64() + 0.6780 * sg.to_f64() + 0.0593 * sb.to_f64()
+    if luminance == 0.0 { return color.Rgb.new(0.0, 0.0, 0.0) }
+    let target_scale = target_peak_nits.to_f64() / 100.0
+    let relative = luminance / target_scale
+    let white = source_peak_nits.to_f64() / target_peak_nits.to_f64()
+    let scale = (1.0 + relative / (white * white)) / (1.0 + relative)
+    let mapped = color.Rgb.new(
+        (sr.to_f64() * scale).to_f32(),
+        (sg.to_f64() * scale).to_f32(),
+        (sb.to_f64() * scale).to_f32(),
+    )
+    if !tone_finite_rgb(mapped) { fail ToneMapError.NonFiniteSample }
+    mapped
+}
+
+@inline
+priv fn hable(x: f64) -> f64 {
+    let a = 0.15
+    let b = 0.50
+    let c = 0.10
+    let d = 0.20
+    let e = 0.02
+    let f = 0.30
+    ((x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f)) - e / f
+}
+
+/// Hable filmic tone curve applied per channel with bias scaling.
+pub fn filmic_rgb(rgb: color.Rgb, exposure_bias: f32, white_point: f32) -> color.Rgb fails { ToneMapError } {
+    if !tone_finite_rgb(rgb) { fail ToneMapError.NonFiniteSample }
+    if !tone_finite_positive(exposure_bias) || !tone_finite_positive(white_point) {
+        fail ToneMapError.InvalidFilmicParameter
+    }
+    let bias = exposure_bias.to_f64()
+    let white_scale = hable(white_point.to_f64() * bias)
+    if white_scale == 0.0 { fail ToneMapError.InvalidFilmicParameter }
+    color.Rgb.new(
+        filmic_channel(rgb.r, bias, white_scale),
+        filmic_channel(rgb.g, bias, white_scale),
+        filmic_channel(rgb.b, bias, white_scale),
+    )
+}
+
+@inline
+priv fn filmic_channel(v: f32, bias: f64, white_scale: f64) -> f32 {
+    let x = std.f32.max(v, 0.0).to_f64() * bias
+    (hable(x) / white_scale).to_f32()
+}
+
+@inline
+priv fn hlg_knee(x: f64, knee: f64) -> f64 {
+    if x <= knee { return x }
+    let span = 1.0 - knee
+    knee + span * (1.0 - std.f64.exp(-(x - knee) / span))
+}
+
+@inline
+priv fn hlg_channel(v: f32, knee: f64) -> f32 {
+    hlg_knee(std.f32.max(v, 0.0).to_f64(), knee).to_f32()
+}
+
+@inline
+priv fn clip_channel(v: f32, peak: f64) -> f32 {
+    std.f64.min(std.f32.max(v, 0.0).to_f64() / peak, 1.0).to_f32()
+}
+
+/// Per-source HDR-to-SDR tone map. PQ content is mapped in absolute-luminance
+/// space with Reinhard; HLG content uses a soft knee shoulder; SDR sources are
+/// clipped. All outputs are non-negative display-referred linear RGB.
+pub fn hdr_to_sdr_rgb(
+    rgb: color.Rgb,
+    source: freemix.types.TransferFunction,
+    source_peak_nits: f32,
+    target_peak_nits: f32,
+) -> color.Rgb fails { ToneMapError } {
+    if !tone_finite_rgb(rgb) { fail ToneMapError.NonFiniteSample }
+    if !tone_finite_positive(source_peak_nits) || !tone_finite_positive(target_peak_nits) {
+        fail ToneMapError.InvalidPeakLuminance
+    }
+    match source {
+        freemix.types.TransferFunction.Pq => reinhard_rgb(rgb, source_peak_nits, target_peak_nits)?,
+        freemix.types.TransferFunction.Hlg => {
+            let peak = source_peak_nits.to_f64() / target_peak_nits.to_f64()
+            let knee = 1.0 / std.f64.max(peak, 1.0)
+            color.Rgb.new(
+                hlg_channel(rgb.r, knee),
+                hlg_channel(rgb.g, knee),
+                hlg_channel(rgb.b, knee),
+            )
+        }
+        _ => {
+            let peak = source_peak_nits.to_f64() / target_peak_nits.to_f64()
+            color.Rgb.new(
+                clip_channel(rgb.r, peak),
+                clip_channel(rgb.g, peak),
+                clip_channel(rgb.b, peak),
+            )
+        }
+    }
+}
+
+/// Tone maps linear BT.2020 RGB under `policy`.
+pub fn tone_map_rgb(rgb: color.Rgb, policy: ToneMapPolicy) -> color.Rgb fails { ToneMapError } {
+    if !tone_finite_rgb(rgb) { fail ToneMapError.NonFiniteSample }
+    match policy {
+        ToneMapPolicy.None => rgb
+        ToneMapPolicy.Clip => color.Rgb.new(
+            std.f32.clamp(rgb.r, 0.0, 1.0),
+            std.f32.clamp(rgb.g, 0.0, 1.0),
+            std.f32.clamp(rgb.b, 0.0, 1.0),
+        )
+        ToneMapPolicy.Reinhard { source_peak_nits, target_peak_nits } =>
+            reinhard_rgb(rgb, source_peak_nits, target_peak_nits)?
+        ToneMapPolicy.Filmic { exposure_bias, white_point } =>
+            filmic_rgb(rgb, exposure_bias, white_point)?
+        ToneMapPolicy.HdrToSdr { source, source_peak_nits, target_peak_nits } =>
+            hdr_to_sdr_rgb(rgb, source, source_peak_nits, target_peak_nits)?
+    }
+}
+
+/// Applies tone mapping to a packed RGBA8 buffer (RGB only, alpha untouched).
+pub fn tone_map_rgba8_in_place(mut pixels: [u8], policy: ToneMapPolicy) fails { ToneMapError } {
+    let count = pixels.len() / 4
+    let i: u64 = 0
+    while i < count {
+        let base = i * 4
+        let linear = color.Rgb.new(
+            pixels[base].to_f32() / 255.0,
+            pixels[base + 1].to_f32() / 255.0,
+            pixels[base + 2].to_f32() / 255.0,
+        )
+        let mapped = tone_map_rgb(linear, policy)?
+        let encoded = color.Rgb.new(color.Transfer.Srgb.encode(mapped.r.to_f64()).to_f32(), color.Transfer.Srgb.encode(mapped.g.to_f64()).to_f32(), color.Transfer.Srgb.encode(mapped.b.to_f64()).to_f32())
+        pixels[base] = quantize_unit(encoded.r)
+        pixels[base + 1] = quantize_unit(encoded.g)
+        pixels[base + 2] = quantize_unit(encoded.b)
+        i += 1
+    }
+}

@@ -1,0 +1,264 @@
+namespace freemix.transport
+
+/// Typed TCP endpoint parse or host-resolution failure. Pure: never touches a
+/// socket or host DNS service.
+@derive(Eq, Show)
+pub enum TcpEndpointError {
+    Empty
+    UnsupportedScheme { scheme: str }
+    MissingPort
+    EmptyHost
+    InvalidPort { detail: str }
+    EphemeralPortNotAllowed
+    InvalidHost { host: str }
+    UnresolvedHost { host: str }
+}
+
+pub fn TcpEndpointError.code(error: TcpEndpointError) -> str {
+    match error {
+        .Empty => "empty_endpoint".clone(),
+        .UnsupportedScheme { .. } => "unsupported_scheme".clone(),
+        .MissingPort => "missing_port".clone(),
+        .EmptyHost => "empty_host".clone(),
+        .InvalidPort { .. } => "invalid_port".clone(),
+        .EphemeralPortNotAllowed => "ephemeral_port_not_allowed".clone(),
+        .InvalidHost { .. } => "invalid_host".clone(),
+        .UnresolvedHost { .. } => "unresolved_host".clone(),
+    }
+}
+
+pub fn TcpEndpointError.message(error: TcpEndpointError) -> str {
+    match error {
+        .Empty => "tcp endpoint must not be empty".clone(),
+        .UnsupportedScheme { scheme } => "unsupported tcp endpoint scheme `${scheme}`".clone(),
+        .MissingPort => "tcp endpoint is missing `:port`".clone(),
+        .EmptyHost => "tcp endpoint host must not be empty".clone(),
+        .InvalidPort { detail } => "invalid tcp port: ${detail}".clone(),
+        .EphemeralPortNotAllowed => "tcp connect port must be in 1..=65535".clone(),
+        .InvalidHost { host } => "invalid tcp host `${host}`".clone(),
+        .UnresolvedHost { host } => "tcp host `${host}` is not an IP literal or localhost".clone(),
+    }
+}
+
+priv fn tcp_ascii_eq_ignore_case(left: str, right: str) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    for i in 0..left.len() {
+        let a = std.text.byte(left, i)
+        let b = std.text.byte(right, i)
+        let fa = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+        let fb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if fa != fb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tcp_find_scheme_separator(text: str) -> Option<u64> {
+    if text.len() < 3 {
+        return Option.None
+    }
+    let limit = text.len() - 2
+    let i: u64 = 0
+    while i < limit {
+        if std.text.byte(text, i) == ':'
+            && std.text.byte(text, i + 1) == '/'
+            && std.text.byte(text, i + 2) == '/'
+        {
+            return Option.Some(i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn tcp_find_last_colon(text: str) -> Option<u64> {
+    if text.len() == 0 {
+        return Option.None
+    }
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        if std.text.byte(text, i) == ':' {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+priv fn tcp_parse_port(text: str, allow_ephemeral: bool) -> u16 fails { TcpEndpointError } {
+    if text.len() == 0 {
+        fail TcpEndpointError.InvalidPort { detail: "port is empty".clone() }
+    }
+    if text.len() > 5 {
+        fail TcpEndpointError.InvalidPort { detail: "port exceeds five digits".clone() }
+    }
+    if text.len() > 1 && std.text.byte(text, 0) == '0' {
+        fail TcpEndpointError.InvalidPort { detail: "port must not have a leading zero".clone() }
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if b < '0' || b > '9' {
+            fail TcpEndpointError.InvalidPort { detail: "port must be ASCII decimal".clone() }
+        }
+        value = value * 10 + (b - '0').to_u64()
+    }
+    if value > 65_535 {
+        fail TcpEndpointError.InvalidPort { detail: "port exceeds 65535".clone() }
+    }
+    if !allow_ephemeral && value == 0 {
+        fail TcpEndpointError.EphemeralPortNotAllowed
+    }
+    value.to_u16()
+}
+
+priv fn tcp_valid_host(host: str) -> bool {
+    if host.len() == 0 || host.len() > 255 {
+        return false
+    }
+    for i in 0..host.len() {
+        let b = std.text.byte(host, i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '-'
+            || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tcp_valid_ipv6_literal(host: str) -> bool {
+    match (try std.sys.Ipv6Addr.parse(host)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Parses `host:port`, `tcp://host:port`, or bracketed IPv6 `[::1]:port`
+/// (and `tcp://[::1]:port`). Returns the host without brackets and the port in
+/// `0..=65535`; port `0` is accepted here for bind/listen callers, while
+/// `parse_tcp_connect_endpoint` rejects it for dialing.
+pub fn parse_tcp_endpoint(text: str) -> (str, u16) fails { TcpEndpointError } {
+    tcp_parse_endpoint_inner(text, true)?
+}
+
+/// Like `parse_tcp_endpoint`, but requires a dialable port in `1..=65535`.
+pub fn parse_tcp_connect_endpoint(text: str) -> (str, u16) fails { TcpEndpointError } {
+    tcp_parse_endpoint_inner(text, false)?
+}
+
+priv fn tcp_parse_endpoint_inner(text: str, allow_ephemeral: bool) -> (str, u16) fails { TcpEndpointError } {
+    if text.len() == 0 {
+        fail TcpEndpointError.Empty
+    }
+    let rest: str = text.clone()
+    match tcp_find_scheme_separator(text) {
+        .Some(index) => {
+            let scheme = text[0..index].clone()
+            if !tcp_ascii_eq_ignore_case(scheme, "tcp") {
+                fail TcpEndpointError.UnsupportedScheme { scheme }
+            }
+            rest = text[index + 3..].clone()
+        }
+        .None => (),
+    }
+    if rest.len() == 0 {
+        fail TcpEndpointError.Empty
+    }
+    if std.text.byte(rest, 0) == '[' {
+        let close: Option<u64> = {
+            let found: Option<u64> = Option.None
+            let i: u64 = 1
+            while i < rest.len() {
+                if std.text.byte(rest, i) == ']' {
+                    found = Option.Some(i)
+                    break
+                }
+                i += 1
+            }
+            found
+        }
+        let close_index = match close {
+            .Some(index) => index,
+            .None => fail TcpEndpointError.InvalidHost { host: rest.clone() },
+        }
+        let host = rest[1..close_index].clone()
+        if host.len() == 0 {
+            fail TcpEndpointError.EmptyHost
+        }
+        if !tcp_valid_ipv6_literal(host) {
+            fail TcpEndpointError.InvalidHost { host }
+        }
+        let after = close_index + 1
+        if after >= rest.len() {
+            fail TcpEndpointError.MissingPort
+        }
+        if std.text.byte(rest, after) != ':' {
+            fail TcpEndpointError.InvalidHost { host }
+        }
+        let port_text = rest[after + 1..].clone()
+        let port = tcp_parse_port(port_text, allow_ephemeral)?
+        return (host, port)
+    }
+    let colon = match tcp_find_last_colon(rest) {
+        .Some(index) => index,
+        .None => fail TcpEndpointError.MissingPort,
+    }
+    let host = rest[0..colon].clone()
+    if host.len() == 0 {
+        fail TcpEndpointError.EmptyHost
+    }
+    if !tcp_valid_host(host) {
+        fail TcpEndpointError.InvalidHost { host }
+    }
+    let port_text = rest[colon + 1..].clone()
+    let port = tcp_parse_port(port_text, allow_ephemeral)?
+    (host, port)
+}
+
+/// Resolves a parsed endpoint host to a socket address without host DNS I/O.
+/// Accepts `localhost`, IPv4 literals, and IPv6 literals; anything else fails
+/// `.UnresolvedHost`.
+pub fn tcp_socket_addr(host: str, port: u16) -> std.sys.SocketAddr fails { TcpEndpointError } {
+    let bare = if host.len() >= 2
+        && std.text.byte(host, 0) == '['
+        && std.text.byte(host, host.len() - 1) == ']'
+    {
+        host[1..host.len() - 1].clone()
+    } else {
+        host.clone()
+    }
+    if tcp_ascii_eq_ignore_case(bare, "localhost") {
+        return std.sys.SocketAddr.localhost(port)
+    }
+    match (try std.sys.IpAddr.parse(bare)) {
+        .Ok(ip) => std.sys.SocketAddr.from_ip(ip, port),
+        .Err(_) => fail TcpEndpointError.UnresolvedHost { host: host.clone() },
+    }
+}
+
+/// Formats a host/port pair canonically, bracketing IPv6 literals.
+pub fn format_tcp_endpoint(host: str, port: u16) -> str {
+    let has_colon = {
+        let found = false
+        for i in 0..host.len() {
+            if std.text.byte(host, i) == ':' {
+                found = true
+                break
+            }
+        }
+        found
+    }
+    if has_colon {
+        "[${host}]:${port}"
+    } else {
+        "${host}:${port}"
+    }
+}

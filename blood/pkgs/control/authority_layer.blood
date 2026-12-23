@@ -1,0 +1,270 @@
+namespace freemix.control
+
+// ---------------------------------------------------------------------------
+// freemix.ingress.Authority implementation backed by the real engine
+// authority, bounded retained durable log, ProjectPersistence, and AuthGate.
+// ---------------------------------------------------------------------------
+
+pub fn control_capability_summary() -> freemix.protocol.CapabilityReportSummary {
+    freemix.protocol.CapabilityReportSummary {
+        digest: "engine-control".clone()
+        total: 0u32
+        available: 0u32
+        degraded: 0u32
+        unavailable: 0u32
+    }
+}
+
+fn handshake_rejected(
+    req: freemix.protocol.HandshakeRequest,
+    server: freemix.protocol.ServerIdentity,
+    current_revision: u64,
+    granted_role: freemix.protocol.Role,
+    outcome: freemix.protocol.HandshakeOutcome,
+) -> freemix.ingress.HandshakeReply {
+    freemix.ingress.HandshakeReply {
+        response: freemix.protocol.HandshakeResponse {
+            protocol: req.protocol
+            granted_role
+            permissions: Vec.new()
+            capabilities: control_capability_summary()
+            server: server.clone()
+            current_revision
+            outcome: outcome.clone()
+        }
+        initial: Option.None
+    }
+}
+
+fn control_handshake_core(
+    core: ControlCore,
+    caller: freemix.ingress.CallerContext,
+    req: freemix.protocol.HandshakeRequest,
+) -> freemix.ingress.HandshakeReply {
+    let current = ControlCore.revision(core)
+    let available = ControlCore.available_from_revision(core)
+    let server = core.server.clone()
+    let negotiated = freemix.protocol.negotiate_handshake(
+        req.clone(),
+        server.clone(),
+        current,
+        available,
+    )
+    match negotiated.clone() {
+        .Rejected { .. } => handshake_rejected(
+            req.clone(),
+            server.clone(),
+            current,
+            req.desired_role,
+            negotiated.clone(),
+        ),
+        .Snapshot { .. } | .Resume { .. } => {
+            let granted = match clamped_handshake_role(caller.role, req.desired_role) {
+                .Some(role) => role,
+                .None => {
+                    let error = freemix.protocol.StructuredError.new(
+                        "role_denied".clone(),
+                        "protocol role has no authorization mapping".clone(),
+                        false,
+                    )
+                    return handshake_rejected(
+                        req.clone(),
+                        server.clone(),
+                        current,
+                        req.desired_role,
+                        freemix.protocol.HandshakeOutcome.Rejected { error },
+                    )
+                }
+            }
+            let permissions = role_permission_tokens(granted.clone())
+            let response = freemix.protocol.HandshakeResponse {
+                protocol: req.protocol
+                granted_role: granted
+                permissions
+                capabilities: control_capability_summary()
+                server: server.clone()
+                current_revision: current
+                outcome: negotiated.clone()
+            }
+            let initial: Option<freemix.ingress.InitialSync> = match negotiated.clone() {
+                .Snapshot { .. } => Option.Some(freemix.ingress.InitialSync.SnapshotData(
+                    snapshot_from_show(
+                        ControlCore.show(core)
+                        current
+                        server.engine_identity(),
+                    ),
+                )),
+                .Resume { cursor } => {
+                    let page = ControlCore.events_page(core, cursor.revision, CONTROL_MAX_PAGE_BATCHES)
+                    if page.batches.len() > 0 {
+                        Option.Some(freemix.ingress.InitialSync.ResumeBatches(page.batches))
+                    } else {
+                        Option.None
+                    }
+                }
+                .Rejected { .. } => Option.None,
+            }
+            freemix.ingress.HandshakeReply { response, initial }
+        }
+    }
+}
+
+pub fn control_handshake(
+    state: std.sync.Mutex<ControlCore>,
+    caller: freemix.ingress.CallerContext,
+    req: freemix.protocol.HandshakeRequest,
+) -> freemix.ingress.HandshakeReply {
+    state.with { core =>
+        control_handshake_core(core, caller, req)
+    }
+}
+
+pub fn control_snapshot(state: std.sync.Mutex<ControlCore>) -> freemix.protocol.SnapshotMessage {
+    state.with { core =>
+        snapshot_from_show(
+            ControlCore.show(core)
+            ControlCore.revision(core)
+            ControlCore.engine_identity(core),
+        )
+    }
+}
+
+pub fn control_events_page(
+    state: std.sync.Mutex<ControlCore>,
+    after_revision: u64,
+    max_batches: u64,
+) -> freemix.ingress.EventPage {
+    state.with { core =>
+        ControlCore.events_page(core, after_revision, max_batches)
+    }
+}
+
+/// Service-backed submit helper; called from the layer with a `needs` block
+/// matching the Authority layer's `needs` row.
+pub fn control_submit(
+    state: std.sync.Mutex<ControlCore>,
+    caller: freemix.ingress.CallerContext,
+    cmd: freemix.protocol.CommandMessage,
+) -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
+    state.with_try { mut core =>
+        let now_ms = core.now_ms
+        control_submit_at(mut core, caller, cmd, now_ms)?
+    }
+}
+
+pub fn control_mutex_from(core: ControlCore) -> std.sync.Mutex<ControlCore> {
+    std.sync.Mutex.new(core.clone())
+}
+
+pub fn control_state_from_config(config: ControlConfig) -> std.sync.Mutex<ControlCore> {
+    control_mutex_from(ControlCore.from_config(config))
+}
+
+pub fn control_default_state() -> std.sync.Mutex<ControlCore> {
+    control_state_from_config(ControlConfig.demo())
+}
+
+/// Configured live authority layer. Pass `ControlConfig.demo().with_bundle(
+/// "show.freemix")` or a config with `initial_show`/`project_template`.
+/// Tests provide `{ std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk,
+/// freemix.auth.AuthGate.Memory }`; native daemons provide their real Fs.
+pub layer freemix.ingress.Authority.ControlLive(config: ControlConfig): freemix.ingress.Authority needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let state: std.sync.Mutex<ControlCore> = control_state_from_config(config)
+
+    fn handshake(
+        caller: freemix.ingress.CallerContext,
+        req: freemix.protocol.HandshakeRequest,
+    ) -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } {
+        control_handshake(state, caller, req)
+    }
+
+    fn submit(
+        caller: freemix.ingress.CallerContext,
+        cmd: freemix.protocol.CommandMessage,
+    ) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        control_submit(state, caller, cmd)?
+    }
+
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
+        control_snapshot(state)
+    }
+
+    fn events_page(
+        after_revision: u64,
+        max_batches: u64,
+    ) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        control_events_page(state, after_revision, max_batches)
+    }
+}
+
+/// Authority layer over a pre-built or recovered `ControlCore` (for example
+/// `recover_control_core(config, "show.freemix")?` before `provide { ... }`).
+pub layer freemix.ingress.Authority.ControlWith(core: ControlCore): freemix.ingress.Authority needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let state: std.sync.Mutex<ControlCore> = control_mutex_from(core)
+
+    fn handshake(
+        caller: freemix.ingress.CallerContext,
+        req: freemix.protocol.HandshakeRequest,
+    ) -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } {
+        control_handshake(state, caller, req)
+    }
+
+    fn submit(
+        caller: freemix.ingress.CallerContext,
+        cmd: freemix.protocol.CommandMessage,
+    ) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        control_submit(state, caller, cmd)?
+    }
+
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
+        control_snapshot(state)
+    }
+
+    fn events_page(
+        after_revision: u64,
+        max_batches: u64,
+    ) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        control_events_page(state, after_revision, max_batches)
+    }
+}
+
+/// Singleton-friendly default authority layer (demo show, in-memory, no
+/// bundle attached). Provide `{ std.sys.MemFs, ControlMemoryRig }` in tests or
+/// your daemon's Fs layer + PersistenceDisk + AuthGate plus this layer.
+pub layer freemix.ingress.Authority.ControlDefault: freemix.ingress.Authority needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let state: std.sync.Mutex<ControlCore> = control_default_state()
+
+    fn handshake(
+        caller: freemix.ingress.CallerContext,
+        req: freemix.protocol.HandshakeRequest,
+    ) -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } {
+        control_handshake(state, caller, req)
+    }
+
+    fn submit(
+        caller: freemix.ingress.CallerContext,
+        cmd: freemix.protocol.CommandMessage,
+    ) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        control_submit(state, caller, cmd)?
+    }
+
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
+        control_snapshot(state)
+    }
+
+    fn events_page(
+        after_revision: u64,
+        max_batches: u64,
+    ) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        control_events_page(state, after_revision, max_batches)
+    }
+}
+
+/// One-line loopback/memory bundle for tests: default demo authority, disk
+/// persistence routed through whatever `std.sys.Fs` is provided (MemFs in
+/// tests), and the production-policy AuthGate.
+pub bundle ControlMemoryRig = {
+    freemix.ingress.Authority.ControlDefault,
+    freemix.persistence.ProjectPersistence.Disk,
+    freemix.auth.AuthGate.Memory,
+}

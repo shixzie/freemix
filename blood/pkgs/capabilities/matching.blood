@@ -1,0 +1,485 @@
+namespace freemix.capabilities
+
+/// An optional exact provider constraint.
+@derive(Eq, Show)
+pub struct ProviderRequirement {
+    pub id: Option<StableId>,
+    pub version: Option<ProviderVersion>,
+}
+
+pub fn ProviderRequirement.any() -> ProviderRequirement {
+    ProviderRequirement { id: .None, version: .None }
+}
+
+/// One named limit requirement.
+@derive(Eq, Show)
+pub struct LimitRequirement {
+    pub name: StableId,
+    pub constraint: LimitConstraint,
+}
+
+/// Project-side requirements for one capability.
+@derive(Eq, Show)
+pub struct CapabilityRequirement {
+    pub key: CapabilityKey,
+    pub health: HealthRequirement,
+    pub provider: ProviderRequirement,
+    pub limits: Vec<LimitRequirement>,
+    /// Every listed format must be supported by at least one advertised format.
+    pub formats: Vec<FormatDescriptor>,
+    /// Every listed memory domain must be advertised.
+    pub memory_domains: Vec<MemoryDomain>,
+    /// At least one listed latency mode must be advertised. Empty accepts any.
+    pub latency_modes: Vec<StableId>,
+    /// A required concurrency mode. Configurable providers satisfy either mode.
+    pub exclusivity: Option<ExclusivityMode>,
+}
+
+pub fn CapabilityRequirement.new(key: CapabilityKey) -> CapabilityRequirement {
+    CapabilityRequirement {
+        key: key.clone(),
+        health: .Usable,
+        provider: ProviderRequirement.any(),
+        limits: Vec.new(),
+        formats: Vec.new(),
+        memory_domains: Vec.new(),
+        latency_modes: Vec.new(),
+        exclusivity: .None,
+    }
+}
+
+pub fn CapabilityRequirement.with_health(
+    requirement: CapabilityRequirement,
+    health: HealthRequirement,
+) -> CapabilityRequirement {
+    let out = requirement.clone()
+    out.health = health
+    out
+}
+
+pub fn CapabilityRequirement.with_provider(
+    requirement: CapabilityRequirement,
+    provider: ProviderRequirement,
+) -> CapabilityRequirement {
+    let out = requirement.clone()
+    out.provider = provider.clone()
+    out
+}
+
+/// Adds or replaces one limit constraint, keeping limits sorted by name.
+pub fn CapabilityRequirement.with_limit(
+    requirement: CapabilityRequirement,
+    name: StableId,
+    constraint: LimitConstraint,
+) -> CapabilityRequirement {
+    let out = requirement.clone()
+    let i: u64 = 0
+    let replaced = false
+    while i < out.limits.len() {
+        let entry = out.limits[i]
+        if entry.name == name {
+            out.limits[i] = LimitRequirement { name: name.clone(), constraint: constraint.clone() }
+            replaced = true
+            break
+        }
+        if StableId.compare(entry.name, name) is .Greater { break }
+        i += 1
+    }
+    if !replaced {
+        insert_limit_requirement(mut out.limits, i, LimitRequirement { name: name.clone(), constraint: constraint.clone() })
+    }
+    out
+}
+
+priv fn insert_limit_requirement(mut limits: Vec<LimitRequirement>, at: u64, entry: LimitRequirement) {
+    limits.push(entry.clone())
+    let j = limits.len() - 1
+    while j > at {
+        limits[j] = limits[j - 1].clone()
+        j -= 1
+    }
+    limits[at] = entry.clone()
+}
+
+pub fn CapabilityRequirement.with_format(
+    requirement: CapabilityRequirement,
+    format: FormatDescriptor,
+) -> CapabilityRequirement {
+    let out = requirement.clone()
+    out.formats.push(format.clone())
+    out
+}
+
+pub fn CapabilityRequirement.with_memory_domain(
+    requirement: CapabilityRequirement,
+    domain: MemoryDomain,
+) -> CapabilityRequirement {
+    let out = requirement.clone()
+    if !CapabilityRequirement.has_memory_domain(out, domain) {
+        insert_memory_domain_sorted(mut out.memory_domains, domain)
+    }
+    out
+}
+
+priv fn CapabilityRequirement.has_memory_domain(
+    requirement: CapabilityRequirement,
+    domain: MemoryDomain,
+) -> bool {
+    for existing in requirement.memory_domains {
+        if existing == domain { return true }
+    }
+    false
+}
+
+priv fn insert_memory_domain_sorted(mut domains: Vec<MemoryDomain>, domain: MemoryDomain) {
+    let i: u64 = 0
+    while i < domains.len() {
+        if StableId.compare(domains[i].id, domain.id) is .Greater { break }
+        i += 1
+    }
+    domains.push(domain.clone())
+    let j = domains.len() - 1
+    while j > i {
+        domains[j] = domains[j - 1].clone()
+        j -= 1
+    }
+    domains[i] = domain.clone()
+}
+
+pub fn CapabilityRequirement.accept_latency(
+    requirement: CapabilityRequirement,
+    mode: StableId,
+) -> CapabilityRequirement {
+    let out = requirement.clone()
+    let i: u64 = 0
+    while i < out.latency_modes.len() {
+        if out.latency_modes[i] == mode { return out }
+        if StableId.compare(out.latency_modes[i], mode) is .Greater { break }
+        i += 1
+    }
+    insert_latency_mode(mut out.latency_modes, i, mode.clone())
+    out
+}
+
+priv fn insert_latency_mode(mut modes: Vec<StableId>, at: u64, mode: StableId) {
+    modes.push(mode.clone())
+    let j = modes.len() - 1
+    while j > at {
+        modes[j] = modes[j - 1].clone()
+        j -= 1
+    }
+    modes[at] = mode.clone()
+}
+
+pub fn CapabilityRequirement.require_exclusivity(
+    requirement: CapabilityRequirement,
+    mode: ExclusivityMode,
+) -> CapabilityRequirement {
+    let out = requirement.clone()
+    out.exclusivity = .Some(mode)
+    out
+}
+
+/// One structured reason a requirement cannot be activated.
+@derive(Eq, Show)
+pub enum CompatibilityIssue {
+    MissingCapability
+    Unhealthy { required: HealthRequirement, actual: Health }
+    ProviderMismatch {
+        required: ProviderRequirement
+        actual_id: StableId
+        actual_version: ProviderVersion
+    }
+    LimitMismatch(LimitMismatch)
+    FormatMismatch(FormatMismatch)
+    MemoryDomainMismatch(MemoryDomainMismatch)
+    LatencyMismatch(LatencyMismatch)
+    ExclusivityMismatch { required: ExclusivityMode, actual: ExclusivityMode }
+}
+
+@derive(Eq, Show)
+pub struct LimitMismatch {
+    pub name: StableId,
+    pub required: LimitConstraint,
+    pub actual: Option<LimitValue>,
+    pub kind: LimitMismatchKind,
+}
+
+@derive(Eq, Show)
+pub enum LimitMismatchKind {
+    Missing
+    Unsatisfied
+    Incomparable { required: ValueKind, actual: ValueKind }
+}
+
+@derive(Eq, Show)
+pub struct FormatMismatch {
+    pub required: FormatDescriptor,
+    pub supported: Vec<FormatDescriptor>,
+}
+
+@derive(Eq, Show)
+pub struct MemoryDomainMismatch {
+    pub missing: Vec<MemoryDomain>,
+    pub supported: Vec<MemoryDomain>,
+}
+
+@derive(Eq, Show)
+pub struct LatencyMismatch {
+    pub accepted: Vec<StableId>,
+    pub supported: Vec<StableId>,
+}
+
+/// Match result for one project requirement.
+@derive(Eq, Show)
+pub struct RequirementReport {
+    pub key: CapabilityKey,
+    pub issues: Vec<CompatibilityIssue>,
+}
+
+pub fn RequirementReport.is_met(report: RequirementReport) -> bool {
+    report.issues.is_empty()
+}
+
+/// Full project compatibility result, preserving project requirement order.
+@derive(Eq, Show)
+pub struct CompatibilityReport {
+    pub requirements: Vec<RequirementReport>,
+}
+
+pub fn CompatibilityReport.evaluate(
+    registry: CapabilityRegistry,
+    requirements: Vec<CapabilityRequirement>,
+) -> CompatibilityReport {
+    let reports: Vec<RequirementReport> = Vec.new()
+    for requirement in requirements {
+        reports.push(RequirementReport.evaluate(registry, requirement))
+    }
+    CompatibilityReport { requirements: reports }
+}
+
+pub fn CompatibilityReport.is_compatible(report: CompatibilityReport) -> bool {
+    for item in report.requirements {
+        if !RequirementReport.is_met(item) { return false }
+    }
+    true
+}
+
+pub fn CompatibilityReport.issue_count(report: CompatibilityReport) -> u64 {
+    let count: u64 = 0
+    for item in report.requirements {
+        count += item.issues.len()
+    }
+    count
+}
+
+pub fn CompatibilityReport.issues(report: CompatibilityReport) -> Vec<CompatibilityIssue> {
+    let out: Vec<CompatibilityIssue> = Vec.new()
+    for item in report.requirements {
+        for issue in item.issues {
+            out.push(issue.clone())
+        }
+    }
+    out
+}
+
+pub fn RequirementReport.evaluate(
+    registry: CapabilityRegistry,
+    requirement: CapabilityRequirement,
+) -> RequirementReport {
+    let found = CapabilityRegistry.get(registry, requirement.key.clone())
+    match found {
+        .None => {
+            let issues: Vec<CompatibilityIssue> = Vec.new()
+            issues.push(CompatibilityIssue.MissingCapability)
+            RequirementReport { key: requirement.key.clone(), issues }
+        }
+        .Some(capability) => evaluate_against(capability, requirement),
+    }
+}
+
+/// Whether one advertised capability satisfies `requirement` in isolation.
+pub fn Capability.satisfies(capability: Capability, requirement: CapabilityRequirement) -> bool {
+    if capability.key != requirement.key { return false }
+    RequirementReport.is_met(evaluate_against(capability, requirement))
+}
+
+/// All registered descriptors whose advertised features satisfy `requirement`.
+pub fn CapabilityRegistry.matching(
+    registry: CapabilityRegistry,
+    requirement: CapabilityRequirement,
+) -> Vec<Capability> {
+    let out: Vec<Capability> = Vec.new()
+    for entry in registry.entries {
+        if Capability.satisfies(entry, requirement) {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+fn evaluate_against(
+    capability: Capability,
+    requirement: CapabilityRequirement,
+) -> RequirementReport {
+    let issues: Vec<CompatibilityIssue> = Vec.new()
+    if !HealthRequirement.matches(requirement.health, capability.health.clone()) {
+        issues.push(CompatibilityIssue.Unhealthy {
+            required: requirement.health,
+            actual: capability.health.clone(),
+        })
+    }
+    let provider_mismatch = false
+    match requirement.provider.id {
+        .Some(id) => if id != capability.provider.id { provider_mismatch = true }
+        .None => {}
+    }
+    match requirement.provider.version {
+        .Some(version) => if version != capability.provider.version { provider_mismatch = true }
+        .None => {}
+    }
+    if provider_mismatch {
+        issues.push(CompatibilityIssue.ProviderMismatch {
+            required: requirement.provider.clone(),
+            actual_id: capability.provider.id.clone(),
+            actual_version: capability.provider.version.clone(),
+        })
+    }
+    append_limit_issues(mut issues, capability, requirement)
+    append_format_issues(mut issues, capability, requirement)
+    append_resource_issues(mut issues, capability, requirement)
+    RequirementReport { key: requirement.key.clone(), issues }
+}
+
+fn append_limit_issues(
+    mut issues: Vec<CompatibilityIssue>,
+    capability: Capability,
+    requirement: CapabilityRequirement,
+) {
+    for required in requirement.limits {
+        let actual = Capability.limit(capability, required.name.clone())
+        match actual {
+            .None => issues.push(CompatibilityIssue.LimitMismatch(LimitMismatch {
+                name: required.name.clone(),
+                required: required.constraint.clone(),
+                actual: .None,
+                kind: .Missing,
+            })),
+            .Some(actual_value) => match LimitConstraint.matches(required.constraint, actual_value.clone()) {
+                .Some(true) => {}
+                .Some(false) => issues.push(CompatibilityIssue.LimitMismatch(LimitMismatch {
+                    name: required.name.clone(),
+                    required: required.constraint.clone(),
+                    actual: .Some(actual_value.clone()),
+                    kind: .Unsatisfied,
+                })),
+                .None => issues.push(CompatibilityIssue.LimitMismatch(LimitMismatch {
+                    name: required.name.clone(),
+                    required: required.constraint.clone(),
+                    actual: .Some(actual_value.clone()),
+                    kind: .Incomparable {
+                        required: LimitValue.kind(required.constraint.value),
+                        actual: LimitValue.kind(actual_value),
+                    },
+                })),
+            },
+        }
+    }
+}
+
+fn append_format_issues(
+    mut issues: Vec<CompatibilityIssue>,
+    capability: Capability,
+    requirement: CapabilityRequirement,
+) {
+    for required in requirement.formats {
+        let matched = false
+        for supported in capability.formats {
+            if FormatDescriptor.supports(supported, required) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            issues.push(CompatibilityIssue.FormatMismatch(FormatMismatch {
+                required: required.clone(),
+                supported: capability.formats.clone(),
+            }))
+        }
+    }
+}
+
+fn append_resource_issues(
+    mut issues: Vec<CompatibilityIssue>,
+    capability: Capability,
+    requirement: CapabilityRequirement,
+) {
+    let missing: Vec<MemoryDomain> = Vec.new()
+    for needed in requirement.memory_domains {
+        let present = false
+        for supported in capability.memory_domains {
+            if supported == needed {
+                present = true
+                break
+            }
+        }
+        if !present { missing.push(needed.clone()) }
+    }
+    if !missing.is_empty() {
+        issues.push(CompatibilityIssue.MemoryDomainMismatch(MemoryDomainMismatch {
+            missing,
+            supported: capability.memory_domains.clone(),
+        }))
+    }
+
+    if !requirement.latency_modes.is_empty() {
+        let supported: Vec<StableId> = Vec.new()
+        for mode in capability.latency_modes {
+            push_sorted_unique(mut supported, mode.id.clone())
+        }
+        let disjoint = true
+        for accepted in requirement.latency_modes {
+            for candidate in supported {
+                if accepted == candidate {
+                    disjoint = false
+                    break
+                }
+            }
+            if !disjoint { break }
+        }
+        if disjoint {
+            issues.push(CompatibilityIssue.LatencyMismatch(LatencyMismatch {
+                accepted: requirement.latency_modes.clone(),
+                supported,
+            }))
+        }
+    }
+
+    match requirement.exclusivity {
+        .None => {}
+        .Some(wanted) => {
+            if !ExclusivityMode.supports(capability.exclusivity.mode, wanted) {
+                issues.push(CompatibilityIssue.ExclusivityMismatch {
+                    required: wanted,
+                    actual: capability.exclusivity.mode,
+                })
+            }
+        }
+    }
+}
+
+priv fn push_sorted_unique(mut ids: Vec<StableId>, id: StableId) {
+    let i: u64 = 0
+    while i < ids.len() {
+        if ids[i] == id { return }
+        if StableId.compare(ids[i], id) is .Greater { break }
+        i += 1
+    }
+    ids.push(id.clone())
+    let j = ids.len() - 1
+    while j > i {
+        ids[j] = ids[j - 1].clone()
+        j -= 1
+    }
+    ids[i] = id.clone()
+}

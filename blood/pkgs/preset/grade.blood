@@ -1,0 +1,837 @@
+namespace freemix.preset
+
+// Bounds from fm-grade::model.
+pub const MAX_WHITE_BALANCE: i64 = 1000
+pub const MAX_EXPOSURE_MILLISTOPS: i64 = 4000
+pub const MAX_CONTRAST_AMOUNT: i64 = 1000
+pub const MAX_PIVOT_BP: u64 = 10_000
+pub const MAX_SATURATION_PERMILLE: u64 = 3000
+pub const MAX_WHEEL_RADIUS: i64 = 1000
+pub const MAX_WHEEL_MASTER: i64 = 1000
+pub const MAX_CURVE_COORDINATE: u64 = 10_000
+pub const MIN_CURVE_POINTS: u64 = 2
+pub const MAX_CURVE_POINTS: u64 = 16
+pub const MAX_HUE_CURVE_POINTS: u64 = 16
+pub const MAX_HUE_POSITION: u64 = 3599
+pub const MAX_LUMA_POSITION: u64 = 10_000
+pub const MAX_HUE_CURVE_VALUE: i64 = 1000
+pub const LUT_URI_PREFIX: str = "asset://luts/"
+pub const MAX_LUT_URI_BYTES: u64 = 1024
+pub const MAX_LUT_STRENGTH_PERMILLE: u64 = 1000
+
+@derive(Copy, Eq, Show)
+pub struct GradeWhiteBalance {
+    pub temperature: i64
+    pub tint: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct GradeContrast {
+    pub amount: i64
+    pub pivot_bp: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct GradeWheel {
+    pub x: i64
+    pub y: i64
+    pub master: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct GradeWheels {
+    pub lift: GradeWheel
+    pub gamma: GradeWheel
+    pub gain: GradeWheel
+    pub offset: GradeWheel
+}
+
+@derive(Copy, Eq, Show)
+pub struct GradeCurvePoint {
+    pub x: u64
+    pub y: u64
+}
+
+@derive(Eq, Show)
+pub struct GradeCurve {
+    pub points: Vec<GradeCurvePoint>
+}
+
+@derive(Eq, Show)
+pub struct GradeRgbCurves {
+    pub master: GradeCurve
+    pub red: GradeCurve
+    pub green: GradeCurve
+    pub blue: GradeCurve
+}
+
+@derive(Copy, Eq, Show)
+pub struct GradeHuePoint {
+    pub position: u64
+    pub value: i64
+}
+
+@derive(Eq, Show)
+pub struct GradeHueCurve {
+    pub points: Vec<GradeHuePoint>
+}
+
+@derive(Eq, Show)
+pub struct GradeHueCurves {
+    pub hue_vs_hue: GradeHueCurve
+    pub hue_vs_saturation: GradeHueCurve
+    pub luma_vs_saturation: GradeHueCurve
+}
+
+@derive(Eq, Show)
+pub struct GradeLutRef {
+    pub asset_uri: str
+    pub strength_permille: u64
+}
+
+@derive(Eq, Show)
+pub struct Grade {
+    pub enabled: bool
+    pub white_balance: GradeWhiteBalance
+    pub exposure_millistops: i64
+    pub contrast: GradeContrast
+    pub saturation_permille: u64
+    pub wheels: GradeWheels
+    pub curves: GradeRgbCurves
+    pub hue_curves: GradeHueCurves
+    pub lut: Option<GradeLutRef>
+}
+
+pub fn grade_wheel_neutral() -> GradeWheel {
+    GradeWheel { x: 0, y: 0, master: 0 }
+}
+
+pub fn grade_wheels_neutral() -> GradeWheels {
+    GradeWheels {
+        lift: GradeWheel { x: 0, y: 0, master: 0 }
+        gamma: GradeWheel { x: 0, y: 0, master: 0 }
+        gain: GradeWheel { x: 0, y: 0, master: 0 }
+        offset: GradeWheel { x: 0, y: 0, master: 0 }
+    }
+}
+
+pub fn grade_curve_identity() -> GradeCurve {
+    let points: Vec<GradeCurvePoint> = Vec.new()
+    points.push(GradeCurvePoint { x: 0, y: 0 })
+    points.push(GradeCurvePoint { x: MAX_CURVE_COORDINATE, y: MAX_CURVE_COORDINATE })
+    GradeCurve { points }
+}
+
+pub fn grade_curve_empty() -> GradeHueCurve {
+    GradeHueCurve { points: Vec.new() }
+}
+
+pub fn grade_rgb_curves_identity() -> GradeRgbCurves {
+    GradeRgbCurves {
+        master: grade_curve_identity()
+        red: grade_curve_identity()
+        green: grade_curve_identity()
+        blue: grade_curve_identity()
+    }
+}
+
+pub fn grade_hue_curves_identity() -> GradeHueCurves {
+    GradeHueCurves {
+        hue_vs_hue: grade_curve_empty()
+        hue_vs_saturation: grade_curve_empty()
+        luma_vs_saturation: grade_curve_empty()
+    }
+}
+
+pub fn Grade.identity() -> Grade {
+    Grade {
+        enabled: true
+        white_balance: GradeWhiteBalance { temperature: 0, tint: 0 }
+        exposure_millistops: 0
+        contrast: GradeContrast { amount: 0, pivot_bp: 5000 }
+        saturation_permille: 1000
+        wheels: grade_wheels_neutral()
+        curves: grade_rgb_curves_identity()
+        hue_curves: grade_hue_curves_identity()
+        lut: .None
+    }
+}
+
+pub fn GradeWheel.is_neutral(wheel: GradeWheel) -> bool {
+    wheel.x == 0 && wheel.y == 0 && wheel.master == 0
+}
+
+pub fn GradeWheels.is_neutral(wheels: GradeWheels) -> bool {
+    wheels.lift.is_neutral() && wheels.gamma.is_neutral() && wheels.gain.is_neutral() && wheels.offset.is_neutral()
+}
+
+pub fn GradeCurve.is_identity(curve: GradeCurve) -> bool {
+    if curve.points.len() != 2 {
+        return false
+    }
+    curve.points[0].x == 0 && curve.points[0].y == 0 && curve.points[1].x == MAX_CURVE_COORDINATE && curve.points[1].y == MAX_CURVE_COORDINATE
+}
+
+pub fn GradeHueCurve.is_identity(curve: GradeHueCurve) -> bool {
+    for point in curve.points {
+        if point.value != 0 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Grade.is_identity(grade: Grade) -> bool {
+    if !grade.enabled {
+        return true
+    }
+    let lut_neutral = match grade.lut {
+        .None => true
+        .Some(lut) => lut.strength_permille == 0
+    }
+    grade.white_balance.temperature == 0 && grade.white_balance.tint == 0 && grade.exposure_millistops == 0 && grade.contrast.amount == 0 && grade.saturation_permille == 1000 && grade.wheels.is_neutral() && grade.curves.master.is_identity() && grade.curves.red.is_identity() && grade.curves.green.is_identity() && grade.curves.blue.is_identity() && grade.hue_curves.hue_vs_hue.is_identity() && grade.hue_curves.hue_vs_saturation.is_identity() && grade.hue_curves.luma_vs_saturation.is_identity() && lut_neutral
+}
+
+priv fn in_symmetric(value: i64, bound: i64) -> bool {
+    value >= -bound && value <= bound
+}
+
+pub fn validate_lut_uri(uri: str) fails { PresetError } {
+    if uri.len() > MAX_LUT_URI_BYTES {
+        fail PresetError.Invalid { message: "LUT asset URI has ${uri.len()} bytes; maximum is ${MAX_LUT_URI_BYTES}" }
+    }
+    if !uri.starts_with(LUT_URI_PREFIX) {
+        fail PresetError.Invalid { message: "LUT asset URI must start with ${LUT_URI_PREFIX}" }
+    }
+    let path = uri[LUT_URI_PREFIX.len()..uri.len()].clone()
+    if !is_safe_relative_lut_path(path) {
+        fail PresetError.Invalid { message: "LUT asset URI path is invalid" }
+    }
+}
+
+pub fn Grade.validate(grade: Grade) fails { PresetError } {
+    if !in_symmetric(grade.white_balance.temperature, MAX_WHITE_BALANCE) {
+        fail PresetError.Invalid { message: "white-balance temperature ${grade.white_balance.temperature} is outside ±${MAX_WHITE_BALANCE}" }
+    }
+    if !in_symmetric(grade.white_balance.tint, MAX_WHITE_BALANCE) {
+        fail PresetError.Invalid { message: "white-balance tint ${grade.white_balance.tint} is outside ±${MAX_WHITE_BALANCE}" }
+    }
+    if !in_symmetric(grade.exposure_millistops, MAX_EXPOSURE_MILLISTOPS) {
+        fail PresetError.Invalid { message: "exposure ${grade.exposure_millistops} millistops is outside ±${MAX_EXPOSURE_MILLISTOPS}" }
+    }
+    if !in_symmetric(grade.contrast.amount, MAX_CONTRAST_AMOUNT) {
+        fail PresetError.Invalid { message: "contrast amount ${grade.contrast.amount} is outside ±${MAX_CONTRAST_AMOUNT}" }
+    }
+    if grade.contrast.pivot_bp > MAX_PIVOT_BP {
+        fail PresetError.Invalid { message: "contrast pivot ${grade.contrast.pivot_bp} exceeds ${MAX_PIVOT_BP} basis points" }
+    }
+    if grade.saturation_permille > MAX_SATURATION_PERMILLE {
+        fail PresetError.Invalid { message: "saturation ${grade.saturation_permille} exceeds ${MAX_SATURATION_PERMILLE} per mille" }
+    }
+    validate_grade_wheel("lift", grade.wheels.lift)?
+    validate_grade_wheel("gamma", grade.wheels.gamma)?
+    validate_grade_wheel("gain", grade.wheels.gain)?
+    validate_grade_wheel("offset", grade.wheels.offset)?
+    validate_grade_rgb_curve("master", grade.curves.master)?
+    validate_grade_rgb_curve("red", grade.curves.red)?
+    validate_grade_rgb_curve("green", grade.curves.green)?
+    validate_grade_rgb_curve("blue", grade.curves.blue)?
+    validate_grade_hue_curve("hue_vs_hue", MAX_HUE_POSITION, grade.hue_curves.hue_vs_hue)?
+    validate_grade_hue_curve("hue_vs_saturation", MAX_HUE_POSITION, grade.hue_curves.hue_vs_saturation)?
+    validate_grade_hue_curve("luma_vs_saturation", MAX_LUMA_POSITION, grade.hue_curves.luma_vs_saturation)?
+    match grade.lut {
+        .None => ()
+        .Some(lut) => {
+            validate_lut_uri(lut.asset_uri)?
+            if lut.strength_permille > MAX_LUT_STRENGTH_PERMILLE {
+                fail PresetError.Invalid { message: "LUT strength ${lut.strength_permille} exceeds ${MAX_LUT_STRENGTH_PERMILLE} per mille" }
+            }
+        }
+    }
+}
+
+priv fn validate_grade_wheel(name: str, wheel: GradeWheel) fails { PresetError } {
+    let radius = MAX_WHEEL_RADIUS
+    if wheel.x * wheel.x + wheel.y * wheel.y > radius * radius {
+        fail PresetError.Invalid { message: "${name} wheel direction (${wheel.x}, ${wheel.y}) exceeds radius ${MAX_WHEEL_RADIUS}" }
+    }
+    if !in_symmetric(wheel.master, MAX_WHEEL_MASTER) {
+        fail PresetError.Invalid { message: "${name} wheel master ${wheel.master} is outside ±${MAX_WHEEL_MASTER}" }
+    }
+}
+
+priv fn validate_grade_rgb_curve(name: str, curve: GradeCurve) fails { PresetError } {
+    let count = curve.points.len()
+    if count < MIN_CURVE_POINTS || count > MAX_CURVE_POINTS {
+        fail PresetError.Invalid { message: "${name} curve has ${count} points; expected ${MIN_CURVE_POINTS}..=${MAX_CURVE_POINTS}" }
+    }
+    let i: u64 = 0
+    while i < count {
+        let point = curve.points[i]
+        if point.x > MAX_CURVE_COORDINATE || point.y > MAX_CURVE_COORDINATE {
+            fail PresetError.Invalid { message: "${name} curve point ${i} exceeds ${MAX_CURVE_COORDINATE} basis points" }
+        }
+        if i > 0 && point.x <= curve.points[i - 1].x {
+            fail PresetError.Invalid { message: "${name} curve point ${i} x is not strictly increasing" }
+        }
+        i += 1
+    }
+    if curve.points[0].x != 0 {
+        fail PresetError.Invalid { message: "${name} curve must start at x = 0" }
+    }
+    if curve.points[count - 1].x != MAX_CURVE_COORDINATE {
+        fail PresetError.Invalid { message: "${name} curve must end at x = ${MAX_CURVE_COORDINATE}" }
+    }
+}
+
+priv fn validate_grade_hue_curve(name: str, max_position: u64, curve: GradeHueCurve) fails { PresetError } {
+    let count = curve.points.len()
+    if count > MAX_HUE_CURVE_POINTS {
+        fail PresetError.Invalid { message: "${name} curve has ${count} points; maximum is ${MAX_HUE_CURVE_POINTS}" }
+    }
+    let i: u64 = 0
+    while i < count {
+        let point = curve.points[i]
+        if point.position > max_position {
+            fail PresetError.Invalid { message: "${name} curve point ${i} position ${point.position} exceeds ${max_position}" }
+        }
+        if !in_symmetric(point.value, MAX_HUE_CURVE_VALUE) {
+            fail PresetError.Invalid { message: "${name} curve point ${i} value ${point.value} is outside ±${MAX_HUE_CURVE_VALUE}" }
+        }
+        if i > 0 && point.position <= curve.points[i - 1].position {
+            fail PresetError.Invalid { message: "${name} curve point ${i} position is not strictly increasing" }
+        }
+        i += 1
+    }
+}
+
+// ---- Grade JSON encoding/decoding ----
+
+priv fn write_grade_curve(mut out: std.text.Builder, curve: GradeCurve) {
+    out.push_byte(91)
+    let i: u64 = 0
+    while i < curve.points.len() {
+        if i != 0 {
+            out.push_str(", ")
+        }
+        let point = curve.points[i]
+        out.push_str("{\"x\": ")
+        out.push_u64(point.x)
+        out.push_str(", \"y\": ")
+        out.push_u64(point.y)
+        out.push_byte(125)
+        i += 1
+    }
+    out.push_byte(93)
+}
+
+priv fn write_grade_hue_curve(mut out: std.text.Builder, curve: GradeHueCurve) {
+    out.push_byte(91)
+    let i: u64 = 0
+    while i < curve.points.len() {
+        if i != 0 {
+            out.push_str(", ")
+        }
+        let point = curve.points[i]
+        out.push_str("{\"position\": ")
+        out.push_u64(point.position)
+        out.push_str(", \"value\": ")
+        out.push_i64(point.value)
+        out.push_byte(125)
+        i += 1
+    }
+    out.push_byte(93)
+}
+
+pub fn write_grade_json(mut out: std.text.Builder, grade: Grade) {
+    out.push_str("{\"enabled\": ")
+    out.push_bool(grade.enabled)
+    out.push_str(", \"white_balance\": {\"temperature\": ")
+    out.push_i64(grade.white_balance.temperature)
+    out.push_str(", \"tint\": ")
+    out.push_i64(grade.white_balance.tint)
+    out.push_str("}, \"exposure_millistops\": ")
+    out.push_i64(grade.exposure_millistops)
+    out.push_str(", \"contrast\": {\"amount\": ")
+    out.push_i64(grade.contrast.amount)
+    out.push_str(", \"pivot_bp\": ")
+    out.push_u64(grade.contrast.pivot_bp)
+    out.push_str("}, \"saturation_permille\": ")
+    out.push_u64(grade.saturation_permille)
+    out.push_str(", \"wheels\": {")
+    let wheels = grade.wheels
+    let wheel_index: u64 = 0
+    while wheel_index < 4 {
+        let name = match wheel_index {
+            0 => "lift"
+            1 => "gamma"
+            2 => "gain"
+            _ => "offset"
+        }
+        let wheel = match wheel_index {
+            0 => wheels.lift
+            1 => wheels.gamma
+            2 => wheels.gain
+            _ => wheels.offset
+        }
+        if wheel_index != 0 {
+            out.push_str(", ")
+        }
+        out.push_byte(34)
+        out.push_str(name)
+        out.push_str("\": {\"x\": ")
+        out.push_i64(wheel.x)
+        out.push_str(", \"y\": ")
+        out.push_i64(wheel.y)
+        out.push_str(", \"master\": ")
+        out.push_i64(wheel.master)
+        out.push_byte(125)
+        wheel_index += 1
+    }
+    out.push_str("}, \"curves\": {")
+    let curves = grade.curves
+    let curve_index: u64 = 0
+    while curve_index < 4 {
+        let name = match curve_index {
+            0 => "master"
+            1 => "red"
+            2 => "green"
+            _ => "blue"
+        }
+        let curve = match curve_index {
+            0 => curves.master.clone()
+            1 => curves.red.clone()
+            2 => curves.green.clone()
+            _ => curves.blue.clone()
+        }
+        if curve_index != 0 {
+            out.push_str(", ")
+        }
+        out.push_byte(34)
+        out.push_str(name)
+        out.push_str("\": ")
+        write_grade_curve(mut out, curve)
+        curve_index += 1
+    }
+    out.push_str("}, \"hue_curves\": {")
+    let hue = grade.hue_curves
+    let hue_index: u64 = 0
+    while hue_index < 3 {
+        let name = match hue_index {
+            0 => "hue_vs_hue"
+            1 => "hue_vs_saturation"
+            _ => "luma_vs_saturation"
+        }
+        let curve = match hue_index {
+            0 => hue.hue_vs_hue.clone()
+            1 => hue.hue_vs_saturation.clone()
+            _ => hue.luma_vs_saturation.clone()
+        }
+        if hue_index != 0 {
+            out.push_str(", ")
+        }
+        out.push_byte(34)
+        out.push_str(name)
+        out.push_str("\": ")
+        write_grade_hue_curve(mut out, curve)
+        hue_index += 1
+    }
+    out.push_str("}, \"lut\": ")
+    match grade.lut {
+        .None => out.push_str("null")
+        .Some(lut) => {
+            out.push_str("{\"asset_uri\": ")
+            out.push_str(json_quote(lut.asset_uri))
+            out.push_str(", \"strength_permille\": ")
+            out.push_u64(lut.strength_permille)
+            out.push_byte(125)
+        }
+    }
+    out.push_byte(125)
+}
+
+pub fn grade_to_compact_json(grade: Grade) -> str {
+    let out = std.text.Builder.new()
+    write_grade_json(mut out, grade)
+    out.to_str()
+}
+
+pub fn parse_grade_value(move value: JsonValue) -> Grade fails { PresetError } {
+    let obj = JsonObject.new(move value, "grade")?
+    let enabled = obj.boolean("enabled")?
+    let wb_value = obj.take("white_balance")?
+    let wb = JsonObject.new(move wb_value, "white balance")?
+    let temperature = wb.i16("temperature")?
+    let tint = wb.i16("tint")?
+    wb.finish()?
+    let exposure_millistops = obj.i16("exposure_millistops")?
+    let contrast_value = obj.take("contrast")?
+    let contrast_obj = JsonObject.new(move contrast_value, "contrast")?
+    let amount = contrast_obj.i16("amount")?
+    let pivot_bp = contrast_obj.u16("pivot_bp")?
+    contrast_obj.finish()?
+    let saturation_permille = obj.u16("saturation_permille")?
+    let wheels_value = obj.take("wheels")?
+    let wheels_obj = JsonObject.new(move wheels_value, "wheels")?
+    let lift_value = wheels_obj.take("lift")?
+    let lift = parse_grade_wheel_value(move lift_value)?
+    let gamma_value = wheels_obj.take("gamma")?
+    let gamma = parse_grade_wheel_value(move gamma_value)?
+    let gain_value = wheels_obj.take("gain")?
+    let gain = parse_grade_wheel_value(move gain_value)?
+    let offset_value = wheels_obj.take("offset")?
+    let offset = parse_grade_wheel_value(move offset_value)?
+    wheels_obj.finish()?
+    let curves_value = obj.take("curves")?
+    let curves_obj = JsonObject.new(move curves_value, "curves")?
+    let master_value = curves_obj.take("master")?
+    let master = parse_grade_curve_value(move master_value)?
+    let red_value = curves_obj.take("red")?
+    let red = parse_grade_curve_value(move red_value)?
+    let green_value = curves_obj.take("green")?
+    let green = parse_grade_curve_value(move green_value)?
+    let blue_value = curves_obj.take("blue")?
+    let blue = parse_grade_curve_value(move blue_value)?
+    curves_obj.finish()?
+    let hue_value = obj.take("hue_curves")?
+    let hue_obj = JsonObject.new(move hue_value, "hue curves")?
+    let hvh_value = hue_obj.take("hue_vs_hue")?
+    let hue_vs_hue = parse_grade_hue_curve_value(move hvh_value)?
+    let hvs_value = hue_obj.take("hue_vs_saturation")?
+    let hue_vs_saturation = parse_grade_hue_curve_value(move hvs_value)?
+    let lvs_value = hue_obj.take("luma_vs_saturation")?
+    let luma_vs_saturation = parse_grade_hue_curve_value(move lvs_value)?
+    hue_obj.finish()?
+    let lut_value = obj.take("lut")?
+    let lut: Option<GradeLutRef> = match lut_value {
+        .Null => .None
+        .Array(_) | .Bool(_) | .Number(_) | .NegativeNumber(_) | .String(_) | .Object(_) => {
+            let lut_obj = JsonObject.new(move lut_value, "grade lut")?
+            let asset_uri = lut_obj.string("asset_uri")?
+            let strength_permille = lut_obj.u16("strength_permille")?
+            lut_obj.finish()?
+            .Some(GradeLutRef { asset_uri, strength_permille })
+        }
+    }
+    obj.finish()?
+    Grade {
+        enabled
+        white_balance: GradeWhiteBalance { temperature, tint }
+        exposure_millistops
+        contrast: GradeContrast { amount, pivot_bp }
+        saturation_permille
+        wheels: GradeWheels { lift, gamma, gain, offset }
+        curves: GradeRgbCurves { master, red, green, blue }
+        hue_curves: GradeHueCurves { hue_vs_hue, hue_vs_saturation, luma_vs_saturation }
+        lut
+    }
+}
+
+priv fn parse_grade_wheel_value(move value: JsonValue) -> GradeWheel fails { PresetError } {
+    let obj = JsonObject.new(move value, "wheel")?
+    let x = obj.i16("x")?
+    let y = obj.i16("y")?
+    let master = obj.i16("master")?
+    obj.finish()?
+    GradeWheel { x, y, master }
+}
+
+priv fn parse_grade_curve_value(move value: JsonValue) -> GradeCurve fails { PresetError } {
+    let items = expect_json_array(move value, "curve")?
+    let points: Vec<GradeCurvePoint> = Vec.new()
+    for item in move items {
+        let obj = JsonObject.new(move item, "curve point")?
+        let x = obj.u16("x")?
+        let y = obj.u16("y")?
+        obj.finish()?
+        points.push(GradeCurvePoint { x, y })
+    }
+    GradeCurve { points }
+}
+
+priv fn parse_grade_hue_curve_value(move value: JsonValue) -> GradeHueCurve fails { PresetError } {
+    let items = expect_json_array(move value, "hue curve")?
+    let points: Vec<GradeHuePoint> = Vec.new()
+    for item in move items {
+        let obj = JsonObject.new(move item, "hue curve point")?
+        let position = obj.u16("position")?
+        let value_i = obj.i16("value")?
+        obj.finish()?
+        points.push(GradeHuePoint { position, value: value_i })
+    }
+    GradeHueCurve { points }
+}
+
+// ---- Grade preset file ----
+
+@derive(Eq, Show)
+pub enum GradeLutSource {
+    Embedded(str)
+    Sibling(str)
+}
+
+@derive(Eq, Show)
+pub struct GradeFileLut {
+    pub name: str
+    pub strength_permille: u64
+    pub source: GradeLutSource
+}
+
+@derive(Eq, Show)
+pub struct GradePresetFile {
+    pub name: str
+    pub grade: Grade
+    pub lut: Option<GradeFileLut>
+}
+
+@derive(Eq, Show)
+pub struct LoadedGradeLut {
+    pub name: str
+    pub strength_permille: u64
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct LoadedGradePreset {
+    pub name: str
+    pub grade: Grade
+    pub lut: Option<LoadedGradeLut>
+}
+
+@derive(Eq, Show)
+pub struct GradeExportLut {
+    pub name: str
+    pub strength_permille: u64
+    pub text: Option<str>
+}
+
+@derive(Eq, Show)
+pub enum ExportedGradeLut {
+    Embedded
+    Sibling { path: str, written: bool }
+}
+
+pub fn sibling_lut_name(path: str) -> str {
+    let stem = path_file_stem(path)
+    if !stem.is_empty() {
+        let candidate = "${stem}.cube"
+        if is_sibling_lut_name(candidate) {
+            return candidate
+        }
+    }
+    "lut.cube"
+}
+
+pub fn check_grade_preset_file(preset: GradePresetFile) fails { PresetError } {
+    check_preset_name(preset.name, MAX_GRADE_NAME_BYTES)?
+    if preset.grade.lut.is_some() {
+        fail PresetError.Invalid { message: "a shared grade names its LUT in `lut`, not in the grade" }
+    }
+    preset.grade.validate()?
+    match preset.lut {
+        .None => ()
+        .Some(lut) => {
+            check_preset_name(lut.name, MAX_LUT_NAME_BYTES)?
+            if lut.strength_permille > MAX_LUT_STRENGTH_PERMILLE {
+                fail PresetError.Invalid { message: "LUT strength_permille exceeds 1000" }
+            }
+            match lut.source {
+                .Embedded(text) => {
+                    if text.len() > MAX_EMBEDDED_LUT_BYTES {
+                        fail PresetError.Invalid { message: "embedded LUT is ${text.len()} bytes; maximum is ${MAX_EMBEDDED_LUT_BYTES}" }
+                    }
+                    try {
+                        let _ = parse_cube_info(text)?
+                        ()
+                    } catch {
+                        e => fail PresetError.Invalid { message: "embedded LUT: ${CubeError.message(e)}" }
+                    }
+                }
+                .Sibling(file) => {
+                    if !is_sibling_lut_name(file) {
+                        fail PresetError.Invalid { message: "LUT file `${file}` is not a plain .cube file name" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn encode_grade_preset_file(preset: GradePresetFile) -> str fails { PresetError } {
+    check_grade_preset_file(preset)?
+    let out = std.text.Builder.new()
+    out.push_str("{\"schema_version\": ${PRESET_FORMAT_VERSION}, \"kind\": \"grade\", \"name\": ")
+    out.push_str(json_quote(preset.name))
+    out.push_str(", \"grade\": ")
+    write_grade_json(mut out, preset.grade)
+    out.push_str(", \"lut\": ")
+    match preset.lut {
+        .None => out.push_str("null")
+        .Some(lut) => {
+            out.push_str("{\"name\": ")
+            out.push_str(json_quote(lut.name))
+            out.push_str(", \"strength_permille\": ")
+            out.push_u64(lut.strength_permille)
+            out.push_str(", ")
+            match lut.source {
+                .Embedded(text) => {
+                    out.push_str("\"cube\": ")
+                    out.push_str(json_quote(text))
+                }
+                .Sibling(file) => {
+                    out.push_str("\"file\": ")
+                    out.push_str(json_quote(file))
+                }
+            }
+            out.push_byte(125)
+        }
+    }
+    out.push_byte(125)
+    canonical_pretty(out.to_str())?
+}
+
+pub fn decode_grade_preset_file(source: str) -> GradePresetFile fails { PresetError } {
+    let root = parse_preset_root(source, "grade", MAX_PRESET_FILE_BYTES)?
+    let name = root.string("name")?
+    let grade_value = root.take("grade")?
+    let grade = parse_grade_value(move grade_value)?
+    let lut_value = root.take("lut")?
+    let lut: Option<GradeFileLut> = match lut_value {
+        .Null => .None
+        .Array(_) | .Bool(_) | .Number(_) | .NegativeNumber(_) | .String(_) | .Object(_) => {
+            let object = JsonObject.new(move lut_value, "grade preset lut")?
+            let lut_name = object.string("name")?
+            let strength_permille = object.u16("strength_permille")?
+            let cube_opt = object.opt("cube")
+            let file_opt = object.opt("file")
+            let source_kind = match (cube_opt, file_opt) {
+                (.Some(.String(text)), .None) => GradeLutSource.Embedded(text)
+                (.None, .Some(.String(file))) => GradeLutSource.Sibling(file)
+                _ => fail json_shape("a grade preset LUT holds exactly one of `cube` or `file`, a string")
+            }
+            object.finish()?
+            .Some(GradeFileLut { name: lut_name, strength_permille, source: source_kind })
+        }
+    }
+    root.finish()?
+    let preset = GradePresetFile { name, grade, lut }
+    check_grade_preset_file(preset)?
+    preset
+}
+
+pub fn read_grade_preset_file(path: str) -> LoadedGradePreset needs { std.sys.Fs } fails { PresetError } {
+    let text = read_preset_text(path, MAX_PRESET_FILE_BYTES)?
+    let preset = decode_grade_preset_file(text)?
+    let lut: Option<LoadedGradeLut> = match preset.lut {
+        .None => .None
+        .Some(lut) => {
+            let lut_text = match lut.source {
+                .Embedded(text) => text
+                .Sibling(file) => {
+                    let sibling = join_path(path_parent(path), file)
+                    let text = try {
+                        read_preset_text(sibling, MAX_LUT_FILE_BYTES)?
+                    } catch {
+                        err => fail PresetError.Invalid { message: "LUT file ${file}: ${PresetError.message(err)}" }
+                    }
+                    try {
+                        let _ = parse_cube_info(text)?
+                        ()
+                    } catch {
+                        e => fail PresetError.Invalid { message: "LUT file ${file}: ${CubeError.message(e)}" }
+                    }
+                    text
+                }
+            }
+            .Some(LoadedGradeLut { name: lut.name, strength_permille: lut.strength_permille, text: lut_text })
+        }
+    }
+    LoadedGradePreset { name: preset.name, grade: preset.grade, lut }
+}
+
+pub fn write_grade_preset_file(path: str, name: str, grade: Grade, lut: Option<GradeExportLut>, replace_lut_file: bool) -> Option<ExportedGradeLut> needs { std.sys.Fs } fails { PresetError } {
+    let export_grade = grade.clone()
+    export_grade.lut = .None
+    let exported: Option<ExportedGradeLut> = .None
+    let lut_file: Option<GradeFileLut> = match lut {
+        .None => .None
+        .Some(lut) => {
+            let source = match lut.text {
+                .Some(text) if text.len() <= MAX_EMBEDDED_LUT_BYTES => {
+                    exported = .Some(ExportedGradeLut.Embedded)
+                    GradeLutSource.Embedded(text.clone())
+                }
+                text_option => {
+                    let file = sibling_lut_name(path)
+                    let sibling = join_path(path_parent(path), file)
+                    match text_option {
+                        .Some(text) => {
+                            if !replace_lut_file {
+                                let exists = try { std.sys.Fs.exists(sibling)? } catch { e => fail PresetError.Io { detail: std.text.show(e) } }
+                                if exists {
+                                    fail PresetError.LutFileExists { path: sibling }
+                                }
+                            }
+                            write_preset_text(sibling, text)?
+                        }
+                        .None => ()
+                    }
+                    exported = .Some(ExportedGradeLut.Sibling { path: sibling, written: text_option.is_some() })
+                    GradeLutSource.Sibling(file)
+                }
+            }
+            .Some(GradeFileLut { name: lut.name.clone(), strength_permille: lut.strength_permille, source })
+        }
+    }
+    let document = encode_grade_preset_file(GradePresetFile { name: name.clone(), grade: export_grade, lut: lut_file })?
+    write_preset_text(path, document)?
+    exported
+}
+
+// ---- Built-in grade library (fm-grade::presets) ----
+
+@derive(Eq, Show)
+pub struct BuiltinGradePreset {
+    pub id: str
+    pub name: str
+    pub grade: Grade
+}
+
+pub fn builtin_grade_presets() -> Vec<BuiltinGradePreset> {
+    let out: Vec<BuiltinGradePreset> = Vec.new()
+    out.push(BuiltinGradePreset { id: "neutral", name: "Neutral", grade: Grade.identity() })
+    let warm = Grade.identity()
+    warm.white_balance = GradeWhiteBalance { temperature: 250, tint: -50 }
+    warm.saturation_permille = 1050
+    out.push(BuiltinGradePreset { id: "warm", name: "Warm", grade: warm })
+    let cool = Grade.identity()
+    cool.white_balance = GradeWhiteBalance { temperature: -250, tint: 50 }
+    out.push(BuiltinGradePreset { id: "cool", name: "Cool", grade: cool })
+    let punchy = Grade.identity()
+    punchy.contrast = GradeContrast { amount: 250, pivot_bp: 5000 }
+    punchy.saturation_permille = 1300
+    out.push(BuiltinGradePreset { id: "punchy", name: "Punchy", grade: punchy })
+    let faded = Grade.identity()
+    faded.contrast = GradeContrast { amount: -150, pivot_bp: 5000 }
+    faded.saturation_permille = 750
+    faded.wheels.lift = GradeWheel { x: 0, y: 0, master: 100 }
+    let faded_points: Vec<GradeCurvePoint> = Vec.new()
+    faded_points.push(GradeCurvePoint { x: 0, y: 600 })
+    faded_points.push(GradeCurvePoint { x: MAX_CURVE_COORDINATE, y: 9400 })
+    faded.curves.master = GradeCurve { points: faded_points }
+    out.push(BuiltinGradePreset { id: "faded", name: "Faded", grade: faded })
+    let bw = Grade.identity()
+    bw.contrast = GradeContrast { amount: 100, pivot_bp: 5000 }
+    bw.saturation_permille = 0
+    out.push(BuiltinGradePreset { id: "bw", name: "B&W", grade: bw })
+    out
+}
+
+pub fn builtin_grade(id: str) -> Option<BuiltinGradePreset> {
+    for preset in builtin_grade_presets() {
+        if preset.id == id {
+            return .Some(preset.clone())
+        }
+    }
+    .None
+}

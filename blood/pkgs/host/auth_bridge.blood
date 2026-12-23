@@ -1,0 +1,176 @@
+namespace freemix.host
+
+// Bridges FreeMix's domain `freemix.auth.AuthGate` authority into the HTTP API
+// `freemix.api.TokenAuthenticator` contract. The layer keeps no credentials of
+// its own: every bearer token is resolved by `AuthGate.authenticate`, so device
+// revocation/disable state is authoritative and immediate.
+
+/// Deterministic non-zero 64-bit FNV-1a identity derived from a principal
+/// identifier string. Stable across processes for the same account/session.
+pub fn stable_id64(text: str) -> u64 {
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        hash = hash ^ bytes[i].to_u64()
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3)
+        i += 1u64
+    }
+    if hash == 0u64 { 1u64 } else { hash }
+}
+
+/// Maps one `freemix.auth.Role` onto the protocol's `Role`. `freemix.auth`
+/// has no separate Replay role; Replay exists only as a protocol token.
+pub fn protocol_role_for_auth_role(role: freemix.auth.Role) -> freemix.protocol.Role {
+    match role {
+        .Viewer => .Viewer,
+        .Graphics => .Graphics,
+        .Audio => .Audio,
+        .Operator => .Operator,
+        .Admin => .Admin,
+    }
+}
+
+/// Collapses a principal's role set into the highest protocol role, using
+/// precedence Admin > Operator > Audio > Graphics > Viewer.
+pub fn protocol_role_for_roles(roles: Vec<freemix.auth.Role>) -> freemix.protocol.Role {
+    let best_rank: u64 = 0u64
+    let chosen: freemix.protocol.Role = .Viewer
+    for candidate in roles {
+        let rank: u64 = match candidate {
+            .Viewer => 0u64,
+            .Graphics => 1u64,
+            .Audio => 2u64,
+            .Operator => 3u64,
+            .Admin => 4u64,
+        }
+        if rank > best_rank {
+            best_rank = rank
+            chosen = protocol_role_for_auth_role(candidate)
+        }
+    }
+    chosen
+}
+
+/// Reverse mapping; protocol `Replay` has no `freemix.auth` counterpart.
+pub fn auth_role_for_protocol_role(role: freemix.protocol.Role) -> Option<freemix.auth.Role> {
+    match role {
+        .Viewer => .Some(.Viewer),
+        .Graphics => .Some(.Graphics),
+        .Audio => .Some(.Audio),
+        .Operator => .Some(.Operator),
+        .Admin => .Some(.Admin),
+        .Replay => .None,
+    }
+}
+
+/// Projects an authenticated authority principal into the wire caller context.
+/// `principal_id` and `session_id` are deterministic non-zero identifiers
+/// derived from the validated user/session id strings.
+pub fn caller_context_from_principal(
+    principal: freemix.auth.Principal,
+) -> freemix.ingress.CallerContext {
+    let user = freemix.auth.Principal.user_id(principal.clone())
+    let session = freemix.auth.Principal.session_id(principal.clone())
+    let role = protocol_role_for_roles(freemix.auth.Principal.roles(principal.clone()))
+    let principal_id = stable_id64("user:${user.as_str()}")
+    let session_id = stable_id64("session:${session.as_str()}")
+    freemix.ingress.CallerContext {
+        principal_id: principal_id
+        session_id: session_id
+        role: role
+    }
+}
+
+/// TokenAuthenticator backed by the real `freemix.auth.AuthGate` authority.
+/// Any `AuthError` (invalid token, revoked/disabled device, unauthorized
+/// identity) maps to `None`, which the API turns into a 401 Unauthorized.
+pub layer freemix.api.TokenAuthenticator.FromAuth: freemix.api.TokenAuthenticator needs { freemix.auth.AuthGate } {
+    fn authenticate(token: str) -> Option<freemix.ingress.CallerContext> {
+        let authenticated: Option<freemix.auth.Principal> = try {
+            .Some(freemix.auth.AuthGate.authenticate(token)?)
+        } catch {
+            freemix.auth.AuthError.InvalidToken => .None,
+            freemix.auth.AuthError.RevokedDevice { .. } => .None,
+            freemix.auth.AuthError.DisabledDevice { .. } => .None,
+            freemix.auth.AuthError.Unauthorized { .. } => .None,
+        }
+        match authenticated {
+            .Some(principal) => .Some(caller_context_from_principal(principal)),
+            .None => .None,
+        }
+    }
+}
+
+/// Provides the auth-to-API layer; combine with an `AuthGate` layer
+/// (`AuthGate.MemoryWith(seed)` or the daemon authority).
+pub bundle AuthBridgeRig = { freemix.api.TokenAuthenticator.FromAuth }
+
+/// Maps a protocol command payload onto the fine-grained `freemix.auth.Action`
+/// that the authority policy evaluates for it.
+pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> freemix.auth.Action {
+    match payload {
+        .ReorderInputs { .. } => .EditProject,
+        .RenameInput { .. } => .EditProject,
+        .AddInput { .. } => .EditProject,
+        .RemoveInput { .. } => .EditProject,
+        .SelectPreview { .. } => .SelectPreview,
+        .Cut => .Cut,
+        .Fade { .. } => .Fade,
+        .Transition { .. } => .AutoTransition,
+        .SetFadeToBlack { .. } => .FadeToBlack,
+        .SetOverlay { active, .. } => if active { .TakeOverlay } else { .OverlayOff },
+        .RecordStart { .. } => .Record,
+        .RecordStop { .. } => .Record,
+        .StreamStart { .. } => .Stream,
+        .StreamStop { .. } => .Stream,
+        .PageNavigate { .. } => .MediaTransport,
+        .Playlist { .. } => .PlaylistControl,
+        .Replay { .. } => .ReplayLive,
+        .Reel { .. } => .ReplayLive,
+        .SetScript { .. } => .EditProject,
+        .RemoveScript { .. } => .EditProject,
+        .RunScript { .. } => .RunScript,
+        .StopScript { .. } => .RunScript,
+    }
+}
+
+/// Legacy command-class form of [[command_required_action]] (ViewStatus is
+/// implicit in every authenticated session).
+pub fn command_required_class(payload: freemix.protocol.CommandPayload) -> freemix.auth.CommandClass {
+    freemix.auth.Action.command_class(command_required_action(payload))
+}
+
+/// Authorizes one protocol command payload against the authority policy,
+/// collapsing any `AuthError` into a boolean denial for pre-dispatch checks.
+pub fn authorize_payload(
+    principal: freemix.auth.Principal,
+    payload: freemix.protocol.CommandPayload,
+) -> bool needs { freemix.auth.AuthGate } {
+    let action = command_required_action(payload)
+    try {
+        freemix.auth.AuthGate.authorize(principal, action)?
+        true
+    } catch {
+        freemix.auth.AuthError.InvalidToken => false,
+        freemix.auth.AuthError.RevokedDevice { .. } => false,
+        freemix.auth.AuthError.DisabledDevice { .. } => false,
+        freemix.auth.AuthError.Unauthorized { .. } => false,
+    }
+}
+
+/// Wraps `freemix.auth.authorize_command` for callers using command classes.
+pub fn authorize_command_class(
+    principal: freemix.auth.Principal,
+    class: freemix.auth.CommandClass,
+) -> bool needs { freemix.auth.AuthGate } {
+    try {
+        freemix.auth.authorize_command(principal, class)?
+        true
+    } catch {
+        freemix.auth.AuthError.InvalidToken => false,
+        freemix.auth.AuthError.RevokedDevice { .. } => false,
+        freemix.auth.AuthError.DisabledDevice { .. } => false,
+        freemix.auth.AuthError.Unauthorized { .. } => false,
+    }
+}

@@ -1,0 +1,420 @@
+namespace freemix.persistence
+
+/// Minimum 1D size or 3D edge (`fm-grade::cube`).
+pub const MIN_CUBE_SIZE: u64 = 2
+pub const MAX_CUBE_3D_EDGE: u64 = 65
+pub const MAX_CUBE_1D_SIZE: u64 = 65_536
+
+/// Validated `.cube` header summary.
+@derive(Eq, Show)
+pub struct LutInfo {
+    pub kind: freemix.model.CubeKind
+    pub size: u64
+    pub entries: u64
+    pub title: Option<str>
+    pub warnings: Vec<str>
+}
+
+/// Result of storing one LUT text file at `assets/luts/<id>.cube`.
+@derive(Eq, Show)
+pub struct StoredLut {
+    pub id: u64
+    pub path: str
+    pub bytes: u64
+    pub info: LutInfo
+}
+
+priv fn cube_split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < bytes.len() {
+        while i < bytes.len() {
+            let b = bytes[i]
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i >= bytes.len() {
+            break
+        }
+        let start = i
+        while i < bytes.len() {
+            let b = bytes[i]
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+                break
+            }
+            i += 1
+        }
+        out.push(s[start..i].clone())
+    }
+    out
+}
+
+priv fn cube_strip_comment(line: str) -> str {
+    let bytes = std.bytes.of_str(line)
+    for i in 0..bytes.len() {
+        if bytes[i] == '#' {
+            return line[0..i].clone()
+        }
+    }
+    line.clone()
+}
+
+priv fn cube_validate_size(kind: freemix.model.CubeKind, size: u64) fails { PersistenceError } {
+    let maximum = if kind is freemix.model.CubeKind.OneD {
+        MAX_CUBE_1D_SIZE
+    } else {
+        MAX_CUBE_3D_EDGE
+    }
+    if size < MIN_CUBE_SIZE || size > maximum {
+        fail PersistenceError.LutInvalid {
+            detail: "LUT size ${size} is outside 2..=${maximum} for its kind",
+        }
+    }
+}
+
+priv fn cube_check_number(token: str) -> bool {
+    let bytes = std.bytes.of_str(token)
+    if bytes.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    if bytes[0] == '+' || bytes[0] == '-' {
+        i = 1
+    }
+    if i >= bytes.len() {
+        return false
+    }
+    let start_digits = i
+    while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' {
+        i += 1
+    }
+    if i == start_digits {
+        return false
+    }
+    if i < bytes.len() && bytes[i] == '.' {
+        i += 1
+        let frac_start = i
+        while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' {
+            i += 1
+        }
+        if i == frac_start {
+            return false
+        }
+    }
+    if i < bytes.len() && (bytes[i] == 'e' || bytes[i] == 'E') {
+        i += 1
+        if i < bytes.len() && (bytes[i] == '+' || bytes[i] == '-') {
+            i += 1
+        }
+        let exp_start = i
+        while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' {
+            i += 1
+        }
+        if i == exp_start {
+            return false
+        }
+    }
+    i == bytes.len()
+}
+
+priv fn cube_parse_three(tokens: Vec<str>) -> Option<[f64; 3]> {
+    if tokens.len() != 3 {
+        return .None
+    }
+    let values: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3 {
+        if !cube_check_number(tokens[i].clone()) {
+            return .None
+        }
+        let parsed = try {
+            std.num.parse_f64(tokens[i].clone())?
+        } catch {
+            _ => return .None
+        }
+        if !std.f64.is_finite(parsed) {
+            return .None
+        }
+        values[i] = parsed
+    }
+    .Some(values)
+}
+
+/// Validates `.cube` syntax, header uniqueness/bounds, and the exact entry
+/// count, never trapping on malformed text. Mirrors `fm-grade::parse_cube`.
+pub fn validate_cube_text(source: str) -> LutInfo fails { PersistenceError } {
+    if source.len() > MAX_LUT_FILE_BYTES {
+        fail PersistenceError.LutTooLarge { bytes: source.len(), maximum: MAX_LUT_FILE_BYTES }
+    }
+    let text = if source.len() >= 3 && source.byte(0) == 0xef && source.byte(1) == 0xbb && source.byte(2) == 0xbf {
+        source[3..source.len()].clone()
+    } else {
+        source.clone()
+    }
+    let title: Option<str> = .None
+    let size_kind: Option<freemix.model.CubeKind> = .None
+    let size_value: Option<u64> = .None
+    let domain_min: Option<[f64; 3]> = .None
+    let domain_max: Option<[f64; 3]> = .None
+    let saw_range: bool = false
+    let entries: u64 = 0
+    let expected: u64 = 0
+    let warnings: Vec<str> = Vec.new()
+    let line_number: u64 = 0
+    for raw_line in text.lines() {
+        line_number += 1
+        let content = cube_strip_comment(raw_line).trim()
+        if content.len() == 0 {
+            continue
+        }
+        let tokens = cube_split_ws(content)
+        if tokens.len() == 0 {
+            continue
+        }
+        let first = tokens[0].clone()
+        if cube_check_number(first) {
+            if size_kind is .None || size_value is .None {
+                fail PersistenceError.LutInvalid { detail: "line ${line_number}: LUT data before a size declaration" }
+            }
+            let limit = match size_kind {
+                .Some(kind) => if kind is freemix.model.CubeKind.OneD { size_value ?? 0 } else { (size_value ?? 0) * (size_value ?? 0) * (size_value ?? 0) },
+                .None => 0,
+            }
+            if entries == limit {
+                fail PersistenceError.LutInvalid { detail: "line ${line_number}: LUT has more than the ${limit} declared entries" }
+            }
+            if cube_parse_three(tokens.clone()) is .None {
+                fail PersistenceError.LutInvalid { detail: "line ${line_number}: malformed LUT row" }
+            }
+            entries += 1
+            continue
+        }
+        if entries > 0 {
+            fail PersistenceError.LutInvalid { detail: "line ${line_number}: keyword after LUT data" }
+        }
+        let arguments: str = if content.len() > first.len() {
+            content[first.len()..content.len()].trim().clone()
+        } else {
+            ""
+        }
+        if first == "TITLE" {
+            if title.is_some() {
+                fail PersistenceError.LutInvalid { detail: "line ${line_number}: duplicate TITLE" }
+            }
+            if arguments.len() < 2 || arguments.byte(0) != '"' || arguments.byte(arguments.len() - 1) != '"' {
+                fail PersistenceError.LutInvalid { detail: "line ${line_number}: malformed TITLE" }
+            }
+            let inner = arguments[1..arguments.len() - 1].clone()
+            if inner.contains("\"") {
+                fail PersistenceError.LutInvalid { detail: "line ${line_number}: malformed TITLE" }
+            }
+            title = .Some(inner)
+        } else if first == "LUT_1D_SIZE" || first == "LUT_3D_SIZE" {
+            let kind = if first == "LUT_1D_SIZE" { freemix.model.CubeKind.OneD } else { freemix.model.CubeKind.ThreeD }
+            let parts = cube_split_ws(arguments)
+            if size_kind is .Some(_) {
+                match size_kind {
+                    .Some(existing) => if existing == kind {
+                        fail PersistenceError.LutInvalid { detail: "line ${line_number}: duplicate ${first}" }
+                    } else {
+                        fail PersistenceError.LutInvalid { detail: "line ${line_number}: LUT_1D_SIZE and LUT_3D_SIZE are mutually exclusive" }
+                    },
+                    .None => {}
+                }
+            }
+            if parts.len() != 1 {
+                fail PersistenceError.LutInvalid { detail: "line ${line_number}: malformed ${first}" }
+            }
+            let size = try {
+                std.text.parse_u64(parts[0].clone())?
+            } catch {
+                _ => fail PersistenceError.LutInvalid { detail: "line ${line_number}: malformed ${first}" }
+            }
+            cube_validate_size(kind, size)?
+            size_kind = .Some(kind)
+            size_value = .Some(size)
+        } else if first == "DOMAIN_MIN" || first == "DOMAIN_MAX" {
+            let values = match cube_parse_three(cube_split_ws(arguments)) {
+                .Some(v) => v,
+                .None => fail PersistenceError.LutInvalid { detail: "line ${line_number}: malformed ${first}" },
+            }
+            let is_min = first == "DOMAIN_MIN"
+            if saw_range || (is_min && domain_min.is_some()) || (!is_min && domain_max.is_some()) {
+                fail PersistenceError.LutInvalid { detail: "line ${line_number}: duplicate domain declaration" }
+            }
+            if is_min {
+                domain_min = .Some(values)
+            } else {
+                domain_max = .Some(values)
+            }
+        } else if first == "LUT_1D_INPUT_RANGE" || first == "LUT_3D_INPUT_RANGE" {
+            let parts = cube_split_ws(arguments)
+            if parts.len() != 2 {
+                fail PersistenceError.LutInvalid { detail: "line ${line_number}: malformed ${first}" }
+            }
+            let low = try {
+                std.num.parse_f64(parts[0].clone())?
+            } catch {
+                _ => fail PersistenceError.LutInvalid { detail: "line ${line_number}: malformed ${first}" }
+            }
+            let high = try {
+                std.num.parse_f64(parts[1].clone())?
+            } catch {
+                _ => fail PersistenceError.LutInvalid { detail: "line ${line_number}: malformed ${first}" }
+            }
+            if saw_range || domain_min.is_some() || domain_max.is_some() {
+                fail PersistenceError.LutInvalid { detail: "line ${line_number}: duplicate domain declaration" }
+            }
+            if !std.f64.is_finite(low) || !std.f64.is_finite(high) || !(low < high) {
+                fail PersistenceError.LutInvalid { detail: "line ${line_number}: invalid input range" }
+            }
+            saw_range = true
+            domain_min = .Some([low, low, low])
+            domain_max = .Some([high, high, high])
+        } else {
+            warnings.push("line ${line_number}: ignored unknown keyword ${first}")
+        }
+    }
+    let (kind, size) = match (size_kind, size_value) {
+        (.Some(k), .Some(s)) => (k, s),
+        _ => fail PersistenceError.LutInvalid { detail: "LUT declares no LUT_1D_SIZE or LUT_3D_SIZE" },
+    }
+    if domain_min is .Some(min_v) && domain_max is .Some(max_v) {
+        for i in 0..3 {
+            if !(min_v[i] < max_v[i]) {
+                fail PersistenceError.LutInvalid { detail: "LUT domain must satisfy DOMAIN_MIN < DOMAIN_MAX" }
+            }
+        }
+    }
+    expected = if kind is freemix.model.CubeKind.OneD { size } else { size * size * size }
+    if entries != expected {
+        fail PersistenceError.LutInvalid { detail: "LUT has ${entries} entries; expected ${expected}" }
+    }
+    LutInfo { kind, size, entries, title, warnings }
+}
+
+/// Stores validated `.cube` text at `assets/luts/<id>.cube`. Identical
+/// content is idempotent; different existing content fails `LutAlreadyExists`
+/// unless `overwrite` is true (source import refuses id reuse by default so
+/// earlier manifests/journals keep finding the LUT they recorded).
+pub fn store_lut(root: str, id: u64, text: str, overwrite: bool) -> StoredLut needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    if id == 0 {
+        fail PersistenceError.InvalidName { what: "LUT id", name: "0", reason: "LUT ids are one-based" }
+    }
+    let info = validate_cube_text(text.clone())?
+    let path = lut_path(root, id)
+    let exists = path_exists(path)?
+    if exists {
+        let existing_bytes = read_bytes_bounded(path, MAX_LUT_FILE_BYTES, "LUT file")?
+        let existing = try {
+            std.text.from_utf8(existing_bytes)?
+        } catch {
+            _ => ""
+        }
+        if existing == text {
+            return StoredLut { id, path, bytes: std.bytes.of_str(text).len(), info }
+        }
+        if !overwrite {
+            fail PersistenceError.LutAlreadyExists { path: path.clone() }
+        }
+    }
+    ensure_dir(luts_root(root))?
+    write_text_atomic(path, text.clone())?
+    StoredLut { id, path, bytes: std.bytes.of_str(text).len(), info }
+}
+
+/// Reads and revalidates one bundled LUT. When `expected_kind` and
+/// `expected_size` are supplied (from a project record), a mismatch fails
+/// `LutMismatch` exactly like `fm-persistence::load_lut_source`.
+pub fn load_lut(root: str, id: u64, expected_kind: Option<freemix.model.CubeKind>, expected_size: Option<u64>) -> (str, LutInfo) needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    if id == 0 {
+        fail PersistenceError.InvalidName { what: "LUT id", name: "0", reason: "LUT ids are one-based" }
+    }
+    let path = lut_path(root, id)
+    let exists = path_exists(path)?
+    if !exists {
+        fail PersistenceError.NotFound { path: path.clone() }
+    }
+    let text = read_text_bounded(path, MAX_LUT_FILE_BYTES, "LUT file")?
+    let info = validate_cube_text(text.clone())?
+    match expected_kind {
+        .Some(kind) => if info.kind != kind {
+            fail PersistenceError.LutMismatch { detail: "expected kind ${std.text.show(kind)}, found ${std.text.show(info.kind)}" }
+        },
+        .None => {}
+    }
+    match expected_size {
+        .Some(size) => if info.size != size {
+            fail PersistenceError.LutMismatch { detail: "expected size ${size}, found ${info.size}" }
+        },
+        .None => {}
+    }
+    (text, info)
+}
+
+/// Summary of one bundled LUT file.
+@derive(Eq, Show)
+pub struct BundledLutEntry {
+    pub id: u64
+    pub path: str
+    pub bytes: u64
+}
+
+/// Lists `<digits>.cube` LUT files under `assets/luts`, sorted by id.
+pub fn list_luts(root: str) -> Vec<BundledLutEntry> needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    let out: Vec<BundledLutEntry> = Vec.new()
+    let dir = luts_root(root)
+    if !path_exists(dir)? {
+        return out
+    }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => fail fs_io_detail(dir, e)
+    }
+    for entry in entries {
+        if !(entry.kind is std.sys.FileKind.File) || !entry.name.ends_with(".cube") {
+            continue
+        }
+        let stem = entry.name[0..entry.name.len() - 5].clone()
+        if stem.len() == 0 {
+            continue
+        }
+        let bytes = std.bytes.of_str(stem)
+        let digits = true
+        for i in 0..bytes.len() {
+            if bytes[i] < '0' || bytes[i] > '9' {
+                digits = false
+                break
+            }
+        }
+        if !digits {
+            continue
+        }
+        let id = try {
+            std.text.parse_u64(stem)?
+        } catch {
+            _ => continue
+        }
+        if id == 0 {
+            continue
+        }
+        let path = join_path(dir, entry.name.clone())
+        let st = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            e => fail fs_io_error(path, e)
+        }
+        out.push(BundledLutEntry { id, path, bytes: st.len })
+    }
+    out.sort_by(|a: BundledLutEntry, b: BundledLutEntry| -> std.Ordering {
+        a.id.cmp(b.id)
+    })
+    out
+}

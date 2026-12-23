@@ -1,0 +1,110 @@
+namespace freemix.audio
+
+test "simd apply_gain matches scalar within tight tolerance" (seed: u64, mut t: std.Tape) {
+    for _ in 0..8 {
+        let n = t.uint_span(0, 65)
+        let gain = t.uint_span(0, 4000).to_f32() / 1000.0 - 1.5
+        let a: Vec<f32> = Vec.with_capacity(n)
+        let b: Vec<f32> = Vec.with_capacity(n)
+        for _ in 0..n {
+            let v = t.uint_span(0, 20_001).to_f32() / 10_000.0 - 1.0
+            a.push(v)
+            b.push(v)
+        }
+        apply_gain_simd(mut a, gain)
+        apply_gain_scalar(mut b, gain)
+        let i: u64 = 0
+        while i < n {
+            let diff = std.f32.abs(a[i] - b[i])
+            assert diff <= 0.000_001
+            i += 1
+        }
+    }
+}
+
+test "simd mix_accumulate matches scalar" (seed: u64, mut t: std.Tape) {
+    for _ in 0..8 {
+        let n = t.uint_span(0, 65)
+        let gain = t.uint_span(0, 3000).to_f32() / 1000.0 - 0.5
+        let src: Vec<f32> = Vec.with_capacity(n)
+        let d1: Vec<f32> = Vec.with_capacity(n)
+        let d2: Vec<f32> = Vec.with_capacity(n)
+        for _ in 0..n {
+            let s = t.uint_span(0, 10_001).to_f32() / 5000.0 - 1.0
+            let d = t.uint_span(0, 10_001).to_f32() / 5000.0 - 1.0
+            src.push(s)
+            d1.push(d)
+            d2.push(d)
+        }
+        mix_accumulate_simd(src, gain, mut d1)
+        mix_accumulate_scalar(src, gain, mut d2)
+        let i: u64 = 0
+        while i < n {
+            let diff = std.f32.abs(d1[i] - d2[i])
+            assert diff <= 0.000_002
+            i += 1
+        }
+    }
+}
+
+test "simd stereo mix uses lane-alternating channel gains" {
+    let src: Vec<f32> = []
+    let dst: Vec<f32> = []
+    for i in 0..9 {
+        src.push((i + 1).to_f32())
+        dst.push(0.0)
+    }
+    mix_accumulate_stereo_simd(src, 0.5, 2.0, mut dst)
+    for i in 0..9 {
+        let want = if i % 2 == 0 { src[i] * 0.5 } else { src[i] * 2.0 }
+        assert std.f32.abs(dst[i] - want) <= 0.000_001
+    }
+}
+
+test "simd peak, sum squares and clamp match scalar" (seed: u64, mut t: std.Tape) {
+    for _ in 0..8 {
+        let n = t.uint_span(1, 65)
+        let xs: Vec<f32> = Vec.with_capacity(n)
+        for _ in 0..n {
+            let v = t.uint_span(0, 40_001).to_f32() / 10_000.0 - 2.0
+            xs.push(v)
+        }
+        let p = peak_abs_simd(xs)
+        let ps = peak_abs_scalar(xs)
+        assert std.f32.abs(p - ps) <= 0.000_001
+        let ss = sum_squares_simd(xs)
+        let sss = sum_squares_scalar(xs)
+        assert std.f32.abs(ss - sss) <= 0.002 * (1.0 + sss)
+        let c1 = xs.clone()
+        let c2 = xs.clone()
+        clamp_samples_simd(mut c1, -0.5, 0.5)
+        for i in 0..n {
+            let v = c2[i]
+            let want = if v < -0.5 { -0.5 } else if v > 0.5 { 0.5 } else { v }
+            assert c1[i] == want
+        }
+    }
+}
+
+test "verify.property: apply_gain_simd is linear over repeated calls" {
+    verify.property(.{ seed: 77, trials: 80 }) { mut t =>
+        let n = t.uint_span(0, 64)
+        let g1 = t.uint_span(1, 1000).to_f32() / 500.0
+        let g2 = t.uint_span(1, 1000).to_f32() / 500.0
+        let a: Vec<f32> = Vec.with_capacity(n)
+        let b: Vec<f32> = Vec.with_capacity(n)
+        for _ in 0..n {
+            let v = t.uint_span(0, 401).to_f32() / 100.0 - 2.0
+            a.push(v)
+            b.push(v)
+        }
+        apply_gain_simd(mut a, g1)
+        apply_gain_simd(mut a, g2)
+        apply_gain_simd(mut b, g1 * g2)
+        let ok = true
+        for i in 0..n {
+            if std.f32.abs(a[i] - b[i]) > 0.000_01 { ok = false }
+        }
+        ok
+    }
+}

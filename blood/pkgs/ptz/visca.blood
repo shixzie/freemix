@@ -1,0 +1,786 @@
+namespace freemix.ptz
+
+// Pure Sony VISCA message encoding and reply parsing.
+// Sign conventions follow the domain types: positive pan is right, positive
+// tilt is up, positive zoom is tele, and positive focus is far.
+
+/// Terminator byte ending every VISCA message.
+pub const VISCA_TERMINATOR: u8 = 0xFF
+/// Largest VISCA message, including header and terminator.
+pub const VISCA_MAX_MESSAGE_LEN: u64 = 16
+/// Largest pan speed byte accepted by PanTiltDrive.
+pub const VISCA_MAX_PAN_SPEED: u8 = 0x18
+/// Largest tilt speed byte accepted by PanTiltDrive.
+pub const VISCA_MAX_TILT_SPEED: u8 = 0x14
+/// Largest variable zoom/focus speed nibble.
+pub const VISCA_MAX_LENS_SPEED: u8 = 0x07
+/// Largest preset slot that can be encoded without colliding with the terminator.
+pub const VISCA_MAX_PRESET: u8 = 0xFE
+
+/// Peripheral address on a VISCA daisy chain (1 through 7).
+@derive(Copy, Eq, Hash, Show)
+pub struct ViscaAddress { priv value: u8 }
+
+pub fn ViscaAddress.make(value: u8) -> Option<ViscaAddress> {
+    if value >= 1 && value <= 7 { .Some(ViscaAddress { value }) } else { .None }
+}
+
+pub fn visca_default_address() -> ViscaAddress {
+    ViscaAddress { value: 1 }
+}
+
+pub fn ViscaAddress.get(address: ViscaAddress) -> u8 {
+    address.value
+}
+
+/// Controller-to-camera header byte, 0x8x.
+pub fn ViscaAddress.command_header(address: ViscaAddress) -> u8 {
+    0x80 | address.value
+}
+
+/// Camera-to-controller header byte, a nibble pair where y = address + 8.
+pub fn ViscaAddress.reply_header(address: ViscaAddress) -> u8 {
+    (address.value + 8) << 4
+}
+
+/// Memory operation for CAM_Memory.
+@derive(Copy, Eq, Show)
+pub enum PresetAction {
+    Reset,
+    Set,
+    Recall,
+}
+
+priv fn preset_action_code(action: PresetAction) -> u8 {
+    match action {
+        .Reset => 0x00
+        .Set => 0x01
+        .Recall => 0x02
+    }
+}
+
+/// Focus mode for CAM_Focus.
+@derive(Copy, Eq, Show)
+pub enum FocusMode {
+    Auto,
+    Manual,
+}
+
+/// Speeds used when an intent carries no explicit speed (absolute/relative moves).
+@derive(Copy, Eq, Show)
+pub struct ViscaMoveSpeeds {
+    pub pan: u8,
+    pub tilt: u8,
+}
+
+pub fn visca_default_speeds() -> ViscaMoveSpeeds {
+    ViscaMoveSpeeds { pan: VISCA_MAX_PAN_SPEED, tilt: VISCA_MAX_TILT_SPEED }
+}
+
+/// One VISCA command. Values are validated when encoded.
+@derive(Copy, Eq, Show)
+pub enum ViscaCommand {
+    /// Broadcast IF_Clear: 88 01 00 01 FF.
+    IfClearBroadcast
+    /// Broadcast AddressSet: 88 30 01 FF.
+    AddressSetBroadcast
+    /// CommandCancel for socket 1 or 2: 8x 2p FF.
+    CommandCancel { socket: u8 }
+    /// Pan-tiltDrive with signed speeds; zero stops that axis.
+    PanTiltDrive { pan: i8, tilt: i8 }
+    /// Pan-tiltDrive absolute position: 16-bit two's-complement nibbles.
+    PanTiltAbsolute { speeds: ViscaMoveSpeeds, pan: i32, tilt: i32 }
+    /// Pan-tiltDrive relative position: 16-bit two's-complement nibbles.
+    PanTiltRelative { speeds: ViscaMoveSpeeds, pan: i32, tilt: i32 }
+    PanTiltHome
+    PanTiltReset
+    /// Variable zoom: positive is tele, negative is wide, zero stops.
+    ZoomDrive { speed: i8 }
+    /// CAM_Zoom direct position 0..=0xFFFF.
+    ZoomDirect { position: i32 }
+    /// Variable focus: positive is far, negative is near, zero stops.
+    FocusDrive { speed: i8 }
+    /// CAM_Focus direct position 0..=0xFFFF.
+    FocusDirect { position: i32 }
+    FocusMode(FocusMode)
+    /// CAM_Memory on slot 0..=0xFE.
+    Preset { action: PresetAction, slot: u16 }
+}
+
+/// Position inquiry commands.
+@derive(Copy, Eq, Show)
+pub enum ViscaInquiry {
+    /// 8x 09 06 12 FF.
+    PanTiltPosition
+    /// 8x 09 04 47 FF.
+    ZoomPosition
+    /// 8x 09 04 48 FF.
+    FocusPosition
+}
+
+pub fn ViscaInquiry.encode(inquiry: ViscaInquiry, address: ViscaAddress) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.new()
+    bytes.push(address.command_header())
+    match inquiry {
+        .PanTiltPosition => {
+            bytes.push(0x09)
+            bytes.push(0x06)
+            bytes.push(0x12)
+        }
+        .ZoomPosition => {
+            bytes.push(0x09)
+            bytes.push(0x04)
+            bytes.push(0x47)
+        }
+        .FocusPosition => {
+            bytes.push(0x09)
+            bytes.push(0x04)
+            bytes.push(0x48)
+        }
+    }
+    bytes.push(VISCA_TERMINATOR)
+    bytes
+}
+
+/// Error returned when a command value cannot be represented in VISCA.
+@derive(Eq, Show)
+pub enum ViscaEncodeError {
+    SpeedOutOfRange { axis: Axis, value: i32 }
+    PositionOutOfRange { axis: Axis, value: i32 }
+    PresetOutOfRange(u16)
+    SocketOutOfRange(u8)
+    /// VISCA has no relative zoom or focus command.
+    UnsupportedRelativeAxis(Axis)
+}
+
+priv fn append_bytes(mut out: Vec<u8>, items: [u8]) {
+    for item in items {
+        out.push(item)
+    }
+}
+
+/// Magnitude and direction byte for a pan/tilt drive component.
+priv fn drive_component(
+    axis: Axis,
+    speed: i8,
+    max: u8,
+    positive_direction: u8,
+    negative_direction: u8,
+) -> (u8, u8) fails { ViscaEncodeError } {
+    let value: i32 = speed.to_i32()
+    let magnitude: i32 = if value < 0 { -value } else { value }
+    if magnitude > max.to_i32() {
+        fail ViscaEncodeError.SpeedOutOfRange { axis, value }
+    }
+    let mag_byte: u8 = magnitude.to_u8()
+    if value == 0 {
+        (0x01, 0x03)
+    } else if value > 0 {
+        (mag_byte, positive_direction)
+    } else {
+        (mag_byte, negative_direction)
+    }
+}
+
+priv fn lens_drive_code(axis: Axis, speed: i8) -> u8 fails { ViscaEncodeError } {
+    let value: i32 = speed.to_i32()
+    let magnitude: i32 = if value < 0 { -value } else { value }
+    if magnitude > VISCA_MAX_LENS_SPEED.to_i32() {
+        fail ViscaEncodeError.SpeedOutOfRange { axis, value }
+    }
+    let mag: u8 = magnitude.to_u8()
+    if value == 0 { 0x00 } else if value > 0 { 0x20 | mag } else { 0x30 | mag }
+}
+
+priv fn word_to_nibbles(word: u16) -> [u8; 4] {
+    let high: u8 = (word >> 8).to_u8()
+    let low: u8 = (word & 0xFF).to_u8()
+    [(high >> 4), (high & 0x0F), (low >> 4), (low & 0x0F)]
+}
+
+priv fn signed_nibbles(axis: Axis, value: i32) -> [u8; 4] fails { ViscaEncodeError } {
+    if value < -32_768 || value > 32_767 {
+        fail ViscaEncodeError.PositionOutOfRange { axis, value }
+    }
+    word_to_nibbles(value.to_u16())
+}
+
+priv fn unsigned_nibbles(axis: Axis, value: i32) -> [u8; 4] fails { ViscaEncodeError } {
+    if value < 0 || value > 65_535 {
+        fail ViscaEncodeError.PositionOutOfRange { axis, value }
+    }
+    word_to_nibbles(value.to_u16())
+}
+
+priv fn encode_position_move(
+    mut out: Vec<u8>,
+    header: u8,
+    kind: u8,
+    speeds: ViscaMoveSpeeds,
+    pan: i32,
+    tilt: i32,
+) fails { ViscaEncodeError } {
+    if speeds.pan < 1 || speeds.pan > VISCA_MAX_PAN_SPEED {
+        fail ViscaEncodeError.SpeedOutOfRange { axis: .Pan, value: speeds.pan.to_i32() }
+    }
+    if speeds.tilt < 1 || speeds.tilt > VISCA_MAX_TILT_SPEED {
+        fail ViscaEncodeError.SpeedOutOfRange { axis: .Tilt, value: speeds.tilt.to_i32() }
+    }
+    let pan_nibbles = signed_nibbles(.Pan, pan)?
+    let tilt_nibbles = signed_nibbles(.Tilt, tilt)?
+    append_bytes(mut out, [header, 0x01, 0x06, kind, speeds.pan, speeds.tilt])
+    for nibble in pan_nibbles { out.push(nibble) }
+    for nibble in tilt_nibbles { out.push(nibble) }
+}
+
+pub fn ViscaCommand.encode(command: ViscaCommand, address: ViscaAddress) -> Vec<u8> fails { ViscaEncodeError } {
+    let header = address.command_header()
+    let bytes: Vec<u8> = Vec.new()
+    match command {
+        .IfClearBroadcast => append_bytes(mut bytes, [0x88, 0x01, 0x00, 0x01])
+        .AddressSetBroadcast => append_bytes(mut bytes, [0x88, 0x30, 0x01])
+        .CommandCancel { socket } => {
+            if socket < 1 || socket > 2 {
+                fail ViscaEncodeError.SocketOutOfRange(socket)
+            }
+            append_bytes(mut bytes, [header, 0x20 | socket])
+        }
+        .PanTiltDrive { pan, tilt } => {
+            let pan_part = drive_component(.Pan, pan, VISCA_MAX_PAN_SPEED, 0x02, 0x01)?
+            let tilt_part = drive_component(.Tilt, tilt, VISCA_MAX_TILT_SPEED, 0x01, 0x02)?
+            append_bytes(mut bytes, [
+                header, 0x01, 0x06, 0x01,
+                pan_part.0, tilt_part.0, pan_part.1, tilt_part.1,
+            ])
+        }
+        .PanTiltAbsolute { speeds, pan, tilt } => {
+            encode_position_move(mut bytes, header, 0x02, speeds, pan, tilt)?
+        }
+        .PanTiltRelative { speeds, pan, tilt } => {
+            encode_position_move(mut bytes, header, 0x03, speeds, pan, tilt)?
+        }
+        .PanTiltHome => append_bytes(mut bytes, [header, 0x01, 0x06, 0x04])
+        .PanTiltReset => append_bytes(mut bytes, [header, 0x01, 0x06, 0x05])
+        .ZoomDrive { speed } => {
+            let code = lens_drive_code(.Zoom, speed)?
+            append_bytes(mut bytes, [header, 0x01, 0x04, 0x07, code])
+        }
+        .ZoomDirect { position } => {
+            let nibbles = unsigned_nibbles(.Zoom, position)?
+            append_bytes(mut bytes, [header, 0x01, 0x04, 0x47])
+            for nibble in nibbles { bytes.push(nibble) }
+        }
+        .FocusDrive { speed } => {
+            let code = lens_drive_code(.Focus, speed)?
+            append_bytes(mut bytes, [header, 0x01, 0x04, 0x08, code])
+        }
+        .FocusDirect { position } => {
+            let nibbles = unsigned_nibbles(.Focus, position)?
+            append_bytes(mut bytes, [header, 0x01, 0x04, 0x48])
+            for nibble in nibbles { bytes.push(nibble) }
+        }
+        .FocusMode(mode) => {
+            let code: u8 = match mode { .Auto => 0x02, .Manual => 0x03 }
+            append_bytes(mut bytes, [header, 0x01, 0x04, 0x38, code])
+        }
+        .Preset { action, slot } => {
+            if slot > VISCA_MAX_PRESET.to_u16() {
+                fail ViscaEncodeError.PresetOutOfRange(slot)
+            }
+            let slot_byte: u8 = slot.to_u8()
+            append_bytes(mut bytes, [header, 0x01, 0x04, 0x3F, preset_action_code(action), slot_byte])
+        }
+    }
+    bytes.push(VISCA_TERMINATOR)
+    bytes
+}
+
+/// Translates a domain intent into the VISCA commands that realize it.
+pub fn visca_commands_for_intent(
+    intent: PtzIntent,
+    speeds: ViscaMoveSpeeds,
+) -> Vec<ViscaCommand> fails { ViscaEncodeError } {
+    let copy: PtzIntent = intent.clone()
+    let commands: Vec<ViscaCommand> = Vec.new()
+    match copy {
+        .MoveAbsolute(movement) => {
+            commands.push(ViscaCommand.PanTiltAbsolute {
+                speeds,
+                pan: movement.pan,
+                tilt: movement.tilt,
+            })
+            if movement.zoom is .Some(position) {
+                commands.push(ViscaCommand.ZoomDirect { position })
+            }
+            if movement.focus is .Some(position) {
+                commands.push(ViscaCommand.FocusDirect { position })
+            }
+        }
+        .MoveRelative(movement) => {
+            if movement.zoom is .Some(delta) && delta != 0 {
+                fail ViscaEncodeError.UnsupportedRelativeAxis(.Zoom)
+            }
+            if movement.focus is .Some(delta) && delta != 0 {
+                fail ViscaEncodeError.UnsupportedRelativeAxis(.Focus)
+            }
+            commands.push(ViscaCommand.PanTiltRelative {
+                speeds,
+                pan: movement.pan,
+                tilt: movement.tilt,
+            })
+        }
+        .MoveContinuous(movement) => {
+            let pan = speed_i8(.Pan, movement.pan)?
+            let tilt = speed_i8(.Tilt, movement.tilt)?
+            let zoom = speed_i8(.Zoom, movement.zoom)?
+            let focus = speed_i8(.Focus, movement.focus)?
+            commands.push(ViscaCommand.PanTiltDrive { pan, tilt })
+            commands.push(ViscaCommand.ZoomDrive { speed: zoom })
+            commands.push(ViscaCommand.FocusDrive { speed: focus })
+        }
+        .Stop => {
+            commands.push(ViscaCommand.PanTiltDrive { pan: 0, tilt: 0 })
+            commands.push(ViscaCommand.ZoomDrive { speed: 0 })
+            commands.push(ViscaCommand.FocusDrive { speed: 0 })
+        }
+        .Home => commands.push(ViscaCommand.PanTiltHome)
+        .SavePreset { id, .. } => commands.push(ViscaCommand.Preset {
+            action: .Set,
+            slot: id.get(),
+        })
+        .RecallPreset(id) => commands.push(ViscaCommand.Preset {
+            action: .Recall,
+            slot: id.get(),
+        })
+        .DeletePreset(id) => commands.push(ViscaCommand.Preset {
+            action: .Reset,
+            slot: id.get(),
+        })
+    }
+    commands
+}
+
+priv fn speed_i8(axis: Axis, value: i32) -> i8 fails { ViscaEncodeError } {
+    if value < -128 || value > 127 {
+        fail ViscaEncodeError.SpeedOutOfRange { axis, value }
+    }
+    value.to_i8()
+}
+
+/// Error code carried by a VISCA error reply (y0 6z ee FF).
+@derive(Copy, Eq, Show)
+pub enum ViscaErrorCode {
+    MessageLength
+    Syntax
+    CommandBufferFull
+    CommandCancelled
+    NoSocket
+    CommandNotExecutable
+    Other(u8)
+}
+
+pub fn ViscaErrorCode.from_byte(byte: u8) -> ViscaErrorCode {
+    match byte {
+        0x01 => .MessageLength
+        0x02 => .Syntax
+        0x03 => .CommandBufferFull
+        0x04 => .CommandCancelled
+        0x05 => .NoSocket
+        0x41 => .CommandNotExecutable
+        other => .Other(other)
+    }
+}
+
+pub fn ViscaErrorCode.to_byte(code: ViscaErrorCode) -> u8 {
+    match code {
+        .MessageLength => 0x01
+        .Syntax => 0x02
+        .CommandBufferFull => 0x03
+        .CommandCancelled => 0x04
+        .NoSocket => 0x05
+        .CommandNotExecutable => 0x41
+        .Other(other) => other
+    }
+}
+
+/// A decoded camera-to-controller VISCA message.
+@derive(Eq, Show)
+pub enum ViscaReply {
+    /// y0 4z FF.
+    Ack { address: u8, socket: u8 }
+    /// y0 5z [data...] FF; data holds inquiry results and is empty for commands.
+    Completion { address: u8, socket: u8, data: Vec<u8> }
+    /// y0 6z ee FF.
+    Error { address: u8, socket: u8, code: ViscaErrorCode }
+    /// y0 38 FF.
+    NetworkChange { address: u8 }
+    /// Broadcast 88 30 0w FF; next_address is one past the last camera.
+    AddressSet { next_address: u8 }
+    /// Broadcast 88 01 00 01 FF.
+    IfClear
+}
+
+/// Why bytes could not be decoded as a VISCA message.
+@derive(Copy, Eq, Show)
+pub enum ViscaParseError {
+    TooShort
+    TooLong
+    MissingTerminator
+    EmbeddedTerminator
+    InvalidHeader(u8)
+    UnknownMessage(u8)
+    InvalidLength { expected: u64, actual: u64 }
+    InvalidNibble(u8)
+    InvalidField(u8)
+}
+
+priv fn body_ok(bytes: [u8]) -> bool fails { ViscaParseError } {
+    if bytes.len() < 3 { fail ViscaParseError.TooShort }
+    if bytes.len() > VISCA_MAX_MESSAGE_LEN { fail ViscaParseError.TooLong }
+    if bytes[bytes.len() - 1] != VISCA_TERMINATOR {
+        fail ViscaParseError.MissingTerminator
+    }
+    for i in 0..bytes.len() - 1 {
+        if bytes[i] == VISCA_TERMINATOR { fail ViscaParseError.EmbeddedTerminator }
+    }
+    true
+}
+
+priv fn expect_len(bytes: [u8], expected: u64) -> bool fails { ViscaParseError } {
+    if bytes.len() == expected {
+        true
+    } else {
+        fail ViscaParseError.InvalidLength { expected, actual: bytes.len() }
+    }
+}
+
+pub fn ViscaReply.parse(bytes: [u8]) -> ViscaReply fails { ViscaParseError } {
+    let _ = body_ok(bytes)?
+    let body_len: u64 = bytes.len() - 1
+    let header = bytes[0]
+    let kind = bytes[1]
+    if header == 0x88 {
+        if kind == 0x30 {
+            let _ = expect_len(bytes, 4)?
+            return ViscaReply.AddressSet { next_address: bytes[2] }
+        }
+        if kind == 0x01 {
+            let _ = expect_len(bytes, 5)?
+            if bytes[2] == 0x00 && bytes[3] == 0x01 {
+                return ViscaReply.IfClear
+            }
+            fail ViscaParseError.UnknownMessage(0x01)
+        }
+        fail ViscaParseError.UnknownMessage(kind)
+    }
+    if (header & 0x0F) != 0 || header < 0x90 || header > 0xF0 {
+        fail ViscaParseError.InvalidHeader(header)
+    }
+    let address: u8 = (header >> 4) - 8
+    let socket: u8 = kind & 0x0F
+    let class: u8 = kind & 0xF0
+    if class == 0x40 {
+        let _ = expect_len(bytes, 3)?
+        return ViscaReply.Ack { address, socket }
+    }
+    if class == 0x50 {
+        let data: Vec<u8> = Vec.new()
+        let i: u64 = 2
+        while i < body_len {
+            data.push(bytes[i])
+            i += 1
+        }
+        return ViscaReply.Completion { address, socket, data }
+    }
+    if class == 0x60 {
+        let _ = expect_len(bytes, 4)?
+        return ViscaReply.Error { address, socket, code: ViscaErrorCode.from_byte(bytes[2]) }
+    }
+    if kind == 0x38 {
+        let _ = expect_len(bytes, 3)?
+        return ViscaReply.NetworkChange { address }
+    }
+    fail ViscaParseError.UnknownMessage(kind)
+}
+
+priv fn nibbles_to_word(nibbles: [u8]) -> u16 fails { ViscaParseError } {
+    let word: u16 = 0
+    for nibble in nibbles {
+        if nibble > 0x0F { fail ViscaParseError.InvalidNibble(nibble) }
+        word = (word << 4) | nibble.to_u16()
+    }
+    word
+}
+
+priv fn signed_word_to_i32(word: u16) -> i32 {
+    let value: i32 = word.to_i32()
+    if value >= 32_768 { value - 65_536 } else { value }
+}
+
+/// Decodes the data of a Pan-tiltPosInq completion into (pan, tilt).
+pub fn decode_pan_tilt_position(data: [u8]) -> (i32, i32) fails { ViscaParseError } {
+    if data.len() != 8 {
+        fail ViscaParseError.InvalidLength { expected: 8, actual: data.len() }
+    }
+    let pan_word = nibbles_to_word(data[0..4])?
+    let tilt_word = nibbles_to_word(data[4..8])?
+    (signed_word_to_i32(pan_word), signed_word_to_i32(tilt_word))
+}
+
+/// Decodes the data of a zoom or focus position inquiry completion.
+pub fn decode_lens_position(data: [u8]) -> i32 fails { ViscaParseError } {
+    if data.len() != 4 {
+        fail ViscaParseError.InvalidLength { expected: 4, actual: data.len() }
+    }
+    let word = nibbles_to_word(data)?
+    word.to_i32()
+}
+
+/// One decoded reply or framing error produced by the incremental decoder.
+@derive(Eq, Show)
+pub enum ViscaDecoded {
+    Reply(ViscaReply)
+    Malformed(ViscaParseError)
+}
+
+/// Bounded incremental splitter for a VISCA byte stream (serial or TCP).
+@derive(Eq, Show)
+pub struct ViscaReplyDecoder {
+    priv buffer: Vec<u8>,
+    priv discarding: bool,
+}
+
+pub fn ViscaReplyDecoder.new() -> ViscaReplyDecoder {
+    ViscaReplyDecoder { buffer: Vec.new(), discarding: false }
+}
+
+pub fn ViscaReplyDecoder.pending(decoder: ViscaReplyDecoder) -> u64 {
+    decoder.buffer.len()
+}
+
+/// Feeds bytes and returns every reply or error completed by them, in order.
+pub fn ViscaReplyDecoder.push(
+    mut decoder: ViscaReplyDecoder,
+    bytes: [u8],
+) -> Vec<ViscaDecoded> {
+    let out: Vec<ViscaDecoded> = Vec.new()
+    for byte in bytes {
+        if decoder.discarding {
+            if byte == VISCA_TERMINATOR {
+                decoder.discarding = false
+            }
+            continue
+        }
+        decoder.buffer.push(byte)
+        if byte == VISCA_TERMINATOR {
+            let frame = decoder.buffer.clone()
+            decoder.buffer.clear()
+            let result: Result<ViscaReply, ViscaParseError> = try ViscaReply.parse(frame)
+            match result {
+                .Ok(reply) => out.push(ViscaDecoded.Reply(reply))
+                .Err(error) => out.push(ViscaDecoded.Malformed(error))
+            }
+        } else if decoder.buffer.len() >= VISCA_MAX_MESSAGE_LEN {
+            out.push(ViscaDecoded.Malformed(ViscaParseError.TooLong))
+            decoder.buffer.clear()
+            decoder.discarding = true
+        }
+    }
+    out
+}
+
+/// One decoded controller-to-camera frame.
+@derive(Copy, Eq, Show)
+pub enum ViscaFrameKind {
+    Command(ViscaCommand)
+    BroadcastCommand(ViscaCommand)
+    Inquiry(ViscaInquiry)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ParsedViscaFrame {
+    /// Camera address 1..=7, or 0 for a broadcast frame.
+    pub address: u8
+    pub kind: ViscaFrameKind
+}
+
+priv fn decode_nibbles_signed(nibbles: [u8]) -> i32 fails { ViscaParseError } {
+    let word = nibbles_to_word(nibbles)?
+    signed_word_to_i32(word)
+}
+
+priv fn decode_nibbles_unsigned(nibbles: [u8]) -> i32 fails { ViscaParseError } {
+    let word = nibbles_to_word(nibbles)?
+    word.to_i32()
+}
+
+priv fn decode_lens_drive(axis: Axis, code: u8) -> i8 fails { ViscaParseError } {
+    if code == 0x00 { return 0 }
+    let high: u8 = code & 0xF0
+    let magnitude: u8 = code & 0x0F
+    if magnitude < 1 || magnitude > VISCA_MAX_LENS_SPEED {
+        fail ViscaParseError.InvalidField(code)
+    }
+    if high == 0x20 {
+        magnitude.to_i8()
+    } else if high == 0x30 {
+        -magnitude.to_i8()
+    } else {
+        fail ViscaParseError.InvalidField(code)
+    }
+}
+
+/// Parses one complete controller-to-camera VISCA frame. Used by the fake
+/// camera and by round-trip codec properties.
+pub fn parse_visca_frame(bytes: [u8]) -> ParsedViscaFrame fails { ViscaParseError } {
+    let _ = body_ok(bytes)?
+    let body_len: u64 = bytes.len() - 1
+    let header = bytes[0]
+    if header == 0x88 {
+        if body_len == 3 && bytes[1] == 0x30 && bytes[2] == 0x01 {
+            return ParsedViscaFrame { address: 0, kind: ViscaFrameKind.BroadcastCommand(.AddressSetBroadcast) }
+        }
+        if body_len == 4 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x01 {
+            return ParsedViscaFrame { address: 0, kind: ViscaFrameKind.BroadcastCommand(.IfClearBroadcast) }
+        }
+        if bytes[1] == 0x30 { let _ = expect_len(bytes, 4)? }
+        if bytes[1] == 0x01 { let _ = expect_len(bytes, 5)? }
+        fail ViscaParseError.UnknownMessage(bytes[1])
+    }
+    if header < 0x81 || header > 0x87 {
+        fail ViscaParseError.InvalidHeader(header)
+    }
+    let address: u8 = header - 0x80
+    let kind = bytes[1]
+    if (kind & 0xF0) == 0x20 {
+        let _ = expect_len(bytes, 3)?
+        let socket: u8 = kind & 0x0F
+        if socket < 1 || socket > 2 { fail ViscaParseError.InvalidField(kind) }
+        return ParsedViscaFrame { address, kind: ViscaFrameKind.Command(.CommandCancel { socket }) }
+    }
+    if kind == 0x09 {
+        let _ = expect_len(bytes, 5)?
+        let inquiry: ViscaInquiry = if bytes[2] == 0x06 && bytes[3] == 0x12 {
+            .PanTiltPosition
+        } else if bytes[2] == 0x04 && bytes[3] == 0x47 {
+            .ZoomPosition
+        } else if bytes[2] == 0x04 && bytes[3] == 0x48 {
+            .FocusPosition
+        } else {
+            fail ViscaParseError.UnknownMessage(bytes[2])
+        }
+        return ParsedViscaFrame { address, kind: ViscaFrameKind.Inquiry(inquiry) }
+    }
+    if kind != 0x01 { fail ViscaParseError.UnknownMessage(kind) }
+    if body_len < 4 { fail ViscaParseError.TooShort }
+    let category: u8 = bytes[2]
+    let function: u8 = bytes[3]
+    if category == 0x06 {
+        if function == 0x01 {
+            let _ = expect_len(bytes, 9)?
+            let pan_speed = bytes[4]
+            let tilt_speed = bytes[5]
+            let pan_dir = bytes[6]
+            let tilt_dir = bytes[7]
+            if pan_speed < 1 || pan_speed > VISCA_MAX_PAN_SPEED { fail ViscaParseError.InvalidField(pan_speed) }
+            if tilt_speed < 1 || tilt_speed > VISCA_MAX_TILT_SPEED { fail ViscaParseError.InvalidField(tilt_speed) }
+            let pan: i32 = if pan_dir == 0x03 { 0 }
+                else if pan_dir == 0x02 { pan_speed.to_i32() }
+                else if pan_dir == 0x01 { -pan_speed.to_i32() }
+                else { fail ViscaParseError.InvalidField(pan_dir) }
+            let tilt: i32 = if tilt_dir == 0x03 { 0 }
+                else if tilt_dir == 0x01 { tilt_speed.to_i32() }
+                else if tilt_dir == 0x02 { -tilt_speed.to_i32() }
+                else { fail ViscaParseError.InvalidField(tilt_dir) }
+            let command = ViscaCommand.PanTiltDrive { pan: pan.to_i8(), tilt: tilt.to_i8() }
+            return ParsedViscaFrame { address, kind: ViscaFrameKind.Command(command) }
+        }
+        if function == 0x02 || function == 0x03 {
+            let _ = expect_len(bytes, 15)?
+            let pan_speed = bytes[4]
+            let tilt_speed = bytes[5]
+            if pan_speed < 1 || pan_speed > VISCA_MAX_PAN_SPEED { fail ViscaParseError.InvalidField(pan_speed) }
+            if tilt_speed < 1 || tilt_speed > VISCA_MAX_TILT_SPEED { fail ViscaParseError.InvalidField(tilt_speed) }
+            let pan = decode_nibbles_signed(bytes[6..10])?
+            let tilt = decode_nibbles_signed(bytes[10..14])?
+            let speeds = ViscaMoveSpeeds { pan: pan_speed, tilt: tilt_speed }
+            let command: ViscaCommand = if function == 0x02 {
+                .PanTiltAbsolute { speeds, pan, tilt }
+            } else {
+                .PanTiltRelative { speeds, pan, tilt }
+            }
+            return ParsedViscaFrame { address, kind: ViscaFrameKind.Command(command) }
+        }
+        if function == 0x04 {
+            let _ = expect_len(bytes, 5)?
+            return ParsedViscaFrame { address, kind: ViscaFrameKind.Command(.PanTiltHome) }
+        }
+        if function == 0x05 {
+            let _ = expect_len(bytes, 5)?
+            return ParsedViscaFrame { address, kind: ViscaFrameKind.Command(.PanTiltReset) }
+        }
+        fail ViscaParseError.UnknownMessage(function)
+    }
+    if category != 0x04 { fail ViscaParseError.UnknownMessage(category) }
+    if function == 0x07 {
+        let _ = expect_len(bytes, 6)?
+        let speed = decode_lens_drive(.Zoom, bytes[4])?
+        return ParsedViscaFrame { address, kind: ViscaFrameKind.Command(.ZoomDrive { speed }) }
+    }
+    if function == 0x47 {
+        let _ = expect_len(bytes, 9)?
+        let position = decode_nibbles_unsigned(bytes[4..8])?
+        return ParsedViscaFrame { address, kind: ViscaFrameKind.Command(.ZoomDirect { position }) }
+    }
+    if function == 0x08 {
+        let _ = expect_len(bytes, 6)?
+        let speed = decode_lens_drive(.Focus, bytes[4])?
+        return ParsedViscaFrame { address, kind: ViscaFrameKind.Command(.FocusDrive { speed }) }
+    }
+    if function == 0x48 {
+        let _ = expect_len(bytes, 9)?
+        let position = decode_nibbles_unsigned(bytes[4..8])?
+        return ParsedViscaFrame { address, kind: ViscaFrameKind.Command(.FocusDirect { position }) }
+    }
+    if function == 0x38 {
+        let _ = expect_len(bytes, 6)?
+        let mode: FocusMode = if bytes[4] == 0x02 { .Auto }
+            else if bytes[4] == 0x03 { .Manual }
+            else { fail ViscaParseError.InvalidField(bytes[4]) }
+        return ParsedViscaFrame { address, kind: ViscaFrameKind.Command(.FocusMode(mode)) }
+    }
+    if function == 0x3F {
+        let _ = expect_len(bytes, 7)?
+        let action: PresetAction = if bytes[4] == 0x00 { .Reset }
+            else if bytes[4] == 0x01 { .Set }
+            else if bytes[4] == 0x02 { .Recall }
+            else { fail ViscaParseError.InvalidField(bytes[4]) }
+        let slot = bytes[5]
+        if slot > VISCA_MAX_PRESET { fail ViscaParseError.InvalidField(slot) }
+        return ParsedViscaFrame {
+            address,
+            kind: ViscaFrameKind.Command(.Preset { action, slot: slot.to_u16() }),
+        }
+    }
+    fail ViscaParseError.UnknownMessage(function)
+}
+
+/// Encodes a VISCA reply frame. Used by the simulated camera.
+pub fn encode_visca_reply(address: u8, reply: ViscaReply) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let header: u8 = (address + 8) << 4
+    match reply {
+        .Ack { socket, .. } => append_bytes(mut out, [header, 0x40 | socket])
+        .Completion { socket, data, .. } => {
+            out.push(header)
+            out.push(0x50 | socket)
+            for byte in data { out.push(byte) }
+        }
+        .Error { socket, code, .. } => append_bytes(mut out, [header, 0x60 | socket, code.to_byte()])
+        .NetworkChange { .. } => append_bytes(mut out, [header, 0x38])
+        .AddressSet { next_address } => append_bytes(mut out, [0x88, 0x30, next_address])
+        .IfClear => append_bytes(mut out, [0x88, 0x01, 0x00, 0x01])
+    }
+    out.push(VISCA_TERMINATOR)
+    out
+}

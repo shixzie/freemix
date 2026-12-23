@@ -1,0 +1,243 @@
+namespace freemix.preset
+
+/// Current FreeMix project/preset schema version (fm-preset-file::SCHEMA_VERSION).
+pub const PRESET_FORMAT_VERSION: u64 = 118
+/// Alias matching the Rust source name.
+pub const PRESET_SCHEMA_VERSION: u64 = 118
+
+/// File extension of an animation preset.
+pub const ANIMATION_PRESET_EXTENSION: str = "fmpreset"
+/// File extension of a grade preset.
+pub const GRADE_PRESET_EXTENSION: str = "fmgrade"
+/// File extension of a shortcut set.
+pub const SHORTCUT_SET_EXTENSION: str = "fmshortcuts"
+
+/// Largest `.fmpreset` or `.fmgrade` document, in bytes.
+pub const MAX_PRESET_FILE_BYTES: u64 = 262_144
+/// Largest `.fmshortcuts` document, in bytes.
+pub const MAX_SHORTCUT_SET_FILE_BYTES: u64 = 1_048_576
+/// Largest `.cube` text a `.fmgrade` embeds.
+pub const MAX_EMBEDDED_LUT_BYTES: u64 = 32_768
+/// Largest `.cube` file read for a sibling LUT (16 MiB).
+pub const MAX_LUT_FILE_BYTES: u64 = 16_777_216
+/// Longest grade preset name, in bytes.
+pub const MAX_GRADE_NAME_BYTES: u64 = 128
+/// Longest LUT name, in bytes.
+pub const MAX_LUT_NAME_BYTES: u64 = 128
+/// Longest animation preset name, in bytes.
+pub const MAX_ANIMATION_PRESET_NAME_BYTES: u64 = 128
+
+/// A refused preset document or file.
+@derive(Eq, Show)
+pub enum PresetError {
+    Io { detail: str }
+    TooLarge { bytes: u64, maximum: u64 }
+    NotUtf8
+    Malformed { offset: u64, message: str }
+    UnsupportedSchema { found: u64, supported: u64 }
+    WrongKind { found: str, expected: str }
+    UnknownKind { found: str }
+    Invalid { message: str }
+    LutFileExists { path: str }
+}
+
+pub fn PresetError.message(e: PresetError) -> str {
+    match e {
+        .Io { detail } => "preset file I/O failed: ${detail}"
+        .TooLarge { bytes, maximum } => "file is ${bytes} bytes; the maximum is ${maximum}"
+        .NotUtf8 => "file is not UTF-8 text"
+        .Malformed { offset, message } => "malformed preset file at ${offset}: ${message}"
+        .UnsupportedSchema { found, supported } => "preset file schema ${found} is unsupported; expected ${supported}"
+        .WrongKind { found, expected } => "file is of kind `${found}`, not `${expected}`"
+        .UnknownKind { found } => "unknown preset kind `${found}`"
+        .Invalid { message } => "invalid preset file: ${message}"
+        .LutFileExists { path } => "LUT file ${path} already exists; it is not replaced without confirmation"
+    }
+}
+
+/// The three preset document kinds.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PresetKind {
+    AnimationPreset
+    Grade
+    ShortcutSet
+}
+
+pub fn PresetKind.tag(kind: PresetKind) -> str {
+    match kind {
+        .AnimationPreset => "animation_preset"
+        .Grade => "grade"
+        .ShortcutSet => "shortcut_set"
+    }
+}
+
+pub fn PresetKind.extension(kind: PresetKind) -> str {
+    match kind {
+        .AnimationPreset => ANIMATION_PRESET_EXTENSION
+        .Grade => GRADE_PRESET_EXTENSION
+        .ShortcutSet => SHORTCUT_SET_EXTENSION
+    }
+}
+
+pub fn PresetKind.from_tag(tag: str) -> Option<PresetKind> {
+    match tag {
+        "animation_preset" => .Some(.AnimationPreset)
+        "grade" => .Some(.Grade)
+        "shortcut_set" => .Some(.ShortcutSet)
+        _ => .None
+    }
+}
+
+pub fn PresetKind.from_extension(extension: str) -> Option<PresetKind> {
+    match extension {
+        "fmpreset" => .Some(.AnimationPreset)
+        "fmgrade" => .Some(.Grade)
+        "fmshortcuts" => .Some(.ShortcutSet)
+        _ => .None
+    }
+}
+
+/// Directory name under `presets/` for each kind in a directory bundle.
+pub fn PresetKind.store_dir(kind: PresetKind) -> str {
+    match kind {
+        .AnimationPreset => "motion"
+        .Grade => "grade"
+        .ShortcutSet => "shortcuts"
+    }
+}
+
+pub fn PresetKind.max_file_bytes(kind: PresetKind) -> u64 {
+    match kind {
+        .AnimationPreset => MAX_PRESET_FILE_BYTES
+        .Grade => MAX_PRESET_FILE_BYTES
+        .ShortcutSet => MAX_SHORTCUT_SET_FILE_BYTES
+    }
+}
+
+/// Source `name_problem`: blank, longer than `maximum`, or control characters.
+pub fn preset_name_problem(name: str, maximum: u64) -> Option<str> {
+    if name.trim().is_empty() {
+        return .Some("name must not be blank")
+    }
+    if name.len() > maximum {
+        return .Some("name is ${name.len()} bytes; the maximum is ${maximum}")
+    }
+    // Control-character check over Unicode scalars.
+    for c in name.chars() {
+        if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            return .Some("name must not contain control characters")
+        }
+    }
+    .None
+}
+
+pub fn check_preset_name(name: str, maximum: u64) fails { PresetError } {
+    match preset_name_problem(name, maximum) {
+        .Some(problem) => fail PresetError.Invalid { message: problem }
+        .None => ()
+    }
+}
+
+pub fn is_sibling_lut_name(name: str) -> bool {
+    if name.len() > 255 || name.len() <= 5 || !name.ends_with(".cube") || name.starts_with(".") {
+        return false
+    }
+    let bytes = std.bytes.of_str(name)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '/' || b == '\\' || b == ':' || b < 0x20 || b == 0x7f {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether a relative LUT path is safe: no absolute root, no drive/backslash,
+/// no control characters, and no empty, `.` or `..` segments.
+pub fn is_safe_relative_lut_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.starts_with("\\") {
+        return false
+    }
+    let bytes = std.bytes.of_str(path)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '\\' || b == ':' || b < 0x20 || b == 0x7f {
+            return false
+        }
+    }
+    let segments = path.split("/")
+    for segment in segments {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// Join a directory and relative child without doubling a trailing slash.
+pub fn join_path(dir: str, child: str) -> str {
+    if dir.is_empty() || dir == "." {
+        child.clone()
+    } else if dir.ends_with("/") {
+        "${dir}${child}"
+    } else {
+        "${dir}/${child}"
+    }
+}
+
+/// The plain file name part of a path (after the last `/` or `\`).
+pub fn path_file_name(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '/' || b == '\\' {
+            start = i + 1
+        }
+    }
+    if start >= path.len() { "" } else { path[start..path.len()].clone() }
+}
+
+/// File stem of a path, Rust `Path::file_stem`-like for plain names.
+pub fn path_file_stem(path: str) -> str {
+    let name = path_file_name(path)
+    if name.is_empty() {
+        return ""
+    }
+    if name == "." || name == ".." {
+        return ""
+    }
+    let bytes = std.bytes.of_str(name)
+    let dot: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == '.' {
+            dot = .Some(i)
+        }
+    }
+    match dot {
+        .Some(index) if index > 0 => name[0..index].clone()
+        .Some(_) => ""
+        .None => name
+    }
+}
+
+pub fn path_parent(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let last: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' {
+            last = .Some(i)
+        }
+    }
+    match last {
+        .None => "."
+        .Some(0) => "/"
+        .Some(index) => {
+            let end = index
+            while end > 0 && bytes[end - 1] == '/' {
+                end -= 1
+            }
+            if end == 0 { "/" } else { path[0..end].clone() }
+        }
+    }
+}

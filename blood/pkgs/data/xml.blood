@@ -1,0 +1,432 @@
+namespace freemix.data
+
+/// One decoded XML attribute.
+@derive(Eq, Show)
+pub struct XmlAttr {
+    pub name: str
+    pub value: str
+}
+
+/// A lightweight XML element tree. `text` holds the concatenated decoded
+/// direct text runs; `text_content` gathers inline descendant text too.
+@derive(Eq, Show)
+pub struct XmlNode {
+    pub name: str
+    pub attributes: Vec<XmlAttr>
+    pub children: Vec<XmlNode>
+    pub text: str
+}
+
+pub fn XmlNode.attribute(node: XmlNode, name: str) -> Option<str> {
+    for attr in node.attributes {
+        if attr.name == name { return .Some(attr.value.clone()) }
+    }
+    .None
+}
+
+pub fn XmlNode.has_attribute(node: XmlNode, name: str) -> bool {
+    for attr in node.attributes {
+        if attr.name == name { return true }
+    }
+    false
+}
+
+pub fn XmlNode.child(node: XmlNode, name: str) -> Option<XmlNode> {
+    for child in node.children {
+        if child.name == name { return .Some(child.clone()) }
+    }
+    .None
+}
+
+pub fn XmlNode.children_named(node: XmlNode, name: str) -> Vec<XmlNode> {
+    let out: Vec<XmlNode> = []
+    for child in node.children {
+        if child.name == name { out.push(child.clone()) }
+    }
+    out
+}
+
+pub fn XmlNode.text_content(node: XmlNode) -> str {
+    let out: str = node.text.clone()
+    let children = node.children.clone()
+    for child in move children {
+        out.push(XmlNode.text_content(child))
+    }
+    out
+}
+
+/// Recursively finds the first descendant (or self) with `name`.
+pub fn XmlNode.find_descendant(node: XmlNode, name: str) -> Option<XmlNode> {
+    if node.name == name { return .Some(node.clone()) }
+    for child in node.children {
+        let found = XmlNode.find_descendant(child.clone(), name.clone())
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+/// Finds every descendant (and self) with `name` in document order.
+pub fn XmlNode.find_all(node: XmlNode, name: str) -> Vec<XmlNode> {
+    let out: Vec<XmlNode> = []
+    collect_all(node, name, mut out)
+    out
+}
+
+priv fn collect_all(node: XmlNode, name: str, mut out: Vec<XmlNode>) {
+    if node.name == name { out.push(node.clone()) }
+    for child in node.children {
+        collect_all(child.clone(), name.clone(), mut out)
+    }
+}
+
+pub fn xml_escape_text(text: str) -> str {
+    let out: str = ""
+    let n = text.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let start = pos
+        while pos < n {
+            let b = std.text.byte(text, pos)
+            if b == '&' || b == '<' || b == '>' { break }
+            pos += 1u64
+        }
+        if pos > start { out.push(text[start..pos].clone()) }
+        if pos < n {
+            let b = std.text.byte(text, pos)
+            if b == '&' { out.push("&amp;") }
+            else if b == '<' { out.push("&lt;") }
+            else { out.push("&gt;") }
+            pos += 1u64
+        }
+    }
+    out
+}
+
+pub fn xml_escape_attr(text: str) -> str {
+    let out: str = ""
+    let n = text.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let start = pos
+        while pos < n {
+            let b = std.text.byte(text, pos)
+            if b == '&' || b == '<' || b == '>' || b == '"' || b == '\'' { break }
+            pos += 1u64
+        }
+        if pos > start { out.push(text[start..pos].clone()) }
+        if pos < n {
+            let b = std.text.byte(text, pos)
+            if b == '&' { out.push("&amp;") }
+            else if b == '<' { out.push("&lt;") }
+            else if b == '>' { out.push("&gt;") }
+            else if b == '"' { out.push("&quot;") }
+            else { out.push("&apos;") }
+            pos += 1u64
+        }
+    }
+    out
+}
+
+priv fn find_sub(text: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len() == 0u64 { return .Some(from) }
+    let n = text.len()
+    if from >= n || needle.len() > n { return .None }
+    let pos = from
+    while pos + needle.len() <= n {
+        if std.text.matches_at(text, pos, needle) { return .Some(pos) }
+        pos += 1u64
+    }
+    .None
+}
+
+priv fn decode_entities_at(raw: str, base_offset: u64, text: str) -> str fails { ParseError } {
+    let out: str = ""
+    let n = raw.len()
+    let mut_pos: u64 = 0u64
+    while mut_pos < n {
+        let b = std.text.byte(raw, mut_pos)
+        if b != '&' {
+            let start = mut_pos
+            while mut_pos < n && std.text.byte(raw, mut_pos) != '&' { mut_pos += 1u64 }
+            out.push(raw[start..mut_pos].clone())
+            continue
+        }
+        let entity_start = mut_pos
+        mut_pos += 1u64
+        let semi = find_sub(raw, ";", mut_pos)
+        match semi {
+            .None => { fail error_at(text, base_offset + entity_start, .InvalidEscape) }
+            .Some(end) => {
+                let entity = raw[mut_pos..end].clone()
+                mut_pos = end + 1u64
+                if entity == "amp" { out.push("&") }
+                else if entity == "lt" { out.push("<") }
+                else if entity == "gt" { out.push(">") }
+                else if entity == "quot" { out.push("\"") }
+                else if entity == "apos" { out.push("'") }
+                else if entity.len() > 2u64 && std.text.byte(entity, 0u64) == '#' {
+                    let code: u32 = 0u32
+                    let valid: bool = true
+                    if std.text.byte(entity, 1u64) == 'x' {
+                        if entity.len() == 2u64 { valid = false }
+                        let i: u64 = 2u64
+                        while valid && i < entity.len() {
+                            let c = std.text.byte(entity, i)
+                            let d: u32 = 0u32
+                            if c >= '0' && c <= '9' { d = (c - '0').to_u32() }
+                            else if c >= 'a' && c <= 'f' { d = (c - 'a').to_u32() + 10u32 }
+                            else if c >= 'A' && c <= 'F' { d = (c - 'A').to_u32() + 10u32 }
+                            else { valid = false }
+                            if valid {
+                                code = code * 16u32 + d
+                                if code > 0x10FFFFu32 { valid = false }
+                            }
+                            i += 1u64
+                        }
+                    } else {
+                        if entity.len() == 1u64 { valid = false }
+                        let i: u64 = 1u64
+                        while valid && i < entity.len() {
+                            let c = std.text.byte(entity, i)
+                            if c < '0' || c > '9' { valid = false }
+                            if valid {
+                                code = code * 10u32 + (c - '0').to_u32()
+                                if code > 0x10FFFFu32 { valid = false }
+                            }
+                            i += 1u64
+                        }
+                    }
+                    if !valid || code == 0u32 || (code >= 0xD800u32 && code <= 0xDFFFu32) {
+                        fail error_at(text, base_offset + entity_start, .InvalidEscape)
+                    }
+                    out.push(std.text.from_scalar(code))
+                } else {
+                    fail error_at(text, base_offset + entity_start, .InvalidEscape)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn decode_xml_entities(raw: str) -> str fails { ParseError } {
+    decode_entities_at(raw, 0u64, raw)?
+}
+
+priv struct XmlParser {
+    text: str
+    pos: u64
+    nodes: u64
+    limits: ParseLimits
+}
+
+priv fn XmlParser.error(p: XmlParser, kind: ParseErrorKind) -> ParseError {
+    error_at(p.text, p.pos, kind)
+}
+
+priv fn XmlParser.starts_with(p: XmlParser, prefix: str) -> bool {
+    if p.pos + prefix.len() > p.text.len() { return false }
+    std.text.matches_at(p.text, p.pos, prefix)
+}
+
+priv fn XmlParser.skip_ws(mut p: XmlParser) {
+    let running = true
+    while running && p.pos < p.text.len() {
+        let b = std.text.byte(p.text, p.pos)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { p.pos += 1u64 } else { running = false }
+    }
+}
+
+priv fn XmlParser.skip_misc(mut p: XmlParser) -> () fails { ParseError } {
+    let running = true
+    while running {
+        p.skip_ws()
+        if p.starts_with("<?") {
+            match find_sub(p.text, "?>", p.pos + 2u64) {
+                .Some(end) => { p.pos = end + 2u64 }
+                .None => { fail p.error(.UnexpectedEnd) }
+            }
+        } else if p.starts_with("<!--") {
+            match find_sub(p.text, "-->", p.pos + 4u64) {
+                .Some(end) => { p.pos = end + 3u64 }
+                .None => { fail p.error(.UnexpectedEnd) }
+            }
+        } else if p.starts_with("<!DOCTYPE") || p.starts_with("<!doctype") {
+            fail p.error(.UnsupportedXmlDoctype)
+        } else {
+            running = false
+        }
+    }
+}
+
+priv fn XmlParser.count_node(mut p: XmlParser) -> () fails { ParseError } {
+    if p.nodes >= p.limits.max_nodes {
+        fail p.error(.TooManyNodes { limit: p.limits.max_nodes })
+    }
+    p.nodes += 1u64
+}
+
+priv fn XmlParser.name(mut p: XmlParser) -> str fails { ParseError } {
+    if p.pos >= p.text.len() { fail p.error(.UnexpectedEnd) }
+    let first = std.text.byte(p.text, p.pos)
+    let alpha = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')
+    if !(alpha || first == '_' || first == ':') {
+        fail p.error(.InvalidXml { reason: "invalid name" })
+    }
+    let start = p.pos
+    p.pos += 1u64
+    let running = true
+    while running && p.pos < p.text.len() {
+        let b = std.text.byte(p.text, p.pos)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '_' || b == ':' || b == '-' || b == '.'
+        if ok { p.pos += 1u64 } else { running = false }
+    }
+    if p.pos - start > p.limits.max_field_bytes {
+        fail p.error(.FieldTooLarge { limit: p.limits.max_field_bytes })
+    }
+    p.text[start..p.pos].clone()
+}
+
+priv fn XmlParser.quoted(mut p: XmlParser) -> str fails { ParseError } {
+    if p.pos >= p.text.len() { fail p.error(.UnexpectedEnd) }
+    let quote = std.text.byte(p.text, p.pos)
+    if quote != '"' && quote != '\'' {
+        fail p.error(.InvalidXml { reason: "value is not quoted" })
+    }
+    let start = p.pos + 1u64
+    let end_pos = find_sub(p.text, if quote == '"' { "\"" } else { "'" }, start)
+    match end_pos {
+        .None => { fail p.error(.UnexpectedEnd) }
+        .Some(end) => {
+            let raw = p.text[start..end].clone()
+            let value = decode_entities_at(raw.clone(), start, p.text)?
+            if value.len() > p.limits.max_field_bytes {
+                fail p.error(.FieldTooLarge { limit: p.limits.max_field_bytes })
+            }
+            p.pos = end + 1u64
+            value
+        }
+    }
+}
+
+priv fn XmlParser.element(mut p: XmlParser, depth: u64) -> XmlNode fails { ParseError } {
+    if depth > p.limits.max_depth {
+        fail p.error(.DepthExceeded { limit: p.limits.max_depth })
+    }
+    if !p.starts_with("<") || p.starts_with("</") || p.starts_with("<!") {
+        fail p.error(.InvalidXml { reason: "expected an element" })
+    }
+    p.pos += 1u64
+    p.count_node()?
+    let tag = p.name()?
+    let attributes: Vec<XmlAttr> = []
+    let header_done = false
+    while !header_done {
+        p.skip_ws()
+        if p.starts_with("/>") {
+            p.pos += 2u64
+            return XmlNode { name: tag, attributes, children: [], text: "" }
+        }
+        if p.starts_with(">") {
+            p.pos += 1u64
+            header_done = true
+            continue
+        }
+        let attr_name = p.name()?
+        p.skip_ws()
+        if !p.starts_with("=") {
+            fail p.error(.InvalidXml { reason: "attribute without a value" })
+        }
+        p.pos += 1u64
+        p.skip_ws()
+        let value = p.quoted()?
+        for existing in attributes {
+            if existing.name == attr_name {
+                fail p.error(.DuplicateKey(attr_name.clone()))
+            }
+        }
+        attributes.push(XmlAttr { name: attr_name.clone(), value })
+        p.count_node()?
+    }
+    let children: Vec<XmlNode> = []
+    let text_buf: str = ""
+    let running = true
+    while running {
+        if p.pos >= p.text.len() { fail p.error(.UnexpectedEnd) }
+        if p.starts_with("<!--") {
+            match find_sub(p.text, "-->", p.pos + 4u64) {
+                .Some(end) => { p.pos = end + 3u64 }
+                .None => { fail p.error(.UnexpectedEnd) }
+            }
+        } else if p.starts_with("<![CDATA[") {
+            let start = p.pos + 9u64
+            match find_sub(p.text, "]]>", start) {
+                .None => { fail p.error(.UnexpectedEnd) }
+                .Some(end) => {
+                    let chunk = p.text[start..end].clone()
+                    if chunk.len() > 0u64 {
+                        p.count_node()?
+                        text_buf.push(chunk.clone())
+                        if text_buf.len() > p.limits.max_field_bytes {
+                            fail p.error(.FieldTooLarge { limit: p.limits.max_field_bytes })
+                        }
+                    }
+                    p.pos = end + 3u64
+                }
+            }
+        } else if p.starts_with("<?") {
+            match find_sub(p.text, "?>", p.pos + 2u64) {
+                .Some(end) => { p.pos = end + 2u64 }
+                .None => { fail p.error(.UnexpectedEnd) }
+            }
+        } else if p.starts_with("<!DOCTYPE") || p.starts_with("<!doctype") {
+            fail p.error(.UnsupportedXmlDoctype)
+        } else if p.starts_with("</") {
+            p.pos += 2u64
+            let close = p.name()?
+            p.skip_ws()
+            if close != tag || !p.starts_with(">") {
+                fail p.error(.InvalidXml { reason: "mismatched closing tag" })
+            }
+            p.pos += 1u64
+            return XmlNode { name: tag, attributes, children, text: text_buf }
+        } else if p.starts_with("<") {
+            let child = p.element(depth + 1u64)?
+            children.push(child)
+        } else {
+            let start = p.pos
+            let end = start
+            while end < p.text.len() && std.text.byte(p.text, end) != '<' {
+                end += 1u64
+            }
+            let raw = p.text[start..end].clone()
+            p.pos = end
+            let decoded = decode_entities_at(raw.clone(), start, p.text)?
+            if decoded.len() > p.limits.max_field_bytes {
+                fail p.error(.FieldTooLarge { limit: p.limits.max_field_bytes })
+            }
+            let trimmed = std.text.trim(decoded.clone())
+            if trimmed.len() > 0u64 {
+                p.count_node()?
+                text_buf.push(decoded.clone())
+            }
+        }
+    }
+    XmlNode { name: tag, attributes, children, text: text_buf }
+}
+
+/// Parses one XML document into an `XmlNode` tree. DOCTYPE is refused and
+/// nesting depth, node count, field size, and input size are bounded.
+pub fn parse_xml(bytes: [u8], limits: ParseLimits) -> XmlNode fails { ParseError } {
+    let text = decode_text(bytes, limits)?
+    let start = if has_bom(text) { 3u64 } else { 0u64 }
+    let parser = XmlParser { text: text.clone(), pos: start, nodes: 0u64, limits }
+    parser.skip_misc()?
+    let root = parser.element(0u64)?
+    parser.skip_misc()?
+    if parser.pos != parser.text.len() {
+        fail parser.error(.TrailingData)
+    }
+    root
+}

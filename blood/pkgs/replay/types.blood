@@ -1,0 +1,269 @@
+namespace freemix.replay
+
+/// Shared replay timeline constants, identifiers, ranges, and validated errors.
+/// All replay times are signed nanoseconds on the deterministic normalized timeline.
+pub const NANOS_PER_SECOND: i64 = 1_000_000_000
+pub const NANOS_PER_MILLI: i64 = 1_000_000
+pub const MAX_REPLAY_SOURCES: u64 = 8
+pub const MAX_AUDIO_CHANNELS: u64 = 4
+pub const MAX_EVENTS: u64 = 4_096
+pub const MAX_FOLDERS: u64 = 256
+pub const MAX_TAGS_PER_EVENT: u64 = 32
+pub const MAX_HIGHLIGHT_ITEMS: u64 = 256
+pub const MAX_NAME_BYTES: u64 = 256
+pub const MAX_NOTE_BYTES: u64 = 4_096
+pub const MAX_MULTIVIEW_ANGLES: u64 = 8
+pub const MAX_MULTIVIEW_TILES: u64 = 10
+pub const MAX_PLAYBACK_PERMILLE: i64 = 16_000
+pub const MIN_PLAYBACK_PERMILLE: i64 = -16_000
+pub const MAX_REEL_FRAMES: u64 = 864_000
+pub const MAX_REEL_FPS: u64 = 240
+pub const MAX_REEL_SPEED_RATIO: u64 = 16
+pub const MAX_RATIONAL_TERM: u64 = 1_000_000
+pub const MAX_TRANSITION_FRAMES: u64 = 600
+pub const MAX_DEFAULT_FRAMES: u64 = 2
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct CameraId { pub value: u64 }
+
+pub fn CameraId.from_u64(value: u64) -> CameraId fails { ReplayError } {
+    if value == 0 { fail ReplayError.InvalidId { kind: 1, value } }
+    CameraId { value }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct StorageRootId { pub value: u64 }
+
+pub fn StorageRootId.from_u64(value: u64) -> StorageRootId fails { ReplayError } {
+    if value == 0 { fail ReplayError.InvalidId { kind: 2, value } }
+    StorageRootId { value }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct SegmentId { pub value: u64 }
+
+pub fn SegmentId.from_u64(value: u64) -> SegmentId fails { ReplayError } {
+    if value == 0 { fail ReplayError.InvalidId { kind: 3, value } }
+    SegmentId { value }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct EventId { pub value: u64 }
+
+pub fn EventId.from_u64(value: u64) -> EventId fails { ReplayError } {
+    if value == 0 { fail ReplayError.InvalidId { kind: 4, value } }
+    EventId { value }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct HighlightId { pub value: u64 }
+
+pub fn HighlightId.from_u64(value: u64) -> HighlightId fails { ReplayError } {
+    if value == 0 { fail ReplayError.InvalidId { kind: 5, value } }
+    HighlightId { value }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct FolderId { pub value: u64 }
+
+pub fn FolderId.from_u64(value: u64) -> FolderId fails { ReplayError } {
+    if value == 0 { fail ReplayError.InvalidId { kind: 6, value } }
+    FolderId { value }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ExportJobId { pub value: u64 }
+
+pub fn ExportJobId.from_u64(value: u64) -> ExportJobId fails { ReplayError } {
+    if value == 0 { fail ReplayError.InvalidId { kind: 7, value } }
+    ExportJobId { value }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct MusicTrackId { pub value: u64 }
+
+pub fn MusicTrackId.from_u64(value: u64) -> MusicTrackId fails { ReplayError } {
+    if value == 0 { fail ReplayError.InvalidId { kind: 8, value } }
+    MusicTrackId { value }
+}
+
+/// Half-open range `[start_ns, end_ns)` on the shared replay timeline.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct TimelineRange {
+    pub start_ns: i64,
+    pub end_ns: i64,
+}
+
+pub fn TimelineRange.new(start_ns: i64, end_ns: i64) -> TimelineRange fails { ReplayError } {
+    if start_ns >= end_ns { fail ReplayError.InvalidRange }
+    TimelineRange { start_ns, end_ns }
+}
+
+pub fn TimelineRange.duration_ns(r: TimelineRange) -> u64 {
+    if r.end_ns <= r.start_ns { return 0 }
+    (r.end_ns - r.start_ns).to_u64()
+}
+
+pub fn TimelineRange.contains(r: TimelineRange, at_ns: i64) -> bool {
+    at_ns >= r.start_ns && at_ns < r.end_ns
+}
+
+pub fn TimelineRange.overlaps(r: TimelineRange, other: TimelineRange) -> bool {
+    r.start_ns < other.end_ns && other.start_ns < r.end_ns
+}
+
+pub fn TimelineRange.intersection(r: TimelineRange, other: TimelineRange) -> Option<TimelineRange> {
+    let start = max_i64(r.start_ns, other.start_ns)
+    let end = min_i64(r.end_ns, other.end_ns)
+    if start < end { Option.Some(TimelineRange { start_ns: start, end_ns: end }) } else { Option.None }
+}
+
+pub fn TimelineRange.clamp_point(r: TimelineRange, at_ns: i64) -> i64 {
+    let last = if r.end_ns > r.start_ns { r.end_ns - 1 } else { r.start_ns }
+    if at_ns < r.start_ns { r.start_ns } else if at_ns > last { last } else { at_ns }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayError {
+    InvalidId { kind: u8, value: u64 }
+    InvalidRange
+    InvalidPlaybackRate(i64)
+    InvalidSpeed(i64)
+    FrameDurationZero
+    EmptyName
+    NameTooLong
+    NoteTooLong
+    TooManySources(u64)
+    DuplicateCamera(CameraId)
+    DuplicateStorageRoot(StorageRootId)
+    DuplicateSegment(SegmentId)
+    DuplicateEvent(EventId)
+    DuplicateHighlight(HighlightId)
+    DuplicateFolder(FolderId)
+    UnknownCamera(CameraId)
+    UnknownStorageRoot(StorageRootId)
+    UnknownSegment(SegmentId)
+    UnknownEvent(EventId)
+    UnknownHighlight(HighlightId)
+    UnknownFolder(FolderId)
+    SegmentClosed(SegmentId)
+    CameraRootMismatch
+    MarkIncomplete
+    InvalidLastN
+    AngleNotInEvent { event: EventId, camera: CameraId }
+    PreferredAngleUnavailable(CameraId)
+    TooManyEvents
+    TooManyFolders
+    TooManyTags
+    TooManyReelItems
+    TrimLeavesNoMedia
+    CoverageGap { camera: CameraId, gap: TimelineRange }
+    NoFramesInRange(CameraId)
+    ObservationUnavailable(CameraId)
+    TimelineRegression(CameraId)
+    SegmentUnavailable { camera: CameraId, at_ns: i64 }
+    TooManyAngles(u64)
+    InvalidGain(u64)
+    InvalidSampleRate(u64)
+    EmptyMusicProgram
+    NoMusicTracks
+    EmptyMusicTrack(MusicTrackId)
+    CrossfadeTooLong { track: MusicTrackId, crossfade_samples: u64, duration_samples: u64 }
+    EndFadeTooLong { end_fade_samples: u64, program_samples: u64 }
+    InvalidDuckInterval { start: u64, end: u64 }
+    TooManyDuckIntervals
+    TooManyBedEntries
+}
+
+pub fn min_i64(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+pub fn max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn abs_i64(x: i64) -> i64 {
+    if x < 0 { 0 - x } else { x }
+}
+
+/// Exact floor division for a positive divisor.
+pub fn floor_div_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && a < 0 { q - 1 } else { q }
+}
+
+/// Exact ceiling division for non-negative numerator and positive divisor.
+pub fn ceil_div_u64(a: u64, b: u64) -> u64 {
+    if a == 0 { 0 } else { (a - 1) / b + 1 }
+}
+
+pub fn saturating_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0 || b == 0 { return 0 }
+    if a > 18_446_744_073_709_551_615u64 / b {
+        18_446_744_073_709_551_615u64
+    } else {
+        a * b
+    }
+}
+
+pub fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if 18_446_744_073_709_551_615u64 - a < b {
+        18_446_744_073_709_551_615u64
+    } else {
+        a + b
+    }
+}
+
+/// Scales an elapsed positive duration by a signed permille speed,
+/// truncating toward zero like the Rust source. Saturates instead of overflowing.
+pub fn scale_elapsed_ns(elapsed_ns: u64, speed_permille: i64) -> i64 {
+    if elapsed_ns == 0 || speed_permille == 0 { return 0 }
+    let negative = speed_permille < 0
+    let magnitude = abs_i64(speed_permille).to_u64()
+    let whole = elapsed_ns / 1_000u64
+    let rem = elapsed_ns % 1_000u64
+    let max_i64_u = 9_223_372_036_854_775_807u64
+    let whole_limit = max_i64_u / magnitude
+    if whole > whole_limit {
+        if negative { return 0i64 - 9_223_372_036_854_775_807i64 }
+        return 9_223_372_036_854_775_807i64
+    }
+    let product = whole * magnitude
+    let extra = (rem * magnitude) / 1_000u64
+    if product > max_i64_u - extra {
+        if negative { return 0i64 - 9_223_372_036_854_775_807i64 }
+        return 9_223_372_036_854_775_807i64
+    }
+    let total = (product + extra).to_i64()
+    if negative { 0 - total } else { total }
+}
+
+/// Clamps a signed nanosecond delta to an inclusive timestamp range with
+/// a one-nanosecond half-open end represented by `end_ns - 1`.
+pub fn clamp_to_span(requested_ns: i64, start_ns: i64, end_ns: i64) -> i64 {
+    let last = if end_ns > start_ns { end_ns - 1 } else { start_ns }
+    clamp_i64(requested_ns, start_ns, last)
+}
+
+/// Byte length of a UTF-8 string.
+pub fn utf8_len(s: str) -> u64 { s.len() }
+
+pub fn saturating_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0 {
+        if a > 9_223_372_036_854_775_807i64 - b { return 9_223_372_036_854_775_807i64 }
+    } else if b < 0 {
+        if a < 0 - 9_223_372_036_854_775_807i64 - 1 - b { return 0 - 9_223_372_036_854_775_807i64 - 1 }
+    }
+    a + b
+}
+
+pub fn saturating_sub_i64(a: i64, b: i64) -> i64 {
+    if b == 0 - 9_223_372_036_854_775_807i64 - 1 {
+        if a >= 0 { return 9_223_372_036_854_775_807i64 }
+        return a - b
+    }
+    saturating_add_i64(a, 0 - b)
+}

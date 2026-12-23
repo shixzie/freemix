@@ -1,0 +1,509 @@
+namespace freemix.audio
+
+/// Largest pull block accepted by [[SourceSyncState]].
+pub const MAX_SOURCE_SYNC_PULL_FRAMES: u64 = 48_000
+/// Largest per-source buffer capacity in frames.
+pub const MAX_SOURCE_SYNC_CAPACITY_FRAMES: u64 = 524_288
+/// Largest declick ramp in frames.
+pub const MAX_DECLICK_FRAMES: u64 = 4_800
+/// Largest drift correction bound in ppm.
+pub const MAX_DRIFT_CORRECTION_PPM: i64 = 50_000
+/// Fixed-point phase unit (Q24).
+pub const PHASE_ONE: u64 = 16_777_216
+/// Maximum block frames for the preallocated stereo resampler scratch.
+pub const MAX_STEREO_RESAMPLE_IN_FRAMES: u64 = 1_024
+/// Maximum output frames for the stereo resampler scratch (24x upsample worst case).
+pub const MAX_STEREO_RESAMPLE_OUT_FRAMES: u64 = 24_576
+
+/// Exact reduced rational sample-rate ratio.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RationalRate {
+    pub num: u64
+    pub den: u64
+}
+
+pub fn RationalRate.new(num: u64, den: u64) -> RationalRate fails { AudioMixError } {
+    if num == 0 || den == 0 {
+        fail AudioMixError.InvalidSampleRate { hz: num }
+    }
+    let g = freemix.types.gcd_u64(num, den)
+    RationalRate { num: num / g, den: den / g }
+}
+
+/// Exact output frame count for `input_frames` at `input_hz` rendered at `output_hz`.
+pub fn resampled_frames(input_frames: u64, input_hz: u64, output_hz: u64) -> u64 {
+    if input_hz == 0 { return 0 }
+    let g = freemix.types.gcd_u64(input_hz, output_hz)
+    let in_n = input_hz / g
+    let out_n = output_hz / g
+    (input_frames * out_n + in_n / 2) / in_n
+}
+
+/// Streaming mono resampler wrapping Blood's `audio.MonoResampler`.
+pub struct ResampledChannel {
+    input_rate_hz: u64
+    output_rate_hz: u64
+    resampler: audio.MonoResampler
+}
+
+pub fn ResampledChannel.new(input_rate_hz: u64, output_rate_hz: u64) -> ResampledChannel fails { AudioMixError } {
+    validate_rate(input_rate_hz)?
+    validate_rate(output_rate_hz)?
+    ResampledChannel {
+        input_rate_hz: input_rate_hz,
+        output_rate_hz: output_rate_hz,
+        resampler: audio.MonoResampler.new(input_rate_hz.to_u32(), output_rate_hz.to_u32()),
+    }
+}
+
+pub fn ResampledChannel.input_rate(r: ResampledChannel) -> u64 { r.input_rate_hz }
+
+pub fn ResampledChannel.output_rate(r: ResampledChannel) -> u64 { r.output_rate_hz }
+
+pub fn ResampledChannel.is_active(r: ResampledChannel) -> bool { r.resampler.is_active() }
+
+pub fn ResampledChannel.latency_samples(r: ResampledChannel) -> u64 { r.resampler.latency_samples() }
+
+pub fn ResampledChannel.reset(mut r: ResampledChannel) { r.resampler.reset() }
+
+/// Process mono samples through the wrapper resampler.
+pub fn ResampledChannel.process(mut r: ResampledChannel, input: [f32], mut output: [f32]) -> audio.ResampleCounts {
+    r.resampler.process(input, mut output)
+}
+
+/// Flush remaining resampler history.
+pub fn ResampledChannel.flush(mut r: ResampledChannel, mut output: [f32]) -> u64 {
+    r.resampler.flush(mut output)
+}
+
+/// Stereo resampler applying an independent [[ResampledChannel]] per channel.
+/// Scratch storage is allocated once in [[StereoResampler.new]].
+pub struct StereoResampler {
+    left: ResampledChannel
+    right: ResampledChannel
+    scratch_in_l: Vec<f32>
+    scratch_in_r: Vec<f32>
+    scratch_out_l: Vec<f32>
+    scratch_out_r: Vec<f32>
+}
+
+pub fn StereoResampler.new(input_rate_hz: u64, output_rate_hz: u64) -> StereoResampler fails { AudioMixError } {
+    let l = ResampledChannel.new(input_rate_hz, output_rate_hz)?
+    let r = ResampledChannel.new(input_rate_hz, output_rate_hz)?
+    let il: Vec<f32> = Vec.with_capacity(MAX_STEREO_RESAMPLE_IN_FRAMES)
+    let ir: Vec<f32> = Vec.with_capacity(MAX_STEREO_RESAMPLE_IN_FRAMES)
+    let ol: Vec<f32> = Vec.with_capacity(MAX_STEREO_RESAMPLE_OUT_FRAMES)
+    let or: Vec<f32> = Vec.with_capacity(MAX_STEREO_RESAMPLE_OUT_FRAMES)
+    let i: u64 = 0
+    while i < MAX_STEREO_RESAMPLE_IN_FRAMES { il.push(0.0); ir.push(0.0); i += 1 }
+    let j: u64 = 0
+    while j < MAX_STEREO_RESAMPLE_OUT_FRAMES { ol.push(0.0); or.push(0.0); j += 1 }
+    StereoResampler {
+        left: l,
+        right: r,
+        scratch_in_l: il,
+        scratch_in_r: ir,
+        scratch_out_l: ol,
+        scratch_out_r: or,
+    }
+}
+
+/// Process interleaved stereo frames; returns `(input_frames_consumed, output_frames_written)`.
+pub fn StereoResampler.process(
+    mut s: StereoResampler,
+    interleaved: [f32],
+    mut out_interleaved: [f32],
+) -> (u64, u64) fails { AudioMixError } {
+    let frames = interleaved.len() / 2
+    if frames > MAX_STEREO_RESAMPLE_IN_FRAMES {
+        fail AudioMixError.BlockFramesOutOfRange { frames: frames, maximum: MAX_STEREO_RESAMPLE_IN_FRAMES }
+    }
+    let f: u64 = 0
+    while f < frames {
+        s.scratch_in_l[f] = interleaved[f * 2]
+        s.scratch_in_r[f] = interleaved[f * 2 + 1]
+        f += 1
+    }
+    let in_l = s.scratch_in_l[0..frames]
+    let in_r = s.scratch_in_r[0..frames]
+    let counts_l = s.left.process(in_l, mut s.scratch_out_l)
+    let counts_r = s.right.process(in_r, mut s.scratch_out_r)
+    let written = if counts_l.written < counts_r.written { counts_l.written } else { counts_r.written }
+    let out_cap = out_interleaved.len() / 2
+    let take = if written < out_cap { written } else { out_cap }
+    let o: u64 = 0
+    while o < take {
+        out_interleaved[o * 2] = s.scratch_out_l[o]
+        out_interleaved[o * 2 + 1] = s.scratch_out_r[o]
+        o += 1
+    }
+    (counts_l.consumed, take)
+}
+
+pub fn StereoResampler.reset(mut s: StereoResampler) {
+    s.left.reset()
+    s.right.reset()
+}
+
+/// Source synchronizer configuration: bounded latency window and drift loop.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SourceSyncConfig {
+    pub input_rate_hz: u64
+    pub output_rate_hz: u64
+    pub target_fill_frames: u64
+    pub min_fill_frames: u64
+    pub max_fill_frames: u64
+    pub capacity_frames: u64
+    pub drift_limit_ppm: i64
+    pub drift_slew_ppm: i64
+    pub declick_frames: u64
+    pub max_gap_fill_frames: u64
+    pub max_overlap_trim_frames: u64
+}
+
+/// Default sync window: target 1024 frames with a 512..4096 frame window.
+pub fn source_sync_default_config(input_hz: u64, output_hz: u64) -> SourceSyncConfig {
+    SourceSyncConfig {
+        input_rate_hz: input_hz,
+        output_rate_hz: output_hz,
+        target_fill_frames: 1_024,
+        min_fill_frames: 512,
+        max_fill_frames: 4_096,
+        capacity_frames: 8_192,
+        drift_limit_ppm: 5_000,
+        drift_slew_ppm: 50,
+        declick_frames: 240,
+        max_gap_fill_frames: 480,
+        max_overlap_trim_frames: 480,
+    }
+}
+
+/// Validate a source sync configuration.
+pub fn validate_source_sync_config(c: SourceSyncConfig) -> () fails { AudioMixError } {
+    validate_rate(c.input_rate_hz)?
+    validate_rate(c.output_rate_hz)?
+    if c.capacity_frames < 16 || c.capacity_frames > MAX_SOURCE_SYNC_CAPACITY_FRAMES {
+        fail AudioMixError.BlockFramesOutOfRange { frames: c.capacity_frames, maximum: MAX_SOURCE_SYNC_CAPACITY_FRAMES }
+    }
+    if c.target_fill_frames < 2
+        || c.target_fill_frames > c.capacity_frames
+        || c.min_fill_frames > c.target_fill_frames
+        || c.max_fill_frames < c.target_fill_frames
+        || c.max_fill_frames > c.capacity_frames {
+        fail AudioMixError.InvalidDecay { value: c.target_fill_frames.to_i64() }
+    }
+    if c.drift_limit_ppm < 0 || c.drift_limit_ppm > MAX_DRIFT_CORRECTION_PPM {
+        fail AudioMixError.InvalidDecay { value: c.drift_limit_ppm }
+    }
+    if c.drift_slew_ppm < 0 || c.declick_frames > MAX_DECLICK_FRAMES {
+        fail AudioMixError.InvalidRamp { detail: "source sync declick out of range" }
+    }
+}
+
+/// Report from one push into the source synchronizer.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SyncPushReport {
+    pub pushed_frames: u64
+    pub trimmed_frames: u64
+    pub concealed_frames: u64
+    pub spliced: bool
+    pub fill_frames: u64
+}
+
+/// Report from one pull out of the source synchronizer.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SyncPullReport {
+    pub requested_frames: u64
+    pub rendered_frames: u64
+    pub underrun: bool
+    pub fade_frames_applied: u64
+    pub fill_frames: u64
+    pub correction_ppm: i64
+    pub within_window: bool
+}
+
+/// Cumulative synchronizer counters.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SyncTelemetry {
+    pub pushes: u64
+    pub pulls: u64
+    pub underruns: u64
+    pub overruns: u64
+    pub resyncs: u64
+    pub concealed_frames: u64
+    pub trimmed_frames: u64
+}
+
+/// Async-source synchronizer: rational phase tracking, buffer-fill PI drift
+/// correction bounded to `drift_limit_ppm`, bounded latency window, and
+/// declick ramps around primed playback.
+pub struct SourceSyncState {
+    pub config: SourceSyncConfig
+    ring: AudioRing
+    cursor: u64
+    phase_q24: u64
+    correction_ppm: i64
+    smoothed_fill: f64
+    primed: bool
+    fade_remaining: u64
+    next_source_index: u64
+    has_index: bool
+    pushes: u64
+    pulls: u64
+    underruns: u64
+    overruns: u64
+    resyncs: u64
+    concealed_frames: u64
+    trimmed_frames: u64
+}
+
+pub fn SourceSyncState.new(config: SourceSyncConfig, instance_id: u64) -> SourceSyncState fails { AudioMixError } {
+    validate_source_sync_config(config)?
+    let ring = AudioRing.new(1, config.capacity_frames, instance_id)?
+    SourceSyncState {
+        config: config,
+        ring: ring,
+        cursor: 0,
+        phase_q24: 0,
+        correction_ppm: 0,
+        smoothed_fill: config.target_fill_frames.to_f64(),
+        primed: false,
+        fade_remaining: 0,
+        next_source_index: 0,
+        has_index: false,
+        pushes: 0,
+        pulls: 0,
+        underruns: 0,
+        overruns: 0,
+        resyncs: 0,
+        concealed_frames: 0,
+        trimmed_frames: 0,
+    }
+}
+
+pub fn SourceSyncState.fill_frames(s: SourceSyncState) -> u64 { s.ring.len_frames() }
+
+pub fn SourceSyncState.correction_ppm(s: SourceSyncState) -> i64 { s.correction_ppm }
+
+pub fn SourceSyncState.is_primed(s: SourceSyncState) -> bool { s.primed }
+
+pub fn SourceSyncState.within_window(s: SourceSyncState) -> bool {
+    let fill = s.ring.len_frames()
+    fill <= s.config.max_fill_frames && (s.ring.len_frames() >= s.config.min_fill_frames || !s.primed)
+}
+
+pub fn SourceSyncState.telemetry(s: SourceSyncState) -> SyncTelemetry {
+    SyncTelemetry {
+        pushes: s.pushes,
+        pulls: s.pulls,
+        underruns: s.underruns,
+        overruns: s.overruns,
+        resyncs: s.resyncs,
+        concealed_frames: s.concealed_frames,
+        trimmed_frames: s.trimmed_frames,
+    }
+}
+
+priv fn enforce_latency_window(mut s: SourceSyncState) -> (u64, u64) {
+    let fill = s.ring.len_frames()
+    if fill > s.config.max_fill_frames {
+        let drop = fill - s.config.target_fill_frames
+        let dropped = s.ring.discard_frames(drop)
+        s.overruns += 1
+        s.trimmed_frames += dropped
+        return (dropped, 0)
+    }
+    (0, 0)
+}
+
+/// Append contiguous input samples, trimming oldest audio if the latency
+/// window's upper bound is exceeded.
+pub fn SourceSyncState.push_block(mut s: SourceSyncState, samples: [f32]) -> SyncPushReport {
+    let pushed = s.ring.push_frames(samples)
+    s.pushes += 1
+    if !s.has_index {
+        s.next_source_index = pushed
+        s.has_index = true
+    } else {
+        s.next_source_index += pushed
+    }
+    let (trimmed, concealed) = enforce_latency_window(mut s)
+    SyncPushReport {
+        pushed_frames: pushed,
+        trimmed_frames: trimmed,
+        concealed_frames: concealed,
+        spliced: false,
+        fill_frames: s.ring.len_frames(),
+    }
+}
+
+/// Push a block stamped with its source-clock start index, handling forward
+/// gaps (concealed with silence), backward overlaps (trimmed), and large
+/// jumps (flush and resync).
+pub fn SourceSyncState.push_stamped(mut s: SourceSyncState, samples: [f32], source_index: u64) -> SyncPushReport {
+    let trimmed: u64 = 0
+    let concealed: u64 = 0
+    let spliced = false
+    let start: u64 = 0
+    if s.has_index {
+        if source_index == s.next_source_index {
+            // Contiguous.
+        } else if source_index > s.next_source_index {
+            let gap = source_index - s.next_source_index
+            if gap <= s.config.max_gap_fill_frames {
+                let w = s.ring.push_silence(gap)
+                concealed += w
+                s.concealed_frames += w
+                s.next_source_index += w
+            } else {
+                s.ring.clear()
+                s.cursor = 0
+                s.phase_q24 = 0
+                s.primed = false
+                s.resyncs += 1
+                s.next_source_index = source_index
+                spliced = true
+            }
+        } else {
+            let overlap = s.next_source_index - source_index
+            if overlap <= s.config.max_overlap_trim_frames && overlap <= samples.len() {
+                start = overlap
+                trimmed += overlap
+                s.trimmed_frames += overlap
+                s.next_source_index = source_index + overlap
+            } else {
+                s.ring.clear()
+                s.cursor = 0
+                s.phase_q24 = 0
+                s.primed = false
+                s.resyncs += 1
+                s.next_source_index = source_index
+                spliced = true
+            }
+        }
+    } else {
+        s.has_index = true
+        s.next_source_index = source_index
+    }
+    let body = samples[start..samples.len()]
+    let pushed = s.ring.push_frames(body)
+    s.next_source_index += pushed
+    s.pushes += 1
+    let (win_trim, win_conceal) = enforce_latency_window(mut s)
+    trimmed += win_trim
+    concealed += win_conceal
+    SyncPushReport {
+        pushed_frames: pushed,
+        trimmed_frames: trimmed,
+        concealed_frames: concealed,
+        spliced: spliced,
+        fill_frames: s.ring.len_frames(),
+    }
+}
+
+/// Render `out.len()` mono frames at the master rate, advancing the read
+/// phase by the drift-corrected rational step.
+pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> SyncPullReport {
+    let requested = out.len()
+    if requested > MAX_SOURCE_SYNC_PULL_FRAMES {
+        // Caller-supplied bound; render only the legal prefix.
+        let f: u64 = MAX_SOURCE_SYNC_PULL_FRAMES
+        while f < requested { out[f] = 0.0; f += 1 }
+    }
+    let render_n = min_u64(requested, MAX_SOURCE_SYNC_PULL_FRAMES)
+    let fill_before = s.ring.len_frames()
+    // PI-style fill controller: positive ppm speeds up consumption when the
+    // buffer is above target.
+    let alpha: f64 = 0.05
+    s.smoothed_fill = s.smoothed_fill + (fill_before.to_f64() - s.smoothed_fill) * alpha
+    let err = s.smoothed_fill - s.config.target_fill_frames.to_f64()
+    let target_fill = if s.config.target_fill_frames == 0 { 1.0 } else { s.config.target_fill_frames.to_f64() }
+    let limit = s.config.drift_limit_ppm.to_f64()
+    let desired = err * limit / target_fill
+    if desired > limit { desired = limit }
+    if desired < -limit { desired = -limit }
+    let desired_i = desired.to_i64()
+    let slew = if s.config.drift_slew_ppm < 1 { 1 } else { s.config.drift_slew_ppm }
+    let delta = desired_i - s.correction_ppm
+    if delta > slew { delta = slew }
+    if delta < -slew { delta = -slew }
+    s.correction_ppm += delta
+    if s.correction_ppm > s.config.drift_limit_ppm { s.correction_ppm = s.config.drift_limit_ppm }
+    if s.correction_ppm < -s.config.drift_limit_ppm { s.correction_ppm = -s.config.drift_limit_ppm }
+    // Q24 step = base * (1 + ppm / 1e6)
+    let base_q24 = s.config.input_rate_hz * PHASE_ONE / s.config.output_rate_hz
+    let adj_num = base_q24.to_i64() * s.correction_ppm / 1_000_000
+    let step = base_q24.to_i64() + adj_num
+    if step < 1 { step = 1 }
+    let step_q24 = step.to_u64()
+
+    let underrun = false
+    let fade_applied: u64 = 0
+    let f: u64 = 0
+    if !s.primed {
+        if s.ring.len_frames() >= s.config.target_fill_frames {
+            s.primed = true
+            s.cursor = 0
+            s.phase_q24 = 0
+            s.fade_remaining = s.config.declick_frames
+        } else {
+            while f < requested { out[f] = 0.0; f += 1 }
+            s.pulls += 1
+            return SyncPullReport {
+                requested_frames: requested,
+                rendered_frames: 0,
+                underrun: false,
+                fade_frames_applied: 0,
+                fill_frames: s.ring.len_frames(),
+                correction_ppm: s.correction_ppm,
+                within_window: true,
+            }
+        }
+    }
+    while f < render_n {
+        let avail = s.ring.len_frames()
+        if avail < s.cursor + 2 {
+            underrun = true
+            s.underruns += 1
+            s.primed = false
+            s.cursor = 0
+            s.phase_q24 = 0
+            s.fade_remaining = 0
+            while f < requested { out[f] = 0.0; f += 1 }
+            break
+        }
+        let i0 = s.ring.sample_at(s.cursor, 0)
+        let i1 = s.ring.sample_at(s.cursor + 1, 0)
+        let frac = s.phase_q24.to_f32() / PHASE_ONE.to_f32()
+        let v = i0 + (i1 - i0) * frac
+        if s.fade_remaining > 0 {
+            let declick = s.config.declick_frames
+            let g = 1.0 - s.fade_remaining.to_f32() / declick.to_f32()
+            v = v * g
+            s.fade_remaining -= 1
+            fade_applied += 1
+        }
+        out[f] = v
+        let total = s.phase_q24 + step_q24
+        let advance = total / PHASE_ONE
+        s.phase_q24 = total % PHASE_ONE
+        s.cursor += advance
+        f += 1
+    }
+    if !underrun {
+        let drop = s.cursor
+        let _ = s.ring.discard_frames(drop)
+        s.cursor = 0
+    }
+    s.pulls += 1
+    let fill_after = s.ring.len_frames()
+    SyncPullReport {
+        requested_frames: requested,
+        rendered_frames: if underrun { 0 } else { render_n },
+        underrun: underrun,
+        fade_frames_applied: fade_applied,
+        fill_frames: fill_after,
+        correction_ppm: s.correction_ppm,
+        within_window: fill_after <= s.config.max_fill_frames,
+    }
+}

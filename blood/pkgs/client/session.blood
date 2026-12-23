@@ -1,0 +1,1234 @@
+namespace freemix.client
+
+/// Deterministic, transport-independent protocol client state machine.
+/// Every transition takes an explicit `now_ms`; no wall clock is read inside.
+pub struct ClientSession {
+    pub config: ClientConfig
+    pub state: ConnectionState
+    pub session: Option<Session>
+    pub replica: Replica
+    pub outbound: Vec<Outbound>
+    pub commands: Map<str, CommandRecord>
+    pub pending_order: Vec<str>
+    pub idempotency_keys: Map<str, str>
+    pub completed_ids: Vec<str>
+    pub next_command_id: u64
+    pub reconnect_attempt: u32
+    pub force_snapshot: bool
+    pub last_snapshot_reason: Option<freemix.protocol.SnapshotReason>
+    pub last_server_message_ms: Option<u64>
+    pub last_heartbeat_ms: Option<u64>
+    pub last_heartbeat_sequence: Option<u64>
+    pub heartbeat_pending_ack: Option<freemix.protocol.HeartbeatAcknowledgementMessage>
+    pub runtime_server: Option<freemix.protocol.ServerIdentity>
+    pub runtime_generation: Option<u64>
+    pub runtime_sequence: Option<u64>
+    pub last_error: Option<freemix.protocol.ErrorMessage>
+    pub last_gap: Option<freemix.protocol.DurableGap>
+    pub connecting_since_ms: Option<u64>
+    pub handshake_sent_at_ms: Option<u64>
+    pub last_disconnect_ms: Option<u64>
+}
+
+pub fn ClientSession.new(config: ClientConfig) -> ClientSession fails { ClientError } {
+    match (try ClientConfig.validate(config.clone())) {
+        .Ok(()) => (),
+        .Err(error) => fail error,
+    }
+    let project_id = config.project_id
+    ClientSession {
+        config: config.clone(),
+        state: ConnectionState.Disconnected,
+        session: Option.None,
+        replica: Replica.new(project_id),
+        outbound: Vec.new(),
+        commands: Map.new(),
+        pending_order: Vec.new(),
+        idempotency_keys: Map.new(),
+        completed_ids: Vec.new(),
+        next_command_id: 1,
+        reconnect_attempt: 0,
+        force_snapshot: false,
+        last_snapshot_reason: Option.None,
+        last_server_message_ms: Option.None,
+        last_heartbeat_ms: Option.None,
+        last_heartbeat_sequence: Option.None,
+        heartbeat_pending_ack: Option.None,
+        runtime_server: Option.None,
+        runtime_generation: Option.None,
+        runtime_sequence: Option.None,
+        last_error: Option.None,
+        last_gap: Option.None,
+        connecting_since_ms: Option.None,
+        handshake_sent_at_ms: Option.None,
+        last_disconnect_ms: Option.None,
+    }
+}
+
+priv fn ClientSession.invalid_state(session: ClientSession, operation: str) -> ClientError {
+    ClientError.InvalidState {
+        operation: operation.clone(),
+        state: session.state.clone(),
+    }
+}
+
+pub fn ClientSession.last_applied_cursor(session: ClientSession) -> Option<freemix.protocol.ResumeCursor> {
+    session.replica.cursor()
+}
+
+pub fn ClientSession.last_applied_revision(session: ClientSession) -> Option<u64> {
+    match session.replica.cursor() {
+        .Some(cursor) => Option.Some(cursor.revision),
+        .None => Option.None,
+    }
+}
+
+pub fn ClientSession.pending_count(session: ClientSession) -> u64 {
+    session.pending_order.len()
+}
+
+pub fn ClientSession.retained_command_count(session: ClientSession) -> u64 {
+    session.commands.len()
+}
+
+pub fn ClientSession.outbound_len(session: ClientSession) -> u64 {
+    session.outbound.len()
+}
+
+pub fn ClientSession.issued_command_count(session: ClientSession) -> u64 {
+    if session.next_command_id == 0 {
+        0
+    } else {
+        session.next_command_id - 1
+    }
+}
+
+pub fn ClientSession.command_record(session: ClientSession, id: str) -> Option<CommandRecord> {
+    session.commands.lookup_str(id)
+}
+
+priv fn ClientSession.enter_resync(
+    mut session: ClientSession,
+    expected_revision: u64,
+    received_revision: u64,
+) -> () {
+    session.force_snapshot = true
+    session.state = ConnectionState.ResyncRequired { expected_revision, received_revision }
+}
+
+/// Begins a connection attempt. Backoff timing remains caller-owned.
+pub fn ClientSession.start_connect(mut session: ClientSession, now_ms: u64) -> () fails { ClientError } {
+    let allowed = match session.state {
+        .Disconnected | .Reconnecting { .. } | .ResyncRequired { .. } | .Failed { .. } => true,
+        _ => false,
+    }
+    if !allowed {
+        fail session.invalid_state("start a connection")
+    }
+    session.state = ConnectionState.Connecting
+    session.connecting_since_ms = Option.Some(now_ms)
+}
+
+/// Constructs the opening handshake after transport establishment.
+pub fn ClientSession.transport_connected(
+    mut session: ClientSession,
+    now_ms: u64,
+) -> freemix.protocol.HandshakeRequest fails { ClientError } {
+    if session.state != ConnectionState.Connecting {
+        fail session.invalid_state("report transport connected")
+    }
+    let resume_cursor: Option<freemix.protocol.ResumeCursor> =
+        if session.force_snapshot || !session.replica.is_installed() {
+            Option.None
+        } else {
+            session.last_applied_cursor()
+        }
+    let request = freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        build: session.config.build.clone(),
+        client_type: session.config.client_type,
+        desired_role: session.config.desired_role,
+        resume_cursor,
+    }
+    session.state = ConnectionState.Handshaking
+    session.handshake_sent_at_ms = Option.Some(now_ms)
+    session.last_server_message_ms = Option.Some(now_ms)
+    request
+}
+
+/// Enters exponential backoff without sleeping or consulting a clock.
+pub fn ClientSession.transport_disconnected(
+    mut session: ClientSession,
+    now_ms: u64,
+) -> ReconnectBackoff {
+    session.session = Option.None
+    session.last_heartbeat_sequence = Option.None
+    session.heartbeat_pending_ack = Option.None
+    session.runtime_server = Option.None
+    session.runtime_generation = Option.None
+    session.runtime_sequence = Option.None
+    session.last_server_message_ms = Option.None
+    session.last_disconnect_ms = Option.Some(now_ms)
+    let old = session.outbound.clone()
+    session.outbound.clear()
+    for item in move old {
+        match item {
+            .Command(command) => session.outbound.push(Outbound.Command(command)),
+            .HeartbeatAcknowledgement(_) => (),
+        }
+    }
+    session.reconnect_attempt = session.reconnect_attempt.saturating_add(1)
+    let delay_ms = backoff_ms(session.reconnect_attempt, session.config.clone())
+    let backoff = ReconnectBackoff { attempt: session.reconnect_attempt, delay_ms }
+    session.state = ConnectionState.Reconnecting {
+        attempt: backoff.attempt,
+        delay_ms: backoff.delay_ms,
+    }
+    backoff
+}
+
+priv fn ClientSession.finish_sync(mut session: ClientSession, now_ms: u64) -> () {
+    session.state = ConnectionState.Ready
+    session.reconnect_attempt = 0
+    session.force_snapshot = false
+    let _ = session.requeue_unresolved(now_ms)
+}
+
+/// Requeues unacknowledged non-terminal commands with their original envelopes
+/// (same id and idempotency key) when policy allows.
+pub fn ClientSession.requeue_unresolved(
+    mut session: ClientSession,
+    _now_ms: u64,
+) -> Vec<str> {
+    let requeued: Vec<str> = Vec.new()
+    if !session.config.resend_on_reconnect {
+        return requeued
+    }
+    let order = session.pending_order.clone()
+    for id in order {
+        match session.commands.lookup_str(id) {
+            .Some(record) => {
+                if record.status.is_terminal() {
+                    continue
+                }
+                if session.outbound_has_command(id) {
+                    if record.status is .Queued {
+                        continue
+                    }
+                    let updated = record
+                    updated.status = CommandStatus.Queued
+                    session.commands.insert(id.clone(), updated)
+                    continue
+                }
+                if session.outbound.len() >= session.config.outbound_capacity {
+                    continue
+                }
+                let updated = record
+                let command = updated.command.clone()
+                updated.status = CommandStatus.Queued
+                session.commands.insert(id.clone(), updated)
+                session.outbound.push(Outbound.Command(command))
+                requeued.push(id.clone())
+            }
+            .None => (),
+        }
+    }
+    requeued
+}
+
+/// Validates protocol and identity before choosing snapshot or resume.
+pub fn ClientSession.accept_handshake(
+    mut session: ClientSession,
+    response: freemix.protocol.HandshakeResponse,
+    now_ms: u64,
+) -> () fails { ClientError } {
+    if session.state != ConnectionState.Handshaking {
+        fail session.invalid_state("accept a handshake")
+    }
+    if response.protocol != freemix.protocol.CURRENT_PROTOCOL_VERSION {
+        session.state = ConnectionState.ProtocolMismatch { protocol: response.protocol }
+        fail ClientError.ProtocolMismatch { protocol: response.protocol }
+    }
+    let outcome = response.outcome.clone()
+    match outcome.clone() {
+        .Rejected { error } => {
+            session.state = ConnectionState.Disconnected
+            fail ClientError.HandshakeRejected { error: error.clone() }
+        }
+        _ => (),
+    }
+    if response.server.project_id != project_id_text(session.config.project_id) {
+        fail ClientError.InvalidHandshake { reason: "server selected a different project" }
+    }
+    let resume = match outcome.clone() {
+        .Snapshot { reason } => {
+            session.last_snapshot_reason = Option.Some(reason)
+            false
+        }
+        .Resume { cursor } => {
+            let cursor_matches = match session.last_applied_cursor() {
+                .Some(local) => local == cursor,
+                .None => false,
+            }
+            if session.force_snapshot
+                || cursor.server != response.server
+                || !cursor_matches
+                || cursor.revision > response.current_revision
+            {
+                fail ClientError.InvalidHandshake { reason: "server offered an invalid resume cursor" }
+            }
+            true
+        }
+        .Rejected { .. } => false,
+    }
+    let changed_server = match session.runtime_server {
+        .Some(previous) => previous != response.server,
+        .None => false,
+    }
+    if changed_server {
+        session.runtime_server = Option.None
+        session.runtime_generation = Option.None
+        session.runtime_sequence = Option.None
+    }
+    session.session = Option.Some(Session {
+        protocol: response.protocol,
+        granted_role: response.granted_role,
+        permissions: response.permissions.clone(),
+        server: response.server.clone(),
+        capabilities_digest: response.capabilities.digest.clone(),
+    })
+    let active_ids = session.pending_order.clone()
+    for id in active_ids {
+        match session.commands.lookup_str(id) {
+            .Some(record) => {
+                if record.status.is_unresolved() {
+                    let updated = record
+                    updated.command.protocol = response.protocol
+                    session.commands.insert(id.clone(), updated)
+                }
+            }
+            .None => (),
+        }
+    }
+    let pending_frames = session.outbound.clone()
+    session.outbound.clear()
+    for item in move pending_frames {
+        match item {
+            .Command(command) => {
+                let updated = freemix.protocol.CommandMessage {
+                    protocol: response.protocol,
+                    id: command.id.clone(),
+                    idempotency_key: command.idempotency_key.clone(),
+                    expected_revision: command.expected_revision,
+                    deadline_ms: command.deadline_ms,
+                    payload: command.payload.clone(),
+                }
+                session.outbound.push(Outbound.Command(updated))
+            }
+            .HeartbeatAcknowledgement(ack) => {
+                session.outbound.push(Outbound.HeartbeatAcknowledgement(ack))
+            }
+        }
+    }
+    let mode = if resume { SyncMode.Resume } else { SyncMode.Snapshot }
+    session.state = ConnectionState.Synchronizing {
+        mode,
+        target_revision: response.current_revision,
+    }
+    session.last_server_message_ms = Option.Some(now_ms)
+    if resume {
+        match session.last_applied_cursor() {
+            .Some(cursor) => {
+                if cursor.revision == response.current_revision {
+                    session.finish_sync(now_ms)
+                }
+            }
+            .None => (),
+        }
+    }
+}
+
+/// Installs an authoritative snapshot after synchronizing.
+pub fn ClientSession.apply_snapshot(
+    mut session: ClientSession,
+    snapshot: freemix.protocol.SnapshotMessage,
+    now_ms: u64,
+) -> () fails { ClientError } {
+    let target_revision = match session.state {
+        .Synchronizing { target_revision, .. } => target_revision,
+        _ => fail session.invalid_state("apply a snapshot"),
+    }
+    let active_session = match session.session.clone() {
+        .Some(value) => value,
+        .None => fail ClientError.InvalidSnapshot { reason: "snapshot has no session" },
+    }
+    let expected_engine = active_session.server.engine_identity()
+    if snapshot.engine != expected_engine {
+        fail ClientError.InvalidSnapshot { reason: "snapshot identity does not match the session" }
+    }
+    if snapshot.revision != target_revision {
+        fail ClientError.InvalidSnapshot { reason: "snapshot revision does not match the handshake" }
+    }
+    match (try freemix.protocol.SnapshotMessage.validate(snapshot.clone())) {
+        .Ok(()) => (),
+        .Err(_) => fail ClientError.InvalidSnapshot { reason: "snapshot failed validation" },
+    }
+    session.replica.install_snapshot(snapshot)
+    session.last_server_message_ms = Option.Some(now_ms)
+    session.finish_sync(now_ms)
+}
+
+/// Applies exactly the next ordered durable event.
+pub fn ClientSession.apply_event(
+    mut session: ClientSession,
+    event: freemix.protocol.EventMessage,
+    now_ms: u64,
+) -> () fails { ClientError } {
+    let target_revision: Option<u64> = match session.state {
+        .Ready => Option.None,
+        .Synchronizing { mode, target_revision } => match mode {
+            .Resume => Option.Some(target_revision),
+            .Snapshot => fail session.invalid_state("apply an event"),
+        },
+        _ => fail session.invalid_state("apply an event"),
+    }
+    match session.session {
+        .Some(_) => (),
+        .None => fail ClientError.InvalidSnapshot { reason: "event has no session" },
+    }
+    let expected_engine = match session.replica.engine {
+        .Some(engine) => engine,
+        .None => fail ClientError.InvalidSnapshot { reason: "event has no base snapshot" },
+    }
+    if session.replica.revision >= 18_446_744_073_709_551_615 {
+        fail ClientError.InvalidSnapshot { reason: "event revision overflow" }
+    }
+    let expected_revision = session.replica.revision + 1
+    let received_revision = event.cursor.revision
+    if received_revision < expected_revision {
+        fail ClientError.StaleEvent { expected_revision, received_revision }
+    }
+    if event.cursor.engine != expected_engine {
+        session.enter_resync(expected_revision, received_revision)
+        fail ClientError.EngineMismatch {
+            expected: expected_engine.clone(),
+            received: event.cursor.engine.clone(),
+        }
+    }
+    let beyond_target = false
+    match target_revision {
+        .Some(target) => beyond_target = received_revision > target,
+        .None => (),
+    }
+    if received_revision > expected_revision || beyond_target {
+        session.enter_resync(expected_revision, received_revision)
+        fail ClientError.ResyncRequired { expected_revision, received_revision }
+    }
+    match (try session.replica.apply_event(event.clone())) {
+        .Ok(()) => (),
+        .Err(error) => {
+            session.enter_resync(expected_revision, received_revision)
+            fail error
+        }
+    }
+    session.last_server_message_ms = Option.Some(now_ms)
+    match target_revision {
+        .Some(target) => {
+            if received_revision == target {
+                session.finish_sync(now_ms)
+            }
+        }
+        .None => (),
+    }
+}
+
+/// Applies one validated, contiguous revision delta.
+pub fn ClientSession.apply_revision_delta(
+    mut session: ClientSession,
+    delta: freemix.protocol.RevisionDelta,
+    now_ms: u64,
+) -> () fails { ClientError } {
+    let target_revision: Option<u64> = match session.state {
+        .Ready => Option.None,
+        .Synchronizing { mode, target_revision } => match mode {
+            .Resume => Option.Some(target_revision),
+            .Snapshot => fail session.invalid_state("apply a revision delta"),
+        },
+        _ => fail session.invalid_state("apply a revision delta"),
+    }
+    match session.session {
+        .Some(_) => (),
+        .None => fail ClientError.InvalidSnapshot { reason: "delta has no session" },
+    }
+    let expected_server = match session.replica.server {
+        .Some(server) => server,
+        .None => fail ClientError.InvalidSnapshot { reason: "delta has no base snapshot" },
+    }
+    match (try freemix.protocol.RevisionDelta.validate(delta.clone())) {
+        .Ok(()) => (),
+        .Err(_) => fail ClientError.InvalidDelta { reason: "revision delta failed validation" },
+    }
+    let current = session.replica.revision
+    let expected_revision = current.saturating_add(1)
+    if delta.server != expected_server {
+        session.enter_resync(expected_revision, delta.from_revision)
+        fail ClientError.IdentityMismatch {
+            expected: expected_server.clone(),
+            received: delta.server.clone(),
+        }
+    }
+    if delta.from_revision < current {
+        fail ClientError.StaleDelta {
+            expected_revision: current,
+            from_revision: delta.from_revision,
+        }
+    }
+    if delta.from_revision > current {
+        session.enter_resync(expected_revision, delta.from_revision)
+        fail ClientError.ResyncRequired {
+            expected_revision,
+            received_revision: delta.from_revision,
+        }
+    }
+    let beyond_target = false
+    match target_revision {
+        .Some(target) => beyond_target = delta.to_revision > target,
+        .None => (),
+    }
+    if beyond_target {
+        session.enter_resync(expected_revision, delta.to_revision)
+        fail ClientError.ResyncRequired {
+            expected_revision,
+            received_revision: delta.to_revision,
+        }
+    }
+    for i in 0..delta.events.len() {
+        let event = match delta.events.get_cloned(i) {
+            .Some(value) => value,
+            .None => fail ClientError.InvalidDelta { reason: "delta event disappeared" },
+        };
+        let event_revision = event.cursor.revision
+        match (try session.replica.apply_event(event)) {
+            .Ok(()) => (),
+            .Err(error) => {
+                session.enter_resync(expected_revision, event_revision)
+                fail error
+            }
+        }
+    }
+    if session.replica.revision != delta.to_revision {
+        fail ClientError.InvalidDelta { reason: "delta did not reach its target revision" }
+    }
+    session.last_server_message_ms = Option.Some(now_ms)
+    match target_revision {
+        .Some(target) => {
+            if session.replica.revision == target {
+                session.finish_sync(now_ms)
+            }
+        }
+        .None => (),
+    }
+}
+
+/// Applies one validated durable event batch advancing one revision.
+pub fn ClientSession.apply_durable_batch(
+    mut session: ClientSession,
+    batch: freemix.protocol.DurableEventBatch,
+    now_ms: u64,
+) -> () fails { ClientError } {
+    let target_revision: Option<u64> = match session.state {
+        .Ready => Option.None,
+        .Synchronizing { mode, target_revision } => match mode {
+            .Resume => Option.Some(target_revision),
+            .Snapshot => fail session.invalid_state("apply a durable event batch"),
+        },
+        _ => fail session.invalid_state("apply a durable event batch"),
+    }
+    match session.session {
+        .Some(_) => (),
+        .None => fail ClientError.InvalidSnapshot { reason: "batch has no session" },
+    }
+    match (try freemix.protocol.DurableEventBatch.validate(batch.clone())) {
+        .Ok(()) => (),
+        .Err(_) => fail ClientError.InvalidBatch { reason: "durable event batch failed validation" },
+    }
+    let expected_server = match session.replica.server {
+        .Some(server) => server,
+        .None => fail ClientError.InvalidSnapshot { reason: "batch has no base snapshot" },
+    }
+    let current = session.replica.revision
+    let expected_revision = current.saturating_add(1)
+    let received_revision = batch.cursor.revision
+    if batch.cursor.server != expected_server {
+        session.enter_resync(expected_revision, received_revision)
+        fail ClientError.IdentityMismatch {
+            expected: expected_server.clone(),
+            received: batch.cursor.server.clone(),
+        }
+    }
+    if received_revision < expected_revision {
+        fail ClientError.StaleBatch { expected_revision, received_revision }
+    }
+    if received_revision > expected_revision {
+        session.enter_resync(expected_revision, received_revision)
+        fail ClientError.ResyncRequired { expected_revision, received_revision }
+    }
+    let beyond_target = false
+    match target_revision {
+        .Some(target) => beyond_target = received_revision > target,
+        .None => (),
+    }
+    if beyond_target {
+        session.enter_resync(expected_revision, received_revision)
+        fail ClientError.ResyncRequired { expected_revision, received_revision }
+    }
+    match (try session.replica.apply_durable_batch(batch.clone())) {
+        .Ok(()) => (),
+        .Err(error) => {
+            session.enter_resync(expected_revision, received_revision)
+            fail error
+        }
+    }
+    session.last_server_message_ms = Option.Some(now_ms)
+    match target_revision {
+        .Some(target) => {
+            if received_revision == target {
+                session.finish_sync(now_ms)
+            }
+        }
+        .None => (),
+    }
+}
+
+/// Handles an explicit durable gap by transitioning to a fresh snapshot resync.
+pub fn ClientSession.apply_gap(
+    mut session: ClientSession,
+    gap: freemix.protocol.DurableGap,
+    now_ms: u64,
+) -> () fails { ClientError } {
+    let active_session = match session.session.clone() {
+        .Some(value) => value,
+        .None => fail session.invalid_state("apply a durable gap"),
+    }
+    if gap.server != active_session.server {
+        session.enter_resync(
+            gap.requested_after_revision.saturating_add(1),
+            gap.current_revision,
+        )
+        fail ClientError.IdentityMismatch {
+            expected: active_session.server.clone(),
+            received: gap.server.clone(),
+        }
+    }
+    match (try freemix.protocol.DurableGap.validate(gap.clone())) {
+        .Ok(()) => (),
+        .Err(_) => fail ClientError.InvalidGap { reason: "durable gap failed validation" },
+    }
+    session.last_gap = Option.Some(gap.clone())
+    session.force_snapshot = true
+    session.state = ConnectionState.ResyncRequired {
+        expected_revision: gap.requested_after_revision.saturating_add(1),
+        received_revision: gap.available_from_revision,
+    }
+    session.last_server_message_ms = Option.Some(now_ms)
+}
+
+/// Observes one independently sequenced runtime lifecycle event.
+pub fn ClientSession.apply_runtime_event(
+    mut session: ClientSession,
+    event: freemix.protocol.RuntimeEventMessage,
+    now_ms: u64,
+) -> () fails { ClientError } {
+    let allowed = match session.state {
+        .Ready => true,
+        .Synchronizing { mode, .. } => match mode {
+            .Resume => true,
+            .Snapshot => false,
+        },
+        _ => false,
+    }
+    if !allowed {
+        fail session.invalid_state("apply a runtime event")
+    }
+    let active_session = match session.session.clone() {
+        .Some(value) => value,
+        .None => fail session.invalid_state("apply a runtime event"),
+    }
+    if event.server != active_session.server {
+        fail ClientError.RuntimeIdentityMismatch {
+            expected: active_session.server.clone(),
+            received: event.server.clone(),
+        }
+    }
+    if !session.replica.is_installed() {
+        fail ClientError.InvalidSnapshot { reason: "runtime event has no base snapshot" }
+    }
+    let current_revision = session.replica.revision
+    if event.revision > current_revision {
+        fail ClientError.RuntimeRevisionAhead {
+            current_revision,
+            received_revision: event.revision,
+        }
+    }
+    let expected_sequence: u64 = match session.runtime_generation {
+        .None => if event.sequence < 1 { 1 } else { event.sequence },
+        .Some(generation) => {
+            if event.generation < generation {
+                fail ClientError.RuntimeGenerationRegressed {
+                    current_generation: generation,
+                    received_generation: event.generation,
+                }
+            }
+            if event.generation == generation {
+                match session.runtime_sequence {
+                    .Some(sequence) => sequence.saturating_add(1),
+                    .None => 1,
+                }
+            } else {
+                1
+            }
+        }
+    }
+    if event.sequence != expected_sequence {
+        fail ClientError.RuntimeSequenceGap {
+            generation: event.generation,
+            expected_sequence,
+            received_sequence: event.sequence,
+        }
+    }
+    match event.event.clone() {
+        .Realized { domain, manual_transition, fade_to_black } => {
+            if domain == "switcher" {
+                session.replica.apply_runtime_realization(manual_transition, fade_to_black)
+            }
+        }
+        _ => (),
+    }
+    session.runtime_server = Option.Some(event.server.clone())
+    session.runtime_generation = Option.Some(event.generation)
+    session.runtime_sequence = Option.Some(event.sequence)
+    session.last_server_message_ms = Option.Some(now_ms)
+}
+
+/// Validates and observes one server heartbeat, queuing its acknowledgement.
+pub fn ClientSession.accept_heartbeat(
+    mut session: ClientSession,
+    heartbeat: freemix.protocol.HeartbeatMessage,
+    now_ms: u64,
+) -> freemix.protocol.HeartbeatAcknowledgementMessage fails { ClientError } {
+    let established = match session.state {
+        .Synchronizing { .. } | .Ready => true,
+        _ => false,
+    }
+    if !established {
+        fail session.invalid_state("accept a heartbeat")
+    }
+    let active_session = match session.session.clone() {
+        .Some(value) => value,
+        .None => fail session.invalid_state("accept a heartbeat"),
+    }
+    if heartbeat.server != active_session.server {
+        fail ClientError.IdentityMismatch {
+            expected: active_session.server.clone(),
+            received: heartbeat.server.clone(),
+        }
+    }
+    match session.last_heartbeat_sequence {
+        .Some(previous) => {
+            if heartbeat.sequence < previous {
+                fail ClientError.InvalidHeartbeat { reason: "heartbeat sequence regressed" }
+            }
+        }
+        .None => (),
+    }
+    let acknowledgement = freemix.protocol.HeartbeatAcknowledgementMessage {
+        server: heartbeat.server.clone(),
+        heartbeat_sequence: heartbeat.sequence,
+        received_at_ms: now_ms,
+    }
+    session.last_heartbeat_sequence = Option.Some(heartbeat.sequence)
+    session.last_heartbeat_ms = Option.Some(now_ms)
+    session.last_server_message_ms = Option.Some(now_ms)
+    if session.outbound.len() < session.config.outbound_capacity {
+        session.outbound.push(Outbound.HeartbeatAcknowledgement(acknowledgement.clone()))
+    } else {
+        session.heartbeat_pending_ack = Option.Some(acknowledgement.clone())
+    }
+    acknowledgement
+}
+
+/// Queues one command with a deterministic key derived from the client counter.
+/// Retries reuse the exact same id and key stored in the command record.
+pub fn ClientSession.queue_command(
+    mut session: ClientSession,
+    payload: freemix.protocol.CommandPayload,
+    expected_revision: Option<u64>,
+    deadline_ms: Option<u64>,
+    now_ms: u64,
+) -> freemix.protocol.CommandMessage fails { ClientError } {
+    let sequence = session.next_command_id
+    let key = "${session.config.client_id}:idem:${sequence}"
+    session.queue_command_with_key(payload, key, expected_revision, deadline_ms, now_ms)?
+}
+
+/// Queues one command with a caller-supplied idempotency key.
+pub fn ClientSession.queue_command_with_key(
+    mut session: ClientSession,
+    payload: freemix.protocol.CommandPayload,
+    idempotency_key: str,
+    expected_revision: Option<u64>,
+    deadline_ms: Option<u64>,
+    now_ms: u64,
+) -> freemix.protocol.CommandMessage fails { ClientError } {
+    if session.state != ConnectionState.Ready {
+        fail session.invalid_state("queue a command")
+    }
+    if session.pending_order.len() >= session.config.pending_capacity {
+        fail ClientError.PendingFull { capacity: session.config.pending_capacity }
+    }
+    if session.outbound.len() >= session.config.outbound_capacity {
+        fail ClientError.QueueFull { capacity: session.config.outbound_capacity }
+    }
+    let active_session = match session.session.clone() {
+        .Some(value) => value,
+        .None => fail session.invalid_state("queue a command"),
+    }
+    if idempotency_key.trim().len() == 0 {
+        fail ClientError.EmptyIdempotencyKey
+    }
+    if session.idempotency_keys.contains(idempotency_key.clone()) {
+        fail ClientError.DuplicateIdempotencyKey { key: idempotency_key.clone() }
+    }
+    if session.next_command_id >= 18_446_744_073_709_551_615 {
+        fail ClientError.CommandIdExhausted
+    }
+    let next = session.next_command_id + 1
+    let sequence = session.next_command_id
+    let id = "${session.config.client_id}:${sequence}"
+    let command = freemix.protocol.CommandMessage {
+        protocol: active_session.protocol,
+        id: id.clone(),
+        idempotency_key: idempotency_key.clone(),
+        expected_revision,
+        deadline_ms,
+        payload: payload.clone(),
+    }
+    match (try freemix.protocol.CommandMessage.validate(command.clone())) {
+        .Ok(()) => (),
+        .Err(error) => fail ClientError.Wire { error },
+    }
+    let local_deadline: Option<u64> = match deadline_ms {
+        .Some(value) => Option.Some(value),
+        .None => if session.config.command_timeout_ms > 0 {
+            Option.Some(now_ms.saturating_add(session.config.command_timeout_ms))
+        } else {
+            Option.None
+        },
+    }
+    session.replica.track_command(id.clone(), command.payload.clone())
+    session.idempotency_keys.insert(idempotency_key.clone(), id.clone())
+    session.commands.insert(id.clone(), CommandRecord {
+        command: command.clone(),
+        status: CommandStatus.Queued,
+        queued_at_ms: now_ms,
+        sent_at_ms: Option.None,
+        deadline_ms: local_deadline,
+    })
+    session.pending_order.push(id.clone())
+    session.outbound.push(Outbound.Command(command.clone()))
+    session.next_command_id = next
+    command
+}
+
+/// Requeues an unresolved command with its original idempotency envelope.
+pub fn ClientSession.retry_command(
+    mut session: ClientSession,
+    id: str,
+    _now_ms: u64,
+) -> () fails { ClientError } {
+    if session.state != ConnectionState.Ready {
+        fail session.invalid_state("retry a command")
+    }
+    let record = match session.commands.lookup_str(id) {
+        .Some(value) => value,
+        .None => fail ClientError.UnknownCommand { id: id.clone() },
+    }
+    match record.status {
+        .Completed { .. } => fail ClientError.CommandAlreadyCompleted { id: id.clone() },
+        .TerminalUncertain { .. } => fail ClientError.CommandTerminalUncertain { id: id.clone() },
+        _ => (),
+    }
+    if session.outbound_has_command(id) {
+        if record.status is .Queued {
+            return ()
+        }
+        let updated = record
+        updated.status = CommandStatus.Queued
+        session.commands.insert(id.clone(), updated)
+        return ()
+    }
+    if session.outbound.len() >= session.config.outbound_capacity {
+        fail ClientError.QueueFull { capacity: session.config.outbound_capacity }
+    }
+    let updated = record
+    let command = updated.command.clone()
+    updated.status = CommandStatus.Queued
+    session.commands.insert(id.clone(), updated)
+    session.outbound.push(Outbound.Command(command))
+    if !session.pending_order.contains(id) {
+        session.pending_order.push(id.clone())
+    }
+}
+
+priv fn ClientSession.outbound_has_command(session: ClientSession, id: str) -> bool {
+    for i in 0..session.outbound.len() {
+        match session.outbound.get_cloned(i) {
+            .Some(item) => match item {
+                .Command(command) => {
+                    if command.id == id {
+                        return true
+                    }
+                }
+                .HeartbeatAcknowledgement(_) => (),
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+priv fn ClientSession.remove_outbound_command(mut session: ClientSession, id: str) -> () {
+    let old = session.outbound.clone()
+    session.outbound.clear()
+    for item in move old {
+        match item {
+            .Command(command) => {
+                if command.id != id {
+                    session.outbound.push(Outbound.Command(command))
+                }
+            }
+            .HeartbeatAcknowledgement(ack) => {
+                session.outbound.push(Outbound.HeartbeatAcknowledgement(ack))
+            }
+        }
+    }
+}
+
+priv fn ClientSession.remove_pending_id(mut session: ClientSession, id: str) -> () {
+    let old = session.pending_order.clone()
+    session.pending_order.clear()
+    for item in move old {
+        if item != id {
+            session.pending_order.push(item)
+        }
+    }
+}
+
+/// Removes the oldest outbound item, marking dequeued commands as sent.
+pub fn ClientSession.pop_outbound(
+    mut session: ClientSession,
+    now_ms: u64,
+) -> Option<Outbound> {
+    match session.heartbeat_pending_ack.clone() {
+        .Some(ack) => {
+            if session.outbound.len() < session.config.outbound_capacity {
+                session.outbound.push(Outbound.HeartbeatAcknowledgement(ack))
+                session.heartbeat_pending_ack = Option.None
+            }
+        }
+        .None => (),
+    }
+    let first = match session.outbound.get_cloned(0) {
+        .Some(item) => item,
+        .None => return Option.None,
+    }
+    match first.clone() {
+        .Command(_) => {
+            if session.state != ConnectionState.Ready {
+                return Option.None
+            }
+        }
+        .HeartbeatAcknowledgement(_) => {
+            if !session.state.is_established() {
+                return Option.None
+            }
+        }
+    }
+    session.outbound.drop_front(1)
+    match first.clone() {
+        .Command(command) => {
+            match session.commands.lookup_str(command.id) {
+                .Some(record) => {
+                    if !record.status.is_terminal() {
+                        let updated = record
+                        updated.status = CommandStatus.Sent { sent_at_ms: now_ms }
+                        updated.sent_at_ms = Option.Some(now_ms)
+                        session.commands.insert(command.id.clone(), updated)
+                    }
+                }
+                .None => (),
+            }
+        }
+        .HeartbeatAcknowledgement(_) => (),
+    }
+    Option.Some(first)
+}
+
+/// Reconciles a command result, deduplicating identical acks and detecting
+/// conflicting results and unknown-id replay collisions.
+pub fn ClientSession.reconcile_result(
+    mut session: ClientSession,
+    result: freemix.protocol.CommandResult,
+    now_ms: u64,
+) -> Intake fails { ClientError } {
+    let id = command_result_id(result.clone())
+    let record = match session.commands.lookup_str(id) {
+        .Some(value) => value,
+        .None => return session.handle_unknown_result_collision(result, now_ms)?,
+    }
+    match record.status.clone() {
+        .Completed { result: previous } => {
+            if previous == result {
+                session.last_server_message_ms = Option.Some(now_ms)
+                return Intake.DuplicateResult
+            }
+            fail ClientError.ConflictingResult { id: id.clone() }
+        }
+        .TerminalUncertain { .. } => fail ClientError.CommandTerminalUncertain { id: id.clone() },
+        _ => (),
+    }
+    let updated = record
+    updated.status = CommandStatus.Completed { result: result.clone() }
+    session.commands.insert(id.clone(), updated)
+    session.replica.reconcile_command_result(id.clone(), result)
+    session.remove_pending_id(id.clone())
+    session.remove_outbound_command(id.clone())
+    session.completed_ids.push(id.clone())
+    session.prune_completed()
+    session.last_server_message_ms = Option.Some(now_ms)
+    Intake.ResultReconciled
+}
+
+priv fn ClientSession.prune_completed(mut session: ClientSession) -> () {
+    while session.completed_ids.len() > session.config.completed_capacity {
+        let oldest = match session.completed_ids.get_cloned(0) {
+            .Some(value) => value,
+            .None => break,
+        }
+        session.completed_ids.drop_front(1)
+        match session.commands.remove(oldest) {
+            .Some(record) => {
+                let _ = session.idempotency_keys.remove(record.command.idempotency_key)
+            }
+            .None => (),
+        }
+    }
+}
+
+priv fn ClientSession.handle_unknown_result_collision(
+    mut session: ClientSession,
+    result: freemix.protocol.CommandResult,
+    _now_ms: u64,
+) -> Intake fails { ClientError } {
+    let received_command_id = command_result_id(result.clone())
+    let affected: Vec<str> = Vec.new()
+    let order = session.pending_order.clone()
+    for id in order {
+        match session.commands.lookup_str(id) {
+            .Some(record) => {
+                let sent = match record.status {
+                    .Sent { .. } => true,
+                    _ => false,
+                }
+                if sent {
+                    affected.push(id.clone())
+                }
+            }
+            .None => (),
+        }
+    }
+    if affected.len() == 0 {
+        fail ClientError.UnknownCommand { id: received_command_id.clone() }
+    }
+    let current_revision = session.replica.revision
+    for id in affected.clone() {
+        let rejection = freemix.protocol.CommandResult.Rejected {
+            id: id.clone(),
+            code: "idempotency_replay_collision".clone(),
+            message: "server returned retained receipt for unknown command ${received_command_id}",
+            fields: Vec.new(),
+            current_revision,
+            retryable: false,
+            reason: Option.None,
+        }
+        session.replica.reconcile_command_result(id.clone(), rejection)
+        match session.commands.lookup_str(id) {
+            .Some(record) => {
+                let updated = record
+                updated.status = CommandStatus.TerminalUncertain {
+                    uncertainty: CommandUncertainty.IdempotencyReplayCollision {
+                        received_command_id: received_command_id.clone(),
+                    },
+                }
+                session.commands.insert(id.clone(), updated)
+            }
+            .None => (),
+        }
+        session.completed_ids.push(id.clone())
+    }
+    let affected_order = affected.clone()
+    for id in affected_order {
+        session.remove_pending_id(id.clone())
+        session.remove_outbound_command(id.clone())
+    }
+    session.prune_completed()
+    session.force_snapshot = true
+    session.state = ConnectionState.ResyncRequired {
+        expected_revision: current_revision.saturating_add(1),
+        received_revision: command_result_revision(result),
+    }
+    fail ClientError.IdempotencyReplayCollision {
+        received_command_id,
+        affected_command_ids: affected,
+    }
+}
+
+/// Dispatches one protocol server message.
+pub fn ClientSession.intake_server(
+    mut session: ClientSession,
+    message: freemix.protocol.ServerMessage,
+    now_ms: u64,
+) -> Intake fails { ClientError } {
+    match message {
+        .HandshakeResponse(response) => {
+            session.accept_handshake(response, now_ms)?
+            Intake.Handshake
+        }
+        .Snapshot(snapshot) => {
+            session.apply_snapshot(snapshot, now_ms)?
+            Intake.SnapshotApplied
+        }
+        .Event(event) => {
+            session.apply_event(event, now_ms)?
+            Intake.EventApplied
+        }
+        .RevisionDelta(delta) => {
+            session.apply_revision_delta(delta, now_ms)?
+            Intake.DeltaApplied
+        }
+        .DurableEventBatch(batch) => {
+            session.apply_durable_batch(batch, now_ms)?
+            Intake.BatchApplied
+        }
+        .DurableGap(gap) => {
+            session.apply_gap(gap, now_ms)?
+            Intake.ResyncRequested
+        }
+        .RuntimeEvent(event) => {
+            session.apply_runtime_event(event, now_ms)?
+            Intake.RuntimeEventObserved
+        }
+        .Heartbeat(heartbeat) => {
+            let _ = session.accept_heartbeat(heartbeat, now_ms)?
+            Intake.HeartbeatObserved
+        }
+        .Error(error) => {
+            session.last_error = Option.Some(error.clone())
+            session.last_server_message_ms = Option.Some(now_ms)
+            if error.error.code == "server_shutting_down" && error.error.retryable {
+                let _ = session.transport_disconnected(now_ms)
+            }
+            Intake.ServerError
+        }
+        _ => {
+            session.last_server_message_ms = Option.Some(now_ms)
+            Intake.Telemetry
+        }
+    }
+}
+
+/// Dispatches one decoded inbound frame (protocol message or command result).
+pub fn ClientSession.intake_frame(
+    mut session: ClientSession,
+    frame: InboundFrame,
+    now_ms: u64,
+) -> Intake fails { ClientError } {
+    match frame {
+        .Server(message) => session.intake_server(message, now_ms)?,
+        .CommandResult(result) => session.reconcile_result(result, now_ms)?,
+    }
+}
+
+/// Advances deadlines and liveness at an explicit clock reading.
+pub fn ClientSession.tick(
+    mut session: ClientSession,
+    now_ms: u64,
+) -> TickOutcome fails { ClientError } {
+    let expired: Vec<str> = Vec.new()
+    let order = session.pending_order.clone()
+    for id in order {
+        match session.commands.lookup_str(id) {
+            .Some(record) => {
+                let active = match record.status {
+                    .Queued => true,
+                    .Sent { .. } => true,
+                    _ => false,
+                }
+                if !active {
+                    continue
+                }
+                let overdue = match record.deadline_ms {
+                    .Some(deadline) => now_ms > deadline,
+                    .None => false,
+                }
+                if !overdue {
+                    continue
+                }
+                let updated = record
+                updated.status = CommandStatus.TimedOut { at_ms: now_ms }
+                session.commands.insert(id.clone(), updated)
+                session.remove_outbound_command(id.clone())
+                expired.push(id.clone())
+            }
+            .None => (),
+        }
+    }
+    let disconnected = false
+    let backoff: Option<ReconnectBackoff> = Option.None
+    let monitored = match session.state {
+        .Handshaking | .Synchronizing { .. } | .Ready => true,
+        _ => false,
+    }
+    if monitored && session.config.liveness_timeout_ms > 0 {
+        match session.last_server_message_ms {
+            .Some(last) => {
+                if now_ms.saturating_sub(last) >= session.config.liveness_timeout_ms {
+                    let computed = session.transport_disconnected(now_ms)
+                    disconnected = true
+                    backoff = Option.Some(computed)
+                }
+            }
+            .None => (),
+        }
+    }
+    TickOutcome { expired_commands: expired, disconnected, backoff }
+}
+
+/// Permanently closes the client until a caller constructs a new session.
+pub fn ClientSession.close(mut session: ClientSession) -> () {
+    session.state = ConnectionState.Closed
+    session.session = Option.None
+    session.heartbeat_pending_ack = Option.None
+    session.last_server_message_ms = Option.None
+    session.outbound.clear()
+}
+
+/// Marks the session failed with a diagnostic detail. A failed session may be
+/// manually restarted with `start_connect`, unlike a permanently closed one.
+pub fn ClientSession.mark_failed(mut session: ClientSession, detail: str) -> () {
+    session.state = ConnectionState.Failed { detail: detail.clone() }
+    session.session = Option.None
+    session.heartbeat_pending_ack = Option.None
+    session.last_server_message_ms = Option.None
+    session.outbound.clear()
+}

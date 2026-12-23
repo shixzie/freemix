@@ -1,0 +1,690 @@
+namespace freemix.codec
+
+pub const MAX_VIDEO_WIDTH: u64 = 8192
+pub const MAX_VIDEO_HEIGHT: u64 = 8192
+pub const MAX_STDERR_BYTES: u64 = 64 * 1024
+pub const PROBE_SIZE: str = "32"
+pub const MIN_VIDEO_BITRATE_KBPS: u64 = 1_000
+pub const MAX_VIDEO_BITRATE_KBPS: u64 = 100_000
+pub const MIN_AUDIO_BITRATE_KBPS: u64 = 8
+pub const MAX_AUDIO_BITRATE_KBPS: u64 = 1_024
+pub const MAX_TIMEOUT_MS: u64 = 1_000_000_000_000
+
+/// How an FFmpeg executable is located.
+@derive(Eq, Show, std.Json)
+pub enum Executable {
+    SearchPath
+    Explicit(str)
+}
+
+/// Conservative resource limits for discovery, probing, and decoding
+/// (source `fm-codec-ffmpeg::Limits`; durations are milliseconds).
+@derive(Copy, Eq, Show, std.Json)
+pub struct Limits {
+    pub max_input_bytes: u64
+    pub max_streams: u64
+    pub max_width: u64
+    pub max_height: u64
+    pub max_video_frames: u64
+    pub max_audio_blocks: u64
+    pub max_audio_samples: u64
+    pub max_audio_metadata_records: u64
+    pub max_audio_metadata_bytes: u64
+    pub max_audio_metadata_checkpoints: u64
+    pub audio_metadata_checkpoint_interval: u64
+    pub max_audio_metadata_resume_attempts: u64
+    pub max_total_decoded_bytes: u64
+    pub max_version_stdout_bytes: u64
+    pub max_probe_stdout_bytes: u64
+    pub max_frame_metadata_stdout_bytes: u64
+    pub max_stderr_bytes: u64
+    pub discovery_timeout_ms: u64
+    pub probe_timeout_ms: u64
+    pub frame_metadata_timeout_ms: u64
+    pub decode_timeout_ms: u64
+    pub kill_timeout_ms: u64
+}
+
+pub const DEFAULT_LIMITS: Limits = Limits {
+    max_input_bytes: 512 * 1024 * 1024
+    max_streams: 32
+    max_width: 4_096
+    max_height: 2_304
+    max_video_frames: 120
+    max_audio_blocks: 256
+    max_audio_samples: 1_048_576
+    max_audio_metadata_records: 1_024
+    max_audio_metadata_bytes: 256 * 1_024
+    max_audio_metadata_checkpoints: 32
+    audio_metadata_checkpoint_interval: 64
+    max_audio_metadata_resume_attempts: 4
+    max_total_decoded_bytes: 256 * 1024 * 1024
+    max_version_stdout_bytes: 64 * 1024
+    max_probe_stdout_bytes: 4 * 1024 * 1024
+    max_frame_metadata_stdout_bytes: 8 * 1024 * 1024
+    max_stderr_bytes: 64 * 1024
+    discovery_timeout_ms: 2_000
+    probe_timeout_ms: 10_000
+    frame_metadata_timeout_ms: 10_000
+    decode_timeout_ms: 30_000
+    kill_timeout_ms: 2_000
+}
+
+pub fn default_limits() -> Limits {
+    DEFAULT_LIMITS
+}
+
+/// Runtime configuration for the local-file adapter.
+@derive(Eq, Show, std.Json)
+pub struct Config {
+    pub ffmpeg: Executable
+    pub ffprobe: Executable
+    pub allowed_root: Option<str>
+    pub limits: Limits
+}
+
+pub fn Config.default_config() -> Config {
+    Config {
+        ffmpeg: .SearchPath
+        ffprobe: .SearchPath
+        allowed_root: .None
+        limits: DEFAULT_LIMITS
+    }
+}
+
+/// Validates every limit invariant from `config::validate_limits`.
+pub fn validate_limits(limits: Limits) -> bool {
+    let min_records = std.u64.saturating_add(
+        std.u64.saturating_add(limits.max_audio_blocks, limits.audio_metadata_checkpoint_interval),
+        2u64,
+    )
+    let min_bytes = std.u64.saturating_mul(
+        std.u64.saturating_add(limits.max_audio_metadata_records, limits.max_audio_metadata_checkpoints),
+        128u64,
+    )
+    limits.max_input_bytes > 0
+        && limits.max_streams > 0
+        && limits.max_width > 0
+        && limits.max_height > 0
+        && limits.max_width <= MAX_VIDEO_WIDTH
+        && limits.max_height <= MAX_VIDEO_HEIGHT
+        && limits.max_video_frames > 0
+        && limits.max_audio_blocks > 0
+        && limits.max_audio_samples > 0
+        && limits.max_audio_metadata_records >= min_records
+        && limits.max_audio_metadata_bytes >= min_bytes
+        && limits.max_audio_metadata_checkpoints > 0
+        && limits.audio_metadata_checkpoint_interval > 0
+        && limits.max_audio_metadata_resume_attempts > 0
+        && limits.max_audio_metadata_resume_attempts <= limits.max_audio_metadata_checkpoints
+        && limits.max_total_decoded_bytes > 0
+        && limits.max_version_stdout_bytes > 0
+        && limits.max_probe_stdout_bytes > 0
+        && limits.max_frame_metadata_stdout_bytes > 0
+        && limits.max_stderr_bytes > 0
+        && limits.discovery_timeout_ms > 0
+        && limits.probe_timeout_ms > 0
+        && limits.frame_metadata_timeout_ms > 0
+        && limits.decode_timeout_ms > 0
+        && limits.kill_timeout_ms > 0
+        && limits.discovery_timeout_ms <= MAX_TIMEOUT_MS
+        && limits.probe_timeout_ms <= MAX_TIMEOUT_MS
+        && limits.frame_metadata_timeout_ms <= MAX_TIMEOUT_MS
+        && limits.decode_timeout_ms <= MAX_TIMEOUT_MS
+        && limits.kill_timeout_ms <= MAX_TIMEOUT_MS
+}
+
+/// A `libx264` speed preset token.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum X264Preset {
+    Ultrafast
+    Superfast
+    Veryfast
+    Faster
+    Fast
+    Medium
+    Slow
+    Slower
+    Veryslow
+    Placebo
+}
+
+pub fn X264Preset.token(preset: X264Preset) -> str {
+    match preset {
+        .Ultrafast => "ultrafast"
+        .Superfast => "superfast"
+        .Veryfast => "veryfast"
+        .Faster => "faster"
+        .Fast => "fast"
+        .Medium => "medium"
+        .Slow => "slow"
+        .Slower => "slower"
+        .Veryslow => "veryslow"
+        .Placebo => "placebo"
+    }
+}
+
+/// Hardware acceleration flag token.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum HardwareAccel {
+    Cuda
+    Vaapi
+    VideoToolbox
+    Qsv
+    Amf
+}
+
+pub fn HardwareAccel.token(accel: HardwareAccel) -> str {
+    match accel {
+        .Cuda => "cuda"
+        .Vaapi => "vaapi"
+        .VideoToolbox => "videotoolbox"
+        .Qsv => "qsv"
+        .Amf => "amf"
+    }
+}
+
+/// Raw decoded A/V input format used for encode argument construction.
+@derive(Eq, Show, std.Json)
+pub struct AvFormatSpec {
+    pub dimensions: freemix.types.VideoDimensions
+    pub frame_rate: freemix.types.FrameRate
+    pub sample_rate: u64
+    pub channels: u64
+    pub channel_layout: str
+}
+
+pub fn AvFormatSpec.new(
+    dimensions: freemix.types.VideoDimensions,
+    frame_rate: freemix.types.FrameRate,
+    sample_rate: u64,
+    channels: u64,
+    channel_layout: str,
+) -> AvFormatSpec {
+    AvFormatSpec {
+        dimensions: dimensions
+        frame_rate: frame_rate
+        sample_rate: sample_rate
+        channels: channels
+        channel_layout: channel_layout.clone()
+    }
+}
+
+/// Encode configuration from which the exact FFmpeg CLI argument vector is
+/// built. Defaults mirror the recorder's libx264/aac raw-input command.
+@derive(Eq, Show, std.Json)
+pub struct EncodeConfig {
+    pub format: AvFormatSpec
+    pub video_input: str
+    pub audio_input: str
+    pub codec: KnownCodec
+    pub preset: Option<X264Preset>
+    pub crf: Option<u64>
+    pub video_bitrate_kbps: Option<u64>
+    pub audio_bitrate_kbps: Option<u64>
+    pub profile: Option<CodecProfile>
+    pub level: Option<CodecLevel>
+    pub pixel_format: str
+    pub gop: Option<u64>
+    pub b_frames: Option<u64>
+    pub audio_codec: KnownCodec
+    pub container: ContainerKind
+    pub hwaccel: Option<HardwareAccel>
+    pub movflags: Option<str>
+    pub square_pixels: bool
+    pub timecode: Option<freemix.types.Timecode>
+}
+
+pub fn EncodeConfig.new(format: AvFormatSpec) -> EncodeConfig {
+    EncodeConfig {
+        format: format.clone()
+        video_input: "http://127.0.0.1:1/video"
+        audio_input: "http://127.0.0.1:1/audio"
+        codec: .H264
+        preset: .None
+        crf: .None
+        video_bitrate_kbps: .None
+        audio_bitrate_kbps: .None
+        profile: .None
+        level: .None
+        pixel_format: "yuv420p"
+        gop: .None
+        b_frames: .None
+        audio_codec: .Aac
+        container: .Mp4
+        hwaccel: .None
+        movflags: .Some("+empty_moov+default_base_moof+frag_keyframe")
+        square_pixels: false
+        timecode: .None
+    }
+}
+
+priv fn valid_token(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len() == 0 || bytes.len() > 64u64 { return false }
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8
+            || b == 40u8 || b == 41u8
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+/// Argument accumulator with dot-call mutation for concise builders.
+priv struct ArgVec {
+    priv items: Vec<str>
+}
+
+priv fn ArgVec.new() -> ArgVec {
+    ArgVec { items: [] }
+}
+
+priv fn ArgVec.push(mut args: ArgVec, value: str) {
+    args.items.push(value.clone())
+}
+
+priv fn ArgVec.kv(mut args: ArgVec, key: str, value: str) {
+    args.items.push(key.clone())
+    args.items.push(value.clone())
+}
+
+priv fn ArgVec.finish(args: ArgVec) -> Vec<str> {
+    args.items.clone()
+}
+
+priv fn format_two_digit(value: u64) -> str {
+    if value < 10u64 { "0${value}" } else { "${value}" }
+}
+
+priv fn pad6(value: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(6u64)
+    let digits = "${value}"
+    let pad = 6u64 - digits.len()
+    let i: u64 = 0
+    while i < pad {
+        out.push_byte(48u8)
+        i += 1
+    }
+    out.push_str(digits)
+    out.to_str() ?? ""
+}
+
+/// Validates and builds the exact FFmpeg encode argument vector.
+pub fn build_encode_args(config: EncodeConfig) -> Vec<str> fails { FfmpegError } {
+    if config.codec.media_kind() != .Video { fail FfmpegError.InvalidConfig }
+    if config.audio_codec.media_kind() != .Audio { fail FfmpegError.InvalidConfig }
+    let encoder = match config.codec.ffmpeg_encoder() {
+        .Some(value) => value
+        .None => fail FfmpegError.InvalidConfig
+    }
+    let audio_encoder = match config.audio_codec.ffmpeg_encoder() {
+        .Some(value) => value
+        .None => fail FfmpegError.InvalidConfig
+    }
+    let muxer = match config.container.ffmpeg_muxer() {
+        .Some(value) => value
+        .None => fail FfmpegError.InvalidConfig
+    }
+    let width = config.format.dimensions.width
+    let height = config.format.dimensions.height
+    if width == 0 || height == 0 || width > MAX_VIDEO_WIDTH || height > MAX_VIDEO_HEIGHT {
+        fail FfmpegError.InvalidConfig
+    }
+    if config.format.frame_rate.num == 0 || config.format.frame_rate.den == 0 {
+        fail FfmpegError.InvalidConfig
+    }
+    if config.format.sample_rate < 8_000 || config.format.sample_rate > MAX_SAMPLE_RATE_HZ {
+        fail FfmpegError.InvalidConfig
+    }
+    if config.format.channels == 0 || config.format.channels > MAX_AUDIO_CHANNELS {
+        fail FfmpegError.InvalidConfig
+    }
+    if !valid_token(config.format.channel_layout) { fail FfmpegError.InvalidConfig }
+    let pixel_ok = match config.pixel_format {
+        "yuv420p" | "yuv422p" | "yuv444p" | "nv12" | "p010le" | "rgba" | "bgra" | "gray" => true
+        _ => false
+    }
+    if !pixel_ok { fail FfmpegError.InvalidConfig }
+    if config.preset.is_some() && !(config.codec is .H264 || config.codec is .H265) {
+        fail FfmpegError.InvalidConfig
+    }
+    if config.crf is .Some(crf_value) {
+        let max_crf = if config.codec is .H264 || config.codec is .H265 { 51u64 } else { 63u64 }
+        if crf_value > max_crf { fail FfmpegError.InvalidConfig }
+    }
+    if config.video_bitrate_kbps is .Some(value) {
+        if value < MIN_VIDEO_BITRATE_KBPS || value > MAX_VIDEO_BITRATE_KBPS {
+            fail FfmpegError.InvalidConfig
+        }
+    }
+    if config.audio_bitrate_kbps is .Some(value) {
+        if value < MIN_AUDIO_BITRATE_KBPS || value > MAX_AUDIO_BITRATE_KBPS {
+            fail FfmpegError.InvalidConfig
+        }
+    }
+    if config.gop is .Some(gop) {
+        if gop == 0 || gop > 1_000_000u64 { fail FfmpegError.InvalidConfig }
+    }
+    if config.b_frames is .Some(bf) {
+        if bf > 16u64 { fail FfmpegError.InvalidConfig }
+    }
+    if config.movflags is .Some(text) {
+        let bytes: [u8] = text
+        let i: u64 = 0
+        while i < bytes.len() {
+            let b = bytes[i]
+            let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+                || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8
+                || b == 43u8 || b == 44u8
+            if !ok { fail FfmpegError.InvalidConfig }
+            i += 1
+        }
+    }
+    let gop = match config.gop {
+        .Some(value) => value
+        .None => {
+            let num = config.format.frame_rate.num
+            let den = config.format.frame_rate.den
+            (num + den - 1u64) / den
+        }
+    }
+    let video_rate = "${config.format.frame_rate.num}/${config.format.frame_rate.den}"
+    let args = ArgVec.new()
+    args.push("-nostdin")
+    args.push("-hide_banner")
+    args.kv("-loglevel", "warning")
+    if config.hwaccel is .Some(accel) {
+        args.kv("-hwaccel", accel.token())
+    }
+    args.kv("-f", "rawvideo")
+    args.kv("-pixel_format", "rgba")
+    args.kv("-video_size", "${width}x${height}")
+    args.kv("-framerate", video_rate)
+    args.kv("-probesize", PROBE_SIZE)
+    args.kv("-analyzeduration", "0")
+    args.kv("-protocol_whitelist", "http,tcp")
+    args.kv("-i", config.video_input)
+    args.kv("-f", "f32le")
+    args.kv("-ar", "${config.format.sample_rate}")
+    args.kv("-ac", "${config.format.channels}")
+    args.kv("-channel_layout", config.format.channel_layout)
+    args.kv("-probesize", PROBE_SIZE)
+    args.kv("-analyzeduration", "0")
+    args.kv("-protocol_whitelist", "http,tcp")
+    args.kv("-i", config.audio_input)
+    args.kv("-map", "0:v:0")
+    args.kv("-map", "1:a:0")
+    args.kv("-c:v", encoder)
+    if config.profile is .Some(profile) {
+        args.kv("-profile:v", profile.as_str())
+    }
+    if config.level is .Some(level) {
+        args.kv("-level:v", level.as_str())
+    }
+    args.kv("-pix_fmt", config.pixel_format)
+    if config.preset is .Some(preset) {
+        args.kv("-preset", preset.token())
+    }
+    if config.square_pixels {
+        args.kv("-vf", "setsar=1")
+    }
+    if config.crf is .Some(crf_value) {
+        args.kv("-crf", "${crf_value}")
+    }
+    if config.video_bitrate_kbps is .Some(value) {
+        args.kv("-b:v", "${value}k")
+        args.kv("-maxrate", "${value}k")
+        let bufsize = std.u64.saturating_mul(value, 2u64)
+        args.kv("-bufsize", "${bufsize}k")
+    }
+    if config.b_frames is .Some(bf) {
+        args.kv("-bf", "${bf}")
+    }
+    args.kv("-g", "${gop}")
+    args.kv("-keyint_min", "${gop}")
+    args.kv("-sc_threshold", "0")
+    args.kv("-force_key_frames", "expr:gte(t,n_forced*1)")
+    args.kv("-c:a", audio_encoder)
+    if config.audio_bitrate_kbps is .Some(value) {
+        args.kv("-b:a", "${value}k")
+    }
+    if config.movflags is .Some(flags) {
+        args.kv("-movflags", flags)
+    }
+    args.kv("-flush_packets", "1")
+    if config.timecode is .Some(timecode) {
+        let stamp = "${format_two_digit(timecode.hours.to_u64())}:${format_two_digit(timecode.minutes.to_u64())}:${format_two_digit(timecode.seconds.to_u64())}:${format_two_digit(timecode.frames.to_u64())}"
+        args.kv("-timecode", stamp)
+    }
+    args.kv("-f", muxer)
+    args.push("pipe:1")
+    args.finish()
+}
+
+/// Builds `ffprobe` local-file probe arguments.
+pub fn build_probe_args(path: str) -> Vec<str> {
+    let args = ArgVec.new()
+    args.kv("-v", "error")
+    args.kv("-protocol_whitelist", "file")
+    args.push("-show_format")
+    args.push("-show_streams")
+    args.kv("-of", "json")
+    args.push(path)
+    args.finish()
+}
+
+/// Builds the packet-index probe arguments from `playback::scan_index`.
+pub fn build_packet_index_args(path: str, stream_index: u64) -> Vec<str> {
+    let args = ArgVec.new()
+    args.kv("-v", "error")
+    args.kv("-protocol_whitelist", "file")
+    args.kv("-select_streams", "${stream_index}")
+    args.kv("-show_entries", "packet=pts,flags")
+    args.kv("-of", "json")
+    args.push(path)
+    args.finish()
+}
+
+/// Validates and formats a `read_intervals` specifier for frame probing.
+pub fn build_frame_probe_interval(packet_budget: u64, start_microseconds: Option<i64>) -> str fails { FfmpegError } {
+    if packet_budget == 0 { fail FfmpegError.InvalidConfig }
+    match start_microseconds {
+        .None => "%+#${packet_budget}"
+        .Some(microseconds) => {
+            if microseconds < 0 { fail FfmpegError.InvalidTimeline }
+            let whole = microseconds / 1_000_000
+            let frac = microseconds % 1_000_000
+            "${whole}.${pad6(frac.to_u64())}%+#${packet_budget}"
+        }
+    }
+}
+
+/// Builds `ffprobe` frame metadata arguments from `decode::frame_probe_args_with_interval`.
+pub fn build_frame_probe_args(
+    path: str,
+    stream_index: u64,
+    packet_budget: u64,
+    start_microseconds: Option<i64>,
+) -> Vec<str> fails { FfmpegError } {
+    let interval = build_frame_probe_interval(packet_budget, start_microseconds)?
+    let args = ArgVec.new()
+    args.kv("-v", "error")
+    args.kv("-protocol_whitelist", "file")
+    args.kv("-select_streams", "${stream_index}")
+    args.push("-count_packets")
+    args.push("-show_frames")
+    args.push("-show_streams")
+    args.kv("-show_entries",
+        "frame=stream_index,best_effort_timestamp,pts,duration,pkt_duration,nb_samples,width,height,pix_fmt,interlaced_frame:stream=index,nb_read_packets")
+    args.kv("-read_intervals", interval)
+    args.kv("-of", "json")
+    args.push(path)
+    args.finish()
+}
+
+/// Builds `decode::video_decode_args`.
+pub fn build_video_decode_args(path: str, stream_index: u64, start: u64, count: u64) -> Vec<str> fails { FfmpegError } {
+    let end = match checked_add_params(start, count) {
+        .Some(value) => value
+        .None => fail FfmpegError.InvalidTimeline
+    }
+    if count == 0 { fail FfmpegError.InvalidConfig }
+    let args = ArgVec.new()
+    args.push("-nostdin")
+    args.push("-hide_banner")
+    args.kv("-loglevel", "error")
+    args.kv("-protocol_whitelist", "file")
+    args.push("-noautorotate")
+    args.kv("-i", path)
+    args.kv("-map", "0:${stream_index}")
+    args.kv("-vf", "trim=start_frame=${start}:end_frame=${end}")
+    args.kv("-frames:v", "${count}")
+    args.kv("-fps_mode", "passthrough")
+    args.push("-an")
+    args.push("-sn")
+    args.push("-dn")
+    args.kv("-pix_fmt", "rgba")
+    args.kv("-f", "rawvideo")
+    args.push("pipe:1")
+    args.finish()
+}
+
+/// Builds `decode::audio_decode_args`.
+pub fn build_audio_decode_args(
+    path: str,
+    stream_index: u64,
+    seek: AudioSeek,
+    sample_count: u64,
+    layout: str,
+) -> Vec<str> fails { FfmpegError } {
+    let end_sample = match checked_add_params(seek.correction_samples, sample_count) {
+        .Some(value) => value
+        .None => fail FfmpegError.InvalidTimeline
+    }
+    let args = ArgVec.new()
+    args.push("-nostdin")
+    args.push("-hide_banner")
+    args.kv("-loglevel", if seek.expected_first_pts.is_some() { "info" } else { "error" })
+    args.kv("-protocol_whitelist", "file")
+    if seek.input_microseconds is .Some(value) {
+        args.push("-copyts")
+        args.kv("-ss", "${value}us")
+    }
+    args.kv("-i", path)
+    if seek.expected_first_pts.is_some() {
+        args.kv("-filter_complex",
+            "[0:${stream_index}]asplit=2[main][verify];[verify]atrim=end_sample=1,ashowinfo,anullsink;[main]atrim=start_sample=${seek.correction_samples}:end_sample=${end_sample}[out]")
+        args.kv("-map", "[out]")
+    } else {
+        args.kv("-map", "0:${stream_index}")
+        args.kv("-af", "atrim=start_sample=${seek.correction_samples}:end_sample=${end_sample}")
+    }
+    args.push("-vn")
+    args.push("-sn")
+    args.push("-dn")
+    args.kv("-channel_layout", layout)
+    args.kv("-c:a", "pcm_f32le")
+    args.kv("-f", "f32le")
+    args.push("pipe:1")
+    args.finish()
+}
+
+priv fn checked_add_params(a: u64, b: u64) -> Option<u64> {
+    try { .Some(std.u64.checked_add(a, b)?) } catch { _ => .None }
+}
+
+/// Builds `playback::video_window_args`.
+pub fn build_video_window_args(
+    path: str,
+    stream: u64,
+    seek_microseconds: Option<i64>,
+    first_pts: i64,
+    count: u64,
+) -> Vec<str> {
+    let args = ArgVec.new()
+    args.push("-nostdin")
+    args.push("-hide_banner")
+    args.kv("-loglevel", "info")
+    args.kv("-protocol_whitelist", "file")
+    args.push("-noautorotate")
+    args.push("-copyts")
+    if seek_microseconds is .Some(value) {
+        args.push("-noaccurate_seek")
+        args.kv("-ss", "${value}us")
+    }
+    args.kv("-i", path)
+    args.kv("-filter_complex",
+        "[0:${stream}]select='gte(pts,${first_pts})',trim=end_frame=${count},split=2[out][verify];[verify]showinfo,nullsink")
+    args.kv("-map", "[out]")
+    args.kv("-frames:v", "${count}")
+    args.kv("-fps_mode", "passthrough")
+    args.push("-an")
+    args.push("-sn")
+    args.push("-dn")
+    args.kv("-pix_fmt", "rgba")
+    args.kv("-f", "rawvideo")
+    args.push("pipe:1")
+    args.finish()
+}
+
+/// Builds `playback::audio_window_args`.
+pub fn build_audio_window_args(
+    path: str,
+    stream: u64,
+    seek_microseconds: Option<i64>,
+    first_pts: i64,
+    end_pts: i64,
+) -> Vec<str> {
+    let args = ArgVec.new()
+    args.push("-nostdin")
+    args.push("-hide_banner")
+    args.kv("-loglevel", "info")
+    args.kv("-protocol_whitelist", "file")
+    args.push("-copyts")
+    if seek_microseconds is .Some(value) {
+        args.push("-noaccurate_seek")
+        args.kv("-ss", "${value}us")
+    }
+    args.kv("-i", path)
+    args.kv("-filter_complex",
+        "[0:${stream}]atrim=start_pts=${first_pts}:end_pts=${end_pts},asplit=2[out][verify];[verify]atrim=end_sample=1,ashowinfo,anullsink")
+    args.kv("-map", "[out]")
+    args.push("-vn")
+    args.push("-sn")
+    args.push("-dn")
+    args.kv("-c:a", "pcm_f32le")
+    args.kv("-f", "f32le")
+    args.push("pipe:1")
+    args.finish()
+}
+
+/// Builds the stream-details probe arguments from `playback::stream_details`.
+pub fn build_stream_details_args(path: str) -> Vec<str> {
+    let args = ArgVec.new()
+    args.kv("-v", "error")
+    args.kv("-protocol_whitelist", "file")
+    args.kv("-show_entries", "stream=index,avg_frame_rate,r_frame_rate,start_pts:stream_tags=language,title")
+    args.kv("-of", "json")
+    args.push(path)
+    args.finish()
+}
+
+/// Builds the faststart remux argument vector from `Adapter::remux_faststart`.
+pub fn build_remux_faststart_args(input: str, output: str) -> Vec<str> {
+    let args = ArgVec.new()
+    args.push("-nostdin")
+    args.push("-hide_banner")
+    args.kv("-loglevel", "error")
+    args.push("-n")
+    args.kv("-i", input)
+    args.kv("-map", "0")
+    args.kv("-c", "copy")
+    args.kv("-movflags", "+faststart")
+    args.kv("-f", "mp4")
+    args.push(output)
+    args.finish()
+}

@@ -1,0 +1,230 @@
+namespace freemix.capture_node
+
+priv fn bt_engine(id: str, epoch: u64, log: str) -> EngineIdentity {
+    EngineIdentity {
+        engine_id: id.clone(),
+        state_epoch: epoch,
+        log_id: log.clone(),
+    }
+}
+
+priv fn bt_timing(sequence: u64) -> CaptureTiming {
+    CaptureTiming {
+        presentation_ns: sequence.to_i64() * 1_000_000i64,
+        duration_ns: 1_000_000u64,
+        sequence,
+    }
+}
+
+priv fn bt_publication(id: u64, source: CaptureSource, with_lease: bool) -> Publication fails { RegistryError } {
+    let kind = if source == CaptureSource.ApplicationAudio {
+        MediaKind.Audio
+    } else {
+        MediaKind.Video
+    }
+    let lease: Option<ResourceLease> = if with_lease {
+        .Some(ResourceLease.new(90u64, id + 100u64))
+    } else {
+        .None
+    }
+    Publication.new(
+        PublicationId.new(id)?,
+        TimedMediaDescriptor.new(source, kind, bt_timing(id)),
+        lease,
+    )
+}
+
+priv fn bt_broker(maximum: u64) -> CaptureBroker fails { BrokerError } {
+    CaptureBroker.new(
+        "desktop-user".clone(),
+        maximum,
+        BackoffPolicy { initial_ms: 100u64, maximum_ms: 400u64 },
+    )?
+}
+
+test "permission transitions include remediation and never loop prompts" {
+    let broker = bt_broker(2u64)?
+    let initial = broker.permission(.ScreenRecording)
+    assert initial.state == .Unknown
+    assert initial.remediation() is .Some(_)
+    assert broker.begin_permission_request(.ScreenRecording)
+    assert !broker.begin_permission_request(.ScreenRecording)
+
+    let denied = broker.update_permission(.ScreenRecording, .Denied)
+    assert denied.transition.from == .Unknown
+    assert denied.transition.to == .Denied
+    let denied_status = broker.permission(.ScreenRecording)
+    assert denied_status.remediation() is .Some(_)
+    assert denied_status.remediation().unwrap_or("".clone()).contains("privacy settings")
+
+    broker.update_permission(.ScreenRecording, .Restricted)
+    assert broker.permission(.ScreenRecording).remediation() is .Some(_)
+    assert broker.permission(.ScreenRecording).remediation().unwrap_or("".clone()).contains("system policy")
+    broker.update_permission(.ScreenRecording, .Granted)
+    assert broker.permission(.ScreenRecording).remediation() is .None
+    assert !broker.begin_permission_request(.ScreenRecording)
+}
+
+test "pairing preserves complete engine identity and reconnect backoff resets" {
+    let broker = bt_broker(2u64)?
+    let paired = bt_engine("engine-a", 7u64, "log-a")
+    broker.pair(paired.clone())?
+    broker.update_permission(.Camera, .Granted)
+    broker.publish(bt_publication(1u64, .Camera, false))?
+    broker.disconnect(500u64, "first close".clone())?
+    broker.pair(paired.clone())?
+    let history = broker.reconnect.history_records()
+    assert history.len() == 1u64
+    let reconnect = history[0u64].clone()
+
+    let again = try { broker.pair(paired.clone())?; false } catch { BrokerError.Pairing(.AlreadyConnected) => true, _ => false }
+    assert again
+    let different = try { broker.pair(bt_engine("engine-b", 8u64, "log-b"))?; false } catch { BrokerError.Pairing(.AlreadyConnected) => true, _ => false }
+    assert different
+    assert broker.pairing().engine().is_some()
+    assert broker.pairing().engine().unwrap_or(bt_engine("x", 0u64, "x")) == paired
+    assert broker.pairing().connection() == Option.Some(ConnectionState.Connected)
+    assert broker.publications.len() == 1u64
+    assert broker.reconnect.pending_record() is .None
+    assert broker.reconnect.history_records().len() == 1u64
+    assert broker.reconnect.history_records()[0u64] == reconnect
+
+    broker.disconnect(1_000u64, "closed".clone())?
+    let pending_reconnect = broker.reconnect.pending_record().unwrap_or(history[0u64].clone())
+    assert pending_reconnect.delay_ms == 100u64
+
+    let mismatch = try { broker.pair(bt_engine("engine-a", 8u64, "log-b"))?; false } catch { BrokerError.Pairing(.IdentityMismatch { .. }) => true, _ => false }
+    assert mismatch
+    assert broker.pairing().engine().unwrap_or(bt_engine("x", 0u64, "x")) == paired
+    assert broker.pairing().connection() == Option.Some(ConnectionState.Disconnected)
+    assert broker.reconnect.pending_record().unwrap_or(history[0u64].clone()) == pending_reconnect
+
+    broker.pair(paired.clone())?
+    assert broker.pairing().connection() == Option.Some(ConnectionState.Connected)
+    assert broker.reconnect.pending_record() is .None
+    assert broker.reconnect.history_records().len() == 2u64
+}
+
+test "publication registry enforces bounds and unique ids" {
+    let registry = PublicationRegistry.new(2u64)?
+    registry.publish(bt_publication(1u64, .Camera, false))?
+    let duplicate = try { registry.publish(bt_publication(1u64, .Camera, false))?; false } catch { RegistryError.Duplicate { id } => id.value == 1u64, _ => false }
+    assert duplicate
+    registry.publish(bt_publication(2u64, .Screen, false))?
+    let full = try { registry.publish(bt_publication(3u64, .ApplicationAudio, false))?; false } catch { RegistryError.Full { maximum } => maximum == 2u64, _ => false }
+    assert full
+    assert registry.len() == 2u64
+    let invalid_zero = try { let _ = PublicationRegistry.new(0u64)?; false } catch { RegistryError.InvalidCapacity { value, maximum } => value == 0u64 && maximum == MAX_PUBLICATIONS, _ => false }
+    assert invalid_zero
+    let invalid_high = try { let _ = PublicationRegistry.new(257u64)?; false } catch { RegistryError.InvalidCapacity { .. } => true, _ => false }
+    assert invalid_high
+    let bad_id = try { let _ = PublicationId.new(0u64)?; false } catch { RegistryError.InvalidId { value } => value == 0u64, _ => false }
+    assert bad_id
+}
+
+test "logout revokes publications leases pairing and reconnect" {
+    let broker = bt_broker(2u64)?
+    broker.pair(bt_engine("engine-a", 1u64, "log-a"))?
+    broker.update_permission(.Camera, .Granted)
+    broker.publish(bt_publication(1u64, .Camera, true))?
+    broker.disconnect(1_000u64, "engine stopped".clone())?
+    let pending = broker.reconnect.pending_record()
+    assert pending is .Some(_)
+    let summary = broker.logout()
+    assert summary.revoked_publications == 1u64
+    assert summary.revoked_leases == 1u64
+    assert broker.publications.is_empty()
+    assert broker.pairing() == PairingState.Unpaired
+    assert broker.reconnect.pending_record() is .None
+    let logged_out = try { broker.pair(bt_engine("engine-a", 1u64, "log-a"))?; false } catch { BrokerError.LoggedOut => true, _ => false }
+    assert logged_out
+}
+
+test "permission revocation removes matching publications and leases" {
+    let broker = bt_broker(4u64)?
+    broker.pair(bt_engine("engine-a", 1u64, "log-a"))?
+    broker.update_permission(.Camera, .Granted)
+    broker.update_permission(.ScreenRecording, .Granted)
+    broker.publish(bt_publication(1u64, .Camera, true))?
+    broker.publish(bt_publication(2u64, .Camera, false))?
+    broker.publish(bt_publication(3u64, .Screen, true))?
+    let update = broker.update_permission(.Camera, .Denied)
+    assert update.revoked_publications == 2u64
+    assert update.revoked_leases == 1u64
+    assert broker.publications.len() == 1u64
+    assert broker.publications.publications()[0u64].id.value == 3u64
+    let denied_publish = try { broker.publish(bt_publication(4u64, .Camera, false))?; false } catch { BrokerError.PermissionDenied { permission, state, remediation } => permission == .Camera && state == .Denied && remediation.len() > 0u64, _ => false }
+    assert denied_publish
+}
+
+test "disconnect is refused while unpaired or already disconnected" {
+    let broker = bt_broker(2u64)?
+    let unpaired = try { broker.disconnect(10u64, "x".clone())?; false } catch { BrokerError.Pairing(.NotPaired) => true, _ => false }
+    assert unpaired
+    broker.pair(bt_engine("engine-a", 1u64, "log-a"))?
+    broker.disconnect(20u64, "one".clone())?
+    let twice = try { broker.disconnect(30u64, "two".clone())?; false } catch { BrokerError.Pairing(.AlreadyDisconnected) => true, _ => false }
+    assert twice
+    let blank = try { let _ = CaptureBroker.new("  ".clone(), 2u64, BackoffPolicy { initial_ms: 1u64, maximum_ms: 2u64 })?; false } catch { BrokerError.BlankSessionId => true, _ => false }
+    assert blank
+    let invalid_capacity = try { let _ = CaptureBroker.new("user".clone(), 0u64, BackoffPolicy { initial_ms: 1u64, maximum_ms: 2u64 })?; false } catch { BrokerError.Registry(.InvalidCapacity { .. }) => true, _ => false }
+    assert invalid_capacity
+}
+
+test "reconnect backoff is capped and resets after reconnect" {
+    let tracker = ReconnectTracker.new(BackoffPolicy { initial_ms: 100u64, maximum_ms: 250u64 })
+    tracker.record_disconnect(10u64, "one".clone())
+    assert tracker.pending_record().unwrap_or(ReconnectRecord { attempt: 0u32, disconnected_at_ms: 0u64, delay_ms: 0u64, reconnect_at_ms: 0u64, reason: "".clone() }).delay_ms == 100u64
+    tracker.record_disconnect(20u64, "two".clone())
+    assert tracker.pending_record().unwrap_or(ReconnectRecord { attempt: 0u32, disconnected_at_ms: 0u64, delay_ms: 0u64, reconnect_at_ms: 0u64, reason: "".clone() }).delay_ms == 200u64
+    tracker.record_disconnect(30u64, "three".clone())
+    assert tracker.pending_record().unwrap_or(ReconnectRecord { attempt: 0u32, disconnected_at_ms: 0u64, delay_ms: 0u64, reconnect_at_ms: 0u64, reason: "".clone() }).delay_ms == 250u64
+    assert tracker.history_records()[2u64].reconnect_at_ms == 280u64
+    tracker.record_connected()
+    assert tracker.pending_record() is .None
+    tracker.record_disconnect(40u64, "again".clone())
+    let pending = tracker.pending_record()
+    assert pending is .Some(_)
+    assert tracker.history_records().len() == 4u64
+    assert tracker.history_records()[3u64].attempt == 1u32
+}
+
+test "backoff policy validates bounds and delays are monotonic up to cap" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let initial = t.uint_span(1u64, 500u64)
+        let maximum = t.uint_span(initial, 20_000u64)
+        let policy = BackoffPolicy.new(initial, maximum)?
+        let previous = 0u64
+        let attempt: u64 = 1u64
+        while attempt <= 12u64 {
+            let delay = policy.delay_for_attempt(attempt)
+            assert delay >= previous
+            assert delay <= maximum
+            previous = delay
+            attempt += 1u64
+        }
+    }
+    let zero_initial = try { let _ = BackoffPolicy.new(0u64, 100u64)?; false } catch { BackoffPolicyError.ZeroInitial => true, _ => false }
+    assert zero_initial
+    let zero_maximum = try { let _ = BackoffPolicy.new(10u64, 0u64)?; false } catch { BackoffPolicyError.ZeroMaximum => true, _ => false }
+    assert zero_maximum
+    let inverted = try { let _ = BackoffPolicy.new(100u64, 50u64)?; false } catch { BackoffPolicyError.InitialExceedsMaximum { initial_ms, maximum_ms } => initial_ms == 100u64 && maximum_ms == 50u64, _ => false }
+    assert inverted
+}
+
+test "reconnect history is bounded at the documented maximum" {
+    let tracker = ReconnectTracker.new(BackoffPolicy { initial_ms: 1u64, maximum_ms: 1u64 })
+    let i: u64 = 0u64
+    while i < 40u64 {
+        tracker.record_disconnect(i, "drop".clone())
+        i += 1u64
+    }
+    let history = tracker.history_records()
+    assert history.len() == MAX_RECONNECT_HISTORY
+    assert history[0u64].disconnected_at_ms == 8u64
+    assert history[31u64].disconnected_at_ms == 39u64
+    let pending = tracker.pending_record()
+    assert pending is .Some(_)
+    tracker.cancel()
+    assert tracker.pending_record() is .None
+}

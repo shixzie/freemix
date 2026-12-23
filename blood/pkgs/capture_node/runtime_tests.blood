@@ -1,0 +1,196 @@
+namespace freemix.capture_node
+
+priv fn rt_config() -> CaptureNodeConfig {
+    let config = CaptureNodeConfig.defaults(
+        "user-7",
+        "node-a",
+        "Node A",
+        "local.sock",
+        EngineIdentity { engine_id: "engine-a".clone(), state_epoch: 7u64, log_id: "log-a".clone() },
+    )
+    let format = freemix.io.CaptureFormat {
+        width: 1280u64,
+        height: 720u64,
+        rate: freemix.types.FrameRate { num: 30u64, den: 1u64 },
+        pixel_format: .Yuyv,
+        scan: .Progressive,
+    }
+    let entries: Vec<CameraConfigEntry> = []
+    entries.push(CameraConfigEntry {
+        camera_id: 1u64,
+        stable_key: "fake:cam0".clone(),
+        name: "Studio Cam".clone(),
+        format,
+        audio: true,
+    })
+    config.cameras = entries
+    config
+}
+
+priv fn rt_command(words: Vec<str>) -> Command fails { ArgsError } {
+    parse_args(words)?
+}
+
+test "telemetry publication records health gauges and counters" {
+    provide { freemix.observability.TelemetryRig } {
+        let core = CaptureNodeCore.new(rt_config())?
+        let _ = core.start(0u64)
+        let reg_line = encode_broker_message(BrokerToNode.Registered {
+            session: 1u64,
+            generation: 1u64,
+            heartbeat_interval_ms: 1_000u64,
+            heartbeat_timeout_ms: 3_000u64,
+        })?
+        let _ = core.on_broker_line(reg_line, 10u64)
+        let subscribe_line = encode_broker_message(BrokerToNode.Subscribe {
+            session: 1u64,
+            generation: 1u64,
+            subscriber_id: 7u64,
+            camera_id: 1u64,
+            media: .Video,
+        })?
+        let _ = core.on_broker_line(subscribe_line, 20u64)
+        let _ = core.on_camera_frame(1u64, CaptureFrame.video(0u64, 0i64, [1u8].to_vec()), 30u64)
+        publish_capture_node_telemetry(core, 250u64)
+
+        let health = freemix.observability.Telemetry.health()
+        let check = health.get("capture_node")
+        assert check is .Some(_)
+        match check {
+            .Some(value) => {
+                assert value.live
+                assert value.ready
+                assert value.health == .Healthy
+            }
+            .None => assert false,
+        }
+        let aggregate = freemix.observability.Telemetry.health_aggregate()
+        assert aggregate.counts.total >= 1u64
+        assert aggregate.ready
+        let entries = freemix.observability.Telemetry.metric_entries()
+        assert entries.len() >= 4u64
+    }
+}
+
+test "execute_command dispatches help version serve and simulation with telemetry" {
+    provide { freemix.io.IoRig, freemix.observability.TelemetryRig } {
+        let help = execute_command(rt_command(["help"].to_vec())?, "macos", 16u64, 0u64)
+        assert help.exit_code == 0u8
+        assert help.error is .None
+        assert help.output.contains("freemix-capture-node - per-user-session capture broker")
+
+        let version = execute_command(rt_command(["version"].to_vec())?, "macos", 16u64, 0u64)
+        assert version.exit_code == 0u8
+        assert version.output.contains("freemix-capture-node ${VERSION}")
+
+        let configured = execute_command(
+            rt_command(["serve", "--session-id", "user-7", "--endpoint", "local.sock"].to_vec())?,
+            "macos",
+            16u64,
+            0u64,
+        )
+        assert configured.exit_code == 0u8
+        assert configured.error is .None
+        assert configured.output.starts_with("capture broker configured for session `user-7` at `local.sock` (publication limit 32)")
+        assert configured.output.contains("simulation=false")
+        assert configured.output.contains("protocol=omt")
+        assert configured.output.contains("broker=connect:127.0.0.1:9000")
+        let health = freemix.observability.Telemetry.health()
+        assert health.get("capture_node") is .Some(_)
+
+        let simulated = execute_command(
+            rt_command(["serve", "--session-id", "demo", "--endpoint", "e", "--sim", "--camera", "0"].to_vec())?,
+            "macos",
+            16u64,
+            500u64,
+        )
+        assert simulated.exit_code == 0u8
+        assert simulated.error is .None
+        assert simulated.output.starts_with("freemix-capture-node simulation\n")
+        assert simulated.output.contains("frames_captured=30 frames_delivered=30 frames_dropped=0")
+        assert simulated.output.contains("final_phase=stopped")
+        let sim_health = freemix.observability.Telemetry.health()
+        assert sim_health.get("capture_node.sim") is .Some(_)
+        let entries = freemix.observability.Telemetry.metric_entries()
+        assert entries.len() >= 2u64
+
+        let cameras = execute_command(rt_command(["cameras"].to_vec())?, "macos", 16u64, 0u64)
+        assert cameras.exit_code == 0u8
+        assert cameras.output.starts_with("FREEMIX_CAPTURE_CAMERAS\tv=2")
+        assert cameras.output.contains("sources=0")
+
+        let smoke = execute_command(
+            rt_command(["camera-smoke", "--source-index", "0"].to_vec())?,
+            "macos",
+            4u64,
+            0u64,
+        )
+        assert smoke.exit_code == 1u8
+        assert smoke.error is .Some(_)
+        match smoke.error {
+            .Some(message) => assert message.contains("camera source index 0 is unavailable; discovery returned 0 sources"),
+            .None => assert false,
+        }
+
+        let audio = execute_command(
+            rt_command(["audio-smoke", "--stable-key", "mic", "--sample-rate", "48000", "--channels", "2"].to_vec())?,
+            "macos",
+            4u64,
+            0u64,
+        )
+        assert audio.exit_code == 1u8
+        match audio.error {
+            .Some(message) => assert message.contains("audio source stable key `mic` is unavailable; discovery returned 0 sources"),
+            .None => assert false,
+        }
+    }
+}
+
+test "simulation telemetry records delivered frame counters" {
+    provide { freemix.observability.TelemetryRig } {
+        let serve = match rt_command(["serve", "--session-id", "demo", "--endpoint", "e", "--sim"].to_vec())? {
+            .Serve(config) => config
+            _ => assert false
+        }
+        let report = simulate_capture_session(serve)?
+        publish_simulation_telemetry(report, 1_000u64)
+        let health = freemix.observability.Telemetry.health()
+        match health.get("capture_node.sim") {
+            .Some(check) => {
+                assert check.live
+                assert check.ready
+                assert check.health == .Healthy
+            }
+            .None => assert false,
+        }
+        let aggregate = freemix.observability.Telemetry.health_aggregate()
+        assert aggregate.counts.total == 1u64
+        let entries = freemix.observability.Telemetry.metric_entries()
+        assert entries.len() >= 2u64
+    }
+}
+
+test "simulation snapshot exposes deterministic camera and audio inventories" {
+    let snapshot = simulated_capture_snapshot()
+    assert snapshot.generation == 1u64
+    assert snapshot.sources.len() == 2u64
+    assert snapshot.sources[0u64].stable_key == "sim.camera.0"
+    assert snapshot.sources[0u64].capabilities.formats.len() == 3u64
+    assert snapshot.sources[1u64].name == "Sim Camera 1"
+    let audio = simulated_audio_snapshot()
+    assert audio.sources.len() == 1u64
+    assert audio.sources[0u64].stable_key == "sim.audio.0"
+    let plan = plan_audio_smoke(
+        AudioSmokeConfig { stable_key: "sim.audio.0".clone(), sample_rate: 48_000u32, channels: 2u8, blocks: 1u64, timeout_ms: 1_000u64, helper: .None },
+        audio,
+    )?
+    assert plan.source_id == 21u64
+    let assignments = assign_cameras(
+        snapshot.clone(),
+        [CameraSelector.Index { index: 0u64 }, CameraSelector.Name { name: "Sim Camera 1".clone() }].to_vec(),
+        .None,
+        freemix.io.CaptureTarget { width: 1920u64, height: 1080u64, rate: freemix.types.FrameRate { num: 30u64, den: 1u64 } },
+    )?
+    assert assignments.len() == 2u64
+    assert assignments[1u64].format.width == 1280u64
+}

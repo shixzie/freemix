@@ -1,0 +1,755 @@
+namespace freemix.guest
+
+// Host-granted guest control: join validation, capability scope (inputs and
+// overlay channels), sliding-window action rate limiting with explicit
+// `now_ms`, guest intents, own-overlay ownership, contribution request
+// approval workflow, heartbeat liveness, and host moderation (kick /
+// disconnect invalidates immediately).
+//
+// The pure `GuestSessionCore` transition is shared by `GuestControlManager`
+// and the `verify` model.
+
+pub const MAX_GRANTED_INPUTS: u64 = 8
+pub const MAX_GRANTED_CHANNELS: u64 = 8
+pub const MAX_RATE_BURST: u64 = 8
+pub const MAX_CONTRIBUTION_REQUESTS: u64 = 64
+
+// Host policy granted to one guest session.
+@derive(Copy, Eq, Hash, Show)
+pub struct GuestGrant {
+    pub allowed_inputs: [u64; 8]
+    pub allowed_input_count: u64
+    pub owned_channels: [u64; 8]
+    pub owned_channel_count: u64
+    pub allow_program_direct: bool
+    pub max_actions_per_window: u64
+    pub window_ms: u64
+    pub heartbeat_timeout_ms: u64
+}
+
+pub fn GuestGrant.empty() -> GuestGrant {
+    return GuestGrant {
+        allowed_inputs: [0u64; 8],
+        allowed_input_count: 0,
+        owned_channels: [0u64; 8],
+        owned_channel_count: 0,
+        allow_program_direct: false,
+        max_actions_per_window: 4,
+        window_ms: 1000,
+        heartbeat_timeout_ms: 5000,
+    }
+}
+
+pub fn GuestGrant.with_input(g: GuestGrant, input: u64) -> GuestGrant fails { GuestError } {
+    if input == 0 || g.allowed_input_count >= MAX_GRANTED_INPUTS { fail GuestError.InvalidGrant }
+    for i in 0..g.allowed_input_count {
+        if g.allowed_inputs[i] == input { fail GuestError.InvalidGrant }
+    }
+    let out = g
+    out.allowed_inputs[out.allowed_input_count] = input
+    out.allowed_input_count += 1
+    return out
+}
+
+pub fn GuestGrant.with_owned_channel(g: GuestGrant, channel: u64) -> GuestGrant fails { GuestError } {
+    if channel == 0 || g.owned_channel_count >= MAX_GRANTED_CHANNELS { fail GuestError.InvalidGrant }
+    for i in 0..g.owned_channel_count {
+        if g.owned_channels[i] == channel { fail GuestError.InvalidGrant }
+    }
+    let out = g
+    out.owned_channels[out.owned_channel_count] = channel
+    out.owned_channel_count += 1
+    return out
+}
+
+pub fn GuestGrant.with_limits(
+    g: GuestGrant,
+    max_actions_per_window: u64,
+    window_ms: u64,
+    heartbeat_timeout_ms: u64,
+) -> GuestGrant fails { GuestError } {
+    if max_actions_per_window == 0 || max_actions_per_window > MAX_RATE_BURST { fail GuestError.InvalidGrant }
+    if window_ms == 0 || heartbeat_timeout_ms == 0 { fail GuestError.InvalidGrant }
+    let out = g
+    out.max_actions_per_window = max_actions_per_window
+    out.window_ms = window_ms
+    out.heartbeat_timeout_ms = heartbeat_timeout_ms
+    return out
+}
+
+pub fn GuestGrant.with_program_direct(g: GuestGrant) -> GuestGrant {
+    let out = g
+    out.allow_program_direct = true
+    return out
+}
+
+pub fn GuestGrant.validate(g: GuestGrant) -> () fails { GuestError } {
+    if g.allowed_input_count > MAX_GRANTED_INPUTS || g.owned_channel_count > MAX_GRANTED_CHANNELS {
+        fail GuestError.InvalidGrant
+    }
+    if g.max_actions_per_window == 0 || g.max_actions_per_window > MAX_RATE_BURST {
+        fail GuestError.InvalidGrant
+    }
+    if g.window_ms == 0 || g.heartbeat_timeout_ms == 0 { fail GuestError.InvalidGrant }
+    for i in 0..g.allowed_input_count {
+        let input = g.allowed_inputs[i]
+        if input == 0 { fail GuestError.InvalidGrant }
+        for j in 0..i {
+            if g.allowed_inputs[j] == input { fail GuestError.InvalidGrant }
+        }
+    }
+    for i in 0..g.owned_channel_count {
+        let channel = g.owned_channels[i]
+        if channel == 0 { fail GuestError.InvalidGrant }
+        for j in 0..i {
+            if g.owned_channels[j] == channel { fail GuestError.InvalidGrant }
+        }
+    }
+}
+
+pub fn GuestGrant.allows_input(g: GuestGrant, input: u64) -> bool {
+    if input == 0 { return false }
+    for i in 0..g.allowed_input_count {
+        if g.allowed_inputs[i] == input { return true }
+    }
+    return false
+}
+
+pub fn GuestGrant.owns_channel(g: GuestGrant, channel: u64) -> bool {
+    if channel == PROGRAM_CHANNEL { return g.allow_program_direct }
+    for i in 0..g.owned_channel_count {
+        if g.owned_channels[i] == channel { return true }
+    }
+    return false
+}
+
+pub fn GuestGrant.assigned_channel(g: GuestGrant) -> Option<u64> {
+    if g.owned_channel_count > 0 { return .Some(g.owned_channels[0]) }
+    return .None
+}
+
+// Sliding-window action limiter. Keeps at most `max_actions` accepted
+// timestamps within the last `window_ms`; never allows more than the burst
+// across any window boundary.
+@derive(Copy, Eq, Hash, Show)
+pub struct GuestRateLimiter {
+    pub window_ms: u64
+    pub max_actions: u64
+    pub stamps: [u64; 8]
+    pub count: u64
+}
+
+pub fn GuestRateLimiter.new(window_ms: u64, max_actions: u64) -> GuestRateLimiter fails { GuestError } {
+    if window_ms == 0 || max_actions == 0 || max_actions > MAX_RATE_BURST {
+        fail GuestError.InvalidGrant
+    }
+    return GuestRateLimiter {
+        window_ms,
+        max_actions,
+        stamps: [0u64; 8],
+        count: 0,
+    }
+}
+
+pub fn GuestRateLimiter.prune(mut r: GuestRateLimiter, now_ms: u64) {
+    let write: u64 = 0
+    for i in 0..r.count {
+        let s = r.stamps[i]
+        let expired = now_ms >= s && now_ms - s >= r.window_ms
+        if !expired {
+            r.stamps[write] = s
+            write += 1
+        }
+    }
+    r.count = write
+}
+
+// Accepts an action at `now_ms` when fewer than `max_actions` stamps lie
+// in the open window `(now - window, now]`.
+pub fn GuestRateLimiter.try_acquire(mut r: GuestRateLimiter, now_ms: u64) -> bool {
+    r.prune(now_ms)
+    if r.count >= r.max_actions { return false }
+    r.stamps[r.count] = now_ms
+    r.count += 1
+    return true
+}
+
+pub fn GuestRateLimiter.allows(r: GuestRateLimiter, now_ms: u64) -> bool {
+    let probe = r
+    probe.prune(now_ms)
+    return probe.count < probe.max_actions
+}
+
+pub fn GuestRateLimiter.active_count(r: GuestRateLimiter, now_ms: u64) -> u64 {
+    let probe = r
+    probe.prune(now_ms)
+    return probe.count
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GuestMessage {
+    SelectCamera { input: u64 }
+    ActivatePreview { input: u64 }
+    TakeOverlay { channel: u64 }
+    ClearOwnOverlay { channel: u64 }
+    RequestContribution { request_id: u64 }
+    Heartbeat
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GuestIntentKind {
+    SelectCamera { input: u64 }
+    ActivatePreview { input: u64 }
+    ShowOverlay { channel: u64 }
+    ClearOverlay { channel: u64 }
+    ContributionRequest { request_id: u64 }
+    HeartbeatAck
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct GuestIntent {
+    pub guest_id: GuestId
+    pub kind: GuestIntentKind
+}
+
+pub fn intent_in_scope(grant: GuestGrant, kind: GuestIntentKind) -> bool {
+    match kind {
+        .SelectCamera { input } => return grant.allows_input(input)
+        .ActivatePreview { input } => return grant.allows_input(input)
+        .ShowOverlay { channel } => return grant.owns_channel(channel)
+        .ClearOverlay { channel } => return grant.owns_channel(channel)
+        .ContributionRequest { .. } => return true
+        .HeartbeatAck => return true
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct GuestSessionCore {
+    pub grant: GuestGrant
+    pub active: bool
+    pub kicked: bool
+    pub expired: bool
+    pub last_seen_ms: u64
+    pub selected_input: u64
+    pub preview_input: u64
+    pub overlay_active: bool
+    pub overlay_channel: u64
+    pub request_state: u8
+    pub request_id: u64
+    pub limiter: GuestRateLimiter
+}
+
+pub fn GuestSessionCore.new(grant: GuestGrant, now_ms: u64) -> GuestSessionCore fails { GuestError } {
+    GuestGrant.validate(grant)?
+    let limiter = GuestRateLimiter.new(grant.window_ms, grant.max_actions_per_window)?
+    return GuestSessionCore {
+        grant,
+        active: true,
+        kicked: false,
+        expired: false,
+        last_seen_ms: now_ms,
+        selected_input: 0,
+        preview_input: 0,
+        overlay_active: false,
+        overlay_channel: 0,
+        request_state: 0,
+        request_id: 0,
+        limiter,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CoreResult {
+    Accepted { core: GuestSessionCore, intent: GuestIntentKind }
+    Rejected { core: GuestSessionCore, error: GuestError }
+}
+
+fn core_timed_out(core: GuestSessionCore, now_ms: u64) -> bool {
+    if now_ms < core.last_seen_ms { return false }
+    return now_ms - core.last_seen_ms >= core.grant.heartbeat_timeout_ms
+}
+
+// The pure per-guest transition used by the manager and model checker.
+pub fn guest_core_apply(core: GuestSessionCore, msg: GuestMessage, now_ms: u64) -> CoreResult {
+    if !core.active {
+        if core.kicked {
+            return .Rejected { core, error: .SessionKicked }
+        }
+        if core.expired {
+            return .Rejected { core, error: .SessionExpired }
+        }
+        return .Rejected { core, error: .SessionNotFound }
+    }
+    if core_timed_out(core, now_ms) {
+        let dead = core
+        dead.active = false
+        dead.expired = true
+        dead.overlay_active = false
+        dead.overlay_channel = 0
+        return .Rejected { core: dead, error: .SessionExpired }
+    }
+    if msg is .Heartbeat {
+        let next = core
+        next.last_seen_ms = now_ms
+        return .Accepted { core: next, intent: .HeartbeatAck }
+    }
+    // Validate scope before consuming rate budget or mutating session state.
+    match msg {
+        .SelectCamera { input } => {
+            if !core.grant.allows_input(input) {
+                return .Rejected { core, error: .InputNotGranted { input } }
+            }
+        }
+        .ActivatePreview { input } => {
+            if !core.grant.allows_input(input) {
+                return .Rejected { core, error: .InputNotGranted { input } }
+            }
+        }
+        .TakeOverlay { channel } => {
+            if channel == PROGRAM_CHANNEL && !core.grant.allow_program_direct {
+                return .Rejected { core, error: .ProgramDirectNotAllowed }
+            }
+            if !core.grant.owns_channel(channel) {
+                return .Rejected { core, error: .ChannelNotGranted { channel } }
+            }
+        }
+        .ClearOwnOverlay { channel } => {
+            if !core.grant.owns_channel(channel) {
+                return .Rejected { core, error: .ChannelNotGranted { channel } }
+            }
+            if !core.overlay_active || core.overlay_channel != channel {
+                return .Rejected { core, error: .NotOverlayOwner { channel } }
+            }
+        }
+        .RequestContribution { request_id } => {
+            if request_id == 0 {
+                return .Rejected { core, error: .InvalidRequestId }
+            }
+            if core.request_state == 1 {
+                return .Rejected { core, error: .RequestExists }
+            }
+        }
+        .Heartbeat => {}
+    }
+    let limiter = core.limiter
+    if !limiter.try_acquire(now_ms) {
+        let next = core
+        next.limiter = limiter
+        return .Rejected { core: next, error: .RateLimited }
+    }
+    let next = core
+    next.limiter = limiter
+    next.last_seen_ms = now_ms
+    match msg {
+        .SelectCamera { input } => {
+            next.selected_input = input
+            return .Accepted { core: next, intent: .SelectCamera { input } }
+        }
+        .ActivatePreview { input } => {
+            next.preview_input = input
+            return .Accepted { core: next, intent: .ActivatePreview { input } }
+        }
+        .TakeOverlay { channel } => {
+            next.overlay_active = true
+            next.overlay_channel = channel
+            return .Accepted { core: next, intent: .ShowOverlay { channel } }
+        }
+        .ClearOwnOverlay { channel } => {
+            next.overlay_active = false
+            next.overlay_channel = 0
+            return .Accepted { core: next, intent: .ClearOverlay { channel } }
+        }
+        .RequestContribution { request_id } => {
+            next.request_state = 1
+            next.request_id = request_id
+            return .Accepted { core: next, intent: .ContributionRequest { request_id } }
+        }
+        .Heartbeat => {
+            return .Accepted { core: next, intent: .HeartbeatAck }
+        }
+    }
+}
+
+// Constructs a session core for an already-validated grant (infallible
+// variant used by models and trusted host adapters).
+pub fn GuestSessionCore.assume_valid(grant: GuestGrant, now_ms: u64) -> GuestSessionCore {
+    return GuestSessionCore {
+        grant,
+        active: true,
+        kicked: false,
+        expired: false,
+        last_seen_ms: now_ms,
+        selected_input: 0,
+        preview_input: 0,
+        overlay_active: false,
+        overlay_channel: 0,
+        request_state: 0,
+        request_id: 0,
+        limiter: GuestRateLimiter {
+            window_ms: grant.window_ms,
+            max_actions: grant.max_actions_per_window,
+            stamps: [0u64; 8],
+            count: 0,
+        },
+    }
+}
+
+pub fn core_kick(core: GuestSessionCore) -> GuestSessionCore {
+    let next = core
+    next.active = false
+    next.kicked = true
+    next.overlay_active = false
+    next.overlay_channel = 0
+    return next
+}
+
+pub fn core_expire_if_needed(core: GuestSessionCore, now_ms: u64) -> GuestSessionCore {
+    let next = core
+    if next.active && core_timed_out(next, now_ms) {
+        next.active = false
+        next.expired = true
+        next.overlay_active = false
+        next.overlay_channel = 0
+    }
+    return next
+}
+
+@derive(Eq, Show)
+pub struct GuestJoinRequest {
+    pub guest_id: GuestId
+    pub display_name: str
+}
+
+@derive(Eq, Show)
+pub struct GuestControlSession {
+    pub session_id: GuestSessionId
+    pub identity: GuestIdentity
+    pub core: GuestSessionCore
+    pub joined_at_ms: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ContributionStatus {
+    Pending
+    Approved { approved_at_ms: u64 }
+    Denied { denied_at_ms: u64 }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct ContributionRequest {
+    pub id: u64
+    pub guest_id: GuestId
+    pub requested_at_ms: u64
+    pub preview_input: u64
+    pub status: ContributionStatus
+}
+
+@derive(Show)
+pub struct GuestControlManager {
+    pub sessions: Map<u64, GuestControlSession>
+    pub removed: Map<u64, GuestError>
+    pub overlays: Map<u64, GuestId>
+    pub requests: Map<u64, ContributionRequest>
+    pub next_session_id: u64
+}
+
+pub fn GuestControlManager.new() -> GuestControlManager {
+    return GuestControlManager {
+        sessions: Map.new(),
+        removed: Map.new(),
+        overlays: Map.new(),
+        requests: Map.new(),
+        next_session_id: 1,
+    }
+}
+
+fn release_overlays_for(mut m: GuestControlManager, guest_id: GuestId) {
+    let keys = m.overlays.keys_view().to_vec()
+    for i in 0..keys.len() {
+        match m.overlays.get_view(keys[i]) {
+            .Some(owner) => {
+                if owner.value == guest_id.value {
+                    m.overlays.remove(keys[i])
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+pub fn GuestControlManager.join(
+    mut m: GuestControlManager,
+    request: GuestJoinRequest,
+    grant: GuestGrant,
+    now_ms: u64,
+) -> GuestSessionId fails { GuestError } {
+    if request.guest_id.value == 0 { fail GuestError.InvalidId { value: 0 } }
+    if m.sessions.contains(request.guest_id.value) { fail GuestError.GuestExists }
+    if m.removed.contains(request.guest_id.value) {
+        match m.removed.lookup(request.guest_id.value) {
+            .Some(err) => fail err
+            .None => { fail GuestError.GuestExists }
+        }
+    }
+    if m.sessions.len() >= MAX_GUEST_SESSIONS { fail GuestError.SessionLimitReached }
+    let identity = GuestIdentity.new(request.guest_id, request.display_name)?
+    let core = GuestSessionCore.new(grant, now_ms)?
+    let session_id = GuestSessionId { value: m.next_session_id }
+    m.next_session_id += 1
+    m.sessions.insert(request.guest_id.value, GuestControlSession {
+        session_id,
+        identity,
+        core,
+        joined_at_ms: now_ms,
+    })
+    return session_id
+}
+
+fn request_global_conflict(m: GuestControlManager, request_id: u64) -> bool {
+    return m.requests.contains(request_id)
+}
+
+pub fn GuestControlManager.apply_action(
+    mut m: GuestControlManager,
+    guest_id: GuestId,
+    msg: GuestMessage,
+    now_ms: u64,
+) -> GuestIntent fails { GuestError } {
+    let session = match m.sessions.lookup(guest_id.value) {
+        .Some(v) => v
+        .None => {
+            match m.removed.lookup(guest_id.value) {
+                .Some(err) => fail err
+                .None => { fail GuestError.SessionNotFound }
+            }
+        }
+    }
+    // Cross-guest overlay ownership is a host-level constraint.
+    match msg {
+        .TakeOverlay { channel } => {
+            match m.overlays.lookup(channel) {
+                .Some(owner) => {
+                    if owner.value != guest_id.value { fail GuestError.ChannelBusy { channel } }
+                }
+                .None => {}
+            }
+        }
+        .RequestContribution { request_id } => {
+            if request_id != 0 && request_global_conflict(m, request_id) {
+                // The same guest's already-pending request is reported by the core.
+                let own_pending = session.core.request_state == 1 && session.core.request_id == request_id
+                if !own_pending { fail GuestError.RequestExists }
+            }
+            if request_id != 0 && !m.requests.contains(request_id) && m.requests.len() >= MAX_CONTRIBUTION_REQUESTS {
+                fail GuestError.RequestLimitReached
+            }
+        }
+        _ => {}
+    }
+    let old_overlay_active = session.core.overlay_active
+    let old_overlay_channel = session.core.overlay_channel
+    let result = guest_core_apply(session.core, msg, now_ms)
+    match result {
+        .Rejected { core, error } => {
+            if core.expired && !core.active {
+                m.sessions.remove(guest_id.value)
+                release_overlays_for(mut m, guest_id)
+                m.removed.insert(guest_id.value, .SessionExpired)
+            } else {
+                m.sessions.insert(guest_id.value, GuestControlSession { core, ..session })
+            }
+            fail error
+        }
+        .Accepted { core, intent } => {
+            m.sessions.insert(guest_id.value, GuestControlSession { core, ..session })
+            match intent {
+                .ShowOverlay { channel } => {
+                    if old_overlay_active && old_overlay_channel != channel {
+                        match m.overlays.lookup(old_overlay_channel) {
+                            .Some(owner) => {
+                                if owner.value == guest_id.value { m.overlays.remove(old_overlay_channel) }
+                            }
+                            .None => {}
+                        }
+                    }
+                    m.overlays.insert(channel, guest_id)
+                }
+                .ClearOverlay { channel } => {
+                    match m.overlays.lookup(channel) {
+                        .Some(owner) => {
+                            if owner.value == guest_id.value { m.overlays.remove(channel) }
+                        }
+                        .None => {}
+                    }
+                }
+                .ContributionRequest { request_id } => {
+                    m.requests.insert(request_id, ContributionRequest {
+                        id: request_id,
+                        guest_id,
+                        requested_at_ms: now_ms,
+                        preview_input: core.preview_input,
+                        status: .Pending,
+                    })
+                }
+                _ => {}
+            }
+            return GuestIntent { guest_id, kind: intent }
+        }
+    }
+}
+
+pub fn GuestControlManager.heartbeat(
+    mut m: GuestControlManager,
+    guest_id: GuestId,
+    now_ms: u64,
+) -> GuestIntent fails { GuestError } {
+    return m.apply_action(guest_id, .Heartbeat, now_ms)?
+}
+
+// Auto-cleans expired sessions (no heartbeat within the grant timeout),
+// releasing their overlays and returning expired guest IDs in order.
+pub fn GuestControlManager.tick(mut m: GuestControlManager, now_ms: u64) -> Vec<GuestId> {
+    let keys = m.sessions.keys_view().to_vec()
+    let expired: Vec<GuestId> = []
+    for i in 0..keys.len() {
+        match m.sessions.get_view(keys[i]) {
+            .Some(session) => {
+                let next_core = core_expire_if_needed(session.core, now_ms)
+                if !next_core.active && next_core.expired {
+                    let guest_id = session.identity.id
+                    m.sessions.remove(keys[i])
+                    release_overlays_for(mut m, guest_id)
+                    m.removed.insert(guest_id.value, .SessionExpired)
+                    expired.push(guest_id)
+                }
+            }
+            .None => {}
+        }
+    }
+    // Sort by guest id for deterministic output.
+    let sorted = expired
+    let n: u64 = 1
+    while n < sorted.len() {
+        let cur = sorted[n]
+        let j = n
+        while j > 0 && sorted[j - 1].value > cur.value {
+            sorted[j] = sorted[j - 1]
+            j -= 1
+        }
+        sorted[j] = cur
+        n += 1
+    }
+    return sorted
+}
+
+fn remove_session(mut m: GuestControlManager, guest_id: GuestId, reason: GuestError) -> bool {
+    if !m.sessions.contains(guest_id.value) { return false }
+    m.sessions.remove(guest_id.value)
+    release_overlays_for(mut m, guest_id)
+    // Pending contribution requests from a removed guest are denied.
+    let req_keys = m.requests.keys_view().to_vec()
+    for i in 0..req_keys.len() {
+        match m.requests.lookup(req_keys[i]) {
+            .Some(req) => {
+                if req.guest_id.value == guest_id.value && req.status == .Pending {
+                    m.requests.insert(req_keys[i], ContributionRequest {
+                        status: .Denied { denied_at_ms: 0 },
+                        ..req
+                    })
+                }
+            }
+            .None => {}
+        }
+    }
+    m.removed.insert(guest_id.value, reason)
+    return true
+}
+
+// Host moderation: kick immediately invalidates the session and releases
+// its overlays. Any later guest message fails with `SessionKicked`.
+pub fn GuestControlManager.kick(mut m: GuestControlManager, guest_id: GuestId) -> () fails { GuestError } {
+    let removed = remove_session(mut m, guest_id, .SessionKicked)
+    if !removed { fail GuestError.SessionNotFound }
+}
+
+// Host moderation: disconnect invalidates the session immediately.
+pub fn GuestControlManager.disconnect(mut m: GuestControlManager, guest_id: GuestId) -> () fails { GuestError } {
+    let removed = remove_session(mut m, guest_id, .SessionDisconnected)
+    if !removed { fail GuestError.SessionNotFound }
+}
+
+pub fn GuestControlManager.session(m: GuestControlManager, guest_id: GuestId) -> Option<GuestControlSession> {
+    return m.sessions.lookup(guest_id.value)
+}
+
+pub fn GuestControlManager.session_count(m: GuestControlManager) -> u64 {
+    return m.sessions.len()
+}
+
+pub fn GuestControlManager.removal_error(m: GuestControlManager, guest_id: GuestId) -> Option<GuestError> {
+    return m.removed.lookup(guest_id.value)
+}
+
+pub fn GuestControlManager.overlay_owner(m: GuestControlManager, channel: u64) -> Option<GuestId> {
+    return m.overlays.lookup(channel)
+}
+
+pub fn GuestControlManager.overlay_count(m: GuestControlManager) -> u64 {
+    return m.overlays.len()
+}
+
+pub fn GuestControlManager.contribution_request(m: GuestControlManager, request_id: u64) -> Option<ContributionRequest> {
+    return m.requests.lookup(request_id)
+}
+
+// Host approves a pending contribution request.
+pub fn GuestControlManager.approve_contribution(
+    mut m: GuestControlManager,
+    request_id: u64,
+    now_ms: u64,
+) -> ContributionRequest fails { GuestError } {
+    let request = match m.requests.lookup(request_id) {
+        .Some(v) => v
+        .None => { fail GuestError.RequestNotFound }
+    }
+    if request.status != .Pending { fail GuestError.RequestNotPending }
+    let updated = ContributionRequest { status: .Approved { approved_at_ms: now_ms }, ..request }
+    m.requests.insert(request_id, updated)
+    match m.sessions.lookup(request.guest_id.value) {
+        .Some(session) => {
+            if session.core.request_id == request_id {
+                let core = session.core
+                core.request_state = 2
+                m.sessions.insert(request.guest_id.value, GuestControlSession { core, ..session })
+            }
+        }
+        .None => {}
+    }
+    return updated
+}
+
+// Host denies a pending contribution request.
+pub fn GuestControlManager.deny_contribution(
+    mut m: GuestControlManager,
+    request_id: u64,
+    now_ms: u64,
+) -> ContributionRequest fails { GuestError } {
+    let request = match m.requests.lookup(request_id) {
+        .Some(v) => v
+        .None => { fail GuestError.RequestNotFound }
+    }
+    if request.status != .Pending { fail GuestError.RequestNotPending }
+    let updated = ContributionRequest { status: .Denied { denied_at_ms: now_ms }, ..request }
+    m.requests.insert(request_id, updated)
+    match m.sessions.lookup(request.guest_id.value) {
+        .Some(session) => {
+            if session.core.request_id == request_id {
+                let core = session.core
+                core.request_state = 3
+                m.sessions.insert(request.guest_id.value, GuestControlSession { core, ..session })
+            }
+        }
+        .None => {}
+    }
+    return updated
+}

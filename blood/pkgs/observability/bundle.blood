@@ -1,0 +1,472 @@
+/// Support bundle builder collecting redacted config snapshots, health
+/// reports, metric snapshots, recent alert events, and bounded log lines into
+/// a deterministic JSON document with a strict byte cap that drops oldest log
+/// lines first.
+namespace freemix.observability
+
+pub const BUNDLE_SCHEMA: str = "fm-support-v1"
+pub const TRUNCATION_MARKER: str = "\n[TRUNCATED]\n"
+
+@derive(Eq, Show, std.Json)
+pub struct ConfigEntry {
+    pub key: str,
+    pub value: str,
+}
+
+pub fn ConfigEntry.new(key: str, value: str) -> ConfigEntry {
+    ConfigEntry { key: key.clone(), value: value.clone() }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BundleLogLine {
+    pub at_ns: u64,
+    pub text: str,
+}
+
+pub fn BundleLogLine.new(at_ns: u64, text: str) -> BundleLogLine {
+    BundleLogLine { at_ns: at_ns, text: text.clone() }
+}
+
+/// Result of applying a strict byte cap to a support bundle.
+@derive(Eq, Show, std.Json)
+pub struct BundleExport {
+    pub text: str,
+    pub truncated: bool,
+    pub dropped_log_lines: u64,
+    pub uncapped_bytes: u64,
+}
+
+/// A point-in-time bundle builder over caller-owned observability state.
+pub struct SupportBundle {
+    pub config: Vec<ConfigEntry>,
+    pub events: EventLog,
+    pub metrics: MetricRegistry,
+    pub alerts: AlertEngine,
+    pub health: HealthRegistry,
+    pub log_lines: Vec<BundleLogLine>,
+    pub operator_state: Option<str>,
+}
+
+pub fn SupportBundle.new() -> SupportBundle {
+    SupportBundle {
+        config: Vec.new(),
+        events: EventLog.new(128),
+        metrics: MetricRegistry.with_default_limits(),
+        alerts: AlertEngine.with_default_limits(),
+        health: HealthRegistry.new(),
+        log_lines: Vec.new(),
+        operator_state: Option.None,
+    }
+}
+
+pub fn SupportBundle.from_state(
+    events: EventLog,
+    metrics: MetricRegistry,
+    alerts: AlertEngine,
+    health: HealthRegistry,
+) -> SupportBundle {
+    SupportBundle {
+        config: Vec.new(),
+        events: events.clone(),
+        metrics: metrics.clone(),
+        alerts: alerts.clone(),
+        health: health.clone(),
+        log_lines: Vec.new(),
+        operator_state: Option.None,
+    }
+}
+
+pub fn SupportBundle.with_config(bundle: SupportBundle, key: str, value: str) -> SupportBundle {
+    let b = bundle.clone()
+    b.config.push(ConfigEntry.new(key, value))
+    b
+}
+
+pub fn SupportBundle.with_config_entries(bundle: SupportBundle, entries: Vec<ConfigEntry>) -> SupportBundle {
+    let b = bundle.clone()
+    for item in entries {
+        b.config.push(item.clone())
+    }
+    b
+}
+
+pub fn SupportBundle.with_events(bundle: SupportBundle, events: EventLog) -> SupportBundle {
+    let b = bundle.clone()
+    b.events = events.clone()
+    b
+}
+
+pub fn SupportBundle.with_metrics(bundle: SupportBundle, metrics: MetricRegistry) -> SupportBundle {
+    let b = bundle.clone()
+    b.metrics = metrics.clone()
+    b
+}
+
+pub fn SupportBundle.with_alerts(bundle: SupportBundle, alerts: AlertEngine) -> SupportBundle {
+    let b = bundle.clone()
+    b.alerts = alerts.clone()
+    b
+}
+
+pub fn SupportBundle.with_health(bundle: SupportBundle, health: HealthRegistry) -> SupportBundle {
+    let b = bundle.clone()
+    b.health = health.clone()
+    b
+}
+
+pub fn SupportBundle.with_log_line(bundle: SupportBundle, at_ns: u64, text: str) -> SupportBundle {
+    let b = bundle.clone()
+    b.log_lines.push(BundleLogLine.new(at_ns, text))
+    b
+}
+
+pub fn SupportBundle.with_operator_state(bundle: SupportBundle, text: str) -> SupportBundle {
+    let b = bundle.clone()
+    b.operator_state = Option.Some(text.clone())
+    b
+}
+
+priv fn json_string(value: str) -> str {
+    std.json.encode<str>(value)
+}
+
+priv fn push_json_string(mut out: str, value: str) {
+    out.push(json_string(value))
+}
+
+priv fn push_bool(mut out: str, value: bool) {
+    if value { out.push("true") } else { out.push("false") }
+}
+
+priv fn push_f64(mut out: str, value: f64) {
+    if !std.f64.is_finite(value) { out.push("null") } else { out.push("${value}") }
+}
+
+priv fn push_opt_f64(mut out: str, value: Option<f64>) {
+    match value {
+        Option.Some(v) => push_f64(mut out, v),
+        Option.None => out.push("null"),
+    }
+}
+
+priv fn push_opt_u64(mut out: str, value: Option<u64>) {
+    match value {
+        Option.Some(v) => out.push("${v}"),
+        Option.None => out.push("null"),
+    }
+}
+
+priv fn push_opt_string(mut out: str, value: Option<str>) {
+    match value {
+        Option.Some(v) => push_json_string(mut out, v),
+        Option.None => out.push("null"),
+    }
+}
+
+priv fn compare_config(a: ConfigEntry, b: ConfigEntry) -> std.Ordering {
+    let c = std.text.cmp(a.key, b.key)
+    if c != .Equal { return c }
+    std.text.cmp(a.value, b.value)
+}
+
+priv fn compare_log(a: BundleLogLine, b: BundleLogLine) -> std.Ordering {
+    if a.at_ns < b.at_ns { .Less }
+    else if a.at_ns > b.at_ns { .Greater }
+    else { std.text.cmp(a.text, b.text) }
+}
+
+priv fn render_health(mut out: str, health: HealthRegistry, redactor: Redactor) {
+    let agg = health.aggregate()
+    out.push("  \"health\":{\"live\":")
+    push_bool(mut out, agg.live)
+    out.push(",\"ready\":")
+    push_bool(mut out, agg.ready)
+    out.push(",\"degraded\":")
+    push_bool(mut out, agg.degraded)
+    out.push(",\"status\":")
+    push_json_string(mut out, ComponentHealth.as_str(agg.health))
+    out.push(",\"score\":${agg.health_score},\"counts\":{\"total\":${agg.counts.total},\"healthy\":${agg.counts.healthy},\"unknown\":${agg.counts.unknown},\"degraded\":${agg.counts.degraded},\"unhealthy\":${agg.counts.unhealthy}},\"checks\":[\n")
+    let checks = health.checks()
+    let i: u64 = 0
+    while i < checks.len() {
+        if i != 0 { out.push(",\n") }
+        let check = checks[i].clone()
+        out.push("    {\"component\":")
+        push_json_string(mut out, redactor.redact(check.component))
+        out.push(",\"live\":")
+        push_bool(mut out, check.live)
+        out.push(",\"ready\":")
+        push_bool(mut out, check.ready)
+        out.push(",\"status\":")
+        push_json_string(mut out, ComponentHealth.as_str(check.health))
+        out.push(",\"detail\":")
+        match check.detail {
+            Option.Some(d) => push_json_string(mut out, redactor.redact(d)),
+            Option.None => out.push("null"),
+        }
+        out.push("}")
+        i += 1
+    }
+    out.push("\n  ]},\n")
+}
+
+priv fn render_config(mut out: str, config: Vec<ConfigEntry>, redactor: Redactor) {
+    let sorted: Vec<ConfigEntry> = config.clone()
+    sorted.sort_by(|a: ConfigEntry, b: ConfigEntry| -> std.Ordering { compare_config(a, b) })
+    out.push("  \"config\":[\n")
+    let i: u64 = 0
+    while i < sorted.len() {
+        if i != 0 { out.push(",\n") }
+        let entry = sorted[i].clone()
+        out.push("    {\"key\":")
+        push_json_string(mut out, redactor.redact(entry.key.clone()))
+        out.push(",\"value\":")
+        let value = redactor.redact_field(entry.key, entry.value)
+        push_json_string(mut out, value)
+        out.push("}")
+        i += 1
+    }
+    out.push("\n  ],\n")
+}
+
+priv fn render_metrics(mut out: str, registry: MetricRegistry, redactor: Redactor) {
+    let entries = registry.entries_sorted()
+    out.push("  \"metrics\":[\n")
+    let i: u64 = 0
+    while i < entries.len() {
+        if i != 0 { out.push(",\n") }
+        let entry = entries[i].clone()
+        out.push("    {\"id\":")
+        push_json_string(mut out, MetricId.as_str(entry.key.id))
+        out.push(",\"labels\":{")
+        let li: u64 = 0
+        while li < entry.key.labels.pairs.len() {
+            if li != 0 { out.push(",") }
+            let pair = entry.key.labels.pairs[li].clone()
+            push_json_string(mut out, pair.key.clone())
+            out.push(":")
+            push_json_string(mut out, redactor.redact_field(pair.key, pair.value))
+            li += 1
+        }
+        out.push("},\"kind\":")
+        push_json_string(mut out, SeriesKind.as_str(SeriesValue.kind(entry.value.clone())))
+        out.push(",\"value\":")
+        match entry.value.clone() {
+            SeriesValue.Counter(total) => push_f64(mut out, total.to_f64()),
+            SeriesValue.FloatCounter(total) => push_f64(mut out, total),
+            SeriesValue.Gauge(value) => push_f64(mut out, value),
+            SeriesValue.Histogram(h) => {
+                out.push("{\"count\":${h.count},\"sum\":")
+                push_f64(mut out, h.sum)
+                out.push(",\"min\":")
+                push_opt_f64(mut out, h.minimum)
+                out.push(",\"max\":")
+                push_opt_f64(mut out, h.maximum)
+                out.push(",\"p50\":")
+                push_opt_f64(mut out, h.percentile(50))
+                out.push(",\"p95\":")
+                push_opt_f64(mut out, h.percentile(95))
+                out.push(",\"p99\":")
+                push_opt_f64(mut out, h.percentile(99))
+                out.push(",\"underflow\":${h.underflow},\"overflow\":${h.overflow},\"buckets\":[")
+                let bi: u64 = 0
+                while bi < h.counts.len() {
+                    if bi != 0 { out.push(",") }
+                    out.push("{\"upper\":${h.buckets.edges[bi + 1]},\"count\":${h.counts[bi]}}")
+                    bi += 1
+                }
+                out.push("]}")
+            },
+        }
+        out.push(",\"updated_ns\":${entry.updated_ns},\"updates\":${entry.updates},\"generation\":${entry.generation},\"epoch\":${entry.epoch}}")
+        i += 1
+    }
+    out.push("\n  ],\n")
+}
+
+priv fn render_alert_event(mut out: str, event: AlertEvent, redactor: Redactor) {
+    out.push("    {\"id\":${event.id},\"rule\":")
+    push_json_string(mut out, redactor.redact(RuleId.as_str(event.rule)))
+    out.push(",\"source\":")
+    push_json_string(mut out, redactor.redact(event.source))
+    out.push(",\"severity\":")
+    push_json_string(mut out, AlertSeverity.as_str(event.severity))
+    out.push(",\"kind\":")
+    push_json_string(mut out, AlertEventKind.as_str(event.kind))
+    out.push(",\"at_ns\":${event.at_ns},\"value\":")
+    push_opt_f64(mut out, event.value)
+    out.push("}")
+}
+
+priv fn render_alerts(mut out: str, alerts: AlertEngine, redactor: Redactor) {
+    let events = alerts.events()
+    out.push("  \"alerts\":[\n")
+    let i: u64 = 0
+    while i < events.len() {
+        if i != 0 { out.push(",\n") }
+        render_alert_event(mut out, events[i].clone(), redactor)
+        i += 1
+    }
+    out.push("\n  ],\n")
+    let queue = alerts.notifications()
+    out.push("  \"notifications\":{\"pending\":${queue.entries.len()},\"capacity\":${queue.capacity},\"dropped\":${queue.dropped},\"coalesced\":${queue.coalesced},\"suppressed\":${alerts.suppressed}},\n")
+    let statuses = alerts.statuses()
+    out.push("  \"alert_state\":[\n")
+    let si: u64 = 0
+    while si < statuses.len() {
+        if si != 0 { out.push(",\n") }
+        let s = statuses[si].clone()
+        out.push("    {\"rule\":")
+        push_json_string(mut out, redactor.redact(RuleId.as_str(s.rule.id)))
+        out.push(",\"severity\":")
+        push_json_string(mut out, AlertSeverity.as_str(s.rule.severity))
+        out.push(",\"state\":")
+        push_json_string(mut out, RuleState.as_str(s.state))
+        out.push(",\"since_ns\":")
+        push_opt_u64(mut out, RuleState.since_ns(s.state))
+        out.push(",\"value\":")
+        push_opt_f64(mut out, s.last_value)
+        out.push(",\"episodes\":${s.episodes}}")
+        si += 1
+    }
+    out.push("\n  ],\n")
+}
+
+priv fn render_event_value(mut out: str, value: EventValue, name: str, redactor: Redactor) {
+    if redactor.is_secret_name(name) {
+        push_json_string(mut out, SECRET_MARKER)
+        return ()
+    }
+    match value {
+        EventValue.Boolean { value } => push_bool(mut out, value),
+        EventValue.Integer { value } => out.push("${value}"),
+        EventValue.Unsigned { value } => out.push("${value}"),
+        EventValue.Float { value } => push_f64(mut out, value),
+        EventValue.Text { value } => push_json_string(mut out, redactor.redact(value)),
+    }
+}
+
+priv fn render_events(mut out: str, events: EventLog, redactor: Redactor) {
+    let records = events.events()
+    out.push("  \"events\":[\n")
+    let i: u64 = 0
+    while i < records.len() {
+        if i != 0 { out.push(",\n") }
+        let record = records[i].clone()
+        out.push("    {\"sequence\":${record.sequence},\"monotonic_ns\":${record.monotonic_ns},\"severity\":")
+        push_json_string(mut out, Severity.as_str(record.severity))
+        out.push(",\"category\":")
+        push_json_string(mut out, Category.as_str(record.category))
+        out.push(",\"message\":")
+        push_json_string(mut out, redactor.redact(record.message))
+        out.push(",\"fields\":[")
+        let fi: u64 = 0
+        while fi < record.fields.len() {
+            if fi != 0 { out.push(",") }
+            let field = record.fields[fi].clone()
+            out.push("{\"name\":")
+            push_json_string(mut out, redactor.redact(field.name.clone()))
+            out.push(",\"value\":")
+            render_event_value(mut out, field.value, field.name, redactor)
+            out.push("}")
+            fi += 1
+        }
+        out.push("]}")
+        i += 1
+    }
+    out.push("\n  ],\n")
+}
+
+priv fn render_logs(mut out: str, logs: Vec<BundleLogLine>, drop_count: u64, redactor: Redactor) {
+    let sorted: Vec<BundleLogLine> = logs.clone()
+    sorted.sort_by(|a: BundleLogLine, b: BundleLogLine| -> std.Ordering { compare_log(a, b) })
+    out.push("  \"logs\":[\n")
+    let i: u64 = 0
+    let emitted: u64 = 0
+    while i < sorted.len() {
+        if i >= drop_count {
+            if emitted != 0 { out.push(",\n") }
+            let line = sorted[i].clone()
+            out.push("    {\"at_ns\":${line.at_ns},\"text\":")
+            push_json_string(mut out, redactor.redact(line.text))
+            out.push("}")
+            emitted += 1
+        }
+        i += 1
+    }
+    out.push("\n  ]")
+}
+
+priv fn render_bundle(bundle: SupportBundle, drop_logs: u64) -> str {
+    let redactor = Redactor.new()
+    let out: str = std.text.with_capacity(1024)
+    out.push("{\n  \"schema\":")
+    push_json_string(mut out, BUNDLE_SCHEMA)
+    out.push(",\n")
+    render_health(mut out, bundle.health, redactor)
+    render_config(mut out, bundle.config, redactor)
+    render_metrics(mut out, bundle.metrics, redactor)
+    render_alerts(mut out, bundle.alerts, redactor)
+    render_events(mut out, bundle.events, redactor)
+    render_logs(mut out, bundle.log_lines, drop_logs, redactor)
+    match bundle.operator_state {
+        Option.Some(text) => {
+            out.push(",\n  \"operator_state\":")
+            push_json_string(mut out, redactor.redact(text))
+        },
+        Option.None => (),
+    }
+    out.push("\n}\n")
+    out
+}
+
+priv fn utf8_prefix(value: str, maximum_bytes: u64) -> str {
+    let len = value.len()
+    let end_index = if maximum_bytes < len { maximum_bytes } else { len }
+    while end_index > 0 && !value.is_char_boundary(end_index) { end_index -= 1 }
+    value[0..end_index].clone()
+}
+
+/// Produces stable-order JSON text no larger than `maximum_bytes`, dropping
+/// oldest log lines first and then applying a UTF-8-safe truncation marker.
+pub fn SupportBundle.export(bundle: SupportBundle, maximum_bytes: u64) -> BundleExport {
+    let text = render_bundle(bundle, 0)
+    let uncapped_bytes = text.len()
+    if uncapped_bytes <= maximum_bytes {
+        return BundleExport {
+            text: text,
+            truncated: false,
+            dropped_log_lines: 0,
+            uncapped_bytes: uncapped_bytes,
+        }
+    }
+    let total_logs = bundle.log_lines.len()
+    let drop: u64 = 0
+    while drop < total_logs {
+        drop += 1
+        let attempt = render_bundle(bundle, drop)
+        if attempt.len() <= maximum_bytes {
+            return BundleExport {
+                text: attempt,
+                truncated: true,
+                dropped_log_lines: drop,
+                uncapped_bytes: uncapped_bytes,
+            }
+        }
+    }
+    let last = render_bundle(bundle, total_logs)
+    let capped = if maximum_bytes <= TRUNCATION_MARKER.len() {
+        utf8_prefix(TRUNCATION_MARKER, maximum_bytes)
+    } else {
+        let prefix_bytes = maximum_bytes - TRUNCATION_MARKER.len()
+        let capped_prefix = utf8_prefix(last, prefix_bytes)
+        capped_prefix.push(TRUNCATION_MARKER)
+        capped_prefix
+    }
+    BundleExport {
+        text: capped,
+        truncated: true,
+        dropped_log_lines: total_logs,
+        uncapped_bytes: uncapped_bytes,
+    }
+}

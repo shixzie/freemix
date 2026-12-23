@@ -1,0 +1,649 @@
+namespace freemix.preset
+
+priv fn t_shortcut_fixture() -> str {
+    """
+    {"schema_version": 118, "kind": "shortcut_set", "name": "Studio A",
+     "shortcuts": [
+       {"name": "Intro", "enabled": true,
+        "key": {"key": "F9", "command": false, "shift": true, "alt": false,
+                "then": null, "scope": null},
+        "osc": "intro", "action": "actions:overlay_on.1.4/take.3.cut.0"},
+       {"name": "Open", "enabled": false, "key": null, "osc": null,
+        "action": "cue:1:go:2"},
+       {"name": "Scores", "enabled": true,
+        "key": {"key": "K", "command": true, "shift": false, "alt": false,
+                "then": {"key": "1", "command": false, "shift": false, "alt": false},
+                "scope": "cues"},
+        "osc": null, "action": "script:2"}
+     ]}
+    """
+}
+
+priv fn t_key(name: str, shift: bool) -> ShortcutKey {
+    ShortcutKey.stroke(name, false, shift, false)
+}
+
+priv fn t_plain_spec(name: str, key: Option<ShortcutKey>, osc: Option<str>) -> ShortcutSpec {
+    ShortcutSpec {
+        name: name.clone()
+        enabled: true
+        key: key.clone()
+        osc: osc.clone()
+        action: ShortcutAction.Cue { list: 1, operation: ShortcutCueOperation.Go { cue: .None } }
+    }
+}
+
+priv fn t_shortcut_sample() -> ShortcutSetFile {
+    let intro_key = ShortcutKey.stroke("F9", false, true, false)
+    let intro_tokens: Vec<str> = Vec.new()
+    intro_tokens.push("overlay_on.1.4".clone())
+    intro_tokens.push("take.3.cut.0".clone())
+    let intro = ShortcutSpec {
+        name: "Intro"
+        enabled: true
+        key: .Some(intro_key)
+        osc: .Some("intro")
+        action: ShortcutAction.Actions { tokens: intro_tokens }
+    }
+    let open = ShortcutSpec {
+        name: "Open"
+        enabled: false
+        key: .None
+        osc: .None
+        action: ShortcutAction.Cue { list: 1, operation: ShortcutCueOperation.Go { cue: .Some(2) } }
+    }
+    let scores_key = ShortcutKey {
+        key: "K".clone()
+        command: true
+        shift: false
+        alt: false
+        then: .Some(ShortcutStroke.new("1", false, false, false))
+        scope: .Some("cues")
+    }
+    let scores = ShortcutSpec {
+        name: "Scores"
+        enabled: true
+        key: .Some(scores_key)
+        osc: .None
+        action: ShortcutAction.Script { script: 2 }
+    }
+    let shortcuts: Vec<ShortcutSpec> = Vec.new()
+    shortcuts.push(intro)
+    shortcuts.push(open)
+    shortcuts.push(scores)
+    ShortcutSetFile { name: "Studio A", shortcuts }
+}
+
+priv fn t_shortcut_refused(set: ShortcutSetFile) -> bool {
+    try {
+        let _ = encode_shortcut_set_file(set)?
+        false
+    } catch {
+        _ => true
+    }
+}
+
+priv fn t_action_roundtrip(text: str) -> bool {
+    try {
+        let action = parse_shortcut_action_text(text)?
+        shortcut_action_text(action) == text
+    } catch {
+        _ => false
+    }
+}
+
+priv fn t_action_refused(text: str) -> bool {
+    try {
+        let _ = parse_shortcut_action_text(text)?
+        false
+    } catch {
+        _ => true
+    }
+}
+
+priv fn t_shortcut_bad_text(base: str, from: str, to: str) -> bool {
+    let bad = base.replace(from, to)
+    try {
+        let _ = decode_shortcut_set_file(bad)?
+        false
+    } catch {
+        PresetError.Invalid { .. } => true
+        _ => false
+    }
+}
+
+priv fn t_status(id: u64, spec: ShortcutSpec) -> ShortcutStatus {
+    ShortcutStatus { id, spec: spec.clone() }
+}
+
+priv fn t_chord(first: str, second: str, scope: Option<str>) -> ShortcutKey {
+    ShortcutKey {
+        key: first.clone()
+        command: true
+        shift: false
+        alt: false
+        then: .Some(ShortcutStroke.new(second, false, false, false))
+        scope: scope.clone()
+    }
+}
+
+priv fn t_scoped(name: str, scope: str) -> ShortcutKey {
+    ShortcutKey {
+        key: name.clone()
+        command: false
+        shift: false
+        alt: false
+        then: .None
+        scope: .Some(scope.clone())
+    }
+}
+
+test "shortcuts: fixture matching source schema keys decodes and round-trips" {
+    let set = decode_shortcut_set_file(t_shortcut_fixture())?
+    assert set == t_shortcut_sample()
+    assert set.name == "Studio A"
+    assert set.shortcuts.len() == 3
+    let encoded = encode_shortcut_set_file(set.clone())?
+    assert encoded.starts_with("{\n  \"schema_version\": 118,")
+    assert encoded.contains("\"kind\": \"shortcut_set\"")
+    assert encoded.contains("\"name\": \"Studio A\"")
+    assert encoded.contains("\"key\": \"F9\"")
+    assert encoded.contains("\"then\"")
+    assert encoded.contains("\"scope\": \"cues\"")
+    assert encoded.contains("\"action\": \"actions:overlay_on.1.4/take.3.cut.0\"")
+    let again = decode_shortcut_set_file(encoded)?
+    assert again == set
+    assert encode_shortcut_set_file(again)? == encoded
+    let quoted = t_shortcut_sample()
+    quoted.name = "Studio \"A\""
+    let quoted_text = encode_shortcut_set_file(quoted.clone())?
+    assert quoted_text.contains(r#""name": "Studio \"A\"""#)
+    assert decode_shortcut_set_file(quoted_text)? == quoted
+}
+
+test "shortcuts: strict envelope, action, key, and set validation" {
+    let set = t_shortcut_sample()
+    let text = encode_shortcut_set_file(set.clone())?
+    let schema_bad = text.replace("\"schema_version\": 118", "\"schema_version\": 1")
+    let schema_refused = try {
+        let _ = decode_shortcut_set_file(schema_bad)?
+        false
+    } catch {
+        PresetError.UnsupportedSchema { found, supported } => found == 1 && supported == 118
+        _ => false
+    }
+    assert schema_refused
+    let kind_bad = text.replace("\"kind\": \"shortcut_set\"", "\"kind\": \"grade\"")
+    let kind_refused = try {
+        let _ = decode_shortcut_set_file(kind_bad)?
+        false
+    } catch {
+        PresetError.WrongKind { expected, .. } => expected == "shortcut_set"
+        _ => false
+    }
+    assert kind_refused
+    // Pretty output places enabled on its own line; add the field right after the kind tag instead.
+    let extra_root = text.replace("\"kind\": \"shortcut_set\"", "\"kind\": \"shortcut_set\", \"id\": 2")
+    assert (try { let _ = decode_shortcut_set_file(extra_root)?; false } catch { _ => true })
+    let nested = "{\"schema_version\": 118, \"kind\": \"shortcut_set\", \"name\": \"S\", \"shortcuts\": [{\"name\": \"A\", \"enabled\": true, \"key\": {\"key\": \"K\", \"command\": true, \"shift\": false, \"alt\": false, \"then\": {\"key\": \"1\", \"command\": false, \"shift\": false, \"alt\": false, \"then\": null}, \"scope\": null}, \"osc\": null, \"action\": \"script:1\"}]}"
+    assert (try { let _ = decode_shortcut_set_file(nested)?; false } catch { _ => true })
+
+    for action in ["cue:0:stop", "actions:wait.100", "macro:1", "script:x"] {
+        let canceled = text.replace("script:2", action)
+        let refused = try {
+            let _ = decode_shortcut_set_file(canceled)?
+            false
+        } catch {
+            PresetError.Invalid { .. } => true
+            _ => false
+        }
+        assert refused
+    }
+    assert t_shortcut_bad_text(text, "\"key\": \"K\"", "\"key\": \"K+\"")
+    assert t_shortcut_bad_text(text, "\"key\": \"1\"", "\"key\": \"\"")
+    assert t_shortcut_bad_text(text, "\"scope\": \"cues\"", "\"scope\": \"timeline\"")
+    assert t_shortcut_bad_text(text, "\"scope\": \"cues\"", "\"scope\": \"timeline-window\"")
+    assert t_shortcut_bad_text(text, "\"scope\": \"cues\"", "\"scope\": \"color\"")
+    let mouse_chord = text.replace("\"key\": \"K\"", "\"key\": \"MouseBack\"").replace("\"key\": \"1\"", "\"key\": \"MouseMiddle\"")
+    match decode_shortcut_set_file(mouse_chord)?.shortcuts[2].key {
+        .Some(_) => ()
+        .None => assert false
+    }
+    for scope in ["cues-window", "color-window", "animation-window", "designer-window", "scopes-window", "replay"] {
+        let scoped_text = text.replace("\"scope\": \"cues\"", "\"scope\": \"${scope}\"")
+        let decoded = decode_shortcut_set_file(scoped_text)?
+        let reencoded = encode_shortcut_set_file(decoded)?
+        match decode_shortcut_set_file(reencoded)?.shortcuts[2].key {
+            .Some(_) => ()
+            .None => assert false
+        }
+    }
+
+    // Duplicate names, keys, OSC names and cardinality bounds.
+    let twice = t_shortcut_sample()
+    twice.shortcuts[1].name = "Intro".clone()
+    assert t_shortcut_refused(twice)
+    let shared_key = t_shortcut_sample()
+    shared_key.shortcuts[0].key = .Some(ShortcutKey.stroke("K", true, false, false))
+    assert t_shortcut_refused(shared_key)
+    let shared_osc = t_shortcut_sample()
+    shared_osc.shortcuts[1].osc = .Some("intro".clone())
+    assert t_shortcut_refused(shared_osc)
+    let empty = t_shortcut_sample()
+    empty.shortcuts = Vec.new()
+    assert t_shortcut_refused(empty)
+    let many = ShortcutSetFile { name: "Many", shortcuts: Vec.new() }
+    for i in 0..=MAX_SHORTCUTS {
+        many.shortcuts.push(t_plain_spec("S${i}", .None, .None))
+    }
+    assert t_shortcut_refused(many)
+    let _ = many.shortcuts.pop()?
+    let many_text = encode_shortcut_set_file(many.clone())?
+    assert decode_shortcut_set_file(many_text)?.shortcuts.len() == MAX_SHORTCUTS
+}
+
+test "shortcuts: modifier masks, scope overlap, and chord clash semantics" {
+    assert SHORTCUT_MOD_CTRL == 1 && SHORTCUT_MOD_SHIFT == 2 && SHORTCUT_MOD_ALT == 4 && SHORTCUT_MOD_META == 8
+    let mask = shortcut_modifier_mask(true, true, false, true)
+    assert mask == (SHORTCUT_MOD_CTRL | SHORTCUT_MOD_SHIFT | SHORTCUT_MOD_META)
+    let key = ShortcutKey.stroke("K", true, false, true)
+    assert key.modifiers_mask() == (SHORTCUT_MOD_CTRL | SHORTCUT_MOD_ALT)
+    let rekeyed = key.with_modifiers_mask(SHORTCUT_MOD_SHIFT | SHORTCUT_MOD_CTRL)
+    assert rekeyed.command && rekeyed.shift && !rekeyed.alt
+    let stroke = ShortcutStroke.new("F9", false, true, false)
+    assert stroke.modifiers_mask() == SHORTCUT_MOD_SHIFT
+    assert stroke.with_modifiers_mask(SHORTCUT_MOD_ALT).alt
+
+    assert shortcut_scope_is_valid("cues")
+    assert shortcut_scope_is_valid("cues-window")
+    assert shortcut_scope_is_valid("color-window")
+    assert shortcut_scope_is_valid("scopes-window")
+    assert !shortcut_scope_is_valid("color")
+    assert !shortcut_scope_is_valid("timeline")
+    assert !shortcut_scope_is_valid("timeline-window")
+    assert shortcut_scope_panel("cues-window") == "cues"
+    assert shortcut_scope_panel("cues") == "cues"
+    assert shortcut_scopes_overlap(.Some("cues"), .Some("cues-window"))
+    assert shortcut_scopes_overlap(.Some("cues"), .None)
+    assert !shortcut_scopes_overlap(.Some("cues"), .Some("mixer"))
+    assert !shortcut_scopes_overlap(.Some("color-window"), .Some("animation-window"))
+
+    let chord_one = t_chord("K", "1", .None)
+    let chord_two = t_chord("K", "2", .None)
+    let chord_one_cues = t_chord("K", "1", .Some("cues"))
+    assert chord_one.clashes(chord_one.clone())
+    assert !chord_one.clashes(chord_two.clone())
+    assert chord_one.clashes(chord_one_cues.clone())
+    assert ShortcutKey.stroke("K", true, false, false).clashes(chord_one.clone())
+    assert chord_one.clashes(ShortcutKey.stroke("K", true, false, false))
+    let mute_mixer = t_scoped("M", "mixer")
+    assert mute_mixer.clashes(t_scoped("M", "mixer-window"))
+    assert !mute_mixer.clashes(t_scoped("M", "cues"))
+    assert mute_mixer.clashes(t_key("M", false).clone())
+    assert !t_key("M", false).clashes(t_key("M", true))
+    assert !ShortcutKey.stroke("K", false, false, false).clashes(chord_one.clone())
+}
+
+test "shortcuts: action notation round-trips and enforces structural bounds" {
+    let valid = [
+        "actions:preview.4",
+        "actions:preview.program/take.3.cut.0",
+        "actions:take.-.fade.30",
+        "actions:take.4.stinger_8.12",
+        "actions:overlay_on.1.4",
+        "actions:overlay_off.8",
+        "actions:title_on.2.3",
+        "actions:title_text.2.3.6869",
+        "actions:title_text.2.3.hidden",
+        "actions:title_number.2.3.set.5",
+        "actions:title_number.2.3.add.-5",
+        "actions:title_number.2.3.hidden",
+        "actions:title_off.2",
+        "actions:fade_to_black.1.30",
+        "actions:playlist_start",
+        "actions:playlist_stop",
+        "actions:audio_gain.4.-96000",
+        "actions:audio_gain.4.24000",
+        "actions:audio_gain_step.4.120000",
+        "actions:audio_gain_fired.4.-100.200",
+        "actions:audio_mute.4.1",
+        "actions:audio_mute_toggle.4",
+        "actions:record.1.1",
+        "actions:stream.7.0",
+        "actions:media_play.4",
+        "actions:media_pause.4",
+        "actions:media_restart.4",
+        "actions:media_seek.4.120",
+        "actions:page.4.goto.9999",
+        "actions:page.4.next",
+        "actions:run_script.2",
+        "actions:clock.house.start",
+        "actions:clock.house.set.100",
+        "cue:1:go:-",
+        "cue:1:go:2",
+        "cue:1:stop",
+        "cue:1:back",
+        "cue:1:skip",
+        "cue:1:reset",
+        "script:2",
+    ]
+    for action in valid {
+        assert t_action_roundtrip(action)
+    }
+    assert parse_shortcut_action_text("script:2")? == ShortcutAction.Script { script: 2 }
+    assert parse_shortcut_action_text("cue:1:go:-")? == ShortcutAction.Cue { list: 1, operation: ShortcutCueOperation.Go { cue: .None } }
+    assert shortcut_action_text(ShortcutAction.Script { script: 5 }) == "script:5"
+
+    let invalid = [
+        "",
+        "actions:",
+        "actions:wait.100",
+        "actions:delay.10",
+        "actions:take.3.cut.1",
+        "actions:take.3.fade.0",
+        "actions:take.3.fade.3601",
+        "actions:overlay_on.0.4",
+        "actions:overlay_on.9.4",
+        "actions:audio_gain.4.-96001",
+        "actions:audio_gain.4.24001",
+        "actions:audio_gain_step.4.0",
+        "actions:audio_gain_step.4.120001",
+        "actions:audio_gain_fired.4.0.0",
+        "actions:record.3.1",
+        "actions:record.1.2",
+        "actions:stream.0.1",
+        "actions:media_seek.4.x",
+        "actions:page.4.goto.10000",
+        "actions:page.4.goto",
+        "actions:title_text.2.3.6",
+        "actions:title_text.2.3.zz",
+        "actions:title_text.2.3.0001",
+        "actions:title_number.2.3.add.0",
+        "actions:title_number.2.3.set.-0",
+        "actions:title_number.2.3.set.1000000000000",
+        "actions:clock.house.set.360000000000000001",
+        "actions:clock.house.bogus",
+        "actions:preview.04",
+        "cue:0:stop",
+        "cue:01:stop",
+        "cue:1:go:0",
+        "cue:1:go",
+        "cue:1",
+        "script:0",
+        "script:02",
+        "script:-1",
+        "macro:1",
+    ]
+    for action in invalid {
+        assert t_action_refused(action)
+    }
+    let two_takes: Vec<str> = Vec.new()
+    two_takes.push("preview.4".clone())
+    two_takes.push("take.3.cut.0".clone())
+    two_takes.push("playlist_start".clone())
+    let two_takes_action = ShortcutAction.Actions { tokens: two_takes }
+    assert (try { validate_shortcut_action(two_takes_action)?; false } catch { _ => true })
+    let no_tokens: Vec<str> = Vec.new()
+    assert (try { validate_shortcut_action(ShortcutAction.Actions { tokens: no_tokens })?; false } catch { _ => true })
+    let long_tokens: Vec<str> = Vec.new()
+    for _ in 0..17 {
+        long_tokens.push("preview.4".clone())
+    }
+    assert (try { validate_shortcut_action(ShortcutAction.Actions { tokens: long_tokens })?; false } catch { _ => true })
+    let title_tokens: Vec<str> = Vec.new()
+    let long_title = std.text.repeat("61", 129)
+    title_tokens.push("title_text.4.1.${long_title}".clone())
+    assert (try { validate_shortcut_action(ShortcutAction.Actions { tokens: title_tokens })?; false } catch { _ => true })
+}
+
+test "shortcuts: binding maps report conflicts without clobbering unless overwrite is set" {
+    let bindings: Vec<ActionBinding> = Vec.new()
+    let first = bind_shortcut_action(bindings.clone(), "intro", t_key("F9", false), false)?
+    assert first.applied && first.conflicts.len() == 0 && first.bindings.len() == 1
+    let clash = bind_shortcut_action(first.bindings, "outro", t_key("F9", false), false)?
+    assert !clash.applied
+    assert clash.conflicts.len() == 1
+    assert clash.conflicts[0].incoming_action == "outro" && clash.conflicts[0].existing_action == "intro"
+    assert clash.bindings.len() == 1 && clash.bindings[0].action == "intro"
+    let overwritten = bind_shortcut_action(clash.bindings, "outro", t_key("F9", false), true)?
+    assert overwritten.applied
+    assert overwritten.conflicts.len() == 1
+    assert overwritten.bindings.len() == 1 && overwritten.bindings[0].action == "outro"
+    let rebind = bind_shortcut_action(overwritten.bindings, "outro", t_key("F10", false), false)?
+    assert rebind.applied && rebind.bindings[0].key.key == "F10"
+    let same = bind_shortcut_action(rebind.bindings, "outro", t_key("F10", false), false)?
+    assert !same.applied && same.conflicts.len() == 0
+    // Two existing actions: merging stops conflicting entries and records each.
+    let existing: Vec<ActionBinding> = Vec.new()
+    existing.push(ActionBinding { action: "intro", key: t_key("F9", false) })
+    existing.push(ActionBinding { action: "outro", key: t_key("F10", false) })
+    let incoming: Vec<ActionBinding> = Vec.new()
+    incoming.push(ActionBinding { action: "break", key: t_key("B", true) })
+    incoming.push(ActionBinding { action: "scores", key: t_key("F9", false) })
+    let partial = merge_action_bindings(existing, incoming, false)?
+    assert partial.applied && partial.conflicts.len() == 1
+    assert partial.bindings.len() == 3
+    let incoming2: Vec<ActionBinding> = Vec.new()
+    incoming2.push(ActionBinding { action: "scores", key: t_key("F9", false) })
+    let no_overwrite = merge_action_bindings(existing.clone(), incoming2.clone(), false)?
+    assert !no_overwrite.applied && no_overwrite.conflicts.len() == 1
+    let with_overwrite = merge_action_bindings(existing, incoming2, true)?
+    assert with_overwrite.applied && with_overwrite.bindings.len() == 2
+    let invalid = try {
+        let _ = bind_shortcut_action(Vec.new(), "bad", ShortcutKey.stroke("", false, false, false), false)?
+        false
+    } catch {
+        _ => true
+    }
+    assert invalid
+}
+
+test "shortcuts: merging sets reports name, key, OSC, and limit conflicts" {
+    let existing_shortcuts: Vec<ShortcutSpec> = Vec.new()
+    existing_shortcuts.push(t_plain_spec("Intro", .Some(t_key("F9", false)), .Some("intro")))
+    existing_shortcuts.push(t_plain_spec("Outro", .Some(t_key("F10", false)), .None))
+    let existing = ShortcutSetFile { name: "A", shortcuts: existing_shortcuts }
+    let incoming_shortcuts: Vec<ShortcutSpec> = Vec.new()
+    incoming_shortcuts.push(t_plain_spec("Intro", .Some(t_key("F9", false)), .Some("intro")))
+    incoming_shortcuts.push(t_plain_spec("Break", .Some(t_key("F9", false)), .Some("intro")))
+    let incoming = ShortcutSetFile { name: "B", shortcuts: incoming_shortcuts }
+    let report = merge_shortcut_sets(existing, incoming, false)
+    assert !report.applied
+    assert report.conflicts.len() >= 2
+    assert report.merged.shortcuts.len() == 2
+    let mut_has_reason = false
+    for conflict in report.conflicts {
+        if conflict.reason == "key" || conflict.reason == "osc" {
+            mut_has_reason = true
+        }
+    }
+    assert mut_has_reason
+
+    let existing_shortcuts2: Vec<ShortcutSpec> = Vec.new()
+    existing_shortcuts2.push(t_plain_spec("Intro", .Some(t_key("F9", false)), .Some("intro")))
+    existing_shortcuts2.push(t_plain_spec("Outro", .Some(t_key("F10", false)), .None))
+    let existing2 = ShortcutSetFile { name: "A", shortcuts: existing_shortcuts2 }
+    let incoming_shortcuts2: Vec<ShortcutSpec> = Vec.new()
+    incoming_shortcuts2.push(t_plain_spec("Break", .Some(t_key("F9", false)), .None))
+    let incoming2 = ShortcutSetFile { name: "B", shortcuts: incoming_shortcuts2 }
+    let over = merge_shortcut_sets(existing2, incoming2, true)
+    assert over.applied
+    assert over.conflicts.len() == 1 && over.conflicts[0].reason == "key"
+    assert over.merged.shortcuts.len() == 2
+    // Same-name replacement keeps the set valid.
+    let existing_shortcuts3: Vec<ShortcutSpec> = Vec.new()
+    existing_shortcuts3.push(t_plain_spec("Intro", .Some(t_key("F9", false)), .Some("intro")))
+    let existing3 = ShortcutSetFile { name: "A", shortcuts: existing_shortcuts3 }
+    let incoming_shortcuts3: Vec<ShortcutSpec> = Vec.new()
+    incoming_shortcuts3.push(t_plain_spec("Intro", .Some(t_key("F11", false)), .Some("intro")))
+    let incoming3 = ShortcutSetFile { name: "B", shortcuts: incoming_shortcuts3 }
+    let replaced = merge_shortcut_sets(existing3, incoming3, false)
+    assert !replaced.applied && replaced.conflicts.len() >= 1
+    let mut_has_name = false
+    for conflict in replaced.conflicts {
+        if conflict.reason == "name" {
+            mut_has_name = true
+        }
+    }
+    assert mut_has_name
+    // Limit conflicts.
+    let full_shortcuts: Vec<ShortcutSpec> = Vec.new()
+    for i in 0..MAX_SHORTCUTS {
+        full_shortcuts.push(t_plain_spec("S${i}", .None, .None))
+    }
+    let full = ShortcutSetFile { name: "Full", shortcuts: full_shortcuts }
+    let one_new: Vec<ShortcutSpec> = Vec.new()
+    one_new.push(t_plain_spec("Extra", .None, .Some("extra")))
+    let limit = merge_shortcut_sets(full, ShortcutSetFile { name: "B", shortcuts: one_new }, false)
+    assert !limit.applied && limit.conflicts.len() == 1 && limit.conflicts[0].reason == "limit"
+}
+
+test "shortcuts: plan_shortcut_import adds, replaces, and skips identical shortcuts" {
+    let existing: Vec<ShortcutStatus> = Vec.new()
+    existing.push(t_status(3, t_plain_spec("Intro", .Some(t_key("F9", false)), .Some("intro"))))
+    existing.push(t_status(8, t_plain_spec("Outro", .Some(t_key("F10", false)), .None)))
+    let imported: Vec<ShortcutSpec> = Vec.new()
+    imported.push(t_plain_spec("Intro", .Some(t_key("F9", false)), .Some("intro")))
+    imported.push(t_plain_spec("Outro", .Some(t_key("F11", false)), .None))
+    imported.push(t_plain_spec("Break", .Some(t_key("B", true)), .Some("break")))
+    imported.push(t_plain_spec("Scores", .None, .None))
+    let plan = plan_shortcut_import(existing, imported)?
+    assert plan.added == 2 && plan.replaced == 1 && plan.unchanged == 1
+    assert plan.sets.len() == 3
+    assert plan.sets[0].id == 8 && plan.sets[1].id == 9 && plan.sets[2].id == 10
+}
+
+test "shortcuts: import plan refuses clashes, swaps, overflow, and orders safe edits" {
+    let existing: Vec<ShortcutStatus> = Vec.new()
+    existing.push(t_status(1, t_plain_spec("Intro", .Some(t_key("F9", false)), .Some("intro"))))
+    existing.push(t_status(2, t_plain_spec("Outro", .Some(t_key("F10", false)), .Some("outro"))))
+    let one: Vec<ShortcutSpec> = Vec.new()
+    one.push(t_plain_spec("Break", .Some(t_key("F9", false)), .None))
+    let key_err = try {
+        let _ = plan_shortcut_import(existing.clone(), one)?
+        false
+    } catch {
+        ShortcutImportError.KeyTaken { imported, existing: existing_name } => imported == "Break" && existing_name == "Intro"
+        _ => false
+    }
+    assert key_err
+    let osc_in: Vec<ShortcutSpec> = Vec.new()
+    osc_in.push(t_plain_spec("Break", .None, .Some("outro")))
+    let osc_err = try {
+        let _ = plan_shortcut_import(existing.clone(), osc_in)?
+        false
+    } catch {
+        ShortcutImportError.OscTaken { imported, existing: existing_name } => imported == "Break" && existing_name == "Outro"
+        _ => false
+    }
+    assert osc_err
+    let moved: Vec<ShortcutSpec> = Vec.new()
+    moved.push(t_plain_spec("Break", .Some(t_key("F9", false)), .None))
+    moved.push(t_plain_spec("Intro", .Some(t_key("F1", false)), .Some("intro")))
+    let plan = plan_shortcut_import(existing.clone(), moved)?
+    assert plan.sets.len() == 2
+    assert plan.sets[0].id == 1 && plan.sets[1].id == 3
+    let swap_in: Vec<ShortcutSpec> = Vec.new()
+    swap_in.push(t_plain_spec("Intro", .Some(t_key("F10", false)), .Some("intro")))
+    swap_in.push(t_plain_spec("Outro", .Some(t_key("F9", false)), .Some("outro")))
+    let swap_err = try {
+        let _ = plan_shortcut_import(existing.clone(), swap_in)?
+        false
+    } catch {
+        ShortcutImportError.Swap { .. } => true
+        _ => false
+    }
+    assert swap_err
+    let full: Vec<ShortcutStatus> = Vec.new()
+    for id in 1..=MAX_SHORTCUTS {
+        full.push(t_status(id, t_plain_spec("S${id}", .None, .None)))
+    }
+    let one_more: Vec<ShortcutSpec> = Vec.new()
+    one_more.push(t_plain_spec("One more", .None, .None))
+    let too_many = try {
+        let _ = plan_shortcut_import(full.clone(), one_more)?
+        false
+    } catch {
+        ShortcutImportError.TooMany { total } => total == MAX_SHORTCUTS + 1
+        _ => false
+    }
+    assert too_many
+    let redefine: Vec<ShortcutSpec> = Vec.new()
+    redefine.push(t_plain_spec("S1", .Some(t_key("Q", false)), .None))
+    assert plan_shortcut_import(full, redefine)?.added == 0
+    let last: Vec<ShortcutStatus> = Vec.new()
+    last.push(t_status(18_446_744_073_709_551_615, t_plain_spec("Last", .None, .None)))
+    let new_specs: Vec<ShortcutSpec> = Vec.new()
+    new_specs.push(t_plain_spec("New", .None, .None))
+    let after_max = plan_shortcut_import(last, new_specs)?
+    assert after_max.sets[0].id == 1
+}
+
+test "shortcuts: chords and scoped keys clash only where they overlap" {
+    let existing: Vec<ShortcutStatus> = Vec.new()
+    existing.push(t_status(1, t_plain_spec("One", .Some(t_chord("K", "1", .None)), .None)))
+    existing.push(t_status(2, t_plain_spec("Mute", .Some(t_scoped("M", "mixer")), .None)))
+    let imported: Vec<ShortcutSpec> = Vec.new()
+    imported.push(t_plain_spec("Two", .Some(t_chord("K", "2", .None)), .None))
+    imported.push(t_plain_spec("Mark", .Some(t_scoped("M", "cues")), .None))
+    let plan = plan_shortcut_import(existing.clone(), imported)?
+    assert plan.added == 2
+    let clashes: Vec<ShortcutKey> = Vec.new()
+    clashes.push(ShortcutKey.stroke("K", true, false, false))
+    clashes.push(t_chord("K", "1", .Some("cues")))
+    clashes.push(t_key("M", false))
+    clashes.push(t_scoped("M", "mixer"))
+    for key in clashes {
+        let specs: Vec<ShortcutSpec> = Vec.new()
+        specs.push(t_plain_spec("New", .Some(key.clone()), .None))
+        let refused = try {
+            let _ = plan_shortcut_import(existing.clone(), specs)?
+            false
+        } catch {
+            ShortcutImportError.KeyTaken { .. } => true
+            _ => false
+        }
+        assert refused
+    }
+}
+
+test "shortcuts: set file write and read under MemFs enforces size cap" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s")?
+        write_shortcut_set_file("/s/studio.fmshortcuts", t_shortcut_sample())?
+        assert read_shortcut_set_file("/s/studio.fmshortcuts")? == t_shortcut_sample()
+        let large = std.text.repeat(" ", MAX_SHORTCUT_SET_FILE_BYTES + 1)
+        std.sys.Fs.write_atomic("/s/large.fmshortcuts", std.bytes.of_str(large))?
+        let refused = try {
+            let _ = read_shortcut_set_file("/s/large.fmshortcuts")?
+            false
+        } catch {
+            PresetError.TooLarge { maximum, .. } => maximum == MAX_SHORTCUT_SET_FILE_BYTES
+            _ => false
+        }
+        assert refused
+    }
+}
+
+test "property: valid keys always satisfy the key validator" (seed: u64, mut t: std.Tape) {
+    let alphabet = "abcXYZ019_-+. "
+    for _ in 0..64 {
+        let builder = std.text.Builder.new()
+        let length = t.uint_span(0, 18)
+        for _ in 0..length {
+            let index = t.uint_span(0, alphabet.len() - 1)
+            builder.push_byte(alphabet.byte(index))
+        }
+        let name = builder.to_str()
+        let valid = ShortcutStroke.new(name.clone(), false, false, false).is_valid()
+        if valid {
+            assert name.len() >= 1 && name.len() <= MAX_SHORTCUT_KEY_BYTES
+            let bytes = std.bytes.of_str(name)
+            for i in 0..bytes.len() {
+                let b = bytes[i]
+                let alnum = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                assert alnum
+            }
+        }
+    }
+}

@@ -1,0 +1,165 @@
+namespace freemix.api
+
+/// Largest accepted HTTP request (request line plus headers).
+pub const MAX_HTTP_REQUEST_BYTES: u64 = 16 * 1024
+/// Most concurrent HTTP connections in the vMix compatibility server.
+pub const MAX_HTTP_SESSIONS: u64 = 32
+/// Most response bytes buffered for one slow connection.
+pub const MAX_HTTP_WRITE_BUFFER_BYTES: u64 = 64 * 1024
+
+/// One rendered vMix-compatible HTTP answer.
+@derive(Eq, Show)
+pub struct VmixHttpResponse {
+    pub status: u16
+    pub reason: str
+    pub content_type: str
+    pub body: str
+}
+
+pub fn VmixHttpResponse.raw(this: VmixHttpResponse) -> str {
+    "HTTP/1.1 ${this.status} ${this.reason}\r\nContent-Type: ${this.content_type}\r\nContent-Length: ${this.body.len()}\r\nConnection: close\r\n\r\n${this.body}"
+}
+
+pub fn VmixHttpResponse.to_http(this: VmixHttpResponse) -> http.Response {
+    http.Response.text(this.status, this.body.clone()).with_content_type(this.content_type.clone())
+}
+
+/// What the vMix HTTP compatibility adapter must do for one request.
+@derive(Eq, Show)
+pub enum VmixHttpDecision {
+    XmlState
+    Execute(VmixTranslation)
+    Reply { response: VmixHttpResponse }
+}
+
+pub fn vmix_http_single_line(value: str) -> str {
+    let out = std.text.Builder.new()
+    for c in value.chars() {
+        if c == 10u32 || c == 13u32 {
+            out.push_byte(32u8)
+        } else {
+            let _ = out.push_scalar(c)
+        }
+    }
+    out.to_str()
+}
+
+pub fn vmix_http_response(status: u16, reason: str, content_type: str, body: str) -> VmixHttpResponse {
+    VmixHttpResponse {
+        status,
+        reason: reason.clone(),
+        content_type: content_type.clone(),
+        body: body.clone(),
+    }
+}
+
+pub fn vmix_http_ok() -> VmixHttpResponse {
+    vmix_http_response(200u16, "OK", "text/plain; charset=utf-8", "OK")
+}
+
+pub fn vmix_http_error(message: str) -> VmixHttpResponse {
+    vmix_http_response(
+        200u16,
+        "OK",
+        "text/plain; charset=utf-8",
+        "Error: ${vmix_http_single_line(message)}",
+    )
+}
+
+pub fn vmix_http_xml(state: VmixCompatState) -> VmixHttpResponse {
+    vmix_http_response(200u16, "OK", "text/xml; charset=utf-8", state.xml())
+}
+
+pub fn vmix_http_reply_error(status: u16, reason: str, message: str) -> VmixHttpDecision {
+    VmixHttpDecision.Reply {
+        response: vmix_http_response(status, reason, "text/plain", message),
+    }
+}
+
+/// Routes a raw HTTP request head plus target path through the pure vMix
+/// query parser. A request without a `Function` parameter renders XML state.
+pub fn route_vmix_http_head(raw_head: str, state: VmixCompatState) -> VmixHttpDecision {
+    if raw_head.len() > MAX_HTTP_REQUEST_BYTES {
+        return vmix_http_reply_error(413u16, "Payload Too Large", "Error: request too large")
+    }
+    let line = vmix_http_first_line(raw_head)
+    let first = vmix_http_find(line, ' ')
+    let method = match first {
+        .Some(at) => line[0..at].clone(),
+        .None => return vmix_http_reply_error(400u16, "Bad Request", "Error: malformed request"),
+    }
+    let after_method = match first {
+        .Some(at) => line[at + 1..line.len()].clone(),
+        .None => "",
+    }
+    let second = vmix_http_find(after_method, ' ')
+    let target = match second {
+        .Some(at) => after_method[0..at].clone(),
+        .None => return vmix_http_reply_error(400u16, "Bad Request", "Error: malformed request"),
+    }
+    let version = match second {
+        .Some(at) => after_method[at + 1..after_method.len()].clone(),
+        .None => "",
+    }
+    if version.len() == 0 || vmix_http_find(version, ' ') is .Some(_) || !std.text.starts_with(version, "HTTP/") {
+        return vmix_http_reply_error(400u16, "Bad Request", "Error: malformed request")
+    }
+    route_vmix_http(method, target, state)
+}
+
+/// Routes one parsed method and request target (`/path?query`).
+pub fn route_vmix_http(method: str, target: str, state: VmixCompatState) -> VmixHttpDecision {
+    if method != "GET" {
+        return vmix_http_reply_error(405u16, "Method Not Allowed", "Error: only GET is supported")
+    }
+    if !std.text.starts_with(target, "/") {
+        return vmix_http_reply_error(400u16, "Bad Request", "Error: malformed request")
+    }
+    let query = match vmix_http_find(target, '?') {
+        .Some(at) => target[at + 1..target.len()].clone(),
+        .None => "".clone(),
+    }
+    let parsed = try {
+        parse_http_query(query, state)?
+    } catch {
+        error => {
+            if error is .MissingFunction {
+                return VmixHttpDecision.XmlState
+            }
+            return vmix_http_reply_error(200u16, "OK", "Error: ${vmix_http_single_line(VmixParseError.text(error))}")
+        }
+    }
+    VmixHttpDecision.Execute(parsed)
+}
+
+/// Renders a decision after the caller executed any dispatched translation.
+pub fn render_vmix_http_decision(
+    decision: VmixHttpDecision,
+    state: VmixCompatState,
+    outcome: Option<str>,
+) -> VmixHttpResponse {
+    match decision {
+        .XmlState => vmix_http_xml(state),
+        .Reply { response } => response.clone(),
+        .Execute(_) => match outcome {
+            .Some(message) => vmix_http_error(message),
+            .None => vmix_http_ok(),
+        },
+    }
+}
+
+priv fn vmix_http_first_line(raw: str) -> str {
+    match vmix_http_find(raw, '\r') {
+        .Some(at) => raw[0..at].clone(),
+        .None => raw.clone(),
+    }
+}
+
+priv fn vmix_http_find(text: str, byte: u8) -> Option<u64> {
+    for i in 0..text.len() {
+        if std.text.byte(text, i) == byte {
+            return .Some(i)
+        }
+    }
+    .None
+}

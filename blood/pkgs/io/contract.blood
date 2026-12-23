@@ -1,0 +1,458 @@
+namespace freemix.io
+
+// Portable capture/sink/display/audio-output contracts, errors, capabilities,
+// lifecycle and timestamp validation. No OS APIs live here.
+
+pub const IO_MAX_QUEUE_CAPACITY: u64 = 64
+pub const IO_MAX_MEDIA_BYTES: u64 = 64 * 1024 * 1024
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct IoMediaTiming {
+    pub clock_domain: u64,
+    pub original_ns: i64,
+    pub presentation_ns: i64,
+    pub duration_ns: u64,
+    pub sequence: u64,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum IoClockQuality {
+    Unknown,
+    Estimated,
+    Monotonic,
+    Hardware,
+    Synchronized,
+}
+
+@derive(Copy, Eq, Show)
+pub enum IoTimestampError {
+    WrongClock { expected: u64, actual: u64 }
+    OriginalTimestampOverflow
+    NormalizationMismatch { expected_nanos: i64, actual_nanos: i64, tolerance_nanos: u64 }
+    NonMonotonic { previous_nanos: i64, actual_nanos: i64 }
+    NonSequential { expected: u64, actual: u64 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct IoClockCapability {
+    pub domain: u64,
+    pub quality: IoClockQuality,
+    pub resolution_nanos: u64,
+    pub max_error_nanos: Option<u64>,
+    pub monotonic: bool,
+    pub can_follow_external: bool,
+}
+
+@derive(Eq, Show)
+pub struct IoTimestampValidator {
+    pub capability: IoClockCapability,
+    pub previous: Option<IoMediaTiming>,
+}
+
+pub fn IoTimestampValidator.new(capability: IoClockCapability) -> IoTimestampValidator {
+    IoTimestampValidator { capability, previous: .None }
+}
+
+pub fn IoTimestampValidator.reset(mut v: IoTimestampValidator) -> () {
+    v.previous = .None
+}
+
+pub fn IoTimestampValidator.validate(
+    mut v: IoTimestampValidator,
+    timing: IoMediaTiming,
+) -> () fails { IoTimestampError } {
+    if timing.clock_domain != v.capability.domain {
+        fail IoTimestampError.WrongClock {
+            expected: v.capability.domain,
+            actual: timing.clock_domain,
+        }
+    }
+    let tolerance = v.capability.max_error_nanos
+    if tolerance is .Some(limit) {
+        let expected = timing.original_ns
+        let actual = timing.presentation_ns
+        let diff: u64 = if expected >= actual {
+            std.i64.saturating_sub(expected, actual).to_u64()
+        } else {
+            std.i64.saturating_sub(actual, expected).to_u64()
+        }
+        if diff > limit {
+            fail IoTimestampError.NormalizationMismatch {
+                expected_nanos: expected,
+                actual_nanos: actual,
+                tolerance_nanos: limit,
+            }
+        }
+    }
+    let prev = v.previous
+    if prev is .Some(previous) {
+        let previous_nanos = previous.presentation_ns
+        let actual_nanos = timing.presentation_ns
+        if v.capability.monotonic && actual_nanos <= previous_nanos {
+            fail IoTimestampError.NonMonotonic { previous_nanos, actual_nanos }
+        }
+        if previous.sequence < std.u64.MAX {
+            let expected_sequence = previous.sequence + 1
+            if timing.sequence != expected_sequence {
+                fail IoTimestampError.NonSequential {
+                    expected: expected_sequence,
+                    actual: timing.sequence,
+                }
+            }
+        }
+    }
+    v.previous = .Some(timing)
+}
+
+@derive(Eq, Show, std.Json)
+pub enum IoRemediation {
+    RequestPermission
+    OpenSystemSettings
+    InstallDriver
+    UpdateDriver
+    ReconnectDevice
+    RestartAdapter
+    ContactAdministrator
+    Other { detail: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum IoPermissionState {
+    Granted
+    PromptRequired { remediation: IoRemediation }
+    Denied { remediation: IoRemediation }
+    Restricted { remediation: IoRemediation }
+}
+
+pub fn IoPermissionState.is_granted(p: IoPermissionState) -> bool {
+    p is .Granted
+}
+
+pub fn IoPermissionState.remediation(p: IoPermissionState) -> Option<IoRemediation> {
+    match p {
+        .Granted => .None,
+        .PromptRequired { remediation } => .Some(remediation.clone()),
+        .Denied { remediation } => .Some(remediation.clone()),
+        .Restricted { remediation } => .Some(remediation.clone()),
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum IoDriverState {
+    Ready
+    Missing { remediation: IoRemediation }
+    Outdated { remediation: IoRemediation }
+    Failed { reason: str, remediation: IoRemediation }
+}
+
+pub fn IoDriverState.is_ready(d: IoDriverState) -> bool {
+    d is .Ready
+}
+
+pub fn IoDriverState.remediation(d: IoDriverState) -> Option<IoRemediation> {
+    match d {
+        .Ready => .None,
+        .Missing { remediation } => .Some(remediation.clone()),
+        .Outdated { remediation } => .Some(remediation.clone()),
+        .Failed { reason: _, remediation } => .Some(remediation.clone()),
+    }
+}
+
+// A portable format descriptor: a kind id and fields. A required field of zero
+// is a wildcard; any non-zero required field must match exactly.
+@derive(Copy, Eq, Show, std.Json)
+pub struct IoFormat {
+    pub kind: u64,
+    pub width: u64,
+    pub height: u64,
+    pub rate_num: u64,
+    pub rate_den: u64,
+    pub pixel: u64,
+    pub scan: u64,
+}
+
+pub fn IoFormat.wildcard(kind: u64) -> IoFormat {
+    IoFormat { kind, width: 0, height: 0, rate_num: 0, rate_den: 0, pixel: 0, scan: 0 }
+}
+
+pub fn IoFormat.video(
+    kind: u64,
+    width: u64,
+    height: u64,
+    rate_num: u64,
+    rate_den: u64,
+    pixel: u64,
+    scan: u64,
+) -> IoFormat {
+    IoFormat { kind, width, height, rate_num, rate_den, pixel, scan }
+}
+
+pub fn IoFormat.supports(available: IoFormat, required: IoFormat) -> bool {
+    if available.kind != required.kind { return false }
+    let ok_w = required.width == 0 || available.width == required.width
+    let ok_h = required.height == 0 || available.height == required.height
+    let ok_rn = required.rate_num == 0 || available.rate_num == required.rate_num
+    let ok_rd = required.rate_den == 0 || available.rate_den == required.rate_den
+    let ok_p = required.pixel == 0 || available.pixel == required.pixel
+    let ok_s = required.scan == 0 || available.scan == required.scan
+    ok_w && ok_h && ok_rn && ok_rd && ok_p && ok_s
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct IoTransferLimits {
+    pub queue_capacity: u64,
+    pub max_media_bytes: u64,
+}
+
+pub fn IoTransferLimits.new(queue_capacity: u64, max_media_bytes: u64) -> IoTransferLimits {
+    IoTransferLimits { queue_capacity, max_media_bytes }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IoEndpointCapabilities {
+    pub formats: Vec<IoFormat>,
+    pub clocks: Vec<IoClockCapability>,
+    pub memory_domains: Vec<u64>,
+    pub transfer: IoTransferLimits,
+}
+
+pub fn IoEndpointCapabilities.supports(c: IoEndpointCapabilities, options: IoOpenOptions) -> bool {
+    let format_ok = 0 < c.formats.len() && format_list_supports(c.formats, options.format)
+    let clock_ok = clock_list_has(c.clocks, options.clock_domain)
+    let memory_ok = list_has_u64(c.memory_domains, options.memory_domain)
+    format_ok && clock_ok && memory_ok && options.queue_capacity <= c.transfer.queue_capacity
+}
+
+priv fn format_list_supports(formats: Vec<IoFormat>, required: IoFormat) -> bool {
+    for f in formats {
+        if f.supports(required) { return true }
+    }
+    false
+}
+
+priv fn clock_list_has(clocks: Vec<IoClockCapability>, domain: u64) -> bool {
+    for c in clocks {
+        if c.domain == domain { return true }
+    }
+    false
+}
+
+priv fn list_has_u64(xs: Vec<u64>, needle: u64) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IoSourceDescriptor {
+    pub id: u64,
+    pub device_id: u64,
+    pub stable_key: str,
+    pub name: str,
+    pub capabilities: IoEndpointCapabilities,
+    pub permission: IoPermissionState,
+    pub driver: IoDriverState,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IoSinkDescriptor {
+    pub id: u64,
+    pub device_id: u64,
+    pub name: str,
+    pub capabilities: IoEndpointCapabilities,
+    pub permission: IoPermissionState,
+    pub driver: IoDriverState,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum IoSignalLossPolicy {
+    Hold
+    Slate
+    Stop
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IoOpenOptions {
+    pub format: IoFormat,
+    pub clock_domain: u64,
+    pub memory_domain: u64,
+    pub queue_capacity: u64,
+    pub signal_loss: IoSignalLossPolicy,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum IoLifecycleState {
+    Closed
+    Open
+    Running
+    Lost
+    Recovering
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum IoEndpointHealthState {
+    Healthy
+    Degraded
+    SignalLost
+    Failed
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IoEndpointHealth {
+    pub state: IoEndpointHealthState,
+    pub detail: Option<str>,
+    pub remediation: Option<IoRemediation>,
+}
+
+pub fn IoEndpointHealth.healthy() -> IoEndpointHealth {
+    IoEndpointHealth { state: .Healthy, detail: .None, remediation: .None }
+}
+
+pub fn IoEndpointHealth.is_usable(h: IoEndpointHealth) -> bool {
+    h.state is .Healthy | .Degraded
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IoDiscoverySnapshot {
+    pub generation: u64,
+    pub sources: Vec<IoSourceDescriptor>,
+    pub sinks: Vec<IoSinkDescriptor>,
+}
+
+@derive(Eq, Show)
+pub enum IoDiscoveryEventKind {
+    SourceAdded(IoSourceDescriptor)
+    SourceUpdated(IoSourceDescriptor)
+    SourceRemoved(u64)
+    SinkAdded(IoSinkDescriptor)
+    SinkUpdated(IoSinkDescriptor)
+    SinkRemoved(u64)
+}
+
+@derive(Eq, Show)
+pub struct IoDiscoveryEvent {
+    pub generation: u64,
+    pub kind: IoDiscoveryEventKind,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum IoFallbackKind {
+    Hold
+    Slate
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IoMedia {
+    pub timing: IoMediaTiming,
+    pub bytes: Vec<u8>,
+}
+
+pub fn IoMedia.new(timing: IoMediaTiming, bytes: Vec<u8>) -> IoMedia {
+    IoMedia { timing, bytes: bytes.clone() }
+}
+
+pub fn IoMedia.byte_len(m: IoMedia) -> u64 {
+    m.bytes.len()
+}
+
+@derive(Eq, Show)
+pub enum IoMediaTransfer {
+    Live(IoMedia)
+    Fallback { kind: IoFallbackKind, media: IoMedia }
+}
+
+@derive(Eq, Show)
+pub enum IoError {
+    InvalidState { operation: str, state: IoLifecycleState }
+    StaleHandle { handle: u64, generation: u64 }
+    StaleGeneration { expected: u64, actual: u64 }
+    UnknownEndpoint { id: u64 }
+    UnsupportedFormat
+    UnsupportedClock
+    UnsupportedMemoryDomain
+    QueueCapacityUnsupported { requested: u64, maximum: u64 }
+    PermissionDenied { remediation: IoRemediation }
+    DriverUnavailable { remediation: IoRemediation }
+    EndpointUnavailable { remediation: IoRemediation }
+    SignalLost { policy: IoSignalLossPolicy }
+    MediaTooLarge { actual: u64, maximum: u64 }
+    MalformedTimestamp { error: IoTimestampError }
+    AdapterFailure { detail: str, remediation: Option<IoRemediation> }
+    QueueFull
+    NotSupported { what: str }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct IoHandle {
+    pub id: u64,
+    pub generation: u64,
+}
+
+pub fn IoHandle.new(id: u64, generation: u64) -> IoHandle {
+    IoHandle { id, generation }
+}
+
+@derive(Eq, Show)
+pub enum IoDeliveryStatus {
+    Accepted
+    QueueFull
+    Failed { error: IoError }
+}
+
+@derive(Eq, Show)
+pub struct IoSinkOutcome {
+    pub sink_id: u64,
+    pub status: IoDeliveryStatus,
+}
+
+// Validates an open request against advertised capabilities, permission, and
+// driver state. The check order matches the Rust contract: permission, driver,
+// format, clock, memory domain, queue capacity.
+pub fn io_validate_open(
+    capabilities: IoEndpointCapabilities,
+    permission: IoPermissionState,
+    driver: IoDriverState,
+    options: IoOpenOptions,
+) -> IoClockCapability fails { IoError } {
+    let perm_rem = permission.remediation()
+    if perm_rem is .Some(remediation) {
+        fail IoError.PermissionDenied { remediation }
+    }
+    let driver_rem = driver.remediation()
+    if driver_rem is .Some(remediation) {
+        fail IoError.DriverUnavailable { remediation }
+    }
+    if !format_list_supports(capabilities.formats, options.format) {
+        fail IoError.UnsupportedFormat
+    }
+    let clock = find_clock(capabilities.clocks, options.clock_domain)?
+    if !list_has_u64(capabilities.memory_domains, options.memory_domain) {
+        fail IoError.UnsupportedMemoryDomain
+    }
+    if options.queue_capacity > capabilities.transfer.queue_capacity {
+        fail IoError.QueueCapacityUnsupported {
+            requested: options.queue_capacity,
+            maximum: capabilities.transfer.queue_capacity,
+        }
+    }
+    clock
+}
+
+priv fn find_clock(clocks: Vec<IoClockCapability>, domain: u64) -> IoClockCapability fails { IoError } {
+    for c in clocks {
+        if c.domain == domain { return c }
+    }
+    fail IoError.UnsupportedClock
+}
+
+pub fn io_validate_media(m: IoMedia, maximum: u64) -> () fails { IoError } {
+    let actual = m.bytes.len()
+    if actual > maximum {
+        fail IoError.MediaTooLarge { actual, maximum }
+    }
+}
+
+pub fn io_invalid_state(operation: str, state: IoLifecycleState) -> IoError {
+    IoError.InvalidState { operation: operation.clone(), state }
+}

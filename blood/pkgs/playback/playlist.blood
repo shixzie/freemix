@@ -1,0 +1,690 @@
+namespace freemix.playback
+
+/// Most items one playlist controller holds.
+pub const MAX_PLAYLIST_ITEMS: u64 = 256
+/// Longest transition between two items, in output frames.
+pub const MAX_PLAYLIST_TRANSITION_FRAMES: u64 = 600
+/// Default transition length in output frames.
+pub const DEFAULT_PLAYLIST_TRANSITION_FRAMES: u64 = 15
+
+/// How one item gives way to the next.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PlaylistTransitionKind { Cut, Fade, Dip, Wipe }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PlaylistTransition {
+    pub kind: PlaylistTransitionKind,
+    pub duration_frames: u64,
+}
+
+pub const PLAYLIST_TRANSITION_CUT: PlaylistTransition = PlaylistTransition {
+    kind: .Cut,
+    duration_frames: DEFAULT_PLAYLIST_TRANSITION_FRAMES,
+}
+
+pub fn PlaylistTransition.is_valid(t: PlaylistTransition) -> bool {
+    t.duration_frames >= 1 && t.duration_frames <= MAX_PLAYLIST_TRANSITION_FRAMES
+}
+
+/// Frames the two items are composited for: zero for a cut.
+pub fn PlaylistTransition.blend_frames(t: PlaylistTransition) -> u64 {
+    match t.kind {
+        .Cut => 0,
+        _ => t.duration_frames,
+    }
+}
+
+/// Incoming weight on the `step`th composited frame (1..=duration_frames):
+/// `step * 10_000 / (duration_frames + 1)`, or 10_000 after the blend / cut.
+pub fn PlaylistTransition.mix_basis_points(t: PlaylistTransition, step: u64) -> u16 {
+    let frames = t.blend_frames()
+    if frames == 0 || step > frames { return 10_000 }
+    let mix = std.num.min<u64>(step, frames) * 10_000 / (frames + 1)
+    std.num.min<u64>(mix, 10_000).to_u16()
+}
+
+/// When an item starts playing.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PlaylistTrigger {
+    /// Automatically starts when the playlist is loaded.
+    OnLoad,
+    /// Starts when a predecessor ends or a transition cuts to it.
+    OnTransition,
+    /// Waits for an explicit play / next / skip.
+    Manual,
+}
+
+/// The media kind of one playlist item.
+@derive(Eq, Show, std.Json)
+pub enum PlaylistItemKind {
+    FileClip { clip_id: ClipId }
+    ImageSequence { clip_id: ClipId }
+    ImageFolder { folder: str, frame_count: u64 }
+    Still { clip_id: ClipId }
+    Title { text: str }
+}
+
+pub fn PlaylistItemKind.token(k: PlaylistItemKind) -> str {
+    match k {
+        .FileClip { .. } => "clip",
+        .ImageSequence { .. } => "sequence",
+        .ImageFolder { .. } => "folder",
+        .Still { .. } => "still",
+        .Title { .. } => "title",
+    }
+}
+
+/// One ordered playlist item.
+@derive(Eq, Show, std.Json)
+pub struct PlaylistItem {
+    pub id: ListItemId,
+    pub kind: PlaylistItemKind,
+    /// Exact played duration in nanoseconds; always >= 1.
+    pub duration_ns: u64,
+    pub transition: PlaylistTransition,
+    pub trigger: PlaylistTrigger,
+    pub loop_item: bool,
+    pub fade_in_frames: u64,
+    pub fade_out_frames: u64,
+}
+
+pub fn PlaylistItem.new(id: ListItemId, kind: PlaylistItemKind, duration_ns: u64) -> PlaylistItem {
+    PlaylistItem {
+        id,
+        kind: kind.clone(),
+        duration_ns,
+        transition: PLAYLIST_TRANSITION_CUT,
+        trigger: .Manual,
+        loop_item: false,
+        fade_in_frames: 0,
+        fade_out_frames: 0,
+    }
+}
+
+pub fn PlaylistItem.with_transition(item: PlaylistItem, transition: PlaylistTransition) -> PlaylistItem {
+    let out = item.clone()
+    out.transition = transition
+    out
+}
+
+pub fn PlaylistItem.with_trigger(item: PlaylistItem, trigger: PlaylistTrigger) -> PlaylistItem {
+    let out = item.clone()
+    out.trigger = trigger
+    out
+}
+
+pub fn PlaylistItem.with_loop_item(item: PlaylistItem, looping: bool) -> PlaylistItem {
+    let out = item.clone()
+    out.loop_item = looping
+    out
+}
+
+pub fn PlaylistItem.with_fade(item: PlaylistItem, fade_in_frames: u64, fade_out_frames: u64) -> PlaylistItem {
+    let out = item.clone()
+    out.fade_in_frames = fade_in_frames
+    out.fade_out_frames = fade_out_frames
+    out
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PlaylistMode {
+    /// Items hold on their last frame until the operator steps.
+    Manual,
+    /// Advance to the next item on end; finish after the last item.
+    AutoNext,
+    /// Advance and wrap past the last item, incrementing the cycle.
+    LoopPlaylist,
+    /// Deterministic seeded shuffle order; reshuffles on each wrap.
+    Shuffle { seed: u64 },
+    /// Advance through items but freeze on the final item when it ends.
+    HoldLast,
+}
+
+pub fn PlaylistMode.auto_advances(mode: PlaylistMode) -> bool {
+    match mode {
+        .Manual => false,
+        .AutoNext | .LoopPlaylist | .Shuffle { .. } | .HoldLast => true,
+    }
+}
+
+pub fn PlaylistMode.wraps(mode: PlaylistMode) -> bool {
+    match mode {
+        .LoopPlaylist | .Shuffle { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn PlaylistMode.seed(mode: PlaylistMode) -> Option<u64> {
+    match mode {
+        .Shuffle { seed } => .Some(seed),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PlaylistRuntimeState {
+    Idle,
+    PlayingItem { position: u64, item: ListItemId },
+    Paused { position: u64, item: ListItemId },
+    Finished,
+}
+
+pub fn PlaylistRuntimeState.is_playing(state: PlaylistRuntimeState) -> bool {
+    match state {
+        .PlayingItem { .. } => true,
+        _ => false,
+    }
+}
+
+/// Fade-in/out weight of an item at `elapsed_frames` of `total_frames`,
+/// in basis points (10_000 = fully visible).
+pub fn fade_weight_basis_points(item: PlaylistItem, elapsed_frames: u64, total_frames: u64) -> u16 {
+    let weight: u64 = 10_000
+    if item.fade_in_frames > 0 && elapsed_frames < item.fade_in_frames {
+        let ramp = std.num.min<u64>(10_000, elapsed_frames.saturating_mul(10_000) / item.fade_in_frames)
+        if ramp < weight { weight = ramp }
+    }
+    if item.fade_out_frames > 0 && total_frames > item.fade_out_frames {
+        let fade_start = total_frames - item.fade_out_frames
+        if elapsed_frames >= fade_start {
+            let into = elapsed_frames - fade_start
+            let drop = std.num.min<u64>(10_000, into.saturating_mul(10_000) / item.fade_out_frames)
+            let weight2 = 10_000 - drop
+            if weight2 < weight { weight = weight2 }
+        }
+    }
+    std.num.min<u64>(weight, 10_000).to_u16()
+}
+
+@derive(Eq, Show, std.Json)
+pub enum PlaylistItemError {
+    Empty
+    TooManyItems { count: u64, max: u64 }
+    DuplicateItem { item: ListItemId }
+    ZeroDuration { item: ListItemId }
+    InvalidTransition { item: ListItemId, frames: u64 }
+    UnknownItem { item: ListItemId }
+    IndexOutOfRange { index: u64, len: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum PlaylistEvent {
+    ItemStarted { item: ListItemId, position: u64 }
+    ItemEnded { item: ListItemId }
+    ItemLooped { item: ListItemId, count: u64 }
+    PlaylistLooped { cycle: u64 }
+    PlaylistFinished
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlaylistTick {
+    pub elapsed_ns: u64,
+    pub position_ns: u64,
+    pub item_elapsed_ns: u64,
+    pub item: Option<ListItemId>,
+    pub cycle: u64,
+    pub state: PlaylistRuntimeState,
+    pub events: Vec<PlaylistEvent>,
+}
+
+pub struct PlaylistController {
+    items: Vec<PlaylistItem>,
+    mode: PlaylistMode,
+    explicit_order: Option<Vec<ListItemId>>,
+    order: Vec<u64>,
+    cycle: u64,
+    state: PlaylistRuntimeState,
+    position_ns: u64,
+    item_loops: u64,
+}
+
+pub fn PlaylistController.new(items: Vec<PlaylistItem>, mode: PlaylistMode) -> PlaylistController fails { PlaylistItemError } {
+    if items.len() == 0 { fail PlaylistItemError.Empty }
+    if items.len() > MAX_PLAYLIST_ITEMS {
+        fail PlaylistItemError.TooManyItems { count: items.len(), max: MAX_PLAYLIST_ITEMS }
+    }
+    let seen: Vec<ListItemId> = []
+    for item in items {
+        for previous in seen {
+            if previous == item.id { fail PlaylistItemError.DuplicateItem { item: item.id } }
+        }
+        seen.push(item.id)
+        if item.duration_ns == 0 { fail PlaylistItemError.ZeroDuration { item: item.id } }
+        if !item.transition.is_valid() {
+            fail PlaylistItemError.InvalidTransition { item: item.id, frames: item.transition.duration_frames }
+        }
+    }
+    let order = playlist_order(items.len(), mode, 0)
+    let first_id = items[order[0]].id
+    let state = if items[order[0]].trigger == .OnLoad {
+        PlaylistRuntimeState.PlayingItem { position: 0, item: first_id }
+    } else {
+        PlaylistRuntimeState.Idle
+    }
+    PlaylistController {
+        items: items.clone(),
+        mode,
+        explicit_order: Option.None,
+        order,
+        cycle: 0,
+        state,
+        position_ns: 0,
+        item_loops: 0,
+    }
+}
+
+priv fn playlist_order(len: u64, mode: PlaylistMode, cycle: u64) -> Vec<u64> {
+    match mode.seed() {
+        .Some(seed) => list_play_order(len, Option.Some(seed), cycle),
+        .None => {
+            let identity: Vec<u64> = []
+            let i: u64 = 0
+            while i < len {
+                identity.push(i)
+                i += 1
+            }
+            identity
+        },
+    }
+}
+
+pub fn PlaylistController.items(c: PlaylistController) -> Vec<PlaylistItem> { c.items.clone() }
+
+pub fn PlaylistController.mode(c: PlaylistController) -> PlaylistMode { c.mode }
+
+pub fn PlaylistController.explicit_order(c: PlaylistController) -> Option<Vec<ListItemId>> {
+    c.explicit_order.clone()
+}
+
+pub fn PlaylistController.order(c: PlaylistController) -> Vec<ListItemId> {
+    let out: Vec<ListItemId> = []
+    for index in c.order {
+        out.push(c.items[index].id)
+    }
+    out
+}
+
+pub fn PlaylistController.cycle(c: PlaylistController) -> u64 { c.cycle }
+
+pub fn PlaylistController.state(c: PlaylistController) -> PlaylistRuntimeState { c.state }
+
+pub fn PlaylistController.position_ns(c: PlaylistController) -> u64 { c.position_ns }
+
+pub fn PlaylistController.item_loops(c: PlaylistController) -> u64 { c.item_loops }
+
+pub fn PlaylistController.position(c: PlaylistController) -> Option<u64> {
+    match c.state {
+        .PlayingItem { position, .. } => .Some(position),
+        .Paused { position, .. } => .Some(position),
+        _ => .None,
+    }
+}
+
+pub fn PlaylistController.current_item(c: PlaylistController) -> Option<PlaylistItem> {
+    let item_id: Option<ListItemId> = match c.state {
+        .PlayingItem { item, .. } => Option.Some(item),
+        .Paused { item, .. } => Option.Some(item),
+        _ => Option.None,
+    }
+    match item_id {
+        .Some(id) => c.item(id),
+        .None => .None,
+    }
+}
+
+pub fn PlaylistController.item(c: PlaylistController, id: ListItemId) -> Option<PlaylistItem> {
+    for item in c.items {
+        if item.id == id { return .Some(item.clone()) }
+    }
+    .None
+}
+
+priv fn item_index(c: PlaylistController, id: ListItemId) -> Option<u64> {
+    let i: u64 = 0
+    while i < c.items.len() {
+        if c.items[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn recompute_order(mut c: PlaylistController) {
+    match c.explicit_order {
+        .Some(ids) => {
+            let mapped: Vec<u64> = []
+            for id in ids {
+                match item_index(c, id) {
+                    .Some(index) => mapped.push(index),
+                    .None => {},
+                }
+            }
+            c.order = mapped
+        },
+        .None => {
+            c.order = playlist_order(c.items.len(), c.mode, c.cycle)
+        },
+    }
+}
+
+pub fn PlaylistController.set_mode(mut c: PlaylistController, mode: PlaylistMode) {
+    c.mode = mode
+    c.cycle = 0
+    recompute_order(mut c)
+    // Re-anchor the active item in the new order, if it is listed.
+    let current: Option<ListItemId> = match c.state {
+        .PlayingItem { item, .. } => Option.Some(item),
+        .Paused { item, .. } => Option.Some(item),
+        _ => Option.None,
+    }
+    match current {
+        .Some(id) => {
+            let found: Option<u64> = find_order_position(c.order, c.items, id)
+            match found {
+                .Some(position) => {
+                    c.position_ns = 0
+                    c.state = match c.state {
+                        .PlayingItem { .. } => PlaylistRuntimeState.PlayingItem { position, item: id },
+                        _ => PlaylistRuntimeState.Paused { position, item: id },
+                    }
+                },
+                .None => { c.state = .Idle },
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn PlaylistController.set_explicit_order(
+    mut c: PlaylistController,
+    ids: Vec<ListItemId>,
+) -> () fails { PlaylistItemError } {
+    if ids.len() == 0 { fail PlaylistItemError.Empty }
+    let seen: Vec<ListItemId> = []
+    for id in ids {
+        match item_index(c, id) {
+            .Some(_) => {},
+            .None => fail PlaylistItemError.UnknownItem { item: id },
+        }
+        for previous in seen {
+            if previous == id { fail PlaylistItemError.DuplicateItem { item: id } }
+        }
+        seen.push(id)
+    }
+    c.explicit_order = Option.Some(ids.clone())
+    recompute_order(mut c)
+    let current: Option<ListItemId> = match c.state {
+        .PlayingItem { item, .. } => Option.Some(item),
+        .Paused { item, .. } => Option.Some(item),
+        _ => Option.None,
+    }
+    match current {
+        .Some(id) => {
+            match find_order_position(c.order, c.items, id) {
+                .Some(position) => {
+                    c.state = match c.state {
+                        .PlayingItem { .. } => PlaylistRuntimeState.PlayingItem { position, item: id },
+                        _ => PlaylistRuntimeState.Paused { position, item: id },
+                    }
+                },
+                .None => { c.state = .Idle },
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn PlaylistController.clear_explicit_order(mut c: PlaylistController) {
+    c.explicit_order = Option.None
+    recompute_order(mut c)
+}
+
+priv fn find_order_position(order: Vec<u64>, items: Vec<PlaylistItem>, id: ListItemId) -> Option<u64> {
+    let i: u64 = 0
+    while i < order.len() {
+        if items[order[i]].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn PlaylistController.start(mut c: PlaylistController) -> PlaylistRuntimeState {
+    if c.order.len() == 0 { return c.state }
+    let id = c.items[c.order[0]].id
+    c.position_ns = 0
+    c.item_loops = 0
+    c.state = PlaylistRuntimeState.PlayingItem { position: 0, item: id }
+    c.state
+}
+
+pub fn PlaylistController.play(mut c: PlaylistController) -> PlaylistRuntimeState {
+    match c.state {
+        .PlayingItem { .. } => {},
+        .Paused { position, item } => {
+            c.state = PlaylistRuntimeState.PlayingItem { position, item }
+        },
+        .Idle | .Finished => {
+            let _ = c.start()
+        },
+    }
+    c.state
+}
+
+pub fn PlaylistController.pause(mut c: PlaylistController) -> PlaylistRuntimeState {
+    match c.state {
+        .PlayingItem { position, item } => {
+            c.state = PlaylistRuntimeState.Paused { position, item }
+        },
+        _ => {},
+    }
+    c.state
+}
+
+pub fn PlaylistController.stop(mut c: PlaylistController) -> PlaylistRuntimeState {
+    c.state = PlaylistRuntimeState.Idle
+    c.position_ns = 0
+    c.item_loops = 0
+    c.state
+}
+
+pub fn PlaylistController.next(mut c: PlaylistController) -> bool {
+    match c.state {
+        .Idle => {
+            if c.order.len() == 0 { return false }
+            let _ = c.start()
+            return true
+        },
+        .Finished => return false,
+        .PlayingItem { position, .. } => {
+            if position + 1 < c.order.len() {
+                let next_pos = position + 1
+                c.position_ns = 0
+                c.item_loops = 0
+                let id = c.items[c.order[next_pos]].id
+                c.state = PlaylistRuntimeState.PlayingItem { position: next_pos, item: id }
+                return true
+            }
+            if c.mode.wraps() {
+                c.cycle += 1
+                recompute_order(mut c)
+                c.position_ns = 0
+                c.item_loops = 0
+                let id = c.items[c.order[0]].id
+                c.state = PlaylistRuntimeState.PlayingItem { position: 0, item: id }
+                return true
+            }
+            false
+        },
+        .Paused { position, .. } => {
+            if position + 1 < c.order.len() {
+                let next_pos = position + 1
+                c.position_ns = 0
+                c.item_loops = 0
+                let id = c.items[c.order[next_pos]].id
+                c.state = PlaylistRuntimeState.PlayingItem { position: next_pos, item: id }
+                return true
+            }
+            if c.mode.wraps() {
+                c.cycle += 1
+                recompute_order(mut c)
+                c.position_ns = 0
+                c.item_loops = 0
+                let id = c.items[c.order[0]].id
+                c.state = PlaylistRuntimeState.PlayingItem { position: 0, item: id }
+                return true
+            }
+            false
+        },
+    }
+}
+
+pub fn PlaylistController.previous(mut c: PlaylistController) -> bool {
+    match c.state {
+        .Idle | .Finished => false,
+        .PlayingItem { position, .. } | .Paused { position, .. } => {
+            if position > 0 {
+                let previous = position - 1
+                c.position_ns = 0
+                c.item_loops = 0
+                let id = c.items[c.order[previous]].id
+                c.state = PlaylistRuntimeState.PlayingItem { position: previous, item: id }
+                true
+            } else if c.mode.wraps() && c.order.len() > 0 {
+                c.position_ns = 0
+                c.item_loops = 0
+                let last = c.order.len() - 1
+                let id = c.items[c.order[last]].id
+                c.state = PlaylistRuntimeState.PlayingItem { position: last, item: id }
+                true
+            } else {
+                false
+            }
+        },
+    }
+}
+
+pub fn PlaylistController.skip_to(mut c: PlaylistController, id: ListItemId) -> () fails { PlaylistItemError } {
+    match find_order_position(c.order, c.items, id) {
+        .Some(position) => {
+            c.position_ns = 0
+            c.item_loops = 0
+            c.state = PlaylistRuntimeState.PlayingItem { position, item: id }
+        },
+        .None => fail PlaylistItemError.UnknownItem { item: id },
+    }
+}
+
+pub fn PlaylistController.apply_load(mut c: PlaylistController) -> bool {
+    match c.state {
+        .PlayingItem { .. } => true,
+        _ => {
+            let first = c.items[c.order[0]]
+            if first.trigger == .OnLoad {
+                let _ = c.start()
+                true
+            } else {
+                false
+            }
+        },
+    }
+}
+
+priv fn activate_playing(mut c: PlaylistController, position: u64, mut events: Vec<PlaylistEvent>) {
+    let id = c.items[c.order[position]].id
+    c.position_ns = 0
+    c.item_loops = 0
+    c.state = PlaylistRuntimeState.PlayingItem { position, item: id }
+    events.push(PlaylistEvent.ItemStarted { item: id, position })
+}
+
+pub fn PlaylistController.tick(mut c: PlaylistController, elapsed_ns: u64) -> PlaylistTick {
+    let events: Vec<PlaylistEvent> = []
+    let current_item: Option<ListItemId> = match c.state {
+        .PlayingItem { item, .. } => Option.Some(item),
+        .Paused { item, .. } => Option.Some(item),
+        _ => Option.None,
+    }
+    match c.state {
+        .PlayingItem { .. } => {},
+        _ => {
+            return PlaylistTick {
+                elapsed_ns: 0,
+                position_ns: c.position_ns,
+                item_elapsed_ns: c.position_ns,
+                item: current_item,
+                cycle: c.cycle,
+                state: c.state,
+                events,
+            }
+        },
+    }
+    let remaining: u64 = elapsed_ns
+    let steps: u64 = 0
+    while remaining > 0 && steps < 100_000 {
+        steps += 1
+        let (pos, item_id) = match c.state {
+            .PlayingItem { position, item } => (position, item),
+            _ => break,
+        }
+        let item = c.items[c.order[pos]]
+        if c.position_ns >= item.duration_ns {
+            c.position_ns = item.duration_ns
+            // Zero room: fall through to progression below.
+        }
+        let room = item.duration_ns - c.position_ns
+        if remaining < room {
+            c.position_ns += remaining
+            remaining = 0
+        } else {
+            remaining -= room
+            c.position_ns = item.duration_ns
+            events.push(PlaylistEvent.ItemEnded { item: item_id })
+            if item.loop_item {
+                c.item_loops += 1
+                c.position_ns = 0
+                events.push(PlaylistEvent.ItemLooped { item: item_id, count: c.item_loops })
+                if remaining == 0 { break }
+            } else {
+                let next_pos = pos + 1
+                if next_pos < c.order.len() && c.mode != .Manual {
+                    activate_playing(mut c, next_pos, mut events)
+                    if remaining == 0 { break }
+                } else if next_pos >= c.order.len() && c.mode.wraps() {
+                    c.cycle += 1
+                    recompute_order(mut c)
+                    events.push(PlaylistEvent.PlaylistLooped { cycle: c.cycle })
+                    activate_playing(mut c, 0, mut events)
+                    if remaining == 0 { break }
+                } else if c.mode == .Manual {
+                    c.state = PlaylistRuntimeState.Paused { position: pos, item: item_id }
+                    break
+                } else {
+                    c.state = PlaylistRuntimeState.Finished
+                    events.push(PlaylistEvent.PlaylistFinished)
+                    remaining = 0
+                    break
+                }
+            }
+        }
+    }
+    let item_after: Option<ListItemId> = match c.state {
+        .PlayingItem { item, .. } => Option.Some(item),
+        .Paused { item, .. } => Option.Some(item),
+        _ => Option.None,
+    }
+    PlaylistTick {
+        elapsed_ns,
+        position_ns: c.position_ns,
+        item_elapsed_ns: c.position_ns,
+        item: item_after,
+        cycle: c.cycle,
+        state: c.state,
+        events,
+    }
+}
+
+pub fn PlaylistController.transition_mix(c: PlaylistController, step: u64) -> u16 {
+    match c.current_item() {
+        .Some(item) => item.transition.mix_basis_points(step),
+        .None => 10_000,
+    }
+}

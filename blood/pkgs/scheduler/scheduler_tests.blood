@@ -1,0 +1,477 @@
+/// Tests and verify models for `freemix.scheduler`.
+namespace freemix.scheduler
+
+test "scheduler: action queue orders by frame then insertion and supersedes atomically" {
+    let q = ActionQueue.new<u64>()
+    assert q.len() == 0 && q.is_empty()
+    let a = q.schedule(FrameNumber.new(2), 20u64)?
+    let b = q.schedule(FrameNumber.new(1), 10u64)?
+    let c = q.schedule(FrameNumber.new(2), 21u64)?
+    assert a.get() == 1 && b.get() == 2 && c.get() == 3
+    assert q.len() == 3
+    let (d, old) = q.supersede(b, FrameNumber.new(2), 11u64)?
+    assert d.get() == 4
+    assert old.id.get() == 2 && old.target_frame.get() == 1 && old.action == 10u64
+    assert q.len() == 3
+    let due = q.drain_due(FrameNumber.new(2))
+    assert due.len() == 3
+    assert due[0].id.get() == 1 && due[0].action == 20u64
+    assert due[1].id.get() == 3 && due[1].action == 21u64
+    assert due[2].id.get() == 4 && due[2].action == 11u64
+    assert q.is_empty()
+    let e = q.schedule(FrameNumber.new(5), 50u64)?
+    assert q.cancel(e) is .Some
+    assert q.cancel(e) is .None
+    assert try { let _ = q.supersede(ActionId.new(999), FrameNumber.new(5), 1u64)?; false }
+        catch { ActionError.UnknownAction(_) => true, _ => false }
+    let exhausted = ActionQueue.new<u64>()
+    exhausted.next_sequence = std.u64.MAX
+    assert try { let _ = exhausted.schedule(FrameNumber.new(1), 1u64)?; false }
+        catch { ActionError.SequenceExhausted => true, _ => false }
+    let kept = ActionQueue.new<u64>()
+    let first = kept.schedule(FrameNumber.new(4), 7u64)?
+    kept.next_sequence = std.u64.MAX
+    assert try { let _ = kept.supersede(first, FrameNumber.new(5), 8u64)?; false }
+        catch { ActionError.SequenceExhausted => true, _ => false }
+    assert kept.len() == 1
+}
+
+test "scheduler: pacer deadlines are exact and monotonic" {
+    let pacer = FramePacer.new(freemix.types.FPS_2997, 0)
+    assert pacer.frame_rate() == freemix.types.FPS_2997
+    assert pacer.next_frame().get() == 0
+    assert pacer.next_deadline()?.at_ns == 0
+    assert pacer.deadline_for(FrameNumber.new(1))?.at_ns == 33_366_666
+    assert pacer.deadline_for(FrameNumber.new(2))?.at_ns == 66_733_333
+    assert pacer.deadline_for(FrameNumber.new(1_000))?.at_ns == 33_366_666_666
+    let consumed = pacer.advance()?
+    assert consumed.frame.get() == 0 && pacer.next_frame().get() == 1
+    assert pacer.advance()?.at_ns == 33_366_666
+    assert pacer.next_frame().get() == 2
+    let restored = FramePacer.restore(freemix.types.FPS_25, 100, FrameNumber.new(4))?
+    assert restored.next_deadline()?.at_ns == 100 + 160_000_000
+    let huge_rate = freemix.types.FrameRate { num: std.u64.MAX, den: 1 }
+    assert try { let _ = FramePacer.restore(huge_rate, 0, FrameNumber.new(std.u64.MAX))?; false }
+        catch { PacingError.FrameNumberExhausted => true, _ => false }
+    assert try { let _ = pacer.deadline_for(FrameNumber.new(std.u64.MAX))?; false }
+        catch { PacingError.DeadlineOverflow => true, _ => false }
+    verify.property(.{ seed: 77, trials: 100 }) { mut t =>
+        let a = t.uint_span(0, 100_000)
+        let b = t.uint_span(a + 1, 100_001)
+        let p = FramePacer.new(freemix.types.FPS_2997, 17)
+        let da = p.deadline_for(FrameNumber.new(a))?
+        let db = p.deadline_for(FrameNumber.new(b))?
+        db.at_ns > da.at_ns
+    }
+}
+
+test "scheduler: plan generations supersede, cancel, and activate on boundary" {
+    let manager = PlanManager.new(PlanGeneration.new(1), 10u64)
+    assert manager.generation().get() == 1
+    assert manager.current() == 10u64
+    assert !manager.has_pending()
+    let p1 = manager.schedule(PlanGeneration.new(2), FrameNumber.new(3), 20u64)?
+    assert p1 is .None
+    assert manager.has_pending()
+    assert manager.pending_generation() is .Some
+    assert manager.pending_target() is .Some
+    let p2 = manager.schedule(PlanGeneration.new(3), FrameNumber.new(4), 30u64)?
+    assert p2 is .Some
+    assert try { let _ = manager.schedule(PlanGeneration.new(3), FrameNumber.new(5), 40u64)?; false }
+        catch { PlanError.StaleGeneration { .. } => true, _ => false }
+    let cancelled = manager.cancel_pending()
+    assert cancelled is .Some
+    assert !manager.has_pending()
+    let _ = manager.schedule(PlanGeneration.new(4), FrameNumber.new(2), 40u64)?
+    assert manager.advance_boundary(FrameNumber.new(0))? is .None
+    assert manager.advance_boundary(FrameNumber.new(1))? is .None
+    let activation = manager.advance_boundary(FrameNumber.new(2))?
+    assert activation is .Some
+    let act = match activation {
+        .Some(a) => a,
+        .None => { assert false; return }
+    }
+    assert act.previous_generation.get() == 1
+    assert act.generation.get() == 4
+    assert act.target_frame.get() == 2
+    assert act.activated_frame.get() == 2
+    assert manager.generation().get() == 4
+    assert manager.current() == 40u64
+    assert try { let _ = manager.advance_boundary(FrameNumber.new(2))?; false }
+        catch { PlanError.NonMonotonicBoundary { .. } => true, _ => false }
+    assert try { let _ = manager.schedule(PlanGeneration.new(5), FrameNumber.new(2), 50u64)?; false }
+        catch { PlanError.BoundaryNotFuture { .. } => true, _ => false }
+}
+
+test "scheduler: bounded queues honor drop-oldest, drop-newest, and block-producer" {
+    let oldest = BoundedQueue.new<u64>(2, QueuePolicy.DropOldest)?
+    assert oldest.capacity() == 2 && oldest.is_empty()
+    let r1 = oldest.push(1u64)
+    assert r1 is .Ok
+    let r2 = oldest.push(2u64)
+    assert r2 is .Ok
+    let r3 = oldest.push(3u64)
+    let r3_dropped = match r3 { .Ok(p) => p.dropped(), .Err(_) => false }
+    assert r3_dropped
+    assert oldest.pop() == .Some(2u64)
+    assert oldest.pop() == .Some(3u64)
+    assert oldest.pop() is .None
+    let newest = BoundedQueue.new<u64>(1, QueuePolicy.DropNewest)?
+    let n1 = newest.push(10u64)
+    assert n1 is .Ok
+    let n2 = newest.push(20u64)
+    let dropped_value = match n2 { .Ok(.DroppedNewest(v)) => v, _ => 0u64 }
+    assert dropped_value == 20u64
+    assert newest.pop() == .Some(10u64)
+    let blocked = BoundedQueue.new<u64>(1, QueuePolicy.BlockProducer)?
+    let _ = blocked.push(5u64)
+    let rejected = blocked.push(6u64)
+    let would_block = match rejected {
+        .Err(.WouldBlock(v)) => v,
+        _ => 0u64
+    }
+    assert would_block == 6u64
+    assert try { let _ = BoundedQueue.new<u64>(0, QueuePolicy.DropOldest)?; false }
+        catch { QueueConfigError.ZeroCapacity => true, _ => false }
+    let inputs = InputQueues.new<u64, u64>()
+    inputs.register(1u64, 2, QueuePolicy.DropOldest)?
+    inputs.register(2u64, 1, QueuePolicy.DropNewest)?
+    assert try { let _ = inputs.register(1u64, 2, QueuePolicy.DropOldest)?; false }
+        catch { QueueConfigError.DuplicateInput => true, _ => false }
+    let pushed = inputs.push(1u64, 7u64)
+    assert pushed is .Ok
+    assert inputs.len(1u64) == .Some(1u64)
+    assert inputs.len(9u64) is .None
+    let unknown = inputs.push(9u64, 8u64)
+    let unknown_value = match unknown { .Err(.UnknownInput(v)) => v, _ => 0u64 }
+    assert unknown_value == 8u64
+    assert inputs.pop(1u64) == .Some(7u64)
+    assert inputs.pop(1u64) is .None
+}
+
+test "scheduler: frame scheduler ticks, actions, plans, queues, and telemetry" {
+    let sched: FrameScheduler<u64, u64, u64, u64> = FrameScheduler.new(freemix.types.FPS_25, 0, PlanGeneration.new(1), 100u64)
+    assert sched.pacer().next_frame().get() == 0
+    assert sched.plan_generation().get() == 1
+    sched.schedule_action(FrameNumber.new(1), 11u64)?
+    sched.schedule_action(FrameNumber.new(0), 10u64)?
+    sched.schedule_plan(PlanGeneration.new(2), FrameNumber.new(2), 200u64)?
+    sched.register_input(7u64, 1, QueuePolicy.DropOldest)?
+    let _ = sched.push_frame(7u64, 1000u64)
+    let drop = sched.push_frame(7u64, 1001u64)
+    let drop_ok = match drop { .Ok(p) => p.dropped(), .Err(_) => false }
+    assert drop_ok
+    assert sched.telemetry().dropped_frames == 1
+    assert sched.input_depth(7u64) == .Some(1u64)
+    assert sched.pop_frame(7u64) == .Some(1001u64)
+    let t0 = sched.tick(0)?
+    assert t0.deadline.frame.get() == 0 && t0.deadline.at_ns == 0
+    assert !t0.late && t0.plan_generation.get() == 1 && t0.plan == 100u64
+    assert t0.actions.len() == 1 && t0.actions[0].action == 10u64
+    assert t0.activation is .None
+    assert try { let _ = sched.tick(39_999_999)?; 0u64 } catch { TickError.TooEarly { .. } => 1u64, _ => 0u64 } == 1
+    let t1 = sched.tick(40_000_000)?
+    assert t1.deadline.frame.get() == 1 && t1.actions.len() == 1 && t1.actions[0].action == 11u64
+    assert !t1.late
+    let t2 = sched.tick(40_000_001 + 80_000_000)?
+    assert t2.deadline.frame.get() == 2 && t2.late
+    assert t2.activation is .Some
+    assert t2.plan_generation.get() == 2 && t2.plan == 200u64
+    assert sched.telemetry().late_frames == 1
+    assert sched.telemetry().realized_frames == 3
+    let restored: FrameScheduler<u64, u64, u64, u64> = FrameScheduler.restore(freemix.types.FPS_25, 0, FrameNumber.new(10), PlanGeneration.new(5), 500u64)?
+    assert restored.pacer().next_frame().get() == 10
+    assert restored.plan_generation().get() == 5
+    assert try { let _ = restored.schedule_plan(PlanGeneration.new(6), FrameNumber.new(5), 600u64)?; false }
+        catch { PlanError.BoundaryNotFuture { .. } => true, _ => false }
+}
+
+test "scheduler: deterministic fibers pace deadlines, time out, and cancel" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, freemix.clock.SimClockRig } {
+            let ticks = scope {
+                let driver = fork {
+                    let sched: FrameScheduler<u64, u64, u64, u64> = FrameScheduler.new(freemix.types.FPS_25, 0, PlanGeneration.new(1), 1u64)
+                    let count: u64 = 0
+                    for frame in 0..4u64 {
+                        let at = frame * 40_000_000
+                        let _ = freemix.clock.DeadlineProvider.wait_until(at)
+                        let _ = try { std.tasks.sleep(std.time.millis(5))?; true } catch { _ => false }
+                        let now = freemix.clock.ClockSource.now().as_nanos()
+                        let ok = try { let _ = sched.tick(now)?; true } catch { _ => false }
+                        if ok { count += 1 }
+                    }
+                    let telemetry = sched.telemetry()
+                    (count, telemetry.realized_frames)
+                }
+                let timed = fork {
+                    let done = try { std.tasks.sleep(std.time.millis(100))?; true } catch { _ => false }
+                    done
+                }
+                let a = match std.tasks.Task.join(move driver) { .Ok(v) => v, .Err(_) => (0u64, 0u64) }
+                let b = match std.tasks.Task.join(move timed) { .Ok(v) => v, .Err(_) => false }
+                (a, b)
+            }
+            let (pair, timed_ok) = ticks
+            assert timed_ok
+            assert pair.0 == 4u64 && pair.1 == 4u64
+            let timed_out = try {
+                let _ = with_timeout(std.time.millis(5)) {
+                    let done = try { std.tasks.sleep(std.time.seconds(1))?; true } catch { _ => false }
+                    done
+                }
+                false
+            } catch { std.tasks.Timeout {} => true }
+            assert timed_out
+            let src = std.tasks.CancelSource.new()
+            let tok = src.token()
+            let cancelled_observed = scope {
+                let waiter = fork {
+                    tok.wait()
+                    true
+                }
+                let _ = try { std.tasks.sleep(std.time.millis(10))?; true } catch { _ => false }
+                src.cancel()
+                match std.tasks.Task.join(move waiter) { .Ok(v) => v, .Err(_) => false }
+            }
+            std.tasks.CancelSource.close(move src)
+            assert cancelled_observed
+            assert freemix.clock.DeadlineProvider.polls() == 4
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Verify model: plan activation never fires a cancelled or stale generation.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub struct PlanModelState {
+    pub current: u64
+    pub pending: u64
+    pub pending_target: u64
+    pub last_boundary: u64
+    pub has_boundary: bool
+    pub activated: u64
+    pub last_cancelled: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PlanModelAct {
+    Schedule { generation: u64, target: u64 }
+    Cancel
+    Advance { frame: u64 }
+}
+
+@derive(Copy)
+pub struct PlanModel {}
+
+impl verify.Named<PlanModelAct> for PlanModel {
+    fn action_name(_m: Self, a: PlanModelAct) -> str {
+        match a {
+            .Schedule { generation, target } => "schedule ${generation}@${target}"
+            .Cancel => "cancel"
+            .Advance { frame } => "advance ${frame}"
+        }
+    }
+}
+
+impl verify.Model<PlanModelState, PlanModelAct> for PlanModel {
+    fn init(_m: Self, mut out: Vec<PlanModelState>) {
+        out.push(PlanModelState {
+            current: 1u64,
+            pending: 0u64,
+            pending_target: 0u64,
+            last_boundary: 0u64,
+            has_boundary: false,
+            activated: 0u64,
+            last_cancelled: 0u64,
+        })
+    }
+
+    fn actions(_m: Self, s: PlanModelState, mut out: Vec<PlanModelAct>) {
+        let newest = if s.pending != 0 { s.pending } else { s.current }
+        let gen = newest + 1
+        if gen <= 4 {
+            for target in 0..5u64 {
+                let future = !s.has_boundary || target > s.last_boundary
+                if future {
+                    out.push(PlanModelAct.Schedule { generation: gen, target })
+                }
+            }
+        }
+        if s.pending != 0 {
+            out.push(PlanModelAct.Cancel)
+        }
+        let frame_start = if s.has_boundary { s.last_boundary + 1 } else { 0 }
+        for frame in frame_start..5u64 {
+            out.push(PlanModelAct.Advance { frame })
+        }
+    }
+
+    fn step(_m: Self, s: PlanModelState, a: PlanModelAct) -> Option<PlanModelState> {
+        match a {
+            .Schedule { generation, target } => {
+                let newest = if s.pending != 0 { s.pending } else { s.current }
+                if generation <= newest || (s.has_boundary && target <= s.last_boundary) {
+                    return Option.None
+                }
+                Option.Some(PlanModelState {
+                    current: s.current,
+                    pending: generation,
+                    pending_target: target,
+                    last_boundary: s.last_boundary,
+                    has_boundary: s.has_boundary,
+                    activated: s.activated,
+                    last_cancelled: 0u64,
+                })
+            }
+            .Cancel => {
+                if s.pending == 0 {
+                    return Option.None
+                }
+                Option.Some(PlanModelState {
+                    current: s.current,
+                    pending: 0u64,
+                    pending_target: 0u64,
+                    last_boundary: s.last_boundary,
+                    has_boundary: s.has_boundary,
+                    activated: s.activated,
+                    last_cancelled: s.pending,
+                })
+            }
+            .Advance { frame } => {
+                if s.has_boundary && frame <= s.last_boundary {
+                    return Option.None
+                }
+                if s.pending != 0 && s.pending_target <= frame {
+                    Option.Some(PlanModelState {
+                        current: s.pending,
+                        pending: 0u64,
+                        pending_target: 0u64,
+                        last_boundary: frame,
+                        has_boundary: true,
+                        activated: s.pending,
+                        last_cancelled: s.last_cancelled,
+                    })
+                } else {
+                    Option.Some(PlanModelState {
+                        current: s.current,
+                        pending: s.pending,
+                        pending_target: s.pending_target,
+                        last_boundary: frame,
+                        has_boundary: true,
+                        activated: s.activated,
+                        last_cancelled: s.last_cancelled,
+                    })
+                }
+            }
+        }
+    }
+
+    fn check(m: Self, s: PlanModelState, mut broken: Vec<verify.FailureId>) {
+        let _ = m
+        if s.pending != 0 && s.pending <= s.current {
+            broken.push(verify.FailureId.in_suite("plan", "pending-newer", verify.FailureKind.Custom("stale-pending")))
+        }
+        if s.activated != 0 && s.activated == s.last_cancelled {
+            broken.push(verify.FailureId.in_suite("plan", "no-cancel-fire", verify.FailureKind.Custom("cancelled-fired")))
+        }
+        if s.activated != 0 && s.activated < s.current {
+            broken.push(verify.FailureId.in_suite("plan", "monotonic-gen", verify.FailureKind.Custom("generation-regressed")))
+        }
+    }
+}
+
+test "scheduler: verify plan invariant - cancelled or stale generation never fires" {
+    let sp = verify.spec<PlanModel, PlanModelState, PlanModelAct>(PlanModel {})
+    let report = sp.try_explore(.{ name: "plan-activation", max_states: Option.Some(50_000u64) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+// ---------------------------------------------------------------------------
+// Verify model: queue capacity bound and monotonic dispatch deadlines.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub struct QueueModelState {
+    pub len: u64
+    pub ticks: u64,
+    pub last_deadline_ns: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum QueueModelAct {
+    Push
+    Pop
+    Tick
+}
+
+@derive(Copy)
+pub struct QueueModel {}
+
+impl verify.Named<QueueModelAct> for QueueModel {
+    fn action_name(_m: Self, a: QueueModelAct) -> str {
+        match a {
+            .Push => "push"
+            .Pop => "pop"
+            .Tick => "tick"
+        }
+    }
+}
+
+impl verify.Model<QueueModelState, QueueModelAct> for QueueModel {
+    fn init(_m: Self, mut out: Vec<QueueModelState>) {
+        out.push(QueueModelState { len: 0u64, ticks: 0u64, last_deadline_ns: 0u64 })
+    }
+
+    fn actions(_m: Self, s: QueueModelState, mut out: Vec<QueueModelAct>) {
+        out.push(QueueModelAct.Push)
+        if s.len > 0 {
+            out.push(QueueModelAct.Pop)
+        }
+        if s.ticks < 8 {
+            out.push(QueueModelAct.Tick)
+        }
+    }
+
+    fn step(_m: Self, s: QueueModelState, a: QueueModelAct) -> Option<QueueModelState> {
+        match a {
+            .Push => {
+                if s.len >= 3 {
+                    // Drop-oldest stays at capacity and drops the front.
+                    Option.Some(QueueModelState { len: s.len, ticks: s.ticks, last_deadline_ns: s.last_deadline_ns })
+                } else {
+                    Option.Some(QueueModelState { len: s.len + 1, ticks: s.ticks, last_deadline_ns: s.last_deadline_ns })
+                }
+            }
+            .Pop => {
+                if s.len == 0 { return Option.None }
+                Option.Some(QueueModelState { len: s.len - 1, ticks: s.ticks, last_deadline_ns: s.last_deadline_ns })
+            }
+            .Tick => {
+                if s.ticks >= 8 { return Option.None }
+                let next = s.ticks + 1
+                let deadline = next * 40_000_000
+                Option.Some(QueueModelState { len: s.len, ticks: next, last_deadline_ns: deadline })
+            }
+        }
+    }
+
+    fn check(m: Self, s: QueueModelState, mut broken: Vec<verify.FailureId>) {
+        let _ = m
+        if s.len > 3 {
+            broken.push(verify.FailureId.in_suite("queue", "capacity", verify.FailureKind.Custom("capacity-exceeded")))
+        }
+        if s.last_deadline_ns != s.ticks * 40_000_000 {
+            broken.push(verify.FailureId.in_suite("queue", "deadline", verify.FailureKind.Custom("deadline-mismatch")))
+        }
+        if s.ticks > 0 && s.last_deadline_ns <= (s.ticks - 1) * 40_000_000 {
+            broken.push(verify.FailureId.in_suite("queue", "monotonic", verify.FailureKind.Custom("deadline-regressed")))
+        }
+    }
+}
+
+test "scheduler: verify queue capacity bound and monotonic dispatch deadlines" {
+    let sp = verify.spec<QueueModel, QueueModelState, QueueModelAct>(QueueModel {})
+    let report = sp.try_explore(.{ name: "queue-bounds", max_states: Option.Some(50_000u64) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}

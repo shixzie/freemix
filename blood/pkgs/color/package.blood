@@ -1,0 +1,10 @@
+Package {
+    name: "freemix.color"
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "color", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

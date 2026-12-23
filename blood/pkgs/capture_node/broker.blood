@@ -1,0 +1,733 @@
+namespace freemix.capture_node
+
+// Per-user-session capture broker state (ported from
+// apps/freemix-capture-node/src/broker.rs): permission status with remediation
+// and one-shot interactive requests, engine pairing with full identity
+// matching, bounded publication registry with resource leases, logout
+// revocation, and capped exponential reconnect tracking.
+
+pub const MAX_PUBLICATIONS: u64 = 256
+pub const MAX_RECONNECT_HISTORY: u64 = 32
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PermissionState {
+    Unknown
+    Denied
+    Granted
+    Restricted
+}
+
+pub fn PermissionState.label(state: PermissionState) -> str {
+    match state {
+        .Unknown => "unknown",
+        .Denied => "denied",
+        .Granted => "granted",
+        .Restricted => "restricted",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PermissionKind {
+    Camera
+    ScreenRecording
+    ApplicationAudio
+}
+
+pub fn PermissionKind.label(kind: PermissionKind) -> str {
+    match kind {
+        .Camera => "camera",
+        .ScreenRecording => "screen recording",
+        .ApplicationAudio => "application audio",
+    }
+}
+
+pub fn permission_kind_index(kind: PermissionKind) -> u64 {
+    match kind {
+        .Camera => 0
+        .ScreenRecording => 1
+        .ApplicationAudio => 2
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PermissionStatus {
+    pub kind: PermissionKind
+    pub state: PermissionState
+    pub request_attempted: bool
+}
+
+pub fn PermissionStatus.new(kind: PermissionKind) -> PermissionStatus {
+    PermissionStatus {
+        kind,
+        state: .Unknown,
+        request_attempted: false,
+    }
+}
+
+/// Marks the one interactive permission request allowed for this session.
+/// Returns false after the first request or when the OS already resolved it.
+pub fn PermissionStatus.begin_interactive_request(mut status: PermissionStatus) -> bool {
+    if status.state == PermissionState.Unknown && !status.request_attempted {
+        status.request_attempted = true
+        true
+    } else {
+        false
+    }
+}
+
+pub fn PermissionStatus.remediation(status: PermissionStatus) -> Option<str> {
+    match status.state {
+        .Unknown => .Some("Grant access when prompted from the logged-in desktop session."),
+        .Denied => .Some("Enable access in system privacy settings, then restart capture serving."),
+        .Granted => .None,
+        .Restricted => .Some("Access is restricted by system policy; contact the device administrator."),
+    }
+}
+
+pub fn PermissionStatus.transition(
+    mut status: PermissionStatus,
+    to: PermissionState,
+) -> PermissionTransition {
+    let transition = PermissionTransition {
+        kind: status.kind,
+        from: status.state,
+        to,
+    }
+    status.state = to
+    transition
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PermissionTransition {
+    pub kind: PermissionKind
+    pub from: PermissionState
+    pub to: PermissionState
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CaptureSource {
+    Camera
+    Screen
+    ApplicationAudio
+}
+
+pub fn CaptureSource.required_permission(source: CaptureSource) -> PermissionKind {
+    match source {
+        .Camera => .Camera,
+        .Screen => .ScreenRecording,
+        .ApplicationAudio => .ApplicationAudio,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MediaKind {
+    Video
+    Audio
+}
+
+pub fn MediaKind.token(kind: MediaKind) -> str {
+    match kind {
+        .Video => "video"
+        .Audio => "audio"
+    }
+}
+
+pub fn MediaKind.from_token(token: str) -> Option<MediaKind> {
+    match token {
+        "video" => .Some(.Video)
+        "audio" => .Some(.Audio)
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct PublicationId {
+    pub value: u64
+}
+
+pub fn PublicationId.new(value: u64) -> PublicationId fails { RegistryError } {
+    if value == 0u64 {
+        fail RegistryError.InvalidId { value }
+    }
+    PublicationId { value }
+}
+
+pub fn PublicationId.label(id: PublicationId) -> str {
+    "${id.value}"
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CaptureTiming {
+    pub presentation_ns: i64
+    pub duration_ns: u64
+    pub sequence: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TimedMediaDescriptor {
+    pub source: CaptureSource
+    pub media_kind: MediaKind
+    pub timing: CaptureTiming
+}
+
+pub fn TimedMediaDescriptor.new(
+    source: CaptureSource,
+    media_kind: MediaKind,
+    timing: CaptureTiming,
+) -> TimedMediaDescriptor {
+    TimedMediaDescriptor { source, media_kind, timing }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ResourceLease {
+    pub bridge_id: u64
+    pub resource_id: u64
+}
+
+pub fn ResourceLease.new(bridge_id: u64, resource_id: u64) -> ResourceLease {
+    ResourceLease { bridge_id, resource_id }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Publication {
+    pub id: PublicationId
+    pub descriptor: TimedMediaDescriptor
+    pub lease: Option<ResourceLease>
+}
+
+pub fn Publication.new(
+    id: PublicationId,
+    descriptor: TimedMediaDescriptor,
+    lease: Option<ResourceLease>,
+) -> Publication {
+    Publication { id, descriptor, lease }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum RegistryError {
+    InvalidCapacity { value: u64, maximum: u64 }
+    InvalidId { value: u64 }
+    Full { maximum: u64 }
+    Duplicate { id: PublicationId }
+    Unknown { id: PublicationId }
+}
+
+pub fn RegistryError.message(error: RegistryError) -> str {
+    match error {
+        .InvalidCapacity { value, maximum } => "publication capacity ${value} must be between 1 and ${maximum}",
+        .InvalidId { value } => "publication id ${value} must be nonzero",
+        .Full { maximum } => "publication registry is full (${maximum})",
+        .Duplicate { id } => "publication ${id.value} already exists",
+        .Unknown { id } => "publication ${id.value} does not exist",
+    }
+}
+
+@derive(Eq, Show)
+pub struct PublicationRegistry {
+    pub maximum: u64
+    pub publications: Vec<Publication>
+}
+
+pub fn PublicationRegistry.new(maximum: u64) -> PublicationRegistry fails { RegistryError } {
+    if maximum < 1u64 || maximum > MAX_PUBLICATIONS {
+        fail RegistryError.InvalidCapacity { value: maximum, maximum: MAX_PUBLICATIONS }
+    }
+    PublicationRegistry { maximum, publications: [] }
+}
+
+pub fn PublicationRegistry.maximum(registry: PublicationRegistry) -> u64 {
+    registry.maximum
+}
+
+pub fn PublicationRegistry.len(registry: PublicationRegistry) -> u64 {
+    registry.publications.len()
+}
+
+pub fn PublicationRegistry.is_empty(registry: PublicationRegistry) -> bool {
+    registry.publications.len() == 0
+}
+
+pub fn PublicationRegistry.publications(registry: PublicationRegistry) -> Vec<Publication> {
+    registry.publications.clone()
+}
+
+pub fn PublicationRegistry.get(registry: PublicationRegistry, id: PublicationId) -> Option<Publication> {
+    for publication in registry.publications {
+        if publication.id == id {
+            return .Some(publication.clone())
+        }
+    }
+    .None
+}
+
+pub fn PublicationRegistry.publish(
+    mut registry: PublicationRegistry,
+    publication: Publication,
+) -> () fails { RegistryError } {
+    if registry.get(publication.id) is .Some(_) {
+        fail RegistryError.Duplicate { id: publication.id }
+    }
+    if registry.publications.len() == registry.maximum {
+        fail RegistryError.Full { maximum: registry.maximum }
+    }
+    registry.publications.push(publication)
+}
+
+pub fn PublicationRegistry.revoke(
+    mut registry: PublicationRegistry,
+    id: PublicationId,
+) -> Publication fails { RegistryError } {
+    let found: Option<u64> = .None
+    let i: u64 = 0
+    while i < registry.publications.len() {
+        if registry.publications[i].id == id {
+            found = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(index) = found else {
+        fail RegistryError.Unknown { id }
+    }
+    let removed = registry.publications[index].clone()
+    let kept: Vec<Publication> = []
+    let j: u64 = 0
+    while j < registry.publications.len() {
+        if j != index {
+            kept.push(registry.publications[j].clone())
+        }
+        j += 1
+    }
+    registry.publications = kept
+    removed
+}
+
+pub fn PublicationRegistry.revoke_all(mut registry: PublicationRegistry) -> LogoutSummary {
+    let revoked_publications = registry.publications.len()
+    let revoked_leases: u64 = 0
+    for publication in registry.publications {
+        if publication.lease is .Some(_) {
+            revoked_leases += 1
+        }
+    }
+    registry.publications = []
+    LogoutSummary { revoked_publications, revoked_leases }
+}
+
+pub fn PublicationRegistry.revoke_permission(
+    mut registry: PublicationRegistry,
+    permission: PermissionKind,
+) -> LogoutSummary {
+    let kept: Vec<Publication> = []
+    let revoked_publications: u64 = 0
+    let revoked_leases: u64 = 0
+    for publication in registry.publications {
+        if publication.descriptor.source.required_permission() == permission {
+            revoked_publications += 1
+            if publication.lease is .Some(_) {
+                revoked_leases += 1
+            }
+        } else {
+            kept.push(publication.clone())
+        }
+    }
+    registry.publications = kept
+    LogoutSummary { revoked_publications, revoked_leases }
+}
+
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct LogoutSummary {
+    pub revoked_publications: u64
+    pub revoked_leases: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct BackoffPolicy {
+    pub initial_ms: u64
+    pub maximum_ms: u64
+}
+
+pub fn BackoffPolicy.new(initial_ms: u64, maximum_ms: u64) -> BackoffPolicy fails { BackoffPolicyError } {
+    if initial_ms == 0u64 {
+        fail BackoffPolicyError.ZeroInitial
+    } else if maximum_ms == 0u64 {
+        fail BackoffPolicyError.ZeroMaximum
+    } else if initial_ms > maximum_ms {
+        fail BackoffPolicyError.InitialExceedsMaximum { initial_ms, maximum_ms }
+    }
+    BackoffPolicy { initial_ms, maximum_ms }
+}
+
+pub fn BackoffPolicy.initial_ms(policy: BackoffPolicy) -> u64 {
+    policy.initial_ms
+}
+
+pub fn BackoffPolicy.maximum_ms(policy: BackoffPolicy) -> u64 {
+    policy.maximum_ms
+}
+
+/// Bounded exponential delay: initial * 2^(attempt-1), capped at maximum.
+pub fn BackoffPolicy.delay_for_attempt(policy: BackoffPolicy, attempt: u64) -> u64 {
+    if attempt == 0u64 {
+        return 0u64
+    }
+    let delay = policy.initial_ms
+    let remaining = attempt - 1u64
+    let i: u64 = 0
+    while i < remaining && delay < policy.maximum_ms {
+        delay = std.u64.saturating_mul(delay, 2u64)
+        if delay > policy.maximum_ms {
+            delay = policy.maximum_ms
+        }
+        i += 1u64
+    }
+    if delay > policy.maximum_ms { policy.maximum_ms } else { delay }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BackoffPolicyError {
+    ZeroInitial
+    ZeroMaximum
+    InitialExceedsMaximum { initial_ms: u64, maximum_ms: u64 }
+}
+
+pub fn BackoffPolicyError.message(error: BackoffPolicyError) -> str {
+    match error {
+        .ZeroInitial => "initial reconnect backoff must be nonzero",
+        .ZeroMaximum => "maximum reconnect backoff must be nonzero",
+        .InitialExceedsMaximum { initial_ms, maximum_ms } => "initial reconnect backoff ${initial_ms} ms exceeds maximum ${maximum_ms} ms",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReconnectRecord {
+    pub attempt: u32
+    pub disconnected_at_ms: u64
+    pub delay_ms: u64
+    pub reconnect_at_ms: u64
+    pub reason: str
+}
+
+@derive(Eq, Show)
+pub struct ReconnectTracker {
+    pub policy: BackoffPolicy
+    pub consecutive_attempts: u32
+    pub pending: bool
+    pub history: Vec<ReconnectRecord>
+}
+
+pub fn ReconnectTracker.new(policy: BackoffPolicy) -> ReconnectTracker {
+    ReconnectTracker {
+        policy,
+        consecutive_attempts: 0,
+        pending: false,
+        history: [],
+    }
+}
+
+pub fn ReconnectTracker.record_disconnect(
+    mut tracker: ReconnectTracker,
+    disconnected_at_ms: u64,
+    reason: str,
+) -> () {
+    tracker.consecutive_attempts = std.u32.saturating_add(tracker.consecutive_attempts, 1u32)
+    let delay_ms = tracker.policy.delay_for_attempt(tracker.consecutive_attempts.to_u64())
+    if tracker.history.len() >= MAX_RECONNECT_HISTORY {
+        let kept: Vec<ReconnectRecord> = []
+        let i: u64 = 1u64
+        while i < tracker.history.len() {
+            kept.push(tracker.history[i].clone())
+            i += 1u64
+        }
+        tracker.history = kept
+    }
+    tracker.history.push(ReconnectRecord {
+        attempt: tracker.consecutive_attempts,
+        disconnected_at_ms,
+        delay_ms,
+        reconnect_at_ms: disconnected_at_ms.saturating_add(delay_ms),
+        reason: reason.clone(),
+    })
+    tracker.pending = true
+}
+
+pub fn ReconnectTracker.record_connected(mut tracker: ReconnectTracker) -> () {
+    tracker.consecutive_attempts = 0
+    tracker.pending = false
+}
+
+pub fn ReconnectTracker.cancel(mut tracker: ReconnectTracker) -> () {
+    tracker.pending = false
+    tracker.consecutive_attempts = 0
+}
+
+pub fn ReconnectTracker.pending_record(tracker: ReconnectTracker) -> Option<ReconnectRecord> {
+    if tracker.pending && tracker.history.len() > 0u64 {
+        return .Some(tracker.history[tracker.history.len() - 1u64].clone())
+    }
+    .None
+}
+
+pub fn ReconnectTracker.history_records(tracker: ReconnectTracker) -> Vec<ReconnectRecord> {
+    tracker.history.clone()
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ConnectionState {
+    Connected
+    Disconnected
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EngineIdentity {
+    pub engine_id: str
+    pub state_epoch: u64
+    pub log_id: str
+}
+
+pub fn EngineIdentity.label(engine: EngineIdentity) -> str {
+    "${engine.engine_id}:${engine.state_epoch}:${engine.log_id}"
+}
+
+pub fn EngineIdentity.matches(a: EngineIdentity, b: EngineIdentity) -> bool {
+    a.engine_id == b.engine_id && a.state_epoch == b.state_epoch && a.log_id == b.log_id
+}
+
+@derive(Eq, Show, std.Json)
+pub enum PairingState {
+    Unpaired
+    Paired {
+        engine: EngineIdentity
+        connection: ConnectionState
+    }
+}
+
+pub fn PairingState.engine(pairing: PairingState) -> Option<EngineIdentity> {
+    match pairing {
+        .Unpaired => .None,
+        .Paired { engine, .. } => .Some(engine.clone()),
+    }
+}
+
+pub fn PairingState.connection(pairing: PairingState) -> Option<ConnectionState> {
+    match pairing {
+        .Unpaired => .None,
+        .Paired { connection, .. } => .Some(connection),
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum PairingError {
+    IdentityMismatch { paired: EngineIdentity, attempted: EngineIdentity }
+    AlreadyConnected
+    NotPaired
+    AlreadyDisconnected
+}
+
+pub fn PairingError.message(error: PairingError) -> str {
+    match error {
+        .IdentityMismatch { paired, attempted } => "paired engine identity ${paired.engine_id}:${paired.state_epoch}:${paired.log_id} does not match ${attempted.engine_id}:${attempted.state_epoch}:${attempted.log_id}",
+        .AlreadyConnected => "paired engine is already connected",
+        .NotPaired => "capture session is not paired",
+        .AlreadyDisconnected => "paired engine is already disconnected",
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SessionState {
+    Active
+    LoggedOut
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PermissionUpdate {
+    pub transition: PermissionTransition
+    pub revoked_publications: u64
+    pub revoked_leases: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub enum BrokerError {
+    BlankSessionId
+    LoggedOut
+    Pairing(PairingError)
+    PermissionDenied { permission: PermissionKind, state: PermissionState, remediation: str }
+    Registry(RegistryError)
+}
+
+pub fn BrokerError.message(error: BrokerError) -> str {
+    match error {
+        .BlankSessionId => "session id must not be blank",
+        .LoggedOut => "user session is logged out",
+        .Pairing(inner) => inner.message(),
+        .PermissionDenied { permission, state, remediation } => "${permission.label()} permission is ${state.label()}: ${remediation}",
+        .Registry(inner) => inner.message(),
+    }
+}
+
+@derive(Eq, Show)
+pub struct CaptureBroker {
+    pub session_id: str
+    pub session_state: SessionState
+    pub permissions: [PermissionStatus; 3]
+    pub pairing: PairingState
+    pub publications: PublicationRegistry
+    pub reconnect: ReconnectTracker
+}
+
+pub fn CaptureBroker.new(
+    session_id: str,
+    maximum_publications: u64,
+    backoff: BackoffPolicy,
+) -> CaptureBroker fails { BrokerError } {
+    if session_id.trim().len() == 0u64 {
+        fail BrokerError.BlankSessionId
+    }
+    let permissions: [PermissionStatus; 3] = [
+        PermissionStatus.new(.Camera),
+        PermissionStatus.new(.ScreenRecording),
+        PermissionStatus.new(.ApplicationAudio),
+    ]
+    let publications = match (try PublicationRegistry.new(maximum_publications)) {
+        .Ok(registry) => registry,
+        .Err(error) => fail BrokerError.Registry(error),
+    }
+    CaptureBroker {
+        session_id: session_id.clone(),
+        session_state: .Active,
+        permissions,
+        pairing: .Unpaired,
+        publications,
+        reconnect: ReconnectTracker.new(backoff),
+    }
+}
+
+pub fn CaptureBroker.session_id(broker: CaptureBroker) -> str {
+    broker.session_id.clone()
+}
+
+pub fn CaptureBroker.session_state(broker: CaptureBroker) -> SessionState {
+    broker.session_state
+}
+
+pub fn CaptureBroker.permission(broker: CaptureBroker, kind: PermissionKind) -> PermissionStatus {
+    broker.permissions[permission_kind_index(kind)]
+}
+
+pub fn CaptureBroker.begin_permission_request(
+    mut broker: CaptureBroker,
+    kind: PermissionKind,
+) -> bool {
+    let index = permission_kind_index(kind)
+    let status = broker.permissions[index]
+    let allowed = status.begin_interactive_request()
+    broker.permissions[index] = status
+    allowed
+}
+
+pub fn CaptureBroker.update_permission(
+    mut broker: CaptureBroker,
+    kind: PermissionKind,
+    state: PermissionState,
+) -> PermissionUpdate {
+    let index = permission_kind_index(kind)
+    let status = broker.permissions[index]
+    let transition = status.transition(state)
+    broker.permissions[index] = status
+    let revoked = if state == PermissionState.Granted {
+        LogoutSummary { revoked_publications: 0u64, revoked_leases: 0u64 }
+    } else {
+        broker.publications.revoke_permission(kind)
+    }
+    PermissionUpdate {
+        transition,
+        revoked_publications: revoked.revoked_publications,
+        revoked_leases: revoked.revoked_leases,
+    }
+}
+
+pub fn CaptureBroker.pairing(broker: CaptureBroker) -> PairingState {
+    broker.pairing.clone()
+}
+
+pub fn CaptureBroker.pair(mut broker: CaptureBroker, engine: EngineIdentity) -> () fails { BrokerError } {
+    broker.require_active()?
+    if broker.pairing.connection() is .Some(.Connected) {
+        fail BrokerError.Pairing(.AlreadyConnected)
+    }
+    match broker.pairing.engine() {
+        .Some(paired) => {
+            if !paired.matches(engine) {
+                fail BrokerError.Pairing(.IdentityMismatch { paired, attempted: engine.clone() })
+            }
+        }
+        .None => (),
+    }
+    broker.pairing = .Paired { engine: engine.clone(), connection: .Connected }
+    broker.reconnect.record_connected()
+}
+
+pub fn CaptureBroker.disconnect(
+    mut broker: CaptureBroker,
+    at_ms: u64,
+    reason: str,
+) -> () fails { BrokerError } {
+    broker.require_active()?
+    match broker.pairing.clone() {
+        .Unpaired => fail BrokerError.Pairing(.NotPaired),
+        .Paired { connection, .. } if connection == ConnectionState.Disconnected => {
+            fail BrokerError.Pairing(.AlreadyDisconnected)
+        }
+        .Paired { engine, .. } => {
+            broker.pairing = .Paired { engine, connection: .Disconnected }
+        }
+    }
+    broker.reconnect.record_disconnect(at_ms, reason)
+}
+
+pub fn CaptureBroker.reconnect_tracker(broker: CaptureBroker) -> ReconnectTracker {
+    broker.reconnect.clone()
+}
+
+pub fn CaptureBroker.publications(broker: CaptureBroker) -> PublicationRegistry {
+    broker.publications.clone()
+}
+
+pub fn CaptureBroker.publish(
+    mut broker: CaptureBroker,
+    publication: Publication,
+) -> () fails { BrokerError } {
+    broker.require_active()?
+    match broker.pairing.connection() {
+        .Some(.Connected) => (),
+        _ => fail BrokerError.Pairing(.NotPaired),
+    }
+    let permission = publication.descriptor.source.required_permission()
+    let status = broker.permission(permission)
+    if status.state != PermissionState.Granted {
+        let remediation = match status.remediation() {
+            .Some(text) => text
+            .None => "Recheck access in system privacy settings.".clone()
+        }
+        fail BrokerError.PermissionDenied { permission, state: status.state, remediation }
+    }
+    match (try broker.publications.publish(publication)) {
+        .Ok(()) => ()
+        .Err(error) => fail BrokerError.Registry(error),
+    }
+}
+
+pub fn CaptureBroker.logout(mut broker: CaptureBroker) -> LogoutSummary {
+    let summary = broker.publications.revoke_all()
+    broker.pairing = .Unpaired
+    broker.reconnect.cancel()
+    broker.session_state = .LoggedOut
+    summary
+}
+
+priv fn CaptureBroker.require_active(broker: CaptureBroker) -> () fails { BrokerError } {
+    if broker.session_state == SessionState.Active {
+        ()
+    } else {
+        fail BrokerError.LoggedOut
+    }
+}

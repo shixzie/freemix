@@ -1,0 +1,1495 @@
+namespace freemix.preset
+
+/// Most shortcuts one set or project holds.
+pub const MAX_SHORTCUTS: u64 = 64
+/// Longest shortcut name, in UTF-8 bytes.
+pub const MAX_SHORTCUT_NAME_BYTES: u64 = 64
+/// Most cue actions one shortcut runs.
+pub const MAX_SHORTCUT_ACTIONS: u64 = 16
+/// Most title text bytes one shortcut's actions carry.
+pub const MAX_SHORTCUT_TEXT_BYTES: u64 = 512
+/// Longest key name, in bytes.
+pub const MAX_SHORTCUT_KEY_BYTES: u64 = 16
+/// Longest OSC name, in bytes.
+pub const MAX_SHORTCUT_OSC_BYTES: u64 = 32
+/// The OSC address prefix a shortcut's OSC name follows.
+pub const SHORTCUT_OSC_PREFIX: str = "/freemix/user/"
+/// What a window scope adds to a panel name.
+pub const SHORTCUT_WINDOW_SUFFIX: str = "-window"
+/// Longest shortcut set name, in bytes.
+pub const MAX_SHORTCUT_SET_NAME_BYTES: u64 = 128
+/// Longest title text, in bytes.
+pub const MAX_CUE_TEXT_BYTES: u64 = 128
+/// Longest transition duration, in frames.
+pub const MAX_CUE_TRANSITION_FRAMES: u64 = 3600
+/// Largest absolute cue title number.
+pub const MAX_CUE_TITLE_NUMBER: i64 = 999_999_999_999
+/// Largest absolute clock value in nanoseconds.
+pub const MAX_CUE_CLOCK_VALUE_NS: i64 = 360_000_000_000_000_000
+/// Lowest strip gain an action sets, in millidecibels.
+pub const CUE_GAIN_MIN_MILLIDB: i64 = -96_000
+/// Highest strip gain an action sets, in millidecibels.
+pub const CUE_GAIN_MAX_MILLIDB: i64 = 24_000
+/// Highest paged navigation target.
+pub const MAX_PAGED_PAGES: u64 = 10_000
+
+/// Modifier flag bits used by shortcut masks. The wire key schema carries
+/// Ctrl (command), Shift, and Alt; META is reserved for UI keymaps.
+pub const SHORTCUT_MOD_CTRL: u32 = 1
+pub const SHORTCUT_MOD_SHIFT: u32 = 2
+pub const SHORTCUT_MOD_ALT: u32 = 4
+pub const SHORTCUT_MOD_META: u32 = 8
+
+pub const SHORTCUT_SCOPES: [str; 13] = [
+    "preview", "transitions", "program", "inputs", "mixer", "outputs", "overlays", "stingers", "titles", "playlist", "media", "cues", "replay",
+]
+
+pub const SHORTCUT_MOUSE_BUTTONS: [str; 3] = ["MouseMiddle", "MouseBack", "MouseForward"]
+
+pub const SHORTCUT_TOOL_WINDOWS: [str; 4] = ["color", "animation", "designer", "scopes"]
+
+pub const SHORTCUT_TRANSITION_KINDS: [str; 13] = [
+    "fade", "alpha_fade", "wipe", "vertical_wipe", "slide", "vertical_slide", "zoom", "fly", "fly_rotate", "cube", "cube_zoom", "cross_zoom", "merge",
+]
+
+pub fn shortcut_modifier_mask(command: bool, shift: bool, alt: bool, meta: bool) -> u32 {
+    let mask: u32 = 0
+    if command { mask = mask | SHORTCUT_MOD_CTRL }
+    if shift { mask = mask | SHORTCUT_MOD_SHIFT }
+    if alt { mask = mask | SHORTCUT_MOD_ALT }
+    if meta { mask = mask | SHORTCUT_MOD_META }
+    mask
+}
+
+pub fn shortcut_scope_panel(scope: str) -> str {
+    if scope.ends_with(SHORTCUT_WINDOW_SUFFIX) {
+        return scope[0..scope.len() - SHORTCUT_WINDOW_SUFFIX.len()].clone()
+    }
+    scope.clone()
+}
+
+pub fn shortcut_scope_is_valid(scope: str) -> bool {
+    if scope.ends_with(SHORTCUT_WINDOW_SUFFIX) {
+        let panel = shortcut_scope_panel(scope)
+        for item in SHORTCUT_SCOPES {
+            if item == panel {
+                return true
+            }
+        }
+        for item in SHORTCUT_TOOL_WINDOWS {
+            if item == panel {
+                return true
+            }
+        }
+        return false
+    }
+    for item in SHORTCUT_SCOPES {
+        if item == scope {
+            return true
+        }
+    }
+    false
+}
+
+pub fn shortcut_scopes_overlap(first: Option<str>, second: Option<str>) -> bool {
+    match (first, second) {
+        (.Some(a), .Some(b)) => shortcut_scope_panel(a) == shortcut_scope_panel(b)
+        _ => true
+    }
+}
+
+@derive(Eq, Show)
+pub struct ShortcutStroke {
+    pub key: str
+    pub command: bool
+    pub shift: bool
+    pub alt: bool
+}
+
+pub fn ShortcutStroke.new(key: str, command: bool, shift: bool, alt: bool) -> ShortcutStroke {
+    ShortcutStroke { key: key.clone(), command, shift, alt }
+}
+
+pub fn ShortcutStroke.is_valid(stroke: ShortcutStroke) -> bool {
+    if stroke.key.is_empty() || stroke.key.len() > MAX_SHORTCUT_KEY_BYTES {
+        return false
+    }
+    let bytes = std.bytes.of_str(stroke.key)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let alnum = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        if !alnum {
+            return false
+        }
+    }
+    true
+}
+
+pub fn ShortcutStroke.same_stroke(first: ShortcutStroke, second: ShortcutStroke) -> bool {
+    first.key == second.key && first.command == second.command && first.shift == second.shift && first.alt == second.alt
+}
+
+pub fn ShortcutStroke.modifiers_mask(stroke: ShortcutStroke) -> u32 {
+    shortcut_modifier_mask(stroke.command, stroke.shift, stroke.alt, false)
+}
+
+pub fn ShortcutStroke.with_modifiers_mask(stroke: ShortcutStroke, mask: u32) -> ShortcutStroke {
+    ShortcutStroke {
+        key: stroke.key.clone()
+        command: (mask & SHORTCUT_MOD_CTRL) != 0
+        shift: (mask & SHORTCUT_MOD_SHIFT) != 0
+        alt: (mask & SHORTCUT_MOD_ALT) != 0
+    }
+}
+
+@derive(Eq, Show)
+pub struct ShortcutKey {
+    pub key: str
+    pub command: bool
+    pub shift: bool
+    pub alt: bool
+    pub then: Option<ShortcutStroke>
+    pub scope: Option<str>
+}
+
+pub fn ShortcutKey.stroke(key: str, command: bool, shift: bool, alt: bool) -> ShortcutKey {
+    ShortcutKey {
+        key: key.clone()
+        command
+        shift
+        alt
+        then: .None
+        scope: .None
+    }
+}
+
+pub fn ShortcutKey.first_stroke(key: ShortcutKey) -> ShortcutStroke {
+    ShortcutStroke { key: key.key.clone(), command: key.command, shift: key.shift, alt: key.alt }
+}
+
+pub fn ShortcutKey.is_valid(key: ShortcutKey) -> bool {
+    if !key.first_stroke().is_valid() {
+        return false
+    }
+    match key.then {
+        .Some(stroke) => {
+            if !stroke.is_valid() {
+                return false
+            }
+        }
+        .None => ()
+    }
+    match key.scope {
+        .Some(scope) => shortcut_scope_is_valid(scope)
+        .None => true
+    }
+}
+
+pub fn ShortcutKey.clashes(first: ShortcutKey, second: ShortcutKey) -> bool {
+    if !first.first_stroke().same_stroke(second.first_stroke()) {
+        return false
+    }
+    let strikes = match (first.then, second.then) {
+        (.Some(a), .Some(b)) => a.same_stroke(b)
+        _ => true
+    }
+    if !strikes {
+        return false
+    }
+    shortcut_scopes_overlap(first.scope, second.scope)
+}
+
+pub fn ShortcutKey.modifiers_mask(key: ShortcutKey) -> u32 {
+    key.first_stroke().modifiers_mask()
+}
+
+pub fn ShortcutKey.with_modifiers_mask(key: ShortcutKey, mask: u32) -> ShortcutKey {
+    ShortcutKey {
+        key: key.key.clone()
+        command: (mask & SHORTCUT_MOD_CTRL) != 0
+        shift: (mask & SHORTCUT_MOD_SHIFT) != 0
+        alt: (mask & SHORTCUT_MOD_ALT) != 0
+        then: key.then.clone()
+        scope: key.scope.clone()
+    }
+}
+
+pub fn shortcut_name_is_valid(name: str) -> bool {
+    match preset_name_problem(name, MAX_SHORTCUT_NAME_BYTES) {
+        .None => true
+        .Some(_) => false
+    }
+}
+
+pub fn shortcut_key_is_valid(key: ShortcutKey) -> bool {
+    key.is_valid()
+}
+
+pub fn shortcut_osc_is_valid(name: str) -> bool {
+    if name.is_empty() || name == "-" || name.len() > MAX_SHORTCUT_OSC_BYTES {
+        return false
+    }
+    let bytes = std.bytes.of_str(name)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+// ---- Actions and shortcut spellings ----
+
+@derive(Copy, Eq, Show)
+pub enum ShortcutCueOperation {
+    Go { cue: Option<u64> }
+    Stop
+    Back
+    Skip
+    Reset
+}
+
+@derive(Eq, Show)
+pub enum ShortcutAction {
+    Actions { tokens: Vec<str> }
+    Cue { list: u64, operation: ShortcutCueOperation }
+    Script { script: u64 }
+}
+
+pub fn parse_canonical_u64(text: str) -> Option<u64> {
+    if text.is_empty() {
+        return .None
+    }
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 48 || b > 57 {
+            return .None
+        }
+    }
+    if text.len() > 1 && text.byte(0) == 48 {
+        return .None
+    }
+    try {
+        .Some(std.text.parse_u64(text)?)
+    } catch {
+        _ => .None
+    }
+}
+
+pub fn parse_canonical_i64(text: str) -> Option<i64> {
+    if text.is_empty() {
+        return .None
+    }
+    let negative = text.byte(0) == 45
+    let digits = if negative { text[1..text.len()].clone() } else { text.clone() }
+    if digits.is_empty() {
+        return .None
+    }
+    let bytes = std.bytes.of_str(digits)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 48 || b > 57 {
+            return .None
+        }
+    }
+    if digits.len() > 1 && digits.byte(0) == 48 {
+        return .None
+    }
+    if negative && digits == "0" {
+        return .None
+    }
+    if negative {
+        if digits == "9223372036854775808" {
+            return .Some(-9_223_372_036_854_775_807 - 1)
+        }
+        match parse_canonical_u64(digits) {
+            .Some(magnitude) => {
+                if magnitude > 9_223_372_036_854_775_807 {
+                    .None
+                } else {
+                    .Some(0 - magnitude.to_i64())
+                }
+            }
+            .None => .None
+        }
+    } else {
+        match parse_canonical_u64(digits) {
+            .Some(magnitude) => {
+                if magnitude > 9_223_372_036_854_775_807 {
+                    .None
+                } else {
+                    .Some(magnitude.to_i64())
+                }
+            }
+            .None => .None
+        }
+    }
+}
+
+priv fn parse_canonical_u32(text: str) -> Option<u64> {
+    match parse_canonical_u64(text) {
+        .Some(value) if value <= 4_294_967_295 => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn parse_nonzero_u64(text: str) -> Option<u64> {
+    match parse_canonical_u64(text) {
+        .Some(value) if value != 0 => .Some(value)
+        _ => .None
+    }
+}
+
+priv fn parse_input_target(text: str) -> bool {
+    if text == "preview" || text == "program" || text == "selected" {
+        return true
+    }
+    match parse_nonzero_u64(text) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+priv fn parse_channel(text: str) -> bool {
+    match parse_canonical_u64(text) {
+        .Some(value) if value >= 1 && value <= 8 => true
+        _ => false
+    }
+}
+
+priv fn parse_recorder(text: str) -> bool {
+    match parse_canonical_u64(text) {
+        .Some(value) if value >= 1 && value <= 2 => true
+        _ => false
+    }
+}
+
+priv fn parse_flag_token(text: str) -> Option<bool> {
+    match text {
+        "0" => .Some(false)
+        "1" => .Some(true)
+        _ => .None
+    }
+}
+
+priv fn parse_hex_lower_digit(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 {
+        .Some(b - 48)
+    } else if b >= 97 && b <= 102 {
+        .Some(b - 87)
+    } else {
+        .None
+    }
+}
+
+priv fn unhex_utf8(text: str) -> Option<str> {
+    if text.len() % 2 != 0 {
+        return .None
+    }
+    let bytes: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let hi = parse_hex_lower_digit(text.byte(i))
+        let lo = parse_hex_lower_digit(text.byte(i + 1))
+        match (hi, lo) {
+            (.Some(h), .Some(l)) => bytes.push(h * 16 + l)
+            _ => return .None
+        }
+        i += 2
+    }
+    try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn has_control_chars(text: str) -> bool {
+    for c in text.chars() {
+        if c < 0x20 || c == 0x7f || (c >= 0x80 && c <= 0x9f) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn valid_clock_name(text: str) -> bool {
+    if text.is_empty() || text.len() > 64 {
+        return false
+    }
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_transition_effect(token: str) -> Option<bool> {
+    if token == "cut" {
+        return .Some(true)
+    }
+    for kind in SHORTCUT_TRANSITION_KINDS {
+        if kind == token {
+            return .Some(false)
+        }
+    }
+    if token.starts_with("stinger_") {
+        let slot = token[8..token.len()].clone()
+        if slot.len() == 1 {
+            match parse_canonical_u64(slot) {
+                .Some(value) if value >= 1 && value <= 8 => return .Some(false)
+                _ => ()
+            }
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+priv struct CueTokenInfo {
+    takes_program: bool
+    text_bytes: u64
+}
+
+priv fn valid_cue_token(token: str) -> Option<CueTokenInfo> {
+    let parts = token.split(".")
+    let n = parts.len()
+    if n == 0 {
+        return .None
+    }
+    let kind = parts[0].clone()
+    if kind == "preview" {
+        if n == 2 && parse_input_target(parts[1]) {
+            return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+        }
+        return .None
+    }
+    if kind == "take" {
+        if n != 4 {
+            return .None
+        }
+        let target = parts[1].clone()
+        if target != "-" && !parse_input_target(target) {
+            return .None
+        }
+        let effect = parts[2].clone()
+        let is_cut = match valid_transition_effect(effect) {
+            .Some(value) => value
+            .None => return .None
+        }
+        let frames = match parse_canonical_u32(parts[3].clone()) { .Some(v) => v, .None => return .None }
+        if is_cut {
+            if frames != 0 {
+                return .None
+            }
+        } else if frames < 1 || frames > MAX_CUE_TRANSITION_FRAMES {
+            return .None
+        }
+        return .Some(CueTokenInfo { takes_program: true, text_bytes: 0 })
+    }
+    if kind == "overlay_on" {
+        if n == 3 && parse_channel(parts[1]) && parse_input_target(parts[2]) {
+            return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+        }
+        return .None
+    }
+    if kind == "overlay_off" {
+        if n == 2 && parse_channel(parts[1]) {
+            return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+        }
+        return .None
+    }
+    if kind == "title_on" {
+        if n == 3 && parse_input_target(parts[1]) && parse_channel(parts[2]) {
+            return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+        }
+        return .None
+    }
+    if kind == "title_off" {
+        if n == 2 && parse_input_target(parts[1]) {
+            return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+        }
+        return .None
+    }
+    if kind == "title_text" || kind == "title_number" {
+        if n == 4 && parts[3] == "hidden" {
+            if parse_input_target(parts[1]) && parse_nonzero_u64(parts[2]).is_some() {
+                return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+            }
+            return .None
+        }
+        if kind == "title_text" && n == 4 {
+            if !parse_input_target(parts[1]) || parse_nonzero_u64(parts[2]).is_none() {
+                return .None
+            }
+            let text = match unhex_utf8(parts[3].clone()) {
+                .Some(value) => value
+                .None => return .None
+            }
+            if text.len() > MAX_CUE_TEXT_BYTES || has_control_chars(text) {
+                return .None
+            }
+            return .Some(CueTokenInfo { takes_program: false, text_bytes: text.len() })
+        }
+        if kind == "title_number" && n == 5 {
+            if !parse_input_target(parts[1]) || parse_nonzero_u64(parts[2]).is_none() {
+                return .None
+            }
+            let update = parts[3].clone()
+            if update != "set" && update != "add" {
+                return .None
+            }
+            let value = match parse_canonical_i64(parts[4].clone()) {
+                .Some(v) => v
+                .None => return .None
+            }
+            if update == "add" && value == 0 {
+                return .None
+            }
+            let magnitude = std.i64.unsigned_abs(value)
+            if magnitude > MAX_CUE_TITLE_NUMBER.to_u64() {
+                return .None
+            }
+            return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+        }
+        return .None
+    }
+    if kind == "fade_to_black" {
+        if n == 3 && parse_flag_token(parts[1]).is_some() {
+            let frames = match parse_canonical_u32(parts[2].clone()) { .Some(v) => v, .None => return .None }
+            if frames >= 1 && frames <= MAX_CUE_TRANSITION_FRAMES {
+                return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+            }
+        }
+        return .None
+    }
+    if kind == "playlist_start" {
+        if n == 1 {
+            return .Some(CueTokenInfo { takes_program: true, text_bytes: 0 })
+        }
+        return .None
+    }
+    if kind == "playlist_stop" {
+        if n == 1 {
+            return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+        }
+        return .None
+    }
+    if kind == "audio_gain" && n == 3 {
+        if !parse_input_target(parts[1]) {
+            return .None
+        }
+        let gain = match parse_canonical_i64(parts[2].clone()) {
+            .Some(v) => v
+            .None => return .None
+        }
+        if gain < CUE_GAIN_MIN_MILLIDB || gain > CUE_GAIN_MAX_MILLIDB {
+            return .None
+        }
+        return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+    }
+    if kind == "audio_gain_step" && n == 3 {
+        if !parse_input_target(parts[1]) {
+            return .None
+        }
+        let step = match parse_canonical_i64(parts[2].clone()) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let span = CUE_GAIN_MAX_MILLIDB - CUE_GAIN_MIN_MILLIDB
+        if step == 0 || std.i64.unsigned_abs(step) > span.to_u64() {
+            return .None
+        }
+        return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+    }
+    if kind == "audio_gain_fired" && n == 4 {
+        if !parse_input_target(parts[1]) {
+            return .None
+        }
+        let minimum = match parse_canonical_i64(parts[2].clone()) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let maximum = match parse_canonical_i64(parts[3].clone()) {
+            .Some(v) => v
+            .None => return .None
+        }
+        if minimum < CUE_GAIN_MIN_MILLIDB || minimum > CUE_GAIN_MAX_MILLIDB || maximum < CUE_GAIN_MIN_MILLIDB || maximum > CUE_GAIN_MAX_MILLIDB || minimum == maximum {
+            return .None
+        }
+        return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+    }
+    if kind == "audio_mute" && n == 3 {
+        if parse_input_target(parts[1]) && parse_flag_token(parts[2]).is_some() {
+            return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+        }
+        return .None
+    }
+    if kind == "audio_mute_toggle" && n == 2 {
+        if parse_input_target(parts[1]) {
+            return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+        }
+        return .None
+    }
+    if kind == "record" && n == 3 {
+        if parse_recorder(parts[1]) && parse_flag_token(parts[2]).is_some() {
+            return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+        }
+        return .None
+    }
+    if kind == "stream" && n == 3 {
+        if parse_nonzero_u64(parts[1]).is_some() && parse_flag_token(parts[2]).is_some() {
+            return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+        }
+        return .None
+    }
+    if (kind == "media_play" || kind == "media_pause" || kind == "media_restart") && n == 2 {
+        if parse_input_target(parts[1]) {
+            return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+        }
+        return .None
+    }
+    if kind == "media_seek" && n == 3 {
+        if parse_input_target(parts[1]) && parse_canonical_u64(parts[2]).is_some() {
+            return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+        }
+        return .None
+    }
+    if kind == "page" && n == 4 {
+        if !parse_input_target(parts[1]) || parts[2] != "goto" {
+            return .None
+        }
+        let page = match parse_canonical_u32(parts[3].clone()) { .Some(v) => v, .None => return .None }
+        if page < MAX_PAGED_PAGES {
+            return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+        }
+        return .None
+    }
+    if kind == "page" && n == 3 {
+        if !parse_input_target(parts[1]) {
+            return .None
+        }
+        let action = parts[2].clone()
+        if action == "next" || action == "previous" || action == "first" || action == "last" {
+            return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+        }
+        return .None
+    }
+    if kind == "wait" || kind == "delay" {
+        return .None
+    }
+    if kind == "run_script" && n == 2 {
+        if parse_nonzero_u64(parts[1]).is_some() {
+            return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+        }
+        return .None
+    }
+    if kind == "clock" && (n == 3 || n == 4) {
+        if !valid_clock_name(parts[1]) {
+            return .None
+        }
+        let operation = parts[2].clone()
+        if n == 3 {
+            if operation == "start" || operation == "pause" || operation == "reset" {
+                return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+            }
+            return .None
+        }
+        if operation == "set" || operation == "adjust" || operation == "preset" {
+            let value = match parse_canonical_i64(parts[3].clone()) {
+                .Some(v) => v
+                .None => return .None
+            }
+            if value < -MAX_CUE_CLOCK_VALUE_NS || value > MAX_CUE_CLOCK_VALUE_NS {
+                return .None
+            }
+            return .Some(CueTokenInfo { takes_program: false, text_bytes: 0 })
+        }
+        return .None
+    }
+    .None
+}
+
+pub fn shortcut_action_text(action: ShortcutAction) -> str {
+    let out = std.text.Builder.new()
+    match action {
+        .Actions { tokens } => {
+            out.push_str("actions:")
+            let i: u64 = 0
+            for token in tokens {
+                if i != 0 {
+                    out.push_byte(47)
+                }
+                out.push_str(token)
+                i += 1
+            }
+        }
+        .Cue { list, operation } => {
+            out.push_str("cue:")
+            out.push_u64(list)
+            match operation {
+                .Go { cue } => {
+                    out.push_str(":go:")
+                    match cue {
+                        .Some(id) => out.push_u64(id)
+                        .None => out.push_byte(45)
+                    }
+                }
+                .Stop => out.push_str(":stop")
+                .Back => out.push_str(":back")
+                .Skip => out.push_str(":skip")
+                .Reset => out.push_str(":reset")
+            }
+        }
+        .Script { script } => {
+            out.push_str("script:")
+            out.push_u64(script)
+        }
+    }
+    out.to_str()
+}
+
+pub fn validate_shortcut_action(action: ShortcutAction) fails { PresetError } {
+    match action {
+        .Actions { tokens } => {
+            if tokens.len() == 0 || tokens.len() > MAX_SHORTCUT_ACTIONS {
+                fail PresetError.Invalid { message: "shortcut action holds 1 to ${MAX_SHORTCUT_ACTIONS} cue actions" }
+            }
+            let takes: u64 = 0
+            let text_bytes: u64 = 0
+            for token in tokens {
+                let info = match valid_cue_token(token) {
+                    .Some(value) => value
+                    .None => fail PresetError.Invalid { message: "invalid shortcut action token `${token}`" }
+                }
+                if info.takes_program {
+                    takes += 1
+                }
+                text_bytes += info.text_bytes
+            }
+            if takes > 1 {
+                fail PresetError.Invalid { message: "shortcut action takes Program more than once" }
+            }
+            if text_bytes > MAX_SHORTCUT_TEXT_BYTES {
+                fail PresetError.Invalid { message: "shortcut action title text exceeds ${MAX_SHORTCUT_TEXT_BYTES} bytes" }
+            }
+        }
+        .Cue { list, operation } => {
+            if list == 0 {
+                fail PresetError.Invalid { message: "shortcut cue list id must be nonzero" }
+            }
+            match operation {
+                .Go { cue } => match cue {
+                    .Some(value) if value == 0 => fail PresetError.Invalid { message: "shortcut cue id must be nonzero" }
+                    _ => ()
+                }
+                _ => ()
+            }
+        }
+        .Script { script } => {
+            if script == 0 {
+                fail PresetError.Invalid { message: "shortcut script id must be nonzero" }
+            }
+        }
+    }
+}
+
+pub fn parse_shortcut_action_text(text: str) -> ShortcutAction fails { PresetError } {
+    let action: ShortcutAction = if text.starts_with("actions:") {
+        let body = text[8..text.len()].clone()
+        let tokens: Vec<str> = Vec.new()
+        for token in body.split("/") {
+            tokens.push(token.clone())
+        }
+        ShortcutAction.Actions { tokens }
+    } else if text.starts_with("script:") {
+        let id_text = text[7..text.len()].clone()
+        let script = match parse_nonzero_u64(id_text) {
+            .Some(value) => value
+            .None => fail PresetError.Invalid { message: "invalid shortcut action `${text}`" }
+        }
+        ShortcutAction.Script { script }
+    } else if text.starts_with("cue:") {
+        let body = text[4..text.len()].clone()
+        let parts = body.split(":")
+        match parts.len() {
+            2 => {
+                let list = match parse_nonzero_u64(parts[0].clone()) {
+                    .Some(value) => value
+                    .None => fail PresetError.Invalid { message: "invalid shortcut action `${text}`" }
+                }
+                let op = parts[1].clone()
+                let operation = match op {
+                    "stop" => ShortcutCueOperation.Stop
+                    "back" => ShortcutCueOperation.Back
+                    "skip" => ShortcutCueOperation.Skip
+                    "reset" => ShortcutCueOperation.Reset
+                    _ => fail PresetError.Invalid { message: "invalid shortcut action `${text}`" }
+                }
+                ShortcutAction.Cue { list, operation }
+            }
+            3 => {
+                let list = match parse_nonzero_u64(parts[0].clone()) {
+                    .Some(value) => value
+                    .None => fail PresetError.Invalid { message: "invalid shortcut action `${text}`" }
+                }
+                if parts[1] != "go" {
+                    fail PresetError.Invalid { message: "invalid shortcut action `${text}`" }
+                }
+                let cue_text = parts[2].clone()
+                let cue: Option<u64> = if cue_text == "-" {
+                    .None
+                } else {
+                    match parse_nonzero_u64(cue_text) {
+                        .Some(value) => .Some(value)
+                        .None => fail PresetError.Invalid { message: "invalid shortcut action `${text}`" }
+                    }
+                }
+                ShortcutAction.Cue { list, operation: .Go { cue } }
+            }
+            _ => fail PresetError.Invalid { message: "invalid shortcut action `${text}`" }
+        }
+    } else {
+        fail PresetError.Invalid { message: "invalid shortcut action `${text}`" }
+    }
+    validate_shortcut_action(action)?
+    action
+}
+
+// ---- Shortcut specs and sets ----
+
+@derive(Eq, Show)
+pub struct ShortcutSpec {
+    pub name: str
+    pub enabled: bool
+    pub key: Option<ShortcutKey>
+    pub osc: Option<str>
+    pub action: ShortcutAction
+}
+
+@derive(Eq, Show)
+pub struct ShortcutStatus {
+    pub id: u64
+    pub spec: ShortcutSpec
+}
+
+pub fn validate_shortcut_spec(spec: ShortcutSpec) fails { PresetError } {
+    if !shortcut_name_is_valid(spec.name) {
+        fail PresetError.Invalid { message: "invalid shortcut name `${spec.name}`" }
+    }
+    match spec.key {
+        .Some(key) => {
+            if !key.is_valid() {
+                fail PresetError.Invalid { message: "invalid shortcut key `${key.key}`" }
+            }
+        }
+        .None => ()
+    }
+    match spec.osc {
+        .Some(osc) => {
+            if !shortcut_osc_is_valid(osc) {
+                fail PresetError.Invalid { message: "invalid shortcut osc `${osc}`" }
+            }
+        }
+        .None => ()
+    }
+    validate_shortcut_action(spec.action)?
+}
+
+@derive(Eq, Show)
+pub struct ShortcutSetFile {
+    pub name: str
+    pub shortcuts: Vec<ShortcutSpec>
+}
+
+pub fn check_shortcut_set(set: ShortcutSetFile) fails { PresetError } {
+    check_preset_name(set.name, MAX_SHORTCUT_SET_NAME_BYTES)?
+    if set.shortcuts.len() == 0 || set.shortcuts.len() > MAX_SHORTCUTS {
+        fail PresetError.Invalid { message: "a shortcut set holds 1 to ${MAX_SHORTCUTS} shortcuts, not ${set.shortcuts.len()}" }
+    }
+    let i: u64 = 0
+    while i < set.shortcuts.len() {
+        let shortcut = set.shortcuts[i]
+        validate_shortcut_spec(shortcut)?
+        let j: u64 = 0
+        while j < i {
+            let other = set.shortcuts[j]
+            if other.name == shortcut.name {
+                fail PresetError.Invalid { message: "shortcut name ${json_quote(shortcut.name)} is used twice" }
+            }
+            match shortcut.key {
+                .Some(key) => match other.key {
+                    .Some(other_key) => {
+                        if other_key.clashes(key) {
+                            fail PresetError.Invalid { message: "shortcuts ${json_quote(other.name)} and ${json_quote(shortcut.name)} share a key" }
+                        }
+                    }
+                    .None => ()
+                }
+                .None => ()
+            }
+            match shortcut.osc {
+                .Some(osc) => match other.osc {
+                    .Some(other_osc) => {
+                        if other_osc == osc {
+                            fail PresetError.Invalid { message: "shortcuts ${json_quote(other.name)} and ${json_quote(shortcut.name)} share an OSC name" }
+                        }
+                    }
+                    .None => ()
+                }
+                .None => ()
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+pub fn encode_shortcut_set_file(set: ShortcutSetFile) -> str fails { PresetError } {
+    check_shortcut_set(set)?
+    let out = std.text.Builder.new()
+    out.push_str("{\"schema_version\": ${PRESET_FORMAT_VERSION}, \"kind\": \"shortcut_set\", \"name\": ")
+    out.push_str(json_quote(set.name))
+    out.push_str(", \"shortcuts\": [")
+    let index: u64 = 0
+    for shortcut in set.shortcuts {
+        if index != 0 {
+            out.push_str(", ")
+        }
+        write_shortcut_spec(mut out, shortcut)
+        index += 1
+    }
+    out.push_str("]}")
+    canonical_pretty(out.to_str())?
+}
+
+priv fn write_stroke(mut out: std.text.Builder, stroke: ShortcutStroke) {
+    out.push_str("\"key\": ")
+    out.push_str(json_quote(stroke.key))
+    out.push_str(", \"command\": ")
+    out.push_bool(stroke.command)
+    out.push_str(", \"shift\": ")
+    out.push_bool(stroke.shift)
+    out.push_str(", \"alt\": ")
+    out.push_bool(stroke.alt)
+}
+
+priv fn write_shortcut_spec(mut out: std.text.Builder, shortcut: ShortcutSpec) {
+    out.push_str("{\"name\": ")
+    out.push_str(json_quote(shortcut.name))
+    out.push_str(", \"enabled\": ")
+    out.push_bool(shortcut.enabled)
+    out.push_str(", \"key\": ")
+    match shortcut.key {
+        .None => out.push_str("null")
+        .Some(key) => {
+            out.push_byte(123)
+            write_stroke(mut out, key.first_stroke())
+            out.push_str(", \"then\": ")
+            match key.then {
+                .Some(then) => {
+                    out.push_byte(123)
+                    write_stroke(mut out, then)
+                    out.push_byte(125)
+                }
+                .None => out.push_str("null")
+            }
+            out.push_str(", \"scope\": ")
+            match key.scope {
+                .Some(scope) => out.push_str(json_quote(scope))
+                .None => out.push_str("null")
+            }
+            out.push_byte(125)
+        }
+    }
+    out.push_str(", \"osc\": ")
+    match shortcut.osc {
+        .Some(osc) => out.push_str(json_quote(osc))
+        .None => out.push_str("null")
+    }
+    out.push_str(", \"action\": ")
+    out.push_str(json_quote(shortcut_action_text(shortcut.action)))
+    out.push_byte(125)
+}
+
+pub fn decode_shortcut_set_file(source: str) -> ShortcutSetFile fails { PresetError } {
+    let root = parse_preset_root(source, "shortcut_set", MAX_SHORTCUT_SET_FILE_BYTES)?
+    let name = root.string("name")?
+    let shortcuts_value = root.take("shortcuts")?
+    let items = expect_json_array(move shortcuts_value, "shortcuts")?
+    let shortcuts: Vec<ShortcutSpec> = Vec.new()
+    for item in move items {
+        shortcuts.push(parse_shortcut_value(move item)?)
+    }
+    root.finish()?
+    let set = ShortcutSetFile { name, shortcuts }
+    check_shortcut_set(set)?
+    set
+}
+
+priv fn parse_shortcut_value(move value: JsonValue) -> ShortcutSpec fails { PresetError } {
+    let object = JsonObject.new(move value, "shortcut")?
+    let name = object.string("name")?
+    let enabled = object.boolean("enabled")?
+    let key_value = object.take("key")?
+    let key: Option<ShortcutKey> = match key_value {
+        .Null => .None
+        .Array(_) | .Bool(_) | .Number(_) | .NegativeNumber(_) | .String(_) | .Object(_) => .Some(parse_shortcut_key_value(move key_value)?)
+    }
+    let osc_value = object.take("osc")?
+    let osc: Option<str> = match osc_value {
+        .Null => .None
+        .String(text) => .Some(text)
+        _ => fail json_shape("shortcut osc must be a string or null")
+    }
+    let action_text = object.string("action")?
+    let action = parse_shortcut_action_text(action_text)?
+    object.finish()?
+    ShortcutSpec { name, enabled, key, osc, action }
+}
+
+priv fn parse_shortcut_key_value(move value: JsonValue) -> ShortcutKey fails { PresetError } {
+    let object = JsonObject.new(move value, "shortcut key")?
+    let key_name = object.string("key")?
+    let command = object.boolean("command")?
+    let shift = object.boolean("shift")?
+    let alt = object.boolean("alt")?
+    let then_value = object.take("then")?
+    let then: Option<ShortcutStroke> = match then_value {
+        .Null => .None
+        .Array(_) | .Bool(_) | .Number(_) | .NegativeNumber(_) | .String(_) | .Object(_) => {
+            let stroke_obj = JsonObject.new(move then_value, "shortcut key stroke")?
+            let stroke = parse_stroke_fields(move stroke_obj)?
+            .Some(stroke)
+        }
+    }
+    let scope_value = object.take("scope")?
+    let scope: Option<str> = match scope_value {
+        .Null => .None
+        .String(text) => .Some(text)
+        _ => fail json_shape("shortcut key scope must be a string or null")
+    }
+    object.finish()?
+    ShortcutKey { key: key_name, command, shift, alt, then, scope }
+}
+
+priv fn parse_stroke_fields(move object: JsonObject) -> ShortcutStroke fails { PresetError } {
+    let key_name = object.string("key")?
+    let command = object.boolean("command")?
+    let shift = object.boolean("shift")?
+    let alt = object.boolean("alt")?
+    object.finish()?
+    ShortcutStroke { key: key_name, command, shift, alt }
+}
+
+// ---- Import planning (port of plan_shortcut_import) ----
+
+@derive(Eq, Show)
+pub enum ShortcutImportError {
+    TooMany { total: u64 }
+    KeyTaken { imported: str, existing: str }
+    OscTaken { imported: str, existing: str }
+    Swap { first: str, second: str }
+    NoFreeId
+}
+
+@derive(Eq, Show)
+pub struct ShortcutImportPlan {
+    pub sets: Vec<ShortcutStatus>
+    pub added: u64
+    pub replaced: u64
+    pub unchanged: u64
+}
+
+priv fn spec_key_clash(first: ShortcutSpec, second: ShortcutSpec) -> bool {
+    match (first.key, second.key) {
+        (.Some(a), .Some(b)) => a.clashes(b)
+        _ => false
+    }
+}
+
+priv fn spec_osc_clash(first: ShortcutSpec, second: ShortcutSpec) -> bool {
+    match (first.osc, second.osc) {
+        (.Some(a), .Some(b)) => a == b
+        _ => false
+    }
+}
+
+/// Whether `candidate` clashes with `other` over a key (true) or OSC name
+/// (false), or does not clash at all.
+priv fn shortcut_clash(candidate: ShortcutSpec, other: ShortcutSpec) -> Option<bool> {
+    if spec_key_clash(candidate, other) {
+        .Some(true)
+    } else if spec_osc_clash(candidate, other) {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn first_clash_in(shortcuts: Vec<ShortcutStatus>, id: u64, candidate: ShortcutSpec) -> Option<ShortcutStatus> {
+    for other in shortcuts {
+        if other.id != id {
+            match shortcut_clash(candidate, other.spec) {
+                .Some(_) => return .Some(other.clone())
+                .None => ()
+            }
+        }
+    }
+    .None
+}
+
+priv fn fresh_shortcut_id(taken: Vec<u64>) -> Option<u64> {
+    let maximum: u64 = 0
+    for id in taken {
+        if id > maximum {
+            maximum = id
+        }
+    }
+    if maximum < 18_446_744_073_709_551_615 {
+        return .Some(maximum + 1)
+    }
+    let candidate: u64 = 1
+    while candidate < 18_446_744_073_709_551_614 {
+        if !taken.contains(candidate) {
+            return .Some(candidate)
+        }
+        candidate += 1
+    }
+    .None
+}
+
+pub fn plan_shortcut_import(existing: Vec<ShortcutStatus>, imported: Vec<ShortcutSpec>) -> ShortcutImportPlan fails { ShortcutImportError } {
+    let sets: Vec<ShortcutStatus> = Vec.new()
+    let pending: Vec<ShortcutStatus> = Vec.new()
+    let ids: Vec<u64> = Vec.new()
+    for status in existing {
+        ids.push(status.id)
+    }
+    let added: u64 = 0
+    let replaced: u64 = 0
+    let unchanged: u64 = 0
+    for spec in imported {
+        let matched_index: Option<u64> = .None
+        let i: u64 = 0
+        while i < existing.len() {
+            if existing[i].spec.name == spec.name {
+                matched_index = .Some(i)
+                break
+            }
+            i += 1
+        }
+        match matched_index {
+            .Some(index) => {
+                let found = existing[index]
+                if found.spec == spec {
+                    unchanged += 1
+                } else {
+                    replaced += 1
+                    pending.push(ShortcutStatus { id: found.id, spec: spec.clone() })
+                }
+            }
+            .None => {
+                let id = match fresh_shortcut_id(ids) {
+                    .Some(value) => value
+                    .None => fail ShortcutImportError.NoFreeId
+                }
+                ids.push(id)
+                added += 1
+                pending.push(ShortcutStatus { id, spec: spec.clone() })
+            }
+        }
+    }
+    let total = existing.len() + added
+    if total > MAX_SHORTCUTS {
+        fail ShortcutImportError.TooMany { total }
+    }
+    let merged: Vec<ShortcutStatus> = existing.clone()
+    for edit in pending {
+        let found = false
+        let k: u64 = 0
+        while k < merged.len() {
+            if merged[k].id == edit.id {
+                merged[k].spec = edit.spec.clone()
+                found = true
+                break
+            }
+            k += 1
+        }
+        if !found {
+            merged.push(edit.clone())
+        }
+    }
+    for edit in pending {
+        match first_clash_in(merged, edit.id, edit.spec) {
+            .Some(other) => {
+                match shortcut_clash(edit.spec, other.spec) {
+                    .Some(true) => fail ShortcutImportError.KeyTaken { imported: edit.spec.name.clone(), existing: other.spec.name.clone() }
+                    _ => fail ShortcutImportError.OscTaken { imported: edit.spec.name.clone(), existing: other.spec.name.clone() }
+                }
+            }
+            .None => ()
+        }
+    }
+    let current: Vec<ShortcutStatus> = existing.clone()
+    let work: Vec<ShortcutStatus> = pending.clone()
+    while work.len() > 0 {
+        let chosen: Option<u64> = .None
+        let w: u64 = 0
+        while w < work.len() {
+            match first_clash_in(current, work[w].id, work[w].spec) {
+                .None => {
+                    chosen = .Some(w)
+                    break
+                }
+                .Some(_) => w += 1
+            }
+        }
+        let index = match chosen {
+            .Some(value) => value
+            .None => {
+                let first = work[0]
+                let second = match first_clash_in(current, first.id, first.spec) {
+                    .Some(other) => other.spec.name.clone()
+                    .None => ""
+                }
+                fail ShortcutImportError.Swap { first: first.spec.name.clone(), second }
+            }
+        }
+        let edit = work[index].clone()
+        // Remove the chosen edit preserving order.
+        let remaining: Vec<ShortcutStatus> = Vec.new()
+        let wi: u64 = 0
+        while wi < work.len() {
+            if wi != index {
+                remaining.push(work[wi].clone())
+            }
+            wi += 1
+        }
+        work = remaining
+        sets.push(edit.clone())
+        let found = false
+        let k: u64 = 0
+        while k < current.len() {
+            if current[k].id == edit.id {
+                current[k].spec = edit.spec.clone()
+                found = true
+                break
+            }
+            k += 1
+        }
+        if !found {
+            current.push(edit)
+        }
+    }
+    ShortcutImportPlan { sets, added, replaced, unchanged }
+}
+
+// ---- Action binding maps with conflict reports ----
+
+@derive(Eq, Show)
+pub struct ActionBinding {
+    pub action: str
+    pub key: ShortcutKey
+}
+
+@derive(Eq, Show)
+pub struct BindingConflict {
+    pub incoming_action: str
+    pub existing_action: str
+    pub key: ShortcutKey
+}
+
+@derive(Eq, Show)
+pub struct BindingMergeResult {
+    pub bindings: Vec<ActionBinding>
+    pub conflicts: Vec<BindingConflict>
+    pub applied: bool
+}
+
+pub fn bind_shortcut_action(bindings: Vec<ActionBinding>, action: str, key: ShortcutKey, overwrite: bool) -> BindingMergeResult fails { PresetError } {
+    if !key.is_valid() {
+        fail PresetError.Invalid { message: "invalid shortcut key `${key.key}`" }
+    }
+    if action.trim().is_empty() || action.len() > 128 || has_control_chars(action) {
+        fail PresetError.Invalid { message: "invalid shortcut action name `${action}`" }
+    }
+    let conflicts: Vec<BindingConflict> = Vec.new()
+    let existing_same: Option<u64> = find_binding_for_action(bindings, action)
+    let other_clash: Option<u64> = .None
+    let i: u64 = 0
+    while i < bindings.len() {
+        let binding = bindings[i]
+        if binding.action != action && binding.key.clashes(key) {
+            conflicts.push(BindingConflict { incoming_action: action.clone(), existing_action: binding.action.clone(), key: key.clone() })
+        }
+        i += 1
+    }
+    finalize_binding_change(bindings, action, key, overwrite, existing_same, conflicts)?
+}
+
+priv fn find_binding_for_action(bindings: Vec<ActionBinding>, action: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < bindings.len() {
+        if bindings[i].action == action {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn finalize_binding_change(bindings: Vec<ActionBinding>, action: str, key: ShortcutKey, overwrite: bool, existing_same: Option<u64>, conflicts: Vec<BindingConflict>) -> BindingMergeResult fails { PresetError } {
+    if conflicts.len() > 0 && !overwrite {
+        return BindingMergeResult { bindings: bindings.clone(), conflicts: conflicts.clone(), applied: false }
+    }
+    match existing_same {
+        .Some(index) => {
+            if old_key_equals(bindings[index].key, key) && conflicts.len() == 0 {
+                return BindingMergeResult { bindings: bindings.clone(), conflicts: conflicts.clone(), applied: false }
+            }
+        }
+        .None => ()
+    }
+    let ordered: Vec<ActionBinding> = Vec.new()
+    let placed = false
+    let j: u64 = 0
+    while j < bindings.len() {
+        let binding = bindings[j]
+        if binding.action == action {
+            if !placed {
+                ordered.push(ActionBinding { action: action.clone(), key: key.clone() })
+                placed = true
+            }
+        } else if overwrite && binding.key.clashes(key) {
+            // clobbered conflicting binding
+        } else {
+            ordered.push(binding.clone())
+        }
+        j += 1
+    }
+    if !placed {
+        ordered.push(ActionBinding { action: action.clone(), key: key.clone() })
+    }
+    BindingMergeResult { bindings: ordered, conflicts: conflicts.clone(), applied: true }
+}
+
+priv fn old_key_equals(first: ShortcutKey, second: ShortcutKey) -> bool {
+    first.key == second.key && first.command == second.command && first.shift == second.shift && first.alt == second.alt && first.scope == second.scope && short_optional_stroke_equal(first.then, second.then)
+}
+
+priv fn short_optional_stroke_equal(first: Option<ShortcutStroke>, second: Option<ShortcutStroke>) -> bool {
+    match (first, second) {
+        (.Some(a), .Some(b)) => a.same_stroke(b)
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+pub fn merge_action_bindings(existing: Vec<ActionBinding>, incoming: Vec<ActionBinding>, overwrite: bool) -> BindingMergeResult fails { PresetError } {
+    let current: Vec<ActionBinding> = existing.clone()
+    let conflicts: Vec<BindingConflict> = Vec.new()
+    let applied: bool = false
+    for entry in incoming {
+        let step = bind_shortcut_action(current.clone(), entry.action, entry.key, overwrite)?
+        for conflict in step.conflicts {
+            conflicts.push(conflict.clone())
+        }
+        if step.applied {
+            current = step.bindings
+            applied = true
+        }
+    }
+    BindingMergeResult { bindings: current, conflicts, applied }
+}
+
+// ---- Shortcut set merge with conflict report ----
+
+@derive(Eq, Show)
+pub struct ShortcutMergeConflict {
+    pub incoming: str
+    pub existing: str
+    pub reason: str
+}
+
+@derive(Eq, Show)
+pub struct ShortcutMergeReport {
+    pub merged: ShortcutSetFile
+    pub conflicts: Vec<ShortcutMergeConflict>
+    pub applied: bool
+}
+
+pub fn merge_shortcut_sets(existing: ShortcutSetFile, incoming: ShortcutSetFile, overwrite: bool) -> ShortcutMergeReport {
+    let merged_shortcuts: Vec<ShortcutSpec> = existing.shortcuts.clone()
+    let conflicts: Vec<ShortcutMergeConflict> = Vec.new()
+    let applied: bool = false
+    for spec in incoming.shortcuts {
+        let identical = false
+        let scan: u64 = 0
+        while scan < merged_shortcuts.len() {
+            if merged_shortcuts[scan].name == spec.name && merged_shortcuts[scan] == spec {
+                identical = true
+                break
+            }
+            scan += 1
+        }
+        if identical {
+            continue
+        }
+        let spec_conflicts: Vec<ShortcutMergeConflict> = Vec.new()
+        let i: u64 = 0
+        while i < merged_shortcuts.len() {
+            let other = merged_shortcuts[i]
+            if other.name == spec.name {
+                spec_conflicts.push(ShortcutMergeConflict { incoming: spec.name.clone(), existing: other.name.clone(), reason: "name".clone() })
+            }
+            if spec_key_clash(spec, other) {
+                spec_conflicts.push(ShortcutMergeConflict { incoming: spec.name.clone(), existing: other.name.clone(), reason: "key".clone() })
+            }
+            if spec_osc_clash(spec, other) {
+                spec_conflicts.push(ShortcutMergeConflict { incoming: spec.name.clone(), existing: other.name.clone(), reason: "osc".clone() })
+            }
+            i += 1
+        }
+        let has_conflict = spec_conflicts.len() > 0
+        if has_conflict && !overwrite {
+            let ci: u64 = 0
+            while ci < spec_conflicts.len() {
+                conflicts.push(spec_conflicts[ci].clone())
+                ci += 1
+            }
+            continue
+        }
+        let ci: u64 = 0
+        while ci < spec_conflicts.len() {
+            conflicts.push(spec_conflicts[ci].clone())
+            ci += 1
+        }
+        let remaining: Vec<ShortcutSpec> = Vec.new()
+        let j: u64 = 0
+        while j < merged_shortcuts.len() {
+            let other = merged_shortcuts[j]
+            let clash = other.name == spec.name || spec_key_clash(spec, other) || spec_osc_clash(spec, other)
+            if !(overwrite && clash) {
+                remaining.push(other.clone())
+            }
+            j += 1
+        }
+        if remaining.len() + 1 > MAX_SHORTCUTS {
+            conflicts.push(ShortcutMergeConflict { incoming: spec.name.clone(), existing: "".clone(), reason: "limit".clone() })
+            continue
+        }
+        merged_shortcuts = remaining
+        merged_shortcuts.push(spec.clone())
+        applied = true
+    }
+    let merged = ShortcutSetFile { name: existing.name.clone(), shortcuts: merged_shortcuts }
+    ShortcutMergeReport { merged, conflicts, applied }
+}

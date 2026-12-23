@@ -1,0 +1,693 @@
+namespace freemix.compositor
+
+// ---------------------------------------------------------------------------
+// Flatten layers: precompose nested scenes at explicit graph boundaries
+// (port of flatten.rs): exact single-layer hoisting, shared intermediates,
+// Sethi-Ullman dependency ordering, bounded peak memory, and deterministic
+// execution steps.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FlattenMode { Auto, Precompose }
+
+@derive(Eq, Show)
+pub struct GraphNode {
+    pub scene: SceneSpec
+    pub mode: FlattenMode
+}
+
+/// Compositor scenes addressable as layer sources.
+@derive(Eq, Show)
+pub struct SceneGraph {
+    pub nodes: Map<u64, GraphNode>
+}
+
+pub fn SceneGraph.new() -> SceneGraph {
+    SceneGraph { nodes: Map.new() }
+}
+
+pub fn SceneGraph.insert(
+    mut g: SceneGraph,
+    id: u64,
+    scene: SceneSpec,
+) -> () fails { FlattenError } {
+    if g.nodes.contains(id) { fail FlattenError.DuplicateScene { scene: id } }
+    g.nodes.insert(id, GraphNode { scene: scene.clone(), mode: .Auto })
+}
+
+pub fn SceneGraph.insert_with_mode(
+    mut g: SceneGraph,
+    id: u64,
+    scene: SceneSpec,
+    mode: FlattenMode,
+) -> () fails { FlattenError } {
+    if g.nodes.contains(id) { fail FlattenError.DuplicateScene { scene: id } }
+    g.nodes.insert(id, GraphNode { scene: scene.clone(), mode })
+}
+
+pub fn SceneGraph.contains(g: SceneGraph, id: u64) -> bool { g.nodes.contains(id) }
+
+pub fn SceneGraph.scene(g: SceneGraph, id: u64) -> Option<SceneSpec> {
+    match g.nodes.lookup(id) {
+        .Some(node) => .Some(node.scene)
+        .None => .None
+    }
+}
+
+pub fn SceneGraph.mode(g: SceneGraph, id: u64) -> Option<FlattenMode> {
+    match g.nodes.lookup(id) {
+        .Some(node) => .Some(node.mode)
+        .None => .None
+    }
+}
+
+pub fn SceneGraph.len(g: SceneGraph) -> u64 { g.nodes.len() }
+
+pub fn SceneGraph.is_empty(g: SceneGraph) -> bool { g.nodes.len() == 0u64 }
+
+/// Plan-time bounds for one flattened composition.
+@derive(Copy, Eq, Show, std.Json)
+pub struct FlattenLimits {
+    pub max_depth: u64 = 16
+    pub max_scenes: u64 = 64
+    pub max_live_intermediates: u64 = 32
+    pub max_intermediate_bytes: u64 = 536_870_912
+}
+
+pub fn FlattenLimits.defaults() -> FlattenLimits {
+    FlattenLimits {
+        max_depth: 16u64,
+        max_scenes: 64u64,
+        max_live_intermediates: 32u64,
+        max_intermediate_bytes: 512u64 * 1024u64 * 1024u64,
+    }
+}
+
+/// One step of a flattened composition, in execution order.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FlattenStep {
+    Render { scene: u64, slot: u64 }
+    Release { scene: u64, slot: u64 }
+    RenderRoot
+}
+
+/// Memory and quality cost of one precomposed scene.
+@derive(Copy, Eq, Show, std.Json)
+pub struct FlattenedScene {
+    pub scene: u64
+    pub width: u64
+    pub height: u64
+    pub bytes: u64
+    pub slot: u64
+    pub consumer_layers: u64
+    pub consumer_scenes: u64
+    pub rescaled_uses: u64
+    pub straight_alpha_uses: u64
+}
+
+/// A layer that was replaced by the single layer of the scene it drew.
+@derive(Copy, Eq, Show, std.Json)
+pub struct HoistedLayer {
+    pub consumer: u64
+    pub layer: u64
+    pub bypassed: u64
+}
+
+@derive(Eq, Show)
+pub struct FlattenedPlanEntry {
+    pub scene: u64
+    pub plan: RenderPlan
+}
+
+/// A deterministic, bounded schedule for one flattened root scene.
+@derive(Eq, Show)
+pub struct FlattenPlan {
+    pub root: u64
+    pub target: OutputTarget
+    pub plans: Vec<FlattenedPlanEntry>
+    pub steps: Vec<FlattenStep>
+    pub intermediates: Vec<FlattenedScene>
+    pub hoisted: Vec<HoistedLayer>
+    pub peak_live_bytes: u64
+    pub peak_live_intermediates: u64
+    pub scene_ids: Vec<u64>
+    pub output_bytes: u64
+}
+
+pub fn FlattenPlan.scene_plan(p: FlattenPlan, scene: u64) -> Option<RenderPlan> {
+    for i in 0..p.plans.len() {
+        if p.plans[i].scene == scene { return .Some(p.plans[i].plan.clone()) }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub enum FlattenError {
+    DuplicateScene { scene: u64 }
+    UnknownScene { scene: u64 }
+    SceneCycle { scene: u64 }
+    DepthExceeded { scene: u64, depth: u64, maximum: u64 }
+    TooManyScenes { maximum: u64 }
+    Plan { scene: u64, reason: str }
+    LiveIntermediatesExceeded { required: u64, maximum: u64 }
+    IntermediateBytesExceeded { required: u64, maximum: u64 }
+    LeafReusesSceneId { scene: u64 }
+    CompositorFailed { reason: str }
+}
+
+priv struct CompileCtx {
+    graph: SceneGraph
+    target: OutputTarget
+    limits: FlattenLimits
+    compiled: Map<u64, RenderPlan>
+    path: Vec<u64>
+    order: Vec<u64>
+}
+
+fn vec_contains_u64(xs: [u64], value: u64) -> bool {
+    for x in xs {
+        if x == value { return true }
+    }
+    false
+}
+
+fn plan_scene_deps(plan: RenderPlan, graph: SceneGraph) -> Vec<u64> {
+    let deps: Vec<u64> = []
+    for i in 0..plan.layers.len() {
+        let slot = plan.layers[i].source_slot
+        if graph.contains(slot) && !vec_contains_u64(deps.view_of(), slot) {
+            deps.push(slot)
+        }
+    }
+    deps
+}
+
+fn compile_visit(mut ctx: CompileCtx, id: u64, depth: u64) -> () fails { FlattenError } {
+    if ctx.compiled.contains(id) { return }
+    if vec_contains_u64(ctx.path.view_of(), id) { fail FlattenError.SceneCycle { scene: id } }
+    if depth > ctx.limits.max_depth {
+        fail FlattenError.DepthExceeded { scene: id, depth, maximum: ctx.limits.max_depth }
+    }
+    if ctx.compiled.len() >= ctx.limits.max_scenes {
+        fail FlattenError.TooManyScenes { maximum: ctx.limits.max_scenes }
+    }
+    let node = match ctx.graph.nodes.lookup(id) {
+        .Some(n) => n
+        .None => fail FlattenError.UnknownScene { scene: id }
+    }
+    ctx.path.push(id)
+    let compiled = try {
+        compile_scene(node.scene, ctx.target, .OperatorOnly)?
+    } catch {
+        _ => { fail FlattenError.Plan { scene: id, reason: "scene plan is invalid" } }
+    }
+    let plan = compiled.0
+    let deps = plan_scene_deps(plan, ctx.graph)
+    for i in 0..deps.len() {
+        compile_visit(mut ctx, deps[i], depth + 1u64)?
+    }
+    ctx.path.truncate(ctx.path.len() - 1u64)
+    ctx.compiled.insert(id, plan)
+    ctx.order.push(id)
+}
+
+/// Whether a consumer layer can be replaced by the single layer of the scene
+/// it draws (exact pixel copy conditions from flatten.rs).
+fn try_hoist_layer(
+    layer: LayerSpec,
+    compiled: Map<u64, RenderPlan>,
+    graph: SceneGraph,
+) -> Option<(LayerSpec, u64)> {
+    let inner_scene = layer.source_slot
+    if !graph.contains(inner_scene) { return .None }
+    match graph.mode(inner_scene) {
+        .Some(.Auto) => ()
+        _ => return .None
+    }
+    if layer.alpha_mode != .Premultiplied { return .None }
+    if layer.opacity_bp != FULL_OPACITY_BP { return .None }
+    if layer.rotation != .Deg0 { return .None }
+    if rem_euclid_i64(layer.rotation_millidegrees, FULL_TURN_MILLIDEGREES) != 0i64 { return .None }
+    if layer.crop is .Some(_) { return .None }
+    if layer.mask is .Some(_) { return .None }
+    if layer.key is .Some(_) { return .None }
+    if layer.matte is .Some(_) { return .None }
+    if layer.inset_border_width != 0u64 { return .None }
+    if layer.blend_mode != .Normal { return .None }
+    if layer.sampling != .Nearest { return .None }
+    if !layer.enabled { return .None }
+    let inner_plan = match compiled.lookup(inner_scene) {
+        .Some(p) => p
+        .None => return .None
+    }
+    if inner_plan.layers.len() != 1u64 { return .None }
+    if inner_plan.background != Rgba8.transparent() { return .None }
+    if inner_plan.safe_areas.len() != 0u64 { return .None }
+    if inner_plan.center_cross.enabled { return .None }
+    if layer.scale_width != inner_plan.width || layer.scale_height != inner_plan.height { return .None }
+    let inner = inner_plan.layers[0]
+    if rem_euclid_i64(inner.rotation_millidegrees, FULL_TURN_MILLIDEGREES) != 0i64 { return .None }
+    let fp = inner.transform().footprint()
+    if inner.translation_x < 0i64 || inner.translation_y < 0i64 { return .None }
+    if inner.translation_x + fp.0.to_i64() > inner_plan.width.to_i64() { return .None }
+    if inner.translation_y + fp.1.to_i64() > inner_plan.height.to_i64() { return .None }
+    let hoisted = LayerSpec {
+        source_slot: inner.source_slot,
+        z: layer.z,
+        translation_x: layer.translation_x + inner.translation_x,
+        translation_y: layer.translation_y + inner.translation_y,
+        scale_width: inner.scale_width,
+        scale_height: inner.scale_height,
+        rotation: inner.rotation,
+        rotation_millidegrees: inner.rotation_millidegrees,
+        crop: inner.crop,
+        opacity_bp: inner.opacity_bp,
+        alpha_mode: inner.alpha_mode,
+        blend_mode: inner.blend_mode,
+        sampling: inner.sampling,
+        mask: inner.mask,
+        key: inner.key,
+        matte: inner.matte,
+        inset_border_width: inner.inset_border_width,
+        enabled: inner.enabled,
+        overlay_inclusion: layer.overlay_inclusion,
+        scene_index: layer.scene_index,
+    }
+    .Some((hoisted, inner_scene))
+}
+
+fn sort_scene_ids(ids: Vec<u64>) -> Vec<u64> {
+    let out = ids.clone()
+    for i in 1..out.len() {
+        let key = out[i]
+        let j = i
+        while j > 0 && out[j - 1u64] > key {
+            out[j] = out[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = key
+    }
+    out
+}
+
+fn order_deps_by_surplus(deps: Vec<u64>, surplus: Map<u64, u64>) -> Vec<u64> {
+    let out = deps.clone()
+    let total = out.len()
+    for i in 1..total {
+        let key = out[i]
+        let key_rank = surplus.lookup(key) ?? 0u64
+        let j = i
+        while j > 0 {
+            let prev_rank = surplus.lookup(out[j - 1u64]) ?? 0u64
+            if prev_rank >= key_rank { break }
+            out[j] = out[j - 1u64]
+            j -= 1u64
+        }
+        out[j] = key
+    }
+    out
+}
+
+priv struct ScheduleState {
+    effective: Map<u64, RenderPlan>
+    graph: SceneGraph
+    surplus: Map<u64, u64>
+    remaining: Map<u64, u64>
+    rendered: Vec<u64>
+    scene_slots: Map<u64, u64>
+    used_slots: Vec<bool>
+    steps: Vec<FlattenStep>
+    live_intermediates: u64
+    live_bytes: u64
+    peak_intermediates: u64
+    peak_bytes: u64
+    limits: FlattenLimits
+}
+
+fn alloc_slot(mut st: ScheduleState) -> u64 {
+    for i in 0..st.used_slots.len() {
+        if !st.used_slots[i] {
+            st.used_slots[i] = true
+            return i
+        }
+    }
+    st.used_slots.push(true)
+    st.used_slots.len() - 1u64
+}
+
+fn schedule_render(mut st: ScheduleState, scene: u64, is_root: bool) -> () fails { FlattenError } {
+    if vec_contains_u64(st.rendered.view_of(), scene) { return }
+    let plan = match st.effective.lookup(scene) {
+        .Some(p) => p
+        .None => fail FlattenError.UnknownScene { scene }
+    }
+    let deps = plan_scene_deps(plan, st.graph)
+    let ordered = order_deps_by_surplus(deps, st.surplus)
+    for i in 0..ordered.len() {
+        let dep = ordered[i]
+        if !vec_contains_u64(st.rendered.view_of(), dep) {
+            schedule_render(mut st, dep, false)?
+        }
+    }
+    if is_root {
+        st.steps.push(.RenderRoot)
+        st.rendered.push(scene)
+    } else {
+        let slot = alloc_slot(mut st)
+        st.scene_slots.insert(scene, slot)
+        let bytes = plan.width * plan.height * 4u64
+        st.live_intermediates += 1u64
+        st.live_bytes += bytes
+        if st.live_intermediates > st.peak_intermediates {
+            st.peak_intermediates = st.live_intermediates
+        }
+        if st.live_bytes > st.peak_bytes {
+            st.peak_bytes = st.live_bytes
+        }
+        if st.live_intermediates > st.limits.max_live_intermediates {
+            fail FlattenError.LiveIntermediatesExceeded {
+                required: st.live_intermediates,
+                maximum: st.limits.max_live_intermediates,
+            }
+        }
+        if st.live_bytes > st.limits.max_intermediate_bytes {
+            fail FlattenError.IntermediateBytesExceeded {
+                required: st.live_bytes,
+                maximum: st.limits.max_intermediate_bytes,
+            }
+        }
+        st.steps.push(.Render { scene, slot })
+        st.rendered.push(scene)
+    }
+    // Release dependencies whose last consuming scene has now rendered.
+    for i in 0..ordered.len() {
+        let dep = ordered[i]
+        let rem = st.remaining.lookup(dep) ?? 0u64
+        let next = if rem > 0u64 { rem - 1u64 } else { 0u64 }
+        st.remaining.insert(dep, next)
+        if next == 0u64 {
+            let slot = st.scene_slots.lookup(dep) ?? 0u64
+            st.steps.push(.Release { scene: dep, slot })
+            if slot < st.used_slots.len() { st.used_slots[slot] = false }
+            st.live_intermediates = if st.live_intermediates > 0u64 { st.live_intermediates - 1u64 } else { 0u64 }
+            let dep_plan = st.effective.lookup(dep)
+            match dep_plan {
+                .Some(p) => {
+                    let bytes = p.width * p.height * 4u64
+                    st.live_bytes = if st.live_bytes > bytes { st.live_bytes - bytes } else { 0u64 }
+                }
+                .None => ()
+            }
+        }
+    }
+}
+
+fn count_consumers(
+    effective: Map<u64, RenderPlan>,
+    scene_ids: [u64],
+    target: u64,
+) -> (u64, u64, u64, u64) {
+    let consumer_layers: u64 = 0u64
+    let consumer_scenes: u64 = 0u64
+    let rescaled: u64 = 0u64
+    let straight: u64 = 0u64
+    for si in 0..scene_ids.len() {
+        let plan = match effective.lookup(scene_ids[si]) {
+            .Some(p) => p
+            .None => continue
+        }
+        let scene_uses: bool = false
+        for li in 0..plan.layers.len() {
+            let layer = plan.layers[li]
+            if layer.source_slot == target {
+                scene_uses = true
+                consumer_layers += 1u64
+                if layer.scale_width != plan.width || layer.scale_height != plan.height {
+                    rescaled += 1u64
+                }
+                if layer.alpha_mode == .Straight {
+                    straight += 1u64
+                }
+            }
+        }
+        if scene_uses { consumer_scenes += 1u64 }
+    }
+    (consumer_layers, consumer_scenes, rescaled, straight)
+}
+
+fn flatten_effective(
+    compiled: Map<u64, RenderPlan>,
+    graph: SceneGraph,
+    order: Vec<u64>,
+) -> (Map<u64, RenderPlan>, Vec<HoistedLayer>) {
+    let effective: Map<u64, RenderPlan> = Map.new()
+    let hoisted: Vec<HoistedLayer> = []
+    for si in 0..order.len() {
+        let scene_id = order[si]
+        let base = match compiled.lookup(scene_id) {
+            .Some(p) => p
+            .None => continue
+        }
+        let new_layers: Vec<LayerSpec> = Vec.with_capacity<LayerSpec>(base.layers.len())
+        for li in 0..base.layers.len() {
+            let layer = base.layers[li]
+            match try_hoist_layer(layer, compiled, graph) {
+                .Some(pair) => {
+                    hoisted.push(HoistedLayer { consumer: scene_id, layer: li, bypassed: pair.1 })
+                    new_layers.push(pair.0)
+                }
+                .None => new_layers.push(layer)
+            }
+        }
+        let plan = RenderPlan {
+            width: base.width,
+            height: base.height,
+            background: base.background,
+            target: base.target,
+            layers: new_layers,
+            safe_areas: base.safe_areas,
+            center_cross: base.center_cross,
+        }
+        effective.insert(scene_id, plan)
+    }
+    (effective, hoisted)
+}
+
+/// Plans the flattened composition of `root` for `target`.
+pub fn plan_flatten(
+    graph: SceneGraph,
+    root: u64,
+    target: OutputTarget,
+    limits: FlattenLimits,
+) -> FlattenPlan fails { FlattenError } {
+    if !graph.contains(root) { fail FlattenError.UnknownScene { scene: root } }
+    let ctx = CompileCtx {
+        graph: graph.clone(),
+        target,
+        limits,
+        compiled: Map.new(),
+        path: [],
+        order: [],
+    }
+    compile_visit(mut ctx, root, 0u64)?
+    let compiled = ctx.compiled.clone()
+    let order = ctx.order.clone()
+    let (effective, hoisted) = flatten_effective(compiled, graph, order.clone())
+    let scene_ids = sort_scene_ids(order.clone())
+    let output_bytes = match effective.lookup(root) {
+        .Some(p) => p.width * p.height * 4u64,
+        .None => 0u64
+    }
+
+    // Surplus (Sethi-Ullman register rank) computed in dependency-first order.
+    let surplus: Map<u64, u64> = Map.new()
+    for si in 0..order.len() {
+        let scene = order[si]
+        let plan = match effective.lookup(scene) {
+            .Some(p) => p
+            .None => continue
+        }
+        let deps = plan_scene_deps(plan, graph)
+        let ranks: Vec<u64> = Vec.with_capacity<u64>(deps.len())
+        for di in 0..deps.len() {
+            ranks.push(surplus.lookup(deps[di]) ?? 0u64)
+        }
+        // Sort ranks descending (insertion sort).
+        for i in 1..ranks.len() {
+            let key = ranks[i]
+            let j = i
+            while j > 0 && ranks[j - 1u64] < key {
+                ranks[j] = ranks[j - 1u64]
+                j -= 1u64
+            }
+            ranks[j] = key
+        }
+        let rank: u64 = if ranks.len() == 0u64 { 0u64 } else {
+            let best: u64 = 0u64
+            for i in 0..ranks.len() {
+                let cand = ranks[i] + i
+                if cand > best { best = cand }
+            }
+            best
+        }
+        surplus.insert(scene, rank)
+    }
+
+    // Number of distinct consuming parent scenes per scene.
+    let remaining: Map<u64, u64> = Map.new()
+    for si in 0..order.len() {
+        let scene = order[si]
+        let plan = match effective.lookup(scene) {
+            .Some(p) => p
+            .None => continue
+        }
+        let deps = plan_scene_deps(plan, graph)
+        for di in 0..deps.len() {
+            let dep = deps[di]
+            let cur = remaining.lookup(dep) ?? 0u64
+            remaining.insert(dep, cur + 1u64)
+        }
+    }
+
+    let state = ScheduleState {
+        effective: effective.clone(),
+        graph: graph.clone(),
+        surplus,
+        remaining,
+        rendered: [],
+        scene_slots: Map.new(),
+        used_slots: [],
+        steps: [],
+        live_intermediates: 0u64,
+        live_bytes: 0u64,
+        peak_intermediates: 0u64,
+        peak_bytes: 0u64,
+        limits,
+    }
+    schedule_render(mut state, root, true)?
+    let steps = state.steps.clone()
+    let scene_slots = state.scene_slots.clone()
+
+    let intermediates: Vec<FlattenedScene> = []
+    for i in 0..steps.len() {
+        match steps[i] {
+            .Render { scene, slot } => {
+                let plan = match effective.lookup(scene) {
+                    .Some(p) => p
+                    .None => continue
+                }
+                let counts = count_consumers(effective, scene_ids.view_of(), scene)
+                intermediates.push(FlattenedScene {
+                    scene,
+                    width: plan.width,
+                    height: plan.height,
+                    bytes: plan.width * plan.height * 4u64,
+                    slot: scene_slots.lookup(scene) ?? slot,
+                    consumer_layers: counts.0,
+                    consumer_scenes: counts.1,
+                    rescaled_uses: counts.2,
+                    straight_alpha_uses: counts.3,
+                })
+            }
+            _ => ()
+        }
+    }
+
+    let plans: Vec<FlattenedPlanEntry> = Vec.with_capacity<FlattenedPlanEntry>(order.len())
+    for si in 0..order.len() {
+        let scene = order[si]
+        match effective.lookup(scene) {
+            .Some(plan) => plans.push(FlattenedPlanEntry { scene, plan })
+            .None => ()
+        }
+    }
+
+    FlattenPlan {
+        root,
+        target,
+        plans,
+        steps,
+        intermediates,
+        hoisted,
+        peak_live_bytes: state.peak_bytes,
+        peak_live_intermediates: state.peak_intermediates,
+        scene_ids,
+        output_bytes,
+    }
+}
+
+/// Executes a flattened schedule. Leaf inputs are indexed by their source slot;
+/// a scene id must not collide with a leaf slot. Intermediate frames are kept
+/// in a dense slot array as the schedule renders and releases them.
+pub fn compose_flattened(
+    plan: FlattenPlan,
+    leaf_inputs: Vec<freemix.types.RawVideo>,
+) -> freemix.types.RawVideo fails { FlattenError } {
+    for si in 0..plan.scene_ids.len() {
+        let sid = plan.scene_ids[si]
+        if sid < leaf_inputs.len() {
+            fail FlattenError.LeafReusesSceneId { scene: sid }
+        }
+    }
+    let max_id: u64 = if leaf_inputs.len() > 0u64 { leaf_inputs.len() - 1u64 } else { 0u64 }
+    for i in 0..plan.scene_ids.len() {
+        if plan.scene_ids[i] > max_id { max_id = plan.scene_ids[i] }
+    }
+    for pi in 0..plan.plans.len() {
+        let entry = plan.plans[pi]
+        for li in 0..entry.plan.layers.len() {
+            let slot = entry.plan.layers[li].source_slot
+            if slot > max_id { max_id = slot }
+        }
+    }
+    if max_id > 65_535u64 { fail FlattenError.TooManyScenes { maximum: 65_535u64 } }
+    let dummy_format = freemix.types.VideoFormat {
+        dims: freemix.types.VideoDimensions { width: 1u64, height: 1u64 },
+        rate: freemix.types.FPS_25,
+        pixel: .Rgba8,
+        scan: .Progressive,
+        color: freemix.types.BT709_LIMITED,
+    }
+    let dummy = freemix.types.RawVideo {
+        data: [0u8, 0u8, 0u8, 0u8].to_vec(),
+        format: dummy_format,
+        pts_ns: 0,
+        duration_ns: dummy_format.rate.frame_ns(),
+        keyframe: false,
+    }
+    let frames: Vec<freemix.types.RawVideo> = Vec.with_capacity<freemix.types.RawVideo>(max_id + 1u64)
+    for _ in 0..(max_id + 1u64) { frames.push(dummy.clone()) }
+    for i in 0..leaf_inputs.len() {
+        frames[i] = leaf_inputs[i].clone()
+    }
+    for si in 0..plan.steps.len() {
+        match plan.steps[si] {
+            .Render { scene, .. } => {
+                let scene_plan = match plan.scene_plan(scene) {
+                    .Some(p) => p
+                    .None => fail FlattenError.UnknownScene { scene }
+                }
+                let rendered = try {
+                    compose_cpu(scene_plan, frames)?
+                } catch {
+                    _ => { fail FlattenError.CompositorFailed { reason: "intermediate compose failed" } }
+                }
+                frames[scene] = rendered
+            }
+            .Release { .. } => ()
+            .RenderRoot => {
+                let root_plan = match plan.scene_plan(plan.root) {
+                    .Some(p) => p
+                    .None => fail FlattenError.UnknownScene { scene: plan.root }
+                }
+                let rendered = try {
+                    compose_cpu(root_plan, frames)?
+                } catch {
+                    _ => { fail FlattenError.CompositorFailed { reason: "root compose failed" } }
+                }
+                return rendered
+            }
+        }
+    }
+    fail FlattenError.CompositorFailed { reason: "schedule has no RenderRoot step" }
+}

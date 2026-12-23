@@ -1,0 +1,496 @@
+namespace freemix.api
+
+/// Maximum TCP line length, excluding an optional trailing CRLF.
+pub const MAX_TCP_LINE_BYTES: u64 = 8 * 1024
+/// Maximum encoded HTTP query length accepted by `parse_http_query`.
+pub const MAX_HTTP_QUERY_BYTES: u64 = 8 * 1024
+/// Maximum number of query parameters in one function call.
+pub const MAX_PARAMETERS: u64 = 32
+/// Maximum decoded parameter-name length.
+pub const MAX_PARAMETER_NAME_BYTES: u64 = 64
+/// Maximum decoded parameter-value length.
+pub const MAX_PARAMETER_VALUE_BYTES: u64 = 4 * 1024
+/// vMix's documented maximum input count.
+pub const VMIX_MAX_INPUTS: u64 = 1_000
+/// Number of vMix overlay channels represented by the compatibility model.
+pub const OVERLAY_CHANNELS: u64 = 8
+/// Number of vMix output channels represented by the compatibility model.
+pub const OUTPUT_CHANNELS: u64 = 4
+/// Largest accepted transition duration, in milliseconds.
+pub const MAX_TRANSITION_MILLIS: u32 = 86_400_000
+/// vMix's default transition duration, in milliseconds.
+pub const DEFAULT_TRANSITION_MILLIS: u32 = 500
+
+/// A title text field exposed in a compatibility state snapshot.
+@derive(Eq, Show)
+pub struct VmixTextField {
+    pub name: str,
+    pub value: str,
+}
+
+pub fn VmixTextField.new(name: str, value: str) -> VmixTextField {
+    VmixTextField { name: name.clone(), value: value.clone() }
+}
+
+/// One input in the vMix compatibility state model.
+@derive(Eq, Show)
+pub struct VmixCompatInput {
+    pub id: freemix.protocol.WireInputId,
+    pub title: str,
+    pub kind: str,
+    pub text_fields: Vec<VmixTextField>,
+    pub state: Option<str>,
+    pub position_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub muted: Option<bool>,
+    pub volume_percent: Option<u8>,
+}
+
+pub fn VmixCompatInput.new(id: freemix.protocol.WireInputId, title: str, kind: str) -> VmixCompatInput {
+    VmixCompatInput {
+        id,
+        title: title.clone(),
+        kind: kind.clone(),
+        text_fields: [],
+        state: .None,
+        position_ms: .None,
+        duration_ms: .None,
+        muted: .None,
+        volume_percent: .None,
+    }
+}
+
+pub fn VmixCompatInput.with_text_fields(move this: VmixCompatInput, fields: Vec<VmixTextField>) -> VmixCompatInput {
+    this.text_fields = fields.clone()
+    this
+}
+
+pub fn VmixCompatInput.with_media(
+    move this: VmixCompatInput,
+    state: str,
+    position_ms: u64,
+    duration_ms: Option<u64>,
+) -> VmixCompatInput {
+    this.state = .Some(state.clone())
+    this.position_ms = .Some(position_ms)
+    this.duration_ms = duration_ms
+    this
+}
+
+pub fn VmixCompatInput.with_audio(
+    move this: VmixCompatInput,
+    muted: bool,
+    volume_percent: u8,
+) -> VmixCompatInput {
+    this.muted = .Some(muted)
+    this.volume_percent = .Some(if volume_percent > 100u8 { 100u8 } else { volume_percent })
+    this
+}
+
+/// Errors constructing or mutating a compatibility state.
+@derive(Eq, Show)
+pub enum VmixStateError {
+    TooManyInputs
+    DuplicateInput
+    InputNotFound
+    InvalidOverlayChannel
+    InvalidOutput
+}
+
+pub fn VmixStateError.text(error: VmixStateError) -> str {
+    match error {
+        .TooManyInputs => "compatibility state exceeds the input limit"
+        .DuplicateInput => "compatibility state contains a duplicate input ID"
+        .InputNotFound => "compatibility state refers to an unknown input"
+        .InvalidOverlayChannel => "overlay channel must be between 1 and 8"
+        .InvalidOutput => "output channel must be between 1 and 4"
+    }
+}
+
+/// Point-in-time state used for command resolution, XML, and tally rendering.
+@derive(Eq, Show)
+pub struct VmixCompatState {
+    pub version: str,
+    pub inputs: Vec<VmixCompatInput>,
+    pub active: freemix.protocol.WireInputId,
+    pub preview: freemix.protocol.WireInputId,
+    pub overlays: Vec<Option<freemix.protocol.WireInputId>>,
+    pub previous_overlays: Vec<Option<freemix.protocol.WireInputId>>,
+    pub outputs: Vec<Option<freemix.protocol.WireInputId>>,
+    pub recording: bool,
+    pub streaming: bool,
+    pub transition_millis: u32,
+    pub transition_effect: freemix.protocol.TransitionFavoriteEffect,
+}
+
+pub fn VmixCompatState.empty_channels() -> Vec<Option<freemix.protocol.WireInputId>> {
+    let out: Vec<Option<freemix.protocol.WireInputId>> = []
+    for _ in 0..OVERLAY_CHANNELS {
+        out.push(.None)
+    }
+    out
+}
+
+pub fn VmixCompatState.empty_outputs() -> Vec<Option<freemix.protocol.WireInputId>> {
+    let out: Vec<Option<freemix.protocol.WireInputId>> = []
+    for _ in 0..OUTPUT_CHANNELS {
+        out.push(.None)
+    }
+    out
+}
+
+pub fn VmixCompatState.new(
+    version: str,
+    inputs: Vec<VmixCompatInput>,
+    active: freemix.protocol.WireInputId,
+    preview: freemix.protocol.WireInputId,
+) -> VmixCompatState fails { VmixStateError } {
+    if inputs.len() > VMIX_MAX_INPUTS {
+        fail VmixStateError.TooManyInputs
+    }
+    for i in 0..inputs.len() {
+        for j in 0..i {
+            if inputs[j].id == inputs[i].id {
+                fail VmixStateError.DuplicateInput
+            }
+        }
+    }
+    let has_active = false
+    let has_preview = false
+    for input in inputs {
+        if input.id == active { has_active = true }
+        if input.id == preview { has_preview = true }
+    }
+    if !has_active || !has_preview {
+        fail VmixStateError.InputNotFound
+    }
+    VmixCompatState {
+        version: version.clone(),
+        inputs: inputs.clone(),
+        active,
+        preview,
+        overlays: VmixCompatState.empty_channels(),
+        previous_overlays: VmixCompatState.empty_channels(),
+        outputs: VmixCompatState.empty_outputs(),
+        recording: false,
+        streaming: false,
+        transition_millis: DEFAULT_TRANSITION_MILLIS,
+        transition_effect: freemix.protocol.TransitionFavoriteEffect.Mix(freemix.protocol.AutoTransitionKind.Fade),
+    }
+}
+
+pub fn VmixCompatState.contains_input(this: VmixCompatState, id: freemix.protocol.WireInputId) -> bool {
+    for input in this.inputs {
+        if input.id == id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn VmixCompatState.ordinal(this: VmixCompatState, id: freemix.protocol.WireInputId) -> Option<u64> {
+    for i in 0..this.inputs.len() {
+        if this.inputs[i].id == id {
+            return .Some(i + 1)
+        }
+    }
+    .None
+}
+
+pub fn VmixCompatState.overlay_index(this: VmixCompatState, channel: u8) -> Option<u64> {
+    if channel >= 1u8 && channel.to_u64() <= OVERLAY_CHANNELS {
+        .Some(channel.to_u64() - 1)
+    } else {
+        .None
+    }
+}
+
+pub fn VmixCompatState.output_index(this: VmixCompatState, output: u8) -> Option<u64> {
+    if output >= 1u8 && output.to_u64() <= OUTPUT_CHANNELS {
+        .Some(output.to_u64() - 1)
+    } else {
+        .None
+    }
+}
+
+pub fn VmixCompatState.set_overlay(
+    mut this: VmixCompatState,
+    channel: u8,
+    input: Option<freemix.protocol.WireInputId>,
+) -> () fails { VmixStateError } {
+    let index = match this.overlay_index(channel) {
+        .Some(index) => index,
+        .None => fail VmixStateError.InvalidOverlayChannel,
+    }
+    match input {
+        .Some(id) => if !this.contains_input(id) { fail VmixStateError.InputNotFound },
+        .None => (),
+    }
+    let same = match (this.overlays[index], input) {
+        (.None, .None) => true,
+        (.Some(a), .Some(b)) => a == b,
+        _ => false,
+    }
+    if !same {
+        this.previous_overlays[index] = this.overlays[index]
+    }
+    this.overlays[index] = input
+}
+
+pub fn VmixCompatState.restore_overlay(
+    mut this: VmixCompatState,
+    channel: u8,
+) -> Option<freemix.protocol.WireInputId> fails { VmixStateError } {
+    let index = match this.overlay_index(channel) {
+        .Some(index) => index,
+        .None => fail VmixStateError.InvalidOverlayChannel,
+    }
+    let previous = this.previous_overlays[index]
+    let current = this.overlays[index]
+    this.previous_overlays[index] = current
+    this.overlays[index] = previous
+    previous
+}
+
+pub fn VmixCompatState.set_output(
+    mut this: VmixCompatState,
+    output: u8,
+    input: Option<freemix.protocol.WireInputId>,
+) -> () fails { VmixStateError } {
+    let index = match this.output_index(output) {
+        .Some(index) => index,
+        .None => fail VmixStateError.InvalidOutput,
+    }
+    match input {
+        .Some(id) => if !this.contains_input(id) { fail VmixStateError.InputNotFound },
+        .None => (),
+    }
+    this.outputs[index] = input
+}
+
+pub fn VmixCompatState.tally(this: VmixCompatState) -> str {
+    let out = ""
+    for input in this.inputs {
+        let on_program = input.id == this.active
+        if !on_program {
+            for overlay in this.overlays {
+                if overlay is .Some(id) && id == input.id {
+                    on_program = true
+                }
+            }
+        }
+        if on_program {
+            out.push("1")
+        } else if input.id == this.preview {
+            out.push("2")
+        } else {
+            out.push("0")
+        }
+    }
+    out
+}
+
+pub fn VmixCompatState.tally_response(this: VmixCompatState) -> str {
+    "TALLY OK ${this.tally()}\r\n"
+}
+
+pub fn VmixCompatState.resolve_input(
+    this: VmixCompatState,
+    reference: str,
+) -> freemix.protocol.WireInputId fails { VmixParseError } {
+    if reference == "0" {
+        return this.preview
+    }
+    if reference == "-1" {
+        return this.active
+    }
+    if reference.len() > 0 && all_ascii_digits(reference) {
+        let ordinal = match parse_u64_exact(reference) {
+            .Some(value) => value,
+            .None => fail VmixParseError.InputNotFound { reference: reference.clone() },
+        }
+        if ordinal >= 1 && ordinal <= this.inputs.len() {
+            return this.inputs[ordinal - 1].id
+        }
+        fail VmixParseError.InputNotFound { reference: reference.clone() }
+    }
+    if parse_uuid(reference) is .Some(id) {
+        for input in this.inputs {
+            if input.id == id {
+                return input.id
+            }
+        }
+        fail VmixParseError.InputNotFound { reference: reference.clone() }
+    }
+    for input in this.inputs {
+        if input.title == reference {
+            return input.id
+        }
+    }
+    fail VmixParseError.InputNotFound { reference: reference.clone() }
+}
+
+pub fn all_ascii_digits(text: str) -> bool {
+    if text.len() == 0 { return false }
+    for i in 0..text.len() {
+        let byte = std.text.byte(text, i)
+        if byte < '0' || byte > '9' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn parse_u64_exact(text: str) -> Option<u64> {
+    if text.len() == 0 || text.len() > 20 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let byte = std.text.byte(text, i)
+        if byte < '0' || byte > '9' {
+            return .None
+        }
+        let digit = (byte - '0').to_u64()
+        if value > 1_844_674_407_370_955_161u64 {
+            return .None
+        }
+        if value == 1_844_674_407_370_955_161u64 && digit > 5u64 {
+            return .None
+        }
+        value = value * 10u64 + digit
+    }
+    .Some(value)
+}
+
+pub fn parse_uuid(value: str) -> Option<freemix.protocol.WireInputId> {
+    let inner = value
+    if value.len() == 38 && std.text.starts_with(value, "{") && std.text.ends_with(value, "}") {
+        inner = value[1..value.len() - 1]
+    }
+    if inner.len() != 36 {
+        return .None
+    }
+    if std.text.byte(inner, 8) != '-' || std.text.byte(inner, 13) != '-'
+        || std.text.byte(inner, 18) != '-' || std.text.byte(inner, 23) != '-'
+    {
+        return .None
+    }
+    let high: u64 = 0
+    let low: u64 = 0
+    let digits: u64 = 0
+    for i in 0..inner.len() {
+        let byte = std.text.byte(inner, i)
+        if byte == '-' {
+            continue
+        }
+        let nibble = match hex_nibble(byte) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        if digits < 16 {
+            high = high * 16u64 + nibble.to_u64()
+        } else {
+            low = low * 16u64 + nibble.to_u64()
+        }
+        digits += 1
+    }
+    if digits != 32 || high != 0 || low == 0 {
+        return .None
+    }
+    .Some(freemix.protocol.WireInputId { value: low })
+}
+
+pub fn hex_nibble(byte: u8) -> Option<u8> {
+    if byte >= '0' && byte <= '9' {
+        .Some(byte - '0')
+    } else if byte >= 'a' && byte <= 'f' {
+        .Some(byte - 'a' + 10u8)
+    } else if byte >= 'A' && byte <= 'F' {
+        .Some(byte - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+/// A bounded parser failure. Unknown functions stay distinct from unsupported ones.
+@derive(Eq, Show)
+pub enum VmixParseError {
+    QueryTooLong
+    LineTooLong
+    TooManyParameters
+    ParameterNameTooLong
+    ParameterValueTooLong
+    InvalidPercentEncoding
+    InvalidUtf8
+    Malformed { reason: str }
+    MissingFunction
+    DuplicateParameter { name: str }
+    MissingParameter { parameter: str }
+    InvalidParameter { parameter: str, reason: str }
+    InputNotFound { reference: str }
+    UnknownFunction { function: str }
+}
+
+pub fn VmixParseError.text(error: VmixParseError) -> str {
+    match error {
+        .QueryTooLong => "HTTP query exceeds the byte limit"
+        .LineTooLong => "TCP line exceeds the byte limit"
+        .TooManyParameters => "too many query parameters"
+        .ParameterNameTooLong => "parameter name exceeds the limit"
+        .ParameterValueTooLong => "parameter value exceeds the limit"
+        .InvalidPercentEncoding => "invalid percent encoding"
+        .InvalidUtf8 => "percent-decoded value is not UTF-8"
+        .Malformed { reason } => "malformed request: ${reason}"
+        .MissingFunction => "missing Function"
+        .DuplicateParameter { name } => "duplicate parameter: ${name}"
+        .MissingParameter { parameter } => "missing parameter: ${parameter}"
+        .InvalidParameter { parameter, reason } => "invalid parameter ${parameter}: ${reason}"
+        .InputNotFound { reference } => "input not found: ${reference}"
+        .UnknownFunction { function } => "unknown function: ${function}"
+    }
+}
+
+/// The Master or aux bus a vMix audio-bus function targets.
+@derive(Copy, Eq, Show)
+pub enum VmixAudioBus {
+    Master
+    Aux(u8)
+}
+
+/// A recognized function that has no current wire command.
+@derive(Eq, Show)
+pub struct VmixUnsupportedReport {
+    pub function: str,
+    pub reason: str,
+}
+
+/// Semantics valid in vMix that are retained as an adapter intent.
+@derive(Eq, Show)
+pub enum VmixIntent {
+    CutTo { input: freemix.protocol.WireInputId }
+    Fade {
+        input: Option<freemix.protocol.WireInputId>
+        effect: freemix.protocol.TransitionFavoriteEffect
+        duration_millis: u32
+    }
+    SetTransitionDuration { millis: u32 }
+    SetTransitionEffect { effect: freemix.protocol.TransitionFavoriteEffect }
+    ToggleOverlay { channel: u8, input: freemix.protocol.WireInputId }
+    RestoreOverlay { channel: u8 }
+    ToggleRecording
+    ToggleStreaming { stream: Option<u16> }
+    ToggleFadeToBlack
+    AllOverlaysOff
+    SetRecording { enabled: bool }
+    SetStreaming { enabled: bool, stream: Option<u16> }
+    AddNetworkStream { url: str, name: Option<str> }
+}
+
+/// Result of translating one vMix function call.
+@derive(Eq, Show)
+pub enum VmixTranslation {
+    Protocol(freemix.protocol.CommandPayload)
+    Compat(VmixIntent)
+    Unsupported(VmixUnsupportedReport)
+}

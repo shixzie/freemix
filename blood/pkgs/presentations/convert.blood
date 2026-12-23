@@ -1,0 +1,258 @@
+namespace freemix.presentations
+
+// Presentation to PDF conversion planning (`convert.rs`) plus title/lower-
+// third overlay mapping from a normalized presentation document.
+//
+// The Rust crate spawns a sandboxed headless LibreOffice process. Pure
+// Blood has no process spawning here, so this package ports the converter
+// discovery, `file://` URL escaping, LibreOffice argument list, sandbox
+// path naming, timeout/cancellation decision state machine, and diagnostics
+// truncation; the host adapter spawns the actual process.
+
+pub const CONVERTER_ENV: str = "FREEMIX_SOFFICE"
+pub const DEFAULT_CONVERSION_TIMEOUT_MS: u64 = 120_000
+pub const MAX_DIAGNOSTIC_BYTES: u64 = 4 * 1024
+
+@derive(Eq, Show)
+pub struct OfficeConverter {
+    pub program: str,
+}
+
+pub fn OfficeConverter.with_program(program: str) -> OfficeConverter {
+    return OfficeConverter { program: program.clone() }
+}
+
+pub fn OfficeConverter.program(c: OfficeConverter) -> str {
+    return c.program.clone()
+}
+
+// Finds the converter: `FREEMIX_SOFFICE` when supplied, otherwise
+// `soffice` / `libreoffice` on the search path, then the usual macOS and
+// Windows install locations. `probe` reports whether a path is an
+// executable file (in tests a pure predicate).
+pub fn OfficeConverter.locate_in(
+    explicit: Option<str>,
+    path: Option<str>,
+    probe: |str| -> bool,
+) -> Option<OfficeConverter> {
+    match explicit {
+        .Some(value) => {
+            if probe(value) { return .Some(OfficeConverter.with_program(value)) }
+            return .None
+        }
+        .None => {}
+    }
+    let names: Vec<str> = []
+    names.push("soffice".clone())
+    names.push("libreoffice".clone())
+    match path {
+        .Some(search) => {
+            for directory in search.split(":") {
+                for name in names {
+                    let candidate = if directory.len() == 0 {
+                        name.clone()
+                    } else {
+                        "${directory}/${name}"
+                    }
+                    if probe(candidate) { return .Some(OfficeConverter.with_program(candidate)) }
+                }
+            }
+        }
+        .None => {}
+    }
+    let defaults: Vec<str> = []
+    defaults.push("/Applications/LibreOffice.app/Contents/MacOS/soffice".clone())
+    defaults.push("C:\\Program Files\\LibreOffice\\program\\soffice.exe".clone())
+    defaults.push("C:\\Program Files (x86)\\LibreOffice\\program\\soffice.exe".clone())
+    for candidate in defaults {
+        if probe(candidate) { return .Some(OfficeConverter.with_program(candidate)) }
+    }
+    return .None
+}
+
+// A `file://` URL for a local directory path (forward slashes, percent
+// encoded where a URL needs it), ported from `file_url`.
+pub fn file_url(path: str) -> str {
+    let text: str = ""
+    for i in 0..path.len() {
+        let b = std.text.byte(path, i)
+        if b == '\\' { text.push("/") } else { text.push(std.text.from_scalar(b.to_u32())) }
+    }
+    let url: str = "file://"
+    if !text.starts_with("/") { url.push("/") }
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if is_url_safe(b) {
+            url.push(std.text.from_scalar(b.to_u32()))
+        } else {
+            url.push("%")
+            url.push(hex_upper(b >> 4))
+            url.push(hex_upper(b & 15))
+        }
+    }
+    return url
+}
+
+fn is_url_safe(b: u8) -> bool {
+    if b >= 'A' && b <= 'Z' { return true }
+    if b >= 'a' && b <= 'z' { return true }
+    if b >= '0' && b <= '9' { return true }
+    return b == '/' || b == '-' || b == '_' || b == '.' || b == '~' || b == ':'
+}
+
+fn hex_upper(nibble: u8) -> str {
+    if nibble < 10 { return std.text.from_scalar(('0' + nibble).to_u32()) }
+    return std.text.from_scalar(('A' + (nibble - 10)).to_u32())
+}
+
+// The command-line arguments LibreOffice receives for a sandboxed
+// conversion, matching `convert_cancellable`.
+pub fn conversion_args(profile: str, output: str, source: str) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push("--headless".clone())
+    args.push("--invisible".clone())
+    args.push("--norestore".clone())
+    args.push("--nologo".clone())
+    args.push("--nodefault".clone())
+    args.push("--nolockcheck".clone())
+    args.push("-env:UserInstallation=${file_url(profile)}")
+    args.push("--convert-to".clone())
+    args.push("pdf".clone())
+    args.push("--outdir".clone())
+    args.push(output.clone())
+    args.push(source.clone())
+    return args
+}
+
+// Paths inside one conversion's private temporary directory.
+@derive(Eq, Show)
+pub struct ConversionSandbox {
+    pub root: str,
+    pub source: str,
+    pub output_dir: str,
+    pub profile: str,
+    pub home: str,
+    pub log: str,
+    pub pdf: str,
+}
+
+pub fn ConversionSandbox.new(root: str, format: DocumentFormat) -> ConversionSandbox {
+    return ConversionSandbox {
+        root: root.clone(),
+        source: "${root}/presentation.${DocumentFormat.token(format)}",
+        output_dir: "${root}/out",
+        profile: "${root}/profile",
+        home: "${root}/home",
+        log: "${root}/converter.log",
+        pdf: "${root}/out/presentation.pdf",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ConversionStatus {
+    Running
+    Succeeded
+    Failed
+    TimedOut
+    Cancelled
+}
+
+// Pure conversion watch: the host polls it with the current time and
+// process state; cancellation wins over timeout, and a finished process
+// wins over both when already exited.
+pub fn poll_conversion(
+    started_at_ms: u64,
+    now_ms: u64,
+    timeout_ms: u64,
+    cancelled: bool,
+    exited: bool,
+    exit_success: bool,
+) -> ConversionStatus {
+    if cancelled { return .Cancelled }
+    if exited {
+        if exit_success { return .Succeeded }
+        return .Failed
+    }
+    let elapsed = if now_ms >= started_at_ms { now_ms - started_at_ms } else { 0 }
+    if elapsed >= timeout_ms { return .TimedOut }
+    return .Running
+}
+
+// First non-empty trimmed line of converter diagnostics, bounded.
+pub fn first_diagnostic_line(log: str) -> str {
+    let limited = if log.len() > MAX_DIAGNOSTIC_BYTES {
+        log[..log.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)].clone()
+    } else {
+        log.clone()
+    }
+    for line in limited.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() > 0 {
+            return bounded_paged_text(trimmed, MAX_PAGED_MESSAGE_BYTES, false)
+        }
+    }
+    return ""
+}
+
+// Checks a conversion result: the process must succeed and produce
+// `presentation.pdf`, no larger than `MAX_DOCUMENT_BYTES`.
+pub fn finalize_converted_pdf(status: ConversionStatus, pdf_bytes_len: u64, pdf_present: bool) -> ConversionStatus {
+    match status {
+        .Succeeded => {
+            if !pdf_present { return .Failed }
+            if pdf_bytes_len > MAX_DOCUMENT_BYTES { return .Failed }
+            return .Succeeded
+        }
+        other => other,
+    }
+}
+
+// Title/lower-third overlay fields derived from one slide.
+@derive(Eq, Show)
+pub struct TitleOverlay {
+    pub title: str,
+    pub subtitle: str,
+    pub lower_third: str,
+    pub notes_cue: str,
+}
+
+pub fn overlay_for_slide(slide: Slide) -> TitleOverlay {
+    let subtitle: str = ""
+    let lower_third: str = ""
+    let subtitle_set = false
+    for block in slide.blocks {
+        if block.text.len() > 0 && !subtitle_set {
+            subtitle = block.text.clone()
+            subtitle_set = true
+        }
+        if lower_third.len() == 0 && block.bullets.len() > 0 {
+            lower_third = block.bullets[0].text.clone()
+        }
+    }
+    let notes_cue: str = ""
+    match slide.presenter_notes {
+        .Some(notes) => {
+            for line in notes.text.lines() {
+                let t = line.trim()
+                if t.len() > 0 {
+                    notes_cue = bounded_paged_text(t, MAX_PAGED_MESSAGE_BYTES, false)
+                    break
+                }
+            }
+        }
+        .None => {}
+    }
+    return TitleOverlay {
+        title: bounded_paged_text(slide.title.trim(), MAX_SLIDE_TITLE_BYTES, false),
+        subtitle,
+        lower_third,
+        notes_cue,
+    }
+}
+
+pub fn overlay_for_document(document: Document, slide_id: SlideId) -> Option<TitleOverlay> {
+    match document.slide(slide_id) {
+        .Some(slide) => return .Some(overlay_for_slide(slide))
+        .None => return .None
+    }
+}

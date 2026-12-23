@@ -1,0 +1,784 @@
+/// Strict Adobe `.cube` 1D/3D parser, canonical serializer, interpolators,
+/// domain clamping, and LUT chain composition. 3D entries are stored
+/// red-fastest: `index = (blue * size + green) * size + red`.
+namespace freemix.color
+
+pub const MAX_CUBE_INPUT_BYTES: u64 = 16_777_216
+pub const MIN_CUBE_SIZE: u64 = 2
+pub const MAX_CUBE_1D_SIZE: u64 = 65_536
+pub const MAX_CUBE_3D_EDGE: u64 = 65
+
+/// Whether a `.cube` LUT is a per-channel 1D table or a 3D cube.
+@derive(Copy, Eq, Show)
+pub enum LutKind {
+    OneD
+    ThreeD
+}
+
+/// 3D lookup interpolation kernel.
+@derive(Copy, Eq, Show)
+pub enum LutInterpolation {
+    Trilinear
+    Tetrahedral
+}
+
+/// Why a `.cube` payload was rejected. Lines are one-based.
+@derive(Copy, Eq, Show)
+pub enum CubeError {
+    InputTooLarge { bytes: u64 }
+    MissingSize
+    InvalidSize { line: u64 }
+    DuplicateKeyword { line: u64 }
+    ConflictingSize { line: u64 }
+    KeywordAfterData { line: u64 }
+    DataBeforeSize { line: u64 }
+    UnknownKeyword { line: u64 }
+    MalformedRow { line: u64 }
+    InvalidTitle { line: u64 }
+    NonFiniteValue { line: u64 }
+    TooManyEntries { line: u64, expected: u64 }
+    SizeMismatch { expected: u64, actual: u64 }
+    InvalidDomain
+    UnsupportedSize { size: u64 }
+}
+
+/// Validated 1D or 3D LUT in red-fastest order.
+@derive(Eq)
+pub struct CubeLut {
+    pub title: str
+    pub kind: LutKind
+    pub size: u64
+    pub domain_min: color.Rgb
+    pub domain_max: color.Rgb
+    pub entries: Vec<color.Rgb>
+}
+
+/// A chain of LUTs applied in sequence.
+@derive(Eq)
+pub struct LutChain {
+    pub stages: Vec<CubeLut>
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn LutInterpolation.to_color(mode: LutInterpolation) -> color.Interpolation {
+    match mode {
+        LutInterpolation.Trilinear => color.Interpolation.Trilinear
+        LutInterpolation.Tetrahedral => color.Interpolation.Tetrahedral
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn LutInterpolation.from_color(mode: color.Interpolation) -> LutInterpolation {
+    match mode {
+        color.Interpolation.Trilinear => LutInterpolation.Trilinear
+        color.Interpolation.Tetrahedral => LutInterpolation.Tetrahedral
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn lut_finite_rgb(rgb: color.Rgb) -> bool {
+    std.f32.is_finite(rgb.r) && std.f32.is_finite(rgb.g) && std.f32.is_finite(rgb.b)
+}
+
+@inline
+priv fn lut_valid_domain(lo: color.Rgb, hi: color.Rgb) -> bool {
+    if !lut_finite_rgb(lo) || !lut_finite_rgb(hi) { return false }
+    if !(lo.r < hi.r && lo.g < hi.g && lo.b < hi.b) { return false }
+    let sr = hi.r.to_f64() - lo.r.to_f64()
+    let sg = hi.g.to_f64() - lo.g.to_f64()
+    let sb = hi.b.to_f64() - lo.b.to_f64()
+    std.f64.is_finite(sr) && std.f64.is_finite(sg) && std.f64.is_finite(sb)
+}
+
+/// Validate a LUT's kind, size, domain, entry count, and finite samples.
+pub fn validate(lut: CubeLut) -> () fails { CubeError } {
+    if !lut_valid_domain(lut.domain_min, lut.domain_max) { fail CubeError.InvalidDomain }
+    match lut.kind {
+        LutKind.OneD => {
+            if lut.size < MIN_CUBE_SIZE || lut.size > MAX_CUBE_1D_SIZE {
+                fail CubeError.UnsupportedSize { size: lut.size }
+            }
+            if lut.entries.len() != lut.size {
+                fail CubeError.SizeMismatch { expected: lut.size, actual: lut.entries.len() }
+            }
+        }
+        LutKind.ThreeD => {
+            if lut.size < MIN_CUBE_SIZE || lut.size > MAX_CUBE_3D_EDGE {
+                fail CubeError.UnsupportedSize { size: lut.size }
+            }
+            let expected = lut.size * lut.size * lut.size
+            if lut.entries.len() != expected {
+                fail CubeError.SizeMismatch { expected, actual: lut.entries.len() }
+            }
+        }
+    }
+    let i: u64 = 0
+    let entries = lut.entries.view_of()
+    while i < entries.len() {
+        if !lut_finite_rgb(entries[i]) { fail CubeError.NonFiniteValue { line: 0 } }
+        i += 1
+    }
+}
+
+/// Creates a validated per-channel 1D LUT.
+pub fn new_1d(
+    move entries: Vec<color.Rgb>,
+    domain_min: color.Rgb,
+    domain_max: color.Rgb,
+) -> CubeLut fails { CubeError } {
+    let size = entries.len()
+    if size < MIN_CUBE_SIZE || size > MAX_CUBE_1D_SIZE {
+        fail CubeError.UnsupportedSize { size }
+    }
+    let lut = CubeLut {
+        title: ""
+        kind: LutKind.OneD
+        size
+        domain_min
+        domain_max
+        entries
+    }
+    validate(lut)?
+    lut
+}
+
+/// Creates a validated red-fastest 3D LUT.
+pub fn new_3d(
+    edge: u64,
+    move entries: Vec<color.Rgb>,
+    domain_min: color.Rgb,
+    domain_max: color.Rgb,
+) -> CubeLut fails { CubeError } {
+    if edge < MIN_CUBE_SIZE || edge > MAX_CUBE_3D_EDGE {
+        fail CubeError.UnsupportedSize { size: edge }
+    }
+    let expected = edge * edge * edge
+    if entries.len() != expected {
+        fail CubeError.SizeMismatch { expected, actual: entries.len() }
+    }
+    let lut = CubeLut {
+        title: ""
+        kind: LutKind.ThreeD
+        size: edge
+        domain_min
+        domain_max
+        entries
+    }
+    validate(lut)?
+    lut
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn CubeLut.is_3d(lut: CubeLut) -> bool {
+    lut.kind == LutKind.ThreeD
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn CubeLut.entries_view(lut: CubeLut) -> [color.Rgb] {
+    lut.entries
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn CubeLut.entry(lut: CubeLut, red: u64, green: u64, blue: u64) -> color.Rgb {
+    lut.entries[(blue * lut.size + green) * lut.size + red]
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn lut_normalize(value: f32, lo: f32, hi: f32) -> f64 {
+    if std.f32.is_nan(value) { return 0.0 }
+    let t = (value.to_f64() - lo.to_f64()) / (hi.to_f64() - lo.to_f64())
+    if t <= 0.0 { 0.0 } else { if t >= 1.0 { 1.0 } else { t } }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn lut_blend(a: f32, b: f32, t: f64) -> f32 {
+    ((1.0 - t) * a.to_f64() + t * b.to_f64()).to_f32()
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn lut_blend_rgb(a: color.Rgb, b: color.Rgb, t: f64) -> color.Rgb {
+    color.Rgb.new(
+        lut_blend(a.r, b.r, t),
+        lut_blend(a.g, b.g, t),
+        lut_blend(a.b, b.b, t),
+    )
+}
+
+/// Axis cell for trilinear sampling: `low == high == size - 1` at the upper edge.
+@inline @budget(max_heap_allocs: 0)
+priv fn lut_axis_linear(position: f64, size: u64) -> (u64, u64, f64) {
+    let last = size - 1
+    let scaled = position * last.to_f64()
+    let low_raw = std.f64.floor(scaled).to_u64()
+    let low = if low_raw > last { last } else { low_raw }
+    let high = if low + 1 < size { low + 1 } else { last }
+    let fraction = if low == last { 0.0 } else { scaled - low.to_f64() }
+    (low, high, fraction)
+}
+
+/// Complete-cell axis for tetrahedral sampling: index is in `0..=size-2`
+/// and fraction is in `[0, 1]`, including at the upper boundary.
+@inline @budget(max_heap_allocs: 0)
+priv fn lut_axis_cell(position: f64, size: u64) -> (u64, f64) {
+    let max_i = size - 2
+    if position <= 0.0 { return (0, 0.0) }
+    if position >= 1.0 { return (max_i, 1.0) }
+    let scaled = position * (size - 1).to_f64()
+    let raw = std.f64.floor(scaled).to_u64()
+    let i = if raw > max_i { max_i } else { raw }
+    (i, scaled - i.to_f64())
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn lut_sample_1d(lut: CubeLut, r: f64, g: f64, b: f64) -> color.Rgb {
+    let entries = lut.entries
+    let sr = lut_axis_linear(r, lut.size)
+    let sg = lut_axis_linear(g, lut.size)
+    let sb = lut_axis_linear(b, lut.size)
+    let er_lo = entries[sr.0]
+    let er_hi = entries[sr.1]
+    let eg_lo = entries[sg.0]
+    let eg_hi = entries[sg.1]
+    let eb_lo = entries[sb.0]
+    let eb_hi = entries[sb.1]
+    color.Rgb.new(
+        lut_blend(er_lo.r, er_hi.r, sr.2),
+        lut_blend(eg_lo.g, eg_hi.g, sg.2),
+        lut_blend(eb_lo.b, eb_hi.b, sb.2),
+    )
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn lut_sample_trilinear(lut: CubeLut, r: f64, g: f64, b: f64) -> color.Rgb {
+    let data = lut.entries
+    let n = lut.size
+    let ar = lut_axis_linear(r, n)
+    let ag = lut_axis_linear(g, n)
+    let ab = lut_axis_linear(b, n)
+    let entry = priv_lut_at(data, n, ar.0, ag.0, ab.0)
+    let c00 = lut_blend_rgb(
+        entry,
+        priv_lut_at(data, n, ar.1, ag.0, ab.0),
+        ar.2,
+    )
+    let c10 = lut_blend_rgb(
+        priv_lut_at(data, n, ar.0, ag.1, ab.0),
+        priv_lut_at(data, n, ar.1, ag.1, ab.0),
+        ar.2,
+    )
+    let c01 = lut_blend_rgb(
+        priv_lut_at(data, n, ar.0, ag.0, ab.1),
+        priv_lut_at(data, n, ar.1, ag.0, ab.1),
+        ar.2,
+    )
+    let c11 = lut_blend_rgb(
+        priv_lut_at(data, n, ar.0, ag.1, ab.1),
+        priv_lut_at(data, n, ar.1, ag.1, ab.1),
+        ar.2,
+    )
+    lut_blend_rgb(
+        lut_blend_rgb(c00, c10, ag.2),
+        lut_blend_rgb(c01, c11, ag.2),
+        ab.2,
+    )
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn priv_lut_at(data: [color.Rgb], n: u64, red: u64, green: u64, blue: u64) -> color.Rgb {
+    data[(blue * n + green) * n + red]
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn lut_diff(a: color.Rgb, b: color.Rgb, t: f64) -> color.Rgb {
+    color.Rgb.new(
+        lut_blend(0.0, b.r - a.r, t),
+        lut_blend(0.0, b.g - a.g, t),
+        lut_blend(0.0, b.b - a.b, t),
+    )
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn lut_add(a: color.Rgb, b: color.Rgb) -> color.Rgb {
+    color.Rgb.new(a.r + b.r, a.g + b.g, a.b + b.b)
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn lut_sample_tetrahedral(lut: CubeLut, r: f64, g: f64, b: f64) -> color.Rgb {
+    let data = lut.entries
+    let n = lut.size
+    let plane = n * n
+    let ar = lut_axis_cell(r, n)
+    let ag = lut_axis_cell(g, n)
+    let ab = lut_axis_cell(b, n)
+    let i = ar.0 + n * ag.0 + plane * ab.0
+    let v000 = data[i]
+    let v100 = data[i + 1]
+    let v010 = data[i + n]
+    let v110 = data[i + n + 1]
+    let v001 = data[i + plane]
+    let v101 = data[i + plane + 1]
+    let v011 = data[i + plane + n]
+    let v111 = data[i + plane + n + 1]
+    let rf = ar.1
+    let gf = ag.1
+    let bf = ab.1
+    if rf >= gf {
+        if gf >= bf {
+            // r >= g >= b
+            let out = lut_add(v000, lut_diff(v000, v100, rf))
+            let out = lut_add(out, lut_diff(v100, v110, gf))
+            lut_add(out, lut_diff(v110, v111, bf))
+        } else {
+            if rf >= bf {
+                // r >= b > g
+                let out = lut_add(v000, lut_diff(v000, v100, rf))
+                let out = lut_add(out, lut_diff(v100, v101, bf))
+                lut_add(out, lut_diff(v101, v111, gf))
+            } else {
+                // b > r >= g
+                let out = lut_add(v000, lut_diff(v000, v001, bf))
+                let out = lut_add(out, lut_diff(v001, v101, rf))
+                lut_add(out, lut_diff(v101, v111, gf))
+            }
+        }
+    } else {
+        if bf >= gf {
+            // b >= g > r
+            let out = lut_add(v000, lut_diff(v000, v001, bf))
+            let out = lut_add(out, lut_diff(v001, v011, gf))
+            lut_add(out, lut_diff(v011, v111, rf))
+        } else {
+            if bf >= rf {
+                // g > b >= r
+                let out = lut_add(v000, lut_diff(v000, v010, gf))
+                let out = lut_add(out, lut_diff(v010, v011, bf))
+                lut_add(out, lut_diff(v011, v111, rf))
+            } else {
+                // g > r > b
+                let out = lut_add(v000, lut_diff(v000, v010, gf))
+                let out = lut_add(out, lut_diff(v010, v110, rf))
+                lut_add(out, lut_diff(v110, v111, bf))
+            }
+        }
+    }
+}
+
+/// Sample `lut` at `input` with domain clamping. Output values may be
+/// negative or HDR. Non-finite inputs clamp to the domain bounds.
+@inline(always) @budget(max_heap_allocs: 0)
+pub fn CubeLut.sample(lut: CubeLut, input: color.Rgb, mode: LutInterpolation) -> color.Rgb {
+    if lut.size < MIN_CUBE_SIZE { return color.Rgb.new(0.0, 0.0, 0.0) }
+    let r = lut_normalize(input.r, lut.domain_min.r, lut.domain_max.r)
+    let g = lut_normalize(input.g, lut.domain_min.g, lut.domain_max.g)
+    let b = lut_normalize(input.b, lut.domain_min.b, lut.domain_max.b)
+    if lut.kind == LutKind.OneD { return lut_sample_1d(lut, r, g, b) }
+    match mode {
+        LutInterpolation.Trilinear => lut_sample_trilinear(lut, r, g, b)
+        LutInterpolation.Tetrahedral => lut_sample_tetrahedral(lut, r, g, b)
+    }
+}
+
+/// Parse a strict `.cube` payload (1D or 3D). Accepts LF/CRLF/CR line endings,
+/// an optional UTF-8 BOM, full-line or trailing `#` comments (outside quoted
+/// titles), and the standard header keywords.
+pub fn parse_cube(source: str) -> CubeLut fails { CubeError } {
+    let lut = parse_cube_limited(source, 0)?
+    lut
+}
+
+/// Parse a 3D `.cube` with a caller-provided maximum side; returns
+/// `(size, domain_min, domain_max, entries)` without copying samples.
+pub fn parse_3d(source: str, max_side: u64) -> (u64, color.Rgb, color.Rgb, Vec<color.Rgb>) fails { CubeError } {
+    if max_side < MIN_CUBE_SIZE { fail CubeError.UnsupportedSize { size: max_side } }
+    let lut = parse_cube_limited(source, max_side)?
+    if lut.kind != LutKind.ThreeD { fail CubeError.InvalidSize { line: 0 } }
+    let CubeLut { size, domain_min, domain_max, entries, .. } = move lut
+    (size, domain_min, domain_max, move entries)
+}
+
+@inline
+priv fn parse_limit(max_side: u64) -> u64 {
+    if max_side == 0 || max_side > MAX_CUBE_3D_EDGE { MAX_CUBE_3D_EDGE } else { max_side }
+}
+
+priv fn split_cube_lines(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw: [u8] = source
+    let n = raw.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = raw[i]
+        if b == 10u8 || b == 13u8 {
+            out.push(source[start..i].clone())
+            if b == 13u8 && i + 1 < n && raw[i + 1] == 10u8 { i += 1 }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n { out.push(source[start..n].clone()) }
+    out
+}
+
+priv fn clean_cube_line(line: str) -> str {
+    let raw: [u8] = line
+    let n = raw.len()
+    let quoted = false
+    let i: u64 = 0
+    while i < n {
+        let b = raw[i]
+        if b == 34u8 {
+            quoted = !quoted
+        } else if b == 35u8 && !quoted {
+            return line[0..i].trim()
+        }
+        i += 1
+    }
+    line.trim()
+}
+
+priv fn parse_cube_tokens(words: [str], line: u64) -> (f32, f32, f32) fails { CubeError } {
+    if words.len() != 3 { fail CubeError.MalformedRow { line } }
+    let r = try { std.num.parse_f32(words[0])? } catch { std.Malformed { .. } => fail CubeError.MalformedRow { line } }
+    let g = try { std.num.parse_f32(words[1])? } catch { std.Malformed { .. } => fail CubeError.MalformedRow { line } }
+    let b = try { std.num.parse_f32(words[2])? } catch { std.Malformed { .. } => fail CubeError.MalformedRow { line } }
+    if !std.f32.is_finite(r) || !std.f32.is_finite(g) || !std.f32.is_finite(b) {
+        fail CubeError.NonFiniteValue { line }
+    }
+    (r, g, b)
+}
+
+priv fn parse_cube_limited(source: str, max_side: u64) -> CubeLut fails { CubeError } {
+    if source.len() > MAX_CUBE_INPUT_BYTES {
+        fail CubeError.InputTooLarge { bytes: source.len() }
+    }
+    let raw: [u8] = source
+    let has_bom = source.len() >= 3 && raw[0] == 239u8 && raw[1] == 187u8 && raw[2] == 191u8
+    let text: str = if has_bom { source[3..source.len()].clone() } else { source.clone() }
+    let lines = split_cube_lines(text)
+    let limit = parse_limit(max_side)
+    let title: str = ""
+    let has_title = false
+    let kind = LutKind.OneD
+    let has_kind = false
+    let size: u64 = 0
+    let has_min = false
+    let has_max = false
+    let has_range = false
+    let domain_min = color.Rgb.new(0.0, 0.0, 0.0)
+    let domain_max = color.Rgb.new(1.0, 1.0, 1.0)
+    let entries: Vec<color.Rgb> = []
+    let expected: u64 = 0
+    let line_no: u64 = 0
+    for raw_line in lines {
+        line_no += 1
+        let content = clean_cube_line(raw_line)
+        if content.is_empty() { continue }
+        let words = content.split_whitespace()
+        let keyword = words[0].clone()
+        let is_data = try {
+            let _ = std.num.parse_f32(keyword)?
+            true
+        } catch {
+            std.Malformed { .. } => false
+        }
+        match keyword {
+            "TITLE" => {
+                if entries.len() != 0 { fail CubeError.KeywordAfterData { line: line_no } }
+                if has_title { fail CubeError.DuplicateKeyword { line: line_no } }
+                let rest = content[5..content.len()].trim()
+                if rest.len() < 2 || !rest.starts_with("\"") || !rest.ends_with("\"") {
+                    fail CubeError.InvalidTitle { line: line_no }
+                }
+                let inner = rest[1..rest.len() - 1]
+                if inner.contains("\"") || inner.contains("\n") || inner.contains("\r") {
+                    fail CubeError.InvalidTitle { line: line_no }
+                }
+                title = inner.clone()
+                has_title = true
+            }
+            "LUT_1D_SIZE" | "LUT_3D_SIZE" => {
+                if entries.len() != 0 { fail CubeError.KeywordAfterData { line: line_no } }
+                if words.len() != 2 { fail CubeError.InvalidSize { line: line_no } }
+                let is_3d = keyword == "LUT_3D_SIZE"
+                let parsed = try { std.num.parse_u64(words[1])? } catch {
+                    std.Malformed { .. } => fail CubeError.InvalidSize { line: line_no }
+                    std.Overflow { .. } => fail CubeError.InvalidSize { line: line_no }
+                }
+                let max_size = if is_3d { if limit < MAX_CUBE_3D_EDGE { limit } else { MAX_CUBE_3D_EDGE } } else { MAX_CUBE_1D_SIZE }
+                if parsed < MIN_CUBE_SIZE || parsed > max_size {
+                    fail CubeError.InvalidSize { line: line_no }
+                }
+                if has_kind {
+                    if kind == LutKind.ThreeD && is_3d {
+                        fail CubeError.DuplicateKeyword { line: line_no }
+                    } else if kind == LutKind.OneD && !is_3d {
+                        fail CubeError.DuplicateKeyword { line: line_no }
+                    } else {
+                        fail CubeError.ConflictingSize { line: line_no }
+                    }
+                }
+                kind = if is_3d { LutKind.ThreeD } else { LutKind.OneD }
+                has_kind = true
+                size = parsed
+                expected = if is_3d { parsed * parsed * parsed } else { parsed }
+            }
+            "DOMAIN_MIN" | "DOMAIN_MAX" => {
+                if entries.len() != 0 { fail CubeError.KeywordAfterData { line: line_no } }
+                if keyword == "DOMAIN_MIN" {
+                    if has_min || has_range { fail CubeError.DuplicateKeyword { line: line_no } }
+                } else {
+                    if has_max || has_range { fail CubeError.DuplicateKeyword { line: line_no } }
+                }
+                if words.len() != 4 { fail CubeError.InvalidSize { line: line_no } }
+                let nums = parse_cube_tokens(words[1..words.len()], line_no)?
+                let rgb = color.Rgb.new(nums.0, nums.1, nums.2)
+                if keyword == "DOMAIN_MIN" { domain_min = rgb; has_min = true }
+                else { domain_max = rgb; has_max = true }
+            }
+            "LUT_1D_INPUT_RANGE" | "LUT_3D_INPUT_RANGE" => {
+                if entries.len() != 0 { fail CubeError.KeywordAfterData { line: line_no } }
+                if has_min || has_max || has_range { fail CubeError.DuplicateKeyword { line: line_no } }
+                if words.len() != 3 { fail CubeError.InvalidSize { line: line_no } }
+                let lo = try { std.num.parse_f32(words[1])? } catch { std.Malformed { .. } => fail CubeError.InvalidSize { line: line_no } }
+                let hi = try { std.num.parse_f32(words[2])? } catch { std.Malformed { .. } => fail CubeError.InvalidSize { line: line_no } }
+                if !std.f32.is_finite(lo) || !std.f32.is_finite(hi) { fail CubeError.NonFiniteValue { line: line_no } }
+                domain_min = color.Rgb.new(lo, lo, lo)
+                domain_max = color.Rgb.new(hi, hi, hi)
+                has_range = true
+            }
+            _ => {
+                if !is_data {
+                    if entries.len() != 0 { fail CubeError.KeywordAfterData { line: line_no } }
+                    fail CubeError.UnknownKeyword { line: line_no }
+                }
+                if !has_kind { fail CubeError.DataBeforeSize { line: line_no } }
+                if entries.len() >= expected {
+                    fail CubeError.TooManyEntries { line: line_no, expected }
+                }
+                let row = parse_cube_tokens(words, line_no)?
+                entries.push(color.Rgb.new(row.0, row.1, row.2))
+            }
+        }
+    }
+    if !has_kind { fail CubeError.MissingSize }
+    if entries.len() != expected {
+        fail CubeError.SizeMismatch { expected, actual: entries.len() }
+    }
+    if !lut_valid_domain(domain_min, domain_max) { fail CubeError.InvalidDomain }
+    let lut = CubeLut {
+        title
+        kind
+        size
+        domain_min
+        domain_max
+        entries
+    }
+    validate(lut)?
+    lut
+}
+
+/// Canonical `.cube` text for `lut`. Float values use shortest round-trip
+/// formatting, so parse(serialize(lut)) preserves title, kind, size, domain,
+/// and every sample bit-exactly.
+pub fn serialize_cube(lut: CubeLut) -> str fails { CubeError } {
+    validate(lut)?
+    if lut.title.contains("\"") || lut.title.contains("\n") || lut.title.contains("\r") {
+        fail CubeError.InvalidTitle { line: 0 }
+    }
+    let out = ""
+    if !lut.title.is_empty() {
+        out.push("TITLE \"")
+        out.push(lut.title)
+        out.push("\"\n")
+    }
+    match lut.kind {
+        LutKind.OneD => {
+            out.push("LUT_1D_SIZE ")
+            out.push(std.text.show(lut.size))
+            out.push("\n")
+        }
+        LutKind.ThreeD => {
+            out.push("LUT_3D_SIZE ")
+            out.push(std.text.show(lut.size))
+            out.push("\n")
+        }
+    }
+    if lut.domain_min.r != 0.0 || lut.domain_min.g != 0.0 || lut.domain_min.b != 0.0
+        || lut.domain_max.r != 1.0 || lut.domain_max.g != 1.0 || lut.domain_max.b != 1.0 {
+        out.push("DOMAIN_MIN ")
+        out.push(std.text.show(lut.domain_min.r))
+        out.push(" ")
+        out.push(std.text.show(lut.domain_min.g))
+        out.push(" ")
+        out.push(std.text.show(lut.domain_min.b))
+        out.push("\n")
+        out.push("DOMAIN_MAX ")
+        out.push(std.text.show(lut.domain_max.r))
+        out.push(" ")
+        out.push(std.text.show(lut.domain_max.g))
+        out.push(" ")
+        out.push(std.text.show(lut.domain_max.b))
+        out.push("\n")
+    }
+    let entries = lut.entries.view_of()
+    let i: u64 = 0
+    while i < entries.len() {
+        let e = entries[i]
+        out.push(std.text.show(e.r))
+        out.push(" ")
+        out.push(std.text.show(e.g))
+        out.push(" ")
+        out.push(std.text.show(e.b))
+        out.push("\n")
+        i += 1
+    }
+    out
+}
+
+/// Alias method spelling for serialization.
+pub fn CubeLut.serialize(lut: CubeLut) -> str fails { CubeError } {
+    serialize_cube(lut)?
+}
+
+/// Build a 1D LUT sampling `curve` evenly over `[domain_min, domain_max]`.
+pub fn curve_lut_1d(
+    curve: color.Curve,
+    size: u64,
+    domain_min: f32,
+    domain_max: f32,
+) -> CubeLut fails { CubeError } {
+    if size < MIN_CUBE_SIZE || size > MAX_CUBE_1D_SIZE {
+        fail CubeError.UnsupportedSize { size }
+    }
+    if !std.f32.is_finite(domain_min) || !std.f32.is_finite(domain_max) || !(domain_min < domain_max) {
+        fail CubeError.InvalidDomain
+    }
+    let span = domain_max.to_f64() - domain_min.to_f64()
+    if !std.f64.is_finite(span) { fail CubeError.InvalidDomain }
+    let entries: Vec<color.Rgb> = Vec.with_capacity(size)
+    let last = (size - 1).to_f64()
+    let i: u64 = 0
+    while i < size {
+        let t = i.to_f64() / last
+        let x = (domain_min.to_f64() + span * t).to_f32()
+        let y = curve.sample(x)
+        entries.push(color.Rgb.new(y, y, y))
+        i += 1
+    }
+    let lut = new_1d(move entries, color.Rgb.new(domain_min, domain_min, domain_min), color.Rgb.new(domain_max, domain_max, domain_max))?
+    lut
+}
+
+
+/// Build a monotone 1D LUT from grade curve points (basis points `0..=10000`)
+/// using the Fritsch-Carlson compiled cubic. Returns `None` for invalid size
+/// or invalid knots.
+pub fn monotone_curve_lut(points: [CurvePoint], size: u64) -> Option<CubeLut> {
+    if size < MIN_CUBE_SIZE || size > MAX_CUBE_1D_SIZE { return Option.None }
+    let n = points.len()
+    if n < 2 { return Option.None }
+    let knots: Vec<(f32, f32)> = Vec.with_capacity(n)
+    let scale = 10_000.0f32
+    let i: u64 = 0
+    while i < n {
+        let p = points[i]
+        knots.push((p.x.to_f32() / scale, p.y.to_f32() / scale))
+        i += 1
+    }
+    let compiled_opt = MonotoneCubic.new(knots)
+    let compiled = match compiled_opt {
+        Option.Some(c) => c
+        Option.None => return Option.None
+    }
+    let entries: Vec<color.Rgb> = Vec.with_capacity(size)
+    let last = (size - 1).to_f64()
+    let j: u64 = 0
+    while j < size {
+        let x = (j.to_f64() / last).to_f32()
+        let y = compiled.evaluate(x)
+        entries.push(color.Rgb.new(y, y, y))
+        j += 1
+    }
+    let built = try {
+        new_1d(move entries, color.Rgb.new(0.0, 0.0, 0.0), color.Rgb.new(1.0, 1.0, 1.0))?
+    } catch {
+        _ => return Option.None
+    }
+    Option.Some(built)
+}
+
+@inline
+pub fn LutChain.new(move stages: Vec<CubeLut>) -> LutChain {
+    LutChain { stages }
+}
+
+/// Sample every stage of the chain in order.
+@budget(max_heap_allocs: 0)
+pub fn LutChain.sample(chain: LutChain, input: color.Rgb, mode: LutInterpolation) -> color.Rgb {
+    let stages = chain.stages.view_of()
+    let rgb = input
+    let i: u64 = 0
+    while i < stages.len() {
+        rgb = stages[i].sample(rgb, mode)
+        i += 1
+    }
+    rgb
+}
+
+/// Bake a chain into one red-fastest 3D LUT over `[0, 1]^3`.
+pub fn LutChain.bake(chain: LutChain, edge: u64, mode: LutInterpolation) -> CubeLut fails { CubeError } {
+    if edge < MIN_CUBE_SIZE || edge > MAX_CUBE_3D_EDGE {
+        fail CubeError.UnsupportedSize { size: edge }
+    }
+    let expected = edge * edge * edge
+    let entries: Vec<color.Rgb> = Vec.with_capacity(expected)
+    let denom = (edge - 1).to_f64()
+    let b: u64 = 0
+    while b < edge {
+        let bf = b.to_f64() / denom
+        let g: u64 = 0
+        while g < edge {
+            let gf = g.to_f64() / denom
+            let r: u64 = 0
+            while r < edge {
+                let rf = r.to_f64() / denom
+                entries.push(chain.sample(color.Rgb.new(rf.to_f32(), gf.to_f32(), bf.to_f32()), mode))
+                r += 1
+            }
+            g += 1
+        }
+        b += 1
+    }
+    let lut = new_3d(
+        edge,
+        move entries,
+        color.Rgb.new(0.0, 0.0, 0.0),
+        color.Rgb.new(1.0, 1.0, 1.0),
+    )?
+    lut
+}
+
+/// Compose two LUTs (`second(first(input))`) into one baked 3D LUT of `edge`.
+pub fn compose_luts(
+    first: CubeLut,
+    second: CubeLut,
+    edge: u64,
+    mode: LutInterpolation,
+) -> CubeLut fails { CubeError } {
+    let stages: Vec<CubeLut> = []
+    stages.push(first.clone())
+    stages.push(second.clone())
+    let chain = LutChain { stages }
+    chain.bake(edge, mode)?
+}
+
+/// Convenience wrapper around the external `color.CubeLut.parse` + `sample`.
+pub fn sample_with_color_lut(
+    source: str,
+    input: color.Rgb,
+    mode: color.Interpolation,
+) -> color.Rgb fails { color.CubeError } {
+    let lut = color.CubeLut.parse(source)?
+    lut.sample(input, mode)
+}

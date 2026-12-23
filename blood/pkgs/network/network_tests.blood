@@ -1,0 +1,172 @@
+namespace freemix.network
+
+test "destination id and endpoints validate" {
+    assert NetworkDestinationId.from_u8(1)?.get() == 1
+    assert NetworkDestinationId.from_u8(5)?.get() == 5
+    let zero = try { let _ = NetworkDestinationId.from_u8(0)?; false } catch { _ => true }
+    assert zero
+    let six = try { let _ = NetworkDestinationId.from_u8(6)?; false } catch { _ => true }
+    assert six
+
+    let ep = NetworkEndpoint.new("example.com", 1935, "/live/key")?
+    assert ep.host() == "example.com"
+    assert ep.port() == 1935
+    assert ep.path() == "/live/key"
+    assert (try { let _ = NetworkEndpoint.new("bad/host", 1, "/a")?; false } catch { _ => true })
+    assert (try { let _ = NetworkEndpoint.new("host", 0, "/a")?; false } catch { _ => true })
+    assert (try { let _ = NetworkEndpoint.new("host", 1, "relative")?; false } catch { _ => true })
+
+    let local = NetworkEndpoint.local_directory("/var/freemix/out")?
+    assert local.path() == "/var/freemix/out"
+    assert (try { let _ = NetworkEndpoint.local_directory("relative")?; false } catch { _ => true })
+    assert (try { let _ = NetworkEndpoint.local_directory("/a/b/")?; false } catch { _ => true })
+    assert (try { let _ = NetworkEndpoint.local_directory("/a/%d")?; false } catch { _ => true })
+    assert (try { let _ = NetworkEndpoint.local_directory("/a/../b")?; false } catch { _ => true })
+}
+
+test "credential reference and tls config validate" {
+    let cred = NetworkCredentialReference.new("secret/store/key")?
+    assert cred.as_str() == "secret/store/key"
+    assert (try { let _ = NetworkCredentialReference.new("")?; false } catch { _ => true })
+    assert (try { let _ = NetworkCredentialReference.new(" padded ")?; false } catch { _ => true })
+
+    let tls = NetworkTlsConfig.system_roots(.Some("stream.example.com"))?
+    assert tls.minimum_version == .Tls12
+    assert tls.verification is .SystemRoots
+    let bad = try { let _ = NetworkTlsConfig.system_roots(.Some("bad/name"))?; false } catch { _ => true }
+    assert bad
+
+    let endpoint = NetworkEndpoint.new("example.com", 1935, "/live/key")?
+    let id = NetworkDestinationId.from_u8(1)?
+    let connector = NetworkReconnectPolicy.fallback()
+
+    assert (try {
+        let _ = NetworkDestinationConfig.new(id, .Rtmps, endpoint.clone(), .None, .None, .None, 16, connector)?
+        false
+    } catch { _ => true })
+
+    assert (try {
+        let _ = NetworkDestinationConfig.new(id, .Rtmp, endpoint.clone(), .None, .Some(tls.clone()), .None, 16, connector)?
+        false
+    } catch { _ => true })
+
+    let hls_ok = NetworkDestinationConfig.new(
+        id,
+        .Hls,
+        NetworkEndpoint.local_directory("/tmp/hls")?,
+        .None,
+        .None,
+        .None,
+        16,
+        connector,
+    )?
+    assert hls_ok.protocol == .Hls
+    let backup = NetworkEndpoint.new("backup.example.com", 1935, "/live/key")?
+    assert (try {
+        let _ = NetworkDestinationConfig.new(id, .Hls, NetworkEndpoint.local_directory("/tmp/hls")?, .Some(backup), .None, .None, 16, connector)?
+        false
+    } catch { _ => true })
+    let backup_ok = try {
+        let _ = NetworkDestinationConfig.new(id, .Rtmp, endpoint, .Some(NetworkEndpoint.new("b.example.com", 1935, "/live/k")?), .None, .None, 16, connector)?
+        true
+    } catch { _ => false }
+    assert backup_ok
+}
+
+test "reconnect policy exponential backoff" {
+    let policy = NetworkReconnectPolicy.new(1_000, 5_000, 2, .Some(3))?
+    assert policy.delay_ms(0) == 1_000
+    assert policy.delay_ms(1) == 1_000
+    assert policy.delay_ms(2) == 2_000
+    assert policy.delay_ms(3) == 4_000
+    assert policy.delay_ms(4) == 5_000
+    assert policy.delay_ms(10) == 5_000
+    assert policy.permits_attempt(3)
+    assert !policy.permits_attempt(4)
+    let unlimited = NetworkReconnectPolicy.new(10, 40, 3, .None)?
+    assert unlimited.permits_attempt(100)
+    assert unlimited.delay_ms(2) == 30
+    assert unlimited.delay_ms(3) == 40
+    assert (try { let _ = NetworkReconnectPolicy.new(0, 1, 2, .None)?; false } catch { _ => true })
+    assert (try { let _ = NetworkReconnectPolicy.new(10, 5, 2, .None)?; false } catch { _ => true })
+    assert (try { let _ = NetworkReconnectPolicy.new(10, 20, 1, .None)?; false } catch { _ => true })
+    assert NetworkReconnectPolicy.disabled().maximum_attempts is .Some(0)
+}
+
+test "impairment probabilities and jitter" {
+    let clean = ImpairmentModel.from_permille(0, 0, 0, 0, 0, .None)?
+    let seq: u64 = 0
+    while seq < 500 {
+        let d = clean.evaluate(seq)
+        assert !d.dropped
+        assert !d.reordered
+        assert !d.duplicated
+        assert d.delay_ms == 0
+        seq += 1
+    }
+    let total_loss = ImpairmentModel.from_permille(0, 0, 1000, 0, 0, .None)?
+    let s2: u64 = 0
+    while s2 < 500 {
+        assert total_loss.evaluate(s2).dropped
+        s2 += 1
+    }
+    let jitter = ImpairmentModel.from_permille(100, 20, 0, 0, 0, .Some(1_000_000))?
+    let a = jitter.evaluate(42)
+    let b = jitter.evaluate(42)
+    assert a == b
+    assert a.delay_ms >= 80 && a.delay_ms <= 120
+    assert a.bandwidth_limit_bps is .Some(1_000_000)
+
+    assert (try { let _ = ImpairmentModel.new(0, 0, 1_000_001, 0, 0, .None, false, false, false)?; false } catch { _ => true })
+    assert (try { let _ = ImpairmentModel.from_permille(0, 0, 0, 0, 0, .Some(0))?; false } catch { _ => true })
+}
+
+test "impairment apply is deterministic and telemetry tracks" {
+    let model = ImpairmentModel.from_permille(50, 10, 250, 0, 0, .None)?
+    let state = ImpairmentState.new(model, 7)
+    let p1 = ImpairmentPacket { sequence: 1, payload: [1, 2, 3] }
+    let p2 = ImpairmentPacket { sequence: 1, payload: [1, 2, 3] }
+    let o1 = impairment_apply(state, p1, 99)
+    let o2 = impairment_apply(state, p2, 99)
+    assert (match (o1, o2) {
+        (.Delivered { delay_ms: d1, duplicated: x1, payload: q1 }, .Delivered { delay_ms: d2, duplicated: x2, payload: q2 }) =>
+            d1 == d2 && x1 == x2 && q1 == q2,
+        (.Dropped { reason: r1 }, .Dropped { reason: r2 }) => r1 == r2,
+        _ => false,
+    })
+    let (_, next) = state.step(ImpairmentPacket { sequence: 2, payload: [] }, 1)
+    assert next.next_sequence == 1
+
+    let disconnected = ImpairmentModel.new(0, 0, 0, 0, 0, .None, true, false, false)?
+    let outcome = impairment_apply(ImpairmentState.new(disconnected, 0), ImpairmentPacket { sequence: 0, payload: [] }, 0)
+    assert outcome is .Dropped { reason: .Disconnected }
+
+    let t0 = ImpairmentTelemetry.empty()
+    let t1 = t0.observe(ImpairmentDecision {
+        delay_ms: 20,
+        dropped: false,
+        reordered: false,
+        duplicated: true,
+        bandwidth_limit_bps: .Some(5_000),
+        disconnected: false,
+        dns_failure: false,
+        tls_failure: false,
+    })
+    let t2 = t1.observe(ImpairmentDecision {
+        delay_ms: 40,
+        dropped: true,
+        reordered: false,
+        duplicated: false,
+        bandwidth_limit_bps: .Some(5_000),
+        disconnected: false,
+        dns_failure: true,
+        tls_failure: false,
+    })
+    assert t2.evaluated_packets == 2
+    assert t2.dropped_packets == 1
+    assert t2.duplicated_packets == 1
+    assert t2.dns_failures == 1
+    assert t2.maximum_delay_ms == 40
+    assert t2.average_delay_ms() is .Some(30)
+    assert t0.average_delay_ms() == Option.None
+}

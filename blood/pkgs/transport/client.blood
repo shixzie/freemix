@@ -1,0 +1,335 @@
+namespace freemix.transport
+
+/// Mutable state of the real TCP `ClientTransport` layer. The socket is kept
+/// as a raw `i32` (`-1` when closed) so the linear `std.os.Fd` is only
+/// materialized around individual `std.sys.Net` calls and closed exactly
+/// once.
+pub struct TcpClientState {
+    pub fd_raw: i32
+    pub connected: bool
+    pub eof: bool
+    pub splitter: TcpLineSplitter
+    pub ready: Vec<str>
+    pub tx: TcpOutboundBuffer
+    pub outbound: Vec<str>
+    pub reads_total: u64
+    pub writes_total: u64
+    pub partial_writes_total: u64
+    pub framed_lines_total: u64
+}
+
+pub fn TcpClientState.new() -> TcpClientState {
+    TcpClientState {
+        fd_raw: -1,
+        connected: false,
+        eof: false,
+        splitter: TcpLineSplitter.new(),
+        ready: Vec.new(),
+        tx: TcpOutboundBuffer.new(),
+        outbound: Vec.new(),
+        reads_total: 0,
+        writes_total: 0,
+        partial_writes_total: 0,
+        framed_lines_total: 0,
+    }
+}
+
+priv fn tcp_client_drop_fd(mut state: TcpClientState) needs { std.sys.Net } {
+    if state.fd_raw >= 0 {
+        tcp_close_raw(state.fd_raw)
+        state.fd_raw = -1
+    }
+    state.splitter.reset()
+    state.tx.clear()
+}
+
+priv fn tcp_client_flush_tx(
+    mut state: TcpClientState,
+) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let sent_now: u64 = 0
+    let fatal: Option<std.sys.IoError> = Option.None
+    let blocked = false
+    let attempts: u64 = 0
+    while attempts < 64 && !blocked && fatal is .None && state.fd_raw >= 0 && state.tx.pending_len() > 0 {
+        attempts += 1
+        let before = state.tx.pending_len()
+        let sent = tcp_raw_send_from(state.fd_raw, state.tx.pending, 0)
+        match sent {
+            .Ok(count) => {
+                if count == 0 {
+                    fatal = Option.Some(std.sys.io(std.sys.IoKind.BrokenPipe, ""))
+                } else {
+                    if count < before {
+                        state.partial_writes_total += 1
+                    }
+                    state.tx.advance(count)
+                    state.writes_total += count
+                    sent_now += count
+                }
+            }
+            .Err(error) => {
+                if tcp_is_would_block(error.clone()) {
+                    blocked = true
+                } else {
+                    fatal = Option.Some(error)
+                }
+            }
+        }
+    }
+    match fatal {
+        .Some(error) => Result.Err(error),
+        .None => Result.Ok(sent_now),
+    }
+}
+
+priv fn tcp_client_connect(
+    mut state: TcpClientState,
+    url: str,
+) -> () needs { std.sys.Net } fails { freemix.client.ClientTransportError } {
+    let endpoint = match (try parse_tcp_connect_endpoint(url.clone())) {
+        .Ok(value) => value,
+        .Err(error) => fail freemix.client.ClientTransportError.new(error.message(), false),
+    }
+    let host = endpoint.0
+    let port = endpoint.1
+    let addr = match (try tcp_socket_addr(host, port)) {
+        .Ok(value) => value,
+        .Err(error) => fail freemix.client.ClientTransportError.new(error.message(), false),
+    }
+    if state.fd_raw >= 0 {
+        tcp_close_raw(state.fd_raw)
+        state.fd_raw = -1
+    }
+    state.connected = false
+    state.eof = false
+    state.splitter.reset()
+    state.tx = TcpOutboundBuffer.new()
+    let raw = match tcp_connect_raw(addr, 2) {
+        .Ok(value) => value,
+        .Err(error) => fail freemix.client.ClientTransportError.new(
+            "tcp connect failed: ${tcp_io_detail(error)}",
+            true,
+        ),
+    }
+    match tcp_raw_set_nonblocking(raw, true) {
+        .Some(error) => {
+            tcp_close_raw(raw)
+            fail freemix.client.ClientTransportError.new(
+                "tcp nonblocking setup failed: ${tcp_io_detail(error)}",
+                true,
+            )
+        }
+        .None => (),
+    }
+    state.fd_raw = raw
+    state.connected = true
+}
+
+priv fn tcp_client_send(
+    mut state: TcpClientState,
+    line: str,
+) -> () needs { std.sys.Net } fails { freemix.client.ClientTransportError } {
+    if !state.connected || state.fd_raw < 0 {
+        fail freemix.client.ClientTransportError.new("tcp transport is not connected", true)
+    }
+    if line.len() == 0 || std.text.byte(line, line.len() - 1) != '\n' {
+        fail freemix.client.ClientTransportError.new(
+            "outbound transport line must end with a newline",
+            false,
+        )
+    }
+    if line.len() > freemix.protocol.MAX_LINE_BYTES {
+        fail freemix.client.ClientTransportError.new(
+            "outbound line of ${line.len()} bytes exceeds ${freemix.protocol.MAX_LINE_BYTES}",
+            false,
+        )
+    }
+    state.tx.push_line(line.clone())
+    state.outbound.push(line.clone())
+    match tcp_client_flush_tx(mut state) {
+        .Ok(_) => (),
+        .Err(error) => {
+            let detail = tcp_io_detail(error)
+            tcp_client_drop_fd(mut state)
+            state.connected = false
+            fail freemix.client.ClientTransportError.new("tcp write failed: ${detail}", false)
+        }
+    }
+}
+
+priv fn tcp_client_poll(
+    mut state: TcpClientState,
+) -> Option<str> needs { std.sys.Net } fails { freemix.client.ClientTransportError } {
+    if !state.connected {
+        return Option.None
+    }
+    if state.tx.pending_len() > 0 && state.fd_raw >= 0 {
+        match tcp_client_flush_tx(mut state) {
+            .Ok(_) => (),
+            .Err(error) => {
+                let detail = tcp_io_detail(error)
+                tcp_client_drop_fd(mut state)
+                state.connected = false
+                fail freemix.client.ClientTransportError.new("tcp write failed: ${detail}", true)
+            }
+        }
+    }
+    if state.ready.len() == 0 && state.fd_raw >= 0 {
+        let reads: u64 = 0
+        while reads < 8 && state.fd_raw >= 0 && state.ready.len() == 0 {
+            let room = state.splitter.remaining_room()
+            if room == 0 {
+                let maximum = state.splitter.max_line_bytes
+                tcp_client_drop_fd(mut state)
+                state.connected = false
+                fail freemix.client.ClientTransportError.new(
+                    "inbound line exceeds maximum ${maximum} bytes",
+                    false,
+                )
+            }
+            let limit = if room < 4096 { room } else { 4096 }
+            let received = tcp_raw_recv(state.fd_raw, mut state.splitter.buffer, limit)
+            match received {
+                .Ok(count) => {
+                    if count == 0 {
+                        tcp_client_drop_fd(mut state)
+                        state.eof = true
+                        state.connected = false
+                        break
+                    }
+                    state.reads_total += count
+                    reads += 1
+                    let extracted: Result<Vec<str>, TcpFramingError> = try {
+                        Result.Ok(state.splitter.extract_lines()?)
+                    } catch {
+                        error => Result.Err(error),
+                    }
+                    match extracted {
+                        .Ok(lines) => {
+                            for i in 0..lines.len() {
+                                let line_opt = lines.get_cloned(i)
+                                match line_opt {
+                                    .Some(line) => {
+                                        state.framed_lines_total += 1
+                                        state.ready.push(line)
+                                    }
+                                    .None => (),
+                                }
+                            }
+                        }
+                        .Err(error) => {
+                            let detail = error.message()
+                            tcp_client_drop_fd(mut state)
+                            state.connected = false
+                            fail freemix.client.ClientTransportError.new(
+                                "tcp framing error: ${detail}",
+                                false,
+                            )
+                        }
+                    }
+                }
+                .Err(error) => {
+                    if tcp_is_would_block(error.clone()) {
+                        break
+                    }
+                    let detail = tcp_io_detail(error)
+                    tcp_client_drop_fd(mut state)
+                    state.connected = false
+                    fail freemix.client.ClientTransportError.new("tcp read failed: ${detail}", true)
+                }
+            }
+        }
+    }
+    let result: Option<str> = match state.ready.get_cloned(0) {
+        .Some(line) => {
+            state.ready.drop_front(1)
+            Option.Some(line)
+        }
+        .None => Option.None,
+    }
+    result
+}
+
+priv fn tcp_client_close_state(mut state: TcpClientState) needs { std.sys.Net } {
+    tcp_client_drop_fd(mut state)
+    state.connected = false
+    state.eof = false
+    state.ready.clear()
+}
+
+priv fn tcp_client_reset_state(mut state: TcpClientState) needs { std.sys.Net } {
+    tcp_client_drop_fd(mut state)
+    state.connected = false
+    state.eof = false
+    state.splitter = TcpLineSplitter.new()
+    state.ready.clear()
+    state.tx = TcpOutboundBuffer.new()
+    state.outbound.clear()
+    state.reads_total = 0
+    state.writes_total = 0
+    state.partial_writes_total = 0
+    state.framed_lines_total = 0
+}
+
+/// Real TCP implementation of `freemix.client.ClientTransport` over
+/// `std.sys.Net`. `poll` is strictly nonblocking: it drains whatever the
+/// socket has right now into a bounded line buffer and returns `.None` until a
+/// complete `\n`-terminated record is available. `send_line` queues bytes into
+/// an outbound buffer and flushes with nonblocking partial-write accounting so
+/// no tail bytes are ever dropped.
+pub layer freemix.client.ClientTransport.Tcp: freemix.client.ClientTransport needs { std.sys.Net } {
+    let state: std.sync.Mutex<TcpClientState> = std.sync.Mutex.new(TcpClientState.new())
+
+    fn connect(url: str) -> () fails { freemix.client.ClientTransportError } {
+        state.with_try { mut s => tcp_client_connect(mut s, url)? }
+    }
+
+    fn send_line(line: str) -> () fails { freemix.client.ClientTransportError } {
+        state.with_try { mut s => tcp_client_send(mut s, line)? }
+    }
+
+    fn poll() -> Option<str> fails { freemix.client.ClientTransportError } {
+        state.with_try { mut s => tcp_client_poll(mut s)? }
+    }
+
+    fn close() -> () {
+        state.with { mut s => tcp_client_close_state(mut s) }
+    }
+
+    fn is_connected() -> bool {
+        state.with { s => s.connected && s.fd_raw >= 0 }
+    }
+
+    fn inject_inbound(line: str) -> () fails { freemix.client.ClientTransportError } {
+        if line.len() == 0 || std.text.byte(line, line.len() - 1) != '\n' {
+            fail freemix.client.ClientTransportError.new(
+                "inbound transport line must end with a newline",
+                false,
+            )
+        }
+        state.with { mut s => s.ready.push(line.clone()) }
+    }
+
+    fn outbound_len() -> u64 {
+        state.with { s => s.outbound.len() }
+    }
+
+    fn outbound_take() -> Option<str> {
+        state.with { mut s =>
+            match s.outbound.get_cloned(0) {
+                .Some(line) => {
+                    s.outbound.drop_front(1)
+                    Option.Some(line)
+                }
+                .None => Option.None,
+            }
+        }
+    }
+
+    fn reset() {
+        state.with { mut s => tcp_client_reset_state(mut s) }
+    }
+}
+
+/// Bundle naming the real TCP client transport layer.
+pub bundle ClientTcpRig = { freemix.client.ClientTransport.Tcp }

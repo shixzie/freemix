@@ -1,0 +1,268 @@
+namespace freemix.automation
+
+/// Finite, increasing controller value range.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ValueRange {
+    pub minimum: f64
+    pub maximum: f64
+}
+
+pub fn ValueRange.new(minimum: f64, maximum: f64) -> ValueRange fails { MappingError } {
+    if !minimum.is_finite() || !maximum.is_finite() { fail MappingError.NonFiniteValue }
+    if minimum >= maximum { fail MappingError.InvalidRange }
+    ValueRange { minimum, maximum }
+}
+
+pub fn ValueRange.unit() -> ValueRange {
+    ValueRange { minimum: 0.0, maximum: 1.0 }
+}
+
+pub fn ValueRange.normalize(r: ValueRange, value: f64) -> f64 {
+    let n = (value - r.minimum) / (r.maximum - r.minimum)
+    if n < 0.0 { 0.0 } else if n > 1.0 { 1.0 } else { n }
+}
+
+pub fn ValueRange.denormalize(r: ValueRange, normalized: f64) -> f64 {
+    let n = if normalized < 0.0 { 0.0 } else if normalized > 1.0 { 1.0 } else { normalized }
+    r.minimum + n * (r.maximum - r.minimum)
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ControlMode {
+    Button { threshold: f64 }
+    Continuous
+    Relative { scale: f64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ControlMapping {
+    pub id: str
+    pub device: str
+    pub control: ControlId
+    pub target: str
+    pub input_range: ValueRange
+    pub output_range: ValueRange
+    pub velocity_range: Option<ValueRange>
+    pub mode: ControlMode
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct DeviceState {
+    pub connected: bool
+    pub generation: u64
+    pub last_seen_ms: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub enum MappingError {
+    NonFiniteValue
+    InvalidRange
+    DuplicateMapping { id: str }
+    UnknownDevice { device: str }
+    DeviceDisconnected { device: str }
+    GenerationExhausted
+    InvalidMapping { id: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MappedControllerValue {
+    pub mapping_id: str
+    pub target: str
+    pub value: f64
+    pub velocity: Option<f64>
+    pub timestamp_ms: u64,
+}
+
+/// Declarative controller input mapping with device generations and edge detection.
+pub struct ControlMap {
+    devices: Map<str, DeviceState>
+    mappings: Vec<ControlMapping>
+    previous: Map<str, f64>
+}
+
+pub fn ControlMap.new() -> ControlMap {
+    ControlMap { devices: Map.new(), mappings: [], previous: Map.new() }
+}
+
+pub fn ControlMap.device_state(m: ControlMap, device: str) -> Option<DeviceState> {
+    m.devices.lookup_str(device)
+}
+
+pub fn ControlMap.mappings(m: ControlMap) -> Vec<ControlMapping> {
+    m.mappings.clone()
+}
+
+pub fn ControlMap.connect(mut m: ControlMap, device: str, timestamp_ms: u64) -> DeviceState fails { MappingError } {
+    let existing = m.devices.lookup_str(device)
+    let reset_transient = match existing {
+        .None => true,
+        .Some(state) => !state.connected
+    }
+    let generation = match existing {
+        .None => 1
+        .Some(state) => if state.connected { state.generation }
+            else if state.generation == 0xFFFF_FFFF_FFFF_FFFF { fail MappingError.GenerationExhausted }
+            else { state.generation + 1 }
+    }
+    if reset_transient {
+        let kept: Vec<ControlMapping> = []
+        let i: u64 = 0
+        while i < m.mappings.len() {
+            if m.mappings[i].device != device { kept.push(m.mappings[i].clone()) }
+            i += 1
+        }
+        let keys: Vec<str> = []
+        let j: u64 = 0
+        while j < kept.len() { keys.push(kept[j].id.clone()); j += 1 }
+        let new_prev: Map<str, f64> = Map.new()
+        let k: u64 = 0
+        while k < keys.len() {
+            match m.previous.lookup_str(keys[k]) {
+                .Some(v) => new_prev.insert(keys[k].clone(), v),
+                .None => {}
+            }
+            k += 1
+        }
+        m.previous = new_prev
+    }
+    let state = DeviceState { connected: true, generation, last_seen_ms: timestamp_ms }
+    m.devices.insert(device.clone(), state)
+    state
+}
+
+pub fn ControlMap.disconnect(mut m: ControlMap, device: str, timestamp_ms: u64) -> DeviceState fails { MappingError } {
+    let existing = match m.devices.lookup_str(device) {
+        .Some(state) => state,
+        .None => fail MappingError.UnknownDevice { device: device.clone() }
+    }
+    let state = DeviceState { connected: false, generation: existing.generation, last_seen_ms: timestamp_ms }
+    m.devices.insert(device.clone(), state)
+    // Forget transient control state so reconnect re-arms buttons.
+    let keys: Vec<str> = []
+    let i: u64 = 0
+    while i < m.mappings.len() {
+        if m.mappings[i].device == device { keys.push(m.mappings[i].id.clone()) }
+        i += 1
+    }
+    let k: u64 = 0
+    while k < keys.len() {
+        let _ = m.previous.remove(keys[k].clone())
+        k += 1
+    }
+    state
+}
+
+pub fn ControlMap.add_mapping(mut m: ControlMap, mapping: ControlMapping) -> () fails { MappingError } {
+    if mapping.id.len() == 0 { fail MappingError.InvalidMapping { id: mapping.id.clone() } }
+    if mapping.device.len() == 0 || mapping.target.len() == 0 {
+        fail MappingError.InvalidMapping { id: mapping.id.clone() }
+    }
+    // Re-validate ranges in case a struct literal bypassed the constructor.
+    let _ = ValueRange.new(mapping.input_range.minimum, mapping.input_range.maximum)?
+    let _ = ValueRange.new(mapping.output_range.minimum, mapping.output_range.maximum)?
+    match mapping.velocity_range {
+        .Some(range) => { let _ = ValueRange.new(range.minimum, range.maximum)? }
+        .None => {}
+    }
+    let i: u64 = 0
+    while i < m.mappings.len() {
+        if m.mappings[i].id == mapping.id {
+            fail MappingError.DuplicateMapping { id: mapping.id.clone() }
+        }
+        i += 1
+    }
+    m.mappings.push(mapping.clone())
+}
+
+/// Maps one device control sample to zero or more target values.
+pub fn ControlMap.map_input(
+    mut m: ControlMap,
+    device: str,
+    control: ControlId,
+    value: f64,
+    velocity: Option<f64>,
+    timestamp_ms: u64
+) -> Vec<MappedControllerValue> fails { MappingError } {
+    if !value.is_finite() { fail MappingError.NonFiniteValue }
+    match velocity {
+        .Some(v) => if !v.is_finite() { fail MappingError.NonFiniteValue }
+        .None => {}
+    }
+    let state = match m.devices.lookup_str(device) {
+        .Some(s) => s,
+        .None => fail MappingError.UnknownDevice { device: device.clone() }
+    }
+    if !state.connected { fail MappingError.DeviceDisconnected { device: device.clone() } }
+    let updated = DeviceState { connected: true, generation: state.generation, last_seen_ms: timestamp_ms }
+    m.devices.insert(device.clone(), updated)
+    let out: Vec<MappedControllerValue> = []
+    let i: u64 = 0
+    while i < m.mappings.len() {
+        let mapping = m.mappings[i].clone()
+        if mapping.device == device && mapping.control == control {
+            let previous = m.previous.lookup_str(mapping.id)
+            m.previous.insert(mapping.id.clone(), value)
+            match mapping.mode {
+                .Button { threshold } => {
+                    let rising = match previous {
+                        .None => value >= threshold,
+                        .Some(prev) => prev < threshold && value >= threshold
+                    }
+                    if rising {
+                        let normalized = mapping.input_range.normalize(value)
+                        let mapped = mapping.output_range.denormalize(normalized)
+                        let mapped_velocity = match velocity {
+                            .Some(v) => Option.Some(match mapping.velocity_range {
+                                .Some(range) => range.normalize(v),
+                                .None => v
+                            }),
+                            .None => Option<f64>.None
+                        }
+                        out.push(MappedControllerValue {
+                            mapping_id: mapping.id.clone()
+                            target: mapping.target.clone()
+                            value: mapped
+                            velocity: mapped_velocity
+                            timestamp_ms
+                        })
+                    }
+                }
+                .Continuous => {
+                    let normalized = mapping.input_range.normalize(value)
+                    let mapped = mapping.output_range.denormalize(normalized)
+                    let mapped_velocity = match velocity {
+                        .Some(v) => Option.Some(match mapping.velocity_range {
+                            .Some(range) => range.normalize(v),
+                            .None => v
+                        }),
+                        .None => Option<f64>.None
+                    }
+                    out.push(MappedControllerValue {
+                        mapping_id: mapping.id.clone()
+                        target: mapping.target.clone()
+                        value: mapped
+                        velocity: mapped_velocity
+                        timestamp_ms
+                    })
+                }
+                .Relative { scale } => {
+                    let delta = match previous {
+                        .Some(prev) => value - prev,
+                        .None => 0.0
+                    }
+                    if delta != 0.0 {
+                        out.push(MappedControllerValue {
+                            mapping_id: mapping.id.clone()
+                            target: mapping.target.clone()
+                            value: delta * scale
+                            velocity: .None
+                            timestamp_ms
+                        })
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}

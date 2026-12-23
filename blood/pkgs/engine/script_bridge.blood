@@ -1,0 +1,257 @@
+namespace freemix.engine
+
+// ---------------------------------------------------------------------------
+// Script host bridge (RC-011): maps every freemix.script.ScriptAction onto a
+// normal EngineCommand so script execution reuses validation, padlocks,
+// events and receipts. The pure reducer never needs a mutable ScriptHost;
+// an outer adapter runs `freemix.script.run`/`resume` with a host that
+// records ScriptActions, then feeds them here.
+// ---------------------------------------------------------------------------
+
+pub struct ScriptActionOutcome {
+    pub applied: u64
+    pub failure: Option<str>
+    pub diagnostic: Option<EngineDiagnostic>
+}
+
+pub struct ScriptRunResult {
+    pub show: ShowState
+    pub events: Vec<EngineEvent>
+    pub applied: u64
+    pub failure: Option<str>
+    pub diagnostic: Option<EngineDiagnostic>
+}
+
+fn resolve_script_input(
+    show: ShowState,
+    reference: freemix.script.InputRef,
+) -> Result<freemix.types.InputId, freemix.command.Rejection> {
+    match reference {
+        .Number(number) => match show.input_by_number(number) {
+            .Some(id) => .Ok(id),
+            .None => .Err(reject_not_found("input", "unknown_input", "input number ${number} does not exist")),
+        },
+        .Name(name) => match show.input_by_name(name.clone()) {
+            .Some(id) => .Ok(id),
+            .None => .Err(reject_not_found("input", "unknown_input", "input named ${name} does not exist")),
+        },
+    }
+}
+
+fn script_effect_to_kind(effect: freemix.script.Effect) -> freemix.switcher.TransitionKind {
+    match effect {
+        .Fade => .Fade
+        .AlphaFade => .AlphaFade
+        .Wipe => .Wipe
+        .VerticalWipe => .VerticalWipe
+        .Slide => .Slide
+        .VerticalSlide => .VerticalSlide
+        .Zoom => .Zoom
+        .Fly => .Fly
+        .FlyRotate => .FlyRotate
+        .Cube => .Cube
+        .CubeZoom => .CubeZoom
+        .CrossZoom => .CrossZoom
+        .Merge => .Merge
+    }
+}
+
+/// Resolves one script action against the current show. Every ScriptAction
+/// variant is mapped; unsupported verbs return an explicit Rejection.
+pub fn script_action_to_command(
+    show: ShowState,
+    action: freemix.script.ScriptAction,
+    frame: u64,
+) -> Result<EngineCommand, freemix.command.Rejection> {
+    match action {
+        .Preview(reference) => {
+            let input = resolve_script_input(show, reference)?
+            .Ok(.SelectPreview { input })
+        }
+        .Take { input, effect, frames } => {
+            let target = match input {
+                .Some(reference) => resolve_script_input(show, reference)?,
+                .None => match show.current_preview() {
+                    .Some(id) => id,
+                    .None => return .Err(reject_conflict("input", "no_preview", "script take needs an input or a Preview source"))
+                },
+            }
+            match effect {
+                .Cut => .Ok(.TakeInput { input: target }),
+                .Transition(script_effect) => .Ok(.TakeWithTransition {
+                    input: target
+                    kind: script_effect_to_kind(script_effect)
+                    duration_frames: frames
+                }),
+                .Stinger(slot) => .Ok(.TakeWithTransition {
+                    input: target
+                    kind: .Stinger { slot }
+                    duration_frames: frames
+                }),
+            }
+        }
+        .OverlayOn { channel, input } => {
+            let source = resolve_script_input(show, input)?
+            .Ok(.TakeOverlay { channel, source })
+        }
+        .OverlayOff { channel } => .Ok(.OverlayOff { channel }),
+        .TitleOn { input, channel } => {
+            let id = resolve_script_input(show, input)?
+            .Ok(.TitleTake { input: id, channel })
+        }
+        .TitleText { input, field, text } => {
+            let id = resolve_script_input(show, input)?
+            .Ok(.SetTitleField {
+                input: id
+                field: freemix.titles.FieldId.new(field)
+                value: freemix.titles.FieldValue.Text(text.clone())
+            })
+        }
+        .TitleNumber { input, field, add, value } => {
+            let id = resolve_script_input(show, input)?
+            .Ok(.TitleAdjustNumber {
+                input: id
+                field: freemix.titles.FieldId.new(field)
+                add
+                value
+            })
+        }
+        .TitleOff(reference) => {
+            let id = resolve_script_input(show, reference)?
+            .Ok(.TitleOffAir { input: id })
+        }
+        .FadeToBlack { active, frames } => .Ok(.SetFadeToBlack { active, duration_frames: frames }),
+        .PlaylistStart => .Ok(.PlaylistControl { operation: .Start, frame }),
+        .PlaylistStop => .Ok(.PlaylistControl { operation: .Stop, frame }),
+        .Gain { input, millidb } => {
+            let id = resolve_script_input(show, input)?
+            .Ok(.SetStripGain { input: id, gain_millidb: millidb.to_i64() })
+        }
+        .Mute { input, muted } => {
+            let id = resolve_script_input(show, input)?
+            .Ok(.SetStripMute { input: id, muted })
+        }
+        .Record { recorder, start } => if start {
+            .Ok(.RecordStart { recorder })
+        } else {
+            .Ok(.RecordStop { recorder })
+        },
+        .Stream { target, start } => if start {
+            .Ok(.StreamStart { target })
+        } else {
+            .Ok(.StreamStop { target })
+        },
+        .Media { input, operation } => {
+            let id = resolve_script_input(show, input)?
+            let mapped: MediaTransportOperation = match operation {
+                .Play => .Play
+                .Pause => .Pause
+                .Restart => .Restart
+                .Seek(frame) => .Seek { frame }
+            }
+            .Ok(.MediaControl { input: id, operation: mapped })
+        }
+        .Page { .. } => .Err(reject_unavailable(
+            "page",
+            "paged_unsupported",
+            "paged input navigation is not supported by this engine",
+        )),
+        .Clock { name, operation } => match operation {
+            .Start => .Ok(.ControlClock { name: name.clone(), operation: .Start }),
+            .Pause => .Ok(.ControlClock { name: name.clone(), operation: .Pause }),
+            .Reset => .Ok(.ControlClock { name: name.clone(), operation: .Reset }),
+            .Set(value) => .Ok(.ControlClock { name: name.clone(), operation: .Set { value_ms: value } }),
+            .Adjust(value) => .Ok(.ControlClock { name: name.clone(), operation: .Adjust { delta_ms: value } }),
+            .SetPreset(_) => .Err(reject_unavailable(
+                "operation",
+                "clock_preset_unsupported",
+                "clock presets are not available through the engine",
+            )),
+        },
+    }
+}
+
+/// Applies `actions` sequentially against a cloned draft with the per-tick
+/// action budget. The first refused command stops the batch and is reported.
+pub fn apply_script_action_batch(
+    mut show: ShowState,
+    _run: u64,
+    actions: Vec<freemix.script.ScriptAction>,
+    frame: u64,
+    mut events: Vec<EngineEvent>,
+) -> ScriptActionOutcome {
+    let applied: u64 = 0
+    let failure: Option<str> = .None
+    let diagnostic: Option<EngineDiagnostic> = .None
+    for action in actions {
+        if applied >= MAX_SCRIPT_ACTIONS_PER_TICK || show.action_budget_used >= MAX_SCRIPT_ACTIONS_PER_TICK {
+            diagnostic = .Some(.RunawayBudget {
+                frame
+                used: applied
+                budget: MAX_SCRIPT_ACTIONS_PER_TICK
+            })
+            break
+        }
+        let command = match script_action_to_command(show.clone(), action, frame) {
+            .Ok(command) => command,
+            .Err(rejection) => {
+                failure = .Some(rejection.message.clone())
+                break
+            }
+        }
+        match reduce_command(mut show, command, mut events, false) {
+            .Ok(_) => {
+                applied += 1
+                show.action_budget_used += 1
+            }
+            .Err(rejection) => {
+                failure = .Some(rejection.message.clone())
+                break
+            }
+        }
+    }
+    ScriptActionOutcome {
+        applied
+        failure
+        diagnostic
+    }
+}
+
+/// Pure convenience wrapper: applies script actions and returns the new show
+/// with its durable events and first refusal (if any). No ambient services.
+pub fn run_script_actions(
+    show: ShowState,
+    actions: Vec<freemix.script.ScriptAction>,
+    frame: u64,
+) -> ScriptRunResult {
+    let draft = show.clone()
+    let events: Vec<EngineEvent> = []
+    let outcome = apply_script_action_batch(mut draft, 0, actions, frame, mut events)
+    ScriptRunResult {
+        show: draft
+        events
+        applied: outcome.applied
+        failure: outcome.failure
+        diagnostic: outcome.diagnostic
+    }
+}
+
+/// Stores a script run's wait state; the next tick at `frame + frames` emits
+/// script work for the outer host adapter to resume.
+pub fn record_script_wait(
+    show: ShowState,
+    run: u64,
+    frames: u32,
+    state: freemix.script.Suspended,
+    frame: u64,
+) -> ShowState {
+    let next = show.clone()
+    let index = match next.script_run_index(run) {
+        .Some(i) => i,
+        .None => return next,
+    }
+    next.script_runs[index].waiting = true
+    next.script_runs[index].due_frame = frame + frames.to_u64()
+    next.script_runs[index].suspension = .Some(freemix.script.Suspension { frames, state: state.clone() })
+    next
+}

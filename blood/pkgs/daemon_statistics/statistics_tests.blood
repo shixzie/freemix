@@ -1,0 +1,400 @@
+namespace freemix.daemon_statistics
+
+priv fn empty_meminfo() -> MemoryInfo {
+    MemoryInfo {
+        mem_total_kib: 0,
+        mem_available_kib: 0,
+        mem_free_kib: 0,
+        buffers_kib: 0,
+        cached_kib: 0,
+        swap_total_kib: 0,
+        swap_free_kib: 0,
+    }
+}
+
+priv fn empty_loadavg() -> ProcLoadAverage {
+    ProcLoadAverage { one: 0.0, five: 0.0, fifteen: 0.0, running: 0, total: 0, last_pid: 0 }
+}
+
+test "proc stat parser reads aggregate and per-core CPU times" {
+    let text = "cpu  100 0 100 800 0 0 0 0 0 0\ncpu0 50 0 50 400 0 0 0 0 0 0\ncpu1 50 0 50 400 0 0 0 0 0 0\nintr 1 2 3\n"
+    let snapshot = parse_proc_stat(text)
+    match snapshot.aggregate {
+        .Some(cpu_times) => {
+            assert cpu_times.total == 1_000 && cpu_times.idle == 800
+        },
+        .None => assert false,
+    }
+    assert snapshot.cores.len() == 2
+    assert snapshot.cores[0].core == 0 && snapshot.cores[0].times.total == 500
+    assert snapshot.cores[1].core == 1 && snapshot.cores[1].times.idle == 400
+    let line = match parse_proc_stat_line("cpu2 10 20 30 40 5 6 7 8 99 100") {
+        .Some(value) => value,
+        .None => { assert false; ProcStatEntry { label: "", times: CpuTimes { total: 0, idle: 0 } } },
+    }
+    assert line.label == "cpu2"
+    assert line.times.total == 10 + 20 + 30 + 40 + 5 + 6 + 7 + 8
+    assert line.times.idle == 45
+    assert parse_proc_stat_line("cpu bad 1 2 3 4") is .None
+    assert parse_proc_stat_line("cpu0 1 2 3") is .None
+    assert parse_proc_stat_line("notcpu 1 2 3 4") is .None
+}
+
+test "proc self stat parser handles awkward command names" {
+    let stat = "4242 (free mix) (d)) S 1 4242 4242 0 -1 4194560 1234 0 0 0 250 50 0 0 20 0 9 0 100 1000 200 18446744073709551615"
+    assert proc_stat_cpu_ticks(stat) == .Some(300)
+    assert proc_stat_cpu_ticks("4242 (freemixd) S 1 2") is .None
+    assert proc_stat_cpu_ticks("no command") is .None
+    assert proc_stat_cpu_ticks("1 (a) S 1 2 3 4 5 6 7 8 9 10 x 20") is .None
+    assert proc_stat_ticks_to_ms(300) == 3_000
+}
+
+test "cpu busy permille clamps and guards counter resets" {
+    assert cpu_busy_permille(0, 0, 100, 25) == 750
+    assert cpu_busy_permille(100, 25, 200, 75) == 500
+    assert cpu_busy_permille(0, 0, 100, 100) == 0
+    assert cpu_busy_permille(0, 0, 100, 200) == 0
+    assert cpu_busy_permille(100, 25, 100, 25) == 0
+    // A reset / wrap in either counter must not underflow.
+    assert cpu_busy_permille(500, 100, 100, 10) == 0
+    assert cpu_busy_permille(10, 8, 20, 2) == 1_000
+    let half = cpu_busy_permille_times(CpuTimes { total: 10, idle: 5 }, CpuTimes { total: 20, idle: 10 })
+    assert half == 500
+    assert average_permille([]) == 0
+    assert average_permille([100u16, 200]) == 150
+    assert average_permille([1_000u16, 1_000]) == 1_000
+    assert share_permille(1, 0) == 0
+    assert share_permille(5, 5) == 1_000
+    assert share_permille(9, 5) == 1_000
+    assert share_permille(1, 3) == 333
+    assert share_permille(2, 3) == 667
+}
+
+test "cpu usage sampler tracks per-core and aggregate deltas" {
+    let sampler = CpuUsageSampler.new()
+    let first = sampler.sample(ProcStatSnapshot {
+        aggregate: .Some(CpuTimes { total: 100, idle: 60 }),
+        cores: [
+            ProcCoreStat { core: 0, times: CpuTimes { total: 50, idle: 30 } },
+            ProcCoreStat { core: 1, times: CpuTimes { total: 50, idle: 30 } },
+        ].to_vec(),
+    })
+    assert first.aggregate_permille == 0 && first.cores.len() == 2
+    let second = sampler.sample(ProcStatSnapshot {
+        aggregate: .Some(CpuTimes { total: 200, idle: 110 }),
+        cores: [
+            ProcCoreStat { core: 1, times: CpuTimes { total: 100, idle: 60 } },
+            ProcCoreStat { core: 0, times: CpuTimes { total: 100, idle: 50 } },
+        ].to_vec(),
+    })
+    assert second.aggregate_permille == 500
+    assert second.cores.len() == 2 && second.cores[0].core == 1 && second.cores[0].permille == 400
+    assert second.cores[1].core == 0 && second.cores[1].permille == 600
+    // Without an aggregate line the per-core average is projected.
+    let sampler2 = CpuUsageSampler.new()
+    let _ = sampler2.sample(ProcStatSnapshot {
+        aggregate: .None,
+        cores: [ProcCoreStat { core: 0, times: CpuTimes { total: 10, idle: 0 } }].to_vec(),
+    })
+    let projected = sampler2.sample(ProcStatSnapshot {
+        aggregate: .None,
+        cores: [ProcCoreStat { core: 0, times: CpuTimes { total: 20, idle: 0 } }].to_vec(),
+    })
+    assert projected.aggregate_permille == 1_000
+}
+
+test "process CPU sampler matches CPU time over wall time on every CPU" {
+    let sampler = CpuProcessSampler.new(4)
+    assert sampler.sample(0, .Some(10_000_000_000)) is .None
+    assert sampler.sample(1_000_000_000, .Some(12_000_000_000)) == .Some(500)
+    assert sampler.sample(2_000_000_000, .Some(20_000_000_000)) == .Some(1_000)
+    assert sampler.sample(3_000_000_000, .None) is .None
+    assert sampler.sample(4_000_000_000, .Some(20_000_000_000)) is .None
+    assert process_usage_permille(1_000, 0, 4) == 0
+    assert process_usage_permille(1_000, 1_000, 0) == 0
+    assert process_usage_permille(1_000, 1_000, 1) == 1_000
+    let reset = CpuProcessSampler.new(1)
+    assert reset.sample(100, .Some(1_000)) is .None
+    assert reset.sample(200, .Some(500)) == .Some(0)
+}
+
+test "disk preflight and hysteretic alert follow the fixed watermarks" {
+    assert preflight_available(RECORDING_MINIMUM_FREE_BYTES)? == RECORDING_MINIMUM_FREE_BYTES
+    let below = RECORDING_MINIMUM_FREE_BYTES - 1
+    assert try { let _ = preflight_available(below)?; false } catch { DiskPreflightError.BelowMinimum { available } => available == below, _ => false }
+    let space = DiskSpaceAlert.new()
+    assert space.state() == AlertState.Inactive
+    assert space.observe(DISK_LOW_FREE_BYTES - 1) == AlertTransition.Fired
+    assert space.state() == AlertState.Firing
+    assert space.observe(DISK_LOW_FREE_BYTES + 1) == AlertTransition.None
+    assert space.observe(DISK_CLEAR_FREE_BYTES - 1) == AlertTransition.None
+    assert space.state() == AlertState.Firing
+    assert space.observe(DISK_CLEAR_FREE_BYTES) == AlertTransition.Cleared
+    assert space.state() == AlertState.Inactive
+    assert space.observe(DISK_CLEAR_FREE_BYTES + 1) == AlertTransition.None
+    assert disk_utilization_permille(1_000, 750) == 250
+    assert disk_utilization_permille(0, 0) == 0
+    assert disk_utilization_permille(1_000, 2_000) == 0
+    let snap = disk_snapshot(1_000, 250, space)
+    assert snap.used_bytes == 750 && snap.utilization_permille == 750 && snap.alert == AlertState.Inactive
+}
+
+test "alert policy validates hysteresis bands and above-direction edges" {
+    let policy = AlertPolicy.new(ThresholdDirection.Above, 90.0, 80.0)?
+    let alert = ThresholdAlert.new(policy)
+    assert alert.evaluate(90.0) == AlertTransition.Fired
+    assert alert.state == AlertState.Firing
+    assert alert.evaluate(85.0) == AlertTransition.None
+    assert alert.evaluate(80.0) == AlertTransition.Cleared
+    assert alert.state == AlertState.Inactive
+    assert alert.evaluate(std.f64.from_bits(0x7ff8_0000_0000_0000u64)) == AlertTransition.None
+    assert try { let _ = AlertPolicy.new(ThresholdDirection.Above, 80.0, 90.0)?; false } catch { StatsError.InvalidPolicy { .. } => true, _ => false }
+    assert try { let _ = AlertPolicy.new(ThresholdDirection.Below, 90.0, 80.0)?; false } catch { StatsError.InvalidPolicy { .. } => true, _ => false }
+    assert try { let _ = AlertPolicy.new(ThresholdDirection.Above, std.f64.from_bits(0x7ff0_0000_0000_0000u64), 0.0)?; false } catch { StatsError.InvalidPolicy { .. } => true, _ => false }
+    let inert = AlertPolicy.inert()
+    let inert_alert = ThresholdAlert.new(inert)
+    assert inert_alert.evaluate(100.0) == AlertTransition.None
+}
+
+test "existing ancestor walks up bounded filesystem depth" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/root")?
+        assert existing_ancestor("/root")? == .Some("/root")
+        assert existing_ancestor("/root/hls/live")? == .Some("/root")
+        assert existing_ancestor("/root/absent")? == .Some("/root")
+    }
+}
+
+test "meminfo, loadavg, and net dev parse real proc shapes" {
+    let mem = match parse_meminfo("MemTotal:       16384000 kB\nMemFree:         1000000 kB\nMemAvailable:    8192000 kB\nBuffers:          100000 kB\nCached:          2000000 kB\nSwapTotal:       4194304 kB\nSwapFree:        2097152 kB\n") {
+        .Some(value) => value,
+        .None => { assert false; empty_meminfo() },
+    }
+    assert mem.mem_total_kib == 16_384_000 && mem.mem_available_kib == 8_192_000
+    assert mem.swap_free_kib == 2_097_152
+    let snapshot = memory_snapshot(mem)
+    assert snapshot.total_bytes == 16_384_000 * 1_024
+    assert snapshot.utilization_permille == 500
+    let fallback = match parse_meminfo("MemTotal: 1000 kB\nMemFree: 100 kB\nBuffers: 100 kB\nCached: 200 kB\n") {
+        .Some(value) => value,
+        .None => { assert false; empty_meminfo() },
+    }
+    let fallback_snapshot = memory_snapshot(fallback)
+    assert fallback_snapshot.available_bytes == 400 * 1_024
+    assert fallback_snapshot.utilization_permille == 600
+    assert parse_meminfo("not meminfo") is .None
+    assert memory_utilization_permille(25, 100) == 250
+    assert memory_utilization_permille(1, 0) == 0
+    let load = match parse_loadavg("0.50 0.25 0.10 2/8 12345\n") {
+        .Some(value) => value,
+        .None => { assert false; empty_loadavg() },
+    }
+    assert load.one == 0.5 && load.five == 0.25 && load.fifteen == 0.10
+    assert load.running == 2 && load.total == 8 && load.last_pid == 12345
+    assert parse_loadavg("0.5 0.2") is .None
+    assert parse_loadavg("x y z 1/2 3") is .None
+    let net = parse_proc_net_dev("Inter-|   Receive | Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n eth0: 1000 10 0 0 0 0 0 0 500 5 0 0 0 0 0 0\n lo: 200 2 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n")
+    assert net.len() == 2
+    assert net[0].name == "eth0" && net[0].counters.rx_bytes == 1000 && net[0].counters.tx_packets == 5
+    assert net[1].name == "lo" && net[1].counters.tx_bytes == 100
+}
+
+test "load average smoothing converges without dividing by zero" {
+    assert smooth_load(2.0, 6.0, 0, 60_000) == 2.0
+    assert smooth_load(2.0, 6.0, 60_000, 0) == 2.0
+    assert smooth_load(2.0, 6.0, 30_000, 60_000) == 4.0
+    assert smooth_load(2.0, 6.0, 120_000, 60_000) == 6.0
+    assert smooth_load(2.0, -5.0, 60_000, 60_000) == 0.0
+    let load = LoadAverage.new()
+    assert load.one == 0.0 && load.five == 0.0 && load.fifteen == 0.0
+    let updated = load.update(2.0, 30_000)
+    assert updated.one == 1.0
+    assert updated.five > 0.199 && updated.five < 0.201
+    assert updated.fifteen > 0.066 && updated.fifteen < 0.067
+    assert runnable_load(4, 8) == 0.5
+    assert runnable_load(4, 0) == 0.0
+    let parsed_sample = match parse_loadavg("1.5 1.0 0.5 3/10 99") {
+        .Some(value) => value,
+        .None => { assert false; empty_loadavg() },
+    }
+    let parsed = LoadAverage.from_loadavg(parsed_sample)
+    assert parsed.one == 1.5 && parsed.fifteen == 0.5
+}
+
+test "network byte deltas and bps rates guard zero elapsed and resets" {
+    let rates = compute_net_rates(1_000, 500, 2_000, 500, 1_000_000_000)
+    assert rates.rx_bytes_delta == 1_000 && rates.tx_bytes_delta == 0
+    assert rates.rx_bits_per_second == 8_000 && rates.tx_bits_per_second == 0
+    let zero = compute_net_rates(1_000, 500, 2_000, 600, 0)
+    assert zero.rx_bytes_delta == 1_000 && zero.tx_bytes_delta == 100
+    assert zero.rx_bits_per_second == 0 && zero.tx_bits_per_second == 0
+    let reset = compute_net_rates(5_000, 5_000, 100, 200, 1_000_000_000)
+    assert reset.rx_bytes_delta == 0 && reset.tx_bytes_delta == 0
+    assert reset.rx_bits_per_second == 0 && reset.tx_bits_per_second == 0
+    assert rate_bits_per_second(1, 1_000_000_000) == 8
+    assert rate_bits_per_second(0, 1_000_000_000) == 0
+    assert rate_bits_per_second(1, 0) == 0
+    assert net_byte_delta(10, 20) == 10
+    assert net_byte_delta(20, 10) == 0
+}
+
+test "frame pacing summary computes fps, percentiles, jitter, and dropped percentages" {
+    let tracker = FramePacingTracker.new(4, 16_666_667)?
+    for _ in 0..120 {
+        tracker.observe(16_666_667)
+    }
+    let summary_value = tracker.summary()
+    assert summary_value.window_samples == 4 && summary_value.total_frames == 120
+    assert summary_value.overwritten_samples == 116
+    assert summary_value.fps_estimate > 59.9 && summary_value.fps_estimate < 60.1
+    assert summary_value.frame_time_p50_ms > 16.6 && summary_value.frame_time_p50_ms < 16.7
+    assert summary_value.jitter_ms < 0.001
+    assert summary_value.late_frames == 0 && summary_value.dropped_frames == 0
+    assert summary_value.late_permille == 0 && summary_value.dropped_permille == 0
+    // Late and dropped intervals are classified against 1.5x and 2x nominal.
+    let late_class = classify_frame_interval(25_000_000, 16_666_667)
+    assert late_class.late && !late_class.dropped
+    let drop_class = classify_frame_interval(40_000_000, 16_666_667)
+    assert drop_class.late && drop_class.dropped
+    let quiet = FramePacingTracker.new(4, 10_000_000)?
+    quiet.observe(10_000_000)
+    quiet.observe(20_000_000)
+    quiet.observe(30_000_000)
+    quiet.observe(10_000_000)
+    let qs = quiet.summary()
+    assert qs.total_frames == 4 && qs.late_frames == 2 && qs.dropped_frames == 2
+    assert qs.late_permille == 500 && qs.dropped_permille == 500
+    let explicit = FramePacingTracker.new(8, 10_000_000)?
+    explicit.record(10_000_000, false, false)
+    explicit.record(20_000_000, true, false)
+    explicit.record(30_000_000, true, true)
+    let es = explicit.summary()
+    assert es.late_frames == 2 && es.dropped_frames == 1
+    assert es.late_permille == 667 && es.dropped_permille == 333
+}
+
+test "frame time percentiles use nearest rank and jitter is population stddev" {
+    let samples = [10_000_000u64, 20_000_000u64].to_vec()
+    assert frame_time_percentile_ms(samples.clone(), 0)? == 10.0
+    assert frame_time_percentile_ms(samples.clone(), 50)? == 10.0
+    assert frame_time_percentile_ms(samples.clone(), 100)? == 20.0
+    let empty_samples: Vec<u64> = []
+    assert frame_time_percentile_ms(empty_samples, 95)? == 0.0
+    assert try { let _ = frame_time_percentile_ms(samples.clone(), 101)?; false } catch { StatsError.InvalidPercentile { .. } => true, _ => false }
+    let var_tracker = FramePacingTracker.new(8, 10_000_000)?
+    var_tracker.observe(10_000_000)
+    var_tracker.observe(20_000_000)
+    let vs = var_tracker.summary()
+    assert vs.jitter_ms > 4.999 && vs.jitter_ms < 5.001
+    let p = FramePacingTracker.new(128, 10_000_000)?
+    for i in 1..=100 {
+        p.record(1_000_000 * i, false, false)
+    }
+    let ps = p.summary()
+    assert ps.frame_time_p50_ms == 50.0
+    assert ps.frame_time_p95_ms == 95.0
+    assert ps.frame_time_p99_ms == 99.0
+    let empty = FramePacingTracker.new(8, 10_000_000)?
+    let empty_summary = empty.summary()
+    assert empty_summary.window_samples == 0 && empty_summary.fps_estimate == 0.0
+    assert empty_summary.jitter_ms == 0.0 && empty_summary.frame_time_p50_ms == 0.0
+    assert try { let _ = FramePacingTracker.new(0, 10_000_000)?; false } catch { StatsError.InvalidCapacity { .. } => true, _ => false }
+    assert try { let _ = FramePacingTracker.new(8, 0)?; false } catch { StatsError.InvalidInterval { .. } => true, _ => false }
+}
+
+test "statistics snapshots aggregate samples and round-trip through JSON" {
+    let stats = DaemonStatistics.new(8, 33_333_334, 4)?
+    let _ = stats.update_cpu(ProcStatSnapshot {
+        aggregate: .Some(CpuTimes { total: 100, idle: 50 }),
+        cores: [ProcCoreStat { core: 0, times: CpuTimes { total: 100, idle: 50 } }].to_vec(),
+    })
+    let cpu_sample = stats.update_cpu(ProcStatSnapshot {
+        aggregate: .Some(CpuTimes { total: 200, idle: 100 }),
+        cores: [ProcCoreStat { core: 0, times: CpuTimes { total: 200, idle: 100 } }].to_vec(),
+    })
+    assert cpu_sample.aggregate_permille == 500
+    assert stats.update_process_cpu(0, .Some(0)) is .None
+    assert stats.update_process_cpu(1_000_000_000, .Some(100_000_000)) == .Some(25)
+    let mem_info = match parse_meminfo("MemTotal: 1000 kB\nMemAvailable: 400 kB\n") {
+        .Some(value) => value,
+        .None => { assert false; empty_meminfo() },
+    }
+    let memory = stats.update_memory(mem_info)
+    assert memory.utilization_permille == 600
+    let disk = stats.update_disk(4 * 1024 * 1024 * 1024, DISK_LOW_FREE_BYTES - 1)
+    assert disk.alert == AlertState.Firing && disk.utilization_permille > 500
+    let first_net = stats.update_network(1_000_000_000, NetCounters { rx_bytes: 1_000, tx_bytes: 500, rx_packets: 1, tx_packets: 2 })
+    assert first_net.rx_bits_per_second == 0
+    let second_net = stats.update_network(1_000_000_000, NetCounters { rx_bytes: 2_000, tx_bytes: 1_500, rx_packets: 3, tx_packets: 4 })
+    assert second_net.rx_bytes_delta == 1_000 && second_net.rx_bits_per_second == 8_000
+    assert second_net.tx_bytes_delta == 1_000 && second_net.tx_bits_per_second == 8_000
+    stats.update_load(4, 4, 60_000)
+    stats.observe_frame(33_333_334)
+    stats.observe_frame(33_333_334)
+    let snapshot = stats.snapshot(5_000)
+    assert snapshot.uptime_ms == 5_000
+    assert snapshot.cpu.aggregate_permille == .Some(500)
+    assert snapshot.cpu.process_permille == .Some(25)
+    assert snapshot.cpu.cores.len() == 1 && snapshot.cpu.cores[0].permille == 500
+    assert snapshot.memory is .Some(_) && snapshot.disk is .Some(_)
+    match snapshot.network {
+        .Some(network) => {
+            assert network.rx_bits_per_second == 8_000
+        },
+        .None => assert false,
+    }
+    assert snapshot.load.one == 1.0
+    assert snapshot.frames.total_frames == 2 && snapshot.frames.window_samples == 2
+    let encoded = std.json.encode(snapshot)
+    let decoded = std.json.decode<DaemonStatisticsSnapshot>(encoded)?
+    assert std.json.encode(decoded) == encoded
+    assert decoded.cpu.aggregate_permille == .Some(500)
+    assert decoded.frames.total_frames == 2
+    assert statistics_due(1_000, .None)
+    assert !statistics_due(1_999, .Some(1_000))
+    assert statistics_due(2_000, .Some(1_000))
+    assert gpu_utilization_permille(10_000_000, 100_000_000) == .Some(100)
+    assert gpu_utilization_permille(400_000_000, 100_000_000) == .Some(1_000)
+    assert gpu_utilization_permille(1, 0) is .None
+}
+
+test "statistics bounds hold over random inputs" (seed: u64, mut t: std.Tape) {
+    for _ in 0..24 {
+        let prev_total = t.uint_span(0, 5_000_000_000)
+        let prev_idle = t.uint_span(0, prev_total)
+        let cur_total = t.uint_span(0, 5_000_000_000)
+        let cur_idle = t.uint_span(0, 5_000_000_000)
+        let busy = cpu_busy_permille(prev_total, prev_idle, cur_total, cur_idle)
+        assert busy <= 1_000
+        assert share_permille(t.uint_span(0, 10_000_000), t.uint_span(0, 10_000_000)) <= 1_000
+        let total = t.uint_span(0, 10_000_000)
+        let available = t.uint_span(0, 10_000_000)
+        assert disk_utilization_permille(total, available) <= 1_000
+        assert memory_utilization_permille(t.uint_span(0, 10_000_000), t.uint_span(0, 10_000_000)) <= 1_000
+        let elapsed = t.uint_span(0, 2_000_000_000)
+        let net = compute_net_rates(
+            t.uint_span(0, 1_000_000),
+            t.uint_span(0, 1_000_000),
+            t.uint_span(0, 1_000_000),
+            t.uint_span(0, 1_000_000),
+            elapsed,
+        )
+        if elapsed == 0 {
+            assert net.rx_bits_per_second == 0 && net.tx_bits_per_second == 0
+        }
+        let capacity = t.uint_span(1, 8)
+        let target = t.uint_span(1, 50_000_000)
+        let tracker = FramePacingTracker.new(capacity, target)?
+        let frames = t.uint_span(0, 24)
+        for _ in 0..frames {
+            tracker.observe(t.uint_span(0, 100_000_000))
+        }
+        let summary_value = tracker.summary()
+        assert summary_value.window_samples <= capacity
+        assert summary_value.overwritten_samples + summary_value.window_samples == summary_value.total_frames
+        assert summary_value.late_permille <= 1_000 && summary_value.dropped_permille <= 1_000
+        assert summary_value.late_frames <= summary_value.total_frames
+        assert summary_value.dropped_frames <= summary_value.total_frames
+        assert summary_value.fps_estimate >= 0.0 && summary_value.jitter_ms >= 0.0
+    }
+}

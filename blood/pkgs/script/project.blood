@@ -1,0 +1,430 @@
+namespace freemix.script
+
+/// Most scripts one project holds.
+pub const MAX_SCRIPTS: u64 = 16
+/// Longest script name, in UTF-8 bytes.
+pub const MAX_SCRIPT_NAME_BYTES: u64 = 64
+/// Longest script source, in UTF-8 bytes.
+pub const MAX_SCRIPT_SOURCE_BYTES: u64 = MAX_SOURCE_BYTES
+/// Longest one run's `wait`s may add up to, in seconds.
+pub const MAX_SCRIPT_WAIT_SECONDS: u32 = 600
+/// Most `wait`s one run may pass.
+pub const MAX_SCRIPT_WAITS: u32 = DEFAULT_WAITS
+/// Most script runs one show keeps waiting at once.
+pub const MAX_SCRIPT_RUNS: u64 = 8
+/// Most script runs one show queues behind the active bound.
+pub const MAX_QUEUED_SCRIPT_RUNS: u64 = 8
+
+/// Why a script or the project's script set is invalid.
+@derive(Eq, Show)
+pub enum ScriptError {
+    /// The id is zero.
+    InvalidId,
+    /// The name is blank, longer than `MAX_SCRIPT_NAME_BYTES`, or holds a
+    /// control character.
+    InvalidName,
+    /// The source is longer than `MAX_SCRIPT_SOURCE_BYTES` or holds a
+    /// control character other than a newline, tab, or carriage return.
+    InvalidSource,
+    TooManyScripts,
+    DuplicateId(u64),
+    /// The run slot does not fit the project's scripts.
+    InvalidRun,
+}
+
+pub fn ScriptError.describe(error: ScriptError) -> str {
+    match error {
+        .InvalidId => "script id must not be zero",
+        .InvalidName => "script name must be 1 to 64 bytes, not blank, without control characters",
+        .InvalidSource => "script source must be at most 4096 bytes of text",
+        .TooManyScripts => "a project holds at most 16 scripts",
+        .DuplicateId(id) => "script ${id} is duplicated",
+        .InvalidRun => "the script run does not fit the scripts",
+    }
+}
+
+/// One named script stored in a project.
+@derive(Eq, Show)
+pub struct Script {
+    /// Stable identity, nonzero and unique within the project.
+    pub id: u64,
+    pub name: str,
+    pub source: str,
+}
+
+priv fn is_control_scalar(c: u32) -> bool {
+    c < 0x20u32 || (c >= 0x7Fu32 && c <= 0x9Fu32)
+}
+
+/// Whether `name` is a valid script name.
+pub fn script_name_is_valid(name: str) -> bool {
+    if name.len() > MAX_SCRIPT_NAME_BYTES { return false }
+    if name.trim().is_empty() { return false }
+    for c: u32 in name.chars() {
+        if is_control_scalar(c) { return false }
+    }
+    true
+}
+
+/// Whether `source` is within the stored source bounds.
+pub fn script_source_is_valid(source: str) -> bool {
+    if source.len() > MAX_SCRIPT_SOURCE_BYTES { return false }
+    for c: u32 in source.chars() {
+        if is_control_scalar(c) && c != 10u32 && c != 9u32 && c != 13u32 {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `source` parses and holds a `wait` in any branch or loop.
+pub fn script_waits(source: str) -> bool {
+    match parse(source) {
+        .Ok(program) => program.waits(),
+        .Err(_) => false,
+    }
+}
+
+/// Checks one script's name and source.
+pub fn validate_script_definition(name: str, source: str) -> Result<(), ScriptError> {
+    if !script_name_is_valid(name) {
+        return Result.Err(ScriptError.InvalidName)
+    }
+    if !script_source_is_valid(source) {
+        return Result.Err(ScriptError.InvalidSource)
+    }
+    Result.Ok(())
+}
+
+/// Checks the project's scripts: at most `MAX_SCRIPTS`, nonzero unique ids,
+/// each definition valid.
+pub fn validate_scripts(scripts: Vec<Script>) -> Result<(), ScriptError> {
+    if scripts.len() > MAX_SCRIPTS {
+        return Result.Err(ScriptError.TooManyScripts)
+    }
+    let index: u64 = 0
+    while index < scripts.len() {
+        let script = scripts[index].clone()
+        if script.id == 0u64 {
+            return Result.Err(ScriptError.InvalidId)
+        }
+        let earlier: u64 = 0
+        while earlier < index {
+            if scripts[earlier].id == script.id {
+                return Result.Err(ScriptError.DuplicateId(script.id))
+            }
+            earlier += 1u64
+        }
+        validate_script_definition(script.name, script.source)?
+        index += 1u64
+    }
+    Result.Ok(())
+}
+
+/// The frames `MAX_SCRIPT_WAIT_SECONDS` last at `rate`, rounded up.
+pub fn script_wait_frames(rate: freemix.types.FrameRate) -> u32 {
+    if rate.den == 0u64 { return std.u32.MAX }
+    if rate.num > std.u64.MAX / MAX_SCRIPT_WAIT_SECONDS.to_u64() {
+        return std.u32.MAX
+    }
+    let numerator = MAX_SCRIPT_WAIT_SECONDS.to_u64() * rate.num
+    let quotient = numerator / rate.den
+    let remainder = numerator % rate.den
+    let rounded = if remainder == 0u64 { quotient } else { quotient + 1u64 }
+    if rounded > std.u32.MAX.to_u64() { std.u32.MAX } else { rounded.to_u32() }
+}
+
+/// The budgets of one run of a project script at `rate`: the defaults, with
+/// the `wait`s bounded to `MAX_SCRIPT_WAITS` adding up to at most
+/// `MAX_SCRIPT_WAIT_SECONDS` of frames.
+pub fn script_limits(rate: freemix.types.FrameRate) -> Limits {
+    let base = Limits.default()
+    Limits {
+        instructions: base.instructions,
+        actions: base.actions,
+        variables: base.variables,
+        string_bytes: base.string_bytes,
+        waits: MAX_SCRIPT_WAITS,
+        wait_frames: script_wait_frames(rate),
+    }
+}
+
+/// A run waiting at a `wait`: what it resumes and when.
+@derive(Eq, Show)
+pub struct ScriptRun {
+    /// The run's identity, nonzero, issued in order by the show and never reused.
+    pub run: u64,
+    /// The script running.
+    pub script: u64,
+    /// The frame the run started on.
+    pub started_frame: u64,
+    /// The frame the run resumes on.
+    pub due_frame: u64,
+    /// The interpreter state to resume.
+    pub state: Suspended,
+}
+
+/// Typed reason and message a refused or failed script action recorded.
+@derive(Eq, Show)
+pub struct ScriptFaultDetail {
+    pub reason: str,
+    pub message: str,
+}
+
+pub fn ScriptFaultDetail.is_valid(detail: ScriptFaultDetail) -> bool {
+    detail.reason.len() > 0 && detail.reason.len() <= 64
+}
+
+/// Why the part of a run due on `frame` failed: nothing of that frame was
+/// applied and the run ended.
+@derive(Eq, Show)
+pub struct ScriptFault {
+    /// The run that failed.
+    pub run: u64,
+    pub script: u64,
+    pub frame: u64,
+    pub failure: FailureKind,
+    /// Where the run stopped (1-based).
+    pub at: Span,
+    /// What the run was refused with, or the failure's own message.
+    pub detail: ScriptFaultDetail,
+}
+
+/// The show's script runs: up to `MAX_SCRIPT_RUNS` active runs waiting at
+/// once, up to `MAX_QUEUED_SCRIPT_RUNS` more queued behind them, and the
+/// fault each script's last run ended with.
+@derive(Eq, Show, Default)
+pub struct ScriptRunState {
+    /// The last run id the show issued (zero before the first run).
+    pub last_run: u64,
+    pub runs: Vec<ScriptRun>,
+    /// Runs waiting behind the active bound, oldest first.
+    pub queued: Vec<ScriptRun>,
+    pub faults: Vec<ScriptFault>,
+}
+
+pub fn ScriptRunState.run_of(state: ScriptRunState, script: u64) -> Option<ScriptRun> {
+    for run in state.runs {
+        if run.script == script { return Option.Some(run.clone()) }
+    }
+    for run in state.queued {
+        if run.script == script { return Option.Some(run.clone()) }
+    }
+    Option.None
+}
+
+pub fn ScriptRunState.fault_of(state: ScriptRunState, script: u64) -> Option<ScriptFault> {
+    for fault in state.faults {
+        if fault.script == script { return Option.Some(fault.clone()) }
+    }
+    Option.None
+}
+
+pub fn ScriptRunState.run(state: ScriptRunState, run: u64) -> Option<ScriptRun> {
+    for found in state.runs {
+        if found.run == run { return Option.Some(found.clone()) }
+    }
+    for found in state.queued {
+        if found.run == run { return Option.Some(found.clone()) }
+    }
+    Option.None
+}
+
+/// The waiting run the cue clock resumes first: the earliest due, the lowest
+/// run id on a tie.
+pub fn ScriptRunState.next_due(state: ScriptRunState) -> Option<ScriptRun> {
+    let best: Option<ScriptRun> = Option.None
+    for run in state.runs {
+        match best {
+            .None => best = Option.Some(run.clone()),
+            .Some(current) => {
+                if run.due_frame < current.due_frame
+                    || (run.due_frame == current.due_frame && run.run < current.run) {
+                    best = Option.Some(run.clone())
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn ScriptRunState.script_of(state: ScriptRunState, run: u64) -> Option<u64> {
+    match state.run(run) {
+        .Some(found) => return Option.Some(found.script),
+        .None => {}
+    }
+    for fault in state.faults {
+        if fault.run == run { return Option.Some(fault.script) }
+    }
+    Option.None
+}
+
+/// Every script waiting (active or queued) or faulted, ascending and unique.
+pub fn ScriptRunState.scripts(state: ScriptRunState) -> Vec<u64> {
+    let scripts: Vec<u64> = []
+    for run in state.runs {
+        scripts.push(run.script)
+    }
+    for run in state.queued {
+        scripts.push(run.script)
+    }
+    for fault in state.faults {
+        scripts.push(fault.script)
+    }
+    scripts.sort()
+    scripts.dedup()
+    scripts
+}
+
+pub fn ScriptRunState.is_empty(state: ScriptRunState) -> bool {
+    state.runs.len() == 0 && state.queued.len() == 0 && state.faults.len() == 0
+}
+
+/// Moves the oldest queued run into the active set when a slot is free.
+pub fn ScriptRunState.promote_queued(mut state: ScriptRunState) -> bool {
+    if state.runs.len() >= MAX_SCRIPT_RUNS || state.queued.len() == 0 {
+        return false
+    }
+    match state.queued.try_remove(0u64) {
+        .None => false,
+        .Some(run) => {
+            let merged: Vec<ScriptRun> = []
+            let inserted = false
+            for existing in state.runs {
+                if !inserted && existing.run > run.run {
+                    merged.push(run.clone())
+                    inserted = true
+                }
+                merged.push(existing.clone())
+            }
+            if !inserted {
+                merged.push(run)
+            }
+            state.runs = merged
+            true
+        }
+    }
+}
+
+/// Clears script `script`'s fault, if any.
+pub fn ScriptRunState.clear_fault_of(mut state: ScriptRunState, script: u64) {
+    let kept: Vec<ScriptFault> = []
+    for fault in state.faults {
+        if fault.script != script { kept.push(fault.clone()) }
+    }
+    state.faults = kept
+}
+
+/// Checks the script runs against the project's `scripts` at `rate`.
+pub fn validate_script_run(
+    state: ScriptRunState,
+    scripts: Vec<Script>,
+    rate: freemix.types.FrameRate,
+) -> Result<(), ScriptError> {
+    let run_ids: Vec<u64> = []
+    for run in state.runs { run_ids.push(run.run) }
+    let queued_ids: Vec<u64> = []
+    for run in state.queued { queued_ids.push(run.run) }
+    let fault_ids: Vec<u64> = []
+    for fault in state.faults { fault_ids.push(fault.run) }
+    let all_ids: Vec<u64> = []
+    for id in run_ids { all_ids.push(id) }
+    for id in queued_ids { all_ids.push(id) }
+    for id in fault_ids { all_ids.push(id) }
+    all_ids.sort()
+    let owners: Vec<u64> = []
+    for run in state.runs { owners.push(run.script) }
+    for run in state.queued { owners.push(run.script) }
+    for fault in state.faults { owners.push(fault.script) }
+    owners.sort()
+    let shape = state.runs.len() <= MAX_SCRIPT_RUNS
+        && state.queued.len() <= MAX_QUEUED_SCRIPT_RUNS
+        && ascending(run_ids.view_of())
+        && ascending(queued_ids.view_of())
+        && ascending(fault_ids.view_of())
+        && all_ids_known(all_ids.view_of(), state.last_run)
+        && unique(all_ids.view_of())
+        && unique(owners.view_of())
+    if !shape {
+        return Result.Err(ScriptError.InvalidRun)
+    }
+    let limits = script_limits(rate)
+    for run in state.runs {
+        if !run_is_valid(run, scripts.view_of(), limits) {
+            return Result.Err(ScriptError.InvalidRun)
+        }
+    }
+    for run in state.queued {
+        if !run_is_valid(run, scripts.view_of(), limits) {
+            return Result.Err(ScriptError.InvalidRun)
+        }
+    }
+    for fault in state.faults {
+        if !fault_is_valid(fault, scripts.view_of()) {
+            return Result.Err(ScriptError.InvalidRun)
+        }
+    }
+    Result.Ok(())
+}
+
+priv fn ascending(ids: [u64]) -> bool {
+    let i: u64 = 1
+    while i < ids.len() {
+        if ids[i - 1] >= ids[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn all_ids_known(ids: [u64], last_run: u64) -> bool {
+    for id in ids {
+        if id < 1u64 || id > last_run { return false }
+    }
+    true
+}
+
+priv fn unique(ids: [u64]) -> bool {
+    let i: u64 = 1
+    while i < ids.len() {
+        if ids[i - 1] == ids[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn run_is_valid(run: ScriptRun, scripts: [Script], limits: Limits) -> bool {
+    let known: Option<Script> = Option.None
+    for script in scripts {
+        if script.id == run.script {
+            known = Option.Some(script.clone())
+            break
+        }
+    }
+    match known {
+        .None => false,
+        .Some(script) => {
+            let parses = script_accepts(script.source, run.state, limits)
+            if !parses { return false }
+            let wait = run.state.wait_frames.to_u64()
+            if run.started_frame > std.u64.MAX - wait { return false }
+            run.due_frame >= run.started_frame + wait
+        }
+    }
+}
+
+priv fn script_accepts(source: str, state: Suspended, limits: Limits) -> bool {
+    match parse(source) {
+        .Ok(program) => program.accepts(state, limits),
+        .Err(_) => false,
+    }
+}
+
+priv fn fault_is_valid(fault: ScriptFault, scripts: [Script]) -> bool {
+    let found = false
+    for script in scripts {
+        if script.id == fault.script { found = true }
+    }
+    if !found { return false }
+    if fault.at.line == 0u32 || fault.at.column == 0u32 { return false }
+    fault.detail.is_valid()
+}

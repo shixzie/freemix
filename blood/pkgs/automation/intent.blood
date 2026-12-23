@@ -1,0 +1,84 @@
+namespace freemix.automation
+
+/// Keeps edge-triggered intents in order while retaining only the newest
+/// transient value for each continuous stream of each coalescing scope.
+pub struct IntentBuffer {
+    discrete: Vec<Intent>
+    continuous: Map<str, Intent>
+    order: Vec<str>
+}
+
+pub fn IntentBuffer.new() -> IntentBuffer {
+    IntentBuffer { discrete: [], continuous: Map.new(), order: [] }
+}
+
+/// Buffers one intent within `scope`, returning any continuous intent it superseded.
+pub fn IntentBuffer.push(mut b: IntentBuffer, scope: str, intent: Intent) -> Option<Intent> {
+    let class = intent.class.clone()
+    match class {
+        .Discrete => {
+            b.discrete.push(intent.clone())
+            .None
+        }
+        .Continuous { stream } => {
+            let key = "${scope}|${stream}"
+            let previous = b.continuous.lookup_str(key)
+            if previous is .None {
+                b.order.push(key.clone())
+            }
+            b.continuous.insert(key.clone(), intent.clone())
+            previous
+        }
+        .CommitContinuous { stream } => {
+            let key = "${scope}|${stream}"
+            let previous = b.continuous.remove(key.clone())
+            if previous is .Some(_) {
+                let kept: Vec<str> = []
+                let i: u64 = 0
+                while i < b.order.len() {
+                    if b.order[i] != key { kept.push(b.order[i].clone()) }
+                    i += 1
+                }
+                b.order = kept
+            }
+            b.discrete.push(intent.clone())
+            previous
+        }
+    }
+}
+
+pub fn IntentBuffer.discrete_len(b: IntentBuffer) -> u64 {
+    b.discrete.len()
+}
+
+pub fn IntentBuffer.continuous_len(b: IntentBuffer) -> u64 {
+    b.order.len()
+}
+
+pub fn IntentBuffer.pop_discrete(mut b: IntentBuffer) -> Option<Intent> {
+    if b.discrete.len() == 0 { return .None }
+    try { .Some(std.Vec.remove(mut b.discrete, 0)?) } catch { _ => .None }
+}
+
+pub fn IntentBuffer.drain_discrete(mut b: IntentBuffer) -> Vec<Intent> {
+    let out = b.discrete.clone()
+    b.discrete = []
+    out
+}
+
+/// Drains pending continuous values in insertion (scope/stream) order.
+pub fn IntentBuffer.drain_continuous(mut b: IntentBuffer) -> Vec<Intent> {
+    let out: Vec<Intent> = []
+    let i: u64 = 0
+    while i < b.order.len() {
+        let key = b.order[i].clone()
+        match b.continuous.remove(key) {
+            .Some(intent) => out.push(intent)
+            .None => {}
+        }
+        i += 1
+    }
+    b.order = []
+    b.continuous = Map.new()
+    out
+}

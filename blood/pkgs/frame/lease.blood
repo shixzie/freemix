@@ -1,0 +1,107 @@
+/// Type-erased resource lease identities, memory domains and readiness/release tokens.
+namespace freemix.frame
+
+/// Portable memory domain classification for a resource lease.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum MemoryDomain {
+    Cpu
+    D3D12
+    Metal
+    Vulkan
+    DmaBuf
+    Shared
+}
+
+pub fn MemoryDomain.is_shareable(domain: MemoryDomain) -> bool {
+    !(domain is .Cpu)
+}
+
+pub fn MemoryDomain.is_gpu(domain: MemoryDomain) -> bool {
+    domain is .D3D12 | .Metal | .Vulkan | .DmaBuf | .Shared
+}
+
+/// Synchronization timeline value paired with the timeline identity.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct SynchronizationToken {
+    pub id: SynchronizationId
+    pub value: u64
+}
+
+pub fn SynchronizationToken.new(id: SynchronizationId, value: u64) -> SynchronizationToken {
+    SynchronizationToken { id, value }
+}
+
+pub fn SynchronizationToken.id(token: SynchronizationToken) -> SynchronizationId { token.id }
+pub fn SynchronizationToken.value(token: SynchronizationToken) -> u64 { token.value }
+
+/// Who is expected to signal the release token.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ReleaseOwnership {
+    OwnerReclaims
+    LeaseHolderSignals
+}
+
+/// Identity and ownership policy of the party responsible for release.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ReleaseOwner {
+    pub id: ReleaseOwnerId
+    pub ownership: ReleaseOwnership
+}
+
+pub fn ReleaseOwner.new(id: ReleaseOwnerId, ownership: ReleaseOwnership) -> ReleaseOwner {
+    ReleaseOwner { id, ownership }
+}
+
+pub fn ReleaseOwner.id(owner: ReleaseOwner) -> ReleaseOwnerId { owner.id }
+pub fn ReleaseOwner.ownership(owner: ReleaseOwner) -> ReleaseOwnership { owner.ownership }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LeaseError {
+    MissingReleaseToken
+    ReleaseBeforeReady { ready: u64, release: u64 }
+}
+
+/// Type-erased resource lease carrying only portable registrations and sync tokens.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ResourceLease {
+    priv bridge_id: BridgeId
+    priv resource_id: ResourceId
+    priv memory_domain: MemoryDomain
+    priv ready: Option<SynchronizationToken> = .None
+    priv release: Option<SynchronizationToken> = .None
+    priv release_owner: ReleaseOwner
+}
+
+pub fn ResourceLease.new(
+    bridge_id: BridgeId,
+    resource_id: ResourceId,
+    memory_domain: MemoryDomain,
+    ready: Option<SynchronizationToken>,
+    release: Option<SynchronizationToken>,
+    release_owner: ReleaseOwner,
+) -> ResourceLease fails { LeaseError } {
+    if release_owner.ownership is .LeaseHolderSignals && release is .None {
+        fail LeaseError.MissingReleaseToken
+    }
+    match (ready, release) {
+        (.Some(r), .Some(rel)) if r.id == rel.id && rel.value < r.value => {
+            fail LeaseError.ReleaseBeforeReady { ready: r.value, release: rel.value }
+        },
+        _ => {}
+    }
+    ResourceLease {
+        bridge_id,
+        resource_id,
+        memory_domain,
+        ready,
+        release,
+        release_owner,
+    }
+}
+
+pub fn ResourceLease.bridge_id(lease: ResourceLease) -> BridgeId { lease.bridge_id }
+pub fn ResourceLease.resource_id(lease: ResourceLease) -> ResourceId { lease.resource_id }
+pub fn ResourceLease.memory_domain(lease: ResourceLease) -> MemoryDomain { lease.memory_domain }
+pub fn ResourceLease.ready_token(lease: ResourceLease) -> Option<SynchronizationToken> { lease.ready }
+pub fn ResourceLease.release_token(lease: ResourceLease) -> Option<SynchronizationToken> { lease.release }
+pub fn ResourceLease.release_owner(lease: ResourceLease) -> ReleaseOwner { lease.release_owner }

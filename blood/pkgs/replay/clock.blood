@@ -1,0 +1,805 @@
+namespace freemix.replay
+
+/// Replay playback rates, channel decks, monotonic tick clock, and the exact
+/// loopable source-time playback clock. Ported from `channel.rs`,
+/// `playback_clock.rs`, and `resolve.rs`.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct PlaybackRate { pub permille: i64 }
+
+pub const RATE_PAUSED: PlaybackRate = PlaybackRate { permille: 0 }
+pub const RATE_FORWARD_1X: PlaybackRate = PlaybackRate { permille: 1_000 }
+pub const RATE_FORWARD_2X: PlaybackRate = PlaybackRate { permille: 2_000 }
+pub const RATE_REVERSE_1X: PlaybackRate = PlaybackRate { permille: -1_000 }
+pub const RATE_REVERSE_2X: PlaybackRate = PlaybackRate { permille: -2_000 }
+
+pub fn PlaybackRate.from_milli(rate: i64) -> PlaybackRate fails { ReplayError } {
+    if rate < MIN_PLAYBACK_PERMILLE || rate > MAX_PLAYBACK_PERMILLE {
+        fail ReplayError.InvalidPlaybackRate(rate)
+    }
+    PlaybackRate { permille: rate }
+}
+
+pub fn PlaybackRate.as_milli(rate: PlaybackRate) -> i64 { rate.permille }
+
+pub fn PlaybackRate.is_paused(rate: PlaybackRate) -> bool { rate.permille == 0 }
+
+pub fn PlaybackRate.is_reverse(rate: PlaybackRate) -> bool { rate.permille < 0 }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ReplayChannelId { A, B }
+
+pub fn ReplayChannelId.index(id: ReplayChannelId) -> u64 {
+    match id {
+        ReplayChannelId.A => 0,
+        ReplayChannelId.B => 1,
+    }
+}
+
+pub fn ReplayChannelId.other(id: ReplayChannelId) -> ReplayChannelId {
+    match id {
+        ReplayChannelId.A => ReplayChannelId.B,
+        ReplayChannelId.B => ReplayChannelId.A,
+    }
+}
+
+pub fn all_replay_channels() -> Vec<ReplayChannelId> {
+    let ids: Vec<ReplayChannelId> = Vec.new()
+    ids.push(ReplayChannelId.A)
+    ids.push(ReplayChannelId.B)
+    ids
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChannelMode {
+    Live
+    Recorded { event_id: EventId, timeline: TimelineRange }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChannelTransport {
+    Stopped
+    Paused
+    Playing
+    Jog
+    Shuttle
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReplayAudioSource {
+    FollowAngle
+    Camera(CameraId)
+    Muted
+}
+
+@derive(Copy, Eq, Show)
+pub enum VariableSpeedAudio {
+    Mute
+    Resample
+    PitchCorrect
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioPolicy {
+    pub source: ReplayAudioSource,
+    pub variable_speed: VariableSpeedAudio,
+    pub gain_milli_db: i64,
+}
+
+pub fn AudioPolicy.default() -> AudioPolicy {
+    AudioPolicy {
+        source: ReplayAudioSource.FollowAngle,
+        variable_speed: VariableSpeedAudio.Mute,
+        gain_milli_db: 0,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReplayChannel {
+    pub id: ReplayChannelId,
+    pub mode: ChannelMode,
+    pub angle: CameraId,
+    pub cursor_ns: i64,
+    pub transport: ChannelTransport,
+    pub rate: PlaybackRate,
+    pub auto_return: bool,
+    pub loop_range: Option<TimelineRange>,
+    pub loops_completed: u64,
+    pub audio: AudioPolicy,
+}
+
+pub fn ReplayChannel.new(
+    id: ReplayChannelId,
+    angle: CameraId,
+    live_edge_ns: i64,
+) -> ReplayChannel {
+    ReplayChannel {
+        id,
+        mode: ChannelMode.Live,
+        angle,
+        cursor_ns: live_edge_ns,
+        transport: ChannelTransport.Stopped,
+        rate: RATE_PAUSED,
+        auto_return: false,
+        loop_range: Option.None,
+        loops_completed: 0,
+        audio: AudioPolicy.default(),
+    }
+}
+
+pub fn ReplayChannel.cue_event(mut channel: ReplayChannel, event: ReplayEvent) {
+    channel.mode = ChannelMode.Recorded { event_id: event.id, timeline: event.timeline }
+    channel.angle = event.preferred_angle
+    channel.cursor_ns = event.timeline.start_ns
+    channel.transport = ChannelTransport.Paused
+    channel.rate = RATE_PAUSED
+    channel.loop_range = Option.None
+    channel.loops_completed = 0
+}
+
+pub fn ReplayChannel.go_live(mut channel: ReplayChannel, live_edge_ns: i64) {
+    channel.mode = ChannelMode.Live
+    channel.cursor_ns = live_edge_ns
+    channel.transport = ChannelTransport.Stopped
+    channel.rate = RATE_PAUSED
+    channel.loop_range = Option.None
+}
+
+priv fn set_play(mut channel: ReplayChannel, rate: PlaybackRate, transport: ChannelTransport) {
+    channel.rate = rate
+    if rate.permille == 0 {
+        channel.transport = ChannelTransport.Paused
+    } else {
+        channel.transport = transport
+    }
+}
+
+pub fn ReplayChannel.play(mut channel: ReplayChannel, rate: PlaybackRate) {
+    set_play(mut channel, rate, ChannelTransport.Playing)
+}
+
+pub fn ReplayChannel.shuttle(mut channel: ReplayChannel, rate: PlaybackRate) {
+    set_play(mut channel, rate, ChannelTransport.Shuttle)
+}
+
+pub fn ReplayChannel.pause(mut channel: ReplayChannel) {
+    set_play(mut channel, RATE_PAUSED, ChannelTransport.Paused)
+}
+
+pub fn ReplayChannel.set_loop_range(
+    mut channel: ReplayChannel,
+    range: TimelineRange,
+) -> () fails { ReplayError } {
+    match channel.mode {
+        ChannelMode.Recorded { timeline, .. } => {
+            if range.start_ns < timeline.start_ns || range.end_ns > timeline.end_ns {
+                fail ReplayError.InvalidRange
+            }
+        },
+        ChannelMode.Live => fail ReplayError.InvalidRange,
+    }
+    channel.loop_range = Option.Some(range)
+}
+
+pub fn ReplayChannel.clear_loop(mut channel: ReplayChannel) {
+    channel.loop_range = Option.None
+}
+
+/// Wraps a position into a loop range and reports how many loop boundaries
+/// were crossed, using floor arithmetic with no signed overflow.
+priv fn wrap_loop(requested_ns: i64, range: TimelineRange) -> (i64, u64) {
+    let span = range.end_ns - range.start_ns
+    if span <= 0 { return (range.start_ns, 0) }
+    let offset = saturating_sub_i64(requested_ns, range.start_ns)
+    let rem = offset % span
+    let projected = if rem < 0 { rem + span } else { rem }
+    let wraps: u64 = if offset >= 0 {
+        (offset / span).to_u64()
+    } else {
+        let q = floor_div_i64(offset, span)
+        (0 - q).to_u64()
+    }
+    (saturating_add_i64(range.start_ns, projected), wraps)
+}
+
+/// Moves a recorded channel cursor. Looping wraps inside `loop_range`; without
+/// a loop the cursor clamps to the event's half-open range and reports crossing.
+priv fn move_cursor(mut channel: ReplayChannel, delta_ns: i64) -> bool {
+    match channel.mode {
+        ChannelMode.Live => false,
+        ChannelMode.Recorded { timeline, .. } => {
+            let previous = channel.cursor_ns
+            let requested = saturating_add_i64(previous, delta_ns)
+            match channel.loop_range {
+                Option.Some(range) => {
+                    let (wrapped, wraps) = wrap_loop(requested, range)
+                    channel.cursor_ns = wrapped
+                    channel.loops_completed = saturating_add_u64(channel.loops_completed, wraps)
+                    false
+                },
+                Option.None => {
+                    let last = if timeline.end_ns > timeline.start_ns {
+                        timeline.end_ns - 1
+                    } else { timeline.start_ns }
+                    let bounded = clamp_i64(requested, timeline.start_ns, last)
+                    channel.cursor_ns = bounded
+                    requested < timeline.start_ns || requested > last
+                },
+            }
+        },
+    }
+}
+
+pub fn ReplayChannel.jog(
+    mut channel: ReplayChannel,
+    frames: i64,
+    frame_duration_ns: u64,
+) -> () fails { ReplayError } {
+    if frame_duration_ns == 0 { fail ReplayError.FrameDurationZero }
+    let negative = frames < 0
+    let magnitude = abs_i64(frames).to_u64()
+    let delta_mag = saturating_mul_u64(magnitude, frame_duration_ns)
+    let delta = if delta_mag > 9_223_372_036_854_775_807u64 {
+        if negative { 0 - 9_223_372_036_854_775_807i64 } else { 9_223_372_036_854_775_807i64 }
+    } else if negative {
+        0 - delta_mag.to_i64()
+    } else {
+        delta_mag.to_i64()
+    }
+    let _ = move_cursor(mut channel, delta)
+    channel.transport = ChannelTransport.Jog
+    channel.rate = RATE_PAUSED
+}
+
+pub fn ReplayChannel.seek_frame(
+    mut channel: ReplayChannel,
+    frame: u64,
+    frame_duration_ns: u64,
+) -> () fails { ReplayError } {
+    if frame_duration_ns == 0 { fail ReplayError.FrameDurationZero }
+    match channel.mode {
+        ChannelMode.Recorded { timeline, .. } => {
+            let offset_u = saturating_mul_u64(frame, frame_duration_ns)
+            let offset = if offset_u > 9_223_372_036_854_775_807u64 {
+                9_223_372_036_854_775_807i64
+            } else { offset_u.to_i64() }
+            channel.cursor_ns = timeline.start_ns
+            let _ = move_cursor(mut channel, offset)
+            channel.transport = ChannelTransport.Paused
+            channel.rate = RATE_PAUSED
+        },
+        ChannelMode.Live => {},
+    }
+}
+
+pub fn ReplayChannel.advance(
+    mut channel: ReplayChannel,
+    elapsed_nanos: u64,
+    live_edge_ns: i64,
+) {
+    match channel.transport {
+        ChannelTransport.Playing => {},
+        ChannelTransport.Shuttle => {},
+        _ => return (),
+    }
+    let delta = scale_elapsed_ns(elapsed_nanos, channel.rate.permille)
+    if delta == 0 { return () }
+    let crossed = move_cursor(mut channel, delta)
+    if crossed {
+        if channel.auto_return {
+            ReplayChannel.go_live(mut channel, live_edge_ns)
+        } else {
+            channel.transport = ChannelTransport.Paused
+            channel.rate = RATE_PAUSED
+        }
+    }
+}
+
+pub fn ReplayChannel.set_audio_policy(mut channel: ReplayChannel, policy: AudioPolicy) {
+    channel.audio = policy
+}
+
+pub fn ReplayChannel.presented_position(channel: ReplayChannel, live_edge_ns: i64) -> i64 {
+    match channel.mode {
+        ChannelMode.Live => live_edge_ns,
+        ChannelMode.Recorded { .. } => channel.cursor_ns,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReplayDecks {
+    pub a: ReplayChannel,
+    pub b: ReplayChannel,
+    pub linked: bool,
+}
+
+pub fn ReplayDecks.new(
+    angle_a: CameraId,
+    angle_b: CameraId,
+    live_edge_ns: i64,
+) -> ReplayDecks {
+    ReplayDecks {
+        a: ReplayChannel.new(ReplayChannelId.A, angle_a, live_edge_ns),
+        b: ReplayChannel.new(ReplayChannelId.B, angle_b, live_edge_ns),
+        linked: false,
+    }
+}
+
+pub fn ReplayDecks.linked(decks: ReplayDecks) -> bool { decks.linked }
+
+pub fn ReplayDecks.set_linked(mut decks: ReplayDecks, linked: bool) {
+    decks.linked = linked
+}
+
+pub fn ReplayDecks.channel(decks: ReplayDecks, id: ReplayChannelId) -> ReplayChannel {
+    match id {
+        ReplayChannelId.A => decks.a,
+        ReplayChannelId.B => decks.b,
+    }
+}
+
+pub fn ReplayDecks.select_angle(
+    mut decks: ReplayDecks,
+    id: ReplayChannelId,
+    camera_id: CameraId,
+) {
+    match id {
+        ReplayChannelId.A => { decks.a.angle = camera_id },
+        ReplayChannelId.B => { decks.b.angle = camera_id },
+    }
+}
+
+/// Switches one channel's angle while preserving its synchronized cursor.
+/// In recorded mode the camera must be an angle of the cued event.
+pub fn ReplayDecks.select_event_angle(
+    mut decks: ReplayDecks,
+    id: ReplayChannelId,
+    camera_id: CameraId,
+    events: EventDatabase,
+) -> () fails { ReplayError } {
+    let channel = ReplayDecks.channel(decks, id)
+    let recorded_event: Option<EventId> = match channel.mode {
+        ChannelMode.Recorded { event_id, .. } => Option.Some(event_id),
+        ChannelMode.Live => Option.None,
+    }
+    if recorded_event is .Some(event_id) {
+        let event = match EventDatabase.event(events, event_id) {
+            Option.Some(v) => v,
+            Option.None => fail ReplayError.UnknownEvent(event_id),
+        }
+        if !ReplayEvent.has_angle(event, camera_id) {
+            fail ReplayError.AngleNotInEvent { event: event_id, camera: camera_id }
+        }
+    }
+    match id {
+        ReplayChannelId.A => { decks.a.angle = camera_id },
+        ReplayChannelId.B => { decks.b.angle = camera_id },
+    }
+}
+
+pub fn ReplayDecks.set_audio_policy(
+    mut decks: ReplayDecks,
+    id: ReplayChannelId,
+    policy: AudioPolicy,
+) {
+    match id {
+        ReplayChannelId.A => { decks.a.audio = policy },
+        ReplayChannelId.B => { decks.b.audio = policy },
+    }
+}
+
+pub fn ReplayDecks.set_auto_return(
+    mut decks: ReplayDecks,
+    id: ReplayChannelId,
+    enabled: bool,
+) {
+    match id {
+        ReplayChannelId.A => {
+            decks.a.auto_return = enabled
+            if decks.linked { decks.b.auto_return = enabled }
+        },
+        ReplayChannelId.B => {
+            decks.b.auto_return = enabled
+            if decks.linked { decks.a.auto_return = enabled }
+        },
+    }
+}
+
+pub fn ReplayDecks.cue_event(mut decks: ReplayDecks, id: ReplayChannelId, event: ReplayEvent) {
+    match id {
+        ReplayChannelId.A => {
+            ReplayChannel.cue_event(mut decks.a, event)
+            if decks.linked { ReplayChannel.cue_event(mut decks.b, event) }
+        },
+        ReplayChannelId.B => {
+            ReplayChannel.cue_event(mut decks.b, event)
+            if decks.linked { ReplayChannel.cue_event(mut decks.a, event) }
+        },
+    }
+}
+
+pub fn ReplayDecks.go_live(mut decks: ReplayDecks, id: ReplayChannelId, live_edge_ns: i64) {
+    match id {
+        ReplayChannelId.A => {
+            ReplayChannel.go_live(mut decks.a, live_edge_ns)
+            if decks.linked { ReplayChannel.go_live(mut decks.b, live_edge_ns) }
+        },
+        ReplayChannelId.B => {
+            ReplayChannel.go_live(mut decks.b, live_edge_ns)
+            if decks.linked { ReplayChannel.go_live(mut decks.a, live_edge_ns) }
+        },
+    }
+}
+
+pub fn ReplayDecks.play(mut decks: ReplayDecks, id: ReplayChannelId, rate: PlaybackRate) {
+    match id {
+        ReplayChannelId.A => {
+            ReplayChannel.play(mut decks.a, rate)
+            if decks.linked { ReplayChannel.play(mut decks.b, rate) }
+        },
+        ReplayChannelId.B => {
+            ReplayChannel.play(mut decks.b, rate)
+            if decks.linked { ReplayChannel.play(mut decks.a, rate) }
+        },
+    }
+}
+
+pub fn ReplayDecks.shuttle(mut decks: ReplayDecks, id: ReplayChannelId, rate: PlaybackRate) {
+    match id {
+        ReplayChannelId.A => {
+            ReplayChannel.shuttle(mut decks.a, rate)
+            if decks.linked { ReplayChannel.shuttle(mut decks.b, rate) }
+        },
+        ReplayChannelId.B => {
+            ReplayChannel.shuttle(mut decks.b, rate)
+            if decks.linked { ReplayChannel.shuttle(mut decks.a, rate) }
+        },
+    }
+}
+
+pub fn ReplayDecks.pause(mut decks: ReplayDecks, id: ReplayChannelId) {
+    match id {
+        ReplayChannelId.A => {
+            ReplayChannel.pause(mut decks.a)
+            if decks.linked { ReplayChannel.pause(mut decks.b) }
+        },
+        ReplayChannelId.B => {
+            ReplayChannel.pause(mut decks.b)
+            if decks.linked { ReplayChannel.pause(mut decks.a) }
+        },
+    }
+}
+
+pub fn ReplayDecks.jog(
+    mut decks: ReplayDecks,
+    id: ReplayChannelId,
+    frames: i64,
+    frame_duration_ns: u64,
+) -> () fails { ReplayError } {
+    if frame_duration_ns == 0 { fail ReplayError.FrameDurationZero }
+    match id {
+        ReplayChannelId.A => {
+            ReplayChannel.jog(mut decks.a, frames, frame_duration_ns)?
+            if decks.linked { ReplayChannel.jog(mut decks.b, frames, frame_duration_ns)? }
+        },
+        ReplayChannelId.B => {
+            ReplayChannel.jog(mut decks.b, frames, frame_duration_ns)?
+            if decks.linked { ReplayChannel.jog(mut decks.a, frames, frame_duration_ns)? }
+        },
+    }
+}
+
+pub fn ReplayDecks.seek_frame(
+    mut decks: ReplayDecks,
+    id: ReplayChannelId,
+    frame: u64,
+    frame_duration_ns: u64,
+) -> () fails { ReplayError } {
+    if frame_duration_ns == 0 { fail ReplayError.FrameDurationZero }
+    match id {
+        ReplayChannelId.A => {
+            ReplayChannel.seek_frame(mut decks.a, frame, frame_duration_ns)?
+            if decks.linked { ReplayChannel.seek_frame(mut decks.b, frame, frame_duration_ns)? }
+        },
+        ReplayChannelId.B => {
+            ReplayChannel.seek_frame(mut decks.b, frame, frame_duration_ns)?
+            if decks.linked { ReplayChannel.seek_frame(mut decks.a, frame, frame_duration_ns)? }
+        },
+    }
+}
+
+pub fn ReplayDecks.advance(
+    mut decks: ReplayDecks,
+    id: ReplayChannelId,
+    elapsed_nanos: u64,
+    live_edge_ns: i64,
+) {
+    match id {
+        ReplayChannelId.A => {
+            ReplayChannel.advance(mut decks.a, elapsed_nanos, live_edge_ns)
+            if decks.linked { ReplayChannel.advance(mut decks.b, elapsed_nanos, live_edge_ns) }
+        },
+        ReplayChannelId.B => {
+            ReplayChannel.advance(mut decks.b, elapsed_nanos, live_edge_ns)
+            if decks.linked { ReplayChannel.advance(mut decks.a, elapsed_nanos, live_edge_ns) }
+        },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChannelFrame {
+    pub channel: ReplayChannelId,
+    pub camera_id: CameraId,
+    pub live: bool,
+    pub target_ns: i64,
+    pub observation: SourceObservation,
+    pub segment_id: SegmentId,
+    pub offset_nanos: u64,
+}
+
+pub fn ReplayDecks.resolve_frame(
+    decks: ReplayDecks,
+    id: ReplayChannelId,
+    live_edge_ns: i64,
+    timeline: SourceTimeline,
+    catalog: RollingSegmentCatalog,
+) -> ChannelFrame fails { ReplayError } {
+    let channel = ReplayDecks.channel(decks, id)
+    let live = match channel.mode {
+        ChannelMode.Live => true,
+        ChannelMode.Recorded { .. } => false,
+    }
+    let target = if live { live_edge_ns } else { channel.cursor_ns }
+    let observation = SourceTimeline.resolve(timeline, channel.angle, target)?
+    let segment = match RollingSegmentCatalog.segment_at(catalog, channel.angle, observation.synchronized_at_ns) {
+        Option.Some(v) => v,
+        Option.None => fail ReplayError.SegmentUnavailable { camera: channel.angle, at_ns: observation.synchronized_at_ns },
+    }
+    let offset_signed = target - observation.synchronized_at_ns
+    let offset = if offset_signed < 0 { 0u64 } else { offset_signed.to_u64() }
+    ChannelFrame {
+        channel: id,
+        camera_id: channel.angle,
+        live,
+        target_ns: target,
+        observation,
+        segment_id: segment.id,
+        offset_nanos: offset,
+    }
+}
+
+/// Accumulates monotonic caller timestamps into per-tick deck playback intervals.
+@derive(Copy, Eq, Show)
+pub struct ReplayPlaybackClock {
+    pub last_nanos: Option<u64>,
+}
+
+pub fn ReplayPlaybackClock.new() -> ReplayPlaybackClock {
+    ReplayPlaybackClock { last_nanos: Option.None }
+}
+
+pub fn ReplayPlaybackClock.reset(mut clock: ReplayPlaybackClock) {
+    clock.last_nanos = Option.None
+}
+
+pub fn ReplayPlaybackClock.last_nanos(clock: ReplayPlaybackClock) -> Option<u64> {
+    clock.last_nanos
+}
+
+pub fn ReplayPlaybackClock.tick(
+    mut clock: ReplayPlaybackClock,
+    now_nanos: u64,
+    mut decks: ReplayDecks,
+    live_edge_ns: i64,
+) -> u64 {
+    let elapsed = match clock.last_nanos {
+        Option.Some(last) => now_nanos.saturating_sub(last),
+        Option.None => 0,
+    }
+    clock.last_nanos = Option.Some(now_nanos)
+    if elapsed == 0 { return 0 }
+    ReplayDecks.advance(mut decks, ReplayChannelId.A, elapsed, live_edge_ns)
+    if !decks.linked {
+        ReplayDecks.advance(mut decks, ReplayChannelId.B, elapsed, live_edge_ns)
+    }
+    elapsed
+}
+
+/// Exact source-time playback clock with signed permille speed, loop range,
+/// play-once stopping, coverage-bounded seeks, and frame-accurate sampling.
+@derive(Copy, Eq, Show)
+pub struct PlaybackClock {
+    pub position_ns: i64,
+    pub speed_permille: i64,
+    pub playing: bool,
+    pub loop_range: Option<TimelineRange>,
+    pub bounds: Option<TimelineRange>,
+    pub frame_duration_ns: u64,
+    pub loops_completed: u64,
+    pub reached_end: bool,
+    pub last_tick_ns: Option<u64>,
+}
+
+pub fn PlaybackClock.new(position_ns: i64, frame_duration_ns: u64) -> PlaybackClock {
+    PlaybackClock {
+        position_ns,
+        speed_permille: 0,
+        playing: false,
+        loop_range: Option.None,
+        bounds: Option.None,
+        frame_duration_ns: if frame_duration_ns == 0 { 33_366_667u64 } else { frame_duration_ns },
+        loops_completed: 0,
+        reached_end: false,
+        last_tick_ns: Option.None,
+    }
+}
+
+pub fn PlaybackClock.set_frame_duration(
+    mut clock: PlaybackClock,
+    frame_duration_ns: u64,
+) -> () fails { ReplayError } {
+    if frame_duration_ns == 0 { fail ReplayError.FrameDurationZero }
+    clock.frame_duration_ns = frame_duration_ns
+}
+
+pub fn PlaybackClock.set_speed(
+    mut clock: PlaybackClock,
+    speed_permille: i64,
+) -> () fails { ReplayError } {
+    if speed_permille < MIN_PLAYBACK_PERMILLE || speed_permille > MAX_PLAYBACK_PERMILLE {
+        fail ReplayError.InvalidPlaybackRate(speed_permille)
+    }
+    clock.speed_permille = speed_permille
+    clock.playing = speed_permille != 0
+    if speed_permille != 0 { clock.reached_end = false }
+}
+
+pub fn PlaybackClock.play(mut clock: PlaybackClock, speed_permille: i64) -> () fails { ReplayError } {
+    PlaybackClock.set_speed(mut clock, speed_permille)?
+}
+
+pub fn PlaybackClock.pause(mut clock: PlaybackClock) {
+    clock.speed_permille = 0
+    clock.playing = false
+}
+
+pub fn PlaybackClock.set_loop_range(mut clock: PlaybackClock, range: TimelineRange) {
+    clock.loop_range = Option.Some(range)
+    clock.reached_end = false
+}
+
+pub fn PlaybackClock.clear_loop(mut clock: PlaybackClock) {
+    clock.loop_range = Option.None
+}
+
+pub fn PlaybackClock.set_bounds(mut clock: PlaybackClock, bounds: Option<TimelineRange>) {
+    clock.bounds = bounds
+    match bounds {
+        Option.Some(range) => {
+            clock.position_ns = clamp_to_span(clock.position_ns, range.start_ns, range.end_ns)
+        },
+        Option.None => {},
+    }
+}
+
+/// Binds the clock's seek/play-once bounds to one camera's recorded segment
+/// coverage span, clamping the current position into it.
+pub fn PlaybackClock.bind_coverage(
+    mut clock: PlaybackClock,
+    catalog: RollingSegmentCatalog,
+    camera_id: CameraId,
+) -> bool {
+    match RollingSegmentCatalog.coverage_bounds(catalog, camera_id) {
+        Option.Some(range) => {
+            PlaybackClock.set_bounds(mut clock, Option.Some(range))
+            true
+        },
+        Option.None => false,
+    }
+}
+
+/// Clamps `target_ns` to recorded coverage bounds (or loop range if no bounds)
+/// and returns the resulting position.
+pub fn PlaybackClock.seek(mut clock: PlaybackClock, target_ns: i64) -> i64 {
+    let requested = target_ns
+    match clock.bounds {
+        Option.Some(range) => {
+            requested = clamp_to_span(requested, range.start_ns, range.end_ns)
+        },
+        Option.None => {
+            match clock.loop_range {
+                Option.Some(range) => {
+                    requested = clamp_to_span(requested, range.start_ns, range.end_ns)
+                },
+                Option.None => {},
+            }
+        },
+    }
+    clock.position_ns = requested
+    clock.reached_end = false
+    requested
+}
+
+/// Applies one signed source-time delta. In loop mode wraps with floor
+/// arithmetic; in play-once mode clamps to bounds and stops at the end.
+pub fn PlaybackClock.apply_delta(mut clock: PlaybackClock, delta_ns: i64) -> i64 {
+    if delta_ns == 0 { return 0 }
+    let previous = clock.position_ns
+    let requested = saturating_add_i64(previous, delta_ns)
+    match clock.loop_range {
+        Option.Some(range) => {
+            if range.start_ns < range.end_ns {
+                let (wrapped, wraps) = wrap_loop(requested, range)
+                clock.position_ns = wrapped
+                clock.loops_completed = saturating_add_u64(clock.loops_completed, wraps)
+                clock.reached_end = false
+                return wrapped - previous
+            }
+        },
+        Option.None => {},
+    }
+    match clock.bounds {
+        Option.Some(range) => {
+            let last = if range.end_ns > range.start_ns { range.end_ns - 1 } else { range.start_ns }
+            let bounded = clamp_i64(requested, range.start_ns, last)
+            clock.position_ns = bounded
+            let crossed = if delta_ns > 0 { requested >= range.end_ns } else { requested < range.start_ns }
+            if crossed {
+                clock.reached_end = true
+                clock.playing = false
+                clock.speed_permille = 0
+            }
+            bounded - previous
+        },
+        Option.None => {
+            clock.position_ns = requested
+            requested - previous
+        },
+    }
+}
+
+/// Advances by `elapsed_ns` at the current signed speed. Paused or zero speed holds.
+pub fn PlaybackClock.advance(mut clock: PlaybackClock, elapsed_ns: u64) -> i64 {
+    if !clock.playing || clock.speed_permille == 0 { return 0 }
+    let delta = scale_elapsed_ns(elapsed_ns, clock.speed_permille)
+    if delta == 0 { return 0 }
+    PlaybackClock.apply_delta(mut clock, delta)
+}
+
+/// Monotonic external tick: first tick and backwards steps apply nothing.
+pub fn PlaybackClock.tick(mut clock: PlaybackClock, now_nanos: u64) -> u64 {
+    let elapsed = match clock.last_tick_ns {
+        Option.Some(last) => now_nanos.saturating_sub(last),
+        Option.None => 0,
+    }
+    clock.last_tick_ns = Option.Some(now_nanos)
+    if elapsed == 0 { return 0 }
+    let _ = PlaybackClock.advance(mut clock, elapsed)
+    elapsed
+}
+
+pub fn PlaybackClock.reset_tick(mut clock: PlaybackClock) {
+    clock.last_tick_ns = Option.None
+}
+
+/// Frame-accurate sample index: floor(position / frame_duration).
+pub fn PlaybackClock.frame_index(clock: PlaybackClock) -> i64 {
+    floor_div_i64(clock.position_ns, clock.frame_duration_ns.to_i64())
+}
+
+pub fn PlaybackClock.frame_start_ns(clock: PlaybackClock, frame: i64) -> i64 {
+    frame * clock.frame_duration_ns.to_i64()
+}
+
+/// Snaps the position down to the containing frame boundary, clamped to bounds.
+pub fn PlaybackClock.snap_to_frame(mut clock: PlaybackClock) -> i64 {
+    let frame = PlaybackClock.frame_index(clock)
+    let snapped = PlaybackClock.frame_start_ns(clock, frame)
+    match clock.bounds {
+        Option.Some(range) => {
+            snapped = clamp_to_span(snapped, range.start_ns, range.end_ns)
+        },
+        Option.None => {},
+    }
+    clock.position_ns = snapped
+    snapped
+}

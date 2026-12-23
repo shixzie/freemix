@@ -1,0 +1,217 @@
+namespace freemix.persistence
+
+/// FNV-1a 32-bit over a byte slice, matching `fm-persistence::journal::fnv1a32`.
+/// This is a corruption checksum, not a security primitive: the Rust source
+/// documents the same caveat beside every journal checksum.
+pub fn fnv1a32_update(hash: u32, bytes: [u8]) -> u32 {
+    let h = hash
+    for i in 0..bytes.len() {
+        h = (h ^ bytes[i].to_u32()).wrapping_mul(0x0100_0193u32)
+    }
+    h
+}
+
+pub fn fnv1a32(bytes: [u8]) -> u32 {
+    fnv1a32_update(0x811c_9dc5u32, bytes)
+}
+
+pub fn fnv1a32_u64(hash: u32, value: u64) -> u32 {
+    let le: [u8; 8] = [
+        (value & 0xff).to_u8(),
+        ((value >> 8) & 0xff).to_u8(),
+        ((value >> 16) & 0xff).to_u8(),
+        ((value >> 24) & 0xff).to_u8(),
+        ((value >> 32) & 0xff).to_u8(),
+        ((value >> 40) & 0xff).to_u8(),
+        ((value >> 48) & 0xff).to_u8(),
+        ((value >> 56) & 0xff).to_u8(),
+    ]
+    fnv1a32_update(hash, le)
+}
+
+/// Lowercase 8-hex-digit rendering of a 32-bit checksum.
+pub fn hex_u32(value: u32) -> str {
+    let out = std.text.Builder.new()
+    let shift: u32 = 28
+    while true {
+        let nibble = (value >> shift) & 0xf
+        out.push_byte(std.enc.hex_digit_lower(nibble.to_u64()))
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out.to_str()
+}
+
+/// Parses exactly 8 lowercase hex digits, failing on any other spelling.
+pub fn parse_hex_u32(text: str) -> u32 fails { PersistenceError } {
+    if text.len() != 8 {
+        fail PersistenceError.InvalidRecord { detail: "checksum must be 8 hex digits" }
+    }
+    let bytes = std.bytes.of_str(text)
+    let out: u32 = 0
+    for i in 0..8 {
+        let b = bytes[i]
+        let nibble: u8 = if b >= '0' && b <= '9' {
+            b - '0'
+        } else if b >= 'a' && b <= 'f' {
+            b - 'a' + 10
+        } else {
+            fail PersistenceError.InvalidRecord { detail: "checksum must be lowercase hex" }
+        }
+        out = (out << 4) | nibble.to_u32()
+    }
+    out
+}
+
+/// Parses a lowercase 64-character SHA-256 hex digest.
+pub fn is_sha256_hex(text: str) -> bool {
+    if text.len() != 64 {
+        return false
+    }
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+/// SHA-256 round constants (FIPS 180-4), identical to `digest.rs::ROUND_CONSTANTS`.
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98u32, 0x7137_4491u32, 0xb5c0_fbcfu32, 0xe9b5_dba5u32,
+    0x3956_c25bu32, 0x59f1_11f1u32, 0x923f_82a4u32, 0xab1c_5ed5u32,
+    0xd807_aa98u32, 0x1283_5b01u32, 0x2431_85beu32, 0x550c_7dc3u32,
+    0x72be_5d74u32, 0x80de_b1feu32, 0x9bdc_06a7u32, 0xc19b_f174u32,
+    0xe49b_69c1u32, 0xefbe_4786u32, 0x0fc1_9dc6u32, 0x240c_a1ccu32,
+    0x2de9_2c6fu32, 0x4a74_84aau32, 0x5cb0_a9dcu32, 0x76f9_88dau32,
+    0x983e_5152u32, 0xa831_c66du32, 0xb003_27c8u32, 0xbf59_7fc7u32,
+    0xc6e0_0bf3u32, 0xd5a7_9147u32, 0x06ca_6351u32, 0x1429_2967u32,
+    0x27b7_0a85u32, 0x2e1b_2138u32, 0x4d2c_6dfcu32, 0x5338_0d13u32,
+    0x650a_7354u32, 0x766a_0abbu32, 0x81c2_c92eu32, 0x9272_2c85u32,
+    0xa2bf_e8a1u32, 0xa81a_664bu32, 0xc24b_8b70u32, 0xc76c_51a3u32,
+    0xd192_e819u32, 0xd699_0624u32, 0xf40e_3585u32, 0x106a_a070u32,
+    0x19a4_c116u32, 0x1e37_6c08u32, 0x2748_774cu32, 0x34b0_bcb5u32,
+    0x391c_0cb3u32, 0x4ed8_aa4au32, 0x5b9c_ca4fu32, 0x682e_6ff3u32,
+    0x748f_82eeu32, 0x78a5_636fu32, 0x84c8_7814u32, 0x8cc7_0208u32,
+    0x90be_fffau32, 0xa450_6cebu32, 0xbef9_a3f7u32, 0xc671_78f2u32,
+]
+
+priv fn sha256_rotr(x: u32, n: u32) -> u32 {
+    std.u32.rotate_right(x, n)
+}
+
+/// One SHA-256 compression round over a 64-byte block.
+@overflow(wrap)
+priv fn sha256_compress(state: [u32; 8], block: [u8; 64]) -> [u32; 8] {
+    let w: [u32; 64] = [0u32; 64]
+    for i in 0..16 {
+        let j = i * 4
+        w[i] = (block[j].to_u32() << 24)
+            | (block[j + 1].to_u32() << 16)
+            | (block[j + 2].to_u32() << 8)
+            | block[j + 3].to_u32()
+    }
+    for i in 16..64 {
+        let s0 = sha256_rotr(w[i - 15], 7u32) ^ sha256_rotr(w[i - 15], 18u32) ^ (w[i - 15] >> 3u32)
+        let s1 = sha256_rotr(w[i - 2], 17u32) ^ sha256_rotr(w[i - 2], 19u32) ^ (w[i - 2] >> 10u32)
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1)
+    }
+    let a = state[0]
+    let b = state[1]
+    let c = state[2]
+    let d = state[3]
+    let e = state[4]
+    let f = state[5]
+    let g = state[6]
+    let h = state[7]
+    for i in 0..64 {
+        let s1 = sha256_rotr(e, 6u32) ^ sha256_rotr(e, 11u32) ^ sha256_rotr(e, 25u32)
+        let ch = (e & f) ^ ((~e) & g)
+        let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i])
+        let s0 = sha256_rotr(a, 2u32) ^ sha256_rotr(a, 13u32) ^ sha256_rotr(a, 22u32)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = s0.wrapping_add(maj)
+        h = g
+        g = f
+        f = e
+        e = d.wrapping_add(temp1)
+        d = c
+        c = b
+        b = a
+        a = temp1.wrapping_add(temp2)
+    }
+    [
+        state[0].wrapping_add(a), state[1].wrapping_add(b),
+        state[2].wrapping_add(c), state[3].wrapping_add(d),
+        state[4].wrapping_add(e), state[5].wrapping_add(f),
+        state[6].wrapping_add(g), state[7].wrapping_add(h),
+    ]
+}
+
+/// Streaming-compatible SHA-256 over a byte slice, matching
+/// `fm-persistence::digest.rs`. Returns the 32 raw digest bytes.
+@overflow(wrap)
+pub fn sha256_bytes(data: [u8]) -> [u8; 32] {
+    let state: [u32; 8] = [
+        0x6a09_e667u32, 0xbb67_ae85u32, 0x3c6e_f372u32, 0xa54f_f53au32,
+        0x510e_527fu32, 0x9b05_688cu32, 0x1f83_d9abu32, 0x5be0_cd19u32,
+    ]
+    let len = data.len()
+    let full = len / 64u64
+    let block: [u8; 64] = [0u8; 64]
+    let b: u64 = 0
+    while b < full {
+        let base = b * 64u64
+        for i in 0..64u64 {
+            block[i] = data[base + i]
+        }
+        state = sha256_compress(state, block)
+        b += 1
+    }
+    let rem_start = full * 64u64
+    let rem = len - rem_start
+    let tail: [u8; 64] = [0u8; 64]
+    for i in 0..rem {
+        tail[i] = data[rem_start + i]
+    }
+    tail[rem] = 0x80u8
+    if rem >= 56u64 {
+        state = sha256_compress(state, tail)
+        for i in 0..64u64 {
+            tail[i] = 0u8
+        }
+    }
+    let bit_len = len * 8u64
+    for i in 0..8u64 {
+        tail[56u64 + i] = ((bit_len >> ((7u64 - i) * 8u64)) & 0xffu64).to_u8()
+    }
+    state = sha256_compress(state, tail)
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..8u64 {
+        let word = state[i]
+        out[i * 4u64] = ((word >> 24u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 1u64] = ((word >> 16u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 2u64] = ((word >> 8u32) & 0xffu32).to_u8()
+        out[i * 4u64 + 3u64] = (word & 0xffu32).to_u8()
+    }
+    out
+}
+
+/// Lowercase 64-character SHA-256 hex digest of `data`. Asset content
+/// addressing uses exactly this form, matching `digest.rs::ContentDigest`.
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = sha256_bytes(data)
+    let out = std.text.Builder.new()
+    for i in 0..32u64 {
+        let byte = digest[i]
+        out.push_byte(std.enc.hex_digit_lower((byte >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((byte & 0xf).to_u64()))
+    }
+    out.to_str()
+}
+
+pub fn sha256_text(text: str) -> str {
+    sha256_hex(std.bytes.of_str(text))
+}

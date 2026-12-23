@@ -1,0 +1,145 @@
+namespace freemix.network
+
+priv fn fuzz_impairment_property(seq: u64) -> bool {
+    let zero = try { ImpairmentModel.from_permille(0, 0, 0, 0, 0, .None)? } catch { _ => return false }
+    let all = try { ImpairmentModel.from_permille(0, 0, 1000, 0, 0, .None)? } catch { _ => return false }
+    !zero.evaluate(seq).dropped && all.evaluate(seq).dropped
+}
+
+priv fn fuzz_srt_roundtrip(opts: SrtUrlOptions) -> bool {
+    try {
+        let wire = opts.render_wire()
+        let back = SrtUrlOptions.parse(wire)?
+        back == opts
+    } catch {
+        _ => false
+    }
+}
+
+priv fn fuzz_hls_parse(text: str, rid: HlsRenditionId) -> bool {
+    let _ = try { let _ = HlsPlaylistMetadata.parse_m3u8(text, rid, 100)?; true } catch { _ => false }
+    let _ = try { let _ = HlsMasterPlaylist.parse_m3u8(text)?; true } catch { _ => false }
+    let _ = try { let _ = HlsPlaylistMetadata.parse_m3u8(text, rid, 100)?.render_m3u8(); true } catch { _ => false }
+    true
+}
+
+priv fn fuzz_sdp_parse(text: str) -> bool {
+    let parsed: Option<WebrtcSdp> = try { Option.Some(WebrtcSdp.parse(text)?) } catch { _ => Option.None }
+    match parsed {
+        .Some(sdp) => {
+            let rendered = sdp.render()
+            let again: Option<WebrtcSdp> = try { Option.Some(WebrtcSdp.parse(rendered)?) } catch { _ => Option.None }
+            match again {
+                .Some(s2) => s2 == sdp,
+                .None => false,
+            }
+        }
+        .None => true,
+    }
+}
+
+priv fn fuzz_srt_parse(text: str) -> bool {
+    try { let _ = SrtUrlOptions.parse(text)?; true } catch { _ => false }
+}
+
+test "omt frame decode fuzz never traps" (seed: u64, mut t: std.Tape) {
+    for _ in 0..24 {
+        let bytes = t.bytes(96)
+        let _ = try {
+            let frame = OmtFrame.decode(bytes)?
+            let encoded = OmtFrame.encode(frame)?
+            let _ = OmtFrame.decode(encoded)?
+            true
+        } catch {
+            _ => false
+        }
+        let _ = try {
+            let header = OmtHeader.decode(bytes)?
+            let _ = header.frame_len()?
+            let _ = OmtFrame.frame_len(bytes)?
+            true
+        } catch {
+            _ => false
+        }
+        let r = OmtReceiverState.new()
+        let _ = try { let _ = r.accept_encoded(bytes)?; true } catch { _ => false }
+    }
+}
+
+test "dns and rtmp decode fuzz never traps" (seed: u64, mut t: std.Tape) {
+    for _ in 0..48 {
+        let bytes = t.bytes(128)
+        let start = t.uint_span(0, bytes.len() + 2)
+        let _ = try {
+            let decoded = OmtDnsName.decode(bytes, start)?
+            let _ = OmtDnsName.encode(decoded.name)?
+            true
+        } catch {
+            _ => false
+        }
+        let _ = try { let _ = OmtDnsTxt.decode(bytes)?; true } catch { _ => false }
+        let _ = try { let _ = RtmpChunkHeader.decode(bytes)?; true } catch { _ => false }
+    }
+}
+
+test "text parsers fuzz never trap" (seed: u64, mut t: std.Tape) {
+    let rid = HlsRenditionId.from_u64(1) ?? HlsRenditionId { value: 1 }
+    for _ in 0..24 {
+        let bytes = t.bytes(128)
+        let lossy = std.text.from_utf8_lossy(bytes)
+        let ascii = t.ascii(128)
+        assert fuzz_hls_parse(lossy, rid)
+        assert fuzz_hls_parse(ascii, rid)
+        assert fuzz_sdp_parse(lossy)
+        assert fuzz_sdp_parse(ascii)
+        let _ = try { let _ = SrtUrlOptions.parse(lossy)?; true } catch { _ => false }
+        let _ = try { let _ = RtmpDestination.parse(lossy)?; true } catch { _ => false }
+        let _ = try { let _ = RtmpUrlParts.parse(lossy)?; true } catch { _ => false }
+        let _ = OmtAddress.from_xml(lossy)
+        let _ = OmtSenderInfo.parse(lossy)
+        let _ = OmtCommand.parse(lossy)
+        let _ = try { let _ = OmtDnsName.encode(lossy)?; true } catch { _ => false }
+    }
+}
+
+test "dns compression pointer chain hits jump guard" {
+    let chain: Vec<u8> = Vec.with_capacity(150)
+    let i: u64 = 0
+    while i < 70 {
+        chain.push(0xC0)
+        chain.push(((i + 1) * 2).to_u8())
+        i += 1
+    }
+    chain.push(0)
+    let result = try { let _ = OmtDnsName.decode(chain, 0)?; false } catch { _ => true }
+    assert result
+}
+
+test "property impairment drop extremes" {
+    verify.property(seed: 494, trials: 100) { mut t =>
+        let seq = t.uint_span(0, 1_000_000)
+        fuzz_impairment_property(seq)
+    }
+}
+
+test "property srt options serialize roundtrip" {
+    let base = SrtUrlOptions.parse("srt://host:9000?latency=120") ?? SrtUrlOptions.default_options("host", 9000)
+    verify.property(seed: 777, trials: 80) { mut t =>
+        let latency = t.uint_span(20, 8_000).to_u32()
+        let pick = t.pick(3)
+        let mode = if pick == 0 { SrtModeToken.Caller }
+            else if pick == 1 { SrtModeToken.Listener }
+            else { SrtModeToken.Rendezvous }
+        let stream = "stream-${t.uint_span(0, 9999)}"
+        let opts = SrtUrlOptions {
+            host: base.host.clone(),
+            port: base.port,
+            mode,
+            latency_ms: latency,
+            pbkeylen: .None,
+            passphrase: .None,
+            streamid: .Some(stream),
+        }
+        fuzz_srt_roundtrip(opts)
+    }
+}

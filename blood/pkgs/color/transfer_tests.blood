@@ -1,0 +1,248 @@
+namespace freemix.color
+
+priv fn t_transfers() -> [freemix.types.TransferFunction; 7] {
+    [
+        freemix.types.TransferFunction.Srgb
+        freemix.types.TransferFunction.Rec709
+        freemix.types.TransferFunction.Gamma22
+        freemix.types.TransferFunction.Gamma24
+        freemix.types.TransferFunction.Linear
+        freemix.types.TransferFunction.Pq
+        freemix.types.TransferFunction.Hlg
+    ]
+}
+
+test "transfer: encode/decode roundtrips across all transfer functions" {
+    let samples: [f32; 8] = [0.0, 0.001, 0.018, 0.1, 0.18, 0.5, 0.75, 1.0]
+    for t in t_transfers() {
+        let mapped = to_color_transfer(t)
+        assert from_color_transfer(mapped) == t
+        for x in samples {
+            let encoded = encode_transfer(t, x)?
+            assert encoded >= 0.0 && encoded <= 1.0
+            let decoded = decode_transfer(t, encoded)?
+            assert (decoded - x).abs() < 2.0e-3
+        }
+        for s in samples {
+            let linear = decode_transfer(t, s)?
+            let back = encode_transfer(t, linear)?
+            assert (back - s).abs() < 2.0e-3
+        }
+    }
+}
+
+test "transfer: non-finite samples and finished raw helpers" {
+    let bad_decode = try { let _ = decode_transfer(freemix.types.TransferFunction.Srgb, std.f32.NAN)?; false } catch {
+        TransferError.NonFiniteSample => true
+    }
+    assert bad_decode
+    let bad_encode = try { let _ = encode_transfer(freemix.types.TransferFunction.Rec709, std.f32.INFINITY)?; false } catch {
+        TransferError.NonFiniteSample => true
+    }
+    assert bad_encode
+    assert valid_signal_sample(0.5)
+    assert !valid_signal_sample(-0.1)
+    assert !valid_signal_sample(std.f32.NAN)
+    assert (srgb_to_linear(0.5) - srgb_from_linear(0.21404114).abs()) < 1.0e-5
+    assert (srgb_from_linear(0.18) - 0.4613561).abs() < 1.0e-5
+    assert (bt709_from_linear(0.18) - 0.409).abs() < 0.002
+    assert (bt709_to_linear(bt709_from_linear(0.18)) - 0.18).abs() < 1.0e-4
+    assert (pq_to_linear(pq_from_linear(0.01)) - 0.01).abs() < 1.0e-5
+    assert (hlg_to_linear(hlg_from_linear(1.0 / 12.0)) - 1.0 / 12.0).abs() < 1.0e-5
+    let rgb = encode_transfer_rgb(freemix.types.TransferFunction.Srgb, color.Rgb.new(0.0, 0.18, 1.0))?
+    let back = decode_transfer_rgb(freemix.types.TransferFunction.Srgb, rgb)?
+    assert (back.g - 0.18).abs() < 1.0e-4 && back.r == 0.0 && (back.b - 1.0).abs() < 1.0e-4
+}
+
+test "matrix: BT.709 and BT.2020 transforms and primary roundtrips" {
+    let white = color.Rgb.new(1.0, 1.0, 1.0)
+    let w = bt709_to_bt2020(white)
+    assert (w.r - 1.0).abs() < 1.0e-5 && (w.g - 1.0).abs() < 1.0e-5 && (w.b - 1.0).abs() < 1.0e-5
+    let sample = color.Rgb.new(0.2, 0.4, 0.8)
+    let converted = bt709_to_bt2020(sample)
+    let back = bt2020_to_bt709(converted)
+    assert (back.r - sample.r).abs() < 2.0e-5
+    assert (back.g - sample.g).abs() < 2.0e-5
+    assert (back.b - sample.b).abs() < 2.0e-5
+    let explicit = bt709_to_bt2020_matrix().apply(sample)
+    assert explicit == converted
+    let comp = bt2020_to_bt709_matrix().mul(bt709_to_bt2020_matrix())
+    assert (comp.r0[0] - 1.0).abs() < 5.0e-5 && (comp.r1[1] - 1.0).abs() < 5.0e-5 && (comp.r2[2] - 1.0).abs() < 5.0e-5
+    let round_prim = convert_primaries(sample, freemix.types.ColorPrimaries.Rec709, freemix.types.ColorPrimaries.Rec2020)?
+    let back_prim = convert_primaries(round_prim, freemix.types.ColorPrimaries.Rec2020, freemix.types.ColorPrimaries.Rec709)?
+    assert (back_prim.r - sample.r).abs() < 2.0e-5 && (back_prim.g - sample.g).abs() < 2.0e-5 && (back_prim.b - sample.b).abs() < 2.0e-5
+    assert convert_primaries(sample, freemix.types.ColorPrimaries.Srgb, freemix.types.ColorPrimaries.Srgb)? == sample
+}
+
+test "matrix: YUV conversions and signal range scaling for 8-bit and 10-bit" {
+    let matrices: [freemix.types.MatrixCoefficients; 5] = [
+        freemix.types.MatrixCoefficients.Bt709
+        freemix.types.MatrixCoefficients.Bt2020Ncl
+        freemix.types.MatrixCoefficients.Bt470Bg
+        freemix.types.MatrixCoefficients.Smpte170M
+        freemix.types.MatrixCoefficients.Fcc
+    ]
+    let ranges: [freemix.types.SignalRange; 2] = [
+        freemix.types.SignalRange.Full
+        freemix.types.SignalRange.Limited
+    ]
+    let rgb = color.Rgb.new(0.25, 0.5, 0.75)
+    for mc in matrices {
+        for range in ranges {
+            let yuv = rgb_to_yuv(rgb, mc, range)?
+            let back = yuv_to_rgb(yuv, mc, range)?
+            assert (back.r - rgb.r).abs() < 5.0e-4
+            assert (back.g - rgb.g).abs() < 5.0e-4
+            assert (back.b - rgb.b).abs() < 5.0e-4
+            let limited = encode_rgb_range(rgb, range)?
+            let expanded = decode_rgb_range(limited, range)?
+            assert (expanded.r - rgb.r).abs() < 1.0e-5
+            assert (expanded.g - rgb.g).abs() < 1.0e-5
+            assert (expanded.b - rgb.b).abs() < 1.0e-5
+        }
+    }
+    let r8l = signal_code_range(freemix.types.SignalRange.Limited, 8)?
+    assert r8l.black == 16 && r8l.white == 235 && r8l.chroma_min == 16 && r8l.chroma_max == 240 && r8l.chroma_neutral == 128
+    let r8f = signal_code_range(freemix.types.SignalRange.Full, 8)?
+    assert r8f.black == 0 && r8f.white == 255 && r8f.full_scale == 255
+    let r10l = signal_code_range(freemix.types.SignalRange.Limited, 10)?
+    assert r10l.black == 64 && r10l.white == 940 && r10l.chroma_max == 960 && r10l.chroma_neutral == 512
+    let r10f = signal_code_range(freemix.types.SignalRange.Full, 10)?
+    assert r10f.black == 0 && r10f.white == 1023 && r10f.chroma_neutral == 512
+    assert (normalize_luma_code(64, 10, freemix.types.SignalRange.Limited)? - 16.0 / 255.0).abs() < 1.0e-6
+    assert (normalize_luma_code(940, 10, freemix.types.SignalRange.Limited)? - 235.0 / 255.0).abs() < 1.0e-6
+    assert (normalize_chroma_code(512, 10, freemix.types.SignalRange.Full)? - 0.5).abs() < 1.0e-6
+    assert (normalize_luma_code(1023, 10, freemix.types.SignalRange.Full)? - 1.0).abs() < 1.0e-6
+    let bad = try { let _ = signal_code_range(freemix.types.SignalRange.Full, 7)?; false } catch { _ => true }
+    assert bad
+    assert quantize_unit(0.5) == 128 && quantize_unit(-1.0) == 0 && quantize_unit(2.0) == 255
+    assert downshift_code(65_532, 16) == 255 || downshift_code(65_535, 16) == 255
+}
+
+test "tone map: clip, reinhard, filmic and per-source HDR-to-SDR" {
+    let hdr = color.Rgb.new(2.0, 1.0, 0.25)
+    let none = tone_map_rgb(hdr, ToneMapPolicy.None)?
+    assert none == hdr
+    let clipped = tone_map_rgb(hdr, ToneMapPolicy.Clip)?
+    assert clipped == color.Rgb.new(1.0, 1.0, 0.25)
+    let reinhard = tone_map_rgb(color.Rgb.new(1.0, 1.0, 1.0), ToneMapPolicy.Reinhard { source_peak_nits: 1000.0, target_peak_nits: 100.0 })?
+    assert reinhard.r > 0.4 && reinhard.r < 0.7
+    let bright = tone_map_rgb(hdr, ToneMapPolicy.Reinhard { source_peak_nits: 1000.0, target_peak_nits: 100.0 })?
+    assert bright.r <= 1.0 && bright.g <= 1.0 && bright.r > bright.g && bright.g > bright.b
+    let filmic = tone_map_rgb(color.Rgb.new(0.18, 0.5, 4.0), ToneMapPolicy.Filmic { exposure_bias: 2.0, white_point: 11.2 })?
+    assert filmic.r > 0.0 && filmic.r < 0.18 && filmic.b <= 1.0
+    let pq = tone_map_rgb(hdr, ToneMapPolicy.HdrToSdr {
+        source: freemix.types.TransferFunction.Pq
+        source_peak_nits: 1000.0
+        target_peak_nits: 100.0
+    })?
+    let rein = tone_map_rgb(hdr, ToneMapPolicy.Reinhard { source_peak_nits: 1000.0, target_peak_nits: 100.0 })?
+    assert pq == rein
+    let hlg = tone_map_rgb(hdr, ToneMapPolicy.HdrToSdr {
+        source: freemix.types.TransferFunction.Hlg
+        source_peak_nits: 1000.0
+        target_peak_nits: 100.0
+    })?
+    assert hlg.r > 1.0 / 10.0 && hlg.r <= 1.0
+    let sdr = tone_map_rgb(hdr, ToneMapPolicy.HdrToSdr {
+        source: freemix.types.TransferFunction.Srgb
+        source_peak_nits: 100.0
+        target_peak_nits: 100.0
+    })?
+    assert sdr == color.Rgb.new(1.0, 1.0, 0.25)
+    let bad_peak = try {
+        let _ = tone_map_rgb(hdr, ToneMapPolicy.Reinhard { source_peak_nits: 0.0, target_peak_nits: 100.0 })?
+        false
+    } catch { _ => true }
+    assert bad_peak
+    let bad_sample = try {
+        let _ = tone_map_rgb(color.Rgb.new(std.f32.NAN, 0.0, 0.0), ToneMapPolicy.None)?
+        false
+    } catch { _ => true }
+    assert bad_sample
+    let bad_filmic = try {
+        let _ = filmic_rgb(hdr, 0.0, 1.0)?
+        false
+    } catch { _ => true }
+    assert bad_filmic
+}
+
+test "pipeline: identity conversion preserves bytes and alpha; raw conversion rewrites metadata" {
+    let work = working_color_metadata()
+    assert work.primaries == freemix.types.ColorPrimaries.Rec2020 && work.transfer == freemix.types.TransferFunction.Linear
+    let identity = ColorPipeline.new(work, work)
+    let pixels: Vec<u8> = [10, 20, 30, 255, 200, 100, 50, 64]
+    convert_rgba8_in_place(mut pixels, identity)?
+    assert pixels[0] == 10 && pixels[1] == 20 && pixels[2] == 30 && pixels[3] == 255
+    assert pixels[4] == 200 && pixels[5] == 100 && pixels[6] == 50 && pixels[7] == 64
+    let src_meta = freemix.types.ColorMetadata {
+        primaries: freemix.types.ColorPrimaries.Rec709
+        transfer: freemix.types.TransferFunction.Srgb
+        matrix: freemix.types.MatrixCoefficients.Bt709
+        range: freemix.types.SignalRange.Full
+    }
+    let out_meta = freemix.types.ColorMetadata {
+        primaries: freemix.types.ColorPrimaries.Rec2020
+        transfer: freemix.types.TransferFunction.Srgb
+        matrix: freemix.types.MatrixCoefficients.Bt2020Ncl
+        range: freemix.types.SignalRange.Full
+    }
+    let pipeline = ColorPipeline.new(src_meta, out_meta)
+    let raw = freemix.types.RawVideo {
+        data: [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8]
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: 2, height: 1 }
+            rate: freemix.types.FPS_25
+            pixel: freemix.types.PixelFormat.Rgba8
+            scan: freemix.types.ScanMode.Progressive
+            color: src_meta
+        }
+        pts_ns: 0
+        duration_ns: 40_000_000
+    }
+    let converted = convert_raw_video(raw, pipeline)?
+    assert converted.format.pixel == freemix.types.PixelFormat.Rgba8
+    assert converted.format.color == out_meta
+    assert converted.data.len() == 8
+    assert converted.data[0] > 150 && converted.data[0] > converted.data[1] && converted.data[1] > converted.data[2] && converted.data[3] == 255
+    assert converted.data[5] > 150 && converted.data[5] > converted.data[6] && converted.data[5] > converted.data[4] && converted.data[7] == 255
+    let linear_src = working_color_metadata()
+    let linear_pipe = ColorPipeline.new(linear_src, linear_src)
+    let linear_pixel = decode_rgba8_pixel(linear_pipe, [128u8, 64u8, 32u8, 255u8])?
+    let enc = encode_rgba8_pixel(linear_pipe, linear_pixel)?
+    assert enc[0] == 128 && enc[1] == 64 && enc[2] == 32 && enc[3] == 255
+    let processed = process_linear_pixel(linear_pipe, linear_pixel)?
+    assert processed.a == 1.0
+    let transparent = LinearRgba.new(0.0, 0.0, 0.0, 0.0)
+    assert process_linear_pixel(linear_pipe, transparent)? == transparent
+}
+
+test "compiled color grade: identity, matrix and correction chain" {
+    let id = CompiledColorGrade.identity()
+    let sample = color.Rgb.new(0.25, 0.5, 0.75)
+    let mapped = id.apply(sample)
+    assert (mapped.r - sample.r).abs() < 1.0e-6 && (mapped.g - sample.g).abs() < 1.0e-6 && (mapped.b - sample.b).abs() < 1.0e-6
+    let boosted = CompiledColorGrade {
+        matrix: Mat3.identity()
+        exposure_stops: 1.0
+        lift_gamma_gain: id.lift_gamma_gain
+        levels: color.Levels {
+            input_black: 0.0
+            input_white: 1.0
+            gamma: 1.0
+            output_black: 0.0
+            output_white: 1.0
+        }
+        perceptual: id.perceptual
+        curve: Option.None
+    }
+    let brighter = boosted.apply(sample)
+    assert (brighter.r - 0.5).abs() < 1.0e-5 && brighter.g > sample.g && brighter.b > sample.b
+    let pixels: Vec<u8> = [32, 64, 128, 77, 16, 32, 64, 200]
+    id.apply_rgba8_in_place(mut pixels)
+    assert pixels[0] == 32 && pixels[1] == 64 && pixels[2] == 128 && pixels[3] == 77
+    let bad_knots: [color.Knot; 1] = [color.Knot { x: 0.0, y: 0.0 }]
+    assert compile_color_curve(bad_knots) is .None
+    let knots: [color.Knot; 2] = [color.Knot { x: 0.0, y: 0.0 }, color.Knot { x: 1.0, y: 1.0 }]
+    assert compile_color_curve(knots) is .Some(_)
+}

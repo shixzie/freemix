@@ -1,0 +1,113 @@
+namespace freemix.data
+
+pub const MAX_XML_ROW_FIELDS: u64 = 256
+
+@derive(Eq, Show)
+pub enum AdapterError {
+    RowNotElement
+    TooManyRowFields { field: u64, maximum: u64 }
+    XPath(XPathError)
+}
+
+pub fn AdapterError.message(e: AdapterError) -> str {
+    match e {
+        .RowNotElement => "XML row XPath must select elements, not attributes or text"
+        .TooManyRowFields { field, maximum } => "XML row has ${field} fields; limit is ${maximum}"
+        .XPath(error) => "XML row XPath: ${XPathError.message(error)}"
+    }
+}
+
+/// Turns XPath-selected XML elements into typed rows: attributes become
+/// `@name`, child elements become fields by tag (repeated tags become a
+/// list of strings), and a leaf element's own text becomes `_text`.
+pub fn xml_rows(document: XmlNode, row_xpath: str) -> DataTable fails { AdapterError } {
+    let selected: Vec<XmlSelected> = try {
+        select_xml(document, row_xpath)?
+    } catch {
+        error => { fail AdapterError.XPath(error) }
+    }
+    let row_fields: Vec<Map<str, DataValue>> = []
+    let all_keys: Map<str, bool> = Map.new()
+    for item in selected {
+        let element = match item {
+            .Element(node) => node
+            .Attribute(_) | .Text(_) => { fail AdapterError.RowNotElement }
+        }
+        let fields: Map<str, DataValue> = Map.new()
+        for attr in element.attributes {
+            fields.insert("@${attr.name}", .String(attr.value.clone()))
+        }
+        for child in element.children {
+            let text: DataValue = .String(XmlNode.text_content(child.clone()))
+            match fields.get_cloned_str(child.name.clone()) {
+                .Some(existing) => {
+                    match existing {
+                        .List(items) => {
+                            items.push(text.clone())
+                            fields.insert(child.name.clone(), .List(items))
+                        }
+                        other => {
+                            let items: Vec<DataValue> = [other.clone(), text.clone()]
+                            fields.insert(child.name.clone(), .List(items))
+                        }
+                    }
+                }
+                .None => { fields.insert(child.name.clone(), text) }
+            }
+        }
+        if fields.len() == 0u64 {
+            let text = XmlNode.text_content(element.clone())
+            if text.len() > 0u64 { fields.insert("_text".clone(), .String(text)) }
+        }
+        if fields.len() > MAX_XML_ROW_FIELDS {
+            fail AdapterError.TooManyRowFields { field: fields.len(), maximum: MAX_XML_ROW_FIELDS }
+        }
+        for key in fields.keys_view() { all_keys.insert(key.clone(), true) }
+        row_fields.push(fields)
+    }
+    let headers: Vec<str> = []
+    for key in all_keys.keys_view() { headers.push(key.clone()) }
+    let i: u64 = 1u64
+    while i < headers.len() {
+        let key = headers[i].clone()
+        let j = i
+        while j > 0u64 {
+            match std.text.cmp(headers[j - 1u64].clone(), key.clone()) {
+                .Greater => {
+                    headers[j] = headers[j - 1u64].clone()
+                    j -= 1u64
+                }
+                _ => break
+            }
+        }
+        headers[j] = key
+        i += 1u64
+    }
+    let rows: Vec<Vec<DataValue>> = []
+    for fields in row_fields {
+        let cells: Vec<DataValue> = []
+        for header in headers {
+            match fields.get_cloned_str(header.clone()) {
+                .Some(v) => cells.push(v)
+                .None => cells.push(.Null)
+            }
+        }
+        rows.push(cells)
+    }
+    DataTable { headers, rows }
+}
+
+/// A bounded adapter wrapper mirroring the source `XmlRowsAdapter`.
+@derive(Eq, Show)
+pub struct XmlRowsAdapter {
+    pub document: XmlNode
+    pub row_xpath: str
+}
+
+pub fn XmlRowsAdapter.new(document: XmlNode, row_xpath: str) -> XmlRowsAdapter {
+    XmlRowsAdapter { document: document.clone(), row_xpath: row_xpath.clone() }
+}
+
+pub fn XmlRowsAdapter.representation(adapter: XmlRowsAdapter) -> DataTable fails { AdapterError } {
+    xml_rows(adapter.document.clone(), adapter.row_xpath.clone())?
+}

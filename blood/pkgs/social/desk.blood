@@ -1,0 +1,701 @@
+namespace freemix.social
+
+// Role-gated moderation desk: audited commands, hide/feature/rotation, and
+// typed title-field output for the on-air message.
+
+/// Operator privilege, ordered from least to most privileged.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum Role {
+    Viewer
+    Moderator
+    Producer
+    Admin
+}
+
+/// One operator request against the desk.
+@derive(Eq, Show)
+pub enum DeskCommand {
+    Approve(MessageKey)
+    Reject { key: MessageKey, reason: str }
+    /// Blocks the author of a pending message on its provider account.
+    Block(MessageKey)
+    Unblock { provider_id: ProviderId, account_id: AccountId, author_id: AuthorId }
+    /// Withdraws an approved message from air and rotation without deleting it.
+    Hide(MessageKey)
+    Unhide(MessageKey)
+    /// Pins an approved, visible message on air until cleared.
+    Feature(MessageKey)
+    ClearOnAir
+    AddToRotation(MessageKey)
+    RemoveFromRotation(MessageKey)
+    SetRole { operator: OperatorId, role: Role }
+    RemoveOperator(OperatorId)
+}
+
+pub fn DeskCommand.required_role(command: DeskCommand) -> Role {
+    match command {
+        .Approve(_) | .Reject { .. } | .Block(_) | .Hide(_) | .Unhide(_) => .Moderator
+        .Feature(_) | .ClearOnAir | .AddToRotation(_) | .RemoveFromRotation(_) => .Producer
+        .Unblock { .. } | .SetRole { .. } | .RemoveOperator(_) => .Admin
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum OnAirSource {
+    Manual
+    Rotation
+}
+
+pub fn OnAirSource.token(source: OnAirSource) -> str {
+    match source { .Manual => "manual", .Rotation => "rotation" }
+}
+
+pub fn OnAirSource.from_token(token: str) -> Option<OnAirSource> {
+    if token == "manual" { .Some(.Manual) }
+    else if token == "rotation" { .Some(.Rotation) }
+    else { .None }
+}
+
+@derive(Eq, Show)
+pub struct OnAir {
+    pub key: MessageKey
+    pub since: Timestamp
+    pub source: OnAirSource
+}
+
+@derive(Eq, Show)
+pub enum DeskError {
+    UnknownOperator(OperatorId)
+    PermissionDenied { operator: OperatorId, role: Role, required: Role }
+    Social(SocialError)
+    NotApproved(MessageKey)
+    Hidden(MessageKey)
+    NotHidden(MessageKey)
+    AlreadyInRotation(MessageKey)
+    NotInRotation(MessageKey)
+    RotationFull { capacity: u64 }
+    AuthorNotBlocked
+    OperatorLimit { capacity: u64 }
+    /// Removing or demoting this operator would leave the desk without an admin.
+    LastAdmin(OperatorId)
+    /// The supplied time precedes the last time the desk observed.
+    ClockRegression { last: Timestamp, now: Timestamp }
+}
+
+@derive(Eq, Show)
+pub enum Actor {
+    Operator(OperatorId)
+    System
+}
+
+@derive(Eq, Show)
+pub enum AuditAction {
+    Command(DeskCommand)
+    RotationAdvanced(MessageKey)
+}
+
+@derive(Eq, Show)
+pub enum AuditResult {
+    Applied
+    /// Unknown operator or insufficient role; nothing changed.
+    Denied(DeskError)
+    /// The operator was authorized but the command was invalid; nothing changed.
+    Failed(DeskError)
+}
+
+@derive(Eq, Show)
+pub struct AuditEntry {
+    /// Strictly increasing from 1, never reused even after eviction.
+    pub sequence: u64
+    pub at: Timestamp
+    pub actor: Actor
+    pub action: AuditAction
+    pub result: AuditResult
+}
+
+@derive(Copy, Eq, Show)
+pub struct DeskConfig {
+    /// Retained audit entries; the oldest are evicted first.
+    pub audit_capacity: u64
+    pub rotation_capacity: u64
+    pub max_operators: u64
+    /// How long a rotation-selected message stays on air, in milliseconds.
+    pub rotation_dwell: u64
+}
+
+pub fn DeskConfig.default() -> DeskConfig {
+    DeskConfig { audit_capacity: 1_024, rotation_capacity: 64, max_operators: 32, rotation_dwell: 8_000 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DeskConfigError {
+    ZeroAuditCapacity
+    ZeroRotationCapacity
+    ZeroOperatorCapacity
+}
+
+/// Role-gated moderation workflow over a SocialAggregator.
+pub struct ModerationDesk {
+    priv social: SocialAggregator
+    priv config: DeskConfig
+    priv operators: Map<OperatorId, Role>
+    priv hidden: Set<MessageKey>
+    priv rotation: Vec<MessageKey>
+    priv rotation_cursor: u64
+    priv on_air: Option<OnAir>
+    priv on_air_generation: u64
+    priv audit: Vec<AuditEntry>
+    priv next_sequence: u64
+    priv evicted_audit_entries: u64
+    priv last_time: Timestamp
+}
+
+pub fn ModerationDesk.new(
+    social: SocialAggregator,
+    config: DeskConfig,
+    initial_admin: OperatorId,
+) -> ModerationDesk fails { DeskConfigError } {
+    if config.audit_capacity == 0 { fail DeskConfigError.ZeroAuditCapacity }
+    if config.rotation_capacity == 0 { fail DeskConfigError.ZeroRotationCapacity }
+    if config.max_operators == 0 { fail DeskConfigError.ZeroOperatorCapacity }
+    let operators: Map<OperatorId, Role> = Map.new()
+    operators.insert(initial_admin.clone(), Role.Admin)
+    ModerationDesk {
+        social: social.clone(),
+        config,
+        operators,
+        hidden: Set.new(),
+        rotation: Vec.new(),
+        rotation_cursor: 0,
+        on_air: .None,
+        on_air_generation: 0,
+        audit: Vec.new(),
+        next_sequence: 1,
+        evicted_audit_entries: 0,
+        last_time: Timestamp.new(0),
+    }
+}
+
+pub fn ModerationDesk.config(desk: ModerationDesk) -> DeskConfig {
+    desk.config
+}
+
+/// Read-only access to the aggregated messages and provider state.
+pub fn ModerationDesk.social(desk: ModerationDesk) -> SocialAggregator {
+    desk.social.clone()
+}
+
+pub fn ModerationDesk.role(desk: ModerationDesk, operator: OperatorId) -> Option<Role> {
+    desk.operators.lookup(operator)
+}
+
+pub fn ModerationDesk.operators(desk: ModerationDesk) -> Vec<(OperatorId, Role)> {
+    let ids: Vec<OperatorId> = Vec.new()
+    for key in desk.operators.keys_view() { ids.push(key.clone()) }
+    ids.sort_by { (a: OperatorId, b: OperatorId) -> std.Ordering => std.text.cmp(a.value, b.value) }
+    let out: Vec<(OperatorId, Role)> = Vec.new()
+    for id in ids {
+        match desk.operators.lookup(id.clone()) {
+            .Some(role) => out.push((id.clone(), role))
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn ModerationDesk.is_hidden(desk: ModerationDesk, key: MessageKey) -> bool {
+    desk.hidden.contains(key)
+}
+
+/// Every hidden message key, ascending.
+pub fn ModerationDesk.hidden(desk: ModerationDesk) -> Vec<MessageKey> {
+    let keys: Vec<MessageKey> = Vec.new()
+    for key in desk.hidden.items_view() { keys.push(key.clone()) }
+    keys.sort_by { (a: MessageKey, b: MessageKey) -> std.Ordering => MessageKey.compare(a, b) }
+    keys
+}
+
+pub fn ModerationDesk.rotation(desk: ModerationDesk) -> Vec<MessageKey> {
+    desk.rotation.clone()
+}
+
+pub fn ModerationDesk.on_air(desk: ModerationDesk) -> Option<OnAir> {
+    desk.on_air.clone()
+}
+
+pub fn ModerationDesk.on_air_message(desk: ModerationDesk) -> Option<SocialMessage> {
+    match desk.on_air {
+        .None => .None
+        .Some(on_air) => desk.social.message(on_air.key.clone())
+    }
+}
+
+/// Increments whenever the on-air message changes.
+pub fn ModerationDesk.on_air_generation(desk: ModerationDesk) -> u64 {
+    desk.on_air_generation
+}
+
+/// Retained audit entries, oldest first.
+pub fn ModerationDesk.audit(desk: ModerationDesk) -> Vec<AuditEntry> {
+    desk.audit.clone()
+}
+
+/// Retained audit entries with a sequence greater than sequence.
+pub fn ModerationDesk.audit_after(desk: ModerationDesk, sequence: u64) -> Vec<AuditEntry> {
+    let out: Vec<AuditEntry> = Vec.new()
+    for entry in desk.audit {
+        if entry.sequence > sequence { out.push(entry.clone()) }
+    }
+    out
+}
+
+pub fn ModerationDesk.evicted_audit_entries(desk: ModerationDesk) -> u64 {
+    desk.evicted_audit_entries
+}
+
+pub fn ModerationDesk.ingest(
+    mut desk: ModerationDesk,
+    message: IncomingMessage,
+    now: Timestamp,
+) -> IngestOutcome fails { DeskError } {
+    observe(mut desk, now)?
+    let result: Result<IngestOutcome, SocialError> = try desk.social.ingest(message, now)
+    match result {
+        .Ok(outcome) => outcome
+        .Err(error) => fail DeskError.Social(error.clone())
+    }
+}
+
+/// Expires pending messages whose provider expiry has elapsed.
+pub fn ModerationDesk.expire_due(mut desk: ModerationDesk, now: Timestamp) -> u64 fails { DeskError } {
+    observe(mut desk, now)?
+    desk.social.expire_due(now)
+}
+
+/// Authorizes, applies, and audits one operator command. Every authorized or
+/// denied attempt is audited; only a clock regression is not.
+pub fn ModerationDesk.execute(
+    mut desk: ModerationDesk,
+    operator: OperatorId,
+    command: DeskCommand,
+    now: Timestamp,
+) -> () fails { DeskError } {
+    observe(mut desk, now)?
+    let decision: Result<(), DeskError> = try authorize(desk, operator.clone(), command.clone())
+    match decision {
+        .Ok(_) => {}
+        .Err(error) => {
+            record(mut desk, now, Actor.Operator(operator.clone()),
+                AuditAction.Command(command.clone()), AuditResult.Denied(error.clone()))
+            fail error
+        }
+    }
+    let applied: Result<(), DeskError> = try apply_command(mut desk, command.clone(), now)
+    match applied {
+        .Ok(_) => {
+            record(mut desk, now, Actor.Operator(operator.clone()),
+                AuditAction.Command(command.clone()), AuditResult.Applied)
+            ()
+        }
+        .Err(error) => {
+            record(mut desk, now, Actor.Operator(operator.clone()),
+                AuditAction.Command(command.clone()), AuditResult.Failed(error.clone()))
+            fail error
+        }
+    }
+}
+
+/// Advances rotation when nothing is on air or the rotation dwell has elapsed.
+pub fn ModerationDesk.tick(mut desk: ModerationDesk, now: Timestamp) -> Option<MessageKey> fails { DeskError } {
+    observe(mut desk, now)?
+    if desk.rotation.is_empty() { return .None }
+    let due: bool = match desk.on_air.clone() {
+        .None => true
+        .Some(on_air) => on_air.source == .Rotation
+            && now.ms.saturating_sub(on_air.since.ms) >= desk.config.rotation_dwell
+    }
+    if !due { return .None }
+    let index: u64 = desk.rotation_cursor % desk.rotation.len()
+    let key = desk.rotation[index].clone()
+    desk.rotation_cursor = (index + 1) % desk.rotation.len()
+    set_on_air(mut desk, .Some(OnAir { key: key.clone(), since: now, source: .Rotation }))
+    record(mut desk, now, Actor.System, AuditAction.RotationAdvanced(key.clone()), AuditResult.Applied)
+    .Some(key)
+}
+
+priv fn observe(mut desk: ModerationDesk, now: Timestamp) -> () fails { DeskError } {
+    if now.ms < desk.last_time.ms {
+        fail DeskError.ClockRegression { last: desk.last_time, now }
+    }
+    desk.last_time = now
+}
+
+priv fn authorize(
+    desk: ModerationDesk,
+    operator: OperatorId,
+    command: DeskCommand,
+) -> () fails { DeskError } {
+    let role: Role = match desk.operators.lookup(operator.clone()) {
+        .Some(value) => value
+        .None => fail DeskError.UnknownOperator(operator.clone())
+    }
+    let required = command.required_role()
+    if role < required {
+        fail DeskError.PermissionDenied { operator: operator.clone(), role, required }
+    }
+}
+
+priv fn lift_social(result: Result<(), SocialError>) -> () fails { DeskError } {
+    match result {
+        .Ok(_) => {}
+        .Err(error) => fail DeskError.Social(error.clone())
+    }
+}
+
+priv fn apply_command(
+    mut desk: ModerationDesk,
+    command: DeskCommand,
+    now: Timestamp,
+) -> () fails { DeskError } {
+    match command.clone() {
+        .Approve(key) => {
+            let result: Result<(), SocialError> = try desk.social.approve(key)
+            lift_social(result)?
+        }
+        .Reject { key, reason } => {
+            let result: Result<(), SocialError> = try desk.social.reject(key, reason)
+            lift_social(result)?
+        }
+        .Block(key) => {
+            let result: Result<(), SocialError> = try desk.social.block(key)
+            lift_social(result)?
+        }
+        .Unblock { provider_id, account_id, author_id } => {
+            if desk.social.unblock_author(provider_id, account_id, author_id) {
+                ()
+            } else {
+                fail DeskError.AuthorNotBlocked
+            }
+        }
+        .Hide(key) => {
+            require_visible_approved(desk, key.clone())?
+            desk.hidden.insert(key.clone())
+            let _ = remove_rotation_entry(mut desk, key.clone())
+            match desk.on_air.clone() {
+                .Some(on_air) => if same_key(on_air.key.clone(), key.clone()) { set_on_air(mut desk, .None) }
+                .None => {}
+            }
+        }
+        .Unhide(key) => {
+            if desk.hidden.remove(key.clone()) {
+                ()
+            } else {
+                fail DeskError.NotHidden(key)
+            }
+        }
+        .Feature(key) => {
+            require_visible_approved(desk, key.clone())?
+            set_on_air(mut desk, .Some(OnAir { key, since: now, source: .Manual }))
+        }
+        .ClearOnAir => set_on_air(mut desk, .None),
+        .AddToRotation(key) => {
+            require_visible_approved(desk, key.clone())?
+            let already = false
+            for entry in desk.rotation {
+                if same_key(entry.clone(), key.clone()) { already = true }
+            }
+            if already {
+                fail DeskError.AlreadyInRotation(key.clone())
+            }
+            if desk.rotation.len() >= desk.config.rotation_capacity {
+                fail DeskError.RotationFull { capacity: desk.config.rotation_capacity }
+            }
+            desk.rotation.push(key)
+        }
+        .RemoveFromRotation(key) => {
+            if remove_rotation_entry(mut desk, key.clone()) {
+                ()
+            } else {
+                fail DeskError.NotInRotation(key)
+            }
+        }
+        .SetRole { operator, role } => {
+            match desk.operators.lookup(operator.clone()) {
+                .None => {
+                    if desk.operators.len() >= desk.config.max_operators {
+                        fail DeskError.OperatorLimit { capacity: desk.config.max_operators }
+                    }
+                }
+                .Some(existing) => {
+                    if existing == Role.Admin && role != Role.Admin {
+                        require_other_admin(desk, operator.clone())?
+                    }
+                }
+            }
+            desk.operators.insert(operator.clone(), role)
+        }
+        .RemoveOperator(operator) => {
+            match desk.operators.lookup(operator.clone()) {
+                .None => fail DeskError.UnknownOperator(operator.clone())
+                .Some(existing) => {
+                    if existing == Role.Admin {
+                        require_other_admin(desk, operator.clone())?
+                    }
+                }
+            }
+            let _ = desk.operators.remove(operator.clone())
+        }
+    }
+}
+
+priv fn require_visible_approved(desk: ModerationDesk, key: MessageKey) -> () fails { DeskError } {
+    let message = match desk.social.message(key.clone()) {
+        .Some(found) => found
+        .None => fail DeskError.Social(SocialError.MessageNotFound(key.clone()))
+    }
+    if !(message.moderation is .Approved) {
+        fail DeskError.NotApproved(key.clone())
+    }
+    if desk.hidden.contains(key.clone()) {
+        fail DeskError.Hidden(key.clone())
+    }
+}
+
+priv fn require_other_admin(desk: ModerationDesk, operator: OperatorId) -> () fails { DeskError } {
+    let found = false
+    for id in desk.operators.keys_view() {
+        if id.value != operator.value {
+            match desk.operators.lookup(id.clone()) {
+                .Some(role) => if role == Role.Admin { found = true }
+                .None => {}
+            }
+        }
+    }
+    if found { () } else { fail DeskError.LastAdmin(operator.clone()) }
+}
+
+/// Removes a rotation entry while keeping the cursor on the same next entry.
+priv fn remove_rotation_entry(mut desk: ModerationDesk, key: MessageKey) -> bool {
+    let index: Option<u64> = .None
+    let i: u64 = 0
+    while i < desk.rotation.len() {
+        if same_key(desk.rotation[i].clone(), key.clone()) {
+            index = .Some(i)
+            break
+        }
+        i += 1
+    }
+    match index {
+        .None => false
+        .Some(found) => {
+            let _ = std.Vec.try_remove(mut desk.rotation, found)
+            if found < desk.rotation_cursor { desk.rotation_cursor -= 1 }
+            if desk.rotation_cursor >= desk.rotation.len() { desk.rotation_cursor = 0 }
+            true
+        }
+    }
+}
+
+priv fn set_on_air(mut desk: ModerationDesk, on_air: Option<OnAir>) {
+    let changed: bool = match desk.on_air.clone() {
+        .None => match on_air {
+            .None => false
+            .Some(_) => true
+        }
+        .Some(current) => match on_air.clone() {
+            .Some(next) => !same_key(current.key.clone(), next.key.clone())
+            .None => true
+        }
+    }
+    desk.on_air = on_air.clone()
+    if changed {
+        if desk.on_air_generation == 18_446_744_073_709_551_615 {
+            desk.on_air_generation = 0
+        } else {
+            desk.on_air_generation += 1
+        }
+    }
+}
+
+priv fn record(
+    mut desk: ModerationDesk,
+    at: Timestamp,
+    actor: Actor,
+    action: AuditAction,
+    result: AuditResult,
+) {
+    if desk.audit.len() >= desk.config.audit_capacity {
+        let _ = std.Vec.try_remove(mut desk.audit, 0)
+        if desk.evicted_audit_entries < 18_446_744_073_709_551_615 {
+            desk.evicted_audit_entries += 1
+        }
+    }
+    let sequence = desk.next_sequence
+    if desk.next_sequence < 18_446_744_073_709_551_615 {
+        desk.next_sequence += 1
+    }
+    desk.audit.push(AuditEntry { sequence, at, actor: actor.clone(), action: action.clone(), result: result.clone() })
+}
+
+/// Maps one message source onto one typed title field.
+@derive(Eq, Show)
+pub struct TypedTitleBinding {
+    pub field: str
+    pub source: TitleSourceField
+    /// Text is truncated to this many Unicode scalar values.
+    pub max_chars: Option<u64>
+}
+
+@derive(Eq, Show)
+pub struct TypedTitleMapping {
+    pub bindings: Vec<TypedTitleBinding>
+}
+
+pub fn TypedTitleMapping.new() -> TypedTitleMapping {
+    TypedTitleMapping { bindings: Vec.new() }
+}
+
+@derive(Eq, Show)
+pub enum TitleMappingError {
+    /// CreatedAt maps to a number field and does not fit in i64.
+    TimestampOutOfRange { field: str, value: Timestamp }
+}
+
+@derive(Eq, Show)
+pub enum TitleSyncError {
+    Mapping(TitleMappingError)
+    Update(TitleUpdateError)
+}
+
+priv fn truncate_chars(text: str, max_chars: Option<u64>) -> str {
+    match max_chars {
+        .None => text.clone()
+        .Some(limit) => {
+            let out = ""
+            let count: u64 = 0
+            for code in text.chars() {
+                if count >= limit { break }
+                out.push(std.text.from_scalar(code))
+                count += 1
+            }
+            out
+        }
+    }
+}
+
+pub fn TypedTitleMapping.values(
+    mapping: TypedTitleMapping,
+    message: SocialMessage,
+) -> Vec<(str, TitleFieldValue)> fails { TitleMappingError } {
+    let out: Vec<(str, TitleFieldValue)> = Vec.new()
+    for binding in mapping.bindings {
+        match binding.source {
+            .CreatedAt => {
+                if message.created_at.ms > 9_223_372_036_854_775_807 {
+                    fail TitleMappingError.TimestampOutOfRange {
+                        field: binding.field.clone(),
+                        value: message.created_at,
+                    }
+                }
+                let number: i64 = message.created_at.ms.to_i64()
+                out.push((binding.field.clone(), TitleFieldValue.Number(number)))
+            }
+            source => {
+                let text: str = match source {
+                    .AuthorName => message.author_name.clone()
+                    .AuthorHandle => match message.author_handle.clone() {
+                        .Some(handle) => handle
+                        .None => ""
+                    }
+                    .Body => message.body.clone()
+                    .ProviderId => message.key.provider_id.as_str()
+                    .AccountId => message.key.account_id.as_str()
+                    .MessageId => message.key.message_id.as_str()
+                    .CreatedAt => ""
+                }
+                out.push((binding.field.clone(), TitleFieldValue.Text(truncate_chars(text, binding.max_chars))))
+            }
+        }
+    }
+    out
+}
+
+/// Values that clear every bound field: empty text, or zero for CreatedAt.
+pub fn TypedTitleMapping.cleared_values(mapping: TypedTitleMapping) -> Vec<(str, TitleFieldValue)> {
+    let out: Vec<(str, TitleFieldValue)> = Vec.new()
+    for binding in mapping.bindings {
+        let value: TitleFieldValue = match binding.source {
+            .CreatedAt => .Number(0)
+            _ => .Text("")
+        }
+        out.push((binding.field.clone(), value))
+    }
+    out
+}
+
+/// Typed field values for the on-air message, or cleared values when off air.
+pub fn ModerationDesk.on_air_fields(
+    desk: ModerationDesk,
+    mapping: TypedTitleMapping,
+) -> Vec<(str, TitleFieldValue)> fails { TitleMappingError } {
+    match desk.on_air_message() {
+        .Some(message) => mapping.values(message)?
+        .None => mapping.cleared_values()
+    }
+}
+
+/// Writes the on-air fields into a title scene at its current revision.
+pub fn ModerationDesk.apply_on_air_to_scene(
+    desk: ModerationDesk,
+    mapping: TypedTitleMapping,
+    mut scene: TitleScene,
+) -> u64 fails { TitleSyncError } {
+    let fields_result: Result<Vec<(str, TitleFieldValue)>, TitleMappingError> = try desk.on_air_fields(mapping)
+    let fields = match fields_result {
+        .Ok(value) => value
+        .Err(error) => fail TitleSyncError.Mapping(error)
+    }
+    let revision = scene.revision()
+    let update_result: Result<u64, TitleUpdateError> = try scene.update_fields(revision, fields)
+    match update_result {
+        .Ok(value) => value
+        .Err(error) => fail TitleSyncError.Update(error)
+    }
+}
+
+/// Diagnostic label for a desk error.
+pub fn DeskError.detail(error: DeskError) -> str {
+    match error.clone() {
+        .UnknownOperator(operator) => "unknown operator ${operator.value}"
+        .PermissionDenied { operator, role, required } =>
+            "operator ${operator.value} has role ${Role.token(role)}; ${Role.token(required)} is required"
+        .Social(social) => SocialError.detail(social)
+        .NotApproved(key) => "message is not approved: ${key.provider_id.value}/${key.account_id.value}/${key.message_id.value}"
+        .Hidden(key) => "message is hidden: ${key.provider_id.value}/${key.account_id.value}/${key.message_id.value}"
+        .NotHidden(key) => "message is not hidden: ${key.provider_id.value}/${key.account_id.value}/${key.message_id.value}"
+        .AlreadyInRotation(key) => "message is already in rotation: ${key.provider_id.value}/${key.account_id.value}/${key.message_id.value}"
+        .NotInRotation(key) => "message is not in rotation: ${key.provider_id.value}/${key.account_id.value}/${key.message_id.value}"
+        .RotationFull { capacity } => "rotation is full (capacity ${capacity})"
+        .AuthorNotBlocked => "author is not blocked"
+        .OperatorLimit { capacity } => "operator limit reached (capacity ${capacity})"
+        .LastAdmin(operator) => "operator ${operator.value} is the last admin"
+        .ClockRegression { last, now } => "time ${now.ms} precedes last observed time ${last.ms}"
+    }
+}
+
+pub fn Role.token(role: Role) -> str {
+    match role {
+        .Viewer => "viewer"
+        .Moderator => "moderator"
+        .Producer => "producer"
+        .Admin => "admin"
+    }
+}
+
+pub fn Role.from_token(token: str) -> Option<Role> {
+    if token == "viewer" { .Some(.Viewer) }
+    else if token == "moderator" { .Some(.Moderator) }
+    else if token == "producer" { .Some(.Producer) }
+    else if token == "admin" { .Some(.Admin) }
+    else { .None }
+}

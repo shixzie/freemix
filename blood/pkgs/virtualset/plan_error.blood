@@ -1,0 +1,45 @@
+namespace freemix.virtualset
+
+// Errors from virtual-camera moves, layer-stack planning, and preset recall.
+// Ported from crates/features/fm-virtual-set/src/plan_error.rs.
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PlanError {
+    ZeroDenominator
+    ArithmeticOverflow
+    PanOutOfRange(u64)
+    ZoomOutOfRange { value_permille: u64, minimum: u64, maximum: u64 }
+    TooFewEasingPoints(u64)
+    TooManyEasingPoints { actual: u64, maximum: u64 }
+    EasingEndpoints
+    EasingNotIncreasing(u64)
+    EasingValueOutOfRange(u64)
+    MoveTooLong { frames: u64, maximum: u64 }
+    EmptyStack
+    TooManyStackLayers { actual: u64, maximum: u64 }
+    TooManyTalentSlots { actual: u64, maximum: u64 }
+    MissingBackground
+    DuplicateStackLayer(LayerId)
+    DuplicateTalentSlot(TalentId)
+    DuplicateBandZOrder { z_order: i64, first: LayerId, second: LayerId }
+    InvalidSetRect(LayerId)
+    ParallaxOutOfRange(LayerId)
+    OpacityOutOfRange(LayerId)
+    HookOnBackground(LayerId)
+    ReflectionAxisInsideLayer(LayerId)
+    InvalidReflectionFade(LayerId)
+    ShadowOffsetOutOfRange(LayerId)
+    ShadowBlurTooLarge { layer_id: LayerId, radius_px: u64, maximum: u64 }
+    InvalidOutputSize { width: u64, height: u64 }
+    EmptyPresetName
+    PresetNameTooLong { bytes: u64, maximum: u64 }
+    DuplicatePreset(PresetId)
+    TooManyPresets(u64)
+    UnknownPreset(PresetId)
+    RecallInPast { requested: u64, earliest: u64 }
+    NonMonotonicFrame { requested: u64, last: u64 }
+}
+
+pub fn PlanError.message(e: PlanError) -> str {
+    "virtual-set plan error: ${std.text.show(e)}"
+}

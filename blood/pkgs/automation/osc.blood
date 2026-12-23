@@ -1,0 +1,708 @@
+namespace freemix.automation
+
+/// Hard upper bound for an encoded OSC packet.
+pub const MAX_OSC_PACKET_BYTES: u64 = 65_536
+/// The OSC "immediately" time tag.
+pub const OSC_TIME_TAG_IMMEDIATE: u64 = 1
+
+/// Bounds applied while decoding and encoding.
+@derive(Copy, Eq, Show, std.Json)
+pub struct OscLimits {
+    pub max_bundle_depth: u64
+    pub max_messages: u64
+    pub max_arguments: u64
+    pub max_string_bytes: u64
+}
+
+pub fn OscLimits.standard() -> OscLimits {
+    OscLimits {
+        max_bundle_depth: 4
+        max_messages: 128
+        max_arguments: 64
+        max_string_bytes: 1024
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum OscArg {
+    Int(i32)
+    Float(f32)
+    String(str)
+    Blob(Vec<u8>)
+    True
+    False
+    Nil
+}
+
+pub fn OscArg.tag(arg: OscArg) -> u8 {
+    match arg {
+        .Int(_) => 'i'
+        .Float(_) => 'f'
+        .String(_) => 's'
+        .Blob(_) => 'b'
+        .True => 'T'
+        .False => 'F'
+        .Nil => 'N'
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OscMessage {
+    pub address: str
+    pub args: Vec<OscArg>
+}
+
+pub fn OscMessage.new(address: str, args: Vec<OscArg>) -> OscMessage {
+    OscMessage { address: address.clone(), args: args.clone() }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OscBundle {
+    /// NTP-format time tag; carried verbatim.
+    pub time_tag: u64
+    pub elements: Vec<OscPacket>
+}
+
+@derive(Eq, Show, std.Json)
+pub enum OscPacket {
+    Message(OscMessage)
+    Bundle(OscBundle)
+}
+
+@derive(Eq, Show, std.Json)
+pub enum OscError {
+    EmptyPacket
+    PacketTooLarge { len: u64, limit: u64 }
+    Misaligned { len: u64 }
+    Truncated
+    InvalidString
+    StringTooLong { limit: u64 }
+    InvalidAddress { address: str }
+    InvalidPattern { pattern: str }
+    MissingTypeTags
+    UnsupportedTypeTag { tag: u8 }
+    InvalidBlobPadding
+    InvalidElementSize { size: i32 }
+    TrailingBytes
+    BundleTooDeep { limit: u64 }
+    TooManyMessages { limit: u64 }
+    TooManyArguments { limit: u64 }
+    UnsupportedControlArgument { tag: u8 }
+    NonFiniteArgument
+}
+
+priv fn padded_len(len: u64) -> u64 {
+    ((len + 3) / 4) * 4
+}
+
+priv fn is_reserved_address_byte(b: u8) -> bool {
+    b == '#' || b == '*' || b == ',' || b == '/' || b == '?' || b == '[' || b == ']' || b == '{' || b == '}'
+}
+
+/// Validates a concrete OSC address.
+pub fn validate_osc_address(address: str) -> () fails { OscError } {
+    let bytes: [u8] = address
+    if bytes.len() == 0 || bytes[0] != '/' {
+        fail OscError.InvalidAddress { address: address.clone() }
+    }
+    let seg_start: u64 = 1
+    let i: u64 = 1
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == '/' {
+            if i == seg_start {
+                fail OscError.InvalidAddress { address: address.clone() }
+            }
+            seg_start = i + 1
+        } else {
+            let b = bytes[i]
+            if b < 33 || b > 126 || is_reserved_address_byte(b) {
+                fail OscError.InvalidAddress { address: address.clone() }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn find_byte_in(bytes: [u8], from: u64, target: u8) -> Option<u64> {
+    let i = from
+    while i < bytes.len() {
+        if bytes[i] == target { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub enum OscPatternToken {
+    Literal(u8)
+    AnyOne
+    AnyRun
+    Class { negated: bool, ranges: Vec<(u8, u8)> }
+    Alternatives { choices: Vec<Vec<u8>> }
+}
+
+priv fn tokenize_part(part: str) -> Option<Vec<OscPatternToken>> {
+    let bytes: [u8] = part
+    if bytes.len() == 0 { return .None }
+    let tokens: Vec<OscPatternToken> = []
+    let index: u64 = 0
+    while index < bytes.len() {
+        let b = bytes[index]
+        if b < 33 || b > 126 || b == '#' || b == ',' || b == ']' || b == '}' {
+            return .None
+        }
+        index += 1
+        if b == '?' {
+            tokens.push(.AnyOne)
+        } else if b == '*' {
+            tokens.push(.AnyRun)
+        } else if b == '[' {
+            let close = find_byte_in(bytes, index, ']')?
+            let body_start = index
+            let body_end = close
+            index = close + 1
+            let start = body_start
+            let negated = false
+            if start < body_end && bytes[start] == '!' {
+                negated = true
+                start += 1
+            }
+            if start >= body_end { return .None }
+            let ranges: Vec<(u8, u8)> = []
+            let at = start
+            while at < body_end {
+                if at + 2 < body_end && bytes[at + 1] == '-' {
+                    if bytes[at] > bytes[at + 2] { return .None }
+                    ranges.push((bytes[at], bytes[at + 2]))
+                    at += 3
+                } else {
+                    ranges.push((bytes[at], bytes[at]))
+                    at += 1
+                }
+            }
+            tokens.push(.Class { negated, ranges })
+        } else if b == '{' {
+            let close = find_byte_in(bytes, index, '}')?
+            let body_start = index
+            let body_end = close
+            index = close + 1
+            if body_start == body_end { return .None }
+            let choices: Vec<Vec<u8>> = []
+            let current: Vec<u8> = []
+            let at = body_start
+            while at < body_end {
+                let c = bytes[at]
+                if c == '{' || c == '[' || c == '*' || c == '?' { return .None }
+                if c == ',' {
+                    if current.is_empty() { return .None }
+                    choices.push(current.clone())
+                    current.clear()
+                } else {
+                    current.push(c)
+                }
+                at += 1
+            }
+            if current.is_empty() { return .None }
+            choices.push(current.clone())
+            tokens.push(.Alternatives { choices })
+        } else {
+            tokens.push(.Literal(b))
+        }
+    }
+    .Some(tokens)
+}
+
+/// Validates an OSC address pattern.
+pub fn validate_osc_pattern(pattern: str) -> () fails { OscError } {
+    let bytes: [u8] = pattern
+    if bytes.len() == 0 || bytes[0] != '/' {
+        fail OscError.InvalidPattern { pattern: pattern.clone() }
+    }
+    let seg_start: u64 = 1
+    let i: u64 = 1
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == '/' {
+            if i == seg_start {
+                fail OscError.InvalidPattern { pattern: pattern.clone() }
+            }
+            match tokenize_part(pattern[seg_start..i]) {
+                .Some(_) => {}
+                .None => fail OscError.InvalidPattern { pattern: pattern.clone() }
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------- encoding
+
+priv fn write_string(text: str, limit: u64, mut out: Vec<u8>) -> () fails { OscError } {
+    let bytes: [u8] = text
+    if bytes.len() > limit {
+        fail OscError.StringTooLong { limit }
+    }
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] > 127 || bytes[i] == 0 {
+            fail OscError.InvalidString
+        }
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    let padded = padded_len(bytes.len() + 1)
+    let added = bytes.len()
+    while added < padded {
+        out.push_byte(0)
+        added += 1
+    }
+}
+
+@derive(Copy)
+priv struct OscEncoderCount { pub count: u64 }
+
+priv fn encode_osc_message(message: OscMessage, limits: OscLimits, mut out: Vec<u8>) -> () fails { OscError } {
+    validate_osc_pattern(message.address)?
+    if message.args.len() > limits.max_arguments {
+        fail OscError.TooManyArguments { limit: limits.max_arguments }
+    }
+    write_string(message.address, limits.max_string_bytes, mut out)?
+    let tags = ","
+    let i: u64 = 0
+    while i < message.args.len() {
+        tags.push_byte(message.args[i].tag())
+        i += 1
+    }
+    write_string(tags, MAX_OSC_PACKET_BYTES, mut out)?
+    let j: u64 = 0
+    while j < message.args.len() {
+        let arg = message.args[j]
+        match arg {
+            .Int(value) => out.push_u32_be(value.to_u32())
+            .Float(value) => out.push_u32_be(value.to_bits())
+            .String(text) => write_string(text, limits.max_string_bytes, mut out)?
+            .Blob(data) => {
+                if data.len() > MAX_OSC_PACKET_BYTES {
+                    fail OscError.PacketTooLarge { len: data.len(), limit: MAX_OSC_PACKET_BYTES }
+                }
+                out.push_u32_be(data.len().to_u32())
+                let k: u64 = 0
+                while k < data.len() {
+                    out.push_byte(data[k])
+                    k += 1
+                }
+                let padded = padded_len(data.len())
+                let added = data.len()
+                while added < padded {
+                    out.push_byte(0)
+                    added += 1
+                }
+            }
+            .True | .False | .Nil => {}
+        }
+        if out.len() > MAX_OSC_PACKET_BYTES {
+            fail OscError.PacketTooLarge { len: out.len(), limit: MAX_OSC_PACKET_BYTES }
+        }
+        j += 1
+    }
+}
+
+priv fn encode_osc_element(packet: OscPacket, depth: u64, limits: OscLimits, mut count: OscEncoderCount, mut out: Vec<u8>) -> () fails { OscError } {
+    match packet {
+        .Message(message) => {
+            count.count += 1
+            if count.count > limits.max_messages {
+                fail OscError.TooManyMessages { limit: limits.max_messages }
+            }
+            encode_osc_message(message, limits, mut out)?
+        }
+        .Bundle(bundle) => {
+            if depth >= limits.max_bundle_depth {
+                fail OscError.BundleTooDeep { limit: limits.max_bundle_depth }
+            }
+            write_string("#bundle", 128, mut out)?
+            out.push_u64_be(bundle.time_tag)
+            let i: u64 = 0
+            while i < bundle.elements.len() {
+                let size_at = out.len()
+                out.push_u32_be(0)
+                encode_osc_element(bundle.elements[i], depth + 1, limits, mut count, mut out)?
+                let size = out.len() - size_at - 4
+                if size > MAX_OSC_PACKET_BYTES {
+                    fail OscError.PacketTooLarge { len: out.len(), limit: MAX_OSC_PACKET_BYTES }
+                }
+                out.put_u32_be(size_at, size.to_u32())
+                i += 1
+            }
+        }
+    }
+}
+
+/// Encodes one OSC packet with exact 4-byte alignment.
+pub fn encode_osc_packet(packet: OscPacket, limits: OscLimits) -> Vec<u8> fails { OscError } {
+    let out: Vec<u8> = []
+    let count = OscEncoderCount { count: 0 }
+    encode_osc_element(packet, 0, limits, mut count, mut out)?
+    check_packet_len(out.len())?
+    out
+}
+
+// ---------------------------------------------------------------- decoding
+
+priv fn check_packet_len(len: u64) -> () fails { OscError } {
+    if len == 0 { fail OscError.EmptyPacket }
+    if len > MAX_OSC_PACKET_BYTES {
+        fail OscError.PacketTooLarge { len, limit: MAX_OSC_PACKET_BYTES }
+    }
+    if len % 4 != 0 { fail OscError.Misaligned { len } }
+}
+
+@derive(Copy)
+priv struct OscReader { pub pos: u64 }
+
+priv fn OscReader.remaining(r: OscReader, bytes: [u8]) -> u64 {
+    bytes.len() - r.pos
+}
+
+priv fn OscReader.word(mut r: OscReader, bytes: [u8]) -> [u8; 4] fails { OscError } {
+    if r.remaining(bytes) < 4 { fail OscError.Truncated }
+    let w = [bytes[r.pos], bytes[r.pos + 1], bytes[r.pos + 2], bytes[r.pos + 3]]
+    r.pos += 4
+    w
+}
+
+priv fn OscReader.u16_be(mut r: OscReader, bytes: [u8]) -> u16 fails { OscError } {
+    let w = r.word(bytes)?
+    (w[0].to_u16() << 8) | w[1].to_u16()
+}
+
+priv fn OscReader.u32_be(mut r: OscReader, bytes: [u8]) -> u32 fails { OscError } {
+    let w = r.word(bytes)?
+    be_u32(w[0], w[1], w[2], w[3])
+}
+
+priv fn OscReader.u64_be(mut r: OscReader, bytes: [u8]) -> u64 fails { OscError } {
+    let hi = r.u32_be(bytes)?
+    let lo = r.u32_be(bytes)?
+    (hi.to_u64() << 32) | lo.to_u64()
+}
+
+priv fn be_u32(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+    (b0.to_u32() << 24) | (b1.to_u32() << 16) | (b2.to_u32() << 8) | b3.to_u32()
+}
+
+priv fn OscReader.string(mut r: OscReader, bytes: [u8], limit: u64) -> str fails { OscError } {
+    let start = r.pos
+    if start >= bytes.len() { fail OscError.Truncated }
+    let end = start
+    let found = false
+    while end < bytes.len() {
+        if bytes[end] == 0 {
+            found = true
+            break
+        }
+        end += 1
+    }
+    if !found { fail OscError.InvalidString }
+    let len = end - start
+    if len > limit { fail OscError.StringTooLong { limit } }
+    let padded = padded_len(len + 1)
+    if bytes.len() - start < padded { fail OscError.Truncated }
+    let i: u64 = 0
+    while i < len {
+        if bytes[start + i] > 127 {
+            fail OscError.InvalidString
+        }
+        i += 1
+    }
+    let p = len + 1
+    let k = p
+    while k < padded {
+        if bytes[start + k] != 0 {
+            fail OscError.InvalidString
+        }
+        k += 1
+    }
+    let text = ""
+    let j: u64 = 0
+    while j < len {
+        text.push_byte(bytes[start + j])
+        j += 1
+    }
+    r.pos = start + padded
+    text
+}
+
+@derive(Copy)
+priv struct OscDecodeCount { pub count: u64 }
+
+priv fn decode_osc_message(bytes: [u8], limits: OscLimits) -> OscMessage fails { OscError } {
+    let r = OscReader { pos: 0 }
+    let address = r.string(bytes, limits.max_string_bytes)?
+    validate_osc_pattern(address)?
+    if r.remaining(bytes) == 0 {
+        fail OscError.MissingTypeTags
+    }
+    let tags = r.string(bytes, limits.max_string_bytes)?
+    let tbytes: [u8] = tags
+    if tbytes.len() == 0 || tbytes[0] != ',' {
+        fail OscError.MissingTypeTags
+    }
+    if tbytes.len() - 1 > limits.max_arguments {
+        fail OscError.TooManyArguments { limit: limits.max_arguments }
+    }
+    let args: Vec<OscArg> = []
+    let i: u64 = 1
+    while i < tbytes.len() {
+        let tag = tbytes[i]
+        if tag == 'i' {
+            let raw = r.u32_be(bytes)?
+            args.push(.Int(raw.to_i32()))
+        } else if tag == 'f' {
+            let raw = r.u32_be(bytes)?
+            args.push(.Float(std.f32.from_bits(raw)))
+        } else if tag == 's' {
+            let text = r.string(bytes, limits.max_string_bytes)?
+            args.push(.String(text))
+        } else if tag == 'b' {
+            let raw = r.u32_be(bytes)?
+            let size = raw.to_i32()
+            if size < 0 { fail OscError.InvalidElementSize { size } }
+            let len = size.to_u64()
+            let padded = padded_len(len)
+            if r.remaining(bytes) < padded { fail OscError.Truncated }
+            let start = r.pos
+            let data: Vec<u8> = []
+            let k: u64 = 0
+            while k < len {
+                data.push(bytes[start + k])
+                k += 1
+            }
+            let p = len
+            let total = padded
+            while p < total {
+                if bytes[start + p] != 0 { fail OscError.InvalidBlobPadding }
+                p += 1
+            }
+            r.pos = start + padded
+            args.push(.Blob(data))
+        } else if tag == 'T' {
+            args.push(.True)
+        } else if tag == 'F' {
+            args.push(.False)
+        } else if tag == 'N' {
+            args.push(.Nil)
+        } else {
+            fail OscError.UnsupportedTypeTag { tag }
+        }
+        i += 1
+    }
+    if r.remaining(bytes) != 0 {
+        fail OscError.TrailingBytes
+    }
+    OscMessage { address, args }
+}
+
+priv fn starts_with_bundle(bytes: [u8]) -> bool {
+    if bytes.len() < 8 { return false }
+    bytes[0] == '#' && bytes[1] == 'b' && bytes[2] == 'u' && bytes[3] == 'n'
+        && bytes[4] == 'd' && bytes[5] == 'l' && bytes[6] == 'e' && bytes[7] == 0
+}
+
+priv fn decode_osc_element(bytes: [u8], depth: u64, limits: OscLimits, mut count: OscDecodeCount) -> OscPacket fails { OscError } {
+    if starts_with_bundle(bytes) {
+        if depth >= limits.max_bundle_depth {
+            fail OscError.BundleTooDeep { limit: limits.max_bundle_depth }
+        }
+        let r = OscReader { pos: 8 }
+        let time_tag = r.u64_be(bytes)?
+        let elements: Vec<OscPacket> = []
+        while r.remaining(bytes) > 0 {
+            let raw = r.u32_be(bytes)?
+            let size = raw.to_i32()
+            if size <= 0 || raw % 4 != 0 || raw.to_u64() > r.remaining(bytes) {
+                fail OscError.InvalidElementSize { size }
+            }
+            let len = raw.to_u64()
+            let start = r.pos
+            let sub = bytes[start..start + len]
+            let element = decode_osc_element(sub, depth + 1, limits, mut count)?
+            r.pos = start + len
+            elements.push(element)
+        }
+        return .Bundle(OscBundle { time_tag, elements })
+    }
+    count.count += 1
+    if count.count > limits.max_messages {
+        fail OscError.TooManyMessages { limit: limits.max_messages }
+    }
+    .Message(decode_osc_message(bytes, limits)?)
+}
+
+/// Decodes one OSC packet (message or bundle).
+pub fn decode_osc_packet(bytes: [u8], limits: OscLimits) -> OscPacket fails { OscError } {
+    check_packet_len(bytes.len())?
+    let count = OscDecodeCount { count: 0 }
+    decode_osc_element(bytes, 0, limits, mut count)?
+}
+
+// ------------------------------------------------------- address patterns
+
+priv fn token_matches(tokens: Vec<OscPatternToken>, text: [u8]) -> bool {
+    let current: Vec<bool> = []
+    let i: u64 = 0
+    while i <= text.len() {
+        current.push(i == 0)
+        i += 1
+    }
+    let ti: u64 = 0
+    while ti < tokens.len() {
+        let next: Vec<bool> = []
+        let k: u64 = 0
+        while k <= text.len() { next.push(false); k += 1 }
+        let token = tokens[ti]
+        let pos: u64 = 0
+        while pos <= text.len() {
+            if current[pos] {
+                match token {
+                    .Literal(byte) => {
+                        if pos < text.len() && text[pos] == byte { next[pos + 1] = true }
+                    }
+                    .AnyOne => {
+                        if pos < text.len() { next[pos + 1] = true }
+                    }
+                    .AnyRun => {
+                        let q = pos
+                        while q <= text.len() { next[q] = true; q += 1 }
+                    }
+                    .Class { negated, ranges } => {
+                        if pos < text.len() {
+                            let byte = text[pos]
+                            let inside = false
+                            let ri: u64 = 0
+                            while ri < ranges.len() {
+                                let range = ranges[ri]
+                                if byte >= range.0 && byte <= range.1 { inside = true }
+                                ri += 1
+                            }
+                            if inside != negated { next[pos + 1] = true }
+                        }
+                    }
+                    .Alternatives { choices } => {
+                        let ci: u64 = 0
+                        while ci < choices.len() {
+                            let choice = choices[ci]
+                            if pos + choice.len() <= text.len() {
+                                let equal = true
+                                let cj: u64 = 0
+                                while cj < choice.len() {
+                                    if text[pos + cj] != choice[cj] { equal = false }
+                                    cj += 1
+                                }
+                                if equal { next[pos + choice.len()] = true }
+                            }
+                            ci += 1
+                        }
+                    }
+                }
+            }
+            pos += 1
+        }
+        let any = false
+        let n: u64 = 0
+        while n < next.len() {
+            if next[n] { any = true }
+            n += 1
+        }
+        if !any { return false }
+        current.clear()
+        let c: u64 = 0
+        while c < next.len() { current.push(next[c]); c += 1 }
+        ti += 1
+    }
+    current[text.len()]
+}
+
+priv fn count_parts(bytes: [u8]) -> u64 {
+    let count: u64 = 1
+    let i: u64 = 1
+    while i < bytes.len() {
+        if bytes[i] == '/' { count += 1 }
+        i += 1
+    }
+    count
+}
+
+priv fn part_range(bytes: [u8], index: u64) -> (u64, u64) {
+    let current: u64 = 0
+    let start: u64 = 1
+    let i: u64 = 1
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == '/' {
+            if current == index { return (start, i) }
+            current += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    (bytes.len(), bytes.len())
+}
+
+/// Reports whether an OSC address pattern matches a concrete address.
+pub fn osc_address_matches(pattern: str, address: str) -> bool fails { OscError } {
+    validate_osc_pattern(pattern)?
+    validate_osc_address(address)?
+    let pbytes: [u8] = pattern
+    let abytes: [u8] = address
+    if count_parts(pbytes) != count_parts(abytes) { return false }
+    let i: u64 = 0
+    let count = count_parts(pbytes)
+    while i < count {
+        let pr = part_range(pbytes, i)
+        let ar = part_range(abytes, i)
+        let tokens = match tokenize_part(pattern[pr.0..pr.1]) {
+            .Some(tokens) => tokens,
+            .None => fail OscError.InvalidPattern { pattern: pattern.clone() }
+        }
+        let text = abytes[ar.0..ar.1]
+        if !token_matches(tokens, text) { return false }
+        i += 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------- controls
+
+priv fn collect_osc_events(packet: OscPacket, mut events: Vec<ControlEvent>) -> () fails { OscError } {
+    match packet {
+        .Bundle(bundle) => {
+            let i: u64 = 0
+            while i < bundle.elements.len() {
+                collect_osc_events(bundle.elements[i], mut events)?
+                i += 1
+            }
+        }
+        .Message(message) => {
+            let value: ControlValue = if message.args.len() == 0 {
+                ControlValue.Button { pressed: true, velocity: 127 }
+            } else {
+                match message.args[0] {
+                    .True => ControlValue.Button { pressed: true, velocity: 127 }
+                    .False => ControlValue.Button { pressed: false, velocity: 0 }
+                    .Int(v) => ControlValue.Integer { value: v }
+                    .Float(v) => if v.is_finite() { ControlValue.Float { value: v } } else { fail OscError.NonFiniteArgument }
+                    .Nil => ControlValue.Button { pressed: false, velocity: 0 }
+                    other => { let tag = other.tag(); fail OscError.UnsupportedControlArgument { tag } }
+                }
+            }
+            events.push(ControlEvent { control: .Osc { address: message.address.clone() }, value })
+        }
+    }
+}
+
+/// Flattens a packet depth-first into control events, one per message.
+pub fn osc_control_events(packet: OscPacket) -> Vec<ControlEvent> fails { OscError } {
+    let events: Vec<ControlEvent> = []
+    collect_osc_events(packet, mut events)?
+    events
+}

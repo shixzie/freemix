@@ -1,0 +1,9 @@
+Package {
+    name: "freemix.plugin_api"
+    deps: [
+        Dep { name: "freemix.capabilities" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

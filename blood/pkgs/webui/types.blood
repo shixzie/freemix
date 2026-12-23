@@ -1,0 +1,588 @@
+namespace freemix.webui
+
+// Core transport-free vocabulary for the FreeMix semantic web control surface.
+// Ported from apps/freemix-web/src/lib.rs and the session/connection types the
+// web models consume. Everything in this package is pure: no filesystem,
+// sockets, clocks, threads, or host services.
+
+pub const OPERATOR_PREVIEW_PERMISSION: str = "select_preview"
+pub const OPERATOR_TRANSITION_PERMISSION: str = "transition"
+pub const OPERATOR_AUDIO_PERMISSION: str = "control_audio"
+pub const OPERATOR_EDIT_PERMISSION: str = "edit_project"
+pub const TITLE_EDIT_PERMISSION: str = "edit_project"
+pub const TITLE_AIR_PERMISSION: str = "transition"
+
+pub const PROTOCOL_MAJOR: u32 = 2
+pub const PROTOCOL_MINOR: u32 = 197
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum Role {
+    Viewer
+    Graphics
+    Audio
+    Replay
+    Operator
+    Admin
+}
+
+pub fn Role.slug(role: Role) -> str {
+    match role {
+        .Viewer => "viewer"
+        .Graphics => "graphics"
+        .Audio => "audio"
+        .Replay => "replay"
+        .Operator => "operator"
+        .Admin => "admin"
+    }
+}
+
+pub fn Role.from_slug(slug: str) -> Option<Role> {
+    match slug {
+        "viewer" => .Some(.Viewer)
+        "graphics" => .Some(.Graphics)
+        "audio" => .Some(.Audio)
+        "replay" => .Some(.Replay)
+        "operator" => .Some(.Operator)
+        "admin" => .Some(.Admin)
+        _ => .None
+    }
+}
+
+/// A semantic panel that can appear in a role-scoped route.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum Panel {
+    Program
+    Preview
+    Transition
+    Graphics
+    Audio
+    Replay
+    Administration
+}
+
+pub fn Panel.slug(panel: Panel) -> str {
+    match panel {
+        .Program => "program"
+        .Preview => "preview"
+        .Transition => "transition"
+        .Graphics => "graphics"
+        .Audio => "audio"
+        .Replay => "replay"
+        .Administration => "administration"
+    }
+}
+
+pub fn Panel.accessibility_label(panel: Panel) -> str {
+    match panel {
+        .Program => "Program output"
+        .Preview => "Preview output"
+        .Transition => "Transition controls"
+        .Graphics => "Graphics controls"
+        .Audio => "Audio controls"
+        .Replay => "Replay controls"
+        .Administration => "Administration controls"
+    }
+}
+
+/// Whether a granted role may include this panel in its control surface.
+pub fn Panel.is_available_to(panel: Panel, role: Role) -> bool {
+    if role == .Admin {
+        return true
+    }
+    match panel {
+        .Program | .Preview => true
+        .Transition => role == .Operator
+        .Graphics => role == .Graphics
+        .Audio => role == .Audio
+        .Replay => role == .Replay
+        .Administration => false
+    }
+}
+
+pub fn Panel.from_slug(slug: str) -> Option<Panel> {
+    match slug {
+        "program" => .Some(.Program)
+        "preview" => .Some(.Preview)
+        "transition" => .Some(.Transition)
+        "graphics" => .Some(.Graphics)
+        "audio" => .Some(.Audio)
+        "replay" => .Some(.Replay)
+        "administration" => .Some(.Administration)
+        _ => .None
+    }
+}
+
+/// A role-scoped semantic route.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Route {
+    pub role: Role
+    pub panel: Panel
+}
+
+/// Failure to resolve a role-scoped panel route.
+@derive(Copy, Eq, Show, std.Json)
+pub enum RouteError {
+    InvalidShape
+    UnknownRole
+    UnknownPanel
+    PanelUnavailable
+}
+
+pub fn RouteError.message(error: RouteError) -> str {
+    match error {
+        .InvalidShape => "route must have the form /<role>/<panel>"
+        .UnknownRole => "route contains an unknown role"
+        .UnknownPanel => "route contains an unknown panel"
+        .PanelUnavailable => "panel is unavailable to this role"
+    }
+}
+
+pub fn Route.new(role: Role, panel: Panel) -> Route fails { RouteError } {
+    if panel.is_available_to(role) {
+        Route { role, panel }
+    } else {
+        fail RouteError.PanelUnavailable
+    }
+}
+
+pub fn Route.parse(path: str) -> Route fails { RouteError } {
+    if !path.starts_with("/") { fail RouteError.InvalidShape }
+    let body: str = path[1..path.len()].clone()
+    if body.len() == 0 { fail RouteError.InvalidShape }
+    let first: u64 = 0
+    let second: u64 = 0
+    let found_first: bool = false
+    let found_second: bool = false
+    for i in 0..body.len() {
+        if std.text.byte(body, i) == '/' {
+            if !found_first {
+                first = i
+                found_first = true
+            } else if !found_second {
+                second = i
+                found_second = true
+            } else {
+                fail RouteError.InvalidShape
+            }
+        }
+    }
+    if !found_first || found_second { fail RouteError.InvalidShape }
+    let role_part: str = body[0..first].clone()
+    let panel_part: str = body[first + 1..body.len()].clone()
+    let role = match Role.from_slug(role_part) {
+        .Some(role) => role,
+        .None => fail RouteError.UnknownRole,
+    }
+    let panel = match Panel.from_slug(panel_part) {
+        .Some(panel) => panel,
+        .None => fail RouteError.UnknownPanel,
+    }
+    Route.new(role, panel)?
+}
+
+pub fn Route.path(route: Route) -> str {
+    "/${route.role.slug()}/${route.panel.slug()}"
+}
+
+/// Why a connection endpoint was rejected.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ConnectionUrlError {
+    UnsupportedScheme
+    MissingAuthority
+    InvalidAuthority
+    InvalidPort
+    Credentials
+    Fragment
+    Whitespace
+}
+
+pub fn ConnectionUrlError.message(error: ConnectionUrlError) -> str {
+    match error {
+        .UnsupportedScheme => "connection URL must start with ws:// or wss://"
+        .MissingAuthority => "connection URL must include a host"
+        .InvalidAuthority => "connection URL has an invalid host"
+        .InvalidPort => "connection URL has an invalid port"
+        .Credentials => "connection URL must not include credentials"
+        .Fragment => "connection URL must not include a fragment"
+        .Whitespace => "connection URL must not include whitespace"
+    }
+}
+
+/// A validated WebSocket endpoint string owned by the control shell.
+@derive(Eq, Show, std.Json)
+pub struct ConnectionUrl {
+    pub value: str
+}
+
+pub fn ConnectionUrl.parse(value: str) -> ConnectionUrl fails { ConnectionUrlError } {
+    let remainder: str = ""
+    if value.starts_with("ws://") {
+        remainder = value[5..value.len()].clone()
+    } else if value.starts_with("wss://") {
+        remainder = value[6..value.len()].clone()
+    } else {
+        fail ConnectionUrlError.UnsupportedScheme
+    }
+    if remainder.len() == 0 { fail ConnectionUrlError.MissingAuthority }
+    for i in 0..value.len() {
+        let byte = std.text.byte(value, i)
+        if byte <= 0x20 || byte == 0x7F { fail ConnectionUrlError.Whitespace }
+    }
+    if value.contains("#") { fail ConnectionUrlError.Fragment }
+    if remainder.contains("\\") { fail ConnectionUrlError.InvalidAuthority }
+    let authority_end: u64 = remainder.len()
+    for i in 0..remainder.len() {
+        let b = std.text.byte(remainder, i)
+        if b == '/' || b == '?' {
+            authority_end = i
+            break
+        }
+    }
+    let authority: str = remainder[0..authority_end].clone()
+    validate_authority(authority)?
+    ConnectionUrl { value: value.clone() }
+}
+
+pub fn ConnectionUrl.as_str(url: ConnectionUrl) -> str {
+    url.value.clone()
+}
+
+priv fn validate_authority(authority: str) -> () fails { ConnectionUrlError } {
+    if authority.len() == 0 { fail ConnectionUrlError.MissingAuthority }
+    if authority.contains("@") { fail ConnectionUrlError.Credentials }
+    if authority.starts_with("[") {
+        let closing: u64 = 0
+        let found: bool = false
+        for i in 1..authority.len() {
+            if std.text.byte(authority, i) == ']' {
+                closing = i
+                found = true
+                break
+            }
+        }
+        if !found || closing == 1 { fail ConnectionUrlError.InvalidAuthority }
+        let host: str = authority[1..closing].clone()
+        if !valid_ipv6(host) { fail ConnectionUrlError.InvalidAuthority }
+        if closing + 1 < authority.len() {
+            if std.text.byte(authority, closing + 1) != ':' {
+                fail ConnectionUrlError.InvalidAuthority
+            }
+            let port: str = authority[closing + 2..authority.len()].clone()
+            validate_port(port)?
+        }
+        return
+    }
+    let colon: u64 = 0
+    let has_colon: bool = false
+    for i in 0..authority.len() {
+        if std.text.byte(authority, i) == ':' {
+            colon = i
+            has_colon = true
+            break
+        }
+    }
+    let host: str = if has_colon {
+        authority[0..colon].clone()
+    } else {
+        authority.clone()
+    }
+    if host.len() == 0
+        || host.starts_with(".")
+        || host.starts_with("-")
+        || host.ends_with(".")
+        || host.ends_with("-")
+    {
+        fail ConnectionUrlError.InvalidAuthority
+    }
+    for i in 0..host.len() {
+        let b = std.text.byte(host, i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '-'
+        if !ok { fail ConnectionUrlError.InvalidAuthority }
+    }
+    if has_colon {
+        let port: str = authority[colon + 1..authority.len()].clone()
+        validate_port(port)?
+    }
+}
+
+priv fn validate_port(port: str) -> () fails { ConnectionUrlError } {
+    if port.len() == 0 { fail ConnectionUrlError.InvalidPort }
+    let value: u64 = 0
+    for i in 0..port.len() {
+        let b = std.text.byte(port, i)
+        if b < '0' || b > '9' { fail ConnectionUrlError.InvalidPort }
+        value = value * 10 + (b - '0').to_u64()
+        if value > 65535 { fail ConnectionUrlError.InvalidPort }
+    }
+    if value == 0 { fail ConnectionUrlError.InvalidPort }
+}
+
+/// Validates an IPv6 literal the way `std::net::Ipv6Addr` accepts it:
+/// hex groups, one optional `::`, and an optional dotted-quad tail.
+pub fn valid_ipv6(text: str) -> bool {
+    if text.len() == 0 { return false }
+    let double_colon: u64 = 0
+    let doubles: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        if b == ':' {
+            if i + 1 < text.len() && std.text.byte(text, i + 1) == ':' {
+                doubles += 1
+                if doubles > 1 { return false }
+                double_colon = i
+                i += 2
+                continue
+            }
+        }
+        i += 1
+    }
+    let parts = split_colons(text)
+    let group_count: u64 = 0
+    let saw_ipv4: bool = false
+    for part in parts {
+        if part.len() == 0 {
+            // Empty parts are allowed only as the artifacts of a leading or
+            // trailing `::` compression.
+            continue
+        }
+        if part.contains(".") {
+            if saw_ipv4 { return false }
+            saw_ipv4 = true
+            if !valid_ipv4(part) { return false }
+            group_count += 2
+        } else {
+            if saw_ipv4 { return false }
+            if part.len() > 4 { return false }
+            for j in 0..part.len() {
+                if !is_hex_byte(std.text.byte(part, j)) { return false }
+            }
+            group_count += 1
+        }
+    }
+    if doubles == 1 {
+        group_count < 8
+    } else {
+        group_count == 8
+    }
+}
+
+priv fn split_colons(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if std.text.byte(text, i) == ':' {
+            out.push(text[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(text[start..text.len()].clone())
+    out
+}
+
+priv fn valid_ipv4(text: str) -> bool {
+    let octets: u64 = 0
+    let value: u64 = 0
+    let digits: u64 = 0
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if b == '.' {
+            if digits == 0 || value > 255 { return false }
+            octets += 1
+            value = 0
+            digits = 0
+        } else if b >= '0' && b <= '9' {
+            digits += 1
+            value = value * 10 + (b - '0').to_u64()
+            if value > 255 { return false }
+        } else {
+            return false
+        }
+    }
+    if digits == 0 || value > 255 { return false }
+    octets += 1
+    octets == 4
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Complete transport-independent settings selected by the web connection form.
+@derive(Eq, Show, std.Json)
+pub struct WebClientConfig {
+    pub connection_url: ConnectionUrl
+    pub desired_role: Role
+    pub client_id: str
+    pub project_id: u64
+    pub client_type: str
+    pub build: str
+}
+
+pub fn WebClientConfig.default() -> WebClientConfig {
+    WebClientConfig {
+        connection_url: ConnectionUrl { value: "ws://localhost:9000/ws" },
+        desired_role: .Operator,
+        client_id: "web-console-1",
+        project_id: 1,
+        client_type: "web",
+        build: "freemix-web 0.1.0",
+    }
+}
+
+pub fn WebClientConfig.new(
+    connection_url: str,
+    desired_role: Role,
+    client_id: str,
+    project_id: u64,
+) -> WebClientConfig fails { ConnectionUrlError } {
+    WebClientConfig {
+        connection_url: ConnectionUrl.parse(connection_url)?,
+        desired_role,
+        client_id: client_id.clone(),
+        project_id,
+        client_type: "web",
+        build: "freemix-web 0.1.0",
+    }
+}
+
+/// Transport-free connection status mirroring fm-client's lifecycle.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ConnectionState {
+    Disconnected
+    Connecting
+    AwaitingHandshake
+    Synchronizing
+    Ready
+    ResyncRequired
+    ProtocolMismatch
+}
+
+pub fn ConnectionState.is_ready(state: ConnectionState) -> bool {
+    state == .Ready
+}
+
+/// Metadata accepted from the current handshake.
+@derive(Eq, Show, std.Json)
+pub struct Session {
+    pub protocol_major: u32
+    pub protocol_minor: u32
+    pub granted_role: Role
+    pub permissions: Vec<str>
+    pub capabilities_digest: str
+}
+
+pub fn Session.new(
+    granted_role: Role,
+    permissions: Vec<str>,
+) -> Session {
+    Session {
+        protocol_major: PROTOCOL_MAJOR,
+        protocol_minor: PROTOCOL_MINOR,
+        granted_role,
+        permissions: permissions.clone(),
+        capabilities_digest: "sha256:webui",
+    }
+}
+
+pub fn Session.has_permission(session: Session, permission: str) -> bool {
+    for granted in session.permissions {
+        if granted == permission { return true }
+    }
+    false
+}
+
+pub fn session_grants(session: Option<Session>, permission: str) -> bool {
+    match session {
+        .Some(session) => session.has_permission(permission),
+        .None => false,
+    }
+}
+
+/// Whether a semantic transition control is exposed and interactive.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TransitionControlState {
+    Hidden
+    Disabled
+    Enabled
+}
+
+pub fn TransitionControlState.is_exposed(state: TransitionControlState) -> bool {
+    state != .Hidden
+}
+
+pub fn TransitionControlState.is_enabled(state: TransitionControlState) -> bool {
+    state == .Enabled
+}
+
+/// Permission-checked session readiness shared by the control models.
+pub fn session_ready_for(state: ConnectionState, session: Option<Session>) -> bool {
+    state == .Ready && session.is_some()
+}
+
+pub fn session_can_transition(state: ConnectionState, session: Option<Session>) -> bool {
+    state == .Ready && session_grants(session, OPERATOR_TRANSITION_PERMISSION)
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TransitionControl {
+    Cut
+    Auto
+    AlphaFade
+    Slide
+    Zoom
+    Wipe
+    Duration
+}
+
+pub fn TransitionControl.accessibility_label(control: TransitionControl) -> str {
+    match control {
+        .Cut => "Cut Preview to Program"
+        .Auto => "Transition Preview to Program"
+        .AlphaFade => "Alpha fade Preview to Program"
+        .Slide => "Slide Preview to Program"
+        .Zoom => "Zoom Preview to Program"
+        .Wipe => "Wipe Preview to Program"
+        .Duration => "Transition duration"
+    }
+}
+
+/// Transport-free transition state for semantic presentation consumers.
+@derive(Eq, Show, std.Json)
+pub struct TransitionControls {
+    pub duration_frames: u32
+}
+
+pub const MIN_TRANSITION_DURATION_FRAMES: u32 = 1
+pub const MAX_TRANSITION_DURATION_FRAMES: u32 = 3_600
+pub const DEFAULT_TRANSITION_DURATION_FRAMES: u32 = 30
+
+pub fn TransitionControls.default() -> TransitionControls {
+    TransitionControls { duration_frames: DEFAULT_TRANSITION_DURATION_FRAMES }
+}
+
+pub fn TransitionControls.set_duration_frames(
+    mut controls: TransitionControls,
+    duration_frames: u32,
+) {
+    let bounded = duration_frames
+    if bounded < MIN_TRANSITION_DURATION_FRAMES { bounded = MIN_TRANSITION_DURATION_FRAMES }
+    if bounded > MAX_TRANSITION_DURATION_FRAMES { bounded = MAX_TRANSITION_DURATION_FRAMES }
+    controls.duration_frames = bounded
+}
+
+pub fn TransitionControls.control_state(
+    controls: TransitionControls,
+    connection: ConnectionState,
+    session: Option<Session>,
+) -> TransitionControlState {
+    if session_can_transition(connection, session) {
+        .Enabled
+    } else {
+        .Disabled
+    }
+}

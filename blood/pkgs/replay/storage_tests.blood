@@ -1,0 +1,202 @@
+namespace freemix.replay
+
+priv fn st_cam(v: u64) -> CameraId { CameraId { value: v } }
+priv fn st_root_id(v: u64) -> StorageRootId { StorageRootId { value: v } }
+priv fn st_seg_id(v: u64) -> SegmentId { SegmentId { value: v } }
+priv fn st_event_id(v: u64) -> EventId { EventId { value: v } }
+priv fn st_highlight_id(v: u64) -> HighlightId { HighlightId { value: v } }
+priv fn st_export_id(v: u64) -> ExportJobId { ExportJobId { value: v } }
+
+priv fn st_segment(
+    id: u64,
+    start_ns: i64,
+    end_ns: i64,
+    bytes: u64,
+    state: SegmentState,
+) -> SegmentMetadata {
+    SegmentMetadata {
+        id: st_seg_id(id),
+        camera_id: st_cam(1),
+        storage_root_id: st_root_id(1),
+        source_index: 0,
+        track_index: 0,
+        recorder_segment_index: id,
+        start_pts_ns: start_ns,
+        end_pts_ns: end_ns,
+        file_key: "cam1/seg-${id}.mp4",
+        bytes,
+        state,
+        protections: Vec.new(),
+    }
+}
+
+priv fn st_catalog() -> RollingSegmentCatalog fails { ReplayError } {
+    let catalog = RollingSegmentCatalog.with_cache_duration_ns(60_000_000_000, 5000)
+    RollingSegmentCatalog.add_root(mut catalog, StorageRoot {
+        id: st_root_id(1),
+        key: "replay-root",
+        capacity_bytes: 1_000_000,
+    })?
+    RollingSegmentCatalog.assign_camera(mut catalog, st_cam(1), st_root_id(1))?
+    RollingSegmentCatalog.insert_segment(mut catalog, st_segment(1, 0, 1_000, 100, SegmentState.Closed))?
+    RollingSegmentCatalog.insert_segment(mut catalog, st_segment(2, 1_000, 2_000, 200, SegmentState.Closed))?
+    RollingSegmentCatalog.insert_segment(mut catalog, st_segment(3, 2_000, 3_000, 0, SegmentState.Open))?
+    catalog
+}
+
+test "segment writer manifest tracks events and accounted bytes" {
+    let config = SegmentWriterConfig.new("/segments", "cam1", 2, 1024)?
+    assert SegmentWriterConfig.segment_path(config, 1) == "/segments/cam1-000001.mp4"
+    assert segment_path("/segments", "cam1", 12) == "/segments/cam1-000012.mp4"
+    assert try { SegmentWriterConfig.new("/segments", "", 2, 1024)?; false } catch { ReplayError.EmptyName => true, _ => false }
+    assert try { SegmentWriterConfig.new("/segments", "cam1", 0, 1024)?; false } catch { ReplayError.InvalidRange => true, _ => false }
+
+    let manifest = SegmentWriterManifest.new("/segments", "cam1")
+    let path1 = config.segment_path(1)
+    SegmentWriterManifest.apply_event(mut manifest, SegmentFileEvent.Opened { index: 1, path: path1.clone() })?
+    assert SegmentWriterManifest.record_count(manifest) == 1
+    assert SegmentWriterManifest.completed_count(manifest) == 0
+    assert manifest.open_index is .Some(1)
+    assert manifest.accounted_bytes == 0
+    SegmentWriterManifest.apply_event(mut manifest, SegmentFileEvent.Closed {
+        index: 1,
+        path: path1.clone(),
+        video_frames: 48,
+        bytes: 2048,
+    })?
+    assert SegmentWriterManifest.completed_count(manifest) == 1
+    assert manifest.accounted_bytes == 2048
+    assert manifest.accounted_frames == 48
+    assert manifest.open_index is Option.None
+    assert manifest.next_index == 2
+    let path2 = config.segment_path(2)
+    SegmentWriterManifest.open_segment(mut manifest, 2, path2)?
+    assert SegmentWriterManifest.record_count(manifest) == 2
+    assert manifest.open_index is .Some(2)
+    let record1 = SegmentWriterManifest.find(manifest, 1) ?? SegmentFileRecord { index: 0, path: "", video_frames: 0, bytes: 0, completed: false }
+    assert record1.completed && record1.video_frames == 48 && record1.bytes == 2048
+    assert try { SegmentWriterManifest.open_segment(mut manifest, 1, path1)?; false } catch { ReplayError.InvalidRange => true, _ => false }
+    assert try { SegmentWriterManifest.close_segment(mut manifest, 1, path1, 10, 10)?; false } catch { ReplayError.SegmentClosed { .. } => true, _ => false }
+}
+
+test "manifest reconciliation drops trailing incomplete and missing or corrupt files" {
+    let manifest = SegmentWriterManifest.new("/segments", "cam1")
+    let path1 = "/segments/cam1-000001.mp4"
+    let path2 = "/segments/cam1-000002.mp4"
+    SegmentWriterManifest.open_segment(mut manifest, 1, path1)?
+    SegmentWriterManifest.close_segment(mut manifest, 1, path1, 48, 2048)?
+    SegmentWriterManifest.open_segment(mut manifest, 2, path2)?
+    let observed: Vec<ObservedFile> = Vec.new()
+    observed.push(ObservedFile { key: path1.clone(), size_bytes: 2048 })
+    let report = SegmentWriterManifest.reconcile(mut manifest, observed)
+    assert report.dropped_incomplete.len() == 1 && report.dropped_incomplete[0] == 2
+    assert report.dropped_missing.len() == 0
+    assert report.dropped_corrupt.len() == 0
+    assert report.kept.len() == 1 && report.kept[0] == 1
+    assert report.orphan_files.len() == 0
+    assert SegmentWriterManifest.record_count(manifest) == 1
+    assert manifest.accounted_bytes == 2048
+    assert manifest.accounted_frames == 48
+    assert manifest.next_index == 2
+    assert manifest.open_index is Option.None
+
+    // Missing, corrupt, and orphan records.
+    let broken = SegmentWriterManifest.new("/segments", "cam1")
+    SegmentWriterManifest.open_segment(mut broken, 1, path1)?
+    SegmentWriterManifest.close_segment(mut broken, 1, path1, 48, 2048)?
+    SegmentWriterManifest.open_segment(mut broken, 2, path2)?
+    SegmentWriterManifest.close_segment(mut broken, 2, path2, 96, 4096)?
+    let observed2: Vec<ObservedFile> = Vec.new()
+    observed2.push(ObservedFile { key: path1.clone(), size_bytes: 1024 })
+    observed2.push(ObservedFile { key: "/segments/orphan.mp4", size_bytes: 16 })
+    let report2 = SegmentWriterManifest.reconcile(mut broken, observed2)
+    assert report2.dropped_corrupt.len() == 1 && report2.dropped_corrupt[0] == 1
+    assert report2.dropped_missing.len() == 1 && report2.dropped_missing[0] == 2
+    assert report2.kept.len() == 0
+    assert report2.orphan_files.len() == 1 && report2.orphan_files[0] == "/segments/orphan.mp4"
+    assert SegmentWriterManifest.record_count(broken) == 0
+    assert broken.accounted_bytes == 0 && broken.next_index == 1
+}
+
+test "catalog reconciliation drops open missing and corrupt segments" {
+    let catalog = st_catalog()?
+    let observed: Vec<ObservedFile> = Vec.new()
+    observed.push(ObservedFile { key: "cam1/seg-1.mp4", size_bytes: 100 })
+    observed.push(ObservedFile { key: "cam1/seg-2.mp4", size_bytes: 999 })
+    let report = reconcile_catalog(mut catalog, observed)
+    assert report.dropped_open.len() == 1 && report.dropped_open[0] == 3
+    assert report.dropped_corrupt.len() == 1 && report.dropped_corrupt[0] == 2
+    assert report.dropped_missing.len() == 0
+    assert report.kept.len() == 1 && report.kept[0] == 1
+    assert RollingSegmentCatalog.segment_count(catalog) == 1
+    assert RollingSegmentCatalog.segment(catalog, st_seg_id(1)) is .Some(_)
+    assert RollingSegmentCatalog.segment(catalog, st_seg_id(2)) is Option.None
+
+    let catalog2 = st_catalog()?
+    let observed2: Vec<ObservedFile> = Vec.new()
+    observed2.push(ObservedFile { key: "cam1/seg-2.mp4", size_bytes: 200 })
+    let report2 = reconcile_catalog(mut catalog2, observed2)
+    assert report2.dropped_missing.len() == 1 && report2.dropped_missing[0] == 1
+    // seg-2 remains, open seg-3 is still dropped as incomplete.
+    assert report2.kept.len() == 1 && report2.kept[0] == 2
+    assert report2.dropped_open.len() == 1 && report2.dropped_open[0] == 3
+    assert RollingSegmentCatalog.segment_count(catalog2) == 1
+}
+
+test "catalog atomic json persistence round trips with MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/replay")?
+        let catalog = st_catalog()?
+        let _ = RollingSegmentCatalog.protect_range(
+            mut catalog,
+            st_cam(1),
+            TimelineRange { start_ns: 0, end_ns: 1_000 },
+            ProtectionRef.Event(st_event_id(2)),
+        )
+        let _ = RollingSegmentCatalog.protect_range(
+            mut catalog,
+            st_cam(1),
+            TimelineRange { start_ns: 1_000, end_ns: 2_000 },
+            ProtectionRef.Highlight(st_highlight_id(3)),
+        )
+        let _ = RollingSegmentCatalog.protect_range(
+            mut catalog,
+            st_cam(1),
+            TimelineRange { start_ns: 0, end_ns: 2_000 },
+            ProtectionRef.Export(st_export_id(4)),
+        )
+        save_catalog("/replay/catalog.json", catalog)?
+        assert std.sys.Fs.exists("/replay/catalog.json")?
+        let loaded = load_catalog("/replay/catalog.json")?
+        assert loaded.cache_duration_ns == 60_000_000_000
+        assert loaded.max_cache_bytes == 5000
+        assert RollingSegmentCatalog.segment_count(loaded) == 3
+        let root = RollingSegmentCatalog.root(loaded, st_root_id(1)) ?? StorageRoot { id: st_root_id(0), key: "", capacity_bytes: 0 }
+        assert root.key == "replay-root" && root.capacity_bytes == 1_000_000
+        assert RollingSegmentCatalog.assigned_root(loaded, st_cam(1)) is .Some(_)
+        let seg1 = RollingSegmentCatalog.segment(loaded, st_seg_id(1)) ?? st_segment(99, 0, 1, 0, SegmentState.Open)
+        assert seg1.bytes == 100 && seg1.state == SegmentState.Closed
+        assert seg1.protects(ProtectionRef.Event(st_event_id(2)))
+        assert seg1.protects(ProtectionRef.Export(st_export_id(4)))
+        let seg2 = RollingSegmentCatalog.segment(loaded, st_seg_id(2)) ?? st_segment(99, 0, 1, 0, SegmentState.Open)
+        assert seg2.protects(ProtectionRef.Highlight(st_highlight_id(3)))
+        let seg3 = RollingSegmentCatalog.segment(loaded, st_seg_id(3)) ?? st_segment(99, 0, 1, 0, SegmentState.Closed)
+        assert seg3.state == SegmentState.Open
+
+        // Atomic overwrite leaves one catalog file with the updated contents.
+        let loaded_mut = load_catalog("/replay/catalog.json")?
+        RollingSegmentCatalog.close_segment(mut loaded_mut, st_seg_id(3), 3_000, 333)?
+        save_catalog("/replay/catalog.json", loaded_mut)?
+        let updated = load_catalog("/replay/catalog.json")?
+        let seg3_updated = RollingSegmentCatalog.segment(updated, st_seg_id(3)) ?? st_segment(99, 0, 1, 0, SegmentState.Open)
+        assert seg3_updated.state == SegmentState.Closed && seg3_updated.bytes == 333
+        let entries = std.sys.Fs.list("/replay")?
+        assert entries.len() == 1
+
+        std.sys.Fs.write("/replay/bad.json", std.bytes.of_str("{"))?
+        let malformed = try { let _ = load_catalog("/replay/bad.json")?; false } catch { std.json.Bad { .. } => true, _ => false }
+        assert malformed
+        let missing = try { let _ = load_catalog("/replay/nope.json")?; false } catch { std.sys.IoError { .. } => true, _ => false }
+        assert missing
+    }
+}

@@ -1,0 +1,146 @@
+namespace freemix.titles
+
+priv fn text_metrics_for(size_px: u32) -> TextMetrics {
+    TextMetrics.new(size_px)
+}
+
+test "glyph metrics are deterministic and honor spacing and width factor" {
+    let m = text_metrics_for(7)
+    assert glyph_scale(m) == 1
+    assert glyph_ink_width(m) == 5
+    assert glyph_ink_height(m) == 7
+    assert metric_line_height(m) == 9
+    assert char_advance_px(m, 65) == 5
+    assert char_advance_px(m, 0x2026) == 15
+    assert measure_text_width("AB", m) == 10
+    assert measure_text_width("A\nB", m) == 10
+    let spaced = TextMetrics { letter_spacing_px: 2, ..m }
+    assert char_advance_px(spaced, 65) == 7
+    let tight = TextMetrics { letter_spacing_px: -4, ..m }
+    assert char_advance_px(tight, 65) == 1
+    let half = TextMetrics { char_width_factor_permille: 500, ..m }
+    assert glyph_ink_width(half) == 2
+    assert char_advance_px(half, 65) == 2
+    let double = TextMetrics { char_width_factor_permille: 2000, ..m }
+    assert glyph_ink_width(double) == 10
+    let big = text_metrics_for(14)
+    assert glyph_scale(big) == 2
+    assert glyph_ink_width(big) == 10
+    assert glyph_ink_height(big) == 14
+    assert metric_line_height(big) == 18
+    let explicit = TextMetrics { line_height_px: 40, ..big }
+    assert metric_line_height(explicit) == 40
+}
+
+test "greedy wrapping breaks on words and keeps every line inside the width" {
+    let m = text_metrics_for(7)
+    let laid = layout_text("hi there", m, 30, 0)
+    assert laid.lines.len() == 2
+    assert laid.lines[0].chars() == [104u32, 105u32]
+    assert laid.lines[1].chars() == [116u32, 104u32, 101u32, 114u32, 101u32]
+    assert laid.width_px == 25
+    assert laid.height_px == 18
+    assert laid.line_height_px == 9
+    for line in laid.lines {
+        assert line.width_px <= 30
+    }
+}
+
+test "explicit newlines produce empty lines and control characters are dropped" {
+    let m = text_metrics_for(7)
+    let laid = layout_text("a\n\nb", m, 0, 0)
+    assert laid.lines.len() == 3
+    assert laid.lines[0].chars() == [97u32]
+    assert laid.lines[1].chars().len() == 0
+    assert laid.lines[2].chars() == [98u32]
+    let tab = layout_text("a\tb", m, 0, 0)
+    assert tab.lines[0].chars() == [97u32, 98u32]
+    let ctrl = std.bytes.Bytes.new()
+    ctrl.push_byte(97)
+    ctrl.push_byte(1)
+    ctrl.push_byte(98)
+    let dropped = layout_text(ctrl.to_str()?, m, 0, 0)
+    assert dropped.lines[0].chars() == [97u32, 98u32]
+}
+
+test "overlong words hard-break and preserve all non-whitespace content" {
+    let m = text_metrics_for(7)
+    let laid = layout_text("abcdefghij", m, 15, 0)
+    assert laid.lines.len() == 4
+    assert laid.lines[0].width_px == 15
+    assert laid.lines[1].width_px == 15
+    assert laid.lines[2].width_px == 15
+    assert laid.lines[3].width_px == 5
+    assert laid.non_whitespace_chars() == [97u32, 98u32, 99u32, 100u32, 101u32, 102u32, 103u32, 104u32, 105u32, 106u32]
+    let narrow = layout_text("abcdef", m, 3, 0)
+    for line in narrow.lines {
+        assert line.chars().len() == 1
+    }
+    assert narrow.lines.len() == 6
+}
+
+test "max-lines truncation applies a fitting ellipsis" {
+    let m = text_metrics_for(7)
+    let laid = layout_text("abcdefghij", m, 20, 2)
+    assert laid.lines.len() == 2
+    assert laid.truncated
+    assert laid.ellipsis_applied
+    let last = laid.lines[1].clone()
+    assert last.chars().contains(0x2026u32)
+    assert last.width_px <= 20
+    let custom = layout_text_with_ellipsis("abcdefghij", m, 30, 1, "..")
+    assert custom.lines.len() == 1
+    assert custom.ellipsis_applied
+    assert custom.lines[0].chars().contains(46u32)
+    assert custom.lines[0].width_px <= 30
+}
+
+test "line and block alignment offsets are exact" {
+    assert align_line_x(10, 30, .Start) == 0
+    assert align_line_x(10, 30, .Center) == 10
+    assert align_line_x(10, 30, .End) == 20
+    assert align_block_y(10, 30, .Start) == 0
+    assert align_block_y(10, 30, .Center) == 10
+    assert align_block_y(10, 30, .End) == 20
+}
+
+test "wrapped layout property" (seed: u64, mut t: std.Tape) {
+    for _ in 0..48 {
+        let len = t.uint_span(0, 80)
+        let bytes = std.bytes.Bytes.new()
+        let expected: Vec<u32> = []
+        for _ in 0..len {
+            let choice = t.uint_span(0, 10)
+            if choice < 2 {
+                bytes.push_str(" ")
+            } else if choice == 2 {
+                bytes.push_str("\n")
+            } else {
+                let code = (97 + t.uint_span(0, 26)).to_u8()
+                bytes.push_byte(code)
+                expected.push(code.to_u32())
+            }
+        }
+        let text = bytes.to_str()?
+        let width = t.uint_span(10, 80)
+        let laid = layout_text(text, text_metrics_for(7), width, 0)
+        for line in laid.lines {
+            assert line.width_px <= width
+        }
+        assert laid.non_whitespace_chars() == expected
+    }
+}
+
+test "alignment property" {
+    verify.property(.{ seed: 7, trials: 200 }) { mut t =>
+        let box = t.uint_span(1, 1_000)
+        let line = t.uint_span(0, box)
+        let start = align_line_x(line, box, .Start)
+        let center = align_line_x(line, box, .Center)
+        let end = align_line_x(line, box, .End)
+        start == 0
+            && end + line.to_i64() == box.to_i64()
+            && center == (box.to_i64() - line.to_i64()) / 2
+            && align_block_y(line, box, .Start) == 0
+    }
+}

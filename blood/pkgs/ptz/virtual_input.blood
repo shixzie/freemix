@@ -1,0 +1,382 @@
+namespace freemix.ptz
+
+// Camera presets exposed as selectable virtual inputs. Each entry names one
+// camera preset with an optional thumbnail and an enabled flag. The registry
+// is bounded, deterministic, and serializes as a strict versioned document.
+
+/// Largest canonical preset virtual-input document, in bytes.
+pub const MAX_PRESET_VIRTUAL_INPUT_DOCUMENT_BYTES: u64 = 262_144
+/// Most preset virtual inputs one registry may hold.
+pub const MAX_PRESET_VIRTUAL_INPUTS: u64 = 256
+/// Longest virtual input name, in bytes.
+pub const MAX_PRESET_VIRTUAL_INPUT_NAME_BYTES: u64 = 64
+/// Longest thumbnail reference, in bytes.
+pub const MAX_PRESET_THUMBNAIL_BYTES: u64 = 1_024
+
+/// One camera preset exposed as a virtual input.
+@derive(Eq, Show)
+pub struct PresetVirtualInput {
+    pub id: PresetVirtualInputId
+    pub name: str
+    /// Opaque thumbnail reference (an asset URI or a host path), if any.
+    pub thumbnail: Option<str>
+    pub enabled: bool
+}
+
+pub fn PresetVirtualInput.new(id: PresetVirtualInputId) -> PresetVirtualInput {
+    PresetVirtualInput { id: id.clone(), name: "", thumbnail: .None, enabled: false }
+}
+
+pub fn PresetVirtualInput.with_name(input: PresetVirtualInput, name: str) -> PresetVirtualInput {
+    PresetVirtualInput { id: input.id.clone(), name: name.clone(), thumbnail: input.thumbnail.clone(), enabled: input.enabled }
+}
+
+pub fn PresetVirtualInput.with_thumbnail(
+    input: PresetVirtualInput,
+    thumbnail: str,
+) -> PresetVirtualInput {
+    PresetVirtualInput { id: input.id.clone(), name: input.name.clone(), thumbnail: .Some(thumbnail.clone()), enabled: input.enabled }
+}
+
+pub fn PresetVirtualInput.enabled(input: PresetVirtualInput, enabled: bool) -> PresetVirtualInput {
+    PresetVirtualInput { id: input.id.clone(), name: input.name.clone(), thumbnail: input.thumbnail.clone(), enabled }
+}
+
+priv fn has_control_chars(text: str) -> bool {
+    for c in text.chars() {
+        if c < 0x20 || (c >= 0x7F && c <= 0x9F) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn PresetVirtualInput.validate(input: PresetVirtualInput) -> () fails { PresetVirtualInputError } {
+    if input.name.is_empty() || input.name.len() > MAX_PRESET_VIRTUAL_INPUT_NAME_BYTES {
+        fail PresetVirtualInputError.InvalidName(input.id.clone())
+    }
+    if input.thumbnail is .Some(thumbnail) {
+        if thumbnail.is_empty()
+            || thumbnail.len() > MAX_PRESET_THUMBNAIL_BYTES
+            || has_control_chars(thumbnail)
+        {
+            fail PresetVirtualInputError.InvalidThumbnail(input.id.clone())
+        }
+    }
+}
+
+/// Why a preset virtual input could not be added or switched.
+@derive(Eq, Show)
+pub enum PresetVirtualInputError {
+    TooMany
+    Duplicate(PresetVirtualInputId)
+    Unknown(PresetVirtualInputId)
+    InvalidName(PresetVirtualInputId)
+    InvalidThumbnail(PresetVirtualInputId)
+    Disabled(PresetVirtualInputId)
+}
+
+/// The camera and preset a switch recalls.
+@derive(Eq, Show)
+pub struct PresetSwitch {
+    pub camera: CameraId
+    pub preset: PresetId
+}
+
+pub fn PresetSwitch.intent(switch: PresetSwitch) -> PtzIntent {
+    PtzIntent.RecallPreset(switch.preset)
+}
+
+priv fn compare_input_ids(a: PresetVirtualInputId, b: PresetVirtualInputId) -> std.Ordering {
+    let by_camera = std.text.cmp(a.camera_id.value, b.camera_id.value)
+    if by_camera != .Equal { return by_camera }
+    a.preset_id.cmp(b.preset_id)
+}
+
+/// A bounded registry of preset virtual inputs.
+@derive(Eq, Show)
+pub struct PresetVirtualInputs {
+    priv entries: Map<PresetVirtualInputId, PresetVirtualInput>
+}
+
+pub fn PresetVirtualInputs.new() -> PresetVirtualInputs {
+    PresetVirtualInputs { entries: Map.new() }
+}
+
+pub fn PresetVirtualInputs.len(inputs: PresetVirtualInputs) -> u64 {
+    inputs.entries.len()
+}
+
+pub fn PresetVirtualInputs.is_empty(inputs: PresetVirtualInputs) -> bool {
+    inputs.entries.is_empty()
+}
+
+pub fn PresetVirtualInputs.get(
+    inputs: PresetVirtualInputs,
+    id: PresetVirtualInputId,
+) -> Option<PresetVirtualInput> {
+    inputs.entries.lookup(id)
+}
+
+/// Entries in ascending id order.
+pub fn PresetVirtualInputs.list(inputs: PresetVirtualInputs) -> Vec<PresetVirtualInput> {
+    let keys: Vec<PresetVirtualInputId> = Vec.new()
+    for key in inputs.entries.keys_view() {
+        keys.push(key.clone())
+    }
+    keys.sort_by { (a: PresetVirtualInputId, b: PresetVirtualInputId) -> std.Ordering => compare_input_ids(a, b) }
+    let out: Vec<PresetVirtualInput> = Vec.new()
+    for key in keys {
+        match inputs.entries.lookup(key) {
+            .Some(input) => out.push(input)
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Adds or replaces one entry after validating it.
+pub fn PresetVirtualInputs.insert(
+    mut inputs: PresetVirtualInputs,
+    input: PresetVirtualInput,
+) -> () fails { PresetVirtualInputError } {
+    if !inputs.entries.contains(input.id.clone()) && inputs.entries.len() >= MAX_PRESET_VIRTUAL_INPUTS {
+        fail PresetVirtualInputError.TooMany
+    }
+    input.validate()?
+    inputs.entries.insert(input.id.clone(), input.clone())
+}
+
+pub fn PresetVirtualInputs.remove(
+    mut inputs: PresetVirtualInputs,
+    id: PresetVirtualInputId,
+) -> Option<PresetVirtualInput> {
+    inputs.entries.remove(id)
+}
+
+pub fn PresetVirtualInputs.set_enabled(
+    mut inputs: PresetVirtualInputs,
+    id: PresetVirtualInputId,
+    enabled: bool,
+) -> () fails { PresetVirtualInputError } {
+    let input = match inputs.entries.lookup(id) {
+        .Some(found) => found
+        .None => fail PresetVirtualInputError.Unknown(id.clone())
+    }
+    input.enabled = enabled
+    inputs.entries.insert(id.clone(), input)
+}
+
+/// Resolves a switch to id.
+pub fn PresetVirtualInputs.switch(
+    inputs: PresetVirtualInputs,
+    id: PresetVirtualInputId,
+) -> PresetSwitch fails { PresetVirtualInputError } {
+    let input = match inputs.entries.lookup(id) {
+        .Some(found) => found
+        .None => fail PresetVirtualInputError.Unknown(id.clone())
+    }
+    if !input.enabled {
+        fail PresetVirtualInputError.Disabled(id.clone())
+    }
+    PresetSwitch { camera: id.camera_id(), preset: id.preset_id() }
+}
+
+/// Why a preset virtual-input document is invalid.
+@derive(Eq, Show)
+pub enum PresetVirtualInputDocumentError {
+    TooLarge { maximum: u64 }
+    Version { found: str }
+    Line { index: u64 }
+    Invalid(PresetVirtualInputError)
+}
+
+priv fn hex_digit(value: u8) -> str {
+    let code: u32 = if value < 10 { 48 + value.to_u32() } else { 87 + value.to_u32() }
+    std.text.from_scalar(code)
+}
+
+pub fn encode_preset_text(text: str) -> str {
+    let out = "x"
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = std.text.byte(text, i)
+        out.push(hex_digit(byte >> 4))
+        out.push(hex_digit(byte & 0x0F))
+        i += 1
+    }
+    out
+}
+
+priv fn hex_value(byte: u8) -> Option<u32> {
+    if byte >= 48 && byte <= 57 { .Some(byte.to_u32() - 48) }
+    else if byte >= 97 && byte <= 102 { .Some(byte.to_u32() - 87) }
+    else { .None }
+}
+
+pub fn decode_preset_text(token: str) -> Option<str> {
+    if !std.text.starts_with(token, "x") { return .None }
+    let hex_len: u64 = token.len() - 1
+    if hex_len % 2 != 0 { return .None }
+    let bytes: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < hex_len {
+        let hi_byte = std.text.byte(token, 1 + i)
+        let lo_byte = std.text.byte(token, 2 + i)
+        let hi: u32 = match hex_value(hi_byte) { .Some(v) => v, .None => return .None }
+        let lo: u32 = match hex_value(lo_byte) { .Some(v) => v, .None => return .None }
+        bytes.push(((hi << 4) | lo).to_u8())
+        i += 2
+    }
+    let decoded: Result<str, std.Malformed> = try std.text.from_utf8(bytes)
+    match decoded {
+        .Ok(text) => .Some(text)
+        .Err(_) => .None
+    }
+}
+
+
+priv fn parse_decimal(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let byte = std.text.byte(text, i)
+        if byte < 48 || byte > 57 { return .None }
+        let digit: u64 = (byte - 48).to_u64()
+        if value > 1_844_674_407_370_955_161 { return .None }
+        value = value * 10 + digit
+    }
+    .Some(value)
+}
+
+/// Serializes the registry as a strict, versioned text document.
+pub fn PresetVirtualInputs.to_document(inputs: PresetVirtualInputs) -> str {
+    let out = "freemix-ptz-presets 1\ncount ${inputs.entries.len()}\n"
+    let ordered = inputs.list()
+    for input in ordered {
+        let thumb: str = match input.thumbnail {
+            .Some(value) => encode_preset_text(value)
+            .None => "none"
+        }
+        let enabled: u64 = if input.enabled { 1 } else { 0 }
+        out.push("preset ${encode_preset_text(input.id.camera_id().as_str())} ${input.id.preset_id().get().to_u64()} ${enabled} ${encode_preset_text(input.name)} ${thumb}\n")
+    }
+    out
+}
+
+/// Parses a strict preset virtual-input document.
+pub fn PresetVirtualInputs.from_document(
+    document: str,
+) -> PresetVirtualInputs fails { PresetVirtualInputDocumentError } {
+    if document.len() > MAX_PRESET_VIRTUAL_INPUT_DOCUMENT_BYTES {
+        fail PresetVirtualInputDocumentError.TooLarge { maximum: MAX_PRESET_VIRTUAL_INPUT_DOCUMENT_BYTES }
+    }
+    let lines = document.lines()
+    if lines.len() == 0 {
+        fail PresetVirtualInputDocumentError.Line { index: 1 }
+    }
+    let header = lines[0]
+    if header != "freemix-ptz-presets 1" {
+        fail PresetVirtualInputDocumentError.Version { found: header.clone() }
+    }
+    if lines.len() < 2 {
+        fail PresetVirtualInputDocumentError.Line { index: 2 }
+    }
+    let count_parts = lines[1].split(" ")
+    if count_parts.len() != 2 || count_parts[0] != "count" {
+        fail PresetVirtualInputDocumentError.Line { index: 2 }
+    }
+    let count: u64 = match parse_decimal(count_parts[1]) {
+        .Some(value) => value
+        .None => fail PresetVirtualInputDocumentError.Line { index: 2 }
+    }
+    if count > MAX_PRESET_VIRTUAL_INPUTS {
+        fail PresetVirtualInputDocumentError.Invalid(PresetVirtualInputError.TooMany)
+    }
+    let inputs = PresetVirtualInputs.new()
+    let index: u64 = 2
+    let i: u64 = 0
+    while i < count {
+        if index + i >= lines.len() {
+            fail PresetVirtualInputDocumentError.Line { index: index + i + 1 }
+        }
+        let line_index = index + i + 1
+        let parts = lines[index + i].split(" ")
+        if parts.len() != 6 || parts[0] != "preset" {
+            fail PresetVirtualInputDocumentError.Line { index: line_index }
+        }
+        let camera_text = match decode_preset_text(parts[1]) {
+            .Some(value) => value
+            .None => fail PresetVirtualInputDocumentError.Line { index: line_index }
+        }
+        let camera_result: Result<CameraId, CameraIdError> = try CameraId.make(camera_text)
+        let camera_id: CameraId = match camera_result {
+            .Ok(id) => id
+            .Err(_) => fail PresetVirtualInputDocumentError.Line { index: line_index }
+        }
+        let preset_u64: u64 = match parse_decimal(parts[2]) {
+            .Some(value) => value
+            .None => fail PresetVirtualInputDocumentError.Line { index: line_index }
+        }
+        if preset_u64 > 65_535 {
+            fail PresetVirtualInputDocumentError.Line { index: line_index }
+        }
+        let enabled: bool = if parts[3] == "0" { false }
+            else if parts[3] == "1" { true }
+            else { fail PresetVirtualInputDocumentError.Line { index: line_index } }
+        let name = match decode_preset_text(parts[4]) {
+            .Some(value) => value
+            .None => fail PresetVirtualInputDocumentError.Line { index: line_index }
+        }
+        let thumbnail: Option<str> = if parts[5] == "none" {
+            .None
+        } else {
+            match decode_preset_text(parts[5]) {
+                .Some(value) => .Some(value)
+                .None => fail PresetVirtualInputDocumentError.Line { index: line_index }
+            }
+        }
+        let input = PresetVirtualInput {
+            id: PresetVirtualInputId.new(camera_id, PresetId.new(preset_u64.to_u16())),
+            name,
+            thumbnail,
+            enabled,
+        }
+        let inserted: Result<(), PresetVirtualInputError> = try inputs.insert(input)
+        match inserted {
+            .Ok(_) => {}
+            .Err(error) => fail PresetVirtualInputDocumentError.Invalid(error)
+        }
+        i += 1
+    }
+    if index + count < lines.len() {
+        fail PresetVirtualInputDocumentError.Line { index: index + count + 1 }
+    }
+    inputs
+}
+
+/// Why switching a preset virtual input failed.
+@derive(Eq, Show)
+pub enum PresetSwitchError {
+    Input(PresetVirtualInputError)
+    Adapter(AdapterError)
+}
+
+/// Switches id on adapter: resolves the enabled entry to its camera and
+/// applies the preset recall.
+pub fn FakeViscaAdapter.switch_preset_input(
+    mut adapter: FakeViscaAdapter,
+    inputs: PresetVirtualInputs,
+    id: PresetVirtualInputId,
+) -> CommandOutcome fails { PresetSwitchError } {
+    let resolved: Result<PresetSwitch, PresetVirtualInputError> = try inputs.switch(id)
+    let switch = match resolved {
+        .Ok(value) => value
+        .Err(error) => fail PresetSwitchError.Input(error)
+    }
+    let outcome: Result<CommandOutcome, AdapterError> = try adapter.execute(switch.camera.clone(), switch.intent())
+    match outcome {
+        .Ok(value) => value
+        .Err(error) => fail PresetSwitchError.Adapter(error)
+    }
+}

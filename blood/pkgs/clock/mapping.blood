@@ -1,0 +1,285 @@
+/// Affine clock-domain mapping, drift estimation, and exact sample-rate clock mapping.
+namespace freemix.clock
+
+priv const PARTS_PER_BILLION: i64 = 1_000_000_000
+
+@derive(Eq, Show)
+pub enum MappingError {
+    DomainMismatch
+    NonMonotonicSamples
+    InsufficientSamples
+    InvalidRate
+    ArithmeticOverflow
+}
+
+priv fn big_to_i64(x: std.bigint.BigInt) -> i64 fails { MappingError } {
+    try { x.to_i64_checked()? } catch { std.Overflow {} => fail MappingError.ArithmeticOverflow }
+}
+
+priv fn big_to_u64(x: std.bigint.BigInt) -> u64 fails { MappingError } {
+    try { x.to_u64_checked()? } catch { std.Overflow {} => fail MappingError.ArithmeticOverflow }
+}
+
+priv fn mapping_div(n: std.bigint.BigInt, d: std.bigint.BigInt) -> std.bigint.BigInt fails { MappingError } {
+    try { n.div(d)? } catch { std.DivByZero {} => fail MappingError.InvalidRate }
+}
+
+priv fn mapping_floor_div(n: std.bigint.BigInt, d: std.bigint.BigInt) -> std.bigint.BigInt fails { MappingError } {
+    let q = mapping_div(n, d)?
+    let r = try { n.rem(d)? } catch { std.DivByZero {} => fail MappingError.InvalidRate }
+    if r.is_neg() { q.sub(bi_one()) } else { q }
+}
+
+/// An affine source-to-master clock mapping with drift in parts per billion.
+@derive(Copy, Eq, Show)
+pub struct ClockMapping {
+    pub source_anchor: ClockSnapshot
+    pub master_anchor: ClockSnapshot
+    pub drift_ppb: i64
+}
+
+/// Creates a mapping; a drift that makes the clock rate zero or negative is refused.
+pub fn ClockMapping.new(
+    source_anchor: ClockSnapshot,
+    master_anchor: ClockSnapshot,
+    drift_ppb: i64,
+) -> ClockMapping fails { MappingError } {
+    if drift_ppb <= -PARTS_PER_BILLION {
+        fail MappingError.InvalidRate
+    }
+    ClockMapping { source_anchor, master_anchor, drift_ppb }
+}
+
+pub fn ClockMapping.source_domain(m: ClockMapping) -> ClockDomainId { m.source_anchor.domain }
+pub fn ClockMapping.master_domain(m: ClockMapping) -> ClockDomainId { m.master_anchor.domain }
+pub fn ClockMapping.drift_ppb(m: ClockMapping) -> i64 { m.drift_ppb }
+pub fn ClockMapping.source_anchor(m: ClockMapping) -> ClockSnapshot { m.source_anchor }
+pub fn ClockMapping.master_anchor(m: ClockMapping) -> ClockSnapshot { m.master_anchor }
+
+/// Maps a signed source-domain nanosecond position into the master domain. Fractional
+/// nanoseconds round toward negative infinity.
+pub fn ClockMapping.map_source_nanos(m: ClockMapping, source_nanos: i64) -> i64 fails { MappingError } {
+    let source_delta = bi_i64(source_nanos).sub(bi_u64(m.source_anchor.time.nanos))
+    let scale = bi_i64(PARTS_PER_BILLION).add(bi_i64(m.drift_ppb))
+    let numerator = source_delta.mul(scale)
+    let master_delta = mapping_floor_div(numerator, bi_i64(PARTS_PER_BILLION))?
+    let mapped = bi_u64(m.master_anchor.time.nanos).add(master_delta)
+    big_to_i64(mapped)?
+}
+
+/// Inverts the mapping for a signed master-domain nanosecond position.
+pub fn ClockMapping.source_nanos_at_master(m: ClockMapping, master_nanos: i64) -> i64 fails { MappingError } {
+    let master_delta = bi_i64(master_nanos).sub(bi_u64(m.master_anchor.time.nanos))
+    let numerator = master_delta.mul(bi_i64(PARTS_PER_BILLION))
+    let scale = bi_i64(PARTS_PER_BILLION).add(bi_i64(m.drift_ppb))
+    if scale.is_zero() || scale.is_neg() { fail MappingError.InvalidRate }
+    let source_delta = mapping_floor_div(numerator, scale)?
+    let source = bi_u64(m.source_anchor.time.nanos).add(source_delta)
+    big_to_i64(source)?
+}
+
+/// Maps a snapshot into the master domain.
+pub fn ClockMapping.map(m: ClockMapping, source: ClockSnapshot) -> ClockSnapshot fails { MappingError } {
+    if source.domain.value != m.source_anchor.domain.value {
+        fail MappingError.DomainMismatch
+    }
+    let source_nanos = big_to_i64(bi_u64(source.time.nanos))?
+    let mapped = m.map_source_nanos(source_nanos)?
+    if mapped < 0 { fail MappingError.ArithmeticOverflow }
+    let nanos = big_to_u64(bi_i64(mapped))?
+    ClockSnapshot.new(m.master_anchor.domain, ClockTime { nanos })
+}
+
+/// Accumulates paired source/master samples and estimates clock drift.
+@derive(Copy, Eq, Show)
+pub struct DriftEstimator {
+    pub source_domain: ClockDomainId
+    pub master_domain: ClockDomainId
+    pub first_source: Option<ClockSnapshot>
+    pub first_master: Option<ClockSnapshot>
+    pub latest_source: Option<ClockSnapshot>
+    pub latest_master: Option<ClockSnapshot>
+}
+
+pub fn DriftEstimator.new(source_domain: ClockDomainId, master_domain: ClockDomainId) -> DriftEstimator {
+    DriftEstimator {
+        source_domain,
+        master_domain,
+        first_source: Option.None,
+        first_master: Option.None,
+        latest_source: Option.None,
+        latest_master: Option.None,
+    }
+}
+
+/// Adds a paired observation; both domains must match and both clocks must advance.
+pub fn DriftEstimator.observe(
+    mut e: DriftEstimator,
+    source: ClockSnapshot,
+    master: ClockSnapshot,
+) -> () fails { MappingError } {
+    if source.domain.value != e.source_domain.value || master.domain.value != e.master_domain.value {
+        fail MappingError.DomainMismatch
+    }
+    if e.latest_source is .Some(prev_s) {
+        let prev_m = e.latest_master ?? master
+        if source.time.nanos <= prev_s.time.nanos || master.time.nanos <= prev_m.time.nanos {
+            fail MappingError.NonMonotonicSamples
+        }
+    }
+    if e.first_source is .None {
+        e.first_source = Option.Some(source)
+        e.first_master = Option.Some(master)
+    }
+    e.latest_source = Option.Some(source)
+    e.latest_master = Option.Some(master)
+    ()
+}
+
+/// Estimates drift in parts per billion as an exact wide integer.
+pub fn DriftEstimator.estimated_drift_ppb(e: DriftEstimator) -> std.bigint.BigInt fails { MappingError } {
+    let .Some(first_source) = e.first_source else { fail MappingError.InsufficientSamples }
+    let .Some(first_master) = e.first_master else { fail MappingError.InsufficientSamples }
+    let .Some(latest_source) = e.latest_source else { fail MappingError.InsufficientSamples }
+    let .Some(latest_master) = e.latest_master else { fail MappingError.InsufficientSamples }
+    if latest_source.time.nanos < first_source.time.nanos
+        || latest_master.time.nanos < first_master.time.nanos
+    {
+        fail MappingError.NonMonotonicSamples
+    }
+    let source_delta = latest_source.time.nanos - first_source.time.nanos
+    let master_delta = latest_master.time.nanos - first_master.time.nanos
+    if source_delta == 0 {
+        fail MappingError.InsufficientSamples
+    }
+    let scaled_rate = mapping_div(bi_u64(master_delta).mul(bi_i64(PARTS_PER_BILLION)), bi_u64(source_delta))?
+    scaled_rate.sub(bi_i64(PARTS_PER_BILLION))
+}
+
+/// Builds the mapping anchored at the first sample with the estimated drift.
+pub fn DriftEstimator.mapping(e: DriftEstimator) -> ClockMapping fails { MappingError } {
+    let .Some(first_source) = e.first_source else { fail MappingError.InsufficientSamples }
+    let .Some(first_master) = e.first_master else { fail MappingError.InsufficientSamples }
+    let drift = e.estimated_drift_ppb()?
+    let drift_ppb = big_to_i64(drift)?
+    ClockMapping.new(first_source, first_master, drift_ppb)?
+}
+
+priv fn gcd_u64(a: u64, b: u64) -> u64 {
+    loop (x: u64 = a, y: u64 = b) {
+        if y == 0 { break x }
+        continue(y, x % y)
+    }
+}
+
+/// Exact rational mapping between an integer sample clock and a rational frame rate.
+/// For 48 kHz and 29.97 fps, samples per frame is exactly 1601.6 = 8008/5.
+@derive(Copy, Eq, Show)
+pub struct SampleClockMap {
+    pub rate: freemix.types.FrameRate
+    pub sample_rate: u64
+}
+
+/// Builds a sample clock map; both rates must be nonzero.
+pub fn SampleClockMap.new(rate: freemix.types.FrameRate, sample_rate: u64) -> SampleClockMap fails { MappingError } {
+    if rate.num == 0 || rate.den == 0 || sample_rate == 0 {
+        fail MappingError.InvalidRate
+    }
+    SampleClockMap { rate, sample_rate }
+}
+
+/// Reduced numerator of samples per frame (`sample_rate * den / num`).
+pub fn SampleClockMap.samples_per_frame_num(m: SampleClockMap) -> u64 {
+    let g = gcd_u64(m.sample_rate, m.rate.num)
+    (m.sample_rate / g) * m.rate.den
+}
+
+/// Reduced denominator of samples per frame.
+pub fn SampleClockMap.samples_per_frame_den(m: SampleClockMap) -> u64 {
+    let g = gcd_u64(m.sample_rate, m.rate.num)
+    m.rate.num / g
+}
+
+/// Exact floor of samples per frame * 10000 (fixed-point for telemetry).
+pub fn SampleClockMap.samples_per_frame_x10000(m: SampleClockMap) -> u64 {
+    let num = m.samples_per_frame_num()
+    let den = m.samples_per_frame_den()
+    let q = mapping_div(bi_u64(num).mul(bi_i64(10_000)), bi_u64(den)) ?? bi_zero()
+    q.to_u64_wrapping()
+}
+
+/// The frame containing `sample`: `floor(sample * num / (sample_rate * den))`.
+pub fn SampleClockMap.frame_for_sample(m: SampleClockMap, sample: u64) -> u64 fails { MappingError } {
+    let num = bi_u64(sample).mul(bi_u64(m.rate.num))
+    let den = bi_u64(m.sample_rate).mul(bi_u64(m.rate.den))
+    big_to_u64(mapping_div(num, den)?)?
+}
+
+/// The first sample at or after the start of `frame`: `ceil(frame * sample_rate * den / num)`.
+pub fn SampleClockMap.sample_at_frame_start(m: SampleClockMap, frame: u64) -> u64 fails { MappingError } {
+    let num = bi_u64(frame).mul(bi_u64(m.sample_rate)).mul(bi_u64(m.rate.den))
+    let den = bi_u64(m.rate.num)
+    let q = try { bi_ceil_div(num, den)? } catch { std.DivByZero {} => fail MappingError.InvalidRate }
+    big_to_u64(q)?
+}
+
+/// The sample index at which `frames` frames end, exact floor.
+pub fn SampleClockMap.samples_for_frames(m: SampleClockMap, frames: u64) -> u64 fails { MappingError } {
+    let num = bi_u64(frames).mul(bi_u64(m.samples_per_frame_num()))
+    let den = bi_u64(m.samples_per_frame_den())
+    big_to_u64(mapping_div(num, den)?)?
+}
+
+/// The whole frame completed after `samples` samples.
+pub fn SampleClockMap.frames_for_samples(m: SampleClockMap, samples: u64) -> u64 fails { MappingError } {
+    let num = bi_u64(samples).mul(bi_u64(m.samples_per_frame_den()))
+    let den = bi_u64(m.samples_per_frame_num())
+    big_to_u64(mapping_div(num, den)?)?
+}
+
+/// Exact remainder accumulator: steps frame boundaries with a bounded phase remainder,
+/// never drifting over long runs.
+@derive(Copy, Eq, Show)
+pub struct SampleClockAccumulator {
+    pub map: SampleClockMap
+    pub frames: u64
+    pub samples: u64
+    pub remainder: u64
+}
+
+pub fn SampleClockAccumulator.new(map: SampleClockMap) -> SampleClockAccumulator {
+    SampleClockAccumulator { map, frames: 0, samples: 0, remainder: 0 }
+}
+
+/// Advances by one frame, returning the exact number of samples in that frame.
+pub fn SampleClockAccumulator.advance_frame(mut a: SampleClockAccumulator) -> u64 {
+    let p = a.map.samples_per_frame_num()
+    let q = a.map.samples_per_frame_den()
+    let total = a.remainder + p
+    let whole = total / q
+    a.remainder = total % q
+    a.samples += whole
+    a.frames += 1
+    whole
+}
+
+/// Advances by `frames` frames at once, returning total samples consumed.
+pub fn SampleClockAccumulator.advance_frames(mut a: SampleClockAccumulator, frames: u64) -> u64 {
+    let p = a.map.samples_per_frame_num()
+    let q = a.map.samples_per_frame_den()
+    let added = frames * p
+    let total = a.remainder + added
+    let whole = total / q
+    a.remainder = total % q
+    a.samples += whole
+    a.frames += frames
+    whole
+}
+
+/// Bounded phase error in remainder units, always below `samples_per_frame_den()`.
+pub fn SampleClockAccumulator.phase_remainder(a: SampleClockAccumulator) -> u64 { a.remainder }
+
+/// The samples per frame denominator (phase error bound).
+pub fn SampleClockAccumulator.phase_error_bound(a: SampleClockAccumulator) -> u64 {
+    a.map.samples_per_frame_den()
+}

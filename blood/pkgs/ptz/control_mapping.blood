@@ -1,0 +1,145 @@
+namespace freemix.ptz
+
+// Deterministic mapping from normalized joystick/mouse input to PTZ speeds.
+
+/// Shape applied to deflection after the deadzone is removed.
+@derive(Copy, Eq, Show)
+pub enum ResponseCurve {
+    Linear
+    Quadratic
+    Cubic
+}
+
+pub fn ResponseCurve.apply(curve: ResponseCurve, t: f64) -> f64 {
+    match curve {
+        .Linear => t
+        .Quadratic => t * t
+        .Cubic => t * t * t
+    }
+}
+
+/// Normalized controller deflection. Each component is clamped to -1..=1;
+/// non-finite values are treated as zero.
+///
+/// Positive pan is right, positive tilt is up, positive zoom is tele, and
+/// positive focus is far.
+@derive(Copy, Eq, Show)
+pub struct ControlVector {
+    pub pan: f64
+    pub tilt: f64
+    pub zoom: f64
+    pub focus: f64
+}
+
+pub fn ControlVector.zero() -> ControlVector {
+    ControlVector { pan: 0.0, tilt: 0.0, zoom: 0.0, focus: 0.0 }
+}
+
+/// Per-axis deadzone and response curve.
+@derive(Copy, Eq, Show)
+pub struct SpeedMapping {
+    priv deadzone: f64
+    priv curve: ResponseCurve
+}
+
+pub fn SpeedMapping.default() -> SpeedMapping {
+    SpeedMapping { deadzone: 0.0, curve: .Linear }
+}
+
+pub fn SpeedMapping.new(deadzone: f64, curve: ResponseCurve) -> Option<SpeedMapping> {
+    if std.f64.is_finite(deadzone) && deadzone >= 0.0 && deadzone < 1.0 {
+        .Some(SpeedMapping { deadzone, curve })
+    } else {
+        .None
+    }
+}
+
+pub fn SpeedMapping.deadzone(mapping: SpeedMapping) -> f64 {
+    mapping.deadzone
+}
+
+pub fn SpeedMapping.curve(mapping: SpeedMapping) -> ResponseCurve {
+    mapping.curve
+}
+
+/// Maps one normalized axis value to a signed speed in -max..=max.
+/// A nonpositive max_speed always yields zero.
+pub fn SpeedMapping.map_axis(mapping: SpeedMapping, value: f64, max_speed: i32) -> i32 {
+    if max_speed <= 0 || !std.f64.is_finite(value) {
+        return 0
+    }
+    let clamped: f64 = std.f64.clamp(value, -1.0, 1.0)
+    let magnitude: f64 = std.f64.abs(clamped)
+    if magnitude <= mapping.deadzone {
+        return 0
+    }
+    let raw: f64 = (magnitude - mapping.deadzone) / (1.0 - mapping.deadzone)
+    let adjusted: f64 = std.f64.clamp(raw, 0.0, 1.0)
+    let curved: f64 = mapping.curve.apply(adjusted)
+    let span: f64 = (max_speed - 1).to_f64()
+    let rounded: f64 = std.f64.round(curved * span)
+    let speed: i32 = 1 + rounded.to_i32()
+    if speed < 1 { speed = 1 }
+    if speed > max_speed { speed = max_speed }
+    if clamped < 0.0 { -speed } else { speed }
+}
+
+/// Maps a vector to a continuous move within the camera's speed limits.
+/// Axes the camera lacks map to zero.
+pub fn SpeedMapping.map(
+    mapping: SpeedMapping,
+    source: ContinuousSource,
+    vector: ControlVector,
+    caps: CameraCapabilities,
+) -> ContinuousMove {
+    let zoom: i32 = match caps.zoom {
+        .Some(axis) => mapping.map_axis(vector.zoom, axis.max_speed)
+        .None => 0
+    }
+    let focus: i32 = match caps.focus {
+        .Some(axis) => mapping.map_axis(vector.focus, axis.max_speed)
+        .None => 0
+    }
+    ContinuousMove {
+        source,
+        pan: mapping.map_axis(vector.pan, caps.pan.max_speed),
+        tilt: mapping.map_axis(vector.tilt, caps.tilt.max_speed),
+        zoom,
+        focus,
+    }
+}
+
+/// Converts a mouse drag in screen pixels to a normalized vector.
+///
+/// A drag of radius_px in any direction is full deflection. Screen Y grows
+/// downward, so dragging up tilts up. Wheel notches map to zoom.
+@derive(Copy, Eq, Show)
+pub struct MouseDragMapping {
+    priv radius_px: u32
+    priv wheel_notches_full_speed: u32
+}
+
+pub fn MouseDragMapping.new(
+    radius_px: u32,
+    wheel_notches_full_speed: u32,
+) -> Option<MouseDragMapping> {
+    if radius_px == 0 || wheel_notches_full_speed == 0 {
+        .None
+    } else {
+        .Some(MouseDragMapping { radius_px, wheel_notches_full_speed })
+    }
+}
+
+pub fn MouseDragMapping.vector(
+    mapping: MouseDragMapping,
+    horizontal_px: i32,
+    vertical_px: i32,
+    wheel_notches: i32,
+) -> ControlVector {
+    let radius: f64 = mapping.radius_px.to_f64()
+    let notches: f64 = mapping.wheel_notches_full_speed.to_f64()
+    let pan = std.f64.clamp(horizontal_px.to_f64() / radius, -1.0, 1.0)
+    let tilt = std.f64.clamp(-vertical_px.to_f64() / radius, -1.0, 1.0)
+    let zoom = std.f64.clamp(wheel_notches.to_f64() / notches, -1.0, 1.0)
+    ControlVector { pan, tilt, zoom, focus: 0.0 }
+}

@@ -1,0 +1,331 @@
+namespace freemix.protocol
+
+/// The largest utilization a sample may carry, in permille.
+pub const MAX_UTILIZATION_PERMILLE: u16 = 1_000
+/// The most notifications one record carries.
+pub const MAX_HEALTH_NOTIFICATIONS: u64 = 16
+/// The longest one acknowledgement or silence may last: a day.
+pub const MAX_HEALTH_ALERT_HOLD_MS: u64 = 86_400_000
+
+/// One daemon health alert rule, in wire order.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum HealthAlertRule {
+    CpuSaturated,
+    DiskLow,
+    FrameLate,
+    FramesDropped,
+    GpuSaturated,
+    OutputFailed,
+    EncoderSaturated,
+    StreamReconnecting,
+    SyncDegraded,
+}
+
+pub const HEALTH_ALERT_RULE_COUNT: u64 = 9
+
+pub fn HealthAlertRule.all() -> [HealthAlertRule; 9] {
+    [
+        .CpuSaturated,
+        .DiskLow,
+        .FrameLate,
+        .FramesDropped,
+        .GpuSaturated,
+        .OutputFailed,
+        .EncoderSaturated,
+        .StreamReconnecting,
+        .SyncDegraded,
+    ]
+}
+
+pub fn HealthAlertRule.token(rule: HealthAlertRule) -> str {
+    match rule {
+        .CpuSaturated => "cpu_saturated",
+        .DiskLow => "disk_low",
+        .FrameLate => "frame_late",
+        .FramesDropped => "frames_dropped",
+        .GpuSaturated => "gpu_saturated",
+        .OutputFailed => "output_failed",
+        .EncoderSaturated => "encoder_saturated",
+        .StreamReconnecting => "stream_reconnecting",
+        .SyncDegraded => "sync_degraded",
+    }
+}
+
+pub fn HealthAlertRule.from_token(token: str) -> Option<HealthAlertRule> {
+    for rule in HealthAlertRule.all() {
+        if HealthAlertRule.token(rule) == token {
+            return .Some(rule)
+        }
+    }
+    .None
+}
+
+/// How serious an alert is.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum HealthSeverity {
+    Info,
+    Warning,
+    Critical,
+}
+
+pub fn HealthSeverity.token(severity: HealthSeverity) -> str {
+    match severity {
+        .Info => "info",
+        .Warning => "warning",
+        .Critical => "critical",
+    }
+}
+
+pub fn HealthSeverity.from_token(token: str) -> Option<HealthSeverity> {
+    match token {
+        "info" => .Some(.Info),
+        "warning" => .Some(.Warning),
+        "critical" => .Some(.Critical),
+        _ => .None,
+    }
+}
+
+/// What a notification reports.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum HealthNotificationKind {
+    Firing,
+    Resolved,
+    Reminder,
+}
+
+pub fn HealthNotificationKind.token(kind: HealthNotificationKind) -> str {
+    match kind {
+        .Firing => "firing",
+        .Resolved => "resolved",
+        .Reminder => "reminder",
+    }
+}
+
+pub fn HealthNotificationKind.from_token(token: str) -> Option<HealthNotificationKind> {
+    match token {
+        "firing" => .Some(.Firing),
+        "resolved" => .Some(.Resolved),
+        "reminder" => .Some(.Reminder),
+        _ => .None,
+    }
+}
+
+/// One firing alert.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct HealthAlert {
+    pub rule: HealthAlertRule,
+    pub severity: HealthSeverity,
+    pub since_ms: u64,
+    pub value_milli: Option<i64>,
+    pub acknowledged_until_ms: Option<u64>,
+}
+
+/// One silenced rule.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct HealthSilence {
+    pub rule: HealthAlertRule,
+    pub until_ms: u64,
+}
+
+/// What an operator does to one alert rule.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum HealthAlertAction {
+    Acknowledge { duration_ms: u64 },
+    Silence { duration_ms: u64 },
+    Unsilence,
+}
+
+pub fn HealthAlertAction.token(action: HealthAlertAction) -> str {
+    match action {
+        .Acknowledge { .. } => "acknowledge",
+        .Silence { .. } => "silence",
+        .Unsilence => "unsilence",
+    }
+}
+
+pub fn HealthAlertAction.duration_ms(action: HealthAlertAction) -> Option<u64> {
+    match action {
+        .Acknowledge { duration_ms } | .Silence { duration_ms } => .Some(duration_ms),
+        .Unsilence => .None,
+    }
+}
+
+pub fn HealthAlertAction.from_parts(
+    token: str,
+    duration_ms: Option<u64>,
+) -> Option<HealthAlertAction> {
+    let hold: Option<u64> = match duration_ms {
+        .Some(ms) if ms >= 1 && ms <= MAX_HEALTH_ALERT_HOLD_MS => Option.Some(ms),
+        _ => Option.None,
+    }
+    match (token, duration_ms) {
+        ("acknowledge", .Some(_)) => match hold {
+            .Some(ms) => .Some(.Acknowledge { duration_ms: ms }),
+            .None => .None,
+        },
+        ("silence", .Some(_)) => match hold {
+            .Some(ms) => .Some(.Silence { duration_ms: ms }),
+            .None => .None,
+        },
+        ("unsilence", .None) => .Some(.Unsilence),
+        _ => .None,
+    }
+}
+
+pub fn HealthAlertAction.is_valid(action: HealthAlertAction) -> bool {
+    match HealthAlertAction.from_parts(
+        HealthAlertAction.token(action),
+        HealthAlertAction.duration_ms(action),
+    ) {
+        .Some(other) => other == action,
+        .None => false,
+    }
+}
+
+/// Acknowledges, silences, or unsilences one alert rule.
+@derive(Eq, Show, std.Json)
+pub struct HealthAlertRequest {
+    pub protocol: ProtocolVersion,
+    pub request_id: str,
+    pub rule: HealthAlertRule,
+    pub action: HealthAlertAction,
+}
+
+pub fn HealthAlertRequest.validate(req: HealthAlertRequest) -> () fails { WireError } {
+    validate_request_id(req.request_id)?
+    if !HealthAlertAction.is_valid(req.action) {
+        fail WireError.InvalidField {
+            field: "action",
+            value: HealthAlertAction.token(req.action),
+        }
+    }
+}
+
+/// One fired, resolved, or reminder notification.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct HealthNotification {
+    pub sequence: u64,
+    pub rule: HealthAlertRule,
+    pub severity: HealthSeverity,
+    pub kind: HealthNotificationKind,
+    pub at_ms: u64,
+    pub value_milli: Option<i64>,
+}
+
+/// The daemon's latest health sample.
+@derive(Eq, Show, std.Json)
+pub struct DaemonHealth {
+    pub uptime_ms: u64,
+    pub cpu_permille: Option<u16>,
+    pub gpu_permille: Option<u16>,
+    pub alerts: Vec<HealthAlert>,
+    pub notifications: Vec<HealthNotification>,
+    pub silences: Vec<HealthSilence>,
+}
+
+pub fn DaemonHealth.is_valid(health: DaemonHealth) -> bool {
+    if !utilization_valid(health.cpu_permille) || !utilization_valid(health.gpu_permille) {
+        return false
+    }
+    if health.alerts.len() > HEALTH_ALERT_RULE_COUNT {
+        return false
+    }
+    for i in 0..health.alerts.len() {
+        let alert = health.alerts[i]
+        if i > 0 && alert.rule <= health.alerts[i - 1].rule {
+            return false
+        }
+        if alert.since_ms > health.uptime_ms {
+            return false
+        }
+        if alert.acknowledged_until_ms is .Some(until) {
+            if until <= health.uptime_ms {
+                return false
+            }
+        }
+    }
+    if health.silences.len() > HEALTH_ALERT_RULE_COUNT {
+        return false
+    }
+    for i in 0..health.silences.len() {
+        let silence = health.silences[i]
+        if i > 0 && silence.rule <= health.silences[i - 1].rule {
+            return false
+        }
+        if silence.until_ms <= health.uptime_ms {
+            return false
+        }
+    }
+    if health.notifications.len() > MAX_HEALTH_NOTIFICATIONS {
+        return false
+    }
+    for i in 0..health.notifications.len() {
+        let notification = health.notifications[i]
+        if i > 0 && notification.sequence <= health.notifications[i - 1].sequence {
+            return false
+        }
+        if notification.at_ms > health.uptime_ms {
+            return false
+        }
+    }
+    true
+}
+
+priv fn utilization_valid(permille: Option<u16>) -> bool {
+    match permille {
+        .None => true,
+        .Some(value) => value <= MAX_UTILIZATION_PERMILLE,
+    }
+}
+
+pub fn DaemonHealth.silence(health: DaemonHealth, rule: HealthAlertRule) -> Option<HealthSilence> {
+    for silence in health.silences {
+        if silence.rule == rule {
+            return .Some(silence)
+        }
+    }
+    .None
+}
+
+pub fn DaemonHealth.alert(health: DaemonHealth, rule: HealthAlertRule) -> Option<HealthAlert> {
+    for alert in health.alerts {
+        if alert.rule == rule {
+            return .Some(alert)
+        }
+    }
+    .None
+}
+
+pub fn DaemonHealth.worst_severity(health: DaemonHealth) -> Option<HealthSeverity> {
+    let worst: Option<HealthSeverity> = .None
+    for alert in health.alerts {
+        worst = match worst {
+            .None => .Some(alert.severity),
+            .Some(current) => if alert.severity > current {
+                .Some(alert.severity)
+            } else {
+                .Some(current)
+            },
+        }
+    }
+    worst
+}
+
+/// Lossy, non-resumable daemon health.
+@derive(Eq, Show, std.Json)
+pub struct HealthStatusMessage {
+    pub server: ServerIdentity,
+    pub sequence: u64,
+    pub request_id: Option<str>,
+    pub health: DaemonHealth,
+}
+
+pub fn HealthStatusMessage.validate(msg: HealthStatusMessage) -> () fails { WireError } {
+    match msg.request_id {
+        .None => (),
+        .Some(request_id) => validate_request_id(request_id)?,
+    }
+    if !DaemonHealth.is_valid(msg.health) {
+        fail WireError.InvalidField { field: "health", value: "invariants" }
+    }
+}

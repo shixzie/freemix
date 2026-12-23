@@ -1,0 +1,104 @@
+/// Snapping a dragged frame to nearby timeline landmarks.
+namespace freemix.animation
+
+/// What a frame snapped to. Earlier variants win ties at equal distance and equal frame.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum SnapKind {
+    Playhead
+    Key
+    PhaseBound
+    WholeSecond
+}
+
+/// A snap result.
+@derive(Copy, Eq, Show)
+pub struct Snap {
+    pub frame: u32
+    pub kind: SnapKind
+}
+
+/// Candidate frames a drag may snap to.
+@derive(Eq, Show)
+pub struct SnapTargets {
+    pub candidates: Vec<Snap>
+}
+
+pub fn SnapTargets.new() -> SnapTargets {
+    SnapTargets { candidates: Vec.new<Snap>() }
+}
+
+pub fn SnapTargets.push(mut s: SnapTargets, frame: u32, kind: SnapKind) {
+    s.candidates.push(Snap { frame, kind })
+}
+
+fn snap_with_playhead(s: SnapTargets, frame: u32) -> SnapTargets {
+    let out = SnapTargets { candidates: s.candidates.clone() }
+    out.push(frame, SnapKind.Playhead)
+    out
+}
+
+pub fn SnapTargets.with_playhead(s: SnapTargets, frame: u32) -> SnapTargets {
+    snap_with_playhead(s, frame)
+}
+
+/// Other keys' frames; callers exclude the keys being dragged.
+pub fn SnapTargets.with_keys(s: SnapTargets, frames: Vec<u32>) -> SnapTargets {
+    let out = SnapTargets { candidates: s.candidates.clone() }
+    for i in 0..frames.len() {
+        out.push(frames[i], SnapKind.Key)
+    }
+    out
+}
+
+/// Frame `0` and the phase end.
+pub fn SnapTargets.with_phase_bounds(s: SnapTargets, phase_frames: u32) -> SnapTargets {
+    let out = SnapTargets { candidates: s.candidates.clone() }
+    out.push(0, SnapKind.PhaseBound)
+    out.push(phase_frames, SnapKind.PhaseBound)
+    out
+}
+
+/// The first frame at or after each whole second inside the phase.
+pub fn SnapTargets.with_whole_seconds(s: SnapTargets, timebase: Timebase, phase_frames: u32) -> SnapTargets {
+    let out = SnapTargets { candidates: s.candidates.clone() }
+    let rate = timebase.rate_value
+    let limit = if phase_frames > MAX_PHASE_FRAMES { MAX_PHASE_FRAMES } else { phase_frames }
+    let frame: u32 = 0
+    while frame <= limit {
+        let now = frame.to_u64() * rate.den / rate.num
+        let previous = if frame == 0 { 0u64 } else { (frame - 1).to_u64() * rate.den / rate.num }
+        if frame == 0 || now > previous {
+            out.push(frame, SnapKind.WholeSecond)
+        }
+        if frame == limit { break }
+        frame += 1
+    }
+    out
+}
+
+/// The nearest candidate within `threshold` frames of `frame` (inclusive).
+pub fn SnapTargets.snap(s: SnapTargets, frame: u32, threshold: u32) -> Option<Snap> {
+    let best: Option<Snap> = Option.None
+    for i in 0..s.candidates.len() {
+        let c = s.candidates[i]
+        let distance = if c.frame >= frame { c.frame - frame } else { frame - c.frame }
+        if distance > threshold { continue }
+        if best is .Some(current) {
+            let cd = if current.frame >= frame { current.frame - frame } else { frame - current.frame }
+            let better = distance < cd
+                || (distance == cd && c.frame < current.frame)
+                || (distance == cd && c.frame == current.frame && c.kind < current.kind)
+            if better { best = Option.Some(c) }
+        } else {
+            best = Option.Some(c)
+        }
+    }
+    best
+}
+
+pub fn SnapTargets.snap_frame(s: SnapTargets, frame: u32, threshold: u32) -> u32 {
+    match s.snap(frame, threshold) {
+        .Some(snapped) => snapped.frame,
+        .None => frame
+    }
+}

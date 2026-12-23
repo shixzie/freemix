@@ -1,0 +1,272 @@
+namespace freemix.daemon_statistics
+
+priv fn parse_f64_opt(text: str) -> Option<f64> {
+    try {
+        .Some(std.num.parse_f64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Parses `/proc/meminfo` (`Key: N kB` lines). Recognized keys default to
+/// zero when absent; `MemTotal` is required so garbage text is refused.
+pub fn parse_meminfo(text: str) -> Option<MemoryInfo> {
+    let total: u64 = 0
+    let available: u64 = 0
+    let free: u64 = 0
+    let buffers: u64 = 0
+    let cached: u64 = 0
+    let swap_total: u64 = 0
+    let swap_free: u64 = 0
+    let saw_total: bool = false
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.contains(":") {
+            let pair = try {
+                std.text.split_once(trimmed, ":")?
+            } catch {
+                std.NotFound { .. } => std.text.Pair { before: "", after: "" },
+            }
+            let key = pair.before.trim()
+            let fields = pair.after.trim().split_whitespace()
+            if fields.len() > 0 {
+                match parse_u64_opt(fields[0].clone()) {
+                    .Some(value) => {
+                        if key == "MemTotal" {
+                            total = value
+                            saw_total = true
+                        } else if key == "MemAvailable" {
+                            available = value
+                        } else if key == "MemFree" {
+                            free = value
+                        } else if key == "Buffers" {
+                            buffers = value
+                        } else if key == "Cached" {
+                            cached = value
+                        } else if key == "SwapTotal" {
+                            swap_total = value
+                        } else if key == "SwapFree" {
+                            swap_free = value
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        }
+    }
+    if !saw_total {
+        return .None
+    }
+    .Some(MemoryInfo {
+        mem_total_kib: total,
+        mem_available_kib: available,
+        mem_free_kib: free,
+        buffers_kib: buffers,
+        cached_kib: cached,
+        swap_total_kib: swap_total,
+        swap_free_kib: swap_free,
+    })
+}
+
+/// Memory utilization in permille from a raw used/total pair, guarding total 0.
+pub fn memory_utilization_permille(used_bytes: u64, total_bytes: u64) -> u16 {
+    share_permille(used_bytes, total_bytes)
+}
+
+/// Builds a memory snapshot from `/proc/meminfo` values. When `MemAvailable`
+/// is absent the kernel's classic free+buffers+cache estimate stands in.
+pub fn memory_snapshot(info: MemoryInfo) -> MemorySnapshot {
+    let total_bytes = info.mem_total_kib.saturating_mul(1_024)
+    let available_kib = if info.mem_available_kib > 0 {
+        info.mem_available_kib
+    } else {
+        info.mem_free_kib.saturating_add(info.buffers_kib).saturating_add(info.cached_kib)
+    }
+    let available_bytes = available_kib.saturating_mul(1_024)
+    let used_bytes = total_bytes.saturating_sub(available_bytes)
+    MemorySnapshot {
+        total_bytes: total_bytes,
+        available_bytes: available_bytes,
+        used_bytes: used_bytes,
+        utilization_permille: share_permille(used_bytes, total_bytes),
+    }
+}
+
+pub fn LoadAverage.new() -> LoadAverage {
+    LoadAverage { one: 0.0, five: 0.0, fifteen: 0.0 }
+}
+
+/// Exponentially smooths `sample` toward `previous` with a capped linear
+/// step `min(1, elapsed_ms / time_constant_ms)`. Zero elapsed time keeps the
+/// previous value rather than dividing by zero.
+pub fn smooth_load(
+    previous: f64,
+    sample: f64,
+    elapsed_ms: u64,
+    time_constant_ms: u64,
+) -> f64 {
+    if elapsed_ms == 0 || time_constant_ms == 0 {
+        return previous
+    }
+    if !std.f64.is_finite(sample) {
+        return previous
+    }
+    let ratio = elapsed_ms.to_f64() / time_constant_ms.to_f64()
+    let alpha = if ratio > 1.0 { 1.0 } else if ratio < 0.0 { 0.0 } else { ratio }
+    let next = previous + (sample - previous) * alpha
+    if next < 0.0 { 0.0 } else { next }
+}
+
+pub fn LoadAverage.update(
+    load: LoadAverage,
+    sample: f64,
+    elapsed_ms: u64,
+) -> LoadAverage {
+    LoadAverage {
+        one: smooth_load(load.one, sample, elapsed_ms, 60_000),
+        five: smooth_load(load.five, sample, elapsed_ms, 300_000),
+        fifteen: smooth_load(load.fifteen, sample, elapsed_ms, 900_000),
+    }
+}
+
+/// Converts a runnable-thread count and logical CPU count into a load sample.
+pub fn runnable_load(running: u64, total_cpus: u64) -> f64 {
+    if total_cpus == 0 {
+        return 0.0
+    }
+    running.to_f64() / total_cpus.to_f64()
+}
+
+pub fn parse_loadavg(text: str) -> Option<ProcLoadAverage> {
+    let fields = text.split_whitespace()
+    if fields.len() < 5 {
+        return .None
+    }
+    let one = match parse_f64_opt(fields[0].clone()) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let five = match parse_f64_opt(fields[1].clone()) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let fifteen = match parse_f64_opt(fields[2].clone()) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let pair = try {
+        std.text.split_once(fields[3].clone(), "/")?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    let running = match parse_u64_opt(pair.before.clone()) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let total = match parse_u64_opt(pair.after.clone()) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let last_pid = match parse_u64_opt(fields[4].clone()) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    .Some(ProcLoadAverage {
+        one: one,
+        five: five,
+        fifteen: fifteen,
+        running: running,
+        total: total,
+        last_pid: last_pid,
+    })
+}
+
+pub fn LoadAverage.from_loadavg(sample: ProcLoadAverage) -> LoadAverage {
+    LoadAverage { one: sample.one, five: sample.five, fifteen: sample.fifteen }
+}
+
+/// Parses `/proc/net/dev`, skipping its two header lines and malformed rows.
+pub fn parse_proc_net_dev(text: str) -> Vec<NetworkInterfaceStat> {
+    let out: Vec<NetworkInterfaceStat> = Vec.new()
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len > 0 && trimmed.contains(":") {
+            let pair = try {
+                std.text.split_once(trimmed, ":")?
+            } catch {
+                std.NotFound { .. } => std.text.Pair { before: "", after: "" },
+            }
+            let name = pair.before.trim()
+            if name.len > 0 && !name.contains("|") {
+                let fields = pair.after.trim().split_whitespace()
+                if fields.len() >= 10 {
+                    let rx_bytes = parse_u64_opt(fields[0].clone())
+                    let rx_packets = parse_u64_opt(fields[1].clone())
+                    let tx_bytes = parse_u64_opt(fields[8].clone())
+                    let tx_packets = parse_u64_opt(fields[9].clone())
+                    match (rx_bytes, rx_packets, tx_bytes, tx_packets) {
+                        (.Some(rx_b), .Some(rx_p), .Some(tx_b), .Some(tx_p)) => {
+                            out.push(NetworkInterfaceStat {
+                                name: name.clone(),
+                                counters: NetCounters {
+                                    rx_bytes: rx_b,
+                                    tx_bytes: tx_b,
+                                    rx_packets: rx_p,
+                                    tx_packets: tx_p,
+                                },
+                            })
+                        },
+                        _ => (),
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Bytes grown between two counter readings; a decrease is a counter reset
+/// and contributes zero rather than underflowing.
+pub fn net_byte_delta(previous: u64, current: u64) -> u64 {
+    if current < previous {
+        0
+    } else {
+        current - previous
+    }
+}
+
+/// Converts a byte delta over `elapsed_ns` into bits per second, guarding
+/// zero elapsed time and overflowing f64->u64 conversion.
+pub fn rate_bits_per_second(delta_bytes: u64, elapsed_ns: u64) -> u64 {
+    if delta_bytes == 0 || elapsed_ns == 0 {
+        return 0
+    }
+    let rate = delta_bytes.to_f64() * 8_000_000_000.0 / elapsed_ns.to_f64()
+    if rate <= 0.0 {
+        return 0
+    }
+    let max = std.u64.MAX.to_f64()
+    if rate >= max {
+        return std.u64.MAX
+    }
+    std.f64.round(rate).to_u64()
+}
+
+/// Computes rx/tx byte deltas and bits-per-second rates between two network
+/// counter samples.
+pub fn compute_net_rates(
+    prev_rx: u64,
+    prev_tx: u64,
+    cur_rx: u64,
+    cur_tx: u64,
+    elapsed_ns: u64,
+) -> NetRates {
+    let rx_delta = net_byte_delta(prev_rx, cur_rx)
+    let tx_delta = net_byte_delta(prev_tx, cur_tx)
+    NetRates {
+        rx_bytes_delta: rx_delta,
+        tx_bytes_delta: tx_delta,
+        rx_bits_per_second: rate_bits_per_second(rx_delta, elapsed_ns),
+        tx_bits_per_second: rate_bits_per_second(tx_delta, elapsed_ns),
+    }
+}

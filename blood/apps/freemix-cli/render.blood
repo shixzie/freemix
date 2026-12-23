@@ -1,0 +1,184 @@
+namespace freemix_cli_main
+
+// Program/Preview rendering: deterministic frames from each project input's
+// simulated source, composited through `freemix.render.render_program` /
+// `render_preview` (busy full-frame scene) and encoded to PPM or PNG bytes.
+//
+// Simulated Bars inputs use `freemix.sim.sim_render_video_sized` with a
+// per-input frame phase offset (`(input_id - 1) * 4`) and source id, so the
+// moving white marker box and counter stripes visually identify which input
+// is on air. Solid simulated inputs render their exact RGBA color.
+
+pub fn solid_frame(
+    width: u64,
+    height: u64,
+    rate: freemix.types.FrameRate,
+    red: u8,
+    green: u8,
+    blue: u8,
+    alpha: u8,
+) -> freemix.types.RawVideo {
+    let pixels = width * height
+    let data: Vec<u8> = Vec.with_capacity(pixels * 4u64)
+    let i = 0u64
+    while i < pixels {
+        data.push(red)
+        data.push(green)
+        data.push(blue)
+        data.push(alpha)
+        i += 1u64
+    }
+    let format = freemix.types.VideoFormat {
+        dims: freemix.types.VideoDimensions { width, height }
+        rate
+        pixel: freemix.types.PixelFormat.Rgba8
+        scan: freemix.types.ScanMode.Progressive
+        color: freemix.types.BT709_LIMITED
+    }
+    let duration = if rate.num == 0u64 || rate.den == 0u64 { 0u64 } else { rate.frame_ns() }
+    freemix.types.RawVideo {
+        data
+        format
+        pts_ns: 0i64
+        duration_ns: duration
+        keyframe: true
+    }
+}
+
+priv fn sim_frame_phase(frame_number: u64, source_id: u64) -> u64 {
+    if source_id == 0u64 {
+        return frame_number
+    }
+    frame_number + (source_id - 1u64) * 4u64
+}
+
+priv fn simulated_bars_frame(
+    frame_number: u64,
+    source_id: u64,
+    rate: freemix.types.FrameRate,
+    width: u64,
+    height: u64,
+) -> freemix.types.RawVideo fails { CliFailure } {
+    let phase = sim_frame_phase(frame_number, source_id)
+    try {
+        freemix.sim.sim_render_video_sized(phase, rate, width, height, source_id)?
+    } catch {
+        e => fail CliFailure.domain("cannot render simulated input ${source_id}: ${std.text.show(e)}")
+    }
+}
+
+/// Generates the deterministic source picture for one project input at the
+/// requested output size.
+pub fn source_frame_for_input(
+    project: freemix.model.Project,
+    input: freemix.model.Input,
+    frame_number: u64,
+    width: u64,
+    height: u64,
+) -> freemix.types.RawVideo fails { CliFailure } {
+    let rate = project.settings.frame_rate
+    let source_id = input.id.value
+    match input.kind {
+        .Simulated { video, .. } => match video {
+            .Solid { red, green, blue, alpha } => solid_frame(width, height, rate, red, green, blue, alpha),
+            .Bars => simulated_bars_frame(frame_number, source_id, rate, width, height)?,
+        },
+        _ => simulated_bars_frame(frame_number, source_id, rate, width, height)?,
+    }
+}
+
+/// Renders the requested bus (Program by default, Preview when `preview`)
+/// through the real render planner/compositor, returning the RGBA RawVideo.
+pub fn render_bus_frame(
+    session: CliSession,
+    width: u64,
+    height: u64,
+    preview: bool,
+) -> freemix.types.RawVideo fails { CliFailure } {
+    if width < MIN_RENDER_WIDTH || height < MIN_RENDER_HEIGHT {
+        fail CliFailure.domain("render dimensions ${width}x${height} are too small for simulated sources (minimum ${MIN_RENDER_WIDTH}x${MIN_RENDER_HEIGHT})")
+    }
+    if width > MAX_RENDER_SIDE || height > MAX_RENDER_SIDE {
+        fail CliFailure.domain("render dimensions ${width}x${height} exceed the ${MAX_RENDER_SIDE} pixel side limit")
+    }
+    let program_id = program_value(session.show.clone())
+    let preview_id = preview_value(session.show.clone())
+    if program_id == 0u64 || preview_id == 0u64 {
+        fail CliFailure.domain("engine show has no Program/Preview input")
+    }
+    let frame_number = session.show.current_frame
+    let frames: Vec<freemix.render.SourceFrame> = []
+    for input in session.project.inputs {
+        let raw = source_frame_for_input(session.project.clone(), input.clone(), frame_number, width, height)?
+        frames.push(freemix.render.SourceFrame.new(input.id.value, raw))
+    }
+    let pts_ns = 0i64
+    let request = freemix.render.ShowRenderInput.new(program_id, preview_id, frame_number, pts_ns, width, height)
+    let grades = freemix.render.GradeSet.new()
+    let grade_cache = freemix.render.CompiledGradeCache.new()
+    let title_cache = freemix.render.TitleRenderCache.new()
+    let rendered = if preview {
+        try {
+            freemix.render.render_preview(request, frames, grades, mut grade_cache, mut title_cache)?
+        } catch {
+            e => fail CliFailure.domain("render failed: ${std.text.show(e)}")
+        }
+    } else {
+        try {
+            freemix.render.render_program(request, frames, grades, mut grade_cache, mut title_cache)?
+        } catch {
+            e => fail CliFailure.domain("render failed: ${std.text.show(e)}")
+        }
+    }
+    rendered.frame.clone()
+}
+
+fn is_png_path(path: str) -> bool {
+    path.ends_with(".png") || path.ends_with(".PNG") || path.ends_with(".Png")
+}
+
+/// Renders and atomically writes PPM (binary P6) or PNG bytes to `output`.
+/// PNG is selected by a `.png` suffix (case variants included), matching the
+/// Rust CLI `write_title_frame`; every other suffix writes binary P6 PPM.
+pub fn render_and_write(
+    session: CliSession,
+    output: str,
+    width: u64,
+    height: u64,
+    preview: bool,
+) -> CliRenderReport needs { std.sys.Fs } fails { CliFailure } {
+    let frame = render_bus_frame(session.clone(), width, height, preview)?
+    let png = is_png_path(output)
+    let encoded = if png {
+        try {
+            freemix.render.encode_still(frame.clone(), freemix.render.StillExportFormat.Png)?
+        } catch {
+            e => fail CliFailure.domain("PNG encode failed: ${std.text.show(e)}")
+        }
+    } else {
+        try {
+            freemix.render.encode_still(frame.clone(), freemix.render.StillExportFormat.Ppm)?
+        } catch {
+            e => fail CliFailure.domain("PPM encode failed: ${std.text.show(e)}")
+        }
+    }
+    let byte_len = encoded.len()
+    try {
+        std.sys.Fs.write_atomic(output, encoded)?
+    } catch {
+        e => fail CliFailure.domain("cannot write `${output}`: ${std.text.show(e)}")
+    }
+    let input = if preview {
+        preview_value(session.show.clone())
+    } else {
+        program_value(session.show.clone())
+    }
+    CliRenderReport {
+        width
+        height
+        input
+        target: if preview { "preview" } else { "program" }
+        format: if png { "png" } else { "ppm" }
+        bytes: byte_len
+    }
+}

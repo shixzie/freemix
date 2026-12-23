@@ -1,0 +1,266 @@
+namespace freemix.audio
+
+// Abstract mixer-routing model checked with verify.spec / try_explore.
+// Two strips, one destination on bus 0 (Master), and source selector codes:
+//   0 none
+//   1 strip 0 included
+//   2 strip 1 included
+//   3 strip 0 mix-minus excluded
+//   4 strip 1 mix-minus excluded
+//   5 bus 1 (valid cross-bus take)
+//   6 bus 0 (SELF-FEED: rejected by the real machine and the model)
+@derive(Copy, Eq, Hash, Show)
+priv struct MixModelState {
+    pub mute0: bool,
+    pub mute1: bool,
+    pub solo0: bool,
+    pub solo1: bool,
+    pub safe0: bool,
+    pub safe1: bool,
+    pub afv0: bool,
+    pub afv1: bool,
+    pub video: bool,
+    pub gain_step: u8,
+    pub take: u8,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum MixAct {
+    Mute { strip: u8 }
+    Solo { strip: u8 }
+    SoloSafe { strip: u8 }
+    Afv { strip: u8 }
+    Video
+    GainUp
+    GainDown
+    Take { source: u8 }
+}
+
+@derive(Copy)
+priv struct MixModel {
+    pub broken_self_feed: bool,
+}
+
+priv fn mm_muted(s: MixModelState, strip: u8) -> bool {
+    if strip == 0 { s.mute0 } else { s.mute1 }
+}
+
+priv fn mm_soloed(s: MixModelState, strip: u8) -> bool {
+    if strip == 0 { s.solo0 } else { s.solo1 }
+}
+
+priv fn mm_safe(s: MixModelState, strip: u8) -> bool {
+    if strip == 0 { s.safe0 } else { s.safe1 }
+}
+
+priv fn mm_afv(s: MixModelState, strip: u8) -> bool {
+    if strip == 0 { s.afv0 } else { s.afv1 }
+}
+
+priv fn mm_any_solo(s: MixModelState) -> bool {
+    s.solo0 || s.solo1
+}
+
+priv fn mm_audible(s: MixModelState, strip: u8) -> bool {
+    if mm_muted(s, strip) { return false }
+    if mm_afv(s, strip) && !s.video { return false }
+    if mm_any_solo(s) {
+        return mm_soloed(s, strip) || mm_safe(s, strip)
+    }
+    true
+}
+
+priv fn mm_gain_raw(step: u8) -> i64 {
+    if step == 0 { -110_000 } else if step == 1 { 0 } else { 130_000 }
+}
+
+priv fn mm_effective_gain(s: MixModelState) -> i64 {
+    clamp_gain_millidb(mm_gain_raw(s.gain_step))
+}
+
+priv fn mm_take_source(take: u8, strip: u8) -> bool {
+    if strip == 0 { take == 1 || take == 3 } else { take == 2 || take == 4 }
+}
+
+priv fn mm_take_excluded(take: u8, strip: u8) -> bool {
+    if strip == 0 { take == 3 } else { take == 4 }
+}
+
+priv fn mm_take_contribution(take: u8, strip: u8) -> bool {
+    mm_take_source(take, strip) && !mm_take_excluded(take, strip)
+}
+
+priv fn mm_break(mut broken: Vec<verify.FailureId>, name: str) {
+    broken.push(verify.FailureId.invariant(name, verify.FailureKind.Custom(name.clone())))
+}
+
+impl verify.Model<MixModelState, MixAct> for MixModel {
+    fn init(m: Self, mut out: Vec<MixModelState>) {
+        out.push(MixModelState {
+            mute0: false,
+            mute1: false,
+            solo0: false,
+            solo1: false,
+            safe0: false,
+            safe1: false,
+            afv0: false,
+            afv1: false,
+            video: false,
+            gain_step: 1,
+            take: 0,
+        })
+    }
+
+    fn actions(m: Self, s: MixModelState, mut out: Vec<MixAct>) {
+        out.push(.Mute { strip: 0 })
+        out.push(.Mute { strip: 1 })
+        out.push(.Solo { strip: 0 })
+        out.push(.Solo { strip: 1 })
+        out.push(.SoloSafe { strip: 0 })
+        out.push(.SoloSafe { strip: 1 })
+        out.push(.Afv { strip: 0 })
+        out.push(.Afv { strip: 1 })
+        out.push(.Video)
+        if s.gain_step < 2 { out.push(.GainUp) }
+        if s.gain_step > 0 { out.push(.GainDown) }
+        let src: u8 = 0
+        while src <= 6 {
+            out.push(.Take { source: src })
+            src += 1
+        }
+    }
+
+    fn step(m: Self, s: MixModelState, a: MixAct) -> Option<MixModelState> {
+        match a {
+            .Mute { strip } => if strip == 0 {
+                .Some(MixModelState { mute0: !s.mute0, ..s })
+            } else {
+                .Some(MixModelState { mute1: !s.mute1, ..s })
+            },
+            .Solo { strip } => if strip == 0 {
+                .Some(MixModelState { solo0: !s.solo0, ..s })
+            } else {
+                .Some(MixModelState { solo1: !s.solo1, ..s })
+            },
+            .SoloSafe { strip } => if strip == 0 {
+                .Some(MixModelState { safe0: !s.safe0, ..s })
+            } else {
+                .Some(MixModelState { safe1: !s.safe1, ..s })
+            },
+            .Afv { strip } => if strip == 0 {
+                .Some(MixModelState { afv0: !s.afv0, ..s })
+            } else {
+                .Some(MixModelState { afv1: !s.afv1, ..s })
+            },
+            .Video => .Some(MixModelState { video: !s.video, ..s }),
+            .GainUp => if s.gain_step < 2 {
+                .Some(MixModelState { gain_step: s.gain_step + 1, ..s })
+            } else {
+                .None
+            },
+            .GainDown => if s.gain_step > 0 {
+                .Some(MixModelState { gain_step: s.gain_step - 1, ..s })
+            } else {
+                .None
+            },
+            .Take { source } => {
+                if source > 6 { return .None }
+                if source == 6 && !m.broken_self_feed {
+                    // Bus 0 feeding destination on bus 0 is rejected.
+                    return .None
+                }
+                .Some(MixModelState { take: source, ..s })
+            }
+        }
+    }
+
+    fn check(m: Self, s: MixModelState, mut broken: Vec<verify.FailureId>) {
+        // 1. Solo gates only non-solo, non-solo-safe strips.
+        if mm_any_solo(s) {
+            let i: u8 = 0
+            while i < 2 {
+                if !mm_soloed(s, i) && !mm_safe(s, i) && mm_audible(s, i) {
+                    mm_break(mut broken, "solo_silences_non_solo")
+                }
+                i += 1
+            }
+            // 2. An unmuted, video-visible solo-safe strip stays audible.
+            let j: u8 = 0
+            while j < 2 {
+                if mm_safe(s, j) && !mm_muted(s, j) && (!mm_afv(s, j) || s.video) && !mm_audible(s, j) {
+                    mm_break(mut broken, "solo_safe_preserved")
+                }
+                j += 1
+            }
+        }
+        // 3. AFV strips are hidden while their video is absent.
+        let a: u8 = 0
+        while a < 2 {
+            if mm_afv(s, a) && !s.video && mm_audible(s, a) {
+                mm_break(mut broken, "afv_hidden_without_video")
+            }
+            if mm_muted(s, a) && mm_audible(s, a) {
+                mm_break(mut broken, "muted_silent")
+            }
+            a += 1
+        }
+        // 4. Effective gains stay clamped inside the legal milli-dB range.
+        let eff = mm_effective_gain(s)
+        if eff < MIN_GAIN_MILLIDB || eff > MAX_GAIN_MILLIDB {
+            mm_break(mut broken, "gain_bounded")
+        }
+        if s.gain_step == 0 && eff != MIN_GAIN_MILLIDB {
+            mm_break(mut broken, "gain_clamped_low")
+        }
+        if s.gain_step == 2 && eff != MAX_GAIN_MILLIDB {
+            mm_break(mut broken, "gain_clamped_high")
+        }
+        let lin = db_to_linear(eff)
+        if !std.f32.is_finite(lin) || lin < 0.0 || lin > MAX_GAIN_LINEAR + 0.001 {
+            mm_break(mut broken, "gain_linear_bounded")
+        }
+        // 5. A destination take never feeds bus 0's own output back into bus 0.
+        if s.take == 6 || s.take > 6 {
+            mm_break(mut broken, "no_bus_self_feed")
+        }
+        // 6. Mix-minus excludes its strip; included takes stay audible.
+        let i6: u8 = 0
+        while i6 < 2 {
+            if mm_take_excluded(s.take, i6) && mm_take_contribution(s.take, i6) {
+                mm_break(mut broken, "mix_minus_excludes")
+            }
+            if mm_take_source(s.take, i6) && !mm_take_excluded(s.take, i6) && !mm_take_contribution(s.take, i6) {
+                mm_break(mut broken, "take_included")
+            }
+            i6 += 1
+        }
+        let _ = m
+    }
+}
+
+impl verify.Named<MixAct> for MixModel {
+    fn action_name(m: Self, a: MixAct) -> str {
+        match a {
+            .Mute { strip } => "mute",
+            .Solo { strip } => "solo",
+            .SoloSafe { strip } => "solo_safe",
+            .Afv { strip } => "afv",
+            .Video => "video",
+            .GainUp => "gain_up",
+            .GainDown => "gain_down",
+            .Take { source } => "take",
+        }
+    }
+}
+
+test "model: mixer routing invariants are proved" {
+    let sp = verify.spec<MixModel, MixModelState, MixAct>(MixModel { broken_self_feed: false })
+    let report = sp.try_explore(.{ name: "mixer-routing" })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+test "model: allowing bus self-feed is caught as violated" {
+    let sp = verify.spec<MixModel, MixModelState, MixAct>(MixModel { broken_self_feed: true })
+    let report = sp.try_explore(.{ name: "mixer-routing-broken" })
+    assert report.verdict is verify.Proof.Violated { .. }
+}

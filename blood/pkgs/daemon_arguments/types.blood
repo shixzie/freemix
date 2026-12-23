@@ -1,0 +1,506 @@
+namespace freemix.daemon_arguments
+
+/// The default control listener: one ephemeral loopback port.
+pub const DEFAULT_LISTEN_TEXT: str = "127.0.0.1:0"
+/// The most names `--web-host` accepts.
+pub const MAX_WEB_HOSTS: u64 = 8
+/// The daemon's recorder slots.
+pub const RECORDER_SLOTS: u64 = 2
+/// Longest `--record-segment-seconds` value.
+pub const MAX_RECORD_SEGMENT_SECONDS: u64 = 86_400
+/// Bounds of `--record-bitrate-kbps`.
+pub const MIN_RECORD_VIDEO_BITRATE_KBPS: u64 = 1_000
+pub const MAX_RECORD_VIDEO_BITRATE_KBPS: u64 = 100_000
+/// Bounds of `--record-audio-bitrate-kbps`.
+pub const MIN_RECORD_AUDIO_BITRATE_KBPS: u64 = 8
+pub const MAX_RECORD_AUDIO_BITRATE_KBPS: u64 = 1_024
+/// Longest diagnostic stop after.
+pub const MAX_DIAGNOSTIC_STOP_MS: u64 = 24 * 60 * 60 * 1_000
+
+/// A command-line failure whose message is already operator-facing. The pure
+/// parser receives arguments without the program name.
+@derive(Eq, Show)
+pub struct ArgError {
+    pub message: str,
+}
+
+/// How the gateway serves its pages and WebSocket.
+@derive(Eq, Show)
+pub enum WebTls {
+    Off
+    LocalCa
+    Files { cert: str, key: str }
+}
+
+/// `--web-tls`, `--web-tls-cert`, `--web-tls-key`, `--web-state-dir`,
+/// `--web-host`, `--web-mdns-name`, and `--no-web-mdns`.
+@derive(Eq, Show)
+pub struct WebSettings {
+    pub tls: WebTls
+    pub state_dir: Option<str>
+    pub hosts: Vec<str>
+    pub mdns_name: Option<str>
+    pub no_mdns: bool
+}
+
+pub fn WebSettings.default_settings() -> WebSettings {
+    WebSettings {
+        tls: WebTls.Off,
+        state_dir: .None,
+        hosts: Vec.new(),
+        mdns_name: .None,
+        no_mdns: false,
+    }
+}
+
+/// How a display is selected for one output.
+@derive(Eq, Show)
+pub enum DisplaySelector {
+    Index { index: u64 }
+    Name { name: str }
+    PlatformId { id: str }
+}
+
+/// What a display output shows.
+@derive(Copy, Eq, Show)
+pub enum OutputSource {
+    Program
+    Preview
+    Output { output_id: u64 }
+    Multiview { index: u64 }
+    Confidence { index: u64 }
+}
+
+/// A display mode: `current` (all zeros) or `WIDTHxHEIGHT[@HZ]`.
+@derive(Copy, Eq, Show)
+pub struct DisplayMode {
+    pub width: u64
+    pub height: u64
+    pub hz: u64
+}
+
+pub fn DisplayMode.current() -> DisplayMode {
+    DisplayMode { width: 0, height: 0, hz: 0 }
+}
+
+/// How a picture fits a display.
+@derive(Copy, Eq, Show)
+pub enum DisplayScaling {
+    Fit
+    Fill
+    Stretch
+    OneToOne
+}
+
+/// One parsed `--display-output` spec.
+@derive(Eq, Show)
+pub struct DisplayOutputConfig {
+    pub selector: DisplaySelector
+    pub source: OutputSource
+    pub mode: DisplayMode
+    pub scaling: DisplayScaling
+    pub hdr: bool
+}
+
+pub fn DisplayOutputConfig.validate(config: DisplayOutputConfig) -> () fails { ArgError } {
+    match config.selector.clone() {
+        .Index { index } => {
+            if index > 255 {
+                fail ArgError { message: "display index is outside 0..=255" }
+            }
+        },
+        .Name { name } => {
+            if name.len == 0 {
+                fail ArgError { message: "display name is empty" }
+            }
+        },
+        .PlatformId { id } => {
+            if id.len == 0 {
+                fail ArgError { message: "display platform id is empty" }
+            }
+        },
+    }
+    if config.mode.width == 0 || config.mode.height == 0 {
+        if config.mode.width != 0 || config.mode.height != 0 || config.mode.hz != 0 {
+            fail ArgError { message: "display mode must be current or WIDTHxHEIGHT[@HZ]" }
+        }
+    } else {
+        if config.mode.width > 16_384 || config.mode.height > 16_384 {
+            fail ArgError { message: "display mode is implausibly large" }
+        }
+        if config.mode.hz > 1_000 {
+            fail ArgError { message: "display refresh rate is implausibly large" }
+        }
+    }
+    match config.source {
+        .Output { output_id } => {
+            if output_id == 0 {
+                fail ArgError { message: "output display source needs a nonzero output id" }
+            }
+        },
+        .Multiview { index } | .Confidence { index } => {
+            if index < 1 || index > 2 {
+                fail ArgError { message: "multiview and confidence sources are 1 or 2" }
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Typed daemon serve configuration. Flags absent from the command line keep
+/// the defaults here; validation is performed after the whole line is parsed
+/// so conflicting options are refused with one clear message.
+@derive(Eq, Show)
+pub struct DaemonConfig {
+    pub project: str
+    pub listen: std.sys.SocketAddr
+    pub web_listen: Option<std.sys.SocketAddr>
+    pub web: WebSettings
+    pub status_listen: Option<std.sys.SocketAddr>
+    pub hls_listen: Option<std.sys.SocketAddr>
+    pub live_lan_listen: Option<std.sys.SocketAddr>
+    pub vmix_listen: Option<std.sys.SocketAddr>
+    pub vmix_http_listen: Option<std.sys.SocketAddr>
+    pub once: bool
+    pub native_media: bool
+    pub fullscreen_program: bool
+    pub fullscreen_display: Option<u64>
+    pub display_outputs: Vec<DisplayOutputConfig>
+    pub display_inventory: Option<str>
+    pub capture_inventory: Option<str>
+    pub presenter_fallback: bool
+    pub display_presenter: bool
+    pub camera_helper: Option<str>
+    pub record_program: Option<str>
+    pub record_output: Option<u64>
+    pub record_program_2: Option<str>
+    pub record_output_2: Option<u64>
+    pub record_wav: bool
+    pub record_segment_seconds: Option<u32>
+    pub record_segment_seconds_2: Option<u32>
+    pub record_bitrate_kbps: Option<u32>
+    pub record_bitrate_kbps_2: Option<u32>
+    pub record_audio_bitrate_kbps: Option<u32>
+    pub record_audio_bitrate_kbps_2: Option<u32>
+    pub record_fallback_dir: Option<str>
+    pub diagnostic_stop_after_ms: Option<u64>
+    pub recover_to_checkpoint: bool
+    pub headless: bool
+    pub simulate: bool
+    pub demo: bool
+    pub config_path: Option<str>
+}
+
+pub fn DaemonConfig.new(project: str) -> DaemonConfig {
+    DaemonConfig {
+        project: project.clone(),
+        listen: std.sys.SocketAddr.localhost(0),
+        web_listen: .None,
+        web: WebSettings.default_settings(),
+        status_listen: .None,
+        hls_listen: .None,
+        live_lan_listen: .None,
+        vmix_listen: .None,
+        vmix_http_listen: .None,
+        once: false,
+        native_media: false,
+        fullscreen_program: false,
+        fullscreen_display: .None,
+        display_outputs: Vec.new(),
+        display_inventory: .None,
+        capture_inventory: .None,
+        presenter_fallback: false,
+        display_presenter: false,
+        camera_helper: .None,
+        record_program: .None,
+        record_output: .None,
+        record_program_2: .None,
+        record_output_2: .None,
+        record_wav: false,
+        record_segment_seconds: .None,
+        record_segment_seconds_2: .None,
+        record_bitrate_kbps: .None,
+        record_bitrate_kbps_2: .None,
+        record_audio_bitrate_kbps: .None,
+        record_audio_bitrate_kbps_2: .None,
+        record_fallback_dir: .None,
+        diagnostic_stop_after_ms: .None,
+        recover_to_checkpoint: false,
+        headless: false,
+        simulate: false,
+        demo: false,
+        config_path: .None,
+    }
+}
+
+/// The parsed top-level daemon command.
+@derive(Eq, Show)
+pub enum DaemonCommand {
+    Serve { config: DaemonConfig }
+    Help
+    Version
+}
+
+/// Whether `address` is an IPv4 or IPv6 loopback address.
+pub fn addr_is_loopback(address: std.sys.SocketAddr) -> bool {
+    match std.sys.SocketAddr.ip(address) {
+        .V4(v4) => {
+            let octets = v4.octets()
+            octets[0] == 127u8
+        },
+        .V6(v6) => {
+            let bytes = v6.octets()
+            let zero = true
+            for i in 0..15 {
+                if bytes[i] != 0u8 {
+                    zero = false
+                }
+            }
+            zero && bytes[15] == 1u8
+        },
+    }
+}
+
+/// Whether `address` names the unspecified address (`0.0.0.0` or `::`).
+pub fn addr_is_unspecified(address: std.sys.SocketAddr) -> bool {
+    match std.sys.SocketAddr.ip(address) {
+        .V4(v4) => {
+            let octets = v4.octets()
+            octets[0] == 0u8 && octets[1] == 0u8 && octets[2] == 0u8 && octets[3] == 0u8
+        },
+        .V6(v6) => {
+            let bytes = v6.octets()
+            let zero = true
+            for i in 0..16 {
+                if bytes[i] != 0u8 {
+                    zero = false
+                }
+            }
+            zero
+        },
+    }
+}
+
+pub fn WebSettings.validate(settings: WebSettings, web_listen: Option<std.sys.SocketAddr>) -> () fails { ArgError } {
+    match web_listen {
+        .None => {
+            if settings != WebSettings.default_settings() {
+                fail ArgError { message: "web gateway options require --web-listen" }
+            }
+        },
+        .Some(address) => {
+            if !addr_is_loopback(address) && settings.tls == WebTls.Off {
+                fail ArgError {
+                    message: "--web-listen on a non-loopback address requires TLS (--web-tls, or --web-tls-cert with --web-tls-key); plain HTTP is loopback-only",
+                }
+            }
+        },
+    }
+    if settings.mdns_name is .Some(_) && settings.no_mdns {
+        fail ArgError { message: "--web-mdns-name cannot be combined with --no-web-mdns" }
+    }
+    if settings.mdns_name is .Some(_) {
+        match web_listen {
+            .Some(address) => {
+                if addr_is_loopback(address) {
+                    fail ArgError {
+                        message: "--web-mdns-name needs a LAN --web-listen address (mDNS is never advertised on loopback)",
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+/// Whether the gateway at `address` advertises itself over mDNS: on a LAN
+/// address, unless `--no-web-mdns`.
+pub fn WebSettings.advertises(settings: WebSettings, address: std.sys.SocketAddr) -> bool {
+    !settings.no_mdns && !addr_is_loopback(address)
+}
+
+/// Resolves the web state directory like the daemon: `--web-state-dir`, then
+/// `$XDG_STATE_HOME/freemix/web`, then `$HOME/.local/state/freemix/web`.
+pub fn WebSettings.resolved_state_dir(
+    settings: WebSettings,
+    home: Option<str>,
+    xdg_state_home: Option<str>,
+) -> Option<str> {
+    match settings.state_dir.clone() {
+        .Some(directory) => .Some(directory.clone()),
+        .None => match xdg_state_home.clone() {
+            .Some(base) => {
+                if base.len > 0 && base.starts_with("/") {
+                    .Some(std.path.join(base, "freemix/web"))
+                } else {
+                    resolved_home_state_dir(home.clone())
+                }
+            },
+            .None => resolved_home_state_dir(home.clone()),
+        },
+    }
+}
+
+priv fn resolved_home_state_dir(home: Option<str>) -> Option<str> {
+    match home.clone() {
+        .Some(directory) => {
+            if directory.len > 0 {
+                .Some(std.path.join(directory, ".local/state/freemix/web"))
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Validates the whole serve configuration against the same relationships
+/// the Rust daemon enforces before it starts.
+pub fn DaemonConfig.validate(config: DaemonConfig) -> () fails { ArgError } {
+    if config.project.len == 0 {
+        fail ArgError { message: "missing project path" }
+    }
+    if config.simulate && config.native_media {
+        fail ArgError { message: "--sim cannot be combined with --native-media" }
+    }
+    if config.demo && config.native_media {
+        fail ArgError { message: "--demo cannot be combined with --native-media" }
+    }
+    if config.headless && (config.fullscreen_program || config.display_presenter || config.display_outputs.len() > 0) {
+        fail ArgError { message: "--headless cannot be combined with a windowed display option" }
+    }
+    if config.fullscreen_program && !config.native_media {
+        fail ArgError { message: "--fullscreen-program requires --native-media" }
+    }
+    if config.fullscreen_display is .Some(_) && !config.fullscreen_program {
+        fail ArgError { message: "--fullscreen-display requires --fullscreen-program" }
+    }
+    if config.fullscreen_display is .Some(index) && index > 255 {
+        fail ArgError { message: "invalid --fullscreen-display index" }
+    }
+    if !config.display_outputs.is_empty() && !config.native_media {
+        fail ArgError { message: "--display-output requires --native-media" }
+    }
+    if !config.display_outputs.is_empty() && (config.fullscreen_program || config.fullscreen_display is .Some(_)) {
+        fail ArgError {
+            message: "--display-output replaces --fullscreen-program and --fullscreen-display; use display=index:<n> instead",
+        }
+    }
+    if config.display_outputs.len() > 2 {
+        fail ArgError { message: "at most two --display-output options" }
+    }
+    for i in 0..config.display_outputs.len() {
+        DisplayOutputConfig.validate(config.display_outputs[i].clone())?
+    }
+    if config.display_presenter && !config.native_media {
+        fail ArgError { message: "--display-presenter requires --native-media" }
+    }
+    if config.display_inventory is .Some(_) && !config.native_media {
+        fail ArgError { message: "--diagnostic-display-inventory requires --native-media" }
+    }
+    if config.display_inventory is .Some(_) && (config.fullscreen_program || config.display_presenter) {
+        fail ArgError {
+            message: "--diagnostic-display-inventory presents headlessly and cannot be combined with --fullscreen-program or --display-presenter",
+        }
+    }
+    if config.capture_inventory is .Some(_) && !config.native_media {
+        fail ArgError { message: "--diagnostic-capture-inventory requires --native-media" }
+    }
+    if config.camera_helper is .Some(_) && !config.native_media {
+        fail ArgError { message: "--camera-helper requires --native-media" }
+    }
+    if config.record_program is .Some(_) && !config.native_media {
+        fail ArgError { message: "--record-program requires --native-media" }
+    }
+    if config.record_program_2 is .Some(_) && !config.native_media {
+        fail ArgError { message: "--record-program-2 requires --native-media" }
+    }
+    if config.record_output is .Some(_) && config.record_program is .None {
+        fail ArgError { message: "--record-output requires --record-program" }
+    }
+    if config.record_output_2 is .Some(_) && config.record_program_2 is .None {
+        fail ArgError { message: "--record-output-2 requires --record-program-2" }
+    }
+    if config.record_bitrate_kbps is .Some(_) && config.record_program is .None {
+        fail ArgError { message: "--record-bitrate-kbps requires --record-program" }
+    }
+    if config.record_bitrate_kbps_2 is .Some(_) && config.record_program_2 is .None {
+        fail ArgError { message: "--record-bitrate-kbps-2 requires --record-program-2" }
+    }
+    if config.record_audio_bitrate_kbps is .Some(_) && config.record_program is .None {
+        fail ArgError { message: "--record-audio-bitrate-kbps requires --record-program" }
+    }
+    if config.record_audio_bitrate_kbps_2 is .Some(_) && config.record_program_2 is .None {
+        fail ArgError { message: "--record-audio-bitrate-kbps-2 requires --record-program-2" }
+    }
+    if config.record_wav && config.record_program is .None && config.record_program_2 is .None {
+        fail ArgError { message: "--record-wav requires --record-program or --record-program-2" }
+    }
+    if config.record_fallback_dir is .Some(_) && config.record_program is .None && config.record_program_2 is .None {
+        fail ArgError { message: "--record-fallback-dir requires --record-program or --record-program-2" }
+    }
+    if config.record_segment_seconds is .Some(_) && config.record_program is .None {
+        fail ArgError { message: "--record-segment-seconds requires --record-program" }
+    }
+    if config.record_segment_seconds_2 is .Some(_) && config.record_program_2 is .None {
+        fail ArgError { message: "--record-segment-seconds-2 requires --record-program-2" }
+    }
+    if config.recover_to_checkpoint && config.fullscreen_program {
+        fail ArgError {
+            message: "--recover-to-checkpoint cannot be combined with --fullscreen-program; abandon the batches with one headless start, then start fullscreen",
+        }
+    }
+    if config.diagnostic_stop_after_ms is .Some(_) && config.once {
+        fail ArgError { message: "--diagnostic-stop-after cannot be combined with --once" }
+    }
+    if config.diagnostic_stop_after_ms is .Some(_) && config.fullscreen_program {
+        fail ArgError { message: "--diagnostic-stop-after currently supports headless native mode only" }
+    }
+    WebSettings.validate(config.web, config.web_listen)?
+    if config.web_listen is .Some(_) && config.once {
+        fail ArgError { message: "--web-listen cannot be combined with --once" }
+    }
+    validate_loopback_listener(config.status_listen, "--status-listen", true)?
+    validate_loopback_listener(config.vmix_listen, "--vmix-listen", true)?
+    validate_loopback_listener(config.vmix_http_listen, "--vmix-http-listen", true)?
+    validate_loopback_listener(config.hls_listen, "--hls-listen", true)?
+    validate_loopback_listener(config.live_lan_listen, "--live-lan-listen", false)?
+    if config.hls_listen is .Some(_) && !config.native_media {
+        fail ArgError { message: "--hls-listen requires --native-media" }
+    }
+    if config.live_lan_listen is .Some(_) && !config.native_media {
+        fail ArgError { message: "--live-lan-listen requires --native-media" }
+    }
+    if config.fullscreen_program {
+        if config.status_listen is .Some(_) {
+            fail ArgError { message: "--status-listen cannot be combined with --fullscreen-program" }
+        }
+        if config.hls_listen is .Some(_) {
+            fail ArgError { message: "--hls-listen cannot be combined with --fullscreen-program" }
+        }
+        if config.live_lan_listen is .Some(_) {
+            fail ArgError { message: "--live-lan-listen cannot be combined with --fullscreen-program" }
+        }
+        if config.vmix_listen is .Some(_) {
+            fail ArgError { message: "--vmix-listen cannot be combined with --fullscreen-program" }
+        }
+        if config.vmix_http_listen is .Some(_) {
+            fail ArgError { message: "--vmix-http-listen cannot be combined with --fullscreen-program" }
+        }
+    }
+}
+
+priv fn validate_loopback_listener(
+    address: Option<std.sys.SocketAddr>,
+    option: str,
+    loopback_only: bool,
+) -> () fails { ArgError } {
+    match address {
+        .Some(listener) => {
+            if loopback_only && !addr_is_loopback(listener) {
+                fail ArgError { message: "${option} must use a loopback address" }
+            }
+        },
+        .None => (),
+    }
+}

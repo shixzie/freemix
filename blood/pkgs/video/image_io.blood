@@ -1,0 +1,941 @@
+namespace freemix.video
+
+pub const STILL_SNIFF_BYTES: u64 = 4096
+pub const MAX_SEQUENCE_FRAMES: u32 = 1 << 20
+pub const MAX_SEQUENCE_DIGITS: u64 = 18
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if ascii_lower(std.text.byte(a, i)) != ascii_lower(std.text.byte(b, i)) { return false }
+        i += 1
+    }
+    true
+}
+
+fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn is_still_file_name(name: str) -> bool {
+    let dot = try { std.text.rfind(name, ".")? } catch { _ => return false }
+    if dot == 0 { return false }
+    let extension = name[dot + 1..name.len()]
+    if ascii_eq_ignore_case(extension, "png") { return true }
+    if ascii_eq_ignore_case(extension, "jpg") || ascii_eq_ignore_case(extension, "jpeg") { return true }
+    if ascii_eq_ignore_case(extension, "webp") { return true }
+    if ascii_eq_ignore_case(extension, "gif") { return true }
+    if ascii_eq_ignore_case(extension, "bmp") { return true }
+    if ascii_eq_ignore_case(extension, "tif") || ascii_eq_ignore_case(extension, "tiff") { return true }
+    if ascii_eq_ignore_case(extension, "svg") { return true }
+    false
+}
+
+pub fn is_supported_image(name: str) -> bool {
+    is_still_file_name(name)
+}
+
+/// A supported image name split around its frame number. The frame number is
+/// the last ASCII digit run before the final `.` (port of `parse_sequence_name`).
+@derive(Eq, Show)
+pub struct SequenceName {
+    pub prefix: str,
+    pub digits: str,
+    pub infix: str,
+    pub extension: str,
+    pub number: u64,
+}
+
+pub fn parse_sequence_name(name: str) -> Option<SequenceName> {
+    if !is_supported_image(name) { return .None }
+    let dot = try { std.text.rfind(name, ".")? } catch { _ => return .None }
+    if dot == 0 || dot >= name.len() { return .None }
+    let end = dot
+    let last_found = false
+    let scan = dot
+    while scan > 0 {
+        scan -= 1
+        if is_digit_byte(std.text.byte(name, scan)) {
+            end = scan + 1
+            last_found = true
+            break
+        }
+    }
+    if !last_found { return .None }
+    let start = end
+    while start > 0 {
+        let c = std.text.byte(name, start - 1)
+        if !is_digit_byte(c) { break }
+        start -= 1
+    }
+    let digit_len = end - start
+    if digit_len == 0 || digit_len > MAX_SEQUENCE_DIGITS { return .None }
+    let number: u64 = 0
+    let i = start
+    while i < end {
+        number = number * 10 + (std.text.byte(name, i) - '0').to_u64()
+        i += 1
+    }
+    .Some(SequenceName {
+        prefix: name[0..start].clone(),
+        digits: name[start..end].clone(),
+        infix: name[end..dot].clone(),
+        extension: name[dot + 1..name.len()].clone(),
+        number,
+    })
+}
+
+pub fn SequenceName.format(parsed: SequenceName) -> str {
+    "${parsed.prefix}${parsed.digits}${parsed.infix}.${parsed.extension}"
+}
+
+/// Zero-padded pattern such as `frame_%04d.png` or `shot_%03d.matte.png`.
+@derive(Eq, Show, std.Json)
+pub struct SequencePattern {
+    pub prefix: str,
+    pub padding: u32,
+    pub infix: str,
+    pub extension: str,
+}
+
+pub fn parse_sequence_pattern(pattern: str) -> SequencePattern fails { VideoError } {
+    let percent: i64 = -1
+    let i: u64 = 0
+    while i < pattern.len() {
+        if std.text.byte(pattern, i) == '%' {
+            percent = i.to_i64()
+            break
+        }
+        i += 1
+    }
+    if percent < 0 { fail VideoError.Pattern { detail: "missing %" } }
+    let p = percent.to_u64()
+    let at = p + 1
+    if at >= pattern.len() { fail VideoError.Pattern { detail: "truncated directive" } }
+    let padding: u32 = 0
+    if std.text.byte(pattern, at) == '0' {
+        at += 1
+        let digit_start = at
+        while at < pattern.len() && is_digit_byte(std.text.byte(pattern, at)) {
+            at += 1
+        }
+        let count = at - digit_start
+        if count == 0 || count > 2 { fail VideoError.Pattern { detail: "bad padding width" } }
+        let value: u64 = 0
+        let k = digit_start
+        while k < at {
+            value = value * 10 + (std.text.byte(pattern, k) - '0').to_u64()
+            k += 1
+        }
+        if value == 0 || value > MAX_SEQUENCE_DIGITS { fail VideoError.Pattern { detail: "padding out of range" } }
+        padding = value.to_u32()
+    } else {
+        padding = 1
+    }
+    if at >= pattern.len() || std.text.byte(pattern, at) != 'd' {
+        fail VideoError.Pattern { detail: "expected d" }
+    }
+    let suffix_start = at + 1
+    let suffix = pattern[suffix_start..pattern.len()]
+    let dot = try { std.text.rfind(suffix, ".")? } catch { _ =>
+        fail VideoError.Pattern { detail: "missing extension" }
+    }
+    if dot + 1 >= suffix.len() { fail VideoError.Pattern { detail: "empty extension" } }
+    let prefix = pattern[0..p].clone()
+    let infix = suffix[0..dot].clone()
+    let extension = suffix[dot + 1..suffix.len()].clone()
+    SequencePattern { prefix, padding, infix, extension }
+}
+
+pub fn format_sequence_pattern(pattern: SequencePattern, index: u64) -> str {
+    let digits = "${index}"
+    let zero_count: u64 = if pattern.padding.to_u64() > digits.len() { pattern.padding.to_u64() - digits.len() } else { 0 }
+    let b = std.bytes.Bytes.with_capacity(pattern.prefix.len() + pattern.padding.to_u64() + pattern.infix.len() + pattern.extension.len() + 2)
+    b.push_str(pattern.prefix)
+    let i: u64 = 0
+    while i < zero_count {
+        b.push_byte('0')
+        i += 1
+    }
+    b.push_str(digits)
+    b.push_str(pattern.infix)
+    b.push_byte('.')
+    b.push_str(pattern.extension)
+    b.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Sequence discovery and timing (port of `fm-playback/image_sequence.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, Hash)
+pub enum GapPolicy {
+    Reject,
+    HoldPrevious,
+    Skip,
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum SequencePadding {
+    Fixed(u64),
+    Unpadded,
+    Mixed,
+}
+
+@derive(Eq, Show)
+pub struct SequenceFile {
+    pub name: str,
+    pub number: u64,
+}
+
+@derive(Eq, Show)
+pub struct ImageSequence {
+    pub files: Vec<SequenceFile>,
+    pub gap_policy: GapPolicy,
+    pub padding: SequencePadding,
+    pub frame_count: u32,
+    pub missing_numbers: u64,
+    pub unrelated_images: u64,
+}
+
+pub fn ImageSequence.frame_count(sequence: ImageSequence) -> u32 {
+    sequence.frame_count
+}
+
+pub fn ImageSequence.file_index(sequence: ImageSequence, frame: u32) -> Option<u64> {
+    if frame >= sequence.frame_count { return .None }
+    if sequence.gap_policy != .HoldPrevious { return .Some(frame.to_u64()) }
+    let first_number = sequence.files[0].number
+    let target = first_number + frame.to_u64()
+    let best: u64 = 0
+    let i: u64 = 0
+    while i < sequence.files.len() {
+        if sequence.files[i].number <= target { best = i } else { break }
+        i += 1
+    }
+    .Some(best)
+}
+
+pub fn sequence_discover(names: [str], seed: str, gap_policy: GapPolicy) -> ImageSequence fails { VideoError } {
+    let seed_found = false
+    for name in names {
+        if name == seed { seed_found = true }
+    }
+    if !seed_found {
+        fail VideoError.Sequence { detail: "seed not listed" }
+    }
+    let .Some(key) = parse_sequence_name(seed) else {
+        fail VideoError.Sequence { detail: "seed is not a numbered supported still" }
+    }
+    let files: Vec<SequenceFile> = Vec.with_capacity<SequenceFile>(names.len())
+    let any_leading_zero = false
+    let lengths: Vec<u64> = Vec.with_capacity<u64>(names.len())
+    let unrelated: u64 = 0
+    for name in names {
+        let parsed = parse_sequence_name(name)
+        if parsed is .None {
+            unrelated += 1
+            continue
+        }
+        let .Some(p) = parsed else { continue }
+        let matches = p.prefix == key.prefix && p.infix == key.infix && ascii_eq_ignore_case(p.extension, key.extension)
+        if !matches {
+            unrelated += 1
+            continue
+        }
+        // Reject duplicate numeric values from differently padded names.
+        let dup = false
+        for f in files {
+            if f.number == p.number {
+                dup = true
+            }
+        }
+        if dup { fail VideoError.Sequence { detail: "duplicate frame number" } }
+        let leading_zero = p.digits.len() > 1 && std.text.byte(p.digits, 0) == '0'
+        if leading_zero { any_leading_zero = true }
+        lengths.push(p.digits.len())
+        files.push(SequenceFile { name: "${p.prefix}${p.digits}${p.infix}.${p.extension}", number: p.number })
+    }
+    if files.len() == 0 {
+        fail VideoError.Sequence { detail: "empty sequence" }
+    }
+    // Stable insertion sort by numeric value.
+    let a: u64 = 1
+    while a < files.len() {
+        let key_file = SequenceFile { name: files[a].name.clone(), number: files[a].number }
+        let b = a
+        while b > 0 && files[b - 1].number > key_file.number {
+            files[b].name = files[b - 1].name.clone()
+            files[b].number = files[b - 1].number
+            b -= 1
+        }
+        files[b].name = key_file.name
+        files[b].number = key_file.number
+        a += 1
+    }
+    let padding = if !any_leading_zero {
+        SequencePadding.Unpadded
+    } else {
+        let first_len = lengths[0]
+        let all_same = true
+        for l in lengths {
+            if l != first_len { all_same = false }
+        }
+        if all_same { SequencePadding.Fixed(first_len) } else { SequencePadding.Mixed }
+    }
+    let first = files[0].number
+    let last = files[files.len() - 1].number
+    let span = last - first + 1
+    let present = files.len()
+    let missing_numbers = span - present
+    if gap_policy == .Reject {
+        let i: u64 = 1
+        while i < files.len() {
+            if files[i].number != files[i - 1].number + 1 {
+                fail VideoError.Sequence { detail: "gap in sequence" }
+            }
+            i += 1
+        }
+    }
+    let frames: u64 = if gap_policy == .HoldPrevious { span } else { present }
+    if frames == 0 || frames > MAX_SEQUENCE_FRAMES.to_u64() {
+        fail VideoError.Sequence { detail: "sequence spans too many frames" }
+    }
+    ImageSequence {
+        files,
+        gap_policy,
+        padding,
+        frame_count: frames.to_u32(),
+        missing_numbers,
+        unrelated_images: unrelated,
+    }
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum SequenceEndMode {
+    Once,
+    Loop,
+    Hold,
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum SequencePosition {
+    BeforeStart,
+    Frame(u32),
+    Ended,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SequenceClock {
+    pub rate: freemix.types.FrameRate,
+    pub frame_count: u32,
+    pub end_mode: SequenceEndMode,
+}
+
+pub fn SequenceClock.new(rate: freemix.types.FrameRate, frame_count: u32, end_mode: SequenceEndMode) -> SequenceClock fails { VideoError } {
+    if frame_count == 0 { fail VideoError.Sequence { detail: "sequence clock needs at least one frame" } }
+    SequenceClock { rate, frame_count, end_mode }
+}
+
+fn mul_div_floor_u64(value: u64, numerator: u64, denominator: u64) -> u64 {
+    if denominator == 0 { return 0 }
+    let quotient = value / denominator
+    let remainder = value % denominator
+    let q_part = if numerator != 0 && quotient > std.u64.MAX / numerator { std.u64.MAX } else { quotient * numerator }
+    let r_part = if numerator != 0 && remainder > std.u64.MAX / numerator { std.u64.MAX } else { remainder * numerator / denominator }
+    q_part.saturating_add(r_part)
+}
+
+pub fn SequenceClock.position_at_output_frame(clock: SequenceClock, output_frame: u64, output_rate: freemix.types.FrameRate) -> SequencePosition {
+    let numerator = output_rate.den * clock.rate.num
+    let denominator = output_rate.num * clock.rate.den
+    let media_frame = mul_div_floor_u64(output_frame, numerator, denominator)
+    SequenceClock.resolve(clock, media_frame)
+}
+
+pub fn SequenceClock.position_at_ns(clock: SequenceClock, ns: i64) -> SequencePosition {
+    if ns < 0 { return .BeforeStart }
+    let media_frame = mul_div_floor_u64(ns.to_u64(), clock.rate.num, 1_000_000_000 * clock.rate.den)
+    SequenceClock.resolve(clock, media_frame)
+}
+
+fn SequenceClock.resolve(clock: SequenceClock, media_frame: u64) -> SequencePosition {
+    let count = clock.frame_count.to_u64()
+    if media_frame < count { return .Frame(media_frame.to_u32()) }
+    if clock.end_mode == .Once { return .Ended }
+    if clock.end_mode == .Hold { return .Frame(clock.frame_count - 1) }
+    .Frame((media_frame % count).to_u32())
+}
+
+pub fn SequenceClock.upcoming_frames(clock: SequenceClock, current: u32, lookahead: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(lookahead.to_u64() + 1)
+    if current >= clock.frame_count { return out }
+    let span: u32 = 0
+    if clock.end_mode == .Loop {
+        span = min_u32(lookahead, clock.frame_count - 1)
+    } else {
+        span = min_u32(lookahead, clock.frame_count - 1 - current)
+    }
+    let offset: u32 = 0
+    while offset <= span {
+        let frame = (current.to_u64() + offset.to_u64()) % clock.frame_count.to_u64()
+        out.push(frame.to_u32())
+        offset += 1
+    }
+    out
+}
+
+pub fn SequenceClock.output_frames_per_pass(clock: SequenceClock, output_rate: freemix.types.FrameRate) -> u64 {
+    let numerator = clock.frame_count.to_u64() * output_rate.num * clock.rate.den
+    let denominator = output_rate.den * clock.rate.num
+    if denominator == 0 { return 0 }
+    (numerator + denominator - 1) / denominator
+}
+
+/// Opaque/transparent pixel counts of a straight-alpha RGBA8 frame.
+@derive(Copy, Eq, Show)
+pub struct AlphaCoverage {
+    pub opaque: u64,
+    pub transparent: u64,
+    pub total: u64,
+}
+
+pub fn AlphaCoverage.is_fully_opaque(c: AlphaCoverage) -> bool {
+    c.opaque == c.total
+}
+
+pub fn alpha_coverage(frame: FrameBuffer) -> AlphaCoverage fails { VideoError } {
+    validate_frame_rgba(frame)?
+    let total = frame.width.to_u64() * frame.height.to_u64()
+    let opaque: u64 = 0
+    let transparent: u64 = 0
+    let y: u64 = 0
+    while y < frame.height.to_u64() {
+        let x: u64 = 0
+        while x < frame.width.to_u64() {
+            let a = frame.pixels[y * frame.stride + x * 4 + 3]
+            if a == 255 { opaque += 1 } else if a == 0 { transparent += 1 }
+            x += 1
+        }
+        y += 1
+    }
+    AlphaCoverage { opaque, transparent, total }
+}
+
+// ---------------------------------------------------------------------------
+// Still image decode / encode via the `image` package
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, Hash)
+pub enum StillFormat {
+    Png,
+    Jpeg,
+    Webp,
+    Gif,
+    Bmp,
+    Tiff,
+    Svg,
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum StillColorProfile {
+    None,
+    EmbeddedSrgb,
+    ConvertedToSrgb,
+    IgnoredUnsupported,
+}
+
+@derive(Copy, Eq, Show)
+pub struct StillDecodeLimits {
+    pub max_encoded_bytes: u64,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_decoded_rgba_bytes: u64,
+    pub max_icc_bytes: u64,
+    pub max_image_alloc_bytes: u64,
+}
+
+pub fn StillDecodeLimits.default() -> StillDecodeLimits {
+    StillDecodeLimits {
+        max_encoded_bytes: 64 * 1024 * 1024,
+        max_width: 16_384,
+        max_height: 16_384,
+        max_decoded_rgba_bytes: 512 * 1024 * 1024,
+        max_icc_bytes: 4 * 1024 * 1024,
+        max_image_alloc_bytes: 512 * 1024 * 1024,
+    }
+}
+
+@derive(Eq, Show)
+pub struct DecodedStill {
+    pub frame: FrameBuffer,
+    pub format: StillFormat,
+    pub source_dimensions: freemix.types.VideoDimensions,
+    pub orientation_applied: bool,
+    pub source_has_alpha: bool,
+    pub animated: bool,
+    pub color_profile: StillColorProfile,
+}
+
+fn starts_with_bytes(bytes: [u8], signature: [u8]) -> bool {
+    if bytes.len() < signature.len() { return false }
+    let i: u64 = 0
+    while i < signature.len() {
+        if bytes[i] != signature[i] { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn sniff_still_format(bytes: [u8]) -> Option<StillFormat> {
+    if bytes.len() == 0 { return .None }
+    if bytes.len() >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4e && bytes[3] == 0x47 {
+        return .Some(.Png)
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8 { return .Some(.Jpeg) }
+    if bytes.len() >= 6 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8' {
+        return .Some(.Gif)
+    }
+    if bytes.len() >= 12 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F' && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P' {
+        return .Some(.Webp)
+    }
+    if bytes.len() >= 2 && bytes[0] == 'B' && bytes[1] == 'M' { return .Some(.Bmp) }
+    if bytes.len() >= 4 && ((bytes[0] == 'I' && bytes[1] == 'I' && bytes[2] == 42 && bytes[3] == 0) || (bytes[0] == 'M' && bytes[1] == 'M' && bytes[2] == 0 && bytes[3] == 42)) {
+        return .Some(.Tiff)
+    }
+    // SVG: ASCII `<svg` within the sniff window.
+    let limit = min_u64(bytes.len(), STILL_SNIFF_BYTES)
+    if limit >= 4 {
+        let i: u64 = 0
+        while i + 4 <= limit {
+            if bytes[i] == '<' && ascii_lower(bytes[i + 1]) == 's' && ascii_lower(bytes[i + 2]) == 'v' && ascii_lower(bytes[i + 3]) == 'g' {
+                return .Some(.Svg)
+            }
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Encodes a packed RGBA8 frame as binary P6 PPM (RGB, alpha dropped).
+pub fn ppm_encode_rgba8(frame: FrameBuffer) -> Vec<u8> fails { VideoError } {
+    validate_frame_rgba(frame)?
+    let header = "P6\n${frame.width} ${frame.height}\n255\n"
+    let out: Vec<u8> = Vec.with_capacity(header.len() + frame.width.to_u64() * frame.height.to_u64() * 3)
+    out.push_str(header)
+    let y: u64 = 0
+    while y < frame.height.to_u64() {
+        let x: u64 = 0
+        while x < frame.width.to_u64() {
+            let at = y * frame.stride + x * 4
+            out.push_byte(frame.pixels[at])
+            out.push_byte(frame.pixels[at + 1])
+            out.push_byte(frame.pixels[at + 2])
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+priv fn ppm_skip_space(bytes: [u8], at_in: u64) -> u64 {
+    let at = at_in
+    while at < bytes.len() {
+        let c = bytes[at]
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            at += 1
+        } else if c == '#' {
+            let j = at
+            while j < bytes.len() && bytes[j] != '\n' { j += 1 }
+            at = j
+        } else { break }
+    }
+    at
+}
+
+priv fn ppm_read_number(bytes: [u8], mut at: u64) -> u32 fails { VideoError } {
+    let start = ppm_skip_space(bytes, at)
+    let value: u64 = 0
+    let has_digit = false
+    let i = start
+    while i < bytes.len() {
+        let c = bytes[i]
+        if !is_digit_byte(c) { break }
+        value = value * 10 + (c - '0').to_u64()
+        if value > 0xffff_ffff { fail VideoError.Decode { detail: "PPM number too large" } }
+        has_digit = true
+        i += 1
+    }
+    if !has_digit { fail VideoError.Decode { detail: "expected PPM number" } }
+    at = i
+    value.to_u32()
+}
+
+pub fn ppm_decode_rgba8(bytes: [u8]) -> (u32, u32, Vec<u8>) fails { VideoError } {
+    if bytes.len() < 3 || bytes[0] != 'P' || bytes[1] != '6' {
+        fail VideoError.Decode { detail: "not a binary P6 PPM" }
+    }
+    let cursor: u64 = 2
+    let width = ppm_read_number(bytes, mut cursor)?
+    let height = ppm_read_number(bytes, mut cursor)?
+    let maxval = ppm_read_number(bytes, mut cursor)?
+    if maxval != 255 { fail VideoError.Decode { detail: "unsupported PPM maxval" } }
+    if cursor >= bytes.len() || (bytes[cursor] != 10 && bytes[cursor] != 32 && bytes[cursor] != 13 && bytes[cursor] != 9) {
+        fail VideoError.Decode { detail: "malformed PPM delimiter" }
+    }
+    let at = cursor + 1
+    if width == 0 { fail VideoError.ZeroWidth }
+    if height == 0 { fail VideoError.ZeroHeight }
+    let count = width.to_u64() * height.to_u64()
+    let needed = count * 3
+    if bytes.len() < at + needed {
+        fail VideoError.BufferLengthMismatch { expected: at + needed, actual: bytes.len() }
+    }
+    let pixels: Vec<u8> = Vec.filled(count * 4, 255u8)
+    let i: u64 = 0
+    while i < count {
+        pixels[i * 4] = bytes[at + i * 3]
+        pixels[i * 4 + 1] = bytes[at + i * 3 + 1]
+        pixels[i * 4 + 2] = bytes[at + i * 3 + 2]
+        i += 1
+    }
+    (width, height, pixels)
+}
+
+/// Encodes a packed RGBA8 frame as PNG through the `image` package
+/// (`image.Image` -> `image.png_encode`).
+pub fn png_encode_rgba8(frame: FrameBuffer) -> Vec<u8> fails { VideoError } {
+    validate_frame_rgba(frame)?
+    if frame.stride != frame.width.to_u64() * 4 {
+        fail VideoError.InvalidDimensions { width: frame.width.to_u64(), height: frame.height.to_u64() }
+    }
+    let img = image.Image { w: frame.width, h: frame.height, pixels: frame.pixels.clone() }
+    try { image.png_encode(img)? } catch {
+        _ => fail VideoError.Encode { detail: "image package PNG encode failed" }
+    }
+}
+
+/// Decodes PNG/JPEG/WebP/GIF/BMP/QOI (via `image.decode`) or SVG placeholder
+/// into a tightly packed straight-alpha RGBA8 frame.
+pub fn decode_still(encoded: [u8], limits: StillDecodeLimits) -> DecodedStill fails { VideoError } {
+    if encoded.len() == 0 { fail VideoError.Decode { detail: "empty input" } }
+    if encoded.len() > limits.max_encoded_bytes {
+        fail VideoError.Limits { detail: "encoded bytes exceed limit" }
+    }
+    let .Some(format) = sniff_still_format(encoded) else {
+        fail VideoError.UnsupportedFormat { detail: "unrecognised still signature" }
+    }
+    if format == .Svg {
+        return decode_svg_placeholder(encoded, limits, .None, freemix.types.OutputScaling.Fit)?
+    }
+    let decoded = try { image.decode(encoded, image.Caps.default())? } catch {
+        _ => fail VideoError.Decode { detail: "image decode failed" }
+    }
+    let w = decoded.w
+    let h = decoded.h
+    let pixels = decoded.pixels.clone()
+    if w > limits.max_width { fail VideoError.Limits { detail: "width exceeds limit" } }
+    if h > limits.max_height { fail VideoError.Limits { detail: "height exceeds limit" } }
+    if w.to_u64() * h.to_u64() * 4 > limits.max_decoded_rgba_bytes {
+        fail VideoError.Limits { detail: "decoded rgba exceeds limit" }
+    }
+    let frame = FrameBuffer.from_packed(w, h, move pixels)?
+    let has_alpha = format == .Png || format == .Webp || format == .Gif
+    DecodedStill {
+        frame,
+        format,
+        source_dimensions: freemix.types.VideoDimensions { width: w.to_u64(), height: h.to_u64() },
+        orientation_applied: false,
+        source_has_alpha: has_alpha,
+        animated: false,
+        color_profile: .None,
+    }
+}
+
+/// Decodes and places a raster still into `output` with `scaling`; SVG uses
+/// the deterministic placeholder renderer directly in the placement viewport.
+pub fn decode_still_for_output(
+    encoded: [u8],
+    limits: StillDecodeLimits,
+    output: freemix.types.VideoDimensions,
+    scaling: freemix.types.OutputScaling,
+) -> DecodedStill fails { VideoError } {
+    let still = decode_still(encoded, limits)?
+    if still.format == .Svg {
+        let source_dims = still.source_dimensions
+        let source_frame = render_svg_placeholder(encoded, source_dims.width.to_u32(), source_dims.height.to_u32(), SvgRenderPolicy.default())?
+        let placed = fit_frame(source_frame, output.width.to_u32(), output.height.to_u32(), scaling)?
+        return DecodedStill {
+            frame: placed,
+            format: .Svg,
+            source_dimensions: source_dims,
+            orientation_applied: false,
+            source_has_alpha: true,
+            animated: false,
+            color_profile: .None,
+        }
+    }
+    let placed = fit_frame(still.frame, output.width.to_u32(), output.height.to_u32(), scaling)?
+    DecodedStill {
+        frame: placed,
+        format: still.format,
+        source_dimensions: still.source_dimensions,
+        orientation_applied: still.orientation_applied,
+        source_has_alpha: still.source_has_alpha,
+        animated: still.animated,
+        color_profile: still.color_profile,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SVG policy and deterministic placeholder renderer
+// ---------------------------------------------------------------------------
+
+/// Policy mirroring `fm-codec-image/svg.rs`: string hrefs are refused, text is
+/// not drawn, and embedded data-URL rasters are limited by decode bounds.
+/// Because this package has no `resvg` dependency, `render_svg_placeholder`
+/// produces a deterministic bounded placeholder raster instead of rasterising
+/// vector primitives.
+@derive(Copy, Eq, Show)
+pub struct SvgRenderPolicy {
+    pub max_width: u32,
+    pub max_height: u32,
+    pub allow_embedded_raster: bool,
+    pub allow_string_href: bool,
+    pub allow_text: bool,
+}
+
+pub fn SvgRenderPolicy.default() -> SvgRenderPolicy {
+    SvgRenderPolicy {
+        max_width: 16_384,
+        max_height: 16_384,
+        allow_embedded_raster: true,
+        allow_string_href: false,
+        allow_text: false,
+    }
+}
+
+fn find_ascii_sub_in_str(s: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len() == 0 || s.len() < needle.len() { return .None }
+    let i = from
+    while i + needle.len() <= s.len() {
+        let matched = true
+        let j: u64 = 0
+        while j < needle.len() {
+            if ascii_lower(std.text.byte(s, i + j)) != ascii_lower(std.text.byte(needle, j)) { matched = false }
+            j += 1
+        }
+        if matched { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn find_ascii_sub_bytes(haystack: [u8], needle: str, from: u64) -> Option<u64> {
+    if needle.len() == 0 || haystack.len() < needle.len() { return .None }
+    let i = from
+    while i + needle.len() <= haystack.len() {
+        let matched = true
+        let j: u64 = 0
+        while j < needle.len() {
+            if ascii_lower(haystack[i + j]) != ascii_lower(std.text.byte(needle, j)) { matched = false }
+            j += 1
+        }
+        if matched { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn parse_svg_attr_number(s: str, attr: str) -> Option<u32> {
+    let .Some(at) = find_ascii_sub_in_str(s, attr, 0) else { return .None }
+    let i = at + attr.len()
+    while i < s.len() && std.text.byte(s, i) != '=' { i += 1 }
+    if i >= s.len() { return .None }
+    i += 1
+    while i < s.len() && (std.text.byte(s, i) == ' ' || std.text.byte(s, i) == '"' || std.text.byte(s, i) == '\'') { i += 1 }
+    let value: u64 = 0
+    let has_digit = false
+    while i < s.len() && is_digit_byte(std.text.byte(s, i)) {
+        value = value * 10 + (std.text.byte(s, i) - '0').to_u64()
+        has_digit = true
+        i += 1
+    }
+    if !has_digit { return .None }
+    if i < s.len() && std.text.byte(s, i) == '%' { return .None }
+    .Some(clamp_u64(value, 1, 0xffff_ffff).to_u32())
+}
+
+fn parse_svg_viewbox_size(text: str) -> Option<(u32, u32)> {
+    let .Some(vb_at) = find_ascii_sub_in_str(text, "viewbox", 0) else { return .None }
+    let i = vb_at
+    while i < text.len() && std.text.byte(text, i) != '=' { i += 1 }
+    if i >= text.len() { return .None }
+    i += 1
+    while i < text.len() && (std.text.byte(text, i) == ' ' || std.text.byte(text, i) == '"' || std.text.byte(text, i) == '\'') { i += 1 }
+    let numbers: Vec<u64> = Vec.with_capacity<u64>(4)
+    while i < text.len() && numbers.len() < 4 {
+        let c = std.text.byte(text, i)
+        if is_digit_byte(c) || (c == '-' && i + 1 < text.len() && is_digit_byte(std.text.byte(text, i + 1))) {
+            let neg = c == '-'
+            if neg { i += 1 }
+            let v: u64 = 0
+            while i < text.len() && is_digit_byte(std.text.byte(text, i)) {
+                v = v * 10 + (std.text.byte(text, i) - '0').to_u64()
+                i += 1
+            }
+            if i < text.len() && std.text.byte(text, i) == '.' {
+                i += 1
+                while i < text.len() && is_digit_byte(std.text.byte(text, i)) { i += 1 }
+            }
+            numbers.push(if neg { 0 } else { v })
+        } else if c == '"' || c == '\'' || c == '>' {
+            break
+        } else {
+            i += 1
+        }
+    }
+    if numbers.len() < 4 { return .None }
+    .Some((clamp_u64(numbers[2], 1, 0xffff_ffff).to_u32(), clamp_u64(numbers[3], 1, 0xffff_ffff).to_u32()))
+}
+
+/// Extracts intrinsic pixel dimensions from an SVG `width`/`height` pair, or
+/// from `viewBox`, defaulting to 300x150 when neither is present.
+pub fn svg_intrinsic_size(encoded: [u8]) -> (u32, u32) fails { VideoError } {
+    if encoded.len() == 0 { fail VideoError.Decode { detail: "empty SVG" } }
+    let text = try { std.text.from_utf8_slice(encoded)? } catch {
+        _ => fail VideoError.Decode { detail: "SVG is not UTF-8 text" }
+    }
+    let w = parse_svg_attr_number(text, "width")
+    let h = parse_svg_attr_number(text, "height")
+    if w is .Some(wv) && h is .Some(hv) { return (wv, hv) }
+    let vb = parse_svg_viewbox_size(text)
+    let vw: u32 = if vb is .Some(pair) { let (a, b) = pair; a } else { 300 }
+    let vh: u32 = if vb is .Some(pair) { let (a, b) = pair; b } else { 150 }
+    let resolved_w: u32 = if w is .Some(wv) { wv } else { vw }
+    let resolved_h: u32 = if h is .Some(hv) { hv } else { vh }
+    (resolved_w, resolved_h)
+}
+
+fn svg_check_policy(encoded: [u8], policy: SvgRenderPolicy) -> () fails { VideoError } {
+    let from: u64 = 0
+    while find_ascii_sub_bytes(encoded, "href=", from) is .Some(at) {
+        let i = at + 5
+        while i < encoded.len() && (encoded[i] == ' ' || encoded[i] == '"' || encoded[i] == '\'') { i += 1 }
+        let is_data = i + 4 < encoded.len() && ascii_lower(encoded[i]) == 'd' && ascii_lower(encoded[i + 1]) == 'a' && ascii_lower(encoded[i + 2]) == 't' && ascii_lower(encoded[i + 3]) == 'a'
+        if !is_data && !policy.allow_string_href {
+            fail VideoError.SvgUnsupported { detail: "string href refused" }
+        }
+        if is_data && !policy.allow_embedded_raster {
+            fail VideoError.SvgUnsupported { detail: "embedded raster refused" }
+        }
+        from = at + 5
+    }
+}
+
+/// Deterministic bounded placeholder raster for an SVG (no vector rasteriser
+/// is linked). Draws a 2-pixel border, diagonals, and a deterministic tint
+/// derived from the SVG bytes so distinct documents render distinctly.
+pub fn render_svg_placeholder(encoded: [u8], width: u32, height: u32, policy: SvgRenderPolicy) -> FrameBuffer fails { VideoError } {
+    if width == 0 { fail VideoError.ZeroWidth }
+    if height == 0 { fail VideoError.ZeroHeight }
+    if width > policy.max_width || height > policy.max_height {
+        fail VideoError.Limits { detail: "SVG target exceeds policy limits" }
+    }
+    svg_check_policy(encoded, policy)?
+    let frame = FrameBuffer.packed(width, height)?
+    let checksum: u64 = 17
+    let limit = min_u64(encoded.len(), 4096)
+    let c: u64 = 0
+    while c < limit {
+        checksum = (checksum * 131 + encoded[c].to_u64()) % 1_000_003
+        c += 1
+    }
+    let tint = Rgba8 {
+        r: (checksum % 200 + 30).to_u8(),
+        g: ((checksum / 7) % 200 + 30).to_u8(),
+        b: ((checksum / 13) % 200 + 30).to_u8(),
+        a: 255,
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let tolerance = (w + h) / 2 + 1
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            let at = y * frame.stride + x * 4
+            let border = x < 2 || y < 2 || x + 2 >= w || y + 2 >= h
+            let d1 = x.to_i64() * h.to_i64() - y.to_i64() * w.to_i64()
+            let d2 = x.to_i64() * h.to_i64() - (h - 1 - y).to_i64() * w.to_i64()
+            let on_diag = d1.abs() <= tolerance.to_i64() || d2.abs() <= tolerance.to_i64()
+            if border || on_diag {
+                frame.pixels[at] = tint.r
+                frame.pixels[at + 1] = tint.g
+                frame.pixels[at + 2] = tint.b
+                frame.pixels[at + 3] = tint.a
+            }
+            x += 1
+        }
+        y += 1
+    }
+    frame
+}
+
+/// Renders an SVG to a deterministic placeholder still, optionally placed
+/// into an `output` raster with `scaling` (mirrors `decode_svg`'s signature
+/// and policy shape without a vector rasteriser).
+pub fn decode_svg_placeholder(
+    encoded: [u8],
+    limits: StillDecodeLimits,
+    output: Option<freemix.types.VideoDimensions>,
+    scaling: freemix.types.OutputScaling,
+) -> DecodedStill fails { VideoError } {
+    if encoded.len() > limits.max_encoded_bytes {
+        fail VideoError.Limits { detail: "encoded bytes exceed limit" }
+    }
+    let (iw, ih) = svg_intrinsic_size(encoded)?
+    if iw > limits.max_width || ih > limits.max_height {
+        fail VideoError.Limits { detail: "SVG intrinsic size exceeds limit" }
+    }
+    let policy = SvgRenderPolicy {
+        max_width: limits.max_width,
+        max_height: limits.max_height,
+        ..SvgRenderPolicy.default()
+    }
+    let base = render_svg_placeholder(encoded, iw, ih, policy)?
+    if output is .Some(dims) {
+        if dims.width == 0 || dims.height == 0 || dims.width > 0xffff_ffff || dims.height > 0xffff_ffff {
+            fail VideoError.InvalidDimensions { width: dims.width, height: dims.height }
+        }
+        let tw = dims.width.to_u32()
+        let th = dims.height.to_u32()
+        if tw > limits.max_width || th > limits.max_height {
+            fail VideoError.Limits { detail: "SVG target exceeds limit" }
+        }
+        let placed = fit_frame(base, tw, th, scaling)?
+        return DecodedStill {
+            frame: placed,
+            format: .Svg,
+            source_dimensions: freemix.types.VideoDimensions { width: iw.to_u64(), height: ih.to_u64() },
+            orientation_applied: false,
+            source_has_alpha: true,
+            animated: false,
+            color_profile: .None,
+        }
+    }
+    DecodedStill {
+        frame: base,
+        format: .Svg,
+        source_dimensions: freemix.types.VideoDimensions { width: iw.to_u64(), height: ih.to_u64() },
+        orientation_applied: false,
+        source_has_alpha: true,
+        animated: false,
+        color_profile: .None,
+    }
+}

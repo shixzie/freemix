@@ -1,0 +1,195 @@
+namespace freemix.server
+
+/// Lifecycle of one admitted session. Admission creates a `Handshaking`
+/// session; a successful exact-version handshake moves it to `Active`;
+/// timeouts, revocation, slow-consumer overflow, or shutdown move it to
+/// `Draining` (flushing any queued records) and then `Closed`.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum SessionState {
+    Handshaking,
+    Active,
+    Draining,
+    Closed,
+}
+
+pub fn SessionState.is_terminal(state: SessionState) -> bool {
+    state is .Closed
+}
+
+pub fn SessionState.accepts_commands(state: SessionState) -> bool {
+    state is .Active
+}
+
+/// Why a session left Active/Handshaking and closed.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum CloseReason {
+    SlowClient,
+    DurableOverflow,
+    HeartbeatTimeout,
+    HandshakeTimeout,
+    HandshakeRejected,
+    HandshakeRequired,
+    ProtocolErrors,
+    AuthorityProtocolError,
+    ServerShutdown,
+    ClientDisconnect,
+    Revoked,
+}
+
+pub fn CloseReason.token(reason: CloseReason) -> str {
+    match reason {
+        .SlowClient => "slow_client",
+        .DurableOverflow => "durable_overflow",
+        .HeartbeatTimeout => "heartbeat_timeout",
+        .HandshakeTimeout => "handshake_timeout",
+        .HandshakeRejected => "handshake_rejected",
+        .HandshakeRequired => "handshake_required",
+        .ProtocolErrors => "protocol_errors",
+        .AuthorityProtocolError => "authority_protocol_error",
+        .ServerShutdown => "server_shutdown",
+        .ClientDisconnect => "client_disconnect",
+        .Revoked => "revoked",
+    }
+}
+
+/// One admitted session record. The `command_limiter` is a token bucket
+/// with explicit millisecond-derived nanosecond timestamps.
+@derive(Eq, Show)
+pub struct ServerSession {
+    pub id: u64,
+    pub state: SessionState,
+    pub principal_id: u64,
+    pub max_role: freemix.protocol.Role,
+    pub client_type: Option<freemix.protocol.ClientType>,
+    pub role: Option<freemix.protocol.Role>,
+    pub caller: Option<freemix.ingress.CallerContext>,
+    pub protocol: Option<freemix.protocol.ProtocolVersion>,
+    pub connected_at_ms: u64,
+    pub handshake_deadline_ms: u64,
+    pub activated_at_ms: Option<u64>,
+    pub last_activity_ms: u64,
+    pub last_heartbeat_ms: u64,
+    pub last_heartbeat_sent_ms: u64,
+    pub heartbeat_sequence: u64,
+    pub last_acknowledged_sequence: u64,
+    pub consecutive_protocol_errors: u32,
+    pub server: Option<freemix.protocol.ServerIdentity>,
+    pub current_revision: u64,
+    pub close_reason: Option<CloseReason>,
+    pub overflowed_durable: bool,
+    pub outbound: OutboundQueue,
+    pub command_limiter: ratelimit.Limiter,
+}
+
+/// Read-only snapshot of one live session for transports and tests.
+@derive(Eq, Show, std.Json)
+pub struct SessionInfo {
+    pub id: u64,
+    pub state: SessionState,
+    pub principal_id: u64,
+    pub max_role: freemix.protocol.Role,
+    pub client_type: Option<freemix.protocol.ClientType>,
+    pub role: Option<freemix.protocol.Role>,
+    pub caller: Option<freemix.ingress.CallerContext>,
+    pub protocol: Option<freemix.protocol.ProtocolVersion>,
+    pub connected_at_ms: u64,
+    pub handshake_deadline_ms: u64,
+    pub activated_at_ms: Option<u64>,
+    pub last_activity_ms: u64,
+    pub last_heartbeat_ms: u64,
+    pub last_heartbeat_sent_ms: u64,
+    pub heartbeat_sequence: u64,
+    pub consecutive_protocol_errors: u32,
+    pub current_revision: u64,
+    pub close_reason: Option<CloseReason>,
+    pub queued_messages: u64,
+    pub queued_bytes: u64,
+    pub overflowed_durable: bool,
+}
+
+pub fn ServerSession.info(session: ServerSession) -> SessionInfo {
+    SessionInfo {
+        id: session.id,
+        state: session.state,
+        principal_id: session.principal_id,
+        max_role: session.max_role,
+        client_type: session.client_type,
+        role: session.role,
+        caller: session.caller,
+        protocol: session.protocol,
+        connected_at_ms: session.connected_at_ms,
+        handshake_deadline_ms: session.handshake_deadline_ms,
+        activated_at_ms: session.activated_at_ms,
+        last_activity_ms: session.last_activity_ms,
+        last_heartbeat_ms: session.last_heartbeat_ms,
+        last_heartbeat_sent_ms: session.last_heartbeat_sent_ms,
+        heartbeat_sequence: session.heartbeat_sequence,
+        consecutive_protocol_errors: session.consecutive_protocol_errors,
+        current_revision: session.current_revision,
+        close_reason: session.close_reason,
+        queued_messages: session.outbound.count,
+        queued_bytes: session.outbound.bytes,
+        overflowed_durable: session.overflowed_durable,
+    }
+}
+
+/// One bounded drain completed by a transport.
+@derive(Eq, Show, std.Json)
+pub struct OutboundBatch {
+    pub session_id: u64,
+    pub state: SessionState,
+    pub lines: Vec<str>,
+    pub closed: bool,
+    pub close_reason: Option<CloseReason>,
+}
+
+/// Cumulative server counters for health/diagnostics and tests.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ServerMetrics {
+    pub sessions_admitted_total: u64,
+    pub sessions_refused_total: u64,
+    pub sessions_closed_total: u64,
+    pub handshakes_total: u64,
+    pub handshakes_rejected_total: u64,
+    pub commands_admitted_total: u64,
+    pub commands_rate_limited_total: u64,
+    pub authority_submit_errors_total: u64,
+    pub protocol_errors_total: u64,
+    pub telemetry_queued_total: u64,
+    pub telemetry_coalesced_total: u64,
+    pub telemetry_dropped_total: u64,
+    pub durable_queued_total: u64,
+    pub durable_overflow_total: u64,
+    pub heartbeats_sent_total: u64,
+    pub heartbeats_acknowledged_total: u64,
+}
+
+pub fn ServerMetrics.new() -> ServerMetrics {
+    ServerMetrics {
+        sessions_admitted_total: 0,
+        sessions_refused_total: 0,
+        sessions_closed_total: 0,
+        handshakes_total: 0,
+        handshakes_rejected_total: 0,
+        commands_admitted_total: 0,
+        commands_rate_limited_total: 0,
+        authority_submit_errors_total: 0,
+        protocol_errors_total: 0,
+        telemetry_queued_total: 0,
+        telemetry_coalesced_total: 0,
+        telemetry_dropped_total: 0,
+        durable_queued_total: 0,
+        durable_overflow_total: 0,
+        heartbeats_sent_total: 0,
+        heartbeats_acknowledged_total: 0,
+    }
+}
+
+/// A terminal close, retained in a small bounded log for inspection.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct CloseEvent {
+    pub session_id: u64,
+    pub state: SessionState,
+    pub reason: CloseReason,
+    pub at_ms: u64,
+}

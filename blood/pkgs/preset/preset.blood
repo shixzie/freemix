@@ -1,0 +1,81 @@
+namespace freemix.preset
+
+/// Any decoded preset document.
+@derive(Eq, Show)
+pub enum DecodedPreset {
+    Animation { preset: AnimationPresetFile }
+    Grade { preset: GradePresetFile }
+    ShortcutSet { set: ShortcutSetFile }
+}
+
+pub fn encode_preset_document(preset: DecodedPreset) -> str fails { PresetError } {
+    match preset {
+        .Animation { preset } => encode_animation_preset_file(preset)?
+        .Grade { preset } => encode_grade_preset_file(preset)?
+        .ShortcutSet { set } => encode_shortcut_set_file(set)?
+    }
+}
+
+/// Decodes any kind of preset document, dispatching on its `kind` tag.
+pub fn decode_preset_document(source: str) -> DecodedPreset fails { PresetError } {
+    if source.len() > MAX_SHORTCUT_SET_FILE_BYTES {
+        fail PresetError.TooLarge { bytes: source.len(), maximum: MAX_SHORTCUT_SET_FILE_BYTES }
+    }
+    let value = parse_json_document(source)?
+    let root = JsonObject.new(move value, "preset document")?
+    let schema = root.u32("schema_version")?
+    if schema != PRESET_FORMAT_VERSION {
+        fail PresetError.UnsupportedSchema { found: schema, supported: PRESET_FORMAT_VERSION }
+    }
+    let kind = root.string("kind")?
+    match kind {
+        "animation_preset" => {
+            let preset = decode_animation_preset_file(source)?
+            DecodedPreset.Animation { preset }
+        }
+        "grade" => {
+            let preset = decode_grade_preset_file(source)?
+            DecodedPreset.Grade { preset }
+        }
+        "shortcut_set" => {
+            let set = decode_shortcut_set_file(source)?
+            DecodedPreset.ShortcutSet { set }
+        }
+        _ => fail PresetError.UnknownKind { found: kind }
+    }
+}
+
+pub fn decode_preset_document_as(source: str, kind: PresetKind) -> DecodedPreset fails { PresetError } {
+    let root = parse_preset_root(source, kind.tag(), kind.max_file_bytes())?
+    let _ = root
+    match kind {
+        .AnimationPreset => {
+            let preset = decode_animation_preset_file(source)?
+            DecodedPreset.Animation { preset }
+        }
+        .Grade => {
+            let preset = decode_grade_preset_file(source)?
+            DecodedPreset.Grade { preset }
+        }
+        .ShortcutSet => {
+            let set = decode_shortcut_set_file(source)?
+            DecodedPreset.ShortcutSet { set }
+        }
+    }
+}
+
+pub fn preset_kind_of(preset: DecodedPreset) -> PresetKind {
+    match preset {
+        .Animation { .. } => .AnimationPreset
+        .Grade { .. } => .Grade
+        .ShortcutSet { .. } => .ShortcutSet
+    }
+}
+
+pub fn preset_name_of(preset: DecodedPreset) -> str {
+    match preset {
+        .Animation { preset } => preset.name.clone()
+        .Grade { preset } => preset.name.clone()
+        .ShortcutSet { set } => set.name.clone()
+    }
+}

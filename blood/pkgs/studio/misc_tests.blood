@@ -1,0 +1,411 @@
+namespace freemix.studio
+
+// ------------------------------------------------------------------- OMT
+
+priv fn t_omt(name: str, address: str, port: u16) -> StudioOmtSource {
+    StudioOmtSource {
+        name: name.clone()
+        address: address.clone()
+        port
+        url: studio_omt_source_url(address.clone(), port)
+    }
+}
+
+test "omt: source URLs prefer IPv4, bracket IPv6, and skip removed or empty records" {
+    let found = studio_omt_source_from_address(
+        "STUDIO (Camera 1)".clone(),
+        6500,
+        ["::1".clone(), "192.168.1.20".clone()],
+        false,
+    )
+    assert found == .Some(StudioOmtSource {
+        name: "STUDIO (Camera 1)".clone()
+        address: "192.168.1.20".clone()
+        port: 6500
+        url: "omt://192.168.1.20:6500".clone()
+    })
+    let v6 = studio_omt_source_from_address("STUDIO (Camera 1)".clone(), 6500, ["::1".clone()], false)
+    match v6 {
+        .Some(value) => assert value.url == "omt://[::1]:6500" && value.address == "::1",
+        .None => assert false,
+    }
+    assert studio_omt_source_from_address("STUDIO".clone(), 6500, Vec.new(), false) is .None
+    assert studio_omt_source_from_address("STUDIO".clone(), 6500, ["127.0.0.1".clone()], true) is .None
+    assert studio_omt_source_url("192.168.1.20".clone(), 6500) == "omt://192.168.1.20:6500"
+    assert studio_omt_source_url("fe80::1".clone(), 6500) == "omt://[fe80::1]:6500"
+    let records: Vec<StudioOmtAddressRecord> = Vec.new()
+    records.push(StudioOmtAddressRecord {
+        name: "Cam A".clone()
+        port: 6500
+        addresses: ["10.0.0.5".clone()]
+        removed: false
+    })
+    records.push(StudioOmtAddressRecord {
+        name: "Cam A".clone()
+        port: 6500
+        addresses: ["10.0.0.5".clone()]
+        removed: false
+    })
+    records.push(StudioOmtAddressRecord {
+        name: "Gone".clone()
+        port: 6500
+        addresses: ["10.0.0.6".clone()]
+        removed: true
+    })
+    records.push(StudioOmtAddressRecord {
+        name: "NoAddr".clone()
+        port: 6500
+        addresses: Vec.new()
+        removed: false
+    })
+    let sources = studio_omt_sources_from_records(records)
+    assert sources.len() == 1 && sources[0].name == "Cam A"
+}
+
+test "omt: source list browse replaces on success, keeps on failure, and dedups" {
+    let list = StudioOmtSourceList.new()
+    let a = t_omt("A".clone(), "10.0.0.1".clone(), 6500)
+    let b = t_omt("B".clone(), "10.0.0.2".clone(), 6500)
+    let first: Vec<StudioOmtSource> = Vec.new()
+    first.push(a.clone())
+    first.push(a.clone())
+    first.push(b.clone())
+    assert studio_omt_apply_browse(mut list, .Some(first))
+    assert list.browse_count == 1
+    assert list.last_browse_ok
+    assert list.auto.len() == 2
+    assert list.auto[0] == a && list.auto[1] == b
+    // Repeated identical browse result reports no change.
+    let repeated: Vec<StudioOmtSource> = Vec.new()
+    repeated.push(a.clone())
+    repeated.push(b.clone())
+    assert !studio_omt_apply_browse(mut list, .Some(repeated))
+    // Failed browse keeps the previous list.
+    assert !studio_omt_apply_browse(mut list, .None)
+    assert list.browse_count == 3
+    assert !list.last_browse_ok
+    assert list.auto.len() == 2
+    // A successful empty browse clears the list.
+    assert studio_omt_apply_browse(mut list, .Some(Vec.new()))
+    assert list.auto.len() == 0
+    assert list.browse_count == 4
+    assert list.last_browse_ok
+}
+
+test "omt: manual add, remove, update, and merged listing" {
+    let list = StudioOmtSourceList.new()
+    let manual = t_omt("Rack".clone(), "10.0.0.9".clone(), 6501)
+    let auto = t_omt("Auto".clone(), "10.0.0.10".clone(), 6500)
+    assert studio_omt_add_manual(mut list, manual.clone())
+    assert !studio_omt_add_manual(mut list, manual.clone())
+    let browse: Vec<StudioOmtSource> = Vec.new()
+    browse.push(auto.clone())
+    let _ = studio_omt_apply_browse(mut list, .Some(browse))
+    let all = studio_omt_all_sources(list.clone())
+    assert all.len() == 2 && all[0] == manual && all[1] == auto
+    let replacement = t_omt("Rack 2".clone(), "10.0.0.11".clone(), 6502)
+    assert studio_omt_update_manual(mut list, "Rack".clone(), manual.url.clone(), replacement.clone())
+    assert list.manual[0] == replacement
+    // Updating to a colliding key is rejected.
+    let other = t_omt("Other".clone(), "10.0.0.20".clone(), 6504)
+    assert studio_omt_add_manual(mut list, other.clone())
+    assert !studio_omt_update_manual(mut list, "Rack 2".clone(), replacement.url.clone(), other.clone())
+    assert studio_omt_remove_source(mut list, other.name.clone(), other.url.clone())
+    // Unknown old key is rejected.
+    assert !studio_omt_update_manual(mut list, "Nope".clone(), "omt://x:1".clone(), t_omt("N".clone(), "10.0.0.12".clone(), 1))
+    // Remove manual and auto sources by name + URL.
+    assert studio_omt_remove_source(mut list, "Rack 2".clone(), replacement.url.clone())
+    assert list.manual.len() == 0
+    assert studio_omt_remove_source(mut list, "Auto".clone(), auto.url.clone())
+    assert list.auto.len() == 0
+    assert !studio_omt_remove_source(mut list, "Auto".clone(), auto.url.clone())
+}
+
+// ----------------------------------------------------------------- TITLES
+
+priv fn t_title_entry(name: str, display: Option<str>, desired: bool, confirmed: bool) -> StudioTitleRowEntry {
+    StudioTitleRowEntry {
+        name: name.clone()
+        display_name: display.clone()
+        desired_on_air: desired
+        confirmed_on_air: confirmed
+        location: Option.None
+        stale: false
+        dirty: false
+    }
+}
+
+test "titles: row formatting mirrors on-air badge, subtitle, and edit markers" {
+    assert StudioTitleAirBadge.OnAir.label() == "On Air"
+    assert StudioTitleAirBadge.Clearing.label() == "Clearing"
+    assert StudioTitleAirBadge.Off.label() == "Off"
+    assert StudioTitleLocation.Program.text() == "Program"
+    assert StudioTitleLocation.Overlay { channel: 3 }.text() == "Overlay O3"
+    assert StudioTitleLocation.Preview.text() == "Preview"
+    assert studio_title_air_badge(true, false) == StudioTitleAirBadge.OnAir
+    assert studio_title_air_badge(false, true) == StudioTitleAirBadge.Clearing
+    assert studio_title_air_badge(false, false) == StudioTitleAirBadge.Off
+    let entry = t_title_entry("lower_third".clone(), .Some("Name Lower".clone()), true, true)
+    entry.location = .Some(StudioTitleLocation.Program)
+    let view = studio_title_row_view(entry.clone())
+    assert view.label == "Name Lower"
+    assert view.status == "On Air"
+    assert view.badge == StudioTitleAirBadge.OnAir
+    assert view.subtitle is .Some("Program")
+    assert view.marker is .None
+    // On air without a location falls back to the internal template name.
+    entry.location = .None
+    let fallback = studio_title_row_view(entry.clone())
+    assert fallback.subtitle is .Some("lower_third")
+    // No custom name: label is the template name and no subtitle repeats it.
+    let plain = t_title_entry("score_bug".clone(), .None, true, true)
+    plain.location = .Some(StudioTitleLocation.Overlay { channel: 1 })
+    let plain_view = studio_title_row_view(plain.clone())
+    assert plain_view.label == "score_bug"
+    assert plain_view.subtitle is .Some("Overlay O1")
+    let off = t_title_entry("score_bug".clone(), .None, false, false)
+    let off_view = studio_title_row_view(off.clone())
+    assert off_view.badge == StudioTitleAirBadge.Off
+    assert off_view.subtitle is .None
+    // Clearing state is shown while realized routing still has the title.
+    let clearing = t_title_entry("score_bug".clone(), .None, false, true)
+    let clearing_view = studio_title_row_view(clearing)
+    assert clearing_view.badge == StudioTitleAirBadge.Clearing
+    assert clearing_view.status == "Clearing"
+    // Edit markers.
+    let dirty = t_title_entry("score_bug".clone(), .None, false, false)
+    dirty.dirty = true
+    assert studio_title_row_view(dirty.clone()).marker is .Some("Edited")
+    assert studio_title_row_summary(dirty.clone()) == "score_bug · Off · Edited"
+    dirty.stale = true
+    assert studio_title_row_view(dirty.clone()).marker is .Some("Conflict")
+    assert studio_title_row_summary(dirty) == "score_bug · Off · Conflict"
+    let clean = t_title_entry("score_bug".clone(), .None, false, false)
+    assert studio_title_row_summary(clean) == "score_bug · Off"
+}
+
+test "titles: relay tracks, settles, abandons, and releases held replies" {
+    let relay = StudioTitleRelay.new()
+    studio_title_relay_track(mut relay, "cmd-1".clone(), 10)
+    studio_title_relay_track(mut relay, "cmd-2".clone(), 11)
+    studio_title_relay_track(mut relay, "cmd-3".clone(), 12)
+    studio_title_relay_unsent(mut relay, 99)
+    assert relay.in_flight.len() == 3
+    // Reply maps immediately and untracks.
+    studio_title_relay_apply_result(mut relay, "cmd-1".clone(), StudioTitleIntake.Reply { request: 10 })
+    assert relay.in_flight.len() == 2
+    // Held keeps the reply until its revision is reached.
+    studio_title_relay_apply_result(mut relay, "cmd-2".clone(), StudioTitleIntake.Held)
+    assert relay.held.contains(11)
+    // Not a title result drops the tracked command without output.
+    studio_title_relay_apply_result(mut relay, "cmd-3".clone(), StudioTitleIntake.NotTitle)
+    assert relay.in_flight.len() == 0
+    let updates = studio_title_relay_take_outbox(mut relay)
+    assert updates.len() == 2
+    assert updates[0] == StudioTitleUpdate.Abandoned { request: 99 }
+    assert updates[1] == StudioTitleUpdate.Reply { request: 10 }
+    // Settle abandons every status except keep.
+    studio_title_relay_track(mut relay, "cmd-4".clone(), 20)
+    studio_title_relay_track(mut relay, "cmd-5".clone(), 21)
+    studio_title_relay_track(mut relay, "cmd-6".clone(), 22)
+    let statuses: Vec<StudioTitleStatusEntry> = Vec.new()
+    statuses.push(StudioTitleStatusEntry {
+        command_id: "cmd-4".clone()
+        status: StudioTitleCommandStatus.Completed { intake: StudioTitleIntake.Reply { request: 20 } }
+    })
+    statuses.push(StudioTitleStatusEntry {
+        command_id: "cmd-5".clone()
+        status: StudioTitleCommandStatus.Sent
+    })
+    statuses.push(StudioTitleStatusEntry {
+        command_id: "cmd-6".clone()
+        status: StudioTitleCommandStatus.Queued
+    })
+    let settled = studio_title_relay_settle(mut relay, statuses.clone(), .Some("cmd-5".clone()))
+    assert settled.len() == 2
+    assert settled[0] == StudioTitleUpdate.Reply { request: 20 }
+    assert settled[1] == StudioTitleUpdate.Abandoned { request: 22 }
+    assert relay.in_flight.len() == 1 && relay.in_flight[0].command_id == "cmd-5"
+    let _ = studio_title_relay_abandon(mut relay, "cmd-5".clone())
+    let _ = studio_title_relay_take_outbox(mut relay)
+    assert relay.in_flight.len() == 0
+    // Observe: not ready abandons sent/queued commands and orphans held replies.
+    studio_title_relay_track(mut relay, "cmd-7".clone(), 30)
+    let observe_statuses: Vec<StudioTitleStatusEntry> = Vec.new()
+    observe_statuses.push(StudioTitleStatusEntry {
+        command_id: "cmd-7".clone()
+        status: StudioTitleCommandStatus.Sent
+    })
+    let observed = studio_title_relay_observe(mut relay, observe_statuses.clone(), Vec.new(), false)
+    assert observed.len() == 2
+    match observed[0] {
+        .Abandoned { request } => assert request == 30,
+        _ => assert false,
+    }
+    match observed[1] {
+        .Abandoned { request } => assert request == 11,
+        _ => assert false,
+    }
+    // The held request 11 was orphaned as well when the connection was not ready.
+    // Released replies clear orphans without producing a duplicate reply.
+    let released = studio_title_relay_observe(mut relay, Vec.new(), [11u64], true)
+    assert released.len() == 0
+    assert relay.held.len() == 0
+    assert relay.orphaned.len() == 0
+    // Ready observe maps completed results and releases held replies.
+    studio_title_relay_track(mut relay, "cmd-8".clone(), 40)
+    let ready_statuses: Vec<StudioTitleStatusEntry> = Vec.new()
+    ready_statuses.push(StudioTitleStatusEntry {
+        command_id: "cmd-8".clone()
+        status: StudioTitleCommandStatus.Completed { intake: StudioTitleIntake.Held }
+    })
+    let first_ready = studio_title_relay_observe(mut relay, ready_statuses, Vec.new(), true)
+    assert first_ready.len() == 0
+    assert relay.held.contains(40)
+    let reply = studio_title_relay_observe(mut relay, Vec.new(), [40u64], true)
+    assert reply.len() == 1 && reply[0] == StudioTitleUpdate.Reply { request: 40 }
+    // Uncertain and missing statuses abandon.
+    studio_title_relay_track(mut relay, "cmd-9".clone(), 50)
+    let uncertain: Vec<StudioTitleStatusEntry> = Vec.new()
+    uncertain.push(StudioTitleStatusEntry { command_id: "cmd-9".clone(), status: StudioTitleCommandStatus.Uncertain })
+    let abandoned = studio_title_relay_observe(mut relay, uncertain, Vec.new(), true)
+    assert abandoned.len() == 1
+    match abandoned[0] {
+        .Abandoned { request } => assert request == 50,
+        _ => assert false,
+    }
+}
+
+// --------------------------------------------------------------- NOTIFY
+
+test "notify: notice sink dedups within cooldown, bounds the ring, and counts drops" {
+    let sink = StudioNoticeSink.new(3, 2_000)
+    assert studio_notice_emit(mut sink, .Info, "a".clone(), "first".clone(), 0)
+    assert !studio_notice_emit(mut sink, .Info, "a".clone(), "repeat".clone(), 500)
+    assert sink.suppressed == 1
+    assert studio_notice_emit(mut sink, .Warning, "b".clone(), "second".clone(), 100)
+    assert studio_notice_emit(mut sink, .Error, "c".clone(), "third".clone(), 200)
+    assert sink.len() == 3
+    assert studio_notice_emit(mut sink, .Info, "d".clone(), "fourth".clone(), 300)
+    assert sink.len() == 3
+    assert sink.dropped == 1
+    assert sink.entries[0].key == "b"
+    assert sink.entries[2].key == "d"
+    match sink.latest() {
+        .Some(latest) => assert latest.key == "d",
+        .None => assert false,
+    }
+    assert sink.count_for_level(.Warning) == 1
+    // Cooldown elapsed accepts the key again.
+    assert studio_notice_emit(mut sink, .Info, "a".clone(), "again".clone(), 2_000)
+    assert sink.count_for_level(.Info) == 2
+    assert studio_notice_has_key(sink.clone(), "a")
+    assert studio_notice_last_key(sink.clone()) == "a"
+    // Force bypasses cooldown.
+    assert studio_notice_emit_force(mut sink, .Error, "d".clone(), "forced".clone(), 2_001)
+    match sink.latest() {
+        .Some(forced) => assert forced.message == "forced",
+        .None => assert false,
+    }
+    sink.clear()
+    assert sink.len() == 0
+    assert sink.latest() is .None
+    let zero = studio_notice_sink_default()
+    assert zero.capacity == STUDIO_NOTICE_RING_CAPACITY
+    assert zero.cooldown_ms == STUDIO_NOTICE_COOLDOWN_MS
+    let pulse = StudioRepaintPulse.new()
+    assert pulse.pulse() == 1
+    assert pulse.pulse() == 2
+    assert pulse.count == 2
+}
+
+// --------------------------------------------------------- property tests
+
+test "hardware: NoteParser split feeds match whole feed" (seed: u64, mut t: std.Tape) {
+    for _ in 0..60 {
+        let bytes: Vec<u8> = Vec.new()
+        let len = t.uint_span(0, 48)
+        for _ in 0..len {
+            let pick = t.uint_span(0, 3)
+            if pick == 0 {
+                bytes.push(t.uint_span(128, 255).to_u8())
+            } else {
+                bytes.push(t.uint_span(0, 127).to_u8())
+            }
+        }
+        let split_at = if len == 0 { 0 } else { t.uint_span(0, len) }
+        let whole = StudioNoteParser.new()
+        let expected = whole.feed(bytes.clone())
+        let part = StudioNoteParser.new()
+        let first_half = bytes[0..split_at].to_vec()
+        let second_half = bytes[split_at..len].to_vec()
+        let combined_a = part.feed(first_half)
+        let combined_b = part.feed(second_half)
+        let combined: Vec<StudioMidiInput> = Vec.new()
+        for item in move combined_a { combined.push(item) }
+        for item in move combined_b { combined.push(item) }
+        assert combined == expected
+        assert combined.len() <= len
+    }
+}
+
+test "hardware: bounded MIDI and HID adapters never exceed caps" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let cap = t.uint_span(1, 8)
+        let len = t.uint_span(0, 96)
+        let bytes: Vec<u8> = Vec.new()
+        for _ in 0..len { bytes.push(t.uint_span(0, 255).to_u8()) }
+        let reader = StudioMidiHardwareReader.new("port".clone(), cap)
+        let events = reader.feed(bytes.clone())
+        assert events.len() <= cap
+        let hid = studio_decode_hid_buttons("X-keys".clone(), bytes.clone(), cap)
+        assert hid.len() <= cap
+        let parsed_events = studio_parse_hid_events(bytes)
+        assert parsed_events.len() <= len / 24
+    }
+}
+
+test "hardware: OSC decoder never traps on random bytes" (seed: u64, mut t: std.Tape) {
+    for _ in 0..80 {
+        let len = t.uint_span(0, 64)
+        let bytes: Vec<u8> = Vec.new()
+        for _ in 0..len { bytes.push(t.uint_span(0, 255).to_u8()) }
+        let result: Option<bool> = try {
+            let _ = studio_decode_osc(bytes.clone())?
+            Option.Some(true)
+        } catch {
+            _ => Option.Some(false)
+        }
+        assert result is .Some(_)
+        let controls: Option<u64> = try {
+            let items = studio_osc_controls_from_bytes(bytes, 4)?
+            Option.Some(items.len())
+        } catch {
+            _ => Option.None
+        }
+        match controls {
+            .Some(count) => assert count <= 4,
+            .None => (),
+        }
+    }
+}
+
+test "supervisor: readiness parse never traps on random lines" (seed: u64, mut t: std.Tape) {
+    let alphabet = "FREEMIXD_READYv=0123456789.:[]\tproject_id=addr_"
+    for _ in 0..80 {
+        let len = t.uint_span(0, 64)
+        let builder = std.text.Builder.new()
+        for _ in 0..len {
+            let index = t.uint_span(0, alphabet.len() - 1)
+            builder.push_byte(alphabet.byte(index))
+        }
+        let line = builder.to_str()
+        let parsed: Option<bool> = try {
+            let record = studio_parse_readiness(line.clone())?
+            Option.Some(record.version == 1 && record.project_id.value > 0)
+        } catch {
+            _ => Option.Some(false)
+        }
+        assert parsed is .Some(_)
+    }
+}

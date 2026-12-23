@@ -1,0 +1,875 @@
+namespace freemix.protocol
+
+/// Largest `StreamStatus` name in bytes.
+pub const MAX_STREAM_NAME_BYTES: u64 = 128
+/// Largest redacted `StreamStatus` detail string in bytes.
+pub const MAX_STREAM_DETAIL_BYTES: u64 = 64
+/// Largest `StreamStatusMessage` sample count.
+pub const MAX_STREAM_SAMPLES: u64 = 5
+/// Largest accepted local HLS segment count.
+pub const MAX_STREAM_LOCAL_SEGMENTS: u32 = 4_096
+/// Largest accepted local HLS target duration, one hour in milliseconds.
+pub const MAX_STREAM_LOCAL_TARGET_DURATION_MS: u32 = 3_600_000
+/// Most samples one recorder status carries: one per recorder slot.
+pub const MAX_RECORDER_STATUS_SAMPLES: u64 = 2
+/// Largest sample rate a source-sync sample may name, in hertz.
+pub const MAX_SOURCE_SYNC_RATE_HZ: u32 = 768_000
+/// Largest drift or correction magnitude, in milli-ppm.
+pub const MAX_SOURCE_SYNC_MPPM: i64 = 1_000_000_000
+/// Most samples one source-sync status carries.
+pub const MAX_SOURCE_SYNC_SAMPLES: u64 = 64
+/// Fixed-point scale for linear audio meter levels.
+pub const AUDIO_METER_LEVEL_SCALE: u32 = 1_000_000
+/// Largest channel count in one audio meter layout.
+pub const MAX_AUDIO_METER_CHANNELS: u64 = 32
+
+/// Why a stream destination or program recorder failed.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum OutputFailureCode {
+    ConnectFailed,
+    ConnectionRefused,
+    ConnectTimeout,
+    NetworkUnreachable,
+    HostNotFound,
+    TlsFailed,
+    StreamKeyRejected,
+    ConnectionLost,
+    StreamStalled,
+    ProtocolError,
+    ReconnectExhausted,
+    FfmpegUnavailable,
+    FfmpegExited,
+    DiskFull,
+    FolderNotWritable,
+    FolderMissing,
+    WriteError,
+    StartupTimeout,
+    FellBehind,
+    CaptureFailed,
+    InternalError,
+    Unknown,
+}
+
+pub fn OutputFailureCode.all() -> [OutputFailureCode; 22] {
+    [
+        .ConnectFailed,
+        .ConnectionRefused,
+        .ConnectTimeout,
+        .NetworkUnreachable,
+        .HostNotFound,
+        .TlsFailed,
+        .StreamKeyRejected,
+        .ConnectionLost,
+        .StreamStalled,
+        .ProtocolError,
+        .ReconnectExhausted,
+        .FfmpegUnavailable,
+        .FfmpegExited,
+        .DiskFull,
+        .FolderNotWritable,
+        .FolderMissing,
+        .WriteError,
+        .StartupTimeout,
+        .FellBehind,
+        .CaptureFailed,
+        .InternalError,
+        .Unknown,
+    ]
+}
+
+pub fn OutputFailureCode.token(code: OutputFailureCode) -> str {
+    match code {
+        .ConnectFailed => "connect_failed",
+        .ConnectionRefused => "connection_refused",
+        .ConnectTimeout => "connect_timeout",
+        .NetworkUnreachable => "network_unreachable",
+        .HostNotFound => "host_not_found",
+        .TlsFailed => "tls_failed",
+        .StreamKeyRejected => "stream_key_rejected",
+        .ConnectionLost => "connection_lost",
+        .StreamStalled => "stream_stalled",
+        .ProtocolError => "protocol_error",
+        .ReconnectExhausted => "reconnect_exhausted",
+        .FfmpegUnavailable => "ffmpeg_unavailable",
+        .FfmpegExited => "ffmpeg_exited",
+        .DiskFull => "disk_full",
+        .FolderNotWritable => "folder_not_writable",
+        .FolderMissing => "folder_missing",
+        .WriteError => "write_error",
+        .StartupTimeout => "startup_timeout",
+        .FellBehind => "fell_behind",
+        .CaptureFailed => "capture_failed",
+        .InternalError => "internal_error",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn OutputFailureCode.from_token(token: str) -> Option<OutputFailureCode> {
+    for code in OutputFailureCode.all() {
+        if OutputFailureCode.token(code) == token {
+            return .Some(code)
+        }
+    }
+    .None
+}
+
+/// One output failure: a stable code plus the FFmpeg exit status when the
+/// failure was its child exiting.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct OutputFailure {
+    pub code: OutputFailureCode,
+    pub exit_status: Option<i32>,
+}
+
+pub fn OutputFailure.new(code: OutputFailureCode) -> OutputFailure {
+    OutputFailure { code, exit_status: .None }
+}
+
+pub fn OutputFailure.token(failure: OutputFailure) -> str {
+    match failure.exit_status {
+        .None => OutputFailureCode.token(failure.code),
+        .Some(status) => "${OutputFailureCode.token(failure.code)}.${status}",
+    }
+}
+
+pub fn OutputFailure.parse(token: str) -> Option<OutputFailure> {
+    let split = match find_byte(token, '.') {
+        .Some(index) => index,
+        .None => token.len() + 1,
+    }
+    let code_text: str = if split <= token.len() {
+        token[0..split].clone()
+    } else {
+        token.clone()
+    }
+    let code = match OutputFailureCode.from_token(code_text) {
+        .Some(code) => code,
+        .None => return .None,
+    }
+    if split > token.len() {
+        return .Some(OutputFailure { code, exit_status: .None })
+    }
+    if split + 1 >= token.len() {
+        return .None
+    }
+    let status_text: str = token[split + 1..token.len()].clone()
+    let status = match parse_canonical_i64(status_text) {
+        .Some(value) if value >= -2_147_483_648 && value <= 2_147_483_647 => value.to_i32(),
+        _ => return .None,
+    }
+    .Some(OutputFailure { code, exit_status: .Some(status) })
+}
+
+/// Realized state of one configured stream target at one frame boundary.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StreamRealizedState {
+    Stopped,
+    Starting,
+    Live,
+    WaitingToReconnect,
+    Congested,
+    Failed,
+    Unavailable,
+}
+
+pub fn StreamRealizedState.token(state: StreamRealizedState) -> str {
+    match state {
+        .Stopped => "stopped",
+        .Starting => "starting",
+        .Live => "live",
+        .WaitingToReconnect => "waiting_to_reconnect",
+        .Congested => "congested",
+        .Failed => "failed",
+        .Unavailable => "unavailable",
+    }
+}
+
+pub fn StreamRealizedState.from_token(token: str) -> Option<StreamRealizedState> {
+    match token {
+        "stopped" => .Some(.Stopped),
+        "starting" => .Some(.Starting),
+        "live" => .Some(.Live),
+        "waiting_to_reconnect" => .Some(.WaitingToReconnect),
+        "congested" => .Some(.Congested),
+        "failed" => .Some(.Failed),
+        "unavailable" => .Some(.Unavailable),
+        _ => .None,
+    }
+}
+
+/// One canonical stream target exposed to clients with its desired and
+/// realized runtime state.
+@derive(Eq, Show, std.Json)
+pub struct StreamStatus {
+    pub target: WireStreamTargetId,
+    pub name: str,
+    pub desired_running: bool,
+    pub realized: StreamRealizedState,
+    pub detail: Option<str>,
+}
+
+pub fn StreamStatus.is_valid(status: StreamStatus) -> bool {
+    if status.name.len() > MAX_STREAM_NAME_BYTES || !no_control_bytes(status.name) {
+        return false
+    }
+    match status.detail {
+        .None => true,
+        .Some(detail) => detail.len() <= MAX_STREAM_DETAIL_BYTES && no_control_bytes(detail),
+    }
+}
+
+/// Desired recording state of one program recorder at one snapshot revision.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RecordingStatus {
+    pub recorder: WireRecorderSlot,
+    pub desired_active: bool,
+}
+
+/// Latest health of one local HLS output: playlist depth and free space.
+@derive(Copy, Eq, Show, std.Json)
+pub struct StreamLocalStatus {
+    pub segments: u32,
+    pub target_duration_ms: u32,
+    pub free_bytes: u64,
+}
+
+pub fn StreamLocalStatus.is_valid(local: StreamLocalStatus) -> bool {
+    local.segments <= MAX_STREAM_LOCAL_SEGMENTS
+        && local.target_duration_ms <= MAX_STREAM_LOCAL_TARGET_DURATION_MS
+}
+
+/// One lossy realized stream status sample for one configured target.
+@derive(Eq, Show, std.Json)
+pub struct StreamStatusSample {
+    pub target: WireStreamTargetId,
+    pub realized: StreamRealizedState,
+    pub connected: bool,
+    pub muxed_bytes: u64,
+    pub enqueued_pairs: u64,
+    pub dropped_pairs: u64,
+    pub reconnects: u64,
+    pub uptime_ms: u64,
+    pub bitrate_kbps: u32,
+    pub failure: Option<OutputFailure>,
+    pub local: Option<StreamLocalStatus>,
+}
+
+pub fn StreamStatusSample.is_valid(sample: StreamStatusSample) -> bool {
+    match sample.local {
+        .None => true,
+        .Some(local) => StreamLocalStatus.is_valid(local),
+    }
+}
+
+/// Lossy, non-resumable realized streaming status for every active target.
+@derive(Eq, Show, std.Json)
+pub struct StreamStatusMessage {
+    pub server: ServerIdentity,
+    pub sequence: u64,
+    pub samples: Vec<StreamStatusSample>,
+}
+
+pub fn StreamStatusMessage.validate(msg: StreamStatusMessage) -> () fails { WireError } {
+    if msg.samples.len() > MAX_STREAM_SAMPLES {
+        fail WireError.TooManyItems {
+            field: "samples",
+            count: msg.samples.len(),
+            maximum: MAX_STREAM_SAMPLES,
+        }
+    }
+    for i in 0..msg.samples.len() {
+        let sample = msg.samples[i]
+        if !StreamStatusSample.is_valid(sample) {
+            fail WireError.InvalidField {
+                field: "samples",
+                value: "${sample.target.value}",
+            }
+        }
+        if i > 0 && sample.target <= msg.samples[i - 1].target {
+            fail WireError.InvalidField {
+                field: "samples",
+                value: "order",
+            }
+        }
+    }
+}
+
+/// Realized state of one program recorder slot.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum RecorderRealizedState {
+    Unavailable,
+    Off,
+    Starting,
+    Recording,
+    Failed,
+}
+
+pub fn RecorderRealizedState.token(state: RecorderRealizedState) -> str {
+    match state {
+        .Unavailable => "unavailable",
+        .Off => "off",
+        .Starting => "starting",
+        .Recording => "recording",
+        .Failed => "failed",
+    }
+}
+
+pub fn RecorderRealizedState.from_token(token: str) -> Option<RecorderRealizedState> {
+    match token {
+        "unavailable" => .Some(.Unavailable),
+        "off" => .Some(.Off),
+        "starting" => .Some(.Starting),
+        "recording" => .Some(.Recording),
+        "failed" => .Some(.Failed),
+        _ => .None,
+    }
+}
+
+/// One recorder slot's realized state.
+@derive(Eq, Show, std.Json)
+pub struct RecorderStatusSample {
+    pub recorder: WireRecorderSlot,
+    pub realized: RecorderRealizedState,
+    pub elapsed_ms: u64,
+    pub failure: Option<OutputFailure>,
+    pub free_bytes: Option<u64>,
+    pub remaining_seconds: Option<u64>,
+}
+
+pub fn RecorderStatusSample.is_valid(sample: RecorderStatusSample) -> bool {
+    let elapsed = sample.elapsed_ms == 0 || sample.realized is .Recording
+    let failure = match sample.failure {
+        .None => !(sample.realized is .Failed),
+        .Some(_) => sample.realized is .Failed,
+    }
+    elapsed && failure
+}
+
+/// Lossy, non-resumable realized recorder status.
+@derive(Eq, Show, std.Json)
+pub struct RecorderStatusMessage {
+    pub server: ServerIdentity,
+    pub sequence: u64,
+    pub samples: Vec<RecorderStatusSample>,
+}
+
+pub fn RecorderStatusMessage.validate(msg: RecorderStatusMessage) -> () fails { WireError } {
+    if msg.samples.len() == 0 || msg.samples.len() > MAX_RECORDER_STATUS_SAMPLES {
+        fail WireError.TooManyItems {
+            field: "recorders",
+            count: msg.samples.len(),
+            maximum: MAX_RECORDER_STATUS_SAMPLES,
+        }
+    }
+    for i in 0..msg.samples.len() {
+        let sample = msg.samples[i]
+        if !RecorderStatusSample.is_valid(sample) {
+            fail WireError.InvalidField {
+                field: "recorders",
+                value: "${sample.recorder.value}",
+            }
+        }
+        if i > 0 && sample.recorder <= msg.samples[i - 1].recorder {
+            fail WireError.InvalidField { field: "recorders", value: "order" }
+        }
+    }
+}
+
+/// The kind of live source a source-sync sample reports.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SourceSyncKind {
+    Capture,
+    Stream,
+    SystemAudio,
+    ScreenCapture,
+}
+
+pub fn SourceSyncKind.token(kind: SourceSyncKind) -> str {
+    match kind {
+        .Capture => "capture",
+        .Stream => "stream",
+        .SystemAudio => "system_audio",
+        .ScreenCapture => "screen_capture",
+    }
+}
+
+pub fn SourceSyncKind.from_token(token: str) -> Option<SourceSyncKind> {
+    match token {
+        "capture" => .Some(.Capture),
+        "stream" => .Some(.Stream),
+        "system_audio" => .Some(.SystemAudio),
+        "screen_capture" => .Some(.ScreenCapture),
+        _ => .None,
+    }
+}
+
+/// Where a source's drift loop is.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SourceClockState {
+    Priming,
+    Running,
+    Recovering,
+}
+
+pub fn SourceClockState.token(state: SourceClockState) -> str {
+    match state {
+        .Priming => "priming",
+        .Running => "running",
+        .Recovering => "recovering",
+    }
+}
+
+pub fn SourceClockState.from_token(token: str) -> Option<SourceClockState> {
+    match token {
+        "priming" => .Some(.Priming),
+        "running" => .Some(.Running),
+        "recovering" => .Some(.Recovering),
+        _ => .None,
+    }
+}
+
+/// One live source's drift loop.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct SourceSyncSample {
+    pub input: WireInputId,
+    pub kind: SourceSyncKind,
+    pub state: SourceClockState,
+    pub input_rate_hz: u32,
+    pub output_rate_hz: u32,
+    pub drift_mppm: i64,
+    pub correction_mppm: i64,
+    pub buffer_us: u64,
+    pub target_us: u64,
+    pub resyncs: u64,
+    pub underruns: u64,
+    pub overruns: u64,
+    pub picture_drops: u64,
+    pub picture_repeats: u64,
+    pub restarts: u64,
+}
+
+pub fn SourceSyncSample.is_valid(sample: SourceSyncSample) -> bool {
+    let rates = sample.input_rate_hz >= 1
+        && sample.input_rate_hz <= MAX_SOURCE_SYNC_RATE_HZ
+        && sample.output_rate_hz >= 1
+        && sample.output_rate_hz <= MAX_SOURCE_SYNC_RATE_HZ
+    let ppm = abs_i64(sample.drift_mppm) <= MAX_SOURCE_SYNC_MPPM
+        && abs_i64(sample.correction_mppm) <= MAX_SOURCE_SYNC_MPPM
+    rates && ppm
+}
+
+priv fn abs_i64(value: i64) -> i64 {
+    if value < 0 { -value } else { value }
+}
+
+pub fn SourceSyncSample.drift_ppm(sample: SourceSyncSample) -> f64 {
+    sample.drift_mppm.to_f64() / 1_000.0
+}
+
+pub fn SourceSyncSample.resampling_ratio(sample: SourceSyncSample) -> f64 {
+    let base = sample.input_rate_hz.to_f64() / sample.output_rate_hz.to_f64()
+    base * (1.0 + sample.correction_mppm.to_f64() * 1.0e-9)
+}
+
+/// Lossy live source drift telemetry.
+@derive(Eq, Show, std.Json)
+pub struct SourceSyncStatusMessage {
+    pub server: ServerIdentity,
+    pub sequence: u64,
+    pub sources: Vec<SourceSyncSample>,
+}
+
+pub fn SourceSyncStatusMessage.validate(msg: SourceSyncStatusMessage) -> () fails { WireError } {
+    if msg.sources.len() > MAX_SOURCE_SYNC_SAMPLES {
+        fail WireError.TooManyItems {
+            field: "sources",
+            count: msg.sources.len(),
+            maximum: MAX_SOURCE_SYNC_SAMPLES,
+        }
+    }
+    for i in 0..msg.sources.len() {
+        let sample = msg.sources[i]
+        if !SourceSyncSample.is_valid(sample) {
+            fail WireError.InvalidField {
+                field: "sources",
+                value: "${sample.input.value}",
+            }
+        }
+        if i > 0 && sample.input <= msg.sources[i - 1].input {
+            fail WireError.InvalidField { field: "sources", value: "order" }
+        }
+    }
+}
+
+/// Fixed-point linear audio meter reading.
+@derive(Copy, Eq, Show, std.Json)
+pub struct AudioMeterChannel {
+    pub peak_millionths: u32,
+    pub rms_millionths: u32,
+}
+
+pub fn AudioMeterChannel.is_valid(channel: AudioMeterChannel) -> bool {
+    channel.rms_millionths <= channel.peak_millionths
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InputAudioMeters {
+    pub input: WireInputId,
+    pub channels: Vec<AudioMeterChannel>,
+}
+
+/// Whether the monitor bus is reaching its output device.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum AudioMonitorOutputState {
+    Off,
+    Playing,
+    Failed,
+}
+
+pub fn AudioMonitorOutputState.token(state: AudioMonitorOutputState) -> str {
+    match state {
+        .Off => "off",
+        .Playing => "playing",
+        .Failed => "failed",
+    }
+}
+
+pub fn AudioMonitorOutputState.from_token(token: str) -> Option<AudioMonitorOutputState> {
+    match token {
+        "off" => .Some(.Off),
+        "playing" => .Some(.Playing),
+        "failed" => .Some(.Failed),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AudioMonitorMeters {
+    pub solo: bool,
+    pub output: AudioMonitorOutputState,
+    pub channels: Vec<AudioMeterChannel>,
+}
+
+/// Lossy, non-resumable audio meter sample for one native Program interval.
+@derive(Eq, Show, std.Json)
+pub struct AudioMetersMessage {
+    pub server: ServerIdentity,
+    pub sequence: u64,
+    pub frame: u64,
+    pub start_sample: u64,
+    pub end_sample: u64,
+    pub master: Vec<AudioMeterChannel>,
+    pub inputs: Vec<InputAudioMeters>,
+    pub monitor: Option<AudioMonitorMeters>,
+}
+
+pub fn AudioMetersMessage.validate(msg: AudioMetersMessage) -> () fails { WireError } {
+    validate_meter_channels(msg.master.clone(), "master")?
+    for input in msg.inputs {
+        validate_meter_channels(input.channels.clone(), "inputs")?
+    }
+    match msg.monitor {
+        .None => (),
+        .Some(monitor) => validate_meter_channels(monitor.channels.clone(), "monitor")?,
+    }
+    if msg.end_sample < msg.start_sample {
+        fail WireError.InvalidField { field: "end_sample", value: "${msg.end_sample}" }
+    }
+}
+
+priv fn validate_meter_channels(
+    channels: Vec<AudioMeterChannel>,
+    field: str,
+) -> () fails { WireError } {
+    if channels.len() > MAX_AUDIO_METER_CHANNELS {
+        fail WireError.TooManyItems {
+            field: field.clone(),
+            count: channels.len(),
+            maximum: MAX_AUDIO_METER_CHANNELS,
+        }
+    }
+    for channel in channels {
+        if !AudioMeterChannel.is_valid(channel) {
+            fail WireError.InvalidField { field: field.clone(), value: "rms_above_peak" }
+        }
+    }
+}
+
+/// Where the runtime is with a document input's source.
+@derive(Copy, Eq, Hash, Ord, Show, std.Json)
+pub enum DocumentState {
+    Loading,
+    Converting,
+    Ready,
+    Unavailable,
+    Failed,
+}
+
+pub fn DocumentState.token(state: DocumentState) -> str {
+    match state {
+        .Loading => "loading",
+        .Converting => "converting",
+        .Ready => "ready",
+        .Unavailable => "unavailable",
+        .Failed => "failed",
+    }
+}
+
+pub fn DocumentState.from_token(token: str) -> Option<DocumentState> {
+    match token {
+        "loading" => .Some(.Loading),
+        "converting" => .Some(.Converting),
+        "ready" => .Some(.Ready),
+        "unavailable" => .Some(.Unavailable),
+        "failed" => .Some(.Failed),
+        _ => .None,
+    }
+}
+
+/// The format of a paged document file.
+@derive(Copy, Eq, Hash, Ord, Show, std.Json)
+pub enum DocumentFormat {
+    Pdf,
+    Pptx,
+    Odp,
+    Keynote,
+}
+
+pub fn DocumentFormat.token(format: DocumentFormat) -> str {
+    match format {
+        .Pdf => "pdf",
+        .Pptx => "pptx",
+        .Odp => "odp",
+        .Keynote => "key",
+    }
+}
+
+pub fn DocumentFormat.from_token(token: str) -> Option<DocumentFormat> {
+    match token {
+        "pdf" => .Some(.Pdf),
+        "pptx" => .Some(.Pptx),
+        "odp" => .Some(.Odp),
+        "key" => .Some(.Keynote),
+        _ => .None,
+    }
+}
+
+/// Most `paged_state` records that follow one snapshot.
+pub const MAX_PAGED_STATES: u16 = 64
+/// Most pages a paged source may report.
+pub const MAX_PAGED_PAGES: u32 = 10_000
+/// Longest document title, in UTF-8 bytes.
+pub const MAX_PAGED_TITLE_BYTES: u64 = 128
+/// Longest presenter notes text for one page, in UTF-8 bytes.
+pub const MAX_PAGED_NOTES_BYTES: u64 = 8 * 1024
+/// Longest runtime status message, in UTF-8 bytes.
+pub const MAX_PAGED_MESSAGE_BYTES: u64 = 160
+/// Most document inputs one show holds.
+pub const MAX_DOCUMENT_INPUTS: u64 = 16
+/// Largest page thumbnail width in pixels.
+pub const MAX_PAGED_THUMBNAIL_WIDTH: u16 = 128
+/// Largest page thumbnail height in pixels.
+pub const MAX_PAGED_THUMBNAIL_HEIGHT: u16 = 72
+/// Largest raw QOI payload of one page thumbnail.
+pub const MAX_PAGED_THUMBNAIL_BYTES: u64 = 40 * 1024
+
+/// One navigation step of a paged input.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PagedNavigation {
+    Next,
+    Previous,
+    First,
+    Last,
+    Goto(u32),
+}
+
+pub fn PagedNavigation.token(nav: PagedNavigation) -> str {
+    match nav {
+        .Next => "next",
+        .Previous => "previous",
+        .First => "first",
+        .Last => "last",
+        .Goto(_) => "goto",
+    }
+}
+
+pub fn PagedNavigation.from_token(token: str, page: Option<u32>) -> Option<PagedNavigation> {
+    match (token, page) {
+        ("next", .None) => .Some(.Next),
+        ("previous", .None) => .Some(.Previous),
+        ("first", .None) => .Some(.First),
+        ("last", .None) => .Some(.Last),
+        ("goto", .Some(value)) if value < MAX_PAGED_PAGES => .Some(.Goto(value)),
+        _ => .None,
+    }
+}
+
+/// The page this step lands on from `current` in a source of `count` pages.
+/// Every result is a valid page (`0..count`); with no pages the result is 0.
+pub fn PagedNavigation.target(nav: PagedNavigation, current: u32, count: u32) -> u32 {
+    if count == 0 {
+        return 0
+    }
+    let last = count - 1
+    let current = if current > last { last } else { current }
+    match nav {
+        .Next => if current + 1 > last { last } else { current + 1 },
+        .Previous => if current == 0 { 0 } else { current - 1 },
+        .First => 0,
+        .Last => last,
+        .Goto(page) => if page > last { last } else { page },
+    }
+}
+
+/// What kind of paged input a status describes.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PagedKind {
+    Document,
+}
+
+pub fn PagedKind.token(kind: PagedKind) -> str {
+    match kind {
+        .Document => "document",
+    }
+}
+
+pub fn PagedKind.from_token(token: str) -> Option<PagedKind> {
+    match token {
+        "document" => .Some(.Document),
+        _ => .None,
+    }
+}
+
+/// The complete replicated state of one paged input.
+@derive(Eq, Show, std.Json)
+pub struct PagedStatus {
+    pub input: WireInputId,
+    pub kind: PagedKind,
+    pub page: u32,
+    pub count: u32,
+    pub state: DocumentState,
+    pub title: Option<str>,
+    pub message: Option<str>,
+}
+
+pub fn PagedStatus.is_valid(status: PagedStatus) -> bool {
+    let message_ok = match status.message {
+        .Some(message) => message.len() > 0
+            && message.len() <= MAX_PAGED_MESSAGE_BYTES
+            && no_control_bytes(message),
+        .None => true,
+    }
+    let title_ok = match status.title {
+        .Some(title) => title.len() > 0
+            && title.len() <= MAX_PAGED_TITLE_BYTES
+            && no_control_bytes(title),
+        .None => true,
+    }
+    let page_ok = status.page < MAX_PAGED_PAGES
+        && status.count <= MAX_PAGED_PAGES
+        && (status.count == 0 || status.page < status.count)
+    page_ok && title_ok && message_ok
+}
+
+/// One `paged_state` record after a snapshot.
+@derive(Eq, Show, std.Json)
+pub struct PagedStateMessage {
+    pub revision: u64,
+    pub status: PagedStatus,
+}
+
+/// Asks for one page's presenter notes or thumbnail.
+@derive(Eq, Show, std.Json)
+pub struct PagedPageRequest {
+    pub request_id: str,
+    pub input: WireInputId,
+    pub page: u32,
+    pub thumbnail: bool,
+}
+
+pub fn PagedPageRequest.validate(req: PagedPageRequest) -> () fails { WireError } {
+    validate_request_id(req.request_id)?
+    if req.page >= MAX_PAGED_PAGES {
+        fail WireError.OutOfBounds {
+            field: "page",
+            value: req.page.to_u64(),
+            maximum: MAX_PAGED_PAGES.to_u64(),
+        }
+    }
+}
+
+/// What a `paged_page` answer carries.
+@derive(Eq, Show, std.Json)
+pub enum PagedPageContent {
+    Notes(str),
+    Thumbnail { width: u16, height: u16, data: Vec<u8> },
+    Unavailable,
+}
+
+/// Answers a [`PagedPageRequest`].
+@derive(Eq, Show, std.Json)
+pub struct PagedPageMessage {
+    pub request_id: str,
+    pub input: WireInputId,
+    pub page: u32,
+    pub content: PagedPageContent,
+}
+
+pub fn paged_thumbnail_size_valid(width: u16, height: u16) -> bool {
+    width != 0
+        && height != 0
+        && width <= MAX_PAGED_THUMBNAIL_WIDTH
+        && height <= MAX_PAGED_THUMBNAIL_HEIGHT
+}
+
+pub fn paged_notes_valid(notes: str) -> bool {
+    if notes.len() > MAX_PAGED_NOTES_BYTES {
+        return false
+    }
+    for i in 0..notes.len() {
+        let byte = std.text.byte(notes, i)
+        if (byte < 0x20 && byte != '\n') || byte == 0x7f {
+            return false
+        }
+    }
+    true
+}
+
+pub fn PagedPageMessage.validate(msg: PagedPageMessage) -> () fails { WireError } {
+    validate_request_id(msg.request_id)?
+    if msg.page >= MAX_PAGED_PAGES {
+        fail WireError.OutOfBounds {
+            field: "page",
+            value: msg.page.to_u64(),
+            maximum: MAX_PAGED_PAGES.to_u64(),
+        }
+    }
+    match msg.content {
+        .Notes(notes) => {
+            if !paged_notes_valid(notes) {
+                fail WireError.OutOfBounds {
+                    field: "notes",
+                    value: notes.len(),
+                    maximum: MAX_PAGED_NOTES_BYTES,
+                }
+            }
+        }
+        .Thumbnail { width, height, data } => {
+            if !paged_thumbnail_size_valid(width, height) {
+                fail WireError.OutOfBounds {
+                    field: "width",
+                    value: width.to_u64(),
+                    maximum: MAX_PAGED_THUMBNAIL_WIDTH.to_u64(),
+                }
+            }
+            if data.len() == 0 || data.len() > MAX_PAGED_THUMBNAIL_BYTES {
+                fail WireError.OutOfBounds {
+                    field: "data",
+                    value: data.len(),
+                    maximum: MAX_PAGED_THUMBNAIL_BYTES,
+                }
+            }
+        }
+        .Unavailable => (),
+    }
+}

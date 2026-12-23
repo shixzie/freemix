@@ -1,0 +1,653 @@
+namespace freemix.network
+
+@derive(Eq, Show)
+pub enum SrtConfigError {
+    EmptySecretRef
+    EmptyEndpoint
+    LatencyOutOfRange { name: str, value: u32 }
+    PassphraseWithoutEncryption
+    MissingPassphrase
+    QueueCapacityOutOfRange { name: str, value: u64 }
+    ZeroReconnectDelay
+    ReconnectDelayOrder
+    DuplicateCaller { endpoint: str }
+    ImpairmentLossOutOfRange { value: u16 }
+    ImpairmentRttOutOfRange { value: u32 }
+    ZeroImpairmentBandwidth
+}
+
+/// Opaque reference to secret storage; Show never reveals its locator.
+@derive(Eq, Ord, Hash)
+pub struct SrtSecretRef {
+    priv locator: str,
+}
+
+pub fn SrtSecretRef.new(locator: str) -> SrtSecretRef fails { SrtConfigError } {
+    if locator.trim().is_empty() { fail SrtConfigError.EmptySecretRef }
+    SrtSecretRef { locator: locator.clone() }
+}
+
+pub fn SrtSecretRef.expose_locator(r: SrtSecretRef) -> str { r.locator.clone() }
+
+impl std.Show for SrtSecretRef {
+    fn show(r: Self, mut out: str) {
+        out.push("SrtSecretRef([REDACTED])")
+    }
+}
+
+@derive(Eq, Ord, Hash)
+pub struct SrtEndpoint {
+    priv value: str,
+}
+
+pub fn SrtEndpoint.new(value: str) -> SrtEndpoint fails { SrtConfigError } {
+    if value.trim().is_empty() { fail SrtConfigError.EmptyEndpoint }
+    SrtEndpoint { value: value.clone() }
+}
+
+pub fn SrtEndpoint.as_str(e: SrtEndpoint) -> str { e.value.clone() }
+
+impl std.Show for SrtEndpoint {
+    fn show(e: Self, mut out: str) {
+        out.push(e.value)
+    }
+}
+
+@derive(Eq, Show)
+pub struct SrtCallerPeer {
+    pub endpoint: SrtEndpoint
+    pub priority: u16
+}
+
+@derive(Eq, Show)
+pub enum SrtMode {
+    Caller { remote: SrtEndpoint }
+    Listener { local: SrtEndpoint, allowed_callers: Vec<SrtCallerPeer> }
+    Rendezvous { local: SrtEndpoint, remote: SrtEndpoint }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SrtLatencyConfig {
+    pub receive_ms: u32
+    pub peer_ms: u32
+}
+
+pub fn SrtLatencyConfig.default_config() -> SrtLatencyConfig {
+    SrtLatencyConfig { receive_ms: 120, peer_ms: 120 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SrtCipher {
+    @std.Default(default) None
+    Aes128
+    Aes192
+    Aes256
+}
+
+@derive(Eq, Show)
+pub struct SrtEncryptionConfig {
+    pub cipher: SrtCipher
+    pub passphrase: Option<SrtSecretRef>
+}
+
+pub fn SrtEncryptionConfig.default_config() -> SrtEncryptionConfig {
+    SrtEncryptionConfig { cipher: .None, passphrase: .None }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SrtReconnectPolicy {
+    pub max_attempts: u32
+    pub initial_delay_ms: u64
+    pub max_delay_ms: u64
+}
+
+pub fn SrtReconnectPolicy.default_policy() -> SrtReconnectPolicy {
+    SrtReconnectPolicy { max_attempts: 3, initial_delay_ms: 250, max_delay_ms: 4_000 }
+}
+
+pub fn SrtReconnectPolicy.retry_delay(p: SrtReconnectPolicy, attempt: u32) -> u64 {
+    let shift: u32 = if attempt == 0 { 0 } else { std.num.min(attempt - 1, 63) }
+    let delay: u64 = p.initial_delay_ms
+    let i: u32 = 0
+    while i < shift {
+        if delay > p.max_delay_ms / 2 {
+            delay = p.max_delay_ms
+            return delay
+        }
+        delay = delay * 2
+        i += 1
+    }
+    std.num.min(delay, p.max_delay_ms)
+}
+
+@derive(Eq, Show)
+pub struct SrtConfig {
+    pub mode: SrtMode
+    pub latency: SrtLatencyConfig
+    pub encryption: SrtEncryptionConfig
+    pub stream_id: Option<SrtSecretRef>
+    pub reconnect: SrtReconnectPolicy
+    pub send_queue_capacity: u64
+    pub receive_queue_capacity: u64
+}
+
+priv fn srt_validate_latency(name: str, value: u32) -> () fails { SrtConfigError } {
+    if value < SRT_SESSION_MIN_LATENCY_MS || value > SRT_SESSION_MAX_LATENCY_MS {
+        fail SrtConfigError.LatencyOutOfRange { name: name.clone(), value }
+    }
+}
+
+priv fn srt_validate_queue_capacity(name: str, value: u64) -> () fails { SrtConfigError } {
+    if value < 1 || value > SRT_MAX_QUEUE_CAPACITY {
+        fail SrtConfigError.QueueCapacityOutOfRange { name: name.clone(), value }
+    }
+}
+
+pub fn SrtConfig.validate(c: SrtConfig) -> () fails { SrtConfigError } {
+    srt_validate_latency("receive", c.latency.receive_ms)?
+    srt_validate_latency("peer", c.latency.peer_ms)?
+    match (c.encryption.cipher, c.encryption.passphrase) {
+        (.None, .Some(_)) => fail SrtConfigError.PassphraseWithoutEncryption,
+        (.Aes128, .None) => fail SrtConfigError.MissingPassphrase,
+        (.Aes192, .None) => fail SrtConfigError.MissingPassphrase,
+        (.Aes256, .None) => fail SrtConfigError.MissingPassphrase,
+        _ => {}
+    }
+    srt_validate_queue_capacity("send", c.send_queue_capacity)?
+    srt_validate_queue_capacity("receive", c.receive_queue_capacity)?
+    if c.reconnect.max_attempts > 0 {
+        if c.reconnect.initial_delay_ms == 0 { fail SrtConfigError.ZeroReconnectDelay }
+        if c.reconnect.max_delay_ms < c.reconnect.initial_delay_ms {
+            fail SrtConfigError.ReconnectDelayOrder
+        }
+    }
+    match c.mode {
+        .Listener { allowed_callers, .. } => {
+            let i: u64 = 0
+            while i < allowed_callers.len() {
+                let j = i + 1
+                while j < allowed_callers.len() {
+                    if allowed_callers[i].endpoint == allowed_callers[j].endpoint {
+                        fail SrtConfigError.DuplicateCaller {
+                            endpoint: allowed_callers[i].endpoint.as_str(),
+                        }
+                    }
+                    j += 1
+                }
+                i += 1
+            }
+        }
+        _ => {}
+    }
+}
+
+@derive(Eq, Show)
+pub struct SrtCallerOffer {
+    pub endpoint: SrtEndpoint
+    pub stream_id: Option<SrtSecretRef>
+}
+
+pub fn srt_select_caller_peer(
+    allowed_callers: Vec<SrtCallerPeer>,
+    required_stream_id: Option<SrtSecretRef>,
+    offers: Vec<SrtCallerOffer>,
+) -> Option<SrtEndpoint> {
+    let best: Option<SrtEndpoint> = .None
+    let best_priority: u16 = 0
+    for offer in offers {
+        let id_ok = match required_stream_id {
+            .None => true,
+            .Some(required) => match offer.stream_id {
+                .Some(value) => value == required,
+                .None => false,
+            },
+        }
+        if !id_ok { continue }
+        let priority: Option<u16> = if allowed_callers.is_empty() {
+            Option.Some(0u16)
+        } else {
+            let found: Option<u16> = .None
+            for caller in allowed_callers {
+                if caller.endpoint == offer.endpoint { found = Option.Some(caller.priority) }
+            }
+            found
+        }
+        let .Some(priority_value) = priority else { continue }
+        match best {
+            .None => {
+                best = .Some(offer.endpoint.clone())
+                best_priority = priority_value
+            }
+            .Some(current) => {
+                if priority_value > best_priority
+                    || (priority_value == best_priority
+                        && std.text.cmp(offer.endpoint.as_str(), current.as_str()) is .Less)
+                {
+                    best = .Some(offer.endpoint.clone())
+                    best_priority = priority_value
+                }
+            }
+        }
+    }
+    best
+}
+
+@derive(Eq, Show)
+pub enum SrtFailureReason {
+    Connection { detail: str }
+    ReconnectExhausted { detail: str }
+    Fatal { detail: str }
+}
+
+@derive(Eq, Show)
+pub enum SrtSessionState {
+    Stopped
+    Connecting { peer: SrtEndpoint, attempt: u32 }
+    Listening { local: SrtEndpoint }
+    Connected { peer: SrtEndpoint, connected_at_ms: u64 }
+    Reconnecting { peer: SrtEndpoint, attempt: u32, retry_at_ms: u64 }
+    Failed { reason: SrtFailureReason }
+}
+
+@derive(Eq, Show)
+pub enum SrtSessionEvent {
+    Start
+    ConnectionEstablished { peer: SrtEndpoint }
+    ConnectionFailed { detail: str }
+    CallerOffers { offers: Vec<SrtCallerOffer> }
+    Disconnected { detail: str }
+    AdvanceTime
+    Stop
+    Fatal { detail: str }
+}
+
+pub fn srt_event_name(e: SrtSessionEvent) -> str {
+    match e {
+        .Start => "start",
+        .ConnectionEstablished { .. } => "connection-established",
+        .ConnectionFailed { .. } => "connection-failed",
+        .CallerOffers { .. } => "caller-offers",
+        .Disconnected { .. } => "disconnected",
+        .AdvanceTime => "advance-time",
+        .Stop => "stop",
+        .Fatal { .. } => "fatal",
+    }
+}
+
+@derive(Eq, Show)
+pub enum SrtSessionError {
+    InvalidConfig { error: SrtConfigError }
+    InvalidTransition { state: SrtSessionState, event: str }
+    UnexpectedPeer { expected: SrtEndpoint, actual: SrtEndpoint }
+    NoEligibleCaller
+}
+
+@derive(Eq, Show)
+pub struct SrtPacket {
+    pub sequence: u64
+    pub payload: Vec<u8>
+    pub enqueued_at_ms: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SrtOverflowPolicy { RejectNewest, DropOldest }
+
+@derive(Eq, Show)
+pub enum SrtPushOutcome {
+    Enqueued
+    DroppedOldest { packet: SrtPacket }
+    Rejected { packet: SrtPacket }
+}
+
+@derive(Eq, Show)
+pub struct SrtPacketQueue {
+    pub capacity: u64
+    pub overflow: SrtOverflowPolicy
+    pub packets: Vec<SrtPacket>
+}
+
+pub fn SrtPacketQueue.new(capacity: u64, overflow: SrtOverflowPolicy) -> SrtPacketQueue fails { SrtConfigError } {
+    srt_validate_queue_capacity("packet", capacity)?
+    SrtPacketQueue { capacity, overflow, packets: [] }
+}
+
+pub fn SrtPacketQueue.push(mut q: SrtPacketQueue, packet: SrtPacket) -> SrtPushOutcome {
+    if q.packets.len() < q.capacity {
+        q.packets.push(packet.clone())
+        return .Enqueued
+    }
+    if q.overflow == .RejectNewest {
+        return .Rejected { packet: packet.clone() }
+    }
+    if q.packets.is_empty() {
+        return .Rejected { packet: packet.clone() }
+    }
+    let dropped = q.packets[0].clone()
+    q.packets = q.packets.slice(1, q.packets.len())
+    q.packets.push(packet.clone())
+    .DroppedOldest { packet: dropped }
+}
+
+pub fn SrtPacketQueue.pop(mut q: SrtPacketQueue) -> Option<SrtPacket> {
+    if q.packets.is_empty() { return .None }
+    let first = q.packets[0].clone()
+    q.packets = q.packets.slice(1, q.packets.len())
+    .Some(first)
+}
+
+pub fn SrtPacketQueue.clear(mut q: SrtPacketQueue) -> () { q.packets = [] }
+pub fn SrtPacketQueue.len(q: SrtPacketQueue) -> u64 { q.packets.len() }
+pub fn SrtPacketQueue.is_empty(q: SrtPacketQueue) -> bool { q.packets.is_empty() }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SrtImpairment {
+    pub additional_rtt_ms: u32
+    pub loss_basis_points: u16
+    pub bandwidth_limit_bps: Option<u64>
+}
+
+pub fn SrtImpairment.validate(i: SrtImpairment) -> () fails { SrtConfigError } {
+    if i.loss_basis_points > 10_000 {
+        fail SrtConfigError.ImpairmentLossOutOfRange { value: i.loss_basis_points }
+    }
+    if i.additional_rtt_ms > SRT_SESSION_MAX_LATENCY_MS {
+        fail SrtConfigError.ImpairmentRttOutOfRange { value: i.additional_rtt_ms }
+    }
+    if i.bandwidth_limit_bps is .Some(0) { fail SrtConfigError.ZeroImpairmentBandwidth }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SrtImpairmentState {
+    pub revision: u64
+    pub profile: SrtImpairment
+}
+
+pub fn SrtImpairmentState.zero() -> SrtImpairmentState {
+    SrtImpairmentState {
+        revision: 0,
+        profile: SrtImpairment { additional_rtt_ms: 0, loss_basis_points: 0, bandwidth_limit_bps: .None },
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SrtStatisticsSnapshot {
+    pub rtt_ms: Option<u32>
+    pub packets_sent: u64
+    pub packets_received: u64
+    pub packets_lost: u64
+    pub packets_retransmitted: u64
+    pub loss_basis_points: u16
+    pub tx_bandwidth_bps: u64
+    pub rx_bandwidth_bps: u64
+    pub send_queue_drops: u64
+    pub receive_queue_drops: u64
+}
+
+@derive(Eq, Show)
+pub struct SrtStatistics {
+    pub started_at_ms: Option<u64>
+    pub packets_sent: u64
+    pub packets_received: u64
+    pub packets_lost: u64
+    pub packets_retransmitted: u64
+    pub bytes_sent: u64
+    pub bytes_received: u64
+    pub send_queue_drops: u64
+    pub receive_queue_drops: u64
+    pub rtt_ms: Option<u32>
+}
+
+pub fn SrtStatistics.new() -> SrtStatistics {
+    SrtStatistics {
+        started_at_ms: .None,
+        packets_sent: 0,
+        packets_received: 0,
+        packets_lost: 0,
+        packets_retransmitted: 0,
+        bytes_sent: 0,
+        bytes_received: 0,
+        send_queue_drops: 0,
+        receive_queue_drops: 0,
+        rtt_ms: .None,
+    }
+}
+
+priv fn srt_ensure_started(mut st: SrtStatistics, now_ms: u64) -> () {
+    if st.started_at_ms is .None { st.started_at_ms = .Some(now_ms) }
+}
+
+pub fn SrtStatistics.record_loss(mut st: SrtStatistics, count: u64) -> () {
+    st.packets_lost = st.packets_lost.saturating_add(count)
+}
+
+pub fn SrtStatistics.record_retransmit(mut st: SrtStatistics, count: u64) -> () {
+    st.packets_retransmitted = st.packets_retransmitted.saturating_add(count)
+}
+
+pub fn SrtStatistics.record_rtt(mut st: SrtStatistics, rtt_ms: u32) -> () {
+    st.rtt_ms = .Some(rtt_ms)
+}
+
+priv fn srt_ratio_basis_points(numerator: u64, denominator: u64) -> u16 {
+    if denominator == 0 { return 0 }
+    let value = numerator.saturating_mul(10_000) / denominator
+    if value > 10_000 { 10_000 } else { value.to_u16() }
+}
+
+priv fn srt_bandwidth(bytes: u64, elapsed_ms: u64) -> u64 {
+    if elapsed_ms == 0 { return 0 }
+    bytes.saturating_mul(8).saturating_mul(1_000) / elapsed_ms
+}
+
+pub fn SrtStatistics.snapshot(st: SrtStatistics, now_ms: u64) -> SrtStatisticsSnapshot {
+    let elapsed_ms = match st.started_at_ms {
+        .Some(started) => now_ms.saturating_sub(started),
+        .None => 0,
+    }
+    let loss_denominator = st.packets_received.saturating_add(st.packets_lost)
+    SrtStatisticsSnapshot {
+        rtt_ms: st.rtt_ms,
+        packets_sent: st.packets_sent,
+        packets_received: st.packets_received,
+        packets_lost: st.packets_lost,
+        packets_retransmitted: st.packets_retransmitted,
+        loss_basis_points: srt_ratio_basis_points(st.packets_lost, loss_denominator),
+        tx_bandwidth_bps: srt_bandwidth(st.bytes_sent, elapsed_ms),
+        rx_bandwidth_bps: srt_bandwidth(st.bytes_received, elapsed_ms),
+        send_queue_drops: st.send_queue_drops,
+        receive_queue_drops: st.receive_queue_drops,
+    }
+}
+
+@derive(Eq, Show)
+pub struct SrtSession {
+    pub config: SrtConfig
+    pub state: SrtSessionState
+    pub send_queue: SrtPacketQueue
+    pub receive_queue: SrtPacketQueue
+    pub statistics: SrtStatistics
+    pub impairment: SrtImpairmentState
+}
+
+pub fn SrtSession.new(config: SrtConfig) -> SrtSession fails { SrtSessionError } {
+    try {
+        config.validate()?
+    } catch {
+        error => fail SrtSessionError.InvalidConfig { error },
+    }
+    let send_queue = try {
+        SrtPacketQueue.new(config.send_queue_capacity, .RejectNewest)?
+    } catch {
+        error => fail SrtSessionError.InvalidConfig { error },
+    }
+    let receive_queue = try {
+        SrtPacketQueue.new(config.receive_queue_capacity, .DropOldest)?
+    } catch {
+        error => fail SrtSessionError.InvalidConfig { error },
+    }
+    SrtSession {
+        config: config.clone(),
+        state: .Stopped,
+        send_queue,
+        receive_queue,
+        statistics: SrtStatistics.new(),
+        impairment: SrtImpairmentState.zero(),
+    }
+}
+
+pub fn SrtSession.apply(
+    mut s: SrtSession,
+    event: SrtSessionEvent,
+    now_ms: u64,
+) -> () fails { SrtSessionError } {
+    let event_name = srt_event_name(event)
+    let next: SrtSessionState = .Stopped
+    match event {
+        .Start => {
+            if s.state != .Stopped {
+                fail SrtSessionError.InvalidTransition { state: s.state.clone(), event: "start" }
+            }
+            next = srt_initial_state(s.config.mode)
+        }
+        .ConnectionEstablished { peer } => {
+            match s.state {
+                .Connecting { peer: expected, .. } => {
+                    if expected != peer {
+                        fail SrtSessionError.UnexpectedPeer { expected: expected.clone(), actual: peer.clone() }
+                    }
+                    next = .Connected { peer: peer.clone(), connected_at_ms: now_ms }
+                }
+                _ => fail SrtSessionError.InvalidTransition { state: s.state.clone(), event: event_name },
+            }
+        }
+        .ConnectionFailed { detail } => {
+            match s.state {
+                .Connecting { peer, attempt } => {
+                    next = srt_reconnect_or_fail(s.config.reconnect, peer, attempt, detail, now_ms)
+                }
+                _ => fail SrtSessionError.InvalidTransition { state: s.state.clone(), event: event_name },
+            }
+        }
+        .CallerOffers { offers } => {
+            let listening = s.state is .Listening { .. }
+            if !listening {
+                fail SrtSessionError.InvalidTransition { state: s.state.clone(), event: event_name }
+            }
+            match s.config.mode {
+                .Listener { allowed_callers, .. } => {
+                    match srt_select_caller_peer(allowed_callers, s.config.stream_id.clone(), offers) {
+                        .Some(peer) => next = .Connected { peer, connected_at_ms: now_ms },
+                        .None => fail SrtSessionError.NoEligibleCaller,
+                    }
+                }
+                _ => fail SrtSessionError.InvalidTransition { state: s.state.clone(), event: event_name },
+            }
+        }
+        .Disconnected { detail } => {
+            match s.state {
+                .Connected { peer, .. } => {
+                    match s.config.mode {
+                        .Listener { local, .. } => next = .Listening { local: local.clone() },
+                        _ => {
+                            next = srt_reconnect_or_fail(s.config.reconnect, peer, 0, detail, now_ms)
+                        }
+                    }
+                }
+                _ => fail SrtSessionError.InvalidTransition { state: s.state.clone(), event: event_name },
+            }
+        }
+        .AdvanceTime => {
+            match s.state {
+                .Reconnecting { peer, attempt, retry_at_ms } => {
+                    if now_ms < retry_at_ms {
+                        next = s.state.clone()
+                    } else {
+                        next = .Connecting { peer: peer.clone(), attempt }
+                    }
+                }
+                _ => fail SrtSessionError.InvalidTransition { state: s.state.clone(), event: event_name },
+            }
+        }
+        .Stop => {
+            s.send_queue.clear()
+            s.receive_queue.clear()
+            next = .Stopped
+        }
+        .Fatal { detail } => {
+            next = .Failed { reason: SrtFailureReason.Fatal { detail: detail.clone() } }
+        }
+    }
+    s.state = next
+}
+
+priv fn srt_initial_state(mode: SrtMode) -> SrtSessionState {
+    match mode {
+        .Caller { remote } => SrtSessionState.Connecting { peer: remote.clone(), attempt: 0 },
+        .Rendezvous { remote, .. } => SrtSessionState.Connecting { peer: remote.clone(), attempt: 0 },
+        .Listener { local, .. } => SrtSessionState.Listening { local: local.clone() },
+    }
+}
+
+priv fn srt_reconnect_or_fail(
+    policy: SrtReconnectPolicy,
+    peer: SrtEndpoint,
+    completed_attempt: u32,
+    detail: str,
+    now_ms: u64,
+) -> SrtSessionState {
+    let next_attempt = completed_attempt.saturating_add(1)
+    if next_attempt > policy.max_attempts {
+        if policy.max_attempts == 0 {
+            return .Failed { reason: .Connection { detail: detail.clone() } }
+        }
+        return .Failed { reason: .ReconnectExhausted { detail: detail.clone() } }
+    }
+    let retry_at = now_ms.saturating_add(policy.retry_delay(next_attempt))
+    .Reconnecting { peer: peer.clone(), attempt: next_attempt, retry_at_ms: retry_at }
+}
+
+pub fn SrtSession.update_impairment(
+    mut s: SrtSession,
+    profile: SrtImpairment,
+) -> u64 fails { SrtSessionError } {
+    try {
+        profile.validate()?
+    } catch {
+        error => fail SrtSessionError.InvalidConfig { error },
+    }
+    s.impairment.revision = s.impairment.revision.saturating_add(1)
+    s.impairment.profile = profile
+    s.impairment.revision
+}
+
+pub fn SrtSession.enqueue_send(mut s: SrtSession, packet: SrtPacket) -> SrtPushOutcome {
+    let outcome = s.send_queue.push(packet)
+    if outcome is .Rejected { s.statistics.send_queue_drops = s.statistics.send_queue_drops.saturating_add(1) }
+    outcome
+}
+
+pub fn SrtSession.dequeue_send(mut s: SrtSession, now_ms: u64) -> Option<SrtPacket> {
+    let .Some(packet) = s.send_queue.pop() else { return .None }
+    srt_ensure_started(mut s.statistics, now_ms)
+    s.statistics.packets_sent = s.statistics.packets_sent.saturating_add(1)
+    s.statistics.bytes_sent = s.statistics.bytes_sent.saturating_add(packet.payload.len())
+    .Some(packet)
+}
+
+pub fn SrtSession.enqueue_receive(mut s: SrtSession, packet: SrtPacket, now_ms: u64) -> SrtPushOutcome {
+    srt_ensure_started(mut s.statistics, now_ms)
+    s.statistics.packets_received = s.statistics.packets_received.saturating_add(1)
+    s.statistics.bytes_received = s.statistics.bytes_received.saturating_add(packet.payload.len())
+    let outcome = s.receive_queue.push(packet)
+    if outcome is .DroppedOldest {
+        s.statistics.receive_queue_drops = s.statistics.receive_queue_drops.saturating_add(1)
+    }
+    outcome
+}
+
+pub fn SrtSession.dequeue_receive(mut s: SrtSession) -> Option<SrtPacket> {
+    s.receive_queue.pop()
+}
+
+pub fn SrtSession.send_queue_len(s: SrtSession) -> u64 { s.send_queue.len() }
+pub fn SrtSession.receive_queue_len(s: SrtSession) -> u64 { s.receive_queue.len() }

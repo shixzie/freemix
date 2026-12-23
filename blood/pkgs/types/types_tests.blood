@@ -1,0 +1,27 @@
+namespace freemix.types
+
+test "frame rate reduces and pts never drifts" {
+    let r = FrameRate.make(60_000, 2_002)?
+    assert r.num == 30_000 && r.den == 1001
+    assert r.pts_ns(0) == 0
+    assert r.pts_ns(1) == 33_366_666
+    assert (try FrameRate.make(0, 1)).is_err()
+}
+
+test "timecode json round trip" {
+    let tc = Timecode.from_frames(1800, FPS_2997, true)?
+    assert tc.format() == "00:01:00;02"
+    let json = std.json.encode(tc)
+    let back = std.json.decode<Timecode>(json)?
+    assert back == tc
+}
+
+test "timecode round trips across ten minutes" (seed: u64, mut t: std.Tape) {
+    let rate = if t.pick(2) == 0 { FPS_2997 } else { FPS_5994 }
+    for _ in 0..32 {
+        let n = t.uint_span(0, 108_000 * 3)
+        let tc = Timecode.from_frames(n, rate, true)?
+        let back = tc.to_frames(rate)?
+        assert back == n
+    }
+}

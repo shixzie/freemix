@@ -1,0 +1,327 @@
+namespace freemix.playback
+
+// ---------------------------------------------------------------------------
+// Cross-input GO bank (port of fm-playback bank.rs)
+// ---------------------------------------------------------------------------
+
+/// Most inputs one GO bank holds.
+pub const MAX_GO_BANK_INPUTS: u64 = 64
+
+@derive(Eq, Show, std.Json)
+pub enum ListGoBankError {
+    DuplicateInput { input: freemix.types.InputId }
+    TooManyInputs { maximum: u64 }
+    UnknownInput { input: freemix.types.InputId }
+    Go { error: ListGoError }
+}
+
+pub struct ListGoBank {
+    players: Vec<(freemix.types.InputId, ListPlayer)>,
+}
+
+pub fn ListGoBank.new() -> ListGoBank { ListGoBank { players: [] } }
+
+pub fn ListGoBank.len(bank: ListGoBank) -> u64 { bank.players.len() }
+
+pub fn ListGoBank.is_empty(bank: ListGoBank) -> bool { bank.players.len() == 0 }
+
+pub fn ListGoBank.insert(
+    mut bank: ListGoBank,
+    input: freemix.types.InputId,
+    move player: ListPlayer,
+) -> () fails { ListGoBankError } {
+    for existing in bank.players {
+        if existing.0 == input {
+            fail ListGoBankError.DuplicateInput { input }
+        }
+    }
+    if bank.players.len() >= MAX_GO_BANK_INPUTS {
+        fail ListGoBankError.TooManyInputs { maximum: MAX_GO_BANK_INPUTS }
+    }
+    bank.players.push((input, player))
+    bank.players.sort_by(|a: (freemix.types.InputId, ListPlayer), b: (freemix.types.InputId, ListPlayer)| -> Ordering {
+        std.Ord.cmp(a.0.value, b.0.value)
+    })
+}
+
+pub fn ListGoBank.remove(mut bank: ListGoBank, input: freemix.types.InputId) -> Option<ListPlayer> {
+    let matches = false
+    for existing in bank.players {
+        if existing.0 == input { matches = true }
+    }
+    if !matches { return .None }
+    let snapshot = bank.players.clone()
+    let rest: Vec<(freemix.types.InputId, ListPlayer)> = []
+    let removed: Option<ListPlayer> = Option.None
+    for entry in move snapshot {
+        if entry.0 == input {
+            removed = Option.Some(entry.1.clone())
+        } else {
+            rest.push(entry)
+        }
+    }
+    bank.players = rest
+    removed
+}
+
+pub fn ListGoBank.player(bank: ListGoBank, input: freemix.types.InputId) -> Option<ListPlayer> {
+    for entry in bank.players {
+        if entry.0 == input { return .Some(entry.1.clone()) }
+    }
+    .None
+}
+
+pub fn ListGoBank.inputs(bank: ListGoBank) -> Vec<freemix.types.InputId> {
+    let out: Vec<freemix.types.InputId> = []
+    for entry in bank.players {
+        out.push(entry.0)
+    }
+    out
+}
+
+pub fn ListGoBank.schedule_go(
+    mut bank: ListGoBank,
+    input: freemix.types.InputId,
+    command: ListGo,
+) -> GoScheduleOutcome fails { ListGoBankError } {
+    let index = find_bank_player(bank.players, input)
+    let idx = match index {
+        .Some(value) => value,
+        .None => fail ListGoBankError.UnknownInput { input },
+    }
+    let player = bank.players[idx].1.clone()
+    let outcome = try { player.schedule_go(command)? } catch {
+        error => fail ListGoBankError.Go { error }
+    }
+    bank.players[idx].1 = player
+    outcome
+}
+
+priv fn find_bank_player(players: Vec<(freemix.types.InputId, ListPlayer)>, input: freemix.types.InputId) -> Option<u64> {
+    let i: u64 = 0
+    while i < players.len() {
+        if players[i].0 == input { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Media bank: independent bank slots with selected and active clips
+// ---------------------------------------------------------------------------
+
+/// Maximum number of bank slots in one media bank.
+pub const MAX_MEDIA_BANK_SLOTS: u64 = 16
+
+@derive(Eq, Show, std.Json)
+pub enum MediaBankError {
+    NoSlots
+    TooManySlots { maximum: u64 }
+    UnknownSlot { index: u64 }
+    ClipNotInBank { slot: u64, clip: ClipId }
+    DuplicateClip { clip: ClipId }
+    EmptySlot { slot: u64 }
+}
+
+/// One bank slot: a set of cue clips, a selected clip and the active clip.
+@derive(Eq, Show, std.Json)
+pub struct BankSlot {
+    pub index: u64,
+    pub clips: Vec<ClipId>,
+    pub selected: Option<ClipId>,
+    pub active: Option<ClipId>,
+}
+
+pub fn BankSlot.new(index: u64) -> BankSlot {
+    BankSlot {
+        index,
+        clips: [],
+        selected: Option.None,
+        active: Option.None,
+    }
+}
+
+pub fn BankSlot.with_clips(slot: BankSlot, clips: Vec<ClipId>) -> BankSlot {
+    let out = slot.clone()
+    out.clips = clips.clone()
+    out
+}
+
+pub fn BankSlot.contains(slot: BankSlot, clip: ClipId) -> bool {
+    for existing in slot.clips {
+        if existing == clip { return true }
+    }
+    false
+}
+
+pub fn BankSlot.selected_clip(slot: BankSlot) -> Option<ClipId> { slot.selected }
+
+pub fn BankSlot.active_clip(slot: BankSlot) -> Option<ClipId> { slot.active }
+
+pub fn BankSlot.select(mut slot: BankSlot, clip: ClipId) -> () fails { MediaBankError } {
+    if !slot.contains(clip) {
+        fail MediaBankError.ClipNotInBank { slot: slot.index, clip }
+    }
+    slot.selected = Option.Some(clip)
+}
+
+pub fn BankSlot.activate_selected(mut slot: BankSlot) -> Option<ClipId> {
+    match slot.selected {
+        .Some(clip) => {
+            slot.active = Option.Some(clip)
+            Option.Some(clip)
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn BankSlot.activate(mut slot: BankSlot, clip: ClipId) -> () fails { MediaBankError } {
+    if !slot.contains(clip) {
+        fail MediaBankError.ClipNotInBank { slot: slot.index, clip }
+    }
+    slot.selected = Option.Some(clip)
+    slot.active = Option.Some(clip)
+}
+
+pub fn BankSlot.add_clip(mut slot: BankSlot, clip: ClipId) -> () fails { MediaBankError } {
+    if slot.contains(clip) { fail MediaBankError.DuplicateClip { clip } }
+    slot.clips.push(clip)
+    match slot.selected {
+        .None => { slot.selected = Option.Some(clip) },
+        .Some(_) => {},
+    }
+}
+
+pub fn BankSlot.remove_clip(mut slot: BankSlot, clip: ClipId) -> () fails { MediaBankError } {
+    if !slot.contains(clip) {
+        fail MediaBankError.ClipNotInBank { slot: slot.index, clip }
+    }
+    let rest: Vec<ClipId> = []
+    for existing in slot.clips {
+        if existing != clip { rest.push(existing) }
+    }
+    slot.clips = rest
+    if slot.selected == Option.Some(clip) {
+        slot.selected = if slot.clips.len() > 0 { Option.Some(slot.clips[0]) } else { Option.None }
+    }
+    if slot.active == Option.Some(clip) {
+        slot.active = if slot.clips.len() > 0 { Option.Some(slot.clips[0]) } else { Option.None }
+    }
+}
+
+pub fn BankSlot.select_next(mut slot: BankSlot) -> () fails { MediaBankError } {
+    if slot.clips.len() == 0 { fail MediaBankError.EmptySlot { slot: slot.index } }
+    let current_index: Option<u64> = match slot.selected {
+        .Some(selected) => find_clip_index(slot.clips, selected),
+        .None => Option.None,
+    }
+    let next = match current_index {
+        .Some(index) => (index + 1) % slot.clips.len(),
+        .None => 0,
+    }
+    slot.selected = Option.Some(slot.clips[next])
+}
+
+pub fn BankSlot.select_previous(mut slot: BankSlot) -> () fails { MediaBankError } {
+    if slot.clips.len() == 0 { fail MediaBankError.EmptySlot { slot: slot.index } }
+    let current_index: Option<u64> = match slot.selected {
+        .Some(selected) => find_clip_index(slot.clips, selected),
+        .None => Option.None,
+    }
+    let prev = match current_index {
+        .Some(index) => if index == 0 { slot.clips.len() - 1 } else { index - 1 },
+        .None => 0,
+    }
+    slot.selected = Option.Some(slot.clips[prev])
+}
+
+priv fn find_clip_index(clips: Vec<ClipId>, clip: ClipId) -> Option<u64> {
+    let i: u64 = 0
+    while i < clips.len() {
+        if clips[i] == clip { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// A bank of independent slots with a current (selected) slot.
+pub struct MediaBank {
+    slots: Vec<BankSlot>,
+    current_slot: u64,
+}
+
+pub fn MediaBank.new(slot_count: u64) -> MediaBank fails { MediaBankError } {
+    if slot_count == 0 { fail MediaBankError.NoSlots }
+    if slot_count > MAX_MEDIA_BANK_SLOTS {
+        fail MediaBankError.TooManySlots { maximum: MAX_MEDIA_BANK_SLOTS }
+    }
+    let slots: Vec<BankSlot> = []
+    let i: u64 = 0
+    while i < slot_count {
+        slots.push(BankSlot.new(i))
+        i += 1
+    }
+    MediaBank { slots, current_slot: 0 }
+}
+
+pub fn MediaBank.slot_count(bank: MediaBank) -> u64 { bank.slots.len() }
+
+pub fn MediaBank.current_slot(bank: MediaBank) -> u64 { bank.current_slot }
+
+pub fn MediaBank.slot(bank: MediaBank, index: u64) -> Option<BankSlot> {
+    if index >= bank.slots.len() { return .None }
+    .Some(bank.slots[index].clone())
+}
+
+pub fn MediaBank.current(bank: MediaBank) -> BankSlot {
+    bank.slots[bank.current_slot].clone()
+}
+
+pub fn MediaBank.switch_slot(mut bank: MediaBank, index: u64) -> () fails { MediaBankError } {
+    if index >= bank.slots.len() { fail MediaBankError.UnknownSlot { index } }
+    bank.current_slot = index
+}
+
+pub fn MediaBank.next_slot(mut bank: MediaBank) -> u64 {
+    bank.current_slot = (bank.current_slot + 1) % bank.slots.len()
+    bank.current_slot
+}
+
+pub fn MediaBank.previous_slot(mut bank: MediaBank) -> u64 {
+    let n = bank.slots.len()
+    bank.current_slot = if bank.current_slot == 0 { n - 1 } else { bank.current_slot - 1 }
+    bank.current_slot
+}
+
+pub fn MediaBank.current_active_clip(bank: MediaBank) -> Option<ClipId> {
+    bank.slots[bank.current_slot].active
+}
+
+pub fn MediaBank.current_selected_clip(bank: MediaBank) -> Option<ClipId> {
+    bank.slots[bank.current_slot].selected
+}
+
+pub fn MediaBank.add_clip_on(mut bank: MediaBank, slot_index: u64, clip: ClipId) -> () fails { MediaBankError } {
+    if slot_index >= bank.slots.len() { fail MediaBankError.UnknownSlot { index: slot_index } }
+    bank.slots[slot_index].add_clip(clip)?
+}
+
+pub fn MediaBank.select_on(mut bank: MediaBank, slot_index: u64, clip: ClipId) -> () fails { MediaBankError } {
+    if slot_index >= bank.slots.len() { fail MediaBankError.UnknownSlot { index: slot_index } }
+    bank.slots[slot_index].select(clip)?
+}
+
+pub fn MediaBank.select_current(mut bank: MediaBank, clip: ClipId) -> () fails { MediaBankError } {
+    let index = bank.current_slot
+    bank.select_on(index, clip)?
+}
+
+pub fn MediaBank.activate_current(mut bank: MediaBank) -> Option<ClipId> {
+    let index = bank.current_slot
+    bank.slots[index].activate_selected()
+}
+
+pub fn MediaBank.activate_on(mut bank: MediaBank, slot_index: u64, clip: ClipId) -> () fails { MediaBankError } {
+    if slot_index >= bank.slots.len() { fail MediaBankError.UnknownSlot { index: slot_index } }
+    bank.slots[slot_index].activate(clip)?
+}

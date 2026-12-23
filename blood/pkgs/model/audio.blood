@@ -1,0 +1,897 @@
+namespace freemix.model
+
+/// Where an aux send taps the strip (AU-002).
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum SendTap {
+    PreFader
+    @std.Default(default) PostFader
+}
+
+pub fn SendTap.token(tap: SendTap) -> str {
+    match tap {
+        .PreFader => "pre",
+        .PostFader => "post",
+    }
+}
+
+pub fn SendTap.from_token(token: str) -> Option<SendTap> {
+    match token {
+        "pre" => Option.Some(.PreFader),
+        "post" => Option.Some(.PostFader),
+        _ => Option.None,
+    }
+}
+
+/// One strip's aux send: enable, level in milli-dB, and tap point.
+@derive(Copy, Eq, Show, std.Json)
+pub struct BusSendState {
+    pub enabled: bool = false
+    pub level_millidb: SendLevelMilliDb
+    pub tap: SendTap = SendTap.PostFader
+}
+
+impl std.Default for BusSendState {
+    fn default() -> Self { BusSendState { enabled: false, level_millidb: send_level_unity(), tap: SendTap.PostFader } }
+}
+
+pub const BUS_SEND_MIN_LEVEL_MILLIDB: i32 = -96_000
+pub const BUS_SEND_MAX_LEVEL_MILLIDB: i32 = 24_000
+
+pub fn bus_send_state_unity() -> BusSendState {
+    BusSendState { enabled: true, level_millidb: send_level_unity(), tap: SendTap.PostFader }
+}
+
+pub fn BusSendState.validate(send: BusSendState) -> () fails { ModelError } {
+    let level: i64 = send.level_millidb
+    if level < -96_000 || level > 24_000 {
+        fail ModelError.OutOfRange { field: "audio_strip.sends" }
+    }
+}
+
+/// Every send of one strip: Master enable plus 7 aux sends A..G.
+@derive(Eq, Show, std.Json)
+pub struct AudioSends {
+    pub master: bool = true
+    pub aux: Vec<BusSendState> = default_aux_sends()
+}
+
+pub fn default_aux_sends() -> Vec<BusSendState> {
+    let sends: Vec<BusSendState> = []
+    for _ in 0..AUX_BUS_COUNT {
+        sends.push(BusSendState { enabled: false, level_millidb: send_level_unity(), tap: SendTap.PostFader })
+    }
+    sends
+}
+
+pub fn AudioSends.master_only() -> AudioSends {
+    AudioSends { master: true, aux: default_aux_sends() }
+}
+
+impl std.Default for AudioSends {
+    fn default() -> Self { AudioSends.master_only() }
+}
+
+pub fn AudioSends.aux_send(sends: AudioSends, bus: AuxBusNumber) -> BusSendState {
+    let bus_value: u64 = bus
+    let index = bus_value - 1
+    if index < sends.aux.len() { sends.aux[index] } else { BusSendState { enabled: false, level_millidb: send_level_unity(), tap: SendTap.PostFader } }
+}
+
+pub fn AudioSends.with_aux_send(sends: AudioSends, bus: AuxBusNumber, send: BusSendState) -> AudioSends {
+    let copy = AudioSends { master: sends.master, aux: sends.aux.clone() }
+    let index = bus - 1
+    if index >= copy.aux.len() {
+        while copy.aux.len() < AUX_BUS_COUNT { copy.aux.push(BusSendState { enabled: false, level_millidb: send_level_unity(), tap: SendTap.PostFader }) }
+    }
+    copy.aux[index] = send
+    copy
+}
+
+pub fn AudioSends.with_master(sends: AudioSends, on: bool) -> AudioSends
+    ensures { result => result.master == on } {
+    AudioSends { master: on, aux: sends.aux.clone() }
+}
+
+pub fn AudioSends.mask_token(sends: AudioSends) -> str {
+    let out = ""
+    if sends.master { out.push("M") }
+    let i = 0
+    while i < sends.aux.len() && i < AUX_BUS_COUNT {
+        if sends.aux[i].enabled {
+            let letter: u8 = 65u8 + i.to_u8()
+            out.push_byte(letter)
+        }
+        i += 1
+    }
+    if out.len() == 0 { "-" } else { out }
+}
+
+pub fn AudioSends.validate(sends: AudioSends) -> () fails { ModelError } {
+    if sends.aux.len() != AUX_BUS_COUNT {
+        fail ModelError.OutOfRange { field: "audio_strip.sends" }
+    }
+    for send in sends.aux {
+        send.validate()?
+    }
+}
+
+/// How a soloed strip is heard (AU-001).
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum AudioSoloMode {
+    @std.Default(default) InPlace
+    Pfl
+    Afl
+}
+
+pub fn AudioSoloMode.token(mode: AudioSoloMode) -> str {
+    match mode {
+        .InPlace => "sip",
+        .Pfl => "pfl",
+        .Afl => "afl",
+    }
+}
+
+/// Persisted user controls for one input's Master strip.
+@derive(Eq, Show, std.Json)
+pub struct InputAudioStripState {
+    pub gain: InputGainMilliDb
+    pub balance: BalanceBasisPoints
+    pub pan: BalanceBasisPoints
+    pub delay_samples: u32 = 0
+    pub muted: bool = false
+    pub soloed: bool = false
+    pub follow_video: bool = true
+    pub sends: AudioSends = AudioSends.master_only()
+}
+
+pub const MAX_INPUT_DELAY_SAMPLES: u32 = 48_000
+
+pub fn InputAudioStripState.validate(state: InputAudioStripState) -> () fails { ModelError } {
+    if state.delay_samples > MAX_INPUT_DELAY_SAMPLES {
+        fail ModelError.OutOfRange { field: "audio_strip.delay_samples" }
+    }
+    state.sends.validate()?
+}
+
+/// Strip DSP stage shapes.
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum EqBandKind {
+    LowShelf
+    @std.Default(default) Peak
+    HighShelf
+}
+
+pub fn EqBandKind.token(kind: EqBandKind) -> str {
+    match kind {
+        .LowShelf => "low_shelf",
+        .Peak => "peak",
+        .HighShelf => "high_shelf",
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct StripEqBand {
+    pub enabled: bool = true
+    pub kind: EqBandKind = EqBandKind.Peak
+    pub frequency_hz: u32 = 1000
+    pub gain_millidb: i32 = 0
+    pub q_milli: u32 = 1000
+}
+
+impl std.Default for StripEqBand {
+    fn default() -> Self {
+        StripEqBand { enabled: true, kind: EqBandKind.Peak, frequency_hz: 1000, gain_millidb: 0, q_milli: 1000 }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct StripDelay {
+    pub enabled: bool = false
+    pub delay_us: u32 = 0
+}
+
+impl std.Default for StripDelay {
+    fn default() -> Self { StripDelay { enabled: false, delay_us: 0 } }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct StripHighPass {
+    pub enabled: bool = false
+    pub frequency_hz: u32 = 80
+}
+
+impl std.Default for StripHighPass {
+    fn default() -> Self { StripHighPass { enabled: false, frequency_hz: 80 } }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StripEq {
+    pub enabled: bool = false
+    pub bands: Vec<StripEqBand> = default_eq_bands()
+}
+
+pub fn default_eq_bands() -> Vec<StripEqBand> {
+    [
+        StripEqBand { enabled: true, kind: EqBandKind.LowShelf, frequency_hz: 100, gain_millidb: 0, q_milli: 707 },
+        StripEqBand { enabled: true, kind: EqBandKind.Peak, frequency_hz: 250, gain_millidb: 0, q_milli: 1000 },
+        StripEqBand { enabled: true, kind: EqBandKind.Peak, frequency_hz: 1000, gain_millidb: 0, q_milli: 1000 },
+        StripEqBand { enabled: true, kind: EqBandKind.Peak, frequency_hz: 4000, gain_millidb: 0, q_milli: 1000 },
+        StripEqBand { enabled: true, kind: EqBandKind.HighShelf, frequency_hz: 10000, gain_millidb: 0, q_milli: 707 },
+    ].to_vec()
+}
+
+impl std.Default for StripEq {
+    fn default() -> Self { StripEq { enabled: false, bands: default_eq_bands() } }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct StripGate {
+    pub enabled: bool = false
+    pub threshold_millidb: i32 = -50_000
+    pub range_millidb: u32 = 40_000
+    pub attack_us: u32 = 1000
+    pub hold_us: u32 = 50_000
+    pub release_us: u32 = 200_000
+}
+
+impl std.Default for StripGate {
+    fn default() -> Self {
+        StripGate {
+            enabled: false,
+            threshold_millidb: -50_000,
+            range_millidb: 40_000,
+            attack_us: 1000,
+            hold_us: 50_000,
+            release_us: 200_000,
+        }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct StripExpander {
+    pub enabled: bool = false
+    pub threshold_millidb: i32 = -50_000
+    pub ratio_milli: u32 = 2000
+    pub attack_us: u32 = 5000
+    pub release_us: u32 = 100_000
+    pub range_millidb: u32 = 40_000
+}
+
+impl std.Default for StripExpander {
+    fn default() -> Self {
+        StripExpander {
+            enabled: false,
+            threshold_millidb: -50_000,
+            ratio_milli: 2000,
+            attack_us: 5000,
+            release_us: 100_000,
+            range_millidb: 40_000,
+        }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct StripCompressor {
+    pub enabled: bool = false
+    pub threshold_millidb: i32 = -18_000
+    pub ratio_milli: u32 = 3000
+    pub attack_us: u32 = 10_000
+    pub release_us: u32 = 150_000
+    pub knee_millidb: u32 = 6000
+    pub makeup_millidb: u32 = 0
+}
+
+impl std.Default for StripCompressor {
+    fn default() -> Self {
+        StripCompressor {
+            enabled: false,
+            threshold_millidb: -18_000,
+            ratio_milli: 3000,
+            attack_us: 10_000,
+            release_us: 150_000,
+            knee_millidb: 6000,
+            makeup_millidb: 0,
+        }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct StripLimiter {
+    pub enabled: bool = false
+    pub ceiling_millidb: i32 = -1000
+    pub release_us: u32 = 50_000
+}
+
+impl std.Default for StripLimiter {
+    fn default() -> Self { StripLimiter { enabled: false, ceiling_millidb: -1000, release_us: 50_000 } }
+}
+
+/// One strip's complete DSP chain (AU-005).
+@derive(Eq, Show, std.Json)
+pub struct StripDsp {
+    pub bypass: bool = false
+    pub delay: StripDelay = StripDelay {}
+    pub invert_polarity: bool = false
+    pub high_pass: StripHighPass = StripHighPass {}
+    pub eq: StripEq = StripEq {}
+    pub gate: StripGate = StripGate {}
+    pub expander: StripExpander = StripExpander {}
+    pub compressor: StripCompressor = StripCompressor {}
+    pub limiter: StripLimiter = StripLimiter {}
+}
+
+impl std.Default for StripDsp {
+    fn default() -> Self {
+        StripDsp {
+            bypass: false,
+            delay: StripDelay {},
+            invert_polarity: false,
+            high_pass: StripHighPass {},
+            eq: StripEq {},
+            gate: StripGate {},
+            expander: StripExpander {},
+            compressor: StripCompressor {},
+            limiter: StripLimiter {},
+        }
+    }
+}
+
+
+pub fn StripDsp.validate(dsp: StripDsp) -> () fails { ModelError } {
+    if dsp.delay.delay_us > 1_000_000 {
+        fail ModelError.OutOfRange { field: "audio_strip.dsp" }
+    }
+    if dsp.high_pass.frequency_hz < 20 || dsp.high_pass.frequency_hz > 2000 {
+        fail ModelError.OutOfRange { field: "audio_strip.dsp" }
+    }
+    if dsp.eq.bands.len() != 5 {
+        fail ModelError.OutOfRange { field: "audio_strip.dsp" }
+    }
+    for band in dsp.eq.bands {
+        if band.frequency_hz < 20 || band.frequency_hz > 20_000 {
+            fail ModelError.OutOfRange { field: "audio_strip.dsp" }
+        }
+        if band.gain_millidb < -24_000 || band.gain_millidb > 24_000 {
+            fail ModelError.OutOfRange { field: "audio_strip.dsp" }
+        }
+        if band.q_milli < 100 || band.q_milli > 10_000 {
+            fail ModelError.OutOfRange { field: "audio_strip.dsp" }
+        }
+    }
+    if dsp.gate.threshold_millidb < -80_000 || dsp.gate.range_millidb > 80_000
+        || dsp.gate.hold_us > 1_000_000 || dsp.gate.release_us > 5_000_000 {
+        fail ModelError.OutOfRange { field: "audio_strip.dsp" }
+    }
+    if dsp.expander.threshold_millidb < -80_000
+        || dsp.expander.ratio_milli < 1000 || dsp.expander.ratio_milli > 20_000
+        || dsp.expander.range_millidb > 80_000 || dsp.expander.release_us > 5_000_000 {
+        fail ModelError.OutOfRange { field: "audio_strip.dsp" }
+    }
+    if dsp.compressor.threshold_millidb < -60_000
+        || dsp.compressor.ratio_milli < 1000 || dsp.compressor.ratio_milli > 20_000
+        || dsp.compressor.knee_millidb > 24_000 || dsp.compressor.makeup_millidb > 24_000 {
+        fail ModelError.OutOfRange { field: "audio_strip.dsp" }
+    }
+    if dsp.limiter.ceiling_millidb < -60_000 || dsp.limiter.release_us > 1_000_000 {
+        fail ModelError.OutOfRange { field: "audio_strip.dsp" }
+    }
+}
+
+/// One plugin parameter value stored as its `f32` bit pattern.
+@derive(Eq, Show, Default, std.Json)
+pub struct PluginParam {
+    pub name: str = ""
+    pub bits: u32 = 0
+}
+
+/// One plugin slot in a persisted chain (AU-006).
+@derive(Eq, Show, std.Json)
+pub struct PluginSlot {
+    pub plugin: str = ""
+    pub bypassed: bool = false
+    pub latency_frames: u32 = 0
+    pub state_code: str = ""
+    pub parameters: Vec<PluginParam> = []
+}
+
+impl std.Default for PluginSlot {
+    fn default() -> Self {
+        PluginSlot { plugin: "", bypassed: false, latency_frames: 0, state_code: "", parameters: [] }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PluginChain {
+    pub slots: Vec<PluginSlot> = []
+}
+
+impl std.Default for PluginChain {
+    fn default() -> Self { PluginChain { slots: [] } }
+}
+
+pub fn PluginChain.validate(chain: PluginChain) -> () fails { ModelError } {
+    if chain.slots.len() > 8 {
+        fail ModelError.TooMany { what: "audio_plugins", count: chain.slots.len(), maximum: 8 }
+    }
+    let i = 0
+    while i < chain.slots.len() {
+        let slot = chain.slots[i]
+        if slot.plugin.trim().is_empty() || slot.plugin.len() > 128 {
+            fail ModelError.OutOfRange { field: "audio_strip.plugins" }
+        }
+        if slot.latency_frames > 60_000 {
+            fail ModelError.OutOfRange { field: "audio_strip.plugins" }
+        }
+        if slot.state_code.len() > 87_382 {
+            fail ModelError.OutOfRange { field: "audio_strip.plugins" }
+        }
+        if slot.parameters.len() > 64 {
+            fail ModelError.OutOfRange { field: "audio_strip.plugins" }
+        }
+        let j = 0
+        while j < i {
+            if chain.slots[j].plugin == slot.plugin {
+                fail ModelError.DuplicateId { what: "audio_strip.plugins", id: j + 1 }
+            }
+            j += 1
+        }
+        let p = 0
+        while p < slot.parameters.len() {
+            let param = slot.parameters[p]
+            if param.name.trim().is_empty() || param.name.len() > 64 {
+                fail ModelError.OutOfRange { field: "audio_strip.plugins" }
+            }
+            let q = 0
+            while q < p {
+                if slot.parameters[q].name == param.name {
+                    fail ModelError.DuplicateName { what: "audio_strip.plugins", name: param.name }
+                }
+                q += 1
+            }
+            p += 1
+        }
+        i += 1
+    }
+}
+
+/// One input's persisted strip settings and metadata.
+@derive(Eq, Show, std.Json)
+pub struct InputAudioStrip {
+    pub input: freemix.types.InputId = freemix.types.InputId { value: 1 }
+    pub state: InputAudioStripState = default_input_audio_strip_state()
+    pub label: str = ""
+    pub group: Option<u64> = Option.None
+    pub dsp: StripDsp = StripDsp {}
+    pub plugins: PluginChain = PluginChain {}
+}
+
+pub fn default_input_audio_strip_state() -> InputAudioStripState {
+    InputAudioStripState {
+        gain: gain_unity(),
+        balance: balance_center(),
+        pan: balance_center(),
+        delay_samples: 0,
+        muted: false,
+        soloed: false,
+        follow_video: true,
+        sends: AudioSends.master_only(),
+    }
+}
+
+impl std.Default for InputAudioStripState {
+    fn default() -> Self { default_input_audio_strip_state() }
+}
+
+impl std.Default for InputAudioStrip {
+    fn default() -> Self {
+        InputAudioStrip {
+            input: freemix.types.InputId { value: 1 },
+            state: default_input_audio_strip_state(),
+            label: "",
+            group: Option.None,
+            dsp: StripDsp {},
+            plugins: PluginChain {},
+        }
+    }
+}
+
+pub fn validate_audio_strip_label(label: str) -> () fails { ModelError } {
+    if label.len() > MAX_AUDIO_LABEL_BYTES {
+        fail ModelError.OutOfRange { field: "audio_strip.label" }
+    }
+    for ch in label.chars() {
+        if ch < 32 || ch == 127 {
+            fail ModelError.OutOfRange { field: "audio_strip.label" }
+        }
+    }
+}
+
+pub fn validate_audio_group_name(name: str) -> () fails { ModelError } {
+    if name.trim().is_empty() {
+        fail ModelError.EmptyName { what: "audio_groups.name" }
+    }
+    validate_audio_strip_label(name)?
+}
+
+/// One of the four strip groups.
+@derive(Eq, Show, std.Json)
+pub struct AudioGroup {
+    pub name: str = "Group 1"
+    pub gain: InputGainMilliDb
+    pub muted: bool = false
+    pub soloed: bool = false
+    pub parent: Option<u64> = Option.None
+}
+
+impl std.Default for AudioGroup {
+    fn default() -> Self {
+        AudioGroup { name: "Group 1", gain: gain_unity(), muted: false, soloed: false, parent: Option.None }
+    }
+}
+
+/// The project's four strip groups, group 1 first.
+@derive(Eq, Show, std.Json)
+pub struct AudioGroups {
+    pub groups: Vec<AudioGroup> = default_audio_groups()
+}
+
+pub fn default_audio_groups() -> Vec<AudioGroup> {
+    let groups: Vec<AudioGroup> = []
+    let n: u64 = 1
+    while n <= AUDIO_GROUP_COUNT {
+        groups.push(AudioGroup {
+            name: "Group ${n}",
+            gain: gain_unity(),
+            muted: false,
+            soloed: false,
+            parent: Option.None,
+        })
+        n += 1
+    }
+    groups
+}
+
+pub fn default_audio_groups_wrapper() -> AudioGroups {
+    AudioGroups { groups: default_audio_groups() }
+}
+
+impl std.Default for AudioGroups {
+    fn default() -> Self { AudioGroups { groups: default_audio_groups() } }
+}
+
+pub fn AudioGroups.get(groups: AudioGroups, number: AudioGroupNumber) -> AudioGroup {
+    let number_value: u64 = number
+    let index = number_value - 1
+    if index < groups.groups.len() { groups.groups[index].clone() } else { AudioGroup { name: "Group 1", gain: gain_unity(), muted: false, soloed: false, parent: Option.None } }
+}
+
+pub fn AudioGroups.is_acyclic(groups: AudioGroups) -> bool {
+    if groups.groups.len() != AUDIO_GROUP_COUNT { return false }
+    let g = 1
+    while g <= AUDIO_GROUP_COUNT {
+        let next = groups.groups[g - 1].parent
+        let steps = 0
+        let ok = false
+        while steps < AUDIO_GROUP_COUNT {
+            match next {
+                .None => { ok = true; break }
+                .Some(parent) => {
+                    if parent == g { break }
+                    next = groups.groups[parent - 1].parent
+                },
+            }
+            steps += 1
+        }
+        if !ok { return false }
+        g += 1
+    }
+    true
+}
+
+/// One aux bus (AU-002).
+@derive(Eq, Show, std.Json)
+pub struct AuxBus {
+    pub name: str = "Bus A"
+    pub gain: InputGainMilliDb
+    pub muted: bool = false
+    pub dsp: StripDsp = StripDsp {}
+    pub device: Option<str> = Option.None
+    pub omt: bool = false
+}
+
+impl std.Default for AuxBus {
+    fn default() -> Self { AuxBus { name: "Bus A", gain: gain_unity(), muted: false, dsp: StripDsp {}, device: Option.None, omt: false } }
+}
+
+/// The project's seven aux buses A..G, bus A first.
+@derive(Eq, Show, std.Json)
+pub struct AuxBuses {
+    pub buses: Vec<AuxBus> = default_aux_buses()
+}
+
+pub fn default_aux_buses() -> Vec<AuxBus> {
+    let buses: Vec<AuxBus> = []
+    let n = 0
+    while n < AUX_BUS_COUNT {
+        let letter: u8 = 65u8 + n.to_u8()
+        let name = ""
+        name.push_byte(letter)
+        buses.push(AuxBus { name: "Bus ${name}", gain: gain_unity(), muted: false, dsp: StripDsp {}, device: Option.None, omt: false })
+        n += 1
+    }
+    buses
+}
+
+impl std.Default for AuxBuses {
+    fn default() -> Self { AuxBuses { buses: default_aux_buses() } }
+}
+
+pub fn aux_omt_port(bus: AuxBusNumber) -> u16 {
+    let bus_value: u64 = bus
+    (9_300u64 + (bus_value - 1)).to_u16()
+}
+
+/// Where the monitor bus is heard (AU-001).
+@derive(Eq, Show, std.Json)
+pub struct AudioMonitorOutput {
+    pub device: Option<str> = Option.None
+    pub gain: InputGainMilliDb
+    pub muted: bool = false
+}
+
+impl std.Default for AudioMonitorOutput {
+    fn default() -> Self { AudioMonitorOutput { device: Option.None, gain: gain_unity(), muted: false } }
+}
+
+pub fn validate_audio_monitor_device(device: str) -> bool {
+    if device.is_empty() || device.len() > MAX_AUDIO_MONITOR_DEVICE_BYTES {
+        return false
+    }
+    if device[0..1] == "-" { return false }
+    let i = 0
+    while i < device.len() {
+        let byte = std.text.byte(device, i)
+        if byte <= 32 || byte > 126 { return false }
+        i += 1
+    }
+    true
+}
+
+/// Per-output aux assignment (AU-002).
+@derive(Copy, Eq, Show, std.Json)
+pub struct OutputAuxAssignment {
+    pub output: freemix.types.OutputId = freemix.types.OutputId { value: 1 }
+    pub bus: AuxBusNumber
+}
+
+impl std.Default for OutputAuxAssignment {
+    fn default() -> Self { OutputAuxAssignment { output: freemix.types.OutputId { value: 1 }, bus: AuxBusNumber(1) } }
+}
+
+/// Per-output mix-minus input (AU-002).
+@derive(Copy, Eq, Show, std.Json)
+pub struct OutputMixMinus {
+    pub output: freemix.types.OutputId = freemix.types.OutputId { value: 1 }
+    pub input: freemix.types.InputId = freemix.types.InputId { value: 1 }
+}
+
+impl std.Default for OutputMixMinus {
+    fn default() -> Self { OutputMixMinus { output: freemix.types.OutputId { value: 1 }, input: freemix.types.InputId { value: 1 } } }
+}
+
+/// Auto-mix / audio-follow-video (AFV) preferences.
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub struct AutomixConfig {
+    pub enabled: bool = false
+    pub afv_on_take: bool = true
+    pub duck_others: bool = false
+    pub master_afv: bool = true
+}
+
+/// Secondary mixes (IN-023). Main is mix 1.
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum SecondaryMixMode {
+    @std.Default(default) PreviewProgram
+    OutputOnly
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SecondaryMixSource {
+    Input { input: freemix.types.InputId = freemix.types.InputId { value: 1 } }
+    Mix { number: MixBankIndex }
+}
+
+impl std.Default for SecondaryMixSource {
+    fn default() -> Self { SecondaryMixSource.Input { input: freemix.types.InputId { value: 1 } } }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SecondaryMixConfig {
+    pub number: MixBankIndex
+    pub name: str = ""
+    pub mode: SecondaryMixMode = SecondaryMixMode.PreviewProgram
+    pub program: SecondaryMixSource = SecondaryMixSource.Input { input: freemix.types.InputId { value: 1 } }
+    pub preview: Option<SecondaryMixSource> = Option.None
+}
+
+impl std.Default for SecondaryMixConfig {
+    fn default() -> Self {
+        SecondaryMixConfig {
+            number: MixBankIndex(2),
+            name: "Mix",
+            mode: SecondaryMixMode.PreviewProgram,
+            program: SecondaryMixSource.Input { input: freemix.types.InputId { value: 1 } },
+            preview: Option.None,
+        }
+    }
+}
+
+pub fn validate_secondary_mix_name(name: str) -> () fails { ModelError } {
+    if name.is_empty() {
+        fail ModelError.EmptyName { what: "secondary_mixes.name" }
+    }
+    if name.len() > 128 {
+        fail ModelError.OutOfRange { field: "secondary_mixes" }
+    }
+    for ch in name.chars() {
+        if ch < 32 || ch == 127 {
+            fail ModelError.OutOfRange { field: "secondary_mixes" }
+        }
+    }
+}
+
+/// Checks the whole secondary-mix list against the project's inputs.
+pub fn validate_secondary_mixes(configs: [SecondaryMixConfig], inputs: [freemix.types.InputId]) -> () fails { ModelError } {
+    if configs.len() > MAX_SECONDARY_MIXES {
+        fail ModelError.TooMany { what: "secondary_mixes", count: configs.len(), maximum: MAX_SECONDARY_MIXES }
+    }
+    let i = 0
+    while i < configs.len() {
+        let config = configs[i]
+        if config.number == MAIN_MIX_NUMBER {
+            fail ModelError.Invalid { field: "secondary_mixes.number", detail: "Main is not a secondary mix" }
+        }
+        if i > 0 {
+            let previous = configs[i - 1].number
+            if config.number == previous {
+                fail ModelError.DuplicateId { what: "secondary_mixes.number", id: config.number }
+            }
+            if config.number < previous {
+                fail ModelError.OutOfRange { field: "secondary_mixes" }
+            }
+        }
+        validate_secondary_mix_name(config.name)?
+        match config.mode {
+            .PreviewProgram => {
+                if config.preview is .None {
+                    fail ModelError.Invalid { field: "secondary_mixes.preview", detail: "preview required" }
+                }
+                if config.preview == Option.Some(config.program) {
+                    fail ModelError.Invalid { field: "secondary_mixes.preview", detail: "preview equals program" }
+                }
+            },
+            .OutputOnly => {
+                if config.preview is .Some(_) {
+                    fail ModelError.Invalid { field: "secondary_mixes.preview", detail: "preview not allowed" }
+                }
+            },
+        }
+        validate_secondary_source(config.number, config.program, inputs, configs)?
+        if config.preview is .Some(preview) {
+            validate_secondary_source(config.number, preview, inputs, configs)?
+        }
+        i += 1
+    }
+    // Every cycle passes through a mix source; walk from each mix with colour marks.
+    let start = 0
+    while start < configs.len() {
+        let start_number: u64 = configs[start].number
+        if secondary_mix_reaches_self(start_number, configs, []) {
+            fail ModelError.Cycle { what: "secondary_mixes" }
+        }
+        start += 1
+    }
+}
+
+priv fn validate_secondary_source(
+    owner: u64,
+    source: SecondaryMixSource,
+    inputs: [freemix.types.InputId],
+    configs: [SecondaryMixConfig],
+) -> () fails { ModelError } {
+    match source {
+        .Input { input } => {
+            let found = false
+            for candidate in inputs {
+                if candidate == input { found = true }
+            }
+            if !found { fail ModelError.UnknownInput { id: input.value } }
+        },
+        .Mix { number } => {
+            let num_value: u64 = number
+            if num_value == owner {
+                fail ModelError.SelfReference { what: "secondary_mixes.source" }
+            }
+            if num_value == MAIN_MIX_NUMBER { return }
+            let found = false
+            for config in configs {
+                let cfg_num: u64 = config.number
+                if cfg_num == num_value { found = true }
+            }
+            if !found { fail ModelError.UnknownMix { number: num_value } }
+        },
+    }
+}
+
+priv fn secondary_mix_reaches_self(origin: u64, configs: [SecondaryMixConfig], visiting: [u64]) -> bool {
+    if contains_u64(visiting, origin) { return true }
+    for config in configs {
+        let cfg_num: u64 = config.number
+        if cfg_num == origin {
+            let next_visiting: Vec<u64> = visiting.to_vec()
+            next_visiting.push(origin)
+            if source_reaches(config.program, configs, next_visiting) { return true }
+            if config.preview is .Some(preview) {
+                let pv: Vec<u64> = visiting.to_vec()
+                pv.push(origin)
+                if source_reaches(preview, configs, pv) { return true }
+            }
+            return false
+        }
+    }
+    false
+}
+
+priv fn source_reaches(source: SecondaryMixSource, configs: [SecondaryMixConfig], visiting: [u64]) -> bool {
+    match source {
+        .Input { .. } => false,
+        .Mix { number } => {
+            let number_value: u64 = number
+            if number_value == MAIN_MIX_NUMBER { return false }
+            if contains_u64(visiting, number_value) { return true }
+            let more: Vec<u64> = visiting.to_vec()
+            more.push(number_value)
+            for config in configs {
+                let cfg_num: u64 = config.number
+                if cfg_num == number_value {
+                    if source_reaches(config.program, configs, more) { return true }
+                    if config.preview is .Some(preview) {
+                        if source_reaches(preview, configs, more) { return true }
+                    }
+                }
+            }
+            false
+        },
+    }
+}
+
+/// One row of the hot mixer-strip SoA table used for metering/automix scans.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct StripMeterRow {
+    pub input_id: u64
+    pub gain_millidb: i64
+    pub muted: bool
+    pub soloed: bool
+    pub follow_video: bool
+    pub group: u8
+}
+
+/// Build the SoA meter rows for the project's strips.
+pub fn build_strip_meter_rows(strips: [InputAudioStrip]) -> StripMeterRow.SoA {
+    let rows = StripMeterRow.SoA.with_capacity(strips.len())
+    for strip in strips {
+        let group: u8 = match strip.group {
+            .Some(g) => g.to_u8(),
+            .None => 0,
+        }
+        rows.push(StripMeterRow {
+            input_id: strip.input.value,
+            gain_millidb: strip.state.gain,
+            muted: strip.state.muted,
+            soloed: strip.state.soloed,
+            follow_video: strip.state.follow_video,
+            group,
+        })
+    }
+    rows
+}

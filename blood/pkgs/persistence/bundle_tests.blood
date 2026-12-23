@@ -1,0 +1,115 @@
+namespace freemix.persistence
+
+priv fn t_project(id: u64, name: str) -> freemix.model.Project {
+    freemix.model.Project { id: freemix.types.ProjectId { value: id }, name: name.clone(), ..freemix.model.Project {} }
+}
+
+test "bundle: save and load round-trip the exact ProjectDocument with schema 118" {
+    provide { std.sys.MemFs } {
+        let root = "show.freemix"
+        let project = t_project(7, "Studio Show")
+        save_project_bundle(root, project.clone())?
+        assert std.sys.Fs.exists("show.freemix/project.json")?
+        let raw = std.sys.Fs.read_text("show.freemix/project.json")?
+        assert raw.contains("\"schema_version\":118")
+        assert raw.contains("\"project\"")
+        assert raw.contains("\"Studio Show\"")
+        let loaded = load_project_bundle(root)?
+        assert loaded == project
+        assert loaded.name == "Studio Show"
+        assert loaded.schema_version == 118
+        let opened = open_project_bundle(root)?
+        assert opened.root == root && opened.project == project
+        assert PROJECT_SCHEMA_VERSION == 118
+    }
+}
+
+test "bundle: overwriting an existing bundle stays valid and replaces the manifest atomically" {
+    provide { std.sys.MemFs } {
+        let root = "show.freemix"
+        save_project_bundle(root, t_project(1, "First"))?
+        let first = std.sys.Fs.read_text("show.freemix/project.json")?
+        save_project_bundle(root, t_project(1, "Second"))?
+        let second = std.sys.Fs.read_text("show.freemix/project.json")?
+        assert first != second
+        let decoded = std.json.decode<freemix.model.ProjectDocument>(second.clone())?
+        assert decoded.schema_version == 118
+        assert decoded.project.name == "Second"
+        assert load_project_bundle(root)?.name == "Second"
+        // No temporary sibling is left behind by write_atomic.
+        let entries = std.sys.Fs.list("show.freemix")?
+        for entry in entries {
+            assert !entry.name.starts_with(".project.json")
+        }
+    }
+}
+
+test "bundle: missing paths, regular files, and manifest-less dirs are typed errors" {
+    provide { std.sys.MemFs } {
+        assert (try { let _ = load_project_bundle("missing.freemix")?; false } catch { PersistenceError.NotFound { .. } => true, _ => false })
+        std.sys.Fs.write("file.freemix", std.bytes.of_str("{}"))?
+        assert (try { let _ = load_project_bundle("file.freemix")?; false } catch { PersistenceError.NotABundle { .. } => true, _ => false })
+        assert (try { let _ = load_project_bundle("file.freemix")?; false } catch { PersistenceError.NotABundle { .. } => true, _ => false })
+        std.sys.Fs.make_dir_all("empty.freemix")?
+        assert (try { let _ = load_project_bundle("empty.freemix")?; false } catch { PersistenceError.NotABundle { .. } => true, _ => false })
+        // Saving over a regular file is refused typed, never truncated.
+        assert (try { save_project_bundle("file.freemix", t_project(1, "X"))?; false } catch { PersistenceError.NotABundle { .. } => true, _ => false })
+        assert std.sys.Fs.read_text("file.freemix")? == "{}"
+        std.sys.Fs.make_dir_all("notbundle")?
+        assert (try { save_project_bundle("notbundle", t_project(1, "X"))?; false } catch { PersistenceError.InvalidRoot { .. } => true, _ => false })
+        assert (try { let _ = load_project_bundle("notbundle")?; false } catch { PersistenceError.InvalidRoot { .. } => true, _ => false })
+    }
+}
+
+test "bundle: unsupported schema, malformed JSON, oversized manifest, and invalid project are refused" {
+    provide { std.sys.MemFs } {
+        let root = "show.freemix"
+        let project = t_project(1, "Show")
+        let encoded = encode_project_document(project.clone())?
+        let old_schema = encoded.replace("\"schema_version\":118", "\"schema_version\":117")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write("show.freemix/project.json", std.bytes.of_str(old_schema))?
+        assert (try { let _ = load_project_bundle(root)?; false } catch { PersistenceError.UnsupportedSchema { found, expected } => found == 117 && expected == 118, _ => false })
+        // Project's embedded schema is checked too.
+        let embedded_old = encoded.replace("\"schema_version\":118", "\"schema_version\":1")
+        std.sys.Fs.write("show.freemix/project.json", std.bytes.of_str(embedded_old))?
+        assert (try { let _ = load_project_bundle(root)?; false } catch { PersistenceError.UnsupportedSchema { .. } => true, _ => false })
+        std.sys.Fs.write("show.freemix/project.json", std.bytes.of_str("{\"schema_version\":118,"))?
+        assert (try { let _ = load_project_bundle(root)?; false } catch { PersistenceError.MalformedManifest { .. } => true, _ => false })
+        // Invalid project (blank name) fails validate_project on load, never overwriting active state.
+        let invalid = freemix.model.Project { id: freemix.types.ProjectId { value: 1 }, name: "   ", ..freemix.model.Project {} }
+        let doc = freemix.model.ProjectDocument { schema_version: 118, project: invalid }
+        std.sys.Fs.write("show.freemix/project.json", std.bytes.of_str(std.json.encode(doc)))?
+        assert (try { let _ = load_project_bundle(root)?; false } catch { PersistenceError.InvalidProject { .. } => true, _ => false })
+        // Oversized manifest is refused from metadata without parsing.
+        let huge = std.text.repeat(" ", MAX_MANIFEST_BYTES + 1)
+        std.sys.Fs.write("show.freemix/project.json", std.bytes.of_str(huge))?
+        assert (try { let _ = load_project_bundle(root)?; false } catch { PersistenceError.ManifestTooLarge { .. } => true, _ => false })
+    }
+}
+
+priv fn bundle_lcg(state: u64) -> u64 {
+    state.wrapping_mul(2862933555777941757u64).wrapping_add(3037000493u64)
+}
+
+test "bundle: property save/load preserves canonical project for seeded generated names" {
+    provide { std.sys.MemFs } {
+        let root = "prop.freemix"
+        let state: u64 = 88172645463325252u64
+        for i in 0..16u64 {
+            state = bundle_lcg(state)
+            let length = state % 24u64 + 1u64
+            let builder = std.text.Builder.new()
+            for _ in 0..length {
+                state = bundle_lcg(state)
+                builder.push_byte('a' + (state % 26u64).to_u8())
+            }
+            let name = builder.to_str()
+            let project = t_project(i + 1, "Show ${name}")
+            save_project_bundle(root, project.clone())?
+            let loaded = load_project_bundle(root)?
+            assert loaded == project
+            assert std.json.encode(loaded) == std.json.encode(project)
+        }
+    }
+}

@@ -1,0 +1,596 @@
+namespace freemix.render
+
+priv fn sr_frame(w: u64, h: u64, r: u8, g: u8, b: u8, a: u8) -> freemix.types.RawVideo {
+    let data: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    let i: u64 = 0u64
+    while i < w * h {
+        data.push(r)
+        data.push(g)
+        data.push(b)
+        data.push(a)
+        i += 1u64
+    }
+    freemix.types.RawVideo {
+        data,
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: w, height: h },
+            rate: freemix.types.FPS_25,
+            pixel: .Rgba8,
+            scan: .Progressive,
+            color: freemix.types.BT709_LIMITED,
+        },
+        pts_ns: 0,
+        duration_ns: 40_000_000,
+        keyframe: true,
+    }
+}
+
+priv fn sr_pixel(frame: freemix.types.RawVideo, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let w = frame.format.dims.width
+    let at = (y * w + x) * 4u64
+    (frame.data[at], frame.data[at + 1u64], frame.data[at + 2u64], frame.data[at + 3u64])
+}
+
+priv fn sr_render(
+    input: ShowRenderInput,
+    target: RenderTarget,
+    frames: Vec<SourceFrame>,
+    grades: GradeSet,
+) -> RenderOutput fails { RenderError } {
+    let grade_cache = CompiledGradeCache.new()
+    let title_cache = TitleRenderCache.new()
+    render_scene_plan(input.clone(), target, frames.clone(), grades.clone(), mut grade_cache, mut title_cache)?
+}
+
+priv fn sr_test_title() -> freemix.titles.TitleScene fails { freemix.titles.InstantiateError } {
+    let template = freemix.titles.TitleTemplate.new(
+        freemix.titles.TemplateId.new(21u64),
+        "Lower",
+        4u32,
+        4u32,
+        freemix.titles.COLOR_TRANSPARENT,
+    )
+    let shape = freemix.titles.Element.new_shape(
+        freemix.titles.ElementId.new(1u64),
+        "Box",
+        freemix.titles.Bounds.new(1i32, 1i32, 2u32, 2u32),
+        freemix.titles.ShapeStyle.rect(freemix.titles.COLOR_RED),
+    )
+    template.elements.push(shape)
+    template.instantiate(freemix.titles.TitleId.new(7u64))?
+}
+
+priv fn sr_sat_zero() -> freemix.color.Grade {
+    let base = freemix.color.Grade.identity()
+    freemix.color.Grade { saturation_permille: 0u16, ..base.clone() }
+}
+
+priv fn sr_busy_scene(w: u64, h: u64) -> freemix.compositor.SceneSpec fails { freemix.compositor.CompositorError } {
+    let scene = freemix.compositor.SceneSpec.new(w, h, freemix.compositor.Rgba8.new(0, 0, 0, 255))?
+    scene.push_layer(freemix.compositor.LayerSpec.source(
+        1u64,
+        0i64,
+        freemix.compositor.Transform2D.new(0i64, 0i64, w, h, .Deg0),
+    ))
+    scene
+}
+
+test "program, preview, clean and display overlay routing" {
+    let input = ShowRenderInput.new(1u64, 2u64, 0u64, 0i64, 4u64, 4u64)
+    input.overlays = [RenderOverlay.new(5u64, 3u64)].to_vec()
+    let frames = [
+        SourceFrame.new(1u64, sr_frame(4u64, 4u64, 0u8, 0u8, 255u8, 255u8)),
+        SourceFrame.new(2u64, sr_frame(4u64, 4u64, 0u8, 255u8, 0u8, 255u8)),
+        SourceFrame.new(3u64, sr_frame(4u64, 4u64, 255u8, 0u8, 0u8, 255u8)),
+    ].to_vec()
+    let grades = GradeSet.new()
+    let plan_program = plan_scene_render(input.clone(), .Program)?
+    assert plan_program.slots.len() == 2u64
+    assert plan_program.overlays.len() == 1u64
+    assert plan_program.clean == false && plan_program.excluded_channels.len() == 0u64
+    assert plan_program.plan.target == freemix.compositor.OutputTarget.Program
+    let program = sr_render(input.clone(), .Program, frames.clone(), grades.clone())?
+    assert sr_pixel(program.frame.clone(), 0u64, 0u64) == (255u8, 0u8, 0u8, 255u8)
+    assert program.report.overlays_composited == 1u64
+    assert program.report.clean_feed == false
+    // Preview excludes Program-only overlay channels by default.
+    let plan_preview = plan_scene_render(input.clone(), .Preview)?
+    assert plan_preview.overlays.len() == 0u64 && plan_preview.excluded_channels == [5u64].to_vec()
+    let preview = sr_render(input.clone(), .Preview, frames.clone(), grades.clone())?
+    assert sr_pixel(preview.frame.clone(), 0u64, 0u64) == (0u8, 255u8, 0u8, 255u8)
+    // CleanProgram strips every overlay channel.
+    let plan_clean = plan_scene_render(input.clone(), .CleanProgram)?
+    assert plan_clean.clean == true && plan_clean.overlays.len() == 0u64
+    assert plan_clean.excluded_channels == [5u64].to_vec()
+    let clean = sr_render(input.clone(), .CleanProgram, frames.clone(), grades.clone())?
+    assert sr_pixel(clean.frame.clone(), 0u64, 0u64) == (0u8, 0u8, 255u8, 255u8)
+    assert clean.report.clean_feed == true
+    // Display is Operator target; default inclusion (Program) keeps overlay off.
+    let plan_display = plan_scene_render(input.clone(), .Display)?
+    assert plan_display.plan.target == freemix.compositor.OutputTarget.Operator
+    assert plan_display.overlays.len() == 0u64
+    let display = sr_render(input.clone(), .Display, frames.clone(), grades.clone())?
+    assert sr_pixel(display.frame.clone(), 0u64, 0u64) == (0u8, 0u8, 255u8, 255u8)
+    // Routing the overlay to Operator includes it on Display; Preview routing includes it there.
+    input.overlays = [RenderOverlay { inclusion: 17u8, ..RenderOverlay.new(5u64, 3u64) }].to_vec()
+    let display_routed = sr_render(input.clone(), .Display, frames.clone(), grades.clone())?
+    assert sr_pixel(display_routed.frame.clone(), 0u64, 0u64) == (255u8, 0u8, 0u8, 255u8)
+    input.overlays = [RenderOverlay { inclusion: 3u8, ..RenderOverlay.new(5u64, 3u64) }].to_vec()
+    let preview_routed = sr_render(input.clone(), .Preview, frames.clone(), grades.clone())?
+    assert sr_pixel(preview_routed.frame.clone(), 0u64, 0u64) == (255u8, 0u8, 0u8, 255u8)
+    // Invalid opacity is refused at plan time.
+    input.overlays = [RenderOverlay { opacity_bp: 10_001u64, ..RenderOverlay.new(5u64, 3u64) }].to_vec()
+    let bad_opacity = try {
+        let _ = plan_scene_render(input.clone(), .Program)?
+        false
+    } catch {
+        RenderError.InvalidOverlayOpacity { channel, opacity_bp } => channel == 5u64 && opacity_bp == 10_001u64,
+        _ => false,
+    }
+    assert bad_opacity
+}
+
+test "overlay geometry and border presets match fm-overlay-layout pins" {
+    assert overlay_geometry(640u64, 360u64, .FullFrame) == (0i64, 0i64, 640u64, 360u64)
+    assert overlay_geometry(640u64, 360u64, .TopRight) == (416i64, 11i64, 213u64, 120u64)
+    assert overlay_geometry(640u64, 360u64, .TopLeft) == (11i64, 11i64, 213u64, 120u64)
+    assert overlay_geometry(640u64, 360u64, .BottomLeft) == (11i64, 229i64, 213u64, 120u64)
+    assert overlay_geometry(640u64, 360u64, .BottomRight) == (416i64, 229i64, 213u64, 120u64)
+    assert overlay_geometry(1920u64, 1080u64, .TopLeft) == (33i64, 33i64, 640u64, 360u64)
+    assert overlay_geometry(1920u64, 1080u64, .TopRight) == (1_247i64, 33i64, 640u64, 360u64)
+    assert overlay_geometry(1920u64, 1080u64, .BottomRight) == (1_247i64, 687i64, 640u64, 360u64)
+    assert overlay_border_px(.None, 100u64, 100u64) == 0u64
+    assert overlay_border_px(.ThinWhite, 100u64, 100u64) == 1u64
+    assert overlay_border_px(.ThickWhite, 100u64, 100u64) == 2u64
+    assert overlay_border_px(.ThinWhite, 720u64, 720u64) == 2u64
+    assert overlay_border_px(.ThickWhite, 720u64, 720u64) == 6u64
+    // Corner preset compositing places the overlay in the top-right third.
+    let input = ShowRenderInput.new(1u64, 2u64, 0u64, 0i64, 12u64, 9u64)
+    input.overlays = [RenderOverlay {
+        position: .TopRight,
+        ..RenderOverlay.new(1u64, 3u64)
+    }].to_vec()
+    let frames = [
+        SourceFrame.new(1u64, sr_frame(12u64, 9u64, 0u8, 0u8, 255u8, 255u8)),
+        SourceFrame.new(2u64, sr_frame(12u64, 9u64, 0u8, 255u8, 0u8, 255u8)),
+        SourceFrame.new(3u64, sr_frame(12u64, 9u64, 255u8, 0u8, 0u8, 255u8)),
+    ].to_vec()
+    let out = sr_render(input, .Program, frames, GradeSet.new())?
+    assert sr_pixel(out.frame.clone(), 0u64, 0u64) == (0u8, 0u8, 255u8, 255u8)
+    // TopRight at 12x9: margin 1, box 4x3 at x=7,y=1 -> pixel (9,2) is overlay red.
+    assert sr_pixel(out.frame.clone(), 9u64, 2u64) == (255u8, 0u8, 0u8, 255u8)
+    assert sr_pixel(out.frame.clone(), 11u64, 0u64) == (0u8, 0u8, 255u8, 255u8)
+}
+
+test "title overlay rasterizes into program, caches frames, and never leaks into clean feed" {
+    let scene = sr_test_title()?
+    let input = ShowRenderInput.new(1u64, 2u64, 0u64, 0i64, 4u64, 4u64)
+    input.overlays = [RenderOverlay.with_title(
+        RenderOverlay.new(1u64, 3u64),
+        scene.clone(),
+        0u64,
+        .Hold,
+    )].to_vec()
+    let frames = [
+        SourceFrame.new(1u64, sr_frame(4u64, 4u64, 0u8, 0u8, 255u8, 255u8)),
+        SourceFrame.new(2u64, sr_frame(4u64, 4u64, 0u8, 255u8, 0u8, 255u8)),
+    ].to_vec()
+    let grades = GradeSet.new()
+    let program = sr_render(input.clone(), .Program, frames.clone(), grades.clone())?
+    assert sr_pixel(program.frame.clone(), 0u64, 0u64) == (0u8, 0u8, 255u8, 255u8)
+    // The 2x2 red title box sits at (1..3, 1..3) over the blue background.
+    let red_at_11 = sr_pixel(program.frame.clone(), 1u64, 1u64)
+    assert red_at_11 == (255u8, 0u8, 0u8, 255u8)
+    assert program.report.titles_rendered == 1u64
+    assert program.report.overlays_composited == 1u64
+    let clean = sr_render(input.clone(), .CleanProgram, frames.clone(), grades.clone())?
+    assert sr_pixel(clean.frame.clone(), 1u64, 1u64) == (0u8, 0u8, 255u8, 255u8)
+    assert clean.report.overlays_composited == 0u64 && clean.report.titles_rendered == 0u64
+    let preview = sr_render(input.clone(), .Preview, frames.clone(), grades.clone())?
+    assert sr_pixel(preview.frame.clone(), 1u64, 1u64) == (0u8, 255u8, 0u8, 255u8)
+    let plan = plan_scene_render(input.clone(), .Program)?
+    assert plan.titles.len() == 1u64 && plan.slots.len() == 2u64
+    assert plan.slots[0].kind == SlotKind.Input && plan.slots[0].input == 1u64
+    assert plan.slots[1].kind == SlotKind.Title && plan.slots[1].input == 3u64
+    // The title frame cache reuses the rasterization on the next render.
+    let grade_cache = CompiledGradeCache.new()
+    let title_cache = TitleRenderCache.new()
+    let out_a = render_scene_plan(input.clone(), .Program, frames.clone(), GradeSet.new(), mut grade_cache, mut title_cache)?
+    let out_b = render_scene_plan(input.clone(), .Program, frames.clone(), GradeSet.new(), mut grade_cache, mut title_cache)?
+    assert out_a.frame.data == out_b.frame.data
+    assert out_a.report.output_checksum == out_b.report.output_checksum
+    assert out_b.report.title_cache_hits == 1u64
+    assert title_cache.renders == 1u64 && title_cache.hits == 1u64
+}
+
+test "missing source frames fall back to test pattern or black and report status" {
+    let input = ShowRenderInput.new(1u64, 2u64, 5u64, 0i64, 4u64, 4u64)
+    let empty: Vec<SourceFrame> = []
+    let bars = sr_render(input.clone(), .Program, empty.clone(), GradeSet.new())?
+    assert bars.report.slots_missing == 1u64
+    assert bars.report.missing.len() == 1u64
+    assert bars.report.missing[0].input == 1u64 && bars.report.missing[0].slot == 0u64
+    assert bars.report.missing[0].fallback == MissingSourcePolicy.TestPattern
+    // Bars are colorful, not solid black.
+    let first = sr_pixel(bars.frame.clone(), 0u64, 0u64)
+    let second = sr_pixel(bars.frame.clone(), 3u64, 0u64)
+    assert first == (first.0, first.1, first.2, 255u8)
+    assert first != (0u8, 0u8, 0u8, 255u8) && first != second
+    let bars_again = sr_render(input.clone(), .Program, empty.clone(), GradeSet.new())?
+    assert bars_again.frame.data == bars.frame.data
+    assert bars_again.report.output_checksum == bars.report.output_checksum
+    input.missing_policy = .Black
+    let black = sr_render(input.clone(), .Program, empty.clone(), GradeSet.new())?
+    assert black.report.missing[0].fallback == MissingSourcePolicy.Black
+    assert sr_pixel(black.frame.clone(), 0u64, 0u64) == (0u8, 0u8, 0u8, 255u8)
+    assert sr_pixel(black.frame.clone(), 3u64, 3u64) == (0u8, 0u8, 0u8, 255u8)
+    input.missing_policy = .Fail
+    let refused = try {
+        let _ = sr_render(input.clone(), .Program, empty.clone(), GradeSet.new())?
+        false
+    } catch {
+        RenderError.MissingSource { input } => input == 1u64,
+        _ => false,
+    }
+    assert refused
+    // Wrong-sized source frames are refused rather than silently scaled.
+    let wrong = [SourceFrame.new(1u64, sr_frame(2u64, 2u64, 0u8, 0u8, 0u8, 255u8))].to_vec()
+    let mismatch = try {
+        let _ = sr_render(input.clone(), .Program, wrong, GradeSet.new())?
+        false
+    } catch {
+        RenderError.DimensionMismatch { expected_width, expected_height, actual_width, actual_height } => {
+            expected_width == 4u64 && expected_height == 4u64 && actual_width == 2u64 && actual_height == 2u64
+        }
+        _ => false,
+    }
+    assert mismatch
+}
+
+test "grades apply per input before composite and program master after overlays" {
+    let input = ShowRenderInput.new(1u64, 2u64, 0u64, 0i64, 4u64, 4u64)
+    let frames = [
+        SourceFrame.new(1u64, sr_frame(4u64, 4u64, 30u8, 180u8, 90u8, 255u8)),
+        SourceFrame.new(2u64, sr_frame(4u64, 4u64, 0u8, 255u8, 0u8, 255u8)),
+        SourceFrame.new(3u64, sr_frame(4u64, 4u64, 255u8, 0u8, 0u8, 255u8)),
+    ].to_vec()
+    let ungraded = sr_render(input.clone(), .Program, frames.clone(), GradeSet.new())?
+    assert sr_pixel(ungraded.frame.clone(), 0u64, 0u64) == (30u8, 180u8, 90u8, 255u8)
+    // Identical identity grade specs produce bit-identical pixels.
+    let neutral = GradeSet.new()
+    neutral.set_input(1u64, freemix.color.Grade.identity(), 1u64)
+    neutral.set_program(freemix.color.Grade.identity(), 1u64)
+    let neutral_out = sr_render(input.clone(), .Program, frames.clone(), neutral.clone())?
+    assert neutral_out.frame.data == ungraded.frame.data
+    assert neutral_out.report.graded_inputs == 0u64 && neutral_out.report.program_graded == false
+    // Input grade on the program input turns the blue-ish source grey pre-composite.
+    let input_grades = GradeSet.new()
+    input_grades.set_input(1u64, sr_sat_zero(), 1u64)
+    let graded_input = sr_render(input.clone(), .Program, frames.clone(), input_grades.clone())?
+    let p = sr_pixel(graded_input.frame.clone(), 0u64, 0u64)
+    assert p.0 == p.1 && p.1 == p.2 && p.3 == 255u8
+    assert graded_input.report.graded_inputs == 1u64 && graded_input.report.program_graded == false
+    // Program master grade applies after overlays (full-frame red overlay turns grey).
+    let overlay_input = input.clone()
+    overlay_input.overlays = [RenderOverlay.new(1u64, 3u64)].to_vec()
+    let prog_grades = GradeSet.new()
+    prog_grades.set_program(sr_sat_zero(), 1u64)
+    let prog_graded = sr_render(overlay_input.clone(), .Program, frames.clone(), prog_grades.clone())?
+    let q = sr_pixel(prog_graded.frame.clone(), 0u64, 0u64)
+    assert q.0 == q.1 && q.1 == q.2 && prog_graded.report.program_graded == true
+    assert prog_graded.report.overlays_composited == 1u64
+    // Overlay input grade applies before composite.
+    let overlay_grades = GradeSet.new()
+    overlay_grades.set_input(3u64, sr_sat_zero(), 1u64)
+    let over_graded = sr_render(overlay_input.clone(), .Program, frames.clone(), overlay_grades)?
+    let r = sr_pixel(over_graded.frame.clone(), 0u64, 0u64)
+    assert r.0 == r.1 && r.1 == r.2
+    // Authored scene layer grade applies on top of its input grade.
+    let scene_input = ShowRenderInput.new(1u64, 2u64, 0u64, 0i64, 4u64, 4u64)
+    scene_input.scene = Option.Some(sr_busy_scene(4u64, 4u64)?)
+    scene_input.scene_id = 7u64
+    scene_input.bindings = [SourceSlotBinding.new(1u64, 1u64)].to_vec()
+    let base_scene = sr_render(scene_input.clone(), .Program, frames.clone(), GradeSet.new())?
+    let base_px = sr_pixel(base_scene.frame.clone(), 0u64, 0u64)
+    assert base_px.2 > base_px.0
+    let layer_grades = GradeSet.new()
+    layer_grades.set_layer(7u64, 0u64, sr_sat_zero(), 1u64)
+    let layer_out = sr_render(scene_input.clone(), .Program, frames.clone(), layer_grades)?
+    let layer_px = sr_pixel(layer_out.frame.clone(), 0u64, 0u64)
+    assert layer_px.0 == layer_px.1 && layer_px.1 == layer_px.2
+}
+
+test "scene overlay-routed layers are stripped from clean feed and filtered for preview" {
+    let scene = freemix.compositor.SceneSpec.new(4u64, 4u64, freemix.compositor.Rgba8.new(0, 0, 0, 255))?
+    let base_layer = freemix.compositor.LayerSpec.source(
+        1u64,
+        0i64,
+        freemix.compositor.Transform2D.new(0i64, 0i64, 4u64, 4u64, .Deg0),
+    )
+    scene.push_layer(base_layer)
+    let overlay_layer = freemix.compositor.LayerSpec.source(
+        2u64,
+        1i64,
+        freemix.compositor.Transform2D.new(0i64, 0i64, 4u64, 4u64, .Deg0),
+    )
+    let routed = freemix.compositor.LayerSpec.as_overlay(overlay_layer, 1u8)?
+    scene.push_layer(routed)
+    let input = ShowRenderInput.new(1u64, 2u64, 0u64, 0i64, 4u64, 4u64)
+    input.scene = Option.Some(scene)
+    input.scene_id = 3u64
+    input.bindings = [
+        SourceSlotBinding.new(1u64, 1u64),
+        SourceSlotBinding.new(2u64, 2u64),
+    ].to_vec()
+    let frames = [
+        SourceFrame.new(1u64, sr_frame(4u64, 4u64, 0u8, 0u8, 255u8, 255u8)),
+        SourceFrame.new(2u64, sr_frame(4u64, 4u64, 255u8, 0u8, 0u8, 255u8)),
+    ].to_vec()
+    let grades = GradeSet.new()
+    let program_plan = plan_scene_render(input.clone(), .Program)?
+    assert program_plan.scene_authored == true
+    assert program_plan.slots.len() == 2u64
+    let program = sr_render(input.clone(), .Program, frames.clone(), grades.clone())?
+    assert sr_pixel(program.frame.clone(), 0u64, 0u64) == (255u8, 0u8, 0u8, 255u8)
+    let clean_plan = plan_scene_render(input.clone(), .CleanProgram)?
+    assert clean_plan.slots.len() == 1u64
+    assert clean_plan.excluded_channels.len() == 0u64
+    let clean = sr_render(input.clone(), .CleanProgram, frames.clone(), grades.clone())?
+    assert sr_pixel(clean.frame.clone(), 0u64, 0u64) == (0u8, 0u8, 255u8, 255u8)
+    let preview_plan = plan_scene_render(input.clone(), .Preview)?
+    assert preview_plan.slots.len() == 1u64
+    let preview = sr_render(input.clone(), .Preview, frames.clone(), grades.clone())?
+    assert sr_pixel(preview.frame.clone(), 0u64, 0u64) == (0u8, 0u8, 255u8, 255u8)
+    // Missing binding and duplicate bindings are plan-time refusals.
+    input.bindings = [SourceSlotBinding.new(1u64, 1u64)].to_vec()
+    let missing_binding = try {
+        let _ = plan_scene_render(input.clone(), .Program)?
+        false
+    } catch {
+        RenderError.MissingBinding { slot } => slot == 2u64,
+        _ => false,
+    }
+    assert missing_binding
+    input.bindings = [
+        SourceSlotBinding.new(1u64, 1u64),
+        SourceSlotBinding.new(1u64, 2u64),
+    ].to_vec()
+    let duplicate = try {
+        let _ = plan_scene_render(input.clone(), .Program)?
+        false
+    } catch {
+        RenderError.DuplicateBinding { slot } => slot == 1u64,
+        _ => false,
+    }
+    assert duplicate
+}
+
+test "multiview target plans a grid scene and composes cells" {
+    let sources = [
+        freemix.compositor.MultiviewSource.Program,
+        freemix.compositor.MultiviewSource.Preview,
+        freemix.compositor.MultiviewSource.Input { id: 3u64 },
+        freemix.compositor.MultiviewSource.Input { id: 4u64 },
+    ].to_vec()
+    let definition = freemix.compositor.MultiviewDefinition.new(
+        "DIRECTOR",
+        freemix.compositor.GridLayout.two_by_two(),
+        sources,
+        freemix.compositor.MULTIVIEW_OVERLAYS_NONE,
+    )?
+    let input = ShowRenderInput.new(1u64, 2u64, 8u64, 0i64, 8u64, 8u64)
+    input.multiview = Option.Some(definition)
+    let frames = [
+        SourceFrame.new(1u64, sr_frame(8u64, 8u64, 0u8, 0u8, 255u8, 255u8)),
+        SourceFrame.new(2u64, sr_frame(8u64, 8u64, 0u8, 255u8, 0u8, 255u8)),
+        SourceFrame.new(3u64, sr_frame(8u64, 8u64, 255u8, 0u8, 0u8, 255u8)),
+        SourceFrame.new(4u64, sr_frame(8u64, 8u64, 255u8, 255u8, 0u8, 255u8)),
+    ].to_vec()
+    let plan = plan_scene_render(input.clone(), .Multiview)?
+    assert plan.multiview is .Some(_)
+    assert plan.slots.len() == 4u64
+    assert plan.overlays.len() == 0u64
+    let out = sr_render(input.clone(), .Multiview, frames.clone(), GradeSet.new())?
+    assert out.report.target == RenderTarget.Multiview
+    assert sr_pixel(out.frame.clone(), 2u64, 2u64) == (0u8, 0u8, 255u8, 255u8)
+    assert sr_pixel(out.frame.clone(), 6u64, 2u64) == (0u8, 255u8, 0u8, 255u8)
+    assert sr_pixel(out.frame.clone(), 2u64, 6u64) == (255u8, 0u8, 0u8, 255u8)
+    assert sr_pixel(out.frame.clone(), 6u64, 6u64) == (255u8, 255u8, 0u8, 255u8)
+    // A multiview request without a definition is refused.
+    let no_definition = ShowRenderInput.new(1u64, 2u64, 0u64, 0i64, 8u64, 8u64)
+    let refused = try {
+        let _ = plan_scene_render(no_definition, .Multiview)?
+        false
+    } catch {
+        RenderError.MissingMultiview => true,
+        _ => false,
+    }
+    assert refused
+}
+
+test "property: identical scene and inputs render identical pixels" (seed: u64, mut t: std.Tape) {
+    for frame_number in 0..12u64 {
+        let w = t.uint_span(2u64, 4u64)
+        let h = t.uint_span(2u64, 4u64)
+        let r1 = t.uint_span(0u64, 255u64).to_u8()
+        let g1 = t.uint_span(0u64, 255u64).to_u8()
+        let b1 = t.uint_span(0u64, 255u64).to_u8()
+        let r2 = t.uint_span(0u64, 255u64).to_u8()
+        let g2 = t.uint_span(0u64, 255u64).to_u8()
+        let b2 = t.uint_span(0u64, 255u64).to_u8()
+        let input = ShowRenderInput.new(1u64, 2u64, frame_number, (frame_number * 40_000_000u64).to_i64(), w, h)
+        if t.uint_span(0u64, 1u64) == 1u64 {
+            let opacity = t.uint_span(1_000u64, 10_000u64)
+            input.overlays = [RenderOverlay {
+                opacity_bp: opacity,
+                inclusion: 17u8,
+                ..RenderOverlay.new(2u64, 3u64)
+            }].to_vec()
+        }
+        let frames = [
+            SourceFrame.new(1u64, sr_frame(w, h, r1, g1, b1, 255u8)),
+            SourceFrame.new(2u64, sr_frame(w, h, r2, g2, b2, 255u8)),
+            SourceFrame.new(3u64, sr_frame(w, h, 200u8, 10u8, 60u8, 255u8)),
+        ].to_vec()
+        let a = sr_render(input.clone(), .Program, frames.clone(), GradeSet.new())?
+        let b = sr_render(input.clone(), .Program, frames.clone(), GradeSet.new())?
+        assert a.frame.data == b.frame.data
+        assert a.report.output_checksum == b.report.output_checksum
+        assert a.frame.data.len() == w * h * 4u64
+        let c = sr_render(input.clone(), .CleanProgram, frames.clone(), GradeSet.new())?
+        let d = sr_render(input.clone(), .CleanProgram, frames.clone(), GradeSet.new())?
+        assert c.frame.data == d.frame.data
+        assert c.frame.data.len() == w * h * 4u64
+    }
+}
+
+test "render_scene_with_image_cache fetches title images once and suppresses outage refetches" {
+    let url = "https://cdn.test/title-photo.png"
+    let entries = [FetchedImage.new(url.clone(), [1u8, 2, 3, 4].to_vec())].to_vec()
+    let template = freemix.titles.TitleTemplate.new(
+        freemix.titles.TemplateId.new(51u64),
+        "Photo title",
+        4u32,
+        4u32,
+        freemix.titles.COLOR_TRANSPARENT,
+    )
+    template.fields.push(freemix.titles.FieldDefinition.new(
+        freemix.titles.FieldId.new(1u64),
+        "photo",
+        freemix.titles.FieldValue.Image(url.clone()),
+    ))
+    let shape = freemix.titles.Element.new_shape(
+        freemix.titles.ElementId.new(1u64),
+        "Box",
+        freemix.titles.Bounds.new(1i32, 1i32, 2u32, 2u32),
+        freemix.titles.ShapeStyle.rect(freemix.titles.COLOR_RED),
+    )
+    template.elements.push(shape)
+    let title_scene = template.instantiate(freemix.titles.TitleId.new(12u64))?
+    let input = ShowRenderInput.new(1u64, 2u64, 0u64, 0i64, 4u64, 4u64)
+    input.overlays = [RenderOverlay.with_title(
+        RenderOverlay.new(1u64, 3u64),
+        title_scene,
+        0u64,
+        .Hold,
+    )].to_vec()
+    let frames = [
+        SourceFrame.new(1u64, sr_frame(4u64, 4u64, 0u8, 0u8, 255u8, 255u8)),
+    ].to_vec()
+    let grades = GradeSet.new()
+    provide { ImageFetcher.Memory(entries) } {
+        let cache = TitleImageCache.new().with_limits(8u64, 1024u64, 1_000u64)
+        let gc = CompiledGradeCache.new()
+        let tc = TitleRenderCache.new()
+        let first = render_scene_with_image_cache(
+            mut cache,
+            input.clone(),
+            .Program,
+            frames.clone(),
+            grades.clone(),
+            mut gc,
+            mut tc,
+            0u64,
+        )?
+        assert ImageFetcher.attempts(url.clone()) == 1u64
+        assert cache.entry_count() == 1u64
+        let second = render_scene_with_image_cache(
+            mut cache,
+            input.clone(),
+            .Program,
+            frames.clone(),
+            grades.clone(),
+            mut gc,
+            mut tc,
+            200u64,
+        )?
+        assert ImageFetcher.attempts(url.clone()) == 1u64
+        assert cache.hits == 1u64
+        assert second.frame.data == first.frame.data
+        assert sr_pixel(second.frame.clone(), 1u64, 1u64) == (255u8, 0u8, 0u8, 255u8)
+    }
+    let outage_url = "https://outage.test/missing.png"
+    let empty_entries: Vec<FetchedImage> = []
+    let outage_template = freemix.titles.TitleTemplate.new(
+        freemix.titles.TemplateId.new(52u64),
+        "Outage title",
+        4u32,
+        4u32,
+        freemix.titles.COLOR_TRANSPARENT,
+    )
+    outage_template.fields.push(freemix.titles.FieldDefinition.new(
+        freemix.titles.FieldId.new(1u64),
+        "photo",
+        freemix.titles.FieldValue.Image(outage_url.clone()),
+    ))
+    let outage_scene = outage_template.instantiate(freemix.titles.TitleId.new(13u64))?
+    let outage_input = ShowRenderInput.new(1u64, 2u64, 0u64, 0i64, 4u64, 4u64)
+    outage_input.overlays = [RenderOverlay.with_title(
+        RenderOverlay.new(1u64, 3u64),
+        outage_scene,
+        0u64,
+        .Hold,
+    )].to_vec()
+    provide { ImageFetcher.Memory(empty_entries) } {
+        let cache = TitleImageCache.new().with_limits(8u64, 1024u64, 1_000u64)
+        let gc = CompiledGradeCache.new()
+        let tc = TitleRenderCache.new()
+        let frame: u64 = 0u64
+        while frame < 5u64 {
+            let _ = render_scene_with_image_cache(
+                mut cache,
+                outage_input.clone(),
+                .Program,
+                frames.clone(),
+                grades.clone(),
+                mut gc,
+                mut tc,
+                frame * 100u64,
+            )?
+            frame += 1u64
+        }
+        assert ImageFetcher.attempts(outage_url.clone()) == 1u64
+        assert cache.failure_count() == 1u64
+        assert cache.negative_hits == 4u64
+        // After the TTL expires one more attempt is made.
+        let _ = render_scene_with_image_cache(
+            mut cache,
+            outage_input.clone(),
+            .Program,
+            frames.clone(),
+            grades.clone(),
+            mut gc,
+            mut tc,
+            1_500u64,
+        )?
+        assert ImageFetcher.attempts(outage_url.clone()) == 2u64
+    }
+}
+
+test "property: clean feed never contains overlay pixels" (seed: u64, mut t: std.Tape) {
+    for frame_number in 0..10u64 {
+        let base_r = t.uint_span(0u64, 255u64).to_u8()
+        let base_g = t.uint_span(0u64, 255u64).to_u8()
+        let base_b = t.uint_span(0u64, 255u64).to_u8()
+        let over_r = t.uint_span(0u64, 255u64).to_u8()
+        let over_g = t.uint_span(0u64, 255u64).to_u8()
+        let over_b = t.uint_span(0u64, 255u64).to_u8()
+        let input = ShowRenderInput.new(1u64, 2u64, frame_number, 0i64, 3u64, 3u64)
+        input.overlays = [RenderOverlay {
+            inclusion: 17u8,
+            ..RenderOverlay.new(2u64, 3u64)
+        }].to_vec()
+        let frames = [
+            SourceFrame.new(1u64, sr_frame(3u64, 3u64, base_r, base_g, base_b, 255u8)),
+            SourceFrame.new(2u64, sr_frame(3u64, 3u64, 1u8, 2u8, 3u8, 255u8)),
+            SourceFrame.new(3u64, sr_frame(3u64, 3u64, over_r, over_g, over_b, 255u8)),
+        ].to_vec()
+        let program = sr_render(input.clone(), .Program, frames.clone(), GradeSet.new())?
+        let clean = sr_render(input.clone(), .CleanProgram, frames.clone(), GradeSet.new())?
+        let clean_px = sr_pixel(clean.frame.clone(), 1u64, 1u64)
+        assert clean_px == (base_r, base_g, base_b, 255u8)
+        assert clean.report.overlays_composited == 0u64
+        let program_px = sr_pixel(program.frame.clone(), 1u64, 1u64)
+        assert program_px == (over_r, over_g, over_b, 255u8)
+    }
+}

@@ -1,0 +1,16 @@
+namespace freemix.caps
+
+test "sim hardware produces and consumes frames deterministically" {
+    provide { SimHardware } {
+        let f1 = freemix.caps.VideoIn.pull(1)?
+        let f2 = freemix.caps.VideoIn.pull(1)?
+        assert f2.pts_ns > f1.pts_ns
+        freemix.caps.VideoOut.present(10, f1)?
+        assert freemix.caps.VideoOut.presented_count(10) == 1
+        let pkt = freemix.caps.Encoder.encode(f2)?
+        assert pkt.len() > 8
+        freemix.caps.Transport.send(7, "ping")?
+        let got = freemix.caps.Transport.recv(7)?
+        assert std.bytes.Bytes.into_vec(std.bytes.Bytes.from_vec(move got)) == b"ping".to_vec()
+    }
+}

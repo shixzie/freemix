@@ -1,0 +1,650 @@
+namespace freemix.presentations
+
+// A pure-Blood XML tokenizer and text extractors for OOXML / ODF parts.
+//
+// Ported from the quick-xml based readers in
+// `crates/features/fm-presentations/src/office.rs`. The tokenizer never
+// traps on malformed input: every malformed construct fails with a typed
+// `XmlError`, and all slicing happens on ASCII delimiter boundaries.
+
+@derive(Eq, Show)
+pub enum XmlError {
+    UnexpectedEof
+    UnexpectedEndTag { found: str }
+    MismatchedTag { expected: str, found: str }
+    UnclosedTag { name: str }
+    InvalidTag { at: u64 }
+    InvalidAttribute { at: u64 }
+    InvalidEntity { name: str }
+    InvalidCharRef { value: u64 }
+    UnterminatedComment
+    UnterminatedCData
+    UnterminatedDeclaration
+}
+
+@derive(Copy, Eq, Show)
+pub enum XmlKind {
+    Start
+    Empty
+    End
+    Text
+    CData
+    Comment
+    Declaration
+    ProcessingInstruction
+}
+
+@derive(Eq, Show)
+pub struct XmlAttr {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Eq, Show)
+pub struct XmlToken {
+    pub kind: XmlKind,
+    pub name: str,
+    pub local: str,
+    pub attrs: Vec<XmlAttr>,
+    pub text: str,
+}
+
+pub fn local_name(name: str) -> str {
+    let n = name.len()
+    while n > 0 {
+        n -= 1
+        if std.text.byte(name, n) == ':' {
+            return name[n + 1..].clone()
+        }
+    }
+    return name.clone()
+}
+
+fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+fn is_name_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b == ':'
+}
+
+fn is_name_char(b: u8) -> bool {
+    is_name_start(b) || (b >= '0' && b <= '9') || b == '-' || b == '.'
+}
+
+pub fn find_bytes(haystack: str, needle: str, start: u64) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0 { return .Some(start) }
+    let hlen = haystack.len()
+    if start > hlen || hlen - start < nlen { return .None }
+    let lim = hlen - nlen
+    let i = start
+    while i <= lim {
+        let j: u64 = 0
+        let ok = true
+        while j < nlen {
+            if std.text.byte(haystack, i + j) != std.text.byte(needle, j) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return .Some(i) }
+        i += 1
+    }
+    return .None
+}
+
+fn hex_value(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u64() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u64() + 10) }
+    return .None
+}
+
+// Decodes XML character and entity references (`&amp;`, `&lt;`, `&gt;`,
+// `&quot;`, `&apos;`, `&#N;`, `&#xN;`). Unknown or malformed references
+// fail with `XmlError`.
+pub fn xml_unescape(text: str) -> str fails { XmlError } {
+    let out: str = ""
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = std.text.byte(text, i)
+        if b != '&' {
+            let start = i
+            i += 1
+            while i < n && std.text.byte(text, i) != '&' { i += 1 }
+            out.push(text[start..i])
+            continue
+        }
+        let semi = match find_bytes(text, ";", i + 1) {
+            .Some(v) => v
+            .None => { fail XmlError.InvalidEntity { name: text[i + 1..].clone() } }
+        }
+        let ent = text[i + 1..semi]
+        if ent == "amp" {
+            out.push("&")
+        } else if ent == "lt" {
+            out.push("<")
+        } else if ent == "gt" {
+            out.push(">")
+        } else if ent == "quot" {
+            out.push("\"")
+        } else if ent == "apos" {
+            out.push("'")
+        } else if ent.starts_with("#") {
+            let value: u64 = 0
+            let digits: u64 = 0
+            if ent.starts_with("#x") || ent.starts_with("#X") {
+                let k: u64 = 2
+                while k < ent.len() {
+                    let hb = std.text.byte(ent, k)
+                    let d = match hex_value(hb) {
+                        .Some(v) => v
+                        .None => { fail XmlError.InvalidCharRef { value: 0 } }
+                    }
+                    if digits >= 8 || value > 1_114_111 { fail XmlError.InvalidCharRef { value } }
+                    value = value * 16 + d
+                    digits += 1
+                    k += 1
+                }
+            } else {
+                let k: u64 = 1
+                while k < ent.len() {
+                    let db = std.text.byte(ent, k)
+                    if db < '0' || db > '9' { fail XmlError.InvalidCharRef { value: 0 } }
+                    if digits >= 8 || value > 1_114_111 { fail XmlError.InvalidCharRef { value } }
+                    value = value * 10 + (db - '0').to_u64()
+                    digits += 1
+                    k += 1
+                }
+            }
+            if digits == 0 || value == 0 || value > 1_114_111 || (value >= 55_296 && value <= 57_343) {
+                fail XmlError.InvalidCharRef { value }
+            }
+            out.push(std.text.from_scalar(value.to_u32()))
+        } else {
+            fail XmlError.InvalidEntity { name: ent.clone() }
+        }
+        i = semi + 1
+    }
+    out
+}
+
+@derive(Eq, Show)
+struct ParsedTag {
+    token: XmlToken,
+    next: u64,
+}
+
+// Parses markup beginning with `<` at `at`. Returns the token and the byte
+// offset after it. Does not consult the open-tag stack.
+priv fn parse_markup(xml: str, at: u64) -> ParsedTag fails { XmlError } {
+    let n = xml.len()
+    if at >= n || std.text.byte(xml, at) != '<' { fail XmlError.InvalidTag { at } }
+    let p = at + 1
+    if p >= n { fail XmlError.UnexpectedEof }
+    let b = std.text.byte(xml, p)
+
+    // Comment: <!-- ... -->
+    if b == '!' {
+        if p + 3 < n && std.text.byte(xml, p + 1) == '-' && std.text.byte(xml, p + 2) == '-' {
+            let end = match find_bytes(xml, "-->", p + 3) {
+                .Some(v) => v
+                .None => { fail XmlError.UnterminatedComment }
+            }
+            let text = if end > p + 3 { xml[p + 3..end].clone() } else { "" }
+            return ParsedTag {
+                token: XmlToken { kind: .Comment, name: "", local: "", attrs: [], text },
+                next: end + 3,
+            }
+        }
+        // CDATA: <![CDATA[ ... ]]>
+        if p + 8 <= n && xml[p..p + 8] == "<![CDATA[" {
+            let end = match find_bytes(xml, "]]>", p + 8) {
+                .Some(v) => v
+                .None => { fail XmlError.UnterminatedCData }
+            }
+            let text = if end > p + 8 { xml[p + 8..end].clone() } else { "" }
+            return ParsedTag {
+                token: XmlToken { kind: .CData, name: "", local: "", attrs: [], text },
+                next: end + 3,
+            }
+        }
+        // Declaration / DOCTYPE: skip to the next '>'.
+        let end = match find_bytes(xml, ">", p + 1) {
+            .Some(v) => v
+            .None => { fail XmlError.UnterminatedDeclaration }
+        }
+        let text = if end > p + 1 { xml[p + 1..end].clone() } else { "" }
+        return ParsedTag {
+            token: XmlToken { kind: .Declaration, name: "", local: "", attrs: [], text },
+            next: end + 1,
+        }
+    }
+
+    // Processing instruction: <? ... ?>
+    if b == '?' {
+        let end = match find_bytes(xml, "?>", p + 1) {
+            .Some(v) => v
+            .None => { fail XmlError.UnterminatedDeclaration }
+        }
+        let text = if end > p + 1 { xml[p + 1..end].clone() } else { "" }
+        let kind: XmlKind = if text.starts_with("xml") { .Declaration } else { .ProcessingInstruction }
+        return ParsedTag {
+            token: XmlToken { kind, name: "", local: "", attrs: [], text },
+            next: end + 2,
+        }
+    }
+
+    // End tag: </name>
+    if b == '/' {
+        let i: u64 = p + 1
+        while i < n && is_space(std.text.byte(xml, i)) { i += 1 }
+        let start = i
+        while i < n && is_name_char(std.text.byte(xml, i)) { i += 1 }
+        if i == start { fail XmlError.InvalidTag { at } }
+        let name = xml[start..i].clone()
+        while i < n && is_space(std.text.byte(xml, i)) { i += 1 }
+        if i >= n { fail XmlError.UnexpectedEof }
+        if std.text.byte(xml, i) != '>' { fail XmlError.InvalidTag { at: i } }
+        return ParsedTag {
+            token: XmlToken {
+                kind: .End,
+                local: local_name(name),
+                name,
+                attrs: [],
+                text: "",
+            },
+            next: i + 1,
+        }
+    }
+
+    // Start or empty tag: <name attrs...>
+    let i: u64 = p
+    if !is_name_start(b) { fail XmlError.InvalidTag { at } }
+    let name_start = i
+    while i < n && is_name_char(std.text.byte(xml, i)) { i += 1 }
+    let name = xml[name_start..i].clone()
+    let attrs: Vec<XmlAttr> = []
+    while true {
+        while i < n && is_space(std.text.byte(xml, i)) { i += 1 }
+        if i >= n { fail XmlError.UnexpectedEof }
+        let c = std.text.byte(xml, i)
+        if c == '>' {
+            return ParsedTag {
+                token: XmlToken {
+                    kind: .Start,
+                    local: local_name(name),
+                    name,
+                    attrs,
+                    text: "",
+                },
+                next: i + 1,
+            }
+        }
+        if c == '/' {
+            if i + 1 >= n { fail XmlError.UnexpectedEof }
+            if std.text.byte(xml, i + 1) != '>' { fail XmlError.InvalidTag { at: i } }
+            return ParsedTag {
+                token: XmlToken {
+                    kind: .Empty,
+                    local: local_name(name),
+                    name,
+                    attrs,
+                    text: "",
+                },
+                next: i + 2,
+            }
+        }
+        let attr_start = i
+        while i < n {
+            let ab = std.text.byte(xml, i)
+            if is_space(ab) || ab == '=' || ab == '/' || ab == '>' { break }
+            i += 1
+        }
+        if i == attr_start { fail XmlError.InvalidAttribute { at: i } }
+        let attr_name = xml[attr_start..i].clone()
+        while i < n && is_space(std.text.byte(xml, i)) { i += 1 }
+        if i >= n || std.text.byte(xml, i) != '=' { fail XmlError.InvalidAttribute { at: i } }
+        i += 1
+        while i < n && is_space(std.text.byte(xml, i)) { i += 1 }
+        if i >= n { fail XmlError.UnexpectedEof }
+        let quote = std.text.byte(xml, i)
+        if quote != '"' && quote != '\'' { fail XmlError.InvalidAttribute { at: i } }
+        i += 1
+        let val_start = i
+        while i < n && std.text.byte(xml, i) != quote { i += 1 }
+        if i >= n { fail XmlError.UnexpectedEof }
+        let raw_value = xml[val_start..i].clone()
+        let value = xml_unescape(raw_value)?
+        i += 1
+        attrs.push(XmlAttr { name: attr_name, value })
+    }
+    fail XmlError.InvalidTag { at }
+}
+
+// Tokenizes a complete XML document, checking tag nesting.
+pub fn tokenize(xml: str) -> Vec<XmlToken> fails { XmlError } {
+    let out: Vec<XmlToken> = []
+    let stack: Vec<str> = []
+    let n = xml.len()
+    let pos: u64 = 0
+    while pos < n {
+        let b = std.text.byte(xml, pos)
+        if b != '<' {
+            let start = pos
+            while pos < n && std.text.byte(xml, pos) != '<' { pos += 1 }
+            let raw = xml[start..pos].clone()
+            let decoded = xml_unescape(raw)?
+            out.push(XmlToken { kind: .Text, name: "", local: "", attrs: [], text: decoded })
+            continue
+        }
+        let parsed = parse_markup(xml, pos)?
+        pos = parsed.next
+        match parsed.token.kind {
+            .Start => {
+                stack.push(parsed.token.name.clone())
+                out.push(parsed.token)
+            }
+            .Empty => out.push(parsed.token),
+            .End => {
+                if stack.is_empty() {
+                    fail XmlError.UnexpectedEndTag { found: parsed.token.name.clone() }
+                }
+                let top = stack[stack.len() - 1].clone()
+                stack = stack.slice(0, stack.len() - 1)
+                if top != parsed.token.name {
+                    fail XmlError.MismatchedTag {
+                        expected: top,
+                        found: parsed.token.name.clone(),
+                    }
+                }
+                out.push(parsed.token)
+            }
+            _ => out.push(parsed.token),
+        }
+    }
+    if !stack.is_empty() {
+        fail XmlError.UnclosedTag { name: stack[stack.len() - 1].clone() }
+    }
+    out
+}
+
+// Reads the first element start/empty tag without requiring the rest of the
+// document to be present (used for a slide part's bounded head).
+pub fn first_element(xml: str) -> Option<XmlToken> {
+    let n = xml.len()
+    let pos: u64 = 0
+    while pos < n {
+        while pos < n && is_space(std.text.byte(xml, pos)) { pos += 1 }
+        if pos >= n { return .None }
+        if std.text.byte(xml, pos) != '<' { return .None }
+        let parsed_result: Result<ParsedTag, XmlError> = try parse_markup(xml, pos)
+        let parsed = match parsed_result {
+            .Ok(v) => v
+            .Err(_) => { return .None }
+        }
+        if parsed.token.kind == .Start || parsed.token.kind == .Empty {
+            return .Some(parsed.token)
+        }
+        pos = parsed.next
+    }
+    return .None
+}
+
+pub fn attr_local(token: XmlToken, local: str) -> Option<str> {
+    for attr in token.attrs {
+        if local_name(attr.name) == local {
+            return .Some(attr.value.clone())
+        }
+    }
+    return .None
+}
+
+// Matches an attribute whose qualified name ends with `suffix` and is not
+// exactly `suffix` (mirrors the `r:id` lookup in a `p:sldId`).
+pub fn attr_endswith_colon(token: XmlToken, suffix: str) -> Option<str> {
+    for attr in token.attrs {
+        let an = attr.name
+        if an != suffix && an.ends_with(suffix) {
+            return .Some(attr.value.clone())
+        }
+    }
+    return .None
+}
+
+// The `dc:title` of a core or meta properties part.
+pub fn dc_title(xml: str) -> Option<str> {
+    let tokens_result: Result<Vec<XmlToken>, XmlError> = try tokenize(xml)
+    let tokens = match tokens_result {
+        .Ok(v) => v
+        .Err(_) => { return .None }
+    }
+    let title: str = ""
+    let inside = false
+    for token in tokens {
+        if token.kind == .Start && token.local == "title" {
+            inside = true
+        } else if token.kind == .End && token.local == "title" {
+            inside = false
+        } else if inside && (token.kind == .Text || token.kind == .CData) {
+            title.push(token.text)
+        }
+    }
+    let cleaned = bounded_paged_text(title.trim(), MAX_PAGED_TITLE_BYTES, false)
+    if cleaned.len() == 0 { return .None }
+    return .Some(cleaned)
+}
+
+// The text of the body placeholders of a notes slide, one line per
+// paragraph, bounded (port of `pptx_body_text`).
+pub fn pptx_body_text(xml: str) -> str fails { XmlError } {
+    let tokens = tokenize(xml)?
+    let depth_in_shape: u64 = 0
+    let body = false
+    let in_text = false
+    let paragraphs: Vec<str> = []
+    let current: str = ""
+    let in_paragraph = false
+    for token in tokens {
+        if token.kind == .Start {
+            if token.local == "sp" {
+                depth_in_shape += 1
+                if depth_in_shape == 1 { body = false }
+            } else if token.local == "ph" && depth_in_shape > 0 {
+                match attr_local(token, "type") {
+                    .Some(v) => body = v == "body"
+                    .None => body = false
+                }
+            } else if token.local == "p" && depth_in_shape > 0 && body {
+                in_paragraph = true
+                current = ""
+            } else if token.local == "t" && in_paragraph {
+                in_text = true
+            }
+        } else if token.kind == .Empty {
+            if token.local == "ph" && depth_in_shape > 0 {
+                match attr_local(token, "type") {
+                    .Some(v) => body = v == "body"
+                    .None => body = false
+                }
+            } else if token.local == "br" && in_paragraph {
+                current.push("\n")
+            }
+        } else if token.kind == .End {
+            if token.local == "sp" {
+                if depth_in_shape > 0 { depth_in_shape -= 1 }
+            } else if token.local == "p" && in_paragraph {
+                in_paragraph = false
+                paragraphs.push(current.clone())
+                current = ""
+            } else if token.local == "t" {
+                in_text = false
+            }
+        } else if in_text && (token.kind == .Text || token.kind == .CData) {
+            current.push(token.text)
+        }
+    }
+    return bounded_notes(paragraphs)
+}
+
+// All paragraph texts of a slide part, one entry per `<a:p>`, with
+// `<a:br/>` as an embedded line break.
+pub fn pptx_slide_paragraphs(xml: str) -> Vec<str> fails { XmlError } {
+    let tokens = tokenize(xml)?
+    let paragraphs: Vec<str> = []
+    let current: str = ""
+    let paragraph_depth: u64 = 0
+    let text_depth: u64 = 0
+    for token in tokens {
+        if token.kind == .Start {
+            if token.local == "p" {
+                paragraph_depth += 1
+                if paragraph_depth == 1 { current = "" }
+            } else if token.local == "t" && paragraph_depth > 0 {
+                text_depth += 1
+            }
+        } else if token.kind == .Empty {
+            if token.local == "br" && paragraph_depth > 0 { current.push("\n") }
+        } else if token.kind == .End {
+            if token.local == "p" && paragraph_depth > 0 {
+                paragraph_depth -= 1
+                if paragraph_depth == 0 {
+                    paragraphs.push(current.clone())
+                    current = ""
+                }
+            } else if token.local == "t" && text_depth > 0 {
+                text_depth -= 1
+            }
+        } else if text_depth > 0 && (token.kind == .Text || token.kind == .CData) {
+            current.push(token.text)
+        }
+    }
+    return paragraphs
+}
+
+// Whether a slide part is hidden (`<p:sld show="0">`), read from its root.
+pub fn slide_hidden(xml: str) -> bool fails { XmlError } {
+    match first_element(xml) {
+        .Some(token) => {
+            match attr_local(token, "show") {
+                .Some(v) => return v == "0" || v == "false"
+                .None => return false
+            }
+        }
+        .None => { fail XmlError.InvalidTag { at: 0 } }
+    }
+}
+
+// Paragraphs joined by line breaks, trailing blank lines dropped, bounded.
+pub fn bounded_notes(paragraphs: Vec<str>) -> str {
+    let joined: str = ""
+    for i in 0..paragraphs.len() {
+        if i > 0 { joined.push("\n") }
+        joined.push(paragraphs[i])
+    }
+    return bounded_paged_text(trim_end(joined), MAX_PAGED_NOTES_BYTES, true)
+}
+
+// One OOXML relationship.
+@derive(Eq, Show)
+pub struct Relationship {
+    pub id: str,
+    pub kind: str,
+    pub target: str,
+}
+
+// The relationships of a part: id to (type, target), resolved against
+// `base` (the directory of the part that owns them).
+pub fn relationships(xml: str, base: str) -> Vec<Relationship> fails { XmlError } {
+    let tokens = tokenize(xml)?
+    let out: Vec<Relationship> = []
+    for token in tokens {
+        if token.kind != .Start && token.kind != .Empty { continue }
+        if token.local != "Relationship" { continue }
+        let id = match attr_local(token, "Id") {
+            .Some(v) => v
+            .None => { continue }
+        }
+        let target = match attr_local(token, "Target") {
+            .Some(v) => v
+            .None => { continue }
+        }
+        let kind = match attr_local(token, "Type") {
+            .Some(v) => v
+            .None => ""
+        }
+        out.push(Relationship {
+            id,
+            kind,
+            target: resolve_part(base, target),
+        })
+    }
+    return out
+}
+
+pub fn find_relationship(rels: Vec<Relationship>, id: str) -> Option<Relationship> {
+    let found: Option<Relationship> = .None
+    for rel in rels {
+        if rel.id == id { found = .Some(rel.clone()) }
+    }
+    return found
+}
+
+pub fn find_relationship_kind_suffix(rels: Vec<Relationship>, suffix: str) -> Option<Relationship> {
+    for rel in rels {
+        if rel.kind.ends_with(suffix) { return .Some(rel.clone()) }
+    }
+    return .None
+}
+
+// `target` relative to the package directory `base`, with `..` resolved.
+pub fn resolve_part(base: str, target: str) -> str {
+    if target.starts_with("/") {
+        return target[1..].clone()
+    }
+    let parts: Vec<str> = []
+    for seg in base.split("/") {
+        if seg.len() > 0 { parts.push(seg.clone()) }
+    }
+    for seg in target.split("/") {
+        if seg == "" || seg == "." {
+            continue
+        } else if seg == ".." {
+            if !parts.is_empty() { parts = parts.slice(0, parts.len() - 1) }
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push("/") }
+        out.push(parts[i])
+    }
+    return out
+}
+
+pub fn directory_of(part: str) -> str {
+    let n = part.len()
+    while n > 0 {
+        n -= 1
+        if std.text.byte(part, n) == '/' { return part[..n].clone() }
+    }
+    return ""
+}
+
+pub fn rels_path(part: str) -> str {
+    let n = part.len()
+    let slash: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        if std.text.byte(part, i) == '/' { slash = .Some(i) }
+        i += 1
+    }
+    match slash {
+        .Some(at) => "${part[..at]}/_rels/${part[at + 1..]}.rels"
+        .None => "_rels/${part}.rels"
+    }
+}

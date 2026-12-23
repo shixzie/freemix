@@ -1,0 +1,1230 @@
+namespace freemix.model
+
+pub fn validate_project(project: Project) -> ValidationReport {
+    let errors: Vec<ValidationError> = []
+    if project.schema_version != CURRENT_SCHEMA_VERSION {
+        errors.push(ValidationError {
+            entity: Option.None,
+            field: "schema_version",
+            kind: ValidationErrorKind.OutOfRange,
+        })
+    }
+    validate_project_name_report(project, mut errors)
+    validate_settings_report(project, mut errors)
+    validate_unique_entities_report(project, mut errors)
+    validate_inputs_report(project, mut errors)
+    validate_audio_report(project, mut errors)
+    validate_lifecycle_report(project, mut errors)
+    validate_content_report(project, mut errors)
+    validate_references_report(project, mut errors)
+    validate_cycles_report(project, mut errors)
+    ValidationReport { schema_version: project.schema_version, errors }
+}
+
+priv fn validate_project_name_report(project: Project, mut errors: Vec<ValidationError>) {
+    if project.name.trim().is_empty() {
+        errors.push(ValidationError { entity: Option.None, field: "name", kind: ValidationErrorKind.Empty })
+    }
+    if project.name.len() > MAX_INPUT_NAME_BYTES {
+        errors.push(ValidationError { entity: Option.None, field: "name", kind: ValidationErrorKind.OutOfRange })
+    }
+}
+
+priv fn validate_settings_report(project: Project, mut errors: Vec<ValidationError>) {
+    let settings = project.settings
+    let frame_rate = settings.frame_rate
+    if frame_rate.num == 0 || frame_rate.den == 0 {
+        errors.push(ValidationError { entity: Option.None, field: "settings.frame_rate", kind: ValidationErrorKind.OutOfRange })
+    } else {
+        let fps = frame_rate.fps()
+        if fps < MIN_FRAME_RATE_FPS.to_f64() || fps > MAX_FRAME_RATE_FPS.to_f64() {
+            errors.push(ValidationError { entity: Option.None, field: "settings.frame_rate", kind: ValidationErrorKind.OutOfRange })
+        }
+    }
+    if settings.video.rate != frame_rate {
+        errors.push(ValidationError { entity: Option.None, field: "settings.video.frame_rate", kind: ValidationErrorKind.FormatMismatch })
+    }
+    let width = settings.video.dims.width
+    let height = settings.video.dims.height
+    if width == 0 || height == 0 || width > MAX_VIDEO_WIDTH || height > MAX_VIDEO_HEIGHT {
+        errors.push(ValidationError { entity: Option.None, field: "settings.video.dimensions", kind: ValidationErrorKind.OutOfRange })
+    }
+    if pixel_format_subsampled(settings.video.pixel) && (width % 2 != 0 || height % 2 != 0) {
+        errors.push(ValidationError { entity: Option.None, field: "settings.video.dimensions", kind: ValidationErrorKind.FormatMismatch })
+    }
+    let rate = settings.audio.sample_rate
+    if rate < MIN_AUDIO_SAMPLE_RATE_HZ || rate > MAX_AUDIO_SAMPLE_RATE_HZ {
+        errors.push(ValidationError { entity: Option.None, field: "settings.audio.sample_rate", kind: ValidationErrorKind.OutOfRange })
+    }
+    if settings.audio.channels == 0 || settings.audio.channels > MAX_AUDIO_CHANNELS {
+        errors.push(ValidationError { entity: Option.None, field: "settings.audio.channels", kind: ValidationErrorKind.OutOfRange })
+    }
+    match project.restart_policy {
+        .OnFailure { max_attempts } => {
+            if max_attempts < 1 || max_attempts > 100 {
+                errors.push(ValidationError { entity: Option.None, field: "restart_policy.max_attempts", kind: ValidationErrorKind.OutOfRange })
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn validate_unique_entities_report(project: Project, mut errors: Vec<ValidationError>) {
+    let i = 0
+    while i < project.inputs.len() {
+        let input = project.inputs[i]
+        let j = 0
+        while j < i {
+            let prior = project.inputs[j]
+            if prior.id == input.id {
+                errors.push(ValidationError { entity: Option.Some(EntityRef.input(input.id)), field: "id", kind: ValidationErrorKind.DuplicateId })
+            }
+            if !input.name.trim().is_empty() && prior.name == input.name {
+                errors.push(ValidationError { entity: Option.Some(EntityRef.input(input.id)), field: "name", kind: ValidationErrorKind.DuplicateName })
+            }
+            j += 1
+        }
+        i += 1
+    }
+    let s = 0
+    while s < project.scenes.len() {
+        let scene = project.scenes[s]
+        let j = 0
+        while j < s {
+            let prior = project.scenes[j]
+            if prior.id == scene.id {
+                errors.push(ValidationError { entity: Option.Some(EntityRef.scene(scene.id)), field: "id", kind: ValidationErrorKind.DuplicateId })
+            }
+            if !scene.name.trim().is_empty() && ascii_lowercase(prior.name) == ascii_lowercase(scene.name) {
+                errors.push(ValidationError { entity: Option.Some(EntityRef.scene(scene.id)), field: "name", kind: ValidationErrorKind.DuplicateName })
+            }
+            j += 1
+        }
+        s += 1
+    }
+    let b = 0
+    while b < project.audio_buses.len() {
+        let bus = project.audio_buses[b]
+        let j = 0
+        while j < b {
+            let prior = project.audio_buses[j]
+            if prior.id == bus.id {
+                errors.push(ValidationError { entity: Option.Some(EntityRef.bus(bus.id)), field: "id", kind: ValidationErrorKind.DuplicateId })
+            }
+            if !bus.name.trim().is_empty() && ascii_lowercase(prior.name) == ascii_lowercase(bus.name) {
+                errors.push(ValidationError { entity: Option.Some(EntityRef.bus(bus.id)), field: "name", kind: ValidationErrorKind.DuplicateName })
+            }
+            j += 1
+        }
+        b += 1
+    }
+    let o = 0
+    while o < project.outputs.len() {
+        let output = project.outputs[o]
+        let j = 0
+        while j < o {
+            let prior = project.outputs[j]
+            if prior.id == output.id {
+                errors.push(ValidationError { entity: Option.Some(EntityRef.output(output.id)), field: "id", kind: ValidationErrorKind.DuplicateId })
+            }
+            if !output.name.trim().is_empty() && ascii_lowercase(prior.name) == ascii_lowercase(output.name) {
+                errors.push(ValidationError { entity: Option.Some(EntityRef.output(output.id)), field: "name", kind: ValidationErrorKind.DuplicateName })
+            }
+            j += 1
+        }
+        o += 1
+    }
+    let t = 0
+    while t < project.stream_targets.len() {
+        let target = project.stream_targets[t]
+        let j = 0
+        while j < t {
+            let prior = project.stream_targets[j]
+            if prior.id == target.id {
+                errors.push(ValidationError { entity: Option.Some(EntityRef.StreamTarget { id: target.id }), field: "id", kind: ValidationErrorKind.DuplicateId })
+            }
+            if !target.name.trim().is_empty() && ascii_lowercase(prior.name) == ascii_lowercase(target.name) {
+                errors.push(ValidationError { entity: Option.Some(EntityRef.StreamTarget { id: target.id }), field: "name", kind: ValidationErrorKind.DuplicateName })
+            }
+            j += 1
+        }
+        t += 1
+    }
+}
+
+pub fn input_kind_is(kind: InputKind, token: str) -> bool {
+    input_kind_token(kind.clone()) == token
+}
+
+priv fn validate_inputs_report(project: Project, mut errors: Vec<ValidationError>) {
+    let scene_count = project.scenes.len()
+    let i = 0
+    while i < project.inputs.len() {
+        let input = project.inputs[i]
+        let entity = Option.Some(EntityRef.input(input.id))
+        if input.name.trim().is_empty() {
+            errors.push(ValidationError { entity, field: "name", kind: ValidationErrorKind.Empty })
+        }
+        if input.name.len() > MAX_INPUT_NAME_BYTES {
+            errors.push(ValidationError { entity, field: "name", kind: ValidationErrorKind.OutOfRange })
+        }
+        let kind = input.kind.clone()
+        validate_input_kind(project, input.id, kind, mut errors)
+        for key in input.required_capabilities {
+            if !capability_key_is_valid(key) {
+                errors.push(ValidationError { entity, field: "required_capabilities", kind: ValidationErrorKind.MalformedCapabilityKey })
+            }
+        }
+        i += 1
+    }
+    let _ = scene_count
+    // All native-kind counts and duplicate listen endpoints are checked across inputs.
+    validate_input_kind_counts(project, mut errors)
+}
+
+priv fn validate_input_kind(
+    project: Project,
+    input_id: freemix.types.InputId,
+    kind: InputKind,
+    mut errors: Vec<ValidationError>,
+) {
+    let entity = Option.Some(EntityRef.input(input_id))
+    match kind {
+        .Color | .MixFeed(_) | .Replay => {},
+        .Title { title } => {
+            if title.template_uri.trim().is_empty() {
+                errors.push(ValidationError { entity, field: "kind.title.template_uri", kind: ValidationErrorKind.Empty })
+            }
+            try { validate_title_fields(title.field_revision, title.fields.clone())? } catch { e => errors.push(map_title_fields_error(entity, e)) }
+        },
+        .Media { asset_uri, playback } => {
+            if asset_uri.trim().is_empty() {
+                errors.push(ValidationError { entity, field: "asset_uri", kind: ValidationErrorKind.Empty })
+            }
+            try { playback.validate()? } catch { e => errors.push(map_model_error(entity, e, "kind.media")) }
+        },
+        .Device { stable_key, capture } => {
+            if stable_key.trim().is_empty() {
+                errors.push(ValidationError { entity, field: "stable_key", kind: ValidationErrorKind.Empty })
+            } else if stable_key.len() > MAX_INPUT_SOURCE_BYTES {
+                errors.push(ValidationError { entity, field: "stable_key", kind: ValidationErrorKind.OutOfRange })
+            }
+            try { capture.validate()? } catch { e => errors.push(map_model_error(entity, e, "kind.device.capture")) }
+        },
+        .NetworkStream { config } => {
+            try { config.validate()? } catch { e => errors.push(map_model_error(entity, e, "kind.network_stream")) }
+        },
+        .SystemAudio { config } => {
+            try { config.validate()? } catch { e => errors.push(map_model_error(entity, e, "kind.system_audio")) }
+        },
+        .Image { config } => {
+            if !validate_asset_uri(config.asset_uri, MAX_INPUT_SOURCE_BYTES) {
+                errors.push(ValidationError { entity, field: "kind.image.asset_uri", kind: ValidationErrorKind.OutOfRange })
+            } else if !is_image_file_name(config.asset_uri) {
+                errors.push(ValidationError { entity, field: "kind.image.asset_uri", kind: ValidationErrorKind.FormatMismatch })
+            }
+            let _ = config.fit
+        },
+        .Slideshow { config } => {
+            try { config.validate()? } catch { e => errors.push(map_model_error(entity, e, "kind.slideshow")) }
+        },
+        .Document { document } => {
+            if !validate_asset_uri(document.asset_uri, MAX_INPUT_SOURCE_BYTES) || document.asset_uri.trim().is_empty() {
+                errors.push(ValidationError { entity, field: "kind.document.asset_uri", kind: ValidationErrorKind.OutOfRange })
+            }
+            if document.page >= 10_000 {
+                errors.push(ValidationError { entity, field: "kind.document.page", kind: ValidationErrorKind.OutOfRange })
+            }
+        },
+        .ScreenCapture { config } => {
+            try { config.validate()? } catch { e => errors.push(map_model_error(entity, e, "kind.screen_capture")) }
+        },
+        .Scene { scene_id, audio_source } => {
+            if !has_scene(project, scene_id) {
+                errors.push(ValidationError { entity, field: "kind.scene.scene_id", kind: ValidationErrorKind.MissingReference { target: EntityRef.scene(scene_id) } })
+            }
+            if audio_source is .Some(source) {
+                if source == input_id {
+                    errors.push(ValidationError { entity, field: "kind.scene.audio_source", kind: ValidationErrorKind.SelfReference })
+                } else if !has_input(project, source) {
+                    errors.push(ValidationError { entity, field: "kind.scene.audio_source", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(source) } })
+                }
+            }
+        },
+        .Alias { target, crop, effects, opacity, mask } => {
+            if target == input_id {
+                errors.push(ValidationError { entity, field: "kind.alias.target", kind: ValidationErrorKind.SelfReference })
+            } else if !has_input(project, target) {
+                errors.push(ValidationError { entity, field: "kind.alias.target", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(target) } })
+            }
+            if crop is .Some(c) {
+                if !c.fits_source() {
+                    errors.push(ValidationError { entity, field: "kind.alias.crop", kind: ValidationErrorKind.OutOfRange })
+                }
+            }
+            if effects.len() > MAX_EFFECTS_PER_LAYER {
+                errors.push(ValidationError { entity, field: "kind.alias.effects", kind: ValidationErrorKind.OutOfRange })
+            } else {
+                for effect in effects {
+                    try { effect.validate()? } catch { _ => errors.push(ValidationError { entity, field: "kind.alias.effects", kind: ValidationErrorKind.OutOfRange }) }
+                }
+            }
+            if mask is .Some(m) {
+                let limit_w: u32 = match crop { .Some(c) => c.width, .None => MAX_SOURCE_CROP_SIDE }
+                let limit_h: u32 = match crop { .Some(c) => c.height, .None => MAX_SOURCE_CROP_SIDE }
+                if m.width == 0 || m.height == 0 || m.x > limit_w || m.y > limit_h
+                    || m.width > limit_w || m.height > limit_h
+                    || m.x + m.width > limit_w || m.y + m.height > limit_h {
+                    errors.push(ValidationError { entity, field: "kind.alias.mask", kind: ValidationErrorKind.OutOfRange })
+                }
+            }
+            let _ = opacity
+        },
+        .Simulated { video, audio, video_format } => {
+            let _ = video
+            try { audio.validate(project.settings.audio.sample_rate)? } catch { e => errors.push(map_model_error(entity, e, "kind.simulated")) }
+            if video_format.width == 0 || video_format.height == 0 || video_format.width > MAX_VIDEO_WIDTH || video_format.height > MAX_VIDEO_HEIGHT {
+                errors.push(ValidationError { entity, field: "kind.simulated.video_format", kind: ValidationErrorKind.OutOfRange })
+            }
+        },
+        .Browser { browser } => {
+            try { browser.validate()? } catch { e => errors.push(map_model_error(entity, e, "kind.browser")) }
+        },
+    }
+}
+
+priv fn validate_input_kind_counts(project: Project, mut errors: Vec<ValidationError>) {
+    let network_count: u64 = 0
+    let device_count: u64 = 0
+    let system_audio_count: u64 = 0
+    let slideshow_count: u64 = 0
+    let document_count: u64 = 0
+    let screen_count: u64 = 0
+    let replay_count: u64 = 0
+    let i = 0
+    while i < project.inputs.len() {
+        let input = project.inputs[i]
+        let kind = input.kind.clone()
+        let entity = Option.Some(EntityRef.input(input.id))
+        match kind {
+            .NetworkStream { config } => {
+                network_count += 1
+                if network_count > 16 {
+                    errors.push(ValidationError { entity, field: "kind.network_stream", kind: ValidationErrorKind.OutOfRange })
+                }
+                // Duplicate listen endpoints across stream inputs.
+                if config.mode.waits_for_peer() {
+                    let previous_match = listen_endpoint_duplicate(project, i, config.clone())
+                    if previous_match {
+                        errors.push(ValidationError { entity, field: "kind.network_stream.url", kind: ValidationErrorKind.DuplicateReference })
+                    }
+                }
+            },
+            .Device { .. } => {
+                device_count += 1
+                if device_count > 16 { errors.push(ValidationError { entity, field: "kind.device", kind: ValidationErrorKind.OutOfRange }) }
+            },
+            .SystemAudio { .. } => {
+                system_audio_count += 1
+                if system_audio_count > 8 { errors.push(ValidationError { entity, field: "kind.system_audio", kind: ValidationErrorKind.OutOfRange }) }
+            },
+            .Slideshow { .. } => {
+                slideshow_count += 1
+                if slideshow_count > 8 { errors.push(ValidationError { entity, field: "kind.slideshow", kind: ValidationErrorKind.OutOfRange }) }
+            },
+            .Document { .. } => {
+                document_count += 1
+                if document_count > 16 { errors.push(ValidationError { entity, field: "kind.document", kind: ValidationErrorKind.OutOfRange }) }
+            },
+            .ScreenCapture { .. } => {
+                screen_count += 1
+                if screen_count > 8 { errors.push(ValidationError { entity, field: "kind.screen_capture", kind: ValidationErrorKind.OutOfRange }) }
+            },
+            .Replay => {
+                replay_count += 1
+                if replay_count > MAX_REPLAY_INPUTS { errors.push(ValidationError { entity: Option.None, field: "inputs.replay", kind: ValidationErrorKind.OutOfRange }) }
+            },
+            _ => {},
+        }
+        i += 1
+    }
+}
+
+pub fn listen_endpoint_duplicate(project: Project, index: u64, config: NetworkStreamConfig) -> bool {
+    let i = 0
+    while i < index {
+        let other = project.inputs[i].kind.clone()
+        match other {
+            .NetworkStream { config: prior } => {
+                if prior.url == config.url && prior.mode == config.mode && prior.mode.waits_for_peer() {
+                    return true
+                }
+            },
+            _ => {},
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn map_model_error(entity: Option<EntityRef>, error: ModelError, default_field: str) -> ValidationError {
+    match error {
+        .EmptyName { what } => ValidationError { entity, field: what.clone(), kind: ValidationErrorKind.Empty },
+        .NameTooLong { what, .. } => ValidationError { entity, field: what.clone(), kind: ValidationErrorKind.OutOfRange },
+        .DuplicateId { what, .. } => ValidationError { entity, field: what.clone(), kind: ValidationErrorKind.DuplicateId },
+        .DuplicateName { what, .. } => ValidationError { entity, field: what.clone(), kind: ValidationErrorKind.DuplicateName },
+        .UnknownInput { id } => ValidationError { entity, field: default_field.clone(), kind: ValidationErrorKind.MissingReference { target: EntityRef.Input { id } } },
+        .UnknownScene { id } => ValidationError { entity, field: default_field.clone(), kind: ValidationErrorKind.MissingReference { target: EntityRef.Scene { id } } },
+        .UnknownBus { id } => ValidationError { entity, field: default_field.clone(), kind: ValidationErrorKind.MissingReference { target: EntityRef.AudioBus { id } } },
+        .UnknownOutput { id } => ValidationError { entity, field: default_field.clone(), kind: ValidationErrorKind.MissingReference { target: EntityRef.Output { id } } },
+        .UnknownStreamTarget { id } => ValidationError { entity, field: default_field.clone(), kind: ValidationErrorKind.MissingReference { target: EntityRef.StreamTarget { id } } },
+        .SelfReference { what } => ValidationError { entity, field: what.clone(), kind: ValidationErrorKind.SelfReference },
+        .Cycle { what } => ValidationError { entity, field: what.clone(), kind: ValidationErrorKind.Cycle },
+        .OutOfRange { field } => ValidationError { entity, field: field.clone(), kind: ValidationErrorKind.OutOfRange },
+        .FormatMismatch { field } => ValidationError { entity, field: field.clone(), kind: ValidationErrorKind.FormatMismatch },
+        .DuplicateReference { .. } => ValidationError { entity, field: default_field.clone(), kind: ValidationErrorKind.DuplicateReference },
+        .DuplicateInOrder { .. } => ValidationError { entity, field: default_field.clone(), kind: ValidationErrorKind.DuplicateReference },
+        .TypeMismatch { field } => ValidationError { entity, field: field.clone(), kind: ValidationErrorKind.FormatMismatch },
+        .TooMany { what, .. } => ValidationError { entity, field: what.clone(), kind: ValidationErrorKind.OutOfRange },
+        .TooFew { what, .. } => ValidationError { entity, field: what.clone(), kind: ValidationErrorKind.OutOfRange },
+        .Invalid { field, .. } => ValidationError { entity, field: field.clone(), kind: ValidationErrorKind.OutOfRange },
+        .InvalidId { .. } => ValidationError { entity, field: default_field.clone(), kind: ValidationErrorKind.OutOfRange },
+        .DuplicateInputName { .. } => ValidationError { entity, field: default_field.clone(), kind: ValidationErrorKind.DuplicateName },
+        .UnknownMix { .. } | .UnknownCategory { .. } | .UnknownLayer { .. } => ValidationError { entity, field: default_field.clone(), kind: ValidationErrorKind.OutOfRange },
+        .Locked { what } => ValidationError { entity, field: what.clone(), kind: ValidationErrorKind.Locked },
+        .WrongOrderLength { .. } | .UnknownInOrder { .. } => ValidationError { entity, field: default_field.clone(), kind: ValidationErrorKind.OutOfRange },
+    }
+}
+
+pub fn map_title_fields_error(entity: Option<EntityRef>, error: ModelError) -> ValidationError {
+    map_model_error(entity, error, "kind.title.fields")
+}
+
+priv fn validate_audio_report(project: Project, mut errors: Vec<ValidationError>) {
+    // Exactly one strip per input.
+    for input in project.inputs {
+        let count: u64 = 0
+        for strip in project.input_audio_strips {
+            if strip.input == input.id { count += 1 }
+        }
+        if count != 1 {
+            errors.push(ValidationError {
+                entity: Option.Some(EntityRef.input(input.id)),
+                field: "audio_strip",
+                kind: ValidationErrorKind.DuplicateReference,
+            })
+        }
+    }
+    for strip in project.input_audio_strips {
+        let entity = Option.Some(EntityRef.input(strip.input))
+        if !has_input(project, strip.input) {
+            errors.push(ValidationError { entity, field: "audio_strip.input", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(strip.input) } })
+        }
+        try { validate_audio_strip_label(strip.label)? } catch { e => errors.push(map_model_error(entity, e, "audio_strip.label")) }
+        try { strip.state.validate()? } catch { e => errors.push(map_model_error(entity, e, "audio_strip")) }
+        try { strip.dsp.validate()? } catch { e => errors.push(map_model_error(entity, e, "audio_strip.dsp")) }
+        try { strip.plugins.validate()? } catch { e => errors.push(map_model_error(entity, e, "audio_strip.plugins")) }
+    }
+    try { project.master_audio_dsp.validate()? } catch { e => errors.push(map_model_error(Option.None, e, "master_audio_dsp")) }
+    try { project.master_audio_plugins.validate()? } catch { e => errors.push(map_model_error(Option.None, e, "master_audio_plugins")) }
+    if project.audio_groups.groups.len() != AUDIO_GROUP_COUNT {
+        errors.push(ValidationError { entity: Option.None, field: "audio_groups", kind: ValidationErrorKind.OutOfRange })
+    } else {
+        for group in project.audio_groups.groups {
+            try { validate_audio_group_name(group.name)? } catch { e => errors.push(map_model_error(Option.None, e, "audio_groups.name")) }
+        }
+        if !project.audio_groups.is_acyclic() {
+            errors.push(ValidationError { entity: Option.None, field: "audio_groups.parent", kind: ValidationErrorKind.Cycle })
+        }
+    }
+    if project.aux_buses.buses.len() != AUX_BUS_COUNT {
+        errors.push(ValidationError { entity: Option.None, field: "aux_buses", kind: ValidationErrorKind.OutOfRange })
+    } else {
+        for bus in project.aux_buses.buses {
+            try { validate_audio_group_name(bus.name)? } catch { e => errors.push(map_model_error(Option.None, e, "aux_buses.name")) }
+            try { bus.dsp.validate()? } catch { e => errors.push(map_model_error(Option.None, e, "aux_buses.dsp")) }
+            if bus.device is .Some(device) {
+                if !validate_audio_monitor_device(device) {
+                    errors.push(ValidationError { entity: Option.None, field: "aux_buses.device", kind: ValidationErrorKind.OutOfRange })
+                }
+            }
+        }
+    }
+    if project.audio_monitor_output.device is .Some(device) {
+        if !validate_audio_monitor_device(device) {
+            errors.push(ValidationError { entity: Option.None, field: "audio_monitor_output.device", kind: ValidationErrorKind.OutOfRange })
+        }
+    }
+    for assignment in project.output_aux_buses {
+        if !has_output(project, assignment.output) {
+            errors.push(ValidationError { entity: Option.None, field: "output_aux_buses", kind: ValidationErrorKind.MissingReference { target: EntityRef.output(assignment.output) } })
+        }
+        if assignment.bus < 1 || assignment.bus > AUX_BUS_COUNT {
+            errors.push(ValidationError { entity: Option.None, field: "output_aux_buses", kind: ValidationErrorKind.OutOfRange })
+        }
+    }
+    for assignment in project.output_mix_minus {
+        if !has_output(project, assignment.output) {
+            errors.push(ValidationError { entity: Option.None, field: "output_mix_minus", kind: ValidationErrorKind.MissingReference { target: EntityRef.output(assignment.output) } })
+        }
+        if !has_input(project, assignment.input) {
+            errors.push(ValidationError { entity: Option.None, field: "output_mix_minus", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(assignment.input) } })
+        }
+    }
+    for output in project.fade_to_black_excluded_outputs {
+        if !has_output(project, output) {
+            errors.push(ValidationError { entity: Option.None, field: "fade_to_black_excluded_outputs", kind: ValidationErrorKind.MissingReference { target: EntityRef.output(output) } })
+        }
+    }
+    for duration in project.fade_to_black_output_durations {
+        if !has_output(project, duration.output) {
+            errors.push(ValidationError { entity: Option.None, field: "fade_to_black_output_durations", kind: ValidationErrorKind.MissingReference { target: EntityRef.output(duration.output) } })
+        }
+        if duration.frames == 0 || duration.frames > 3_600 {
+            errors.push(ValidationError { entity: Option.None, field: "fade_to_black_output_durations", kind: ValidationErrorKind.OutOfRange })
+        }
+    }
+    // LiveLAN viewer limits and source output.
+    if project.live_lan.max_viewers < 1 || project.live_lan.max_viewers > 64 {
+        errors.push(ValidationError { entity: Option.None, field: "live_lan.max_viewers", kind: ValidationErrorKind.OutOfRange })
+    }
+    if project.live_lan.source is .Some(source) {
+        if !has_output(project, source) {
+            errors.push(ValidationError { entity: Option.None, field: "live_lan.source", kind: ValidationErrorKind.MissingReference { target: EntityRef.output(source) } })
+        }
+    }
+    try { project.replay.validate(project.input_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "replay")) }
+    try { validate_reels(project.reels.clone(), project.input_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "reels")) }
+    try { validate_alert_rules(project.alert_rules.clone())? } catch { e => errors.push(map_model_error(Option.None, e, "alert_rules")) }
+}
+
+priv fn validate_lifecycle_report(project: Project, mut errors: Vec<ValidationError>) {
+    for locked in project.locked_inputs {
+        if !has_input(project, locked) {
+            errors.push(ValidationError { entity: Option.Some(EntityRef.input(locked)), field: "locked_inputs", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(locked) } })
+        }
+    }
+    try { validate_input_categories(project.input_categories.clone())? } catch { e => errors.push(map_model_error(Option.None, e, "input_categories")) }
+    for entry in project.input_lifecycle {
+        let entity = Option.Some(EntityRef.input(entry.input))
+        if !has_input(project, entry.input) {
+            errors.push(ValidationError { entity, field: "input_lifecycle.input", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(entry.input) } })
+        }
+        if entry.lifecycle.category is .Some(category) {
+            if !has_category(project, InputCategoryId(category)) {
+                errors.push(ValidationError { entity, field: "input_lifecycle.category", kind: ValidationErrorKind.OutOfRange })
+            }
+        }
+    }
+    for token in project.screen_capture_restore_tokens {
+        let entity = Option.Some(EntityRef.input(token.input))
+        match input_at(project, token.input) {
+            .Some(input) => {
+                let kind = input.kind.clone()
+                match kind {
+                    .ScreenCapture { .. } => {},
+                    _ => errors.push(ValidationError { entity, field: "screen_capture_restore_tokens.input", kind: ValidationErrorKind.FormatMismatch }),
+                }
+            },
+            .None => errors.push(ValidationError { entity, field: "screen_capture_restore_tokens.input", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(token.input) } }),
+        }
+        if token.token.is_empty() || token.token.len() > 1024 {
+            errors.push(ValidationError { entity, field: "screen_capture_restore_tokens.token", kind: ValidationErrorKind.OutOfRange })
+        }
+    }
+    if project.ptz_presets is .Some(document) {
+        if document.is_empty() || document.len() > 262_144 {
+            errors.push(ValidationError { entity: Option.None, field: "ptz_presets", kind: ValidationErrorKind.OutOfRange })
+        }
+    }
+    match project.scope_monitor.point {
+        .Input { input } => {
+            if !has_input(project, input) {
+                errors.push(ValidationError { entity: Option.None, field: "scope_monitor.point", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(input) } })
+            }
+        },
+        _ => {},
+    }
+    if project.scope_monitor.cadence_frames < 1 || project.scope_monitor.cadence_frames > 3_600 {
+        errors.push(ValidationError { entity: Option.None, field: "scope_monitor.cadence_frames", kind: ValidationErrorKind.OutOfRange })
+    }
+    try { validate_production_clocks(project.production_clocks.clone(), project.input_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "production_clocks")) }
+}
+
+priv fn validate_content_report(project: Project, mut errors: Vec<ValidationError>) {
+    try { project.playlist.validate()? } catch { e => errors.push(map_model_error(Option.None, e, "playlist.entries")) }
+    for entry in project.playlist.entries {
+        if !has_input(project, entry.input) {
+            errors.push(ValidationError { entity: Option.Some(EntityRef.input(entry.input)), field: "playlist.entries.input", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(entry.input) } })
+        }
+    }
+    try { validate_cue_lists(project.cue_lists.clone())? } catch { e => errors.push(map_model_error(Option.None, e, "cue_lists")) }
+    for list in project.cue_lists {
+        for cue in list.cues {
+            for action in cue.actions {
+                validate_cue_action_refs(project, action.clone(), mut errors)
+            }
+        }
+    }
+    try { validate_scripts(project.scripts.clone())? } catch { e => errors.push(map_model_error(Option.None, e, "scripts")) }
+    try { validate_script_run(project.script_run.clone(), project.scripts.clone())? } catch { e => errors.push(map_model_error(Option.None, e, "script_runs")) }
+    try { validate_shortcuts(project.shortcuts.clone())? } catch { e => errors.push(map_model_error(Option.None, e, "shortcuts")) }
+    if project.media_lists.len() > MAX_MEDIA_LISTS {
+        errors.push(ValidationError { entity: Option.None, field: "media_lists", kind: ValidationErrorKind.OutOfRange })
+    }
+    for entry in project.media_lists {
+        let entity = Option.Some(EntityRef.input(entry.input))
+        match input_at(project, entry.input) {
+            .None => errors.push(ValidationError { entity, field: "media_lists.input", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(entry.input) } }),
+            .Some(input) => {
+                try { entry.list.validate()? } catch { e => errors.push(map_model_error(entity, e, "media_lists.items")) }
+                let kind = input.kind.clone()
+                let plays_active = match kind {
+                    .Media { asset_uri, .. } => match entry.list.active_item() {
+                        .Some(item) => item.asset_uri == asset_uri,
+                        .None => false,
+                    },
+                    _ => false,
+                }
+                if !plays_active {
+                    errors.push(ValidationError { entity, field: "media_lists.active", kind: ValidationErrorKind.FormatMismatch })
+                }
+            },
+        }
+    }
+    for timeline in project.title_timelines {
+        let is_title = input_is_title(project, timeline.input)
+        if !is_title {
+            errors.push(ValidationError { entity: Option.Some(EntityRef.input(timeline.input)), field: "title_timelines.input", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(timeline.input) } })
+        }
+    }
+    validate_documents(project, project.scoreboards.clone(), "scoreboards", mut errors)
+    validate_documents(project, project.previews.clone(), "previews", mut errors)
+    validate_documents(project, project.crawls.clone(), "crawls", mut errors)
+    try { validate_input_video_delays(project.input_video_delays.clone(), project.input_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "input_video_delays")) }
+    if project.recording_desired.len() != 2 {
+        errors.push(ValidationError { entity: Option.None, field: "recording_desired", kind: ValidationErrorKind.OutOfRange })
+    }
+    try { validate_display_outputs(project.display_outputs.clone(), project.output_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "display_outputs")) }
+    try { default_transition_favorites_wrapper().validate()? } catch { _ => {} }
+    try { project.transition_favorites.validate()? } catch { e => errors.push(map_model_error(Option.None, e, "transition_favorites")) }
+    try { validate_animation_presets(project.animation_presets.clone())? } catch { e => errors.push(map_model_error(Option.None, e, "animation_presets")) }
+    try { project.grading.validate()? } catch { e => errors.push(map_model_error(Option.None, e, "grading")) }
+    for assignment in project.grading.inputs {
+        if !has_input(project, assignment.input) {
+            errors.push(ValidationError { entity: Option.Some(EntityRef.input(assignment.input)), field: "input_grades.input", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(assignment.input) } })
+        }
+    }
+    for assignment in project.grading.layers {
+        match project.scene(assignment.target.scene) {
+            .None => errors.push(ValidationError { entity: Option.Some(EntityRef.scene(assignment.target.scene)), field: "layer_grades.scene", kind: ValidationErrorKind.MissingReference { target: EntityRef.scene(assignment.target.scene) } }),
+            .Some(scene) => {
+                if scene.layer_by_id(assignment.target.layer) is .None {
+                    errors.push(ValidationError { entity: Option.Some(EntityRef.scene(assignment.target.scene)), field: "layer_grades.layer", kind: ValidationErrorKind.MissingReference { target: EntityRef.scene(assignment.target.scene) } })
+                }
+            },
+        }
+    }
+}
+
+priv fn validate_cue_action_refs(project: Project, action: CueAction, mut errors: Vec<ValidationError>) {
+    match action.clone() {
+        .Take { input } | .Fade { input, .. } | .Overlay { input, .. } | .AudioMute { input, .. } | .AudioGain { input, .. } => {
+            validate_cue_input_ref(project, action.clone(), input, mut errors)
+        },
+        .TitleOn { input } | .TitleOff { input } | .TitleText { input, .. } | .TitleNumber { input, .. } => {
+            validate_cue_input_ref(project, action.clone(), input, mut errors)
+            if input.fixed() is .Some(fixed) {
+                if !is_title_input_kind(project, fixed) {
+                    errors.push(ValidationError { entity: Option.Some(EntityRef.input(fixed)), field: "cue_lists.cues.actions.input", kind: ValidationErrorKind.FormatMismatch })
+                }
+            }
+        },
+        .Media { input, .. } => {
+            validate_cue_input_ref(project, action.clone(), input, mut errors)
+            if input.fixed() is .Some(fixed) {
+                if !input_is_media(project, fixed) {
+                    errors.push(ValidationError { entity: Option.Some(EntityRef.input(fixed)), field: "cue_lists.cues.actions.input", kind: ValidationErrorKind.FormatMismatch })
+                }
+            }
+        },
+        .Page { input, .. } => {
+            validate_cue_input_ref(project, action.clone(), input, mut errors)
+            if input.fixed() is .Some(fixed) {
+                if !input_is_page(project, fixed) {
+                    errors.push(ValidationError { entity: Option.Some(EntityRef.input(fixed)), field: "cue_lists.cues.actions.input", kind: ValidationErrorKind.FormatMismatch })
+                }
+            }
+        },
+        .Stream { target, .. } => {
+            let found = false
+            for stream in project.stream_targets {
+                if stream.id == target { found = true }
+            }
+            if !found {
+                errors.push(ValidationError { entity: Option.Some(EntityRef.StreamTarget { id: target }), field: "cue_lists.cues.actions.target", kind: ValidationErrorKind.MissingReference { target: EntityRef.StreamTarget { id: target } } })
+            }
+        },
+        .Script { script } => {
+            let found = false
+            for candidate in project.scripts {
+                if candidate.id == script { found = true }
+            }
+            if !found {
+                errors.push(ValidationError { entity: Option.Some(EntityRef.Script { id: script }), field: "cue_lists.cues.actions.script", kind: ValidationErrorKind.MissingReference { target: EntityRef.Script { id: script } } })
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn validate_cue_input_ref(project: Project, action: CueAction, target: InputTarget, mut errors: Vec<ValidationError>) {
+    match target.fixed() {
+        .Some(fixed) => {
+            if !has_input(project, fixed) {
+                errors.push(ValidationError { entity: Option.Some(EntityRef.input(fixed)), field: "cue_lists.cues.actions.input", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(fixed) } })
+            }
+        },
+        .None => {
+            let _ = action
+        },
+    }
+}
+
+priv fn validate_documents(project: Project, documents: [TitleDocument], section: str, mut errors: Vec<ValidationError>) {
+    let limit: u64 = 256
+    if documents.len() > limit {
+        errors.push(ValidationError { entity: Option.None, field: section.clone(), kind: ValidationErrorKind.OutOfRange })
+    }
+    for document in documents {
+        let entity = Option.Some(EntityRef.input(document.input))
+        if !input_is_title(project, document.input) {
+            errors.push(ValidationError { entity, field: "${section}.input", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(document.input) } })
+        }
+        if document.document.is_empty() || document.document.len() > 262_144 {
+            errors.push(ValidationError { entity, field: "${section}.document", kind: ValidationErrorKind.OutOfRange })
+        }
+    }
+}
+
+priv fn validate_references_report(project: Project, mut errors: Vec<ValidationError>) {
+    if project.main_mix is .Some(mix) {
+        let entity = Option.Some(EntityRef.MainMix)
+        if !has_input(project, mix.desired_program) {
+            errors.push(ValidationError { entity, field: "main_mix.desired_program", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(mix.desired_program) } })
+        }
+        if !has_input(project, mix.desired_preview) {
+            errors.push(ValidationError { entity, field: "main_mix.desired_preview", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(mix.desired_preview) } })
+        }
+        if mix.desired_program == mix.desired_preview {
+            errors.push(ValidationError { entity, field: "main_mix.desired_preview", kind: ValidationErrorKind.DuplicateReference })
+        }
+    }
+    // Stingers.
+    let s = 0
+    while s < project.stingers.len() {
+        let stinger = project.stingers[s]
+        let j = 0
+        while j < s {
+            if project.stingers[j].slot == stinger.slot {
+                errors.push(ValidationError { entity: Option.None, field: "stingers.slot", kind: ValidationErrorKind.DuplicateId })
+            }
+            j += 1
+        }
+        if !has_input(project, stinger.media_input) {
+            errors.push(ValidationError { entity: Option.None, field: "stingers.media_input", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(stinger.media_input) } })
+        }
+        s += 1
+    }
+    // Scenes.
+    for scene in project.scenes {
+        let entity = Option.Some(EntityRef.scene(scene.id))
+        if scene.name.trim().is_empty() {
+            errors.push(ValidationError { entity, field: "name", kind: ValidationErrorKind.Empty })
+        }
+        if !scene.background.is_premultiplied() {
+            errors.push(ValidationError { entity, field: "background", kind: ValidationErrorKind.OutOfRange })
+        }
+        let l = 0
+        while l < scene.layers.len() {
+            let layer = scene.layers[l]
+            let j = 0
+            while j < l {
+                if scene.layers[j].id == layer.id {
+                    errors.push(ValidationError { entity, field: "layers.id", kind: ValidationErrorKind.DuplicateId })
+                }
+                j += 1
+            }
+            validate_layer_report(project, scene.id, layer, entity, mut errors)
+            l += 1
+        }
+        try { scene.check_animation()? } catch { e => errors.push(map_model_error(entity, e, "animation")) }
+    }
+    for entry in project.scene_flatten {
+        if !has_scene(project, entry.scene) {
+            errors.push(ValidationError { entity: Option.None, field: "scene_flatten", kind: ValidationErrorKind.MissingReference { target: EntityRef.Scene { id: entry.scene.value } } })
+        }
+    }
+    // Buses.
+    for bus in project.audio_buses {
+        let entity = Option.Some(EntityRef.bus(bus.id))
+        if bus.name.trim().is_empty() {
+            errors.push(ValidationError { entity, field: "name", kind: ValidationErrorKind.Empty })
+        }
+        let i = 0
+        while i < bus.sends.len() {
+            let send = bus.sends[i]
+            if send.destination == bus.id {
+                errors.push(ValidationError { entity, field: "sends.destination", kind: ValidationErrorKind.SelfReference })
+            } else if !has_bus(project, send.destination) {
+                errors.push(ValidationError { entity, field: "sends.destination", kind: ValidationErrorKind.MissingReference { target: EntityRef.bus(send.destination) } })
+            } else {
+                let j = 0
+                while j < i {
+                    if bus.sends[j].destination == send.destination {
+                        errors.push(ValidationError { entity, field: "sends.destination", kind: ValidationErrorKind.DuplicateReference })
+                    }
+                    j += 1
+                }
+            }
+            i += 1
+        }
+    }
+    // Outputs.
+    for output in project.outputs {
+        let entity = Option.Some(EntityRef.output(output.id))
+        if output.name.trim().is_empty() {
+            errors.push(ValidationError { entity, field: "name", kind: ValidationErrorKind.Empty })
+        }
+        if !has_scene(project, output.video_source) {
+            errors.push(ValidationError { entity, field: "video_source", kind: ValidationErrorKind.MissingReference { target: EntityRef.scene(output.video_source) } })
+        }
+        if !has_bus(project, output.audio_source) {
+            errors.push(ValidationError { entity, field: "audio_source", kind: ValidationErrorKind.MissingReference { target: EntityRef.bus(output.audio_source) } })
+        }
+        for key in output.required_capabilities {
+            if !capability_key_is_valid(key) {
+                errors.push(ValidationError { entity, field: "required_capabilities", kind: ValidationErrorKind.MalformedCapabilityKey })
+            }
+        }
+    }
+    try { validate_logical_outputs(project.logical_outputs.clone(), project.output_ids(), project.input_ids(), project.bus_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "logical_outputs")) }
+    try { validate_secondary_mixes(project.secondary_mixes.clone(), project.input_ids())? } catch { e => errors.push(map_model_error(Option.None, e, "secondary_mixes")) }
+    for target in project.stream_targets {
+        let entity = Option.Some(EntityRef.StreamTarget { id: target.id })
+        if target.name.trim().is_empty() {
+            errors.push(ValidationError { entity, field: "name", kind: ValidationErrorKind.Empty })
+        }
+        if target.name.len() > MAX_STREAM_TARGET_NAME_BYTES {
+            errors.push(ValidationError { entity, field: "name", kind: ValidationErrorKind.OutOfRange })
+        }
+        if !has_output(project, target.output) {
+            errors.push(ValidationError { entity, field: "output", kind: ValidationErrorKind.MissingReference { target: EntityRef.output(target.output) } })
+        }
+        try { target.validate()? } catch { e => errors.push(map_model_error(entity, e, "stream_targets")) }
+    }
+}
+
+priv fn validate_layer_report(
+    project: Project,
+    scene_id: freemix.types.SceneId,
+    layer: Layer,
+    entity: Option<EntityRef>,
+    mut errors: Vec<ValidationError>,
+) {
+    if layer.name.trim().is_empty() {
+        errors.push(ValidationError { entity, field: "layers.name", kind: ValidationErrorKind.Empty })
+    }
+    if !layer.geometry.is_storable() {
+        errors.push(ValidationError { entity, field: "layers.geometry", kind: ValidationErrorKind.OutOfRange })
+    }
+    let dims_w = project.settings.video.dims.width.to_u32()
+    let dims_h = project.settings.video.dims.height.to_u32()
+    let crop_w = dims_w
+    let crop_h = dims_h
+    if layer.crop is .Some(crop) {
+        crop_w = crop.width
+        crop_h = crop.height
+        if crop.width == 0 || crop.height == 0 || crop.x > dims_w || crop.y > dims_h || crop.width > dims_w || crop.height > dims_h || crop.x + crop.width > dims_w || crop.y + crop.height > dims_h {
+            errors.push(ValidationError { entity, field: "layers.crop", kind: ValidationErrorKind.OutOfRange })
+        }
+    }
+    if layer.mask is .Some(mask) {
+        if mask.width == 0 || mask.height == 0 || mask.x > crop_w || mask.y > crop_h || mask.width > crop_w || mask.height > crop_h || mask.x + mask.width > crop_w || mask.y + mask.height > crop_h {
+            errors.push(ValidationError { entity, field: "layers.mask", kind: ValidationErrorKind.OutOfRange })
+        }
+    }
+    if layer.key is .Some(key) {
+        try { key.validate()? } catch { _ => errors.push(ValidationError { entity, field: "layers.key", kind: ValidationErrorKind.OutOfRange }) }
+        if key.key_input() is .Some(key_input) {
+            if !has_input(project, key_input) {
+                errors.push(ValidationError { entity, field: "layers.key.key_input", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(key_input) } })
+            }
+        }
+    }
+    if layer.effects.len() > MAX_EFFECTS_PER_LAYER {
+        errors.push(ValidationError { entity, field: "layers.effects", kind: ValidationErrorKind.OutOfRange })
+    } else {
+        for effect in layer.effects {
+            try { effect.validate()? } catch { _ => errors.push(ValidationError { entity, field: "layers.effects", kind: ValidationErrorKind.OutOfRange }) }
+        }
+    }
+    match layer.source {
+        .Input { id } => {
+            if !has_input(project, id) {
+                errors.push(ValidationError { entity, field: "layers.source", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(id) } })
+            }
+        },
+        .Scene { id } => {
+            if id == scene_id {
+                errors.push(ValidationError { entity, field: "layers.source", kind: ValidationErrorKind.SelfReference })
+            } else if !has_scene(project, id) {
+                errors.push(ValidationError { entity, field: "layers.source", kind: ValidationErrorKind.MissingReference { target: EntityRef.scene(id) } })
+            }
+        },
+    }
+}
+
+priv fn validate_cycles_report(project: Project, mut errors: Vec<ValidationError>) {
+    mark_scene_cycles_report(project, mut errors)
+    mark_alias_cycles_report(project, mut errors)
+    mark_audio_input_cycles_report(project, mut errors)
+    mark_bus_cycles_report(project, mut errors)
+}
+
+/// Scene dependency cycle detection (layers source, key/fill input, scene
+/// audio inputs, and alias chains).
+priv fn mark_scene_cycles_report(project: Project, mut errors: Vec<ValidationError>) {
+    let count = project.scenes.len()
+    if count == 0 { return }
+    let edges: Vec<Vec<u64>> = []
+    let key_edges: Vec<Vec<u64>> = []
+    for i in 0..count {
+        let scene = project.scenes[i]
+        let nexts: Vec<u64> = []
+        let keys: Vec<u64> = []
+        for layer in scene.layers {
+            match layer.source {
+                .Scene { id } => {
+                    match project.scene_position(id) {
+                        .Some(pos) => nexts.push(pos),
+                        .None => {},
+                    }
+                },
+                .Input { id } => {
+                    let terminal = alias_terminal_input(project, id)
+                    match terminal {
+                        .Some(concrete) => match input_scene_dependency(project, concrete) {
+                            .Some(pos) => nexts.push(pos),
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                },
+            }
+            if layer.key is .Some(key) {
+                if key.key_input() is .Some(key_input) {
+                    let terminal = alias_terminal_input(project, key_input)
+                    match terminal {
+                        .Some(concrete) => match input_scene_dependency(project, concrete) {
+                            .Some(pos) => keys.push(pos),
+                            .None => {},
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        }
+        edges.push(nexts)
+        key_edges.push(keys)
+    }
+    let i = 0
+    while i < count {
+        let scene = project.scenes[i]
+        let has_source_cycle = false
+        for next in edges[i] {
+            if node_reaches(next, i, edges.clone()) { has_source_cycle = true }
+        }
+        let entity = Option.Some(EntityRef.scene(scene.id))
+        if has_source_cycle {
+            errors.push(ValidationError { entity, field: "layers.source", kind: ValidationErrorKind.Cycle })
+        } else {
+            let key_cycle = false
+            for next in key_edges[i] {
+                if node_reaches(next, i, edges.clone()) { key_cycle = true }
+            }
+            if key_cycle {
+                errors.push(ValidationError { entity, field: "layers.key.key_input", kind: ValidationErrorKind.Cycle })
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn input_scene_dependency(project: Project, input_id: freemix.types.InputId) -> Option<u64> {
+    match input_at(project, input_id) {
+        .Some(input) => {
+            let kind = input.kind.clone()
+            match kind {
+                .Scene { scene_id, .. } => project.scene_position(scene_id),
+                _ => Option.None,
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+/// Follows an alias chain to its first non-alias input; None for a missing
+/// input or an alias cycle.
+priv fn alias_terminal_input(project: Project, input_id: freemix.types.InputId) -> Option<freemix.types.InputId> {
+    let seen: Vec<freemix.types.InputId> = []
+    let current = input_id
+    while true {
+        if contains_input_id(seen, current) { return Option.None }
+        seen.push(current)
+        match input_at(project, current) {
+            .None => return Option.None,
+            .Some(input) => {
+                let kind = input.kind.clone()
+                match kind {
+                    .Alias { target, .. } => current = target,
+                    _ => return Option.Some(current),
+                }
+            },
+        }
+    }
+    Option.None
+}
+
+priv fn mark_alias_cycles_report(project: Project, mut errors: Vec<ValidationError>) {
+    for input in project.inputs {
+        let kind = input.kind.clone()
+        match kind {
+            .Alias { .. } => {
+                if alias_terminal_input(project, input.id) is .None {
+                    errors.push(ValidationError {
+                        entity: Option.Some(EntityRef.input(input.id)),
+                        field: "kind.alias.target",
+                        kind: ValidationErrorKind.Cycle,
+                    })
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn mark_audio_input_cycles_report(project: Project, mut errors: Vec<ValidationError>) {
+    let count = project.inputs.len()
+    let edges: Vec<Vec<u64>> = []
+    for i in 0..count {
+        let input = project.inputs[i]
+        let nexts: Vec<u64> = []
+        let kind = input.kind.clone()
+        match kind {
+            .Scene { audio_source, .. } => {
+                if audio_source is .Some(source) {
+                    match input_position(project, source) {
+                        .Some(pos) => nexts.push(pos),
+                        .None => {},
+                    }
+                }
+            },
+            .Alias { target, .. } => {
+                match input_position(project, target) {
+                    .Some(pos) => nexts.push(pos),
+                    .None => {},
+                }
+            },
+            _ => {},
+        }
+        edges.push(nexts)
+    }
+    let i = 0
+    while i < count {
+        let input = project.inputs[i]
+        let kind = input.kind.clone()
+        match kind {
+            .Scene { audio_source: .Some(_), .. } => {
+                if node_reaches(i, i, edges.clone()) {
+                    errors.push(ValidationError {
+                        entity: Option.Some(EntityRef.input(input.id)),
+                        field: "kind.scene.audio_source",
+                        kind: ValidationErrorKind.Cycle,
+                    })
+                }
+            },
+            _ => {},
+        }
+        i += 1
+    }
+}
+
+priv fn mark_bus_cycles_report(project: Project, mut errors: Vec<ValidationError>) {
+    let count = project.audio_buses.len()
+    let edges: Vec<Vec<u64>> = []
+    let i = 0
+    while i < count {
+        let bus = project.audio_buses[i]
+        let nexts: Vec<u64> = []
+        for send in bus.sends {
+            let j = 0
+            while j < count {
+                if project.audio_buses[j].id == send.destination {
+                    nexts.push(j)
+                }
+                j += 1
+            }
+        }
+        edges.push(nexts)
+        i += 1
+    }
+    let b = 0
+    while b < count {
+        if node_on_cycle(b, edges.clone()) {
+            errors.push(ValidationError {
+                entity: Option.Some(EntityRef.bus(project.audio_buses[b].id)),
+                field: "sends.destination",
+                kind: ValidationErrorKind.Cycle,
+            })
+        }
+        b += 1
+    }
+}
+
+/// Iterative reachability: can `from` reach `target` over one or more edges?
+pub fn node_reaches(from: u64, target: u64, edges: Vec<Vec<u64>>) -> bool {
+    if from >= edges.len() { return false }
+    let stack: Vec<u64> = edges[from].clone()
+    let visited: Vec<u64> = []
+    while stack.len() > 0 {
+        let current = stack.pop() ?? 0
+        if current == target { return true }
+        if contains_u64(visited, current) { continue }
+        visited.push(current)
+        if current < edges.len() {
+            for next in edges[current] {
+                stack.push(next)
+            }
+        }
+    }
+    false
+}
+
+pub fn node_on_cycle(node: u64, edges: Vec<Vec<u64>>) -> bool {
+    if node >= edges.len() { return false }
+    let stack: Vec<u64> = []
+    for next in edges[node] {
+        if next == node { return true }
+        stack.push(next)
+    }
+    let visited: Vec<u64> = []
+    while stack.len() > 0 {
+        let current = stack.pop() ?? 0
+        if current == node { return true }
+        if contains_u64(visited, current) { continue }
+        visited.push(current)
+        if current < edges.len() {
+            for next in edges[current] {
+                stack.push(next)
+            }
+        }
+    }
+    false
+}
+
+// A small collection of validated lookups reused across sections.
+
+pub fn has_input(project: Project, id: freemix.types.InputId) -> bool {
+    for input in project.inputs {
+        if input.id == id { return true }
+    }
+    false
+}
+
+pub fn input_position(project: Project, id: freemix.types.InputId) -> Option<u64> {
+    let i = 0
+    while i < project.inputs.len() {
+        if project.inputs[i].id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn input_at(project: Project, id: freemix.types.InputId) -> Option<Input> {
+    match input_position(project, id) {
+        .Some(i) => Option.Some(project.inputs[i].clone()),
+        .None => Option.None,
+    }
+}
+
+pub fn has_scene(project: Project, id: freemix.types.SceneId) -> bool {
+    for scene in project.scenes {
+        if scene.id == id { return true }
+    }
+    false
+}
+
+pub fn has_bus(project: Project, id: freemix.types.BusId) -> bool {
+    for bus in project.audio_buses {
+        if bus.id == id { return true }
+    }
+    false
+}
+
+pub fn has_output(project: Project, id: freemix.types.OutputId) -> bool {
+    for output in project.outputs {
+        if output.id == id { return true }
+    }
+    false
+}
+
+pub fn has_category(project: Project, id: InputCategoryId) -> bool {
+    for category in project.input_categories {
+        if category.id == id { return true }
+    }
+    false
+}
+
+pub fn input_is_title(project: Project, id: freemix.types.InputId) -> bool {
+    match input_at(project, id) {
+        .Some(input) => {
+            let kind = input.kind.clone()
+            match kind {
+                .Title { .. } => true,
+                _ => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+pub fn is_title_input_kind(project: Project, id: freemix.types.InputId) -> bool {
+    input_is_title(project, id)
+}
+
+pub fn input_is_media(project: Project, id: freemix.types.InputId) -> bool {
+    match input_at(project, id) {
+        .Some(input) => {
+            let kind = input.kind.clone()
+            match kind {
+                .Media { .. } => true,
+                _ => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+pub fn input_is_page(project: Project, id: freemix.types.InputId) -> bool {
+    match input_at(project, id) {
+        .Some(input) => {
+            let kind = input.kind.clone()
+            match kind {
+                .Slideshow { .. } | .Document { .. } => true,
+                _ => false,
+            }
+        },
+        .None => false,
+    }
+}

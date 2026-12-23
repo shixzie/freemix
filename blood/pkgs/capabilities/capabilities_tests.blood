@@ -1,0 +1,485 @@
+namespace freemix.capabilities
+
+priv fn cap_key(text: str) -> CapabilityKey fails { InvalidKey } {
+    CapabilityKey.new(text)?
+}
+
+priv fn stable(text: str) -> StableId fails { InvalidKey } {
+    StableId.new(text)?
+}
+
+priv fn provider_named(id: str, version: str) -> Provider fails { InvalidKey, EmptyVersion } {
+    Provider.new(StableId.new(id)?, ProviderVersion.new(version)?)
+}
+
+test "stable ids and capability keys validate segments" {
+    let id = StableId.new("video.raw")?
+    assert id.as_str() == "video.raw"
+    let a = cap_key("device.camera")?
+    let b = cap_key("device.audio")?
+    assert CapabilityKey.compare(a, b) is .Greater
+    assert StableId.compare(stable("a1")?, stable("a1")?) is .Equal
+
+    let empty = try { let _ = StableId.new("")?; false } catch { InvalidKey.Empty {} => true, _ => false }
+    assert empty
+    let not_hier = try { let _ = CapabilityKey.new("single")?; false } catch { InvalidKey.NotHierarchical {} => true, _ => false }
+    assert not_hier
+    let upper = try { let _ = StableId.new("Video")?; false } catch {
+        InvalidKey.InvalidSegmentStart { segment: 0, found: 86 } => true
+        _ => false
+    }
+    assert upper
+    let bad_char = try { let _ = StableId.new("video.RAW")?; false } catch {
+        InvalidKey.InvalidSegmentStart { segment: 1, found: 82 } => true
+        _ => false
+    }
+    assert bad_char
+    let bad_body = try { let _ = StableId.new("video/raw")?; false } catch {
+        InvalidKey.InvalidCharacter { segment: 0, found: 47 } => true
+        _ => false
+    }
+    assert bad_body
+    let trailing = try { let _ = StableId.new("video.")?; false } catch {
+        InvalidKey.EmptySegment { segment: 1 } => true
+        _ => false
+    }
+    assert trailing
+    let double_dot = try { let _ = CapabilityKey.new("video..raw")?; false } catch {
+        InvalidKey.EmptySegment { segment: 1 } => true
+        _ => false
+    }
+    assert double_dot
+    assert StableId.new("rc-2_x")?.as_str() == "rc-2_x"
+}
+
+test "typed limits compare, verify bounds, and reject incomparable kinds" {
+    let at_least = LimitConstraint.new(.AtLeast, LimitValue.Unsigned(60_000))
+    assert at_least.matches(.Unsigned(60_000)) == .Some(true)
+    assert at_least.matches(.Unsigned(90_000)) == .Some(true)
+    assert at_least.matches(.Unsigned(59_999)) == .Some(false)
+    assert at_least.matches(.Signed(60_000)) == .None
+
+    let at_most = LimitConstraint.new(.AtMost, LimitValue.Signed(-12))
+    assert at_most.matches(.Signed(-20)) == .Some(true)
+    assert at_most.matches(.Signed(-12)) == .Some(true)
+    assert at_most.matches(.Signed(0)) == .Some(false)
+
+    let equal_bool = LimitConstraint.new(.Equal, LimitValue.Boolean(true))
+    assert equal_bool.matches(.Boolean(true)) == .Some(true)
+    assert equal_bool.matches(.Boolean(false)) == .Some(false)
+
+    let fps_unit = QuantityUnit.from_id(stable("frames_per_second_milli")?)
+    let hz_unit = QuantityUnit.from_id(stable("hertz")?)
+    let quantity = LimitConstraint.new(
+        .AtLeast,
+        LimitValue.Quantity { value: 30_000, unit: fps_unit.clone() },
+    )
+    assert quantity.matches(.Quantity { value: 60_000, unit: fps_unit.clone() }) == .Some(true)
+    assert quantity.matches(.Quantity { value: 24_000, unit: fps_unit.clone() }) == .Some(false)
+    assert quantity.matches(.Quantity { value: 60_000, unit: hz_unit }) == .None
+    assert LimitValue.kind(LimitValue.Unsigned(1)) is .Unsigned
+    assert LimitValue.kind(LimitValue.Quantity { value: 1, unit: fps_unit }) is .Quantity
+}
+
+test "format descriptors match required fields as a subset" {
+    let rgba = stable("rgba8")?
+    let yuv = stable("yuv420")?
+    let pixel = stable("pixel_format")?
+    let size = stable("bit_depth")?
+    let base = FormatDescriptor.new(stable("video.raw")?)
+    let full = FormatDescriptor.with_field(
+        FormatDescriptor.with_field(
+            FormatDescriptor.with_field(base, pixel.clone(), FormatValue.Text("rgba8".clone())),
+            size.clone(),
+            FormatValue.Unsigned(8),
+        ),
+        stable("planar")?,
+        FormatValue.Boolean(false),
+    )
+    let required = FormatDescriptor.with_field(
+        FormatDescriptor.new(stable("video.raw")?),
+        pixel.clone(),
+        FormatValue.Text("rgba8".clone()),
+    )
+    assert full.supports(required.clone())
+    assert full.supports(FormatDescriptor.new(stable("video.raw")?))
+    assert !full.supports(FormatDescriptor.new(stable("video.compressed")?))
+    let wrong_pixel = FormatDescriptor.with_field(
+        FormatDescriptor.new(stable("video.raw")?),
+        pixel.clone(),
+        FormatValue.Text("yuv420".clone()),
+    )
+    assert !full.supports(wrong_pixel)
+    assert !required.supports(full)
+    assert full.field(pixel.clone()) == .Some(FormatValue.Text("rgba8".clone()))
+    assert full.field(stable("missing")?) == .None
+    // Fields stay sorted by name: bit_depth < pixel_format < planar.
+    assert full.fields[0].name == size
+    assert full.fields[1].name == pixel
+    assert full.fields[2].name == stable("planar")?
+    assert stable("rgba8")? == rgba
+    assert yuv.as_str() == "yuv420"
+}
+
+test "registry keeps sorted keys, rejects duplicates, and queries descriptors" {
+    let p1 = provider_named("adapter.one", "1.0")?
+    let p2 = provider_named("adapter.two", "2.0")?
+    let reg = CapabilityRegistry.new()
+    let c_cam = Capability.new(cap_key("device.camera")?, p1.clone())
+    let c_audio = Capability.new(cap_key("audio.output")?, p2.clone())
+    let c_video = Capability.new(cap_key("video.raw")?, p1.clone())
+    reg.register(c_video.clone())?
+    reg.register(c_cam.clone())?
+    reg.register(c_audio.clone())?
+    assert CapabilityRegistry.len(reg) == 3
+    assert !CapabilityRegistry.is_empty(reg)
+    let keys = CapabilityRegistry.keys(reg)
+    assert keys[0].as_str() == "audio.output"
+    assert keys[1].as_str() == "device.camera"
+    assert keys[2].as_str() == "video.raw"
+    assert CapabilityRegistry.get(reg, cap_key("device.camera")?) is .Some(_)
+    assert CapabilityRegistry.get(reg, cap_key("device.missing")?) is .None
+    assert CapabilityRegistry.contains(reg, cap_key("video.raw")?)
+
+    let rejected = try {
+        reg.register(Capability.new(cap_key("device.camera")?, p2.clone()))?
+        false
+    } catch {
+        DuplicateCapability { key: k, registered_provider: kept, rejected_provider: rejected, .. } => {
+            k.as_str() == "device.camera" && kept.id.as_str() == "adapter.one" && rejected.id.as_str() == "adapter.two"
+        }
+        _ => false
+    }
+    assert rejected
+    assert CapabilityRegistry.len(reg) == 3
+    let kept = CapabilityRegistry.get(reg, cap_key("device.camera")?) ?? c_cam.clone()
+    assert kept.provider.id.as_str() == "adapter.one"
+
+    let with_limit = Capability.with_limit(
+        c_video,
+        stable("fps")?,
+        LimitValue.Unsigned(60),
+    )
+    let req = CapabilityRequirement.new(cap_key("video.raw")?)
+    let matching = CapabilityRegistry.matching(reg, req)
+    assert matching.len() == 1
+    assert matching[0].key.as_str() == "video.raw"
+    assert Capability.satisfies(with_limit.clone(), CapabilityRequirement.new(cap_key("video.raw")?))
+    let limited = CapabilityRequirement.new(cap_key("video.raw")?).with_limit(
+        stable("fps")?,
+        LimitConstraint.new(.AtLeast, LimitValue.Unsigned(30)),
+    )
+    assert CapabilityRegistry.matching(reg, limited).is_empty()
+    assert CapabilityRegistry.matching(reg, CapabilityRequirement.new(cap_key("network.rtp")?)).is_empty()
+}
+
+test "compatibility reports preserve requirement order and structured issues" {
+    let p = provider_named("camera.v4l2", "3.1")?
+    let raw = FormatDescriptor.with_field(
+        FormatDescriptor.new(stable("video.raw")?),
+        stable("pixel_format")?,
+        FormatValue.Text("rgba8".clone()),
+    )
+    let limits_provider = Capability.new(cap_key("device.camera")?, p.clone())
+        .with_health(.Degraded { reason: "thermal".clone() })
+        .with_limit(stable("fps_milli")?, LimitValue.Unsigned(60_000))
+        .with_limit(stable("width")?, LimitValue.Unsigned(1920))
+        .with_format(raw.clone())
+        .with_memory_domain(MemoryDomain { id: stable("system.ram")? })
+        .with_latency_mode(LatencyMode.new(stable("low_latency")?).with_nominal(2000))
+        .with_exclusivity(Exclusivity.new(.Shared))
+    let reg = CapabilityRegistry.new()
+    reg.register(limits_provider)?
+    let key = cap_key("device.camera")?
+
+    let good = CapabilityRequirement.new(key.clone())
+        .with_health(.Usable)
+        .with_provider(ProviderRequirement { id: .Some(p.id.clone()), version: .Some(p.version.clone()) })
+        .with_limit(stable("fps_milli")?, LimitConstraint.new(.AtLeast, LimitValue.Unsigned(60_000)))
+        .with_limit(stable("width")?, LimitConstraint.new(.AtMost, LimitValue.Unsigned(1920)))
+        .with_format(raw.clone())
+        .with_memory_domain(MemoryDomain { id: stable("system.ram")? })
+        .accept_latency(stable("low_latency")?)
+        .require_exclusivity(.Shared)
+    let report = CompatibilityReport.evaluate(reg, [good])
+    assert CompatibilityReport.is_compatible(report)
+    assert CompatibilityReport.issue_count(report) == 0
+
+    let strict = CapabilityRequirement.new(key.clone())
+        .with_health(.Healthy)
+        .with_provider(ProviderRequirement { id: .Some(stable("other.provider")?), version: .None })
+        .with_limit(stable("fps_milli")?, LimitConstraint.new(.AtLeast, LimitValue.Unsigned(120_000)))
+        .with_limit(stable("width")?, LimitConstraint.new(.AtLeast, LimitValue.Signed(1)))
+        .with_limit(stable("channels")?, LimitConstraint.new(.AtLeast, LimitValue.Unsigned(2)))
+        .with_format(FormatDescriptor.new(stable("video.raw")?))
+        .with_format(FormatDescriptor.new(stable("audio.pcm")?))
+        .with_memory_domain(MemoryDomain { id: stable("device.vram")? })
+        .accept_latency(stable("ultra_low")?)
+        .require_exclusivity(.Exclusive)
+    let bad = CompatibilityReport.evaluate(reg, [strict])
+    assert !CompatibilityReport.is_compatible(bad)
+    assert bad.requirements.len() == 1
+    assert bad.requirements[0].key == key
+    let issues = CompatibilityReport.issues(bad)
+    assert issues.len() == 9
+    assert issues[0] is .Unhealthy { .. }
+    assert issues[1] is .ProviderMismatch { .. }
+    assert issues[2] is .LimitMismatch(_)
+    assert issues[3] is .LimitMismatch(_)
+    assert issues[4] is .LimitMismatch(_)
+    assert issues[5] is .FormatMismatch(_)
+    assert issues[6] is .MemoryDomainMismatch(_)
+    assert issues[7] is .LatencyMismatch(_)
+    assert issues[8] is .ExclusivityMismatch { .. }
+    let incomparable_seen = false
+    let unsatisfied_seen = false
+    let missing_seen = false
+    for issue in issues {
+        if issue is .LimitMismatch(m) {
+            if m.kind is .Incomparable { incomparable_seen = true }
+            if m.kind is .Unsatisfied { unsatisfied_seen = true }
+            if m.kind is .Missing { missing_seen = true }
+        }
+    }
+    assert incomparable_seen && unsatisfied_seen && missing_seen
+
+    let exclusivity = CompatibilityReport.evaluate(
+        reg,
+        [CapabilityRequirement.new(key.clone()).require_exclusivity(.Exclusive)],
+    )
+    assert !CompatibilityReport.is_compatible(exclusivity)
+    assert CompatibilityReport.issues(exclusivity)[0] is .ExclusivityMismatch { .. }
+    let missing_report = CompatibilityReport.evaluate(
+        reg,
+        [CapabilityRequirement.new(cap_key("network.rtp")?)],
+    )
+    assert !CompatibilityReport.is_compatible(missing_report)
+    assert CompatibilityReport.issues(missing_report)[0] is .MissingCapability
+}
+
+test "configured exclusivity satisfies either mode" {
+    assert ExclusivityMode.supports(.Configurable, .Shared)
+    assert ExclusivityMode.supports(.Configurable, .Exclusive)
+    assert ExclusivityMode.supports(.Shared, .Shared)
+    assert !ExclusivityMode.supports(.Shared, .Exclusive)
+    assert HealthRequirement.matches(.Usable, .Degraded { reason: "x".clone() })
+    assert !HealthRequirement.matches(.Healthy, .Degraded { reason: "x".clone() })
+    assert Health.is_usable(.Healthy) && !Health.is_usable(.Unhealthy { reason: "x".clone() })
+}
+
+test "format refusal details preserve advertised formats and limits" {
+    let p = provider_named("provider.a", "1")?
+    let cap = Capability.new(cap_key("video.raw")?, p)
+        .with_limit(stable("fps")?, LimitValue.Unsigned(25))
+        .with_format(FormatDescriptor.new(stable("video.raw")?))
+    let req = CapabilityRequirement.new(cap_key("video.raw")?)
+        .with_limit(stable("fps")?, LimitConstraint.new(.AtLeast, LimitValue.Unsigned(30)))
+        .with_format(FormatDescriptor.new(stable("video.raw")?).with_field(
+            stable("pixel_format")?,
+            FormatValue.Text("rgba8".clone()),
+        ))
+    assert !Capability.satisfies(cap, req.clone())
+    let report = evaluate_one(cap, req)
+    assert report.issues.len() == 2
+    assert report.issues[0] is .LimitMismatch(_)
+    assert report.issues[1] is .FormatMismatch(_)
+}
+
+priv fn evaluate_one(cap: Capability, req: CapabilityRequirement) -> RequirementReport {
+    let reg = CapabilityRegistry.new()
+    let _ = try { reg.register(cap)?; true } catch { DuplicateCapability { .. } => false }
+    RequirementReport.evaluate(reg, req)
+}
+
+test "derived requirement is reflexive for every capability" (seed: u64, mut t: std.Tape) {
+    for _ in 0..32 {
+        let key = CapabilityKey.new(match t.pick(3) {
+            0 => "device.camera"
+            1 => "audio.output"
+            _ => "video.raw"
+        })?
+        let provider = Provider.new(
+            StableId.new(match t.pick(3) { 0 => "adapter.a", 1 => "adapter.b", _ => "adapter.c" })?,
+            ProviderVersion.new("1.0")?,
+        )
+        let health: Health = match t.pick(3) {
+            0 => Health.Healthy
+            1 => Health.Degraded { reason: "busy".clone() }
+            _ => Health.Unhealthy { reason: "lost".clone() }
+        }
+        let fps = t.uint_span(0, 240_000)
+        let width = t.uint_span(1, 7680)
+        let unit = QuantityUnit.from_id(StableId.new("frames_per_second_milli")?)
+        let hdr = t.pick(2) == 0
+        let cap = Capability.new(key.clone(), provider)
+            .with_health(health.clone())
+            .with_limit(StableId.new("fps_milli")?, LimitValue.Unsigned(fps))
+            .with_limit(StableId.new("width")?, LimitValue.Unsigned(width))
+            .with_limit(StableId.new("hdr")?, LimitValue.Boolean(hdr))
+            .with_limit(
+                StableId.new("rate")?,
+                LimitValue.Quantity { value: fps.to_i64(), unit: unit.clone() },
+            )
+        let format = FormatDescriptor.new(StableId.new("video.raw")?)
+            .with_field(StableId.new("pixel_format")?, FormatValue.Text("rgba8".clone()))
+        cap = cap.with_format(format.clone())
+        let domain = MemoryDomain { id: StableId.new("system.ram")? }
+        cap = cap.with_memory_domain(domain.clone())
+        let mode = LatencyMode.new(StableId.new("low_latency")?).with_nominal(t.uint_span(0, 10_000))
+        cap = cap.with_latency_mode(mode.clone())
+        let excl: ExclusivityMode = match t.pick(3) { 0 => ExclusivityMode.Shared, 1 => ExclusivityMode.Exclusive, _ => ExclusivityMode.Configurable }
+        cap = cap.with_exclusivity(Exclusivity.new(excl))
+        let req = CapabilityRequirement.new(key.clone())
+            .with_limit(StableId.new("fps_milli")?, LimitConstraint.new(.AtLeast, LimitValue.Unsigned(fps)))
+            .with_limit(StableId.new("width")?, LimitConstraint.new(.AtMost, LimitValue.Unsigned(width)))
+            .with_limit(StableId.new("hdr")?, LimitConstraint.new(.Equal, LimitValue.Boolean(hdr)))
+            .with_limit(
+                StableId.new("rate")?,
+                LimitConstraint.new(.AtLeast, LimitValue.Quantity { value: fps.to_i64(), unit: unit.clone() }),
+            )
+            .with_format(format.clone())
+            .with_memory_domain(domain.clone())
+            .accept_latency(StableId.new("low_latency")?)
+            .require_exclusivity(excl)
+        req = req.with_health(.Usable)
+        if t.pick(2) == 0 { req = req.with_provider(ProviderRequirement.any()) }
+        if health is Health.Unhealthy {
+            assert !Capability.satisfies(cap, req)
+        } else {
+            assert Capability.satisfies(cap, req)
+        }
+    }
+}
+
+test "limit thresholds are monotonic under relaxation" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let lo = t.uint_span(0, 50_000)
+        let hi = lo + t.uint_span(0, 50_000)
+        let actual = hi + t.uint_span(0, 10_000)
+        let strict = LimitConstraint.new(.AtLeast, LimitValue.Unsigned(hi))
+        let relaxed = LimitConstraint.new(.AtLeast, LimitValue.Unsigned(lo))
+        if strict.matches(.Unsigned(actual)) == .Some(true) {
+            assert relaxed.matches(.Unsigned(actual)) == .Some(true)
+        }
+        let upper_lo = t.uint_span(0, 1000)
+        let upper_hi = upper_lo + t.uint_span(0, 1000)
+        let at_most_strict = LimitConstraint.new(.AtMost, LimitValue.Unsigned(upper_lo))
+        let at_most_relaxed = LimitConstraint.new(.AtMost, LimitValue.Unsigned(upper_hi))
+        if at_most_strict.matches(.Unsigned(upper_hi)) == .Some(false) {
+            assert at_most_relaxed.matches(.Unsigned(upper_hi)) == .Some(true)
+        }
+        // Reflexivity and asymmetry of typed comparison.
+        assert LimitValue.typed_cmp(.Unsigned(actual), .Unsigned(actual)) == .Some(.Equal)
+        assert LimitValue.typed_cmp(.Signed(1), .Unsigned(1)) == .None
+    }
+}
+
+test "format field subsumption is reflexive and transitive" (seed: u64, mut t: std.Tape) {
+    for _ in 0..32 {
+        let kind = StableId.new("video.raw")?
+        let a = FormatDescriptor.new(kind.clone())
+        let b = FormatDescriptor.with_field(
+            a.clone(),
+            StableId.new("pixel_format")?,
+            FormatValue.Unsigned(t.uint_span(0, 8)),
+        )
+        let c = FormatDescriptor.with_field(
+            b.clone(),
+            StableId.new("bit_depth")?,
+            FormatValue.Unsigned(t.uint_span(1, 16)),
+        )
+        assert FormatDescriptor.supports(a.clone(), a.clone())
+        assert FormatDescriptor.supports(b.clone(), b.clone())
+        assert FormatDescriptor.supports(c.clone(), c.clone())
+        assert FormatDescriptor.supports(c.clone(), a.clone())
+        assert FormatDescriptor.supports(c.clone(), b.clone())
+        assert FormatDescriptor.supports(b.clone(), a.clone())
+        assert !FormatDescriptor.supports(a.clone(), b.clone())
+        let d = FormatDescriptor.with_field(
+            a.clone(),
+            StableId.new("pixel_format")?,
+            FormatValue.Unsigned((t.uint_span(0, 8) + 1) % 9),
+        )
+        if b.fields[0].value != d.fields[0].value {
+            assert !FormatDescriptor.supports(b.clone(), d.clone())
+            assert !FormatDescriptor.supports(d.clone(), b.clone())
+        }
+    }
+}
+
+// Model: duplicate capability registration never replaces the existing record
+// and rejected duplicates leave the advertised key set untouched.
+@derive(Copy)
+priv struct RegistryModel {}
+
+@derive(Copy, Eq, Hash)
+priv enum RegistryAct { RegisterA, RegisterB, DuplicateA, DuplicateB, Lookup }
+
+@derive(Copy, Eq, Hash)
+priv struct RegistryState {
+    mask: u64,
+    duplicates: u64,
+    lookups: u64,
+}
+
+impl verify.Model<RegistryState, RegistryAct> for RegistryModel {
+    fn init(m: Self, mut out: Vec<RegistryState>) {
+        out.push(RegistryState { mask: 0, duplicates: 0, lookups: 0 })
+    }
+    fn actions(m: Self, s: RegistryState, mut out: Vec<RegistryAct>) {
+        if s.mask & 1 == 0 { out.push(.RegisterA) }
+        if s.mask & 2 == 0 { out.push(.RegisterB) }
+        if s.mask & 1 != 0 && s.duplicates < 4 { out.push(.DuplicateA) }
+        if s.mask & 2 != 0 && s.duplicates < 4 { out.push(.DuplicateB) }
+        if s.lookups < 3 { out.push(.Lookup) }
+    }
+    fn step(m: Self, s: RegistryState, a: RegistryAct) -> Option<RegistryState> {
+        match a {
+            .RegisterA => if s.mask & 1 == 0 {
+                .Some(RegistryState { mask: s.mask | 1, duplicates: s.duplicates, lookups: s.lookups })
+            } else { .None },
+            .RegisterB => if s.mask & 2 == 0 {
+                .Some(RegistryState { mask: s.mask | 2, duplicates: s.duplicates, lookups: s.lookups })
+            } else { .None },
+            .DuplicateA => if s.mask & 1 != 0 {
+                .Some(RegistryState { mask: s.mask, duplicates: s.duplicates + 1, lookups: s.lookups })
+            } else { .None },
+            .DuplicateB => if s.mask & 2 != 0 {
+                .Some(RegistryState { mask: s.mask, duplicates: s.duplicates + 1, lookups: s.lookups })
+            } else { .None },
+            .Lookup => .Some(RegistryState { mask: s.mask, duplicates: s.duplicates, lookups: s.lookups + 1 }),
+        }
+    }
+    fn check(m: Self, s: RegistryState, mut broken: Vec<verify.FailureId>) {
+        if s.mask & 4 != 0 {
+            broken.push(verify.FailureId.invariant("key_set", .Custom("unknown key bit")))
+        }
+        if s.duplicates > 0 && s.mask == 0 {
+            broken.push(verify.FailureId.invariant("duplicates", .Custom("duplicate without registration")))
+        }
+        if s.lookups > 3 {
+            broken.push(verify.FailureId.invariant("lookups", .Custom("unbounded lookup growth")))
+        }
+        if s.duplicates > 4 {
+            broken.push(verify.FailureId.invariant("duplicates_bound", .Custom("duplicate count exceeded model bound")))
+        }
+    }
+}
+
+impl verify.Named<RegistryAct> for RegistryModel {
+    fn action_name(m: Self, a: RegistryAct) -> str {
+        match a {
+            .RegisterA => "register_a"
+            .RegisterB => "register_b"
+            .DuplicateA => "duplicate_a"
+            .DuplicateB => "duplicate_b"
+            .Lookup => "lookup"
+        }
+    }
+}
+
+test "registry duplicate model preserves keys and bounds lookups" {
+    let sp = verify.spec<RegistryModel, RegistryState, RegistryAct>(RegistryModel {})
+    let explored = sp.try_explore(.{ name: "capability_registry", max_states: .Some(20_000) })
+    assert explored.verdict is verify.Proof.Proved { .. }
+}

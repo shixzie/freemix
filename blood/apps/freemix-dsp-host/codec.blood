@@ -1,0 +1,1196 @@
+namespace freemix_dsp_host_main
+
+// Binary control/data wire protocol for the FreeMix DSP host child process.
+//
+// The reference `apps/freemix-dsp-host` process speaks a line-oriented control
+// protocol (`ping`, `status`, `bypass on|off`, `shutdown`) and the
+// `fm-dsp-host` crate models interleaved f32 sample blocks with one-block
+// latency.  This binary wire format carries that same contract over stdio:
+//
+//   frame header (17 bytes, little endian):
+//     0..4   magic "FMDH" (0x46 0x4D 0x44 0x48)
+//     4      protocol version (1)
+//     5..13  message id (u64)
+//     13..17 payload length (u32)
+//     17..   payload bytes
+//
+//   payload = 1-byte message tag + variant body.  All sample values are
+//   interleaved f32 IEEE-754 little-endian bit patterns (`f32.to_bits()`),
+//   matching `fm-dsp-host`'s `BlockFormat { sample_rate_hz, channels, frames }`
+//   interleaved sample convention.
+
+/// Longest accepted control header, matching the plugin child IPC header size.
+pub const DSP_WIRE_HEADER_BYTES: u64 = 17
+/// Magic bytes "FMDH".
+pub const DSP_WIRE_MAGIC_0: u8 = 0x46
+pub const DSP_WIRE_MAGIC_1: u8 = 0x4D
+pub const DSP_WIRE_MAGIC_2: u8 = 0x44
+pub const DSP_WIRE_MAGIC_3: u8 = 0x48
+/// Wire protocol version.
+pub const DSP_WIRE_VERSION: u8 = 1
+/// Default decoder payload ceiling (covers 8192 frames x 64 channels x 4 bytes).
+pub const DSP_WIRE_DEFAULT_MAX_PAYLOAD_BYTES: u64 = 4 * 1024 * 1024
+/// Hard payload ceiling aligned with the plugin IPC hard message limit.
+pub const DSP_WIRE_HARD_MAX_PAYLOAD_BYTES: u64 = freemix.plugins.IPC_HARD_MAX_MESSAGE_BYTES + 128
+
+/// Request payload tags.
+pub const DSP_TAG_CONFIGURE: u8 = 1
+pub const DSP_TAG_SET_SLOT: u8 = 2
+pub const DSP_TAG_SET_PARAM: u8 = 3
+pub const DSP_TAG_PROCESS: u8 = 4
+pub const DSP_TAG_BYPASS: u8 = 5
+pub const DSP_TAG_SET_SLOT_BYPASS: u8 = 6
+pub const DSP_TAG_RESET: u8 = 7
+pub const DSP_TAG_RECOVER: u8 = 8
+pub const DSP_TAG_PING: u8 = 9
+pub const DSP_TAG_STATUS: u8 = 10
+pub const DSP_TAG_QUIT: u8 = 11
+pub const DSP_TAG_SET_SLOT_ENABLED: u8 = 12
+
+/// Reply payload tags (high bit set so request and reply frames are
+/// self-identifying).
+pub const DSP_REPLY_CONFIGURED: u8 = 0x81
+pub const DSP_REPLY_SLOT_SET: u8 = 0x82
+pub const DSP_REPLY_PARAM_SET: u8 = 0x83
+pub const DSP_REPLY_BLOCK: u8 = 0x84
+pub const DSP_REPLY_BYPASSED: u8 = 0x85
+pub const DSP_REPLY_SLOT_BYPASS_SET: u8 = 0x86
+pub const DSP_REPLY_RESET_COMPLETE: u8 = 0x87
+pub const DSP_REPLY_RECOVERED: u8 = 0x88
+pub const DSP_REPLY_PONG: u8 = 0x89
+pub const DSP_REPLY_STATUS: u8 = 0x8A
+pub const DSP_REPLY_QUIT_ACCEPTED: u8 = 0x8B
+pub const DSP_REPLY_ERROR: u8 = 0x8C
+
+/// Slot plugin kind wire tags.
+pub const DSP_SLOT_GAIN_TRIM: u8 = 1
+pub const DSP_SLOT_POLARITY: u8 = 2
+pub const DSP_SLOT_CLIP_CEILING: u8 = 3
+
+/// Parameter wire tags.
+pub const DSP_PARAM_GAIN_MILLIDB: u8 = 1
+pub const DSP_PARAM_CEILING_MILLIDB: u8 = 2
+
+/// Bypass reason wire tags (0 = none).
+pub const DSP_BYPASS_NONE: u8 = 0
+pub const DSP_BYPASS_MANUAL: u8 = 1
+pub const DSP_BYPASS_DEADLINE: u8 = 2
+
+/// Plugin health wire tags, matching `fm_dsp_host::PluginHealth`.
+pub const DSP_HEALTH_ACTIVE: u8 = 0
+pub const DSP_HEALTH_MANUALLY_BYPASSED: u8 = 1
+pub const DSP_HEALTH_TIMED_OUT: u8 = 2
+pub const DSP_HEALTH_CRASHED: u8 = 3
+
+/// Lifecycle wire tags, matching `apps/freemix-dsp-host::Lifecycle`.
+pub const DSP_LIFECYCLE_CONFIGURED: u8 = 0
+pub const DSP_LIFECYCLE_RUNNING: u8 = 1
+pub const DSP_LIFECYCLE_STOPPING: u8 = 2
+pub const DSP_LIFECYCLE_STOPPED: u8 = 3
+
+/// Wire/host error codes carried by `DspHostReply::Error`.
+pub const DSP_HOST_ERR_PROTOCOL: u16 = 1
+pub const DSP_HOST_ERR_UNKNOWN_MESSAGE: u16 = 3
+pub const DSP_HOST_ERR_MALFORMED: u16 = 4
+pub const DSP_HOST_ERR_INVALID_CONFIG: u16 = 5
+pub const DSP_HOST_ERR_NOT_RUNNING: u16 = 6
+pub const DSP_HOST_ERR_ALREADY_CONFIGURED: u16 = 7
+pub const DSP_HOST_ERR_UNKNOWN_SLOT: u16 = 8
+pub const DSP_HOST_ERR_SLOT_LIMIT: u16 = 9
+pub const DSP_HOST_ERR_DUPLICATE_SLOT: u16 = 10
+pub const DSP_HOST_ERR_WRONG_PARAM: u16 = 11
+pub const DSP_HOST_ERR_BLOCK_SIZE: u16 = 12
+pub const DSP_HOST_ERR_NON_FINITE: u16 = 13
+pub const DSP_HOST_ERR_AUDIO: u16 = 14
+pub const DSP_HOST_ERR_INVALID_STATE: u16 = 15
+pub const DSP_HOST_ERR_FRAME_TOO_LARGE: u16 = 16
+
+/// Frame or payload codec failure.  All decode paths return this typed error
+/// instead of trapping on corrupt bytes.
+@derive(Eq, Show)
+pub enum DspWireError {
+    BadMagic
+    UnsupportedVersion { version: u32 }
+    FrameTooLarge { size: u64, maximum: u64 }
+    Incomplete
+    TrailingBytes { trailing: u64 }
+    UnknownTag { tag: u32 }
+    UnknownSlotKind { tag: u32 }
+    UnknownParamKind { tag: u32 }
+    MalformedPayload { detail: str }
+}
+
+pub fn DspWireError.message(error: DspWireError) -> str {
+    match error {
+        .BadMagic => "bad frame magic".clone(),
+        .UnsupportedVersion { version } => "unsupported protocol version ${version}",
+        .FrameTooLarge { size, maximum } => "frame payload ${size} exceeds maximum ${maximum}",
+        .Incomplete => "incomplete frame".clone(),
+        .TrailingBytes { trailing } => "frame has ${trailing} trailing bytes",
+        .UnknownTag { tag } => "unknown message tag ${tag}",
+        .UnknownSlotKind { tag } => "unknown slot kind tag ${tag}",
+        .UnknownParamKind { tag } => "unknown parameter tag ${tag}",
+        .MalformedPayload { detail } => "malformed payload: ${detail}",
+    }
+}
+
+/// Observable host lifecycle, matching `apps/freemix-dsp-host::Lifecycle`.
+@derive(Copy, Eq, Show)
+pub enum DspHostLifecycle {
+    Configured
+    Running
+    Stopping
+    Stopped
+}
+
+/// One parameter update for a slot.
+@derive(Copy, Eq, Show)
+pub enum DspHostParam {
+    GainMillidb { value: i64 }
+    CeilingMillidb { value: i64 }
+}
+
+pub fn DspHostParam.tag(param: DspHostParam) -> u8 {
+    match param {
+        .GainMillidb { .. } => DSP_PARAM_GAIN_MILLIDB
+        .CeilingMillidb { .. } => DSP_PARAM_CEILING_MILLIDB
+    }
+}
+
+pub fn DspHostParam.value(param: DspHostParam) -> i64 {
+    match param {
+        .GainMillidb { value } => value
+        .CeilingMillidb { value } => value
+    }
+}
+
+/// Request message from the supervisor to the DSP host child.
+@derive(Eq, Show)
+pub enum DspHostMessage {
+    Configure {
+        sample_rate_hz: u64,
+        channels: u64,
+        block_frames: u64,
+        deadline_micros: u64,
+        misses_before_bypass: u64,
+        bypass_ramp_frames: u64,
+    }
+    SetSlot {
+        id: u64,
+        kind: freemix.audio.HostPluginKind,
+        latency_frames: u64,
+        cost_micros: u64,
+    }
+    SetParam {
+        id: u64,
+        param: DspHostParam,
+    }
+    Process {
+        samples: Vec<f32>,
+    }
+    Bypass {
+        enabled: bool,
+    }
+    SetSlotBypass {
+        id: u64,
+        bypassed: bool,
+    }
+    SetSlotEnabled {
+        id: u64,
+        enabled: bool,
+    }
+    Reset
+    Recover {
+        slot_id: Option<u64>,
+    }
+    Ping
+    Status
+    Quit
+}
+
+/// Snapshot of one slot's runtime health (mirrors `fm_dsp_host::PluginStatus`).
+@derive(Copy, Eq, Show)
+pub struct DspHostSlotStatus {
+    pub id: u64,
+    pub health: freemix.audio.HostPluginHealth,
+    pub substitutions: u64,
+}
+
+/// Snapshot of the DSP host session (mirrors `StatusRecord` plus host format).
+@derive(Eq, Show)
+pub struct DspHostStatus {
+    pub lifecycle: DspHostLifecycle,
+    pub configured: bool,
+    pub bypass_reason: Option<freemix.audio.BypassReason>,
+    pub sample_rate_hz: u64,
+    pub channels: u64,
+    pub block_frames: u64,
+    pub deadline_micros: u64,
+    pub misses_before_bypass: u64,
+    pub bypass_ramp_frames: u64,
+    pub heartbeat_count: u64,
+    pub block_count: u64,
+    pub frames_in: u64,
+    pub frames_out: u64,
+    pub missed_deadline_count: u64,
+    pub consecutive_deadline_misses: u64,
+    pub bypass_events: u64,
+    pub substitutions: u64,
+    pub latency_frames: u64,
+    pub latency_samples: u64,
+    pub wet_gain_millionths: i64,
+    pub protocol_errors: u64,
+    pub slots: Vec<DspHostSlotStatus>,
+}
+
+/// Reply message from the DSP host child to the supervisor.
+@derive(Eq, Show)
+pub enum DspHostReply {
+    Configured {
+        sample_rate_hz: u64,
+        channels: u64,
+        block_frames: u64,
+        deadline_micros: u64,
+        misses_before_bypass: u64,
+        bypass_ramp_frames: u64,
+        slot_count: u64,
+        latency_samples: u64,
+    }
+    SlotSet {
+        id: u64,
+        slot_count: u64,
+    }
+    ParamSet {
+        id: u64,
+        param: DspHostParam,
+    }
+    Block {
+        samples: Vec<f32>,
+        report: freemix.audio.HostBlockReport,
+    }
+    Bypassed {
+        enabled: bool,
+        bypass_reason: Option<freemix.audio.BypassReason>,
+    }
+    SlotBypassSet {
+        id: u64,
+        bypassed: bool,
+        health: Option<freemix.audio.HostPluginHealth>,
+    }
+    ResetComplete {
+        lifecycle: DspHostLifecycle,
+        latency_samples: u64,
+    }
+    Recovered {
+        slot_id: Option<u64>,
+        restored_count: u64,
+        bypass_reason: Option<freemix.audio.BypassReason>,
+    }
+    Pong {
+        heartbeat: u64,
+    }
+    Status {
+        status: DspHostStatus,
+    }
+    QuitAccepted {
+        lifecycle: DspHostLifecycle,
+    }
+    Error {
+        code: u16,
+        detail: str,
+    }
+}
+
+pub fn DspHostLifecycle.tag(lifecycle: DspHostLifecycle) -> u8 {
+    match lifecycle {
+        .Configured => DSP_LIFECYCLE_CONFIGURED,
+        .Running => DSP_LIFECYCLE_RUNNING,
+        .Stopping => DSP_LIFECYCLE_STOPPING,
+        .Stopped => DSP_LIFECYCLE_STOPPED,
+    }
+}
+
+pub fn dsp_lifecycle_from_tag(tag: u8) -> DspHostLifecycle fails { DspWireError } {
+    match tag {
+        DSP_LIFECYCLE_CONFIGURED => .Configured
+        DSP_LIFECYCLE_RUNNING => .Running
+        DSP_LIFECYCLE_STOPPING => .Stopping
+        DSP_LIFECYCLE_STOPPED => .Stopped
+        _ => fail DspWireError.MalformedPayload { detail: "unknown lifecycle tag" },
+    }
+}
+
+pub fn dsp_bypass_from_tag(tag: u8) -> Option<freemix.audio.BypassReason> fails { DspWireError } {
+    match tag {
+        DSP_BYPASS_NONE => .None
+        DSP_BYPASS_MANUAL => .Some(.Manual)
+        DSP_BYPASS_DEADLINE => .Some(.Deadline)
+        _ => fail DspWireError.MalformedPayload { detail: "unknown bypass reason tag" },
+    }
+}
+
+pub fn dsp_bypass_tag(reason: Option<freemix.audio.BypassReason>) -> u8 {
+    match reason {
+        .None => DSP_BYPASS_NONE
+        .Some(.Manual) => DSP_BYPASS_MANUAL
+        .Some(.Deadline) => DSP_BYPASS_DEADLINE,
+    }
+}
+
+pub fn dsp_health_tag(health: freemix.audio.HostPluginHealth) -> u8 {
+    match health {
+        .Active => DSP_HEALTH_ACTIVE,
+        .ManuallyBypassed => DSP_HEALTH_MANUALLY_BYPASSED,
+        .TimedOut => DSP_HEALTH_TIMED_OUT,
+        .Crashed => DSP_HEALTH_CRASHED,
+    }
+}
+
+pub fn dsp_health_from_tag(tag: u8) -> freemix.audio.HostPluginHealth fails { DspWireError } {
+    match tag {
+        DSP_HEALTH_ACTIVE => .Active
+        DSP_HEALTH_MANUALLY_BYPASSED => .ManuallyBypassed
+        DSP_HEALTH_TIMED_OUT => .TimedOut
+        DSP_HEALTH_CRASHED => .Crashed
+        _ => fail DspWireError.MalformedPayload { detail: "unknown health tag" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primitive encode helpers
+// ---------------------------------------------------------------------------
+
+priv fn push_bool(mut b: std.bytes.Bytes, value: bool) {
+    b.push_byte(if value { 1 } else { 0 })
+}
+
+priv fn push_opt_u64(mut b: std.bytes.Bytes, value: Option<u64>) {
+    match value {
+        .None => b.push_byte(0),
+        .Some(v) => {
+            b.push_byte(1)
+            b.push_u64_le(v)
+        },
+    }
+}
+
+
+priv fn push_i64_le(mut b: std.bytes.Bytes, value: i64) {
+    b.push_u64_le(value.to_u64())
+}
+
+priv fn push_slot_kind(mut b: std.bytes.Bytes, kind: freemix.audio.HostPluginKind) {
+    match kind {
+        .GainTrim { gain_millidb } => {
+            b.push_byte(DSP_SLOT_GAIN_TRIM)
+            push_i64_le(mut b, gain_millidb)
+        },
+        .Polarity => b.push_byte(DSP_SLOT_POLARITY),
+        .ClipCeiling { ceiling_millidb } => {
+            b.push_byte(DSP_SLOT_CLIP_CEILING)
+            push_i64_le(mut b, ceiling_millidb)
+        },
+    }
+}
+
+priv fn push_param(mut b: std.bytes.Bytes, param: DspHostParam) {
+    b.push_byte(param.tag())
+    push_i64_le(mut b, param.value())
+}
+
+priv fn push_report(mut b: std.bytes.Bytes, report: freemix.audio.HostBlockReport) {
+    b.push_u64_le(report.input_sequence)
+    b.push_u64_le(report.output_sequence)
+    push_bool(mut b, report.has_output)
+    b.push_u64_le(report.elapsed_micros)
+    b.push_u64_le(report.deadline_micros)
+    push_bool(mut b, report.deadline_missed)
+    b.push_u64_le(report.consecutive_deadline_misses)
+    b.push_u64_le(report.total_deadline_misses)
+    b.push_u64_le(report.substitutions)
+    b.push_byte(dsp_bypass_tag(report.bypass_reason))
+    push_i64_le(mut b, report.wet_gain_millionths)
+}
+
+priv fn push_samples(mut b: std.bytes.Bytes, samples: [f32]) {
+    b.push_u32_le(samples.len().to_u32())
+    let i: u64 = 0
+    while i < samples.len() {
+        b.push_u32_le(samples[i].to_bits())
+        i += 1
+    }
+}
+
+priv fn push_status(mut b: std.bytes.Bytes, status: DspHostStatus) {
+    b.push_byte(status.lifecycle.tag())
+    push_bool(mut b, status.configured)
+    b.push_byte(dsp_bypass_tag(status.bypass_reason))
+    b.push_u64_le(status.sample_rate_hz)
+    b.push_u64_le(status.channels)
+    b.push_u64_le(status.block_frames)
+    b.push_u64_le(status.deadline_micros)
+    b.push_u64_le(status.misses_before_bypass)
+    b.push_u64_le(status.bypass_ramp_frames)
+    b.push_u64_le(status.heartbeat_count)
+    b.push_u64_le(status.block_count)
+    b.push_u64_le(status.frames_in)
+    b.push_u64_le(status.frames_out)
+    b.push_u64_le(status.missed_deadline_count)
+    b.push_u64_le(status.consecutive_deadline_misses)
+    b.push_u64_le(status.bypass_events)
+    b.push_u64_le(status.substitutions)
+    b.push_u64_le(status.latency_frames)
+    b.push_u64_le(status.latency_samples)
+    push_i64_le(mut b, status.wet_gain_millionths)
+    b.push_u64_le(status.protocol_errors)
+    b.push_u32_le(status.slots.len().to_u32())
+    let i: u64 = 0
+    while i < status.slots.len() {
+        let slot = status.slots[i]
+        b.push_u64_le(slot.id)
+        b.push_byte(dsp_health_tag(slot.health))
+        b.push_u64_le(slot.substitutions)
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request payload encoding/decoding
+// ---------------------------------------------------------------------------
+
+/// Encodes one request payload (tag + body) without the frame header.
+pub fn encode_dsp_payload(message: DspHostMessage) -> Vec<u8> fails { DspWireError } {
+    let out = std.bytes.Bytes.new()
+    match message {
+        .Configure {
+            sample_rate_hz,
+            channels,
+            block_frames,
+            deadline_micros,
+            misses_before_bypass,
+            bypass_ramp_frames,
+        } => {
+            out.push_byte(DSP_TAG_CONFIGURE)
+            out.push_u64_le(sample_rate_hz)
+            out.push_u64_le(channels)
+            out.push_u64_le(block_frames)
+            out.push_u64_le(deadline_micros)
+            out.push_u64_le(misses_before_bypass)
+            out.push_u64_le(bypass_ramp_frames)
+        },
+        .SetSlot { id, kind, latency_frames, cost_micros } => {
+            out.push_byte(DSP_TAG_SET_SLOT)
+            out.push_u64_le(id)
+            push_slot_kind(mut out, kind)
+            out.push_u64_le(latency_frames)
+            out.push_u64_le(cost_micros)
+        },
+        .SetParam { id, param } => {
+            out.push_byte(DSP_TAG_SET_PARAM)
+            out.push_u64_le(id)
+            push_param(mut out, param)
+        },
+        .Process { samples } => {
+            out.push_byte(DSP_TAG_PROCESS)
+            push_samples(mut out, samples)
+        },
+        .Bypass { enabled } => {
+            out.push_byte(DSP_TAG_BYPASS)
+            push_bool(mut out, enabled)
+        },
+        .SetSlotBypass { id, bypassed } => {
+            out.push_byte(DSP_TAG_SET_SLOT_BYPASS)
+            out.push_u64_le(id)
+            push_bool(mut out, bypassed)
+        },
+        .SetSlotEnabled { id, enabled } => {
+            out.push_byte(DSP_TAG_SET_SLOT_ENABLED)
+            out.push_u64_le(id)
+            push_bool(mut out, enabled)
+        },
+        .Reset => out.push_byte(DSP_TAG_RESET),
+        .Recover { slot_id } => {
+            out.push_byte(DSP_TAG_RECOVER)
+            push_opt_u64(mut out, slot_id)
+        },
+        .Ping => out.push_byte(DSP_TAG_PING),
+        .Status => out.push_byte(DSP_TAG_STATUS),
+        .Quit => out.push_byte(DSP_TAG_QUIT),
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn require_min(bytes: [u8], minimum: u64) -> () fails { DspWireError } {
+    if bytes.len() < minimum {
+        fail DspWireError.MalformedPayload { detail: "truncated payload".clone() }
+    }
+}
+
+priv fn require_len(bytes: [u8], expected: u64) -> () fails { DspWireError } {
+    if bytes.len() != expected {
+        if bytes.len() < expected {
+            fail DspWireError.MalformedPayload { detail: "truncated payload".clone() }
+        }
+        fail DspWireError.MalformedPayload { detail: "unexpected trailing payload bytes".clone() }
+    }
+}
+
+priv fn load_bool(bytes: [u8], at: u64) -> bool fails { DspWireError } {
+    require_min(bytes, at + 1)?
+    let raw = bytes[at]
+    if raw == 0 { return false }
+    if raw == 1 { return true }
+    fail DspWireError.MalformedPayload { detail: "boolean byte is not 0 or 1".clone() }
+}
+
+priv fn load_i64_le(bytes: [u8], at: u64) -> i64 fails { DspWireError } {
+    require_min(bytes, at + 8)?
+    std.bytes.load_u64_le(bytes, at).to_i64()
+}
+
+priv fn load_slot_kind(bytes: [u8], at: u64) -> (freemix.audio.HostPluginKind, u64) fails { DspWireError } {
+    require_min(bytes, at + 1)?
+    let tag = bytes[at].to_u32()
+    if tag == DSP_SLOT_GAIN_TRIM.to_u32() {
+        let value = load_i64_le(bytes, at + 1)?
+        return (.GainTrim { gain_millidb: value }, at + 9)
+    }
+    if tag == DSP_SLOT_POLARITY.to_u32() {
+        return (.Polarity, at + 1)
+    }
+    if tag == DSP_SLOT_CLIP_CEILING.to_u32() {
+        let value = load_i64_le(bytes, at + 1)?
+        return (.ClipCeiling { ceiling_millidb: value }, at + 9)
+    }
+    fail DspWireError.UnknownSlotKind { tag }
+}
+
+priv fn load_param(bytes: [u8], at: u64) -> (DspHostParam, u64) fails { DspWireError } {
+    require_min(bytes, at + 1)?
+    let tag = bytes[at].to_u32()
+    if tag == DSP_PARAM_GAIN_MILLIDB.to_u32() {
+        let value = load_i64_le(bytes, at + 1)?
+        return (.GainMillidb { value }, at + 9)
+    }
+    if tag == DSP_PARAM_CEILING_MILLIDB.to_u32() {
+        let value = load_i64_le(bytes, at + 1)?
+        return (.CeilingMillidb { value }, at + 9)
+    }
+    fail DspWireError.UnknownParamKind { tag }
+}
+
+priv fn load_samples(bytes: [u8], at: u64) -> (Vec<f32>, u64) fails { DspWireError } {
+    require_min(bytes, at + 4)?
+    let count = std.bytes.load_u32_le(bytes, at).to_u64()
+    if count > (DSP_WIRE_HARD_MAX_PAYLOAD_BYTES / 4) {
+        fail DspWireError.FrameTooLarge { size: count * 4, maximum: DSP_WIRE_HARD_MAX_PAYLOAD_BYTES }
+    }
+    let needed = 4 + count * 4
+    require_min(bytes, at + needed)?
+    let out: Vec<f32> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        let bits = std.bytes.load_u32_le(bytes, at + 4 + i * 4)
+        out.push(std.f32.from_bits(bits))
+        i += 1
+    }
+    (out, at + needed)
+}
+
+/// Decodes one request payload into a `DspHostMessage`.
+pub fn decode_dsp_payload(payload: [u8]) -> DspHostMessage fails { DspWireError } {
+    require_min(payload, 1)?
+    let tag = payload[0].to_u32()
+    if tag == DSP_TAG_CONFIGURE.to_u32() {
+        require_len(payload, 1 + 48)?
+        return .Configure {
+            sample_rate_hz: std.bytes.load_u64_le(payload, 1),
+            channels: std.bytes.load_u64_le(payload, 9),
+            block_frames: std.bytes.load_u64_le(payload, 17),
+            deadline_micros: std.bytes.load_u64_le(payload, 25),
+            misses_before_bypass: std.bytes.load_u64_le(payload, 33),
+            bypass_ramp_frames: std.bytes.load_u64_le(payload, 41),
+        }
+    }
+    if tag == DSP_TAG_SET_SLOT.to_u32() {
+        require_min(payload, 1 + 8 + 1)?
+        let id = std.bytes.load_u64_le(payload, 1)
+        let kind_parsed = load_slot_kind(payload, 9)?
+        let kind = kind_parsed.0
+        let cursor = kind_parsed.1
+        require_min(payload, cursor + 16)?
+        let latency_frames = std.bytes.load_u64_le(payload, cursor)
+        let cost_micros = std.bytes.load_u64_le(payload, cursor + 8)
+        require_len(payload, cursor + 16)?
+        return .SetSlot { id, kind, latency_frames, cost_micros }
+    }
+    if tag == DSP_TAG_SET_PARAM.to_u32() {
+        require_min(payload, 1 + 8 + 1)?
+        let id = std.bytes.load_u64_le(payload, 1)
+        let parsed = load_param(payload, 9)?
+        let param = parsed.0
+        let cursor = parsed.1
+        require_len(payload, cursor)?
+        return .SetParam { id, param }
+    }
+    if tag == DSP_TAG_PROCESS.to_u32() {
+        let parsed = load_samples(payload, 1)?
+        let samples = parsed.0
+        let cursor = parsed.1
+        require_len(payload, cursor)?
+        return .Process { samples }
+    }
+    if tag == DSP_TAG_BYPASS.to_u32() {
+        require_len(payload, 2)?
+        return .Bypass { enabled: load_bool(payload, 1)? }
+    }
+    if tag == DSP_TAG_SET_SLOT_BYPASS.to_u32() {
+        require_len(payload, 10)?
+        let id = std.bytes.load_u64_le(payload, 1)
+        let bypassed = load_bool(payload, 9)?
+        return .SetSlotBypass { id, bypassed }
+    }
+    if tag == DSP_TAG_SET_SLOT_ENABLED.to_u32() {
+        require_len(payload, 10)?
+        let id = std.bytes.load_u64_le(payload, 1)
+        let enabled = load_bool(payload, 9)?
+        return .SetSlotEnabled { id, enabled }
+    }
+    if tag == DSP_TAG_RESET.to_u32() {
+        require_len(payload, 1)?
+        return .Reset
+    }
+    if tag == DSP_TAG_RECOVER.to_u32() {
+        require_min(payload, 2)?
+        let present = payload[1]
+        if present == 0 {
+            require_len(payload, 2)?
+            return .Recover { slot_id: .None }
+        }
+        if present == 1 {
+            require_len(payload, 10)?
+            return .Recover { slot_id: .Some(std.bytes.load_u64_le(payload, 2)) }
+        }
+        fail DspWireError.MalformedPayload { detail: "recover presence byte is not 0 or 1".clone() }
+    }
+    if tag == DSP_TAG_PING.to_u32() {
+        require_len(payload, 1)?
+        return .Ping
+    }
+    if tag == DSP_TAG_STATUS.to_u32() {
+        require_len(payload, 1)?
+        return .Status
+    }
+    if tag == DSP_TAG_QUIT.to_u32() {
+        require_len(payload, 1)?
+        return .Quit
+    }
+    fail DspWireError.UnknownTag { tag }
+}
+
+// ---------------------------------------------------------------------------
+// Reply payload encoding/decoding
+// ---------------------------------------------------------------------------
+
+/// Encodes one reply payload (tag + body) without the frame header.
+pub fn encode_dsp_reply_payload(reply: DspHostReply) -> Vec<u8> fails { DspWireError } {
+    let out = std.bytes.Bytes.new()
+    match reply {
+        .Configured {
+            sample_rate_hz,
+            channels,
+            block_frames,
+            deadline_micros,
+            misses_before_bypass,
+            bypass_ramp_frames,
+            slot_count,
+            latency_samples,
+        } => {
+            out.push_byte(DSP_REPLY_CONFIGURED)
+            out.push_u64_le(sample_rate_hz)
+            out.push_u64_le(channels)
+            out.push_u64_le(block_frames)
+            out.push_u64_le(deadline_micros)
+            out.push_u64_le(misses_before_bypass)
+            out.push_u64_le(bypass_ramp_frames)
+            out.push_u64_le(slot_count)
+            out.push_u64_le(latency_samples)
+        },
+        .SlotSet { id, slot_count } => {
+            out.push_byte(DSP_REPLY_SLOT_SET)
+            out.push_u64_le(id)
+            out.push_u64_le(slot_count)
+        },
+        .ParamSet { id, param } => {
+            out.push_byte(DSP_REPLY_PARAM_SET)
+            out.push_u64_le(id)
+            push_param(mut out, param)
+        },
+        .Block { samples, report } => {
+            out.push_byte(DSP_REPLY_BLOCK)
+            push_samples(mut out, samples)
+            push_report(mut out, report)
+        },
+        .Bypassed { enabled, bypass_reason } => {
+            out.push_byte(DSP_REPLY_BYPASSED)
+            push_bool(mut out, enabled)
+            out.push_byte(dsp_bypass_tag(bypass_reason))
+        },
+        .SlotBypassSet { id, bypassed, health } => {
+            out.push_byte(DSP_REPLY_SLOT_BYPASS_SET)
+            out.push_u64_le(id)
+            push_bool(mut out, bypassed)
+            match health {
+                .None => out.push_byte(0),
+                .Some(h) => {
+                    out.push_byte(1)
+                    out.push_byte(dsp_health_tag(h))
+                },
+            }
+        },
+        .ResetComplete { lifecycle, latency_samples } => {
+            out.push_byte(DSP_REPLY_RESET_COMPLETE)
+            out.push_byte(lifecycle.tag())
+            out.push_u64_le(latency_samples)
+        },
+        .Recovered { slot_id, restored_count, bypass_reason } => {
+            out.push_byte(DSP_REPLY_RECOVERED)
+            push_opt_u64(mut out, slot_id)
+            out.push_u64_le(restored_count)
+            out.push_byte(dsp_bypass_tag(bypass_reason))
+        },
+        .Pong { heartbeat } => {
+            out.push_byte(DSP_REPLY_PONG)
+            out.push_u64_le(heartbeat)
+        },
+        .Status { status } => {
+            out.push_byte(DSP_REPLY_STATUS)
+            push_status(mut out, status)
+        },
+        .QuitAccepted { lifecycle } => {
+            out.push_byte(DSP_REPLY_QUIT_ACCEPTED)
+            out.push_byte(lifecycle.tag())
+        },
+        .Error { code, detail } => {
+            out.push_byte(DSP_REPLY_ERROR)
+            out.push_u16_le(code)
+            let bytes = std.bytes.of_str(detail)
+            out.push_u32_le(bytes.len().to_u32())
+            out.push_bytes(bytes)
+        },
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn load_report(bytes: [u8], at: u64) -> (freemix.audio.HostBlockReport, u64) fails { DspWireError } {
+    // 6 u64 fields (48) + 3 bools (3) + bypass tag (1) + wet gain i64 (8)
+    require_min(bytes, at + 67)?
+    let input_sequence = std.bytes.load_u64_le(bytes, at)
+    let output_sequence = std.bytes.load_u64_le(bytes, at + 8)
+    let has_output = load_bool(bytes, at + 16)?
+    let elapsed_micros = std.bytes.load_u64_le(bytes, at + 17)
+    let deadline_micros = std.bytes.load_u64_le(bytes, at + 25)
+    let deadline_missed = load_bool(bytes, at + 33)?
+    let consecutive = std.bytes.load_u64_le(bytes, at + 34)
+    let total = std.bytes.load_u64_le(bytes, at + 42)
+    let substitutions = std.bytes.load_u64_le(bytes, at + 50)
+    let bypass_reason = dsp_bypass_from_tag(bytes[at + 58])?
+    let wet_gain = load_i64_le(bytes, at + 59)?
+    return (freemix.audio.HostBlockReport {
+        input_sequence,
+        output_sequence,
+        has_output,
+        elapsed_micros,
+        deadline_micros,
+        deadline_missed,
+        consecutive_deadline_misses: consecutive,
+        total_deadline_misses: total,
+        substitutions,
+        bypass_reason,
+        wet_gain_millionths: wet_gain,
+    }, at + 67)
+}
+
+priv fn load_status(bytes: [u8], at: u64) -> (DspHostStatus, u64) fails { DspWireError } {
+    // header body: 1+1+1 + 18 u64 + 1 i64 + 1 u64 + 4 count = fixed 163? compute via cursor.
+    require_min(bytes, at + 3)?
+    let lifecycle = dsp_lifecycle_from_tag(bytes[at])?
+    let configured = load_bool(bytes, at + 1)?
+    let bypass_reason = dsp_bypass_from_tag(bytes[at + 2])?
+    let c = at + 3
+    require_min(bytes, c + 148)?
+    let sample_rate_hz = std.bytes.load_u64_le(bytes, c)
+    let channels = std.bytes.load_u64_le(bytes, c + 8)
+    let block_frames = std.bytes.load_u64_le(bytes, c + 16)
+    let deadline_micros = std.bytes.load_u64_le(bytes, c + 24)
+    let misses_before_bypass = std.bytes.load_u64_le(bytes, c + 32)
+    let bypass_ramp_frames = std.bytes.load_u64_le(bytes, c + 40)
+    let heartbeat_count = std.bytes.load_u64_le(bytes, c + 48)
+    let block_count = std.bytes.load_u64_le(bytes, c + 56)
+    let frames_in = std.bytes.load_u64_le(bytes, c + 64)
+    let frames_out = std.bytes.load_u64_le(bytes, c + 72)
+    let missed_deadline_count = std.bytes.load_u64_le(bytes, c + 80)
+    let consecutive_deadline_misses = std.bytes.load_u64_le(bytes, c + 88)
+    let bypass_events = std.bytes.load_u64_le(bytes, c + 96)
+    let substitutions = std.bytes.load_u64_le(bytes, c + 104)
+    let latency_frames = std.bytes.load_u64_le(bytes, c + 112)
+    let latency_samples = std.bytes.load_u64_le(bytes, c + 120)
+    let wet_gain_millionths = load_i64_le(bytes, c + 128)?
+    let protocol_errors = std.bytes.load_u64_le(bytes, c + 136)
+    let slot_count = std.bytes.load_u32_le(bytes, c + 144).to_u64()
+    let cursor = c + 148
+    require_min(bytes, cursor + slot_count * 17)?
+    let slots: Vec<DspHostSlotStatus> = Vec.with_capacity(slot_count)
+    let i: u64 = 0
+    while i < slot_count {
+        let base = cursor + i * 17
+        let id = std.bytes.load_u64_le(bytes, base)
+        let health = dsp_health_from_tag(bytes[base + 8])?
+        let slot_substitutions = std.bytes.load_u64_le(bytes, base + 9)
+        slots.push(DspHostSlotStatus { id, health, substitutions: slot_substitutions })
+        i += 1
+    }
+    return (DspHostStatus {
+        lifecycle,
+        configured,
+        bypass_reason,
+        sample_rate_hz,
+        channels,
+        block_frames,
+        deadline_micros,
+        misses_before_bypass,
+        bypass_ramp_frames,
+        heartbeat_count,
+        block_count,
+        frames_in,
+        frames_out,
+        missed_deadline_count,
+        consecutive_deadline_misses,
+        bypass_events,
+        substitutions,
+        latency_frames,
+        latency_samples,
+        wet_gain_millionths,
+        protocol_errors,
+        slots,
+    }, cursor + slot_count * 17)
+}
+
+/// Decodes one reply payload into a `DspHostReply`.
+pub fn decode_dsp_reply_payload(payload: [u8]) -> DspHostReply fails { DspWireError } {
+    require_min(payload, 1)?
+    let tag = payload[0].to_u32()
+    if tag == DSP_REPLY_CONFIGURED.to_u32() {
+        require_len(payload, 1 + 64)?
+        return .Configured {
+            sample_rate_hz: std.bytes.load_u64_le(payload, 1),
+            channels: std.bytes.load_u64_le(payload, 9),
+            block_frames: std.bytes.load_u64_le(payload, 17),
+            deadline_micros: std.bytes.load_u64_le(payload, 25),
+            misses_before_bypass: std.bytes.load_u64_le(payload, 33),
+            bypass_ramp_frames: std.bytes.load_u64_le(payload, 41),
+            slot_count: std.bytes.load_u64_le(payload, 49),
+            latency_samples: std.bytes.load_u64_le(payload, 57),
+        }
+    }
+    if tag == DSP_REPLY_SLOT_SET.to_u32() {
+        require_len(payload, 1 + 16)?
+        return .SlotSet {
+            id: std.bytes.load_u64_le(payload, 1),
+            slot_count: std.bytes.load_u64_le(payload, 9),
+        }
+    }
+    if tag == DSP_REPLY_PARAM_SET.to_u32() {
+        require_min(payload, 1 + 8 + 1)?
+        let id = std.bytes.load_u64_le(payload, 1)
+        let parsed = load_param(payload, 9)?
+        let param = parsed.0
+        let cursor = parsed.1
+        require_len(payload, cursor)?
+        return .ParamSet { id, param }
+    }
+    if tag == DSP_REPLY_BLOCK.to_u32() {
+        let parsed = load_samples(payload, 1)?
+        let samples = parsed.0
+        let cursor = parsed.1
+        let report_parsed = load_report(payload, cursor)?
+        let report = report_parsed.0
+        let end = report_parsed.1
+        require_len(payload, end)?
+        return .Block { samples, report }
+    }
+    if tag == DSP_REPLY_BYPASSED.to_u32() {
+        require_len(payload, 3)?
+        return .Bypassed {
+            enabled: load_bool(payload, 1)?,
+            bypass_reason: dsp_bypass_from_tag(payload[2])?,
+        }
+    }
+    if tag == DSP_REPLY_SLOT_BYPASS_SET.to_u32() {
+        require_min(payload, 11)?
+        let id = std.bytes.load_u64_le(payload, 1)
+        let bypassed = load_bool(payload, 9)?
+        let presence = payload[10]
+        if presence == 0 {
+            require_len(payload, 11)?
+            return .SlotBypassSet { id, bypassed, health: .None }
+        }
+        if presence == 1 {
+            require_len(payload, 12)?
+            let health = dsp_health_from_tag(payload[11])?
+            return .SlotBypassSet { id, bypassed, health: .Some(health) }
+        }
+        fail DspWireError.MalformedPayload { detail: "slot health presence byte is not 0 or 1".clone() }
+    }
+    if tag == DSP_REPLY_RESET_COMPLETE.to_u32() {
+        require_len(payload, 10)?
+        return .ResetComplete {
+            lifecycle: dsp_lifecycle_from_tag(payload[1])?,
+            latency_samples: std.bytes.load_u64_le(payload, 2),
+        }
+    }
+    if tag == DSP_REPLY_RECOVERED.to_u32() {
+        require_min(payload, 2)?
+        let present = payload[1]
+        let cursor: u64 = 0
+        let slot_id: Option<u64> = .None
+        if present == 0 {
+            cursor = 2
+            slot_id = .None
+        } else if present == 1 {
+            require_min(payload, 10)?
+            cursor = 10
+            slot_id = .Some(std.bytes.load_u64_le(payload, 2))
+        } else {
+            fail DspWireError.MalformedPayload { detail: "recovered presence byte is not 0 or 1".clone() }
+        }
+        require_len(payload, cursor + 9)?
+        let restored = std.bytes.load_u64_le(payload, cursor)
+        let bypass_reason = dsp_bypass_from_tag(payload[cursor + 8])?
+        return .Recovered { slot_id, restored_count: restored, bypass_reason }
+    }
+    if tag == DSP_REPLY_PONG.to_u32() {
+        require_len(payload, 9)?
+        return .Pong { heartbeat: std.bytes.load_u64_le(payload, 1) }
+    }
+    if tag == DSP_REPLY_STATUS.to_u32() {
+        let parsed = load_status(payload, 1)?
+        let status = parsed.0
+        let end = parsed.1
+        require_len(payload, end)?
+        return .Status { status }
+    }
+    if tag == DSP_REPLY_QUIT_ACCEPTED.to_u32() {
+        require_len(payload, 2)?
+        return .QuitAccepted { lifecycle: dsp_lifecycle_from_tag(payload[1])? }
+    }
+    if tag == DSP_REPLY_ERROR.to_u32() {
+        require_min(payload, 7)?
+        let code = std.bytes.load_u16_le(payload, 1)
+        let len = std.bytes.load_u32_le(payload, 3).to_u64()
+        require_len(payload, 7 + len)?
+        let text = try {
+            std.text.from_utf8_slice(payload[7..7 + len])?
+        } catch {
+            std.Malformed { .. } => fail DspWireError.MalformedPayload { detail: "error detail is not utf8".clone() },
+        }
+        return .Error { code, detail: text }
+    }
+    fail DspWireError.UnknownTag { tag }
+}
+
+// ---------------------------------------------------------------------------
+// Frame header encoding/decoding and incremental decoder
+// ---------------------------------------------------------------------------
+
+/// Encodes one payload into a complete framed byte buffer.
+pub fn encode_dsp_frame_bytes(message_id: u64, payload: [u8]) -> Vec<u8> fails { DspWireError } {
+    let size = payload.len()
+    if size > DSP_WIRE_HARD_MAX_PAYLOAD_BYTES {
+        fail DspWireError.FrameTooLarge { size, maximum: DSP_WIRE_HARD_MAX_PAYLOAD_BYTES }
+    }
+    let out = std.bytes.Bytes.with_capacity(DSP_WIRE_HEADER_BYTES + size)
+    out.push_byte(DSP_WIRE_MAGIC_0)
+    out.push_byte(DSP_WIRE_MAGIC_1)
+    out.push_byte(DSP_WIRE_MAGIC_2)
+    out.push_byte(DSP_WIRE_MAGIC_3)
+    out.push_byte(DSP_WIRE_VERSION)
+    out.push_u64_le(message_id)
+    out.push_u32_le(size.to_u32())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes one request message into a complete framed byte buffer.
+pub fn encode_dsp_frame(message_id: u64, message: DspHostMessage) -> Vec<u8> fails { DspWireError } {
+    let payload = encode_dsp_payload(message)?
+    encode_dsp_frame_bytes(message_id, payload)?
+}
+
+/// Encodes one reply message into a complete framed byte buffer.
+pub fn encode_dsp_reply_frame(message_id: u64, reply: DspHostReply) -> Vec<u8> fails { DspWireError } {
+    let payload = encode_dsp_reply_payload(reply)?
+    encode_dsp_frame_bytes(message_id, payload)?
+}
+
+priv fn validate_frame_header(bytes: [u8], max_payload: u64) -> (u64, u64) fails { DspWireError } {
+    if bytes.len() < DSP_WIRE_HEADER_BYTES {
+        fail DspWireError.Incomplete
+    }
+    if bytes[0] != DSP_WIRE_MAGIC_0
+        || bytes[1] != DSP_WIRE_MAGIC_1
+        || bytes[2] != DSP_WIRE_MAGIC_2
+        || bytes[3] != DSP_WIRE_MAGIC_3
+    {
+        fail DspWireError.BadMagic
+    }
+    let version = bytes[4].to_u32()
+    if bytes[4] != DSP_WIRE_VERSION {
+        fail DspWireError.UnsupportedVersion { version }
+    }
+    let id = std.bytes.load_u64_le(bytes, 5)
+    let length = std.bytes.load_u32_le(bytes, 13).to_u64()
+    if length > max_payload {
+        fail DspWireError.FrameTooLarge { size: length, maximum: max_payload }
+    }
+    (id, length)
+}
+
+/// Decodes one complete frame (no trailing bytes) into `(message_id, payload)`.
+pub fn decode_dsp_frame_bytes(bytes: [u8]) -> (u64, Vec<u8>) fails { DspWireError } {
+    let header = validate_frame_header(bytes, DSP_WIRE_HARD_MAX_PAYLOAD_BYTES)?
+    let id = header.0
+    let length = header.1
+    let total = DSP_WIRE_HEADER_BYTES + length
+    if bytes.len() < total {
+        fail DspWireError.Incomplete
+    }
+    if bytes.len() > total {
+        fail DspWireError.TrailingBytes { trailing: bytes.len() - total }
+    }
+    (id, bytes[DSP_WIRE_HEADER_BYTES..total].to_vec())
+}
+
+/// Decodes one complete request frame into `(message_id, message)`.
+pub fn decode_dsp_frame(bytes: [u8]) -> (u64, DspHostMessage) fails { DspWireError } {
+    let frame = decode_dsp_frame_bytes(bytes)?
+    let id = frame.0
+    let payload = frame.1
+    (id, decode_dsp_payload(payload)?)
+}
+
+/// Decodes one complete reply frame into `(message_id, reply)`.
+pub fn decode_dsp_reply_frame(bytes: [u8]) -> (u64, DspHostReply) fails { DspWireError } {
+    let frame = decode_dsp_frame_bytes(bytes)?
+    let id = frame.0
+    let payload = frame.1
+    (id, decode_dsp_reply_payload(payload)?)
+}
+
+/// Incremental decoder outcome for one buffered frame attempt.
+@derive(Eq, Show)
+pub enum DspWireDecodeOutcome {
+    NeedMore
+    Frame { id: u64, payload: Vec<u8> }
+    /// A corrupt header or oversized length was detected.  The decoder clears
+    /// its pending buffer and returns this typed error with the parsed id when
+    /// the header was readable enough to provide one.
+    Failed { id: u64, error: DspWireError }
+}
+
+/// Bounded incremental frame decoder tolerant of arbitrary chunk splits.
+@derive(Eq, Show)
+pub struct DspWireDecoder {
+    max_payload_bytes: u64,
+    pending: Vec<u8>,
+    protocol_errors: u64,
+}
+
+pub fn DspWireDecoder.new(max_payload_bytes: u64) -> DspWireDecoder {
+    let capped = if max_payload_bytes > DSP_WIRE_HARD_MAX_PAYLOAD_BYTES {
+        DSP_WIRE_HARD_MAX_PAYLOAD_BYTES
+    } else {
+        max_payload_bytes
+    }
+    DspWireDecoder { max_payload_bytes: capped, pending: Vec.new(), protocol_errors: 0 }
+}
+
+pub fn DspWireDecoder.default_decoder() -> DspWireDecoder {
+    DspWireDecoder.new(DSP_WIRE_DEFAULT_MAX_PAYLOAD_BYTES)
+}
+
+pub fn DspWireDecoder.max_payload_bytes(d: DspWireDecoder) -> u64 { d.max_payload_bytes }
+pub fn DspWireDecoder.max_frame_bytes(d: DspWireDecoder) -> u64 {
+    DSP_WIRE_HEADER_BYTES + d.max_payload_bytes
+}
+pub fn DspWireDecoder.pending_len(d: DspWireDecoder) -> u64 { d.pending.len() }
+pub fn DspWireDecoder.is_empty(d: DspWireDecoder) -> bool { d.pending.len() == 0 }
+pub fn DspWireDecoder.protocol_errors(d: DspWireDecoder) -> u64 { d.protocol_errors }
+
+pub fn DspWireDecoder.room(d: DspWireDecoder) -> u64 {
+    let cap = DspWireDecoder.max_frame_bytes(d)
+    if d.pending.len() >= cap { 0 } else { cap - d.pending.len() }
+}
+
+pub fn DspWireDecoder.clear(mut d: DspWireDecoder) {
+    d.pending = Vec.new()
+}
+
+/// Appends up to the decoder's bounded capacity.  Callers with arbitrarily
+/// large chunks should feed slices sized to `room()` and drain frames between.
+pub fn DspWireDecoder.push(mut d: DspWireDecoder, bytes: [u8]) -> u64 {
+    let available = DspWireDecoder.room(d)
+    let count = if bytes.len() < available { bytes.len() } else { available }
+    let i: u64 = 0
+    while i < count {
+        d.pending.push(bytes[i])
+        i += 1
+    }
+    count
+}
+
+/// Attempts to decode the next frame from the pending buffer.  On corrupt
+/// input the pending buffer is reset cleanly so a fresh valid frame can be
+/// decoded next; this function never traps on arbitrary bytes.
+pub fn DspWireDecoder.try_next(mut d: DspWireDecoder) -> DspWireDecodeOutcome {
+    if d.pending.len() < DSP_WIRE_HEADER_BYTES {
+        return .NeedMore
+    }
+    if d.pending[0] != DSP_WIRE_MAGIC_0
+        || d.pending[1] != DSP_WIRE_MAGIC_1
+        || d.pending[2] != DSP_WIRE_MAGIC_2
+        || d.pending[3] != DSP_WIRE_MAGIC_3
+    {
+        d.pending = Vec.new()
+        d.protocol_errors += 1
+        return .Failed { id: 0, error: DspWireError.BadMagic }
+    }
+    if d.pending[4] != DSP_WIRE_VERSION {
+        let version = d.pending[4].to_u32()
+        let id = std.bytes.load_u64_le(d.pending.view_of(), 5)
+        d.pending = Vec.new()
+        d.protocol_errors += 1
+        return .Failed { id, error: DspWireError.UnsupportedVersion { version } }
+    }
+    let id = std.bytes.load_u64_le(d.pending.view_of(), 5)
+    let length = std.bytes.load_u32_le(d.pending.view_of(), 13).to_u64()
+    if length > d.max_payload_bytes {
+        d.pending = Vec.new()
+        d.protocol_errors += 1
+        return .Failed {
+            id,
+            error: DspWireError.FrameTooLarge { size: length, maximum: d.max_payload_bytes },
+        }
+    }
+    let total = DSP_WIRE_HEADER_BYTES + length
+    if d.pending.len() < total {
+        return .NeedMore
+    }
+    let payload = d.pending[DSP_WIRE_HEADER_BYTES..total].to_vec()
+    if total == d.pending.len() {
+        d.pending = Vec.new()
+    } else {
+        d.pending = d.pending[total..d.pending.len()].to_vec()
+    }
+    .Frame { id, payload }
+}

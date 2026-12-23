@@ -1,0 +1,509 @@
+namespace freemix.replay
+
+priv fn ctl_cam(v: u64) -> CameraId { CameraId { value: v } }
+priv fn ctl_event_id(v: u64) -> EventId { EventId { value: v } }
+priv fn ctl_seg_id(v: u64) -> SegmentId { SegmentId { value: v } }
+priv fn ctl_root_id(v: u64) -> StorageRootId { StorageRootId { value: v } }
+priv fn ctl_track_id(v: u64) -> MusicTrackId { MusicTrackId { value: v } }
+
+priv fn ctl_event(id: u64, start_ns: i64, end_ns: i64) -> ReplayEvent {
+    let angles: Vec<CameraId> = Vec.new()
+    angles.push(ctl_cam(1))
+    angles.push(ctl_cam(2))
+    ReplayEvent {
+        id: ctl_event_id(id),
+        name: "clip",
+        timeline: TimelineRange { start_ns, end_ns },
+        angles,
+        preferred_angle: ctl_cam(1),
+        tags: Vec.new(),
+        note: "",
+        folders: Vec.new(),
+    }
+}
+
+priv fn ctl_sources() -> SourceCatalog fails { ReplayError } {
+    let sources: Vec<CameraSource> = Vec.new()
+    let i: u64 = 1
+    while i <= 4 {
+        sources.push(CameraSource {
+            id: ctl_cam(i),
+            name: "cam${i}",
+            storage_root_id: ctl_root_id(1),
+            recorder_id: i,
+            clock_domain: 1,
+            audio_channels: 2,
+        })
+        i += 1
+    }
+    SourceCatalog.new(sources)?
+}
+
+priv fn ctl_catalog() -> RollingSegmentCatalog fails { ReplayError } {
+    let catalog = RollingSegmentCatalog.with_cache_duration_ns(60_000_000_000, 10_000_000)
+    RollingSegmentCatalog.add_root(mut catalog, StorageRoot {
+        id: ctl_root_id(1),
+        key: "root",
+        capacity_bytes: 10_000_000,
+    })?
+    let i: u64 = 1
+    while i <= 4 {
+        RollingSegmentCatalog.assign_camera(mut catalog, ctl_cam(i), ctl_root_id(1))?
+        RollingSegmentCatalog.insert_segment(mut catalog, SegmentMetadata {
+            id: ctl_seg_id(i),
+            camera_id: ctl_cam(i),
+            storage_root_id: ctl_root_id(1),
+            source_index: i - 1,
+            track_index: 0,
+            recorder_segment_index: i,
+            start_pts_ns: 0,
+            end_pts_ns: 2_000_000_000,
+            file_key: "cam${i}.mp4",
+            bytes: 100,
+            state: SegmentState.Closed,
+            protections: Vec.new(),
+        })?
+        i += 1
+    }
+    catalog
+}
+
+priv fn ctl_timeline(sources: SourceCatalog) -> SourceTimeline fails { ReplayError } {
+    let timeline = SourceTimeline.new(sources, 1000)
+    let c: u64 = 1
+    while c <= 4 {
+        let _ = SourceTimeline.observe(mut timeline, ctl_cam(c), 0, 1, 0)?
+        if c < 4 {
+            let _ = SourceTimeline.observe(mut timeline, ctl_cam(c), 1_000_000_000, 2, 30)?
+        } else {
+            let _ = SourceTimeline.observe(mut timeline, ctl_cam(c), 900_000_000, 2, 27)?
+        }
+        c += 1
+    }
+    timeline
+}
+
+test "controller mode transitions never strand a channel" {
+    let live_ns: i64 = 10_000_000_000
+    let controller = ReplayController.new()
+    let decks = ReplayDecks.new(ctl_cam(1), ctl_cam(2), live_ns)
+    assert controller.mode == ControllerMode.LivePassthrough
+    assert ReplayController.is_consistent(controller, decks)
+    ReplayController.set_mode(mut controller, ControllerMode.LivePassthrough, mut decks, live_ns)?
+    assert controller.mode == ControllerMode.LivePassthrough
+
+    let refused = try { ReplayController.set_mode(mut controller, ControllerMode.ReplayOutput, mut decks, live_ns)?; false } catch { ControllerError.ProgramNotCued => true, _ => false }
+    assert refused
+    assert controller.mode == ControllerMode.LivePassthrough
+    assert ReplayController.is_consistent(controller, decks)
+
+    let event = ctl_event(1, 0, 1_000_000_000)
+    ReplayDecks.cue_event(mut decks, ReplayChannelId.A, event)
+    ReplayController.set_mode(mut controller, ControllerMode.ReplayOutput, mut decks, live_ns)?
+    assert controller.mode == ControllerMode.ReplayOutput
+    assert ReplayController.is_consistent(controller, decks)
+
+    let preview_refused = try { ReplayController.set_mode(mut controller, ControllerMode.PreviewReplay, mut decks, live_ns)?; false } catch { ControllerError.PreviewNotCued => true, _ => false }
+    assert preview_refused
+    ReplayDecks.cue_event(mut decks, ReplayChannelId.B, event)
+    ReplayController.set_mode(mut controller, ControllerMode.PreviewReplay, mut decks, live_ns)?
+    assert controller.mode == ControllerMode.PreviewReplay
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).mode is ChannelMode.Live
+    assert ReplayDecks.channel(decks, ReplayChannelId.B).mode is ChannelMode.Recorded { .. }
+    assert ReplayController.is_consistent(controller, decks)
+
+    let replay_refused = try { ReplayController.set_mode(mut controller, ControllerMode.ReplayOutput, mut decks, live_ns)?; false } catch { ControllerError.ProgramNotCued => true, _ => false }
+    assert replay_refused
+    assert controller.mode == ControllerMode.PreviewReplay
+
+    ReplayController.set_mode(mut controller, ControllerMode.LivePassthrough, mut decks, live_ns)?
+    assert controller.mode == ControllerMode.LivePassthrough
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).mode is ChannelMode.Live
+    assert ReplayDecks.channel(decks, ReplayChannelId.B).mode is ChannelMode.Live
+    assert ReplayController.is_consistent(controller, decks)
+
+    // Channel assignment swaps to keep roles distinct.
+    let assign = ReplayController.new()
+    ReplayController.assign_program(mut assign, ReplayChannelId.B)
+    assert assign.program == ReplayChannelId.B && assign.preview == ReplayChannelId.A
+    ReplayController.assign_preview(mut assign, ReplayChannelId.B)
+    assert assign.program == ReplayChannelId.A && assign.preview == ReplayChannelId.B
+    assert assign.program != assign.preview
+
+    // Reconciling mode follows channel states canonically.
+    let reconciled = ReplayController.new()
+    let decks2 = ReplayDecks.new(ctl_cam(1), ctl_cam(2), live_ns)
+    ReplayDecks.cue_event(mut decks2, ReplayChannelId.B, event)
+    let mode = ReplayController.reconcile_mode(mut reconciled, decks2)
+    assert mode == ControllerMode.PreviewReplay && reconciled.mode == ControllerMode.PreviewReplay
+    assert ReplayController.is_consistent(reconciled, decks2)
+}
+
+test "controller operator actions update target channel marks and decks" {
+    let live_ns: i64 = 5_000_000_000
+    let controller = ReplayController.new()
+    let decks = ReplayDecks.new(ctl_cam(1), ctl_cam(2), live_ns)
+    let marks = ReplayMarks.new()
+    let events = EventDatabase.new()
+    let event = ctl_event(1, 1_000_000_000, 2_000_000_000)
+    EventDatabase.insert_event(mut events, event)?
+
+    ReplayController.apply_action(mut controller, ControllerAction.MarkIn, mut decks, mut marks, live_ns, 10, events, Option.None)?
+    ReplayController.apply_action(mut controller, ControllerAction.MarkOut, mut decks, mut marks, live_ns, 10, events, Option.None)?
+    assert marks.mark_in_ns is .Some(5_000_000_000) && marks.mark_out_ns is .Some(5_000_000_000)
+
+    ReplayDecks.cue_event(mut decks, ReplayChannelId.A, event)
+    ReplayController.reconcile_mode(mut controller, decks)
+    ReplayController.apply_action(mut controller, ControllerAction.Play(RATE_FORWARD_1X), mut decks, mut marks, live_ns, 10, events, Option.None)?
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).transport == ChannelTransport.Playing
+    ReplayController.apply_action(mut controller, ControllerAction.Shuttle(PlaybackRate.from_milli(500)?), mut decks, mut marks, live_ns, 10, events, Option.None)?
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).transport == ChannelTransport.Shuttle
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).rate.permille == 500
+    ReplayController.apply_action(mut controller, ControllerAction.Pause, mut decks, mut marks, live_ns, 10, events, Option.None)?
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).transport == ChannelTransport.Paused
+
+    ReplayController.apply_action(mut controller, ControllerAction.Jog(2), mut decks, mut marks, live_ns, 10, events, Option.None)?
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).cursor_ns == 1_000_000_020
+    let bad_jog = try { ReplayController.apply_action(mut controller, ControllerAction.Jog(0), mut decks, mut marks, live_ns, 10, events, Option.None)?; false } catch { ControllerError.InvalidJogStep { .. } => true, _ => false }
+    assert bad_jog
+    let too_far = try { ReplayController.apply_action(mut controller, ControllerAction.Jog(101), mut decks, mut marks, live_ns, 10, events, Option.None)?; false } catch { ControllerError.InvalidJogStep { .. } => true, _ => false }
+    assert too_far
+
+    ReplayController.apply_action(mut controller, ControllerAction.SelectAngle(ctl_cam(2)), mut decks, mut marks, live_ns, 10, events, Option.None)?
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).angle == ctl_cam(2)
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).cursor_ns == 1_000_000_020
+    let bad_angle = try { ReplayController.apply_action(mut controller, ControllerAction.SelectAngle(ctl_cam(3)), mut decks, mut marks, live_ns, 10, events, Option.None)?; false } catch { ReplayError.AngleNotInEvent { .. } => true, _ => false }
+    assert bad_angle
+
+    ReplayController.apply_action(mut controller, ControllerAction.SelectChannel(ReplayChannelId.B), mut decks, mut marks, live_ns, 10, events, Option.None)?
+    assert controller.target == ReplayChannelId.B
+    let no_recall = try { ReplayController.apply_action(mut controller, ControllerAction.ToggleLive, mut decks, mut marks, live_ns, 10, events, Option.None)?; false } catch { ControllerError.NothingToRecall => true, _ => false }
+    assert no_recall
+    ReplayController.apply_action(mut controller, ControllerAction.SelectChannel(ReplayChannelId.A), mut decks, mut marks, live_ns, 10, events, Option.Some(ctl_event_id(1)))?
+    ReplayDecks.go_live(mut decks, ReplayChannelId.A, live_ns)
+    ReplayController.reconcile_mode(mut controller, decks)
+    ReplayController.apply_action(mut controller, ControllerAction.ToggleLive, mut decks, mut marks, live_ns, 10, events, Option.Some(ctl_event_id(1)))?
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).mode is ChannelMode.Recorded { .. }
+    ReplayController.apply_action(mut controller, ControllerAction.ToggleLive, mut decks, mut marks, live_ns, 10, events, Option.Some(ctl_event_id(1)))?
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).mode is ChannelMode.Live
+}
+
+test "multiview layouts validate grid and plan synchronized tiles" {
+    let sources = ctl_sources()?
+    let timeline = ctl_timeline(sources)?
+    let catalog = ctl_catalog()?
+    let live_ns: i64 = 1_000_000_000
+    let decks = ReplayDecks.new(ctl_cam(1), ctl_cam(2), live_ns)
+
+    assert try { let _ = MultiviewLayout.new(Vec.new(), Vec.new())?; false } catch { ReplayError.TooManyAngles(_) => true, _ => false }
+    let dup_angles: Vec<CameraId> = Vec.new()
+    dup_angles.push(ctl_cam(1))
+    dup_angles.push(ctl_cam(1))
+    assert try { let _ = MultiviewLayout.new(Vec.new(), dup_angles)?; false } catch { ReplayError.DuplicateCamera { .. } => true, _ => false }
+    let nine_angles: Vec<CameraId> = Vec.new()
+    for i in 1..=9 { nine_angles.push(ctl_cam(i)) }
+    assert try { let _ = MultiviewLayout.quad(nine_angles)?; false } catch { ReplayError.TooManyAngles(_) => true, _ => false }
+
+    let quad_angles: Vec<CameraId> = Vec.new()
+    for i in 1..=4 { quad_angles.push(ctl_cam(i)) }
+    let quad = MultiviewLayout.quad(quad_angles)?
+    assert MultiviewLayout.tile_count(quad) == 4
+    let (rows, columns) = MultiviewLayout.grid(quad)
+    assert rows == 2 && columns == 2
+
+    let channels: Vec<ReplayChannelId> = Vec.new()
+    channels.push(ReplayChannelId.A)
+    channels.push(ReplayChannelId.B)
+    let one_angle: Vec<CameraId> = Vec.new()
+    one_angle.push(ctl_cam(1))
+    let mixed = MultiviewLayout.new(channels, one_angle)?
+    assert MultiviewLayout.tile_count(mixed) == 3
+    let (mrows, mcols) = MultiviewLayout.grid(mixed)
+    assert mrows == 2 && mcols == 2
+    let sources_ordered = MultiviewLayout.tile_sources(mixed)
+    assert sources_ordered.len() == 3
+    match sources_ordered[0] {
+        TileSource.Channel(channel) => assert channel == ReplayChannelId.A,
+        _ => assert false,
+    }
+    match sources_ordered[2] {
+        TileSource.Angle(angle) => assert angle == ctl_cam(1),
+        _ => assert false,
+    }
+
+    let plan = MultiviewLayout.plan(quad, decks, ReplayChannelId.A, live_ns, timeline, catalog, 100_000_000)?
+    assert plan.rows == 2 && plan.columns == 2 && plan.tiles.len() == 4
+    assert plan.driver == ReplayChannelId.A && plan.driver_mode == TileMode.Live
+    assert plan.skew_nanos == 100_000_000 && plan.in_sync
+    assert TileMode.label(plan.driver_mode) == "LIVE"
+    let i: u64 = 0
+    while i < plan.tiles.len() {
+        let tile = plan.tiles[i]
+        assert tile.index == i
+        assert tile.row == i / 2 && tile.column == i % 2
+        assert tile.mode == TileMode.Live
+        let expected_camera = ctl_cam(i + 1)
+        assert tile.frame.camera_id == expected_camera
+        assert tile.frame.target_ns == live_ns
+        i += 1
+    }
+    assert MultiviewPlan.angle_tiles(plan).len() == 4
+    let tight = MultiviewLayout.plan(quad, decks, ReplayChannelId.A, live_ns, timeline, catalog, 50_000_000)?
+    assert !tight.in_sync && tight.skew_nanos == 100_000_000
+
+    // Recorded driver plan marks angle tiles REPLAY and resolves channel tiles individually.
+    let events = EventDatabase.new()
+    let event = ctl_event(1, 0, 2_000_000_000)
+    EventDatabase.insert_event(mut events, event)?
+    let recorded_decks = ReplayDecks.new(ctl_cam(1), ctl_cam(2), live_ns)
+    ReplayDecks.cue_event(mut recorded_decks, ReplayChannelId.A, event)
+    let mixed_plan = MultiviewLayout.plan(mixed, recorded_decks, ReplayChannelId.A, live_ns, timeline, catalog, 100_000_000)?
+    assert mixed_plan.driver_mode == TileMode.Recorded { event_id: ctl_event_id(1) }
+    assert mixed_plan.target_ns == 0
+    assert TileMode.label(mixed_plan.driver_mode) == "REPLAY"
+    match mixed_plan.tiles[0].mode {
+        TileMode.Recorded { event_id } => assert event_id.value == 1,
+        _ => assert false,
+    }
+    match mixed_plan.tiles[1].source {
+        TileSource.Channel(channel) => {
+            assert channel == ReplayChannelId.B
+            assert mixed_plan.tiles[1].frame.live
+            assert mixed_plan.tiles[1].mode == TileMode.Live
+        },
+        _ => assert false,
+    }
+    assert mixed_plan.tiles[2].frame.target_ns == 0
+}
+
+test "music bed places crossingfades and ducking envelope" {
+    let tracks: Vec<MusicTrack> = Vec.new()
+    tracks.push(MusicTrack { id: ctl_track_id(1), duration_samples: 1000 })
+    tracks.push(MusicTrack { id: ctl_track_id(2), duration_samples: 2000 })
+    let ducks: Vec<SampleRange> = Vec.new()
+    ducks.push(SampleRange { start: 1000, end: 2000 })
+    let spec = MusicBedSpec {
+        sample_rate: 48_000,
+        tracks,
+        repeat: BedRepeat.Loop,
+        crossfade_samples: 100,
+        bed_gain: BED_GAIN_UNITY,
+        ducking: Option.Some(DuckingSpec {
+            ducked_gain: BedGain.from_q16(32_768)?,
+            attack_samples: 10,
+            release_samples: 20,
+        }),
+        end_fade_samples: 100,
+    }
+    let plan = MusicBedSpec.plan_samples(spec, 5000, ducks)?
+    assert plan.sample_rate == 48_000 && plan.program_samples == 5000
+    assert plan.entries.len() == 4
+    assert plan.entries[0].output_start == 0 && plan.entries[0].length_samples == 1000
+    assert plan.entries[0].fade_in_samples == 0 && plan.entries[0].fade_out_samples == 100
+    assert plan.entries[1].output_start == 900 && plan.entries[1].length_samples == 2000
+    assert plan.entries[1].fade_in_samples == 100 && plan.entries[1].track.value == 2
+    assert plan.entries[2].output_start == 2800 && plan.entries[2].iteration == 1
+    assert plan.entries[3].output_start == 3700 && plan.entries[3].length_samples == 1300
+    assert MusicBedPlan.bed_end(plan) == 5000
+    assert plan.envelope.len() == 5
+    assert plan.envelope[0].sample == 0 && plan.envelope[0].gain == BED_GAIN_UNITY
+    assert plan.envelope[1].sample == 990 && plan.envelope[1].gain == BED_GAIN_UNITY
+    assert plan.envelope[2].sample == 1000 && plan.envelope[2].gain.q16 == 32_768
+    assert plan.envelope[3].sample == 2000 && plan.envelope[3].gain.q16 == 32_768
+    assert plan.envelope[4].sample == 2020 && plan.envelope[4].gain == BED_GAIN_UNITY
+    assert MusicBedPlan.envelope_gain(plan, 0) == BED_GAIN_UNITY
+    assert MusicBedPlan.envelope_gain(plan, 1000).q16 == 32_768
+    assert MusicBedPlan.envelope_gain(plan, 1500).q16 == 32_768
+    let mid = MusicBedPlan.envelope_gain(plan, 2010).q16
+    assert mid > 32_768 && mid < 65_536
+    assert MusicBedPlan.envelope_gain(plan, 2020) == BED_GAIN_UNITY
+    assert MusicBedPlan.end_fade_gain(plan, 4900) == BED_GAIN_UNITY
+    assert MusicBedPlan.end_fade_gain(plan, 4950).q16 == 32_768
+    assert MusicBedPlan.end_fade_gain(plan, 5000) == BED_GAIN_SILENCE
+    let voices = MusicBedPlan.voices_at(plan, 950)
+    assert voices.len() == 2
+    assert voices[0].entry_index == 0 && voices[0].source_sample == 950
+    assert voices[1].entry_index == 1 && voices[1].source_sample == 50
+    assert voices[0].gain.q16 > 0 && voices[0].gain.q16 < 65_536
+    assert MusicBedPlan.voices_at(plan, 5000).len() == 0
+
+    let once_tracks: Vec<MusicTrack> = Vec.new()
+    once_tracks.push(MusicTrack { id: ctl_track_id(1), duration_samples: 1000 })
+    let once = MusicBedSpec {
+        sample_rate: 48_000,
+        tracks: once_tracks,
+        repeat: BedRepeat.Once,
+        crossfade_samples: 0,
+        bed_gain: BED_GAIN_UNITY,
+        ducking: Option.None,
+        end_fade_samples: 0,
+    }
+    let once_plan = MusicBedSpec.plan_samples(once, 5000, Vec.new())?
+    assert once_plan.entries.len() == 1 && MusicBedPlan.bed_end(once_plan) == 1000
+    assert MusicBedPlan.voices_at(once_plan, 1500).len() == 0
+
+    let bad_rate = MusicBedSpec {
+        sample_rate: 4_000,
+        tracks: Vec.new(),
+        repeat: BedRepeat.Once,
+        crossfade_samples: 0,
+        bed_gain: BED_GAIN_UNITY,
+        ducking: Option.None,
+        end_fade_samples: 0,
+    }
+    assert try { let _ = MusicBedSpec.plan_samples(bad_rate, 1000, Vec.new())?; false } catch { ReplayError.InvalidSampleRate(_) => true, _ => false }
+    let empty_tracks = MusicBedSpec {
+        sample_rate: 48_000,
+        tracks: Vec.new(),
+        repeat: BedRepeat.Once,
+        crossfade_samples: 0,
+        bed_gain: BED_GAIN_UNITY,
+        ducking: Option.None,
+        end_fade_samples: 0,
+    }
+    assert try { let _ = MusicBedSpec.plan_samples(empty_tracks, 1000, Vec.new())?; false } catch { ReplayError.NoMusicTracks => true, _ => false }
+    let bad_cross: Vec<MusicTrack> = Vec.new()
+    bad_cross.push(MusicTrack { id: ctl_track_id(1), duration_samples: 100 })
+    let cross_spec = MusicBedSpec {
+        sample_rate: 48_000,
+        tracks: bad_cross,
+        repeat: BedRepeat.Once,
+        crossfade_samples: 60,
+        bed_gain: BED_GAIN_UNITY,
+        ducking: Option.None,
+        end_fade_samples: 0,
+    }
+    assert try { let _ = MusicBedSpec.plan_samples(cross_spec, 1000, Vec.new())?; false } catch { ReplayError.CrossfadeTooLong { .. } => true, _ => false }
+    let fade_tracks: Vec<MusicTrack> = Vec.new()
+    fade_tracks.push(MusicTrack { id: ctl_track_id(1), duration_samples: 100 })
+    let fade_spec = MusicBedSpec {
+        sample_rate: 48_000,
+        tracks: fade_tracks,
+        repeat: BedRepeat.Once,
+        crossfade_samples: 0,
+        bed_gain: BED_GAIN_UNITY,
+        ducking: Option.None,
+        end_fade_samples: 2000,
+    }
+    assert try { let _ = MusicBedSpec.plan_samples(fade_spec, 1000, Vec.new())?; false } catch { ReplayError.EndFadeTooLong { .. } => true, _ => false }
+    let bad_ducks: Vec<SampleRange> = Vec.new()
+    bad_ducks.push(SampleRange { start: 500, end: 500 })
+    let duck_tracks: Vec<MusicTrack> = Vec.new()
+    duck_tracks.push(MusicTrack { id: ctl_track_id(1), duration_samples: 1000 })
+    let duck_spec = MusicBedSpec {
+        sample_rate: 48_000,
+        tracks: duck_tracks,
+        repeat: BedRepeat.Once,
+        crossfade_samples: 0,
+        bed_gain: BED_GAIN_UNITY,
+        ducking: Option.Some(DuckingSpec { ducked_gain: BED_GAIN_SILENCE, attack_samples: 10, release_samples: 10 }),
+        end_fade_samples: 0,
+    }
+    assert try { let _ = MusicBedSpec.plan_samples(duck_spec, 1000, bad_ducks)?; false } catch { ReplayError.InvalidDuckInterval { .. } => true, _ => false }
+    assert BedGain.from_q16(65_536)? == BED_GAIN_UNITY
+    assert try { let _ = BedGain.from_q16(65_537)?; false } catch { ReplayError.InvalidGain(_) => true, _ => false }
+}
+
+test "disk health classifies thresholds with hysteresis and throughput" {
+    let load = RecordingLoad.new([
+        CameraBitrate { camera_id: ctl_cam(1), video_bits_per_second: 4_000_000, audio_bits_per_second: 0 },
+        CameraBitrate { camera_id: ctl_cam(2), video_bits_per_second: 4_000_000, audio_bits_per_second: 0 },
+    ], 1_000)?
+    assert RecordingLoad.overhead_permille(load) == 1_000
+    assert RecordingLoad.camera_bytes_per_second(load, ctl_cam(1)) is .Some(1_000_000)
+    assert RecordingLoad.camera_bytes_per_second(load, ctl_cam(3)) is Option.None
+    assert RecordingLoad.total_bytes_per_second(load) == 2_000_000
+    let sources = SourceCatalog.new([
+        CameraSource { id: ctl_cam(1), name: "a", storage_root_id: ctl_root_id(1), recorder_id: 1, clock_domain: 1, audio_channels: 2 },
+        CameraSource { id: ctl_cam(2), name: "b", storage_root_id: ctl_root_id(2), recorder_id: 2, clock_domain: 1, audio_channels: 2 },
+    ])?
+    assert RecordingLoad.root_bytes_per_second(load, sources, ctl_root_id(1))? == 1_000_000
+    let unknown_load = RecordingLoad.new([
+        CameraBitrate { camera_id: ctl_cam(9), video_bits_per_second: 1000, audio_bits_per_second: 0 },
+    ], 0)?
+    assert try { let _ = RecordingLoad.root_bytes_per_second(unknown_load, sources, ctl_root_id(1))?; false } catch { DiskHealthError.UnknownCamera(_) => true, _ => false }
+    assert try { let _ = RecordingLoad.new([CameraBitrate { camera_id: ctl_cam(1), video_bits_per_second: 0, audio_bits_per_second: 0 }], 0)?; false } catch { DiskHealthError.InvalidBitrate(_) => true, _ => false }
+    assert try { let _ = RecordingLoad.new([CameraBitrate { camera_id: ctl_cam(1), video_bits_per_second: 1000, audio_bits_per_second: 0 }], 1_001)?; false } catch { DiskHealthError.InvalidOverhead(_) => true, _ => false }
+    assert try { let _ = RecordingLoad.new([
+        CameraBitrate { camera_id: ctl_cam(1), video_bits_per_second: 1000, audio_bits_per_second: 0 },
+        CameraBitrate { camera_id: ctl_cam(1), video_bits_per_second: 2000, audio_bits_per_second: 0 },
+    ], 0)?; false } catch { DiskHealthError.DuplicateCamera(_) => true, _ => false }
+    assert try { let _ = DiskThresholds.new(10, 0, 5, 0)?; false } catch { DiskHealthError.InvalidThresholds => true, _ => false }
+    assert try { let _ = DiskThresholds.new(10, 10, 0, 0)?; false } catch { DiskHealthError.InvalidThresholds => true, _ => false }
+
+    let thresholds = DiskThresholds.new(60, 10, 10, 1000)?
+    let monitor = DiskHealthMonitor.new(thresholds)
+    let required: u64 = 1000
+    // usable = 30_000 => 30s remaining => Warning.
+    let first = DiskHealthMonitor.observe(mut monitor, required, DiskSample {
+        free_bytes: 31_000,
+        sustained_write_bytes_per_second: Option.Some(800),
+    })
+    assert first.level == DiskHealthLevel.Warning
+    assert first.previous == DiskHealthLevel.Healthy
+    assert DiskHealthReport.changed(first)
+    assert first.remaining_seconds is .Some(30)
+    assert first.usable_bytes == 30_000
+    assert first.throughput_shortfall is .Some(200)
+
+    // usable = 65_000 => 65s remaining: raw Healthy but hysteresis holds Warning.
+    let held = DiskHealthMonitor.observe(mut monitor, required, DiskSample {
+        free_bytes: 66_000,
+        sustained_write_bytes_per_second: Option.Some(1200),
+    })
+    assert held.level == DiskHealthLevel.Warning
+    assert !DiskHealthReport.changed(held)
+    assert held.throughput_shortfall is .Some(0)
+
+    // usable = 71_000 => clearing margin passed => Healthy.
+    let cleared = DiskHealthMonitor.observe(mut monitor, required, DiskSample {
+        free_bytes: 72_000,
+        sustained_write_bytes_per_second: Option.None,
+    })
+    assert cleared.level == DiskHealthLevel.Healthy
+    assert cleared.previous == DiskHealthLevel.Warning
+    assert cleared.throughput_shortfall is Option.None
+
+    // usable = 5_000 => 5s remaining => Critical, then usable 0 => Full.
+    let critical = DiskHealthMonitor.observe(mut monitor, required, DiskSample { free_bytes: 6_000, sustained_write_bytes_per_second: Option.None })
+    assert critical.level == DiskHealthLevel.Critical
+    let full = DiskHealthMonitor.observe(mut monitor, required, DiskSample { free_bytes: 500, sustained_write_bytes_per_second: Option.None })
+    assert full.level == DiskHealthLevel.Full
+    assert full.usable_bytes == 0
+    assert DiskHealthMonitor.level(monitor) == DiskHealthLevel.Full
+
+    // Zero required load reports no remaining time and stays Healthy once cleared.
+    let idle = DiskHealthMonitor.new(DiskThresholds.new(60, 10, 10, 1000)?)
+    let idle_report = DiskHealthMonitor.observe(mut idle, 0, DiskSample { free_bytes: 1_100, sustained_write_bytes_per_second: Option.None })
+    assert idle_report.remaining_seconds is Option.None
+    assert idle_report.level == DiskHealthLevel.Healthy
+}
+
+test "controller selects multiview layout and music policy" {
+    let controller = ReplayController.new()
+    let angles: Vec<CameraId> = Vec.new()
+    angles.push(ctl_cam(1))
+    angles.push(ctl_cam(2))
+    let layout = MultiviewLayout.new(Vec.new(), angles)?
+    ReplayController.select_multiview(mut controller, layout)
+    assert controller.multiview is .Some(_)
+    ReplayController.clear_multiview(mut controller)
+    assert controller.multiview is Option.None
+
+    let tracks: Vec<MusicTrack> = Vec.new()
+    tracks.push(MusicTrack { id: ctl_track_id(1), duration_samples: 1000 })
+    let spec = MusicBedSpec {
+        sample_rate: 48_000,
+        tracks,
+        repeat: BedRepeat.Once,
+        crossfade_samples: 0,
+        bed_gain: BED_GAIN_UNITY,
+        ducking: Option.None,
+        end_fade_samples: 0,
+    }
+    ReplayController.set_music(mut controller, Option.Some(spec))
+    let plan = ReplayController.plan_music(controller, 1000, Vec.new())?
+    assert plan is .Some(_)
+    ReplayController.set_music(mut controller, Option.None)
+    assert ReplayController.plan_music(controller, 1000, Vec.new())? is Option.None
+}

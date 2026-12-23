@@ -1,0 +1,783 @@
+namespace freemix.daemon_arguments
+
+priv struct ServeParser {
+    config: DaemonConfig
+    seen: Map<str, bool>
+    web_local_ca: bool
+    web_cert: Option<str>
+    web_key: Option<str>
+    presenter_if_available: bool
+}
+
+priv fn split_option(raw: str) -> (str, Option<str>) {
+    try {
+        let pair = std.text.split_once(raw, "=")?
+        (pair.before.clone(), .Some(pair.after.clone()))
+    } catch {
+        std.NotFound { .. } => (raw.clone(), .None),
+    }
+}
+
+priv fn ServeParser.seen_once(mut parser: ServeParser, option: str) -> () fails { ArgError } {
+    if parser.seen.contains(option) {
+        fail ArgError { message: "duplicate option `${option}`" }
+    }
+    parser.seen.insert(option.clone(), true)
+}
+
+priv fn reject_inline(inline: Option<str>, option: str) -> () fails { ArgError } {
+    match inline {
+        .Some(_) => fail ArgError { message: "option `${option}` does not take a value" },
+        .None => (),
+    }
+}
+
+priv fn next_value(
+    args: Vec<str>,
+    at: u64,
+    inline: Option<str>,
+    option: str,
+    reject_dash: bool,
+) -> (str, u64) fails { ArgError } {
+    match inline {
+        .Some(value) => {
+            if value.len == 0 {
+                fail ArgError { message: "missing value for ${option}" }
+            }
+            (value.clone(), at + 1)
+        },
+        .None => {
+            if at + 1 >= args.len() {
+                fail ArgError { message: "missing value for ${option}" }
+            }
+            let value: str = args[at + 1].clone()
+            if value.len == 0 || (reject_dash && value.starts_with("--")) {
+                fail ArgError { message: "missing value for ${option}" }
+            }
+            (value, at + 2)
+        },
+    }
+}
+
+priv fn parse_socket_address(value: str, option: str) -> std.sys.SocketAddr fails { ArgError } {
+    try {
+        std.sys.SocketAddr.parse(value)?
+    } catch {
+        std.Malformed { .. } => fail ArgError { message: "invalid ${option} address `${value}`" },
+    }
+}
+
+priv fn parse_ip_address(value: str, option: str) -> std.sys.IpAddr fails { ArgError } {
+    try {
+        std.sys.IpAddr.parse(value)?
+    } catch {
+        std.Malformed { .. } => fail ArgError { message: "invalid ${option} address `${value}`" },
+    }
+}
+
+priv fn parse_u64_text(value: str, option: str, expected: str) -> u64 fails { ArgError } {
+    try {
+        std.num.parse_u64(value)?
+    } catch {
+        std.Malformed { .. } => fail ArgError { message: "invalid value for ${option} `${value}`; expected ${expected}" },
+        std.Overflow => fail ArgError { message: "invalid value for ${option} `${value}`; expected ${expected}" },
+    }
+}
+
+priv fn parse_bounded_u64(value: str, option: str, min: u64, max: u64) -> u64 fails { ArgError } {
+    let n = parse_u64_text(value, option, "an integer in ${min}..=${max}")?
+    if n < min || n > max {
+        fail ArgError { message: "invalid value for ${option} `${value}`; expected an integer in ${min}..=${max}" }
+    }
+    n
+}
+
+priv fn parse_output_id(value: str, option: str) -> u64 fails { ArgError } {
+    let n = parse_u64_text(value, option, "a positive integer output id")?
+    if n == 0 {
+        fail ArgError { message: "invalid value for ${option} `${value}`; expected a positive integer output id" }
+    }
+    n
+}
+
+/// Parses a diagnostic duration (`ms`, `s`, `m`, `h`) into milliseconds.
+pub fn parse_diagnostic_duration_ms(value: str) -> u64 fails { ArgError } {
+    let unit = ""
+    let head = ""
+    if value.ends_with("ms") {
+        unit = "ms"
+        head = value[0..(value.len - 2)].clone()
+    } else if value.ends_with("s") {
+        unit = "s"
+        head = value[0..(value.len - 1)].clone()
+    } else if value.ends_with("m") {
+        unit = "m"
+        head = value[0..(value.len - 1)].clone()
+    } else if value.ends_with("h") {
+        unit = "h"
+        head = value[0..(value.len - 1)].clone()
+    } else {
+        fail ArgError {
+            message: "invalid diagnostic duration `${value}`; expected a positive integer followed by ms, s, m, or h",
+        }
+    }
+    let amount = parse_u64_text(head, "diagnostic duration", "a positive integer")?
+    if amount == 0 {
+        fail ArgError { message: "diagnostic duration must be nonzero" }
+    }
+    let millis: u64 = 0
+    if unit == "ms" {
+        millis = amount
+    } else if unit == "s" {
+        if amount > 86_400 {
+            fail ArgError { message: "diagnostic duration cannot exceed 24h" }
+        }
+        millis = amount * 1_000
+    } else if unit == "m" {
+        if amount > 1_440 {
+            fail ArgError { message: "diagnostic duration cannot exceed 24h" }
+        }
+        millis = amount * 60_000
+    } else {
+        if amount > 24 {
+            fail ArgError { message: "diagnostic duration cannot exceed 24h" }
+        }
+        millis = amount * 3_600_000
+    }
+    if millis > MAX_DIAGNOSTIC_STOP_MS {
+        fail ArgError { message: "diagnostic duration cannot exceed 24h" }
+    }
+    millis
+}
+
+priv fn valid_label(label: str) -> bool {
+    if label.len == 0 || label.len > 63 {
+        return false
+    }
+    if label.starts_with("-") || label.ends_with("-") {
+        return false
+    }
+    for i in 0..label.len {
+        let byte = std.text.byte(label, i)
+        let ok = (byte >= 'a' && byte <= 'z')
+            || (byte >= '0' && byte <= '9')
+            || byte == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// A DNS name (`[a-z0-9-]` labels) or an IP address literal.
+pub fn valid_host_name(host: str) -> bool {
+    let is_ip = try {
+        let _ = std.sys.IpAddr.parse(host)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    if is_ip {
+        return true
+    }
+    if host.len == 0 || host.len > 253 {
+        return false
+    }
+    let labels = host.split(".")
+    for label in labels {
+        if !valid_label(label) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_mdns_name(value: str, option: str) -> str fails { ArgError } {
+    let lowered = std.text.ascii_lower_str(value)
+    let label = if lowered.ends_with(".local") {
+        lowered[0..(lowered.len - 6)].clone()
+    } else {
+        lowered.clone()
+    }
+    if !valid_label(label) {
+        fail ArgError {
+            message: "invalid ${option} `${lowered}`: one label of letters, digits, and hyphens",
+        }
+    }
+    label
+}
+
+priv fn parse_web_host(value: str) -> str fails { ArgError } {
+    let host = std.text.ascii_lower_str(value)
+    if !valid_host_name(host) {
+        fail ArgError { message: "invalid --web-host `${host}`" }
+    }
+    host
+}
+
+priv fn parse_display_selector(text: str) -> DisplaySelector fails { ArgError } {
+    if text.starts_with("index:") {
+        let rest = text[6..text.len].clone()
+        let index = parse_bounded_u64(rest, "--display-output display=index", 0, 255)?
+        return .Index { index: index }
+    }
+    if text.starts_with("name:") {
+        let rest = text[5..text.len].clone()
+        if rest.len == 0 {
+            fail ArgError { message: "invalid --display-output: display=name needs a name" }
+        }
+        return .Name { name: rest }
+    }
+    if text.starts_with("id:") {
+        let rest = text[3..text.len].clone()
+        if rest.len == 0 {
+            fail ArgError { message: "invalid --display-output: display=id needs an id" }
+        }
+        return .PlatformId { id: rest }
+    }
+    fail ArgError { message: "invalid --display-output display selector `${text}`" }
+}
+
+priv fn parse_display_source(text: str) -> OutputSource fails { ArgError } {
+    if text == "program" {
+        return .Program
+    }
+    if text == "preview" {
+        return .Preview
+    }
+    if text.starts_with("output:") {
+        let rest = text[7..text.len].clone()
+        let id = parse_output_id(rest, "--display-output source=output")?
+        return .Output { output_id: id }
+    }
+    if text.starts_with("multiview:") {
+        let rest = text[10..text.len].clone()
+        let index = parse_bounded_u64(rest, "--display-output source=multiview", 1, 2)?
+        return .Multiview { index: index }
+    }
+    if text.starts_with("confidence:") {
+        let rest = text[11..text.len].clone()
+        let index = parse_bounded_u64(rest, "--display-output source=confidence", 1, 2)?
+        return .Confidence { index: index }
+    }
+    fail ArgError { message: "invalid --display-output source `${text}`" }
+}
+
+priv fn parse_display_mode(text: str) -> DisplayMode fails { ArgError } {
+    if text == "current" {
+        return DisplayMode.current()
+    }
+    let at_pair: Option<std.text.Pair> = try {
+        Option.Some(std.text.split_once(text, "@")?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    let (size_text, hz_text): (str, Option<str>) = match at_pair {
+        .Some(pair) => (pair.before.clone(), Option.Some(pair.after.clone())),
+        .None => (text.clone(), Option.None),
+    }
+    let (width_text, height_text) = try {
+        let pair = std.text.split_once(size_text, "x")?
+        (pair.before.clone(), pair.after.clone())
+    } catch {
+        std.NotFound { .. } => fail ArgError { message: "invalid --display-output mode `${text}`" },
+    }
+    let width = parse_bounded_u64(width_text, "--display-output mode width", 1, 16_384)?
+    let height = parse_bounded_u64(height_text, "--display-output mode height", 1, 16_384)?
+    let hz: u64 = match hz_text {
+        .Some(value) => parse_bounded_u64(value, "--display-output mode refresh", 1, 1_000)?,
+        .None => 0,
+    }
+    DisplayMode { width: width, height: height, hz: hz }
+}
+
+/// Parses one comma-separated `--display-output` spec. Unknown, duplicate,
+/// or malformed fields are refused rather than silently ignored.
+pub fn parse_display_output(value: str) -> DisplayOutputConfig fails { ArgError } {
+    if value.len == 0 {
+        fail ArgError { message: "missing value for --display-output" }
+    }
+    let fields = value.split(",")
+    let seen: Map<str, bool> = Map.new()
+    let selector: Option<DisplaySelector> = .None
+    let source: OutputSource = OutputSource.Program
+    let mode: DisplayMode = DisplayMode.current()
+    let scaling: DisplayScaling = DisplayScaling.Fit
+    let hdr: bool = false
+    for field in fields {
+        if field.len == 0 {
+            fail ArgError { message: "invalid --display-output `${value}`: empty field" }
+        }
+        let pair = try {
+            std.text.split_once(field, "=")?
+        } catch {
+            std.NotFound { .. } => fail ArgError { message: "invalid --display-output field `${field}`" },
+        }
+        let key = pair.before.clone()
+        let field_value = pair.after.clone()
+        if seen.contains(key) {
+            fail ArgError { message: "duplicate --display-output field `${key}`" }
+        }
+        seen.insert(key.clone(), true)
+        if key == "display" {
+            selector = .Some(parse_display_selector(field_value)?)
+        } else if key == "source" {
+            source = parse_display_source(field_value)?
+        } else if key == "mode" {
+            mode = parse_display_mode(field_value)?
+        } else if key == "scaling" {
+            if field_value == "fit" {
+                scaling = .Fit
+            } else if field_value == "fill" {
+                scaling = .Fill
+            } else if field_value == "stretch" {
+                scaling = .Stretch
+            } else if field_value == "1:1" {
+                scaling = .OneToOne
+            } else {
+                fail ArgError { message: "invalid --display-output scaling `${field_value}`" }
+            }
+        } else if key == "hdr" {
+            if field_value == "off" || field_value == "sdr" {
+                hdr = false
+            } else if field_value == "auto" {
+                hdr = true
+            } else {
+                fail ArgError { message: "invalid --display-output hdr `${field_value}`" }
+            }
+        } else {
+            fail ArgError { message: "unknown --display-output field `${key}`" }
+        }
+    }
+    let chosen = match selector {
+        .Some(value) => value,
+        .None => fail ArgError { message: "invalid --display-output `${value}`: display is required" },
+    }
+    let config = DisplayOutputConfig {
+        selector: chosen,
+        source: source,
+        mode: mode,
+        scaling: scaling,
+        hdr: hdr,
+    }
+    DisplayOutputConfig.validate(config.clone())?
+    config
+}
+
+priv fn ServeParser.handle_loop(mut parser: ServeParser, args: Vec<str>) -> () fails { ArgError } {
+    let at: u64 = 1
+    while at < args.len() {
+        let raw: str = args[at].clone()
+        if !raw.starts_with("--") {
+            fail ArgError { message: "unknown option `${raw}`" }
+        }
+        let (name, inline) = split_option(raw)
+        if name == "--listen" {
+            parser.seen_once("--listen")?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            parser.config.listen = parse_socket_address(value, "--listen")?
+            at = next
+        } else if name == "--port" {
+            parser.seen_once("--port")?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            let port = parse_bounded_u64(value, "--port", 0, 65_535)?
+            parser.config.listen = std.sys.SocketAddr.with_port(parser.config.listen, port.to_u16())
+            at = next
+        } else if name == "--bind" || name == "--host" {
+            parser.seen_once("--bind")?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            let ip = parse_ip_address(value, name)?
+            let port = std.sys.SocketAddr.port(parser.config.listen)
+            parser.config.listen = std.sys.SocketAddr.from_ip(ip, port)
+            at = next
+        } else if name == "--web-listen" {
+            parser.seen_once("--web-listen")?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            parser.config.web_listen = .Some(parse_socket_address(value, "--web-listen")?)
+            at = next
+        } else if name == "--status-listen" {
+            parser.seen_once("--status-listen")?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            parser.config.status_listen = .Some(parse_socket_address(value, "--status-listen")?)
+            at = next
+        } else if name == "--live-lan-listen" {
+            parser.seen_once("--live-lan-listen")?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            parser.config.live_lan_listen = .Some(parse_socket_address(value, "--live-lan-listen")?)
+            at = next
+        } else if name == "--vmix-listen" {
+            parser.seen_once("--vmix-listen")?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            parser.config.vmix_listen = .Some(parse_socket_address(value, "--vmix-listen")?)
+            at = next
+        } else if name == "--vmix-http-listen" {
+            parser.seen_once("--vmix-http-listen")?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            parser.config.vmix_http_listen = .Some(parse_socket_address(value, "--vmix-http-listen")?)
+            at = next
+        } else if name == "--hls-listen" {
+            parser.seen_once("--hls-listen")?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            parser.config.hls_listen = .Some(parse_socket_address(value, "--hls-listen")?)
+            at = next
+        } else if name == "--vmix-port" {
+            parser.seen_once("--vmix-port")?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            let port = parse_bounded_u64(value, "--vmix-port", 0, 65_535)?
+            parser.config.vmix_listen = .Some(std.sys.SocketAddr.localhost(port.to_u16()))
+            at = next
+        } else if name == "--web-tls" {
+            reject_inline(inline, name)?
+            parser.seen_once("--web-tls")?
+            parser.web_local_ca = true
+            at += 1
+        } else if name == "--no-web-mdns" {
+            reject_inline(inline, name)?
+            parser.seen_once("--no-web-mdns")?
+            parser.config.web.no_mdns = true
+            at += 1
+        } else if name == "--web-mdns-name" {
+            parser.seen_once("--web-mdns-name")?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            parser.config.web.mdns_name = .Some(parse_mdns_name(value, "--web-mdns-name")?)
+            at = next
+        } else if name == "--web-tls-cert" || name == "--tls-cert" {
+            parser.seen_once("--web-tls-cert")?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            parser.web_cert = .Some(value)
+            at = next
+        } else if name == "--web-tls-key" || name == "--tls-key" {
+            parser.seen_once("--web-tls-key")?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            parser.web_key = .Some(value)
+            at = next
+        } else if name == "--web-state-dir" {
+            parser.seen_once("--web-state-dir")?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            parser.config.web.state_dir = .Some(value)
+            at = next
+        } else if name == "--web-host" {
+            let (value, next) = next_value(args, at, inline, name, false)?
+            let host = parse_web_host(value)?
+            if parser.config.web.hosts.len() == MAX_WEB_HOSTS {
+                fail ArgError { message: "at most ${MAX_WEB_HOSTS} --web-host names" }
+            }
+            if !parser.config.web.hosts.contains(host) {
+                parser.config.web.hosts.push(host)
+            }
+            at = next
+        } else if name == "--once" {
+            reject_inline(inline, name)?
+            parser.seen_once("--once")?
+            parser.config.once = true
+            at += 1
+        } else if name == "--native-media" {
+            reject_inline(inline, name)?
+            parser.seen_once("--native-media")?
+            parser.config.native_media = true
+            at += 1
+        } else if name == "--sim" {
+            reject_inline(inline, name)?
+            parser.seen_once("--sim")?
+            parser.config.simulate = true
+            at += 1
+        } else if name == "--demo" {
+            reject_inline(inline, name)?
+            parser.seen_once("--demo")?
+            parser.config.demo = true
+            at += 1
+        } else if name == "--headless" {
+            reject_inline(inline, name)?
+            parser.seen_once("--headless")?
+            parser.config.headless = true
+            at += 1
+        } else if name == "--config" {
+            parser.seen_once("--config")?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            parser.config.config_path = .Some(value)
+            at = next
+        } else if name == "--recover-to-checkpoint" {
+            reject_inline(inline, name)?
+            parser.seen_once("--recover-to-checkpoint")?
+            parser.config.recover_to_checkpoint = true
+            at += 1
+        } else if name == "--fullscreen-program" {
+            reject_inline(inline, name)?
+            parser.seen_once("--fullscreen-program")?
+            parser.config.fullscreen_program = true
+            at += 1
+        } else if name == "--fullscreen-display" {
+            parser.seen_once("--fullscreen-display")?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            let index = parse_u64_text(value, "--fullscreen-display", "a zero-based non-negative integer")?
+            parser.config.fullscreen_display = .Some(index)
+            at = next
+        } else if name == "--display-output" {
+            let (value, next) = next_value(args, at, inline, name, false)?
+            if parser.config.display_outputs.len() >= 2 {
+                fail ArgError { message: "at most two --display-output options" }
+            }
+            let output = parse_display_output(value)?
+            parser.config.display_outputs.push(output)
+            at = next
+        } else if name == "--display-presenter" {
+            reject_inline(inline, name)?
+            parser.seen_once("--display-presenter")?
+            parser.config.display_presenter = true
+            at += 1
+        } else if name == "--display-presenter-if-available" {
+            reject_inline(inline, name)?
+            parser.seen_once("--display-presenter-if-available")?
+            parser.presenter_if_available = true
+            at += 1
+        } else if name == "--display-inventory" || name == "--diagnostic-display-inventory" {
+            parser.seen_once("--diagnostic-display-inventory")?
+            let (value, next) = next_value(args, at, inline, name, true)?
+            parser.config.display_inventory = .Some(value)
+            at = next
+        } else if name == "--diagnostic-capture-inventory" {
+            parser.seen_once("--diagnostic-capture-inventory")?
+            let (value, next) = next_value(args, at, inline, name, true)?
+            parser.config.capture_inventory = .Some(value)
+            at = next
+        } else if name == "--camera-helper" {
+            parser.seen_once("--camera-helper")?
+            let (value, next) = next_value(args, at, inline, name, true)?
+            parser.config.camera_helper = .Some(value)
+            at = next
+        } else if name == "--record-program" {
+            parser.seen_once("--record-program")?
+            let (value, next) = next_value(args, at, inline, name, true)?
+            parser.config.record_program = .Some(value)
+            at = next
+        } else if name == "--record-output" {
+            parser.seen_once("--record-output")?
+            let (value, next) = next_value(args, at, inline, name, true)?
+            parser.config.record_output = .Some(parse_output_id(value, "--record-output")?)
+            at = next
+        } else if name == "--record-program-2" {
+            parser.seen_once("--record-program-2")?
+            let (value, next) = next_value(args, at, inline, name, true)?
+            parser.config.record_program_2 = .Some(value)
+            at = next
+        } else if name == "--record-output-2" {
+            parser.seen_once("--record-output-2")?
+            let (value, next) = next_value(args, at, inline, name, true)?
+            parser.config.record_output_2 = .Some(parse_output_id(value, "--record-output-2")?)
+            at = next
+        } else if name == "--record-fallback-dir" {
+            parser.seen_once("--record-fallback-dir")?
+            let (value, next) = next_value(args, at, inline, name, true)?
+            parser.config.record_fallback_dir = .Some(value)
+            at = next
+        } else if name == "--record-wav" {
+            reject_inline(inline, name)?
+            parser.seen_once("--record-wav")?
+            parser.config.record_wav = true
+            at += 1
+        } else if name == "--record-segment-seconds" {
+            parser.seen_once("--record-segment-seconds")?
+            let (value, next) = next_value(args, at, inline, name, true)?
+            let seconds = parse_bounded_u64(value, "--record-segment-seconds", 1, MAX_RECORD_SEGMENT_SECONDS)?
+            parser.config.record_segment_seconds = .Some(seconds.to_u32())
+            at = next
+        } else if name == "--record-segment-seconds-2" {
+            parser.seen_once("--record-segment-seconds-2")?
+            let (value, next) = next_value(args, at, inline, name, true)?
+            let seconds = parse_bounded_u64(value, "--record-segment-seconds-2", 1, MAX_RECORD_SEGMENT_SECONDS)?
+            parser.config.record_segment_seconds_2 = .Some(seconds.to_u32())
+            at = next
+        } else if name == "--record-bitrate-kbps" {
+            parser.seen_once("--record-bitrate-kbps")?
+            let (value, next) = next_value(args, at, inline, name, true)?
+            let kbps = parse_bounded_u64(value, "--record-bitrate-kbps", MIN_RECORD_VIDEO_BITRATE_KBPS, MAX_RECORD_VIDEO_BITRATE_KBPS)?
+            parser.config.record_bitrate_kbps = .Some(kbps.to_u32())
+            at = next
+        } else if name == "--record-bitrate-kbps-2" {
+            parser.seen_once("--record-bitrate-kbps-2")?
+            let (value, next) = next_value(args, at, inline, name, true)?
+            let kbps = parse_bounded_u64(value, "--record-bitrate-kbps-2", MIN_RECORD_VIDEO_BITRATE_KBPS, MAX_RECORD_VIDEO_BITRATE_KBPS)?
+            parser.config.record_bitrate_kbps_2 = .Some(kbps.to_u32())
+            at = next
+        } else if name == "--record-audio-bitrate-kbps" {
+            parser.seen_once("--record-audio-bitrate-kbps")?
+            let (value, next) = next_value(args, at, inline, name, true)?
+            let kbps = parse_bounded_u64(value, "--record-audio-bitrate-kbps", MIN_RECORD_AUDIO_BITRATE_KBPS, MAX_RECORD_AUDIO_BITRATE_KBPS)?
+            parser.config.record_audio_bitrate_kbps = .Some(kbps.to_u32())
+            at = next
+        } else if name == "--record-audio-bitrate-kbps-2" {
+            parser.seen_once("--record-audio-bitrate-kbps-2")?
+            let (value, next) = next_value(args, at, inline, name, true)?
+            let kbps = parse_bounded_u64(value, "--record-audio-bitrate-kbps-2", MIN_RECORD_AUDIO_BITRATE_KBPS, MAX_RECORD_AUDIO_BITRATE_KBPS)?
+            parser.config.record_audio_bitrate_kbps_2 = .Some(kbps.to_u32())
+            at = next
+        } else if name == "--diagnostic-stop-after" {
+            parser.seen_once("--diagnostic-stop-after")?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            parser.config.diagnostic_stop_after_ms = .Some(parse_diagnostic_duration_ms(value)?)
+            at = next
+        } else {
+            fail ArgError { message: "unknown option `${name}`" }
+        }
+    }
+}
+
+priv fn ServeParser.finish(move parser: ServeParser) -> DaemonConfig fails { ArgError } {
+    let has_cert: bool = parser.web_cert is .Some(_)
+    let has_key: bool = parser.web_key is .Some(_)
+    if has_cert != has_key {
+        fail ArgError { message: "--web-tls-cert and --web-tls-key must be given together" }
+    }
+    if parser.web_local_ca && (has_cert || has_key) {
+        fail ArgError { message: "--web-tls cannot be combined with --web-tls-cert/--web-tls-key" }
+    }
+    if parser.web_local_ca {
+        parser.config.web.tls = .LocalCa
+    } else {
+        match (parser.web_cert.clone(), parser.web_key.clone()) {
+            (.Some(cert), .Some(key)) => parser.config.web.tls = .Files { cert: cert.clone(), key: key.clone() },
+            _ => parser.config.web.tls = .Off,
+        }
+    }
+    DaemonConfig.validate(parser.config)?
+    let presenter_fallback = parser.presenter_if_available
+        && !parser.config.headless
+        && !parser.config.display_presenter
+        && parser.config.display_outputs.len() == 0
+        && !parser.config.fullscreen_program
+        && parser.config.display_inventory is .None
+        && parser.config.status_listen is .None
+        && parser.config.hls_listen is .None
+        && parser.config.live_lan_listen is .None
+        && parser.config.record_fallback_dir is .None
+        && parser.config.diagnostic_stop_after_ms is .None
+        && !parser.config.recover_to_checkpoint
+    parser.config.presenter_fallback = presenter_fallback
+    if presenter_fallback {
+        parser.config.display_presenter = true
+    }
+    if parser.config.fullscreen_program {
+        let selector = DisplaySelector.Index { index: parser.config.fullscreen_display ?? 0 }
+        let output = DisplayOutputConfig {
+            selector: selector,
+            source: OutputSource.Program,
+            mode: DisplayMode.current(),
+            scaling: DisplayScaling.Fit,
+            hdr: false,
+        }
+        parser.config.display_outputs.push(output)
+    }
+    parser.config.fullscreen_program = (parser.config.display_outputs.len() > 0 || parser.config.display_presenter)
+        && parser.config.display_inventory is .None
+    parser.config
+}
+
+/// Parses the arguments after `serve`: `<show.freemix> [options]`, without the
+/// program name. Returns the validated typed configuration.
+pub fn parse_serve(args: Vec<str>) -> DaemonConfig fails { ArgError } {
+    if args.len() == 0 {
+        fail ArgError { message: "missing project path" }
+    }
+    let project: str = args[0].clone()
+    if project.len == 0 {
+        fail ArgError { message: "missing project path" }
+    }
+    let parser = ServeParser {
+        config: DaemonConfig.new(project),
+        seen: Map.new(),
+        web_local_ca: false,
+        web_cert: .None,
+        web_key: .None,
+        presenter_if_available: false,
+    }
+    parser.handle_loop(args)?
+    parser.finish()?
+}
+
+priv fn reject_extra(args: Vec<str>, from: u64) -> () fails { ArgError } {
+    if args.len() > from {
+        fail ArgError { message: "unexpected argument `${args[from]}`" }
+    }
+}
+
+/// Parses arguments without the program name: `serve <show.freemix> [options]`,
+/// `help`/`--help`/`-h`, or `version`/`--version`.
+pub fn parse_args(args: Vec<str>) -> DaemonCommand fails { ArgError } {
+    if args.len() == 0 {
+        fail ArgError { message: "a command is required" }
+    }
+    let command: str = args[0].clone()
+    if command == "serve" {
+        let rest = args.slice(1, args.len())
+        let config = parse_serve(rest)?
+        return DaemonCommand.Serve { config: config }
+    }
+    if command == "help" || command == "--help" || command == "-h" {
+        reject_extra(args, 1)?
+        return DaemonCommand.Help
+    }
+    if command == "version" || command == "--version" {
+        reject_extra(args, 1)?
+        return DaemonCommand.Version
+    }
+    fail ArgError { message: "unknown command `${command}`" }
+}
+
+pub fn version_text() -> str {
+    "freemixd 0.0.19\n"
+}
+
+pub fn help_text() -> str {
+    let out: str = ""
+    out.push("FreeMix headless production daemon\n\n")
+    out.push("Usage:\n")
+    out.push("  freemixd serve <show.freemix> [options]\n")
+    out.push("  freemixd help\n")
+    out.push("  freemixd --version\n\n")
+    out.push("Options:\n")
+    out.push("  --listen ADDR                  control listener (default 127.0.0.1:0; IPv6 [::1]:0)\n")
+    out.push("  --port N                       set the control listener port (0..=65535; 0 ephemeral)\n")
+    out.push("  --bind IP, --host IP           set the control listener address\n")
+    out.push("  --web-listen ADDR              WebSocket gateway and pairing pages\n")
+    out.push("  --web-tls                      per-install local CA for the gateway\n")
+    out.push("  --web-tls-cert PEM --web-tls-key PEM  operator certificate chain and key (aliases: --tls-cert, --tls-key)\n")
+    out.push("  --web-state-dir DIR            gateway CA, certificate, and paired devices\n")
+    out.push("  --web-host NAME                repeatable DNS name or address (at most 8)\n")
+    out.push("  --web-mdns-name NAME           advertise as NAME.local on a LAN listener\n")
+    out.push("  --no-web-mdns                  advertise nothing over mDNS\n")
+    out.push("  --status-listen ADDR           loopback operator status listener\n")
+    out.push("  --hls-listen ADDR              loopback HLS listener (requires --native-media)\n")
+    out.push("  --live-lan-listen ADDR         LiveLAN viewer listener (requires --native-media)\n")
+    out.push("  --vmix-listen ADDR             loopback vMix TCP API\n")
+    out.push("  --vmix-http-listen ADDR        loopback vMix HTTP API\n")
+    out.push("  --vmix-port N                  vMix TCP API on 127.0.0.1:N\n")
+    out.push("  --once                         serve one control session and exit\n")
+    out.push("  --sim, --demo                  explicit simulated/demo mode (default without --native-media)\n")
+    out.push("  --native-media                 opt into native media capture and encoding\n")
+    out.push("  --headless                     refuse windowed display options\n")
+    out.push("  --config FILE                  record the configuration path\n")
+    out.push("  --fullscreen-program           open the program output fullscreen (requires --native-media)\n")
+    out.push("  --fullscreen-display N         zero-based display index for --fullscreen-program\n")
+    out.push("  --display-output SPEC          repeatable (at most two) display=,source=,mode=,scaling=,hdr= spec\n")
+    out.push("  --display-presenter            open the project display-output slots (requires --native-media)\n")
+    out.push("  --display-presenter-if-available  open the presenter when available, else serve headless\n")
+    out.push("  --diagnostic-display-inventory FILE  headless display inventory probe (requires --native-media)\n")
+    out.push("  --diagnostic-capture-inventory FILE  deterministic fake capture inventory (requires --native-media)\n")
+    out.push("  --camera-helper PATH           developer AVFoundation helper override (requires --native-media)\n")
+    out.push("  --record-program PATH          record program MP4 (requires --native-media)\n")
+    out.push("  --record-output ID             project output recorded by slot 1\n")
+    out.push("  --record-program-2 PATH        second recorder slot (requires --native-media)\n")
+    out.push("  --record-output-2 ID           project output recorded by slot 2\n")
+    out.push("  --record-wav                   write a PCM WAV sidecar per segment\n")
+    out.push("  --record-segment-seconds N     slot 1 segment rotation (1..=86400)\n")
+    out.push("  --record-segment-seconds-2 N   slot 2 segment rotation (1..=86400)\n")
+    out.push("  --record-bitrate-kbps N        slot 1 libx264 video bitrate (1000..=100000)\n")
+    out.push("  --record-bitrate-kbps-2 N      slot 2 libx264 video bitrate (1000..=100000)\n")
+    out.push("  --record-audio-bitrate-kbps N  slot 1 AAC audio bitrate (8..=1024)\n")
+    out.push("  --record-audio-bitrate-kbps-2 N  slot 2 AAC audio bitrate (8..=1024)\n")
+    out.push("  --record-fallback-dir DIR      failover directory for recorder fragments\n")
+    out.push("  --diagnostic-stop-after DUR    shutdown after ms, s, m, or h (at most 24h)\n")
+    out.push("  --recover-to-checkpoint        abandon unapplied journal batches at startup\n")
+    out.push("\nEvery option taking a value accepts `--option VALUE` and `--option=VALUE`.\n")
+    out
+}

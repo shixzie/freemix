@@ -1,0 +1,302 @@
+namespace freemix.control
+
+priv fn st_id(value: u64) -> freemix.protocol.WireInputId {
+    freemix.protocol.WireInputId { value }
+}
+
+priv fn st_snapshot_valid(snapshot: freemix.protocol.SnapshotMessage) -> bool {
+    match (try freemix.protocol.SnapshotMessage.validate(snapshot.clone())) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn st_batch_valid(batch: freemix.protocol.DurableEventBatch) -> bool {
+    match (try freemix.protocol.DurableEventBatch.validate(batch.clone())) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn st_apply(show: freemix.engine.ShowState, command: freemix.engine.EngineCommand) -> freemix.engine.ShowState {
+    let outcome = freemix.engine.step(show.clone(), command)
+    match outcome.outcome {
+        .Some(_) => outcome.show,
+        .None => {
+            assert false
+            show
+        }
+    }
+}
+
+test "snapshot: demo snapshot is honest valid and projects desired switcher" {
+    let show = freemix.engine.ShowState.demo()
+    let engine = freemix.protocol.EngineIdentity {
+        engine_id: "eng-1".clone()
+        state_epoch: 3
+        log_id: "log-3".clone()
+    }
+    let snap = snapshot_from_show(show.clone(), 0, engine.clone())
+    assert st_snapshot_valid(snap.clone())
+    assert snap.engine == engine
+    assert snap.revision == 0
+    assert snap.show_name == "Demo ShowState"
+    assert snap.inputs.len() == 4
+    assert snap.inputs[0].name == "Camera 1"
+    assert snap.inputs[0].input == st_id(1)
+    assert snap.desired_program == st_id(1)
+    assert snap.desired_preview == st_id(2)
+    assert snap.realized_program == snap.desired_program
+    assert snap.realized_preview == snap.desired_preview
+    assert snap.streams.len() == 0 && snap.recordings.len() == 2
+    assert !snap.recordings[0].desired_active
+    assert snap.edit_history.undo_depth == 0 && snap.edit_history.next_undo is .None
+    assert snap.frozen_inputs.len() == 0
+    assert st_snapshot_valid(snap)
+}
+
+test "snapshot: switcher commands update program preview and revision projection" {
+    let show = st_apply(freemix.engine.ShowState.demo(), freemix.engine.EngineCommand.SelectPreview {
+        input: freemix.types.InputId { value: 4 }
+    })
+    let show = st_apply(show, freemix.engine.EngineCommand.Cut)
+    let engine = freemix.protocol.EngineIdentity {
+        engine_id: "eng-1".clone()
+        state_epoch: 1
+        log_id: "log-1".clone()
+    }
+    let snap = snapshot_from_show(show.clone(), 2, engine)
+    assert st_snapshot_valid(snap.clone())
+    assert snap.revision == 2
+    assert snap.desired_program == st_id(4)
+    assert snap.desired_preview == desired_preview_wire(show.clone())
+    assert snap.desired_preview != snap.desired_program
+}
+
+test "snapshot: streams recordings locks delays frozen inputs and edit history" {
+    let show = freemix.engine.ShowState.demo()
+    let show = st_apply(show, freemix.engine.EngineCommand.AddStream { target: 9, name: "Dest".clone() })
+    let show = st_apply(show, freemix.engine.EngineCommand.SetStreamArmed { target: 9, armed: true })
+    let show = st_apply(show, freemix.engine.EngineCommand.StreamStart { target: 9 })
+    let show = st_apply(show, freemix.engine.EngineCommand.ArmRecorder { slot: 1, armed: true })
+    let show = st_apply(show, freemix.engine.EngineCommand.RecordStart { recorder: 1 })
+    let show = st_apply(show, freemix.engine.EngineCommand.RenameInput {
+        input: freemix.types.InputId { value: 2 }
+        name: "Renamed".clone()
+    })
+    let show = st_apply(show, freemix.engine.EngineCommand.SetInputVideoDelay {
+        input: freemix.types.InputId { value: 4 }
+        frames: 5
+    })
+    let show = st_apply(show, freemix.engine.EngineCommand.SetEditLock { scope: .Project, locked: true })
+    let show = st_apply(show, freemix.engine.EngineCommand.SetEditLock {
+        scope: .Input(freemix.types.InputId { value: 4 })
+        locked: true
+    })
+    let show = st_apply(show, freemix.engine.EngineCommand.SetEditLock {
+        scope: .Input(freemix.types.InputId { value: 2 })
+        locked: true
+    })
+    let show = st_apply(show, freemix.engine.EngineCommand.FreezeInput {
+        input: freemix.types.InputId { value: 4 }
+        frozen: true
+    })
+    let engine = freemix.protocol.EngineIdentity {
+        engine_id: "eng-1".clone()
+        state_epoch: 1
+        log_id: "log-1".clone()
+    }
+    let revision = 11
+    let snap = snapshot_from_show(show, revision, engine)
+    assert st_snapshot_valid(snap.clone())
+    assert snap.revision == revision
+    assert snap.edit_locks.project == true
+    assert snap.edit_locks.inputs.len() == 2
+    assert snap.edit_locks.inputs[0] == st_id(2) && snap.edit_locks.inputs[1] == st_id(4)
+    assert snap.frozen_inputs.len() == 1 && snap.frozen_inputs[0] == st_id(4)
+    assert snap.input_video_delays.len() == 4
+    let delay4: u32 = 0
+    for delay in snap.input_video_delays {
+        if delay.input == st_id(4) { delay4 = delay.frames }
+    }
+    assert delay4 == 5
+    assert snap.streams.len() == 1
+    assert snap.streams[0].target.value == 9
+    assert snap.streams[0].desired_running
+    assert snap.streams[0].realized is freemix.protocol.StreamRealizedState.Live
+    assert snap.recordings.len() >= 1
+    let rec1: bool = false
+    for recording in snap.recordings {
+        if recording.recorder.value == 1 {
+            rec1 = recording.desired_active
+        }
+    }
+    assert rec1
+    assert snap.edit_history.undo_depth >= 1
+    assert snap.edit_history.next_undo is .Some(_)
+}
+
+test "events: engine event mapping covers exact payloads and show-aware projection" {
+    let i1 = freemix.types.InputId { value: 1 }
+    let i2 = freemix.types.InputId { value: 2 }
+    let renamed = freemix.engine.EngineEvent.InputRenamed { input: i2, name: "Wide".clone() }
+    match engine_event_to_payload(renamed.clone()) {
+        .Some(freemix.protocol.EventPayload.InputRenamed { input, name }) => {
+            assert input == st_id(2) && name == "Wide"
+        }
+        _ => assert false,
+    }
+    match engine_event_to_payload(freemix.engine.EngineEvent.InputRemoved { input: i1 }) {
+        .Some(freemix.protocol.EventPayload.InputRemoved { input }) => assert input == st_id(1),
+        _ => assert false,
+    }
+    match engine_event_to_payload(freemix.engine.EngineEvent.Switcher(
+        freemix.switcher.SwitcherEvent.OverlayTaken { channel: 2, source: i1 }
+    )) {
+        .Some(freemix.protocol.EventPayload.OverlayChanged { channel, source, active }) => {
+            assert channel.number == 2 && active
+            match source { .Some(id) => assert id == st_id(1), .None => assert false }
+        }
+        _ => assert false,
+    }
+    match engine_event_to_payload(freemix.engine.EngineEvent.Switcher(
+        freemix.switcher.SwitcherEvent.OverlayTurnedOff { channel: 2 }
+    )) {
+        .Some(freemix.protocol.EventPayload.OverlayChanged { channel, source, active }) => {
+            assert channel.number == 2 && !active && source is .None
+        }
+        _ => assert false,
+    }
+    match engine_event_to_payload(freemix.engine.EngineEvent.Switcher(
+        freemix.switcher.SwitcherEvent.StreamRunningChanged { target: 7, running: true }
+    )) {
+        .Some(freemix.protocol.EventPayload.StreamChanged { target, desired_running }) => {
+            assert target.value == 7 && desired_running
+        }
+        _ => assert false,
+    }
+    match engine_event_to_payload(freemix.engine.EngineEvent.Switcher(
+        freemix.switcher.SwitcherEvent.RecorderRunningChanged { slot: 1, running: true }
+    )) {
+        .Some(freemix.protocol.EventPayload.RecordingChanged { recorder, desired_active }) => {
+            assert recorder.value == 1 && desired_active
+        }
+        _ => assert false,
+    }
+    // InputAdded needs post-commit show state for its name.
+    assert engine_event_to_payload(freemix.engine.EngineEvent.InputAdded { input: i2 }) is .None
+    let show = freemix.engine.ShowState.demo()
+    match engine_event_to_payload_in(show.clone(), freemix.engine.EngineEvent.InputAdded { input: i2 }) {
+        .Some(freemix.protocol.EventPayload.InputAdded { input, name }) => {
+            assert input == st_id(2) && name == "Camera 2"
+        }
+        _ => assert false,
+    }
+    match engine_event_to_payload_in(show.clone(), freemix.engine.EngineEvent.InputsReordered) {
+        .Some(freemix.protocol.EventPayload.InputOrderChanged { inputs }) => {
+            assert inputs.len() == 4 && inputs[0] == st_id(1) && inputs[3] == st_id(4)
+        }
+        _ => assert false,
+    }
+    // StripChanged carries strip values from show state.
+    let with_strip = show.clone()
+    with_strip.inputs[1].strip.gain_millidb = -6000
+    with_strip.inputs[1].strip.muted = true
+    match engine_event_to_payload_in(with_strip, freemix.engine.EngineEvent.StripChanged { input: i2 }) {
+        .Some(freemix.protocol.EventPayload.InputAudioChanged { input, gain_millidb, muted, .. }) => {
+            assert input == st_id(2) && gain_millidb == -6000 && muted
+        }
+        _ => assert false,
+    }
+    // Switcher program change projects DesiredSwitcher from show.
+    let swapped = st_apply(show.clone(), freemix.engine.EngineCommand.SelectPreview { input: freemix.types.InputId { value: 4 } })
+    match engine_event_to_payload_in(swapped, freemix.engine.EngineEvent.Switcher(
+        freemix.switcher.SwitcherEvent.ProgramChanged {
+            mix: 1
+            previous: .Input(i1)
+            program: .Input(freemix.types.InputId { value: 4 })
+        }
+    )) {
+        .Some(freemix.protocol.EventPayload.DesiredSwitcher { program, preview, .. }) => {
+            assert program == st_id(1)
+            assert preview == st_id(4)
+        }
+        _ => assert false,
+    }
+    // Script events need show metadata and generic token fallback.
+    let with_script = show.clone()
+    with_script.scripts.push(freemix.engine.ShowScript { script: 2, name: "Go".clone(), source: "cut".clone() })
+    match engine_event_to_payload_in(with_script.clone(), freemix.engine.EngineEvent.ScriptSet { script: 2 }) {
+        .Some(freemix.protocol.EventPayload.ScriptChanged { script, script_name, source }) => {
+            assert script == 2 && script_name == "Go" && source == "cut"
+        }
+        _ => assert false,
+    }
+    match engine_event_to_payload_in(with_script, freemix.engine.EngineEvent.ScriptSet { script: 99 }) {
+        .Some(freemix.protocol.EventPayload.ScriptRemoved { script }) => assert script == 99,
+        _ => assert false,
+    }
+    assert engine_event_to_payload(freemix.engine.EngineEvent.ShowRenamed { name: "X".clone() }) is .None
+    assert engine_event_type_token(freemix.engine.EngineEvent.ShowRenamed { name: "X".clone() }) == "show_renamed"
+    assert engine_event_type_token(freemix.engine.EngineEvent.CueListSet { list: 1 }) == "cue_list_set"
+}
+
+test "events: durable batch always has contiguous events from zero and EventMessages map revisions" {
+    let server = freemix.protocol.ServerIdentity {
+        engine_id: "eng-1".clone()
+        project_id: "1".clone()
+        state_epoch: 1
+        log_id: "log-1".clone()
+    }
+    let show = freemix.engine.ShowState.demo()
+    // Empty engine events still yield one synthetic outcome record.
+    let empty_batch = durable_batch_from_engine(server.clone(), 4, show.clone(), Vec.new(), "{\"revision\":4}".clone())
+    assert empty_batch.cursor.revision == 4
+    assert empty_batch.events.len() == 1
+    assert empty_batch.events[0].sequence == 0 && empty_batch.events[0].event_type == "outcome"
+    assert st_batch_valid(empty_batch.clone())
+
+    let authority = freemix.engine.new_authority(show.clone(), freemix.command.StateEpoch.new(1))
+    let env = freemix.command.CommandEnvelope.new(
+        freemix.command.CommandId.new("c1"),
+        freemix.command.IdempotencyKey.new("k1"),
+        freemix.engine.EngineCommand.SelectPreview { input: freemix.types.InputId { value: 4 } },
+    )
+    let outcome = freemix.engine.apply(mut authority, env, 0)
+    let new_show = freemix.engine.authority_show(authority)
+    let batch = durable_batch_from_engine(server.clone(), 1, new_show, outcome.events.clone(), "{}".clone())
+    assert st_batch_valid(batch.clone())
+    assert batch.events.len() >= 1
+    assert batch.events[0].event_type == "desired_switcher"
+    assert batch.events[0].payload.contains("preview")
+
+    let history = freemix.protocol.EditHistoryStatus.empty()
+    // Exact EventMessage mapping needs an event that carries all payload fields.
+    let authority2 = freemix.engine.new_authority(show, freemix.command.StateEpoch.new(1))
+    let rename_env = freemix.command.CommandEnvelope.new(
+        freemix.command.CommandId.new("c2"),
+        freemix.command.IdempotencyKey.new("k2"),
+        freemix.engine.EngineCommand.RenameInput {
+            input: freemix.types.InputId { value: 2 }
+            name: "Wide".clone()
+        },
+    )
+    let rename_outcome = freemix.engine.apply(mut authority2, rename_env, 0)
+    let messages = engine_events_to_messages(
+        rename_outcome.events.clone(),
+        server.engine_identity(),
+        0,
+        history,
+    )
+    assert messages.len() == 1
+    assert messages[0].cursor.revision == 1
+    match messages[0].payload.clone() {
+        .InputRenamed { input, name } => {
+            assert input == st_id(2) && name == "Wide"
+        }
+        _ => assert false,
+    }
+    // from_rev filters older revisions.
+    let filtered = engine_events_to_messages(rename_outcome.events, server.engine_identity(), 1, history)
+    assert filtered.len() == 0
+}

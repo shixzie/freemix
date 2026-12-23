@@ -1,0 +1,446 @@
+namespace freemix.network
+
+/// Default bound on remote candidates accepted per ICE generation.
+pub const WEBRTC_DEFAULT_MAX_REMOTE_CANDIDATES: u64 = 32
+/// Default bound on candidates buffered before a remote description exists.
+pub const WEBRTC_DEFAULT_MAX_BUFFERED_CANDIDATES: u64 = 16
+/// Default bound on ICE restarts in one session.
+pub const WEBRTC_DEFAULT_MAX_ICE_RESTARTS: u32 = 8
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WebrtcNegotiationRole { Polite, Impolite }
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WebrtcSignalingPhase {
+    Idle
+    HaveLocalOffer
+    HaveRemoteOffer
+    Connecting
+    Connected
+    Disconnected
+    Closed
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WebrtcOfferOutcome { Accepted, AcceptedAfterRollback, IgnoredGlare }
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WebrtcCandidateOutcome { Applied, Buffered }
+
+@derive(Eq, Show)
+pub enum WebrtcSignalingError {
+    Sdp { error: WebrtcSdpError }
+    InvalidTransition { operation: str, phase: WebrtcSignalingPhase }
+    TooManyCandidates { maximum: u64 }
+    TooManyBufferedCandidates { maximum: u64 }
+    UnknownMid { mid: str }
+    StaleCandidate
+    DuplicateCandidate
+    CandidateAfterEndOfCandidates
+    IceRestartLimit { maximum: u32 }
+    IceCredentialsReused
+    IceRestartCredentialsRequired
+    InvalidConfig { reason: str }
+}
+
+@derive(Eq, Show)
+pub struct WebrtcSignalingConfig {
+    pub role: WebrtcNegotiationRole
+    pub local: WebrtcLocalEndpoint
+    pub session_id: u64
+    pub max_remote_candidates: u64
+    pub max_buffered_candidates: u64
+    pub max_ice_restarts: u32
+}
+
+pub fn WebrtcSignalingConfig.new(
+    role: WebrtcNegotiationRole,
+    local: WebrtcLocalEndpoint,
+    session_id: u64,
+) -> WebrtcSignalingConfig {
+    WebrtcSignalingConfig {
+        role,
+        local: local.clone(),
+        session_id,
+        max_remote_candidates: WEBRTC_DEFAULT_MAX_REMOTE_CANDIDATES,
+        max_buffered_candidates: WEBRTC_DEFAULT_MAX_BUFFERED_CANDIDATES,
+        max_ice_restarts: WEBRTC_DEFAULT_MAX_ICE_RESTARTS,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WebrtcRemoteCandidate {
+    pub mid: str
+    pub candidate: WebrtcSdpCandidate
+}
+
+@derive(Eq, Show)
+pub struct WebrtcSignalingSession {
+    pub config: WebrtcSignalingConfig
+    pub phase: WebrtcSignalingPhase
+    pub before_offer: WebrtcSignalingPhase
+    pub session_version: u64
+    pub ice_generation: u32
+    pub ice_restarts: u32
+    pub ice_changed: bool
+    pub remote_restart_in_offer: bool
+    pub pending_local_offer: Option<WebrtcSdp>
+    pub local_description: Option<WebrtcSdp>
+    pub remote_description: Option<WebrtcSdp>
+    pub remote_candidates: Vec<WebrtcRemoteCandidate>
+    pub buffered_candidates: Vec<WebrtcRemoteCandidate>
+    pub remote_end_of_candidates: bool
+    pub dropped_buffered_candidates: u64
+}
+
+pub fn WebrtcSignalingSession.new(config: WebrtcSignalingConfig) -> WebrtcSignalingSession fails { WebrtcSignalingError } {
+    try {
+        config.local.validate()?
+    } catch {
+        error => fail WebrtcSignalingError.Sdp { error },
+    }
+    if config.max_remote_candidates == 0 || config.max_buffered_candidates == 0 {
+        fail WebrtcSignalingError.InvalidConfig { reason: "candidate bounds must be nonzero" }
+    }
+    WebrtcSignalingSession {
+        config: config.clone(),
+        phase: .Idle,
+        before_offer: .Idle,
+        session_version: 0,
+        ice_generation: 0,
+        ice_restarts: 0,
+        ice_changed: true,
+        remote_restart_in_offer: false,
+        pending_local_offer: .None,
+        local_description: .None,
+        remote_description: .None,
+        remote_candidates: [],
+        buffered_candidates: [],
+        remote_end_of_candidates: false,
+        dropped_buffered_candidates: 0,
+    }
+}
+
+pub fn WebrtcSignalingSession.phase(s: WebrtcSignalingSession) -> WebrtcSignalingPhase { s.phase }
+pub fn WebrtcSignalingSession.role(s: WebrtcSignalingSession) -> WebrtcNegotiationRole { s.config.role }
+pub fn WebrtcSignalingSession.ice_generation(s: WebrtcSignalingSession) -> u32 { s.ice_generation }
+pub fn WebrtcSignalingSession.local_ice(s: WebrtcSignalingSession) -> WebrtcIceCredentials {
+    s.config.local.ice.clone()
+}
+pub fn WebrtcSignalingSession.local_description(s: WebrtcSignalingSession) -> Option<WebrtcSdp> {
+    s.local_description.clone()
+}
+pub fn WebrtcSignalingSession.pending_local_offer(s: WebrtcSignalingSession) -> Option<WebrtcSdp> {
+    s.pending_local_offer.clone()
+}
+pub fn WebrtcSignalingSession.remote_description(s: WebrtcSignalingSession) -> Option<WebrtcSdp> {
+    s.remote_description.clone()
+}
+pub fn WebrtcSignalingSession.remote_candidates(s: WebrtcSignalingSession) -> Vec<WebrtcRemoteCandidate> {
+    s.remote_candidates.clone()
+}
+pub fn WebrtcSignalingSession.buffered_candidates(s: WebrtcSignalingSession) -> Vec<WebrtcRemoteCandidate> {
+    s.buffered_candidates.clone()
+}
+pub fn WebrtcSignalingSession.remote_end_of_candidates(s: WebrtcSignalingSession) -> bool {
+    s.remote_end_of_candidates
+}
+pub fn WebrtcSignalingSession.dropped_buffered_candidates(s: WebrtcSignalingSession) -> u64 {
+    s.dropped_buffered_candidates
+}
+
+pub fn WebrtcSignalingSession.create_offer(mut s: WebrtcSignalingSession) -> str fails { WebrtcSignalingError } {
+    webrtc_require(s, "create an offer", .Idle, true)?
+    webrtc_make_offer(mut s)?
+}
+
+pub fn WebrtcSignalingSession.receive_offer(
+    mut s: WebrtcSignalingSession,
+    text: str,
+) -> WebrtcOfferOutcome fails { WebrtcSignalingError } {
+    if !webrtc_phase_allows_offer(s.phase) {
+        fail WebrtcSignalingError.InvalidTransition { operation: "receive an offer", phase: s.phase }
+    }
+    let offer = try { WebrtcSdp.parse(text)? } catch {
+        error => fail WebrtcSignalingError.Sdp { error },
+    }
+    let outcome = WebrtcOfferOutcome.Accepted
+    if s.phase == .HaveLocalOffer {
+        match s.config.role {
+            .Impolite => return .IgnoredGlare,
+            .Polite => {
+                s.pending_local_offer = .None
+                s.phase = s.before_offer
+                outcome = .AcceptedAfterRollback
+            }
+        }
+    }
+    s.before_offer = s.phase
+    let had_remote = s.remote_description is .Some(_)
+    let restarted = webrtc_apply_remote(mut s, offer)
+    s.remote_restart_in_offer = restarted && had_remote
+    s.phase = .HaveRemoteOffer
+    outcome
+}
+
+pub fn WebrtcSignalingSession.remote_ice_restart_pending(s: WebrtcSignalingSession) -> bool {
+    if s.phase != .HaveRemoteOffer || !s.remote_restart_in_offer { return false }
+    match s.local_description {
+        .Some(local) => local.ice() == s.config.local.ice,
+        .None => false,
+    }
+}
+
+pub fn WebrtcSignalingSession.create_answer(mut s: WebrtcSignalingSession) -> str fails { WebrtcSignalingError } {
+    webrtc_require(s, "create an answer", .HaveRemoteOffer, false)?
+    if s.remote_ice_restart_pending() {
+        fail WebrtcSignalingError.IceRestartCredentialsRequired
+    }
+    let .Some(offer) = s.remote_description.clone() else {
+        fail WebrtcSignalingError.InvalidTransition { operation: "create an answer", phase: s.phase }
+    }
+    let answer = try {
+        WebrtcSdp.answer(offer, s.config.local.clone(), s.config.session_id, s.session_version)?
+    } catch {
+        error => fail WebrtcSignalingError.Sdp { error },
+    }
+    s.session_version += 1
+    let text = answer.render()
+    s.local_description = .Some(answer)
+    s.remote_restart_in_offer = false
+    webrtc_finish_negotiation(mut s)
+    text
+}
+
+pub fn WebrtcSignalingSession.create_restart_answer(
+    mut s: WebrtcSignalingSession,
+    credentials: WebrtcIceCredentials,
+) -> str fails { WebrtcSignalingError } {
+    webrtc_require(s, "create an answer", .HaveRemoteOffer, false)?
+    let current = s.config.local.ice.clone()
+    if credentials.ufrag() == current.ufrag || credentials.pwd() == current.pwd {
+        fail WebrtcSignalingError.IceCredentialsReused
+    }
+    let previous = s.config.local.ice.clone()
+    s.config.local.ice = credentials.clone()
+    let answer_text = try {
+        let text = WebrtcSignalingSession.create_answer(mut s)?
+        text
+    } catch {
+        error => {
+            s.config.local.ice = previous
+            fail error
+        }
+    }
+    s.ice_generation += 1
+    answer_text
+}
+
+pub fn WebrtcSignalingSession.receive_answer(
+    mut s: WebrtcSignalingSession,
+    text: str,
+) -> () fails { WebrtcSignalingError } {
+    webrtc_require(s, "receive an answer", .HaveLocalOffer, false)?
+    let answer = try { WebrtcSdp.parse(text)? } catch {
+        error => fail WebrtcSignalingError.Sdp { error },
+    }
+    let .Some(offer) = s.pending_local_offer.clone() else {
+        fail WebrtcSignalingError.InvalidTransition { operation: "receive an answer", phase: s.phase }
+    }
+    try {
+        answer.validate_answer_for(offer)?
+    } catch {
+        error => fail WebrtcSignalingError.Sdp { error },
+    }
+    s.local_description = .Some(offer)
+    s.pending_local_offer = .None
+    let _ = webrtc_apply_remote(mut s, answer)
+    webrtc_finish_negotiation(mut s)
+}
+
+pub fn WebrtcSignalingSession.rollback(mut s: WebrtcSignalingSession) -> () fails { WebrtcSignalingError } {
+    webrtc_require(s, "roll back", .HaveLocalOffer, false)?
+    s.pending_local_offer = .None
+    s.phase = s.before_offer
+}
+
+pub fn WebrtcSignalingSession.add_remote_candidate(
+    mut s: WebrtcSignalingSession,
+    mid: str,
+    candidate: str,
+) -> WebrtcCandidateOutcome fails { WebrtcSignalingError } {
+    if s.phase == .Closed {
+        fail WebrtcSignalingError.InvalidTransition { operation: "add a candidate", phase: s.phase }
+    }
+    let parsed = try { WebrtcSdpCandidate.parse(candidate)? } catch {
+        error => fail WebrtcSignalingError.Sdp { error },
+    }
+    let entry = WebrtcRemoteCandidate { mid: mid.clone(), candidate: parsed }
+    let awaiting_new_generation = false
+    if s.phase == .HaveLocalOffer && s.ice_changed {
+        if entry.candidate.ufrag is .Some(ufrag) {
+            if s.remote_description is .Some(remote) {
+                if remote.ice().ufrag() != ufrag { awaiting_new_generation = true }
+            }
+        }
+    }
+    if s.remote_description is .None || awaiting_new_generation {
+        for existing in s.buffered_candidates {
+            if existing == entry { fail WebrtcSignalingError.DuplicateCandidate }
+        }
+        if s.buffered_candidates.len() >= s.config.max_buffered_candidates {
+            fail WebrtcSignalingError.TooManyBufferedCandidates { maximum: s.config.max_buffered_candidates }
+        }
+        s.buffered_candidates.push(entry)
+        return .Buffered
+    }
+    webrtc_apply_candidate(mut s, entry)?
+    .Applied
+}
+
+pub fn WebrtcSignalingSession.remote_end_of_candidates_received(
+    mut s: WebrtcSignalingSession,
+) -> () fails { WebrtcSignalingError } {
+    if s.remote_description is .None || s.phase == .Closed {
+        fail WebrtcSignalingError.InvalidTransition { operation: "end remote candidates", phase: s.phase }
+    }
+    s.remote_end_of_candidates = true
+}
+
+pub fn WebrtcSignalingSession.ice_connected(mut s: WebrtcSignalingSession) -> () fails { WebrtcSignalingError } {
+    webrtc_require(s, "mark connected", .Connecting, false)?
+    s.phase = .Connected
+}
+
+pub fn WebrtcSignalingSession.ice_disconnected(mut s: WebrtcSignalingSession) -> () fails { WebrtcSignalingError } {
+    if !(s.phase == .Connecting || s.phase == .Connected) {
+        fail WebrtcSignalingError.InvalidTransition { operation: "mark disconnected", phase: s.phase }
+    }
+    s.phase = .Disconnected
+}
+
+pub fn WebrtcSignalingSession.restart_ice(
+    mut s: WebrtcSignalingSession,
+    credentials: WebrtcIceCredentials,
+) -> str fails { WebrtcSignalingError } {
+    if !(s.phase == .Connecting || s.phase == .Connected || s.phase == .Disconnected) {
+        fail WebrtcSignalingError.InvalidTransition { operation: "restart ICE", phase: s.phase }
+    }
+    if s.ice_restarts >= s.config.max_ice_restarts {
+        fail WebrtcSignalingError.IceRestartLimit { maximum: s.config.max_ice_restarts }
+    }
+    let current = s.config.local.ice.clone()
+    if credentials.ufrag() == current.ufrag || credentials.pwd() == current.pwd {
+        fail WebrtcSignalingError.IceCredentialsReused
+    }
+    s.config.local.ice = credentials.clone()
+    s.ice_restarts += 1
+    s.ice_generation += 1
+    s.ice_changed = true
+    webrtc_make_offer(mut s)?
+}
+
+pub fn WebrtcSignalingSession.close(mut s: WebrtcSignalingSession) -> () {
+    s.phase = .Closed
+    s.pending_local_offer = .None
+    s.buffered_candidates = []
+}
+
+priv fn webrtc_phase_allows_offer(phase: WebrtcSignalingPhase) -> bool {
+    phase == .Idle || phase == .HaveLocalOffer || phase == .Connected || phase == .Disconnected
+}
+
+priv fn webrtc_require(
+    s: WebrtcSignalingSession,
+    operation: str,
+    required: WebrtcSignalingPhase,
+    also_idle_or_connected: bool,
+) -> () fails { WebrtcSignalingError } {
+    let allowed = if also_idle_or_connected {
+        s.phase == .Idle || s.phase == .Connected
+    } else {
+        s.phase == required
+    }
+    if !allowed {
+        fail WebrtcSignalingError.InvalidTransition { operation: operation.clone(), phase: s.phase }
+    }
+}
+
+priv fn webrtc_make_offer(mut s: WebrtcSignalingSession) -> str fails { WebrtcSignalingError } {
+    let offer = try {
+        WebrtcSdp.offer(s.config.local.clone(), s.config.session_id, s.session_version)?
+    } catch {
+        error => fail WebrtcSignalingError.Sdp { error },
+    }
+    s.session_version += 1
+    let text = offer.render()
+    s.pending_local_offer = .Some(offer)
+    s.before_offer = s.phase
+    s.phase = .HaveLocalOffer
+    text
+}
+
+priv fn webrtc_apply_remote(mut s: WebrtcSignalingSession, description: WebrtcSdp) -> bool {
+    let remote_restart = match s.remote_description {
+        .None => true,
+        .Some(previous) => previous.ice() != description.ice(),
+    }
+    if remote_restart {
+        s.remote_candidates = []
+        s.remote_end_of_candidates = false
+        s.ice_changed = true
+    }
+    s.remote_description = .Some(description.clone())
+    remote_restart
+}
+
+priv fn webrtc_finish_negotiation(mut s: WebrtcSignalingSession) -> () {
+    let resumes = s.before_offer == .Connected && !s.ice_changed
+    s.phase = if resumes { .Connected } else { .Connecting }
+    s.ice_changed = false
+    s.before_offer = s.phase
+    let buffered = s.buffered_candidates.clone()
+    s.buffered_candidates = []
+    for entry in buffered {
+        let result: Result<(), WebrtcSignalingError> = try {
+            webrtc_apply_candidate(mut s, entry.clone())?
+            Result.Ok(())
+        } catch {
+            error => Result.Err(error)
+        }
+        match result {
+            .Ok(_) => {}
+            .Err(WebrtcSignalingError.DuplicateCandidate) => {}
+            .Err(_) => s.dropped_buffered_candidates += 1,
+        }
+    }
+}
+
+priv fn webrtc_apply_candidate(
+    mut s: WebrtcSignalingSession,
+    entry: WebrtcRemoteCandidate,
+) -> () fails { WebrtcSignalingError } {
+    let .Some(remote) = s.remote_description.clone() else {
+        fail WebrtcSignalingError.StaleCandidate
+    }
+    if remote.section(entry.mid) is .None {
+        fail WebrtcSignalingError.UnknownMid { mid: entry.mid.clone() }
+    }
+    if entry.candidate.ufrag is .Some(ufrag) {
+        if ufrag != remote.ice().ufrag() {
+            fail WebrtcSignalingError.StaleCandidate
+        }
+    }
+    if s.remote_end_of_candidates {
+        fail WebrtcSignalingError.CandidateAfterEndOfCandidates
+    }
+    for existing in s.remote_candidates {
+        if existing.candidate == entry.candidate {
+            fail WebrtcSignalingError.DuplicateCandidate
+        }
+    }
+    if s.remote_candidates.len() >= s.config.max_remote_candidates {
+        fail WebrtcSignalingError.TooManyCandidates { maximum: s.config.max_remote_candidates }
+    }
+    s.remote_candidates.push(entry.clone())
+}

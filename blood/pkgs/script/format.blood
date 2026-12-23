@@ -1,0 +1,155 @@
+namespace freemix.script
+
+/// The canonical source text of a string literal value (quoted and escaped).
+pub fn quote_string(value: str) -> str {
+    let out = "\""
+    for c: u32 in value.chars() {
+        if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn BinaryOp.symbol(op: BinaryOp) -> str {
+    match op {
+        .Add => "+",
+        .Sub => "-",
+        .Mul => "*",
+        .Div => "/",
+        .Rem => "%",
+        .Eq => "==",
+        .Ne => "!=",
+        .Lt => "<",
+        .Le => "<=",
+        .Gt => ">",
+        .Ge => ">=",
+        .And => "and",
+        .Or => "or",
+    }
+}
+
+/// Canonical expression text: every operator node keeps explicit parentheses,
+/// so parsing the text rebuilds the same tree.
+pub fn Expr.format(expr: Expr) -> str {
+    match expr.kind {
+        .Int(value) => "${value}",
+        .Str(value) => quote_string(value),
+        .Bool(value) => if value { "true" } else { "false" },
+        .Var(name) => name.clone(),
+        .Builtin(Builtin.Program) => "program",
+        .Builtin(Builtin.Preview) => "preview",
+        .Unary(UnaryOp.Not, operand) => {
+            let inner = operand.view().format()
+            "(not ${inner})"
+        }
+        .Unary(UnaryOp.Neg, operand) => {
+            let inner = operand.view().format()
+            "-(${inner})"
+        }
+        .Binary(op, left, right) => {
+            let left_text = left.view().format()
+            let right_text = right.view().format()
+            "(${left_text} ${op.symbol()} ${right_text})"
+        }
+    }
+}
+
+priv fn args_text(arguments: Vec<Expr>) -> str {
+    let parts: Vec<str> = []
+    for argument in arguments {
+        parts.push(argument.format())
+    }
+    std.text.join(parts, ", ")
+}
+
+/// The canonical source text of one statement line plus its nested body lines.
+pub fn Statement.format_lines(statement: Statement, indent: u64, mut lines: Vec<str>) {
+    let pad = ""
+    let i: u64 = 0
+    while i < indent {
+        pad.push("  ")
+        i += 1u64
+    }
+    match statement.kind {
+        .Let { name, value } => {
+            let value_text = value.format()
+            lines.push("${pad}let ${name} = ${value_text}")
+        }
+        .If { arms, otherwise } => {
+            let index: u64 = 0
+            while index < arms.len() {
+                let arm = arms[index].clone()
+                let keyword = if index == 0u64 { "if" } else { "elif" }
+                let condition_text = arm.1.format()
+                lines.push("${pad}${keyword} ${condition_text}")
+                for nested in arm.2 {
+                    Statement.format_lines(nested.clone(), indent + 1u64, mut lines)
+                }
+                index += 1u64
+            }
+            if otherwise.len() > 0 {
+                lines.push("${pad}else")
+                for nested in otherwise {
+                    Statement.format_lines(nested.clone(), indent + 1u64, mut lines)
+                }
+            }
+            lines.push("${pad}end")
+        }
+        .Repeat { count, body } => {
+            let count_text = count.format()
+            lines.push("${pad}repeat ${count_text}")
+            for nested in body {
+                Statement.format_lines(nested.clone(), indent + 1u64, mut lines)
+            }
+            lines.push("${pad}end")
+        }
+        .While { condition, body } => {
+            let condition_text = condition.format()
+            lines.push("${pad}while ${condition_text}")
+            for nested in body {
+                Statement.format_lines(nested.clone(), indent + 1u64, mut lines)
+            }
+            lines.push("${pad}end")
+        }
+        .Stop => lines.push("${pad}stop"),
+        .Wait { frames } => {
+            let frames_text = frames.format()
+            lines.push("${pad}wait ${frames_text}")
+        }
+        .Action { verb, effect, arguments } => {
+            let line = "${pad}${verb.word()}"
+            match effect {
+                .Some(found) => {
+                    line.push(" ")
+                    line.push(found.word())
+                    if arguments.len() > 0 {
+                        line.push(", ")
+                        line.push(args_text(arguments.clone()))
+                    }
+                }
+                .None => {
+                    if arguments.len() > 0 {
+                        line.push(" ")
+                        line.push(args_text(arguments.clone()))
+                    }
+                }
+            }
+            lines.push(line)
+        }
+    }
+}
+
+/// Canonical source text for a whole program, one statement per line.
+pub fn Program.format(program: Program) -> str {
+    let lines: Vec<str> = []
+    for statement in program.statements {
+        Statement.format_lines(statement.clone(), 0u64, mut lines)
+    }
+    std.text.join(lines, "\n")
+}

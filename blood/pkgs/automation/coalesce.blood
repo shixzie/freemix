@@ -1,0 +1,446 @@
+namespace freemix.automation
+
+/// How repeated triggers within a debounce window collapse.
+@derive(Copy, Eq, Show, std.Json)
+pub enum CoalesceMode {
+    /// Leading edge: emit the first trigger and suppress repeats until the window passes.
+    First
+    /// Trailing edge: keep only the latest trigger and emit it when the window settles.
+    Latest
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CoalescedTrigger {
+    pub source: str
+    pub kind: str
+    pub first_at_ms: u64
+    pub last_at_ms: u64
+    pub count: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OfferDisposition {
+    Emitted
+    Buffered
+    Replaced
+    Suppressed
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TriggerOffer {
+    pub disposition: OfferDisposition
+    pub event: Option<CoalescedTrigger>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TriggerCoalesceTelemetry {
+    pub offered: u64
+    pub emitted: u64
+    pub buffered: u64
+    pub replaced: u64
+    pub suppressed: u64
+    pub flushed: u64
+}
+
+pub const MAX_COALESCE_PENDING: u64 = 4096
+
+/// Per-source trigger debouncer with bounded pending slots.
+pub struct TriggerCoalescer {
+    window_ms: u64
+    mode: CoalesceMode
+    pending: Map<str, CoalescedTrigger>
+    order: Vec<str>
+    last_emit_ms: Map<str, u64>
+    telemetry: TriggerCoalesceTelemetry
+}
+
+pub fn TriggerCoalescer.new(window_ms: u64, mode: CoalesceMode) -> TriggerCoalescer {
+    TriggerCoalescer {
+        window_ms
+        mode
+        pending: Map.new()
+        order: []
+        last_emit_ms: Map.new()
+        telemetry: TriggerCoalesceTelemetry {
+            offered: 0
+            emitted: 0
+            buffered: 0
+            replaced: 0
+            suppressed: 0
+            flushed: 0
+        }
+    }
+}
+
+pub fn TriggerCoalescer.window_ms(c: TriggerCoalescer) -> u64 {
+    c.window_ms
+}
+
+pub fn TriggerCoalescer.telemetry(c: TriggerCoalescer) -> TriggerCoalesceTelemetry {
+    c.telemetry
+}
+
+pub fn TriggerCoalescer.pending_len(c: TriggerCoalescer) -> u64 {
+    c.order.len()
+}
+
+/// Offers one trigger event from `source`.
+pub fn TriggerCoalescer.offer(mut c: TriggerCoalescer, source: str, kind: str, timestamp_ms: u64) -> TriggerOffer {
+    c.telemetry.offered += 1
+    if c.mode == .First || c.window_ms == 0 {
+        if c.window_ms > 0 {
+            if c.last_emit_ms.lookup_str(source) is .Some(last) {
+                if timestamp_ms >= last && timestamp_ms - last < c.window_ms {
+                    c.telemetry.suppressed += 1
+                    return TriggerOffer { disposition: .Suppressed, event: .None }
+                }
+            }
+        }
+        if c.window_ms > 0 {
+            c.last_emit_ms.insert(source.clone(), timestamp_ms)
+        }
+        c.telemetry.emitted += 1
+        let event = CoalescedTrigger {
+            source: source.clone()
+            kind: kind.clone()
+            first_at_ms: timestamp_ms
+            last_at_ms: timestamp_ms
+            count: 1
+        }
+        return TriggerOffer { disposition: .Emitted, event: .Some(event) }
+    }
+    // Latest mode: retain one pending trigger per source until poll.
+    match c.pending.lookup_str(source) {
+        .Some(existing) => {
+            let updated = CoalescedTrigger {
+                source: source.clone()
+                kind: kind.clone()
+                first_at_ms: existing.first_at_ms
+                last_at_ms: if timestamp_ms >= existing.first_at_ms { timestamp_ms } else { existing.last_at_ms }
+                count: existing.count + 1
+            }
+            c.pending.insert(source.clone(), updated)
+            c.telemetry.replaced += 1
+            TriggerOffer { disposition: .Replaced, event: .None }
+        }
+        .None => {
+            if c.order.len() >= MAX_COALESCE_PENDING {
+                c.telemetry.suppressed += 1
+                return TriggerOffer { disposition: .Suppressed, event: .None }
+            }
+            let event = CoalescedTrigger {
+                source: source.clone()
+                kind: kind.clone()
+                first_at_ms: timestamp_ms
+                last_at_ms: timestamp_ms
+                count: 1
+            }
+            c.order.push(source.clone())
+            c.pending.insert(source.clone(), event)
+            c.telemetry.buffered += 1
+            TriggerOffer { disposition: .Buffered, event: .None }
+        }
+    }
+}
+
+/// Emits trailing triggers whose window has elapsed by `now_ms`.
+pub fn TriggerCoalescer.poll(mut c: TriggerCoalescer, now_ms: u64) -> Vec<CoalescedTrigger> {
+    let out: Vec<CoalescedTrigger> = []
+    if c.mode != .Latest || c.window_ms == 0 {
+        return out
+    }
+    let kept: Vec<str> = []
+    let i: u64 = 0
+    while i < c.order.len() {
+        let source = c.order[i].clone()
+        match c.pending.lookup_str(source) {
+            .Some(event) => {
+                let due = event.last_at_ms + c.window_ms
+                if now_ms >= due {
+                    c.pending.remove(source.clone())
+                    c.last_emit_ms.insert(source.clone(), event.last_at_ms)
+                    c.telemetry.emitted += 1
+                    out.push(event)
+                } else {
+                    kept.push(source)
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    c.order = kept
+    out
+}
+
+/// Emits every pending trailing trigger immediately.
+pub fn TriggerCoalescer.flush(mut c: TriggerCoalescer) -> Vec<CoalescedTrigger> {
+    let out: Vec<CoalescedTrigger> = []
+    let i: u64 = 0
+    while i < c.order.len() {
+        let source = c.order[i].clone()
+        match c.pending.remove(source.clone()) {
+            .Some(event) => {
+                c.last_emit_ms.insert(source.clone(), event.last_at_ms)
+                c.telemetry.emitted += 1
+                out.push(event)
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    c.order = []
+    c.pending = Map.new()
+    c.telemetry.flushed += out.len()
+    out
+}
+
+pub fn TriggerCoalescer.discard(mut c: TriggerCoalescer, source: str) -> Option<CoalescedTrigger> {
+    let removed = c.pending.remove(source.clone())
+    if removed is .Some(_) {
+        let kept: Vec<str> = []
+        let i: u64 = 0
+        while i < c.order.len() {
+            if c.order[i] != source { kept.push(c.order[i].clone()) }
+            i += 1
+        }
+        c.order = kept
+    }
+    removed
+}
+
+// --------------------------------------------------------- control coalescer
+
+pub const MAX_COALESCER_CAPACITY: u64 = 4096
+pub const MAX_COALESCE_POLICIES: u64 = 4096
+pub const MAX_COALESCE_PORT_BYTES: u64 = 256
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CoalescePolicy {
+    Latest
+    Sum
+    Ordered
+}
+
+pub fn CoalescePolicy.default_for(value: ControlValue) -> CoalescePolicy {
+    match value {
+        .Absolute { .. } | .Float { .. } | .Integer { .. } => .Latest
+        .Delta { .. } => .Sum
+        .Button { .. } => .Ordered
+    }
+}
+
+@derive(Show)
+pub struct CoalescedControlEvent {
+    pub port: str
+    pub event: ControlEvent
+    pub first_at_ms: u64
+    pub last_at_ms: u64
+    pub merged: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CoalesceOutcome {
+    Queued
+    Merged
+}
+
+@derive(Eq, Show, std.Json)
+pub enum CoalesceError {
+    InvalidCapacity { capacity: u64 }
+    InvalidPort { port: str }
+    NonFiniteValue
+    Full { capacity: u64 }
+    TooManyPolicies { limit: u64 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CoalescerTelemetry {
+    pub offered: u64
+    pub merged: u64
+    pub rejected: u64
+    pub drained: u64
+    pub ticks: u64
+}
+
+priv fn control_id_key(c: ControlId) -> str {
+    match c {
+        .MidiNote { channel, note } => "mn:${channel.index}:${note}"
+        .MidiCc { channel, controller } => "mc:${channel.index}:${controller}"
+        .MidiCc14 { channel, controller } => "m14:${channel.index}:${controller}"
+        .MidiPitchBend { channel } => "mpb:${channel.index}"
+        .MidiChannelPressure { channel } => "mcp:${channel.index}"
+        .MidiPolyPressure { channel, note } => "mpp:${channel.index}:${note}"
+        .MidiProgram { channel, program } => "mpr:${channel.index}:${program}"
+        .Osc { address } => "osc:${address}"
+        .Hid { usage_page, usage } => "hid:${usage_page}:${usage}"
+    }
+}
+
+priv fn valid_coalesce_port(port: str) -> bool {
+    let bytes: [u8] = port
+    if bytes.len() == 0 || bytes.len() > MAX_COALESCE_PORT_BYTES { return false }
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 32 || b == 127 { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn coalesce_sum(a: i32, b: i32) -> i32 {
+    let sum = a.to_i64() + b.to_i64()
+    if sum > 2_147_483_647 { 2_147_483_647 }
+    else if sum < -2_147_483_648 { -2_147_483_648 }
+    else { sum.to_i32() }
+}
+
+/// Per-control, per-tick coalescer for high-rate inbound control events.
+pub struct ControlCoalescer {
+    capacity: u64
+    pending: Vec<CoalescedControlEvent>
+    keys: Vec<str>
+    mergeable: Map<str, u64>
+    policies: Map<str, CoalescePolicy>
+    telemetry: CoalescerTelemetry
+}
+
+pub fn ControlCoalescer.new(capacity: u64) -> ControlCoalescer fails { CoalesceError } {
+    if capacity == 0 || capacity > MAX_COALESCER_CAPACITY {
+        fail CoalesceError.InvalidCapacity { capacity }
+    }
+    ControlCoalescer {
+        capacity
+        pending: []
+        keys: []
+        mergeable: Map.new()
+        policies: Map.new()
+        telemetry: CoalescerTelemetry { offered: 0, merged: 0, rejected: 0, drained: 0, ticks: 0 }
+    }
+}
+
+pub fn ControlCoalescer.capacity(c: ControlCoalescer) -> u64 {
+    c.capacity
+}
+
+pub fn ControlCoalescer.pending(c: ControlCoalescer) -> u64 {
+    c.pending.len()
+}
+
+pub fn ControlCoalescer.telemetry(c: ControlCoalescer) -> CoalescerTelemetry {
+    c.telemetry
+}
+
+pub fn ControlCoalescer.set_policy(mut c: ControlCoalescer, port: str, control: ControlId, policy: CoalescePolicy) -> () fails { CoalesceError } {
+    if !valid_coalesce_port(port) { fail CoalesceError.InvalidPort { port: port.clone() } }
+    let key = "${port}|${control_id_key(control)}"
+    if c.policies.lookup_str(key) is .None && c.policies.len() >= MAX_COALESCE_POLICIES {
+        fail CoalesceError.TooManyPolicies { limit: MAX_COALESCE_POLICIES }
+    }
+    c.policies.insert(key.clone(), policy)
+}
+
+pub fn ControlCoalescer.clear_policy(mut c: ControlCoalescer, port: str, control: ControlId) -> Option<CoalescePolicy> {
+    let key = "${port}|${control_id_key(control)}"
+    c.policies.remove(key)
+}
+
+priv fn ControlCoalescer.policy_for(c: ControlCoalescer, key: str, value: ControlValue) -> CoalescePolicy {
+    let policy = match c.policies.lookup_str(key) {
+        .Some(p) => p,
+        .None => CoalescePolicy.default_for(value)
+    }
+    match value {
+        .Button { .. } | .Delta { .. } => {
+            if policy == .Sum && value is .Delta { .Sum }
+            else if policy == .Sum { .Ordered }
+            else { policy }
+        }
+        _ => {
+            if policy == .Sum { .Ordered } else { policy }
+        }
+    }
+}
+
+/// Offers one decoded control event from `port`.
+pub fn ControlCoalescer.offer(mut c: ControlCoalescer, port: str, event: ControlEvent, timestamp_ms: u64) -> CoalesceOutcome fails { CoalesceError } {
+    if !valid_coalesce_port(port) { fail CoalesceError.InvalidPort { port: port.clone() } }
+    match event.value {
+        .Float { value } => if !value.is_finite() { fail CoalesceError.NonFiniteValue }
+        _ => {}
+    }
+    c.telemetry.offered += 1
+    let key = "${port}|${control_id_key(event.control)}"
+    let policy = c.policy_for(key, event.value)
+    if policy != .Ordered {
+        if c.mergeable.lookup_str(key) is .Some(index) {
+            let slot = c.pending[index].clone()
+            let merged_value = match (policy, slot.event.value, event.value) {
+                (.Sum, .Delta { steps: a }, .Delta { steps: b }) => ControlValue.Delta { steps: coalesce_sum(a, b) }
+                _ => event.value
+            }
+            c.pending[index] = CoalescedControlEvent {
+                port: port.clone()
+                event: ControlEvent { control: event.control.clone(), value: merged_value }
+                first_at_ms: slot.first_at_ms
+                last_at_ms: timestamp_ms
+                merged: slot.merged + 1
+            }
+            c.telemetry.merged += 1
+            return .Merged
+        }
+    }
+    if c.pending.len() >= c.capacity {
+        c.telemetry.rejected += 1
+        fail CoalesceError.Full { capacity: c.capacity }
+    }
+    if policy != .Ordered {
+        c.mergeable.insert(key.clone(), c.pending.len())
+    }
+    c.keys.push(key.clone())
+    c.pending.push(CoalescedControlEvent {
+        port: port.clone()
+        event: ControlEvent { control: event.control.clone(), value: event.value }
+        first_at_ms: timestamp_ms
+        last_at_ms: timestamp_ms
+        merged: 0
+    })
+    .Queued
+}
+
+/// Ends the tick and returns pending events in first-arrival order.
+pub fn ControlCoalescer.drain(mut c: ControlCoalescer) -> Vec<CoalescedControlEvent> {
+    c.mergeable = Map.new()
+    c.telemetry.ticks += 1
+    let out = c.pending.clone()
+    c.pending = []
+    c.keys = []
+    c.telemetry.drained += out.len()
+    out
+}
+
+pub fn ControlCoalescer.discard_port(mut c: ControlCoalescer, port: str) -> u64 {
+    let dropped = c.pending.len()
+    let kept: Vec<CoalescedControlEvent> = []
+    let kept_keys: Vec<str> = []
+    let new_mergeable: Map<str, u64> = Map.new()
+    let i: u64 = 0
+    while i < c.pending.len() {
+        if c.pending[i].port != port {
+            let key = c.keys[i].clone()
+            let new_index = kept.len()
+            if c.mergeable.lookup_str(key) is .Some(_) {
+                new_mergeable.insert(key.clone(), new_index)
+            }
+            kept.push(c.pending[i].clone())
+            kept_keys.push(key)
+        }
+        i += 1
+    }
+    let result = dropped - kept.len()
+    c.pending = kept
+    c.keys = kept_keys
+    c.mergeable = new_mergeable
+    result
+}

@@ -1,0 +1,388 @@
+namespace freemix.model
+
+/// Current persisted `project.json` schema version (fm-model CURRENT_SCHEMA_VERSION).
+pub const CURRENT_SCHEMA_VERSION: u64 = 118
+
+pub const MAX_INPUT_NAME_BYTES: u64 = 128
+pub const MAX_VIDEO_WIDTH: u64 = 8_192
+pub const MAX_VIDEO_HEIGHT: u64 = 8_192
+pub const MIN_FRAME_RATE_FPS: u64 = 1
+pub const MAX_FRAME_RATE_FPS: u64 = 240
+pub const MIN_AUDIO_SAMPLE_RATE_HZ: u64 = 8_000
+pub const MAX_AUDIO_SAMPLE_RATE_HZ: u64 = 384_000
+pub const MAX_AUDIO_CHANNELS: u64 = 16
+
+pub const MAX_RENDERED_LAYERS: u64 = 64
+pub const MAX_EFFECTS_PER_LAYER: u64 = 8
+pub const MAX_OVERLAY_CHANNELS: u64 = 8
+pub const MAX_MIX_NUMBER: u64 = 16
+pub const MAIN_MIX_NUMBER: u64 = 1
+pub const MAX_SECONDARY_MIXES: u64 = 15
+pub const AUX_BUS_COUNT: u64 = 7
+pub const AUDIO_GROUP_COUNT: u64 = 4
+pub const MAX_LOGICAL_OUTPUTS: u64 = 4
+pub const MAX_MULTIVIEW_CELLS: u64 = 16
+pub const MAX_DISPLAY_OUTPUTS: u64 = 2
+pub const MAX_STREAM_TARGETS: u64 = 5
+pub const MAX_STINGER_SLOTS: u64 = 8
+pub const MAX_INPUT_VIDEO_DELAY_FRAMES: u32 = 600
+pub const MAX_TRANSITION_FAVORITE_DURATION_FRAMES: u32 = 3_600
+pub const TRANSITION_FAVORITE_COUNT: u64 = 4
+pub const MAX_CUSTOM_GUIDES: u64 = 8
+pub const MAX_INPUT_CATEGORIES: u64 = 32
+pub const MAX_INPUT_CATEGORY_NAME_BYTES: u64 = 48
+pub const MAX_BATCH_IMPORT_ITEMS: u64 = 64
+pub const MAX_INPUT_SOURCE_BYTES: u64 = 1024
+pub const MAX_AUDIO_LABEL_BYTES: u64 = 32
+pub const MAX_AUDIO_MONITOR_DEVICE_BYTES: u64 = 128
+pub const MAX_SCRIPT_NAME_BYTES: u64 = 64
+pub const MAX_SCRIPT_SOURCE_BYTES: u64 = 65_536
+pub const MAX_SCRIPTS: u64 = 16
+pub const MAX_SHORTCUTS: u64 = 64
+pub const MAX_SHORTCUT_NAME_BYTES: u64 = 64
+pub const MAX_SHORTCUT_KEY_BYTES: u64 = 16
+pub const MAX_SHORTCUT_OSC_BYTES: u64 = 32
+pub const MAX_CUE_LISTS: u64 = 8
+pub const MAX_CUES: u64 = 64
+pub const MAX_CUE_ACTIONS: u64 = 16
+pub const MAX_CUE_NAME_BYTES: u64 = 64
+pub const MAX_CUE_TEXT_BYTES: u64 = 128
+pub const MAX_CUE_WAIT_FRAMES: u32 = 216_000
+pub const MAX_PLAYLIST_ENTRIES: u64 = 256
+pub const MAX_PLAYLIST_ENTRY_FRAMES: u64 = 604_800_000
+pub const MAX_PLAYLIST_TRANSITION_FRAMES: u32 = 3_600
+pub const MAX_MEDIA_LISTS: u64 = 64
+pub const MAX_MEDIA_LIST_ITEMS: u64 = 256
+pub const MAX_MEDIA_LIST_TITLE_BYTES: u64 = 128
+pub const MAX_MEDIA_LIST_TRANSITION_FRAMES: u32 = 600
+pub const MAX_MEDIA_LIST_ITEM_ID: u32 = 1_000_000
+pub const MAX_STREAM_TARGET_NAME_BYTES: u64 = 128
+pub const MAX_STREAM_ENDPOINT_BYTES: u64 = 1024
+pub const MAX_GRADE_NAME_BYTES: u64 = 128
+pub const MAX_LUT_NAME_BYTES: u64 = 128
+pub const MAX_PROJECT_GRADES: u64 = 256
+pub const MAX_PROJECT_LAYER_GRADES: u64 = 256
+pub const MAX_PROJECT_LUTS: u64 = 64
+pub const MAX_ANIMATION_PRESETS: u64 = 64
+pub const MAX_ANIMATION_PRESET_NAME_BYTES: u64 = 128
+pub const MAX_TITLE_FIELDS: u64 = 128
+pub const MAX_TITLE_TEXT_CHARS: u64 = 4096
+pub const MAX_CRAWLS: u64 = 256
+pub const MAX_PREVIEW_STATES: u64 = 256
+pub const MAX_SCOREBOARDS: u64 = 256
+pub const MAX_REPLAY_INPUTS: u64 = 2
+pub const MAX_REPLAY_SOURCES: u64 = 8
+pub const MAX_REELS: u64 = 32
+
+/// One-based overlay channel selectable by an output, logical output, or cue.
+pub type OverlayChannel = u64 where self >= 1 && self <= 8
+/// One-based mix bank index; Main is 1, secondary mixes are 2..=16.
+pub type MixBankIndex = u64 where self >= 1 && self <= 16
+/// Input strip fader gain in thousandths of a decibel (-96 dB..+24 dB).
+pub type InputGainMilliDb = i64 where self >= -96_000 && self <= 24_000
+/// Aux send level in thousandths of a decibel.
+pub type SendLevelMilliDb = i64 where self >= -96_000 && self <= 24_000
+/// Stereo balance or mono pan in hundredths of a percent.
+pub type BalanceBasisPoints = i64 where self >= -10_000 && self <= 10_000
+/// One-based strip group number (1..=4).
+pub type AudioGroupNumber = u64 where self >= 1 && self <= 4
+/// One-based aux bus number (1..=7, lettered A..G).
+pub type AuxBusNumber = u64 where self >= 1 && self <= 7
+/// One-based logical output slot (1..=4).
+pub type LogicalOutputSlot = u64 where self >= 1 && self <= 4
+/// One-based fullscreen display output slot (1..=2).
+pub type DisplayOutputSlot = u64 where self >= 1 && self <= 2
+/// One-based Stinger slot (1..=8).
+pub type StingerSlot = u64 where self >= 1 && self <= 8
+/// One-based input category id.
+pub type InputCategoryId = u64 where self >= 1
+/// One-based layer anchor coordinate in basis points (0..=10000).
+pub type AnchorBasisPoints = u64 where self <= 10_000
+/// Transition duration in frames (1..=3600).
+pub type TransitionFrames = u32 where self >= 1 && self <= 3_600
+/// Per-input video delay in frames (0..=600).
+pub type VideoDelayFrames = u32 where self <= 600
+
+/// All model-level operation failures. Validation collects detailed issues
+/// separately in `ValidationReport`.
+@derive(Eq, Show)
+pub enum ModelError {
+    InvalidId { value: u64 }
+    EmptyName { what: str }
+    NameTooLong { what: str, bytes: u64, maximum: u64 }
+    DuplicateInputName { name: str }
+    DuplicateId { what: str, id: u64 }
+    DuplicateName { what: str, name: str }
+    UnknownInput { id: u64 }
+    UnknownScene { id: u64 }
+    UnknownBus { id: u64 }
+    UnknownOutput { id: u64 }
+    UnknownStreamTarget { id: u64 }
+    UnknownMix { number: u64 }
+    UnknownCategory { id: u64 }
+    UnknownLayer { scene: u64, layer: u64 }
+    SelfReference { what: str }
+    Cycle { what: str }
+    WrongOrderLength { expected: u64, got: u64 }
+    UnknownInOrder { id: u64 }
+    DuplicateReference { what: str }
+    DuplicateInOrder { id: u64 }
+    OutOfRange { field: str }
+    FormatMismatch { field: str }
+    TypeMismatch { field: str }
+    TooMany { what: str, count: u64, maximum: u64 }
+    TooFew { what: str, got: u64, required: u64 }
+    Locked { what: str }
+    Invalid { field: str, detail: str }
+}
+
+/// One model entity referenced by a validation error.
+@derive(Copy, Eq, Show, std.Json)
+pub enum EntityRef {
+    MainMix
+    Input { id: u64 }
+    Scene { id: u64 }
+    AudioBus { id: u64 }
+    Output { id: u64 }
+    StreamTarget { id: u64 }
+    Grade { id: u64 }
+    Lut { id: u64 }
+    AnimationPreset { id: u64 }
+    Script { id: u64 }
+}
+
+/// The category of one structured validation issue.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ValidationErrorKind {
+    Empty
+    DuplicateId
+    DuplicateName
+    MissingReference { target: EntityRef }
+    SelfReference
+    Cycle
+    MalformedCapabilityKey
+    DuplicateReference
+    OutOfRange
+    FormatMismatch
+    OutOfOrder
+    Locked
+}
+
+/// One validation issue, with the entity and field that broke.
+@derive(Eq, Show, std.Json)
+pub struct ValidationError {
+    pub entity: Option<EntityRef> = Option.None
+    pub field: str = ""
+    pub kind: ValidationErrorKind = ValidationErrorKind.OutOfRange
+}
+
+/// The complete validation result for a project document.
+@derive(Eq, Show, std.Json)
+pub struct ValidationReport {
+    pub schema_version: u64 = CURRENT_SCHEMA_VERSION
+    pub errors: Vec<ValidationError> = []
+}
+
+pub fn ValidationReport.is_valid(report: ValidationReport) -> bool
+    ensures { result => result == report.errors.is_empty() } {
+    report.errors.is_empty()
+}
+
+pub fn ValidationReport.count(report: ValidationReport) -> u64 {
+    report.errors.len()
+}
+
+pub fn EntityRef.input(id: freemix.types.InputId) -> EntityRef {
+    EntityRef.Input { id: id.value }
+}
+
+pub fn EntityRef.scene(id: freemix.types.SceneId) -> EntityRef {
+    EntityRef.Scene { id: id.value }
+}
+
+pub fn EntityRef.bus(id: freemix.types.BusId) -> EntityRef {
+    EntityRef.AudioBus { id: id.value }
+}
+
+pub fn EntityRef.output(id: freemix.types.OutputId) -> EntityRef {
+    EntityRef.Output { id: id.value }
+}
+
+/// Structured validation issue helper.
+pub fn validation_error(entity: Option<EntityRef>, field: str, kind: ValidationErrorKind) -> ValidationError {
+    ValidationError { entity, field: field.clone(), kind }
+}
+
+/// Positional input access for callers that already bounds-checked the index.
+pub fn Project.input_at_position(project: Project, index: u64) -> Input
+    requires index < project.inputs.len() {
+    project.inputs[index].clone()
+}
+
+/// A human-readable stable code for an issue kind, useful for receipts.
+pub fn ValidationErrorKind.code(kind: ValidationErrorKind) -> str {
+    match kind {
+        .Empty => "empty",
+        .DuplicateId => "duplicate_id",
+        .DuplicateName => "duplicate_name",
+        .MissingReference { .. } => "missing_reference",
+        .SelfReference => "self_reference",
+        .Cycle => "cycle",
+        .MalformedCapabilityKey => "malformed_capability_key",
+        .DuplicateReference => "duplicate_reference",
+        .OutOfRange => "out_of_range",
+        .FormatMismatch => "format_mismatch",
+        .OutOfOrder => "out_of_order",
+        .Locked => "locked",
+    }
+}
+
+/// Whether a capability key matches `segment.segment[.segment...]` with lowercase
+/// ASCII letters, digits and underscores in every nonempty segment.
+pub fn capability_key_is_valid(key: str) -> bool {
+    let segments = std.text.split(key, ".")
+    let valid = segments.len() >= 2
+    for segment in segments {
+        if segment.is_empty() {
+            valid = false
+        }
+        let i = 0
+        while i < segment.len() {
+            let byte = std.text.byte(segment, i)
+            let ok = (byte >= 'a' && byte <= 'z') || (byte >= '0' && byte <= '9') || byte == '_'
+            if !ok { valid = false }
+            i += 1
+        }
+    }
+    valid
+}
+
+
+/// Slice membership helpers (Blood slices have no `.contains`).
+pub fn contains_u64(values: [u64], value: u64) -> bool {
+    for candidate in values {
+        if candidate == value { return true }
+    }
+    false
+}
+
+pub fn contains_input_id(values: [freemix.types.InputId], value: freemix.types.InputId) -> bool {
+    for candidate in values {
+        if candidate == value { return true }
+    }
+    false
+}
+
+/// Signed refinement constructors for checked defaults and tests.
+pub fn gain_unity() -> InputGainMilliDb { InputGainMilliDb(0) }
+pub fn send_level_unity() -> SendLevelMilliDb { SendLevelMilliDb(0) }
+pub fn balance_center() -> BalanceBasisPoints { BalanceBasisPoints(0) }
+pub fn transition_frames_default() -> TransitionFrames { TransitionFrames(30) }
+
+/// Refinement check helpers for untrusted decoded values.
+pub fn check_overlay_channel(value: u64) -> Option<OverlayChannel> {
+    OverlayChannel.check(value)
+}
+
+pub fn check_mix_bank_index(value: u64) -> Option<MixBankIndex> {
+    MixBankIndex.check(value)
+}
+
+pub fn check_input_gain_millidb(value: i64) -> Option<InputGainMilliDb> {
+    InputGainMilliDb.check(value)
+}
+
+pub fn check_balance_basis_points(value: i64) -> Option<BalanceBasisPoints> {
+    BalanceBasisPoints.check(value)
+}
+
+pub fn check_aux_bus_number(value: u64) -> Option<AuxBusNumber> {
+    AuxBusNumber.check(value)
+}
+
+pub fn check_logical_output_slot(value: u64) -> Option<LogicalOutputSlot> {
+    LogicalOutputSlot.check(value)
+}
+
+pub fn check_display_output_slot(value: u64) -> Option<DisplayOutputSlot> {
+    DisplayOutputSlot.check(value)
+}
+
+pub fn check_video_delay_frames(value: u32) -> Option<VideoDelayFrames> {
+    VideoDelayFrames.check(value)
+}
+
+/// A compact token for a pixel format's coarse kind, used by validation
+/// diagnostics and project summaries.
+pub fn pixel_format_token(format: freemix.types.PixelFormat) -> str {
+    match format {
+        .Rgba8 => "rgba8",
+        .Bgra8 => "bgra8",
+        .Argb8 => "argb8",
+        .Gray8 => "gray8",
+        .Nv12 => "nv12",
+        .I420 => "i420",
+        .P010 => "p010",
+        .Rgba16F => "rgba16f",
+        .Rgba32F => "rgba32f",
+    }
+}
+
+/// True for chroma-subsampled formats that need whole chroma samples.
+pub fn pixel_format_subsampled(format: freemix.types.PixelFormat) -> bool {
+    match format {
+        .Nv12 | .I420 | .P010 => true,
+        _ => false,
+    }
+}
+
+/// Every input kind's persisted discriminator token.
+pub fn input_kind_token(kind: InputKind) -> str {
+    match kind {
+        .Color => "color",
+        .Media { .. } => "media",
+        .Device { .. } => "device",
+        .NetworkStream { .. } => "network_stream",
+        .SystemAudio { .. } => "system_audio",
+        .Image { .. } => "image",
+        .Slideshow { .. } => "slideshow",
+        .Document { .. } => "document",
+        .ScreenCapture { .. } => "screen_capture",
+        .Scene { .. } => "scene",
+        .Simulated { .. } => "simulated",
+        .Alias { .. } => "alias",
+        .MixFeed(_) => "mix_feed",
+        .Title(_) => "title",
+        .Replay => "replay",
+        .Browser { .. } => "browser",
+    }
+}
+
+/// True when the input kind is a leaf with no project references.
+pub fn input_kind_is_leaf(kind: InputKind) -> bool {
+    match kind {
+        .Color
+        | .Media { .. }
+        | .Device { .. }
+        | .NetworkStream { .. }
+        | .SystemAudio { .. }
+        | .Image { .. }
+        | .Slideshow { .. }
+        | .Document { .. }
+        | .ScreenCapture { .. }
+        | .Simulated { .. }
+        | .MixFeed(_)
+        | .Title(_)
+        | .Replay
+        | .Browser { .. } => true,
+        .Scene { .. } | .Alias { .. } => false,
+    }
+}
+
+/// True when the input kind renders no audio of its own.
+pub fn input_kind_is_silent(kind: InputKind) -> bool {
+    match kind {
+        .Document { .. } | .Title(_) | .Replay | .MixFeed(_) => true,
+        _ => false,
+    }
+}

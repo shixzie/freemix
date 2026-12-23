@@ -1,0 +1,472 @@
+namespace freemix.auth
+
+priv fn model_code(text: str) -> PairingCode {
+    match (try PairingCode.new(text)) {
+        .Ok(code) => code,
+        .Err(_) => {
+            assert false
+            PairingCode.generate_short(0)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model 1: PairingCodeValidator (expiry, attempt budget, one-use consumption)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct PairingCodeState {
+    priv failed_attempts: u8
+    priv consumed: bool
+    priv now_ms: u64
+    priv violated: bool
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum PairingCodeAct {
+    GuessCorrect
+    GuessWrong
+    Tick
+}
+
+@derive(Copy)
+priv struct PairingCodeModel {}
+
+impl verify.Model<PairingCodeState, PairingCodeAct> for PairingCodeModel {
+    fn init(_m: Self, mut out: Vec<PairingCodeState>) {
+        out.push(PairingCodeState {
+            failed_attempts: 0,
+            consumed: false,
+            now_ms: 0,
+            violated: false,
+        })
+    }
+
+    fn actions(_m: Self, s: PairingCodeState, mut out: Vec<PairingCodeAct>) {
+        out.push(.GuessCorrect)
+        out.push(.GuessWrong)
+        if s.now_ms <= 110 {
+            out.push(.Tick)
+        }
+    }
+
+    fn step(_m: Self, s: PairingCodeState, a: PairingCodeAct) -> Option<PairingCodeState> {
+        match a {
+            .Tick => {
+                if s.now_ms > 110 {
+                    .None
+                } else {
+                    .Some(PairingCodeState {
+                        failed_attempts: s.failed_attempts,
+                        consumed: s.consumed,
+                        now_ms: s.now_ms + 10,
+                        violated: s.violated,
+                    })
+                }
+            }
+            .GuessCorrect | .GuessWrong => {
+                let good: bool = a is .GuessCorrect
+                let validator = pairing_validator_from_parts(
+                    "123456",
+                    100,
+                    s.consumed,
+                    s.failed_attempts.to_u64(),
+                )
+                let candidate: PairingCode = if good {
+                    model_code("123456")
+                } else {
+                    model_code("000000")
+                }
+                let succeeded: bool = try {
+                    validator.consume(candidate, s.now_ms)?
+                    true
+                } catch {
+                    _ => false,
+                }
+                let next_attempts: u8 = validator.failed_attempts().to_u8()
+                let next_consumed: bool = validator.is_consumed()
+                let expired: bool = s.now_ms >= 100
+                let was_exhausted: bool = s.failed_attempts >= 5
+                let frozen: bool = s.consumed || expired || was_exhausted
+                // Consumed, expired, or exhausted codes must never succeed; a
+                // frozen attempt must not mutate attempts/consumed; a success
+                // consumes exactly once without changing attempts; a failure
+                // never consumes; attempt count never exceeds the maximum.
+                let bad_success_window: bool = succeeded && frozen
+                let bad_frozen_mutation: bool = frozen
+                    && (next_attempts != s.failed_attempts || next_consumed != s.consumed)
+                let bad_count: bool = next_attempts > MAX_PAIRING_FAILED_ATTEMPTS.to_u8()
+                let bad_success_state: bool = succeeded
+                    && (!next_consumed || next_attempts != s.failed_attempts)
+                let bad_failure_state: bool = !succeeded && next_consumed && !s.consumed
+                let violated: bool = s.violated
+                    || bad_success_window
+                    || bad_frozen_mutation
+                    || bad_count
+                    || bad_success_state
+                    || bad_failure_state
+                .Some(PairingCodeState {
+                    failed_attempts: next_attempts,
+                    consumed: next_consumed,
+                    now_ms: s.now_ms,
+                    violated,
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: PairingCodeState, mut broken: Vec<verify.FailureId>) {
+        if s.violated {
+            broken.push(verify.FailureId.invariant(
+                "safety",
+                verify.FailureKind.Custom("pairing_code_guard_broken"),
+            ))
+        }
+        if s.failed_attempts.to_u64() > MAX_PAIRING_FAILED_ATTEMPTS {
+            broken.push(verify.FailureId.invariant(
+                "attempts",
+                verify.FailureKind.Custom("attempts_exceeded_maximum"),
+            ))
+        }
+        if s.consumed && s.failed_attempts.to_u64() > MAX_PAIRING_FAILED_ATTEMPTS {
+            broken.push(verify.FailureId.invariant(
+                "state",
+                verify.FailureKind.Custom("consumed_with_impossible_attempts"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<PairingCodeAct> for PairingCodeModel {
+    fn action_name(_m: Self, a: PairingCodeAct) -> str {
+        match a {
+            .GuessCorrect => "guess_correct",
+            .GuessWrong => "guess_wrong",
+            .Tick => "tick_ms",
+        }
+    }
+}
+
+test "verify model: consumed/expired/exhausted pairing codes never succeed and attempts stay bounded" {
+    let sp = verify.spec<PairingCodeModel, PairingCodeState, PairingCodeAct>(PairingCodeModel {})
+    let report = sp.try_explore(.{ name: "pairing_code_validator", max_states: .Some(10_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+// ---------------------------------------------------------------------------
+// Model 2: DeviceRegistry.redeem pairing workflow (one-use code, shared budget)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct RedeemState {
+    // 0 = outstanding pairing pending, 1 = consumed (device paired), 2 = none/invalidated
+    priv stage: u8
+    priv attempts: u8
+    priv now_ms: u64
+    priv violated: bool
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum RedeemAct {
+    GuessShort
+    GuessLink
+    GuessWrong
+    Tick
+}
+
+@derive(Copy)
+priv struct RedeemModel {}
+
+impl verify.Model<RedeemState, RedeemAct> for RedeemModel {
+    fn init(_m: Self, mut out: Vec<RedeemState>) {
+        out.push(RedeemState { stage: 0, attempts: 0, now_ms: 0, violated: false })
+    }
+
+    fn actions(_m: Self, s: RedeemState, mut out: Vec<RedeemAct>) {
+        out.push(.GuessShort)
+        out.push(.GuessLink)
+        out.push(.GuessWrong)
+        if s.now_ms <= 120 {
+            out.push(.Tick)
+        }
+    }
+
+    fn step(_m: Self, s: RedeemState, a: RedeemAct) -> Option<RedeemState> {
+        match a {
+            .Tick => {
+                if s.now_ms > 120 {
+                    .None
+                } else {
+                    .Some(RedeemState {
+                        stage: s.stage,
+                        attempts: s.attempts,
+                        now_ms: s.now_ms + 20,
+                        violated: s.violated,
+                    })
+                }
+            }
+            .GuessShort | .GuessLink | .GuessWrong => {
+                let pairing_exists: bool = s.stage == 0
+                let registry: DeviceRegistry = if pairing_exists {
+                    device_registry_pairing_fixture(
+                        s.attempts.to_u64(),
+                        100,
+                        "123456",
+                        "654321",
+                    )
+                } else {
+                    DeviceRegistry.new()
+                }
+                let candidate: PairingCode = match a {
+                    .GuessShort => model_code("123456"),
+                    .GuessLink => model_code("654321"),
+                    _ => model_code("000000"),
+                }
+                let succeeded: bool = try {
+                    let _ = registry.redeem(candidate, "Phone", s.now_ms, "phone", "device-token")?
+                    true
+                } catch {
+                    _ => false,
+                }
+                let current_pairing: Option<DevicePairing> = registry.pairing(s.now_ms)
+                let next_stage: u8 = if succeeded {
+                    if s.stage == 0 { 1 } else { s.stage }
+                } else if s.stage == 0 {
+                    match current_pairing {
+                        .Some(_) => 0,
+                        .None => 2,
+                    }
+                } else {
+                    s.stage
+                }
+                let next_attempts: u8 = match current_pairing {
+                    .Some(pairing) => pairing.failed_attempts.to_u8(),
+                    .None => {
+                        if s.stage == 0 && !succeeded && s.now_ms < 100 && s.attempts < 5 {
+                            s.attempts + 1
+                        } else {
+                            s.attempts
+                        }
+                    }
+                }
+                let expired: bool = s.now_ms >= 100
+                let was_exhausted: bool = s.attempts >= 5
+                let bad_reuse: bool = succeeded && (s.stage != 0 || expired || was_exhausted)
+                let bad_count: bool = next_attempts > 5
+                let bad_invalidate: bool = next_attempts >= 5 && next_stage == 0
+                let bad_success: bool = succeeded && (next_attempts != s.attempts || registry.len() != 1)
+                let bad_mutation: bool = !succeeded && s.stage != 0 && next_attempts != s.attempts
+                let bad_pairing: bool = succeeded && registry.contains("phone") == false
+                let violated: bool = s.violated
+                    || bad_reuse
+                    || bad_count
+                    || bad_invalidate
+                    || bad_success
+                    || bad_mutation
+                    || bad_pairing
+                .Some(RedeemState {
+                    stage: next_stage,
+                    attempts: next_attempts,
+                    now_ms: s.now_ms,
+                    violated,
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: RedeemState, mut broken: Vec<verify.FailureId>) {
+        if s.violated {
+            broken.push(verify.FailureId.invariant(
+                "safety",
+                verify.FailureKind.Custom("redeem_guard_broken"),
+            ))
+        }
+        if s.attempts > 5 {
+            broken.push(verify.FailureId.invariant(
+                "attempts",
+                verify.FailureKind.Custom("attempts_exceeded_maximum"),
+            ))
+        }
+        if s.stage == 0 && s.attempts >= 5 {
+            broken.push(verify.FailureId.invariant(
+                "invalidation",
+                verify.FailureKind.Custom("exhausted_code_still_pending"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<RedeemAct> for RedeemModel {
+    fn action_name(_m: Self, a: RedeemAct) -> str {
+        match a {
+            .GuessShort => "guess_short",
+            .GuessLink => "guess_link",
+            .GuessWrong => "guess_wrong",
+            .Tick => "tick_ms",
+        }
+    }
+}
+
+test "verify model: redeemed pairing is one-use, expired never works, fifth wrong guess invalidates" {
+    let sp = verify.spec<RedeemModel, RedeemState, RedeemAct>(RedeemModel {})
+    let report = sp.try_explore(.{ name: "pairing_redemption", max_states: .Some(10_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+// ---------------------------------------------------------------------------
+// Model 3: DeviceRegistry revocation/disable authentication
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Ord, Hash)
+priv struct DeviceAuthState {
+    // 0 = active, 1 = disabled, 2 = revoked, 3 = purged/absent
+    priv status: u8
+    priv violated: bool
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum DeviceAuthAct {
+    AuthCorrect
+    AuthWrong
+    Disable
+    Enable
+    Revoke
+    Purge
+}
+
+@derive(Copy)
+priv struct DeviceAuthModel {}
+
+priv fn device_fixture_for_status(status: u8) -> DeviceRegistry {
+    if status == 0 {
+        device_registry_fixture(.Active, "device-token")
+    } else if status == 1 {
+        device_registry_fixture(.Disabled, "device-token")
+    } else if status == 2 {
+        device_registry_fixture(.Revoked, "device-token")
+    } else {
+        DeviceRegistry.new()
+    }
+}
+
+priv fn device_expected_status(status: u8, act: DeviceAuthAct) -> u8 {
+    match act {
+        .Disable => if status == 0 || status == 1 { 1 } else { status },
+        .Enable => if status == 0 || status == 1 { 0 } else { status },
+        .Revoke => if status == 0 || status == 1 { 2 } else { status },
+        .Purge => if status == 2 { 3 } else { status },
+        _ => status,
+    }
+}
+
+impl verify.Model<DeviceAuthState, DeviceAuthAct> for DeviceAuthModel {
+    fn init(_m: Self, mut out: Vec<DeviceAuthState>) {
+        out.push(DeviceAuthState { status: 0, violated: false })
+    }
+
+    fn actions(_m: Self, _s: DeviceAuthState, mut out: Vec<DeviceAuthAct>) {
+        out.push(.AuthCorrect)
+        out.push(.AuthWrong)
+        out.push(.Disable)
+        out.push(.Enable)
+        out.push(.Revoke)
+        out.push(.Purge)
+    }
+
+    fn step(_m: Self, s: DeviceAuthState, a: DeviceAuthAct) -> Option<DeviceAuthState> {
+        let registry: DeviceRegistry = device_fixture_for_status(s.status)
+        let next_status: u8 = device_expected_status(s.status, a)
+        let bad: bool = false
+        match a {
+            .AuthCorrect => {
+                let got: Option<PairedDevice> = registry.authenticate_token("device-token", 100)
+                let expected: bool = s.status == 0
+                if got is .Some(device) {
+                    if !expected {
+                        bad = true
+                    }
+                    if device.last_seen_ms != .Some(100) {
+                        bad = true
+                    }
+                } else if expected {
+                    bad = true
+                }
+            }
+            .AuthWrong => {
+                let got: Option<PairedDevice> = registry.authenticate_token("wrong-token", 100)
+                if got is .Some(_) {
+                    bad = true
+                }
+            }
+            .Disable => {
+                let matched: bool = try {
+                    let _ = registry.disable("phone")?
+                    next_status == 1
+                } catch {
+                    DeviceError.DeviceRevoked => s.status == 2 && next_status == 2,
+                    DeviceError.UnknownDevice => s.status == 3 && next_status == 3,
+                    _ => false,
+                }
+                if !matched { bad = true }
+            }
+            .Enable => {
+                let matched: bool = try {
+                    let _ = registry.enable("phone")?
+                    next_status == 0
+                } catch {
+                    DeviceError.DeviceRevoked => s.status == 2 && next_status == 2,
+                    DeviceError.UnknownDevice => s.status == 3 && next_status == 3,
+                    _ => false,
+                }
+                if !matched { bad = true }
+            }
+            .Revoke => {
+                let matched: bool = try {
+                    let revoked: PairedDevice = registry.revoke("phone")?
+                    next_status == 2 && revoked.state is .Revoked
+                } catch {
+                    DeviceError.UnknownDevice => s.status == 2 || s.status == 3,
+                    _ => false,
+                }
+                if !matched { bad = true }
+            }
+            .Purge => {
+                let removed: u64 = registry.purge_revoked()
+                let expected_removed: u64 = if s.status == 2 { 1 } else { 0 }
+                if removed != expected_removed { bad = true }
+            }
+        }
+        .Some(DeviceAuthState {
+            status: next_status,
+            violated: s.violated || bad,
+        })
+    }
+
+    fn check(_m: Self, s: DeviceAuthState, mut broken: Vec<verify.FailureId>) {
+        if s.violated {
+            broken.push(verify.FailureId.invariant(
+                "device_auth",
+                verify.FailureKind.Custom("revoked_or_disabled_device_authenticated"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<DeviceAuthAct> for DeviceAuthModel {
+    fn action_name(_m: Self, a: DeviceAuthAct) -> str {
+        match a {
+            .AuthCorrect => "auth_correct",
+            .AuthWrong => "auth_wrong",
+            .Disable => "disable",
+            .Enable => "enable",
+            .Revoke => "revoke",
+            .Purge => "purge",
+        }
+    }
+}
+
+test "verify model: revoked, disabled, and purged devices never authenticate" {
+    let sp = verify.spec<DeviceAuthModel, DeviceAuthState, DeviceAuthAct>(DeviceAuthModel {})
+    let report = sp.try_explore(.{ name: "device_revocation", max_states: .Some(10_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}

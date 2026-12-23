@@ -1,0 +1,1656 @@
+namespace freemix.webui
+
+// Port of crates/ui/fm-ui-model/src/title_editor.rs and the browser
+// apps/freemix-web/src/title_editor.rs bridge: per-title snapshots, per-field
+// drafts, revisioned stale/conflict detection, preview arming, operation
+// gating, and reply reconciliation. Titles are keyed by InputId, fields by
+// TitleFieldId.
+
+pub const MAX_TITLE_TEXT_CHARS: u64 = 4_096
+pub const MAX_TITLE_CONTENT_BYTES: u64 = 12_288
+pub const MAX_IMAGE_ASSET_CHARS: u64 = 1_024
+pub const MAX_EDITOR_TITLES: u64 = 256
+pub const MAX_EXPOSED_FIELDS: u64 = 128
+pub const MAX_TITLE_NAME_CHARS: u64 = 256
+pub const DEFAULT_TAKE_CHANNEL: u8 = 1
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TitleAccess {
+    pub ready: bool
+    pub edit: bool
+    pub air: bool
+}
+
+pub fn TitleAccess.new(ready: bool, edit: bool, air: bool) -> TitleAccess {
+    TitleAccess { ready, edit, air }
+}
+
+pub fn TitleAccess.from_permissions(ready: bool, session: Option<Session>) -> TitleAccess {
+    let edit = false
+    let air = false
+    match session {
+        .Some(session) => {
+            edit = session.has_permission(TITLE_EDIT_PERMISSION)
+            air = session.has_permission(TITLE_AIR_PERMISSION)
+        }
+        .None => {}
+    }
+    TitleAccess { ready, edit, air }
+}
+
+pub fn TitleAccess.default() -> TitleAccess {
+    TitleAccess { ready: false, edit: false, air: false }
+}
+
+pub fn TitleAccess.is_ready(access: TitleAccess) -> bool { access.ready }
+pub fn TitleAccess.can_edit(access: TitleAccess) -> bool { access.edit }
+pub fn TitleAccess.can_air(access: TitleAccess) -> bool { access.air }
+
+/// Derives title access from the client connection and granted session.
+/// Permissions survive a disconnect so typing is not lost.
+pub fn title_access(connection: ConnectionState, session: Option<Session>) -> TitleAccess {
+    let ready = connection == .Ready && session.is_some()
+    TitleAccess.from_permissions(ready, session)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExposedField {
+    pub id: TitleFieldId
+    pub name: str
+    pub value: TitleFieldValue
+    pub revision: u64
+}
+
+pub fn ExposedField.field_type(field: ExposedField) -> TitleFieldType {
+    field.value.field_type()
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitleSnapshot {
+    pub title: freemix.types.InputId
+    pub name: str
+    pub revision: u64
+    pub on_air: bool
+    pub fields: Vec<ExposedField>
+}
+
+pub fn TitleSnapshot.from_status(
+    status: TitleStatus,
+    on_air: bool,
+) -> Option<TitleSnapshot> {
+    if !status.complete { return .None }
+    let fields: Vec<ExposedField> = []
+    for field in status.fields {
+        fields.push(ExposedField {
+            id: field.field,
+            name: field.name.clone(),
+            value: field.value.clone(),
+            revision: field.revision,
+        })
+    }
+    .Some(TitleSnapshot {
+        title: status.input,
+        name: status.name.clone(),
+        revision: status.field_revision,
+        on_air,
+        fields,
+    })
+}
+
+pub fn TitleSnapshot.from_view(
+    view: ClientView,
+    title: freemix.types.InputId,
+) -> Option<TitleSnapshot> {
+    match view.title(title) {
+        .None => .None,
+        .Some(status) => TitleSnapshot.from_status(status, view.title_on_air(title)),
+    }
+}
+
+pub fn TitleSnapshot.field(
+    snapshot: TitleSnapshot,
+    id: TitleFieldId,
+) -> Option<ExposedField> {
+    for field in snapshot.fields {
+        if field.id == id { return .Some(field.clone()) }
+    }
+    .None
+}
+
+pub fn TitleSnapshot.validate(snapshot: TitleSnapshot) -> Result<(), SnapshotError> {
+    if std.text.char_count(snapshot.name) > MAX_TITLE_NAME_CHARS {
+        return .Err(.NameTooLong)
+    }
+    if snapshot.fields.len() > MAX_EXPOSED_FIELDS {
+        return .Err(.TooManyFields)
+    }
+    for i in 0..snapshot.fields.len() {
+        let field = snapshot.fields[i].clone()
+        if std.text.char_count(field.name) > MAX_TITLE_NAME_CHARS {
+            return .Err(.NameTooLong)
+        }
+        for j in 0..i {
+            if snapshot.fields[j].id == field.id {
+                return .Err(.DuplicateField { field: field.id })
+            }
+        }
+    }
+    .Ok(())
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SnapshotError {
+    TooManyTitles
+    TooManyFields
+    DuplicateField { field: TitleFieldId }
+    NameTooLong
+}
+
+pub fn SnapshotError.message(error: SnapshotError) -> str {
+    match error {
+        .TooManyTitles => "more than ${MAX_EDITOR_TITLES} titles"
+        .TooManyFields => "more than ${MAX_EXPOSED_FIELDS} fields"
+        .DuplicateField { field } => "field ${field.value} is listed twice"
+        .NameTooLong => "name exceeds ${MAX_TITLE_NAME_CHARS} chars"
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FieldError {
+    TextTooLong { max_chars: u64 }
+    InvalidNumber
+    InvalidColor
+    EmptyImageAsset
+    ImageAssetTooLong { max_chars: u64 }
+    TypeMismatch { expected: TitleFieldType, actual: TitleFieldType }
+    FieldRemoved
+}
+
+pub fn FieldError.message(error: FieldError) -> str {
+    match error {
+        .TextTooLong { max_chars } => "text is longer than ${max_chars} characters"
+        .InvalidNumber => "enter a whole number"
+        .InvalidColor => "enter a color as #RRGGBB or #RRGGBBAA"
+        .EmptyImageAsset => "choose an image"
+        .ImageAssetTooLong { max_chars } => "image reference is longer than ${max_chars} characters"
+        .TypeMismatch { .. } => "field type does not match its value"
+        .FieldRemoved => "field was removed from the title"
+    }
+}
+
+fn parse_hex_nibble(byte: u8) -> Option<u8> {
+    if byte >= '0' && byte <= '9' { return .Some(byte - '0') }
+    if byte >= 'a' && byte <= 'f' { return .Some(byte - 'a' + 10) }
+    if byte >= 'A' && byte <= 'F' { return .Some(byte - 'A' + 10) }
+    .None
+}
+
+fn parse_hex_byte(text: str, at: u64) -> Option<u8> {
+    let hi = match parse_hex_nibble(std.text.byte(text, at)) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let lo = match parse_hex_nibble(std.text.byte(text, at + 1)) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    .Some(hi * 16 + lo)
+}
+
+fn parse_color(input: str) -> Option<TitleFieldValue> {
+    if input.len() < 7 || !input.starts_with("#") { return .None }
+    let hex = input[1..input.len()].clone()
+    if hex.len() != 6 && hex.len() != 8 { return .None }
+    for i in 0..hex.len() {
+        match parse_hex_nibble(std.text.byte(hex, i)) {
+            .Some(_) => {}
+            .None => return .None,
+        }
+    }
+    let red = match parse_hex_byte(hex, 0) { .Some(v) => v, .None => return .None }
+    let green = match parse_hex_byte(hex, 2) { .Some(v) => v, .None => return .None }
+    let blue = match parse_hex_byte(hex, 4) { .Some(v) => v, .None => return .None }
+    let alpha: u8 = if hex.len() == 8 {
+        match parse_hex_byte(hex, 6) { .Some(v) => v, .None => return .None }
+    } else {
+        255
+    }
+    .Some(.Color { red, green, blue, alpha })
+}
+
+/// Parses operator input for a field of `field_type`.
+pub fn parse_field_input(
+    field_type: TitleFieldType,
+    input: str,
+) -> Result<TitleFieldValue, FieldError> {
+    match field_type {
+        .Text => {
+            if std.text.char_count(input) > MAX_TITLE_TEXT_CHARS {
+                .Err(.TextTooLong { max_chars: MAX_TITLE_TEXT_CHARS })
+            } else {
+                .Ok(.Text { value: input.clone() })
+            }
+        }
+        .Number => {
+            let trimmed = input.trim()
+            let parsed = try { std.num.parse_i64(trimmed)? } catch { _ => return .Err(.InvalidNumber) }
+            .Ok(.Number { value: parsed })
+        }
+        .Color => match parse_color(input.trim()) {
+            .Some(value) => .Ok(value),
+            .None => .Err(.InvalidColor),
+        },
+        .Image => {
+            let asset = input.trim()
+            if asset.len() == 0 {
+                .Err(.EmptyImageAsset)
+            } else if std.text.char_count(asset) > MAX_IMAGE_ASSET_CHARS {
+                .Err(.ImageAssetTooLong { max_chars: MAX_IMAGE_ASSET_CHARS })
+            } else {
+                .Ok(.Image { asset_uri: asset.clone() })
+            }
+        }
+    }
+}
+
+priv fn hex_char_upper(n: u8) -> u32 {
+    let v = n.to_u32()
+    if v < 10 { 48 + v } else { 55 + v }
+}
+
+priv fn push_hex_byte(mut out: str, value: u8) {
+    out.push(std.text.from_scalar(hex_char_upper(value / 16)))
+    out.push(std.text.from_scalar(hex_char_upper(value % 16)))
+}
+
+/// The canonical input text for a value.
+pub fn format_field_value(value: TitleFieldValue) -> str {
+    match value {
+        .Text { value } => value.clone()
+        .Number { value } => "${value}"
+        .Image { asset_uri } => asset_uri.clone()
+        .Color { red, green, blue, alpha } => {
+            let out: str = "#"
+            push_hex_byte(mut out, red)
+            push_hex_byte(mut out, green)
+            push_hex_byte(mut out, blue)
+            push_hex_byte(mut out, alpha)
+            out
+        }
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum TitleOperation {
+    Save
+    Take
+    Update
+    OffAir
+}
+
+pub fn title_operations() -> Vec<TitleOperation> {
+    [.Save, .Take, .Update, .OffAir]
+}
+
+pub fn TitleOperation.label(operation: TitleOperation) -> str {
+    match operation {
+        .Save => "Save"
+        .Take => "Take"
+        .Update => "Update live"
+        .OffAir => "Off air"
+    }
+}
+
+pub fn TitleOperation.accessibility_label(operation: TitleOperation) -> str {
+    match operation {
+        .Save => "Save title changes without going to air"
+        .Take => "Take previewed title to air"
+        .Update => "Update on-air title with previewed changes"
+        .OffAir => "Take title off air"
+    }
+}
+
+/// Why an operation is unavailable.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TitleBlocked {
+    NotReady
+    NotPermitted
+    Pending
+    Stale
+    InvalidDraft
+    ContentTooLarge
+    NotPreviewed
+    NoChanges
+    OnAir
+    OffAir
+}
+
+pub fn TitleBlocked.message(blocked: TitleBlocked) -> str {
+    match blocked {
+        .NotReady => "not connected"
+        .NotPermitted => "not permitted for this role"
+        .Pending => "waiting for the server"
+        .Stale => "title changed on the server; rebase or discard your edits"
+        .InvalidDraft => "fix invalid fields first"
+        .ContentTooLarge => "the title content is too large"
+        .NotPreviewed => "preview the changes first"
+        .NoChanges => "no changes"
+        .OnAir => "title is on air"
+        .OffAir => "title is off air"
+    }
+}
+
+/// Failure of a local editor call.
+@derive(Eq, Show, std.Json)
+pub enum TitleEditorError {
+    UnknownTitle { title: freemix.types.InputId }
+    UnknownField { field: TitleFieldId }
+    Blocked { reason: TitleBlocked }
+    UnexpectedReply { request: u64 }
+    InvalidTakeChannel { channel: u8 }
+}
+
+pub fn TitleEditorError.message(error: TitleEditorError) -> str {
+    match error {
+        .UnknownTitle { title } => "unknown title ${title.value}"
+        .UnknownField { field } => "unknown field ${field.value}"
+        .Blocked { reason } => reason.message()
+        .UnexpectedReply { request } => "unexpected reply to title request ${request}"
+        .InvalidTakeChannel { channel } => "overlay channel ${channel} does not exist"
+    }
+}
+
+/// The body of a title command.
+@derive(Eq, Show, std.Json)
+pub enum TitleCommandBody {
+    Save { base_revision: u64, fields: Vec<TitleFieldUpdate> }
+    Take { channel: u8, base_revision: u64, fields: Vec<TitleFieldUpdate> }
+    Update { base_revision: u64, fields: Vec<TitleFieldUpdate> }
+    OffAir
+}
+
+pub fn TitleCommandBody.operation(body: TitleCommandBody) -> TitleOperation {
+    match body {
+        .Save { .. } => .Save
+        .Take { .. } => .Take
+        .Update { .. } => .Update
+        .OffAir => .OffAir
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitleCommand {
+    pub request: u64
+    pub title: freemix.types.InputId
+    pub body: TitleCommandBody
+}
+
+/// Why the authority refused a command.
+@derive(Eq, Show, std.Json)
+pub enum TitleRejection {
+    UnknownTitle
+    UnknownField { field: TitleFieldId }
+    DuplicateField { field: TitleFieldId }
+    TypeMismatch { field: TitleFieldId, expected: TitleFieldType, actual: TitleFieldType }
+    InvalidValue { field: TitleFieldId }
+    InvalidFields
+    ContentTooLarge
+    AlreadyOnAir
+    NotOnAir
+    OnProgram
+    OnMultipleOverlays
+    Locked
+    NotPermitted
+    RevisionExhausted
+    Other
+}
+
+pub fn TitleRejection.message(reason: TitleRejection) -> str {
+    match reason {
+        .UnknownTitle => "the title no longer exists"
+        .UnknownField { field } => "the title has no field ${field.value}"
+        .DuplicateField { field } => "field ${field.value} is set twice"
+        .TypeMismatch { .. } => "field type does not match its value"
+        .InvalidValue { field } => "field ${field.value} has an invalid value"
+        .InvalidFields => "the server refused the field values"
+        .ContentTooLarge => "the title content is too large"
+        .AlreadyOnAir => "the title is already on air"
+        .NotOnAir => "the title is not on air"
+        .OnProgram => "the title is on Program; switch Program away instead"
+        .OnMultipleOverlays => "the title is on several overlay channels; take each off directly"
+        .Locked => "the project or title is locked for editing"
+        .NotPermitted => "not permitted for this role"
+        .RevisionExhausted => "the title revision is exhausted"
+        .Other => "the server refused the command"
+    }
+}
+
+/// The authority's answer to one TitleCommand.
+@derive(Eq, Show, std.Json)
+pub enum TitleReply {
+    Applied { request: u64, snapshot: TitleSnapshot }
+    Conflict { request: u64, current: TitleSnapshot }
+    Rejected { request: u64, reason: TitleRejection, current: Option<TitleSnapshot> }
+}
+
+pub fn TitleReply.request(reply: TitleReply) -> u64 {
+    match reply {
+        .Applied { request, .. } | .Conflict { request, .. } | .Rejected { request, .. } => request,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ReplyOutcome {
+    Applied { operation: TitleOperation }
+    Conflict
+    Rejected { reason: TitleRejection }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct UnexpectedReply {
+    pub request: u64
+}
+
+pub fn UnexpectedReply.message(error: UnexpectedReply) -> str {
+    "no pending title command ${error.request}"
+}
+
+/// The last command outcome shown to the operator.
+@derive(Eq, Show, std.Json)
+pub enum TitleNotice {
+    Conflict
+    Rejected { reason: TitleRejection }
+}
+
+/// Where a previewed value comes from.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PreviewSource {
+    Draft
+    Live
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PreviewField {
+    pub id: TitleFieldId
+    pub name: str
+    pub value: TitleFieldValue
+    pub source: PreviewSource
+}
+
+/// The exact values a Take or Update would put on air.
+@derive(Eq, Show, std.Json)
+pub struct TitlePreview {
+    pub title: freemix.types.InputId
+    pub base_revision: u64
+    pub fields: Vec<PreviewField>
+}
+
+/// A draft whose base value changed on the server.
+@derive(Eq, Show, std.Json)
+pub struct FieldConflict {
+    pub base: TitleFieldValue
+    pub theirs: Option<TitleFieldValue>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FieldPresentation {
+    pub id: TitleFieldId
+    pub name: str
+    pub field_type: TitleFieldType
+    pub live_value: Option<TitleFieldValue>
+    pub input: str
+    pub error: Option<FieldError>
+    pub dirty: bool
+    pub changed_upstream: bool
+    pub conflict: Option<FieldConflict>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OperationState {
+    Enabled
+    Blocked { reason: TitleBlocked }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct OperationPresentation {
+    pub operation: TitleOperation
+    pub state: OperationState
+}
+
+pub fn OperationPresentation.is_enabled(presentation: OperationPresentation) -> bool {
+    presentation.state == .Enabled
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitleEditorPresentation {
+    pub title: freemix.types.InputId
+    pub name: str
+    pub on_air: bool
+    pub live_revision: u64
+    pub base_revision: u64
+    pub dirty: bool
+    pub stale: bool
+    pub pending: bool
+    pub previewed: bool
+    pub can_edit: bool
+    pub take_channel: u8
+    pub fields: Vec<FieldPresentation>
+    pub operations: Vec<OperationPresentation>
+    pub notice: Option<TitleNotice>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitleListEntry {
+    pub title: freemix.types.InputId
+    pub name: str
+    pub on_air: bool
+    pub dirty: bool
+    pub stale: bool
+}
+
+// Internal draft value avoids deriving std.Json for Result.
+@derive(Eq, Show, std.Json)
+pub enum DraftValue {
+    Valid { value: TitleFieldValue }
+    Invalid { error: FieldError }
+}
+
+priv fn draft_value_from_parse(
+    field_type: TitleFieldType,
+    input: str,
+) -> DraftValue {
+    match parse_field_input(field_type, input) {
+        .Ok(value) => .Valid { value },
+        .Err(error) => .Invalid { error },
+    }
+}
+
+priv fn draft_value_equals_field(draft: DraftValue, field: TitleFieldValue) -> bool {
+    match draft {
+        .Valid { value } => value == field,
+        .Invalid { .. } => false,
+    }
+}
+
+priv fn draft_value_error(draft: DraftValue) -> Option<FieldError> {
+    match draft {
+        .Valid { .. } => .None,
+        .Invalid { error } => .Some(error),
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitleDraft {
+    pub field: TitleFieldId
+    pub name: str
+    pub field_type: TitleFieldType
+    pub input: str
+    pub value: DraftValue
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PreviewMark {
+    pub base_revision: u64
+    pub generation: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitlePending {
+    pub request: u64
+    pub operation: TitleOperation
+    pub fields: Vec<TitleFieldUpdate>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitleEntry {
+    pub live: TitleSnapshot
+    pub base: TitleSnapshot
+    pub drafts: Vec<TitleDraft>
+    pub generation: u64
+    pub previewed: Option<PreviewMark>
+    pub pending: Option<TitlePending>
+    pub notice: Option<TitleNotice>
+    pub take_channel: u8
+}
+
+priv fn title_entry_new(snapshot: TitleSnapshot) -> TitleEntry {
+    TitleEntry {
+        base: snapshot.clone(),
+        live: snapshot.clone(),
+        drafts: [],
+        generation: 0,
+        previewed: .None,
+        pending: .None,
+        notice: .None,
+        take_channel: DEFAULT_TAKE_CHANNEL,
+    }
+}
+
+priv fn title_entry_draft_index(
+    entry: TitleEntry,
+    field: TitleFieldId,
+) -> Option<u64> {
+    for i in 0..entry.drafts.len() {
+        if entry.drafts[i].field == field { return .Some(i) }
+    }
+    .None
+}
+
+priv fn title_entry_draft(
+    entry: TitleEntry,
+    field: TitleFieldId,
+) -> Option<TitleDraft> {
+    match title_entry_draft_index(entry, field) {
+        .Some(i) => .Some(entry.drafts[i].clone()),
+        .None => .None,
+    }
+}
+
+priv fn title_entry_put_draft(
+    mut entry: TitleEntry,
+    draft: TitleDraft,
+) {
+    match title_entry_draft_index(entry, draft.field) {
+        .Some(i) => {
+            entry.drafts[i] = draft.clone()
+        }
+        .None => {
+            let at = entry.drafts.len()
+            for i in 0..entry.drafts.len() {
+                if draft.field.value < entry.drafts[i].field.value {
+                    at = i
+                    break
+                }
+            }
+            let _ = try { entry.drafts.insert(at, draft.clone())? } catch { _ => () }
+        }
+    }
+}
+
+priv fn title_entry_remove_draft(
+    mut entry: TitleEntry,
+    field: TitleFieldId,
+) -> bool {
+    match title_entry_draft_index(entry, field) {
+        .Some(i) => {
+            let removed: Option<TitleDraft> = try { Option.Some(entry.drafts.remove(i)?) } catch { _ => Option.None }
+            let _ = removed
+            true
+        }
+        .None => false,
+    }
+}
+
+priv fn title_entry_behind(entry: TitleEntry) -> bool {
+    entry.live.revision != entry.base.revision
+}
+
+priv fn title_entry_changed_upstream(
+    entry: TitleEntry,
+    field: TitleFieldId,
+) -> bool {
+    let live = entry.live.field(field)
+    let base = entry.base.field(field)
+    match (live, base) {
+        (.Some(live), .Some(base)) => {
+            live.revision > entry.base.revision
+                || live.value != base.value
+                || live.field_type() != base.field_type()
+        }
+        (.None, .None) => false,
+        _ => true,
+    }
+}
+
+priv fn title_entry_dirty(entry: TitleEntry) -> bool {
+    entry.drafts.len() > 0
+}
+
+priv fn title_entry_stale(entry: TitleEntry) -> bool {
+    if title_entry_dirty(entry) && entry.live.revision < entry.base.revision {
+        return true
+    }
+    for draft in entry.drafts {
+        if title_entry_changed_upstream(entry, draft.field) { return true }
+    }
+    false
+}
+
+priv fn title_entry_invalid(entry: TitleEntry) -> bool {
+    for draft in entry.drafts {
+        match draft.value {
+            .Invalid { .. } => return true,
+            .Valid { .. } => {}
+        }
+    }
+    false
+}
+
+priv fn title_entry_content_too_large(entry: TitleEntry) -> bool {
+    let total: u64 = 0
+    for field in entry.base.fields {
+        let bytes: u64 = match title_entry_draft(entry, field.id) {
+            .Some(draft) => match draft.value {
+                .Valid { value } => value.content_bytes(),
+                .Invalid { .. } => field.value.content_bytes(),
+            }
+            .None => field.value.content_bytes(),
+        }
+        if total > MAX_TITLE_CONTENT_BYTES - bytes { total = MAX_TITLE_CONTENT_BYTES + 1 } else { total += bytes }
+    }
+    total > MAX_TITLE_CONTENT_BYTES
+}
+
+priv fn title_entry_previewed(entry: TitleEntry) -> bool {
+    match entry.previewed {
+        .Some(mark) => mark.base_revision == entry.base.revision && mark.generation == entry.generation,
+        .None => false,
+    }
+}
+
+@overflow(wrap)
+priv fn title_entry_touch(mut entry: TitleEntry) {
+    entry.generation = entry.generation + 1
+    entry.previewed = .None
+}
+
+priv fn title_entry_revalidate(mut entry: TitleEntry) {
+    let base = entry.base.clone()
+    let kept: Vec<TitleDraft> = []
+    for draft in entry.drafts {
+        let updated = draft.clone()
+        match base.field(updated.field) {
+            .None => {
+                updated.value = .Invalid { error: .FieldRemoved }
+                kept.push(updated)
+            }
+            .Some(field) => {
+                let next_value: DraftValue = match updated.value.clone() {
+                    .Invalid { error: .TypeMismatch { actual, .. } } => {
+                        if actual != field.field_type() {
+                            .Invalid {
+                                error: .TypeMismatch { expected: field.field_type(), actual }
+                            }
+                        } else {
+                            draft_value_from_parse(field.field_type(), updated.input)
+                        }
+                    }
+                    _ => draft_value_from_parse(field.field_type(), updated.input),
+                }
+                updated.value = next_value
+                if !draft_value_equals_field(updated.value.clone(), field.value.clone()) {
+                    kept.push(updated)
+                }
+            }
+        }
+    }
+    entry.drafts = kept
+}
+
+priv fn title_entry_catch_up(mut entry: TitleEntry) {
+    if title_entry_behind(entry) && !title_entry_stale(entry) {
+        entry.base = entry.live.clone()
+        title_entry_revalidate(mut entry)
+        title_entry_touch(mut entry)
+    }
+}
+
+priv fn title_entry_adopt_live(mut entry: TitleEntry, snapshot: TitleSnapshot) {
+    entry.live = snapshot.clone()
+    if title_entry_behind(entry) {
+        title_entry_catch_up(mut entry)
+    } else if !title_entry_stale(entry) {
+        entry.base = entry.live.clone()
+    }
+}
+
+priv fn title_entry_observe(mut entry: TitleEntry, snapshot: TitleSnapshot) {
+    if snapshot.revision < entry.live.revision { return }
+    title_entry_adopt_live(mut entry, snapshot)
+}
+
+priv fn option_title_field_value_eq(
+    a: Option<TitleFieldValue>,
+    b: Option<TitleFieldValue>,
+) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(a), .Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+priv fn title_entry_applied(
+    mut entry: TitleEntry,
+    fields: Vec<TitleFieldUpdate>,
+    snapshot: TitleSnapshot,
+) {
+    let remaining: Vec<TitleDraft> = []
+    for draft in entry.drafts {
+        let applied = false
+        for update in fields {
+            match draft.value.clone() {
+                .Valid { value } => if update.field == draft.field && value == update.value { applied = true },
+                .Invalid { .. } => {}
+            }
+        }
+        if !applied { remaining.push(draft.clone()) }
+    }
+    entry.drafts = remaining
+    let ours = entry.base.clone()
+    for update in fields {
+        for i in 0..ours.fields.len() {
+            if ours.fields[i].id == update.field {
+                ours.fields[i].value = update.value.clone()
+            }
+        }
+    }
+    let concurrent: bool = false
+    for draft in entry.drafts {
+        let ours_value: Option<TitleFieldValue> = match ours.field(draft.field) {
+            .Some(field) => .Some(field.value),
+            .None => .None,
+        }
+        let snapshot_value: Option<TitleFieldValue> = match snapshot.field(draft.field) {
+            .Some(field) => .Some(field.value),
+            .None => .None,
+        }
+        if !option_title_field_value_eq(ours_value, snapshot_value) { concurrent = true }
+    }
+    if concurrent && ours.revision < snapshot.revision {
+        ours.name = snapshot.name.clone()
+        ours.on_air = snapshot.on_air
+        entry.base = ours
+    } else {
+        entry.base = snapshot.clone()
+    }
+    entry.live = snapshot.clone()
+    title_entry_revalidate(mut entry)
+    title_entry_touch(mut entry)
+}
+
+priv fn title_entry_drafted_fields(entry: TitleEntry) -> Vec<TitleFieldUpdate> {
+    let out: Vec<TitleFieldUpdate> = []
+    for draft in entry.drafts {
+        match draft.value.clone() {
+            .Valid { value } => out.push(TitleFieldUpdate { field: draft.field, value }),
+            .Invalid { .. } => {}
+        }
+    }
+    out
+}
+
+priv fn title_entry_check(
+    entry: TitleEntry,
+    operation: TitleOperation,
+    access: TitleAccess,
+) -> Result<(), TitleBlocked> {
+    if entry.pending.is_some() { return .Err(.Pending) }
+    if !access.ready { return .Err(.NotReady) }
+    let on_air = entry.live.on_air
+    match operation {
+        .OffAir => {
+            if !access.air { return .Err(.NotPermitted) }
+            if !on_air { return .Err(.OffAir) }
+            return .Ok(())
+        }
+        .Save | .Update => {
+            if !access.edit { return .Err(.NotPermitted) }
+        }
+        .Take => {
+            if !access.air || (title_entry_dirty(entry) && !access.edit) {
+                return .Err(.NotPermitted)
+            }
+        }
+    }
+    match operation {
+        .Save | .Take => if on_air { return .Err(.OnAir) }
+        .Update => if !on_air { return .Err(.OffAir) }
+        .OffAir => {}
+    }
+    if title_entry_stale(entry) { return .Err(.Stale) }
+    if title_entry_invalid(entry) { return .Err(.InvalidDraft) }
+    if title_entry_content_too_large(entry) { return .Err(.ContentTooLarge) }
+    if (operation == .Save || operation == .Update) && !title_entry_dirty(entry) {
+        return .Err(.NoChanges)
+    }
+    if (operation == .Take || operation == .Update) && !title_entry_previewed(entry) {
+        return .Err(.NotPreviewed)
+    }
+    .Ok(())
+}
+
+/// One title entry in the editor.
+@derive(Eq, Show, std.Json)
+pub struct TitleEditorEntry {
+    pub title: freemix.types.InputId
+    pub entry: TitleEntry
+}
+
+/// The title editor for every title input the client can see.
+@derive(Eq, Show, std.Json)
+pub struct TitleEditor {
+    pub access: TitleAccess
+    pub titles: Vec<TitleEditorEntry>
+    pub next_request: u64
+}
+
+pub fn TitleEditor.new(access: TitleAccess) -> TitleEditor {
+    TitleEditor { access, titles: [], next_request: 0 }
+}
+
+pub fn TitleEditor.default() -> TitleEditor {
+    TitleEditor.new(TitleAccess.default())
+}
+
+pub fn TitleEditor.set_access(mut editor: TitleEditor, access: TitleAccess) {
+    editor.access = access
+}
+
+pub fn TitleEditor.access(editor: TitleEditor) -> TitleAccess {
+    editor.access
+}
+
+priv fn title_editor_index(editor: TitleEditor, title: freemix.types.InputId) -> Option<u64> {
+    for i in 0..editor.titles.len() {
+        if editor.titles[i].title == title { return .Some(i) }
+    }
+    .None
+}
+
+pub fn TitleEditor.observe(
+    mut editor: TitleEditor,
+    snapshot: TitleSnapshot,
+) -> Result<(), SnapshotError> {
+    match snapshot.validate() {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    match title_editor_index(editor, snapshot.title) {
+        .Some(i) => {
+            let selected = editor.titles[i].clone()
+            let updated = selected.entry.clone()
+            title_entry_observe(mut updated, snapshot)
+            editor.titles[i].entry = updated
+            .Ok(())
+        }
+        .None => {
+            if editor.titles.len() >= MAX_EDITOR_TITLES { return .Err(.TooManyTitles) }
+            let entry = title_entry_new(snapshot.clone())
+            let at = editor.titles.len()
+            for i in 0..editor.titles.len() {
+                if snapshot.title.value < editor.titles[i].title.value {
+                    at = i
+                    break
+                }
+            }
+            let _ = try { editor.titles.insert(at, TitleEditorEntry { title: snapshot.title, entry })? } catch { _ => () }
+            .Ok(())
+        }
+    }
+}
+
+pub fn TitleEditor.sync(
+    mut editor: TitleEditor,
+    view: ClientView,
+) -> Result<(), SnapshotError> {
+    let kept: Vec<TitleEditorEntry> = []
+    for item in editor.titles {
+        let exists = false
+        for status in view.titles {
+            if status.input == item.title { exists = true }
+        }
+        if exists { kept.push(item.clone()) }
+    }
+    editor.titles = kept
+    let first_error: Option<SnapshotError> = .None
+    for status in view.titles {
+        match TitleSnapshot.from_status(status.clone(), view.title_on_air(status.input)) {
+            .None => {}
+            .Some(snapshot) => {
+                match title_editor_observe_authoritative(mut editor, snapshot) {
+                    .Err(error) => if first_error.is_none() { first_error = .Some(error) },
+                    .Ok(_) => {}
+                }
+            }
+        }
+    }
+    match first_error {
+        .Some(error) => .Err(error),
+        .None => .Ok(()),
+    }
+}
+
+priv fn title_editor_observe_authoritative(
+    mut editor: TitleEditor,
+    snapshot: TitleSnapshot,
+) -> Result<(), SnapshotError> {
+    match snapshot.validate() {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    match title_editor_index(editor, snapshot.title) {
+        .Some(i) => {
+            let existing = editor.titles[i].entry.clone()
+            if snapshot.revision < existing.live.revision {
+                let updated = existing.clone()
+                title_entry_adopt_live(mut updated, snapshot)
+                editor.titles[i].entry = updated
+                return .Ok(())
+            }
+            let updated = existing.clone()
+            title_entry_observe(mut updated, snapshot)
+            editor.titles[i].entry = updated
+            .Ok(())
+        }
+        .None => editor.observe(snapshot),
+    }
+}
+
+pub fn TitleEditor.remove(
+    mut editor: TitleEditor,
+    title: freemix.types.InputId,
+) -> bool {
+    match title_editor_index(editor, title) {
+        .Some(i) => {
+            let removed: Option<TitleEditorEntry> = try { Option.Some(editor.titles.remove(i)?) } catch { _ => Option.None }
+            let _ = removed
+            true
+        }
+        .None => false,
+    }
+}
+
+pub fn TitleEditor.list(editor: TitleEditor) -> Vec<TitleListEntry> {
+    let out: Vec<TitleListEntry> = []
+    for item in editor.titles {
+        let entry = item.entry
+        out.push(TitleListEntry {
+            title: entry.live.title,
+            name: entry.live.name.clone(),
+            on_air: entry.live.on_air,
+            dirty: title_entry_dirty(entry),
+            stale: title_entry_stale(entry),
+        })
+    }
+    out
+}
+
+pub fn TitleEditor.take_channel(
+    editor: TitleEditor,
+    title: freemix.types.InputId,
+) -> Result<u8, TitleEditorError> {
+    match title_editor_index(editor, title) {
+        .Some(i) => .Ok(editor.titles[i].entry.take_channel),
+        .None => .Err(.UnknownTitle { title }),
+    }
+}
+
+pub fn TitleEditor.set_take_channel(
+    mut editor: TitleEditor,
+    title: freemix.types.InputId,
+    channel: u8,
+) -> Result<(), TitleEditorError> {
+    if channel < 1 || channel > 8 { return .Err(.InvalidTakeChannel { channel }) }
+    match title_editor_index(editor, title) {
+        .Some(i) => {
+            let updated = editor.titles[i].entry.clone()
+            updated.take_channel = channel
+            editor.titles[i].entry = updated
+            .Ok(())
+        }
+        .None => .Err(.UnknownTitle { title }),
+    }
+}
+
+pub fn TitleEditor.set_input(
+    mut editor: TitleEditor,
+    title: freemix.types.InputId,
+    field: TitleFieldId,
+    input: str,
+) -> Result<(), TitleEditorError> {
+    if !editor.access.edit { return .Err(.Blocked { reason: .NotPermitted }) }
+    let index = match title_editor_index(editor, title) {
+        .Some(index) => index,
+        .None => return .Err(.UnknownTitle { title }),
+    }
+    let entry = editor.titles[index].entry.clone()
+    let base_field = match entry.base.field(field) {
+        .Some(base_field) => base_field,
+        .None => return .Err(.UnknownField { field }),
+    }
+    let updated = entry.clone()
+    match parse_field_input(base_field.field_type(), input) {
+        .Ok(value) if value == base_field.value => {
+            let _ = title_entry_remove_draft(mut updated, field)
+        }
+        .Ok(value) => {
+            let draft = TitleDraft {
+                field,
+                name: base_field.name.clone(),
+                field_type: base_field.field_type(),
+                input: input.clone(),
+                value: .Valid { value },
+            }
+            title_entry_put_draft(mut updated, draft)
+        }
+        .Err(error) => {
+            let draft = TitleDraft {
+                field,
+                name: base_field.name.clone(),
+                field_type: base_field.field_type(),
+                input: input.clone(),
+                value: .Invalid { error },
+            }
+            title_entry_put_draft(mut updated, draft)
+        }
+    }
+    title_entry_touch(mut updated)
+    editor.titles[index].entry = updated
+    .Ok(())
+}
+
+pub fn TitleEditor.set_value(
+    mut editor: TitleEditor,
+    title: freemix.types.InputId,
+    field: TitleFieldId,
+    value: TitleFieldValue,
+) -> Result<(), TitleEditorError> {
+    if !editor.access.edit { return .Err(.Blocked { reason: .NotPermitted }) }
+    let index = match title_editor_index(editor, title) {
+        .Some(index) => index,
+        .None => return .Err(.UnknownTitle { title }),
+    }
+    let entry = editor.titles[index].entry.clone()
+    let base_field = match entry.base.field(field) {
+        .Some(base_field) => base_field,
+        .None => return .Err(.UnknownField { field }),
+    }
+    let expected = base_field.field_type()
+    let actual = value.field_type()
+    if actual == expected {
+        return editor.set_input(title, field, format_field_value(value))
+    }
+    let updated = entry.clone()
+    let draft = TitleDraft {
+        field,
+        name: base_field.name.clone(),
+        field_type: expected,
+        input: format_field_value(value),
+        value: .Invalid { error: .TypeMismatch { expected, actual } },
+    }
+    title_entry_put_draft(mut updated, draft)
+    title_entry_touch(mut updated)
+    editor.titles[index].entry = updated
+    .Ok(())
+}
+
+pub fn TitleEditor.discard_field(
+    mut editor: TitleEditor,
+    title: freemix.types.InputId,
+    field: TitleFieldId,
+) -> Result<(), TitleEditorError> {
+    let index = match title_editor_index(editor, title) {
+        .Some(index) => index,
+        .None => return .Err(.UnknownTitle { title }),
+    }
+    let updated = editor.titles[index].entry.clone()
+    if title_entry_remove_draft(mut updated, field) {
+        title_entry_touch(mut updated)
+    }
+    if title_entry_behind(updated) && !title_entry_stale(updated) {
+        if updated.drafts.len() == 0 { updated.notice = .None }
+        title_entry_catch_up(mut updated)
+    }
+    editor.titles[index].entry = updated
+    .Ok(())
+}
+
+pub fn TitleEditor.discard_all(
+    mut editor: TitleEditor,
+    title: freemix.types.InputId,
+) -> Result<(), TitleEditorError> {
+    let index = match title_editor_index(editor, title) {
+        .Some(index) => index,
+        .None => return .Err(.UnknownTitle { title }),
+    }
+    let updated = editor.titles[index].entry.clone()
+    updated.drafts.clear()
+    updated.base = updated.live.clone()
+    updated.notice = .None
+    title_entry_touch(mut updated)
+    editor.titles[index].entry = updated
+    .Ok(())
+}
+
+pub fn TitleEditor.rebase(
+    mut editor: TitleEditor,
+    title: freemix.types.InputId,
+) -> Result<(), TitleEditorError> {
+    let index = match title_editor_index(editor, title) {
+        .Some(index) => index,
+        .None => return .Err(.UnknownTitle { title }),
+    }
+    let updated = editor.titles[index].entry.clone()
+    if updated.pending.is_some() {
+        return .Err(.Blocked { reason: .Pending })
+    }
+    updated.base = updated.live.clone()
+    title_entry_revalidate(mut updated)
+    updated.notice = .None
+    title_entry_touch(mut updated)
+    editor.titles[index].entry = updated
+    .Ok(())
+}
+
+pub fn TitleEditor.preview(
+    mut editor: TitleEditor,
+    title: freemix.types.InputId,
+) -> Result<TitlePreview, TitleEditorError> {
+    let index = match title_editor_index(editor, title) {
+        .Some(index) => index,
+        .None => return .Err(.UnknownTitle { title }),
+    }
+    let updated = editor.titles[index].entry.clone()
+    if title_entry_stale(updated) { return .Err(.Blocked { reason: .Stale }) }
+    if title_entry_invalid(updated) { return .Err(.Blocked { reason: .InvalidDraft }) }
+    let fields: Vec<PreviewField> = []
+    for field in updated.base.fields {
+        match title_entry_draft(updated, field.id) {
+            .Some(draft) => match draft.value {
+                .Valid { value } => fields.push(PreviewField {
+                    id: field.id,
+                    name: field.name.clone(),
+                    value,
+                    source: .Draft,
+                }),
+                .Invalid { .. } => fields.push(PreviewField {
+                    id: field.id,
+                    name: field.name.clone(),
+                    value: field.value.clone(),
+                    source: .Live,
+                }),
+            }
+            .None => fields.push(PreviewField {
+                id: field.id,
+                name: field.name.clone(),
+                value: field.value.clone(),
+                source: .Live,
+            }),
+        }
+    }
+    updated.previewed = .Some(PreviewMark {
+        base_revision: updated.base.revision,
+        generation: updated.generation,
+    })
+    editor.titles[index].entry = updated
+    .Ok(TitlePreview { title, base_revision: editor.titles[index].entry.base.revision, fields })
+}
+
+pub fn TitleEditor.check(
+    editor: TitleEditor,
+    title: freemix.types.InputId,
+    operation: TitleOperation,
+) -> Result<(), TitleEditorError> {
+    let index = match title_editor_index(editor, title) {
+        .Some(index) => index,
+        .None => return .Err(.UnknownTitle { title }),
+    }
+    match title_entry_check(editor.titles[index].entry, operation, editor.access) {
+        .Ok(_) => .Ok(()),
+        .Err(reason) => .Err(.Blocked { reason }),
+    }
+}
+
+@overflow(wrap)
+pub fn TitleEditor.request(
+    mut editor: TitleEditor,
+    title: freemix.types.InputId,
+    operation: TitleOperation,
+) -> Result<TitleCommand, TitleEditorError> {
+    match editor.check(title, operation) {
+        .Err(error) => return .Err(error),
+        .Ok(_) => {}
+    }
+    editor.next_request = editor.next_request + 1
+    let request = editor.next_request
+    let index = match title_editor_index(editor, title) {
+        .Some(index) => index,
+        .None => return .Err(.UnknownTitle { title }),
+    }
+    let updated = editor.titles[index].entry.clone()
+    let base_revision = updated.base.revision
+    let fields = title_entry_drafted_fields(updated)
+    let body = match operation {
+        .Save => TitleCommandBody.Save { base_revision, fields: fields.clone() }
+        .Take => TitleCommandBody.Take {
+            channel: updated.take_channel,
+            base_revision,
+            fields: fields.clone(),
+        }
+        .Update => TitleCommandBody.Update { base_revision, fields: fields.clone() }
+        .OffAir => TitleCommandBody.OffAir
+    }
+    let submitted: Vec<TitleFieldUpdate> = match operation {
+        .OffAir => [],
+        _ => fields.clone(),
+    }
+    updated.pending = .Some(TitlePending { request, operation, fields: submitted })
+    updated.notice = .None
+    editor.titles[index].entry = updated
+    .Ok(TitleCommand { request, title, body })
+}
+
+pub fn TitleEditor.abandon(mut editor: TitleEditor, request: u64) -> bool {
+    let matched: bool = false
+    for i in 0..editor.titles.len() {
+        let selected = editor.titles[i].entry.clone()
+        match selected.pending {
+            .Some(pending) if pending.request == request => {
+                let updated = selected.clone()
+                updated.pending = .None
+                editor.titles[i].entry = updated
+                matched = true
+            }
+            _ => {}
+        }
+    }
+    matched
+}
+
+pub fn TitleEditor.abandon_all(mut editor: TitleEditor) -> u64 {
+    let count: u64 = 0
+    for i in 0..editor.titles.len() {
+        let selected = editor.titles[i].entry.clone()
+        if selected.pending.is_some() {
+            let updated = selected.clone()
+            updated.pending = .None
+            editor.titles[i].entry = updated
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn TitleEditor.apply_reply(
+    mut editor: TitleEditor,
+    reply: TitleReply,
+) -> Result<ReplyOutcome, UnexpectedReply> {
+    let request = reply.request()
+    let index: Option<u64> = .None
+    for i in 0..editor.titles.len() {
+        match editor.titles[i].entry.pending {
+            .Some(pending) if pending.request == request => { index = .Some(i) }
+            _ => {}
+        }
+    }
+    let at = match index {
+        .Some(at) => at,
+        .None => return .Err(UnexpectedReply { request }),
+    }
+    let updated = editor.titles[at].entry.clone()
+    let pending = match updated.pending.clone() {
+        .Some(pending) => pending,
+        .None => return .Err(UnexpectedReply { request }),
+    }
+    updated.pending = .None
+    let outcome = match reply.clone() {
+        .Applied { snapshot, .. } => {
+            if snapshot.title != updated.live.title {
+                editor.titles[at].entry = updated
+                return .Err(UnexpectedReply { request })
+            }
+            if pending.operation == .OffAir {
+                title_entry_observe(mut updated, snapshot)
+            } else {
+                title_entry_applied(mut updated, pending.fields.clone(), snapshot)
+            }
+            ReplyOutcome.Applied { operation: pending.operation }
+        }
+        .Conflict { current, .. } => {
+            if current.title == updated.live.title {
+                title_entry_observe(mut updated, current)
+            }
+            updated.notice = .Some(.Conflict)
+            ReplyOutcome.Conflict
+        }
+        .Rejected { reason, current, .. } => {
+            match current {
+                .Some(current) => {
+                    if current.title == updated.live.title {
+                        title_entry_observe(mut updated, current)
+                    }
+                }
+                .None => {}
+            }
+            match reason {
+                .TypeMismatch { field, expected, actual } => {
+                    match title_entry_draft_index(updated, field) {
+                        .Some(draft_index) => {
+                            let draft = updated.drafts[draft_index].clone()
+                            let changed = draft.clone()
+                            changed.value = .Invalid { error: .TypeMismatch { expected, actual } }
+                            updated.drafts[draft_index] = changed
+                            title_entry_touch(mut updated)
+                        }
+                        .None => {}
+                    }
+                }
+                _ => {}
+            }
+            updated.notice = .Some(.Rejected { reason: reason.clone() })
+            ReplyOutcome.Rejected { reason }
+        }
+    }
+    editor.titles[at].entry = updated
+    .Ok(outcome)
+}
+
+pub fn TitleEditor.presentation(
+    editor: TitleEditor,
+    title: freemix.types.InputId,
+) -> Result<TitleEditorPresentation, TitleEditorError> {
+    let index = match title_editor_index(editor, title) {
+        .Some(index) => index,
+        .None => return .Err(.UnknownTitle { title }),
+    }
+    let entry = editor.titles[index].entry.clone()
+    let fields: Vec<FieldPresentation> = []
+    for live in entry.live.fields {
+        let base = entry.base.field(live.id)
+        let base_value: Option<TitleFieldValue> = match base {
+            .Some(base) => .Some(base.value.clone()),
+            .None => .None,
+        }
+        let draft = title_entry_draft(entry, live.id)
+        let field_type = match base {
+            .Some(base) => base.field_type(),
+            .None => live.field_type(),
+        }
+        fields.push(title_field_presentation(
+            live.id,
+            live.name.clone(),
+            field_type,
+            .Some(live.value.clone()),
+            base_value,
+            draft,
+        ))
+    }
+    for draft in entry.drafts {
+        if entry.live.field(draft.field).is_none() {
+            let base = entry.base.field(draft.field)
+            let base_value: Option<TitleFieldValue> = match base {
+                .Some(base) => .Some(base.value.clone()),
+                .None => .None,
+            }
+            let name = match base {
+                .Some(base) => base.name.clone(),
+                .None => draft.name.clone(),
+            }
+            let field_type = match base {
+                .Some(base) => base.field_type(),
+                .None => draft.field_type,
+            }
+            fields.push(title_field_presentation(
+                draft.field,
+                name,
+                field_type,
+                .None,
+                base_value,
+                .Some(draft.clone()),
+            ))
+        }
+    }
+    let operations: Vec<OperationPresentation> = []
+    for operation in title_operations() {
+        let state = match title_entry_check(entry, operation, editor.access) {
+            .Ok(_) => OperationState.Enabled,
+            .Err(reason) => OperationState.Blocked { reason },
+        }
+        operations.push(OperationPresentation { operation, state })
+    }
+    .Ok(TitleEditorPresentation {
+        title,
+        name: entry.live.name.clone(),
+        on_air: entry.live.on_air,
+        live_revision: entry.live.revision,
+        base_revision: entry.base.revision,
+        dirty: title_entry_dirty(entry),
+        stale: title_entry_stale(entry),
+        pending: entry.pending.is_some(),
+        previewed: title_entry_previewed(entry),
+        can_edit: editor.access.edit,
+        take_channel: entry.take_channel,
+        fields,
+        operations,
+        notice: entry.notice,
+    })
+}
+
+priv fn title_field_presentation(
+    id: TitleFieldId,
+    name: str,
+    field_type: TitleFieldType,
+    live: Option<TitleFieldValue>,
+    base: Option<TitleFieldValue>,
+    draft: Option<TitleDraft>,
+) -> FieldPresentation {
+    let changed_upstream = !option_title_field_value_eq(live.clone(), base.clone())
+    let input = match draft {
+        .Some(draft) => draft.input.clone(),
+        .None => match base {
+            .Some(base) => format_field_value(base),
+            .None => match live {
+                .Some(live) => format_field_value(live),
+                .None => "",
+            },
+        },
+    }
+    let error: Option<FieldError> = match draft {
+        .Some(draft) => draft_value_error(draft.value.clone()),
+        .None => .None,
+    }
+    let conflict: Option<FieldConflict> = if draft.is_some() && changed_upstream {
+        match base {
+            .Some(base) => .Some(FieldConflict { base: base.clone(), theirs: live.clone() }),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    FieldPresentation {
+        id,
+        name: name.clone(),
+        field_type,
+        live_value: live.clone(),
+        input,
+        error,
+        dirty: draft.is_some(),
+        changed_upstream,
+        conflict,
+    }
+}
+
+// --- Protocol bridge helpers ported from title_editor/bridge.rs ---
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct InvalidTakeChannel {
+    pub channel: u8
+}
+
+pub fn InvalidTakeChannel.message(error: InvalidTakeChannel) -> str {
+    "overlay channel ${error.channel} does not exist"
+}
+
+@derive(Eq, Show, std.Json)
+pub enum WireTitleOutcome {
+    Conflict
+    Rejected { reason: TitleRejection }
+}
+
+/// Encodes an editor command as its protocol command.
+pub fn title_payload(command: TitleCommand) -> Result<DaemonCommand, InvalidTakeChannel> {
+    let input = command.title
+    match command.body.clone() {
+        .Save { base_revision, fields } => .Ok(.SetTitleFields {
+            input,
+            base_revision,
+            require: .OffAir,
+            fields: fields.clone(),
+        }),
+        .Update { base_revision, fields } => .Ok(.SetTitleFields {
+            input,
+            base_revision,
+            require: .OnAir,
+            fields: fields.clone(),
+        }),
+        .Take { channel, base_revision, fields } => {
+            if channel < 1 || channel > 8 {
+                return .Err(InvalidTakeChannel { channel })
+            }
+            .Ok(.TakeTitle { input, channel, base_revision, fields: fields.clone() })
+        }
+        .OffAir => .Ok(.TitleOffAir { input }),
+    }
+}
+
+/// Classifies a refused title command by its result code and first field
+/// issue code.
+pub fn classify_rejection(
+    code: str,
+    field_code: Option<str>,
+) -> WireTitleOutcome {
+    if code == "permission_denied" {
+        return .Rejected { reason: .NotPermitted }
+    }
+    let issue = match field_code {
+        .Some(value) => value,
+        .None => "",
+    }
+    if issue == "title_revision_conflict" { return .Conflict }
+    let reason: TitleRejection = match issue {
+        "unknown_title" => .UnknownTitle
+        "unknown_field" | "duplicate_field" | "field_type_mismatch" | "invalid_field_value" => .InvalidFields
+        "title_content_too_large" => .ContentTooLarge
+        "title_on_air" => .AlreadyOnAir
+        "title_off_air" => .NotOnAir
+        "title_on_program" => .OnProgram
+        "title_on_multiple_overlays" => .OnMultipleOverlays
+        "title_revision_exhausted" => .RevisionExhausted
+        "project_locked" | "input_locked" => .Locked
+        _ => .Other,
+    }
+    .Rejected { reason }
+}
+
+/// The world snapshot of one title, named by its template field order:
+/// every template field is exposed.
+pub fn scene_snapshot(
+    title: freemix.types.InputId,
+    name: str,
+    revision: u64,
+    on_air: bool,
+    fields: Vec<ExposedField>,
+) -> TitleSnapshot {
+    TitleSnapshot { title, name: name.clone(), revision, on_air, fields: fields.clone() }
+}

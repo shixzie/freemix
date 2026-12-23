@@ -1,0 +1,191 @@
+namespace freemix.video
+
+priv fn solid_frame(width: u32, height: u32, color: Rgba8) -> FrameBuffer fails { VideoError } {
+    FrameBuffer.solid(width, height, color)?
+}
+
+priv fn test_pattern_frame() -> FrameBuffer fails { VideoError } {
+    let pixels = [255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255].to_vec()
+    FrameBuffer.from_packed(2, 2, move pixels)?
+}
+
+test "viewport fit fill stretch one-to-one reference cases" {
+    let fit1 = output_scaling_viewport(.Fit, 4, 1, 6, 5) ?? ScaledViewport { x: 0, y: 0, width: 0, height: 0 }
+    assert fit1.x == 0 && fit1.y == 2 && fit1.width == 6 && fit1.height == 1
+    let fit2 = output_scaling_viewport(.Fit, 4, 1, 10, 1) ?? fit1
+    assert fit2.x == 3 && fit2.y == 0 && fit2.width == 4 && fit2.height == 1
+    let fill = output_scaling_viewport(.Fill, 1920, 1080, 1080, 1920) ?? fit1
+    assert fill.height == 1920 && fill.width == 3414 && fill.x == -1167 && fill.y == 0
+    assert fill.source_pixel(1920, 1080, 0, 0) is .Some(_)
+    assert fill.source_pixel(1920, 1080, 1079, 1919) is .Some(_)
+    assert fill.source_pixel(1920, 1080, 540, 960) is .Some(_)
+    let wide = output_scaling_viewport(.Fill, 4, 3, 16, 9) ?? fit1
+    assert wide.width == 16 && wide.height == 12 && wide.x == 0 && wide.y == -1
+    let stretch = output_scaling_viewport(.Stretch, 1280, 720, 1920, 1200) ?? fit1
+    assert stretch.x == 0 && stretch.y == 0 && stretch.width == 1920 && stretch.height == 1200
+    let one = output_scaling_viewport(.OneToOne, 1280, 720, 1920, 1080) ?? fit1
+    assert one.x == 320 && one.y == 180 && one.width == 1280 && one.height == 720
+    assert one.source_pixel(1280, 720, 320, 180) == .Some((0, 0))
+    assert one.source_pixel(1280, 720, 319, 180) is .None
+    let crop = output_scaling_viewport(.OneToOne, 3840, 2160, 1920, 1080) ?? fit1
+    assert crop.x == -960 && crop.y == -540
+    assert crop.source_pixel(3840, 2160, 0, 0) == .Some((960, 540))
+    assert output_scaling_viewport(.Fit, 0, 1, 1, 1) is .None
+    assert output_scaling_viewport(.Fill, 1, 1, 1, 0) is .None
+}
+
+test "aspect fit and fill dimension helpers" {
+    let contained = fit_dimensions(1920, 1080, 1280, 1280)
+    assert contained == (1280, 720)
+    let covered = fill_dimensions(1920, 1080, 1280, 1280)
+    assert covered == (2276, 1280)
+    assert fit_dimensions(0, 10, 10, 10) == (0, 0)
+    assert fill_dimensions(10, 0, 10, 10) == (0, 0)
+}
+
+test "crop extraction validation and clamping" {
+    let frame = test_pattern_frame()?
+    let cropped = crop_frame(frame, CropRect.new(1, 0, 1, 2))?
+    assert cropped.width == 1 && cropped.height == 2
+    assert cropped.pixel(0, 0) == .Some(Rgba8.new(0, 255, 0, 255))
+    assert cropped.pixel(0, 1) == .Some(Rgba8.new(255, 255, 255, 255))
+    let zero_err = try { crop_frame(frame, CropRect.new(0, 0, 0, 1))?; false } catch { _ => true }
+    assert zero_err
+    let height_err = try { crop_frame(frame, CropRect.new(0, 0, 1, 0))?; false } catch { _ => true }
+    assert height_err
+    let oob = try { crop_frame(frame, CropRect.new(1, 1, 2, 2))?; false } catch { _ => true }
+    assert oob
+    let clamped = CropRect.new(1, 1, 5, 5).clamp_to(2, 2) ?? CropRect.new(0, 0, 0, 0)
+    assert clamped == CropRect.new(1, 1, 1, 1)
+    assert CropRect.new(2, 0, 1, 1).clamp_to(2, 2) is .None
+    let from_clamped = crop_frame_clamped(frame, CropRect.new(1, 1, 9, 9))?
+    assert from_clamped.width == 1 && from_clamped.height == 1
+    assert from_clamped.pixel(0, 0) == .Some(Rgba8.new(255, 255, 255, 255))
+}
+
+test "nearest scaling replays source quadrants" {
+    let frame = test_pattern_frame()?
+    let up = scale_nearest_rgba8(frame.pixels, 2, 2, 4, 4)?
+    assert up.len() == 64
+    // 4x4: top-left quadrant red, top-right green, bottom-left blue, bottom-right white.
+    assert Rgba8.from_bytes(up[0..4]) == .Some(Rgba8.new(255, 0, 0, 255))
+    assert Rgba8.from_bytes(up[(0 * 4 + 2) * 4..(0 * 4 + 2) * 4 + 4]) == .Some(Rgba8.new(0, 255, 0, 255))
+    assert Rgba8.from_bytes(up[(3 * 4 + 0) * 4..(3 * 4 + 0) * 4 + 4]) == .Some(Rgba8.new(0, 0, 255, 255))
+    assert Rgba8.from_bytes(up[(3 * 4 + 3) * 4..(3 * 4 + 3) * 4 + 4]) == .Some(Rgba8.new(255, 255, 255, 255))
+    let down = scale_nearest_rgba8(frame.pixels, 2, 2, 1, 1)?
+    assert down == [255u8, 0, 0, 255].to_vec()
+    let identity = scale_nearest_rgba8(frame.pixels, 2, 2, 2, 2)?
+    assert identity == frame.pixels
+}
+
+test "transform nearest translation rotation and clipping" {
+    let frame = test_pattern_frame()?
+    let rotated = transform_nearest(frame, 2, 2, Transform.new(0, 0, 2, 2, .Deg90))?
+    // Clockwise quarter turn: [C A; D B].
+    assert rotated.pixel(0, 0) == .Some(Rgba8.new(0, 0, 255, 255))
+    assert rotated.pixel(1, 0) == .Some(Rgba8.new(255, 0, 0, 255))
+    assert rotated.pixel(0, 1) == .Some(Rgba8.new(255, 255, 255, 255))
+    assert rotated.pixel(1, 1) == .Some(Rgba8.new(0, 255, 0, 255))
+    let shifted = transform_nearest(frame, 3, 3, Transform.new(1, 1, 2, 2, .Deg0))?
+    assert shifted.pixel(0, 0) == .Some(Rgba8.transparent())
+    assert shifted.pixel(1, 1) == .Some(Rgba8.new(255, 0, 0, 255))
+    assert shifted.pixel(2, 1) == .Some(Rgba8.new(0, 255, 0, 255))
+    assert shifted.pixel(1, 2) == .Some(Rgba8.new(0, 0, 255, 255))
+    assert shifted.pixel(2, 2) == .Some(Rgba8.new(255, 255, 255, 255))
+    let clipped = transform_nearest(frame, 3, 3, Transform.new(-1, -1, 2, 2, .Deg0))?
+    assert clipped.pixel(0, 0) == .Some(Rgba8.new(255, 255, 255, 255))
+    assert clipped.pixel(1, 0) == .Some(Rgba8.transparent())
+    assert clipped.pixel(0, 1) == .Some(Rgba8.transparent())
+    let scaled_down = transform_nearest(frame, 1, 1, Transform.new(0, 0, 1, 1, .Deg0))?
+    assert scaled_down.pixel(0, 0) == .Some(Rgba8.new(255, 0, 0, 255))
+    let zero_err = try { transform_nearest(frame, 1, 1, Transform.new(0, 0, 0, 1, .Deg0))?; false } catch { _ => true }
+    assert zero_err
+    let zero_err2 = try { transform_nearest(frame, 1, 1, Transform.new(0, 0, 1, 0, .Deg0))?; false } catch { _ => true }
+    assert zero_err2
+}
+
+test "fit exact copy and letterbox placement" {
+    let frame = test_pattern_frame()?
+    let exact = fit_frame(frame.clone(), 2, 2, .OneToOne)?
+    assert exact == frame
+    let exact_fit = fit_frame(frame, 2, 2, .Fit)?
+    assert exact_fit == exact
+    let red = solid_frame(4, 2, Rgba8.new(255, 0, 0, 255))?
+    let letterboxed = fit_frame(red, 4, 4, .Fit)?
+    assert letterboxed.width == 4 && letterboxed.height == 4
+    assert letterboxed.pixel(0, 0) == .Some(Rgba8.transparent())
+    assert letterboxed.pixel(0, 3) == .Some(Rgba8.transparent())
+    assert letterboxed.pixel(0, 1) == .Some(Rgba8.new(255, 0, 0, 255))
+    assert letterboxed.pixel(3, 2) == .Some(Rgba8.new(255, 0, 0, 255))
+}
+
+test "fit resamples solid colour with alpha" {
+    let source = FrameBuffer.from_packed(2, 2, move [200u8, 50, 25, 128, 200, 50, 25, 128, 200, 50, 25, 128, 200, 50, 25, 128].to_vec())?
+    let up = fit_frame(source, 5, 4, .Fill)?
+    assert up.width == 5 && up.height == 4
+    let y: u64 = 0
+    while y < 4 {
+        let x: u64 = 0
+        while x < 5 {
+            let p = up.pixel(x.to_u32(), y.to_u32()) ?? Rgba8.transparent()
+            assert (p.r.to_i64() - 200).abs() <= 2
+            assert (p.g.to_i64() - 50).abs() <= 2
+            assert (p.b.to_i64() - 25).abs() <= 2
+            assert (p.a.to_i64() - 128).abs() <= 2
+            x += 1
+        }
+        y += 1
+    }
+}
+
+test "fit maps full bounds one-to-one and never reads out of bounds" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let frame = test_pattern_frame()?
+    let pixels = fit_rgba8(frame.pixels, 2, 2, 8, 2, 2, .Stretch)?
+    assert pixels == frame.pixels
+    for _ in 0..60 {
+        let sw = t.uint_span(1, 4).to_u32()
+        let sh = t.uint_span(1, 4).to_u32()
+        let ow = t.uint_span(1, 6).to_u32()
+        let oh = t.uint_span(1, 6).to_u32()
+        let which = t.pick(4)
+        let scaling = if which == 0 { freemix.types.OutputScaling.Fit } else if which == 1 { freemix.types.OutputScaling.Fill } else if which == 2 { freemix.types.OutputScaling.Stretch } else { freemix.types.OutputScaling.OneToOne }
+        let src = FrameBuffer.solid(sw, sh, Rgba8.new(120, 200, 40, 255))?
+        let out = fit_rgba8(src.pixels, sw, sh, sw.to_u64() * 4, ow, oh, scaling)?
+        assert out.len() == ow.to_u64() * oh.to_u64() * 4
+        let vp = output_scaling_viewport(scaling, sw.to_u64(), sh.to_u64(), ow.to_u64(), oh.to_u64()) ?? ScaledViewport { x: 0, y: 0, width: 0, height: 0 }
+        assert vp.width > 0 && vp.height > 0
+        let y: u64 = 0
+        while y < oh.to_u64() {
+            let x: u64 = 0
+            while x < ow.to_u64() {
+                let at = (y * ow.to_u64() + x) * 4
+                let inside = x.to_i64() >= vp.x && y.to_i64() >= vp.y && x.to_i64() < vp.x + vp.width.to_i64() && y.to_i64() < vp.y + vp.height.to_i64()
+                if inside {
+                    assert (out[at + 3].to_i64() - 255).abs() <= 3
+                    assert (out[at].to_i64() - 120).abs() <= 3
+                } else {
+                    assert out[at] == 0 && out[at + 1] == 0 && out[at + 2] == 0 && out[at + 3] == 0
+                }
+                x += 1
+            }
+            y += 1
+        }
+    }
+}
+
+test "fit one-to-one identical dimensions copies pixels exactly" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0..40 {
+        let w = t.uint_span(1, 7).to_u32()
+        let h = t.uint_span(1, 7).to_u32()
+        let pixels: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+        for _ in 0..w.to_u64() * h.to_u64() * 4 {
+            pixels.push(t.uint_span(0, 255).to_u8())
+        }
+        let a = fit_rgba8(pixels, w, h, w.to_u64() * 4, w, h, .OneToOne)?
+        assert a == pixels
+        let b = fit_rgba8(pixels, w, h, w.to_u64() * 4, w, h, .Fit)?
+        assert b == pixels
+    }
+}

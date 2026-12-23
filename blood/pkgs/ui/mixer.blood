@@ -1,0 +1,916 @@
+/// Toolkit-free mixer strip presentation, fader taper, meters and pure
+/// ballistics. Time advances only through explicit `dt_ms` values.
+namespace freemix.ui
+
+pub const MIN_GAIN_MILLIDB: i32 = -96_000
+pub const MAX_GAIN_MILLIDB: i32 = 12_000
+pub const MIN_BALANCE_BASIS_POINTS: i32 = -10_000
+pub const MAX_BALANCE_BASIS_POINTS: i32 = 10_000
+pub const FADER_STEP_MDB: i32 = 100
+pub const FADER_KEY_STEP_MDB: i32 = 500
+pub const METER_FLOOR_DB: f64 = -60.0
+pub const METER_YELLOW_DB: f64 = -18.0
+pub const METER_RED_DB: f64 = -6.0
+pub const METER_MIN_SEGMENTS: u64 = 24
+pub const METER_MAX_SEGMENTS: u64 = 120
+pub const METER_SEGMENT_PITCH: f64 = 4.0
+
+/// PEAK-HOLD ballistics constants (milli-dBFS).
+pub const PEAK_HOLD_MS: u32 = 1_500
+pub const PEAK_DECAY_MDB_PER_MS: i32 = 20
+pub const CLIP_THRESHOLD_MDB: i32 = -100
+pub const METER_FLOOR_MDB: i32 = -60_000
+pub const METER_STALE_AFTER_MS: u32 = 1_000
+pub const MAX_STEP_MS: u32 = 250
+
+/// Fader taper breakpoints: (travel 0..=1, gain in milli-dB).
+pub const FADER_TAPER_TRAVEL: [f64; 8] = [0.0, 0.08, 0.22, 0.42, 0.57, 0.72, 0.86, 1.0]
+pub const FADER_TAPER_MDB: [i32; 8] = [-96_000, -60_000, -40_000, -20_000, -10_000, 0, 10_000, 12_000]
+
+/// Meter scale breakpoints: (dBFS, travel 0..=1).
+pub const METER_SCALE_DB: [f64; 8] = [-60.0, -48.0, -36.0, -24.0, -18.0, -12.0, -6.0, 0.0]
+pub const METER_SCALE_FRACTION: [f64; 8] = [0.0, 0.08, 0.18, 0.32, 0.44, 0.59, 0.78, 1.0]
+
+/// Maps a gain in milli-dB onto the fader's 0..=1 travel.
+pub fn fader_position(mdb: i32) -> f64 {
+    if mdb <= FADER_TAPER_MDB[0] { return FADER_TAPER_TRAVEL[0] }
+    let last = 7
+    if mdb >= FADER_TAPER_MDB[last] { return FADER_TAPER_TRAVEL[last] }
+    let i: u64 = 0
+    while i < last {
+        let g0 = FADER_TAPER_MDB[i]
+        let g1 = FADER_TAPER_MDB[i + 1]
+        if mdb <= g1 {
+            let p0 = FADER_TAPER_TRAVEL[i]
+            let p1 = FADER_TAPER_TRAVEL[i + 1]
+            let t = (mdb - g0).to_f64() / (g1 - g0).to_f64()
+            return p0 + t * (p1 - p0)
+        }
+        i += 1
+    }
+    FADER_TAPER_TRAVEL[last]
+}
+
+/// Maps a fader travel position back to a gain, snapped to the 0.1 dB step.
+pub fn fader_mdb(position: f64) -> i32 {
+    let clamped = if std.f64.is_nan(position) { 0.0 } else { std.f64.clamp(position, 0.0, 1.0) }
+    let last = 7
+    let i: u64 = 0
+    while i < last {
+        let p0 = FADER_TAPER_TRAVEL[i]
+        let p1 = FADER_TAPER_TRAVEL[i + 1]
+        if clamped <= p1 {
+            let g0 = FADER_TAPER_MDB[i]
+            let g1 = FADER_TAPER_MDB[i + 1]
+            let t = (clamped - p0) / (p1 - p0)
+            let mdb = g0.to_f64() + t * (g1 - g0).to_f64()
+            let snapped = std.f64.round(mdb / FADER_STEP_MDB.to_f64()).to_i64() * FADER_STEP_MDB.to_i64()
+            let bounded = ui_clamp_i64(snapped, MIN_GAIN_MILLIDB.to_i64(), MAX_GAIN_MILLIDB.to_i64())
+            return bounded.to_i32()
+        }
+        i += 1
+    }
+    MAX_GAIN_MILLIDB
+}
+
+/// Fader slider value on a normalized 0..=1000 track.
+pub fn fader_slider_permille(mdb: i32) -> u16 {
+    let pos = fader_position(mdb)
+    let scaled = std.f64.round(pos * 1_000.0).to_i64()
+    ui_clamp_i64(scaled, 0, 1_000).to_u16()
+}
+
+/// Fader slider 0..=1000 back to a snapped milli-dB gain.
+pub fn slider_permille_to_mdb(permille: u16) -> i32 {
+    let clamped = if permille > 1_000 { 1_000 } else { permille }
+    fader_mdb(clamped.to_f64() / 1_000.0)
+}
+
+/// Keyboard nudge helper: steps a gain by `delta` and clamps.
+pub fn nudge_gain_mdb(mdb: i32, delta: i32) -> i32 {
+    ui_clamp_i32(mdb.saturating_add(delta), MIN_GAIN_MILLIDB, MAX_GAIN_MILLIDB)
+}
+
+/// Formats a fader gain for entry/tooltip: `+0.0 dB`, `-inf dB` at bottom.
+pub fn format_gain_text(mdb: i32) -> str {
+    if mdb <= MIN_GAIN_MILLIDB {
+        return "-inf dB"
+    }
+    let sign = if mdb >= 0 { "+" } else { "-" }
+    let abs = if mdb < 0 { -mdb } else { mdb }
+    let tenths = (abs + 50) / 100
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "${sign}${whole}.${frac} dB"
+}
+
+/// Parses typed gain text (`-6.5`, `+3 dB`, `-inf`) to milli-dB.
+pub fn parse_gain_text(text: str) -> Option<i32> {
+    let trimmed = text.trim()
+    if trimmed == "-inf" || trimmed == "-inf dB" {
+        return .Some(MIN_GAIN_MILLIDB)
+    }
+    let body = trimmed
+    if body.ends_with("dB") {
+        body = body[0..body.len() - 2].trim()
+    } else if body.ends_with("db") {
+        body = body[0..body.len() - 2].trim()
+    }
+    let parsed: Option<f64> = try {
+        let value: f64 = std.num.parse_f64(body)?
+        Option.Some(value)
+    } catch {
+        _ => Option.None
+    }
+    match parsed {
+        .None => Option.None,
+        .Some(db) => {
+            if !std.f64.is_finite(db) { return Option.None }
+            let mdb = std.f64.round(db * 1_000.0).to_i64()
+            Option.Some(ui_clamp_i64(mdb, MIN_GAIN_MILLIDB.to_i64(), MAX_GAIN_MILLIDB.to_i64()).to_i32())
+        }
+    }
+}
+
+/// Converts linear meter millionths to dBFS (`-inf` at zero).
+pub fn meter_db(millionths: u32) -> f64 {
+    if millionths == 0 {
+        return std.f64.NEG_INFINITY
+    }
+    (20.0 * std.f64.log10(millionths.to_f64() / 1_000_000.0))
+}
+
+/// Maps linear meter millionths to milli-dBFS, clamped to meter floor/ceiling.
+pub fn millionths_to_mdb(millionths: u32) -> i32 {
+    if millionths == 0 {
+        return METER_FLOOR_MDB
+    }
+    let db = meter_db(millionths)
+    let mdb = std.f64.round(db * 1_000.0).to_i64()
+    ui_clamp_i64(mdb, METER_FLOOR_MDB.to_i64(), 24_000).to_i32()
+}
+
+/// Maps a dBFS level onto the meter's 0..=1 travel along METER_SCALE.
+pub fn meter_fraction(db: f64) -> f64 {
+    if std.f64.is_nan(db) || db <= METER_FLOOR_DB {
+        return 0.0
+    }
+    let last = 7
+    let i: u64 = 0
+    while i < last {
+        let d0 = METER_SCALE_DB[i]
+        let d1 = METER_SCALE_DB[i + 1]
+        if db <= d1 {
+            let f0 = METER_SCALE_FRACTION[i]
+            let f1 = METER_SCALE_FRACTION[i + 1]
+            return f0 + (db - d0) / (d1 - d0) * (f1 - f0)
+        }
+        i += 1
+    }
+    1.0
+}
+
+/// The dBFS level at a 0..=1 meter travel (inverse of `meter_fraction`).
+pub fn meter_db_at(fraction: f64) -> f64 {
+    let clamped = if std.f64.is_nan(fraction) { 0.0 } else { std.f64.clamp(fraction, 0.0, 1.0) }
+    let last = 7
+    let i: u64 = 0
+    while i < last {
+        let f0 = METER_SCALE_FRACTION[i]
+        let f1 = METER_SCALE_FRACTION[i + 1]
+        if clamped <= f1 {
+            let d0 = METER_SCALE_DB[i]
+            let d1 = METER_SCALE_DB[i + 1]
+            return d0 + (clamped - f0) / (f1 - f0) * (d1 - d0)
+        }
+        i += 1
+    }
+    0.0
+}
+
+pub fn meter_segments(height: f64) -> u64 {
+    if !std.f64.is_finite(height) || height <= 0.0 {
+        return METER_MIN_SEGMENTS
+    }
+    let count = std.f64.round(height / METER_SEGMENT_PITCH).to_i64()
+    ui_clamp_i64(count, METER_MIN_SEGMENTS.to_i64(), METER_MAX_SEGMENTS.to_i64()).to_u64()
+}
+
+@derive(Copy, Eq, Show)
+pub enum SegmentLight {
+    Rms,
+    Peak,
+    Unlit,
+}
+
+pub fn segment_light(low: f64, rms: f64, peak: f64) -> SegmentLight {
+    if low < rms { .Rms } else if low < peak { .Peak } else { .Unlit }
+}
+
+/// Formats a stereo balance in basis points as `C`, `L 25`, `R 25`.
+pub fn format_balance(basis_points: i32) -> str {
+    let percent = std.f64.round(basis_points.to_f64() / 100.0).to_i64()
+    if percent == 0 {
+        return "C"
+    }
+    if percent < 0 {
+        return "L${-percent}"
+    }
+    "R${percent}"
+}
+
+pub fn format_loudness(value: Option<i32>) -> str {
+    match value {
+        .None => "--",
+        .Some(lu) => if lu <= -10_000 { "-inf LUFS" } else {
+            let sign = if lu > 0 { "+" } else if lu < 0 { "-" } else { "" }
+            let abs = if lu < 0 { -lu } else { lu }
+            "${sign}${abs / 1000}.${abs % 1000 / 100} LUFS"
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Meter ballistics
+// ---------------------------------------------------------------------------
+
+/// Ballistic state of one meter channel.
+@derive(Copy, Eq, Hash, Show)
+pub struct ChannelBallistics {
+    pub held_mdb: i32,
+    pub hold_remaining_ms: u32,
+    pub clip_latched: bool,
+    pub live_mdb: i32,
+}
+
+pub fn ChannelBallistics.new() -> ChannelBallistics {
+    ChannelBallistics {
+        held_mdb: METER_FLOOR_MDB,
+        hold_remaining_ms: 0,
+        clip_latched: false,
+        live_mdb: METER_FLOOR_MDB,
+    }
+}
+
+/// Advances by dt_ms and folds in a newly received peak sample, if any.
+/// Without a new sample the state only ages. A held marker never falls below
+/// the latest live peak and never above the loudest sample seen (ceiling).
+pub fn ChannelBallistics.advance(state: ChannelBallistics, sample_mdb: Option<i32>, dt_ms: u32) -> ChannelBallistics {
+    let step = if dt_ms > MAX_STEP_MS { MAX_STEP_MS } else { dt_ms }
+    let next = state
+    if state.hold_remaining_ms >= step {
+        next.hold_remaining_ms = state.hold_remaining_ms - step
+    } else {
+        let falling_ms = step - state.hold_remaining_ms
+        next.hold_remaining_ms = 0
+        let fall = PEAK_DECAY_MDB_PER_MS.saturating_mul(falling_ms.to_i32())
+        let held = state.held_mdb.saturating_sub(fall)
+        next.held_mdb = if held < METER_FLOOR_MDB { METER_FLOOR_MDB } else { held }
+    }
+    match sample_mdb {
+        .Some(peak_mdb) => {
+            next.live_mdb = peak_mdb
+            if peak_mdb >= next.held_mdb {
+                next.held_mdb = peak_mdb
+                next.hold_remaining_ms = PEAK_HOLD_MS
+            }
+            if peak_mdb >= CLIP_THRESHOLD_MDB {
+                next.clip_latched = true
+            }
+        }
+        .None => {}
+    }
+    if next.live_mdb > next.held_mdb {
+        next.held_mdb = next.live_mdb
+    }
+    next
+}
+
+pub fn ChannelBallistics.clipping(state: ChannelBallistics) -> bool {
+    state.clip_latched
+}
+
+pub fn ChannelBallistics.animating(state: ChannelBallistics) -> bool {
+    state.held_mdb > state.live_mdb
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MeterKey {
+    Input(freemix.types.InputId)
+    Group(u8)
+    Master
+    Monitor
+}
+
+@derive(Eq, Show)
+pub struct MeterEntry {
+    pub key: MeterKey,
+    pub channels: Vec<ChannelBallistics>,
+}
+
+/// Ballistic state for every visible meter plus message freshness.
+@derive(Eq, Show)
+pub struct MeterBank {
+    pub meters: Vec<MeterEntry>,
+    pub last_sequence: Option<u64>,
+    pub fresh: bool,
+    pub has_sample: bool,
+    pub since_message_ms: u32,
+}
+
+pub fn MeterBank.new() -> MeterBank {
+    MeterBank {
+        meters: [],
+        last_sequence: .None,
+        fresh: false,
+        has_sample: false,
+        since_message_ms: 0,
+    }
+}
+
+pub fn meter_bank_begin_frame(bank: MeterBank, sequence: Option<u64>, dt_ms: u32) -> MeterBank {
+    let fresh = match sequence {
+        .Some(seq) => match bank.last_sequence {
+            .Some(seen) => seq != seen,
+            .None => true,
+        },
+        .None => false,
+    }
+    let has_sample = sequence is .Some(_)
+    let since = if fresh {
+        0
+    } else {
+        bank.since_message_ms.saturating_add(dt_ms)
+    }
+    let last_sequence = match sequence {
+        .Some(seq) => Option.Some(seq),
+        .None => bank.last_sequence,
+    }
+    let base = bank.clone()
+    MeterBank { fresh, has_sample, since_message_ms: since, last_sequence, ..base }
+}
+
+pub fn MeterBank.stale(bank: MeterBank) -> bool {
+    bank.has_sample && bank.since_message_ms > METER_STALE_AFTER_MS
+}
+
+pub fn MeterBank.message_age_ms(bank: MeterBank) -> u32 {
+    bank.since_message_ms
+}
+
+fn meter_find_index(bank: MeterBank, key: MeterKey) -> Option<u64> {
+    let i: u64 = 0
+    while i < bank.meters.len() {
+        if bank.meters[i].key == key {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn meter_replace_entry(bank: MeterBank, index: u64, entry: MeterEntry) -> MeterBank {
+    let base = bank.clone()
+    let meters: Vec<MeterEntry> = Vec.with_capacity(bank.meters.len())
+    let i: u64 = 0
+    while i < bank.meters.len() {
+        if i == index {
+            meters.push(entry.clone())
+        } else {
+            meters.push(bank.meters[i].clone())
+        }
+        i += 1
+    }
+    MeterBank { meters, ..base }
+}
+
+/// Advances one meter by dt_ms with its channel samples. A fresh message
+/// folds in peak levels; otherwise the ballistic state only ages.
+pub fn MeterBank.update(
+    bank: MeterBank,
+    key: MeterKey,
+    channels: Vec<freemix.protocol.AudioMeterChannel>,
+    dt_ms: u32,
+) -> (MeterBank, Vec<ChannelBallistics>) {
+    let existing_index = meter_find_index(bank.clone(), key)
+    let previous: Vec<ChannelBallistics> = match existing_index {
+        .Some(index) => bank.meters[index].channels.clone(),
+        .None => [],
+    }
+    let fresh = bank.fresh
+    let states: Vec<ChannelBallistics> = Vec.with_capacity(channels.len())
+    let i: u64 = 0
+    while i < channels.len() {
+        let previous_state = if i < previous.len() {
+            previous[i]
+        } else {
+            ChannelBallistics.new()
+        }
+        let sample: Option<i32> = if fresh {
+            Option.Some(millionths_to_mdb(channels[i].peak_millionths))
+        } else {
+            Option.None
+        }
+        states.push(previous_state.advance(sample, dt_ms))
+        i += 1
+    }
+    let entry = MeterEntry { key, channels: states.clone() }
+    let next = match existing_index {
+        .Some(index) => meter_replace_entry(bank, index, entry),
+        .None => {
+            let base = bank.clone()
+            let meters: Vec<MeterEntry> = Vec.with_capacity(bank.meters.len() + 1)
+            for existing in bank.meters {
+                meters.push(existing.clone())
+            }
+            meters.push(entry)
+            MeterBank { meters, ..base }
+        }
+    }
+    (next, states)
+}
+
+/// Ages all meters by dt_ms without a new sample (used by Tick).
+pub fn meter_bank_tick(bank: MeterBank, dt_ms: u32) -> MeterBank {
+    let meters: Vec<MeterEntry> = Vec.with_capacity(bank.meters.len())
+    for entry in bank.meters.clone() {
+        let channels: Vec<ChannelBallistics> = Vec.with_capacity(entry.channels.len())
+        for ch in entry.channels {
+            channels.push(ch.advance(.None, dt_ms))
+        }
+        meters.push(MeterEntry { key: entry.key, channels })
+    }
+    let base = bank.clone()
+    MeterBank { meters, ..base }
+}
+
+pub fn MeterBank.remove(bank: MeterBank, key: MeterKey) -> MeterBank {
+    let meters: Vec<MeterEntry> = Vec.with_capacity(bank.meters.len())
+    for entry in bank.meters.clone() {
+        if entry.key != key {
+            meters.push(entry.clone())
+        }
+    }
+    let base = bank.clone()
+    MeterBank { meters, ..base }
+}
+
+pub fn MeterBank.clear_clip(bank: MeterBank, key: MeterKey) -> MeterBank {
+    let meters: Vec<MeterEntry> = Vec.with_capacity(bank.meters.len())
+    for entry in bank.meters.clone() {
+        if entry.key == key {
+            let channels: Vec<ChannelBallistics> = Vec.with_capacity(entry.channels.len())
+            for ch in entry.channels {
+                channels.push(ChannelBallistics { clip_latched: false, ..ch })
+            }
+            meters.push(MeterEntry { key: entry.key, channels })
+        } else {
+            meters.push(entry.clone())
+        }
+    }
+    let base = bank.clone()
+    MeterBank { meters, ..base }
+}
+
+pub fn MeterBank.clear_all_clips(bank: MeterBank) -> MeterBank {
+    let meters: Vec<MeterEntry> = Vec.with_capacity(bank.meters.len())
+    for entry in bank.meters.clone() {
+        let channels: Vec<ChannelBallistics> = Vec.with_capacity(entry.channels.len())
+        for ch in entry.channels {
+            channels.push(ChannelBallistics { clip_latched: false, ..ch })
+        }
+        meters.push(MeterEntry { key: entry.key, channels })
+    }
+    let base = bank.clone()
+    MeterBank { meters, ..base }
+}
+
+pub fn MeterBank.clipped_meters(bank: MeterBank) -> u64 {
+    let count: u64 = 0
+    for entry in bank.meters {
+        for ch in entry.channels {
+            if ch.clip_latched {
+                count += 1
+                break
+            }
+        }
+    }
+    count
+}
+
+pub fn MeterBank.animating(bank: MeterBank) -> bool {
+    for entry in bank.meters {
+        for ch in entry.channels {
+            if ch.animating() { return true }
+        }
+    }
+    false
+}
+
+pub fn held_peak_mdb(states: Vec<ChannelBallistics>) -> Option<i32> {
+    if states.len() == 0 { return .None }
+    let best = states[0].held_mdb
+    for state in states {
+        if state.held_mdb > best { best = state.held_mdb }
+    }
+    .Some(best)
+}
+
+/// Peak-hold readout text: `CLIP`, `--`, `-inf`, or `-12.4`.
+pub fn peak_readout(states: Vec<ChannelBallistics>) -> str {
+    for state in states.clone() {
+        if state.clip_latched {
+            return "CLIP"
+        }
+    }
+    match held_peak_mdb(states) {
+        .None => "--",
+        .Some(mdb) if mdb <= METER_FLOOR_MDB => "-inf",
+        .Some(mdb) => {
+            let tenths = std.f64.round(mdb.to_f64() / 100.0).to_i64()
+            let sign = if tenths > 0 { "+" } else if tenths < 0 { "-" } else { "" }
+            let abs = if tenths < 0 { -tenths } else { tenths }
+            "${sign}${abs / 10}.${abs % 10}"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mixer strips
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MixerSoloMode {
+    InPlace,
+    Pfl,
+    Afl,
+}
+
+pub fn MixerSoloMode.listens(mode: MixerSoloMode) -> bool {
+    mode is .Pfl || mode is .Afl
+}
+
+@derive(Eq, Show)
+pub struct MixerStripView {
+    pub input: freemix.types.InputId,
+    pub name: str,
+    pub gain_millidb: i32,
+    pub pan_basis_points: i32,
+    pub balance_basis_points: i32,
+    pub muted: bool,
+    pub soloed: bool,
+    pub solo_safe: bool,
+    pub follow_video: bool,
+    pub group: Option<u8>,
+    pub afv_group: u8,
+}
+
+pub fn MixerStripView.new(input: freemix.types.InputId, name: str) -> MixerStripView {
+    MixerStripView {
+        input,
+        name: name.clone(),
+        gain_millidb: 0,
+        pan_basis_points: 0,
+        balance_basis_points: 0,
+        muted: false,
+        soloed: false,
+        solo_safe: false,
+        follow_video: true,
+        group: .None,
+        afv_group: 0,
+    }
+}
+
+@derive(Eq, Show)
+pub struct MixerGroupView {
+    pub number: u8,
+    pub name: str,
+    pub gain_millidb: i32,
+    pub muted: bool,
+    pub soloed: bool,
+    pub parent: Option<u8>,
+}
+
+pub fn MixerGroupView.new(number: u8) -> MixerGroupView {
+    MixerGroupView {
+        number,
+        name: "Group ${number}",
+        gain_millidb: 0,
+        muted: false,
+        soloed: false,
+        parent: .None,
+    }
+}
+
+/// Button visual state of one strip.
+@derive(Copy, Eq, Show)
+pub struct MixerButtonState {
+    pub muted: bool,
+    pub soloed: bool,
+    pub solo_safe: bool,
+    pub afv: bool,
+    pub program_audible: bool,
+    pub solo_highlight: bool,
+}
+
+@derive(Eq, Show)
+pub struct MixerPanelState {
+    pub strips: Vec<MixerStripView>,
+    pub groups: Vec<MixerGroupView>,
+    pub solo_mode: MixerSoloMode,
+    pub master_gain_millidb: i32,
+    pub master_muted: bool,
+    pub monitor_gain_millidb: i32,
+    pub monitor_muted: bool,
+    pub monitor_dimmed: bool,
+    pub video_present: bool,
+}
+
+pub fn MixerPanelState.new() -> MixerPanelState {
+    let groups: Vec<MixerGroupView> = Vec.with_capacity(4)
+    let n: u8 = 1
+    while n <= 4 {
+        groups.push(MixerGroupView.new(n))
+        n += 1
+    }
+    MixerPanelState {
+        strips: [],
+        groups,
+        solo_mode: .InPlace,
+        master_gain_millidb: 0,
+        master_muted: false,
+        monitor_gain_millidb: 0,
+        monitor_muted: false,
+        monitor_dimmed: false,
+        video_present: false,
+    }
+}
+
+/// Synchronizes input strips to the replicated input roster, preserving
+/// existing strip settings for inputs that remain.
+pub fn MixerPanelState.observe_inputs(
+    panel: MixerPanelState,
+    inputs: Vec<freemix.types.InputId>,
+    names: Vec<str>,
+) -> MixerPanelState {
+    let strips: Vec<MixerStripView> = Vec.with_capacity(inputs.len())
+    let i: u64 = 0
+    while i < inputs.len() {
+        let input = inputs[i]
+        let name = if i < names.len() { names[i].clone() } else { "Input ${input.value}" }
+        let existing = mixer_strip_index(panel.clone(), input)
+        match existing {
+            .Some(index) => {
+                let strip = panel.strips[index].clone()
+                strips.push(MixerStripView { name, ..strip })
+            }
+            .None => strips.push(MixerStripView.new(input, name)),
+        }
+        i += 1
+    }
+    let base = panel.clone()
+    MixerPanelState { strips, ..base }
+}
+
+pub fn mixer_strip_index(panel: MixerPanelState, input: freemix.types.InputId) -> Option<u64> {
+    let i: u64 = 0
+    while i < panel.strips.len() {
+        if panel.strips[i].input == input {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn mixer_group_index(panel: MixerPanelState, number: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < panel.groups.len() {
+        if panel.groups[i].number == number {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn mixer_replace_strip(panel: MixerPanelState, index: u64, strip: MixerStripView) -> MixerPanelState {
+    let base = panel.clone()
+    let strips: Vec<MixerStripView> = Vec.with_capacity(panel.strips.len())
+    let i: u64 = 0
+    while i < panel.strips.len() {
+        if i == index { strips.push(strip.clone()) } else { strips.push(panel.strips[i].clone()) }
+        i += 1
+    }
+    MixerPanelState { strips, ..base }
+}
+
+fn mixer_replace_group(panel: MixerPanelState, index: u64, group: MixerGroupView) -> MixerPanelState {
+    let base = panel.clone()
+    let groups: Vec<MixerGroupView> = Vec.with_capacity(panel.groups.len())
+    let i: u64 = 0
+    while i < panel.groups.len() {
+        if i == index { groups.push(group.clone()) } else { groups.push(panel.groups[i].clone()) }
+        i += 1
+    }
+    MixerPanelState { groups, ..base }
+}
+
+fn mixer_group_chain_soloed(panel: MixerPanelState, group: Option<u8>) -> bool {
+    let current = group
+    let guard: u8 = 0
+    while guard < 4 {
+        match current {
+            .None => return false,
+            .Some(number) => match mixer_group_index(panel.clone(), number) {
+                .None => return false,
+                .Some(index) => {
+                    let g = panel.groups[index]
+                    if g.soloed { return true }
+                    current = g.parent
+                }
+            },
+        }
+        guard += 1
+    }
+    false
+}
+
+fn mixer_group_chain_muted(panel: MixerPanelState, group: Option<u8>) -> bool {
+    let current = group
+    let guard: u8 = 0
+    while guard < 4 {
+        match current {
+            .None => return false,
+            .Some(number) => match mixer_group_index(panel.clone(), number) {
+                .None => return false,
+                .Some(index) => {
+                    let g = panel.groups[index]
+                    if g.muted { return true }
+                    current = g.parent
+                }
+            },
+        }
+        guard += 1
+    }
+    false
+}
+
+fn mixer_group_chain_gain(panel: MixerPanelState, group: Option<u8>) -> i32 {
+    let total: i32 = 0
+    let current = group
+    let guard: u8 = 0
+    while guard < 4 {
+        match current {
+            .None => return total,
+            .Some(number) => match mixer_group_index(panel.clone(), number) {
+                .None => return total,
+                .Some(index) => {
+                    let g = panel.groups[index]
+                    total = total.saturating_add(g.gain_millidb)
+                    current = g.parent
+                }
+            },
+        }
+        guard += 1
+    }
+    total
+}
+
+/// Whether any strip or group is soloed.
+pub fn mixer_any_solo(panel: MixerPanelState) -> bool {
+    for strip in panel.strips {
+        if strip.soloed { return true }
+    }
+    for group in panel.groups {
+        if group.soloed { return true }
+    }
+    false
+}
+
+/// Whether a strip is soloed directly or through its group chain.
+pub fn mixer_strip_soloed(panel: MixerPanelState, strip: MixerStripView) -> bool {
+    strip.soloed || mixer_group_chain_soloed(panel, strip.group)
+}
+
+pub fn mixer_afv_active(panel: MixerPanelState, strip: MixerStripView) -> bool {
+    if !strip.follow_video { return true }
+    if strip.afv_group == 0 { return panel.video_present }
+    if strip.afv_group > 8 { return true }
+    panel.video_present
+}
+
+/// Effective strip fader gain including group chain and AFV trim.
+pub fn mixer_effective_gain_millidb(panel: MixerPanelState, strip: MixerStripView) -> i32 {
+    let total = strip.gain_millidb.saturating_add(mixer_group_chain_gain(panel.clone(), strip.group))
+    if strip.follow_video && strip.afv_group > 0 && strip.afv_group <= 8 {
+        if !panel.video_present {
+            total = MIN_GAIN_MILLIDB
+        }
+    }
+    ui_clamp_i32(total, MIN_GAIN_MILLIDB, MAX_GAIN_MILLIDB)
+}
+
+/// Whether a strip contributes to Program/Master.
+pub fn mixer_program_audible(panel: MixerPanelState, strip: MixerStripView) -> bool {
+    if strip.muted { return false }
+    if mixer_group_chain_muted(panel.clone(), strip.group) { return false }
+    if !mixer_afv_active(panel.clone(), strip) { return false }
+    let any = mixer_any_solo(panel.clone())
+    let listen = MixerSoloMode.listens(panel.solo_mode) && any
+    if listen || !any { return true }
+    mixer_strip_soloed(panel, strip) || strip.solo_safe
+}
+
+pub fn mixer_strip_button_state(panel: MixerPanelState, input: freemix.types.InputId) -> Option<MixerButtonState> {
+    let index = match mixer_strip_index(panel.clone(), input) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let strip = panel.strips[index].clone()
+    let any = mixer_any_solo(panel.clone())
+    let heard = mixer_program_audible(panel.clone(), strip.clone())
+    Option.Some(MixerButtonState {
+        muted: strip.muted,
+        soloed: strip.soloed,
+        solo_safe: strip.solo_safe,
+        afv: strip.follow_video,
+        program_audible: heard,
+        solo_highlight: any && (mixer_strip_soloed(panel, strip.clone()) || strip.solo_safe),
+    })
+}
+
+pub fn mixer_set_strip_gain(panel: MixerPanelState, input: freemix.types.InputId, mdb: i32) -> Option<MixerPanelState> {
+    let index = mixer_strip_index(panel.clone(), input)?
+    let strip = panel.strips[index].clone()
+    let next_strip = MixerStripView {
+        gain_millidb: ui_clamp_i32(mdb, MIN_GAIN_MILLIDB, MAX_GAIN_MILLIDB),
+        ..strip
+    }
+    Option.Some(mixer_replace_strip(panel, index, next_strip))
+}
+
+pub fn mixer_set_strip_fader(panel: MixerPanelState, input: freemix.types.InputId, permille: u16) -> Option<MixerPanelState> {
+    mixer_set_strip_gain(panel, input, slider_permille_to_mdb(permille))
+}
+
+pub fn mixer_set_strip_pan(panel: MixerPanelState, input: freemix.types.InputId, basis_points: i32) -> Option<MixerPanelState> {
+    let index = mixer_strip_index(panel.clone(), input)?
+    let strip = panel.strips[index].clone()
+    let next_strip = MixerStripView {
+        pan_basis_points: ui_clamp_i32(basis_points, MIN_BALANCE_BASIS_POINTS, MAX_BALANCE_BASIS_POINTS),
+        ..strip
+    }
+    Option.Some(mixer_replace_strip(panel, index, next_strip))
+}
+
+pub fn mixer_toggle_strip_mute(panel: MixerPanelState, input: freemix.types.InputId) -> Option<MixerPanelState> {
+    let index = mixer_strip_index(panel.clone(), input)?
+    let strip = panel.strips[index].clone()
+    Option.Some(mixer_replace_strip(panel, index, MixerStripView { muted: !strip.muted, ..strip }))
+}
+
+pub fn mixer_toggle_strip_solo(panel: MixerPanelState, input: freemix.types.InputId) -> Option<MixerPanelState> {
+    let index = mixer_strip_index(panel.clone(), input)?
+    let strip = panel.strips[index].clone()
+    Option.Some(mixer_replace_strip(panel, index, MixerStripView { soloed: !strip.soloed, ..strip }))
+}
+
+pub fn mixer_toggle_strip_solo_safe(panel: MixerPanelState, input: freemix.types.InputId) -> Option<MixerPanelState> {
+    let index = mixer_strip_index(panel.clone(), input)?
+    let strip = panel.strips[index].clone()
+    Option.Some(mixer_replace_strip(panel, index, MixerStripView { solo_safe: !strip.solo_safe, ..strip }))
+}
+
+pub fn mixer_toggle_strip_afv(panel: MixerPanelState, input: freemix.types.InputId) -> Option<MixerPanelState> {
+    let index = mixer_strip_index(panel.clone(), input)?
+    let strip = panel.strips[index].clone()
+    Option.Some(mixer_replace_strip(panel, index, MixerStripView { follow_video: !strip.follow_video, ..strip }))
+}
+
+pub fn mixer_set_solo_mode(panel: MixerPanelState, mode: MixerSoloMode) -> MixerPanelState {
+    let base = panel.clone()
+    MixerPanelState { solo_mode: mode, ..base }
+}
+
+pub fn mixer_set_group_gain(panel: MixerPanelState, number: u8, mdb: i32) -> Option<MixerPanelState> {
+    let index = mixer_group_index(panel.clone(), number)?
+    let group = panel.groups[index].clone()
+    let next_group = MixerGroupView {
+        gain_millidb: ui_clamp_i32(mdb, MIN_GAIN_MILLIDB, MAX_GAIN_MILLIDB),
+        ..group
+    }
+    Option.Some(mixer_replace_group(panel, index, next_group))
+}
+
+pub fn mixer_toggle_group_mute(panel: MixerPanelState, number: u8) -> Option<MixerPanelState> {
+    let index = mixer_group_index(panel.clone(), number)?
+    let group = panel.groups[index].clone()
+    Option.Some(mixer_replace_group(panel, index, MixerGroupView { muted: !group.muted, ..group }))
+}
+
+pub fn mixer_toggle_group_solo(panel: MixerPanelState, number: u8) -> Option<MixerPanelState> {
+    let index = mixer_group_index(panel.clone(), number)?
+    let group = panel.groups[index].clone()
+    Option.Some(mixer_replace_group(panel, index, MixerGroupView { soloed: !group.soloed, ..group }))
+}

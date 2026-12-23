@@ -1,0 +1,274 @@
+namespace freemix.control
+
+// ---------------------------------------------------------------------------
+// ShowState -> model.Project round-trip. Persists the durable project manifest
+// with runtime show state folded in: show name, input order/names/kinds, audio
+// strips, lifecycle, locks, delays, main program/preview, buses, playlist,
+// scripts, scenes, grading, shortcuts, and recording desire. Template fields
+// the engine does not model (outputs, cue lists, stream targets, metadata) are
+// preserved verbatim from the template project.
+// ---------------------------------------------------------------------------
+
+fn checked_gain(value: i64) -> freemix.model.InputGainMilliDb {
+    match freemix.model.check_input_gain_millidb(value) {
+        .Some(parsed) => parsed,
+        .None => freemix.model.gain_unity(),
+    }
+}
+
+fn checked_balance(value: i64) -> freemix.model.BalanceBasisPoints {
+    match freemix.model.check_balance_basis_points(value) {
+        .Some(parsed) => parsed,
+        .None => freemix.model.balance_center(),
+    }
+}
+
+fn checked_send_level(value: i64) -> freemix.model.SendLevelMilliDb {
+    match freemix.model.SendLevelMilliDb.check(value) {
+        .Some(parsed) => parsed,
+        .None => freemix.model.send_level_unity(),
+    }
+}
+
+fn model_audio_sends_from_engine(
+    strip: freemix.engine.EngineStrip,
+) -> freemix.model.AudioSends {
+    let aux: Vec<freemix.model.BusSendState> = Vec.new()
+    let i = 0
+    while i < 7u64 {
+        if i < strip.aux_sends.len() {
+            let send = strip.aux_sends[i]
+            aux.push(freemix.model.BusSendState {
+                enabled: send.enabled
+                level_millidb: checked_send_level(send.level_millidb)
+                tap: match send.pre_fader {
+                    true => freemix.model.SendTap.PreFader
+                    false => freemix.model.SendTap.PostFader
+                }
+            })
+        } else {
+            aux.push(freemix.model.BusSendState {
+                enabled: false
+                level_millidb: freemix.model.send_level_unity()
+                tap: freemix.model.SendTap.PostFader
+            })
+        }
+        i += 1
+    }
+    freemix.model.AudioSends {
+        master: strip.master_send
+        aux
+    }
+}
+
+fn model_strip_state_from_engine(
+    strip: freemix.engine.EngineStrip,
+) -> freemix.model.InputAudioStripState {
+    freemix.model.InputAudioStripState {
+        gain: checked_gain(strip.gain_millidb)
+        balance: checked_balance(strip.balance_bp)
+        pan: checked_balance(strip.pan_bp)
+        delay_samples: strip.delay_samples
+        muted: strip.muted
+        soloed: strip.soloed
+        follow_video: strip.follow_video
+        sends: model_audio_sends_from_engine(strip.clone())
+    }
+}
+
+fn model_input_kind_from_engine(
+    source: freemix.engine.EngineInputSource,
+) -> freemix.model.InputKind {
+    match source {
+        .Color { .. } => freemix.model.InputKind.Color,
+        .Bars => freemix.model.InputKind.Simulated {
+            video: freemix.model.SimulatedVideo.Bars
+            audio: freemix.model.SimulatedAudio.Silence
+            video_format: freemix.model.SimulatedVideoFormat {}
+        },
+        .Media { asset_uri } => freemix.model.InputKind.Media {
+            asset_uri: asset_uri.clone()
+            playback: freemix.model.MediaPlaybackSettings {}
+        },
+        .Device { stable_key } => freemix.model.InputKind.Device {
+            stable_key: stable_key.clone()
+            capture: freemix.model.CaptureConfig {}
+        },
+        .Network { url } => freemix.model.InputKind.NetworkStream {
+            config: freemix.model.NetworkStreamConfig {
+                url: url.clone()
+                ..freemix.model.NetworkStreamConfig {}
+            }
+        },
+        .Scene { scene } => freemix.model.InputKind.Scene {
+            scene_id: scene
+            audio_source: Option.None
+        },
+        .Title => freemix.model.InputKind.Title {
+            title: freemix.model.TitleInput {
+                template_uri: "asset://titles/runtime.fmtitle".clone()
+                field_revision: 0
+                fields: Vec.new()
+            }
+        },
+        .Replay => freemix.model.InputKind.Replay,
+    }
+}
+
+fn template_input_kind(
+    template: freemix.model.Project,
+    id: freemix.types.InputId,
+    fallback: freemix.model.InputKind,
+) -> freemix.model.InputKind {
+    for input in template.inputs {
+        if input.id == id {
+            return input.kind.clone()
+        }
+    }
+    fallback.clone()
+}
+
+fn template_strip_base(
+    template: freemix.model.Project,
+    id: freemix.types.InputId,
+) -> freemix.model.InputAudioStrip {
+    for strip in template.input_audio_strips {
+        if strip.input == id {
+            return strip.clone()
+        }
+    }
+    freemix.model.InputAudioStrip {
+        input: id
+        ..freemix.model.InputAudioStrip {}
+    }
+}
+
+fn template_bus(template: freemix.model.Project, id: freemix.types.BusId, name: str) -> freemix.model.AudioBus {
+    for bus in template.audio_buses {
+        if bus.id == id {
+            let found = bus.clone()
+            found.name = name.clone()
+            return found
+        }
+    }
+    freemix.model.AudioBus { id, name: name.clone(), sends: Vec.new() }
+}
+
+fn project_main_mix(show: freemix.engine.ShowState) -> Option<freemix.model.MainMix> {
+    if show.inputs.len() < 2 {
+        return Option.None
+    }
+    let program = match show.current_program() {
+        .Some(id) => id,
+        .None => show.inputs[0].id,
+    }
+    let preview = match show.current_preview() {
+        .Some(id) => id,
+        .None => {
+            let found: Option<freemix.types.InputId> = Option.None
+            for input in show.inputs {
+                if input.id != program && found is .None {
+                    found = Option.Some(input.id)
+                }
+            }
+            match found {
+                .Some(id) => id,
+                .None => program,
+            }
+        }
+    }
+    if program == preview {
+        let fallback: Option<freemix.types.InputId> = Option.None
+        for input in show.inputs {
+            if input.id != program && fallback is .None {
+                fallback = Option.Some(input.id)
+            }
+        }
+        match fallback {
+            .Some(id) => return Option.Some(freemix.model.MainMix {
+                desired_program: program
+                desired_preview: id
+            }),
+            .None => return Option.None,
+        }
+    }
+    Option.Some(freemix.model.MainMix { desired_program: program, desired_preview: preview })
+}
+
+pub fn project_from_show(
+    template: freemix.model.Project,
+    show: freemix.engine.ShowState,
+) -> freemix.model.Project {
+    let project = template.clone()
+    project.schema_version = freemix.model.CURRENT_SCHEMA_VERSION
+    project.name = show.name.clone()
+    project.settings.frame_rate = show.frame_rate
+    project.settings.video.rate = show.frame_rate
+
+    let inputs: Vec<freemix.model.Input> = Vec.new()
+    let strips: Vec<freemix.model.InputAudioStrip> = Vec.new()
+    let lifecycle: Vec<freemix.model.InputLifecycleEntry> = Vec.new()
+    let delays: Vec<freemix.model.InputVideoDelay> = Vec.new()
+    let locked: Vec<freemix.types.InputId> = Vec.new()
+    for input in show.inputs {
+        let fallback_kind = model_input_kind_from_engine(input.source.clone())
+        let kind = template_input_kind(template.clone(), input.id, fallback_kind)
+        inputs.push(freemix.model.Input {
+            id: input.id
+            name: input.name.clone()
+            kind
+            required_capabilities: Vec.new()
+        })
+        let base = template_strip_base(template.clone(), input.id)
+        strips.push(freemix.model.InputAudioStrip {
+            input: input.id
+            state: model_strip_state_from_engine(input.strip.clone())
+            label: base.label.clone()
+            group: base.group
+            dsp: base.dsp.clone()
+            plugins: base.plugins.clone()
+        })
+        lifecycle.push(freemix.model.InputLifecycleEntry {
+            input: input.id
+            lifecycle: input.lifecycle.clone()
+        })
+        delays.push(freemix.model.InputVideoDelay {
+            input: input.id
+            frames: input.video_delay_frames
+        })
+        if input.locked {
+            locked.push(input.id)
+        }
+    }
+    project.inputs = inputs
+    project.input_audio_strips = strips
+    project.input_lifecycle = lifecycle
+    project.input_video_delays = delays
+    project.locked_inputs = locked
+    project.locked = show.project_locked
+    project.input_categories = show.categories.clone()
+
+    let buses: Vec<freemix.model.AudioBus> = Vec.new()
+    for bus in show.buses {
+        buses.push(template_bus(template.clone(), bus.bus, bus.name.clone()))
+    }
+    project.audio_buses = buses
+
+    let scripts: Vec<freemix.model.Script> = Vec.new()
+    for script in show.scripts {
+        scripts.push(freemix.model.Script {
+            id: script.script
+            name: script.name.clone()
+            source: script.source.clone()
+        })
+    }
+    project.scripts = scripts
+    project.shortcuts = show.shortcuts.clone()
+    project.scenes = show.scenes.clone()
+    project.scene_flatten = show.scene_flatten.clone()
+    project.grading = show.grading.clone()
+    project.playlist = show.playlist.clone()
+    project.recording_desired = show.recording_desired.clone()
+    project.main_mix = project_main_mix(show.clone())
+    project
+}

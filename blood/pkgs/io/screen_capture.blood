@@ -1,0 +1,1029 @@
+namespace freemix.io
+
+// Screen and window capture target model, listing parsing, area resolution,
+// portal/share states, and logical/physical fractional scaling math (ported
+// from fm-types::screen_capture, fm-io-linux::screen_capture, wayland::mod).
+
+pub const MAX_SCREEN_CAPTURE_INPUTS: u64 = 8
+pub const MAX_SCREEN_CAPTURE_APP_BYTES: u64 = 64
+pub const MAX_SCREEN_CAPTURE_TITLE_BYTES: u64 = 128
+pub const MAX_SCREEN_CAPTURE_SCREEN_NAME_BYTES: u64 = 64
+pub const MAX_SCREEN_CAPTURE_ERROR_BYTES: u64 = 160
+pub const MAX_SCREEN_CAPTURE_SCREEN_INDEX: u64 = 63
+pub const MAX_SCREEN_CAPTURE_CROP: u64 = 16_384
+pub const MIN_SCREEN_CAPTURE_FPS: u64 = 1
+pub const MAX_SCREEN_CAPTURE_FPS: u64 = 60
+pub const DEFAULT_SCREEN_CAPTURE_FPS: u64 = 30
+pub const MAX_SCREEN_CAPTURE_SCREENS: u64 = 16
+pub const MAX_SCREEN_CAPTURE_WINDOWS: u64 = 48
+pub const MAX_SCREEN_CAPTURE_MATCHED_WINDOWS: u64 = 512
+pub const MAX_SCREEN_CAPTURE_SIDE: u64 = 16_384
+pub const MAX_SCREEN_CAPTURE_RESTORE_TOKEN_BYTES: u64 = 256
+
+pub const PORTAL_BACKEND: str = "portal"
+pub const X11_BACKEND: str = "x11"
+pub const SCREEN_BACKEND_SCREENCAPTUREKIT: str = "screencapturekit"
+pub const NO_PIPEWIRE: str = "Wayland session: PipeWire (libpipewire-0.3.so.0) is not installed on the server; install PipeWire or run the server in an X11 session"
+pub const DENIED_CANCELLED: str = "sharing was cancelled in the sharing dialog on the server's desktop; pick again to ask once more"
+pub const DENIED_REFUSED: str = "the server's desktop refused to share a screen or window; pick again to ask once more"
+pub const DIALOG_AGAIN: str = "the sharing dialog opens again on the server's desktop when retried (pick to ask now)"
+pub const PAUSED_ON_DESKTOP: str = "the server's desktop paused the shared stream; it shows again when the desktop resumes it"
+pub const STOPPED_ON_DESKTOP: str = "sharing was stopped on the server's desktop; pick again to share once more"
+pub const NO_WINDOW_SHARING: str = "this desktop's sharing dialog cannot share single windows; capture a screen instead"
+pub const NO_SCREEN_SHARING: str = "this desktop's sharing dialog cannot share screens"
+pub const NO_EMBEDDED_CURSOR: str = "this desktop cannot draw the mouse pointer into a shared picture; it is captured without the pointer"
+pub const WAYLAND_NOTE: str = "Wayland session: only XWayland application windows can be captured; screens and native Wayland windows need an X11 session or PipeWire installed on the server"
+pub const NO_DISPLAY: str = "no desktop session: DISPLAY is not set for the server"
+pub const XWAYLAND_NOTE: str = "Wayland session: only XWayland application windows can be captured; screens and native Wayland windows need an X11 session or PipeWire installed on the server"
+
+pub const PORTAL_RETRY_MIN_MS: u64 = 500
+pub const PORTAL_RETRY_MAX_MS: u64 = 5_000
+pub const PORTAL_GONE_WAIT_MS: u64 = 1_000
+pub const PORTAL_DIALOG_RETRY_MIN_MS: u64 = 30_000
+pub const PORTAL_DIALOG_RETRY_MAX_MS: u64 = 300_000
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum TitleMatch {
+    Exact
+    Contains
+    Any
+}
+
+pub fn TitleMatch.token(m: TitleMatch) -> str {
+    match m {
+        .Exact => "exact"
+        .Contains => "contains"
+        .Any => "any"
+    }
+}
+
+pub fn TitleMatch.from_token(token: str) -> Option<TitleMatch> {
+    match token {
+        "exact" => .Some(.Exact)
+        "contains" => .Some(.Contains)
+        "any" => .Some(.Any)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WindowRule {
+    pub app: str
+    pub title: str
+    pub title_match: TitleMatch
+    pub window_id: Option<u64>
+}
+
+pub fn WindowRule.exact(app: str, title: str, window_id: Option<u64>) -> WindowRule {
+    WindowRule {
+        app: app.clone(),
+        title: title.clone(),
+        title_match: .Exact,
+        window_id,
+    }
+}
+
+pub fn WindowRule.picked() -> WindowRule {
+    WindowRule { app: "", title: "", title_match: .Any, window_id: .None }
+}
+
+pub fn WindowRule.is_picked(r: WindowRule) -> bool {
+    r.app.len() == 0 && r.title.len() == 0 && r.title_match == .Any && r.window_id is .None
+}
+
+pub fn screen_bound_text(text: str, max: u64) -> str {
+    capture_bounded_text(text, max)
+}
+
+pub fn is_screen_capture_text(text: str, max: u64) -> bool {
+    if text.len() > max { return false }
+    if text.trim() != text { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+pub fn WindowRule.matches_app(r: WindowRule, app: str) -> bool {
+    if r.app.len() == 0 { return true }
+    let bounded = screen_bound_text(app, MAX_SCREEN_CAPTURE_APP_BYTES)
+    io_eq_ignore_ascii_case(bounded, r.app)
+}
+
+pub fn WindowRule.matches(r: WindowRule, app: str, title: str) -> bool {
+    if !r.matches_app(app) { return false }
+    match r.title_match {
+        .Exact => screen_bound_text(title, MAX_SCREEN_CAPTURE_TITLE_BYTES) == r.title,
+        .Contains => {
+            let bounded = screen_bound_text(title, MAX_SCREEN_CAPTURE_TITLE_BYTES)
+            io_contains(io_ascii_lower(bounded), io_ascii_lower(r.title))
+        }
+        .Any => true,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ScreenCaptureTarget {
+    Screen { index: u64 }
+    Window { rule: WindowRule }
+}
+
+pub fn ScreenCaptureTarget.default_target() -> ScreenCaptureTarget {
+    .Screen { index: 0 }
+}
+
+pub fn ScreenCaptureTarget.kind_token(t: ScreenCaptureTarget) -> str {
+    match t {
+        .Screen { index: _ } => "screen"
+        .Window { rule: _ } => "window"
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ScreenCaptureAudio {
+    None
+    System
+    Application
+}
+
+pub fn ScreenCaptureAudio.token(a: ScreenCaptureAudio) -> str {
+    match a {
+        .None => "none"
+        .System => "system"
+        .Application => "app"
+    }
+}
+
+pub fn ScreenCaptureAudio.from_token(token: str) -> Option<ScreenCaptureAudio> {
+    match token {
+        "none" => .Some(.None)
+        "system" => .Some(.System)
+        "app" => .Some(.Application)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ScreenCaptureCrop {
+    pub left: u64
+    pub top: u64
+    pub right: u64
+    pub bottom: u64
+}
+
+pub fn screen_capture_crop_none() -> ScreenCaptureCrop {
+    ScreenCaptureCrop { left: 0, top: 0, right: 0, bottom: 0 }
+}
+
+pub fn ScreenCaptureCrop.is_none(c: ScreenCaptureCrop) -> bool {
+    c.left == 0 && c.top == 0 && c.right == 0 && c.bottom == 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ScreenCropRegion {
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+}
+
+// Keeps `width x height` minus insets, with even kept sides; None when less
+// than 2x2 remains or the insets exceed the target.
+pub fn ScreenCaptureCrop.area(c: ScreenCaptureCrop, width: u64, height: u64) -> Option<ScreenCropRegion> {
+    if c.left > width || c.right > width - c.left { return .None }
+    if c.top > height || c.bottom > height - c.top { return .None }
+    let w = width - c.left - c.right
+    let h = height - c.top - c.bottom
+    let kept_w = w - w % 2
+    let kept_h = h - h % 2
+    if kept_w < 2 || kept_h < 2 { return .None }
+    .Some(ScreenCropRegion { x: c.left, y: c.top, width: kept_w, height: kept_h })
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StallSlate {
+    Freeze
+    Black
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScreenCaptureConfig {
+    pub target: ScreenCaptureTarget
+    pub crop: ScreenCaptureCrop
+    pub cursor: bool
+    pub fps: u64
+    pub slate: StallSlate
+    pub audio: ScreenCaptureAudio
+}
+
+pub fn screen_capture_config_default() -> ScreenCaptureConfig {
+    ScreenCaptureConfig {
+        target: .Screen { index: 0 },
+        crop: screen_capture_crop_none(),
+        cursor: true,
+        fps: DEFAULT_SCREEN_CAPTURE_FPS,
+        slate: .Freeze,
+        audio: .None,
+    }
+}
+
+pub fn ScreenCaptureConfig.new(target: ScreenCaptureTarget) -> ScreenCaptureConfig {
+    ScreenCaptureConfig {
+        target: target.clone(),
+        crop: screen_capture_crop_none(),
+        cursor: true,
+        fps: DEFAULT_SCREEN_CAPTURE_FPS,
+        slate: .Freeze,
+        audio: .None,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ScreenCaptureError {
+    InvalidScreen
+    InvalidWindowRule
+    InvalidCrop
+    InvalidFps
+    InvalidAudio
+}
+
+pub fn validate_window_rule(rule: WindowRule) -> () fails { ScreenCaptureError } {
+    let texts = is_screen_capture_text(rule.app, MAX_SCREEN_CAPTURE_APP_BYTES)
+        && is_screen_capture_text(rule.title, MAX_SCREEN_CAPTURE_TITLE_BYTES)
+    let names_something: bool = match rule.title_match {
+        .Any => rule.title.len() == 0 && (rule.app.len() > 0 || rule.is_picked()),
+        .Exact => rule.title.len() > 0,
+        .Contains => rule.title.len() > 0,
+    }
+    let id_ok = match rule.window_id {
+        .Some(0) => false,
+        _ => true,
+    }
+    if !(texts && names_something && id_ok) {
+        fail ScreenCaptureError.InvalidWindowRule
+    }
+}
+
+pub fn ScreenCaptureConfig.validate(c: ScreenCaptureConfig) -> () fails { ScreenCaptureError } {
+    match c.target.clone() {
+        .Screen { index } => if index > MAX_SCREEN_CAPTURE_SCREEN_INDEX { fail ScreenCaptureError.InvalidScreen },
+        .Window { rule } => validate_window_rule(rule)?,
+    }
+    if c.crop.left > MAX_SCREEN_CAPTURE_CROP || c.crop.top > MAX_SCREEN_CAPTURE_CROP
+        || c.crop.right > MAX_SCREEN_CAPTURE_CROP || c.crop.bottom > MAX_SCREEN_CAPTURE_CROP
+    {
+        fail ScreenCaptureError.InvalidCrop
+    }
+    if c.fps < MIN_SCREEN_CAPTURE_FPS || c.fps > MAX_SCREEN_CAPTURE_FPS {
+        fail ScreenCaptureError.InvalidFps
+    }
+    if c.audio == .Application && !(c.target is .Window { .. }) {
+        fail ScreenCaptureError.InvalidAudio
+    }
+}
+
+pub fn is_screen_capture_restore_token(token: str) -> bool {
+    token.len() >= 1 && token.len() <= MAX_SCREEN_CAPTURE_RESTORE_TOKEN_BYTES && io_ascii_graphic(token)
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct ScreenInfo {
+    pub index: u64
+    pub name: str
+    pub x: i64
+    pub y: i64
+    pub width: u64
+    pub height: u64
+    pub primary: bool
+}
+
+pub fn ScreenInfo.is_valid(s: ScreenInfo) -> bool {
+    s.index <= MAX_SCREEN_CAPTURE_SCREEN_INDEX
+        && is_screen_capture_text(s.name, MAX_SCREEN_CAPTURE_SCREEN_NAME_BYTES)
+        && s.width >= 1 && s.width <= MAX_SCREEN_CAPTURE_SIDE
+        && s.height >= 1 && s.height <= MAX_SCREEN_CAPTURE_SIDE
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct WindowInfo {
+    pub id: u64
+    pub app: str
+    pub title: str
+    pub pid: Option<u64>
+    pub x: i64
+    pub y: i64
+    pub width: u64
+    pub height: u64
+}
+
+pub fn WindowInfo.is_valid(w: WindowInfo) -> bool {
+    w.id != 0
+        && is_screen_capture_text(w.app, MAX_SCREEN_CAPTURE_APP_BYTES)
+        && is_screen_capture_text(w.title, MAX_SCREEN_CAPTURE_TITLE_BYTES)
+        && w.width >= 1 && w.width <= MAX_SCREEN_CAPTURE_SIDE
+        && w.height >= 1 && w.height <= MAX_SCREEN_CAPTURE_SIDE
+}
+
+pub fn WindowInfo.rule(w: WindowInfo) -> WindowRule {
+    if w.title.len() == 0 {
+        WindowRule {
+            app: w.app.clone(),
+            title: "",
+            title_match: .Any,
+            window_id: .Some(w.id),
+        }
+    } else {
+        WindowRule.exact(w.app, w.title, .Some(w.id))
+    }
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct ScreenCaptureInventory {
+    pub supported: bool
+    pub backend: str
+    pub screens: Vec<ScreenInfo>
+    pub windows: Vec<WindowInfo>
+    pub error: Option<str>
+}
+
+pub fn screen_capture_inventory_unsupported(reason: str) -> ScreenCaptureInventory {
+    let error: Option<str> = {
+        let bounded = screen_bound_text(reason, MAX_SCREEN_CAPTURE_ERROR_BYTES)
+        if bounded.len() == 0 { .None } else { .Some(bounded) }
+    }
+    ScreenCaptureInventory {
+        supported: false,
+        backend: "",
+        screens: [],
+        windows: [],
+        error,
+    }
+}
+
+priv fn screen_inventory_bounded(
+    inv: ScreenCaptureInventory,
+    max_windows: u64,
+) -> ScreenCaptureInventory {
+    let error: Option<str> = match inv.error {
+        .Some(e) => {
+            let b = screen_bound_text(e, MAX_SCREEN_CAPTURE_ERROR_BYTES)
+            if b.len() == 0 { .None } else { .Some(b) }
+        }
+        .None => .None,
+    }
+    if !inv.supported {
+        return ScreenCaptureInventory {
+            supported: false,
+            backend: "",
+            screens: [],
+            windows: [],
+            error,
+        }
+    }
+    let screens: Vec<ScreenInfo> = []
+    let si: u64 = 0
+    while si < inv.screens.len() {
+        let s = inv.screens[si].clone()
+        let bounded = ScreenInfo {
+            name: screen_bound_text(s.name, MAX_SCREEN_CAPTURE_SCREEN_NAME_BYTES),
+            ..s.clone()
+        }
+        if bounded.is_valid() { screens.push(bounded) }
+        si += 1
+    }
+    screens.sort_by(|a: ScreenInfo, b: ScreenInfo| -> std.Ordering {
+        a.index.cmp(b.index)
+    })
+    let unique_screens: Vec<ScreenInfo> = []
+    for s in move screens {
+        let dup = false
+        for u in unique_screens.clone() {
+            if u.index == s.index { dup = true }
+        }
+        if !dup { unique_screens.push(s) }
+    }
+    let cut_screens: Vec<ScreenInfo> = []
+    let ci: u64 = 0
+    while ci < unique_screens.len() && ci < MAX_SCREEN_CAPTURE_SCREENS {
+        cut_screens.push(unique_screens[ci].clone())
+        ci += 1
+    }
+    let windows: Vec<WindowInfo> = []
+    let wi: u64 = 0
+    while wi < inv.windows.len() {
+        if windows.len() >= max_windows { break }
+        let w = inv.windows[wi].clone()
+        let bounded = WindowInfo {
+            app: screen_bound_text(w.app, MAX_SCREEN_CAPTURE_APP_BYTES),
+            title: screen_bound_text(w.title, MAX_SCREEN_CAPTURE_TITLE_BYTES),
+            ..w.clone()
+        }
+        if bounded.is_valid() {
+            let seen = false
+            for listed in windows.clone() {
+                if listed.id == bounded.id { seen = true }
+            }
+            if !seen { windows.push(bounded) }
+        }
+        wi += 1
+    }
+    ScreenCaptureInventory {
+        supported: true,
+        backend: screen_bound_text(inv.backend, MAX_SCREEN_CAPTURE_SCREEN_NAME_BYTES),
+        screens: cut_screens,
+        windows,
+        error,
+    }
+}
+
+pub fn ScreenCaptureInventory.fitted(inv: ScreenCaptureInventory) -> ScreenCaptureInventory {
+    screen_inventory_bounded(inv, MAX_SCREEN_CAPTURE_WINDOWS)
+}
+
+pub fn ScreenCaptureInventory.fitted_for_matching(inv: ScreenCaptureInventory) -> ScreenCaptureInventory {
+    screen_inventory_bounded(inv, MAX_SCREEN_CAPTURE_MATCHED_WINDOWS)
+}
+
+pub fn ScreenCaptureInventory.from_records(listing: str, backend: str) -> ScreenCaptureInventory {
+    let screens: Vec<ScreenInfo> = []
+    let windows: Vec<WindowInfo> = []
+    let lines = listing.split("\n")
+    for raw in move lines {
+        let line = if raw.len() > 0 && raw.byte(raw.len() - 1) == '\r' {
+            io_own(raw[0..raw.len() - 1])
+        } else {
+            raw.clone()
+        }
+        let fields = line.split("\t")
+        if fields.len() >= 1 && fields[0] == "S" && fields.len() == 8 {
+            let index = io_parse_u64(fields[1])
+            let x = io_parse_i64(fields[3])
+            let y = io_parse_i64(fields[4])
+            let width = io_parse_u64(fields[5])
+            let height = io_parse_u64(fields[6])
+            match (index, x, y, width, height) {
+                (.Some(i), .Some(xv), .Some(yv), .Some(wv), .Some(hv)) => {
+                    let name = fields[7].clone()
+                    while name.len() > 0 && (name.byte(0) == '\\' || name.byte(0) == '.') {
+                        name = io_own(name[1..name.len()])
+                    }
+                    screens.push(ScreenInfo {
+                        index: i,
+                        name,
+                        x: xv,
+                        y: yv,
+                        width: wv,
+                        height: hv,
+                        primary: fields[2] == "1",
+                    })
+                }
+                _ => (),
+            }
+        } else if fields.len() >= 9 && fields[0] == "W" {
+            let id = io_parse_u64(fields[1])
+            let x = io_parse_i64(fields[3])
+            let y = io_parse_i64(fields[4])
+            let width = io_parse_u64(fields[5])
+            let height = io_parse_u64(fields[6])
+            match (id, x, y, width, height) {
+                (.Some(idv), .Some(xv), .Some(yv), .Some(wv), .Some(hv)) => {
+                    let title = ""
+                    let ti: u64 = 8
+                    while ti < fields.len() {
+                        if ti > 8 { title.push(" ") }
+                        title.push(fields[ti])
+                        ti += 1
+                    }
+                    let pid: Option<u64> = match io_parse_u64(fields[2]) {
+                        .Some(p) if p != 0 => .Some(p),
+                        _ => .None,
+                    }
+                    windows.push(WindowInfo {
+                        id: idv,
+                        app: fields[7].clone(),
+                        title,
+                        pid,
+                        x: xv,
+                        y: yv,
+                        width: wv,
+                        height: hv,
+                    })
+                }
+                _ => (),
+            }
+        }
+    }
+    let inv = ScreenCaptureInventory {
+        supported: true,
+        backend: backend.clone(),
+        screens,
+        windows,
+        error: .None,
+    }
+    inv.fitted_for_matching()
+}
+
+pub fn ScreenCaptureInventory.picks_on_desktop(inv: ScreenCaptureInventory) -> bool {
+    inv.supported && inv.backend == PORTAL_BACKEND
+}
+
+pub fn ScreenCaptureInventory.screen(inv: ScreenCaptureInventory, index: u64) -> Option<ScreenInfo> {
+    for s in inv.screens {
+        if s.index == index { return .Some(s.clone()) }
+    }
+    .None
+}
+
+pub fn ScreenCaptureInventory.resolve_window(
+    inv: ScreenCaptureInventory,
+    rule: WindowRule,
+) -> Option<WindowInfo> {
+    match screen_resolve_window(inv.windows.clone(), rule) {
+        .Some(index) => .Some(inv.windows[index].clone()),
+        .None => .None,
+    }
+}
+
+pub fn screen_resolve_window(windows: Vec<WindowInfo>, rule: WindowRule) -> Option<u64> {
+    if rule.is_picked() { return .None }
+    match rule.window_id {
+        .Some(id) => {
+            let i: u64 = 0
+            while i < windows.len() {
+                if windows[i].id == id && rule.matches_app(windows[i].app) {
+                    return .Some(i)
+                }
+                i += 1
+            }
+        }
+        .None => (),
+    }
+    let i: u64 = 0
+    while i < windows.len() {
+        if rule.matches(windows[i].app.clone(), windows[i].title.clone()) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct DesktopListing {
+    pub inventory: ScreenCaptureInventory
+    pub desktop: Option<(u64, u64)>,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct CaptureRegion {
+    pub window_id: Option<u64>,
+    pub screen: Option<u64>,
+    pub origin_x: i64,
+    pub origin_y: i64,
+    pub target_width: u64,
+    pub target_height: u64,
+    pub x: u64,
+    pub y: u64,
+    pub width: u64,
+    pub height: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum Resolution {
+    Found { area: CaptureRegion }
+    Gone { reason: str }
+    Unsupported { reason: str }
+}
+
+pub fn screen_resolve(listing: DesktopListing, config: ScreenCaptureConfig) -> Resolution {
+    let inv = listing.inventory.clone()
+    if !inv.supported {
+        let reason = match inv.error {
+            .Some(e) => e,
+            .None => "screen capture is unsupported here",
+        }
+        return .Unsupported { reason }
+    }
+    match config.target.clone() {
+        .Screen { index } => {
+            let screen = match inv.screen(index) {
+                .Some(s) => s,
+                .None => {
+                    if inv.screens.len() == 0 {
+                        let reason = match inv.error {
+                            .Some(e) => e,
+                            .None => "no screen can be captured here",
+                        }
+                        return .Unsupported { reason }
+                    }
+                    return .Gone { reason: "screen ${index + 1} is not connected" }
+                }
+            }
+            match config.crop.area(screen.width, screen.height) {
+                .Some(area) => .Found {
+                    area: CaptureRegion {
+                        window_id: .None,
+                        screen: .Some(index),
+                        origin_x: screen.x,
+                        origin_y: screen.y,
+                        target_width: screen.width,
+                        target_height: screen.height,
+                        x: area.x,
+                        y: area.y,
+                        width: area.width,
+                        height: area.height,
+                    },
+                },
+                .None => .Gone { reason: "the crop keeps nothing of the screen" },
+            }
+        }
+        .Window { rule } => {
+            match inv.resolve_window(rule.clone()) {
+                .Some(window) => screen_window_region(window, config, listing.desktop),
+                .None => .Gone { reason: screen_gone_text(rule) },
+            }
+        }
+    }
+}
+
+priv fn screen_gone_text(rule: WindowRule) -> str {
+    let app_empty = rule.app.len() == 0
+    let title_empty = rule.title.len() == 0
+    if !app_empty && title_empty {
+        "no ${rule.app} window is open"
+    } else if app_empty && title_empty {
+        "no window titled \"\" is open"
+    } else if app_empty {
+        "no window titled \"${rule.title}\" is open"
+    } else {
+        "no ${rule.app} window titled \"${rule.title}\" is open"
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct ScreenSpan {
+    start: u64
+    end: u64
+}
+
+priv fn screen_visible_span(position: i64, size: u64, extent: u64) -> Option<ScreenSpan> {
+    let start: i64 = if position < 0 { -position } else { 0 }
+    let end_pos: i64 = extent.to_i64() - position
+    let size_i: i64 = if size > 2_000_000_000 { 2_000_000_000 } else { size.to_i64() }
+    let end: i64 = if end_pos < size_i { end_pos } else { size_i }
+    if end <= start || start < 0 { return .None }
+    .Some(ScreenSpan { start: start.to_u64(), end: end.to_u64() })
+}
+
+priv fn screen_window_region(
+    window: WindowInfo,
+    config: ScreenCaptureConfig,
+    desktop: Option<(u64, u64)>,
+) -> Resolution {
+    let area = match config.crop.area(window.width, window.height) {
+        .Some(r) => r,
+        .None => return .Gone { reason: "the crop keeps nothing of the window" },
+    }
+    let spans: (Option<ScreenSpan>, Option<ScreenSpan>) = match desktop {
+        .Some((dw, dh)) => (
+            screen_visible_span(window.x, window.width, dw),
+            screen_visible_span(window.y, window.height, dh),
+        ),
+        .None => (
+            .Some(ScreenSpan { start: 0, end: window.width }),
+            .Some(ScreenSpan { start: 0, end: window.height }),
+        ),
+    }
+    let xs = match spans.0 {
+        .Some(s) => s,
+        .None => return .Gone { reason: "the window is off the screen" },
+    }
+    let ys = match spans.1 {
+        .Some(s) => s,
+        .None => return .Gone { reason: "the window is off the screen" },
+    }
+    let x = if area.x > xs.start { area.x } else { xs.start }
+    let y = if area.y > ys.start { area.y } else { ys.start }
+    let right = std.num.min<u64>(area.x + area.width, xs.end)
+    let bottom = std.num.min<u64>(area.y + area.height, ys.end)
+    let width_raw = if right > x { right - x } else { 0 }
+    let height_raw = if bottom > y { bottom - y } else { 0 }
+    let width = width_raw - width_raw % 2
+    let height = height_raw - height_raw % 2
+    if width < 2 || height < 2 {
+        return .Gone { reason: "the window is off the screen" }
+    }
+    .Found {
+        area: CaptureRegion {
+            window_id: .Some(window.id),
+            screen: .None,
+            origin_x: window.x,
+            origin_y: window.y,
+            target_width: window.width,
+            target_height: window.height,
+            x,
+            y,
+            width,
+            height,
+        },
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ScreenSession {
+    X11 { display: str, wayland: bool }
+    Portal
+    Unsupported { reason: str }
+}
+
+pub fn screen_session_from(
+    display: Option<str>,
+    wayland_display: Option<str>,
+    session_type: Option<str>,
+    pipewire_available: bool,
+) -> ScreenSession {
+    let wayland_wd = match wayland_display.clone() {
+        .Some(v) => v.len() > 0,
+        .None => false,
+    }
+    let wayland_type = match session_type.clone() {
+        .Some(v) => io_eq_ignore_ascii_case(v, "wayland"),
+        .None => false,
+    }
+    let wayland = wayland_wd || wayland_type
+    if wayland && pipewire_available { return .Portal }
+    match display.clone() {
+        .Some(d) => {
+            if d.trim().len() > 0 {
+                .X11 { display: d, wayland }
+            } else if wayland {
+                .Unsupported { reason: NO_PIPEWIRE }
+            } else {
+                .Unsupported { reason: NO_DISPLAY }
+            }
+        }
+        .None => {
+            if wayland {
+                .Unsupported { reason: NO_PIPEWIRE }
+            } else {
+                .Unsupported { reason: NO_DISPLAY }
+            }
+        }
+    }
+}
+
+pub fn screen_capture_rate(config: ScreenCaptureConfig, program: freemix.types.FrameRate) -> u64 {
+    let den = if program.den == 0 { 1 } else { program.den }
+    let program_fps = (program.num + den - 1) / den
+    let capped = std.num.min<u64>(program_fps, config.fps)
+    if capped < 1 { 1 } else { capped }
+}
+
+pub fn screen_backoff_delay_ms(attempt: u64, dialog: bool, rng_bits: u64) -> u64 {
+    let policy = if dialog {
+        BackoffPolicy {
+            base_ms: PORTAL_DIALOG_RETRY_MIN_MS,
+            max_ms: PORTAL_DIALOG_RETRY_MAX_MS,
+            max_consecutive_failures: 16,
+            jitter: false,
+        }
+    } else {
+        BackoffPolicy {
+            base_ms: PORTAL_RETRY_MIN_MS,
+            max_ms: PORTAL_RETRY_MAX_MS,
+            max_consecutive_failures: 16,
+            jitter: true,
+        }
+    }
+    policy.delay_ms(attempt, rng_bits)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PortalCapabilities {
+    pub version: u64,
+    pub source_types: u64,
+    pub cursor_modes: Option<u64>,
+}
+
+pub fn PortalCapabilities.supports_monitor(c: PortalCapabilities) -> bool {
+    c.source_types & 1 != 0
+}
+
+pub fn PortalCapabilities.supports_window(c: PortalCapabilities) -> bool {
+    c.source_types & 2 != 0
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SourceKind {
+    Monitor
+    Window
+}
+
+pub fn SourceKind.of_target(target: ScreenCaptureTarget) -> SourceKind {
+    match target {
+        .Screen { index: _ } => .Monitor
+        .Window { rule: _ } => .Window
+    }
+}
+
+pub fn SourceKind.portal_bit(k: SourceKind) -> u64 {
+    match k {
+        .Monitor => 1,
+        .Window => 2
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScreenShareRequest {
+    pub kind: SourceKind
+    pub cursor: bool
+    pub restore_token: Option<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ScreenShareEnd {
+    Stopped
+    Denied { reason: str }
+    Ended { reason: str }
+    Unsupported { reason: str }
+    Failed { reason: str }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ScreenCursorMode {
+    pub mode: Option<u64>,
+    pub honoured: bool,
+}
+
+// Cursor mode to ask for (1 hidden, 2 embedded, 4 metadata) among available
+// modes, and whether the pointer is drawn as asked.
+pub fn screen_cursor_mode(available: Option<u64>, cursor: bool) -> ScreenCursorMode {
+    let avail = match available {
+        .Some(a) => a,
+        .None => return ScreenCursorMode { mode: .None, honoured: true },
+    }
+    if cursor {
+        if avail & 2 != 0 {
+            ScreenCursorMode { mode: .Some(2), honoured: true }
+        } else if avail & 1 != 0 {
+            ScreenCursorMode { mode: .Some(1), honoured: false }
+        } else {
+            ScreenCursorMode { mode: .None, honoured: false }
+        }
+    } else if avail & 1 != 0 {
+        ScreenCursorMode { mode: .Some(1), honoured: true }
+    } else {
+        ScreenCursorMode { mode: .None, honoured: false }
+    }
+}
+
+// Logical vs physical pixel rectangles and Wayland fractional scaling.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ScreenRect {
+    pub x: i64,
+    pub y: i64,
+    pub width: u64,
+    pub height: u64,
+}
+
+pub fn screen_scale_milli_valid(scale_milli: u64) -> bool {
+    scale_milli >= 100 && scale_milli <= 10_000
+}
+
+priv fn screen_scale_unsigned(value: u64, num: u64, den: u64) -> u64 {
+    if den == 0 { return 0 }
+    let q = value / den
+    let r = value % den
+    let whole = q.saturating_mul(num)
+    let frac = r.saturating_mul(num).saturating_add(den / 2) / den
+    whole.saturating_add(frac)
+}
+
+priv fn screen_scale_coord(value: i64, num: u64, den: u64) -> i64 {
+    let magnitude = value.unsigned_abs()
+    let scaled = screen_scale_unsigned(magnitude, num, den)
+    if value < 0 {
+        0 - scaled.to_i64()
+    } else {
+        scaled.to_i64()
+    }
+}
+
+pub fn screen_rect_to_physical(rect: ScreenRect, scale_milli: u64) -> ScreenRect {
+    ScreenRect {
+        x: screen_scale_coord(rect.x, scale_milli, 1_000),
+        y: screen_scale_coord(rect.y, scale_milli, 1_000),
+        width: screen_scale_unsigned(rect.width, scale_milli, 1_000),
+        height: screen_scale_unsigned(rect.height, scale_milli, 1_000),
+    }
+}
+
+pub fn screen_rect_to_logical(rect: ScreenRect, scale_milli: u64) -> ScreenRect {
+    if scale_milli == 0 {
+        return rect.clone()
+    }
+    ScreenRect {
+        x: screen_scale_coord(rect.x, 1_000, scale_milli),
+        y: screen_scale_coord(rect.y, 1_000, scale_milli),
+        width: screen_scale_unsigned(rect.width, 1_000, scale_milli),
+        height: screen_scale_unsigned(rect.height, 1_000, scale_milli),
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScreenOutputInfo {
+    pub id: str
+    pub name: str
+    pub logical: ScreenRect
+    pub scale_milli: u64
+    pub primary: bool
+}
+
+pub fn ScreenOutputInfo.physical_rect(o: ScreenOutputInfo) -> ScreenRect {
+    screen_rect_to_physical(o.logical, o.scale_milli)
+}
+
+pub fn ScreenOutputInfo.logical_rect(o: ScreenOutputInfo) -> ScreenRect {
+    o.logical.clone()
+}
+
+pub fn ScreenOutputInfo.wayland_fractional(o: ScreenOutputInfo) -> bool {
+    screen_scale_milli_valid(o.scale_milli) && o.scale_milli % 1_000 != 0
+}
+
+pub fn ScreenOutputInfo.contains_logical_point(o: ScreenOutputInfo, x: i64, y: i64) -> bool {
+    x >= o.logical.x
+        && y >= o.logical.y
+        && x < o.logical.x + o.logical.width.to_i64()
+        && y < o.logical.y + o.logical.height.to_i64()
+}
+
+pub fn screen_rect_intersection(a: ScreenRect, b: ScreenRect) -> Option<ScreenRect> {
+    let left = if a.x > b.x { a.x } else { b.x }
+    let top = if a.y > b.y { a.y } else { b.y }
+    let a_right = a.x + a.width.to_i64()
+    let b_right = b.x + b.width.to_i64()
+    let a_bottom = a.y + a.height.to_i64()
+    let b_bottom = b.y + b.height.to_i64()
+    let right = if a_right < b_right { a_right } else { b_right }
+    let bottom = if a_bottom < b_bottom { a_bottom } else { b_bottom }
+    if right <= left || bottom <= top { return .None }
+    .Some(ScreenRect {
+        x: left,
+        y: top,
+        width: (right - left).to_u64(),
+        height: (bottom - top).to_u64(),
+    })
+}
+
+// A window in physical pixels clipped to the physical output rect, as a
+// logical rect in output-local coordinates.
+pub fn screen_window_in_output(
+    output: ScreenOutputInfo,
+    window_physical: ScreenRect,
+) -> Option<ScreenRect> {
+    let output_physical = output.physical_rect()
+    let clipped = screen_rect_intersection(window_physical, output_physical)?
+    let local = ScreenRect {
+        x: clipped.x - output_physical.x,
+        y: clipped.y - output_physical.y,
+        width: clipped.width,
+        height: clipped.height,
+    }
+    .Some(screen_rect_to_logical(local, output.scale_milli))
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ScreenLetterbox {
+    pub left: u64,
+    pub top: u64,
+    pub width: u64,
+    pub height: u64,
+}
+
+// Fits a area's aspect ratio into an output picture, centered (mirrors the
+// wayland convert letterbox sizing without pixel buffers).
+pub fn screen_letterbox_fit(
+    region_width: u64,
+    region_height: u64,
+    width: u64,
+    height: u64,
+) -> Option<ScreenLetterbox> {
+    if region_width == 0 || region_height == 0 || width == 0 || height == 0 {
+        return .None
+    }
+    let dims: (u64, u64) = if region_width.saturating_mul(height) >= region_height.saturating_mul(width) {
+        let fitted = (region_height.saturating_mul(width) + region_width / 2) / region_width
+        (width, std.num.min<u64>(if fitted < 1 { 1 } else { fitted }, height))
+    } else {
+        let fitted = (region_width.saturating_mul(height) + region_height / 2) / region_height
+        (std.num.min<u64>(if fitted < 1 { 1 } else { fitted }, width), height)
+    }
+    .Some(ScreenLetterbox {
+        left: (width - dims.0) / 2,
+        top: (height - dims.1) / 2,
+        width: dims.0,
+        height: dims.1,
+    })
+}

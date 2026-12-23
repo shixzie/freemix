@@ -1,0 +1,223 @@
+namespace freemix.automation
+
+pub const MOD_CONTROL: u8 = 1
+pub const MOD_ALT: u8 = 2
+pub const MOD_SHIFT: u8 = 4
+pub const MOD_META: u8 = 8
+pub const MAX_CHORD_STROKES: u64 = 4
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct Modifiers { pub bits: u8 }
+
+pub fn Modifiers.control() -> Modifiers { Modifiers { bits: MOD_CONTROL } }
+pub fn Modifiers.alt() -> Modifiers { Modifiers { bits: MOD_ALT } }
+pub fn Modifiers.shift() -> Modifiers { Modifiers { bits: MOD_SHIFT } }
+pub fn Modifiers.meta() -> Modifiers { Modifiers { bits: MOD_META } }
+pub fn Modifiers.none() -> Modifiers { Modifiers { bits: 0 } }
+
+pub fn Modifiers.has(m: Modifiers, flag: u8) -> bool {
+    (m.bits & flag) == flag && flag != 0
+}
+
+pub fn Modifiers.union(a: Modifiers, b: Modifiers) -> Modifiers {
+    Modifiers { bits: a.bits | b.bits }
+}
+
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct KeyStroke {
+    pub key: str
+    pub modifiers: Modifiers
+}
+
+pub fn KeyStroke.new(key: str, modifiers: Modifiers) -> KeyStroke {
+    KeyStroke { key: key.clone(), modifiers }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ShortcutScope {
+    Global
+    Local { name: str }
+}
+
+pub fn ShortcutScope.local(name: str) -> ShortcutScope {
+    ShortcutScope.Local { name: name.clone() }
+}
+
+pub fn ShortcutScope.overlaps(a: ShortcutScope, b: ShortcutScope) -> bool {
+    match a {
+        .Global => true
+        .Local { name: left } => match b {
+            .Global => true
+            .Local { name: right } => left == right
+        }
+    }
+}
+
+pub fn ShortcutScope.active_in(s: ShortcutScope, active: str) -> bool {
+    match s {
+        .Global => true
+        .Local { name } => name == active
+    }
+}
+
+@derive(Eq, Show)
+pub enum ChordError {
+    Empty
+    TooLong { maximum: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Chord {
+    pub strokes: Vec<KeyStroke>
+}
+
+pub fn Chord.new(strokes: Vec<KeyStroke>) -> Chord fails { ChordError } {
+    if strokes.len() == 0 { fail ChordError.Empty }
+    if strokes.len() > MAX_CHORD_STROKES { fail ChordError.TooLong { maximum: MAX_CHORD_STROKES } }
+    Chord { strokes: strokes.clone() }
+}
+
+pub fn Chord.single(key: str, modifiers: Modifiers) -> Chord fails { ChordError } {
+    Chord.new([KeyStroke.new(key, modifiers)])?
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ConflictKind {
+    Exact
+    Prefix
+}
+
+priv fn chord_starts_with(a: Vec<KeyStroke>, b: Vec<KeyStroke>) -> bool {
+    if b.len() > a.len() { return false }
+    let i: u64 = 0
+    while i < b.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn Chord.conflict(a: Chord, b: Chord) -> Option<ConflictKind> {
+    if a.strokes == b.strokes { return .Some(.Exact) }
+    if chord_starts_with(a.strokes, b.strokes) || chord_starts_with(b.strokes, a.strokes) {
+        return .Some(.Prefix)
+    }
+    .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ShortcutConflict {
+    pub existing_id: str
+    pub incoming_id: str
+    pub kind: ConflictKind
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ShortcutBinding {
+    pub id: str
+    pub scope: ShortcutScope
+    pub chord: Chord
+    pub action: ShortcutAction
+}
+
+pub fn ShortcutBinding.new(id: str, scope: ShortcutScope, chord: Chord, action: ShortcutAction) -> ShortcutBinding {
+    ShortcutBinding { id: id.clone(), scope: scope.clone(), chord: chord.clone(), action: action.clone() }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ShortcutError {
+    DuplicateId { id: str }
+    Conflict { existing_id: str, incoming_id: str, kind: ConflictKind }
+    EmptyId
+}
+
+pub struct ShortcutRegistry {
+    bindings: Vec<ShortcutBinding>
+}
+
+pub fn ShortcutRegistry.new() -> ShortcutRegistry {
+    ShortcutRegistry { bindings: [] }
+}
+
+pub fn ShortcutRegistry.bindings(r: ShortcutRegistry) -> Vec<ShortcutBinding> {
+    r.bindings.clone()
+}
+
+pub fn ShortcutRegistry.len(r: ShortcutRegistry) -> u64 {
+    r.bindings.len()
+}
+
+pub fn ShortcutRegistry.conflicts(r: ShortcutRegistry, incoming: ShortcutBinding) -> Vec<ShortcutConflict> {
+    let out: Vec<ShortcutConflict> = []
+    let i: u64 = 0
+    while i < r.bindings.len() {
+        let existing = r.bindings[i].clone()
+        if existing.scope.overlaps(incoming.scope) {
+            match existing.chord.conflict(incoming.chord) {
+                .Some(kind) => out.push(ShortcutConflict {
+                    existing_id: existing.id.clone()
+                    incoming_id: incoming.id.clone()
+                    kind
+                })
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn ShortcutRegistry.insert(mut r: ShortcutRegistry, binding: ShortcutBinding) -> () fails { ShortcutError } {
+    if binding.id.len() == 0 { fail ShortcutError.EmptyId }
+    let i: u64 = 0
+    while i < r.bindings.len() {
+        if r.bindings[i].id == binding.id { fail ShortcutError.DuplicateId { id: binding.id.clone() } }
+        i += 1
+    }
+    let conflicts = r.conflicts(binding.clone())
+    if conflicts.len() > 0 {
+        let first = conflicts[0].clone()
+        fail ShortcutError.Conflict { existing_id: first.existing_id, incoming_id: first.incoming_id, kind: first.kind }
+    }
+    r.bindings.push(binding.clone())
+}
+
+pub fn ShortcutRegistry.remove(mut r: ShortcutRegistry, id: str) -> Option<ShortcutBinding> {
+    let i: u64 = 0
+    while i < r.bindings.len() {
+        if r.bindings[i].id == id {
+            return try { .Some(std.Vec.remove(mut r.bindings, i)?) } catch { _ => .None }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Resolves a chord to exactly one binding; a local binding wins over global.
+pub fn ShortcutRegistry.resolve(r: ShortcutRegistry, scope: Option<str>, chord: Chord) -> Option<ShortcutBinding> {
+    match scope {
+        .Some(active) => {
+            let i: u64 = 0
+            while i < r.bindings.len() {
+                let entry = r.bindings[i].clone()
+                if entry.chord == chord {
+                    match entry.scope {
+                        .Local { name } => if name == active { return .Some(entry) }
+                        .Global => {}
+                    }
+                }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    let j: u64 = 0
+    while j < r.bindings.len() {
+        let entry = r.bindings[j].clone()
+        if entry.chord == chord {
+            if entry.scope is .Global { return .Some(entry) }
+        }
+        j += 1
+    }
+    .None
+}

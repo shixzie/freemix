@@ -1,0 +1,138 @@
+/// Stable, sorted text export of registry series and alert state
+/// (`fm-statistics-v1`).
+namespace freemix.observability
+
+pub const STATISTICS_HEADING: str = "## Statistics"
+
+/// Owned point-in-time view of a registry and optional alert engine.
+pub struct StatisticsSnapshot {
+    pub registry: MetricRegistry,
+    pub alerts: Option<AlertEngine>,
+}
+
+pub fn StatisticsSnapshot.new(registry: MetricRegistry) -> StatisticsSnapshot {
+    StatisticsSnapshot { registry: registry.clone(), alerts: Option.None }
+}
+
+pub fn StatisticsSnapshot.with_alerts(snap: StatisticsSnapshot, alerts: AlertEngine) -> StatisticsSnapshot {
+    StatisticsSnapshot {
+        registry: snap.registry.clone(),
+        alerts: Option.Some(alerts.clone()),
+    }
+}
+
+priv fn stat_opt_f64(value: Option<f64>) -> str {
+    match value {
+        Option.Some(v) => "${v}",
+        Option.None => "-",
+    }
+}
+
+priv fn stat_opt_u64(value: Option<u64>) -> str {
+    match value {
+        Option.Some(v) => "${v}",
+        Option.None => "-",
+    }
+}
+
+priv fn stat_labels(labels: LabelSet, redactor: Redactor) -> str {
+    let out = "{"
+    let i: u64 = 0
+    while i < labels.pairs.len() {
+        if i != 0 { out.push(",") }
+        let pair = labels.pairs[i].clone()
+        let value = redactor.redact_field(pair.key.clone(), pair.value)
+        out.push("${pair.key}=\"${value}\"")
+        i += 1
+    }
+    out.push("}")
+    out
+}
+
+/// Renders the deterministic `fm-statistics-v1` text.
+pub fn render_statistics(registry: MetricRegistry, alerts: Option<AlertEngine>) -> str {
+    let redactor = Redactor.new()
+    let out = "# fm-statistics-v1\n"
+    let entries = registry.entries_sorted()
+    let i: u64 = 0
+    while i < entries.len() {
+        let entry = entries[i].clone()
+        out.push("metric ")
+        out.push(MetricId.as_str(entry.key.id.clone()))
+        out.push(stat_labels(entry.key.labels.clone(), redactor))
+        match entry.value.clone() {
+            SeriesValue.Counter(total) => out.push(" counter value=${total}"),
+            SeriesValue.FloatCounter(total) => out.push(" float_counter value=${total}"),
+            SeriesValue.Gauge(value) => out.push(" gauge value=${value}"),
+            SeriesValue.Histogram(h) => {
+                out.push(" histogram count=${h.count} sum=${h.sum}")
+                out.push(" min=${stat_opt_f64(h.minimum)} max=${stat_opt_f64(h.maximum)}")
+                out.push(" p50=${stat_opt_f64(h.percentile(50))} p95=${stat_opt_f64(h.percentile(95))} p99=${stat_opt_f64(h.percentile(99))}")
+                out.push(" underflow=${h.underflow} overflow=${h.overflow} buckets=")
+                let bi: u64 = 0
+                while bi < h.counts.len() {
+                    if bi != 0 { out.push(",") }
+                    out.push("${h.buckets.edges[bi + 1]}:${h.counts[bi]}")
+                    bi += 1
+                }
+            },
+        }
+        out.push(" updated_ns=${entry.updated_ns} updates=${entry.updates}\n")
+        i += 1
+    }
+    match alerts {
+        Option.Some(engine) => {
+            let statuses = engine.statuses()
+            let si: u64 = 0
+            while si < statuses.len() {
+                let st = statuses[si].clone()
+                out.push("alert ${st.rule.id.value} severity=${AlertSeverity.as_str(st.rule.severity)} state=${RuleState.as_str(st.state)} since_ns=${stat_opt_u64(RuleState.since_ns(st.state))} value=${stat_opt_f64(st.last_value)} acknowledged_until_ns=${stat_opt_u64(st.acknowledged_until_ns)} episodes=${st.episodes}\n")
+                si += 1
+            }
+            let silences = engine.silences()
+            let li: u64 = 0
+            while li < silences.len() {
+                let pair = silences[li].clone()
+                out.push("silence ${pair.0.value} rule=${pair.1.rule.value} until_ns=${pair.1.until_ns}\n")
+                li += 1
+            }
+            let queue = engine.notifications()
+            out.push("notifications pending=${queue.entries.len()} capacity=${queue.capacity} dropped=${queue.dropped} coalesced=${queue.coalesced} suppressed=${engine.suppressed}\n")
+            let ni: u64 = 0
+            while ni < queue.entries.len() {
+                let n = queue.entries[ni].clone()
+                out.push("notification ${n.sequence} rule=${n.rule.value} kind=${NotificationKind.as_str(n.kind)} severity=${AlertSeverity.as_str(n.severity)} at_ns=${n.at_ns} occurrences=${n.occurrences}\n")
+                ni += 1
+            }
+        },
+        Option.None => (),
+    }
+    out
+}
+
+pub fn StatisticsSnapshot.render(snap: StatisticsSnapshot) -> str {
+    render_statistics(snap.registry, snap.alerts)
+}
+
+/// Exports a support bundle with this snapshot appended as operator state text
+/// under `STATISTICS_HEADING`, subject to the bundle's byte cap.
+pub fn StatisticsSnapshot.include_in_bundle(
+    snap: StatisticsSnapshot,
+    bundle: SupportBundle,
+    operator_state: Option<str>,
+    maximum_bytes: u64,
+) -> BundleExport {
+    let appended = ""
+    match operator_state {
+        Option.Some(text) => {
+            appended.push(text)
+            if !text.ends_with("\n") { appended.push("\n") }
+            appended.push("\n")
+        },
+        Option.None => (),
+    }
+    appended.push(STATISTICS_HEADING)
+    appended.push("\n")
+    appended.push(snap.render())
+    bundle.with_operator_state(appended).export(maximum_bytes)
+}

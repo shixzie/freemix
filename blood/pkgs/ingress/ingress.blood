@@ -1,0 +1,63 @@
+namespace freemix.ingress
+
+@derive(Eq, Show)
+pub enum AuthorityError {
+    Unavailable { detail: str }
+    Internal { detail: str }
+    SessionInvalid { reason: str }
+}
+
+/// Authenticated caller context attached by the session admission layer.
+/// The authority itself still enforces role permissions for every command.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CallerContext {
+    pub principal_id: u64,
+    pub session_id: u64,
+    pub role: freemix.protocol.Role,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum InitialSync {
+    SnapshotData(freemix.protocol.SnapshotMessage)
+    ResumeBatches(Vec<freemix.protocol.DurableEventBatch>)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HandshakeReply {
+    pub response: freemix.protocol.HandshakeResponse,
+    pub initial: Option<InitialSync>,
+}
+
+/// Bounded pull page of retained durable event batches after a client revision.
+@derive(Eq, Show, std.Json)
+pub struct EventPage {
+    pub batches: Vec<freemix.protocol.DurableEventBatch>,
+    pub latest_revision: u64,
+    pub available_from_revision: u64,
+    pub caught_up: bool,
+}
+
+/// Narrow single-writer authority contract. Implemented by the control/engine layer,
+/// consumed by HTTP/TCP/WebSocket servers, native client, and CLI remote mode.
+pub service Authority default Authority.Unavailable {
+    fn handshake(caller: CallerContext, req: freemix.protocol.HandshakeRequest) -> HandshakeReply fails { AuthorityError }
+    fn submit(caller: CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult fails { AuthorityError }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { AuthorityError }
+    fn events_page(after_revision: u64, max_batches: u64) -> EventPage fails { AuthorityError }
+}
+
+/// Safe default when no engine is attached: refuses all calls explicitly.
+pub layer Authority.Unavailable: Authority {
+    fn handshake(caller: CallerContext, req: freemix.protocol.HandshakeRequest) -> HandshakeReply fails { AuthorityError } {
+        fail AuthorityError.Unavailable { detail: "no engine authority attached" }
+    }
+    fn submit(caller: CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult fails { AuthorityError } {
+        fail AuthorityError.Unavailable { detail: "no engine authority attached" }
+    }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { AuthorityError } {
+        fail AuthorityError.Unavailable { detail: "no engine authority attached" }
+    }
+    fn events_page(after_revision: u64, max_batches: u64) -> EventPage fails { AuthorityError } {
+        fail AuthorityError.Unavailable { detail: "no engine authority attached" }
+    }
+}

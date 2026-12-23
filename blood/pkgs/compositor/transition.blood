@@ -1,0 +1,299 @@
+namespace freemix.compositor
+
+// ---------------------------------------------------------------------------
+// Deterministic two-source transitions on premultiplied RGBA8 frames.
+// Port of transition.rs's exact rational model, expanded with directional
+// soft-edge wipes and dip-through-color (FM media-list transition semantics).
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WipeDirection {
+    LeftToRight
+    RightToLeft
+    TopToBottom
+    BottomToTop
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TransitionKind {
+    /// Atomic cut: always returns the incoming frame.
+    Cut
+    /// Crossfade every premultiplied RGBA channel.
+    Fade
+    /// Alias of Fade (alpha is blended together with colour).
+    AlphaFade
+    /// Directional wipe; `soft_edge` is the transition band width in pixels
+    /// (0 is the exact hard wipe of the reference model).
+    Wipe { direction: WipeDirection, soft_edge: u64 }
+    /// Directional push/slide at the floored integer offset.
+    Slide { direction: WipeDirection }
+    /// Centred nearest-neighbour zoom of the incoming picture.
+    Zoom
+    /// Incoming halves meet in the centre over a static outgoing picture.
+    Merge
+    /// Dip through an opaque colour at the midpoint of the progress range.
+    DipThroughColor { color: Rgba8 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TransitionPlan {
+    pub kind: TransitionKind
+    pub numerator: u64
+    pub denominator: u64
+}
+
+pub fn TransitionPlan.compile(
+    kind: TransitionKind,
+    numerator: u64,
+    denominator: u64,
+) -> TransitionPlan fails { TransitionError } {
+    if denominator == 0u64 { fail TransitionError.ZeroDenominator }
+    if numerator > denominator {
+        fail TransitionError.ProgressOutOfRange { numerator, denominator }
+    }
+    if kind is .DipThroughColor { color: c } {
+        if !c.is_premultiplied() { fail TransitionError.ColorNotPremultiplied { color: c } }
+    }
+    TransitionPlan { kind, numerator, denominator }
+}
+
+@derive(Eq, Show)
+pub enum TransitionError {
+    ZeroDenominator
+    ProgressOutOfRange { numerator: u64, denominator: u64 }
+    ColorNotPremultiplied { color: Rgba8 }
+    UnsupportedPixelFormat { detail: str }
+    DimensionMismatch { expected_width: u64, expected_height: u64, actual_width: u64, actual_height: u64 }
+    BufferLayout { expected: u64, actual: u64 }
+}
+
+fn transition_validate_frames(from: freemix.types.RawVideo, to: freemix.types.RawVideo) -> () fails { TransitionError } {
+    if from.format.pixel != .Rgba8 || to.format.pixel != .Rgba8 {
+        fail TransitionError.UnsupportedPixelFormat { detail: "transition frames must be Rgba8" }
+    }
+    let fw = from.format.dims.width
+    let fh = from.format.dims.height
+    let tw = to.format.dims.width
+    let th = to.format.dims.height
+    if fw != tw || fh != th {
+        fail TransitionError.DimensionMismatch {
+            expected_width: fw,
+            expected_height: fh,
+            actual_width: tw,
+            actual_height: th,
+        }
+    }
+    let expected = fw * fh * 4u64
+    if from.data.len() != expected {
+        fail TransitionError.BufferLayout { expected, actual: from.data.len() }
+    }
+    if to.data.len() != expected {
+        fail TransitionError.BufferLayout { expected, actual: to.data.len() }
+    }
+}
+
+fn output_from_template(from: freemix.types.RawVideo, data: Vec<u8>) -> freemix.types.RawVideo {
+    freemix.types.RawVideo {
+        data: data.clone(),
+        format: from.format,
+        pts_ns: from.pts_ns,
+        duration_ns: from.duration_ns,
+        keyframe: from.keyframe,
+    }
+}
+
+fn blend_pixel_frames(from: Rgba8, to: Rgba8, num: u64, den: u64) -> Rgba8 {
+    Rgba8.new(
+        blend_channel_u8(from.r, to.r, num, den),
+        blend_channel_u8(from.g, to.g, num, den),
+        blend_channel_u8(from.b, to.b, num, den),
+        blend_channel_u8(from.a, to.a, num, den),
+    )
+}
+
+fn byte_blend(from: u8, to: u8, weight: u8) -> u8 {
+    blend_channel_u8(from, to, weight.to_u64(), 255u64)
+}
+
+fn wipe_weight(coord: u64, size: u64, plan: TransitionPlan, soft_edge: u64) -> u8 {
+    let num = plan.numerator
+    let den = plan.denominator
+    if soft_edge == 0u64 {
+        let extent = size * num / den
+        return if coord < extent { 255u8 } else { 0u8 }
+    }
+    let boundary_q8 = size * num * 256u64 / den
+    let center_q8 = coord * 256u64 + 128u64
+    let half_q8 = soft_edge * 128u64
+    let lo = if boundary_q8 > half_q8 { boundary_q8 - half_q8 } else { 0u64 }
+    let hi = boundary_q8 + half_q8
+    if center_q8 <= lo { return 255u8 }
+    if center_q8 >= hi { return 0u8 }
+    let span = hi - lo
+    if span == 0u64 { return 0u8 }
+    ((hi - center_q8) * 255u64 / span).to_u8()
+}
+
+/// Executes a transition, returning a new premultiplied RGBA8 frame.
+pub fn execute_transition(
+    plan: TransitionPlan,
+    from: freemix.types.RawVideo,
+    to: freemix.types.RawVideo,
+) -> freemix.types.RawVideo fails { TransitionError } {
+    transition_validate_frames(from, to)?
+    let width = from.format.dims.width
+    let height = from.format.dims.height
+    let total = width * height * 4u64
+    if plan.numerator == 0u64 {
+        return output_from_template(from, from.data.clone())
+    }
+    if plan.numerator == plan.denominator || plan.kind == .Cut {
+        return output_from_template(from, to.data.clone())
+    }
+    let data: Vec<u8> = Vec.with_capacity<u8>(total)
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            let idx = (y * width + x) * 4u64
+            let a = pixel_at(from.data, idx)
+            let b = pixel_at(to.data, idx)
+            let out: Rgba8 = match plan.kind {
+                .Cut | .Fade | .AlphaFade => blend_pixel_frames(a, b, plan.numerator, plan.denominator),
+                .Wipe { direction, soft_edge } => {
+                    let weight = match direction {
+                        .LeftToRight => wipe_weight(x, width, plan, soft_edge),
+                        .RightToLeft => wipe_weight(width - 1u64 - x, width, plan, soft_edge),
+                        .TopToBottom => wipe_weight(y, height, plan, soft_edge),
+                        .BottomToTop => wipe_weight(height - 1u64 - y, height, plan, soft_edge),
+                    }
+                    Rgba8.new(
+                        byte_blend(a.r, b.r, weight),
+                        byte_blend(a.g, b.g, weight),
+                        byte_blend(a.b, b.b, weight),
+                        byte_blend(a.a, b.a, weight),
+                    )
+                }
+                .Slide { direction } => slide_pixel(a, b, from, to, x, y, width, height, direction, plan),
+                .Zoom => {
+                    let zw = width * plan.numerator / plan.denominator
+                    let zh = height * plan.numerator / plan.denominator
+                    if zw == 0u64 || zh == 0u64 {
+                        a
+                    } else {
+                        let left = (width - zw) / 2u64
+                        let top = (height - zh) / 2u64
+                        if x >= left && x < left + zw && y >= top && y < top + zh {
+                            let sx = (x - left) * width / zw
+                            let sy = (y - top) * height / zh
+                            pixel_at(to.data, (sy * width + sx) * 4u64)
+                        } else {
+                            a
+                        }
+                    }
+                }
+                .Merge => merge_pixel(a, b, to, x, y, width, plan),
+                .DipThroughColor { color } => {
+                    let num = plan.numerator
+                    let den = plan.denominator
+                    if num * 2u64 <= den {
+                        let t = num * 2u64
+                        Rgba8.new(
+                            blend_channel_u8(a.r, color.r, t, den),
+                            blend_channel_u8(a.g, color.g, t, den),
+                            blend_channel_u8(a.b, color.b, t, den),
+                            blend_channel_u8(a.a, color.a, t, den),
+                        )
+                    } else {
+                        let t = num * 2u64 - den
+                        Rgba8.new(
+                            blend_channel_u8(color.r, b.r, t, den),
+                            blend_channel_u8(color.g, b.g, t, den),
+                            blend_channel_u8(color.b, b.b, t, den),
+                            blend_channel_u8(color.a, b.a, t, den),
+                        )
+                    }
+                }
+            }
+            data.push(out.r)
+            data.push(out.g)
+            data.push(out.b)
+            data.push(out.a)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    output_from_template(from, data)
+}
+
+fn slide_pixel(
+    a: Rgba8,
+    b: Rgba8,
+    from: freemix.types.RawVideo,
+    to: freemix.types.RawVideo,
+    x: u64,
+    y: u64,
+    width: u64,
+    height: u64,
+    direction: WipeDirection,
+    plan: TransitionPlan,
+) -> Rgba8 {
+    match direction {
+        .LeftToRight => {
+            let offset = width * plan.numerator / plan.denominator
+            if x + offset < width {
+                pixel_at(from.data, (y * width + x + offset) * 4u64)
+            } else {
+                pixel_at(to.data, (y * width + x + offset - width) * 4u64)
+            }
+        }
+        .RightToLeft => {
+            let offset = width * plan.numerator / plan.denominator
+            if x >= offset {
+                pixel_at(from.data, (y * width + x - offset) * 4u64)
+            } else {
+                pixel_at(to.data, (y * width + (width - offset + x)) * 4u64)
+            }
+        }
+        .TopToBottom => {
+            let offset = height * plan.numerator / plan.denominator
+            if y + offset < height {
+                pixel_at(from.data, ((y + offset) * width + x) * 4u64)
+            } else {
+                pixel_at(to.data, ((y + offset - height) * width + x) * 4u64)
+            }
+        }
+        .BottomToTop => {
+            let offset = height * plan.numerator / plan.denominator
+            if y >= offset {
+                pixel_at(from.data, ((y - offset) * width + x) * 4u64)
+            } else {
+                pixel_at(to.data, (((height - offset + y) * width) + x) * 4u64)
+            }
+        }
+    }
+}
+
+fn merge_pixel(
+    a: Rgba8,
+    b: Rgba8,
+    to: freemix.types.RawVideo,
+    x: u64,
+    y: u64,
+    width: u64,
+    plan: TransitionPlan,
+) -> Rgba8 {
+    let left_half = width / 2u64
+    let left = (width / 2u64) * plan.numerator / plan.denominator
+    let right_width = width - width / 2u64
+    let right = right_width * plan.numerator / plan.denominator
+    if x < left {
+        let src_x = left_half - left + x
+        pixel_at(to.data, (y * width + src_x) * 4u64)
+    } else if x >= width - right {
+        let src_x = left_half + (x - (width - right))
+        pixel_at(to.data, (y * width + src_x) * 4u64)
+    } else {
+        a
+    }
+}

@@ -1,0 +1,679 @@
+namespace freemix.studio
+
+priv fn t_note(channel: u8, number: u16, value: u8) -> StudioMidiInput {
+    StudioMidiInput {
+        trigger: StudioMidiTrigger { kind: StudioMidiControlKind.Note, channel, number }
+        value
+    }
+}
+
+priv fn t_cc(channel: u8, number: u16, value: u8) -> StudioMidiInput {
+    StudioMidiInput {
+        trigger: StudioMidiTrigger { kind: StudioMidiControlKind.Control, channel, number }
+        value
+    }
+}
+
+priv fn t_param(kind: StudioMidiControlKind, channel: u8, number: u16, value: u8) -> StudioMidiInput {
+    StudioMidiInput {
+        trigger: StudioMidiTrigger { kind, channel, number }
+        value
+    }
+}
+
+test "midi: trigger tokens and bounds" {
+    let note = StudioMidiTrigger.new(StudioMidiControlKind.Note, 1, 60)
+    match note {
+        .Some(trigger) => {
+            assert trigger.token() == "note.1.60"
+            assert trigger.text() == "Note 60 · ch 1"
+            assert StudioMidiTrigger.from_token("note.1.60") == .Some(trigger)
+        }
+        .None => assert false,
+    }
+    let cc_option = StudioMidiTrigger.new(StudioMidiControlKind.Control, 16, 127)
+    let .Some(cc_trigger) = cc_option else { assert false; return }
+    assert cc_trigger.token() == "cc.16.127"
+    let .Some(nrpn) = StudioMidiTrigger.new(StudioMidiControlKind.Nrpn, 3, 16_383) else { assert false; return }
+    assert nrpn.token() == "nrpn.3.16383"
+    match StudioMidiTrigger.from_token("rpn.2.0") {
+        .Some(rpn) => assert rpn.number == 0,
+        .None => assert false,
+    }
+    assert StudioMidiTrigger.new(StudioMidiControlKind.Note, 0, 60) is .None
+    assert StudioMidiTrigger.new(StudioMidiControlKind.Note, 17, 60) is .None
+    assert StudioMidiTrigger.new(StudioMidiControlKind.Note, 1, 128) is .None
+    assert StudioMidiTrigger.new(StudioMidiControlKind.Control, 1, 200) is .None
+    assert StudioMidiTrigger.new(StudioMidiControlKind.Nrpn, 1, 16_384) is .None
+    for bad in ["note.01.60", "note.1.060", "note.1", "note.1.60.1", "pad.1.60", "note.0.1", "note.1.128", "cc.1.128", "nrpn.1.16384", "note.+1.2", "note.1.-1"] {
+        assert StudioMidiTrigger.from_token(bad.clone()) is .None
+    }
+}
+
+test "midi: feedback bytes match note, control, NRPN, and RPN encodings" {
+    let note = StudioMidiFeedback { trigger: StudioMidiTrigger { kind: StudioMidiControlKind.Note, channel: 2, number: 60 }, value: 127 }
+    assert studio_midi_feedback_bytes(note) == [0x91, 60, 127]
+    let control = StudioMidiFeedback { trigger: StudioMidiTrigger { kind: StudioMidiControlKind.Control, channel: 16, number: 7 }, value: 0 }
+    assert studio_midi_feedback_bytes(control) == [0xBF, 7, 0]
+    let nrpn = StudioMidiFeedback { trigger: StudioMidiTrigger { kind: StudioMidiControlKind.Nrpn, channel: 3, number: 0x1234 }, value: 64 }
+    assert studio_midi_feedback_bytes(nrpn) == [0xB2, 99, 0x24, 0xB2, 98, 0x34, 0xB2, 6, 64]
+    let rpn = StudioMidiFeedback { trigger: StudioMidiTrigger { kind: StudioMidiControlKind.Rpn, channel: 1, number: 0 }, value: 127 }
+    assert studio_midi_feedback_bytes(rpn) == [0xB0, 101, 0, 0xB0, 100, 0, 0xB0, 6, 127]
+    let nrpn_max = StudioMidiFeedback { trigger: StudioMidiTrigger { kind: StudioMidiControlKind.Nrpn, channel: 16, number: 16_383 }, value: 1 }
+    assert studio_midi_feedback_bytes(nrpn_max) == [0xBF, 99, 127, 0xBF, 98, 127, 0xBF, 6, 1]
+}
+
+test "midi: StudioNoteParser matches running status and ignored messages" {
+    let parser = StudioNoteParser.new()
+    let inputs = parser.feed([
+        0xC0, 5, 0x8F, 10, 64, 0x90, 60, 0xF8, 100, 61, 0, 0xF0, 1, 2, 0xF7, 7,
+    ])
+    assert inputs.len() == 3
+    assert inputs[0] == t_note(16, 10, 0)
+    assert inputs[1] == t_note(1, 60, 100)
+    assert inputs[2] == t_note(1, 61, 0)
+    assert parser.feed([0xB2, 7]).len() == 0
+    let split = parser.feed([127])
+    assert split.len() == 1 && split[0] == t_cc(3, 7, 127)
+}
+
+test "midi: StudioNoteParser decodes NRPN and RPN parameter selects" {
+    let parser = StudioNoteParser.new()
+    let nrpn = parser.feed([0xB0, 99, 0x24, 0xB0, 98, 0x34, 0xB0, 6, 100])
+    assert nrpn.len() == 1 && nrpn[0] == t_param(StudioMidiControlKind.Nrpn, 1, 0x1234, 100)
+    let lower = parser.feed([0xB0, 6, 10])
+    assert lower.len() == 1 && lower[0] == t_param(StudioMidiControlKind.Nrpn, 1, 0x1234, 10)
+    let rpn = parser.feed([0xB1, 101, 0, 0xB1, 100, 0, 0xB1, 6, 127])
+    assert rpn.len() == 1 && rpn[0] == t_param(StudioMidiControlKind.Rpn, 2, 0, 127)
+    let nrpn_again = parser.feed([0xB0, 6, 64])
+    assert nrpn_again.len() == 1 && nrpn_again[0] == t_param(StudioMidiControlKind.Nrpn, 1, 0x1234, 64)
+    let null_rpn = parser.feed([0xB1, 101, 127, 0xB1, 100, 127, 0xB1, 6, 100])
+    assert null_rpn.len() == 0
+    let fresh = StudioNoteParser.new()
+    assert fresh.feed([0xB0, 6, 100]).len() == 0
+    let control = fresh.feed([0xB0, 7, 100])
+    assert control.len() == 1 && control[0] == t_cc(1, 7, 100)
+}
+
+test "midi: port names and file filters" {
+    assert studio_is_midi_port_file("midiC0D0".clone())
+    assert studio_is_midi_port_file("midiC2D3".clone())
+    assert !studio_is_midi_port_file("controlC0".clone())
+    assert !studio_is_midi_port_file("event0".clone())
+    assert studio_midi_port_file("/dev/snd/midiC0D0".clone()) == "midiC0D0"
+    assert studio_midi_port_file("midiC1D2".clone()) == "midiC1D2"
+    assert studio_midi_port_name("/dev/snd/midiC0D0".clone(), .Some("USB Audio".clone())) == "USB Audio (midiC0D0)"
+    assert studio_midi_port_name("/dev/snd/midiC0D0".clone(), .None) == "midiC0D0"
+    assert studio_midi_port_name("/dev/snd/midiC0D0".clone(), .Some("  ".clone())) == "midiC0D0"
+}
+
+test "midi: automation hardware reader maps events, 14-bit controls, and bounds output" {
+    let reader = StudioMidiHardwareReader.new("desk".clone(), 8)
+    let notes = reader.feed([0x90, 60, 100, 0x80, 60, 0])
+    assert notes.len() == 2
+    assert notes[0] == StudioMidiHardwareEvent.Note {
+        port: "desk".clone(),
+        channel: 1,
+        note: 60,
+        velocity: 100,
+        pressed: true,
+    }
+    assert notes[1] == StudioMidiHardwareEvent.Note {
+        port: "desk".clone(),
+        channel: 1,
+        note: 60,
+        velocity: 0,
+        pressed: false,
+    }
+    let controls = reader.feed([0xB1, 7, 127, 0xC0, 5, 0xE0, 0, 0x40, 0xD0, 64])
+    assert controls.len() == 4
+    assert controls[0] == StudioMidiHardwareEvent.Control {
+        port: "desk".clone(),
+        channel: 2,
+        controller: 7,
+        value: 127,
+    }
+    assert controls[1] == StudioMidiHardwareEvent.Program {
+        port: "desk".clone(),
+        channel: 1,
+        program: 5,
+    }
+    assert controls[2] == StudioMidiHardwareEvent.PitchBend {
+        port: "desk".clone(),
+        channel: 1,
+        value: 8_192,
+    }
+    assert controls[3] == StudioMidiHardwareEvent.Pressure {
+        port: "desk".clone(),
+        channel: 1,
+        value: 64,
+    }
+    // 14-bit CC pair: MSB held until LSB arrives.
+    let width = StudioMidiHardwareReader.new("desk".clone(), 8)
+    freemix.automation.MidiControlDecoder.enable_14bit(
+        mut width.decoder,
+        freemix.automation.MidiChannel { index: 0 },
+        1,
+    )?
+    assert width.feed([0xB0, 1, 64]).len() == 0
+    let wide = width.feed([0xB0, 33, 0])
+    assert wide.len() == 1 && wide[0] == StudioMidiHardwareEvent.Control14 {
+        port: "desk".clone(),
+        channel: 1,
+        controller: 1,
+        value: 8_192,
+    }
+    // Bounded output and parser error counting.
+    let bounded = StudioMidiHardwareReader.new("desk".clone(), 2)
+    let many = bounded.feed([0x90, 60, 1, 0x90, 61, 1, 0x90, 62, 1])
+    assert many.len() == 2
+    assert bounded.dropped == 1
+    let _ = bounded.feed([0xF7])
+    assert bounded.parse_errors == 1
+    bounded.reset()
+    assert bounded.dropped == 0 && bounded.parse_errors == 0
+}
+
+test "midi: hardware events map into automation trigger inputs and control events" {
+    let event = StudioMidiHardwareEvent.Note {
+        port: "desk".clone()
+        channel: 1
+        note: 60
+        velocity: 100
+        pressed: true
+    }
+    let .Some(trigger) = studio_midi_hardware_event_to_trigger(event.clone(), 500) else { assert false; return }
+    assert trigger.at_ms() == 500
+    let kind = freemix.automation.TriggerKind.MidiNote { channel: 0, note: 60, min_velocity: 1 }
+    assert kind.matches(trigger)
+    let release = StudioMidiHardwareEvent.Note {
+        port: "desk".clone()
+        channel: 1
+        note: 60
+        velocity: 0
+        pressed: false
+    }
+    let .Some(release_trigger) = studio_midi_hardware_event_to_trigger(release, 600) else { assert false; return }
+    assert freemix.automation.TriggerKind.MidiNote { channel: 0, note: 60, min_velocity: 0 }.matches(release_trigger)
+    match studio_hardware_event_to_control_event(StudioHardwareEvent.Midi(event)) {
+        .Some(control) => match control.control {
+            .MidiNote { channel, note } => {
+                assert channel.index == 0 && note == 60
+                assert control.value is .Button { pressed: true, velocity: 100 }
+            }
+            _ => assert false,
+        }
+        .None => assert false,
+    }
+    let cc = StudioHardwareEvent.Midi(StudioMidiHardwareEvent.Control {
+        port: "desk".clone()
+        channel: 2
+        controller: 7
+        value: 33
+    })
+    let .Some(cc_trigger) = studio_hardware_event_to_trigger_input(cc.clone(), 700) else { assert false; return }
+    assert freemix.automation.TriggerKind.MidiControl { channel: 1, controller: 7, min_value: 33, max_value: 33 }.matches(cc_trigger)
+    match studio_hardware_event_to_control_event(cc) {
+        .Some(control) => assert control.value is .Absolute { raw: 33, max: 127 },
+        .None => assert false,
+    }
+    let high = StudioHardwareEvent.Midi(StudioMidiHardwareEvent.Control14 {
+        port: "desk".clone()
+        channel: 1
+        controller: 1
+        value: 8_192
+    })
+    match studio_hardware_event_to_control_event(high) {
+        .Some(control) => {
+            assert control.control is .MidiCc14 { controller: 1, .. }
+            assert control.value is .Absolute { raw: 8_192, max: 16_383 }
+        }
+        .None => assert false,
+    }
+}
+
+// ------------------------------------------------------------------- HID
+
+priv fn t_hid_record(kind: u16, code: u16, value: u32) -> [u8; 24] {
+    let record: [u8; 24] = [0u8; 24]
+    record[16] = (kind & 0xFF).to_u8()
+    record[17] = ((kind >> 8) & 0xFF).to_u8()
+    record[18] = (code & 0xFF).to_u8()
+    record[19] = ((code >> 8) & 0xFF).to_u8()
+    record[20] = (value & 0xFF).to_u8()
+    record[21] = ((value >> 8) & 0xFF).to_u8()
+    record[22] = ((value >> 16) & 0xFF).to_u8()
+    record[23] = ((value >> 24) & 0xFF).to_u8()
+    record
+}
+
+test "hid: event records parse and decode button presses and releases" {
+    let press = t_hid_record(STUDIO_HID_EV_KEY, 59, 1)
+    let .Some(parsed) = studio_parse_hid_event(press) else { assert false; return }
+    assert parsed.kind == STUDIO_HID_EV_KEY && parsed.code == 59 && parsed.value == 1
+    let .Some(input) = studio_decode_hid_key("X-keys".clone(), press) else { assert false; return }
+    assert input.pressed
+    assert input.trigger.device == "X-keys" && input.trigger.code == 59
+    match studio_decode_hid_key("X-keys".clone(), t_hid_record(STUDIO_HID_EV_KEY, 59, 0)) {
+        .Some(value) => assert !value.pressed,
+        .None => assert false,
+    }
+    assert studio_decode_hid_key("X-keys".clone(), t_hid_record(STUDIO_HID_EV_KEY, 59, 2)) is .None
+    assert studio_decode_hid_key("X-keys".clone(), t_hid_record(0, 59, 1)) is .None
+    let short: [u8; 23] = [0u8; 23]
+    assert studio_parse_hid_event(short) is .None
+    assert studio_parse_hid_events(short).len() == 0
+    let two = studio_parse_hid_events([
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        1, 0, 59, 0, 1, 0, 0, 0,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        1, 0, 60, 0, 0, 0, 0, 0,
+    ])
+    assert two.len() == 2 && two[0].code == 59 && two[1].code == 60
+    let buttons = studio_decode_hid_buttons(
+        "X-keys".clone(),
+        [
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            1, 0, 59, 0, 1, 0, 0, 0,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            1, 0, 60, 0, 1, 0, 0, 0,
+        ],
+        1,
+    )
+    assert buttons.len() == 1 && buttons[0].trigger.code == 59
+}
+
+test "hid: triggers, xkeys detection, and relative jog deltas" {
+    let .Some(trigger) = StudioHidTrigger.new("X-keys".clone(), 59) else { assert false; return }
+    assert trigger.token() == "6:X-keys.59"
+    assert StudioHidTrigger.from_token("6:X-keys.59") == .Some(trigger.clone())
+    assert StudioHidTrigger.from_token("6:X-keys") is .None
+    assert StudioHidTrigger.from_token("x:X-keys.59") is .None
+    assert StudioHidTrigger.from_token("7:X-keys.59") is .None
+    assert StudioHidTrigger.new("".clone(), 1) is .None
+    assert StudioHidTrigger.new(" ".clone(), 1) is .None
+    assert StudioHidTrigger.new(std.text.repeat("a", 129), 1) is .None
+    assert trigger.text().contains("X-keys") && trigger.text().contains("59")
+    assert studio_is_xkeys_panel("X-keys Stick".clone())
+    assert studio_is_xkeys_panel("XK-24".clone())
+    assert studio_is_xkeys_panel("xkeys-128".clone())
+    assert studio_is_xkeys_panel("x-keys".clone())
+    assert !studio_is_xkeys_panel("AT Translated Set 2 keyboard".clone())
+    assert !studio_is_xkeys_panel("USB Optical Mouse".clone())
+    match studio_decode_hid_relative("X-keys Jog".clone(), t_hid_record(STUDIO_HID_EV_REL, 8, 2)) {
+        .Some(value) => assert value.axis == 8 && value.delta == 2,
+        .None => assert false,
+    }
+    match studio_decode_hid_relative("X-keys Jog".clone(), t_hid_record(STUDIO_HID_EV_REL, 8, 100_000)) {
+        .Some(clamped) => assert clamped.delta == 32_768,
+        .None => assert false,
+    }
+    assert studio_decode_hid_relative("X-keys Jog".clone(), t_hid_record(STUDIO_HID_EV_REL, 8, 0)) is .None
+    assert studio_decode_hid_relative("X-keys Jog".clone(), t_hid_record(STUDIO_HID_EV_KEY, 8, 1)) is .None
+}
+
+test "hid: virtual shortcut chords and jog bindings map to hardware and trigger events" {
+    let trigger = StudioHidTrigger { device: "X-keys".clone(), code: 59 }
+    let chord_target = StudioHidVirtualTarget.ShortcutChord {
+        key: "F1".clone()
+        modifiers: freemix.automation.Modifiers.control()
+        scope: "preview".clone()
+    }
+    let rules: Vec<StudioHidBindingRule> = Vec.new()
+    rules.push(StudioHidBindingRule { trigger: trigger.clone(), target: chord_target.clone() })
+    let found = studio_hid_lookup_target(rules.clone(), trigger.clone())
+    assert found == .Some(chord_target.clone())
+    let input = StudioHidInput { trigger: trigger.clone(), pressed: true }
+    let .Some(virtual_press) = studio_hid_button_virtual_event(input.clone(), found) else { assert false; return }
+    assert virtual_press == StudioHidVirtualEvent.ShortcutChord {
+        key: "F1".clone()
+        modifiers: freemix.automation.Modifiers.control()
+        scope: "preview".clone()
+    }
+    let .Some(trigger_input) = studio_hid_virtual_to_trigger_input(virtual_press.clone(), 900) else { assert false; return }
+    assert freemix.automation.TriggerKind.Shortcut {
+        key: "F1".clone()
+        modifiers: freemix.automation.Modifiers.control()
+        scope: "preview".clone()
+    }.matches(trigger_input)
+    assert studio_hid_button_virtual_event(
+        StudioHidInput { trigger: trigger.clone(), pressed: false },
+        found,
+    ) is .None
+    let unbound = studio_hid_button_virtual_event(input.clone(), .None)
+    match unbound {
+        .Some(.Button { input: value }) => assert value == input,
+        _ => assert false,
+    }
+    let jog_target = StudioHidVirtualTarget.JogDelta { axis: 3 }
+    let jog_rule: Vec<StudioHidBindingRule> = Vec.new()
+    jog_rule.push(StudioHidBindingRule { trigger: trigger.clone(), target: jog_target.clone() })
+    let step = studio_hid_button_virtual_event(input.clone(), studio_hid_lookup_target(jog_rule.clone(), trigger.clone()))
+    match step {
+        .Some(.JogDelta { axis, delta, .. }) => assert axis == 3 && delta == 1,
+        _ => assert false,
+    }
+    let relative = StudioHidRelative { device: "X-keys Jog".clone(), axis: 8, delta: -4 }
+    let jog = studio_hid_relative_virtual_event(relative.clone(), studio_hid_lookup_target(jog_rule, trigger))
+    assert jog is .Some(.JogDelta { axis: 3, delta: -4, .. })
+    let hardware = studio_hardware_event_from_hid_virtual(StudioHidVirtualEvent.ShortcutChord {
+        key: "F1".clone()
+        modifiers: freemix.automation.Modifiers.control()
+        scope: "preview".clone()
+    })
+    assert hardware is .Some(.Shortcut { key: "F1", .. })
+    match hardware {
+        .Some(event) => match studio_hardware_event_to_control_event(event) {
+            .Some(_) => assert false,
+            .None => (),
+        }
+        .None => assert false,
+    }
+    match studio_hardware_event_from_hid_virtual(StudioHidVirtualEvent.JogDelta {
+        device: "X-keys Jog".clone()
+        axis: 3
+        delta: 2
+    }) {
+        .Some(event) => match studio_hardware_event_to_control_event(event) {
+            .Some(control) => {
+                assert control.control is .Hid { usage_page: 1, usage: 3 }
+                assert control.value is .Delta { steps: 2 }
+            }
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+// ------------------------------------------------------------------- OSC
+
+priv fn t_osc_bytes(address: str, args: Vec<freemix.automation.OscArg>) -> Vec<u8> fails { freemix.automation.OscError } {
+    let packet = freemix.automation.OscPacket.Message(freemix.automation.OscMessage { address: address.clone(), args: args.clone() })
+    freemix.automation.encode_osc_packet(packet, freemix.automation.OscLimits.standard())?
+}
+
+priv fn t_osc_err(address: str, args: Vec<freemix.automation.OscArg>) -> Option<StudioOscDecodeError> {
+    let result: Option<StudioOscDecodeError> = try {
+        let bytes = freemix.automation.encode_osc_packet(
+            freemix.automation.OscPacket.Message(freemix.automation.OscMessage { address: address.clone(), args: args.clone() }),
+            freemix.automation.OscLimits.standard(),
+        )?
+        let _ = studio_decode_osc(bytes)?
+        Option.None
+    } catch {
+        _ => Option.Some(StudioOscDecodeError.Malformed)
+    }
+    result
+}
+
+priv fn t_osc_args() -> Vec<freemix.automation.OscArg> {
+    Vec.new()
+}
+
+priv fn t_osc_ints(values: Vec<i32>) -> Vec<freemix.automation.OscArg> {
+    let out: Vec<freemix.automation.OscArg> = Vec.new()
+    let list = values.clone()
+    for i in 0..list.len() {
+        match list.get_cloned(i) {
+            .Some(value) => out.push(freemix.automation.OscArg.Int(value)),
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn t_osc_floats(values: Vec<f32>) -> Vec<freemix.automation.OscArg> {
+    let out: Vec<freemix.automation.OscArg> = Vec.new()
+    let list = values.clone()
+    for i in 0..list.len() {
+        match list.get_cloned(i) {
+            .Some(value) => out.push(freemix.automation.OscArg.Float(value)),
+            .None => (),
+        }
+    }
+    out
+}
+
+test "osc: route decoding matches the studio OSC contract" {
+    assert studio_decode_osc(t_osc_bytes("/freemix/switcher/cut", t_osc_args())?)? == StudioOscAction.Cut
+    assert studio_decode_osc(t_osc_bytes("/freemix/switcher/fade", t_osc_args())?)? == StudioOscAction.Fade
+    assert studio_decode_osc(t_osc_bytes("/freemix/switcher/alpha-fade", t_osc_args())?)? == StudioOscAction.AlphaFade
+    assert studio_decode_osc(t_osc_bytes("/freemix/switcher/slide", t_osc_args())?)? == StudioOscAction.Slide
+    assert studio_decode_osc(t_osc_bytes("/freemix/switcher/zoom", t_osc_args())?)? == StudioOscAction.Zoom
+    assert studio_decode_osc(t_osc_bytes("/freemix/switcher/wipe", t_osc_args())?)? == StudioOscAction.Wipe
+    assert studio_decode_osc(t_osc_bytes("/freemix/switcher/ftb/live", t_osc_args())?)? == StudioOscAction.FadeToBlack { active: false }
+    assert studio_decode_osc(t_osc_bytes("/freemix/switcher/ftb/black", t_osc_args())?)? == StudioOscAction.FadeToBlack { active: true }
+    assert studio_decode_osc(t_osc_bytes("/freemix/switcher/manual/commit", t_osc_args())?)? == StudioOscAction.CommitManualTransition
+    assert studio_decode_osc(t_osc_bytes("/freemix/switcher/manual/cancel", t_osc_args())?)? == StudioOscAction.CancelManualTransition
+    assert studio_decode_osc(t_osc_bytes("/freemix/switcher/preview/1", t_osc_args())?)? == StudioOscAction.SelectPreview { number: 1 }
+    assert studio_decode_osc(t_osc_bytes("/freemix/switcher/preview/8", t_osc_args())?)? == StudioOscAction.SelectPreview { number: 8 }
+    let position = studio_decode_osc(t_osc_bytes("/freemix/switcher/manual/position", t_osc_ints([5_000]))?)?
+    assert position == StudioOscAction.SetManualTransitionPosition { basis_points: 5_000 }
+    let invalid_position = try {
+        let _ = studio_decode_osc(t_osc_bytes("/freemix/switcher/manual/position", t_osc_ints([10_001]))?)?
+        false
+    } catch {
+        StudioOscDecodeError.InvalidArgument => true
+        _ => false,
+    }
+    assert invalid_position
+    let start = studio_decode_osc(t_osc_bytes("/freemix/switcher/manual/start/fade", t_osc_args())?)?
+    assert start is .StartManualTransition { effect } && effect.token() == "fade"
+    let stinger = studio_decode_osc(t_osc_bytes("/freemix/switcher/manual/start/stinger_2", t_osc_args())?)?
+    assert stinger is .StartManualTransition { effect } && effect.token() == "stinger_2"
+    let cut_start = try {
+        let _ = studio_decode_osc(t_osc_bytes("/freemix/switcher/manual/start/cut", t_osc_args())?)?
+        false
+    } catch {
+        StudioOscDecodeError.UnsupportedRoute => true
+        _ => false,
+    }
+    assert cut_start
+    let bad_preview = try {
+        let _ = studio_decode_osc(t_osc_bytes("/freemix/switcher/preview/9", t_osc_args())?)?
+        false
+    } catch {
+        StudioOscDecodeError.UnsupportedRoute => true
+        _ => false,
+    }
+    assert bad_preview
+    let unknown = try {
+        let _ = studio_decode_osc(t_osc_bytes("/freemix/nope", t_osc_args())?)?
+        false
+    } catch {
+        StudioOscDecodeError.UnsupportedRoute => true
+        _ => false,
+    }
+    assert unknown
+    let malformed = try {
+        let _ = studio_decode_osc([1u8, 2u8, 3u8])?
+        false
+    } catch {
+        StudioOscDecodeError.Malformed => true
+        _ => false,
+    }
+    assert malformed
+    let bundle = freemix.automation.OscPacket.Bundle(freemix.automation.OscBundle {
+        time_tag: freemix.automation.OSC_TIME_TAG_IMMEDIATE
+        elements: [freemix.automation.OscPacket.Message(freemix.automation.OscMessage { address: "/freemix/switcher/cut".clone(), args: t_osc_args() })]
+    })
+    let bundle_bytes = freemix.automation.encode_osc_packet(bundle, freemix.automation.OscLimits.standard())?
+    let bundle_err = try {
+        let _ = studio_decode_osc(bundle_bytes)?
+        false
+    } catch {
+        StudioOscDecodeError.UnsupportedRoute => true
+        _ => false
+    }
+    assert bundle_err
+}
+
+test "osc: cue, cue-list, user shortcut, and page routes" {
+    let go = studio_decode_osc(t_osc_bytes("/freemix/cue/go", t_osc_args())?)?
+    assert go == StudioOscAction.Cue { key: StudioOscCueKey.Go, selected: Option.None }
+    let selected_go = studio_decode_osc(t_osc_bytes("/freemix/cue/go", t_osc_ints([3]))?)?
+    assert selected_go == StudioOscAction.Cue { key: StudioOscCueKey.Go, selected: Option.Some(3) }
+    assert studio_decode_osc(t_osc_bytes("/freemix/cue/previous", t_osc_args())?)? == StudioOscAction.Cue {
+        key: StudioOscCueKey.Previous
+        selected: Option.None
+    }
+    assert studio_decode_osc(t_osc_bytes("/freemix/cue/next", t_osc_args())?)? == StudioOscAction.Cue {
+        key: StudioOscCueKey.Next
+        selected: Option.None
+    }
+    assert studio_decode_osc(t_osc_bytes("/freemix/cue/stop", t_osc_args())?)? == StudioOscAction.Cue {
+        key: StudioOscCueKey.Stop
+        selected: Option.None
+    }
+    assert studio_decode_osc(t_osc_bytes("/freemix/cue/reset", t_osc_args())?)? == StudioOscAction.Cue {
+        key: StudioOscCueKey.Reset
+        selected: Option.None
+    }
+    assert studio_decode_osc(t_osc_bytes("/freemix/cue/disarm", t_osc_args())?)? == StudioOscAction.Cue {
+        key: StudioOscCueKey.Disarm
+        selected: Option.None
+    }
+    assert studio_decode_osc(t_osc_bytes("/freemix/cue/arm", t_osc_args())?)? == StudioOscAction.Cue {
+        key: StudioOscCueKey.Arm
+        selected: Option.None
+    }
+    let armed = studio_decode_osc(t_osc_bytes("/freemix/cue/arm", t_osc_ints([1_000]))?)?
+    assert armed == StudioOscAction.Cue { key: StudioOscCueKey.ArmIn { in_ms: 1_000 }, selected: Option.None }
+    let armed_selected = studio_decode_osc(t_osc_bytes("/freemix/cue/arm", t_osc_ints([1_000, 2]))?)?
+    assert armed_selected == StudioOscAction.Cue { key: StudioOscCueKey.ArmIn { in_ms: 1_000 }, selected: Option.Some(2) }
+    let bad_arm = try {
+        let _ = studio_decode_osc(t_osc_bytes("/freemix/cue/arm", t_osc_ints([0]))?)?
+        false
+    } catch {
+        StudioOscDecodeError.InvalidArgument => true
+        _ => false
+    }
+    assert bad_arm
+    let member = studio_decode_osc(t_osc_bytes("/freemix/cue/list/1/go", t_osc_args())?)?
+    assert member == StudioOscAction.CueList { key: StudioOscCueKey.Go, list: 1, selected: Option.None }
+    let member_selected = studio_decode_osc(t_osc_bytes("/freemix/cue/list/1/go", t_osc_ints([4]))?)?
+    assert member_selected == StudioOscAction.CueList { key: StudioOscCueKey.Go, list: 1, selected: Option.Some(4) }
+    let at_cue = studio_decode_osc(t_osc_bytes("/freemix/cue/list/1/cue/2/go", t_osc_args())?)?
+    assert at_cue == StudioOscAction.CueAt { key: StudioOscCueKey.Go, list: 1, cue: 2, selected: Option.None }
+    let at_arm = studio_decode_osc(t_osc_bytes("/freemix/cue/list/1/cue/2/arm", t_osc_ints([500]))?)?
+    assert at_arm == StudioOscAction.CueAt { key: StudioOscCueKey.ArmIn { in_ms: 500 }, list: 1, cue: 2, selected: Option.None }
+    let bad_at = try {
+        let _ = studio_decode_osc(t_osc_bytes("/freemix/cue/list/1/cue/2/disarm", t_osc_args())?)?
+        false
+    } catch {
+        StudioOscDecodeError.UnsupportedRoute => true
+        _ => false
+    }
+    assert bad_at
+    let bad_list = try {
+        let _ = studio_decode_osc(t_osc_bytes("/freemix/cue/list/0/go", t_osc_args())?)?
+        false
+    } catch {
+        StudioOscDecodeError.UnsupportedRoute => true
+        _ => false
+    }
+    assert bad_list
+    let user = studio_decode_osc(t_osc_bytes("/freemix/user/open", t_osc_args())?)?
+    assert user == StudioOscAction.User { name: "open".clone(), selected: Option.None, value_permille: Option.None }
+    let user_selected = studio_decode_osc(t_osc_bytes("/freemix/user/open", t_osc_ints([4]))?)?
+    assert user_selected == StudioOscAction.User { name: "open".clone(), selected: Option.Some(4), value_permille: Option.None }
+    let user_value = studio_decode_osc(t_osc_bytes("/freemix/user/open", t_osc_floats([0.25]))?)?
+    assert user_value == StudioOscAction.User { name: "open".clone(), selected: Option.None, value_permille: Option.Some(250) }
+    let both_args: Vec<freemix.automation.OscArg> = Vec.new()
+    both_args.push(freemix.automation.OscArg.Int(4))
+    both_args.push(freemix.automation.OscArg.Float(0.5))
+    let user_both = studio_decode_osc(t_osc_bytes("/freemix/user/open", both_args)?)?
+    assert user_both == StudioOscAction.User { name: "open".clone(), selected: Option.Some(4), value_permille: Option.Some(500) }
+    let bad_user = try {
+        let _ = studio_decode_osc(t_osc_bytes("/freemix/user/-", t_osc_args())?)?
+        false
+    } catch {
+        StudioOscDecodeError.UnsupportedRoute => true
+        _ => false
+    }
+    assert bad_user
+    let bad_unit = try {
+        let _ = studio_decode_osc(t_osc_bytes("/freemix/user/open", t_osc_floats([1.5]))?)?
+        false
+    } catch {
+        StudioOscDecodeError.InvalidArgument => true
+        _ => false
+    }
+    assert bad_unit
+    assert studio_decode_osc(t_osc_bytes("/freemix/page/2/next", t_osc_args())?)? == StudioOscAction.Page {
+        input: 2
+        navigation: freemix.protocol.PagedNavigation.Next
+    }
+    assert studio_decode_osc(t_osc_bytes("/freemix/page/2/previous", t_osc_args())?)? == StudioOscAction.Page {
+        input: 2
+        navigation: freemix.protocol.PagedNavigation.Previous
+    }
+    assert studio_decode_osc(t_osc_bytes("/freemix/page/2/goto/5", t_osc_args())?)? == StudioOscAction.Page {
+        input: 2
+        navigation: freemix.protocol.PagedNavigation.Goto(5)
+    }
+    let bad_page = try {
+        let _ = studio_decode_osc(t_osc_bytes("/freemix/page/2/goto/10000", t_osc_args())?)?
+        false
+    } catch {
+        StudioOscDecodeError.InvalidArgument => true
+        _ => false
+    }
+    assert bad_page
+    let bad_input = try {
+        let _ = studio_decode_osc(t_osc_bytes("/freemix/page/0/next", t_osc_args())?)?
+        false
+    } catch {
+        StudioOscDecodeError.UnsupportedRoute => true
+        _ => false
+    }
+    assert bad_input
+}
+
+test "osc: trigger inputs, unit rounding, and hardware controls" {
+    assert studio_osc_unit_permille(0.0) is .Some(0)
+    assert studio_osc_unit_permille(0.0004) is .Some(0)
+    assert studio_osc_unit_permille(0.0005) is .Some(1)
+    assert studio_osc_unit_permille(0.5) is .Some(500)
+    assert studio_osc_unit_permille(1.0) is .Some(1000)
+    assert studio_osc_unit_permille(-0.1) is .None
+    assert studio_osc_unit_permille(1.1) is .None
+    let bytes = t_osc_bytes("/freemix/switcher/cut", t_osc_args())?
+    let trigger = studio_osc_trigger_input_from_bytes(bytes.clone(), 123)?
+    assert trigger.at_ms() == 123
+    assert freemix.automation.TriggerKind.Osc { address_pattern: "/freemix/switcher/cut".clone(), arg_count: 0, first_tag: 0 }.matches(trigger)
+    let packet = freemix.automation.decode_osc_packet(bytes.clone(), freemix.automation.OscLimits.standard())?
+    assert packet is .Message(_)
+    let direct = studio_osc_trigger_input(packet, 456)
+    assert direct.at_ms() == 456
+    let controls = studio_osc_controls_from_bytes(bytes.clone(), 4)?
+    assert controls.len() == 1
+    assert controls[0].address == "/freemix/switcher/cut"
+    assert controls[0].value is .Trigger { pressed: true }
+    let float_bytes = t_osc_bytes("/mixer/level", t_osc_floats([0.5]))?
+    let float_controls = studio_osc_controls_from_bytes(float_bytes, 4)?
+    assert float_controls.len() == 1
+    match float_controls[0].value {
+        .Float { value } => assert value == 0.5
+        _ => assert false,
+    }
+    let events = studio_hardware_events_from_osc_bytes(bytes.clone(), 1)?
+    assert events.len() == 1
+    match studio_hardware_event_to_trigger_input(events[0].clone(), 5) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    match studio_hardware_event_to_control_event(events[0].clone()) {
+        .Some(control) => {
+            assert control.control is .Osc { address: "/freemix/switcher/cut", .. }
+            assert control.value is .Button { pressed: true, velocity: 127 }
+        }
+        .None => assert false,
+    }
+    let int_bytes = t_osc_bytes("/mixer/gain", t_osc_ints([42]))?
+    let int_controls = studio_osc_controls_from_bytes(int_bytes, 4)?
+    match int_controls[0].value {
+        .Int { value } => assert value == 42,
+        _ => assert false,
+    }
+}

@@ -1,0 +1,582 @@
+namespace freemix.gpu
+
+priv fn pres_extent(width: u32, height: u32) -> GpuPresentationExtent {
+    let maybe = GpuPresentationExtent.new(width, height)
+    match maybe {
+        .Some(e) => e,
+        .None => GpuPresentationExtent { width, height },
+    }
+}
+
+priv fn pres_frame(number: u64, resize: u64) -> GpuPresentationFrame {
+    GpuPresentationFrame {
+        frame_generation: GpuFrameGeneration { value: number },
+        resize_generation: GpuResizeGeneration { value: resize },
+    }
+}
+
+priv fn pres_configured() -> GpuPresentationLifecycle {
+    let l = GpuPresentationLifecycle.new()
+    let action = l.resize(1_920u32, 1_080u32)
+    assert action == .Configure {
+        extent: pres_extent(1_920u32, 1_080u32),
+        resize_generation: GpuResizeGeneration { value: 1u64 },
+    }
+    assert l.state() is .Configuring { .. }
+    assert l.finish_configuration(GpuResizeGeneration { value: 1u64 }, true) == .None
+    assert l.state() is .Configured { .. }
+    l
+}
+
+test "presentation lifecycle configures and reconfigures extents" {
+    let l = GpuPresentationLifecycle.new()
+    assert l.state() is .Unconfigured
+    assert l.resize(640u32, 480u32) == .Configure {
+        extent: pres_extent(640u32, 480u32),
+        resize_generation: GpuResizeGeneration { value: 1u64 },
+    }
+    assert l.resize(640u32, 480u32) == .None
+    assert l.finish_configuration(GpuResizeGeneration { value: 1u64 }, true) == .None
+    assert l.state() is .Configured { .. }
+    assert l.resize(1_280u32, 720u32) == .Reconfigure {
+        extent: pres_extent(1_280u32, 720u32),
+        resize_generation: GpuResizeGeneration { value: 2u64 },
+    }
+    assert l.finish_configuration(GpuResizeGeneration { value: 1u64 }, true) == .None
+    assert l.state() is .Configuring { .. }
+    assert l.resize(1_280u32, 720u32) == .None
+    assert l.finish_configuration(GpuResizeGeneration { value: 2u64 }, true) == .None
+    assert l.state() is .Configured { .. }
+}
+
+test "presentation lifecycle zero extent suspends and drops pending frame" {
+    let l = pres_configured()
+    assert l.submit_frame(pres_frame(1u64, 1u64)) == .Queued
+    assert l.resize(0u32, 1_080u32) == .Suspend { resize_generation: GpuResizeGeneration { value: 2u64 } }
+    assert l.state() is .Suspended { .. }
+    assert l.telemetry().frames_dropped == 1u64
+    assert l.pending_frame() == .None
+}
+
+test "presentation latest frame queue and acquisition outcomes" {
+    let l = pres_configured()
+    let latest = pres_frame(1u64, 1u64)
+    assert l.submit_frame(latest) == .Queued
+    assert l.telemetry().pending_depth == 1u64
+    assert l.handle_acquisition(.Success) == .Present(latest)
+    assert l.presenting_frame() == .Some(latest)
+    assert l.telemetry().frames_presented == 0u64
+    assert l.telemetry().successful_acquisitions == 1u64
+    let newer = pres_frame(2u64, 1u64)
+    assert l.submit_frame(newer) == .Queued
+    assert l.handle_acquisition(.Success) == .RejectAcquisition(.Success)
+    assert l.presenting_frame() == .Some(latest)
+    assert l.pending_frame() == .Some(newer)
+    assert l.finish_present(latest, true) == .None
+    assert l.presenting_frame() == .None
+    assert l.telemetry().frames_presented == 1u64
+    assert l.handle_acquisition(.Success) == .Present(newer)
+    assert l.finish_present(newer, false) == .None
+    assert l.telemetry().frames_dropped == 1u64
+}
+
+test "presentation latest frame replaces older queued frame" {
+    let l = pres_configured()
+    let first = pres_frame(1u64, 1u64)
+    let latest = pres_frame(2u64, 1u64)
+    assert l.submit_frame(first) == .Queued
+    assert l.submit_frame(latest) == .Replaced { dropped: first }
+    assert l.pending_frame() == .Some(latest)
+    assert l.telemetry().frames_accepted == 2u64
+    assert l.telemetry().frames_replaced == 1u64
+    assert l.telemetry().frames_dropped == 1u64
+    assert l.telemetry().peak_pending_depth == 1u64
+}
+
+test "presentation rejects stale resize and nonmonotonic frame generations" {
+    let l = pres_configured()
+    assert l.submit_frame(pres_frame(10u64, 1u64)) == .Queued
+    let duplicate = l.submit_frame(pres_frame(10u64, 1u64))
+    match duplicate {
+        .Rejected(.NonMonotonicGeneration { previous, actual }) => {
+            assert previous == GpuFrameGeneration { value: 10u64 }
+            assert actual == GpuFrameGeneration { value: 10u64 }
+        },
+        _ => assert false,
+    }
+    assert l.resize(1_280u32, 720u32) == .Reconfigure {
+        extent: pres_extent(1_280u32, 720u32),
+        resize_generation: GpuResizeGeneration { value: 2u64 },
+    }
+    let stale = l.submit_frame(pres_frame(11u64, 1u64))
+    match stale {
+        .Rejected(.StaleResizeGeneration { expected, actual }) => {
+            assert expected == GpuResizeGeneration { value: 2u64 }
+            assert actual == GpuResizeGeneration { value: 1u64 }
+        },
+        _ => assert false,
+    }
+    assert l.telemetry().stale_frames == 2u64
+    assert l.telemetry().frames_dropped == 3u64
+}
+
+test "presentation timeout retries and suboptimal presents then reconfigures" {
+    let l = pres_configured()
+    let latest = pres_frame(1u64, 1u64)
+    l.submit_frame(latest)
+    assert l.handle_acquisition(.Timeout) == .Retry
+    assert l.pending_frame() == .Some(latest)
+    assert l.telemetry().timeouts == 1u64
+    let action = l.handle_acquisition(.Suboptimal)
+    match action {
+        .PresentAndReconfigure { frame, extent, resize_generation } => {
+            assert frame == latest
+            assert extent == pres_extent(1_920u32, 1_080u32)
+            assert resize_generation == GpuResizeGeneration { value: 1u64 }
+        },
+        _ => assert false,
+    }
+    assert l.telemetry().suboptimal_acquisitions == 1u64
+    assert l.state() is .Configuring { .. }
+    let newer = pres_frame(2u64, 1u64)
+    assert l.submit_frame(newer) == .Queued
+    assert l.finish_configuration(GpuResizeGeneration { value: 1u64 }, true) == .None
+    assert l.finish_present(latest, true) == .None
+    assert l.telemetry().frames_presented == 1u64
+    assert l.pending_frame() == .Some(newer)
+}
+
+test "presentation outdated reconfigures without consuming pending frame" {
+    let l = pres_configured()
+    let latest = pres_frame(1u64, 1u64)
+    l.submit_frame(latest)
+    assert l.handle_acquisition(.Outdated) == .Reconfigure {
+        extent: pres_extent(1_920u32, 1_080u32),
+        resize_generation: GpuResizeGeneration { value: 1u64 },
+    }
+    assert l.pending_frame() == .Some(latest)
+    assert l.state() is .Configuring { .. }
+    let newer = pres_frame(2u64, 1u64)
+    assert l.submit_frame(newer) == .Replaced { dropped: latest }
+}
+
+test "presentation lost surface recreation and stale completions" {
+    let l = pres_configured()
+    assert l.handle_acquisition(.Lost) == .Recreate {
+        extent: pres_extent(1_920u32, 1_080u32),
+        resize_generation: GpuResizeGeneration { value: 1u64 },
+    }
+    assert l.state() is .Recreate { .. }
+    // Resize while recreating bumps generation and abandons prior completion.
+    assert l.resize(1_280u32, 720u32) == .Recreate {
+        extent: pres_extent(1_280u32, 720u32),
+        resize_generation: GpuResizeGeneration { value: 2u64 },
+    }
+    assert l.finish_recreation(GpuResizeGeneration { value: 1u64 }, false) == .None
+    assert l.state() is .Recreate { .. }
+    assert l.telemetry().recreation_attempts == 0u64
+    assert l.finish_recreation(GpuResizeGeneration { value: 2u64 }, true) == .Configure {
+        extent: pres_extent(1_280u32, 720u32),
+        resize_generation: GpuResizeGeneration { value: 2u64 },
+    }
+    assert l.telemetry().recreation_attempts == 1u64
+    assert l.finish_configuration(GpuResizeGeneration { value: 2u64 }, true) == .None
+    assert l.state() is .Configured { .. }
+}
+
+test "presentation failure states are sticky and drop queued frames" {
+    let l = GpuPresentationLifecycle.new()
+    l.resize(640u32, 480u32)
+    assert l.submit_frame(pres_frame(1u64, 1u64)) == .Queued
+    assert l.finish_configuration(GpuResizeGeneration { value: 1u64 }, false) == .Fail(.ConfigurationFailed)
+    assert l.state() is .Failed(.ConfigurationFailed)
+    assert l.pending_frame() == .None
+    assert l.telemetry().frames_dropped == 1u64
+    assert l.resize(640u32, 480u32) == .Fail(.ConfigurationFailed)
+    assert l.handle_acquisition(.Success) == .Fail(.ConfigurationFailed)
+    assert l.submit_frame(pres_frame(2u64, 1u64)) == .Rejected(.Failed(.ConfigurationFailed))
+
+    let l2 = pres_configured()
+    l2.handle_acquisition(.Lost)
+    assert l2.finish_recreation(GpuResizeGeneration { value: 1u64 }, false) == .Fail(.RecreationFailed)
+    assert l2.finish_recreation(GpuResizeGeneration { value: 1u64 }, false) == .Fail(.RecreationFailed)
+    assert l2.telemetry().recreation_attempts == 1u64
+    assert l2.telemetry().recreation_failures == 1u64
+}
+
+test "presentation out-of-memory is immediately sticky" {
+    let l = pres_configured()
+    l.submit_frame(pres_frame(1u64, 1u64))
+    assert l.handle_acquisition(.OutOfMemory) == .Fail(.OutOfMemory)
+    assert l.telemetry().out_of_memory_failures == 1u64
+    assert l.telemetry().frames_dropped == 1u64
+    assert l.handle_acquisition(.Success) == .Fail(.OutOfMemory)
+}
+
+test "presentation telemetry counters saturate" {
+    let l = pres_configured()
+    // Push many dropped frames through rejection; no overflow.
+    let i: u64 = 0u64
+    while i < 66u64 {
+        let _ = l.submit_frame(pres_frame(0u64, 1u64))
+        i += 1u64
+    }
+    assert l.telemetry().stale_frames >= 64u64
+    assert l.telemetry().frames_dropped >= 64u64
+}
+
+// ---------------------------------------------------------------------------
+// Swapchain pacing
+// ---------------------------------------------------------------------------
+
+priv fn swap_new() -> GpuSwapchain {
+    let extent = pres_extent(1_920u32, 1_080u32)
+    let result: Result<GpuSwapchain, GpuSwapchainError> = try {
+        .Ok(GpuSwapchain.new(extent, GPU_DEFAULT_MAX_FRAMES_IN_FLIGHT)?)
+    } catch {
+        e => .Err(e)
+    }
+    match result {
+        .Ok(s) => s,
+        .Err(_) => {
+            assert false
+            GpuSwapchain.simulated_default()
+        },
+    }
+}
+
+test "swapchain validates configuration and extent" {
+    let extent = pres_extent(640u32, 480u32)
+    let zero_cap = try {
+        let _ = GpuSwapchain.new(extent, 0u64)?
+        false
+    } catch { GpuSwapchainError.InvalidConfig => true, _ => false }
+    assert zero_cap
+    let big_cap = try {
+        let _ = GpuSwapchain.new(extent, GPU_MAX_FRAMES_IN_FLIGHT_LIMIT + 1u64)?
+        false
+    } catch { GpuSwapchainError.InvalidConfig => true, _ => false }
+    assert big_cap
+    let few_images = try {
+        let _ = GpuSwapchain.new_with_images(extent, 2u64, 1u64)?
+        false
+    } catch { GpuSwapchainError.InvalidConfig => true, _ => false }
+    assert few_images
+    let sc = GpuSwapchain.new(extent, 2u64)?
+    assert sc.epoch() == 1u64
+    assert sc.extent() == extent
+    assert sc.max_frames_in_flight() == 2u64
+    assert sc.in_flight_count() == 0u64
+    assert sc.next_serial() == 1u64
+    let zero_extent = GpuPresentationExtent { width: 0u32, height: 0u32 }
+    let bad_extent = try {
+        let _ = GpuSwapchain.new(zero_extent, 2u64)?
+        false
+    } catch { GpuSwapchainError.InvalidExtent => true, _ => false }
+    assert bad_extent
+}
+
+test "swapchain bounds frames in flight and completes fences out of order" {
+    let sc = swap_new()
+    let a1 = sc.acquire()
+    let image1 = match a1 {
+        .Acquired { image, fence } => {
+            assert image.epoch == 1u64
+            assert image.serial == 1u64
+            assert image.slot == 0u64
+            assert fence == GpuSwapchainFence { epoch: 1u64, serial: 1u64 }
+            image
+        },
+        _ => { assert false; return },
+    }
+    let a2 = sc.acquire()
+    let image2 = match a2 {
+        .Acquired { image, .. } => {
+            assert image.serial == 2u64
+            assert image.slot == 1u64
+            image
+        },
+        _ => { assert false; return },
+    }
+    assert sc.in_flight_count() == 2u64
+    let a3 = sc.acquire()
+    match a3 {
+        .WouldBlock { in_flight, max_frames_in_flight } => {
+            assert in_flight == 2u64
+            assert max_frames_in_flight == 2u64
+        },
+        _ => assert false,
+    }
+    assert sc.in_flight_count() <= sc.max_frames_in_flight()
+
+    let s1 = sc.submit(image1)
+    match s1 {
+        .Submitted { fence } => assert fence.serial == 1u64,
+        .Rejected { .. } => assert false,
+    }
+    let p1 = sc.present(image1)
+    let fence1 = match p1 {
+        .Presented { fence } => fence,
+        .Rejected { .. } => {
+            assert false
+            GpuSwapchainFence { epoch: 0u64, serial: 0u64 }
+        },
+    }
+    let s2 = sc.submit(image2)
+    match s2 {
+        .Submitted { .. } => (),
+        .Rejected { .. } => assert false,
+    }
+    let p2 = sc.present(image2)
+    let fence2 = match p2 {
+        .Presented { fence } => fence,
+        .Rejected { .. } => {
+            assert false
+            GpuSwapchainFence { epoch: 0u64, serial: 0u64 }
+        },
+    }
+    // Complete fence 2 before fence 1 (out of order).
+    match sc.complete_fence(fence2) {
+        .Completed { fence, in_flight } => {
+            assert fence == fence2
+            assert in_flight == 1u64
+        },
+        .Rejected { .. } => assert false,
+    }
+    assert sc.in_flight_count() == 1u64
+    match sc.complete_fence(fence2) {
+        .Completed { .. } => assert false,
+        .Rejected { reason } => match reason {
+            .FenceUnknown { serial } => assert serial == 2u64,
+            _ => assert false,
+        },
+    }
+    match sc.complete_fence(fence1) {
+        .Completed { fence, in_flight } => {
+            assert fence == fence1
+            assert in_flight == 0u64
+        },
+        .Rejected { .. } => assert false,
+    }
+    // Slot 0 is reused and serial stays monotonic.
+    let a4 = sc.acquire()
+    match a4 {
+        .Acquired { image, .. } => {
+            assert image.serial == 3u64
+            assert image.slot == 0u64
+        },
+        _ => assert false,
+    }
+    assert sc.next_serial() == 4u64
+}
+
+test "swapchain rejects invalid stage transitions and duplicate operations" {
+    let sc = swap_new()
+    let acquired = sc.acquire()
+    let image = match acquired {
+        .Acquired { image, .. } => image,
+        _ => { assert false; return },
+    }
+    match sc.present(image) {
+        .Presented { .. } => assert false,
+        .Rejected { reason } => match reason {
+            .NotSubmitted { .. } => (),
+            _ => assert false,
+        },
+    }
+    match sc.submit(image) {
+        .Submitted { fence } => match sc.complete_fence(fence) {
+            .Completed { .. } => assert false,
+            .Rejected { reason } => match reason {
+                .FenceNotPresented { serial } => assert serial == 1u64,
+                _ => assert false,
+            },
+        },
+        .Rejected { .. } => assert false,
+    }
+    match sc.submit(image) {
+        .Submitted { .. } => assert false,
+        .Rejected { reason } => match reason {
+            .AlreadySubmitted { .. } => (),
+            _ => assert false,
+        },
+    }
+    match sc.present(image) {
+        .Presented { .. } => (),
+        .Rejected { .. } => assert false,
+    }
+    match sc.present(image) {
+        .Presented { .. } => assert false,
+        .Rejected { reason } => match reason {
+            .AlreadyPresented { .. } => (),
+            _ => assert false,
+        },
+    }
+    let bogus = GpuSwapchainImage { epoch: 1u64, serial: 99u64, slot: 0u64 }
+    match sc.present(bogus) {
+        .Presented { .. } => assert false,
+        .Rejected { reason } => match reason {
+            .UnknownImage { .. } => (),
+            _ => assert false,
+        },
+    }
+    let wrong_slot = GpuSwapchainImage { epoch: 1u64, serial: image.serial, slot: 2u64 }
+    match sc.submit(wrong_slot) {
+        .Submitted { .. } => assert false,
+        .Rejected { reason } => match reason {
+            .UnknownImage { .. } => (),
+            _ => assert false,
+        },
+    }
+    match sc.complete_fence(GpuSwapchainFence { epoch: 1u64, serial: 77u64 }) {
+        .Completed { .. } => assert false,
+        .Rejected { reason } => match reason {
+            .FenceUnknown { serial } => assert serial == 77u64,
+            _ => assert false,
+        },
+    }
+}
+
+test "swapchain reconfigure bumps epoch and invalidates old images and fences" {
+    let sc = swap_new()
+    let a1 = sc.acquire()
+    let image1 = match a1 {
+        .Acquired { image, fence } => {
+            match sc.submit(image) {
+                .Submitted { .. } => (),
+                .Rejected { .. } => assert false,
+            }
+            match sc.present(image) {
+                .Presented { .. } => (),
+                .Rejected { .. } => assert false,
+            }
+            assert sc.in_flight_count() == 1u64
+            let _ = fence
+            image
+        },
+        _ => { assert false; return },
+    }
+    let new_extent = pres_extent(1_280u32, 720u32)
+    let epoch = sc.reconfigure(new_extent)?
+    assert epoch == 2u64
+    assert sc.epoch() == 2u64
+    assert sc.extent() == new_extent
+    assert sc.in_flight_count() == 0u64
+    // Old image present rejected cleanly as stale epoch.
+    match sc.present(image1) {
+        .Presented { .. } => assert false,
+        .Rejected { reason } => match reason {
+            .StaleEpoch { expected, actual } => {
+                assert expected == 2u64
+                assert actual == 1u64
+            },
+            _ => assert false,
+        },
+    }
+    match sc.submit(image1) {
+        .Submitted { .. } => assert false,
+        .Rejected { reason } => match reason {
+            .StaleEpoch { .. } => (),
+            _ => assert false,
+        },
+    }
+    match sc.acquire() {
+        .Acquired { image, fence } => {
+            assert image.epoch == 2u64
+            assert image.serial == 2u64
+            assert fence.epoch == 2u64
+        },
+        _ => assert false,
+    }
+    // Old epoch fence completion rejected after reconfigure.
+    match sc.complete_fence(GpuSwapchainFence { epoch: 1u64, serial: 1u64 }) {
+        .Completed { .. } => assert false,
+        .Rejected { reason } => match reason {
+            .StaleEpoch { expected, actual } => {
+                assert expected == 2u64
+                assert actual == 1u64
+            },
+            _ => assert false,
+        },
+    }
+}
+
+test "swapchain surface outdated requires reconfigure and clears on reconfigure" {
+    let sc = swap_new()
+    sc.mark_surface_outdated(.Outdated)
+    assert sc.outdated_reason() == .Some(.Outdated)
+    match sc.acquire() {
+        .ReconfigureRequired { reason } => assert reason is .Outdated,
+        _ => assert false,
+    }
+    let epoch = sc.reconfigure(pres_extent(800u32, 600u32))?
+    assert epoch == 2u64
+    assert sc.outdated_reason() == .None
+    match sc.acquire() {
+        .Acquired { image, .. } => assert image.epoch == 2u64,
+        _ => assert false,
+    }
+    sc.mark_surface_outdated(.Suboptimal)
+    match sc.acquire() {
+        .ReconfigureRequired { reason } => assert reason is .Suboptimal,
+        _ => assert false,
+    }
+    sc.mark_surface_current()
+    assert sc.outdated_reason() == .None
+}
+
+test "swapchain never exceeds max frames in flight across mixed completions" {
+    let sc = swap_new()
+    let fences: Vec<GpuSwapchainFence> = []
+    let round: u64 = 0u64
+    while round < 10u64 {
+        let acq = sc.acquire()
+        match acq {
+            .Acquired { image, fence } => {
+                assert sc.in_flight_count() <= sc.max_frames_in_flight()
+                fences.push(fence)
+                match sc.submit(image) {
+                    .Submitted { .. } => (),
+                    .Rejected { .. } => assert false,
+                }
+                match sc.present(image) {
+                    .Presented { .. } => (),
+                    .Rejected { .. } => assert false,
+                }
+            },
+            .WouldBlock { .. } => {
+                assert sc.in_flight_count() == sc.max_frames_in_flight()
+                let count = fences.len()
+                if count >= 2u64 {
+                    let last = count - 1u64
+                    let fence = fences[last]
+                    match sc.complete_fence(fence) {
+                        .Completed { .. } => (),
+                        .Rejected { .. } => assert false,
+                    }
+                    let kept: Vec<GpuSwapchainFence> = []
+                    let idx: u64 = 0u64
+                    while idx < count {
+                        if idx != last {
+                            kept.push(fences[idx])
+                        }
+                        idx += 1u64
+                    }
+                    fences = kept
+                } else if count == 1u64 {
+                    let fence = fences[0]
+                    match sc.complete_fence(fence) {
+                        .Completed { .. } => (),
+                        .Rejected { .. } => assert false,
+                    }
+                    fences.truncate(0u64)
+                } else {
+                    assert false
+                }
+            },
+            _ => assert false,
+        }
+        assert sc.in_flight_count() <= sc.max_frames_in_flight()
+        round += 1u64
+    }
+}

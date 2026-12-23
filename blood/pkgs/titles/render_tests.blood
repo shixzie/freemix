@@ -1,0 +1,405 @@
+namespace freemix.titles
+
+priv fn render_bg() -> Color {
+    Color.rgb(10, 20, 30)
+}
+
+priv fn render_text_template(text: str) -> TitleTemplate {
+    let field = FieldDefinition.new(FieldId.new(1), "Text", FieldValue.Text(text.clone()))
+    let style = TextStyle { size_px: 14, color: COLOR_WHITE, ..TextStyle.default() }
+    let element = Element.new_text(
+        ElementId.new(1),
+        "Text",
+        Bounds.new(4, 4, 56, 24),
+        FieldId.new(1),
+        style,
+    )
+    TitleTemplate {
+        id: TemplateId.new(30),
+        name: "Text".clone(),
+        width: 64,
+        height: 32,
+        background: render_bg(),
+        fields: [field].to_vec(),
+        elements: [element].to_vec(),
+        animation: TitleAnimation.empty(),
+    }
+}
+
+priv fn render_non_bg_inside(
+    video: freemix.types.RawVideo,
+    bg: Color,
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+) -> u64 {
+    let count: u64 = 0
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            if rgba_at(video.clone(), x, y) != bg { count += 1 }
+            x += 1
+        }
+        y += 1
+    }
+    count
+}
+
+priv fn render_min_x(video: freemix.types.RawVideo, bg: Color) -> i64 {
+    let w = video.format.dims.width
+    let h = video.format.dims.height
+    let found: i64 = -1
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            if rgba_at(video.clone(), x, y) != bg && found < 0 {
+                found = x.to_i64()
+            }
+            x += 1
+        }
+        y += 1
+    }
+    found
+}
+
+priv fn render_min_y(video: freemix.types.RawVideo, bg: Color) -> i64 {
+    let w = video.format.dims.width
+    let h = video.format.dims.height
+    let found: i64 = -1
+    let y: u64 = 0
+    while y < h && found < 0 {
+        let x: u64 = 0
+        while x < w {
+            if rgba_at(video.clone(), x, y) != bg && found < 0 {
+                found = y.to_i64()
+            }
+            x += 1
+        }
+        y += 1
+    }
+    found
+}
+
+test "text renders real glyph pixels inside its bounds and stays clipped" {
+    let scene = render_text_template("HI").instantiate(TitleId.new(1))?
+    let video = render_scene_hold(scene)?
+    assert video.format.pixel == .Rgba8
+    assert video.format.dims.width == 64 && video.format.dims.height == 32
+    assert video.data.len() == 64 * 32 * 4
+    let bg = render_bg()
+    assert rgba_at(video.clone(), 0, 0) == bg
+    let inside = render_non_bg_inside(video.clone(), bg, 4, 4, 24, 18)
+    let outside = render_non_bg_inside(video.clone(), bg, 24, 0, 64, 32)
+    assert inside > 0
+    assert outside == 0
+    assert count_pixels_equal(video.clone(), bg) < 64 * 32
+    assert render_min_x(video.clone(), bg) == 4
+    assert render_min_y(video, bg) == 4
+    assert rgba_at(video.clone(), 999, 999) == COLOR_TRANSPARENT
+}
+
+test "empty text leaves a clean solid background" {
+    let scene = render_text_template("").instantiate(TitleId.new(1))?
+    let video = render_scene_hold(scene)?
+    let bg = render_bg()
+    assert count_pixels_equal(video, bg) == 64 * 32
+}
+
+test "rounded rectangle fill and transparent background" {
+    let shape = Element.new_shape(
+        ElementId.new(1),
+        "Panel",
+        Bounds.new(2, 2, 16, 16),
+        ShapeStyle.rounded(COLOR_RED, 4),
+    )
+    let template = TitleTemplate {
+        id: TemplateId.new(31),
+        name: "Shape".clone(),
+        width: 32,
+        height: 32,
+        background: COLOR_TRANSPARENT,
+        fields: [],
+        elements: [shape].to_vec(),
+        animation: TitleAnimation.empty(),
+    }
+    let scene = template.instantiate(TitleId.new(1))?
+    let video = render_scene_hold(scene)?
+    assert rgba_at(video.clone(), 0, 0) == COLOR_TRANSPARENT
+    assert rgba_at(video.clone(), 10, 10) == COLOR_RED
+    assert rgba_at(video.clone(), 2, 2) == COLOR_TRANSPARENT
+    assert rgba_at(video.clone(), 10, 2) == COLOR_RED
+    assert rgba_at(video.clone(), 17, 10) == COLOR_RED
+}
+
+test "rectangle stroke draws a border around an unfilled interior" {
+    let shape = ShapeStyle {
+        kind: .Rectangle,
+        fill: COLOR_TRANSPARENT,
+        stroke: COLOR_WHITE,
+        stroke_width_px: 2,
+        corner_radius_px: 0,
+    }
+    let element = Element.new_shape(ElementId.new(1), "Border", Bounds.new(5, 5, 20, 20), shape)
+    let template = TitleTemplate {
+        id: TemplateId.new(32),
+        name: "Stroke".clone(),
+        width: 32,
+        height: 32,
+        background: COLOR_BLACK,
+        fields: [],
+        elements: [element].to_vec(),
+        animation: TitleAnimation.empty(),
+    }
+    let video = render_scene_hold(template.instantiate(TitleId.new(1))?)?
+    assert rgba_at(video.clone(), 5, 5) == COLOR_WHITE
+    assert rgba_at(video.clone(), 6, 6) == COLOR_WHITE
+    assert rgba_at(video.clone(), 15, 15) == COLOR_BLACK
+    assert rgba_at(video.clone(), 7, 7) == COLOR_BLACK
+    assert rgba_at(video.clone(), 24, 24) == COLOR_WHITE
+}
+
+test "ellipse shape fills inside and leaves corners untouched" {
+    let shape = ShapeStyle {
+        kind: .Ellipse,
+        fill: COLOR_BLUE,
+        stroke: COLOR_TRANSPARENT,
+        stroke_width_px: 0,
+        corner_radius_px: 0,
+    }
+    let element = Element.new_shape(ElementId.new(1), "Dot", Bounds.new(4, 4, 20, 20), shape)
+    let template = TitleTemplate {
+        id: TemplateId.new(33),
+        name: "Ellipse".clone(),
+        width: 32,
+        height: 32,
+        background: COLOR_BLACK,
+        fields: [],
+        elements: [element].to_vec(),
+        animation: TitleAnimation.empty(),
+    }
+    let video = render_scene_hold(template.instantiate(TitleId.new(1))?)?
+    assert rgba_at(video.clone(), 14, 14) == COLOR_BLUE
+    assert rgba_at(video.clone(), 4, 4) == COLOR_BLACK
+}
+
+test "image slot draws a tinted placeholder with a brighter border" {
+    let field = FieldDefinition.new(FieldId.new(1), "Logo", FieldValue.Image("asset://missing.png"))
+    let placeholder = Color.rgb(0, 200, 0)
+    let element = Element.new_image(
+        ElementId.new(1),
+        "Logo",
+        Bounds.new(2, 2, 20, 20),
+        FieldId.new(1),
+        placeholder,
+    )
+    let template = TitleTemplate {
+        id: TemplateId.new(34),
+        name: "Image".clone(),
+        width: 32,
+        height: 32,
+        background: COLOR_BLACK,
+        fields: [field].to_vec(),
+        elements: [element].to_vec(),
+        animation: TitleAnimation.empty(),
+    }
+    let video = render_scene_hold(template.instantiate(TitleId.new(1))?)?
+    assert rgba_at(video.clone(), 12, 12) == placeholder
+    assert rgba_at(video.clone(), 2, 2) == Color.rgb(48, 248, 48)
+    assert rgba_at(video.clone(), 0, 0) == COLOR_BLACK
+}
+
+test "animation opacity, offset, scaling, and reverse out affect rendered pixels" {
+    let field = FieldDefinition.new(FieldId.new(1), "Text", FieldValue.Text("HH"))
+    let style = TextStyle { size_px: 14, color: COLOR_WHITE, ..TextStyle.default() }
+    let element = Element.new_text(
+        ElementId.new(1),
+        "Text",
+        Bounds.new(4, 4, 40, 20),
+        FieldId.new(1),
+        style,
+    )
+    let fade = AnimationTrack.fade(ElementId.new(1), 0, 255, 1_000, .Linear)
+    let slide = AnimationTrack.slide_x(ElementId.new(1), 0, 20, 1_000, .Linear)
+    let animation = TitleAnimation {
+        in_duration_ms: 1_000,
+        out_duration_ms: 1_000,
+        stagger_ms: 0,
+        tracks: [fade, slide].to_vec(),
+    }
+    let template = TitleTemplate {
+        id: TemplateId.new(35),
+        name: "Animated".clone(),
+        width: 64,
+        height: 32,
+        background: render_bg(),
+        fields: [field].to_vec(),
+        elements: [element].to_vec(),
+        animation,
+    }
+    let scene = template.instantiate(TitleId.new(1))?
+    let bg = render_bg()
+    let start = render_scene_at(scene.clone(), 0, .In)?
+    assert count_pixels_equal(start, bg) == 64 * 32
+    let half = render_scene_at(scene.clone(), 500, .In)?
+    assert render_min_x(half.clone(), bg) == 14
+    let half_pixel = rgba_at(half, 14, 4)
+    assert half_pixel != bg
+    let hold = render_scene_at(scene.clone(), 1_000, .In)?
+    assert render_min_x(hold.clone(), bg) == 24
+    let out_start = render_scene_at(scene.clone(), 0, .Out)?
+    assert out_start.data == render_scene_hold(scene.clone())?.data
+    let out_half = render_scene_at(scene.clone(), 500, .Out)?
+    assert render_min_x(out_half.clone(), bg) == 14
+    assert render_min_x(hold.clone(), bg) == 24
+}
+
+test "ticker scrolls into the viewport and is clipped to its element" {
+    let field = FieldDefinition.new(FieldId.new(1), "Ticker", FieldValue.Text("GO"))
+    let style = TextStyle { size_px: 7, color: COLOR_WHITE, ..TextStyle.default() }
+    let spec = TickerSpec {
+        field: FieldId.new(1),
+        direction: .Left,
+        pixels_per_second: 10,
+        gap_px: 0,
+        starts_at_ms: 0,
+    }
+    let element = Element.new_ticker(
+        ElementId.new(1),
+        "Ticker",
+        Bounds.new(0, 0, 40, 20),
+        spec,
+        style,
+    )
+    let template = TitleTemplate {
+        id: TemplateId.new(36),
+        name: "Ticker".clone(),
+        width: 40,
+        height: 20,
+        background: COLOR_BLACK,
+        fields: [field].to_vec(),
+        elements: [element].to_vec(),
+        animation: TitleAnimation.empty(),
+    }
+    let scene = template.instantiate(TitleId.new(1))?
+    let offscreen = render_scene_at(scene.clone(), 0, .Hold)?
+    assert count_pixels_equal(offscreen, COLOR_BLACK) == 40 * 20
+    let visible = render_scene_at(scene, 1_000, .Hold)?
+    let count = render_non_bg_inside(visible.clone(), COLOR_BLACK, 0, 0, 40, 20)
+    assert count > 0
+    assert render_min_x(visible, COLOR_BLACK) >= 30
+}
+
+test "clock elements render their current formatted text" {
+    let style = TextStyle { size_px: 14, color: COLOR_WHITE, ..TextStyle.default() }
+    let clock = Element.new_clock(
+        ElementId.new(1),
+        "Clock",
+        Bounds.new(2, 2, 60, 24),
+        ClockSpec {
+            direction: .CountDown,
+            start_value_ms: 60_000,
+            starts_at_ms: 0,
+            format: .MinutesSeconds,
+        },
+        style.clone(),
+    )
+    let production = Element.new_production_clock(
+        ElementId.new(2),
+        "Production",
+        Bounds.new(2, 32, 60, 24),
+        ProductionClockSpec {
+            clock: "ShowTimer".clone(),
+            direction: .CountUp,
+            start_value_ms: 0,
+            starts_at_ms: 0,
+            format: .MinutesSeconds,
+        },
+        style,
+    )
+    let template = TitleTemplate {
+        id: TemplateId.new(37),
+        name: "Clocks".clone(),
+        width: 64,
+        height: 64,
+        background: COLOR_BLACK,
+        fields: [],
+        elements: [clock, production].to_vec(),
+        animation: TitleAnimation.empty(),
+    }
+    let scene = template.instantiate(TitleId.new(1))?
+    let a = render_scene_at(scene.clone(), 0, .Hold)?
+    let b = render_scene_at(scene.clone(), 1_000, .Hold)?
+    let c = render_scene_at(scene, 62_000, .Hold)?
+    assert count_pixels_equal(a.clone(), COLOR_BLACK) < 64 * 64
+    assert a.data != b.data
+    assert b.data != c.data
+}
+
+test "rich text runs render each run with its own color and size" {
+    let runs: Vec<TextRun> = [
+        TextRun.styled("AA", "Sans", .Bold, 7, COLOR_RED),
+        TextRun.styled("BB", "Sans", .Regular, 7, COLOR_BLUE),
+    ]
+    let style = TextStyle { size_px: 7, color: COLOR_WHITE, ..TextStyle.default() }
+    let element = Element.new_text_runs(
+        ElementId.new(1),
+        "Rich",
+        Bounds.new(0, 0, 40, 20),
+        runs,
+        style,
+    )
+    let template = TitleTemplate {
+        id: TemplateId.new(38),
+        name: "Rich".clone(),
+        width: 40,
+        height: 20,
+        background: COLOR_BLACK,
+        fields: [],
+        elements: [element].to_vec(),
+        animation: TitleAnimation.empty(),
+    }
+    let video = render_scene_hold(template.instantiate(TitleId.new(1))?)?
+    assert count_pixels_equal(video.clone(), COLOR_RED) > 0
+    assert count_pixels_equal(video, COLOR_BLUE) > 0
+}
+
+test "rendered frame encodes and decodes as PNG through image" {
+    let scene = render_text_template("HI").instantiate(TitleId.new(1))?
+    let video = render_scene_hold(scene)?
+    let source = image.Image { w: 64, h: 32, pixels: video.data.clone() }
+    let png = image.png_encode(source)?
+    assert png.len() > 8
+    assert png[0] == 0x89 && png[1] == 0x50 && png[2] == 0x4E && png[3] == 0x47
+    let decoded = image.decode(png, image.Caps.default())?
+    assert decoded.w == 64 && decoded.h == 32
+    assert decoded.pixels.len() == 64 * 32 * 4
+    assert decoded.pixels == video.data
+}
+
+test "TitleRenderer service renders through the Cpu layer" {
+    let scene = render_text_template("HI").instantiate(TitleId.new(1))?
+    let second = render_text_template("HI").instantiate(TitleId.new(1))?
+    provide { TitleRenderer.Cpu } {
+        let video = TitleRenderer.render(scene, 0, .Hold)?
+        assert video.format.dims.width == 64 && video.format.dims.height == 32
+        assert count_pixels_equal(video.clone(), render_bg()) < 64 * 32
+        let hold = TitleRenderer.render_hold(second)?
+        assert hold.data == video.data
+    }
+}
+
+test "renderer refuses oversized canvases" {
+    let scene = render_text_template("HI").instantiate(TitleId.new(1))?
+    scene.width = 9_000
+    let refused = try {
+        let _ = render_scene_hold(scene)?
+        false
+    } catch {
+        RenderError.OutputTooLarge { width, height } => width == 9_000 && height == 32,
+        _ => false,
+    }
+    assert refused
+}

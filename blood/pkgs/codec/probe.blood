@@ -1,0 +1,567 @@
+namespace freemix.codec
+
+/// Stream type reported by ffprobe. Unknown values remain visible.
+@derive(Eq, Show, std.Json)
+pub enum StreamKind {
+    Video
+    Audio
+    Other(str)
+}
+
+/// Deterministic selection within one requested media type.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StreamSelector {
+    /// Prefer a default stream, then the lowest absolute stream index.
+    Best
+    /// Select one absolute container stream index.
+    Index(u64)
+}
+
+/// Raw format fields retained from bounded ffprobe JSON.
+@derive(Eq, Show, std.Json)
+pub struct ProbeFormat {
+    pub name: str
+    pub long_name: Option<str>
+    pub start_time: Option<str>
+    pub duration: Option<str>
+    pub bit_rate: Option<u64>
+}
+
+/// Decode-relevant stream metadata; enumerated FFmpeg strings stay raw.
+@derive(Eq, Show, std.Json)
+pub struct ProbeStream {
+    pub index: u64
+    pub kind: StreamKind
+    pub codec_name: Option<str>
+    pub time_base: Option<TimeBase>
+    pub width: Option<u64>
+    pub height: Option<u64>
+    pub pixel_format: Option<str>
+    pub sample_aspect_ratio: Option<str>
+    pub field_order: Option<str>
+    pub rotation_degrees: Option<i64>
+    pub color_primaries: Option<str>
+    pub color_transfer: Option<str>
+    pub color_space: Option<str>
+    pub color_range: Option<str>
+    pub sample_rate: Option<u64>
+    pub channels: Option<u64>
+    pub channel_layout: Option<str>
+    pub default: bool
+    pub attached_picture: bool
+    pub r_frame_rate: Option<str>
+    pub avg_frame_rate: Option<str>
+    pub frame_rate: Option<freemix.types.FrameRate>
+    pub start_pts: Option<i64>
+    pub bit_rate: Option<u64>
+    pub duration: Option<str>
+    pub language: Option<str>
+    pub title: Option<str>
+}
+
+/// Bounded local-file probe result.
+@derive(Eq, Show, std.Json)
+pub struct MediaProbe {
+    pub format: ProbeFormat
+    pub streams: Vec<ProbeStream>
+}
+
+/// The validated decode contract of one probed video stream.
+@derive(Eq, Show, std.Json)
+pub struct ValidatedVideo {
+    pub width: u64
+    pub height: u64
+    pub pixel_format: str
+}
+
+priv fn json_member(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.get(value, key)?) } catch { _ => .None }
+}
+
+priv fn json_object(value: std.json.Value) -> () fails { ProbeError } {
+    match value {
+        .Object { .. } => ()
+        _ => fail ProbeError.MalformedProbe
+    }
+}
+
+priv fn json_string_value(value: std.json.Value) -> Option<str> {
+    match value {
+        .Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn string_required(object: std.json.Value, key: str) -> str fails { ProbeError } {
+    let member = match json_member(object, key) {
+        .Some(value) => value
+        .None => fail ProbeError.MalformedProbe
+    }
+    match json_string_value(member) {
+        .Some(value) => value
+        .None => fail ProbeError.MalformedProbe
+    }
+}
+
+priv fn string_optional(object: std.json.Value, key: str) -> Option<str> fails { ProbeError } {
+    let member = match json_member(object, key) {
+        .Some(value) => value
+        .None => return .None
+    }
+    match json_string_value(member) {
+        .Some(value) => .Some(value)
+        .None => fail ProbeError.MalformedProbe
+    }
+}
+
+priv fn unsigned_value(value: std.json.Value) -> Option<u64> {
+    match value {
+        .Number { .. } => std.json.Value.as_u64(value)
+        .Str { value } => parse_u64_opt(value)
+        _ => std.json.Value.as_u64(value)
+    }
+}
+
+priv fn unsigned_required(object: std.json.Value, key: str) -> u64 fails { ProbeError } {
+    let member = match json_member(object, key) {
+        .Some(value) => value
+        .None => fail ProbeError.MalformedProbe
+    }
+    match unsigned_value(member) {
+        .Some(value) => value
+        .None => fail ProbeError.MalformedProbe
+    }
+}
+
+priv fn u32_bound(value: u64) -> u64 fails { ProbeError } {
+    if value > 4_294_967_295u64 { fail ProbeError.MalformedProbe }
+    value
+}
+
+priv fn u32_optional(object: std.json.Value, key: str) -> Option<u64> fails { ProbeError } {
+    let member = match json_member(object, key) {
+        .Some(value) => value
+        .None => return .None
+    }
+    match member {
+        .Str { value } => {
+            if value == "N/A" { return .None }
+            let parsed = match parse_u64_opt(value) {
+                .Some(v) => v
+                .None => fail ProbeError.MalformedProbe
+            }
+            .Some(u32_bound(parsed)?)
+        }
+        _ => {
+            let parsed = match unsigned_value(member) {
+                .Some(v) => v
+                .None => fail ProbeError.MalformedProbe
+            }
+            .Some(u32_bound(parsed)?)
+        }
+    }
+}
+
+priv fn u64_optional(object: std.json.Value, key: str) -> Option<u64> fails { ProbeError } {
+    let member = match json_member(object, key) {
+        .Some(value) => value
+        .None => return .None
+    }
+    match member {
+        .Str { value } => {
+            if value == "N/A" { return .None }
+            match parse_u64_opt(value) {
+                .Some(v) => .Some(v)
+                .None => fail ProbeError.MalformedProbe
+            }
+        }
+        _ => match unsigned_value(member) {
+            .Some(v) => .Some(v)
+            .None => fail ProbeError.MalformedProbe
+        }
+    }
+}
+
+priv fn signed_value(value: std.json.Value) -> Option<i64> {
+    match value {
+        .Number { .. } => std.json.Value.as_i64(value)
+        .Str { value } => parse_i64_opt(value)
+        _ => .None
+    }
+}
+
+priv fn i64_optional(object: std.json.Value, key: str) -> Option<i64> fails { ProbeError } {
+    let member = match json_member(object, key) {
+        .Some(value) => value
+        .None => return .None
+    }
+    match member {
+        .Str { value } => {
+            if value == "N/A" { return .None }
+            match parse_i64_opt(value) {
+                .Some(v) => .Some(v)
+                .None => fail ProbeError.MalformedProbe
+            }
+        }
+        _ => match signed_value(member) {
+            .Some(v) => .Some(v)
+            .None => fail ProbeError.MalformedProbe
+        }
+    }
+}
+
+priv fn boolean_integer(object: std.json.Value, key: str) -> bool fails { ProbeError } {
+    let value = unsigned_required(object, key)?
+    if value == 0u64 { false } else if value == 1u64 { true } else { fail ProbeError.MalformedProbe }
+}
+
+priv fn parse_time_base(raw: str) -> TimeBase fails { ProbeError } {
+    let parts: Vec<str> = raw.split("/")
+    if parts.len() != 2 { fail ProbeError.MalformedProbe }
+    let .Some(num) = parse_u64_opt(parts[0]) else { fail ProbeError.MalformedProbe }
+    let .Some(den) = parse_u64_opt(parts[1]) else { fail ProbeError.MalformedProbe }
+    let tb_opt: Option<TimeBase> = try { .Some(TimeBase.new(num, den)?) } catch { _ => .None }
+    match tb_opt {
+        .Some(tb) => tb
+        .None => fail ProbeError.MalformedProbe
+    }
+}
+
+priv fn parse_rotation(object: std.json.Value) -> Option<i64> fails { ProbeError } {
+    let side: Option<i64> = match json_member(object, "side_data_list") {
+        .Some(.List { items }) => {
+            let i: u64 = 0
+            let found: Option<i64> = .None
+            while i < items.len() && found.is_none() {
+                let item = items.get(i).clone()
+                match json_member(item, "rotation") {
+                    .Some(value) => {
+                        match signed_value(value) {
+                            .Some(v) => {
+                                if v < -2147483648i64 || v > 2147483647i64 { fail ProbeError.MalformedProbe }
+                                found = .Some(v)
+                            }
+                            .None => fail ProbeError.MalformedProbe
+                        }
+                    }
+                    .None => {}
+                }
+                i += 1
+            }
+            found
+        }
+        _ => .None
+    }
+    if side.is_some() { return side }
+    let tags = match json_member(object, "tags") {
+        .Some(value) => value
+        .None => return .None
+    }
+    let fallback: Option<i64> = match json_member(tags, "rotate") {
+        .Some(value) => match signed_value(value) {
+            .Some(v) => {
+                if v < -2147483648i64 || v > 2147483647i64 { fail ProbeError.MalformedProbe }
+                .Some(v)
+            }
+            .None => fail ProbeError.MalformedProbe
+        }
+        .None => .None
+    }
+    fallback
+}
+
+priv fn parse_channel_layout(object: std.json.Value) -> Option<str> fails { ProbeError } {
+    match string_optional(object, "channel_layout")? {
+        .Some(layout) => return .Some(layout)
+        .None => {}
+    }
+    let member = match json_member(object, "ch_layout") {
+        .Some(value) => value
+        .None => return .None
+    }
+    match member {
+        .Str { value } => .Some(value.clone())
+        .Object { .. } => string_optional(member, "layout")?
+        _ => fail ProbeError.MalformedProbe
+    }
+}
+
+priv fn tag_optional(object: std.json.Value, key: str) -> Option<str> {
+    let tags = match json_member(object, "tags") {
+        .Some(value) => value
+        .None => return .None
+    }
+    let member = match json_member(tags, key) {
+        .Some(value) => value
+        .None => return .None
+    }
+    json_string_value(member)
+}
+
+priv fn parse_probe_format(value: std.json.Value) -> ProbeFormat fails { ProbeError } {
+    json_object(value)?
+    let name = string_required(value, "format_name")?
+    ProbeFormat {
+        name: name
+        long_name: string_optional(value, "format_long_name")?
+        start_time: string_optional(value, "start_time")?
+        duration: string_optional(value, "duration")?
+        bit_rate: u64_optional(value, "bit_rate")?
+    }
+}
+
+priv fn parse_probe_stream(value: std.json.Value) -> ProbeStream fails { ProbeError } {
+    json_object(value)?
+    let index = u32_bound(unsigned_required(value, "index")?)?
+    let raw_kind = string_required(value, "codec_type")?
+    let kind: StreamKind = match raw_kind {
+        "video" => StreamKind.Video
+        "audio" => StreamKind.Audio
+        _ => StreamKind.Other(raw_kind.clone())
+    }
+    let disposition = match json_member(value, "disposition") {
+        .Some(inner) => inner
+        .None => fail ProbeError.MalformedProbe
+    }
+    json_object(disposition)?
+    let default = boolean_integer(disposition, "default")?
+    let attached_picture = boolean_integer(disposition, "attached_pic")?
+    let time_base: Option<TimeBase> = match json_member(value, "time_base") {
+        .Some(inner) => match json_string_value(inner) {
+            .Some(raw) => .Some(parse_time_base(raw)?)
+            .None => fail ProbeError.MalformedProbe
+        }
+        .None => .None
+    }
+    let rotation = parse_rotation(value)?
+    let r_raw = string_optional(value, "r_frame_rate")?
+    let avg_raw = string_optional(value, "avg_frame_rate")?
+    let r_rate: Option<freemix.types.FrameRate> = match r_raw {
+        .Some(raw) => parse_frame_rate(raw)
+        .None => .None
+    }
+    let avg_rate: Option<freemix.types.FrameRate> = match avg_raw {
+        .Some(raw) => parse_frame_rate(raw)
+        .None => .None
+    }
+    let frame_rate: Option<freemix.types.FrameRate> = match avg_rate {
+        .Some(rate) => .Some(rate)
+        .None => r_rate
+    }
+    ProbeStream {
+        index: index
+        kind: kind
+        codec_name: string_optional(value, "codec_name")?
+        time_base: time_base
+        width: u32_optional(value, "width")?
+        height: u32_optional(value, "height")?
+        pixel_format: string_optional(value, "pix_fmt")?
+        sample_aspect_ratio: string_optional(value, "sample_aspect_ratio")?
+        field_order: string_optional(value, "field_order")?
+        rotation_degrees: rotation
+        color_primaries: string_optional(value, "color_primaries")?
+        color_transfer: string_optional(value, "color_transfer")?
+        color_space: string_optional(value, "color_space")?
+        color_range: string_optional(value, "color_range")?
+        sample_rate: u32_optional(value, "sample_rate")?
+        channels: u32_optional(value, "channels")?
+        channel_layout: parse_channel_layout(value)?
+        default: default
+        attached_picture: attached_picture
+        r_frame_rate: r_raw
+        avg_frame_rate: avg_raw
+        frame_rate: frame_rate
+        start_pts: i64_optional(value, "start_pts")?
+        bit_rate: u64_optional(value, "bit_rate")?
+        duration: string_optional(value, "duration")?
+        language: tag_optional(value, "language")
+        title: tag_optional(value, "title")
+    }
+}
+
+/// Parses a decoded `std.json.Value` tree into `MediaProbe`.
+pub fn parse_probe_value(root: std.json.Value, max_streams: u64) -> MediaProbe fails { ProbeError } {
+    json_object(root)?
+    let streams_value = match json_member(root, "streams") {
+        .Some(value) => value
+        .None => fail ProbeError.MalformedProbe
+    }
+    let items = match streams_value {
+        .List { items } => items
+        _ => fail ProbeError.MalformedProbe
+    }
+    if items.len() > max_streams {
+        fail ProbeError.StreamLimit { actual: items.len(), maximum: max_streams }
+    }
+    let format_value = match json_member(root, "format") {
+        .Some(value) => value
+        .None => fail ProbeError.MalformedProbe
+    }
+    let format = parse_probe_format(format_value)?
+    let streams: Vec<ProbeStream> = []
+    let i: u64 = 0
+    while i < items.len() {
+        let stream_value = items.get(i).clone()
+        streams.push(parse_probe_stream(stream_value)?)
+        i += 1
+    }
+    let a: u64 = 0
+    while a < streams.len() {
+        let b: u64 = a + 1u64
+        while b < streams.len() {
+            if streams[a].index == streams[b].index { fail ProbeError.MalformedProbe }
+            b += 1
+        }
+        a += 1
+    }
+    MediaProbe { format: format, streams: streams }
+}
+
+/// Parses bounded ffprobe JSON text. Accepts numbers or numeric strings for
+/// unsigned fields, treats `"N/A"` in optional numeric/rate fields as
+/// absent, and rejects malformed JSON or invalid time bases.
+pub fn parse_probe(text: str, max_streams: u64) -> MediaProbe fails { ProbeError } {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { _ => .None }
+    let .Some(root) = parsed else { fail ProbeError.MalformedProbe }
+    parse_probe_value(root, max_streams)?
+}
+
+/// Parses bounded ffprobe JSON bytes.
+pub fn parse_probe_bytes(bytes: [u8], max_streams: u64) -> MediaProbe fails { ProbeError } {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse_bytes(bytes)?) } catch { _ => .None }
+    let .Some(root) = parsed else { fail ProbeError.MalformedProbe }
+    parse_probe_value(root, max_streams)?
+}
+
+pub fn MediaProbe.select_video(probe: MediaProbe, selector: StreamSelector) -> ProbeStream fails { ProbeError } {
+    probe.select(selector, true)?
+}
+
+pub fn MediaProbe.select_audio(probe: MediaProbe, selector: StreamSelector) -> ProbeStream fails { ProbeError } {
+    probe.select(selector, false)?
+}
+
+priv fn stream_matches_kind(stream: ProbeStream, video: bool) -> bool {
+    match stream.kind {
+        .Video => video && !stream.attached_picture
+        .Audio => !video
+        .Other(_) => false
+    }
+}
+
+priv fn MediaProbe.select(probe: MediaProbe, selector: StreamSelector, video: bool) -> ProbeStream fails { ProbeError } {
+    match selector {
+        .Index(index) => {
+            let i: u64 = 0
+            while i < probe.streams.len() {
+                if probe.streams[i].index == index && stream_matches_kind(probe.streams[i], video) {
+                    return probe.streams[i].clone()
+                }
+                i += 1
+            }
+            fail ProbeError.InvalidSelector
+        }
+        .Best => {
+            let best: Option<ProbeStream> = .None
+            let i: u64 = 0
+            while i < probe.streams.len() {
+                let candidate = probe.streams[i].clone()
+                if stream_matches_kind(candidate, video) {
+                    match best {
+                        .None => best = .Some(candidate)
+                        .Some(current) => {
+                            let better = if candidate.default && !current.default {
+                                true
+                            } else if candidate.default == current.default {
+                                candidate.index < current.index
+                            } else {
+                                false
+                            }
+                            if better { best = .Some(candidate) }
+                        }
+                    }
+                }
+                i += 1
+            }
+            match best {
+                .Some(stream) => stream
+                .None => fail ProbeError.MissingStream
+            }
+        }
+    }
+}
+
+/// Source `decode::validate_video_stream`: validates dimensions, square
+/// pixels, rotation, field order, pixel format, alpha, and HDR transfer.
+pub fn validate_video_stream(limits: Limits, stream: ProbeStream) -> ValidatedVideo fails { ProbeError } {
+    let width = match stream.width {
+        .Some(value) => value
+        .None => fail ProbeError.MalformedProbe
+    }
+    let height = match stream.height {
+        .Some(value) => value
+        .None => fail ProbeError.MalformedProbe
+    }
+    check_dimension(width, limits.max_width, .Width)?
+    check_dimension(height, limits.max_height, .Height)?
+    let square = match stream.sample_aspect_ratio {
+        .Some(value) => value == "1:1" || value == "1/1"
+        .None => false
+    }
+    if !square { fail ProbeError.Unsupported { reason: .NonSquarePixels } }
+    if stream.rotation_degrees is .Some(rotation) {
+        let value = stream.rotation_degrees ?? 0i64
+        if value % 360i64 != 0 {
+            fail ProbeError.Unsupported { reason: .Rotation }
+        }
+    }
+    if stream.field_order is .Some(order) {
+        let value = stream.field_order ?? ""
+        if value != "progressive" && value != "unknown" {
+            fail ProbeError.Unsupported { reason: .InterlacedVideo }
+        }
+    }
+    let pixel_format = match stream.pixel_format {
+        .Some(value) => value.clone()
+        .None => fail ProbeError.MalformedProbe
+    }
+    if !supported_non_alpha_pixel_format(pixel_format) && !supported_alpha_pixel_format(pixel_format) {
+        if source_has_alpha(pixel_format) {
+            fail ProbeError.Unsupported { reason: .AlphaVideo }
+        } else {
+            fail ProbeError.Unsupported { reason: .PixelFormat }
+        }
+    }
+    if stream.color_transfer is .Some(transfer) {
+        let value = stream.color_transfer ?? ""
+        if is_hdr_transfer(value) {
+            fail ProbeError.Unsupported { reason: .HdrTransfer }
+        }
+    }
+    ValidatedVideo { width: width, height: height, pixel_format: pixel_format }
+}
+
+/// Source `decode::map_layout`: resolves a probed layout/channel-count pair.
+pub fn map_audio_layout(raw_layout: Option<str>, channels: u64) -> (str, freemix.types.ChannelLayout) fails { ProbeError } {
+    match raw_layout {
+        .Some(layout) => {
+            let mapped = match layout {
+                "mono" => freemix.types.ChannelLayout.Mono
+                "stereo" => freemix.types.ChannelLayout.Stereo
+                "quad(side)" | "quad" => freemix.types.ChannelLayout.Quad
+                "5.1(side)" | "5.1" | "5.0(side)" | "5.0" => freemix.types.ChannelLayout.FiveOne
+                "7.1" => freemix.types.ChannelLayout.SevenOne
+                _ => fail ProbeError.Unsupported { reason: .AudioLayout }
+            }
+            (layout.clone(), mapped)
+        }
+        .None => match channels {
+            1u64 => ("mono", freemix.types.ChannelLayout.Mono)
+            2u64 => ("stereo", freemix.types.ChannelLayout.Stereo)
+            4u64 => ("4C", freemix.types.ChannelLayout.Quad)
+            6u64 => ("6C", freemix.types.ChannelLayout.FiveOne)
+            8u64 => ("8C", freemix.types.ChannelLayout.SevenOne)
+            _ => fail ProbeError.Unsupported { reason: .AudioLayout }
+        }
+    }
+}

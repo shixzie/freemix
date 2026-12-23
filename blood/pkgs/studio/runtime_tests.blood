@@ -1,0 +1,465 @@
+namespace freemix.studio
+
+priv fn t_wa_tag(action: StudioWorkerAction) -> str {
+    match action {
+        .SpawnDaemon { .. } => "spawn"
+        .ChildStarted { .. } => "child"
+        .StopDaemon { .. } => "stop"
+        .SupervisorReady { .. } => "ready"
+        .SupervisorFailed { .. } => "failed"
+        .SupervisorStopped => "stopped"
+        .IgnoredStaleChild { .. } => "stale"
+        .Connect { .. } => "connect"
+        .ConnectFailed { .. } => "connect_failed"
+        .Drain { .. } => "drain"
+        .Flush { .. } => "flush"
+        .Disconnected { .. } => "disconnected"
+        .CommandExpired { .. } => "expired"
+        .Shutdown => "shutdown"
+    }
+}
+
+priv fn t_wa_has(actions: Vec<StudioWorkerAction>, tag: str) -> bool {
+    for action in actions {
+        if t_wa_tag(action.clone()) == tag { return true }
+    }
+    false
+}
+
+priv fn t_wa_connect_url(actions: Vec<StudioWorkerAction>) -> Option<str> {
+    for action in actions {
+        match action {
+            .Connect { url } => return Option.Some(url.clone()),
+            _ => (),
+        }
+    }
+    Option.None
+}
+
+priv fn t_wa_connect_urls(actions: Vec<StudioWorkerAction>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for action in actions {
+        match action {
+            .Connect { url } => out.push(url.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn t_wa_stop_forces(actions: Vec<StudioWorkerAction>) -> Vec<bool> {
+    let out: Vec<bool> = Vec.new()
+    for action in actions {
+        match action {
+            .StopDaemon { force, .. } => out.push(force),
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn t_rt_server() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity {
+        engine_id: "engine-1".clone()
+        project_id: "7".clone()
+        state_epoch: 1
+        log_id: "log-1".clone()
+    }
+}
+
+priv fn t_rt_handshake() -> freemix.protocol.HandshakeResponse {
+    let permissions: Vec<str> = Vec.new()
+    permissions.push("view".clone())
+    freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION
+        granted_role: freemix.protocol.Role.Operator
+        permissions
+        capabilities: freemix.protocol.CapabilityReportSummary {
+            digest: "caps".clone()
+            total: 1
+            available: 1
+            degraded: 0
+            unavailable: 0
+        }
+        server: t_rt_server()
+        current_revision: 1
+        outcome: freemix.protocol.HandshakeOutcome.Snapshot { reason: freemix.protocol.SnapshotReason.NoCursor }
+    }
+}
+
+priv fn t_rt_snapshot() -> freemix.protocol.SnapshotMessage {
+    let empty_ids: Vec<freemix.protocol.WireInputId> = Vec.new()
+    let no_overlays: Vec<freemix.protocol.WireInputId> = Vec.new()
+    freemix.protocol.SnapshotMessage {
+        engine: freemix.protocol.EngineIdentity {
+            engine_id: "engine-1".clone()
+            state_epoch: 1
+            log_id: "log-1".clone()
+        }
+        revision: 1
+        show_name: "Studio Show".clone()
+        inputs: []
+        outputs: []
+        desired_program: freemix.protocol.WireInputId { value: 1 }
+        desired_preview: freemix.protocol.WireInputId { value: 1 }
+        realized_program: freemix.protocol.WireInputId { value: 1 }
+        realized_preview: freemix.protocol.WireInputId { value: 1 }
+        desired_manual_transition: freemix.protocol.ManualTransitionStatus.Inactive
+        realized_manual_transition: freemix.protocol.ManualTransitionStatus.Inactive
+        desired_fade_to_black: freemix.protocol.FadeToBlackState {
+            target_active: false
+            position: freemix.protocol.FadeToBlackPosition.live()
+        }
+        realized_fade_to_black: freemix.protocol.FadeToBlackState {
+            target_active: false
+            position: freemix.protocol.FadeToBlackPosition.live()
+        }
+        streams: []
+        recordings: []
+        edit_locks: freemix.protocol.EditLockStatus { project: false, inputs: empty_ids }
+        edit_history: freemix.protocol.EditHistoryStatus.empty()
+        input_video_delays: []
+        frame_rate: freemix.types.FPS_25
+        playlist_follows: false
+        media_states: 0
+        paged_states: 0
+        frozen_inputs: no_overlays
+    }
+}
+
+priv fn t_rt_supervised_config(
+    now_ms: u64,
+    max_restarts: u8,
+    project_id_value: u64,
+) -> StudioWorkerConfig {
+    let supervised = StudioSupervisedConfig.new("show.freemix")
+    supervised.listen = StudioSocketAddr { host: "127.0.0.1".clone(), port: 9100 }
+    StudioWorkerConfig {
+        mode: StudioRuntimeMode.LocalSupervised
+        client_id: "studio-test".clone()
+        desired_role: freemix.protocol.Role.Operator
+        project_id: freemix.types.ProjectId { value: project_id_value }
+        endpoint: "127.0.0.1:9100".clone()
+        supervised
+        restart_policy: StudioRestartPolicy { maximum_restarts: max_restarts }
+        transport: StudioTransport.Tcp
+    }
+}
+
+priv fn t_rt_supervised_worker(
+    now_ms: u64,
+    max_restarts: u8,
+    project_id_value: u64,
+) -> StudioWorker fails { freemix.client.ClientError } {
+    StudioWorker.new(t_rt_supervised_config(now_ms, max_restarts, project_id_value), now_ms)?
+}
+
+priv fn t_rt_remote_worker(now_ms: u64) -> StudioWorker fails { freemix.client.ClientError } {
+    let config = StudioWorkerConfig {
+        mode: StudioRuntimeMode.ConnectRemote
+        client_id: "studio-test".clone()
+        desired_role: freemix.protocol.Role.Operator
+        project_id: freemix.types.ProjectId { value: 7 }
+        endpoint: "127.0.0.1:9200".clone()
+        supervised: StudioSupervisedConfig.new("")
+        restart_policy: StudioRestartPolicy { maximum_restarts: 3 }
+        transport: StudioTransport.Tcp
+    }
+    StudioWorker.new(config, now_ms)?
+}
+
+priv fn t_rt_drive_to_ready(mut worker: StudioWorker, start_ms: u64) -> () needs { StudioChildHost, freemix.client.ClientTransport } fails { freemix.client.ClientError, freemix.protocol.WireError } {
+    let spawned = worker_step(mut worker, start_ms)
+    assert t_wa_has(spawned.actions, "child")
+    StudioChildHost.set_ready(worker.endpoint.clone(), true)
+    let connect = worker_step(mut worker, start_ms + 100)
+    assert t_wa_has(connect.actions, "connect")
+    assert connect.connected
+    let .Some(line) = freemix.client.take_outbound_line() else { assert false; return }
+    match freemix.protocol.decode_client_line(line)? {
+        .Handshake(request) => {
+            assert request.protocol == freemix.protocol.CURRENT_PROTOCOL_VERSION
+            assert request.client_type == freemix.protocol.ClientType.Studio
+            assert request.desired_role == freemix.protocol.Role.Operator
+        }
+        _ => assert false,
+    }
+    freemix.client.enqueue_server_message(freemix.protocol.ServerMessage.HandshakeResponse(t_rt_handshake()))?
+    let sync = worker_step(mut worker, start_ms + 200)
+    assert sync.drained_frames == 1
+    assert sync.lifecycle == StudioLifecycleState.Synchronizing
+    freemix.client.enqueue_server_message(freemix.protocol.ServerMessage.Snapshot(t_rt_snapshot()))?
+    let ready = worker_step(mut worker, start_ms + 300)
+    assert ready.drained_frames == 1
+    assert ready.lifecycle == StudioLifecycleState.Ready
+    assert worker.session.state is .Ready
+}
+
+test "runtime: supervised worker spawns, probes readiness, connects, syncs, and shuts down cleanly" {
+    provide { StudioChildHost.Memory, freemix.client.ClientTransport.Memory } {
+        StudioChildHost.reset()
+        freemix.client.ClientTransport.reset()
+        let worker = t_rt_supervised_worker(0, 2, 7)?
+        let step0 = worker_step(mut worker, 0)
+        assert t_wa_has(step0.actions, "spawn")
+        assert t_wa_has(step0.actions, "child")
+        assert StudioChildHost.spawn_count() == 1
+        assert worker.supervisor is .Starting { pid: 1_000, generation: 1, attempt: 1, .. }
+        assert !step0.connected
+        assert step0.lifecycle == StudioLifecycleState.LaunchingDaemon
+        assert !freemix.client.transport_connected()
+        let waiting = worker_step(mut worker, 100)
+        assert !waiting.connected
+        assert !t_wa_has(waiting.actions, "connect")
+        StudioChildHost.set_ready("127.0.0.1:9100".clone(), true)
+        let connecting = worker_step(mut worker, 200)
+        assert t_wa_has(connecting.actions, "ready")
+        assert t_wa_has(connecting.actions, "connect")
+        assert t_wa_connect_url(connecting.actions) is .Some("127.0.0.1:9100")
+        assert connecting.connected
+        assert worker.supervisor is .Running { pid: 1_000, generation: 1, .. }
+        assert connecting.lifecycle == StudioLifecycleState.Connecting
+        let .Some(line) = freemix.client.take_outbound_line() else { assert false; return }
+        match freemix.protocol.decode_client_line(line)? {
+            .Handshake(request) => {
+                assert request.client_type == freemix.protocol.ClientType.Studio
+                assert request.desired_role == freemix.protocol.Role.Operator
+                assert request.build.contains("freemix-studio")
+            }
+            _ => assert false,
+        }
+        freemix.client.enqueue_server_message(freemix.protocol.ServerMessage.HandshakeResponse(t_rt_handshake()))?
+        let syncing = worker_step(mut worker, 300)
+        assert syncing.drained_frames == 1
+        assert syncing.lifecycle == StudioLifecycleState.Synchronizing
+        freemix.client.enqueue_server_message(freemix.protocol.ServerMessage.Snapshot(t_rt_snapshot()))?
+        let ready = worker_step(mut worker, 400)
+        assert ready.drained_frames == 1
+        assert ready.lifecycle == StudioLifecycleState.Ready
+        assert worker.session.state is .Ready
+        // Command flush through the worker both sends the line and reports it.
+        let _ = freemix.client.ClientSession.queue_command(
+            mut worker.session,
+            freemix.protocol.CommandPayload.Cut,
+            Option.None,
+            Option.None,
+            450,
+        )?
+        let flushed = worker_step(mut worker, 460)
+        assert flushed.flushed_lines == 1
+        assert t_wa_has(flushed.actions, "flush")
+        let .Some(command_line) = freemix.client.take_outbound_line() else { assert false; return }
+        match freemix.protocol.decode_client_line(command_line)? {
+            .Command(command) => assert command.payload is .Cut,
+            _ => assert false,
+        }
+        let shutdown = worker_shutdown(mut worker, 500)
+        assert t_wa_has(shutdown, "shutdown")
+        assert t_wa_has(shutdown, "stop")
+        let forces = t_wa_stop_forces(shutdown)
+        assert forces.len() == 1 && !forces[0]
+        assert !freemix.client.transport_connected()
+        assert worker.session.state is .Closed
+        assert worker.shutdown_requested
+        assert worker.supervisor is .Stopping { force_sent: false, .. }
+        assert worker_step(mut worker, 500).lifecycle == StudioLifecycleState.Closed
+        let calls = StudioChildHost.stop_calls()
+        assert calls.len() == 1 && !calls[0].force && calls[0].pid == 1_000
+        assert !StudioChildHost.is_alive(1_000)
+        // Shutdown requested: a ready daemon never reconnects the closed session.
+        let closed_step = worker_step(mut worker, 600)
+        assert !closed_step.connected
+        assert worker.session.state is .Closed
+        // Grace elapses: worker_step escalates to a force kill.
+        let escalate = worker_step(mut worker, 5_500)
+        assert t_wa_has(escalate.actions, "stop")
+        let force_flags = t_wa_stop_forces(escalate.actions)
+        assert force_flags.len() == 1 && force_flags[0]
+        assert worker.supervisor is .Stopping { force_sent: true, escalated_ms: 5_500, .. }
+        assert !StudioChildHost.is_alive(1_000)
+        // Cleanup timeout lapses: the supervisor reaches Stopped.
+        let finished = worker_step(mut worker, 7_500)
+        assert t_wa_has(finished.actions, "stopped")
+        assert worker.supervisor is .Stopped { next_generation: 2, .. }
+        assert finished.lifecycle == StudioLifecycleState.Closed
+    }
+}
+
+test "runtime: remote mode never spawns a child and simulated local connects immediately" {
+    provide { StudioChildHost.Memory, freemix.client.ClientTransport.Memory } {
+        StudioChildHost.reset()
+        freemix.client.ClientTransport.reset()
+        let remote = t_rt_remote_worker(0)?
+        let first = worker_step(mut remote, 0)
+        assert StudioChildHost.spawn_count() == 0
+        assert remote.supervisor == StudioSupervisorState.NotStarted
+        assert !first.connected
+        assert !t_wa_has(first.actions, "spawn")
+        assert !t_wa_has(first.actions, "connect")
+        assert first.lifecycle == StudioLifecycleState.Disconnected
+        StudioChildHost.set_ready("127.0.0.1:9200".clone(), true)
+        let second = worker_step(mut remote, 100)
+        assert StudioChildHost.spawn_count() == 0
+        assert second.connected
+        assert t_wa_has(second.actions, "connect")
+        assert !t_wa_has(second.actions, "spawn")
+        assert studio_worker_lifecycle(remote) == StudioLifecycleState.Connecting
+        let shutdown = worker_shutdown(mut remote, 200)
+        assert t_wa_has(shutdown, "shutdown")
+        assert !t_wa_has(shutdown, "stop")
+        assert StudioChildHost.stop_calls().len() == 0
+        assert !freemix.client.transport_connected()
+        assert remote.session.state is .Closed
+        let after = worker_step(mut remote, 300)
+        assert !after.connected
+        assert after.lifecycle == StudioLifecycleState.Closed
+        // Simulated local mode is ready without a child or readiness probe.
+        freemix.client.ClientTransport.reset()
+        let sim_config = studio_simulated_worker_config("sim://local".clone(), freemix.types.ProjectId { value: 7 })
+        let simulated = StudioWorker.new(sim_config, 0)?
+        let step = worker_step(mut simulated, 0)
+        assert StudioChildHost.spawn_count() == 0
+        assert step.connected
+        assert t_wa_has(step.actions, "connect")
+        assert simulated.supervisor == StudioSupervisorState.NotStarted
+        assert studio_worker_lifecycle(simulated) == StudioLifecycleState.Connecting
+    }
+}
+
+test "runtime: crash restarts with backoff, ignores stale generation exits, then fails into manual restart" {
+    provide { StudioChildHost.Memory, freemix.client.ClientTransport.Memory } {
+        StudioChildHost.reset()
+        freemix.client.ClientTransport.reset()
+        let worker = t_rt_supervised_worker(0, 1, 7)?
+        let step0 = worker_step(mut worker, 0)
+        assert t_wa_has(step0.actions, "child")
+        StudioChildHost.set_ready("127.0.0.1:9100".clone(), true)
+        let ready = worker_step(mut worker, 100)
+        assert t_wa_has(ready.actions, "ready")
+        assert worker.supervisor is .Running { pid: 1_000, generation: 1, .. }
+        let exited = worker_child_exited(mut worker, 1_000, 1, 1, 200)
+        assert worker.supervisor is .BackingOff { next_attempt_ms: 450, attempt: 2, generation: 2, restarts: 1, .. }
+        assert !t_wa_has(exited, "spawn")
+        assert studio_notice_last_key(worker.notices.clone()) == "daemon.exited"
+        let before = worker_step(mut worker, 300)
+        assert StudioChildHost.spawn_count() == 1
+        assert !t_wa_has(before.actions, "spawn")
+        let due = worker_step(mut worker, 450)
+        assert t_wa_has(due.actions, "spawn")
+        assert t_wa_has(due.actions, "child")
+        assert StudioChildHost.spawn_count() == 2
+        assert worker.supervisor is .Starting { pid: 1_001, generation: 2, restarts: 1, .. }
+        let running2 = worker_step(mut worker, 500)
+        assert t_wa_has(running2.actions, "ready")
+        assert worker.supervisor is .Running { pid: 1_001, generation: 2, .. }
+        // A late exit from generation 1 must not kill generation 2.
+        let stale = worker_child_exited(mut worker, 1_000, 1, 9, 510)
+        assert t_wa_has(stale, "stale")
+        assert worker.supervisor is .Running { pid: 1_001, generation: 2, .. }
+        // Crash generation 2: budget of 1 restart is exhausted.
+        let failed = worker_child_exited(mut worker, 1_001, 2, 1, 600)
+        assert t_wa_has(failed, "failed")
+        assert worker.supervisor is .Failed { reason: .RestartLimitReached, next_generation: 3, restarts: 1, max_restarts: 1, .. }
+        assert studio_worker_lifecycle(worker) == StudioLifecycleState.RestartLimitReached
+        assert studio_notice_last_key(worker.notices.clone()) == "daemon.restart_required"
+        let quiet = worker_step(mut worker, 20_000)
+        assert StudioChildHost.spawn_count() == 2
+        assert !t_wa_has(quiet.actions, "spawn")
+        let manual = worker_manual_restart(mut worker, 20_100)
+        assert t_wa_has(manual, "spawn")
+        assert t_wa_has(manual, "child")
+        assert StudioChildHost.spawn_count() == 3
+        assert worker.supervisor is .Starting { pid: 1_002, generation: 3, attempt: 1, restarts: 0, .. }
+    }
+}
+
+test "runtime: spawn failure and project identity mismatch fail deterministically" {
+    provide { StudioChildHost.Memory, freemix.client.ClientTransport.Memory } {
+        StudioChildHost.reset()
+        freemix.client.ClientTransport.reset()
+        StudioChildHost.fail_next_start("no binary".clone())
+        let worker = t_rt_supervised_worker(0, 0, 7)?
+        let step = worker_step(mut worker, 0)
+        assert t_wa_has(step.actions, "spawn")
+        assert !t_wa_has(step.actions, "child")
+        assert t_wa_has(step.actions, "failed")
+        assert StudioChildHost.spawn_count() == 0
+        assert worker.supervisor is .Failed { reason: .RestartLimitReached, next_generation: 2, max_restarts: 0, .. }
+        assert studio_notice_has_key(worker.notices.clone(), "daemon.spawn_failed")
+        assert studio_worker_lifecycle(worker) == StudioLifecycleState.RestartLimitReached
+        // Identity mismatch: readiness for another project is rejected and the child is killed.
+        StudioChildHost.reset()
+        let worker2 = t_rt_supervised_worker(0, 2, 7)?
+        let step2 = worker_step(mut worker2, 0)
+        assert t_wa_has(step2.actions, "child")
+        let rejected = worker_note_ready(mut worker2, 1, "127.0.0.1:9100".clone(), freemix.types.ProjectId { value: 9 }, 100)
+        assert t_wa_has(rejected, "failed")
+        assert t_wa_has(rejected, "stop")
+        let forces = t_wa_stop_forces(rejected)
+        assert forces.len() == 1 && forces[0]
+        assert worker2.supervisor is .Failed { reason: .ProjectIdentityChanged, .. }
+        assert !StudioChildHost.is_alive(1_000)
+        assert studio_worker_lifecycle(worker2) == StudioLifecycleState.DaemonFailed { reason: .ProjectIdentityChanged }
+    }
+}
+
+test "runtime: readiness record updates endpoint and project identity" {
+    provide { StudioChildHost.Memory, freemix.client.ClientTransport.Memory } {
+        StudioChildHost.reset()
+        freemix.client.ClientTransport.reset()
+        let worker = t_rt_supervised_worker(0, 2, 0)?
+        let step0 = worker_step(mut worker, 0)
+        assert t_wa_has(step0.actions, "child")
+        let noted = worker_note_ready(mut worker, 1, "127.0.0.1:9555".clone(), freemix.types.ProjectId { value: 7 }, 50)
+        assert t_wa_has(noted, "ready")
+        assert worker.endpoint == "127.0.0.1:9555"
+        assert worker.project_id.value == 7
+        assert worker.supervisor is .Running { pid: 1_000, generation: 1, stable_project: 7, .. }
+        StudioChildHost.set_ready("127.0.0.1:9555".clone(), true)
+        let connected = worker_step(mut worker, 100)
+        assert connected.connected
+        assert t_wa_has(connected.actions, "connect")
+        assert t_wa_connect_url(connected.actions) is .Some("127.0.0.1:9555")
+    }
+}
+
+test "runtime: liveness timeout disconnects and reconnects only after client backoff" {
+    provide { StudioChildHost.Memory, freemix.client.ClientTransport.Memory } {
+        StudioChildHost.reset()
+        freemix.client.ClientTransport.reset()
+        let worker = t_rt_supervised_worker(0, 2, 7)?
+        t_rt_drive_to_ready(mut worker, 0)?
+        assert worker.session.state is .Ready
+        // Advance past the 30s default liveness deadline without a heartbeat.
+        let lost = worker_step(mut worker, 40_000)
+        assert t_wa_has(lost.actions, "disconnected")
+        assert !lost.connected
+        assert !freemix.client.transport_connected()
+        assert lost.lifecycle is .Backoff { attempt: 1, delay_ms: 250 }
+        // Before the 250ms backoff elapses no reconnect attempt happens.
+        let early = worker_step(mut worker, 40_100)
+        assert !t_wa_has(early.actions, "connect")
+        assert !early.connected
+        assert early.lifecycle is .Backoff { attempt: 1, delay_ms: 250 }
+        let reconnect = worker_step(mut worker, 40_250)
+        assert t_wa_has(reconnect.actions, "connect")
+        assert reconnect.connected
+        assert reconnect.lifecycle == StudioLifecycleState.Connecting
+        let .Some(_) = freemix.client.take_outbound_line() else { assert false; return }
+    }
+}
+
+test "runtime: lifecycle mapping and client error messages" {
+    provide { StudioChildHost.Memory, freemix.client.ClientTransport.Memory } {
+        StudioChildHost.reset()
+        freemix.client.ClientTransport.reset()
+        let worker = t_rt_supervised_worker(0, 3, 7)?
+        assert worker.state_label() == "disconnected"
+        let _ = worker_step(mut worker, 0)
+        assert worker.state_label() == "launching daemon"
+        let lifecycle = StudioLifecycleState.DaemonBackoff { next_attempt_ms: 100, attempt: 2 }
+        assert lifecycle.describe().contains("backoff")
+        assert StudioLifecycleState.Ready.describe() == "ready"
+        assert StudioLifecycleState.Failed { detail: "x".clone() }.describe().contains("x")
+    }
+}

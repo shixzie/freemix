@@ -1,0 +1,174 @@
+namespace freemix.data
+
+/// What happens when navigation moves past the first or last row.
+@derive(Copy, Eq, Show)
+pub enum EdgeBehavior {
+    Stop
+    Wrap
+}
+
+/// A navigation request over a `RowCursor`.
+@derive(Copy, Eq, Show)
+pub enum RowNavigation {
+    First
+    Last
+    Next
+    Previous
+    Index(u64)
+}
+
+@derive(Eq, Show)
+pub enum RowSelectionError {
+    Empty
+    IndexOutOfRange { index: u64, len: u64 }
+    LengthMismatch { cursor: u64, rows: u64 }
+    NoMatch
+    ExpectedList { actual: ValueType }
+    Path(DataPathError)
+}
+
+pub fn RowSelectionError.message(e: RowSelectionError) -> str {
+    match e {
+        .Empty => "there are no rows"
+        .IndexOutOfRange { index, len } => "row ${index} is out of range for ${len} rows"
+        .LengthMismatch { cursor, rows } => "cursor tracks ${cursor} rows but ${rows} were given"
+        .NoMatch => "no row matched"
+        .ExpectedList { actual } => "expected row list, found ${ValueType.name(actual)}"
+        .Path(error) => DataPathError.message(error)
+    }
+}
+
+/// Resolves a row list at `path` inside a parsed `DataValue` document.
+pub fn rows_at(root: DataValue, path: DataPath) -> Vec<DataValue> fails { RowSelectionError } {
+    let value = try {
+        DataPath.extract(path, root)?
+    } catch {
+        e => { fail RowSelectionError.Path(e) }
+    }
+    match value {
+        .List(rows) => rows
+        other => { fail RowSelectionError.ExpectedList { actual: other.value_type() } }
+    }
+}
+
+/// A selection over `len` rows with deterministic edge handling.
+@derive(Copy, Eq, Show)
+pub struct RowCursor {
+    pub len: u64
+    pub selected: Option<u64>
+    pub edge: EdgeBehavior
+}
+
+pub fn RowCursor.new(len: u64, edge: EdgeBehavior) -> RowCursor {
+    RowCursor { len, selected: .None, edge }
+}
+
+pub fn RowCursor.is_empty(c: RowCursor) -> bool {
+    c.len == 0u64
+}
+
+pub fn RowCursor.clear(mut c: RowCursor) -> RowCursor {
+    c.selected = .None
+    c
+}
+
+/// Updates the row count after a refresh, keeping the selected index when
+/// still valid, clamping to the last row otherwise, and clearing when empty.
+pub fn RowCursor.set_len(mut c: RowCursor, len: u64) -> RowCursor {
+    c.len = len
+    match (c.selected, len) {
+        (_, 0u64) => { c.selected = .None }
+        (.None, _) => { c.selected = .None }
+        (.Some(index), _) => {
+            let last = len - 1u64
+            c.selected = if index > last { .Some(last) } else { .Some(index) }
+        }
+    }
+    c
+}
+
+pub fn RowCursor.navigate(mut c: RowCursor, navigation: RowNavigation) -> u64 fails { RowSelectionError } {
+    if c.len == 0u64 { fail RowSelectionError.Empty }
+    let last = c.len - 1u64
+    let wrap = match c.edge {
+        .Wrap => true
+        .Stop => false
+    }
+    let index: u64 = 0u64
+    match (navigation, c.selected) {
+        (.First, _) => { index = 0u64 }
+        (.Next, .None) => { index = 0u64 }
+        (.Last, _) => { index = last }
+        (.Previous, .None) => { index = last }
+        (.Next, .Some(current)) => {
+            if current >= last {
+                index = if wrap { 0u64 } else { last }
+            } else {
+                index = current + 1u64
+            }
+        }
+        (.Previous, .Some(current)) => {
+            if current == 0u64 {
+                index = if wrap { last } else { 0u64 }
+            } else {
+                index = current - 1u64
+            }
+        }
+        (.Index(requested), _) => {
+            if requested > last {
+                fail RowSelectionError.IndexOutOfRange { index: requested, len: c.len }
+            }
+            index = requested
+        }
+    }
+    c.selected = .Some(index)
+    index
+}
+
+/// Selects the first row whose value at `key` equals `expected` exactly.
+pub fn RowCursor.select_where(mut c: RowCursor, rows: Vec<DataValue>, key: DataPath, expected: DataValue) -> u64 fails { RowSelectionError } {
+    if rows.len() != c.len {
+        fail RowSelectionError.LengthMismatch { cursor: c.len, rows: rows.len() }
+    }
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let matched: bool = try {
+            let value = DataPath.extract(key.clone(), rows[i].clone())?
+            value == expected
+        } catch {
+            _ => false
+        }
+        if matched {
+            found = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    match found {
+        .Some(index) => {
+            c.selected = .Some(index)
+            index
+        }
+        .None => { fail RowSelectionError.NoMatch }
+    }
+}
+
+pub fn RowCursor.current_index(c: RowCursor) -> Option<u64> {
+    match c.selected {
+        .Some(index) => if index < c.len { .Some(index) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn RowCursor.current(c: RowCursor, rows: Vec<DataValue>) -> Option<DataValue> {
+    match RowCursor.current_index(c) {
+        .Some(index) => {
+            match rows.get_view(index) {
+                .Some(row) => .Some(row.to_owned())
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}

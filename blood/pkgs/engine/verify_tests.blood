@@ -1,0 +1,692 @@
+namespace freemix.engine
+
+// ---------------------------------------------------------------------------
+// verify.Model 1: bounded edit history + live ops + padlock on the real
+// reducer. The model state is a compact (Hash-able) summary; each step
+// reconstructs a real ShowState at that depth and runs the real `step` to
+// check the refusal/live/history invariants on actual transitions.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv enum VHistAct { Edit, Live, Undo, Redo, ToggleLock, Rename4 }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct VHistState {
+    pub depth: u64
+    pub redo: bool
+    pub locked: bool
+    pub broken: bool
+}
+
+@derive(Copy)
+priv struct VHistModel {}
+
+priv fn v_input3() -> freemix.types.InputId { freemix.switcher.input(3) }
+priv fn v_input4() -> freemix.types.InputId { freemix.switcher.input(4) }
+
+priv fn v_hist_reconstruct(state: VHistState) -> ShowState {
+    let show = ShowState.demo()
+    let total = state.depth + if state.redo { 1u64 } else { 0u64 }
+    let i: u64 = 0
+    while i < total {
+        let out = step(show, .RenameInput { input: v_input4(), name: "H${i}".clone() })
+        show = out.show
+        i += 1
+    }
+    if state.redo {
+        let out = step(show, .Undo { expected_edit: .None })
+        show = out.show
+    }
+    if state.locked {
+        let out = step(show, .SetEditLock { scope: .Project, locked: true })
+        show = out.show
+    }
+    show
+}
+
+priv fn v_hist_command(state: VHistState, action: VHistAct) -> EngineCommand {
+    match action {
+        .Edit => .RenameInput {
+            input: v_input4()
+            name: "H${state.depth + if state.redo { 1u64 } else { 0u64 }}".clone()
+        }
+        .Live => .SelectPreview { input: v_input3() }
+        .Undo => .Undo { expected_edit: .None }
+        .Redo => .Redo { expected_edit: .None }
+        .ToggleLock => .SetEditLock { scope: .Project, locked: !state.locked }
+        .Rename4 => .RenameInput { input: v_input4(), name: "R${state.depth}".clone() }
+    }
+}
+
+priv fn v_hist_should_refuse(state: VHistState, action: VHistAct) -> bool {
+    match action {
+        .Live | .ToggleLock => false
+        .Edit | .Rename4 => state.locked
+        .Undo => state.locked || state.depth == 0
+        .Redo => state.locked || !state.redo
+    }
+}
+
+impl verify.Model<VHistState, VHistAct> for VHistModel {
+    fn init(_m: Self, mut out: Vec<VHistState>) {
+        out.push(VHistState { depth: 0, redo: false, locked: false, broken: false })
+    }
+    fn actions(_m: Self, _s: VHistState, mut out: Vec<VHistAct>) {
+        out.push(.Edit)
+        out.push(.Live)
+        out.push(.Undo)
+        out.push(.Redo)
+        out.push(.ToggleLock)
+        out.push(.Rename4)
+    }
+    fn step(_m: Self, s: VHistState, a: VHistAct) -> Option<VHistState> {
+        let before = v_hist_reconstruct(s)
+        let before_depth = before.history.undo.len()
+        let before_redo = before.history.redo.len()
+        let out = step(before.clone(), v_hist_command(s, a))
+        let expect_refuse = v_hist_should_refuse(s, a)
+        let broken = s.broken
+        if expect_refuse {
+            if out.outcome is .Some(_) { broken = true }
+            if out.rejection is .None { broken = true }
+            if out.show != before { broken = true }
+        } else {
+            if out.outcome is .None { broken = true }
+        }
+        if out.events.len() > 0 && expect_refuse { broken = true }
+        let next_depth = out.show.history.undo.len()
+        let next_redo_len = out.show.history.redo.len()
+        if next_depth > MAX_EDIT_HISTORY || next_redo_len > MAX_EDIT_HISTORY { broken = true }
+        let next_redo = next_redo_len > 0
+        match a {
+            .Live | .ToggleLock => {
+                if next_depth != before_depth || next_redo_len != before_redo { broken = true }
+            }
+            .Edit | .Rename4 => {
+                if !expect_refuse {
+                    if next_redo { broken = true }
+                    if next_depth > before_depth + 1 { broken = true }
+                }
+            }
+            .Undo => {
+                if !expect_refuse && (next_depth + 1 != before_depth || next_redo_len != before_redo + 1) {
+                    broken = true
+                }
+            }
+            .Redo => {
+                if !expect_refuse && (next_depth != before_depth + 1 || next_redo_len + 1 != before_redo) {
+                    broken = true
+                }
+            }
+        }
+        Option.Some(VHistState {
+            depth: next_depth
+            redo: next_redo
+            locked: out.show.project_locked
+            broken
+        })
+    }
+    fn check(_m: Self, s: VHistState, mut broken: Vec<verify.FailureId>) {
+        if s.broken {
+            broken.push(verify.FailureId.in_suite(
+                "engine-history",
+                "reducer",
+                verify.FailureKind.Custom("history-refusal-or-live-invariant"),
+            ))
+        }
+        if s.depth > MAX_EDIT_HISTORY {
+            broken.push(verify.FailureId.in_suite(
+                "engine-history",
+                "bound",
+                verify.FailureKind.Custom("history-depth-over-100"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<VHistAct> for VHistModel {
+    fn action_name(_m: Self, a: VHistAct) -> str {
+        match a {
+            .Edit => "edit"
+            .Live => "live"
+            .Undo => "undo"
+            .Redo => "redo"
+            .ToggleLock => "toggle_lock"
+            .Rename4 => "rename4"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// verify.Model 2: terminal lifecycle phases never transition again.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv enum VLifeAct { RealizeA, RealizeB, Fail, Supersede, BeginNew }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct VLifeState {
+    pub phase: u8
+    pub realized: u8
+    pub revision: u64
+    pub broken: bool
+}
+
+@derive(Copy)
+priv struct VLifeModel {}
+
+priv fn v_life_runtime_at(state: VLifeState) -> EngineRuntime {
+    let runtime = EngineRuntime.new()
+    if state.phase == 0 {
+        let lc: freemix.command.Lifecycle<EngineDomain, str> =
+            freemix.command.Lifecycle.new(freemix.command.Revision.new(state.revision))
+        runtime.lifecycle = .Some(lc)
+        return runtime
+    }
+    if state.phase == 1 {
+        let lc: freemix.command.Lifecycle<EngineDomain, str> =
+            freemix.command.Lifecycle.new(freemix.command.Revision.new(state.revision))
+        try { lc.begin_preparing()? } catch { _ => {} }
+        runtime.lifecycle = .Some(lc)
+        return runtime
+    }
+    let events = runtime_begin(
+        mut runtime,
+        state.revision,
+        [EngineDomain.Switcher, EngineDomain.Audio].to_vec(),
+        0,
+    )
+    let _ = events
+    if (state.realized & 1) == 1 {
+        let _ = runtime_realize(mut runtime, .Switcher, 1)
+    }
+    if (state.realized & 2) == 2 {
+        let _ = runtime_realize(mut runtime, .Audio, 1)
+    }
+    if state.phase == 4 {
+        let _ = runtime_fail(mut runtime, "f".clone(), .RolledBack)
+    }
+    if state.phase == 5 {
+        let _ = runtime_supersede(mut runtime, state.revision + 1)
+    }
+    runtime
+}
+
+priv fn v_life_phase_code(runtime: EngineRuntime) -> u8 {
+    match runtime_phase(runtime) {
+        .Some(.Accepted) => 0
+        .Some(.Preparing) => 1
+        .Some(.Scheduled) => 2
+        .Some(.Realized) => 3
+        .Some(.Failed) => 4
+        .Some(.Superseded) => 5
+        .None => 0
+    }
+}
+
+priv fn v_life_realized_mask(runtime: EngineRuntime) -> u8 {
+    let mask: u8 = 0
+    match runtime.snapshot {
+        .Some(snap) => {
+            for domain in snap.realized {
+                match domain {
+                    .Switcher => mask = mask | 1
+                    .Audio => mask = mask | 2
+                    _ => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    mask
+}
+
+priv fn v_life_step(s: VLifeState, a: VLifeAct) -> Option<VLifeState> {
+    let runtime = v_life_runtime_at(s)
+    let old_phase = s.phase
+    let terminal = old_phase >= 3
+    let emitted: Vec<EngineRuntimeEvent> = match a {
+        .RealizeA => runtime_realize(mut runtime, .Switcher, 1)
+        .RealizeB => runtime_realize(mut runtime, .Audio, 1)
+        .Fail => runtime_fail(mut runtime, "x".clone(), .RolledBack)
+        .Supersede => runtime_supersede(mut runtime, s.revision + 1)
+        .BeginNew => runtime_begin(mut runtime, s.revision + 1, [EngineDomain.Switcher].to_vec(), 0)
+    }
+    let new_phase = v_life_phase_code(runtime)
+    let new_mask = v_life_realized_mask(runtime)
+    let broken = s.broken
+    match a {
+        .BeginNew => {
+            if new_phase != 2 { broken = true }
+        }
+        _ => {
+            if terminal {
+                if new_phase != old_phase { broken = true }
+                if emitted.len() != 0 { broken = true }
+                if new_mask != s.realized { broken = true }
+            }
+        }
+    }
+    let next_revision = if a == .BeginNew {
+        if s.revision < 2 { s.revision + 1 } else { 2 }
+    } else {
+        s.revision
+    }
+    Option.Some(VLifeState {
+        phase: new_phase
+        realized: new_mask
+        revision: next_revision
+        broken
+    })
+}
+
+impl verify.Model<VLifeState, VLifeAct> for VLifeModel {
+    fn init(_m: Self, mut out: Vec<VLifeState>) {
+        out.push(VLifeState { phase: 0, realized: 0, revision: 1, broken: false })
+    }
+    fn actions(_m: Self, _s: VLifeState, mut out: Vec<VLifeAct>) {
+        out.push(.RealizeA)
+        out.push(.RealizeB)
+        out.push(.Fail)
+        out.push(.Supersede)
+        out.push(.BeginNew)
+    }
+    fn step(_m: Self, s: VLifeState, a: VLifeAct) -> Option<VLifeState> {
+        v_life_step(s, a)
+    }
+    fn check(_m: Self, s: VLifeState, mut broken: Vec<verify.FailureId>) {
+        if s.broken {
+            broken.push(verify.FailureId.in_suite(
+                "engine-lifecycle",
+                "terminal",
+                verify.FailureKind.Custom("terminal-phase-transitioned"),
+            ))
+        }
+        if s.phase > 5 {
+            broken.push(verify.FailureId.in_suite(
+                "engine-lifecycle",
+                "phase",
+                verify.FailureKind.Custom("phase-out-of-range"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<VLifeAct> for VLifeModel {
+    fn action_name(_m: Self, a: VLifeAct) -> str {
+        match a {
+            .RealizeA => "realize_switcher"
+            .RealizeB => "realize_audio"
+            .Fail => "fail"
+            .Supersede => "supersede"
+            .BeginNew => "begin_new_revision"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// verify.Model 3: input padlock blocks forbidden edits but not live switching.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv enum VLockAct { Rename3, Remove3, Grade3, Pause3, Switch3, ToggleInput, ToggleProject, Rename4 }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct VLockState {
+    pub input_locked: bool
+    pub project_locked: bool
+    pub broken: bool
+}
+
+@derive(Copy)
+priv struct VLockModel {}
+
+priv fn v_lock_show(state: VLockState) -> ShowState {
+    let show = ShowState.demo()
+    if state.input_locked {
+        let out = step(show, .SetEditLock { scope: .Input(v_input3()), locked: true })
+        show = out.show
+    }
+    if state.project_locked {
+        let out = step(show, .SetEditLock { scope: .Project, locked: true })
+        show = out.show
+    }
+    show
+}
+
+impl verify.Model<VLockState, VLockAct> for VLockModel {
+    fn init(_m: Self, mut out: Vec<VLockState>) {
+        out.push(VLockState { input_locked: false, project_locked: false, broken: false })
+    }
+    fn actions(_m: Self, _s: VLockState, mut out: Vec<VLockAct>) {
+        out.push(.Rename3)
+        out.push(.Remove3)
+        out.push(.Grade3)
+        out.push(.Pause3)
+        out.push(.Switch3)
+        out.push(.ToggleInput)
+        out.push(.ToggleProject)
+        out.push(.Rename4)
+    }
+    fn step(_m: Self, s: VLockState, a: VLockAct) -> Option<VLockState> {
+        let before = v_lock_show(s)
+        let command: EngineCommand = match a {
+            .Rename3 => .RenameInput { input: v_input3(), name: "Locked".clone() }
+            .Remove3 => .RemoveInput { input: v_input3() }
+            .Grade3 => .Grade { target: .Input(v_input3()), edit: .ApplyPreset { preset: "warm".clone() } }
+            .Pause3 => .SetInputLifecycle { edit: .SetPaused { input: v_input3(), paused: true } }
+            .Switch3 => .SelectPreview { input: v_input3() }
+            .ToggleInput => .SetEditLock { scope: .Input(v_input3()), locked: !s.input_locked }
+            .ToggleProject => .SetEditLock { scope: .Project, locked: !s.project_locked }
+            .Rename4 => .RenameInput { input: v_input4(), name: "Free".clone() }
+        }
+        let out = step(before.clone(), command)
+        let expect_refuse = match a {
+            .Switch3 | .ToggleInput | .ToggleProject => false
+            .Rename4 => s.project_locked
+            .Rename3 | .Remove3 | .Grade3 | .Pause3 => s.project_locked || s.input_locked
+        }
+        let broken = s.broken
+        if expect_refuse {
+            if out.outcome is .Some(_) { broken = true }
+            if out.show != before { broken = true }
+            if out.rejection is .None { broken = true }
+        } else {
+            if out.outcome is .None { broken = true }
+        }
+        let next_locked = match out.show.input_by_id(v_input3()) {
+            .Some(value) => value.locked
+            .None => s.input_locked
+        }
+        Option.Some(VLockState {
+            input_locked: next_locked
+            project_locked: out.show.project_locked
+            broken
+        })
+    }
+    fn check(_m: Self, s: VLockState, mut broken: Vec<verify.FailureId>) {
+        if s.broken {
+            broken.push(verify.FailureId.in_suite(
+                "engine-padlock",
+                "lock",
+                verify.FailureKind.Custom("padlock-invariant"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<VLockAct> for VLockModel {
+    fn action_name(_m: Self, a: VLockAct) -> str {
+        match a {
+            .Rename3 => "rename3"
+            .Remove3 => "remove3"
+            .Grade3 => "grade3"
+            .Pause3 => "pause3"
+            .Switch3 => "switch3"
+            .ToggleInput => "toggle_input_lock"
+            .ToggleProject => "toggle_project_lock"
+            .Rename4 => "rename4"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// verify.Model 4: self-triggering cue stays inside the per-tick budget.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv enum VBudgetAct { GoSelf, TickSelf }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct VBudgetState {
+    pub rounds: u8
+    pub max_used: u64
+    pub broken: bool
+}
+
+@derive(Copy)
+priv struct VBudgetModel {}
+
+priv fn v_budget_show() -> ShowState {
+    let s = ShowState.demo()
+    let steps = [
+        freemix.automation.CueStep.Action(.CueGo { cue: freemix.types.CueId { value: 1 } }),
+    ].to_vec()
+    let cue = freemix.automation.StackCue.new(1, "Loop", steps, false)
+    let out = step(s, .SetCueList { list: 1, cues: [cue.clone()].to_vec() })
+    out.show
+}
+
+priv fn v_budget_has_event(events: Vec<EngineEvent>) -> bool {
+    for event in events {
+        match event {
+            .CueBudgetExhausted { .. } => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+impl verify.Model<VBudgetState, VBudgetAct> for VBudgetModel {
+    fn init(_m: Self, mut out: Vec<VBudgetState>) {
+        out.push(VBudgetState { rounds: 0, max_used: 0, broken: false })
+    }
+    fn actions(_m: Self, _s: VBudgetState, mut out: Vec<VBudgetAct>) {
+        out.push(.GoSelf)
+        out.push(.TickSelf)
+    }
+    fn step(_m: Self, s: VBudgetState, a: VBudgetAct) -> Option<VBudgetState> {
+        let show = v_budget_show()
+        let broken = s.broken
+        let used: u64 = 0
+        match a {
+            .GoSelf => {
+                let out = step(show, .CueControl { list: 1, operation: .Go { cue: .None }, frame: 0 })
+                used = out.show.action_budget_used
+                if out.outcome is .None { broken = true }
+                if used > MAX_AUTOMATION_ACTIONS_PER_TICK { broken = true }
+                if used >= MAX_AUTOMATION_ACTIONS_PER_TICK && !v_budget_has_event(out.events) {
+                    broken = true
+                }
+            }
+            .TickSelf => {
+                let armed = step(show, .CueControl {
+                    list: 1
+                    operation: .Arm { cue: .Some(1), due_frame: 1 }
+                    frame: 0
+                })
+                if armed.outcome is .None { broken = true }
+                let ticked = tick_frame(armed.show, EngineRuntime.new(), 1, 33)
+                used = ticked.show.action_budget_used
+                if used > MAX_AUTOMATION_ACTIONS_PER_TICK { broken = true }
+                if used >= MAX_AUTOMATION_ACTIONS_PER_TICK && !v_budget_has_event(ticked.events) {
+                    broken = true
+                }
+            }
+        }
+        let max_used = if used > s.max_used { used } else { s.max_used }
+        if max_used > MAX_AUTOMATION_ACTIONS_PER_TICK { broken = true }
+        let next_rounds = if s.rounds < 3 { s.rounds + 1 } else { 3 }
+        Option.Some(VBudgetState { rounds: next_rounds, max_used, broken })
+    }
+    fn check(_m: Self, s: VBudgetState, mut broken: Vec<verify.FailureId>) {
+        if s.broken {
+            broken.push(verify.FailureId.in_suite(
+                "engine-budget",
+                "budget",
+                verify.FailureKind.Custom("runaway-action-budget"),
+            ))
+        }
+        if s.max_used > MAX_AUTOMATION_ACTIONS_PER_TICK {
+            broken.push(verify.FailureId.in_suite(
+                "engine-budget",
+                "bound",
+                verify.FailureKind.Custom("actions-over-per-tick-budget"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<VBudgetAct> for VBudgetModel {
+    fn action_name(_m: Self, a: VBudgetAct) -> str {
+        match a {
+            .GoSelf => "go_self_cue"
+            .TickSelf => "tick_self_cue"
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model tests.
+// ---------------------------------------------------------------------------
+
+test "verify: history bound, refusals and live operations" {
+    let sp = verify.spec<VHistModel, VHistState, VHistAct>(VHistModel {})
+    let report = sp.try_explore(.{ name: "engine-history", max_states: .Some(100_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+test "verify: terminal lifecycle phases never transition" {
+    let sp = verify.spec<VLifeModel, VLifeState, VLifeAct>(VLifeModel {})
+    let report = sp.try_explore(.{ name: "engine-lifecycle", max_states: .Some(10_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+test "verify: padlock blocks forbidden edits but never live switching" {
+    let sp = verify.spec<VLockModel, VLockState, VLockAct>(VLockModel {})
+    let report = sp.try_explore(.{ name: "engine-padlock", max_states: .Some(10_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+test "verify: self-triggering cue budget is bounded" {
+    let sp = verify.spec<VBudgetModel, VBudgetState, VBudgetAct>(VBudgetModel {})
+    let report = sp.try_explore(.{ name: "engine-budget", max_states: .Some(10_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+// ---------------------------------------------------------------------------
+// Random command sequences through the real authority/reducer.
+// ---------------------------------------------------------------------------
+
+priv fn v_random_command(mut t: std.Tape, index: u64) -> EngineCommand {
+    match t.uint_span(0, 17) {
+        0 => .SelectPreview { input: freemix.types.InputId { value: t.uint_span(1, 4) } }
+        1 => .Cut
+        2 => .Fade { duration_frames: t.uint_span(1, 5).to_u32() }
+        3 => .TakeInput { input: freemix.types.InputId { value: t.uint_span(1, 4) } }
+        4 => .RenameInput { input: v_input4(), name: "R${index}".clone() }
+        5 => .Undo { expected_edit: .None }
+        6 => .Redo { expected_edit: .None }
+        7 => .SetEditLock { scope: .Input(v_input3()), locked: t.uint_span(0, 1) == 1 }
+        8 => .SetStripGain { input: freemix.types.InputId { value: 1 }, gain_millidb: -t.uint_span(0, 6_000).to_i64() }
+        9 => .TakeOverlay { channel: t.uint_span(1, 3).to_u8(), source: freemix.types.InputId { value: 3 } }
+        10 => .OverlayOff { channel: t.uint_span(1, 3).to_u8() }
+        11 => .QueueOverlay { channel: 1, source: freemix.types.InputId { value: 4 } }
+        12 => .SetMasterMute { muted: t.uint_span(0, 1) == 1 }
+        13 => .SetTransitionDuration { duration_frames: t.uint_span(1, 8).to_u32() }
+        14 => .ControlClock { name: "clock".clone(), operation: .Reset }
+        15 => .SetInputLifecycle { edit: .SetPaused { input: v_input3(), paused: t.uint_span(0, 1) == 1 } }
+        16 => .SetEditLock { scope: .Project, locked: t.uint_span(0, 1) == 1 }
+        _ => .SetStripMute { input: freemix.types.InputId { value: 1 }, muted: t.uint_span(0, 1) == 1 }
+    }
+}
+
+test "random command sequences preserve switcher invariants and monotonic revision" (seed: u64, mut t: std.Tape) {
+    for trial in 0..8u64 {
+        let authority = new_authority(ShowState.demo(), freemix.command.StateEpoch.new(1))
+        for i in 0..80u64 {
+            let command = v_random_command(mut t, i)
+            let before_show = authority_show(authority)
+            let before_rev = authority_revision(authority)
+            let before_depth = before_show.history.undo.len()
+            let before_redo = before_show.history.redo.len()
+            let env = freemix.command.CommandEnvelope.new(
+                freemix.command.CommandId.new("r-${trial}-${i}"),
+                freemix.command.IdempotencyKey.new("r-${trial}-${i}"),
+                command,
+            )
+            let outcome = apply(mut authority, env, 0)
+            let next_rev = authority_revision(authority)
+            assert next_rev >= before_rev
+            assert next_rev <= before_rev + 1
+            let outcome_accepted = match outcome.receipt {
+                .Accepted { .. } => true
+                .Rejected { .. } => false
+            }
+            if outcome_accepted {
+                assert next_rev == before_rev + 1
+            } else {
+                assert next_rev == before_rev
+                assert outcome.events.len() == 0
+                let after_refused = authority_show(authority)
+                assert after_refused == before_show
+            }
+            let show = authority_show(authority)
+            assert freemix.switcher.invariant_violations(show.switcher.clone()).len() == 0
+            assert show.history.undo.len() <= MAX_EDIT_HISTORY
+            assert show.history.redo.len() <= MAX_EDIT_HISTORY
+            if outcome_accepted == false {
+                assert show.history.undo.len() == before_depth
+                assert show.history.redo.len() == before_redo
+            }
+        }
+    }
+}
+
+test "random refused commands never mutate state or history" (seed: u64, mut t: std.Tape) {
+    let show = ShowState.demo()
+    for i in 0..40u64 {
+        let choice = t.uint_span(0, 6)
+        let fields_empty: Vec<freemix.titles.FieldUpdate> = []
+        let command: EngineCommand = match choice {
+            0 => .RemoveInput { input: freemix.types.InputId { value: 1 } }
+            1 => .RemoveInput { input: freemix.types.InputId { value: 2 } }
+            2 => .RenameInput { input: v_input4(), name: "Camera 1".clone() }
+            3 => .SelectPreview { input: freemix.types.InputId { value: 99 } }
+            4 => .CueControl { list: 77, operation: .Go { cue: .None }, frame: 0 }
+            5 => .SetTitleFields {
+                input: freemix.types.InputId { value: 4 }
+                expected_revision: 0
+                fields: fields_empty
+            }
+            _ => .Grade { target: .Input(freemix.types.InputId { value: 44 }), edit: .ApplyPreset { preset: "warm".clone() } }
+        }
+        let out = step(show.clone(), command)
+        if out.outcome is .None {
+            assert out.show == show
+            assert out.events.len() == 0
+            assert out.show.history.undo.len() == 0
+            assert out.show.history.redo.len() == 0
+        }
+        let _ = i
+    }
+}
+
+test "duplicate idempotency keys never emit events or bump revision under random commands" (seed: u64, mut t: std.Tape) {
+    for _ in 0..16u64 {
+        let authority = new_authority(ShowState.demo(), freemix.command.StateEpoch.new(2))
+        let command = v_random_command(mut t, 0)
+        let env = freemix.command.CommandEnvelope.new(
+            freemix.command.CommandId.new("dup-0"),
+            freemix.command.IdempotencyKey.new("dup-key"),
+            command.clone(),
+        )
+        let first = apply(mut authority, env, 0)
+        let after_first_show = authority_show(authority)
+        let after_first_rev = authority_revision(authority)
+        let after_first_seq = authority_event_sequence(authority)
+        let other = v_random_command(mut t, 1)
+        let duplicate_env = freemix.command.CommandEnvelope.new(
+            freemix.command.CommandId.new("dup-1"),
+            freemix.command.IdempotencyKey.new("dup-key"),
+            other,
+        )
+        let replay = apply(mut authority, duplicate_env, 0)
+        assert replay.replayed
+        assert replay.receipt == first.receipt
+        assert replay.events.len() == 0
+        assert authority_revision(authority) == after_first_rev
+        assert authority_event_sequence(authority) == after_first_seq
+        assert authority_show(authority) == after_first_show
+    }
+}

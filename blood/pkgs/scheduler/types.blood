@@ -1,0 +1,32 @@
+/// Frame, action, and plan generation counters plus frame deadlines.
+namespace freemix.scheduler
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct FrameNumber {
+    pub value: u64,
+}
+
+pub fn FrameNumber.new(value: u64) -> FrameNumber { FrameNumber { value } }
+pub fn FrameNumber.get(f: FrameNumber) -> u64 { f.value }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ActionId {
+    pub value: u64,
+}
+
+pub fn ActionId.new(value: u64) -> ActionId { ActionId { value } }
+pub fn ActionId.get(a: ActionId) -> u64 { a.value }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct PlanGeneration {
+    pub value: u64,
+}
+
+pub fn PlanGeneration.new(value: u64) -> PlanGeneration { PlanGeneration { value } }
+pub fn PlanGeneration.get(g: PlanGeneration) -> u64 { g.value }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct FrameDeadline {
+    pub frame: FrameNumber
+    pub at_ns: u64,
+}

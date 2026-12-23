@@ -1,0 +1,102 @@
+/// Keyframes, tracks, and exact sampling.
+namespace freemix.animation
+
+/// A keyframe; `easing` shapes the interval towards the next keyframe.
+@derive(Copy, Eq, Show)
+pub struct Keyframe<V> {
+    pub frame: u32
+    pub value: V
+    pub easing: Easing
+}
+
+pub fn Keyframe.new<V: Copy>(frame: u32, value: V, easing: Easing) -> Keyframe<V> {
+    Keyframe { frame, value, easing }
+}
+
+/// Samples `keys` (strictly increasing frames) at a whole frame.
+pub fn sample_frame<V: Animatable + Copy>(keys: [Keyframe<V>], frame: u32) -> Option<V> {
+    sample(keys, ClipPosition.frame(frame))
+}
+
+/// Samples `keys` at an exact rational position.
+pub fn sample<V: Animatable + Copy>(keys: [Keyframe<V>], at: ClipPosition) -> Option<V> {
+    sample_keys(keys, at)
+}
+
+priv fn sample_keys<V: Animatable + Copy>(keys: [Keyframe<V>], at: ClipPosition) -> Option<V> {
+    if keys.len() == 0 {
+        return Option.None
+    }
+    let first = keys[0]
+    if at.at_or_before(first.frame) {
+        return Option.Some(first.value)
+    }
+    let i: u64 = 0
+    while i + 1 < keys.len() {
+        let from = keys[i]
+        let to = keys[i + 1]
+        if at.before(to.frame) {
+            let progress = progress_between(at, from.frame, to.frame)
+            return Option.Some(Animatable.ease(from.value, to.value, from.easing.apply(progress)))
+        }
+        i += 1
+    }
+    Option.Some(keys[keys.len() - 1].value)
+}
+
+priv fn progress_between(at: ClipPosition, from: u32, to: u32) -> u32 {
+    let denominator = at.denominator()
+    let elapsed = at.numerator().sub(bi_u64(from.to_u64()).mul(denominator.clone()))
+    let duration = bi_u64(to.saturating_sub(from).to_u64()).mul(denominator)
+    if duration.is_zero() || elapsed >= duration {
+        return EASE_ONE
+    }
+    let q = bdiv(elapsed.mul(bi_u64(65_536)), duration)
+    let n = try { q.to_u64_checked()? } catch { std.Overflow {} => return EASE_ONE }
+    if n > 65_536 { EASE_ONE } else { n.to_u32() }
+}
+
+/// Which half of a clip a track animates.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum Phase {
+    In
+    Out
+}
+
+/// Identifies a track: one property of one target in one phase.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct TrackKey<T> {
+    pub target: T
+    pub phase: Phase
+    pub property: Property,
+}
+
+pub fn TrackKey.new<T: Copy>(target: T, phase: Phase, property: Property) -> TrackKey<T> {
+    TrackKey { target, phase, property }
+}
+
+/// One animated property of one target in one phase.
+@derive(Eq, Show)
+pub struct Track<T> {
+    pub key: TrackKey<T>
+    pub keys: Vec<Keyframe<Value>>
+}
+
+pub fn Track.new<T: Copy>(key: TrackKey<T>, keys: Vec<Keyframe<Value>>) -> Track<T> {
+    Track { key, keys: keys.clone() }
+}
+
+/// The raw sample at `at`, before clamping to the property range.
+pub fn Track.sample<T: Copy + Ord>(track: Track<T>, at: ClipPosition) -> Option<Value> {
+    sample_keys<Value>(track.keys.view_of(), at)
+}
+
+/// The index of the keyframe at exactly `frame`.
+pub fn Track.key_index<T>(track: Track<T>, frame: u32) -> Option<u64> {
+    let i: u64 = 0
+    while i < track.keys.len() {
+        if track.keys[i].frame == frame { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}

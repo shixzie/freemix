@@ -1,0 +1,84 @@
+namespace freemix.protocol
+
+/// The only protocol accepted by a current-development client or server.
+pub const PROTOCOL_MAJOR: u16 = 2
+pub const PROTOCOL_MINOR: u16 = 197
+pub const CURRENT_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion {
+    major: PROTOCOL_MAJOR,
+    minor: PROTOCOL_MINOR,
+}
+
+/// A wire protocol version. Current development accepts exactly one version
+/// ([`CURRENT_PROTOCOL_VERSION`]) and rejects every other one.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ProtocolVersion {
+    pub major: u16,
+    pub minor: u16,
+}
+
+pub fn ProtocolVersion.new(major: u16, minor: u16) -> ProtocolVersion {
+    ProtocolVersion { major, minor }
+}
+
+pub fn ProtocolVersion.is_current(v: ProtocolVersion) -> bool {
+    v.major == PROTOCOL_MAJOR && v.minor == PROTOCOL_MINOR
+}
+
+pub fn ProtocolVersion.text(v: ProtocolVersion) -> str {
+    "${v.major}.${v.minor}"
+}
+
+/// Parses a canonical `major.minor` decimal version.
+pub fn ProtocolVersion.parse(text: str) -> Option<ProtocolVersion> {
+    let dot = match find_byte(text, '.') {
+        .Some(index) => index,
+        .None => return .None,
+    }
+    let after = dot + 1
+    if after >= text.len() || find_byte_from(text, '.', after) is .Some(_) {
+        return .None
+    }
+    let major_text = text[0..dot]
+    let minor_text = text[after..text.len()]
+    let major = match parse_canonical_u16(major_text) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let minor = match parse_canonical_u16(minor_text) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    .Some(ProtocolVersion { major, minor })
+}
+
+priv fn parse_canonical_u16(text: str) -> Option<u16> {
+    if text.len() == 0 || text.len() > 5 {
+        return .None
+    }
+    if text.len() > 1 && std.text.byte(text, 0) == '0' {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let byte = std.text.byte(text, i)
+        if byte < '0' || byte > '9' {
+            return .None
+        }
+        value = value * 10 + (byte - '0').to_u64()
+    }
+    if value > 65_535 {
+        return .None
+    }
+    .Some(value.to_u16())
+}
+
+/// Accepts exactly the current protocol version; every mismatch is a typed
+/// refusal with no migration path.
+pub fn check_protocol_version(requested: ProtocolVersion) -> () fails { WireError } {
+    if !requested.is_current() {
+        fail WireError.UnsupportedVersion {
+            requested,
+            expected: CURRENT_PROTOCOL_VERSION,
+        }
+    }
+}

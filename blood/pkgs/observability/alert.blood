@@ -1,0 +1,268 @@
+/// Threshold alert policy, hysteresis, operator selection, and edge state.
+namespace freemix.observability
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ThresholdDirection {
+    Above
+    Below
+}
+
+/// Comparison operator used on the firing side of a threshold policy.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ThresholdOp {
+    Gt
+    Gte
+    Lt
+    Lte
+}
+
+pub fn ThresholdOp.direction(op: ThresholdOp) -> ThresholdDirection {
+    match op {
+        ThresholdOp.Gt | ThresholdOp.Gte => ThresholdDirection.Above,
+        ThresholdOp.Lt | ThresholdOp.Lte => ThresholdDirection.Below,
+    }
+}
+
+pub fn ThresholdOp.as_str(op: ThresholdOp) -> str {
+    match op {
+        ThresholdOp.Gt => "gt",
+        ThresholdOp.Gte => "gte",
+        ThresholdOp.Lt => "lt",
+        ThresholdOp.Lte => "lte",
+    }
+}
+
+/// Trigger and clear thresholds separated by a required hysteresis band.
+@derive(Copy, Show)
+pub struct AlertPolicy {
+    pub direction: ThresholdDirection,
+    pub op: ThresholdOp,
+    pub trigger: f64,
+    pub clear: f64,
+    pub clear_for_ns: u64,
+}
+
+pub fn AlertPolicy.new(
+    direction: ThresholdDirection,
+    trigger: f64,
+    clear: f64,
+) -> AlertPolicy fails { AlertPolicyError } {
+    let op = match direction {
+        ThresholdDirection.Above => ThresholdOp.Gte,
+        ThresholdDirection.Below => ThresholdOp.Lte,
+    }
+    AlertPolicy.with_op(op, trigger, clear)?
+}
+
+/// Builds a policy with an explicit comparison operator (gt/gte/lt/lte).
+pub fn AlertPolicy.with_op(
+    op: ThresholdOp,
+    trigger: f64,
+    clear: f64,
+) -> AlertPolicy fails { AlertPolicyError } {
+    if !std.f64.is_finite(trigger) || !std.f64.is_finite(clear) {
+        fail AlertPolicyError.NonFinite
+    }
+    let direction = ThresholdOp.direction(op)
+    let valid = match direction {
+        ThresholdDirection.Above => clear < trigger,
+        ThresholdDirection.Below => clear > trigger,
+    }
+    if !valid { fail AlertPolicyError.InvalidHysteresis }
+    AlertPolicy {
+        direction: direction,
+        op: op,
+        trigger: trigger,
+        clear: clear,
+        clear_for_ns: 0,
+    }
+}
+
+/// Sets the sustained clear duration before a firing alert resolves.
+pub fn AlertPolicy.with_clear_for(p: AlertPolicy, clear_for_ns: u64) -> AlertPolicy {
+    AlertPolicy {
+        direction: p.direction,
+        op: p.op,
+        trigger: p.trigger,
+        clear: p.clear,
+        clear_for_ns: clear_for_ns,
+    }
+}
+
+pub fn AlertPolicy.direction(p: AlertPolicy) -> ThresholdDirection { p.direction }
+
+pub fn AlertPolicy.op(p: AlertPolicy) -> ThresholdOp { p.op }
+
+pub fn AlertPolicy.trigger(p: AlertPolicy) -> f64 { p.trigger }
+
+pub fn AlertPolicy.clear(p: AlertPolicy) -> f64 { p.clear }
+
+pub fn AlertPolicy.clear_delay_ns(p: AlertPolicy) -> u64 { p.clear_for_ns }
+
+/// A policy that never fires, for callers whose thresholds cannot form a band.
+pub fn AlertPolicy.inert() -> AlertPolicy {
+    AlertPolicy {
+        direction: ThresholdDirection.Below,
+        op: ThresholdOp.Lte,
+        trigger: 0.0,
+        clear: 1.0,
+        clear_for_ns: 0,
+    }
+}
+
+pub fn AlertPolicy.equal(a: AlertPolicy, b: AlertPolicy) -> bool {
+    a.direction == b.direction && a.op == b.op && a.trigger == b.trigger
+        && a.clear == b.clear && a.clear_for_ns == b.clear_for_ns
+}
+
+pub fn AlertPolicy.triggered(p: AlertPolicy, value: f64) -> bool {
+    match p.op {
+        ThresholdOp.Gt => value > p.trigger,
+        ThresholdOp.Gte => value >= p.trigger,
+        ThresholdOp.Lt => value < p.trigger,
+        ThresholdOp.Lte => value <= p.trigger,
+    }
+}
+
+pub fn AlertPolicy.cleared(p: AlertPolicy, value: f64) -> bool {
+    match p.direction {
+        ThresholdDirection.Above => value <= p.clear,
+        ThresholdDirection.Below => value >= p.clear,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AlertPolicyError {
+    NonFinite
+    InvalidHysteresis
+}
+
+pub fn AlertPolicyError.as_str(e: AlertPolicyError) -> str {
+    match e {
+        AlertPolicyError.NonFinite => "alert thresholds and samples must be finite",
+        AlertPolicyError.InvalidHysteresis => "alert clear threshold must define a hysteresis band",
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AlertState {
+    Inactive
+    Firing
+}
+
+pub fn AlertState.as_str(s: AlertState) -> str {
+    match s {
+        AlertState.Inactive => "inactive",
+        AlertState.Firing => "firing",
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AlertTransition {
+    None
+    Fired
+    Cleared
+}
+
+pub fn AlertTransition.as_str(t: AlertTransition) -> str {
+    match t {
+        AlertTransition.None => "none",
+        AlertTransition.Fired => "fired",
+        AlertTransition.Cleared => "cleared",
+    }
+}
+
+/// Stateful evaluation of one threshold policy.
+@derive(Copy, Show)
+pub struct ThresholdAlert {
+    pub policy: AlertPolicy,
+    pub state: AlertState,
+    pub clear_pending_since_ns: Option<u64>,
+}
+
+pub fn ThresholdAlert.new(policy: AlertPolicy) -> ThresholdAlert {
+    ThresholdAlert {
+        policy: policy,
+        state: AlertState.Inactive,
+        clear_pending_since_ns: Option.None,
+    }
+}
+
+pub fn ThresholdAlert.policy(a: ThresholdAlert) -> AlertPolicy { a.policy }
+
+pub fn ThresholdAlert.state(a: ThresholdAlert) -> AlertState { a.state }
+
+/// Applies a sample without a clock; any configured clear duration is treated
+/// as already elapsed only when `clear_for_ns == 0`.
+pub fn ThresholdAlert.evaluate(mut a: ThresholdAlert, value: f64) -> AlertTransition fails { AlertPolicyError } {
+    if !std.f64.is_finite(value) { fail AlertPolicyError.NonFinite }
+    if a.policy.clear_for_ns > 0 {
+        // Without a timestamp, only a trigger edge is observable.
+        let fire = AlertPolicy.triggered(a.policy, value)
+        if a.state == AlertState.Inactive && fire {
+            a.state = AlertState.Firing
+            return AlertTransition.Fired
+        }
+        return AlertTransition.None
+    }
+    if !std.f64.is_finite(value) { fail AlertPolicyError.NonFinite }
+    let fire = AlertPolicy.triggered(a.policy, value)
+    let clear = AlertPolicy.cleared(a.policy, value)
+    match (a.state, fire, clear) {
+        (AlertState.Inactive, true, _) => {
+            a.state = AlertState.Firing
+            AlertTransition.Fired
+        },
+        (AlertState.Firing, _, true) => {
+            a.state = AlertState.Inactive
+            AlertTransition.Cleared
+        },
+        _ => AlertTransition.None,
+    }
+}
+
+/// Applies a sample at `now_ns`, honoring the sustained clear duration.
+pub fn ThresholdAlert.evaluate_at(
+    mut a: ThresholdAlert,
+    value: f64,
+    now_ns: u64,
+) -> AlertTransition fails { AlertPolicyError } {
+    if !std.f64.is_finite(value) { fail AlertPolicyError.NonFinite }
+    let fire = AlertPolicy.triggered(a.policy, value)
+    let clear = AlertPolicy.cleared(a.policy, value)
+    match (a.state, fire, clear) {
+        (AlertState.Inactive, true, _) => {
+            a.state = AlertState.Firing
+            a.clear_pending_since_ns = Option.None
+            AlertTransition.Fired
+        },
+        (AlertState.Inactive, _, _) => AlertTransition.None,
+        (AlertState.Firing, _, true) => {
+            if a.policy.clear_for_ns == 0 {
+                a.state = AlertState.Inactive
+                a.clear_pending_since_ns = Option.None
+                return AlertTransition.Cleared
+            }
+            match a.clear_pending_since_ns {
+                Option.None => {
+                    a.clear_pending_since_ns = Option.Some(now_ns)
+                    AlertTransition.None
+                },
+                Option.Some(since) => {
+                    // Backwards clock is safe: wait until time catches up.
+                    if now_ns >= since && now_ns - since >= a.policy.clear_for_ns {
+                        a.state = AlertState.Inactive
+                        a.clear_pending_since_ns = Option.None
+                        AlertTransition.Cleared
+                    } else {
+                        AlertTransition.None
+                    }
+                },
+            }
+        },
+        (AlertState.Firing, _, false) => {
+            a.clear_pending_since_ns = Option.None
+            AlertTransition.None
+        },
+    }
+}

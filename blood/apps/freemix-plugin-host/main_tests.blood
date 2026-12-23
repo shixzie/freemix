@@ -1,0 +1,194 @@
+namespace freemix_plugin_host_main
+
+priv fn cli_reset() needs { std.sys.Env.TestControl, std.sys.Stdio.CaptureControl } {
+    std.sys.Env.Test.clear_args()
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+}
+
+test "main prints help and version and reports argument errors" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        cli_reset()
+        std.sys.Env.Test.push_arg("--help")
+        assert run_program()? == EXIT_OK
+        let help_text = std.sys.Stdio.Capture.stdout_text()?
+        assert help_text.starts_with("Restricted child process for FreeMix plugins")
+        assert help_text.contains("--mode <native|wasm>")
+        assert help_text.contains("--once <COMMAND>")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        cli_reset()
+        std.sys.Env.Test.push_arg("--version")
+        assert run_program()? == EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_text()? == "freemix-plugin-host ${PLUGIN_HOST_VERSION}\n"
+
+        cli_reset()
+        std.sys.Env.Test.push_arg("--bogus")
+        assert run_program()? == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("unknown option `--bogus`")
+
+        cli_reset()
+        assert run_program()? == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--mode is required")
+
+        cli_reset()
+        std.sys.Env.Test.push_arg("--demo")
+        std.sys.Env.Test.push_arg("extra")
+        assert run_program()? == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--demo takes no arguments")
+
+        cli_reset()
+        std.sys.Env.Test.push_arg("--once")
+        assert run_program()? == EXIT_USAGE
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("--once requires")
+    }
+}
+
+test "main runs deterministic demo and once smoke modes" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        cli_reset()
+        std.sys.Env.Test.push_arg("--demo")
+        assert run_program()? == EXIT_OK
+        let demo = std.sys.Stdio.Capture.stdout_text()?
+        assert demo.starts_with("ready\npong\nstatus ready\n")
+        assert demo.contains("ok discovered\nok validated\nok loaded\nok started\n")
+        assert demo.contains("rack 2 samples:")
+        assert demo.ends_with("shutting-down\n")
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        cli_reset()
+        std.sys.Env.Test.push_arg("--once")
+        std.sys.Env.Test.push_arg("discover")
+        std.sys.Env.Test.push_arg("dev.mixer")
+        std.sys.Env.Test.push_arg("1")
+        std.sys.Env.Test.push_arg("2")
+        std.sys.Env.Test.push_arg("3")
+        assert run_program()? == EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_text()? == "ready\nok discovered\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        cli_reset()
+        std.sys.Env.Test.push_arg("--once")
+        std.sys.Env.Test.push_arg("bogus")
+        assert run_program()? == EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_text()? == "ready\nerror malformed command line\n"
+    }
+}
+
+test "main streams framed stdin replies and exits cleanly on EOF" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        cli_reset()
+        std.sys.Env.Test.push_arg("--mode")
+        std.sys.Env.Test.push_arg("wasm")
+        std.sys.Env.Test.push_arg("--allow-clock")
+        std.sys.Env.Test.push_arg("monotonic")
+        let input = demo_input_frames()?
+        std.sys.Stdio.Capture.feed(input.view_of())
+        assert run_program()? == EXIT_OK
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let output = std.sys.Stdio.Capture.stdout_bytes()
+        let lines = render_reply_frames(output.view_of(), freemix.plugins.IpcLimits.default_limits())?
+        assert lines.len() == 11
+        assert lines[0] == "ready"
+        assert lines[1] == "pong"
+        assert lines[2] == "status ready"
+        assert lines[3] == "ok discovered"
+        assert lines[10] == "shutting-down"
+
+        cli_reset()
+        std.sys.Env.Test.push_arg("--mode")
+        std.sys.Env.Test.push_arg("native")
+        assert run_program()? == EXIT_OK
+        assert std.sys.Stdio.Capture.stdout_bytes().len() == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+
+        cli_reset()
+        std.sys.Env.Test.push_arg("--mode")
+        std.sys.Env.Test.push_arg("wasm")
+        let hello = hello_frame(freemix.plugins.IpcLimits.default_limits())?
+        std.sys.Stdio.Capture.feed(hello.view_of())
+        assert run_program()? == EXIT_OK
+        let hello_lines = render_reply_frames(
+            std.sys.Stdio.Capture.stdout_bytes().view_of(),
+            freemix.plugins.IpcLimits.default_limits(),
+        )?
+        assert hello_lines.len() == 1 && hello_lines[0] == "ready"
+    }
+}
+
+test "main reports malformed frames and continues past malformed request payloads" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        cli_reset()
+        std.sys.Env.Test.push_arg("--mode")
+        std.sys.Env.Test.push_arg("wasm")
+        let garbage: Vec<u8> = std.bytes.of_str("not-a-frame-0123456789")
+        std.sys.Stdio.Capture.feed(garbage.view_of())
+        assert run_program()? == EXIT_PROTOCOL
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("freemix-plugin-host: ipc decode failed")
+        let lines = render_reply_frames(
+            std.sys.Stdio.Capture.stdout_bytes().view_of(),
+            freemix.plugins.IpcLimits.default_limits(),
+        )?
+        assert lines.len() == 1 && lines[0] == "fatal ipc decode failed"
+
+        cli_reset()
+        std.sys.Env.Test.push_arg("--mode")
+        std.sys.Env.Test.push_arg("wasm")
+        let limits = freemix.plugins.IpcLimits.default_limits()
+        let hello = hello_frame(limits)?
+        let bad_payload = freemix.plugins.encode_frame(
+            freemix.plugins.IpcMessage.new(9, [99u8, 1u8].to_vec()),
+            limits,
+        )?
+        let ping = freemix.plugins.encode_frame(
+            freemix.plugins.IpcMessage.new(10, freemix.plugins.encode_host_control("ping")),
+            limits,
+        )?
+        let stream = std.bytes.Bytes.new()
+        stream.push_bytes(hello.view_of())
+        stream.push_bytes(bad_payload.view_of())
+        stream.push_bytes(ping.view_of())
+        std.sys.Stdio.Capture.feed(stream.view_of())
+        assert run_program()? == EXIT_OK
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let lines_out = render_reply_frames(
+            std.sys.Stdio.Capture.stdout_bytes().view_of(),
+            limits,
+        )?
+        assert lines_out.len() == 3
+        assert lines_out[0] == "ready"
+        assert lines_out[1].starts_with("fatal malformed host message:")
+        assert lines_out[2] == "pong"
+    }
+}
+
+test "main shutdown halts before trailing frames and exits zero" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        cli_reset()
+        std.sys.Env.Test.push_arg("--mode")
+        std.sys.Env.Test.push_arg("wasm")
+        let limits = freemix.plugins.IpcLimits.default_limits()
+        let hello = hello_frame(limits)?
+        let shutdown = freemix.plugins.encode_frame(
+            freemix.plugins.IpcMessage.new(2, freemix.plugins.encode_host_shutdown()),
+            limits,
+        )?
+        let ping = freemix.plugins.encode_frame(
+            freemix.plugins.IpcMessage.new(3, freemix.plugins.encode_host_control("ping")),
+            limits,
+        )?
+        let stream = std.bytes.Bytes.new()
+        stream.push_bytes(hello.view_of())
+        stream.push_bytes(shutdown.view_of())
+        stream.push_bytes(ping.view_of())
+        std.sys.Stdio.Capture.feed(stream.view_of())
+        assert run_program()? == EXIT_OK
+        let lines = render_reply_frames(
+            std.sys.Stdio.Capture.stdout_bytes().view_of(),
+            limits,
+        )?
+        assert lines.len() == 2
+        assert lines[0] == "ready" && lines[1] == "shutting-down"
+    }
+}

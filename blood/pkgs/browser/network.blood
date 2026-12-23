@@ -1,0 +1,839 @@
+namespace freemix.browser
+
+const NETWORK_MAX_HOST_BYTES: u64 = 253
+const NETWORK_MAX_LABEL_BYTES: u64 = 63
+
+/// Why a URL, host rule, or redirect was rejected.
+@derive(Eq, Show, std.Json)
+pub enum NetworkPolicyError {
+    UrlTooLong { actual: u64, maximum: u64 }
+    MalformedUrl { reason: str }
+    CredentialsInUrl
+    InvalidHostPattern { pattern: str, reason: str }
+    HostRuleLimit { maximum: u64 }
+    Navigation { blocked: NavigationBlocked }
+    HostDenied { host: str, pattern: str }
+    HostNotAllowed { host: str }
+    TooManyRedirects { maximum: u64 }
+    RedirectLoop { url: str }
+    InsecureRedirect { from: str, to: str }
+    FileRedirect { to: str }
+}
+
+priv fn malformed(reason: str) -> NetworkPolicyError {
+    NetworkPolicyError.MalformedUrl { reason: reason.clone() }
+}
+
+/// A canonical URL host.
+@derive(Eq, Hash, Ord)
+pub enum UrlHost {
+    Domain(str)
+    Ipv4(std.sys.Ipv4Addr)
+    Ipv6(std.sys.Ipv6Addr)
+}
+
+pub fn UrlHost.text(host: UrlHost) -> str {
+    match host {
+        .Domain(domain) => domain.clone()
+        .Ipv4(address) => std.sys.Ipv4Addr.text(address)
+        .Ipv6(address) => "[${std.sys.Ipv6Addr.text(address)}]"
+    }
+}
+
+pub fn UrlHost.ip(host: UrlHost) -> Option<std.sys.IpAddr> {
+    match host {
+        .Domain(_) => .None
+        .Ipv4(address) => .Some(std.sys.IpAddr.V4(address))
+        .Ipv6(address) => .Some(std.sys.IpAddr.V6(address))
+    }
+}
+
+pub fn UrlHost.parse(host: str) -> UrlHost fails { NetworkPolicyError } {
+    if host.starts_with("[") {
+        let inner_result = strip_suffix_opt(host, "]")
+        if inner_result is .None { fail malformed("unterminated IPv6 literal") }
+        let full = match inner_result {
+            .Some(value) => value
+            .None => fail malformed("unterminated IPv6 literal")
+        }
+        if !full.starts_with("[") { fail malformed("invalid IPv6 literal") }
+        let inner = slice_owned(full, 1u64, full.len())
+        let parsed: Result<std.sys.Ipv6Addr, std.Malformed> = try {
+            .Ok(std.sys.Ipv6Addr.parse(inner)?)
+        } catch { error => .Err(error) }
+        return match parsed {
+            .Ok(address) => UrlHost.Ipv6(address)
+            .Err(_) => fail malformed("invalid IPv6 literal")
+        }
+    }
+    let normalized = ascii_lower(trim_trailing_dots(host))
+    if normalized.len() == 0 { fail malformed("empty host") }
+    if normalized.len() > NETWORK_MAX_HOST_BYTES { fail malformed("host exceeds 253 bytes") }
+    let bytes: [u8] = normalized
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 46u8 || b == 95u8
+        if !ok { fail malformed("invalid host character") }
+        i += 1u64
+    }
+    let last_at = match find_last_dot(normalized) {
+        .Some(index) => index
+        .None => 0u64
+    }
+    let has_dot = find_byte(normalized, 46u8).is_some()
+    let last_label = if has_dot { slice_owned(normalized, last_at + 1u64, normalized.len()) } else { normalized.clone() }
+    let numeric_last = if last_label.len() == 0 {
+        false
+    } else if starts_0x(last_label) {
+        hex_tail(last_label)
+    } else {
+        all_digits_text(last_label)
+    }
+    if numeric_last {
+        return match parse_whatwg_ipv4(normalized) {
+            .Some(address) => UrlHost.Ipv4(address)
+            .None => fail malformed("invalid IPv4 address")
+        }
+    }
+    let labels = split_char(normalized, 46u8)
+    for label in labels {
+        if label.len() == 0 { fail malformed("empty host label") }
+        if label.len() > NETWORK_MAX_LABEL_BYTES { fail malformed("host label exceeds 63 bytes") }
+        if label.starts_with("-") || label.ends_with("-") {
+            fail malformed("host label starts or ends with a hyphen")
+        }
+    }
+    UrlHost.Domain(normalized)
+}
+
+priv fn find_last_dot(text: str) -> Option<u64> {
+    let bytes: [u8] = text
+    let cursor = bytes.len()
+    while cursor > 0 {
+        cursor -= 1u64
+        if bytes[cursor] == 46u8 { return .Some(cursor) }
+    }
+    .None
+}
+
+priv fn all_digits_text(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len() == 0 { return false }
+    let i: u64 = 0
+    while i < bytes.len() {
+        if !is_ascii_digit_b(bytes[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn starts_0x(text: str) -> bool {
+    text.len() >= 2 && text.starts_with("0x")
+}
+
+priv fn hex_tail(text: str) -> bool {
+    if text.len() < 2 { return false }
+    let tail = slice_owned(text, 2u64, text.len())
+    let bytes: [u8] = tail
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// A canonical, policy-ready URL. Fragments are preserved for the renderer but
+/// ignored by `network_key` and redirect-loop detection.
+@derive(Eq, Hash)
+pub struct NormalizedUrl {
+    priv serialized: str
+    priv network_end: u64
+    priv scheme: str
+    priv host: Option<UrlHost>
+    priv port: Option<u16>
+    priv path: str
+    priv query: Option<str>
+    priv fragment: Option<str>
+}
+
+pub fn NormalizedUrl.parse(input: str, max_bytes: u64) -> NormalizedUrl fails { NetworkPolicyError } {
+    if input.len() > max_bytes {
+        fail NetworkPolicyError.UrlTooLong { actual: input.len(), maximum: max_bytes }
+    }
+    if input.len() == 0 { fail malformed("empty URL") }
+    let in_bytes: [u8] = input
+    let ci: u64 = 0
+    while ci < in_bytes.len() {
+        let b = in_bytes[ci]
+        if b >= 128u8 { fail malformed("non-ASCII character") }
+        if b <= 32u8 || b == 127u8 { fail malformed("whitespace or control character") }
+        if b == 92u8 { fail malformed("backslash") }
+        ci += 1u64
+    }
+    let .Some(split) = split_scheme(input) else { fail malformed("missing or invalid scheme") }
+    let scheme = ascii_lower(split.0)
+    let rest = split.1
+    let fragment: Option<str> = .None
+    if find_byte(rest, 35u8) is .Some(hash_index) {
+        fragment = .Some(slice_owned(rest, hash_index + 1u64, rest.len()))
+        rest = slice_owned(rest, 0u64, hash_index)
+    }
+    let hier = rest.clone()
+    let query: Option<str> = .None
+    if find_byte(rest, 63u8) is .Some(q_index) {
+        query = .Some(slice_owned(rest, q_index + 1u64, rest.len()))
+        hier = slice_owned(rest, 0u64, q_index)
+    }
+    let special = scheme == "http" || scheme == "https" || scheme == "file"
+    let host: Option<UrlHost> = .None
+    let port: Option<u16> = .None
+    let path: str = ""
+    if hier.starts_with("//") {
+        let after = slice_owned(hier, 2u64, hier.len())
+        let slash = find_byte(after, 47u8)
+        let authority = match slash {
+            .Some(index) => slice_owned(after, 0u64, index)
+            .None => after.clone()
+        }
+        let path_part = match slash {
+            .Some(index) => slice_owned(after, index, after.len())
+            .None => ""
+        }
+        if authority.contains("@") { fail NetworkPolicyError.CredentialsInUrl }
+        if authority.len() == 0 {
+            if scheme != "file" { fail malformed("empty host") }
+            host = .None
+            port = .None
+        } else {
+            let (host_text, port_opt) = split_host_port(authority)?
+            if scheme == "file" && port_opt.is_some() { fail malformed("file URL with a port") }
+            let filtered: Option<u16> = match port_opt {
+                .Some(value) => if default_port(scheme) is .Some(default_value) && default_value == value { .None } else { .Some(value) }
+                .None => .None
+            }
+            host = .Some(UrlHost.parse(host_text)?)
+            port = filtered
+        }
+        path = if path_part.len() == 0 { "/" } else { remove_dot_segments(path_part) }
+    } else {
+        if special { fail malformed("scheme requires an authority") }
+        if hier.len() == 0 { fail malformed("empty opaque URL") }
+        host = .None
+        port = .None
+        path = hier.clone()
+    }
+    let authority_flag = host.is_some() || special
+    let serialized_tuple = serialize_url(scheme, host, port, path, query, fragment, authority_flag)
+    let serialized = serialized_tuple.0
+    let network_end = serialized_tuple.1
+    if serialized.len() > max_bytes {
+        fail NetworkPolicyError.UrlTooLong { actual: serialized.len(), maximum: max_bytes }
+    }
+    NormalizedUrl {
+        serialized: serialized
+        network_end: network_end
+        scheme: scheme
+        host: host
+        port: port
+        path: path
+        query: query
+        fragment: fragment
+    }
+}
+
+priv fn default_port(scheme: str) -> Option<u16> {
+    if scheme == "http" || scheme == "ws" {
+        .Some(80u16)
+    } else if scheme == "https" || scheme == "wss" {
+        .Some(443u16)
+    } else if scheme == "ftp" {
+        .Some(21u16)
+    } else {
+        .None
+    }
+}
+
+priv fn split_host_port(authority: str) -> (str, Option<u16>) fails { NetworkPolicyError } {
+    let host_text = authority.clone()
+    let port_text: Option<str> = .None
+    if authority.starts_with("[") {
+        let end = match find_byte(authority, 93u8) {
+            .Some(index) => index
+            .None => fail malformed("unterminated IPv6 literal")
+        }
+        host_text = slice_owned(authority, 0u64, end + 1u64)
+        let rest = slice_owned(authority, end + 1u64, authority.len())
+        if rest.len() == 0 {
+            port_text = .None
+        } else if rest.starts_with(":") {
+            port_text = .Some(slice_owned(rest, 1u64, rest.len()))
+        } else {
+            fail malformed("unexpected text after IPv6 literal")
+        }
+    } else if find_byte(authority, 58u8) is .Some(colon) {
+        let colon_index = find_byte(authority, 58u8) ?? 0u64
+        host_text = slice_owned(authority, 0u64, colon_index)
+        port_text = .Some(slice_owned(authority, colon_index + 1u64, authority.len()))
+    }
+    let port: Option<u16> = .None
+    match port_text {
+        .None => {}
+        .Some(text) => {
+            if text.len() == 0 {
+                port = .None
+            } else {
+                if !all_digits_text(text) { fail malformed("invalid port") }
+                match parse_u16_opt(text) {
+                    .Some(value) => port = .Some(value)
+                    .None => fail malformed("port exceeds 65535")
+                }
+            }
+        }
+    }
+    (host_text, port)
+}
+
+priv fn remove_dot_segments(path: str) -> str {
+    let inner = if path.len() > 0 { slice_owned(path, 1u64, path.len()) } else { "" }
+    let segments = split_char(inner, 47u8)
+    let output: Vec<str> = []
+    let last_index = segments.len() - 1u64
+    let index: u64 = 0
+    while index < segments.len() {
+        let segment = segments[index].clone()
+        let lower = ascii_lower(segment)
+        let is_dot = lower == "." || lower == "%2e"
+        let is_dot_dot = lower == ".." || lower == ".%2e" || lower == "%2e." || lower == "%2e%2e"
+        if is_dot || is_dot_dot {
+            if is_dot_dot && output.len() > 0 {
+                let _ = std.Vec.try_remove(mut output, output.len() - 1u64)
+            }
+            if index == last_index { output.push("") }
+        } else {
+            output.push(segment)
+        }
+        index += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(path.len() + 2u64)
+    out.push_byte(47u8)
+    let j: u64 = 0
+    while j < output.len() {
+        if j > 0u64 { out.push_byte(47u8) }
+        out.push_str(output[j])
+        j += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn serialize_url(
+    scheme: str,
+    host: Option<UrlHost>,
+    port: Option<u16>,
+    path: str,
+    query: Option<str>,
+    fragment: Option<str>,
+    authority: bool,
+) -> (str, u64) {
+    let out = std.bytes.Bytes.with_capacity(scheme.len() + path.len() + 32u64)
+    out.push_str(scheme)
+    out.push_byte(58u8)
+    if authority { out.push_str("//") }
+    match host {
+        .Some(value) => out.push_str(UrlHost.text(value))
+        .None => {}
+    }
+    match port {
+        .Some(value) => {
+            out.push_byte(58u8)
+            out.push_str("${value}")
+        }
+        .None => {}
+    }
+    out.push_str(path)
+    match query {
+        .Some(value) => {
+            out.push_byte(63u8)
+            out.push_str(value)
+        }
+        .None => {}
+    }
+    let network_end = out.len()
+    match fragment {
+        .Some(value) => {
+            out.push_byte(35u8)
+            out.push_str(value)
+        }
+        .None => {}
+    }
+    (out.to_str() ?? "", network_end)
+}
+
+pub fn NormalizedUrl.as_str(url: NormalizedUrl) -> str {
+    url.serialized.clone()
+}
+
+pub fn NormalizedUrl.network_key(url: NormalizedUrl) -> str {
+    slice_owned(url.serialized, 0u64, url.network_end)
+}
+
+pub fn NormalizedUrl.scheme(url: NormalizedUrl) -> str {
+    url.scheme.clone()
+}
+
+pub fn NormalizedUrl.host(url: NormalizedUrl) -> Option<UrlHost> {
+    match url.host {
+        .Some(value) => .Some(value.clone())
+        .None => .None
+    }
+}
+
+pub fn NormalizedUrl.port(url: NormalizedUrl) -> Option<u16> {
+    url.port
+}
+
+pub fn NormalizedUrl.effective_port(url: NormalizedUrl) -> Option<u16> {
+    match url.port {
+        .Some(value) => .Some(value)
+        .None => default_port(url.scheme)
+    }
+}
+
+pub fn NormalizedUrl.path(url: NormalizedUrl) -> str {
+    url.path.clone()
+}
+
+pub fn NormalizedUrl.query(url: NormalizedUrl) -> Option<str> {
+    match url.query {
+        .Some(value) => .Some(value.clone())
+        .None => .None
+    }
+}
+
+pub fn NormalizedUrl.fragment(url: NormalizedUrl) -> Option<str> {
+    match url.fragment {
+        .Some(value) => .Some(value.clone())
+        .None => .None
+    }
+}
+
+fn build_origin(url: NormalizedUrl) -> str {
+    let out = std.bytes.Bytes.with_capacity(url.scheme.len() + 24u64)
+    out.push_str(url.scheme)
+    out.push_str("://")
+    match url.host {
+        .Some(host_value) => out.push_str(UrlHost.text(host_value))
+        .None => {}
+    }
+    match url.port {
+        .Some(value) => {
+            out.push_byte(58u8)
+            out.push_str("${value}")
+        }
+        .None => {}
+    }
+    out.to_str() ?? ""
+}
+
+pub fn NormalizedUrl.join(url: NormalizedUrl, reference: str, max_bytes: u64) -> NormalizedUrl fails { NetworkPolicyError } {
+    if reference.len() == 0 { fail malformed("empty URL reference") }
+    if reference.contains("\\") { fail malformed("backslash") }
+    if split_scheme(reference) is .Some(_) {
+        return NormalizedUrl.parse(reference, max_bytes)?
+    }
+    if url.host is .None {
+        if url.scheme == "file" && reference.starts_with("/") && !reference.starts_with("//") {
+            let combined = std.bytes.Bytes.with_capacity(reference.len() + 8u64)
+            combined.push_str("file://")
+            combined.push_str(reference)
+            return NormalizedUrl.parse(combined.to_str() ?? "", max_bytes)?
+        }
+        fail malformed("relative reference without a hierarchical base")
+    }
+    let origin = build_origin(url)
+    let candidate = std.bytes.Bytes.with_capacity(origin.len() + reference.len() + url.path.len() + 8u64)
+    if reference.starts_with("//") {
+        candidate.push_str(url.scheme)
+        candidate.push_byte(58u8)
+        candidate.push_str(reference)
+    } else if reference.starts_with("/") {
+        candidate.push_str(origin)
+        candidate.push_str(reference)
+    } else if reference.starts_with("?") {
+        candidate.push_str(origin)
+        candidate.push_str(url.path)
+        candidate.push_str(reference)
+    } else if reference.starts_with("#") {
+        candidate.push_str(NormalizedUrl.network_key(url))
+        candidate.push_str(reference)
+    } else {
+        let directory = match find_last_byte(url.path, 47u8) {
+            .Some(index) => slice_owned(url.path, 0u64, index + 1u64)
+            .None => "/"
+        }
+        candidate.push_str(origin)
+        candidate.push_str(directory)
+        candidate.push_str(reference)
+    }
+    let text = candidate.to_str() ?? ""
+    if text.len() > max_bytes {
+        fail NetworkPolicyError.UrlTooLong { actual: text.len(), maximum: max_bytes }
+    }
+    NormalizedUrl.parse(text, max_bytes)?
+}
+
+/// A host rule. `example.com` matches only that host (or IP literal);
+/// `*.example.com` matches strict subdomains but not the apex.
+@derive(Eq, Hash, Ord)
+pub enum HostPattern {
+    Exact(UrlHost)
+    Subdomains(str)
+}
+
+pub fn HostPattern.text(pattern: HostPattern) -> str {
+    match pattern {
+        .Exact(host) => UrlHost.text(host)
+        .Subdomains(suffix) => "*.${suffix}"
+    }
+}
+
+pub fn HostPattern.parse(pattern: str) -> HostPattern fails { NetworkPolicyError } {
+    if pattern.starts_with("*.") {
+        let suffix = slice_owned(pattern, 2u64, pattern.len())
+        if suffix.contains("*") {
+            fail NetworkPolicyError.InvalidHostPattern {
+                pattern: pattern.clone()
+                reason: "wildcard is only allowed as the leftmost label"
+            }
+        }
+        let parsed_result: Result<UrlHost, NetworkPolicyError> = try {
+            .Ok(UrlHost.parse(suffix)?)
+        } catch { error => .Err(error) }
+        let parsed = match parsed_result {
+            .Ok(value) => value
+            .Err(_) => fail NetworkPolicyError.InvalidHostPattern {
+                pattern: pattern.clone()
+                reason: "wildcard suffix is not a valid domain"
+            }
+        }
+        match parsed {
+            .Domain(domain) => {
+                if !domain.contains(".") {
+                    fail NetworkPolicyError.InvalidHostPattern {
+                        pattern: pattern.clone()
+                        reason: "wildcard suffix must have at least two labels"
+                    }
+                }
+                HostPattern.Subdomains(domain)
+            }
+            _ => fail NetworkPolicyError.InvalidHostPattern {
+                pattern: pattern.clone()
+                reason: "wildcards cannot apply to IP literals"
+            }
+        }
+    } else if pattern.contains("*") {
+        fail NetworkPolicyError.InvalidHostPattern {
+            pattern: pattern.clone()
+            reason: "wildcard is only allowed as a leading `*.` label"
+        }
+    } else {
+        let parsed_result: Result<UrlHost, NetworkPolicyError> = try {
+            .Ok(UrlHost.parse(pattern)?)
+        } catch { error => .Err(error) }
+        match parsed_result {
+            .Ok(host) => HostPattern.Exact(host)
+            .Err(_) => fail NetworkPolicyError.InvalidHostPattern {
+                pattern: pattern.clone()
+                reason: "not a valid host"
+            }
+        }
+    }
+}
+
+pub fn HostPattern.matches(pattern: HostPattern, host: UrlHost) -> bool {
+    match pattern {
+        .Exact(expected) => expected == host
+        .Subdomains(suffix) => match host {
+            .Domain(domain) => {
+                if !domain.ends_with(suffix) { return false }
+                let prefix_len = domain.len() - suffix.len()
+                if prefix_len <= 1u64 { return false }
+                let bytes: [u8] = domain
+                bytes[prefix_len - 1u64] == 46u8
+            }
+            _ => false
+        }
+    }
+}
+
+/// Bounded host allow/deny rules. Deny rules always win; an empty allow list
+/// permits every host not denied.
+@derive(Eq)
+pub struct HostRules {
+    priv allow: Vec<HostPattern>
+    priv deny: Vec<HostPattern>
+    priv max_rules: u64
+}
+
+pub const HOST_RULES_DEFAULT_MAX: u64 = 256
+
+pub fn HostRules.new(max_rules: u64) -> HostRules {
+    HostRules { allow: [], deny: [], max_rules: max_rules }
+}
+
+pub fn HostRules.allow(mut rules: HostRules, pattern: str) -> bool fails { NetworkPolicyError } {
+    let parsed = HostPattern.parse(pattern)?
+    if contains_pattern(rules.allow, parsed) { return false }
+    ensure_capacity(rules)?
+    rules.allow.push(parsed)
+    true
+}
+
+pub fn HostRules.deny(mut rules: HostRules, pattern: str) -> bool fails { NetworkPolicyError } {
+    let parsed = HostPattern.parse(pattern)?
+    if contains_pattern(rules.deny, parsed) { return false }
+    ensure_capacity(rules)?
+    rules.deny.push(parsed)
+    true
+}
+
+priv fn contains_pattern(patterns: Vec<HostPattern>, needle: HostPattern) -> bool {
+    let i: u64 = 0
+    while i < patterns.len() {
+        if patterns[i] == needle { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn HostRules.remove(mut rules: HostRules, pattern: HostPattern) -> bool {
+    let allowed = remove_pattern(mut rules.allow, pattern)
+    let denied = remove_pattern(mut rules.deny, pattern)
+    allowed || denied
+}
+
+priv fn remove_pattern(mut patterns: Vec<HostPattern>, needle: HostPattern) -> bool {
+    let i: u64 = 0
+    while i < patterns.len() {
+        if patterns[i] == needle {
+            let _ = std.Vec.try_remove(mut patterns, i)
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn HostRules.allowed(rules: HostRules) -> Vec<HostPattern> {
+    rules.allow.clone()
+}
+
+pub fn HostRules.denied(rules: HostRules) -> Vec<HostPattern> {
+    rules.deny.clone()
+}
+
+pub fn HostRules.evaluate(rules: HostRules, host: UrlHost) -> () fails { NetworkPolicyError } {
+    let i: u64 = 0
+    while i < rules.deny.len() {
+        if rules.deny[i].matches(host) {
+            fail NetworkPolicyError.HostDenied {
+                host: UrlHost.text(host)
+                pattern: HostPattern.text(rules.deny[i])
+            }
+        }
+        i += 1u64
+    }
+    if rules.allow.len() > 0 {
+        let allowed = false
+        let j: u64 = 0
+        while j < rules.allow.len() {
+            if rules.allow[j].matches(host) { allowed = true }
+            j += 1u64
+        }
+        if !allowed {
+            fail NetworkPolicyError.HostNotAllowed { host: UrlHost.text(host) }
+        }
+    }
+    ()
+}
+
+priv fn ensure_capacity(rules: HostRules) -> () fails { NetworkPolicyError } {
+    if rules.allow.len() + rules.deny.len() >= rules.max_rules {
+        fail NetworkPolicyError.HostRuleLimit { maximum: rules.max_rules }
+    }
+    ()
+}
+
+/// Navigation policy plus host rules, URL bounds, and redirect rules.
+@derive(Eq)
+pub struct NetworkPolicy {
+    priv navigation: NavigationPolicy
+    priv hosts: HostRules
+    priv max_url_bytes: u64
+    priv allow_insecure_redirects: bool
+}
+
+pub const DEFAULT_MAX_URL_BYTES: u64 = 8 * 1024
+
+pub fn NetworkPolicy.new(navigation: NavigationPolicy, hosts: HostRules) -> NetworkPolicy {
+    NetworkPolicy {
+        navigation: navigation.clone()
+        hosts: hosts.clone()
+        max_url_bytes: DEFAULT_MAX_URL_BYTES
+        allow_insecure_redirects: false
+    }
+}
+
+pub fn NetworkPolicy.with_max_url_bytes(move policy: NetworkPolicy, max_url_bytes: u64) -> NetworkPolicy {
+    policy.max_url_bytes = max_url_bytes
+    policy
+}
+
+pub fn NetworkPolicy.set_allow_insecure_redirects(mut policy: NetworkPolicy, allow: bool) {
+    policy.allow_insecure_redirects = allow
+}
+
+pub fn NetworkPolicy.max_url_bytes(policy: NetworkPolicy) -> u64 {
+    policy.max_url_bytes
+}
+
+pub fn NetworkPolicy.navigation(policy: NetworkPolicy) -> NavigationPolicy {
+    policy.navigation.clone()
+}
+
+pub fn NetworkPolicy.set_navigation(mut policy: NetworkPolicy, navigation: NavigationPolicy) {
+    policy.navigation = navigation.clone()
+}
+
+pub fn NetworkPolicy.hosts(policy: NetworkPolicy) -> HostRules {
+    policy.hosts.clone()
+}
+
+pub fn NetworkPolicy.set_hosts(mut policy: NetworkPolicy, hosts: HostRules) {
+    policy.hosts = hosts.clone()
+}
+
+pub fn NetworkPolicy.check(policy: NetworkPolicy, url: str) -> NormalizedUrl fails { NetworkPolicyError } {
+    let normalized = NormalizedUrl.parse(url, policy.max_url_bytes)?
+    check_normalized(policy, normalized)?
+    normalized
+}
+
+pub fn NetworkPolicy.check_resolved(
+    policy: NetworkPolicy,
+    url: str,
+    resolved_addresses: Vec<std.sys.IpAddr>,
+) -> NormalizedUrl fails { NetworkPolicyError } {
+    let normalized = policy.check(url)?
+    let nav_result: Result<(), NavigationBlocked> = try {
+        .Ok(policy.navigation.check_resolved(normalized.as_str(), resolved_addresses)?)
+    } catch { error => .Err(error) }
+    match nav_result {
+        .Ok(_) => {}
+        .Err(blocked) => fail NetworkPolicyError.Navigation { blocked: blocked }
+    }
+    normalized
+}
+
+pub fn NetworkPolicy.begin_navigation(
+    policy: NetworkPolicy,
+    url: str,
+    limits: NetworkLimits,
+) -> RedirectChain fails { NetworkPolicyError } {
+    let initial = policy.check(url)?
+    RedirectChain {
+        initial: initial
+        redirects: []
+        max_redirects: limits.max_redirects
+    }
+}
+
+pub fn NetworkPolicy.check_css(
+    policy: NetworkPolicy,
+    css: CustomCss,
+) -> Vec<NormalizedUrl> fails { NetworkPolicyError } {
+    let out: Vec<NormalizedUrl> = []
+    let refs = css.external_urls()
+    for reference in refs {
+        out.push(policy.check(reference)?)
+    }
+    out
+}
+
+priv fn check_normalized(policy: NetworkPolicy, url: NormalizedUrl) -> () fails { NetworkPolicyError } {
+    let nav_result: Result<(), NavigationBlocked> = try {
+        .Ok(policy.navigation.check(url.as_str())?)
+    } catch { error => .Err(error) }
+    match nav_result {
+        .Ok(_) => {}
+        .Err(blocked) => fail NetworkPolicyError.Navigation { blocked: blocked }
+    }
+    if url.host is .Some(host_value) {
+        policy.hosts.evaluate(host_value)?
+    }
+    ()
+}
+
+/// A bounded, append-only record of the hops one navigation has followed.
+@derive(Eq)
+pub struct RedirectChain {
+    priv initial: NormalizedUrl
+    priv redirects: Vec<NormalizedUrl>
+    priv max_redirects: u64
+}
+
+pub fn RedirectChain.current(chain: RedirectChain) -> NormalizedUrl {
+    if chain.redirects.len() == 0 { chain.initial.clone() } else { chain.redirects[chain.redirects.len() - 1u64].clone() }
+}
+
+pub fn RedirectChain.initial(chain: RedirectChain) -> NormalizedUrl {
+    chain.initial.clone()
+}
+
+pub fn RedirectChain.hops(chain: RedirectChain) -> Vec<NormalizedUrl> {
+    let out: Vec<NormalizedUrl> = []
+    out.push(chain.initial.clone())
+    for hop in chain.redirects {
+        out.push(hop.clone())
+    }
+    out
+}
+
+pub fn RedirectChain.redirects(chain: RedirectChain) -> u64 {
+    chain.redirects.len()
+}
+
+pub fn RedirectChain.follow(
+    mut chain: RedirectChain,
+    policy: NetworkPolicy,
+    location: str,
+) -> NormalizedUrl fails { NetworkPolicyError } {
+    if chain.redirects.len() >= chain.max_redirects {
+        fail NetworkPolicyError.TooManyRedirects { maximum: chain.max_redirects }
+    }
+    let current = chain.current()
+    let next = current.join(location, policy.max_url_bytes)?
+    if next.scheme == "file" {
+        fail NetworkPolicyError.FileRedirect { to: next.as_str() }
+    }
+    if current.scheme == "https" && next.scheme == "http" && !policy.allow_insecure_redirects {
+        fail NetworkPolicyError.InsecureRedirect { from: current.as_str(), to: next.as_str() }
+    }
+    check_normalized(policy, next)?
+    if chain.initial.network_key() == next.network_key() {
+        fail NetworkPolicyError.RedirectLoop { url: next.network_key() }
+    }
+    let i: u64 = 0
+    while i < chain.redirects.len() {
+        if chain.redirects[i].network_key() == next.network_key() {
+            fail NetworkPolicyError.RedirectLoop { url: next.network_key() }
+        }
+        i += 1u64
+    }
+    chain.redirects.push(next.clone())
+    next
+}

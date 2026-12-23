@@ -1,0 +1,6 @@
+Package {
+    name: "freemix.caps"
+    deps: [
+        Dep { name: "freemix.types" }
+    ]
+}

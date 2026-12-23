@@ -1,0 +1,790 @@
+namespace freemix.video
+
+/// How an outgoing item gives way to an incoming one.
+@derive(Copy, Eq, Show, Hash)
+pub enum ItemTransition {
+    Cut,
+    Mix,
+    Dip,
+    Wipe,
+    WipeVertical,
+    WipeDiagonal,
+}
+
+pub fn ItemTransition.audio_gains(kind: ItemTransition, weight: u16) -> (f32, f32) {
+    let w = min_u16(weight, FULL_ITEM_WEIGHT).to_f32() / 10_000.0
+    if kind == .Cut { return if weight == 0 { (1.0, 0.0) } else { (0.0, 1.0) } }
+    if kind == .Dip {
+        return if w <= 0.5 { (1.0 - 2.0 * w, 0.0) } else { (0.0, 2.0 * w - 1.0) }
+    }
+    (1.0 - w, w)
+}
+
+/// Rounded blend used by item transitions:
+/// `(outgoing * (10000 - weight) + incoming * weight + 5000) / 10000`.
+pub fn item_blend_channel(outgoing: u8, incoming: u8, weight: u32) -> u8 {
+    let full = FULL_ITEM_WEIGHT.to_i64()
+    let w = min_i64(weight.to_i64(), full)
+    let value = outgoing.to_i64() * (full - w) + incoming.to_i64() * w + full / 2
+    clamp_i64(value / full, 0, 255).to_u8()
+}
+
+fn validate_item_buffers(
+    outgoing: [u8],
+    incoming: [u8],
+    output: [u8],
+    width: u32,
+    height: u32,
+    stride: u64,
+    weight: u16,
+) -> () fails { VideoError } {
+    if weight > FULL_ITEM_WEIGHT {
+        fail VideoError.NumeratorExceedsDenominator { numerator: weight.to_u64(), denominator: FULL_ITEM_WEIGHT.to_u64() }
+    }
+    if width == 0 { fail VideoError.ZeroWidth }
+    if height == 0 { fail VideoError.ZeroHeight }
+    let row_bytes = width.to_u64() * 4
+    if stride < row_bytes {
+        fail VideoError.StrideMismatch { left: stride, right: row_bytes }
+    }
+    let total = stride * height.to_u64()
+    if outgoing.len() != total {
+        fail VideoError.WidthMismatch { left: outgoing.len(), right: total }
+    }
+    if incoming.len() != total {
+        fail VideoError.WidthMismatch { left: incoming.len(), right: total }
+    }
+    if output.len() != total {
+        fail VideoError.WidthMismatch { left: output.len(), right: total }
+    }
+}
+
+/// Blends `outgoing` toward `incoming` with `kind` at `weight` basis points
+/// into `output`. Row padding beyond the visible width is copied from
+/// `incoming`. `Dip` passes through opaque black; see
+/// `blend_items_with_dip_color` to customise the dip color.
+pub fn blend_items(
+    kind: ItemTransition,
+    outgoing: [u8],
+    incoming: [u8],
+    mut output: [u8],
+    width: u32,
+    height: u32,
+    stride: u64,
+    weight: u16,
+) fails { VideoError } {
+    blend_items_with_dip_color(kind, outgoing, incoming, mut output, width, height, stride, weight, Rgba8.black_opaque())?
+}
+
+pub fn blend_items_with_dip_color(
+    kind: ItemTransition,
+    outgoing: [u8],
+    incoming: [u8],
+    mut output: [u8],
+    width: u32,
+    height: u32,
+    stride: u64,
+    weight: u16,
+    dip_color: Rgba8,
+) fails { VideoError } {
+    validate_item_buffers(outgoing, incoming, output, width, height, stride, weight)?
+    let total = stride * height.to_u64()
+    for i in 0..total { output[i] = incoming[i] }
+    let row_bytes = width.to_u64() * 4
+    let w = weight.to_u64()
+    let full = FULL_ITEM_WEIGHT.to_u64()
+    if kind == .Cut {
+        if weight == 0 {
+            for i in 0..total { output[i] = outgoing[i] }
+        }
+        return
+    }
+    let y: u64 = 0
+    while y < height.to_u64() {
+        let row = y * stride
+        let x: u64 = 0
+        while x < row_bytes {
+            let a = outgoing[row + x]
+            let b = incoming[row + x]
+            if kind == .Mix {
+                output[row + x] = item_blend_channel(a, b, weight.to_u32())
+            } else if kind == .Dip {
+                let source_is_outgoing = w * 2 <= full
+                let toward_black: u64 = if source_is_outgoing { w * 2 } else { full - (w * 2 - full) }
+                let source = if source_is_outgoing { a } else { b }
+                let target = if x % 4 == 0 { dip_color.r } else if x % 4 == 1 { dip_color.g } else if x % 4 == 2 { dip_color.b } else { dip_color.a }
+                output[row + x] = item_blend_channel(source, target, toward_black.to_u32())
+            } else if kind == .Wipe || kind == .WipeVertical {
+                // handled below by whole-pixel copy
+            } else {
+                // diagonal handled below
+            }
+            x += 1
+        }
+        y += 1
+    }
+    if kind == .Wipe {
+        let edge = transition_extent(width, weight.to_u32(), FULL_ITEM_WEIGHT.to_u32())
+        let split = edge.to_u64() * 4
+        let ry: u64 = 0
+        while ry < height.to_u64() {
+            let row = ry * stride
+            let ix: u64 = 0
+            while ix < row_bytes {
+                output[row + ix] = if ix < split { incoming[row + ix] } else { outgoing[row + ix] }
+                ix += 1
+            }
+            ry += 1
+        }
+    } else if kind == .WipeVertical {
+        let edge = transition_extent(height, weight.to_u32(), FULL_ITEM_WEIGHT.to_u32())
+        let ry: u64 = 0
+        while ry < height.to_u64() {
+            let row = ry * stride
+            let ix: u64 = 0
+            while ix < row_bytes {
+                output[row + ix] = if ry < edge.to_u64() { incoming[row + ix] } else { outgoing[row + ix] }
+                ix += 1
+            }
+            ry += 1
+        }
+    } else if kind == .WipeDiagonal {
+        let edge = transition_extent(width + height, weight.to_u32(), FULL_ITEM_WEIGHT.to_u32())
+        let ry: u64 = 0
+        while ry < height.to_u64() {
+            let row = ry * stride
+            let px: u64 = 0
+            while px < width.to_u64() {
+                let x = px * 4
+                // Copy all four channels pixel-wise for the diagonal split.
+                let take_incoming = px + ry < edge.to_u64()
+                let c: u64 = 0
+                while c < 4 {
+                    output[row + x + c] = if take_incoming { incoming[row + x + c] } else { outgoing[row + x + c] }
+                    c += 1
+                }
+                px += 1
+            }
+            ry += 1
+        }
+    }
+}
+
+pub fn blend_items_frames(
+    kind: ItemTransition,
+    outgoing: FrameBuffer,
+    incoming: FrameBuffer,
+    weight: u16,
+    dip_color: Rgba8,
+) -> FrameBuffer fails { VideoError } {
+    if outgoing.width != incoming.width {
+        fail VideoError.WidthMismatch { left: outgoing.width.to_u64(), right: incoming.width.to_u64() }
+    }
+    if outgoing.height != incoming.height {
+        fail VideoError.HeightMismatch { left: outgoing.height.to_u64(), right: incoming.height.to_u64() }
+    }
+    if outgoing.stride != incoming.stride {
+        fail VideoError.StrideMismatch { left: outgoing.stride, right: incoming.stride }
+    }
+    validate_frame_rgba(outgoing)?
+    validate_frame_rgba(incoming)?
+    let out: Vec<u8> = Vec.filled(outgoing.pixels.len(), 0u8)
+    {
+        let out_view: [u8] = out.view_of_mut()
+        blend_items_with_dip_color(kind, outgoing.pixels, incoming.pixels, mut out_view, outgoing.width, outgoing.height, outgoing.stride, weight, dip_color)?
+    }
+    FrameBuffer { width: outgoing.width, height: outgoing.height, stride: outgoing.stride, pixels: out }
+}
+
+/// Stateful item transition driven one frame at a time. `step` renders the
+/// current progress (`elapsed / total_frames` as basis points, inclusive of
+/// both endpoints), advances `elapsed_frames`, and reports `.None` once the
+/// transition has completed.
+pub struct ItemTransitionState {
+    pub kind: ItemTransition,
+    pub outgoing: Option<FrameBuffer>,
+    pub incoming: Option<FrameBuffer>,
+    pub dip_color: Rgba8,
+    pub total_frames: u64,
+    pub elapsed_frames: u64,
+    pub active: bool,
+}
+
+pub fn ItemTransitionState.new(kind: ItemTransition, total_frames: u64) -> ItemTransitionState {
+    ItemTransitionState {
+        kind,
+        outgoing: .None,
+        incoming: .None,
+        dip_color: Rgba8.black_opaque(),
+        total_frames,
+        elapsed_frames: 0,
+        active: false,
+    }
+}
+
+pub fn ItemTransitionState.begin(
+    mut state: ItemTransitionState,
+    kind: ItemTransition,
+    move outgoing: FrameBuffer,
+    move incoming: FrameBuffer,
+    dip_color: Rgba8,
+    total_frames: u64,
+) -> () fails { VideoError } {
+    if total_frames == 0 {
+        fail VideoError.InvalidDimensions { width: 0, height: 0 }
+    }
+    if outgoing.width != incoming.width {
+        fail VideoError.WidthMismatch { left: outgoing.width.to_u64(), right: incoming.width.to_u64() }
+    }
+    if outgoing.height != incoming.height {
+        fail VideoError.HeightMismatch { left: outgoing.height.to_u64(), right: incoming.height.to_u64() }
+    }
+    if outgoing.stride != incoming.stride {
+        fail VideoError.StrideMismatch { left: outgoing.stride, right: incoming.stride }
+    }
+    validate_frame_rgba(outgoing)?
+    validate_frame_rgba(incoming)?
+    state.kind = kind
+    state.outgoing = .Some(outgoing)
+    state.incoming = .Some(incoming)
+    state.dip_color = dip_color
+    state.total_frames = total_frames
+    state.elapsed_frames = 0
+    state.active = true
+}
+
+/// Same as `begin` but reuses the configured `kind` and `total_frames`.
+pub fn ItemTransitionState.begin_current(
+    mut state: ItemTransitionState,
+    move outgoing: FrameBuffer,
+    move incoming: FrameBuffer,
+    dip_color: Rgba8,
+) -> () fails { VideoError } {
+    let total = state.total_frames
+    let kind = state.kind
+    ItemTransitionState.begin(mut state, kind, move outgoing, move incoming, dip_color, total)?
+}
+
+pub fn ItemTransitionState.weight_bp(state: ItemTransitionState) -> u16 {
+    if state.total_frames == 0 { return FULL_ITEM_WEIGHT }
+    if state.elapsed_frames >= state.total_frames { return FULL_ITEM_WEIGHT }
+    (state.elapsed_frames * FULL_ITEM_WEIGHT.to_u64() / state.total_frames).to_u16()
+}
+
+pub fn ItemTransitionState.step(mut state: ItemTransitionState) -> Option<FrameBuffer> fails { VideoError } {
+    if !state.active { return .None }
+    let .Some(outgoing) = state.outgoing.clone() else { return .None }
+    let .Some(incoming) = state.incoming.clone() else { return .None }
+    let weight = ItemTransitionState.weight_bp(state)
+    let frame = blend_items_frames(state.kind, outgoing, incoming, weight, state.dip_color)?
+    state.elapsed_frames += 1
+    if state.elapsed_frames > state.total_frames {
+        state.active = false
+    }
+    .Some(frame)
+}
+
+/// Resets the state machine while keeping its configured kind/duration/sources.
+pub fn ItemTransitionState.reset(mut state: ItemTransitionState) {
+    state.elapsed_frames = 0
+    state.active = state.outgoing is .Some(_) && state.incoming is .Some(_) && state.total_frames > 0
+}
+
+/// Two-source geometric transition shapes (port of `fm-video/transition.rs`
+/// plus `DiagonalWipe`).
+@derive(Copy, Eq, Show, Hash)
+pub enum TransitionShape {
+    Wipe,
+    VerticalWipe,
+    DiagonalWipe,
+    Slide,
+    VerticalSlide,
+    Zoom,
+    Fly,
+    FlyRotate,
+    Cube,
+    CubeZoom,
+    CrossZoom,
+    Merge,
+}
+
+/// `floor(size * numerator / denominator)`, clamped to `size`; a zero
+/// denominator yields `size`.
+pub fn transition_extent(size: u32, numerator: u32, denominator: u32) -> u32 {
+    if denominator == 0 { return size }
+    let extent = min_u64(size.to_u64() * numerator.to_u64() / denominator.to_u64(), size.to_u64())
+    extent.to_u32()
+}
+
+/// Floating-point parameters shared by the geometric transition shapes.
+@derive(Copy, Show)
+pub struct TransitionGeometry {
+    sin: f64,
+    cos: f64,
+    scale: f64,
+    second_scale: f64,
+    offset_x: f64,
+    depth: f64,
+    camera: f64,
+}
+
+pub fn TransitionGeometry.identity() -> TransitionGeometry {
+    TransitionGeometry { sin: 0.0, cos: 1.0, scale: 1.0, second_scale: 1.0, offset_x: 0.0, depth: 0.0, camera: 0.0 }
+}
+
+fn trig_millidegrees(millidegrees: u64) -> (f64, f64) {
+    let m = millidegrees % 360_000
+    if m == 0 { return (0.0, 1.0) }
+    if m == 90_000 { return (1.0, 0.0) }
+    if m == 180_000 { return (0.0, -1.0) }
+    if m == 270_000 { return (-1.0, 0.0) }
+    let degrees = m.to_f64() / 1000.0
+    let radians = degrees * std.f64.PI / 180.0
+    std.f64.sin_cos(radians)
+}
+
+fn ratio_f64(top: u64, bottom: u64) -> f64 {
+    top.to_f64() / bottom.to_f64()
+}
+
+/// Parameters of `shape` on a frame `width` wide at progress
+/// `numerator / denominator`. A zero denominator or numerator beyond it is
+/// treated as full progress.
+pub fn TransitionGeometry.new(shape: TransitionShape, width: u32, numerator: u32, denominator: u32) -> TransitionGeometry {
+    let n: u64 = if denominator == 0 || numerator > denominator { 1 } else { numerator.to_u64() }
+    let d: u64 = if denominator == 0 || numerator > denominator { 1 } else { denominator.to_u64() }
+    let wide = width.to_u64()
+    let width_f = width.to_f64()
+    let remaining = d - n
+    if shape == .Fly || shape == .FlyRotate {
+        let sin = 0.0f64
+        let cos = 1.0f64
+        if shape == .FlyRotate {
+            let (s, c) = trig_millidegrees(180_000 * remaining / d)
+            sin = s
+            cos = c
+        }
+        return TransitionGeometry {
+            sin,
+            cos,
+            scale: ratio_f64(d + n, 2 * d),
+            second_scale: 1.0,
+            offset_x: ratio_f64(wide * remaining, d),
+            depth: 0.0,
+            camera: 0.0,
+        }
+    }
+    if shape == .Cube || shape == .CubeZoom {
+        let (sin, cos) = trig_millidegrees(90_000 * n / d)
+        let extra = 0.0f64
+        if shape == .CubeZoom {
+            let two_n = 2 * n
+            let abs_diff = if two_n >= d { two_n - d } else { d - two_n }
+            extra = ratio_f64(wide * (d - abs_diff), d)
+        }
+        return TransitionGeometry {
+            sin,
+            cos,
+            scale: 1.0,
+            second_scale: 1.0,
+            offset_x: 0.0,
+            depth: width_f / 2.0 + extra,
+            camera: 2.0 * width_f,
+        }
+    }
+    if shape == .CrossZoom {
+        return TransitionGeometry {
+            sin: 0.0,
+            cos: 1.0,
+            scale: ratio_f64(d + 2 * n, d),
+            second_scale: ratio_f64(3 * d - 2 * n, d),
+            offset_x: 0.0,
+            depth: 0.0,
+            camera: 0.0,
+        }
+    }
+    TransitionGeometry.identity()
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum TexelSeam {
+    None,
+    Left,
+    Right,
+}
+
+fn floor_i64(x: f64) -> i64 {
+    std.f64.floor(x).to_i64()
+}
+
+fn texel_u8(frame: FrameBuffer, x: i64, y: i64, seam: TexelSeam) -> [u8; 4] {
+    let px = x
+    if seam == .Left {
+        px = max_i64(px, 0)
+    } else if seam == .Right {
+        px = min_i64(px, frame.width.to_i64() - 1)
+    }
+    if px < 0 || y < 0 || px >= frame.width.to_i64() || y >= frame.height.to_i64() {
+        return [0, 0, 0, 0]
+    }
+    let at = y.to_u64() * frame.stride + px.to_u64() * 4
+    [frame.pixels[at], frame.pixels[at + 1], frame.pixels[at + 2], frame.pixels[at + 3]]
+}
+
+/// Bilinear premultiplied sampling at a texel-centre coordinate, floored once
+/// to Q8, transparent outside the frame (port of the reference `Sampler`).
+pub fn sample_transition_bilinear(frame: FrameBuffer, u: f64, v: f64, seam: TexelSeam) -> Rgba8 {
+    let u_limit = frame.width.to_f64() * 256.0
+    let v_limit = frame.height.to_f64() * 256.0
+    let raw_u = u * 256.0
+    let raw_v = v * 256.0
+    if !(raw_u >= -256.0 && raw_u < u_limit && raw_v >= -256.0 && raw_v < v_limit) {
+        return Rgba8.transparent()
+    }
+    let ui = floor_i64(raw_u)
+    let vi = floor_i64(raw_v)
+    let column = if ui >= 0 { ui / 256 } else { -((-ui + 255) / 256) }
+    let row = if vi >= 0 { vi / 256 } else { -((-vi + 255) / 256) }
+    let fx = (ui - column * 256).to_u32()
+    let fy = (vi - row * 256).to_u32()
+    let t0 = texel_u8(frame, column, row, seam)
+    let t1 = texel_u8(frame, column + 1, row, seam)
+    let t2 = texel_u8(frame, column, row + 1, seam)
+    let t3 = texel_u8(frame, column + 1, row + 1, seam)
+    let out = [0u8; 4]
+    let c: u64 = 0
+    while c < 4 {
+        let top = t0[c].to_u64() * (256 - fx.to_u64()) + t1[c].to_u64() * fx.to_u64()
+        let bottom = t2[c].to_u64() * (256 - fx.to_u64()) + t3[c].to_u64() * fx.to_u64()
+        let mixed = (top * (256 - fy.to_u64()) + bottom * fy.to_u64() + 32_768) >> 16
+        out[c] = min_u64(mixed, 255).to_u8()
+        c += 1
+    }
+    Rgba8 { r: out[0], g: out[1], b: out[2], a: out[3] }
+}
+
+fn copy_pixel(mut out: Vec<u8>, dst_at: u64, frame: FrameBuffer, src_at: u64) {
+    out[dst_at] = frame.pixels[src_at]
+    out[dst_at + 1] = frame.pixels[src_at + 1]
+    out[dst_at + 2] = frame.pixels[src_at + 2]
+    out[dst_at + 3] = frame.pixels[src_at + 3]
+}
+
+@derive(Copy, Show)
+struct FlyFace {
+    center_x: f64,
+    center_z: f64,
+    axis_x: f64,
+    axis_z: f64,
+    normal_x: f64,
+    normal_z: f64,
+    facing: f64,
+    camera: f64,
+}
+
+fn FlyFace.new(center_x: f64, center_z: f64, axis_x: f64, axis_z: f64, normal_x: f64, normal_z: f64, camera: f64) -> FlyFace {
+    FlyFace {
+        center_x,
+        center_z,
+        axis_x,
+        axis_z,
+        normal_x,
+        normal_z,
+        facing: center_x * normal_x + (camera + center_z) * normal_z,
+        camera,
+    }
+}
+
+fn FlyFace.hit(face: FlyFace, screen_x: f64, screen_y: f64) -> Option<(f64, f64)> {
+    let denominator = screen_x * face.normal_x + face.camera * face.normal_z
+    if !(face.facing < 0.0) || !(denominator < 0.0) { return .None }
+    let along = face.facing / denominator
+    let world_x = along * screen_x
+    let world_z = along * face.camera - face.camera
+    .Some((
+        (world_x - face.center_x) * face.axis_x + (world_z - face.center_z) * face.axis_z,
+        along * screen_y,
+    ))
+}
+
+/// Renders `shape` from `from` (Program) toward `to` (Preview) at progress
+/// `numerator / denominator`. Both frames must be premultiplied RGBA8 with
+/// equal width, height and stride. Zero progress returns a clone of `from`
+/// and full progress a clone of `to`.
+pub fn render_transition(
+    shape: TransitionShape,
+    from: FrameBuffer,
+    to: FrameBuffer,
+    numerator: u32,
+    denominator: u32,
+) -> FrameBuffer fails { VideoError } {
+    if denominator == 0 { fail VideoError.ZeroDenominator }
+    if numerator > denominator {
+        fail VideoError.NumeratorExceedsDenominator { numerator: numerator.to_u64(), denominator: denominator.to_u64() }
+    }
+    if from.width != to.width {
+        fail VideoError.WidthMismatch { left: from.width.to_u64(), right: to.width.to_u64() }
+    }
+    if from.height != to.height {
+        fail VideoError.HeightMismatch { left: from.height.to_u64(), right: to.height.to_u64() }
+    }
+    if from.stride != to.stride {
+        fail VideoError.StrideMismatch { left: from.stride, right: to.stride }
+    }
+    validate_frame_rgba(from)?
+    validate_frame_rgba(to)?
+    if numerator == 0 { return from.clone() }
+    if numerator == denominator { return to.clone() }
+    let width = from.width
+    let height = from.height
+    let width_u = width.to_u64()
+    let height_u = height.to_u64()
+    let row_bytes = width_u * 4
+    let stride = from.stride
+    let out: Vec<u8> = Vec.filled(from.pixels.len(), 0u8)
+    for i in 0..out.len() { out[i] = from.pixels[i] }
+    let progress = Progress { numerator, denominator }
+    if shape == .Wipe {
+        let boundary = transition_extent(width, numerator, denominator).to_u64() * 4
+        let y: u64 = 0
+        while y < height_u {
+            let row = y * stride
+            let x: u64 = 0
+            while x < min_u64(boundary, row_bytes) {
+                out[row + x] = to.pixels[row + x]
+                x += 1
+            }
+            y += 1
+        }
+    } else if shape == .VerticalWipe {
+        let rows = transition_extent(height, numerator, denominator).to_u64()
+        let y: u64 = 0
+        while y < min_u64(rows, height_u) {
+            let row = y * stride
+            let x: u64 = 0
+            while x < row_bytes {
+                out[row + x] = to.pixels[row + x]
+                x += 1
+            }
+            y += 1
+        }
+    } else if shape == .DiagonalWipe {
+        let edge = transition_extent(width + height, numerator, denominator).to_u64()
+        let y: u64 = 0
+        while y < height_u {
+            let row = y * stride
+            let x: u64 = 0
+            while x < width_u {
+                let take_to = x + y < edge
+                let c: u64 = 0
+                while c < 4 {
+                    out[row + x * 4 + c] = if take_to { to.pixels[row + x * 4 + c] } else { out[row + x * 4 + c] }
+                    c += 1
+                }
+                x += 1
+            }
+            y += 1
+        }
+    } else if shape == .Slide {
+        let offset = transition_extent(width, numerator, denominator).to_u64() * 4
+        let remaining = row_bytes - offset
+        let y: u64 = 0
+        while y < height_u {
+            let row = y * stride
+            let x: u64 = 0
+            while x < remaining {
+                out[row + x] = from.pixels[row + offset + x]
+                x += 1
+            }
+            let x2: u64 = 0
+            while x2 < offset {
+                out[row + remaining + x2] = to.pixels[row + x2]
+                x2 += 1
+            }
+            y += 1
+        }
+    } else if shape == .VerticalSlide {
+        let offset = transition_extent(height, numerator, denominator).to_u64()
+        let remaining = height_u - offset
+        let y: u64 = 0
+        while y < height_u {
+            let row = y * stride
+            let x: u64 = 0
+            while x < row_bytes {
+                let value = if y < remaining {
+                    from.pixels[(y + offset) * stride + x]
+                } else {
+                    to.pixels[(y - remaining) * stride + x]
+                }
+                out[row + x] = value
+                x += 1
+            }
+            y += 1
+        }
+    } else if shape == .Zoom {
+        let zoom_w = transition_extent(width, numerator, denominator).to_u64()
+        let zoom_h = transition_extent(height, numerator, denominator).to_u64()
+        if zoom_w > 0 && zoom_h > 0 {
+            let left = (width_u - zoom_w) / 2
+            let top = (height_u - zoom_h) / 2
+            let oy: u64 = 0
+            while oy < zoom_h {
+                let sy = oy * height_u / zoom_h
+                let ox: u64 = 0
+                while ox < zoom_w {
+                    let sx = ox * width_u / zoom_w
+                    let dst_at = (top + oy) * stride + (left + ox) * 4
+                    let src_at = sy * stride + sx * 4
+                    copy_pixel(mut out, dst_at, to, src_at)
+                    ox += 1
+                }
+                oy += 1
+            }
+        }
+    } else if shape == .Merge {
+        let left_half = width_u / 2
+        let left = transition_extent(width / 2, numerator, denominator).to_u64()
+        let right = transition_extent(width - width / 2, numerator, denominator).to_u64()
+        let y: u64 = 0
+        while y < height_u {
+            let row = y * stride
+            let x: u64 = 0
+            while x < left {
+                let dst_at = row + x * 4
+                let src_at = row + (left_half - left + x) * 4
+                copy_pixel(mut out, dst_at, to, src_at)
+                x += 1
+            }
+            let xr: u64 = 0
+            while xr < right {
+                let dst_at = row + (width_u - right + xr) * 4
+                let src_at = row + (left_half + xr) * 4
+                copy_pixel(mut out, dst_at, to, src_at)
+                xr += 1
+            }
+            y += 1
+        }
+    } else if shape == .Fly || shape == .FlyRotate {
+        let geometry = TransitionGeometry.new(shape, width, numerator, denominator)
+        let center_x = (width_u - 1).to_f64() / 2.0
+        let center_y = (height_u - 1).to_f64() / 2.0
+        let half_w = width_u.to_f64() / 2.0
+        let half_h = height_u.to_f64() / 2.0
+        let y: u64 = 0
+        while y < height_u {
+            let screen_y = y.to_f64() + 0.5 - half_h
+            let x: u64 = 0
+            while x < width_u {
+                let screen_x = x.to_f64() + 0.5 - half_w
+                let dx = screen_x - geometry.offset_x
+                let dy = screen_y
+                let a = (geometry.cos * dx + geometry.sin * dy) / geometry.scale
+                let b = (geometry.cos * dy - geometry.sin * dx) / geometry.scale
+                let preview = sample_transition_bilinear(to, a + center_x, b + center_y, .None)
+                let at = y * stride + x * 4
+                let program = Rgba8 { r: out[at], g: out[at + 1], b: out[at + 2], a: out[at + 3] }
+                let result = source_over_premultiplied(preview, program)
+                out[at] = result.r
+                out[at + 1] = result.g
+                out[at + 2] = result.b
+                out[at + 3] = result.a
+                x += 1
+            }
+            y += 1
+        }
+    } else if shape == .CrossZoom {
+        let geometry = TransitionGeometry.new(shape, width, numerator, denominator)
+        let center_x = (width_u - 1).to_f64() / 2.0
+        let center_y = (height_u - 1).to_f64() / 2.0
+        let half_w = width_u.to_f64() / 2.0
+        let half_h = height_u.to_f64() / 2.0
+        let y: u64 = 0
+        while y < height_u {
+            let screen_y = y.to_f64() + 0.5 - half_h
+            let x: u64 = 0
+            while x < width_u {
+                let screen_x = x.to_f64() + 0.5 - half_w
+                let first = sample_transition_bilinear(from, screen_x / geometry.scale + center_x, screen_y / geometry.scale + center_y, .None)
+                let second = sample_transition_bilinear(to, screen_x / geometry.second_scale + center_x, screen_y / geometry.second_scale + center_y, .None)
+                let at = y * stride + x * 4
+                out[at] = crossfade_channel(first.r, second.r, progress.numerator, progress.denominator)
+                out[at + 1] = crossfade_channel(first.g, second.g, progress.numerator, progress.denominator)
+                out[at + 2] = crossfade_channel(first.b, second.b, progress.numerator, progress.denominator)
+                out[at + 3] = crossfade_channel(first.a, second.a, progress.numerator, progress.denominator)
+                x += 1
+            }
+            y += 1
+        }
+    } else {
+        // Cube / CubeZoom
+        let geometry = TransitionGeometry.new(shape, width, numerator, denominator)
+        let half = width_u.to_f64() / 2.0
+        let front = FlyFace.new(
+            -half * geometry.sin,
+            geometry.depth - half * geometry.cos,
+            geometry.cos,
+            -geometry.sin,
+            -geometry.sin,
+            -geometry.cos,
+            geometry.camera,
+        )
+        let right = FlyFace.new(
+            half * geometry.cos,
+            geometry.depth - half * geometry.sin,
+            geometry.sin,
+            geometry.cos,
+            geometry.cos,
+            -geometry.sin,
+            geometry.camera,
+        )
+        let center_x = (width_u - 1).to_f64() / 2.0
+        let center_y = (height_u - 1).to_f64() / 2.0
+        let half_w = width_u.to_f64() / 2.0
+        let half_h = height_u.to_f64() / 2.0
+        let y: u64 = 0
+        while y < height_u {
+            let screen_y = y.to_f64() + 0.5 - half_h
+            let x: u64 = 0
+            while x < width_u {
+                let screen_x = x.to_f64() + 0.5 - half_w
+                let hf = FlyFace.hit(front, screen_x, screen_y)
+                let hr = FlyFace.hit(right, screen_x, screen_y)
+                let color = Rgba8.transparent()
+                match (hf, hr) {
+                    (.Some(f), .Some(r)) => {
+                        let (a, b) = f
+                        let (ra, rb) = r
+                        if a < half {
+                            color = sample_transition_bilinear(from, a + center_x, b + center_y, .Right)
+                        } else {
+                            color = sample_transition_bilinear(to, ra + center_x, rb + center_y, .Left)
+                        }
+                    }
+                    (.Some(f), .None) => {
+                        let (a, b) = f
+                        color = sample_transition_bilinear(from, a + center_x, b + center_y, .None)
+                    }
+                    (.None, .Some(h)) => {
+                        let (a, b) = h
+                        color = sample_transition_bilinear(to, a + center_x, b + center_y, .None)
+                    }
+                    (.None, .None) => {}
+                }
+                let at = y * stride + x * 4
+                out[at] = color.r
+                out[at + 1] = color.g
+                out[at + 2] = color.b
+                out[at + 3] = color.a
+                x += 1
+            }
+            y += 1
+        }
+    }
+    FrameBuffer { width: from.width, height: from.height, stride: from.stride, pixels: out }
+}
+
+@derive(Copy, Eq, Show)
+struct Progress {
+    numerator: u32,
+    denominator: u32,
+}

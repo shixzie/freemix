@@ -1,0 +1,266 @@
+namespace freemix.protocol
+
+/// Largest item page a slideshow listing answers in one record.
+pub const MAX_SLIDESHOW_SLIDES_PAGE: u32 = 64
+/// Largest total of slide URIs and captions in one listing page.
+pub const MAX_SLIDESHOW_SLIDES_BYTES: u64 = 12 * 1024
+/// Most rows one title row cursor may load.
+pub const MAX_TITLE_ROW_CURSOR_ROWS: u64 = 64
+/// Largest encoded row list of one title row cursor, in bytes.
+pub const MAX_TITLE_ROW_CURSOR_BYTES: u64 = 32 * 1024
+
+/// Opaque cursor for offset pagination; holds the next zero-based offset.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct PageCursor {
+    pub offset: u64,
+}
+
+pub fn PageCursor.new(offset: u64) -> PageCursor {
+    PageCursor { offset }
+}
+
+pub fn PageCursor.get(cursor: PageCursor) -> u64 {
+    cursor.offset
+}
+
+/// A window resolved from a cursor, requested limit, and total count.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CursorWindow {
+    pub offset: u64,
+    pub limit: u32,
+    pub end_offset: u64,
+    pub next: Option<PageCursor>,
+    pub has_more: bool,
+}
+
+/// Resolves cursor pagination against `total` items. `requested_limit` must
+/// be in `1..=max_limit`; an offset past the end yields an empty final page.
+pub fn page_window(
+    cursor: Option<PageCursor>,
+    requested_limit: u32,
+    total: u64,
+    max_limit: u32,
+) -> CursorWindow fails { WireError } {
+    if max_limit == 0 {
+        fail WireError.InvalidField { field: "max_limit", value: "0" }
+    }
+    if requested_limit == 0 || requested_limit > max_limit {
+        fail WireError.OutOfBounds {
+            field: "limit",
+            value: requested_limit.to_u64(),
+            maximum: max_limit.to_u64(),
+        }
+    }
+    let offset = match cursor {
+        .Some(c) => c.offset,
+        .None => 0,
+    }
+    let limit_u64 = requested_limit.to_u64()
+    let start = if offset > total { total } else { offset }
+    let remaining = total - start
+    let take = if limit_u64 > remaining { remaining } else { limit_u64 }
+    let end = start + take
+    let has_more = end < total
+    let next: Option<PageCursor> = if has_more { .Some(PageCursor { offset: end }) } else { .None }
+    CursorWindow {
+        offset: start,
+        limit: requested_limit,
+        end_offset: end,
+        next,
+        has_more,
+    }
+}
+
+/// Next cursor for an offset page, or `None` when the page reaches the end.
+pub fn next_page_cursor(offset: u64, count: u64, total: u64) -> Option<PageCursor> {
+    let end = offset.saturating_add(count)
+    if end < total { .Some(PageCursor { offset: end }) } else { .None }
+}
+
+/// A cursor-paginated collection. Concrete page envelopes always encode as
+/// JSON; the generic wrapper carries the shared shape.
+@derive(Eq, Show, std.Json)
+pub struct CursorPage<T> {
+    pub items: Vec<T>,
+    pub next: Option<PageCursor>,
+    pub total: u64,
+}
+
+/// One listed slide of a slideshow.
+@derive(Eq, Show, std.Json)
+pub struct SlideshowSlide {
+    pub asset_uri: str,
+    pub caption: Option<str>,
+}
+
+/// Asks for slides `offset..offset + limit` of a slideshow listing.
+@derive(Eq, Show, std.Json)
+pub struct SlideshowSlidesRequest {
+    pub request_id: str,
+    pub input: WireInputId,
+    pub offset: u32,
+    pub limit: u32,
+}
+
+pub fn SlideshowSlidesRequest.validate(req: SlideshowSlidesRequest) -> () fails { WireError } {
+    validate_request_id(req.request_id)?
+    if req.limit == 0 || req.limit > MAX_SLIDESHOW_SLIDES_PAGE {
+        fail WireError.OutOfBounds {
+            field: "limit",
+            value: req.limit.to_u64(),
+            maximum: MAX_SLIDESHOW_SLIDES_PAGE.to_u64(),
+        }
+    }
+}
+
+/// Answers a [`SlideshowSlidesRequest`]: the slides from `offset`, at most
+/// the requested count, of a listing of `total` slides at `generation`.
+@derive(Eq, Show, std.Json)
+pub struct SlideshowSlidesMessage {
+    pub request_id: str,
+    pub input: WireInputId,
+    pub generation: u64,
+    pub offset: u32,
+    pub total: u32,
+    pub slides: Vec<SlideshowSlide>,
+}
+
+pub fn SlideshowSlidesMessage.next_cursor(msg: SlideshowSlidesMessage) -> Option<PageCursor> {
+    next_page_cursor(
+        msg.offset.to_u64(),
+        msg.slides.len(),
+        msg.total.to_u64(),
+    )
+}
+
+pub fn SlideshowSlidesMessage.validate(msg: SlideshowSlidesMessage) -> () fails { WireError } {
+    validate_request_id(msg.request_id)?
+    if msg.slides.len() > MAX_SLIDESHOW_SLIDES_PAGE.to_u64() {
+        fail WireError.TooManyItems {
+            field: "slides",
+            count: msg.slides.len(),
+            maximum: MAX_SLIDESHOW_SLIDES_PAGE.to_u64(),
+        }
+    }
+    if msg.offset > msg.total {
+        fail WireError.OutOfBounds {
+            field: "offset",
+            value: msg.offset.to_u64(),
+            maximum: msg.total.to_u64(),
+        }
+    }
+    if msg.offset.to_u64() + msg.slides.len() > msg.total.to_u64() {
+        fail WireError.OutOfBounds {
+            field: "slides",
+            value: msg.offset.to_u64() + msg.slides.len(),
+            maximum: msg.total.to_u64(),
+        }
+    }
+}
+
+/// One raw field/value pair in a title data row.
+@derive(Eq, Show, std.Json)
+pub struct TitleRowValue {
+    pub field: str,
+    pub value: str,
+}
+
+/// What happens when a title row cursor navigates past an end.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TitleRowCursorEdge {
+    Stop,
+    Wrap,
+}
+
+/// One title row-cursor navigation operation.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TitleRowCursorNavigation {
+    First,
+    Last,
+    Next,
+    Previous,
+    Index { index: u32 },
+}
+
+/// Resolves one row-cursor navigation over `rows` loaded rows. The result is
+/// always `None` without rows and otherwise a valid index below `rows`.
+pub fn title_row_cursor_navigate(
+    current: Option<u32>,
+    navigation: TitleRowCursorNavigation,
+    rows: u32,
+    edge: TitleRowCursorEdge,
+) -> Option<u32> {
+    if rows == 0 {
+        return .None
+    }
+    let last = rows - 1
+    match navigation {
+        .First => .Some(0),
+        .Last => .Some(last),
+        .Index { index } => .Some(if index > last {
+            match edge {
+                .Stop => last,
+                .Wrap => index % rows,
+            }
+        } else {
+            index
+        }),
+        .Next => match current {
+            .None => .Some(0),
+            .Some(index) => {
+                if index < last {
+                    .Some(index + 1)
+                } else {
+                    match edge {
+                        .Stop => .Some(last),
+                        .Wrap => .Some(0),
+                    }
+                }
+            }
+        },
+        .Previous => match current {
+            .None => .Some(last),
+            .Some(index) => {
+                if index > 0 {
+                    .Some(index - 1)
+                } else {
+                    match edge {
+                        .Stop => .Some(0),
+                        .Wrap => .Some(last),
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// The daemon's answer to a title row-cursor request.
+@derive(Eq, Show, std.Json)
+pub struct TitleRowCursorResponse {
+    pub protocol: ProtocolVersion,
+    pub request_id: str,
+    pub input: WireInputId,
+    pub loaded: bool,
+    pub edge: TitleRowCursorEdge,
+    pub rows: u32,
+    pub selected: Option<u32>,
+    pub row: Vec<TitleRowValue>,
+    pub error: Option<str>,
+}
+
+pub fn TitleRowCursorResponse.is_valid(resp: TitleRowCursorResponse) -> bool {
+    if resp.loaded {
+        resp.rows.to_u64() <= MAX_TITLE_ROW_CURSOR_ROWS
+            && match resp.selected {
+                .None => true,
+                .Some(index) => index < resp.rows,
+            }
+            && (resp.selected is .Some(_)) == (resp.row.len() > 0)
+    } else {
+        resp.edge is .Stop
+            && resp.rows == 0
+            && resp.selected is .None
+            && resp.row.len() == 0
+    }
+}

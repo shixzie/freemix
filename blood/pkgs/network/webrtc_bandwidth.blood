@@ -1,0 +1,346 @@
+namespace freemix.network
+
+/// Maximum rungs in a ladder.
+pub const WEBRTC_MAX_LADDER_RUNGS: u64 = 8
+/// Largest permitted landscape rung width; portrait swaps the axes.
+pub const WEBRTC_MAX_RUNG_WIDTH: u32 = 1920
+/// Largest permitted landscape rung height; portrait swaps the axes.
+pub const WEBRTC_MAX_RUNG_HEIGHT: u32 = 1080
+/// Largest permitted rung frame rate.
+pub const WEBRTC_MAX_RUNG_FRAME_RATE: u16 = 60
+/// Largest accepted input estimate (10 Gbps).
+pub const WEBRTC_MAX_ESTIMATE_BPS: u64 = 10_000_000_000
+/// Return/guest video bitrate ceiling in bits per second (RC-001: 4 Mbps).
+pub const WEBRTC_MAX_VIDEO_BITRATE_BPS: u64 = 4_000_000
+
+@derive(Eq, Show)
+pub enum WebrtcBandwidthError {
+    EmptyLadder
+    TooManyRungs { maximum: u64 }
+    InvalidRung { index: u64, reason: str }
+    LadderNotAscending { index: u64 }
+    InvalidConfig { reason: str }
+    InvalidEstimate { reason: str }
+    NonMonotonicTime { previous_ms: u64, actual_ms: u64 }
+    RungOutOfRange { index: u64, rungs: u64 }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct WebrtcLadderRung {
+    pub width: u32
+    pub height: u32
+    pub frame_rate: u16
+    pub min_bitrate_bps: u64
+    pub max_bitrate_bps: u64
+}
+
+pub fn WebrtcLadderRung.new(
+    width: u32,
+    height: u32,
+    frame_rate: u16,
+    min_bitrate_bps: u64,
+    max_bitrate_bps: u64,
+) -> WebrtcLadderRung {
+    WebrtcLadderRung { width, height, frame_rate, min_bitrate_bps, max_bitrate_bps }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WebrtcBitrateLadder {
+    pub rungs: Vec<WebrtcLadderRung>
+}
+
+pub fn WebrtcBitrateLadder.new(rungs: Vec<WebrtcLadderRung>) -> WebrtcBitrateLadder fails { WebrtcBandwidthError } {
+    if rungs.is_empty() { fail WebrtcBandwidthError.EmptyLadder }
+    if rungs.len() > WEBRTC_MAX_LADDER_RUNGS {
+        fail WebrtcBandwidthError.TooManyRungs { maximum: WEBRTC_MAX_LADDER_RUNGS }
+    }
+    let index: u64 = 0
+    while index < rungs.len() {
+        let rung = rungs[index]
+        if rung.width == 0 || rung.height == 0 || rung.frame_rate == 0 {
+            fail WebrtcBandwidthError.InvalidRung { index, reason: "dimensions and frame rate must be nonzero" }
+        }
+        if rung.width % 2 != 0 || rung.height % 2 != 0 {
+            fail WebrtcBandwidthError.InvalidRung { index, reason: "dimensions must be even" }
+        }
+        let long_side = std.num.max(rung.width, rung.height)
+        let short_side = std.num.min(rung.width, rung.height)
+        if long_side > WEBRTC_MAX_RUNG_WIDTH || short_side > WEBRTC_MAX_RUNG_HEIGHT {
+            fail WebrtcBandwidthError.InvalidRung { index, reason: "exceeds 1920x1080" }
+        }
+        if rung.frame_rate > WEBRTC_MAX_RUNG_FRAME_RATE {
+            fail WebrtcBandwidthError.InvalidRung { index, reason: "exceeds 60 fps" }
+        }
+        if rung.min_bitrate_bps == 0 || rung.min_bitrate_bps > rung.max_bitrate_bps {
+            fail WebrtcBandwidthError.InvalidRung { index, reason: "bitrate range is empty" }
+        }
+        if rung.max_bitrate_bps > WEBRTC_MAX_VIDEO_BITRATE_BPS {
+            fail WebrtcBandwidthError.InvalidRung { index, reason: "exceeds 4 Mbps" }
+        }
+        if index > 0 {
+            let previous = rungs[index - 1]
+            let pixels = rung.width.to_u64() * rung.height.to_u64()
+            let previous_pixels = previous.width.to_u64() * previous.height.to_u64()
+            if pixels < previous_pixels
+                || rung.min_bitrate_bps <= previous.min_bitrate_bps
+                || rung.max_bitrate_bps < previous.max_bitrate_bps
+            {
+                fail WebrtcBandwidthError.LadderNotAscending { index }
+            }
+        }
+        index += 1
+    }
+    WebrtcBitrateLadder { rungs: rungs.clone() }
+}
+
+pub fn WebrtcBitrateLadder.standard() -> WebrtcBitrateLadder {
+    WebrtcBitrateLadder {
+        rungs: [
+            WebrtcLadderRung.new(320, 180, 15, 150_000, 300_000),
+            WebrtcLadderRung.new(640, 360, 30, 400_000, 800_000),
+            WebrtcLadderRung.new(960, 540, 30, 800_000, 1_500_000),
+            WebrtcLadderRung.new(1280, 720, 30, 1_500_000, 2_500_000),
+            WebrtcLadderRung.new(1920, 1080, 30, 2_500_000, 4_000_000),
+        ],
+    }
+}
+
+pub fn WebrtcBitrateLadder.rung_count(l: WebrtcBitrateLadder) -> u64 { l.rungs.len() }
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WebrtcEstimateSource { Remb, Twcc }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WebrtcBandwidthEstimate {
+    pub at_ms: u64
+    pub source: WebrtcEstimateSource
+    pub bitrate_bps: u64
+    pub loss_permille: u16
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WebrtcControllerConfig {
+    pub headroom_permille: u16
+    pub upgrade_margin_permille: u16
+    pub upgrade_hold_ms: u64
+    pub high_loss_permille: u16
+    pub moderate_loss_permille: u16
+    pub stale_after_ms: u64
+}
+
+pub fn WebrtcControllerConfig.default_config() -> WebrtcControllerConfig {
+    WebrtcControllerConfig {
+        headroom_permille: 900,
+        upgrade_margin_permille: 150,
+        upgrade_hold_ms: 5_000,
+        high_loss_permille: 100,
+        moderate_loss_permille: 20,
+        stale_after_ms: 3_000,
+    }
+}
+
+pub fn WebrtcControllerConfig.validate(c: WebrtcControllerConfig) -> () fails { WebrtcBandwidthError } {
+    if c.headroom_permille == 0 || c.headroom_permille > 1000 {
+        fail WebrtcBandwidthError.InvalidConfig { reason: "headroom must be 1-1000 permille" }
+    }
+    if c.upgrade_margin_permille > 1000 {
+        fail WebrtcBandwidthError.InvalidConfig { reason: "upgrade margin above 1000 permille" }
+    }
+    if c.upgrade_hold_ms == 0 || c.stale_after_ms == 0 {
+        fail WebrtcBandwidthError.InvalidConfig { reason: "hold and staleness must be nonzero" }
+    }
+    if c.moderate_loss_permille == 0
+        || c.moderate_loss_permille >= c.high_loss_permille
+        || c.high_loss_permille > 1000
+    {
+        fail WebrtcBandwidthError.InvalidConfig { reason: "loss thresholds must satisfy 0 < moderate < high <= 1000" }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WebrtcChangeReason { InsufficientBandwidth, HighLoss, SustainedHeadroom, OperatorCap }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WebrtcRungChange {
+    pub from: u64
+    pub to: u64
+    pub reason: WebrtcChangeReason
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WebrtcBandwidthDecision {
+    pub rung: u64
+    pub width: u32
+    pub height: u32
+    pub frame_rate: u16
+    pub target_bitrate_bps: u64
+    pub usable_bitrate_bps: u64
+    pub change: Option<WebrtcRungChange>
+}
+
+@derive(Eq, Show)
+pub struct WebrtcBandwidthController {
+    pub ladder: WebrtcBitrateLadder
+    pub config: WebrtcControllerConfig
+    pub current: u64
+    pub max_rung: u64
+    pub last_at_ms: Option<u64>
+    pub remb: Option<(u64, u64)>
+    pub twcc: Option<(u64, u64)>
+    pub upgrade_since_ms: Option<u64>
+    pub last_loss_step_ms: Option<u64>
+}
+
+pub fn WebrtcBandwidthController.new(
+    ladder: WebrtcBitrateLadder,
+    config: WebrtcControllerConfig,
+) -> WebrtcBandwidthController fails { WebrtcBandwidthError } {
+    config.validate()?
+    if ladder.rungs.is_empty() { fail WebrtcBandwidthError.EmptyLadder }
+    let max_rung = ladder.rungs.len() - 1
+    WebrtcBandwidthController {
+        ladder: ladder.clone(),
+        config,
+        current: 0,
+        max_rung,
+        last_at_ms: .None,
+        remb: .None,
+        twcc: .None,
+        upgrade_since_ms: .None,
+        last_loss_step_ms: .None,
+    }
+}
+
+pub fn WebrtcBandwidthController.current_rung(c: WebrtcBandwidthController) -> u64 { c.current }
+
+pub fn WebrtcBandwidthController.set_max_rung(
+    mut c: WebrtcBandwidthController,
+    max_rung: Option<u64>,
+) -> () fails { WebrtcBandwidthError } {
+    let rungs = c.ladder.rungs.len()
+    match max_rung {
+        .Some(index) if index >= rungs => {
+            fail WebrtcBandwidthError.RungOutOfRange { index, rungs }
+        }
+        .Some(index) => c.max_rung = index,
+        .None => c.max_rung = rungs - 1,
+    }
+    c.upgrade_since_ms = .None
+}
+
+pub fn WebrtcBandwidthController.on_estimate(
+    mut c: WebrtcBandwidthController,
+    estimate: WebrtcBandwidthEstimate,
+) -> WebrtcBandwidthDecision fails { WebrtcBandwidthError } {
+    if c.last_at_ms is .Some(previous_ms) && estimate.at_ms < previous_ms {
+        fail WebrtcBandwidthError.NonMonotonicTime {
+            previous_ms,
+            actual_ms: estimate.at_ms,
+        }
+    }
+    if estimate.loss_permille > 1000 {
+        fail WebrtcBandwidthError.InvalidEstimate { reason: "loss above 1000 permille" }
+    }
+    if estimate.bitrate_bps > WEBRTC_MAX_ESTIMATE_BPS {
+        fail WebrtcBandwidthError.InvalidEstimate { reason: "bitrate above 10 Gbps" }
+    }
+    let now = estimate.at_ms
+    c.last_at_ms = .Some(now)
+    let sample = (now, estimate.bitrate_bps)
+    match estimate.source {
+        .Remb => c.remb = .Some(sample),
+        .Twcc => c.twcc = .Some(sample),
+    }
+    let stale_after = c.config.stale_after_ms
+    let effective: Option<u64> = .None
+    if c.remb is .Some((at, bps)) {
+        if now - at <= stale_after {
+            effective = .Some(bps)
+        }
+    }
+    if c.twcc is .Some((at, bps)) {
+        if now - at <= stale_after {
+            match effective {
+                .Some(other) => effective = .Some(std.num.min(other, bps)),
+                .None => effective = .Some(bps),
+            }
+        }
+    }
+    let effective_bps = effective ?? estimate.bitrate_bps
+    let usable = effective_bps * c.config.headroom_permille.to_u64() / 1000
+    let from = c.current
+    let rungs = c.ladder.rungs.clone()
+    let reason: Option<WebrtcChangeReason> = .None
+    if c.current > c.max_rung {
+        c.current = c.max_rung
+        reason = .Some(.OperatorCap)
+        c.upgrade_since_ms = .None
+    }
+    let loss_step_allowed = match c.last_loss_step_ms {
+        .None => true,
+        .Some(at) => now - at >= c.config.upgrade_hold_ms,
+    }
+    if estimate.loss_permille >= c.config.high_loss_permille && c.current > 0 && loss_step_allowed {
+        c.current -= 1
+        c.last_loss_step_ms = .Some(now)
+        c.upgrade_since_ms = .None
+        reason = .Some(.HighLoss)
+    }
+    if usable < rungs[c.current].min_bitrate_bps {
+        let fitting: u64 = 0
+        let i = c.current
+        while i > 0 {
+            i -= 1
+            if rungs[i].min_bitrate_bps <= usable {
+                fitting = i
+                break
+            }
+        }
+        if fitting != c.current {
+            c.current = fitting
+            reason = .Some(.InsufficientBandwidth)
+        }
+        c.upgrade_since_ms = .None
+    } else if reason is .None
+        && c.current < c.max_rung
+        && estimate.loss_permille < c.config.moderate_loss_permille
+        && usable >= rungs[c.current + 1].min_bitrate_bps
+            * (1000 + c.config.upgrade_margin_permille.to_u64()) / 1000
+    {
+        let since = match c.upgrade_since_ms {
+            .Some(v) => v,
+            .None => {
+                c.upgrade_since_ms = .Some(now)
+                now
+            }
+        }
+        if now - since >= c.config.upgrade_hold_ms {
+            c.current += 1
+            c.upgrade_since_ms = .None
+            reason = .Some(.SustainedHeadroom)
+        }
+    } else {
+        c.upgrade_since_ms = .None
+    }
+    let rung = rungs[c.current]
+    let target = if usable < rung.min_bitrate_bps {
+        rung.min_bitrate_bps
+    } else if usable > rung.max_bitrate_bps {
+        rung.max_bitrate_bps
+    } else {
+        usable
+    }
+    let change: Option<WebrtcRungChange> = match reason {
+        .Some(r) if c.current != from => Option.Some(WebrtcRungChange { from, to: c.current, reason: r }),
+        _ => Option.None,
+    }
+    WebrtcBandwidthDecision {
+        rung: c.current,
+        width: rung.width,
+        height: rung.height,
+        frame_rate: rung.frame_rate,
+        target_bitrate_bps: target,
+        usable_bitrate_bps: usable,
+        change,
+    }
+}

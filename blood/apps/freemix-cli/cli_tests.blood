@@ -1,0 +1,538 @@
+namespace freemix_cli_main
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(path)?
+}
+
+priv fn assert_ppm(bytes: Vec<u8>, width: u64, height: u64) fails { freemix.video.VideoError } {
+    let header = "P6\n${width} ${height}\n255\n"
+    let header_bytes = std.bytes.of_str(header)
+    assert bytes.len() == header_bytes.len() + width * height * 3u64
+    let i = 0u64
+    while i < header_bytes.len() {
+        assert bytes[i] == header_bytes[i]
+        i += 1u64
+    }
+    let decoded = freemix.video.ppm_decode_rgba8(bytes.view_of())?
+    let (decoded_width, decoded_height, rgba) = decoded
+    assert decoded_width.to_u64() == width
+    assert decoded_height.to_u64() == height
+    assert rgba.len() == width * height * 4u64
+}
+
+priv fn assert_png(bytes: Vec<u8>) {
+    assert bytes.len() > 8u64
+    assert bytes[0] == 0x89u8
+    assert bytes[1] == 0x50u8
+    assert bytes[2] == 0x4eu8
+    assert bytes[3] == 0x47u8
+    assert bytes[4] == 0x0du8
+    assert bytes[5] == 0x0au8
+    assert bytes[6] == 0x1au8
+    assert bytes[7] == 0x0au8
+}
+
+test "cli: demo end to end creates schema-118 bundle and valid P6 PPM" {
+    provide { std.sys.MemFs } {
+        let out = run_cli(["demo", "demo.freemix", "program.ppm"].to_vec())
+        assert out.exit_code == 0u8
+        assert out.stderr == ""
+        assert out.stdout.contains("created deterministic four-input simulated show")
+        assert out.stdout.contains("reloaded persisted show")
+        assert out.stdout.contains("rendered 640x360 Program input 3")
+
+        assert std.sys.Fs.exists("demo.freemix/project.json")?
+        let raw = std.sys.Fs.read_text("demo.freemix/project.json")?
+        assert raw.contains("\"schema_version\":118")
+        assert raw.contains("\"project\"")
+        let doc = std.json.decode<freemix.model.ProjectDocument>(raw)?
+        assert doc.schema_version == 118u64
+        assert doc.project.schema_version == 118u64
+        assert doc.project.name == "FreeMix MVP Demo"
+        assert doc.project.inputs.len() == 4u64
+        match doc.project.main_mix {
+            .Some(mix) => {
+                assert mix.desired_program.value == 3u64
+                assert mix.desired_preview.value == 2u64
+            },
+            .None => assert false,
+        }
+
+        let session = load_session("demo.freemix")?
+        assert session.revision == 4u64
+        assert program_value(session.show.clone()) == 3u64
+        assert preview_value(session.show.clone()) == 2u64
+        assert session.project.schema_version == 118u64
+
+        let ppm = read_bytes("program.ppm")?
+        assert_ppm(ppm, 640u64, 360u64)?
+        assert std.sys.Fs.exists("demo.freemix/journal/journal.log")?
+    }
+}
+
+test "cli: second demo on an existing bundle refuses cleanly and preserves bundle" {
+    provide { std.sys.MemFs } {
+        let first = run_cli(["demo", "demo.freemix", "one.ppm"].to_vec())
+        assert first.exit_code == 0u8
+        let before = read_bytes("one.ppm")?
+        let second = run_cli(["demo", "demo.freemix", "two.ppm"].to_vec())
+        assert second.exit_code == 1u8
+        assert second.stdout == ""
+        assert second.stderr.contains("error: destination bundle already exists: demo.freemix")
+        assert !std.sys.Fs.exists("two.ppm")?
+        let session = load_session("demo.freemix")?
+        assert session.revision == 4u64
+        assert program_value(session.show.clone()) == 3u64
+        assert read_bytes("one.ppm")? == before
+    }
+}
+
+test "cli: demo without output only persists the bundle" {
+    provide { std.sys.MemFs } {
+        let out = run_cli(["demo", "demo.freemix"].to_vec())
+        assert out.exit_code == 0u8
+        assert out.stderr == ""
+        assert out.stdout.contains("program=3 name=\"Input 3\" preview=2 name=\"Input 2\"")
+        assert out.stdout.contains("revision=4")
+        assert std.sys.Fs.exists("demo.freemix/project.json")?
+        let status = run_cli(["status", "demo.freemix"].to_vec())
+        assert status.exit_code == 0u8
+        assert status.stdout.contains("program=3 name=\"Input 3\" preview=2 name=\"Input 2\"")
+        assert status.stdout.contains("revision=4")
+    }
+}
+
+test "cli: demo supports PNG output extension" {
+    provide { std.sys.MemFs } {
+        let out = run_cli(["demo", "demo.freemix", "program.png"].to_vec())
+        assert out.exit_code == 0u8
+        assert out.stdout.contains("(png,")
+        assert_png(read_bytes("program.png")?)
+        let session = load_session("demo.freemix")?
+        assert session.revision == 4u64
+        assert program_value(session.show.clone()) == 3u64
+    }
+}
+
+test "cli: new creates four-input simulated schema-118 bundle and human status" {
+    provide { std.sys.MemFs } {
+        let out = run_cli(["new", "studio.freemix"].to_vec())
+        assert out.exit_code == 0u8
+        assert out.stderr == ""
+        assert out.stdout.contains("created bundle studio.freemix inputs=4 schema_version=118")
+        assert out.stdout.contains("project_id=1 show=\"FreeMix Show\" schema_version=118 revision=0 frame=0")
+        assert out.stdout.contains("program=1 name=\"Input 1\" preview=3 name=\"Input 3\"")
+        assert out.stdout.contains("inputs=4 recording=[false,false] overlays=0")
+        assert out.stdout.contains("input id=1 name=\"Input 1\" kind=simulated-bars")
+        assert out.stdout.contains("input id=4 name=\"Input 4\" kind=simulated-bars")
+
+        let raw = std.sys.Fs.read_text("studio.freemix/project.json")?
+        let doc = std.json.decode<freemix.model.ProjectDocument>(raw)?
+        assert doc.schema_version == 118u64
+        assert doc.project.inputs.len() == 4u64
+        let session = load_session("studio.freemix")?
+        assert session.revision == 0u64
+        assert program_value(session.show.clone()) == 1u64
+        assert preview_value(session.show.clone()) == 3u64
+
+        let status = run_cli(["status", "studio.freemix"].to_vec())
+        assert status.exit_code == 0u8
+        assert status.stdout.contains("program=1 name=\"Input 1\" preview=3 name=\"Input 3\"")
+        assert status.stdout.contains("schema_version=118 revision=0")
+    }
+}
+
+test "cli: new rejects existing bundles and invalid roots, honors --name" {
+    provide { std.sys.MemFs } {
+        assert run_cli(["new", "one.freemix"].to_vec()).exit_code == 0u8
+        let again = run_cli(["new", "one.freemix"].to_vec())
+        assert again.exit_code == 1u8
+        assert again.stderr.contains("destination bundle already exists: one.freemix")
+        assert again.stdout == ""
+
+        let named = run_cli(["new", "named.freemix", "--name", "Studio Show"].to_vec())
+        assert named.exit_code == 0u8
+        assert named.stdout.contains("show=\"Studio Show\"")
+        let status = run_cli(["status", "named.freemix", "--json"].to_vec())
+        assert status.exit_code == 0u8
+        let decoded = std.json.decode<CliStatus>(status.stdout.clone())?
+        assert decoded.name == "Studio Show"
+
+        let invalid = run_cli(["new", "notbundle"].to_vec())
+        assert invalid.exit_code == 1u8
+        assert invalid.stderr.contains("not a .freemix directory")
+        assert !std.sys.Fs.exists("notbundle")?
+    }
+}
+
+test "cli: status --json decodes CliStatus with defaults and inputs table" {
+    provide { std.sys.MemFs } {
+        assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
+        let out = run_cli(["status", "show.freemix", "--json"].to_vec())
+        assert out.exit_code == 0u8
+        assert out.stderr == ""
+        let status = std.json.decode<CliStatus>(out.stdout.clone())?
+        assert status.name == "FreeMix Show"
+        assert status.project_id == 1u64
+        assert status.schema_version == 118u64
+        assert status.revision == 0u64
+        assert status.frame == 0u64
+        assert status.program == 1u64
+        assert status.program_name == "Input 1"
+        assert status.preview == 3u64
+        assert status.preview_name == "Input 3"
+        assert status.inputs.len() == 4u64
+        assert status.inputs[0].id == 1u64
+        assert status.inputs[0].name == "Input 1"
+        assert status.inputs[0].kind == "simulated-bars"
+        assert status.inputs[3].id == 4u64
+        assert status.inputs[3].name == "Input 4"
+        assert status.recording_desired.len() == 2u64
+        assert !status.recording_desired[0]
+        assert !status.recording_desired[1]
+    }
+}
+
+test "cli: preview 2 persists across fresh invocations" {
+    provide { std.sys.MemFs } {
+        assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
+        let preview = run_cli(["preview", "show.freemix", "2"].to_vec())
+        assert preview.exit_code == 0u8
+        assert preview.stderr == ""
+        assert preview.stdout.contains("preview=2 name=\"Input 2\" program=1 revision=1")
+
+        let status = run_cli(["status", "show.freemix", "--json"].to_vec())
+        assert status.exit_code == 0u8
+        let decoded = std.json.decode<CliStatus>(status.stdout.clone())?
+        assert decoded.preview == 2u64
+        assert decoded.preview_name == "Input 2"
+        assert decoded.program == 1u64
+        assert decoded.revision == 1u64
+
+        let doc = std.json.decode<freemix.model.ProjectDocument>(std.sys.Fs.read_text("show.freemix/project.json")?)?
+        match doc.project.main_mix {
+            .Some(mix) => {
+                assert mix.desired_program.value == 1u64
+                assert mix.desired_preview.value == 2u64
+            },
+            .None => assert false,
+        }
+        let recovered = freemix.persistence.recover_bundle("show.freemix")?
+        assert recovered.last_revision == 1u64
+        assert recovered.receipts.len() == 1u64
+        match recovered.receipts[0].outcome.clone() {
+            .Accepted { revision, .. } => assert revision == 1u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "cli: preview accepts an exact input name" {
+    provide { std.sys.MemFs } {
+        assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
+        let preview = run_cli(["preview", "show.freemix", "Input 2"].to_vec())
+        assert preview.exit_code == 0u8
+        assert preview.stdout.contains("preview=2 name=\"Input 2\"")
+        let status = run_cli(["status", "show.freemix", "--json"].to_vec())
+        let decoded = std.json.decode<CliStatus>(status.stdout.clone())?
+        assert decoded.preview == 2u64
+        assert decoded.revision == 1u64
+        let by_name = run_cli(["preview", "show.freemix", "Input 4"].to_vec())
+        assert by_name.exit_code == 0u8
+        let status2 = std.json.decode<CliStatus>(run_cli(["status", "show.freemix", "--json"].to_vec()).stdout.clone())?
+        assert status2.preview == 4u64
+        assert status2.revision == 2u64
+    }
+}
+
+test "cli: unknown preview input and refused preview keep state unchanged" {
+    provide { std.sys.MemFs } {
+        assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
+        let unknown = run_cli(["preview", "show.freemix", "99"].to_vec())
+        assert unknown.exit_code == 1u8
+        assert unknown.stdout == ""
+        assert unknown.stderr.contains("unknown input `99`")
+        assert run_cli(["preview", "show.freemix", "Input 99"].to_vec()).exit_code == 1u8
+
+        // Previewing Program (input 1) is refused by the engine reducer.
+        let program_preview = run_cli(["preview", "show.freemix", "1"].to_vec())
+        assert program_preview.exit_code == 1u8
+        assert program_preview.stdout == ""
+        assert program_preview.stderr.contains("error: conflict:")
+        // Previewing the already-selected Preview (input 3) is also refused.
+        let same_preview = run_cli(["preview", "show.freemix", "3"].to_vec())
+        assert same_preview.exit_code == 1u8
+        assert same_preview.stderr.contains("error: conflict:")
+
+        let status = std.json.decode<CliStatus>(run_cli(["status", "show.freemix", "--json"].to_vec()).stdout.clone())?
+        assert status.program == 1u64
+        assert status.preview == 3u64
+        assert status.revision == 0u64
+
+        let recovered = freemix.persistence.recover_bundle("show.freemix")?
+        assert recovered.last_revision == 0u64
+        // Only the two engine refusals are journaled; unknown input fails
+        // before touching the journal.
+        assert recovered.receipts.len() == 2u64
+        match recovered.receipts[0].outcome.clone() {
+            .Rejected { current_revision, .. } => assert current_revision == 0u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "cli: cut swaps program and preview and persists" {
+    provide { std.sys.MemFs } {
+        assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
+        let cut = run_cli(["cut", "show.freemix"].to_vec())
+        assert cut.exit_code == 0u8
+        assert cut.stdout.contains("program=3 name=\"Input 3\" preview=1 revision=1")
+        let status = std.json.decode<CliStatus>(run_cli(["status", "show.freemix", "--json"].to_vec()).stdout.clone())?
+        assert status.program == 3u64
+        assert status.preview == 1u64
+        assert status.revision == 1u64
+        let doc = std.json.decode<freemix.model.ProjectDocument>(std.sys.Fs.read_text("show.freemix/project.json")?)?
+        match doc.project.main_mix {
+            .Some(mix) => {
+                assert mix.desired_program.value == 3u64
+                assert mix.desired_preview.value == 1u64
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "cli: preview 2 then cut then status then render across fresh invocations" {
+    provide { std.sys.MemFs } {
+        assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
+        let preview = run_cli(["preview", "show.freemix", "2"].to_vec())
+        assert preview.exit_code == 0u8
+        assert preview.stdout.contains("revision=1")
+        let status1 = std.json.decode<CliStatus>(run_cli(["status", "show.freemix", "--json"].to_vec()).stdout.clone())?
+        assert status1.preview == 2u64
+        assert status1.program == 1u64
+        assert status1.revision == 1u64
+
+        let cut = run_cli(["cut", "show.freemix"].to_vec())
+        assert cut.exit_code == 0u8
+        assert cut.stdout.contains("program=2 name=\"Input 2\" preview=1 revision=2")
+        let status2 = std.json.decode<CliStatus>(run_cli(["status", "show.freemix", "--json"].to_vec()).stdout.clone())?
+        assert status2.program == 2u64
+        assert status2.program_name == "Input 2"
+        assert status2.preview == 1u64
+        assert status2.revision == 2u64
+
+        let render = run_cli(["render", "show.freemix", "program.ppm"].to_vec())
+        assert render.exit_code == 0u8
+        assert render.stdout.contains("rendered 640x360 Program input 2")
+        assert_ppm(read_bytes("program.ppm")?, 640u64, 360u64)?
+
+        let recovered = freemix.persistence.recover_bundle("show.freemix")?
+        assert recovered.last_revision == 2u64
+        assert recovered.receipts.len() == 2u64
+    }
+}
+
+test "cli: fade with explicit frames completes transition and persists" {
+    provide { std.sys.MemFs } {
+        assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
+        assert run_cli(["preview", "show.freemix", "2"].to_vec()).exit_code == 0u8
+        let fade = run_cli(["fade", "show.freemix", "4"].to_vec())
+        assert fade.exit_code == 0u8
+        assert fade.stderr == ""
+        assert fade.stdout.contains("program=2 name=\"Input 2\" preview=1 frames=4 transition=completed revision=2")
+        let status = std.json.decode<CliStatus>(run_cli(["status", "show.freemix", "--json"].to_vec()).stdout.clone())?
+        assert status.program == 2u64
+        assert status.preview == 1u64
+        assert status.revision == 2u64
+        let session = load_session("show.freemix")?
+        assert session.revision == 2u64
+        assert program_value(session.show.clone()) == 2u64
+        assert preview_value(session.show.clone()) == 1u64
+        let doc = std.json.decode<freemix.model.ProjectDocument>(std.sys.Fs.read_text("show.freemix/project.json")?)?
+        match doc.project.main_mix {
+            .Some(mix) => {
+                assert mix.desired_program.value == 2u64
+                assert mix.desired_preview.value == 1u64
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "cli: fade defaults to the 30-frame transition duration" {
+    provide { std.sys.MemFs } {
+        assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
+        assert run_cli(["preview", "show.freemix", "2"].to_vec()).exit_code == 0u8
+        let fade = run_cli(["fade", "show.freemix"].to_vec())
+        assert fade.exit_code == 0u8
+        assert fade.stdout.contains("frames=30 transition=completed revision=2")
+        assert fade.stdout.contains("program=2 name=\"Input 2\"")
+    }
+}
+
+test "cli: zero-frame fade is refused by the engine and leaves state intact" {
+    provide { std.sys.MemFs } {
+        assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
+        assert run_cli(["preview", "show.freemix", "2"].to_vec()).exit_code == 0u8
+        let fade = run_cli(["fade", "show.freemix", "0"].to_vec())
+        assert fade.exit_code == 1u8
+        assert fade.stdout == ""
+        assert fade.stderr.contains("error:")
+        let status = std.json.decode<CliStatus>(run_cli(["status", "show.freemix", "--json"].to_vec()).stdout.clone())?
+        assert status.program == 1u64
+        assert status.preview == 2u64
+        assert status.revision == 1u64
+    }
+}
+
+test "cli: render PPM honors width/height options and validates dimensions" {
+    provide { std.sys.MemFs } {
+        assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
+        let render = run_cli(["render", "show.freemix", "small.ppm", "--width", "64", "--height", "36"].to_vec())
+        assert render.exit_code == 0u8
+        assert render.stderr == ""
+        assert render.stdout.contains("rendered 64x36 Program input 1 to small.ppm (ppm,")
+        assert_ppm(read_bytes("small.ppm")?, 64u64, 36u64)?
+
+        let preview = run_cli(["render", "show.freemix", "preview.ppm", "--width", "64", "--height", "36", "--target", "preview"].to_vec())
+        assert preview.exit_code == 0u8
+        assert preview.stdout.contains("Preview input 3")
+        assert_ppm(read_bytes("preview.ppm")?, 64u64, 36u64)?
+
+        let too_small = run_cli(["render", "show.freemix", "bad.ppm", "--width", "16", "--height", "16"].to_vec())
+        assert too_small.exit_code == 1u8
+        assert too_small.stdout == ""
+        assert too_small.stderr.contains("too small")
+        assert !std.sys.Fs.exists("bad.ppm")?
+
+        let zero = run_cli(["render", "show.freemix", "zero.ppm", "--width", "0", "--height", "36"].to_vec())
+        assert zero.exit_code == 1u8
+        assert zero.stderr.contains("too small")
+    }
+}
+
+test "cli: render PNG writes a PNG signature" {
+    provide { std.sys.MemFs } {
+        assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
+        let render = run_cli(["render", "show.freemix", "still.png", "--width", "64", "--height", "36"].to_vec())
+        assert render.exit_code == 0u8
+        assert render.stderr == ""
+        assert render.stdout.contains("Program input 1 to still.png (png,")
+        let bytes = read_bytes("still.png")?
+        assert_png(bytes)
+    }
+}
+
+test "cli: rendered bytes reflect Program/Preview switcher state" {
+    provide { std.sys.MemFs } {
+        assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
+        assert run_cli(["render", "show.freemix", "p1.ppm", "--width", "64", "--height", "36"].to_vec()).exit_code == 0u8
+        assert run_cli(["render", "show.freemix", "preview.ppm", "--width", "64", "--height", "36", "--target", "preview"].to_vec()).exit_code == 0u8
+        assert run_cli(["preview", "show.freemix", "2"].to_vec()).exit_code == 0u8
+        assert run_cli(["cut", "show.freemix"].to_vec()).exit_code == 0u8
+        let p2 = run_cli(["render", "show.freemix", "p2.ppm", "--width", "64", "--height", "36"].to_vec())
+        assert p2.exit_code == 0u8
+        assert p2.stdout.contains("Program input 2")
+        let program1 = read_bytes("p1.ppm")?
+        let preview3 = read_bytes("preview.ppm")?
+        let program2 = read_bytes("p2.ppm")?
+        assert program1 != preview3
+        assert program1 != program2
+        assert preview3 != program2
+        assert_ppm(program1.clone(), 64u64, 36u64)?
+        assert_ppm(preview3, 64u64, 36u64)?
+        assert_ppm(program2, 64u64, 36u64)?
+    }
+}
+
+test "cli: status/render/preview/cut on missing or non-bundle paths fail cleanly" {
+    provide { std.sys.MemFs } {
+        let commands: Vec<Vec<str>> = [
+            ["status", "missing.freemix"].to_vec(),
+            ["render", "missing.freemix", "out.ppm"].to_vec(),
+            ["preview", "missing.freemix", "2"].to_vec(),
+            ["cut", "missing.freemix"].to_vec(),
+        ].to_vec()
+        for command in commands {
+            let out = run_cli(command)
+            assert out.exit_code == 1u8
+            assert out.stdout == ""
+            assert out.stderr.contains("error:")
+            assert out.stderr.contains("does not exist")
+        }
+
+        std.sys.Fs.write("plain.freemix", std.bytes.of_str("not a directory"))?
+        let file_status = run_cli(["status", "plain.freemix"].to_vec())
+        assert file_status.exit_code == 1u8
+        assert file_status.stderr.contains("not a .freemix directory bundle")
+        let file_render = run_cli(["render", "plain.freemix", "out.ppm"].to_vec())
+        assert file_render.exit_code == 1u8
+        assert !std.sys.Fs.exists("out.ppm")?
+
+        std.sys.Fs.make_dir_all("empty.freemix")?
+        let empty_status = run_cli(["status", "empty.freemix"].to_vec())
+        assert empty_status.exit_code == 1u8
+        assert empty_status.stderr.contains("not a .freemix directory bundle")
+
+        let bad_root = run_cli(["new", "notroot"].to_vec())
+        assert bad_root.exit_code == 1u8
+        assert bad_root.stderr.contains("not a .freemix directory")
+        assert !std.sys.Fs.exists("notroot")?
+    }
+}
+
+test "cli: journal retains accepted and refused receipts with advances only on accepted" {
+    provide { std.sys.MemFs } {
+        assert run_cli(["new", "show.freemix"].to_vec()).exit_code == 0u8
+        assert run_cli(["preview", "show.freemix", "2"].to_vec()).exit_code == 0u8
+        let refused = run_cli(["preview", "show.freemix", "1"].to_vec())
+        assert refused.exit_code == 1u8
+        let recovered = freemix.persistence.recover_bundle("show.freemix")?
+        assert recovered.last_revision == 1u64
+        assert recovered.receipts.len() == 2u64
+        match recovered.receipts[0].outcome.clone() {
+            .Accepted { revision, target_frame } => {
+                assert revision == 1u64
+                assert target_frame == 0u64
+            },
+            _ => assert false,
+        }
+        match recovered.receipts[1].outcome.clone() {
+            .Rejected { current_revision, code, .. } => {
+                assert current_revision == 1u64
+                assert code == "conflict"
+            },
+            _ => assert false,
+        }
+        let journal = std.sys.Fs.read_text("show.freemix/journal/journal.log")?
+        assert journal.contains("\"effect\":\"DeclarativeMutation\"")
+        assert journal.contains("\"effect\":\"RejectedCommand\"")
+        assert journal.contains("preview input 2")
+        assert journal.contains("preview input 1")
+        // State still reflects only the accepted command.
+        let status = std.json.decode<CliStatus>(run_cli(["status", "show.freemix", "--json"].to_vec()).stdout.clone())?
+        assert status.program == 1u64
+        assert status.preview == 2u64
+        assert status.revision == 1u64
+    }
+}
+
+test "cli: demo results match a second reload and fresh status" {
+    provide { std.sys.MemFs } {
+        assert run_cli(["demo", "demo.freemix", "program.ppm"].to_vec()).exit_code == 0u8
+        let status = run_cli(["status", "demo.freemix", "--json"].to_vec())
+        assert status.exit_code == 0u8
+        let decoded = std.json.decode<CliStatus>(status.stdout.clone())?
+        assert decoded.name == "FreeMix MVP Demo"
+        assert decoded.program == 3u64
+        assert decoded.program_name == "Input 3"
+        assert decoded.preview == 2u64
+        assert decoded.preview_name == "Input 2"
+        assert decoded.revision == 4u64
+        assert decoded.inputs.len() == 4u64
+        let recovered = freemix.persistence.recover_bundle("demo.freemix")?
+        assert recovered.last_revision == 4u64
+        assert recovered.receipts.len() == 4u64
+    }
+}

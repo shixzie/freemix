@@ -1,0 +1,267 @@
+namespace freemix.switcher
+
+/// Exact Fade-to-Black FNV-style curve offset across [0, 1] for one frame.
+pub fn fade_curve_offset(curve_code: u8, distance: u32, elapsed: u32, duration: u32) -> u32 {
+    if duration == 0 || elapsed == 0 || distance == 0 { return 0 }
+    if elapsed >= duration { return distance }
+    let d = duration.to_u64()
+    let e = elapsed.to_u64()
+    let dist = distance.to_u64()
+    let offset: u64 = match curve_code % 3 {
+        0 => dist * e / d,
+        1 => {
+            let num = e * e * (3 * d - 2 * e)
+            let den = d * d * d
+            dist * num / den
+        }
+        _ => {
+            let t = e * 1_000 / d
+            let t2 = t * t
+            let t3 = t2 * t
+            let factor = 10_000_000 + 6 * t2 - 15_000 * t
+            let scaled = t3 * factor / 1_000_000_000
+            dist * scaled / 1_000_000
+        }
+    }
+    if offset > dist { distance } else { offset.to_u32() }
+}
+
+pub fn fade_to_black_endpoint(target: FadeToBlackTarget) -> u32 {
+    match target {
+        .Live => 0
+        .Black => FADE_TO_BLACK_DENOMINATOR
+    }
+}
+
+/// Exact progress of an automatic Fade-to-Black move at one frame.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct FadeToBlackMotion {
+    pub start: u32
+    pub target: FadeToBlackTarget
+    pub duration_frames: u32
+    pub elapsed_frames: u32
+    pub curve: u8
+}
+
+pub fn FadeToBlackMotion.position_at(motion: FadeToBlackMotion, elapsed_frames: u32) -> u32 {
+    let start = motion.start
+    let end = fade_to_black_endpoint(motion.target)
+    let distance: u32 = if end >= start { end - start } else { start - end }
+    let offset = fade_curve_offset(motion.curve, distance, elapsed_frames, motion.duration_frames)
+    if end >= start { start + offset } else { start - offset }
+}
+
+/// Bounded deterministic automatic Fade-to-Black control state.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct FadeToBlackController {
+    pub position: u32
+    pub target: FadeToBlackTarget
+    pub automatic: Option<FadeToBlackMotion>
+}
+
+pub fn FadeToBlackController.default() -> FadeToBlackController {
+    FadeToBlackController {
+        position: 0,
+        target: .Live,
+        automatic: .None,
+    }
+}
+
+pub fn FadeToBlackController.settled(target: FadeToBlackTarget) -> FadeToBlackController {
+    FadeToBlackController {
+        position: fade_to_black_endpoint(target),
+        target,
+        automatic: .None,
+    }
+}
+
+pub fn FadeToBlackController.is_automatic(controller: FadeToBlackController) -> bool {
+    controller.automatic is .Some(_)
+}
+
+/// Result of a Fade-to-Black request.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum FadeToBlackRequest {
+    Unchanged
+    Started { from: u16, target: FadeToBlackTarget, duration_frames: u32 }
+    Completed { active: bool }
+}
+
+/// Requests a new automatic Fade-to-Black move. Repeating the current target is
+/// idempotent and never restarts progress; a reversed request starts from the
+/// exact current position.
+pub fn fade_to_black_request(
+    controller: FadeToBlackController,
+    target: FadeToBlackTarget,
+    duration_frames: u32,
+    curve: u8,
+) -> Result<(FadeToBlackController, FadeToBlackRequest), Refusal> {
+    if duration_frames == 0 || duration_frames > MAX_FADE_TO_BLACK_DURATION_FRAMES {
+        return .Err(Refusal.InvalidFadeToBlackDuration { duration_frames, maximum: MAX_FADE_TO_BLACK_DURATION_FRAMES })
+    }
+    if controller.target == target {
+        return .Ok((controller, .Unchanged))
+    }
+    let next = controller
+    let end = fade_to_black_endpoint(target)
+    if controller.position == end {
+        next.target = target
+        next.automatic = .None
+        return .Ok((next, .Completed { active: target.active() }))
+    }
+    let from = controller.position.to_u16()
+    next.target = target
+    next.automatic = .Some(FadeToBlackMotion {
+        start: controller.position,
+        target,
+        duration_frames,
+        elapsed_frames: 0,
+        curve: curve % 3,
+    })
+    return .Ok((next, .Started { from, target, duration_frames }))
+}
+
+/// Result of advancing one Fade-to-Black controller by a frame.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct FadeToBlackAdvance {
+    pub controller: FadeToBlackController
+    pub position_changed: Option<u16>
+    pub completed: Option<bool>
+}
+
+pub fn fade_to_black_advance(controller: FadeToBlackController) -> FadeToBlackAdvance {
+    match controller.automatic {
+        .None => FadeToBlackAdvance {
+            controller,
+            position_changed: .None,
+            completed: .None,
+        },
+        .Some(motion) => {
+            let previous = controller.position
+            let elapsed = motion.elapsed_frames + 1
+            let next_motion = motion
+            next_motion.elapsed_frames = elapsed
+            let next = controller
+            if elapsed >= motion.duration_frames {
+                let end = fade_to_black_endpoint(motion.target)
+                next.position = end
+                next.automatic = .None
+                FadeToBlackAdvance {
+                    controller: next,
+                    position_changed: if end == previous { .None } else { .Some(end.to_u16()) },
+                    completed: .Some(motion.target.active()),
+                }
+            } else {
+                let pos = FadeToBlackMotion.position_at(next_motion, elapsed)
+                next.position = pos
+                next.automatic = .Some(next_motion)
+                FadeToBlackAdvance {
+                    controller: next,
+                    position_changed: if pos == previous { .None } else { .Some(pos.to_u16()) },
+                    completed: .None,
+                }
+            }
+        }
+    }
+}
+
+/// Manual T-bar state for one mix, with a normalized basis-point position
+/// in 0..=10000 and an optional Stinger clip length.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct TBarState {
+    pub kind: TransitionKind
+    pub from: MixSource
+    pub to: MixSource
+    pub interval_start: u16
+    pub position: u16
+    pub clip_frames: u32
+}
+
+pub fn TBarState.new(kind: TransitionKind, from: MixSource, to: MixSource) -> TBarState {
+    TBarState {
+        kind,
+        from,
+        to,
+        interval_start: 0,
+        position: 0,
+        clip_frames: 0,
+    }
+}
+
+pub fn TBarState.with_clip_frames(t_bar: TBarState, clip_frames: u32) -> TBarState {
+    TBarState { clip_frames, ..t_bar }
+}
+
+pub fn TBarState.clip_frame_at(t_bar: TBarState, position: u16) -> u32 {
+    if t_bar.clip_frames == 0 { return 0 }
+    let frame = position.to_u64() * t_bar.clip_frames.to_u64() / T_BAR_MAX_BASIS_POINTS
+    let frame32 = frame.to_u32()
+    let max_frame = t_bar.clip_frames - 1
+    if frame32 > max_frame { max_frame } else { frame32 }
+}
+
+/// A timed transition running inside one mix.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct TransitionRun {
+    pub kind: TransitionKind
+    pub from: MixSource
+    pub to: MixSource
+    pub duration_frames: u32
+    pub elapsed_frames: u32
+    pub swapped: bool
+    pub cut_point_frames: u32
+    pub stinger_phase: Option<StingerPhase>
+}
+
+pub fn TransitionRun.for_mix(kind: TransitionKind, from: MixSource, to: MixSource, duration_frames: u32) -> TransitionRun {
+    TransitionRun {
+        kind,
+        from,
+        to,
+        duration_frames,
+        elapsed_frames: 0,
+        swapped: false,
+        cut_point_frames: 0,
+        stinger_phase: .None,
+    }
+}
+
+pub fn TransitionRun.for_stinger(
+    slot: u8,
+    from: MixSource,
+    to: MixSource,
+    duration_frames: u32,
+    cut_point_frames: u32,
+) -> TransitionRun {
+    TransitionRun {
+        kind: .Stinger { slot },
+        from,
+        to,
+        duration_frames,
+        elapsed_frames: 0,
+        swapped: false,
+        cut_point_frames,
+        stinger_phase: .Some(.PlayingBeforeCut),
+    }
+}
+
+pub fn TransitionRun.mix_numerator(run: TransitionRun) -> u32 { run.elapsed_frames }
+
+pub fn TransitionRun.mix_end_numerator(run: TransitionRun) -> u32 {
+    let next = run.elapsed_frames + 1
+    if next < run.duration_frames { next } else { run.duration_frames }
+}
+
+pub fn TBarState.mix_numerator(t_bar: TBarState) -> u32 {
+    match t_bar.kind {
+        .Stinger { .. } => t_bar.clip_frame_at(t_bar.position),
+        _ => t_bar.position.to_u32(),
+    }
+}
+
+pub fn TBarState.mix_denominator(t_bar: TBarState) -> u32 {
+    match t_bar.kind {
+        .Stinger { .. } => t_bar.clip_frames,
+        _ => T_BAR_MAX_BASIS_POINTS.to_u32(),
+    }
+}

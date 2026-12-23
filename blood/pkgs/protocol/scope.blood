@@ -1,0 +1,167 @@
+namespace freemix.protocol
+
+/// Bins per waveform/parade/vectorscope axis and per histogram channel.
+pub const SCOPE_REPORT_BINS: u64 = 64
+/// Cells in one waveform grid.
+pub const SCOPE_REPORT_WAVEFORM_CELLS: u64 = SCOPE_REPORT_BINS * SCOPE_REPORT_BINS
+/// Cells in the three-plane RGB parade grid.
+pub const SCOPE_REPORT_PARADE_CELLS: u64 = 3 * SCOPE_REPORT_BINS * SCOPE_REPORT_BINS
+/// Cells in one vectorscope grid.
+pub const SCOPE_REPORT_VECTORSCOPE_CELLS: u64 = SCOPE_REPORT_BINS * SCOPE_REPORT_BINS
+/// Cells in the four-channel histogram grid.
+pub const SCOPE_REPORT_HISTOGRAM_CELLS: u64 = 4 * SCOPE_REPORT_BINS
+/// Largest scope report cadence, in frames.
+pub const MAX_SCOPE_CADENCE_FRAMES: u16 = 3_600
+/// Basis points in a whole split.
+pub const FULL_SPLIT_BASIS_POINTS: u32 = 10_000
+
+/// One scope analysis selection axis.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ScopeAxis {
+    Waveform,
+    Parade,
+    Vectorscope,
+    Histogram,
+}
+
+pub fn ScopeAxis.token(axis: ScopeAxis) -> str {
+    match axis {
+        .Waveform => "waveform",
+        .Parade => "parade",
+        .Vectorscope => "vectorscope",
+        .Histogram => "histogram",
+    }
+}
+
+pub fn ScopeAxis.from_token(token: str) -> Option<ScopeAxis> {
+    match token {
+        "waveform" => .Some(.Waveform),
+        "parade" => .Some(.Parade),
+        "vectorscope" => .Some(.Vectorscope),
+        "histogram" => .Some(.Histogram),
+        _ => .None,
+    }
+}
+
+pub fn ScopeAxis.cells(axis: ScopeAxis) -> u64 {
+    match axis {
+        .Waveform => SCOPE_REPORT_WAVEFORM_CELLS,
+        .Parade => SCOPE_REPORT_PARADE_CELLS,
+        .Vectorscope => SCOPE_REPORT_VECTORSCOPE_CELLS,
+        .Histogram => SCOPE_REPORT_HISTOGRAM_CELLS,
+    }
+}
+
+/// The monitoring point a scope session observes.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MonitorPoint {
+    Program,
+    Preview,
+    Input(WireInputId),
+}
+
+/// How a scope monitor splits its area. `None` gives the scope the whole
+/// area; a split carries nonzero basis points summing to 10,000.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ScopeSplit {
+    None,
+    Horizontal { video_basis_points: u16, scope_basis_points: u16 },
+    Vertical { video_basis_points: u16, scope_basis_points: u16 },
+}
+
+pub fn ScopeSplit.is_valid(split: ScopeSplit) -> bool {
+    match split {
+        .None => true,
+        .Horizontal { video_basis_points, scope_basis_points }
+        | .Vertical { video_basis_points, scope_basis_points } => {
+            video_basis_points != 0
+                && scope_basis_points != 0
+                && video_basis_points.to_u32() + scope_basis_points.to_u32()
+                    == FULL_SPLIT_BASIS_POINTS
+        }
+    }
+}
+
+/// Persisted scope monitor selection, split, and cadence.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ScopeMonitorSettings {
+    pub point: MonitorPoint,
+    pub waveform: bool,
+    pub parade: bool,
+    pub vectorscope: bool,
+    pub histogram: bool,
+    pub split: ScopeSplit,
+    pub cadence_frames: u16,
+}
+
+pub fn ScopeMonitorSettings.is_valid(settings: ScopeMonitorSettings) -> bool {
+    settings.cadence_frames >= 1
+        && settings.cadence_frames <= MAX_SCOPE_CADENCE_FRAMES
+        && ScopeSplit.is_valid(settings.split)
+}
+
+pub fn ScopeMonitorSettings.selected(settings: ScopeMonitorSettings, axis: ScopeAxis) -> bool {
+    match axis {
+        .Waveform => settings.waveform,
+        .Parade => settings.parade,
+        .Vectorscope => settings.vectorscope,
+        .Histogram => settings.histogram,
+    }
+}
+
+/// Why a [`ScopeReportMessage`] fails validation.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ScopeReportError {
+    InvalidSettings,
+    MissingScope { scope: ScopeAxis },
+    UnexpectedScope { scope: ScopeAxis },
+    WrongCellCount { scope: ScopeAxis, expected: u64, actual: u64 },
+}
+
+/// One lossy, non-resumable scope analysis report for a monitoring point.
+@derive(Eq, Show, std.Json)
+pub struct ScopeReportMessage {
+    pub server: ServerIdentity,
+    pub sequence: u64,
+    pub frame: u64,
+    pub settings: ScopeMonitorSettings,
+    pub origin: MonitorFrameOrigin,
+    pub waveform: Option<Vec<u16>>,
+    pub parade: Option<Vec<u16>>,
+    pub vectorscope: Option<Vec<u16>>,
+    pub histogram: Option<Vec<u16>>,
+}
+
+pub fn ScopeReportMessage.validate(
+    msg: ScopeReportMessage,
+) -> () fails { ScopeReportError } {
+    if !ScopeMonitorSettings.is_valid(msg.settings) {
+        fail ScopeReportError.InvalidSettings
+    }
+    check_scope_grid(msg.settings.waveform, msg.waveform.clone(), .Waveform)?
+    check_scope_grid(msg.settings.parade, msg.parade.clone(), .Parade)?
+    check_scope_grid(msg.settings.vectorscope, msg.vectorscope.clone(), .Vectorscope)?
+    check_scope_grid(msg.settings.histogram, msg.histogram.clone(), .Histogram)?
+}
+
+priv fn check_scope_grid(
+    selected: bool,
+    grid: Option<Vec<u16>>,
+    scope: ScopeAxis,
+) -> () fails { ScopeReportError } {
+    match (selected, grid) {
+        (true, .None) => fail ScopeReportError.MissingScope { scope },
+        (false, .Some(_)) => fail ScopeReportError.UnexpectedScope { scope },
+        (true, .Some(cells)) => {
+            let expected = ScopeAxis.cells(scope)
+            if cells.len() != expected {
+                fail ScopeReportError.WrongCellCount {
+                    scope,
+                    expected,
+                    actual: cells.len(),
+                }
+            }
+        }
+        (false, .None) => (),
+    }
+}

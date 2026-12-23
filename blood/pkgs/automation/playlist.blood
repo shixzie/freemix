@@ -1,0 +1,465 @@
+namespace freemix.automation
+
+pub const CUE_PLAYLIST_SCHEMA_VERSION: u32 = 1
+pub const MAX_PLAYLIST_ENTRIES: u64 = 1024
+pub const MAX_PLAYLIST_ENTRY_MS: u64 = 7 * 24 * 60 * 60 * 1000
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct PlaylistEntryId { pub value: u64 }
+
+pub fn PlaylistEntryId.new(value: u64) -> PlaylistEntryId {
+    PlaylistEntryId { value }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LoopMode {
+    Off
+    All
+    One
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LatePolicy {
+    Reject
+    StartNow
+    JoinInProgress
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AdvanceCause {
+    Start
+    Duration
+    Next
+    Previous
+    Jump
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CuePlaylistEntry {
+    pub id: PlaylistEntryId
+    pub input: freemix.types.InputId
+    pub label: str
+    pub duration_ms: u64
+    pub transition: TransitionKind
+    pub transition_ms: u64
+    pub enabled: bool
+    pub pre_wait_ms: u64
+    pub post_wait_ms: u64
+    pub auto_follow: bool
+}
+
+pub fn CuePlaylistEntry.cut(id: u64, input: freemix.types.InputId, duration_ms: u64) -> CuePlaylistEntry {
+    CuePlaylistEntry {
+        id: PlaylistEntryId { value: id }
+        input
+        label: ""
+        duration_ms
+        transition: .Cut
+        transition_ms: 0
+        enabled: true
+        pre_wait_ms: 0
+        post_wait_ms: 0
+        auto_follow: true
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CuePlaylist {
+    pub schema_version: u32
+    pub name: str
+    pub loop_mode: LoopMode
+    pub late_policy: LatePolicy
+    pub entries: Vec<CuePlaylistEntry>
+    pub start_from: Option<PlaylistEntryId>
+    pub standby: Option<PlaylistEntryId>
+}
+
+pub fn CuePlaylist.new(name: str, entries: Vec<CuePlaylistEntry>) -> CuePlaylist {
+    CuePlaylist {
+        schema_version: CUE_PLAYLIST_SCHEMA_VERSION
+        name: name.clone()
+        loop_mode: .Off
+        late_policy: .StartNow
+        entries: entries.clone()
+        start_from: .None
+        standby: .None
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum PlaylistError {
+    UnsupportedSchema { version: u32 }
+    EmptyPlaylist
+    TooManyEntries { count: u64, maximum: u64 }
+    DuplicateEntry { id: u64 }
+    ZeroDuration { id: u64 }
+    DurationTooLong { id: u64, ms: u64, max: u64 }
+    InvalidTransition { id: u64 }
+    TransitionLongerThanEntry { id: u64, transition_ms: u64, duration_ms: u64 }
+    MissingReference { field: str, id: u64 }
+    UnknownEntry { id: u64 }
+    EntryDisabled { id: u64 }
+    NoEnabledEntries
+    AlreadyActive
+    NotOnAir
+    NoNextEntry
+    NoPreviousEntry
+    ClockRegressed { observed_ms: u64, now_ms: u64 }
+    TimeOutOfRange { ms: u64 }
+}
+
+priv fn playlist_entry_index(entries: Vec<CuePlaylistEntry>, id: PlaylistEntryId) -> Option<u64> {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn CuePlaylist.validate(p: CuePlaylist) -> () fails { PlaylistError } {
+    if p.schema_version != CUE_PLAYLIST_SCHEMA_VERSION {
+        fail PlaylistError.UnsupportedSchema { version: p.schema_version }
+    }
+    if p.entries.len() == 0 { fail PlaylistError.EmptyPlaylist }
+    if p.entries.len() > MAX_PLAYLIST_ENTRIES {
+        fail PlaylistError.TooManyEntries { count: p.entries.len(), maximum: MAX_PLAYLIST_ENTRIES }
+    }
+    let i: u64 = 0
+    while i < p.entries.len() {
+        let entry = p.entries[i].clone()
+        let j: u64 = 0
+        while j < i {
+            if p.entries[j].id == entry.id { fail PlaylistError.DuplicateEntry { id: entry.id.value } }
+            j += 1
+        }
+        if entry.duration_ms == 0 { fail PlaylistError.ZeroDuration { id: entry.id.value } }
+        if entry.duration_ms > MAX_PLAYLIST_ENTRY_MS {
+            fail PlaylistError.DurationTooLong { id: entry.id.value, ms: entry.duration_ms, max: MAX_PLAYLIST_ENTRY_MS }
+        }
+        match entry.transition {
+            .Cut => if entry.transition_ms != 0 {
+                fail PlaylistError.InvalidTransition { id: entry.id.value }
+            }
+            _ => {
+                if entry.transition_ms == 0 {
+                    fail PlaylistError.InvalidTransition { id: entry.id.value }
+                }
+                if entry.transition_ms > entry.duration_ms {
+                    fail PlaylistError.TransitionLongerThanEntry {
+                        id: entry.id.value
+                        transition_ms: entry.transition_ms
+                        duration_ms: entry.duration_ms
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    match p.start_from {
+        .Some(id) => if playlist_entry_index(p.entries, id) is .None {
+            fail PlaylistError.MissingReference { field: "start_from", id: id.value }
+        }
+        .None => {}
+    }
+    match p.standby {
+        .Some(id) => if playlist_entry_index(p.entries, id) is .None {
+            fail PlaylistError.MissingReference { field: "standby", id: id.value }
+        }
+        .None => {}
+    }
+}
+
+/// Encodes a validated cue playlist as JSON.
+pub fn encode_cue_playlist(p: CuePlaylist) -> str fails { PlaylistError } {
+    p.validate()?
+    std.json.encode(p)
+}
+
+/// Decodes a cue playlist from JSON and validates schema version and references.
+pub fn decode_cue_playlist(json: str) -> CuePlaylist fails { std.json.Bad, PlaylistError } {
+    let p = std.json.decode<CuePlaylist>(json)?
+    p.validate()?
+    p
+}
+
+// ------------------------------------------------------------- runner
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PlaylistRunState {
+    Stopped
+    Playing { entry: PlaylistEntryId, started_at_ms: u64 }
+    Finished { last: Option<PlaylistEntryId> }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PlaylistEventKind {
+    EntryOn { entry: PlaylistEntryId, input: freemix.types.InputId, transition: TransitionKind, offset_ms: u64, cause: AdvanceCause }
+    Finished { last: Option<PlaylistEntryId> }
+    Stopped
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PlaylistEvent {
+    pub at_ms: u64
+    pub kind: PlaylistEventKind
+}
+
+pub struct PlaylistRunner {
+    playlist: CuePlaylist
+    state: PlaylistRunState
+    last_ms: Option<u64>
+    take: u64
+}
+
+pub fn PlaylistRunner.new(playlist: CuePlaylist) -> PlaylistRunner fails { PlaylistError } {
+    playlist.validate()?
+    PlaylistRunner { playlist: playlist.clone(), state: .Stopped, last_ms: .None, take: 0 }
+}
+
+pub fn PlaylistRunner.playlist(r: PlaylistRunner) -> CuePlaylist {
+    r.playlist.clone()
+}
+
+pub fn PlaylistRunner.state(r: PlaylistRunner) -> PlaylistRunState {
+    r.state
+}
+
+pub fn PlaylistRunner.take(r: PlaylistRunner) -> u64 {
+    r.take
+}
+
+priv fn playlist_check_clock(r: PlaylistRunner, now_ms: u64) -> () fails { PlaylistError } {
+    if now_ms > MAX_PLAYLIST_ENTRY_MS * 1024 {
+        fail PlaylistError.TimeOutOfRange { ms: now_ms }
+    }
+    match r.last_ms {
+        .Some(last) => if now_ms < last {
+            fail PlaylistError.ClockRegressed { observed_ms: last, now_ms }
+        }
+        .None => {}
+    }
+}
+
+priv fn playlist_first_enabled_from(entries: Vec<CuePlaylistEntry>, from: Option<PlaylistEntryId>) -> Option<u64> {
+    match from {
+        .Some(id) => match playlist_entry_index(entries.clone(), id) {
+            .Some(index) => {
+                let i = index
+                while i < entries.len() {
+                    if entries[i].enabled { return .Some(i) }
+                    i += 1
+                }
+                .None
+            }
+            .None => .None
+        }
+        .None => {
+            let i: u64 = 0
+            while i < entries.len() {
+                if entries[i].enabled { return .Some(i) }
+                i += 1
+            }
+            .None
+        }
+    }
+}
+
+priv fn playlist_next_enabled_after(entries: Vec<CuePlaylistEntry>, index: u64, wrap: bool) -> Option<u64> {
+    let i = index + 1
+    while i < entries.len() {
+        if entries[i].enabled { return .Some(i) }
+        i += 1
+    }
+    if wrap {
+        let j: u64 = 0
+        while j < entries.len() {
+            if entries[j].enabled { return .Some(j) }
+            j += 1
+        }
+    }
+    .None
+}
+
+priv fn playlist_prev_enabled_before(entries: Vec<CuePlaylistEntry>, index: u64, wrap: bool) -> Option<u64> {
+    let i = index
+    while i > 0 {
+        i -= 1
+        if entries[i].enabled { return .Some(i) }
+    }
+    if wrap {
+        let j = entries.len()
+        while j > 0 {
+            j -= 1
+            if entries[j].enabled { return .Some(j) }
+        }
+    }
+    .None
+}
+
+priv fn playlist_entry_on_event(entry: CuePlaylistEntry, at_ms: u64, offset_ms: u64, cause: AdvanceCause) -> PlaylistEvent {
+    PlaylistEvent {
+        at_ms
+        kind: .EntryOn {
+            entry: entry.id
+            input: entry.input
+            transition: entry.transition
+            offset_ms
+            cause
+        }
+    }
+}
+
+/// Starts playback immediately at `now_ms`, with an optional enabled start entry.
+pub fn PlaylistRunner.start(mut r: PlaylistRunner, now_ms: u64, from: Option<PlaylistEntryId>) -> Vec<PlaylistEvent> fails { PlaylistError } {
+    playlist_check_clock(r, now_ms)?
+    match r.state {
+        .Playing { .. } => fail PlaylistError.AlreadyActive
+        _ => {}
+    }
+    let requested = match from {
+        .Some(id) => Option.Some(id),
+        .None => r.playlist.start_from
+    }
+    match requested {
+        .Some(id) => {
+            match playlist_entry_index(r.playlist.entries.clone(), id) {
+                .None => fail PlaylistError.UnknownEntry { id: id.value }
+                .Some(index) => {
+                    if !r.playlist.entries[index].enabled { fail PlaylistError.EntryDisabled { id: id.value } }
+                }
+            }
+        }
+        .None => {}
+    }
+    let index = match playlist_first_enabled_from(r.playlist.entries.clone(), requested) {
+        .Some(value) => value,
+        .None => fail PlaylistError.NoEnabledEntries
+    }
+    let entry = r.playlist.entries[index].clone()
+    r.last_ms = .Some(now_ms)
+    r.take += 1
+    r.state = .Playing { entry: entry.id, started_at_ms: now_ms }
+    [playlist_entry_on_event(entry, now_ms, 0, .Start)]
+}
+
+/// Advances logical time-driven entries up to `now_ms`.
+pub fn PlaylistRunner.poll(mut r: PlaylistRunner, now_ms: u64) -> Vec<PlaylistEvent> fails { PlaylistError } {
+    playlist_check_clock(r, now_ms)?
+    r.last_ms = .Some(now_ms)
+    let events: Vec<PlaylistEvent> = []
+    let budget: u64 = 4096
+    let steps: u64 = 0
+    while steps < budget {
+        let active = r.state
+        match active {
+            .Playing { entry: current_id, started_at_ms } => {
+                let index = match playlist_entry_index(r.playlist.entries.clone(), current_id) {
+                    .Some(i) => i,
+                    .None => break
+                }
+                let duration = r.playlist.entries[index].duration_ms
+                if now_ms < started_at_ms || now_ms - started_at_ms < duration { break }
+                let boundary = started_at_ms + duration
+                let next_index = match r.playlist.loop_mode {
+                    .One => {
+                        if r.playlist.entries[index].enabled { Option.Some(index) }
+                        else { playlist_next_enabled_after(r.playlist.entries.clone(), index, false) }
+                    }
+                    .All => playlist_next_enabled_after(r.playlist.entries.clone(), index, true)
+                    .Off => playlist_next_enabled_after(r.playlist.entries.clone(), index, false)
+                }
+                match next_index {
+                    .Some(ni) => {
+                        let next_entry = r.playlist.entries[ni].clone()
+                        r.take += 1
+                        r.state = .Playing { entry: next_entry.id, started_at_ms: boundary }
+                        events.push(playlist_entry_on_event(next_entry, boundary, 0, .Duration))
+                    }
+                    .None => {
+                        r.state = .Finished { last: .Some(current_id) }
+                        events.push(PlaylistEvent { at_ms: boundary, kind: .Finished { last: .Some(current_id) } })
+                        break
+                    }
+                }
+            }
+            _ => break
+        }
+        steps += 1
+    }
+    events
+}
+
+pub fn PlaylistRunner.next(mut r: PlaylistRunner, now_ms: u64) -> Vec<PlaylistEvent> fails { PlaylistError } {
+    playlist_check_clock(r, now_ms)?
+    r.last_ms = .Some(now_ms)
+    let current_id = match r.state {
+        .Playing { entry, .. } => entry,
+        _ => fail PlaylistError.NotOnAir
+    }
+    let index = match playlist_entry_index(r.playlist.entries.clone(), current_id) {
+        .Some(i) => i,
+        .None => fail PlaylistError.UnknownEntry { id: current_id.value }
+    }
+    let wrap = r.playlist.loop_mode == .All
+    let next_index = match playlist_next_enabled_after(r.playlist.entries.clone(), index, wrap) {
+        .Some(i) => i,
+        .None => fail PlaylistError.NoNextEntry
+    }
+    let entry = r.playlist.entries[next_index].clone()
+    r.take += 1
+    r.state = .Playing { entry: entry.id, started_at_ms: now_ms }
+    [playlist_entry_on_event(entry, now_ms, 0, .Next)]
+}
+
+pub fn PlaylistRunner.previous(mut r: PlaylistRunner, now_ms: u64) -> Vec<PlaylistEvent> fails { PlaylistError } {
+    playlist_check_clock(r, now_ms)?
+    r.last_ms = .Some(now_ms)
+    let current_id = match r.state {
+        .Playing { entry, .. } => entry,
+        _ => fail PlaylistError.NotOnAir
+    }
+    let index = match playlist_entry_index(r.playlist.entries.clone(), current_id) {
+        .Some(i) => i,
+        .None => fail PlaylistError.UnknownEntry { id: current_id.value }
+    }
+    let wrap = r.playlist.loop_mode == .All
+    let prev_index = match playlist_prev_enabled_before(r.playlist.entries.clone(), index, wrap) {
+        .Some(i) => i,
+        .None => fail PlaylistError.NoPreviousEntry
+    }
+    let entry = r.playlist.entries[prev_index].clone()
+    r.take += 1
+    r.state = .Playing { entry: entry.id, started_at_ms: now_ms }
+    [playlist_entry_on_event(entry, now_ms, 0, .Previous)]
+}
+
+pub fn PlaylistRunner.jump(mut r: PlaylistRunner, now_ms: u64, id: PlaylistEntryId) -> Vec<PlaylistEvent> fails { PlaylistError } {
+    playlist_check_clock(r, now_ms)?
+    r.last_ms = .Some(now_ms)
+    let index = match playlist_entry_index(r.playlist.entries.clone(), id) {
+        .Some(i) => i,
+        .None => fail PlaylistError.UnknownEntry { id: id.value }
+    }
+    if !r.playlist.entries[index].enabled { fail PlaylistError.EntryDisabled { id: id.value } }
+    let entry = r.playlist.entries[index].clone()
+    r.take += 1
+    r.state = .Playing { entry: entry.id, started_at_ms: now_ms }
+    [playlist_entry_on_event(entry, now_ms, 0, .Jump)]
+}
+
+pub fn PlaylistRunner.stop(mut r: PlaylistRunner, now_ms: u64) -> Vec<PlaylistEvent> fails { PlaylistError } {
+    playlist_check_clock(r, now_ms)?
+    r.last_ms = .Some(now_ms)
+    r.state = .Stopped
+    [PlaylistEvent { at_ms: now_ms, kind: .Stopped }]
+}
+
+pub fn PlaylistRunner.set_enabled(mut r: PlaylistRunner, id: PlaylistEntryId, enabled: bool) -> () fails { PlaylistError } {
+    let index = match playlist_entry_index(r.playlist.entries.clone(), id) {
+        .Some(i) => i,
+        .None => fail PlaylistError.UnknownEntry { id: id.value }
+    }
+    let entry = r.playlist.entries[index].clone()
+    r.playlist.entries[index] = CuePlaylistEntry { enabled, ..entry }
+}

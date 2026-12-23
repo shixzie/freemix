@@ -1,0 +1,213 @@
+namespace freemix.automation
+
+priv fn cue_act(v: i64) -> Action {
+    Action.Custom { id: 1, value: v }
+}
+
+priv fn cue_action_is(a: Action, v: i64) -> bool {
+    match a {
+        .Custom { value, .. } => value == v
+        _ => false
+    }
+}
+
+priv fn cue_stack() -> CueStack fails { CueStackError } {
+    CueStack.new([
+        StackCue.new(1, "one", [.Action(cue_act(1)), .Wait(10), .Action(cue_act(2)), .Wait(5)], true),
+        StackCue.new(2, "two", [.Action(cue_act(3))], true),
+        StackCue.new(3, "three", [.Action(cue_act(4))], false),
+        StackCue.new(4, "four", [.Action(cue_act(5))], false)
+    ])?
+}
+
+test "cue go waits and auto follow land on exact frames" {
+    let stack = cue_stack()?
+    let state = stack.initial_state()
+    assert state.standby is .Some(1)
+    let first = stack.go(state, .None, 100)?
+    assert first.fired == [1]
+    assert first.actions.len() == 1
+    assert cue_action_is(first.actions[0].action, 1)
+    assert first.state.pending == .Some(CuePendingStep { cue: 1, step: 2, due_frame: 110 })
+    assert first.state.standby is .Some(2)
+    let early = try { let _ = stack.advance(first.state, 109)?; false }
+        catch { CueStackError.NothingDue { .. } => true, _ => false }
+    assert early
+    let second = stack.advance(first.state, 110)?
+    assert second.actions.len() == 1
+    assert cue_action_is(second.actions[0].action, 2)
+    assert second.state.pending == .Some(CuePendingStep { cue: 1, step: 4, due_frame: 115 })
+    assert second.state.standby is .Some(2)
+    let third = stack.advance(second.state, 115)?
+    assert third.fired == [2, 3]
+    assert third.actions.len() == 2
+    assert cue_action_is(third.actions[0].action, 3)
+    assert cue_action_is(third.actions[1].action, 4)
+    assert third.state.live is .Some(3)
+    assert third.state.standby is .Some(4)
+    assert third.state.played == [1, 2, 3]
+    assert third.state.pending is .None
+    // Check cue metadata is preserved.
+    assert stack.len() == 4
+    assert stack.cues()[0].label == "one"
+}
+
+test "cue standby navigation stop fail and reset" {
+    let stack = cue_stack()?
+    let state = stack.go(stack.initial_state(), .None, 0)?.state
+    let jumped = stack.go(state, .Some(4), 3)?
+    assert jumped.fired == [4]
+    assert cue_action_is(jumped.actions[0].action, 5)
+    assert jumped.state.pending is .None
+    assert jumped.state.standby is .None
+    let nothing = try { let _ = stack.go(jumped.state, .None, 4)?; false }
+        catch { CueStackError.NothingOnStandby => true, _ => false }
+    assert nothing
+    let back1 = stack.back(jumped.state)
+    assert back1.standby is .Some(4)
+    let back2 = stack.back(back1)
+    assert back2.standby is .Some(3)
+    assert stack.skip(back2).standby is .Some(4)
+    assert stack.next(back2).standby is .Some(4)
+    assert stack.previous(back2).standby is .Some(2)
+    assert stack.go_to(back2, 4)?.standby is .Some(4)
+    let unknown = try { let _ = stack.standby(back2, 9)?; false }
+        catch { CueStackError.UnknownCue { .. } => true, _ => false }
+    assert unknown
+    assert stack.standby(back2, 3)?.standby is .Some(3)
+    // Stop cancels a pending wait so it never fires later.
+    let stopped = stack.stop(state)
+    assert stopped.pending is .None
+    assert stopped.armed is .None
+    let cancelled = try { let _ = stack.advance(stopped, 500)?; false }
+        catch { CueStackError.NothingDue { .. } => true, _ => false }
+    assert cancelled
+    let failed = stack.fail(state, .Wait, 1, 2)
+    assert failed.fault == .Some(CueFault { cue: 1, step: 2 })
+    assert failed.pending is .None
+    assert stack.reset() == stack.initial_state()
+    let zero = try { let _ = CueStack.new([StackCue.new(1, "z", [.Wait(0)], false)])?; false }
+        catch { CueStackError.ZeroWait { .. } => true, _ => false }
+    assert zero
+    let dup = try { let _ = CueStack.new([
+        StackCue.new(1, "a", [.Wait(1)], false),
+        StackCue.new(1, "b", [.Wait(1)], false)
+    ])?; false }
+        catch { CueStackError.DuplicateCue { .. } => true, _ => false }
+    assert dup
+}
+
+test "cue arm advance and wait tie ordering" {
+    let stack = cue_stack()?
+    let armed_state = stack.arm(stack.initial_state(), .Some(2), 20)?
+    assert CueStack.due(armed_state) == Option.Some((20u64, CueDue.Armed))
+    assert armed_state.armed == .Some(CueArmedGo { cue: 2, due_frame: 20 })
+    let early = try { let _ = stack.advance(armed_state, 19)?; false }
+        catch { CueStackError.NothingDue { .. } => true, _ => false }
+    assert early
+    let fired = stack.advance(armed_state, 20)?
+    // Cue 2 auto-follows to cue 3 on the same frame.
+    assert fired.fired == [2, 3]
+    assert fired.state.live is .Some(3)
+    assert fired.state.armed is .None
+    assert fired.state.standby is .Some(4)
+    // A wait and armed GO due on the same frame: wait runs first.
+    let waiting = stack.go(stack.initial_state(), .None, 0)?.state
+    let both = stack.arm(waiting, .Some(3), 10)?
+    assert CueStack.due(both) == Option.Some((10u64, CueDue.Wait))
+    let waited = stack.advance(both, 10)?
+    // Wait step 2 ran action 2, then wait 5 sets pending due 15; armed cue 3 still due 10.
+    assert cue_action_is(waited.actions[0].action, 2)
+    assert waited.state.armed is .Some(CueArmedGo { cue: 3, due_frame: 10 })
+    let armed_later = stack.advance(waited.state, 15)?
+    assert armed_later.fired == [3]
+    assert cue_action_is(armed_later.actions[0].action, 4)
+    assert armed_later.state.pending is .None
+    assert armed_later.state.armed is .None
+    let disarmed = stack.disarm(both)
+    assert disarmed.armed is .None
+}
+
+test "cue disabled cues never fire and are skipped" {
+    let c1 = StackCue.new(1, "one", [.Action(cue_act(1))], true)
+    let c2 = StackCue.new(2, "two", [.Action(cue_act(2))], true)
+    c2.enabled = false
+    let c3 = StackCue.new(3, "three", [.Action(cue_act(3))], false)
+    let stack = CueStack.new([c1, c2, c3])?
+    let state = stack.initial_state()
+    assert state.standby is .Some(1)
+    let one = stack.go(state, .None, 0)?
+    // Cue 1 auto-follows over the disabled cue 2 directly to cue 3.
+    assert one.fired == [1, 3]
+    assert one.actions.len() == 2
+    assert cue_action_is(one.actions[0].action, 1)
+    assert cue_action_is(one.actions[1].action, 3)
+    assert one.state.played == [1, 3]
+    assert one.state.standby is .None
+    let disabled_standby = try { let _ = stack.standby(state, 2)?; false }
+        catch { CueStackError.DisabledCue { .. } => true, _ => false }
+    assert disabled_standby
+    let disabled_go = try { let _ = stack.go(state, .Some(2), 1)?; false }
+        catch { CueStackError.DisabledCue { .. } => true, _ => false }
+    assert disabled_go
+    let skipped = stack.skip(state)
+    assert skipped.standby is .Some(3)
+    // Initial standby skips a disabled first cue.
+    let d1 = StackCue.new(1, "off", [.Action(cue_act(1))], false)
+    d1.enabled = false
+    let d2 = StackCue.new(2, "on", [.Action(cue_act(2))], false)
+    let stack2 = CueStack.new([d1, d2])?
+    assert stack2.initial_state().standby is .Some(2)
+}
+
+test "cue pre wait and post wait delays" {
+    let a = StackCue.new(1, "a", [.Action(cue_act(1))], true)
+    a.pre_wait_frames = 5
+    a.post_wait_frames = 7
+    let b = StackCue.new(2, "b", [.Action(cue_act(2))], false)
+    let stack = CueStack.new([a, b])?
+    let start = stack.go(stack.initial_state(), .None, 0)?
+    assert start.fired == [1]
+    assert start.actions.len() == 0
+    assert start.state.pending == .Some(CuePendingStep { cue: 1, step: 1, due_frame: 5 })
+    let after_pre = stack.advance(start.state, 5)?
+    assert after_pre.actions.len() == 1
+    assert cue_action_is(after_pre.actions[0].action, 1)
+    assert after_pre.state.pending == .Some(CuePendingStep { cue: 1, step: 3, due_frame: 12 })
+    let after_post = stack.advance(after_pre.state, 12)?
+    assert after_post.fired == [2]
+    assert cue_action_is(after_post.actions[0].action, 2)
+    assert after_post.state.pending is .None
+}
+
+test "cue reconcile carries run state across an edit" {
+    let stack = cue_stack()?
+    let state = stack.go(stack.initial_state(), .None, 0)?.state
+    let edited = CueStack.new([
+        StackCue.new(1, "one", [.Action(cue_act(1)), .Wait(10), .Action(cue_act(2))], false),
+        StackCue.new(3, "three", [.Action(cue_act(4))], false)
+    ])?
+    let carried = edited.reconcile([1, 2, 3, 4], state)
+    assert carried.standby is .Some(3)
+    assert carried.pending == .Some(CuePendingStep { cue: 1, step: 2, due_frame: 10 })
+    assert carried.played == [1]
+    let failed = stack.fail(state, .Wait, 1, 2)
+    assert failed.fault == .Some(CueFault { cue: 1, step: 2 })
+    // Running off the end then inserting before the old tail keeps standby closed.
+    let two = CueStack.new([
+        StackCue.new(1, "a", [.Action(cue_act(1))], false),
+        StackCue.new(2, "b", [.Action(cue_act(2))], false)
+    ])?
+    let end_state = two.go(two.go(two.initial_state(), .None, 0)?.state, .None, 1)?.state
+    assert end_state.standby is .None
+    let grows = CueStack.new([
+        StackCue.new(5, "new", [.Action(cue_act(5))], false),
+        StackCue.new(1, "a", [.Action(cue_act(1))], false),
+        StackCue.new(2, "b", [.Action(cue_act(2))], false),
+        StackCue.new(3, "c", [.Action(cue_act(3))], false)
+    ])?
+    let carried_end = grows.reconcile([1, 2], end_state)
+    assert carried_end.standby is .Some(3)
+    assert carried_end.live is .Some(2)
+    assert carried_end.played == [1, 2]
+}

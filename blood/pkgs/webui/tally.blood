@@ -1,0 +1,680 @@
+namespace freemix.webui
+
+// Port of apps/freemix-web/src/tally.rs: realized tally lights, offline
+// safety, the clock-driven reconnect/heartbeat driver, the two-press Cut
+// confirmation, and role-limited shortcuts.
+
+pub const TALLY_HEARTBEAT_INTERVAL_MS: u64 = 5_000
+pub const TALLY_HEARTBEAT_ACK_TIMEOUT_MS: u64 = 5_000
+pub const TALLY_SYNC_TIMEOUT_MS: u64 = 5_000
+pub const TALLY_CUT_CONFIRM_MS: u64 = 2_500
+pub const TALLY_INITIAL_BACKOFF_MS: u64 = 500
+pub const TALLY_MAX_BACKOFF_MS: u64 = 10_000
+
+/// The realized bus state of one input.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum TallyLight {
+    Program
+    Preview
+    Idle
+}
+
+pub fn TallyLight.label(light: TallyLight) -> str {
+    match light {
+        .Program => "ON AIR"
+        .Preview => "PREVIEW"
+        .Idle => "IDLE"
+    }
+}
+
+/// What the tally screen shows for one input.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TallyIndicator {
+    Light { light: TallyLight }
+    Offline
+}
+
+pub fn TallyIndicator.accessibility_label(indicator: TallyIndicator) -> str {
+    match indicator {
+        .Light { light: .Program } => "Tally: on air in Program"
+        .Light { light: .Preview } => "Tally: in Preview"
+        .Light { light: .Idle } => "Tally: idle"
+        .Offline => "Tally: offline, state unknown"
+    }
+}
+
+/// An engaged edit padlock covering one input.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum TallyLock {
+    Project
+    Input
+}
+
+pub fn TallyLock.label(lock: TallyLock) -> str {
+    match lock {
+        .Project => "Project locked"
+        .Input => "Input locked"
+    }
+}
+
+pub fn TallyLock.accessibility_label(lock: TallyLock) -> str {
+    match lock {
+        .Project => "Edits locked: Project locked"
+        .Input => "Edits locked: Input locked"
+    }
+}
+
+/// One input's label, realized light, and own edit padlock.
+@derive(Eq, Show, std.Json)
+pub struct TallyEntry {
+    pub input: freemix.types.InputId
+    pub label: str
+    pub light: TallyLight
+    pub locked: bool
+}
+
+/// Realized tally for every input, in canonical project order.
+@derive(Eq, Show, std.Json)
+pub struct TallyBoard {
+    pub entries: Vec<TallyEntry>
+    pub project_locked: bool
+}
+
+pub fn tally_light_for(
+    input: freemix.types.InputId,
+    switcher: SwitcherView,
+) -> TallyLight {
+    let in_manual_transition: bool = false
+    match switcher.realized_manual_transition {
+        .Active { state } => {
+            if state.from == input || state.to == input { in_manual_transition = true }
+        }
+        .Inactive => {}
+    }
+    if switcher.realized_program == input || in_manual_transition {
+        .Program
+    } else if switcher.realized_preview == input {
+        .Preview
+    } else {
+        .Idle
+    }
+}
+
+pub fn TallyBoard.from_view(view: ClientView) -> TallyBoard {
+    let entries: Vec<TallyEntry> = []
+    let count = view.inputs.len()
+    if view.input_names.len() < count { count = view.input_names.len() }
+    for i in 0..count {
+        let input = view.inputs[i]
+        entries.push(TallyEntry {
+            input,
+            label: view.input_names[i].clone(),
+            light: tally_light_for(input, view.switcher),
+            locked: view.edit_locks.is_input_locked(input),
+        })
+    }
+    TallyBoard { entries, project_locked: view.edit_locks.project }
+}
+
+pub fn TallyBoard.default() -> TallyBoard {
+    TallyBoard { entries: [], project_locked: false }
+}
+
+pub fn TallyBoard.project_locked(board: TallyBoard) -> bool {
+    board.project_locked
+}
+
+pub fn TallyBoard.lock(board: TallyBoard, input: freemix.types.InputId) -> Option<TallyLock> {
+    match board.entry(input) {
+        .None => .None
+        .Some(entry) => {
+            if board.project_locked {
+                .Some(.Project)
+            } else if entry.locked {
+                .Some(.Input)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+pub fn TallyBoard.entry(
+    board: TallyBoard,
+    input: freemix.types.InputId,
+) -> Option<TallyEntry> {
+    for entry in board.entries {
+        if entry.input == input { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+pub fn TallyBoard.entries(board: TallyBoard) -> Vec<TallyEntry> {
+    board.entries.clone()
+}
+
+/// Why the driver stopped reconnecting.
+@derive(Eq, Show, std.Json)
+pub enum TallyStop {
+    Rejected { code: str }
+    Incompatible
+    Stopped
+}
+
+/// Connection status presented on the tally screen.
+@derive(Eq, Show, std.Json)
+pub enum TallyConnection {
+    Idle
+    Connecting { attempt: u32 }
+    Live
+    Reconnecting { attempt: u32, retry_in_ms: u64 }
+    Stopped { stop: TallyStop }
+}
+
+pub fn TallyConnection.is_live(connection: TallyConnection) -> bool {
+    connection == .Live
+}
+
+pub fn TallyConnection.status_text(connection: TallyConnection) -> str {
+    match connection {
+        .Idle => "Not connected"
+        .Connecting { attempt: 0 } => "Connecting"
+        .Connecting { attempt } => "Reconnecting (attempt ${attempt})"
+        .Live => "Live"
+        .Reconnecting { attempt, retry_in_ms } => {
+            let whole = retry_in_ms / 1_000
+            let tenth = (retry_in_ms % 1_000) / 100
+            "Connection lost; retry ${attempt} in ${whole}.${tenth} s"
+        }
+        .Stopped { stop: .Rejected { code } } => "Rejected by server: ${code}"
+        .Stopped { stop: .Incompatible } => "Server protocol is incompatible"
+        .Stopped { stop: .Stopped } => "Stopped"
+    }
+}
+
+/// One tally-screen shortcut.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum TallyShortcut {
+    ToggleFullScreen
+    PreviewSelected
+    Cut
+}
+
+pub fn tally_shortcuts() -> Vec<TallyShortcut> {
+    [.ToggleFullScreen, .PreviewSelected, .Cut]
+}
+
+pub fn TallyShortcut.key(shortcut: TallyShortcut) -> u8 {
+    match shortcut {
+        .ToggleFullScreen => 'f'
+        .PreviewSelected => 'p'
+        .Cut => 'c'
+    }
+}
+
+pub fn TallyShortcut.from_key(key: u8) -> Option<TallyShortcut> {
+    let lower = key
+    if lower >= 'A' && lower <= 'Z' { lower = lower + 32 }
+    if lower == 'f' { return .Some(.ToggleFullScreen) }
+    if lower == 'p' { return .Some(.PreviewSelected) }
+    if lower == 'c' { return .Some(.Cut) }
+    .None
+}
+
+pub fn TallyShortcut.accessibility_label(shortcut: TallyShortcut) -> str {
+    match shortcut {
+        .ToggleFullScreen => "Toggle full-screen tally"
+        .PreviewSelected => "Put this input on Preview"
+        .Cut => "Cut Preview to Program"
+    }
+}
+
+pub fn TallyShortcut.required_permission(shortcut: TallyShortcut) -> Option<str> {
+    match shortcut {
+        .ToggleFullScreen => .None
+        .PreviewSelected => .Some(OPERATOR_PREVIEW_PERMISSION)
+        .Cut => .Some(OPERATOR_TRANSITION_PERMISSION)
+    }
+}
+
+/// Local, non-replicated tally screen state.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TallyScreen {
+    pub selected: Option<freemix.types.InputId>
+    pub full_screen: bool
+}
+
+pub fn TallyScreen.default() -> TallyScreen {
+    TallyScreen { selected: .None, full_screen: false }
+}
+
+/// The selected input's label, indicator, and padlock.
+@derive(Eq, Show, std.Json)
+pub struct SelectedTally {
+    pub input: freemix.types.InputId
+    pub label: str
+    pub indicator: TallyIndicator
+    pub lock: Option<TallyLock>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TallyShortcutPresentation {
+    pub shortcut: TallyShortcut
+    pub state: TransitionControlState
+}
+
+/// Everything a renderer needs for one tally frame.
+@derive(Eq, Show, std.Json)
+pub struct TallyPresentation {
+    pub connection: TallyConnection
+    pub show_name: Option<str>
+    pub board: TallyBoard
+    pub selected: Option<SelectedTally>
+    pub fade_to_black: Option<FadeToBlackPhase>
+    pub full_screen: bool
+    pub shortcuts: Vec<TallyShortcutPresentation>
+}
+
+/// A transport operation requested by the tally driver.
+@derive(Eq, Show, std.Json)
+pub enum TallyAction {
+    OpenTransport
+    Send { payload: TallySend }
+    CloseTransport
+}
+
+pub fn tally_action_to_effect(action: TallyAction) -> Effect {
+    match action {
+        .OpenTransport => .OpenTransport
+        .Send { payload } => .Send { payload: payload.clone() }
+        .CloseTransport => .CloseTransport
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TallyLinkPhase {
+    Idle
+    Connecting
+    Open
+    Waiting { retry_at_ms: u64, attempt: u32 }
+    Stopped
+}
+
+/// One inbound event handed to the tally driver by the transport adapter.
+@derive(Eq, Show, std.Json)
+pub enum TallyInbound {
+    Error
+    HandshakeAccepted { session: Session }
+    HeartbeatAcknowledged
+    ResyncRequested
+    HandshakeRejected { code: str, retryable: bool }
+    ProtocolMismatch
+    Other
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TallyLinkError {
+    pub detail: str
+}
+
+/// Clock-driven reconnecting tally session.
+@derive(Eq, Show, std.Json)
+pub struct TallyLink {
+    pub config: WebClientConfig
+    pub phase: TallyLinkPhase
+    pub stop: Option<TallyStop>
+    pub attempt: u32
+    pub sync_deadline_ms: Option<u64>
+    pub next_heartbeat_ms: Option<u64>
+    pub heartbeat_deadline_ms: Option<u64>
+    pub cut_armed_until_ms: Option<u64>
+    pub client_state: ConnectionState
+    pub session: Option<Session>
+    pub next_heartbeat_sequence: u64
+    pub pending_heartbeat: Option<u64>
+}
+
+pub fn TallyLink.new(config: WebClientConfig) -> TallyLink {
+    TallyLink {
+        config: config.clone(),
+        phase: .Idle,
+        stop: .None,
+        attempt: 0,
+        sync_deadline_ms: .None,
+        next_heartbeat_ms: .None,
+        heartbeat_deadline_ms: .None,
+        cut_armed_until_ms: .None,
+        client_state: .Disconnected,
+        session: .None,
+        next_heartbeat_sequence: 0,
+        pending_heartbeat: .None,
+    }
+}
+
+pub fn TallyLink.default() -> TallyLink {
+    TallyLink.new(WebClientConfig.default())
+}
+
+pub fn TallyLink.start(mut link: TallyLink) -> Option<TallyAction> {
+    if link.phase != .Idle { return .None }
+    link.begin_attempt()
+}
+
+pub fn TallyLink.stop(mut link: TallyLink) -> Option<TallyAction> {
+    let open = link.phase == .Connecting || link.phase == .Open
+    link.halt(TallyStop.Stopped)
+    if open { .Some(.CloseTransport) } else { .None }
+}
+
+pub fn TallyLink.transport_opened(
+    mut link: TallyLink,
+    now_ms: u64,
+) -> Result<TallyAction, TallyLinkError> {
+    if link.phase != .Connecting {
+        return .Err(TallyLinkError { detail: "no connection attempt is in progress" })
+    }
+    link.phase = .Open
+    link.client_state = .AwaitingHandshake
+    link.sync_deadline_ms = some_at(now_ms, TALLY_SYNC_TIMEOUT_MS)
+    let config = link.config.clone()
+    return .Ok(.Send {
+        payload: .HandshakeRequest {
+            build: config.build,
+            client_type: config.client_type,
+            desired_role: config.desired_role,
+            client_id: config.client_id,
+            project_id: config.project_id,
+        }
+    })
+}
+
+pub fn TallyLink.transport_closed(mut link: TallyLink, now_ms: u64) {
+    link.clear_timers()
+    if link.phase == .Stopped { return }
+    link.session = .None
+    link.client_state = .Disconnected
+    link.attempt = link.attempt.saturating_add(1)
+    let delay = TALLY_INITIAL_BACKOFF_MS
+    let n: u32 = 1
+    while n < link.attempt && delay < TALLY_MAX_BACKOFF_MS {
+        delay = delay.saturating_mul(2)
+        if delay > TALLY_MAX_BACKOFF_MS { delay = TALLY_MAX_BACKOFF_MS }
+        n += 1
+    }
+    if delay > TALLY_MAX_BACKOFF_MS { delay = TALLY_MAX_BACKOFF_MS }
+    link.phase = .Waiting {
+        retry_at_ms: now_ms.saturating_add(delay),
+        attempt: link.attempt,
+    }
+}
+
+pub fn TallyLink.receive(
+    mut link: TallyLink,
+    message: TallyInbound,
+    now_ms: u64,
+) -> Option<TallyAction> {
+    if link.phase != .Open { return .None }
+    match message {
+        .Error => return .Some(.CloseTransport)
+        .HandshakeAccepted { session } => {
+            link.session = .Some(session.clone())
+            link.client_state = .Ready
+        }
+        .HeartbeatAcknowledged => {
+            link.heartbeat_deadline_ms = .None
+            link.next_heartbeat_ms = some_at(now_ms, TALLY_HEARTBEAT_INTERVAL_MS)
+            return .None
+        }
+        .ResyncRequested => return .Some(.CloseTransport)
+        .HandshakeRejected { code, retryable } => {
+            if !retryable {
+                link.halt(.Rejected { code: code.clone() })
+            }
+            return .Some(.CloseTransport)
+        }
+        .ProtocolMismatch => {
+            link.client_state = .ProtocolMismatch
+            link.halt(TallyStop.Incompatible)
+            return .Some(.CloseTransport)
+        }
+        .Other => {}
+    }
+    if link.client_state == .Ready && link.sync_deadline_ms.is_some() {
+        link.sync_deadline_ms = .None
+        link.attempt = 0
+        link.next_heartbeat_ms = some_at(now_ms, TALLY_HEARTBEAT_INTERVAL_MS)
+    }
+    if link.client_state == .ResyncRequired {
+        return .Some(.CloseTransport)
+    }
+    .None
+}
+
+pub fn TallyLink.poll(mut link: TallyLink, now_ms: u64) -> Option<TallyAction> {
+    match link.cut_armed_until_ms {
+        .Some(until) => if now_ms >= until { link.cut_armed_until_ms = .None }
+        .None => {}
+    }
+    match link.phase {
+        .Idle | .Stopped | .Connecting => .None,
+        .Waiting { retry_at_ms, .. } => if now_ms >= retry_at_ms {
+            link.begin_attempt()
+        } else {
+            .None
+        },
+        .Open => link.poll_open(now_ms),
+    }
+}
+
+pub fn TallyLink.cut_armed(link: TallyLink, now_ms: u64) -> bool {
+    match link.cut_armed_until_ms {
+        .Some(until) => now_ms < until,
+        .None => false,
+    }
+}
+
+pub fn TallyLink.connection(link: TallyLink, now_ms: u64) -> TallyConnection {
+    match link.phase {
+        .Idle => .Idle,
+        .Stopped => .Stopped {
+            stop: match link.stop {
+                .Some(stop) => stop.clone(),
+                .None => TallyStop.Stopped,
+            }
+        }
+        .Waiting { retry_at_ms, attempt } => .Reconnecting {
+            attempt,
+            retry_in_ms: retry_at_ms.saturating_sub(now_ms),
+        }
+        .Open => if link.client_state == .Ready {
+            .Live
+        } else {
+            .Connecting { attempt: link.attempt }
+        },
+        .Connecting => .Connecting { attempt: link.attempt },
+    }
+}
+
+pub fn TallyLink.shortcut_state(
+    link: TallyLink,
+    shortcut: TallyShortcut,
+    screen: TallyScreen,
+    view: ClientView,
+    now_ms: u64,
+) -> TransitionControlState {
+    let permission = shortcut.required_permission()
+    match permission {
+        .None => return .Enabled,
+        .Some(permission) => {
+            let granted = match link.session {
+                .Some(session) => session.has_permission(permission),
+                .None => false,
+            }
+            if !granted { return .Hidden }
+        }
+    }
+    if !link.connection(now_ms).is_live() { return .Disabled }
+    let enabled = match shortcut {
+        .ToggleFullScreen | .Cut => true,
+        .PreviewSelected => match screen.selected {
+            .Some(input) => view.has_input(input) && view.switcher.desired_preview != input,
+            .None => false,
+        }
+    }
+    if enabled { .Enabled } else { .Disabled }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TallyPressResult {
+    pub ran: bool
+    pub command: Option<DaemonCommand>
+    pub screen: TallyScreen
+}
+
+pub fn TallyLink.press(
+    mut link: TallyLink,
+    shortcut: TallyShortcut,
+    screen: TallyScreen,
+    now_ms: u64,
+    view: ClientView,
+) -> TallyPressResult {
+    if !link.shortcut_state(shortcut, screen, view, now_ms).is_enabled() {
+        return TallyPressResult { ran: false, command: .None, screen }
+    }
+    match shortcut {
+        .ToggleFullScreen => {
+            let updated = screen.clone()
+            updated.full_screen = !updated.full_screen
+            TallyPressResult { ran: true, command: .None, screen: updated }
+        }
+        .PreviewSelected => {
+            let input = match screen.selected {
+                .Some(input) => input,
+                .None => return TallyPressResult { ran: false, command: .None, screen }
+            }
+            link.cut_armed_until_ms = .None
+            TallyPressResult {
+                ran: true,
+                command: .Some(.SelectPreview { input }),
+                screen,
+            }
+        }
+        .Cut => {
+            if link.cut_armed(now_ms) {
+                link.cut_armed_until_ms = .None
+            } else {
+                link.cut_armed_until_ms = some_at(now_ms, TALLY_CUT_CONFIRM_MS)
+                return TallyPressResult { ran: true, command: .None, screen }
+            }
+            TallyPressResult { ran: true, command: .Some(.Cut), screen }
+        }
+    }
+}
+
+pub fn TallyLink.presentation(
+    link: TallyLink,
+    screen: TallyScreen,
+    view: ClientView,
+    now_ms: u64,
+) -> TallyPresentation {
+    let connection = link.connection(now_ms)
+    let live = connection.is_live()
+    let board = TallyBoard.from_view(view.clone())
+    let selected: Option<SelectedTally> = match screen.selected {
+        .None => .None,
+        .Some(input) => match board.entry(input) {
+            .None => .None,
+            .Some(entry) => .Some(SelectedTally {
+                input,
+                label: entry.label.clone(),
+                indicator: if live {
+                    .Light { light: entry.light }
+                } else {
+                    .Offline
+                },
+                lock: if live { board.lock(input) } else { .None },
+            })
+        }
+    }
+    let shortcuts: Vec<TallyShortcutPresentation> = []
+    for shortcut in tally_shortcuts() {
+        let state = link.shortcut_state(shortcut, screen, view.clone(), now_ms)
+        if state.is_exposed() {
+            shortcuts.push(TallyShortcutPresentation { shortcut, state })
+        }
+    }
+    let fade_to_black: Option<FadeToBlackPhase> = if live {
+        .Some(FadeToBlackPhase.from_state(
+            view.switcher.desired_fade_to_black.target_active,
+            view.switcher.realized_fade_to_black.position,
+        ))
+    } else {
+        .None
+    }
+    TallyPresentation {
+        connection,
+        show_name: .Some(view.show_name.clone()),
+        board,
+        selected,
+        fade_to_black,
+        full_screen: screen.full_screen,
+        shortcuts,
+    }
+}
+
+priv fn some_at(now_ms: u64, delay_ms: u64) -> Option<u64> {
+    .Some(now_ms.saturating_add(delay_ms))
+}
+
+pub fn TallyLink.begin_attempt(mut link: TallyLink) -> Option<TallyAction> {
+    link.client_state = .Connecting
+    link.phase = .Connecting
+    .Some(.OpenTransport)
+}
+
+pub fn TallyLink.halt(mut link: TallyLink, reason: TallyStop) {
+    link.phase = .Stopped
+    link.stop = .Some(reason.clone())
+    link.clear_timers()
+}
+
+pub fn TallyLink.clear_timers(mut link: TallyLink) {
+    link.sync_deadline_ms = .None
+    link.next_heartbeat_ms = .None
+    link.heartbeat_deadline_ms = .None
+    link.cut_armed_until_ms = .None
+    link.pending_heartbeat = .None
+}
+
+pub fn TallyLink.poll_open(mut link: TallyLink, now_ms: u64) -> Option<TallyAction> {
+    let sync_overdue = match link.sync_deadline_ms {
+        .Some(deadline) => now_ms >= deadline,
+        .None => false,
+    }
+    let heartbeat_overdue = match link.heartbeat_deadline_ms {
+        .Some(deadline) => now_ms >= deadline,
+        .None => false,
+    }
+    if sync_overdue || heartbeat_overdue { return .Some(.CloseTransport) }
+    let heartbeat_due = match link.heartbeat_deadline_ms {
+        .None => match link.next_heartbeat_ms {
+            .Some(deadline) => now_ms >= deadline,
+            .None => false,
+        },
+        .Some(_) => false,
+    }
+    if heartbeat_due {
+        let sequence = link.next_heartbeat_sequence
+        link.next_heartbeat_sequence = sequence.saturating_add(1)
+        link.pending_heartbeat = .Some(sequence)
+        link.next_heartbeat_ms = .None
+    }
+    match link.pending_heartbeat {
+        .Some(sequence) => {
+            link.pending_heartbeat = .None
+            link.heartbeat_deadline_ms = some_at(now_ms, TALLY_HEARTBEAT_ACK_TIMEOUT_MS)
+            .Some(.Send { payload: .Heartbeat { sequence } })
+        }
+        .None => .None,
+    }
+}

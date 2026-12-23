@@ -1,0 +1,313 @@
+/// Budgeted compilation of an editable graph into an immutable topological execution plan.
+namespace freemix.graph
+
+/// Hard limits declared before an execution plan is built.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ResourceBudget {
+    pub nodes: u64
+    pub edges: u64
+    pub cpu_units: u64
+    pub gpu_bytes: u64
+    pub memory_bytes: u64
+    pub queue_frames: u64
+}
+
+pub fn ResourceBudget.unbounded() -> ResourceBudget {
+    ResourceBudget {
+        nodes: std.u64.MAX,
+        edges: std.u64.MAX,
+        cpu_units: std.u64.MAX,
+        gpu_bytes: std.u64.MAX,
+        memory_bytes: std.u64.MAX,
+        queue_frames: std.u64.MAX,
+    }
+}
+
+/// Resources consumed by one immutable execution plan.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ResourceUsage {
+    pub nodes: u64 = 0
+    pub edges: u64 = 0
+    pub cpu_units: u64 = 0
+    pub gpu_bytes: u64 = 0
+    pub memory_bytes: u64 = 0
+    pub queue_frames: u64 = 0
+}
+
+pub fn ResourceUsage.measure(graph: EditableGraph) -> ResourceUsage {
+    let usage: ResourceUsage = ResourceUsage {
+        nodes: graph.node_count(),
+        edges: graph.edge_count(),
+        cpu_units: 0u64,
+        gpu_bytes: 0u64,
+        memory_bytes: 0u64,
+        queue_frames: 0u64,
+    }
+    for i in 0..graph.node_count() {
+        match graph.node_at(i) {
+            .Some(node) => {
+                usage.cpu_units = std.u64.saturating_add(usage.cpu_units, node.resources.cpu_units)
+                usage.gpu_bytes = std.u64.saturating_add(usage.gpu_bytes, node.resources.gpu_bytes)
+                usage.queue_frames = std.u64.saturating_add(usage.queue_frames, node.resources.queue_frames)
+            },
+            .None => {},
+        }
+    }
+    for i in 0..graph.edge_count() {
+        let edge: Edge = graph.edges()[i].clone()
+        match edge.queue_depth {
+            .Bounded(depth) => usage.queue_frames = std.u64.saturating_add(usage.queue_frames, depth),
+            .Unbounded => {},
+        }
+        usage.memory_bytes = std.u64.saturating_add(usage.memory_bytes, edge.memory_budget_bytes)
+    }
+    usage
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ResourceKind {
+    Nodes
+    Edges
+    CpuUnits
+    GpuBytes
+    MemoryBytes
+    QueueFrames
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct BudgetExceeded {
+    pub resource: ResourceKind
+    pub required: u64
+    pub available: u64
+}
+
+@derive(Eq, Show)
+pub enum CompileError {
+    InvalidGraph(GraphValidation)
+    BudgetExceeded(Vec<BudgetExceeded>)
+}
+
+/// The concrete provider selected for one node capability requirement.
+@derive(Eq, Ord, Show)
+pub struct CapabilityChoice {
+    pub node: NodeId
+    pub capability: CapabilityKey
+    pub provider: StableId
+    pub provider_version: ProviderVersion
+}
+
+/// Deterministic human-readable decisions associated with an execution plan.
+@derive(Eq, Show)
+pub struct PlanReport {
+    priv text: str
+    priv node_order: Vec<NodeId>
+    priv capability_choices: Vec<CapabilityChoice>
+    priv edges: Vec<Edge>
+    priv usage: ResourceUsage
+    priv validation_failures: Vec<ValidationIssue>
+}
+
+priv fn overflow_policy_name(policy: OverflowPolicy) -> str {
+    match policy {
+        .Block => "block",
+        .DropNewest => "drop-newest",
+        .DropOldest => "drop-oldest",
+    }
+}
+
+pub fn PlanReport.build(
+    nodes: Vec<Node>,
+    edges: Vec<Edge>,
+    capabilities: CapabilityRegistry,
+    usage: ResourceUsage,
+) -> PlanReport {
+    let node_order: Vec<NodeId> = std.Vec.with_capacity<NodeId>(nodes.len())
+    let choices: Vec<CapabilityChoice> = []
+    for i in 0..nodes.len() {
+        let node: view Node = nodes[i]
+        node_order.push(node.id.clone())
+        for j in 0..node.capabilities.len() {
+            let requirement: CapabilityRequirement = node.capabilities[j].clone()
+            match capabilities.get(requirement.key.clone()) {
+                .Some(cap) => choices.push(CapabilityChoice {
+                    node: node.id.clone(),
+                    capability: requirement.key.clone(),
+                    provider: cap.provider.clone(),
+                    provider_version: cap.version.clone(),
+                }),
+                .None => {},
+            }
+        }
+    }
+    choices.sort()
+    let validation_failures: Vec<ValidationIssue> = []
+    let text = std.bytes.Bytes.with_capacity(512u64)
+    text.push_str("Execution plan report\n")
+    text.push_str("Validation failures: none\n")
+    let line: str = "Node order (${nodes.len()}):\n"
+    text.push_str(line)
+    for i in 0..nodes.len() {
+        let node: view Node = nodes[i]
+        let nid: str = node.id.as_str().to_owned()
+        let kind: str = node.kind.as_str().to_owned()
+        text.push_str("  ${i}: ${nid} (${kind})\n")
+    }
+    text.push_str("Capability choices (${choices.len()}):\n")
+    for i in 0..choices.len() {
+        let choice: view CapabilityChoice = choices[i]
+        let nid: str = choice.node.as_str().to_owned()
+        let cap: str = choice.capability.as_str().to_owned()
+        let provider: str = choice.provider.as_str().to_owned()
+        let version: str = choice.provider_version.as_str().to_owned()
+        text.push_str("  ${nid}: ${cap} -> ${provider}@${version}\n")
+    }
+    text.push_str("Edges (${edges.len()}):\n")
+    for i in 0..edges.len() {
+        let edge: view Edge = edges[i]
+        let from_node: str = edge.from.node.as_str().to_owned()
+        let from_port: str = edge.from.port.as_str().to_owned()
+        let to_node: str = edge.to.node.as_str().to_owned()
+        let to_port: str = edge.to.port.as_str().to_owned()
+        let depth: str = match edge.queue_depth {
+            .Bounded(n) => "${n}",
+            .Unbounded => "unbounded",
+        }
+        let overflow: str = overflow_policy_name(edge.overflow_policy)
+        text.push_str("  ${from_node}.${from_port} -> ${to_node}.${to_port}: depth=${depth}, overflow=${overflow}, memory_budget_bytes=${edge.memory_budget_bytes}\n")
+    }
+    text.push_str("Aggregate usage: nodes=${usage.nodes}, edges=${usage.edges}, cpu_units=${usage.cpu_units}, gpu_bytes=${usage.gpu_bytes}, memory_bytes=${usage.memory_bytes}, queue_frames=${usage.queue_frames}\n")
+    let rendered: str = text.to_str() ?? ""
+    PlanReport {
+        text: rendered,
+        node_order,
+        capability_choices: choices,
+        edges: edges.clone(),
+        usage,
+        validation_failures,
+    }
+}
+
+pub fn PlanReport.as_str(report: PlanReport) -> view str { report.text }
+pub fn PlanReport.node_order(report: PlanReport) -> Vec<NodeId> { report.node_order.clone() }
+pub fn PlanReport.capability_choices(report: PlanReport) -> Vec<CapabilityChoice> { report.capability_choices.clone() }
+pub fn PlanReport.edges(report: PlanReport) -> Vec<Edge> { report.edges.clone() }
+pub fn PlanReport.usage(report: PlanReport) -> ResourceUsage { report.usage }
+pub fn PlanReport.validation_failures(report: PlanReport) -> Vec<ValidationIssue> { report.validation_failures.clone() }
+
+/// A validated, topologically ordered, immutable execution plan.
+@derive(Eq)
+pub struct ExecutionPlan {
+    priv nodes: Vec<Node>
+    priv edges: Vec<Edge>
+    priv usage: ResourceUsage
+    priv report: PlanReport
+    priv node_indices: Map<NodeId, u64>
+}
+
+pub fn ResourceBudget.exceeded_by(budget: ResourceBudget, usage: ResourceUsage) -> Vec<BudgetExceeded> {
+    let out: Vec<BudgetExceeded> = []
+    if usage.nodes > budget.nodes {
+        out.push(BudgetExceeded { resource: .Nodes, required: usage.nodes, available: budget.nodes })
+    }
+    if usage.edges > budget.edges {
+        out.push(BudgetExceeded { resource: .Edges, required: usage.edges, available: budget.edges })
+    }
+    if usage.cpu_units > budget.cpu_units {
+        out.push(BudgetExceeded { resource: .CpuUnits, required: usage.cpu_units, available: budget.cpu_units })
+    }
+    if usage.gpu_bytes > budget.gpu_bytes {
+        out.push(BudgetExceeded { resource: .GpuBytes, required: usage.gpu_bytes, available: budget.gpu_bytes })
+    }
+    if usage.memory_bytes > budget.memory_bytes {
+        out.push(BudgetExceeded { resource: .MemoryBytes, required: usage.memory_bytes, available: budget.memory_bytes })
+    }
+    if usage.queue_frames > budget.queue_frames {
+        out.push(BudgetExceeded { resource: .QueueFrames, required: usage.queue_frames, available: budget.queue_frames })
+    }
+    out
+}
+
+priv fn unique_sorted_edges(graph: EditableGraph) -> Vec<Edge> {
+    let all: Vec<Edge> = std.Vec.with_capacity<Edge>(graph.edge_count())
+    for i in 0..graph.edge_count() {
+        all.push(graph.edges()[i].clone())
+    }
+    all.sort()
+    let unique: Vec<Edge> = []
+    for i in 0..all.len() {
+        if i == 0u64 || all[i] != all[i - 1u64] {
+            unique.push(all[i].clone())
+        }
+    }
+    unique
+}
+
+priv fn nodes_in_order(graph: EditableGraph, order: Vec<NodeId>) -> Vec<Node> {
+    let out: Vec<Node> = std.Vec.with_capacity<Node>(order.len())
+    for i in 0..order.len() {
+        match graph.node(order[i].clone()) {
+            .Some(node) => out.push(node),
+            .None => {},
+        }
+    }
+    out
+}
+
+/// Validates and compiles an editable graph against capabilities and budget.
+pub fn ExecutionPlan.compile(
+    graph: EditableGraph,
+    capabilities: CapabilityRegistry,
+    budget: ResourceBudget,
+) -> ExecutionPlan fails { CompileError } {
+    let (plan, _report): (ExecutionPlan, PlanReport) = ExecutionPlan.compile_with_report(graph, capabilities, budget)?
+    plan
+}
+
+/// Compiles a plan and its decision report as one atomic result.
+pub fn ExecutionPlan.compile_with_report(
+    graph: EditableGraph,
+    capabilities: CapabilityRegistry,
+    budget: ResourceBudget,
+) -> (ExecutionPlan, PlanReport) fails { CompileError } {
+    let validation: GraphValidation = GraphValidation.evaluate(graph, capabilities)
+    if !validation.is_valid() {
+        fail CompileError.InvalidGraph(validation)
+    }
+    let usage: ResourceUsage = ResourceUsage.measure(graph)
+    let exceeded: Vec<BudgetExceeded> = budget.exceeded_by(usage)
+    if exceeded.len() > 0u64 {
+        fail CompileError.BudgetExceeded(exceeded)
+    }
+    let order: Vec<NodeId> = topological_order(graph)
+    let nodes: Vec<Node> = nodes_in_order(graph, order)
+    let edges: Vec<Edge> = unique_sorted_edges(graph)
+    let report: PlanReport = PlanReport.build(nodes, edges, capabilities, usage)
+    let node_indices: Map<NodeId, u64> = Map.new()
+    for i in 0..nodes.len() {
+        node_indices.insert(nodes[i].id.clone(), i)
+    }
+    let plan: ExecutionPlan = ExecutionPlan {
+        nodes,
+        edges,
+        usage,
+        report: report.clone(),
+        node_indices,
+    }
+    (plan, report)
+}
+
+pub fn ExecutionPlan.nodes(plan: ExecutionPlan) -> Vec<Node> { plan.nodes.clone() }
+pub fn ExecutionPlan.edges(plan: ExecutionPlan) -> Vec<Edge> { plan.edges.clone() }
+pub fn ExecutionPlan.usage(plan: ExecutionPlan) -> ResourceUsage { plan.usage }
+pub fn ExecutionPlan.report(plan: ExecutionPlan) -> PlanReport { plan.report.clone() }
+pub fn ExecutionPlan.node_count(plan: ExecutionPlan) -> u64 { plan.nodes.len() }
+pub fn ExecutionPlan.edge_count(plan: ExecutionPlan) -> u64 { plan.edges.len() }
+
+/// Dense plan index for a stable external node ID.
+pub fn ExecutionPlan.index_of(plan: ExecutionPlan, id: NodeId) -> Option<u64> {
+    plan.node_indices.lookup(id)
+}
+
+pub fn ExecutionPlan.node_by_index(plan: ExecutionPlan, index: u64) -> Option<Node> {
+    plan.nodes.get_cloned(index)
+}

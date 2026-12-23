@@ -1,0 +1,685 @@
+namespace freemix.studio
+
+pub const STUDIO_DEFAULT_DAEMON: str = "freemixd"
+pub const STUDIO_DEFAULT_CLIENT_ID: str = "freemix-studio"
+pub const STUDIO_DEFAULT_MAX_RESTARTS: u8 = 3
+pub const STUDIO_VERSION_TEXT: str = "freemix-studio 0.1.0"
+
+pub const STUDIO_HELP: str = "FreeMix Studio native control application
+
+Usage:
+  freemix-studio --project <SHOW.FREEMIX> [OPTIONS] [--diagnose]
+  freemix-studio --connect <ADDR> --project-id <ID> [OPTIONS] [--diagnose]
+  freemix-studio --web-connect <ADDR> --project-id <ID> [--diagnose]
+  freemix-studio --help
+  freemix-studio --version
+
+Connection options:
+  --project <PATH>       Launch and supervise a daemon for this project bundle
+  --daemon <PATH>        Daemon executable [default: freemixd]
+  --listen <ADDR>        Supervised daemon listen address [default: 127.0.0.1:0]
+  --web-listen <ADDR>    Let phones and tablets pair with the supervised daemon's
+                         web pages at this address
+  --web-tls-cert <PEM>   Serve your own certificate chain instead
+  --web-tls-key <PEM>    The key of --web-tls-cert
+  --web-mdns-name <NAME> Advertise the pages as NAME.local over mDNS
+  --no-web-mdns          Advertise nothing over mDNS
+  --live-lan-listen <ADDR>
+                         Serve the project's LiveLAN viewers at this address
+  --connect <ADDR>       Connect to an existing daemon
+  --project-id <ID>      Expected full nonzero project ID in existing mode
+
+Client options:
+  --client-id <ID>       Protocol client identity [default: freemix-studio]
+  --role <ROLE>          viewer, graphics, audio, replay, operator, or admin
+                         [default: operator; viewer with --diagnose]
+  --max-restarts <COUNT> Maximum supervised daemon restarts [default: 3]
+  --osc-listen <ADDR>    Receive OSC control on a loopback address and nonzero port
+  --web-connect <ADDR>   Connect to an existing loopback WebSocket daemon
+  --diagnose             Run the one-shot connection diagnostic instead of Studio
+
+Interface options:
+  --lang <LANG>          Console language: en or es
+  --clock <CYCLE>        Top-bar clock: 24h or 12h [default: 24h]
+  -h, --help             Print help
+  -V, --version          Print version"
+
+/// Console language tag accepted by `--lang`.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum StudioLanguage {
+    En
+    Es
+}
+
+pub fn StudioLanguage.from_tag(tag: str) -> Option<StudioLanguage> {
+    match tag.trim() {
+        "en" | "en-US" | "en_GB" | "en_US" => .Some(StudioLanguage.En)
+        "es" | "es-ES" | "es_MX" => .Some(StudioLanguage.Es)
+        _ => .None,
+    }
+}
+
+pub fn StudioLanguage.code(language: StudioLanguage) -> str {
+    match language {
+        .En => "en",
+        .Es => "es",
+    }
+}
+
+/// Top-bar clock cycle accepted by `--clock`.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum StudioHourCycle {
+    H23
+    H12
+}
+
+pub fn StudioHourCycle.from_flag(flag: str) -> Option<StudioHourCycle> {
+    match flag.trim() {
+        "24h" => .Some(StudioHourCycle.H23)
+        "12h" => .Some(StudioHourCycle.H12)
+        _ => .None,
+    }
+}
+
+pub fn StudioHourCycle.flag(cycle: StudioHourCycle) -> str {
+    match cycle {
+        .H23 => "24h",
+        .H12 => "12h",
+    }
+}
+
+/// Console presentation choices from the command line; never sent to the daemon.
+@derive(Copy, Eq, Show)
+pub struct StudioUiPreferences {
+    pub language: Option<StudioLanguage>
+    pub hour_cycle: Option<StudioHourCycle>
+}
+
+impl Default for StudioUiPreferences {
+    fn default() -> StudioUiPreferences {
+        StudioUiPreferences { language: Option.None, hour_cycle: Option.None }
+    }
+}
+
+/// TLS files passed to a supervised daemon with `--web-listen`.
+@derive(Eq, Show)
+pub struct StudioTlsFiles {
+    pub cert: str
+    pub key: str
+}
+
+/// Gateway certificate and mDNS options passed with `--web-listen`.
+@derive(Eq, Show)
+pub struct StudioSupervisedWeb {
+    pub tls_files: Option<StudioTlsFiles>
+    pub mdns_name: Option<str>
+    pub no_mdns: bool
+}
+
+impl Default for StudioSupervisedWeb {
+    fn default() -> StudioSupervisedWeb {
+        StudioSupervisedWeb { tls_files: Option.None, mdns_name: Option.None, no_mdns: false }
+    }
+}
+
+/// A Studio-owned daemon; the project identity comes from daemon readiness.
+@derive(Eq, Show)
+pub struct StudioSupervisedConfig {
+    pub project_bundle: str
+    pub daemon_executable: str
+    pub listen: StudioSocketAddr
+    pub web_listen: Option<StudioSocketAddr>
+    pub web: StudioSupervisedWeb
+    pub live_lan_listen: Option<StudioSocketAddr>
+}
+
+pub fn StudioSupervisedConfig.new(project_bundle: str) -> StudioSupervisedConfig {
+    StudioSupervisedConfig {
+        project_bundle: project_bundle.clone()
+        daemon_executable: STUDIO_DEFAULT_DAEMON.clone()
+        listen: studio_default_listen()
+        web_listen: Option.None
+        web: StudioSupervisedWeb.default()
+        live_lan_listen: Option.None
+    }
+}
+
+/// An independently owned daemon whose identity must match its handshake.
+@derive(Eq, Show)
+pub struct StudioExistingConfig {
+    pub address: StudioSocketAddr
+    pub expected_project_id: freemix.types.ProjectId
+}
+
+@derive(Eq, Show)
+pub enum StudioConnection {
+    Supervised(StudioSupervisedConfig)
+    Existing(StudioExistingConfig)
+}
+
+@derive(Copy, Eq, Show)
+pub enum StudioTransport {
+    Tcp
+    WebSocket
+}
+
+/// Settings common to both runtime ownership modes.
+@derive(Eq, Show)
+pub struct StudioArgs {
+    pub connection: StudioConnection
+    pub client_id: str
+    pub desired_role: freemix.protocol.Role
+    pub restart_policy: StudioRestartPolicy
+    pub osc_listen: Option<StudioSocketAddr>
+    pub transport: StudioTransport
+    pub ui: StudioUiPreferences
+}
+
+@derive(Copy, Eq, Show)
+pub enum StudioMode {
+    Help
+    Version
+    Open
+    Diagnose
+}
+
+@derive(Eq, Show)
+pub enum StudioCommand {
+    Help
+    Version
+    Open(StudioArgs)
+    Diagnose(StudioArgs)
+}
+
+pub fn StudioCommand.mode(command: StudioCommand) -> StudioMode {
+    match command {
+        .Help => StudioMode.Help,
+        .Version => StudioMode.Version,
+        .Open(_) => StudioMode.Open,
+        .Diagnose(_) => StudioMode.Diagnose,
+    }
+}
+
+pub fn StudioCommand.args(command: StudioCommand) -> Option<StudioArgs> {
+    match command {
+        .Open(args) => Option.Some(args.clone()),
+        .Diagnose(args) => Option.Some(args.clone()),
+        .Help | .Version => Option.None,
+    }
+}
+
+pub fn help_text() -> str {
+    STUDIO_HELP.clone()
+}
+
+pub fn version_text() -> str {
+    STUDIO_VERSION_TEXT.clone()
+}
+
+@derive(Eq, Show)
+pub enum StudioArgsError {
+    MissingValue { option: str }
+    MissingRequired { option: str }
+    DuplicateOption { option: str }
+    BlankValue { option: str }
+    InvalidAddress { option: str, value: str }
+    InvalidProjectId { value: str }
+    InvalidRestartCount { value: str }
+    InvalidRole { value: str }
+    InvalidLanguage { value: str }
+    InvalidClock { value: str }
+    ConflictingModes
+    SupervisedOnly { option: str }
+    ExistingOnly { option: str }
+    NonLoopbackListen { address: str }
+    InvalidOscListen { address: str }
+    OscUnavailableInDiagnose
+    WebConnectConflicting
+    InvalidWebConnect { address: str }
+    WebListenOnly { option: str }
+    WebTlsIncomplete
+    WebMdnsConflicting
+    UnknownArgument { argument: str }
+}
+
+pub fn StudioArgsError.message(error: StudioArgsError) -> str {
+    match error {
+        .MissingValue { option } => "missing value for ${option}"
+        .MissingRequired { option } => "required option ${option} is missing"
+        .DuplicateOption { option } => "option ${option} was provided more than once"
+        .BlankValue { option } => "value for ${option} must not be blank"
+        .InvalidAddress { option, value } => "invalid socket address `${value}` for ${option}"
+        .InvalidProjectId { value } => "project ID `${value}` must be a nonzero u128"
+        .InvalidRestartCount { value } => "restart count `${value}` must be a u8"
+        .InvalidRole { value } => "unknown role `${value}`"
+        .InvalidLanguage { value } => "unknown language `${value}`; expected en or es"
+        .InvalidClock { value } => "unknown clock `${value}`; expected 24h or 12h"
+        .ConflictingModes => "--project and --connect cannot be used together"
+        .SupervisedOnly { option } => "option ${option} is only valid with --project"
+        .ExistingOnly { option } => "option ${option} is only valid with --connect"
+        .NonLoopbackListen { address } => "supervised listen address must be loopback, got ${address}"
+        .InvalidOscListen { address } => "OSC listen address must be loopback with a nonzero port, got ${address}"
+        .OscUnavailableInDiagnose => "--osc-listen cannot be used with --diagnose"
+        .WebConnectConflicting => "--web-connect cannot be used with --project, --connect, --daemon, or --listen"
+        .InvalidWebConnect { address } => "WebSocket address must be loopback with a nonzero port, got ${address}"
+        .WebListenOnly { option } => "option ${option} is only valid with --web-listen"
+        .WebTlsIncomplete => "--web-tls-cert and --web-tls-key must be given together"
+        .WebMdnsConflicting => "--web-mdns-name cannot be used with --no-web-mdns"
+        .UnknownArgument { argument } => "unknown argument `${argument}`"
+    }
+}
+
+priv fn studio_take_value(args: Vec<str>, i: u64, option: str) -> (str, u64) fails { StudioArgsError } {
+    if i + 1 >= args.len() {
+        fail StudioArgsError.MissingValue { option: option.clone() }
+    }
+    let value: str = args[i + 1].clone()
+    (value, i + 1)
+}
+
+priv fn studio_take_nonblank(args: Vec<str>, i: u64, option: str) -> (str, u64) fails { StudioArgsError } {
+    let taken = studio_take_value(args, i, option.clone())?
+    let value: str = taken.0.clone()
+    if value.trim().len() == 0 {
+        fail StudioArgsError.BlankValue { option: option.clone() }
+    }
+    (value, taken.1)
+}
+
+priv fn studio_parse_addr(value: str, option: str) -> StudioSocketAddr fails { StudioArgsError } {
+    match StudioSocketAddr.parse_or_none(value.clone()) {
+        .Some(address) => address,
+        .None => fail StudioArgsError.InvalidAddress { option: option.clone(), value: value.clone() },
+    }
+}
+
+priv fn studio_parse_project_id(value: str) -> Option<freemix.types.ProjectId> {
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(value.clone())?)
+    } catch {
+        _ => .None
+    }
+    match parsed {
+        .Some(number) => if number == 0 { Option.None } else { Option.Some(freemix.types.ProjectId { value: number }) }
+        .None => Option.None
+    }
+}
+
+priv fn studio_parse_role(value: str) -> Option<freemix.protocol.Role> {
+    freemix.protocol.Role.from_token(value.clone())
+}
+
+priv fn studio_parse_language(value: str) -> Option<StudioLanguage> {
+    StudioLanguage.from_tag(value.clone())
+}
+
+priv fn studio_parse_hour_cycle(value: str) -> Option<StudioHourCycle> {
+    StudioHourCycle.from_flag(value.clone())
+}
+
+/// Parses process arguments after the executable name, mirroring
+/// `apps/freemix-studio/src/args.rs` option-for-option.
+pub fn parse_studio_args(args: Vec<str>) -> StudioCommand fails { StudioArgsError } {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        return StudioCommand.Help
+    }
+    if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
+        return StudioCommand.Version
+    }
+
+    let project: Option<str> = Option.None
+    let daemon: Option<str> = Option.None
+    let listen: Option<StudioSocketAddr> = Option.None
+    let connect: Option<StudioSocketAddr> = Option.None
+    let project_id: Option<freemix.types.ProjectId> = Option.None
+    let client_id: Option<str> = Option.None
+    let role: Option<freemix.protocol.Role> = Option.None
+    let maximum_restarts: Option<u8> = Option.None
+    let osc_listen: Option<StudioSocketAddr> = Option.None
+    let diagnose: Option<bool> = Option.None
+    let web_connect: Option<StudioSocketAddr> = Option.None
+    let web_listen: Option<StudioSocketAddr> = Option.None
+    let live_lan_listen: Option<StudioSocketAddr> = Option.None
+    let web_tls_cert: Option<str> = Option.None
+    let web_tls_key: Option<str> = Option.None
+    let web_mdns_name: Option<str> = Option.None
+    let no_web_mdns: Option<bool> = Option.None
+    let language: Option<StudioLanguage> = Option.None
+    let hour_cycle: Option<StudioHourCycle> = Option.None
+
+    let i: u64 = 0
+    while i < args.len() {
+        let option: str = args[i].clone()
+        match option.clone() {
+            "--project" => {
+                if project is .Some(_) { fail StudioArgsError.DuplicateOption { option: "--project".clone() } }
+                let taken = studio_take_nonblank(args, i, "--project")?
+                project = .Some(taken.0.clone())
+                i = taken.1
+            }
+            "--daemon" => {
+                if daemon is .Some(_) { fail StudioArgsError.DuplicateOption { option: "--daemon".clone() } }
+                let taken = studio_take_nonblank(args, i, "--daemon")?
+                daemon = .Some(taken.0.clone())
+                i = taken.1
+            }
+            "--listen" => {
+                if listen is .Some(_) { fail StudioArgsError.DuplicateOption { option: "--listen".clone() } }
+                let taken = studio_take_value(args, i, "--listen")?
+                listen = .Some(studio_parse_addr(taken.0.clone(), "--listen")?)
+                i = taken.1
+            }
+            "--connect" => {
+                if connect is .Some(_) { fail StudioArgsError.DuplicateOption { option: "--connect".clone() } }
+                let taken = studio_take_value(args, i, "--connect")?
+                connect = .Some(studio_parse_addr(taken.0.clone(), "--connect")?)
+                i = taken.1
+            }
+            "--project-id" => {
+                if project_id is .Some(_) { fail StudioArgsError.DuplicateOption { option: "--project-id".clone() } }
+                let taken = studio_take_value(args, i, "--project-id")?
+                let parsed = match studio_parse_project_id(taken.0.clone()) {
+                    .Some(value) => value,
+                    .None => fail StudioArgsError.InvalidProjectId { value: taken.0.clone() },
+                }
+                project_id = .Some(parsed)
+                i = taken.1
+            }
+            "--client-id" => {
+                if client_id is .Some(_) { fail StudioArgsError.DuplicateOption { option: "--client-id".clone() } }
+                let taken = studio_take_nonblank(args, i, "--client-id")?
+                client_id = .Some(taken.0.clone())
+                i = taken.1
+            }
+            "--role" => {
+                if role is .Some(_) { fail StudioArgsError.DuplicateOption { option: "--role".clone() } }
+                let taken = studio_take_value(args, i, "--role")?
+                let parsed = match studio_parse_role(taken.0.clone()) {
+                    .Some(value) => value,
+                    .None => fail StudioArgsError.InvalidRole { value: taken.0.clone() },
+                }
+                role = .Some(parsed)
+                i = taken.1
+            }
+            "--max-restarts" => {
+                if maximum_restarts is .Some(_) { fail StudioArgsError.DuplicateOption { option: "--max-restarts".clone() } }
+                let taken = studio_take_value(args, i, "--max-restarts")?
+                let parsed: Option<u8> = try {
+                    .Some(std.num.parse_u8(taken.0.clone())?)
+                } catch {
+                    _ => .None
+                }
+                let count = match parsed {
+                    .Some(value) => value,
+                    .None => fail StudioArgsError.InvalidRestartCount { value: taken.0.clone() },
+                }
+                maximum_restarts = .Some(count)
+                i = taken.1
+            }
+            "--osc-listen" => {
+                if osc_listen is .Some(_) { fail StudioArgsError.DuplicateOption { option: "--osc-listen".clone() } }
+                let taken = studio_take_value(args, i, "--osc-listen")?
+                osc_listen = .Some(studio_parse_addr(taken.0.clone(), "--osc-listen")?)
+                i = taken.1
+            }
+            "--diagnose" => {
+                if diagnose is .Some(_) { fail StudioArgsError.DuplicateOption { option: "--diagnose".clone() } }
+                diagnose = .Some(true)
+            }
+            "--web-listen" => {
+                if web_listen is .Some(_) { fail StudioArgsError.DuplicateOption { option: "--web-listen".clone() } }
+                let taken = studio_take_value(args, i, "--web-listen")?
+                web_listen = .Some(studio_parse_addr(taken.0.clone(), "--web-listen")?)
+                i = taken.1
+            }
+            "--live-lan-listen" => {
+                if live_lan_listen is .Some(_) { fail StudioArgsError.DuplicateOption { option: "--live-lan-listen".clone() } }
+                let taken = studio_take_value(args, i, "--live-lan-listen")?
+                live_lan_listen = .Some(studio_parse_addr(taken.0.clone(), "--live-lan-listen")?)
+                i = taken.1
+            }
+            "--web-tls-cert" => {
+                if web_tls_cert is .Some(_) { fail StudioArgsError.DuplicateOption { option: "--web-tls-cert".clone() } }
+                let taken = studio_take_nonblank(args, i, "--web-tls-cert")?
+                web_tls_cert = .Some(taken.0.clone())
+                i = taken.1
+            }
+            "--web-tls-key" => {
+                if web_tls_key is .Some(_) { fail StudioArgsError.DuplicateOption { option: "--web-tls-key".clone() } }
+                let taken = studio_take_nonblank(args, i, "--web-tls-key")?
+                web_tls_key = .Some(taken.0.clone())
+                i = taken.1
+            }
+            "--web-mdns-name" => {
+                if web_mdns_name is .Some(_) { fail StudioArgsError.DuplicateOption { option: "--web-mdns-name".clone() } }
+                let taken = studio_take_nonblank(args, i, "--web-mdns-name")?
+                web_mdns_name = .Some(taken.0.clone())
+                i = taken.1
+            }
+            "--no-web-mdns" => {
+                if no_web_mdns is .Some(_) { fail StudioArgsError.DuplicateOption { option: "--no-web-mdns".clone() } }
+                no_web_mdns = .Some(true)
+            }
+            "--web-connect" => {
+                if web_connect is .Some(_) { fail StudioArgsError.DuplicateOption { option: "--web-connect".clone() } }
+                let taken = studio_take_value(args, i, "--web-connect")?
+                web_connect = .Some(studio_parse_addr(taken.0.clone(), "--web-connect")?)
+                i = taken.1
+            }
+            "--lang" => {
+                if language is .Some(_) { fail StudioArgsError.DuplicateOption { option: "--lang".clone() } }
+                let taken = studio_take_value(args, i, "--lang")?
+                let parsed = match studio_parse_language(taken.0.clone()) {
+                    .Some(value) => value,
+                    .None => fail StudioArgsError.InvalidLanguage { value: taken.0.clone() },
+                }
+                language = .Some(parsed)
+                i = taken.1
+            }
+            "--clock" => {
+                if hour_cycle is .Some(_) { fail StudioArgsError.DuplicateOption { option: "--clock".clone() } }
+                let taken = studio_take_value(args, i, "--clock")?
+                let parsed = match studio_parse_hour_cycle(taken.0.clone()) {
+                    .Some(value) => value,
+                    .None => fail StudioArgsError.InvalidClock { value: taken.0.clone() },
+                }
+                hour_cycle = .Some(parsed)
+                i = taken.1
+            }
+            _ => fail StudioArgsError.UnknownArgument { argument: option.clone() },
+        }
+        i += 1
+    }
+
+    let web_connect_seen = web_connect is .Some(_)
+    if web_connect is .Some(address) {
+        if project is .Some(_) || connect is .Some(_) || daemon is .Some(_) || listen is .Some(_) {
+            fail StudioArgsError.WebConnectConflicting
+        }
+        if !address.is_loopback() || !address.has_nonzero_port() {
+            fail StudioArgsError.InvalidWebConnect { address: address.to_text() }
+        }
+    }
+    let connection: StudioConnection = if web_connect is .Some(address) {
+        let expected = match project_id {
+            .Some(value) => value,
+            .None => fail StudioArgsError.MissingRequired { option: "--project-id".clone() },
+        }
+        StudioConnection.Existing(StudioExistingConfig { address: address.clone(), expected_project_id: expected })
+    } else {
+        studio_connection_config(project.clone(), daemon.clone(), listen.clone(), connect.clone(), project_id)?
+    }
+    if web_listen is .None {
+        if web_tls_cert is .Some(_) { fail StudioArgsError.WebListenOnly { option: "--web-tls-cert".clone() } }
+        if web_tls_key is .Some(_) { fail StudioArgsError.WebListenOnly { option: "--web-tls-key".clone() } }
+        if web_mdns_name is .Some(_) { fail StudioArgsError.WebListenOnly { option: "--web-mdns-name".clone() } }
+        if no_web_mdns is .Some(_) { fail StudioArgsError.WebListenOnly { option: "--no-web-mdns".clone() } }
+    }
+    let tls_files: Option<StudioTlsFiles> = match (web_tls_cert.clone(), web_tls_key.clone()) {
+        (.Some(cert), .Some(key)) => Option.Some(StudioTlsFiles { cert: cert.clone(), key: key.clone() })
+        (.None, .None) => Option.None
+        _ => fail StudioArgsError.WebTlsIncomplete,
+    }
+    if web_mdns_name is .Some(_) && no_web_mdns is .Some(_) {
+        fail StudioArgsError.WebMdnsConflicting
+    }
+    let web = StudioSupervisedWeb {
+        tls_files
+        mdns_name: web_mdns_name.clone()
+        no_mdns: no_web_mdns is .Some(_)
+    }
+    let final_connection: StudioConnection = match connection.clone() {
+        .Supervised(supervised) => StudioConnection.Supervised(StudioSupervisedConfig {
+            project_bundle: supervised.project_bundle.clone()
+            daemon_executable: supervised.daemon_executable.clone()
+            listen: supervised.listen
+            web_listen: web_listen.clone()
+            web: web.clone()
+            live_lan_listen: live_lan_listen.clone()
+        })
+        .Existing(_) => {
+            if web_listen is .Some(_) {
+                fail StudioArgsError.SupervisedOnly { option: "--web-listen".clone() }
+            }
+            if live_lan_listen is .Some(_) {
+                fail StudioArgsError.SupervisedOnly { option: "--live-lan-listen".clone() }
+            }
+            connection.clone()
+        }
+    }
+    if diagnose is .Some(_) && osc_listen is .Some(_) {
+        fail StudioArgsError.OscUnavailableInDiagnose
+    }
+    if osc_listen is .Some(address) {
+        if !address.is_loopback() || !address.has_nonzero_port() {
+            fail StudioArgsError.InvalidOscListen { address: address.to_text() }
+        }
+    }
+    let is_diagnose = diagnose is .Some(_)
+    let desired_role = match role {
+        .Some(value) => value,
+        .None => if is_diagnose { freemix.protocol.Role.Viewer } else { freemix.protocol.Role.Operator },
+    }
+    let client = match client_id {
+        .Some(value) => value,
+        .None => STUDIO_DEFAULT_CLIENT_ID.clone(),
+    }
+    let restarts = match maximum_restarts {
+        .Some(value) => value,
+        .None => STUDIO_DEFAULT_MAX_RESTARTS,
+    }
+    let config = StudioArgs {
+        connection: final_connection
+        client_id: client
+        desired_role
+        restart_policy: StudioRestartPolicy { maximum_restarts: restarts }
+        osc_listen: osc_listen.clone()
+        transport: if web_connect_seen { StudioTransport.WebSocket } else { StudioTransport.Tcp }
+        ui: StudioUiPreferences { language, hour_cycle }
+    }
+    if is_diagnose {
+        StudioCommand.Diagnose(config)
+    } else {
+        StudioCommand.Open(config)
+    }
+}
+
+priv fn studio_connection_config(
+    project: Option<str>,
+    daemon: Option<str>,
+    listen: Option<StudioSocketAddr>,
+    connect: Option<StudioSocketAddr>,
+    project_id: Option<freemix.types.ProjectId>,
+) -> StudioConnection fails { StudioArgsError } {
+    match (project.clone(), connect.clone()) {
+        (.Some(_), .Some(_)) => fail StudioArgsError.ConflictingModes,
+        (.Some(bundle), .None) => {
+            if project_id is .Some(_) {
+                fail StudioArgsError.ExistingOnly { option: "--project-id".clone() }
+            }
+            let selected_listen = match listen.clone() {
+                .Some(address) => address.clone(),
+                .None => studio_default_listen(),
+            }
+            if !selected_listen.is_loopback() {
+                fail StudioArgsError.NonLoopbackListen { address: selected_listen.to_text() }
+            }
+            let executable = match daemon {
+                .Some(value) => value,
+                .None => STUDIO_DEFAULT_DAEMON.clone(),
+            }
+            StudioConnection.Supervised(StudioSupervisedConfig {
+                project_bundle: bundle.clone()
+                daemon_executable: executable.clone()
+                listen: selected_listen
+                web_listen: Option.None
+                web: StudioSupervisedWeb.default()
+                live_lan_listen: Option.None
+            })
+        }
+        (.None, .Some(address)) => {
+            if daemon is .Some(_) {
+                fail StudioArgsError.SupervisedOnly { option: "--daemon".clone() }
+            }
+            if listen is .Some(_) {
+                fail StudioArgsError.SupervisedOnly { option: "--listen".clone() }
+            }
+            let expected = match project_id {
+                .Some(value) => value,
+                .None => fail StudioArgsError.MissingRequired { option: "--project-id".clone() },
+            }
+            StudioConnection.Existing(StudioExistingConfig { address: address.clone(), expected_project_id: expected })
+        }
+        (.None, .None) => fail StudioArgsError.MissingRequired { option: "--project or --connect".clone() },
+    }
+}
+
+/// The `freemixd serve` argument vector Studio launches for a supervised project.
+pub fn studio_daemon_arguments(config: StudioSupervisedConfig) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("serve".clone())
+    out.push(config.project_bundle.clone())
+    out.push("--listen".clone())
+    out.push(config.listen.to_text())
+    out.push("--display-presenter-if-available".clone())
+    if config.live_lan_listen is .Some(address) {
+        out.push("--native-media".clone())
+        out.push("--live-lan-listen".clone())
+        out.push(address.to_text())
+    }
+    if config.web_listen is .Some(address) {
+        out.push("--web-listen".clone())
+        out.push(address.to_text())
+        match config.web.tls_files.clone() {
+            .Some(files) => {
+                out.push("--web-tls-cert".clone())
+                out.push(files.cert.clone())
+                out.push("--web-tls-key".clone())
+                out.push(files.key.clone())
+            }
+            .None => out.push("--web-tls".clone()),
+        }
+        if config.web.mdns_name is .Some(name) {
+            out.push("--web-mdns-name".clone())
+            out.push(name.clone())
+        }
+        if config.web.no_mdns {
+            out.push("--no-web-mdns".clone())
+        }
+    }
+    out
+}
+
+pub fn studio_args_is_local(args: StudioArgs) -> bool {
+    match args.connection {
+        .Supervised(_) => true,
+        .Existing(_) => false,
+    }
+}
+
+pub fn studio_args_endpoint(args: StudioArgs) -> Option<StudioSocketAddr> {
+    match args.connection {
+        .Supervised(config) => Option.Some(config.listen.clone()),
+        .Existing(config) => Option.Some(config.address.clone()),
+    }
+}

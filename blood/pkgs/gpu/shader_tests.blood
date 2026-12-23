@@ -1,0 +1,362 @@
+namespace freemix.gpu
+
+priv fn shader_test_profile() -> GpuDeviceProfile {
+    let backend = GpuSimulatedBackend.deterministic()
+    backend.default_profile()
+}
+
+priv fn wgsl_desc(label: str, entry: str, source: str) -> GpuShaderDescriptor {
+    GpuShaderDescriptor.new(label, .Fragment, .Wgsl, entry, .Text(source.clone()))
+}
+
+priv fn valid_layout() -> GpuPipelineLayout {
+    let group0 = GpuBindGroupLayout.new([
+        GpuBindGroupLayoutEntry.new(0u32, GPU_STAGE_VISIBILITY_VERTEX | GPU_STAGE_VISIBILITY_FRAGMENT, .UniformBuffer),
+        GpuBindGroupLayoutEntry.new(1u32, GPU_STAGE_VISIBILITY_FRAGMENT, .SampledTexture),
+        GpuBindGroupLayoutEntry.new(2u32, GPU_STAGE_VISIBILITY_COMPUTE, .StorageTexture),
+        GpuBindGroupLayoutEntry.new(3u32, GPU_STAGE_VISIBILITY_FRAGMENT, .Sampler),
+    ])
+    GpuPipelineLayout.new([group0])
+}
+
+test "shader descriptor contract validation" {
+    let ok = wgsl_desc("main", "fs_main", "@fragment fn fs_main() {}")
+    ok.validate_contract()?
+    assert ok.entry_point == "fs_main"
+    assert ok.stage is .Fragment
+    assert ok.language is .Wgsl
+    assert ok.defines == ""
+
+    let empty_label = wgsl_desc("  ", "fs_main", "x")
+    let label_err = try {
+        let _ = empty_label.validate_contract()?
+        false
+    } catch { GpuShaderError.EmptyLabel => true, _ => false }
+    assert label_err
+
+    let empty_entry = wgsl_desc("main", " ", "x")
+    let entry_err = try {
+        let _ = empty_entry.validate_contract()?
+        false
+    } catch { GpuShaderError.EmptyEntryPoint => true, _ => false }
+    assert entry_err
+
+    let empty_source = wgsl_desc("main", "fs_main", "")
+    let source_err = try {
+        let _ = empty_source.validate_contract()?
+        false
+    } catch { GpuShaderError.EmptySource => true, _ => false }
+    assert source_err
+
+    let binary_spirv = GpuShaderDescriptor.new("c", .Compute, .SpirV, "main", .Binary([1u8, 2u8, 3u8, 4u8]))
+    binary_spirv.validate_contract()?
+    let bad_spirv = GpuShaderDescriptor.new("c", .Compute, .SpirV, "main", .Binary([1u8, 2u8, 3u8]))
+    let len_err = try {
+        let _ = bad_spirv.validate_contract()?
+        false
+    } catch { GpuShaderError.InvalidBinaryLength => true, _ => false }
+    assert len_err
+
+    let mismatch = GpuShaderDescriptor.new("c", .Compute, .Wgsl, "main", .Binary([1u8, 2u8, 3u8, 4u8]))
+    let mismatch_err = try {
+        let _ = mismatch.validate_contract()?
+        false
+    } catch { GpuShaderError.SourceLanguageMismatch => true, _ => false }
+    assert mismatch_err
+
+    let text_spirv = GpuShaderDescriptor.new("c", .Compute, .SpirV, "main", .Text("void main() {}".clone()))
+    let text_err = try {
+        let _ = text_spirv.validate_contract()?
+        false
+    } catch { GpuShaderError.SourceLanguageMismatch => true, _ => false }
+    assert text_err
+}
+
+test "shader source bytes and deterministic FNV-1a fingerprint" {
+    let text_source: GpuShaderSource = .Text("abc".clone())
+    assert text_source.source_len() == 3u64
+    assert !text_source.is_empty()
+    assert text_source.source_bytes() == [97u8, 98u8, 99u8]
+    let bin_source: GpuShaderSource = .Binary([97u8, 98u8, 99u8])
+    assert !text_source.equals(bin_source)
+    assert text_source.equals(.Text("abc".clone()))
+    assert !text_source.equals(.Text("abd".clone()))
+    assert GpuShaderSource.Text("".clone()).is_empty()
+
+    assert gpu_fnv1a64_bytes([97u8, 98u8, 99u8]) == 0xe71fa2190541574bu64
+    assert gpu_fnv1a64_str("abc") == 0xe71fa2190541574bu64
+    let desc = wgsl_desc("main", "fs_main", "abc")
+    assert desc.source_fingerprint() == 0xe71fa2190541574bu64
+    let same = wgsl_desc("main", "fs_main", "abc")
+    let different = wgsl_desc("main", "fs_main", "abd")
+    assert desc.key() == same.key()
+    assert desc.key() != different.key()
+    assert desc.stage == same.stage
+    assert desc.matches(same)
+    assert !desc.matches(different)
+    let vertex = GpuShaderDescriptor.new("main", .Vertex, .Wgsl, "fs_main", .Text("abc".clone()))
+    assert vertex.key() != desc.key()
+    let other_entry = wgsl_desc("main", "vs_main", "abc")
+    assert other_entry.key() != desc.key()
+    let with_defines = desc.with_defines("DEBUG=1")
+    assert with_defines.key() != desc.key()
+    assert with_defines.defines == "DEBUG=1"
+}
+
+test "contract shader validator records metadata" {
+    let profile = shader_test_profile()
+    let desc = wgsl_desc("main", "fs_main", "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4(1.0); }")
+    let validator = GpuContractShaderValidator {}
+    let validated = GpuShaderValidator.validate(validator, desc.clone(), profile)?
+    let metadata = validated.metadata()
+    assert metadata.validator == "fm-gpu-contract"
+    assert metadata.level is .ContractOnly
+    assert metadata.source_fingerprint == desc.source_fingerprint()
+    assert metadata.warnings.is_empty()
+    assert validated.descriptor() == desc
+
+    let bad = wgsl_desc("main", "", "x")
+    let rejected = try {
+        let _ = GpuShaderValidator.validate(validator, bad, profile)?
+        false
+    } catch { GpuShaderError.EmptyEntryPoint => true, _ => false }
+    assert rejected
+}
+
+test "shader cache keys by source digest and assigns versions" {
+    let cache = GpuShaderCache.new()
+    let a = wgsl_desc("main", "fs_main", "source a")
+    let b = wgsl_desc("main", "fs_main", "source b")
+    let first = cache.compile_or_get(a)
+    let version_a = match first {
+        .Compiled { version, .. } => version,
+        .Cached { .. } => { assert false; 0u64 },
+        .Rejected { .. } => { assert false; 0u64 },
+    }
+    assert version_a == 1u64
+    assert cache.len() == 1u64
+    assert cache.misses() == 1u64
+
+    let second = cache.compile_or_get(a)
+    let cached_a = match second {
+        .Cached { version, .. } => version,
+        .Compiled { .. } => { assert false; 0u64 },
+        .Rejected { .. } => { assert false; 0u64 },
+    }
+    assert cached_a == version_a
+    assert cache.hits() == 1u64
+    assert cache.len() == 1u64
+    assert cache.version_for(a) == .Some(version_a)
+    assert cache.stored_source_fingerprint(a.key()) == .Some(a.source_fingerprint())
+
+    let third = cache.compile_or_get(b)
+    let version_b = match third {
+        .Compiled { version, .. } => version,
+        _ => 0u64,
+    }
+    assert version_b == 2u64
+    assert cache.next_version() == 3u64
+    assert cache.len() == 2u64
+
+    let bad = wgsl_desc("main", "fs_main", "")
+    match cache.compile_or_get(bad) {
+        .Rejected { error } => match error {
+            .EmptySource => (),
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    cache.clear()
+    assert cache.len() == 0u64
+}
+
+test "bind group layout validation checks duplicates and visibility masks" {
+    let layout = valid_layout()
+    layout.validate()?
+
+    let dup_binding = GpuBindGroupLayout.new([
+        GpuBindGroupLayoutEntry.new(0u32, GPU_STAGE_VISIBILITY_FRAGMENT, .Sampler),
+        GpuBindGroupLayoutEntry.new(0u32, GPU_STAGE_VISIBILITY_COMPUTE, .UniformBuffer),
+    ])
+    let dup_err = try {
+        let _ = dup_binding.validate(0u64)?
+        false
+    } catch { GpuPipelineError.DuplicateBinding { .. } => true, _ => false }
+    assert dup_err
+
+    let empty_vis = GpuBindGroupLayout.new([
+        GpuBindGroupLayoutEntry.new(0u32, 0u32, .UniformBuffer),
+    ])
+    let vis_err = try {
+        let _ = empty_vis.validate(0u64)?
+        false
+    } catch { GpuPipelineError.EmptyVisibility { .. } => true, _ => false }
+    assert vis_err
+
+    let unknown_vis = GpuBindGroupLayout.new([
+        GpuBindGroupLayoutEntry.new(0u32, 8u32, .UniformBuffer),
+    ])
+    let unknown_err = try {
+        let _ = unknown_vis.validate(0u64)?
+        false
+    } catch { GpuPipelineError.UnknownVisibility { .. } => true, _ => false }
+    assert unknown_err
+
+    let vertex_sampled = GpuBindGroupLayout.new([
+        GpuBindGroupLayoutEntry.new(0u32, GPU_STAGE_VISIBILITY_VERTEX, .SampledTexture),
+    ])
+    let sampled_err = try {
+        let _ = vertex_sampled.validate(0u64)?
+        false
+    } catch { GpuPipelineError.IncompatibleVisibility { .. } => true, _ => false }
+    assert sampled_err
+
+    let vertex_storage_tex = GpuBindGroupLayout.new([
+        GpuBindGroupLayoutEntry.new(0u32, GPU_STAGE_VISIBILITY_VERTEX | GPU_STAGE_VISIBILITY_FRAGMENT, .StorageTexture),
+    ])
+    let storage_err = try {
+        let _ = vertex_storage_tex.validate(0u64)?
+        false
+    } catch { GpuPipelineError.IncompatibleVisibility { .. } => true, _ => false }
+    assert storage_err
+
+    let empty_group = GpuBindGroupLayout.new([])
+    let empty_err = try {
+        let _ = empty_group.validate(0u64)?
+        false
+    } catch { GpuPipelineError.EmptyBindGroupLayout { .. } => true, _ => false }
+    assert empty_err
+
+    let many: Vec<GpuBindGroupLayout> = [
+        valid_layout().bind_group_layouts[0].clone(),
+        valid_layout().bind_group_layouts[0].clone(),
+        valid_layout().bind_group_layouts[0].clone(),
+        valid_layout().bind_group_layouts[0].clone(),
+        valid_layout().bind_group_layouts[0].clone(),
+    ]
+    let too_many = GpuPipelineLayout.new(many)
+    let count_err = try {
+        let _ = too_many.validate()?
+        false
+    } catch { GpuPipelineError.TooManyBindGroups { .. } => true, _ => false }
+    assert count_err
+
+    let first = valid_layout().fingerprint()
+    let second = valid_layout().fingerprint()
+    assert first == second
+    assert gpu_stage_visibility(.Vertex) == GPU_STAGE_VISIBILITY_VERTEX
+    assert gpu_stage_visibility(.Fragment) == GPU_STAGE_VISIBILITY_FRAGMENT
+    assert gpu_stage_visibility(.Compute) == GPU_STAGE_VISIBILITY_COMPUTE
+}
+
+test "pipeline descriptor validation rejects bad shaders and formats" {
+    let profile = shader_test_profile()
+    let shader = wgsl_desc("main", "fs_main", "source")
+    let layout = valid_layout()
+    let desc = GpuPipelineDescriptor.new("pipeline", shader, layout, .Some(.Rgba8Unorm))
+    desc.validate(profile)?
+
+    let no_label = GpuPipelineDescriptor.new("  ", shader.clone(), valid_layout(), .Some(.Rgba8Unorm))
+    let label_err = try {
+        let _ = no_label.validate(profile)?
+        false
+    } catch { GpuPipelineError.EmptyLabel => true, _ => false }
+    assert label_err
+
+    let depth_color = GpuPipelineDescriptor.new("pipeline", shader.clone(), valid_layout(), .Some(.Depth32Float))
+    let depth_err = try {
+        let _ = depth_color.validate(profile)?
+        false
+    } catch { GpuPipelineError.UnsupportedColorFormat { .. } => true, _ => false }
+    assert depth_err
+
+    let bad_samples = desc.with_samples(3u32)
+    let sample_err = try {
+        let _ = bad_samples.validate(profile)?
+        false
+    } catch { GpuPipelineError.UnsupportedSampleCount { .. } => true, _ => false }
+    assert sample_err
+
+    let bad_shader = wgsl_desc("main", "", "source")
+    let bad_pipe = GpuPipelineDescriptor.new("pipeline", bad_shader, valid_layout(), .Some(.Rgba8Unorm))
+    let shader_err = try {
+        let _ = bad_pipe.validate(profile)?
+        false
+    } catch { GpuPipelineError.Shader { .. } => true, _ => false }
+    assert shader_err
+
+    let ok_msaa = desc.with_samples(4u32)
+    ok_msaa.validate(profile)?
+}
+
+test "pipeline cache reuses and retains old generations across hot reload" {
+    let profile = shader_test_profile()
+    let cache = GpuPipelineCache.new()
+    let v1_shader = wgsl_desc("shader.main", "fs_main", "version 1 source")
+    let desc1 = GpuPipelineDescriptor.new("video.composite", v1_shader, valid_layout(), .Some(.Rgba8Unorm))
+    let first = cache.compile(desc1.clone(), profile)
+    let handle1 = match first {
+        .Compiled { pipeline, shader_version } => {
+            assert pipeline.id == 1u64
+            assert pipeline.generation == 1u64
+            assert shader_version == 1u64
+            pipeline
+        },
+        .Reused { .. } => { assert false; return },
+        .Rejected { .. } => { assert false; return },
+    }
+    assert cache.current_generation() == 1u64
+    assert cache.pipeline_count() == 1u64
+    assert cache.pipeline_valid(handle1)
+    assert cache.latest_for_label("video.composite") == .Some(handle1)
+    let stored = cache.pipeline_descriptor(handle1)
+    assert stored == .Some(desc1.clone())
+    assert cache.shader_version_for_pipeline(handle1) == .Some(1u64)
+
+    let reused = cache.compile(desc1.clone(), profile)
+    match reused {
+        .Reused { pipeline } => assert pipeline == handle1,
+        _ => assert false,
+    }
+    assert cache.pipeline_count() == 1u64
+
+    // Hot reload: same label, new source bytes -> new key, new generation, old handle stays valid.
+    let v2_shader = wgsl_desc("shader.main", "fs_main", "version 2 source")
+    let desc2 = GpuPipelineDescriptor.new("video.composite", v2_shader, valid_layout(), .Some(.Rgba8Unorm))
+    let second = cache.compile(desc2.clone(), profile)
+    let handle2 = match second {
+        .Compiled { pipeline, shader_version } => {
+            assert pipeline.id == 2u64
+            assert pipeline.generation == 2u64
+            assert shader_version == 2u64
+            pipeline
+        },
+        _ => { assert false; return },
+    }
+    assert cache.current_generation() == 2u64
+    assert cache.pipeline_valid(handle1)
+    assert cache.pipeline_valid(handle2)
+    assert cache.latest_for_label("video.composite") == .Some(handle2)
+    assert handle1 != handle2
+    assert handle1.key != handle2.key
+    assert cache.pipeline_count() == 2u64
+
+    // Retiring one generation leaves the other alive.
+    assert cache.retire_pipeline(handle1)
+    assert !cache.pipeline_valid(handle1)
+    assert cache.pipeline_valid(handle2)
+    assert !cache.retire_pipeline(handle1)
+    assert cache.pipeline_descriptor(handle1) == .None
+    assert cache.pipeline_descriptor(handle2) == .Some(desc2)
+
+    let bad = GpuPipelineDescriptor.new("bad", wgsl_desc("s", "", "x"), valid_layout(), .Some(.Rgba8Unorm))
+    match cache.compile(bad, profile) {
+        .Rejected { error } => match error {
+            .Shader { .. } => (),
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let cache_view = cache.shader_cache()
+    assert cache_view.len() >= 2u64
+}

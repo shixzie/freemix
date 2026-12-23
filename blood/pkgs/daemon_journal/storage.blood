@@ -1,0 +1,83 @@
+namespace freemix.daemon_journal
+
+pub fn JournalFile.fresh(capacity: u64) -> JournalFile fails { JournalError } {
+    let registry = DocumentRegistry.new(capacity)?
+    JournalFile {
+        contract: JOURNAL_CONTRACT.clone(),
+        version: CURRENT_JOURNAL_VERSION,
+        registry: registry,
+        log: JournalLog.default_log(),
+    }
+}
+
+pub fn JournalFile.validate(file: JournalFile) -> () fails { JournalError } {
+    if file.contract != JOURNAL_CONTRACT {
+        fail JournalError.ContractMismatch {
+            expected: JOURNAL_CONTRACT.clone(),
+            found: file.contract.clone(),
+        }
+    }
+    if file.version != CURRENT_JOURNAL_VERSION {
+        fail JournalError.UnsupportedVersion {
+            expected: CURRENT_JOURNAL_VERSION,
+            found: file.version,
+        }
+    }
+    file.registry.validate()?
+    file.log.validate()?
+}
+
+pub fn encode_journal(file: JournalFile) -> str fails { JournalError } {
+    file.validate()?
+    std.json.encode(file)
+}
+
+pub fn decode_journal(text: str) -> JournalFile fails { std.json.Bad, JournalError } {
+    let bytes: [u8] = text
+    if bytes.len > MAX_JOURNAL_DOCUMENT_BYTES {
+        fail JournalError.TooLarge {
+            bytes: bytes.len,
+            max: MAX_JOURNAL_DOCUMENT_BYTES,
+        }
+    }
+    let file = std.json.decode<JournalFile>(text)?
+    file.validate()?
+    file
+}
+
+/// Atomically replaces the journal document at `path` (temporary file plus
+/// atomic rename through `std.sys.Fs.write_atomic`), creating parent
+/// directories when needed.
+pub fn save(path: str, file: JournalFile) -> () needs { std.sys.Fs } fails { std.sys.IoError, JournalError } {
+    file.validate()?
+    let encoded = std.json.encode(file)
+    let bytes = std.bytes.of_str(encoded)
+    match std.path.parent_view(path) {
+        .Some(parent) => {
+            if parent.len > 0 {
+                std.sys.Fs.make_dir_all(parent.to_owned())?
+            }
+        },
+        .None => (),
+    }
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}
+
+/// Loads and validates the journal document at `path`.
+pub fn load(path: str) -> JournalFile needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, JournalError } {
+    let text = std.sys.Fs.read_text(path)?
+    decode_journal(text)?
+}
+
+/// Loads the journal when it exists, or returns a fresh empty document with
+/// `capacity` recent slots. There is no schema migration: malformed or
+/// mismatched documents fail rather than being rewritten.
+pub fn load_or_fresh(
+    path: str,
+    capacity: u64,
+) -> JournalFile needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, JournalError } {
+    if !std.sys.Fs.exists(path)? {
+        return JournalFile.fresh(capacity)?
+    }
+    load(path)?
+}

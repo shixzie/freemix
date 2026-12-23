@@ -1,0 +1,65 @@
+namespace freemix.preset
+
+/// Parses the document root, checking the size, schema, and kind.
+pub fn parse_preset_root(source: str, expected_kind: str, maximum: u64) -> JsonObject fails { PresetError } {
+    if source.len() > maximum {
+        fail PresetError.TooLarge { bytes: source.len(), maximum }
+    }
+    let value = parse_json_document(source)?
+    let root = JsonObject.new(move value, "preset document")?
+    let schema = root.u32("schema_version")?
+    if schema != PRESET_FORMAT_VERSION {
+        fail PresetError.UnsupportedSchema { found: schema, supported: PRESET_FORMAT_VERSION }
+    }
+    let found = root.string("kind")?
+    if found != expected_kind {
+        fail PresetError.WrongKind { found, expected: expected_kind.clone() }
+    }
+    root
+}
+
+/// Reads at most `maximum` bytes of UTF-8 text from a file.
+pub fn read_preset_text(path: str, maximum: u64) -> str needs { std.sys.Fs } fails { PresetError } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail PresetError.Io { detail: std.text.show(e) }
+    }
+    if bytes.len() > maximum {
+        fail PresetError.TooLarge { bytes: bytes.len(), maximum }
+    }
+    try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        _ => fail PresetError.NotUtf8
+    }
+}
+
+/// Writes text atomically, replacing any existing file.
+pub fn write_preset_text(path: str, text: str) needs { std.sys.Fs } fails { PresetError } {
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+    } catch {
+        e => fail PresetError.Io { detail: std.text.show(e) }
+    }
+}
+
+pub fn read_animation_preset_file(path: str) -> AnimationPresetFile needs { std.sys.Fs } fails { PresetError } {
+    let text = read_preset_text(path, MAX_PRESET_FILE_BYTES)?
+    decode_animation_preset_file(text)?
+}
+
+pub fn write_animation_preset_file(path: str, preset: AnimationPresetFile) needs { std.sys.Fs } fails { PresetError } {
+    let document = encode_animation_preset_file(preset)?
+    write_preset_text(path, document)?
+}
+
+pub fn read_shortcut_set_file(path: str) -> ShortcutSetFile needs { std.sys.Fs } fails { PresetError } {
+    let text = read_preset_text(path, MAX_SHORTCUT_SET_FILE_BYTES)?
+    decode_shortcut_set_file(text)?
+}
+
+pub fn write_shortcut_set_file(path: str, set: ShortcutSetFile) needs { std.sys.Fs } fails { PresetError } {
+    let document = encode_shortcut_set_file(set)?
+    write_preset_text(path, document)?
+}

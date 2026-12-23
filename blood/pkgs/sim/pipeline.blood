@@ -1,0 +1,654 @@
+/// Self-contained deterministic simulation pipeline: timed sources ->
+/// reference compositor/mixer -> bounded collecting sinks on an explicit
+/// simulated clock. No wall-clock sleeps are ever used.
+namespace freemix.sim
+
+@derive(Eq, Show)
+pub struct PipelineConfig {
+    pub width: u64
+    pub height: u64
+    pub rate: freemix.types.FrameRate
+    pub sources: Vec<u64>
+    pub program_source: u64
+    pub secondary_source: u64
+    pub mix_numerator: u64
+    pub mix_denominator: u64
+    pub sample_rate: u64
+    pub channels: u64
+    pub audio_actual_hz: u64
+    pub sink_capacity: u64
+    pub overflow: OverflowPolicy
+    pub drain_interval: u64
+    pub resync_threshold_samples: u64
+    pub tone_amplitude: f32
+    pub channel_gains: Vec<f32>
+}
+
+pub fn PipelineConfig.new(
+    sources: Vec<u64>,
+    rate: freemix.types.FrameRate,
+    sample_rate: u64,
+    channels: u64,
+    sink_capacity: u64,
+    overflow: OverflowPolicy,
+) -> PipelineConfig fails { SimError } {
+    if sources.len() == 0u64 {
+        fail SimError.EmptySources
+    }
+    let ids: Vec<u64> = Vec.with_capacity(sources.len())
+    for i in 0..sources.len() {
+        let id = sources[i]
+        if id == 0u64 {
+            fail SimError.InvalidSource { source: 0u64 }
+        }
+        if ids.contains(id) {
+            fail SimError.DuplicateSource { source: id }
+        }
+        ids.push(id)
+    }
+    if rate.num == 0u64 || rate.den == 0u64 {
+        fail SimError.InvalidRate { num: rate.num, den: rate.den }
+    }
+    if sample_rate == 0u64 || sample_rate > SIM_MAX_SAMPLE_RATE_HZ {
+        fail SimError.InvalidSampleRate { rate: sample_rate }
+    }
+    if channels == 0u64 || channels > SIM_MAX_CHANNELS {
+        fail SimError.InvalidChannels { channels }
+    }
+    if sink_capacity == 0u64 {
+        fail SimError.ZeroCapacity
+    }
+    let gains: Vec<f32> = std.Vec.filled<f32>(channels, 1.0f32)
+    let program = ids[0u64]
+    PipelineConfig {
+        width: SIM_VIDEO_WIDTH,
+        height: SIM_VIDEO_HEIGHT,
+        rate,
+        sources: ids,
+        program_source: program,
+        secondary_source: 0u64,
+        mix_numerator: 0u64,
+        mix_denominator: 1u64,
+        sample_rate,
+        channels,
+        audio_actual_hz: 0u64,
+        sink_capacity,
+        overflow,
+        drain_interval: 0u64,
+        resync_threshold_samples: 512u64,
+        tone_amplitude: 0.2f32,
+        channel_gains: gains,
+    }
+}
+
+/// Shrinks the reference canvas to the minimum valid size and silences the
+/// diagnostic tones; useful for long simulated runs that only assert timing.
+pub fn PipelineConfig.quiet_small(c: PipelineConfig) -> PipelineConfig {
+    let out = c.clone()
+    out.width = SIM_VIDEO_MIN_WIDTH
+    out.height = SIM_VIDEO_MIN_HEIGHT
+    out.tone_amplitude = 0.0f32
+    out
+}
+
+pub fn PipelineConfig.with_audio_clock(
+    c: PipelineConfig,
+    actual_hz: u64,
+    resync_threshold_samples: u64,
+) -> PipelineConfig {
+    let out = c.clone()
+    out.audio_actual_hz = actual_hz
+    out.resync_threshold_samples = resync_threshold_samples
+    out
+}
+
+pub fn PipelineConfig.with_drain(c: PipelineConfig, drain_interval: u64) -> PipelineConfig {
+    let out = c.clone()
+    out.drain_interval = drain_interval
+    out
+}
+
+pub fn PipelineConfig.with_secondary(
+    c: PipelineConfig,
+    secondary_source: u64,
+    mix_numerator: u64,
+    mix_denominator: u64,
+) -> PipelineConfig {
+    let out = c.clone()
+    out.secondary_source = secondary_source
+    out.mix_numerator = mix_numerator
+    out.mix_denominator = mix_denominator
+    out
+}
+
+pub fn PipelineConfig.with_tone_amplitude(c: PipelineConfig, amplitude: f32) -> PipelineConfig {
+    let out = c.clone()
+    out.tone_amplitude = amplitude
+    out
+}
+
+pub fn PipelineConfig.validate(c: PipelineConfig) -> () fails { SimError } {
+    validate_sim_video_dimensions(c.width, c.height)?
+    if c.rate.num == 0u64 || c.rate.den == 0u64 {
+        fail SimError.InvalidRate { num: c.rate.num, den: c.rate.den }
+    }
+    if c.sources.len() == 0u64 {
+        fail SimError.EmptySources
+    }
+    for i in 0..c.sources.len() {
+        let id = c.sources[i]
+        if id == 0u64 {
+            fail SimError.InvalidSource { source: 0u64 }
+        }
+        for j in i + 1u64..c.sources.len() {
+            if c.sources[j] == id {
+                fail SimError.DuplicateSource { source: id }
+            }
+        }
+    }
+    if !c.sources.contains(c.program_source) {
+        fail SimError.InvalidProgramSource { source: c.program_source }
+    }
+    if c.secondary_source != 0u64 {
+        if c.secondary_source == c.program_source {
+            fail SimError.InvalidProgramSource { source: c.secondary_source }
+        }
+        if !c.sources.contains(c.secondary_source) {
+            fail SimError.UnknownSource { source: c.secondary_source }
+        }
+    }
+    if c.mix_denominator == 0u64 || c.mix_numerator > c.mix_denominator {
+        fail SimError.InvalidMix { numerator: c.mix_numerator, denominator: c.mix_denominator }
+    }
+    if c.sample_rate == 0u64 || c.sample_rate > SIM_MAX_SAMPLE_RATE_HZ {
+        fail SimError.InvalidSampleRate { rate: c.sample_rate }
+    }
+    if c.channels == 0u64 || c.channels > SIM_MAX_CHANNELS {
+        fail SimError.InvalidChannels { channels: c.channels }
+    }
+    let actual = if c.audio_actual_hz == 0u64 { c.sample_rate } else { c.audio_actual_hz }
+    if actual == 0u64 || actual > SIM_MAX_SAMPLE_RATE_HZ {
+        fail SimError.InvalidSampleRate { rate: actual }
+    }
+    if c.sink_capacity == 0u64 {
+        fail SimError.ZeroCapacity
+    }
+    if c.channel_gains.len() != c.channels {
+        fail SimError.LayoutMismatch { expected: c.channels, actual: c.channel_gains.len() }
+    }
+    for ch in 0..c.channels {
+        if !std.f32.is_finite(c.channel_gains[ch]) {
+            fail SimError.InvalidGain { channel: ch }
+        }
+    }
+    if !std.f32.is_finite(c.tone_amplitude) || c.tone_amplitude < 0.0f32 || c.tone_amplitude > 1.0f32 {
+        fail SimError.InvalidTone { channel: 0u64 }
+    }
+    ()
+}
+
+/// One composited program frame with its fault flags and reference metadata.
+@derive(Eq, Show)
+pub struct SimProgramFrame {
+    pub frame: freemix.types.RawVideo
+    pub flags: SimMediaFlags
+    pub source_id: u64
+    pub source_frame_index: u64
+    pub secondary_source: u64
+    pub composite: bool
+}
+
+pub fn SimProgramFrame.digest(p: SimProgramFrame) -> u64 {
+    let h = sim_video_digest(p.frame)
+    let h = sim_fnv_mix_u64(h, p.flags.bits.to_u64())
+    let h = sim_fnv_mix_u64(h, p.source_id)
+    let h = sim_fnv_mix_u64(h, p.source_frame_index)
+    let h = sim_fnv_mix_u64(h, p.secondary_source)
+    sim_fnv_mix_u64(h, if p.composite { 1u64 } else { 0u64 })
+}
+
+@derive(Copy, Eq, Show)
+pub struct SimPipelineStats {
+    pub frames_ticked: u64
+    pub video_emitted: u64
+    pub video_dropped: u64
+    pub video_frozen: u64
+    pub video_corrupted: u64
+    pub video_disconnected: u64
+    pub audio_emitted: u64
+    pub audio_underruns: u64
+    pub audio_disconnected: u64
+    pub secondary_drops: u64
+    pub video_stream_digest: u64
+    pub audio_stream_digest: u64
+    pub last_video_digest: u64
+    pub last_audio_digest: u64
+}
+
+pub fn SimPipelineStats.empty() -> SimPipelineStats {
+    SimPipelineStats {
+        frames_ticked: 0u64,
+        video_emitted: 0u64,
+        video_dropped: 0u64,
+        video_frozen: 0u64,
+        video_corrupted: 0u64,
+        video_disconnected: 0u64,
+        audio_emitted: 0u64,
+        audio_underruns: 0u64,
+        audio_disconnected: 0u64,
+        secondary_drops: 0u64,
+        video_stream_digest: SIM_FNV_OFFSET,
+        audio_stream_digest: SIM_FNV_OFFSET,
+        last_video_digest: SIM_FNV_OFFSET,
+        last_audio_digest: SIM_FNV_OFFSET,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SimTickReport {
+    pub frame: u64
+    pub video_emitted: bool
+    pub video_flags: SimMediaFlags
+    pub video_digest: u64
+    pub audio_emitted: bool
+    pub audio_flags: SimMediaFlags
+    pub audio_digest: u64
+    pub audio_samples: u64
+    pub clock_resync: bool
+}
+
+pub fn SimTickReport.empty() -> SimTickReport {
+    SimTickReport {
+        frame: 0u64,
+        video_emitted: false,
+        video_flags: SimMediaFlags.NONE,
+        video_digest: SIM_FNV_OFFSET,
+        audio_emitted: false,
+        audio_flags: SimMediaFlags.NONE,
+        audio_digest: SIM_FNV_OFFSET,
+        audio_samples: 0u64,
+        clock_resync: false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+struct MissingAudio {
+    start_sample: u64
+    end_sample: u64
+    pts_ns: i64
+    frame_index: u64
+    source_id: u64
+    underrun: bool
+}
+
+pub struct SimPipeline {
+    priv config: PipelineConfig
+    priv state: PipelineLifecycle
+    priv frame: u64
+    priv video_sources: Vec<SimVideoSource>
+    priv audio_sources: Vec<SimAudioSource>
+    priv video_sink: SimVideoSink
+    priv audio_sink: SimAudioSink
+    priv clock: SimAudioClock
+    priv faults: FaultSchedule
+    priv stats: SimPipelineStats
+    priv last_report: SimTickReport
+}
+
+pub fn SimPipeline.new(config: PipelineConfig, faults: FaultSchedule) -> SimPipeline fails { SimError } {
+    PipelineConfig.validate(config)?
+    let fault_sources = faults.sources()
+    for i in 0..fault_sources.len() {
+        if !config.sources.contains(fault_sources[i]) {
+            fail SimError.InvalidFaultSource { source: fault_sources[i] }
+        }
+    }
+    let actual_hz = if config.audio_actual_hz == 0u64 { config.sample_rate } else { config.audio_actual_hz }
+    let clock = SimAudioClock.new(config.sample_rate, actual_hz, config.rate, config.resync_threshold_samples)?
+    let video_sources: Vec<SimVideoSource> = Vec.with_capacity(config.sources.len())
+    let audio_sources: Vec<SimAudioSource> = Vec.with_capacity(config.sources.len())
+    for i in 0..config.sources.len() {
+        let id = config.sources[i]
+        let vs0 = SimVideoSource.new(id, config.rate, config.width, config.height)?
+        let vs = vs0.with_faults(faults.clone())
+        let as0 = SimAudioSource.with_amplitude(
+            id,
+            config.rate,
+            config.sample_rate,
+            config.channels,
+            config.tone_amplitude,
+        )?
+        let asrc = as0.with_faults(faults.clone())
+        video_sources.push(vs)
+        audio_sources.push(asrc)
+    }
+    let video_sink = SimVideoSink.new(config.sink_capacity, config.overflow)?
+    let audio_sink = SimAudioSink.new(config.sink_capacity, config.overflow)?
+    SimPipeline {
+        config: config.clone(),
+        state: PipelineLifecycle.Created,
+        frame: 0u64,
+        video_sources,
+        audio_sources,
+        video_sink,
+        audio_sink,
+        clock,
+        faults: faults.clone(),
+        stats: SimPipelineStats.empty(),
+        last_report: SimTickReport.empty(),
+    }
+}
+
+pub fn SimPipeline.lifecycle(p: SimPipeline) -> PipelineLifecycle { p.state }
+pub fn SimPipeline.frame(p: SimPipeline) -> u64 { p.frame }
+pub fn SimPipeline.config(p: SimPipeline) -> PipelineConfig { p.config.clone() }
+pub fn SimPipeline.stats(p: SimPipeline) -> SimPipelineStats { p.stats }
+pub fn SimPipeline.clock_stats(p: SimPipeline) -> SimClockStats { SimAudioClock.stats(p.clock) }
+pub fn SimPipeline.last_report(p: SimPipeline) -> SimTickReport { p.last_report }
+pub fn SimPipeline.faults(p: SimPipeline) -> FaultSchedule { p.faults.clone() }
+pub fn SimPipeline.video_sink_telemetry(p: SimPipeline) -> SinkTelemetry { SimVideoSink.telemetry(p.video_sink) }
+pub fn SimPipeline.audio_sink_telemetry(p: SimPipeline) -> SinkTelemetry { SimAudioSink.telemetry(p.audio_sink) }
+pub fn SimPipeline.video_sink_len(p: SimPipeline) -> u64 { SimVideoSink.len(p.video_sink) }
+pub fn SimPipeline.audio_sink_len(p: SimPipeline) -> u64 { SimAudioSink.len(p.audio_sink) }
+pub fn SimPipeline.video_sink_digest(p: SimPipeline) -> u64 { SimVideoSink.accepted_digest(p.video_sink) }
+pub fn SimPipeline.video_sink_received_digest(p: SimPipeline) -> u64 { SimVideoSink.received_digest(p.video_sink) }
+pub fn SimPipeline.audio_sink_digest(p: SimPipeline) -> u64 { SimAudioSink.accepted_digest(p.audio_sink) }
+pub fn SimPipeline.audio_sink_received_digest(p: SimPipeline) -> u64 { SimAudioSink.received_digest(p.audio_sink) }
+pub fn SimPipeline.video_frames(p: SimPipeline) -> Vec<SimProgramFrame> { SimVideoSink.frames(p.video_sink) }
+pub fn SimPipeline.audio_blocks(p: SimPipeline) -> Vec<SimAudioBlock> { SimAudioSink.blocks(p.audio_sink) }
+pub fn SimPipeline.video_source_sequence(p: SimPipeline, source: u64) -> Option<u64> {
+    for i in 0..p.video_sources.len() {
+        if SimVideoSource.source_id(p.video_sources[i]) == source {
+            return .Some(SimVideoSource.sequence(p.video_sources[i]))
+        }
+    }
+    .None
+}
+pub fn SimPipeline.audio_source_samples(p: SimPipeline, source: u64) -> Option<u64> {
+    for i in 0..p.audio_sources.len() {
+        if SimAudioSource.source_id(p.audio_sources[i]) == source {
+            return .Some(SimAudioSource.cumulative_samples(p.audio_sources[i]))
+        }
+    }
+    .None
+}
+
+pub fn SimPipeline.start(mut p: SimPipeline) -> () fails { SimError } {
+    p.state = lifecycle_transition(p.state, .Start)?
+}
+pub fn SimPipeline.pause(mut p: SimPipeline) -> () fails { SimError } {
+    p.state = lifecycle_transition(p.state, .Pause)?
+}
+pub fn SimPipeline.resume(mut p: SimPipeline) -> () fails { SimError } {
+    p.state = lifecycle_transition(p.state, .Resume)?
+}
+pub fn SimPipeline.stop(mut p: SimPipeline) -> () fails { SimError } {
+    p.state = lifecycle_transition(p.state, .Stop)?
+}
+pub fn SimPipeline.finish_stop(mut p: SimPipeline) -> () fails { SimError } {
+    p.state = lifecycle_transition(p.state, .FinishStop)?
+}
+
+fn drain_sinks(mut p: SimPipeline, frame: u64) {
+    if p.config.drain_interval > 0u64 {
+        if (frame + 1u64) % p.config.drain_interval == 0u64 {
+            let _ = p.video_sink.pop_front()
+            let _ = p.audio_sink.pop_front()
+        }
+    }
+}
+
+/// Advances exactly one simulated frame interval: every source produces its
+/// event for the current frame index, the reference compositor/mixer builds
+/// the program frame and block, both sinks collect them, and the audio clock
+/// advances its nominal-vs-actual sample counters.
+pub fn SimPipeline.tick(mut p: SimPipeline) -> SimTickReport fails { SimError } {
+    p.state = lifecycle_transition(p.state, .Tick)?
+    let frame = p.frame
+    let primary_id = p.config.program_source
+    let secondary_id = p.config.secondary_source
+
+    let primary_video: Option<SimVideoPacket> = .None
+    let secondary_video: Option<SimVideoPacket> = .None
+    let primary_video_dropped = false
+    let primary_video_disconnected = false
+    let secondary_video_dropped = false
+
+    let i: u64 = 0
+    while i < p.video_sources.len() {
+        let src_id = SimVideoSource.source_id(p.video_sources[i])
+        let ev = p.video_sources[i].next_event()?
+        let is_primary = src_id == primary_id
+        let is_secondary = secondary_id != 0u64 && src_id == secondary_id
+        match ev {
+            .Frame(packet) => {
+                if is_primary {
+                    primary_video = .Some(packet)
+                } else if is_secondary {
+                    secondary_video = .Some(packet)
+                }
+            }
+            .Dropped { .. } => {
+                if is_primary {
+                    primary_video_dropped = true
+                } else if is_secondary {
+                    secondary_video_dropped = true
+                }
+            }
+            .Disconnected { .. } => {
+                if is_primary {
+                    primary_video_disconnected = true
+                } else if is_secondary {
+                    secondary_video_dropped = true
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    let primary_audio: Option<SimAudioBlock> = .None
+    let secondary_audio: Option<SimAudioBlock> = .None
+    let missing: Option<MissingAudio> = .None
+
+    let j: u64 = 0
+    while j < p.audio_sources.len() {
+        let src_id = SimAudioSource.source_id(p.audio_sources[j])
+        let ev = p.audio_sources[j].next_event()?
+        let is_primary = src_id == primary_id
+        let is_secondary = secondary_id != 0u64 && src_id == secondary_id
+        match ev {
+            .Block(block) => {
+                if is_primary {
+                    primary_audio = .Some(block)
+                } else if is_secondary {
+                    secondary_audio = .Some(block)
+                }
+            }
+            .Underrun { source_id, frame_index, start_sample, end_sample, pts_ns } => {
+                if is_primary {
+                    missing = .Some(MissingAudio {
+                        start_sample,
+                        end_sample,
+                        pts_ns,
+                        frame_index,
+                        source_id,
+                        underrun: true,
+                    })
+                }
+            }
+            .Disconnected { source_id, frame_index, start_sample, end_sample, pts_ns } => {
+                if is_primary {
+                    missing = .Some(MissingAudio {
+                        start_sample,
+                        end_sample,
+                        pts_ns,
+                        frame_index,
+                        source_id,
+                        underrun: false,
+                    })
+                }
+            }
+        }
+        j += 1u64
+    }
+
+    if secondary_video_dropped {
+        p.stats.secondary_drops += 1u64
+    }
+
+    let report = SimTickReport.empty()
+    report.frame = frame
+
+    // --- reference video compositor step ---
+    match primary_video {
+        .Some(packet) => {
+            let primary_frame = packet.frame
+            let flags = packet.flags
+            let primary_source = packet.source_id
+            let primary_index = packet.frame_index
+            let composite = false
+            let secondary_out = 0u64
+            match secondary_video {
+                .Some(sec) => {
+                    if p.config.mix_numerator > 0u64 && p.config.mix_denominator > 0u64 {
+                        let mixed = sim_composite_video(
+                            primary_frame,
+                            .Some(sec.frame),
+                            p.config.mix_numerator,
+                            p.config.mix_denominator,
+                        )?
+                        flags = flags.union(sec.flags)
+                        composite = true
+                        secondary_out = sec.source_id
+                        primary_frame = mixed
+                    }
+                }
+                .None => {}
+            }
+            let program = SimProgramFrame {
+                frame: primary_frame,
+                flags,
+                source_id: primary_source,
+                source_frame_index: primary_index,
+                secondary_source: secondary_out,
+                composite,
+            }
+            let digest = SimProgramFrame.digest(program)
+            report.video_emitted = true
+            report.video_flags = flags
+            report.video_digest = digest
+            p.stats.video_emitted += 1u64
+            if flags.contains(SimMediaFlags.FROZEN) {
+                p.stats.video_frozen += 1u64
+            }
+            if flags.contains(SimMediaFlags.CORRUPTED) {
+                p.stats.video_corrupted += 1u64
+            }
+            p.stats.video_stream_digest = sim_digest_combine(p.stats.video_stream_digest, digest)
+            p.stats.last_video_digest = digest
+            let _ = p.video_sink.collect(move program)
+        }
+        .None => {
+            if primary_video_disconnected {
+                p.stats.video_disconnected += 1u64
+            } else if primary_video_dropped {
+                p.stats.video_dropped += 1u64
+            }
+        }
+    }
+
+    // --- reference audio mixer step ---
+    match primary_audio {
+        .Some(block) => {
+            let mixed = match secondary_audio {
+                .Some(sec) => {
+                    if p.config.mix_numerator > 0u64 {
+                        sim_mix_audio_blocks(
+                            block,
+                            .Some(sec),
+                            p.config.mix_numerator,
+                            p.config.mix_denominator,
+                            p.config.channel_gains.view_of(),
+                        )?
+                    } else {
+                        sim_mix_audio_blocks(block, .None, 0u64, 1u64, p.config.channel_gains.view_of())?
+                    }
+                }
+                .None => sim_mix_audio_blocks(block, .None, 0u64, 1u64, p.config.channel_gains.view_of())?,
+            }
+            let digest = SimAudioBlock.digest(mixed)
+            report.audio_emitted = true
+            report.audio_flags = mixed.flags
+            report.audio_digest = digest
+            report.audio_samples = SimAudioBlock.sample_count(mixed)
+            p.stats.audio_emitted += 1u64
+            p.stats.audio_stream_digest = sim_digest_combine(p.stats.audio_stream_digest, digest)
+            p.stats.last_audio_digest = digest
+            let _ = p.audio_sink.collect(move mixed)
+        }
+        .None => {
+            match missing {
+                .Some(m) => {
+                    let samples = m.end_sample - m.start_sample
+                    let flags = SimMediaFlags.DISCONTINUITY
+                    if m.underrun {
+                        flags = flags.with(SimMediaFlags.UNDERRUN)
+                        p.stats.audio_underruns += 1u64
+                    } else {
+                        p.stats.audio_disconnected += 1u64
+                    }
+                    let silence = SimAudioBlock.silence(
+                        p.config.channels,
+                        samples,
+                        p.config.sample_rate,
+                        m.start_sample,
+                        m.end_sample,
+                        m.pts_ns,
+                        flags,
+                        m.source_id,
+                        m.frame_index,
+                    )?
+                    let digest = SimAudioBlock.digest(silence)
+                    report.audio_emitted = true
+                    report.audio_flags = flags
+                    report.audio_digest = digest
+                    report.audio_samples = samples
+                    p.stats.audio_emitted += 1u64
+                    p.stats.audio_stream_digest = sim_digest_combine(p.stats.audio_stream_digest, digest)
+                    p.stats.last_audio_digest = digest
+                    let _ = p.audio_sink.collect(move silence)
+                }
+                .None => {
+                    // No program audio source event at all: an underrun.
+                    p.stats.audio_underruns += 1u64
+                    report.audio_flags = SimMediaFlags.DISCONTINUITY.with(SimMediaFlags.UNDERRUN)
+                }
+            }
+        }
+    }
+
+    // --- simulated audio clock recalibration ---
+    let before = SimAudioClock.stats(p.clock).resyncs
+    let clock_stats = p.clock.step()
+    let did_resync = clock_stats.resyncs > before
+    report.clock_resync = did_resync
+
+    drain_sinks(mut p, frame)
+
+    p.stats.frames_ticked += 1u64
+    p.frame = frame + 1u64
+    p.last_report = report
+    report
+}
+
+/// Runs `frames` consecutive ticks. Fails with `NotRunning` if the pipeline is
+/// not in the `Running` state before the first tick; later tick failures stop
+/// the run with the pipeline unchanged for the failed frame.
+pub fn SimPipeline.run_frames(mut p: SimPipeline, frames: u64) -> SimPipelineStats fails { SimError } {
+    let i: u64 = 0
+    while i < frames {
+        let _ = p.tick()?
+        i += 1u64
+    }
+    p.stats
+}

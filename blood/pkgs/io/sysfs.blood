@@ -1,0 +1,400 @@
+namespace freemix.io
+
+// Pure sysfs/procfs path parsing and video node <-> ALSA card pairing,
+// ported from fm-io-linux::sysfs.
+
+@derive(Eq, Show, std.Json)
+pub struct SysfsLink {
+    pub path: str
+    pub target: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SysfsFile {
+    pub path: str
+    pub text: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SysfsDir {
+    pub path: str
+    pub entries: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SysfsMap {
+    pub links: Vec<SysfsLink>
+    pub files: Vec<SysfsFile>
+    pub dirs: Vec<SysfsDir>
+}
+
+pub fn sysfs_map_new() -> SysfsMap {
+    SysfsMap { links: [], files: [], dirs: [] }
+}
+
+pub fn SysfsMap.set_link(mut m: SysfsMap, path: str, target: str) -> () {
+    m.links.push(SysfsLink { path: path.clone(), target: target.clone() })
+}
+
+pub fn SysfsMap.set_file(mut m: SysfsMap, path: str, text: str) -> () {
+    m.files.push(SysfsFile { path: path.clone(), text: text.clone() })
+}
+
+pub fn SysfsMap.set_dir(mut m: SysfsMap, path: str, entries: Vec<str>) -> () {
+    m.dirs.push(SysfsDir { path: path.clone(), entries: entries.clone() })
+}
+
+pub fn SysfsMap.canonical(m: SysfsMap, path: str) -> Option<str> {
+    for link in m.links {
+        if link.path == path { return .Some(link.target.clone()) }
+    }
+    .None
+}
+
+pub fn SysfsMap.read(m: SysfsMap, path: str) -> Option<str> {
+    for file in m.files {
+        if file.path == path { return .Some(file.text.trim()) }
+    }
+    .None
+}
+
+pub fn SysfsMap.entries(m: SysfsMap, path: str) -> Vec<str> {
+    for dir in m.dirs {
+        if dir.path == path { return dir.entries.clone() }
+    }
+    []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SysfsUsbInterface {
+    pub bus: u64
+    pub ports: str
+    pub config: u64
+    pub interface: u64
+}
+
+pub fn sysfs_is_usb_interface(name: str) -> bool {
+    sysfs_parse_usb_interface(name) is .Some(_)
+}
+
+pub fn sysfs_parse_usb_interface(name: str) -> Option<SysfsUsbInterface> {
+    let pair = io_split_once(name, ":")?
+    let port = pair.before
+    let config = pair.after
+    let port_parts = io_split_once(port, "-")?
+    let bus_text = port_parts.before
+    let ports = port_parts.after
+    if bus_text.len() == 0 || !io_ascii_digits(bus_text) { return .None }
+    if ports.len() == 0 { return .None }
+    for i in 0..ports.len() {
+        let b = ports.byte(i)
+        if !(b >= '0' && b <= '9') && b != '.' { return .None }
+    }
+    let config_parts = io_split_once(config, ".")?
+    let config_text = config_parts.before
+    let iface_text = config_parts.after
+    if config_text.len() == 0 || iface_text.len() == 0 { return .None }
+    if !io_ascii_digits(config_text) || !io_ascii_digits(iface_text) { return .None }
+    let bus = io_parse_u64(bus_text)?
+    let config_number = io_parse_u64(config_text)?
+    let interface_number = io_parse_u64(iface_text)?
+    .Some(SysfsUsbInterface {
+        bus,
+        ports: ports.clone(),
+        config: config_number,
+        interface: interface_number,
+    })
+}
+
+// `path` without a trailing USB interface component (`1-4:1.0`).
+pub fn sysfs_hardware_path(path: str) -> str {
+    let pair = io_rsplit_once(path, "/")
+    match pair {
+        .Some(parts) => {
+            if sysfs_is_usb_interface(parts.after) {
+                parts.before
+            } else {
+                path.clone()
+            }
+        }
+        .None => path.clone(),
+    }
+}
+
+pub fn sysfs_basename(path: str) -> str {
+    match io_rsplit_once(path, "/") {
+        .Some(parts) => parts.after,
+        .None => path.clone(),
+    }
+}
+
+pub fn sysfs_video_node_number(name: str) -> Option<u64> {
+    let digits = io_strip_prefix(name, "video")?
+    io_parse_u64(digits)
+}
+
+pub fn sysfs_sound_card_number(name: str) -> Option<u64> {
+    let digits = io_strip_prefix(name, "card")?
+    io_parse_u64(digits)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SysfsPcmEntry {
+    pub card: u64
+    pub device: u64
+    pub capture: bool
+    /// The raw entry name (such as `pcmC2D0c`).
+    pub name: str
+}
+
+pub fn sysfs_parse_pcm_entry(entry: str) -> Option<SysfsPcmEntry> {
+    let rest = io_strip_prefix(entry, "pcmC")?
+    if rest.len() < 4 { return .None }
+    let last = rest.byte(rest.len() - 1)
+    let capture = if last == 'c' {
+        true
+    } else if last == 'p' {
+        false
+    } else {
+        return .None
+    }
+    let body = io_own(rest[0..rest.len() - 1])
+    let parts = io_split_once(body, "D")?
+    if !io_ascii_digits(parts.before) || !io_ascii_digits(parts.after) { return .None }
+    let card = io_parse_u64(parts.before)?
+    let device = io_parse_u64(parts.after)?
+    .Some(SysfsPcmEntry { card, device, capture, name: entry.clone() })
+}
+
+priv fn sysfs_is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+pub fn sysfs_is_pci_address(text: str) -> bool {
+    if text.len() != 12 { return false }
+    if text.byte(4) != ':' || text.byte(7) != ':' || text.byte(10) != '.' { return false }
+    sysfs_is_hex_digit(text.byte(0)) && sysfs_is_hex_digit(text.byte(1))
+        && sysfs_is_hex_digit(text.byte(2)) && sysfs_is_hex_digit(text.byte(3))
+        && sysfs_is_hex_digit(text.byte(5)) && sysfs_is_hex_digit(text.byte(6))
+        && sysfs_is_hex_digit(text.byte(8)) && sysfs_is_hex_digit(text.byte(9))
+        && sysfs_is_hex_digit(text.byte(11))
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SysfsPathInfo {
+    pub node_kind: str
+    pub video_node: Option<u64>
+    pub sound_card: Option<u64>
+    pub pcm: Option<SysfsPcmEntry>
+    pub usb_interface: Option<SysfsUsbInterface>
+    pub pci_address: Option<str>
+    pub hardware_path: str
+}
+
+// Parses a sysfs device path (`/sys/devices/...`, `/sys/class/video4linux/
+// video0`, `/sys/class/sound/card2`, or a raw card/interface name).
+pub fn sysfs_parse_device_path(path: str) -> SysfsPathInfo {
+    let node_kind = "unknown".clone()
+    let video_node: Option<u64> = .None
+    let sound_card: Option<u64> = .None
+    let pcm: Option<SysfsPcmEntry> = .None
+    let usb_interface: Option<SysfsUsbInterface> = .None
+    let pci_address: Option<str> = .None
+    let segments = path.split("/")
+    for segment in segments {
+        if segment.len() == 0 { continue }
+        match sysfs_video_node_number(segment) {
+            .Some(n) => {
+                video_node = .Some(n)
+                node_kind = "video".clone()
+            }
+            .None => (),
+        }
+        match sysfs_sound_card_number(segment) {
+            .Some(n) => {
+                sound_card = .Some(n)
+                node_kind = "sound_card".clone()
+            }
+            .None => (),
+        }
+        match sysfs_parse_pcm_entry(segment) {
+            .Some(p) => {
+                pcm = .Some(p)
+                node_kind = "pcm".clone()
+            }
+            .None => (),
+        }
+        match sysfs_parse_usb_interface(segment) {
+            .Some(u) => {
+                usb_interface = .Some(u)
+                node_kind = "usb_interface".clone()
+            }
+            .None => (),
+        }
+        if sysfs_is_pci_address(segment) {
+            pci_address = .Some(segment.clone())
+            if node_kind == "unknown" { node_kind = "pci".clone() }
+        }
+    }
+    let hardware_path = if usb_interface is .Some(_) {
+        sysfs_hardware_path(path)
+    } else {
+        path.clone()
+    }
+    SysfsPathInfo {
+        node_kind,
+        video_node,
+        sound_card,
+        pcm,
+        usb_interface,
+        pci_address,
+        hardware_path,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SysfsDeviceIdentity {
+    pub stable_id: str
+    pub bus_kind: str
+    pub vendor_id: Option<str>
+    pub product_id: Option<str>
+    pub manufacturer: Option<str>
+    pub product: Option<str>
+    pub serial: Option<str>
+    pub card_id: Option<str>
+}
+
+priv fn sysfs_read_first(map: SysfsMap, base: str, names: Vec<str>) -> Option<str> {
+    for name in names {
+        let path = "${base}/${name}"
+        match map.read(path) {
+            .Some(v) => {
+                if v.len() > 0 { return .Some(v) }
+            }
+            .None => (),
+        }
+    }
+    .None
+}
+
+// Reads a sysfs device's stable identity and vendor/product names. File
+// names follow Linux sysfs conventions: idVendor/idProduct (USB) or
+// vendor/device (PCI), manufacturer, product, serial and sound card id.
+pub fn sysfs_device_identity(map: SysfsMap, device_path: str) -> SysfsDeviceIdentity {
+    let canonical = match map.canonical(device_path) {
+        .Some(target) => target,
+        .None => device_path.clone(),
+    }
+    let info = sysfs_parse_device_path(canonical)
+    let base = info.hardware_path
+    let bus_kind = if info.usb_interface is .Some(iface) {
+        "usb"
+    } else if info.pci_address is .Some(_) {
+        "pci"
+    } else if io_contains(canonical, "/usb") {
+        "usb"
+    } else if io_contains(canonical, "/pci") {
+        "pci"
+    } else {
+        "unknown"
+    }
+    let stable_id = if bus_kind == "usb" {
+        let bus_num = match info.usb_interface {
+            .Some(iface) => "${iface.bus}-${iface.ports}",
+            .None => sysfs_basename(base.clone()),
+        }
+        "usb:${bus_num}"
+    } else if bus_kind == "pci" {
+        let address = match info.pci_address {
+            .Some(a) => a,
+            .None => sysfs_basename(base.clone()),
+        }
+        "pci:${address}"
+    } else {
+        "sysfs:${base}"
+    }
+    let vendor_id = sysfs_read_first(map, base, ["idVendor", "vendor"])
+    let product_id = sysfs_read_first(map, base, ["idProduct", "device"])
+    let manufacturer = sysfs_read_first(map, base, ["manufacturer"])
+    let product = sysfs_read_first(map, base, ["product", "name"])
+    let serial = sysfs_read_first(map, base, ["serial"])
+    let card_id: Option<str> = map.read("${base}/id")
+    SysfsDeviceIdentity {
+        stable_id,
+        bus_kind: bus_kind.clone(),
+        vendor_id,
+        product_id,
+        manufacturer,
+        product,
+        serial,
+        card_id,
+    }
+}
+
+// The ALSA capture device of the hardware behind video node `node` (such as
+// `/dev/video0`), if it has one: `hw:CARD=<id>,DEV=<n>` with the lowest
+// capture PCM number.
+pub fn sysfs_paired_alsa_device(map: SysfsMap, node: str) -> Option<str> {
+    let name = sysfs_basename(node)
+    let video_raw = match map.canonical("/sys/class/video4linux/${name}/device") {
+        .Some(target) => target,
+        .None => return .None,
+    }
+    let video = sysfs_hardware_path(video_raw)
+    let cards = map.entries("/sys/class/sound")
+    for card in cards {
+        let number_text = match io_strip_prefix(card, "card") {
+            .Some(rest) => rest,
+            .None => continue,
+        }
+        if !io_ascii_digits(number_text) { continue }
+        let base = "/sys/class/sound/${card}"
+        let device_raw = match map.canonical("${base}/device") {
+            .Some(target) => target,
+            .None => continue,
+        }
+        if sysfs_hardware_path(device_raw) != video { continue }
+        let prefix = "pcmC${number_text}D"
+        let entries = map.entries(base)
+        let pcm: Option<u64> = .None
+        for entry in entries {
+            match io_strip_prefix(entry, prefix) {
+                .Some(rest) => {
+                    match io_strip_suffix(rest, "c") {
+                        .Some(digits) => {
+                            match io_parse_u64(digits) {
+                                .Some(n) => {
+                                    match pcm {
+                                        .Some(current) => {
+                                            if n < current { pcm = .Some(n) }
+                                        }
+                                        .None => pcm = .Some(n),
+                                    }
+                                }
+                                .None => (),
+                            }
+                        }
+                        .None => (),
+                    }
+                }
+                .None => (),
+            }
+        }
+        let pcm_number = match pcm {
+            .Some(n) => n,
+            .None => continue,
+        }
+        let id = match map.read("${base}/id") {
+            .Some(value) => {
+                if value.len() > 0 && io_ascii_graphic(value) {
+                    value
+                } else {
+                    number_text.clone()
+                }
+            }
+            .None => number_text.clone(),
+        }
+        return .Some("hw:CARD=${id},DEV=${pcm_number}")
+    }
+    .None
+}

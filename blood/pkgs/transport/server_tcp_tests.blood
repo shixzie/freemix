@@ -1,0 +1,954 @@
+namespace freemix.transport
+
+priv struct TcpTestAuthorityState {
+    pub handshakes: u64
+    pub submits: u64
+}
+
+priv fn tcp_test_authority_state() -> TcpTestAuthorityState {
+    TcpTestAuthorityState { handshakes: 0, submits: 0 }
+}
+
+priv fn tcp_test_server_identity() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity {
+        engine_id: "engine-1".clone(),
+        project_id: "1".clone(),
+        state_epoch: 4,
+        log_id: "log-1".clone(),
+    }
+}
+
+priv fn tcp_test_engine_identity() -> freemix.protocol.EngineIdentity {
+    freemix.protocol.EngineIdentity {
+        engine_id: "engine-1".clone(),
+        state_epoch: 4,
+        log_id: "log-1".clone(),
+    }
+}
+
+priv fn tcp_test_caps() -> freemix.protocol.CapabilityReportSummary {
+    freemix.protocol.CapabilityReportSummary {
+        digest: "caps-digest".clone(),
+        total: 3,
+        available: 2,
+        degraded: 1,
+        unavailable: 0,
+    }
+}
+
+priv fn tcp_test_input_id(value: u64) -> freemix.protocol.WireInputId {
+    freemix.protocol.WireInputId { value }
+}
+
+priv fn tcp_test_input_status(value: u64, name: str) -> freemix.protocol.InputStatus {
+    freemix.protocol.InputStatus {
+        input: tcp_test_input_id(value),
+        name: name.clone(),
+        lifecycle: freemix.protocol.InputLifecycleStatus {
+            category: "camera".clone(),
+            color_label: "blue".clone(),
+            paused: false,
+            closed: false,
+            offline: Option.None,
+        },
+    }
+}
+
+priv fn tcp_test_snapshot() -> freemix.protocol.SnapshotMessage {
+    freemix.protocol.SnapshotMessage {
+        engine: tcp_test_engine_identity(),
+        revision: 7,
+        show_name: "Demo Show".clone(),
+        inputs: [
+            tcp_test_input_status(1, "CAM 1"),
+            tcp_test_input_status(2, "CAM 2"),
+        ],
+        outputs: [freemix.protocol.OutputStatus {
+            output: freemix.protocol.WireOutputId { value: 1 },
+            name: "Program".clone(),
+            aux_bus: Option.None,
+            mix_minus: Option.None,
+        }],
+        desired_program: tcp_test_input_id(1),
+        desired_preview: tcp_test_input_id(2),
+        realized_program: tcp_test_input_id(1),
+        realized_preview: tcp_test_input_id(2),
+        desired_manual_transition: freemix.protocol.ManualTransitionStatus.Inactive,
+        realized_manual_transition: freemix.protocol.ManualTransitionStatus.Inactive,
+        desired_fade_to_black: freemix.protocol.FadeToBlackState {
+            target_active: false,
+            position: freemix.protocol.FadeToBlackPosition.live(),
+        },
+        realized_fade_to_black: freemix.protocol.FadeToBlackState {
+            target_active: false,
+            position: freemix.protocol.FadeToBlackPosition.live(),
+        },
+        streams: [],
+        recordings: [],
+        edit_locks: freemix.protocol.EditLockStatus { project: false, inputs: [] },
+        edit_history: freemix.protocol.EditHistoryStatus.empty(),
+        input_video_delays: [],
+        frame_rate: freemix.types.FPS_25,
+        playlist_follows: false,
+        media_states: 0,
+        paged_states: 0,
+        frozen_inputs: [],
+    }
+}
+
+priv layer TcpTestAuthority: freemix.ingress.Authority {
+    let state: std.sync.Mutex<TcpTestAuthorityState> = std.sync.Mutex.new(
+        tcp_test_authority_state(),
+    )
+
+    fn handshake(
+        caller: freemix.ingress.CallerContext,
+        req: freemix.protocol.HandshakeRequest,
+    ) -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } {
+        let _ = state.with { mut s =>
+            s.handshakes += 1
+            s.handshakes
+        }
+        let server = tcp_test_server_identity()
+        let outcome = freemix.protocol.negotiate_handshake(
+            req.clone(),
+            server.clone(),
+            7,
+            1,
+        )
+        let permissions: Vec<str> = Vec.new()
+        permissions.push("role:${caller.role.token()}")
+        let initial: Option<freemix.ingress.InitialSync> = match outcome.clone() {
+            .Snapshot { .. } => Option.Some(
+                freemix.ingress.InitialSync.SnapshotData(tcp_test_snapshot()),
+            ),
+            .Resume { .. } => Option.Some(
+                freemix.ingress.InitialSync.ResumeBatches(Vec.new()),
+            ),
+            .Rejected { .. } => Option.None,
+        }
+        freemix.ingress.HandshakeReply {
+            response: freemix.protocol.HandshakeResponse {
+                protocol: req.protocol,
+                granted_role: caller.role,
+                permissions,
+                capabilities: tcp_test_caps(),
+                server,
+                current_revision: 7,
+                outcome,
+            },
+            initial,
+        }
+    }
+
+    fn submit(
+        caller: freemix.ingress.CallerContext,
+        cmd: freemix.protocol.CommandMessage,
+    ) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        let _ = caller
+        let count = state.with { mut s =>
+            s.submits += 1
+            s.submits
+        }
+        freemix.protocol.CommandResult.Accepted {
+            id: cmd.id.clone(),
+            revision: 100 + count,
+            scheduled_frame: Option.None,
+        }
+    }
+
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
+        tcp_test_snapshot()
+    }
+
+    fn events_page(
+        after_revision: u64,
+        max_batches: u64,
+    ) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        let _ = after_revision
+        let _ = max_batches
+        freemix.ingress.EventPage {
+            batches: [],
+            latest_revision: 7,
+            available_from_revision: 1,
+            caught_up: true,
+        }
+    }
+}
+
+priv fn tcp_test_role_entry() -> freemix.server.RoleTokenEntry {
+    freemix.server.RoleTokenEntry.new("operator-token", 15, freemix.protocol.Role.Operator)
+}
+
+priv fn tcp_test_core() -> freemix.server.ServerCore
+    fails { freemix.server.ConfigError, freemix.server.StatusTransitionError } {
+    let config = freemix.server.ServerConfig {
+        max_sessions: 4,
+        max_pending_handshakes: 4,
+        handshake_timeout_ms: 5_000,
+        heartbeat_interval_ms: 5_000,
+        idle_timeout_ms: 30_000,
+        admission_rate: freemix.server.RateLimit { per_second: 1_000, burst: 1_000 },
+        command_rate: freemix.server.RateLimit { per_second: 1_000, burst: 1_000 },
+        ..freemix.server.ServerConfig.default()
+    }
+    let core = freemix.server.ServerCore.new(config)?
+    let _ = core.mark_ready()?
+    core
+}
+
+priv fn tcp_test_client_config() -> freemix.client.ClientConfig {
+    let config = freemix.client.ClientConfig.new(
+        "0.1.0".clone(),
+        freemix.protocol.ClientType.Studio,
+        freemix.protocol.Role.Operator,
+        "client".clone(),
+        freemix.types.ProjectId { value: 1 },
+    )
+    config.outbound_capacity = 16
+    config.pending_capacity = 8
+    config.completed_capacity = 4
+    config.initial_backoff_ms = 100
+    config.max_backoff_ms = 1_000
+    config.command_timeout_ms = 5_000
+    config.liveness_timeout_ms = 5_000
+    config
+}
+
+priv fn tcp_test_handshake_request() -> freemix.protocol.HandshakeRequest {
+    freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        build: "0.1.0".clone(),
+        client_type: freemix.protocol.ClientType.Studio,
+        desired_role: freemix.protocol.Role.Operator,
+        resume_cursor: Option.None,
+    }
+}
+
+priv fn tcp_test_would_block(error: std.sys.IoError) -> bool {
+    match error {
+        std.sys.IoError { kind, .. } => kind is std.sys.IoKind.WouldBlock,
+    }
+}
+
+priv fn tcp_test_first_newline(buffer: std.bytes.Bytes) -> Option<u64> {
+    let view = buffer.view_of()
+    let i: u64 = 0
+    while i < view.len() {
+        if view[i] == '\n' {
+            return Option.Some(i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+priv fn tcp_test_contains_newline(buffer: std.bytes.Bytes) -> bool {
+    match tcp_test_first_newline(buffer) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn tcp_test_recv_available(
+    fd: std.os.Fd,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let outcome: Result<u64, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.recv_upto(fd, mut into, max_bytes)?)
+    } catch {
+        error => Result.Err(error),
+    }
+    outcome
+}
+
+priv fn tcp_test_yield() needs { std.tasks.Tasks } {
+    let _ = try { std.tasks.sleep(std.time.millis(1))?; true } catch { _ => false }
+}
+
+test "tcp server and client transport complete real handshake and command over loopback" {
+    let core = tcp_test_core()?
+    provide {
+        TcpTestAuthority,
+        freemix.server.RolePolicy.Fixed(tcp_test_role_entry()),
+        freemix.server.SessionServer.MemoryWith(core),
+        freemix.client.ClientTransport.Tcp,
+        std.sys.Net.Live,
+        std.tasks.PoolTasks,
+    } {
+        freemix.client.ClientTransport.reset()
+        let srv = tcp_server_open(TcpServerOptions.loopback("operator-token".clone()))?
+        assert tcp_server_port(srv) > 0u16
+        let url = "tcp://127.0.0.1:${tcp_server_port(srv)}"
+        let session = freemix.client.ClientSession.new(tcp_test_client_config())?
+        freemix.client.client_connect(mut session, url, 0)?
+        let attempts: u64 = 0
+        let ready = false
+        while !ready && attempts < 400 {
+            let _ = tcp_server_step(mut srv, attempts + 1, 4, 8)
+            let _ = freemix.client.client_drain(mut session, attempts + 1)?
+            if session.state == freemix.client.ConnectionState.Ready {
+                ready = true
+            }
+            if !ready {
+                tcp_test_yield()
+            }
+            attempts += 1
+        }
+        assert ready
+        assert session.replica.revision == 7u64
+
+        let command = session.queue_command(
+            freemix.protocol.CommandPayload.Cut,
+            Option.None,
+            Option.None,
+            10,
+        )?
+        assert freemix.client.client_flush(mut session, 10)? == 1u64
+        let attempts2: u64 = 0
+        let completed = false
+        let results_seen: u64 = 0
+        while !completed && attempts2 < 400 {
+            let _ = tcp_server_step(mut srv, 500 + attempts2, 4, 8)
+            let drained = freemix.client.client_drain(mut session, 500 + attempts2)?
+            results_seen += drained.received_results().len()
+            if results_seen > 0 {
+                completed = true
+            }
+            if !completed {
+                tcp_test_yield()
+            }
+            attempts2 += 1
+        }
+        assert completed && results_seen == 1u64
+        match session.command_record(command.id) {
+            .Some(record) => match record.status {
+                .Completed { result } => match result {
+                    .Accepted { id, revision, scheduled_frame } => {
+                        assert id == command.id
+                        assert revision == 101u64
+                        assert scheduled_frame is Option.None
+                    }
+                    _ => assert false,
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        let metrics = freemix.server.SessionServer.metrics()
+        assert metrics.handshakes_total == 1u64
+        assert metrics.commands_admitted_total == 1u64
+        assert metrics.authority_submit_errors_total == 0u64
+
+        let _ = freemix.client.client_disconnect(mut session, 1_000)
+        let close_attempts: u64 = 0
+        while freemix.server.SessionServer.session_count() > 0 && close_attempts < 200 {
+            let _ = tcp_server_step(mut srv, 1_000 + close_attempts, 4, 8)
+            if freemix.server.SessionServer.session_count() > 0 {
+                tcp_test_yield()
+            }
+            close_attempts += 1
+        }
+        assert freemix.server.SessionServer.session_count() == 0u64
+        let stats = tcp_server_stats(srv)
+        assert stats.accepts_total == 1u64
+        assert stats.lines_in_total >= 2u64
+        assert stats.lines_out_total >= 3u64
+        assert stats.bytes_in_total > 0u64 && stats.bytes_out_total > 0u64
+        assert stats.active_conns == 0u64
+        assert stats.accepts_refused_total == 0u64
+        assert stats.framing_errors_total == 0u64
+        tcp_server_close(mut srv)
+        assert tcp_server_is_closed(srv)
+        assert srv.listener_raw < 0 && srv.conns.len() == 0
+        tcp_server_close(mut srv)
+        assert tcp_server_is_closed(srv) && srv.listener_raw < 0
+    }
+}
+
+test "tcp server frames byte-split handshake over a raw loopback socket" {
+    let core = tcp_test_core()?
+    provide {
+        TcpTestAuthority,
+        freemix.server.RolePolicy.Fixed(tcp_test_role_entry()),
+        freemix.server.SessionServer.MemoryWith(core),
+        std.sys.Net.Live,
+        std.tasks.PoolTasks,
+    } {
+        let options = TcpServerOptions.loopback("operator-token".clone())
+        let srv = tcp_server_open(options)?
+        let port = tcp_server_port(srv)
+        let line = freemix.protocol.encode_client_line(
+            freemix.protocol.ClientMessage.Handshake(tcp_test_handshake_request()),
+        )?
+        let client: std.os.Fd = std.sys.Net.connect(
+            std.sys.SocketAddr.localhost(port),
+            Option.None,
+        )?
+        defer std.sys.Net.close_quiet(move client)
+        let cursor: u64 = 0
+        while cursor < line.len() {
+            let remaining = line.len() - cursor
+            let take = if remaining < 3u64 { remaining } else { 3u64 }
+            let chunk: Vec<u8> = Vec.with_capacity(take)
+            let j: u64 = 0
+            while j < take {
+                chunk.push_byte(std.text.byte(line, cursor + j))
+                j += 1
+            }
+            std.sys.Net.send(client, chunk.view_of())?
+            let _ = tcp_server_step(mut srv, cursor + 1, 4, 1)
+            cursor += take
+        }
+        std.sys.Net.set_nonblocking(client, true)?
+        let rx = std.bytes.Bytes.new()
+        let seen = false
+        let attempts: u64 = 0
+        while !seen && attempts < 96 {
+            let _ = tcp_server_step(mut srv, 1_000 + attempts, 4, 8)
+            let reads: u64 = 0
+            let blocked = false
+            while reads < 4 && !blocked && !seen {
+                let received = tcp_test_recv_available(client, mut rx, 4096)
+                match received {
+                    .Ok(count) => {
+                        if count == 0 {
+                            blocked = true
+                        } else {
+                            reads += 1
+                            if tcp_test_contains_newline(rx) {
+                                seen = true
+                            }
+                        }
+                    }
+                    .Err(error) => {
+                        assert tcp_test_would_block(error)
+                        blocked = true
+                    }
+                }
+            }
+            if !seen {
+                tcp_test_yield()
+            }
+            attempts += 1
+        }
+        assert seen
+        let metrics = freemix.server.SessionServer.metrics()
+        assert metrics.handshakes_total == 1u64
+        assert metrics.sessions_admitted_total == 1u64
+        let stats = tcp_server_stats(srv)
+        assert stats.accepts_total == 1u64
+        assert stats.lines_in_total >= 1u64
+        assert stats.bytes_in_total == line.len()
+        assert srv.conns.len() == 1u64
+        let nl = match tcp_test_first_newline(rx) {
+            .Some(index) => index,
+            .None => {
+                assert false
+                0u64
+            }
+        }
+        let response_line = rx.to_str_range(0, nl + 1)?
+        let message = freemix.protocol.decode_server_line(response_line)?
+        match message {
+            .HandshakeResponse(_) => (),
+            _ => assert false,
+        }
+        tcp_server_close(mut srv)
+        assert freemix.server.SessionServer.session_count() == 0u64
+        assert tcp_server_stats(srv).active_conns == 0u64
+    }
+}
+
+test "tcp server enforces line cap closes oversized stream and cancels session" {
+    let core = tcp_test_core()?
+    provide {
+        TcpTestAuthority,
+        freemix.server.RolePolicy.Fixed(tcp_test_role_entry()),
+        freemix.server.SessionServer.MemoryWith(core),
+        std.sys.Net.Live,
+        std.tasks.PoolTasks,
+    } {
+        let options = TcpServerOptions {
+            bind_host: "127.0.0.1".clone(),
+            port: 0u16,
+            auth_token: "operator-token".clone(),
+            max_conns: 2,
+            max_line_bytes: 256,
+            backlog: 4,
+        }
+        let srv = tcp_server_open(options)?
+        let port = tcp_server_port(srv)
+        let client: std.os.Fd = std.sys.Net.connect(
+            std.sys.SocketAddr.localhost(port),
+            Option.None,
+        )?
+        defer std.sys.Net.close_quiet(move client)
+        let payload: Vec<u8> = Vec.with_capacity(301)
+        for _ in 0..300 {
+            payload.push_byte('a')
+        }
+        payload.push_byte('\n')
+        std.sys.Net.send(client, payload.view_of())?
+        let rejected = false
+        let attempts: u64 = 0
+        while !rejected && attempts < 64 {
+            let _ = tcp_server_step(mut srv, 1 + attempts, 4, 8)
+            if tcp_server_stats(srv).framing_errors_total > 0 {
+                rejected = true
+            }
+            attempts += 1
+        }
+        assert rejected
+        let stats = tcp_server_stats(srv)
+        assert stats.framing_errors_total == 1u64
+        assert stats.lines_in_total == 0u64
+        assert stats.conns_closed_total >= 1u64
+        assert stats.active_conns == 0u64
+        assert freemix.server.SessionServer.session_count() == 0u64
+        std.sys.Net.set_nonblocking(client, true)?
+        let rx = std.bytes.Bytes.new()
+        let closed = false
+        let eof_tries: u64 = 0
+        while !closed && eof_tries < 128 {
+            let received = tcp_test_recv_available(client, mut rx, 64)
+            match received {
+                .Ok(count) => {
+                    if count == 0 {
+                        closed = true
+                    }
+                }
+                .Err(error) => {
+                    if !tcp_test_would_block(error) {
+                        closed = true
+                    }
+                }
+            }
+            if !closed {
+                let _ = try { std.tasks.sleep(std.time.millis(1))?; true } catch { _ => false }
+            }
+            eof_tries += 1
+        }
+        assert closed
+        tcp_server_close(mut srv)
+    }
+}
+
+test "tcp server refuses excess connections and admission failures cleanly" {
+    let core = tcp_test_core()?
+    provide {
+        TcpTestAuthority,
+        freemix.server.RolePolicy.Fixed(tcp_test_role_entry()),
+        freemix.server.SessionServer.MemoryWith(core),
+        std.sys.Net.Live,
+        std.tasks.PoolTasks,
+    } {
+        let options = TcpServerOptions {
+            bind_host: "127.0.0.1".clone(),
+            port: 0u16,
+            auth_token: "operator-token".clone(),
+            max_conns: 1,
+            max_line_bytes: 1024,
+            backlog: 4,
+        }
+        let srv = tcp_server_open(options)?
+        let port = tcp_server_port(srv)
+        let first: std.os.Fd = std.sys.Net.connect(
+            std.sys.SocketAddr.localhost(port),
+            Option.None,
+        )?
+        defer std.sys.Net.close_quiet(move first)
+        let opened_flag = false
+        let open_tries: u64 = 0
+        while !opened_flag && open_tries < 64 {
+            let _ = tcp_server_step(mut srv, 1 + open_tries, 4, 8)
+            if tcp_server_stats(srv).accepts_total == 1 {
+                opened_flag = true
+            } else {
+                let _ = try { std.tasks.sleep(std.time.millis(1))?; true } catch { _ => false }
+            }
+            open_tries += 1
+        }
+        assert opened_flag
+        let opened = tcp_server_stats(srv)
+        assert opened.accepts_total == 1u64
+        assert srv.conns.len() == 1u64
+        let second: std.os.Fd = std.sys.Net.connect(
+            std.sys.SocketAddr.localhost(port),
+            Option.None,
+        )?
+        defer std.sys.Net.close_quiet(move second)
+        let refused_flag = false
+        let refuse_tries: u64 = 0
+        while !refused_flag && refuse_tries < 64 {
+            let _ = tcp_server_step(mut srv, 100 + refuse_tries, 4, 8)
+            if tcp_server_stats(srv).accepts_refused_total == 1 {
+                refused_flag = true
+            } else {
+                let _ = try { std.tasks.sleep(std.time.millis(1))?; true } catch { _ => false }
+            }
+            refuse_tries += 1
+        }
+        assert refused_flag
+        let refused = tcp_server_stats(srv)
+        assert refused.accepts_seen_total == 2u64
+        assert refused.accepts_total == 1u64
+        assert refused.accepts_refused_total == 1u64
+        assert refused.active_conns == 1u64
+        assert freemix.server.SessionServer.session_count() == 1u64
+        std.sys.Net.set_nonblocking(second, true)?
+        let rx = std.bytes.Bytes.new()
+        let closed = false
+        let tries: u64 = 0
+        while !closed && tries < 128 {
+            let received = tcp_test_recv_available(second, mut rx, 64)
+            match received {
+                .Ok(count) => {
+                    if count == 0 {
+                        closed = true
+                    }
+                }
+                .Err(error) => {
+                    if !tcp_test_would_block(error) {
+                        closed = true
+                    }
+                }
+            }
+            if !closed {
+                let _ = try { std.tasks.sleep(std.time.millis(1))?; true } catch { _ => false }
+            }
+            tries += 1
+        }
+        assert closed
+        tcp_server_close(mut srv)
+        assert freemix.server.SessionServer.session_count() == 0u64
+        assert tcp_server_stats(srv).active_conns == 0u64
+
+        // Wrong admission token: TCP accept succeeds but the session is refused.
+        let core2 = tcp_test_core()?
+        provide {
+            TcpTestAuthority,
+            freemix.server.RolePolicy.Fixed(tcp_test_role_entry()),
+            freemix.server.SessionServer.MemoryWith(core2),
+            std.sys.Net.Live,
+            std.tasks.PoolTasks,
+        } {
+            let bad_options = TcpServerOptions.loopback("wrong-token".clone())
+            let bad_srv = tcp_server_open(bad_options)?
+            let bad_port = tcp_server_port(bad_srv)
+            let rejected_client: std.os.Fd = std.sys.Net.connect(
+                std.sys.SocketAddr.localhost(bad_port),
+                Option.None,
+            )?
+            defer std.sys.Net.close_quiet(move rejected_client)
+            let bad_seen = false
+            let bad_step_tries: u64 = 0
+            while !bad_seen && bad_step_tries < 64 {
+                let _ = tcp_server_step(mut bad_srv, 1 + bad_step_tries, 4, 8)
+                if tcp_server_stats(bad_srv).accepts_seen_total == 1 {
+                    bad_seen = true
+                } else {
+                    let _ = try { std.tasks.sleep(std.time.millis(1))?; true } catch { _ => false }
+                }
+                bad_step_tries += 1
+            }
+            assert bad_seen
+            let bad_stats = tcp_server_stats(bad_srv)
+            assert bad_stats.accepts_seen_total == 1u64
+            assert bad_stats.accepts_total == 0u64
+            assert bad_stats.admission_refused_total == 1u64
+            assert bad_stats.active_conns == 0u64
+            assert freemix.server.SessionServer.session_count() == 0u64
+            std.sys.Net.set_nonblocking(rejected_client, true)?
+            let bad_rx = std.bytes.Bytes.new()
+            let bad_closed = false
+            let bad_tries: u64 = 0
+            while !bad_closed && bad_tries < 128 {
+                let received = tcp_test_recv_available(rejected_client, mut bad_rx, 64)
+                match received {
+                    .Ok(count) => {
+                        if count == 0 {
+                            bad_closed = true
+                        }
+                    }
+                    .Err(error) => {
+                        if !tcp_test_would_block(error) {
+                            bad_closed = true
+                        }
+                    }
+                }
+                if !bad_closed {
+                    let _ = try { std.tasks.sleep(std.time.millis(1))?; true } catch { _ => false }
+                }
+                bad_tries += 1
+            }
+            assert bad_closed
+            tcp_server_close(mut bad_srv)
+        }
+    }
+}
+
+test "tcp server flushes partial outbound writes without losing bytes" {
+    let core = tcp_test_core()?
+    provide {
+        TcpTestAuthority,
+        freemix.server.RolePolicy.Fixed(tcp_test_role_entry()),
+        freemix.server.SessionServer.MemoryWith(core),
+        std.sys.Net.Live,
+        std.tasks.PoolTasks,
+    } {
+        let srv = tcp_server_open(TcpServerOptions.loopback("operator-token".clone()))?
+        let port = tcp_server_port(srv)
+        let client: std.os.Fd = std.sys.Net.connect(
+            std.sys.SocketAddr.localhost(port),
+            Option.None,
+        )?
+        defer std.sys.Net.close_quiet(move client)
+        let accepted = false
+        let accept_tries: u64 = 0
+        while !accepted && accept_tries < 8 {
+            let _ = tcp_server_step(mut srv, 1, 4, 4)
+            if tcp_server_stats(srv).accepts_total == 1 {
+                accepted = true
+            }
+            accept_tries += 1
+        }
+        assert accepted && srv.conns.len() == 1
+        let session_id = srv.conns[0].session_id
+
+        let detail = std.text.with_capacity(60_000)
+        for _ in 0..60_000 {
+            detail.push_byte('x')
+        }
+        let message_count: u64 = 48
+        let queued: u64 = 0
+        for i in 0..message_count {
+            let message = freemix.protocol.ServerMessage.Error(freemix.protocol.ErrorMessage {
+                request_id: Option.None,
+                current_revision: Option.None,
+                error: freemix.protocol.StructuredError.new(
+                    "bulk_${i}",
+                    detail.clone(),
+                    false,
+                ),
+            })
+            let report = freemix.server.SessionServer.enqueue_message(session_id, message, 1)
+            match report.status {
+                .Queued => queued += 1,
+                _ => (),
+            }
+        }
+        assert queued == message_count
+
+        let stalled = false
+        let stall_tries: u64 = 0
+        while !stalled && stall_tries < 128 {
+            let stats = tcp_server_step(mut srv, 1, 1, 1)
+            if stats.partial_writes_total > 0 || stats.write_would_block_total > 0 {
+                stalled = true
+            }
+            stall_tries += 1
+        }
+        assert stalled
+        assert srv.conns[0].outbound.pending_len() > 0u64
+
+        std.sys.Net.set_nonblocking(client, true)?
+        let rx = std.bytes.Bytes.new()
+        let newlines: u64 = 0
+        let scanned: u64 = 0
+        let tries: u64 = 0
+        while newlines < message_count && tries < 4096 {
+            let before_len = rx.len()
+            let _ = tcp_server_step(mut srv, 2, 1, 2)
+            let reads: u64 = 0
+            let blocked = false
+            while reads < 8 && !blocked && newlines < message_count {
+                let received = tcp_test_recv_available(client, mut rx, 16384)
+                match received {
+                    .Ok(count) => {
+                        if count == 0 {
+                            blocked = true
+                        } else {
+                            reads += 1
+                        }
+                    }
+                    .Err(error) => {
+                        assert tcp_test_would_block(error)
+                        blocked = true
+                    }
+                }
+            }
+            let view = rx.view_of()
+            while scanned < view.len() {
+                if view[scanned] == '\n' {
+                    newlines += 1
+                }
+                scanned += 1
+            }
+            if newlines < message_count && rx.len() == before_len {
+                tcp_test_yield()
+            }
+            tries += 1
+        }
+        assert newlines == message_count
+        let final_stats = tcp_server_stats(srv)
+        assert final_stats.lines_out_total == message_count
+        assert final_stats.bytes_out_total == rx.len()
+        assert final_stats.bytes_out_total > 2_400_000u64
+        assert final_stats.partial_writes_total > 0u64 || final_stats.write_would_block_total > 0u64
+        assert final_stats.writes_total > 0u64
+        assert final_stats.write_errors_total == 0u64
+        assert srv.conns[0].outbound.pending_len() == 0u64
+        assert rx.byte(rx.len() - 1) == '\n'
+        tcp_server_close(mut srv)
+    }
+}
+
+priv fn tcp_test_server_loop_handle(
+    move handle: std.sync.Shared<std.sync.Mutex<TcpLineServer>>,
+    halt: std.sync.Atomic<bool>,
+    max_steps: u64,
+) needs { std.sys.Net, freemix.server.SessionServer, std.tasks.Tasks } {
+    let step: u64 = 0
+    while step < max_steps && !std.sync.Atomic.load(halt, std.sync.Ordering.Acquire) {
+        let _ = std.sync.Shared.with_mutex<TcpLineServer, TcpServerStats>(
+            handle,
+            |mut srv: TcpLineServer| -> TcpServerStats {
+                tcp_server_step(mut srv, step + 1, 4, 8)
+            },
+        )
+        let _ = try { std.tasks.sleep(std.time.millis(1))?; true } catch { _ => false }
+        step += 1
+    }
+    std.sync.Shared.release_mutex(move handle)
+}
+
+test "tcp server and client transport interoperate concurrently under PoolTasks" {
+    let core = tcp_test_core()?
+    provide {
+        TcpTestAuthority,
+        freemix.server.RolePolicy.Fixed(tcp_test_role_entry()),
+        freemix.server.SessionServer.MemoryWith(core),
+        freemix.client.ClientTransport.Tcp,
+        std.sys.Net.Live,
+        std.tasks.PoolTasks,
+    } {
+        freemix.client.ClientTransport.reset()
+        let srv = tcp_server_open(TcpServerOptions.loopback("operator-token".clone()))?
+        let port = tcp_server_port(srv)
+        let shared = std.sync.Shared.new_mutex<TcpLineServer>(srv)
+        let halt = std.sync.Atomic.new<bool>(false)
+        let flags: Result<(bool, bool), freemix.client.ClientError> = scope {
+            let srv_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let handle = shared.share()
+                tcp_test_server_loop_handle(move handle, halt, 2000)
+            }
+            let client_result: Result<(bool, bool), freemix.client.ClientError> = try {
+                let session = freemix.client.ClientSession.new(tcp_test_client_config())?
+                freemix.client.client_connect(
+                    mut session,
+                    "tcp://127.0.0.1:${port}",
+                    0,
+                )?
+                let ready = false
+                let attempts: u64 = 0
+                while !ready && attempts < 800 {
+                    let _ = freemix.client.client_drain(mut session, attempts)?
+                    if session.state == freemix.client.ConnectionState.Ready {
+                        ready = true
+                    } else {
+                        let _ = try { std.tasks.sleep(std.time.millis(2))?; true } catch { _ => false }
+                    }
+                    attempts += 1
+                }
+                let command = session.queue_command(
+                    freemix.protocol.CommandPayload.Cut,
+                    Option.None,
+                    Option.None,
+                    10,
+                )?
+                let sent = freemix.client.client_flush(mut session, 10)?
+                let completed = false
+                let results_seen: u64 = 0
+                let tries: u64 = 0
+                while !completed && tries < 800 {
+                    let drained = freemix.client.client_drain(mut session, 20 + tries)?
+                    results_seen += drained.received_results().len()
+                    if results_seen > 0 {
+                        completed = true
+                    } else {
+                        let _ = try { std.tasks.sleep(std.time.millis(2))?; true } catch { _ => false }
+                    }
+                    tries += 1
+                }
+                let matched = match session.command_record(command.id) {
+                    .Some(record) => match record.status {
+                        .Completed { result } => match result {
+                            .Accepted { id, revision, .. } => {
+                                id == command.id && revision == 101u64
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    },
+                    .None => false,
+                }
+                let _ = freemix.client.client_disconnect(mut session, 1_000)
+                let close_wait: u64 = 0
+                while freemix.server.SessionServer.session_count() > 0 && close_wait < 400 {
+                    let _ = try { std.tasks.sleep(std.time.millis(2))?; true } catch { _ => false }
+                    close_wait += 1
+                }
+                let closed = freemix.server.SessionServer.session_count() == 0u64
+                Result.Ok((ready && completed && sent == 1u64 && results_seen == 1u64 && matched, closed))
+            } catch {
+                error => Result.Err(error),
+            }
+            std.sync.Atomic.store(halt, true, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv_task)
+            client_result
+        }
+        let final_stats = std.sync.Shared.with_mutex<TcpLineServer, TcpServerStats>(
+            shared,
+            |mut srv: TcpLineServer| -> TcpServerStats {
+                tcp_server_close(mut srv)
+                tcp_server_stats(srv)
+            },
+        )
+        std.sync.Shared.release_mutex(move shared)
+        let flags = flags?
+        assert flags.0
+        assert flags.1
+        assert final_stats.accepts_total == 1u64
+        assert final_stats.lines_in_total >= 2u64
+        assert final_stats.lines_out_total >= 3u64
+        assert final_stats.active_conns == 0u64
+    }
+}
+
+test "tcp server options validate before binding" {
+    provide { std.sys.Net.Live } {
+        let bad_token = TcpServerOptions.loopback("".clone())
+        assert match (try tcp_server_open(bad_token)) {
+            .Err(TcpServerError.InvalidOptions { .. }) => true,
+            _ => false,
+        }
+        let bad_limit = TcpServerOptions {
+            max_line_bytes: freemix.protocol.MAX_LINE_BYTES + 1,
+            ..TcpServerOptions.loopback("operator-token".clone())
+        }
+        assert match (try tcp_server_open(bad_limit)) {
+            .Err(TcpServerError.InvalidOptions { .. }) => true,
+            _ => false,
+        }
+        let bad_host = TcpServerOptions {
+            bind_host: "bad host!".clone(),
+            ..TcpServerOptions.loopback("operator-token".clone())
+        }
+        assert match (try tcp_server_open(bad_host)) {
+            .Err(TcpServerError.InvalidBindHost { .. }) => true,
+            _ => false,
+        }
+    }
+}

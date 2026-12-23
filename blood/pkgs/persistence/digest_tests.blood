@@ -1,0 +1,66 @@
+namespace freemix.persistence
+
+test "digest: SHA-256 matches FIPS vectors and source digest" {
+    assert sha256_hex(std.bytes.of_str("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex(std.bytes.of_str("hello")) == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    // Exact block-boundary cases (55, 56, 64-byte inputs) exercise padding branches.
+    let s55 = std.text.repeat("a", 55)
+    assert sha256_hex(std.bytes.of_str(s55)) == "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+    let s56 = std.text.repeat("a", 56)
+    assert sha256_hex(std.bytes.of_str(s56)) == "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+    let s64 = std.text.repeat("a", 64)
+    assert sha256_hex(std.bytes.of_str(s64)) == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+    assert sha256_text("hello") == sha256_hex(std.bytes.of_str("hello"))
+}
+
+test "digest: FNV-1a 32 checksum and lowercase hex round trip" {
+    assert fnv1a32(std.bytes.of_str("")) == 0x811c_9dc5u32
+    assert fnv1a32(std.bytes.of_str("a")) == 0xe40c_292cu32
+    assert fnv1a32(std.bytes.of_str("foobar")) == 0xbf9c_f968u32
+    let h = fnv1a32_u64(fnv1a32_u64(0x811c_9dc5u32, 7u64), 3u64)
+    let text = hex_u32(h)
+    assert text.len() == 8
+    assert parse_hex_u32(text)? == h
+    assert (try { parse_hex_u32("ABCDEF01")?; false } catch { PersistenceError.InvalidRecord { .. } => true, _ => false })
+    assert (try { parse_hex_u32("abc")?; false } catch { PersistenceError.InvalidRecord { .. } => true, _ => false })
+    assert is_sha256_hex(sha256_text("x"))
+    assert !is_sha256_hex("ABCDEF")
+    assert !is_sha256_hex(std.text.repeat("a", 63))
+}
+
+test "digest: bundle names and safe path joins reject traversal" {
+    assert is_bundle_root("show.freemix")
+    assert is_bundle_root("/a/b/.freemix")
+    assert is_bundle_root("C:\\shows\\x.freemix")
+    assert !is_bundle_root("show")
+    assert !is_bundle_root("show.freemix.bak")
+    assert path_leaf("a/b/c") == "c"
+    assert path_parent("a/b/c") == "a/b"
+    assert path_parent("c") == "."
+    assert join_path("a", "b") == "a/b"
+    assert join_path("a/", "b") == "a/b"
+    assert join_path(".", "b") == "b"
+    assert safe_bundle_path("show.freemix", "assets/x")? == "show.freemix/assets/x"
+    for bad in ["", "/abs", "../x", "a/../b", "a/./b", "a//b", "a\\b", "a\0b"] {
+        assert (try { safe_bundle_path("show.freemix", bad)?; false } catch { PersistenceError.PathEscape { .. } => true, _ => false })
+        assert !is_safe_relative(bad)
+    }
+    assert sanitize_bundle_name("title", "Lower Third", 128)? == "Lower Third"
+    for bad in ["", "  ", ".", "..", "a/b", "a\\b", "a:b", "a..b"] {
+        assert (try { sanitize_bundle_name("title", bad, 128)?; false } catch { PersistenceError.InvalidName { .. } => true, _ => false })
+    }
+    assert autosave_generation_name(7)? == "autosave-00000000000000000007.json"
+    assert parse_autosave_generation("autosave-00000000000000000007.json") == .Some(7u64)
+    assert parse_autosave_generation("autosave-00000000000000000000.json") == .None
+    assert parse_autosave_generation("autosave-7.json") == .None
+    assert parse_autosave_generation("autosave-0000000000000000000a.json") == .None
+}
+
+test "digest: asset URI syntax is strict" {
+    assert asset_uri_key("asset://media/clip.mov")? == "media/clip.mov"
+    assert asset_uri("media/clip.mov") == "asset://media/clip.mov"
+    for bad in ["", "media/clip.mov", "asset://", "asset:///abs", "asset://a/../b", "asset://a//b", "asset://a%20b", "asset://a?x", "asset://a#x", "asset://a:b", "asset://a\\b"] {
+        assert (try { asset_uri_key(bad)?; false } catch { _ => true })
+    }
+}

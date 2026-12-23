@@ -1,0 +1,1874 @@
+/// Root pure studio reducer: aggregates every panel slice, turns operator
+/// messages into protocol commands, and reconciles authoritative snapshots,
+/// events and runtime realizations.
+namespace freemix.ui
+
+@derive(Eq, Show)
+pub struct UiInputEntry {
+    pub input: freemix.types.InputId,
+    pub name: str,
+}
+
+@derive(Eq, Show)
+pub struct UiOutputEntry {
+    pub output: freemix.types.OutputId,
+    pub name: str,
+}
+
+@derive(Eq, Show)
+pub struct UiRecordingView {
+    pub slot: u8,
+    pub desired_active: bool,
+}
+
+@derive(Eq, Show)
+pub struct UiStreamView {
+    pub target: u32,
+    pub desired_running: bool,
+}
+
+/// Result of applying one server message or command receipt.
+@derive(Eq)
+pub struct UiApplyResult {
+    pub model: StudioModel,
+    pub reconciled: Vec<str>,
+    pub handled: bool,
+    pub notices: Vec<str>,
+}
+
+/// Result of one operator intent reduction.
+@derive(Eq)
+pub struct UiStep {
+    pub model: StudioModel,
+    pub commands: Vec<freemix.protocol.CommandMessage>,
+    pub notices: Vec<str>,
+    pub refused: bool,
+}
+
+/// Emits only the wire payloads of the commands a step queued.
+pub fn emit(step: UiStep) -> Vec<freemix.protocol.CommandPayload> {
+    let out: Vec<freemix.protocol.CommandPayload> = Vec.with_capacity(step.commands.len())
+    for command in step.commands {
+        out.push(command.payload.clone())
+    }
+    out
+}
+
+/// Current extension state of the other slices, suitable for tests and shells.
+@derive(Eq)
+pub struct StudioModel {
+    pub connection: UiConnectionStatus,
+    pub has_view: bool,
+    pub revision: u64,
+    pub permissions: SessionPermissions,
+    pub show_name: str,
+    pub inputs: Vec<UiInputEntry>,
+    pub outputs: Vec<UiOutputEntry>,
+    pub program: freemix.types.InputId,
+    pub preview: freemix.types.InputId,
+    pub realized_program: freemix.types.InputId,
+    pub realized_preview: freemix.types.InputId,
+    pub desired_manual_transition: freemix.protocol.ManualTransitionStatus,
+    pub realized_manual_transition: freemix.protocol.ManualTransitionStatus,
+    pub desired_fade_to_black: freemix.protocol.FadeToBlackState,
+    pub realized_fade_to_black: freemix.protocol.FadeToBlackState,
+    pub edit_locks_project: bool,
+    pub edit_locks_inputs: Vec<freemix.types.InputId>,
+    pub edit_history: freemix.protocol.EditHistoryStatus,
+    pub tracker: CommandTracker,
+    pub transition_panel: TransitionPanelState,
+    pub t_bar: TBarDragState,
+    pub manual_pending: bool,
+    pub pending_manual_kind: Option<freemix.protocol.ManualTransitionKind>,
+    pub overlay_panel: OverlayPanelState,
+    pub titles: TitleWorkflow,
+    pub mixer: MixerPanelState,
+    pub meters: MeterBank,
+    pub grade: GradeEditorDocument,
+    pub replay_marks: ReplayMarkState,
+    pub replay_deck: ReplayDeck,
+    pub replay_speed: freemix.protocol.ReplaySpeed,
+    pub replay_jog: JogAcceleration,
+    pub replay_shuttle_milli: i32,
+    pub reels: Vec<freemix.protocol.ReelStatus>,
+    pub transport: MediaTransportPanel,
+    pub playlist: PlaylistPanelState,
+    pub workspace: DockWorkspace,
+    pub selection: SelectionSet,
+    pub toasts: ToastQueue,
+    pub shortcuts: ShortcutMap,
+    pub appearance: UiAppearance,
+    pub health: HealthStripModel,
+    pub reconnect_clock: Option<ReconnectClock>,
+    pub cues: CueListPanel,
+    pub recordings: Vec<UiRecordingView>,
+    pub streams: Vec<UiStreamView>,
+    pub last_tick_ms: Option<u64>,
+}
+
+pub fn StudioModel.new() -> StudioModel {
+    StudioModel {
+        connection: .Launching,
+        has_view: false,
+        revision: 0,
+        permissions: .none(),
+        show_name: "",
+        inputs: [],
+        outputs: [],
+        program: input_from_u64(1),
+        preview: input_from_u64(2),
+        realized_program: input_from_u64(1),
+        realized_preview: input_from_u64(2),
+        desired_manual_transition: .Inactive,
+        realized_manual_transition: .Inactive,
+        desired_fade_to_black: freemix.protocol.FadeToBlackState {
+            target_active: false,
+            position: freemix.protocol.FadeToBlackPosition { numerator: 0 },
+        },
+        realized_fade_to_black: freemix.protocol.FadeToBlackState {
+            target_active: false,
+            position: freemix.protocol.FadeToBlackPosition { numerator: 0 },
+        },
+        edit_locks_project: false,
+        edit_locks_inputs: [],
+        edit_history: freemix.protocol.EditHistoryStatus {
+            undo_depth: 0,
+            next_undo: Option.None,
+            redo_depth: 0,
+            next_redo: Option.None,
+        },
+        tracker: CommandTracker.new(COMMAND_QUEUE_CAPACITY),
+        transition_panel: TransitionPanelState.new(),
+        t_bar: TBarDragState.idle(),
+        manual_pending: false,
+        pending_manual_kind: .None,
+        overlay_panel: OverlayPanelState.new(),
+        titles: TitleWorkflow.new(),
+        mixer: MixerPanelState.new(),
+        meters: MeterBank.new(),
+        grade: GradeEditorDocument.new(freemix.color.Grade.identity(), 0),
+        replay_marks: ReplayMarkState.new(),
+        replay_deck: .A,
+        replay_speed: freemix.protocol.ReplaySpeed.Full,
+        replay_jog: JogAcceleration.new(),
+        replay_shuttle_milli: 0,
+        reels: [],
+        transport: MediaTransportPanel.new(),
+        playlist: PlaylistPanelState.new(),
+        workspace: DockWorkspace.new_default(),
+        selection: SelectionSet.empty(),
+        toasts: ToastQueue.new(),
+        shortcuts: ShortcutMap.empty(),
+        appearance: UiAppearance.default(),
+        health: HealthStripModel.new(),
+        reconnect_clock: .None,
+        cues: CueListPanel.new(),
+        recordings: [],
+        streams: [],
+        last_tick_ms: .None,
+    }
+}
+
+fn studio_input_ids(model: StudioModel) -> Vec<freemix.types.InputId> {
+    let ids: Vec<freemix.types.InputId> = Vec.with_capacity(model.inputs.len())
+    for entry in model.inputs {
+        ids.push(entry.input)
+    }
+    ids
+}
+
+/// Effective view with pending optimistic changes overlaid on authoritative
+/// state. Rejecting a command removes its optimistic change immediately.
+pub fn studio_effective_program(model: StudioModel) -> freemix.types.InputId {
+    let program = model.program
+    for entry in model.tracker.entries {
+        match entry.optimistic {
+            .Some(.DesiredProgram(input)) => { program = input }
+            .Some(.DesiredSwitcher { program: p, .. }) => { program = p }
+            _ => {}
+        }
+    }
+    program
+}
+
+pub fn studio_effective_preview(model: StudioModel) -> freemix.types.InputId {
+    let preview = model.preview
+    for entry in model.tracker.entries {
+        match entry.optimistic {
+            .Some(.DesiredPreview(input)) => { preview = input }
+            .Some(.DesiredSwitcher { preview: p, .. }) => { preview = p }
+            _ => {}
+        }
+    }
+    preview
+}
+
+pub fn studio_effective_ftb_target(model: StudioModel) -> bool {
+    let target = model.desired_fade_to_black.target_active
+    for entry in model.tracker.entries {
+        match entry.optimistic {
+            .Some(.DesiredFadeToBlack { target_active }) => { target = target_active }
+            _ => {}
+        }
+    }
+    target
+}
+
+pub fn studio_effective_fade_to_black(model: StudioModel) -> freemix.protocol.FadeToBlackState {
+    let target = studio_effective_ftb_target(model.clone())
+    let base = model.desired_fade_to_black.clone()
+    freemix.protocol.FadeToBlackState { target_active: target, ..base }
+}
+
+fn studio_manual_in_flight(model: StudioModel) -> bool {
+    let dragging = match model.t_bar.phase {
+        .Dragging { .. } => true,
+        _ => false,
+    }
+    let desired_active = match model.desired_manual_transition {
+        .Active { .. } => true,
+        .Inactive => false,
+    }
+    let realized_active = match model.realized_manual_transition {
+        .Active { .. } => true,
+        .Inactive => false,
+    }
+    dragging || desired_active || realized_active || model.manual_pending
+}
+
+fn studio_bus_change_in_flight(model: StudioModel) -> bool {
+    model.program != model.realized_program || model.preview != model.realized_preview
+}
+
+/// Control gate derived from connection, view, permissions and in-flight
+/// authoritative transition state.
+pub fn studio_gate(model: StudioModel) -> ControlGate {
+    ControlGate.new(model.connection, model.has_view, model.permissions)
+        .with_manual_transition_in_flight(studio_manual_in_flight(model.clone()))
+        .with_transition_in_flight(studio_bus_change_in_flight(model))
+}
+
+pub fn studio_refresh_overlay_roster(model: StudioModel) -> StudioModel {
+    let ids = studio_input_ids(model.clone())
+    let names: Vec<str> = Vec.with_capacity(model.inputs.len())
+    for entry in model.inputs {
+        names.push(entry.name.clone())
+    }
+    let outputs: Vec<u32> = Vec.with_capacity(model.outputs.len())
+    for out in model.outputs {
+        outputs.push(out.output.value.to_u32())
+    }
+    let panel = model.overlay_panel.set_roster(
+        ids,
+        names,
+        outputs,
+        Option.Some(model.preview),
+    )
+    let base = model.clone()
+    StudioModel { overlay_panel: panel, ..base }
+}
+
+fn studio_mixer_observe(model: StudioModel) -> StudioModel {
+    let ids = studio_input_ids(model.clone())
+    let names: Vec<str> = Vec.with_capacity(model.inputs.len())
+    for entry in model.inputs {
+        names.push(entry.name.clone())
+    }
+    let mixer = model.mixer.observe_inputs(ids, names)
+    let base = model.clone()
+    StudioModel { mixer, ..base }
+}
+
+fn studio_preview_roster(model: StudioModel) -> StudioModel {
+    let base = model.clone()
+    let overlay = model.overlay_panel.set_roster(
+        studio_input_ids(model.clone()),
+        studio_input_names(model.clone()),
+        studio_output_ids(model),
+        Option.Some(studio_effective_preview(model.clone())),
+    )
+    StudioModel { overlay_panel: overlay, ..base }
+}
+
+fn studio_input_names(model: StudioModel) -> Vec<str> {
+    let names: Vec<str> = Vec.with_capacity(model.inputs.len())
+    for entry in model.inputs {
+        names.push(entry.name.clone())
+    }
+    names
+}
+
+fn studio_output_ids(model: StudioModel) -> Vec<u32> {
+    let ids: Vec<u32> = Vec.with_capacity(model.outputs.len())
+    for entry in model.outputs {
+        ids.push(entry.output.value.to_u32())
+    }
+    ids
+}
+
+/// Applies one command result receipt, clearing optimistic state and overlay
+/// pending flags on rejection.
+pub fn apply_command_result(
+    model: StudioModel,
+    result: freemix.protocol.CommandResult,
+    now_ms: u64,
+) -> UiApplyResult {
+    let next = model.clone()
+    let (tracker, outcome) = CommandTracker.apply_result(model.tracker.clone(), result)
+    next.tracker = tracker
+    let notices: Vec<str> = []
+    let reconciled: Vec<str> = []
+    match outcome {
+        .Accepted { .. } => {}
+        .Rejected { record, rolled_back } => {
+            notices.push("${record.code}: ${record.message}".clone())
+            match rolled_back {
+                .Some(.OverlayActive { channel, .. }) => {
+                    next.overlay_panel = next.overlay_panel.reject_pending(channel)
+                }
+                _ => {}
+            }
+        }
+        .DuplicateIgnored { .. } => {}
+        .Unknown { id } => {
+            notices.push("unexpected command result ${id}".clone())
+        }
+    }
+    let _ = now_ms;
+    UiApplyResult { model: next, reconciled, handled: true, notices }
+}
+
+fn studio_apply_snapshot(
+    model: StudioModel,
+    snapshot: freemix.protocol.SnapshotMessage,
+    now_ms: u64,
+) -> UiApplyResult {
+    let next = model.clone()
+    let inputs: Vec<UiInputEntry> = Vec.with_capacity(snapshot.inputs.len())
+    for input_status in snapshot.inputs.clone() {
+        inputs.push(UiInputEntry {
+            input: input_from_wire(input_status.input),
+            name: input_status.name.clone(),
+        })
+    }
+    let outputs: Vec<UiOutputEntry> = Vec.with_capacity(snapshot.outputs.len())
+    for out in snapshot.outputs.clone() {
+        outputs.push(UiOutputEntry {
+            output: freemix.types.OutputId { value: out.output.value },
+            name: out.name.clone(),
+        })
+    }
+    next.revision = snapshot.revision
+    next.has_view = true
+    next.show_name = snapshot.show_name.clone()
+    next.inputs = inputs
+    next.outputs = outputs
+    next.program = input_from_wire(snapshot.desired_program)
+    next.preview = input_from_wire(snapshot.desired_preview)
+    next.realized_program = input_from_wire(snapshot.realized_program)
+    next.realized_preview = input_from_wire(snapshot.realized_preview)
+    next.desired_manual_transition = snapshot.desired_manual_transition
+    next.realized_manual_transition = snapshot.realized_manual_transition
+    next.desired_fade_to_black = snapshot.desired_fade_to_black
+    next.realized_fade_to_black = snapshot.realized_fade_to_black
+    next.edit_history = snapshot.edit_history
+    next.edit_locks_project = snapshot.edit_locks.project
+    let locked_inputs: Vec<freemix.types.InputId> = Vec.with_capacity(snapshot.edit_locks.inputs.len())
+    for wire in snapshot.edit_locks.inputs {
+        locked_inputs.push(input_from_wire(wire))
+    }
+    next.edit_locks_inputs = locked_inputs
+    let (tracker, reconciled) = CommandTracker.reconcile_revision(model.tracker.clone(), snapshot.revision)
+    next.tracker = tracker
+    // A settled snapshot clears the manual pending flag.
+    let manual_settled = match (snapshot.desired_manual_transition, snapshot.realized_manual_transition) {
+        (.Inactive, .Inactive) => true,
+        (.Active { state: a }, .Active { state: b }) => {
+            a.kind == b.kind && a.from == b.from && a.to == b.to && a.position == b.position
+        }
+        _ => false,
+    }
+    if manual_settled {
+        next.manual_pending = false
+        next.pending_manual_kind = .None
+    }
+    // Re-align overlay pending flags against snapshot channels (snapshot
+    // carries no overlays; existing desired/realized remain authoritative).
+    let desired_overlays: Vec<freemix.protocol.OverlayStatus> = Vec.with_capacity(next.overlay_panel.channels.len())
+    let realized_overlays: Vec<freemix.protocol.OverlayStatus> = Vec.with_capacity(next.overlay_panel.channels.len())
+    for ch in next.overlay_panel.channels.clone() {
+        desired_overlays.push(ch.desired.clone())
+        realized_overlays.push(ch.realized.clone())
+    }
+    next.overlay_panel = next.overlay_panel.observe_snapshot(desired_overlays, realized_overlays)
+    let with_roster = studio_refresh_overlay_roster(next.clone())
+    let with_mixer = studio_mixer_observe(with_roster)
+    let _ = now_ms;
+    UiApplyResult {
+        model: with_mixer,
+        reconciled,
+        handled: true,
+        notices: [],
+    }
+}
+
+fn studio_mixer_set_muted(model: StudioModel, input: freemix.types.InputId, muted: bool) -> StudioModel {
+    match mixer_strip_index(model.mixer.clone(), input) {
+        .None => model.clone(),
+        .Some(index) => {
+            let strip = model.mixer.strips[index].clone()
+            if strip.muted == muted {
+                return model.clone()
+            }
+            match mixer_toggle_strip_mute(model.mixer.clone(), input) {
+                .Some(mixer) => {
+                    let base = model.clone()
+                    StudioModel { mixer, ..base }
+                }
+                .None => model.clone(),
+            }
+        }
+    }
+}
+
+fn studio_mixer_set_soloed(model: StudioModel, input: freemix.types.InputId, soloed: bool) -> StudioModel {
+    match mixer_strip_index(model.mixer.clone(), input) {
+        .None => model.clone(),
+        .Some(index) => {
+            let strip = model.mixer.strips[index].clone()
+            if strip.soloed == soloed {
+                return model.clone()
+            }
+            match mixer_toggle_strip_solo(model.mixer.clone(), input) {
+                .Some(mixer) => {
+                    let base = model.clone()
+                    StudioModel { mixer, ..base }
+                }
+                .None => model.clone(),
+            }
+        }
+    }
+}
+
+fn studio_apply_event(
+    model: StudioModel,
+    event: freemix.protocol.EventMessage,
+    now_ms: u64,
+) -> UiApplyResult {
+    let next = model.clone()
+    let revision = event.cursor.revision
+    let (tracker, reconciled) = CommandTracker.reconcile_revision(model.tracker.clone(), revision)
+    next.tracker = tracker
+    next.revision = revision
+    let notices: Vec<str> = []
+    match event.payload {
+        .DesiredSwitcher { program, preview, manual_transition, fade_to_black, overlays } => {
+            next.program = input_from_wire(program.clone())
+            next.preview = input_from_wire(preview.clone())
+            next.desired_manual_transition = manual_transition
+            next.desired_fade_to_black = fade_to_black
+            next.overlay_panel = next.overlay_panel.observe_desired_switcher(overlays)
+            if next.manual_pending {
+                let settled = match (manual_transition, model.desired_manual_transition) {
+                    (.Inactive, .Inactive) => true,
+                    (.Active { state: a }, .Active { state: b }) => {
+                        a.kind == b.kind && a.from == b.from && a.to == b.to && a.position == b.position
+                    }
+                    _ => false,
+                }
+                if settled {
+                    next.manual_pending = false
+                    next.pending_manual_kind = .None
+                }
+            }
+        }
+        .OverlayChanged { channel, source, active } => {
+            next.overlay_panel = next.overlay_panel.observe_overlay_changed(channel.number, source, active)
+        }
+        .InputAudioChanged { input, gain_millidb, muted, soloed } => {
+            let domain = input_from_wire(input)
+            match mixer_set_strip_gain(next.mixer.clone(), domain, gain_millidb) {
+                .Some(mixer) => { next.mixer = mixer }
+                .None => {}
+            }
+            let unmuted = studio_mixer_set_muted(next.clone(), domain, muted)
+            next.mixer = unmuted.mixer
+            let unsoloed = studio_mixer_set_soloed(next.clone(), domain, soloed)
+            next.mixer = unsoloed.mixer
+        }
+        .InputRenamed { input, name } => {
+            let domain = input_from_wire(input)
+            let inputs: Vec<UiInputEntry> = Vec.with_capacity(next.inputs.len())
+            for entry in next.inputs.clone() {
+                if entry.input == domain {
+                    inputs.push(UiInputEntry { input: domain, name: name.clone() })
+                } else {
+                    inputs.push(entry.clone())
+                }
+            }
+            next.inputs = inputs
+        }
+        .InputOrderChanged { inputs } => {
+            let ordered: Vec<UiInputEntry> = Vec.with_capacity(inputs.len())
+            for wire in inputs {
+                let domain = input_from_wire(wire)
+                let found: Option<UiInputEntry> = .None
+                for entry in next.inputs.clone() {
+                    if entry.input == domain {
+                        found = .Some(entry.clone())
+                    }
+                }
+                match found {
+                    .Some(entry) => ordered.push(entry),
+                    .None => {}
+                }
+            }
+            next.inputs = ordered
+        }
+        .InputAdded { input, name } => {
+            let domain = input_from_wire(input)
+            let inputs = next.inputs.clone()
+            inputs.push(UiInputEntry { input: domain, name: name.clone() })
+            next.inputs = inputs
+        }
+        .InputRemoved { input } => {
+            let domain = input_from_wire(input)
+            let inputs: Vec<UiInputEntry> = Vec.with_capacity(next.inputs.len())
+            for entry in next.inputs.clone() {
+                if entry.input != domain {
+                    inputs.push(entry.clone())
+                }
+            }
+            next.inputs = inputs
+        }
+        .OutputRenamed { output, name } => {
+            let outputs: Vec<UiOutputEntry> = Vec.with_capacity(next.outputs.len())
+            for entry in next.outputs.clone() {
+                if entry.output.value == output.value {
+                    outputs.push(UiOutputEntry { output: entry.output, name: name.clone() })
+                } else {
+                    outputs.push(entry.clone())
+                }
+            }
+            next.outputs = outputs
+        }
+        .RecordingChanged { recorder, desired_active } => {
+            let recordings: Vec<UiRecordingView> = Vec.with_capacity(next.recordings.len() + 1)
+            let replaced = false
+            for entry in next.recordings.clone() {
+                if entry.slot == recorder.value {
+                    recordings.push(UiRecordingView { slot: recorder.value, desired_active })
+                    replaced = true
+                } else {
+                    recordings.push(entry.clone())
+                }
+            }
+            if !replaced {
+                recordings.push(UiRecordingView { slot: recorder.value, desired_active })
+            }
+            next.recordings = recordings
+        }
+        .StreamChanged { target, desired_running } => {
+            let streams: Vec<UiStreamView> = Vec.with_capacity(next.streams.len() + 1)
+            let replaced = false
+            for entry in next.streams.clone() {
+                if entry.target == target.value.to_u32() {
+                    streams.push(UiStreamView { target: entry.target, desired_running })
+                    replaced = true
+                } else {
+                    streams.push(entry.clone())
+                }
+            }
+            if !replaced {
+                streams.push(UiStreamView { target: target.value.to_u32(), desired_running })
+            }
+            next.streams = streams
+        }
+        .ReelChanged { reel, name, total_frames, error } => {
+            let reels: Vec<freemix.protocol.ReelStatus> = Vec.with_capacity(next.reels.len())
+            for existing in next.reels.clone() {
+                if existing.id == reel {
+                    let spec = existing.spec.clone()
+                    spec.name = name.clone()
+                    reels.push(freemix.protocol.ReelStatus {
+                        id: existing.id,
+                        spec,
+                        total_frames,
+                        error: error.clone(),
+                    })
+                } else {
+                    reels.push(existing.clone())
+                }
+            }
+            next.reels = reels
+        }
+        .ReelRemoved { reel } => {
+            let reels: Vec<freemix.protocol.ReelStatus> = Vec.with_capacity(next.reels.len())
+            for existing in next.reels.clone() {
+                if existing.id != reel {
+                    reels.push(existing.clone())
+                }
+            }
+            next.reels = reels
+        }
+        _ => {}
+    }
+    let updated = next.clone()
+    updated.edit_history = event.edit_history
+    updated = studio_refresh_overlay_roster(updated.clone())
+    updated = studio_preview_roster(updated.clone())
+    let _ = now_ms;
+    UiApplyResult { model: updated, reconciled, handled: true, notices }
+}
+
+fn studio_meter_dt(model: StudioModel, now_ms: u64) -> u32 {
+    match model.last_tick_ms {
+        .Some(last) => if now_ms > last {
+            let diff = now_ms - last
+            if diff > 250 { 250 } else { diff.to_u32() }
+        } else {
+            0
+        }
+        .None => 0,
+    }
+}
+
+/// Applies one authoritative server message (handshake, snapshot, event,
+/// runtime realization, audio meters, health) to the root model.
+pub fn apply_server_message(
+    model: StudioModel,
+    message: freemix.protocol.ServerMessage,
+    now_ms: u64,
+) -> UiApplyResult {
+    match message {
+        .HandshakeResponse(response) => {
+            let next = model.clone()
+            next.permissions = session_permissions_for_role(response.granted_role)
+            next.revision = response.current_revision
+            UiApplyResult { model: next, reconciled: [], handled: true, notices: [] }
+        }
+        .Snapshot(snapshot) => studio_apply_snapshot(model, snapshot, now_ms),
+        .Event(event) => studio_apply_event(model, event, now_ms),
+        .RuntimeEvent(runtime) => {
+            let next = model.clone()
+            let notices: Vec<str> = []
+            match runtime.event {
+                .Realized { manual_transition, fade_to_black, .. } => {
+                    next.realized_manual_transition = manual_transition
+                    next.realized_fade_to_black = fade_to_black
+                    if next.manual_pending {
+                        let settled = match (next.desired_manual_transition, manual_transition) {
+                            (.Inactive, .Inactive) => true,
+                            (.Active { state: a }, .Active { state: b }) => {
+                                a.kind == b.kind && a.from == b.from && a.to == b.to && a.position == b.position
+                            }
+                            _ => false,
+                        }
+                        if settled {
+                            next.manual_pending = false
+                            next.pending_manual_kind = .None
+                        }
+                    }
+                }
+                _ => {}
+            }
+            UiApplyResult { model: next, reconciled: [], handled: true, notices }
+        }
+        .AudioMeters(meters) => {
+            let dt = studio_meter_dt(model.clone(), now_ms)
+            let bank = meter_bank_begin_frame(model.meters.clone(), Option.Some(meters.sequence), dt)
+            let (updated, _master) = bank.update(.Master, meters.master.clone(), dt)
+            for input_meter in meters.inputs.clone() {
+                let key = MeterKey.Input(input_from_wire(input_meter.input))
+                let (next_bank, _) = updated.update(key, input_meter.channels.clone(), dt)
+                updated = next_bank
+            }
+            match meters.monitor {
+                .Some(monitor) => {
+                    let (next_bank, _) = updated.update(.Monitor, monitor.channels.clone(), dt)
+                    updated = next_bank
+                }
+                .None => { updated = updated.remove(.Monitor) }
+            }
+            let next = model.clone()
+            next.meters = updated
+            UiApplyResult { model: next, reconciled: [], handled: true, notices: [] }
+        }
+        .HealthStatus(status) => {
+            let next = model.clone()
+            next.health = health_strip_observe(model.health.clone(), status, now_ms)
+            UiApplyResult { model: next, reconciled: [], handled: true, notices: [] }
+        }
+        .Error(error) => {
+            let next = model.clone()
+            let notices: Vec<str> = []
+            notices.push(error.error.message.clone())
+            UiApplyResult { model: next, reconciled: [], handled: true, notices }
+        }
+        _ => UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: [] },
+    }
+}
+
+/// One studio operator/UI message.
+@derive(Eq)
+pub enum StudioMsg {
+    Tick { now_ms: u64 }
+    ConnectionChanged { status: UiConnectionStatus, reconnect: Option<ReconnectInfo>, error: Option<str> }
+    RoleGranted { role: freemix.protocol.Role }
+    SelectPreview(freemix.types.InputId)
+    Cut
+    Fade(u32)
+    Transition { kind: freemix.protocol.AutoTransitionKind, duration_frames: u32 }
+    SetFadeToBlack { active: bool, duration_frames: u32 }
+    ToggleFadeToBlack { duration_frames: u32 }
+    TransitionKind(freemix.protocol.AutoTransitionKind)
+    TransitionPreset(u32)
+    TransitionCustomText(str)
+    ManualBegin(freemix.protocol.ManualTransitionKind)
+    ManualMove { basis_points: u16 }
+    ManualRelease { commit: bool }
+    ManualCancel
+    OverlayTake { channel: u8, source: freemix.types.InputId }
+    OverlayUpdate { channel: u8, source: freemix.types.InputId }
+    OverlayOff { channel: u8 }
+    OverlayQueue { channel: u8, source: freemix.types.InputId }
+    OverlayNext { channel: u8 }
+    OverlayCycleTransition { channel: u8, duration_frames: u32 }
+    OverlayCyclePosition { channel: u8 }
+    OverlayCycleBorder { channel: u8 }
+    OverlayRejectPending { channel: u8 }
+    CommandResult(freemix.protocol.CommandResult)
+    TitleObserve(TitleSnapshot)
+    TitleSetInput { title: freemix.types.InputId, field: u64, text: str }
+    TitleSetLayout { title: freemix.types.InputId, layout: TitleLayout }
+    TitleRequestUpdate { title: freemix.types.InputId, operation: TitleDraftOperation }
+    TitleReply { request_id: u64, reply: TitleDraftReply }
+    TitleKeepMine(freemix.types.InputId)
+    TitleReloadTheirs(freemix.types.InputId)
+    MixerGain { input: freemix.types.InputId, gain_millidb: i32 }
+    MixerFader { input: freemix.types.InputId, permille: u16 }
+    MixerMute(freemix.types.InputId)
+    MixerSolo(freemix.types.InputId)
+    MixerSoloSafe(freemix.types.InputId)
+    MixerAfv(freemix.types.InputId)
+    MixerSoloMode(MixerSoloMode)
+    GradeParam { param: GradeEditorParam, value: i32 }
+    GradePreset(str)
+    GradeResetSection(GradeEditorSection)
+    GradeBypass(bool)
+    GradeUndo
+    GradeRedo
+    ReplaySpeed(freemix.protocol.ReplaySpeed)
+    ReplayDeck(ReplayDeck)
+    ReplayMarkIn(u64)
+    ReplayMarkOut(u64)
+    ReplayName(str)
+    ReplayJog { direction: ReplayStepDirection, now_ms: u64 }
+    ReplayShuttle(i32)
+    ReelNew { event: ReplayEventBrief }
+    TransportObserve { state: MediaTransportStateView, position_ms: u64, duration_ms: u64 }
+    TransportDragBegin
+    TransportDragTo(u16)
+    TransportDragRelease
+    TransportDragCancel
+    TransportSpeed(u32)
+    PlaylistAddRow { id: u64, name: str, duration_frames: u64 }
+    PlaylistLoop
+    PlaylistStart { from: Option<u64> }
+    PlaylistStop
+    PlaylistPauseResume
+    PlaylistNext
+    PlaylistPrevious
+    PlaylistRowTake(u64)
+    DockToggle(DockPanelId)
+    DockActivate(DockPanelId)
+    DockMove { panel: DockPanelId, side: DockSide }
+    DockReset
+    SelectClick { id: freemix.types.InputId, shift: bool, toggle: bool }
+    SelectClear
+    Toast { kind: ToastKind, message: str, detail: Option<str> }
+    ToastDismiss(u64)
+    ShortcutBind { binding: ShortcutBinding }
+    ShortcutUnbind(str)
+    AppearanceScale(i64)
+    AppearanceContrast(bool)
+    AppearanceStepScale(bool)
+    CueAddRow { id: u64, name: str, duration_frames: u64 }
+    CueSelect(u64)
+    CueGo
+    CueGoTo(u64)
+    CueReset
+    RecordStart(u8)
+    RecordStop(u8)
+    StreamStart(u32)
+    StreamStop(u32)
+}
+
+fn studio_queue(
+    model: StudioModel,
+    payload: freemix.protocol.CommandPayload,
+    optimistic: Option<OptimisticChange>,
+) -> (StudioModel, Option<freemix.protocol.CommandMessage>, Option<str>) {
+    match CommandTracker.queue(model.tracker.clone(), payload, optimistic) {
+        .Ok((tracker, command)) => {
+            let (sent_tracker, sent) = CommandTracker.send_next(tracker)
+            let message = match sent {
+                .Some(m) => m,
+                .None => command,
+            }
+            let base = model.clone()
+            let updated = StudioModel { tracker: sent_tracker, ..base }
+            (updated, Option.Some(message), Option.None)
+        }
+        .Err(err) => {
+            let reason = match err {
+                .QueueFull => "command queue is full",
+                .DuplicateId => "duplicate command id",
+                .DuplicateIdempotencyKey => "duplicate idempotency key",
+                .InvalidCommand => "command is invalid",
+            }
+            (model.clone(), Option.None, Option.Some(reason.clone()))
+        }
+    }
+}
+
+fn studio_step_ok(model: StudioModel, commands: Vec<freemix.protocol.CommandMessage>, notices: Vec<str>) -> UiStep {
+    UiStep { model: model.clone(), commands: commands.clone(), notices: notices.clone(), refused: false }
+}
+
+fn studio_step_refused(model: StudioModel, notices: Vec<str>) -> UiStep {
+    UiStep { model: model.clone(), commands: [], notices: notices.clone(), refused: true }
+}
+
+fn studio_update_title_draft(
+    model: StudioModel,
+    title: freemix.types.InputId,
+    update: Result<TitleDraftState, TitleDraftError>,
+    notices: Vec<str>,
+    refused: bool,
+) -> UiStep {
+    match update {
+        .Ok(updated) => {
+            match title_workflow_index(model.titles.clone(), title) {
+                .None => studio_step_refused(model.clone(), ["unknown title".clone()])
+                .Some(index) => {
+                    let drafts: Vec<TitleDraftState> = Vec.with_capacity(model.titles.drafts.len())
+                    let i: u64 = 0
+                    while i < model.titles.drafts.len() {
+                        if i == index { drafts.push(updated.clone()) } else { drafts.push(model.titles.drafts[i].clone()) }
+                        i += 1
+                    }
+                    let base = model.titles.clone()
+                    let titles = TitleWorkflow { drafts, ..base }
+                    let next = model.clone()
+                    next.titles = titles
+                    UiStep { model: next, commands: [], notices: notices.clone(), refused }
+                }
+            }
+        }
+        .Err(err) => {
+            let out = notices.clone()
+            out.push("title edit refused".clone())
+            studio_step_refused(model, out)
+        }
+    }
+}
+
+/// Pure root reducer. Never reads a clock, filesystem or socket.
+pub fn update(model: StudioModel, msg: StudioMsg) -> UiStep {
+    match msg {
+        .Tick { now_ms } => {
+            let dt = studio_meter_dt(model.clone(), now_ms)
+            let raw_dt = match model.last_tick_ms {
+                .Some(last) => if now_ms > last { now_ms - last } else { 0 },
+                .None => 0,
+            }
+            let next = model.clone()
+            let bank = meter_bank_begin_frame(model.meters.clone(), Option.None, dt)
+            next.meters = meter_bank_tick(bank, dt)
+            next.toasts = toast_tick(model.toasts.clone(), now_ms)
+            next.health = model.health.tick(now_ms)
+            let (tracker, timeouts) = CommandTracker.tick_timeouts(model.tracker.clone(), now_ms)
+            next.tracker = tracker
+            let notices: Vec<str> = []
+            let overlay = next.overlay_panel.clone()
+            for timeout in timeouts {
+                notices.push("command ${timeout.id} timed out".clone())
+                match timeout.rolled_back {
+                    .Some(.OverlayActive { channel, .. }) => {
+                        overlay = overlay.reject_pending(channel)
+                    }
+                    _ => {}
+                }
+            }
+            next.overlay_panel = overlay
+            match model.reconnect_clock {
+                .Some(clock) => {
+                    let (updated, ready) = reconnect_clock_tick(clock, raw_dt)
+                    next.reconnect_clock = Option.Some(updated)
+                    if ready {
+                        notices.push("reconnect delay elapsed".clone())
+                    }
+                }
+                .None => {}
+            }
+            next.last_tick_ms = Option.Some(now_ms)
+            let base = next.clone()
+            UiStep { model: StudioModel { ..base }, commands: [], notices, refused: false }
+        }
+        .ConnectionChanged { status, reconnect, error } => {
+            let next = model.clone()
+            next.connection = status
+            next.reconnect_clock = match (status, reconnect) {
+                (.Backoff, .Some(info)) => Option.Some(ReconnectClock.new(info.attempt, info.delay_ms)),
+                _ => Option.None,
+            }
+            let notices: Vec<str> = []
+            if status is .Disconnected || status is .Failed || status is .ProtocolMismatch {
+                next.has_view = false
+                let (tracker, rolled) = CommandTracker.clear_all(model.tracker.clone())
+                next.tracker = tracker
+                let overlay = next.overlay_panel.clone()
+                for change in rolled {
+                    match change {
+                        .OverlayActive { channel, .. } => {
+                            overlay = overlay.reject_pending(channel)
+                        }
+                        _ => {}
+                    }
+                }
+                next.overlay_panel = overlay
+                next.manual_pending = false
+                next.pending_manual_kind = .None
+                next.t_bar = TBarDragState.idle()
+                next.transport = next.transport.cancel_seek_drag()
+            }
+            match error {
+                .Some(text) => notices.push(text.clone()),
+                .None => {}
+            }
+            UiStep { model: next, commands: [], notices, refused: false }
+        }
+        .RoleGranted { role } => {
+            let next = model.clone()
+            next.permissions = session_permissions_for_role(role)
+            UiStep { model: next, commands: [], notices: [], refused: false }
+        }
+        .SelectPreview(input) => {
+            let gate = studio_gate(model.clone())
+            let inputs = studio_input_ids(model.clone())
+            match gate.resolve_switching(inputs, model.program, .SelectPreview(input)) {
+                .Err(refusal) => studio_step_refused(model, [switching_refusal_text(refusal).clone()]),
+                .Ok(intent) => match switching_intent_payload(intent) {
+                    .None => studio_step_refused(model, ["invalid Preview selection".clone()]),
+                    .Some(payload) => {
+                        let (updated, command, notice) = studio_queue(
+                            model,
+                            payload,
+                            .Some(.DesiredPreview(input)),
+                        )
+                        match command {
+                            .Some(cmd) => {
+                                let commands: Vec<freemix.protocol.CommandMessage> = [cmd]
+                                studio_step_ok(updated, commands, [])
+                            }
+                            .None => studio_step_refused(updated, [notice ?? "refused".clone()]),
+                        }
+                    }
+                }
+            }
+        }
+        .Cut => {
+            let gate = studio_gate(model.clone())
+            let inputs = studio_input_ids(model.clone())
+            match gate.resolve_switching(inputs, model.program, .Cut) {
+                .Err(refusal) => studio_step_refused(model, [switching_refusal_text(refusal).clone()]),
+                .Ok(intent) => match switching_intent_payload(intent) {
+                    .None => studio_step_refused(model, ["invalid Cut".clone()]),
+                    .Some(payload) => {
+                        let (updated, command, notice) = studio_queue(model, payload, .None)
+                        match command {
+                            .Some(cmd) => studio_step_ok(updated, [cmd], []),
+                            .None => studio_step_refused(updated, [notice ?? "refused".clone()]),
+                        }
+                    }
+                }
+            }
+        }
+        .Fade(duration_frames) => {
+            let gate = studio_gate(model.clone())
+            let inputs = studio_input_ids(model.clone())
+            match gate.resolve_switching(inputs, model.program, .Fade { duration_frames }) {
+                .Err(refusal) => studio_step_refused(model, [switching_refusal_text(refusal).clone()]),
+                .Ok(intent) => match switching_intent_payload(intent) {
+                    .None => studio_step_refused(model, ["fade duration must be 1..=3600 frames".clone()]),
+                    .Some(payload) => {
+                        let (updated, command, notice) = studio_queue(model, payload, .None)
+                        match command {
+                            .Some(cmd) => studio_step_ok(updated, [cmd], []),
+                            .None => studio_step_refused(updated, [notice ?? "refused".clone()]),
+                        }
+                    }
+                }
+            }
+        }
+        .Transition { kind, duration_frames } => {
+            let gate = studio_gate(model.clone())
+            let inputs = studio_input_ids(model.clone())
+            match gate.resolve_switching(inputs, model.program, .Transition { kind, duration_frames }) {
+                .Err(refusal) => studio_step_refused(model, [switching_refusal_text(refusal).clone()]),
+                .Ok(intent) => match switching_intent_payload(intent) {
+                    .None => studio_step_refused(model, ["transition duration must be 1..=3600 frames".clone()]),
+                    .Some(payload) => {
+                        let (updated, command, notice) = studio_queue(model, payload, .None)
+                        match command {
+                            .Some(cmd) => studio_step_ok(updated, [cmd], []),
+                            .None => studio_step_refused(updated, [notice ?? "refused".clone()]),
+                        }
+                    }
+                }
+            }
+        }
+        .SetFadeToBlack { active, duration_frames } => {
+            let gate = FadeToBlackGate.from_control(studio_gate(model.clone()))
+            let desired = Option.Some(studio_effective_fade_to_black(model.clone()))
+            match FadeToBlackIntent.resolve(gate, desired.clone(), .Set { active, duration_frames }) {
+                .Err(refusal) => studio_step_refused(model, [switching_refusal_text(refusal).clone()]),
+                .Ok(intent) => match fade_to_black_payload(intent, desired) {
+                    .None => studio_step_refused(model, ["invalid Fade-to-Black command".clone()]),
+                    .Some(payload) => {
+                        let (updated, command, notice) = studio_queue(
+                            model,
+                            payload,
+                            .Some(.DesiredFadeToBlack { target_active: active }),
+                        )
+                        match command {
+                            .Some(cmd) => studio_step_ok(updated, [cmd], []),
+                            .None => studio_step_refused(updated, [notice ?? "refused".clone()]),
+                        }
+                    }
+                }
+            }
+        }
+        .ToggleFadeToBlack { duration_frames } => {
+            let gate = FadeToBlackGate.from_control(studio_gate(model.clone()))
+            let desired = Option.Some(studio_effective_fade_to_black(model.clone()))
+            match FadeToBlackIntent.resolve(gate, desired.clone(), .Toggle { duration_frames }) {
+                .Err(refusal) => studio_step_refused(model, [switching_refusal_text(refusal).clone()]),
+                .Ok(intent) => match fade_to_black_payload(intent, desired) {
+                    .None => studio_step_refused(model, ["invalid Fade-to-Black command".clone()]),
+                    .Some(payload) => {
+                        let active = match intent {
+                            .Set { active, .. } => active,
+                            .Toggle { .. } => false,
+                        }
+                        let (updated, command, notice) = studio_queue(
+                            model,
+                            payload,
+                            .Some(.DesiredFadeToBlack { target_active: active }),
+                        )
+                        match command {
+                            .Some(cmd) => studio_step_ok(updated, [cmd], []),
+                            .None => studio_step_refused(updated, [notice ?? "refused".clone()]),
+                        }
+                    }
+                }
+            }
+        }
+        .TransitionKind(kind) => {
+            let next = model.clone()
+            next.transition_panel = model.transition_panel.select_kind(kind)
+            studio_step_ok(next, [], [])
+        }
+        .TransitionPreset(duration_frames) => {
+            let next = model.clone()
+            next.transition_panel = model.transition_panel.select_preset(duration_frames)
+            match model.transition_panel.select_preset(duration_frames).custom_error {
+                .Some(reason) => studio_step_ok(next, [], [reason.clone()]),
+                .None => studio_step_ok(next, [], []),
+            }
+        }
+        .TransitionCustomText(text) => {
+            let next = model.clone()
+            let panel = model.transition_panel.set_custom_text(text)
+            let notice = panel.custom_error.clone()
+            next.transition_panel = panel
+            match notice {
+                .Some(reason) => studio_step_refused(next, [reason.clone()]),
+                .None => studio_step_ok(next, [], []),
+            }
+        }
+        .ManualBegin(kind) => {
+            let gate = studio_gate(model.clone())
+            let mg = ManualTransitionGate.from_control(gate)
+            match mg.start_refusal() {
+                .Some(refusal) => studio_step_refused(model, [switching_refusal_text(refusal).clone()]),
+                .None => {
+                    let next = model.clone()
+                    next.t_bar = TBarDragState.begin(model.t_bar.clone(), kind)
+                    next.manual_pending = true
+                    next.pending_manual_kind = Option.Some(kind)
+                    let from = studio_effective_program(model.clone())
+                    let to = studio_effective_preview(model.clone())
+                    let start = freemix.protocol.ManualTransitionPosition { basis_points: 0 }
+                    let status = freemix.protocol.ManualTransitionStatus.Active {
+                        state: freemix.protocol.ManualTransitionState {
+                            kind,
+                            from: wire_input(from),
+                            to: wire_input(to),
+                            interval_start: start,
+                            position: start,
+                        }
+                    }
+                    next.desired_manual_transition = status
+                    studio_step_ok(next, [], [])
+                }
+            }
+        }
+        .ManualMove { basis_points } => {
+            let clamped = if basis_points > T_BAR_MAX_BASIS_POINTS { T_BAR_MAX_BASIS_POINTS } else { basis_points }
+            let (drag, moved) = t_bar_drag_update(model.t_bar.clone(), clamped)
+            let next = model.clone()
+            next.t_bar = drag
+            match moved {
+                .Some(position) => {
+                    match freemix.protocol.ManualTransitionPosition.new(position) {
+                        .Some(pos) => {
+                            match model.desired_manual_transition {
+                                .Active { state } => {
+                                    next.desired_manual_transition = freemix.protocol.ManualTransitionStatus.Active {
+                                        state: freemix.protocol.ManualTransitionState { position: pos, ..state }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                    studio_step_ok(next, [], [])
+                }
+                .None => studio_step_refused(next, ["no manual transition drag is active".clone()]),
+            }
+        }
+        .ManualRelease { commit } => {
+            let (drag, intents) = t_bar_drag_release(model.t_bar.clone(), commit)
+            let next = model.clone()
+            next.t_bar = drag
+            if commit {
+                next.manual_pending = true
+                studio_step_ok(next, [], [])
+            } else {
+                next.manual_pending = false
+                next.pending_manual_kind = .None
+                next.desired_manual_transition = .Inactive
+                studio_step_ok(next, [], [])
+            }
+        }
+        .ManualCancel => {
+            let next = model.clone()
+            next.t_bar = TBarDragState.idle()
+            next.manual_pending = false
+            next.pending_manual_kind = .None
+            next.desired_manual_transition = .Inactive
+            studio_step_ok(next, [], [])
+        }
+        .OverlayTake { channel, source } => {
+            let gate = OverlayGate.from_control(studio_gate(model.clone()))
+            let result = model.overlay_panel.begin_take(gate, channel, source)
+            studio_finish_overlay(model, result)
+        }
+        .OverlayUpdate { channel, source } => {
+            let gate = OverlayGate.from_control(studio_gate(model.clone()))
+            let result = model.overlay_panel.begin_update(gate, channel, source)
+            studio_finish_overlay(model, result)
+        }
+        .OverlayOff { channel } => {
+            let gate = OverlayGate.from_control(studio_gate(model.clone()))
+            let result = model.overlay_panel.begin_off(gate, channel)
+            studio_finish_overlay(model, result)
+        }
+        .OverlayQueue { channel, source } => {
+            let gate = OverlayGate.from_control(studio_gate(model.clone()))
+            let result = model.overlay_panel.begin_queue(gate, channel, source)
+            studio_finish_overlay(model, result)
+        }
+        .OverlayNext { channel } => {
+            let gate = OverlayGate.from_control(studio_gate(model.clone()))
+            let result = model.overlay_panel.begin_next(gate, channel)
+            studio_finish_overlay(model, result)
+        }
+        .OverlayCycleTransition { channel, duration_frames } => {
+            let gate = OverlayGate.from_control(studio_gate(model.clone()))
+            let result = model.overlay_panel.begin_cycle_transition(gate, channel, duration_frames)
+            match result.refusal {
+                .Some(refusal) => studio_step_refused(model, [overlay_refusal_text(refusal).clone()]),
+                .None => match result.intent {
+                    .Some(intent) => {
+                        let next = model.clone()
+                        next.overlay_panel = result.panel.apply_local_cycle(intent)
+                        studio_step_ok(next, [], [])
+                    }
+                    .None => studio_step_ok(model, [], []),
+                }
+            }
+        }
+        .OverlayCyclePosition { channel } => {
+            let gate = OverlayGate.from_control(studio_gate(model.clone()))
+            let result = model.overlay_panel.begin_cycle_position(gate, channel)
+            match result.refusal {
+                .Some(refusal) => studio_step_refused(model, [overlay_refusal_text(refusal).clone()]),
+                .None => match result.intent {
+                    .Some(intent) => {
+                        let next = model.clone()
+                        next.overlay_panel = result.panel.apply_local_cycle(intent)
+                        studio_step_ok(next, [], [])
+                    }
+                    .None => studio_step_ok(model, [], []),
+                }
+            }
+        }
+        .OverlayCycleBorder { channel } => {
+            let gate = OverlayGate.from_control(studio_gate(model.clone()))
+            let result = model.overlay_panel.begin_cycle_border(gate, channel)
+            match result.refusal {
+                .Some(refusal) => studio_step_refused(model, [overlay_refusal_text(refusal).clone()]),
+                .None => match result.intent {
+                    .Some(intent) => {
+                        let next = model.clone()
+                        next.overlay_panel = result.panel.apply_local_cycle(intent)
+                        studio_step_ok(next, [], [])
+                    }
+                    .None => studio_step_ok(model, [], []),
+                },
+            }
+        }
+        .OverlayRejectPending { channel } => {
+            let next = model.clone()
+            next.overlay_panel = model.overlay_panel.reject_pending(channel)
+            studio_step_ok(next, [], [])
+        }
+        .CommandResult(result) => {
+            let applied = apply_command_result(model, result, model.last_tick_ms ?? 0)
+            UiStep {
+                model: applied.model,
+                commands: [],
+                notices: applied.notices,
+                refused: false,
+            }
+        }
+        .TitleObserve(snapshot) => {
+            let next = model.clone()
+            next.titles = title_workflow_observe(model.titles.clone(), snapshot)
+            studio_step_ok(next, [], [])
+        }
+        .TitleSetInput { title, field, text } => {
+            match title_workflow_index(model.titles.clone(), title) {
+                .None => studio_step_refused(model, ["unknown title".clone()]),
+                .Some(index) => {
+                    let draft = model.titles.drafts[index].clone()
+                    let updated = title_draft_set_input(draft, field, text)
+                    studio_update_title_draft(model, title, updated, [], false)
+                }
+            }
+        }
+        .TitleSetLayout { title, layout } => {
+            match title_workflow_index(model.titles.clone(), title) {
+                .None => studio_step_refused(model, ["unknown title".clone()]),
+                .Some(index) => {
+                    let draft = model.titles.drafts[index].clone()
+                    let updated = title_draft_set_layout(draft, layout)
+                    studio_update_title_draft(model, title, updated, [], false)
+                }
+            }
+        }
+        .TitleRequestUpdate { title, operation } => {
+            match title_workflow_index(model.titles.clone(), title) {
+                .None => studio_step_refused(model, ["unknown title".clone()]),
+                .Some(index) => {
+                    let draft = model.titles.drafts[index].clone()
+                    match title_draft_request_update(draft, operation) {
+                        .Ok((updated, _command)) => {
+                            studio_update_title_draft(model, title, Result.Ok(updated), [], false)
+                        }
+                        .Err(err) => {
+                            let reason = title_draft_error_text(err)
+                            studio_step_refused(model, [reason.clone()])
+                        }
+                    }
+                }
+            }
+        }
+        .TitleReply { request_id, reply } => {
+            match title_workflow_apply_reply(model.titles.clone(), request_id, reply) {
+                .Ok((titles, outcome)) => {
+                    let next = model.clone()
+                    next.titles = titles
+                    let notices: Vec<str> = match outcome {
+                        .Applied => [],
+                        .Conflict => ["title edit conflict: choose keep mine or reload theirs".clone()],
+                        .Rejected => ["title edit rejected".clone()],
+                    }
+                    studio_step_ok(next, [], notices)
+                }
+                .Err(err) => studio_step_refused(model, [title_draft_error_text(err).clone()]),
+            }
+        }
+        .TitleKeepMine(title) => {
+            match title_workflow_index(model.titles.clone(), title) {
+                .None => studio_step_refused(model, ["unknown title".clone()]),
+                .Some(index) => {
+                    let draft = model.titles.drafts[index].clone()
+                    let updated = title_draft_keep_mine(draft)
+                    studio_update_title_draft(model, title, updated, [], false)
+                }
+            }
+        }
+        .TitleReloadTheirs(title) => {
+            match title_workflow_index(model.titles.clone(), title) {
+                .None => studio_step_refused(model, ["unknown title".clone()]),
+                .Some(index) => {
+                    let draft = model.titles.drafts[index].clone()
+                    let updated = title_draft_reload_theirs(draft)
+                    studio_update_title_draft(model, title, updated, [], false)
+                }
+            }
+        }
+        .MixerGain { input, gain_millidb } => {
+            match mixer_set_strip_gain(model.mixer.clone(), input, gain_millidb) {
+                .None => studio_step_refused(model, ["unknown mixer strip".clone()]),
+                .Some(mixer) => {
+                    let next = model.clone()
+                    next.mixer = mixer
+                    studio_step_ok(next, [], [])
+                }
+            }
+        }
+        .MixerFader { input, permille } => {
+            match mixer_set_strip_fader(model.mixer.clone(), input, permille) {
+                .None => studio_step_refused(model, ["unknown mixer strip".clone()]),
+                .Some(mixer) => {
+                    let next = model.clone()
+                    next.mixer = mixer
+                    studio_step_ok(next, [], [])
+                }
+            }
+        }
+        .MixerMute(input) => {
+            match mixer_toggle_strip_mute(model.mixer.clone(), input) {
+                .None => studio_step_refused(model, ["unknown mixer strip".clone()]),
+                .Some(mixer) => {
+                    let next = model.clone()
+                    next.mixer = mixer
+                    studio_step_ok(next, [], [])
+                }
+            }
+        }
+        .MixerSolo(input) => {
+            match mixer_toggle_strip_solo(model.mixer.clone(), input) {
+                .None => studio_step_refused(model, ["unknown mixer strip".clone()]),
+                .Some(mixer) => {
+                    let next = model.clone()
+                    next.mixer = mixer
+                    studio_step_ok(next, [], [])
+                }
+            }
+        }
+        .MixerSoloSafe(input) => {
+            match mixer_toggle_strip_solo_safe(model.mixer.clone(), input) {
+                .None => studio_step_refused(model, ["unknown mixer strip".clone()]),
+                .Some(mixer) => {
+                    let next = model.clone()
+                    next.mixer = mixer
+                    studio_step_ok(next, [], [])
+                }
+            }
+        }
+        .MixerAfv(input) => {
+            match mixer_toggle_strip_afv(model.mixer.clone(), input) {
+                .None => studio_step_refused(model, ["unknown mixer strip".clone()]),
+                .Some(mixer) => {
+                    let next = model.clone()
+                    next.mixer = mixer
+                    studio_step_ok(next, [], [])
+                }
+            }
+        }
+        .MixerSoloMode(mode) => {
+            let next = model.clone()
+            next.mixer = mixer_set_solo_mode(model.mixer.clone(), mode)
+            studio_step_ok(next, [], [])
+        }
+        .GradeParam { param, value } => match grade_set_param(model.grade.clone(), param, value) {
+            .Ok(grade) => {
+                let next = model.clone()
+                next.grade = grade
+                studio_step_ok(next, [], [])
+            }
+            .Err(err) => studio_step_refused(model, [grade_error_text(err).clone()]),
+        },
+        .GradePreset(id) => match grade_apply_preset(model.grade.clone(), id) {
+            .Ok(grade) => {
+                let next = model.clone()
+                next.grade = grade
+                studio_step_ok(next, [], [])
+            }
+            .Err(err) => studio_step_refused(model, [grade_error_text(err).clone()]),
+        },
+        .GradeResetSection(section) => match grade_reset_section(model.grade.clone(), section) {
+            .Ok(grade) => {
+                let next = model.clone()
+                next.grade = grade
+                studio_step_ok(next, [], [])
+            }
+            .Err(err) => studio_step_refused(model, [grade_error_text(err).clone()]),
+        },
+        .GradeBypass(bypass) => match grade_set_bypass(model.grade.clone(), bypass) {
+            .Ok(grade) => {
+                let next = model.clone()
+                next.grade = grade
+                studio_step_ok(next, [], [])
+            }
+            .Err(err) => studio_step_refused(model, [grade_error_text(err).clone()]),
+        },
+        .GradeUndo => match grade_undo(model.grade.clone()) {
+            .Ok(grade) => {
+                let next = model.clone()
+                next.grade = grade
+                studio_step_ok(next, [], [])
+            }
+            .Err(err) => studio_step_refused(model, [grade_error_text(err).clone()]),
+        },
+        .GradeRedo => match grade_redo(model.grade.clone()) {
+            .Ok(grade) => {
+                let next = model.clone()
+                next.grade = grade
+                studio_step_ok(next, [], [])
+            }
+            .Err(err) => studio_step_refused(model, [grade_error_text(err).clone()]),
+        },
+        .ReplaySpeed(speed) => {
+            let next = model.clone()
+            next.replay_speed = speed
+            studio_step_ok(next, [], [])
+        }
+        .ReplayDeck(deck) => {
+            let next = model.clone()
+            next.replay_deck = deck
+            studio_step_ok(next, [], [])
+        }
+        .ReplayMarkIn(frame) => {
+            let next = model.clone()
+            next.replay_marks = replay_mark_in(model.replay_marks.clone(), frame)
+            studio_step_ok(next, [], [])
+        }
+        .ReplayMarkOut(frame) => {
+            let next = model.clone()
+            next.replay_marks = replay_mark_out(model.replay_marks.clone(), frame)
+            studio_step_ok(next, [], [])
+        }
+        .ReplayName(name) => {
+            let next = model.clone()
+            let marks = model.replay_marks.clone()
+            next.replay_marks = ReplayMarkState { event_name: name.clone(), ..marks }
+            studio_step_ok(next, [], [])
+        }
+        .ReplayJog { direction, now_ms } => {
+            let (jog, _frames) = jog_acceleration_step(model.replay_jog.clone(), direction, now_ms)
+            let next = model.clone()
+            next.replay_jog = jog
+            studio_step_ok(next, [], [])
+        }
+        .ReplayShuttle(slider_permille) => {
+            let next = model.clone()
+            next.replay_shuttle_milli = shuttle_rate_milli(slider_permille)
+            studio_step_ok(next, [], [])
+        }
+        .ReelNew { event } => {
+            match reel_new_from_event(model.reels.clone(), event) {
+                .None => studio_step_refused(model, ["no free reel id or event has no recorded angle".clone()]),
+                .Some((status, operation)) => {
+                    let next = model.clone()
+                    let reels = next.reels.clone()
+                    reels.push(status)
+                    next.reels = reels
+                    let (updated, command, notice) = studio_queue(
+                        next,
+                        freemix.protocol.CommandPayload.Reel { operation },
+                        .None,
+                    )
+                    match command {
+                        .Some(cmd) => studio_step_ok(updated, [cmd], []),
+                        .None => studio_step_refused(updated, [notice ?? "refused".clone()]),
+                    }
+                }
+            }
+        }
+        .TransportObserve { state, position_ms, duration_ms } => {
+            let next = model.clone()
+            next.transport = model.transport.observe(state, position_ms, duration_ms)
+            studio_step_ok(next, [], [])
+        }
+        .TransportDragBegin => {
+            let next = model.clone()
+            next.transport = model.transport.begin_seek_drag()
+            studio_step_ok(next, [], [])
+        }
+        .TransportDragTo(permille) => {
+            let next = model.clone()
+            next.transport = model.transport.drag_to_permille(permille)
+            studio_step_ok(next, [], [])
+        }
+        .TransportDragRelease => {
+            let (transport, seek) = model.transport.release_seek_drag()
+            let next = model.clone()
+            next.transport = transport
+            let notices: Vec<str> = []
+            match seek {
+                .Some(intent) => notices.push("seek ${intent.position_ms} ms".clone()),
+                .None => {}
+            }
+            studio_step_ok(next, [], notices)
+        }
+        .TransportDragCancel => {
+            let next = model.clone()
+            next.transport = model.transport.cancel_seek_drag()
+            studio_step_ok(next, [], [])
+        }
+        .TransportSpeed(speed) => match model.transport.set_speed(speed) {
+            .None => studio_step_refused(model, ["media speed is out of range".clone()]),
+            .Some(transport) => {
+                let next = model.clone()
+                next.transport = transport
+                studio_step_ok(next, [], [])
+            }
+        },
+        .PlaylistAddRow { id, name, duration_frames } => {
+            let next = model.clone()
+            let playlist = model.playlist.clone()
+            let rows = playlist.rows.clone()
+            rows.push(PlaylistRow.new(id, name, duration_frames))
+            next.playlist = playlist_refresh_statuses(PlaylistPanelState { rows, ..playlist })
+            studio_step_ok(next, [], [])
+        }
+        .PlaylistLoop => {
+            let next = model.clone()
+            let playlist = model.playlist.clone()
+            next.playlist = playlist_refresh_statuses(PlaylistPanelState {
+                loop_mode: playlist_loop_cycle(playlist.loop_mode),
+                ..playlist
+            })
+            studio_step_ok(next, [], [])
+        }
+        .PlaylistStart { from } => studio_queue_playlist(model, PlaylistPanelIntent.Start { from }),
+        .PlaylistStop => studio_queue_playlist(model, PlaylistPanelIntent.Stop),
+        .PlaylistPauseResume => {
+            let intent = playlist_transport_pause_intent(model.playlist.clone())
+            studio_queue_playlist(model, intent)
+        }
+        .PlaylistNext => studio_queue_playlist(model, PlaylistPanelIntent.Next),
+        .PlaylistPrevious => studio_queue_playlist(model, PlaylistPanelIntent.Previous),
+        .PlaylistRowTake(row_id) => {
+            match playlist_row_take(model.playlist.clone(), row_id, .None) {
+                .Err(reason) => studio_step_refused(model, [reason.clone()]),
+                .Ok(intent) => studio_queue_playlist(model, intent),
+            }
+        }
+        .DockToggle(panel) => {
+            let next = model.clone()
+            next.workspace = dock_toggle_panel(model.workspace.clone(), panel)
+            studio_step_ok(next, [], [])
+        }
+        .DockActivate(panel) => match dock_activate_tab(model.workspace.clone(), panel) {
+            .Err(_) => studio_step_refused(model, ["panel is not visible".clone()]),
+            .Ok(workspace) => {
+                let next = model.clone()
+                next.workspace = workspace
+                studio_step_ok(next, [], [])
+            }
+        },
+        .DockMove { panel, side } => match dock_move_panel(model.workspace.clone(), panel, side) {
+            .Err(_) => studio_step_refused(model, ["dock move refused".clone()]),
+            .Ok(workspace) => {
+                let next = model.clone()
+                next.workspace = workspace
+                studio_step_ok(next, [], [])
+            }
+        },
+        .DockReset => {
+            let next = model.clone()
+            next.workspace = DockWorkspace.new_default()
+            studio_step_ok(next, [], [])
+        }
+        .SelectClick { id, shift, toggle } => {
+            let next = model.clone()
+            let order = studio_input_ids(model.clone())
+            let mods = SelectionModifiers { shift, toggle }
+            next.selection = selection_click(model.selection.clone(), id, mods, order)
+            studio_step_ok(next, [], [])
+        }
+        .SelectClear => {
+            let next = model.clone()
+            next.selection = SelectionSet.empty()
+            studio_step_ok(next, [], [])
+        }
+        .Toast { kind, message, detail } => {
+            let now = model.last_tick_ms ?? 0
+            let (queue, _id) = toast_push(model.toasts.clone(), kind, message, detail, now)
+            let next = model.clone()
+            next.toasts = queue
+            studio_step_ok(next, [], [])
+        }
+        .ToastDismiss(id) => {
+            let (queue, _removed) = toast_dismiss(model.toasts.clone(), id)
+            let next = model.clone()
+            next.toasts = queue
+            studio_step_ok(next, [], [])
+        }
+        .ShortcutBind { binding } => match shortcut_bind(model.shortcuts.clone(), binding) {
+            .Ok(map) => {
+                let next = model.clone()
+                next.shortcuts = map
+                studio_step_ok(next, [], [])
+            }
+            .Err(err) => {
+                let reason = match err {
+                    .InvalidKey => "invalid shortcut key".clone(),
+                    .Conflict { existing_id } => "shortcut conflicts with ${existing_id}".clone(),
+                }
+                studio_step_refused(model, [reason.clone()])
+            }
+        },
+        .ShortcutUnbind(id) => {
+            let next = model.clone()
+            next.shortcuts = shortcut_unbind(model.shortcuts.clone(), id)
+            studio_step_ok(next, [], [])
+        }
+        .AppearanceScale(percent) => {
+            let next = model.clone()
+            next.appearance = model.appearance.with_scale(percent)
+            studio_step_ok(next, [], [])
+        }
+        .AppearanceContrast(high) => {
+            let next = model.clone()
+            let base = model.appearance.clone()
+            next.appearance = UiAppearance { high_contrast: high, ..base }
+            studio_step_ok(next, [], [])
+        }
+        .AppearanceStepScale(larger) => {
+            let next = model.clone()
+            let stepped = model.appearance.stepped_scale(larger)
+            next.appearance = model.appearance.with_scale(stepped.to_i64())
+            studio_step_ok(next, [], [])
+        }
+        .CueAddRow { id, name, duration_frames } => {
+            let next = model.clone()
+            next.cues = cue_panel_add_row(model.cues.clone(), id, name, duration_frames)
+            studio_step_ok(next, [], [])
+        }
+        .CueSelect(id) => match cue_panel_select(model.cues.clone(), id) {
+            .Err(reason) => studio_step_refused(model, [reason.clone()]),
+            .Ok(cues) => {
+                let next = model.clone()
+                next.cues = cues
+                studio_step_ok(next, [], [])
+            }
+        },
+        .CueGo => {
+            let (cues, _result) = cue_panel_go(model.cues.clone())
+            let next = model.clone()
+            next.cues = cues
+            studio_step_ok(next, [], [])
+        }
+        .CueGoTo(id) => {
+            let (cues, result) = cue_panel_go_to(model.cues.clone(), id)
+            match result {
+                .None => studio_step_refused(model, ["unknown cue".clone()]),
+                .Some(_) => {
+                    let next = model.clone()
+                    next.cues = cues
+                    studio_step_ok(next, [], [])
+                }
+            }
+        }
+        .CueReset => {
+            let next = model.clone()
+            next.cues = cue_panel_reset(model.cues.clone())
+            studio_step_ok(next, [], [])
+        }
+        .RecordStart(slot) => studio_queue_record(model, slot, true),
+        .RecordStop(slot) => studio_queue_record(model, slot, false),
+        .StreamStart(target) => studio_queue_stream(model, target, true),
+        .StreamStop(target) => studio_queue_stream(model, target, false),
+    }
+}
+
+fn studio_finish_overlay(model: StudioModel, result: OverlayRequestResult) -> UiStep {
+    match result.refusal {
+        .Some(refusal) => studio_step_refused(model, [overlay_refusal_text(refusal).clone()]),
+        .None => {
+            let next = model.clone()
+            next.overlay_panel = result.panel.clone()
+            match result.intent {
+                .None => studio_step_ok(next, [], []),
+                .Some(intent) => {
+                    match overlay_intent_payload(result.panel.clone(), intent) {
+                        .None => {
+                            // Queue/cycle intents are local-only UI state and
+                            // have no protocol payload in this baseline.
+                            studio_step_ok(next, [], [])
+                        }
+                        .Some(payload) => {
+                            let optimistic: Option<OptimisticChange> = match intent {
+                                .TakeOverlay { channel, source } => Option.Some(OptimisticChange.OverlayActive {
+                                    channel,
+                                    source: Option.Some(source),
+                                    active: true,
+                                }),
+                                .UpdateOverlay { channel, source } => Option.Some(OptimisticChange.OverlayActive {
+                                    channel,
+                                    source: Option.Some(source),
+                                    active: true,
+                                }),
+                                .OverlayOff { channel } => Option.Some(OptimisticChange.OverlayActive {
+                                    channel,
+                                    source: .None,
+                                    active: false,
+                                }),
+                                .TakeNextOverlay { channel } => Option.Some(OptimisticChange.OverlayActive {
+                                    channel,
+                                    source: .None,
+                                    active: true,
+                                }),
+                                _ => Option.None,
+                            }
+                            let (updated, command, notice) = studio_queue(next, payload, optimistic)
+                            match command {
+                                .Some(cmd) => studio_step_ok(updated, [cmd], []),
+                                .None => studio_step_refused(updated, [notice ?? "refused".clone()]),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn studio_queue_playlist(model: StudioModel, intent: PlaylistPanelIntent) -> UiStep {
+    let payload = playlist_intent_payload(intent)
+    let (updated, command, notice) = studio_queue(model, payload, .None)
+    match command {
+        .Some(cmd) => studio_step_ok(updated, [cmd], []),
+        .None => studio_step_refused(updated, [notice ?? "refused".clone()]),
+    }
+}
+
+fn studio_queue_record(model: StudioModel, slot: u8, active: bool) -> UiStep {
+    if slot < 1 || slot > 2 {
+        return studio_step_refused(model, ["recorder slot must be 1 or 2".clone()])
+    }
+    let recorder = freemix.protocol.WireRecorderSlot { value: slot }
+    let payload = if active {
+        freemix.protocol.CommandPayload.RecordStart { recorder }
+    } else {
+        freemix.protocol.CommandPayload.RecordStop { recorder }
+    }
+    let (updated, command, notice) = studio_queue(model.clone(), payload, .None)
+    match command {
+        .Some(cmd) => {
+            let next = updated.clone()
+            let recordings: Vec<UiRecordingView> = Vec.with_capacity(next.recordings.len() + 1)
+            let replaced = false
+            for entry in next.recordings.clone() {
+                if entry.slot == slot {
+                    recordings.push(UiRecordingView { slot, desired_active: active })
+                    replaced = true
+                } else {
+                    recordings.push(entry.clone())
+                }
+            }
+            if !replaced {
+                recordings.push(UiRecordingView { slot, desired_active: active })
+            }
+            next.recordings = recordings
+            studio_step_ok(next, [cmd], [])
+        }
+        .None => studio_step_refused(updated, [notice ?? "refused".clone()]),
+    }
+}
+
+fn studio_queue_stream(model: StudioModel, target: u32, running: bool) -> UiStep {
+    let wire = match freemix.protocol.WireStreamTargetId.new(target.to_u64()) {
+        .Some(id) => id,
+        .None => return studio_step_refused(model, ["stream target must be nonzero".clone()]),
+    }
+    let payload = if running {
+        freemix.protocol.CommandPayload.StreamStart { target: wire }
+    } else {
+        freemix.protocol.CommandPayload.StreamStop { target: wire }
+    }
+    let (updated, command, notice) = studio_queue(model.clone(), payload, .None)
+    match command {
+        .Some(cmd) => {
+            let next = updated.clone()
+            let streams: Vec<UiStreamView> = Vec_with_capacity_fix(next.streams.len() + 1)
+            let replaced = false
+            for entry in next.streams.clone() {
+                if entry.target == target {
+                    streams.push(UiStreamView { target, desired_running: running })
+                    replaced = true
+                } else {
+                    streams.push(entry.clone())
+                }
+            }
+            if !replaced {
+                streams.push(UiStreamView { target, desired_running: running })
+            }
+            next.streams = streams
+            studio_step_ok(next, [cmd], [])
+        }
+        .None => studio_step_refused(updated, [notice ?? "refused".clone()]),
+    }
+}
+
+fn Vec_with_capacity_fix(n: u64) -> Vec<UiStreamView> {
+    Vec.with_capacity(n)
+}
+
+fn title_draft_error_text(err: TitleDraftError) -> str {
+    match err {
+        .UnknownTitle => "unknown title",
+        .UnknownField => "unknown title field",
+        .InvalidNumber => "enter a number",
+        .InvalidColor => "enter a #RRGGBB or #RRGGBBAA color",
+        .EmptyImage => "enter an image asset",
+        .TextTooLong => "text is too long",
+        .ImageTooLong => "image asset name is too long",
+        .TypeMismatch { .. } => "the value type does not match the field",
+        .FieldRemoved => "the field no longer exists",
+        .Pending => "wait for the pending title command",
+        .Stale => "the title changed on the server; resolve the conflict",
+        .InvalidDraft => "fix the invalid draft before submitting",
+        .NothingToSubmit => "there are no changes to submit",
+        .InvalidTakeChannel => "overlay channel must be 1..=8",
+        .InvalidLayout => "layout is out of bounds",
+    }
+}
+
+fn grade_error_text(err: GradePanelError) -> str {
+    match err {
+        .Invalid => "grade value is out of bounds",
+        .NothingToUndo => "nothing to undo",
+        .NothingToRedo => "nothing to redo",
+        .GestureActive => "finish the current grade drag first",
+        .NoGesture => "no grade drag is active",
+        .EmptyClipboard => "nothing copied",
+        .EmptySlot(_) => "compare slot is empty",
+        .UnknownPreset => "unknown grade preset",
+    }
+}
+
+/// Convenience: edit history availability from the root state.
+pub fn studio_edit_history_availability(model: StudioModel) -> EditHistoryAvailability {
+    edit_history_availability(studio_gate(model.clone()), model.edit_locks_project, model.edit_history)
+}

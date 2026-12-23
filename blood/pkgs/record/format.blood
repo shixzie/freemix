@@ -1,0 +1,226 @@
+namespace freemix.record
+
+/// Frame-record file magic (`FMRC`), matching fm-record's crash-safe spool format.
+pub const RECORD_FRAME_MAGIC: u32 = 0x464D_5243
+/// Frame header length in bytes (magic, version, kind, reserved, len, crc, header crc).
+pub const RECORD_FRAME_HEADER_BYTES: u64 = 24
+/// Frame record format version.
+pub const RECORD_FRAME_VERSION: u8 = 1
+/// Manifest file name in a coordinator spool directory.
+pub const MANIFEST_NAME: str = "manifest.fmr"
+
+/// Frame record kinds (audio/video/timed/discontinuity and manifest records).
+pub const RECORD_KIND_AUDIO: u8 = 1
+pub const RECORD_KIND_VIDEO: u8 = 2
+pub const RECORD_KIND_TIMED: u8 = 3
+pub const RECORD_KIND_DISCONTINUITY: u8 = 4
+pub const RECORD_KIND_START: u8 = 16
+pub const RECORD_KIND_STOP: u8 = 17
+pub const RECORD_KIND_SEGMENT_OPEN: u8 = 18
+pub const RECORD_KIND_SEGMENT_CLOSE: u8 = 19
+
+/// Encodes one length-delimited, CRC32-protected frame record.
+pub fn encode_record_frame(kind: u8, payload: [u8]) -> Vec<u8> fails { RecError } {
+    if kind == 0 {
+        fail RecError.InvalidConfig { detail: "record frame kind 0 is reserved" }
+    }
+    if payload.len() > MAX_RECORD_PAYLOAD {
+        fail RecError.SizeLimit { requested: payload.len(), limit: MAX_RECORD_PAYLOAD }
+    }
+    let out = std.bytes.Bytes.with_capacity(RECORD_FRAME_HEADER_BYTES + payload.len())
+    out.push_bytes(b"FMRC")
+    out.push_byte(RECORD_FRAME_VERSION)
+    out.push_byte(kind)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_u64_le(payload.len())
+    out.push_u32_le(crc32(payload))
+    let header_crc = crc32(out.view_of())
+    out.push_u32_le(header_crc)
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// One successfully scanned frame record.
+@derive(Eq, Show)
+pub struct ScannedRecord {
+    pub kind: u8
+    pub offset: u64
+    pub payload: Vec<u8>
+}
+
+/// Result of scanning a stream of frame records.
+@derive(Eq, Show)
+pub struct RecordScan {
+    pub frames: Vec<ScannedRecord>
+    pub valid_bytes: u64
+    pub truncated_bytes: u64
+    pub corrupt: bool
+}
+
+/// Scans records, separating a torn trailing record from checksum corruption.
+pub fn scan_record_frames(bytes: [u8]) -> RecordScan {
+    let frames: Vec<ScannedRecord> = []
+    let valid_bytes: u64 = 0
+    let truncated_bytes: u64 = 0
+    let corrupt: bool = false
+    let total = bytes.len()
+    let offset: u64 = 0
+    while offset < total {
+        let remaining = total - offset
+        if remaining < RECORD_FRAME_HEADER_BYTES {
+            truncated_bytes = remaining
+            break
+        }
+        if !std.bytes.eq(bytes[offset..offset + 4], b"FMRC") {
+            corrupt = true
+            truncated_bytes = remaining
+            break
+        }
+        if bytes[offset + 4] != RECORD_FRAME_VERSION {
+            corrupt = true
+            truncated_bytes = remaining
+            break
+        }
+        let header_crc = std.bytes.load_u32_le(bytes, offset + 20)
+        if crc32(bytes[offset..offset + 20]) != header_crc {
+            corrupt = true
+            truncated_bytes = remaining
+            break
+        }
+        let kind = bytes[offset + 5]
+        let payload_len = std.bytes.load_u64_le(bytes, offset + 8)
+        if payload_len > MAX_RECORD_PAYLOAD {
+            corrupt = true
+            truncated_bytes = remaining
+            break
+        }
+        let body_at = offset + RECORD_FRAME_HEADER_BYTES
+        if payload_len > total - body_at {
+            truncated_bytes = remaining
+            break
+        }
+        let payload_crc = std.bytes.load_u32_le(bytes, offset + 16)
+        let payload = bytes[body_at..body_at + payload_len]
+        if crc32(payload) != payload_crc {
+            corrupt = true
+            truncated_bytes = remaining
+            break
+        }
+        frames.push(ScannedRecord { kind, offset, payload: payload.to_vec() })
+        offset = body_at + payload_len
+        valid_bytes = offset
+    }
+    RecordScan { frames, valid_bytes, truncated_bytes, corrupt }
+}
+
+/// Result of truncating torn record records.
+@derive(Eq, Show)
+pub struct RecordRepair {
+    pub repaired: Vec<u8>
+    pub valid_bytes: u64
+    pub truncated_bytes: u64
+    pub corrupt: bool
+}
+
+/// Truncates a torn trailing partial record, preserving checksum-corruption reporting.
+pub fn repair_record_frames(bytes: [u8]) -> RecordRepair {
+    let scan = scan_record_frames(bytes)
+    let repaired = bytes[0..scan.valid_bytes].to_vec()
+    RecordRepair {
+        repaired,
+        valid_bytes: scan.valid_bytes,
+        truncated_bytes: scan.truncated_bytes,
+        corrupt: scan.corrupt,
+    }
+}
+
+/// Canonical coordinator spool segment name: `segment-<20-digit index>.fms`.
+pub fn coordinator_segment_name(index: u64) -> str {
+    "segment-${zero_padded(index, 20)}.fms"
+}
+
+/// Parses only the exact canonical coordinator segment name (rejecting aliases).
+pub fn parse_coordinator_segment_name(name: str) -> Option<u64> {
+    if name.len() != 32 {
+        return .None
+    }
+    if !name.starts_with("segment-") || !name.ends_with(".fms") {
+        return .None
+    }
+    let bytes: [u8] = name
+    let i: u64 = 8
+    while i < 28 {
+        if bytes[i] < 48 || bytes[i] > 57 { return .None }
+        i += 1
+    }
+    let digits: str = name[8..28].clone()
+    let value = try { std.num.parse_u64(digits)? } catch { _ => return .None }
+    if coordinator_segment_name(value) != name { return .None }
+    .Some(value)
+}
+
+/// Session segment file name: `<name>-NNNN.<ext>`, or bare `<name>.<ext>` for segment 1.
+pub fn session_segment_name(name: str, index: u64, format: RecFormat, bare_first: bool) -> str fails { RecError } {
+    validate_session_name(name)?
+    if index < 1 || index > MAX_SESSION_SEGMENTS {
+        fail RecError.InvalidConfig { detail: "segment index must be 1..=9999" }
+    }
+    let ext = format.extension()
+    if bare_first && index == 1 {
+        "${name}.${ext}"
+    } else {
+        "${name}-${zero_padded(index, 4)}.${ext}"
+    }
+}
+
+/// Parses a session segment name according to the session config naming rules.
+pub fn parse_session_segment_name(file_name: str, name: str, format: RecFormat, bare_first: bool) -> Option<u64> {
+    let ext = format.extension()
+    if bare_first && file_name == "${name}.${ext}" {
+        return .Some(1)
+    }
+    let prefix = "${name}-"
+    let suffix = ".${ext}"
+    if !file_name.starts_with(prefix) || !file_name.ends_with(suffix) {
+        return .None
+    }
+    let expected_len = prefix.len() + 4 + suffix.len()
+    if file_name.len() != expected_len {
+        return .None
+    }
+    let bytes: [u8] = file_name
+    let start = prefix.len()
+    let i: u64 = 0
+    while i < 4 {
+        let b = bytes[start + i]
+        if b < 48 || b > 57 { return .None }
+        i += 1
+    }
+    let digits: str = file_name[start..start + 4].clone()
+    let value = try { std.num.parse_u64(digits)? } catch { _ => return .None }
+    if value < 1 || value > MAX_SESSION_SEGMENTS { return .None }
+    let canonical = try { session_segment_name(name, value, format, false)? } catch { _ => return .None }
+    if canonical != file_name { return .None }
+    .Some(value)
+}
+
+/// Session manifest file name: `<name>.fmsession`.
+pub fn session_manifest_name(name: str) -> str {
+    "${name}.fmsession"
+}
+
+/// Advisory lock file name: `.<name>.fmsession.lock`.
+pub fn session_lock_name(name: str) -> str {
+    ".${name}.fmsession.lock"
+}
+
+/// Track WAV rollover file name: `<stem>-NNNN.wav`.
+pub fn track_rollover_name(stem: str, index: u64) -> str {
+    "${stem}-${zero_padded(index, 4)}.wav"
+}
+
+/// Frame alignment in bytes for raw PCM metadata: samples are whole frames.
+pub fn pcm_frame_align(bits_per_sample: u64, channels: u64) -> u64 {
+    (bits_per_sample / 8) * channels
+}

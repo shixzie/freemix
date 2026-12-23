@@ -1,0 +1,409 @@
+namespace freemix.audio
+
+priv fn zeros_f32(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+
+priv fn close(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn ids1(id: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(1)
+    v.push(id)
+    v
+}
+
+priv fn constant_input(frames: u64, l: f32, r: f32) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(frames * 2)
+    for _ in 0..frames {
+        v.push(l)
+        v.push(r)
+    }
+    v
+}
+
+test "unity strip routes to master and monitor and meters peak/rms" {
+    let state = MixerState.new(48_000)?
+    let _ = MixerState.add_strip(mut state, 1)?
+    let input: Vec<f32> = []
+    // 4 frames stereo
+    input.push(1.0)
+    input.push(0.5)
+    input.push(0.5)
+    input.push(0.25)
+    input.push(0.0)
+    input.push(0.0)
+    input.push(0.25)
+    input.push(0.5)
+    let bus = zeros_f32(8 * 8)
+    let dest = zeros_f32(0)
+    let mon = zeros_f32(8)
+    let report = mix_block(mut state, 4, ids1(1), input, mut bus, mut dest, mut mon)?
+    assert report.frames == 4
+    assert report.strips_present == 1
+    assert report.strips_audible == 1
+    assert !report.any_solo
+    assert state.blocks_processed == 1
+    for i in 0..8 {
+        assert close(bus[i], input[i], 0.000_001)
+        assert close(mon[i], input[i], 0.000_001)
+    }
+    for b in 1..8 {
+        for i in 0..8 {
+            assert bus[b * 8 + i] == 0.0
+        }
+    }
+    assert close(report.master_peak, 1.0, 0.000_01)
+    let want_rms = std.f32.sqrt(1.875 / 8.0)
+    assert close(report.master_rms, want_rms, 0.000_1)
+    assert close(state.bus_meters[0].peak, 1.0, 0.000_01)
+    assert close(state.bus_meters[0].rms, want_rms, 0.000_1)
+}
+
+test "solo in place gates non-solo non-solo-safe strips but keeps solo-safe" {
+    let state = MixerState.new(48_000)?
+    let _ = MixerState.add_strip(mut state, 1)?
+    let _ = MixerState.add_strip(mut state, 2)?
+    let _ = MixerState.add_strip(mut state, 3)?
+    MixerState.set_strip_solo(mut state, 1, true)?
+    MixerState.set_strip_solo_safe(mut state, 2, true)?
+    // Strip 3 still sends post-fader to aux A: solo must not gate aux sends.
+    MixerState.set_send(mut state, 3, .A, SEND_UNITY)?
+    // Build interleaved input for 3 strips x 2 frames.
+    let data: Vec<f32> = Vec.with_capacity(12)
+    for _ in 0..2 { data.push(1.0); data.push(1.0) }
+    for _ in 0..2 { data.push(2.0); data.push(2.0) }
+    for _ in 0..2 { data.push(3.0); data.push(3.0) }
+    let ids: Vec<u64> = [1u64, 2u64, 3u64].to_vec()
+    let bus = zeros_f32(8 * 4)
+    let dest = zeros_f32(0)
+    let mon = zeros_f32(4)
+    let report = mix_block(mut state, 2, ids, data, mut bus, mut dest, mut mon)?
+    assert report.any_solo
+    assert !report.solo_listen
+    assert report.strips_present == 3
+    assert report.strips_audible == 2
+    for i in 0..4 {
+        // strip 1 (1) + strip 2 (2) = 3; strip 3 (3) silenced
+        assert close(bus[i], 3.0, 0.000_01)
+    }
+    // Aux A index 1 gets strip 3's 3.0.
+    for i in 0..4 {
+        assert close(bus[4 + i], 3.0, 0.000_01)
+    }
+    // Monitor follows master in-place (3.0).
+    for i in 0..4 {
+        assert close(mon[i], 3.0, 0.000_01)
+    }
+}
+
+test "pfl and afl monitor taps soloed strips without gating program" {
+    let state = MixerState.new(48_000)?
+    let _ = MixerState.add_strip(mut state, 1)?
+    let _ = MixerState.add_strip(mut state, 2)?
+    MixerState.set_strip_gain(mut state, 1, -6_000)?
+    MixerState.set_strip_pan(mut state, 1, 1_000)?
+    MixerState.set_strip_solo(mut state, 1, true)?
+    MixerState.set_solo_mode(mut state, .Pfl)
+    let ids: Vec<u64> = [1u64, 2u64].to_vec()
+    let data: Vec<f32> = [1.0f32, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0].to_vec()
+    let bus = zeros_f32(8 * 4)
+    let dest = zeros_f32(0)
+    let mon = zeros_f32(4)
+    let report = mix_block(mut state, 2, ids, data.clone(), mut bus, mut dest, mut mon)?
+    assert report.solo_listen
+    assert report.strips_audible == 2
+    // Program is untouched by PFL solo: strip1 * center pan? gain -6dB changes
+    // strip1 contribution: fader ~0.5012 * pan (l=0.0, r=1.4142) -> l 0, r 0.7088
+    let fader = db_to_linear(-6_000)
+    for f in 0..2 {
+        assert close(bus[f * 2], 2.0, 0.000_1)
+        assert close(bus[f * 2 + 1], 2.0 + fader * 1.414_213_5, 0.001)
+    }
+    // PFL monitor taps strip 1 pre-fader: unity raw input 1.0 both channels.
+    for i in 0..4 { assert close(mon[i], 1.0, 0.000_01) }
+
+    // Now AFL: monitor post-fader strip 1.
+    MixerState.set_solo_mode(mut state, .Afl)
+    let bus2 = zeros_f32(8 * 4)
+    let dest2 = zeros_f32(0)
+    let mon2 = zeros_f32(4)
+    let report2 = mix_block(mut state, 2, ids, data, mut bus2, mut dest2, mut mon2)?
+    assert report2.solo_listen
+    for f in 0..2 {
+        assert close(mon2[f * 2], 0.0, 0.001)
+        assert close(mon2[f * 2 + 1], fader * 1.414_213_5, 0.001)
+    }
+}
+
+test "group bus gain, mute and group solo" {
+    let state = MixerState.new(48_000)?
+    let _ = MixerState.add_strip(mut state, 1)?
+    let _ = MixerState.add_strip(mut state, 2)?
+    let _ = MixerState.add_strip(mut state, 3)?
+    MixerState.add_group(mut state, 10, -6_000)?
+    MixerState.set_strip_group(mut state, 1, 10)?
+    MixerState.set_strip_group(mut state, 2, 10)?
+    assert MixerState.effective_gain_millidb(state, MixerState.get_strip(state, 1) ?? strip_default(1)) == -6_000
+    MixerState.set_group_solo(mut state, 10, true)?
+    let ids: Vec<u64> = [1u64, 2u64, 3u64].to_vec()
+    let data: Vec<f32> = [1.0f32, 1.0, 2.0, 2.0, 4.0, 4.0].to_vec()
+    let bus = zeros_f32(8 * 2)
+    let dest = zeros_f32(0)
+    let mon = zeros_f32(2)
+    let report = mix_block(mut state, 1, ids, data.clone(), mut bus, mut dest, mut mon)?
+    assert report.any_solo
+    assert report.strips_audible == 2
+    let g = db_to_linear(-6_000)
+    for i in 0..2 { assert close(bus[i], (1.0 + 2.0) * g, 0.001) }
+    MixerState.set_group_solo(mut state, 10, false)?
+    MixerState.set_group_mute(mut state, 10, true)?
+    let bus2 = zeros_f32(8 * 2)
+    let dest2 = zeros_f32(0)
+    let mon2 = zeros_f32(2)
+    let _ = mix_block(mut state, 1, ids, data, mut bus2, mut dest2, mut mon2)?
+    // Group muted strips 1,2 silent; strip 3 (4.0) audible.
+    for i in 0..2 { assert close(bus2[i], 4.0, 0.001) }
+}
+
+test "aux sends pre and post fader with bus fader and mute" {
+    let state = MixerState.new(48_000)?
+    let _ = MixerState.add_strip(mut state, 1)?
+    MixerState.set_strip_gain(mut state, 1, -6_000)?
+    MixerState.set_send(mut state, 1, .A, SEND_UNITY)?
+    MixerState.set_send(mut state, 1, .B, StripSend { enabled: true, level_millidb: 0, tap: .PreFader })?
+    let ids = ids1(1)
+    let data: Vec<f32> = constant_input(2, 1.0, 1.0)
+    let bus = zeros_f32(8 * 4)
+    let dest = zeros_f32(0)
+    let mon = zeros_f32(4)
+    let _ = mix_block(mut state, 2, ids, data, mut bus, mut dest, mut mon)?
+    let g = db_to_linear(-6_000)
+    // Master index 0, A index 1 (stereo offset 4), B index 2 (offset 8).
+    for i in 0..4 {
+        assert close(bus[i], g, 0.001)
+        assert close(bus[4 + i], g, 0.001)
+        assert close(bus[8 + i], 1.0, 0.001)
+    }
+    MixerState.set_bus_gain(mut state, .A, -6_000)?
+    MixerState.set_bus_mute(mut state, .B, true)
+    let bus2 = zeros_f32(8 * 4)
+    let dest2 = zeros_f32(0)
+    let mon2 = zeros_f32(4)
+    let _ = mix_block(mut state, 2, ids1(1), data.clone(), mut bus2, mut dest2, mut mon2)?
+    for i in 0..4 {
+        assert close(bus2[4 + i], g * g, 0.001)
+        assert bus2[8 + i] == 0.0
+    }
+}
+
+test "mix-minus destination excludes its strip and validates routing" {
+    let state = MixerState.new(48_000)?
+    let _ = MixerState.add_strip(mut state, 1)?
+    let _ = MixerState.add_strip(mut state, 2)?
+    MixerState.add_destination(mut state, BusDestination { destination: .Device(1), bus: .Master, mix_minus: .Some(1) })?
+    MixerState.add_destination(mut state, BusDestination { destination: .Record(2), bus: .Master, mix_minus: .None })?
+    let ids: Vec<u64> = [1u64, 2u64].to_vec()
+    // 1 frame stereo: strip1 = 1, strip2 = 2
+    let data: Vec<f32> = [1.0f32, 1.0, 2.0, 2.0].to_vec()
+    let bus = zeros_f32(8 * 2)
+    let dest = zeros_f32(2 * 2)
+    let mon = zeros_f32(2)
+    let report = mix_block(mut state, 1, ids, data, mut bus, mut dest, mut mon)?
+    assert report.destinations_rendered == 2
+    assert report.mix_minus_rendered == 1
+    assert close(bus[0], 3.0, 0.000_1)
+    // Device(1) excludes strip 1 -> only strip 2 = 2.0.
+    assert close(dest[0], 2.0, 0.000_1)
+    assert close(dest[1], 2.0, 0.000_1)
+    // Record(2) has no mix-minus -> 3.0.
+    assert close(dest[2], 3.0, 0.000_1)
+    assert close(dest[3], 3.0, 0.000_1)
+    // Removing a strip used as mix-minus source is refused.
+    let refused = try { MixerState.remove_strip(mut state, 1)?; false } catch { AudioMixError.StripInUse { .. } => true, _ => false }
+    assert refused
+    // Self-feedback takes are refused.
+    let self_refused = try { validate_take(.Master, .Bus(.Master))?; false } catch { AudioMixError.SelfFeedback { .. } => true, _ => false }
+    assert self_refused
+    let ok = try { validate_take(.A, .Strip(1))?; true } catch { _ => false }
+    assert ok
+    validate_take(.A, .Bus(.Master))?
+}
+
+test "afv audio-follow-video hides strips and applies gain group" {
+    let state = MixerState.new(48_000)?
+    let _ = MixerState.add_strip(mut state, 1)?
+    let _ = MixerState.add_strip(mut state, 2)?
+    MixerState.set_strip_follow_video(mut state, 1, true)?
+    MixerState.set_strip_follow_video(mut state, 2, true)?
+    MixerState.set_strip_afv_group(mut state, 2, 3)?
+    MixerState.set_afv_group(mut state, 3, false, -6_000)?
+    let ids: Vec<u64> = [1u64, 2u64].to_vec()
+    let data: Vec<f32> = [1.0f32, 1.0, 1.0, 1.0].to_vec()
+    let bus = zeros_f32(8 * 2)
+    let dest = zeros_f32(0)
+    let mon = zeros_f32(2)
+    let r1 = mix_block(mut state, 1, ids, data.clone(), mut bus, mut dest, mut mon)?
+    assert r1.strips_audible == 0
+    assert bus[0] == 0.0
+    // Global video enables strip 1 (no AFV group); group 3 video still off hides strip 2.
+    MixerState.set_video_present(mut state, true)
+    let bus2 = zeros_f32(8 * 2)
+    let dest2 = zeros_f32(0)
+    let mon2 = zeros_f32(2)
+    let r2 = mix_block(mut state, 1, ids, data.clone(), mut bus2, mut dest2, mut mon2)?
+    assert r2.strips_audible == 1
+    assert close(bus2[0], 1.0, 0.000_1)
+    // Enable group 3 video: strip 2 audible with -6 dB trim.
+    MixerState.set_afv_group(mut state, 3, true, -6_000)?
+    let bus3 = zeros_f32(8 * 2)
+    let dest3 = zeros_f32(0)
+    let mon3 = zeros_f32(2)
+    let _ = mix_block(mut state, 1, ids, data, mut bus3, mut dest3, mut mon3)?
+    assert close(bus3[0], 1.0 + db_to_linear(-6_000), 0.001)
+    let bad = try { MixerState.set_strip_afv_group(mut state, 1, 9)?; false } catch { AudioMixError.AfvGroupOutOfRange { .. } => true, _ => false }
+    assert bad
+}
+
+test "meter peak hold and decay ballistics" {
+    let state = MixerState.new(48_000)?
+    let _ = MixerState.add_strip(mut state, 1)?
+    MixerState.set_meter_ballistics(mut state, 500_000, 2)?
+    let ids = ids1(1)
+    let loud: Vec<f32> = [1.0f32, 1.0].to_vec()
+    let quiet: Vec<f32> = [0.0f32, 0.0].to_vec()
+    let bus = zeros_f32(16)
+    let dest = zeros_f32(0)
+    let mon = zeros_f32(2)
+    let _ = mix_block(mut state, 1, ids, loud, mut bus, mut dest, mut mon)?
+    assert close(state.bus_meters[0].peak, 1.0, 0.000_01)
+    assert close(state.bus_meters[0].peak_hold, 1.0, 0.000_01)
+    assert state.bus_meters[0].hold_remaining == 2
+    let b2 = zeros_f32(16)
+    let d2 = zeros_f32(0)
+    let m2 = zeros_f32(2)
+    let _ = mix_block(mut state, 1, ids1(1), quiet.clone(), mut b2, mut d2, mut m2)?
+    assert close(state.bus_meters[0].peak, 0.5, 0.000_01)
+    assert close(state.bus_meters[0].peak_hold, 1.0, 0.000_01)
+    assert state.bus_meters[0].hold_remaining == 1
+    let b3 = zeros_f32(16)
+    let d3 = zeros_f32(0)
+    let m3 = zeros_f32(2)
+    let _ = mix_block(mut state, 1, ids1(1), quiet.clone(), mut b3, mut d3, mut m3)?
+    assert close(state.bus_meters[0].peak, 0.25, 0.000_01)
+    assert close(state.bus_meters[0].peak_hold, 1.0, 0.000_01)
+    assert state.bus_meters[0].hold_remaining == 0
+    let b4 = zeros_f32(16)
+    let d4 = zeros_f32(0)
+    let m4 = zeros_f32(2)
+    let _ = mix_block(mut state, 1, ids1(1), quiet, mut b4, mut d4, mut m4)?
+    assert close(state.bus_meters[0].peak, 0.125, 0.000_01)
+    assert close(state.bus_meters[0].peak_hold, 0.5, 0.000_01)
+    MixerState.reset_meters(mut state)
+    assert state.bus_meters[0].peak == 0.0
+}
+
+test "monitor gain and dim" {
+    let state = MixerState.new(48_000)?
+    let _ = MixerState.add_strip(mut state, 1)?
+    MixerState.set_monitor_gain(mut state, -6_000)?
+    MixerState.set_monitor_dim(mut state, true)
+    let ids = ids1(1)
+    let data: Vec<f32> = [1.0f32, 1.0].to_vec()
+    let bus = zeros_f32(16)
+    let dest = zeros_f32(0)
+    let mon = zeros_f32(2)
+    let _ = mix_block(mut state, 1, ids, data, mut bus, mut dest, mut mon)?
+    let want = db_to_linear(-6_000) * db_to_linear(MONITOR_DIM_MILLIDB)
+    assert close(mon[0], want, 0.000_1)
+    assert close(mon[1], want, 0.000_1)
+    assert close(bus[0], 1.0, 0.000_1)
+}
+
+test "block splitting is deterministic and sample-rate is retained" {
+    let s1 = MixerState.new(44_100)?
+    let s2 = MixerState.new(44_100)?
+    let _ = MixerState.add_strip(mut s1, 1)?
+    let _ = MixerState.add_strip(mut s2, 1)?
+    MixerState.set_strip_gain(mut s1, 1, -3_000)?
+    MixerState.set_strip_gain(mut s2, 1, -3_000)?
+    MixerState.set_strip_pan(mut s1, 1, -250)?
+    MixerState.set_strip_pan(mut s2, 1, -250)?
+    assert s1.sample_rate_hz == 44_100
+    let ids = ids1(1)
+    let data: Vec<f32> = [
+        0.5f32, -0.5, 0.25, 0.75, -0.1, 0.2, 0.9, -0.3,
+    ].to_vec()
+    let whole = zeros_f32(8 * 8)
+    let dest = zeros_f32(0)
+    let mon = zeros_f32(8)
+    let _ = mix_block(mut s1, 4, ids.clone(), data.clone(), mut whole, mut dest, mut mon)?
+    let part_a = zeros_f32(8 * 4)
+    let part_b = zeros_f32(8 * 4)
+    let dest_a = zeros_f32(0)
+    let dest_b = zeros_f32(0)
+    let mon_a = zeros_f32(4)
+    let mon_b = zeros_f32(4)
+    let first: Vec<f32> = data[0..4].to_vec()
+    let second: Vec<f32> = data[4..8].to_vec()
+    let _ = mix_block(mut s2, 2, ids.clone(), first, mut part_a, mut dest_a, mut mon_a)?
+    let _ = mix_block(mut s2, 2, ids, second, mut part_b, mut dest_b, mut mon_b)?
+    // Master bus occupies offset 0..8 in whole; part_a/part_b hold 2 frames = 4 samples.
+    for i in 0..4 {
+        assert close(whole[i], part_a[i], 0.000_001)
+        assert close(whole[4 + i], part_b[i], 0.000_001)
+    }
+    // Monitor mirrors the same chunked output.
+    for i in 0..4 {
+        assert close(mon[i], mon_a[i], 0.000_001)
+        assert close(mon[4 + i], mon_b[i], 0.000_001)
+    }
+}
+
+test "mixer validation rejects bad configuration and blocks" {
+    let bad_rate = try { MixerState.new(1_000)?; false } catch { AudioMixError.InvalidSampleRate { .. } => true, _ => false }
+    assert bad_rate
+    let state = MixerState.new(48_000)?
+    let _ = MixerState.add_strip(mut state, 1)?
+    let dup = try { MixerState.add_strip(mut state, 1)?; false } catch { AudioMixError.DuplicateStrip { .. } => true, _ => false }
+    assert dup
+    let unknown = try { MixerState.set_strip_gain(mut state, 99, 0)?; false } catch { AudioMixError.UnknownStrip { .. } => true, _ => false }
+    assert unknown
+    let bad_gain = try { MixerState.set_strip_gain(mut state, 1, 99_000)?; false } catch { AudioMixError.InvalidGain { .. } => true, _ => false }
+    assert bad_gain
+    let bad_pan = try { MixerState.set_strip_pan(mut state, 1, -5_000)?; false } catch { AudioMixError.InvalidPan { .. } => true, _ => false }
+    assert bad_pan
+    let bad_dest = try { MixerState.add_destination(mut state, BusDestination { destination: .Device(1), bus: .Master, mix_minus: .Some(42) })?; false } catch { AudioMixError.UnknownStrip { .. } => true, _ => false }
+    assert bad_dest
+    let ids = ids1(1)
+    let data: Vec<f32> = [1.0f32, 1.0].to_vec()
+    let nonfinite = try {
+        let bad: Vec<f32> = [std.f32.NAN, 0.0].to_vec()
+        let bb = zeros_f32(16)
+        let dd = zeros_f32(0)
+        let mm = zeros_f32(2)
+        mix_block(mut state, 1, ids.clone(), bad, mut bb, mut dd, mut mm)?
+        false
+    } catch { AudioMixError.NonFiniteInput { .. } => true, _ => false }
+    assert nonfinite
+    let bad_len = try {
+        let bb = zeros_f32(16)
+        let dd = zeros_f32(0)
+        let mm = zeros_f32(0)
+        mix_block(mut state, 1, ids, data, mut bb, mut dd, mut mm)?
+        false
+    } catch { AudioMixError.OutputLengthMismatch { .. } => true, _ => false }
+    assert bad_len
+    let bad_frames = try {
+        let i0 = zeros_f32(0)
+        let bb = zeros_f32(0)
+        let dd = zeros_f32(0)
+        let mm = zeros_f32(0)
+        mix_block(mut state, 0, ids1(1), i0, mut bb, mut dd, mut mm)?
+        false
+    } catch { AudioMixError.BlockFramesOutOfRange { .. } => true, _ => false }
+    assert bad_frames
+}

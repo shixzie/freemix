@@ -1,0 +1,176 @@
+namespace freemix.compositor
+
+// ---------------------------------------------------------------------------
+// Safe-area guides, center cross, and overlay line drawing (port of
+// safe_area.rs geometry plus band-clipped rasterization).
+// ---------------------------------------------------------------------------
+
+pub const ACTION_SAFE_PERCENT: u64 = 93
+pub const TITLE_SAFE_PERCENT: u64 = 90
+pub const PERCENT_DENOMINATOR: u64 = 100
+pub const ROUTED_GUIDE_COLOR: Rgba8 = Rgba8 { r: 255, g: 255, b: 0, a: 255 }
+
+@derive(Copy, Eq, Show)
+pub enum SafeAreaError {
+    ZeroCanvasWidth
+    ZeroCanvasHeight
+    CanvasTooSmall
+    ZeroAspect { aspect_width: u64, aspect_height: u64 }
+    CustomGuideEmpty
+    CustomGuideOutOfBounds
+    ColorNotPremultiplied
+}
+
+pub fn preset_guides(
+    canvas_width: u64,
+    canvas_height: u64,
+    preset: SafeAreaPreset,
+    color: Rgba8,
+) -> Vec<SafeAreaGuide> fails { SafeAreaError } {
+    if canvas_width == 0u64 { fail SafeAreaError.ZeroCanvasWidth }
+    if canvas_height == 0u64 { fail SafeAreaError.ZeroCanvasHeight }
+    if !color.is_premultiplied() { fail SafeAreaError.ColorNotPremultiplied }
+    let guides: Vec<SafeAreaGuide> = []
+    match preset {
+        .Action => {
+            guides.push(centered_guide(canvas_width, canvas_height, ACTION_SAFE_PERCENT, color)?)
+        }
+        .Title => {
+            guides.push(centered_guide(canvas_width, canvas_height, TITLE_SAFE_PERCENT, color)?)
+        }
+        .Smpte => {
+            guides.push(centered_guide(canvas_width, canvas_height, ACTION_SAFE_PERCENT, color)?)
+            guides.push(centered_guide(canvas_width, canvas_height, TITLE_SAFE_PERCENT, color)?)
+        }
+        .CenterCut { aspect_width, aspect_height } => {
+            if aspect_width == 0u64 || aspect_height == 0u64 {
+                fail SafeAreaError.ZeroAspect { aspect_width, aspect_height }
+            }
+            let cut = try {
+                center_cut(canvas_width, canvas_height, aspect_width, aspect_height)?
+            } catch {
+                FitError.ZeroDimension => { fail SafeAreaError.CanvasTooSmall }
+                _ => { fail SafeAreaError.CanvasTooSmall }
+            }
+            guides.push(SafeAreaGuide.new(cut.x, cut.y, cut.width, cut.height, color))
+        }
+        .Custom { x_bp, y_bp, width_bp, height_bp } => {
+            if x_bp > 10_000u64 || y_bp > 10_000u64 || width_bp > 10_000u64 || height_bp > 10_000u64 {
+                fail SafeAreaError.CustomGuideOutOfBounds
+            }
+            let x = canvas_width * x_bp / 10_000u64
+            let y = canvas_height * y_bp / 10_000u64
+            let w = canvas_width * width_bp / 10_000u64
+            let h = canvas_height * height_bp / 10_000u64
+            if w == 0u64 || h == 0u64 { fail SafeAreaError.CustomGuideEmpty }
+            if x + w > canvas_width || y + h > canvas_height {
+                fail SafeAreaError.CustomGuideOutOfBounds
+            }
+            guides.push(SafeAreaGuide.new(x, y, w, h, color))
+        }
+    }
+    guides
+}
+
+fn centered_guide(
+    canvas_width: u64,
+    canvas_height: u64,
+    percent: u64,
+    color: Rgba8,
+) -> SafeAreaGuide fails { SafeAreaError } {
+    let width = canvas_width * percent / PERCENT_DENOMINATOR
+    let height = canvas_height * percent / PERCENT_DENOMINATOR
+    if width == 0u64 || height == 0u64 { fail SafeAreaError.CanvasTooSmall }
+    SafeAreaGuide.new(
+        (canvas_width - width) / 2u64,
+        (canvas_height - height) / 2u64,
+        width,
+        height,
+        color,
+    )
+}
+
+/// Draws one-pixel guide outlines into a band of `plan.width`-wide rows.
+pub fn draw_guide_outlines_band(
+    plan: RenderPlan,
+    mut band: [u8],
+    band_row_start: u64,
+    band_row_end: u64,
+) {
+    let width = plan.width
+    for gi in 0..plan.safe_areas.len() {
+        let guide = plan.safe_areas[gi]
+        if guide.width == 0u64 || guide.height == 0u64 { continue }
+        let right = guide.x + guide.width - 1u64
+        let bottom = guide.y + guide.height - 1u64
+        // Horizontal top and bottom edges.
+        if guide.y >= band_row_start && guide.y < band_row_end {
+            draw_line_h(mut band, width, guide.x, right, guide.y - band_row_start, guide.color)
+        }
+        if bottom >= band_row_start && bottom < band_row_end {
+            draw_line_h(mut band, width, guide.x, right, bottom - band_row_start, guide.color)
+        }
+        // Vertical left and right edges.
+        let top = if guide.y > band_row_start { guide.y } else { band_row_start }
+        let end = if bottom + 1u64 < band_row_end { bottom + 1u64 } else { band_row_end }
+        let y = top
+        while y < end {
+            set_band_pixel(mut band, width, guide.x, y - band_row_start, guide.color)
+            set_band_pixel(mut band, width, right, y - band_row_start, guide.color)
+            y += 1u64
+        }
+    }
+}
+
+fn draw_line_h(mut band: [u8], width: u64, x_start: u64, x_end: u64, row: u64, color: Rgba8) {
+    let x = x_start
+    while x <= x_end {
+        set_band_pixel(mut band, width, x, row, color)
+        x += 1u64
+    }
+}
+
+/// Overwrites a pixel in a tightly packed band (no blending).
+pub fn set_band_pixel(mut band: [u8], width: u64, x: u64, band_row: u64, color: Rgba8) {
+    if x >= width { return }
+    let offset = (band_row * width + x) * 4u64
+    set_pixel_at(mut band, offset, color)
+}
+
+/// Draws the centre cross lines for a plan onto a band.
+pub fn draw_center_cross_band(
+    plan: RenderPlan,
+    mut band: [u8],
+    band_row_start: u64,
+    band_row_end: u64,
+) {
+    let cross = plan.center_cross
+    if !cross.enabled { return }
+    let thickness = if cross.thickness == 0u64 { 1u64 } else { cross.thickness }
+    // Horizontal line at the vertical centre.
+    let center_y = plan.height / 2u64
+    let y0 = if center_y > thickness / 2u64 { center_y - thickness / 2u64 } else { 0u64 }
+    let y = y0
+    while y < center_y + (thickness - thickness / 2u64) && y < plan.height {
+        if y >= band_row_start && y < band_row_end {
+            let x = 0u64
+            while x < plan.width {
+                set_band_pixel(mut band, plan.width, x, y - band_row_start, cross.color)
+                x += 1u64
+            }
+        }
+        y += 1u64
+    }
+    // Vertical line at the horizontal centre.
+    let center_x = plan.width / 2u64
+    let x0 = if center_x > thickness / 2u64 { center_x - thickness / 2u64 } else { 0u64 }
+    let ry = band_row_start
+    while ry < band_row_end {
+        let x = x0
+        while x < center_x + (thickness - thickness / 2u64) && x < plan.width {
+            set_band_pixel(mut band, plan.width, x, ry - band_row_start, cross.color)
+            x += 1u64
+        }
+        ry += 1u64
+    }
+}

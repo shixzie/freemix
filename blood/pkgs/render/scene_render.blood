@@ -1,0 +1,1055 @@
+/// Scene render planner + CPU executor (ported from
+/// `fm-daemon-render/scene_render.rs` and `monitor_tap.rs` composition rules).
+///
+/// Planning is pure: a `ShowRenderInput` maps to a compiled
+/// `freemix.compositor.RenderPlan`, the source slots it needs, the resolved
+/// title overlay slots, and the overlay routing report.
+///
+/// * Program composes the program bus scene plus every active overlay channel
+///   included for Program (lowest channel at the bottom, highest on top).
+/// * Preview composes the preview bus scene and only overlays explicitly
+///   included for Preview (by default none, matching the daemon monitor tap).
+/// * CleanProgram is the program bus background with every overlay channel and
+///   every overlay-routed scene layer (`overlay_inclusion` set) removed.
+/// * Display compiles for the compositor's Operator target with safe-area
+///   guides explicitly routed and overlays whose inclusion has the Operator bit.
+/// * Multiview plans the configured grid cells into a busy scene and prepares
+///   the multiview overlay state for `draw_multiview_overlays`.
+///
+/// Grading follows the native path: each input carries its pre-composite input
+/// grade; each authored scene layer carries its own layer grade on top of its
+/// input grade; the program master grade colours the composed program picture
+/// after overlays. Missing input frames render a deterministic bar test pattern
+/// or black (or fail) according to `missing_policy` and are reported.
+namespace freemix.render
+
+// ---------------------------------------------------------------------------
+// Overlay geometry (port of fm-overlay-layout)
+// ---------------------------------------------------------------------------
+
+/// Overlay placement transform `(x, y, width, height)` evaluated at the render
+/// size. FullFrame fills the canvas; presets use width/3 x height/3 with an
+/// inset margin of min(width,height)/32.
+pub fn overlay_geometry(
+    width: u64,
+    height: u64,
+    position: OverlayPosition,
+) -> (i64, i64, u64, u64) {
+    if position == .FullFrame || width == 0u64 || height == 0u64 {
+        return (0i64, 0i64, width, height)
+    }
+    let scale_width = std.num.max(width / 3u64, 1u64)
+    let scale_height = std.num.max(height / 3u64, 1u64)
+    let margin = std.num.max(std.num.min(width, height) / 32u64, 1u64)
+    let left = std.num.min(margin, width.saturating_sub(scale_width))
+    let top = std.num.min(margin, height.saturating_sub(scale_height))
+    let right = width.saturating_sub(scale_width).saturating_sub(margin)
+    let bottom = height.saturating_sub(scale_height).saturating_sub(margin)
+    let x: u64 = 0u64
+    let y: u64 = 0u64
+    match position {
+        .TopLeft => { x = left; y = top }
+        .TopRight => { x = right; y = top }
+        .BottomLeft => { x = left; y = bottom }
+        .BottomRight => { x = right; y = bottom }
+        .FullFrame => { x = 0u64; y = 0u64 }
+    }
+    (x.to_i64(), y.to_i64(), scale_width, scale_height)
+}
+
+/// Inset white border width for an overlay preset: none, thin
+/// (`min_side / 360`, at least 1), or thick (`min_side / 120`, at least 2).
+pub fn overlay_border_px(border: OverlayBorder, scale_width: u64, scale_height: u64) -> u64 {
+    let min_side = std.num.min(scale_width, scale_height)
+    match border {
+        .None => 0u64
+        .ThinWhite => std.num.max(min_side / 360u64, 1u64)
+        .ThickWhite => std.num.max(min_side / 120u64, 2u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Title render cache + title overlay rasterization
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TitleRenderKey {
+    pub title_id: u64
+    pub revision: u64
+    pub time_ms: u64
+    pub phase: u8
+    pub width: u64
+    pub height: u64
+}
+
+pub fn title_phase_code(phase: freemix.titles.AnimationPhase) -> u8 {
+    match phase {
+        .In => 0u8
+        .Hold => 1u8
+        .Out => 2u8
+    }
+}
+
+pub fn title_render_key(
+    scene: freemix.titles.TitleScene,
+    time_ms: u64,
+    phase: freemix.titles.AnimationPhase,
+    width: u64,
+    height: u64,
+) -> TitleRenderKey {
+    TitleRenderKey {
+        title_id: scene.id.value,
+        revision: scene.revision(),
+        time_ms,
+        phase: title_phase_code(phase),
+        width,
+        height,
+    }
+}
+
+@derive(Eq, Show)
+pub struct TitleRenderCacheEntry {
+    pub key: TitleRenderKey
+    pub frame: freemix.types.RawVideo
+}
+
+/// Bounded title-frame cache keyed by title id, field revision, time, phase,
+/// and target size.
+@derive(Eq, Show)
+pub struct TitleRenderCache {
+    pub entries: Vec<TitleRenderCacheEntry>
+    pub max_entries: u64
+    pub hits: u64
+    pub renders: u64
+}
+
+pub fn TitleRenderCache.new() -> TitleRenderCache {
+    TitleRenderCache { entries: [], max_entries: 64u64, hits: 0u64, renders: 0u64 }
+}
+
+pub fn TitleRenderCache.find(cache: TitleRenderCache, key: TitleRenderKey) -> Option<freemix.types.RawVideo> {
+    for entry in cache.entries {
+        if entry.key == key { return .Some(entry.frame.clone()) }
+    }
+    .None
+}
+
+pub fn TitleRenderCache.put(mut cache: TitleRenderCache, key: TitleRenderKey, frame: freemix.types.RawVideo) {
+    let replaced: bool = false
+    let i: u64 = 0u64
+    while i < cache.entries.len() {
+        if cache.entries[i].key == key {
+            cache.entries[i] = TitleRenderCacheEntry { key, frame: frame.clone() }
+            replaced = true
+        }
+        i += 1u64
+    }
+    if replaced { return }
+    if cache.entries.len() >= cache.max_entries && cache.entries.len() > 0u64 {
+        let rest: Vec<TitleRenderCacheEntry> = []
+        let j: u64 = 1u64
+        while j < cache.entries.len() {
+            rest.push(cache.entries[j].clone())
+            j += 1u64
+        }
+        cache.entries = rest
+    }
+    cache.entries.push(TitleRenderCacheEntry { key, frame: frame.clone() })
+}
+
+/// Scales a rendered title frame to the requested overlay size (nearest
+/// sampling, preserving the frame timing).
+pub fn scale_frame_to(
+    frame: freemix.types.RawVideo,
+    width: u64,
+    height: u64,
+) -> freemix.types.RawVideo fails { RenderError } {
+    let dw = frame.format.dims.width
+    let dh = frame.format.dims.height
+    if dw == width && dh == height { return frame.clone() }
+    if dw == 0u64 || dh == 0u64 || width == 0u64 || height == 0u64
+        || dw > 0xffff_ffffu64 || dh > 0xffff_ffffu64
+        || width > 0xffff_ffffu64 || height > 0xffff_ffffu64 {
+        fail RenderError.InvalidDimensions { width, height }
+    }
+    let scaled = try {
+        freemix.video.scale_nearest_rgba8(
+            frame.data.view_of(),
+            dw.to_u32(),
+            dh.to_u32(),
+            width.to_u32(),
+            height.to_u32(),
+        )?
+    } catch { e => fail RenderError.Video(e) }
+    freemix.types.RawVideo {
+        data: scaled,
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width, height },
+            rate: frame.format.rate,
+            pixel: .Rgba8,
+            scan: frame.format.scan,
+            color: frame.format.color,
+        },
+        pts_ns: frame.pts_ns,
+        duration_ns: frame.duration_ns,
+    }
+}
+
+/// Rasterizes one title scene through the pure titles renderer into a straight
+/// alpha RGBA8 frame scaled to `width`x`height`.
+pub fn render_title_overlay_frame(
+    scene: freemix.titles.TitleScene,
+    time_ms: u64,
+    phase: freemix.titles.AnimationPhase,
+    width: u64,
+    height: u64,
+) -> freemix.types.RawVideo fails { RenderError } {
+    let rendered = try {
+        freemix.titles.render_scene_at(scene, time_ms, phase)?
+    } catch { e => fail RenderError.Title(e) }
+    scale_frame_to(rendered, width, height)?
+}
+
+/// Cache-first title overlay render. Returns `(frame, cache_hit)`.
+pub fn render_title_cached(
+    mut cache: TitleRenderCache,
+    scene: freemix.titles.TitleScene,
+    time_ms: u64,
+    phase: freemix.titles.AnimationPhase,
+    width: u64,
+    height: u64,
+) -> (freemix.types.RawVideo, bool) fails { RenderError } {
+    let key = title_render_key(scene.clone(), time_ms, phase, width, height)
+    match cache.find(key) {
+        .Some(frame) => {
+            cache.hits += 1u64
+            return (frame, true)
+        }
+        .None => ()
+    }
+    let frame = render_title_overlay_frame(scene, time_ms, phase, width, height)?
+    cache.renders += 1u64
+    cache.put(key, frame.clone())
+    (frame, false)
+}
+
+// ---------------------------------------------------------------------------
+// Planning
+// ---------------------------------------------------------------------------
+
+fn render_video_format(width: u64, height: u64) -> freemix.types.VideoFormat {
+    freemix.types.VideoFormat {
+        dims: freemix.types.VideoDimensions { width, height },
+        rate: freemix.types.FPS_25,
+        pixel: .Rgba8,
+        scan: .Progressive,
+        color: freemix.types.BT709_LIMITED,
+    }
+}
+
+fn solid_black_frame(width: u64, height: u64, pts_ns: i64, duration_ns: u64) -> freemix.types.RawVideo {
+    let total = width * height * 4u64
+    let data: Vec<u8> = Vec.with_capacity(total)
+    let pixel_count = width * height
+    let i: u64 = 0u64
+    while i < pixel_count {
+        data.push(0u8)
+        data.push(0u8)
+        data.push(0u8)
+        data.push(255u8)
+        i += 1u64
+    }
+    freemix.types.RawVideo {
+        data,
+        format: render_video_format(width, height),
+        pts_ns,
+        duration_ns,
+        keyframe: true,
+    }
+}
+
+fn solid_color_frame(
+    width: u64,
+    height: u64,
+    color: [u8; 4],
+    pts_ns: i64,
+    duration_ns: u64,
+) -> freemix.types.RawVideo {
+    let pixel_count = width * height
+    let data: Vec<u8> = Vec.with_capacity(pixel_count * 4u64)
+    let i: u64 = 0u64
+    while i < pixel_count {
+        data.push(color[0])
+        data.push(color[1])
+        data.push(color[2])
+        data.push(color[3])
+        i += 1u64
+    }
+    freemix.types.RawVideo {
+        data,
+        format: render_video_format(width, height),
+        pts_ns,
+        duration_ns,
+        keyframe: true,
+    }
+}
+
+fn fallback_frame(
+    policy: MissingSourcePolicy,
+    width: u64,
+    height: u64,
+    frame_number: u64,
+    pts_ns: i64,
+) -> freemix.types.RawVideo fails { RenderError } {
+    if width == 0u64 || height == 0u64 || width > 0xffff_ffffu64 || height > 0xffff_ffffu64 {
+        fail RenderError.InvalidDimensions { width, height }
+    }
+    match policy {
+        .Black => solid_black_frame(width, height, pts_ns, 1_000_000_000u64 / 25u64),
+        .TestPattern => {
+            let buffer = try {
+                freemix.video.render_test_pattern(.Bars75, width.to_u32(), height.to_u32(), frame_number)?
+            } catch { e => fail RenderError.Video(e) }
+            let format = render_video_format(width, height)
+            try {
+                freemix.video.FrameBuffer.to_rgba8_raw(buffer, format, pts_ns, format.rate.frame_ns())?
+            } catch { e => fail RenderError.Video(e) }
+        }
+        .Fail => fail RenderError.MissingSource { input: 0u64 },
+    }
+}
+
+fn binding_lookup(bindings: Vec<SourceSlotBinding>, slot: u64) -> Option<SourceSlotBinding> {
+    for binding in bindings {
+        if binding.slot == slot { return .Some(binding) }
+    }
+    .None
+}
+
+fn validate_bindings(bindings: Vec<SourceSlotBinding>) -> () fails { RenderError } {
+    let i: u64 = 0u64
+    while i < bindings.len() {
+        let j: u64 = i + 1u64
+        while j < bindings.len() {
+            if bindings[i].slot == bindings[j].slot {
+                fail RenderError.DuplicateBinding { slot: bindings[i].slot }
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+fn sort_overlays_by_channel(overlays: Vec<RenderOverlay>) -> Vec<RenderOverlay> {
+    let sorted: Vec<RenderOverlay> = []
+    for overlay in overlays {
+        let pos: u64 = sorted.len()
+        let at: u64 = 0u64
+        let found: bool = false
+        while at < sorted.len() {
+            if !found && sorted[at].channel > overlay.channel {
+                pos = at
+                found = true
+            }
+            at += 1u64
+        }
+        let next: Vec<RenderOverlay> = Vec.with_capacity(sorted.len() + 1u64)
+        let k: u64 = 0u64
+        while k < sorted.len() + 1u64 {
+            if k == pos { next.push(overlay.clone()) }
+            if k < sorted.len() { next.push(sorted[k].clone()) }
+            k += 1u64
+        }
+        sorted = next
+    }
+    sorted
+}
+
+fn plan_layer_slots(plan: freemix.compositor.RenderPlan) -> Vec<u64> {
+    let slots: Vec<u64> = []
+    for layer in plan.layers {
+        let seen = false
+        for existing in slots {
+            if existing == layer.source_slot { seen = true }
+        }
+        if !seen { slots.push(layer.source_slot) }
+    }
+    slots
+}
+
+fn plan_max_slot(plan: freemix.compositor.RenderPlan) -> u64 {
+    let max_slot: u64 = 0u64
+    for layer in plan.layers {
+        if layer.source_slot > max_slot { max_slot = layer.source_slot }
+    }
+    max_slot
+}
+
+fn plan_max_z(plan: freemix.compositor.RenderPlan) -> i64 {
+    let max_z: i64 = 0i64
+    for layer in plan.layers {
+        if layer.z > max_z { max_z = layer.z }
+    }
+    max_z
+}
+
+priv fn plan_multiview_scene(input: ShowRenderInput) -> SceneRenderPlan fails { RenderError } {
+    let definition = match input.multiview {
+        .Some(def) => def
+        .None => fail RenderError.MissingMultiview
+    }
+    let mv_plan = try {
+        freemix.compositor.plan_multiview(input.width, input.height, definition)?
+    } catch { e => fail RenderError.Multiview(e) }
+    let spec = try {
+        freemix.compositor.SceneSpec.new(input.width, input.height, freemix.compositor.Rgba8.new(0, 0, 0, 255))?
+    } catch { e => fail RenderError.Compositor(e) }
+    let slots: Vec<SlotNeed> = []
+    for i in 0..mv_plan.cells.len() {
+        let cell = mv_plan.cells[i]
+        let source_input: u64 = match cell.source {
+            .Program => input.program_input
+            .Preview => input.preview_input
+            .Input { id } => id
+            .Mix { number } => fail RenderError.UnsupportedMultiviewSource {
+                detail: "mix cells require a resolved switcher mix frame".clone(),
+            }
+        }
+        let placement = try {
+            freemix.compositor.place_source(
+                input.width,
+                input.height,
+                .None,
+                freemix.compositor.CanvasRect {
+                    x: cell.cell.x,
+                    y: cell.cell.y,
+                    width: cell.cell.width,
+                    height: cell.cell.height,
+                },
+                .Deg0,
+                .Fit,
+            )?
+        } catch { e => fail RenderError.Fit(e) }
+        let layer = placement.layer(i, i.to_i64())
+        spec.push_layer(layer)
+        slots.push(SlotNeed { slot: i, input: source_input, kind: .Input })
+    }
+    let compiled = try {
+        freemix.compositor.compile_scene(spec, .Program, .OperatorOnly)?
+    } catch { e => fail RenderError.Compositor(e) }
+    let overlays_state: Option<freemix.compositor.MultiviewOverlayState> = match input.multiview_overlays {
+        .Some(state) => Option.Some(state.clone())
+        .None => Option.Some(freemix.compositor.MultiviewOverlayState.new()),
+    }
+    SceneRenderPlan {
+        target: .Multiview,
+        plan: compiled.0,
+        slots,
+        overlays: [],
+        titles: [],
+        excluded_channels: [],
+        clean: false,
+        frame_number: input.frame_number,
+        width: input.width,
+        height: input.height,
+        pts_ns: input.pts_ns,
+        multiview: .Some(mv_plan),
+        multiview_overlays: overlays_state,
+        scene_id: input.scene_id,
+        scene_authored: false,
+        missing_policy: input.missing_policy,
+    }
+}
+
+/// Plans one render target for a show input.
+pub fn plan_scene_render(input: ShowRenderInput, target: RenderTarget) -> SceneRenderPlan fails { RenderError } {
+    if input.width == 0u64 || input.height == 0u64
+        || input.width > 0xffff_ffffu64 || input.height > 0xffff_ffffu64 {
+        fail RenderError.InvalidDimensions { width: input.width, height: input.height }
+    }
+    if target == .Multiview {
+        return plan_multiview_scene(input)?
+    }
+    validate_bindings(input.bindings)?
+    let base_input = input.bus_input(target)
+    let effective_bindings: Vec<SourceSlotBinding> = input.bindings.clone()
+    let scene_authored = input.scene is .Some(_)
+    let spec: freemix.compositor.SceneSpec = match input.scene {
+        .Some(scene) => {
+            if scene.width != input.width || scene.height != input.height {
+                fail RenderError.DimensionMismatch {
+                    expected_width: input.width,
+                    expected_height: input.height,
+                    actual_width: scene.width,
+                    actual_height: scene.height,
+                }
+            }
+            let source = scene.clone()
+            if target == .CleanProgram {
+                // Clean feed: strip overlay-routed scene layers (lower-thirds /
+                // graphics marked with overlay_inclusion).
+                let kept: Vec<freemix.compositor.LayerSpec> = []
+                for layer in source.layers {
+                    if layer.overlay_inclusion is .None { kept.push(layer) }
+                }
+                freemix.compositor.SceneSpec { layers: kept, ..source }
+            } else {
+                source
+            }
+        }
+        .None => {
+            // Busy scene: one full-frame layer drawing the target's bus input.
+            let busy = try {
+                freemix.compositor.SceneSpec.new(input.width, input.height, freemix.compositor.Rgba8.new(0, 0, 0, 255))?
+            } catch { e => fail RenderError.Compositor(e) }
+            let layer = freemix.compositor.LayerSpec.source(
+                0u64,
+                0i64,
+                freemix.compositor.Transform2D.new(
+                    0i64,
+                    0i64,
+                    input.width,
+                    input.height,
+                    .Deg0,
+                ),
+            )
+            busy.push_layer(layer)
+            if binding_lookup(input.bindings.clone(), 0u64) is .None {
+                effective_bindings.push(SourceSlotBinding { slot: 0u64, input: base_input, kind: .Input })
+            }
+            busy
+        }
+    }
+    // Effective bindings must be duplicate-free after adding the busy slot.
+    validate_bindings(effective_bindings.clone())?
+    // Validate every busy/scene layer slot has a binding before compiling.
+    for layer in spec.layers {
+        if layer.enabled && binding_lookup(effective_bindings.clone(), layer.source_slot) is .None {
+            fail RenderError.MissingBinding { slot: layer.source_slot }
+        }
+    }
+    let base_max_slot: u64 = if spec.layers.len() == 0u64 { 0u64 } else {
+        let m: u64 = 0u64
+        for layer in spec.layers {
+            if layer.source_slot > m { m = layer.source_slot }
+        }
+        m
+    }
+    let next_slot: u64 = base_max_slot + 1u64
+    // Partition overlays: active included ones sorted by channel, excluded
+    // channels reported.
+    let included_raw: Vec<RenderOverlay> = []
+    let excluded: Vec<u64> = []
+    for overlay in input.overlays {
+        let active = overlay.enabled && overlay.opacity_bp > 0u64
+        if !active {
+            excluded.push(overlay.channel)
+            continue
+        }
+        if overlay.opacity_bp > FULL_OPACITY_BP {
+            fail RenderError.InvalidOverlayOpacity { channel: overlay.channel, opacity_bp: overlay.opacity_bp }
+        }
+        if !overlay.is_included(target) {
+            excluded.push(overlay.channel)
+            continue
+        }
+        included_raw.push(overlay.clone())
+    }
+    let included = sort_overlays_by_channel(included_raw)
+    let spec_mut = spec
+    let max_z_start = plan_scene_layers_max_z(spec_mut.clone())
+    let overlays_plan: Vec<PlannedOverlay> = []
+    let titles_plan: Vec<ResolvedTitleOverlay> = []
+    let z_cursor = max_z_start + 1i64
+    for overlay in included {
+        let slot = next_slot + overlays_plan.len()
+        let (x, y, scale_w, scale_h) = overlay_geometry(input.width, input.height, overlay.position)
+        let border = overlay_border_px(overlay.border, scale_w, scale_h)
+        let layer = freemix.compositor.LayerSpec.source(
+            slot,
+            z_cursor,
+            freemix.compositor.Transform2D.new(x, y, scale_w, scale_h, .Deg0),
+        )
+        layer = freemix.compositor.LayerSpec.with_opacity(layer, freemix.compositor.OpacityBp(overlay.opacity_bp))
+        if border > 0u64 {
+            layer = freemix.compositor.LayerSpec.with_inset_border(layer, border)
+        }
+        let is_title = overlay.title is .Some(_)
+        let kind: SlotKind = if is_title { .Title } else { .Overlay }
+        spec_mut.push_layer(layer)
+        effective_bindings.push(SourceSlotBinding { slot, input: overlay.source_input, kind })
+        overlays_plan.push(PlannedOverlay {
+            channel: overlay.channel,
+            source_input: overlay.source_input,
+            slot,
+            opacity_bp: overlay.opacity_bp,
+            position: overlay.position,
+            border: overlay.border,
+            title: is_title,
+        })
+        match overlay.title.clone() {
+            .Some(title) => titles_plan.push(ResolvedTitleOverlay {
+                channel: overlay.channel,
+                source_input: overlay.source_input,
+                slot,
+                scene: title.scene,
+                time_ms: title.time_ms,
+                phase: title.phase,
+                width: input.width,
+                height: input.height,
+            }),
+            .None => (),
+        }
+        z_cursor += 1i64
+    }
+    let routing: freemix.compositor.GuideRouting = if target == .Display { .Explicit } else { .OperatorOnly }
+    let compiled = try {
+        freemix.compositor.compile_scene(spec_mut, target.compositor_target(), routing)?
+    } catch { e => fail RenderError.Compositor(e) }
+    let plan = compiled.0
+    // Build slot needs from every layer the compiled plan actually retains.
+    let slots: Vec<SlotNeed> = []
+    for slot in plan_layer_slots(plan.clone()) {
+        let binding = match binding_lookup(effective_bindings.clone(), slot) {
+            .Some(b) => b
+            .None => fail RenderError.MissingBinding { slot }
+        }
+        let kind: SlotKind = match binding_lookup(effective_bindings.clone(), slot) {
+            .Some(b) => b.kind
+            .None => .Input
+        }
+        slots.push(SlotNeed { slot, input: binding.input, kind })
+    }
+    let clean = target == .CleanProgram
+    SceneRenderPlan {
+        target,
+        plan,
+        slots,
+        overlays: overlays_plan,
+        titles: titles_plan,
+        excluded_channels: excluded,
+        clean,
+        frame_number: input.frame_number,
+        width: input.width,
+        height: input.height,
+        pts_ns: input.pts_ns,
+        multiview: .None,
+        multiview_overlays: .None,
+        scene_id: input.scene_id,
+        scene_authored,
+        missing_policy: input.missing_policy,
+    }
+}
+
+priv fn plan_scene_layers_max_z(spec: freemix.compositor.SceneSpec) -> i64 {
+    let max_z: i64 = 0i64
+    for layer in spec.layers {
+        if layer.z > max_z { max_z = layer.z }
+    }
+    max_z
+}
+
+// ---------------------------------------------------------------------------
+// Execution
+// ---------------------------------------------------------------------------
+
+/// One pre-rendered title slot (used by the `TitleRenderer` service layer).
+@derive(Eq, Show)
+pub struct RenderedTitleSlot {
+    pub slot: u64
+    pub frame: freemix.types.RawVideo
+}
+
+fn find_slot_need(slots: Vec<SlotNeed>, slot: u64) -> Option<SlotNeed> {
+    for need in slots {
+        if need.slot == slot { return .Some(need) }
+    }
+    .None
+}
+
+fn find_source_frame(frames: Vec<SourceFrame>, input: u64) -> Option<freemix.types.RawVideo> {
+    let found: Option<freemix.types.RawVideo> = .None
+    for frame in frames {
+        if frame.input == input { found = .Some(frame.frame.clone()) }
+    }
+    found
+}
+
+fn find_rendered_title(titles: Vec<RenderedTitleSlot>, slot: u64) -> Option<freemix.types.RawVideo> {
+    for title in titles {
+        if title.slot == slot { return .Some(title.frame.clone()) }
+    }
+    .None
+}
+
+fn overlay_slot_contains(plan: SceneRenderPlan, slot: u64) -> bool {
+    for overlay in plan.overlays {
+        if overlay.slot == slot { return true }
+    }
+    false
+}
+
+fn title_slot_contains(plan: SceneRenderPlan, slot: u64) -> bool {
+    for title in plan.titles {
+        if title.slot == slot { return true }
+    }
+    false
+}
+
+/// Everything prepared before composition: the execution plan, per-slot
+/// source frames, and pre-composition telemetry.
+@derive(Eq, Show)
+pub struct PreparedComposition {
+    pub plan: SceneRenderPlan
+    pub exec_plan: freemix.compositor.RenderPlan
+    pub inputs: Vec<freemix.types.RawVideo>
+    pub missing: Vec<MissingSourceReport>
+    pub titles_rendered: u64
+    pub title_cache_hits: u64
+    pub overlays_composited: u64
+    pub graded_inputs: u64
+}
+
+/// Prepares slot frames, title overlays, input grades and per-layer grades for
+/// a plan. Composition itself is done by the caller (`compose_cpu` or the
+/// `Compositor` service).
+pub fn prepare_scene_composition(
+    plan: SceneRenderPlan,
+    frames: Vec<SourceFrame>,
+    grades: GradeSet,
+    mut grade_cache: CompiledGradeCache,
+    mut title_cache: TitleRenderCache,
+    pre_rendered_titles: Vec<RenderedTitleSlot>,
+    use_title_cache: bool,
+) -> PreparedComposition fails { RenderError } {
+    // 1. Rasterize every title slot (service-provided or pure/cached).
+    let rendered_titles: Vec<RenderedTitleSlot> = []
+    let title_cache_hits: u64 = 0u64
+    for title in plan.titles.clone() {
+        match find_rendered_title(pre_rendered_titles.clone(), title.slot) {
+            .Some(frame) => rendered_titles.push(RenderedTitleSlot { slot: title.slot, frame: frame.clone() }),
+            .None => {
+                if use_title_cache {
+                    let pair = render_title_cached(
+                        mut title_cache,
+                        title.scene.clone(),
+                        title.time_ms,
+                        title.phase,
+                        title.width,
+                        title.height,
+                    )?
+                    let frame = pair.0
+                    if pair.1 { title_cache_hits += 1u64 }
+                    rendered_titles.push(RenderedTitleSlot { slot: title.slot, frame })
+                } else {
+                    let frame = render_title_overlay_frame(
+                        title.scene.clone(),
+                        title.time_ms,
+                        title.phase,
+                        title.width,
+                        title.height,
+                    )?
+                    rendered_titles.push(RenderedTitleSlot { slot: title.slot, frame })
+                }
+            }
+        }
+    }
+    // 2. Prepare the contiguous input slot vector (every gap gets opaque black).
+    let max_slot = plan_max_slot(plan.plan.clone())
+    let inputs: Vec<freemix.types.RawVideo> = Vec.with_capacity(max_slot + 1u64)
+    let index: u64 = 0u64
+    while index <= max_slot {
+        inputs.push(solid_black_frame(plan.width, plan.height, plan.pts_ns, render_video_format(plan.width, plan.height).rate.frame_ns()))
+        index += 1u64
+    }
+    let missing: Vec<MissingSourceReport> = []
+    let graded_inputs: u64 = 0u64
+    for need in plan.slots.clone() {
+        let frame: freemix.types.RawVideo = solid_black_frame(plan.width, plan.height, plan.pts_ns, render_video_format(plan.width, plan.height).rate.frame_ns())
+        if need.kind == .Title {
+            match find_rendered_title(rendered_titles.clone(), need.slot) {
+                .Some(title_frame) => frame = title_frame
+                .None => fail RenderError.MissingSource { input: need.input }
+            }
+        } else {
+            match find_source_frame(frames.clone(), need.input) {
+                .Some(source) => {
+                    let sw = source.format.dims.width
+                    let sh = source.format.dims.height
+                    if sw != plan.width || sh != plan.height {
+                        fail RenderError.DimensionMismatch {
+                            expected_width: plan.width,
+                            expected_height: plan.height,
+                            actual_width: sw,
+                            actual_height: sh,
+                        }
+                    }
+                    if source.format.pixel != .Rgba8 {
+                        fail RenderError.Video(freemix.video.VideoError.UnsupportedFormat { detail: "source frame must be Rgba8" })
+                    }
+                    frame = source
+                }
+                .None => {
+                    if plan.missing_policy == .Fail {
+                        fail RenderError.MissingSource { input: need.input }
+                    }
+                    frame = fallback_frame(
+                        plan.missing_policy,
+                        plan.width,
+                        plan.height,
+                        plan.frame_number,
+                        plan.pts_ns,
+                    )?
+                    missing.push(MissingSourceReport {
+                        input: need.input,
+                        slot: need.slot,
+                        fallback: plan.missing_policy,
+                    })
+                }
+            }
+        }
+        // Input grade pre-composite (straight alpha for inputs and titles;
+        // Blood's title renderer emits straight-alpha RGBA8).
+        let has_grade: bool = match grades.input_spec(need.input) {
+            .Some(spec) => !spec.is_identity()
+            .None => false
+        }
+        if has_grade {
+            frame = grade_input_frame(
+                mut grade_cache,
+                grades.clone(),
+                need.input,
+                frame.clone(),
+                false,
+            )?
+            graded_inputs += 1u64
+        }
+        inputs[need.slot] = frame
+    }
+    // 3. Per-scene-layer grades: clone the source for any authored layer whose
+    //    own grade is non-identity, apply the grade, and re-point the layer.
+    let base_plan = plan.plan.clone()
+    let layers: Vec<freemix.compositor.LayerSpec> = []
+    let layer_count = base_plan.layers.len()
+    let li: u64 = 0u64
+    while li < layer_count {
+        let layer = base_plan.layers[li]
+        let next_layer = layer
+        if plan.scene_authored && plan.scene_id != 0u64 && !overlay_slot_contains(plan.clone(), layer.source_slot) && !title_slot_contains(plan.clone(), layer.source_slot) {
+            let spec_opt = grades.layer_spec(plan.scene_id, layer.scene_index)
+            let has_grade: bool = match spec_opt {
+                .Some(spec) => !spec.is_identity()
+                .None => false
+            }
+            if has_grade {
+                let source = inputs[layer.source_slot].clone()
+                let graded = grade_layer_frame(
+                    mut grade_cache,
+                    grades.clone(),
+                    plan.scene_id,
+                    layer.scene_index,
+                    source,
+                )?
+                let new_slot = inputs.len()
+                inputs.push(graded)
+                next_layer = freemix.compositor.LayerSpec { source_slot: new_slot, ..layer }
+            }
+        }
+        layers.push(next_layer)
+        li += 1u64
+    }
+    let exec_plan = freemix.compositor.RenderPlan { layers, ..base_plan }
+    let titles_count = plan.titles.len()
+    let overlays_count = plan.overlays.len()
+    PreparedComposition {
+        plan: plan.clone(),
+        exec_plan,
+        inputs,
+        missing,
+        titles_rendered: titles_count,
+        title_cache_hits,
+        overlays_composited: overlays_count,
+        graded_inputs,
+    }
+}
+
+/// Finishes a composed frame: multiview overlays, program master grade, and
+/// the execution report.
+pub fn finalize_scene_output(
+    prep: PreparedComposition,
+    composed_in: freemix.types.RawVideo,
+    grades: GradeSet,
+    mut grade_cache: CompiledGradeCache,
+) -> RenderOutput fails { RenderError } {
+    let plan = prep.plan.clone()
+    let composed = composed_in.clone()
+    composed.pts_ns = plan.pts_ns
+    if plan.target == .Multiview {
+        match plan.multiview {
+            .Some(mv_plan) => {
+                let state = match plan.multiview_overlays {
+                    .Some(s) => s
+                    .None => freemix.compositor.MultiviewOverlayState.new(),
+                }
+                freemix.compositor.draw_multiview_overlays(mv_plan, state, mut composed.data.view_of_mut())
+            }
+            .None => ()
+        }
+    }
+    let program_graded: bool = false
+    if plan.target == .Program || plan.target == .CleanProgram || plan.target == .Display {
+        let has_program_grade: bool = match grades.program_spec() {
+            .Some(spec) => !spec.is_identity()
+            .None => false
+        }
+        if has_program_grade {
+            composed = grade_program_frame(
+                mut grade_cache,
+                grades.clone(),
+                composed.clone(),
+            )?
+            program_graded = true
+        }
+    }
+    let checksum = raw_video_checksum(composed.clone())
+    let report = RenderReport {
+        target: plan.target,
+        width: plan.width,
+        height: plan.height,
+        frame_number: plan.frame_number,
+        slots_rendered: plan.slots.len(),
+        slots_missing: prep.missing.len(),
+        missing: prep.missing.clone(),
+        titles_rendered: prep.titles_rendered,
+        title_cache_hits: prep.title_cache_hits,
+        overlays_composited: prep.overlays_composited,
+        graded_inputs: prep.graded_inputs,
+        program_graded,
+        clean_feed: plan.clean,
+        output_checksum: checksum,
+    }
+    RenderOutput { frame: composed, report }
+}
+
+/// Executes a planned render purely through the CPU compositor. Identical
+/// plan, frames, grades and caches produce identical output bytes.
+pub fn assemble_scene_plan(
+    plan: SceneRenderPlan,
+    frames: Vec<SourceFrame>,
+    grades: GradeSet,
+    mut grade_cache: CompiledGradeCache,
+    mut title_cache: TitleRenderCache,
+    pre_rendered_titles: Vec<RenderedTitleSlot>,
+    use_title_cache: bool,
+) -> RenderOutput fails { RenderError } {
+    let prep = prepare_scene_composition(
+        plan,
+        frames,
+        grades.clone(),
+        mut grade_cache,
+        mut title_cache,
+        pre_rendered_titles,
+        use_title_cache,
+    )?
+    let composed = try {
+        freemix.compositor.compose_cpu(prep.exec_plan.clone(), prep.inputs.view_of())?
+    } catch { e => fail RenderError.Compositor(e) }
+    finalize_scene_output(prep, composed, grades, mut grade_cache)?
+}
+
+
+/// Prefetches every remote image referenced by the resolved title overlays in
+/// `plan` through the bounded `TitleImageCache` + `ImageFetcher` authority.
+pub fn prefetch_plan_title_images(
+    mut cache: TitleImageCache,
+    plan: SceneRenderPlan,
+    now_ms: u64,
+) -> ImagePrefetchReport needs { ImageFetcher } {
+    let entries: Vec<ImagePrefetchEntry> = []
+    let fetched: u64 = 0u64
+    let cached: u64 = 0u64
+    let backoff: u64 = 0u64
+    let failed: u64 = 0u64
+    let skipped: u64 = 0u64
+    for title in plan.titles {
+        let report = prefetch_title_images(mut cache, title.scene.clone(), now_ms)
+        fetched += report.fetched
+        cached += report.cached
+        backoff += report.backoff
+        failed += report.failed
+        skipped += report.skipped
+        for entry in report.entries {
+            entries.push(entry.clone())
+        }
+    }
+    ImagePrefetchReport { entries, fetched, cached, backoff, failed, skipped }
+}
+
+/// Renders a target through the full pipeline while warming/caching title
+/// image fields through `ImageFetcher` + `TitleImageCache`; repeated frames
+/// during a fetch outage are served from the negative cache TTL without
+/// re-fetching.
+pub fn render_scene_with_image_cache(
+    mut image_cache: TitleImageCache,
+    input: ShowRenderInput,
+    target: RenderTarget,
+    frames: Vec<SourceFrame>,
+    grades: GradeSet,
+    mut grade_cache: CompiledGradeCache,
+    mut title_cache: TitleRenderCache,
+    now_ms: u64,
+) -> RenderOutput needs { ImageFetcher } fails { RenderError } {
+    let plan = plan_scene_render(input.clone(), target)?
+    let _ = prefetch_plan_title_images(mut image_cache, plan.clone(), now_ms)
+    assemble_scene_plan(plan, frames, grades, mut grade_cache, mut title_cache, [], true)?
+}
+
+/// Convenience pure wrappers for the two live bus targets.
+pub fn render_program(
+    input: ShowRenderInput,
+    frames: Vec<SourceFrame>,
+    grades: GradeSet,
+    mut grade_cache: CompiledGradeCache,
+    mut title_cache: TitleRenderCache,
+) -> RenderOutput fails { RenderError } {
+    render_scene_plan(input, .Program, frames, grades, mut grade_cache, mut title_cache)?
+}
+
+pub fn render_preview(
+    input: ShowRenderInput,
+    frames: Vec<SourceFrame>,
+    grades: GradeSet,
+    mut grade_cache: CompiledGradeCache,
+    mut title_cache: TitleRenderCache,
+) -> RenderOutput fails { RenderError } {
+    render_scene_plan(input, .Preview, frames, grades, mut grade_cache, mut title_cache)?
+}
+
+/// Pure end-to-end render: plan + rasterize titles (cached) + grade + compose.
+pub fn render_scene_plan(
+    input: ShowRenderInput,
+    target: RenderTarget,
+    frames: Vec<SourceFrame>,
+    grades: GradeSet,
+    mut grade_cache: CompiledGradeCache,
+    mut title_cache: TitleRenderCache,
+) -> RenderOutput fails { RenderError } {
+    let plan = plan_scene_render(input, target)?
+    assemble_scene_plan(plan, frames, grades, mut grade_cache, mut title_cache, [], true)?
+}
+
+/// Renders every resolved title slot through the `freemix.titles.TitleRenderer`
+/// authority service (used by `SceneRenderer.Titled`).
+pub fn render_titles_service(
+    plan: SceneRenderPlan,
+) -> Vec<RenderedTitleSlot> needs { freemix.titles.TitleRenderer } fails { RenderError } {
+    let out: Vec<RenderedTitleSlot> = []
+    for title in plan.titles {
+        let rendered = try {
+            freemix.titles.TitleRenderer.render(title.scene.clone(), title.time_ms, title.phase)?
+        } catch { e => fail RenderError.Title(e) }
+        let scaled = scale_frame_to(rendered, title.width, title.height)?
+        out.push(RenderedTitleSlot { slot: title.slot, frame: scaled })
+    }
+    out
+}

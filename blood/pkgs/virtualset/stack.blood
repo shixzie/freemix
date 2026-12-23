@@ -1,0 +1,509 @@
+namespace freemix.virtualset
+
+// Virtual-set scene stack validation and exact frame-plan compilation.
+// Ported from crates/features/fm-virtual-set/src/stack.rs.
+
+/// Maximum layers in one composition stack (hooks do not count).
+pub const MAX_STACK_LAYERS: u64 = 32
+/// Maximum keyed talent slots in one stack.
+pub const MAX_TALENT_SLOTS: u64 = 8
+/// Maximum authored shadow blur radius in output pixels at 1x zoom.
+pub const MAX_SHADOW_BLUR_PX: u64 = 64
+/// Maximum absolute shadow offset on either axis, in set permille.
+pub const MAX_SHADOW_OFFSET_PERMILLE: i64 = 250
+/// Maximum output width or height in pixels.
+pub const MAX_OUTPUT_DIMENSION: u64 = 16_384
+
+/// An axis-aligned rectangle in set space, in permille (`0..=1000`).
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct SetRect {
+    pub left: i64
+    pub top: i64
+    pub right: i64
+    pub bottom: i64
+}
+
+pub fn SetRect.new(left: i64, top: i64, right: i64, bottom: i64) -> SetRect {
+    SetRect { left, top, right, bottom }
+}
+
+pub fn SetRect.full() -> SetRect {
+    SetRect.new(0, 0, 1000, 1000)
+}
+
+priv fn set_rect_is_valid(r: SetRect) -> bool {
+    0 <= r.left && r.left < r.right && r.right <= 1000
+        && 0 <= r.top && r.top < r.bottom && r.bottom <= 1000
+}
+
+/// Where a talent slot's matte comes from.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum KeyReference {
+    /// The fill source already carries alpha (for example a keyed input).
+    FillAlpha
+    /// A separate matte source supplies the key.
+    ExternalMatte(freemix.types.InputId)
+}
+
+/// The band a layer belongs to; bands always draw background, talent, foreground.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StackRole {
+    Background
+    Talent { talent_id: TalentId, key: KeyReference }
+    Foreground
+}
+
+pub fn StackRole.band(role: StackRole) -> u8 {
+    match role {
+        .Background => 0
+        .Talent { .. } => 1
+        .Foreground => 2
+    }
+}
+
+pub fn StackRole.matte(role: StackRole) -> Option<KeyReference> {
+    match role {
+        .Talent { key, .. } => .Some(key)
+        .Background | .Foreground => .None
+    }
+}
+
+/// A floor reflection: the layer mirrored about the horizontal line
+/// `axis_y_permille`, starting at `opacity_permille` and fading linearly to
+/// zero over `fade_permille` of the reflected height.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ReflectionHook {
+    pub axis_y_permille: i64
+    pub opacity_permille: u64
+    pub fade_permille: u64
+}
+
+/// A drop shadow: the layer's matte offset in set space and blurred.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ShadowHook {
+    pub offset_x_permille: i64
+    pub offset_y_permille: i64
+    pub blur_radius_px: u64
+    pub opacity_permille: u64
+}
+
+/// One authored layer of a virtual-set composition.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct StackLayer {
+    pub id: LayerId
+    pub role: StackRole
+    pub source: freemix.types.InputId
+    pub z_order: i64
+    pub rect: SetRect
+    pub parallax_permille: u64
+    pub opacity_permille: u64
+    pub reflection: Option<ReflectionHook>
+    pub shadow: Option<ShadowHook>
+}
+
+/// A fully opaque, set-locked layer without hooks.
+pub fn StackLayer.new(
+    id: LayerId,
+    role: StackRole,
+    source: freemix.types.InputId,
+    z_order: i64,
+    rect: SetRect,
+) -> StackLayer {
+    StackLayer {
+        id
+        role
+        source
+        z_order
+        rect
+        parallax_permille: 1000
+        opacity_permille: 1000
+        reflection: .None
+        shadow: .None
+    }
+}
+
+pub fn StackLayer.with_parallax(l: StackLayer, parallax_permille: u64) -> StackLayer {
+    StackLayer { parallax_permille, ..l }
+}
+
+pub fn StackLayer.with_opacity(l: StackLayer, opacity_permille: u64) -> StackLayer {
+    StackLayer { opacity_permille, ..l }
+}
+
+pub fn StackLayer.with_reflection(l: StackLayer, reflection: ReflectionHook) -> StackLayer {
+    StackLayer { reflection: .Some(reflection), ..l }
+}
+
+pub fn StackLayer.with_shadow(l: StackLayer, shadow: ShadowHook) -> StackLayer {
+    StackLayer { shadow: .Some(shadow), ..l }
+}
+
+priv fn stack_layer_validate(layer: StackLayer) -> () fails { PlanError } {
+    let id = layer.id
+    if !set_rect_is_valid(layer.rect) {
+        fail PlanError.InvalidSetRect(id)
+    }
+    if layer.parallax_permille > 1000 {
+        fail PlanError.ParallaxOutOfRange(id)
+    }
+    if layer.opacity_permille > 1000 {
+        fail PlanError.OpacityOutOfRange(id)
+    }
+    let has_hook = layer.reflection.is_some() || layer.shadow.is_some()
+    if has_hook && layer.role is .Background {
+        fail PlanError.HookOnBackground(id)
+    }
+    match layer.reflection {
+        .Some(reflection) => {
+            if reflection.axis_y_permille < layer.rect.bottom || reflection.axis_y_permille > 1000 {
+                fail PlanError.ReflectionAxisInsideLayer(id)
+            }
+            if reflection.fade_permille == 0 || reflection.fade_permille > 1000 {
+                fail PlanError.InvalidReflectionFade(id)
+            }
+            if reflection.opacity_permille > 1000 {
+                fail PlanError.OpacityOutOfRange(id)
+            }
+        }
+        .None => ()
+    }
+    match layer.shadow {
+        .Some(shadow) => {
+            if shadow.offset_x_permille < -MAX_SHADOW_OFFSET_PERMILLE
+                || shadow.offset_x_permille > MAX_SHADOW_OFFSET_PERMILLE
+                || shadow.offset_y_permille < -MAX_SHADOW_OFFSET_PERMILLE
+                || shadow.offset_y_permille > MAX_SHADOW_OFFSET_PERMILLE
+            {
+                fail PlanError.ShadowOffsetOutOfRange(id)
+            }
+            if shadow.blur_radius_px > MAX_SHADOW_BLUR_PX {
+                fail PlanError.ShadowBlurTooLarge {
+                    layer_id: id
+                    radius_px: shadow.blur_radius_px
+                    maximum: MAX_SHADOW_BLUR_PX
+                }
+            }
+            if shadow.opacity_permille > 1000 {
+                fail PlanError.OpacityOutOfRange(id)
+            }
+        }
+        .None => ()
+    }
+}
+
+/// A validated composition stack in deterministic draw order:
+/// `(band, z_order, layer id)` with bands background < talent < foreground.
+@derive(Eq, Show)
+pub struct LayerStack {
+    priv layers: Vec<StackLayer>
+}
+
+pub fn LayerStack.new(layers: Vec<StackLayer>) -> LayerStack fails { PlanError } {
+    if layers.is_empty() {
+        fail PlanError.EmptyStack
+    }
+    if layers.len() > MAX_STACK_LAYERS {
+        fail PlanError.TooManyStackLayers {
+            actual: layers.len()
+            maximum: MAX_STACK_LAYERS
+        }
+    }
+    let talent_slots: u64 = 0
+    let has_background = false
+    for layer in layers {
+        if layer.role is .Talent { talent_slots += 1 }
+        if layer.role is .Background { has_background = true }
+    }
+    if talent_slots > MAX_TALENT_SLOTS {
+        fail PlanError.TooManyTalentSlots {
+            actual: talent_slots
+            maximum: MAX_TALENT_SLOTS
+        }
+    }
+    if !has_background {
+        fail PlanError.MissingBackground
+    }
+    let ids: Vec<LayerId> = Vec.new<LayerId>()
+    let talents: Vec<TalentId> = Vec.new<TalentId>()
+    let z_orders: Vec<(u8, i64, LayerId)> = Vec.new<(u8, i64, LayerId)>()
+    for layer in layers {
+        stack_layer_validate(layer)?
+        let duplicate_id = false
+        for id in ids {
+            if id.value == layer.id.value { duplicate_id = true }
+        }
+        if duplicate_id {
+            fail PlanError.DuplicateStackLayer(layer.id)
+        }
+        ids.push(layer.id)
+        match layer.role {
+            .Talent { talent_id, .. } => {
+                let duplicate_talent = false
+                for t in talents {
+                    if t.value == talent_id.value { duplicate_talent = true }
+                }
+                if duplicate_talent {
+                    fail PlanError.DuplicateTalentSlot(talent_id)
+                }
+                talents.push(talent_id)
+            }
+            _ => ()
+        }
+        let band = layer.role.band()
+        let duplicate_z: Option<LayerId> = .None
+        for entry in z_orders {
+            if entry.0 == band && entry.1 == layer.z_order {
+                duplicate_z = .Some(entry.2)
+            }
+        }
+        match duplicate_z {
+            .Some(first) => fail PlanError.DuplicateBandZOrder {
+                z_order: layer.z_order
+                first
+                second: layer.id
+            }
+            .None => ()
+        }
+        z_orders.push((band, layer.z_order, layer.id))
+    }
+    let worked = layers.clone()
+    worked.sort_by { (a: StackLayer, b: StackLayer) -> Ordering => compare_stack_layer(a, b) }
+    LayerStack { layers: worked }
+}
+
+priv fn compare_stack_layer(a: StackLayer, b: StackLayer) -> Ordering {
+    let ab = a.role.band()
+    let bb = b.role.band()
+    if ab < bb {
+        .Less
+    } else if ab > bb {
+        .Greater
+    } else if a.z_order < b.z_order {
+        .Less
+    } else if a.z_order > b.z_order {
+        .Greater
+    } else if a.id.value < b.id.value {
+        .Less
+    } else if a.id.value > b.id.value {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn LayerStack.layers(stack: LayerStack) -> [StackLayer] {
+    stack.layers.view_of()
+}
+
+/// Output raster size in pixels.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct OutputSize {
+    priv width: u64
+    priv height: u64
+}
+
+pub fn OutputSize.new(width: u64, height: u64) -> OutputSize fails { PlanError } {
+    if width == 0 || height == 0 || width > MAX_OUTPUT_DIMENSION || height > MAX_OUTPUT_DIMENSION {
+        fail PlanError.InvalidOutputSize { width, height }
+    }
+    OutputSize { width, height }
+}
+
+pub fn OutputSize.width(o: OutputSize) -> u64 { o.width }
+pub fn OutputSize.height(o: OutputSize) -> u64 { o.height }
+
+/// An exact rectangle in output pixel space (may extend past the raster).
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct PixelRect {
+    pub left: Rational
+    pub top: Rational
+    pub right: Rational
+    pub bottom: Rational
+}
+
+/// Whole-pixel bounds obtained by rounding a `PixelRect` half-up.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct PixelBounds {
+    pub left: i64
+    pub top: i64
+    pub right: i64
+    pub bottom: i64
+}
+
+pub fn PixelRect.rounded(r: PixelRect) -> PixelBounds {
+    PixelBounds {
+        left: r.left.round_half_up()
+        top: r.top.round_half_up()
+        right: r.right.round_half_up()
+        bottom: r.bottom.round_half_up()
+    }
+}
+
+/// What a planned layer draws.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PlannedElement {
+    Background
+    Talent { talent_id: TalentId, key: KeyReference }
+    Foreground
+    /// The owner's matte, offset and blurred, drawn in black.
+    Shadow { matte: Option<KeyReference>, blur_radius_px: Rational }
+    /// The owner flipped vertically; opacity falls linearly from the planned
+    /// opacity at `fade_start_y` to zero at `fade_end_y` (output pixels).
+    Reflection { matte: Option<KeyReference>, fade_start_y: Rational, fade_end_y: Rational }
+}
+
+/// One draw in a frame plan, in output pixel space.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct PlannedLayer {
+    pub layer_id: LayerId
+    pub source: freemix.types.InputId
+    pub element: PlannedElement
+    pub rect: PixelRect
+    pub opacity: Rational
+    pub flip_vertical: bool
+}
+
+/// The complete, ordered draw list for one output frame.
+@derive(Eq, Show)
+pub struct FramePlan {
+    pub frame: u64
+    pub camera: CameraState
+    pub output: OutputSize
+    pub layers: Vec<PlannedLayer>
+}
+
+/// Maps set space to output pixels for one parallax depth.
+struct Projection {
+    priv origin_x: Rational
+    priv origin_y: Rational
+    priv scale_x: Rational
+    priv scale_y: Rational
+    priv zoom: Rational
+}
+
+priv fn projection_new(
+    camera: CameraState,
+    parallax_permille: u64,
+    output: OutputSize,
+) -> Projection fails { PlanError } {
+    let parallax = Rational.permille(parallax_permille.to_i64())
+    let half = Rational.new(1, 2)?
+    let zoom = Rational.ONE.checked_add(
+        camera.zoom().checked_sub(Rational.ONE)?.checked_mul(parallax)?
+    )?
+    let centre_x = half.checked_add(camera.pan_x().checked_sub(half)?.checked_mul(parallax)?)?
+    let centre_y = half.checked_add(camera.pan_y().checked_sub(half)?.checked_mul(parallax)?)?
+    let two = Rational.integer(2)
+    let half_window = Rational.ONE.checked_div(zoom.checked_mul(two)?)?
+    Projection {
+        origin_x: centre_x.checked_sub(half_window)?
+        origin_y: centre_y.checked_sub(half_window)?
+        scale_x: zoom.checked_mul(Rational.integer(output.width().to_i64()))?
+        scale_y: zoom.checked_mul(Rational.integer(output.height().to_i64()))?
+        zoom
+    }
+}
+
+priv fn projection_x(p: Projection, permille: i64) -> Rational fails { PlanError } {
+    Rational.permille(permille).checked_sub(p.origin_x)?.checked_mul(p.scale_x)?
+}
+
+priv fn projection_y(p: Projection, permille: i64) -> Rational fails { PlanError } {
+    Rational.permille(permille).checked_sub(p.origin_y)?.checked_mul(p.scale_y)?
+}
+
+priv fn projection_rect(p: Projection, rect: SetRect) -> PixelRect fails { PlanError } {
+    PixelRect {
+        left: projection_x(p, rect.left)?
+        top: projection_y(p, rect.top)?
+        right: projection_x(p, rect.right)?
+        bottom: projection_y(p, rect.bottom)?
+    }
+}
+
+/// Plans one output frame: for every layer in stack order, its shadow, then
+/// its reflection, then the layer itself, each as an exact pixel-space draw.
+/// The camera is clamped before projection.
+pub fn plan_frame(
+    stack: LayerStack,
+    camera: CameraState,
+    output: OutputSize,
+    frame: u64,
+) -> FramePlan fails { PlanError } {
+    let clamped = camera.clamped()?
+    let planned: Vec<PlannedLayer> = Vec.new<PlannedLayer>()
+    for layer in stack.layers {
+        let projection = projection_new(clamped, layer.parallax_permille, output)?
+        let opacity = Rational.permille(layer.opacity_permille.to_i64())
+        let matte = layer.role.matte()
+        match layer.shadow {
+            .Some(shadow) => {
+                let rect = SetRect.new(
+                    layer.rect.left + shadow.offset_x_permille,
+                    layer.rect.top + shadow.offset_y_permille,
+                    layer.rect.right + shadow.offset_x_permille,
+                    layer.rect.bottom + shadow.offset_y_permille,
+                )
+                let blur = Rational.integer(shadow.blur_radius_px.to_i64())
+                    .checked_mul(projection.zoom)?
+                let op = opacity.checked_mul(
+                    Rational.permille(shadow.opacity_permille.to_i64())
+                )?
+                planned.push(PlannedLayer {
+                    layer_id: layer.id
+                    source: layer.source
+                    element: .Shadow { matte, blur_radius_px: blur }
+                    rect: projection_rect(projection, rect)?
+                    opacity: op
+                    flip_vertical: false
+                })
+            }
+            .None => ()
+        }
+        match layer.reflection {
+            .Some(reflection) => {
+                let axis = reflection.axis_y_permille
+                let mirrored = SetRect.new(
+                    layer.rect.left,
+                    2 * axis - layer.rect.bottom,
+                    layer.rect.right,
+                    2 * axis - layer.rect.top,
+                )
+                let rect = projection_rect(projection, mirrored)?
+                let fade = rect.bottom.checked_sub(rect.top)?.checked_mul(
+                    Rational.permille(reflection.fade_permille.to_i64())
+                )?
+                let op = opacity.checked_mul(
+                    Rational.permille(reflection.opacity_permille.to_i64())
+                )?
+                planned.push(PlannedLayer {
+                    layer_id: layer.id
+                    source: layer.source
+                    element: .Reflection {
+                        matte
+                        fade_start_y: rect.top
+                        fade_end_y: rect.top.checked_add(fade)?
+                    }
+                    rect
+                    opacity: op
+                    flip_vertical: true
+                })
+            }
+            .None => ()
+        }
+        let element: PlannedElement = match layer.role {
+            .Background => .Background
+            .Talent { talent_id, key } => .Talent { talent_id, key }
+            .Foreground => .Foreground
+        }
+        planned.push(PlannedLayer {
+            layer_id: layer.id
+            source: layer.source
+            element
+            rect: projection_rect(projection, layer.rect)?
+            opacity
+            flip_vertical: false
+        })
+    }
+    FramePlan { frame, camera: clamped, output, layers: planned }
+}

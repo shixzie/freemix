@@ -1,0 +1,1247 @@
+namespace freemix.codec
+
+priv fn arg_index(args: Vec<str>, needle: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == needle { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn has_pair(args: Vec<str>, key: str, value: str) -> bool {
+    let i: u64 = 0
+    while i + 1u64 < args.len() {
+        if args[i] == key && args[i + 1u64] == value { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn queue_capacity(value: u64) -> QueueCapacity fails { QueueCapacityError } {
+    QueueCapacity.new(value)?
+}
+
+priv fn video_format() -> DecodedFormat {
+    DecodedFormat.Video(DecodedVideoFormat.new(
+        freemix.types.PixelFormat.Rgba8,
+        freemix.types.VideoDimensions { width: 64u64, height: 36u64 },
+    ))
+}
+
+priv fn encoded_format(codec: KnownCodec) -> EncodedFormat {
+    EncodedFormat.new(codec.codec_id(), codec.media_kind(), TimeBase { num: 1u64, den: 1000u64 })
+}
+
+priv fn default_spec() -> AvFormatSpec {
+    AvFormatSpec.new(
+        freemix.types.VideoDimensions { width: 1280u64, height: 720u64 },
+        freemix.types.FrameRate { num: 30000u64, den: 1001u64 },
+        48_000u64,
+        2u64,
+        "stereo",
+    )
+}
+
+priv fn encode_rejects(config: EncodeConfig) -> bool {
+    try {
+        let _ = build_encode_args(config)?
+        false
+    } catch {
+        FfmpegError.InvalidConfig => true,
+        _ => false
+    }
+}
+
+priv fn make_audio_frames(count: u64, samples: u64) -> Vec<FrameRecord> {
+    let frames: Vec<FrameRecord> = []
+    let i: u64 = 0
+    while i < count {
+        frames.push(FrameRecord.audio_frame(i.to_i64() * samples.to_i64(), samples.to_i64(), samples))
+        i += 1u64
+    }
+    frames
+}
+
+priv fn probe_sample_json() -> str {
+    r#"{
+      "streams": [
+        {"index":4,"codec_name":"h264","codec_type":"video","width":1920,"height":1080,
+         "pix_fmt":"yuv420p","sample_aspect_ratio":"1:1","time_base":"1/90000",
+         "r_frame_rate":"30000/1001","avg_frame_rate":"30000/1001","start_pts":-100,
+         "color_primaries":"bt709","color_transfer":"bt709","color_space":"bt709",
+         "color_range":"tv","bit_rate":"6000000","tags":{"language":"eng","title":"Main"},
+         "disposition":{"default":0,"attached_pic":0},"unknown_field":{"nested":[1,2,3]}},
+        {"index":5,"codec_name":"mjpeg","codec_type":"video","width":600,"height":600,
+         "pix_fmt":"yuvj420p","time_base":"1/90000","disposition":{"default":0,"attached_pic":1}},
+        {"index":2,"codec_name":"aac","codec_type":"audio","sample_rate":"48000",
+         "channels":2,"channel_layout":"stereo","time_base":"1/48000",
+         "bit_rate":"128000","disposition":{"default":1,"attached_pic":0},
+         "tags":{"language":"eng"}},
+        {"index":3,"codec_name":"subrip","codec_type":"subtitle",
+         "disposition":{"default":0,"attached_pic":0}}
+      ],
+      "format":{"format_name":"matroska,webm","format_long_name":"Matroska",
+        "start_time":"0.000000","duration":"123.456000","bit_rate":"5120000",
+        "unknown_format_key":"ignored"},
+      "extra_top_level":{"more":[true,null]}
+    }"#
+}
+
+test "known codec identifiers and media kinds" {
+    assert KnownCodec.H264.as_str() == "video/h264"
+    assert KnownCodec.H265.media_kind() is .Video
+    assert KnownCodec.Aac.media_kind() is .Audio
+    assert KnownCodec.Opus.as_str() == "audio/opus"
+    assert KnownCodec.ProRes.media_kind() is .Video
+    assert KnownCodec.Mjpeg.ffmpeg_encoder() is .Some("mjpeg")
+    assert KnownCodec.Pcm.ffmpeg_encoder() is .Some("pcm_s16le")
+    assert KnownCodec.Opus.ffmpeg_encoder() is .Some("libopus")
+}
+
+test "portable identifiers are bounded and validated" {
+    let codec = CodecId.new("video/h264")?
+    assert codec.as_str() == "video/h264"
+    let valid_profile = try {
+        let _ = CodecProfile.new("high")?
+        true
+    } catch { _ => false }
+    assert valid_profile
+}
+
+test "portable identifier validation rejects empty oversized and invalid values" {
+    let rejected_1 = try {
+        let _ = CodecId.new("")?
+        false
+    } catch { _ => true }
+    assert rejected_1
+    let rejected_2 = try {
+        let _ = CodecId.new("bad space")?
+        false
+    } catch { _ => true }
+    assert rejected_2
+    let rejected_3 = try {
+        let _ = CodecProfile.new("")?
+        false
+    } catch { _ => true }
+    assert rejected_3
+    let rejected_4 = try {
+        let _ = CodecProfile.new("bad!")?
+        false
+    } catch { _ => true }
+    assert rejected_4
+    let rejected_5 = try {
+        let _ = CodecLevel.new("")?
+        false
+    } catch { _ => true }
+    assert rejected_5
+    let rejected_6 = try {
+        let _ = TimeBase.new(0, 1)?
+        false
+    } catch { _ => true }
+    assert rejected_6
+    let rejected_7 = try {
+        let _ = TimeBase.new(1, 0)?
+        false
+    } catch { _ => true }
+    assert rejected_7
+    let profile = CodecProfile.new("high")?
+    let level = CodecLevel.new("4.1")?
+    let tb_bad = try {
+        let _ = TimeBase.new(0u64, 0u64)?
+        false
+    } catch { FormatError.InvalidTimeBase { .. } => true, _ => false }
+    assert tb_bad
+    let format = encoded_format(KnownCodec.H264)
+        .with_profile(profile)
+        .with_level(level)
+        .with_codec_config([1u8, 2u8, 3u8].to_vec())?
+    assert format.profile is .Some(p) && p.as_str() == "high"
+    assert format.level is .Some(l) && l.as_str() == "4.1"
+    assert format.codec_config.len() == 3u64
+}
+
+test "encoded format json roundtrip" {
+    let format = encoded_format(KnownCodec.H264)
+        .with_profile(CodecProfile.new("main")?)
+        .with_level(CodecLevel.new("3.1")?)
+        .with_codec_config([0u8, 0u8, 0u8, 1u8, 0x67u8].to_vec())?
+    let json = std.json.encode(format)
+    let back = std.json.decode<EncodedFormat>(json)?
+    assert back.codec.as_str() == "video/h264"
+    assert back.media_kind == .Video
+    assert back.codec_config.len() == 5u64
+    assert back.time_base == TimeBase { num: 1u64, den: 1000u64 }
+}
+
+test "decoder and encoder capabilities enforce codec profile format and capacity" {
+    let capacity = queue_capacity(4u64)?
+    let dec = DecoderCapability.new(
+        KnownCodec.H264.codec_id(),
+        .Video,
+        [video_format()].to_vec(),
+        capacity,
+    ).with_profiles([CodecProfile.new("high")?].to_vec())
+        .with_reconfiguration(true)
+    let input = encoded_format(KnownCodec.H264).with_profile(CodecProfile.new("high")?)
+    let config = DecoderConfig.new(input, video_format(), queue_capacity(2u64)?)?
+    assert dec.supports(config)
+    assert dec.supports_reconfiguration
+    let too_big = DecoderConfig.new(encoded_format(KnownCodec.H264), video_format(), queue_capacity(8u64)?)?
+    assert !dec.supports(too_big)
+    let wrong_codec = DecoderConfig.new(encoded_format(KnownCodec.H265), video_format(), queue_capacity(2u64)?)?
+    assert !dec.supports(wrong_codec)
+    let enc = EncoderCapability.new(
+        KnownCodec.H264.codec_id(),
+        .Video,
+        [video_format()].to_vec(),
+        capacity,
+    ).with_keyframe_requests(true)
+    let econfig = EncoderConfig.new(video_format(), encoded_format(KnownCodec.H264), queue_capacity(4u64)?)?
+    assert enc.supports(econfig)
+    assert enc.supports_keyframe_requests
+    validate_keyframe_request(enc, .Ready, .NextFrame)?
+    let rejected_8 = try {
+        let _ = validate_keyframe_request(enc, .Draining, .NextFrame)?
+        false
+    } catch { _ => true }
+    assert rejected_8
+    let catalog = CodecCatalog.new(
+        CodecCapabilities.new("local", "1")
+            .with_decoder(dec)
+            .with_encoder(enc),
+    )
+    catalog.require_decoder(config)?
+    catalog.require_encoder(econfig)?
+    let mismatch = EncoderConfig.new(video_format(), encoded_format(KnownCodec.H265), queue_capacity(4u64)?)?
+    let refused = try {
+        let _ = catalog.require_encoder(mismatch)?
+        true
+    } catch { CodecError { kind: .CapabilityMismatch { .. } } => true, _ => false }
+    assert refused
+    let unhealthy = CodecCapabilities.new("local", "1").with_health(.Unavailable).with_decoder(dec)
+    assert !unhealthy.supports_decoder(config)
+}
+
+test "decoder and encoder configs reject media kind mismatch" {
+    let bad_dec = try {
+        DecoderConfig.new(encoded_format(KnownCodec.Aac), video_format(), queue_capacity(2u64)?)?
+        false
+    } catch { CodecError { kind: .CapabilityMismatch { mismatch: .MediaKind } } => true, _ => false }
+    assert bad_dec
+    let audio = DecodedFormat.Audio(DecodedAudioFormat.new(48_000u64, 2u64, .Stereo)?)
+    let bad_enc = try {
+        EncoderConfig.new(audio, encoded_format(KnownCodec.H264), queue_capacity(2u64)?)?
+        false
+    } catch { CodecError { kind: .CapabilityMismatch { mismatch: .MediaKind } } => true, _ => false }
+    assert bad_enc
+}
+
+test "pixel and sample format negotiation follows preference order" {
+    let dims = freemix.types.VideoDimensions { width: 128u64, height: 72u64 }
+    let outputs: Vec<DecodedFormat> = [
+        DecodedFormat.Video(DecodedVideoFormat.new(freemix.types.PixelFormat.Nv12, dims)),
+        DecodedFormat.Video(DecodedVideoFormat.new(freemix.types.PixelFormat.Rgba8, dims)),
+        DecodedFormat.Audio(DecodedAudioFormat.new(44_100u64, 2u64, .Stereo)?),
+    ].to_vec()
+    let negotiated = negotiate_video_format(outputs.clone(), dims, [freemix.types.PixelFormat.Rgba8, freemix.types.PixelFormat.Nv12].to_vec())
+    assert negotiated is .Some(v) && v.pixel_format is .Rgba8
+    let fallback = negotiate_video_format(outputs.clone(), dims, [freemix.types.PixelFormat.P010].to_vec())
+    assert fallback is .Some(v) && v.pixel_format is .Nv12
+    let none = negotiate_video_format(outputs.clone(), freemix.types.VideoDimensions { width: 1u64, height: 1u64 }, [freemix.types.PixelFormat.Rgba8].to_vec())
+    assert none is .None
+    let audio = negotiate_audio_format(outputs, 48_000u64, 2u64)
+    assert audio is .Some(a) && a.sample_rate == 44_100u64
+    let video_limits = DEFAULT_VIDEO_LIMITS
+    let vf = DecodedVideoFormat.new(freemix.types.PixelFormat.Rgba8, freemix.types.VideoDimensions { width: 64u64, height: 64u64 })
+    assert validate_video_format(vf, video_limits)? == vf
+    let too_wide = DecodedVideoFormat.new(freemix.types.PixelFormat.Rgba8, freemix.types.VideoDimensions { width: 9000u64, height: 10u64 })
+    let rejected_9 = try {
+        let _ = validate_video_format(too_wide, video_limits)?
+        false
+    } catch { ProbeError.LimitExceeded { kind: .Width, .. } => true, _ => false }
+    assert rejected_9
+    let bad_audio = DecodedAudioFormat { sample_rate: 0u64, channels: 2u64, layout: .Stereo }
+    let rejected_10 = try {
+        let _ = validate_audio_format(bad_audio)?
+        false
+    } catch { FormatError.InvalidSampleRate { .. } => true, _ => false }
+    assert rejected_10
+}
+
+test "bounded queue preserves ownership on backpressure and FIFO order" {
+    let queue: BoundedQueue<u64> = BoundedQueue.new(queue_capacity(2u64)?)
+    assert queue.is_empty()
+    assert queue.remaining() == 2u64
+    assert queue.try_push(10u64) is .Accepted
+    assert queue.try_push(20u64) is .Accepted
+    assert queue.is_full()
+    let push = queue.try_push(30u64)
+    match push {
+        .Full { item } => assert item == 30u64
+        _ => assert false
+    }
+    assert queue.len() == 2u64
+    assert queue.pop() is .Some(10u64)
+    assert queue.try_push(30u64) is .Accepted
+    assert queue.pop() is .Some(20u64)
+    assert queue.pop() is .Some(30u64)
+    assert queue.pop() is .None
+    let rejected_11 = try {
+        let _ = QueueCapacity.new(0u64)?
+        false
+    } catch { QueueCapacityError.Zero => true, _ => false }
+    assert rejected_11
+    let rejected_12 = try {
+        let _ = QueueCapacity.new(QUEUE_CAPACITY_MAX + 1u64)?
+        false
+    } catch { QueueCapacityError.TooLarge { .. } => true, _ => false }
+    assert rejected_12
+}
+
+test "bounded queue supports drop-oldest and reject policies" {
+    let queue: BoundedQueue<u64> = BoundedQueue.new(queue_capacity(2u64)?)
+    assert queue.try_push(1u64) is .Accepted
+    assert queue.try_push(2u64) is .Accepted
+    let dropped = queue.try_push_with(3u64, .DropOldest)
+    match dropped {
+        .AcceptedDropped { dropped: value } => assert value == 1u64
+        _ => assert false
+    }
+    assert queue.pop() is .Some(2u64)
+    assert queue.try_push(4u64) is .Accepted
+    let rejected = queue.try_push_with(5u64, .Reject)
+    match rejected {
+        .Full { item } => assert item == 5u64
+        _ => assert false
+    }
+    assert queue.pop() is .Some(3u64)
+    assert queue.pop() is .Some(4u64)
+    assert queue.is_empty()
+}
+
+test "bounded queue property: capacity bounds and FIFO invariants" (seed: u64, mut t: std.Tape) {
+    for _ in 0..24 {
+        let capacity = t.uint_span(1u64, 8u64)
+        let queue: BoundedQueue<u64> = BoundedQueue.new(queue_capacity(capacity)?)
+        let expected: Vec<u64> = []
+        let step: u64 = 0
+        while step < 24u64 {
+            let do_push = t.pick(2u64) == 0u64
+            if do_push {
+                let value = t.uint_span(0u64, 1000u64)
+                let outcome = queue.try_push(value)
+                if expected.len() < capacity {
+                    assert outcome is .Accepted
+                    expected.push(value)
+                } else {
+                    match outcome {
+                        .Full { item } => assert item == value
+                        _ => assert false
+                    }
+                }
+            } else {
+                let popped = queue.pop()
+                if expected.len() == 0u64 {
+                    assert popped is .None
+                } else {
+                    let want = expected[0]
+                    match popped {
+                        .Some(value) => assert value == want
+                        _ => assert false
+                    }
+                    std.Vec.drop_front(mut expected, 1u64)
+                }
+            }
+            assert queue.len() == expected.len()
+            assert queue.len() <= capacity
+            assert queue.remaining() == capacity - queue.len()
+            assert queue.is_full() == (queue.len() == capacity)
+            step += 1u64
+        }
+    }
+}
+
+test "packet and frame queues keep ownership and stream metadata" {
+    let packets: BoundedQueue<EncodedPacket> = BoundedQueue.new(queue_capacity(1u64)?)
+    let first = EncodedPacket.new(1u32, 40i64, true, [1u8, 2u8].to_vec())
+    assert queue_packet(mut packets, first) is .Accepted
+    let rejected = queue_packet(mut packets, EncodedPacket.new(1u32, 80i64, false, [3u8].to_vec()))
+    match rejected {
+        .Full { item } => {
+            assert item.pts == 80i64
+            assert item.bytes.len() == 1u64
+        }
+        _ => assert false
+    }
+    let popped = packets.pop()
+    assert popped is .Some(p) && p.pts == 40i64 && p.keyframe
+    let frames: BoundedQueue<DecodedFrame> = BoundedQueue.new(queue_capacity(1u64)?)
+    let frame = DecodedFrame.new(1u32, 0i64, 64u64, 36u64, .Rgba8, [0u8; 4].to_vec())
+    assert queue_frame(mut frames, frame) is .Accepted
+    match frames.pop() {
+        .Some(f) => assert f.width == 64u64
+        .None => assert false
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum QueueAct { Push, Pop }
+
+@derive(Copy)
+priv struct QueueModel { priv capacity: u64 }
+
+impl verify.Model<u64, QueueAct> for QueueModel {
+    fn init(m: Self, mut out: Vec<u64>) { out.push(0u64) }
+    fn actions(m: Self, s: u64, mut out: Vec<QueueAct>) {
+        if s < m.capacity { out.push(.Push) }
+        if s > 0u64 { out.push(.Pop) }
+    }
+    fn step(m: Self, s: u64, a: QueueAct) -> Option<u64> {
+        match a {
+            .Push => .Some(s + 1u64)
+            .Pop => .Some(s - 1u64)
+        }
+    }
+    fn check(m: Self, s: u64, mut broken: Vec<verify.FailureId>) {
+        if s > m.capacity {
+            broken.push(verify.FailureId.invariant("queue_len", verify.FailureKind.Custom("over_capacity")))
+        }
+    }
+}
+
+impl verify.Named<QueueAct> for QueueModel {
+    fn action_name(_m: Self, a: QueueAct) -> str {
+        match a { .Push => "push", .Pop => "pop" }
+    }
+}
+
+test "verify model: bounded queue never exceeds capacity and never underflows" {
+    let sp = verify.spec<QueueModel, u64, QueueAct>(QueueModel { capacity: 3u64 })
+    let report = sp.try_explore(.{ name: "codec_bounded_queue", max_states: .Some(10_000u64) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+test "probe parses realistic ffprobe JSON with attachments and unknown keys" {
+    let probe = parse_probe(probe_sample_json(), 8u64)?
+    assert probe.format.name == "matroska,webm"
+    assert probe.format.long_name is .Some("Matroska")
+    assert probe.format.duration is .Some("123.456000")
+    assert probe.format.bit_rate is .Some(5120000u64)
+    assert probe.streams.len() == 4u64
+    let video = probe.select_video(.Best)?
+    assert video.index == 4u64
+    assert video.codec_name is .Some("h264")
+    assert video.width is .Some(1920u64) && video.height is .Some(1080u64)
+    assert video.pixel_format is .Some("yuv420p")
+    assert video.time_base is .Some(tb) && tb.num == 1u64 && tb.den == 90000u64
+    assert video.r_frame_rate is .Some("30000/1001")
+    assert video.frame_rate is .Some(rate) && rate.num == 30000u64 && rate.den == 1001u64
+    assert video.start_pts is .Some(-100i64)
+    assert video.bit_rate is .Some(6000000u64)
+    assert video.language is .Some("eng") && video.title is .Some("Main")
+    assert video.default == false && video.attached_picture == false
+    assert probe.streams[1].attached_picture && probe.streams[1].index == 5u64
+    let attached_select = try {
+        let _ = probe.select_video(.Index(5u64))?
+        false
+    } catch { ProbeError.InvalidSelector => true, _ => false }
+    assert attached_select
+    let rejected_13 = try {
+        let _ = probe.select_video(.Index(2u64))?
+        false
+    } catch { ProbeError.InvalidSelector => true, _ => false }
+    assert rejected_13
+    let audio = probe.select_audio(.Best)?
+    assert audio.index == 2u64 && audio.default
+    assert audio.sample_rate is .Some(48000u64) && audio.channels is .Some(2u64)
+    assert audio.channel_layout is .Some("stereo")
+    let rejected_14 = try {
+        let _ = probe.select_audio(.Index(4u64))?
+        false
+    } catch { ProbeError.InvalidSelector => true, _ => false }
+    assert rejected_14
+}
+
+test "probe handles N/A values, zero rates, malformed fields, and limits" {
+    let json = r#"{
+      "streams": [
+        {"index":0,"codec_type":"video","codec_name":"h264","width":"N/A","height":"N/A",
+         "r_frame_rate":"N/A","avg_frame_rate":"0/0","time_base":"1/1000",
+         "disposition":{"default":0,"attached_pic":0}},
+        {"index":1,"codec_type":"audio","codec_name":"aac","sample_rate":"N/A",
+         "channels":2,"bit_rate":"N/A","time_base":"1/48000",
+         "disposition":{"default":0,"attached_pic":0}}
+      ],
+      "format":{"format_name":"wav","duration":"N/A","start_time":"N/A","bit_rate":"N/A"}
+    }"#
+    let probe = parse_probe(json, 4u64)?
+    let video = probe.select_video(.Best)?
+    assert video.width is .None && video.height is .None
+    assert video.r_frame_rate is .Some("N/A")
+    assert video.frame_rate is .None
+    let audio = probe.select_audio(.Best)?
+    assert audio.sample_rate is .None && audio.bit_rate is .None
+    assert parse_optional_microseconds(probe.format.duration) is .None
+    assert parse_frame_rate("N/A") is .None
+    assert parse_frame_rate("0/0") is .None
+    assert parse_frame_rate("30000/1001") is .Some(r) && r.num == 30000u64
+    let rejected_15 = try {
+        let _ = parse_probe(json, 1u64)?
+        false
+    } catch { ProbeError.StreamLimit { actual: 2u64, maximum: 1u64 } => true, _ => false }
+    assert rejected_15
+    let bad_timebase = json.replace("\"1/1000\"", "\"0/0\"")
+    let rejected_16 = try {
+        let _ = parse_probe(bad_timebase, 4u64)?
+        false
+    } catch { ProbeError.MalformedProbe => true, _ => false }
+    assert rejected_16
+    let duplicate = json.replace("\"index\":1", "\"index\":0")
+    let rejected_17 = try {
+        let _ = parse_probe(duplicate, 4u64)?
+        false
+    } catch { ProbeError.MalformedProbe => true, _ => false }
+    assert rejected_17
+    let rejected_18 = try {
+        let _ = parse_probe("not json", 4u64)?
+        false
+    } catch { ProbeError.MalformedProbe => true, _ => false }
+    assert rejected_18
+    let rejected_19 = try {
+        let _ = parse_probe("{}", 4u64)?
+        false
+    } catch { ProbeError.MalformedProbe => true, _ => false }
+    assert rejected_19
+}
+
+test "probe validates video stream constraints and supported formats" {
+    let limits = DEFAULT_LIMITS
+    let good = ProbeStream {
+        index: 0u64
+        kind: .Video
+        codec_name: .Some("h264")
+        time_base: .Some(TimeBase { num: 1u64, den: 90000u64 })
+        width: .Some(1920u64)
+        height: .Some(1080u64)
+        pixel_format: .Some("yuv420p")
+        sample_aspect_ratio: .Some("1:1")
+        field_order: .Some("progressive")
+        rotation_degrees: .Some(0i64)
+        color_primaries: .Some("bt709")
+        color_transfer: .Some("bt709")
+        color_space: .Some("bt709")
+        color_range: .Some("tv")
+        sample_rate: .None
+        channels: .None
+        channel_layout: .None
+        default: true
+        attached_picture: false
+        r_frame_rate: .Some("30/1")
+        avg_frame_rate: .Some("30/1")
+        frame_rate: .Some(freemix.types.FPS_30)
+        start_pts: .None
+        bit_rate: .None
+        duration: .None
+        language: .None
+        title: .None
+    }
+    let validated = validate_video_stream(limits, good)?
+    assert validated.width == 1920u64 && validated.pixel_format == "yuv420p"
+    let mut_bad = good.clone()
+    mut_bad.sample_aspect_ratio = .Some("4:3")
+    let rejected_20 = try {
+        let _ = validate_video_stream(limits, mut_bad)?
+        false
+    } catch { ProbeError.Unsupported { reason: .NonSquarePixels } => true, _ => false }
+    assert rejected_20
+    let mut_rot = good.clone()
+    mut_rot.rotation_degrees = .Some(90i64)
+    let rejected_21 = try {
+        let _ = validate_video_stream(limits, mut_rot)?
+        false
+    } catch { ProbeError.Unsupported { reason: .Rotation } => true, _ => false }
+    assert rejected_21
+    let mut_interlaced = good.clone()
+    mut_interlaced.field_order = .Some("tt")
+    let rejected_22 = try {
+        let _ = validate_video_stream(limits, mut_interlaced)?
+        false
+    } catch { ProbeError.Unsupported { reason: .InterlacedVideo } => true, _ => false }
+    assert rejected_22
+    let mut_bad_pix = good.clone()
+    mut_bad_pix.pixel_format = .Some("rgb48be")
+    let rejected_23 = try {
+        let _ = validate_video_stream(limits, mut_bad_pix)?
+        false
+    } catch { ProbeError.Unsupported { reason: .PixelFormat } => true, _ => false }
+    assert rejected_23
+    let mut_hdr = good.clone()
+    mut_hdr.pixel_format = .Some("yuv420p10le")
+    mut_hdr.color_transfer = .Some("smpte2084")
+    let rejected_24 = try {
+        let _ = validate_video_stream(limits, mut_hdr)?
+        false
+    } catch { ProbeError.Unsupported { reason: .HdrTransfer } => true, _ => false }
+    assert rejected_24
+    let mut_wide = good.clone()
+    mut_wide.width = .Some(9000u64)
+    let rejected_25 = try {
+        let _ = validate_video_stream(limits, mut_wide)?
+        false
+    } catch { ProbeError.LimitExceeded { kind: .Width, .. } => true, _ => false }
+    assert rejected_25
+    assert supported_non_alpha_pixel_format("nv12")
+    assert supported_alpha_pixel_format("yuva420p")
+    assert source_has_alpha("rgba")
+    assert is_hdr_transfer("arib-std-b67")
+    let mapped = map_audio_layout(.None, 2u64)?
+    assert mapped.0 == "stereo"
+    let rejected_26 = try {
+        let _ = map_audio_layout(.Some("weird"), 2u64)?
+        false
+    } catch { ProbeError.Unsupported { reason: .AudioLayout } => true, _ => false }
+    assert rejected_26
+}
+
+test "audio seek and PTS rescale math is exact and overflow-safe" {
+    assert parse_input_start_microseconds(.None)? == 0i64
+    assert parse_input_start_microseconds(.Some("5.000000"))? == 5_000_000i64
+    assert parse_input_start_microseconds(.Some("-0.125000"))? == -125_000i64
+    assert parse_input_start_microseconds(.Some("1.5"))? == 1_500_000i64
+    assert parse_input_start_microseconds(.Some("1.2300000"))? == 1_230_000i64
+    let rejected_27 = try {
+        let _ = parse_input_start_microseconds(.Some("1.2345678"))?
+        false
+    } catch { _ => true }
+    assert rejected_27
+    let rejected_28 = try {
+        let _ = parse_input_start_microseconds(.Some("1.x"))?
+        false
+    } catch { _ => true }
+    assert rejected_28
+    let rejected_29 = try {
+        let _ = parse_input_start_microseconds(.Some(""))?
+        false
+    } catch { _ => true }
+    assert rejected_29
+    for sample_rate in [44_100u64, 48_000u64] {
+        let tb = TimeBase.new(1u64, sample_rate)?
+        let base = sample_rate * 5u64
+        let pts = base.to_i64() + 2048i64
+        assert sample_pts(pts, sample_rate, tb)? == pts
+        assert timestamp_microseconds_floor(pts, tb)? == 5_000_000i64 + (2048u64 * 1_000_000u64 / sample_rate).to_i64()
+        assert rescale_floor(pts, tb, sample_rate)? == pts
+    }
+    let tb90000 = TimeBase.new(1u64, 90_000u64)?
+    assert timestamp_microseconds_floor(-1i64, tb90000)? == -12i64
+    assert rescale_floor(-1i64, TimeBase.new(1u64, 48_000u64)?, 48_000u64)? == -1i64
+    assert rescale_floor(1i64, TimeBase.new(1u64, 3u64)?, 1u64)? == 0i64
+    assert rescale_floor(-1i64, TimeBase.new(1u64, 3u64)?, 1u64)? == -1i64
+}
+
+test "PTS timebase rescale property matches floor and ceiling identities" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let num = t.uint_span(1u64, 1001u64)
+        let den = t.uint_span(1u64, 100_000u64)
+        let rate = t.uint_span(1u64, 192_000u64)
+        let pts = t.uint_span(0u64, 10_000_000u64).to_i64()
+        let tb = TimeBase { num: num, den: den }
+        let got = rescale_floor(pts, tb, rate)?
+        let prod = std.u64.saturating_mul(std.u64.saturating_mul(pts.to_u64(), num), rate)
+        let want = (prod / den).to_i64()
+        assert got == want
+        let micros = timestamp_microseconds_floor(pts, tb)?
+        let micros_prod = std.u64.saturating_mul(std.u64.saturating_mul(pts.to_u64(), num), 1_000_000u64)
+        assert micros == (micros_prod / den).to_i64()
+        let negative = 0i64 - pts
+        let negative_got = rescale_floor(negative, tb, rate)?
+        let negative_want = if prod % den == 0u64 { 0i64 - want } else { 0i64 - want - 1i64 }
+        assert negative_got == negative_want
+    }
+}
+
+test "sample_pts rejects fractional samples and overflow" {
+    let fractional = try {
+        sample_pts(1i64, 48_000u64, TimeBase.new(1u64, 44_100u64)?)?
+        false
+    } catch { FfmpegError.InvalidTimeline => true, _ => false }
+    assert fractional
+    let overflow = try {
+        sample_pts(std.i64.MAX, 192_000u64, TimeBase.new(1000u64, 1u64)?)?
+        false
+    } catch { FfmpegError.InvalidTimeline => true, _ => false }
+    assert overflow
+}
+
+test "showinfo diagnostics and timestamps parse padded and compact lines" {
+    let stderr = "[Parsed_showinfo_3 @ 0x1] config in time_base: 1/90000\n[Parsed_showinfo_3 @ 0x1] n:   0 pts: 262800 pts_time:2.92 duration: 3600\n[Parsed_showinfo_3 @ 0x1] n:   1 pts: 266400 pts_time:2.95 duration: 3600\n[Parsed_ashowinfo_5 @ 0x2] n:0 pts:48000 pts_time:1 fmt:flt\n"
+    let pts = showinfo_pts(stderr, "showinfo")
+    assert pts.len() == 2u64
+    assert pts[0] == 262_800i64 && pts[1] == 266_400i64
+    let apts = parse_showinfo(stderr, "ashowinfo")
+    assert apts.len() == 1u64 && apts[0] == 48_000i64
+    let diag = "[Parsed_ashowinfo_0 @ 0x1] n:0 pts:330750 pts_time:7.5 fmt:s16 channels:2 chlayout:stereo rate:44100 nb_samples:1024\n"
+    validate_diagnostic(diag, 330_750i64, 44_100u64)?
+    let rejected_30 = try {
+        let _ = validate_diagnostic(diag, 330_751i64, 44_100u64)?
+        false
+    } catch { FfmpegError.InvalidTimeline => true, _ => false }
+    assert rejected_30
+    let rejected_31 = try {
+        let _ = validate_diagnostic(diag, 330_750i64, 48_000u64)?
+        false
+    } catch { FfmpegError.InvalidTimeline => true, _ => false }
+    assert rejected_31
+    let rejected_32 = try {
+        let _ = validate_diagnostic("n:1 pts:1 rate:48000", 1i64, 48_000u64)?
+        false
+    } catch { FfmpegError.InvalidTimeline => true, _ => false }
+    assert rejected_32
+}
+
+test "audio metadata index discovers checkpoints resumes and evicts" {
+    let limits = DEFAULT_LIMITS
+    let index = AudioMetadataIndex.new(limits)
+    let frames = make_audio_frames(140u64, 1024u64)
+    let plans = index.probe_plans(3u64, 4u64)?
+    assert plans.len() == 1u64
+    assert plans[0].checkpoint is .None
+    assert plans[0].target_ordinal == 67u64
+    assert plans[0].packet_budget == 71u64
+    index.note_probe(plans[0].clone())
+    index.commit(plans[0].clone(), frames.clone(), false)?
+    assert index.next_ordinal() == 67u64
+    assert index.telemetry.discovered_records == 67u64
+    assert index.telemetry.probe_calls == 1u64
+    assert index.checkpoints.len() == 2u64
+    assert index.checkpoints[0].ordinal == 0u64 && index.checkpoints[1].ordinal == 64u64
+    assert index.sample_at(65u64) is .Some(66_560u64)
+    assert index.sample_at(999u64) is .None
+    assert index.contains(0u64, 10u64)
+    assert !index.contains(50u64, 60u64) || index.contains(0u64, 60u64)
+    assert index.records_from(64u64, 2u64).len() == 2u64
+    assert index.records_through(66u64, 2u64).len() == 2u64
+    let resumed_plans = index.probe_plans(70u64, 4u64)?
+    assert resumed_plans.len() == 1u64 || resumed_plans.len() == 2u64
+    let plan = resumed_plans[0]
+    assert plan.checkpoint is .Some(cp) && cp.ordinal == 64u64
+    assert plan.target_ordinal == 134u64
+    assert plan.packet_budget == 74u64
+    index.note_probe(plan.clone())
+    assert index.telemetry.resumed_probe_calls == 1u64
+    let resumed_frames: Vec<FrameRecord> = []
+    let k: u64 = 64u64
+    while k < 134u64 {
+        resumed_frames.push(FrameRecord.audio_frame(k.to_i64() * 1024i64, 1024i64, 1024u64))
+        k += 1u64
+    }
+    index.commit(plan, resumed_frames, true)?
+    assert index.next_ordinal() == 134u64
+    assert index.next_sample == 134u64 * 1024u64
+    assert index.end_of_stream()
+    assert index.telemetry.recomputed_records == 3u64
+
+    let small = DEFAULT_LIMITS
+    small.max_audio_metadata_records = 2u64
+    small.max_audio_metadata_checkpoints = 1u64
+    small.audio_metadata_checkpoint_interval = 1u64
+    small.max_audio_metadata_bytes = 512u64
+    let tiny = AudioMetadataIndex.new(small)
+    let tiny_plan = tiny.probe_plans(4u64, 0u64)?
+    tiny.commit(tiny_plan[0].clone(), make_audio_frames(5u64, 10u64), false)?
+    assert tiny.records.len() <= 2u64
+    assert tiny.checkpoints.len() <= 1u64
+    assert tiny.telemetry.evicted_records >= 3u64
+    assert tiny.telemetry.evicted_checkpoints >= 1u64
+    tiny.invalidate()
+    assert tiny.next_ordinal() == 0u64 && tiny.records.len() == 0u64
+    assert tiny.telemetry.invalidations == 1u64
+}
+
+test "key throttle locks out wrong keys exponentially up to the cap" {
+    let throttle = KeyThrottle.new()
+    let peer = PeerAddr.from_octets(203u8, 0u8, 113u8, 7u8)
+    let now: u64 = 1_000u64
+    let f: u64 = 1u64
+    while f < FREE_KEY_FAILURES {
+        assert throttle.admits(peer, now)
+        assert throttle.failed(peer, now) is .None
+        f += 1u64
+    }
+    let expected: u64 = KEY_LOCKOUT_BASE_MS
+    let failures: u64 = FREE_KEY_FAILURES
+    let idx: u64 = 0
+    while idx < 12u64 {
+        assert throttle.admits(peer, now)
+        let lockout = throttle.failed(peer, now)
+        match lockout {
+            .Some(value) => {
+                assert value.failures == failures + idx
+                assert value.lockout_ms == expected
+                assert value.peer == .V4(peer_v4(peer))
+            }
+            .None => assert false
+        }
+        assert !throttle.admits(peer, now)
+        assert !throttle.admits(peer, now + expected - 1u64)
+        now += expected
+        let doubled = expected * 2u64
+        expected = std.num.min<u64>(doubled, KEY_LOCKOUT_MAX_MS)
+        idx += 1u64
+    }
+    assert expected == KEY_LOCKOUT_MAX_MS
+    assert throttle.admits(PeerAddr.from_octets(203u8, 0u8, 113u8, 8u8), now)
+}
+
+priv fn peer_v4(peer: PeerAddr) -> u32 {
+    match peer {
+        .V4(value) => value
+        .V6(_) => 0u32
+    }
+}
+
+test "key throttle forgets peers on success or quiet period and shares ipv6 prefixes" {
+    let throttle = KeyThrottle.new()
+    let peer = PeerAddr.from_octets(203u8, 0u8, 113u8, 7u8)
+    let now: u64 = 5_000u64
+    let i: u64 = 0
+    while i < FREE_KEY_FAILURES {
+        let _ = throttle.failed(peer, now)
+        i += 1u64
+    }
+    assert !throttle.admits(peer, now)
+    throttle.succeeded(peer)
+    assert throttle.admits(peer, now)
+    assert throttle.failed(peer, now) is .None
+
+    let later = now + KEY_FAILURE_MEMORY_MS
+    assert throttle.admits(peer, later)
+    assert throttle.len() == 0u64
+    assert throttle.failed(peer, later) is .None
+
+    let v6a = PeerAddr.V6([0x2001u16, 0x0db8u16, 1u16, 2u16, 0u16, 0u16, 0u16, 1u16])
+    let v6b = PeerAddr.V6([0x2001u16, 0x0db8u16, 1u16, 2u16, 9u16, 9u16, 9u16, 9u16])
+    let v6_other = PeerAddr.V6([0x2001u16, 0x0db8u16, 1u16, 3u16, 0u16, 0u16, 0u16, 1u16])
+    let t2: u64 = 10_000u64
+    let j: u64 = 0
+    while j < FREE_KEY_FAILURES {
+        let _ = throttle.failed(v6a, t2)
+        j += 1u64
+    }
+    assert !throttle.admits(v6b, t2)
+    assert throttle.admits(v6_other, t2)
+    assert PeerAddr.key(v6a) == PeerAddr.V6([0x2001u16, 0x0db8u16, 1u16, 2u16, 0u16, 0u16, 0u16, 0u16])
+    let mapped = PeerAddr.V6([0u16, 0u16, 0u16, 0u16, 0u16, 0xffffu16, 0xcb00u16, 0x7107u16])
+    assert PeerAddr.key(mapped) == .V4(peer_v4(peer))
+}
+
+test "key throttle memory is bounded by evicting the stalest peer" {
+    let throttle = KeyThrottle.new()
+    let start: u64 = 1_000u64
+    let count = KEY_THROTTLE_PEERS + 10u64
+    let i: u64 = 0
+    while i < count {
+        let peer = PeerAddr.V4(0x0a00_0000u32 + i.to_u32())
+        let _ = throttle.failed(peer, start + i)
+        assert throttle.len() <= KEY_THROTTLE_PEERS
+        i += 1u64
+    }
+    assert throttle.len() == KEY_THROTTLE_PEERS
+    let newest = PeerAddr.V4(0x0a00_0000u32 + (count - 1u64).to_u32())
+    let oldest = PeerAddr.V4(0x0a00_0000u32)
+    let now = start + count + 1u64
+    assert throttle.admits(newest, now)
+    // Oldest was evicted, so its count restarts at zero: two failures stay
+    // free and the third locks it out.
+    assert throttle.failed(oldest, now) is .None
+    assert throttle.failed(oldest, now) is .None
+    let locked = throttle.failed(oldest, now)
+    match locked {
+        .Some(value) => assert value.failures == FREE_KEY_FAILURES
+        .None => assert false
+    }
+}
+
+test "keyframe throttle limits forced keyframes to one per interval" (seed: u64, mut t: std.Tape) {
+    for _ in 0..32 {
+        let interval = t.uint_span(1u64, 500u64)
+        let throttle = KeyframeThrottle.new(interval)?
+        let now: u64 = 0u64
+        let last: Option<u64> = .None
+        let step: u64 = 0
+        while step < 40u64 {
+            now += t.uint_span(0u64, 100u64)
+            let allowed = throttle.allows(now)
+            match last {
+                .None => assert allowed
+                .Some(previous) => assert allowed == (now - previous >= interval)
+            }
+            let forced = throttle.try_force(now)
+            assert forced == allowed
+            match last {
+                .None => {
+                    if forced { last = .Some(now) }
+                }
+                .Some(previous) => {
+                    if forced {
+                        assert now - previous >= interval
+                        last = .Some(now)
+                    }
+                }
+            }
+            step += 1u64
+        }
+    }
+    let zero_interval = try {
+        let _ = KeyframeThrottle.new(0u64)?
+        false
+    } catch { FfmpegError.InvalidConfig => true, _ => false }
+    assert zero_interval
+}
+
+test "keyframe throttle property closure" {
+    verify.property(.{ seed: 494, trials: 120 }) { mut t =>
+        let interval = t.uint_span(1u64, 1000u64)
+        let start = t.uint_span(0u64, 10_000u64)
+        let throttle = KeyframeThrottle { min_interval_ms: interval, last_keyframe_ms: .Some(start) }
+        let now = t.uint_span(0u64, 20_000u64)
+        let expected = now >= start && now - start >= interval
+        throttle.allows(now) == expected
+    }
+}
+
+test "encode args build exact recorder default command" {
+    let config = EncodeConfig.new(default_spec())
+    let args = build_encode_args(config)?
+    let expected = "-nostdin -hide_banner -loglevel warning -f rawvideo -pixel_format rgba -video_size 1280x720 -framerate 30000/1001 -probesize 32 -analyzeduration 0 -protocol_whitelist http,tcp -i http://127.0.0.1:1/video -f f32le -ar 48000 -ac 2 -channel_layout stereo -probesize 32 -analyzeduration 0 -protocol_whitelist http,tcp -i http://127.0.0.1:1/audio -map 0:v:0 -map 1:a:0 -c:v libx264 -pix_fmt yuv420p -g 30 -keyint_min 30 -sc_threshold 0 -force_key_frames expr:gte(t,n_forced*1) -c:a aac -movflags +empty_moov+default_base_moof+frag_keyframe -flush_packets 1 -f mp4 pipe:1"
+    assert std.text.join(args.clone(), " ") == expected
+}
+
+test "encode args include preset crf bitrate bframes profile level hwaccel and timecode" {
+    let config = EncodeConfig.new(default_spec())
+    config.preset = .Some(.Veryfast)
+    config.square_pixels = true
+    config.crf = .Some(20u64)
+    config.video_bitrate_kbps = .Some(4500u64)
+    config.audio_bitrate_kbps = .Some(128u64)
+    config.b_frames = .Some(2u64)
+    config.gop = .Some(60u64)
+    config.profile = .Some(CodecProfile.new("high")?)
+    config.level = .Some(CodecLevel.new("4.1")?)
+    config.hwaccel = .Some(.VideoToolbox)
+    config.container = .Mov
+    config.timecode = .Some(freemix.types.Timecode { hours: 1u8, minutes: 2u8, seconds: 3u8, frames: 4u8, drop_frame: false })
+    config.codec = .H265
+    config.codec = .H264
+    let args = build_encode_args(config)?
+    assert has_pair(args, "-hwaccel", "videotoolbox")
+    assert has_pair(args, "-profile:v", "high")
+    assert has_pair(args, "-level:v", "4.1")
+    assert has_pair(args, "-preset", "veryfast")
+    assert has_pair(args, "-vf", "setsar=1")
+    assert has_pair(args, "-crf", "20")
+    assert has_pair(args, "-b:v", "4500k")
+    assert has_pair(args, "-maxrate", "4500k")
+    assert has_pair(args, "-bufsize", "9000k")
+    assert has_pair(args, "-bf", "2")
+    assert has_pair(args, "-g", "60")
+    assert has_pair(args, "-b:a", "128k")
+    assert has_pair(args, "-timecode", "01:02:03:04")
+    assert has_pair(args, "-f", "mov")
+    let pix = arg_index(args, "-pix_fmt") ?? 0u64
+    assert args[pix + 2u64] == "-preset"
+    assert args[pix + 3u64] == "veryfast"
+    assert args[args.len() - 1u64] == "pipe:1"
+}
+
+test "encode args validation rejects invalid configurations" {
+    let bad_bitrate = EncodeConfig.new(default_spec())
+    bad_bitrate.video_bitrate_kbps = .Some(999u64)
+    assert encode_rejects(bad_bitrate)
+    let bad_audio = EncodeConfig.new(default_spec())
+    bad_audio.audio_bitrate_kbps = .Some(2_000u64)
+    assert encode_rejects(bad_audio)
+    let bad_bframes = EncodeConfig.new(default_spec())
+    bad_bframes.b_frames = .Some(17u64)
+    assert encode_rejects(bad_bframes)
+    let bad_crf = EncodeConfig.new(default_spec())
+    bad_crf.crf = .Some(52u64)
+    assert encode_rejects(bad_crf)
+    let bad_preset = EncodeConfig.new(default_spec())
+    bad_preset.codec = .Vp9
+    bad_preset.preset = .Some(.Fast)
+    assert encode_rejects(bad_preset)
+    let bad_pix = EncodeConfig.new(default_spec())
+    bad_pix.pixel_format = "yuv999p"
+    assert encode_rejects(bad_pix)
+    let bad_container = EncodeConfig.new(default_spec())
+    bad_container.container = .Unknown
+    assert encode_rejects(bad_container)
+    let bad_rate = EncodeConfig.new(default_spec())
+    bad_rate.format = AvFormatSpec.new(
+        freemix.types.VideoDimensions { width: 64u64, height: 64u64 },
+        freemix.types.FPS_30,
+        0u64,
+        2u64,
+        "stereo",
+    )
+    assert encode_rejects(bad_rate)
+}
+
+test "probe frame decode window and remux argument builders match source" {
+    let probe_args = build_probe_args("/tmp/movie.mkv")
+    assert std.text.join(probe_args, " ") == "-v error -protocol_whitelist file -show_format -show_streams -of json /tmp/movie.mkv"
+    let index_args = build_packet_index_args("/tmp/movie.mkv", 0u64)
+    assert has_pair(index_args, "-show_entries", "packet=pts,flags")
+    assert has_pair(index_args, "-select_streams", "0")
+    assert build_frame_probe_interval(10u64, .None)? == "%+#10"
+    assert build_frame_probe_interval(10u64, .Some(5_000_000i64))? == "5.000000%+#10"
+    let negative_interval = try {
+        let _ = build_frame_probe_interval(10u64, .Some(-1i64))?
+        false
+    } catch { FfmpegError.InvalidTimeline => true, _ => false }
+    assert negative_interval
+    let frames_args = build_frame_probe_args("/tmp/movie.mkv", 0u64, 10u64, .Some(2_000_000i64))?
+    assert has_pair(frames_args, "-read_intervals", "2.000000%+#10")
+    assert frames_args.contains("-count_packets")
+    assert frames_args.contains("-show_frames")
+    let video_args = build_video_decode_args("/tmp/movie.mkv", 2u64, 4u64, 8u64)?
+    assert has_pair(video_args, "-map", "0:2")
+    assert has_pair(video_args, "-vf", "trim=start_frame=4:end_frame=12")
+    assert has_pair(video_args, "-frames:v", "8")
+    assert video_args[video_args.len() - 1u64] == "pipe:1"
+    let seek = AudioSeek.new(.Some(125_000u64), .Some(9_216i64), 2u64)
+    let audio_args = build_audio_decode_args("/tmp/movie.mkv", 0u64, seek, 8u64, "stereo")?
+    assert has_pair(audio_args, "-loglevel", "info")
+    assert has_pair(audio_args, "-ss", "125000us")
+    assert audio_args.contains("-copyts")
+    assert arg_index(audio_args, "-filter_complex") is .Some(_)
+    let plain = AudioSeek.new(.None, .None, 0u64)
+    let plain_args = build_audio_decode_args("/tmp/movie.mkv", 0u64, plain, 8u64, "stereo")?
+    assert has_pair(plain_args, "-loglevel", "error")
+    assert has_pair(plain_args, "-af", "atrim=start_sample=0:end_sample=8")
+    let window_args = build_video_window_args("/tmp/movie.mkv", 0u64, .Some(500_000i64), 100i64, 12u64)
+    assert has_pair(window_args, "-ss", "500000us")
+    assert has_pair(window_args, "-frames:v", "12")
+    assert has_pair(window_args, "-map", "[out]")
+    let audio_window = build_audio_window_args("/tmp/movie.mkv", 1u64, .None, 100i64, 200i64)
+    assert has_pair(audio_window, "-filter_complex", "[0:1]atrim=start_pts=100:end_pts=200,asplit=2[out][verify];[verify]atrim=end_sample=1,ashowinfo,anullsink")
+    let remux = build_remux_faststart_args("/in.mp4", "/out.mp4")
+    assert has_pair(remux, "-movflags", "+faststart")
+    assert remux[remux.len() - 1u64] == "/out.mp4"
+    assert has_pair(build_stream_details_args("/tmp/movie.mkv"), "-of", "json")
+}
+
+test "limits validation and config defaults follow source invariants" {
+    let limits = default_limits()
+    assert validate_limits(limits)
+    let bad_timeout = default_limits()
+    bad_timeout.probe_timeout_ms = 0u64
+    assert !validate_limits(bad_timeout)
+    let huge_timeout = default_limits()
+    huge_timeout.decode_timeout_ms = MAX_TIMEOUT_MS + 1u64
+    assert !validate_limits(huge_timeout)
+    let small_records = default_limits()
+    small_records.max_audio_metadata_records = 10u64
+    assert !validate_limits(small_records)
+    let small_bytes = default_limits()
+    small_bytes.max_audio_metadata_bytes = 100u64
+    assert !validate_limits(small_bytes)
+    let cfg = Config.default_config()
+    assert cfg.ffmpeg is .SearchPath
+    assert cfg.allowed_root is .None
+    assert validate_limits(cfg.limits)
+}
+
+test "playback packet index sorts B-frame reordered frames and tracks keyframes" {
+    let json = r#"{"packets":[{"pts":0,"flags":"K__"},{"pts":120,"flags":"___"},
+        {"pts":40,"flags":"___"},{"pts":80,"flags":"___"},{"pts":160,"flags":"K__"},
+        {"pts":200,"flags":"__C"}]}"#
+    let index = parse_packet_index(json, true)?
+    assert index.pts.len() == 5u64
+    assert index.pts[0] == 0i64 && index.pts[1] == 40i64 && index.pts[2] == 80i64
+    assert index.pts[3] == 120i64 && index.pts[4] == 160i64
+    assert index.keyframes.len() == 2u64 && index.keyframes[0] == 0u64 && index.keyframes[1] == 4u64
+    assert index.keyframe_at_or_before(3u64) == 0u64
+    assert index.keyframe_at_or_before(4u64) == 4u64
+    assert index.keyframes_before(5u64).len() == 2u64
+    let rejected_33 = try {
+        let _ = parse_packet_index(json, false)?
+        false
+    } catch { FilePlaybackError.InvalidIndex => true, _ => false }
+    assert rejected_33
+    let duplicate = r#"{"packets":[{"pts":0,"flags":"K__"},{"pts":0,"flags":"___"}]}"#
+    let rejected_34 = try {
+        let _ = parse_packet_index(duplicate, false)?
+        false
+    } catch { FilePlaybackError.InvalidIndex => true, _ => false }
+    assert rejected_34
+    let missing = r#"{"packets":[{"flags":"K__"}]}"#
+    let rejected_35 = try {
+        let _ = parse_packet_index(missing, false)?
+        false
+    } catch { FilePlaybackError.InvalidIndex => true, _ => false }
+    assert rejected_35
+    let discarded = r#"{"packets":[{"pts":0,"flags":"K__"},{"pts":40,"flags":"D__"}]}"#
+    let clean = parse_packet_index(discarded, false)?
+    assert clean.pts.len() == 1u64
+    let malformed = try {
+        let _ = parse_packet_index("bad", true)?
+        false
+    } catch { FilePlaybackError.Ffmpeg { error: FfmpegError.MalformedProbe } => true, _ => false }
+    assert malformed
+}
+
+test "constant rate validation allows only half-frame rounded timestamps" {
+    let tb = TimeBase.new(1u64, 1000u64)?
+    let ntsc = freemix.types.FrameRate { num: 30000u64, den: 1001u64 }
+    validate_constant_rate([0i64, 33i64, 67i64, 100i64, 133i64].to_vec(), tb, ntsc)?
+    let bad = try {
+        validate_constant_rate([0i64, 33i64, 90i64].to_vec(), tb, ntsc)?
+        false
+    } catch { FilePlaybackError.VariableFrameRate { frame: 2u64 } => true, _ => false }
+    assert bad
+    let empty: Vec<i64> = []
+    validate_constant_rate(empty, tb, ntsc)?
+}
+
+test "audio-only index synthesizes constant-rate frames and deinterleaves" {
+    let index = audio_only_index(0i64, 1_500_000i64, freemix.types.FrameRate { num: 30000u64, den: 1001u64 })?
+    assert index.pts.len() == 45u64
+    assert index.keyframes.len() == 45u64
+    assert index.pts[0] == 0i64
+    assert index.pts[44] == 1_468_133i64
+    let planes = deinterleave([1.0f32, -1.0f32, 2.0f32, -2.0f32, 3.0f32, -3.0f32].to_vec(), 2u64)
+    assert planes.len() == 2u64
+    assert planes[0].len() == 3u64 && planes[0][2] == 3.0f32
+    assert planes[1][0] == -1.0f32 && planes[1][2] == -3.0f32
+}
+
+test "process supervision transitions stderr ring and restart backoff" {
+    let policy = RestartPolicy {
+        max_restarts: 3u64
+        window_ms: 5_000u64
+        base_backoff_ms: 100u64
+        max_backoff_ms: 1_000u64
+        quarantine_ms: 10_000u64
+        stop_timeout_ms: 2_000u64
+    }
+    let sup = ProcessSupervisor.new(8u64, policy)?
+    assert sup.phase is .Idle
+    sup.begin_spawn(100u64)?
+    sup.spawned(1u64, 100u64)?
+    assert sup.phase is .Running { pid: 1u64 }
+    let rejected_36 = try {
+        let _ = sup.spawned(2u64, 100u64)?
+        false
+    } catch { ProcessTransitionError { action: .Spawned, .. } => true, _ => false }
+    assert rejected_36
+    let written = sup.append_stderr([104u8, 101u8, 108u8, 108u8, 111u8, 32u8, 119u8, 111u8, 114u8, 108u8, 100u8])
+    assert written == 8u64
+    assert sup.stderr_truncated
+    assert sup.stderr_text() == "lo world"
+    sup.request_stop(200u64)?
+    assert sup.phase is .Stopping { pid: 1u64, .. }
+    sup.check_stop_timeout(2_199u64)?
+    assert sup.phase is .Stopping { .. }
+    sup.check_stop_timeout(2_200u64)?
+    assert sup.phase is .Failed { failure: .StopTimedOut }
+    let first_decision = sup.restart_decision(2_200u64)
+    match first_decision {
+        .Allowed { at_ms } => assert at_ms == 2_300u64
+        _ => assert false
+    }
+    let rejected_37 = try {
+        let _ = sup.begin_restart(2_200u64)?
+        false
+    } catch { ProcessTransitionError { action: .Restart, .. } => true, _ => false }
+    assert rejected_37
+    sup.begin_restart(2_300u64)?
+    assert sup.phase is .Spawning
+    assert sup.restart_attempts == 1u64
+    sup.spawned(2u64, 2_300u64)?
+    sup.fail(.OutputLimit { limit: 64u64 }, 2_400u64)?
+    let second = sup.restart_decision(2_400u64)
+    match second { .Allowed { at_ms } => assert at_ms == 2_600u64, _ => assert false }
+    sup.begin_restart(2_600u64)?
+    sup.spawned(3u64, 2_600u64)?
+    sup.fail(.OutputLimit { limit: 64u64 }, 2_700u64)?
+    let third = sup.restart_decision(2_700u64)
+    match third { .Allowed { at_ms } => assert at_ms == 3_100u64, _ => assert false }
+    sup.begin_restart(3_100u64)?
+    sup.spawned(4u64, 3_100u64)?
+    sup.fail(.ChildExited { code: 9i64 }, 3_200u64)?
+    assert sup.restart_attempts == 3u64
+    let exhausted = sup.restart_decision(3_200u64)
+    match exhausted {
+        .Exhausted { until_ms } => assert until_ms == 12_200u64
+        _ => assert false
+    }
+    let rejected_38 = try {
+        let _ = sup.begin_restart(3_200u64)?
+        false
+    } catch { ProcessTransitionError { action: .Restart, .. } => true, _ => false }
+    assert rejected_38
+    sup.begin_restart(13_101u64)?
+    assert sup.restart_attempts == 1u64
+    assert sup.phase is .Spawning
+    sup.spawned(5u64, 13_101u64)?
+    sup.on_exit(0i64, 13_200u64)?
+    assert sup.phase is .Failed { failure: .ChildExited { code: 0i64 } }
+    assert sup.stderr_text() == "lo world"
+}
+
+test "scripted process backend drives spawn poll stop and spawn failure" {
+    provide { ProcessBackend.Sim } {
+        ProcessBackend.reset_scripts()
+        ProcessBackend.queue_script([
+            ProcessEvent.Stdout { bytes: [111u8, 107u8] }
+            ProcessEvent.Stderr { bytes: [119u8, 97u8, 114u8, 110u8] }
+            ProcessEvent.Exited { code: 0i64 }
+        ].to_vec())
+        let sup = supervised_start("ffmpeg", ["-version"].to_vec(), 16u64, default_restart_policy(), 500u64)?
+        assert sup.phase is .Running { pid: 1u64 }
+        let first = poll_supervisor(mut sup, 500u64)
+        match first { .Some(event) => assert event is .Stdout { .. }, .None => assert false }
+        let second = poll_supervisor(mut sup, 500u64)
+        match second { .Some(event) => assert event is .Stderr { .. }, .None => assert false }
+        assert sup.stderr_text() == "warn"
+        let third = poll_supervisor(mut sup, 500u64)
+        match third { .Some(event) => assert event is .Exited { code: 0i64 }, .None => assert false }
+        assert sup.phase is .Failed { failure: .ChildExited { code: 0i64 } }
+        assert poll_supervisor(mut sup, 500u64) is .None
+
+        ProcessBackend.queue_script([ProcessEvent.Stderr { bytes: [120u8] }, ProcessEvent.Exited { code: 0i64 }].to_vec())
+        let running = supervised_start("ffmpeg", ["-f", "null"].to_vec(), 16u64, default_restart_policy(), 600u64)?
+        let stopped = stop_supervisor(running, 600u64)
+        assert stopped.stop is .Stopped
+        assert stopped.supervisor.phase is .Stopping { .. }
+        let drained = drain_supervisor(stopped.supervisor, 600u64, 10u64)
+        assert drained.phase is .Exited { code: 0i64 }
+        assert drained.stderr_text() == "x"
+
+        ProcessBackend.queue_script([ProcessEvent.SpawnFailed { fault: .NotFound }].to_vec())
+        let spawn_failed = try {
+            let _ = supervised_start("missing", [], 16u64, default_restart_policy(), 700u64)?
+            false
+        } catch {
+            ProcessFault { fault: .NotFound } => true,
+            _ => false
+        }
+        assert spawn_failed
+        ProcessBackend.reset_scripts()
+    }
+}
+
+test "process stderr redaction hides tokens and trims controls" {
+    let text = redact_stderr("bad /secret/movie.mkv\n", "/secret/movie.mkv", 48u64)
+    assert text == "bad <input-token>"
+    let raw_b = std.bytes.Bytes.with_capacity(32u64)
+    raw_b.push_str("line one")
+    raw_b.push_byte(0u8)
+    raw_b.push_str("\nline two")
+    let raw = raw_b.to_str() ?? ""
+    let cleaned = redact_stderr(raw, "", 64u64)
+    assert cleaned.contains("line one")
+}

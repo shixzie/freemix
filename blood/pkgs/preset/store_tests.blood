@@ -1,0 +1,341 @@
+namespace freemix.preset
+
+priv fn t_store_sanitize_fails(name: str) -> bool {
+    try {
+        let _ = sanitize_preset_name(name)?
+        false
+    } catch {
+        PresetError.Invalid { .. } => true
+        _ => false
+    }
+}
+
+priv fn t_store_grade() -> GradePresetFile {
+    GradePresetFile { name: "Warm", grade: Grade.identity(), lut: .None }
+}
+
+priv fn t_store_motion() -> AnimationPresetFile {
+    let keys: Vec<MotionKeyframe> = Vec.new()
+    keys.push(MotionKeyframe { frame: 0, value: MotionValue.Scalar { value: 0 }, easing: MotionEasing.Step })
+    keys.push(MotionKeyframe { frame: 10, value: MotionValue.Scalar { value: 50 }, easing: MotionEasing.Preset { preset: EasingPreset.Linear } })
+    let tracks: Vec<MotionTrack> = Vec.new()
+    tracks.push(MotionTrack { property: MotionProperty.PositionX, keys })
+    AnimationPresetFile {
+        name: "Slide"
+        phase: MotionPhase.In
+        motion: PhaseMotion {
+            timebase: MotionTimebase { numerator: 30, denominator: 1 }
+            frames: 10
+            width: 100
+            height: 100
+            tracks
+        }
+    }
+}
+
+priv fn t_store_shortcut_set() -> ShortcutSetFile {
+    let shortcuts: Vec<ShortcutSpec> = Vec.new()
+    shortcuts.push(ShortcutSpec {
+        name: "Go"
+        enabled: true
+        key: .None
+        osc: .Some("go")
+        action: ShortcutAction.Cue { list: 1, operation: ShortcutCueOperation.Go { cue: .None } }
+    })
+    ShortcutSetFile { name: "Studio", shortcuts }
+}
+
+test "store: name sanitizer rejects separators, traversal, control, and empty names" {
+    for hostile in ["", " ", "   ", ".", "..", "../evil", "a/b", "a\\b", "a:b", "C:drive", "a..b", "..hide", "a/../b", "presets/grade/x", "x/", "/abs"] {
+        assert t_store_sanitize_fails(hostile)
+    }
+    let ctrl = std.text.from_scalar(1)
+    assert t_store_sanitize_fails("a${ctrl}b")
+    assert t_store_sanitize_fails(std.text.repeat("a", 129))
+    assert sanitize_preset_name("Warm")? == "Warm"
+    assert sanitize_preset_name("Big Look 2")? == "Big Look 2"
+    assert sanitize_preset_name("name.with.dots")? == "name.with.dots"
+    assert sanitize_preset_name("é")? == "é"
+    assert sanitize_preset_name("a.b-c_d")? == "a.b-c_d"
+}
+
+test "property: sanitized names never escape the preset directory" (seed: u64, mut t: std.Tape) {
+    let alphabet = "/\\.:aZ09 _-"
+    for _ in 0..80 {
+        let builder = std.text.Builder.new()
+        let length = t.uint_span(0, 20)
+        for _ in 0..length {
+            let index = t.uint_span(0, alphabet.len() - 1)
+            builder.push_byte(alphabet.byte(index))
+        }
+        let raw = builder.to_str()
+        let safe: Option<str> = try {
+            .Some(sanitize_preset_name(raw.clone())?)
+        } catch {
+            _ => .None
+        }
+        match safe {
+            .Some(name) => {
+                assert name.len() > 0 && name.len() <= MAX_STORE_PRESET_NAME_BYTES
+                assert name != "." && !name.contains("..")
+                assert !name.contains("/") && !name.contains("\\") && !name.contains(":")
+                let path = preset_store_path("bundle.freemix", PresetKind.Grade, name)?
+                assert path.starts_with("bundle.freemix/presets/grade/")
+                assert path.ends_with(".json")
+                assert !path.contains("/../") && !path.contains("..\\")
+            }
+            .None => assert raw.is_empty() || raw.trim().is_empty() || raw.len() > MAX_STORE_PRESET_NAME_BYTES || raw == "." || raw.contains("..") || raw.contains("/") || raw.contains("\\") || raw.contains(":")
+        }
+    }
+    // Tape-driven traversal text is refused before any filesystem access.
+    for _ in 0..32 {
+        let builder = std.text.Builder.new()
+        let length = t.uint_span(1, 12)
+        for _ in 0..length {
+            let index = t.uint_span(0, alphabet.len() - 1)
+            builder.push_byte(alphabet.byte(index))
+        }
+        let name = builder.to_str()
+        if name.contains("..") || name.contains("/") || name.contains("\\") || name.contains(":") || name == "." {
+            assert t_store_sanitize_fails(name)
+        }
+    }
+}
+
+test "store: preset paths and kind helpers" {
+    assert preset_store_path("show.freemix", PresetKind.Grade, "Warm")? == "show.freemix/presets/grade/Warm.json"
+    assert preset_store_path("show.freemix", PresetKind.AnimationPreset, "Slide")? == "show.freemix/presets/motion/Slide.json"
+    assert preset_store_path("show.freemix", PresetKind.ShortcutSet, "Studio")? == "show.freemix/presets/shortcuts/Studio.json"
+    assert preset_store_path("", PresetKind.Grade, "Warm")? == "presets/grade/Warm.json"
+    assert preset_store_path("show.freemix/", PresetKind.Grade, "Warm")? == "show.freemix/presets/grade/Warm.json"
+    assert preset_store_dir("show.freemix", PresetKind.Grade) == "show.freemix/presets/grade"
+    assert join_path("a", "b") == "a/b"
+    assert join_path("a/", "b") == "a/b"
+    assert join_path(".", "b") == "b"
+    assert path_file_name("a/b/c.json") == "c.json"
+    assert path_file_name("a\\b\\c.json") == "c.json"
+    assert path_file_stem("a/b/c.json") == "c"
+    assert path_file_stem(".hidden") == ""
+    assert path_parent("a/b/c.json") == "a/b"
+    assert path_parent("c.json") == "."
+    assert path_parent("/c.json") == "/"
+    assert PresetKind.tag(PresetKind.AnimationPreset) == "animation_preset"
+    assert PresetKind.tag(PresetKind.Grade) == "grade"
+    assert PresetKind.tag(PresetKind.ShortcutSet) == "shortcut_set"
+    assert PresetKind.extension(PresetKind.AnimationPreset) == ANIMATION_PRESET_EXTENSION
+    assert PresetKind.extension(PresetKind.Grade) == GRADE_PRESET_EXTENSION
+    assert PresetKind.extension(PresetKind.ShortcutSet) == SHORTCUT_SET_EXTENSION
+    assert PresetKind.from_tag("grade") is .Some(.Grade)
+    assert PresetKind.from_tag("nope") is .None
+    assert PresetKind.from_extension("fmpreset") is .Some(.AnimationPreset)
+    assert PresetKind.from_extension("json") is .None
+    assert PresetKind.Grade.store_dir() == "grade"
+    assert PresetKind.Grade.max_file_bytes() == MAX_PRESET_FILE_BYTES
+    assert PresetKind.ShortcutSet.max_file_bytes() == MAX_SHORTCUT_SET_FILE_BYTES
+    assert PRESET_FORMAT_VERSION == 118 && PRESET_SCHEMA_VERSION == 118
+}
+
+test "store: save, load, list, overwrite, and remove presets under MemFs" {
+    provide { std.sys.MemFs } {
+        let root = "show.freemix"
+        let grade = t_store_grade()
+        let motion = t_store_motion()
+        let shortcuts = t_store_shortcut_set()
+
+        let grade_path = save_grade_preset(root, "Warm", grade.clone())?
+        assert grade_path == "show.freemix/presets/grade/Warm.json"
+        assert preset_exists(root, PresetKind.Grade, "Warm")?
+        assert load_grade_preset(root, "Warm")? == grade
+        let stored_text = std.sys.Fs.read_text(grade_path)?
+        assert stored_text.contains("\"schema_version\": 118")
+        assert stored_text.contains("\"kind\": \"grade\"")
+
+        let motion_path = save_animation_preset(root, "Slide", motion.clone())?
+        assert motion_path == "show.freemix/presets/motion/Slide.json"
+        assert load_animation_preset(root, "Slide")? == motion
+
+        let shortcuts_path = save_shortcut_set(root, "Studio", shortcuts.clone())?
+        assert shortcuts_path == "show.freemix/presets/shortcuts/Studio.json"
+        assert load_shortcut_set(root, "Studio")? == shortcuts
+
+        match load_preset(root, PresetKind.Grade, "Warm")? {
+            .Grade { preset } => assert preset == grade
+            _ => assert false
+        }
+        match load_preset(root, PresetKind.AnimationPreset, "Slide")? {
+            .Animation { preset } => assert preset == motion
+            _ => assert false
+        }
+        match load_preset(root, PresetKind.ShortcutSet, "Studio")? {
+            .ShortcutSet { set } => assert set == shortcuts
+            _ => assert false
+        }
+
+        let grade_list = list_presets(root, PresetKind.Grade)?
+        assert grade_list.len() == 1
+        assert grade_list[0].name == "Warm" && grade_list[0].kind == PresetKind.Grade
+        assert grade_list[0].file_name == "Warm.json"
+        assert grade_list[0].path == "show.freemix/presets/grade/Warm.json"
+        assert list_presets(root, PresetKind.AnimationPreset)?.len() == 1
+        assert list_presets(root, PresetKind.ShortcutSet)?.len() == 1
+        assert list_presets(root, PresetKind.Grade)?.len() == 1
+        assert list_all_presets(root)?.len() == 3
+        assert list_presets("missing.root", PresetKind.Grade)?.len() == 0
+
+        // A second grade sorts by name; unrelated files and directories are ignored.
+        let cool = GradePresetFile { name: "Cool", grade: Grade.identity(), lut: .None }
+        save_grade_preset(root, "Cool", cool.clone())?
+        std.sys.Fs.write_atomic("show.freemix/presets/grade/notes.txt", std.bytes.of_str("x"))?
+        std.sys.Fs.write_atomic("show.freemix/presets/grade/bad..evil.json", std.bytes.of_str("{}"))?
+        std.sys.Fs.make_dir_all("show.freemix/presets/grade/sub.json")?
+        let two = list_presets(root, PresetKind.Grade)?
+        assert two.len() == 2
+        assert two[0].name == "Cool" && two[1].name == "Warm"
+        assert list_all_presets(root)?.len() == 4
+
+        // Overwriting replaces atomically and leaves no temp files.
+        let warmer_grade = Grade.identity()
+        warmer_grade.saturation_permille = 1200
+        let warmer = GradePresetFile { name: "Warm", grade: warmer_grade, lut: .None }
+        save_grade_preset(root, "Warm", warmer.clone())?
+        assert load_grade_preset(root, "Warm")? == warmer
+        let entries = std.sys.Fs.list("show.freemix/presets/grade")?
+        let mut_tmp_count: u64 = 0
+        for entry in entries {
+            if entry.name.contains(".tmp") || entry.name.contains("tmp-") {
+                mut_tmp_count += 1
+            }
+        }
+        assert mut_tmp_count == 0
+
+        // Kind mismatch on save is refused.
+        let mismatch = try {
+            let _ = save_preset(root, PresetKind.Grade, "X", DecodedPreset.Animation { preset: motion.clone() })?
+            false
+        } catch {
+            PresetError.Invalid { .. } => true
+            _ => false
+        }
+        assert mismatch
+
+        // Traversal names are refused before touching the filesystem.
+        assert t_store_sanitize_fails("../evil")
+        let bad_load = try {
+            let _ = load_grade_preset(root, "../evil")?
+            false
+        } catch {
+            PresetError.Invalid { .. } => true
+            _ => false
+        }
+        assert bad_load
+
+        // A file holding another kind is refused by the requested loader.
+        std.sys.Fs.make_dir_all("show.freemix/presets/grade")?
+        let motion_doc = encode_preset_document(DecodedPreset.Animation { preset: motion.clone() })?
+        std.sys.Fs.write_atomic("show.freemix/presets/grade/FakeAnim.json", std.bytes.of_str(motion_doc))?
+        let wrong_kind = try {
+            let _ = load_grade_preset(root, "FakeAnim")?
+            false
+        } catch {
+            PresetError.WrongKind { expected, .. } => expected == "grade"
+            _ => false
+        }
+        assert wrong_kind
+
+        // Corrupt document is refused as Malformed.
+        std.sys.Fs.write_atomic("show.freemix/presets/grade/Broken.json", std.bytes.of_str("{"))?
+        let broken = try {
+            let _ = load_grade_preset(root, "Broken")?
+            false
+        } catch {
+            PresetError.Malformed { .. } => true
+            _ => false
+        }
+        assert broken
+
+        remove_preset(root, PresetKind.ShortcutSet, "Studio")?
+        assert !preset_exists(root, PresetKind.ShortcutSet, "Studio")?
+        assert list_presets(root, PresetKind.ShortcutSet)?.len() == 0
+        let missing = try {
+            let _ = load_shortcut_set(root, "Studio")?
+            false
+        } catch {
+            PresetError.Io { .. } => true
+            _ => false
+        }
+        assert missing
+    }
+}
+
+test "preset: generic dispatch reports unknown kinds, newer schemas, and malformed docs" {
+    let grade = t_store_grade()
+    let motion = t_store_motion()
+    let shortcuts = t_store_shortcut_set()
+    let grade_doc = encode_preset_document(DecodedPreset.Grade { preset: grade.clone() })?
+    let motion_doc = encode_preset_document(DecodedPreset.Animation { preset: motion.clone() })?
+    let shortcut_doc = encode_preset_document(DecodedPreset.ShortcutSet { set: shortcuts.clone() })?
+    match decode_preset_document(grade_doc)? {
+        .Grade { preset } => assert preset == grade
+        _ => assert false
+    }
+    match decode_preset_document(motion_doc)? {
+        .Animation { preset } => assert preset == motion
+        _ => assert false
+    }
+    match decode_preset_document(shortcut_doc)? {
+        .ShortcutSet { set } => assert set == shortcuts
+        _ => assert false
+    }
+    match decode_preset_document_as(grade_doc, PresetKind.Grade)? {
+        .Grade { .. } => ()
+        _ => assert false
+    }
+    let as_wrong = try {
+        let _ = decode_preset_document_as(motion_doc.clone(), PresetKind.Grade)?
+        false
+    } catch {
+        PresetError.WrongKind { .. } => true
+        _ => false
+    }
+    assert as_wrong
+    let unknown = try {
+        let _ = decode_preset_document("{\"schema_version\": 118, \"kind\": \"weird\", \"name\": \"x\"}")?
+        false
+    } catch {
+        PresetError.UnknownKind { found } => found == "weird"
+        _ => false
+    }
+    assert unknown
+    let newer = try {
+        let _ = decode_preset_document("{\"schema_version\": 119, \"kind\": \"grade\"}")?
+        false
+    } catch {
+        PresetError.UnsupportedSchema { found, supported } => found == 119 && supported == 118
+        _ => false
+    }
+    assert newer
+    let older = try {
+        let _ = decode_preset_document("{\"schema_version\": 117, \"kind\": \"grade\"}")?
+        false
+    } catch {
+        PresetError.UnsupportedSchema { found, .. } => found == 117
+        _ => false
+    }
+    assert older
+    let malformed = try {
+        let _ = decode_preset_document("{")?
+        false
+    } catch {
+        PresetError.Malformed { .. } => true
+        _ => false
+    }
+    assert malformed
+    assert preset_kind_of(DecodedPreset.Grade { preset: grade.clone() }) == PresetKind.Grade
+    assert preset_kind_of(DecodedPreset.Animation { preset: motion.clone() }) == PresetKind.AnimationPreset
+    assert preset_kind_of(DecodedPreset.ShortcutSet { set: shortcuts.clone() }) == PresetKind.ShortcutSet
+    assert preset_name_of(DecodedPreset.Grade { preset: grade }) == "Warm"
+    assert preset_name_of(DecodedPreset.Animation { preset: motion }) == "Slide"
+    assert preset_name_of(DecodedPreset.ShortcutSet { set: shortcuts }) == "Studio"
+    assert PresetError.message(PresetError.TooLarge { bytes: 10, maximum: 5 }).contains("10 bytes")
+    assert PresetError.message(PresetError.UnknownKind { found: "x" }).contains("x")
+}

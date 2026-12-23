@@ -1,0 +1,417 @@
+namespace freemix.social
+
+// Provider-neutral moderated social and chat aggregation: identifiers,
+// messages, content-policy types, filters, and provider records.
+
+@derive(Eq, Hash, Show)
+pub struct ProviderId { priv value: str }
+pub fn ProviderId.new(value: str) -> ProviderId { ProviderId { value: value.clone() } }
+pub fn ProviderId.as_str(id: ProviderId) -> str { id.value.clone() }
+
+@derive(Eq, Hash, Show)
+pub struct AccountId { priv value: str }
+pub fn AccountId.new(value: str) -> AccountId { AccountId { value: value.clone() } }
+pub fn AccountId.as_str(id: AccountId) -> str { id.value.clone() }
+
+@derive(Eq, Hash, Show)
+pub struct MessageId { priv value: str }
+pub fn MessageId.new(value: str) -> MessageId { MessageId { value: value.clone() } }
+pub fn MessageId.as_str(id: MessageId) -> str { id.value.clone() }
+
+@derive(Eq, Hash, Show)
+pub struct AuthorId { priv value: str }
+pub fn AuthorId.new(value: str) -> AuthorId { AuthorId { value: value.clone() } }
+pub fn AuthorId.as_str(id: AuthorId) -> str { id.value.clone() }
+
+@derive(Eq, Hash, Show)
+pub struct OperatorId { priv value: str }
+pub fn OperatorId.new(value: str) -> OperatorId { OperatorId { value: value.clone() } }
+pub fn OperatorId.as_str(id: OperatorId) -> str { id.value.clone() }
+
+/// Milliseconds since the Unix epoch.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct Timestamp { pub ms: u64 }
+pub fn Timestamp.new(ms: u64) -> Timestamp { Timestamp { ms } }
+pub fn Timestamp.get(at: Timestamp) -> u64 { at.ms }
+
+/// The provider-scoped identity used for duplicate suppression.
+@derive(Eq, Hash, Show)
+pub struct MessageKey {
+    pub provider_id: ProviderId
+    pub account_id: AccountId
+    pub message_id: MessageId
+}
+
+pub fn MessageKey.new(
+    provider_id: ProviderId,
+    account_id: AccountId,
+    message_id: MessageId,
+) -> MessageKey {
+    MessageKey {
+        provider_id: provider_id.clone(),
+        account_id: account_id.clone(),
+        message_id: message_id.clone(),
+    }
+}
+
+pub fn MessageKey.compare(a: MessageKey, b: MessageKey) -> std.Ordering {
+    let p = std.text.cmp(a.provider_id.value, b.provider_id.value)
+    if p != .Equal { return p }
+    let acc = std.text.cmp(a.account_id.value, b.account_id.value)
+    if acc != .Equal { return acc }
+    std.text.cmp(a.message_id.value, b.message_id.value)
+}
+
+/// An untrusted message received from a provider adapter.
+@derive(Eq, Show)
+pub struct IncomingMessage {
+    pub provider_id: ProviderId
+    pub account_id: AccountId
+    pub message_id: MessageId
+    pub author_id: AuthorId
+    pub author_name: str
+    pub author_handle: Option<str>
+    pub body: str
+    pub created_at: Timestamp
+    pub expires_at: Option<Timestamp>
+}
+
+pub fn IncomingMessage.key(message: IncomingMessage) -> MessageKey {
+    MessageKey {
+        provider_id: message.provider_id.clone(),
+        account_id: message.account_id.clone(),
+        message_id: message.message_id.clone(),
+    }
+}
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum ModerationStatus {
+    Pending
+    Approved
+    Rejected
+    Blocked
+    Expired
+}
+
+@derive(Eq, Show)
+pub enum ModerationState {
+    Pending
+    Approved
+    Rejected { reason: str }
+    Blocked
+    Expired
+}
+
+pub fn ModerationState.status(state: ModerationState) -> ModerationStatus {
+    match state {
+        .Pending => .Pending
+        .Approved => .Approved
+        .Rejected { .. } => .Rejected
+        .Blocked => .Blocked
+        .Expired => .Expired
+    }
+}
+
+@derive(Eq, Show)
+pub enum ModerationFlag {
+    Profanity(str)
+    Redacted(str)
+}
+
+/// A message after content policy has been applied.
+@derive(Eq, Show)
+pub struct SocialMessage {
+    pub key: MessageKey
+    pub author_id: AuthorId
+    pub author_name: str
+    pub author_handle: Option<str>
+    pub body: str
+    pub created_at: Timestamp
+    pub ingested_at: Timestamp
+    pub expires_at: Option<Timestamp>
+    pub moderation: ModerationState
+    pub flags: Vec<ModerationFlag>
+}
+
+@derive(Eq, Show)
+pub enum ProfanityAction {
+    Allow
+    Flag
+    Redact { replacement: str }
+    Reject
+}
+
+@derive(Eq, Show)
+pub struct ProfanityPolicy {
+    pub terms: Vec<str>
+    pub action: ProfanityAction
+}
+
+pub fn ProfanityPolicy.default() -> ProfanityPolicy {
+    ProfanityPolicy { terms: Vec.new(), action: .Flag }
+}
+
+@derive(Eq, Show)
+pub struct RedactionRule {
+    pub literal: str
+    pub replacement: str
+}
+
+pub fn RedactionRule.new(literal: str, replacement: str) -> RedactionRule {
+    RedactionRule { literal: literal.clone(), replacement: replacement.clone() }
+}
+
+@derive(Eq, Show)
+pub struct ContentPolicy {
+    pub profanity: ProfanityPolicy
+    pub redactions: Vec<RedactionRule>
+}
+
+pub fn ContentPolicy.default() -> ContentPolicy {
+    ContentPolicy { profanity: ProfanityPolicy.default(), redactions: Vec.new() }
+}
+
+/// Opt-in cross-provider duplicate suppression.
+@derive(Copy, Eq, Show)
+pub struct CrossProviderDedup {
+    pub window_ms: u64
+    /// Most recent messages inspected per ingest, bounding the scan.
+    pub max_scan: u64
+}
+
+pub fn CrossProviderDedup.new(window_ms: u64) -> CrossProviderDedup {
+    CrossProviderDedup { window_ms, max_scan: 1_024 }
+}
+
+pub fn CrossProviderDedup.with_max_scan(dedup: CrossProviderDedup, max_scan: u64) -> CrossProviderDedup {
+    CrossProviderDedup { window_ms: dedup.window_ms, max_scan }
+}
+
+@derive(Eq, Show)
+pub enum IngestOutcome {
+    Accepted(MessageKey)
+    Duplicate(MessageKey)
+}
+
+@derive(Eq, Show)
+pub enum SocialError {
+    QueueFull { capacity: u64 }
+    MessageNotFound(MessageKey)
+    MessageNotPending(MessageKey)
+}
+
+pub fn SocialError.detail(error: SocialError) -> str {
+    match error.clone() {
+        .QueueFull { capacity } => "moderation queue is full (capacity ${capacity})"
+        .MessageNotFound(key) => "message not found: ${key.provider_id.value}/${key.account_id.value}/${key.message_id.value}"
+        .MessageNotPending(key) => "message is not pending: ${key.provider_id.value}/${key.account_id.value}/${key.message_id.value}"
+    }
+}
+
+/// The outcome of one ingest attempt without using a wrapped Result value.
+@derive(Eq, Show)
+pub enum IngestAttempt {
+    Done(IngestOutcome)
+    Refused(SocialError)
+}
+
+@derive(Copy, Eq, Show)
+pub enum SearchOrder {
+    OldestFirst
+    NewestFirst
+}
+
+@derive(Eq, Show)
+pub struct MessageFilter {
+    pub query: Option<str>
+    pub providers: Set<ProviderId>
+    pub accounts: Set<AccountId>
+    pub statuses: Set<ModerationStatus>
+    pub author_id: Option<AuthorId>
+    pub created_from: Option<Timestamp>
+    pub created_through: Option<Timestamp>
+    pub order: SearchOrder
+    pub limit: Option<u64>
+}
+
+pub fn MessageFilter.new() -> MessageFilter {
+    MessageFilter {
+        query: .None,
+        providers: Set.new(),
+        accounts: Set.new(),
+        statuses: Set.new(),
+        author_id: .None,
+        created_from: .None,
+        created_through: .None,
+        order: .OldestFirst,
+        limit: .None,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TitleSourceField {
+    AuthorName
+    AuthorHandle
+    Body
+    ProviderId
+    AccountId
+    MessageId
+    CreatedAt
+}
+
+@derive(Eq, Show)
+pub struct TitleFieldBinding {
+    pub title_field: str
+    pub source: TitleSourceField
+}
+
+@derive(Eq, Show)
+pub struct TitleFieldMapping {
+    pub bindings: Vec<TitleFieldBinding>
+}
+
+pub fn TitleFieldMapping.new() -> TitleFieldMapping {
+    TitleFieldMapping { bindings: Vec.new() }
+}
+
+/// Maps message fields onto title field names as plain strings.
+pub fn TitleFieldMapping.map(mapping: TitleFieldMapping, message: SocialMessage) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    for binding in mapping.bindings {
+        let value: str = match binding.source {
+            .AuthorName => message.author_name.clone()
+            .AuthorHandle => match message.author_handle.clone() {
+                .Some(handle) => handle.clone()
+                .None => ""
+            }
+            .Body => message.body.clone()
+            .ProviderId => message.key.provider_id.as_str()
+            .AccountId => message.key.account_id.as_str()
+            .MessageId => message.key.message_id.as_str()
+            .CreatedAt => "${message.created_at.ms}"
+        }
+        out.push((binding.title_field.clone(), value))
+    }
+    out
+}
+
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum ProviderCapability {
+    LiveMessages
+    HistoricalMessages
+    AuthorizationRefresh
+    RateLimitStatus
+}
+
+@derive(Eq, Show)
+pub enum AuthorizationState {
+    Unknown
+    NotRequired
+    Required
+    Authorizing
+    Authorized
+    Expired
+    Revoked
+    Failed(str)
+}
+
+pub fn AuthorizationState.permits_fetch(state: AuthorizationState) -> bool {
+    match state {
+        .NotRequired | .Authorized => true
+        _ => false
+    }
+}
+
+@derive(Eq, Show)
+pub struct RateLimitRecord {
+    pub limit: Option<u32>
+    pub remaining: Option<u32>
+    pub reset_at: Option<Timestamp>
+    pub observed_at: Timestamp
+}
+
+@derive(Eq, Show)
+pub struct BackoffRecord {
+    pub attempt: u32
+    pub retry_at: Timestamp
+    pub reason: str
+    pub observed_at: Timestamp
+}
+
+@derive(Eq, Show)
+pub struct ProviderRateRecord {
+    pub provider_id: ProviderId
+    pub rate: RateLimitRecord
+}
+
+@derive(Eq, Show)
+pub struct ProviderBackoffRecord {
+    pub provider_id: ProviderId
+    pub backoff: BackoffRecord
+}
+
+@derive(Eq, Show)
+pub struct ProviderState {
+    pub capabilities: Vec<ProviderCapability>
+    pub authorization: AuthorizationState
+    pub cursor: Option<str>
+    pub latest_rate: Option<RateLimitRecord>
+    pub latest_backoff: Option<BackoffRecord>
+    pub last_error: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct ProviderBatch {
+    pub messages: Vec<IncomingMessage>
+    pub next_cursor: Option<str>
+    pub rate: Option<RateLimitRecord>
+}
+
+pub fn ProviderBatch.empty() -> ProviderBatch {
+    ProviderBatch { messages: Vec.new(), next_cursor: .None, rate: .None }
+}
+
+@derive(Eq, Show)
+pub enum ProviderError {
+    Authorization(AuthorizationState)
+    RateLimited(RateLimitRecord)
+    Backoff(BackoffRecord)
+    Transport(str)
+}
+
+pub fn ProviderError.detail(error: ProviderError) -> str {
+    match error.clone() {
+        .Authorization(state) => "provider authorization: ${AuthorizationState.token(state)}"
+        .RateLimited(_) => "provider rate limited"
+        .Backoff(_) => "provider is backing off"
+        .Transport(message) => "provider transport: ${message}"
+    }
+}
+
+pub fn AuthorizationState.token(state: AuthorizationState) -> str {
+    match state.clone() {
+        .Unknown => "unknown"
+        .NotRequired => "not-required"
+        .Required => "required"
+        .Authorizing => "authorizing"
+        .Authorized => "authorized"
+        .Expired => "expired"
+        .Revoked => "revoked"
+        .Failed(detail) => "failed:${detail}"
+    }
+}
+
+/// Adapter contract implemented by provider integrations and test fakes.
+pub trait SocialProvider {
+    fn provider_id(s: Self) -> ProviderId
+    fn capabilities(s: Self) -> Vec<ProviderCapability>
+    fn authorization_state(s: Self) -> AuthorizationState
+    fn fetch(mut s: Self, cursor: Option<str>, now: Timestamp) -> ProviderBatch fails { ProviderError }
+}
+
+@derive(Eq, Show)
+pub struct PollReport {
+    pub provider_id: ProviderId
+    pub outcomes: Vec<IngestAttempt>
+    pub next_cursor: Option<str>
+}

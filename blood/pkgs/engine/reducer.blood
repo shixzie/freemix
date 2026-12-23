@@ -1,0 +1,2662 @@
+namespace freemix.engine
+
+// ---------------------------------------------------------------------------
+// Pure command reducer: ShowState + EngineCommand -> (ShowState, events) or Rejection.
+// ---------------------------------------------------------------------------
+
+pub struct StepOutcome {
+    pub show: ShowState
+    pub events: Vec<EngineEvent>
+    pub outcome: Option<EngineOutcome>
+    pub rejection: Option<freemix.command.Rejection>
+}
+
+pub fn StepOutcome.accepted(outcome: StepOutcome) -> bool {
+    outcome.outcome is .Some(_)
+}
+
+pub fn StepOutcome.rejection(outcome: StepOutcome) -> Option<freemix.command.Rejection> {
+    outcome.rejection.clone()
+}
+
+pub struct ApplyMeta {
+    pub class: EngineCommandClass
+    pub scheduled_frame: Option<u64>
+}
+
+/// Pure state transition entry point used by tests, tick, and adapters.
+/// Refused commands return the original ShowState unchanged with no events.
+pub fn step(show: ShowState, command: EngineCommand) -> StepOutcome {
+    let draft = show.clone()
+    let events: Vec<EngineEvent> = []
+    match reduce_engine(mut draft, command, mut events) {
+        .Ok(outcome) => StepOutcome {
+            show: draft
+            events
+            outcome: .Some(outcome)
+            rejection: .None
+        }
+        .Err(rejection) => StepOutcome {
+            show: show.clone()
+            events: []
+            outcome: .None
+            rejection: .Some(rejection)
+        }
+    }
+}
+
+pub fn reduce_engine(
+    mut show: ShowState,
+    command: EngineCommand,
+    mut events: Vec<EngineEvent>,
+) -> Result<EngineOutcome, freemix.command.Rejection> {
+    show.action_budget_used = 0
+    let before = events.len()
+    let meta = reduce_command(mut show, command, mut events, true)?
+    let produced = events.len() - before
+    .Ok(EngineOutcome {
+        class: meta.class
+        events: produced
+        undo_depth: show.history.undo.len()
+        redo_depth: show.history.redo.len()
+        scheduled_frame: meta.scheduled_frame
+    })
+}
+
+/// Core reducer. `record_history` is false while replaying an undo/redo or a
+/// nested action (cue/script/automation) so history is only written once.
+pub fn reduce_command(
+    mut show: ShowState,
+    command: EngineCommand,
+    mut events: Vec<EngineEvent>,
+    record_history: bool,
+) -> Result<ApplyMeta, freemix.command.Rejection> {
+    let class = command_class(command.clone())
+    if class == .History {
+        apply_history(mut show, command, mut events)?
+        return .Ok(ApplyMeta { class: .History, scheduled_frame: .None })
+    }
+    if class == .ProjectEdit {
+        if show.project_locked {
+            return .Err(reject_project_locked())
+        }
+        check_locked_inputs(show, command.clone())?
+    }
+    let inverse: Option<EngineCommand> = if record_history && class == .ProjectEdit {
+        inverse_for(show, command.clone())
+    } else {
+        .None
+    }
+    let scheduled = apply_command_body(mut show, command.clone(), mut events)?
+    if record_history && class == .ProjectEdit {
+        let _ = record_edit(mut show, command.clone(), inverse)
+    }
+    .Ok(ApplyMeta { class, scheduled_frame: scheduled })
+}
+
+// ---------------------------------------------------------------------------
+// Padlock checks.
+// ---------------------------------------------------------------------------
+
+fn check_locked_inputs(show: ShowState, command: EngineCommand) -> Result<(), freemix.command.Rejection> {
+    for input in show.inputs {
+        if !input.locked { continue }
+        match command {
+            .RenameInput { input: target, .. }
+            | .RemoveInput { input: target }
+            | .SetInputVideoDelay { input: target, .. } => {
+                if target == input.id { return .Err(reject_input_locked(input.id)) }
+            }
+            .SetInputLifecycle { edit } => {
+                if edit.names_input(input.id) { return .Err(reject_input_locked(input.id)) }
+            }
+            .Grade { target, .. } => match target {
+                .Input(id) => if id == input.id { return .Err(reject_input_locked(input.id)) },
+                _ => {}
+            },
+            .ReorderInputs { inputs } => {
+                let old_pos = show.input_index(input.id)
+                let new_pos: Option<u64> = .None
+                let i = 0
+                while i < inputs.len() {
+                    if inputs[i] == input.id { new_pos = .Some(i) }
+                    i += 1
+                }
+                match (old_pos, new_pos) {
+                    (.Some(a), .Some(b)) => if a != b { return .Err(reject_input_locked(input.id)) },
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Switcher helpers.
+// ---------------------------------------------------------------------------
+
+pub fn apply_switcher(
+    mut show: ShowState,
+    command: freemix.switcher.SwitcherCommand,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    let outcome = freemix.switcher.step(show.switcher.clone(), command)
+    match outcome.result {
+        .Applied { events: emitted } => {
+            show.switcher = outcome.state.clone()
+            for ev in emitted {
+                events.push(EngineEvent.Switcher(ev))
+            }
+            .Ok(())
+        }
+        .Refused { reason } => .Err(reject_switcher_refusal(reason)),
+    }
+}
+
+fn check_input_open(show: ShowState, input: freemix.types.InputId) -> Result<(), freemix.command.Rejection> {
+    match show.input_by_id(input) {
+        .Some(found) => if found.lifecycle.closed {
+            .Err(reject_conflict("input", "input_closed", "input ${input.value} is closed; reopen it first"))
+        } else {
+            .Ok(())
+        },
+        .None => .Err(reject_unknown_input(input)),
+    }
+}
+
+fn input_on_air(show: ShowState, input: freemix.types.InputId) -> bool {
+    match freemix.switcher.input_usage_of(show.switcher.clone(), input) {
+        .Some(.Program) | .Some(.Transition) | .Some(.ManualTransition) | .Some(.Overlay(_))
+        | .Some(.OverlayQueue(_)) | .Some(.Stinger(_)) | .Some(.LogicalOutput(_)) => true,
+        _ => false,
+    }
+}
+
+fn preview_input(show: ShowState) -> Option<freemix.types.InputId> {
+    match show.switcher.mix(1) {
+        .Some(mix) => match mix.preview {
+            .Some(.Input(id)) => .Some(id),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn program_input(show: ShowState) -> Option<freemix.types.InputId> {
+    match show.switcher.mix(1) {
+        .Some(mix) => match mix.program {
+            .Input(id) => .Some(id),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn check_program_target_open(show: ShowState) -> Result<(), freemix.command.Rejection> {
+    match program_input(show) {
+        .Some(id) => check_input_open(show, id),
+        .None => .Ok(()),
+    }
+}
+
+fn check_preview_target_open(show: ShowState) -> Result<(), freemix.command.Rejection> {
+    match preview_input(show) {
+        .Some(id) => check_input_open(show, id),
+        .None => .Ok(()),
+    }
+}
+
+/// Takes an input directly to Program: selects it on Preview when needed and
+/// cuts. Already on Program is an accepted no-op.
+pub fn take_to_program(
+    mut show: ShowState,
+    input: freemix.types.InputId,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    check_input_open(show, input)?
+    match program_input(show) {
+        .Some(current) => if current == input {
+            return .Ok(())
+        },
+        .None => {}
+    }
+    match preview_input(show) {
+        .Some(current) => if current == input {
+            apply_switcher(mut show, freemix.switcher.SwitcherCommand.Cut { mix: 1 }, mut events)?
+            return .Ok(())
+        },
+        .None => {}
+    }
+    apply_switcher(
+        mut show,
+        freemix.switcher.SwitcherCommand.SelectPreview { mix: 1, source: .Input(input) },
+        mut events,
+    )?
+    apply_switcher(mut show, freemix.switcher.SwitcherCommand.Cut { mix: 1 }, mut events)
+}
+
+/// Selects a source on Preview and runs an automatic transition to it.
+pub fn take_with_transition(
+    mut show: ShowState,
+    input: freemix.types.InputId,
+    kind: freemix.switcher.TransitionKind,
+    duration_frames: u32,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    check_input_open(show, input)?
+    if duration_frames == 0 {
+        return .Err(reject_invalid("duration_frames", "zero_duration", "transition duration must be at least one frame"))
+    }
+    match program_input(show) {
+        .Some(current) => if current == input {
+            return .Ok(())
+        },
+        .None => {}
+    }
+    let matches_preview = match preview_input(show) {
+        .Some(current) => current == input,
+        .None => false,
+    }
+    if !matches_preview {
+        apply_switcher(
+            mut show,
+            freemix.switcher.SwitcherCommand.SelectPreview { mix: 1, source: .Input(input) },
+            mut events,
+        )?
+    }
+    apply_switcher(
+        mut show,
+        freemix.switcher.SwitcherCommand.SetTransition {
+            mix: 1,
+            kind,
+            duration_frames,
+        },
+        mut events,
+    )?
+    apply_switcher(mut show, freemix.switcher.SwitcherCommand.Auto { mix: 1 }, mut events)
+}
+
+// ---------------------------------------------------------------------------
+// Input validation helpers.
+// ---------------------------------------------------------------------------
+
+fn validate_input_name(show: ShowState, name: str, except: Option<freemix.types.InputId>) -> Result<(), freemix.command.Rejection> {
+    if name.trim().is_empty() {
+        return .Err(reject_invalid("name", "empty_name", "input name must not be empty"))
+    }
+    if name.len() > MAX_INPUT_NAME_BYTES {
+        return .Err(reject_invalid("name", "name_too_long", "input name must not exceed ${MAX_INPUT_NAME_BYTES} bytes"))
+    }
+    for ch in name.chars() {
+        if ch < 32 || ch == 127 {
+            return .Err(reject_invalid("name", "invalid_name", "input name contains a control character"))
+        }
+    }
+    for input in show.inputs {
+        let same = match except {
+            .Some(skip) => input.id != skip,
+            .None => true,
+        }
+        if same && input.name == name {
+            return .Err(reject_conflict("name", "duplicate_name", "input name is already in use"))
+        }
+    }
+    .Ok(())
+}
+
+fn require_input_index(show: ShowState, input: freemix.types.InputId) -> Result<u64, freemix.command.Rejection> {
+    match show.input_index(input) {
+        .Some(i) => .Ok(i),
+        .None => .Err(reject_unknown_input(input)),
+    }
+}
+
+fn require_strip_index(show: ShowState, input: freemix.types.InputId) -> Result<u64, freemix.command.Rejection> {
+    match show.input_index(input) {
+        .Some(i) => .Ok(i),
+        .None => .Err(reject_unknown_input(input)),
+    }
+}
+
+fn title_index_required(show: ShowState, input: freemix.types.InputId) -> Result<u64, freemix.command.Rejection> {
+    match show.title_index(input) {
+        .Some(i) => .Ok(i),
+        .None => .Err(reject_not_found("input", "unknown_title", "input ${input.value} is not a title")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command body. Every arm mutates `show` and appends events, or returns Err.
+// ---------------------------------------------------------------------------
+
+fn overwrite_show(mut target: ShowState, move source: ShowState) {
+    target.name = source.name.clone()
+    target.frame_rate = source.frame_rate
+    target.inputs = source.inputs.clone()
+    target.categories = source.categories.clone()
+    target.switcher = source.switcher.clone()
+    target.buses = source.buses.clone()
+    target.master_gain_millidb = source.master_gain_millidb
+    target.master_muted = source.master_muted
+    target.scenes = source.scenes.clone()
+    target.scene_flatten = source.scene_flatten.clone()
+    target.grading = source.grading.clone()
+    target.titles = source.titles.clone()
+    target.media = source.media.clone()
+    target.playlist = source.playlist.clone()
+    target.cues = source.cues.clone()
+    target.scripts = source.scripts.clone()
+    target.script_runs = source.script_runs.clone()
+    target.shortcuts = source.shortcuts.clone()
+    target.replay = source.replay.clone()
+    target.clocks = source.clocks.clone()
+    target.recording_desired = source.recording_desired.clone()
+    target.project_locked = source.project_locked
+    target.history = source.history.clone()
+    target.current_frame = source.current_frame
+    target.next_run = source.next_run
+    target.next_title_id = source.next_title_id
+    target.next_grade_id = source.next_grade_id
+    target.next_lut_id = source.next_lut_id
+    target.next_edit = source.next_edit
+}
+
+fn apply_command_body(
+    mut show: ShowState,
+    command: EngineCommand,
+    mut events: Vec<EngineEvent>,
+) -> Result<Option<u64>, freemix.command.Rejection> {
+    match command {
+        // ------------------------- switcher -------------------------
+        .SelectPreview { input } => {
+            check_input_open(show, input)?
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.SelectPreview { mix: 1, source: .Input(input) },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .Cut => {
+            check_program_target_open(show)?
+            check_preview_target_open(show)?
+            apply_switcher(mut show, freemix.switcher.SwitcherCommand.Cut { mix: 1 }, mut events)?
+            .Ok(.None)
+        }
+        .Fade { duration_frames } => {
+            check_program_target_open(show)?
+            check_preview_target_open(show)?
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.SetTransition { mix: 1, kind: .Fade, duration_frames },
+                mut events,
+            )?
+            apply_switcher(mut show, freemix.switcher.SwitcherCommand.Auto { mix: 1 }, mut events)?
+            .Ok(.None)
+        }
+        .Transition { kind, duration_frames } => {
+            check_program_target_open(show)?
+            check_preview_target_open(show)?
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.SetTransition { mix: 1, kind, duration_frames },
+                mut events,
+            )?
+            apply_switcher(mut show, freemix.switcher.SwitcherCommand.Auto { mix: 1 }, mut events)?
+            .Ok(.None)
+        }
+        .TakeInput { input } => {
+            take_to_program(mut show, input, mut events)?
+            .Ok(.None)
+        }
+        .TakeWithTransition { input, kind, duration_frames } => {
+            take_with_transition(mut show, input, kind, duration_frames, mut events)?
+            .Ok(.None)
+        }
+        .SetTransitionStyle { kind } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.SelectTransition { mix: 1, kind },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .SetTransitionDuration { duration_frames } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.SetTransitionDuration { mix: 1, duration_frames },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .StartManualTransition { kind } => {
+            check_preview_target_open(show)?
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.StartTBar { mix: 1, kind },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .MoveManualTransition { basis_points } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.SetTBarPosition { mix: 1, basis_points },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .CommitManualTransition => {
+            apply_switcher(mut show, freemix.switcher.SwitcherCommand.CommitTBar { mix: 1 }, mut events)?
+            .Ok(.None)
+        }
+        .CancelManualTransition => {
+            apply_switcher(mut show, freemix.switcher.SwitcherCommand.CancelTBar { mix: 1 }, mut events)?
+            .Ok(.None)
+        }
+        .SetFadeToBlack { active, duration_frames } => {
+            let curve = freemix.switcher.fade_curve_from_code(show.switcher.fade_to_black_curve)
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.FadeToBlack {
+                    mix: 1
+                    active
+                    duration_frames
+                    curve
+                },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .SetFadeToBlackCurve { curve } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.SetFadeToBlackCurve { curve },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .TakeOverlay { channel, source } => {
+            check_input_open(show, source)?
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.TakeOverlay { channel, source },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .UpdateOverlay { channel, source } => {
+            check_input_open(show, source)?
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.UpdateOverlay { channel, source },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .OverlayOff { channel } => {
+            apply_switcher(mut show, freemix.switcher.SwitcherCommand.OverlayOff { channel }, mut events)?
+            .Ok(.None)
+        }
+        .QueueOverlay { channel, source } => {
+            check_input_open(show, source)?
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.QueueOverlay { channel, source },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .TakeNextOverlay { channel } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.TakeNextOverlay { channel },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .ConfigureOverlayTransition { channel, transition, duration_frames } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.ConfigureOverlayTransition {
+                    channel
+                    transition
+                    duration_frames
+                },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .ConfigureOverlayAppearance { channel, position, border } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.ConfigureOverlayAppearance { channel, position, border },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .ConfigureStinger { slot, descriptor } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.ConfigureStinger { slot, descriptor },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .RemoveStinger { slot } => {
+            apply_switcher(mut show, freemix.switcher.SwitcherCommand.RemoveStinger { slot }, mut events)?
+            .Ok(.None)
+        }
+        .PreloadStinger { slot, media_available } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.PreloadStinger { slot, media_available },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .FireStinger { slot, duration_frames } => {
+            check_preview_target_open(show)?
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.StartStingerTBar { mix: 1, slot, duration_frames },
+                mut events,
+            )?
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.SetTBarPosition {
+                    mix: 1
+                    basis_points: freemix.switcher.T_BAR_MAX_BASIS_POINTS,
+                },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .AddStream { target, name } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.AddStream { target, name: name.clone() },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .RemoveStream { target } => {
+            apply_switcher(mut show, freemix.switcher.SwitcherCommand.RemoveStream { target }, mut events)?
+            .Ok(.None)
+        }
+        .SetStreamArmed { target, armed } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.SetStreamArmed { target, armed },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .StreamStart { target } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.SetStreamRunning { target, running: true },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .StreamStop { target } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.SetStreamRunning { target, running: false },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .StreamRestart { target } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.SetStreamRunning { target, running: false },
+                mut events,
+            )?
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.SetStreamRunning { target, running: true },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .ArmRecorder { slot, armed } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.ArmRecorder { slot, armed },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .RecordStart { recorder } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.SetRecorderRunning { slot: recorder, running: true },
+                mut events,
+            )?
+            let index = recorder.to_u64().saturating_sub(1)
+            if index < show.recording_desired.len() {
+                show.recording_desired[index] = true
+            }
+            .Ok(.None)
+        }
+        .RecordStop { recorder } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.SetRecorderRunning { slot: recorder, running: false },
+                mut events,
+            )?
+            let index = recorder.to_u64().saturating_sub(1)
+            if index < show.recording_desired.len() {
+                show.recording_desired[index] = false
+            }
+            .Ok(.None)
+        }
+        .SetLogicalOutput { slot, config } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.ConfigureLogicalOutput { slot, config: config.clone() },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .DisableLogicalOutput { slot } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.DisableLogicalOutput { slot },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .SetLogicalOutputSource { slot, source } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.SetLogicalOutputSource { slot, source: source.clone() },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .SetLogicalOutputOverlays { slot, overlays } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.SetLogicalOutputOverlays { slot, overlays: overlays.clone() },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+        .SetLogicalOutputAudio { slot, audio } => {
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.SetLogicalOutputAudio { slot, audio },
+                mut events,
+            )?
+            .Ok(.None)
+        }
+
+        // ------------------------- input catalogue -------------------------
+        .AddInput { input, name, source } => {
+            add_input_impl(mut show, input, name, source, mut events)?
+            .Ok(.None)
+        }
+        .RemoveInput { input } => {
+            let index = require_input_index(show, input)?
+            apply_switcher(mut show, freemix.switcher.SwitcherCommand.RemoveInput { input }, mut events)?
+            let _ = show.inputs.try_remove(index)
+            remove_auxiliary_input_state(mut show, input)
+            events.push(EngineEvent.InputRemoved { input })
+            .Ok(.None)
+        }
+        .RenameInput { input, name } => {
+            let index = require_input_index(show, input)?
+            validate_input_name(show, name.clone(), .Some(input))?
+            show.inputs[index].name = name.clone()
+            events.push(EngineEvent.InputRenamed { input, name: name.clone() })
+            .Ok(.None)
+        }
+        .ReorderInputs { inputs } => {
+            let current: Vec<freemix.types.InputId> = []
+            for input in show.inputs { current.push(input.id) }
+            try {
+                freemix.types.validate_input_order(current.view_of(), inputs.view_of())?
+            } catch {
+                _ => return .Err(reject_invalid("inputs", "invalid_order", "input order is not a permutation of the show inputs"))
+            }
+            let reordered: Vec<ShowInput> = []
+            for requested in inputs {
+                for existing in show.inputs {
+                    if existing.id == requested { reordered.push(existing.clone()) }
+                }
+            }
+            show.inputs = reordered
+            show.switcher.inputs = inputs.clone()
+            events.push(EngineEvent.InputsReordered)
+            .Ok(.None)
+        }
+        .SetEditLock { scope, locked } => {
+            match scope {
+                .Project => show.project_locked = locked,
+                .Input(input) => {
+                    let index = require_input_index(show, input)?
+                    show.inputs[index].locked = locked
+                }
+            }
+            events.push(EngineEvent.LockChanged { scope, locked })
+            .Ok(.None)
+        }
+        .SetInputLifecycle { edit } => {
+            apply_lifecycle_edit(mut show, edit, mut events)?
+            .Ok(.None)
+        }
+        .SetInputVideoDelay { input, frames } => {
+            let index = require_input_index(show, input)?
+            if frames > MAX_VIDEO_DELAY_FRAMES {
+                return .Err(reject_invalid("frames", "out_of_range", "video delay must be at most ${MAX_VIDEO_DELAY_FRAMES} frames"))
+            }
+            show.inputs[index].video_delay_frames = frames
+            events.push(EngineEvent.InputVideoDelayChanged { input, frames })
+            .Ok(.None)
+        }
+        .FreezeInput { input, frozen } => {
+            let index = require_input_index(show, input)?
+            show.inputs[index].frozen = frozen
+            events.push(EngineEvent.InputFrozenChanged { input, frozen })
+            .Ok(.None)
+        }
+        .SetInputAudioStrip { input, strip } => {
+            let index = require_strip_index(show, input)?
+            try {
+                strip.validate_update()?
+            } catch {
+                Reason.Bounds { field } => return .Err(reject_invalid(field, "out_of_range", "strip value is out of range"))
+                _ => return .Err(reject_invalid("strip", "out_of_range", "strip value is out of range"))
+            }
+            show.inputs[index].strip = strip.clone()
+            events.push(EngineEvent.StripChanged { input })
+            .Ok(.None)
+        }
+        .SetStripGain { input, gain_millidb } => {
+            let index = require_strip_index(show, input)?
+            if gain_millidb < MIN_GAIN_MILLIDB || gain_millidb > MAX_GAIN_MILLIDB {
+                return .Err(reject_invalid("gain_millidb", "out_of_range", "strip gain is out of range"))
+            }
+            show.inputs[index].strip.gain_millidb = gain_millidb
+            events.push(EngineEvent.StripChanged { input })
+            .Ok(.None)
+        }
+        .SetStripBalance { input, balance_bp } => {
+            let index = require_strip_index(show, input)?
+            if balance_bp < -MAX_BALANCE_BP || balance_bp > MAX_BALANCE_BP {
+                return .Err(reject_invalid("balance_bp", "out_of_range", "strip balance is out of range"))
+            }
+            show.inputs[index].strip.balance_bp = balance_bp
+            events.push(EngineEvent.StripChanged { input })
+            .Ok(.None)
+        }
+        .SetStripPan { input, pan_bp } => {
+            let index = require_strip_index(show, input)?
+            if pan_bp < -MAX_BALANCE_BP || pan_bp > MAX_BALANCE_BP {
+                return .Err(reject_invalid("pan_bp", "out_of_range", "strip pan is out of range"))
+            }
+            show.inputs[index].strip.pan_bp = pan_bp
+            events.push(EngineEvent.StripChanged { input })
+            .Ok(.None)
+        }
+        .SetStripMute { input, muted } => {
+            let index = require_strip_index(show, input)?
+            show.inputs[index].strip.muted = muted
+            events.push(EngineEvent.StripChanged { input })
+            .Ok(.None)
+        }
+        .SetStripSolo { input, soloed } => {
+            let index = require_strip_index(show, input)?
+            show.inputs[index].strip.soloed = soloed
+            events.push(EngineEvent.StripChanged { input })
+            .Ok(.None)
+        }
+        .SetStripFollowVideo { input, follow_video } => {
+            let index = require_strip_index(show, input)?
+            show.inputs[index].strip.follow_video = follow_video
+            events.push(EngineEvent.StripChanged { input })
+            .Ok(.None)
+        }
+        .SetStripDelay { input, delay_samples } => {
+            let index = require_strip_index(show, input)?
+            if delay_samples > MAX_DELAY_SAMPLES {
+                return .Err(reject_invalid("delay_samples", "out_of_range", "strip delay is out of range"))
+            }
+            show.inputs[index].strip.delay_samples = delay_samples
+            events.push(EngineEvent.StripChanged { input })
+            .Ok(.None)
+        }
+        .SetStripMasterSend { input, enabled } => {
+            let index = require_strip_index(show, input)?
+            show.inputs[index].strip.master_send = enabled
+            events.push(EngineEvent.StripChanged { input })
+            .Ok(.None)
+        }
+        .SetStripSend { input, aux, send } => {
+            let index = require_strip_index(show, input)?
+            if aux < 1 || aux.to_u64() > MAX_AUX_SENDS {
+                return .Err(reject_invalid("aux", "out_of_range", "aux send must be 1 through 7"))
+            }
+            if !send.validate() {
+                return .Err(reject_invalid("send", "out_of_range", "aux send level is out of range"))
+            }
+            let strip = show.inputs[index].strip.clone()
+            show.inputs[index].strip = strip.with_aux_send(aux, send)
+            events.push(EngineEvent.StripChanged { input })
+            .Ok(.None)
+        }
+        .ConfigureStripDsp { input, dsp } => {
+            let index = require_strip_index(show, input)?
+            if !dsp.validate() {
+                return .Err(reject_invalid("dsp", "out_of_range", "strip DSP parameter is out of range"))
+            }
+            show.inputs[index].strip.dsp = dsp
+            events.push(EngineEvent.StripChanged { input })
+            .Ok(.None)
+        }
+        .SetBusGain { bus, gain_millidb } => {
+            let index = require_bus_index(show, bus)?
+            if gain_millidb < MIN_GAIN_MILLIDB || gain_millidb > MAX_GAIN_MILLIDB {
+                return .Err(reject_invalid("gain_millidb", "out_of_range", "bus gain is out of range"))
+            }
+            show.buses[index].gain_millidb = gain_millidb
+            events.push(EngineEvent.BusChanged { bus })
+            .Ok(.None)
+        }
+        .SetBusMute { bus, muted } => {
+            let index = require_bus_index(show, bus)?
+            show.buses[index].muted = muted
+            events.push(EngineEvent.BusChanged { bus })
+            .Ok(.None)
+        }
+        .SetMasterGain { gain_millidb } => {
+            if gain_millidb < MIN_GAIN_MILLIDB || gain_millidb > MAX_GAIN_MILLIDB {
+                return .Err(reject_invalid("gain_millidb", "out_of_range", "master gain is out of range"))
+            }
+            show.master_gain_millidb = gain_millidb
+            events.push(EngineEvent.MasterChanged)
+            .Ok(.None)
+        }
+        .SetMasterMute { muted } => {
+            show.master_muted = muted
+            events.push(EngineEvent.MasterChanged)
+            .Ok(.None)
+        }
+
+        // ------------------------- scenes and grading -------------------------
+        .AddSceneLayer { scene, index, layer } => {
+            apply_scene_layer_add(mut show, scene, index, layer, mut events)?
+            .Ok(.None)
+        }
+        .UpdateSceneLayer { scene, layer } => {
+            apply_scene_layer_update(mut show, scene, layer, mut events)?
+            .Ok(.None)
+        }
+        .RemoveSceneLayer { scene, layer } => {
+            apply_scene_layer_remove(mut show, scene, layer, mut events)?
+            .Ok(.None)
+        }
+        .ActivateScene { scene, to_program } => {
+            if show.scene_index(scene) is .None {
+                return .Err(reject_not_found("scene", "unknown_scene", "scene ${scene.value} is not part of this show"))
+            }
+            let input = match show.scene_input(scene) {
+                .Some(id) => id,
+                .None => return .Err(reject_not_found("scene", "no_scene_input", "no input shows scene ${scene.value}"))
+            }
+            if to_program {
+                take_to_program(mut show, input, mut events)?
+            } else {
+                check_input_open(show, input)?
+                apply_switcher(
+                    mut show,
+                    freemix.switcher.SwitcherCommand.SelectPreview { mix: 1, source: .Input(input) },
+                    mut events,
+                )?
+            }
+            .Ok(.None)
+        }
+        .SetSceneFlatten { scene, mode } => {
+            if show.scene_index(scene) is .None {
+                return .Err(reject_not_found("scene", "unknown_scene", "scene ${scene.value} is not part of this show"))
+            }
+            let found = false
+            let i = 0
+            while i < show.scene_flatten.len() {
+                if show.scene_flatten[i].scene == scene {
+                    show.scene_flatten[i].mode = mode
+                    found = true
+                }
+                i += 1
+            }
+            if !found {
+                show.scene_flatten.push(freemix.model.SceneFlattenEntry { scene, mode })
+            }
+            events.push(EngineEvent.SceneFlattenChanged { scene })
+            .Ok(.None)
+        }
+        .Grade { target, edit } => {
+            apply_grade_edit(mut show, target, edit, mut events)?
+            .Ok(.None)
+        }
+
+        // ------------------------- titles -------------------------
+        .AddTitle { input, name, template } => {
+            add_title_impl(mut show, input, name, template, mut events)?
+            .Ok(.None)
+        }
+        .SetTitleFields { input, expected_revision, fields } => {
+            apply_title_fields(mut show, input, expected_revision, fields, mut events)?
+            .Ok(.None)
+        }
+        .SetTitleField { input, field, value } => {
+            let index = title_index_required(show, input)?
+            let base = show.titles[index].runtime.revision()
+            let updates: Vec<freemix.titles.FieldUpdate> = [freemix.titles.FieldUpdate.new(field, value)]
+            apply_title_fields(mut show, input, base, updates, mut events)?
+            .Ok(.None)
+        }
+        .TitleAdjustNumber { input, field, add, value } => {
+            let index = title_index_required(show, input)?
+            let current = match show.titles[index].runtime.value(field) {
+                .Some(.Number(number)) => number,
+                .Some(_) => return .Err(reject_invalid("field", "type_mismatch", "field is not a number"))
+                .None => return .Err(reject_not_found("field", "unknown_field", "title has no such field"))
+            }
+            let next = if add { current + value } else { value }
+            let base = show.titles[index].runtime.revision()
+            let updates: Vec<freemix.titles.FieldUpdate> =
+                [freemix.titles.FieldUpdate.new(field, .Number(next))]
+            apply_title_fields(mut show, input, base, updates, mut events)?
+            .Ok(.None)
+        }
+        .TitleTake { input, channel } => {
+            let index = title_index_required(show, input)?
+            check_input_open(show, input)?
+            apply_switcher(
+                mut show,
+                freemix.switcher.SwitcherCommand.TakeOverlay { channel, source: input },
+                mut events,
+            )?
+            let runtime = show.titles[index].runtime.clone()
+            runtime.take_air()
+            show.titles[index].runtime = runtime
+            show.titles[index].on_air_channel = .Some(channel)
+            events.push(EngineEvent.TitleTaken { input, channel })
+            events.push(EngineEvent.TitlePlaybackChanged { input, state: "in".clone() })
+            .Ok(.None)
+        }
+        .TitleOffAir { input } => {
+            let index = title_index_required(show, input)?
+            match show.titles[index].on_air_channel {
+                .Some(channel) => {
+                    apply_switcher(
+                        mut show,
+                        freemix.switcher.SwitcherCommand.OverlayOff { channel },
+                        mut events,
+                    )?
+                }
+                .None => return .Err(reject_conflict("input", "title_not_on_air", "title is not on air"))
+            }
+            let runtime = show.titles[index].runtime.clone()
+            runtime.off_air()
+            show.titles[index].runtime = runtime
+            show.titles[index].on_air_channel = .None
+            events.push(EngineEvent.TitleOffAir { input })
+            events.push(EngineEvent.TitlePlaybackChanged { input, state: "out".clone() })
+            .Ok(.None)
+        }
+        .TitlePlay { input } => {
+            let index = title_index_required(show, input)?
+            let runtime = show.titles[index].runtime.clone()
+            runtime.play()
+            show.titles[index].runtime = runtime
+            events.push(EngineEvent.TitlePlaybackChanged { input, state: "playing".clone() })
+            .Ok(.None)
+        }
+        .TitlePause { input } => {
+            let index = title_index_required(show, input)?
+            let runtime = show.titles[index].runtime.clone()
+            runtime.pause()
+            show.titles[index].runtime = runtime
+            events.push(EngineEvent.TitlePlaybackChanged { input, state: "paused".clone() })
+            .Ok(.None)
+        }
+        .TitleSeek { input, time_ms } => {
+            let index = title_index_required(show, input)?
+            let runtime = show.titles[index].runtime.clone()
+            runtime.seek(time_ms)
+            show.titles[index].runtime = runtime
+            events.push(EngineEvent.TitlePlaybackChanged { input, state: "seeked".clone() })
+            .Ok(.None)
+        }
+        .TitleSetSpeed { input, speed_permille } => {
+            let index = title_index_required(show, input)?
+            let runtime = show.titles[index].runtime.clone()
+            runtime.set_speed_permille(speed_permille)
+            show.titles[index].runtime = runtime
+            events.push(EngineEvent.TitlePlaybackChanged { input, state: "speed".clone() })
+            .Ok(.None)
+        }
+        .TitleSetMode { input, mode } => {
+            let index = title_index_required(show, input)?
+            let runtime = show.titles[index].runtime.clone()
+            runtime.set_mode(mode)
+            show.titles[index].runtime = runtime
+            events.push(EngineEvent.TitlePlaybackChanged { input, state: "mode".clone() })
+            .Ok(.None)
+        }
+
+        // ------------------------- playlist / media / replay / clocks -------------------------
+        .SetPlaylist { entries, loop_mode } => {
+            try {
+                freemix.model.validate_playlist_entries(entries.view_of())?
+            } catch {
+                _ => return .Err(reject_invalid("entries", "invalid_playlist", "playlist entries are invalid"))
+            }
+            match show.playlist.state {
+                .Playing { .. } | .Paused { .. } | .Armed { .. } => {
+                    return .Err(reject_conflict("playlist", "playlist_running", "playlist can only be replaced while stopped or finished"))
+                }
+                _ => {}
+            }
+            show.playlist = freemix.model.Playlist {
+                loop_mode: loop_mode.clone()
+                entries: entries.clone()
+                state: .Stopped
+                next_take: show.playlist.next_take
+                observed_frame: show.playlist.observed_frame
+            }
+            events.push(EngineEvent.PlaylistChanged)
+            .Ok(.None)
+        }
+        .PlaylistControl { operation, frame } => {
+            apply_playlist_control(mut show, operation, frame, mut events)?
+            .Ok(.Some(frame))
+        }
+        .MediaConfigure { input, config } => {
+            require_input_index(show, input)?
+            let playback = try {
+                freemix.playback.MediaPlayback.new(config.clone())?
+            } catch {
+                _ => return .Err(reject_invalid("config", "invalid_media", "media source configuration is invalid"))
+            }
+            match show.media_index(input) {
+                .Some(i) => {
+                    show.media[i].playback = playback
+                }
+                .None => {
+                    show.media.push(ShowMedia { input, playback })
+                }
+            }
+            events.push(EngineEvent.MediaConfigured { input })
+            .Ok(.None)
+        }
+        .MediaControl { input, operation } => {
+            let index = match show.media_index(input) {
+                .Some(i) => i,
+                .None => return .Err(reject_not_found("input", "unknown_media", "input ${input.value} has no configured media"))
+            }
+            let playback = show.media[index].playback.clone()
+            apply_media_operation(mut playback, operation)?
+            let new_state = media_state_token(playback.state)
+            show.media[index].playback = playback
+            events.push(EngineEvent.MediaStateChanged {
+                input
+                state: new_state
+            })
+            .Ok(.None)
+        }
+        .ReplayControl { operation } => {
+            apply_replay_operation(mut show, operation, mut events)?
+            .Ok(.None)
+        }
+        .ControlClock { name, operation } => {
+            apply_clock_operation(mut show, name, operation, mut events)?
+            .Ok(.None)
+        }
+
+        // ------------------------- cues / shortcuts / scripts -------------------------
+        .SetCueList { list, cues } => {
+            if list == 0 {
+                return .Err(reject_invalid("list", "invalid_list", "cue list id must be nonzero"))
+            }
+            let stack = try {
+                freemix.automation.CueStack.new(cues.clone())?
+            } catch {
+                _ => return .Err(reject_invalid("cues", "invalid_cue_list", "cue list definition is invalid"))
+            }
+            let state: freemix.automation.CueStackState = .empty()
+            let initial = stack.initial_state()
+            match show.cue_list_index(list) {
+                .Some(i) => {
+                    show.cues[i] = ShowCueList { list, stack, state: initial }
+                }
+                .None => {
+                    show.cues.push(ShowCueList { list, stack, state: initial })
+                }
+            }
+            events.push(EngineEvent.CueListSet { list })
+            .Ok(.None)
+        }
+        .CueControl { list, operation, frame } => {
+            apply_cue_control(mut show, list, operation, frame, mut events)?
+            .Ok(.None)
+        }
+        .SetShortcut { shortcut } => {
+            try {
+                freemix.model.validate_shortcut(shortcut.clone())?
+            } catch {
+                _ => return .Err(reject_invalid("shortcut", "invalid_shortcut", "shortcut definition is invalid"))
+            }
+            match show.shortcut_index(shortcut.id) {
+                .Some(i) => show.shortcuts[i] = shortcut.clone(),
+                .None => show.shortcuts.push(shortcut.clone()),
+            }
+            events.push(EngineEvent.ShortcutSet { shortcut: shortcut.id })
+            .Ok(.None)
+        }
+        .RemoveShortcut { shortcut } => {
+            match show.shortcut_index(shortcut) {
+                .Some(i) => {
+                    let _ = show.shortcuts.try_remove(i)
+                }
+                .None => return .Err(reject_not_found("shortcut", "unknown_shortcut", "shortcut ${shortcut} does not exist"))
+            }
+            events.push(EngineEvent.ShortcutSet { shortcut })
+            .Ok(.None)
+        }
+        .FireShortcut { shortcut, frame } => {
+            apply_shortcut_fire(mut show, shortcut, frame, mut events)?
+            .Ok(.Some(frame))
+        }
+        .SetScript { script, name, source } => {
+            apply_set_script(mut show, script, name, source, mut events)?
+            .Ok(.None)
+        }
+        .RemoveScript { script } => {
+            match show.script_index(script) {
+                .Some(i) => {
+                    let _ = show.scripts.try_remove(i)
+                }
+                .None => return .Err(reject_not_found("script", "unknown_script", "script ${script} does not exist"))
+            }
+            remove_script_runs_of(mut show, script)
+            events.push(EngineEvent.ScriptSet { script })
+            .Ok(.None)
+        }
+        .RunScript { script, frame } => {
+            if show.script_index(script) is .None {
+                return .Err(reject_not_found("script", "unknown_script", "script ${script} does not exist"))
+            }
+            let run = show.next_run
+            show.next_run += 1
+            show.script_runs.push(ShowScriptRun {
+                run
+                script
+                due_frame: frame
+                waiting: true
+                suspension: .None
+                fault: .None
+            })
+            events.push(EngineEvent.ScriptStarted { script, frame })
+            .Ok(.Some(frame))
+        }
+        .RunScriptActions { run, actions, frame } => {
+            apply_script_actions_command(mut show, run, actions, frame, mut events)?
+            .Ok(.None)
+        }
+        .StopScript { runs } => {
+            apply_stop_script(mut show, runs, mut events)?
+            .Ok(.None)
+        }
+
+        // ------------------------- history and project -------------------------
+        .Undo { .. } | .Redo { .. } => .Ok(.None),
+        .ReplaceProject { project } => {
+            let loaded = try {
+                from_project(project)?
+            } catch {
+                _ => return .Err(reject_invalid("project", "invalid_project", "project could not be loaded"))
+            }
+            overwrite_show(mut show, loaded)
+            events.push(EngineEvent.ProjectReplaced { name: show.name.clone() })
+            .Ok(.None)
+        }
+        .SetShowName { name } => {
+            try {
+                freemix.model.validate_project_name(name.clone())?
+            } catch {
+                _ => return .Err(reject_invalid("name", "invalid_name", "show name is invalid"))
+            }
+            show.name = name.clone()
+            events.push(EngineEvent.ShowRenamed { name: name.clone() })
+            .Ok(.None)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input add/remove helpers.
+// ---------------------------------------------------------------------------
+
+fn add_input_impl(
+    mut show: ShowState,
+    input: freemix.types.InputId,
+    name: str,
+    source: EngineInputSource,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    if input.value == 0 {
+        return .Err(reject_invalid("input", "invalid_input_id", "input id must be nonzero"))
+    }
+    if show.has_input(input) {
+        return .Err(reject_conflict("input", "duplicate_input", "input ${input.value} already exists"))
+    }
+    if show.inputs.len() >= MAX_SHOW_INPUTS {
+        return .Err(reject_conflict("input", "too_many_inputs", "show already holds the maximum of ${MAX_SHOW_INPUTS} inputs"))
+    }
+    validate_input_name(show, name.clone(), .None)?
+    apply_switcher(mut show, freemix.switcher.SwitcherCommand.AddInput { input }, mut events)?
+    show.inputs.push(ShowInput.initial(input, name, source))
+    events.push(EngineEvent.InputAdded { input })
+    .Ok(())
+}
+
+fn remove_auxiliary_input_state(mut show: ShowState, input: freemix.types.InputId) {
+    match show.title_index(input) {
+        .Some(i) => { let _ = show.titles.try_remove(i) }
+        .None => {}
+    }
+    match show.media_index(input) {
+        .Some(i) => { let _ = show.media.try_remove(i) }
+        .None => {}
+    }
+    let kept: Vec<ShowScriptRun> = []
+    for run in show.script_runs {
+        if run.fault is .None { kept.push(run.clone()) }
+    }
+    show.script_runs = kept
+}
+
+// ---------------------------------------------------------------------------
+// Input lifecycle.
+// ---------------------------------------------------------------------------
+
+fn lifecycle_for_index(show: ShowState, input: freemix.types.InputId) -> Result<u64, freemix.command.Rejection> {
+    require_input_index(show, input)
+}
+
+fn apply_lifecycle_edit(
+    mut show: ShowState,
+    edit: EngineInputLifecycleEdit,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    match edit {
+        .SetCategory { input, category } => {
+            let index = lifecycle_for_index(show, input)?
+            match category {
+                .Some(id) => {
+                    let found = false
+                    for existing in show.categories {
+                        if existing.id == id { found = true }
+                    }
+                    if !found {
+                        return .Err(reject_not_found("category", "unknown_category", "category ${id} does not exist"))
+                    }
+                }
+                .None => {}
+            }
+            show.inputs[index].lifecycle.category = category
+            events.push(EngineEvent.InputLifecycleChanged {
+                input
+                paused: show.inputs[index].lifecycle.paused
+                closed: show.inputs[index].lifecycle.closed
+            })
+        }
+        .SetColor { input, color } => {
+            let index = lifecycle_for_index(show, input)?
+            show.inputs[index].lifecycle.color = color
+            events.push(EngineEvent.InputLifecycleChanged {
+                input
+                paused: show.inputs[index].lifecycle.paused
+                closed: show.inputs[index].lifecycle.closed
+            })
+        }
+        .SetPaused { input, paused } => {
+            let index = lifecycle_for_index(show, input)?
+            let lifecycle = show.inputs[index].lifecycle
+            let action: freemix.model.LifecycleAction = if paused { .Pause } else { .Resume }
+            let next = try {
+                lifecycle.apply(action)?
+            } catch {
+                _ => return .Err(reject_conflict("paused", "invalid_lifecycle_transition", "input cannot change pause state from its current lifecycle"))
+            }
+            show.inputs[index].lifecycle = next
+            events.push(EngineEvent.InputLifecycleChanged {
+                input
+                paused: next.paused
+                closed: next.closed
+            })
+        }
+        .SetClosed { input, closed } => {
+            let index = lifecycle_for_index(show, input)?
+            if closed && input_on_air(show, input) {
+                return .Err(reject_conflict("input", "input_on_air", "an input on air cannot be closed"))
+            }
+            let lifecycle = show.inputs[index].lifecycle
+            let action: freemix.model.LifecycleAction = if closed { .Close } else { .Reopen }
+            let next = try {
+                lifecycle.apply(action)?
+            } catch {
+                _ => return .Err(reject_conflict("closed", "invalid_lifecycle_transition", "input cannot change closed state from its current lifecycle"))
+            }
+            show.inputs[index].lifecycle = next
+            events.push(EngineEvent.InputLifecycleChanged {
+                input
+                paused: next.paused
+                closed: next.closed
+            })
+        }
+        .SetCategories { categories } => {
+            try {
+                freemix.model.validate_input_categories(categories.view_of())?
+            } catch {
+                _ => return .Err(reject_invalid("categories", "invalid_categories", "input category list is invalid"))
+            }
+            for input in show.inputs {
+                match input.lifecycle.category {
+                    .Some(id) => {
+                        let kept = false
+                        for category in categories {
+                            if category.id == id { kept = true }
+                        }
+                        if !kept {
+                            return .Err(reject_conflict("categories", "category_in_use", "a category assigned to an input cannot be removed"))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            show.categories = categories.clone()
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Audio bus helper.
+// ---------------------------------------------------------------------------
+
+fn require_bus_index(show: ShowState, bus: freemix.types.BusId) -> Result<u64, freemix.command.Rejection> {
+    match show.bus_index(bus) {
+        .Some(i) => .Ok(i),
+        .None => .Err(reject_not_found("bus", "unknown_bus", "bus ${bus.value} is not part of this show")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenes.
+// ---------------------------------------------------------------------------
+
+const SCENE_CANVAS_WIDTH: u32 = 1920
+const SCENE_CANVAS_HEIGHT: u32 = 1080
+
+fn apply_scene_layer_add(
+    mut show: ShowState,
+    scene: freemix.types.SceneId,
+    index: u64,
+    layer: freemix.model.Layer,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    let scene_index = match show.scene_index(scene) {
+        .Some(i) => i,
+        .None => return .Err(reject_not_found("scene", "unknown_scene", "scene ${scene.value} is not part of this show"))
+    }
+    let updated = show.scenes[scene_index].clone()
+    try {
+        updated.apply_layer_change(
+            layer.id,
+            .Add { index, layer: layer.clone() },
+            SCENE_CANVAS_WIDTH,
+            SCENE_CANVAS_HEIGHT,
+        )?
+    } catch {
+        _ => return .Err(reject_invalid("layer", "invalid_layer", "scene layer is invalid or out of bounds"))
+    }
+    show.scenes[scene_index] = updated
+    events.push(EngineEvent.SceneLayerChanged { scene, layer: layer.id })
+    .Ok(())
+}
+
+fn apply_scene_layer_update(
+    mut show: ShowState,
+    scene: freemix.types.SceneId,
+    layer: freemix.model.Layer,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    let scene_index = match show.scene_index(scene) {
+        .Some(i) => i,
+        .None => return .Err(reject_not_found("scene", "unknown_scene", "scene ${scene.value} is not part of this show"))
+    }
+    let existing = scene_index
+    match show.scenes[existing].layer_index(layer.id) {
+        .Some(index) => {
+            try {
+                freemix.model.check_scene_layer(layer.clone(), SCENE_CANVAS_WIDTH, SCENE_CANVAS_HEIGHT)?
+            } catch {
+                _ => return .Err(reject_invalid("layer", "invalid_layer", "scene layer is invalid or out of bounds"))
+            }
+            show.scenes[existing].layers[index] = layer.clone()
+        }
+        .None => return .Err(reject_not_found("layer", "unknown_layer", "scene has no such layer"))
+    }
+    events.push(EngineEvent.SceneLayerChanged { scene, layer: layer.id })
+    .Ok(())
+}
+
+fn apply_scene_layer_remove(
+    mut show: ShowState,
+    scene: freemix.types.SceneId,
+    layer: freemix.types.LayerId,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    let scene_index = match show.scene_index(scene) {
+        .Some(i) => i,
+        .None => return .Err(reject_not_found("scene", "unknown_scene", "scene ${scene.value} is not part of this show"))
+    }
+    match show.scenes[scene_index].layer_index(layer) {
+        .Some(index) => { let _ = show.scenes[scene_index].layers.try_remove(index) }
+        .None => return .Err(reject_not_found("layer", "unknown_layer", "scene has no such layer"))
+    }
+    events.push(EngineEvent.SceneLayerChanged { scene, layer })
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Grading.
+// ---------------------------------------------------------------------------
+
+fn preset_values(preset: str) -> Option<freemix.model.GradeValues> {
+    match preset {
+        "neutral" => .Some(freemix.model.GradeValues {
+            exposure_millistops: 0
+            contrast_milli: 1000
+            saturation_milli: 1000
+            temperature_kelvin: 6500
+            tint_milli: 0
+        }),
+        "warm" => .Some(freemix.model.GradeValues {
+            exposure_millistops: 0
+            contrast_milli: 1000
+            saturation_milli: 1050
+            temperature_kelvin: 7200
+            tint_milli: -50
+        }),
+        "cool" => .Some(freemix.model.GradeValues {
+            exposure_millistops: 0
+            contrast_milli: 1000
+            saturation_milli: 1000
+            temperature_kelvin: 5800
+            tint_milli: 50
+        }),
+        "punchy" => .Some(freemix.model.GradeValues {
+            exposure_millistops: 0
+            contrast_milli: 1250
+            saturation_milli: 1300
+            temperature_kelvin: 6500
+            tint_milli: 0
+        }),
+        "faded" => .Some(freemix.model.GradeValues {
+            exposure_millistops: 0
+            contrast_milli: 850
+            saturation_milli: 750
+            temperature_kelvin: 6300
+            tint_milli: 0
+        }),
+        "bw" => .Some(freemix.model.GradeValues {
+            exposure_millistops: 0
+            contrast_milli: 1100
+            saturation_milli: 0
+            temperature_kelvin: 6500
+            tint_milli: 0
+        }),
+        _ => .None,
+    }
+}
+
+fn assign_grade_source(
+    mut show: ShowState,
+    target: GradeTarget,
+    source: Option<freemix.model.GradeSource>,
+) -> Result<(), freemix.command.Rejection> {
+    match target {
+        .Program => show.grading.program = source,
+        .Input(input) => {
+            require_input_index(show, input)?
+            match source {
+                .Some(value) => {
+                    let found = false
+                    let i = 0
+                    while i < show.grading.inputs.len() {
+                        if show.grading.inputs[i].input == input {
+                            show.grading.inputs[i].source = value
+                            found = true
+                        }
+                        i += 1
+                    }
+                    if !found {
+                        show.grading.inputs.push(freemix.model.InputGradeAssignment { input, source: value })
+                    }
+                }
+                .None => {
+                    let kept: Vec<freemix.model.InputGradeAssignment> = []
+                    for row in show.grading.inputs {
+                        if row.input != input { kept.push(row.clone()) }
+                    }
+                    show.grading.inputs = kept
+                }
+            }
+        }
+        .Layer { scene, layer } => {
+            let scene_found = show.scene_index(scene) is .Some(_)
+            if !scene_found {
+                return .Err(reject_not_found("scene", "unknown_scene", "scene ${scene.value} is not part of this show"))
+            }
+            match source {
+                .Some(value) => {
+                    let found = false
+                    let i = 0
+                    while i < show.grading.layers.len() {
+                        if show.grading.layers[i].target.scene == scene && show.grading.layers[i].target.layer == layer {
+                            show.grading.layers[i].source = value
+                            found = true
+                        }
+                        i += 1
+                    }
+                    if !found {
+                        show.grading.layers.push(freemix.model.LayerGradeAssignment {
+                            target: freemix.model.SceneLayerRef { scene, layer }
+                            source: value
+                        })
+                    }
+                }
+                .None => {
+                    let kept: Vec<freemix.model.LayerGradeAssignment> = []
+                    for row in show.grading.layers {
+                        if row.target.scene != scene || row.target.layer != layer { kept.push(row.clone()) }
+                    }
+                    show.grading.layers = kept
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn apply_grade_edit(
+    mut show: ShowState,
+    target: GradeTarget,
+    edit: GradeEdit,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    match target {
+        .Program => {}
+        .Input(input) => { require_input_index(show, input)? }
+        .Layer { scene, .. } => {
+            if show.scene_index(scene) is .None {
+                return .Err(reject_not_found("scene", "unknown_scene", "scene ${scene.value} is not part of this show"))
+            }
+        }
+    }
+    match edit {
+        .Assign { source } => {
+            match source {
+                .Some(value) => {
+                    let grading = show.grading.clone()
+                    try {
+                        freemix.model.ProjectGrading.check_source(grading, value.clone())?
+                    } catch {
+                        _ => return .Err(reject_invalid("grade", "invalid_grade", "grade source is invalid"))
+                    }
+                }
+                .None => {}
+            }
+            assign_grade_source(mut show, target, source)?
+        }
+        .ApplyPreset { preset } => {
+            let values = match preset_values(preset.clone()) {
+                .Some(v) => v,
+                .None => return .Err(reject_not_found("preset", "unknown_preset", "grade preset ${preset} does not exist"))
+            }
+            let source: freemix.model.GradeSource = .Inline { values }
+            assign_grade_source(mut show, target, .Some(source))?
+        }
+        .SetLibrary { grade } => {
+            if grade.id == 0 {
+                return .Err(reject_invalid("grade", "invalid_id", "grade id must be nonzero"))
+            }
+            let kept: Vec<freemix.model.ProjectGrade> = []
+            let found = false
+            for existing in show.grading.grades {
+                if existing.id == grade.id {
+                    kept.push(grade.clone())
+                    found = true
+                } else {
+                    kept.push(existing.clone())
+                }
+            }
+            if !found { kept.push(grade.clone()) }
+            let candidate = freemix.model.ProjectGrading { grades: kept.clone(), ..show.grading.clone() }
+            try {
+                freemix.model.ProjectGrading.validate(candidate)?
+            } catch {
+                _ => return .Err(reject_invalid("grade", "invalid_grade", "grade library entry is invalid"))
+            }
+            show.grading.grades = kept
+        }
+        .RemoveLibrary { id } => {
+            let kept: Vec<freemix.model.ProjectGrade> = []
+            let found = false
+            for existing in show.grading.grades {
+                if existing.id == id { found = true } else { kept.push(existing.clone()) }
+            }
+            if !found {
+                return .Err(reject_not_found("grade", "unknown_grade", "grade ${id} does not exist"))
+            }
+            show.grading.grades = kept
+        }
+        .AddLut { lut } => {
+            if lut.id == 0 {
+                return .Err(reject_invalid("lut", "invalid_id", "LUT id must be nonzero"))
+            }
+            let kept: Vec<freemix.model.ProjectLut> = []
+            let found = false
+            for existing in show.grading.luts {
+                if existing.id == lut.id {
+                    kept.push(lut.clone())
+                    found = true
+                } else {
+                    kept.push(existing.clone())
+                }
+            }
+            if !found { kept.push(lut.clone()) }
+            let candidate = freemix.model.ProjectGrading { luts: kept.clone(), ..show.grading.clone() }
+            try {
+                freemix.model.ProjectGrading.validate(candidate)?
+            } catch {
+                _ => return .Err(reject_invalid("lut", "invalid_lut", "LUT library entry is invalid"))
+            }
+            show.grading.luts = kept
+        }
+        .RemoveLut { id } => {
+            let kept: Vec<freemix.model.ProjectLut> = []
+            let found = false
+            for existing in show.grading.luts {
+                if existing.id == id { found = true } else { kept.push(existing.clone()) }
+            }
+            if !found {
+                return .Err(reject_not_found("lut", "unknown_lut", "LUT ${id} does not exist"))
+            }
+            show.grading.luts = kept
+        }
+    }
+    events.push(EngineEvent.GradeChanged { target })
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Titles.
+// ---------------------------------------------------------------------------
+
+fn add_title_impl(
+    mut show: ShowState,
+    input: freemix.types.InputId,
+    name: str,
+    template: freemix.titles.TitleTemplate,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    if input.value == 0 {
+        return .Err(reject_invalid("input", "invalid_input_id", "input id must be nonzero"))
+    }
+    if show.has_input(input) {
+        return .Err(reject_conflict("input", "duplicate_input", "input ${input.value} already exists"))
+    }
+    if show.inputs.len() >= MAX_SHOW_INPUTS {
+        return .Err(reject_conflict("input", "too_many_inputs", "show already holds the maximum of ${MAX_SHOW_INPUTS} inputs"))
+    }
+    validate_input_name(show, name.clone(), .None)?
+    let title_id = freemix.titles.TitleId.new(input.value)
+    let scene = try {
+        template.instantiate(title_id)?
+    } catch {
+        _ => return .Err(reject_invalid("template", "invalid_template", "title template is invalid"))
+    }
+    let template_id = template.id.value
+    apply_switcher(mut show, freemix.switcher.SwitcherCommand.AddInput { input }, mut events)?
+    show.inputs.push(ShowInput.initial(input, name, EngineInputSource.Title))
+    show.titles.push(ShowTitle {
+        input
+        runtime: freemix.titles.TitleRuntime.from_scene(scene)
+        template_id
+        on_air_channel: .None
+    })
+    events.push(EngineEvent.InputAdded { input })
+    events.push(EngineEvent.TitleAdded { input })
+    .Ok(())
+}
+
+fn apply_title_fields(
+    mut show: ShowState,
+    input: freemix.types.InputId,
+    expected_revision: u64,
+    fields: Vec<freemix.titles.FieldUpdate>,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    let index = title_index_required(show, input)?
+    if fields.len() > MAX_TITLE_FIELDS_UPDATES {
+        return .Err(reject_invalid("fields", "too_many_fields", "title field batch is too large"))
+    }
+    let runtime = show.titles[index].runtime.clone()
+    let scene = runtime.scene.clone()
+    let result: Result<u64, freemix.command.Rejection> = try {
+        let revision = scene.fields.update(expected_revision, fields.view_of())?
+        .Ok(revision)
+    } catch {
+        freemix.titles.UpdateError.RevisionConflict { expected, actual } => {
+            .Err(freemix.command.Rejection.new(
+                freemix.command.RejectionCode.Conflict,
+                "title field revision conflict",
+            )
+                .with_field(freemix.command.FieldIssue.new(
+                    "expected_revision",
+                    "revision_conflict",
+                    "expected ${expected} but the title is at ${actual}",
+                ))
+                .with_reason(freemix.command.RefusalReason.RevisionConflict { current: actual }))
+        }
+        freemix.titles.UpdateError.StaleField { field, expected, changed } => {
+            .Err(freemix.command.Rejection.new(
+                freemix.command.RejectionCode.Conflict,
+                "title field was updated by another edit",
+            )
+                .with_field(freemix.command.FieldIssue.new(
+                    "fields",
+                    "stale_field",
+                    "field ${field.value} expected ${expected} but changed at ${changed}",
+                ))
+                .with_reason(freemix.command.RefusalReason.HistoryConflict))
+        }
+        _ => {
+            .Err(reject_invalid("fields", "invalid_field_update", "title field update was refused"))
+        }
+    }
+    let revision = match result {
+        .Ok(rev) => rev,
+        .Err(rejection) => return .Err(rejection),
+    }
+    let updated_runtime = runtime.clone()
+    updated_runtime.scene = scene
+    show.titles[index].runtime = updated_runtime
+    events.push(EngineEvent.TitleFieldsUpdated { input, revision })
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Playlist.
+// ---------------------------------------------------------------------------
+
+fn find_playlist_entry(entries: Vec<freemix.model.PlaylistEntry>, id: u64) -> Option<u64> {
+    let i = 0
+    while i < entries.len() {
+        if entries[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn first_enabled_entry(entries: Vec<freemix.model.PlaylistEntry>) -> Option<u64> {
+    for entry in entries {
+        if entry.enabled { return .Some(entry.id) }
+    }
+    .None
+}
+
+fn next_enabled_after(entries: Vec<freemix.model.PlaylistEntry>, current: u64) -> Option<u64> {
+    let passed = false
+    for entry in entries {
+        if entry.id == current {
+            passed = true
+        } else if passed && entry.enabled {
+            return .Some(entry.id)
+        }
+    }
+    .None
+}
+
+fn previous_enabled_before(entries: Vec<freemix.model.PlaylistEntry>, current: u64) -> Option<u64> {
+    let previous: Option<u64> = .None
+    for entry in entries {
+        if entry.id == current {
+            return previous
+        }
+        if entry.enabled { previous = .Some(entry.id) }
+    }
+    .None
+}
+
+fn playlist_start_entry(
+    mut show: ShowState,
+    entry_id: u64,
+    frame: u64,
+    cycle: u64,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    let index = match find_playlist_entry(show.playlist.entries.clone(), entry_id) {
+        .Some(i) => i,
+        .None => return .Err(reject_not_found("entry", "unknown_playlist_entry", "playlist has no entry ${entry_id}"))
+    }
+    let entry = show.playlist.entries[index].clone()
+    if !entry.enabled {
+        return .Err(reject_conflict("entry", "entry_disabled", "playlist entry ${entry_id} is disabled"))
+    }
+    check_input_open(show, entry.input)?
+    let take = show.playlist.next_take
+    show.playlist.next_take += 1
+    show.playlist.state = .Playing { entry: entry.id, take, cycle, started_frame: frame }
+    show.playlist.observed_frame = frame
+    take_to_program(mut show, entry.input, mut events)?
+    events.push(EngineEvent.PlaylistEntryChanged { entry: entry.id })
+    .Ok(())
+}
+
+fn apply_playlist_control(
+    mut show: ShowState,
+    operation: PlaylistOperation,
+    frame: u64,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    match operation {
+        .Start => {
+            let first = match first_enabled_entry(show.playlist.entries.clone()) {
+                .Some(id) => id,
+                .None => return .Err(reject_conflict("playlist", "empty_playlist", "playlist has no enabled entries"))
+            }
+            playlist_start_entry(mut show, first, frame, 0, mut events)?
+        }
+        .Stop => {
+            show.playlist.state = .Stopped
+            show.playlist.observed_frame = frame
+            events.push(EngineEvent.PlaylistChanged)
+        }
+        .Pause => {
+            let next = match show.playlist.state {
+                .Playing { entry, take, cycle, started_frame } => freemix.model.PlaylistRunState.Paused {
+                    entry
+                    take
+                    cycle
+                    elapsed_frames: frame.saturating_sub(started_frame)
+                }
+                _ => return .Err(reject_conflict("playlist", "not_playing", "playlist is not playing"))
+            }
+            show.playlist.state = next
+            events.push(EngineEvent.PlaylistChanged)
+        }
+        .Resume => {
+            let next = match show.playlist.state {
+                .Paused { entry, take, cycle, elapsed_frames } => freemix.model.PlaylistRunState.Playing {
+                    entry
+                    take
+                    cycle
+                    started_frame: frame.saturating_sub(elapsed_frames)
+                }
+                _ => return .Err(reject_conflict("playlist", "not_paused", "playlist is not paused"))
+            }
+            show.playlist.state = next
+            events.push(EngineEvent.PlaylistChanged)
+        }
+        .Next => {
+            let current = match show.playlist.state {
+                .Playing { entry, .. } | .Paused { entry, .. } => entry,
+                _ => match first_enabled_entry(show.playlist.entries.clone()) {
+                    .Some(id) => {
+                        playlist_start_entry(mut show, id, frame, 0, mut events)?
+                        return .Ok(())
+                    }
+                    .None => return .Err(reject_conflict("playlist", "empty_playlist", "playlist has no enabled entries"))
+                },
+            }
+            let next = match next_enabled_after(show.playlist.entries.clone(), current) {
+                .Some(id) => id,
+                .None => return .Err(reject_conflict("entry", "no_next_entry", "no enabled playlist entry follows"))
+            }
+            playlist_start_entry(mut show, next, frame, 0, mut events)?
+        }
+        .Previous => {
+            let current = match show.playlist.state {
+                .Playing { entry, .. } | .Paused { entry, .. } => entry,
+                _ => return .Err(reject_conflict("playlist", "not_playing", "playlist is not playing"))
+            }
+            let previous = match previous_enabled_before(show.playlist.entries.clone(), current) {
+                .Some(id) => id,
+                .None => return .Err(reject_conflict("entry", "no_previous_entry", "no enabled playlist entry precedes"))
+            }
+            playlist_start_entry(mut show, previous, frame, 0, mut events)?
+        }
+        .Jump { entry } | .Seek { entry } => {
+            playlist_start_entry(mut show, entry, frame, 0, mut events)?
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Media, replay, clocks.
+// ---------------------------------------------------------------------------
+
+pub fn media_state_token(state: freemix.playback.MediaState) -> str {
+    match state {
+        .Stopped => "stopped"
+        .Playing => "playing"
+        .Paused => "paused"
+        .Waiting => "waiting"
+        .Ended => "ended"
+    }
+}
+
+fn apply_media_operation(
+    mut playback: freemix.playback.MediaPlayback,
+    operation: MediaTransportOperation,
+) -> Result<(), freemix.command.Rejection> {
+    match operation {
+        .Play => playback.play(),
+        .Pause => playback.pause(),
+        .Stop => playback.stop(),
+        .Restart => {
+            playback.stop()
+            playback.play()
+        }
+        .Seek { frame } => {
+            let result: Result<(), freemix.command.Rejection> = try {
+                playback.seek(freemix.playback.FrameIndex.new(frame))?
+                .Ok(())
+            } catch {
+                _ => .Err(reject_invalid("frame", "seek_out_of_range", "seek frame is outside the playable range"))
+            }
+            result?
+        }
+        .SetRate { numerator, denominator } => {
+            let result: Result<(), freemix.command.Rejection> = try {
+                let rate = freemix.playback.PlaybackRate.new(numerator, denominator)?
+                playback.set_rate(rate)?
+                .Ok(())
+            } catch {
+                _ => .Err(reject_invalid("rate", "rate_out_of_range", "playback rate is out of range"))
+            }
+            result?
+        }
+    }
+    .Ok(())
+}
+
+fn apply_replay_operation(
+    mut show: ShowState,
+    operation: ReplayOperation,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    match operation {
+        .Play => {
+            show.replay.playing = true
+            if show.replay.mode == .LivePassthrough {
+                show.replay.mode = .ReplayOutput
+            }
+        }
+        .Pause => show.replay.playing = false,
+        .Stop => {
+            show.replay.playing = false
+            show.replay.position_ms = 0
+        }
+        .Seek { position_ms } => {
+            if position_ms > show.replay.duration_ms {
+                return .Err(reject_invalid("position_ms", "seek_out_of_range", "replay position is outside the recorded range"))
+            }
+            show.replay.position_ms = position_ms
+        }
+        .SetSpeed { permille } => {
+            if permille < -4_000 || permille > 4_000 || permille == 0 {
+                return .Err(reject_invalid("permille", "speed_out_of_range", "replay speed must be within -4x..4x and nonzero"))
+            }
+            show.replay.speed_permille = permille
+        }
+        .SetMode { mode } => {
+            if mode == .LivePassthrough {
+                show.replay.playing = false
+                show.replay.position_ms = show.replay.duration_ms
+            }
+            show.replay.mode = mode
+        }
+        .Mark { id } => {
+            if id == 0 {
+                return .Err(reject_invalid("id", "invalid_mark", "replay mark id must be nonzero"))
+            }
+            let position = show.replay.position_ms
+            let found = false
+            let i = 0
+            while i < show.replay.marks.len() {
+                if show.replay.marks[i].id == id {
+                    show.replay.marks[i] = ReplayMark { id, position_ms: position }
+                    found = true
+                }
+                i += 1
+            }
+            if !found {
+                show.replay.marks.push(ReplayMark { id, position_ms: position })
+            }
+        }
+        .ClearMarks => show.replay.marks = [],
+        .GoLive => {
+            show.replay.mode = .LivePassthrough
+            show.replay.playing = false
+        }
+    }
+    events.push(EngineEvent.ReplayChanged)
+    .Ok(())
+}
+
+fn apply_clock_operation(
+    mut show: ShowState,
+    name: str,
+    operation: ClockOperation,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    if name.len() == 0 || name.len() > 64 {
+        return .Err(reject_invalid("name", "invalid_clock_name", "production clock name is invalid"))
+    }
+    let index = show.clock_index(name)
+    match index {
+        .None => {
+            show.clocks.push(ShowClock { name: name.clone(), value_ms: 0, running: false })
+            index = .Some(show.clocks.len() - 1)
+        }
+        .Some(_) => {}
+    }
+    let slot = match index {
+        .Some(i) => i,
+        .None => 0,
+    }
+    match operation {
+        .Start => show.clocks[slot].running = true,
+        .Pause => show.clocks[slot].running = false,
+        .Reset => {
+            show.clocks[slot].value_ms = 0
+            show.clocks[slot].running = false
+        }
+        .Set { value_ms } => {
+            if value_ms < -360_000_000 || value_ms > 360_000_000 {
+                return .Err(reject_invalid("value_ms", "out_of_range", "clock value is out of range"))
+            }
+            show.clocks[slot].value_ms = value_ms
+        }
+        .Adjust { delta_ms } => {
+            let next = show.clocks[slot].value_ms + delta_ms
+            if next < -360_000_000 || next > 360_000_000 {
+                return .Err(reject_invalid("delta_ms", "out_of_range", "clock value would leave its range"))
+            }
+            show.clocks[slot].value_ms = next
+        }
+    }
+    events.push(EngineEvent.ClockChanged { name: name.clone() })
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Cues.
+// ---------------------------------------------------------------------------
+
+fn resolve_input_target(show: ShowState, target: freemix.model.InputTarget) -> Result<freemix.types.InputId, freemix.command.Rejection> {
+    let bindings = freemix.model.TargetBindings {
+        preview: preview_input(show)
+        program: program_input(show)
+        selected: show.current_preview()
+    }
+    match freemix.model.InputTarget.resolve(target, bindings) {
+        .Some(input) => .Ok(input),
+        .None => .Err(reject_invalid("input", "unbound_target", "dynamic input target is not bound")),
+    }
+}
+
+pub fn cue_action_to_command(
+    show: ShowState,
+    action: freemix.model.CueAction,
+    frame: u64,
+) -> Result<EngineCommand, freemix.command.Rejection> {
+    match action {
+        .Take { input } => {
+            let id = resolve_input_target(show, input)?
+            .Ok(.TakeInput { input: id })
+        }
+        .Cut => .Ok(.Cut),
+        .Fade { input, duration_frames } => {
+            let id = resolve_input_target(show, input)?
+            .Ok(.TakeWithTransition { input: id, kind: .Fade, duration_frames })
+        }
+        .TitleOn { input } => {
+            let id = resolve_input_target(show, input)?
+            .Ok(.TitleTake { input: id, channel: show.free_overlay_channel() })
+        }
+        .TitleOff { input } => {
+            let id = resolve_input_target(show, input)?
+            .Ok(.TitleOffAir { input: id })
+        }
+        .TitleText { input, field, text } => {
+            let id = resolve_input_target(show, input)?
+            .Ok(.SetTitleField {
+                input: id
+                field: freemix.titles.FieldId.new(field)
+                value: .Text(text.clone())
+            })
+        }
+        .TitleNumber { input, field, update } => {
+            let id = resolve_input_target(show, input)?
+            match update {
+                .Set { value } => .Ok(.SetTitleField {
+                    input: id
+                    field: freemix.titles.FieldId.new(field)
+                    value: .Number(value)
+                }),
+                .Delta { delta } => .Ok(.TitleAdjustNumber {
+                    input: id
+                    field: freemix.titles.FieldId.new(field)
+                    add: true
+                    value: delta
+                }),
+            }
+        }
+        .Media { input, operation } => {
+            let id = resolve_input_target(show, input)?
+            match operation {
+                .Play => .Ok(.MediaControl { input: id, operation: .Play }),
+                .Pause => .Ok(.MediaControl { input: id, operation: .Pause }),
+                .Stop => .Ok(.MediaControl { input: id, operation: .Stop }),
+                .Restart => .Ok(.MediaControl { input: id, operation: .Restart }),
+                .Seek { frame } => .Ok(.MediaControl { input: id, operation: .Seek { frame } }),
+                .Next | .Previous => .Err(reject_unavailable(
+                    "operation",
+                    "media_navigation_unsupported",
+                    "media next/previous is not available as a cue action",
+                )),
+            }
+        }
+        .Page { .. } => .Err(reject_unavailable(
+            "page",
+            "paged_unsupported",
+            "paged input navigation is not supported by this engine",
+        )),
+        .Stream { target, on } => if on {
+            .Ok(.StreamStart { target })
+        } else {
+            .Ok(.StreamStop { target })
+        },
+        .Overlay { channel, input } => {
+            let id = resolve_input_target(show, input)?
+            .Ok(.TakeOverlay { channel: channel.to_u8(), source: id })
+        }
+        .AudioMute { input, muted } => {
+            let id = resolve_input_target(show, input)?
+            .Ok(.SetStripMute { input: id, muted })
+        }
+        .AudioGain { input, gain_millidb } => {
+            let id = resolve_input_target(show, input)?
+            .Ok(.SetStripGain { input: id, gain_millidb })
+        }
+        .Wait { .. } | .Delay { .. } => .Err(reject_unavailable(
+            "action",
+            "wait_is_not_an_action",
+            "wait/delay are cue timing steps, not actions",
+        )),
+        .Script { script } => .Ok(.RunScript { script, frame }),
+        .Cue { list, cue } => .Ok(.CueControl { list, operation: .Go { cue: .Some(cue) }, frame }),
+    }
+}
+
+/// Maps one resolved automation Action onto an engine command.
+pub fn automation_action_to_command(
+    show: ShowState,
+    action: freemix.automation.Action,
+    frame: u64,
+) -> Result<EngineCommand, freemix.command.Rejection> {
+    match action {
+        .Program { input } => .Ok(EngineCommand.TakeInput { input }),
+        .Preview { input } => .Ok(EngineCommand.SelectPreview { input }),
+        .Overlay { input, active } => if active {
+            .Ok(EngineCommand.TakeOverlay { channel: show.free_overlay_channel(), source: input })
+        } else {
+            match show.overlay_channel_of(input) {
+                .Some(channel) => .Ok(EngineCommand.OverlayOff { channel }),
+                .None => .Ok(EngineCommand.OverlayOff { channel: 1 }),
+            }
+        },
+        .AudioGain { bus, gain_millidb } => .Ok(EngineCommand.SetBusGain { bus, gain_millidb }),
+        .BusMute { bus, muted } => .Ok(EngineCommand.SetBusMute { bus, muted }),
+        .Transition { kind, duration_ms } => match kind {
+            .Cut => .Ok(EngineCommand.Cut),
+            .Fade => .Ok(EngineCommand.Fade { duration_frames: show.frames_for_ms(duration_ms) }),
+            .AlphaFade => .Ok(EngineCommand.Transition {
+                kind: .AlphaFade
+                duration_frames: show.frames_for_ms(duration_ms)
+            }),
+            .Wipe => .Ok(EngineCommand.Transition {
+                kind: .Wipe
+                duration_frames: show.frames_for_ms(duration_ms)
+            }),
+            .Slide => .Ok(EngineCommand.Transition {
+                kind: .Slide
+                duration_frames: show.frames_for_ms(duration_ms)
+            }),
+            .Zoom => .Ok(EngineCommand.Transition {
+                kind: .Zoom
+                duration_frames: show.frames_for_ms(duration_ms)
+            }),
+            .Stinger => .Ok(EngineCommand.Fade { duration_frames: show.frames_for_ms(duration_ms) }),
+        },
+        .CueGo { cue } => .Ok(EngineCommand.CueControl {
+            list: 1
+            operation: .Go { cue: .Some(cue.value) }
+            frame
+        }),
+        .CueBack => .Ok(EngineCommand.CueControl { list: 1, operation: .Back, frame }),
+        .CueStop => .Ok(EngineCommand.CueControl { list: 1, operation: .Stop, frame }),
+        .Record { on } => if on {
+            .Ok(EngineCommand.RecordStart { recorder: 1 })
+        } else {
+            .Ok(EngineCommand.RecordStop { recorder: 1 })
+        },
+        .Stream { on } => {
+            let stream_target = match show.switcher.streams.len() > 0 {
+                true => show.switcher.streams[0].target,
+                false => return .Err(reject_not_found("stream", "unknown_stream_target", "no stream target is configured")),
+            }
+            if on {
+                .Ok(EngineCommand.StreamStart { target: stream_target })
+            } else {
+                .Ok(EngineCommand.StreamStop { target: stream_target })
+            }
+        }
+        .Custom { .. } => .Err(reject_unavailable(
+            "action",
+            "custom_action_unsupported",
+            "custom automation actions have no engine command",
+        )),
+    }
+}
+
+/// Maps one automation Intent (already-resolved action + target) onto an
+/// engine command.
+pub fn intent_to_command(
+    show: ShowState,
+    intent: freemix.automation.Intent,
+    frame: u64,
+) -> Result<EngineCommand, freemix.command.Rejection> {
+    automation_action_to_command(show, intent.action.clone(), frame)
+}
+
+/// Applies a batch of automation intents with the per-tick budget; the first
+/// refused command stops the batch and reports a diagnostic.
+pub fn run_intents(
+    show: ShowState,
+    intents: Vec<freemix.automation.Intent>,
+    frame: u64,
+) -> ScriptRunResult {
+    let draft = show.clone()
+    let events: Vec<EngineEvent> = []
+    let applied: u64 = 0
+    let failure: Option<str> = .None
+    let diagnostic: Option<EngineDiagnostic> = .None
+    for intent in intents {
+        if applied >= MAX_AUTOMATION_ACTIONS_PER_TICK || draft.action_budget_used >= MAX_AUTOMATION_ACTIONS_PER_TICK {
+            diagnostic = .Some(.RunawayBudget {
+                frame
+                used: applied
+                budget: MAX_AUTOMATION_ACTIONS_PER_TICK
+            })
+            break
+        }
+        let command = match intent_to_command(draft.clone(), intent, frame) {
+            .Ok(command) => command,
+            .Err(rejection) => {
+                failure = .Some(rejection.message.clone())
+                break
+            }
+        }
+        match reduce_command(mut draft, command, mut events, false) {
+            .Ok(_) => {
+                applied += 1
+                draft.action_budget_used += 1
+            }
+            .Err(rejection) => {
+                failure = .Some(rejection.message.clone())
+                break
+            }
+        }
+    }
+    ScriptRunResult { show: draft, events, applied, failure, diagnostic }
+}
+
+fn firing_actions_to_commands(
+    show: ShowState,
+    firing: freemix.automation.CueFiring,
+    frame: u64,
+) -> Result<Vec<EngineCommand>, freemix.command.Rejection> {
+    let commands: Vec<EngineCommand> = []
+    for fired in firing.actions {
+        match automation_action_to_command(show.clone(), fired.action.clone(), frame) {
+            .Ok(command) => commands.push(command),
+            .Err(rejection) => return .Err(rejection),
+        }
+    }
+    .Ok(commands)
+}
+
+fn apply_cue_control(
+    mut show: ShowState,
+    list: u64,
+    operation: CueOperation,
+    frame: u64,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    let index = match show.cue_list_index(list) {
+        .Some(i) => i,
+        .None => return .Err(reject_not_found("list", "unknown_cue_list", "cue list ${list} does not exist"))
+    }
+    let stack = show.cues[index].stack.clone()
+    let state = show.cues[index].state.clone()
+    match operation {
+        .Go { cue } => {
+            let firing = try {
+                stack.go(state, cue, frame)?
+            } catch {
+                _ => return .Err(reject_conflict("cue", "cue_refused", "cue GO was refused by the cue stack"))
+            }
+            let commands = firing_actions_to_commands(show, firing.clone(), frame)?
+            show.cues[index].state = firing.state.clone()
+            for command in commands {
+                if show.action_budget_used >= MAX_AUTOMATION_ACTIONS_PER_TICK {
+                    events.push(EngineEvent.CueBudgetExhausted { list })
+                    break
+                }
+                show.action_budget_used += 1
+                let _ = reduce_command(mut show, command, mut events, false)?
+            }
+            for fired in firing.fired {
+                events.push(EngineEvent.CueFired { list, cue: fired })
+            }
+            events.push(EngineEvent.CueStateChanged { list })
+        }
+        .Standby { cue } => {
+            let next = try {
+                stack.standby(state, cue)?
+            } catch {
+                _ => return .Err(reject_not_found("cue", "unknown_cue", "cue ${cue} does not exist or is disabled"))
+            }
+            show.cues[index].state = next
+            events.push(EngineEvent.CueStateChanged { list })
+        }
+        .Back => {
+            show.cues[index].state = stack.back(state)
+            events.push(EngineEvent.CueStateChanged { list })
+        }
+        .Skip => {
+            show.cues[index].state = stack.next(state)
+            events.push(EngineEvent.CueStateChanged { list })
+        }
+        .Stop => {
+            show.cues[index].state = stack.stop(state)
+            events.push(EngineEvent.CueStateChanged { list })
+        }
+        .Reset => {
+            show.cues[index].state = stack.reset()
+            events.push(EngineEvent.CueStateChanged { list })
+        }
+        .Arm { cue, due_frame } => {
+            let next = try {
+                stack.arm(state, cue, due_frame)?
+            } catch {
+                _ => return .Err(reject_conflict("cue", "cue_refused", "cue could not be armed"))
+            }
+            show.cues[index].state = next
+            events.push(EngineEvent.CueStateChanged { list })
+        }
+        .Advance => {
+            let next = try {
+                stack.advance(state, frame)?
+            } catch {
+                _ => return .Err(reject_conflict("cue", "nothing_due", "no cue step is due on this frame"))
+            }
+            let commands = firing_actions_to_commands(show, next.clone(), frame)?
+            show.cues[index].state = next.state.clone()
+            for command in commands {
+                if show.action_budget_used >= MAX_AUTOMATION_ACTIONS_PER_TICK {
+                    events.push(EngineEvent.CueBudgetExhausted { list })
+                    break
+                }
+                show.action_budget_used += 1
+                let _ = reduce_command(mut show, command, mut events, false)?
+            }
+            for fired in next.fired {
+                events.push(EngineEvent.CueFired { list, cue: fired })
+            }
+            events.push(EngineEvent.CueStateChanged { list })
+        }
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Shortcuts and scripts.
+// ---------------------------------------------------------------------------
+
+fn apply_shortcut_fire(
+    mut show: ShowState,
+    shortcut: u64,
+    frame: u64,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    let index = match show.shortcut_index(shortcut) {
+        .Some(i) => i,
+        .None => return .Err(reject_not_found("shortcut", "unknown_shortcut", "shortcut ${shortcut} does not exist"))
+    }
+    let definition = show.shortcuts[index].clone()
+    if !definition.enabled {
+        return .Err(reject_conflict("shortcut", "shortcut_disabled", "shortcut ${shortcut} is disabled"))
+    }
+    match definition.action {
+        .Actions { actions } => {
+            let commands: Vec<EngineCommand> = []
+            for action in actions {
+                match cue_action_to_command(show, action.clone(), frame) {
+                    .Ok(command) => commands.push(command),
+                    .Err(rejection) => return .Err(rejection),
+                }
+            }
+            for command in commands {
+                let _ = reduce_command(mut show, command, mut events, false)?
+            }
+        }
+        .Cue { list, operation } => {
+            let mapped: CueOperation = match operation {
+                .Go { cue } => .Go { cue },
+                .Stop => .Stop,
+                .Back => .Back,
+                .Skip => .Skip,
+                .Reset => .Reset,
+            }
+            let command = EngineCommand.CueControl { list, operation: mapped, frame }
+            let _ = reduce_command(mut show, command, mut events, false)?
+        }
+        .Script { script } => {
+            let command = EngineCommand.RunScript { script, frame }
+            let _ = reduce_command(mut show, command, mut events, false)?
+        }
+    }
+    events.push(EngineEvent.ShortcutFired { shortcut })
+    .Ok(())
+}
+
+fn apply_set_script(
+    mut show: ShowState,
+    script: u64,
+    name: str,
+    source: str,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    if script == 0 {
+        return .Err(reject_invalid("script", "invalid_script_id", "script id must be nonzero"))
+    }
+    if !freemix.model.script_name_is_valid(name) {
+        return .Err(reject_invalid("name", "invalid_script_name", "script name is invalid"))
+    }
+    if !freemix.model.script_source_is_valid(source) {
+        return .Err(reject_invalid("source", "invalid_script_source", "script source is invalid"))
+    }
+    match freemix.script.parse(source.clone()) {
+        .Ok(_) => {}
+        .Err(_) => return .Err(reject_invalid("source", "syntax_error", "script source does not parse"))
+    }
+    match show.script_index(script) {
+        .Some(i) => show.scripts[i] = ShowScript { script, name: name.clone(), source: source.clone() },
+        .None => {
+            if show.scripts.len() >= 16 {
+                return .Err(reject_conflict("script", "too_many_scripts", "show already holds the maximum of 16 scripts"))
+            }
+            show.scripts.push(ShowScript { script, name: name.clone(), source: source.clone() })
+        }
+    }
+    events.push(EngineEvent.ScriptSet { script })
+    .Ok(())
+}
+
+fn remove_script_runs_of(mut show: ShowState, script: u64) {
+    let kept: Vec<ShowScriptRun> = []
+    for run in show.script_runs {
+        if run.script != script { kept.push(run.clone()) }
+    }
+    show.script_runs = kept
+}
+
+fn apply_script_actions_command(
+    mut show: ShowState,
+    run: u64,
+    actions: Vec<freemix.script.ScriptAction>,
+    frame: u64,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    let index = match show.script_run_index(run) {
+        .Some(i) => i,
+        .None => return .Err(reject_not_found("run", "unknown_script_run", "script run ${run} does not exist"))
+    }
+    let outcome = apply_script_action_batch(mut show, run, actions, frame, mut events)
+    // Outcome events were already pushed through the shared events vector.
+    match outcome.failure {
+        .Some(detail) => {
+            show.script_runs[index].fault = .Some(detail.clone())
+            show.script_runs[index].waiting = false
+            events.push(EngineEvent.ScriptFault { run, detail })
+        }
+        .None => {}
+    }
+    match outcome.diagnostic {
+        .Some(_) => {
+            events.push(EngineEvent.ScriptBudgetExhausted { run })
+        }
+        .None => {}
+    }
+    .Ok(())
+}
+
+fn apply_stop_script(
+    mut show: ShowState,
+    runs: Vec<u64>,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    let stop_all = runs.len() == 0
+    let kept: Vec<ShowScriptRun> = []
+    let stopped: Vec<u64> = []
+    for run in show.script_runs {
+        let should_stop = stop_all || run.waiting || runs_contains(runs.view_of(), run.run)
+        if should_stop {
+            stopped.push(run.run)
+        } else {
+            kept.push(run.clone())
+        }
+    }
+    show.script_runs = kept
+    for run in stopped {
+        events.push(EngineEvent.ScriptStopped { run })
+    }
+    .Ok(())
+}
+
+fn runs_contains(runs: [u64], run: u64) -> bool {
+    for candidate in runs {
+        if candidate == run { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// History (undo/redo).
+// ---------------------------------------------------------------------------
+
+fn apply_history(
+    mut show: ShowState,
+    command: EngineCommand,
+    mut events: Vec<EngineEvent>,
+) -> Result<(), freemix.command.Rejection> {
+    if show.project_locked {
+        return .Err(reject_project_locked())
+    }
+    match command {
+        .Undo { expected_edit } => {
+            let count = show.history.undo.len()
+            if count == 0 {
+                return .Err(reject_nothing_to_undo())
+            }
+            let entry = show.history.undo[count - 1].clone()
+            match expected_edit {
+                .Some(expected) => if expected != entry.edit {
+                    return .Err(reject_history_conflict(expected, entry.edit))
+                },
+                .None => {}
+            }
+            let _ = show.history.undo.try_remove(count - 1)
+            let _ = reduce_command(mut show, entry.inverse.clone(), mut events, false)?
+            show.history.redo.push(entry.clone())
+            events.push(EngineEvent.Undo { edit: entry.edit })
+            .Ok(())
+        }
+        .Redo { expected_edit } => {
+            let count = show.history.redo.len()
+            if count == 0 {
+                return .Err(reject_nothing_to_redo())
+            }
+            let entry = show.history.redo[count - 1].clone()
+            match expected_edit {
+                .Some(expected) => if expected != entry.edit {
+                    return .Err(reject_history_conflict(expected, entry.edit))
+                },
+                .None => {}
+            }
+            let _ = show.history.redo.try_remove(count - 1)
+            let _ = reduce_command(mut show, entry.forward.clone(), mut events, false)?
+            show.history.undo.push(entry.clone())
+            events.push(EngineEvent.Redo { edit: entry.edit })
+            .Ok(())
+        }
+        _ => return .Err(reject_invalid("command", "not_history", "command is not undo or redo"))
+    }
+}

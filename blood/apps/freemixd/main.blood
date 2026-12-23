@@ -1,0 +1,158 @@
+namespace freemixd_main
+
+// Process entrypoint: resolve CLI options, bootstrap/recover the `.freemix`
+// bundle through the real persistence journal, mount the single-writer control
+// authority + AuthGate + HTTP ControlApi/vMix compatibility server on a real
+// TCP socket, and checkpoint the project state after the server drains.
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str(text.clone())
+    match (try std.sys.Stdio.write_out(bytes.view_of())) {
+        .Ok(()) => 0u8,
+        .Err(error) => {
+            std.sys.Stdio.eprintln("freemixd: stdout: ${std.text.show(error)}")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let resolved: Result<DaemonCliCommand, freemix.daemon_arguments.ArgError> = try {
+        Result.Ok(resolve_options(args)?)
+    } catch {
+        error => Result.Err(error)
+    }
+    let command = match resolved {
+        .Ok(value) => value,
+        .Err(error) => {
+            std.sys.Stdio.eprintln("freemixd: ${error.message}")
+            std.sys.Stdio.eprintln("run `freemixd help` for usage")
+            return 2u8
+        },
+    }
+    match command {
+        .Help => write_stdout(daemon_help_text()),
+        .Version => write_stdout(freemix.daemon_arguments.version_text()),
+        .Serve { options } => run_serve(options),
+    }
+}
+
+pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let bundle_result: Result<BundleReady, BootError> = try {
+        Result.Ok(ensure_daemon_bundle(options.bundle.clone())?)
+    } catch {
+        error => Result.Err(error)
+    }
+    let ready = match bundle_result {
+        .Ok(value) => value,
+        .Err(error) => {
+            std.sys.Stdio.eprintln("freemixd: bundle error: ${boot_error_message(error)}")
+            return 1u8
+        },
+    }
+    let bundle_status: str = match ready.status {
+        .CreatedDefault => "created default",
+        .LoadedExisting => "loaded existing",
+    }
+    std.sys.Stdio.eprintln("freemixd: ${bundle_status} bundle `${ready.root}` (schema ${ready.project.schema_version})")
+    let config = control_config_for(options, ready.project.clone())
+    let core_result: Result<freemix.control.ControlCore, freemix.ingress.AuthorityError> = provide {
+        freemix.persistence.ProjectPersistence.Disk,
+        freemix.auth.AuthGate.Memory,
+    } {
+        try {
+            Result.Ok(freemix.control.recover_control_core(config.clone(), ready.root.clone())?)
+        } catch {
+            error => Result.Err(error)
+        }
+    }
+    let core = match core_result {
+        .Ok(value) => value,
+        .Err(error) => {
+            std.sys.Stdio.eprintln("freemixd: recovery error: ${authority_error_message(error)}")
+            return 1u8
+        },
+    }
+    std.sys.Stdio.eprintln("freemixd: serving HTTP ControlApi + vMix compatibility on ${options.listen_text} (sim=${options.sim_mode} headless=${options.headless} stop_after_ms=${options.stop_after_ms})")
+    let stop_after = options.stop_after_ms
+    let outcome: DaemonServeOutcome = provide {
+        freemix.persistence.ProjectPersistence.Disk,
+        freemix.auth.AuthGate.Memory,
+    } {
+        provide {
+            DaemonControlLayer(core),
+            freemix.api.TokenAuthenticator.Memory(auth_bindings(options.clone())),
+            freemix.api.ControlApiLive,
+            freemix.api.ControlApi.App,
+        } {
+            let serve_options = serve_options_for(options.clone())
+            let first_tick = std.sync.Atomic.new<u64>(0u64)
+            let seen_first = std.sync.Atomic.new<bool>(false)
+            let served: Result<(), str> = try {
+                http.serve_with(options.port, serve_options, |ms: u64| -> http.TickAction {
+                    if stop_after == 0u64 {
+                        return http.TickAction.Continue
+                    }
+                    if !std.sync.Atomic.load(seen_first, std.sync.Ordering.Acquire) {
+                        std.sync.Atomic.store(first_tick, ms, std.sync.Ordering.Release)
+                        std.sync.Atomic.store(seen_first, true, std.sync.Ordering.Release)
+                        return http.TickAction.Continue
+                    }
+                    let started = std.sync.Atomic.load(first_tick, std.sync.Ordering.Acquire)
+                    if tick_should_stop(ms.saturating_sub(started), stop_after) {
+                        http.TickAction.Stop
+                    } else {
+                        http.TickAction.Continue
+                    }
+                })?
+                Result.Ok(())
+            } catch {
+                std.sys.IoError { kind, path } => Result.Err("I/O error: ${kind.message()} (${path})"),
+                http.RouteConflict.Duplicate { .. }
+                    | http.RouteConflict.AmbiguousParam { .. }
+                    | http.RouteConflict.AmbiguousAffix { .. }
+                    | http.RouteConflict.DuplicateRouteId { .. }
+                    | http.RouteConflict.InvalidPattern { .. }
+                    | http.RouteConflict.BacktrackLimitExceeded { .. } => Result.Err("ControlApi route conflict"),
+            }
+            let serve_error: Option<str> = match served {
+                .Ok(()) => Option.None,
+                .Err(message) => Option.Some(message),
+            }
+            let save_error: Option<str> = Option.None
+            let saved_revision: u64 = 0u64
+            let checkpoint_result: Result<u64, freemix.ingress.AuthorityError> = try {
+                Result.Ok(DaemonMaintenance.checkpoint()?)
+            } catch {
+                error => Result.Err(error)
+            }
+            match checkpoint_result {
+                .Ok(revision) => {
+                    saved_revision = revision
+                    std.sys.Stdio.eprintln("freemixd: checkpoint saved `${ready.root}` at revision ${revision}")
+                },
+                .Err(error) => {
+                    save_error = Option.Some(authority_error_message(error))
+                },
+            }
+            DaemonServeOutcome { serve_error, save_error, saved_revision }
+        }
+    }
+    match outcome.serve_error.clone() {
+        .Some(message) => {
+            std.sys.Stdio.eprintln("freemixd: server error: ${message}")
+            return 1u8
+        },
+        .None => (),
+    }
+    match outcome.save_error.clone() {
+        .Some(message) => {
+            std.sys.Stdio.eprintln("freemixd: checkpoint failed: ${message}")
+            return 1u8
+        },
+        .None => (),
+    }
+    std.sys.Stdio.eprintln("freemixd: graceful shutdown complete at revision ${outcome.saved_revision}")
+    0u8
+}

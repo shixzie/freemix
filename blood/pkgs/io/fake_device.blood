@@ -1,0 +1,724 @@
+namespace freemix.io
+
+// Deterministic in-memory capture/sink adapters with scripted failures and
+// scenario configuration (ported from fm-io-api::fake and its discovery).
+
+@derive(Copy, Eq, Show)
+pub enum FakeOperation {
+    Open
+    Start
+    Stop
+    Close
+    BeginRecovery
+    FinishRecovery
+    Receive
+    Send
+    Discover
+}
+
+@derive(Eq, Show)
+pub struct FakeFault {
+    pub operation: FakeOperation
+    pub error: IoError
+    pub remaining: u64
+}
+
+@derive(Eq, Show)
+pub struct FakeDeviceScenario {
+    pub connected: bool
+    pub permission: IoPermissionState
+    pub driver: IoDriverState
+    pub health: IoEndpointHealth
+    pub slate: Option<IoMedia>
+    pub faults: Vec<FakeFault>
+}
+
+pub fn fake_device_scenario_default() -> FakeDeviceScenario {
+    FakeDeviceScenario {
+        connected: true,
+        permission: .Granted,
+        driver: .Ready,
+        health: IoEndpointHealth.healthy(),
+        slate: .None,
+        faults: [],
+    }
+}
+
+pub fn FakeDeviceScenario.with_permission(s: FakeDeviceScenario, p: IoPermissionState) -> FakeDeviceScenario {
+    let out = s.clone()
+    out.permission = p.clone()
+    out
+}
+
+pub fn FakeDeviceScenario.with_driver(s: FakeDeviceScenario, d: IoDriverState) -> FakeDeviceScenario {
+    let out = s.clone()
+    out.driver = d.clone()
+    out
+}
+
+pub fn FakeDeviceScenario.with_health(s: FakeDeviceScenario, h: IoEndpointHealth) -> FakeDeviceScenario {
+    let out = s.clone()
+    out.health = h.clone()
+    out
+}
+
+pub fn FakeDeviceScenario.with_slate(s: FakeDeviceScenario, media: IoMedia) -> FakeDeviceScenario {
+    let out = s.clone()
+    out.slate = .Some(media.clone())
+    out
+}
+
+pub fn FakeDeviceScenario.with_disconnected(s: FakeDeviceScenario) -> FakeDeviceScenario {
+    let out = s.clone()
+    out.connected = false
+    out
+}
+
+pub fn FakeDeviceScenario.with_fault(
+    s: FakeDeviceScenario,
+    operation: FakeOperation,
+    error: IoError,
+    remaining: u64,
+) -> FakeDeviceScenario {
+    let out = s.clone()
+    out.faults.push(FakeFault { operation, error: error.clone(), remaining })
+    out
+}
+
+priv fn fake_consume_fault(faults: Vec<FakeFault>, operation: FakeOperation) -> (Vec<FakeFault>, Option<IoError>) {
+    let out: Vec<FakeFault> = []
+    let hit: Option<IoError> = .None
+    let found = false
+    let list = faults.clone()
+    for fault in move list {
+        if !found && fault.operation == operation && fault.remaining > 0 {
+            found = true
+            hit = .Some(fault.error.clone())
+            if fault.remaining > 1 {
+                out.push(FakeFault {
+                    operation: fault.operation,
+                    error: fault.error,
+                    remaining: fault.remaining - 1,
+                })
+            }
+        } else {
+            out.push(fault)
+        }
+    }
+    (out, hit)
+}
+
+@derive(Eq, Show)
+pub struct FakeDiscovery {
+    pub generation: u64,
+    pub sources: Vec<IoSourceDescriptor>,
+    pub sinks: Vec<IoSinkDescriptor>,
+    pub events: Vec<IoDiscoveryEvent>,
+}
+
+pub fn FakeDiscovery.new() -> FakeDiscovery {
+    FakeDiscovery { generation: 0, sources: [], sinks: [], events: [] }
+}
+
+priv fn fake_bump_generation(g: u64) -> u64 {
+    if g < std.u64.MAX { g + 1 } else { std.u64.MAX }
+}
+
+pub fn FakeDiscovery.add_source(mut d: FakeDiscovery, descriptor: IoSourceDescriptor) -> () {
+    let existing = false
+    let i: u64 = 0
+    while i < d.sources.len() {
+        if d.sources[i].id == descriptor.id {
+            d.sources[i] = descriptor.clone()
+            existing = true
+        }
+        i += 1
+    }
+    if !existing { d.sources.push(descriptor.clone()) }
+    d.generation = fake_bump_generation(d.generation)
+    let kind: IoDiscoveryEventKind = if existing {
+        .SourceUpdated(descriptor.clone())
+    } else {
+        .SourceAdded(descriptor.clone())
+    }
+    d.events.push(IoDiscoveryEvent { generation: d.generation, kind })
+}
+
+pub fn FakeDiscovery.remove_source(mut d: FakeDiscovery, id: u64) -> bool {
+    let kept: Vec<IoSourceDescriptor> = []
+    let removed = false
+    let old = d.sources.clone()
+    for source in move old {
+        if source.id == id {
+            removed = true
+        } else {
+            kept.push(source)
+        }
+    }
+    if !removed { return false }
+    d.sources = kept
+    d.generation = fake_bump_generation(d.generation)
+    d.events.push(IoDiscoveryEvent {
+        generation: d.generation,
+        kind: .SourceRemoved(id),
+    })
+    true
+}
+
+pub fn FakeDiscovery.add_sink(mut d: FakeDiscovery, descriptor: IoSinkDescriptor) -> () {
+    let existing = false
+    let i: u64 = 0
+    while i < d.sinks.len() {
+        if d.sinks[i].id == descriptor.id {
+            d.sinks[i] = descriptor.clone()
+            existing = true
+        }
+        i += 1
+    }
+    if !existing { d.sinks.push(descriptor.clone()) }
+    d.generation = fake_bump_generation(d.generation)
+    let kind: IoDiscoveryEventKind = if existing {
+        .SinkUpdated(descriptor.clone())
+    } else {
+        .SinkAdded(descriptor.clone())
+    }
+    d.events.push(IoDiscoveryEvent { generation: d.generation, kind })
+}
+
+pub fn FakeDiscovery.remove_sink(mut d: FakeDiscovery, id: u64) -> bool {
+    let kept: Vec<IoSinkDescriptor> = []
+    let removed = false
+    let old = d.sinks.clone()
+    for sink in move old {
+        if sink.id == id {
+            removed = true
+        } else {
+            kept.push(sink)
+        }
+    }
+    if !removed { return false }
+    d.sinks = kept
+    d.generation = fake_bump_generation(d.generation)
+    d.events.push(IoDiscoveryEvent {
+        generation: d.generation,
+        kind: .SinkRemoved(id),
+    })
+    true
+}
+
+pub fn FakeDiscovery.clear_events(mut d: FakeDiscovery) -> () {
+    d.events = []
+}
+
+pub fn FakeDiscovery.snapshot(d: FakeDiscovery) -> IoDiscoverySnapshot {
+    IoDiscoverySnapshot {
+        generation: d.generation,
+        sources: d.sources.clone(),
+        sinks: d.sinks.clone(),
+    }
+}
+
+pub fn FakeDiscovery.next_event(mut d: FakeDiscovery) -> Option<IoDiscoveryEvent> {
+    if d.events.len() == 0 { return .None }
+    let first = d.events[0].clone()
+    d.events = d.events.slice(1, d.events.len())
+    .Some(first)
+}
+
+@derive(Eq, Show)
+pub struct FakeSource {
+    pub descriptor: IoSourceDescriptor
+    pub lifecycle: IoLifecycleState
+    pub health: IoEndpointHealth
+    pub connected: bool
+    pub resume_running: bool
+    pub configured_capacity: u64
+    pub options: Option<IoOpenOptions>
+    pub validator: Option<IoTimestampValidator>
+    pub queue: Vec<IoMedia>
+    pub last_media: Option<IoMedia>
+    pub slate: Option<IoMedia>
+    pub faults: Vec<FakeFault>
+}
+
+pub fn FakeSource.new(
+    descriptor: IoSourceDescriptor,
+    scenario: FakeDeviceScenario,
+) -> FakeSource {
+    let desc = descriptor.clone()
+    desc.permission = scenario.permission.clone()
+    desc.driver = scenario.driver.clone()
+    FakeSource {
+        configured_capacity: desc.capabilities.transfer.queue_capacity,
+        descriptor: desc,
+        lifecycle: .Closed,
+        health: scenario.health.clone(),
+        connected: scenario.connected,
+        resume_running: false,
+        options: .None,
+        validator: .None,
+        queue: [],
+        last_media: .None,
+        slate: scenario.slate.clone(),
+        faults: scenario.faults.clone(),
+    }
+}
+
+pub fn FakeSource.set_slate(mut s: FakeSource, media: IoMedia) -> () {
+    s.slate = .Some(media.clone())
+}
+
+pub fn FakeSource.set_permission(mut s: FakeSource, state: IoPermissionState) -> () {
+    s.descriptor.permission = state.clone()
+}
+
+pub fn FakeSource.set_driver(mut s: FakeSource, state: IoDriverState) -> () {
+    s.descriptor.driver = state.clone()
+}
+
+pub fn FakeSource.take_fault(mut s: FakeSource, operation: FakeOperation) -> Option<IoError> {
+    let result = fake_consume_fault(s.faults.clone(), operation)
+    s.faults = result.0
+    result.1
+}
+
+pub fn FakeSource.inject(mut s: FakeSource, media: IoMedia) -> () fails { IoError } {
+    let actual = media.bytes.len()
+    let maximum = s.descriptor.capabilities.transfer.max_media_bytes
+    if actual > maximum {
+        fail IoError.MediaTooLarge { actual, maximum }
+    }
+    if s.queue.len() >= s.configured_capacity {
+        fail IoError.QueueFull
+    }
+    s.queue.push(media.clone())
+}
+
+priv fn fake_transition_source_lost(mut s: FakeSource, detail: str) -> () {
+    if s.lifecycle == .Closed { return }
+    s.resume_running = s.lifecycle == .Running
+    s.lifecycle = .Lost
+    s.health = IoEndpointHealth {
+        state: .SignalLost,
+        detail: .Some(detail.clone()),
+        remediation: .Some(.ReconnectDevice),
+    }
+}
+
+pub fn FakeSource.lose_signal(mut s: FakeSource) -> () {
+    fake_transition_source_lost(mut s, "source signal lost")
+}
+
+pub fn FakeSource.unplug(mut s: FakeSource) -> () {
+    s.connected = false
+    fake_transition_source_lost(mut s, "source was unplugged")
+}
+
+pub fn FakeSource.plug_in(mut s: FakeSource) -> () {
+    s.connected = true
+}
+
+pub fn FakeSource.open(mut s: FakeSource, options: IoOpenOptions) -> () fails { IoError } {
+    if s.lifecycle != .Closed {
+        fail io_invalid_state("open", s.lifecycle)
+    }
+    if !s.connected {
+        fail IoError.EndpointUnavailable { remediation: .ReconnectDevice }
+    }
+    let clock = io_validate_open(
+        s.descriptor.capabilities.clone(),
+        s.descriptor.permission.clone(),
+        s.descriptor.driver.clone(),
+        options,
+    )?
+    match s.take_fault(.Open) {
+        .Some(err) => fail err,
+        .None => (),
+    }
+    s.configured_capacity = options.queue_capacity
+    s.validator = .Some(IoTimestampValidator.new(clock))
+    s.options = .Some(options.clone())
+    s.lifecycle = .Open
+    s.health = IoEndpointHealth.healthy()
+}
+
+pub fn FakeSource.start(mut s: FakeSource) -> () fails { IoError } {
+    if s.lifecycle != .Open { fail io_invalid_state("start", s.lifecycle) }
+    match s.take_fault(.Start) {
+        .Some(err) => fail err,
+        .None => (),
+    }
+    s.lifecycle = .Running
+}
+
+pub fn FakeSource.stop(mut s: FakeSource) -> () fails { IoError } {
+    if s.lifecycle != .Running { fail io_invalid_state("stop", s.lifecycle) }
+    match s.take_fault(.Stop) {
+        .Some(err) => fail err,
+        .None => (),
+    }
+    s.lifecycle = .Open
+}
+
+pub fn FakeSource.close(mut s: FakeSource) -> () fails { IoError } {
+    if !(s.lifecycle == .Open || s.lifecycle == .Lost) {
+        fail io_invalid_state("close", s.lifecycle)
+    }
+    match s.take_fault(.Close) {
+        .Some(err) => fail err,
+        .None => (),
+    }
+    s.lifecycle = .Closed
+    s.validator = .None
+    s.options = .None
+    s.last_media = .None
+    s.queue = []
+}
+
+pub fn FakeSource.begin_recovery(mut s: FakeSource) -> () fails { IoError } {
+    if s.lifecycle != .Lost {
+        fail io_invalid_state("begin recovery", s.lifecycle)
+    }
+    match s.take_fault(.BeginRecovery) {
+        .Some(err) => fail err,
+        .None => (),
+    }
+    s.lifecycle = .Recovering
+}
+
+pub fn FakeSource.finish_recovery(mut s: FakeSource) -> () fails { IoError } {
+    if s.lifecycle != .Recovering {
+        fail io_invalid_state("finish recovery", s.lifecycle)
+    }
+    match s.take_fault(.FinishRecovery) {
+        .Some(err) => fail err,
+        .None => (),
+    }
+    if !s.connected {
+        fail IoError.EndpointUnavailable { remediation: .ReconnectDevice }
+    }
+    match s.validator.clone() {
+        .Some(v) => {
+            let updated = v.clone()
+            updated.reset()
+            s.validator = .Some(updated)
+        }
+        .None => (),
+    }
+    s.lifecycle = if s.resume_running { .Running } else { .Open }
+    s.health = IoEndpointHealth.healthy()
+}
+
+pub fn FakeSource.try_receive(mut s: FakeSource) -> Option<IoMediaTransfer> fails { IoError } {
+    if s.lifecycle == .Lost {
+        let policy: IoSignalLossPolicy = match s.options.clone() {
+            .Some(options) => options.signal_loss,
+            .None => .Stop,
+        }
+        match policy {
+            .Hold => {
+                match s.last_media.clone() {
+                    .Some(media) => return .Some(.Fallback { kind: .Hold, media }),
+                    .None => fail IoError.SignalLost { policy },
+                }
+            }
+            .Slate => {
+                match s.slate.clone() {
+                    .Some(media) => return .Some(.Fallback { kind: .Slate, media }),
+                    .None => fail IoError.SignalLost { policy },
+                }
+            }
+            .Stop => fail IoError.SignalLost { policy },
+        }
+    }
+    if s.lifecycle != .Running {
+        fail io_invalid_state("receive", s.lifecycle)
+    }
+    match s.take_fault(.Receive) {
+        .Some(err) => fail err,
+        .None => (),
+    }
+    if s.queue.len() == 0 { return .None }
+    let media = s.queue[0].clone()
+    s.queue = s.queue.slice(1, s.queue.len())
+    match s.validator.clone() {
+        .Some(v) => {
+            let updated = v.clone()
+            match (try updated.validate(media.timing)) {
+                .Ok(()) => (),
+                .Err(error) => fail IoError.MalformedTimestamp { error },
+            }
+            s.validator = .Some(updated)
+        }
+        .None => (),
+    }
+    s.last_media = .Some(media.clone())
+    .Some(.Live(media))
+}
+
+@derive(Eq, Show)
+pub struct FakeSink {
+    pub descriptor: IoSinkDescriptor
+    pub lifecycle: IoLifecycleState
+    pub health: IoEndpointHealth
+    pub connected: bool
+    pub resume_running: bool
+    pub configured_capacity: u64
+    pub options: Option<IoOpenOptions>
+    pub validator: Option<IoTimestampValidator>
+    pub queue: Vec<IoMedia>
+    pub faults: Vec<FakeFault>
+    pub next_failure: Option<IoError>
+}
+
+pub fn FakeSink.new(descriptor: IoSinkDescriptor, scenario: FakeDeviceScenario) -> FakeSink {
+    let desc = descriptor.clone()
+    desc.permission = scenario.permission.clone()
+    desc.driver = scenario.driver.clone()
+    FakeSink {
+        configured_capacity: desc.capabilities.transfer.queue_capacity,
+        descriptor: desc,
+        lifecycle: .Closed,
+        health: scenario.health.clone(),
+        connected: scenario.connected,
+        resume_running: false,
+        options: .None,
+        validator: .None,
+        queue: [],
+        faults: scenario.faults.clone(),
+        next_failure: .None,
+    }
+}
+
+pub fn FakeSink.queued(s: FakeSink) -> u64 { s.queue.len() }
+
+pub fn FakeSink.consume_one(mut s: FakeSink) -> Option<IoMedia> {
+    if s.queue.len() == 0 { return .None }
+    let media = s.queue[0].clone()
+    s.queue = s.queue.slice(1, s.queue.len())
+    .Some(media)
+}
+
+pub fn FakeSink.fail_next_send(mut s: FakeSink, error: IoError) -> () {
+    s.next_failure = .Some(error.clone())
+}
+
+pub fn FakeSink.set_permission(mut s: FakeSink, state: IoPermissionState) -> () {
+    s.descriptor.permission = state.clone()
+}
+
+pub fn FakeSink.set_driver(mut s: FakeSink, state: IoDriverState) -> () {
+    s.descriptor.driver = state.clone()
+}
+
+pub fn FakeSink.unplug(mut s: FakeSink) -> () {
+    s.connected = false
+    if s.lifecycle != .Closed {
+        s.resume_running = s.lifecycle == .Running
+        s.lifecycle = .Lost
+        s.health = IoEndpointHealth {
+            state: .Failed,
+            detail: .Some("sink was unplugged"),
+            remediation: .Some(.ReconnectDevice),
+        }
+    }
+}
+
+pub fn FakeSink.plug_in(mut s: FakeSink) -> () {
+    s.connected = true
+}
+
+pub fn FakeSink.take_fault(mut s: FakeSink, operation: FakeOperation) -> Option<IoError> {
+    let result = fake_consume_fault(s.faults.clone(), operation)
+    s.faults = result.0
+    result.1
+}
+
+pub fn FakeSink.open(mut s: FakeSink, options: IoOpenOptions) -> () fails { IoError } {
+    if s.lifecycle != .Closed { fail io_invalid_state("open", s.lifecycle) }
+    if !s.connected {
+        fail IoError.EndpointUnavailable { remediation: .ReconnectDevice }
+    }
+    let clock = io_validate_open(
+        s.descriptor.capabilities.clone(),
+        s.descriptor.permission.clone(),
+        s.descriptor.driver.clone(),
+        options,
+    )?
+    match s.take_fault(.Open) {
+        .Some(err) => fail err,
+        .None => (),
+    }
+    s.configured_capacity = options.queue_capacity
+    s.validator = .Some(IoTimestampValidator.new(clock))
+    s.options = .Some(options.clone())
+    s.lifecycle = .Open
+    s.health = IoEndpointHealth.healthy()
+}
+
+pub fn FakeSink.start(mut s: FakeSink) -> () fails { IoError } {
+    if s.lifecycle != .Open { fail io_invalid_state("start", s.lifecycle) }
+    match s.take_fault(.Start) {
+        .Some(err) => fail err,
+        .None => (),
+    }
+    s.lifecycle = .Running
+}
+
+pub fn FakeSink.stop(mut s: FakeSink) -> () fails { IoError } {
+    if s.lifecycle != .Running { fail io_invalid_state("stop", s.lifecycle) }
+    match s.take_fault(.Stop) {
+        .Some(err) => fail err,
+        .None => (),
+    }
+    s.lifecycle = .Open
+}
+
+pub fn FakeSink.close(mut s: FakeSink) -> () fails { IoError } {
+    if !(s.lifecycle == .Open || s.lifecycle == .Lost) {
+        fail io_invalid_state("close", s.lifecycle)
+    }
+    match s.take_fault(.Close) {
+        .Some(err) => fail err,
+        .None => (),
+    }
+    s.lifecycle = .Closed
+    s.validator = .None
+    s.options = .None
+    s.queue = []
+}
+
+pub fn FakeSink.begin_recovery(mut s: FakeSink) -> () fails { IoError } {
+    if s.lifecycle != .Lost { fail io_invalid_state("begin recovery", s.lifecycle) }
+    match s.take_fault(.BeginRecovery) {
+        .Some(err) => fail err,
+        .None => (),
+    }
+    s.lifecycle = .Recovering
+}
+
+pub fn FakeSink.finish_recovery(mut s: FakeSink) -> () fails { IoError } {
+    if s.lifecycle != .Recovering { fail io_invalid_state("finish recovery", s.lifecycle) }
+    match s.take_fault(.FinishRecovery) {
+        .Some(err) => fail err,
+        .None => (),
+    }
+    if !s.connected {
+        fail IoError.EndpointUnavailable { remediation: .ReconnectDevice }
+    }
+    match s.validator.clone() {
+        .Some(v) => {
+            let updated = v.clone()
+            updated.reset()
+            s.validator = .Some(updated)
+        }
+        .None => (),
+    }
+    s.lifecycle = if s.resume_running { .Running } else { .Open }
+    s.health = IoEndpointHealth.healthy()
+}
+
+pub fn FakeSink.try_send(mut s: FakeSink, media: IoMedia) -> () fails { IoError } {
+    if s.lifecycle != .Running {
+        fail io_invalid_state("send", s.lifecycle)
+    }
+    match s.next_failure.clone() {
+        .Some(err) => {
+            s.next_failure = .None
+            fail err
+        }
+        .None => (),
+    }
+    match s.take_fault(.Send) {
+        .Some(err) => fail err,
+        .None => (),
+    }
+    let actual = media.bytes.len()
+    let maximum = s.descriptor.capabilities.transfer.max_media_bytes
+    if actual > maximum {
+        fail IoError.MediaTooLarge { actual, maximum }
+    }
+    if s.queue.len() >= s.configured_capacity {
+        fail IoError.QueueFull
+    }
+    match s.validator.clone() {
+        .Some(v) => {
+            let updated = v.clone()
+            match (try updated.validate(media.timing)) {
+                .Ok(()) => (),
+                .Err(error) => fail IoError.MalformedTimestamp { error },
+            }
+            s.validator = .Some(updated)
+        }
+        .None => (),
+    }
+    s.queue.push(media.clone())
+}
+
+// Convenience constructors for deterministic descriptors used in tests and
+// the service layers.
+pub fn fake_endpoint_capabilities() -> IoEndpointCapabilities {
+    let format = IoFormat.video(1, 1920, 1080, 30, 1, 1, 0)
+    let clock = IoClockCapability {
+        domain: 1,
+        quality: .Monotonic,
+        resolution_nanos: 1_000,
+        max_error_nanos: .Some(10_000_000),
+        monotonic: true,
+        can_follow_external: true,
+    }
+    IoEndpointCapabilities {
+        formats: [format],
+        clocks: [clock],
+        memory_domains: [1],
+        transfer: IoTransferLimits.new(4, 4 * 1024 * 1024),
+    }
+}
+
+pub fn fake_source_descriptor(id: u64, name: str) -> IoSourceDescriptor {
+    IoSourceDescriptor {
+        id,
+        device_id: id,
+        stable_key: "fake:${id}",
+        name: name.clone(),
+        capabilities: fake_endpoint_capabilities(),
+        permission: .Granted,
+        driver: .Ready,
+    }
+}
+
+pub fn fake_sink_descriptor(id: u64, name: str) -> IoSinkDescriptor {
+    IoSinkDescriptor {
+        id,
+        device_id: id,
+        name: name.clone(),
+        capabilities: fake_endpoint_capabilities(),
+        permission: .Granted,
+        driver: .Ready,
+    }
+}
+
+pub fn fake_open_options(
+    signal_loss: IoSignalLossPolicy,
+) -> IoOpenOptions {
+    IoOpenOptions {
+        format: IoFormat.video(1, 1920, 1080, 30, 1, 1, 0),
+        clock_domain: 1,
+        memory_domain: 1,
+        queue_capacity: 2,
+        signal_loss,
+    }
+}
+
+pub fn fake_media(sequence: u64, presentation_ns: i64, bytes: Vec<u8>) -> IoMedia {
+    IoMedia {
+        timing: IoMediaTiming {
+            clock_domain: 1,
+            original_ns: presentation_ns,
+            presentation_ns,
+            duration_ns: 33_333_333,
+            sequence,
+        },
+        bytes: bytes.clone(),
+    }
+}

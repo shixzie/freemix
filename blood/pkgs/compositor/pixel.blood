@@ -1,0 +1,241 @@
+namespace freemix.compositor
+
+// ---------------------------------------------------------------------------
+// Pixel helpers. All arithmetic is integer-exact with half-up rounding, so
+// the CPU reference is deterministic on every platform.
+// ---------------------------------------------------------------------------
+
+@inline
+@budget(max_heap_allocs: 0)
+pub fn multiply_u8(left: u8, right: u8) -> u8 {
+    let product = left.to_u16() * right.to_u16() + 127u16
+    (product / 255u16).to_u8()
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+pub fn sat_add_u8(a: u8, b: u8) -> u8 {
+    let s = a.to_u16() + b.to_u16()
+    if s > 255u16 { 255u8 } else { s.to_u8() }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+pub fn sat_sub_u8(a: u8, b: u8) -> u8 {
+    if a > b { a - b } else { 0u8 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+pub fn lerp_u8(from: u8, to: u8, amount: u8) -> u8 {
+    let inverse = 255u16 - amount.to_u16()
+    let value = from.to_u16() * inverse + to.to_u16() * amount.to_u16() + 127u16
+    (value / 255u16).to_u8()
+}
+
+/// Exact rational blend `(left * (den - num) + right * num + den/2) / den`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn blend_channel_u8(left: u8, right: u8, numerator: u64, denominator: u64) -> u8 {
+    let inverse = denominator - numerator
+    let value = left.to_u64() * inverse + right.to_u64() * numerator + denominator / 2
+    let out = value / denominator
+    if out > 255u64 { 255u8 } else { out.to_u8() }
+}
+
+pub fn opacity_u8(bp: u64) -> u8 {
+    let clamped = if bp > FULL_OPACITY_BP { FULL_OPACITY_BP } else { bp }
+    ((clamped * 255u64 + FULL_OPACITY_BP / 2) / FULL_OPACITY_BP).to_u8()
+}
+
+/// Multiplies all four premultiplied channels by `opacity` (reference `with_opacity`).
+pub fn with_opacity_premultiplied(pixel: Rgba8, opacity: u8) -> Rgba8 {
+    Rgba8.new(
+        multiply_u8(pixel.r, opacity),
+        multiply_u8(pixel.g, opacity),
+        multiply_u8(pixel.b, opacity),
+        multiply_u8(pixel.a, opacity),
+    )
+}
+
+/// Premultiplied source-over: `source + destination * (1 - source.a)`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn source_over(source: Rgba8, destination: Rgba8) -> Rgba8 {
+    let inverse_alpha = 255u8 - source.a
+    Rgba8.new(
+        sat_add_u8(source.r, multiply_u8(destination.r, inverse_alpha)),
+        sat_add_u8(source.g, multiply_u8(destination.g, inverse_alpha)),
+        sat_add_u8(source.b, multiply_u8(destination.b, inverse_alpha)),
+        sat_add_u8(source.a, multiply_u8(destination.a, inverse_alpha)),
+    )
+}
+
+/// Straight-to-premultiplied conversion with rounding.
+pub fn premultiply_pixel(pixel: Rgba8) -> Rgba8 {
+    Rgba8.new(
+        multiply_u8(pixel.r, pixel.a),
+        multiply_u8(pixel.g, pixel.a),
+        multiply_u8(pixel.b, pixel.a),
+        pixel.a,
+    )
+}
+
+/// Premultiplied-to-straight conversion; zero alpha becomes transparent black.
+pub fn unpremultiply_channel(channel: u8, alpha: u8) -> u8 {
+    if alpha == 0 { return 0u8 }
+    let value = (channel.to_u16() * 255u16 + alpha.to_u16() / 2u16) / alpha.to_u16()
+    if value > 255u16 { 255u8 } else { value.to_u8() }
+}
+
+pub fn unpremultiply_pixel(pixel: Rgba8) -> Rgba8 {
+    Rgba8.new(
+        unpremultiply_channel(pixel.r, pixel.a),
+        unpremultiply_channel(pixel.g, pixel.a),
+        unpremultiply_channel(pixel.b, pixel.a),
+        pixel.a,
+    )
+}
+
+/// Blends a premultiplied source over a premultiplied destination using one
+/// of the deterministic blend modes. `Normal` is exact source-over.
+pub fn blend_pixel(source: Rgba8, destination: Rgba8, mode: BlendMode) -> Rgba8 {
+    if source.a == 0 { return destination }
+    if mode == .Normal { return source_over(source, destination) }
+    if mode == .Add {
+        return Rgba8.new(
+            sat_add_u8(source.r, destination.r),
+            sat_add_u8(source.g, destination.g),
+            sat_add_u8(source.b, destination.b),
+            sat_add_u8(source.a, destination.a),
+        )
+    }
+    // Multiply / Screen use Porter-Duff blending with straight backdrop and source.
+    if destination.a == 0 { return source }
+    let src_straight = unpremultiply_pixel(source)
+    let dst_straight = unpremultiply_pixel(destination)
+    let sa = source.a
+    let da = destination.a
+    let b_r = blend_mode_channel(mode, src_straight.r, dst_straight.r)
+    let b_g = blend_mode_channel(mode, src_straight.g, dst_straight.g)
+    let b_b = blend_mode_channel(mode, src_straight.b, dst_straight.b)
+    let alpha_product = multiply_u8(sa, da)
+    let out_a = sat_add_u8(sa, multiply_u8(da, 255u8 - sa))
+    Rgba8.new(
+        porter_duff_channel(source.r, destination.r, b_r, sa, da, alpha_product),
+        porter_duff_channel(source.g, destination.g, b_g, sa, da, alpha_product),
+        porter_duff_channel(source.b, destination.b, b_b, sa, da, alpha_product),
+        out_a,
+    )
+}
+
+fn blend_mode_channel(mode: BlendMode, s: u8, d: u8) -> u8 {
+    if mode == .Multiply {
+        multiply_u8(s, d)
+    } else {
+        255u8 - multiply_u8(255u8 - s, 255u8 - d)
+    }
+}
+
+fn porter_duff_channel(src_c: u8, dst_c: u8, blended: u8, sa: u8, da: u8, alpha_product: u8) -> u8 {
+    let t1 = multiply_u8(src_c, 255u8 - da)
+    let t2 = multiply_u8(dst_c, 255u8 - sa)
+    let t3 = multiply_u8(blended, alpha_product)
+    sat_add_u8(sat_add_u8(t1, t2), t3)
+}
+
+pub fn pixel_at(data: [u8], offset: u64) -> Rgba8 {
+    if offset + 4 > data.len() {
+        return Rgba8.transparent()
+    }
+    Rgba8.new(data[offset], data[offset + 1], data[offset + 2], data[offset + 3])
+}
+
+pub fn set_pixel_at(mut data: [u8], offset: u64, pixel: Rgba8) {
+    if offset + 4 <= data.len() {
+        data[offset] = pixel.r
+        data[offset + 1] = pixel.g
+        data[offset + 2] = pixel.b
+        data[offset + 3] = pixel.a
+    }
+}
+
+/// Bilinear sample of premultiplied RGBA8 taps with 8-bit weights and the
+/// reference `(top*(256-fy) + bottom*fy + 32768) >> 16` rounding.
+pub fn bilinear_mix(
+    p00: Rgba8,
+    p10: Rgba8,
+    p01: Rgba8,
+    p11: Rgba8,
+    fx: u64,
+    fy: u64,
+) -> Rgba8 {
+    let ix = 256u64 - fx
+    let iy = 256u64 - fy
+    Rgba8.new(
+        bilinear_channel(p00.r, p10.r, p01.r, p11.r, fx, fy, ix, iy),
+        bilinear_channel(p00.g, p10.g, p01.g, p11.g, fx, fy, ix, iy),
+        bilinear_channel(p00.b, p10.b, p01.b, p11.b, fx, fy, ix, iy),
+        bilinear_channel(p00.a, p10.a, p01.a, p11.a, fx, fy, ix, iy),
+    )
+}
+
+fn bilinear_channel(a: u8, b: u8, c: u8, d: u8, fx: u64, fy: u64, ix: u64, iy: u64) -> u8 {
+    let top = a.to_u64() * ix + b.to_u64() * fx
+    let bottom = c.to_u64() * ix + d.to_u64() * fx
+    let mixed = (top * iy + bottom * fy + 32_768u64) >> 16
+    if mixed > 255u64 { 255u8 } else { mixed.to_u8() }
+}
+
+/// Straight sRGB bytes converted to linear light, scaled by `factor`, and
+/// re-encoded (used by the linear-space fade-to-black helper).
+pub fn scale_linear_srgb_pixel(r: u8, g: u8, b: u8, factor: f64) -> [u8; 3] {
+    let lin = color.Rgb.from_srgb_u8(r, g, b)
+    let scaled = color.Rgb.new((lin.r.to_f64() * factor).to_f32(), (lin.g.to_f64() * factor).to_f32(), (lin.b.to_f64() * factor).to_f32())
+    color.Rgb.to_srgb_u8(scaled)
+}
+
+// ---------------------------------------------------------------------------
+// Exact BT.709 luma in a zero-allocation SIMD kernel.
+// ---------------------------------------------------------------------------
+
+/// Fixed-point BT.709 full-range luma: `(54*r + 183*g + 19*b + 128) / 256`.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn luma_byte(r: u8, g: u8, b: u8) -> u8 {
+    let sum = r.to_u32() * 54u32 + g.to_u32() * 183u32 + b.to_u32() * 19u32 + 128u32
+    (sum / 256u32).to_u8()
+}
+
+/// Computes luma for `pixels` RGBA8 pixels from `src` into `dst` using
+/// `udot` over four pixels per iteration (no heap allocation).
+@budget(max_heap_allocs: 0)
+pub fn luma_row_simd(src: [u8], mut dst: [u8], pixels: u64) {
+    let weights: simd<u8, 16> = std.simd.u8x16.from_array([
+        54u8, 183u8, 19u8, 0u8,
+        54u8, 183u8, 19u8, 0u8,
+        54u8, 183u8, 19u8, 0u8,
+        54u8, 183u8, 19u8, 0u8,
+    ])
+    let zero_acc: simd<u32, 4> = std.simd.u32x4.splat(0u32)
+    let i: u64 = 0
+    while i + 4 <= pixels && i * 4 + 16 <= src.len() && i + 4 <= dst.len() {
+        let bytes: simd<u8, 16> = std.simd.u8x16.load(src, i * 4)
+        let sums: simd<u32, 4> = std.simd.u8x16.udot(zero_acc, bytes, weights)
+        let arr: [u32; 4] = std.simd.u32x4.to_array(sums)
+        let j: u64 = 0
+        while j < 4 {
+            let v = (arr[j] + 128u32) / 256u32
+            dst[i + j] = if v > 255u32 { 255u8 } else { v.to_u8() }
+            j += 1
+        }
+        i += 4
+    }
+    while i < pixels {
+        let base = i * 4
+        if base + 4 <= src.len() && i < dst.len() {
+            dst[i] = luma_byte(src[base], src[base + 1], src[base + 2])
+        }
+        i += 1
+    }
+}

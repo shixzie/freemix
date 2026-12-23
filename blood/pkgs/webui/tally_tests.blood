@@ -1,0 +1,343 @@
+namespace freemix.webui
+
+priv fn ta_input(value: u64) -> freemix.types.InputId {
+    freemix.types.InputId { value }
+}
+
+priv fn ta_session(role: Role, perms: Vec<str>) -> Session {
+    Session.new(role, perms)
+}
+
+priv fn ta_operator() -> Session {
+    ta_session(.Operator, ["view_status", "select_preview", "transition", "control_audio"])
+}
+
+priv fn ta_viewer() -> Session {
+    ta_session(.Viewer, ["view_status"])
+}
+
+priv fn ta_view() -> ClientView {
+    let view = ClientView.empty()
+    view.show_name = "Morning Show"
+    view.inputs = [ta_input(1), ta_input(2), ta_input(3)]
+    view.input_names = ["Camera", "Slides", "Guest"]
+    view.switcher.realized_program = ta_input(1)
+    view.switcher.realized_preview = ta_input(2)
+    view.switcher.desired_program = ta_input(1)
+    view.switcher.desired_preview = ta_input(2)
+    view
+}
+
+priv fn ta_live_link(session: Session) -> TallyLink {
+    let link = TallyLink.default()
+    link.phase = .Open
+    link.client_state = .Ready
+    link.session = .Some(session.clone())
+    link
+}
+
+test "tally board derives realized lights, manual transition sides, and locks" {
+    let view = ta_view()
+    let board = TallyBoard.from_view(view.clone())
+    assert board.entries.len() == 3
+    let one = match board.entry(ta_input(1)) { .Some(e) => e, .None => TallyEntry { input: ta_input(1), label: "", light: .Idle, locked: false } }
+    let two = match board.entry(ta_input(2)) { .Some(e) => e, .None => TallyEntry { input: ta_input(2), label: "", light: .Idle, locked: false } }
+    let three = match board.entry(ta_input(3)) { .Some(e) => e, .None => TallyEntry { input: ta_input(3), label: "", light: .Idle, locked: false } }
+    assert one.light == .Program
+    assert one.label == "Camera"
+    assert two.light == .Preview
+    assert three.light == .Idle
+    assert TallyLight.Program.label() == "ON AIR"
+    assert TallyLight.Preview.label() == "PREVIEW"
+    assert TallyLight.Idle.label() == "IDLE"
+    assert TallyIndicator.Light { light: .Program }.accessibility_label() == "Tally: on air in Program"
+    assert TallyIndicator.Light { light: .Preview }.accessibility_label() == "Tally: in Preview"
+    assert TallyIndicator.Light { light: .Idle }.accessibility_label() == "Tally: idle"
+    assert TallyIndicator.Offline.accessibility_label() == "Tally: offline, state unknown"
+
+    let mut_manual = ta_view()
+    mut_manual.switcher.realized_manual_transition = .Active {
+        state: ManualTransitionState {
+            kind: .Fade,
+            from: ta_input(1),
+            to: ta_input(3),
+            interval_start: ManualTransitionPosition.start(),
+            position: ManualTransitionPosition { basis_points: 5_000 },
+        }
+    }
+    let manual_board = TallyBoard.from_view(mut_manual)
+    let one = match manual_board.entry(ta_input(1)) { .Some(e) => e, .None => one }
+    let three = match manual_board.entry(ta_input(3)) { .Some(e) => e, .None => three }
+    assert one.light == .Program
+    assert three.light == .Program
+
+    let locked = ta_view()
+    locked.edit_locks.project = true
+    locked.edit_locks.locked_inputs = [ta_input(2)]
+    let locked_board = TallyBoard.from_view(locked)
+    assert locked_board.project_locked()
+    assert locked_board.lock(ta_input(1)) == .Some(.Project)
+    assert locked_board.lock(ta_input(2)) == .Some(.Project)
+    assert TallyLock.label(.Project) == "Project locked"
+    assert TallyLock.accessibility_label(.Input) == "Edits locked: Input locked"
+
+    let input_locked = ta_view()
+    input_locked.edit_locks.locked_inputs = [ta_input(2)]
+    let input_locked_board = TallyBoard.from_view(input_locked)
+    assert input_locked_board.lock(ta_input(1)) == .None
+    assert input_locked_board.lock(ta_input(2)) == .Some(.Input)
+    assert input_locked_board.lock(ta_input(99)) == .None
+    assert TallyBoard.default().entries.len() == 0
+}
+
+test "tally connection lifecycle: start, handshake, heartbeat, sync timeout" {
+    let link = TallyLink.new(WebClientConfig.default())
+    assert link.connection(0) == .Idle
+    assert TallyConnection.status_text(.Idle) == "Not connected"
+    assert TallyLink.stop(mut link.clone()) == .None
+    let started = TallyLink.start(mut link)
+    assert started == .Some(.OpenTransport)
+    assert link.phase == .Connecting
+    assert link.connection(100) == .Connecting { attempt: 0 }
+    assert TallyConnection.status_text(.Connecting { attempt: 0 }) == "Connecting"
+    assert TallyLink.poll(mut link, 100) == .None
+    let opened = TallyLink.transport_opened(mut link, 1_000)
+    let action = match opened {
+        .Ok(action) => action,
+        .Err(_) => TallyAction.CloseTransport,
+    }
+    assert action == .Send {
+        payload: .HandshakeRequest {
+            build: "freemix-web 0.1.0",
+            client_type: "web",
+            desired_role: .Operator,
+            client_id: "web-console-1",
+            project_id: 1,
+        }
+    }
+    assert link.phase == .Open
+    assert link.sync_deadline_ms == .Some(6_000)
+    assert TallyLink.poll(mut link, 5_999) == .None
+    assert TallyLink.poll(mut link, 6_000) == .Some(.CloseTransport)
+
+    let second_open = TallyLink.transport_opened(mut link, 1_000)
+    let refused = match second_open {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+    assert refused
+
+    let accepted = TallyLink.receive(
+        mut link,
+        .HandshakeAccepted { session: ta_operator() },
+        2_000,
+    )
+    assert accepted == .None
+    assert link.client_state == .Ready
+    assert link.connection(2_000) == .Live
+    assert TallyConnection.status_text(.Live) == "Live"
+    assert link.sync_deadline_ms == .None
+    assert link.next_heartbeat_ms == .Some(7_000)
+    assert TallyLink.poll(mut link, 6_999) == .None
+    let beat = TallyLink.poll(mut link, 7_000)
+    assert beat == .Some(.Send { payload: .Heartbeat { sequence: 0 } })
+    assert link.heartbeat_deadline_ms == .Some(12_000)
+    assert TallyLink.poll(mut link, 11_999) == .None
+    assert TallyLink.poll(mut link, 12_000) == .Some(.CloseTransport)
+
+    let ack_session = ta_operator()
+    let acked = TallyLink.receive(mut link, .HandshakeAccepted { session: ack_session }, 2_000)
+    assert acked == .None
+    let _ = TallyLink.poll(mut link, 7_000)
+    assert TallyLink.receive(mut link, .HeartbeatAcknowledged, 8_000) == .None
+    assert link.heartbeat_deadline_ms == .None
+    assert link.next_heartbeat_ms == .Some(13_000)
+    assert TallyLink.poll(mut link, 13_000) == .Some(.Send { payload: .Heartbeat { sequence: 1 } })
+}
+
+test "tally reconnect backoff doubles to the cap and resets after ready" {
+    let link = TallyLink.default()
+    let _ = TallyLink.start(mut link)
+    let _ = TallyLink.transport_opened(mut link, 0)
+    TallyLink.transport_closed(mut link, 10_000)
+    assert link.attempt == 1
+    assert link.client_state == .Disconnected
+    assert link.session == .None
+    assert link.connection(10_000) == .Reconnecting { attempt: 1, retry_in_ms: 500 }
+    assert TallyConnection.status_text(.Reconnecting { attempt: 1, retry_in_ms: 500 }) == "Connection lost; retry 1 in 0.5 s"
+    assert TallyLink.poll(mut link, 10_499) == .None
+    let reopened = TallyLink.poll(mut link, 10_500)
+    assert reopened == .Some(.OpenTransport)
+    assert link.connection(10_500) == .Connecting { attempt: 1 }
+    assert TallyConnection.status_text(.Connecting { attempt: 1 }) == "Reconnecting (attempt 1)"
+    TallyLink.transport_closed(mut link, 11_000)
+    assert link.connection(11_000) == .Reconnecting { attempt: 2, retry_in_ms: 1_000 }
+    let mut_now: u64 = 11_000
+    for _ in 3..=7 {
+        let _ = TallyLink.poll(mut link, mut_now + 100_000)
+        TallyLink.transport_closed(mut link, mut_now)
+    }
+    let last = link.connection(mut_now)
+    match last {
+        .Reconnecting { retry_in_ms, .. } => assert retry_in_ms == 10_000,
+        _ => assert false,
+    }
+    let reopen_at = mut_now + 10_000
+    let reopened = TallyLink.poll(mut link, reopen_at)
+    assert reopened == .Some(.OpenTransport)
+    let transport = TallyLink.transport_opened(mut link, reopen_at)
+    let sent = match transport { .Ok(action) => action, .Err(_) => TallyAction.CloseTransport }
+    assert sent is .Send { .. }
+    let accepted = TallyLink.receive(
+        mut link,
+        .HandshakeAccepted { session: ta_operator() },
+        reopen_at + 1_000,
+    )
+    assert accepted == .None
+    assert link.attempt == 0
+    assert link.connection(reopen_at + 1_000) == .Live
+}
+
+test "tally stops, rejects, incompatibilities, and record errors close transport" {
+    let link = TallyLink.default()
+    let _ = TallyLink.start(mut link)
+    assert TallyLink.stop(mut link) == .Some(.CloseTransport)
+    assert link.phase == .Stopped
+    assert link.connection(0) == .Stopped { stop: .Stopped }
+    assert TallyConnection.status_text(.Stopped { stop: .Stopped }) == "Stopped"
+    assert TallyLink.start(mut link) == .None
+    assert TallyLink.stop(mut link) == .None
+
+    let open = ta_live_link(ta_operator())
+    assert TallyLink.receive(mut open.clone(), .Error, 0) == .Some(.CloseTransport)
+    assert TallyLink.receive(mut open.clone(), .ResyncRequested, 0) == .Some(.CloseTransport)
+    assert TallyLink.receive(mut open.clone(), .HandshakeRejected { code: "denied".clone(), retryable: false }, 0)
+        == .Some(.CloseTransport)
+    let rejected = ta_live_link(ta_operator())
+    let _ = TallyLink.receive(
+        mut rejected,
+        .HandshakeRejected { code: "denied".clone(), retryable: false },
+        0,
+    )
+    assert rejected.phase == .Stopped
+    assert rejected.connection(0) == .Stopped { stop: .Rejected { code: "denied".clone() } }
+    assert TallyConnection.status_text(.Stopped { stop: .Rejected { code: "denied".clone() } })
+        == "Rejected by server: denied"
+    let retry = ta_live_link(ta_operator())
+    let _ = TallyLink.receive(
+        mut retry,
+        .HandshakeRejected { code: "busy".clone(), retryable: true },
+        0,
+    )
+    assert retry.phase == .Open
+    let mismatch = ta_live_link(ta_operator())
+    let _ = TallyLink.receive(mut mismatch, .ProtocolMismatch, 0)
+    assert mismatch.phase == .Stopped
+    assert mismatch.connection(0) == .Stopped { stop: .Incompatible }
+    assert TallyConnection.status_text(.Stopped { stop: .Incompatible }) == "Server protocol is incompatible"
+    let closed = ta_live_link(ta_operator())
+    let _ = TallyLink.receive(mut closed, .Error, 0)
+    TallyLink.transport_closed(mut closed, 100)
+    assert closed.phase == .Waiting { retry_at_ms: 600, attempt: 1 }
+    assert TallyLink.poll(mut closed, 599) == .None
+}
+
+test "tally shortcuts, cut confirmation, full screen, and presentation offline safety" {
+    let view = ta_view()
+    assert TallyShortcut.from_key('F') == .Some(.ToggleFullScreen)
+    assert TallyShortcut.from_key('p') == .Some(.PreviewSelected)
+    assert TallyShortcut.from_key('c') == .Some(.Cut)
+    assert TallyShortcut.from_key('z') == .None
+    assert TallyShortcut.ToggleFullScreen.key() == 'f'
+    assert TallyShortcut.ToggleFullScreen.required_permission() == .None
+    assert TallyShortcut.PreviewSelected.required_permission() == .Some("select_preview")
+    assert TallyShortcut.Cut.required_permission() == .Some("transition")
+    assert TallyShortcut.Cut.accessibility_label() == "Cut Preview to Program"
+
+    let idle_link = TallyLink.default()
+    let screen = TallyScreen.default()
+    assert TallyLink.shortcut_state(idle_link, .ToggleFullScreen, screen, view.clone(), 0) == .Enabled
+    assert TallyLink.shortcut_state(idle_link, .Cut, screen, view.clone(), 0) == .Hidden
+    let no_perm_link = ta_live_link(ta_viewer())
+    assert TallyLink.shortcut_state(no_perm_link, .Cut, screen, view.clone(), 0) == .Hidden
+    assert TallyLink.shortcut_state(no_perm_link, .ToggleFullScreen, screen, view.clone(), 0) == .Enabled
+    let offline_link = ta_live_link(ta_operator())
+    offline_link.client_state = .Connecting
+    assert TallyLink.shortcut_state(offline_link, .Cut, screen, view.clone(), 0) == .Disabled
+
+    let link = ta_live_link(ta_operator())
+    let result = TallyLink.press(mut link, .ToggleFullScreen, screen, 1_000, view.clone())
+    assert result.ran
+    assert result.command == .None
+    assert result.screen.full_screen
+    let toggled = TallyLink.press(mut link, .ToggleFullScreen, result.screen, 1_000, view.clone())
+    assert !toggled.screen.full_screen
+
+    let mut_select = TallyScreen.default()
+    mut_select.selected = .Some(ta_input(2))
+    assert TallyLink.shortcut_state(link, .PreviewSelected, mut_select, view.clone(), 1_000) == .Disabled
+    mut_select.selected = .Some(ta_input(3))
+    assert TallyLink.shortcut_state(link, .PreviewSelected, mut_select, view.clone(), 1_000) == .Enabled
+    let picked = TallyLink.press(mut link, .PreviewSelected, mut_select, 1_000, view.clone())
+    assert picked.ran
+    assert picked.command == .Some(.SelectPreview { input: ta_input(3) })
+
+    let first = TallyLink.press(mut link, .Cut, screen, 1_000, view.clone())
+    assert first.ran
+    assert first.command == .None
+    assert TallyLink.cut_armed(link, 1_000)
+    assert TallyLink.cut_armed(link, 3_499)
+    assert !TallyLink.cut_armed(link, 3_500)
+    let second = TallyLink.press(mut link, .Cut, screen, 3_499, view.clone())
+    assert second.ran
+    assert second.command == .Some(.Cut)
+    assert !TallyLink.cut_armed(link, 3_499)
+    let expired = TallyLink.press(mut link, .Cut, screen, 10_000, view.clone())
+    assert expired.ran
+    assert expired.command == .None
+    let polled = TallyLink.poll(mut link, 12_500)
+    assert polled == .None
+    assert !TallyLink.cut_armed(link, 12_500)
+
+    let mut_locked_view = view.clone()
+    mut_locked_view.edit_locks.project = true
+    let mut_screen = TallyScreen.default()
+    mut_screen.selected = .Some(ta_input(1))
+    let presentation = TallyLink.presentation(link, mut_screen, mut_locked_view.clone(), 1_000)
+    assert presentation.connection == .Live
+    assert !presentation.full_screen
+    assert presentation.show_name == .Some("Morning Show".clone())
+    let selected = match presentation.selected {
+        .Some(selected) => selected,
+        .None => SelectedTally { input: ta_input(1), label: "", indicator: .Offline, lock: .None },
+    }
+    assert selected.label == "Camera"
+    assert selected.indicator == .Light { light: .Program }
+    assert selected.lock == .Some(.Project)
+    assert presentation.fade_to_black == .Some(.Live)
+    assert presentation.shortcuts.len() == 3
+
+    let offline_view = view.clone()
+    let offline_presentation = TallyLink.presentation(
+        TallyLink.default(),
+        mut_screen,
+        offline_view,
+        1_000,
+    )
+    assert offline_presentation.connection == .Idle
+    assert offline_presentation.fade_to_black == .None
+    let offline_selected = match offline_presentation.selected {
+        .Some(selected) => selected,
+        .None => SelectedTally { input: ta_input(1), label: "", indicator: .Light { light: .Program }, lock: .Some(.Project) },
+    }
+    assert offline_selected.indicator == .Offline
+    assert offline_selected.lock == .None
+    let viewer_presentation = TallyLink.presentation(
+        ta_live_link(ta_viewer()),
+        mut_screen,
+        view,
+        1_000,
+    )
+    assert viewer_presentation.shortcuts.len() == 1
+    assert viewer_presentation.shortcuts[0].shortcut == .ToggleFullScreen
+}

@@ -1,0 +1,222 @@
+namespace freemix.virtualset
+
+// Scene, layer, camera preset, shot binding, and transition model.
+// Ported from crates/features/fm-virtual-set/src/model.rs.
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum KeyRequirement {
+    None
+    Required
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LayerKind {
+    Background
+    Foreground
+    Talent { talent_id: TalentId, key: KeyRequirement }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Layer {
+    pub id: LayerId
+    pub z_order: i64
+    pub plane: NormalizedPlane
+    pub kind: LayerKind
+}
+
+pub fn Layer.new(id: LayerId, z_order: i64, plane: NormalizedPlane, kind: LayerKind) -> Layer {
+    Layer { id, z_order, plane, kind }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CameraPreset {
+    pub id: CameraId
+    pub position: NormalizedPoint
+    pub zoom: f32
+}
+
+pub fn CameraPreset.new(id: CameraId, position: NormalizedPoint, zoom: f32) -> CameraPreset {
+    CameraPreset { id, position, zoom }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VirtualSetScene {
+    pub id: SetId
+    pub talents: Vec<TalentId>
+    pub layers: Vec<Layer>
+    pub camera_presets: Vec<CameraPreset>
+}
+
+pub fn VirtualSetScene.new(
+    id: SetId,
+    talents: Vec<TalentId>,
+    layers: Vec<Layer>,
+    camera_presets: Vec<CameraPreset>,
+) -> VirtualSetScene {
+    VirtualSetScene {
+        id
+        talents: talents.clone()
+        layers: layers.clone()
+        camera_presets: camera_presets.clone()
+    }
+}
+
+pub fn VirtualSetScene.camera_preset(scene: VirtualSetScene, id: CameraId) -> Option<CameraPreset> {
+    let i: u64 = 0
+    while i < scene.camera_presets.len() {
+        if scene.camera_presets[i].id.value == id.value {
+            return .Some(scene.camera_presets[i])
+        }
+        i += 1
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct BackgroundBinding {
+    pub layer_id: LayerId
+    pub source: freemix.types.InputId
+}
+
+pub fn BackgroundBinding.new(layer_id: LayerId, source: freemix.types.InputId) -> BackgroundBinding {
+    BackgroundBinding { layer_id, source }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ForegroundBinding {
+    pub layer_id: LayerId
+    pub source: freemix.types.InputId
+}
+
+pub fn ForegroundBinding.new(layer_id: LayerId, source: freemix.types.InputId) -> ForegroundBinding {
+    ForegroundBinding { layer_id, source }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TalentBinding {
+    pub layer_id: LayerId
+    pub talent_id: TalentId
+    pub source: freemix.types.InputId
+}
+
+pub fn TalentBinding.new(
+    layer_id: LayerId,
+    talent_id: TalentId,
+    source: freemix.types.InputId,
+) -> TalentBinding {
+    TalentBinding { layer_id, talent_id, source }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct KeyBinding {
+    pub talent_id: TalentId
+    pub source: freemix.types.InputId
+}
+
+pub fn KeyBinding.new(talent_id: TalentId, source: freemix.types.InputId) -> KeyBinding {
+    KeyBinding { talent_id, source }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ShotBindings {
+    pub backgrounds: Vec<BackgroundBinding>
+    pub foregrounds: Vec<ForegroundBinding>
+    pub talents: Vec<TalentBinding>
+    pub keys: Vec<KeyBinding>
+}
+
+pub fn ShotBindings.new(
+    backgrounds: Vec<BackgroundBinding>,
+    foregrounds: Vec<ForegroundBinding>,
+    talents: Vec<TalentBinding>,
+    keys: Vec<KeyBinding>,
+) -> ShotBindings {
+    ShotBindings {
+        backgrounds: backgrounds.clone()
+        foregrounds: foregrounds.clone()
+        talents: talents.clone()
+        keys: keys.clone()
+    }
+}
+
+pub fn ShotBindings.empty() -> ShotBindings {
+    ShotBindings {
+        backgrounds: Vec.new<BackgroundBinding>()
+        foregrounds: Vec.new<ForegroundBinding>()
+        talents: Vec.new<TalentBinding>()
+        keys: Vec.new<KeyBinding>()
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WipeDirection {
+    LeftToRight
+    RightToLeft
+    TopToBottom
+    BottomToTop
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TransitionKind {
+    Cut
+    Dissolve
+    Wipe(WipeDirection)
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TransitionIntent {
+    pub kind: TransitionKind
+    pub duration_ms: u64
+}
+
+pub fn TransitionIntent.new(kind: TransitionKind, duration_ms: u64) -> TransitionIntent {
+    TransitionIntent { kind, duration_ms }
+}
+
+pub fn TransitionIntent.cut() -> TransitionIntent {
+    TransitionIntent { kind: .Cut, duration_ms: 0 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Shot {
+    pub id: ShotId
+    pub set_id: SetId
+    pub camera_id: CameraId
+    pub bindings: ShotBindings
+    pub transition: TransitionIntent
+}
+
+pub fn Shot.new(
+    id: ShotId,
+    set_id: SetId,
+    camera_id: CameraId,
+    bindings: ShotBindings,
+    transition: TransitionIntent,
+) -> Shot {
+    Shot {
+        id
+        set_id
+        camera_id
+        bindings: bindings.clone()
+        transition
+    }
+}
+
+pub fn Shot.use_camera(s: Shot, camera_id: CameraId) -> Shot {
+    Shot { camera_id, ..s.clone() }
+}
+
+/// Replaces every fill source for a talent and returns the number changed.
+pub fn Shot.replace_talent_source(s: Shot, talent_id: TalentId, source: freemix.types.InputId) -> (Shot, u64) {
+    let out = s.clone()
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < out.bindings.talents.len() {
+        if out.bindings.talents[i].talent_id.value == talent_id.value {
+            out.bindings.talents[i].source = source
+            count += 1
+        }
+        i += 1
+    }
+    (out, count)
+}

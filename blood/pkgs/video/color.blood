@@ -1,0 +1,388 @@
+namespace freemix.video
+
+/// Luma/chroma matrix used by the 8-bit fixed-point converters. The Rust
+/// reference exposes `Bt601` and `Bt709`; metadata mapping is documented on
+/// `color_matrix_of`.
+@derive(Copy, Eq, Show, Hash)
+pub enum ColorMatrix {
+    Bt601,
+    Bt709,
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum ColorRange {
+    Full,
+    Limited,
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub struct Yuv8 {
+    pub y: u8,
+    pub u: u8,
+    pub v: u8,
+}
+
+pub fn Yuv8.new(y: u8, u: u8, v: u8) -> Yuv8 {
+    Yuv8 { y, u, v }
+}
+
+/// Maps frozen `ColorMetadata` onto the fixed-point matrices implemented by
+/// this package. Fcc/Bt470Bg/Smpte170M use BT.601; Bt709 and Bt2020Ncl are
+/// treated as BT.709 (the reference kernel covers BT.601/BT.709 only).
+pub fn color_matrix_of(meta: freemix.types.ColorMetadata) -> ColorMatrix {
+    match meta.matrix {
+        .Fcc | .Bt470Bg | .Smpte170M => .Bt601,
+        .Bt709 | .Bt2020Ncl => .Bt709,
+    }
+}
+
+pub fn color_range_of(meta: freemix.types.ColorMetadata) -> ColorRange {
+    match meta.range {
+        .Limited => .Limited,
+        .Full => .Full,
+    }
+}
+
+/// Floor division by 256 for signed values, matching Rust arithmetic `>> 8`.
+priv fn floor_shift8(value: i64) -> i64 {
+    if value >= 0 { value / 256 } else { -((-value + 255) / 256) }
+}
+
+/// Rounds half away from zero at 1/256 precision, matching the reference
+/// `rounded_shift` helper.
+priv fn rounded_shift8(value: i64) -> i64 {
+    if value >= 0 { (value + 128) / 256 } else { -((-value + 128) / 256) }
+}
+
+/// Converts an RGB pixel to deterministic 8-bit YUV using fixed-point
+/// broadcast coefficients; alpha is ignored (port of `fm-video/color.rs`).
+pub fn rgb_to_yuv(pixel: Rgba8, matrix: ColorMatrix, range: ColorRange) -> Yuv8 {
+    let red = pixel.r.to_i64()
+    let green = pixel.g.to_i64()
+    let blue = pixel.b.to_i64()
+    let luma: i64 = 0
+    let cb: i64 = 0
+    let cr: i64 = 0
+    if matrix == .Bt601 && range == .Full {
+        luma = floor_shift8(77 * red + 150 * green + 29 * blue + 128)
+        cb = floor_shift8(128 * 256 - 43 * red - 85 * green + 128 * blue + 128)
+        cr = floor_shift8(128 * 256 + 128 * red - 107 * green - 21 * blue + 128)
+    } else if matrix == .Bt709 && range == .Full {
+        luma = floor_shift8(54 * red + 183 * green + 19 * blue + 128)
+        cb = floor_shift8(128 * 256 - 29 * red - 99 * green + 128 * blue + 128)
+        cr = floor_shift8(128 * 256 + 128 * red - 116 * green - 12 * blue + 128)
+    } else if matrix == .Bt601 && range == .Limited {
+        luma = 16 + floor_shift8(66 * red + 129 * green + 25 * blue + 128)
+        cb = 128 + floor_shift8(-38 * red - 74 * green + 112 * blue + 128)
+        cr = 128 + floor_shift8(112 * red - 94 * green - 18 * blue + 128)
+    } else {
+        luma = 16 + floor_shift8(47 * red + 157 * green + 16 * blue + 128)
+        cb = 128 + floor_shift8(-26 * red - 86 * green + 112 * blue + 128)
+        cr = 128 + floor_shift8(112 * red - 102 * green - 10 * blue + 128)
+    }
+    Yuv8 {
+        y: clamp_u8_i64(luma),
+        u: clamp_u8_i64(cb),
+        v: clamp_u8_i64(cr),
+    }
+}
+
+/// Converts deterministic 8-bit YUV to opaque RGB using fixed-point
+/// coefficients; out-of-gamut values clip (port of `fm-video/color.rs`).
+pub fn yuv_to_rgb(pixel: Yuv8, matrix: ColorMatrix, range: ColorRange) -> Rgba8 {
+    let luma = pixel.y.to_i64()
+    let cb = pixel.u.to_i64() - 128
+    let cr = pixel.v.to_i64() - 128
+    let red: i64 = 0
+    let green: i64 = 0
+    let blue: i64 = 0
+    if matrix == .Bt601 && range == .Full {
+        red = luma + rounded_shift8(359 * cr)
+        green = luma + rounded_shift8(-88 * cb - 183 * cr)
+        blue = luma + rounded_shift8(454 * cb)
+    } else if matrix == .Bt709 && range == .Full {
+        red = luma + rounded_shift8(403 * cr)
+        green = luma + rounded_shift8(-48 * cb - 120 * cr)
+        blue = luma + rounded_shift8(475 * cb)
+    } else if matrix == .Bt601 && range == .Limited {
+        let scaled_luma = 298 * (luma - 16)
+        red = rounded_shift8(scaled_luma + 409 * cr)
+        green = rounded_shift8(scaled_luma - 100 * cb - 208 * cr)
+        blue = rounded_shift8(scaled_luma + 516 * cb)
+    } else {
+        let scaled_luma = 298 * (luma - 16)
+        red = rounded_shift8(scaled_luma + 459 * cr)
+        green = rounded_shift8(scaled_luma - 55 * cb - 136 * cr)
+        blue = rounded_shift8(scaled_luma + 541 * cb)
+    }
+    Rgba8 {
+        r: clamp_u8_i64(red),
+        g: clamp_u8_i64(green),
+        b: clamp_u8_i64(blue),
+        a: 255,
+    }
+}
+
+pub fn rgb_to_yuv_meta(pixel: Rgba8, meta: freemix.types.ColorMetadata) -> Yuv8 {
+    rgb_to_yuv(pixel, color_matrix_of(meta), color_range_of(meta))
+}
+
+pub fn yuv_to_rgb_meta(pixel: Yuv8, meta: freemix.types.ColorMetadata) -> Rgba8 {
+    yuv_to_rgb(pixel, color_matrix_of(meta), color_range_of(meta))
+}
+
+/// BT.709 full-range luma reference matching the RGB->YUV kernel's luma tap:
+/// `(54*r + 183*g + 19*b + 128) >> 8`.
+pub fn luma709_full_pixel(pixel: Rgba8) -> u8 {
+    let value = 54 * pixel.r.to_i64() + 183 * pixel.g.to_i64() + 19 * pixel.b.to_i64() + 128
+    clamp_u8_i64(value / 256)
+}
+
+/// Scalar reference for extracting one luma byte per RGBA8 pixel.
+pub fn luma_extract_bt709_full_scalar(src: [u8], mut dst: [u8], pixels: u64) {
+    let i: u64 = 0
+    while i < pixels {
+        let at = i * 4
+        let value = 54 * src[at].to_i64()
+            + 183 * src[at + 1].to_i64()
+            + 19 * src[at + 2].to_i64()
+            + 128
+        dst[i] = clamp_u8_i64(value / 256)
+        i += 1
+    }
+}
+
+/// SIMD hot kernel: four RGBA8 pixels per `u8x16` load, using `udot` for the
+/// four weighted sums, then scalar clamp/pack of four luma bytes. Handles the
+/// scalar tail and allocates nothing.
+@budget(max_heap_allocs: 0)
+pub fn luma_extract_bt709_full_simd(src: [u8], mut dst: [u8], pixels: u64) {
+    let coef = std.simd.u8x16.from_array([54, 183, 19, 0, 54, 183, 19, 0, 54, 183, 19, 0, 54, 183, 19, 0])
+    let zero = std.simd.u32x4.splat(0)
+    let i: u64 = 0
+    while i + 4 <= pixels {
+        let v = std.simd.u8x16.load(src, i * 4)
+        let sums = std.simd.u8x16.udot(zero, v, coef).to_array()
+        dst[i] = clamp_u8_i64((sums[0].to_i64() + 128) / 256)
+        dst[i + 1] = clamp_u8_i64((sums[1].to_i64() + 128) / 256)
+        dst[i + 2] = clamp_u8_i64((sums[2].to_i64() + 128) / 256)
+        dst[i + 3] = clamp_u8_i64((sums[3].to_i64() + 128) / 256)
+        i += 4
+    }
+    while i < pixels {
+        let at = i * 4
+        let value = 54 * src[at].to_i64()
+            + 183 * src[at + 1].to_i64()
+            + 19 * src[at + 2].to_i64()
+            + 128
+        dst[i] = clamp_u8_i64(value / 256)
+        i += 1
+    }
+}
+
+pub fn luma_extract_bt709_full(src: [u8], pixels: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(pixels, 0u8)
+    {
+        let out_view: [u8] = out.view_of_mut()
+        luma_extract_bt709_full_simd(src, mut out_view, pixels)
+    }
+    out
+}
+
+fn chroma_size(width: u32, height: u32) -> (u64, u64) {
+    ((width.to_u64() + 1) / 2, (height.to_u64() + 1) / 2)
+}
+
+/// Converts tightly packed RGBA8 rows to planar I420 using `meta`'s matrix and
+/// range. Odd dimensions are supported with ceil-sized chroma planes; chroma
+/// is the rounded average over the covered 2x2 pixel block.
+pub fn rgba8_to_i420(rgba: [u8], width: u32, height: u32, meta: freemix.types.ColorMetadata) -> Vec<u8> fails { VideoError } {
+    validate_rgba_input(rgba, width, height)?
+    let matrix = color_matrix_of(meta)
+    let range = color_range_of(meta)
+    let (cw, ch) = chroma_size(width, height)
+    let luma_size = width.to_u64() * height.to_u64()
+    let out_len = luma_size + 2 * cw * ch
+    let out: Vec<u8> = Vec.filled(out_len, 0u8)
+    let y: u64 = 0
+    while y < height.to_u64() {
+        let x: u64 = 0
+        while x < width.to_u64() {
+            let at = (y * width.to_u64() + x) * 4
+            let p = Rgba8 { r: rgba[at], g: rgba[at + 1], b: rgba[at + 2], a: rgba[at + 3] }
+            out[y * width.to_u64() + x] = rgb_to_yuv(p, matrix, range).y
+            x += 1
+        }
+        y += 1
+    }
+    let cy: u64 = 0
+    while cy < ch {
+        let cx: u64 = 0
+        while cx < cw {
+            let sum_u: u64 = 0
+            let sum_v: u64 = 0
+            let count: u64 = 0
+            let dy: u64 = 0
+            while dy < 2 {
+                let dx: u64 = 0
+                while dx < 2 {
+                    let px = cx * 2 + dx
+                    let py = cy * 2 + dy
+                    if px < width.to_u64() && py < height.to_u64() {
+                        let at = (py * width.to_u64() + px) * 4
+                        let p = Rgba8 { r: rgba[at], g: rgba[at + 1], b: rgba[at + 2], a: rgba[at + 3] }
+                        let yuv = rgb_to_yuv(p, matrix, range)
+                        sum_u += yuv.u.to_u64()
+                        sum_v += yuv.v.to_u64()
+                        count += 1
+                    }
+                    dx += 1
+                }
+                dy += 1
+            }
+            let idx = cy * cw + cx
+            out[luma_size + idx] = ((sum_u + count / 2) / count).to_u8()
+            out[luma_size + cw * ch + idx] = ((sum_v + count / 2) / count).to_u8()
+            cx += 1
+        }
+        cy += 1
+    }
+    out
+}
+
+/// Converts planar I420 bytes back to opaque tightly packed RGBA8.
+pub fn i420_to_rgba8(yuv: [u8], width: u32, height: u32, meta: freemix.types.ColorMetadata) -> Vec<u8> fails { VideoError } {
+    if width == 0 { fail VideoError.ZeroWidth }
+    if height == 0 { fail VideoError.ZeroHeight }
+    let (cw, ch) = chroma_size(width, height)
+    let luma_size = width.to_u64() * height.to_u64()
+    let needed = luma_size + 2 * cw * ch
+    if yuv.len() < needed {
+        fail VideoError.BufferLengthMismatch { expected: needed, actual: yuv.len() }
+    }
+    let matrix = color_matrix_of(meta)
+    let range = color_range_of(meta)
+    let out: Vec<u8> = Vec.filled(luma_size * 4, 255u8)
+    let y: u64 = 0
+    while y < height.to_u64() {
+        let x: u64 = 0
+        while x < width.to_u64() {
+            let uv_index = (y / 2) * cw + x / 2
+            let luma = yuv[y * width.to_u64() + x]
+            let u = yuv[luma_size + uv_index]
+            let v = yuv[luma_size + cw * ch + uv_index]
+            let rgb = yuv_to_rgb(Yuv8 { y: luma, u, v }, matrix, range)
+            let at = (y * width.to_u64() + x) * 4
+            out[at] = rgb.r
+            out[at + 1] = rgb.g
+            out[at + 2] = rgb.b
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+/// Converts tightly packed RGBA8 to NV12 (luma plane followed by interleaved
+/// U/V chroma pairs), honouring `meta` matrix and range.
+pub fn rgba8_to_nv12(rgba: [u8], width: u32, height: u32, meta: freemix.types.ColorMetadata) -> Vec<u8> fails { VideoError } {
+    let i420 = rgba8_to_i420(rgba, width, height, meta)?
+    let (cw, ch) = chroma_size(width, height)
+    let luma_size = width.to_u64() * height.to_u64()
+    let out: Vec<u8> = Vec.filled(luma_size + 2 * cw * ch, 0u8)
+    for i in 0..luma_size {
+        out[i] = i420[i]
+    }
+    let plane = cw * ch
+    let c: u64 = 0
+    while c < plane {
+        out[luma_size + c * 2] = i420[luma_size + c]
+        out[luma_size + c * 2 + 1] = i420[luma_size + plane + c]
+        c += 1
+    }
+    out
+}
+
+/// Converts NV12 bytes to opaque tightly packed RGBA8.
+pub fn nv12_to_rgba8(nv12: [u8], width: u32, height: u32, meta: freemix.types.ColorMetadata) -> Vec<u8> fails { VideoError } {
+    if width == 0 { fail VideoError.ZeroWidth }
+    if height == 0 { fail VideoError.ZeroHeight }
+    let (cw, ch) = chroma_size(width, height)
+    let luma_size = width.to_u64() * height.to_u64()
+    let plane = cw * ch
+    let needed = luma_size + plane * 2
+    if nv12.len() < needed {
+        fail VideoError.BufferLengthMismatch { expected: needed, actual: nv12.len() }
+    }
+    let matrix = color_matrix_of(meta)
+    let range = color_range_of(meta)
+    let out: Vec<u8> = Vec.filled(luma_size * 4, 255u8)
+    let y: u64 = 0
+    while y < height.to_u64() {
+        let x: u64 = 0
+        while x < width.to_u64() {
+            let uv_index = (y / 2) * cw + x / 2
+            let luma = nv12[y * width.to_u64() + x]
+            let u = nv12[luma_size + uv_index * 2]
+            let v = nv12[luma_size + uv_index * 2 + 1]
+            let rgb = yuv_to_rgb(Yuv8 { y: luma, u, v }, matrix, range)
+            let at = (y * width.to_u64() + x) * 4
+            out[at] = rgb.r
+            out[at + 1] = rgb.g
+            out[at + 2] = rgb.b
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+pub fn gray8_to_rgba8(gray: [u8], width: u32, height: u32) -> Vec<u8> fails { VideoError } {
+    if width == 0 { fail VideoError.ZeroWidth }
+    if height == 0 { fail VideoError.ZeroHeight }
+    let count = width.to_u64() * height.to_u64()
+    if gray.len() < count {
+        fail VideoError.BufferLengthMismatch { expected: count, actual: gray.len() }
+    }
+    let out: Vec<u8> = Vec.filled(count * 4, 255u8)
+    for i in 0..count {
+        let at = i * 4
+        let v = gray[i]
+        out[at] = v
+        out[at + 1] = v
+        out[at + 2] = v
+    }
+    out
+}
+
+pub fn i420_to_frame(yuv: [u8], width: u32, height: u32, meta: freemix.types.ColorMetadata) -> FrameBuffer fails { VideoError } {
+    let pixels = i420_to_rgba8(yuv, width, height, meta)?
+    FrameBuffer.from_packed(width, height, move pixels)?
+}
+
+pub fn frame_to_i420(frame: FrameBuffer, meta: freemix.types.ColorMetadata) -> Vec<u8> fails { VideoError } {
+    validate_frame_rgba(frame)?
+    rgba8_to_i420(frame.pixels, frame.width, frame.height, meta)?
+}
+
+fn validate_rgba_input(rgba: [u8], width: u32, height: u32) -> () fails { VideoError } {
+    if width == 0 { fail VideoError.ZeroWidth }
+    if height == 0 { fail VideoError.ZeroHeight }
+    let needed = width.to_u64() * height.to_u64() * 4
+    if rgba.len() < needed {
+        fail VideoError.BufferLengthMismatch { expected: needed, actual: rgba.len() }
+    }
+}
+
+pub fn validate_frame_rgba(frame: FrameBuffer) -> () fails { VideoError } {
+    if frame.width == 0 { fail VideoError.ZeroWidth }
+    if frame.height == 0 { fail VideoError.ZeroHeight }
+    let row = frame.width.to_u64() * 4
+    if frame.stride < row {
+        fail VideoError.StrideTooSmall { minimum: row, actual: frame.stride }
+    }
+    let total = frame.stride * frame.height.to_u64()
+    if frame.pixels.len() != total {
+        fail VideoError.BufferLengthMismatch { expected: total, actual: frame.pixels.len() }
+    }
+}

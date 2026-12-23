@@ -1,0 +1,578 @@
+namespace freemix.ui
+
+// ---------------------------------------------------------------------------
+// Exhaustive model 1: meter ballistics bounds and peak ceiling.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct MeterVerifyState {
+    pub ball: ChannelBallistics,
+    pub ceiling: i32,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum MeterVerifyAct {
+    PeakA
+    PeakB
+    PeakClip
+    Age
+}
+
+@derive(Copy)
+priv struct MeterVerifyModel {}
+
+impl verify.Model<MeterVerifyState, MeterVerifyAct> for MeterVerifyModel {
+    fn init(_m: Self, mut out: Vec<MeterVerifyState>) {
+        out.push(MeterVerifyState { ball: ChannelBallistics.new(), ceiling: METER_FLOOR_MDB })
+    }
+    fn actions(_m: Self, _s: MeterVerifyState, mut out: Vec<MeterVerifyAct>) {
+        out.push(.PeakA)
+        out.push(.PeakB)
+        out.push(.PeakClip)
+        out.push(.Age)
+    }
+    fn step(_m: Self, s: MeterVerifyState, a: MeterVerifyAct) -> Option<MeterVerifyState> {
+        let sample: Option<i32> = match a {
+            .PeakA => Option.Some(-6_000),
+            .PeakB => Option.Some(-24_000),
+            .PeakClip => Option.Some(-50),
+            .Age => Option.None,
+        }
+        let dt: u32 = match a {
+            .Age => 250,
+            _ => 0,
+        }
+        let next = s.ball.advance(sample.clone(), dt)
+        let ceiling = match sample {
+            .Some(value) => if value > s.ceiling { value } else { s.ceiling },
+            .None => s.ceiling,
+        }
+        Option.Some(MeterVerifyState { ball: next, ceiling })
+    }
+    fn check(_m: Self, s: MeterVerifyState, mut broken: Vec<verify.FailureId>) {
+        if s.ball.held_mdb < s.ball.live_mdb {
+            broken.push(verify.FailureId.invariant("meter-held-below-live", verify.FailureKind.Custom("held < live".clone())))
+        }
+        if s.ball.held_mdb < METER_FLOOR_MDB {
+            broken.push(verify.FailureId.invariant("meter-below-floor", verify.FailureKind.Custom("held < floor".clone())))
+        }
+        if s.ball.held_mdb > s.ceiling {
+            broken.push(verify.FailureId.invariant("meter-above-ceiling", verify.FailureKind.Custom("held > ceiling".clone())))
+        }
+        if s.ball.hold_remaining_ms > PEAK_HOLD_MS {
+            broken.push(verify.FailureId.invariant("meter-hold-bound", verify.FailureKind.Custom("hold > max".clone())))
+        }
+    }
+}
+
+impl verify.Named<MeterVerifyAct> for MeterVerifyModel {
+    fn action_name(_m: Self, a: MeterVerifyAct) -> str {
+        match a {
+            .PeakA => "peak_a",
+            .PeakB => "peak_b",
+            .PeakClip => "peak_clip",
+            .Age => "age",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive model 2: T-bar drag bounds and cancel clears pending flag.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TBarVerifyState {
+    pub drag: TBarDragState,
+    pub pending: bool,
+    pub cancelled: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TBarVerifyAct {
+    Begin
+    MoveHalf
+    MovePastEnd
+    Commit
+    CancelDrag
+    CancelMessage
+}
+
+@derive(Copy)
+priv struct TBarVerifyModel {}
+
+impl verify.Model<TBarVerifyState, TBarVerifyAct> for TBarVerifyModel {
+    fn init(_m: Self, mut out: Vec<TBarVerifyState>) {
+        out.push(TBarVerifyState { drag: TBarDragState.idle(), pending: false, cancelled: false })
+    }
+    fn actions(_m: Self, s: TBarVerifyState, mut out: Vec<TBarVerifyAct>) {
+        match s.drag.phase {
+            .Dragging { .. } => {
+                out.push(.MoveHalf)
+                out.push(.MovePastEnd)
+                out.push(.Commit)
+                out.push(.CancelDrag)
+            }
+            _ => {
+                out.push(.Begin)
+                out.push(.CancelMessage)
+            }
+        }
+    }
+    fn step(_m: Self, s: TBarVerifyState, a: TBarVerifyAct) -> Option<TBarVerifyState> {
+        match a {
+            .Begin => Option.Some(TBarVerifyState {
+                drag: TBarDragState.begin(s.drag.clone(), .Fade),
+                pending: true,
+                cancelled: false,
+            }),
+            .MoveHalf => {
+                let pair = t_bar_drag_update(s.drag.clone(), 5_000)
+                let next = TBarVerifyState { drag: pair.0, pending: s.pending, cancelled: s.cancelled }
+                Option.Some(next)
+            }
+            .MovePastEnd => {
+                let pair = t_bar_drag_update(s.drag.clone(), 20_000)
+                let next = TBarVerifyState { drag: pair.0, pending: s.pending, cancelled: s.cancelled }
+                Option.Some(next)
+            }
+            .Commit => {
+                let pair = t_bar_drag_release(s.drag.clone(), true)
+                let next = TBarVerifyState { drag: pair.0, pending: true, cancelled: false }
+                Option.Some(next)
+            }
+            .CancelDrag => {
+                let pair = t_bar_drag_release(s.drag.clone(), false)
+                let next = TBarVerifyState { drag: pair.0, pending: false, cancelled: true }
+                Option.Some(next)
+            }
+            .CancelMessage => Option.Some(TBarVerifyState {
+                drag: TBarDragState.idle(),
+                pending: false,
+                cancelled: true,
+            }),
+        }
+    }
+    fn check(_m: Self, s: TBarVerifyState, mut broken: Vec<verify.FailureId>) {
+        match s.drag.phase {
+            .Dragging { position_basis_points, .. } => {
+                if position_basis_points > T_BAR_MAX_BASIS_POINTS {
+                    broken.push(verify.FailureId.invariant("tbar-out-of-range", verify.FailureKind.Custom("position > 10000".clone())))
+                }
+            }
+            _ => {}
+        }
+        if s.drag.pending_commit {
+            broken.push(verify.FailureId.invariant("tbar-pending-commit", verify.FailureKind.Custom("pending_commit set".clone())))
+        }
+        if s.cancelled && s.pending {
+            broken.push(verify.FailureId.invariant("tbar-cancel-pending", verify.FailureKind.Custom("cancel left pending".clone())))
+        }
+    }
+}
+
+impl verify.Named<TBarVerifyAct> for TBarVerifyModel {
+    fn action_name(_m: Self, a: TBarVerifyAct) -> str {
+        match a {
+            .Begin => "begin",
+            .MoveHalf => "move_half",
+            .MovePastEnd => "move_past_end",
+            .Commit => "commit",
+            .CancelDrag => "cancel_drag",
+            .CancelMessage => "cancel_message",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive model 3: overlay pending clears on confirmation/rejection.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct OverlayVerifyState {
+    pub pending: Option<OverlayPendingAction>,
+    pub desired_active: bool,
+    pub desired_source: Option<u64>,
+    pub realized_active: bool,
+    pub realized_source: Option<u64>,
+    pub pending_flag: bool,
+    pub rejected: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum OverlayVerifyAct {
+    Take
+    Off
+    ConfirmDesired
+    Realize
+    Reject
+    Reset
+}
+
+@derive(Copy)
+priv struct OverlayVerifyModel {}
+
+priv fn verify_overlay_status(active: bool, source: Option<u64>) -> freemix.protocol.OverlayStatus {
+    freemix.protocol.OverlayStatus {
+        channel: freemix.protocol.WireOverlayChannelId { number: 1 },
+        source: match source {
+            .Some(value) => Option.Some(freemix.protocol.WireInputId { value }),
+            .None => Option.None,
+        },
+        active,
+        opacity: 0,
+        transition: .Cut,
+        duration_frames: 1,
+        position: .FullFrame,
+        border: .None,
+        queued_sources: [],
+        included_outputs: [],
+    }
+}
+
+impl verify.Model<OverlayVerifyState, OverlayVerifyAct> for OverlayVerifyModel {
+    fn init(_m: Self, mut out: Vec<OverlayVerifyState>) {
+        out.push(OverlayVerifyState {
+            pending: .None,
+            desired_active: false,
+            desired_source: .None,
+            realized_active: false,
+            realized_source: .None,
+            pending_flag: false,
+            rejected: false,
+        })
+    }
+    fn actions(_m: Self, _s: OverlayVerifyState, mut out: Vec<OverlayVerifyAct>) {
+        out.push(.Take)
+        out.push(.Off)
+        out.push(.ConfirmDesired)
+        out.push(.Realize)
+        out.push(.Reject)
+        out.push(.Reset)
+    }
+    fn step(_m: Self, s: OverlayVerifyState, a: OverlayVerifyAct) -> Option<OverlayVerifyState> {
+        match a {
+            .Take => Option.Some(OverlayVerifyState {
+                pending: Option.Some(OverlayPendingAction.Take { source: input_from_u64(3) }),
+                desired_active: true,
+                desired_source: Option.Some(3),
+                realized_active: s.realized_active,
+                realized_source: s.realized_source,
+                pending_flag: true,
+                rejected: false,
+            }),
+            .Off => Option.Some(OverlayVerifyState {
+                pending: Option.Some(OverlayPendingAction.Off),
+                desired_active: false,
+                desired_source: s.desired_source,
+                realized_active: s.realized_active,
+                realized_source: s.realized_source,
+                pending_flag: true,
+                rejected: false,
+            }),
+            .ConfirmDesired | .Realize => {
+                let realized_active = if a is .Realize { s.desired_active } else { s.realized_active }
+                let realized_source = if a is .Realize { s.desired_source } else { s.realized_source }
+                let matches = match s.pending {
+                    .Some(action) => overlay_pending_matches(
+                        action,
+                        verify_overlay_status(s.desired_active, s.desired_source),
+                        verify_overlay_status(realized_active, realized_source),
+                    ),
+                    .None => true,
+                }
+                Option.Some(OverlayVerifyState {
+                    pending: if matches { Option.None } else { s.pending },
+                    desired_active: s.desired_active,
+                    desired_source: s.desired_source,
+                    realized_active,
+                    realized_source,
+                    pending_flag: if matches { false } else { s.pending_flag },
+                    rejected: false,
+                })
+            }
+            .Reject => Option.Some(OverlayVerifyState {
+                pending: .None,
+                desired_active: s.desired_active,
+                desired_source: s.desired_source,
+                realized_active: s.realized_active,
+                realized_source: s.realized_source,
+                pending_flag: false,
+                rejected: true,
+            }),
+            .Reset => Option.Some(OverlayVerifyState {
+                pending: .None,
+                desired_active: false,
+                desired_source: .None,
+                realized_active: false,
+                realized_source: .None,
+                pending_flag: false,
+                rejected: false,
+            }),
+        }
+    }
+    fn check(_m: Self, s: OverlayVerifyState, mut broken: Vec<verify.FailureId>) {
+        let flag_consistent = match s.pending {
+            .Some(_) => s.pending_flag,
+            .None => !s.pending_flag,
+        }
+        if !flag_consistent {
+            broken.push(verify.FailureId.invariant("overlay-pending-flag", verify.FailureKind.Custom("flag mismatch".clone())))
+        }
+        if s.rejected && (s.pending_flag || s.pending is .Some(_)) {
+            broken.push(verify.FailureId.invariant("overlay-reject-clears", verify.FailureKind.Custom("reject kept pending".clone())))
+        }
+    }
+}
+
+impl verify.Named<OverlayVerifyAct> for OverlayVerifyModel {
+    fn action_name(_m: Self, a: OverlayVerifyAct) -> str {
+        match a {
+            .Take => "take",
+            .Off => "off",
+            .ConfirmDesired => "confirm_desired",
+            .Realize => "realize",
+            .Reject => "reject",
+            .Reset => "reset",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive model 4: command lifecycle and optimistic rollback.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct CmdVerifyState {
+    pub phase: CommandPhase,
+    pub optimistic: bool,
+    pub known_revision: u64,
+    pub rejected_cleared: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CmdVerifyAct {
+    Queue
+    Send
+    Accept
+    Reject
+    ApplyEvent
+    Timeout
+}
+
+@derive(Copy)
+priv struct CmdVerifyModel {}
+
+priv fn verify_cmd_tracker(state: CmdVerifyState) -> CommandTracker {
+    let entries: Vec<CommandEntry> = []
+    let phase = state.phase
+    let has_entry = !(phase is .Empty)
+    if has_entry {
+        let optimistic: Option<OptimisticChange> = if state.optimistic {
+            Option.Some(OptimisticChange.OverlayActive {
+                channel: 1,
+                source: Option.None,
+                active: true,
+            })
+        } else {
+            Option.None
+        }
+        entries.push(CommandEntry {
+            id: "cmd-1".clone(),
+            idempotency_key: "cmd-1-1".clone(),
+            token: "cut".clone(),
+            payload: freemix.protocol.CommandPayload.Cut,
+            expected_revision: .None,
+            deadline_ms: Option.Some(100),
+            phase,
+            optimistic,
+            attempts: 1,
+        })
+    }
+    CommandTracker {
+        entries,
+        next_id: 1,
+        capacity: 4,
+        known_revision: state.known_revision,
+        last_rejection: .None,
+        last_retryable: .None,
+        recently_reconciled: [],
+    }
+}
+
+priv fn verify_cmd_map(tracker: CommandTracker, rejected_cleared: bool) -> Option<CmdVerifyState> {
+    if tracker.entries.len() > 0 {
+        let entry = tracker.entries[0].clone()
+        let optimistic = entry.optimistic is .Some(_)
+        Option.Some(CmdVerifyState {
+            phase: entry.phase,
+            optimistic,
+            known_revision: tracker.known_revision,
+            rejected_cleared,
+        })
+    } else {
+        Option.Some(CmdVerifyState {
+            phase: .Empty,
+            optimistic: false,
+            known_revision: tracker.known_revision,
+            rejected_cleared,
+        })
+    }
+}
+
+impl verify.Model<CmdVerifyState, CmdVerifyAct> for CmdVerifyModel {
+    fn init(_m: Self, mut out: Vec<CmdVerifyState>) {
+        out.push(CmdVerifyState {
+            phase: .Empty,
+            optimistic: false,
+            known_revision: 0,
+            rejected_cleared: false,
+        })
+    }
+    fn actions(_m: Self, s: CmdVerifyState, mut out: Vec<CmdVerifyAct>) {
+        match s.phase {
+            .Empty => {
+                if s.known_revision <= 1 {
+                    out.push(.Queue)
+                }
+            }
+            .Queued => {
+                out.push(.Send)
+            }
+            .InFlight => {
+                out.push(.Accept)
+                out.push(.Reject)
+                out.push(.Timeout)
+            }
+            .AwaitingEvent { .. } => {
+                out.push(.ApplyEvent)
+                out.push(.Reject)
+                out.push(.Timeout)
+            }
+            _ => {}
+        }
+    }
+    fn step(_m: Self, s: CmdVerifyState, a: CmdVerifyAct) -> Option<CmdVerifyState> {
+        let tracker = verify_cmd_tracker(s)
+        match a {
+            .Queue => {
+                let command = build_command(freemix.protocol.CommandPayload.Cut, 1, 1)
+                match CommandTracker.track(tracker, command, Option.Some(OptimisticChange.OverlayActive {
+                    channel: 1,
+                    source: Option.None,
+                    active: true,
+                })) {
+                    .Ok(next) => verify_cmd_map(next, false)
+                    .Err(_) => Option.None
+                }
+            }
+            .Send => {
+                let pair = CommandTracker.send_next(tracker)
+                match pair.1 {
+                    .Some(_) => verify_cmd_map(pair.0, false)
+                    .None => Option.None
+                }
+            }
+            .Accept => {
+                let result = freemix.protocol.CommandResult.Accepted {
+                    id: "cmd-1".clone(),
+                    revision: s.known_revision + 1,
+                    scheduled_frame: .None,
+                }
+                let pair = CommandTracker.apply_result(tracker, result)
+                verify_cmd_map(pair.0, false)
+            }
+            .Reject => {
+                let result = freemix.protocol.CommandResult.Rejected {
+                    id: "cmd-1".clone(),
+                    code: "conflict".clone(),
+                    message: "rejected".clone(),
+                    fields: [],
+                    current_revision: s.known_revision + 1,
+                    retryable: true,
+                    reason: .None,
+                }
+                let pair = CommandTracker.apply_result(tracker, result)
+                let cleared = match pair.1 {
+                    .Rejected { rolled_back, .. } => rolled_back is .Some(_),
+                    _ => false,
+                }
+                verify_cmd_map(pair.0, cleared)
+            }
+            .ApplyEvent => {
+                let pair = CommandTracker.reconcile_revision(tracker, s.known_revision + 1)
+                verify_cmd_map(pair.0, false)
+            }
+            .Timeout => {
+                let pair = CommandTracker.tick_timeouts(tracker, 101)
+                let cleared = pair.1.len() > 0
+                verify_cmd_map(pair.0, cleared)
+            }
+        }
+    }
+    fn check(_m: Self, s: CmdVerifyState, mut broken: Vec<verify.FailureId>) {
+        if s.rejected_cleared && s.optimistic {
+            broken.push(verify.FailureId.invariant("cmd-reject-rollback", verify.FailureKind.Custom("optimistic kept after reject".clone())))
+        }
+        if (s.phase is .Empty) && s.optimistic {
+            broken.push(verify.FailureId.invariant("cmd-empty-optimistic", verify.FailureKind.Custom("optimistic on empty".clone())))
+        }
+        if s.optimistic {
+            let active = match s.phase {
+                .Queued | .InFlight | .AwaitingEvent { .. } => true,
+                _ => false,
+            }
+            if !active {
+                broken.push(verify.FailureId.invariant("cmd-optimistic-phase", verify.FailureKind.Custom("inactive optimistic".clone())))
+            }
+        }
+        match s.phase {
+            .AwaitingEvent { accepted_revision } => {
+                if accepted_revision <= s.known_revision {
+                    broken.push(verify.FailureId.invariant("cmd-awaiting-revision", verify.FailureKind.Custom("awaiting stale revision".clone())))
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl verify.Named<CmdVerifyAct> for CmdVerifyModel {
+    fn action_name(_m: Self, a: CmdVerifyAct) -> str {
+        match a {
+            .Queue => "queue",
+            .Send => "send",
+            .Accept => "accept",
+            .Reject => "reject",
+            .ApplyEvent => "apply_event",
+            .Timeout => "timeout",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Model proof tests.
+// ---------------------------------------------------------------------------
+
+test "model: meter ballistics stay within floor, live and peak ceiling" {
+    let sp = verify.spec<MeterVerifyModel, MeterVerifyState, MeterVerifyAct>(MeterVerifyModel {})
+    let found = sp.try_explore(.{ name: "ui-meter", max_states: .Some(50_000) })
+    assert found.verdict is verify.Proof.Proved { .. }
+}
+
+test "model: T-bar stays in range and cancel clears pending flag" {
+    let sp = verify.spec<TBarVerifyModel, TBarVerifyState, TBarVerifyAct>(TBarVerifyModel {})
+    let found = sp.try_explore(.{ name: "ui-tbar", max_states: .Some(50_000) })
+    assert found.verdict is verify.Proof.Proved { .. }
+}
+
+test "model: overlay pending flag clears on confirmation and rejection" {
+    let sp = verify.spec<OverlayVerifyModel, OverlayVerifyState, OverlayVerifyAct>(OverlayVerifyModel {})
+    let found = sp.try_explore(.{ name: "ui-overlay", max_states: .Some(50_000) })
+    assert found.verdict is verify.Proof.Proved { .. }
+}
+
+test "model: command tracker optimistic rollback and lifecycle invariants" {
+    let sp = verify.spec<CmdVerifyModel, CmdVerifyState, CmdVerifyAct>(CmdVerifyModel {})
+    let found = sp.try_explore(.{ name: "ui-command", max_states: .Some(50_000) })
+    assert found.verdict is verify.Proof.Proved { .. }
+}

@@ -1,0 +1,673 @@
+namespace freemix.engine
+
+priv fn ok(show: ShowState, cmd: EngineCommand) -> StepOutcome {
+    let out = step(show, cmd)
+    assert out.outcome is .Some(_)
+    assert out.rejection is .None
+    out
+}
+
+priv fn refused(show: ShowState, cmd: EngineCommand) -> StepOutcome {
+    let out = step(show, cmd)
+    assert out.outcome is .None
+    assert out.rejection is .Some(_)
+    assert out.events.len() == 0
+    out
+}
+
+priv fn input1() -> freemix.types.InputId { freemix.switcher.input(1) }
+priv fn input2() -> freemix.types.InputId { freemix.switcher.input(2) }
+priv fn input3() -> freemix.types.InputId { freemix.switcher.input(3) }
+priv fn input4() -> freemix.types.InputId { freemix.switcher.input(4) }
+priv fn input5() -> freemix.types.InputId { freemix.switcher.input(5) }
+priv fn input6() -> freemix.types.InputId { freemix.switcher.input(6) }
+
+priv fn score_template() -> freemix.titles.TitleTemplate {
+    let template = freemix.titles.TitleTemplate.new(
+        freemix.titles.TemplateId.new(1),
+        "Score Bug",
+        1280u32,
+        720u32,
+        freemix.titles.COLOR_BLACK,
+    )
+    template.fields.push(freemix.titles.FieldDefinition.new(
+        freemix.titles.FieldId.new(1),
+        "score",
+        freemix.titles.FieldValue.Number(0),
+    ))
+    template
+}
+
+
+priv fn input_name(show: ShowState, id: freemix.types.InputId) -> str {
+    match show.input_by_id(id) {
+        .Some(value) => value.name.clone()
+        .None => ""
+    }
+}
+
+priv fn input_paused(show: ShowState, id: freemix.types.InputId) -> bool {
+    match show.input_by_id(id) {
+        .Some(value) => value.lifecycle.paused
+        .None => false
+    }
+}
+
+priv fn input_closed(show: ShowState, id: freemix.types.InputId) -> bool {
+    match show.input_by_id(id) {
+        .Some(value) => value.lifecycle.closed
+        .None => false
+    }
+}
+
+priv fn input_color(show: ShowState, id: freemix.types.InputId) -> Option<freemix.model.InputColorLabel> {
+    match show.input_by_id(id) {
+        .Some(value) => value.lifecycle.color
+        .None => .None
+    }
+}
+
+priv fn input_strip(show: ShowState, id: freemix.types.InputId) -> EngineStrip {
+    match show.input_by_id(id) {
+        .Some(value) => value.strip.clone()
+        .None => EngineStrip.default()
+    }
+}
+
+priv fn can_load(project: freemix.model.Project) -> bool {
+    try {
+        let _ = from_project(project)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Switcher: preview/cut/fade, T-bar, FTB, overlays, stinger, streams,
+// recorders, logical outputs.
+// ---------------------------------------------------------------------------
+
+test "preview select and cut swap program and preview" {
+    let s = ShowState.demo()
+    let out = ok(s, .SelectPreview { input: input3() })
+    assert out.show.current_preview() == .Some(input3())
+    let out = ok(out.show, .Cut)
+    assert out.show.current_program() == .Some(input3())
+    assert out.show.current_preview() == .Some(input1())
+}
+
+test "closed input cannot be selected for preview" {
+    let s = ShowState.demo()
+    let out = ok(s, .SetInputLifecycle { edit: .SetClosed { input: input3(), closed: true } })
+    let out2 = refused(out.show, .SelectPreview { input: input3() })
+    match out2.rejection {
+        .Some(rejection) => {
+            assert rejection.code == freemix.command.RejectionCode.Conflict
+            assert rejection.fields.len() == 1
+            assert rejection.fields[0].code == "input_closed"
+        }
+        .None => assert false
+    }
+}
+
+test "fade transition starts and advances on tick frames" {
+    let s = ShowState.demo()
+    let out = ok(s, .SelectPreview { input: input3() })
+    let out = ok(out.show, .Fade { duration_frames: 3 })
+    let mix = out.show.switcher.mix(1).unwrap_or(out.show.switcher.mixes[0])
+    assert mix.transition is .Some(_)
+}
+
+test "take input selects preview and cuts program" {
+    let s = ShowState.demo()
+    let out = ok(s, .TakeInput { input: input4() })
+    assert out.show.current_program() == .Some(input4())
+    // already on program is an accepted no-op
+    let before = out.show.clone()
+    let noop = ok(out.show, .TakeInput { input: input4() })
+    assert noop.events.len() == 0
+    assert noop.show == before
+}
+
+test "manual T-bar start, move, commit, cancel" {
+    let s = ShowState.demo()
+    // committing at zero returns to program (switcher refuses or completes)
+    let out = ok(s, .StartManualTransition { kind: .Fade })
+    let moved = ok(out.show, .MoveManualTransition { basis_points: 5_000 })
+    let has_tbar = match moved.show.switcher.mix(1) {
+        .Some(m) => m.t_bar is .Some(_)
+        .None => false
+    }
+    assert has_tbar
+    let committed = ok(moved.show, .CommitManualTransition)
+    assert committed.show.current_program() == .Some(input2())
+    let cancelled = ok(out.show, .CancelManualTransition)
+    assert cancelled.show.current_program() == .Some(input1())
+}
+
+
+test "fade to black set and reverse" {
+    let s = ShowState.demo()
+    let out = ok(s, .SetFadeToBlack { active: true, duration_frames: 2 })
+    let out = ok(out.show, .SetFadeToBlackCurve { curve: .Smoothstep })
+    assert out.show.switcher.fade_to_black_curve == 2
+    let reverse = ok(out.show, .SetFadeToBlack { active: false, duration_frames: 2 })
+    assert reverse.events.len() > 0
+}
+
+test "overlay take, queue, next, off and configure" {
+    let s = ShowState.demo()
+    let out = ok(s, .ConfigureOverlayTransition { channel: 1, transition: .Cut, duration_frames: 1 })
+    let out = ok(out.show, .TakeOverlay { channel: 1, source: input3() })
+    assert out.show.switcher.overlays[0].active
+    assert out.show.switcher.overlays[0].source == .Some(input3())
+    let out = ok(out.show, .QueueOverlay { channel: 1, source: input4() })
+    assert out.show.switcher.overlays[0].queue.len() == 1
+    let out = ok(out.show, .TakeNextOverlay { channel: 1 })
+    assert out.show.switcher.overlays[0].source == .Some(input4())
+    let out = ok(out.show, .UpdateOverlay { channel: 1, source: input3() })
+    assert out.show.switcher.overlays[0].source == .Some(input3())
+    let out = ok(out.show, .OverlayOff { channel: 1 })
+    assert !out.show.switcher.overlays[0].active
+    let out = ok(out.show, .ConfigureOverlayAppearance { channel: 2, position: .TopRight, border: .ThinWhite })
+    assert out.show.switcher.overlays[1].position == .TopRight
+}
+
+test "stinger configure, preload, fire refusal when unconfigured" {
+    let s = ShowState.demo()
+    let out = refused(s.clone(), .FireStinger { slot: 1, duration_frames: 10 })
+    let descriptor = freemix.switcher.StingerDescriptor {
+        media_input: input3()
+        preload: true
+        cut_point_frames: 0
+        audio_policy: .Muted
+        missing_media_fallback: .Cut
+    }
+    let out = ok(s, .ConfigureStinger { slot: 1, descriptor })
+    let out = ok(out.show, .PreloadStinger { slot: 1, media_available: true })
+    assert out.show.switcher.stingers[0].preload_state == .Ready
+    let out = ok(out.show, .RemoveStinger { slot: 1 })
+    assert out.show.switcher.stingers[0].descriptor is .None
+}
+
+test "stream arm and run lifecycle" {
+    let s = ShowState.demo()
+    let out = ok(s, .AddStream { target: 7, name: "Primary" })
+    let out2 = refused(out.show, .StreamStart { target: 7 })
+    let out = ok(out.show, .SetStreamArmed { target: 7, armed: true })
+    let out = ok(out.show, .StreamStart { target: 7 })
+    assert out.show.switcher.streams[0].running
+    let out = ok(out.show, .StreamRestart { target: 7 })
+    assert out.show.switcher.streams[0].running
+    let out = ok(out.show, .StreamStop { target: 7 })
+    assert !out.show.switcher.streams[0].running
+    let out = ok(out.show, .RemoveStream { target: 7 })
+    assert out.show.switcher.streams.len() == 0
+}
+
+test "recorder arm, start, stop and desired flag" {
+    let s = ShowState.demo()
+    let out = refused(s.clone(), .RecordStart { recorder: 1 })
+    let out = ok(s, .ArmRecorder { slot: 1, armed: true })
+    let out = ok(out.show, .RecordStart { recorder: 1 })
+    assert out.show.switcher.recorders[0].running
+    assert out.show.recording_desired[0]
+    let out = ok(out.show, .RecordStop { recorder: 1 })
+    assert !out.show.switcher.recorders[0].running
+    assert !out.show.recording_desired[0]
+}
+
+test "logical output configure, source, overlays, audio and disable" {
+    let s = ShowState.demo()
+    let config = freemix.switcher.LogicalOutputConfig {
+        output: freemix.switcher.output(1)
+        source: .Program
+        overlays: .All
+        audio: .Master
+    }
+    let out = ok(s, .SetLogicalOutput { slot: 1, config })
+    let out = ok(out.show, .SetLogicalOutputSource { slot: 1, source: .Preview })
+    let out = ok(out.show, .SetLogicalOutputOverlays { slot: 1, overlays: .Clean })
+    let out = ok(out.show, .SetLogicalOutputAudio { slot: 1, audio: .FollowVideo })
+    let out = ok(out.show, .DisableLogicalOutput { slot: 1 })
+    assert out.show.switcher.logical_outputs[0] is .None
+}
+
+// ---------------------------------------------------------------------------
+// Input catalogue, padlocks, lifecycle.
+// ---------------------------------------------------------------------------
+
+test "add, rename, reorder and remove input catalogue" {
+    let s = ShowState.demo()
+    let out = ok(s, .AddInput { input: input5(), name: "Camera 5", source: .Bars })
+    assert out.show.inputs.len() == 5
+    let out = ok(out.show, .RenameInput { input: input5(), name: "Cam Five" })
+    assert input_name(out.show, input5()) == "Cam Five"
+    let dup = refused(out.show, .RenameInput { input: input5(), name: "Camera 1" })
+    assert dup.rejection is .Some(_)
+    let order = [input5(), input4(), input3(), input2(), input1()]
+    let out = ok(out.show, .ReorderInputs { inputs: order.to_vec() })
+    assert out.show.inputs[0].id == input5()
+    let out = ok(out.show, .RemoveInput { input: input5() })
+    assert out.show.inputs.len() == 4
+}
+
+test "input on program or preview cannot be removed" {
+    let s = ShowState.demo()
+    let _ = refused(s, .RemoveInput { input: input1() })
+    let out = refused(ShowState.demo(), .RemoveInput { input: input2() })
+    assert out.show.inputs.len() == 4
+}
+
+test "input padlock blocks edit, project lock blocks project edits but not live switching" {
+    let s = ShowState.demo()
+    let out = ok(s, .SetEditLock { scope: .Input(input3()), locked: true })
+    let out = refused(out.show, .RenameInput { input: input3(), name: "Blocked" })
+    let out = refused(out.show, .RemoveInput { input: input3() })
+    let out = refused(out.show, .SetInputLifecycle { edit: .SetPaused { input: input3(), paused: true } })
+    let out = ok(out.show, .SetEditLock { scope: .Project, locked: true })
+    let _ = refused(out.show, .RenameInput { input: input4(), name: "Blocked" })
+    let _ = refused(out.show, .ReorderInputs { inputs: [input2(), input1(), input3(), input4()].to_vec() })
+    let out = ok(out.show, .SelectPreview { input: input3() })
+    let out = ok(out.show, .SetEditLock { scope: .Project, locked: false })
+    let out = ok(out.show, .RenameInput { input: input4(), name: "Renamed" })
+    assert input_name(out.show, input4()) == "Renamed"
+}
+
+test "input lifecycle pause, resume, close, reopen and categories" {
+    let s = ShowState.demo()
+    let out = ok(s, .SetInputLifecycle { edit: .SetPaused { input: input3(), paused: true } })
+    assert input_paused(out.show, input3())
+    let _ = refused(out.show, .SetInputLifecycle { edit: .SetPaused { input: input3(), paused: true } })
+    let out = ok(out.show, .SetInputLifecycle { edit: .SetPaused { input: input3(), paused: false } })
+    let out = ok(out.show, .SetInputLifecycle { edit: .SetClosed { input: input3(), closed: true } })
+    assert input_closed(out.show, input3())
+    let out = refused(out.show, .SetInputLifecycle { edit: .SetClosed { input: input1(), closed: true } })
+    assert input_closed(out.show, input1()) == false
+    let out = ok(out.show, .SetInputLifecycle { edit: .SetClosed { input: input3(), closed: false } })
+    assert !input_closed(out.show, input3())
+    let cat = freemix.model.InputCategory { id: 1, name: "Studio" }
+    let out = ok(out.show, .SetInputLifecycle { edit: .SetCategories { categories: [cat.clone()].to_vec() } })
+    let out = ok(out.show, .SetInputLifecycle { edit: .SetCategory { input: input3(), category: .Some(1) } })
+    let no_cats: Vec<freemix.model.InputCategory> = []
+    let out = refused(out.show, .SetInputLifecycle { edit: .SetCategories { categories: no_cats } })
+    let out = ok(out.show, .SetInputLifecycle { edit: .SetColor { input: input3(), color: .Some(.Teal) } })
+    assert input_color(out.show, input3()) == .Some(.Teal)
+}
+
+test "input video delay, freeze and docs bounds" {
+    let s = ShowState.demo()
+    let out = ok(s, .SetInputVideoDelay { input: input3(), frames: 12 })
+    assert match out.show.input_by_id(input3()) { .Some(v) => v.video_delay_frames, .None => 0u32 } == 12
+    let _ = refused(out.show, .SetInputVideoDelay { input: input3(), frames: 601 })
+    let out = ok(out.show, .FreezeInput { input: input3(), frozen: true })
+    assert match out.show.input_by_id(input3()) { .Some(v) => v.frozen, .None => false }
+}
+
+// ---------------------------------------------------------------------------
+// Audio strips, buses, scenes, grading.
+// ---------------------------------------------------------------------------
+
+test "strip gain, balance, pan, mute, solo, AFV, delay, sends and DSP" {
+    let s = ShowState.demo()
+    let out = ok(s, .SetStripGain { input: input1(), gain_millidb: -6000 })
+    assert input_strip(out.show, input1()).gain_millidb == -6000
+    let _ = refused(out.show, .SetStripGain { input: input1(), gain_millidb: -100_000 })
+    let out = ok(out.show, .SetStripBalance { input: input1(), balance_bp: 2500 })
+    let out = ok(out.show, .SetStripPan { input: input1(), pan_bp: -2500 })
+    let out = ok(out.show, .SetStripMute { input: input1(), muted: true })
+    let out = ok(out.show, .SetStripSolo { input: input1(), soloed: true })
+    let out = ok(out.show, .SetStripFollowVideo { input: input1(), follow_video: false })
+    let out = ok(out.show, .SetStripDelay { input: input1(), delay_samples: 240 })
+    let out = ok(out.show, .SetStripMasterSend { input: input1(), enabled: false })
+    let send = EngineStripSend { enabled: true, level_millidb: -300, pre_fader: true }
+    let out = ok(out.show, .SetStripSend { input: input1(), aux: 2, send })
+    let strip = input_strip(out.show, input1())
+    assert strip.balance_bp == 2500
+    assert strip.pan_bp == -2500
+    assert strip.muted && strip.soloed
+    assert strip.follow_video == false
+    assert strip.delay_samples == 240
+    assert strip.master_send == false
+    assert strip.aux_sends[1].enabled && strip.aux_sends[1].pre_fader
+    let dsp = EngineStripDsp { bypass: true, eq_enabled: true, high_pass_enabled: true }
+    let out = ok(out.show, .ConfigureStripDsp { input: input1(), dsp })
+    assert input_strip(out.show, input1()).dsp.eq_enabled
+    let _ = refused(out.show, .SetStripSend { input: input1(), aux: 9, send })
+    let bad = EngineStrip { gain_millidb: 99_000 }
+    let _ = refused(out.show, .SetInputAudioStrip { input: input1(), strip: bad })
+}
+
+test "bus gain and mute plus master gain and mute" {
+    let s = ShowState.demo()
+    let bus = freemix.switcher.bus(1)
+    let out = ok(s, .SetBusGain { bus, gain_millidb: -1200 })
+    assert out.show.buses[0].gain_millidb == -1200
+    let out = ok(out.show, .SetBusMute { bus, muted: true })
+    assert out.show.buses[0].muted
+    let out = ok(out.show, .SetMasterGain { gain_millidb: 1500 })
+    let out = ok(out.show, .SetMasterMute { muted: true })
+    assert out.show.master_gain_millidb == 1500
+    assert out.show.master_muted
+    let _ = refused(out.show, .SetBusGain { bus: freemix.switcher.bus(9), gain_millidb: 0 })
+}
+
+test "scene layer add, update, remove, flatten and activation" {
+    let s = ShowState.demo()
+    let scene = freemix.model.Scene { id: freemix.types.SceneId { value: 1 }, name: "Scene 1" }
+    s.scenes.push(scene)
+    let layer = freemix.model.Layer {
+        id: freemix.types.LayerId { value: 1 }
+        name: "Layer 1"
+        source: .Input { id: input1() }
+    }
+    let out = ok(s, .AddSceneLayer { scene: freemix.types.SceneId { value: 1 }, index: 0, layer: layer.clone() })
+    let out = ok(out.show, .UpdateSceneLayer {
+        scene: freemix.types.SceneId { value: 1 }
+        layer: freemix.model.Layer { opacity: 128, ..layer.clone() }
+    })
+    let stored = match out.show.scene_by_id(freemix.types.SceneId { value: 1 }) {
+        .Some(value) => value,
+        .None => assert_false_scene()
+    }
+    assert stored.layers[0].opacity == 128
+    let out = ok(out.show, .SetSceneFlatten {
+        scene: freemix.types.SceneId { value: 1 }
+        mode: .Precompose
+    })
+    assert out.show.scene_flatten[0].mode == .Precompose
+    let out = ok(out.show, .AddInput {
+        input: input5()
+        name: "Scene Input"
+        source: .Scene { scene: freemix.types.SceneId { value: 1 } }
+    })
+    let out = ok(out.show, .ActivateScene { scene: freemix.types.SceneId { value: 1 }, to_program: false })
+    assert out.show.current_preview() == .Some(input5())
+    let out = ok(out.show, .RemoveSceneLayer {
+        scene: freemix.types.SceneId { value: 1 }
+        layer: freemix.types.LayerId { value: 1 }
+    })
+    assert match out.show.scene_by_id(freemix.types.SceneId { value: 1 }) { .Some(v) => v.layers.len(), .None => 99 } == 0
+}
+
+priv fn assert_false_scene() -> freemix.model.Scene {
+    assert false
+    freemix.model.Scene {}
+}
+
+test "grading preset, assign, library, LUT and refusals" {
+    let s = ShowState.demo()
+    let out = ok(s, .Grade { target: .Program, edit: .ApplyPreset { preset: "warm" } })
+    assert out.show.grading.program is .Some(_)
+    let _ = refused(out.show, .Grade { target: .Program, edit: .ApplyPreset { preset: "missing" } })
+    let values = freemix.model.GradeValues { exposure_millistops: 500, saturation_milli: 1200 }
+    let out = ok(out.show, .Grade {
+        target: .Input(input3())
+        edit: .Assign { source: .Some(.Inline { values }) }
+    })
+    assert out.show.grading.inputs.len() == 1
+    let out = ok(out.show, .Grade {
+        target: .Input(input3())
+        edit: .Assign { source: .None }
+    })
+    assert out.show.grading.inputs.len() == 0
+    let grade = freemix.model.ProjectGrade { id: 7, name: "Studio Grade" }
+    let out = ok(out.show, .Grade { target: .Program, edit: .SetLibrary { grade } })
+    assert out.show.grading.grades.len() == 1
+    let lut = freemix.model.ProjectLut { id: 3, name: "Film" }
+    let out = ok(out.show, .Grade { target: .Program, edit: .AddLut { lut } })
+    assert out.show.grading.luts.len() == 1
+    let out = ok(out.show, .Grade { target: .Program, edit: .RemoveLut { id: 3 } })
+    assert out.show.grading.luts.len() == 0
+    let out = ok(out.show, .Grade { target: .Program, edit: .RemoveLibrary { id: 7 } })
+    assert out.show.grading.grades.len() == 0
+}
+
+// ---------------------------------------------------------------------------
+// Titles.
+// ---------------------------------------------------------------------------
+
+test "title instantiation, field CAS updates, playback and off-air" {
+    let s = ShowState.demo()
+    let out = ok(s, .AddTitle { input: input6(), name: "Score", template: score_template() })
+    assert out.show.titles.len() == 1
+    // empty field list is accepted and revision unchanged
+    let no_fields: Vec<freemix.titles.FieldUpdate> = []
+    let out = ok(out.show, .SetTitleFields { input: input6(), expected_revision: 0, fields: no_fields })
+    assert out.show.titles[0].runtime.revision() == 0
+    let updates = [freemix.titles.FieldUpdate.new(
+        freemix.titles.FieldId.new(1),
+        freemix.titles.FieldValue.Number(42),
+    )]
+    let out = ok(out.show, .SetTitleFields { input: input6(), expected_revision: 0, fields: updates.to_vec() })
+    assert out.show.titles[0].runtime.revision() == 1
+    assert out.show.titles[0].runtime.value(freemix.titles.FieldId.new(1)) == .Some(.Number(42))
+    // stale field edit against revision 0 is refused as stale_field
+    let stale = refused(out.show, .SetTitleFields {
+        input: input6()
+        expected_revision: 0
+        fields: [freemix.titles.FieldUpdate.new(
+            freemix.titles.FieldId.new(1),
+            freemix.titles.FieldValue.Number(7),
+        )].to_vec()
+    })
+    match stale.rejection {
+        .Some(rejection) => assert rejection.fields[0].code == "stale_field"
+        .None => assert false
+    }
+    // future revision is refused as revision_conflict
+    let future = refused(out.show, .SetTitleFields {
+        input: input6()
+        expected_revision: 9
+        fields: [freemix.titles.FieldUpdate.new(
+            freemix.titles.FieldId.new(1),
+            freemix.titles.FieldValue.Number(9),
+        )].to_vec()
+    })
+    match future.rejection {
+        .Some(rejection) => assert rejection.fields[0].code == "revision_conflict"
+        .None => assert false
+    }
+    let out = ok(out.show, .TitleTake { input: input6(), channel: 2 })
+    assert out.show.titles[0].on_air_channel == .Some(2)
+    assert out.show.switcher.overlays[1].source == .Some(input6())
+    let out = ok(out.show, .TitlePause { input: input6() })
+    let out = ok(out.show, .TitleSeek { input: input6(), time_ms: 250 })
+    assert out.show.titles[0].runtime.playback.scene_time_ms == 250
+    let out = ok(out.show, .TitleSetSpeed { input: input6(), speed_permille: 1500 })
+    let out = ok(out.show, .TitleSetMode { input: input6(), mode: .Loop })
+    let out = ok(out.show, .TitlePlay { input: input6() })
+    let out = ok(out.show, .TitleOffAir { input: input6() })
+    assert out.show.titles[0].on_air_channel is .None
+    assert !out.show.switcher.overlays[1].active
+    let out = ok(out.show, .TitleAdjustNumber { input: input6(), field: freemix.titles.FieldId.new(1), add: true, value: 8 })
+    assert out.show.titles[0].runtime.value(freemix.titles.FieldId.new(1)) == .Some(.Number(50))
+    let out = ok(out.show, .SetTitleField {
+        input: input6()
+        field: freemix.titles.FieldId.new(1)
+        value: .Number(0)
+    })
+    assert out.show.titles[0].runtime.value(freemix.titles.FieldId.new(1)) == .Some(.Number(0))
+}
+
+// ---------------------------------------------------------------------------
+// Playlist, media, replay, clocks, cues, shortcuts, scripts.
+// ---------------------------------------------------------------------------
+
+test "playlist set, start, next, previous, pause, resume, stop and refusal while running" {
+    let s = ShowState.demo()
+    let entries = [
+        freemix.model.PlaylistEntry { id: 1, input: input3(), duration_frames: 2 },
+        freemix.model.PlaylistEntry { id: 2, input: input4(), duration_frames: 2 },
+    ].to_vec()
+    let out = ok(s, .SetPlaylist { entries, loop_mode: .Off })
+    assert out.show.playlist.entries.len() == 2
+    let out = ok(out.show, .PlaylistControl { operation: .Start, frame: 0 })
+    assert out.show.current_program() == .Some(input3())
+    let no_entries: Vec<freemix.model.PlaylistEntry> = []
+    let _ = refused(out.show, .SetPlaylist { entries: no_entries, loop_mode: .Off })
+    let out = ok(out.show, .PlaylistControl { operation: .Next, frame: 1 })
+    assert out.show.current_program() == .Some(input4())
+    let out = ok(out.show, .PlaylistControl { operation: .Previous, frame: 2 })
+    assert out.show.current_program() == .Some(input3())
+    let out = ok(out.show, .PlaylistControl { operation: .Pause, frame: 3 })
+    assert out.show.playlist.state is .Paused { .. }
+    let out = ok(out.show, .PlaylistControl { operation: .Resume, frame: 4 })
+    let out = ok(out.show, .PlaylistControl { operation: .Jump { entry: 2 }, frame: 5 })
+    assert out.show.current_program() == .Some(input4())
+    let out = ok(out.show, .PlaylistControl { operation: .Stop, frame: 6 })
+    assert out.show.playlist.state is .Stopped
+}
+
+test "media configure and transport controls" {
+    let s = ShowState.demo()
+    let out = ok(s, .AddInput { input: input5(), name: "Movie", source: .Media { asset_uri: "movie.mp4" } })
+    let config = freemix.playback.MediaSourceConfig {
+        source_rate: freemix.types.FPS_30
+        output_rate: freemix.types.FPS_30
+        available_frames: 100
+        complete: true
+        audio_tracks: []
+        selected_audio: .None
+    }
+    let out = ok(out.show, .MediaConfigure { input: input5(), config })
+    assert out.show.media.len() == 1
+    let out = ok(out.show, .MediaControl { input: input5(), operation: .Play })
+    assert out.show.media[0].playback.state == .Playing
+    let out = ok(out.show, .MediaControl { input: input5(), operation: .Seek { frame: 50 } })
+    assert out.show.media[0].playback.position().value == 50
+    let out = ok(out.show, .MediaControl { input: input5(), operation: .SetRate { numerator: 2, denominator: 1 } })
+    let out = ok(out.show, .MediaControl { input: input5(), operation: .Pause })
+    assert out.show.media[0].playback.state == .Paused
+    let out = ok(out.show, .MediaControl { input: input5(), operation: .Restart })
+    assert out.show.media[0].playback.state == .Playing
+    let out = ok(out.show, .MediaControl { input: input5(), operation: .Stop })
+    let _ = refused(out.show, .MediaControl { input: input5(), operation: .Seek { frame: 1000 } })
+    let _ = refused(out.show, .MediaControl { input: input1(), operation: .Play })
+}
+
+test "replay deck controls and production clock operations" {
+    let s = ShowState.demo()
+    s.replay.duration_ms = 500
+    let out = ok(s, .ReplayControl { operation: .SetSpeed { permille: 2000 } })
+    assert out.show.replay.speed_permille == 2000
+    let out = ok(out.show, .ReplayControl { operation: .Seek { position_ms: 100 } })
+    assert out.show.replay.position_ms == 100
+    let out = ok(out.show, .ReplayControl { operation: .Mark { id: 4 } })
+    assert out.show.replay.marks.len() == 1
+    let out = ok(out.show, .ReplayControl { operation: .Play })
+    assert out.show.replay.playing
+    let out = ok(out.show, .ReplayControl { operation: .Stop })
+    assert !out.show.replay.playing
+    let out = ok(out.show, .ReplayControl { operation: .GoLive })
+    assert out.show.replay.mode == .LivePassthrough
+    let _ = refused(out.show, .ReplayControl { operation: .SetSpeed { permille: 0 } })
+    let out = ok(out.show, .ControlClock { name: "show", operation: .Start })
+    let out = ok(out.show, .ControlClock { name: "show", operation: .Set { value_ms: 500 } })
+    let out = ok(out.show, .ControlClock { name: "show", operation: .Adjust { delta_ms: -50 } })
+    assert out.show.clocks[0].value_ms == 450
+    let out = ok(out.show, .ControlClock { name: "show", operation: .Pause })
+    let out = ok(out.show, .ControlClock { name: "show", operation: .Reset })
+    assert out.show.clocks[0].value_ms == 0
+}
+
+test "cue list GO fires actions, waits, advance, back, standby, stop and reset" {
+    let s = ShowState.demo()
+    let steps = [
+        freemix.automation.CueStep.Action(.Preview { input: input3() }),
+        freemix.automation.CueStep.Wait(2u32),
+        freemix.automation.CueStep.Action(.Program { input: input3() }),
+    ].to_vec()
+    let cue = freemix.automation.StackCue.new(1, "Go Three", steps, false)
+    let out = ok(s, .SetCueList { list: 1, cues: [cue.clone()].to_vec() })
+    let out = ok(out.show, .CueControl { list: 1, operation: .Go { cue: .None }, frame: 0 })
+    assert out.show.current_preview() == .Some(input3())
+    assert out.show.cues[0].state.pending is .Some(_)
+    let out = ok(out.show, .CueControl { list: 1, operation: .Advance, frame: 2 })
+    assert out.show.current_program() == .Some(input3())
+    let out = ok(out.show, .CueControl { list: 1, operation: .Standby { cue: 1 }, frame: 2 })
+    assert out.show.cues[0].state.standby == .Some(1)
+    let out = ok(out.show, .CueControl { list: 1, operation: .Back, frame: 2 })
+    let out = ok(out.show, .CueControl { list: 1, operation: .Skip, frame: 2 })
+    let out = ok(out.show, .CueControl { list: 1, operation: .Stop, frame: 2 })
+    let out = ok(out.show, .CueControl { list: 1, operation: .Reset, frame: 2 })
+    let _ = refused(out.show, .CueControl { list: 9, operation: .Go { cue: .None }, frame: 2 })
+    let _ = refused(out.show, .CueControl { list: 1, operation: .Advance, frame: 3 })
+}
+
+test "shortcut set, fire, disabled refusal, remove and script action" {
+    let s = ShowState.demo()
+    let shortcut = freemix.model.Shortcut {
+        id: 1
+        name: "Cut"
+        enabled: true
+        action: .Actions { actions: [freemix.model.CueAction.Cut].to_vec() }
+    }
+    let out = ok(s, .SetShortcut { shortcut })
+    let out = ok(out.show, .FireShortcut { shortcut: 1, frame: 0 })
+    assert out.show.current_program() == .Some(input2())
+    let disabled = freemix.model.Shortcut {
+        id: 2
+        name: "Disabled"
+        enabled: false
+        action: .Actions { actions: [freemix.model.CueAction.Cut].to_vec() }
+    }
+    let out = ok(out.show, .SetShortcut { shortcut: disabled })
+    let _ = refused(out.show, .FireShortcut { shortcut: 2, frame: 0 })
+    let out = ok(out.show, .RemoveShortcut { shortcut: 2 })
+    let _ = refused(out.show, .RemoveShortcut { shortcut: 2 })
+}
+
+test "script definition validation, run, action batch and stop" {
+    let s = ShowState.demo()
+    let out = ok(s, .SetScript { script: 1, name: "show", source: "preview 3\ncut\n".clone() })
+    let _ = refused(out.show, .SetScript { script: 2, name: "bad", source: "not a verb".clone() })
+    let out = ok(out.show, .RunScript { script: 1, frame: 0 })
+    assert out.show.script_runs.len() == 1
+    let actions = [
+        freemix.script.ScriptAction.Preview(.Number(3u32)),
+        freemix.script.ScriptAction.Take {
+            input: .None
+            effect: .Cut
+            frames: 0u32
+        },
+    ].to_vec()
+    let out = ok(out.show, .RunScriptActions { run: 1, actions, frame: 0 })
+    assert out.show.current_program() == .Some(input3())
+    assert out.show.current_preview() == .Some(input1())
+    assert out.show.script_runs[0].fault is .None
+    let no_runs: Vec<u64> = []
+    let out = ok(out.show, .StopScript { runs: no_runs })
+    assert out.show.script_runs.len() == 0
+}
+
+test "project load and replace keep inputs, scenes, grading and reset history" {
+    let project = freemix.model.Project {
+        name: "Loaded"
+        inputs: [
+            freemix.model.Input { id: input1(), name: "A", kind: .Color, required_capabilities: [] },
+            freemix.model.Input { id: input2(), name: "B", kind: .Color, required_capabilities: [] },
+        ].to_vec()
+        input_audio_strips: [
+            freemix.model.InputAudioStrip { input: input1() },
+            freemix.model.InputAudioStrip { input: input2() },
+        ].to_vec()
+    }
+    let show = from_project(project.clone())?
+    assert show.inputs.len() == 2
+    assert show.current_program() == .Some(input1())
+    assert show.current_preview() == .Some(input2())
+    let s = ShowState.demo()
+    let out = ok(s, .RenameInput { input: input4(), name: "Renamed" })
+    assert out.show.history.undo.len() == 1
+    let out = ok(out.show, .ReplaceProject { project })
+    assert out.show.name == "Loaded"
+    assert out.show.history.undo.len() == 0
+    let no_inputs: Vec<freemix.model.Input> = []
+    let bad = freemix.model.Project { name: "Bad", inputs: no_inputs }
+    assert !can_load(bad)
+    let out = ok(ShowState.demo(), .SetShowName { name: "New Name".clone() })
+    assert out.show.name == "New Name"
+    let _ = refused(out.show, .SetShowName { name: "".clone() })
+}

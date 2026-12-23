@@ -1,0 +1,445 @@
+namespace freemix.automation
+
+priv fn tc_input(v: u64) -> freemix.types.InputId {
+    freemix.types.InputId { value: v }
+}
+
+priv fn tc_bus(v: u64) -> freemix.types.BusId {
+    freemix.types.BusId { value: v }
+}
+
+priv fn tc_intent(v: i64) -> Intent {
+    Intent.discrete(Action.Custom { id: 1, value: v }, .None, 0)
+}
+
+priv fn tc_flags() -> ConditionContext {
+    ConditionContext.new()
+}
+
+priv fn tc_is_input(opt: Option<ResolvedTarget>, value: u64) -> bool {
+    match opt {
+        .Some(.Input(id)) => id.value == value
+        _ => false
+    }
+}
+
+priv fn tc_is_bus(opt: Option<ResolvedTarget>, value: u64) -> bool {
+    match opt {
+        .Some(.Bus(id)) => id.value == value
+        _ => false
+    }
+}
+
+priv fn tc_is_no_target(opt: Option<ResolvedTarget>) -> bool {
+    match opt {
+        .Some(.None) => true
+        _ => false
+    }
+}
+
+test "schedule once timer and cancel" {
+    let s = ScheduleSet.new()
+    s.start_timer("once", 1000, 100, tc_intent(7))?
+    assert s.contains("once")
+    assert s.len() == 1
+    assert s.poll(1050).len() == 0
+    let fired = s.poll(1100)
+    assert fired.len() == 1
+    assert fired[0].id == "once"
+    assert fired[0].occurrence_ms == 1100
+    assert fired[0].observed_at_ms == 1100
+    assert fired[0].missed_occurrences == 0
+    assert fired[0].intent.action == Action.Custom { id: 1, value: 7 }
+    assert s.is_empty()
+    s.start_timer("c", 0, 50, tc_intent(1))?
+    assert s.cancel("c") is .Some(_)
+    assert s.poll(100).len() == 0
+    let dup = try { s.schedule_at("x", 0, .Once, tc_intent(1))?; s.schedule_at("x", 5, .Once, tc_intent(2))?; false }
+        catch { ScheduleError.DuplicateId { .. } => true, _ => false }
+    assert dup
+    let zero = try { s.schedule_at("z", 0, .Every { interval_ms: 0 }, tc_intent(1))?; false }
+        catch { ScheduleError.ZeroInterval => true, _ => false }
+    assert zero
+    let overflow = try { s.start_timer("o", 0xFFFF_FFFF_FFFF_FFFF, 1, tc_intent(1))?; false }
+        catch { ScheduleError.TimestampOverflow => true, _ => false }
+    assert overflow
+}
+
+test "schedule repeating anchored with missed occurrences" {
+    let s = ScheduleSet.new()
+    s.schedule_at("every", 0, .Every { interval_ms: 50 }, tc_intent(3))?
+    assert s.contains("every")
+    let fired = s.poll(130)
+    assert fired.len() == 1
+    assert fired[0].occurrence_ms == 0
+    assert fired[0].observed_at_ms == 130
+    assert fired[0].missed_occurrences == 2
+    assert s.contains("every")
+    assert s.poll(149).len() == 0
+    let second = s.poll(150)
+    assert second.len() == 1
+    assert second[0].occurrence_ms == 150
+    assert second[0].missed_occurrences == 0
+    assert s.cancel("every") is .Some(_)
+    assert s.cancel("missing") is .None
+}
+
+test "trigger engine filters delays cooldown and conditions" {
+    let e = TriggerEngine.new()
+    let filter = EventFilter.new("manual")
+    filter.source = .Some("panel")
+    filter.conditions.push(Condition.exists("armed"))
+    let trigger = TriggerDef {
+        id: "t1"
+        filter
+        delay_ms: 10
+        cooldown_ms: 100
+        conditions: [Condition.greater_than("level", 5)]
+        intents: [tc_intent(11)]
+    }
+    e.insert(trigger)?
+    let event = AutomationEvent.new("manual", 1000)
+    event.set_source("panel")
+    event.set_field("armed", Value.Bool(true))
+    let ids = e.ingest(event)?
+    assert ids.len() == 1
+    assert e.pending_len() == 1
+    assert e.poll(1005, tc_flags()).len() == 0
+    // Condition is evaluated against state at poll time.
+    assert e.poll(1010, tc_flags()).len() == 0
+    let event2 = AutomationEvent.new("manual", 1100)
+    event2.set_source("panel")
+    event2.set_field("armed", Value.Bool(true))
+    let ids2 = e.ingest(event2)?
+    assert ids2.len() == 1
+    let state = tc_flags()
+    state.set("level", Value.Number(9))
+    let fires = e.poll(1110, state.clone())
+    assert fires.len() == 1
+    assert fires[0].trigger_id == "t1"
+    assert fires[0].event_timestamp_ms == 1100
+    assert fires[0].scheduled_for_ms == 1110
+    assert fires[0].observed_at_ms == 1110
+    assert fires[0].intents[0].action == Action.Custom { id: 1, value: 11 }
+    // Cooldown compares event timestamps against last accepted ingest.
+    let early = AutomationEvent.new("manual", 1120)
+    early.set_source("panel")
+    early.set_field("armed", Value.Bool(true))
+    assert e.ingest(early)?.len() == 0
+    let late = AutomationEvent.new("manual", 1200)
+    late.set_source("panel")
+    late.set_field("armed", Value.Bool(true))
+    assert e.ingest(late)?.len() == 1
+    // cancel trigger drops armed delayed actions
+    assert e.cancel_trigger("t1") == 1
+    assert e.pending_len() == 0
+    assert e.remove("t1")
+    assert !e.remove("t1")
+    assert e.registered_len() == 0
+    let dup = try {
+        e.insert(TriggerDef {
+            id: "x", filter: EventFilter.new("k"), delay_ms: 0, cooldown_ms: 0,
+            conditions: [], intents: [tc_intent(1)]
+        })?
+        e.insert(TriggerDef {
+            id: "x", filter: EventFilter.new("k"), delay_ms: 0, cooldown_ms: 0,
+            conditions: [], intents: [tc_intent(1)]
+        })?
+        false
+    } catch { TriggerError.DuplicateId { .. } => true, _ => false }
+    assert dup
+}
+
+test "trigger engine poll budget defers excess actions" {
+    let e = TriggerEngine.new()
+    e.insert(TriggerDef {
+        id: "a", filter: EventFilter.new("tick"), delay_ms: 0, cooldown_ms: 0,
+        conditions: [], intents: [tc_intent(1)]
+    })?
+    e.insert(TriggerDef {
+        id: "b", filter: EventFilter.new("tick"), delay_ms: 0, cooldown_ms: 0,
+        conditions: [], intents: [tc_intent(2)]
+    })?
+    let event = AutomationEvent.new("tick", 0)
+    assert e.ingest(event)?.len() == 2
+    let first = e.poll_budgeted(0, tc_flags(), 1)
+    assert first.fires.len() == 1
+    assert first.dispatched_actions == 1
+    assert first.deferred_triggers == 1
+    assert first.fires[0].trigger_id == "a"
+    let second = e.poll_budgeted(0, tc_flags(), 1)
+    assert second.fires.len() == 1
+    assert second.fires[0].trigger_id == "b"
+    assert second.deferred_triggers == 0
+}
+
+test "trigger kind matches shortcut midi osc timer input manual" {
+    let shortcut = TriggerKind.Shortcut { key: "F1", modifiers: Modifiers.control(), scope: "live" }
+    assert shortcut.matches(.Shortcut { key: "F1", modifiers: Modifiers.control(), scope: "live", at_ms: 5 })
+    assert !shortcut.matches(.Shortcut { key: "F1", modifiers: Modifiers.none(), scope: "live", at_ms: 5 })
+    assert !shortcut.matches(.Shortcut { key: "F1", modifiers: Modifiers.control(), scope: "other", at_ms: 5 })
+    let note = TriggerKind.MidiNote { channel: 0, note: 60, min_velocity: 64 }
+    assert note.matches(.Midi { message: .NoteOn { channel: MidiChannel { index: 0 }, note: 60, velocity: 100 }, at_ms: 1 })
+    assert !note.matches(.Midi { message: .NoteOn { channel: MidiChannel { index: 0 }, note: 60, velocity: 20 }, at_ms: 1 })
+    assert !note.matches(.Midi { message: .NoteOn { channel: MidiChannel { index: 1 }, note: 60, velocity: 100 }, at_ms: 1 })
+    let cc = TriggerKind.MidiControl { channel: 1, controller: 7, min_value: 64, max_value: 127 }
+    assert cc.matches(.Midi { message: .ControlChange { channel: MidiChannel { index: 1 }, controller: 7, value: 80 }, at_ms: 1 })
+    assert !cc.matches(.Midi { message: .ControlChange { channel: MidiChannel { index: 1 }, controller: 7, value: 10 }, at_ms: 1 })
+    let program = TriggerKind.MidiProgram { channel: 2, program: 5 }
+    assert program.matches(.Midi { message: .ProgramChange { channel: MidiChannel { index: 2 }, program: 5 }, at_ms: 1 })
+    let osc = TriggerKind.Osc { address_pattern: "/cam/*", arg_count: 1, first_tag: 'i' }
+    let packet = OscPacket.Message(OscMessage.new("/cam/1", [OscArg.Int(9)]))
+    assert osc.matches(.Osc { packet, at_ms: 8 })
+    let osc_any = TriggerKind.Osc { address_pattern: "/cam/*", arg_count: -1, first_tag: 0 }
+    assert osc_any.matches(.Osc { packet: OscPacket.Message(OscMessage.new("/cam/2", [OscArg.Float(0.5), OscArg.True])), at_ms: 9 })
+    let timer = TriggerKind.Timer { schedule_id: "sched" }
+    assert timer.matches(.Timer { schedule_id: "sched", at_ms: 10 })
+    assert !timer.matches(.Timer { schedule_id: "other", at_ms: 10 })
+    let state = TriggerKind.InputState { input: tc_input(1), state: .Program, active: true }
+    assert state.matches(.Input { input: tc_input(1), program: true, preview: false, overlay: false, at_ms: 1 })
+    assert !state.matches(.Input { input: tc_input(1), program: false, preview: true, overlay: false, at_ms: 1 })
+    let overlay = TriggerKind.InputState { input: tc_input(1), state: .Overlay, active: false }
+    assert overlay.matches(.Input { input: tc_input(1), program: true, preview: true, overlay: false, at_ms: 1 })
+    let manual = TriggerKind.Manual { button_id: "go" }
+    assert manual.matches(.Manual { button_id: "go", at_ms: 20 })
+    assert !manual.matches(.Manual { button_id: "stop", at_ms: 20 })
+    assert TriggerInput.at_ms(.Manual { button_id: "go", at_ms: 77 }) == 77
+}
+
+test "target resolution from context snapshot" {
+    let ctx = ContextSnapshot.empty(500)
+    ctx.set_program(tc_input(1))
+    ctx.set_preview(tc_input(2))
+    ctx.push_overlay(tc_input(3))
+    ctx.push_roster(tc_input(7))
+    ctx.push_roster(tc_input(8))
+    let clock = ctx.clone()
+    clock.trigger_source = .Some(tc_input(4))
+    assert tc_is_input(TargetRef.FixedInput(tc_input(1)).resolve(ctx), 1)
+    assert tc_is_bus(TargetRef.FixedBus(tc_bus(2)).resolve(ctx), 2)
+    assert tc_is_input(TargetRef.ProgramInput.resolve(ctx), 1)
+    assert tc_is_input(TargetRef.PreviewInput.resolve(ctx), 2)
+    assert tc_is_input(TargetRef.ActiveOverlay { slot: 0 }.resolve(ctx), 3)
+    assert TargetRef.ActiveOverlay { slot: 1 }.resolve(ctx) is .None
+    assert tc_is_input(TargetRef.RosterSlot { slot: 1 }.resolve(ctx), 7)
+    assert tc_is_input(TargetRef.RosterSlot { slot: 2 }.resolve(ctx), 8)
+    assert TargetRef.RosterSlot { slot: 0 }.resolve(ctx) is .None
+    assert TargetRef.RosterSlot { slot: 3 }.resolve(ctx) is .None
+    assert TargetRef.TriggerSource.resolve(ctx) is .None
+    assert tc_is_input(TargetRef.TriggerSource.resolve(clock), 4)
+    assert tc_is_no_target(TargetRef.NoTarget.resolve(ctx))
+    assert ActionKind.Program.compile(.Input(tc_input(1))) == .Some(Action.Program { input: tc_input(1) })
+    assert ActionKind.Program.compile(.Bus(tc_bus(1))) is .None
+    assert ActionKind.Gain { gain_millidb: -600 }.compile(.Bus(tc_bus(2))) == .Some(Action.AudioGain { bus: tc_bus(2), gain_millidb: -600 })
+    assert ActionKind.CueBack.compile(.None) == .Some(Action.CueBack)
+}
+
+priv fn tc_standard_context(now: u64) -> ContextSnapshot {
+    let ctx = ContextSnapshot.empty(now)
+    ctx.set_program(tc_input(1))
+    ctx.set_preview(tc_input(2))
+    ctx
+}
+
+test "macro controller executes steps resolves targets and delays" {
+    let c = MacroController.standard()
+    let steps: Vec<MacroStep> = [
+        .Act { kind: .Program, target: .ProgramInput, delay_ms: 0 },
+        .Act { kind: .Gain { gain_millidb: -600 }, target: .FixedBus(tc_bus(4)), delay_ms: 0 },
+        .Wait { ms: 50 },
+        .Act { kind: .Program, target: .ProgramInput, delay_ms: 0 },
+        .Act { kind: .Preview, target: .PreviewInput, delay_ms: 20 }
+    ]
+    c.insert(MacroDef.new("go", ConditionExpr.always(true), steps))?
+    assert c.is_installed("go")
+    let ctx = tc_standard_context(0)
+    let run = c.start("go", 0, ctx)?
+    assert c.active_runs() == 1
+    let first = c.poll(0, tc_standard_context(0))?
+    assert first.intents.len() == 2
+    assert first.intents[0].macro_id == "go"
+    assert first.intents[0].intent.action == Action.Program { input: tc_input(1) }
+    assert first.intents[0].intent.target == .Input(tc_input(1))
+    assert first.intents[0].intent.logical_ms == 0
+    assert first.intents[1].intent.action == Action.AudioGain { bus: tc_bus(4), gain_millidb: -600 }
+    assert first.finished.len() == 0
+    assert c.active_runs() == 1
+    assert c.poll(40, tc_standard_context(40))?.intents.len() == 0
+    // Change program before the wait ends: dynamic target binds from this snapshot.
+    let later = ContextSnapshot.empty(50)
+    later.set_program(tc_input(9))
+    later.set_preview(tc_input(2))
+    let second = c.poll(50, later)?
+    assert second.intents.len() == 1
+    assert second.intents[0].intent.action == Action.Program { input: tc_input(9) }
+    assert second.intents[0].intent.logical_ms == 50
+    assert second.finished.len() == 1
+    match second.finished[0].outcome.clone() {
+        .Completed => assert true
+        _ => assert false
+    }
+    assert c.pending_len() == 1
+    assert c.active_runs() == 0
+    assert c.poll(60, tc_standard_context(60))?.intents.len() == 0
+    let third = c.poll(70, tc_standard_context(70))?
+    assert third.intents.len() == 1
+    assert third.intents[0].intent.action == Action.Preview { input: tc_input(2) }
+    assert third.intents[0].intent.logical_ms == 70
+    assert c.pending_len() == 0
+    assert c.is_active(run.value) == false
+}
+
+test "macro controller per tick intent and step budgets" {
+    let limits = ControllerLimits {
+        max_intents_per_tick: 2
+        max_steps_per_tick: 4
+        max_call_depth: 4
+        max_concurrent_runs: 4
+    }
+    let c = MacroController.new(limits)
+    c.insert(MacroDef.new("burst", ConditionExpr.always(true), [
+        .Act { kind: .Program, target: .FixedInput(tc_input(1)), delay_ms: 0 },
+        .Act { kind: .Program, target: .FixedInput(tc_input(2)), delay_ms: 0 },
+        .Act { kind: .Program, target: .FixedInput(tc_input(3)), delay_ms: 0 }
+    ]))?
+    let run = c.start("burst", 0, ContextSnapshot.empty(0))?
+    let first = c.poll(0, ContextSnapshot.empty(0))?
+    assert first.intents.len() == 2
+    assert first.steps_executed == 2
+    assert c.active_runs() == 1
+    let second = c.poll(1, ContextSnapshot.empty(1))?
+    assert second.intents.len() == 1
+    assert second.intents[0].intent.action == Action.Program { input: tc_input(3) }
+    match second.finished[0].outcome.clone() {
+        .Completed => assert true
+        _ => assert false
+    }
+    // A macro with only a Goto loop is bounded by the step budget per tick.
+    c.insert(MacroDef.new("spin", ConditionExpr.always(true), [.Goto { step: 0 }]))?
+    let spin = c.start("spin", 2, ContextSnapshot.empty(2))?
+    let spun = c.poll(2, ContextSnapshot.empty(2))?
+    assert spun.intents.len() == 0
+    assert spun.steps_executed == 4
+    assert c.is_active(spin.value)
+    assert c.disarm() == 1
+    assert c.active_runs() == 0
+}
+
+test "macro controller branch goto call depth and missing macro" {
+    let limits = ControllerLimits {
+        max_intents_per_tick: 16
+        max_steps_per_tick: 64
+        max_call_depth: 4
+        max_concurrent_runs: 8
+    }
+    let c = MacroController.new(limits)
+    let branch_cond = ConditionExpr.test(Condition.exists("flag"))
+    c.insert(MacroDef.new("branch", ConditionExpr.always(true), [
+        .BranchIf { condition: branch_cond, step: 2 },
+        .Act { kind: .Record { on: true }, target: .NoTarget, delay_ms: 0 },
+        .Act { kind: .Record { on: false }, target: .NoTarget, delay_ms: 0 }
+    ]))?
+    let ctx = ContextSnapshot.empty(0)
+    ctx.set_flag("flag", Value.Bool(true))
+    c.start("branch", 0, ctx)?
+    let out = c.poll(0, ctx)?
+    assert out.intents.len() == 1
+    assert out.intents[0].intent.action == Action.Record { on: false }
+    c.insert(MacroDef.new("self", ConditionExpr.always(true), [.Call { macro_id: "self" }]))?
+    c.start("self", 1, ContextSnapshot.empty(1))?
+    let rec = c.poll(1, ContextSnapshot.empty(1))?
+    assert rec.intents.len() == 0
+    match rec.finished[0].outcome.clone() {
+        .Failed { reason } => assert reason == "call depth exceeded"
+        _ => assert false
+    }
+    c.insert(MacroDef.new("missing", ConditionExpr.always(true), [.Call { macro_id: "nope" }]))?
+    c.start("missing", 2, ContextSnapshot.empty(2))?
+    let miss = c.poll(2, ContextSnapshot.empty(2))?
+    match miss.finished[0].outcome.clone() {
+        .Failed { reason } => assert reason == "missing macro"
+        _ => assert false
+    }
+    // A chain of calls completes normally.
+    c.insert(MacroDef.new("leaf", ConditionExpr.always(true), [
+        .Act { kind: .Record { on: true }, target: .NoTarget, delay_ms: 0 }
+    ]))?
+    c.insert(MacroDef.new("root", ConditionExpr.always(true), [.Call { macro_id: "leaf" }]))?
+    c.start("root", 3, ContextSnapshot.empty(3))?
+    let chained = c.poll(3, ContextSnapshot.empty(3))?
+    assert chained.intents.len() == 1
+    match chained.finished[0].outcome.clone() {
+        .Completed => assert true
+        _ => assert false
+    }
+}
+
+test "macro controller cancel revoke precondition and unresolved target" {
+    let c = MacroController.standard()
+    c.insert(MacroDef.new("delayed", ConditionExpr.always(true), [
+        .Act { kind: .Record { on: true }, target: .NoTarget, delay_ms: 100 }
+    ]))?
+    let run = c.start("delayed", 0, ContextSnapshot.empty(0))?
+    let out = c.poll(0, ContextSnapshot.empty(0))?
+    assert out.intents.len() == 0
+    assert c.pending_len() == 1
+    assert c.cancel_run(run.value)
+    assert c.pending_len() == 0
+    assert c.poll(100, ContextSnapshot.empty(100))?.intents.len() == 0
+    // revoke cancels active runs and pending steps of the macro.
+    c.insert(MacroDef.new("waiting", ConditionExpr.always(true), [
+        .Wait { ms: 100 },
+        .Act { kind: .Record { on: true }, target: .NoTarget, delay_ms: 0 }
+    ]))?
+    c.start("waiting", 100, ContextSnapshot.empty(100))?
+    assert c.poll(100, ContextSnapshot.empty(100))?.intents.len() == 0
+    assert c.active_runs() == 1
+    assert c.revoke_macro("waiting") == 1
+    assert c.active_runs() == 0
+    assert !c.is_installed("waiting")
+    assert c.poll(300, ContextSnapshot.empty(300))?.intents.len() == 0
+    // Revoking a macro cancels pending delayed actions of a finished run too.
+    c.insert(MacroDef.new("late", ConditionExpr.always(true), [
+        .Act { kind: .Record { on: true }, target: .NoTarget, delay_ms: 100 }
+    ]))?
+    let _ = c.start("late", 300, ContextSnapshot.empty(300))?
+    assert c.poll(300, ContextSnapshot.empty(300))?.intents.len() == 0
+    assert c.pending_len() == 1
+    assert c.revoke_macro("late") == 0
+    assert c.pending_len() == 0
+    assert c.poll(400, ContextSnapshot.empty(400))?.intents.len() == 0
+    // Preconditions gate start.
+    c.insert(MacroDef.new("gated", ConditionExpr.test(Condition.exists("ready")), [
+        .Act { kind: .Record { on: true }, target: .NoTarget, delay_ms: 0 }
+    ]))?
+    let refused = try { let _ = c.start("gated", 400, ContextSnapshot.empty(400))?; false }
+        catch { MacroError.PreconditionFailed { .. } => true, _ => false }
+    assert refused
+    let ready = ContextSnapshot.empty(400)
+    ready.set_flag("ready", Value.Bool(true))
+    let _ = c.start("gated", 400, ready)?
+    let gated_out = c.poll(400, ContextSnapshot.empty(400))?
+    assert gated_out.intents.len() == 1
+    // Unresolved dynamic target fails the run cleanly.
+    c.insert(MacroDef.new("unresolved", ConditionExpr.always(true), [
+        .Act { kind: .Program, target: .ProgramInput, delay_ms: 0 }
+    ]))?
+    c.start("unresolved", 401, ContextSnapshot.empty(401))?
+    let failed = c.poll(401, ContextSnapshot.empty(401))?
+    assert failed.intents.len() == 0
+    match failed.finished[0].outcome.clone() {
+        .Failed { reason } => assert reason == "unresolved target"
+        _ => assert false
+    }
+    // Clock regression is refused.
+    let regressed = try { let _ = c.poll(350, ContextSnapshot.empty(350))?; false }
+        catch { MacroError.ClockRegression { .. } => true, _ => false }
+    assert regressed
+    // Invalid macros are refused.
+    let empty = try { c.insert(MacroDef.new("", ConditionExpr.always(true), [.Wait { ms: 1 }]))?; false }
+        catch { MacroError.EmptyId => true, _ => false }
+    assert empty
+    let bad_step = try { c.insert(MacroDef.new("bad", ConditionExpr.always(true), [.Goto { step: 9 }]))?; false }
+        catch { MacroError.InvalidStep { .. } => true, _ => false }
+    assert bad_step
+}

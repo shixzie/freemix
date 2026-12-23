@@ -1,0 +1,1077 @@
+namespace freemix.script
+
+@derive(Copy, Eq, Show)
+priv enum Flow {
+    Next,
+    Stop,
+    /// A `wait` of this many frames suspended the run; every block on the
+    /// way out recorded where it stood in `Machine.path`.
+    Wait(u32),
+}
+
+priv struct Machine {
+    limits: Limits,
+    variables: Vec<(str, ScriptValue)>,
+    instructions: u32,
+    actions: u32,
+    waits: u32,
+    wait_frames: u32,
+    /// The path to a `wait` being unwound, innermost first.
+    path: Vec<ResumePoint>,
+    /// The branch of the statement being unwound, set before it returns
+    /// `Flow.Wait`.
+    branch: u64,
+}
+
+priv fn runtime(at: Span, message: str) -> ScriptFailure {
+    ScriptFailure.new(FailureKind.Runtime, at, message)
+}
+
+priv fn mismatch() -> ScriptFailure {
+    runtime(
+        Span.new(1, 1),
+        "the saved run does not match the script's source",
+    )
+}
+
+/// Runs `program`: every statement in order until the end, a `stop`, a
+/// `wait` (the report then holds the suspension to `resume`), or the first
+/// failure. Actions the host accepted before a failure stay accepted.
+pub fn run(program: Program, limits: Limits) -> ScriptReport needs { ScriptHost } {
+    let machine = Machine.new(limits)
+    let flow = machine.block(program.statements.view_of(), 0u64)
+    finish_report(machine, flow)
+}
+
+/// Resumes a run of `program` suspended at a `wait` in `suspended`: the run
+/// continues right after that `wait`, with its variables and budget use,
+/// reading the host as it is now. A state that does not fit `program` under
+/// `limits` fails with a runtime error at line 1.
+pub fn resume(
+    program: Program,
+    suspended: Suspended,
+    limits: Limits,
+) -> ScriptReport needs { ScriptHost } {
+    let machine = Machine.new(limits)
+    if !program.accepts(suspended, limits) {
+        return finish_report(machine, Result.Err(mismatch()))
+    }
+    machine.variables = suspended.variables.clone()
+    machine.instructions = suspended.instructions
+    machine.actions = suspended.actions
+    machine.waits = suspended.waits
+    machine.wait_frames = suspended.wait_frames
+    let flow = machine.resume_block(program.statements.view_of(), suspended.path.view_of())
+    finish_report(machine, flow)
+}
+
+/// Parses and runs `source`: a syntax error is reported like a run failure,
+/// with no instructions used.
+pub fn run_source(source: str, limits: Limits) -> ScriptReport needs { ScriptHost } {
+    match parse(source) {
+        .Ok(program) => run(program, limits),
+        .Err(failure) => ScriptReport {
+            actions: 0u32,
+            instructions: 0u32,
+            failure: Option.Some(failure),
+            suspension: Option.None,
+        },
+    }
+}
+
+/// Whether `path` leads through `statements` to a `wait`.
+priv fn path_is_valid(statements: [Statement], path: [ResumePoint]) -> bool {
+    if path.len() == 0 { return false }
+    let point = path[0].clone()
+    let rest = path[1..path.len()]
+    let index = point.statement.to_u64()
+    if index >= statements.len() { return false }
+    match statements[index].kind {
+        .Wait { .. } => rest.len() == 0 && point.branch == 0u64,
+        .If { arms, otherwise } => {
+            if rest.len() == 0 { return false }
+            if point.branch < arms.len() {
+                path_is_valid(arms[point.branch].2.view_of(), rest)
+            } else if point.branch == arms.len() {
+                path_is_valid(otherwise.view_of(), rest)
+            } else {
+                false
+            }
+        }
+        .Repeat { body, .. } => {
+            rest.len() > 0 && point.branch <= std.i64.MAX.to_u64()
+                && path_is_valid(body.view_of(), rest)
+        }
+        .While { body, .. } => {
+            rest.len() > 0 && point.branch == 0u64 && path_is_valid(body.view_of(), rest)
+        }
+        _ => false,
+    }
+}
+
+/// The `wait` statement `path` leads to through `statements`, if valid.
+priv fn wait_at_path(statements: [Statement], path: [ResumePoint]) -> Option<Span> {
+    if !path_is_valid(statements, path) { return Option.None }
+    wait_at_step(statements, path, 0u64)
+}
+
+priv fn wait_at_step(block: [Statement], path: [ResumePoint], pos: u64) -> Option<Span> {
+    if pos >= path.len() { return Option.None }
+    let point = path[pos].clone()
+    let index = point.statement.to_u64()
+    if index >= block.len() { return Option.None }
+    let at = block[index].at
+    if pos + 1u64 == path.len() {
+        return Option.Some(at)
+    }
+    let rest = path[pos + 1u64..path.len()]
+    match block[index].kind {
+        .If { arms, otherwise } => {
+            if point.branch < arms.len() {
+                wait_at_step(arms[point.branch].2.view_of(), rest, 0u64)
+            } else {
+                wait_at_step(otherwise.view_of(), rest, 0u64)
+            }
+        }
+        .Repeat { body, .. } | .While { body, .. } => {
+            wait_at_step(body.view_of(), rest, 0u64)
+        }
+        _ => Option.None,
+    }
+}
+
+/// Where the `wait` a run in `suspended` stopped at is written, or `None`.
+pub fn Program.wait_at(program: Program, suspended: Suspended) -> Option<Span> {
+    wait_at_path(program.statements.view_of(), suspended.path.view_of())
+}
+
+/// Whether `suspended` is a state a run of this program under `limits` can
+/// stop in.
+pub fn Program.accepts(program: Program, suspended: Suspended, limits: Limits) -> bool {
+    if !path_is_valid(program.statements.view_of(), suspended.path.view_of()) {
+        return false
+    }
+    let variables = suspended.variables
+    if variables.len() > limits.variables.to_u64() { return false }
+    let i: u64 = 0
+    while i < variables.len() {
+        let pair = variables[i].clone()
+        let name = pair.0
+        let value = pair.1
+        if !is_identifier(name) || is_reserved(name) { return false }
+        let j: u64 = 0
+        while j < i {
+            if variables[j].0 == name { return false }
+            j += 1u64
+        }
+        match value {
+            .Str(text) => {
+                if text.len() > limits.string_bytes.to_u64() { return false }
+            }
+            .Int(_) | .Bool(_) => {}
+        }
+        i += 1u64
+    }
+    suspended.instructions <= limits.instructions
+        && suspended.actions <= limits.actions
+        && suspended.waits >= 1u32 && suspended.waits <= limits.waits
+        && suspended.wait_frames >= 1u32 && suspended.wait_frames <= limits.wait_frames
+}
+
+priv fn Machine.new(limits: Limits) -> Machine {
+    Machine {
+        limits,
+        variables: [],
+        instructions: 0u32,
+        actions: 0u32,
+        waits: 0u32,
+        wait_frames: 0u32,
+        path: [],
+        branch: 0u64,
+    }
+}
+
+priv fn finish_report(m: Machine, flow: Result<Flow, ScriptFailure>) -> ScriptReport {
+    match flow {
+        .Err(failure) => ScriptReport {
+            actions: m.actions,
+            instructions: m.instructions,
+            failure: Option.Some(failure.clone()),
+            suspension: Option.None,
+        },
+        .Ok(flow) => match flow {
+            .Wait(frames) => {
+                let path = m.path.clone()
+                path.reverse()
+                ScriptReport {
+                    actions: m.actions,
+                    instructions: m.instructions,
+                    failure: Option.None,
+                    suspension: Option.Some(Suspension {
+                        frames,
+                        state: Suspended {
+                            path,
+                            variables: m.variables.clone(),
+                            instructions: m.instructions,
+                            actions: m.actions,
+                            waits: m.waits,
+                            wait_frames: m.wait_frames,
+                        },
+                    }),
+                }
+            }
+            _ => ScriptReport {
+                actions: m.actions,
+                instructions: m.instructions,
+                failure: Option.None,
+                suspension: Option.None,
+            },
+        },
+    }
+}
+
+priv fn Machine.tick(mut m: Machine, at: Span) -> Result<(), ScriptFailure> {
+    if m.instructions >= m.limits.instructions {
+        return Result.Err(ScriptFailure.new(
+            FailureKind.Budget(Budget.Instructions),
+            at,
+            "the script ran more than ${m.limits.instructions} instructions",
+        ))
+    }
+    m.instructions += 1u32
+    Result.Ok(())
+}
+
+priv fn clamp_statement(index: u64) -> u32 {
+    if index > std.u32.MAX.to_u64() { std.u32.MAX } else { index.to_u32() }
+}
+
+/// Runs `statements` from index `from`.
+priv fn Machine.block(
+    mut m: Machine,
+    statements: [Statement],
+    from: u64,
+) -> Result<Flow, ScriptFailure> needs { ScriptHost } {
+    let index = from
+    while index < statements.len() {
+        let statement = statements[index].clone()
+        let flow = m.statement(statement)?
+        match m.unwind(flow, index) {
+            .Some(flow) => return Result.Ok(flow),
+            .None => {}
+        }
+        index += 1u64
+    }
+    Result.Ok(Flow.Next)
+}
+
+/// Passes a `stop` or `wait` out of a block, recording where statement
+/// `index` stood for a `wait`; `None` to go on with the next statement.
+priv fn Machine.unwind(mut m: Machine, flow: Flow, index: u64) -> Option<Flow> {
+    match flow {
+        .Next => Option.None,
+        .Stop => Option.Some(Flow.Stop),
+        .Wait(frames) => {
+            m.path.push(ResumePoint {
+                statement: clamp_statement(index),
+                branch: m.branch,
+            })
+            Option.Some(Flow.Wait(frames))
+        }
+    }
+}
+
+/// Resumes `statements` at `path`, then runs the rest of the block.
+priv fn Machine.resume_block(
+    mut m: Machine,
+    statements: [Statement],
+    path: [ResumePoint],
+) -> Result<Flow, ScriptFailure> needs { ScriptHost } {
+    if path.len() == 0 { return Result.Err(mismatch()) }
+    let point = path[0].clone()
+    let rest = path[1..path.len()]
+    let index = point.statement.to_u64()
+    if index >= statements.len() { return Result.Err(mismatch()) }
+    let statement = statements[index].clone()
+    let flow: Result<Flow, ScriptFailure> = if rest.len() == 0 {
+        // The `wait` itself: it has ended.
+        Result.Ok(Flow.Next)
+    } else {
+        m.resume_statement(statement, point.branch, rest)
+    }
+    let flow = flow?
+    match m.unwind(flow, index) {
+        .Some(flow) => Result.Ok(flow),
+        .None => m.block(statements, index + 1u64),
+    }
+}
+
+priv fn Machine.resume_statement(
+    mut m: Machine,
+    statement: Statement,
+    branch: u64,
+    rest: [ResumePoint],
+) -> Result<Flow, ScriptFailure> needs { ScriptHost } {
+    match statement.kind {
+        .If { arms, otherwise } => {
+            if branch > arms.len() { return Result.Err(mismatch()) }
+            let body = if branch < arms.len() {
+                arms[branch].2.clone()
+            } else {
+                otherwise.clone()
+            }
+            let flow = m.resume_block(body.view_of(), rest)?
+            m.branch = branch
+            Result.Ok(flow)
+        }
+        .Repeat { body, .. } => match m.resume_block(body.view_of(), rest)? {
+            .Next => m.repeat(statement.at, body.view_of(), branch),
+            .Stop => Result.Ok(Flow.Stop),
+            .Wait(frames) => {
+                m.branch = branch
+                Result.Ok(Flow.Wait(frames))
+            }
+        },
+        .While { condition, body } => match m.resume_block(body.view_of(), rest)? {
+            .Next => m.repeat_while(statement.at, condition, body.view_of()),
+            .Stop => Result.Ok(Flow.Stop),
+            .Wait(frames) => {
+                m.branch = 0u64
+                Result.Ok(Flow.Wait(frames))
+            }
+        },
+        _ => Result.Err(mismatch()),
+    }
+}
+
+/// Runs `body` `turns` more times.
+priv fn Machine.repeat(
+    mut m: Machine,
+    at: Span,
+    body: [Statement],
+    turns: u64,
+) -> Result<Flow, ScriptFailure> needs { ScriptHost } {
+    let left = turns
+    while left > 0u64 {
+        left -= 1u64
+        m.tick(at)?
+        match m.block(body, 0u64)? {
+            .Next => {}
+            .Stop => return Result.Ok(Flow.Stop),
+            .Wait(frames) => {
+                m.branch = left
+                return Result.Ok(Flow.Wait(frames))
+            }
+        }
+    }
+    Result.Ok(Flow.Next)
+}
+
+/// Runs `body` while `condition` holds.
+priv fn Machine.repeat_while(
+    mut m: Machine,
+    at: Span,
+    condition: Expr,
+    body: [Statement],
+) -> Result<Flow, ScriptFailure> needs { ScriptHost } {
+    while m.condition(condition)? {
+        m.tick(at)?
+        match m.block(body, 0u64)? {
+            .Next => {}
+            .Stop => return Result.Ok(Flow.Stop),
+            .Wait(frames) => {
+                m.branch = 0u64
+                return Result.Ok(Flow.Wait(frames))
+            }
+        }
+    }
+    Result.Ok(Flow.Next)
+}
+
+priv fn Machine.statement(mut m: Machine, statement: Statement) -> Result<Flow, ScriptFailure> needs { ScriptHost } {
+    m.tick(statement.at)?
+    match statement.kind {
+        .Let { name, value } => {
+            let evaluated = m.eval(value)?
+            m.assign(name, evaluated, statement.at)?
+        }
+        .If { arms, otherwise } => {
+            let index: u64 = 0
+            while index < arms.len() {
+                let arm = arms[index].clone()
+                let arm_at = arm.0
+                let condition = arm.1
+                let body = arm.2
+                // Each `elif` tried costs one instruction, as a statement.
+                if index > 0u64 {
+                    m.tick(arm_at)?
+                }
+                if m.condition(condition)? {
+                    let flow = m.block(body.view_of(), 0u64)?
+                    m.branch = index
+                    return Result.Ok(flow)
+                }
+                index += 1u64
+            }
+            let flow = m.block(otherwise.view_of(), 0u64)?
+            m.branch = arms.len()
+            return Result.Ok(flow)
+        }
+        .Repeat { count, body } => {
+            let count_at = count.at
+            let turns: u64 = match m.eval(count)? {
+                .Int(value) => {
+                    if value >= 0i64 {
+                        value.to_u64()
+                    } else {
+                        return Result.Err(runtime(
+                            count_at,
+                            "repeat needs a count of 0 or more, not ${value}",
+                        ))
+                    }
+                }
+                other => {
+                    return Result.Err(runtime(
+                        count_at,
+                        "repeat needs a number, not ${other.type_name()}",
+                    ))
+                }
+            }
+            return m.repeat(statement.at, body.view_of(), turns)
+        }
+        .While { condition, body } => {
+            return m.repeat_while(statement.at, condition, body.view_of())
+        }
+        .Stop => return Result.Ok(Flow.Stop),
+        .Wait { frames } => return m.wait(frames, statement.at),
+        .Action { verb, effect, arguments } => {
+            let values: Vec<(ScriptValue, Span)> = []
+            for argument in arguments {
+                let evaluated = m.eval(argument)?
+                values.push((evaluated, argument.at))
+            }
+            let action = build_action(verb, effect, values, statement.at)?
+            if m.actions >= m.limits.actions {
+                return Result.Err(ScriptFailure.new(
+                    FailureKind.Budget(Budget.Actions),
+                    statement.at,
+                    "the script ran more than ${m.limits.actions} actions",
+                ))
+            }
+            match try_host_act(action) {
+                .Some(message) => {
+                    return Result.Err(ScriptFailure.new(
+                        FailureKind.Refused,
+                        statement.at,
+                        message,
+                    ))
+                }
+                .None => {}
+            }
+            m.actions += 1u32
+        }
+    }
+    Result.Ok(Flow.Next)
+}
+
+priv fn Machine.wait(mut m: Machine, frames: Expr, at: Span) -> Result<Flow, ScriptFailure> needs { ScriptHost } {
+    let frames_at = frames.at
+    let count: u32 = match m.eval(frames)? {
+        .Int(value) => {
+            if value >= 1i64 && value <= std.u32.MAX.to_i64() {
+                value.to_u32()
+            } else {
+                return Result.Err(runtime(
+                    frames_at,
+                    "wait needs 1 or more frames, not ${value}",
+                ))
+            }
+        }
+        other => {
+            return Result.Err(runtime(
+                frames_at,
+                "wait needs a number of frames, not ${other.type_name()}",
+            ))
+        }
+    }
+    if m.waits >= m.limits.waits {
+        return Result.Err(ScriptFailure.new(
+            FailureKind.Budget(Budget.Waits),
+            at,
+            "the script waits more than ${m.limits.waits} times",
+        ))
+    }
+    let total = m.wait_frames.to_u64() + count.to_u64()
+    if total > m.limits.wait_frames.to_u64() {
+        return Result.Err(ScriptFailure.new(
+            FailureKind.Budget(Budget.WaitFrames),
+            at,
+            "the script waits more than ${m.limits.wait_frames} frames in all",
+        ))
+    }
+    m.waits += 1u32
+    m.wait_frames = total.to_u32()
+    m.branch = 0u64
+    Result.Ok(Flow.Wait(count))
+}
+
+priv fn Machine.assign(
+    mut m: Machine,
+    name: str,
+    value: ScriptValue,
+    at: Span,
+) -> Result<(), ScriptFailure> {
+    let i: u64 = 0
+    while i < m.variables.len() {
+        if m.variables[i].0 == name {
+            m.variables[i].1 = value.clone()
+            return Result.Ok(())
+        }
+        i += 1u64
+    }
+    if m.variables.len() >= m.limits.variables.to_u64() {
+        return Result.Err(ScriptFailure.new(
+            FailureKind.Budget(Budget.Variables),
+            at,
+            "the script defines more than ${m.limits.variables} variables",
+        ))
+    }
+    m.variables.push((name.clone(), value.clone()))
+    Result.Ok(())
+}
+
+priv fn Machine.condition(mut m: Machine, expression: Expr) -> Result<bool, ScriptFailure> needs { ScriptHost } {
+    match m.eval(expression)? {
+        .Bool(value) => Result.Ok(value),
+        other => Result.Err(runtime(
+            expression.at,
+            "a condition must be true or false, not ${other.type_name()}",
+        )),
+    }
+}
+
+priv fn Machine.string(m: Machine, value: str, at: Span) -> Result<ScriptValue, ScriptFailure> {
+    if value.len() > m.limits.string_bytes.to_u64() {
+        return Result.Err(ScriptFailure.new(
+            FailureKind.Budget(Budget.StringBytes),
+            at,
+            "a string is longer than ${m.limits.string_bytes} bytes",
+        ))
+    }
+    Result.Ok(ScriptValue.Str(value.clone()))
+}
+
+priv fn Machine.eval(mut m: Machine, expression: Expr) -> Result<ScriptValue, ScriptFailure> needs { ScriptHost } {
+    m.tick(expression.at)?
+    let at = expression.at
+    match expression.kind {
+        .Int(value) => Result.Ok(ScriptValue.Int(value)),
+        .Bool(value) => Result.Ok(ScriptValue.Bool(value)),
+        .Str(value) => m.string(value.clone(), at),
+        .Var(name) => {
+            let i: u64 = 0
+            while i < m.variables.len() {
+                if m.variables[i].0 == name {
+                    return Result.Ok(m.variables[i].1.clone())
+                }
+                i += 1u64
+            }
+            Result.Err(runtime(at, "${name} is not defined"))
+        }
+        .Builtin(Builtin.Program) => {
+            Result.Ok(ScriptValue.Int(ScriptHost.program().to_u64().to_i64()))
+        }
+        .Builtin(Builtin.Preview) => {
+            Result.Ok(ScriptValue.Int(ScriptHost.preview().to_u64().to_i64()))
+        }
+        .Unary(UnaryOp.Not, operand) => match m.eval(operand.view())? {
+            .Bool(value) => Result.Ok(ScriptValue.Bool(!value)),
+            other => Result.Err(runtime(
+                at,
+                "not needs true or false, not ${other.type_name()}",
+            )),
+        },
+        .Unary(UnaryOp.Neg, operand) => {
+            match m.eval(operand.view())? {
+                .Int(value) => {
+                    if value == std.i64.MIN {
+                        Result.Err(runtime(at, "the number overflows"))
+                    } else {
+                        Result.Ok(ScriptValue.Int(-value))
+                    }
+                }
+                other => Result.Err(runtime(
+                    at,
+                    "- needs a number, not ${other.type_name()}",
+                )),
+            }
+        }
+        .Binary(BinaryOp.And, left, right) => {
+            if m.condition(left.view())? {
+                Result.Ok(ScriptValue.Bool(m.condition(right.view())?))
+            } else {
+                Result.Ok(ScriptValue.Bool(false))
+            }
+        }
+        .Binary(BinaryOp.Or, left, right) => {
+            if m.condition(left.view())? {
+                Result.Ok(ScriptValue.Bool(true))
+            } else {
+                Result.Ok(ScriptValue.Bool(m.condition(right.view())?))
+            }
+        }
+        .Binary(op, left, right) => {
+            let left_value = m.eval(left.view())?
+            let right_value = m.eval(right.view())?
+            m.binary(op, left_value, right_value, at)
+        }
+    }
+}
+
+priv fn checked_add(a: i64, b: i64, at: Span) -> Result<i64, ScriptFailure> {
+    let result: Result<i64, ScriptFailure> = try {
+        Result.Ok(std.i64.checked_add(a, b)?)
+    } catch {
+        std.Overflow {} => Result.Err(runtime(at, "the number overflows")),
+    }
+    result
+}
+
+priv fn checked_sub(a: i64, b: i64, at: Span) -> Result<i64, ScriptFailure> {
+    let result: Result<i64, ScriptFailure> = try {
+        Result.Ok(std.i64.checked_sub(a, b)?)
+    } catch {
+        std.Overflow {} => Result.Err(runtime(at, "the number overflows")),
+    }
+    result
+}
+
+priv fn checked_mul(a: i64, b: i64, at: Span) -> Result<i64, ScriptFailure> {
+    let result: Result<i64, ScriptFailure> = try {
+        Result.Ok(std.i64.checked_mul(a, b)?)
+    } catch {
+        std.Overflow {} => Result.Err(runtime(at, "the number overflows")),
+    }
+    result
+}
+
+priv fn checked_div(a: i64, b: i64, at: Span) -> Result<i64, ScriptFailure> {
+    if b == 0i64 { return Result.Err(runtime(at, "division by zero")) }
+    let result: Result<i64, ScriptFailure> = try {
+        Result.Ok(std.i64.checked_div(a, b)?)
+    } catch {
+        std.DivByZero {} => Result.Err(runtime(at, "division by zero")),
+        std.Overflow {} => Result.Err(runtime(at, "the number overflows")),
+    }
+    result
+}
+
+priv fn checked_rem(a: i64, b: i64, at: Span) -> Result<i64, ScriptFailure> {
+    if b == 0i64 { return Result.Err(runtime(at, "division by zero")) }
+    let result: Result<i64, ScriptFailure> = try {
+        Result.Ok(std.i64.checked_rem(a, b)?)
+    } catch {
+        std.DivByZero {} => Result.Err(runtime(at, "division by zero")),
+        std.Overflow {} => Result.Err(runtime(at, "the number overflows")),
+    }
+    result
+}
+
+priv fn value_as_text(value: ScriptValue) -> str {
+    match value {
+        .Str(text) => text.clone(),
+        .Int(number) => "${number}",
+        .Bool(flag) => if flag { "true" } else { "false" },
+    }
+}
+
+priv fn concat_values(left: str, right: str, m: Machine, at: Span) -> Result<ScriptValue, ScriptFailure> {
+    let joined = ""
+    joined.push(left)
+    joined.push(right)
+    m.string(joined, at)
+}
+
+priv fn Machine.binary(
+    m: Machine,
+    op: BinaryOp,
+    left: ScriptValue,
+    right: ScriptValue,
+    at: Span,
+) -> Result<ScriptValue, ScriptFailure> {
+    if op is BinaryOp.Eq || op is BinaryOp.Ne {
+        let equal = match (left, right) {
+            (.Int(a), .Int(b)) => a == b,
+            (.Bool(a), .Bool(b)) => a == b,
+            (.Str(a), .Str(b)) => a == b,
+            _ => {
+                return Result.Err(runtime(
+                    at,
+                    "cannot compare ${left.type_name()} with ${right.type_name()}",
+                ))
+            }
+        }
+        let result = if op is BinaryOp.Eq { equal } else { !equal }
+        return Result.Ok(ScriptValue.Bool(result))
+    }
+    if op is BinaryOp.Lt || op is BinaryOp.Le || op is BinaryOp.Gt || op is BinaryOp.Ge {
+        let ordering: bool = match (left, right) {
+            (.Int(a), .Int(b)) => compare_ints(op, a, b),
+            (.Str(a), .Str(b)) => compare_strs(op, a, b),
+            _ => {
+                return Result.Err(runtime(
+                    at,
+                    "cannot order ${left.type_name()} and ${right.type_name()}",
+                ))
+            }
+        }
+        return Result.Ok(ScriptValue.Bool(ordering))
+    }
+    match op {
+        .Add => match (left, right) {
+            (.Int(a), .Int(b)) => Result.Ok(ScriptValue.Int(checked_add(a, b, at)?)),
+            (.Str(a), b) => {
+                let text = value_as_text(b)
+                concat_values(a, text, m, at)
+            }
+            (a, .Str(b)) => {
+                let text = value_as_text(a)
+                concat_values(text, b, m, at)
+            }
+            (a, b) => Result.Err(runtime(
+                at,
+                "+ cannot combine ${a.type_name()} and ${b.type_name()}",
+            )),
+        },
+        .Sub => match (left, right) {
+            (.Int(a), .Int(b)) => Result.Ok(ScriptValue.Int(checked_sub(a, b, at)?)),
+            (a, b) => Result.Err(runtime(
+                at,
+                "- cannot combine ${a.type_name()} and ${b.type_name()}",
+            )),
+        },
+        .Mul => match (left, right) {
+            (.Int(a), .Int(b)) => Result.Ok(ScriptValue.Int(checked_mul(a, b, at)?)),
+            (a, b) => Result.Err(runtime(
+                at,
+                "* cannot combine ${a.type_name()} and ${b.type_name()}",
+            )),
+        },
+        .Div => match (left, right) {
+            (.Int(a), .Int(b)) => Result.Ok(ScriptValue.Int(checked_div(a, b, at)?)),
+            (a, b) => Result.Err(runtime(
+                at,
+                "/ cannot combine ${a.type_name()} and ${b.type_name()}",
+            )),
+        },
+        .Rem => match (left, right) {
+            (.Int(a), .Int(b)) => Result.Ok(ScriptValue.Int(checked_rem(a, b, at)?)),
+            (a, b) => Result.Err(runtime(
+                at,
+                "% cannot combine ${a.type_name()} and ${b.type_name()}",
+            )),
+        },
+        _ => Result.Err(runtime(at, "invalid binary operator")),
+    }
+}
+
+priv fn compare_ints(op: BinaryOp, a: i64, b: i64) -> bool {
+    match op {
+        .Lt => a < b,
+        .Le => a <= b,
+        .Gt => a > b,
+        .Ge => a >= b,
+        _ => false,
+    }
+}
+
+priv fn compare_strs(op: BinaryOp, a: str, b: str) -> bool {
+    match op {
+        .Lt => a < b,
+        .Le => a <= b,
+        .Gt => a > b,
+        .Ge => a >= b,
+        _ => false,
+    }
+}
+
+/// Typed argument access for one action statement.
+priv struct Arguments {
+    verb: Verb,
+    values: Vec<(ScriptValue, Span)>,
+    index: u64,
+    at: Span,
+}
+
+priv fn Arguments.next(mut args: Arguments) -> Option<(ScriptValue, Span)> {
+    if args.index >= args.values.len() { return Option.None }
+    let pair = args.values[args.index].clone()
+    args.index += 1u64
+    Option.Some(pair)
+}
+
+priv fn Arguments.integer(
+    mut args: Arguments,
+    what: str,
+    min: i64,
+    max: i64,
+) -> Result<i64, ScriptFailure> {
+    let verb = args.verb.word()
+    match args.next() {
+        .None => Result.Err(runtime(args.at, "${verb} needs ${what}")),
+        .Some(pair) => {
+            let value = pair.0
+            let value_at = pair.1
+            match value {
+                .Int(number) => {
+                    if number < min || number > max {
+                        Result.Err(runtime(
+                            value_at,
+                            "${number} is out of range for ${what}",
+                        ))
+                    } else {
+                        Result.Ok(number)
+                    }
+                }
+                other => Result.Err(runtime(
+                    value_at,
+                    "${verb} needs ${what} as a number, not ${other.type_name()}",
+                )),
+            }
+        }
+    }
+}
+
+priv fn Arguments.input(mut args: Arguments) -> Result<InputRef, ScriptFailure> {
+    let verb = args.verb.word()
+    match args.next() {
+        .None => Result.Err(runtime(args.at, "${verb} needs an input")),
+        .Some(pair) => input_of(verb, pair.0, pair.1),
+    }
+}
+
+priv fn input_of(verb: str, value: ScriptValue, at: Span) -> Result<InputRef, ScriptFailure> {
+    match value {
+        .Int(number) => {
+            if number <= 0i64 || number > std.u32.MAX.to_i64() {
+                Result.Err(runtime(at, "there is no input number ${number}"))
+            } else {
+                Result.Ok(InputRef.Number(number.to_u32()))
+            }
+        }
+        .Str(name) => Result.Ok(InputRef.Name(name.clone())),
+        .Bool(_) => Result.Err(runtime(
+            at,
+            "${verb} needs an input number or name, not true or false",
+        )),
+    }
+}
+
+priv fn Arguments.optional_input(mut args: Arguments) -> Result<Option<InputRef>, ScriptFailure> {
+    let verb = args.verb.word()
+    match args.next() {
+        .None => Result.Ok(Option.None),
+        .Some(pair) => Result.Ok(Option.Some(input_of(verb, pair.0, pair.1)?)),
+    }
+}
+
+priv fn Arguments.text(mut args: Arguments) -> Result<str, ScriptFailure> {
+    let verb = args.verb.word()
+    match args.next() {
+        .None => Result.Err(runtime(args.at, "${verb} needs text")),
+        .Some(pair) => match pair.0 {
+            .Str(text) => Result.Ok(text.clone()),
+            .Int(value) => Result.Ok("${value}"),
+            .Bool(_) => Result.Err(runtime(
+                pair.1,
+                "${verb} needs text, not true or false",
+            )),
+        },
+    }
+}
+
+priv fn build_action(
+    verb: Verb,
+    effect: Option<Effect>,
+    values: Vec<(ScriptValue, Span)>,
+    at: Span,
+) -> Result<ScriptAction, ScriptFailure> {
+    let args = Arguments {
+        verb,
+        values: values.clone(),
+        index: 0u64,
+        at,
+    }
+    match verb {
+        .Preview => Result.Ok(ScriptAction.Preview(args.input()?)),
+        .Cut => Result.Ok(ScriptAction.Take {
+            input: args.optional_input()?,
+            effect: TakeEffect.Cut,
+            frames: 0u32,
+        }),
+        .Transition => {
+            let frames = args.integer("a duration in frames", 0i64, std.u32.MAX.to_i64())?.to_u32()
+            let input = args.optional_input()?
+            let chosen = match effect {
+                .Some(found) => found,
+                .None => return Result.Err(runtime(at, "transition needs an effect")),
+            }
+            Result.Ok(ScriptAction.Take {
+                input,
+                effect: TakeEffect.Transition(chosen),
+                frames,
+            })
+        }
+        .Stinger => {
+            let slot = args.integer("a Stinger slot", 0i64, 255i64)?.to_u8()
+            let frames = args.integer("a duration in frames", 0i64, std.u32.MAX.to_i64())?.to_u32()
+            let input = args.optional_input()?
+            Result.Ok(ScriptAction.Take {
+                input,
+                effect: TakeEffect.Stinger(slot),
+                frames,
+            })
+        }
+        .Overlay => {
+            let channel = args.integer("an overlay channel", 0i64, 255i64)?.to_u8()
+            let input = args.input()?
+            Result.Ok(ScriptAction.OverlayOn { channel, input })
+        }
+        .OverlayOff => {
+            let channel = args.integer("an overlay channel", 0i64, 255i64)?.to_u8()
+            Result.Ok(ScriptAction.OverlayOff { channel })
+        }
+        .TitleOn => {
+            let input = args.input()?
+            let channel = args.integer("an overlay channel", 0i64, 255i64)?.to_u8()
+            Result.Ok(ScriptAction.TitleOn { input, channel })
+        }
+        .TitleText => {
+            let input = args.input()?
+            let field = args.integer("a field number", 0i64, std.i64.MAX)?.to_u64()
+            let text = args.text()?
+            Result.Ok(ScriptAction.TitleText { input, field, text })
+        }
+        .TitleNumber | .TitleAdd => {
+            let input = args.input()?
+            let field = args.integer("a field number", 0i64, std.i64.MAX)?.to_u64()
+            let add = verb is Verb.TitleAdd
+            let what = if add { "an amount to add" } else { "a value to set" }
+            let value = args.integer(what, std.i64.MIN, std.i64.MAX)?
+            Result.Ok(ScriptAction.TitleNumber {
+                input,
+                field,
+                add,
+                value,
+            })
+        }
+        .TitleOff => Result.Ok(ScriptAction.TitleOff(args.input()?)),
+        .Ftb | .FtbOff => {
+            let frames = args.integer("a duration in frames", 0i64, std.u32.MAX.to_i64())?.to_u32()
+            Result.Ok(ScriptAction.FadeToBlack {
+                active: verb is Verb.Ftb,
+                frames,
+            })
+        }
+        .PlaylistStart => Result.Ok(ScriptAction.PlaylistStart),
+        .PlaylistStop => Result.Ok(ScriptAction.PlaylistStop),
+        .Gain => {
+            let input = args.input()?
+            let millidb = args.integer("a gain in millidecibels", std.i32.MIN.to_i64(), std.i32.MAX.to_i64())?.to_i32()
+            Result.Ok(ScriptAction.Gain { input, millidb })
+        }
+        .Mute | .Unmute => {
+            let input = args.input()?
+            Result.Ok(ScriptAction.Mute {
+                input,
+                muted: verb is Verb.Mute,
+            })
+        }
+        .RecordStart | .RecordStop => {
+            let recorder = args.integer("a recorder number", 0i64, 255i64)?.to_u8()
+            Result.Ok(ScriptAction.Record {
+                recorder,
+                start: verb is Verb.RecordStart,
+            })
+        }
+        .StreamStart | .StreamStop => {
+            let target = args.integer("a stream target", 0i64, std.i64.MAX)?.to_u64()
+            Result.Ok(ScriptAction.Stream {
+                target,
+                start: verb is Verb.StreamStart,
+            })
+        }
+        .Play | .Pause | .Restart => {
+            let input = args.input()?
+            let operation = if verb is Verb.Play {
+                MediaOperation.Play
+            } else if verb is Verb.Pause {
+                MediaOperation.Pause
+            } else {
+                MediaOperation.Restart
+            }
+            Result.Ok(ScriptAction.Media { input, operation })
+        }
+        .Seek => {
+            let input = args.input()?
+            let frame = args.integer("a frame", 0i64, std.i64.MAX)?.to_u64()
+            Result.Ok(ScriptAction.Media {
+                input,
+                operation: MediaOperation.Seek(frame),
+            })
+        }
+        .PageNext | .PagePrevious | .PageFirst | .PageLast => {
+            let input = args.input()?
+            let operation = if verb is Verb.PageNext {
+                PageOperation.Next
+            } else if verb is Verb.PagePrevious {
+                PageOperation.Previous
+            } else if verb is Verb.PageFirst {
+                PageOperation.First
+            } else {
+                PageOperation.Last
+            }
+            Result.Ok(ScriptAction.Page { input, operation })
+        }
+        .PageGoto => {
+            let input = args.input()?
+            let page = args.integer("a page", 0i64, std.u32.MAX.to_i64())?.to_u32()
+            Result.Ok(ScriptAction.Page {
+                input,
+                operation: PageOperation.Goto(page),
+            })
+        }
+        .Clock => {
+            let name = args.text()?
+            if !clock_name_is_valid(name) {
+                return Result.Err(runtime(
+                    at,
+                    "clock needs a name of 1-64 letters, digits, _ or -",
+                ))
+            }
+            let operation_word = args.text()?
+            let operation = if operation_word == "start" {
+                ClockOperation.Start
+            } else if operation_word == "pause" {
+                ClockOperation.Pause
+            } else if operation_word == "reset" {
+                ClockOperation.Reset
+            } else if operation_word == "set" {
+                ClockOperation.Set(args.integer("a clock value in nanoseconds", std.i64.MIN, std.i64.MAX)?)
+            } else if operation_word == "adjust" {
+                ClockOperation.Adjust(args.integer("an amount in nanoseconds", std.i64.MIN, std.i64.MAX)?)
+            } else if operation_word == "preset" {
+                ClockOperation.SetPreset(args.integer("a clock value in nanoseconds", std.i64.MIN, std.i64.MAX)?)
+            } else {
+                return Result.Err(runtime(
+                    at,
+                    "unknown clock operation ${operation_word}; use start, pause, reset, set, adjust, or preset",
+                ))
+            }
+            if !operation.is_valid() {
+                return Result.Err(runtime(at, "the clock value is out of range"))
+            }
+            Result.Ok(ScriptAction.Clock { name, operation })
+        }
+    }
+}

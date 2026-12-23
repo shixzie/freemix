@@ -1,0 +1,192 @@
+/// Frame scheduler: rational pacing, actions, generations, bounded input queues, telemetry.
+namespace freemix.scheduler
+
+@derive(Copy, Eq, Show)
+pub enum TickError {
+    TooEarly { now_ns: u64, deadline_ns: u64 }
+    Pacing(PacingError)
+    Plan(PlanError)
+}
+
+pub struct FrameTick<A, P> {
+    pub deadline: FrameDeadline
+    pub late: bool
+    pub actions: Vec<ScheduledAction<A>>
+    pub plan_generation: PlanGeneration
+    pub plan: P,
+    pub activation: Option<PlanActivation>
+}
+
+pub struct FrameScheduler<I, F, A, P: std.Clone> {
+    pub pacer: FramePacer
+    pub inputs: InputQueues<I, F>
+    pub actions: ActionQueue<A>
+    pub plans: PlanManager<P>
+    pub telemetry: SchedulerTelemetry
+}
+
+pub fn FrameScheduler.new<I, F, A, P: std.Clone>(
+    frame_rate: freemix.types.FrameRate,
+    origin_ns: u64,
+    plan_generation: PlanGeneration,
+    move plan: P,
+) -> FrameScheduler<I, F, A, P> {
+    FrameScheduler {
+        pacer: FramePacer.new(frame_rate, origin_ns),
+        inputs: InputQueues.new<I, F>(),
+        actions: ActionQueue.new<A>(),
+        plans: PlanManager.new(plan_generation, move plan),
+        telemetry: SchedulerTelemetry { late_frames: 0, dropped_frames: 0, realized_frames: 0 },
+    }
+}
+
+/// Restores an idle scheduler whose next frame is `next_frame`.
+pub fn FrameScheduler.restore<I, F, A, P: std.Clone>(
+    frame_rate: freemix.types.FrameRate,
+    origin_ns: u64,
+    next_frame: FrameNumber,
+    plan_generation: PlanGeneration,
+    move plan: P,
+) -> FrameScheduler<I, F, A, P> fails { PacingError } {
+    let pacer = FramePacer.restore(frame_rate, origin_ns, next_frame)?
+    let last_boundary: Option<FrameNumber> = if next_frame.get() == 0 {
+        Option.None
+    } else {
+        Option.Some(FrameNumber.new(next_frame.get() - 1))
+    }
+    FrameScheduler {
+        pacer,
+        inputs: InputQueues.new<I, F>(),
+        actions: ActionQueue.new<A>(),
+        plans: PlanManager.restore(plan_generation, move plan, last_boundary),
+        telemetry: SchedulerTelemetry { late_frames: 0, dropped_frames: 0, realized_frames: 0 },
+    }
+}
+
+pub fn FrameScheduler.pacer<I, F, A, P: std.Clone>(s: FrameScheduler<I, F, A, P>) -> FramePacer {
+    s.pacer
+}
+
+pub fn FrameScheduler.telemetry<I, F, A, P: std.Clone>(s: FrameScheduler<I, F, A, P>) -> SchedulerTelemetry {
+    s.telemetry
+}
+
+pub fn FrameScheduler.plan_generation<I, F, A, P: std.Clone>(s: FrameScheduler<I, F, A, P>) -> PlanGeneration {
+    s.plans.generation()
+}
+
+/// Schedules an action for a frame.
+pub fn FrameScheduler.schedule_action<I, F, A, P: std.Clone>(
+    mut s: FrameScheduler<I, F, A, P>,
+    target_frame: FrameNumber,
+    move action: A,
+) -> ActionId fails { ActionError } {
+    s.actions.schedule(target_frame, move action)?
+}
+
+pub fn FrameScheduler.cancel_action<I, F, A, P: std.Clone>(
+    mut s: FrameScheduler<I, F, A, P>,
+    id: ActionId,
+) -> Option<ScheduledAction<A>> {
+    s.actions.cancel(id)
+}
+
+/// Replaces an existing scheduled action.
+pub fn FrameScheduler.supersede_action<I, F, A, P: std.Clone>(
+    mut s: FrameScheduler<I, F, A, P>,
+    superseded: ActionId,
+    target_frame: FrameNumber,
+    move action: A,
+) -> (ActionId, ScheduledAction<A>) fails { ActionError } {
+    s.actions.supersede(superseded, target_frame, move action)?
+}
+
+/// Schedules a plan generation for activation at a frame boundary.
+pub fn FrameScheduler.schedule_plan<I, F, A, P: std.Clone>(
+    mut s: FrameScheduler<I, F, A, P>,
+    generation: PlanGeneration,
+    target_frame: FrameNumber,
+    move plan: P,
+) -> Option<PendingPlan<P>> fails { PlanError } {
+    s.plans.schedule(generation, target_frame, move plan)?
+}
+
+pub fn FrameScheduler.cancel_pending_plan<I, F, A, P: std.Clone>(
+    mut s: FrameScheduler<I, F, A, P>,
+) -> Option<PendingPlan<P>> {
+    s.plans.cancel_pending()
+}
+
+/// Realizes the next frame when its deadline has arrived.
+pub fn FrameScheduler.tick<I, F, A, P: std.Clone>(
+    mut s: FrameScheduler<I, F, A, P>,
+    now_ns: u64,
+) -> FrameTick<A, P> fails { TickError } {
+    let next = try { s.pacer.next_deadline()? } catch {
+        PacingError.DeadlineOverflow => fail TickError.Pacing(PacingError.DeadlineOverflow)
+        PacingError.FrameNumberExhausted => fail TickError.Pacing(PacingError.FrameNumberExhausted)
+    }
+    if now_ns < next.at_ns {
+        fail TickError.TooEarly { now_ns, deadline_ns: next.at_ns }
+    }
+    let deadline = try { s.pacer.advance()? } catch {
+        PacingError.DeadlineOverflow => fail TickError.Pacing(PacingError.DeadlineOverflow)
+        PacingError.FrameNumberExhausted => fail TickError.Pacing(PacingError.FrameNumberExhausted)
+    }
+    let activation = try { s.plans.advance_boundary(deadline.frame)? } catch {
+        PlanError.StaleGeneration { current, requested } => fail TickError.Plan(PlanError.StaleGeneration { current, requested })
+        PlanError.BoundaryNotFuture { last, requested } => fail TickError.Plan(PlanError.BoundaryNotFuture { last, requested })
+        PlanError.NonMonotonicBoundary { last, requested } => fail TickError.Plan(PlanError.NonMonotonicBoundary { last, requested })
+    }
+    let actions = s.actions.drain_due(deadline.frame)
+    let late = now_ns > deadline.at_ns
+    if late {
+        s.telemetry.record_late()
+    }
+    s.telemetry.record_realized()
+    let plan_generation = s.plans.generation()
+    let plan = s.plans.current()
+    FrameTick { deadline, late, actions, plan_generation, plan, activation }
+}
+
+/// Registers a bounded queue for an input.
+pub fn FrameScheduler.register_input<I: std.Clone + std.Eq, F, A, P: std.Clone>(
+    mut s: FrameScheduler<I, F, A, P>,
+    input: I,
+    capacity: u64,
+    policy: QueuePolicy,
+) -> () fails { QueueConfigError } {
+    s.inputs.register(input, capacity, policy)?
+}
+
+/// Enqueues a frame and updates drop telemetry.
+pub fn FrameScheduler.push_frame<I: std.Clone + std.Eq, F, A, P: std.Clone>(
+    mut s: FrameScheduler<I, F, A, P>,
+    input: I,
+    move frame: F,
+) -> Result<QueuePush<F>, InputQueueError<F>> {
+    let outcome = s.inputs.push(input, move frame)
+    match outcome {
+        .Ok(push) => {
+            if push.dropped() {
+                s.telemetry.record_dropped()
+            }
+            Result.Ok(push)
+        }
+        .Err(error) => Result.Err(error)
+    }
+}
+
+pub fn FrameScheduler.pop_frame<I: std.Clone + std.Eq, F, A, P: std.Clone>(
+    mut s: FrameScheduler<I, F, A, P>,
+    input: I,
+) -> Option<F> {
+    s.inputs.pop(input)
+}
+
+pub fn FrameScheduler.input_depth<I: std.Clone + std.Eq, F, A, P: std.Clone>(
+    s: FrameScheduler<I, F, A, P>,
+    input: I,
+) -> Option<u64> {
+    s.inputs.len(input)
+}

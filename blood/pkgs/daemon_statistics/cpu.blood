@@ -1,0 +1,278 @@
+namespace freemix.daemon_statistics
+
+/// One parsed `/proc/stat` CPU line.
+@derive(Eq, Show, std.Json)
+pub struct ProcStatEntry {
+    pub label: str
+    pub times: CpuTimes
+}
+
+/// One core row of `/proc/stat`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ProcCoreStat {
+    pub core: u64
+    pub times: CpuTimes
+}
+
+/// A whole `/proc/stat` sample: the aggregate line and each per-core line.
+@derive(Eq, Show, std.Json)
+pub struct ProcStatSnapshot {
+    pub aggregate: Option<CpuTimes>
+    pub cores: Vec<ProcCoreStat>
+}
+
+priv fn parse_u64_opt(text: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow => .None,
+    }
+}
+
+/// Parses one `/proc/stat` cpu line. The first eight time fields are summed
+/// (user, nice, system, idle, iowait, irq, softirq, steal), with idle
+/// including iowait exactly like Linux's own busy accounting.
+pub fn parse_proc_stat_line(line: str) -> Option<ProcStatEntry> {
+    let fields = line.split_whitespace()
+    if fields.len() < 5 {
+        return .None
+    }
+    let label = fields[0].clone()
+    if !label.starts_with("cpu") {
+        return .None
+    }
+    let available = fields.len() - 1
+    let count = if available > 8 { 8 } else { available }
+    if count < 4 {
+        return .None
+    }
+    let total: u64 = 0
+    let idle: u64 = 0
+    for i in 0..count {
+        let value = match parse_u64_opt(fields[i + 1].clone()) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        if i == 3 {
+            idle = value
+        } else if i == 4 {
+            idle = idle.saturating_add(value)
+        }
+        total = total.saturating_add(value)
+    }
+    .Some(ProcStatEntry { label: label, times: CpuTimes { total: total, idle: idle } })
+}
+
+/// Parses a whole `/proc/stat` document, ignoring non-CPU lines.
+pub fn parse_proc_stat(text: str) -> ProcStatSnapshot {
+    let aggregate: Option<CpuTimes> = .None
+    let cores: Vec<ProcCoreStat> = Vec.new()
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("cpu") {
+            match parse_proc_stat_line(trimmed) {
+                .Some(entry) => {
+                    if entry.label == "cpu" {
+                        aggregate = .Some(entry.times)
+                    } else if entry.label.len > 3 {
+                        let suffix = entry.label[3..entry.label.len].clone()
+                        match parse_u64_opt(suffix) {
+                            .Some(core) => cores.push(ProcCoreStat { core: core, times: entry.times }),
+                            .None => (),
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    ProcStatSnapshot { aggregate: aggregate, cores: cores }
+}
+
+/// `utime + stime` from one `/proc/<pid>/stat` line. The command name in
+/// field 2 is parenthesized and may itself hold spaces or parentheses, so
+/// fields are counted after its last `)`.
+pub fn proc_stat_cpu_ticks(stat: str) -> Option<u64> {
+    let close = try {
+        std.text.rfind(stat, ")")?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    let rest = stat[(close + 1)..stat.len].trim()
+    if rest.len == 0 {
+        return .None
+    }
+    let fields = rest.split_whitespace()
+    if fields.len() < 13 {
+        return .None
+    }
+    let utime = match parse_u64_opt(fields[11].clone()) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let stime = match parse_u64_opt(fields[12].clone()) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    .Some(utime.saturating_add(stime))
+}
+
+/// Converts `/proc` clock ticks to milliseconds (`USER_HZ` = 100).
+pub fn proc_stat_ticks_to_ms(ticks: u64) -> u64 {
+    ticks.saturating_mul(1_000) / USER_HZ
+}
+
+/// Process CPU utilization between two process-time samples: process CPU
+/// nanoseconds over wall nanoseconds times logical CPUs, clamped to permille.
+pub fn process_usage_permille(cpu_delta_ns: u64, wall_ns: u64, cpus: u64) -> u16 {
+    if wall_ns == 0 || cpus == 0 || cpu_delta_ns == 0 {
+        return 0
+    }
+    let share = cpu_delta_ns.to_f64() / (wall_ns.to_f64() * cpus.to_f64())
+    let scaled = std.f64.round(share * 1_000.0)
+    if scaled <= 0.0 {
+        return 0
+    }
+    if scaled >= 1_000.0 {
+        return 1_000
+    }
+    scaled.to_u16()
+}
+
+/// Samples the daemon process's CPU time between calls.
+@derive(Eq, Show)
+pub struct CpuProcessSampler {
+    pub cpus: u64
+    pub last_now_ns: Option<u64>
+    pub last_cpu_ns: Option<u64>
+}
+
+pub fn CpuProcessSampler.new(cpus: u64) -> CpuProcessSampler {
+    let count = if cpus == 0 { 1 } else { cpus }
+    CpuProcessSampler { cpus: count, last_now_ns: .None, last_cpu_ns: .None }
+}
+
+/// Returns the process's share of every logical CPU in permille; `None` on the
+/// first call, when no wall time passed, and when the reading is unavailable.
+pub fn CpuProcessSampler.sample(
+    mut s: CpuProcessSampler,
+    now_ns: u64,
+    cpu_ns: Option<u64>,
+) -> Option<u16> {
+    match cpu_ns {
+        .None => {
+            s.last_now_ns = .None
+            s.last_cpu_ns = .None
+            .None
+        },
+        .Some(used) => {
+            let previous_now = s.last_now_ns
+            let previous_cpu = s.last_cpu_ns
+            s.last_now_ns = .Some(now_ns)
+            s.last_cpu_ns = .Some(used)
+            match (previous_now, previous_cpu) {
+                (.Some(at), .Some(used_before)) => {
+                    if now_ns <= at {
+                        return .None
+                    }
+                    let wall = now_ns - at
+                    let cpu = if used > used_before { used - used_before } else { 0 }
+                    .Some(process_usage_permille(cpu, wall, s.cpus))
+                },
+                _ => .None,
+            }
+        },
+    }
+}
+
+/// Rounds the arithmetic mean of per-core permille readings, clamped to 1000.
+pub fn average_permille(values: Vec<u16>) -> u16 {
+    let count = values.len()
+    if count == 0 {
+        return 0
+    }
+    let total: u64 = 0
+    for i in 0..count {
+        total = total.saturating_add(values[i].to_u64())
+    }
+    let rounded = (total + count / 2) / count
+    if rounded > 1_000 {
+        1_000
+    } else {
+        rounded.to_u16()
+    }
+}
+
+/// Keeps the previous `/proc/stat` snapshot so every core's delta can be
+/// measured against its own previous values.
+@derive(Eq, Show)
+pub struct CpuUsageSampler {
+    pub previous: Option<ProcStatSnapshot>
+    pub last: Option<CpuUsageSample>
+}
+
+pub fn CpuUsageSampler.new() -> CpuUsageSampler {
+    CpuUsageSampler { previous: .None, last: .None }
+}
+
+pub fn CpuUsageSampler.sample(
+    mut s: CpuUsageSampler,
+    snapshot: ProcStatSnapshot,
+) -> CpuUsageSample {
+    let previous = s.previous.clone()
+    let aggregate: u16 = 0
+    let aggregate_known: bool = false
+    match snapshot.aggregate {
+        .Some(current) => match previous.clone() {
+            .Some(previous_snapshot) => match previous_snapshot.aggregate {
+                .Some(before) => {
+                    aggregate = cpu_busy_permille_times(before, current)
+                    aggregate_known = true
+                },
+                .None => (),
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    let cores: Vec<CpuCoreUsage> = Vec.new()
+    for i in 0..snapshot.cores.len() {
+        let current_core = snapshot.cores[i]
+        let permille: u16 = 0
+        match previous {
+            .Some(previous_snapshot) => {
+                for j in 0..previous_snapshot.cores.len() {
+                    let before = previous_snapshot.cores[j]
+                    if before.core == current_core.core {
+                        permille = cpu_busy_permille_times(before.times, current_core.times)
+                    }
+                }
+            },
+            .None => (),
+        }
+        cores.push(CpuCoreUsage { core: current_core.core, permille: permille })
+    }
+    if !aggregate_known {
+        let values: Vec<u16> = Vec.new()
+        for i in 0..cores.len() {
+            values.push(cores[i].permille)
+        }
+        aggregate = average_permille(values)
+    }
+    let sample = CpuUsageSample { aggregate_permille: aggregate, cores: cores }
+    s.previous = .Some(snapshot.clone())
+    s.last = .Some(sample.clone())
+    sample
+}
+
+pub fn CpuUsageSample.snapshot_with_process(
+    sample: CpuUsageSample,
+    process_permille: Option<u16>,
+) -> CpuSnapshot {
+    CpuSnapshot {
+        process_permille: process_permille,
+        aggregate_permille: .Some(sample.aggregate_permille),
+        cores: sample.cores.clone(),
+    }
+}

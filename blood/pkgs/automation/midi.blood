@@ -1,0 +1,464 @@
+namespace freemix.automation
+
+/// Hard upper bound for a captured System Exclusive payload.
+pub const MAX_MIDI_SYSEX_BYTES: u64 = 4096
+/// Largest 14-bit value (pitch bend, 14-bit controller, song position).
+pub const MIDI_14BIT_MAX: u16 = 0x3FFF
+/// Centre value of a 14-bit pitch bend.
+pub const MIDI_PITCH_BEND_CENTER: u16 = 0x2000
+
+/// A zero-based MIDI channel (`0..=15`, displayed to users as 1..=16).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct MidiChannel { pub index: u8 }
+
+pub fn MidiChannel.new(index: u8) -> MidiChannel fails { MidiError } {
+    if index > 15 { fail MidiError.InvalidChannel { index } }
+    MidiChannel { index }
+}
+
+/// System real-time messages, which may interleave with any other bytes.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MidiRealTime {
+    TimingClock
+    Start
+    Continue
+    Stop
+    ActiveSensing
+    SystemReset
+}
+
+pub fn MidiRealTime.status(m: MidiRealTime) -> u8 {
+    match m {
+        .TimingClock => 0xF8
+        .Start => 0xFA
+        .Continue => 0xFB
+        .Stop => 0xFC
+        .ActiveSensing => 0xFE
+        .SystemReset => 0xFF
+    }
+}
+
+pub fn MidiRealTime.from_status(status: u8) -> Option<MidiRealTime> {
+    match status {
+        0xF8 => .Some(.TimingClock)
+        0xFA => .Some(.Start)
+        0xFB => .Some(.Continue)
+        0xFC => .Some(.Stop)
+        0xFE => .Some(.ActiveSensing)
+        0xFF => .Some(.SystemReset)
+        _ => .None,
+    }
+}
+
+/// A complete MIDI 1.0 message exactly as carried on the wire.
+/// NoteOn with velocity zero is preserved here so encoding round-trips.
+@derive(Eq, Show, std.Json)
+pub enum MidiMessage {
+    NoteOff { channel: MidiChannel, note: u8, velocity: u8 }
+    NoteOn { channel: MidiChannel, note: u8, velocity: u8 }
+    PolyPressure { channel: MidiChannel, note: u8, pressure: u8 }
+    ControlChange { channel: MidiChannel, controller: u8, value: u8 }
+    ProgramChange { channel: MidiChannel, program: u8 }
+    ChannelPressure { channel: MidiChannel, pressure: u8 }
+    PitchBend { channel: MidiChannel, value: u16 }
+    SysEx { payload: Vec<u8> }
+    TimeCodeQuarterFrame { value: u8 }
+    SongPosition { value: u16 }
+    SongSelect { song: u8 }
+    TuneRequest
+    RealTime { kind: MidiRealTime }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum MidiError {
+    InvalidChannel { index: u8 }
+    InvalidDataByte { byte: u8 }
+    Invalid14BitValue { value: u16 }
+    Invalid14BitController { controller: u8 }
+    InvalidSysExLimit { limit: u64 }
+    UnexpectedDataByte { byte: u8 }
+    UndefinedStatus { byte: u8 }
+    IncompleteMessage { status: u8 }
+    UnterminatedSysEx
+    StrayEndOfExclusive
+    SysExOverflow { limit: u64 }
+}
+
+priv fn data7(byte: u8) -> u8 fails { MidiError } {
+    if byte > 0x7F { fail MidiError.InvalidDataByte { byte } }
+    byte
+}
+
+priv fn split14_lsb(value: u16) -> u8 fails { MidiError } {
+    if value > MIDI_14BIT_MAX { fail MidiError.Invalid14BitValue { value } }
+    (value & 0x7F).to_u8()
+}
+
+priv fn split14_msb(value: u16) -> u8 fails { MidiError } {
+    if value > MIDI_14BIT_MAX { fail MidiError.Invalid14BitValue { value } }
+    ((value >> 7) & 0x7F).to_u8()
+}
+
+pub fn join14(lsb: u8, msb: u8) -> u16 {
+    (msb.to_u16() << 7) | lsb.to_u16()
+}
+
+priv fn encode_voice(mut out: Vec<u8>, kind: u8, channel: MidiChannel, data: [u8]) -> () fails { MidiError } {
+    out.push_byte(kind | channel.index)
+    let i: u64 = 0
+    while i < data.len() {
+        out.push_byte(data7(data[i])?)
+        i += 1
+    }
+}
+
+/// Encodes the message with an explicit status byte (no running status).
+pub fn MidiMessage.encode(m: MidiMessage) -> Vec<u8> fails { MidiError } {
+    let out: Vec<u8> = []
+    match m {
+        .NoteOff { channel, note, velocity } => encode_voice(mut out, 0x80, channel, [note, velocity])?,
+        .NoteOn { channel, note, velocity } => encode_voice(mut out, 0x90, channel, [note, velocity])?,
+        .PolyPressure { channel, note, pressure } => encode_voice(mut out, 0xA0, channel, [note, pressure])?,
+        .ControlChange { channel, controller, value } => encode_voice(mut out, 0xB0, channel, [controller, value])?,
+        .ProgramChange { channel, program } => encode_voice(mut out, 0xC0, channel, [program])?,
+        .ChannelPressure { channel, pressure } => encode_voice(mut out, 0xD0, channel, [pressure])?,
+        .PitchBend { channel, value } => {
+            let lsb = split14_lsb(value)?
+            let msb = split14_msb(value)?
+            encode_voice(mut out, 0xE0, channel, [lsb, msb])?
+        }
+        .SysEx { payload } => {
+            if payload.len() > MAX_MIDI_SYSEX_BYTES {
+                fail MidiError.SysExOverflow { limit: MAX_MIDI_SYSEX_BYTES }
+            }
+            out.push_byte(0xF0)
+            let i: u64 = 0
+            while i < payload.len() {
+                out.push_byte(data7(payload[i])?)
+                i += 1
+            }
+            out.push_byte(0xF7)
+        }
+        .TimeCodeQuarterFrame { value } => {
+            out.push_byte(0xF1)
+            out.push_byte(data7(value)?)
+        }
+        .SongPosition { value } => {
+            let lsb = split14_lsb(value)?
+            let msb = split14_msb(value)?
+            out.push_byte(0xF2)
+            out.push_byte(lsb)
+            out.push_byte(msb)
+        }
+        .SongSelect { song } => {
+            out.push_byte(0xF3)
+            out.push_byte(data7(song)?)
+        }
+        .TuneRequest => out.push_byte(0xF6),
+        .RealTime { kind } => out.push_byte(kind.status()),
+    }
+    out
+}
+
+/// How the parser treats System Exclusive bodies.
+@derive(Copy, Eq, Show)
+pub enum SysExPolicy {
+    Skip
+    Capture { max_bytes: u64 }
+}
+
+/// Streaming MIDI 1.0 parser with running status and interleaved real-time.
+pub struct MidiParser {
+    pub policy: SysExPolicy
+    status: Option<u8>
+    data0: u8
+    data1: u8
+    len: u64
+    awaiting: bool
+    sysex_active: bool
+    sysex_overflowed: bool
+    sysex_payload: Vec<u8>
+}
+
+pub fn MidiParser.new(policy: SysExPolicy) -> MidiParser fails { MidiError } {
+    match policy {
+        .Capture { max_bytes } => {
+            if max_bytes == 0 || max_bytes > MAX_MIDI_SYSEX_BYTES {
+                fail MidiError.InvalidSysExLimit { limit: max_bytes }
+            }
+        }
+        .Skip => {}
+    }
+    MidiParser {
+        policy
+        status: .None
+        data0: 0
+        data1: 0
+        len: 0
+        awaiting: false
+        sysex_active: false
+        sysex_overflowed: false
+        sysex_payload: []
+    }
+}
+
+pub fn MidiParser.default_parser() -> MidiParser {
+    MidiParser.new(.Skip) ?? MidiParser {
+        policy: .Skip
+        status: .None
+        data0: 0
+        data1: 0
+        len: 0
+        awaiting: false
+        sysex_active: false
+        sysex_overflowed: false
+        sysex_payload: []
+    }
+}
+
+/// Forgets running status and any partial message or SysEx.
+pub fn MidiParser.reset(mut p: MidiParser) {
+    p.status = .None
+    p.len = 0
+    p.awaiting = false
+    p.sysex_active = false
+    p.sysex_overflowed = false
+    p.sysex_payload = []
+}
+
+priv fn data_len(status: u8) -> u64 {
+    match status & 0xF0 {
+        0xC0 | 0xD0 => 1
+        0xF0 => match status {
+            0xF1 | 0xF3 => 1
+            0xF2 => 2
+            _ => 0
+        }
+        _ => 2
+    }
+}
+
+/// Feeds bytes and returns every completed message or error in stream order.
+pub fn MidiParser.feed(mut p: MidiParser, bytes: [u8]) -> Vec<Result<MidiMessage, MidiError>> {
+    let out: Vec<Result<MidiMessage, MidiError>> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        p.handle_byte(bytes[i], mut out)
+        i += 1
+    }
+    out
+}
+
+priv fn MidiParser.handle_byte(mut p: MidiParser, byte: u8, mut out: Vec<Result<MidiMessage, MidiError>>) {
+    if byte >= 0xF8 {
+        match byte {
+            0xF8 => out.push(.Ok(.RealTime { kind: .TimingClock }))
+            0xFA => out.push(.Ok(.RealTime { kind: .Start }))
+            0xFB => out.push(.Ok(.RealTime { kind: .Continue }))
+            0xFC => out.push(.Ok(.RealTime { kind: .Stop }))
+            0xFE => out.push(.Ok(.RealTime { kind: .ActiveSensing }))
+            0xFF => out.push(.Ok(.RealTime { kind: .SystemReset }))
+            _ => out.push(.Err(MidiError.UndefinedStatus { byte }))
+        }
+        return
+    }
+    if p.sysex_active {
+        if byte < 0x80 {
+            match p.policy {
+                .Capture { max_bytes } => {
+                    if !p.sysex_overflowed {
+                        if p.sysex_payload.len() == max_bytes {
+                            p.sysex_overflowed = true
+                            p.sysex_payload = []
+                            out.push(.Err(MidiError.SysExOverflow { limit: max_bytes }))
+                        } else {
+                            p.sysex_payload.push(byte)
+                        }
+                    }
+                }
+                .Skip => {}
+            }
+            return
+        }
+        if byte == 0xF7 {
+            let capture = p.policy is .Capture { .. }
+            if capture && !p.sysex_overflowed {
+                let payload = std.mem.replace<Vec<u8>>(mut p.sysex_payload, [])
+                out.push(.Ok(.SysEx { payload: move payload }))
+            } else {
+                p.sysex_payload = []
+            }
+            p.sysex_active = false
+            p.sysex_overflowed = false
+            return
+        }
+        out.push(.Err(MidiError.UnterminatedSysEx))
+        p.sysex_payload = []
+        p.sysex_active = false
+        p.sysex_overflowed = false
+    }
+    if byte >= 0x80 {
+        p.status_byte(byte, mut out)
+    } else {
+        p.data_byte(byte, mut out)
+    }
+}
+
+priv fn MidiParser.status_byte(mut p: MidiParser, byte: u8, mut out: Vec<Result<MidiMessage, MidiError>>) {
+    if p.awaiting {
+        if p.status is .Some(status) {
+            out.push(.Err(MidiError.IncompleteMessage { status }))
+        }
+    }
+    p.len = 0
+    p.awaiting = false
+    if (byte >= 0x80 && byte <= 0xEF) || (byte >= 0xF1 && byte <= 0xF3) {
+        p.status = .Some(byte)
+        p.awaiting = true
+    } else if byte == 0xF0 {
+        p.status = .None
+        p.sysex_active = true
+        p.sysex_overflowed = false
+        p.sysex_payload = []
+    } else if byte == 0xF6 {
+        p.status = .None
+        out.push(.Ok(.TuneRequest))
+    } else if byte == 0xF7 {
+        p.status = .None
+        out.push(.Err(MidiError.StrayEndOfExclusive))
+    } else {
+        p.status = .None
+        out.push(.Err(MidiError.UndefinedStatus { byte }))
+    }
+}
+
+priv fn MidiParser.data_byte(mut p: MidiParser, byte: u8, mut out: Vec<Result<MidiMessage, MidiError>>) {
+    let status = match p.status {
+        .Some(value) => value,
+        .None => {
+            out.push(.Err(MidiError.UnexpectedDataByte { byte }))
+            return
+        }
+    }
+    if p.len == 0 { p.data0 = byte } else { p.data1 = byte }
+    p.len += 1
+    p.awaiting = true
+    if p.len < data_len(status) { return }
+    p.len = 0
+    p.awaiting = false
+    let first = p.data0
+    let second = p.data1
+    let channel = MidiChannel { index: status & 0x0F }
+    let kind = status & 0xF0
+    if kind == 0x80 {
+        out.push(.Ok(.NoteOff { channel, note: first, velocity: second }))
+    } else if kind == 0x90 {
+        out.push(.Ok(.NoteOn { channel, note: first, velocity: second }))
+    } else if kind == 0xA0 {
+        out.push(.Ok(.PolyPressure { channel, note: first, pressure: second }))
+    } else if kind == 0xB0 {
+        out.push(.Ok(.ControlChange { channel, controller: first, value: second }))
+    } else if kind == 0xC0 {
+        out.push(.Ok(.ProgramChange { channel, program: first }))
+    } else if kind == 0xD0 {
+        out.push(.Ok(.ChannelPressure { channel, pressure: first }))
+    } else if kind == 0xE0 {
+        out.push(.Ok(.PitchBend { channel, value: join14(first, second) }))
+    } else {
+        p.status = .None
+        if status == 0xF1 {
+            out.push(.Ok(.TimeCodeQuarterFrame { value: first }))
+        } else if status == 0xF2 {
+            out.push(.Ok(.SongPosition { value: join14(first, second) }))
+        } else {
+            out.push(.Ok(.SongSelect { song: first }))
+        }
+    }
+}
+
+/// Converts channel-voice messages into typed control events, holding 14-bit
+/// MSBs until their paired LSB arrives.
+pub struct MidiControlDecoder {
+    high_resolution: Vec<u32>
+    msb: Vec<u8>
+}
+
+pub fn MidiControlDecoder.new() -> MidiControlDecoder {
+    let high: Vec<u32> = []
+    let bits: Vec<u8> = []
+    for _ in 0..16 { high.push(0) }
+    for _ in 0..512 { bits.push(0) }
+    MidiControlDecoder { high_resolution: high, msb: bits }
+}
+
+pub fn MidiControlDecoder.enable_14bit(mut d: MidiControlDecoder, channel: MidiChannel, controller: u8) -> () fails { MidiError } {
+    if controller > 31 { fail MidiError.Invalid14BitController { controller } }
+    let slot = channel.index.to_u64()
+    d.high_resolution[slot] = d.high_resolution[slot] | (1u32 << controller.to_u32())
+}
+
+pub fn MidiControlDecoder.reset(mut d: MidiControlDecoder) {
+    let i: u64 = 0
+    while i < d.msb.len() {
+        d.msb[i] = 0
+        i += 1
+    }
+}
+
+priv fn decoder_is_high(d: MidiControlDecoder, channel: MidiChannel, controller: u8) -> bool {
+    if controller >= 32 { return false }
+    let slot = channel.index.to_u64()
+    (d.high_resolution[slot] & (1u32 << controller.to_u32())) != 0
+}
+
+/// Decodes one message into at most one control event.
+pub fn MidiControlDecoder.decode(mut d: MidiControlDecoder, message: MidiMessage) -> Option<ControlEvent> {
+    match message {
+        .NoteOn { channel, note, velocity } => .Some(ControlEvent {
+            control: .MidiNote { channel, note }
+            value: .Button { pressed: velocity != 0, velocity }
+        }),
+        .NoteOff { channel, note, velocity } => .Some(ControlEvent {
+            control: .MidiNote { channel, note }
+            value: .Button { pressed: false, velocity }
+        }),
+        .PolyPressure { channel, note, pressure } => .Some(ControlEvent {
+            control: .MidiPolyPressure { channel, note }
+            value: .Absolute { raw: pressure.to_u16(), max: 127 }
+        }),
+        .ControlChange { channel, controller, value } => d.control_change(channel, controller, value),
+        .ProgramChange { channel, program } => .Some(ControlEvent {
+            control: .MidiProgram { channel, program }
+            value: .Button { pressed: true, velocity: 127 }
+        }),
+        .ChannelPressure { channel, pressure } => .Some(ControlEvent {
+            control: .MidiChannelPressure { channel }
+            value: .Absolute { raw: pressure.to_u16(), max: 127 }
+        }),
+        .PitchBend { channel, value } => .Some(ControlEvent {
+            control: .MidiPitchBend { channel }
+            value: .Absolute { raw: value, max: MIDI_14BIT_MAX }
+        }),
+        _ => .None,
+    }
+}
+
+priv fn MidiControlDecoder.control_change(mut d: MidiControlDecoder, channel: MidiChannel, controller: u8, value: u8) -> Option<ControlEvent> {
+    let slot = channel.index.to_u64()
+    if decoder_is_high(d, channel, controller) {
+        d.msb[slot * 32 + controller.to_u64()] = value
+        return .None
+    }
+    if controller >= 32 && controller < 64 && decoder_is_high(d, channel, controller - 32) {
+        let msb_controller = controller - 32
+        let msb = d.msb[slot * 32 + msb_controller.to_u64()]
+        return .Some(ControlEvent {
+            control: .MidiCc14 { channel, controller: msb_controller }
+            value: .Absolute { raw: join14(value, msb), max: MIDI_14BIT_MAX }
+        })
+    }
+    .Some(ControlEvent {
+        control: .MidiCc { channel, controller }
+        value: .Absolute { raw: value.to_u16(), max: 127 }
+    })
+}

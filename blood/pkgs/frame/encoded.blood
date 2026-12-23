@@ -1,0 +1,147 @@
+/// Encoded access-unit metadata, flags, codec identity and bounded payload envelopes.
+namespace freemix.frame
+
+@derive(Eq, Show, std.Json)
+pub enum EncodedPacketError {
+    EmptyCodecId
+    CodecIdTooLong { actual: u64, maximum: u64 }
+    InvalidCodecId
+    TimestampTimeBaseMismatch
+    EmptyPayload
+    PayloadTooLarge { actual: u64, maximum: u64 }
+}
+
+pub const CODEC_ID_MAX_LENGTH: u64 = 64u64
+pub const ENCODED_MAX_PAYLOAD_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Portable codec identifier such as `video/h264`.
+@derive(Eq, Hash, Show, std.Json)
+pub struct CodecId { pub value: str }
+
+priv fn is_codec_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 45u8
+        || b == 95u8
+        || b == 46u8
+        || b == 47u8
+}
+
+pub fn CodecId.new(value: str) -> CodecId fails { EncodedPacketError } {
+    if value.len() == 0u64 { fail EncodedPacketError.EmptyCodecId }
+    if value.len() > CODEC_ID_MAX_LENGTH {
+        fail EncodedPacketError.CodecIdTooLong { actual: value.len(), maximum: CODEC_ID_MAX_LENGTH }
+    }
+    for i in 0..value.len() {
+        if !is_codec_byte(value.byte(i)) { fail EncodedPacketError.InvalidCodecId }
+    }
+    CodecId { value: value.clone() }
+}
+
+pub fn CodecId.as_str(id: CodecId) -> view str { id.value }
+
+/// Bit flags describing dependency and disposal semantics of one access unit.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct PacketFlags { pub bits: u8 = 0 }
+
+pub const PacketFlags.NONE: PacketFlags = PacketFlags { bits: 0 }
+pub const PacketFlags.RANDOM_ACCESS: PacketFlags = PacketFlags { bits: 1 }
+pub const PacketFlags.DEPENDS_ON_OTHERS: PacketFlags = PacketFlags { bits: 2 }
+pub const PacketFlags.DISPOSABLE: PacketFlags = PacketFlags { bits: 4 }
+pub const PACKET_FLAG_ALL_BITS: u8 = 7
+
+pub fn PacketFlags.from_bits(bits: u8) -> PacketFlags fails { PacketFlagError } {
+    if (bits & 248u8) != 0u8 { fail PacketFlagError { bits } }
+    PacketFlags { bits }
+}
+
+pub fn PacketFlags.bits(flags: PacketFlags) -> u8 { flags.bits }
+pub fn PacketFlags.contains(flags: PacketFlags, flag: PacketFlags) -> bool { (flags.bits & flag.bits) == flag.bits }
+pub fn PacketFlags.is_empty(flags: PacketFlags) -> bool { flags.bits == 0u8 }
+pub fn PacketFlags.union(flags: PacketFlags, other: PacketFlags) -> PacketFlags { PacketFlags { bits: flags.bits | other.bits } }
+pub fn PacketFlags.with(flags: PacketFlags, flag: PacketFlags) -> PacketFlags { flags.union(flag) }
+pub fn PacketFlags.is_random_access(flags: PacketFlags) -> bool { flags.contains(PacketFlags.RANDOM_ACCESS) }
+pub fn PacketFlags.is_disposable(flags: PacketFlags) -> bool { flags.contains(PacketFlags.DISPOSABLE) }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PacketFlagError { pub bits: u8 }
+
+pub fn PacketFlagError.bits(err: PacketFlagError) -> u8 { err.bits }
+
+/// Metadata for one compressed access unit.
+@derive(Eq, Show)
+pub struct EncodedPacketMetadata {
+    priv codec: CodecId
+    priv config_generation: CodecConfigGeneration
+    priv stream_id: StreamId
+    priv channel_index: Option<u16>
+    priv timing: MediaTiming
+    priv decode_timestamp: OriginalTimestamp
+    priv flags: PacketFlags
+}
+
+pub fn EncodedPacketMetadata.new(
+    codec: CodecId,
+    config_generation: CodecConfigGeneration,
+    stream_id: StreamId,
+    channel_index: Option<u16>,
+    timing: MediaTiming,
+    decode_timestamp: OriginalTimestamp,
+    flags: PacketFlags,
+) -> EncodedPacketMetadata fails { EncodedPacketError } {
+    if timing.original_timestamp.time_base != decode_timestamp.time_base {
+        fail EncodedPacketError.TimestampTimeBaseMismatch
+    }
+    EncodedPacketMetadata {
+        codec: codec.clone(),
+        config_generation,
+        stream_id,
+        channel_index,
+        timing,
+        decode_timestamp,
+        flags,
+    }
+}
+
+pub fn EncodedPacketMetadata.codec(meta: EncodedPacketMetadata) -> CodecId { meta.codec.clone() }
+pub fn EncodedPacketMetadata.config_generation(meta: EncodedPacketMetadata) -> CodecConfigGeneration { meta.config_generation }
+pub fn EncodedPacketMetadata.stream_id(meta: EncodedPacketMetadata) -> StreamId { meta.stream_id }
+pub fn EncodedPacketMetadata.channel_index(meta: EncodedPacketMetadata) -> Option<u16> { meta.channel_index }
+pub fn EncodedPacketMetadata.timing(meta: EncodedPacketMetadata) -> MediaTiming { meta.timing }
+pub fn EncodedPacketMetadata.decode_timestamp(meta: EncodedPacketMetadata) -> OriginalTimestamp { meta.decode_timestamp }
+pub fn EncodedPacketMetadata.flags(meta: EncodedPacketMetadata) -> PacketFlags { meta.flags }
+
+/// Payload of an encoded access unit: owned bytes or a leased compressed resource.
+@derive(Eq, Show)
+pub enum EncodedPayload {
+    Bytes(Vec<u8>)
+    Resource(ResourceLease)
+}
+
+/// Timed compressed access unit with bounded bytes or a resource lease payload.
+@derive(Eq, Show)
+pub struct EncodedPacket {
+    priv metadata: EncodedPacketMetadata
+    priv payload: EncodedPayload
+}
+
+pub fn EncodedPacket.from_bytes(metadata: EncodedPacketMetadata, move payload: Vec<u8>) -> EncodedPacket fails { EncodedPacketError } {
+    if payload.len() == 0u64 { fail EncodedPacketError.EmptyPayload }
+    if payload.len() > ENCODED_MAX_PAYLOAD_BYTES {
+        fail EncodedPacketError.PayloadTooLarge { actual: payload.len(), maximum: ENCODED_MAX_PAYLOAD_BYTES }
+    }
+    EncodedPacket { metadata: metadata.clone(), payload: .Bytes(payload) }
+}
+
+pub fn EncodedPacket.from_resource(metadata: EncodedPacketMetadata, lease: ResourceLease) -> EncodedPacket {
+    EncodedPacket { metadata: metadata.clone(), payload: .Resource(lease) }
+}
+
+pub fn EncodedPacket.metadata(packet: EncodedPacket) -> EncodedPacketMetadata { packet.metadata.clone() }
+pub fn EncodedPacket.payload(packet: EncodedPacket) -> EncodedPayload { packet.payload.clone() }
+
+pub fn EncodedPacket.into_payload(move packet: EncodedPacket) -> EncodedPayload {
+    let EncodedPacket { payload, .. } = packet
+    payload
+}

@@ -1,0 +1,294 @@
+namespace freemix.network
+
+priv fn test_webrtc_local(
+    ufrag: str,
+    pwd: str,
+    setup: WebrtcSetupRole,
+) -> WebrtcLocalEndpoint fails { WebrtcSdpError } {
+    let digest: Vec<u8> = Vec.with_capacity(32)
+    let i: u64 = 0
+    while i < 32 {
+        digest.push(i.to_u8())
+        i += 1
+    }
+    let fp = WebrtcFingerprint.new(digest)?
+    let ice = WebrtcIceCredentials.new(ufrag, pwd)?
+    WebrtcLocalEndpoint {
+        ice,
+        fingerprint: fp,
+        setup_when_actpass: setup,
+        audio: [WebrtcCodecPreference.opus()],
+        video: [WebrtcCodecPreference.h264_constrained_baseline(), WebrtcCodecPreference.vp8()],
+        audio_direction: .SendRecv,
+        video_direction: .SendRecv,
+        max_video_bitrate_bps: 2_000_000,
+    }
+}
+
+priv fn test_candidate(mid_ufrag: str) -> str {
+    "candidate:1 1 udp 2122260223 192.168.1.2 50000 typ host ufrag ${mid_ufrag}"
+}
+
+test "webrtc ice credentials and fingerprint validation" {
+    let ice = WebrtcIceCredentials.new("ufrag1", "password12345678901234567890")?
+    assert ice.ufrag() == "ufrag1"
+    assert ice.pwd() == "password12345678901234567890"
+    assert (try { let _ = WebrtcIceCredentials.new("abc", "password12345678901234567890")?; false } catch { _ => true })
+    assert (try { let _ = WebrtcIceCredentials.new("ufrag1", "short")?; false } catch { _ => true })
+    let shown = std.text.show(ice)
+    assert shown.contains("ufrag1")
+    assert !shown.contains("password12345678901234567890")
+    assert shown.contains("[REDACTED]")
+
+    let f = WebrtcFingerprint.parse("sha-256 00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F")?
+    assert f.format() == "sha-256 00:01:02:03:04:05:06:07:08:09:0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F"
+    assert std.text.show(f) == f.format()
+    assert (try { let _ = WebrtcFingerprint.parse("sha-1 00:01")?; false } catch { _ => true })
+    assert (try { let _ = WebrtcFingerprint.parse("sha-256 00:01")?; false } catch { _ => true })
+}
+
+test "webrtc sdp candidate parse and format roundtrip" {
+    let c = WebrtcSdpCandidate.parse("candidate:1 1 udp 2122260223 192.168.1.2 50000 typ host")?
+    assert c.foundation == "1" && c.priority == 2122260223
+    assert c.address == "192.168.1.2" && c.port == 50000
+    assert c.kind == .Host
+    let text = c.format()
+    assert text == "candidate:1 1 udp 2122260223 192.168.1.2 50000 typ host"
+    assert WebrtcSdpCandidate.parse(text)? == c
+    let srflx = WebrtcSdpCandidate.parse("candidate:2 1 udp 1694498815 203.0.113.5 40000 typ srflx raddr 192.168.1.2 rport 50000 generation 0 network-id 1 ufrag abcd")?
+    assert srflx.related_address == Option.Some("192.168.1.2")
+    assert srflx.related_port == Option.Some(50000)
+    assert srflx.ufrag == Option.Some("abcd")
+    assert WebrtcSdpCandidate.parse(srflx.format())? == srflx
+    let mdns = WebrtcSdpCandidate.parse("candidate:3 1 udp 2122260222 abc-def.local 50001 typ host")?
+    assert mdns.address == "abc-def.local"
+
+    assert (try { let _ = WebrtcSdpCandidate.parse("candidate:1 2 udp 1 192.168.1.2 50000 typ host")?; false } catch { _ => true })
+    assert (try { let _ = WebrtcSdpCandidate.parse("candidate:1 1 tcp 1 192.168.1.2 50000 typ host")?; false } catch { _ => true })
+    assert (try { let _ = WebrtcSdpCandidate.parse("candidate:1 1 udp 1 192.168.1.2 50000 typ prflx")?; false } catch { _ => true })
+    assert (try { let _ = WebrtcSdpCandidate.parse("candidate:1 1 udp 1 192.168.1.2 0 typ host")?; false } catch { _ => true })
+    assert (try { let _ = WebrtcSdpCandidate.parse("candidate:1 1 udp 1 192.168.1.2 50000 typ host raddr 1.2.3.4")?; false } catch { _ => true })
+    assert (try { let _ = WebrtcSdpCandidate.parse("candidate:1 1 udp 1 192.168.1.2 50000 typ host unknown x")?; false } catch { _ => true })
+    assert (try { let _ = WebrtcSdpCandidate.parse("candidate:1 1 udp 1 192.168.1.2 50000 typ host generation x")?; false } catch { _ => true })
+}
+
+test "webrtc sdp offer answer canonical roundtrip" {
+    let local = test_webrtc_local("ufrag1", "password12345678901234567890", .Passive)?
+    let offer = WebrtcSdp.offer(local, 100, 0)?
+    let rendered = offer.render()
+    assert rendered.starts_with("v=0\r\no=- 100 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n")
+    assert rendered.contains("a=group:BUNDLE 0 1\r\n")
+    assert rendered.contains("a=ice-options:trickle\r\n")
+    assert rendered.contains("m=audio 9 UDP/TLS/RTP/SAVPF 96\r\n")
+    assert rendered.contains("c=IN IP4 0.0.0.0\r\n")
+    assert rendered.contains("a=mid:0\r\n")
+    assert rendered.contains("a=ice-ufrag:ufrag1\r\n")
+    assert rendered.contains("a=ice-pwd:password12345678901234567890\r\n")
+    assert rendered.contains("a=fingerprint:sha-256 00:01:02:")
+    assert rendered.contains("a=setup:actpass\r\n")
+    assert rendered.contains("a=sendrecv\r\n")
+    assert rendered.contains("a=rtcp-mux\r\n")
+    assert rendered.contains("a=rtpmap:96 opus/48000/2\r\n")
+    assert rendered.contains("a=rtcp-fb:96 transport-cc\r\n")
+    assert rendered.contains("a=fmtp:96 minptime=10;useinbandfec=1\r\n")
+    assert rendered.contains("m=video 9 UDP/TLS/RTP/SAVPF 97 98\r\n")
+    assert rendered.contains("b=TIAS:2000000\r\n")
+    assert rendered.contains("a=rtpmap:97 H264/90000\r\n")
+    assert rendered.contains("a=fmtp:97 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n")
+    assert rendered.contains("a=rtpmap:98 VP8/90000\r\n")
+    let reparsed = WebrtcSdp.parse(rendered)?
+    assert reparsed == offer
+
+    let remote = test_webrtc_local("ufrag2", "anotherpassword123456789012345", .Active)?
+    let answer = WebrtcSdp.answer(offer, remote, 200, 0)?
+    answer.validate_answer_for(offer)?
+    let answer_text = answer.render()
+    assert answer_text.contains("a=setup:active\r\n")
+    assert answer_text.contains("a=ice-ufrag:ufrag2\r\n")
+    let parsed_answer = WebrtcSdp.parse(answer_text)?
+    assert parsed_answer == answer
+}
+
+test "webrtc sdp parser rejects malformed and insecure descriptions" {
+    let local = test_webrtc_local("ufrag1", "password12345678901234567890", .Passive)?
+    let offer = WebrtcSdp.offer(local, 100, 0)?
+    let text = offer.render()
+    let no_mux = text.replace("a=rtcp-mux\r\n", "")
+    assert (try { let _ = WebrtcSdp.parse(no_mux)?; false } catch { _ => true })
+    let insecure = text.replace("UDP/TLS/RTP/SAVPF", "RTP/AVP")
+    assert (try { let _ = WebrtcSdp.parse(insecure)?; false } catch { _ => true })
+    let no_crlf = text[..text.len() - 2].clone()
+    assert (try { let _ = WebrtcSdp.parse(no_crlf)?; false } catch { _ => true })
+    let bad_version = text.replace("v=0\r\n", "v=1\r\n")
+    assert (try { let _ = WebrtcSdp.parse(bad_version)?; false } catch { _ => true })
+    let bad_time = text.replace("t=0 0\r\n", "t=1 0\r\n")
+    assert (try { let _ = WebrtcSdp.parse(bad_time)?; false } catch { _ => true })
+    let bad_pwd = text.replace("password12345678901234567890", "short")
+    assert (try { let _ = WebrtcSdp.parse(bad_pwd)?; false } catch { _ => true })
+    let simulcast = text.replace("a=rtcp-mux\r\n", "a=rtcp-mux\r\na=simulcast:send 1\r\n")
+    assert (try { let _ = WebrtcSdp.parse(simulcast)?; false } catch { _ => true })
+    assert (try { let _ = WebrtcSdp.parse("")?; false } catch { _ => true })
+}
+
+test "webrtc bandwidth controller adapts and validates" {
+    let ladder = WebrtcBitrateLadder.standard()
+    assert ladder.rung_count() == 5
+    let config = WebrtcControllerConfig.default_config()
+    let c = WebrtcBandwidthController.new(ladder, config)?
+    let d0 = c.on_estimate(WebrtcBandwidthEstimate { at_ms: 0, source: .Remb, bitrate_bps: 2_000_000, loss_permille: 0 })?
+    assert d0.rung == 0 && d0.usable_bitrate_bps == 1_800_000
+    assert d0.target_bitrate_bps == 300_000
+    assert d0.change is .None
+    let d1 = c.on_estimate(WebrtcBandwidthEstimate { at_ms: 1_000, source: .Remb, bitrate_bps: 2_000_000, loss_permille: 0 })?
+    assert d1.rung == 0
+    let d2 = c.on_estimate(WebrtcBandwidthEstimate { at_ms: 5_000, source: .Remb, bitrate_bps: 2_000_000, loss_permille: 0 })?
+    assert d2.rung == 1
+    assert d2.change == Option.Some(WebrtcRungChange { from: 0, to: 1, reason: .SustainedHeadroom })
+    let d3 = c.on_estimate(WebrtcBandwidthEstimate { at_ms: 6_000, source: .Twcc, bitrate_bps: 500_000, loss_permille: 0 })?
+    assert d3.rung == 1 && d3.usable_bitrate_bps == 450_000
+    assert d3.target_bitrate_bps == 450_000
+    let d4 = c.on_estimate(WebrtcBandwidthEstimate { at_ms: 7_000, source: .Twcc, bitrate_bps: 200_000, loss_permille: 0 })?
+    assert d4.rung == 0
+    assert d4.change == Option.Some(WebrtcRungChange { from: 1, to: 0, reason: .InsufficientBandwidth })
+    let d5 = c.on_estimate(WebrtcBandwidthEstimate { at_ms: 8_000, source: .Twcc, bitrate_bps: 10_000, loss_permille: 0 })?
+    assert d5.rung == 0 && d5.target_bitrate_bps == 150_000
+
+    let c2 = WebrtcBandwidthController.new(WebrtcBitrateLadder.standard(), WebrtcControllerConfig.default_config())?
+    let _ = c2.on_estimate(WebrtcBandwidthEstimate { at_ms: 0, source: .Remb, bitrate_bps: 2_000_000, loss_permille: 0 })?
+    let _ = c2.on_estimate(WebrtcBandwidthEstimate { at_ms: 5_000, source: .Remb, bitrate_bps: 2_000_000, loss_permille: 0 })?
+    let loss = c2.on_estimate(WebrtcBandwidthEstimate { at_ms: 6_000, source: .Remb, bitrate_bps: 2_000_000, loss_permille: 200 })?
+    assert loss.rung == 0 && loss.change is .Some(WebrtcRungChange { from: 1, to: 0, reason: .HighLoss })
+    let wrong_time = try { let _ = c2.on_estimate(WebrtcBandwidthEstimate { at_ms: 5_000, source: .Remb, bitrate_bps: 1_000_000, loss_permille: 0 })?; false } catch { _ => true }
+    assert wrong_time
+    let bad_loss = try { let _ = c2.on_estimate(WebrtcBandwidthEstimate { at_ms: 7_000, source: .Remb, bitrate_bps: 1_000_000, loss_permille: 1001 })?; false } catch { _ => true }
+    assert bad_loss
+    let bad_bps = try { let _ = c2.on_estimate(WebrtcBandwidthEstimate { at_ms: 7_000, source: .Remb, bitrate_bps: 10_000_000_001, loss_permille: 0 })?; false } catch { _ => true }
+    assert bad_bps
+
+    let cap = WebrtcBandwidthController.new(WebrtcBitrateLadder.standard(), WebrtcControllerConfig.default_config())?
+    let _ = cap.on_estimate(WebrtcBandwidthEstimate { at_ms: 0, source: .Remb, bitrate_bps: 2_000_000, loss_permille: 0 })?
+    let _ = cap.on_estimate(WebrtcBandwidthEstimate { at_ms: 5_000, source: .Remb, bitrate_bps: 2_000_000, loss_permille: 0 })?
+    cap.set_max_rung(.Some(0))?
+    let capped = cap.on_estimate(WebrtcBandwidthEstimate { at_ms: 6_000, source: .Remb, bitrate_bps: 2_000_000, loss_permille: 0 })?
+    assert capped.rung == 0 && capped.change is .Some(WebrtcRungChange { from: 1, to: 0, reason: .OperatorCap })
+    assert (try { cap.set_max_rung(.Some(9))?; false } catch { _ => true })
+
+    let bad_cfg = WebrtcControllerConfig {
+        headroom_permille: 900,
+        upgrade_margin_permille: 150,
+        upgrade_hold_ms: 5_000,
+        high_loss_permille: 100,
+        moderate_loss_permille: 100,
+        stale_after_ms: 3_000,
+    }
+    assert (try { let _ = WebrtcBandwidthController.new(WebrtcBitrateLadder.standard(), bad_cfg)?; false } catch { _ => true })
+    assert (try { let _ = WebrtcBitrateLadder.new([])?; false } catch { _ => true })
+    assert (try {
+        let _ = WebrtcBitrateLadder.new([
+            WebrtcLadderRung.new(320, 180, 0, 150_000, 300_000),
+        ])?
+        false
+    } catch { _ => true })
+    assert (try {
+        let _ = WebrtcBitrateLadder.new([
+            WebrtcLadderRung.new(321, 180, 15, 150_000, 300_000),
+        ])?
+        false
+    } catch { _ => true })
+    assert (try {
+        let _ = WebrtcBitrateLadder.new([
+            WebrtcLadderRung.new(320, 180, 15, 300_000, 300_000),
+            WebrtcLadderRung.new(640, 360, 30, 200_000, 800_000),
+        ])?
+        false
+    } catch { _ => true })
+}
+
+test "webrtc signaling perfect negotiation and glare" {
+    let polite = WebrtcSignalingSession.new(WebrtcSignalingConfig.new(
+        .Polite,
+        test_webrtc_local("polite", "politepassword1234567890123", .Passive)?,
+        1,
+    ))?
+    let impolite = WebrtcSignalingSession.new(WebrtcSignalingConfig.new(
+        .Impolite,
+        test_webrtc_local("impol", "impolitepassword123456789012", .Passive)?,
+        2,
+    ))?
+    let polite_offer = polite.create_offer()?
+    let impolite_offer = impolite.create_offer()?
+    assert polite.phase() == .HaveLocalOffer
+    assert impolite.phase() == .HaveLocalOffer
+    let polite_outcome = polite.receive_offer(impolite_offer)?
+    assert polite_outcome == .AcceptedAfterRollback
+    assert polite.phase() == .HaveRemoteOffer
+    let impolite_outcome = impolite.receive_offer(polite_offer)?
+    assert impolite_outcome == .IgnoredGlare
+    assert impolite.phase() == .HaveLocalOffer
+    let polite_answer = polite.create_answer()?
+    assert polite.phase() == .Connecting
+    impolite.receive_answer(polite_answer)?
+    assert polite.phase() == .Connecting
+    assert impolite.phase() == .Connecting
+    polite.ice_connected()?
+    impolite.ice_connected()?
+    assert polite.phase() == .Connected && impolite.phase() == .Connected
+
+    let polite_offer2 = polite.create_offer()?
+    assert polite.phase() == .HaveLocalOffer
+    let outcome2 = impolite.receive_offer(polite_offer2)?
+    assert outcome2 == .Accepted
+    let polite_answer2 = impolite.create_answer()?
+    polite.receive_answer(polite_answer2)?
+    assert polite.phase() == .Connected && impolite.phase() == .Connected
+}
+
+test "webrtc signaling candidates, buffering, stale and restart" {
+    let polite = WebrtcSignalingSession.new(WebrtcSignalingConfig.new(
+        .Polite,
+        test_webrtc_local("polite", "politepassword1234567890123", .Passive)?,
+        1,
+    ))?
+    let candidate = test_candidate("impol")
+    assert polite.add_remote_candidate("0", candidate.clone())? == .Buffered
+    let dup = try { let _ = polite.add_remote_candidate("0", candidate.clone())?; false } catch { _ => true }
+    assert dup
+    let impolite_local = test_webrtc_local("impol", "impolitepassword123456789012", .Passive)?
+    let offer = WebrtcSdp.offer(impolite_local, 2, 0)?.render()
+    assert polite.receive_offer(offer)? == .Accepted
+    let answer = polite.create_answer()?
+    assert polite.remote_candidates().len() == 1
+    assert polite.phase() == .Connecting
+    polite.remote_end_of_candidates_received()?
+    let after_end = try { let _ = polite.add_remote_candidate("0", test_candidate("impol"))?; false } catch { _ => true }
+    assert after_end
+    let stale = try { let _ = polite.add_remote_candidate("0", test_candidate("zzzz9"))?; false } catch { _ => true }
+    assert stale
+    let unknown = try { let _ = polite.add_remote_candidate("9", test_candidate("impol"))?; false } catch { _ => true }
+    assert unknown
+    assert answer.contains("a=setup:passive")
+    polite.ice_connected()?
+
+    let restart_local = test_webrtc_local("other", "otherpassword12345678901234", .Passive)?
+    let restart_offer2 = WebrtcSdp.offer(restart_local, 4, 1)?.render()
+    let _ = polite.receive_offer(restart_offer2)?
+    assert polite.remote_ice_restart_pending()
+    let needs_creds = try { let _ = polite.create_answer()?; false } catch { _ => true }
+    assert needs_creds
+    let reuse_creds = try { let _ = polite.create_restart_answer(WebrtcIceCredentials.new("polite", "politepassword1234567890123")?)?; false } catch { _ => true }
+    assert reuse_creds
+    let fresh = WebrtcIceCredentials.new("fresh", "freshpassword123456789012345")?
+    let _ = polite.create_restart_answer(fresh)?
+    assert polite.phase() == .Connecting
+    assert polite.ice_generation() == 1
+    polite.ice_connected()?
+
+    let restart_creds = WebrtcIceCredentials.new("resta", "restartpassword1234567890123")?
+    let restart_offer = polite.restart_ice(restart_creds)?
+    assert polite.ice_generation() == 2
+    assert polite.phase() == .HaveLocalOffer
+    assert restart_offer.contains("a=ice-ufrag:resta\r\n")
+    polite.rollback()?
+    let reused = try { let _ = polite.restart_ice(restart_creds)?; false } catch { _ => true }
+    assert reused
+}

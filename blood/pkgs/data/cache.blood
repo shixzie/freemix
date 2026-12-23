@@ -1,0 +1,127 @@
+namespace freemix.data
+
+@derive(Copy, Eq, Show)
+pub enum CacheError {
+    ZeroCapacity
+}
+
+pub fn CacheError.message(e: CacheError) -> str {
+    match e {
+        .ZeroCapacity => "cache capacity must be greater than zero"
+    }
+}
+
+@derive(Eq, Show)
+pub struct FeedCacheSlot {
+    pub key: str
+    pub table: DataTable
+    pub expires_at_ms: u64
+    pub last_used: u64
+}
+
+/// A deterministic TTL cache with least-recently-used eviction. All times
+/// are supplied by the caller so simulations are reproducible.
+@derive(Eq, Show)
+pub struct BoundedTableCache {
+    pub capacity: u64
+    pub ttl_ms: u64
+    pub access: u64
+    pub entries: Vec<FeedCacheSlot>
+}
+
+pub fn BoundedTableCache.new(capacity: u64, ttl_ms: u64) -> BoundedTableCache fails { CacheError } {
+    if capacity == 0u64 { fail CacheError.ZeroCapacity }
+    BoundedTableCache { capacity, ttl_ms, access: 0u64, entries: [] }
+}
+
+fn cache_purge_expired(mut cache: BoundedTableCache, now_ms: u64) {
+    let kept: Vec<FeedCacheSlot> = []
+    for slot in cache.entries {
+        if now_ms < slot.expires_at_ms { kept.push(slot.clone()) }
+    }
+    cache.entries = kept
+}
+
+fn cache_next_access(mut cache: BoundedTableCache) -> u64 {
+    let access = cache.access
+    cache.access = std.u64.saturating_add(access, 1u64)
+    access
+}
+
+pub fn BoundedTableCache.insert(mut cache: BoundedTableCache, key: str, table: DataTable, now_ms: u64) -> Option<DataTable> {
+    cache_purge_expired(mut cache, now_ms)
+    let access = cache_next_access(mut cache)
+    let expires = std.u64.saturating_add(now_ms, cache.ttl_ms)
+    let replaced: Option<DataTable> = .None
+    let kept: Vec<FeedCacheSlot> = []
+    for slot in cache.entries {
+        if slot.key == key {
+            replaced = .Some(slot.table.clone())
+        } else {
+            kept.push(slot.clone())
+        }
+    }
+    kept.push(FeedCacheSlot { key: key.clone(), table: table.clone(), expires_at_ms: expires, last_used: access })
+    cache.entries = kept
+    while cache.entries.len() > cache.capacity {
+        let victim: u64 = 0u64
+        let best = cache.entries[0].last_used
+        let i: u64 = 1u64
+        while i < cache.entries.len() {
+            if cache.entries[i].last_used < best {
+                best = cache.entries[i].last_used
+                victim = i
+            }
+            i += 1u64
+        }
+        let kept2: Vec<FeedCacheSlot> = []
+        let j: u64 = 0u64
+        while j < cache.entries.len() {
+            if j != victim { kept2.push(cache.entries[j].clone()) }
+            j += 1u64
+        }
+        cache.entries = kept2
+    }
+    replaced
+}
+
+pub fn BoundedTableCache.get(mut cache: BoundedTableCache, key: str, now_ms: u64) -> Option<DataTable> {
+    cache_purge_expired(mut cache, now_ms)
+    let access = cache_next_access(mut cache)
+    let found: Option<DataTable> = .None
+    let i: u64 = 0u64
+    while i < cache.entries.len() {
+        if cache.entries[i].key == key {
+            found = .Some(cache.entries[i].table.clone())
+            cache.entries[i].last_used = access
+        }
+        i += 1u64
+    }
+    found
+}
+
+pub fn BoundedTableCache.remove(mut cache: BoundedTableCache, key: str) -> Option<DataTable> {
+    let kept: Vec<FeedCacheSlot> = []
+    let removed: Option<DataTable> = .None
+    for slot in cache.entries {
+        if slot.key == key {
+            removed = .Some(slot.table.clone())
+        } else {
+            kept.push(slot.clone())
+        }
+    }
+    cache.entries = kept
+    removed
+}
+
+pub fn BoundedTableCache.len(cache: BoundedTableCache, now_ms: u64) -> u64 {
+    let count: u64 = 0u64
+    for slot in cache.entries {
+        if now_ms < slot.expires_at_ms { count += 1u64 }
+    }
+    count
+}
+
+pub fn BoundedTableCache.is_empty(cache: BoundedTableCache, now_ms: u64) -> bool {
+    BoundedTableCache.len(cache, now_ms) == 0u64
+}

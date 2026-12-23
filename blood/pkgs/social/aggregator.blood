@@ -1,0 +1,713 @@
+namespace freemix.social
+
+// In-memory aggregation, content policy, deduplication, moderation queue,
+// search, and provider polling.
+
+priv struct PolicyResult {
+    pub body: str
+    pub flags: Vec<ModerationFlag>
+    pub rejection: Option<str>
+}
+
+priv fn is_word_char(code: u32) -> bool {
+    (code >= 48 && code <= 57)
+        || (code >= 65 && code <= 90)
+        || (code >= 97 && code <= 122)
+        || code == 95
+        || code >= 128
+}
+
+priv fn is_whitespace_code(code: u32) -> bool {
+    code == 32 || (code >= 9 && code <= 13) || code == 0x85 || code == 0xA0
+}
+
+pub fn profanity_terms(body: str, terms: Vec<str>) -> Vec<str> {
+    let found: Vec<str> = Vec.new()
+    let word = ""
+    for code in body.chars() {
+        if is_word_char(code) {
+            word.push(std.text.from_scalar(code))
+        } else {
+            if !word.is_empty() {
+                for term in terms {
+                    if std.text.eq_ignore_ascii_case(word, term) && !found.contains(term.clone()) {
+                        found.push(term.clone())
+                    }
+                }
+            }
+            word = ""
+        }
+    }
+    if !word.is_empty() {
+        for term in terms {
+            if std.text.eq_ignore_ascii_case(word, term) && !found.contains(term.clone()) {
+                found.push(term.clone())
+            }
+        }
+    }
+    found.sort_by { (a: str, b: str) -> std.Ordering => std.text.cmp(a, b) }
+    found
+}
+
+priv fn word_matches_any(word: str, terms: Vec<str>) -> bool {
+    for term in terms {
+        if std.text.eq_ignore_ascii_case(word, term) { return true }
+    }
+    false
+}
+
+pub fn redact_words(body: str, terms: Vec<str>, replacement: str) -> str {
+    let output = ""
+    let word = ""
+    for code in body.chars() {
+        if is_word_char(code) {
+            word.push(std.text.from_scalar(code))
+        } else {
+            if !word.is_empty() {
+                if word_matches_any(word, terms) {
+                    output.push(replacement.clone())
+                } else {
+                    output.push(word.clone())
+                }
+                word = ""
+            }
+            output.push(std.text.from_scalar(code))
+        }
+    }
+    if !word.is_empty() {
+        if word_matches_any(word, terms) {
+            output.push(replacement.clone())
+        } else {
+            output.push(word.clone())
+        }
+    }
+    output
+}
+
+pub fn ContentPolicy.apply(policy: ContentPolicy, body: str) -> PolicyResult {
+    let found_terms = profanity_terms(body, policy.profanity.terms.clone())
+    let flags: Vec<ModerationFlag> = Vec.new()
+    let is_reject = match policy.profanity.action { .Reject => true, _ => false }
+    let is_allow = match policy.profanity.action { .Allow => true, _ => false }
+    if is_reject && !found_terms.is_empty() {
+        for term in found_terms {
+            flags.push(ModerationFlag.Profanity(term.clone()))
+        }
+        return PolicyResult {
+            body: body.clone(),
+            flags,
+            rejection: .Some("profanity policy"),
+        }
+    }
+    if !is_allow {
+        for term in found_terms {
+            flags.push(ModerationFlag.Profanity(term.clone()))
+        }
+    }
+    let replacement: Option<str> = match policy.profanity.action.clone() {
+        .Redact { replacement } => .Some(replacement)
+        _ => .None
+    }
+    let processed: str = match replacement {
+        .Some(text) => redact_words(body, policy.profanity.terms.clone(), text)
+        .None => body.clone()
+    }
+    let output = processed
+    for rule in policy.redactions.clone() {
+        if !rule.literal.is_empty() && output.contains(rule.literal.clone()) {
+            output = output.replace(rule.literal.clone(), rule.replacement.clone())
+            flags.push(ModerationFlag.Redacted(rule.literal.clone()))
+        }
+    }
+    PolicyResult { body: output, flags, rejection: .None }
+}
+
+
+priv fn cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Case- and whitespace-insensitive form used by cross-provider dedup.
+pub fn normalized_text(text: str) -> str {
+    let output = ""
+    let word = ""
+    for code in text.chars() {
+        if is_whitespace_code(code) {
+            if !word.is_empty() {
+                if !output.is_empty() { output.push(" ") }
+                output.push(std.text.ascii_lower_str(word.clone()))
+                word = ""
+            }
+        } else {
+            word.push(std.text.from_scalar(code))
+        }
+    }
+    if !word.is_empty() {
+        if !output.is_empty() { output.push(" ") }
+        output.push(std.text.ascii_lower_str(word.clone()))
+    }
+    output
+}
+
+@derive(Eq, Hash, Show)
+pub struct BlockedAuthor {
+    provider_id: ProviderId
+    account_id: AccountId
+    author_id: AuthorId
+}
+
+priv fn same_key(a: MessageKey, b: MessageKey) -> bool {
+    a.provider_id.value == b.provider_id.value
+        && a.account_id.value == b.account_id.value
+        && a.message_id.value == b.message_id.value
+}
+
+/// In-memory aggregation and moderation state.
+pub struct SocialAggregator {
+    priv queue_capacity: u64
+    priv policy: ContentPolicy
+    priv cross_provider_dedup: Option<CrossProviderDedup>
+    priv messages: Map<MessageKey, SocialMessage>
+    priv message_order: Vec<MessageKey>
+    priv pending: Vec<MessageKey>
+    priv blocked_authors: Set<BlockedAuthor>
+    priv providers: Map<ProviderId, ProviderState>
+    priv rate_records: Vec<ProviderRateRecord>
+    priv backoff_records: Vec<ProviderBackoffRecord>
+}
+
+pub fn SocialAggregator.new(queue_capacity: u64, policy: ContentPolicy) -> SocialAggregator {
+    SocialAggregator {
+        queue_capacity,
+        policy: policy.clone(),
+        cross_provider_dedup: .None,
+        messages: Map.new(),
+        message_order: Vec.new(),
+        pending: Vec.new(),
+        blocked_authors: Set.new(),
+        providers: Map.new(),
+        rate_records: Vec.new(),
+        backoff_records: Vec.new(),
+    }
+}
+
+/// An empty aggregator with no provider state, for a desk restored from a
+/// document that carries its config, operators, and messages.
+pub fn SocialAggregator.empty() -> SocialAggregator {
+    SocialAggregator.new(65_536, ContentPolicy.default())
+}
+
+pub fn SocialAggregator.queue_capacity(agg: SocialAggregator) -> u64 {
+    agg.queue_capacity
+}
+
+/// Suppresses the same author and normalized body seen on another provider or
+/// account within the policy's window.
+pub fn SocialAggregator.with_cross_provider_dedup(
+    agg: SocialAggregator,
+    dedup: CrossProviderDedup,
+) -> SocialAggregator {
+    let copy = agg.clone()
+    copy.cross_provider_dedup = .Some(dedup)
+    copy
+}
+
+pub fn SocialAggregator.pending_len(agg: SocialAggregator) -> u64 {
+    agg.pending.len()
+}
+
+pub fn SocialAggregator.message_count(agg: SocialAggregator) -> u64 {
+    agg.messages.len()
+}
+
+pub fn SocialAggregator.blocked_author_count(agg: SocialAggregator) -> u64 {
+    agg.blocked_authors.len()
+}
+
+pub fn SocialAggregator.message(
+    agg: SocialAggregator,
+    key: MessageKey,
+) -> Option<SocialMessage> {
+    agg.messages.lookup(key)
+}
+
+pub fn SocialAggregator.pending_messages(agg: SocialAggregator) -> Vec<SocialMessage> {
+    let out: Vec<SocialMessage> = Vec.new()
+    for key in agg.pending {
+        match agg.messages.lookup(key.clone()) {
+            .Some(message) => out.push(message)
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn cross_provider_duplicate(
+    agg: SocialAggregator,
+    incoming: IncomingMessage,
+    now: Timestamp,
+    dedup: CrossProviderDedup,
+) -> Option<MessageKey> {
+    let body_text = normalized_text(incoming.body.clone())
+    let author_text = normalized_text(incoming.author_name.clone())
+    let index: u64 = agg.message_order.len()
+    let scanned: u64 = 0
+    while index > 0 && scanned < dedup.max_scan {
+        index -= 1
+        scanned += 1
+        let key = agg.message_order[index].clone()
+        match agg.messages.lookup(key.clone()) {
+            .None => {}
+            .Some(message) => {
+                let delta = now.ms.saturating_sub(message.ingested_at.ms)
+                if delta <= dedup.window_ms {
+                    let same_origin = message.key.provider_id.value == incoming.provider_id.value
+                        && message.key.account_id.value == incoming.account_id.value
+                    if !same_origin
+                        && normalized_text(message.body.clone()) == body_text
+                        && normalized_text(message.author_name.clone()) == author_text
+                    {
+                        return .Some(message.key.clone())
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Ingests one message. A failed queue insertion is not marked as seen and can
+/// be retried.
+pub fn SocialAggregator.ingest(
+    mut agg: SocialAggregator,
+    incoming: IncomingMessage,
+    now: Timestamp,
+) -> IngestOutcome fails { SocialError } {
+    let key = incoming.key()
+    if agg.messages.contains(key.clone()) {
+        return IngestOutcome.Duplicate(key)
+    }
+    if agg.cross_provider_dedup is .Some(dedup) {
+        match cross_provider_duplicate(agg, incoming.clone(), now, dedup) {
+            .Some(existing) => return IngestOutcome.Duplicate(existing)
+            .None => {}
+        }
+    }
+    let policy_result = agg.policy.apply(incoming.body.clone())
+    let blocked_slot = BlockedAuthor {
+        provider_id: incoming.provider_id.clone(),
+        account_id: incoming.account_id.clone(),
+        author_id: incoming.author_id.clone(),
+    }
+    let blocked = agg.blocked_authors.contains(blocked_slot)
+    let expired: bool = match incoming.expires_at {
+        .Some(limit) => limit.ms <= now.ms
+        .None => false
+    }
+    let rejection = policy_result.rejection.clone()
+    let moderation: ModerationState = if blocked {
+        .Blocked
+    } else if expired {
+        .Expired
+    } else {
+        match rejection {
+            .Some(reason) => .Rejected { reason }
+            .None => .Pending
+        }
+    }
+    let is_pending = match moderation { .Pending => true, _ => false }
+    if is_pending && agg.pending.len() >= agg.queue_capacity {
+        fail SocialError.QueueFull { capacity: agg.queue_capacity }
+    }
+    let message = SocialMessage {
+        key: key.clone(),
+        author_id: incoming.author_id.clone(),
+        author_name: incoming.author_name.clone(),
+        author_handle: incoming.author_handle.clone(),
+        body: policy_result.body.clone(),
+        created_at: incoming.created_at,
+        ingested_at: now,
+        expires_at: incoming.expires_at,
+        moderation,
+        flags: policy_result.flags.clone(),
+    }
+    if is_pending {
+        agg.pending.push(key.clone())
+    }
+    agg.message_order.push(key.clone())
+    agg.messages.insert(key.clone(), message)
+    IngestOutcome.Accepted(key)
+}
+
+/// Sorts a provider batch chronologically before ingestion.
+pub fn SocialAggregator.ingest_batch(
+    mut agg: SocialAggregator,
+    messages: Vec<IncomingMessage>,
+    now: Timestamp,
+) -> Vec<IngestAttempt> {
+    let ordered = messages.clone()
+    ordered.sort_by { (left: IncomingMessage, right: IncomingMessage) -> std.Ordering =>
+        let by_time = cmp_u64(left.created_at.ms, right.created_at.ms)
+        if by_time != .Equal {
+            by_time
+        } else {
+            MessageKey.compare(left.key(), right.key())
+        }
+    }
+    let outcomes: Vec<IngestAttempt> = Vec.new()
+    for message in ordered {
+        let result: Result<IngestOutcome, SocialError> = try agg.ingest(message.clone(), now)
+        match result {
+            .Ok(outcome) => outcomes.push(IngestAttempt.Done(outcome))
+            .Err(error) => outcomes.push(IngestAttempt.Refused(error))
+        }
+    }
+    outcomes
+}
+
+pub fn SocialAggregator.approve(mut agg: SocialAggregator, key: MessageKey) -> () fails { SocialError } {
+    transition_pending(mut agg, key, ModerationState.Approved)?
+}
+
+pub fn SocialAggregator.reject(
+    mut agg: SocialAggregator,
+    key: MessageKey,
+    reason: str,
+) -> () fails { SocialError } {
+    transition_pending(mut agg, key, ModerationState.Rejected { reason: reason.clone() })?
+}
+
+pub fn SocialAggregator.expire(mut agg: SocialAggregator, key: MessageKey) -> () fails { SocialError } {
+    transition_pending(mut agg, key, ModerationState.Expired)?
+}
+
+/// Blocks the message author for this provider account and blocks future
+/// messages from them.
+pub fn SocialAggregator.block(mut agg: SocialAggregator, key: MessageKey) -> () fails { SocialError } {
+    let message = match agg.messages.lookup(key.clone()) {
+        .Some(found) => found
+        .None => fail SocialError.MessageNotFound(key.clone())
+    }
+    let is_pending = match message.moderation { .Pending => true, _ => false }
+    if !is_pending {
+        fail SocialError.MessageNotPending(key.clone())
+    }
+    agg.blocked_authors.insert(BlockedAuthor {
+        provider_id: key.provider_id.clone(),
+        account_id: key.account_id.clone(),
+        author_id: message.author_id.clone(),
+    })
+    transition_pending(mut agg, key, ModerationState.Blocked)?
+}
+
+/// Lifts an author block for one provider account. Returns whether a block existed.
+pub fn SocialAggregator.unblock_author(
+    mut agg: SocialAggregator,
+    provider_id: ProviderId,
+    account_id: AccountId,
+    author_id: AuthorId,
+) -> bool {
+    agg.blocked_authors.remove(BlockedAuthor {
+        provider_id: provider_id.clone(),
+        account_id: account_id.clone(),
+        author_id: author_id.clone(),
+    })
+}
+
+pub fn SocialAggregator.is_author_blocked(
+    agg: SocialAggregator,
+    provider_id: ProviderId,
+    account_id: AccountId,
+    author_id: AuthorId,
+) -> bool {
+    agg.blocked_authors.contains(BlockedAuthor {
+        provider_id: provider_id.clone(),
+        account_id: account_id.clone(),
+        author_id: author_id.clone(),
+    })
+}
+
+/// Expires pending messages whose provider expiry has elapsed.
+pub fn SocialAggregator.expire_due(mut agg: SocialAggregator, now: Timestamp) -> u64 {
+    let due: Vec<MessageKey> = Vec.new()
+    for key in agg.pending {
+        match agg.messages.lookup(key.clone()) {
+            .Some(message) => match message.expires_at {
+                .Some(limit) => if limit.ms <= now.ms { due.push(key.clone()) }
+                .None => {}
+            }
+            .None => {}
+        }
+    }
+    for key in due {
+        let result: Result<(), SocialError> = try transition_pending(mut agg, key.clone(), ModerationState.Expired)
+        match result {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    due.len()
+}
+
+priv fn transition_pending(
+    mut agg: SocialAggregator,
+    key: MessageKey,
+    state: ModerationState,
+) -> () fails { SocialError } {
+    let message = match agg.messages.lookup(key.clone()) {
+        .Some(found) => found
+        .None => fail SocialError.MessageNotFound(key.clone())
+    }
+    let is_pending = match message.moderation { .Pending => true, _ => false }
+    if !is_pending {
+        fail SocialError.MessageNotPending(key.clone())
+    }
+    let updated = SocialMessage { moderation: state.clone(), ..message }
+    agg.messages.insert(key.clone(), updated)
+    let i: u64 = 0
+    while i < agg.pending.len() {
+        if same_key(agg.pending[i].clone(), key.clone()) {
+            let _ = std.Vec.try_remove(mut agg.pending, i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Expires the pending message explicitly.
+pub fn SocialAggregator.transition_check(
+    agg: SocialAggregator,
+    key: MessageKey,
+) -> bool {
+    match agg.messages.lookup(key) {
+        .None => false
+        .Some(message) => match message.moderation { .Pending => true, _ => false }
+    }
+}
+
+priv fn contains_ci(haystack: str, needle: str) -> bool {
+    let lowered = std.text.ascii_lower_str(haystack)
+    lowered.contains(needle)
+}
+
+pub fn MessageFilter.matches(filter: MessageFilter, message: SocialMessage) -> bool {
+    if !filter.providers.is_empty() && !filter.providers.contains(message.key.provider_id.clone()) {
+        return false
+    }
+    if !filter.accounts.is_empty() && !filter.accounts.contains(message.key.account_id.clone()) {
+        return false
+    }
+    if !filter.statuses.is_empty() && !filter.statuses.contains(message.moderation.status()) {
+        return false
+    }
+    match filter.author_id.clone() {
+        .Some(author) => if author.value != message.author_id.value { return false }
+        .None => {}
+    }
+    match filter.created_from {
+        .Some(from) => if message.created_at.ms < from.ms { return false }
+        .None => {}
+    }
+    match filter.created_through {
+        .Some(through) => if message.created_at.ms > through.ms { return false }
+        .None => {}
+    }
+    match filter.query.clone() {
+        .Some(query) => {
+            let needle = std.text.ascii_lower_str(query)
+            let in_body = contains_ci(message.body.clone(), needle.clone())
+            let in_name = contains_ci(message.author_name.clone(), needle.clone())
+            let in_handle: bool = match message.author_handle.clone() {
+                .Some(handle) => contains_ci(handle, needle)
+                .None => false
+            }
+            if !in_body && !in_name && !in_handle { return false }
+        }
+        .None => {}
+    }
+    true
+}
+
+pub fn SocialAggregator.search(agg: SocialAggregator, filter: MessageFilter) -> Vec<SocialMessage> {
+    let out: Vec<SocialMessage> = Vec.new()
+    for key in agg.message_order {
+        match agg.messages.lookup(key.clone()) {
+            .None => {}
+            .Some(message) => {
+                if filter.matches(message.clone()) {
+                    out.push(message)
+                }
+            }
+        }
+    }
+    out.sort_by { (left: SocialMessage, right: SocialMessage) -> std.Ordering =>
+        let by_time = cmp_u64(left.created_at.ms, right.created_at.ms)
+        if by_time != .Equal { by_time } else { MessageKey.compare(left.key.clone(), right.key.clone()) }
+    }
+    if filter.order == .NewestFirst {
+        out.reverse()
+    }
+    match filter.limit {
+        .Some(limit) => if out.len() > limit { out.truncate(limit) }
+        .None => {}
+    }
+    out
+}
+
+pub fn SocialAggregator.provider_state(
+    agg: SocialAggregator,
+    provider_id: ProviderId,
+) -> Option<ProviderState> {
+    agg.providers.lookup(provider_id)
+}
+
+pub fn SocialAggregator.rate_records(agg: SocialAggregator) -> Vec<ProviderRateRecord> {
+    agg.rate_records.clone()
+}
+
+pub fn SocialAggregator.backoff_records(agg: SocialAggregator) -> Vec<ProviderBackoffRecord> {
+    agg.backoff_records.clone()
+}
+
+/// Polls an adapter and records provider state before ingesting its messages.
+pub fn SocialAggregator.poll_provider<P: SocialProvider>(
+    mut agg: SocialAggregator,
+    mut provider: P,
+    now: Timestamp,
+) -> PollReport fails { ProviderError } {
+    let provider_id = provider.provider_id()
+    let authorization = provider.authorization_state()
+    let capabilities = provider.capabilities()
+    let existing: Option<ProviderState> = agg.providers.lookup(provider_id.clone())
+    let state = match existing {
+        .Some(found) => ProviderState {
+            capabilities: capabilities.clone(),
+            authorization: authorization.clone(),
+            cursor: found.cursor.clone(),
+            latest_rate: found.latest_rate.clone(),
+            latest_backoff: found.latest_backoff.clone(),
+            last_error: found.last_error.clone(),
+        }
+        .None => ProviderState {
+            capabilities: capabilities.clone(),
+            authorization: authorization.clone(),
+            cursor: .None,
+            latest_rate: .None,
+            latest_backoff: .None,
+            last_error: .None,
+        }
+    }
+    agg.providers.insert(provider_id.clone(), state)
+    if !authorization.permits_fetch() {
+        let error = ProviderError.Authorization(authorization.clone())
+        set_provider_error(mut agg, provider_id.clone(), ProviderError.detail(error.clone()))
+        fail error
+    }
+    let cursor: Option<str> = match agg.providers.lookup(provider_id.clone()) {
+        .Some(current) => current.cursor.clone()
+        .None => .None
+    }
+    let fetched: Result<ProviderBatch, ProviderError> = try provider.fetch(cursor, now)
+    let batch = match fetched {
+        .Ok(value) => value
+        .Err(error) => {
+            record_provider_error(mut agg, provider_id.clone(), error.clone())
+            fail error
+        }
+    }
+    let mut_messages = batch.messages.clone()
+    for message in mut mut_messages {
+        message.provider_id = provider_id.clone()
+    }
+    match batch.rate {
+        .Some(rate) => record_rate(mut agg, provider_id.clone(), rate)
+        .None => {}
+    }
+    let outcomes = agg.ingest_batch(mut_messages, now)
+    match agg.providers.lookup(provider_id.clone()) {
+        .Some(current) => {
+            let updated = ProviderState {
+                capabilities: current.capabilities.clone(),
+                authorization: current.authorization.clone(),
+                cursor: batch.next_cursor.clone(),
+                latest_rate: current.latest_rate.clone(),
+                latest_backoff: current.latest_backoff.clone(),
+                last_error: .None,
+            }
+            agg.providers.insert(provider_id.clone(), updated)
+        }
+        .None => {}
+    }
+    PollReport { provider_id, outcomes, next_cursor: batch.next_cursor }
+}
+
+priv fn set_provider_error(
+    mut agg: SocialAggregator,
+    provider_id: ProviderId,
+    detail: str,
+) {
+    match agg.providers.lookup(provider_id.clone()) {
+        .Some(current) => {
+            let updated = ProviderState { last_error: .Some(detail.clone()), ..current }
+            agg.providers.insert(provider_id.clone(), updated)
+        }
+        .None => {}
+    }
+}
+
+priv fn record_provider_error(
+    mut agg: SocialAggregator,
+    provider_id: ProviderId,
+    error: ProviderError,
+) {
+    match agg.providers.lookup(provider_id.clone()) {
+        .Some(current) => {
+            let authorization: AuthorizationState = match error.clone() {
+                .Authorization(state) => state
+                _ => current.authorization.clone()
+            }
+            let updated = ProviderState {
+                capabilities: current.capabilities.clone(),
+                authorization,
+                cursor: current.cursor.clone(),
+                latest_rate: current.latest_rate.clone(),
+                latest_backoff: current.latest_backoff.clone(),
+                last_error: .Some(ProviderError.detail(error.clone())),
+            }
+            agg.providers.insert(provider_id.clone(), updated)
+        }
+        .None => {}
+    }
+    match error {
+        .RateLimited(rate) => record_rate(mut agg, provider_id.clone(), rate)
+        .Backoff(backoff) => {
+            match agg.providers.lookup(provider_id.clone()) {
+                .Some(current) => {
+                    let updated = ProviderState { latest_backoff: .Some(backoff.clone()), ..current }
+                    agg.providers.insert(provider_id.clone(), updated)
+                }
+                .None => {}
+            }
+            agg.backoff_records.push(ProviderBackoffRecord {
+                provider_id: provider_id.clone(),
+                backoff: backoff.clone(),
+            })
+        }
+        .Authorization(_) | .Transport(_) => {}
+    }
+}
+
+priv fn record_rate(
+    mut agg: SocialAggregator,
+    provider_id: ProviderId,
+    rate: RateLimitRecord,
+) {
+    match agg.providers.lookup(provider_id.clone()) {
+        .Some(current) => {
+            let updated = ProviderState { latest_rate: .Some(rate.clone()), ..current }
+            agg.providers.insert(provider_id.clone(), updated)
+        }
+        .None => {}
+    }
+    agg.rate_records.push(ProviderRateRecord { provider_id: provider_id.clone(), rate: rate.clone() })
+}

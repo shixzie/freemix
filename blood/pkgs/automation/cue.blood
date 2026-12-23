@@ -1,0 +1,586 @@
+namespace freemix.automation
+
+/// One step of a cue: a caller action, or a wait of a whole number of frames (at least one).
+@derive(Eq, Show, std.Json)
+pub enum CueStep {
+    Action(Action)
+    Wait(u32)
+}
+
+/// One cue of a stack.
+@derive(Eq, Show, std.Json)
+pub struct StackCue {
+    pub id: u64
+    pub label: str
+    pub steps: Vec<CueStep>
+    pub auto_follow: bool
+    pub enabled: bool
+    pub pre_wait_frames: u32
+    pub post_wait_frames: u32
+}
+
+pub fn StackCue.new(id: u64, label: str, steps: Vec<CueStep>, auto_follow: bool) -> StackCue {
+    StackCue {
+        id
+        label: label.clone()
+        steps: steps.clone()
+        auto_follow
+        enabled: true
+        pre_wait_frames: 0
+        post_wait_frames: 0
+    }
+}
+
+/// A cue whose step `step` (and every later one) runs on `due_frame`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CuePendingStep {
+    pub cue: u64
+    pub step: u64
+    pub due_frame: u64
+}
+
+/// A GO of `cue` armed to fire on `due_frame`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CueArmedGo {
+    pub cue: u64
+    pub due_frame: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CueDue {
+    Wait
+    Armed
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CueFault {
+    pub cue: u64
+    pub step: u64
+}
+
+/// The run state of a stack.
+@derive(Eq, Show, std.Json)
+pub struct CueStackState {
+    pub standby: Option<u64>
+    pub live: Option<u64>
+    pub pending: Option<CuePendingStep>
+    pub played: Vec<u64>
+    pub fault: Option<CueFault>
+    pub armed: Option<CueArmedGo>
+}
+
+pub fn CueStackState.empty() -> CueStackState {
+    CueStackState {
+        standby: .None
+        live: .None
+        pending: .None
+        played: []
+        fault: .None
+        armed: .None
+    }
+}
+
+/// One action due on the firing frame.
+@derive(Eq, Show, std.Json)
+pub struct FiredCueAction {
+    pub cue: u64
+    pub step: u64
+    pub action: Action
+}
+
+/// The outcome of a GO or wait advance.
+@derive(Eq, Show, std.Json)
+pub struct CueFiring {
+    pub actions: Vec<FiredCueAction>
+    pub fired: Vec<u64>
+    pub state: CueStackState
+}
+
+@derive(Eq, Show, std.Json)
+pub enum CueStackError {
+    DuplicateCue { cue: u64 }
+    ZeroWait { cue: u64 }
+    UnknownCue { cue: u64 }
+    DisabledCue { cue: u64 }
+    NothingOnStandby
+    NothingDue { frame: u64 }
+    FrameOverflow
+}
+
+/// An ordered, validated cue stack.
+@derive(Eq, Show, std.Json)
+pub struct CueStack {
+    pub cues: Vec<StackCue>
+}
+
+pub fn CueStack.new(input: Vec<StackCue>) -> CueStack fails { CueStackError } {
+    let normalized: Vec<StackCue> = []
+    let i: u64 = 0
+    while i < input.len() {
+        let cue = input[i].clone()
+        let j: u64 = 0
+        while j < normalized.len() {
+            if normalized[j].id == cue.id { fail CueStackError.DuplicateCue { cue: cue.id } }
+            j += 1
+        }
+        let raw: Vec<CueStep> = []
+        let si: u64 = 0
+        while si < cue.steps.len() {
+            match cue.steps[si] {
+                .Wait(frames) => if frames == 0 { fail CueStackError.ZeroWait { cue: cue.id } }
+                .Action(_) => {}
+            }
+            raw.push(cue.steps[si].clone())
+            si += 1
+        }
+        let steps: Vec<CueStep> = []
+        if cue.pre_wait_frames > 0 { steps.push(.Wait(cue.pre_wait_frames)) }
+        let rj: u64 = 0
+        while rj < raw.len() { steps.push(raw[rj].clone()); rj += 1 }
+        if cue.post_wait_frames > 0 { steps.push(.Wait(cue.post_wait_frames)) }
+        normalized.push(StackCue {
+            id: cue.id
+            label: cue.label.clone()
+            steps
+            auto_follow: cue.auto_follow
+            enabled: cue.enabled
+            pre_wait_frames: cue.pre_wait_frames
+            post_wait_frames: cue.post_wait_frames
+        })
+        i += 1
+    }
+    CueStack { cues: normalized }
+}
+
+pub fn CueStack.cues(c: CueStack) -> Vec<StackCue> {
+    c.cues.clone()
+}
+
+pub fn CueStack.len(c: CueStack) -> u64 {
+    c.cues.len()
+}
+
+priv fn cue_position(cues: Vec<StackCue>, cue: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < cues.len() {
+        if cues[i].id == cue { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn cue_next_enabled_after(cues: Vec<StackCue>, index: u64) -> Option<u64> {
+    let i = index + 1
+    while i < cues.len() {
+        if cues[i].enabled { return .Some(cues[i].id) }
+        i += 1
+    }
+    .None
+}
+
+priv fn cue_first_enabled(cues: Vec<StackCue>) -> Option<u64> {
+    let i: u64 = 0
+    while i < cues.len() {
+        if cues[i].enabled { return .Some(cues[i].id) }
+        i += 1
+    }
+    .None
+}
+
+priv fn cue_last_enabled(cues: Vec<StackCue>) -> Option<u64> {
+    let i = cues.len()
+    while i > 0 {
+        i -= 1
+        if cues[i].enabled { return .Some(cues[i].id) }
+    }
+    .None
+}
+
+pub fn CueStack.initial_state(c: CueStack) -> CueStackState {
+    let state = CueStackState.empty()
+    state.standby = cue_first_enabled(c.cues)
+    state
+}
+
+/// Fires `cue`, or the standby cue with `None`, on `frame`.
+pub fn CueStack.go(c: CueStack, state: CueStackState, cue: Option<u64>, frame: u64) -> CueFiring fails { CueStackError } {
+    let target = match cue {
+        .Some(value) => value,
+        .None => match state.standby {
+            .Some(value) => value,
+            .None => fail CueStackError.NothingOnStandby
+        }
+    }
+    let index = match cue_position(c.cues, target) {
+        .Some(i) => i,
+        .None => fail CueStackError.UnknownCue { cue: target }
+    }
+    if !c.cues[index].enabled { fail CueStackError.DisabledCue { cue: target } }
+    let next = state.clone()
+    next.pending = .None
+    next.fault = .None
+    c.run(next, index, 0, frame)?
+}
+
+/// Arms a GO of `cue` (or standby) to fire on `due_frame`.
+pub fn CueStack.arm(c: CueStack, state: CueStackState, cue: Option<u64>, due_frame: u64) -> CueStackState fails { CueStackError } {
+    let target = match cue {
+        .Some(value) => value,
+        .None => match state.standby {
+            .Some(value) => value,
+            .None => fail CueStackError.NothingOnStandby
+        }
+    }
+    let index = match cue_position(c.cues, target) {
+        .Some(i) => i,
+        .None => fail CueStackError.UnknownCue { cue: target }
+    }
+    if !c.cues[index].enabled { fail CueStackError.DisabledCue { cue: target } }
+    let next = state.clone()
+    next.armed = .Some(CueArmedGo { cue: target, due_frame })
+    next
+}
+
+pub fn CueStack.disarm(c: CueStack, state: CueStackState) -> CueStackState {
+    let next = state.clone()
+    next.armed = .None
+    next
+}
+
+/// Earliest frame something is due: the waiting cue's steps win a tie.
+pub fn CueStack.due(state: CueStackState) -> Option<(u64, CueDue)> {
+    match (state.pending, state.armed) {
+        (.Some(wait), .Some(armed)) => {
+            if armed.due_frame < wait.due_frame { .Some((armed.due_frame, .Armed)) }
+            else { .Some((wait.due_frame, .Wait)) }
+        }
+        (.Some(wait), .None) => .Some((wait.due_frame, .Wait)),
+        (.None, .Some(armed)) => .Some((armed.due_frame, .Armed)),
+        (.None, .None) => .None,
+    }
+}
+
+/// Runs what is due by `frame`.
+pub fn CueStack.advance(c: CueStack, state: CueStackState, frame: u64) -> CueFiring fails { CueStackError } {
+    match CueStack.due(state) {
+        .Some((due, .Armed)) => {
+            if due <= frame {
+                match state.armed {
+                    .Some(armed) => {
+                        let next = state.clone()
+                        next.armed = .None
+                        return c.go(next, .Some(armed.cue), frame)?
+                    }
+                    .None => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    let pending = match state.pending {
+        .Some(p) => if p.due_frame <= frame { p } else { fail CueStackError.NothingDue { frame } }
+        .None => fail CueStackError.NothingDue { frame }
+    }
+    let index = match cue_position(c.cues, pending.cue) {
+        .Some(i) => i,
+        .None => fail CueStackError.UnknownCue { cue: pending.cue }
+    }
+    let next = state.clone()
+    next.pending = .None
+    c.run(next, index, pending.step, frame)?
+}
+
+priv fn CueStack.run(c: CueStack, state: CueStackState, index_param: u64, step_param: u64, frame: u64) -> CueFiring fails { CueStackError } {
+    let state = state.clone()
+    let index = index_param
+    let step = step_param
+    let actions: Vec<FiredCueAction> = []
+    let fired: Vec<u64> = []
+    let passes: u64 = 0
+    while passes < c.cues.len() {
+        let cue = c.cues[index].clone()
+        if step == 0 {
+            fired.push(cue.id)
+            match state.armed {
+                .Some(armed) => if armed.cue == cue.id { state.armed = .None }
+                .None => {}
+            }
+            state.live = .Some(cue.id)
+            // insert cue id ascending if not already played
+            let present = false
+            let pi: u64 = 0
+            while pi < state.played.len() {
+                if state.played[pi] == cue.id { present = true }
+                pi += 1
+            }
+            if !present {
+                let slot = state.played.len()
+                let pk: u64 = 0
+                while pk < state.played.len() {
+                    if cue.id < state.played[pk] { slot = pk; break }
+                    pk += 1
+                }
+                state.played.push(cue.id)
+                let pos = state.played.len() - 1
+                while pos > slot {
+                    let tmp = state.played[pos - 1]
+                    state.played[pos - 1] = state.played[pos]
+                    state.played[pos] = tmp
+                    pos -= 1
+                }
+            }
+            state.standby = cue_next_enabled_after(c.cues, index)
+        }
+        let at_wait = false
+        while step < cue.steps.len() && !at_wait {
+            match cue.steps[step] {
+                .Action(action) => actions.push(FiredCueAction { cue: cue.id, step, action })
+                .Wait(frames) => {
+                    let following = cue_next_enabled_after(c.cues, index)
+                    let remaining = step + 1 < cue.steps.len() || (cue.auto_follow && following is .Some(_))
+                    if remaining {
+                        let due = match checked_add_u64(frame, frames.to_u64()) {
+                            .Some(value) => value,
+                            .None => fail CueStackError.FrameOverflow
+                        }
+                        state.pending = .Some(CuePendingStep { cue: cue.id, step: step + 1, due_frame: due })
+                        return CueFiring { actions: actions.clone(), fired: fired.clone(), state }
+                    }
+                }
+            }
+            step += 1
+        }
+        let following = cue_next_enabled_after(c.cues, index)
+        let follow = cue.auto_follow && following is .Some(_)
+        if follow {
+            let next_id = match following {
+                .Some(value) => value,
+                .None => 0
+            }
+            let next_index = match cue_position(c.cues, next_id) {
+                .Some(value) => value,
+                .None => index + 1
+            }
+            index = next_index
+            step = 0
+        } else {
+            break
+        }
+        passes += 1
+    }
+    CueFiring { actions, fired, state }
+}
+
+/// Puts `cue` on standby (jump).
+pub fn CueStack.standby(c: CueStack, state: CueStackState, cue: u64) -> CueStackState fails { CueStackError } {
+    let index = match cue_position(c.cues, cue) {
+        .Some(i) => i,
+        .None => fail CueStackError.UnknownCue { cue }
+    }
+    if !c.cues[index].enabled { fail CueStackError.DisabledCue { cue } }
+    let next = state.clone()
+    next.standby = .Some(cue)
+    next
+}
+
+/// Moves standby to the previous enabled cue, never before the first.
+pub fn CueStack.back(c: CueStack, state: CueStackState) -> CueStackState {
+    let next = state.clone()
+    match state.standby {
+        .Some(current) => {
+            if cue_position(c.cues, current) is .Some(index) {
+                let i = index
+                let found: Option<u64> = .None
+                while i > 0 {
+                    i -= 1
+                    if c.cues[i].enabled {
+                        found = .Some(c.cues[i].id)
+                        break
+                    }
+                }
+                if found is .None {
+                    if c.cues[index].enabled { found = .Some(c.cues[index].id) }
+                    else {
+                        // stay at the nearest enabled cue at or before standby
+                        let j = index
+                        while j > 0 {
+                            j -= 1
+                            if c.cues[j].enabled { found = .Some(c.cues[j].id); break }
+                        }
+                    }
+                }
+                match found {
+                    .Some(id) => next.standby = .Some(id)
+                    .None => {}
+                }
+            }
+        }
+        .None => {
+            match cue_last_enabled(c.cues) {
+                .Some(id) => next.standby = .Some(id)
+                .None => {}
+            }
+        }
+    }
+    next
+}
+
+/// Moves standby past its cue without firing it, skipping disabled cues.
+pub fn CueStack.skip(c: CueStack, state: CueStackState) -> CueStackState {
+    let next = state.clone()
+    match state.standby {
+        .Some(current) => match cue_position(c.cues, current) {
+            .Some(index) => next.standby = cue_next_enabled_after(c.cues, index),
+            .None => next.standby = .None
+        }
+        .None => {}
+    }
+    next
+}
+
+/// Convenience alias: moves standby past the current cue.
+pub fn CueStack.next(c: CueStack, state: CueStackState) -> CueStackState {
+    c.skip(state)
+}
+
+/// Convenience alias: moves standby to the previous enabled cue.
+pub fn CueStack.previous(c: CueStack, state: CueStackState) -> CueStackState {
+    c.back(state)
+}
+
+/// Convenience alias: places a cue on standby (go-to).
+pub fn CueStack.go_to(c: CueStack, state: CueStackState, cue: u64) -> CueStackState fails { CueStackError } {
+    c.standby(state, cue)?
+}
+
+/// Drops the waiting cue's remaining steps and the armed GO.
+pub fn CueStack.stop(c: CueStack, state: CueStackState) -> CueStackState {
+    let next = state.clone()
+    next.pending = .None
+    next.armed = .None
+    next
+}
+
+pub fn CueStack.reset(c: CueStack) -> CueStackState {
+    c.initial_state()
+}
+
+/// Records that step `step` of `cue` could not run.
+pub fn CueStack.fail(c: CueStack, state: CueStackState, due: CueDue, cue: u64, step: u64) -> CueStackState {
+    let next = state.clone()
+    match due {
+        .Wait => next.pending = .None
+        .Armed => next.armed = .None
+    }
+    next.fault = .Some(CueFault { cue, step })
+    next
+}
+
+priv fn cue_holds(cues: Vec<StackCue>, cue: u64) -> bool {
+    cue_position(cues, cue) is .Some(_)
+}
+
+/// Carries run state across an edit that replaced `previous` with this stack.
+pub fn CueStack.reconcile(c: CueStack, previous: Vec<u64>, state: CueStackState) -> CueStackState {
+    let next = CueStackState.empty()
+    match state.standby {
+        .Some(standby) if cue_holds(c.cues, standby) => next.standby = .Some(standby),
+        .Some(standby) => {
+            let resolved: Option<u64> = .None
+            let old = previous_index(previous, standby)
+            match old {
+                .Some(old_index) => {
+                    if old_index < c.cues.len() && cue_added(previous.clone(), c.cues[old_index].id) {
+                        resolved = .Some(c.cues[old_index].id)
+                    } else if old_index < previous.len() {
+                        let k: u64 = old_index
+                        while k < previous.len() {
+                            if cue_holds(c.cues, previous[k]) { resolved = .Some(previous[k]); break }
+                            k += 1
+                        }
+                    }
+                }
+                .None => {}
+            }
+            if resolved is .None { resolved = cue_after_end(c.cues.clone(), previous.clone()) }
+            next.standby = resolved
+        }
+        .None => next.standby = cue_after_end(c.cues.clone(), previous.clone())
+    }
+    next.live = match state.live {
+        .Some(cue) => if cue_holds(c.cues, cue) { .Some(cue) } else { .None }
+        .None => .None
+    }
+    next.pending = match state.pending {
+        .Some(pending) => match cue_position(c.cues, pending.cue) {
+            .Some(index) => {
+                let steps = c.cues[index].steps.clone()
+                if pending.step > 0 && pending.step <= steps.len() {
+                    match steps[pending.step - 1] {
+                        .Wait(_) => .Some(pending)
+                        .Action(_) => .None
+                    }
+                } else { .None }
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+    let played: Vec<u64> = []
+    let pi: u64 = 0
+    while pi < state.played.len() {
+        if cue_holds(c.cues, state.played[pi]) { played.push(state.played[pi]) }
+        pi += 1
+    }
+    next.played = played
+    next.fault = match state.fault {
+        .Some(fault) => match cue_position(c.cues, fault.cue) {
+            .Some(index) => if fault.step < c.cues[index].steps.len() { .Some(fault) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+    next.armed = match state.armed {
+        .Some(armed) => if cue_holds(c.cues, armed.cue) { .Some(armed) } else { .None }
+        .None => .None
+    }
+    next
+}
+
+priv fn previous_index(previous: Vec<u64>, cue: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < previous.len() {
+        if previous[i] == cue { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn previous_contains(previous: Vec<u64>, cue: u64) -> bool {
+    let i: u64 = 0
+    while i < previous.len() {
+        if previous[i] == cue { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn cue_added(previous: Vec<u64>, cue: u64) -> bool {
+    !previous_contains(previous, cue)
+}
+
+priv fn cue_after_end(cues: Vec<StackCue>, previous: Vec<u64>) -> Option<u64> {
+    let last_surviving: i64 = -1
+    let i: u64 = 0
+    while i < cues.len() {
+        if !cue_added(previous.clone(), cues[i].id) { last_surviving = i.to_i64() }
+        i += 1
+    }
+    let j = if last_surviving < 0 { 0 } else { last_surviving.to_u64() + 1 }
+    let k = j
+    while k < cues.len() {
+        if cue_added(previous.clone(), cues[k].id) { return .Some(cues[k].id) }
+        k += 1
+    }
+    .None
+}

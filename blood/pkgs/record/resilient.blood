@@ -1,0 +1,612 @@
+namespace freemix.record
+
+/// Free space reported by the simulated probe when no scripted value was set (1 TiB).
+pub const REC_DISK_SIM_DEFAULT_FREE: u64 = 1_099_511_627_776
+
+/// Disk-capacity and write-failure probe used by resilient recording.
+pub service RecDiskProbe default RecDiskProbe.Sim {
+    fn free_bytes(root: str) -> u64
+    fn fail_writes(root: str) -> bool
+    fn set_free(root: str, bytes: u64)
+    fn set_fail_writes(root: str, fail: bool)
+    fn clear(root: str)
+    fn reset()
+}
+
+pub layer RecDiskProbe.Sim: RecDiskProbe {
+    let free: std.sync.Mutex<Map<str, u64>> = std.sync.Mutex.new(Map.new())
+    let fails: std.sync.Mutex<Map<str, bool>> = std.sync.Mutex.new(Map.new())
+    fn free_bytes(root: str) -> u64 {
+        free.with { mut m => m.lookup_str(root) ?? REC_DISK_SIM_DEFAULT_FREE }
+    }
+    fn fail_writes(root: str) -> bool {
+        fails.with { mut m => m.lookup_str(root) ?? false }
+    }
+    fn set_free(root: str, bytes: u64) {
+        free.with { mut m => m.insert(root.clone(), bytes) }
+    }
+    fn set_fail_writes(root: str, fail: bool) {
+        fails.with { mut m => m.insert(root.clone(), fail) }
+    }
+    fn clear(root: str) {
+        free.with { mut m => { let _ = m.remove(root.clone()) } }
+        fails.with { mut m => { let _ = m.remove(root.clone()) } }
+    }
+    fn reset() {
+        free.with { mut m => m.clear() }
+        fails.with { mut m => m.clear() }
+    }
+}
+
+pub bundle RecSimDisk = { RecDiskProbe.Sim }
+
+/// Classification of one root/segment failure.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum RecFailureKind {
+    Full
+    SimulatedWriteFailure
+    ReadOnly
+    Missing
+    Exhausted
+}
+
+/// One bounded, retained failure record.
+@derive(Eq, Show, std.Json)
+pub struct RecFailureRecord {
+    pub root: str
+    pub segment_index: u64
+    pub kind: RecFailureKind
+    pub detail: str
+}
+
+/// Resilient configuration: placement roots plus rotation and reserve policy.
+@derive(Eq, Show, std.Json)
+pub struct ResilientConfig {
+    pub name: str
+    pub format: RecFormat = .Fmp4
+    pub policy: SegmentPolicy = SegmentPolicy { max_frames: .None, max_bytes: .None, max_duration_ns: .None }
+    pub roots: Vec<str>
+    pub min_free_bytes: u64 = 0
+    pub max_errors: u64 = 32
+}
+
+pub fn ResilientConfig.new(name: str, roots: Vec<str>, format: RecFormat, policy: SegmentPolicy) -> ResilientConfig fails { ResilientError } {
+    let cfg = ResilientConfig { name: name.clone(), format, policy, roots: roots.clone(), min_free_bytes: 0, max_errors: 32 }
+    cfg.validate()?
+    cfg
+}
+
+pub fn ResilientConfig.validate(c: ResilientConfig) -> () fails { ResilientError } {
+    try { validate_session_name(c.name)? } catch { e => fail ResilientError.InvalidConfig { detail: rec_error_text(e) } }
+    try { c.policy.validate()? } catch { e => fail ResilientError.InvalidConfig { detail: rec_error_text(e) } }
+    if c.roots.len() == 0 || c.roots.len() > MAX_SESSION_ROOTS {
+        fail ResilientError.InvalidConfig { detail: "resilient recorder needs 1..=4 roots" }
+    }
+    let i: u64 = 0
+    while i < c.roots.len() {
+        if c.roots[i].len() == 0 {
+            fail ResilientError.InvalidConfig { detail: "recording root path must be non-empty" }
+        }
+        let j: u64 = 0
+        while j < i {
+            if c.roots[j] == c.roots[i] {
+                fail ResilientError.InvalidConfig { detail: "duplicate recording root" }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    if c.max_errors == 0 || c.max_errors > MAX_SESSION_ERRORS {
+        fail ResilientError.InvalidConfig { detail: "max_errors must be 1..=64" }
+    }
+}
+
+/// Errors from resilient placement, writes, and recovery.
+@derive(Eq, Show)
+pub enum ResilientError {
+    InvalidConfig { detail: str }
+    InvalidState { operation: str }
+    NoSpace { root: str, free: u64, required: u64 }
+    WriteFailed { root: str, detail: str }
+    Exhausted { detail: str }
+    CorruptManifest { detail: str }
+    NotFound { what: str }
+    Io { detail: str }
+}
+
+/// Failover-capable recorder that commits segments atomically to MemFs/host Fs and
+/// keeps an atomic JSON manifest up to date in the active root.
+pub struct ResilientRecorder {
+    pub config: ResilientConfig
+    pub session: RecorderSession
+    pub generation: u64
+    pub root_index: u64
+    pub seg_roots: Map<u64, str>
+    pub disabled_roots: Vec<str>
+    pub errors: Vec<RecFailureRecord>
+}
+
+pub fn ResilientRecorder.new(config: ResilientConfig) -> ResilientRecorder fails { ResilientError } {
+    config.validate()?
+    let rc = RecorderConfig { name: config.name.clone(), format: config.format, policy: config.policy, queue: QueueLimits { max_events: 256, max_bytes: 67_108_864 } }
+    let session = try { RecorderSession.new(rc)? } catch { e => fail ResilientError.InvalidConfig { detail: rec_error_text(e) } }
+    ResilientRecorder {
+        config: config.clone(),
+        session,
+        generation: 0,
+        root_index: 0,
+        seg_roots: Map.new(),
+        disabled_roots: [],
+        errors: [],
+    }
+}
+
+priv fn ResilientRecorder.record_error(
+    mut r: ResilientRecorder,
+    root: str,
+    segment_index: u64,
+    kind: RecFailureKind,
+    detail: str,
+) -> () {
+    if r.errors.len() >= r.config.max_errors {
+        r.errors = r.errors.slice(1, r.errors.len())
+    }
+    r.errors.push(RecFailureRecord { root: root.clone(), segment_index, kind, detail: detail.clone() })
+}
+
+priv fn ResilientRecorder.disable_root(mut r: ResilientRecorder, root: str) -> () {
+    if !r.disabled_roots.contains(root.clone()) {
+        r.disabled_roots.push(root.clone())
+    }
+}
+
+priv fn ResilientRecorder.segment_root(r: ResilientRecorder, index: u64) -> Option<str> {
+    r.seg_roots.lookup(index)
+}
+
+priv fn ResilientRecorder.active_root(r: ResilientRecorder) -> str {
+    if r.config.roots.len() == 0 { return "".clone() }
+    r.config.roots[r.root_index].clone()
+}
+
+priv fn ResilientRecorder.pick_root(mut r: ResilientRecorder, segment_index: u64) -> u64 needs { RecDiskProbe, std.sys.Fs } fails { ResilientError } {
+    let i: u64 = 0
+    while i < r.config.roots.len() {
+        let root = r.config.roots[i].clone()
+        if r.disabled_roots.contains(root.clone()) {
+            i += 1
+            continue
+        }
+        if RecDiskProbe.fail_writes(root) {
+            r.record_error(root.clone(), segment_index, .SimulatedWriteFailure, "probe reports write failure")
+            r.disable_root(root)
+            i += 1
+            continue
+        }
+        let free = RecDiskProbe.free_bytes(root)
+        if free < r.config.min_free_bytes {
+            r.record_error(root.clone(), segment_index, .Full, "free space below reserve")
+            i += 1
+            continue
+        }
+        let dir_ok = try {
+            std.sys.Fs.make_dir_all(root)?
+            true
+        } catch { _ => false }
+        if !dir_ok {
+            r.record_error(root.clone(), segment_index, .ReadOnly, "root directory is not writable")
+            r.disable_root(root)
+            i += 1
+            continue
+        }
+        return i
+    }
+    fail ResilientError.Exhausted { detail: "no usable recording root" }
+}
+
+priv fn ResilientRecorder.write_segment(
+    r: ResilientRecorder,
+    index: u64,
+    root: str,
+    has_data: bool,
+) -> () needs { RecDiskProbe, std.sys.Fs } fails { ResilientError } {
+    if RecDiskProbe.fail_writes(root) {
+        fail ResilientError.WriteFailed { root: root.clone(), detail: "simulated write failure" }
+    }
+    let seg = match find_segment(r.session, index) {
+        .Some(s) => s,
+        .None => fail ResilientError.InvalidState { operation: "write missing segment" },
+    }
+    let dir_ok = try {
+            std.sys.Fs.make_dir_all(root)?
+            true
+        } catch { _ => false }
+    if !dir_ok {
+        fail ResilientError.WriteFailed { root: root.clone(), detail: "cannot create segment root" }
+    }
+    let path = "${root}/${seg.name}"
+    let bytes: Vec<u8> = if has_data { seg.data.clone() } else { seg.data.clone() }
+    let write_ok = try {
+            std.sys.Fs.write_atomic(path, bytes)?
+            true
+        } catch { _ => false }
+    if !write_ok {
+        fail ResilientError.WriteFailed { root: root.clone(), detail: "atomic segment write failed" }
+    }
+}
+
+priv fn find_segment(s: RecorderSession, index: u64) -> Option<SegmentRecord> {
+    for seg in s.segments {
+        if seg.index == index { return .Some(seg.clone()) }
+    }
+    .None
+}
+
+/// Writes the manifest JSON atomically to the active root, advancing generation.
+pub fn ResilientRecorder.persist_manifest(mut r: ResilientRecorder) -> () needs { std.sys.Fs } fails { ResilientError } {
+    let segs: Vec<ManifestSegment> = []
+    for seg in r.session.segments {
+        let root = r.seg_roots.lookup(seg.index) ?? r.active_root()
+        segs.push(ManifestSegment {
+            index: seg.index,
+            name: seg.name.clone(),
+            root,
+            state: seg.state,
+            frames: seg.frames,
+            bytes: seg.bytes,
+            duration_ns: seg.duration_ns,
+        })
+    }
+    let body = SessionManifestBody {
+        version: 1,
+        name: r.config.name.clone(),
+        format: r.config.format,
+        state: r.session.state,
+        segment_index: r.session.segment_index,
+        total_frames: r.session.total_frames,
+        total_bytes: r.session.total_bytes,
+        total_duration_ns: r.session.total_duration_ns,
+        paused_ns: r.session.paused_ns,
+        rotations: r.session.rotations,
+        failovers: r.session.failovers,
+        segments: segs,
+    }
+    r.generation += 1
+    let env = build_manifest_envelope(r.generation, body)
+    let json = encode_manifest_envelope(env)
+    let root = r.active_root()
+    let path = "${root}/${session_manifest_name(r.config.name)}"
+    let ok = try {
+        std.sys.Fs.make_dir_all(root)?
+        let bytes: Vec<u8> = std.bytes.of_str(json)
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch { _ => false }
+    if !ok {
+        fail ResilientError.WriteFailed { root, detail: "atomic manifest write failed" }
+    }
+}
+
+/// Starts recording on the first usable root; refuses cleanly when no root clears reserve.
+pub fn ResilientRecorder.start(mut r: ResilientRecorder) -> () needs { RecDiskProbe, std.sys.Fs } fails { ResilientError } {
+    if !(r.session.state is .Idle) {
+        fail ResilientError.InvalidState { operation: "start" }
+    }
+    let chosen = r.pick_root(1)?
+    let root = r.config.roots[chosen].clone()
+    r.root_index = chosen
+    let started = try {
+        r.session.start()?
+        true
+    } catch { _ => false }
+    if !started {
+        fail ResilientError.InvalidState { operation: "start session" }
+    }
+    r.seg_roots.insert(1, root)
+    r.persist_manifest()?
+    let attached = try {
+        r.write_segment(1, r.active_root(), false)?
+        true
+    } catch { _ => false }
+    if !attached {
+        let reason = "initial segment write failed"
+        r.session.fail(reason)
+        r.record_error(r.active_root(), 1, .SimulatedWriteFailure, reason)
+        r.disable_root(r.active_root())
+        fail ResilientError.WriteFailed { root: r.active_root(), detail: reason }
+    }
+}
+
+/// Appends a frame, flushes the active segment atomically, rotates on policy boundaries,
+/// and fails over to a fresh segment index on the next usable root after a write failure.
+pub fn ResilientRecorder.append_frame(
+    mut r: ResilientRecorder,
+    kind: u8,
+    payload: [u8],
+    duration_ns: u64,
+) -> u64 needs { RecDiskProbe, std.sys.Fs } fails { ResilientError } {
+    if !(r.session.state is .Recording) {
+        fail ResilientError.InvalidState { operation: "append" }
+    }
+    let appended = try {
+        r.session.append_frame(kind, payload, duration_ns)?
+        true
+    } catch { _ => false }
+    if !appended {
+        fail ResilientError.InvalidState { operation: "append frame" }
+    }
+    let seg_index = r.session.segment_index
+    let root = r.segment_root(seg_index) ?? r.active_root()
+    let flush = try {
+        r.write_segment(seg_index, root.clone(), true)?
+        true
+    } catch { _ => false }
+    if !flush {
+        // Mark failed root disabled, record failure, and re-home media into a fresh segment.
+        r.record_error(root.clone(), seg_index, .SimulatedWriteFailure, "segment write failed")
+        r.disable_root(root.clone())
+        let picked: Option<u64> = try { Option.Some(r.pick_root(seg_index + 1)?) } catch { _ => Option.None }
+        let next_root_idx = match picked {
+            .Some(v) => v,
+            .None => {
+                r.session.fail("no fallback root available")
+                fail ResilientError.Exhausted { detail: "no fallback root available" }
+            }
+        }
+        let new_root = r.config.roots[next_root_idx].clone()
+        r.root_index = next_root_idx
+        let new_index = try { r.session.failover_rehome("segment write failed")? } catch { _ => fail ResilientError.InvalidState { operation: "failover" } }
+        r.seg_roots.insert(new_index, new_root.clone())
+        let retried = try {
+            r.write_segment(new_index, new_root.clone(), true)?
+            true
+        } catch { _ => false }
+        if !retried {
+            r.record_error(new_root.clone(), new_index, .SimulatedWriteFailure, "fallback segment write failed")
+            r.session.fail("fallback segment write failed")
+            fail ResilientError.WriteFailed { root: new_root, detail: "fallback segment write failed" }
+        }
+        r.persist_manifest()?
+        return new_index
+    }
+    // Flush committed/open state: rotate after successful write so no media is lost.
+    let rotated = try { r.session.rotate_if_needed()? } catch { _ => false }
+    if rotated {
+        let fresh = r.session.segment_index
+        r.seg_roots.insert(fresh, root)
+    }
+    r.persist_manifest()?
+    r.session.segment_index
+}
+
+pub fn ResilientRecorder.pause(mut r: ResilientRecorder) -> () fails { ResilientError } {
+    if !(r.session.state is .Recording) {
+        fail ResilientError.InvalidState { operation: "pause" }
+    }
+    r.session.state = .Paused
+}
+
+pub fn ResilientRecorder.resume(mut r: ResilientRecorder) -> () fails { ResilientError } {
+    if !(r.session.state is .Paused) {
+        fail ResilientError.InvalidState { operation: "resume" }
+    }
+    r.session.state = .Recording
+}
+
+pub fn ResilientRecorder.tick(mut r: ResilientRecorder, ns: u64) -> () {
+    r.session.tick(ns)
+}
+
+pub fn ResilientRecorder.rotate(mut r: ResilientRecorder) -> () needs { RecDiskProbe, std.sys.Fs } fails { ResilientError } {
+    if !(r.session.state is .Recording) {
+        fail ResilientError.InvalidState { operation: "rotate" }
+    }
+    let rotated = try {
+        r.session.rotate()?
+        true
+    } catch { _ => false }
+    if !rotated { fail ResilientError.InvalidState { operation: "rotate" } }
+    let fresh = r.session.segment_index
+    r.seg_roots.insert(fresh, r.active_root())
+    // Write an empty open file for the new segment.
+    let empty_ok = try {
+        let root = r.active_root()
+        r.write_segment(fresh, root, false)?
+        true
+    } catch { _ => false }
+    if !empty_ok {
+        fail ResilientError.WriteFailed { root: r.active_root(), detail: "open segment write failed" }
+    }
+    r.persist_manifest()?
+}
+
+pub fn ResilientRecorder.stop(mut r: ResilientRecorder) -> () needs { RecDiskProbe, std.sys.Fs } fails { ResilientError } {
+    if !(r.session.state is .Recording) && !(r.session.state is .Paused) {
+        fail ResilientError.InvalidState { operation: "stop" }
+    }
+    let stopped = try {
+        r.session.stop()?
+        true
+    } catch { _ => false }
+    if !stopped { fail ResilientError.InvalidState { operation: "stop" } }
+    r.persist_manifest()?
+}
+
+/// Writes a session manifest envelope atomically to a path.
+pub fn write_session_manifest_atomic(path: str, env: SessionManifestEnvelope) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let json = encode_manifest_envelope(env)
+    let bytes: Vec<u8> = std.bytes.of_str(json)
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+/// Reads and validates a manifest envelope from a path.
+pub fn read_session_manifest_file(path: str) -> SessionManifestEnvelope needs { std.sys.Fs } fails { ResilientError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ResilientError.NotFound { what: "session manifest" }
+        std.Malformed { .. } => fail ResilientError.CorruptManifest { detail: "manifest is not UTF-8" }
+    }
+    try { decode_manifest_envelope(text)? } catch { _ => fail ResilientError.CorruptManifest { detail: "manifest JSON or checksum invalid" } }
+}
+
+// --- Torn-segment repair and session recovery ---
+
+/// Raw PCM alignment metadata: aligned byte count and dropped trailing bytes.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PcmRepair {
+    pub aligned_bytes: u64
+    pub dropped_bytes: u64
+}
+
+/// Truncates a raw PCM byte length down to whole frames of `block_align`.
+pub fn repair_raw_pcm(len: u64, block_align: u64) -> PcmRepair {
+    let aligned = align_down(len, block_align)
+    PcmRepair { aligned_bytes: aligned, dropped_bytes: len - aligned }
+}
+
+/// Truncates a raw PCM byte slice down to whole frames.
+pub fn truncate_raw_pcm(bytes: [u8], block_align: u64) -> Vec<u8> {
+    let aligned = align_down(bytes.len(), block_align)
+    bytes[0..aligned].to_vec()
+}
+
+/// Repaired spool/container segment with valid byte count and frame count.
+@derive(Eq, Show)
+pub struct SegmentRepair {
+    pub repaired: Vec<u8>
+    pub original_bytes: u64
+    pub valid_bytes: u64
+    pub truncated_bytes: u64
+    pub frames: u64
+}
+
+/// Repairs a spool segment of frame records (truncates torn trailing partial record).
+pub fn repair_spool_segment(bytes: [u8]) -> SegmentRepair {
+    let scan = scan_record_frames(bytes)
+    let repaired = bytes[0..scan.valid_bytes].to_vec()
+    SegmentRepair {
+        repaired,
+        original_bytes: bytes.len(),
+        valid_bytes: scan.valid_bytes,
+        truncated_bytes: bytes.len() - scan.valid_bytes,
+        frames: scan.frames.len(),
+    }
+}
+
+/// Repairs container bytes according to format: WAV alignment, fMP4 fragment boundary,
+/// or record-spool frame boundary; refuses formats that do not parse.
+pub fn repair_segment_bytes(format: RecFormat, bytes: [u8]) -> SegmentRepair fails { RecError } {
+    match format {
+        .Wav => {
+            if bytes.len() >= 4 && std.bytes.eq(bytes[0..4], b"RIFF") {
+                let rep = repair_wav_bytes(bytes)?
+                let frames = rep.frames
+                return SegmentRepair {
+                    repaired: rep.repaired,
+                    original_bytes: rep.original_len,
+                    valid_bytes: rep.repaired.len(),
+                    truncated_bytes: rep.truncated_bytes,
+                    frames,
+                }
+            }
+            repair_spool_segment(bytes)
+        }
+        .Fmp4 => {
+            if bytes.len() >= 12 && std.bytes.eq(bytes[4..8], b"ftyp") {
+                let rep = repair_fmp4_bytes(bytes)
+                let scan = scan_fmp4(rep.repaired)
+                let frames: u64 = 0
+                for f in scan.fragments {
+                    for tr in f.tracks { frames += tr.sample_count.to_u64() }
+                }
+                return SegmentRepair {
+                    repaired: rep.repaired,
+                    original_bytes: rep.original_len,
+                    valid_bytes: rep.valid_bytes,
+                    truncated_bytes: rep.truncated_bytes,
+                    frames,
+                }
+            }
+            repair_spool_segment(bytes)
+        }
+    }
+}
+
+/// One segment recovered from a manifest and its file on disk.
+@derive(Eq, Show)
+pub struct RecoveredSegment {
+    pub index: u64
+    pub name: str
+    pub root: str
+    pub state: SegmentState
+    pub original_bytes: u64
+    pub valid_bytes: u64
+    pub truncated_bytes: u64
+    pub frames: u64
+}
+
+/// Result of recovering the newest valid manifest and repairing each segment.
+@derive(Eq, Show)
+pub struct SessionRecovery {
+    pub manifest: SessionManifestEnvelope
+    pub segments: Vec<RecoveredSegment>
+}
+
+/// Scans candidate roots for the highest-generation valid manifest and repairs each segment.
+pub fn recover_session(roots: [str], name: str) -> SessionRecovery needs { std.sys.Fs } fails { ResilientError } {
+    let best: Option<SessionManifestEnvelope> = .None
+    for root in roots {
+        let path = "${root}/${session_manifest_name(name)}"
+        let text_opt: Option<str> = try { Option.Some(std.sys.Fs.read_text(path)?) } catch { _ => Option.None }
+        let text = match text_opt {
+            .Some(t) => t,
+            .None => continue,
+        }
+        let env_opt: Option<SessionManifestEnvelope> = try { Option.Some(decode_manifest_envelope(text)?) } catch { _ => Option.None }
+        let env = match env_opt {
+            .Some(e) => e,
+            .None => continue,
+        }
+        if env.body.name != name { continue }
+        match best {
+            .Some(current) => if env.generation > current.generation { best = .Some(env) },
+            .None => best = .Some(env),
+        }
+    }
+    let manifest = match best {
+        .Some(m) => m,
+        .None => fail ResilientError.NotFound { what: "valid session manifest across roots" },
+    }
+    let out: Vec<RecoveredSegment> = []
+    for seg in manifest.body.segments {
+        let path = "${seg.root}/${seg.name}"
+        let file_opt: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(path)?) } catch { _ => Option.None }
+        match file_opt {
+            .Some(bytes) => {
+                let repaired = try { repair_segment_bytes(manifest.body.format, bytes)? } catch { e => fail ResilientError.CorruptManifest { detail: rec_error_text(e) } }
+                out.push(RecoveredSegment {
+                    index: seg.index,
+                    name: seg.name.clone(),
+                    root: seg.root.clone(),
+                    state: seg.state,
+                    original_bytes: repaired.original_bytes,
+                    valid_bytes: repaired.valid_bytes,
+                    truncated_bytes: repaired.truncated_bytes,
+                    frames: repaired.frames,
+                })
+            }
+            .None => out.push(RecoveredSegment {
+                index: seg.index,
+                name: seg.name.clone(),
+                root: seg.root.clone(),
+                state: seg.state,
+                original_bytes: seg.bytes,
+                valid_bytes: 0,
+                truncated_bytes: seg.bytes,
+                frames: 0,
+            }),
+        }
+    }
+    SessionRecovery { manifest, segments: out }
+}

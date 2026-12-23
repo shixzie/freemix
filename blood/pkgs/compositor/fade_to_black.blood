@@ -1,0 +1,167 @@
+namespace freemix.compositor
+
+// ---------------------------------------------------------------------------
+// Fade-to-black: exact rational positions, curve evaluation, straight-alpha
+// RGB scaling (port of fade_to_black.rs plan semantics plus the three curves
+// exposed by freemix.types.FadeToBlackCurve).
+// ---------------------------------------------------------------------------
+
+pub const MAX_FADE_TO_BLACK_DENOMINATOR: u64 = 65_535
+
+/// An exact rational position in the closed `[0, 1]` Fade-to-Black interval.
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub struct FadePosition {
+    pub numerator: u16
+    pub denominator: u16
+}
+
+pub const FADE_LIVE: FadePosition = FadePosition { numerator: 0, denominator: 1 }
+pub const FADE_BLACK: FadePosition = FadePosition { numerator: 1, denominator: 1 }
+
+pub fn FadePosition.compile(numerator: u64, denominator: u64) -> FadePosition fails { FadeError } {
+    if denominator == 0u64 { fail FadeError.ZeroDenominator }
+    if denominator > MAX_FADE_TO_BLACK_DENOMINATOR {
+        fail FadeError.DenominatorLimit { denominator, maximum: MAX_FADE_TO_BLACK_DENOMINATOR }
+    }
+    if numerator > denominator {
+        fail FadeError.PositionOutOfRange { numerator, denominator }
+    }
+    FadePosition { numerator: numerator.to_u16(), denominator: denominator.to_u16() }
+}
+
+pub fn FadePosition.as_f64(p: FadePosition) -> f64 {
+    p.numerator.to_f64() / p.denominator.to_f64()
+}
+
+/// One deterministic Fade-to-Black application plan. `progress` interpolates
+/// from `start` to `end`; equal endpoints hold, reversed endpoints reverse.
+@derive(Eq, Show, std.Json)
+pub struct FadeToBlackPlan {
+    pub start: FadePosition
+    pub end: FadePosition
+    pub progress: FadePosition
+    pub curve: freemix.types.FadeToBlackCurve = .Linear
+}
+
+pub fn FadeToBlackPlan.new(
+    start: FadePosition,
+    end: FadePosition,
+    progress: FadePosition,
+) -> FadeToBlackPlan {
+    FadeToBlackPlan { start, end, progress, curve: .Linear }
+}
+
+pub fn FadeToBlackPlan.with_curve(p: FadeToBlackPlan, curve: freemix.types.FadeToBlackCurve) -> FadeToBlackPlan {
+    FadeToBlackPlan { start: p.start, end: p.end, progress: p.progress, curve: curve.clone() }
+}
+
+/// Resolves the faded-to-black position in `[0, 1]` using rounded `f64`
+/// affine interpolation of the rational endpoints (mirrors Rust).
+pub fn FadeToBlackPlan.resolved_position(p: FadeToBlackPlan) -> f64 {
+    if p.progress.numerator == 0u16 || p.start == p.end {
+        return p.start.as_f64()
+    }
+    if p.progress.numerator == p.progress.denominator {
+        return p.end.as_f64()
+    }
+    let s = p.start.as_f64()
+    let e = p.end.as_f64()
+    let t = p.progress.as_f64()
+    s + (e - s) * t
+}
+
+/// Applies the selected easing curve to a linear `[0, 1]` position.
+pub fn evaluate_fade_curve(curve: freemix.types.FadeToBlackCurve, position: f64) -> f64 {
+    let p = if position < 0.0 { 0.0 } else if position > 1.0 { 1.0 } else { position }
+    match curve {
+        .Linear => p,
+        .EaseInOut => if p < 0.5 { 2.0 * p * p } else { 1.0 - 2.0 * (1.0 - p) * (1.0 - p) },
+        .Smoothstep => p * p * (3.0 - 2.0 * p),
+    }
+}
+
+/// Resolved curve-evaluated blackness factor `0..=1`.
+pub fn FadeToBlackPlan.factor(p: FadeToBlackPlan) -> f64 {
+    evaluate_fade_curve(p.curve, p.resolved_position())
+}
+
+/// Curve-evaluated byte gain `0..=255` (rounded half up).
+pub fn fade_factor_u8(factor: f64) -> u8 {
+    let clamped = if factor < 0.0 { 0.0 } else if factor > 1.0 { 1.0 } else { factor }
+    (clamped * 255.0 + 0.5).to_i64().to_u8()
+}
+
+/// Scales straight-alpha RGB toward black while preserving alpha, using
+/// integer rounding `(c * (255 - gain) + 127) / 255`. A fully transparent
+/// pixel is left untouched. The LA/XD `FadeToBlackCurve` is evaluated once.
+pub fn fade_to_black_pixel(pixel: Rgba8, gain: u8) -> Rgba8 {
+    if pixel.a == 0u8 || gain == 0u8 { return pixel }
+    let inverse = 255u8 - gain
+    Rgba8.new(
+        multiply_u8(pixel.r, inverse),
+        multiply_u8(pixel.g, inverse),
+        multiply_u8(pixel.b, inverse),
+        pixel.a,
+    )
+}
+
+/// Applies Fade-to-Black to a straight-alpha RGBA8 buffer in place. Alpha is
+/// preserved; only RGB is scaled. Exact live (`gain == 255`) returns unchanged.
+pub fn apply_fade_to_black(plan: FadeToBlackPlan, mut data: [u8], pixels: u64) {
+    let gain = fade_factor_u8(plan.factor())
+    if gain == 255u8 { return }
+    let i: u64 = 0
+    while i < pixels {
+        let offset = i * 4
+        if offset + 4 <= data.len() {
+            let px = pixel_at(data, offset)
+            set_pixel_at(mut data, offset, fade_to_black_pixel(px, gain))
+        }
+        i += 1
+    }
+}
+
+/// Full-endpoint behavior from fade_to_black.rs: at position >= 1 every
+/// output pixel becomes opaque black. For strict straight-alpha preservation
+/// call `apply_fade_to_black`; this helper mirrors the source's opaque black
+/// endpoint for premultiplied buffers.
+pub fn apply_fade_to_black_opaque(plan: FadeToBlackPlan, mut data: [u8], pixels: u64) {
+    let position = plan.resolved_position()
+    if position <= 0.0 { return }
+    let gain = fade_factor_u8(evaluate_fade_curve(plan.curve, position))
+    let i: u64 = 0
+    while i < pixels {
+        let offset = i * 4
+        if offset + 4 <= data.len() {
+            if position >= 1.0 {
+                set_pixel_at(mut data, offset, Rgba8.new(0, 0, 0, 255))
+            } else {
+                let px = pixel_at(data, offset)
+                let black = Rgba8.new(0, 0, 0, 255)
+                let amount = 255u8 - gain
+                set_pixel_at(mut data, offset, Rgba8.new(
+                    lerp_u8(px.r, black.r, amount),
+                    lerp_u8(px.g, black.g, amount),
+                    lerp_u8(px.b, black.b, amount),
+                    lerp_u8(px.a, black.a, amount),
+                ))
+            }
+        }
+        i += 1
+    }
+}
+
+/// Linear-light variant using the `color` package: decodes sRGB, scales linear
+/// RGB by the curve factor, preserves alpha, re-encodes sRGB.
+pub fn fade_to_black_linear_pixel(pixel: Rgba8, factor: f64) -> Rgba8 {
+    if pixel.a == 0u8 { return pixel }
+    let scaled = scale_linear_srgb_pixel(pixel.r, pixel.g, pixel.b, factor)
+    Rgba8.new(scaled[0], scaled[1], scaled[2], pixel.a)
+}
+
+@derive(Copy, Eq, Show)
+pub enum FadeError {
+    ZeroDenominator
+    DenominatorLimit { denominator: u64, maximum: u64 }
+    PositionOutOfRange { numerator: u64, denominator: u64 }
+}

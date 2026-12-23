@@ -1,0 +1,494 @@
+namespace freemix.record
+
+priv fn t_limits_result(doc: str) -> Option<TrackLimitsError> {
+    try {
+        let _ = RecTrackLimits.from_document(doc)?
+        Option.None
+    } catch { e => Option.Some(e) }
+}
+
+priv fn t_loudness_result(doc: str) -> Option<TrackLoudnessError> {
+    try {
+        let _ = decode_track_loudness(doc)?
+        Option.None
+    } catch { e => Option.Some(e) }
+}
+
+priv fn t_map_doc_result(doc: str) -> Option<TrackMapDocumentError> {
+    try {
+        let _ = RecorderTrackMap.from_document(doc)?
+        Option.None
+    } catch { e => Option.Some(e) }
+}
+
+priv fn t_iso_result(r: IsoTapRoster) -> Option<IsoTapError> {
+    try {
+        let _ = IsoTapRoster.from_manifest(r.to_manifest())?
+        Option.None
+    } catch { e => Option.Some(e) }
+}
+
+test "track map canonical document roundtrips and preserves layout" {
+    let buses: Vec<BusEntry> = [
+        BusEntry { bus: RecBus.Master, channels: 2 },
+        BusEntry { bus: RecBus.Aux { number: 7 }, channels: 4 },
+    ].to_vec()
+    let inv = BusInventory.new(buses)?
+    let aux7 = RecBus.Aux { number: 7 }
+    let master = RecordTrack.from_slice("Master", [
+        TrackSource { bus: RecBus.Master, channel: 0 },
+        TrackSource { bus: RecBus.Master, channel: 1 },
+    ])
+    let aux_track = RecordTrack.from_slice("Aux 1-2", [
+        TrackSource { bus: aux7, channel: 0 },
+        TrackSource { bus: aux7, channel: 1 },
+    ])
+    let tracks: Vec<RecordTrack> = [master, aux_track].to_vec()
+    let map = RecorderTrackMap.new(tracks, inv)?
+    let doc = map.to_document()
+    let expected = "freemix-record-track-map 1\ninventory master 2\ninventory aux:7 4\ntrack 4d6173746572 master 0 master 1\ntrack 41757820312d32 aux:7 0 aux:7 1\n"
+    assert doc == expected
+    let back = RecorderTrackMap.from_document(doc)?
+    assert back == map
+    assert back.to_document() == doc
+    assert back.total_channels() == 4
+    let sources = back.interleaved_sources()
+    assert sources.len() == 4
+    assert sources[2].bus == aux7 && sources[2].channel == 0
+
+    let split = map.with_layout(.SplitPerTrack)
+    let split_doc = split.to_document()
+    assert split_doc.starts_with("freemix-record-track-map 1\nlayout split\ninventory master 2\n")
+    let split_back = RecorderTrackMap.from_document(split_doc)?
+    assert split_back.layout is .SplitPerTrack
+    assert split_back == split
+    assert split_back.to_document() == split_doc
+
+    let default_map = RecorderTrackMap.master_stereo()
+    assert default_map.to_document() == "freemix-record-track-map 1\ninventory master 2\ntrack 4d6173746572 master 0 master 1\n"
+}
+
+test "track map accepts whole bus and mono/stereo helpers and validates channels" {
+    let inv = BusInventory.new([BusEntry { bus: RecBus.Master, channels: 4 }].to_vec())?
+    let whole = RecordTrack.whole_bus("Program", RecBus.Master, 4)
+    assert whole.sources.len() == 4
+    assert whole.layout() is .Multichannel { channels: 4 }
+    let mono = RecordTrack.mono("Mono", TrackSource.master(2))
+    assert mono.layout() is .Mono
+    let stereo = RecordTrack.stereo("Stereo", TrackSource.master(0), TrackSource.master(1))
+    assert stereo.layout() is .Stereo
+    let map = RecorderTrackMap.new([mono, stereo].to_vec(), inv)?
+    assert map.total_channels() == 3
+    map.validate_against_channels(4)?
+    let too_few = try {
+        map.validate_against_channels(2)?
+        false
+    } catch { _ => true }
+    assert too_few
+}
+
+test "track map validation rejects malformed maps with specific errors" {
+    let stereo = BusInventory.stereo_master()
+    let empty_tracks: Vec<RecordTrack> = []
+    let no_tracks = try {
+        let _ = RecorderTrackMap.new(empty_tracks, stereo)?
+        false
+    } catch { TrackMapError.NoTracks => true, _ => false }
+    assert no_tracks
+
+    let blank = RecordTrack.mono("", TrackSource.master(0))
+    let bad_name = try {
+        let _ = RecorderTrackMap.new([blank].to_vec(), stereo)?
+        false
+    } catch { TrackMapError.InvalidTrackName { track } => track == 0, _ => false }
+    assert bad_name
+
+    let control = RecordTrack.mono("bad\nname", TrackSource.master(0))
+    let bad_control = try {
+        let _ = RecorderTrackMap.new([control].to_vec(), stereo)?
+        false
+    } catch { TrackMapError.InvalidTrackName { track } => track == 0, _ => false }
+    assert bad_control
+
+    let dup_a = RecordTrack.mono("Same", TrackSource.master(0))
+    let dup_b = RecordTrack.mono("Same", TrackSource.master(1))
+    let dup_names = try {
+        let _ = RecorderTrackMap.new([dup_a, dup_b].to_vec(), stereo)?
+        false
+    } catch { TrackMapError.DuplicateTrackName { track } => track == 1, _ => false }
+    assert dup_names
+
+    let no_sources: Vec<TrackSource> = []
+    let empty_track = RecordTrack.new("Empty", no_sources)
+    let empty_src = try {
+        let _ = RecorderTrackMap.new([empty_track].to_vec(), stereo)?
+        false
+    } catch { TrackMapError.EmptyTrack { track } => track == 0, _ => false }
+    assert empty_src
+
+    let wide_sources: Vec<TrackSource> = []
+    for i in 0..17 {
+        wide_sources.push(TrackSource { bus: RecBus.Aux { number: 1 }, channel: i })
+    }
+    let wide_inv = BusInventory.new([
+        BusEntry { bus: RecBus.Master, channels: 2 },
+        BusEntry { bus: RecBus.Aux { number: 1 }, channels: 16 },
+    ].to_vec())?
+    let wide = RecordTrack.new("Wide", wide_sources)
+    let too_wide = try {
+        let _ = RecorderTrackMap.new([wide].to_vec(), wide_inv)?
+        false
+    } catch { TrackMapError.TrackTooWide { track, channels } => track == 0 && channels == 17, _ => false }
+    assert too_wide
+
+    let out_of_range = RecordTrack.mono("OOR", TrackSource.master(2))
+    let oor = try {
+        let _ = RecorderTrackMap.new([out_of_range].to_vec(), stereo)?
+        false
+    } catch { TrackMapError.ChannelOutOfRange { track, channel, bus_channels, .. } => track == 0 && channel == 2 && bus_channels == 2, _ => false }
+    assert oor
+
+    let unknown_bus = RecordTrack.mono("Aux8", TrackSource { bus: RecBus.Aux { number: 8 }, channel: 0 })
+    let unknown = try {
+        let _ = RecorderTrackMap.new([unknown_bus].to_vec(), stereo)?
+        false
+    } catch { TrackMapError.UnknownBus { track, .. } => track == 0, _ => false }
+    assert unknown
+
+    let dup_src = RecordTrack.from_slice("Dup", [
+        TrackSource.master(0),
+        TrackSource.master(0),
+    ])
+    let duplicate_source = try {
+        let _ = RecorderTrackMap.new([dup_src].to_vec(), stereo)?
+        false
+    } catch { TrackMapError.DuplicateSource { track, channel, .. } => track == 0 && channel == 0, _ => false }
+    assert duplicate_source
+
+    // 5 tracks x 16 channels = 80 channels > 64 limit.
+    let big_inv = BusInventory.new([BusEntry { bus: RecBus.Master, channels: 16 }].to_vec())?
+    let many: Vec<RecordTrack> = []
+    for i in 0..5 {
+        many.push(RecordTrack.whole_bus("T${i}", RecBus.Master, 16))
+    }
+    let too_many_channels = try {
+        let _ = RecorderTrackMap.new(many, big_inv)?
+        false
+    } catch { TrackMapError.TooManyChannels { count } => count == 80, _ => false }
+    assert too_many_channels
+
+    let bad_bus = try { let _ = BusInventory.new([BusEntry { bus: RecBus.Master, channels: 0 }].to_vec())?; false } catch { TrackMapError.InvalidBusChannelCount { channels, .. } => channels == 0, _ => false }
+    assert bad_bus
+    let bad_bus_hi = try { let _ = BusInventory.new([BusEntry { bus: RecBus.Master, channels: 65 }].to_vec())?; false } catch { TrackMapError.InvalidBusChannelCount { channels, .. } => channels == 65, _ => false }
+    assert bad_bus_hi
+    let dup_bus = try {
+        let _ = BusInventory.new([
+            BusEntry { bus: RecBus.Master, channels: 2 },
+            BusEntry { bus: RecBus.Master, channels: 2 },
+        ].to_vec())?
+        false
+    } catch { TrackMapError.DuplicateBus { .. } => true, _ => false }
+    assert dup_bus
+    let many_buses: Vec<BusEntry> = []
+    for i in 0..66 {
+        many_buses.push(BusEntry { bus: RecBus.Master, channels: 2 })
+    }
+    let too_many_buses = try { let _ = BusInventory.new(many_buses)?; false } catch { TrackMapError.TooManyBuses { count } => count == 66, _ => false }
+    assert too_many_buses
+
+    let too_many_tracks: Vec<RecordTrack> = []
+    for i in 0..33 {
+        too_many_tracks.push(RecordTrack.mono("T${i}", TrackSource.master(0)))
+    }
+    let track_limit = try {
+        let _ = RecorderTrackMap.new(too_many_tracks, stereo)?
+        false
+    } catch { TrackMapError.TooManyTracks { count } => count == 33, _ => false }
+    assert track_limit
+}
+
+test "track map routing interleaves bus frames per track" {
+    let inv = BusInventory.new([
+        BusEntry { bus: RecBus.Master, channels: 2 },
+        BusEntry { bus: RecBus.Aux { number: 1 }, channels: 2 },
+    ].to_vec())?
+    let aux1 = RecBus.Aux { number: 1 }
+    let map = RecorderTrackMap.new([
+        RecordTrack.stereo("Master", TrackSource.master(0), TrackSource.master(1)),
+        RecordTrack.mono("MixMinus", TrackSource { bus: aux1, channel: 1 }),
+    ].to_vec(), inv)?
+    let inputs: Map<u64, Vec<f32>> = Map.new()
+    let master_data: Vec<f32> = [1.0f32, 2.0, 3.0, 4.0].to_vec()
+    let aux_data: Vec<f32> = [10.0f32, 20.0, 30.0, 40.0].to_vec()
+    inputs.insert(0, master_data)
+    inputs.insert(1, aux_data)
+    let outputs = map.route(2, inputs)?
+    assert outputs.len() == 2
+    assert outputs[0].len() == 4 && outputs[1].len() == 2
+    assert outputs[0][0] == 1.0 && outputs[0][1] == 2.0 && outputs[0][2] == 3.0 && outputs[0][3] == 4.0
+    assert outputs[1][0] == 20.0 && outputs[1][1] == 40.0
+
+    let missing: Map<u64, Vec<f32>> = Map.new()
+    let miss_err = try {
+        let _ = map.route(2, missing)?
+        false
+    } catch { TrackMapError.MissingBusInput { .. } => true, _ => false }
+    assert miss_err
+
+    let wrong_len: Map<u64, Vec<f32>> = Map.new()
+    let bad_data: Vec<f32> = [1.0f32, 2.0].to_vec()
+    wrong_len.insert(0, bad_data)
+    let len_err = try {
+        let _ = map.route(2, wrong_len)?
+        false
+    } catch { TrackMapError.BusInputLength { expected, actual, .. } => expected == 4 && actual == 2, _ => false }
+    assert len_err
+
+    let extra: Map<u64, Vec<f32>> = Map.new()
+    let extra_data: Vec<f32> = [0.0f32].to_vec()
+    extra.insert(9, extra_data)
+    let extra_err = try {
+        let _ = map.route(2, extra)?
+        false
+    } catch { TrackMapError.UnexpectedBusInput { .. } => true, _ => false }
+    assert extra_err
+
+    let too_many_frames = try {
+        let m: Map<u64, Vec<f32>> = Map.new()
+        let _ = map.route(MAX_ROUTE_FRAMES + 1, m)?
+        false
+    } catch { TrackMapError.TooManyFrames { frames } => frames == MAX_ROUTE_FRAMES + 1, _ => false }
+    assert too_many_frames
+}
+
+test "track map document parser is strict" {
+    let header_err = t_map_doc_result("freemix-record-track-map 2\n")
+    assert header_err == Option.Some(TrackMapDocumentError.Header)
+    let no_inventory = t_map_doc_result("freemix-record-track-map 1\n")
+    assert no_inventory == Option.Some(TrackMapDocumentError.Inventory)
+    let layout_late = t_map_doc_result("freemix-record-track-map 1\ninventory master 2\nlayout split\n")
+    assert layout_late == Option.Some(TrackMapDocumentError.Layout)
+    let bad_layout = t_map_doc_result("freemix-record-track-map 1\nlayout interleaved\n")
+    assert bad_layout == Option.Some(TrackMapDocumentError.Layout)
+    let track_before_inv = t_map_doc_result("freemix-record-track-map 1\ntrack 4d master 0\ninventory master 2\n")
+    assert track_before_inv == Option.Some(TrackMapDocumentError.Order)
+    let out_of_order = t_map_doc_result("freemix-record-track-map 1\ninventory aux:1 2\ninventory master 2\n")
+    assert out_of_order == Option.Some(TrackMapDocumentError.Order)
+    let dup_inv = t_map_doc_result("freemix-record-track-map 1\ninventory master 2\ninventory master 2\ntrack 4d master 0\n")
+    assert dup_inv == Option.Some(TrackMapDocumentError.Inventory)
+    let bad_bus_token = t_map_doc_result("freemix-record-track-map 1\ninventory aux:8 2\ntrack 4d master 0\n")
+    assert bad_bus_token == Option.Some(TrackMapDocumentError.Inventory)
+    let bad_hex = t_map_doc_result("freemix-record-track-map 1\ninventory master 2\ntrack zz master 0\n")
+    assert bad_hex == Option.Some(TrackMapDocumentError.Track)
+    let bad_channel = t_map_doc_result("freemix-record-track-map 1\ninventory master 2\ntrack 4d master 9\n")
+    assert bad_channel == Option.Some(TrackMapDocumentError.Map { source: TrackMapError.ChannelOutOfRange { track: 0, bus: RecBus.Master, channel: 9, bus_channels: 2 } })
+    let split_file = split_track_file_name("Mix", 0, "Drums L/R")
+    assert split_file == "Mix_01_Drums_L_R.wav"
+    let split_second = split_track_file_name("Mix", 11, "Aux-1")
+    assert split_second == "Mix_12_Aux-1.wav"
+}
+
+test "track limits canonical document roundtrips and decodes strictly" {
+    let limits = RecTrackLimits.new(.Some(600), .Some(1_073_741_824))?
+    let doc = limits.to_document()
+    assert doc == "freemix-record-track-limits 1\nmax-seconds=600\nmax-bytes=1073741824\n"
+    assert RecTrackLimits.from_document(doc)? == limits
+    assert limits.to_document() == doc
+    let unlimited = RecTrackLimits.unlimited()
+    assert unlimited.to_document() == "freemix-record-track-limits 1\n"
+    assert RecTrackLimits.from_document(unlimited.to_document())? == unlimited
+    let only_seconds = RecTrackLimits.new(.Some(86_400), .None)?
+    assert only_seconds.to_document() == "freemix-record-track-limits 1\nmax-seconds=86400\n"
+    let only_bytes = RecTrackLimits.new(.None, .Some(MAX_TRACK_SEGMENT_BYTES))?
+    assert RecTrackLimits.from_document(only_bytes.to_document())? == only_bytes
+
+    assert t_limits_result("freemix-record-track-limits 2\n") == Option.Some(TrackLimitsError.Header)
+    assert t_limits_result("freemix-record-track-limits 1\nmax-seconds=600") == Option.Some(TrackLimitsError.Line)
+    assert t_limits_result("freemix-record-track-limits 1\nnot-a-line\n") == Option.Some(TrackLimitsError.Line)
+    assert t_limits_result("freemix-record-track-limits 1\nmax-seconds=600\nmax-seconds=700\n") == Option.Some(TrackLimitsError.Duplicate { field: "max-seconds" })
+    assert t_limits_result("freemix-record-track-limits 1\nmax-bytes=100\nmax-seconds=10\n") == Option.Some(TrackLimitsError.Order)
+    assert t_limits_result("freemix-record-track-limits 1\nbogus=1\n") == Option.Some(TrackLimitsError.UnknownKey)
+    assert t_limits_result("freemix-record-track-limits 1\nmax-seconds=0\n") == Option.Some(TrackLimitsError.Range { field: "max-seconds", max: 86_400 })
+    assert t_limits_result("freemix-record-track-limits 1\nmax-seconds=86401\n") == Option.Some(TrackLimitsError.Range { field: "max-seconds", max: 86_400 })
+    assert t_limits_result("freemix-record-track-limits 1\nmax-bytes=1099511627777\n") == Option.Some(TrackLimitsError.Range { field: "max-bytes", max: 1_099_511_627_776 })
+    let zero_secs = try { let _ = RecTrackLimits.new(.Some(0), .None)?; false } catch { _ => true }
+    assert zero_secs
+    let zero_bytes = try { let _ = RecTrackLimits.new(.None, .Some(0))?; false } catch { _ => true }
+    assert zero_bytes
+}
+
+test "track loudness document matches canonical BWF metadata and strict parser" {
+    let l = LoudnessMeta {
+        integrated_lufs: -2300,
+        range_lu: 750,
+        max_true_peak_dbtp: -120,
+        max_momentary_lufs: -2250,
+        max_short_term_lufs: -2310,
+    }
+    let doc = encode_track_loudness(l)
+    assert doc == "freemix-record-track-loudness 1\nintegrated=-23.00\nrange=7.50\ntrue-peak=-1.20\nmomentary=-22.50\nshort-term=-23.10\n"
+    assert decode_track_loudness(doc)? == l
+    assert hundredths_text(-2300) == "-23.00"
+    assert hundredths_text(750) == "7.50"
+    assert hundredths_text(-120) == "-1.20"
+    assert hundredths_text(0) == "0.00"
+    assert hundredths_text(5) == "0.05"
+    assert hundredths_text(-5) == "-0.05"
+
+    let short_doc = "freemix-record-track-loudness 1\nintegrated=-23\nrange=7.5\ntrue-peak=0\nmomentary=-22.5\nshort-term=-23.1\n"
+    let short = decode_track_loudness(short_doc)?
+    assert short.integrated_lufs == -2300 && short.range_lu == 750 && short.max_true_peak_dbtp == 0
+
+    assert t_loudness_result("freemix-record-track-loudness 2\nintegrated=0\n") == Option.Some(TrackLoudnessError.Header)
+    assert t_loudness_result("freemix-record-track-loudness 1\nintegrated=0") == Option.Some(TrackLoudnessError.Line)
+    assert t_loudness_result("freemix-record-track-loudness 1\nintegrated=-23.00\n") == Option.Some(TrackLoudnessError.Missing { field: "range" })
+    assert t_loudness_result("freemix-record-track-loudness 1\nintegrated=-23\nintegrated=-24\n") == Option.Some(TrackLoudnessError.Duplicate { field: "integrated" })
+    assert t_loudness_result("freemix-record-track-loudness 1\nrange=7.5\nintegrated=-23\n") == Option.Some(TrackLoudnessError.Order)
+    assert t_loudness_result("freemix-record-track-loudness 1\nunknown=1\n") == Option.Some(TrackLoudnessError.UnknownKey)
+    assert t_loudness_result("freemix-record-track-loudness 1\nintegrated=-23.123\n") == Option.Some(TrackLoudnessError.Value { field: "integrated" })
+    assert t_loudness_result("freemix-record-track-loudness 1\nintegrated=400\n") == Option.Some(TrackLoudnessError.Value { field: "integrated" })
+    assert t_loudness_result("freemix-record-track-loudness 1\nintegrated=abc\n") == Option.Some(TrackLoudnessError.Value { field: "integrated" })
+    assert t_loudness_result("freemix-record-track-loudness 1\nnot a line\n") == Option.Some(TrackLoudnessError.Line)
+}
+
+test "loudness target LUFS tolerance and true-peak ceiling validation" {
+    let target = LoudnessTarget.reference_ebu_r128()
+    target.validate()?
+    let good = LoudnessMeta {
+        integrated_lufs: -2300,
+        range_lu: 750,
+        max_true_peak_dbtp: -120,
+        max_momentary_lufs: -2250,
+        max_short_term_lufs: -2310,
+    }
+    assert loudness_within_target(good, target)
+    validate_loudness_target(good, target)?
+
+    let edge = LoudnessMeta {
+        integrated_lufs: -2400,
+        range_lu: 750,
+        max_true_peak_dbtp: -100,
+        max_momentary_lufs: -2250,
+        max_short_term_lufs: -2310,
+    }
+    assert loudness_within_target(edge, target)
+    validate_loudness_target(edge, target)?
+
+    let hot = LoudnessMeta { integrated_lufs: -2401, range_lu: 750, max_true_peak_dbtp: -120, max_momentary_lufs: -2250, max_short_term_lufs: -2310 }
+    assert !loudness_within_target(hot, target)
+    let tol_fail = try { validate_loudness_target(hot, target)?; false } catch { _ => true }
+    assert tol_fail
+
+    let peak = LoudnessMeta { integrated_lufs: -2300, range_lu: 750, max_true_peak_dbtp: 0, max_momentary_lufs: -2250, max_short_term_lufs: -2310 }
+    assert !loudness_within_target(peak, target)
+    let peak_fail = try { validate_loudness_target(peak, target)?; false } catch { _ => true }
+    assert peak_fail
+
+    let bad_target = LoudnessTarget { target_integrated_lufs: 100, tolerance_lu: 100, max_true_peak_dbtp: -100 }
+    let bad_range = try { bad_target.validate()?; false } catch { _ => true }
+    assert bad_range
+    let negative_tol = LoudnessTarget { target_integrated_lufs: -2300, tolerance_lu: -1, max_true_peak_dbtp: -100 }
+    let tol_err = try { negative_tol.validate()?; false } catch { _ => true }
+    assert tol_err
+    let positive_peak = LoudnessTarget { target_integrated_lufs: -2300, tolerance_lu: 100, max_true_peak_dbtp: 10 }
+    let peak_err = try { positive_peak.validate()?; false } catch { _ => true }
+    assert peak_err
+}
+
+priv fn t_iso_tap(slot: u64, recorder: u64, video: u64, audio: Option<u64>, tc_source: IsoTimecodeSource, tc: Option<freemix.types.Timecode>, policy: SegmentPolicy, enabled: bool) -> IsoTapConfig {
+    IsoTapConfig {
+        slot,
+        recorder_id: recorder,
+        video_input: video,
+        audio_input: audio,
+        timecode_source: tc_source,
+        source_timecode: tc,
+        policy,
+        queue: QueueLimits { max_events: 256, max_bytes: 67_108_864 },
+        enabled,
+    }
+}
+
+test "iso roster validates per-input enable flags and canonical manifest" {
+    let tc = freemix.types.Timecode { hours: 0, minutes: 0, seconds: 1, frames: 2, drop_frame: false }
+    let tap1 = t_iso_tap(1, 101, 1, .Some(1), .SharedMaster, .None, SegmentPolicy.by_frames(300), true)
+    let tap2 = t_iso_tap(2, 102, 2, .None, .SourceOriginal, .Some(tc), SegmentPolicy.by_bytes(1000), false)
+    let roster = IsoTapRoster.new([tap1, tap2].to_vec())?
+    assert roster.enabled_count() == 1
+    assert roster.enabled_taps().len() == 1
+    assert roster.enabled_taps()[0].video_input == 1
+    let manifest = roster.to_manifest()
+    let expected = "freemix-record-iso-manifest 1\ntap 1 101 1 1 master none 300 none none 256 67108864 enabled\ntap 2 102 2 none original 00:00:01:02 none 1000 none 256 67108864 disabled\n"
+    assert manifest == expected
+    let parsed = IsoTapRoster.from_manifest(manifest)?
+    assert parsed == roster
+    assert parsed.to_manifest() == manifest
+
+    let enabled2 = roster.with_input_enabled(2, true)?
+    assert enabled2.enabled_count() == 2
+    assert enabled2.enabled_taps()[1].video_input == 2
+    let enabled_doc = enabled2.to_manifest()
+    let parsed2 = IsoTapRoster.from_manifest(enabled_doc)?
+    assert parsed2 == enabled2
+    assert parsed2.enabled_taps().len() == 2
+    let unknown_input = try { let _ = roster.with_input_enabled(9, true)?; false } catch { IsoTapError.UnknownInput { input } => input == 9, _ => false }
+    assert unknown_input
+
+    let drop_tc = freemix.types.Timecode { hours: 1, minutes: 2, seconds: 3, frames: 4, drop_frame: true }
+    assert drop_tc.format() == "01:02:03;04"
+    let drop_tap = t_iso_tap(1, 1, 1, .None, .SourceOriginal, .Some(drop_tc), SegmentPolicy.empty(), true)
+    let drop_roster = IsoTapRoster.new([drop_tap].to_vec())?
+    let drop_parsed = IsoTapRoster.from_manifest(drop_roster.to_manifest())?
+    assert drop_parsed == drop_roster
+}
+
+test "iso roster and manifest reject invalid configurations" {
+    let tc = freemix.types.Timecode { hours: 0, minutes: 0, seconds: 0, frames: 0, drop_frame: false }
+    let valid = t_iso_tap(1, 1, 1, .None, .SharedMaster, .None, SegmentPolicy.empty(), true)
+    let empty: Vec<IsoTapConfig> = []
+    let no_taps = try { let _ = IsoTapRoster.new(empty)?; false } catch { IsoTapError.InvalidTapCount { count } => count == 0, _ => false }
+    assert no_taps
+    let nine: Vec<IsoTapConfig> = []
+    for i in 0..9 {
+        nine.push(t_iso_tap(i + 1, i + 10, i + 100, .None, .SharedMaster, .None, SegmentPolicy.empty(), true))
+    }
+    let too_many = try { let _ = IsoTapRoster.new(nine)?; false } catch { IsoTapError.InvalidTapCount { count } => count == 9, _ => false }
+    assert too_many
+    let dup_slot = try { let _ = IsoTapRoster.new([valid.clone(), t_iso_tap(1, 2, 2, .None, .SharedMaster, .None, SegmentPolicy.empty(), true)].to_vec())?; false } catch { IsoTapError.DuplicateSlot { slot } => slot == 1, _ => false }
+    assert dup_slot
+    let dup_rec = try { let _ = IsoTapRoster.new([valid.clone(), t_iso_tap(2, 1, 2, .None, .SharedMaster, .None, SegmentPolicy.empty(), true)].to_vec())?; false } catch { IsoTapError.DuplicateRecorder { id } => id == 1, _ => false }
+    assert dup_rec
+    let dup_video = try { let _ = IsoTapRoster.new([valid.clone(), t_iso_tap(2, 2, 1, .None, .SharedMaster, .None, SegmentPolicy.empty(), true)].to_vec())?; false } catch { IsoTapError.DuplicateVideoInput { id } => id == 1, _ => false }
+    assert dup_video
+    let bad_slot = try { let _ = IsoTapRoster.new([t_iso_tap(0, 1, 1, .None, .SharedMaster, .None, SegmentPolicy.empty(), true)].to_vec())?; false } catch { IsoTapError.InvalidSlot { slot } => slot == 0, _ => false }
+    assert bad_slot
+    let missing_tc = try { let _ = IsoTapRoster.new([t_iso_tap(1, 1, 1, .None, .SourceOriginal, .None, SegmentPolicy.empty(), true)].to_vec())?; false } catch { IsoTapError.MissingSourceTimecode { slot } => slot == 1, _ => false }
+    assert missing_tc
+    let unexpected_tc = try { let _ = IsoTapRoster.new([t_iso_tap(1, 1, 1, .None, .SharedMaster, .Some(tc), SegmentPolicy.empty(), true)].to_vec())?; false } catch { IsoTapError.UnexpectedSourceTimecode { slot } => slot == 1, _ => false }
+    assert unexpected_tc
+    let zero_policy = try { let _ = IsoTapRoster.new([t_iso_tap(1, 1, 1, .None, .SharedMaster, .None, SegmentPolicy.by_frames(0), true)].to_vec())?; false } catch { IsoTapError.InvalidConfig { slot, .. } => slot == 1, _ => false }
+    assert zero_policy
+    let zero_queue = try {
+        let bad = IsoTapConfig {
+            slot: 1,
+            recorder_id: 1,
+            video_input: 1,
+            audio_input: .None,
+            timecode_source: .SharedMaster,
+            source_timecode: .None,
+            policy: SegmentPolicy.empty(),
+            queue: QueueLimits { max_events: 0, max_bytes: 1 },
+            enabled: true,
+        }
+        let _ = IsoTapRoster.new([bad].to_vec())?
+        false
+    } catch { IsoTapError.InvalidConfig { slot, .. } => slot == 1, _ => false }
+    assert zero_queue
+
+    let bad_header = try { let _ = IsoTapRoster.from_manifest("freemix-record-iso-manifest 2\n")?; false } catch { _ => true }
+    assert bad_header
+    let bad_line = try { let _ = IsoTapRoster.from_manifest("freemix-record-iso-manifest 1\ntap 1 2\n")?; false } catch { _ => true }
+    assert bad_line
+    let valid_roster = IsoTapRoster.new([valid].to_vec())?
+    assert t_iso_result(valid_roster) == Option.None
+}

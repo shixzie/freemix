@@ -1,0 +1,353 @@
+namespace freemix.script
+
+priv fn must_parse(source: str) -> Program needs { std.test.Asserts } {
+    match parse(source) {
+        .Ok(program) => program,
+        .Err(failure) => {
+            assert false
+            Program { statements: [] }
+        }
+    }
+}
+
+priv fn parse_failure(source: str) -> ScriptFailure needs { std.test.Asserts } {
+    match parse(source) {
+        .Ok(_) => {
+            assert false
+            ScriptFailure.new(FailureKind.Syntax, Span.new(1, 1), "expected failure")
+        }
+        .Err(failure) => failure,
+    }
+}
+
+test "lexer tokenizes numbers, names, strings, punctuation and comments with columns" {
+    let line = r#"let x = 42 # trailing comment "ignored" @ "#;
+    let tokens = tokenize(1u32, line)?
+    assert tokens.len() == 4u64
+    assert tokens[0].tok == Tok.Ident("let")
+    assert tokens[0].at == Span.new(1u32, 1u32)
+    assert tokens[1].tok == Tok.Ident("x")
+    assert tokens[1].at == Span.new(1u32, 5u32)
+    assert tokens[2].tok == Tok.Assign
+    assert tokens[2].at == Span.new(1u32, 7u32)
+    assert tokens[3].tok == Tok.Int(42u64)
+    assert tokens[3].at == Span.new(1u32, 9u32)
+
+    let ops = tokenize(2u32, "a==b != c <= d >= e < f > g = h")?
+    assert ops.len() == 15u64
+    assert ops[1].tok == Tok.EqEq && ops[3].tok == Tok.NotEq
+    assert ops[5].tok == Tok.Le && ops[7].tok == Tok.Ge
+    assert ops[9].tok == Tok.Lt && ops[11].tok == Tok.Gt && ops[13].tok == Tok.Assign
+    assert ops[2].tok == Tok.Ident("b") && ops[2].at == Span.new(2u32, 4u32)
+}
+
+test "lexer accepts only quote and backslash escapes in strings" {
+    let tokens = tokenize(1u32, r#""a\"b\\c""#)?
+    assert tokens.len() == 1u64
+    assert tokens[0].tok == Tok.Str("a\"b\\c")
+
+    let empty = tokenize(1u32, r#""""#)?
+    assert empty[0].tok == Tok.Str("")
+
+    let unicode = tokenize(1u32, r#""héllo""#)?
+    assert unicode[0].tok == Tok.Str("héllo")
+    assert unicode[0].at == Span.new(1u32, 1u32)
+    assert unicode[0].tok.describe() == "a string"
+}
+
+test "lexer rejects unterminated strings, bad escapes, control chars and bad characters with positions" {
+    let unterminated = match tokenize(3u32, "let x = \"abc") {
+        .Ok(_) => { assert false; ScriptFailure.new(FailureKind.Syntax, Span.new(1, 1), "") }
+        .Err(f) => f,
+    }
+    assert unterminated.kind == FailureKind.Syntax
+    assert unterminated.at == Span.new(3u32, 9u32)
+    assert unterminated.message == "unterminated string"
+
+    let bad_escape = match tokenize(1u32, r#""bad \n""#) {
+        .Ok(_) => { assert false; ScriptFailure.new(FailureKind.Syntax, Span.new(1, 1), "") }
+        .Err(f) => f,
+    }
+    assert bad_escape.at == Span.new(1u32, 6u32)
+    assert bad_escape.message.contains("only")
+
+    let bad_char = match tokenize(1u32, "let x = @") {
+        .Ok(_) => { assert false; ScriptFailure.new(FailureKind.Syntax, Span.new(1, 1), "") }
+        .Err(f) => f,
+    }
+    assert bad_char.kind == FailureKind.Syntax
+    assert bad_char.at == Span.new(1u32, 9u32)
+    assert bad_char.message.contains("unexpected character")
+
+    let control = match tokenize(1u32, "\"\t\"") {
+        .Ok(_) => { assert false; ScriptFailure.new(FailureKind.Syntax, Span.new(1, 1), "") }
+        .Err(f) => f,
+    }
+    assert control.at == Span.new(1u32, 2u32)
+    assert control.message.contains("control character")
+
+    let number_name = match tokenize(1u32, "12ab") {
+        .Ok(_) => { assert false; ScriptFailure.new(FailureKind.Syntax, Span.new(1, 1), "") }
+        .Err(f) => f,
+    }
+    assert number_name.at == Span.new(1u32, 3u32)
+    assert number_name.message.contains("number must not run into a name")
+}
+
+test "lexer number magnitude caps at 2^63" {
+    let ok = tokenize(1u32, "9223372036854775808")?
+    assert ok[0].tok == Tok.Int(9_223_372_036_854_775_808u64)
+    let too_big = match tokenize(1u32, "9223372036854775809") {
+        .Ok(_) => { assert false; ScriptFailure.new(FailureKind.Syntax, Span.new(1, 1), "") }
+        .Err(f) => f,
+    }
+    assert too_big.at == Span.new(1u32, 1u32)
+    assert too_big.message.contains("9223372036854775809 is too large")
+    let leading = tokenize(1u32, "00042")?
+    assert leading[0].tok == Tok.Int(42u64)
+}
+
+test "identifier rules match the lexer name grammar" {
+    assert is_identifier("abc_123")
+    assert is_identifier("_x")
+    assert !is_identifier("")
+    assert !is_identifier("1abc")
+    assert !is_identifier("a-b")
+    assert !is_identifier("é")
+}
+
+test "parser precedence produces explicit canonical parentheses" {
+    assert must_parse("let x = 1 + 2 * 3").format() == "let x = (1 + (2 * 3))"
+    assert must_parse("let x = 1 * 2 + 3").format() == "let x = ((1 * 2) + 3)"
+    assert must_parse("let x = 1 - 2 - 3").format() == "let x = ((1 - 2) - 3)"
+    assert must_parse("let x = not a and b or c").format() == "let x = (((not a) and b) or c)"
+    assert must_parse("let x = a or b and not c").format() == "let x = (a or (b and (not c)))"
+    assert must_parse("let x = 1 + 2 == 3").format() == "let x = ((1 + 2) == 3)"
+    assert must_parse("let x = -5").format() == "let x = -5"
+    assert must_parse("let x = -9223372036854775808").format() == "let x = -9223372036854775808"
+    assert must_parse("let x = (1 + 2) * 3").format() == "let x = ((1 + 2) * 3)"
+    assert must_parse("let x = \"a\\\"b\"").format() == "let x = \"a\\\"b\""
+}
+
+test "parser formats blocks, elif chains, repeat, while, wait and actions" {
+    let source = r#"# count down
+let n = 3
+if program == 1
+  repeat n
+    title_text 1, 0, "hi " + n
+    let n = n - 1
+  end
+elif program == 2
+  wait 5
+else
+  stop
+end
+transition fade, 25, 2
+clock "show", "start"
+playlist_start"#
+    let program = must_parse(source)
+    assert program.waits()
+    assert program.verbs() == [Verb.Transition, Verb.TitleText, Verb.PlaylistStart, Verb.Clock]
+    let rendered = program.format()
+    let again = must_parse(rendered)
+    assert again.format() == rendered
+    assert again.waits() && again.verbs() == program.verbs()
+    assert rendered.contains("if (program == 1)")
+    assert rendered.contains("elif (program == 2)")
+    assert rendered.contains("transition fade, 25, 2")
+    assert rendered.contains("clock \"show\", \"start\"")
+}
+
+test "parser reports statement, let, action and block errors with spans" {
+    let reserved = parse_failure("let if = 1")
+    assert reserved.at == Span.new(1u32, 5u32)
+    assert reserved.message == "if is a reserved word"
+    assert reserved.describe() == "line 1:5: syntax error: if is a reserved word"
+    assert Budget.token(Budget.Instructions) == "instructions"
+    assert Budget.token(Budget.StringBytes) == "string_bytes"
+    assert Budget.token(Budget.WaitFrames) == "wait_frames"
+
+    let verb_reserved = parse_failure("let play = 1")
+    assert verb_reserved.at == Span.new(1u32, 5u32)
+    assert verb_reserved.message.contains("reserved word")
+
+    let missing_eq = parse_failure("let x 1")
+    assert missing_eq.at == Span.new(1u32, 7u32)
+    assert missing_eq.message.contains("expected = after x")
+
+    let missing_name = parse_failure("let 1")
+    assert missing_name.at == Span.new(1u32, 5u32)
+
+    let missing_value = parse_failure("let x =")
+    assert missing_value.at == Span.new(1u32, 7u32)
+    assert missing_value.message == "expected a value"
+
+    let assign_cmp = parse_failure("let x = 1 = 2")
+    assert assign_cmp.at == Span.new(1u32, 11u32)
+    assert assign_cmp.message.contains("use == to compare")
+
+    let unknown = parse_failure("frobnicate 1")
+    assert unknown.at == Span.new(1u32, 1u32)
+    assert unknown.message == "unknown statement frobnicate"
+
+    let unexpected_end = parse_failure("end")
+    assert unexpected_end.at == Span.new(1u32, 1u32)
+    assert unexpected_end.message == "unexpected end"
+
+    let trailing_stop = parse_failure("stop extra")
+    assert trailing_stop.at == Span.new(1u32, 6u32)
+    assert trailing_stop.message == "unexpected extra after stop"
+
+    let missing_end = parse_failure("if true\n  stop")
+    assert missing_end.at == Span.new(2u32, 1u32)
+    assert missing_end.message == "the if on line 1 has no end"
+
+    let no_effect = parse_failure("transition 5")
+    assert no_effect.at == Span.new(1u32, 12u32)
+    assert no_effect.message.contains("expected an effect name after transition")
+
+    let bad_effect = parse_failure("transition spin, 5")
+    assert bad_effect.at == Span.new(1u32, 12u32)
+    assert bad_effect.message == "unknown transition effect spin"
+
+    let bad_comma = parse_failure("transition fade 5")
+    assert bad_comma.at == Span.new(1u32, 17u32)
+    assert bad_comma.message.contains("expected , after fade")
+
+    let arity = parse_failure("overlay 1")
+    assert arity.at == Span.new(1u32, 1u32)
+    assert arity.message == "overlay takes 2 arguments, found 1"
+
+    let trailing_arg = parse_failure("cut 1,")
+    assert trailing_arg.at == Span.new(1u32, 6u32)
+    assert trailing_arg.message == "expected an argument after ,"
+
+    let chained_cmp = parse_failure("let x = a == b == c")
+    assert chained_cmp.at == Span.new(1u32, 16u32)
+    assert chained_cmp.message == "unexpected =="
+
+    let open_paren = parse_failure("let x = (1 + 2")
+    assert open_paren.at == Span.new(1u32, 9u32)
+    assert open_paren.message == "this ( is never closed"
+
+    let bad_close = parse_failure("let x = (1 2)")
+    assert bad_close.at == Span.new(1u32, 12u32)
+    assert bad_close.message == "expected ), found 2"
+
+    let too_large = parse_failure("let x = 9223372036854775808")
+    assert too_large.at == Span.new(1u32, 9u32)
+    assert too_large.message == "9223372036854775808 is too large"
+}
+
+test "parser enforces source, line, block depth and expression depth bounds" {
+    let big = "a".repeat(MAX_SOURCE_BYTES + 1u64)
+    let too_big = parse_failure(big)
+    assert too_big.at == Span.new(1u32, 1u32)
+    assert too_big.message.contains("longer than 4096 bytes")
+
+    let many_lines = "#\n".repeat(MAX_SOURCE_LINES + 1u64)
+    let too_many = parse_failure(many_lines)
+    assert too_many.at == Span.new(clamp_u32(MAX_SOURCE_LINES + 1u64), 1u32)
+    assert too_many.message.contains("more than 256 lines")
+
+    let nested = ""
+    for _ in 0..MAX_BLOCK_DEPTH {
+        nested.push("if true\n")
+    }
+    nested.push("if true\n")
+    nested.push("stop\n")
+    for _ in 0..MAX_BLOCK_DEPTH + 1u64 {
+        nested.push("end\n")
+    }
+    let deep = parse_failure(nested)
+    assert deep.message.contains("blocks nest deeper than 16")
+
+    let shallow = ""
+    for _ in 0..MAX_BLOCK_DEPTH {
+        shallow.push("if true\n")
+    }
+    shallow.push("stop\n")
+    for _ in 0..MAX_BLOCK_DEPTH {
+        shallow.push("end\n")
+    }
+    let ok = must_parse(shallow)
+    assert ok.statements.len() == 1u64
+
+    let open32 = "(".repeat(32u64)
+    let close32 = ")".repeat(32u64)
+    let many_parens = "let x = ${open32}1${close32}"
+    let too_deep = parse_failure(many_parens)
+    assert too_deep.message.contains("nests deeper than 32")
+
+    let open31 = "(".repeat(31u64)
+    let close31 = ")".repeat(31u64)
+    let ok_parens = "let x = ${open31}1${close31}"
+    let parsed = must_parse(ok_parens)
+    assert parsed.statements.len() == 1u64
+
+    let nots = "not ".repeat(32u64)
+    let many_nots = "let x = ${nots}true"
+    let too_deep_not = parse_failure(many_nots)
+    assert too_deep_not.message.contains("nests deeper than 32")
+}
+
+priv fn gen_leaf(mut t: std.Tape) -> str {
+    match t.pick(7u64) {
+        0u64 => "${t.uint_span(0u64, 1000u64)}",
+        1u64 => "true",
+        2u64 => "false",
+        3u64 => "program",
+        4u64 => "preview",
+        5u64 => "x",
+        _ => {
+            let n = t.uint_span(0u64, 99u64)
+            "\"s${n}\""
+        }
+    }
+}
+
+priv fn gen_expr(mut t: std.Tape, depth: u64) -> str {
+    if depth == 0u64 || t.pick(3u64) == 0u64 {
+        return gen_leaf(mut t)
+    }
+    match t.pick(3u64) {
+        0u64 => {
+            let inner = gen_expr(mut t, depth - 1u64)
+            "(not ${inner})"
+        }
+        1u64 => {
+            let inner = gen_expr(mut t, depth - 1u64)
+            "-(${inner})"
+        }
+        _ => {
+            let left = gen_expr(mut t, depth - 1u64)
+            let right = gen_expr(mut t, depth - 1u64)
+            let op = match t.pick(6u64) {
+                0u64 => "+",
+                1u64 => "-",
+                2u64 => "*",
+                3u64 => "and",
+                4u64 => "or",
+                _ => "==",
+            }
+            "(${left} ${op} ${right})"
+        }
+    }
+}
+
+test "AST pretty-printer round trips generated expressions" {
+    verify.property(.{ seed: 494u64, trials: 80u64 }) { mut t =>
+        let expression = gen_expr(mut t, 3u64)
+        let source = "let x = ${expression}"
+        match parse(source) {
+            .Err(_) => false,
+            .Ok(program) => {
+                let rendered = program.format()
+                match parse(rendered) {
+                    .Err(_) => false,
+                    .Ok(reparsed) => reparsed.format() == rendered,
+                }
+            }
+        }
+    }
+}

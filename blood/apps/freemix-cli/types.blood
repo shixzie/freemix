@@ -1,0 +1,110 @@
+namespace freemix_cli_main
+
+// FreeMix's dependency-light runnable entrypoint, rewritten in pure Blood.
+//
+// Local commands are real end-to-end operations:
+//   * arguments are parsed by pure `parse_cli` (returns Result via `fails`);
+//   * switcher mutations go through `freemix.engine`'s single-writer authority
+//     (`restore_authority` -> `prepare` -> `commit`) — never raw state pokes;
+//   * durable state is a `.freemix` directory bundle written with schema 118
+//     `ProjectDocument` (`freemix.persistence.save_project_bundle`) plus
+//     accepted/refused journal records (`append_accepted` / `append_refusal`)
+//     that carry the monotonic revision and idempotency receipts;
+//   * Program frames are rendered from simulated sources through
+//     `freemix.render.render_program` / `render_preview` and encoded to P6 PPM
+//     or PNG bytes (`freemix.render.encode_still`).
+
+pub const DEFAULT_RENDER_WIDTH: u64 = 640
+pub const DEFAULT_RENDER_HEIGHT: u64 = 360
+pub const DEFAULT_FADE_FRAMES: u32 = 30u32
+pub const DEFAULT_SHOW_NAME: str = "FreeMix Show"
+pub const DEMO_SHOW_NAME: str = "FreeMix MVP Demo"
+pub const MIN_RENDER_WIDTH: u64 = 32
+pub const MIN_RENDER_HEIGHT: u64 = 8
+pub const MAX_RENDER_SIDE: u64 = 16_384
+pub const DEFAULT_PROGRAM_INPUT: u64 = 1
+pub const DEFAULT_PREVIEW_INPUT: u64 = 3
+
+/// Result of one CLI invocation: what `main` writes to stdout/stderr and
+/// the process exit code (0 success, 1 domain error, 2 usage error).
+@derive(Eq, Show)
+pub struct CliOutcome {
+    pub exit_code: u8
+    pub stdout: str
+    pub stderr: str
+}
+
+pub fn CliOutcome.success(text: str) -> CliOutcome {
+    CliOutcome { exit_code: 0u8, stdout: text.clone(), stderr: "" }
+}
+
+pub fn CliOutcome.failure(code: u8, message: str) -> CliOutcome {
+    CliOutcome { exit_code: code, stdout: "", stderr: message.clone() }
+}
+
+/// Domain/IO failure surfaced to the user with exit code 1.
+@derive(Eq, Show)
+pub struct CliFailure {
+    pub code: u8
+    pub message: str
+}
+
+pub fn CliFailure.domain(message: str) -> CliFailure {
+    CliFailure { code: 1u8, message: message.clone() }
+}
+
+/// Argument parse failure (exit code 2, usage hint on stderr).
+@derive(Eq, Show)
+pub struct CliUsageError {
+    pub message: str
+}
+
+/// Parsed command line (arguments exclude argv[0]).
+@derive(Eq, Show)
+pub enum CliInvocation {
+    Help
+    New { path: str, name: str }
+    Status { path: str, json: bool }
+    Preview { path: str, input: str }
+    Cut { path: str }
+    Fade { path: str, frames: u32 }
+    Render { path: str, output: str, width: u64, height: u64, preview: bool }
+    Demo { path: str, output: Option<str> }
+}
+
+/// One row of `status --json` input table.
+@derive(Eq, Show, std.Json)
+pub struct CliInputRow {
+    pub id: u64
+    pub name: str
+    pub kind: str
+}
+
+/// Machine-readable status snapshot (`status --json`). Mirrors the fields
+/// the original Rust CLI prints: show name, revision, Program/Preview
+/// inputs, input catalogue and recording/overlay summary.
+@derive(Eq, Show, std.Json)
+pub struct CliStatus {
+    pub name: str
+    pub project_id: u64
+    pub schema_version: u64
+    pub revision: u64
+    pub frame: u64
+    pub program: u64
+    pub program_name: str
+    pub preview: u64
+    pub preview_name: str
+    pub inputs: Vec<CliInputRow>
+    pub recording_desired: Vec<bool>
+}
+
+/// Render result reported on stdout and in tests.
+@derive(Eq, Show, std.Json)
+pub struct CliRenderReport {
+    pub width: u64
+    pub height: u64
+    pub input: u64
+    pub target: str
+    pub format: str
+    pub bytes: u64
+}

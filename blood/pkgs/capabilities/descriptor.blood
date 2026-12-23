@@ -1,0 +1,337 @@
+namespace freemix.capabilities
+
+/// An adapter or runtime implementation that supplies a capability.
+@derive(Eq, Show)
+pub struct Provider {
+    pub id: StableId,
+    pub version: ProviderVersion,
+}
+
+pub fn Provider.new(id: StableId, version: ProviderVersion) -> Provider {
+    Provider { id: id.clone(), version: version.clone() }
+}
+
+/// An opaque, non-empty provider version.
+@derive(Eq, Show)
+pub struct ProviderVersion { pub text: str }
+
+/// Returned when a provider version contains no visible text.
+@derive(Copy, Eq, Show)
+pub struct EmptyVersion {}
+
+pub fn ProviderVersion.new(value: str) -> ProviderVersion fails { EmptyVersion } {
+    if value.trim().is_empty() { fail EmptyVersion {} }
+    ProviderVersion { text: value.clone() }
+}
+
+pub fn ProviderVersion.as_str(version: ProviderVersion) -> view str { version.text }
+
+/// Runtime health advertised by a capability provider.
+@derive(Eq, Show)
+pub enum Health {
+    Healthy
+    Degraded { reason: str }
+    Unhealthy { reason: str }
+}
+
+pub fn Health.is_usable(health: Health) -> bool {
+    !(health is .Unhealthy { .. })
+}
+
+pub fn Health.is_healthy(health: Health) -> bool {
+    health is .Healthy
+}
+
+/// The minimum health a project accepts.
+@derive(Copy, Eq, Show)
+pub enum HealthRequirement {
+    /// Healthy and degraded capabilities may be used.
+    Usable
+    /// Only a fully healthy capability may be used.
+    Healthy
+}
+
+pub fn HealthRequirement.matches(requirement: HealthRequirement, health: Health) -> bool {
+    match requirement {
+        .Usable => Health.is_usable(health)
+        .Healthy => Health.is_healthy(health)
+    }
+}
+
+/// A discrete, backend-neutral format field.
+@derive(Eq, Show)
+pub enum FormatValue {
+    Boolean(bool)
+    Signed(i64)
+    Unsigned(u64)
+    Text(str)
+}
+
+/// One named format field.
+@derive(Eq, Show)
+pub struct FormatField {
+    pub name: StableId,
+    pub value: FormatValue,
+}
+
+/// A backend-neutral media or data format.
+///
+/// Required fields are matched as a subset of a supported descriptor, allowing
+/// providers to attach additional detail without invalidating a project.
+@derive(Eq, Show)
+pub struct FormatDescriptor {
+    pub kind: StableId,
+    pub fields: Vec<FormatField>,
+}
+
+pub fn FormatDescriptor.new(kind: StableId) -> FormatDescriptor {
+    FormatDescriptor { kind: kind.clone(), fields: Vec.new() }
+}
+
+/// Adds or replaces one field while keeping fields sorted by name.
+pub fn FormatDescriptor.with_field(
+    descriptor: FormatDescriptor,
+    name: StableId,
+    value: FormatValue,
+) -> FormatDescriptor {
+    let out = descriptor.clone()
+    let i: u64 = 0
+    let replaced = false
+    while i < out.fields.len() {
+        let field = out.fields[i]
+        if field.name == name {
+            out.fields[i] = FormatField { name: name.clone(), value: value.clone() }
+            replaced = true
+            break
+        }
+        if StableId.compare(field.name, name) is .Greater { break }
+        i += 1
+    }
+    if !replaced {
+        insert_format_field(mut out.fields, i, FormatField { name: name.clone(), value: value.clone() })
+    }
+    out
+}
+
+priv fn insert_format_field(mut fields: Vec<FormatField>, at: u64, field: FormatField) {
+    fields.push(field.clone())
+    let j = fields.len() - 1
+    while j > at {
+        fields[j] = fields[j - 1].clone()
+        j -= 1
+    }
+    fields[at] = field.clone()
+}
+
+pub fn FormatDescriptor.field(descriptor: FormatDescriptor, name: StableId) -> Option<FormatValue> {
+    for field in descriptor.fields {
+        if field.name == name { return .Some(field.value.clone()) }
+    }
+    .None
+}
+
+/// Whether this descriptor satisfies every required kind and field.
+pub fn FormatDescriptor.supports(descriptor: FormatDescriptor, required: FormatDescriptor) -> bool {
+    if descriptor.kind != required.kind { return false }
+    for req in required.fields {
+        let found = false
+        for field in descriptor.fields {
+            if field.name == req.name && field.value == req.value {
+                found = true
+                break
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// A portable or native resource storage domain.
+@derive(Eq, Show)
+pub struct MemoryDomain { pub id: StableId }
+
+/// A provider latency profile.
+@derive(Eq, Show)
+pub struct LatencyMode {
+    pub id: StableId,
+    pub nominal_microseconds: Option<u64>,
+    pub maximum_microseconds: Option<u64>,
+}
+
+pub fn LatencyMode.new(id: StableId) -> LatencyMode {
+    LatencyMode { id: id.clone(), nominal_microseconds: .None, maximum_microseconds: .None }
+}
+
+pub fn LatencyMode.with_nominal(mode: LatencyMode, microseconds: u64) -> LatencyMode {
+    LatencyMode {
+        id: mode.id.clone(),
+        nominal_microseconds: .Some(microseconds),
+        maximum_microseconds: mode.maximum_microseconds,
+    }
+}
+
+pub fn LatencyMode.with_maximum(mode: LatencyMode, microseconds: u64) -> LatencyMode {
+    LatencyMode {
+        id: mode.id.clone(),
+        nominal_microseconds: mode.nominal_microseconds,
+        maximum_microseconds: .Some(microseconds),
+    }
+}
+
+/// Whether a capability can be opened concurrently.
+@derive(Copy, Eq, Show)
+pub enum ExclusivityMode { Shared, Exclusive, Configurable }
+
+pub fn ExclusivityMode.supports(actual: ExclusivityMode, required: ExclusivityMode) -> bool {
+    actual == required || actual is .Configurable
+}
+
+/// Concurrency behavior and the optional resource scope it applies to.
+@derive(Eq, Show)
+pub struct Exclusivity {
+    pub mode: ExclusivityMode,
+    pub scope: Option<StableId>,
+}
+
+pub fn Exclusivity.new(mode: ExclusivityMode) -> Exclusivity {
+    Exclusivity { mode, scope: .None }
+}
+
+pub fn Exclusivity.with_scope(exclusivity: Exclusivity, scope: StableId) -> Exclusivity {
+    Exclusivity { mode: exclusivity.mode, scope: .Some(scope.clone()) }
+}
+
+/// One named scalar limit advertised by a provider.
+@derive(Eq, Show)
+pub struct LimitEntry {
+    pub name: StableId,
+    pub value: LimitValue,
+}
+
+/// One discovered capability, with limits kept sorted by name for determinism.
+@derive(Eq, Show)
+pub struct Capability {
+    pub key: CapabilityKey,
+    pub provider: Provider,
+    pub health: Health,
+    pub limits: Vec<LimitEntry>,
+    pub formats: Vec<FormatDescriptor>,
+    pub memory_domains: Vec<MemoryDomain>,
+    pub latency_modes: Vec<LatencyMode>,
+    pub exclusivity: Exclusivity,
+}
+
+pub fn Capability.new(key: CapabilityKey, provider: Provider) -> Capability {
+    Capability {
+        key: key.clone(),
+        provider: provider.clone(),
+        health: .Healthy,
+        limits: Vec.new(),
+        formats: Vec.new(),
+        memory_domains: Vec.new(),
+        latency_modes: Vec.new(),
+        exclusivity: Exclusivity.new(.Shared),
+    }
+}
+
+pub fn Capability.with_health(capability: Capability, health: Health) -> Capability {
+    let out = capability.clone()
+    out.health = health.clone()
+    out
+}
+
+/// Adds or replaces one limit, keeping limits sorted by name.
+pub fn Capability.with_limit(
+    capability: Capability,
+    name: StableId,
+    value: LimitValue,
+) -> Capability {
+    let out = capability.clone()
+    let i: u64 = 0
+    let replaced = false
+    while i < out.limits.len() {
+        let entry = out.limits[i]
+        if entry.name == name {
+            out.limits[i] = LimitEntry { name: name.clone(), value: value.clone() }
+            replaced = true
+            break
+        }
+        if StableId.compare(entry.name, name) is .Greater { break }
+        i += 1
+    }
+    if !replaced {
+        insert_limit_entry(mut out.limits, i, LimitEntry { name: name.clone(), value: value.clone() })
+    }
+    out
+}
+
+priv fn insert_limit_entry(mut limits: Vec<LimitEntry>, at: u64, entry: LimitEntry) {
+    limits.push(entry.clone())
+    let j = limits.len() - 1
+    while j > at {
+        limits[j] = limits[j - 1].clone()
+        j -= 1
+    }
+    limits[at] = entry.clone()
+}
+
+pub fn Capability.limit(capability: Capability, name: StableId) -> Option<LimitValue> {
+    for entry in capability.limits {
+        if entry.name == name { return .Some(entry.value.clone()) }
+    }
+    .None
+}
+
+pub fn Capability.with_format(capability: Capability, format: FormatDescriptor) -> Capability {
+    let out = capability.clone()
+    out.formats.push(format.clone())
+    out
+}
+
+/// Adds a memory domain if absent, keeping domains sorted by id.
+pub fn Capability.with_memory_domain(capability: Capability, domain: MemoryDomain) -> Capability {
+    let out = capability.clone()
+    let i: u64 = 0
+    while i < out.memory_domains.len() {
+        let existing = out.memory_domains[i]
+        if existing == domain { return out }
+        if StableId.compare(existing.id, domain.id) is .Greater { break }
+        i += 1
+    }
+    insert_memory_domain_cap(mut out.memory_domains, i, domain.clone())
+    out
+}
+
+priv fn insert_memory_domain_cap(mut domains: Vec<MemoryDomain>, at: u64, domain: MemoryDomain) {
+    domains.push(domain.clone())
+    let j = domains.len() - 1
+    while j > at {
+        domains[j] = domains[j - 1].clone()
+        j -= 1
+    }
+    domains[at] = domain.clone()
+}
+
+/// Adds a latency mode, replacing any existing entry with the same id.
+pub fn Capability.with_latency_mode(capability: Capability, mode: LatencyMode) -> Capability {
+    let out = capability.clone()
+    let i: u64 = 0
+    while i < out.latency_modes.len() {
+        if out.latency_modes[i].id == mode.id {
+            out.latency_modes[i] = mode.clone()
+            return out
+        }
+        i += 1
+    }
+    out.latency_modes.push(mode.clone())
+    out
+}
+
+pub fn Capability.with_exclusivity(
+    capability: Capability,
+    exclusivity: Exclusivity,
+) -> Capability {
+    let out = capability.clone()
+    out.exclusivity = exclusivity.clone()
+    out
+}

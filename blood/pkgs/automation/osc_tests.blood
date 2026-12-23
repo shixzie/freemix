@@ -1,0 +1,298 @@
+namespace freemix.automation
+
+priv fn osc_bytes_is(got: [u8], want: [u8]) -> bool {
+    if got.len() != want.len() { return false }
+    let i: u64 = 0
+    while i < got.len() {
+        if got[i] != want[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn osc_limits() -> OscLimits {
+    OscLimits.standard()
+}
+
+test "osc message exact fixture" {
+    let packet = OscPacket.Message(OscMessage.new("/fader/1", [OscArg.Float(0.5)]))
+    let bytes = encode_osc_packet(packet.clone(), osc_limits())?
+    let fixture: Vec<u8> = b"/fader/1\0\0\0\0,f\0\0\x3F\x00\x00\x00"
+    assert osc_bytes_is(bytes, fixture)
+    let decoded = decode_osc_packet(bytes, osc_limits())?
+    assert decoded == packet
+}
+
+test "osc all args roundtrip exact bytes" {
+    let args: Vec<OscArg> = [
+        OscArg.Int(-2),
+        OscArg.Float(0.5),
+        OscArg.String("hi"),
+        OscArg.Blob([1, 2, 3, 4, 5]),
+        OscArg.True,
+        OscArg.False,
+        OscArg.Nil
+    ]
+    let packet = OscPacket.Message(OscMessage.new("/a", args))
+    let bytes = encode_osc_packet(packet.clone(), osc_limits())?
+    assert bytes.len() % 4 == 0
+    // /a\0\0 = 4, ,ifsbTFN\0 = 12? 8 chars + NUL = 9 -> padded 12,
+    // i = 4, f = 4, s "hi\0\0" = 4, b size+5 bytes padded 12, T/F/N = 0.
+    let expected_len: u64 = 4 + 12 + 4 + 4 + 4 + 12
+    assert bytes.len() == expected_len
+    let decoded = decode_osc_packet(bytes, osc_limits())?
+    assert decoded == packet
+}
+
+test "osc bundle nested packet and timetag roundtrip" {
+    let inner_msg = OscMessage.new("/ping", [OscArg.Int(42)])
+    let nested = OscPacket.Bundle(OscBundle {
+        time_tag: 0xE000000000000123
+        elements: [OscPacket.Message(OscMessage.new("/x", [OscArg.True]))]
+    })
+    let outer = OscPacket.Bundle(OscBundle {
+        time_tag: OSC_TIME_TAG_IMMEDIATE
+        elements: [OscPacket.Message(inner_msg), nested]
+    })
+    let limits = OscLimits {
+        max_bundle_depth: 4
+        max_messages: 16
+        max_arguments: 16
+        max_string_bytes: 64
+    }
+    let bytes = encode_osc_packet(outer.clone(), limits)?
+    assert osc_bytes_is(bytes[0..8], b"#bundle\0")
+    let decoded = decode_osc_packet(bytes, limits)?
+    assert decoded == outer
+    let shallow = OscLimits {
+        max_bundle_depth: 1
+        max_messages: 16
+        max_arguments: 16
+        max_string_bytes: 64
+    }
+    let encode_refused = try {
+        let _ = encode_osc_packet(outer.clone(), shallow)?
+        false
+    } catch { OscError.BundleTooDeep { .. } => true, _ => false }
+    assert encode_refused
+    let decode_refused = try {
+        let _ = decode_osc_packet(bytes, shallow)?
+        false
+    } catch { OscError.BundleTooDeep { .. } => true, _ => false }
+    assert decode_refused
+    let bad_bundle: Vec<u8> = b"#bundle\0"
+    bad_bundle.push_u64_be(OSC_TIME_TAG_IMMEDIATE)
+    bad_bundle.push_u32_be(0x0100_0000)
+    let bad_size = try {
+        let _ = decode_osc_packet(bad_bundle, limits)?
+        false
+    } catch { OscError.InvalidElementSize { .. } => true, _ => false }
+    assert bad_size
+    let negative_bundle: Vec<u8> = b"#bundle\0"
+    negative_bundle.push_u64_be(OSC_TIME_TAG_IMMEDIATE)
+    negative_bundle.push_u32_be(0xFFFF_FFFF)
+    let negative_size = try {
+        let _ = decode_osc_packet(negative_bundle, limits)?
+        false
+    } catch { OscError.InvalidElementSize { .. } => true, _ => false }
+    assert negative_size
+}
+
+priv fn osc_decodes_err(bytes: [u8], limits: OscLimits) -> bool {
+    try {
+        let _ = decode_osc_packet(bytes, limits)?
+        false
+    } catch { _ => true }
+}
+
+test "osc decode rejects malformed packets" {
+    let limits = osc_limits()
+    assert osc_decodes_err([], limits)
+    let fixture: Vec<u8> = b"/fader/1\0\0\0\0,f\0\0\x3F\x00\x00\x00"
+    // Truncated float payload but valid frame length.
+    let truncated: Vec<u8> = b"/a\0\0,f\0\0"
+    assert osc_decodes_err(truncated, limits)
+    // Non-zero padding inside an address string.
+    assert osc_decodes_err(b"/a\0\x01,i\0\0", limits)
+    // Non-terminated string.
+    assert osc_decodes_err(b"/abc,i\0\0", limits)
+    assert osc_decodes_err(b"/abcdefgh", limits)
+    // Missing type tag string.
+    assert osc_decodes_err(b"/a\0\0", limits)
+    // Unsupported type tag.
+    assert osc_decodes_err(b"/a\0\0,d\0\0", limits)
+    // Unpadded trailing bytes.
+    let trailing: Vec<u8> = b"/a\0\0,\0\0\0"
+    trailing.push_byte(1)
+    trailing.push_byte(2)
+    trailing.push_byte(3)
+    trailing.push_byte(4)
+    assert osc_decodes_err(trailing, limits)
+    // Address without a leading slash.
+    assert osc_decodes_err(b"a\0\0\0,\0\0\0", limits)
+    // Negative blob size.
+    assert osc_decodes_err(b"/a\0\0,b\0\0\0\xFF\xFF\xFF\xFF", limits)
+    // Non-zero blob padding: size 1, data 'A', padding includes 0x01.
+    let bad_blob: Vec<u8> = b"/a\0\0,b\0\0"
+    bad_blob.push_byte(0)
+    bad_blob.push_byte(0)
+    bad_blob.push_byte(0)
+    bad_blob.push_byte(1)
+    bad_blob.push_byte('A')
+    bad_blob.push_byte(0)
+    bad_blob.push_byte(1)
+    bad_blob.push_byte(0)
+    assert osc_decodes_err(bad_blob, limits)
+    // Valid but exceeds argument limit.
+    let tight = OscLimits { max_bundle_depth: 4, max_messages: 128, max_arguments: 1, max_string_bytes: 1024 }
+    assert osc_decodes_err(b"/a\0\0,TF\0", tight)
+    // Too many messages in one bundle.
+    let two_message_bundle: Vec<u8> = b"#bundle\0"
+    let ti: u64 = 0
+    while ti < 8 { two_message_bundle.push_byte(0); ti += 1 }
+    for _ in 0..2 {
+        two_message_bundle.push_u32_be(8)
+        two_message_bundle.push_bytes(b"/a\0\0,\0\0\0")
+    }
+    let one_msg = OscLimits { max_bundle_depth: 4, max_messages: 1, max_arguments: 16, max_string_bytes: 1024 }
+    assert osc_decodes_err(two_message_bundle, one_msg)
+    // String longer than the limit.
+    let short = OscLimits { max_bundle_depth: 4, max_messages: 16, max_arguments: 16, max_string_bytes: 1 }
+    assert osc_decodes_err(fixture, short)
+}
+
+test "osc encode validates limits and strings" {
+    let empty_string = OscPacket.Message(OscMessage.new("/a", [OscArg.String("")]))
+    let bytes = encode_osc_packet(empty_string.clone(), osc_limits())?
+    assert decode_osc_packet(bytes, osc_limits())? == empty_string
+    let nul_string = OscPacket.Message(OscMessage.new("/a", [OscArg.String("a\0b")]))
+    let nul_refused = try {
+        let _ = encode_osc_packet(nul_string, osc_limits())?
+        false
+    } catch { OscError.InvalidString => true, _ => false }
+    assert nul_refused
+    let bad_addr = OscPacket.Message(OscMessage.new("no_slash", []))
+    let addr_refused = try {
+        let _ = encode_osc_packet(bad_addr, osc_limits())?
+        false
+    } catch { OscError.InvalidPattern { .. } => true, _ => false }
+    assert addr_refused
+    let bad_pattern = OscPacket.Message(OscMessage.new("/a/[", []))
+    let pat_refused = try {
+        let _ = encode_osc_packet(bad_pattern, osc_limits())?
+        false
+    } catch { OscError.InvalidPattern { .. } => true, _ => false }
+    assert pat_refused
+}
+
+test "osc address pattern matching" {
+    assert osc_address_matches("/cam/*", "/cam/1")?
+    assert osc_address_matches("/cam/*", "/cam/123")?
+    assert !osc_address_matches("/cam/*", "/cam/1/2")?
+    assert osc_address_matches("/cam/?", "/cam/a")?
+    assert !osc_address_matches("/cam/?", "/cam/ab")?
+    assert osc_address_matches("/cam/[1-4]", "/cam/3")?
+    assert !osc_address_matches("/cam/[1-4]", "/cam/5")?
+    assert osc_address_matches("/cam/[!1-4]", "/cam/5")?
+    assert !osc_address_matches("/cam/[!1-4]", "/cam/2")?
+    assert osc_address_matches("/cam/{a,b}", "/cam/a")?
+    assert osc_address_matches("/cam/{a,b}", "/cam/b")?
+    assert !osc_address_matches("/cam/{a,b}", "/cam/c")?
+    assert osc_address_matches("/a*/b?/c", "/abc/bx/c")?
+    assert osc_address_matches("/fader/1", "/fader/1")?
+    assert !osc_address_matches("/fader/1", "/fader/2")?
+    let bad = try {
+        let _ = osc_address_matches("/a/{x", "/a/x")?
+        false
+    } catch { OscError.InvalidPattern { .. } => true, _ => false }
+    assert bad
+    let bad_class = try {
+        let _ = osc_address_matches("/a/[z-a]", "/a/x")?
+        false
+    } catch { OscError.InvalidPattern { .. } => true, _ => false }
+    assert bad_class
+    let bad_addr = try {
+        let _ = osc_address_matches("/a/*", "a/x")?
+        false
+    } catch { OscError.InvalidAddress { .. } => true, _ => false }
+    assert bad_addr
+}
+
+test "osc control events flatten typed arguments" {
+    let packet = OscPacket.Bundle(OscBundle {
+        time_tag: OSC_TIME_TAG_IMMEDIATE
+        elements: [
+            OscPacket.Message(OscMessage.new("/press", [])),
+            OscPacket.Message(OscMessage.new("/on", [OscArg.True])),
+            OscPacket.Message(OscMessage.new("/off", [OscArg.False])),
+            OscPacket.Message(OscMessage.new("/int", [OscArg.Int(-7)])),
+            OscPacket.Message(OscMessage.new("/float", [OscArg.Float(0.25)]))
+        ]
+    })
+    let events = osc_control_events(packet)?
+    assert events.len() == 5
+    assert events[0].control == ControlId.Osc { address: "/press" }
+    assert events[0].value.same(.Button { pressed: true, velocity: 127 })
+    assert events[1].value.same(.Button { pressed: true, velocity: 127 })
+    assert events[2].value.same(.Button { pressed: false, velocity: 0 })
+    assert events[3].value.same(.Integer { value: -7 })
+    assert events[4].value.same(.Float { value: 0.25 })
+    let unsupported = OscPacket.Message(OscMessage.new("/s", [OscArg.String("x")]))
+    let refused = try {
+        let _ = osc_control_events(unsupported)?
+        false
+    } catch { OscError.UnsupportedControlArgument { .. } => true, _ => false }
+    assert refused
+    let nonfinite = OscPacket.Message(OscMessage.new("/f", [OscArg.Float(std.f32.NAN)]))
+    let rejected = try {
+        let _ = osc_control_events(nonfinite)?
+        false
+    } catch { OscError.NonFiniteArgument => true, _ => false }
+    assert rejected
+}
+
+test "osc encode decode property roundtrip" (seed: u64, mut t: std.Tape) {
+    let limits = OscLimits {
+        max_bundle_depth: 4
+        max_messages: 32
+        max_arguments: 16
+        max_string_bytes: 64
+    }
+    for _ in 0..48 {
+        let argc = t.pick(5)
+        let args: Vec<OscArg> = []
+        for _ in 0..argc {
+            let kind = t.pick(7)
+            if kind == 0 { args.push(OscArg.Int(t.int_span(-1000, 1000).to_i32())) }
+            else if kind == 1 {
+                let pick = t.pick(4)
+                let f: f32 = if pick == 0 { 0.0 } else if pick == 1 { 0.5 } else if pick == 2 { -1.25 } else { 3.5 }
+                args.push(OscArg.Float(f))
+            }
+            else if kind == 2 { args.push(OscArg.String("str")) }
+            else if kind == 3 {
+                let len = t.pick(8)
+                let data: Vec<u8> = []
+                for _ in 0..len { data.push(t.uint_span(0, 255).to_u8()) }
+                args.push(OscArg.Blob(data))
+            }
+            else if kind == 4 { args.push(OscArg.True) }
+            else if kind == 5 { args.push(OscArg.False) }
+            else { args.push(OscArg.Nil) }
+        }
+        let packet = if t.pick(2) == 0 {
+            OscPacket.Message(OscMessage.new("/addr", args))
+        } else {
+            OscPacket.Bundle(OscBundle {
+                time_tag: t.uint_span(0, 0xFFFF_FFFF)
+                elements: [
+                    OscPacket.Message(OscMessage.new("/a", args)),
+                    OscPacket.Message(OscMessage.new("/b", [OscArg.Int(1)]))
+                ]
+            })
+        }
+        let bytes = encode_osc_packet(packet.clone(), limits)?
+        let decoded = decode_osc_packet(bytes, limits)?
+        assert decoded == packet
+    }
+}

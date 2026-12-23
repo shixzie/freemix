@@ -1,0 +1,696 @@
+namespace freemix.switcher
+
+/// Mix bank capacity: Main (mix 1) plus up to fifteen secondary mixes.
+pub const MIX_BANK_CAPACITY: u64 = 16
+pub const MAX_SECONDARY_MIXES: u64 = 15
+pub const MAX_MIX_BANK_INPUTS: u64 = 1_000
+pub const MAX_MIX_TRANSITION_DURATION_FRAMES: u32 = 3_600
+pub const MAX_OVERLAY_TRANSITION_DURATION_FRAMES: u32 = 3_600
+pub const MAX_FADE_TO_BLACK_DURATION_FRAMES: u32 = 3_600
+pub const MAX_OVERLAY_QUEUE_DEPTH: u64 = 64
+pub const OVERLAY_CHANNEL_COUNT: u64 = 8
+pub const STINGER_SLOT_COUNT: u64 = 8
+pub const RECORDER_SLOT_COUNT: u64 = 2
+pub const LOGICAL_OUTPUT_COUNT: u64 = 4
+pub const MAX_OUTPUT_MULTIVIEW_CELLS: u64 = 16
+pub const MAX_STREAM_COUNT: u64 = 5
+pub const MAX_STREAM_NAME_BYTES: u64 = 128
+pub const T_BAR_MAX_BASIS_POINTS: u64 = 10_000
+pub const FADE_TO_BLACK_DENOMINATOR: u32 = 65_535
+
+/// Builds an input identifier from its raw value.
+pub fn input(value: u64) -> freemix.types.InputId {
+    freemix.types.InputId { value }
+}
+
+/// Builds an output identifier from its raw value.
+pub fn output(value: u64) -> freemix.types.OutputId {
+    freemix.types.OutputId { value }
+}
+
+/// Builds a bus identifier from its raw value.
+pub fn bus(value: u64) -> freemix.types.BusId {
+    freemix.types.BusId { value }
+}
+
+pub fn mix_configured(state: SwitcherState, number: u8) -> bool {
+    for mix in state.mixes {
+        if mix.number == number { return true }
+    }
+    false
+}
+
+pub fn input_known(state: SwitcherState, input: freemix.types.InputId) -> bool {
+    for candidate in state.inputs {
+        if candidate == input { return true }
+    }
+    false
+}
+
+/// What a mix shows: a bank input or another mix's Program.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MixSource {
+    Input(freemix.types.InputId)
+    Mix(u8)
+}
+
+pub fn MixSource.is_known(source: MixSource, state: SwitcherState) -> bool {
+    match source {
+        .Input(id) => input_known(state, id),
+        .Mix(number) => mix_configured(state, number),
+    }
+}
+
+pub fn MixSource.is_input(source: MixSource) -> bool {
+    match source {
+        .Input(_) => true,
+        .Mix(_) => false,
+    }
+}
+
+pub const MIX_SOURCE_INPUT: u8 = 0
+pub const MIX_SOURCE_MIX: u8 = 1
+
+/// Whether a mix keeps a Preview bus.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MixMode {
+    PreviewProgram
+    OutputOnly
+}
+
+/// Initial configuration for one mix.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MixConfig {
+    PreviewProgram { program: MixSource, preview: MixSource }
+    OutputOnly { program: MixSource }
+}
+
+/// Every mix transition style, in operator order.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum TransitionKind {
+    Fade
+    Wipe
+    Slide
+    Zoom
+    AlphaFade
+    VerticalWipe
+    VerticalSlide
+    Fly
+    FlyRotate
+    Cube
+    CubeZoom
+    CrossZoom
+    Merge
+    Stinger { slot: u8 }
+}
+
+pub fn TransitionKind.is_stinger(kind: TransitionKind) -> bool {
+    match kind {
+        .Stinger { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn TransitionKind.is_mix(kind: TransitionKind) -> bool {
+    !kind.is_stinger()
+}
+
+pub fn TransitionKind.token(kind: TransitionKind) -> str {
+    match kind {
+        .Fade => "fade",
+        .Wipe => "wipe",
+        .Slide => "slide",
+        .Zoom => "zoom",
+        .AlphaFade => "alpha_fade",
+        .VerticalWipe => "vertical_wipe",
+        .VerticalSlide => "vertical_slide",
+        .Fly => "fly",
+        .FlyRotate => "fly_rotate",
+        .Cube => "cube",
+        .CubeZoom => "cube_zoom",
+        .CrossZoom => "cross_zoom",
+        .Merge => "merge",
+        .Stinger { .. } => "stinger",
+    }
+}
+
+pub fn TransitionKind.slot(kind: TransitionKind) -> Option<u8> {
+    match kind {
+        .Stinger { slot } => .Some(slot),
+        _ => .None,
+    }
+}
+
+/// How an overlay channel goes on and off air.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OverlayTransitionKind {
+    Cut
+    Fade
+    Wipe
+    VerticalWipe
+    Slide
+    VerticalSlide
+    Zoom
+    Fly
+    FlyRotate
+    Cube
+    CubeZoom
+    CrossZoom
+    Merge
+}
+
+pub fn OverlayTransitionKind.is_motion(kind: OverlayTransitionKind) -> bool {
+    match kind {
+        .Cut | .Fade => false,
+        _ => true,
+    }
+}
+
+pub fn overlay_transition_kind_from_code(code: u64) -> OverlayTransitionKind {
+    match code % 13 {
+        0 => .Cut,
+        1 => .Fade,
+        2 => .Wipe,
+        3 => .VerticalWipe,
+        4 => .Slide,
+        5 => .VerticalSlide,
+        6 => .Zoom,
+        7 => .Fly,
+        8 => .FlyRotate,
+        9 => .Cube,
+        10 => .CubeZoom,
+        11 => .CrossZoom,
+        _ => .Merge,
+    }
+}
+
+pub fn transition_kind_from_code(code: u64) -> TransitionKind {
+    match code % 13 {
+        0 => .Fade,
+        1 => .Wipe,
+        2 => .Slide,
+        3 => .Zoom,
+        4 => .AlphaFade,
+        5 => .VerticalWipe,
+        6 => .VerticalSlide,
+        7 => .Fly,
+        8 => .FlyRotate,
+        9 => .Cube,
+        10 => .CubeZoom,
+        11 => .CrossZoom,
+        _ => .Merge,
+    }
+}
+
+/// Layout preset for an overlay channel.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OverlayPositionPreset {
+    FullFrame
+    TopLeft
+    TopRight
+    BottomLeft
+    BottomRight
+}
+
+/// Border preset for an overlay channel.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OverlayBorderPreset {
+    None
+    ThinWhite
+    ThickWhite
+}
+
+/// How an overlay channel reports the proximity of its motion transition.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct OverlayMotion {
+    pub kind: OverlayTransitionKind
+    pub entering: bool
+    pub numerator: u32
+    pub denominator: u32
+}
+
+/// Stinger audio policy.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StingerAudioPolicy {
+    Muted
+    StingerOnly
+    MixWithProgram
+}
+
+/// What an automatic Stinger take does when its media is not available.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MissingMediaFallback {
+    Cut
+    Fade
+    KeepProgram
+}
+
+/// Preload state of a Stinger slot's media.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StingerPreloadState {
+    NotRequested
+    Ready
+    Missing
+}
+
+/// Configuration retained by a Stinger slot independently of media readiness.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct StingerDescriptor {
+    pub media_input: freemix.types.InputId
+    pub preload: bool
+    pub cut_point_frames: u32
+    pub audio_policy: StingerAudioPolicy
+    pub missing_media_fallback: MissingMediaFallback
+}
+
+/// Explicit Stinger playback phase (the per-slot state machine).
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StingerPhase {
+    Idle
+    Armed
+    PlayingBeforeCut
+    SceneSwap
+    Tail
+    Complete
+}
+
+/// Decision for an automatic Stinger take from the slot's current state.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StingerPlaybackDecision {
+    Play
+    Fallback(MissingMediaFallback)
+    Unconfigured
+}
+
+/// Requested endpoint for an automatic Fade-to-Black move.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum FadeToBlackTarget {
+    Live
+    Black
+}
+
+pub fn FadeToBlackTarget.from_active(active: bool) -> FadeToBlackTarget {
+    if active { .Black } else { .Live }
+}
+
+pub fn FadeToBlackTarget.active(target: FadeToBlackTarget) -> bool {
+    match target {
+        .Black => true,
+        .Live => false,
+    }
+}
+
+pub fn FadeToBlackTarget.code(target: FadeToBlackTarget) -> u8 {
+    match target {
+        .Live => 0,
+        .Black => 1,
+    }
+}
+
+pub fn fade_to_black_target_from_code(code: u8) -> FadeToBlackTarget {
+    if code == 1 { .Black } else { .Live }
+}
+
+/// Internal compact curve code stored in hashable state.
+pub fn fade_curve_code(curve: freemix.types.FadeToBlackCurve) -> u8 {
+    match curve {
+        .Linear => 0,
+        .EaseInOut => 1,
+        .Smoothstep => 2,
+    }
+}
+
+pub fn fade_curve_from_code(code: u8) -> freemix.types.FadeToBlackCurve {
+    match code % 3 {
+        0 => .Linear,
+        1 => .EaseInOut,
+        _ => .Smoothstep,
+    }
+}
+
+/// Identity of a logical output source reference used for duplicate detection.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MultiViewCell {
+    Program
+    Preview
+    Input(freemix.types.InputId)
+    Mix(u8)
+    Output(u8)
+}
+
+/// What a logical output shows.
+@derive(Eq, Hash, Show, std.Json)
+pub enum OutputSource {
+    Program
+    Preview
+    Input(freemix.types.InputId)
+    Mix(u8)
+    MultiView(Vec<MultiViewCell>)
+}
+
+/// Which overlay channels a logical output composites.
+@derive(Eq, Hash, Show, std.Json)
+pub enum OverlayPolicy {
+    All
+    Clean
+    Channels(Vec<u8>)
+    Routed
+}
+
+/// Which audio a logical output carries.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum AudioMap {
+    Master
+    Bus(freemix.types.BusId)
+    FollowVideo
+}
+
+/// Routing for one enabled logical output.
+@derive(Eq, Hash, Show, std.Json)
+pub struct LogicalOutputConfig {
+    pub output: freemix.types.OutputId
+    pub source: OutputSource
+    pub overlays: OverlayPolicy
+    pub audio: AudioMap
+}
+
+pub fn LogicalOutputConfig.program(output: freemix.types.OutputId) -> LogicalOutputConfig {
+    LogicalOutputConfig {
+        output,
+        source: .Program,
+        overlays: .All,
+        audio: .Master,
+    }
+}
+
+/// What a Stinger slot looks like to operator/UI surfaces.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct StingerSlotState {
+    pub descriptor: Option<StingerDescriptor>
+    pub preload_state: StingerPreloadState
+    pub phase: StingerPhase
+}
+
+/// Stream inventory entry with distinct armed and running flags.
+@derive(Eq, Hash, Show, std.Json)
+pub struct StreamState {
+    pub target: u64
+    pub name: str
+    pub armed: bool
+    pub running: bool
+}
+
+/// Recorder slot with armed and running flags.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct RecorderState {
+    pub slot: u8
+    pub armed: bool
+    pub running: bool
+}
+
+/// Why an input cannot be removed.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum InputUsage {
+    Program
+    Preview
+    Transition
+    ManualTransition
+    Overlay(u8)
+    OverlayQueue(u8)
+    Stinger(u8)
+    LogicalOutput(u8)
+    MultiView(u8)
+}
+
+/// Typed refusal reason returned by the pure reducer.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum Refusal {
+    UnknownInput { input: freemix.types.InputId }
+    InvalidInputId { value: u64 }
+    DuplicateInput { input: freemix.types.InputId }
+    TooManyInputs { requested: u64, maximum: u64 }
+    InputInUse { input: freemix.types.InputId, usage: InputUsage }
+    InvalidMix { mix: u8 }
+    UnknownMix { mix: u8 }
+    MixAlreadyExists { mix: u8 }
+    MainMixIsPermanent
+    MainMixRequiresPreview
+    PreviewUnavailable { mix: u8 }
+    PreviewAlreadyEnabled { mix: u8 }
+    PreviewEqualsProgram { mix: u8, source: MixSource }
+    PreviewAlreadySelected { mix: u8, source: MixSource }
+    SourceAlreadyProgram { mix: u8, source: MixSource }
+    DirectTakeRequiresOutputOnly { mix: u8 }
+    SelfRoute { mix: u8 }
+    RoutingCycle { mix: u8, source: MixSource }
+    MixReferenced { mix: u8, by: u8 }
+    MixUsedByOutput { mix: u8, slot: u8 }
+    TransitionInProgress { mix: u8 }
+    NoTBar { mix: u8 }
+    UnsupportedManualTransitionKind { mix: u8 }
+    InvalidManualTransitionRoute { mix: u8 }
+    ZeroDuration
+    DurationOutOfRange { duration_frames: u32, maximum: u32 }
+    InvalidFadeToBlackDuration { duration_frames: u32, maximum: u32 }
+    InvalidTBarPosition { basis_points: u64, maximum: u64 }
+    InvalidChannel { channel: u8 }
+    InvalidOverlayTransitionDuration { duration_frames: u32, maximum: u32 }
+    OverlayQueueFull { channel: u8, maximum: u64 }
+    OverlayQueueEmpty { channel: u8 }
+    InvalidStingerSlot { slot: u8 }
+    UnconfiguredStinger { slot: u8 }
+    StingerMediaUnavailable { slot: u8 }
+    StingerCutPointOutOfRange { slot: u8, cut_point_frames: u32, duration_frames: u32 }
+    StingerInFlight { slot: u8 }
+    InvalidStreamTarget { target: u64 }
+    UnknownStreamTarget { target: u64 }
+    DuplicateStreamTarget { target: u64 }
+    InvalidStreamName
+    TooManyStreams { requested: u64, maximum: u64 }
+    StreamNotArmed { target: u64 }
+    InvalidRecorderSlot { slot: u8 }
+    RecorderNotArmed { slot: u8 }
+    InvalidOutputSlot { slot: u8 }
+    OutputDisabled { slot: u8 }
+    DuplicateOutputId { slot: u8, output: freemix.types.OutputId, existing: u8 }
+    EmptyMultiView { slot: u8 }
+    MultiViewCellLimit { slot: u8, cells: u64, maximum: u64 }
+    DuplicateMultiViewCell { slot: u8 }
+    UnknownOutputReference { slot: u8, referenced: u8 }
+    MultiViewRecursion { output: u8, via: u8 }
+}
+
+/// Events emitted by an accepted command or one frame tick.
+@derive(Eq, Show, std.Json)
+pub enum SwitcherEvent {
+    InputAdded { input: freemix.types.InputId }
+    InputRemoved { input: freemix.types.InputId }
+    MixAdded { mix: u8 }
+    MixRemoved { mix: u8 }
+    ModeChanged { mix: u8, mode: MixMode }
+    PreviewSelected { mix: u8, source: MixSource }
+    ProgramChanged { mix: u8, previous: MixSource, program: MixSource }
+    TransitionStyleSelected { mix: u8, kind: TransitionKind }
+    TransitionDurationSet { mix: u8, duration_frames: u32 }
+    TransitionStarted { mix: u8, kind: TransitionKind, from: MixSource, to: MixSource, duration_frames: u32 }
+    TransitionCompleted { mix: u8, kind: TransitionKind, program: MixSource }
+    TBarStarted { mix: u8, kind: TransitionKind, from: MixSource, to: MixSource }
+    TBarPositionChanged { mix: u8, position: u16 }
+    TBarCancelled { mix: u8 }
+    FadeToBlackStarted { mix: u8, from: u16, target: FadeToBlackTarget, duration_frames: u32 }
+    FadeToBlackPositionChanged { mix: u8, position: u16 }
+    FadeToBlackCompleted { mix: u8, active: bool }
+    FadeToBlackCurveChanged { curve: freemix.types.FadeToBlackCurve }
+    OverlayTaken { channel: u8, source: freemix.types.InputId }
+    OverlayUpdated { channel: u8, source: freemix.types.InputId }
+    OverlayTurnedOff { channel: u8 }
+    OverlayTransitionConfigured { channel: u8, transition: OverlayTransitionKind, duration_frames: u32 }
+    OverlayAppearanceConfigured { channel: u8, position: OverlayPositionPreset, border: OverlayBorderPreset }
+    OverlayQueued { channel: u8, source: freemix.types.InputId, depth: u64 }
+    OverlayQueueAdvanced { channel: u8, source: freemix.types.InputId, remaining: u64 }
+    OverlayOpacityChanged { channel: u8, opacity: u8 }
+    OverlayTransitionCompleted { channel: u8, active: bool }
+    OverlayOutputInclusionChanged { channel: u8, output: freemix.types.OutputId, included: bool }
+    StingerConfigured { slot: u8 }
+    StingerRemoved { slot: u8 }
+    StingerPreloadChanged { slot: u8, state: StingerPreloadState }
+    StingerFallbackApplied { slot: u8, fallback: MissingMediaFallback }
+    StingerSceneSwapped { mix: u8, slot: u8 }
+    StingerTailStarted { mix: u8, slot: u8 }
+    StingerCompleted { mix: u8, slot: u8 }
+    StreamAdded { target: u64 }
+    StreamRemoved { target: u64 }
+    StreamRenamed { target: u64 }
+    StreamArmedChanged { target: u64, armed: bool }
+    StreamRunningChanged { target: u64, running: bool }
+    RecorderArmedChanged { slot: u8, armed: bool }
+    RecorderRunningChanged { slot: u8, running: bool }
+    LogicalOutputConfigured { slot: u8 }
+    LogicalOutputDisabled { slot: u8 }
+    LogicalOutputSourceChanged { slot: u8 }
+    LogicalOutputOverlaysChanged { slot: u8 }
+    LogicalOutputAudioChanged { slot: u8 }
+}
+
+/// One operator command accepted by the pure switcher reducer.
+@derive(Eq, Show)
+pub enum SwitcherCommand {
+    AddInput { input: freemix.types.InputId }
+    RemoveInput { input: freemix.types.InputId }
+    AddMix { mix: u8, config: MixConfig }
+    RemoveMix { mix: u8 }
+    SelectPreview { mix: u8, source: MixSource }
+    SelectTransition { mix: u8, kind: TransitionKind }
+    SetTransitionDuration { mix: u8, duration_frames: u32 }
+    SetTransition { mix: u8, kind: TransitionKind, duration_frames: u32 }
+    Cut { mix: u8 }
+    Auto { mix: u8 }
+    Toggle { mix: u8 }
+    CutTo { mix: u8, source: MixSource }
+    TransitionTo { mix: u8, source: MixSource, kind: TransitionKind, duration_frames: u32 }
+    StartTBar { mix: u8, kind: TransitionKind }
+    StartStingerTBar { mix: u8, slot: u8, duration_frames: u32 }
+    SetTBarPosition { mix: u8, basis_points: u64 }
+    CommitTBar { mix: u8 }
+    CancelTBar { mix: u8 }
+    FadeToBlack { mix: u8, active: bool, duration_frames: u32, curve: freemix.types.FadeToBlackCurve }
+    SetFadeToBlackCurve { curve: freemix.types.FadeToBlackCurve }
+    SetOutputOnly { mix: u8 }
+    EnablePreview { mix: u8, preview: MixSource }
+    TakeOverlay { channel: u8, source: freemix.types.InputId }
+    RequestOverlayTake { channel: u8, source: freemix.types.InputId }
+    UpdateOverlay { channel: u8, source: freemix.types.InputId }
+    OverlayOff { channel: u8 }
+    RequestOverlayOff { channel: u8 }
+    RequestOverlayOffAfter { channel: u8, frames: u32 }
+    ConfigureOverlayTransition { channel: u8, transition: OverlayTransitionKind, duration_frames: u32 }
+    ConfigureOverlayAppearance { channel: u8, position: OverlayPositionPreset, border: OverlayBorderPreset }
+    QueueOverlay { channel: u8, source: freemix.types.InputId }
+    TakeNextOverlay { channel: u8 }
+    SetOverlayOutputInclusion { channel: u8, output: freemix.types.OutputId, included: bool }
+    ConfigureStinger { slot: u8, descriptor: StingerDescriptor }
+    RemoveStinger { slot: u8 }
+    PreloadStinger { slot: u8, media_available: bool }
+    AddStream { target: u64, name: str }
+    RenameStream { target: u64, name: str }
+    RemoveStream { target: u64 }
+    SetStreamArmed { target: u64, armed: bool }
+    SetStreamRunning { target: u64, running: bool }
+    ArmRecorder { slot: u8, armed: bool }
+    SetRecorderRunning { slot: u8, running: bool }
+    ConfigureLogicalOutput { slot: u8, config: LogicalOutputConfig }
+    DisableLogicalOutput { slot: u8 }
+    SetLogicalOutputSource { slot: u8, source: OutputSource }
+    SetLogicalOutputOverlays { slot: u8, overlays: OverlayPolicy }
+    SetLogicalOutputAudio { slot: u8, audio: AudioMap }
+    Tick
+}
+
+/// Result of applying one command: accepted events or a typed refusal.
+@derive(Eq, Show)
+pub enum StepResult {
+    Applied { events: Vec<SwitcherEvent> }
+    Refused { reason: Refusal }
+}
+
+/// Pure reducer outcome: always carries the resulting (or unchanged) state.
+@derive(Eq)
+pub struct SwitcherOutcome {
+    pub state: SwitcherState
+    pub result: StepResult
+}
+
+pub fn SwitcherOutcome.accepted(outcome: SwitcherOutcome) -> bool {
+    match outcome.result {
+        .Applied { .. } => true,
+        .Refused { .. } => false,
+    }
+}
+
+pub fn SwitcherOutcome.refusal(outcome: SwitcherOutcome) -> Option<Refusal> {
+    match outcome.result {
+        .Refused { reason } => .Some(reason),
+        .Applied { .. } => .None,
+    }
+}
+
+pub fn SwitcherOutcome.events(outcome: SwitcherOutcome) -> Vec<SwitcherEvent> {
+    match outcome.result {
+        .Applied { events } => events.clone(),
+        .Refused { .. } => [],
+    }
+}
+
+/// One named safety invariant broken by a state.
+@derive(Copy, Eq, Hash, Show)
+pub enum InvariantViolation {
+    UnknownProgramSource
+    UnknownPreviewSource
+    InvalidMixNumber
+    DuplicateMixNumber
+    MissingMainMix
+    MainMixWithoutPreview
+    PreviewEqualsProgram
+    TransitionEndpointsMismatch
+    TBarEndpointsMismatch
+    TBarPositionOutOfRange
+    DurationInvalid
+    FadeToBlackPositionOutOfRange
+    FadeToBlackTargetMovedWrongWay
+    FadeToBlackAutomaticOutOfRange
+    MixCycle
+    OverlayQueueTooDeep
+    OverlayUnknownInput
+    OverlayInvalidDuration
+    StingerDescriptorUnknownInput
+    StingerPhaseInvalid
+    StingerCutPointInvalid
+    LogicalOutputDuplicateSlot
+    LogicalOutputDuplicateId
+    LogicalOutputUnknownReference
+    LogicalOutputInvalidMultiview
+    LogicalOutputCycle
+    LogicalOutputUnknownInput
+    LogicalOutputUnknownMix
+    StreamInventoryInvalid
+    StreamRunningWithoutArmed
+    RecorderRunningWithoutArmed
+    InvalidInputInventory
+}
+
+pub fn InvariantViolation.name(v: InvariantViolation) -> str {
+    match v {
+        .UnknownProgramSource => "unknown_program_source",
+        .UnknownPreviewSource => "unknown_preview_source",
+        .InvalidMixNumber => "invalid_mix_number",
+        .DuplicateMixNumber => "duplicate_mix_number",
+        .MissingMainMix => "missing_main_mix",
+        .MainMixWithoutPreview => "main_mix_without_preview",
+        .PreviewEqualsProgram => "preview_equals_program",
+        .TransitionEndpointsMismatch => "transition_endpoints_mismatch",
+        .TBarEndpointsMismatch => "tbar_endpoints_mismatch",
+        .TBarPositionOutOfRange => "tbar_position_out_of_range",
+        .DurationInvalid => "duration_invalid",
+        .FadeToBlackPositionOutOfRange => "ftb_position_out_of_range",
+        .FadeToBlackTargetMovedWrongWay => "ftb_off_never_raises_position",
+        .FadeToBlackAutomaticOutOfRange => "ftb_automatic_out_of_range",
+        .MixCycle => "mix_routing_cycle",
+        .OverlayQueueTooDeep => "overlay_queue_too_deep",
+        .OverlayUnknownInput => "overlay_unknown_input",
+        .OverlayInvalidDuration => "overlay_invalid_duration",
+        .StingerDescriptorUnknownInput => "stinger_unknown_input",
+        .StingerPhaseInvalid => "stinger_phase_invalid",
+        .StingerCutPointInvalid => "stinger_cut_point_invalid",
+        .LogicalOutputDuplicateSlot => "logical_output_duplicate_slot",
+        .LogicalOutputDuplicateId => "logical_output_duplicate_id",
+        .LogicalOutputUnknownReference => "logical_output_unknown_reference",
+        .LogicalOutputInvalidMultiview => "logical_output_invalid_multiview",
+        .LogicalOutputCycle => "logical_output_cycle",
+        .LogicalOutputUnknownInput => "logical_output_unknown_input",
+        .LogicalOutputUnknownMix => "logical_output_unknown_mix",
+        .StreamInventoryInvalid => "stream_inventory_invalid",
+        .StreamRunningWithoutArmed => "stream_running_without_armed",
+        .RecorderRunningWithoutArmed => "recorder_running_without_armed",
+        .InvalidInputInventory => "invalid_input_inventory",
+    }
+}

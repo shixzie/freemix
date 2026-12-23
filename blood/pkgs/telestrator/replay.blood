@@ -1,0 +1,195 @@
+namespace freemix.telestrator
+
+// Keyframed drawing playback: each committed stroke is revealed progressively
+// over a frame window on the show timeline.
+
+pub const MAX_REPLAY_FRAMES: u64 = 36_000
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReplayCue {
+    pub stroke_id: StrokeId
+    pub start_frame: u64
+    /// Zero means the stroke appears fully drawn at `start_frame`.
+    pub duration_frames: u64
+}
+
+pub fn ReplayCue.new(stroke_id: StrokeId, start_frame: u64, duration_frames: u64) -> ReplayCue {
+    ReplayCue { stroke_id, start_frame, duration_frames }
+}
+
+pub fn ReplayCue.end_frame(cue: ReplayCue) -> u64 {
+    cue.start_frame.saturating_add(cue.duration_frames)
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ReplayError {
+    DuplicateCue(StrokeId)
+    UnknownStroke(StrokeId)
+    CueTooLong { frames: u64, maximum: u64 }
+    FrameOverflow
+    TooManyCues { maximum: u64 }
+}
+
+pub const MAX_REPLAY_CUES: u64 = 2_048
+
+@derive(Eq)
+pub struct ReplayFrame {
+    pub frame: u64
+    pub strokes: Vec<Stroke>
+    pub complete: bool
+}
+
+@derive(Eq)
+pub struct ReplayTimeline {
+    priv cues: Vec<ReplayCue>
+}
+
+pub fn ReplayTimeline.new() -> ReplayTimeline {
+    ReplayTimeline { cues: Vec.new<ReplayCue>() }
+}
+
+pub fn ReplayTimeline.cues(t: ReplayTimeline) -> [ReplayCue] {
+    t.cues.view_of()
+}
+
+pub fn ReplayTimeline.len(t: ReplayTimeline) -> u64 {
+    t.cues.len()
+}
+
+/// Schedules a stroke to be progressively drawn starting at `start_frame`.
+pub fn ReplayTimeline.add_cue(mut t: ReplayTimeline, cue: ReplayCue) -> () fails { ReplayError } {
+    if t.cues.len() >= MAX_REPLAY_CUES {
+        fail ReplayError.TooManyCues { maximum: MAX_REPLAY_CUES }
+    }
+    if cue.duration_frames > MAX_REPLAY_FRAMES {
+        fail ReplayError.CueTooLong { frames: cue.duration_frames, maximum: MAX_REPLAY_FRAMES }
+    }
+    if cue.start_frame > 0xFFFF_FFFF_FFFF_FFFF - cue.duration_frames {
+        fail ReplayError.FrameOverflow
+    }
+    let i: u64 = 0
+    while i < t.cues.len() {
+        if t.cues[i].stroke_id.value == cue.stroke_id.value {
+            fail ReplayError.DuplicateCue(cue.stroke_id)
+        }
+        i += 1
+    }
+    t.cues.push(cue)
+}
+
+pub fn ReplayTimeline.end_frame(t: ReplayTimeline) -> u64 {
+    let end: u64 = 0
+    for cue in t.cues {
+        let e = cue.start_frame.saturating_add(cue.duration_frames)
+        if e > end { end = e }
+    }
+    end
+}
+
+pub fn ReplayTimeline.is_complete(t: ReplayTimeline, frame: u64) -> bool {
+    frame >= t.end_frame()
+}
+
+priv fn lerp_permille(a: f32, b: f32, permille: u64) -> f32 {
+    let t = permille.to_f32() / 1000.0
+    a + (b - a) * t
+}
+
+priv fn reveal_shape(stroke: Stroke, progress: u64) -> Stroke {
+    let points = stroke.points
+    if points.len() < 2 {
+        return stroke.clone()
+    }
+    let first = points[0]
+    let last = points[points.len() - 1]
+    let ex = lerp_permille(first.x, last.x, progress)
+    let ey = lerp_permille(first.y, last.y, progress)
+    let out = stroke.clone()
+    out.points.clear()
+    out.points.push(first)
+    out.points.push(Point { id: last.id, x: ex, y: ey })
+    out
+}
+
+priv fn reveal_freehand(stroke: Stroke, progress: u64) -> Stroke {
+    let points = stroke.points
+    let n = points.len()
+    if n <= 1 || progress == 0 {
+        let out = stroke.clone()
+        let first = points[0]
+        out.points.clear()
+        out.points.push(first)
+        return out
+    }
+    let segments = n - 1
+    let total = progress * segments
+    let seg = total / 1000
+    let frac = total % 1000
+    let out = stroke.clone()
+    out.points.clear()
+    let keep_end = if seg >= segments { segments } else { seg }
+    let i: u64 = 0
+    while i <= keep_end {
+        out.points.push(points[i])
+        i += 1
+    }
+    if seg < segments && frac > 0 {
+        let a = points[seg]
+        let b = points[seg + 1]
+        out.points.push(Point {
+            id: b.id
+            x: lerp_permille(a.x, b.x, frac)
+            y: lerp_permille(a.y, b.y, frac)
+        })
+    }
+    out
+}
+
+/// The visible form of a stroke at `frame`, given its cue.
+pub fn reveal_stroke(stroke: Stroke, cue: ReplayCue, frame: u64) -> Stroke {
+    if cue.duration_frames == 0 || frame >= cue.start_frame + cue.duration_frames {
+        return stroke.clone()
+    }
+    if frame < cue.start_frame {
+        return stroke.clone()
+    }
+    let elapsed = frame - cue.start_frame
+    let progress = (elapsed * 1000) / cue.duration_frames
+    if progress > 1000 {
+        progress = 1000
+    }
+    if stroke.kind.requires_two_points() {
+        reveal_shape(stroke, progress)
+    } else {
+        reveal_freehand(stroke, progress)
+    }
+}
+
+/// Samples all cues at `frame`. Cues whose start frame has not arrived are
+/// omitted; a cue referencing a missing stroke is rejected.
+pub fn ReplayTimeline.sample(
+    t: ReplayTimeline,
+    board: Board,
+    frame: u64,
+) -> ReplayFrame fails { ReplayError } {
+    let visible: Vec<Stroke> = Vec.new<Stroke>()
+    for cue in t.cues {
+        let stroke = match board.stroke(cue.stroke_id) {
+            .Some(s) => s
+            .None => fail ReplayError.UnknownStroke(cue.stroke_id),
+        }
+        if frame >= cue.start_frame {
+            visible.push(reveal_stroke(stroke, cue, frame))
+        }
+    }
+    ReplayFrame {
+        frame
+        strokes: visible
+        complete: t.is_complete(frame)
+    }
+}
+
+/// Renders one sampled replay frame into an overlay layer.
+pub fn render_replay_frame(frame: ReplayFrame, width: u64, height: u64) -> RenderLayer fails { RenderError } {
+    render_strokes(frame.strokes.view_of(), width, height)?
+}

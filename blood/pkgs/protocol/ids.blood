@@ -1,0 +1,115 @@
+namespace freemix.protocol
+
+/// Stable nonzero input identifier carried on the wire. The 128-bit domain
+/// identifier is represented here as a bounded nonzero `u64`.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct WireInputId {
+    pub value: u64,
+}
+
+pub fn WireInputId.new(value: u64) -> Option<WireInputId> {
+    if value == 0 { .None } else { .Some(WireInputId { value }) }
+}
+
+pub fn WireInputId.get(id: WireInputId) -> u64 {
+    id.value
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct WireOutputId {
+    pub value: u64,
+}
+
+pub fn WireOutputId.new(value: u64) -> Option<WireOutputId> {
+    if value == 0 { .None } else { .Some(WireOutputId { value }) }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct WireStreamTargetId {
+    pub value: u64,
+}
+
+pub fn WireStreamTargetId.new(value: u64) -> Option<WireStreamTargetId> {
+    if value == 0 { .None } else { .Some(WireStreamTargetId { value }) }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct WireTitleFieldId {
+    pub value: u64,
+}
+
+pub fn WireTitleFieldId.new(value: u64) -> Option<WireTitleFieldId> {
+    if value == 0 { .None } else { .Some(WireTitleFieldId { value }) }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct WireSceneId {
+    pub value: u64,
+}
+
+pub fn WireSceneId.new(value: u64) -> Option<WireSceneId> {
+    if value == 0 { .None } else { .Some(WireSceneId { value }) }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct WireSceneLayerId {
+    pub value: u32,
+}
+
+pub fn WireSceneLayerId.new(value: u32) -> Option<WireSceneLayerId> {
+    if value == 0 { .None } else { .Some(WireSceneLayerId { value }) }
+}
+
+/// One-based downstream overlay channel, numbered 1 through 8.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct WireOverlayChannelId {
+    pub number: u8,
+}
+
+pub fn WireOverlayChannelId.new(number: u8) -> Option<WireOverlayChannelId> {
+    if number >= 1 && number <= 8 { .Some(WireOverlayChannelId { number }) } else { .None }
+}
+
+pub fn WireOverlayChannelId.get(id: WireOverlayChannelId) -> u8 {
+    id.number
+}
+
+/// One-based Stinger slot, numbered 1 through 8.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct WireStingerSlotId {
+    pub number: u8,
+}
+
+pub fn WireStingerSlotId.new(number: u8) -> Option<WireStingerSlotId> {
+    if number >= 1 && number <= 8 { .Some(WireStingerSlotId { number }) } else { .None }
+}
+
+pub fn WireStingerSlotId.get(id: WireStingerSlotId) -> u8 {
+    id.number
+}
+
+/// One independently controllable program recorder, numbered 1..=2.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct WireRecorderSlot {
+    pub value: u8,
+}
+
+pub const RECORDER_SLOT_FIRST: WireRecorderSlot = WireRecorderSlot { value: 1 }
+
+pub fn WireRecorderSlot.new(value: u8) -> Option<WireRecorderSlot> {
+    if value >= 1 && value <= 2 { .Some(WireRecorderSlot { value }) } else { .None }
+}
+
+pub fn WireRecorderSlot.get(slot: WireRecorderSlot) -> u8 {
+    slot.value
+}
+

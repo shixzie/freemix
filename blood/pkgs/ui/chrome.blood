@@ -1,0 +1,614 @@
+/// Toolkit-free console chrome: connection card, reconnect backoff clock,
+/// latency buckets, daemon health strip and alert presentation.
+namespace freemix.ui
+
+/// Native studio connection lifecycle as presented to an operator.
+@derive(Copy, Eq, Hash, Show)
+pub enum UiConnectionStatus {
+    Launching,
+    Connecting,
+    Synchronizing,
+    Ready,
+    Backoff,
+    Disconnected,
+    Failed,
+    ProtocolMismatch,
+}
+
+pub fn UiConnectionStatus.operator_label(status: UiConnectionStatus) -> str {
+    match status {
+        .Launching => "LAUNCHING",
+        .Connecting => "CONNECTING",
+        .Synchronizing => "SYNCHRONIZING",
+        .Ready => "CONTROL READY",
+        .Backoff => "RETRY BACKOFF",
+        .Disconnected => "DISCONNECTED",
+        .Failed => "FAILED",
+        .ProtocolMismatch => "PROTOCOL MISMATCH",
+    }
+}
+
+pub fn UiConnectionStatus.controls_enabled(status: UiConnectionStatus) -> bool {
+    status is .Ready
+}
+
+/// Reconnect backoff facts shown while the control connection retries.
+@derive(Copy, Eq, Show)
+pub struct ReconnectInfo {
+    pub attempt: u32,
+    pub delay_ms: u64,
+}
+
+pub fn ReconnectInfo.new(attempt: u32, delay_ms: u64) -> ReconnectInfo {
+    ReconnectInfo { attempt, delay_ms }
+}
+
+/// Formats milliseconds with one truncated tenth: `2_450` -> `2.4 s`.
+pub fn reconnect_seconds_text(delay_ms: u64) -> str {
+    let tenths = delay_ms / 100
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "${whole}.${frac} s"
+}
+
+/// One reconnect backoff countdown, advanced only by explicit `dt_ms`.
+@derive(Copy, Eq, Show)
+pub struct ReconnectClock {
+    pub attempt: u32,
+    pub delay_ms: u64,
+    pub remaining_ms: u64,
+    pub waiting: bool,
+}
+
+pub fn ReconnectClock.new(attempt: u32, delay_ms: u64) -> ReconnectClock {
+    ReconnectClock { attempt, delay_ms, remaining_ms: delay_ms, waiting: true }
+}
+
+/// Advances the countdown; returns true when the delay has elapsed.
+pub fn reconnect_clock_tick(clock: ReconnectClock, dt_ms: u64) -> (ReconnectClock, bool) {
+    if !clock.waiting {
+        return (clock, true)
+    }
+    if dt_ms >= clock.remaining_ms {
+        let next = ReconnectClock { remaining_ms: 0, waiting: false, ..clock }
+        return (next, true)
+    }
+    let next = ReconnectClock { remaining_ms: clock.remaining_ms - dt_ms, ..clock }
+    (next, false)
+}
+
+pub fn ReconnectClock.countdown_text(clock: ReconnectClock) -> str {
+    if clock.waiting {
+        "Waiting before the next connection attempt…"
+    } else {
+        "Connection lost · attempt ${clock.attempt} · retrying after ${reconnect_seconds_text(clock.delay_ms)}"
+    }
+}
+
+/// Exponential reconnect delay bounds, matching the wire reconnect policy.
+pub fn reconnect_delay_ms(attempt: u32, base_ms: u64, max_ms: u64) -> u64 {
+    let shift = if attempt == 0 { 0 } else { attempt - 1 }
+    let delay = base_ms
+    let i: u32 = 0
+    while i < shift && i < 20 {
+        delay = delay.saturating_mul(2)
+        i += 1
+    }
+    if delay > max_ms { max_ms } else { delay }
+}
+
+/// Round-trip latency presentation bucket.
+@derive(Copy, Eq, Hash, Show)
+pub enum RttBucket {
+    Unknown,
+    Excellent,
+    Good,
+    Fair,
+    Poor,
+}
+
+pub fn rtt_bucket(rtt_ms: Option<u64>) -> RttBucket {
+    match rtt_ms {
+        .None => .Unknown,
+        .Some(ms) if ms <= 40 => .Excellent,
+        .Some(ms) if ms <= 100 => .Good,
+        .Some(ms) if ms <= 250 => .Fair,
+        .Some(_) => .Poor,
+    }
+}
+
+pub fn RttBucket.label(bucket: RttBucket) -> str {
+    match bucket {
+        .Unknown => "-- ms",
+        .Excellent => "EXCELLENT",
+        .Good => "GOOD",
+        .Fair => "FAIR",
+        .Poor => "POOR",
+    }
+}
+
+/// Visual tone of the connection card and health lamps.
+@derive(Copy, Eq, Hash, Show)
+pub enum UiCardTone {
+    Busy,
+    Error,
+    Idle,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum HealthTone {
+    Idle,
+    Ready,
+    OnAir,
+    Pending,
+    Fault,
+}
+
+pub fn HealthTone.lit(tone: HealthTone) -> bool {
+    !(tone is .Idle)
+}
+
+/// Content of the centered connection card.
+@derive(Eq, Show)
+pub struct ConnectionCard {
+    pub title: str,
+    pub detail: str,
+    pub tone: UiCardTone,
+    pub last_error: Option<str>,
+}
+
+/// Returns the card to show, or none when the console is Ready with state.
+pub fn connection_card(
+    status: UiConnectionStatus,
+    has_view: bool,
+    reconnect: Option<ReconnectInfo>,
+    error: Option<str>,
+) -> Option<ConnectionCard> {
+    let last_error: Option<str> = match status {
+        .Failed => .None,
+        _ => match error {
+            .Some(text) => Option.Some(text.clone()),
+            .None => .None,
+        },
+    }
+    match status {
+        .Ready => if has_view { Option.None } else {
+            Option.Some(ConnectionCard {
+                title: "Synchronizing",
+                detail: "Receiving the current project state from freemixd…",
+                tone: UiCardTone.Busy,
+                last_error,
+            })
+        },
+        .Synchronizing => Option.Some(ConnectionCard {
+            title: "Synchronizing",
+            detail: "Receiving the current project state from freemixd…",
+            tone: UiCardTone.Busy,
+            last_error,
+        }),
+        .Launching => Option.Some(ConnectionCard {
+            title: "Starting",
+            detail: "Launching the Studio control client…",
+            tone: UiCardTone.Busy,
+            last_error,
+        }),
+        .Connecting => Option.Some(ConnectionCard {
+            title: "Connecting",
+            detail: "Opening the control connection to freemixd…",
+            tone: UiCardTone.Busy,
+            last_error,
+        }),
+        .Backoff => {
+            let detail = match reconnect {
+                .Some(info) => "Connection lost · attempt ${info.attempt} · retrying after ${reconnect_seconds_text(info.delay_ms)}",
+                .None => "Waiting before the next connection attempt…",
+            }
+            return Option.Some(ConnectionCard {
+                title: "Reconnecting",
+                detail,
+                tone: UiCardTone.Busy,
+                last_error,
+            })
+        }
+        .Disconnected => Option.Some(ConnectionCard {
+            title: "Disconnected",
+            detail: "There is no control connection to freemixd. Controls stay disabled until it reconnects.",
+            tone: UiCardTone.Idle,
+            last_error,
+        }),
+        .Failed => {
+            let detail = match error {
+                .Some(text) => text.clone(),
+                .None => "The control connection failed. Check that freemixd is running.",
+            }
+            return Option.Some(ConnectionCard {
+                title: "Connection failed",
+                detail,
+                tone: UiCardTone.Error,
+                last_error: Option.None,
+            })
+        }
+        .ProtocolMismatch => Option.Some(ConnectionCard {
+            title: "Protocol mismatch",
+            detail: "freemixd did not select this Studio's protocol version. Run matching freemixd and freemix-studio builds.",
+            tone: UiCardTone.Error,
+            last_error,
+        }),
+    }
+}
+
+/// One lamp of the health strip.
+@derive(Eq, Show)
+pub struct HealthItem {
+    pub label: str,
+    pub tone: HealthTone,
+    pub hover: str,
+}
+
+/// The daemon samples its health every second; older reports read stale.
+pub const HEALTH_STALE_AFTER_MS: u64 = 5_000;
+/// Utilization at or above this permille reads amber.
+pub const HEALTH_BUSY_PERMILLE: u16 = 750;
+
+/// One firing alert as the console presents it.
+@derive(Copy, Eq, Show)
+pub struct HealthAlertView {
+    pub rule: freemix.protocol.HealthAlertRule,
+    pub severity: freemix.protocol.HealthSeverity,
+    pub since_ms: u64,
+    pub value_milli: Option<i64>,
+    pub acknowledged: bool,
+    pub acknowledged_until_ms: Option<u64>,
+    pub dismissed: bool,
+}
+
+/// Health strip state: latest daemon sample, alert list and local UI state.
+@derive(Eq, Show)
+pub struct HealthStripModel {
+    pub cpu_permille: Option<u16>,
+    pub gpu_permille: Option<u16>,
+    pub alerts: Vec<HealthAlertView>,
+    pub uptime_ms: u64,
+    pub last_sequence: Option<u64>,
+    pub last_report_ms: Option<u64>,
+    pub last_notification: Option<freemix.protocol.HealthNotification>,
+}
+
+pub fn HealthStripModel.new() -> HealthStripModel {
+    HealthStripModel {
+        cpu_permille: .None,
+        gpu_permille: .None,
+        alerts: [],
+        uptime_ms: 0,
+        last_sequence: .None,
+        last_report_ms: .None,
+        last_notification: .None,
+    }
+}
+
+pub fn health_severity_rank(severity: freemix.protocol.HealthSeverity) -> u8 {
+    match severity {
+        .Info => 0,
+        .Warning => 1,
+        .Critical => 2,
+    }
+}
+
+pub fn health_rule_rank(rule: freemix.protocol.HealthAlertRule) -> u8 {
+    match rule {
+        .CpuSaturated => 0,
+        .DiskLow => 1,
+        .FrameLate => 2,
+        .FramesDropped => 3,
+        .GpuSaturated => 4,
+        .OutputFailed => 5,
+        .EncoderSaturated => 6,
+        .StreamReconnecting => 7,
+        .SyncDegraded => 8,
+    }
+}
+
+priv fn health_find_alert(alerts: Vec<HealthAlertView>, rule: freemix.protocol.HealthAlertRule) -> Option<u64> {
+    let i: u64 = 0
+    while i < alerts.len() {
+        if alerts[i].rule == rule {
+            return Option.Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Folds one daemon health report into the strip model.
+pub fn health_strip_observe(
+    model: HealthStripModel,
+    message: freemix.protocol.HealthStatusMessage,
+    now_ms: u64,
+) -> HealthStripModel {
+    if message.sequence == (model.last_sequence ?? 0) && model.last_sequence is .Some(_) {
+        return model.clone()
+    }
+    if model.last_sequence is .Some(seen) {
+        if message.sequence < seen {
+            return model.clone()
+        }
+    }
+    let health = message.health
+    let next: Vec<HealthAlertView> = Vec.with_capacity(health.alerts.len())
+    for alert in health.alerts {
+        let existing = health_find_alert(model.alerts, alert.rule)
+        let same_firing = match existing {
+            .Some(index) => model.alerts[index].since_ms == alert.since_ms,
+            .None => false,
+        }
+        if same_firing {
+            let old = model.alerts[existing ?? 0]
+            let view = HealthAlertView {
+                rule: alert.rule,
+                severity: alert.severity,
+                since_ms: alert.since_ms,
+                value_milli: alert.value_milli,
+                acknowledged: old.acknowledged,
+                acknowledged_until_ms: old.acknowledged_until_ms,
+                dismissed: old.dismissed,
+            }
+            if alert.acknowledged_until_ms is .Some(_) {
+                view.acknowledged = true
+            }
+            match view.acknowledged_until_ms {
+                .Some(until) => if now_ms >= until {
+                    view.acknowledged = false
+                    view.acknowledged_until_ms = .None
+                }
+                .None => {}
+            }
+            next.push(view)
+        } else {
+            next.push(HealthAlertView {
+                rule: alert.rule,
+                severity: alert.severity,
+                since_ms: alert.since_ms,
+                value_milli: alert.value_milli,
+                acknowledged: alert.acknowledged_until_ms is .Some(_),
+                acknowledged_until_ms: Option.None,
+                dismissed: false,
+            })
+        }
+    }
+    let last_seq = match model.last_sequence {
+        .Some(seen) => if message.sequence > seen { Option.Some(message.sequence) } else { model.last_sequence },
+        .None => Option.Some(message.sequence),
+    }
+    let last_notice: Option<freemix.protocol.HealthNotification> = model.last_notification
+    let ni: u64 = 0
+    while ni < health.notifications.len() {
+        last_notice = Option.Some(health.notifications[ni])
+        ni += 1
+    }
+    HealthStripModel {
+        cpu_permille: health.cpu_permille,
+        gpu_permille: health.gpu_permille,
+        alerts: next,
+        uptime_ms: health.uptime_ms,
+        last_sequence: last_seq,
+        last_report_ms: Option.Some(now_ms),
+        last_notification: last_notice,
+    }
+}
+
+pub fn HealthStripModel.is_stale(model: HealthStripModel, now_ms: u64) -> bool {
+    match model.last_report_ms {
+        .Some(at) => now_ms > at + HEALTH_STALE_AFTER_MS,
+        .None => false,
+    }
+}
+
+/// Inserts `item` into sorted order: critical first, then rule order and age.
+priv fn health_insert_sorted(out: Vec<HealthAlertView>, item: HealthAlertView) -> Vec<HealthAlertView> {
+    let rank = health_severity_rank(item.severity)
+    let rule = health_rule_rank(item.rule)
+    let result: Vec<HealthAlertView> = Vec.with_capacity(out.len() + 1)
+    let placed = false
+    let inserted = false
+    for existing in out {
+        let ex_rank = health_severity_rank(existing.severity)
+        let ex_rule = health_rule_rank(existing.rule)
+        let before = if !placed {
+            rank > ex_rank
+                || (rank == ex_rank && (rule < ex_rule || (rule == ex_rule && item.since_ms < existing.since_ms)))
+        } else {
+            false
+        }
+        if before && !inserted {
+            result.push(item)
+            inserted = true
+        }
+        result.push(existing)
+    }
+    if !inserted {
+        result.push(item)
+    }
+    result
+}
+
+/// Active (non-dismissed) alerts, critical pinned first, then rule/age.
+pub fn HealthStripModel.active_alerts(model: HealthStripModel) -> Vec<HealthAlertView> {
+    let out: Vec<HealthAlertView> = []
+    for alert in model.alerts {
+        if !alert.dismissed {
+            out = health_insert_sorted(out, alert)
+        }
+    }
+    out
+}
+
+pub fn HealthStripModel.acknowledge(
+    model: HealthStripModel,
+    rule: freemix.protocol.HealthAlertRule,
+    duration_ms: u64,
+    now_ms: u64,
+) -> HealthStripModel {
+    let base = model.clone()
+    let alerts: Vec<HealthAlertView> = Vec.with_capacity(model.alerts.len())
+    for alert in model.alerts {
+        if alert.rule == rule {
+            if duration_ms == 0 {
+                alerts.push(HealthAlertView {
+                    acknowledged: false,
+                    acknowledged_until_ms: Option.None,
+                    ..alert
+                })
+            } else {
+                alerts.push(HealthAlertView {
+                    acknowledged: true,
+                    acknowledged_until_ms: Option.Some(now_ms.saturating_add(duration_ms)),
+                    ..alert
+                })
+            }
+        } else {
+            alerts.push(alert)
+        }
+    }
+    HealthStripModel { alerts, ..base }
+}
+
+/// Critical alerts cannot be dismissed until they resolve; warnings can.
+pub fn HealthStripModel.dismiss(model: HealthStripModel, rule: freemix.protocol.HealthAlertRule) -> (HealthStripModel, bool) {
+    let base = model.clone()
+    let alerts: Vec<HealthAlertView> = Vec.with_capacity(model.alerts.len())
+    let changed = false
+    for alert in model.alerts {
+        if alert.rule == rule && !(alert.severity is .Critical) && !alert.dismissed {
+            alerts.push(HealthAlertView { dismissed: true, ..alert })
+            changed = true
+        } else {
+            alerts.push(alert)
+        }
+    }
+    (HealthStripModel { alerts, ..base }, changed)
+}
+
+pub fn HealthStripModel.tick(model: HealthStripModel, now_ms: u64) -> HealthStripModel {
+    let base = model.clone()
+    let alerts: Vec<HealthAlertView> = Vec.with_capacity(model.alerts.len())
+    for alert in model.alerts {
+        match alert.acknowledged_until_ms {
+            .Some(until) => if now_ms >= until {
+                alerts.push(HealthAlertView {
+                    acknowledged: false,
+                    acknowledged_until_ms: Option.None,
+                    ..alert
+                })
+            } else {
+                alerts.push(alert)
+            }
+            .None => alerts.push(alert),
+        }
+    }
+    HealthStripModel { alerts, ..base }
+}
+
+/// Summary pill: label and tone for the alerts lamp.
+@derive(Eq, Show)
+pub struct HealthSummary {
+    pub label: str,
+    pub tone: HealthTone,
+}
+
+pub fn HealthStripModel.summary(model: HealthStripModel) -> HealthSummary {
+    let active = model.active_alerts()
+    let count = active.len()
+    if count == 0 {
+        return HealthSummary { label: "NO ALERTS", tone: HealthTone.Ready }
+    }
+    let worst: freemix.protocol.HealthSeverity = .Info
+    for alert in active {
+        if health_severity_rank(alert.severity) > health_severity_rank(worst) {
+            worst = alert.severity
+        }
+    }
+    let label = if count == 1 { "1 ALERT" } else { "${count} ALERTS" }
+    let tone = match worst {
+        .Critical => HealthTone.Fault,
+        .Warning => HealthTone.Pending,
+        .Info => HealthTone.Pending,
+    }
+    HealthSummary { label, tone }
+}
+
+fn health_alert_for(model: HealthStripModel, rule: freemix.protocol.HealthAlertRule) -> bool {
+    for alert in model.alerts {
+        if alert.rule == rule && !alert.dismissed {
+            return true
+        }
+    }
+    false
+}
+
+fn health_utilization_item(
+    model: HealthStripModel,
+    permille: Option<u16>,
+    label: str,
+    rule: freemix.protocol.HealthAlertRule,
+) -> HealthItem {
+    match permille {
+        .None => HealthItem {
+            label: "${label} N/A",
+            tone: HealthTone.Idle,
+            hover: "${label} utilization is not reported",
+        },
+        .Some(value) => {
+            let percent = (value.to_u64() + 5) / 10
+            let text = "${percent}%"
+            let tone = if health_alert_for(model, rule) {
+                HealthTone.Fault
+            } else if value >= HEALTH_BUSY_PERMILLE {
+                HealthTone.Pending
+            } else {
+                HealthTone.Ready
+            }
+            HealthItem {
+                label: "${label} ${text}",
+                tone,
+                hover: "${label} utilization ${text}",
+            }
+        },
+    }
+}
+
+/// The daemon's CPU, GPU and alert lamps in strip order.
+pub fn HealthStripModel.items(model: HealthStripModel, now_ms: u64) -> Vec<HealthItem> {
+    let items: Vec<HealthItem> = Vec.with_capacity(3)
+    if model.last_report_ms is .None {
+        return items
+    }
+    if model.is_stale(now_ms) {
+        let age_ms = now_ms - (model.last_report_ms ?? now_ms)
+        let age_text = reconnect_seconds_text(age_ms)
+        items.push(HealthItem {
+            label: "CPU STALE",
+            tone: HealthTone.Pending,
+            hover: "No daemon health report for ${age_text}",
+        })
+        items.push(HealthItem {
+            label: "GPU STALE",
+            tone: HealthTone.Pending,
+            hover: "No daemon health report for ${age_text}",
+        })
+        items.push(HealthItem {
+            label: "ALERTS STALE",
+            tone: HealthTone.Pending,
+            hover: "No daemon health report for ${age_text}",
+        })
+        return items
+    }
+    items.push(health_utilization_item(model, model.cpu_permille, "CPU", .CpuSaturated))
+    items.push(health_utilization_item(model, model.gpu_permille, "GPU", .GpuSaturated))
+    let summary = model.summary()
+    items.push(HealthItem {
+        label: summary.label.clone(),
+        tone: summary.tone,
+        hover: "Daemon health alerts",
+    })
+    items
+}

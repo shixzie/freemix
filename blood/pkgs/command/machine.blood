@@ -1,0 +1,686 @@
+namespace freemix.command
+
+/// A validated, side-effect-free mutation applied to an isolated draft.
+pub trait Mutation<S, E, R> {
+    /// Applies this mutation to a transaction draft.
+    /// Returns a rejection when the complete mutation must be rolled back.
+    fn apply(move mutation: Self, mut state: S, mut events: Vec<E>) -> Result<R, Rejection>
+}
+
+/// A durable event emitted under one state epoch, event sequence, and revision.
+@derive(Eq, Show, std.Json)
+pub struct DurableEvent<E> {
+    pub state_epoch: StateEpoch,
+    pub sequence: EventSequence,
+    pub revision: Revision,
+    pub payload: E,
+}
+
+/// Result of applying or replaying a command.
+@derive(Eq, Show, std.Json)
+pub struct ApplyOutcome<R, E> {
+    pub receipt: CommandReceipt<R>,
+    pub events: Vec<DurableEvent<E>>,
+    pub replayed: bool,
+}
+
+/// Which durable counter could not advance.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Draw)
+pub enum CommitCounter {
+    Revision,
+    EventSequence,
+}
+
+/// Why a prepared commit was refused.
+@derive(Eq, Show, std.Json)
+pub enum CommitError {
+    StaleAuthority {
+        prepared_revision: Revision,
+        current_revision: Revision,
+        prepared_event_sequence: EventSequence,
+        current_event_sequence: EventSequence,
+    },
+    CounterExhausted(CommitCounter),
+}
+
+pub fn CommitError.message(error: CommitError) -> str {
+    match error {
+        .StaleAuthority { .. } => "prepared commit was based on stale authority"
+        .CounterExhausted(CommitCounter.Revision) => "durable revision space exhausted"
+        .CounterExhausted(CommitCounter.EventSequence) => "durable event sequence space exhausted"
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum PreparedKind {
+    Accepted {
+        revision: Revision,
+        event_sequence: EventSequence,
+    },
+    Rejected,
+}
+
+/// A side-effect-free command decision ready for durable persistence and commit.
+/// Dropping or aborting this value does not modify its originating state.
+pub struct PreparedCommit<S, R, E> {
+    priv draft: S,
+    priv events: Vec<DurableEvent<E>>,
+    priv receipt: CommandReceipt<R>,
+    priv idempotency_key: IdempotencyKey,
+    priv state_epoch: StateEpoch,
+    priv base_revision: Revision,
+    priv base_event_sequence: EventSequence,
+    priv kind: PreparedKind,
+}
+
+pub fn PreparedCommit.draft<S: Clone + std.Storable, R, E>(prepared: PreparedCommit<S, R, E>) -> S {
+    prepared.draft.clone()
+}
+
+pub fn PreparedCommit.events<S, R, E: Clone>(prepared: PreparedCommit<S, R, E>) -> Vec<DurableEvent<E>> {
+    prepared.events.clone()
+}
+
+pub fn PreparedCommit.event_count<S, R, E>(prepared: PreparedCommit<S, R, E>) -> u64 {
+    prepared.events.len()
+}
+
+pub fn PreparedCommit.receipt<S, R: Clone, E>(prepared: PreparedCommit<S, R, E>) -> CommandReceipt<R> {
+    prepared.receipt.clone()
+}
+
+pub fn PreparedCommit.idempotency_key<S, R, E>(prepared: PreparedCommit<S, R, E>) -> IdempotencyKey {
+    prepared.idempotency_key.clone()
+}
+
+pub fn PreparedCommit.state_epoch<S, R, E>(prepared: PreparedCommit<S, R, E>) -> StateEpoch {
+    prepared.state_epoch
+}
+
+pub fn PreparedCommit.base_revision<S, R, E>(prepared: PreparedCommit<S, R, E>) -> Revision {
+    prepared.base_revision
+}
+
+pub fn PreparedCommit.base_event_sequence<S, R, E>(prepared: PreparedCommit<S, R, E>) -> EventSequence {
+    prepared.base_event_sequence
+}
+
+/// Consumes this prepared value without changing command state.
+pub fn PreparedCommit.abort<S, R, E>(move _prepared: PreparedCommit<S, R, E>) {
+}
+
+/// Outcome of preparing a command decision.
+pub enum PrepareOutcome<S, R, E> {
+    Prepared { prepared: PreparedCommit<S, R, E> },
+    Replayed { outcome: ApplyOutcome<R, E> },
+}
+
+pub fn PrepareOutcome.prepared<S, R, E>(move outcome: PrepareOutcome<S, R, E>) -> Option<PreparedCommit<S, R, E>> {
+    match outcome {
+        .Prepared { prepared } => .Some(prepared),
+        .Replayed { .. } => .None,
+    }
+}
+
+pub fn PrepareOutcome.replayed<S, R, E>(move outcome: PrepareOutcome<S, R, E>) -> Option<ApplyOutcome<R, E>> {
+    match outcome {
+        .Prepared { .. } => .None,
+        .Replayed { outcome } => .Some(outcome),
+    }
+}
+
+/// A bounded idempotency receipt store. Older receipts are ranked by
+/// `(revision, rejected-after-accepted, key)`; the receipt just recorded is
+/// never evicted by the bound it triggers.
+priv struct ReceiptLog<R> {
+    entries: Map<IdempotencyKey, CommandReceipt<R>>,
+    order: Vec<IdempotencyKey>,
+    limit: Option<u64>,
+}
+
+priv fn receipt_rank_less<R>(
+    a_key: IdempotencyKey,
+    a: CommandReceipt<R>,
+    b_key: IdempotencyKey,
+    b: CommandReceipt<R>,
+) -> bool {
+    let a_rev = match a {
+        .Accepted { acceptance, .. } => acceptance.revision.value,
+        .Rejected { rejection, .. } => rejection.current_revision.value,
+    }
+    let b_rev = match b {
+        .Accepted { acceptance, .. } => acceptance.revision.value,
+        .Rejected { rejection, .. } => rejection.current_revision.value,
+    }
+    if a_rev != b_rev {
+        return a_rev < b_rev
+    }
+    let a_rejected = !CommandReceipt.is_accepted(a)
+    let b_rejected = !CommandReceipt.is_accepted(b)
+    if a_rejected != b_rejected {
+        return !a_rejected && b_rejected
+    }
+    a_key.value < b_key.value
+}
+
+priv fn ReceiptLog.new<R>() -> ReceiptLog<R> {
+    ReceiptLog {
+        entries: Map.new<IdempotencyKey, CommandReceipt<R>>(),
+        order: [],
+        limit: .None,
+    }
+}
+
+priv fn ReceiptLog.from_receipts<R>(
+    move receipts: Vec<(IdempotencyKey, CommandReceipt<R>)>,
+) -> ReceiptLog<R> {
+    let log = ReceiptLog.new<R>()
+    for pair in move receipts {
+        let (key, receipt) = pair
+        log.insert_unbounded(key, receipt)
+    }
+    log
+}
+
+priv fn ReceiptLog.get<R: Clone>(log: ReceiptLog<R>, key: IdempotencyKey) -> Option<CommandReceipt<R>> {
+    log.entries.lookup(key)
+}
+
+priv fn ReceiptLog.len<R>(log: ReceiptLog<R>) -> u64 {
+    log.entries.len()
+}
+
+priv fn ReceiptLog.limit<R>(log: ReceiptLog<R>) -> Option<u64> {
+    log.limit
+}
+
+priv fn ReceiptLog.set_limit<R: Clone>(mut log: ReceiptLog<R>, limit: ReceiptLimit) {
+    log.limit = .Some(limit)
+    log.evict_beyond_limit(.None)
+}
+
+priv fn ReceiptLog.insert_unbounded<R>(
+    mut log: ReceiptLog<R>,
+    move key: IdempotencyKey,
+    move receipt: CommandReceipt<R>,
+) {
+    let stored_key = key.clone()
+    if log.entries.contains(key.clone()) {
+        // Remove the previous order slot before re-inserting.
+        let old_index: u64 = 0
+        let found = false
+        for i in 0..log.order.len() {
+            if log.order[i] == key {
+                old_index = i
+                found = true
+            }
+        }
+        if found {
+            let _ = log.order.try_remove(old_index)
+        }
+    }
+    log.entries.insert(key, receipt)
+    log.order.push(stored_key)
+}
+
+priv fn ReceiptLog.insert<R: Clone>(
+    mut log: ReceiptLog<R>,
+    move key: IdempotencyKey,
+    move receipt: CommandReceipt<R>,
+) {
+    let pinned = key.clone()
+    log.insert_unbounded(key, receipt)
+    log.evict_beyond_limit(.Some(pinned))
+}
+
+priv fn ReceiptLog.evict_beyond_limit<R: Clone>(
+    mut log: ReceiptLog<R>,
+    pinned: Option<IdempotencyKey>,
+) {
+    match log.limit {
+        .None => return ()
+        .Some(limit) => {
+            while log.entries.len() > limit {
+                let oldest_index: Option<u64> = .None
+                let oldest_key: Option<IdempotencyKey> = .None
+                let oldest_receipt: Option<CommandReceipt<R>> = .None
+                for i in 0..log.order.len() {
+                    let key = log.order[i].clone()
+                    let skip = match pinned {
+                        .Some(p) => p == key,
+                        .None => false,
+                    }
+                    if skip { continue }
+                    let .Some(receipt) = log.entries.lookup(key.clone()) else { continue }
+                    let replace = match oldest_receipt {
+                        .None => true,
+                        .Some(best) => match oldest_key {
+                            .Some(best_key) => receipt_rank_less(key.clone(), receipt.clone(), best_key, best),
+                            .None => true,
+                        },
+                    }
+                    if replace {
+                        oldest_index = .Some(i)
+                        oldest_key = .Some(key)
+                        oldest_receipt = .Some(receipt)
+                    }
+                }
+                match oldest_index {
+                    .Some(index) => {
+                        let _ = log.order.try_remove(index)
+                        match oldest_key {
+                            .Some(key) => { let _ = log.entries.remove(key) }
+                            .None => return ()
+                        }
+                    }
+                    .None => return ()
+                }
+            }
+        }
+    }
+}
+
+priv fn ReceiptLog.all<R: Clone>(log: ReceiptLog<R>) -> Vec<(IdempotencyKey, CommandReceipt<R>)> {
+    let out: Vec<(IdempotencyKey, CommandReceipt<R>)> = []
+    for i in 0..log.order.len() {
+        let key = log.order[i].clone()
+        match log.entries.lookup(key.clone()) {
+            .Some(receipt) => out.push((key, receipt)),
+            .None => ()
+        }
+    }
+    out
+}
+
+/// A single-writer durable command state machine.
+/// State is cloned into a transaction draft. The draft, revision, event
+/// sequence, and emitted events commit together only when the mutation succeeds.
+pub struct CommandState<S, R> {
+    priv state: S,
+    priv state_epoch: StateEpoch,
+    priv revision: Revision,
+    priv event_sequence: EventSequence,
+    priv receipts: ReceiptLog<R>,
+}
+
+pub fn CommandState.new<S, R>(move state: S, state_epoch: StateEpoch) -> CommandState<S, R> {
+    CommandState {
+        state,
+        state_epoch,
+        revision: Revision.new(0),
+        event_sequence: EventSequence.new(0),
+        receipts: ReceiptLog.new<R>(),
+    }
+}
+
+pub fn CommandState.restore<S, R>(
+    move state: S,
+    state_epoch: StateEpoch,
+    revision: Revision,
+    event_sequence: EventSequence,
+) -> CommandState<S, R> {
+    CommandState {
+        state,
+        state_epoch,
+        revision,
+        event_sequence,
+        receipts: ReceiptLog.new<R>(),
+    }
+}
+
+pub fn CommandState.restore_with_receipts<S, R>(
+    move state: S,
+    state_epoch: StateEpoch,
+    revision: Revision,
+    event_sequence: EventSequence,
+    move receipts: Vec<(IdempotencyKey, CommandReceipt<R>)>,
+) -> CommandState<S, R> {
+    CommandState {
+        state,
+        state_epoch,
+        revision,
+        event_sequence,
+        receipts: ReceiptLog.from_receipts(receipts),
+    }
+}
+
+pub fn CommandState.state<S: Clone + std.Storable, R>(state: CommandState<S, R>) -> S {
+    state.state.clone()
+}
+
+pub fn CommandState.state_epoch<S, R>(state: CommandState<S, R>) -> StateEpoch {
+    state.state_epoch
+}
+
+pub fn CommandState.revision<S, R>(state: CommandState<S, R>) -> Revision {
+    state.revision
+}
+
+pub fn CommandState.event_sequence<S, R>(state: CommandState<S, R>) -> EventSequence {
+    state.event_sequence
+}
+
+pub fn CommandState.receipt<S, R: Clone>(
+    state: CommandState<S, R>,
+    key: IdempotencyKey,
+) -> Option<CommandReceipt<R>> {
+    state.receipts.get(key)
+}
+
+/// Bounds idempotency receipt retention to the newest `limit` receipts.
+pub fn CommandState.with_receipt_limit<S, R: Clone>(
+    move state: CommandState<S, R>,
+    limit: ReceiptLimit,
+) -> CommandState<S, R> {
+    let receipts = state.receipts
+    receipts.set_limit(limit)
+    CommandState { receipts, ..state }
+}
+
+pub fn CommandState.receipt_limit<S, R>(state: CommandState<S, R>) -> Option<u64> {
+    state.receipts.limit()
+}
+
+pub fn CommandState.receipt_count<S, R>(state: CommandState<S, R>) -> u64 {
+    state.receipts.len()
+}
+
+pub fn CommandState.receipts<S, R: Clone>(
+    state: CommandState<S, R>,
+) -> Vec<(IdempotencyKey, CommandReceipt<R>)> {
+    state.receipts.all()
+}
+
+/// Validates and applies a command to an isolated draft without committing it.
+pub fn CommandState.prepare<S: Clone + std.Storable, R: Clone, C, E, M: Mutation<S, E, R>>(
+    state: CommandState<S, R>,
+    move envelope: CommandEnvelope<C>,
+    now_millis: u64,
+    prepare: (S, C) -> Result<M, Rejection>,
+) -> PrepareOutcome<S, R, E> {
+    match state.receipts.get(envelope.idempotency_key) {
+        .Some(receipt) => return PrepareOutcome.Replayed {
+            outcome: ApplyOutcome { receipt, events: [], replayed: true },
+        },
+        .None => ()
+    }
+    let CommandEnvelope { id, idempotency_key, expected_revision, deadline, command } = envelope
+    match deadline {
+        .Some(value) => if Deadline.is_exceeded_at(value, now_millis) {
+            let rejection = Rejection.new(RejectionCode.DeadlineExceeded, "command deadline exceeded")
+                .with_reason(RefusalReason.DeadlineExceeded)
+            return PrepareOutcome.Prepared {
+                prepared: state.prepared_rejection(id, idempotency_key, rejection),
+            }
+        },
+        .None => ()
+    }
+    match expected_revision {
+        .Some(value) => if value != state.revision {
+            let rejection = Rejection.new(
+                RejectionCode.RevisionConflict,
+                "expected revision does not match current revision",
+            )
+                .retryable(true)
+                .with_reason(RefusalReason.RevisionConflict { current: state.revision.value })
+            return PrepareOutcome.Prepared {
+                prepared: state.prepared_rejection(id, idempotency_key, rejection),
+            }
+        },
+        .None => ()
+    }
+    let mutation = match prepare(state.state, command) {
+        .Ok(mutation) => mutation,
+        .Err(rejection) => return PrepareOutcome.Prepared {
+            prepared: state.prepared_rejection(id, idempotency_key, rejection),
+        },
+    }
+    PrepareOutcome.Prepared {
+        prepared: state.prepared_mutation(id, idempotency_key, move mutation),
+    }
+}
+
+priv fn CommandState.prepared_mutation<S: Clone + std.Storable, R: Clone, E, M: Mutation<S, E, R>>(
+    state: CommandState<S, R>,
+    id: CommandId,
+    key: IdempotencyKey,
+    move mutation: M,
+) -> PreparedCommit<S, R, E> {
+    let draft = state.state.clone()
+    let payloads: Vec<E> = []
+    let result = match Mutation.apply(move mutation, mut draft, mut payloads) {
+        .Ok(result) => result,
+        .Err(rejection) => return state.prepared_rejection(id, key, rejection),
+    }
+    state.finish_accepted(id, key, move draft, move payloads, move result)
+}
+
+priv fn CommandState.finish_accepted<S: Clone + std.Storable, R, E>(
+    state: CommandState<S, R>,
+    id: CommandId,
+    key: IdempotencyKey,
+    move draft: S,
+    move payloads: Vec<E>,
+    move result: R,
+) -> PreparedCommit<S, R, E> {
+    if state.revision.value == std.u64.MAX {
+        let rejection = Rejection.new(
+            RejectionCode.ResourceExhausted,
+            "durable revision space exhausted",
+        )
+        return state.prepared_rejection(id, key, rejection)
+    }
+    let revision = Revision.new(state.revision.value + 1)
+    let sequence = state.event_sequence
+    let events: Vec<DurableEvent<E>> = []
+    for payload in move payloads {
+        if sequence.value == std.u64.MAX {
+            let rejection = Rejection.new(
+                RejectionCode.ResourceExhausted,
+                "durable event sequence space exhausted",
+            )
+            return state.prepared_rejection(id, key, rejection)
+        }
+        sequence = EventSequence.new(sequence.value + 1)
+        events.push(DurableEvent {
+            state_epoch: state.state_epoch,
+            sequence,
+            revision,
+            payload,
+        })
+    }
+    PreparedCommit {
+        draft,
+        events,
+        receipt: CommandReceipt.Accepted {
+            command_id: id.clone(),
+            acceptance: AcceptedReceipt { revision, result },
+        },
+        idempotency_key: key.clone(),
+        state_epoch: state.state_epoch,
+        base_revision: state.revision,
+        base_event_sequence: state.event_sequence,
+        kind: .Accepted { revision, event_sequence: sequence },
+    }
+}
+
+/// Commits a prepared decision if its authority snapshot is still current.
+pub fn CommandState.commit<S: Clone + std.Storable, R: Clone, E>(
+    mut state: CommandState<S, R>,
+    move prepared: PreparedCommit<S, R, E>,
+) -> ApplyOutcome<R, E> fails { CommitError } {
+    match state.receipts.get(prepared.idempotency_key) {
+        .Some(receipt) => return ApplyOutcome { receipt, events: [], replayed: true },
+        .None => ()
+    }
+    if prepared.state_epoch != state.state_epoch
+        || prepared.base_revision != state.revision
+        || prepared.base_event_sequence != state.event_sequence {
+        fail CommitError.StaleAuthority {
+            prepared_revision: prepared.base_revision,
+            current_revision: state.revision,
+            prepared_event_sequence: prepared.base_event_sequence,
+            current_event_sequence: state.event_sequence,
+        }
+    }
+    match prepared.kind {
+        .Accepted { revision, event_sequence } => {
+            if state.revision.value == std.u64.MAX {
+                fail CommitError.CounterExhausted(.Revision)
+            }
+            let checked_revision = Revision.new(state.revision.value + 1)
+            if checked_revision != revision {
+                fail CommitError.StaleAuthority {
+                    prepared_revision: revision,
+                    current_revision: state.revision,
+                    prepared_event_sequence: event_sequence,
+                    current_event_sequence: state.event_sequence,
+                }
+            }
+            let checked_sequence = state.event_sequence
+            for _ in prepared.events {
+                if checked_sequence.value == std.u64.MAX {
+                    fail CommitError.CounterExhausted(.EventSequence)
+                }
+                checked_sequence = EventSequence.new(checked_sequence.value + 1)
+            }
+            if checked_sequence != event_sequence {
+                fail CommitError.StaleAuthority {
+                    prepared_revision: revision,
+                    current_revision: state.revision,
+                    prepared_event_sequence: event_sequence,
+                    current_event_sequence: state.event_sequence,
+                }
+            }
+        }
+        .Rejected => ()
+    }
+    state.commit_current(prepared)
+}
+
+/// Validates and atomically applies an enveloped command.
+/// Domain errors are represented in the returned rejected receipt.
+pub fn CommandState.apply<S: Clone + std.Storable, R: Clone, C, E, M: Mutation<S, E, R>>(
+    mut state: CommandState<S, R>,
+    move envelope: CommandEnvelope<C>,
+    now_millis: u64,
+    prepare: (S, C) -> Result<M, Rejection>,
+) -> ApplyOutcome<R, E> {
+    match state.prepare(envelope, now_millis, prepare) {
+        .Replayed { outcome } => outcome,
+        .Prepared { prepared } => state.commit_current(prepared),
+    }
+}
+
+priv fn CommandState.commit_current<S, R: Clone, E>(
+    mut state: CommandState<S, R>,
+    move prepared: PreparedCommit<S, R, E>,
+) -> ApplyOutcome<R, E> {
+    let PreparedCommit { draft, events, receipt, idempotency_key, kind, .. } = prepared
+    match kind {
+        .Accepted { revision, event_sequence } => {
+            state.state = draft
+            state.revision = revision
+            state.event_sequence = event_sequence
+        }
+        .Rejected => ()
+    }
+    state.receipts.insert(idempotency_key, receipt.clone())
+    ApplyOutcome { receipt, events, replayed: false }
+}
+
+priv fn CommandState.prepared_rejection<S: Clone + std.Storable, R, E>(
+    state: CommandState<S, R>,
+    id: CommandId,
+    key: IdempotencyKey,
+    rejection: Rejection,
+) -> PreparedCommit<S, R, E> {
+    PreparedCommit {
+        draft: state.state.clone(),
+        events: [],
+        receipt: CommandReceipt.Rejected {
+            command_id: id.clone(),
+            rejection: RejectedReceipt {
+                rejection: rejection.clone(),
+                current_revision: state.revision,
+            },
+        },
+        idempotency_key: key.clone(),
+        state_epoch: state.state_epoch,
+        base_revision: state.revision,
+        base_event_sequence: state.event_sequence,
+        kind: .Rejected,
+    }
+}
+
+/// Mutable access to runtime state for deterministic frame-derived updates
+/// that do not advance the durable revision or event sequence.
+pub fn CommandState.runtime_update<S, R>(
+    mut state: CommandState<S, R>,
+    update: (mut S) -> (),
+) {
+    update(mut state.state)
+}
+
+/// Prepares a transaction by applying each command to the same isolated draft.
+/// Commands and their events retain transaction order. Any rejection discards
+/// every draft mutation, event, and result from the batch.
+pub fn CommandState.prepare_transaction<S: Clone + std.Storable, R: Clone, C, E, M: Mutation<S, E, R>>(
+    state: CommandState<S, Vec<R>>,
+    move envelope: CommandEnvelope<Transaction<C>>,
+    now_millis: u64,
+    prepare: (S, C) -> Result<M, Rejection>,
+) -> PrepareOutcome<S, Vec<R>, E> {
+    match state.receipts.get(envelope.idempotency_key) {
+        .Some(receipt) => return PrepareOutcome.Replayed {
+            outcome: ApplyOutcome { receipt, events: [], replayed: true },
+        },
+        .None => ()
+    }
+    let CommandEnvelope { id, idempotency_key, expected_revision, deadline, command } = envelope
+    match deadline {
+        .Some(value) => if Deadline.is_exceeded_at(value, now_millis) {
+            let rejection = Rejection.new(RejectionCode.DeadlineExceeded, "command deadline exceeded")
+                .with_reason(RefusalReason.DeadlineExceeded)
+            return PrepareOutcome.Prepared {
+                prepared: state.prepared_rejection(id, idempotency_key, rejection),
+            }
+        },
+        .None => ()
+    }
+    match expected_revision {
+        .Some(value) => if value != state.revision {
+            let rejection = Rejection.new(
+                RejectionCode.RevisionConflict,
+                "expected revision does not match current revision",
+            )
+                .retryable(true)
+                .with_reason(RefusalReason.RevisionConflict { current: state.revision.value })
+            return PrepareOutcome.Prepared {
+                prepared: state.prepared_rejection(id, idempotency_key, rejection),
+            }
+        },
+        .None => ()
+    }
+    let draft = state.state.clone()
+    let payloads: Vec<E> = []
+    let results: Vec<R> = []
+    let commands = command.into_commands()
+    for item in move commands {
+        let mutation = match prepare(draft, item) {
+            .Ok(mutation) => mutation,
+            .Err(rejection) => return PrepareOutcome.Prepared {
+                prepared: state.prepared_rejection(id, idempotency_key, rejection),
+            },
+        }
+        match Mutation.apply(move mutation, mut draft, mut payloads) {
+            .Ok(result) => results.push(result),
+            .Err(rejection) => return PrepareOutcome.Prepared {
+                prepared: state.prepared_rejection(id, idempotency_key, rejection),
+            },
+        }
+    }
+    PrepareOutcome.Prepared {
+        prepared: state.finish_accepted(id, idempotency_key, move draft, move payloads, move results),
+    }
+}

@@ -1,0 +1,121 @@
+/// Capability requirements, provider registry and compatibility evaluation for graph validation.
+namespace freemix.graph
+
+@derive(Eq, Show)
+pub struct CapabilityRequirement {
+    pub key: CapabilityKey
+    pub provider: Option<StableId> = .None
+}
+
+pub fn CapabilityRequirement.new(key: CapabilityKey) -> CapabilityRequirement {
+    CapabilityRequirement { key: key.clone(), provider: .None }
+}
+
+pub fn CapabilityRequirement.with_provider(req: CapabilityRequirement, provider: StableId) -> CapabilityRequirement {
+    CapabilityRequirement { provider: .Some(provider.clone()), ..req.clone() }
+}
+
+/// One registered provider for a capability key.
+@derive(Eq, Show)
+pub struct Capability {
+    pub key: CapabilityKey
+    pub provider: StableId
+    pub version: ProviderVersion
+}
+
+pub fn Capability.new(key: CapabilityKey, provider: StableId, version: ProviderVersion) -> Capability {
+    Capability { key: key.clone(), provider: provider.clone(), version: version.clone() }
+}
+
+@derive(Eq, Show)
+pub struct DuplicateCapability {
+    pub key: CapabilityKey
+    pub registered_provider: StableId
+    pub rejected_provider: StableId
+}
+
+@derive(Eq, Show)
+pub struct CapabilityRegistry {
+    priv capabilities: Map<CapabilityKey, Capability>
+}
+
+pub fn CapabilityRegistry.new() -> CapabilityRegistry {
+    CapabilityRegistry { capabilities: Map.new() }
+}
+
+pub fn CapabilityRegistry.register(mut reg: CapabilityRegistry, capability: Capability) -> () fails { DuplicateCapability } {
+    match reg.capabilities.get_view(capability.key) {
+        .Some(existing) => fail DuplicateCapability {
+            key: capability.key.clone(),
+            registered_provider: existing.provider.clone(),
+            rejected_provider: capability.provider.clone(),
+        },
+        .None => {},
+    }
+    let key: CapabilityKey = capability.key.clone()
+    reg.capabilities.insert(move key, capability.clone())
+}
+
+pub fn CapabilityRegistry.get(reg: CapabilityRegistry, key: CapabilityKey) -> Option<Capability> {
+    reg.capabilities.lookup(key)
+}
+
+pub fn CapabilityRegistry.len(reg: CapabilityRegistry) -> u64 {
+    reg.capabilities.len()
+}
+
+@derive(Eq, Show)
+pub enum RequirementFailure {
+    Missing
+    ProviderMismatch { expected: StableId, actual: StableId }
+}
+
+@derive(Eq, Show)
+pub struct RequirementReport {
+    pub key: CapabilityKey
+    pub failure: Option<RequirementFailure>
+}
+
+pub fn RequirementReport.is_met(report: RequirementReport) -> bool {
+    match report.failure {
+        .None => true,
+        .Some(_) => false,
+    }
+}
+
+@derive(Eq, Show)
+pub struct CompatibilityReport {
+    pub requirements: Vec<RequirementReport>
+}
+
+pub fn CompatibilityReport.is_compatible(report: CompatibilityReport) -> bool {
+    for i in 0..report.requirements.len() {
+        if !report.requirements[i].is_met() { return false }
+    }
+    true
+}
+
+pub fn evaluate_compatibility(reg: CapabilityRegistry, requirements: Vec<CapabilityRequirement>) -> CompatibilityReport {
+    let reports: Vec<RequirementReport> = std.Vec.with_capacity<RequirementReport>(requirements.len())
+    for i in 0..requirements.len() {
+        let req: CapabilityRequirement = requirements[i].clone()
+        let key: CapabilityKey = req.key.clone()
+        match reg.get(key) {
+            .None => reports.push(RequirementReport { key: req.key, failure: .Some(RequirementFailure.Missing) }),
+            .Some(cap) => {
+                match req.provider {
+                    .None => reports.push(RequirementReport { key: req.key, failure: .None }),
+                    .Some(expected) => if expected == cap.provider {
+                        reports.push(RequirementReport { key: req.key, failure: .None })
+                    } else {
+                        reports.push(RequirementReport {
+                            key: req.key,
+                            failure: .Some(RequirementFailure.ProviderMismatch { expected, actual: cap.provider }),
+                        })
+                    },
+                }
+            },
+        }
+    }
+    CompatibilityReport { requirements: reports }
+}

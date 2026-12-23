@@ -1,0 +1,137 @@
+namespace freemix.compositor
+
+// ---------------------------------------------------------------------------
+// Arbitrary-angle triangle helpers ported from rotate.rs and fm-animation.
+// ---------------------------------------------------------------------------
+
+pub const TRIG_ONE: i64 = 1_073_741_824
+
+pub fn rem_euclid_i64(value: i64, modulus: i64) -> i64 {
+    let r = value % modulus
+    if r < 0i64 { r + modulus } else { r }
+}
+
+fn round_to_i64(v: f64) -> i64 {
+    if v >= 0.0 { (v + 0.5).to_i64() } else { (v - 0.5).to_i64() }
+}
+
+/// Q30 sine and cosine, exact at multiples of 90 degrees (mirrors
+/// `fm-animation`'s table: positive angles turn clockwise on screen).
+pub fn sin_cos_q30(millidegrees: i64) -> (i64, i64) {
+    let angle = rem_euclid_i64(millidegrees, FULL_TURN_MILLIDEGREES)
+    let quadrant = angle / 90_000i64
+    let remainder = angle % 90_000i64
+    let pair: (i64, i64) = if remainder == 0i64 {
+        (0i64, TRIG_ONE)
+    } else {
+        let pi = 3.141592653589793f64
+        let radians = remainder.to_f64() * pi / 180_000.0
+        let sc = std.f64.sin_cos(radians)
+        let scale = TRIG_ONE.to_f64()
+        (round_to_i64(sc.0 * scale), round_to_i64(sc.1 * scale))
+    }
+    let sin0 = pair.0
+    let cos0 = pair.1
+    match quadrant {
+        0i64 => (sin0, cos0),
+        1i64 => (cos0, 0i64 - sin0),
+        2i64 => (0i64 - sin0, 0i64 - cos0),
+        _ => (0i64 - cos0, sin0),
+    }
+}
+
+fn div_floor_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) { q - 1i64 } else { q }
+}
+
+fn floor_shift_i64(v: i64, shift: i64) -> i64 {
+    let divisor = 1i64 << shift
+    if v >= 0i64 {
+        v / divisor
+    } else {
+        0i64 - ((0i64 - v + divisor - 1i64) / divisor)
+    }
+}
+
+/// Where a tilted footprint lands: size, doubled centre, rotation, and the
+/// half-open output rows/columns its rotated bounding box (widened by one
+/// pixel for the bilinear taps) covers.
+@derive(Copy, Eq, Show)
+pub struct Tilt {
+    pub width: u64
+    pub height: u64
+    pub double_center_x: i64
+    pub double_center_y: i64
+    pub sin_q30: i64
+    pub cos_q30: i64
+    pub x0: i64
+    pub y0: i64
+    pub x1: i64
+    pub y1: i64
+}
+
+/// The tilt of `transform` turned by `millidegrees`, or `None` at whole turns.
+pub fn tilt_new(transform: Transform2D, millidegrees: i64) -> Option<Tilt> {
+    let angle = rem_euclid_i64(millidegrees, FULL_TURN_MILLIDEGREES)
+    if angle == 0i64 { return .None }
+    let fp = transform.footprint()
+    let width = fp.0
+    let height = fp.1
+    let sc = sin_cos_q30(angle)
+    let sin = sc.0
+    let cos = sc.1
+    let double_center_x = 2i64 * transform.translation_x + width.to_i64()
+    let double_center_y = 2i64 * transform.translation_y + height.to_i64()
+    let extent_x = abs_tilt(cos) * width.to_i64() + abs_tilt(sin) * height.to_i64()
+    let extent_y = abs_tilt(sin) * width.to_i64() + abs_tilt(cos) * height.to_i64()
+    let one = TRIG_ONE
+    let x0 = div_floor_i64(double_center_x * one - extent_x, 2i64 * one) - 1i64
+    let x1 = div_floor_i64(double_center_x * one + extent_x, 2i64 * one) + 2i64
+    let y0 = div_floor_i64(double_center_y * one - extent_y, 2i64 * one) - 1i64
+    let y1 = div_floor_i64(double_center_y * one + extent_y, 2i64 * one) + 2i64
+    .Some(Tilt {
+        width,
+        height,
+        double_center_x,
+        double_center_y,
+        sin_q30: sin,
+        cos_q30: cos,
+        x0,
+        y0,
+        x1,
+        y1,
+    })
+}
+
+fn abs_tilt(v: i64) -> i64 {
+    if v < 0i64 { 0i64 - v } else { v }
+}
+
+/// Output pixel `(x, y)` inverse-maps to footprint coordinates in Q8.
+pub fn Tilt.source_q8(t: Tilt, x: i64, y: i64) -> (i64, i64) {
+    let dx2 = 2i64 * x + 1i64 - t.double_center_x
+    let dy2 = 2i64 * y + 1i64 - t.double_center_y
+    let one = TRIG_ONE
+    let u = t.cos_q30 * dx2 + t.sin_q30 * dy2 + (t.width.to_i64() - 1i64) * one
+    let v = 0i64 - t.sin_q30 * dx2 + t.cos_q30 * dy2 + (t.height.to_i64() - 1i64) * one
+    (floor_shift_i64(u, 23i64), floor_shift_i64(v, 23i64))
+}
+
+/// Clockwise quarter-turn inverse mapping from footprint coordinates back to
+/// pre-rotation scaled coordinates.
+pub fn inverse_quarter_turn(
+    rotated_x: u64,
+    rotated_y: u64,
+    scale_width: u64,
+    scale_height: u64,
+    rotation: QuarterTurn,
+) -> (u64, u64) {
+    match rotation {
+        .Deg0 => (rotated_x, rotated_y),
+        .Deg90 => (rotated_y, scale_height - 1u64 - rotated_x),
+        .Deg180 => (scale_width - 1u64 - rotated_x, scale_height - 1u64 - rotated_y),
+        .Deg270 => (scale_width - 1u64 - rotated_y, rotated_x),
+    }
+}

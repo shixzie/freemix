@@ -1,0 +1,451 @@
+namespace freemix.ptz
+
+// Portable PTZ intents, presets, capability limits, and adapter contracts.
+// Sign conventions: positive pan is right, positive tilt is up, positive zoom
+// is tele, and positive focus is far.
+
+/// Stable identifier assigned to a camera by the application.
+@derive(Eq, Hash, Show)
+pub struct CameraId { priv value: str }
+
+/// Error returned for an empty camera identifier.
+@derive(Copy, Eq, Show)
+pub enum CameraIdError {
+    Empty
+}
+
+pub fn CameraId.make(value: str) -> CameraId fails { CameraIdError } {
+    if value.trim().is_empty() { fail CameraIdError.Empty }
+    CameraId { value: value.clone() }
+}
+
+pub fn CameraId.as_str(id: CameraId) -> str {
+    id.value.clone()
+}
+
+pub fn CameraId.display(id: CameraId) -> str {
+    id.value.clone()
+}
+
+/// Device preset slot. Slot zero is valid because some protocols expose it.
+@derive(Copy, Eq, Hash, Show)
+pub struct PresetId { priv value: u16 }
+
+pub fn PresetId.new(value: u16) -> PresetId {
+    PresetId { value }
+}
+
+pub fn PresetId.get(id: PresetId) -> u16 {
+    id.value
+}
+
+pub fn PresetId.cmp(a: PresetId, b: PresetId) -> std.Ordering {
+    if a.value < b.value { .Less } else if a.value > b.value { .Greater } else { .Equal }
+}
+
+/// A preset exposed as a selectable virtual input.
+@derive(Eq, Hash, Show)
+pub struct PresetVirtualInputId {
+    priv camera_id: CameraId,
+    priv preset_id: PresetId,
+}
+
+pub fn PresetVirtualInputId.new(camera_id: CameraId, preset_id: PresetId) -> PresetVirtualInputId {
+    PresetVirtualInputId { camera_id: camera_id.clone(), preset_id }
+}
+
+pub fn PresetVirtualInputId.camera_id(id: PresetVirtualInputId) -> CameraId {
+    id.camera_id.clone()
+}
+
+pub fn PresetVirtualInputId.preset_id(id: PresetVirtualInputId) -> PresetId {
+    id.preset_id
+}
+
+pub fn PresetVirtualInputId.display(id: PresetVirtualInputId) -> str {
+    "ptz-preset:${id.camera_id.value}:${id.preset_id.value.to_u64()}"
+}
+
+/// Inclusive units accepted by one camera axis.
+@derive(Copy, Eq, Show)
+pub struct AxisLimits {
+    pub min: i32,
+    pub max: i32,
+}
+
+pub fn AxisLimits.new(min: i32, max: i32) -> Option<AxisLimits> {
+    if min <= max { .Some(AxisLimits { min, max }) } else { .None }
+}
+
+pub fn AxisLimits.clamp(limits: AxisLimits, value: i32) -> i32 {
+    if value < limits.min { limits.min } else if value > limits.max { limits.max } else { value }
+}
+
+pub fn AxisLimits.clamp_delta(limits: AxisLimits, current: i32, delta: i32) -> i32 {
+    let current = limits.clamp(current)
+    let low: i64 = limits.min.to_i64()
+    let high: i64 = limits.max.to_i64()
+    let target: i64 = current.to_i64() + delta.to_i64()
+    if target < low { target = low }
+    if target > high { target = high }
+    let adjusted: i64 = target - current.to_i64()
+    if adjusted < -2_147_483_648 {
+        -2_147_483_648i32
+    } else if adjusted > 2_147_483_647 {
+        2_147_483_647i32
+    } else {
+        adjusted.to_i32()
+    }
+}
+
+/// Position and continuous-speed limits for one axis.
+@derive(Copy, Eq, Show)
+pub struct AxisCapabilities {
+    pub position: AxisLimits,
+    pub max_speed: i32,
+}
+
+pub fn AxisCapabilities.new(position: AxisLimits, max_speed: i32) -> Option<AxisCapabilities> {
+    if max_speed > 0 {
+        .Some(AxisCapabilities { position, max_speed })
+    } else {
+        .None
+    }
+}
+
+pub fn AxisCapabilities.clamp_speed(axis: AxisCapabilities, speed: i32) -> i32 {
+    if speed < -axis.max_speed { -axis.max_speed }
+    else if speed > axis.max_speed { axis.max_speed }
+    else { speed }
+}
+
+/// A controllable camera axis.
+@derive(Copy, Eq, Hash, Show)
+pub enum Axis {
+    Pan,
+    Tilt,
+    Zoom,
+    Focus,
+}
+
+/// Features and hardware ranges reported by a camera adapter.
+@derive(Eq, Show)
+pub struct CameraCapabilities {
+    pub pan: AxisCapabilities,
+    pub tilt: AxisCapabilities,
+    pub zoom: Option<AxisCapabilities>,
+    pub focus: Option<AxisCapabilities>,
+    pub absolute_movement: bool,
+    pub relative_movement: bool,
+    pub home: bool,
+    /// Number of preset slots, starting at slot zero.
+    pub preset_slots: u16,
+}
+
+pub fn CameraCapabilities.supports_preset(caps: CameraCapabilities, preset_id: PresetId) -> bool {
+    preset_id.value < caps.preset_slots
+}
+
+pub fn CameraCapabilities.axis(caps: CameraCapabilities, axis: Axis) -> Option<AxisCapabilities> {
+    match axis {
+        .Pan => .Some(caps.pan)
+        .Tilt => .Some(caps.tilt)
+        .Zoom => caps.zoom
+        .Focus => caps.focus
+    }
+}
+
+/// Common capabilities of a VISCA camera (pan/tilt/zoom/focus ranges).
+pub fn visca_camera_capabilities() -> CameraCapabilities {
+    let pan_limits = AxisLimits.new(-2_448, 2_448) ?? AxisLimits { min: 0, max: 0 }
+    let tilt_limits = AxisLimits.new(-432, 1_296) ?? AxisLimits { min: 0, max: 0 }
+    let zoom_limits = AxisLimits.new(0, 16_384) ?? AxisLimits { min: 0, max: 0 }
+    let focus_limits = AxisLimits.new(0, 4_095) ?? AxisLimits { min: 0, max: 0 }
+    let pan = AxisCapabilities.new(pan_limits, 24) ?? AxisCapabilities { position: pan_limits, max_speed: 1 }
+    let tilt = AxisCapabilities.new(tilt_limits, 20) ?? AxisCapabilities { position: tilt_limits, max_speed: 1 }
+    let zoom = AxisCapabilities.new(zoom_limits, 7)
+    let focus = AxisCapabilities.new(focus_limits, 7)
+    CameraCapabilities {
+        pan,
+        tilt,
+        zoom,
+        focus,
+        absolute_movement: true,
+        relative_movement: true,
+        home: true,
+        preset_slots: 255,
+    }
+}
+
+/// Camera metadata discovered by an adapter.
+@derive(Eq, Show)
+pub struct CameraDescriptor {
+    pub id: CameraId,
+    pub name: str,
+    pub capabilities: CameraCapabilities,
+}
+
+/// Last known camera coordinates in protocol-native integer units.
+@derive(Copy, Eq, Show)
+pub struct CameraPosition {
+    pub pan: i32,
+    pub tilt: i32,
+    pub zoom: Option<i32>,
+    pub focus: Option<i32>,
+}
+
+pub fn CameraPosition.origin() -> CameraPosition {
+    CameraPosition { pan: 0, tilt: 0, zoom: .Some(0), focus: .Some(0) }
+}
+
+pub fn CameraPosition.clamped(pos: CameraPosition, caps: CameraCapabilities) -> CameraPosition {
+    CameraPosition {
+        pan: caps.pan.position.clamp(pos.pan),
+        tilt: caps.tilt.position.clamp(pos.tilt),
+        zoom: clamp_optional_position(pos.zoom, caps.zoom),
+        focus: clamp_optional_position(pos.focus, caps.focus),
+    }
+}
+
+priv fn clamp_optional_position(
+    value: Option<i32>,
+    axis: Option<AxisCapabilities>,
+) -> Option<i32> {
+    match value {
+        .None => .None
+        .Some(v) => match axis {
+            .None => .None
+            .Some(a) => .Some(a.position.clamp(v))
+        }
+    }
+}
+
+/// Absolute destination for all supplied axes.
+@derive(Copy, Eq, Show)
+pub struct AbsoluteMove {
+    pub pan: i32,
+    pub tilt: i32,
+    pub zoom: Option<i32>,
+    pub focus: Option<i32>,
+}
+
+pub fn AbsoluteMove.clamped(movement: AbsoluteMove, caps: CameraCapabilities) -> AbsoluteMove {
+    AbsoluteMove {
+        pan: caps.pan.position.clamp(movement.pan),
+        tilt: caps.tilt.position.clamp(movement.tilt),
+        zoom: clamp_optional_position(movement.zoom, caps.zoom),
+        focus: clamp_optional_position(movement.focus, caps.focus),
+    }
+}
+
+/// Relative displacement for all supplied axes.
+@derive(Copy, Eq, Show)
+pub struct RelativeMove {
+    pub pan: i32,
+    pub tilt: i32,
+    pub zoom: Option<i32>,
+    pub focus: Option<i32>,
+}
+
+pub fn RelativeMove.clamped(
+    movement: RelativeMove,
+    caps: CameraCapabilities,
+    current: CameraPosition,
+) -> RelativeMove {
+    RelativeMove {
+        pan: caps.pan.position.clamp_delta(current.pan, movement.pan),
+        tilt: caps.tilt.position.clamp_delta(current.tilt, movement.tilt),
+        zoom: clamp_optional_delta(movement.zoom, current.zoom, caps.zoom),
+        focus: clamp_optional_delta(movement.focus, current.focus, caps.focus),
+    }
+}
+
+priv fn clamp_optional_delta(
+    delta: Option<i32>,
+    current: Option<i32>,
+    axis: Option<AxisCapabilities>,
+) -> Option<i32> {
+    match delta {
+        .None => .None
+        .Some(d) => match current {
+            .None => .None
+            .Some(cur) => match axis {
+                .None => .None
+                .Some(a) => .Some(a.position.clamp_delta(cur, d))
+            }
+        }
+    }
+}
+
+/// Origin of a continuous move, used as its coalescing key.
+@derive(Copy, Eq, Hash, Show)
+pub enum ContinuousSource {
+    Joystick,
+    Mouse,
+}
+
+/// Signed continuous velocity in protocol-native units.
+@derive(Copy, Eq, Show)
+pub struct ContinuousMove {
+    pub source: ContinuousSource,
+    pub pan: i32,
+    pub tilt: i32,
+    pub zoom: i32,
+    pub focus: i32,
+}
+
+pub fn ContinuousMove.clamped(movement: ContinuousMove, caps: CameraCapabilities) -> ContinuousMove {
+    let zoom = match caps.zoom {
+        .Some(axis) => axis.clamp_speed(movement.zoom)
+        .None => 0
+    }
+    let focus = match caps.focus {
+        .Some(axis) => axis.clamp_speed(movement.focus)
+        .None => 0
+    }
+    ContinuousMove {
+        source: movement.source,
+        pan: caps.pan.clamp_speed(movement.pan),
+        tilt: caps.tilt.clamp_speed(movement.tilt),
+        zoom,
+        focus,
+    }
+}
+
+/// Transport-neutral command accepted by a PTZ adapter.
+@derive(Eq, Show)
+pub enum PtzIntent {
+    MoveAbsolute(AbsoluteMove)
+    MoveRelative(RelativeMove)
+    MoveContinuous(ContinuousMove)
+    Stop
+    Home
+    SavePreset { id: PresetId, name: str }
+    RecallPreset(PresetId)
+    DeletePreset(PresetId)
+}
+
+pub fn PtzIntent.is_continuous(intent: PtzIntent) -> bool {
+    match intent {
+        .MoveContinuous(_) => true
+        _ => false
+    }
+}
+
+pub fn PtzIntent.clamped(
+    intent: PtzIntent,
+    caps: CameraCapabilities,
+    current: CameraPosition,
+) -> PtzIntent {
+    let copy: PtzIntent = intent.clone()
+    match copy {
+        .MoveAbsolute(m) => PtzIntent.MoveAbsolute(m.clamped(caps))
+        .MoveRelative(m) => PtzIntent.MoveRelative(m.clamped(caps, current))
+        .MoveContinuous(m) => PtzIntent.MoveContinuous(m.clamped(caps))
+        other => other
+    }
+}
+
+/// Stored camera destination.
+@derive(Eq, Show)
+pub struct Preset {
+    pub id: PresetId,
+    pub name: str,
+    pub position: CameraPosition,
+}
+
+pub fn Preset.virtual_input_id(preset: Preset, camera_id: CameraId) -> PresetVirtualInputId {
+    PresetVirtualInputId.new(camera_id, preset.id)
+}
+
+/// Monotonic movement identifier scoped to an adapter instance.
+@derive(Copy, Eq, Hash, Show)
+pub struct MovementId { priv value: u64 }
+
+pub fn MovementId.new(value: u64) -> MovementId {
+    MovementId { value }
+}
+
+pub fn MovementId.get(id: MovementId) -> u64 {
+    id.value
+}
+
+/// Kind of motion tracked by movement telemetry.
+@derive(Copy, Eq, Show)
+pub enum MovementKind {
+    Absolute,
+    Relative,
+    Continuous,
+    Preset,
+    Home,
+}
+
+/// Observable lifecycle of the latest movement.
+@derive(Copy, Eq, Show)
+pub enum MovementState {
+    Idle
+    Moving { id: MovementId, kind: MovementKind }
+    Completed { id: MovementId, kind: MovementKind }
+    Stopped { id: MovementId, kind: MovementKind }
+}
+
+/// Why an adapter considers a camera disconnected.
+@derive(Copy, Eq, Show)
+pub enum DisconnectReason {
+    Requested,
+    TransportLost,
+    Timeout,
+    DeviceRejected,
+}
+
+/// Connection and recovery lifecycle.
+@derive(Copy, Eq, Show)
+pub enum ConnectionState {
+    Connected { generation: u64 }
+    Disconnected { reason: DisconnectReason }
+    Recovering { attempt: u32 }
+}
+
+/// Cumulative recovery counters retained across reconnections.
+@derive(Copy, Eq, Show)
+pub struct RecoveryTelemetry {
+    pub attempts: u32,
+    pub successes: u32,
+}
+
+pub fn RecoveryTelemetry.empty() -> RecoveryTelemetry {
+    RecoveryTelemetry { attempts: 0, successes: 0 }
+}
+
+/// Last-known state exposed without requiring protocol-specific telemetry.
+@derive(Eq, Show)
+pub struct Telemetry {
+    pub connection: ConnectionState,
+    pub position: CameraPosition,
+    pub movement: MovementState,
+    pub commands_accepted: u64,
+    pub recovery: RecoveryTelemetry,
+    pub last_error: Option<str>,
+}
+
+/// Portable errors shared by PTZ adapters.
+@derive(Eq, Show)
+pub enum AdapterError {
+    CameraNotFound(CameraId)
+    Disconnected(CameraId)
+    RecoveryNotStarted(CameraId)
+    UnsupportedAxis(Axis)
+    UnsupportedIntent(str)
+    PresetOutOfRange(PresetId)
+    PresetNotFound(PresetId)
+    MovementCounterExhausted
+}
+
+/// Deterministic result of applying one intent.
+@derive(Eq, Show)
+pub struct CommandOutcome {
+    /// Intent after adapter capability and position clamping.
+    pub applied: PtzIntent,
+    pub movement: MovementState,
+    pub telemetry: Telemetry,
+}

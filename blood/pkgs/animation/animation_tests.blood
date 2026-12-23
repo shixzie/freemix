@@ -1,0 +1,545 @@
+/// Property, model, and unit tests for `freemix.animation`.
+namespace freemix.animation
+
+priv fn anim_tb(rate: freemix.types.FrameRate) -> Timebase {
+    Timebase.new(rate)
+}
+
+priv fn anim_abs_i64(x: i64) -> i64 {
+    if x < 0 { -x } else { x }
+}
+
+priv fn anim_abs_i32(x: i32) -> i32 {
+    if x < 0 { -x } else { x }
+}
+
+priv fn anim_default_bezier() -> CubicBezier {
+    CubicBezier { x1: 0u32, y1: 0i32, x2: 65_536u32, y2: 65_536i32 }
+}
+
+priv fn anim_bezier(x1: u32, y1: i32, x2: u32, y2: i32) -> CubicBezier {
+    try { CubicBezier.new(x1, y1, x2, y2)? } catch { _ => anim_default_bezier() }
+}
+
+priv fn anim_clip_with_track(
+    track: TrackKey<u64>,
+    keys: Vec<Keyframe<Value>>,
+    in_frames: u32,
+    out_frames: u32,
+) -> Clip<u64> fails { ClipError } {
+    let tracks: Vec<Track<u64>> = []
+    tracks.push(Track.new(track, keys))
+    Clip.from_tracks(anim_tb(freemix.types.FPS_25), in_frames, out_frames, tracks)?
+}
+
+priv fn anim_linear_keys(values: Vec<(u32, i64)>) -> Vec<Keyframe<Value>> {
+    let keys: Vec<Keyframe<Value>> = []
+    for i in 0..values.len() {
+        keys.push(Keyframe.new(values[i].0, Value.Scalar(values[i].1), Easing.Linear))
+    }
+    keys
+}
+
+test "animation: easing endpoints, ids, and presets" {
+    for i in 0..17u64 {
+        let preset = EasingPreset.ALL[i]
+        let e = preset.easing()
+        assert e.apply(0) == 0
+        assert e.apply(EASE_ONE) == 65_536
+        assert EasingPreset.from_id(preset.id()) is .Some
+        let found = EasingPreset.from_id(preset.id()) ?? EasingPreset.Linear
+        assert found == preset
+        assert EasingPreset.from_easing(e) is .Some
+        let bez = preset.to_bezier()
+        if preset is .Hold {
+            assert bez is .None
+        } else {
+            assert bez is .Some
+        }
+    }
+    assert EasingPreset.from_id("bogus") is .None
+    assert EasingPreset.from_easing(Easing.Step) == .Some(EasingPreset.Hold)
+    let custom = CubicBezier.new(21_845, 21_845, 43_691, 43_691)?
+    assert EasingPreset.from_easing(Easing.CubicBezier(custom)) is .None
+    assert custom.control_points() == (21_845u32, 21_845i32, 43_691u32, 43_691i32)
+    assert Easing.Linear.apply(32_768) == 32_768
+    assert Easing.Step.apply(32_767) == 0 && Easing.Step.apply(EASE_ONE) == 65_536
+    assert Easing.Hold.apply(32_767) == 0 && Easing.Hold.apply(EASE_ONE) == 65_536
+    assert Easing.QuadIn.apply(32_768) == 16_384
+    assert Easing.QuadOut.apply(32_768) == 49_152
+    assert Easing.CubicIn.apply(32_768) == 8_192
+    assert Easing.CubicOut.apply(32_768) == 57_344
+    assert Easing.BounceOut.apply(0) == 0 && Easing.BounceOut.apply(EASE_ONE) == 65_536
+    assert anim_abs_i32(Easing.SineIn.apply(32_768) - 19_195) <= 2
+    assert anim_abs_i32(Easing.SineOut.apply(32_768) - 46_341) <= 2
+    assert Easing.BackIn.apply(32_768) < 0
+    assert Easing.BackOut.apply(32_768) > 65_536
+    assert Easing.CubicBezier(custom).apply(0) == 0
+    assert Easing.CubicBezier(custom).apply(EASE_ONE) == 65_536
+    assert try { let _ = CubicBezier.new(EASE_ONE + 1, 0, 0, 0)?; false }
+        catch { EasingError.ControlXOutOfRange(_) => true, _ => false }
+    assert try { let _ = CubicBezier.new(0, MIN_BEZIER_Y - 1, 0, 0)?; false }
+        catch { EasingError.ControlYOutOfRange(_) => true, _ => false }
+    assert Easing.QuadIn.apply(EASE_ONE + 100) == 65_536
+}
+
+test "animation: easing property - monotone presets stay in bounds and never decrease" {
+    verify.property(.{ seed: 2026, trials: 200 }) { mut t =>
+        let preset_index = t.uint_span(0, 10)
+        let preset = EasingPreset.ALL[preset_index]
+        let p0 = t.uint_span(0, 65_536)
+        let p1 = t.uint_span(p0, 65_536)
+        let e = preset.easing()
+        let a = e.apply(p0.to_u32())
+        let b = e.apply(p1.to_u32())
+        a >= 0 && a <= 65_536 && b >= 0 && b <= 65_536 && b >= a
+    }
+}
+
+test "animation: easing property - all presets hit endpoints and Back overshoot is bounded" {
+    verify.property(.{ seed: 909, trials: 100 }) { mut t =>
+        let idx = t.uint_span(0, 16)
+        let p = t.uint_span(0, 65_536)
+        let e = EasingPreset.ALL[idx].easing()
+        let v = e.apply(p.to_u32())
+        e.apply(0) == 0 && e.apply(65_536) == 65_536 && v >= -9_000 && v <= 74_000
+    }
+}
+
+test "animation: Bezier curves are monotone in x and stay within allowed y overshoot" {
+    verify.property(.{ seed: 51, trials: 100 }) { mut t =>
+        let x1 = t.uint_span(0, 65_536).to_u32()
+        let x2 = t.uint_span(0, 65_536).to_u32()
+        let y1 = t.int_span(-65_536, 131_072).to_i32()
+        let y2 = t.int_span(-65_536, 131_072).to_i32()
+        let c = anim_bezier(x1, y1, x2, y2)
+        let a = c.apply(0)
+        let b = c.apply(32_768)
+        let d = c.apply(65_536)
+        a == 0 && d == 65_536 && b >= -65_536 && b <= 131_072
+    }
+}
+
+test "animation: progress and scalar/color interpolation" {
+    assert progress_q16(0, 10) == 0
+    assert progress_q16(5, 10) == 32_768
+    assert progress_q16(10, 10) == EASE_ONE
+    assert progress_q16(20, 10) == EASE_ONE
+    assert progress_q16(0, 0) == EASE_ONE
+    assert ease_between(0, 100, 0) == 0
+    assert ease_between(0, 100, EASE_ONE.to_i32()) == 100
+    assert ease_between(0, 100, 32_768) == 50
+    assert ease_between(100, 0, 32_768) == 50
+    assert ease_between(-100, 100, 32_768) == 0
+    assert ease_between(std.i64.MAX, std.i64.MAX, EASE_ONE.to_i32()) == std.i64.MAX
+    assert ease_between(std.i64.MAX - 10, std.i64.MAX, EASE_ONE.to_i32()) == std.i64.MAX
+    assert ease_scalar(10, 20, 32_768) == 15
+    let c0 = Rgba.new(0, 100, 255, 0)
+    let c1 = Rgba.new(255, 200, 0, 255)
+    let mid = ease_rgba(c0, c1, 32_768)
+    assert mid.r == 128 && mid.g == 150 && mid.b == 128 && mid.a == 128
+    assert ease_rgba(c0, c1, 0) == c0 && ease_rgba(c0, c1, 65_536) == c1
+    let clamp_hi = ease_rgba(c0, c1, 131_072)
+    assert clamp_hi.r == 255 && clamp_hi.b == 0
+    let v0 = Value.Scalar(10)
+    let v1 = Value.Scalar(20)
+    assert ease_value(v0, v1, 32_768) == Value.Scalar(15)
+    assert ease_value(Value.Color(c0), Value.Color(c1), 32_768) == Value.Color(mid)
+    assert ease_value(v0, Value.Color(c0), 32_768) == v0
+}
+
+test "animation: timebase and clip positions are exact rationals" {
+    let tb25 = Timebase.new(freemix.types.FPS_25)
+    assert tb25.rate() == freemix.types.FPS_25
+    let pos = tb25.position_at(1, freemix.types.FPS_50)
+    assert pos.floor_frame() == 0
+    assert pos.numerator() == std.bigint.BigInt.from_u64(1)
+    assert pos.denominator() == std.bigint.BigInt.from_u64(2)
+    assert !pos.at_or_before(0) && pos.at_or_before(1) && pos.before(1) && !pos.before(0)
+    assert pos.min_frame(0).floor_frame() == 0
+    assert tb25.position_at(2, freemix.types.FPS_50).floor_frame() == 1
+    assert tb25.project_frames(25, freemix.types.FPS_50) == 50
+    assert tb25.project_frames(0, freemix.types.FPS_50) == 0
+    assert tb25.frame_at_second(2) == 50
+    let tb24 = Timebase.new(freemix.types.FPS_2398)
+    assert tb24.frame_at_second(1) == 24
+    assert tb24.frame_at_second(1001) == 24_000
+    let p = ClipPosition.new(10, 20)
+    assert p.numerator() == std.bigint.BigInt.from_u64(1)
+    assert p.denominator() == std.bigint.BigInt.from_u64(2)
+    assert ClipPosition.new(7, 0).denominator() == std.bigint.BigInt.from_u64(1)
+    assert ClipPosition.frame(3).floor_frame() == 3
+    assert ClipPosition.new(std.u64.MAX, 1).floor_frame() == 4_294_967_295
+    let px = ClipPosition.new(3, 2)
+    assert px.min_frame(1).floor_frame() == 1
+}
+
+test "animation: keyframe sampling holds ends, eases intervals, and clusters" {
+    let keys = [Keyframe.new(0u32, 0i64, Easing.Linear), Keyframe.new(10u32, 100i64, Easing.Linear)]
+    assert sample_frame(keys, 0) == .Some(0i64)
+    assert sample_frame(keys, 5) == .Some(50i64)
+    assert sample_frame(keys, 10) == .Some(100i64)
+    assert sample_frame(keys, 25) == .Some(100i64)
+    let step = [Keyframe.new(0u32, 0i64, Easing.Step), Keyframe.new(10u32, 100i64, Easing.Step)]
+    assert sample_frame(step, 9) == .Some(0i64)
+    assert sample_frame(step, 10) == .Some(100i64)
+    let empty: Vec<Keyframe<i64>> = Vec.new<Keyframe<i64>>()
+    assert sample_frame(empty.view_of(), 0) is .None
+    let c_keys = [
+        Keyframe.new(0u32, Value.Color(Rgba.new(0, 0, 0, 255)), Easing.Linear),
+        Keyframe.new(10u32, Value.Color(Rgba.new(255, 255, 255, 255)), Easing.Linear),
+    ]
+    assert sample_frame(c_keys, 5) == .Some(Value.Color(Rgba.new(128, 128, 128, 255)))
+    let pos = ClipPosition.new(1, 2)
+    assert sample(keys, pos) == .Some(4i64)
+    let track = Track.new(TrackKey.new(1u64, Phase.In, Property.PositionX), anim_linear_keys([(0u32, 0i64), (4u32, 40i64)]))
+    assert track.key_index(4) == .Some(1u64)
+    assert track.key_index(3) is .None
+    assert track.sample(ClipPosition.frame(2)) == .Some(Value.Scalar(20))
+}
+
+test "animation: keyframe evaluation property via Tape" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0..64 {
+        let a = t.int_span(-10_000, 10_000)
+        let b = t.int_span(-10_000, 10_000)
+        let frame = t.uint_span(0, 10).to_u32()
+        let keys = [Keyframe.new(0u32, a, Easing.Linear), Keyframe.new(10u32, b, Easing.Linear)]
+        let sampled = sample_frame(keys, frame) ?? 0i64
+        let expected = ease_between(a, b, progress_q16(frame.to_u64(), 10).to_i32())
+        assert sampled == expected
+        if a <= b {
+            assert sampled >= a && sampled <= b
+        } else {
+            assert sampled <= a && sampled >= b
+        }
+    }
+}
+
+test "animation: properties, layering, ranges, ids, and matte indices" {
+    assert Property.ALL.len == 29
+    for i in 0..29u64 {
+        let p = Property.ALL[i]
+        assert Property.from_id(p.id()) is .Some
+        let found = Property.from_id(p.id()) ?? Property.Color
+        assert found == p
+    }
+    assert Property.from_id("nope") is .None
+    assert Property.PositionX.layering() == Layering.Offset
+    assert Property.ScaleX.layering() == Layering.Factor
+    assert Property.Opacity.layering() == Layering.Factor
+    assert Property.Color.layering() == Layering.Override
+    assert Property.MatteFeather.layering() == Layering.Override
+    assert Property.ScaleX.identity() == .Some(Value.Scalar(10_000))
+    assert Property.Opacity.identity() == .Some(Value.Scalar(255))
+    assert Property.Color.identity() is .None
+    assert Property.PositionX.identity() == .Some(Value.Scalar(0))
+    assert Property.PositionX.range() is .Some
+    assert Property.Color.range() is .None
+    assert Property.PositionX.accepts(Value.Scalar(-1))
+    assert !Property.ScaleX.accepts(Value.Scalar(-1))
+    assert Property.ScaleX.accepts(Value.Scalar(MAX_SCALE_BP))
+    assert !Property.ScaleX.accepts(Value.Scalar(MAX_SCALE_BP + 1))
+    assert Property.Color.accepts(Value.Color(Rgba.new(1, 2, 3, 4)))
+    assert !Property.Color.accepts(Value.Scalar(1))
+    assert Property.Opacity.range() == .Some((0i64, 255i64))
+    assert Property.MatteInvert.range() == .Some((0i64, 1i64))
+    assert Property.MatteFeather.range() == .Some((0i64, 64i64))
+    assert Property.MattePoint8Y.matte_index() == .Some(15)
+    assert Property.Color.matte_index() is .None
+    assert Property.Opacity.clamp(Value.Scalar(300)) == Value.Scalar(255)
+    assert Property.PositionX.clamp(Value.Scalar(2_000_000_000_000)) == Value.Scalar(2_147_483_647)
+    assert Property.PositionX.layer_scalar(10, Value.Scalar(5)) == 15
+    assert Property.PositionX.layer_scalar(std.i64.MAX, Value.Scalar(1)) == std.i64.MAX
+    assert Property.Opacity.layer_scalar(100, Value.Scalar(255)) == 100
+    assert Property.Opacity.layer_scalar(100, Value.Scalar(128)) == 50
+    assert Property.ScaleX.layer_scalar(3, Value.Scalar(10_000)) == 3
+    assert Property.ScaleX.layer_scalar(3, Value.Scalar(20_000)) == 6
+    assert Property.Color.layer_scalar(7, Value.Color(Rgba.new(0, 0, 0, 0))) == 7
+    let base_color = Rgba.new(1, 2, 3, 4)
+    let over = Rgba.new(9, 8, 7, 6)
+    assert Property.Color.layer_color(base_color, Value.Color(over)) == over
+    assert Property.PositionX.layer_color(base_color, Value.Color(over)) == base_color
+    assert Property.Color.layer_color(base_color, Value.Scalar(1)) == base_color
+}
+
+test "animation: clip creation, validation, and sampling" {
+    let tb = anim_tb(freemix.types.FPS_25)
+    let clip: Clip<u64> = Clip.new(tb, 10, 5)?
+    assert clip.timebase().rate() == freemix.types.FPS_25
+    assert clip.in_frames() == 10 && clip.out_frames() == 5
+    assert clip.phase_frames(Phase.In) == 10 && clip.phase_frames(Phase.Out) == 5
+    assert clip.tracks().len() == 0 && clip.key_count() == 0
+    assert clip.sample(1u64, Property.PositionX, ClipState.Static) is .None
+    let key = TrackKey.new(1u64, Phase.In, Property.PositionX)
+    let track = Track.new(key, anim_linear_keys([(0u32, 0i64), (10u32, 100i64)]))
+    clip.set_track(track)?
+    assert clip.key_count() == 2
+    assert clip.sample(1u64, Property.PositionX, ClipState.In(ClipPosition.frame(5))) == .Some(Value.Scalar(50))
+    assert clip.sample_project(1u64, Property.PositionX, Phase.In, 5, freemix.types.FPS_25) == .Some(Value.Scalar(50))
+    assert clip.sample_project(1u64, Property.PositionX, Phase.In, 2, freemix.types.FPS_50) == .Some(Value.Scalar(9))
+    assert clip.sample_hold(1u64, Property.PositionX) == .Some(Value.Scalar(100))
+    assert clip.sample(1u64, Property.PositionX, ClipState.In(ClipPosition.frame(50))) == .Some(Value.Scalar(100))
+    assert clip.evaluate(1u64, ClipState.Hold).len() == 1
+    assert clip.evaluate(8u64, ClipState.Hold).len() == 0
+    assert clip.key(key, 10) is .Some
+    assert clip.key(key, 9) is .None
+    assert clip.track(key) is .Some
+    let found = match clip.track(key) { .Some(t) => t, .None => { assert false; return } }
+    assert found.keys.len() == 2
+    let duplicate = Track.new(key, anim_linear_keys([(0u32, 0i64)]))
+    let tracks: Vec<Track<u64>> = []
+    tracks.push(track.clone())
+    tracks.push(duplicate)
+    assert try { let _ = Clip.from_tracks(tb, 10, 5, tracks)?; false }
+        catch { ClipError.DuplicateTrack(_) => true, _ => false }
+    let bad_keys = anim_linear_keys([(5u32, 0i64), (5u32, 1i64)])
+    assert try { let _ = anim_clip_with_track(key, bad_keys, 10, 5)?; false }
+        catch { ClipError.NonIncreasingKeys { .. } => true, _ => false }
+    let empty_keys: Vec<Keyframe<Value>> = []
+    assert try { let _ = anim_clip_with_track(key, empty_keys, 10, 5)?; false }
+        catch { ClipError.EmptyTrack(_) => true, _ => false }
+    let outside = anim_linear_keys([(11u32, 0i64)])
+    assert try { let _ = anim_clip_with_track(key, outside, 10, 5)?; false }
+        catch { ClipError.KeyOutsidePhase { .. } => true, _ => false }
+    let invalid: Vec<Keyframe<Value>> = []
+    invalid.push(Keyframe.new(0u32, Value.Scalar(200_000), Easing.Linear))
+    assert try { let _ = anim_clip_with_track(TrackKey.new(1u64, Phase.In, Property.ScaleX), invalid, 10, 5)?; false }
+        catch { ClipError.InvalidValue { .. } => true, _ => false }
+    let out_key = TrackKey.new(1u64, Phase.Out, Property.Opacity)
+    assert try { let _ = anim_clip_with_track(out_key, anim_linear_keys([(1u32, 200i64)]), 10, 0)?; false }
+        catch { ClipError.KeyOutsidePhase { .. } => true, _ => false }
+    assert try { let _ = Clip.new<u64>(tb, MAX_PHASE_FRAMES + 1, 0)?; false }
+        catch { ClipError.PhaseTooLong { .. } => true, _ => false }
+    clip.remove_track(key)
+    assert clip.remove_track(key) is .None
+    assert clip.key_count() == 0
+    clip.set_track(track)?
+    clip.set_phase_frames_keeping_keys(Phase.In, 12)?
+    assert clip.in_frames() == 12
+    assert try { let _ = clip.set_phase_frames_keeping_keys(Phase.In, 9)?; false }
+        catch { ClipError.KeyOutsidePhase { .. } => true, _ => false }
+    assert clip.in_frames() == 12
+}
+
+test "animation: clipboard copy and paste across phases" {
+    let tb = anim_tb(freemix.types.FPS_25)
+    let key = TrackKey.new(1u64, Phase.In, Property.PositionX)
+    let clip: Clip<u64> = anim_clip_with_track(key, anim_linear_keys([(0u32, 10i64), (4u32, 20i64), (8u32, 30i64)]), 10, 10)?
+    let selection: KeySelection<u64> = KeySelection.new()
+    assert selection.insert(key, 0)
+    assert selection.insert(key, 4)
+    assert !selection.insert(key, 0)
+    assert selection.contains(key, 4)
+    assert selection.len() == 2
+    assert selection.first_frame() == .Some(0)
+    assert selection.last_frame() == .Some(4)
+    let clipboard = clip.copy_keys(selection)?
+    assert clipboard.len() == 2
+    assert clipboard.keys[0].offset == 0 && clipboard.keys[1].offset == 4
+    let pasted = clip.paste(clipboard, Phase.Out, 2)?
+    assert pasted.len() == 2
+    let out_key = TrackKey.new(1u64, Phase.Out, Property.PositionX)
+    assert clip.key(out_key, 2) is .Some
+    assert clip.key(out_key, 6) is .Some
+    assert clip.sample(1u64, Property.PositionX, ClipState.Out(ClipPosition.frame(6))) == .Some(Value.Scalar(20))
+    let bad = KeySelection.new<u64>()
+    bad.insert(key, 99)
+    assert try { let _ = clip.copy_keys(bad)?; false } catch { ClipError.UnknownKey { .. } => true, _ => false }
+}
+
+test "animation: edit operations are atomic and complete" {
+    let tb = anim_tb(freemix.types.FPS_25)
+    let key = TrackKey.new(1u64, Phase.In, Property.PositionX)
+    let clip: Clip<u64> = Clip.new(tb, 10, 10)?
+    let k0 = Keyframe.new(0u32, Value.Scalar(0), Easing.Linear)
+    let k5 = Keyframe.new(5u32, Value.Scalar(50), Easing.Linear)
+    let k10 = Keyframe.new(10u32, Value.Scalar(100), Easing.Linear)
+    let sel = clip.apply(AnimationEdit.SetKey { track: key, key: k0 })?
+    assert sel.len() == 1 && clip.key_count() == 1
+    let _ = clip.apply(AnimationEdit.SetKey { track: key, key: k5 })?
+    let _ = clip.apply(AnimationEdit.SetKey { track: key, key: k10 })?
+    assert clip.key_count() == 3
+    let sel2: KeySelection<u64> = KeySelection.new()
+    sel2.insert(key, 0)
+    sel2.insert(key, 5)
+    let moved = clip.move_keys(sel2, 3)?
+    assert moved.contains(key, 3) && moved.contains(key, 8)
+    assert clip.key(key, 0) is .None && clip.key(key, 3) is .Some
+    let clamp_clip: Clip<u64> = anim_clip_with_track(key, anim_linear_keys([(0u32, 0i64), (5u32, 50i64)]), 10, 10)?
+    let clamp_sel: KeySelection<u64> = KeySelection.new()
+    clamp_sel.insert(key, 0)
+    clamp_sel.insert(key, 5)
+    let clamped = clamp_clip.move_keys(clamp_sel, 100)?
+    assert clamped.contains(key, 5) && clamped.contains(key, 10)
+    assert clamp_clip.key(key, 10) is .Some
+    let conflict: KeySelection<u64> = KeySelection.new()
+    conflict.insert(key, 3)
+    assert try { let _ = clip.move_keys(conflict, 8)?; false }
+        catch { ClipError.KeyCollision { .. } => true, _ => false }
+    assert clip.key(key, 3) is .Some
+    let easel: KeySelection<u64> = KeySelection.new()
+    easel.insert(key, 3)
+    clip.set_easing(easel, Easing.Step)?
+    assert clip.key(key, 3) is .Some
+    let changed = match clip.key(key, 3) { .Some(k) => k, .None => { assert false; return } }
+    assert changed.easing == Easing.Step
+    let removed: KeySelection<u64> = KeySelection.new()
+    removed.insert(key, 3)
+    removed.insert(key, 8)
+    clip.apply(AnimationEdit.RemoveKeys(removed))?
+    assert clip.key(key, 3) is .None && clip.key(key, 8) is .None
+    assert clip.key_count() == 1
+    // stretch phase scales keys and refuses a colliding shrink
+    let scaled = clip.apply(AnimationEdit.StretchPhase { phase: Phase.In, frames: 20 })?
+    assert scaled.is_empty()
+    assert clip.in_frames() == 20
+    assert clip.key(key, 20) is .Some
+    let tight = anim_clip_with_track(key, anim_linear_keys([(0u32, 0i64), (1u32, 1i64)]), 4, 0)?
+    assert try { let _ = tight.stretch_phase(Phase.In, 1)?; false }
+        catch { ClipError.RetimeCollision { min_len, .. } => min_len == 2, _ => false }
+    assert tight.in_frames() == 4
+    tight.stretch_phase(Phase.In, 8)?
+    assert tight.in_frames() == 8 && tight.key(key, 2) is .Some
+    let retime: KeySelection<u64> = KeySelection.new()
+    retime.insert(key, 2)
+    let retimed = tight.retime_selection(retime, 0, 4, 8)?
+    assert retimed.contains(key, 4)
+    assert try { let _ = tight.retime_selection(KeySelection.new<u64>(), 0, 0, 4)?; false }
+        catch { ClipError.ZeroSpan => true, _ => false }
+    let _ = clip.apply(AnimationEdit.SetPhaseFrames { phase: Phase.Out, frames: 7 })?
+    assert clip.out_frames() == 7
+    assert clip.apply(AnimationEdit.SetEasing { selection: KeySelection.new<u64>(), easing: Easing.Linear })?.len() == 0
+    assert round_half_up(1, 2) == 1 && round_half_up(5, 2) == 3 && round_half_up(-1, 2) == 0
+    assert stretch_frame(3, 4, 8) == 6
+    assert stretch_frame(3, 0, 8) == 0
+    assert retime_frame(4, 4, 4, 8, 10) == 4
+    assert retime_frame(8, 4, 4, 8, 2) == 2
+    let unknown: KeySelection<u64> = KeySelection.new()
+    unknown.insert(key, 9)
+    assert try { let _ = clip.remove_keys(unknown)?; false }
+        catch { ClipError.UnknownKey { .. } => true, _ => false }
+    assert clip.key_count() == 1
+}
+
+test "animation: built-in presets emit the documented keys" {
+    let geometry = PresetGeometry {
+        x: 10,
+        y: 20,
+        width: 100,
+        height: 50,
+        canvas_width: 1920,
+        canvas_height: 1080,
+    }
+    assert AnimationPreset.ALL.len == 8
+    assert AnimationPreset.from_id("fade") == .Some(AnimationPreset.Fade)
+    assert AnimationPreset.from_id("bogus") is .None
+    let fade = AnimationPreset.Fade.keys(Phase.In, 10, geometry)
+    assert fade.len() == 1 && fade[0].0 == Property.Opacity
+    assert fade[0].1.len() == 2
+    assert fade[0].1[0].value == Value.Scalar(0) && fade[0].1[1].value == Value.Scalar(255)
+    let from_left = AnimationPreset.SlideFromLeft.keys(Phase.In, 10, geometry)
+    assert from_left[0].1[0].value == Value.Scalar(-110)
+    let from_right = AnimationPreset.SlideFromRight.keys(Phase.In, 10, geometry)
+    assert from_right[0].1[0].value == Value.Scalar(1_910)
+    let pop = AnimationPreset.Pop.keys(Phase.In, 5, geometry)
+    assert pop.len() == 2 && pop[0].1[0].easing == Easing.BackOut
+    let wipe = AnimationPreset.Wipe.keys(Phase.Out, 0, geometry)
+    assert wipe.len() == 1 && wipe[0].1.len() == 1
+    assert wipe[0].1[0].value == Value.Scalar(100)
+    let drop_out = AnimationPreset.Drop.keys(Phase.Out, 10, geometry)
+    assert drop_out[0].0 == Property.PositionY
+    let drop_end = drop_out[0].1[1].value
+    assert drop_end == Value.Scalar(1_060)
+    let clip: Clip<u64> = Clip.new(anim_tb(freemix.types.FPS_25), 10, 10)?
+    clip.apply_preset(1u64, Phase.In, AnimationPreset.Fade, 10, geometry)?
+    assert clip.key_count() == 2
+    assert clip.sample(1u64, Property.Opacity, ClipState.In(ClipPosition.frame(5))) == .Some(Value.Scalar(127))
+}
+
+test "animation: snapping picks nearest landmark within threshold with tie breaks" {
+    let targets = SnapTargets.new()
+        .with_playhead(40)
+        .with_keys([10u32, 20u32, 30u32, 21u32])
+        .with_phase_bounds(100)
+    assert targets.snap(18, 2) == .Some(Snap { frame: 20, kind: SnapKind.Key })
+    assert targets.snap(19, 2) is .Some
+    let tie_targets = SnapTargets.new().with_playhead(10).with_keys([20u32])
+    let tie = tie_targets.snap(15, 5) ?? Snap { frame: 0, kind: SnapKind.Key }
+    assert tie.frame == 10 && tie.kind == SnapKind.Playhead
+    let nearest = targets.snap(24, 5) ?? Snap { frame: 0, kind: SnapKind.Key }
+    assert nearest.frame == 21
+    assert targets.snap(15, 5) == .Some(Snap { frame: 10, kind: SnapKind.Key })
+    assert targets.snap(15, 4) is .None
+    assert targets.snap(50, 3) is .None
+    assert targets.snap_frame(50, 3) == 50
+    assert targets.snap_frame(99, 2) == 100
+    assert targets.snap_frame(0, 1) == 0
+    let seconds = SnapTargets.new().with_whole_seconds(anim_tb(freemix.types.FPS_25), 75)
+    assert seconds.snap(25, 0) == .Some(Snap { frame: 25, kind: SnapKind.WholeSecond })
+    assert seconds.snap(50, 0) == .Some(Snap { frame: 50, kind: SnapKind.WholeSecond })
+    assert seconds.snap(24, 0) is .None
+    let ntsc = SnapTargets.new().with_whole_seconds(anim_tb(freemix.types.FPS_2997), 70)
+    assert ntsc.snap(30, 0) == .Some(Snap { frame: 30, kind: SnapKind.WholeSecond })
+    assert ntsc.snap(60, 0) == .Some(Snap { frame: 60, kind: SnapKind.WholeSecond })
+    assert ntsc.snap(59, 0) is .None
+}
+
+test "animation: motion capture, retiming, crop scaling, and apply" {
+    let tb25 = anim_tb(freemix.types.FPS_25)
+    let crop_key = TrackKey.new(1u64, Phase.In, Property.CropLeft)
+    let pos_key = TrackKey.new(1u64, Phase.In, Property.PositionX)
+    let crop_track = Track.new(crop_key, anim_linear_keys([(0u32, 100i64), (10u32, 0i64)]))
+    let pos_track = Track.new(pos_key, anim_linear_keys([(0u32, -50i64), (10u32, 0i64)]))
+    let tracks: Vec<Track<u64>> = []
+    tracks.push(crop_track)
+    tracks.push(pos_track)
+    let clip: Clip<u64> = Clip.from_tracks(tb25, 10, 5, tracks)?
+    let motion = PhaseMotion.capture(clip, 1u64, Phase.In, 400, 200)?
+    assert motion.frames() == 10
+    assert motion.width() == 400 && motion.height() == 200
+    assert motion.timebase().rate() == freemix.types.FPS_25
+    assert motion.properties().len() == 2
+    assert motion.frames_at(anim_tb(freemix.types.FPS_50)) == 20
+    let fitted = motion.fitted(20, 800, 400)?
+    assert fitted.len() == 2
+    let scaled_pos = fitted[0]
+    let scaled_crop = fitted[1]
+    assert scaled_pos.0 == Property.PositionX && scaled_pos.1[1].frame == 20
+    assert scaled_crop.0 == Property.CropLeft
+    assert scaled_crop.1[0].value == Value.Scalar(200)
+    assert scaled_crop.1[1].frame == 20
+    let target: Clip<u64> = Clip.new(tb25, 4, 0)?
+    let count = target.apply_motion(9u64, Phase.Out, motion, 20, 800, 400, |property: Property| -> bool { property == Property.CropLeft })?
+    assert count == 1
+    assert target.out_frames() == 20
+    assert target.sample(9u64, Property.CropLeft, ClipState.Out(ClipPosition.frame(0))) == .Some(Value.Scalar(200))
+    assert target.sample(9u64, Property.PositionX, ClipState.Out(ClipPosition.frame(0))) is .None
+    assert target.sample(9u64, Property.CropLeft, ClipState.Out(ClipPosition.frame(20))) == .Some(Value.Scalar(0))
+    let no_tracks: Clip<u64> = Clip.new(tb25, 10, 0)?
+    assert try { let _ = PhaseMotion.capture(no_tracks, 1u64, Phase.In, 10, 10)?; false }
+        catch { MotionError.Empty => true, _ => false }
+    assert try { let _ = PhaseMotion.capture(clip, 1u64, Phase.Out, 10, 10)?; false }
+        catch { MotionError.Empty => true, _ => false }
+    let mclip = motion.clip()
+    assert try { let _ = PhaseMotion.new(mclip, 0, 10)?; false }
+        catch { MotionError.ZeroReference => true, _ => false }
+}
+
+test "animation: trig is deterministic and exact at quarter turns" {
+    assert sin_cos_q30(0) == (0i64, TRIG_ONE)
+    assert sin_cos_q30(90_000) == (TRIG_ONE, 0i64)
+    assert sin_cos_q30(-90_000) == (-TRIG_ONE, 0i64)
+    assert sin_cos_q30(180_000) == (0i64, -TRIG_ONE)
+    assert sin_cos_q30(270_000) == (-TRIG_ONE, 0i64)
+    assert sin_cos_q30(360_000) == (0i64, TRIG_ONE)
+    assert sin_cos_q30(540_000) == (0i64, -TRIG_ONE)
+    let (s, c) = sin_cos_q30(45_000)
+        assert anim_abs_i64(s - 759_250_125) <= 2
+    assert anim_abs_i64(c - 759_250_125) <= 2
+    assert sin_cos_q30(-45_000).0 == -s
+    let (s2, c2) = sin_cos_q30(30_000)
+    assert anim_abs_i64(s2 - 536_870_912) <= 2
+    assert anim_abs_i64(c2 - 929_887_697) <= 2
+    assert FULL_TURN_MILLIDEGREES == 360_000
+}

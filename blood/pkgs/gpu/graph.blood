@@ -1,0 +1,801 @@
+/// Render-graph pass DAG with hazard ordering, automatic state barriers, transient lifetime
+/// analysis and deterministic slot aliasing. Ported from `crates/gpu/fm-gpu/src/graph.rs` and
+/// extended with barrier/lifetime compilation.
+namespace freemix.gpu
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct GpuGraphResourceId {
+    pub value: u64
+}
+
+pub fn GpuGraphResourceId.new(value: u64) -> GpuGraphResourceId fails { GpuGraphError } {
+    if value == 0u64 {
+        fail GpuGraphError.ZeroResourceId
+    }
+    GpuGraphResourceId { value }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct GpuPassId {
+    pub value: u64
+}
+
+pub fn GpuPassId.new(value: u64) -> GpuPassId fails { GpuGraphError } {
+    if value == 0u64 {
+        fail GpuGraphError.ZeroPassId
+    }
+    GpuPassId { value }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GpuResourceOrigin {
+    /// Must be written by an ordered pass before its first read.
+    Transient,
+    /// Is initialized before graph execution (starts in `ShaderRead`).
+    External,
+}
+
+@derive(Eq, Show)
+pub struct GpuGraphResource {
+    pub id: GpuGraphResourceId
+    pub label: str
+    pub origin: GpuResourceOrigin
+    pub kind: GpuResourceKind
+    pub byte_size: u64
+}
+
+pub fn GpuGraphResource.new(
+    id: GpuGraphResourceId,
+    label: str,
+    origin: GpuResourceOrigin,
+    kind: GpuResourceKind,
+    byte_size: u64,
+) -> GpuGraphResource {
+    GpuGraphResource { id, label: label.clone(), origin, kind, byte_size }
+}
+
+@derive(Eq, Show)
+pub struct GpuRenderPassDescriptor {
+    pub id: GpuPassId
+    pub label: str
+    pub reads: Vec<GpuGraphResourceId>
+    pub writes: Vec<GpuGraphResourceId>
+    pub dependencies: Vec<GpuPassId>
+}
+
+pub fn GpuRenderPassDescriptor.new(id: GpuPassId, label: str) -> GpuRenderPassDescriptor {
+    GpuRenderPassDescriptor {
+        id,
+        label: label.clone(),
+        reads: [],
+        writes: [],
+        dependencies: [],
+    }
+}
+
+pub fn GpuRenderPassDescriptor.with_read(p: GpuRenderPassDescriptor, resource: GpuGraphResourceId) -> GpuRenderPassDescriptor {
+    let reads = p.reads.clone()
+    reads.push(resource)
+    GpuRenderPassDescriptor {
+        id: p.id,
+        label: p.label.clone(),
+        reads,
+        writes: p.writes.clone(),
+        dependencies: p.dependencies.clone(),
+    }
+}
+
+pub fn GpuRenderPassDescriptor.with_write(p: GpuRenderPassDescriptor, resource: GpuGraphResourceId) -> GpuRenderPassDescriptor {
+    let writes = p.writes.clone()
+    writes.push(resource)
+    GpuRenderPassDescriptor {
+        id: p.id,
+        label: p.label.clone(),
+        reads: p.reads.clone(),
+        writes,
+        dependencies: p.dependencies.clone(),
+    }
+}
+
+pub fn GpuRenderPassDescriptor.with_dependency(p: GpuRenderPassDescriptor, pass: GpuPassId) -> GpuRenderPassDescriptor {
+    let deps = p.dependencies.clone()
+    deps.push(pass)
+    GpuRenderPassDescriptor {
+        id: p.id,
+        label: p.label.clone(),
+        reads: p.reads.clone(),
+        writes: p.writes.clone(),
+        dependencies: deps,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuResourceAccess {
+    Read,
+    Write,
+}
+
+@derive(Eq, Show)
+pub enum GpuGraphError {
+    ZeroResourceId,
+    ZeroPassId,
+    DuplicateResource { resource: GpuGraphResourceId }
+    DuplicatePass { pass: GpuPassId }
+    DuplicateResourceUse { pass: GpuPassId, resource: GpuGraphResourceId, access: GpuResourceAccess }
+    DuplicateDependency { pass: GpuPassId, dependency: GpuPassId }
+    UnknownResource { pass: GpuPassId, resource: GpuGraphResourceId }
+    UnknownDependency { pass: GpuPassId, dependency: GpuPassId }
+    ReadBeforeWrite { pass: GpuPassId, resource: GpuGraphResourceId }
+    IllegalTransition { pass: GpuPassId, resource: GpuGraphResourceId, from: GpuResourceState, to: GpuResourceState }
+    Cycle { passes: Vec<GpuPassId> }
+}
+
+pub fn GpuGraphError.text(e: GpuGraphError) -> str {
+    match e {
+        .ZeroResourceId => "graph resource id must be non-zero",
+        .ZeroPassId => "graph pass id must be non-zero",
+        .DuplicateResource { .. } => "graph resource id is duplicated",
+        .DuplicatePass { .. } => "graph pass id is duplicated",
+        .DuplicateResourceUse { .. } => "pass uses a resource more than once in the same access list",
+        .DuplicateDependency { .. } => "pass lists a duplicate dependency",
+        .UnknownResource { .. } => "pass references an unknown graph resource",
+        .UnknownDependency { .. } => "pass references an unknown dependency pass",
+        .ReadBeforeWrite { .. } => "transient resource was read before any pass wrote it",
+        .IllegalTransition { .. } => "render graph contains an illegal state transition",
+        .Cycle { .. } => "render graph has a dependency cycle",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuBarrier {
+    pub resource: GpuGraphResourceId
+    pub from_state: GpuResourceState
+    pub to_state: GpuResourceState
+}
+
+@derive(Eq, Show)
+pub struct GpuPassSchedule {
+    pub pass: GpuPassId
+    pub barriers: Vec<GpuBarrier>
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuTransientLifetime {
+    pub resource: GpuGraphResourceId
+    pub first_use: u64
+    pub last_use: u64
+    pub slot: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuTransientPlan {
+    pub resource: GpuGraphResourceId
+    pub slot: u64
+    pub byte_size: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuGraphStateEntry {
+    pub resource: GpuGraphResourceId
+    pub state: GpuResourceState
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuDependencyEdge {
+    pub from: GpuPassId
+    pub to: GpuPassId
+}
+
+@derive(Eq, Show)
+pub struct GpuCompiledGraph {
+    priv pass_order: Vec<GpuPassId>
+    priv schedules: Vec<GpuPassSchedule>
+    priv transients: Vec<GpuTransientPlan>
+    priv lifetimes: Vec<GpuTransientLifetime>
+    priv final_states: Vec<GpuGraphStateEntry>
+    priv slot_bytes: Vec<u64>
+}
+
+pub struct GpuRenderGraph {
+    priv resources: Vec<GpuGraphResource>
+    priv passes: Vec<GpuRenderPassDescriptor>
+}
+
+pub fn GpuRenderGraph.new() -> GpuRenderGraph {
+    GpuRenderGraph { resources: [], passes: [] }
+}
+
+pub fn GpuRenderGraph.resource_count(g: GpuRenderGraph) -> u64 { g.resources.len() }
+pub fn GpuRenderGraph.pass_count(g: GpuRenderGraph) -> u64 { g.passes.len() }
+
+pub fn GpuRenderGraph.resource(g: GpuRenderGraph, id: GpuGraphResourceId) -> Option<GpuGraphResource> {
+    for item in g.resources {
+        if item.id == id {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+pub fn GpuRenderGraph.pass(g: GpuRenderGraph, id: GpuPassId) -> Option<GpuRenderPassDescriptor> {
+    for item in g.passes {
+        if item.id == id {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+pub fn GpuRenderGraph.add_resource(mut g: GpuRenderGraph, resource: GpuGraphResource) -> () fails { GpuGraphError } {
+    if resource.id.value == 0u64 {
+        fail GpuGraphError.ZeroResourceId
+    }
+    for existing in g.resources {
+        if existing.id == resource.id {
+            fail GpuGraphError.DuplicateResource { resource: resource.id }
+        }
+    }
+    g.resources.push(resource.clone())
+    ()
+}
+
+pub fn GpuRenderGraph.add_pass(mut g: GpuRenderGraph, pass: GpuRenderPassDescriptor) -> () fails { GpuGraphError } {
+    if pass.id.value == 0u64 {
+        fail GpuGraphError.ZeroPassId
+    }
+    check_unique_resources(pass.id, pass.reads, .Read)?
+    check_unique_resources(pass.id, pass.writes, .Write)?
+    let seen_deps: Vec<GpuPassId> = []
+    for dep in pass.dependencies {
+        if contains_pass(seen_deps, dep) {
+            fail GpuGraphError.DuplicateDependency { pass: pass.id, dependency: dep }
+        }
+        seen_deps.push(dep)
+    }
+    for existing in g.passes {
+        if existing.id == pass.id {
+            fail GpuGraphError.DuplicatePass { pass: pass.id }
+        }
+    }
+    g.passes.push(pass.clone())
+    ()
+}
+
+pub fn GpuRenderGraph.compile(g: GpuRenderGraph) -> GpuCompiledGraph fails { GpuGraphError } {
+    // Validate references.
+    for pass in g.passes {
+        for resource in pass.reads {
+            if !graph_has_resource(g, resource) {
+                fail GpuGraphError.UnknownResource { pass: pass.id, resource }
+            }
+        }
+        for resource in pass.writes {
+            if !graph_has_resource(g, resource) {
+                fail GpuGraphError.UnknownResource { pass: pass.id, resource }
+            }
+        }
+        for dep in pass.dependencies {
+            if !graph_has_pass(g, dep) {
+                fail GpuGraphError.UnknownDependency { pass: pass.id, dependency: dep }
+            }
+        }
+    }
+
+    let sorted_ids = sorted_pass_ids(g)
+    let count = sorted_ids.len()
+
+    // Explicit dependencies plus implicit RAW/WAW/WAR hazards.
+    let edges: Vec<GpuDependencyEdge> = []
+    for pass in g.passes {
+        for dep in pass.dependencies {
+            add_edge_unique(mut edges, dep, pass.id)
+        }
+    }
+    for resource in g.resources {
+        let last_writer: u64 = 0u64
+        let readers: Vec<GpuPassId> = []
+        for id in sorted_ids {
+            let pid = GpuPassId { value: id }
+            let pass = match g.pass(pid) {
+                .Some(p) => p,
+                .None => continue,
+            }
+            let aliased_reads = contains_resource(pass.reads, resource.id)
+            let aliased_writes = contains_resource(pass.writes, resource.id)
+            if aliased_writes {
+                if last_writer != 0u64 && last_writer != pid.value {
+                    add_edge_unique(mut edges, GpuPassId { value: last_writer }, pid)
+                }
+                for reader in readers {
+                    if reader.value != pid.value {
+                        add_edge_unique(mut edges, reader, pid)
+                    }
+                }
+                readers.truncate(0u64)
+                last_writer = pid.value
+            } else if aliased_reads {
+                if last_writer != 0u64 && last_writer != pid.value {
+                    add_edge_unique(mut edges, GpuPassId { value: last_writer }, pid)
+                }
+                readers.push(pid)
+            }
+        }
+    }
+
+    // Deterministic Kahn topological sort: always choose the smallest ready pass id.
+    let emitted: Vec<GpuPassId> = []
+    let order: Vec<GpuPassId> = []
+    while emitted.len() < count {
+        let chosen: u64 = 0u64
+        let found = false
+        for id in sorted_ids {
+            let pid = GpuPassId { value: id }
+            if !contains_pass(emitted, pid) && dependencies_satisfied(edges, pid, emitted) {
+                if !found || id < chosen {
+                    chosen = id
+                    found = true
+                }
+            }
+        }
+        if !found { break }
+        let picked = GpuPassId { value: chosen }
+        emitted.push(picked)
+        order.push(picked)
+    }
+    if order.len() < count {
+        let witness: Vec<GpuPassId> = []
+        for id in sorted_ids {
+            let pid = GpuPassId { value: id }
+            if !contains_pass(emitted, pid) {
+                witness.push(pid)
+            }
+        }
+        fail GpuGraphError.Cycle { passes: witness }
+    }
+
+    // Validate that transient resources are only read after a prior write.
+    let initialized: Vec<GpuGraphResourceId> = []
+    for resource in g.resources {
+        if resource.origin is .External {
+            initialized.push(resource.id)
+        }
+    }
+    for pid in order {
+        let pass = match g.pass(pid) {
+            .Some(p) => p,
+            .None => fail GpuGraphError.UnknownDependency { pass: pid, dependency: pid },
+        }
+        for resource in pass.reads {
+            if !contains_resource(initialized, resource) {
+                fail GpuGraphError.ReadBeforeWrite { pass: pid, resource }
+            }
+        }
+        for resource in pass.writes {
+            if !contains_resource(initialized, resource) {
+                initialized.push(resource)
+            }
+        }
+    }
+
+    // Derive state barriers and final resource states.
+    let states: Vec<GpuGraphStateEntry> = []
+    for resource in g.resources {
+        let initial: GpuResourceState = if resource.origin is .External { .ShaderRead } else { .Undefined }
+        states.push(GpuGraphStateEntry { resource: resource.id, state: initial })
+    }
+    let schedules: Vec<GpuPassSchedule> = []
+    for pid in order {
+        let pass = match g.pass(pid) {
+            .Some(p) => p,
+            .None => fail GpuGraphError.UnknownDependency { pass: pid, dependency: pid },
+        }
+        let barriers: Vec<GpuBarrier> = []
+        for resource in pass.reads {
+            let from = state_of(states, resource) ?? .Undefined
+            if from != .ShaderRead {
+                if !from.can_transition(.ShaderRead) {
+                    fail GpuGraphError.IllegalTransition { pass: pid, resource, from, to: .ShaderRead }
+                }
+                barriers.push(GpuBarrier { resource, from_state: from, to_state: .ShaderRead })
+                set_state(mut states, resource, .ShaderRead)
+            }
+        }
+        for resource in pass.writes {
+            let from = state_of(states, resource) ?? .Undefined
+            if from != .RenderTarget {
+                if !from.can_transition(.RenderTarget) {
+                    fail GpuGraphError.IllegalTransition { pass: pid, resource, from, to: .RenderTarget }
+                }
+                barriers.push(GpuBarrier { resource, from_state: from, to_state: .RenderTarget })
+                set_state(mut states, resource, .RenderTarget)
+            }
+        }
+        schedules.push(GpuPassSchedule { pass: pid, barriers })
+    }
+
+    // Lifetime analysis and deterministic greedy slot aliasing for transient resources.
+    let lifetimes: Vec<GpuTransientLifetime> = compute_lifetimes(g, order)
+    let sorted_lifetimes = sort_lifetimes(lifetimes)
+    let assigned_lifetimes: Vec<GpuTransientLifetime> = []
+    let transients: Vec<GpuTransientPlan> = []
+    let slot_bytes: Vec<u64> = []
+    for current in sorted_lifetimes {
+        let slot: u64 = 0u64
+        while true {
+            let conflict = false
+            for other in assigned_lifetimes {
+                if other.slot == slot && intervals_overlap(current.first_use, current.last_use, other.first_use, other.last_use) {
+                    conflict = true
+                }
+            }
+            if !conflict { break }
+            slot += 1u64
+        }
+        let placed = GpuTransientLifetime {
+            resource: current.resource,
+            first_use: current.first_use,
+            last_use: current.last_use,
+            slot,
+        }
+        assigned_lifetimes.push(placed)
+        let bytes = resource_byte_size(g, current.resource)
+        while slot_bytes.len() <= slot {
+            slot_bytes.push(0u64)
+        }
+        if bytes > slot_bytes[slot] {
+            slot_bytes[slot] = bytes
+        }
+        transients.push(GpuTransientPlan { resource: current.resource, slot, byte_size: bytes })
+    }
+
+    let lifetimes_sorted = sort_lifetimes_by_resource_id(assigned_lifetimes)
+    let transients_sorted = sort_transients_by_resource_id(transients)
+    let final_states_sorted = sort_states_by_resource_id(states)
+
+    GpuCompiledGraph {
+        pass_order: order.clone(),
+        schedules,
+        transients: transients_sorted,
+        lifetimes: lifetimes_sorted,
+        final_states: final_states_sorted,
+        slot_bytes,
+    }
+}
+
+pub fn GpuCompiledGraph.pass_order(c: GpuCompiledGraph) -> Vec<GpuPassId> { c.pass_order.clone() }
+pub fn GpuCompiledGraph.schedules(c: GpuCompiledGraph) -> Vec<GpuPassSchedule> { c.schedules.clone() }
+pub fn GpuCompiledGraph.transient_plan(c: GpuCompiledGraph) -> Vec<GpuTransientPlan> { c.transients.clone() }
+pub fn GpuCompiledGraph.lifetimes(c: GpuCompiledGraph) -> Vec<GpuTransientLifetime> { c.lifetimes.clone() }
+pub fn GpuCompiledGraph.final_states(c: GpuCompiledGraph) -> Vec<GpuGraphStateEntry> { c.final_states.clone() }
+pub fn GpuCompiledGraph.slot_count(c: GpuCompiledGraph) -> u64 { c.slot_bytes.len() }
+
+pub fn GpuCompiledGraph.slot_byte_size(c: GpuCompiledGraph, slot: u64) -> u64 {
+    if slot >= c.slot_bytes.len() { 0u64 } else { c.slot_bytes[slot] }
+}
+
+pub fn GpuCompiledGraph.barriers_for(c: GpuCompiledGraph, pass: GpuPassId) -> Vec<GpuBarrier> {
+    for schedule in c.schedules {
+        if schedule.pass == pass {
+            return schedule.barriers.clone()
+        }
+    }
+    []
+}
+
+pub fn GpuCompiledGraph.slot_for(c: GpuCompiledGraph, resource: GpuGraphResourceId) -> Option<u64> {
+    for plan in c.transients {
+        if plan.resource == resource {
+            return .Some(plan.slot)
+        }
+    }
+    .None
+}
+
+pub fn GpuCompiledGraph.lifetime_for(c: GpuCompiledGraph, resource: GpuGraphResourceId) -> Option<GpuTransientLifetime> {
+    for life in c.lifetimes {
+        if life.resource == resource {
+            return .Some(life)
+        }
+    }
+    .None
+}
+
+pub fn GpuCompiledGraph.final_state(c: GpuCompiledGraph, resource: GpuGraphResourceId) -> Option<GpuResourceState> {
+    for entry in c.final_states {
+        if entry.resource == resource {
+            return .Some(entry.state)
+        }
+    }
+    .None
+}
+
+/// Validates that the compiled barrier schedule guarantees each pass's required states and that
+/// aliased transient slots never have overlapping live intervals.
+pub fn GpuCompiledGraph.verify_invariants(c: GpuCompiledGraph, g: GpuRenderGraph) -> bool {
+    let states: Vec<GpuGraphStateEntry> = []
+    for resource in g.resources {
+        let initial: GpuResourceState = if resource.origin is .External { .ShaderRead } else { .Undefined }
+        states.push(GpuGraphStateEntry { resource: resource.id, state: initial })
+    }
+    if c.schedules.len() != c.pass_order.len() {
+        return false
+    }
+    let index: u64 = 0u64
+    while index < c.schedules.len() {
+        let schedule = c.schedules[index]
+        let pid = c.pass_order[index]
+        if schedule.pass != pid { return false }
+        let pre_states: Vec<GpuGraphStateEntry> = states.clone()
+        let saw_shader_read: Vec<GpuGraphResourceId> = []
+        for barrier in schedule.barriers {
+            let current = state_of(states, barrier.resource) ?? .Undefined
+            if current != barrier.from_state { return false }
+            if !barrier.from_state.can_transition(barrier.to_state) { return false }
+            if barrier.to_state is .ShaderRead && !contains_resource(saw_shader_read, barrier.resource) {
+                saw_shader_read.push(barrier.resource)
+            }
+            set_state(mut states, barrier.resource, barrier.to_state)
+        }
+        match g.pass(pid) {
+            .None => return false,
+            .Some(pass) => {
+                for resource in pass.reads {
+                    let now = state_of(states, resource) ?? .Undefined
+                    let before = state_of(pre_states, resource) ?? .Undefined
+                    let ok = if now == .ShaderRead {
+                        true
+                    } else if now == .RenderTarget && contains_resource(pass.writes, resource) {
+                        before == .ShaderRead || contains_resource(saw_shader_read, resource)
+                    } else {
+                        false
+                    }
+                    if !ok { return false }
+                }
+                for resource in pass.writes {
+                    if (state_of(states, resource) ?? .Undefined) != .RenderTarget {
+                        return false
+                    }
+                }
+            },
+        }
+        index += 1u64
+    }
+    let i: u64 = 0u64
+    while i < c.lifetimes.len() {
+        let a = c.lifetimes[i]
+        let j = i + 1u64
+        while j < c.lifetimes.len() {
+            let b = c.lifetimes[j]
+            if a.slot == b.slot && intervals_overlap(a.first_use, a.last_use, b.first_use, b.last_use) {
+                return false
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    for plan in c.transients {
+        match c.lifetime_for(plan.resource) {
+            .Some(life) => if life.slot != plan.slot { return false },
+            .None => return false,
+        }
+    }
+    true
+}
+
+// --- internal compilation helpers ---
+
+priv fn graph_has_resource(g: GpuRenderGraph, id: GpuGraphResourceId) -> bool {
+    for item in g.resources {
+        if item.id == id { return true }
+    }
+    false
+}
+
+priv fn graph_has_pass(g: GpuRenderGraph, id: GpuPassId) -> bool {
+    for item in g.passes {
+        if item.id == id { return true }
+    }
+    false
+}
+
+priv fn check_unique_resources(pass: GpuPassId, resources: Vec<GpuGraphResourceId>, access: GpuResourceAccess) -> () fails { GpuGraphError } {
+    let seen: Vec<GpuGraphResourceId> = []
+    for resource in resources {
+        if contains_resource(seen, resource) {
+            fail GpuGraphError.DuplicateResourceUse { pass, resource, access }
+        }
+        seen.push(resource)
+    }
+    ()
+}
+
+priv fn contains_pass(items: Vec<GpuPassId>, needle: GpuPassId) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    false
+}
+
+priv fn contains_resource(items: Vec<GpuGraphResourceId>, needle: GpuGraphResourceId) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    false
+}
+
+priv fn sorted_pass_ids(g: GpuRenderGraph) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for pass in g.passes {
+        out.push(pass.id.value)
+    }
+    let i: u64 = 0u64
+    while i < out.len() {
+        let j: u64 = i + 1u64
+        while j < out.len() {
+            if out[j] < out[i] {
+                let tmp = out[i]
+                out[i] = out[j]
+                out[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn add_edge_unique(mut edges: Vec<GpuDependencyEdge>, from: GpuPassId, to: GpuPassId) {
+    if from == to {
+        edges.push(GpuDependencyEdge { from, to })
+        return
+    }
+    for edge in edges {
+        if edge.from == from && edge.to == to {
+            return
+        }
+    }
+    edges.push(GpuDependencyEdge { from, to })
+}
+
+priv fn dependencies_satisfied(edges: Vec<GpuDependencyEdge>, pid: GpuPassId, emitted: Vec<GpuPassId>) -> bool {
+    for edge in edges {
+        if edge.to == pid && !contains_pass(emitted, edge.from) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn state_of(states: Vec<GpuGraphStateEntry>, resource: GpuGraphResourceId) -> Option<GpuResourceState> {
+    for entry in states {
+        if entry.resource == resource { return .Some(entry.state) }
+    }
+    .None
+}
+
+priv fn set_state(mut states: Vec<GpuGraphStateEntry>, resource: GpuGraphResourceId, state: GpuResourceState) {
+    let i: u64 = 0u64
+    while i < states.len() {
+        if states[i].resource == resource {
+            states[i] = GpuGraphStateEntry { resource, state }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn compute_lifetimes(g: GpuRenderGraph, order: Vec<GpuPassId>) -> Vec<GpuTransientLifetime> {
+    let out: Vec<GpuTransientLifetime> = []
+    for resource in g.resources {
+        if !(resource.origin is .Transient) { continue }
+        let first: u64 = std.u64.MAX
+        let last: u64 = 0u64
+        let touched = false
+        let index: u64 = 0u64
+        while index < order.len() {
+            let pid = order[index]
+            match g.pass(pid) {
+                .Some(pass) => {
+                    let touches_reads = contains_resource(pass.reads, resource.id)
+                    let touches_writes = contains_resource(pass.writes, resource.id)
+                    if touches_reads || touches_writes {
+                        touched = true
+                        if index < first { first = index }
+                        if index > last { last = index }
+                    }
+                },
+                .None => (),
+            }
+            index += 1u64
+        }
+        if touched {
+            out.push(GpuTransientLifetime { resource: resource.id, first_use: first, last_use: last, slot: 0u64 })
+        }
+    }
+    out
+}
+
+priv fn intervals_overlap(a_first: u64, a_last: u64, b_first: u64, b_last: u64) -> bool {
+    !(a_last < b_first || b_last < a_first)
+}
+
+priv fn sort_lifetimes(items: Vec<GpuTransientLifetime>) -> Vec<GpuTransientLifetime> {
+    let out: Vec<GpuTransientLifetime> = items.clone()
+    let i: u64 = 0u64
+    while i < out.len() {
+        let j: u64 = i + 1u64
+        while j < out.len() {
+            let a = out[i]
+            let b = out[j]
+            let swap = b.first_use < a.first_use || (b.first_use == a.first_use && b.resource.value < a.resource.value)
+            if swap {
+                out[i] = b
+                out[j] = a
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn sort_lifetimes_by_resource_id(items: Vec<GpuTransientLifetime>) -> Vec<GpuTransientLifetime> {
+    let out: Vec<GpuTransientLifetime> = items.clone()
+    let i: u64 = 0u64
+    while i < out.len() {
+        let j: u64 = i + 1u64
+        while j < out.len() {
+            if out[j].resource.value < out[i].resource.value {
+                let tmp = out[i]
+                out[i] = out[j]
+                out[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn sort_transients_by_resource_id(items: Vec<GpuTransientPlan>) -> Vec<GpuTransientPlan> {
+    let out: Vec<GpuTransientPlan> = items.clone()
+    let i: u64 = 0u64
+    while i < out.len() {
+        let j: u64 = i + 1u64
+        while j < out.len() {
+            if out[j].resource.value < out[i].resource.value {
+                let tmp = out[i]
+                out[i] = out[j]
+                out[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn sort_states_by_resource_id(items: Vec<GpuGraphStateEntry>) -> Vec<GpuGraphStateEntry> {
+    let out: Vec<GpuGraphStateEntry> = items.clone()
+    let i: u64 = 0u64
+    while i < out.len() {
+        let j: u64 = i + 1u64
+        while j < out.len() {
+            if out[j].resource.value < out[i].resource.value {
+                let tmp = out[i]
+                out[i] = out[j]
+                out[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn resource_byte_size(g: GpuRenderGraph, id: GpuGraphResourceId) -> u64 {
+    match g.resource(id) {
+        .Some(resource) => resource.byte_size,
+        .None => 0u64,
+    }
+}

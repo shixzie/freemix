@@ -1,0 +1,341 @@
+namespace freemix.daemon_journal
+
+priv fn bounded_name(name: str) -> str {
+    if name.len <= MAX_DOCUMENT_NAME_BYTES {
+        return name.clone()
+    }
+    let cut = std.text.floor_char_boundary(name, MAX_DOCUMENT_NAME_BYTES)
+    name[0..cut].clone()
+}
+
+pub fn DocumentRegistry.new(capacity: u64) -> DocumentRegistry fails { JournalError } {
+    if capacity < 1 || capacity > MAX_RECENT_DOCUMENTS {
+        fail JournalError.InvalidCapacity { requested: capacity, max: MAX_RECENT_DOCUMENTS }
+    }
+    DocumentRegistry { capacity: capacity, next_id: 0, documents: Vec.new() }
+}
+
+pub fn DocumentRegistry.validate(reg: DocumentRegistry) -> () fails { JournalError } {
+    if reg.capacity < 1 || reg.capacity > MAX_RECENT_DOCUMENTS {
+        fail JournalError.InvalidCapacity { requested: reg.capacity, max: MAX_RECENT_DOCUMENTS }
+    }
+    let recent: u64 = 0
+    let highest: u64 = 0
+    for i in 0..reg.documents.len() {
+        let record = reg.documents[i].clone()
+        if record.id.value == 0 {
+            fail JournalError.InvalidDocument { detail: "document id must be nonzero" }
+        }
+        if record.path.len == 0 {
+            fail JournalError.InvalidDocument { detail: "document path is empty" }
+        }
+        if record.name.len > MAX_DOCUMENT_NAME_BYTES {
+            fail JournalError.InvalidDocument { detail: "document name is too long" }
+        }
+        if record.status is DocumentStatus.Recent {
+            recent += 1
+        }
+        if record.id.value > highest {
+            highest = record.id.value
+        }
+        for j in 0..i {
+            let other = reg.documents[j].clone()
+            if other.id == record.id {
+                fail JournalError.InvalidDocument { detail: "duplicate document id" }
+            }
+            if other.path == record.path {
+                fail JournalError.InvalidDocument { detail: "duplicate document path" }
+            }
+        }
+    }
+    if recent > reg.capacity {
+        fail JournalError.InvalidDocument { detail: "too many recent documents" }
+    }
+    if reg.next_id < highest {
+        fail JournalError.InvalidDocument { detail: "next id is behind the highest document id" }
+    }
+}
+
+priv fn DocumentRegistry.move_to_front(mut reg: DocumentRegistry, record: DocumentRecord) {
+    let id = record.id
+    let rebuilt: Vec<DocumentRecord> = Vec.new()
+    rebuilt.push(record.clone())
+    for i in 0..reg.documents.len() {
+        let item = reg.documents[i].clone()
+        if item.id != id {
+            rebuilt.push(item)
+        }
+    }
+    reg.documents = rebuilt
+}
+
+pub fn DocumentRegistry.find_index(reg: DocumentRegistry, id: DocumentId) -> Option<u64> {
+    for i in 0..reg.documents.len() {
+        if reg.documents[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn DocumentRegistry.find_by_path(reg: DocumentRegistry, path: str) -> Option<u64> {
+    for i in 0..reg.documents.len() {
+        if reg.documents[i].path == path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn DocumentRegistry.get(reg: DocumentRegistry, id: DocumentId) -> Option<DocumentRecord> {
+    match reg.find_index(id) {
+        .Some(index) => .Some(reg.documents[index].clone()),
+        .None => .None,
+    }
+}
+
+pub fn DocumentRegistry.lookup(reg: DocumentRegistry, path: str) -> Option<DocumentRecord> {
+    match reg.find_by_path(path) {
+        .Some(index) => .Some(reg.documents[index].clone()),
+        .None => .None,
+    }
+}
+
+pub fn DocumentRegistry.len(reg: DocumentRegistry) -> u64 {
+    reg.documents.len()
+}
+
+/// Opens (or re-opens) a project document at `path`, reusing its id when the
+/// path is already known. The document moves to the front of the registry.
+pub fn DocumentRegistry.open(
+    mut reg: DocumentRegistry,
+    path: str,
+    name: str,
+    now_ms: u64,
+) -> DocumentRecord fails { JournalError } {
+    if path.len == 0 {
+        fail JournalError.EmptyPath
+    }
+    let existing = reg.find_by_path(path)
+    let record = match existing {
+        .Some(index) => {
+            let old = reg.documents[index].clone()
+            let next_name = if name.len > 0 { bounded_name(name) } else { old.name.clone() }
+            DocumentRecord {
+                id: old.id,
+                path: path.clone(),
+                name: next_name,
+                opened_at_unix_ms: now_ms,
+                last_seen_unix_ms: now_ms,
+                dirty: old.dirty,
+                status: DocumentStatus.Open,
+            }
+        },
+        .None => {
+            if reg.next_id == std.u64.MAX {
+                fail JournalError.DocumentLimitReached
+            }
+            reg.next_id += 1
+            DocumentRecord {
+                id: DocumentId { value: reg.next_id },
+                path: path.clone(),
+                name: bounded_name(name),
+                opened_at_unix_ms: now_ms,
+                last_seen_unix_ms: now_ms,
+                dirty: false,
+                status: DocumentStatus.Open,
+            }
+        },
+    }
+    reg.move_to_front(record.clone())
+    let _ = reg.compact()
+    record
+}
+
+/// Registers a project document without opening it. Registering a known path
+/// returns the existing record unchanged (except for a non-empty new name).
+pub fn DocumentRegistry.register(
+    mut reg: DocumentRegistry,
+    path: str,
+    name: str,
+    now_ms: u64,
+) -> DocumentRecord fails { JournalError } {
+    if path.len == 0 {
+        fail JournalError.EmptyPath
+    }
+    match reg.find_by_path(path) {
+        .Some(index) => {
+            let old = reg.documents[index].clone()
+            let next_name = if name.len > 0 { bounded_name(name) } else { old.name.clone() }
+            DocumentRecord {
+                id: old.id,
+                path: old.path.clone(),
+                name: next_name,
+                opened_at_unix_ms: old.opened_at_unix_ms,
+                last_seen_unix_ms: old.last_seen_unix_ms,
+                dirty: old.dirty,
+                status: old.status,
+            }
+        },
+        .None => {
+            if reg.next_id == std.u64.MAX {
+                fail JournalError.DocumentLimitReached
+            }
+            reg.next_id += 1
+            let record = DocumentRecord {
+                id: DocumentId { value: reg.next_id },
+                path: path.clone(),
+                name: bounded_name(name),
+                opened_at_unix_ms: now_ms,
+                last_seen_unix_ms: now_ms,
+                dirty: false,
+                status: DocumentStatus.Registered,
+            }
+            reg.documents.push(record.clone())
+            record
+        },
+    }
+}
+
+/// Closes an open document, moving it into the bounded recent list.
+pub fn DocumentRegistry.close(
+    mut reg: DocumentRegistry,
+    id: DocumentId,
+    now_ms: u64,
+) -> DocumentRecord fails { JournalError } {
+    let index = match reg.find_index(id) {
+        .Some(index) => index,
+        .None => fail JournalError.UnknownDocument { id: id.value },
+    }
+    let old = reg.documents[index].clone()
+    let record = DocumentRecord {
+        id: old.id,
+        path: old.path.clone(),
+        name: old.name.clone(),
+        opened_at_unix_ms: old.opened_at_unix_ms,
+        last_seen_unix_ms: now_ms,
+        dirty: old.dirty,
+        status: DocumentStatus.Recent,
+    }
+    reg.move_to_front(record.clone())
+    let _ = reg.compact()
+    record
+}
+
+pub fn DocumentRegistry.mark_dirty(
+    mut reg: DocumentRegistry,
+    id: DocumentId,
+    dirty: bool,
+    now_ms: u64,
+) -> DocumentRecord fails { JournalError } {
+    let index = match reg.find_index(id) {
+        .Some(index) => index,
+        .None => fail JournalError.UnknownDocument { id: id.value },
+    }
+    let old = reg.documents[index].clone()
+    let record = DocumentRecord {
+        id: old.id,
+        path: old.path.clone(),
+        name: old.name.clone(),
+        opened_at_unix_ms: old.opened_at_unix_ms,
+        last_seen_unix_ms: now_ms,
+        dirty: dirty,
+        status: old.status,
+    }
+    reg.documents[index] = record.clone()
+    record
+}
+
+pub fn DocumentRegistry.touch(
+    mut reg: DocumentRegistry,
+    id: DocumentId,
+    now_ms: u64,
+) -> DocumentRecord fails { JournalError } {
+    let index = match reg.find_index(id) {
+        .Some(index) => index,
+        .None => fail JournalError.UnknownDocument { id: id.value },
+    }
+    let old = reg.documents[index].clone()
+    let record = DocumentRecord {
+        id: old.id,
+        path: old.path.clone(),
+        name: old.name.clone(),
+        opened_at_unix_ms: old.opened_at_unix_ms,
+        last_seen_unix_ms: now_ms,
+        dirty: old.dirty,
+        status: old.status,
+    }
+    reg.documents[index] = record.clone()
+    record
+}
+
+pub fn DocumentRegistry.remove(mut reg: DocumentRegistry, id: DocumentId) -> bool {
+    let kept: Vec<DocumentRecord> = Vec.new()
+    let removed: bool = false
+    for i in 0..reg.documents.len() {
+        let record = reg.documents[i].clone()
+        if record.id == id {
+            removed = true
+        } else {
+            kept.push(record)
+        }
+    }
+    reg.documents = kept
+    removed
+}
+
+/// Drops the oldest recent documents beyond the registry capacity, keeping
+/// open and registered records intact. Returns how many records were dropped.
+pub fn DocumentRegistry.compact(mut reg: DocumentRegistry) -> u64 {
+    let kept: Vec<DocumentRecord> = Vec.new()
+    let recent: u64 = 0
+    let removed: u64 = 0
+    for i in 0..reg.documents.len() {
+        let record = reg.documents[i].clone()
+        if record.status is DocumentStatus.Recent {
+            if recent < reg.capacity {
+                kept.push(record)
+                recent += 1
+            } else {
+                removed += 1
+            }
+        } else {
+            kept.push(record)
+        }
+    }
+    reg.documents = kept
+    removed
+}
+
+pub fn DocumentRegistry.open_documents(reg: DocumentRegistry) -> Vec<DocumentRecord> {
+    let out: Vec<DocumentRecord> = Vec.new()
+    for i in 0..reg.documents.len() {
+        let record = reg.documents[i].clone()
+        if record.status is DocumentStatus.Open {
+            out.push(record)
+        }
+    }
+    out
+}
+
+pub fn DocumentRegistry.recent_documents(reg: DocumentRegistry) -> Vec<DocumentRecord> {
+    let out: Vec<DocumentRecord> = Vec.new()
+    for i in 0..reg.documents.len() {
+        let record = reg.documents[i].clone()
+        if record.status is DocumentStatus.Recent {
+            out.push(record)
+        }
+    }
+    out
+}
+
+pub fn DocumentRegistry.registered_documents(reg: DocumentRegistry) -> Vec<DocumentRecord> {
+    let out: Vec<DocumentRecord> = Vec.new()
+    for i in 0..reg.documents.len() {
+        let record = reg.documents[i].clone()
+        if record.status is DocumentStatus.Registered {
+            out.push(record)
+        }
+    }
+    out
+}

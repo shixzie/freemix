@@ -1,0 +1,225 @@
+namespace freemix.video
+
+/// Maximum tightly packed RGBA8 buffer accepted by frame helpers (mirrors
+/// `ImageFrame::MAX_BUFFER_BYTES` in the Rust reference).
+pub const MAX_FRAME_BYTES: u64 = 512 * 1024 * 1024
+
+/// Full incoming weight for item transitions, in basis points.
+pub const FULL_ITEM_WEIGHT: u16 = 10_000
+
+/// Straight or premultiplied 8-bit RGBA pixel.
+@derive(Copy, Eq, Show, Default, Hash)
+pub struct Rgba8 {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+pub fn Rgba8.new(r: u8, g: u8, b: u8, a: u8) -> Rgba8 {
+    Rgba8 { r, g, b, a }
+}
+
+pub fn Rgba8.to_bytes(p: Rgba8) -> [u8; 4] {
+    [p.r, p.g, p.b, p.a]
+}
+
+pub fn Rgba8.from_bytes(bytes: [u8]) -> Option<Rgba8> {
+    if bytes.len() < 4 { return .None }
+    .Some(Rgba8 { r: bytes[0], g: bytes[1], b: bytes[2], a: bytes[3] })
+}
+
+pub fn Rgba8.is_premultiplied(p: Rgba8) -> bool {
+    p.r <= p.a && p.g <= p.a && p.b <= p.a
+}
+
+pub fn Rgba8.with_alpha(p: Rgba8, a: u8) -> Rgba8 {
+    Rgba8 { r: p.r, g: p.g, b: p.b, a }
+}
+
+pub fn Rgba8.transparent() -> Rgba8 {
+    Rgba8 { r: 0, g: 0, b: 0, a: 0 }
+}
+
+pub fn Rgba8.black_opaque() -> Rgba8 {
+    Rgba8 { r: 0, g: 0, b: 0, a: 255 }
+}
+
+pub fn Rgba8.white_opaque() -> Rgba8 {
+    Rgba8 { r: 255, g: 255, b: 255, a: 255 }
+}
+
+/// Failures shared by the video kernels, frame utilities, sequence helpers and
+/// still decode path. Variants mirror the Rust reference error names where one
+/// exists.
+@derive(Eq, Show)
+pub enum VideoError {
+    ZeroWidth,
+    ZeroHeight,
+    InvalidDimensions { width: u64, height: u64 },
+    LayoutOverflow,
+    StrideTooSmall { minimum: u64, actual: u64 },
+    BufferLengthMismatch { expected: u64, actual: u64 },
+    BufferTooLarge { required: u64, maximum: u64 },
+    ZeroDenominator,
+    NumeratorExceedsDenominator { numerator: u64, denominator: u64 },
+    WidthMismatch { left: u64, right: u64 },
+    HeightMismatch { left: u64, right: u64 },
+    StrideMismatch { left: u64, right: u64 },
+    ZeroScaleWidth,
+    ZeroScaleHeight,
+    CropZeroWidth,
+    CropZeroHeight,
+    CropBoundsOverflow,
+    CropOutOfBounds { frame_width: u64, frame_height: u64 },
+    NotPremultiplied { x: u64, y: u64 },
+    FormatMismatch { detail: str },
+    UnsupportedFormat { detail: str },
+    OddDimensions { width: u64, height: u64 },
+    InvalidDelay { requested: u64, maximum: u64 },
+    FrameTooLarge { required: u64, maximum: u64 },
+    FrameDurationTooLong { nanos: u64 },
+    SourceIndexNotIncreasing { previous: u64, actual: u64 },
+    SourcePtsNotIncreasing { previous: i64, actual: i64 },
+    BoundaryAlreadyPassed { requested: u64, last_received: u64 },
+    AlreadyFrozen { latched_index: u64 },
+    FreezeAlreadyPending { at_index: u64 },
+    NoPendingFreeze,
+    NotFrozen,
+    TimestampOverflow,
+    Pattern { detail: str },
+    Sequence { detail: str },
+    Decode { detail: str },
+    Encode { detail: str },
+    Limits { detail: str },
+    SvgUnsupported { detail: str },
+}
+
+/// Owned 8-bit pixel frame with explicit row stride. RGBA8 helpers expect a
+/// stride of at least `width * 4`; row padding beyond the visible pixels is
+/// preserved by copy/exact paths and ignored by resampling kernels.
+@derive(Eq, Show)
+pub struct FrameBuffer {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u64,
+    pub pixels: Vec<u8>,
+}
+
+pub fn FrameBuffer.packed(width: u32, height: u32) -> FrameBuffer fails { VideoError } {
+    let stride = checked_frame_layout(width, height, width.to_u64() * 4)?
+    FrameBuffer { width, height, stride, pixels: Vec.filled(stride * height.to_u64(), 0u8) }
+}
+
+pub fn FrameBuffer.from_packed(width: u32, height: u32, move pixels: Vec<u8>) -> FrameBuffer fails { VideoError } {
+    let stride = width.to_u64() * 4
+    FrameBuffer.from_strided(width, height, stride, move pixels)?
+}
+
+pub fn FrameBuffer.from_strided(
+    width: u32,
+    height: u32,
+    stride: u64,
+    move pixels: Vec<u8>,
+) -> FrameBuffer fails { VideoError } {
+    let checked = checked_frame_layout(width, height, stride)?
+    if pixels.len() != checked * height.to_u64() {
+        fail VideoError.BufferLengthMismatch {
+            expected: checked * height.to_u64(),
+            actual: pixels.len(),
+        }
+    }
+    FrameBuffer { width, height, stride: checked, pixels }
+}
+
+pub fn FrameBuffer.row_bytes(frame: FrameBuffer) -> u64 {
+    frame.width.to_u64() * 4
+}
+
+pub fn FrameBuffer.byte_len(frame: FrameBuffer) -> u64 {
+    frame.stride * frame.height.to_u64()
+}
+
+pub fn FrameBuffer.pixel(frame: FrameBuffer, x: u32, y: u32) -> Option<Rgba8> {
+    if x >= frame.width || y >= frame.height { return .None }
+    let at = y.to_u64() * frame.stride + x.to_u64() * 4
+    if at + 4 > frame.pixels.len() { return .None }
+    .Some(Rgba8 { r: frame.pixels[at], g: frame.pixels[at + 1], b: frame.pixels[at + 2], a: frame.pixels[at + 3] })
+}
+
+pub fn FrameBuffer.set_pixel(mut frame: FrameBuffer, x: u32, y: u32, color: Rgba8) {
+    if x >= frame.width || y >= frame.height { return }
+    let at = y.to_u64() * frame.stride + x.to_u64() * 4
+    if at + 4 > frame.pixels.len() { return }
+    frame.pixels[at] = color.r
+    frame.pixels[at + 1] = color.g
+    frame.pixels[at + 2] = color.b
+    frame.pixels[at + 3] = color.a
+}
+
+/// Creates a filled packed frame (straight RGBA values repeated).
+pub fn FrameBuffer.solid(width: u32, height: u32, color: Rgba8) -> FrameBuffer fails { VideoError } {
+    let packed = FrameBuffer.packed(width, height)?
+    let stride = packed.stride
+    let total = stride * height.to_u64()
+    let pixels: Vec<u8> = Vec.filled(total, 0u8)
+    let i: u64 = 0
+    while i < total {
+        let channel = i % 4
+        pixels[i] = if channel == 0 { color.r } else if channel == 1 { color.g } else if channel == 2 { color.b } else { color.a }
+        i += 1
+    }
+    FrameBuffer { width, height, stride, pixels }
+}
+
+pub fn FrameBuffer.to_rgba8_raw(frame: FrameBuffer, format: freemix.types.VideoFormat, pts_ns: i64, duration_ns: u64) -> freemix.types.RawVideo fails { VideoError } {
+    if frame.stride != frame.width.to_u64() * 4 {
+        fail VideoError.InvalidDimensions { width: frame.width.to_u64(), height: frame.height.to_u64() }
+    }
+    if format.dims.width != frame.width.to_u64() || format.dims.height != frame.height.to_u64() {
+        fail VideoError.InvalidDimensions { width: frame.width.to_u64(), height: frame.height.to_u64() }
+    }
+    freemix.types.RawVideo {
+        data: frame.pixels.clone(),
+        format,
+        pts_ns,
+        duration_ns,
+        keyframe: true,
+    }
+}
+
+/// Validates dimensions and returns the minimum tight stride.
+fn checked_frame_layout(width: u32, height: u32, minimum_stride: u64) -> u64 fails { VideoError } {
+    if width == 0 { fail VideoError.ZeroWidth }
+    if height == 0 { fail VideoError.ZeroHeight }
+    let row_bytes = width.to_u64() * 4
+    if minimum_stride < row_bytes {
+        fail VideoError.StrideTooSmall { minimum: row_bytes, actual: minimum_stride }
+    }
+    let total = minimum_stride * height.to_u64()
+    if total > MAX_FRAME_BYTES {
+        fail VideoError.BufferTooLarge { required: total, maximum: MAX_FRAME_BYTES }
+    }
+    minimum_stride
+}
+
+
+pub fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+pub fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 { if v < lo { lo } else if v > hi { hi } else { v } }
+pub fn min_i64(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+pub fn max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 { if v < lo { lo } else if v > hi { hi } else { v } }
+pub fn min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+pub fn max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+pub fn min_u16(a: u16, b: u16) -> u16 { if a < b { a } else { b } }
+
+/// Clamps a `u8`-producing integer expression like the Rust reference
+/// `clamp_u8` helper (without relying on traps for out-of-gamut values).
+pub fn clamp_u8_i64(value: i64) -> u8 {
+    if value <= 0 { 0u8 } else if value >= 255 { 255u8 } else { value.to_u8() }
+}
+
+pub fn clamp_u8_i32(value: i32) -> u8 {
+    clamp_u8_i64(value.to_i64())
+}

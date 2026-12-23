@@ -1,0 +1,353 @@
+namespace freemix.studio
+
+priv fn t_args_error(args: Vec<str>) -> Option<StudioArgsError> {
+    let result: Option<StudioArgsError> = try {
+        let _ = parse_studio_args(args)?
+        Option.None
+    } catch {
+        error => Option.Some(error.clone())
+    }
+    result
+}
+
+priv fn t_open(args: Vec<str>) -> StudioCommand fails { StudioArgsError } {
+    parse_studio_args(args)?
+}
+
+test "args: help and version are recognized as sole arguments" {
+    let help = parse_studio_args(["--help"])?
+    assert help.mode() == StudioMode.Help
+    let short = parse_studio_args(["-h"])?
+    assert short.mode() == StudioMode.Help
+    let version = parse_studio_args(["--version"])?
+    assert version.mode() == StudioMode.Version
+    let v = parse_studio_args(["-V"])?
+    assert v.mode() == StudioMode.Version
+    assert help_text().contains("freemix-studio --project")
+    assert version_text().contains("freemix-studio")
+    assert t_args_error(["--help", "--project"]) is .Some(.UnknownArgument { argument: "--help" })
+}
+
+test "args: socket address parser accepts ipv4 and bracketed ipv6" {
+    let v4 = StudioSocketAddr.parse("127.0.0.1:8080")?
+    assert v4.host == "127.0.0.1"
+    assert v4.port == 8080
+    assert v4.is_loopback()
+    assert v4.to_text() == "127.0.0.1:8080"
+    let v6 = StudioSocketAddr.parse("[::1]:9000")?
+    assert v6.host == "::1"
+    assert v6.port == 9000
+    assert v6.is_loopback()
+    assert v6.to_text() == "[::1]:9000"
+    assert StudioSocketAddr.parse_or_none("not-an-address") is .None
+    assert StudioSocketAddr.parse_or_none("256.0.0.1:80") is .None
+    assert StudioSocketAddr.parse_or_none("127.0.0.1:70000") is .None
+    assert StudioSocketAddr.parse_or_none("127.0.0.1") is .None
+    assert StudioSocketAddr.parse_or_none("127.0.0.1:") is .None
+    assert StudioSocketAddr.parse_or_none("01.0.0.1:80") is .None
+    assert StudioSocketAddr.parse_or_none("a.b.c.d:80") is .None
+    assert StudioSocketAddr.parse_or_none("[::1:80") is .None
+    assert StudioSocketAddr.parse_or_none("::1:80") is .None
+    match StudioSocketAddr.parse_or_none("[1:2:3:4:5:6:7:8]:80") {
+        .Some(addr) => assert addr.port == 80 && !addr.is_loopback(),
+        .None => assert false,
+    }
+    match StudioSocketAddr.parse_or_none("[fe80::1]:80") {
+        .Some(addr2) => assert !addr2.is_loopback(),
+        .None => assert false,
+    }
+    let any = StudioSocketAddr.parse("0.0.0.0:8443")?
+    assert !any.is_loopback()
+    assert any.has_nonzero_port()
+    let zero = StudioSocketAddr.parse("127.0.0.1:0")?
+    assert !zero.has_nonzero_port()
+    let other = StudioSocketAddr.parse("127.8.9.10:1")?
+    assert other.is_loopback()
+}
+
+test "args: supervised project defaults match studio args" {
+    let command = t_open(["--project", "show.freemix"])?
+    assert command.mode() == StudioMode.Open
+    let .Open(config) = command else { assert false; return }
+    assert config.client_id == "freemix-studio"
+    assert config.desired_role == freemix.protocol.Role.Operator
+    assert config.restart_policy.maximum_restarts == 3
+    assert config.transport == StudioTransport.Tcp
+    assert config.osc_listen is .None
+    assert config.ui.language is .None
+    assert config.ui.hour_cycle is .None
+    match config.connection {
+        .Supervised(supervised) => {
+            assert supervised.project_bundle == "show.freemix"
+            assert supervised.daemon_executable == "freemixd"
+            assert supervised.listen.host == "127.0.0.1"
+            assert supervised.listen.port == 0
+            assert supervised.web_listen is .None
+            assert supervised.live_lan_listen is .None
+            assert supervised.web.tls_files is .None
+            assert supervised.web.mdns_name is .None
+            assert !supervised.web.no_mdns
+        }
+        .Existing(_) => assert false,
+    }
+    assert config.connection is .Supervised(_)
+}
+
+test "args: diagnose defaults to viewer role and rejects osc listen" {
+    let command = t_open(["--project", "show.freemix", "--diagnose"])?
+    assert command.mode() == StudioMode.Diagnose
+    let .Diagnose(config) = command else { assert false; return }
+    assert config.desired_role == freemix.protocol.Role.Viewer
+    let admin = t_open(["--project", "show.freemix", "--diagnose", "--role", "admin"])?
+    let .Diagnose(admin_config) = admin else { assert false; return }
+    assert admin_config.desired_role == freemix.protocol.Role.Admin
+    let error = t_args_error(["--project", "show.freemix", "--diagnose", "--osc-listen", "127.0.0.1:9000"])
+    assert error is .Some(.OscUnavailableInDiagnose)
+}
+
+test "args: all roles, client id, restart count and interface flags parse" {
+    for role in ["viewer", "graphics", "audio", "replay", "operator", "admin"] {
+        let command = t_open(["--project", "show.freemix", "--role", role.clone(), "--client-id", "desk-2", "--max-restarts", "7"])?
+        let .Open(args) = command else { assert false; return }
+        assert args.desired_role.token() == role
+        assert args.client_id == "desk-2"
+        assert args.restart_policy.maximum_restarts == 7
+    }
+    let command = t_open(["--project", "show.freemix", "--lang", "es", "--clock", "12h"])?
+    let .Open(args) = command else { assert false; return }
+    assert args.ui.language is .Some(.Es)
+    assert args.ui.hour_cycle is .Some(.H12)
+    let command2 = t_open(["--project", "show.freemix", "--lang", "en", "--clock", "24h", "--max-restarts", "0"])?
+    let .Open(args2) = command2 else { assert false; return }
+    assert args2.ui.language is .Some(.En)
+    assert args2.ui.hour_cycle is .Some(.H23)
+    assert args2.restart_policy.maximum_restarts == 0
+}
+
+test "args: existing connect mode requires project id and validates addresses" {
+    let command = t_open(["--connect", "127.0.0.1:4000", "--project-id", "42", "--osc-listen", "127.0.0.1:9000"])?
+    let .Open(args) = command else { assert false; return }
+    assert args.transport == StudioTransport.Tcp
+    assert args.osc_listen is .Some(osc) && osc.port == 9000
+    match args.connection {
+        .Existing(existing) => {
+            assert existing.address.port == 4000
+            assert existing.expected_project_id.value == 42
+        }
+        .Supervised(_) => assert false,
+    }
+    assert t_args_error(["--connect", "127.0.0.1:4000"]) is .Some(.MissingRequired { option: "--project-id" })
+    assert t_args_error(["--connect", "127.0.0.1:4000", "--project-id", "0"]) is .Some(.InvalidProjectId { .. })
+    assert t_args_error(["--connect", "127.0.0.1:4000", "--project-id", "nope"]) is .Some(.InvalidProjectId { .. })
+    assert t_args_error(["--connect", "127.0.0.1:4000", "--project-id", "42", "--daemon", "x"]) is .Some(.SupervisedOnly { option: "--daemon" })
+    assert t_args_error(["--connect", "127.0.0.1:4000", "--project-id", "42", "--listen", "127.0.0.1:0"]) is .Some(.SupervisedOnly { option: "--listen" })
+    assert t_args_error(["--connect", "127.0.0.1:4000", "--project-id", "42", "--web-listen", "0.0.0.0:8443"]) is .Some(.SupervisedOnly { option: "--web-listen" })
+    assert t_args_error(["--connect", "127.0.0.1:4000", "--project-id", "42", "--live-lan-listen", "0.0.0.0:8090"]) is .Some(.SupervisedOnly { option: "--live-lan-listen" })
+    assert t_args_error(["--project", "show.freemix", "--project-id", "42"]) is .Some(.ExistingOnly { option: "--project-id" })
+    assert t_args_error(["--project", "show.freemix", "--connect", "127.0.0.1:4000", "--project-id", "42"]) is .Some(.ConflictingModes)
+    assert t_args_error([]) is .Some(.MissingRequired { option: "--project or --connect" })
+}
+
+test "args: web connect uses websocket transport and loopback nonzero port" {
+    let command = t_open(["--web-connect", "127.0.0.1:8443", "--project-id", "9"])?
+    let .Open(args) = command else { assert false; return }
+    assert args.transport == StudioTransport.WebSocket
+    match args.connection {
+        .Existing(existing) => {
+            assert existing.address.port == 8443
+            assert existing.expected_project_id.value == 9
+        }
+        .Supervised(_) => assert false,
+    }
+    assert t_args_error(["--web-connect", "0.0.0.0:8443", "--project-id", "9"]) is .Some(.InvalidWebConnect { .. })
+    assert t_args_error(["--web-connect", "127.0.0.1:0", "--project-id", "9"]) is .Some(.InvalidWebConnect { .. })
+    assert t_args_error(["--web-connect", "127.0.0.1:8443"]) is .Some(.MissingRequired { option: "--project-id" })
+    assert t_args_error(["--web-connect", "127.0.0.1:8443", "--project", "show.freemix", "--project-id", "9"]) is .Some(.WebConnectConflicting)
+    assert t_args_error(["--web-connect", "127.0.0.1:8443", "--connect", "127.0.0.1:1", "--project-id", "9"]) is .Some(.WebConnectConflicting)
+    assert t_args_error(["--web-connect", "127.0.0.1:8443", "--daemon", "freemixd", "--project-id", "9"]) is .Some(.WebConnectConflicting)
+    assert t_args_error(["--web-connect", "127.0.0.1:8443", "--listen", "127.0.0.1:0", "--project-id", "9"]) is .Some(.WebConnectConflicting)
+}
+
+test "args: supervised listen must be loopback and osc listen loopback nonzero" {
+    assert t_args_error(["--project", "show.freemix", "--listen", "0.0.0.0:9000"]) is .Some(.NonLoopbackListen { .. })
+    let command = t_open(["--project", "show.freemix", "--listen", "127.0.0.1:9123"])?
+    let .Open(args) = command else { assert false; return }
+    match args.connection {
+        .Supervised(supervised) => assert supervised.listen.port == 9123
+        .Existing(_) => assert false,
+    }
+    assert t_args_error(["--project", "show.freemix", "--osc-listen", "0.0.0.0:9000"]) is .Some(.InvalidOscListen { .. })
+    assert t_args_error(["--project", "show.freemix", "--osc-listen", "127.0.0.1:0"]) is .Some(.InvalidOscListen { .. })
+}
+
+test "args: web gateway options attach to supervised daemon arguments" {
+    let command = t_open([
+        "--project", "show.freemix",
+        "--web-listen", "0.0.0.0:8443",
+        "--web-tls-cert", "own.pem",
+        "--web-tls-key", "own-key.pem",
+        "--web-mdns-name", "studio-a",
+        "--live-lan-listen", "0.0.0.0:8090",
+    ])?
+    let .Open(args) = command else { assert false; return }
+    let .Supervised(supervised) = args.connection else { assert false; return }
+    let .Some(web) = supervised.web_listen else { assert false; return }
+    assert web.port == 8443
+    let .Some(lan) = supervised.live_lan_listen else { assert false; return }
+    assert lan.port == 8090
+    let .Some(files) = supervised.web.tls_files else { assert false; return }
+    assert files.cert == "own.pem" && files.key == "own-key.pem"
+    assert supervised.web.mdns_name is .Some("studio-a")
+    let argv = studio_daemon_arguments(supervised)
+    assert argv.len() == 16
+    assert argv[0] == "serve"
+    assert argv[1] == "show.freemix"
+    assert argv[2] == "--listen"
+    assert argv[3] == "127.0.0.1:0"
+    assert argv[4] == "--display-presenter-if-available"
+    assert argv[5] == "--native-media"
+    assert argv[6] == "--live-lan-listen"
+    assert argv[7] == "0.0.0.0:8090"
+    assert argv[8] == "--web-listen"
+    assert argv[9] == "0.0.0.0:8443"
+    assert argv[10] == "--web-tls-cert"
+    assert argv[11] == "own.pem"
+    assert argv[12] == "--web-tls-key"
+    assert argv[13] == "own-key.pem"
+    assert argv[14] == "--web-mdns-name"
+    assert argv[15] == "studio-a"
+}
+
+test "args: local CA and no-web-mdns daemon flags" {
+    let command = t_open(["--project", "show.freemix", "--web-listen", "0.0.0.0:8443", "--no-web-mdns"])?
+    let .Open(args) = command else { assert false; return }
+    let .Supervised(supervised) = args.connection else { assert false; return }
+    let argv = studio_daemon_arguments(supervised)
+    assert argv.len() == 9
+    assert argv[argv.len() - 3] == "0.0.0.0:8443"
+    assert argv[argv.len() - 2] == "--web-tls"
+    assert argv[argv.len() - 1] == "--no-web-mdns"
+    let plain = t_open(["--project", "show.freemix"])?
+    let .Open(plain_args) = plain else { assert false; return }
+    let .Supervised(plain_supervised) = plain_args.connection else { assert false; return }
+    let plain_argv = studio_daemon_arguments(plain_supervised)
+    assert plain_argv.len() == 5
+    assert plain_argv[4] == "--display-presenter-if-available"
+    assert !plain_argv.contains("--web-listen")
+}
+
+test "args: web gateway option inconsistencies are rejected" {
+    assert t_args_error(["--project", "show.freemix", "--web-tls-cert", "c.pem"]) is .Some(.WebListenOnly { option: "--web-tls-cert" })
+    assert t_args_error(["--project", "show.freemix", "--web-tls-key", "k.pem"]) is .Some(.WebListenOnly { option: "--web-tls-key" })
+    assert t_args_error(["--project", "show.freemix", "--web-mdns-name", "a"]) is .Some(.WebListenOnly { option: "--web-mdns-name" })
+    assert t_args_error(["--project", "show.freemix", "--no-web-mdns"]) is .Some(.WebListenOnly { option: "--no-web-mdns" })
+    assert t_args_error(["--project", "show.freemix", "--web-listen", "0.0.0.0:8443", "--web-tls-cert", "c.pem"]) is .Some(.WebTlsIncomplete)
+    assert t_args_error(["--project", "show.freemix", "--web-listen", "0.0.0.0:8443", "--web-tls-key", "k.pem"]) is .Some(.WebTlsIncomplete)
+    assert t_args_error(["--project", "show.freemix", "--web-listen", "0.0.0.0:8443", "--web-mdns-name", "a", "--no-web-mdns"]) is .Some(.WebMdnsConflicting)
+}
+
+test "args: malformed options produce typed errors with messages" {
+    assert t_args_error(["--bogus"]) is .Some(.UnknownArgument { argument: "--bogus" })
+    assert t_args_error(["--project"]) is .Some(.MissingValue { option: "--project" })
+    assert t_args_error(["--project", "   "]) is .Some(.BlankValue { option: "--project" })
+    assert t_args_error(["--project", "show.freemix", "--project", "other"]) is .Some(.DuplicateOption { option: "--project" })
+    assert t_args_error(["--project", "show.freemix", "--diagnose", "--diagnose"]) is .Some(.DuplicateOption { option: "--diagnose" })
+    assert t_args_error(["--project", "show.freemix", "--role", "director"]) is .Some(.InvalidRole { .. })
+    assert t_args_error(["--project", "show.freemix", "--lang", "fr"]) is .Some(.InvalidLanguage { .. })
+    assert t_args_error(["--project", "show.freemix", "--clock", "13h"]) is .Some(.InvalidClock { .. })
+    assert t_args_error(["--project", "show.freemix", "--max-restarts", "256"]) is .Some(.InvalidRestartCount { .. })
+    assert t_args_error(["--project", "show.freemix", "--max-restarts", "x"]) is .Some(.InvalidRestartCount { .. })
+    assert t_args_error(["--project", "show.freemix", "--client-id", " "]) is .Some(.BlankValue { option: "--client-id" })
+    assert t_args_error(["--project", "show.freemix", "--listen", "bad"]) is .Some(.InvalidAddress { option: "--listen", .. })
+    let message = StudioArgsError.message(StudioArgsError.ConflictingModes)
+    assert message.contains("--project") && message.contains("--connect")
+    assert StudioArgsError.message(StudioArgsError.UnknownArgument { argument: "x".clone() }).contains("x")
+}
+
+test "args: worker config maps args to runtime modes" {
+    let .Open(supervised_args) = t_open(["--project", "show.freemix", "--listen", "127.0.0.1:9200", "--max-restarts", "5"])? else { assert false; return }
+    let config = StudioWorkerConfig.from_args(supervised_args)
+    assert config.mode == StudioRuntimeMode.LocalSupervised
+    assert config.endpoint == "127.0.0.1:9200"
+    assert config.project_id.value == 0
+    assert config.restart_policy.maximum_restarts == 5
+    assert config.supervised.project_bundle == "show.freemix"
+    let .Open(existing_args) = t_open(["--connect", "127.0.0.1:4000", "--project-id", "42"])? else { assert false; return }
+    let remote = StudioWorkerConfig.from_args(existing_args)
+    assert remote.mode == StudioRuntimeMode.ConnectRemote
+    assert remote.endpoint == "127.0.0.1:4000"
+    assert remote.project_id.value == 42
+    let .Open(ws_args) = t_open(["--web-connect", "127.0.0.1:8443", "--project-id", "9"])? else { assert false; return }
+    let ws = StudioWorkerConfig.from_args(ws_args)
+    assert ws.mode == StudioRuntimeMode.ConnectRemote
+    assert ws.endpoint == "ws://127.0.0.1:8443"
+    assert ws.transport == StudioTransport.WebSocket
+}
+
+test "args: valid argument property" (seed: u64, mut t: std.Tape) {
+    let roles = ["viewer", "graphics", "audio", "replay", "operator", "admin"]
+    for _ in 0..64 {
+        let mode_pick = t.uint_span(0, 2)
+        let port = t.uint_span(1, 65535)
+        let project_id = t.uint_span(1, 100000)
+        let pid_text = "${project_id}"
+        let role_index = t.uint_span(0, roles.len() - 1)
+        let role_text = roles[role_index]
+        let args: Vec<str> = Vec.new()
+        if mode_pick == 0 {
+            args.push("--project".clone())
+            args.push("show.freemix".clone())
+            args.push("--listen".clone())
+            args.push("127.0.0.1:${port}".clone())
+            args.push("--role".clone())
+            args.push(role_text.clone())
+        } else if mode_pick == 1 {
+            args.push("--web-connect".clone())
+            args.push("127.0.0.1:${port}".clone())
+            args.push("--project-id".clone())
+            args.push(pid_text.clone())
+            args.push("--role".clone())
+            args.push(role_text.clone())
+        } else {
+            args.push("--connect".clone())
+            args.push("127.0.0.1:${port}".clone())
+            args.push("--project-id".clone())
+            args.push(pid_text.clone())
+            args.push("--role".clone())
+            args.push(role_text.clone())
+            args.push("--max-restarts".clone())
+            args.push("2".clone())
+        }
+        let parsed: Option<StudioCommand> = try {
+            .Some(parse_studio_args(args.clone())?)
+        } catch {
+            _ => .None
+        }
+        match parsed {
+            .Some(command) => match command {
+                .Open(value) => {
+                    assert value.desired_role.token() == role_text
+                    assert value.restart_policy.maximum_restarts <= 255
+                    match value.connection {
+                        .Supervised(config) => assert config.listen.is_loopback(),
+                        .Existing(config) => assert config.expected_project_id.value > 0 && config.address.is_loopback(),
+                    }
+                }
+                .Diagnose(_) | .Help | .Version => assert false,
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "args: unknown options property always fail typed" (seed: u64, mut t: std.Tape) {
+    for _ in 0..32 {
+        let n = t.uint_span(1, 5000)
+        let text = "--unknown-${n}"
+        let error = t_args_error([text.clone()])
+        match error {
+            .Some(.UnknownArgument { argument }) => assert argument == text,
+            _ => assert false,
+        }
+    }
+}

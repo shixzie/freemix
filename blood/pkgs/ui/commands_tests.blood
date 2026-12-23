@@ -1,0 +1,290 @@
+namespace freemix.ui
+
+priv fn cmd_cut(next_id: u64, seed: u64) -> freemix.protocol.CommandMessage {
+    build_command(freemix.protocol.CommandPayload.Cut, next_id, seed)
+}
+
+priv fn cmd_preview(input: u64, next_id: u64) -> freemix.protocol.CommandMessage {
+    build_command(
+        freemix.protocol.CommandPayload.SelectPreview { input: wire_input(input_from_u64(input)) },
+        next_id,
+        next_id,
+    )
+}
+
+priv fn accepted_result(id: str, revision: u64) -> freemix.protocol.CommandResult {
+    freemix.protocol.CommandResult.Accepted { id: id.clone(), revision, scheduled_frame: .None }
+}
+
+priv fn rejected_result(id: str, retryable: bool) -> freemix.protocol.CommandResult {
+    freemix.protocol.CommandResult.Rejected {
+        id: id.clone(),
+        code: "deadline_exceeded",
+        message: "too slow",
+        fields: [],
+        current_revision: 4,
+        retryable,
+        reason: .Some(freemix.protocol.RefusalCode.DeadlineExceeded),
+    }
+}
+
+test "build_command encodes cleanly with current protocol version" {
+    let cmd = build_command(freemix.protocol.CommandPayload.Cut, 7, 11)
+    assert cmd.protocol == freemix.protocol.CURRENT_PROTOCOL_VERSION
+    assert cmd.id == "cmd-7"
+    assert cmd.idempotency_key == "cmd-7-11"
+    let encoded = std.json.encode(cmd.clone())
+    let decoded = std.json.decode<freemix.protocol.CommandMessage>(encoded)?
+    assert decoded == cmd
+    let valid = try {
+        let _ = freemix.protocol.CommandMessage.validate(decoded)?
+        true
+    } catch {
+        _ => false
+    }
+    assert valid
+}
+
+test "command tracker queues, sends in order, and rejects duplicate ids and keys" {
+    let tracker = CommandTracker.new(2)
+    let (tracker, command) = CommandTracker.queue(
+        tracker,
+        freemix.protocol.CommandPayload.Cut,
+        .Some(OptimisticChange.DesiredPreview(input_from_u64(3))),
+    )?
+    assert command.id == "cmd-1"
+    assert tracker.entries.len() == 1
+    let duplicate = CommandTracker.track(tracker.clone(), command.clone(), .None)
+    assert duplicate is .Err(.DuplicateId)
+    let same_key = freemix.protocol.CommandMessage { id: "other".clone(), ..command.clone() }
+    let key_refused = CommandTracker.track(tracker.clone(), same_key, .None)
+    assert key_refused is .Err(.DuplicateIdempotencyKey)
+    let (tracker2, command2) = CommandTracker.queue(tracker.clone(), freemix.protocol.CommandPayload.Cut, .None)?
+    let full = CommandTracker.queue(tracker2.clone(), freemix.protocol.CommandPayload.Cut, .None)
+    assert full is .Err(.QueueFull)
+    let (sent, first) = CommandTracker.send_next(tracker2.clone())
+    assert first is .Some(_)
+    match first {
+        .Some(msg) => assert msg.id == command.id,
+        .None => assert false,
+    }
+    let first_entry = sent.entries[0].clone()
+    assert first_entry.phase is .InFlight
+    assert first_entry.attempts == 1
+    let (sent2, second) = CommandTracker.send_next(sent)
+    assert second is .Some(_)
+    match second {
+        .Some(msg) => assert msg.id == command2.id,
+        .None => assert false,
+    }
+    let (done, none) = CommandTracker.send_next(sent2)
+    assert none is .None
+    assert done.entries.len() == 2
+}
+
+test "accepted command awaits its durable event and reconciles through revision" {
+    let (tracker, command) = CommandTracker.queue(CommandTracker.new(4), freemix.protocol.CommandPayload.Cut, .None)?
+    let (tracker, sent) = CommandTracker.send_next(tracker)
+    assert sent is .Some(_)
+    let (tracker, outcome) = CommandTracker.apply_result(tracker, accepted_result(command.id, 5))
+    match outcome {
+        .Accepted { awaiting_event, revision, .. } => {
+            assert awaiting_event
+            assert revision == 5
+        }
+        _ => assert false,
+    }
+    assert tracker.entries[0].phase is .AwaitingEvent { accepted_revision: 5 }
+    let (unchanged, reconciled_none) = CommandTracker.reconcile_revision(tracker.clone(), 4)
+    assert reconciled_none.len() == 0
+    assert unchanged.entries.len() == 1
+    let (reconciled, ids) = CommandTracker.reconcile_revision(tracker.clone(), 5)
+    assert ids.len() == 1
+    assert ids[0] == command.id
+    assert reconciled.entries.len() == 0
+    let (_, dup) = CommandTracker.apply_result(reconciled.clone(), accepted_result(command.id, 5))
+    match dup {
+        .DuplicateIgnored { id } => assert id == command.id,
+        _ => assert false,
+    }
+}
+
+test "accepted command already covered by known revision completes immediately" {
+    let (tracker, command) = CommandTracker.queue(CommandTracker.new(4), freemix.protocol.CommandPayload.Cut, .None)?
+    let (tracker, _sent) = CommandTracker.send_next(tracker)
+    let empty = CommandTracker.new(4)
+    let known = CommandTracker { known_revision: 9, ..empty }
+    let (tracker2, command2) = CommandTracker.queue(known, freemix.protocol.CommandPayload.Cut, .None)?
+    let (tracker2, _sent2) = CommandTracker.send_next(tracker2)
+    let (tracker2, outcome) = CommandTracker.apply_result(tracker2, accepted_result(command2.id, 8))
+    match outcome {
+        .Accepted { awaiting_event, .. } => assert !awaiting_event,
+        _ => assert false,
+    }
+    assert tracker2.entries.len() == 0
+    let _ = (tracker, command);
+}
+
+test "rejected command removes the entry, rolls back optimistic state and records reason" {
+    let (tracker, command) = CommandTracker.queue(
+        CommandTracker.new(4),
+        freemix.protocol.CommandPayload.Cut,
+        .Some(OptimisticChange.OverlayActive {
+            channel: 2,
+            source: .Some(input_from_u64(5)),
+            active: true,
+        }),
+    )?
+    let (tracker, _sent) = CommandTracker.send_next(tracker)
+    let (tracker, outcome) = CommandTracker.apply_result(tracker, rejected_result(command.id, true))
+    match outcome {
+        .Rejected { record, rolled_back } => {
+            assert record.code == "deadline_exceeded"
+            assert record.retryable
+            assert record.reason == .Some(freemix.protocol.RefusalCode.DeadlineExceeded)
+            match rolled_back {
+                .Some(.OverlayActive { channel, active, .. }) => {
+                    assert channel == 2
+                    assert active
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    assert tracker.entries.len() == 0
+    assert tracker.last_rejection is .Some(_)
+    let (tracker, retried) = CommandTracker.retry_last(tracker)
+    match retried {
+        .Some(message) => {
+            assert message.id == "cmd-2"
+            assert message.idempotency_key == "cmd-1-1"
+        }
+        .None => assert false,
+    }
+    assert tracker.entries.len() == 1
+    assert tracker.entries[0].phase is .Queued
+}
+
+test "non-retryable rejection has no retry and unknown result is reported" {
+    let (tracker, command) = CommandTracker.queue(CommandTracker.new(4), freemix.protocol.CommandPayload.Cut, .None)?
+    let (tracker, _) = CommandTracker.send_next(tracker)
+    let (tracker, _) = CommandTracker.apply_result(tracker, rejected_result(command.id, false))
+    let (tracker, retried) = CommandTracker.retry_last(tracker)
+    assert retried is .None
+    let (_, unknown) = CommandTracker.apply_result(tracker, accepted_result("cmd-99", 1))
+    match unknown {
+        .Unknown { id } => assert id == "cmd-99",
+        _ => assert false,
+    }
+}
+
+test "expired in-flight command times out and rolls back optimistic state" {
+    let (tracker, command) = CommandTracker.queue(
+        CommandTracker.new(4),
+        freemix.protocol.CommandPayload.Cut,
+        .Some(OptimisticChange.DesiredPreview(input_from_u64(8))),
+    )?
+    // Inject a finite deadline for the timeout test.
+    let entries: Vec<CommandEntry> = Vec.with_capacity(1)
+    entries.push(CommandEntry { deadline_ms: .Some(1_000), ..command_entry(tracker.entries[0].clone()) })
+    let timed = CommandTracker { entries, ..tracker.clone() }
+    let (timed, _) = CommandTracker.send_next(timed)
+    let (still, before) = CommandTracker.tick_timeouts(timed.clone(), 1_000)
+    assert before.len() == 0
+    assert still.entries.len() == 1
+    let (timed, after) = CommandTracker.tick_timeouts(timed, 1_001)
+    assert after.len() == 1
+    assert after[0].id == command.id
+    assert after[0].retryable
+    assert after[0].rolled_back is .Some(_)
+    assert timed.entries.len() == 0
+    let (timed, retried) = CommandTracker.retry_last(timed)
+    assert retried is .Some(_)
+    assert timed.entries.len() == 1
+}
+
+priv fn command_entry(entry: CommandEntry) -> CommandEntry {
+    CommandEntry {
+        id: entry.id.clone(),
+        idempotency_key: entry.idempotency_key.clone(),
+        token: entry.token.clone(),
+        payload: entry.payload.clone(),
+        expected_revision: entry.expected_revision,
+        deadline_ms: entry.deadline_ms,
+        phase: entry.phase,
+        optimistic: entry.optimistic,
+        attempts: entry.attempts,
+    }
+}
+
+test "clear_all removes every pending command and returns optimistic changes" {
+    let (tracker, _) = CommandTracker.queue(
+        CommandTracker.new(4),
+        freemix.protocol.CommandPayload.Cut,
+        .Some(OptimisticChange.DesiredPreview(input_from_u64(3))),
+    )?
+    let (tracker, _) = CommandTracker.queue(tracker, freemix.protocol.CommandPayload.Cut, .None)?
+    assert tracker.active_ids().len() == 2
+    let (cleared, rolled) = CommandTracker.clear_all(tracker)
+    assert cleared.entries.len() == 0
+    assert rolled.len() == 1
+}
+
+test "edit history availability orders connection, permission, lock and empty history" {
+    let ready = ControlGate.new(.Ready, true, SessionPermissions.all())
+    let history = freemix.protocol.EditHistoryStatus {
+        undo_depth: 2,
+        next_undo: .Some(7),
+        redo_depth: 1,
+        next_redo: .Some(8),
+    }
+    let available = edit_history_availability(ready, false, history)
+    assert available.undo.enabled()
+    assert available.undo.expected_edit == .Some(7)
+    assert available.redo.expected_edit == .Some(8)
+    assert history_action_menu_label(available.undo, .Undo) == "Undo edit 7"
+    let locked = edit_history_availability(ready, true, history)
+    assert !locked.undo.enabled()
+    assert locked.undo.locked
+    assert locked.undo.reason == PROJECT_LOCKED_REASON
+    let disconnected = edit_history_availability(
+        ControlGate.new(.Disconnected, true, SessionPermissions.all()),
+        false,
+        history,
+    )
+    assert !disconnected.undo.enabled()
+    assert disconnected.undo.reason == "there is no control connection"
+    let denied_gate = ControlGate.new(.Ready, true, SessionPermissions.none())
+    let denied = edit_history_availability(denied_gate, false, history)
+    assert denied.undo.reason == "this session lacks the edit_project permission"
+    let empty = edit_history_availability(ready, false, freemix.protocol.EditHistoryStatus.empty())
+    assert !empty.undo.enabled()
+    assert empty.undo.reason == NOTHING_TO_UNDO_REASON
+    let toggle = padlock_toggle(denied_gate, false)
+    assert !toggle.enabled
+    let toggle_ok = padlock_toggle(ready, true)
+    assert toggle_ok.enabled && toggle_ok.locked
+    assert PadlockToggle.label(toggle_ok) == "Locked"
+    assert PadlockToggle.menu_label(toggle_ok) == "Unlock edits"
+}
+
+test "command tracker model: no duplicate in-flight ids" {
+    let (tracker, _) = CommandTracker.queue(CommandTracker.new(4), freemix.protocol.CommandPayload.Cut, .None)?
+    let (tracker, _) = CommandTracker.send_next(tracker)
+    let ids = tracker.active_ids()
+    let i: u64 = 0
+    while i < ids.len() {
+        let j: u64 = i + 1
+        while j < ids.len() {
+            assert ids[i] != ids[j]
+            j += 1
+        }
+        i += 1
+    }
+    // Queueing the same externally built command id twice is refused.
+    let external = cmd_cut(9, 9)
+    let tracker = CommandTracker.track(tracker, external.clone(), .None)?
+    let dup = CommandTracker.track(tracker, external.clone(), .None)
+    assert dup is .Err(.DuplicateId)
+}

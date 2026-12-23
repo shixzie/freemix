@@ -1,0 +1,1617 @@
+namespace freemix.protocol
+
+/// Stable identity of one project's durable state on one server.
+@derive(Eq, Show, std.Json)
+pub struct ServerIdentity {
+    pub engine_id: str,
+    pub project_id: str,
+    pub state_epoch: u64,
+    pub log_id: str,
+}
+
+pub fn ServerIdentity.engine_identity(server: ServerIdentity) -> EngineIdentity {
+    EngineIdentity {
+        engine_id: server.engine_id.clone(),
+        state_epoch: server.state_epoch,
+        log_id: server.log_id.clone(),
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EngineIdentity {
+    pub engine_id: str,
+    pub state_epoch: u64,
+    pub log_id: str,
+}
+
+pub fn EngineIdentity.matches_server(engine: EngineIdentity, server: ServerIdentity) -> bool {
+    engine.engine_id == server.engine_id
+        && engine.state_epoch == server.state_epoch
+        && engine.log_id == server.log_id
+}
+
+/// The last durable revision completely applied by a client.
+@derive(Eq, Show, std.Json)
+pub struct ResumeCursor {
+    pub server: ServerIdentity,
+    pub revision: u64,
+}
+
+/// One durable event cursor.
+@derive(Eq, Show, std.Json)
+pub struct EventCursor {
+    pub engine: EngineIdentity,
+    pub revision: u64,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClientType {
+    Studio,
+    Web,
+    Cli,
+    Integration,
+}
+
+pub fn ClientType.token(client: ClientType) -> str {
+    match client {
+        .Studio => "studio",
+        .Web => "web",
+        .Cli => "cli",
+        .Integration => "integration",
+    }
+}
+
+pub fn ClientType.from_token(token: str) -> Option<ClientType> {
+    match token {
+        "studio" => .Some(.Studio),
+        "web" => .Some(.Web),
+        "cli" => .Some(.Cli),
+        "integration" => .Some(.Integration),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum Role {
+    Viewer,
+    Graphics,
+    Audio,
+    Replay,
+    Operator,
+    Admin,
+}
+
+pub fn Role.token(role: Role) -> str {
+    match role {
+        .Viewer => "viewer",
+        .Graphics => "graphics",
+        .Audio => "audio",
+        .Replay => "replay",
+        .Operator => "operator",
+        .Admin => "admin",
+    }
+}
+
+pub fn Role.from_token(token: str) -> Option<Role> {
+    match token {
+        "viewer" => .Some(.Viewer),
+        "graphics" => .Some(.Graphics),
+        "audio" => .Some(.Audio),
+        "replay" => .Some(.Replay),
+        "operator" => .Some(.Operator),
+        "admin" => .Some(.Admin),
+        _ => .None,
+    }
+}
+
+/// Whether `role` may perform a live transition.
+pub fn Role.allows_transition(role: Role) -> bool {
+    role is .Operator | .Admin
+}
+
+/// Whether `role` may run live operations broadly.
+pub fn Role.allows_live(role: Role) -> bool {
+    role is .Operator | .Admin | .Audio | .Replay
+}
+
+/// Whether `role` may edit the project.
+pub fn Role.allows_edit(role: Role) -> bool {
+    role is .Operator | .Admin | .Graphics
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CapabilityReportSummary {
+    pub digest: str,
+    pub total: u32,
+    pub available: u32,
+    pub degraded: u32,
+    pub unavailable: u32,
+}
+
+pub fn CapabilityReportSummary.is_consistent(summary: CapabilityReportSummary) -> bool {
+    summary.available.to_u64()
+        + summary.degraded.to_u64()
+        + summary.unavailable.to_u64()
+        == summary.total.to_u64()
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ServerHello {
+    pub protocol: ProtocolVersion,
+    pub granted_role: Role,
+    pub permissions: Vec<str>,
+    pub capabilities_digest: str,
+    pub engine: EngineIdentity,
+    pub current_revision: u64,
+    pub resume: bool,
+}
+
+/// A client's opening handshake request.
+@derive(Eq, Show, std.Json)
+pub struct HandshakeRequest {
+    pub protocol: ProtocolVersion,
+    pub build: str,
+    pub client_type: ClientType,
+    pub desired_role: Role,
+    pub resume_cursor: Option<ResumeCursor>,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SnapshotReason {
+    NoCursor,
+    IdentityChanged,
+    CursorAhead,
+    HistoryUnavailable,
+}
+
+pub fn SnapshotReason.token(reason: SnapshotReason) -> str {
+    match reason {
+        .NoCursor => "no_cursor",
+        .IdentityChanged => "identity_changed",
+        .CursorAhead => "cursor_ahead",
+        .HistoryUnavailable => "history_unavailable",
+    }
+}
+
+pub fn SnapshotReason.from_token(token: str) -> Option<SnapshotReason> {
+    match token {
+        "no_cursor" => .Some(.NoCursor),
+        "identity_changed" => .Some(.IdentityChanged),
+        "cursor_ahead" => .Some(.CursorAhead),
+        "history_unavailable" => .Some(.HistoryUnavailable),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum HandshakeOutcome {
+    Snapshot { reason: SnapshotReason }
+    Resume { cursor: ResumeCursor }
+    Rejected { error: StructuredError }
+}
+
+/// A server's handshake answer.
+@derive(Eq, Show, std.Json)
+pub struct HandshakeResponse {
+    pub protocol: ProtocolVersion,
+    pub granted_role: Role,
+    pub permissions: Vec<str>,
+    pub capabilities: CapabilityReportSummary,
+    pub server: ServerIdentity,
+    pub current_revision: u64,
+    pub outcome: HandshakeOutcome,
+}
+
+/// Chooses snapshot or resume from the retained durable log range.
+/// `available_from_revision` is the first revision still available for replay.
+pub fn choose_handshake_outcome(
+    server: ServerIdentity,
+    current_revision: u64,
+    available_from_revision: u64,
+    cursor: Option<ResumeCursor>,
+) -> HandshakeOutcome {
+    let cursor = match cursor {
+        .None => return HandshakeOutcome.Snapshot { reason: .NoCursor },
+        .Some(value) => value.clone(),
+    }
+    let same_identity = cursor.server.engine_id == server.engine_id
+        && cursor.server.project_id == server.project_id
+        && cursor.server.state_epoch == server.state_epoch
+        && cursor.server.log_id == server.log_id
+    if !same_identity {
+        return HandshakeOutcome.Snapshot { reason: .IdentityChanged }
+    }
+    if cursor.revision > current_revision {
+        return HandshakeOutcome.Snapshot { reason: .CursorAhead }
+    }
+    if cursor.revision.saturating_add(1) < available_from_revision {
+        return HandshakeOutcome.Snapshot { reason: .HistoryUnavailable }
+    }
+    HandshakeOutcome.Resume { cursor }
+}
+
+/// Negotiates exact-current protocol version and snapshot/resume outcome.
+/// A version mismatch is rejected with no migration path.
+pub fn negotiate_handshake(
+    request: HandshakeRequest,
+    server: ServerIdentity,
+    current_revision: u64,
+    available_from_revision: u64,
+) -> HandshakeOutcome {
+    if !request.protocol.is_current() {
+        let error = WireError.UnsupportedVersion {
+            requested: request.protocol,
+            expected: CURRENT_PROTOCOL_VERSION,
+        }
+        return HandshakeOutcome.Rejected { error: WireError.to_structured(error) }
+    }
+    choose_handshake_outcome(
+        server,
+        current_revision,
+        available_from_revision,
+        request.resume_cursor,
+    )
+}
+
+/// Builds the server's handshake response for `request`.
+pub fn handshake_response(
+    request: HandshakeRequest,
+    server: ServerIdentity,
+    capabilities: CapabilityReportSummary,
+    permissions: Vec<str>,
+    current_revision: u64,
+    available_from_revision: u64,
+) -> HandshakeResponse {
+    let granted_role = request.desired_role
+    let outcome = negotiate_handshake(
+        request.clone(),
+        server.clone(),
+        current_revision,
+        available_from_revision,
+    )
+    HandshakeResponse {
+        protocol: request.protocol,
+        granted_role,
+        permissions: permissions.clone(),
+        capabilities: capabilities.clone(),
+        server: server.clone(),
+        current_revision,
+        outcome,
+    }
+}
+
+/// A concrete automatic mix transition kind.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum AutoTransitionKind {
+    Fade,
+    AlphaFade,
+    Wipe,
+    VerticalWipe,
+    Slide,
+    VerticalSlide,
+    Zoom,
+    Fly,
+    FlyRotate,
+    Cube,
+    CubeZoom,
+    CrossZoom,
+    Merge,
+}
+
+pub fn AutoTransitionKind.token(kind: AutoTransitionKind) -> str {
+    match kind {
+        .Fade => "fade",
+        .AlphaFade => "alpha_fade",
+        .Wipe => "wipe",
+        .VerticalWipe => "vertical_wipe",
+        .Slide => "slide",
+        .VerticalSlide => "vertical_slide",
+        .Zoom => "zoom",
+        .Fly => "fly",
+        .FlyRotate => "fly_rotate",
+        .Cube => "cube",
+        .CubeZoom => "cube_zoom",
+        .CrossZoom => "cross_zoom",
+        .Merge => "merge",
+    }
+}
+
+pub fn AutoTransitionKind.from_token(token: str) -> Option<AutoTransitionKind> {
+    match token {
+        "fade" => .Some(.Fade),
+        "alpha_fade" => .Some(.AlphaFade),
+        "wipe" => .Some(.Wipe),
+        "vertical_wipe" => .Some(.VerticalWipe),
+        "slide" => .Some(.Slide),
+        "vertical_slide" => .Some(.VerticalSlide),
+        "zoom" => .Some(.Zoom),
+        "fly" => .Some(.Fly),
+        "fly_rotate" => .Some(.FlyRotate),
+        "cube" => .Some(.Cube),
+        "cube_zoom" => .Some(.CubeZoom),
+        "cross_zoom" => .Some(.CrossZoom),
+        "merge" => .Some(.Merge),
+        _ => .None,
+    }
+}
+
+/// A manual (T-bar) transition kind, including a Stinger scrub.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ManualTransitionKind {
+    Fade,
+    AlphaFade,
+    Wipe,
+    VerticalWipe,
+    Slide,
+    VerticalSlide,
+    Zoom,
+    Fly,
+    FlyRotate,
+    Cube,
+    CubeZoom,
+    CrossZoom,
+    Merge,
+    Stinger { slot: WireStingerSlotId, duration_frames: u32 },
+}
+
+pub fn ManualTransitionKind.from_mix(kind: AutoTransitionKind) -> ManualTransitionKind {
+    match kind {
+        .Fade => .Fade,
+        .AlphaFade => .AlphaFade,
+        .Wipe => .Wipe,
+        .VerticalWipe => .VerticalWipe,
+        .Slide => .Slide,
+        .VerticalSlide => .VerticalSlide,
+        .Zoom => .Zoom,
+        .Fly => .Fly,
+        .FlyRotate => .FlyRotate,
+        .Cube => .Cube,
+        .CubeZoom => .CubeZoom,
+        .CrossZoom => .CrossZoom,
+        .Merge => .Merge,
+    }
+}
+
+pub fn ManualTransitionKind.token(kind: ManualTransitionKind) -> str {
+    match kind {
+        .Stinger { slot, .. } => "stinger_${slot.number}",
+        _ => AutoTransitionKind.token(ManualTransitionKind.mix_kind(kind)),
+    }
+}
+
+pub fn ManualTransitionKind.mix_kind(kind: ManualTransitionKind) -> AutoTransitionKind {
+    match kind {
+        .Fade => .Fade,
+        .AlphaFade => .AlphaFade,
+        .Wipe => .Wipe,
+        .VerticalWipe => .VerticalWipe,
+        .Slide => .Slide,
+        .VerticalSlide => .VerticalSlide,
+        .Zoom => .Zoom,
+        .Fly => .Fly,
+        .FlyRotate => .FlyRotate,
+        .Cube => .Cube,
+        .CubeZoom => .CubeZoom,
+        .CrossZoom => .CrossZoom,
+        .Merge => .Merge,
+        .Stinger { .. } => .Fade,
+    }
+}
+
+pub fn ManualTransitionKind.duration_frames(kind: ManualTransitionKind) -> Option<u32> {
+    match kind {
+        .Stinger { duration_frames, .. } => .Some(duration_frames),
+        _ => .None,
+    }
+}
+
+/// Exact normalized manual-transition position in basis points, 0..=10_000.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct ManualTransitionPosition {
+    pub basis_points: u16,
+}
+
+pub fn ManualTransitionPosition.new(basis_points: u16) -> Option<ManualTransitionPosition> {
+    if basis_points <= 10_000 {
+        .Some(ManualTransitionPosition { basis_points })
+    } else {
+        .None
+    }
+}
+
+pub fn ManualTransitionPosition.start() -> ManualTransitionPosition {
+    ManualTransitionPosition { basis_points: 0 }
+}
+
+pub fn ManualTransitionPosition.end() -> ManualTransitionPosition {
+    ManualTransitionPosition { basis_points: 10_000 }
+}
+
+/// Exact active manual-transition state at one frame boundary.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ManualTransitionState {
+    pub kind: ManualTransitionKind,
+    pub from: WireInputId,
+    pub to: WireInputId,
+    pub interval_start: ManualTransitionPosition,
+    pub position: ManualTransitionPosition,
+}
+
+/// Versioned additive projection of manual-transition state.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ManualTransitionStatus {
+    Inactive
+    Active { state: ManualTransitionState }
+}
+
+/// Exact fixed-rational fade-to-black numerator; 0 is live, 65535 is black.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct FadeToBlackPosition {
+    pub numerator: u16,
+}
+
+pub fn FadeToBlackPosition.live() -> FadeToBlackPosition {
+    FadeToBlackPosition { numerator: 0 }
+}
+
+pub fn FadeToBlackPosition.black() -> FadeToBlackPosition {
+    FadeToBlackPosition { numerator: 65_535 }
+}
+
+pub fn FadeToBlackPosition.fraction(position: FadeToBlackPosition) -> f64 {
+    position.numerator.to_f64() / 65_535.0
+}
+
+/// Desired or realized Fade-to-Black state at one frame boundary.
+@derive(Copy, Eq, Show, std.Json)
+pub struct FadeToBlackState {
+    pub target_active: bool,
+    pub position: FadeToBlackPosition,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OverlayTransitionKind {
+    Cut,
+    Fade,
+    Wipe,
+    VerticalWipe,
+    Slide,
+    VerticalSlide,
+    Zoom,
+    Fly,
+    FlyRotate,
+    Cube,
+    CubeZoom,
+    CrossZoom,
+    Merge,
+}
+
+pub fn OverlayTransitionKind.token(kind: OverlayTransitionKind) -> str {
+    match kind {
+        .Cut => "cut",
+        .Fade => "fade",
+        .Wipe => "wipe",
+        .VerticalWipe => "vertical_wipe",
+        .Slide => "slide",
+        .VerticalSlide => "vertical_slide",
+        .Zoom => "zoom",
+        .Fly => "fly",
+        .FlyRotate => "fly_rotate",
+        .Cube => "cube",
+        .CubeZoom => "cube_zoom",
+        .CrossZoom => "cross_zoom",
+        .Merge => "merge",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OverlayPositionPreset {
+    FullFrame,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OverlayBorderPreset {
+    None,
+    ThinWhite,
+    ThickWhite,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OverlayStatus {
+    pub channel: WireOverlayChannelId,
+    pub source: Option<WireInputId>,
+    pub active: bool,
+    pub opacity: u8,
+    pub transition: OverlayTransitionKind,
+    pub duration_frames: u32,
+    pub position: OverlayPositionPreset,
+    pub border: OverlayBorderPreset,
+    pub queued_sources: Vec<WireInputId>,
+    pub included_outputs: Vec<WireOutputId>,
+}
+
+pub fn OverlayStatus.empty_channels() -> Vec<OverlayStatus> {
+    let out: Vec<OverlayStatus> = Vec.new()
+    for channel in 1..=8 {
+        out.push(OverlayStatus {
+            channel: WireOverlayChannelId { number: channel.to_u8() },
+            source: .None,
+            active: false,
+            opacity: 0,
+            transition: .Cut,
+            duration_frames: 1,
+            position: .FullFrame,
+            border: .None,
+            queued_sources: Vec.new(),
+            included_outputs: Vec.new(),
+        })
+    }
+    out
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InputLifecycleStatus {
+    pub category: str,
+    pub color_label: str,
+    pub paused: bool,
+    pub closed: bool,
+    pub offline: Option<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InputStatus {
+    pub input: WireInputId,
+    pub name: str,
+    pub lifecycle: InputLifecycleStatus,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OutputStatus {
+    pub output: WireOutputId,
+    pub name: str,
+    pub aux_bus: Option<u8>,
+    pub mix_minus: Option<WireInputId>,
+}
+
+/// Largest undo or redo depth carried on the wire.
+pub const MAX_EDIT_HISTORY_DEPTH: u16 = 100
+
+/// One input's requested video delay in frames.
+@derive(Copy, Eq, Show, std.Json)
+pub struct WireInputVideoDelay {
+    pub input: WireInputId,
+    pub frames: u32,
+}
+
+/// Largest per-input video delay the wire accepts, in frames.
+pub const MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES: u32 = 600
+
+/// Engaged edit padlocks at one revision.
+@derive(Eq, Show, std.Json)
+pub struct EditLockStatus {
+    pub project: bool,
+    pub inputs: Vec<WireInputId>,
+}
+
+pub fn EditLockStatus.is_input_locked(status: EditLockStatus, input: WireInputId) -> bool {
+    for locked in status.inputs {
+        if locked == input {
+            return true
+        }
+    }
+    false
+}
+
+/// The server's shared undo/redo history after one revision.
+@derive(Copy, Eq, Show, std.Json)
+pub struct EditHistoryStatus {
+    pub undo_depth: u16,
+    pub next_undo: Option<u64>,
+    pub redo_depth: u16,
+    pub next_redo: Option<u64>,
+}
+
+pub fn EditHistoryStatus.empty() -> EditHistoryStatus {
+    EditHistoryStatus { undo_depth: 0, next_undo: .None, redo_depth: 0, next_redo: .None }
+}
+
+pub fn EditHistoryStatus.can_undo(history: EditHistoryStatus) -> bool {
+    history.undo_depth > 0
+}
+
+pub fn EditHistoryStatus.can_redo(history: EditHistoryStatus) -> bool {
+    history.redo_depth > 0
+}
+
+/// Validates the undo/redo summary invariants against the carrying revision.
+pub fn validate_edit_history(
+    history: EditHistoryStatus,
+    revision: u64,
+) -> () fails { WireError } {
+    let undo_ok = history.undo_depth <= MAX_EDIT_HISTORY_DEPTH
+        && match history.next_undo {
+            .None => history.undo_depth == 0,
+            .Some(edit) => history.undo_depth > 0 && edit >= 1 && edit <= revision,
+        }
+    if !undo_ok {
+        fail WireError.InvalidField { field: "undo_edit", value: "invalid" }
+    }
+    let redo_ok = history.redo_depth <= MAX_EDIT_HISTORY_DEPTH
+        && match history.next_redo {
+            .None => history.redo_depth == 0,
+            .Some(edit) => history.redo_depth > 0 && edit >= 1 && edit <= revision,
+        }
+    if !redo_ok {
+        fail WireError.InvalidField { field: "redo_edit", value: "invalid" }
+    }
+    if history.next_undo is .Some(u) && history.next_redo is .Some(r) && u == r {
+        fail WireError.InvalidField { field: "redo_edit", value: "${r}" }
+    }
+}
+
+/// Complete snapshot state at one durable revision.
+@derive(Eq, Show, std.Json)
+pub struct SnapshotMessage {
+    pub engine: EngineIdentity,
+    pub revision: u64,
+    pub show_name: str,
+    pub inputs: Vec<InputStatus>,
+    pub outputs: Vec<OutputStatus>,
+    pub desired_program: WireInputId,
+    pub desired_preview: WireInputId,
+    pub realized_program: WireInputId,
+    pub realized_preview: WireInputId,
+    pub desired_manual_transition: ManualTransitionStatus,
+    pub realized_manual_transition: ManualTransitionStatus,
+    pub desired_fade_to_black: FadeToBlackState,
+    pub realized_fade_to_black: FadeToBlackState,
+    pub streams: Vec<StreamStatus>,
+    pub recordings: Vec<RecordingStatus>,
+    pub edit_locks: EditLockStatus,
+    pub edit_history: EditHistoryStatus,
+    pub input_video_delays: Vec<WireInputVideoDelay>,
+    pub frame_rate: freemix.types.FrameRate,
+    pub playlist_follows: bool,
+    pub media_states: u16,
+    pub paged_states: u16,
+    pub frozen_inputs: Vec<WireInputId>,
+}
+
+pub fn SnapshotMessage.validate(msg: SnapshotMessage) -> () fails { WireError } {
+    if msg.inputs.len() > MAX_LIST_ITEMS {
+        fail WireError.TooManyItems {
+            field: "inputs",
+            count: msg.inputs.len(),
+            maximum: MAX_LIST_ITEMS,
+        }
+    }
+    if msg.outputs.len() > MAX_LIST_ITEMS {
+        fail WireError.TooManyItems {
+            field: "outputs",
+            count: msg.outputs.len(),
+            maximum: MAX_LIST_ITEMS,
+        }
+    }
+    if msg.inputs.len() > 0 && msg.frozen_inputs.len() > MAX_LIST_ITEMS {
+        fail WireError.TooManyItems {
+            field: "frozen_inputs",
+            count: msg.frozen_inputs.len(),
+            maximum: MAX_LIST_ITEMS,
+        }
+    }
+    if msg.streams.len() > MAX_LIST_ITEMS {
+        fail WireError.TooManyItems {
+            field: "streams",
+            count: msg.streams.len(),
+            maximum: MAX_LIST_ITEMS,
+        }
+    }
+    for stream in msg.streams {
+        if !StreamStatus.is_valid(stream) {
+            fail WireError.InvalidField { field: "streams", value: stream.name.clone() }
+        }
+    }
+    if msg.edit_locks.inputs.len() > MAX_LIST_ITEMS {
+        fail WireError.TooManyItems {
+            field: "edit_locks",
+            count: msg.edit_locks.inputs.len(),
+            maximum: MAX_LIST_ITEMS,
+        }
+    }
+    for i in 1..msg.edit_locks.inputs.len() {
+        if msg.edit_locks.inputs[i] <= msg.edit_locks.inputs[i - 1] {
+            fail WireError.InvalidField { field: "locked_inputs", value: "order" }
+        }
+    }
+    validate_edit_history(msg.edit_history, msg.revision)?
+    if msg.media_states > MAX_LIST_ITEMS.to_u16() {
+        fail WireError.OutOfBounds {
+            field: "media_states",
+            value: msg.media_states.to_u64(),
+            maximum: MAX_LIST_ITEMS,
+        }
+    }
+    if msg.paged_states > MAX_PAGED_STATES.to_u64() {
+        fail WireError.OutOfBounds {
+            field: "paged_states",
+            value: msg.paged_states.to_u64(),
+            maximum: MAX_PAGED_STATES.to_u64(),
+        }
+    }
+    for delay in msg.input_video_delays {
+        if delay.frames > MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES {
+            fail WireError.OutOfBounds {
+                field: "input_video_delays",
+                value: delay.frames.to_u64(),
+                maximum: MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES.to_u64(),
+            }
+        }
+    }
+}
+
+/// One durable revision delta ready to apply after a snapshot or cursor.
+@derive(Eq, Show, std.Json)
+pub struct RevisionDelta {
+    pub server: ServerIdentity,
+    pub from_revision: u64,
+    pub to_revision: u64,
+    pub events: Vec<EventMessage>,
+}
+
+pub fn RevisionDelta.validate(delta: RevisionDelta) -> () fails { WireError } {
+    if delta.events.len() > MAX_BATCH_EVENTS {
+        fail WireError.TooManyItems {
+            field: "events",
+            count: delta.events.len(),
+            maximum: MAX_BATCH_EVENTS,
+        }
+    }
+    if delta.from_revision > delta.to_revision {
+        fail WireError.OutOfBounds {
+            field: "from_revision",
+            value: delta.from_revision,
+            maximum: delta.to_revision,
+        }
+    }
+    let count = delta.to_revision - delta.from_revision
+    if count != delta.events.len() {
+        fail WireError.InvalidStructure { detail: "delta event count does not match revision span" }
+    }
+    for i in 0..delta.events.len() {
+        let event = delta.events[i]
+        if event.cursor.revision != delta.from_revision + 1 + i {
+            fail WireError.InvalidField { field: "events", value: "revision gap" }
+        }
+        if !EngineIdentity.matches_server(event.cursor.engine, delta.server) {
+            fail WireError.InvalidField { field: "events", value: "engine mismatch" }
+        }
+    }
+}
+
+/// One scheduled title data source operation.
+@derive(Eq, Show, std.Json)
+pub enum TitleRowSourceOperation {
+    Start { path: str, interval_ms: u32, keep_live: bool }
+    Stop
+    Status
+}
+
+/// One raw field value in a title data row (shared name with pagination).
+@derive(Eq, Show, std.Json)
+pub struct TitleRowSourceRequest {
+    pub protocol: ProtocolVersion,
+    pub request_id: str,
+    pub input: WireInputId,
+    pub operation: TitleRowSourceOperation,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitleRowSourceResponse {
+    pub protocol: ProtocolVersion,
+    pub request_id: str,
+    pub input: WireInputId,
+    pub active: bool,
+    pub path: Option<str>,
+    pub interval_ms: Option<u32>,
+    pub keep_live: bool,
+    pub applied_rows: u64,
+    pub error: Option<str>,
+}
+
+/// One live input source carried in an add command.
+@derive(Eq, Show, std.Json)
+pub enum LiveInputSource {
+    Solid { red: u8, green: u8, blue: u8, alpha: u8 }
+    Bars
+    NetworkStream { url: str }
+    Capture { device: str }
+    SystemAudio { device: str }
+    Image { uri: str }
+    Replay
+    ProgramFeed
+    PreviewFeed
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PlaylistStart {
+    Now,
+    After { frames: u64 },
+    At { frame: u64 },
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PlaylistOperation {
+    Start { at: PlaylistStart, from: Option<u64> }
+    Stop
+    Pause
+    Resume
+    Next
+    Previous
+    Jump { entry: u64 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PlaylistRunState {
+    Stopped,
+    Armed { start_frame: u64, from: Option<u64> }
+    Playing { entry: u64, take: u64, cycle: u64, started_frame: u64 }
+    Paused { entry: u64, take: u64, cycle: u64, elapsed_frames: u64 }
+    Finished { last: Option<u64> }
+}
+
+/// Most scripts one project holds.
+pub const MAX_SCRIPTS: u64 = 16
+/// Longest script name, in UTF-8 bytes.
+pub const MAX_SCRIPT_NAME_BYTES: u64 = 64
+/// Longest script source, in UTF-8 bytes.
+pub const MAX_SCRIPT_SOURCE_BYTES: u64 = 4_096
+/// Most script runs waiting at once.
+pub const MAX_SCRIPT_RUNS: u64 = 8
+/// The source marker of a script whose source is withheld.
+pub const HIDDEN_SCRIPT_SOURCE: str = "hidden"
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptSpec {
+    pub name: str,
+    pub source: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptStatus {
+    pub id: u64,
+    pub spec: ScriptSpec,
+    pub source_hidden: bool,
+}
+
+pub fn ScriptStatus.source_withheld(status: ScriptStatus) -> ScriptStatus {
+    ScriptStatus {
+        id: status.id,
+        spec: ScriptSpec { name: status.spec.name.clone(), source: "" },
+        source_hidden: true,
+    }
+}
+
+pub fn script_name_is_valid(name: str) -> bool {
+    name.len() > 0
+        && name.len() <= MAX_SCRIPT_NAME_BYTES
+        && !blank(name)
+        && no_control_bytes(name)
+}
+
+pub fn script_source_is_valid(source: str) -> bool {
+    if source.len() > MAX_SCRIPT_SOURCE_BYTES {
+        return false
+    }
+    for i in 0..source.len() {
+        let byte = std.text.byte(source, i)
+        if (byte < 0x20 && byte != '\n' && byte != '\t' && byte != '\r') || byte == 0x7f {
+            return false
+        }
+    }
+    true
+}
+
+/// Why a script run stopped.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ScriptFailureKind {
+    Syntax,
+    Runtime,
+    InstructionBudget,
+    ActionBudget,
+    VariableBudget,
+    StringBudget,
+    Refused,
+    WaitBudget,
+    WaitFramesBudget,
+}
+
+pub fn ScriptFailureKind.token(kind: ScriptFailureKind) -> str {
+    match kind {
+        .Syntax => "syntax",
+        .Runtime => "runtime",
+        .InstructionBudget => "instructions",
+        .ActionBudget => "actions",
+        .VariableBudget => "variables",
+        .StringBudget => "string_bytes",
+        .Refused => "refused",
+        .WaitBudget => "waits",
+        .WaitFramesBudget => "wait_frames",
+    }
+}
+
+pub fn ScriptFailureKind.from_token(token: str) -> Option<ScriptFailureKind> {
+    match token {
+        "syntax" => .Some(.Syntax),
+        "runtime" => .Some(.Runtime),
+        "instructions" => .Some(.InstructionBudget),
+        "actions" => .Some(.ActionBudget),
+        "variables" => .Some(.VariableBudget),
+        "string_bytes" => .Some(.StringBudget),
+        "refused" => .Some(.Refused),
+        "waits" => .Some(.WaitBudget),
+        "wait_frames" => .Some(.WaitFramesBudget),
+        _ => .None,
+    }
+}
+
+/// A script's run state.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ScriptRunStatus {
+    Idle
+    Waiting {
+        run: u64,
+        started_frame: u64,
+        due_frame: u64,
+        waits: u32,
+        wait_frames: u32,
+        line: u32,
+    }
+    Faulted {
+        run: u64,
+        frame: u64,
+        failure: ScriptFailureKind,
+        line: u32,
+        column: u32,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptStateMessage {
+    pub revision: u64,
+    pub script: ScriptStatus,
+    pub run: ScriptRunStatus,
+}
+
+/// One command payload on the wire.
+@derive(Eq, Show, std.Json)
+pub enum CommandPayload {
+    ReorderInputs { inputs: Vec<WireInputId> }
+    RenameInput { input: WireInputId, name: str }
+    AddInput { input: WireInputId, name: str, source: LiveInputSource }
+    RemoveInput { input: WireInputId }
+    SelectPreview { input: WireInputId }
+    Cut
+    Fade { duration_frames: u32 }
+    Transition { kind: AutoTransitionKind, duration_frames: u32 }
+    SetFadeToBlack { active: bool, duration_frames: u32 }
+    SetOverlay {
+        channel: WireOverlayChannelId,
+        source: Option<WireInputId>,
+        active: bool,
+        duration_frames: u32,
+    }
+    RecordStart { recorder: WireRecorderSlot }
+    RecordStop { recorder: WireRecorderSlot }
+    StreamStart { target: WireStreamTargetId }
+    StreamStop { target: WireStreamTargetId }
+    PageNavigate { input: WireInputId, navigation: PagedNavigation }
+    Playlist { operation: PlaylistOperation }
+    Replay { operation: ReplayOperation }
+    Reel { operation: ReelOperation }
+    SetScript { script: u64, spec: ScriptSpec, position: Option<u8> }
+    RemoveScript { script: u64 }
+    RunScript { script: u64 }
+    StopScript { runs: Vec<u64> }
+}
+
+pub fn CommandPayload.token(payload: CommandPayload) -> str {
+    match payload {
+        .ReorderInputs { .. } => "input_reorder",
+        .RenameInput { .. } => "input_rename",
+        .AddInput { .. } => "input_add",
+        .RemoveInput { .. } => "input_remove",
+        .SelectPreview { .. } => "preview_select",
+        .Cut => "cut",
+        .Fade { .. } => "fade",
+        .Transition { .. } => "transition",
+        .SetFadeToBlack { .. } => "fade_to_black",
+        .SetOverlay { .. } => "overlay_set",
+        .RecordStart { .. } => "record_start",
+        .RecordStop { .. } => "record_stop",
+        .StreamStart { .. } => "stream_start",
+        .StreamStop { .. } => "stream_stop",
+        .PageNavigate { .. } => "page_navigate",
+        .Playlist { .. } => "playlist",
+        .Replay { .. } => "replay",
+        .Reel { .. } => "reel",
+        .SetScript { .. } => "script_set",
+        .RemoveScript { .. } => "script_remove",
+        .RunScript { .. } => "script_run",
+        .StopScript { .. } => "script_stop",
+    }
+}
+
+/// A command envelope on the wire.
+@derive(Eq, Show, std.Json)
+pub struct CommandMessage {
+    pub protocol: ProtocolVersion,
+    pub id: str,
+    pub idempotency_key: str,
+    pub expected_revision: Option<u64>,
+    pub deadline_ms: Option<u64>,
+    pub payload: CommandPayload,
+}
+
+pub fn CommandMessage.deadline_exceeded(command: CommandMessage, now_ms: u64) -> bool {
+    match command.deadline_ms {
+        .None => false,
+        .Some(deadline) => now_ms > deadline,
+    }
+}
+
+pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError } {
+    check_protocol_version(command.protocol)?
+    validate_request_id(command.id)?
+    if command.idempotency_key.len() == 0
+        || command.idempotency_key.len() > MAX_REQUEST_ID_BYTES
+        || !ascii_graphic(command.idempotency_key)
+    {
+        fail WireError.InvalidField { field: "idempotency_key", value: command.idempotency_key.clone() }
+    }
+    match command.payload {
+        .Fade { duration_frames } => if duration_frames == 0 || duration_frames > 3_600 {
+            fail WireError.OutOfBounds {
+                field: "duration_frames",
+                value: duration_frames.to_u64(),
+                maximum: 3_600,
+            }
+        },
+        .Transition { duration_frames, .. } => if duration_frames == 0 || duration_frames > 3_600 {
+            fail WireError.OutOfBounds {
+                field: "duration_frames",
+                value: duration_frames.to_u64(),
+                maximum: 3_600,
+            }
+        },
+        .SetOverlay { duration_frames, .. } => if duration_frames == 0 || duration_frames > 3_600 {
+            fail WireError.OutOfBounds {
+                field: "duration_frames",
+                value: duration_frames.to_u64(),
+                maximum: 3_600,
+            }
+        },
+        .SetFadeToBlack { duration_frames, .. } => if duration_frames > 3_600 {
+            fail WireError.OutOfBounds {
+                field: "duration_frames",
+                value: duration_frames.to_u64(),
+                maximum: 3_600,
+            }
+        },
+        .ReorderInputs { inputs } => if inputs.len() > MAX_LIST_ITEMS {
+            fail WireError.TooManyItems { field: "inputs", count: inputs.len(), maximum: MAX_LIST_ITEMS }
+        },
+        .AddInput { source, .. } => match source {
+            .NetworkStream { url } => if url.len() > 2_048 {
+                fail WireError.FieldValueTooLong { field: "url", bytes: url.len(), maximum: 2_048 }
+            },
+            _ => (),
+        },
+        _ => (),
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum RefusalCode {
+    PermissionDenied,
+    DeadlineExceeded,
+    RevisionConflict,
+    InvalidCommand,
+    NotFound,
+    Conflict,
+    Unavailable,
+    ResourceExhausted,
+    Internal,
+    UnsupportedProtocolVersion,
+}
+
+pub fn RefusalCode.token(code: RefusalCode) -> str {
+    match code {
+        .PermissionDenied => "permission_denied",
+        .DeadlineExceeded => "deadline_exceeded",
+        .RevisionConflict => "revision_conflict",
+        .InvalidCommand => "invalid_command",
+        .NotFound => "not_found",
+        .Conflict => "conflict",
+        .Unavailable => "unavailable",
+        .ResourceExhausted => "resource_exhausted",
+        .Internal => "internal",
+        .UnsupportedProtocolVersion => "unsupported_protocol_version",
+    }
+}
+
+pub fn RefusalCode.from_token(token: str) -> Option<RefusalCode> {
+    match token {
+        "permission_denied" => .Some(.PermissionDenied),
+        "deadline_exceeded" => .Some(.DeadlineExceeded),
+        "revision_conflict" => .Some(.RevisionConflict),
+        "invalid_command" => .Some(.InvalidCommand),
+        "not_found" => .Some(.NotFound),
+        "conflict" => .Some(.Conflict),
+        "unavailable" => .Some(.Unavailable),
+        "resource_exhausted" => .Some(.ResourceExhausted),
+        "internal" => .Some(.Internal),
+        "unsupported_protocol_version" => .Some(.UnsupportedProtocolVersion),
+        _ => .None,
+    }
+}
+
+/// Outcome of one submitted command.
+@derive(Eq, Show, std.Json)
+pub enum CommandResult {
+    Accepted { id: str, revision: u64, scheduled_frame: Option<u64> }
+    Rejected {
+        id: str,
+        code: str,
+        message: str,
+        fields: Vec<FieldIssue>,
+        current_revision: u64,
+        retryable: bool,
+        reason: Option<RefusalCode>,
+    }
+}
+
+/// A durable state event payload.
+@derive(Eq, Show, std.Json)
+pub enum EventPayload {
+    InputOrderChanged { inputs: Vec<WireInputId> }
+    InputRenamed { input: WireInputId, name: str }
+    InputAdded { input: WireInputId, name: str }
+    InputRemoved { input: WireInputId }
+    DesiredSwitcher {
+        program: WireInputId,
+        preview: WireInputId,
+        manual_transition: ManualTransitionStatus,
+        fade_to_black: FadeToBlackState,
+        overlays: Vec<OverlayStatus>,
+    }
+    OverlayChanged { channel: WireOverlayChannelId, source: Option<WireInputId>, active: bool }
+    InputAudioChanged { input: WireInputId, gain_millidb: i32, muted: bool, soloed: bool }
+    OutputRenamed { output: WireOutputId, name: str }
+    RecordingChanged { recorder: WireRecorderSlot, desired_active: bool }
+    StreamChanged { target: WireStreamTargetId, desired_running: bool }
+    ReplayChanged { input: Option<WireInputId>, operation: str, frame: u64 }
+    ReelChanged { reel: u64, name: str, total_frames: Option<u64>, error: Option<str> }
+    ReelRemoved { reel: u64 }
+    PagedChanged { input: WireInputId, navigation: PagedNavigation, page: u32, count: u32 }
+    MediaChanged { input: WireInputId, operation: str, frame: u64 }
+    ScriptChanged { script: u64, script_name: str, source: str }
+    ScriptRemoved { script: u64 }
+    ScriptRunChanged { script: u64, frame: u64, run: ScriptRunStatus }
+}
+
+pub fn EventPayload.kind(payload: EventPayload) -> str {
+    match payload {
+        .InputOrderChanged { .. } => "input_order_changed",
+        .InputRenamed { .. } => "input_renamed",
+        .InputAdded { .. } => "input_added",
+        .InputRemoved { .. } => "input_removed",
+        .DesiredSwitcher { .. } => "desired_switcher",
+        .OverlayChanged { .. } => "overlay_changed",
+        .InputAudioChanged { .. } => "audio_mixer_changed",
+        .OutputRenamed { .. } => "output_renamed",
+        .RecordingChanged { .. } => "recording_changed",
+        .StreamChanged { .. } => "stream_changed",
+        .ReplayChanged { .. } => "replay_changed",
+        .ReelChanged { .. } => "reel_changed",
+        .ReelRemoved { .. } => "reel_removed",
+        .PagedChanged { .. } => "paged_changed",
+        .MediaChanged { .. } => "media_changed",
+        .ScriptChanged { .. } => "script_changed",
+        .ScriptRemoved { .. } => "script_removed",
+        .ScriptRunChanged { .. } => "script_run_changed",
+    }
+}
+
+/// One durable revision.
+@derive(Eq, Show, std.Json)
+pub struct EventMessage {
+    pub cursor: EventCursor,
+    pub payload: EventPayload,
+    pub edit_history: EditHistoryStatus,
+}
+
+/// One durable event within a single-revision transaction.
+@derive(Eq, Show, std.Json)
+pub struct DurableEvent {
+    pub sequence: u16,
+    pub event_type: str,
+    pub payload: str,
+}
+
+/// All durable events committed atomically at `cursor.revision`.
+@derive(Eq, Show, std.Json)
+pub struct DurableEventBatch {
+    pub cursor: ResumeCursor,
+    pub events: Vec<DurableEvent>,
+}
+
+pub fn DurableEventBatch.validate(batch: DurableEventBatch) -> () fails { WireError } {
+    if batch.events.len() == 0 || batch.events.len() > MAX_BATCH_EVENTS {
+        fail WireError.TooManyItems {
+            field: "events",
+            count: batch.events.len(),
+            maximum: MAX_BATCH_EVENTS,
+        }
+    }
+    for i in 0..batch.events.len() {
+        if batch.events[i].sequence.to_u64() != i {
+            fail WireError.InvalidField { field: "events", value: "event sequences must be contiguous from zero" }
+        }
+    }
+}
+
+/// A replay discontinuity that requires the receiver to request a snapshot.
+@derive(Eq, Show, std.Json)
+pub struct DurableGap {
+    pub server: ServerIdentity,
+    pub requested_after_revision: u64,
+    pub available_from_revision: u64,
+    pub current_revision: u64,
+}
+
+pub fn DurableGap.validate(gap: DurableGap) -> () fails { WireError } {
+    if gap.requested_after_revision.saturating_add(1) >= gap.available_from_revision
+        || gap.available_from_revision > gap.current_revision
+    {
+        fail WireError.OutOfBounds {
+            field: "available_from_revision",
+            value: gap.available_from_revision,
+            maximum: gap.current_revision,
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RuntimeDomainBoundary {
+    pub domain: str,
+    pub boundary: u64,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RuntimeFailureDisposition {
+    RolledBack,
+    RetainedForRetry,
+    FallbackRealized,
+}
+
+pub fn RuntimeFailureDisposition.token(disposition: RuntimeFailureDisposition) -> str {
+    match disposition {
+        .RolledBack => "rolled_back",
+        .RetainedForRetry => "retained_for_retry",
+        .FallbackRealized => "fallback_realized",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum RuntimeLifecycleEvent {
+    Accepted
+    Preparing
+    Scheduled { domains: Vec<RuntimeDomainBoundary> }
+    Realized {
+        domain: str,
+        manual_transition: ManualTransitionStatus,
+        fade_to_black: FadeToBlackState,
+    }
+    Failed { error: StructuredError, disposition: RuntimeFailureDisposition }
+    Superseded { by_revision: u64 }
+    Media { input: WireInputId, frame: u64, state: str }
+    Paged { input: WireInputId, page: u32, count: u32 }
+    Replay { input: WireInputId, feed: ReplayFeed }
+    Reel { job: u64, state: ReelExportState }
+}
+
+/// Runtime progress references durable state but has an independent sequence.
+@derive(Eq, Show, std.Json)
+pub struct RuntimeEventMessage {
+    pub server: ServerIdentity,
+    pub revision: u64,
+    pub generation: u64,
+    pub sequence: u64,
+    pub event: RuntimeLifecycleEvent,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HeartbeatMessage {
+    pub server: ServerIdentity,
+    pub sequence: u64,
+    pub sent_at_ms: u64,
+    pub last_applied: Option<ResumeCursor>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HeartbeatAcknowledgementMessage {
+    pub server: ServerIdentity,
+    pub heartbeat_sequence: u64,
+    pub received_at_ms: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ErrorMessage {
+    pub request_id: Option<str>,
+    pub current_revision: Option<u64>,
+    pub error: StructuredError,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DiagnosticsRequest {
+    pub protocol: ProtocolVersion,
+    pub request_id: str,
+}
+
+pub fn DiagnosticsRequest.validate(req: DiagnosticsRequest) -> () fails { WireError } {
+    check_protocol_version(req.protocol)?
+    validate_request_id(req.request_id)?
+}
+
+/// One production clock's kind.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ProductionClockKind {
+    Timer,
+    TimeOfDay,
+    MediaRemaining,
+    Stream,
+    Recording,
+    Replay,
+    MultiCorder,
+    External,
+}
+
+pub fn ProductionClockKind.token(kind: ProductionClockKind) -> str {
+    match kind {
+        .Timer => "timer",
+        .TimeOfDay => "time_of_day",
+        .MediaRemaining => "media_remaining",
+        .Stream => "stream",
+        .Recording => "recording",
+        .Replay => "replay",
+        .MultiCorder => "multicorder",
+        .External => "external",
+    }
+}
+
+pub fn ProductionClockKind.from_token(token: str) -> Option<ProductionClockKind> {
+    match token {
+        "timer" => .Some(.Timer),
+        "time_of_day" => .Some(.TimeOfDay),
+        "media_remaining" => .Some(.MediaRemaining),
+        "stream" => .Some(.Stream),
+        "recording" => .Some(.Recording),
+        "replay" => .Some(.Replay),
+        "multicorder" => .Some(.MultiCorder),
+        "external" => .Some(.External),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ProductionClockState {
+    Idle,
+    Running,
+    Paused,
+    Expired,
+    Stopped,
+    Live,
+    Unavailable,
+}
+
+pub fn ProductionClockState.token(state: ProductionClockState) -> str {
+    match state {
+        .Idle => "idle",
+        .Running => "running",
+        .Paused => "paused",
+        .Expired => "expired",
+        .Stopped => "stopped",
+        .Live => "live",
+        .Unavailable => "unavailable",
+    }
+}
+
+pub fn ProductionClockState.from_token(token: str) -> Option<ProductionClockState> {
+    match token {
+        "idle" => .Some(.Idle),
+        "running" => .Some(.Running),
+        "paused" => .Some(.Paused),
+        "expired" => .Some(.Expired),
+        "stopped" => .Some(.Stopped),
+        "live" => .Some(.Live),
+        "unavailable" => .Some(.Unavailable),
+        _ => .None,
+    }
+}
+
+pub const MAX_PRODUCTION_CLOCK_NAME_BYTES: u64 = 64
+pub const MAX_PRODUCTION_CLOCK_TEXT_BYTES: u64 = 64
+pub const MAX_PRODUCTION_CLOCK_ZONE_BYTES: u64 = 16
+pub const MAX_PRODUCTION_CLOCK_STATUSES: u64 = 256
+
+@derive(Eq, Show, std.Json)
+pub struct ProductionClockStatus {
+    pub name: str,
+    pub kind: ProductionClockKind,
+    pub state: ProductionClockState,
+    pub text: str,
+    pub value_ms: Option<i64>,
+    pub expired: bool,
+    pub zone: Option<str>,
+}
+
+pub fn ProductionClockStatus.is_valid(status: ProductionClockStatus) -> bool {
+    let name_ok = status.name.len() > 0
+        && status.name.len() <= MAX_PRODUCTION_CLOCK_NAME_BYTES
+        && name_token_valid(status.name)
+    let text_ok = status.text.len() > 0
+        && status.text.len() <= MAX_PRODUCTION_CLOCK_TEXT_BYTES
+        && no_control_bytes(status.text)
+    let zone_ok = match status.zone {
+        .None => true,
+        .Some(zone) => zone.len() > 0
+            && zone.len() <= MAX_PRODUCTION_CLOCK_ZONE_BYTES
+            && no_control_bytes(zone),
+    }
+    name_ok && text_ok && zone_ok
+}
+
+priv fn name_token_valid(name: str) -> bool {
+    for i in 0..name.len() {
+        let byte = std.text.byte(name, i)
+        let alpha = (byte >= 'a' && byte <= 'z')
+            || (byte >= 'A' && byte <= 'Z')
+            || (byte >= '0' && byte <= '9')
+        if !alpha && byte != '_' && byte != '-' {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DiagnosticsResponse {
+    pub protocol: ProtocolVersion,
+    pub request_id: str,
+    pub engine: EngineIdentity,
+    pub current_revision: u64,
+    pub oldest_retained_revision: Option<u64>,
+    pub newest_retained_revision: Option<u64>,
+    pub subscriber_count: u32,
+    pub retained_events_limit: u32,
+    pub subscriber_limit: u32,
+    pub subscriber_queue_limit: u32,
+    pub source_sync: Vec<SourceSyncSample>,
+    pub health: DaemonHealth,
+    pub production_clocks: Vec<ProductionClockStatus>,
+}
+
+pub fn DiagnosticsResponse.validate(resp: DiagnosticsResponse) -> () fails { WireError } {
+    check_protocol_version(resp.protocol)?
+    validate_request_id(resp.request_id)?
+    if resp.source_sync.len() > MAX_SOURCE_SYNC_SAMPLES {
+        fail WireError.TooManyItems {
+            field: "source_sync",
+            count: resp.source_sync.len(),
+            maximum: MAX_SOURCE_SYNC_SAMPLES,
+        }
+    }
+    for sample in resp.source_sync {
+        if !SourceSyncSample.is_valid(sample) {
+            fail WireError.InvalidField { field: "source_sync", value: "invalid" }
+        }
+    }
+    if !DaemonHealth.is_valid(resp.health) {
+        fail WireError.InvalidField { field: "health", value: "invalid" }
+    }
+    if resp.production_clocks.len() > MAX_PRODUCTION_CLOCK_STATUSES {
+        fail WireError.TooManyItems {
+            field: "production_clocks",
+            count: resp.production_clocks.len(),
+            maximum: MAX_PRODUCTION_CLOCK_STATUSES,
+        }
+    }
+    for clock in resp.production_clocks {
+        if !ProductionClockStatus.is_valid(clock) {
+            fail WireError.InvalidField { field: "production_clocks", value: clock.name.clone() }
+        }
+    }
+}
+
+/// Client-to-server messages.
+@derive(Eq, Show, std.Json)
+pub enum ClientMessage {
+    Handshake(HandshakeRequest)
+    Command(CommandMessage)
+    HeartbeatAcknowledgement(HeartbeatAcknowledgementMessage)
+    InputThumbnailSubscription(InputThumbnailSubscription)
+    PagedPageRequest(PagedPageRequest)
+    SlideshowSlidesRequest(SlideshowSlidesRequest)
+    ReplayStatusRequest(ReplayStatusRequest)
+    ReelStatusRequest(ReelStatusRequest)
+    DiagnosticsRequest(DiagnosticsRequest)
+    HealthAlertRequest(HealthAlertRequest)
+    TitleRowSourceRequest(TitleRowSourceRequest)
+    SystemAudioDevicesRequest(SystemAudioDevicesRequest)
+    AudioOutputDevicesRequest(AudioOutputDevicesRequest)
+    DisplayInventoryRequest(DisplayInventoryRequest)
+    ScreenCaptureTargetsRequest(ScreenCaptureTargetsRequest)
+    WebAccessRequest(WebAccessRequest)
+    MultiviewRequest(MultiviewRequest)
+    MultiviewFrameRequest(MultiviewFrameRequest)
+    PtzPresetsRequest(PtzPresetsRequest)
+}
+
+/// Server-to-client messages.
+@derive(Eq, Show, std.Json)
+pub enum ServerMessage {
+    HandshakeResponse(HandshakeResponse)
+    Snapshot(SnapshotMessage)
+    Event(EventMessage)
+    RevisionDelta(RevisionDelta)
+    DurableEventBatch(DurableEventBatch)
+    DurableGap(DurableGap)
+    RuntimeEvent(RuntimeEventMessage)
+    Heartbeat(HeartbeatMessage)
+    MonitorFrame(MonitorFrameMessage)
+    InputThumbnail(InputThumbnailMessage)
+    ScopeReport(ScopeReportMessage)
+    AudioMeters(AudioMetersMessage)
+    StreamStatus(StreamStatusMessage)
+    RecorderStatus(RecorderStatusMessage)
+    SourceSyncStatus(SourceSyncStatusMessage)
+    HealthStatus(HealthStatusMessage)
+    PagedState(PagedStateMessage)
+    PagedPage(PagedPageMessage)
+    SlideshowSlides(SlideshowSlidesMessage)
+    ReplayStatus(ReplayStatusMessage)
+    ReelStatus(ReelStatusMessage)
+    DiagnosticsResponse(DiagnosticsResponse)
+    TitleRowSourceResponse(TitleRowSourceResponse)
+    SystemAudioDevices(SystemAudioDevicesMessage)
+    AudioOutputDevices(AudioOutputDevicesMessage)
+    DisplayInventory(DisplayInventoryMessage)
+    ScreenCaptureTargets(ScreenCaptureTargetsMessage)
+    WebAccess(WebAccessMessage)
+    MultiviewResponse(MultiviewResponse)
+    MultiviewFrame(MultiviewFrameMessage)
+    LiveLanStatus(LiveLanStatus)
+    PtzPresetsResponse(PtzPresetsResponse)
+    Error(ErrorMessage)
+}
+
+/// Transport-independent union of both directions.
+@derive(Eq, Show, std.Json)
+pub enum WireMessage {
+    Client(ClientMessage)
+    Server(ServerMessage)
+}
+
+pub fn WireMessage.from_client(message: ClientMessage) -> WireMessage {
+    WireMessage.Client(message.clone())
+}
+
+pub fn WireMessage.from_server(message: ServerMessage) -> WireMessage {
+    WireMessage.Server(message.clone())
+}

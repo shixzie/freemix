@@ -1,0 +1,10 @@
+Package {
+    name: "freemix.titles"
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "image", source: .Blood, allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

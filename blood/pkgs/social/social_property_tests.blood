@@ -1,0 +1,319 @@
+namespace freemix.social
+
+// Property tests: external-id deduplication, moderation transition graph,
+// bounded queue capacity, and desk state invariants over random tapes.
+
+priv fn option_key_eq(a: Option<MessageKey>, b: Option<MessageKey>) -> bool {
+    match a {
+        .None => match b { .None => true, .Some(_) => false }
+        .Some(x) => match b {
+            .Some(y) => x.provider_id.value == y.provider_id.value
+                && x.account_id.value == y.account_id.value
+                && x.message_id.value == y.message_id.value
+            .None => false
+        }
+    }
+}
+
+priv fn rotation_has(keys: Vec<MessageKey>, key: MessageKey) -> bool {
+    for entry in keys {
+        if option_key_eq(.Some(entry.clone()), .Some(key.clone())) { return true }
+    }
+    false
+}
+
+test "dedup never creates duplicate active cards for repeated external ids" {
+    verify.property(.{ seed: 1201, trials: 90 }) { mut t =>
+        let agg = SocialAggregator.new(100, ContentPolicy.default())
+        let seen: Set<MessageKey> = Set.new()
+        let ok = true
+        let i: u64 = 0
+        while i < 60 {
+            let provider = if t.pick(2) == 0 { "p1" } else { "p2" }
+            let account = if t.pick(2) == 0 { "a1" } else { "a2" }
+            let message_id = "m${t.uint_span(0, 5)}"
+            let key = mkey(provider, account, message_id)
+            let existed = seen.contains(key.clone())
+            let count_before = agg.message_count()
+            let body = if t.pick(2) == 0 { "first body" } else { "second body" }
+            let result: Result<IngestOutcome, SocialError> = try agg.ingest(
+                incoming(provider, account, message_id, "author", body, 1 + i), ts(100 + i))
+            match result {
+                .Ok(IngestOutcome.Accepted(accepted)) => {
+                    if existed || !option_key_eq(.Some(accepted), .Some(key.clone())) {
+                        ok = false
+                    }
+                    if agg.message_count() != count_before + 1 { ok = false }
+                    let inserted = seen.insert(key)
+                    if !inserted { ok = false }
+                }
+                .Ok(IngestOutcome.Duplicate(duplicate)) => {
+                    if !existed { ok = false }
+                    if !option_key_eq(.Some(duplicate), .Some(key)) { ok = false }
+                    if agg.message_count() != count_before { ok = false }
+                }
+                .Err(_) => ok = false
+            }
+            if !ok { return false }
+            i += 1
+        }
+        if agg.message_count() != seen.len() { return false }
+        if agg.pending_len() != seen.len() { return false }
+        let pending = agg.pending_messages()
+        let active: Set<MessageKey> = Set.new()
+        for message in pending {
+            if !active.insert(message.key.clone()) { return false }
+        }
+        active.len() == seen.len()
+    }
+}
+
+test "moderation transitions follow only the pending to terminal graph" {
+    verify.property(.{ seed: 1409, trials: 90 }) { mut t =>
+        let capacity = t.uint_span(1, 3)
+        let agg = SocialAggregator.new(capacity, ContentPolicy.default())
+        let model: Map<MessageKey, ModerationStatus> = Map.new()
+        let ok = true
+        let i: u64 = 0
+        while i < 70 {
+            let action = t.pick(5)
+            let message_id = "m${t.pick(4)}"
+            let key = mkey("p", "a", message_id)
+            let now = ts(200 + i)
+            if action == 0 {
+                let existed = model.contains(key.clone())
+                let was_full = agg.pending_len() >= capacity
+                let count_before = agg.message_count()
+                let result: Result<IngestOutcome, SocialError> = try agg.ingest(
+                    incoming("p", "a", message_id, "u-${message_id}", "body", 1 + i), now)
+                match result {
+                    .Ok(IngestOutcome.Accepted(accepted)) => {
+                        if existed || was_full {
+                            ok = false
+                        }
+                        if !option_key_eq(.Some(accepted), .Some(key.clone())) { ok = false }
+                        if agg.message_count() != count_before + 1 { ok = false }
+                        model.insert(key, .Pending)
+                    }
+                    .Ok(IngestOutcome.Duplicate(duplicate)) => {
+                        if !existed { ok = false }
+                        if !option_key_eq(.Some(duplicate), .Some(key)) { ok = false }
+                        if agg.message_count() != count_before { ok = false }
+                    }
+                    .Err(.QueueFull { capacity: reported }) => {
+                        if existed || reported != capacity { ok = false }
+                        if agg.pending_len() != capacity { ok = false }
+                        if agg.message_count() != count_before { ok = false }
+                    }
+                    .Err(_) => ok = false
+                }
+            } else {
+                let current = model.lookup(key.clone())
+                let result: Result<(), SocialError> = if action == 1 {
+                    try agg.approve(key.clone())
+                } else if action == 2 {
+                    try agg.reject(key.clone(), "off topic")
+                } else if action == 3 {
+                    try agg.expire(key.clone())
+                } else {
+                    try agg.block(key.clone())
+                }
+                match result {
+                    .Ok(_) => {
+                        match current {
+                            .Some(.Pending) => {
+                                let next_status: ModerationStatus = if action == 1 { .Approved }
+                                    else if action == 2 { .Rejected }
+                                    else if action == 3 { .Expired }
+                                    else { .Blocked }
+                                model.insert(key, next_status)
+                            }
+                            _ => ok = false
+                        }
+                    }
+                    .Err(.MessageNotFound(_)) => {
+                        if current is .Some(_) { ok = false }
+                    }
+                    .Err(.MessageNotPending(_)) => {
+                        match current {
+                            .Some(status) => if status == .Pending { ok = false }
+                            .None => ok = false
+                        }
+                    }
+                    .Err(.QueueFull { .. }) => ok = false
+                }
+            }
+            if agg.pending_len() > capacity { ok = false }
+            let pending_model: u64 = 0
+            let pending_count: u64 = 0
+            for model_key in model.keys_view() {
+                let expected = model.lookup(model_key.clone()) ?? .Pending
+                if expected == .Pending { pending_count += 1 }
+                match agg.message(model_key.clone()) {
+                    .Some(stored) => {
+                        if stored.moderation.status() != expected { ok = false }
+                    }
+                    .None => ok = false
+                }
+                pending_model += 1
+            }
+            if agg.pending_len() != pending_count { ok = false }
+            if agg.message_count() != model.len() { ok = false }
+            if pending_model != model.len() { ok = false }
+            if !ok { return false }
+            i += 1
+        }
+        ok
+    }
+}
+
+test "queue full never marks an unseen message and retry succeeds after space frees" {
+    verify.property(.{ seed: 1511, trials: 80 }) { mut t =>
+        let capacity = t.uint_span(1, 3)
+        let agg = SocialAggregator.new(capacity, ContentPolicy.default())
+        let accepted: Vec<MessageKey> = Vec.new()
+        let i: u64 = 0
+        while i < capacity {
+            let key = mkey("p", "a", "m${i}")
+            let result: Result<IngestOutcome, SocialError> = try agg.ingest(
+                incoming("p", "a", "m${i}", "u", "body", i), ts(10 + i))
+            match result {
+                .Ok(IngestOutcome.Accepted(returned)) => {
+                    if !option_key_eq(.Some(returned), .Some(key.clone())) { return false }
+                    accepted.push(key)
+                }
+                _ => return false
+            }
+            i += 1
+        }
+        let refused: Result<IngestOutcome, SocialError> = try agg.ingest(
+            incoming("p", "a", "overflow", "u", "body", 100), ts(100))
+        match refused {
+            .Err(.QueueFull { .. }) => {}
+            _ => return false
+        }
+        if agg.message_count() != capacity { return false }
+        let first_key = accepted[0].clone()
+        let approved: Result<(), SocialError> = try agg.approve(first_key)
+        if approved.is_err() { return false }
+        let retried: Result<IngestOutcome, SocialError> = try agg.ingest(
+            incoming("p", "a", "overflow", "u", "body", 100), ts(101))
+        match retried {
+            .Ok(IngestOutcome.Accepted(_)) => {}
+            _ => return false
+        }
+        agg.message_count() == capacity + 1 && agg.pending_len() == capacity
+    }
+}
+
+test "desk random commands keep moderation desk invariants" {
+    verify.property(.{ seed: 1717, trials: 70 }) { mut t =>
+        let config = DeskConfig { audit_capacity: 5, rotation_capacity: 2, max_operators: 4, rotation_dwell: 1_000 }
+        let made: Result<ModerationDesk, DeskConfigError> = try ModerationDesk.new(
+            SocialAggregator.new(10, ContentPolicy.default()), config, oid("admin"))
+        let desk = match made {
+            .Ok(value) => value
+            .Err(_) => return false
+        }
+        let keys: Vec<MessageKey> = Vec.new()
+        let i: u64 = 0
+        while i < 5 {
+            let key = mkey("fake", "channel", "m${i}")
+            let ingested: Result<IngestOutcome, DeskError> = try desk.ingest(
+                incoming("fake", "channel", "m${i}", "u${i}", "body", i), ts(10 + i * 2))
+            if ingested.is_err() { return false }
+            let approved: Result<(), DeskError> = try desk.execute(
+                oid("admin"), DeskCommand.Approve(key.clone()), ts(11 + i * 2))
+            if approved.is_err() { return false }
+            keys.push(key)
+            i += 1
+        }
+        let ok = true
+        let last_key: Option<MessageKey> = .None
+        let last_generation: u64 = 0
+        let step: u64 = 0
+        while step < 70 {
+            let now = ts(100 + step * 100)
+            let key = keys[t.pick(5)].clone()
+            let action = t.pick(8)
+            if action == 0 {
+                let result: Result<(), DeskError> = try desk.execute(oid("admin"), DeskCommand.Hide(key), now)
+                match result { .Ok(_) => {}, .Err(_) => {} }
+            } else if action == 1 {
+                let result: Result<(), DeskError> = try desk.execute(oid("admin"), DeskCommand.Unhide(key), now)
+                match result { .Ok(_) => {}, .Err(_) => {} }
+            } else if action == 2 {
+                let result: Result<(), DeskError> = try desk.execute(oid("admin"), DeskCommand.Feature(key), now)
+                match result { .Ok(_) => {}, .Err(_) => {} }
+            } else if action == 3 {
+                let result: Result<(), DeskError> = try desk.execute(oid("admin"), DeskCommand.ClearOnAir, now)
+                match result { .Ok(_) => {}, .Err(_) => {} }
+            } else if action == 4 {
+                let result: Result<(), DeskError> = try desk.execute(oid("admin"), DeskCommand.AddToRotation(key), now)
+                match result { .Ok(_) => {}, .Err(_) => {} }
+            } else if action == 5 {
+                let result: Result<(), DeskError> = try desk.execute(oid("admin"), DeskCommand.RemoveFromRotation(key), now)
+                match result { .Ok(_) => {}, .Err(_) => {} }
+            } else if action == 6 {
+                let result: Result<Option<MessageKey>, DeskError> = try desk.tick(now)
+                match result { .Ok(_) => {}, .Err(_) => {} }
+            } else {
+                let result: Result<(), DeskError> = try desk.execute(
+                    oid("admin"), DeskCommand.Reject { key, reason: "later" }, now)
+                match result { .Ok(_) => {}, .Err(_) => {} }
+            }
+            let hidden = desk.hidden()
+            for hidden_key in hidden {
+                match desk.social().message(hidden_key) {
+                    .Some(message) => if !(message.moderation is .Approved) { ok = false }
+                    .None => ok = false
+                }
+            }
+            let rotation = desk.rotation()
+            if rotation.len() > 2 { ok = false }
+            let unique_rotation: Set<MessageKey> = Set.new()
+            for entry in rotation.clone() {
+                if !unique_rotation.insert(entry.clone()) { ok = false }
+                match desk.social().message(entry.clone()) {
+                    .Some(message) => if !(message.moderation is .Approved) { ok = false }
+                    .None => ok = false
+                }
+                if desk.is_hidden(entry.clone()) { ok = false }
+            }
+            let current_key: Option<MessageKey> = match desk.on_air() {
+                .Some(on_air) => {
+                    if desk.is_hidden(on_air.key.clone()) { ok = false }
+                    match desk.social().message(on_air.key.clone()) {
+                        .Some(message) => if !(message.moderation is .Approved) { ok = false }
+                        .None => ok = false
+                    }
+                    .Some(on_air.key)
+                }
+                .None => .None
+            }
+            let generation = desk.on_air_generation()
+            let changed = !option_key_eq(last_key.clone(), current_key.clone())
+            if changed {
+                if generation != last_generation + 1 { ok = false }
+            } else if generation != last_generation {
+                ok = false
+            }
+            if changed {
+                last_key = current_key
+                last_generation = generation
+            }
+            let audit = desk.audit()
+            if audit.len() > 5 { ok = false }
+            let previous_seq: u64 = 0
+            for entry in audit {
+                if entry.sequence <= previous_seq { ok = false }
+                previous_seq = entry.sequence
+            }
+            if desk.social().pending_len() != 0 { ok = false }
+            if desk.operators().len() > 4 { ok = false }
+            if !ok { ok = false }
+            step += 1
+        }
+        ok
+    }
+}

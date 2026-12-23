@@ -1,0 +1,472 @@
+/// Portable local-preview stream descriptors, holder-released leases and bounded registry.
+namespace freemix.frame
+
+/// Selects the engine output represented by a preview stream.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PreviewTarget {
+    Program
+    Preview
+    Input(freemix.types.InputId)
+}
+
+pub fn PreviewTarget.target_id(target: PreviewTarget) -> Option<u64> {
+    match target {
+        .Input(id) => .Some(id.value),
+        _ => .None,
+    }
+}
+
+/// Makes shared-image use and encoded fallback selection explicit.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PreviewTransport {
+    SharedImage
+    EncodedLoopback
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PreviewStreamDescriptorError {
+    SharedImageRequiresAdapter
+    EncodedLoopbackForbidsAdapter
+}
+
+/// Portable identity and compatibility contract for one preview stream.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct PreviewStreamDescriptor {
+    priv stream_id: PreviewStreamId
+    priv target: PreviewTarget
+    priv transport: PreviewTransport
+    priv engine_instance_id: EngineInstanceId
+    priv runtime_generation: u64
+    priv adapter_token: Option<PhysicalAdapterToken>
+}
+
+pub fn PreviewStreamDescriptor.new(
+    stream_id: PreviewStreamId,
+    target: PreviewTarget,
+    transport: PreviewTransport,
+    engine_instance_id: EngineInstanceId,
+    runtime_generation: u64,
+    adapter_token: Option<PhysicalAdapterToken>,
+) -> PreviewStreamDescriptor fails { PreviewStreamDescriptorError } {
+    match (transport, adapter_token) {
+        (.SharedImage, .None) => fail PreviewStreamDescriptorError.SharedImageRequiresAdapter,
+        (.EncodedLoopback, .Some(_)) => fail PreviewStreamDescriptorError.EncodedLoopbackForbidsAdapter,
+        _ => {},
+    }
+    PreviewStreamDescriptor { stream_id, target, transport, engine_instance_id, runtime_generation, adapter_token }
+}
+
+pub fn PreviewStreamDescriptor.stream_id(s: PreviewStreamDescriptor) -> PreviewStreamId { s.stream_id }
+pub fn PreviewStreamDescriptor.target(s: PreviewStreamDescriptor) -> PreviewTarget { s.target }
+pub fn PreviewStreamDescriptor.transport(s: PreviewStreamDescriptor) -> PreviewTransport { s.transport }
+pub fn PreviewStreamDescriptor.engine_instance_id(s: PreviewStreamDescriptor) -> EngineInstanceId { s.engine_instance_id }
+pub fn PreviewStreamDescriptor.runtime_generation(s: PreviewStreamDescriptor) -> u64 { s.runtime_generation }
+pub fn PreviewStreamDescriptor.adapter_token(s: PreviewStreamDescriptor) -> Option<PhysicalAdapterToken> { s.adapter_token }
+
+/// Importable image shape and interpretation for a shared preview lease.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PreviewImageDescriptor {
+    priv dimensions: freemix.types.VideoDimensions
+    priv pixel_format: freemix.types.PixelFormat
+    priv metadata: VideoFrameMetadata
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PreviewImageDescriptorError {
+    UnsupportedSharedImageFormat { pixel_format: freemix.types.PixelFormat }
+    Metadata(VideoFrameMetadataError)
+}
+
+pub fn PreviewImageDescriptor.new(
+    dimensions: freemix.types.VideoDimensions,
+    pixel_format: freemix.types.PixelFormat,
+    metadata: VideoFrameMetadata,
+) -> PreviewImageDescriptor fails { PreviewImageDescriptorError } {
+    if pixel_format is .I420 {
+        fail PreviewImageDescriptorError.UnsupportedSharedImageFormat { pixel_format }
+    }
+    let failure: Option<VideoFrameMetadataError> = try {
+        metadata.validate_for(pixel_format)?
+        .None
+    } catch {
+        VideoFrameMetadataError.RgbMatrixMustBeIdentity { pixel_format: pf, matrix } => .Some(VideoFrameMetadataError.RgbMatrixMustBeIdentity { pixel_format: pf, matrix }),
+        VideoFrameMetadataError.RgbAlphaModeRequired { pixel_format: pf } => .Some(VideoFrameMetadataError.RgbAlphaModeRequired { pixel_format: pf }),
+        VideoFrameMetadataError.YuvMatrixMustNotBeIdentity { pixel_format: pf } => .Some(VideoFrameMetadataError.YuvMatrixMustNotBeIdentity { pixel_format: pf }),
+        VideoFrameMetadataError.YuvAlphaModeNotAllowed { pixel_format: pf, alpha_mode } => .Some(VideoFrameMetadataError.YuvAlphaModeNotAllowed { pixel_format: pf, alpha_mode }),
+        VideoFrameMetadataError.UnsupportedPixelFormat { pixel_format: pf } => .Some(VideoFrameMetadataError.UnsupportedPixelFormat { pixel_format: pf }),
+    }
+    match failure {
+        .Some(error) => fail PreviewImageDescriptorError.Metadata(error),
+        .None => {},
+    }
+    PreviewImageDescriptor { dimensions, pixel_format, metadata }
+}
+
+pub fn PreviewImageDescriptor.dimensions(img: PreviewImageDescriptor) -> freemix.types.VideoDimensions { img.dimensions }
+pub fn PreviewImageDescriptor.pixel_format(img: PreviewImageDescriptor) -> freemix.types.PixelFormat { img.pixel_format }
+pub fn PreviewImageDescriptor.metadata(img: PreviewImageDescriptor) -> VideoFrameMetadata { img.metadata }
+
+/// One holder-released shared-image resource registration.
+@derive(Eq, Show)
+pub struct LocalPreviewLease {
+    priv stream_id: PreviewStreamId
+    priv lease_id: PreviewLeaseId
+    priv engine_instance_id: EngineInstanceId
+    priv runtime_generation: u64
+    priv adapter_token: PhysicalAdapterToken
+    priv handle_reference_id: OsHandleReferenceId
+    priv resource_lease: ResourceLease
+    priv ready_token: SynchronizationToken
+    priv release_token: SynchronizationToken
+    priv frame_sequence: u64
+    priv resize_generation: u64
+    priv image: PreviewImageDescriptor
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LocalPreviewLeaseError {
+    SharedImageTransportRequired
+    SharedImageAdapterMissing
+    AdapterMismatch { expected: PhysicalAdapterToken, actual: PhysicalAdapterToken }
+    CpuMemoryNotShareable
+    MissingReadyToken
+    MissingReleaseToken
+    HolderReleaseOwnershipRequired
+}
+
+pub fn LocalPreviewLease.new(
+    stream: PreviewStreamDescriptor,
+    lease_id: PreviewLeaseId,
+    adapter_token: PhysicalAdapterToken,
+    handle_reference_id: OsHandleReferenceId,
+    resource_lease: ResourceLease,
+    frame_sequence: u64,
+    resize_generation: u64,
+    image: PreviewImageDescriptor,
+) -> LocalPreviewLease fails { LocalPreviewLeaseError } {
+    if !(stream.transport is .SharedImage) {
+        fail LocalPreviewLeaseError.SharedImageTransportRequired
+    }
+    let expected_adapter: PhysicalAdapterToken = match stream.adapter_token {
+        .Some(token) => token,
+        .None => fail LocalPreviewLeaseError.SharedImageAdapterMissing,
+    }
+    if adapter_token != expected_adapter {
+        fail LocalPreviewLeaseError.AdapterMismatch { expected: expected_adapter, actual: adapter_token }
+    }
+    if resource_lease.memory_domain() is .Cpu {
+        fail LocalPreviewLeaseError.CpuMemoryNotShareable
+    }
+    let ready: SynchronizationToken = match resource_lease.ready_token() {
+        .Some(token) => token,
+        .None => fail LocalPreviewLeaseError.MissingReadyToken,
+    }
+    let release: SynchronizationToken = match resource_lease.release_token() {
+        .Some(token) => token,
+        .None => fail LocalPreviewLeaseError.MissingReleaseToken,
+    }
+    if !(resource_lease.release_owner().ownership() is .LeaseHolderSignals) {
+        fail LocalPreviewLeaseError.HolderReleaseOwnershipRequired
+    }
+    LocalPreviewLease {
+        stream_id: stream.stream_id,
+        lease_id,
+        engine_instance_id: stream.engine_instance_id,
+        runtime_generation: stream.runtime_generation,
+        adapter_token,
+        handle_reference_id,
+        resource_lease,
+        ready_token: ready,
+        release_token: release,
+        frame_sequence,
+        resize_generation,
+        image,
+    }
+}
+
+pub fn LocalPreviewLease.stream_id(lease: LocalPreviewLease) -> PreviewStreamId { lease.stream_id }
+pub fn LocalPreviewLease.lease_id(lease: LocalPreviewLease) -> PreviewLeaseId { lease.lease_id }
+pub fn LocalPreviewLease.engine_instance_id(lease: LocalPreviewLease) -> EngineInstanceId { lease.engine_instance_id }
+pub fn LocalPreviewLease.runtime_generation(lease: LocalPreviewLease) -> u64 { lease.runtime_generation }
+pub fn LocalPreviewLease.adapter_token(lease: LocalPreviewLease) -> PhysicalAdapterToken { lease.adapter_token }
+pub fn LocalPreviewLease.handle_reference_id(lease: LocalPreviewLease) -> OsHandleReferenceId { lease.handle_reference_id }
+pub fn LocalPreviewLease.resource_lease(lease: LocalPreviewLease) -> ResourceLease { lease.resource_lease }
+pub fn LocalPreviewLease.ready_token(lease: LocalPreviewLease) -> SynchronizationToken { lease.ready_token }
+pub fn LocalPreviewLease.release_token(lease: LocalPreviewLease) -> SynchronizationToken { lease.release_token }
+pub fn LocalPreviewLease.frame_sequence(lease: LocalPreviewLease) -> u64 { lease.frame_sequence }
+pub fn LocalPreviewLease.resize_generation(lease: LocalPreviewLease) -> u64 { lease.resize_generation }
+pub fn LocalPreviewLease.image(lease: LocalPreviewLease) -> PreviewImageDescriptor { lease.image }
+
+pub fn LocalPreviewLease.into_resource_lease(move lease: LocalPreviewLease) -> ResourceLease {
+    let LocalPreviewLease { resource_lease, .. } = lease
+    resource_lease
+}
+
+/// Consumer acknowledgement for one expected holder-signaled release value.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct PreviewReleaseAck {
+    priv stream_id: PreviewStreamId
+    priv lease_id: PreviewLeaseId
+    priv engine_instance_id: EngineInstanceId
+    priv runtime_generation: u64
+    priv release_token: SynchronizationToken
+}
+
+pub fn PreviewReleaseAck.new(
+    stream_id: PreviewStreamId,
+    lease_id: PreviewLeaseId,
+    engine_instance_id: EngineInstanceId,
+    runtime_generation: u64,
+    release_token: SynchronizationToken,
+) -> PreviewReleaseAck {
+    PreviewReleaseAck { stream_id, lease_id, engine_instance_id, runtime_generation, release_token }
+}
+
+pub fn PreviewReleaseAck.for_lease(lease: LocalPreviewLease) -> PreviewReleaseAck {
+    PreviewReleaseAck {
+        stream_id: lease.stream_id,
+        lease_id: lease.lease_id,
+        engine_instance_id: lease.engine_instance_id,
+        runtime_generation: lease.runtime_generation,
+        release_token: lease.release_token,
+    }
+}
+
+pub fn PreviewReleaseAck.stream_id(ack: PreviewReleaseAck) -> PreviewStreamId { ack.stream_id }
+pub fn PreviewReleaseAck.lease_id(ack: PreviewReleaseAck) -> PreviewLeaseId { ack.lease_id }
+pub fn PreviewReleaseAck.engine_instance_id(ack: PreviewReleaseAck) -> EngineInstanceId { ack.engine_instance_id }
+pub fn PreviewReleaseAck.runtime_generation(ack: PreviewReleaseAck) -> u64 { ack.runtime_generation }
+pub fn PreviewReleaseAck.release_token(ack: PreviewReleaseAck) -> SynchronizationToken { ack.release_token }
+
+@derive(Copy, Eq, Show)
+priv struct OutstandingPreviewLease {
+    lease_id: PreviewLeaseId
+    handle_reference_id: OsHandleReferenceId
+    resource_id: ResourceId
+    release_token: SynchronizationToken
+    deadline_ms: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PreviewLeaseRegistryError {
+    SharedImageTransportRequired
+    SharedImageAdapterMissing
+    ZeroCapacity
+    CapacityAboveHardMaximum { actual: u64, maximum: u64 }
+    ZeroTimeout
+    StreamMismatch { expected: PreviewStreamId, actual: PreviewStreamId }
+    EngineInstanceMismatch { expected: EngineInstanceId, actual: EngineInstanceId }
+    RuntimeGenerationMismatch { expected: u64, actual: u64 }
+    AdapterMismatch { expected: PhysicalAdapterToken, actual: PhysicalAdapterToken }
+    HandleReferenceStillOutstanding { handle_reference_id: OsHandleReferenceId, outstanding_lease_id: PreviewLeaseId }
+    ResourceStillOutstanding { resource_id: ResourceId, outstanding_lease_id: PreviewLeaseId }
+    LeaseIdNotIncreasing { previous: PreviewLeaseId, actual: PreviewLeaseId }
+    FrameSequenceNotIncreasing { previous: u64, actual: u64 }
+    ResizeGenerationOutOfOrder { previous: u64, actual: u64 }
+    ImageChangedWithoutResizeGeneration { resize_generation: u64 }
+    TimeoutDeadlineOverflow { monotonic_now_ms: u64, timeout_ms: u64 }
+    CapacityExhausted { maximum: u64 }
+    AcknowledgementStreamMismatch { expected: PreviewStreamId, actual: PreviewStreamId }
+    AcknowledgementEngineInstanceMismatch { expected: EngineInstanceId, actual: EngineInstanceId }
+    AcknowledgementRuntimeGenerationMismatch { expected: u64, actual: u64 }
+    UnknownOrStaleLease { lease_id: PreviewLeaseId }
+    WrongReleaseToken { lease_id: PreviewLeaseId, expected: SynchronizationToken, actual: SynchronizationToken }
+}
+
+/// Bounded producer-side lifecycle state for one shared-image preview stream.
+pub struct PreviewLeaseRegistry {
+    priv stream: PreviewStreamDescriptor
+    priv maximum_outstanding: u64
+    priv timeout_ms: u64
+    priv outstanding: Vec<OutstandingPreviewLease>
+    priv last_lease_id: Option<PreviewLeaseId> = .None
+    priv last_frame_sequence: Option<u64> = .None
+    priv last_resize_generation: Option<u64> = .None
+    priv last_image: Option<PreviewImageDescriptor> = .None
+}
+
+pub const PREVIEW_REGISTRY_HARD_MAXIMUM: u64 = 16u64
+
+pub fn PreviewLeaseRegistry.new(
+    stream: PreviewStreamDescriptor,
+    maximum_outstanding: u64,
+    timeout_ms: u64,
+) -> PreviewLeaseRegistry fails { PreviewLeaseRegistryError } {
+    if !(stream.transport is .SharedImage) {
+        fail PreviewLeaseRegistryError.SharedImageTransportRequired
+    }
+    if maximum_outstanding == 0u64 { fail PreviewLeaseRegistryError.ZeroCapacity }
+    if maximum_outstanding > PREVIEW_REGISTRY_HARD_MAXIMUM {
+        fail PreviewLeaseRegistryError.CapacityAboveHardMaximum { actual: maximum_outstanding, maximum: PREVIEW_REGISTRY_HARD_MAXIMUM }
+    }
+    if timeout_ms == 0u64 { fail PreviewLeaseRegistryError.ZeroTimeout }
+    PreviewLeaseRegistry {
+        stream,
+        maximum_outstanding,
+        timeout_ms,
+        outstanding: std.Vec.with_capacity<OutstandingPreviewLease>(maximum_outstanding),
+        last_lease_id: .None,
+        last_frame_sequence: .None,
+        last_resize_generation: .None,
+        last_image: .None,
+    }
+}
+
+/// Publishes one validated lease into bounded outstanding state.
+pub fn PreviewLeaseRegistry.issue(mut reg: PreviewLeaseRegistry, lease: LocalPreviewLease, monotonic_now_ms: u64) -> () fails { PreviewLeaseRegistryError } {
+    if lease.stream_id != reg.stream.stream_id {
+        fail PreviewLeaseRegistryError.StreamMismatch { expected: reg.stream.stream_id, actual: lease.stream_id }
+    }
+    if lease.engine_instance_id != reg.stream.engine_instance_id {
+        fail PreviewLeaseRegistryError.EngineInstanceMismatch { expected: reg.stream.engine_instance_id, actual: lease.engine_instance_id }
+    }
+    if lease.runtime_generation != reg.stream.runtime_generation {
+        fail PreviewLeaseRegistryError.RuntimeGenerationMismatch { expected: reg.stream.runtime_generation, actual: lease.runtime_generation }
+    }
+    let expected_adapter: PhysicalAdapterToken = match reg.stream.adapter_token {
+        .Some(token) => token,
+        .None => fail PreviewLeaseRegistryError.SharedImageAdapterMissing,
+    }
+    if lease.adapter_token != expected_adapter {
+        fail PreviewLeaseRegistryError.AdapterMismatch { expected: expected_adapter, actual: lease.adapter_token }
+    }
+    match reg.last_lease_id {
+        .Some(previous) if lease.lease_id <= previous => {
+            fail PreviewLeaseRegistryError.LeaseIdNotIncreasing { previous, actual: lease.lease_id }
+        },
+        _ => {},
+    }
+    match reg.last_frame_sequence {
+        .Some(previous) if lease.frame_sequence <= previous => {
+            fail PreviewLeaseRegistryError.FrameSequenceNotIncreasing { previous, actual: lease.frame_sequence }
+        },
+        _ => {},
+    }
+    match reg.last_resize_generation {
+        .Some(previous) => {
+            let valid: bool = lease.resize_generation == previous
+                || (previous < std.u64.MAX && lease.resize_generation == previous + 1u64)
+            if !valid {
+                fail PreviewLeaseRegistryError.ResizeGenerationOutOfOrder { previous, actual: lease.resize_generation }
+            }
+            if lease.resize_generation == previous {
+                let same: bool = match reg.last_image {
+                    .Some(image) => image == lease.image,
+                    .None => false,
+                }
+                if !same {
+                    fail PreviewLeaseRegistryError.ImageChangedWithoutResizeGeneration { resize_generation: previous }
+                }
+            }
+        },
+        .None => {},
+    }
+    let resource_id: ResourceId = reg.validate_resource_available(lease)?
+    if monotonic_now_ms > std.u64.MAX - reg.timeout_ms {
+        fail PreviewLeaseRegistryError.TimeoutDeadlineOverflow { monotonic_now_ms, timeout_ms: reg.timeout_ms }
+    }
+    let deadline_ms: u64 = monotonic_now_ms + reg.timeout_ms
+    if reg.outstanding.len() >= reg.maximum_outstanding {
+        fail PreviewLeaseRegistryError.CapacityExhausted { maximum: reg.maximum_outstanding }
+    }
+    reg.outstanding.push(OutstandingPreviewLease {
+        lease_id: lease.lease_id,
+        handle_reference_id: lease.handle_reference_id,
+        resource_id,
+        release_token: lease.release_token,
+        deadline_ms,
+    })
+    reg.last_lease_id = .Some(lease.lease_id)
+    reg.last_frame_sequence = .Some(lease.frame_sequence)
+    reg.last_resize_generation = .Some(lease.resize_generation)
+    reg.last_image = .Some(lease.image)
+}
+
+priv fn PreviewLeaseRegistry.validate_resource_available(reg: PreviewLeaseRegistry, lease: LocalPreviewLease) -> ResourceId fails { PreviewLeaseRegistryError } {
+    for i in 0..reg.outstanding.len() {
+        let record: OutstandingPreviewLease = reg.outstanding[i]
+        if record.handle_reference_id == lease.handle_reference_id {
+            fail PreviewLeaseRegistryError.HandleReferenceStillOutstanding {
+                handle_reference_id: lease.handle_reference_id,
+                outstanding_lease_id: record.lease_id,
+            }
+        }
+    }
+    let resource_id: ResourceId = lease.resource_lease.resource_id()
+    for i in 0..reg.outstanding.len() {
+        let record: OutstandingPreviewLease = reg.outstanding[i]
+        if record.resource_id == resource_id {
+            fail PreviewLeaseRegistryError.ResourceStillOutstanding {
+                resource_id,
+                outstanding_lease_id: record.lease_id,
+            }
+        }
+    }
+    resource_id
+}
+
+/// Removes exactly the acknowledged outstanding lease; failures leave state unchanged.
+pub fn PreviewLeaseRegistry.acknowledge_release(mut reg: PreviewLeaseRegistry, acknowledgement: PreviewReleaseAck) -> PreviewLeaseId fails { PreviewLeaseRegistryError } {
+    if acknowledgement.stream_id != reg.stream.stream_id {
+        fail PreviewLeaseRegistryError.AcknowledgementStreamMismatch { expected: reg.stream.stream_id, actual: acknowledgement.stream_id }
+    }
+    if acknowledgement.engine_instance_id != reg.stream.engine_instance_id {
+        fail PreviewLeaseRegistryError.AcknowledgementEngineInstanceMismatch { expected: reg.stream.engine_instance_id, actual: acknowledgement.engine_instance_id }
+    }
+    if acknowledgement.runtime_generation != reg.stream.runtime_generation {
+        fail PreviewLeaseRegistryError.AcknowledgementRuntimeGenerationMismatch { expected: reg.stream.runtime_generation, actual: acknowledgement.runtime_generation }
+    }
+    let position: u64 = std.u64.MAX
+    for i in 0..reg.outstanding.len() {
+        if reg.outstanding[i].lease_id == acknowledgement.lease_id {
+            position = i
+            break
+        }
+    }
+    if position == std.u64.MAX {
+        fail PreviewLeaseRegistryError.UnknownOrStaleLease { lease_id: acknowledgement.lease_id }
+    }
+    let expected_token: SynchronizationToken = reg.outstanding[position].release_token
+    if acknowledgement.release_token != expected_token {
+        fail PreviewLeaseRegistryError.WrongReleaseToken {
+            lease_id: acknowledgement.lease_id,
+            expected: expected_token,
+            actual: acknowledgement.release_token,
+        }
+    }
+    match std.Vec.try_remove(mut reg.outstanding, position) {
+        .Some(_) => acknowledgement.lease_id,
+        .None => fail PreviewLeaseRegistryError.UnknownOrStaleLease { lease_id: acknowledgement.lease_id },
+    }
+}
+
+/// Reclaims every outstanding lease whose deadline is at or before the supplied time.
+pub fn PreviewLeaseRegistry.reclaim_expired(mut reg: PreviewLeaseRegistry, monotonic_now_ms: u64) -> Vec<PreviewLeaseId> {
+    let reclaimed: Vec<PreviewLeaseId> = []
+    let remaining: Vec<OutstandingPreviewLease> = std.Vec.with_capacity<OutstandingPreviewLease>(reg.outstanding.len())
+    for i in 0..reg.outstanding.len() {
+        let record: OutstandingPreviewLease = reg.outstanding[i]
+        if record.deadline_ms <= monotonic_now_ms {
+            reclaimed.push(record.lease_id)
+        } else {
+            remaining.push(record)
+        }
+    }
+    reg.outstanding = remaining
+    reclaimed
+}
+
+/// Reclaims every outstanding lease after client disconnection.
+pub fn PreviewLeaseRegistry.reclaim_all_on_disconnect(mut reg: PreviewLeaseRegistry) -> Vec<PreviewLeaseId> {
+    let reclaimed: Vec<PreviewLeaseId> = std.Vec.with_capacity<PreviewLeaseId>(reg.outstanding.len())
+    for i in 0..reg.outstanding.len() {
+        reclaimed.push(reg.outstanding[i].lease_id)
+    }
+    reg.outstanding = []
+    reclaimed
+}
+
+pub fn PreviewLeaseRegistry.stream_descriptor(reg: PreviewLeaseRegistry) -> PreviewStreamDescriptor { reg.stream }
+pub fn PreviewLeaseRegistry.outstanding_count(reg: PreviewLeaseRegistry) -> u64 { reg.outstanding.len() }
+pub fn PreviewLeaseRegistry.capacity(reg: PreviewLeaseRegistry) -> u64 { reg.maximum_outstanding }
+pub fn PreviewLeaseRegistry.timeout_ms(reg: PreviewLeaseRegistry) -> u64 { reg.timeout_ms }

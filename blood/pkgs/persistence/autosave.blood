@@ -1,0 +1,228 @@
+namespace freemix.persistence
+
+/// One autosave file found in the bundle (`autosave/autosave-<20 digits>.json`).
+@derive(Eq, Show)
+pub struct AutosaveGeneration {
+    pub generation: u64
+    pub path: str
+}
+
+/// Result of writing one autosave generation.
+@derive(Eq, Show)
+pub struct AutosaveWrite {
+    pub generation: u64
+    pub path: str
+    pub pruned: Vec<u64>
+}
+
+/// Why recovery skipped an autosave generation.
+@derive(Eq, Show)
+pub enum AutosaveRejection {
+    Unreadable { detail: str }
+    ForeignProject { found_id: u64, expected_id: u64 }
+}
+
+/// The newest usable autosave and the newer generations that were skipped.
+@derive(Eq, Show)
+pub struct AutosaveRecovery {
+    pub recovered_generation: Option<u64>
+    pub recovered_project: Option<freemix.model.Project>
+    pub rejected: Vec<(u64, AutosaveRejection)>
+    pub differs_from_manifest: bool
+}
+
+/// Result of restoring the newest usable autosave into the bundle.
+@derive(Eq, Show)
+pub struct AutosaveRestore {
+    pub restored_generation: Option<u64>
+    pub project: Option<freemix.model.Project>
+    pub rejected_generations: Vec<u64>
+}
+
+pub fn autosave_file_path(root: str, generation: u64) -> str fails { PersistenceError } {
+    let name = autosave_generation_name(generation)?
+    join_path(autosave_directory(root), name)
+}
+
+/// Lists well-named autosave generations, oldest first. Files that do not
+/// match the exact generation scheme (including interrupted temporary files)
+/// are ignored, matching `autosave.rs`.
+pub fn list_autosaves(root: str) -> Vec<AutosaveGeneration> needs { std.sys.Fs } fails { PersistenceError } {
+    let out: Vec<AutosaveGeneration> = Vec.new()
+    let dir = autosave_directory(root)
+    let exists = path_exists(dir)?
+    if !exists {
+        return out
+    }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => fail fs_io_detail(dir, e)
+    }
+    for entry in entries {
+        if parse_autosave_generation(entry.name) is .Some(generation) {
+            out.push(AutosaveGeneration { generation, path: join_path(dir, entry.name.clone()) })
+        }
+    }
+    out.sort_by(|a: AutosaveGeneration, b: AutosaveGeneration| -> std.Ordering {
+        a.generation.cmp(b.generation)
+    })
+    out
+}
+
+/// Atomically writes `project` as the next autosave generation and prunes
+/// all but the newest `retain` generations. A failed write leaves existing
+/// generations intact. Never touches `project.json`.
+pub fn write_autosave(root: str, project: freemix.model.Project, retain: u64) -> AutosaveWrite needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    if retain < 1 || retain > MAX_AUTOSAVE_GENERATIONS {
+        fail PersistenceError.AutosaveRetention { requested: retain, maximum: MAX_AUTOSAVE_GENERATIONS }
+    }
+    let manifest = encode_project_document(project)?
+    let bytes = std.bytes.of_str(manifest)
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        fail PersistenceError.ManifestTooLarge { bytes: bytes.len(), maximum: MAX_MANIFEST_BYTES }
+    }
+    let dir = autosave_directory(root)
+    ensure_dir(dir)?
+    let existing = list_autosaves(root)?
+    let generation: u64 = if existing.len() == 0 {
+        1
+    } else {
+        let last = existing[existing.len() - 1].generation
+        if last == 0xffff_ffff_ffff_ffffu64 {
+            fail PersistenceError.GenerationExhausted
+        }
+        last + 1
+    }
+    let path = autosave_file_path(root, generation)?
+    write_text_atomic(path, manifest)?
+    let keep_existing: u64 = if retain > 0 { retain - 1 } else { 0 }
+    let pruned: Vec<u64> = Vec.new()
+    if existing.len() > keep_existing {
+        let prune_count = existing.len() - keep_existing
+        for i in 0..prune_count {
+            let old = existing[i]
+            try {
+                std.sys.Fs.remove(old.path)?
+            } catch {
+                e => match e.kind {
+                    std.sys.IoKind.NotFound => {}
+                    _ => fail fs_io_detail(old.path, e)
+                }
+            }
+            pruned.push(old.generation)
+        }
+    }
+    AutosaveWrite { generation, path, pruned }
+}
+
+/// Finds the newest autosave that strictly parses, validates, has schema 118,
+/// and belongs to the bundle's project when the manifest loads. Unusable
+/// newer generations are reported, not returned as errors.
+pub fn recover_autosave(root: str) -> AutosaveRecovery needs { std.sys.Fs } fails { PersistenceError } {
+    let manifest: Option<freemix.model.Project> = try {
+        .Some(load_project_bundle(root)?)
+    } catch {
+        _ => .None
+    }
+    let rejected: Vec<(u64, AutosaveRejection)> = Vec.new()
+    let generations = list_autosaves(root)?
+    let i = generations.len()
+    while i > 0 {
+        i -= 1
+        let candidate = generations[i]
+        let snapshot = try {
+            let text = read_text_bounded(candidate.path, MAX_MANIFEST_BYTES, "autosave")?
+            decode_project_document(text)?
+        } catch {
+            e => {
+                rejected.push((candidate.generation, AutosaveRejection.Unreadable { detail: PersistenceError.message(e) }))
+                continue
+            }
+        }
+        match manifest {
+            .Some(current) => {
+                if current.id.value != snapshot.id.value {
+                    rejected.push((
+                        candidate.generation,
+                        AutosaveRejection.ForeignProject { found_id: snapshot.id.value, expected_id: current.id.value },
+                    ))
+                    continue
+                }
+                let differs = current != snapshot
+                return AutosaveRecovery {
+                    recovered_generation: .Some(candidate.generation),
+                    recovered_project: .Some(snapshot),
+                    rejected,
+                    differs_from_manifest: differs,
+                }
+            },
+            .None => {
+                return AutosaveRecovery {
+                    recovered_generation: .Some(candidate.generation),
+                    recovered_project: .Some(snapshot),
+                    rejected,
+                    differs_from_manifest: true,
+                }
+            },
+        }
+    }
+    AutosaveRecovery {
+        recovered_generation: .None,
+        recovered_project: .None,
+        rejected,
+        differs_from_manifest: false,
+    }
+}
+
+/// Whether a usable autosave exists that differs from the durable manifest
+/// (the dirty flag used to offer recovery after an unclean shutdown).
+pub fn autosave_newer_than_project(root: str) -> bool needs { std.sys.Fs } fails { PersistenceError } {
+    let recovery = recover_autosave(root)?
+    recovery.recovered_project.is_some() && recovery.differs_from_manifest
+}
+
+/// Restores the newest usable autosave as the durable manifest, clearing the
+/// autosave directory on success. Returns the project that was restored, or
+/// `None` when no usable autosave exists.
+pub fn restore_autosave(root: str) -> AutosaveRestore needs { std.sys.Fs } fails { PersistenceError } {
+    let recovery = recover_autosave(root)?
+    let rejected_generations: Vec<u64> = Vec.new()
+    for i in 0..recovery.rejected.len() {
+        rejected_generations.push(recovery.rejected[i].0)
+    }
+    let recovered_generation = recovery.recovered_generation
+    let recovered_project = recovery.recovered_project.clone()
+    match recovered_project {
+        .Some(project) => {
+            save_project_bundle(root, project.clone())?
+            AutosaveRestore {
+                restored_generation: recovered_generation,
+                project: .Some(project),
+                rejected_generations,
+            }
+        },
+        .None => AutosaveRestore {
+            restored_generation: .None,
+            project: .None,
+            rejected_generations,
+        },
+    }
+}
+
+/// Removes all autosave generations from a bundle (called after a clean save).
+pub fn clear_autosave_directory(root: str) needs { std.sys.Fs } fails { PersistenceError } {
+    let dir = autosave_directory(root)
+    try {
+        let exists = std.sys.Fs.exists(dir)?
+        if exists {
+            std.sys.Fs.remove_tree(dir)?
+        }
+    } catch {
+        e => match e.kind {
+            std.sys.IoKind.NotFound => {}
+            _ => fail fs_io_detail(dir, e)
+        }
+    }
+}

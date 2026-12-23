@@ -1,0 +1,1300 @@
+namespace freemix.preset
+
+/// Q16 fixed-point 1.0 (fm-animation::easing::EASE_ONE).
+pub const EASE_ONE: u64 = 65_536
+pub const MIN_BEZIER_Y: i64 = -65_536
+pub const MAX_BEZIER_Y: i64 = 131_072
+/// Longest phase, in frames.
+pub const MAX_PHASE_FRAMES: u64 = 36_000
+/// Most tracks one clip may hold.
+pub const MAX_CLIP_TRACKS: u64 = 256
+/// Most keyframes one track may hold.
+pub const MAX_TRACK_KEYS: u64 = 256
+/// Most keyframes one clip may hold across all tracks.
+pub const MAX_CLIP_KEYS: u64 = 4096
+/// Most keyframes one motion may hold across its tracks.
+pub const MAX_MOTION_KEYS: u64 = 1024
+
+/// Basis points meaning a scale factor of 1.0.
+pub const SCALE_IDENTITY_BP: i64 = 10_000
+/// Largest scale, 10.0, in basis points.
+pub const MAX_SCALE_BP: i64 = 100_000
+/// Fully opaque animated opacity.
+pub const OPACITY_IDENTITY: i64 = 255
+/// Normalized garbage matte coordinate unit.
+pub const GARBAGE_MATTE_UNIT: i64 = 1000
+/// Maximum garbage matte feather.
+pub const MAX_GARBAGE_MATTE_FEATHER: i64 = 64
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MotionPhase {
+    In
+    Out
+}
+
+pub fn MotionPhase.name(phase: MotionPhase) -> str {
+    match phase {
+        .In => "in"
+        .Out => "out"
+    }
+}
+
+pub fn parse_motion_phase(name: str) -> MotionPhase fails { PresetError } {
+    match name {
+        "in" => .In
+        "out" => .Out
+        _ => fail PresetError.Malformed { offset: 0, message: "unknown animation phase value `${name}`" }
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum EasingPreset {
+    Linear
+    Hold
+    QuadIn
+    QuadOut
+    QuadInOut
+    CubicIn
+    CubicOut
+    CubicInOut
+    SineIn
+    SineOut
+    SineInOut
+    BackIn
+    BackOut
+    BackInOut
+    BounceIn
+    BounceOut
+    BounceInOut
+}
+
+pub const EASING_PRESETS: [EasingPreset; 17] = [
+    EasingPreset.Linear,
+    EasingPreset.Hold,
+    EasingPreset.QuadIn,
+    EasingPreset.QuadOut,
+    EasingPreset.QuadInOut,
+    EasingPreset.CubicIn,
+    EasingPreset.CubicOut,
+    EasingPreset.CubicInOut,
+    EasingPreset.SineIn,
+    EasingPreset.SineOut,
+    EasingPreset.SineInOut,
+    EasingPreset.BackIn,
+    EasingPreset.BackOut,
+    EasingPreset.BackInOut,
+    EasingPreset.BounceIn,
+    EasingPreset.BounceOut,
+    EasingPreset.BounceInOut,
+]
+
+pub fn EasingPreset.id(preset: EasingPreset) -> str {
+    match preset {
+        .Linear => "linear"
+        .Hold => "hold"
+        .QuadIn => "quad-in"
+        .QuadOut => "quad-out"
+        .QuadInOut => "quad-in-out"
+        .CubicIn => "cubic-in"
+        .CubicOut => "cubic-out"
+        .CubicInOut => "cubic-in-out"
+        .SineIn => "sine-in"
+        .SineOut => "sine-out"
+        .SineInOut => "sine-in-out"
+        .BackIn => "back-in"
+        .BackOut => "back-out"
+        .BackInOut => "back-in-out"
+        .BounceIn => "bounce-in"
+        .BounceOut => "bounce-out"
+        .BounceInOut => "bounce-in-out"
+    }
+}
+
+pub fn EasingPreset.from_id(id: str) -> Option<EasingPreset> {
+    for preset in EASING_PRESETS {
+        if preset.id() == id {
+            return .Some(preset)
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum MotionEasing {
+    Step
+    Preset { preset: EasingPreset }
+    CubicBezier { x1: u64, y1: i64, x2: u64, y2: i64 }
+}
+
+pub fn EasingPreset.easing(preset: EasingPreset) -> MotionEasing {
+    MotionEasing.Preset { preset }
+}
+
+pub fn MotionEasing.from_preset(preset: EasingPreset) -> MotionEasing {
+    MotionEasing.Preset { preset }
+}
+
+pub fn MotionEasing.bezier(x1: u64, y1: i64, x2: u64, y2: i64) -> MotionEasing fails { PresetError } {
+    if x1 > EASE_ONE || x2 > EASE_ONE {
+        fail PresetError.Invalid { message: "bezier control x is outside 0..=65536" }
+    }
+    if y1 < MIN_BEZIER_Y || y1 > MAX_BEZIER_Y || y2 < MIN_BEZIER_Y || y2 > MAX_BEZIER_Y {
+        fail PresetError.Invalid { message: "bezier control y is outside -65536..=131072" }
+    }
+    .CubicBezier { x1, y1, x2, y2 }
+}
+
+pub fn MotionEasing.is_valid(easing: MotionEasing) -> bool {
+    match easing {
+        .CubicBezier { x1, y1, x2, y2 } => x1 <= EASE_ONE && x2 <= EASE_ONE && y1 >= MIN_BEZIER_Y && y1 <= MAX_BEZIER_Y && y2 >= MIN_BEZIER_Y && y2 <= MAX_BEZIER_Y
+        _ => true
+    }
+}
+
+pub fn MotionEasing.preset(preset: EasingPreset) -> MotionEasing {
+    MotionEasing.Preset { preset }
+}
+
+// ---- Easing evaluation (Q16 progress -> Q16 eased value) ----
+
+priv fn round_div_u64(numerator: u64, denominator: u64) -> u64 {
+    (numerator + denominator / 2) / denominator
+}
+
+priv fn div_floor_i64(numerator: i64, denominator: i64) -> i64 {
+    std.i64.div_floor(numerator, denominator)
+}
+
+priv fn quad_in(p: u64) -> u64 {
+    round_div_u64(p * p, EASE_ONE)
+}
+
+priv fn cubic_in(p: u64) -> u64 {
+    round_div_u64(p * p * p, EASE_ONE * EASE_ONE)
+}
+
+priv fn sine_in_f64(p: u64) -> f64 {
+    let t = p.to_f64() / EASE_ONE.to_f64()
+    let angle = t * 1.5707963267948966
+    1.0 - std.f64.cos(angle)
+}
+
+priv fn back_in_f64(p: u64) -> f64 {
+    let t = p.to_f64() / EASE_ONE.to_f64()
+    let c1 = 1.70158
+    (c1 + 1.0) * t * t * t - c1 * t * t
+}
+
+priv fn back_in_out_low_f64(p: u64) -> f64 {
+    let u = 2.0 * p.to_f64() / EASE_ONE.to_f64()
+    let c2 = 2.5949095
+    u * u * ((c2 + 1.0) * u - c2) / 2.0
+}
+
+priv fn bounce_out_f64(p: u64) -> f64 {
+    let t = p.to_f64() / EASE_ONE.to_f64()
+    let n1 = 7.5625
+    let d1 = 2.75
+    if t < 1.0 / d1 {
+        n1 * t * t
+    } else if t < 2.0 / d1 {
+        let u = t - 1.5 / d1
+        n1 * u * u + 0.75
+    } else if t < 2.5 / d1 {
+        let u = t - 2.25 / d1
+        n1 * u * u + 0.9375
+    } else {
+        let u = t - 2.625 / d1
+        n1 * u * u + 0.984375
+    }
+}
+
+priv fn round_to_q16(value: f64) -> i64 {
+    std.f64.round(value * EASE_ONE.to_f64()).to_i64()
+}
+
+priv fn bezier_apply(x1: u64, y1: i64, x2: u64, y2: i64, progress: u64) -> i64 {
+    if progress == 0 {
+        return 0
+    }
+    if progress >= EASE_ONE {
+        return EASE_ONE.to_i64()
+    }
+    let px = progress.to_f64() / EASE_ONE.to_f64()
+    let cx1 = x1.to_f64() / EASE_ONE.to_f64()
+    let cy1 = y1.to_f64() / EASE_ONE.to_f64()
+    let cx2 = x2.to_f64() / EASE_ONE.to_f64()
+    let cy2 = y2.to_f64() / EASE_ONE.to_f64()
+    let low = 0.0
+    let high = 1.0
+    let step: u64 = 0
+    while step < 24 {
+        let middle = (low + high) * 0.5
+        let u = 1.0 - middle
+        let x = 3.0 * u * u * middle * cx1 + 3.0 * u * middle * middle * cx2 + middle * middle * middle
+        if x >= px {
+            high = middle
+        } else {
+            low = middle
+        }
+        step += 1
+    }
+    let t = high
+    let u = 1.0 - t
+    let y = 3.0 * u * u * t * cy1 + 3.0 * u * t * t * cy2 + t * t * t
+    round_to_q16(y)
+}
+
+/// Maps Q16 progress to a Q16 eased value, mirroring fm-animation easing.
+pub fn easing_apply(easing: MotionEasing, progress: u64) -> i64 {
+    let p = if progress > EASE_ONE { EASE_ONE } else { progress }
+    match easing {
+        .Step => if p >= EASE_ONE { EASE_ONE.to_i64() } else { 0 }
+        .Preset { preset } => easing_preset_apply(preset, p)
+        .CubicBezier { x1, y1, x2, y2 } => bezier_apply(x1, y1, x2, y2, p)
+    }
+}
+
+priv fn easing_preset_apply(preset: EasingPreset, p: u64) -> i64 {
+    match preset {
+        .Linear => p.to_i64()
+        .Hold => if p >= EASE_ONE { EASE_ONE.to_i64() } else { 0 }
+        .QuadIn => quad_in(p).to_i64()
+        .QuadOut => (EASE_ONE - quad_in(EASE_ONE - p)).to_i64()
+        .QuadInOut => if 2 * p < EASE_ONE {
+            round_div_u64(2 * p * p, EASE_ONE).to_i64()
+        } else {
+            let q = EASE_ONE - p
+            (EASE_ONE - round_div_u64(2 * q * q, EASE_ONE)).to_i64()
+        }
+        .CubicIn => cubic_in(p).to_i64()
+        .CubicOut => (EASE_ONE - cubic_in(EASE_ONE - p)).to_i64()
+        .CubicInOut => if 2 * p < EASE_ONE {
+            round_div_u64(4 * p * p * p, EASE_ONE * EASE_ONE).to_i64()
+        } else {
+            let q = EASE_ONE - p
+            (EASE_ONE - round_div_u64(4 * q * q * q, EASE_ONE * EASE_ONE)).to_i64()
+        }
+        .SineIn => round_to_q16(sine_in_f64(p))
+        .SineOut => EASE_ONE.to_i64() - round_to_q16(sine_in_f64(EASE_ONE - p))
+        .SineInOut => if 2 * p < EASE_ONE {
+            round_to_q16((1.0 - std.f64.cos(3.141592653589793 * p.to_f64() / EASE_ONE.to_f64())) / 2.0)
+        } else {
+            EASE_ONE.to_i64() - round_to_q16((1.0 - std.f64.cos(3.141592653589793 * (EASE_ONE - p).to_f64() / EASE_ONE.to_f64())) / 2.0)
+        }
+        .BackIn => round_to_q16(back_in_f64(p))
+        .BackOut => EASE_ONE.to_i64() - round_to_q16(back_in_f64(EASE_ONE - p))
+        .BackInOut => if 2 * p < EASE_ONE {
+            round_to_q16(back_in_out_low_f64(p))
+        } else {
+            EASE_ONE.to_i64() - round_to_q16(back_in_out_low_f64(EASE_ONE - p))
+        }
+        .BounceIn => EASE_ONE.to_i64() - round_to_q16(bounce_out_f64(EASE_ONE - p))
+        .BounceOut => round_to_q16(bounce_out_f64(p))
+        .BounceInOut => if 2 * p < EASE_ONE {
+            round_to_q16((1.0 - bounce_out_f64(EASE_ONE - 2 * p)) / 2.0)
+        } else {
+            EASE_ONE.to_i64() - round_to_q16((1.0 - bounce_out_f64(2 * p - EASE_ONE)) / 2.0)
+        }
+    }
+}
+
+/// Q16 progress `floor(elapsed * EASE_ONE / duration)`.
+pub fn progress_q16(elapsed: u64, duration: u64) -> u64 {
+    if duration == 0 || elapsed >= duration {
+        return EASE_ONE
+    }
+    elapsed * EASE_ONE / duration
+}
+
+/// `from + trunc((to - from) * eased / EASE_ONE)`, saturating at i64.
+pub fn ease_between(from: i64, to: i64, eased: i64) -> i64 {
+    let difference = try {
+        std.i64.checked_sub(to, from)?
+    } catch {
+        _ => return if to >= from { std.i64.MAX } else { std.i64.MIN }
+    }
+    let product = try {
+        std.i64.checked_mul(difference, eased)?
+    } catch {
+        _ => {
+            let value = from.to_f64() + difference.to_f64() * eased.to_f64() / EASE_ONE.to_f64()
+            return clamp_f64_to_i64(value)
+        }
+    }
+    let offset = product / EASE_ONE.to_i64()
+    try {
+        std.i64.checked_add(from, offset)?
+    } catch {
+        _ => if offset >= 0 { std.i64.MAX } else { std.i64.MIN }
+    }
+}
+
+priv fn clamp_f64_to_i64(value: f64) -> i64 {
+    if value >= 9_223_372_036_854_775_807.0 {
+        std.i64.MAX
+    } else if value <= -9_223_372_036_854_775_808.0 {
+        std.i64.MIN
+    } else {
+        value.to_i64()
+    }
+}
+
+// ---- Motion properties and values ----
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MotionProperty {
+    PositionX
+    PositionY
+    ScaleX
+    ScaleY
+    Rotation
+    Opacity
+    CropLeft
+    CropTop
+    CropRight
+    CropBottom
+    Color
+    MattePoint1X
+    MattePoint1Y
+    MattePoint2X
+    MattePoint2Y
+    MattePoint3X
+    MattePoint3Y
+    MattePoint4X
+    MattePoint4Y
+    MattePoint5X
+    MattePoint5Y
+    MattePoint6X
+    MattePoint6Y
+    MattePoint7X
+    MattePoint7Y
+    MattePoint8X
+    MattePoint8Y
+    MatteInvert
+    MatteFeather
+}
+
+pub const MOTION_PROPERTIES: [MotionProperty; 29] = [
+    MotionProperty.PositionX,
+    MotionProperty.PositionY,
+    MotionProperty.ScaleX,
+    MotionProperty.ScaleY,
+    MotionProperty.Rotation,
+    MotionProperty.Opacity,
+    MotionProperty.CropLeft,
+    MotionProperty.CropTop,
+    MotionProperty.CropRight,
+    MotionProperty.CropBottom,
+    MotionProperty.Color,
+    MotionProperty.MattePoint1X,
+    MotionProperty.MattePoint1Y,
+    MotionProperty.MattePoint2X,
+    MotionProperty.MattePoint2Y,
+    MotionProperty.MattePoint3X,
+    MotionProperty.MattePoint3Y,
+    MotionProperty.MattePoint4X,
+    MotionProperty.MattePoint4Y,
+    MotionProperty.MattePoint5X,
+    MotionProperty.MattePoint5Y,
+    MotionProperty.MattePoint6X,
+    MotionProperty.MattePoint6Y,
+    MotionProperty.MattePoint7X,
+    MotionProperty.MattePoint7Y,
+    MotionProperty.MattePoint8X,
+    MotionProperty.MattePoint8Y,
+    MotionProperty.MatteInvert,
+    MotionProperty.MatteFeather,
+]
+
+pub fn MotionProperty.json_name(property: MotionProperty) -> str {
+    match property {
+        .PositionX => "position_x"
+        .PositionY => "position_y"
+        .ScaleX => "scale_x"
+        .ScaleY => "scale_y"
+        .Rotation => "rotation"
+        .Opacity => "opacity"
+        .CropLeft => "crop_left"
+        .CropTop => "crop_top"
+        .CropRight => "crop_right"
+        .CropBottom => "crop_bottom"
+        .Color => "color"
+        .MattePoint1X => "matte_point_1_x"
+        .MattePoint1Y => "matte_point_1_y"
+        .MattePoint2X => "matte_point_2_x"
+        .MattePoint2Y => "matte_point_2_y"
+        .MattePoint3X => "matte_point_3_x"
+        .MattePoint3Y => "matte_point_3_y"
+        .MattePoint4X => "matte_point_4_x"
+        .MattePoint4Y => "matte_point_4_y"
+        .MattePoint5X => "matte_point_5_x"
+        .MattePoint5Y => "matte_point_5_y"
+        .MattePoint6X => "matte_point_6_x"
+        .MattePoint6Y => "matte_point_6_y"
+        .MattePoint7X => "matte_point_7_x"
+        .MattePoint7Y => "matte_point_7_y"
+        .MattePoint8X => "matte_point_8_x"
+        .MattePoint8Y => "matte_point_8_y"
+        .MatteInvert => "matte_invert"
+        .MatteFeather => "matte_feather"
+    }
+}
+
+pub fn MotionProperty.from_json_name(name: str) -> Option<MotionProperty> {
+    for property in MOTION_PROPERTIES {
+        if property.json_name() == name {
+            return .Some(property)
+        }
+    }
+    .None
+}
+
+pub fn MotionProperty.range(property: MotionProperty) -> Option<(i64, i64)> {
+    match property {
+        .PositionX | .PositionY | .Rotation => .Some((-2_147_483_648, 2_147_483_647))
+        .ScaleX | .ScaleY => .Some((0, MAX_SCALE_BP))
+        .Opacity => .Some((0, OPACITY_IDENTITY))
+        .CropLeft | .CropTop | .CropRight | .CropBottom => .Some((0, 2_147_483_647))
+        .MattePoint1X | .MattePoint1Y | .MattePoint2X | .MattePoint2Y | .MattePoint3X | .MattePoint3Y | .MattePoint4X | .MattePoint4Y | .MattePoint5X | .MattePoint5Y | .MattePoint6X | .MattePoint6Y | .MattePoint7X | .MattePoint7Y | .MattePoint8X | .MattePoint8Y => .Some((0, GARBAGE_MATTE_UNIT))
+        .MatteInvert => .Some((0, 1))
+        .MatteFeather => .Some((0, MAX_GARBAGE_MATTE_FEATHER))
+        .Color => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MotionValue {
+    Scalar { value: i64 }
+    Color { r: u8, g: u8, b: u8, a: u8 }
+}
+
+pub fn MotionProperty.accepts(property: MotionProperty, value: MotionValue) -> bool {
+    match (property.range(), value) {
+        (.Some((low, high)), .Scalar { value }) => value >= low && value <= high
+        (.None, .Color { .. }) => true
+        _ => false
+    }
+}
+
+pub fn MotionProperty.clamp(property: MotionProperty, value: MotionValue) -> MotionValue {
+    match (property.range(), value) {
+        (.Some((low, high)), .Scalar { value }) => {
+            let clamped = if value < low { low } else if value > high { high } else { value }
+            .Scalar { value: clamped }
+        }
+        _ => value
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MotionLayering {
+    Offset
+    Factor
+    Override
+}
+
+pub fn MotionProperty.layering(property: MotionProperty) -> MotionLayering {
+    match property {
+        .ScaleX | .ScaleY | .Opacity => .Factor
+        .Color | .MattePoint1X | .MattePoint1Y | .MattePoint2X | .MattePoint2Y | .MattePoint3X | .MattePoint3Y | .MattePoint4X | .MattePoint4Y | .MattePoint5X | .MattePoint5Y | .MattePoint6X | .MattePoint6Y | .MattePoint7X | .MattePoint7Y | .MattePoint8X | .MattePoint8Y | .MatteInvert | .MatteFeather => .Override
+        _ => .Offset
+    }
+}
+
+pub fn MotionProperty.identity(property: MotionProperty) -> Option<MotionValue> {
+    match property {
+        .ScaleX | .ScaleY => .Some(.Scalar { value: SCALE_IDENTITY_BP })
+        .Opacity => .Some(.Scalar { value: OPACITY_IDENTITY })
+        .Color | .MattePoint1X | .MattePoint1Y | .MattePoint2X | .MattePoint2Y | .MattePoint3X | .MattePoint3Y | .MattePoint4X | .MattePoint4Y | .MattePoint5X | .MattePoint5Y | .MattePoint6X | .MattePoint6Y | .MattePoint7X | .MattePoint7Y | .MattePoint8X | .MattePoint8Y | .MatteInvert | .MatteFeather => .None
+        _ => .Some(.Scalar { value: 0 })
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MotionKeyframe {
+    pub frame: u64
+    pub value: MotionValue
+    pub easing: MotionEasing
+}
+
+@derive(Eq, Show)
+pub struct MotionTrack {
+    pub property: MotionProperty
+    pub keys: Vec<MotionKeyframe>
+}
+
+@derive(Copy, Eq, Show)
+pub struct MotionTimebase {
+    pub numerator: u64
+    pub denominator: u64
+}
+
+pub fn MotionTimebase.is_valid(timebase: MotionTimebase) -> bool {
+    if timebase.numerator == 0 || timebase.denominator == 0 || timebase.numerator > 4_294_967_295 || timebase.denominator > 4_294_967_295 {
+        return false
+    }
+    gcd_u64(timebase.numerator, timebase.denominator) == 1
+}
+
+pub fn gcd_u64(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let remainder = x % y
+        x = y
+        y = remainder
+    }
+    x
+}
+
+pub fn parse_timebase(text: str) -> MotionTimebase fails { PresetError } {
+    let parts = text.split("/")
+    if parts.len() != 2 {
+        fail PresetError.Malformed { offset: 0, message: "timebase `${text}` is not a lowest-terms `N/D` rate" }
+    }
+    let num_text = parts[0].clone()
+    let den_text = parts[1].clone()
+    let parse_part = parse_timebase_part(num_text)
+    let numerator = match parse_part {
+        .Some(value) => value
+        .None => fail PresetError.Malformed { offset: 0, message: "timebase `${text}` is not a lowest-terms `N/D` rate" }
+    }
+    let denominator = match parse_timebase_part(den_text) {
+        .Some(value) => value
+        .None => fail PresetError.Malformed { offset: 0, message: "timebase `${text}` is not a lowest-terms `N/D` rate" }
+    }
+    if numerator == 0 || denominator == 0 || numerator > 4_294_967_295 || denominator > 4_294_967_295 {
+        fail PresetError.Malformed { offset: 0, message: "timebase `${text}` is not a lowest-terms `N/D` rate" }
+    }
+    if gcd_u64(numerator, denominator) != 1 {
+        fail PresetError.Malformed { offset: 0, message: "timebase `${text}` is not a lowest-terms `N/D` rate" }
+    }
+    MotionTimebase { numerator, denominator }
+}
+
+priv fn parse_timebase_part(digits: str) -> Option<u64> {
+    if digits.is_empty() {
+        return .None
+    }
+    let bytes = std.bytes.of_str(digits)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 48 || b > 57 {
+            return .None
+        }
+    }
+    if digits.len() > 1 && digits.byte(0) == 48 {
+        return .None
+    }
+    try {
+        .Some(std.text.parse_u64(digits)?)
+    } catch {
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct PhaseMotion {
+    pub timebase: MotionTimebase
+    pub frames: u64
+    pub width: u64
+    pub height: u64
+    pub tracks: Vec<MotionTrack>
+}
+
+@derive(Eq, Show)
+pub struct AnimationPresetFile {
+    pub name: str
+    pub phase: MotionPhase
+    pub motion: PhaseMotion
+}
+
+pub fn validate_phase_motion(motion: PhaseMotion) fails { PresetError } {
+    if !motion.timebase.is_valid() {
+        fail PresetError.Invalid { message: "timebase is not a lowest-terms N/D rate" }
+    }
+    if motion.frames > MAX_PHASE_FRAMES {
+        fail PresetError.Invalid { message: "phase of ${motion.frames} frames exceeds ${MAX_PHASE_FRAMES}" }
+    }
+    if motion.width == 0 || motion.height == 0 {
+        fail PresetError.Invalid { message: "a motion's reference box must not be empty" }
+    }
+    if motion.tracks.len() == 0 {
+        fail PresetError.Invalid { message: "the phase animates nothing to save" }
+    }
+    if motion.tracks.len() > MAX_CLIP_TRACKS {
+        fail PresetError.Invalid { message: "${motion.tracks.len()} tracks exceed ${MAX_CLIP_TRACKS}" }
+    }
+    let total: u64 = 0
+    let previous_property: Option<MotionProperty> = .None
+    for track in motion.tracks {
+        match previous_property {
+            .Some(prev) if prev >= track.property => fail PresetError.Invalid { message: "animation preset tracks must be sorted by property without repeats" }
+            _ => ()
+        }
+        previous_property = .Some(track.property)
+        if track.keys.len() == 0 {
+            fail PresetError.Invalid { message: "track ${track.property.json_name()} has no keys" }
+        }
+        if track.keys.len() > MAX_TRACK_KEYS {
+            fail PresetError.Invalid { message: "track ${track.property.json_name()} has ${track.keys.len()} keys, more than ${MAX_TRACK_KEYS}" }
+        }
+        let previous_frame: Option<u64> = .None
+        for key in track.keys {
+            if !key.easing.is_valid() {
+                fail PresetError.Invalid { message: "bezier control point out of range" }
+            }
+            match previous_frame {
+                .Some(prev) if key.frame <= prev => fail PresetError.Invalid { message: "track ${track.property.json_name()} keys are not strictly increasing at frame ${key.frame}" }
+                _ => ()
+            }
+            if key.frame > motion.frames {
+                fail PresetError.Invalid { message: "track ${track.property.json_name()} key at frame ${key.frame} is outside its phase" }
+            }
+            if !track.property.accepts(key.value) {
+                fail PresetError.Invalid { message: "track ${track.property.json_name()} key at frame ${key.frame} has an invalid value" }
+            }
+            previous_frame = .Some(key.frame)
+            total += 1
+        }
+    }
+    if total > MAX_MOTION_KEYS {
+        fail PresetError.Invalid { message: "${total} keys exceed ${MAX_MOTION_KEYS}" }
+    }
+}
+
+// ---- Built-in In/Out animation presets (fm-animation::preset) ----
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AnimationPreset {
+    Fade
+    SlideFromLeft
+    SlideFromRight
+    SlideFromTop
+    SlideFromBottom
+    Pop
+    Wipe
+    Drop
+}
+
+pub const ANIMATION_PRESETS: [AnimationPreset; 8] = [
+    AnimationPreset.Fade,
+    AnimationPreset.SlideFromLeft,
+    AnimationPreset.SlideFromRight,
+    AnimationPreset.SlideFromTop,
+    AnimationPreset.SlideFromBottom,
+    AnimationPreset.Pop,
+    AnimationPreset.Wipe,
+    AnimationPreset.Drop,
+]
+
+pub fn AnimationPreset.id(preset: AnimationPreset) -> str {
+    match preset {
+        .Fade => "fade"
+        .SlideFromLeft => "slide-from-left"
+        .SlideFromRight => "slide-from-right"
+        .SlideFromTop => "slide-from-top"
+        .SlideFromBottom => "slide-from-bottom"
+        .Pop => "pop"
+        .Wipe => "wipe"
+        .Drop => "drop"
+    }
+}
+
+pub fn AnimationPreset.from_id(id: str) -> Option<AnimationPreset> {
+    for preset in ANIMATION_PRESETS {
+        if preset.id() == id {
+            return .Some(preset)
+        }
+    }
+    .None
+}
+
+/// The target's static placement and the canvas used to compute off-canvas
+/// distances and crop extents.
+@derive(Copy, Eq, Show)
+pub struct PresetGeometry {
+    pub x: i64
+    pub y: i64
+    pub width: u64
+    pub height: u64
+    pub canvas_width: u64
+    pub canvas_height: u64
+}
+
+priv fn clamp_preset_scalar(property: MotionProperty, value: i64) -> i64 {
+    match property.range() {
+        .Some((low, high)) => if value < low { low } else if value > high { high } else { value }
+        .None => value
+    }
+}
+
+priv fn preset_track(property: MotionProperty, from: i64, to: i64, easing: MotionEasing, duration: u64) -> MotionTrack {
+    let keys: Vec<MotionKeyframe> = Vec.new()
+    let clamped_to = clamp_preset_scalar(property, to)
+    if duration == 0 {
+        keys.push(MotionKeyframe { frame: 0, value: MotionValue.Scalar { value: clamped_to }, easing: MotionEasing.Preset { preset: EasingPreset.Linear } })
+    } else {
+        keys.push(MotionKeyframe { frame: 0, value: MotionValue.Scalar { value: clamp_preset_scalar(property, from) }, easing })
+        keys.push(MotionKeyframe { frame: duration, value: MotionValue.Scalar { value: clamped_to }, easing: MotionEasing.Preset { preset: EasingPreset.Linear } })
+    }
+    MotionTrack { property, keys }
+}
+
+/// The tracks a built-in preset generates for `phase` over `duration` frames,
+/// relative to the target's static values.
+pub fn AnimationPreset.tracks(preset: AnimationPreset, phase: MotionPhase, duration: u64, geometry: PresetGeometry) -> Vec<MotionTrack> {
+    let x = geometry.x
+    let y = geometry.y
+    let width = geometry.width.to_i64()
+    let height = geometry.height.to_i64()
+    let off_left = -(x + width)
+    let off_right = geometry.canvas_width.to_i64() - x
+    let off_top = -(y + height)
+    let off_bottom = geometry.canvas_height.to_i64() - y
+    let out: Vec<MotionTrack> = Vec.new()
+    let linear = EasingPreset.Linear.easing()
+    let cubic_out = EasingPreset.CubicOut.easing()
+    let cubic_in = EasingPreset.CubicIn.easing()
+    let cubic_in_out = EasingPreset.CubicInOut.easing()
+    let back_out = EasingPreset.BackOut.easing()
+    let back_in = EasingPreset.BackIn.easing()
+    let bounce_out = EasingPreset.BounceOut.easing()
+    let quad_in = EasingPreset.QuadIn.easing()
+    match preset {
+        .Fade => {
+            let (from, to, easing) = if phase == MotionPhase.In { (0i64, OPACITY_IDENTITY, linear) } else { (OPACITY_IDENTITY, 0i64, linear) }
+            out.push(preset_track(MotionProperty.Opacity, from, to, easing, duration))
+        }
+        .SlideFromLeft => {
+            let (from, to, easing) = if phase == MotionPhase.In { (off_left, 0i64, cubic_out) } else { (0i64, off_left, cubic_in) }
+            out.push(preset_track(MotionProperty.PositionX, from, to, easing, duration))
+        }
+        .SlideFromRight => {
+            let (from, to, easing) = if phase == MotionPhase.In { (off_right, 0i64, cubic_out) } else { (0i64, off_right, cubic_in) }
+            out.push(preset_track(MotionProperty.PositionX, from, to, easing, duration))
+        }
+        .SlideFromTop => {
+            let (from, to, easing) = if phase == MotionPhase.In { (off_top, 0i64, cubic_out) } else { (0i64, off_top, cubic_in) }
+            out.push(preset_track(MotionProperty.PositionY, from, to, easing, duration))
+        }
+        .SlideFromBottom => {
+            let (from, to, easing) = if phase == MotionPhase.In { (off_bottom, 0i64, cubic_out) } else { (0i64, off_bottom, cubic_in) }
+            out.push(preset_track(MotionProperty.PositionY, from, to, easing, duration))
+        }
+        .Pop => {
+            let (from, to, easing) = if phase == MotionPhase.In { (0i64, SCALE_IDENTITY_BP, back_out) } else { (SCALE_IDENTITY_BP, 0i64, back_in) }
+            out.push(preset_track(MotionProperty.ScaleX, from, to, easing, duration))
+            out.push(preset_track(MotionProperty.ScaleY, from, to, easing, duration))
+        }
+        .Wipe => {
+            let (from, to, easing) = if phase == MotionPhase.In { (width, 0i64, cubic_in_out) } else { (0i64, width, cubic_in_out) }
+            out.push(preset_track(MotionProperty.CropRight, from, to, easing, duration))
+        }
+        .Drop => {
+            if phase == MotionPhase.In {
+                out.push(preset_track(MotionProperty.PositionY, off_top, 0, bounce_out, duration))
+            } else {
+                out.push(preset_track(MotionProperty.PositionY, 0, off_bottom, quad_in, duration))
+            }
+        }
+    }
+    out
+}
+
+/// Wraps a built-in preset into a validated animation preset file.
+pub fn AnimationPreset.to_file(preset: AnimationPreset, phase: MotionPhase, duration: u64, geometry: PresetGeometry, timebase: MotionTimebase) -> AnimationPresetFile fails { PresetError } {
+    let tracks = preset.tracks(phase, duration, geometry)
+    let width = if geometry.width > 0 { geometry.width } else { geometry.canvas_width }
+    let height = if geometry.height > 0 { geometry.height } else { geometry.canvas_height }
+    let file = AnimationPresetFile {
+        name: preset.id()
+        phase
+        motion: PhaseMotion { timebase, frames: duration, width: if width > 0 { width } else { 1 }, height: if height > 0 { height } else { 1 }, tracks }
+    }
+    check_animation_preset_file(file)?
+    file
+}
+
+/// Applies a built-in preset to a motion, replacing its tracks for the
+/// preset's properties and keeping tracks for other properties.
+pub fn apply_animation_preset(motion: PhaseMotion, phase: MotionPhase, preset: AnimationPreset, duration: u64, geometry: PresetGeometry) -> PhaseMotion fails { PresetError } {
+    validate_phase_motion(motion)?
+    if duration > motion.frames {
+        fail PresetError.Invalid { message: "preset duration ${duration} exceeds phase length ${motion.frames}" }
+    }
+    let preset_tracks = preset.tracks(phase, duration, geometry)
+    let rebuilt: Vec<MotionTrack> = Vec.new()
+    for track in motion.tracks {
+        let keep = true
+        for preset_track_value in preset_tracks {
+            if preset_track_value.property == track.property {
+                keep = false
+            }
+        }
+        if keep {
+            rebuilt.push(track.clone())
+        }
+    }
+    for track in preset_tracks {
+        rebuilt.push(track.clone())
+    }
+    // Insertion sort by property order.
+    let sorted: Vec<MotionTrack> = Vec.new()
+    for track in rebuilt {
+        let inserted = false
+        let placed: Vec<MotionTrack> = Vec.new()
+        for existing in sorted {
+            if !inserted && track.property < existing.property {
+                placed.push(track.clone())
+                inserted = true
+            }
+            placed.push(existing.clone())
+        }
+        if !inserted {
+            placed.push(track.clone())
+        }
+        sorted = placed
+    }
+    let result = PhaseMotion { timebase: motion.timebase, frames: motion.frames, width: motion.width, height: motion.height, tracks: sorted }
+    validate_phase_motion(result)?
+    result
+}
+
+// ---- Sampling, easing and layering ----
+
+pub fn ease_motion_value(from: MotionValue, to: MotionValue, eased: i64) -> MotionValue {
+    match (from, to) {
+        (.Scalar { value: a }, .Scalar { value: b }) => .Scalar { value: ease_between(a, b, eased) }
+        (.Color { r: r1, g: g1, b: b1, a: a1 }, .Color { r: r2, g: g2, b: b2, a: a2 }) => .Color {
+            r: ease_color_channel(r1, r2, eased)
+            g: ease_color_channel(g1, g2, eased)
+            b: ease_color_channel(b1, b2, eased)
+            a: ease_color_channel(a1, a2, eased)
+        }
+        _ => from
+    }
+}
+
+pub fn ease_color_channel(from: u8, to: u8, eased: i64) -> u8 {
+    let one = EASE_ONE.to_i64()
+    let start = from.to_i64() * one
+    let difference = to.to_i64() - from.to_i64()
+    let value = div_floor_i64(start + difference * eased + one / 2, one)
+    if value < 0 {
+        0
+    } else if value > 255 {
+        255
+    } else {
+        value.to_u8()
+    }
+}
+
+pub fn sample_motion_track(track: MotionTrack, frame: u64) -> Option<MotionValue> {
+    if track.keys.len() == 0 {
+        return .None
+    }
+    let first = track.keys[0]
+    if frame <= first.frame {
+        return .Some(first.value)
+    }
+    let index: u64 = 0
+    while index + 1 < track.keys.len() {
+        let from = track.keys[index]
+        let to = track.keys[index + 1]
+        if frame < to.frame {
+            let progress = progress_q16(frame - from.frame, to.frame - from.frame)
+            let eased = easing_apply(from.easing, progress)
+            return .Some(ease_motion_value(from.value, to.value, eased))
+        }
+        index += 1
+    }
+    .Some(track.keys[track.keys.len() - 1].value)
+}
+
+@derive(Copy, Eq, Show)
+pub struct EvaluatedProperty {
+    pub property: MotionProperty
+    pub value: MotionValue
+}
+
+pub fn evaluate_motion(motion: PhaseMotion, frame: u64) -> Vec<EvaluatedProperty> {
+    let out: Vec<EvaluatedProperty> = Vec.new()
+    for track in motion.tracks {
+        match sample_motion_track(track, frame) {
+            .Some(raw) => out.push(EvaluatedProperty { property: track.property, value: track.property.clamp(raw) })
+            .None => ()
+        }
+    }
+    out
+}
+
+pub fn evaluation_for(evaluated: Vec<EvaluatedProperty>, property: MotionProperty) -> Option<MotionValue> {
+    for item in evaluated {
+        if item.property == property {
+            return .Some(item.value)
+        }
+    }
+    .None
+}
+
+/// Layers a sampled value onto a static scalar value.
+pub fn layer_motion_scalar(property: MotionProperty, base: i64, sampled: MotionValue) -> i64 {
+    match sampled {
+        .Color { .. } => base
+        .Scalar { value } => match property.layering() {
+            .Offset => std.i64.saturating_add(base, value)
+            .Factor => {
+                let identity = if property == MotionProperty.Opacity { OPACITY_IDENTITY } else { SCALE_IDENTITY_BP }
+                let product = try {
+                    std.i64.checked_mul(base, value)?
+                } catch {
+                    _ => return if (base >= 0) == (value >= 0) { std.i64.MAX } else { std.i64.MIN }
+                }
+                div_floor_i64(product + identity / 2, identity)
+            }
+            .Override => base
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MotionTransform2D {
+    pub x: i64
+    pub y: i64
+    pub rotation_mdeg: i64
+    pub scale_x_bp: i64
+    pub scale_y_bp: i64
+    pub opacity: i64
+}
+
+pub fn MotionTransform2D.identity() -> MotionTransform2D {
+    MotionTransform2D {
+        x: 0
+        y: 0
+        rotation_mdeg: 0
+        scale_x_bp: SCALE_IDENTITY_BP
+        scale_y_bp: SCALE_IDENTITY_BP
+        opacity: OPACITY_IDENTITY
+    }
+}
+
+/// Applies every track of `motion` at `frame` to a resting 2D transform.
+pub fn apply_motion_to_transform(motion: PhaseMotion, frame: u64, base: MotionTransform2D) -> MotionTransform2D {
+    let result = base
+    let evaluated = evaluate_motion(motion, frame)
+    for item in evaluated {
+        match item.property {
+            .PositionX => result.x = layer_motion_scalar(item.property, base.x, item.value)
+            .PositionY => result.y = layer_motion_scalar(item.property, base.y, item.value)
+            .Rotation => result.rotation_mdeg = layer_motion_scalar(item.property, base.rotation_mdeg, item.value)
+            .ScaleX => result.scale_x_bp = layer_motion_scalar(item.property, base.scale_x_bp, item.value)
+            .ScaleY => result.scale_y_bp = layer_motion_scalar(item.property, base.scale_y_bp, item.value)
+            .Opacity => result.opacity = layer_motion_scalar(item.property, base.opacity, item.value)
+            _ => ()
+        }
+    }
+    result
+}
+
+/// The motion's length in frames at `target`, rounded half up and capped.
+pub fn motion_frames_at_timebase(motion: PhaseMotion, target: MotionTimebase) -> u64 {
+    if !motion.timebase.is_valid() || !target.is_valid() {
+        return 0
+    }
+    let numerator = motion.frames * target.numerator * motion.timebase.denominator
+    let denominator = target.denominator * motion.timebase.numerator
+    let value = round_half_up_i64(numerator.to_i64(), if denominator == 0 { 1 } else { denominator.to_i64() })
+    if value < 0 {
+        0
+    } else if value > MAX_PHASE_FRAMES.to_i64() {
+        MAX_PHASE_FRAMES
+    } else {
+        value.to_u64()
+    }
+}
+
+pub fn motion_duration_seconds(motion: PhaseMotion) -> f64 {
+    motion.frames.to_f64() * motion.timebase.denominator.to_f64() / motion.timebase.numerator.to_f64()
+}
+
+pub fn round_half_up_i64(numerator: i64, denominator: i64) -> i64 {
+    div_floor_i64(2 * numerator + denominator, 2 * denominator)
+}
+
+priv fn stretch_frame(frame: u64, old_len: u64, new_len: u64) -> u64 {
+    if old_len == 0 {
+        0
+    } else {
+        round_half_up_i64(frame.to_i64() * new_len.to_i64(), old_len.to_i64()).to_u64()
+    }
+}
+
+/// Retimes and crop-scales a motion, mirroring PhaseMotion::fitted.
+pub fn fit_motion(motion: PhaseMotion, frames: u64, width: u64, height: u64) -> PhaseMotion fails { PresetError } {
+    validate_phase_motion(motion)?
+    if frames > MAX_PHASE_FRAMES {
+        fail PresetError.Invalid { message: "phase of ${frames} frames exceeds ${MAX_PHASE_FRAMES}" }
+    }
+    let new_tracks: Vec<MotionTrack> = Vec.new()
+    for track in motion.tracks {
+        let keys: Vec<MotionKeyframe> = Vec.new()
+        let previous: Option<u64> = .None
+        for key in track.keys {
+            let new_frame = if frames == motion.frames || motion.frames == 0 {
+                key.frame
+            } else {
+                stretch_frame(key.frame, motion.frames, frames)
+            }
+            match previous {
+                .Some(prev) if new_frame <= prev => fail PresetError.Invalid { message: "retiming collides keys on track ${track.property.json_name()}; shortest length is ${find_shortest_fit(track, motion.frames, frames)}" }
+                _ => ()
+            }
+            previous = .Some(new_frame)
+            let new_value = match (track.property, key.value) {
+                (.CropLeft | .CropRight, .Scalar { value }) => MotionValue.Scalar { value: scale_crop(value, width, motion.width) }
+                (.CropTop | .CropBottom, .Scalar { value }) => MotionValue.Scalar { value: scale_crop(value, height, motion.height) }
+                _ => key.value
+            }
+            keys.push(MotionKeyframe { frame: new_frame, value: new_value, easing: key.easing })
+        }
+        new_tracks.push(MotionTrack { property: track.property, keys })
+    }
+    let fitted = PhaseMotion {
+        timebase: motion.timebase
+        frames
+        width
+        height
+        tracks: new_tracks
+    }
+    validate_phase_motion(fitted)?
+    fitted
+}
+
+priv fn scale_crop(value: i64, to: u64, from: u64) -> i64 {
+    if from == 0 {
+        return value
+    }
+    let scaled = round_half_up_i64(value * to.to_i64(), from.to_i64())
+    if scaled < 0 {
+        0
+    } else if scaled > 2_147_483_647 {
+        2_147_483_647
+    } else {
+        scaled
+    }
+}
+
+priv fn find_shortest_fit(track: MotionTrack, old_len: u64, frames: u64) -> u64 {
+    let upper = if old_len > frames { old_len } else { frames }
+    let candidate = frames + 1
+    while candidate <= upper {
+        let ok = true
+        let previous: Option<u64> = .None
+        for key in track.keys {
+            let new_frame = stretch_frame(key.frame, old_len, candidate)
+            match previous {
+                .Some(prev) if new_frame <= prev => {
+                    ok = false
+                    break
+                }
+                _ => ()
+            }
+            previous = .Some(new_frame)
+        }
+        if ok {
+            return candidate
+        }
+        candidate += 1
+    }
+    upper
+}
+
+// ---- Motion JSON ----
+
+priv fn write_motion_easing(mut out: std.text.Builder, easing: MotionEasing) {
+    match easing {
+        .Step => out.push_str("\"step\"")
+        .Preset { preset } => {
+            out.push_byte(34)
+            out.push_str(preset.id())
+            out.push_byte(34)
+        }
+        .CubicBezier { x1, y1, x2, y2 } => {
+            out.push_str("{\"cubic_bezier\": [")
+            out.push_u64(x1)
+            out.push_str(", ")
+            out.push_i64(y1)
+            out.push_str(", ")
+            out.push_u64(x2)
+            out.push_str(", ")
+            out.push_i64(y2)
+            out.push_str("]}")
+        }
+    }
+}
+
+pub fn parse_easing_value(move value: JsonValue) -> MotionEasing fails { PresetError } {
+    match value {
+        .String(id) => {
+            if id == "step" {
+                return .Step
+            }
+            match EasingPreset.from_id(id) {
+                .Some(preset) => .Preset { preset }
+                .None => fail PresetError.Malformed { offset: 0, message: "unknown easing value `${id}`" }
+            }
+        }
+        other => {
+            let object = JsonObject.new(move other, "easing")?
+            let bezier_value = object.take("cubic_bezier")?
+            let items = expect_json_array(move bezier_value, "cubic_bezier")?
+            object.finish()?
+            if items.len() != 4 {
+                fail json_shape("cubic_bezier must hold exactly four integers")
+            }
+            let x1 = json_bezier_x(items[0].clone())?
+            let y1 = json_bezier_y(items[1].clone())?
+            let x2 = json_bezier_x(items[2].clone())?
+            let y2 = json_bezier_y(items[3].clone())?
+            MotionEasing.bezier(x1, y1, x2, y2)?
+        }
+    }
+}
+
+priv fn json_bezier_x(move value: JsonValue) -> u64 fails { PresetError } {
+    match value {
+        .Number(number) => {
+            if number > 4_294_967_295 {
+                fail json_shape("cubic_bezier x is out of range")
+            }
+            number
+        }
+        _ => fail json_shape("cubic_bezier x must be an unsigned integer")
+    }
+}
+
+priv fn json_bezier_y(move value: JsonValue) -> i64 fails { PresetError } {
+    match value {
+        .Number(number) => {
+            if number > 2_147_483_647 {
+                fail json_shape("cubic_bezier y is out of range")
+            }
+            number.to_i64()
+        }
+        .NegativeNumber(magnitude) => {
+            if magnitude > 2_147_483_648 {
+                fail json_shape("cubic_bezier y is out of range")
+            }
+            if magnitude == 2_147_483_648 {
+                -2_147_483_647 - 1
+            } else {
+                0 - magnitude.to_i64()
+            }
+        }
+        _ => fail json_shape("cubic_bezier y must be an integer")
+    }
+}
+
+pub fn check_animation_preset_file(preset: AnimationPresetFile) fails { PresetError } {
+    check_preset_name(preset.name, MAX_ANIMATION_PRESET_NAME_BYTES)?
+    validate_phase_motion(preset.motion)?
+}
+
+pub fn encode_animation_preset_file(preset: AnimationPresetFile) -> str fails { PresetError } {
+    check_animation_preset_file(preset)?
+    let out = std.text.Builder.new()
+    out.push_str("{\"schema_version\": ${PRESET_FORMAT_VERSION}, \"kind\": \"animation_preset\", \"name\": ")
+    out.push_str(json_quote(preset.name))
+    out.push_str(", \"phase\": \"")
+    out.push_str(preset.phase.name())
+    out.push_str("\", \"timebase\": \"")
+    out.push_u64(preset.motion.timebase.numerator)
+    out.push_byte(47)
+    out.push_u64(preset.motion.timebase.denominator)
+    out.push_str("\", \"frames\": ")
+    out.push_u64(preset.motion.frames)
+    out.push_str(", \"width\": ")
+    out.push_u64(preset.motion.width)
+    out.push_str(", \"height\": ")
+    out.push_u64(preset.motion.height)
+    out.push_str(", \"tracks\": [")
+    let track_index: u64 = 0
+    for track in preset.motion.tracks {
+        if track_index != 0 {
+            out.push_str(", ")
+        }
+        out.push_str("{\"property\": \"")
+        out.push_str(track.property.json_name())
+        out.push_str("\", \"keys\": [")
+        let key_index: u64 = 0
+        for key in track.keys {
+            if key_index != 0 {
+                out.push_str(", ")
+            }
+            out.push_str("{\"frame\": ")
+            out.push_u64(key.frame)
+            out.push_str(", \"value\": ")
+            match key.value {
+                .Scalar { value } => out.push_i64(value)
+                .Color { r, g, b, a } => out.push_str(json_quote(write_hex_rgba([r, g, b, a])))
+            }
+            out.push_str(", \"easing\": ")
+            write_motion_easing(mut out, key.easing)
+            out.push_byte(125)
+            key_index += 1
+        }
+        out.push_str("]}")
+        track_index += 1
+    }
+    out.push_str("]}")
+    canonical_pretty(out.to_str())?
+}
+
+pub fn decode_animation_preset_file(source: str) -> AnimationPresetFile fails { PresetError } {
+    let root = parse_preset_root(source, "animation_preset", MAX_PRESET_FILE_BYTES)?
+    let name = root.string("name")?
+    let phase = parse_motion_phase(root.string("phase")?)?
+    let timebase = parse_timebase(root.string("timebase")?)?
+    let frames = root.u32("frames")?
+    let width = root.u32("width")?
+    let height = root.u32("height")?
+    let tracks_value = root.take("tracks")?
+    let track_values = expect_json_array(move tracks_value, "animation preset tracks")?
+    let tracks: Vec<MotionTrack> = Vec.new()
+    for track_value in move track_values {
+        let object = JsonObject.new(move track_value, "animation preset track")?
+        let property_name = object.string("property")?
+        let property = match MotionProperty.from_json_name(property_name) {
+            .Some(value) => value
+            .None => fail PresetError.Malformed { offset: 0, message: "unknown animated property `${property_name}`" }
+        }
+        let keys_value = object.take("keys")?
+        let key_values = expect_json_array(move keys_value, "animation preset keys")?
+        let keys: Vec<MotionKeyframe> = Vec.new()
+        for key_value in move key_values {
+            let key_obj = JsonObject.new(move key_value, "animation preset key")?
+            let frame = key_obj.u32("frame")?
+            let value = if property == MotionProperty.Color {
+                let text = key_obj.string("value")?
+                let rgba = parse_hex_rgba(text)?
+                MotionValue.Color { r: rgba[0], g: rgba[1], b: rgba[2], a: rgba[3] }
+            } else {
+                let scalar = key_obj.i64("value")?
+                MotionValue.Scalar { value: scalar }
+            }
+            let easing_value = key_obj.take("easing")?
+            let easing = parse_easing_value(move easing_value)?
+            key_obj.finish()?
+            keys.push(MotionKeyframe { frame, value, easing })
+        }
+        object.finish()?
+        tracks.push(MotionTrack { property, keys })
+    }
+    root.finish()?
+    let motion = PhaseMotion { timebase, frames, width, height, tracks }
+    let preset = AnimationPresetFile { name, phase, motion }
+    check_animation_preset_file(preset)?
+    preset
+}

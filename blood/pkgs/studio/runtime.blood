@@ -1,0 +1,680 @@
+namespace freemix.studio
+
+/// How a Studio session reaches its daemon.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum StudioRuntimeMode {
+    /// Studio launches and supervises a local `freemixd` child.
+    LocalSupervised
+    /// Studio connects to an independently owned daemon (TCP or WebSocket).
+    ConnectRemote
+    /// Simulation mode: connects to an in-process transport without any child.
+    SimulatedLocal
+}
+
+/// Static settings for building a studio worker and its client session.
+@derive(Eq, Show)
+pub struct StudioWorkerConfig {
+    pub mode: StudioRuntimeMode
+    pub client_id: str
+    pub desired_role: freemix.protocol.Role
+    /// Expected identity (`value == 0` when the supervised daemon's readiness
+    /// record supplies the identity).
+    pub project_id: freemix.types.ProjectId
+    /// Transport endpoint URL (for supervised sessions, updated by readiness).
+    pub endpoint: str
+    /// Supervised launch configuration; ignored in remote/simulated modes.
+    pub supervised: StudioSupervisedConfig
+    pub restart_policy: StudioRestartPolicy
+    pub transport: StudioTransport
+}
+
+pub fn studio_connect_url(address: StudioSocketAddr, transport: StudioTransport) -> str {
+    match transport {
+        .Tcp => address.to_text()
+        .WebSocket => "ws://${address.to_text()}"
+    }
+}
+
+pub fn StudioWorkerConfig.from_args(args: StudioArgs) -> StudioWorkerConfig {
+    match args.connection.clone() {
+        .Supervised(supervised) => StudioWorkerConfig {
+            mode: StudioRuntimeMode.LocalSupervised
+            client_id: args.client_id.clone()
+            desired_role: args.desired_role
+            project_id: freemix.types.ProjectId { value: 0 }
+            endpoint: studio_connect_url(supervised.listen, args.transport)
+            supervised: supervised.clone()
+            restart_policy: args.restart_policy
+            transport: args.transport
+        }
+        .Existing(existing) => StudioWorkerConfig {
+            mode: StudioRuntimeMode.ConnectRemote
+            client_id: args.client_id.clone()
+            desired_role: args.desired_role
+            project_id: existing.expected_project_id
+            endpoint: studio_connect_url(existing.address, args.transport)
+            supervised: StudioSupervisedConfig.new("")
+            restart_policy: args.restart_policy
+            transport: args.transport
+        }
+    }
+}
+
+pub fn studio_simulated_worker_config(endpoint: str, project_id: freemix.types.ProjectId) -> StudioWorkerConfig {
+    StudioWorkerConfig {
+        mode: StudioRuntimeMode.SimulatedLocal
+        client_id: "freemix-studio".clone()
+        desired_role: freemix.protocol.Role.Operator
+        project_id
+        endpoint: endpoint.clone()
+        supervised: StudioSupervisedConfig.new("")
+        restart_policy: studio_default_restart_policy()
+        transport: StudioTransport.Tcp
+    }
+}
+
+/// Derived operator-facing lifecycle (port of Studio `LifecycleState` plus
+/// daemon backoff details).
+@derive(Eq, Show)
+pub enum StudioLifecycleState {
+    LaunchingDaemon
+    DaemonBackoff { next_attempt_ms: u64, attempt: u64 }
+    DaemonExited { code: i32 }
+    DaemonFailed { reason: StudioSupervisorFail }
+    RestartLimitReached
+    Disconnected
+    Connecting
+    Synchronizing
+    Ready
+    Backoff { attempt: u32, delay_ms: u64 }
+    ResyncRequired
+    ProtocolMismatch
+    Failed { detail: str }
+    Closed
+}
+
+@derive(Eq, Show)
+pub enum StudioWorkerAction {
+    SpawnDaemon { generation: u64, attempt: u64 }
+    ChildStarted { pid: u64, generation: u64 }
+    StopDaemon { pid: u64, generation: u64, force: bool }
+    SupervisorReady { generation: u64, project_id: freemix.types.ProjectId }
+    SupervisorFailed { reason: StudioSupervisorFail }
+    SupervisorStopped
+    IgnoredStaleChild { pid: u64, generation: u64 }
+    Connect { url: str }
+    ConnectFailed { detail: str, retryable: bool }
+    Drain { frames: u64 }
+    Flush { lines: u64 }
+    Disconnected { attempt: u32, delay_ms: u64 }
+    CommandExpired { id: str }
+    Shutdown
+}
+
+@derive(Eq, Show)
+pub struct StudioWorkerStep {
+    pub actions: Vec<StudioWorkerAction>
+    pub lifecycle: StudioLifecycleState
+    pub connected: bool
+    pub drained_frames: u64
+    pub flushed_lines: u64
+}
+
+pub struct StudioWorker {
+    pub config: StudioWorkerConfig
+    pub session: freemix.client.ClientSession
+    pub supervisor: StudioSupervisorState
+    pub endpoint: str
+    pub project_id: freemix.types.ProjectId
+    pub pending_start: bool
+    pub shutdown_requested: bool
+    pub reconnect_ready_at_ms: Option<u64>
+    pub last_connected_ms: Option<u64>
+    pub notices: StudioNoticeSink
+    pub steps: u64
+}
+
+pub fn StudioWorker.new(config: StudioWorkerConfig, _now_ms: u64) -> StudioWorker fails { freemix.client.ClientError } {
+    let client_config = freemix.client.ClientConfig.new(
+        "freemix-studio 0.1.0".clone(),
+        freemix.protocol.ClientType.Studio,
+        config.desired_role,
+        config.client_id.clone(),
+        config.project_id,
+    )
+    let session = freemix.client.ClientSession.new(client_config)?
+    StudioWorker {
+        config: config.clone()
+        session
+        supervisor: StudioSupervisorState.NotStarted
+        endpoint: config.endpoint.clone()
+        project_id: config.project_id
+        pending_start: config.mode == StudioRuntimeMode.LocalSupervised
+        shutdown_requested: false
+        reconnect_ready_at_ms: Option.None
+        last_connected_ms: Option.None
+        notices: studio_notice_sink_default()
+        steps: 0
+    }
+}
+
+pub fn StudioWorker.state_label(worker: StudioWorker) -> str {
+    studio_worker_lifecycle(worker).describe()
+}
+
+pub fn StudioLifecycleState.describe(state: StudioLifecycleState) -> str {
+    match state {
+        .LaunchingDaemon => "launching daemon"
+        .DaemonBackoff { next_attempt_ms, .. } => "daemon restart backoff at ${next_attempt_ms}"
+        .DaemonExited { code } => "daemon exited with code ${code}"
+        .DaemonFailed { reason } => "daemon failed: ${StudioSupervisorFail.message(reason)}"
+        .RestartLimitReached => "daemon restart limit reached"
+        .Disconnected => "disconnected"
+        .Connecting => "connecting"
+        .Synchronizing => "synchronizing"
+        .Ready => "ready"
+        .Backoff { attempt, delay_ms } => "reconnect backoff attempt ${attempt} in ${delay_ms}ms"
+        .ResyncRequired => "resync required"
+        .ProtocolMismatch => "protocol mismatch"
+        .Failed { detail } => "failed: ${detail}"
+        .Closed => "closed"
+    }
+}
+
+priv fn studio_client_error_detail(error: freemix.client.ClientError) -> str {
+    match error.clone() {
+        .Transport { detail, .. } => detail.clone()
+        .Wire { error: wire } => "wire error ${wire.code()}"
+        .InvalidConfig { reason } => "invalid config: ${reason}"
+        .InvalidState { operation, .. } => "invalid state for ${operation}"
+        .HandshakeRejected { error: structured } => "handshake rejected: ${structured.message}"
+        .InvalidHandshake { reason } => "invalid handshake: ${reason}"
+        .InvalidSnapshot { reason } => "invalid snapshot: ${reason}"
+        .ProtocolMismatch { .. } => "protocol mismatch"
+        _ => std.text.show(error.clone())
+    }
+}
+
+pub fn studio_worker_lifecycle(worker: StudioWorker) -> StudioLifecycleState {
+    if worker.config.mode == StudioRuntimeMode.LocalSupervised {
+        match worker.supervisor {
+            .Starting { .. } => return StudioLifecycleState.LaunchingDaemon,
+            .BackingOff { next_attempt_ms, attempt, .. } => {
+                return StudioLifecycleState.DaemonBackoff { next_attempt_ms, attempt }
+            }
+            .Failed { reason, .. } => {
+                if reason == StudioSupervisorFail.RestartLimitReached {
+                    return StudioLifecycleState.RestartLimitReached
+                }
+                return StudioLifecycleState.DaemonFailed { reason }
+            }
+            .Stopping { .. } | .Stopped { .. } => {
+                if worker.shutdown_requested { return StudioLifecycleState.Closed }
+                return StudioLifecycleState.DaemonExited { code: 0 }
+            }
+            .Running { .. } | .NotStarted => (),
+        }
+    }
+    match worker.session.state.clone() {
+        .Disconnected => StudioLifecycleState.Disconnected
+        .Connecting | .Handshaking => StudioLifecycleState.Connecting
+        .Synchronizing { .. } => StudioLifecycleState.Synchronizing
+        .Ready => StudioLifecycleState.Ready
+        .Reconnecting { attempt, delay_ms } => StudioLifecycleState.Backoff { attempt, delay_ms }
+        .ResyncRequired { .. } => StudioLifecycleState.ResyncRequired
+        .ProtocolMismatch { .. } => StudioLifecycleState.ProtocolMismatch
+        .Failed { detail } => StudioLifecycleState.Failed { detail }
+        .Closed => StudioLifecycleState.Closed
+    }
+}
+
+priv fn studio_worker_notice(
+    mut worker: StudioWorker,
+    level: StudioNotificationLevel,
+    key: str,
+    message: str,
+    now_ms: u64,
+) {
+    let _ = studio_notice_emit(mut worker.notices, level, key.clone(), message.clone(), now_ms)
+}
+
+pub fn studio_worker_ready_to_connect(worker: StudioWorker) -> bool needs { StudioChildHost } {
+    if worker.shutdown_requested { return false }
+    match worker.config.mode {
+        .SimulatedLocal => true,
+        .ConnectRemote => StudioChildHost.daemon_ready(worker.endpoint.clone()),
+        .LocalSupervised => match worker.supervisor {
+            .Running { .. } => StudioChildHost.daemon_ready(worker.endpoint.clone()),
+            _ => false,
+        },
+    }
+}
+
+/// Executes supervisor actions through `StudioChildHost`, feeding immediate
+/// outcomes (`Spawned`/`SpawnFailed`) back into the pure state machine.
+priv fn studio_worker_apply_supervisor_actions(
+    mut worker: StudioWorker,
+    actions: Vec<StudioSuperviseAction>,
+    now_ms: u64,
+) -> Vec<StudioWorkerAction> needs { StudioChildHost } {
+    let out: Vec<StudioWorkerAction> = Vec.new()
+    let queue: Vec<StudioSuperviseAction> = Vec.new()
+    for item in actions { queue.push(item.clone()) }
+    let index: u64 = 0
+    while index < queue.len() {
+        let action = match queue.get_cloned(index) {
+            .Some(value) => value,
+            .None => break,
+        }
+        index += 1
+        match action {
+            .SpawnDaemon { generation, attempt } => {
+                out.push(StudioWorkerAction.SpawnDaemon { generation, attempt })
+                let started: Result<u64, SuperviseError> = try {
+                    .Ok(StudioChildHost.start_daemon(worker.config.supervised.clone())?)
+                } catch {
+                    error => .Err(error.clone())
+                }
+                match started {
+                    .Ok(pid) => {
+                        out.push(StudioWorkerAction.ChildStarted { pid, generation })
+                        let stepped = supervise_step(
+                            worker.supervisor,
+                            StudioSuperviseEvent.Spawned { pid, generation },
+                            now_ms,
+                        )
+                        worker.supervisor = stepped.0
+                        let next_actions = stepped.1
+                        for next in move next_actions { queue.push(next) }
+                    }
+                    .Err(error) => {
+                        studio_worker_notice(
+                            mut worker,
+                            StudioNotificationLevel.Error,
+                            "daemon.spawn_failed",
+                            "failed to launch freemixd: ${error.detail}",
+                            now_ms,
+                        )
+                        let stepped = supervise_step(
+                            worker.supervisor,
+                            StudioSuperviseEvent.SpawnFailed { generation },
+                            now_ms,
+                        )
+                        worker.supervisor = stepped.0
+                        let next_actions = stepped.1
+                        for next in move next_actions { queue.push(next) }
+                    }
+                }
+            }
+            .StopDaemon { pid, generation, force } => {
+                StudioChildHost.stop_signal(pid, force)
+                out.push(StudioWorkerAction.StopDaemon { pid, generation, force })
+            }
+            .EmitReady { generation, project_id } => {
+                out.push(StudioWorkerAction.SupervisorReady { generation, project_id })
+                studio_worker_notice(
+                    mut worker,
+                    StudioNotificationLevel.Info,
+                    "daemon.ready",
+                    "daemon ready (generation ${generation})",
+                    now_ms,
+                )
+            }
+            .EmitFailed { reason } => {
+                out.push(StudioWorkerAction.SupervisorFailed { reason })
+                studio_worker_notice(
+                    mut worker,
+                    StudioNotificationLevel.Error,
+                    "daemon.failed",
+                    StudioSupervisorFail.message(reason),
+                    now_ms,
+                )
+                if reason == StudioSupervisorFail.RestartLimitReached {
+                    studio_worker_notice(
+                        mut worker,
+                        StudioNotificationLevel.Warning,
+                        "daemon.restart_required",
+                        "daemon restart budget exhausted; manual restart required",
+                        now_ms,
+                    )
+                }
+            }
+            .EmitStopped => {
+                out.push(StudioWorkerAction.SupervisorStopped)
+            }
+            .IgnoreStaleChild { pid, generation } => {
+                out.push(StudioWorkerAction.IgnoredStaleChild { pid, generation })
+                studio_worker_notice(
+                    mut worker,
+                    StudioNotificationLevel.Info,
+                    "daemon.stale_child",
+                    "ignored exit notice from stale daemon generation ${generation}",
+                    now_ms,
+                )
+            }
+        }
+    }
+    out
+}
+
+/// Notes readiness from a host readiness record (already parsed and
+/// validated) and transitions the supervisor to Running.
+pub fn worker_note_ready(
+    mut worker: StudioWorker,
+    generation: u64,
+    url: str,
+    project_id: freemix.types.ProjectId,
+    now_ms: u64,
+) -> Vec<StudioWorkerAction> needs { StudioChildHost } {
+    let actions: Vec<StudioWorkerAction> = Vec.new()
+    if worker.config.project_id.value != 0 && worker.config.project_id != project_id {
+        let stepped = supervise_step(
+            worker.supervisor,
+            StudioSuperviseEvent.ReadyRejected {
+                generation
+                reason: StudioSupervisorFail.ProjectIdentityChanged
+            },
+            now_ms,
+        )
+        worker.supervisor = stepped.0
+        let executed = studio_worker_apply_supervisor_actions(mut worker, stepped.1, now_ms)
+        for item in move executed { actions.push(item) }
+        return actions
+    }
+    worker.endpoint = url.clone()
+    worker.project_id = project_id
+    let stepped = supervise_step(
+        worker.supervisor,
+        StudioSuperviseEvent.Ready { generation, project_id },
+        now_ms,
+    )
+    worker.supervisor = stepped.0
+    let executed = studio_worker_apply_supervisor_actions(mut worker, stepped.1, now_ms)
+    for item in move executed { actions.push(item) }
+    actions
+}
+
+/// Records a child exit notice (for example from the host reaper) and runs
+/// the supervisor transition. Stale generations are ignored.
+pub fn worker_child_exited(
+    mut worker: StudioWorker,
+    pid: u64,
+    generation: u64,
+    code: i32,
+    now_ms: u64,
+) -> Vec<StudioWorkerAction> needs { StudioChildHost } {
+    let actions: Vec<StudioWorkerAction> = Vec.new()
+    let before = worker.supervisor
+    let stepped = supervise_step(
+        worker.supervisor,
+        StudioSuperviseEvent.Exited { pid, generation, code },
+        now_ms,
+    )
+    worker.supervisor = stepped.0
+    let executed = studio_worker_apply_supervisor_actions(mut worker, stepped.1, now_ms)
+    for item in move executed { actions.push(item) }
+    if before != worker.supervisor {
+        match worker.supervisor {
+            .BackingOff { .. } => {
+                studio_worker_notice(
+                    mut worker,
+                    StudioNotificationLevel.Warning,
+                    "daemon.exited",
+                    "daemon exited with code ${code}; restarting with backoff",
+                    now_ms,
+                )
+            }
+            _ => (),
+        }
+    }
+    actions
+}
+
+/// Manual restart after a failed or stopped supervised daemon; resets the
+/// restart budget and spawns a fresh generation.
+pub fn worker_manual_restart(mut worker: StudioWorker, now_ms: u64) -> Vec<StudioWorkerAction> needs { StudioChildHost } {
+    let actions: Vec<StudioWorkerAction> = Vec.new()
+    if worker.config.mode != StudioRuntimeMode.LocalSupervised || worker.shutdown_requested {
+        return actions
+    }
+    match worker.supervisor {
+        .Failed { .. } | .Stopped { .. } => {
+            let stepped = supervise_step(worker.supervisor, StudioSuperviseEvent.Start, now_ms)
+            worker.supervisor = stepped.0
+            let executed = studio_worker_apply_supervisor_actions(mut worker, stepped.1, now_ms)
+            for item in move executed { actions.push(item) }
+        }
+        .NotStarted => worker.pending_start = true,
+        _ => (),
+    }
+    actions
+}
+
+/// Cleanly disconnects the protocol session, marks the worker shut down, and
+/// asks the supervised daemon to stop gracefully. Later steps escalate to a
+/// force signal after the grace period.
+pub fn worker_shutdown(
+    mut worker: StudioWorker,
+    now_ms: u64,
+) -> Vec<StudioWorkerAction> needs { StudioChildHost, freemix.client.ClientTransport } {
+    let actions: Vec<StudioWorkerAction> = Vec.new()
+    worker.shutdown_requested = true
+    worker.pending_start = false
+    worker.reconnect_ready_at_ms = Option.None
+    let state = worker.session.state.clone()
+    let needs_disconnect = match state {
+        .Closed | .Disconnected => false,
+        _ => true,
+    }
+    if needs_disconnect {
+        let _ = freemix.client.client_disconnect(mut worker.session, now_ms)
+    }
+    worker.session.close()
+    let stepped = supervise_step(worker.supervisor, StudioSuperviseEvent.Stop, now_ms)
+    worker.supervisor = stepped.0
+    let executed = studio_worker_apply_supervisor_actions(mut worker, stepped.1, now_ms)
+    for item in move executed { actions.push(item) }
+    actions.push(StudioWorkerAction.Shutdown)
+    actions
+}
+
+/// Advances the worker one deterministic step: supervisor timers and
+/// readiness, automatic connection when the daemon is Running and ready,
+/// then inbound drain, outbound flush, and session timers.
+pub fn worker_step(
+    mut worker: StudioWorker,
+    now_ms: u64,
+) -> StudioWorkerStep needs { StudioChildHost, freemix.client.ClientTransport } {
+    worker.steps += 1
+    let actions: Vec<StudioWorkerAction> = Vec.new()
+
+    if worker.config.mode == StudioRuntimeMode.LocalSupervised
+        && worker.pending_start
+        && !worker.shutdown_requested {
+        worker.pending_start = false
+        let started = studio_supervisor_start(worker.config.restart_policy.maximum_restarts, now_ms)
+        worker.supervisor = started.0
+        let executed = studio_worker_apply_supervisor_actions(mut worker, started.1, now_ms)
+        for item in move executed { actions.push(item) }
+    }
+
+    if worker.config.mode == StudioRuntimeMode.LocalSupervised && !worker.shutdown_requested {
+        match worker.supervisor {
+            .Starting { generation, pid, .. } => {
+                if pid != 0 && StudioChildHost.daemon_ready(worker.endpoint.clone()) {
+                    let stepped = supervise_step(
+                        worker.supervisor,
+                        StudioSuperviseEvent.Ready { generation, project_id: worker.project_id },
+                        now_ms,
+                    )
+                    worker.supervisor = stepped.0
+                    let executed = studio_worker_apply_supervisor_actions(mut worker, stepped.1, now_ms)
+                    for item in move executed { actions.push(item) }
+                }
+            }
+            _ => (),
+        }
+    }
+
+    // Always advance supervisor timeouts (start timeout, backoff, stop grace).
+    let ticked = supervise_step(worker.supervisor, StudioSuperviseEvent.Tick, now_ms)
+    worker.supervisor = ticked.0
+    let tick_actions = studio_worker_apply_supervisor_actions(mut worker, ticked.1, now_ms)
+    for item in move tick_actions { actions.push(item) }
+
+    let connected: bool = false
+    let drained_frames: u64 = 0
+    let flushed_lines: u64 = 0
+
+    if !worker.shutdown_requested {
+        let ready = studio_worker_ready_to_connect(worker)
+        let should_attempt = match worker.session.state.clone() {
+            .Disconnected => true,
+            .Reconnecting { .. } | .ResyncRequired { .. } => match worker.reconnect_ready_at_ms {
+                .Some(at) => now_ms >= at,
+                .None => true,
+            },
+            _ => false,
+        }
+        if ready && should_attempt {
+            let attempt_result: Option<freemix.client.ClientError> = try {
+                freemix.client.client_connect(mut worker.session, worker.endpoint.clone(), now_ms)?
+                Option.None
+            } catch {
+                error => Option.Some(error.clone())
+            }
+            match attempt_result {
+                .Some(error) => {
+                    let retryable = match error.clone() {
+                        .Transport { retryable, .. } => retryable
+                        _ => false
+                    }
+                    actions.push(StudioWorkerAction.ConnectFailed {
+                        detail: studio_client_error_detail(error.clone())
+                        retryable
+                    })
+                    studio_worker_notice(
+                        mut worker,
+                        StudioNotificationLevel.Warning,
+                        "connection.failed",
+                        studio_client_error_detail(error.clone()),
+                        now_ms,
+                    )
+                    match worker.session.state.clone() {
+                        .Reconnecting { delay_ms, .. } => {
+                            worker.reconnect_ready_at_ms = Option.Some(now_ms.saturating_add(delay_ms))
+                        }
+                        _ => (),
+                    }
+                }
+                .None => {
+                    actions.push(StudioWorkerAction.Connect { url: worker.endpoint.clone() })
+                    worker.last_connected_ms = Option.Some(now_ms)
+                    worker.reconnect_ready_at_ms = Option.None
+                }
+            }
+        }
+
+        let drain_result: Result<freemix.client.DrainOutcome, freemix.client.ClientError> = try {
+            .Ok(freemix.client.client_drain(mut worker.session, now_ms)?)
+        } catch {
+            error => .Err(error.clone())
+        }
+        match drain_result {
+            .Ok(outcome) => {
+                drained_frames = outcome.frames.len()
+                if drained_frames > 0 {
+                    actions.push(StudioWorkerAction.Drain { frames: drained_frames })
+                }
+            }
+            .Err(error) => {
+                studio_worker_notice(
+                    mut worker,
+                    StudioNotificationLevel.Warning,
+                    "connection.drain_failed",
+                    studio_client_error_detail(error.clone()),
+                    now_ms,
+                )
+            }
+        }
+
+        let flush_result: Result<u64, freemix.client.ClientError> = try {
+            .Ok(freemix.client.client_flush(mut worker.session, now_ms)?)
+        } catch {
+            error => .Err(error.clone())
+        }
+        match flush_result {
+            .Ok(lines) => {
+                flushed_lines = lines
+                if lines > 0 {
+                    actions.push(StudioWorkerAction.Flush { lines })
+                }
+            }
+            .Err(error) => {
+                studio_worker_notice(
+                    mut worker,
+                    StudioNotificationLevel.Warning,
+                    "connection.flush_failed",
+                    studio_client_error_detail(error.clone()),
+                    now_ms,
+                )
+            }
+        }
+
+        let tick_result: Result<freemix.client.TickOutcome, freemix.client.ClientError> = try {
+            .Ok(worker.session.tick(now_ms)?)
+        } catch {
+            error => .Err(error.clone())
+        }
+        match tick_result {
+            .Ok(outcome) => {
+                for i in 0..outcome.expired_commands.len() {
+                    match outcome.expired_commands.get_cloned(i) {
+                        .Some(id) => actions.push(StudioWorkerAction.CommandExpired { id }),
+                        .None => (),
+                    }
+                }
+                if outcome.disconnected {
+                    freemix.client.ClientTransport.close()
+                    let attempt: u32 = 0
+                    let delay_ms: u64 = 0
+                    match outcome.backoff.clone() {
+                        .Some(backoff) => {
+                            attempt = backoff.attempt
+                            delay_ms = backoff.delay_ms
+                        }
+                        .None => (),
+                    }
+                    worker.reconnect_ready_at_ms = Option.Some(now_ms.saturating_add(delay_ms))
+                    actions.push(StudioWorkerAction.Disconnected { attempt, delay_ms })
+                    studio_worker_notice(
+                        mut worker,
+                        StudioNotificationLevel.Warning,
+                        "connection.disconnected",
+                        "connection lost; reconnecting in ${delay_ms}ms",
+                        now_ms,
+                    )
+                }
+            }
+            .Err(error) => {
+                studio_worker_notice(
+                    mut worker,
+                    StudioNotificationLevel.Warning,
+                    "connection.tick_failed",
+                    studio_client_error_detail(error.clone()),
+                    now_ms,
+                )
+            }
+        }
+
+        connected = freemix.client.ClientTransport.is_connected()
+    }
+
+    StudioWorkerStep {
+        actions
+        lifecycle: studio_worker_lifecycle(worker)
+        connected
+        drained_frames
+        flushed_lines
+    }
+}

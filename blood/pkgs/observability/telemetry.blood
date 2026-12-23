@@ -1,0 +1,203 @@
+/// Metrics and health emission service. Subsystems depend on `needs {
+/// Telemetry }`; tests and the pure path provide `Telemetry.Memory`, which
+/// wraps the plain-value `MetricRegistry` and `HealthRegistry` behind a
+/// `std.sync.Mutex` for thread-safe shared use.
+namespace freemix.observability
+
+pub service Telemetry default Telemetry.Memory {
+    fn register_counter(id: str) fails { StatisticsError }
+    fn register_float_counter(id: str) fails { StatisticsError }
+    fn register_gauge(id: str) fails { StatisticsError }
+    fn register_histogram(id: str, edges: Vec<f64>) fails { StatisticsError }
+    fn increment_counter(id: str, labels: LabelSet, at_ns: u64, amount: u64) fails { StatisticsError }
+    fn add_float_counter(id: str, labels: LabelSet, at_ns: u64, delta: f64) fails { StatisticsError }
+    fn set_gauge(id: str, labels: LabelSet, at_ns: u64, value: f64) fails { StatisticsError }
+    fn observe_histogram(id: str, labels: LabelSet, at_ns: u64, value: f64) fails { StatisticsError }
+    fn record_health(check: HealthCheck)
+    fn metrics() -> MetricRegistry
+    fn metric_entries() -> Vec<SeriesEntry>
+    fn health() -> HealthRegistry
+    fn health_aggregate() -> HealthAggregate
+    fn begin_epoch(epoch: u64) -> u64
+    fn reset()
+}
+
+/// Plain value state behind a mutex: one registry and one health registry.
+pub struct TelemetryState {
+    pub registry: MetricRegistry,
+    pub health: HealthRegistry,
+}
+
+pub fn TelemetryState.new() -> TelemetryState {
+    TelemetryState {
+        registry: MetricRegistry.with_default_limits(),
+        health: HealthRegistry.new(),
+    }
+}
+
+priv fn telemetry_clone_registry(s: TelemetryState) -> MetricRegistry {
+    s.registry.clone()
+}
+
+priv fn telemetry_clone_health(s: TelemetryState) -> HealthRegistry {
+    s.health.clone()
+}
+
+priv fn telemetry_entries(s: TelemetryState) -> Vec<SeriesEntry> {
+    s.registry.entries_sorted()
+}
+
+priv fn telemetry_aggregate(s: TelemetryState) -> HealthAggregate {
+    s.health.aggregate()
+}
+
+priv fn telemetry_epoch(mut s: TelemetryState, epoch: u64) -> u64 {
+    s.registry.begin_epoch(epoch)
+}
+
+
+pub layer Telemetry.Memory: Telemetry {
+    let state: std.sync.Mutex<TelemetryState> = std.sync.Mutex.new(TelemetryState.new())
+
+    fn register_counter(id: str) fails { StatisticsError } {
+        let mid = MetricId.new(id)?
+        state.with_try { mut s => {
+            s.registry.register(mid, MetricDescriptor.Counter)?
+            ()
+        } }
+    }
+
+    fn register_float_counter(id: str) fails { StatisticsError } {
+        let mid = MetricId.new(id)?
+        state.with_try { mut s => {
+            s.registry.register(mid, MetricDescriptor.FloatCounter)?
+            ()
+        } }
+    }
+
+    fn register_gauge(id: str) fails { StatisticsError } {
+        let mid = MetricId.new(id)?
+        state.with_try { mut s => {
+            s.registry.register(mid, MetricDescriptor.Gauge)?
+            ()
+        } }
+    }
+
+    fn register_histogram(id: str, edges: Vec<f64>) fails { StatisticsError } {
+        let mid = MetricId.new(id)?
+        let buckets = HistogramBuckets.new(edges)?
+        state.with_try { mut s => {
+            s.registry.register(mid, MetricDescriptor.Histogram(buckets))?
+            ()
+        } }
+    }
+
+    fn increment_counter(id: str, labels: LabelSet, at_ns: u64, amount: u64) fails { StatisticsError } {
+        let mid = MetricId.new(id)?
+        state.with_try { mut s => {
+            s.registry.increment_counter(mid, labels, at_ns, amount)?
+            ()
+        } }
+    }
+
+    fn add_float_counter(id: str, labels: LabelSet, at_ns: u64, delta: f64) fails { StatisticsError } {
+        let mid = MetricId.new(id)?
+        state.with_try { mut s => {
+            s.registry.add_float_counter(mid, labels, at_ns, delta)?
+            ()
+        } }
+    }
+
+    fn set_gauge(id: str, labels: LabelSet, at_ns: u64, value: f64) fails { StatisticsError } {
+        let mid = MetricId.new(id)?
+        state.with_try { mut s => {
+            s.registry.set_gauge(mid, labels, at_ns, value)?
+            ()
+        } }
+    }
+
+    fn observe_histogram(id: str, labels: LabelSet, at_ns: u64, value: f64) fails { StatisticsError } {
+        let mid = MetricId.new(id)?
+        state.with_try { mut s => {
+            s.registry.observe_histogram(mid, labels, at_ns, value)?
+            ()
+        } }
+    }
+
+    fn record_health(check: HealthCheck) {
+        let stored = check.clone()
+        state.with { mut s => {
+            let _ = s.health.update(stored)
+        } }
+    }
+
+    fn metrics() -> MetricRegistry {
+        let out: MetricRegistry = state.with { mut s => telemetry_clone_registry(s) }
+        out
+    }
+
+    fn metric_entries() -> Vec<SeriesEntry> {
+        let out: Vec<SeriesEntry> = state.with { mut s => telemetry_entries(s) }
+        out
+    }
+
+    fn health() -> HealthRegistry {
+        let out: HealthRegistry = state.with { mut s => telemetry_clone_health(s) }
+        out
+    }
+
+    fn health_aggregate() -> HealthAggregate {
+        let out: HealthAggregate = state.with { mut s => telemetry_aggregate(s) }
+        out
+    }
+
+
+    fn begin_epoch(epoch: u64) -> u64 {
+        let out: u64 = state.with { mut s => telemetry_epoch(mut s, epoch) }
+        out
+    }
+
+    fn reset() {
+        state.with { mut s => {
+            s.registry = MetricRegistry.with_default_limits()
+            s.health = HealthRegistry.new()
+        } }
+    }
+}
+
+pub bundle TelemetryRig = { Telemetry.Memory }
+
+/// Convenience helper: register a counter if missing and increment it.
+pub fn emit_counter(id: str, labels: LabelSet, at_ns: u64, amount: u64) -> () needs { Telemetry } fails { StatisticsError } {
+    let _ = try { Telemetry.register_counter(id)? } catch {
+        StatisticsError.DescriptorConflict => ()
+        _ => ?,
+    }
+    Telemetry.increment_counter(id, labels, at_ns, amount)?
+}
+
+/// Convenience helper: emit a gauge value.
+pub fn emit_gauge(id: str, labels: LabelSet, at_ns: u64, value: f64) -> () needs { Telemetry } fails { StatisticsError } {
+    let _ = try { Telemetry.register_gauge(id)? } catch {
+        StatisticsError.DescriptorConflict => ()
+        _ => ?,
+    }
+    Telemetry.set_gauge(id, labels, at_ns, value)?
+}
+
+/// Convenience helper: emit a subsystem health check.
+pub fn emit_health(check: HealthCheck) -> () needs { Telemetry } {
+    Telemetry.record_health(check)
+}
+
+/// Convenience helper: emit a histogram observation.
+pub fn emit_histogram(id: str, labels: LabelSet, at_ns: u64, value: f64) -> () needs { Telemetry } fails { StatisticsError } {
+    let _ = try { Telemetry.observe_histogram(id, labels, at_ns, value)? } catch {
+        StatisticsError.UnknownMetric => {
+            let edges: Vec<f64> = [0.1f64, 0.5, 1.0, 5.0, 10.0].to_vec()
+            let _ = Telemetry.register_histogram(id, edges)?
+            Telemetry.observe_histogram(id, labels, at_ns, value)?
+        },
+        _ => ?,
+    }
+}

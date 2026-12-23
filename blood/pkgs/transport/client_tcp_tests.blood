@@ -1,0 +1,319 @@
+namespace freemix.transport
+
+priv fn client_tcp_test_would_block(error: std.sys.IoError) -> bool {
+    match error {
+        std.sys.IoError { kind, .. } => kind is std.sys.IoKind.WouldBlock,
+    }
+}
+
+priv fn client_tcp_test_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    for i in 0..text.len() {
+        out.push_byte(std.text.byte(text, i))
+    }
+    out
+}
+
+priv fn client_tcp_test_has_newline(buffer: std.bytes.Bytes) -> bool {
+    let view = buffer.view_of()
+    for i in 0..view.len() {
+        if view[i] == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn client_tcp_test_yield() needs { std.tasks.Tasks } {
+    let _ = try { std.tasks.sleep(std.time.millis(1))?; true } catch { _ => false }
+}
+
+test "tcp client transport connects sends polls partial lines and inspects queues" {
+    provide { freemix.client.ClientTransport.Tcp, std.sys.Net.Live, std.tasks.PoolTasks } {
+        freemix.client.ClientTransport.reset()
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url = "tcp://127.0.0.1:${port}"
+        freemix.client.ClientTransport.connect(url)?
+        assert freemix.client.ClientTransport.is_connected()
+        assert !freemix.client.ClientTransport.is_connected() == false
+        let peer: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+
+        freemix.client.ClientTransport.send_line("hello-line\n".clone())?
+        assert freemix.client.ClientTransport.outbound_len() == 1
+        match freemix.client.ClientTransport.outbound_take() {
+            .Some(line) => assert line == "hello-line\n",
+            .None => assert false,
+        }
+        assert freemix.client.ClientTransport.outbound_len() == 0
+
+        let rx = std.bytes.Bytes.new()
+        let receive_tries: u64 = 0
+        while rx.len() < 11 && receive_tries < 16 {
+            let n = std.sys.Net.recv(peer, mut rx)?
+            if n == 0 {
+                break
+            }
+            receive_tries += 1
+        }
+        assert rx.len() == 11
+        assert rx.to_str()? == "hello-line\n"
+
+        // Incomplete inbound record: poll is nonblocking and returns None.
+        let part = client_tcp_test_bytes("part-one".clone())
+        std.sys.Net.send(peer, part.view_of())?
+        let early = freemix.client.ClientTransport.poll()?
+        assert early is Option.None
+        let rest = client_tcp_test_bytes(" tail\n".clone())
+        std.sys.Net.send(peer, rest.view_of())?
+        let completed: Option<str> = Option.None
+        let poll_tries: u64 = 0
+        while completed is Option.None && poll_tries < 128 {
+            completed = freemix.client.ClientTransport.poll()?
+            if completed is Option.None {
+                client_tcp_test_yield()
+            }
+            poll_tries += 1
+        }
+        match completed {
+            .Some(line) => assert line == "part-one tail\n",
+            .None => assert false,
+        }
+
+        freemix.client.ClientTransport.inject_inbound("injected\n".clone())?
+        match freemix.client.ClientTransport.poll()? {
+            .Some(line) => assert line == "injected\n",
+            .None => assert false,
+        }
+        assert match (try freemix.client.ClientTransport.inject_inbound("no-newline".clone())) {
+            .Err(error) => !error.retryable && error.detail.len() > 0,
+            .Ok(()) => false,
+        }
+
+        // Server-encoded CommandResult lines pass through and decode in freemix.client.
+        let result = freemix.protocol.CommandResult.Accepted {
+            id: "cmd-1".clone(),
+            revision: 9,
+            scheduled_frame: Option.None,
+        }
+        let server_result_line = freemix.server.encode_outbound_line(
+            freemix.server.ServerOutbound.CommandResult(result.clone()),
+        )?
+        let result_bytes = client_tcp_test_bytes(server_result_line)
+        std.sys.Net.send(peer, result_bytes.view_of())?
+        let adapted_opt: Option<str> = Option.None
+        let adapter_tries: u64 = 0
+        while adapted_opt is Option.None && adapter_tries < 128 {
+            adapted_opt = freemix.client.ClientTransport.poll()?
+            if adapted_opt is Option.None {
+                client_tcp_test_yield()
+            }
+            adapter_tries += 1
+        }
+        match adapted_opt {
+            .Some(line) => match (try freemix.client.decode_inbound_line(line)) {
+                .Ok(frame) => match frame {
+                    .CommandResult(decoded) => assert decoded == result,
+                    _ => assert false,
+                },
+                .Err(_) => assert false,
+            },
+            .None => assert false,
+        }
+
+        freemix.client.ClientTransport.close()
+        assert !freemix.client.ClientTransport.is_connected()
+        assert match (try freemix.client.ClientTransport.send_line("late\n".clone())) {
+            .Err(error) => error.retryable,
+            .Ok(()) => false,
+        }
+        assert match (try freemix.client.ClientTransport.poll()) {
+            .Ok(Option.None) => true,
+            _ => false,
+        }
+
+        freemix.client.ClientTransport.inject_inbound("queued\n".clone())?
+        freemix.client.ClientTransport.reset()
+        assert !freemix.client.ClientTransport.is_connected()
+        assert freemix.client.ClientTransport.outbound_len() == 0
+        assert match (try freemix.client.ClientTransport.poll()) {
+            .Ok(Option.None) => true,
+            _ => false,
+        }
+
+        assert match (try freemix.client.ClientTransport.connect("not-an-endpoint".clone())) {
+            .Err(error) => !error.retryable,
+            .Ok(()) => false,
+        }
+        assert match (try freemix.client.ClientTransport.connect("tcp://127.0.0.1:0".clone())) {
+            .Err(error) => !error.retryable,
+            .Ok(()) => false,
+        }
+
+        let dead: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { backlog: 1 },
+        )?
+        let dead_port_result: Result<u16, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.local_port(dead)?)
+        } catch {
+            error => Result.Err(error),
+        }
+        std.sys.Net.close_quiet(move dead)
+        let dead_port = match dead_port_result {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                0u16
+            }
+        }
+        assert match (try freemix.client.ClientTransport.connect("tcp://127.0.0.1:${dead_port}".clone())) {
+            .Err(error) => error.retryable,
+            .Ok(()) => false,
+        }
+    }
+}
+
+test "tcp client transport rejects oversized inbound line and disconnects" {
+    provide { freemix.client.ClientTransport.Tcp, std.sys.Net.Live, std.tasks.PoolTasks } {
+        freemix.client.ClientTransport.reset()
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        freemix.client.ClientTransport.connect("tcp://127.0.0.1:${port}")?
+        let peer: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        std.sys.Net.set_nonblocking(peer, true)?
+
+        let big = std.bytes.Bytes.new()
+        for _ in 0..(freemix.protocol.MAX_LINE_BYTES + 32) {
+            big.push_byte('a')
+        }
+        let offset: u64 = 0
+        let failed = false
+        let retryable = true
+        let tries: u64 = 0
+        while !failed && tries < 512 {
+            if offset < big.len() {
+                let sent: Result<u64, std.sys.IoError> = try {
+                    Result.Ok(std.sys.Net.send_from(peer, big, offset)?)
+                } catch {
+                    error => Result.Err(error),
+                }
+                match sent {
+                    .Ok(count) => offset += count,
+                    .Err(error) => {
+                        assert client_tcp_test_would_block(error)
+                    }
+                }
+            }
+            let polled: Result<Option<str>, freemix.client.ClientTransportError> = try {
+                Result.Ok(freemix.client.ClientTransport.poll()?)
+            } catch {
+                error => Result.Err(error),
+            }
+            match polled {
+                .Ok(_) => (),
+                .Err(error) => {
+                    failed = true
+                    retryable = error.retryable
+                }
+            }
+            if !failed {
+                client_tcp_test_yield()
+            }
+            tries += 1
+        }
+        assert failed
+        assert !retryable
+        assert !freemix.client.ClientTransport.is_connected()
+        freemix.client.ClientTransport.reset()
+    }
+}
+
+test "tcp client transport buffers partial outbound writes without dropping tail" {
+    provide { freemix.client.ClientTransport.Tcp, std.sys.Net.Live, std.tasks.PoolTasks } {
+        freemix.client.ClientTransport.reset()
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        freemix.client.ClientTransport.connect("tcp://127.0.0.1:${port}")?
+        let peer: std.os.Fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        std.sys.Net.set_nonblocking(peer, true)?
+
+        let line = std.text.with_capacity(4001)
+        for _ in 0..4000 {
+            line.push_byte('b')
+        }
+        line.push_byte('\n')
+        let line_count: u64 = 40
+        for _ in 0..line_count {
+            freemix.client.ClientTransport.send_line(line.clone())?
+        }
+        assert freemix.client.ClientTransport.outbound_len() == line_count
+        let expected_total = line.len() * line_count
+        let rx = std.bytes.Bytes.new()
+        let newlines: u64 = 0
+        let scanned: u64 = 0
+        let tries: u64 = 0
+        while rx.len() < expected_total && tries < 4000 {
+            let _ = freemix.client.ClientTransport.poll()?
+            let reads: u64 = 0
+            let blocked = false
+            while reads < 8 && !blocked && rx.len() < expected_total {
+                let received: Result<u64, std.sys.IoError> = try {
+                    Result.Ok(std.sys.Net.recv_upto(peer, mut rx, 8192)?)
+                } catch {
+                    error => Result.Err(error),
+                }
+                match received {
+                    .Ok(count) => {
+                        if count == 0 {
+                            blocked = true
+                        } else {
+                            reads += 1
+                        }
+                    }
+                    .Err(error) => {
+                        assert client_tcp_test_would_block(error)
+                        blocked = true
+                    }
+                }
+            }
+            let view = rx.view_of()
+            while scanned < view.len() {
+                if view[scanned] == '\n' {
+                    newlines += 1
+                }
+                scanned += 1
+            }
+            if rx.len() < expected_total {
+                client_tcp_test_yield()
+            }
+            tries += 1
+        }
+        assert rx.len() == expected_total
+        assert newlines == line_count
+        assert client_tcp_test_has_newline(rx)
+        for i in 0..line_count {
+            match freemix.client.ClientTransport.outbound_take() {
+                .Some(taken) => assert taken.len() == line.len(),
+                .None => assert false,
+            }
+        }
+        assert freemix.client.ClientTransport.outbound_len() == 0
+        freemix.client.ClientTransport.close()
+    }
+}

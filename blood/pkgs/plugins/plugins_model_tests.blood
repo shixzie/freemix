@@ -1,0 +1,835 @@
+namespace freemix.plugins
+
+// ---------------------------------------------------------------------------
+// verify model: quarantined plugins are never spawned until explicit release
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv enum QuarantineAct { Start, Ready, Crash, Restart, HitLimit, Stop, Release }
+
+@derive(Copy, Eq, Hash)
+priv struct QuarantineState {
+    phase: u64
+    spawns: u64
+    spawns_while_quarantined: u64
+    left_without_release: u64
+    released: u64
+}
+
+@derive(Copy)
+priv struct QuarantineModel {}
+
+impl verify.Model<QuarantineState, QuarantineAct> for QuarantineModel {
+    fn init(m: Self, mut out: Vec<QuarantineState>) {
+        out.push(QuarantineState {
+            phase: 0,
+            spawns: 0,
+            spawns_while_quarantined: 0,
+            left_without_release: 0,
+            released: 0,
+        })
+    }
+    fn actions(m: Self, s: QuarantineState, mut out: Vec<QuarantineAct>) {
+        if s.phase == 0 {
+            if s.spawns < 2 { out.push(.Start) }
+        } else if s.phase == 1 {
+            out.push(.Ready)
+            out.push(.Stop)
+        } else if s.phase == 2 {
+            out.push(.Crash)
+            out.push(.Stop)
+        } else if s.phase == 3 {
+            if s.spawns < 2 { out.push(.Restart) }
+            out.push(.HitLimit)
+            out.push(.Stop)
+        } else if s.phase == 4 {
+            out.push(.Start)
+            if s.released < 1 { out.push(.Release) }
+            out.push(.Stop)
+        } else {
+            if s.spawns < 2 { out.push(.Start) }
+        }
+    }
+    fn step(m: Self, s: QuarantineState, a: QuarantineAct) -> Option<QuarantineState> {
+        match a {
+            .Start => {
+                if s.phase == 4 {
+                    // Quarantined: explicit reset is required; start is refused.
+                    .Some(s)
+                } else if s.spawns < 2 {
+                    .Some(QuarantineState {
+                        phase: 1,
+                        spawns: s.spawns + 1,
+                        spawns_while_quarantined: s.spawns_while_quarantined,
+                        left_without_release: s.left_without_release,
+                        released: s.released,
+                    })
+                } else {
+                    .Some(s)
+                }
+            }
+            .Ready => if s.phase == 1 {
+                .Some(QuarantineState { phase: 2, ..s })
+            } else {
+                .None
+            },
+            .Crash => if s.phase == 2 {
+                .Some(QuarantineState { phase: 3, ..s })
+            } else {
+                .None
+            },
+            .Restart => if s.phase == 3 && s.spawns < 2 {
+                .Some(QuarantineState {
+                    phase: 1,
+                    spawns: s.spawns + 1,
+                    spawns_while_quarantined: s.spawns_while_quarantined,
+                    left_without_release: s.left_without_release,
+                    released: s.released,
+                })
+            } else {
+                .None
+            },
+            .HitLimit => if s.phase == 3 {
+                .Some(QuarantineState { phase: 4, ..s })
+            } else {
+                .None
+            },
+            .Stop => {
+                if s.phase == 4 {
+                    // Stop cannot bypass quarantine.
+                    .Some(s)
+                } else if s.phase == 5 {
+                    .Some(s)
+                } else {
+                    .Some(QuarantineState { phase: 5, ..s })
+                }
+            }
+            .Release => {
+                if s.phase == 4 {
+                    if s.released < 1 {
+                        .Some(QuarantineState {
+                            phase: 0,
+                            spawns: s.spawns,
+                            spawns_while_quarantined: s.spawns_while_quarantined,
+                            left_without_release: s.left_without_release,
+                            released: s.released + 1,
+                        })
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            }
+        }
+    }
+    fn check(m: Self, s: QuarantineState, mut broken: Vec<verify.FailureId>) {
+        if s.phase == 4 && s.spawns_while_quarantined != 0 {
+            broken.push(verify.FailureId.invariant(
+                "quarantine_spawn",
+                .Custom("quarantined plugin was spawned"),
+            ))
+        }
+        if s.phase == 4 && s.spawns > 2 {
+            broken.push(verify.FailureId.invariant(
+                "quarantine_bound",
+                .Custom("spawn count exceeded model bound"),
+            ))
+        }
+        if s.phase == 5 && s.spawns_while_quarantined != 0 {
+            broken.push(verify.FailureId.invariant(
+                "stop_spawn",
+                .Custom("stopped plugin spawned while quarantined"),
+            ))
+        }
+        if s.left_without_release != 0 {
+            broken.push(verify.FailureId.invariant(
+                "release_only_exit",
+                .Custom("quarantine left without release"),
+            ))
+        }
+        if s.phase == 4 && s.left_without_release != 0 {
+            broken.push(verify.FailureId.invariant(
+                "quarantine_latched",
+                .Custom("quarantine transition leaked"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<QuarantineAct> for QuarantineModel {
+    fn action_name(m: Self, a: QuarantineAct) -> str {
+        match a {
+            .Start => "start"
+            .Ready => "ready"
+            .Crash => "crash"
+            .Restart => "restart"
+            .HitLimit => "hit_limit"
+            .Stop => "stop"
+            .Release => "release_quarantine"
+        }
+    }
+}
+
+test "model quarantine blocks spawn until explicit release" {
+    let sp = verify.spec<QuarantineModel, QuarantineState, QuarantineAct>(QuarantineModel {})
+    let report = sp.try_explore(.{ name: "quarantine_latch", max_states: .Some(20_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+// ---------------------------------------------------------------------------
+// verify model: restarts inside a crash window never exceed the limit before
+// quarantine
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv enum WindowAct { Crash, Restart, AdvanceTime, Release }
+
+@derive(Copy, Eq, Hash)
+priv struct WindowState {
+    phase: u64 // 0 running, 1 restarting, 2 quarantined
+    crashes_in_window: u64
+    restarts: u64
+    quarantined_spawns: u64
+}
+
+@derive(Copy)
+priv struct WindowModel {}
+
+impl verify.Model<WindowState, WindowAct> for WindowModel {
+    fn init(m: Self, mut out: Vec<WindowState>) {
+        out.push(WindowState {
+            phase: 0,
+            crashes_in_window: 0,
+            restarts: 0,
+            quarantined_spawns: 0,
+        })
+    }
+    fn actions(m: Self, s: WindowState, mut out: Vec<WindowAct>) {
+        if s.phase == 0 {
+            out.push(.Crash)
+        }
+        if s.phase == 1 && s.restarts < 4 {
+            out.push(.Restart)
+            out.push(.Crash)
+        }
+        if (s.phase == 0 || s.phase == 1) && s.crashes_in_window > 0 {
+            out.push(.AdvanceTime)
+        }
+        if s.phase == 2 {
+            out.push(.Release)
+        }
+    }
+    fn step(m: Self, s: WindowState, a: WindowAct) -> Option<WindowState> {
+        match a {
+            .Crash => {
+                if s.phase == 2 {
+                    // Quarantined process can never crash back into running.
+                    .Some(s)
+                } else if s.phase == 0 || s.phase == 1 {
+                    let next = s.crashes_in_window + 1
+                    if next >= 3 {
+                        .Some(WindowState {
+                            phase: 2,
+                            crashes_in_window: 3,
+                            restarts: s.restarts,
+                            quarantined_spawns: s.quarantined_spawns,
+                        })
+                    } else {
+                        .Some(WindowState {
+                            phase: 1,
+                            crashes_in_window: next,
+                            restarts: s.restarts,
+                            quarantined_spawns: s.quarantined_spawns,
+                        })
+                    }
+                } else {
+                    .None
+                }
+            }
+            .Restart => {
+                if s.phase == 1 && s.restarts < 4 {
+                    .Some(WindowState {
+                        phase: 0,
+                        crashes_in_window: s.crashes_in_window,
+                        restarts: s.restarts + 1,
+                        quarantined_spawns: s.quarantined_spawns,
+                    })
+                } else if s.phase == 2 {
+                    .Some(WindowState {
+                        phase: 2,
+                        crashes_in_window: s.crashes_in_window,
+                        restarts: s.restarts,
+                        quarantined_spawns: s.quarantined_spawns + 1,
+                    })
+                } else {
+                    .None
+                }
+            }
+            .AdvanceTime => {
+                if s.phase == 0 || s.phase == 1 {
+                    .Some(WindowState {
+                        phase: s.phase,
+                        crashes_in_window: 0,
+                        restarts: s.restarts,
+                        quarantined_spawns: s.quarantined_spawns,
+                    })
+                } else {
+                    .None
+                }
+            }
+            .Release => if s.phase == 2 {
+                .Some(WindowState {
+                    phase: 0,
+                    crashes_in_window: 0,
+                    restarts: s.restarts,
+                    quarantined_spawns: s.quarantined_spawns,
+                })
+            } else {
+                .None
+            },
+        }
+    }
+    fn check(m: Self, s: WindowState, mut broken: Vec<verify.FailureId>) {
+        if (s.phase == 0 || s.phase == 1) && s.crashes_in_window >= 3 {
+            broken.push(verify.FailureId.invariant(
+                "restart_limit",
+                .Custom("restart allowed beyond quarantine threshold"),
+            ))
+        }
+        if s.phase == 2 && s.crashes_in_window != 3 {
+            broken.push(verify.FailureId.invariant(
+                "quarantine_threshold",
+                .Custom("quarantine without reaching crash threshold"),
+            ))
+        }
+        if s.quarantined_spawns != 0 {
+            broken.push(verify.FailureId.invariant(
+                "quarantine_spawn",
+                .Custom("spawned a quarantined plugin"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<WindowAct> for WindowModel {
+    fn action_name(m: Self, a: WindowAct) -> str {
+        match a {
+            .Crash => "crash"
+            .Restart => "restart"
+            .AdvanceTime => "advance_time"
+            .Release => "release_quarantine"
+        }
+    }
+}
+
+test "model crash window caps restarts before quarantine" {
+    let sp = verify.spec<WindowModel, WindowState, WindowAct>(WindowModel {})
+    let report = sp.try_explore(.{ name: "crash_window", max_states: .Some(20_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+// ---------------------------------------------------------------------------
+// verify model: stale generation child events never affect the replacement
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv enum GenAct { Ready, Crash, SpawnReplacement, StaleExit, StaleReady }
+
+@derive(Copy, Eq, Hash)
+priv struct GenState {
+    generation: u64
+    phase: u64 // 0 handshaking, 1 running, 2 restarting
+    alive: bool
+    has_stale: bool
+    stale_generation: u64
+    stale_kills: u64
+    stale_ready_applied: u64
+}
+
+@derive(Copy)
+priv struct GenModel {}
+
+impl verify.Model<GenState, GenAct> for GenModel {
+    fn init(m: Self, mut out: Vec<GenState>) {
+        out.push(GenState {
+            generation: 1,
+            phase: 0,
+            alive: true,
+            has_stale: false,
+            stale_generation: 0,
+            stale_kills: 0,
+            stale_ready_applied: 0,
+        })
+    }
+    fn actions(m: Self, s: GenState, mut out: Vec<GenAct>) {
+        if s.alive && s.phase == 0 {
+            out.push(.Ready)
+        }
+        if s.alive && s.phase == 1 {
+            out.push(.Crash)
+        }
+        if s.phase == 2 && s.generation < 3 {
+            out.push(.SpawnReplacement)
+        }
+        if s.has_stale {
+            out.push(.StaleExit)
+            out.push(.StaleReady)
+        }
+    }
+    fn step(m: Self, s: GenState, a: GenAct) -> Option<GenState> {
+        match a {
+            .Ready => if s.alive && s.phase == 0 {
+                .Some(GenState { phase: 1, ..s })
+            } else {
+                .None
+            },
+            .Crash => if s.alive && s.phase == 1 {
+                .Some(GenState {
+                    phase: 2,
+                    alive: false,
+                    has_stale: false,
+                    stale_generation: 0,
+                    ..s
+                })
+            } else {
+                .None
+            },
+            .SpawnReplacement => if s.phase == 2 && s.generation < 3 {
+                .Some(GenState {
+                    generation: s.generation + 1,
+                    phase: 0,
+                    alive: true,
+                    has_stale: true,
+                    stale_generation: s.generation,
+                    stale_kills: s.stale_kills,
+                    stale_ready_applied: s.stale_ready_applied,
+                })
+            } else {
+                .None
+            },
+            .StaleExit => {
+                if s.has_stale && s.stale_generation != s.generation {
+                    // Ignored: replacement child stays alive and unchanged.
+                    .Some(s)
+                } else if s.has_stale {
+                    .Some(GenState { stale_kills: s.stale_kills + 1, ..s })
+                } else {
+                    .None
+                }
+            }
+            .StaleReady => {
+                if s.has_stale && s.stale_generation != s.generation {
+                    // Ignored: replacement phase is untouched.
+                    .Some(s)
+                } else if s.has_stale {
+                    .Some(GenState { stale_ready_applied: s.stale_ready_applied + 1, ..s })
+                } else {
+                    .None
+                }
+            }
+        }
+    }
+    fn check(m: Self, s: GenState, mut broken: Vec<verify.FailureId>) {
+        if s.has_stale && s.stale_generation == s.generation {
+            broken.push(verify.FailureId.invariant(
+                "generation_distinct",
+                .Custom("stale handle generation aliases replacement"),
+            ))
+        }
+        if s.phase == 1 && !s.alive {
+            broken.push(verify.FailureId.invariant(
+                "running_alive",
+                .Custom("running plugin has no live child"),
+            ))
+        }
+        if s.phase == 2 && s.alive {
+            broken.push(verify.FailureId.invariant(
+                "restarting_dead",
+                .Custom("restarting plugin still holds a live child"),
+            ))
+        }
+        if s.stale_kills != 0 {
+            broken.push(verify.FailureId.invariant(
+                "stale_exit_ignored",
+                .Custom("stale generation exit killed replacement"),
+            ))
+        }
+        if s.stale_ready_applied != 0 {
+            broken.push(verify.FailureId.invariant(
+                "stale_ready_ignored",
+                .Custom("stale generation ready influenced replacement"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<GenAct> for GenModel {
+    fn action_name(m: Self, a: GenAct) -> str {
+        match a {
+            .Ready => "ready"
+            .Crash => "crash"
+            .SpawnReplacement => "spawn_replacement"
+            .StaleExit => "stale_exit"
+            .StaleReady => "stale_ready"
+        }
+    }
+}
+
+test "model stale child generations cannot affect replacements" {
+    let sp = verify.spec<GenModel, GenState, GenAct>(GenModel {})
+    let report = sp.try_explore(.{ name: "generation_isolation", max_states: .Some(20_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+// ---------------------------------------------------------------------------
+// verify model: granted capabilities stay within requested and host policy
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv enum CapAct { Request { mask: u64 }, Policy { mask: u64 }, Respawn, Quarantine, Release }
+
+@derive(Copy, Eq, Hash)
+priv struct CapState {
+    requested: u64
+    policy: u64
+    granted: u64
+    denied: u64
+    phase: u64 // 0 discovered/stopped, 1 running, 2 quarantined
+    escalations: u64
+}
+
+@derive(Copy)
+priv struct CapModel {}
+
+impl verify.Model<CapState, CapAct> for CapModel {
+    fn init(m: Self, mut out: Vec<CapState>) {
+        out.push(CapState {
+            requested: 0,
+            policy: 0,
+            granted: 0,
+            denied: 0,
+            phase: 0,
+            escalations: 0,
+        })
+    }
+    fn actions(m: Self, s: CapState, mut out: Vec<CapAct>) {
+        let m0: u64 = 0
+        while m0 < 4 {
+            out.push(.Request { mask: m0 })
+            out.push(.Policy { mask: m0 })
+            m0 += 1
+        }
+        if s.phase != 2 {
+            out.push(.Respawn)
+        } else {
+            out.push(.Release)
+        }
+        if s.phase != 2 {
+            out.push(.Quarantine)
+        }
+    }
+    fn step(m: Self, s: CapState, a: CapAct) -> Option<CapState> {
+        match a {
+            .Request { mask } => if mask < 4 {
+                .Some(CapState {
+                    requested: mask,
+                    policy: s.policy,
+                    granted: s.granted & mask,
+                    denied: s.requested & (3 ^ (s.granted & mask)),
+                    phase: s.phase,
+                    escalations: s.escalations,
+                })
+            } else {
+                .None
+            },
+            .Policy { mask } => if mask < 4 {
+                // Supervisor re-verifies live grants in place on policy change.
+                let next_granted = s.granted & mask
+                .Some(CapState {
+                    requested: s.requested,
+                    policy: mask,
+                    granted: next_granted,
+                    denied: s.requested & (3 ^ next_granted),
+                    phase: s.phase,
+                    escalations: s.escalations,
+                })
+            } else {
+                .None
+            },
+            .Respawn => if s.phase != 2 {
+                let next_granted = s.requested & s.policy
+                .Some(CapState {
+                    requested: s.requested,
+                    policy: s.policy,
+                    granted: next_granted,
+                    denied: s.requested & (3 ^ next_granted),
+                    phase: 1,
+                    escalations: s.escalations,
+                })
+            } else {
+                .None
+            },
+            .Quarantine => if s.phase != 2 {
+                .Some(CapState {
+                    requested: s.requested,
+                    policy: s.policy,
+                    granted: 0,
+                    denied: s.requested,
+                    phase: 2,
+                    escalations: s.escalations,
+                })
+            } else {
+                .None
+            },
+            .Release => if s.phase == 2 {
+                .Some(CapState {
+                    requested: s.requested,
+                    policy: s.policy,
+                    granted: 0,
+                    denied: s.requested,
+                    phase: 0,
+                    escalations: s.escalations,
+                })
+            } else {
+                .None
+            },
+        }
+    }
+    fn check(m: Self, s: CapState, mut broken: Vec<verify.FailureId>) {
+        if (s.granted & s.requested) != s.granted {
+            broken.push(verify.FailureId.invariant(
+                "granted_subset_requested",
+                .Custom("granted bit outside requested set"),
+            ))
+        }
+        if (s.granted & s.policy) != s.granted {
+            broken.push(verify.FailureId.invariant(
+                "granted_subset_policy",
+                .Custom("granted bit outside host policy ceiling"),
+            ))
+        }
+        if s.phase == 2 && s.granted != 0 {
+            broken.push(verify.FailureId.invariant(
+                "quarantine_no_grants",
+                .Custom("quarantined plugin holds capabilities"),
+            ))
+        }
+        if s.escalations != 0 {
+            broken.push(verify.FailureId.invariant(
+                "no_escalation",
+                .Custom("capability escalation observed"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<CapAct> for CapModel {
+    fn action_name(m: Self, a: CapAct) -> str {
+        match a {
+            .Request { mask } => "request_${mask}"
+            .Policy { mask } => "policy_${mask}"
+            .Respawn => "respawn"
+            .Quarantine => "quarantine"
+            .Release => "release"
+        }
+    }
+}
+
+test "model capability grants never exceed requested or policy" {
+    let sp = verify.spec<CapModel, CapState, CapAct>(CapModel {})
+    let report = sp.try_explore(.{ name: "capability_ceiling", max_states: .Some(30_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+// ---------------------------------------------------------------------------
+// std.Tape properties
+// ---------------------------------------------------------------------------
+
+priv fn random_fs_perms(mut t: std.Tape) -> u32 {
+    let p: u32 = 0
+    if t.pick(2) == 0 { p = p | freemix.plugin_api.FILESYSTEM_READ }
+    if t.pick(2) == 0 { p = p | freemix.plugin_api.FILESYSTEM_WRITE }
+    if t.pick(2) == 0 { p = p | freemix.plugin_api.FILESYSTEM_CREATE }
+    if p == 0 { p = freemix.plugin_api.FILESYSTEM_READ }
+    p
+}
+
+priv fn model_pattern(index: u64) -> str {
+    match index {
+        0 => "/media/*"
+        1 => "/media/private/*"
+        2 => "/other/*"
+        _ => "/media",
+    }
+}
+
+priv fn model_resource(index: u64) -> str {
+    match index {
+        0 => "/media/a"
+        1 => "/media/private/b"
+        2 => "/other/c"
+        _ => "/media",
+    }
+}
+
+priv fn random_chunk(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let len = t.uint_span(0, max_len)
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < len {
+        out.push(t.uint_span(0, 255).to_u8())
+        i += 1
+    }
+    out
+}
+
+test "ipc frame chunking roundtrip property" (seed: u64, mut t: std.Tape) {
+    let limits = IpcLimits.new(128, 512)
+    for _ in 0..32 {
+        let frame_count = t.uint_span(1, 5)
+        let messages: Vec<IpcMessage> = Vec.new()
+        let wire_buf = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < frame_count {
+            let payload = random_chunk(mut t, 48)
+            let message = IpcMessage.new(t.uint_span(0, 1_000_000_000), payload.clone())
+            messages.push(message.clone())
+            let frame = encode_frame(message.clone(), limits)?
+            std.bytes.Bytes.push_bytes(mut wire_buf, frame.view_of())
+            i += 1
+        }
+        let wire = std.bytes.Bytes.into_vec(move wire_buf)
+        let stream = IpcStream.new(limits)?
+        let decoded: Vec<IpcMessage> = Vec.new()
+        let offset: u64 = 0
+        while offset < wire.len() {
+            let remaining = wire.len() - offset
+            let want = t.uint_span(1, 11)
+            let count = std.num.min(want, remaining)
+            let chunk = wire[offset..offset + count].to_vec()
+            IpcStream.push(mut stream, chunk.view_of())
+            while true {
+                let next = IpcStream.next_frame(mut stream)?
+                match next {
+                    .Some(message) => decoded.push(message.clone()),
+                    .None => break,
+                }
+            }
+            offset += count
+        }
+        assert decoded.len() == messages.len()
+        assert IpcStream.is_empty(stream)
+        let j: u64 = 0
+        while j < messages.len() {
+            assert decoded[j].id == messages[j].id
+            assert decoded[j].payload == messages[j].payload
+            j += 1
+        }
+    }
+}
+
+test "ipc decoder never traps on arbitrary random bytes" (seed: u64, mut t: std.Tape) {
+    let limits = IpcLimits.new(4, 128)
+    for _ in 0..24 {
+        let arbitrary = random_chunk(mut t, 48)
+        let decoded: Option<(IpcMessage, u64)> = try {
+            .Some(decode_one(arbitrary.view_of(), limits)?)
+        } catch {
+            _ => .None
+        }
+        if decoded is .Some(pair) {
+            let parsed = pair
+            assert parsed.1 >= IPC_HEADER_BYTES
+            assert parsed.1 <= arbitrary.len()
+        }
+        // Prefixing a valid header with a random payload length must never
+        // trap either; it either yields a frame or a typed error.
+        let prefixed = std.bytes.Bytes.new()
+        std.bytes.Bytes.push_byte(mut prefixed, IPC_MAGIC_0)
+        std.bytes.Bytes.push_byte(mut prefixed, IPC_MAGIC_1)
+        std.bytes.Bytes.push_byte(mut prefixed, IPC_MAGIC_2)
+        std.bytes.Bytes.push_byte(mut prefixed, IPC_MAGIC_3)
+        std.bytes.Bytes.push_byte(mut prefixed, IPC_PROTOCOL_VERSION)
+        std.bytes.Bytes.push_u64_le(mut prefixed, t.uint_span(0, 1_000))
+        std.bytes.Bytes.push_u32_le(mut prefixed, t.uint_span(0, 1_000_000).to_u32())
+        std.bytes.Bytes.push_bytes(mut prefixed, arbitrary.view_of())
+        let prefixed_vec = std.bytes.Bytes.into_vec(move prefixed)
+        let outcome: bool = try {
+            let _ = decode_one(prefixed_vec.view_of(), limits)?
+            true
+        } catch {
+            _ => true
+        }
+        assert outcome
+    }
+}
+
+test "capability negotiation subset and deny monotonicity property" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let base = freemix.plugin_api.PermissionPolicy.new()
+        let allow_count = t.uint_span(0, 3)
+        let a: u64 = 0
+        while a < allow_count {
+            let rule = freemix.plugin_api.PolicyRule.new(
+                .Filesystem,
+                random_fs_perms(mut t),
+                model_pattern(t.uint_span(0, 3)),
+                .Allow,
+            )?
+            freemix.plugin_api.PermissionPolicy.add_rule(mut base, rule)?
+            a += 1
+        }
+        let request = freemix.plugin_api.CapabilityGrant.new(
+            .Filesystem,
+            random_fs_perms(mut t),
+            model_resource(t.uint_span(0, 3)),
+        )?
+        let negotiated = negotiate_capabilities([request.clone()], base.clone())
+        let granted_bits: u32 = total_granted_bits(negotiated.granted.clone())
+        for grant in negotiated.granted.clone() {
+            assert (grant.permissions & request.permissions) == grant.permissions
+            let decision = freemix.plugin_api.PermissionPolicy.evaluate(base.clone(), grant.clone())
+            assert decision.allowed
+            assert (grant.permissions & decision.effective_permissions) == grant.permissions
+            assert grant_within_policy(base.clone(), grant.clone())
+        }
+        assert grants_within_policy(base.clone(), negotiated.granted.clone())
+        assert (granted_bits & request.permissions) == granted_bits
+
+        // Adding a deny rule can only shrink the granted bitset.
+        let stricter = base.clone()
+        let deny = freemix.plugin_api.PolicyRule.new(
+            .Filesystem,
+            random_fs_perms(mut t),
+            model_pattern(t.uint_span(0, 3)),
+            .Deny,
+        )?
+        freemix.plugin_api.PermissionPolicy.add_rule(mut stricter, deny)?
+        let narrowed = negotiate_capabilities([request.clone()], stricter.clone())
+        let narrowed_bits = total_granted_bits(narrowed.granted.clone())
+        assert (narrowed_bits & granted_bits) == narrowed_bits
+        assert grants_within_policy(stricter.clone(), narrowed.granted.clone())
+
+        // Denying all filesystem permissions shrinks to zero without trapping.
+        let denied = freemix.plugin_api.PermissionPolicy.new()
+        let deny_all = freemix.plugin_api.PolicyRule.new(
+            .Filesystem,
+            freemix.plugin_api.FILESYSTEM_READ | freemix.plugin_api.FILESYSTEM_WRITE | freemix.plugin_api.FILESYSTEM_CREATE,
+            "/media/*",
+            .Deny,
+        )?
+        freemix.plugin_api.PermissionPolicy.add_rule(mut denied, deny_all)?
+        let empty = negotiate_capabilities([request.clone()], denied.clone())
+        assert total_granted_bits(empty.granted.clone()) == 0
+        assert grants_within_policy(denied, empty.granted.clone())
+    }
+}
+
+priv fn total_granted_bits(grants: Vec<freemix.plugin_api.CapabilityGrant>) -> u32 {
+    let bits: u32 = 0
+    for grant in grants {
+        bits = bits | grant.permissions
+    }
+    bits
+}

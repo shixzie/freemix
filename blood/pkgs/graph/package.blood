@@ -1,0 +1,7 @@
+Package {
+    name: "freemix.graph"
+    deps: []
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

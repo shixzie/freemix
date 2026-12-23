@@ -1,0 +1,230 @@
+namespace freemix.virtualset
+
+// Named camera presets, preset store, and timeline camera director.
+// Ported from crates/features/fm-virtual-set/src/presets.rs.
+
+/// Maximum presets in one store.
+pub const MAX_PRESETS: u64 = 64
+/// Maximum preset name length in UTF-8 bytes.
+pub const MAX_PRESET_NAME_BYTES: u64 = 64
+
+/// A named camera pose plus how the camera travels to it when recalled.
+@derive(Eq, Show)
+pub struct VirtualSetPreset {
+    priv id: PresetId
+    priv name: str
+    priv pose: CameraPose
+    priv move_frames: u64
+    priv easing: EasingCurve
+}
+
+pub fn VirtualSetPreset.new(
+    id: PresetId,
+    name: str,
+    pose: CameraPose,
+    move_frames: u64,
+    easing: EasingCurve,
+) -> VirtualSetPreset fails { PlanError } {
+    if name.trim().is_empty() {
+        fail PlanError.EmptyPresetName
+    }
+    if name.len() > MAX_PRESET_NAME_BYTES {
+        fail PlanError.PresetNameTooLong {
+            bytes: name.len()
+            maximum: MAX_PRESET_NAME_BYTES
+        }
+    }
+    if move_frames > MAX_MOVE_FRAMES {
+        fail PlanError.MoveTooLong { frames: move_frames, maximum: MAX_MOVE_FRAMES }
+    }
+    VirtualSetPreset {
+        id
+        name: name.clone()
+        pose
+        move_frames
+        easing: easing.clone()
+    }
+}
+
+pub fn VirtualSetPreset.id(p: VirtualSetPreset) -> PresetId { p.id }
+pub fn VirtualSetPreset.name(p: VirtualSetPreset) -> str { p.name.clone() }
+pub fn VirtualSetPreset.pose(p: VirtualSetPreset) -> CameraPose { p.pose }
+pub fn VirtualSetPreset.move_frames(p: VirtualSetPreset) -> u64 { p.move_frames }
+pub fn VirtualSetPreset.easing(p: VirtualSetPreset) -> EasingCurve { p.easing.clone() }
+
+/// A bounded, id-ordered collection of validated presets.
+@derive(Eq, Show)
+pub struct PresetStore {
+    priv presets: Vec<VirtualSetPreset>
+}
+
+pub fn PresetStore.new() -> PresetStore {
+    PresetStore { presets: Vec.new<VirtualSetPreset>() }
+}
+
+priv fn insert_preset_at(mut v: Vec<VirtualSetPreset>, i: u64, move x: VirtualSetPreset) -> () {
+    let len = v.len()
+    v.push(move x)
+    if i < len {
+        let s = v.slice_mut(i, len + 1)
+        let k = len - i
+        while k > 0 {
+            s.swap(k - 1, k)
+            k -= 1
+        }
+    }
+}
+
+pub fn PresetStore.insert(mut store: PresetStore, preset: VirtualSetPreset) -> () fails { PlanError } {
+    let i: u64 = 0
+    while i < store.presets.len() {
+        if store.presets[i].id.value == preset.id.value {
+            fail PlanError.DuplicatePreset(preset.id)
+        }
+        i += 1
+    }
+    if store.presets.len() >= MAX_PRESETS {
+        fail PlanError.TooManyPresets(MAX_PRESETS)
+    }
+    let pos: u64 = 0
+    let p = pos
+    while p < store.presets.len() && store.presets[p].id.value < preset.id.value {
+        p += 1
+    }
+    insert_preset_at(mut store.presets, p, preset.clone())
+}
+
+/// Replaces an existing preset and returns the previous value.
+pub fn PresetStore.replace(mut store: PresetStore, preset: VirtualSetPreset) -> VirtualSetPreset fails { PlanError } {
+    let i: u64 = 0
+    while i < store.presets.len() {
+        if store.presets[i].id.value == preset.id.value {
+            let previous = store.presets[i].clone()
+            store.presets[i] = preset.clone()
+            return previous
+        }
+        i += 1
+    }
+    fail PlanError.UnknownPreset(preset.id)
+}
+
+pub fn PresetStore.remove(mut store: PresetStore, id: PresetId) -> VirtualSetPreset fails { PlanError } {
+    let i: u64 = 0
+    while i < store.presets.len() {
+        if store.presets[i].id.value == id.value {
+            match store.presets.try_remove(i) {
+                .Some(p) => return p,
+                .None => fail PlanError.UnknownPreset(id),
+            }
+        }
+        i += 1
+    }
+    fail PlanError.UnknownPreset(id)
+}
+
+pub fn PresetStore.get(store: PresetStore, id: PresetId) -> Option<VirtualSetPreset> {
+    let i: u64 = 0
+    while i < store.presets.len() {
+        if store.presets[i].id.value == id.value {
+            return .Some(store.presets[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn PresetStore.len(store: PresetStore) -> u64 { store.presets.len() }
+pub fn PresetStore.is_empty(store: PresetStore) -> bool { store.presets.is_empty() }
+pub fn PresetStore.items(store: PresetStore) -> [VirtualSetPreset] { store.presets.view_of() }
+
+/// A recall scheduled for a frame boundary. The preset is snapshotted when the
+/// recall is requested, so later store edits cannot tear it.
+@derive(Eq, Show)
+pub struct PendingRecall {
+    pub at_frame: u64
+    pub preset: VirtualSetPreset
+}
+
+/// Drives the virtual camera on the output frame timeline and applies preset
+/// recalls atomically at their scheduled frame boundary.
+@derive(Eq, Show)
+pub struct CameraDirector {
+    priv active: CameraMove
+    priv active_preset: Option<PresetId>
+    priv pending: Option<PendingRecall>
+    priv last_frame: Option<u64>
+}
+
+pub fn CameraDirector.new(initial: CameraPose, start_frame: u64) -> CameraDirector {
+    CameraDirector {
+        active: CameraMove.hold(initial.state(), start_frame)
+        active_preset: .None
+        pending: .None
+        last_frame: .None
+    }
+}
+
+pub fn CameraDirector.active_move(d: CameraDirector) -> CameraMove { d.active.clone() }
+pub fn CameraDirector.active_preset(d: CameraDirector) -> Option<PresetId> { d.active_preset }
+pub fn CameraDirector.pending(d: CameraDirector) -> Option<PendingRecall> { d.pending.clone() }
+
+/// Schedules `preset_id` for `at_frame`, replacing (and returning) any recall
+/// that was already pending.
+pub fn CameraDirector.request_recall(
+    mut director: CameraDirector,
+    store: PresetStore,
+    preset_id: PresetId,
+    at_frame: u64,
+) -> Option<PendingRecall> fails { PlanError } {
+    let preset = match store.get(preset_id) {
+        .Some(p) => p
+        .None => fail PlanError.UnknownPreset(preset_id),
+    }
+    match director.last_frame {
+        .Some(last) if at_frame <= last => fail PlanError.RecallInPast {
+            requested: at_frame
+            earliest: last.saturating_add(1)
+        }
+        _ => ()
+    }
+    let previous = director.pending.clone()
+    director.pending = .Some(PendingRecall { at_frame, preset })
+    previous
+}
+
+pub fn CameraDirector.cancel_recall(mut director: CameraDirector) -> Option<PendingRecall> {
+    let previous = director.pending.clone()
+    director.pending = .None
+    previous
+}
+
+/// Evaluates the camera at `frame`, first applying a due recall.
+pub fn CameraDirector.state_at(mut director: CameraDirector, frame: u64) -> CameraState fails { PlanError } {
+    match director.last_frame {
+        .Some(last) if frame < last => fail PlanError.NonMonotonicFrame {
+            requested: frame
+            last
+        }
+        _ => ()
+    }
+    let pending = director.pending.clone()
+    match pending {
+        .Some(p) if p.at_frame <= frame => {
+            let start = director.active.state_at(p.at_frame)?.quantized()?
+            let next = CameraMove.new(
+                start,
+                p.preset.pose().state(),
+                p.at_frame,
+                p.preset.move_frames(),
+                p.preset.easing(),
+            )?
+            director.active = next
+            director.active_preset = .Some(p.preset.id())
+            director.pending = .None
+        }
+        _ => ()
+    }
+    let state = director.active.state_at(frame)?
+    director.last_frame = .Some(frame)
+    state
+}

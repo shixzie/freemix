@@ -1,0 +1,228 @@
+namespace freemix.video
+
+test "crossfade channel matches reference rounding and endpoints" {
+    assert crossfade_channel(200, 0, 0, 10_000) == 200
+    assert crossfade_channel(200, 0, 10_000, 10_000) == 0
+    assert crossfade_channel(200, 0, 2_500, 10_000) == 150
+    assert crossfade_channel(100, 50, 2_500, 10_000) == 88
+    assert crossfade_channel(0, 250, 2_500, 10_000) == 63
+    assert crossfade_channel(13, 240, 1, 3) == 89
+}
+
+test "crossfade pixels and frames validate and copy padding" {
+    let left = Vec.filled(2 * 4, 10u8)
+    let right = Vec.filled(2 * 4, 240u8)
+    let out = crossfade_rgba8(left, right, 2, 1, 1, 2)?
+    assert out.len() == 8
+    assert out[0] == 125
+    let err = try { crossfade_rgba8(left, right, 2, 1, 1, 0)?; false } catch { _ => true }
+    assert err
+    let err2 = try { crossfade_rgba8(left, right, 2, 1, 3, 2)?; false } catch { _ => true }
+    assert err2
+    let err3 = try { crossfade_rgba8(left, Vec.filled(4, 0u8), 2, 1, 1, 2)?; false } catch { _ => true }
+    assert err3
+    let pixel = crossfade_pixel(Rgba8.new(200, 100, 0, 255), Rgba8.new(0, 50, 250, 255), 2_500, 10_000)?
+    assert pixel == Rgba8.new(150, 88, 63, 255)
+
+    // 4x2 frames with 4 bytes of padding per row; padding follows left.
+    let lf = FrameBuffer.from_strided(4, 2, 20, move repeat_padded([200, 100, 0, 255], [9, 9, 9, 9]))?
+    let rf = FrameBuffer.from_strided(4, 2, 20, move repeat_padded([0, 50, 250, 255], [9, 9, 9, 9]))?
+    let mixed = crossfade_frames(lf, rf, 2_500, 10_000)?
+    assert mixed.width == 4 && mixed.height == 2 && mixed.stride == 20
+    let p = mixed.pixel(2, 1) ?? Rgba8.transparent()
+    assert p == Rgba8.new(150, 88, 63, 255)
+    assert mixed.pixels[16] == 9 && mixed.pixels[19] == 9
+    let zero = crossfade_frames(lf, rf, 0, 10_000)?
+    assert zero.pixels[0] == 200 && zero.pixels[3] == 255
+    let full = crossfade_frames(zero.clone(), rf, 10_000, 10_000)?
+    assert full.pixels[0] == 0 && full.pixels[2] == 250
+}
+
+priv fn repeat_padded(color: [u8; 4], padding: [u8; 4]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(40)
+    let rows: u64 = 0
+    while rows < 2 {
+        let x: u64 = 0
+        while x < 4 {
+            out.push(color[0])
+            out.push(color[1])
+            out.push(color[2])
+            out.push(color[3])
+            x += 1
+        }
+        out.push(padding[0])
+        out.push(padding[1])
+        out.push(padding[2])
+        out.push(padding[3])
+        rows += 1
+    }
+    out
+}
+
+test "premultiply, unpremultiply and opacity edge cases" {
+    assert multiply_u8(255, 128) == 128
+    assert multiply_u8(0, 200) == 0
+    let p = premultiply_pixel(Rgba8.new(200, 100, 50, 128))
+    assert p == Rgba8.new(100, 50, 25, 128)
+    let straight = unpremultiply_pixel(p)
+    assert (straight.r.to_i64() - 200).abs() <= 1
+    assert (straight.g.to_i64() - 100).abs() <= 1
+    assert (straight.b.to_i64() - 50).abs() <= 1
+    assert unpremultiply_pixel(Rgba8.new(0, 0, 0, 0)) == Rgba8.transparent()
+    assert premultiply_pixel(Rgba8.new(10, 20, 30, 255)) == Rgba8.new(10, 20, 30, 255)
+
+    let frame = FrameBuffer.from_packed(1, 1, move premul_frame_pixels())?
+    let full = apply_opacity_premultiplied(frame, 255)?
+    assert full.pixel(0, 0) == .Some(Rgba8.new(100, 50, 25, 128))
+    let clear = apply_opacity_premultiplied(frame, 0)?
+    assert clear.pixel(0, 0) == .Some(Rgba8.transparent())
+    let bad = FrameBuffer.from_packed(1, 1, move [200u8, 0, 0, 128].to_vec())?
+    let rejected = try { apply_opacity_premultiplied(bad, 128)?; false } catch { _ => true }
+    assert rejected
+}
+
+priv fn premul_frame_pixels() -> Vec<u8> {
+    [100u8, 50, 25, 128].to_vec()
+}
+
+test "source over premultiplied and straight edge cases" {
+    let transparent = Rgba8.transparent()
+    let opaque_black = Rgba8.black_opaque()
+    let dst = Rgba8.new(10, 20, 30, 255)
+    assert source_over_premultiplied(transparent, dst) == dst
+    assert source_over_premultiplied(opaque_black, dst) == opaque_black
+    let src = Rgba8.new(100, 50, 25, 128)
+    let over = source_over_premultiplied(src, dst)
+    assert over == Rgba8.new(105, 60, 40, 255)
+    assert source_over_straight(Rgba8.new(200, 0, 0, 0), dst) == dst
+    assert source_over_straight(Rgba8.new(200, 0, 0, 255), dst) == Rgba8.new(200, 0, 0, 255)
+    let straight = source_over_straight(Rgba8.new(255, 0, 0, 128), Rgba8.new(0, 0, 255, 255))
+    assert straight.a == 255
+    assert (straight.r.to_i64() - 128).abs() <= 1
+    assert straight.b >= 126 && straight.b <= 128
+}
+
+test "premultiplied over is associative within rounding tolerance" {
+    verify.property(.{ seed: 902, trials: 120 }) { mut t =>
+        let a_px = random_premul_pixel(mut t)
+        let b_px = random_premul_pixel(mut t)
+        let c_px = random_premul_pixel(mut t)
+        let left = source_over_premultiplied(source_over_premultiplied(a_px, b_px), c_px)
+        let right = source_over_premultiplied(a_px, source_over_premultiplied(b_px, c_px))
+        let ok = true
+        if (left.r.to_i64() - right.r.to_i64()).abs() > 2 { ok = false }
+        if (left.g.to_i64() - right.g.to_i64()).abs() > 2 { ok = false }
+        if (left.b.to_i64() - right.b.to_i64()).abs() > 2 { ok = false }
+        if (left.a.to_i64() - right.a.to_i64()).abs() > 1 { ok = false }
+        ok
+    }
+}
+
+priv fn random_premul_pixel(mut t: std.Tape) -> Rgba8 {
+    let a = t.uint_span(0, 255).to_u8()
+    let limit = a.to_u64() + 1
+    Rgba8.new(
+        t.uint_span(0, limit - 1).to_u8(),
+        t.uint_span(0, limit - 1).to_u8(),
+        t.uint_span(0, limit - 1).to_u8(),
+        a,
+    )
+}
+
+test "blend mode channel reference values" {
+    assert blend_mode_channel(.Normal, 200, 100) == 200
+    assert blend_mode_channel(.Multiply, 200, 100) == 78
+    assert blend_mode_channel(.Screen, 200, 100) == 222
+    assert blend_mode_channel(.Overlay, 200, 100) == 157
+    assert blend_mode_channel(.Overlay, 200, 200) == 231
+    assert blend_mode_channel(.Add, 200, 100) == 255
+    assert blend_mode_channel(.Add, 10, 20) == 30
+    assert blend_mode_channel(.Darken, 200, 100) == 100
+    assert blend_mode_channel(.Lighten, 200, 100) == 200
+    assert blend_mode_channel(.Difference, 200, 100) == 100
+    assert blend_mode_channel(.Exclusion, 200, 100) == 143
+}
+
+test "blend pixel normal matches source over and opaque modes" {
+    verify.property(.{ seed: 55, trials: 100 }) { mut t =>
+        let src = random_premul_pixel(mut t)
+        let dst = random_premul_pixel(mut t)
+        let got = blend_pixel(.Normal, src, dst, true)
+        let want = source_over_premultiplied(src, dst)
+        got == want
+    }
+    let red = Rgba8.new(255, 0, 0, 255)
+    let blue = Rgba8.new(0, 0, 255, 255)
+    assert blend_pixel(.Add, red, blue, false) == Rgba8.new(255, 0, 255, 255)
+    assert blend_pixel(.Multiply, red, blue, false) == Rgba8.new(0, 0, 0, 255)
+    assert blend_pixel(.Screen, red, blue, false).r == 255
+    assert blend_pixel(.Normal, Rgba8.transparent(), blue, false) == blue
+}
+
+test "blend frames composes strided sources" {
+    let src = FrameBuffer.from_packed(1, 1, move [255u8, 0, 0, 255].to_vec())?
+    let dst = FrameBuffer.from_packed(1, 1, move [0u8, 0, 255, 255].to_vec())?
+    let added = blend_frames(src, dst, .Add)?
+    assert added.pixel(0, 0) == .Some(Rgba8.new(255, 0, 255, 255))
+    let mul = blend_frames(FrameBuffer.from_packed(1, 1, move [200u8, 0, 0, 255].to_vec())?, FrameBuffer.from_packed(1, 1, move [100u8, 0, 0, 255].to_vec())?, .Multiply)?
+    assert mul.pixel(0, 0) == .Some(Rgba8.new(78, 0, 0, 255))
+}
+
+test "compose layers orders by z, applies opacity and clips" {
+    let clear = Rgba8.transparent()
+    let white = CompositedLayer.new(2, 2, Vec.filled(16, 255u8), 0, 0, 1, 255)?
+    let red = CompositedLayer.new(1, 1, move [255u8, 0, 0, 255].to_vec(), 0, 0, 2, 255)?
+    let layers: Vec<CompositedLayer> = Vec.with_capacity<CompositedLayer>(2)
+    // Insert red before white to ensure z sorting, not slice order.
+    layers.push(red)
+    layers.push(white)
+    let composed = compose_layers(3, 2, clear, layers)?
+    assert composed.pixel(0, 0) == .Some(Rgba8.new(255, 0, 0, 255))
+    assert composed.pixel(1, 0) == .Some(Rgba8.new(255, 255, 255, 255))
+    assert composed.pixel(2, 0) == .Some(Rgba8.transparent())
+    assert composed.pixel(0, 1) == .Some(Rgba8.new(255, 255, 255, 255))
+
+    let half = CompositedLayer.new(1, 1, move [255u8, 255, 255, 255].to_vec(), 0, 0, 0, 128)?
+    let single: Vec<CompositedLayer> = Vec.with_capacity<CompositedLayer>(1)
+    single.push(half)
+    let over_black = compose_layers(1, 1, Rgba8.black_opaque(), single)?
+    assert over_black.pixel(0, 0) == .Some(Rgba8.new(128, 128, 128, 255))
+}
+
+test "inset border clips and validates premultiplied input" {
+    let source = FrameBuffer.packed(4, 4)?
+    let bordered = draw_inset_rect_border(source, 0, 0, 4, 4, 1, Rgba8.white_opaque())?
+    assert bordered.pixel(0, 0) == .Some(Rgba8.white_opaque())
+    assert bordered.pixel(3, 0) == .Some(Rgba8.white_opaque())
+    assert bordered.pixel(1, 1) == .Some(Rgba8.transparent())
+    let unchanged = draw_inset_rect_border(bordered, 0, 0, 4, 4, 0, Rgba8.white_opaque())?
+    assert unchanged == bordered
+    let bad = FrameBuffer.from_packed(1, 1, move [200u8, 0, 0, 128].to_vec())?
+    let err = try { validate_premultiplied_rgba(bad.pixels, 1, 1, 4)?; false } catch { _ => true }
+    assert err
+    let err2 = try { draw_inset_rect_border(bad, 0, 0, 1, 1, 1, Rgba8.white_opaque())?; false } catch { _ => true }
+    assert err2
+}
+
+test "premultiply and unpremultiply bulk helpers" {
+    let pixels = [200u8, 100, 50, 128, 255, 255, 255, 255, 10, 20, 30, 0]
+    let premul = premultiply_rgba8(pixels, 3, 1)?
+    assert premul[0] == 100 && premul[3] == 128
+    assert premul[4] == 255
+    assert premul[8] == 0 && premul[11] == 0
+    let back = unpremultiply_rgba8(premul, 3, 1)?
+    assert (back[0].to_i64() - 200).abs() <= 1
+    assert back[11] == 0
+}
+
+test "crossfade is symmetric across weight complement" {
+    verify.property(.{ seed: 31, trials: 100 }) { mut t =>
+        let a = t.uint_span(0, 255).to_u8()
+        let b = t.uint_span(0, 255).to_u8()
+        let d = t.uint_span(1, 10_000).to_u32()
+        let n = t.uint_span(0, d.to_u64()).to_u32()
+        let forward = crossfade_channel(a, b, n, d)
+        let backward = crossfade_channel(b, a, d - n, d)
+        forward == backward
+    }
+}

@@ -1,0 +1,131 @@
+/// Timers that follow an output's lifetime: streaming, recording, replay.
+namespace freemix.clock
+
+@derive(Eq, Show)
+pub enum SessionError {
+    TimeRegression { last: ClockTime, attempted: ClockTime }
+}
+
+@derive(Copy, Eq, Show)
+enum SessionState {
+    Inactive
+    Active { since: ClockTime }
+    Paused
+}
+
+@derive(Copy, Eq, Show)
+pub struct SessionSnapshot {
+    pub active: bool
+    pub paused: bool
+    pub session: ClockValue
+    pub total: ClockValue
+    pub sessions: u64
+}
+
+@derive(Eq, Show)
+pub struct SessionTimer {
+    pub state: SessionState
+    pub session_banked: ClockValue
+    pub total_banked: ClockValue
+    pub sessions: u64
+    pub last_transition: Option<ClockTime>
+}
+
+pub fn SessionTimer.new() -> SessionTimer {
+    SessionTimer {
+        state: SessionState.Inactive,
+        session_banked: ClockValue.ZERO,
+        total_banked: ClockValue.ZERO,
+        sessions: 0,
+        last_transition: Option.None,
+    }
+}
+
+/// Reads the timer at `now`.
+pub fn SessionTimer.snapshot(t: SessionTimer, now: ClockTime) -> SessionSnapshot {
+    let running = match t.state {
+        .Active { since } => {
+            if now.nanos >= since.nanos {
+                ClockValue.saturating_from_duration(ClockDuration { nanos: now.nanos - since.nanos })
+            } else {
+                ClockValue.ZERO
+            }
+        }
+        .Inactive | .Paused => ClockValue.ZERO
+    }
+    SessionSnapshot {
+        active: !(t.state is .Inactive),
+        paused: t.state is .Paused,
+        session: t.session_banked.saturating_add(running),
+        total: t.total_banked.saturating_add(running),
+        sessions: t.sessions,
+    }
+}
+
+/// The output started; repeated starts are no-ops while active or paused.
+pub fn SessionTimer.start(mut t: SessionTimer, now: ClockTime) -> () fails { SessionError } {
+    t.begin(now)?
+    if t.state is .Inactive {
+        t.session_banked = ClockValue.ZERO
+        t.sessions = std.u64.saturating_add(t.sessions, 1)
+        t.state = SessionState.Active { since: now }
+    }
+    ()
+}
+
+/// The output paused; no-op unless active.
+pub fn SessionTimer.pause(mut t: SessionTimer, now: ClockTime) -> () fails { SessionError } {
+    t.begin(now)?
+    if t.state is .Active { .. } {
+        t.bank(now)
+        t.state = SessionState.Paused
+    }
+    ()
+}
+
+/// The output resumed after a pause; no-op unless paused.
+pub fn SessionTimer.resume(mut t: SessionTimer, now: ClockTime) -> () fails { SessionError } {
+    t.begin(now)?
+    if t.state is .Paused {
+        t.state = SessionState.Active { since: now }
+    }
+    ()
+}
+
+/// The output stopped; the session duration remains readable.
+pub fn SessionTimer.stop(mut t: SessionTimer, now: ClockTime) -> () fails { SessionError } {
+    t.begin(now)?
+    if t.state is .Active { .. } {
+        t.bank(now)
+    }
+    t.state = SessionState.Inactive
+    ()
+}
+
+/// Clears session, total, and session count; an active output keeps running from zero.
+pub fn SessionTimer.clear(mut t: SessionTimer, now: ClockTime) -> () fails { SessionError } {
+    t.begin(now)?
+    t.session_banked = ClockValue.ZERO
+    t.total_banked = ClockValue.ZERO
+    t.sessions = if t.state is .Inactive { 0 } else { 1 }
+    if t.state is .Active { .. } {
+        t.state = SessionState.Active { since: now }
+    }
+    ()
+}
+
+pub fn SessionTimer.bank(mut t: SessionTimer, now: ClockTime) {
+    let snap = t.snapshot(now)
+    t.session_banked = snap.session
+    t.total_banked = snap.total
+}
+
+pub fn SessionTimer.begin(mut t: SessionTimer, now: ClockTime) -> () fails { SessionError } {
+    if t.last_transition is .Some(last) {
+        if now.nanos < last.nanos {
+            fail SessionError.TimeRegression { last, attempted: now }
+        }
+    }
+    t.last_transition = Option.Some(now)
+    ()
+}

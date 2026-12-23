@@ -1,0 +1,474 @@
+namespace freemix.api
+
+priv fn vmid(value: u64) -> freemix.protocol.WireInputId {
+    freemix.protocol.WireInputId { value }
+}
+
+priv fn vmix_fixture() -> VmixCompatState fails { VmixStateError } {
+    let input2 = VmixCompatInput.new(vmid(2), "News <GT>", "GT\"").with_text_fields([
+        VmixTextField.new("Headline\"", "A < B & C > D 'ok' \"yes\""),
+    ].to_vec())
+    let state = VmixCompatState.new(
+        "29<&\"'",
+        [
+            VmixCompatInput.new(vmid(1), "Camera & One", "Camera"),
+            input2,
+            VmixCompatInput.new(vmid(3), "Spare", "Colour"),
+        ].to_vec(),
+        vmid(1),
+        vmid(2),
+    )?
+    state.set_overlay(2, .Some(vmid(3)))?
+    state.recording = true
+    state
+}
+
+priv fn vmix_parse_error(query: str, state: VmixCompatState) -> Option<VmixParseError> {
+    try {
+        let _ = parse_http_query(query, state)?
+        Option<VmixParseError>.None
+    } catch {
+        error => Option<VmixParseError>.Some(error)
+    }
+}
+
+
+priv fn parse_error_eq(query: str, state: VmixCompatState, expected: VmixParseError) -> bool {
+    vmix_parse_error(query, state) == Option<VmixParseError>.Some(expected.clone())
+}
+
+priv fn vmix_state_error(query: str, state: VmixCompatState) -> Option<VmixParseError> {
+    try {
+        let _ = parse_tcp_line(query, state)?
+        Option<VmixParseError>.None
+    } catch {
+        error => Option<VmixParseError>.Some(error)
+    }
+}
+
+test "vMix HTTP golden decodes and resolves all input forms" {
+    let state = vmix_fixture()?
+    assert parse_http_query("?Function=PreviewInput&Input=News+%3CGT%3E", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.SelectPreview { input: vmid(2) })
+    assert parse_http_query("Function=PreviewInput&Input=1", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.SelectPreview { input: vmid(1) })
+    assert parse_http_query("Function=PreviewInput&Input=00000000-0000-0000-0000-000000000003", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.SelectPreview { input: vmid(3) })
+    assert parse_http_query("Function=PreviewInput&Input=-1", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.SelectPreview { input: vmid(1) })
+    assert parse_http_query("Function=PreviewInput&Input=0", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.SelectPreview { input: vmid(2) })
+}
+
+test "vMix TCP golden matches HTTP translation" {
+    let state = vmix_fixture()?
+    assert parse_tcp_line("FUNCTION PreviewInput Input=2\r\n", state)?
+        == parse_http_query("Function=PreviewInput&Input=2", state)?
+    let text = parse_tcp_line("FUNCTION SetText Input=2&SelectedName=Headline%22&Value=Hello+world%21\r\n", state)?
+    match text {
+        .Unsupported(report) => assert report.function == "SetText" && report.reason.len() > 0,
+        _ => assert false,
+    }
+}
+
+test "vMix every mapped command has stable translation" {
+    let state = vmix_fixture()?
+    assert parse_http_query("Function=PreviewInput&Input=0", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.SelectPreview { input: vmid(2) })
+    assert parse_http_query("Function=Cut", state)? == VmixTranslation.Protocol(freemix.protocol.CommandPayload.Cut)
+    assert parse_http_query("Function=Cut&Input=3&Mix=0", state)?
+        == VmixTranslation.Compat(VmixIntent.CutTo { input: vmid(3) })
+    assert parse_http_query("Function=Fade&Duration=1000", state)?
+        == VmixTranslation.Compat(VmixIntent.Fade {
+            input: .None,
+            effect: freemix.protocol.TransitionFavoriteEffect.Mix(freemix.protocol.AutoTransitionKind.Fade),
+            duration_millis: 1000,
+        })
+    assert parse_http_query("Function=Fade&Duration=250&Input=Camera+%26+One", state)?
+        == VmixTranslation.Compat(VmixIntent.Fade {
+            input: .Some(vmid(1)),
+            effect: freemix.protocol.TransitionFavoriteEffect.Mix(freemix.protocol.AutoTransitionKind.Fade),
+            duration_millis: 250,
+        })
+    assert parse_http_query("Function=OverlayInput8&Input=3", state)?
+        == VmixTranslation.Compat(VmixIntent.ToggleOverlay { channel: 8, input: vmid(3) })
+    assert parse_http_query("Function=OverlayInput3In&Input=2", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.SetOverlay {
+            channel: freemix.protocol.WireOverlayChannelId { number: 3 },
+            source: .Some(vmid(2)),
+            active: true,
+            duration_frames: 1,
+        })
+    assert parse_http_query("Function=OverlayInput3Off", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.SetOverlay {
+            channel: freemix.protocol.WireOverlayChannelId { number: 3 },
+            source: .None,
+            active: false,
+            duration_frames: 1,
+        })
+    assert parse_http_query("Function=OverlayInput3Out", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.SetOverlay {
+            channel: freemix.protocol.WireOverlayChannelId { number: 3 },
+            source: .None,
+            active: false,
+            duration_frames: 1,
+        })
+    assert parse_http_query("Function=OverlayInput3Last", state)?
+        == VmixTranslation.Compat(VmixIntent.RestoreOverlay { channel: 3 })
+    assert parse_http_query("Function=StartRecording", state)?
+        == VmixTranslation.Compat(VmixIntent.SetRecording { enabled: true })
+    assert parse_http_query("Function=StopRecording", state)?
+        == VmixTranslation.Compat(VmixIntent.SetRecording { enabled: false })
+    assert parse_http_query("Function=StartStreaming&Value=2", state)?
+        == VmixTranslation.Compat(VmixIntent.SetStreaming { enabled: true, stream: .Some(2) })
+    assert parse_http_query("Function=StopStreaming", state)?
+        == VmixTranslation.Compat(VmixIntent.SetStreaming { enabled: false, stream: .None })
+}
+
+test "vMix XML golden is deterministic and escaped" {
+    let state = vmix_fixture()?
+    let expected = "<vmix><version>29&lt;&amp;&quot;&apos;</version><inputs><input key=\"00000000-0000-0000-0000-000000000001\" number=\"1\" type=\"Camera\" title=\"Camera &amp; One\">Camera &amp; One</input><input key=\"00000000-0000-0000-0000-000000000002\" number=\"2\" type=\"GT&quot;\" title=\"News &lt;GT&gt;\">News &lt;GT&gt;<text index=\"0\" name=\"Headline&quot;\">A &lt; B &amp; C &gt; D &apos;ok&apos; &quot;yes&quot;</text></input><input key=\"00000000-0000-0000-0000-000000000003\" number=\"3\" type=\"Colour\" title=\"Spare\">Spare</input></inputs><overlays><overlay number=\"1\"></overlay><overlay number=\"2\">3</overlay><overlay number=\"3\"></overlay><overlay number=\"4\"></overlay><overlay number=\"5\"></overlay><overlay number=\"6\"></overlay><overlay number=\"7\"></overlay><overlay number=\"8\"></overlay></overlays><outputs><output number=\"1\"></output><output number=\"2\"></output><output number=\"3\"></output><output number=\"4\"></output></outputs><transitions><transition number=\"1\"><effect>fade</effect><duration_millis>500</duration_millis></transition></transitions><preview>2</preview><active>1</active><recording>True</recording><streaming>False</streaming></vmix>"
+    assert state.xml() == expected
+}
+
+test "xml escape property never leaves raw metacharacters" {
+    verify.property(.{ seed: 17, trials: 32 }) { mut t =>
+        let alphabet: [u32; 10] = [38u32, 60u32, 62u32, 34u32, 39u32, 65u32, 97u32, 32u32, 233u32, 66u32]
+        let raw = std.text.Builder.new()
+        for _ in 0..8 {
+            let pick = t.uint_span(0, 9)
+            let _ = raw.push_scalar(alphabet[pick])
+        }
+        let text = raw.to_str()
+        let escaped = xml_escape(text)
+        let ok = true
+        for i in 0..escaped.len() {
+            let byte = std.text.byte(escaped, i)
+            if byte == '<' || byte == '>' || byte == '"' || byte == '\'' {
+                ok = false
+            }
+            if byte == '&' {
+                let rest = escaped[i..escaped.len()]
+                let entity = std.text.starts_with(rest, "&amp;")
+                    || std.text.starts_with(rest, "&lt;")
+                    || std.text.starts_with(rest, "&gt;")
+                    || std.text.starts_with(rest, "&apos;")
+                    || std.text.starts_with(rest, "&quot;")
+                if !entity {
+                    ok = false
+                }
+            }
+        }
+        ok && escaped.len() >= text.len()
+    }
+}
+
+test "vMix tally includes active overlays and preview priority" {
+    let state = vmix_fixture()?
+    assert state.tally() == "121"
+    assert state.tally_response() == "TALLY OK 121\r\n"
+    let mut_state = state
+    mut_state.set_overlay(1, .Some(vmid(2)))?
+    assert mut_state.tally() == "111"
+}
+
+test "vMix malformed unknown and unsupported stay distinct" {
+    let state = vmix_fixture()?
+    assert parse_error_eq("Input=1", state, VmixParseError.MissingFunction)
+    assert parse_error_eq("Function=NoSuchFunction", state, VmixParseError.UnknownFunction { function: "NoSuchFunction" })
+    match parse_http_query("Function=AddInput&Value=file.mp4", state)? {
+        .Unsupported(report) => assert report.function == "AddInput" && report.reason == "only network stream URLs are represented",
+        _ => assert false,
+    }
+    assert parse_http_query("Function=Fade", state)?
+        == VmixTranslation.Compat(VmixIntent.Fade {
+            input: .None,
+            effect: freemix.protocol.TransitionFavoriteEffect.Mix(freemix.protocol.AutoTransitionKind.Fade),
+            duration_millis: 500,
+        })
+    assert parse_http_query("Function=SetTransitionDuration&Value=1200", state)?
+        == VmixTranslation.Compat(VmixIntent.SetTransitionDuration { millis: 1200 })
+    assert parse_http_query("Function=SetTransitionEffect&Value=Zoom", state)?
+        == VmixTranslation.Compat(VmixIntent.SetTransitionEffect {
+            effect: freemix.protocol.TransitionFavoriteEffect.Mix(freemix.protocol.AutoTransitionKind.Zoom),
+        })
+    assert parse_error_eq("Function=Cut&Function=Fade", state, VmixParseError.DuplicateParameter { name: "Function" })
+    assert parse_error_eq("Function=PreviewInput&Input=%GG", state, VmixParseError.InvalidPercentEncoding)
+    assert parse_error_eq("Function=PreviewInput&Input=%FF", state, VmixParseError.InvalidUtf8)
+    assert vmix_state_error("TALLY\r\n", state) == Option<VmixParseError>.Some(VmixParseError.Malformed { reason: "expected FUNCTION command" })
+}
+
+test "vMix transition presets change Fade effect" {
+    let state = vmix_fixture()?
+    state.transition_effect = freemix.protocol.TransitionFavoriteEffect.Mix(freemix.protocol.AutoTransitionKind.Zoom)
+    assert parse_http_query("Function=Fade&Duration=300", state)?
+        == VmixTranslation.Compat(VmixIntent.Fade {
+            input: .None,
+            effect: freemix.protocol.TransitionFavoriteEffect.Mix(freemix.protocol.AutoTransitionKind.Zoom),
+            duration_millis: 300,
+        })
+    state.transition_effect = freemix.protocol.TransitionFavoriteEffect.Cut
+    assert parse_http_query("Function=Fade&Input=2", state)?
+        == VmixTranslation.Compat(VmixIntent.CutTo { input: vmid(2) })
+    assert parse_http_query("Function=Fade", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.Cut)
+}
+
+test "vMix parser bounds are enforced at and above boundaries" {
+    let state = vmix_fixture()?
+    let suffix = "x".repeat(MAX_PARAMETER_VALUE_BYTES)
+    let at_value_limit = "Function=SetText&Input=2&SelectedName=A&Value=${suffix}"
+    assert vmix_parse_error(at_value_limit, state) is .None
+    let over_value_limit = "Function=SetText&Input=2&SelectedName=A&Value=${suffix}x"
+    assert parse_error_eq(over_value_limit, state, VmixParseError.ParameterValueTooLong)
+    let too_many_params: Vec<str> = []
+    for index in 0..=MAX_PARAMETERS {
+        too_many_params.push("p${index}=x")
+    }
+    let too_many = std.text.join(too_many_params, "&")
+    assert parse_error_eq(too_many, state, VmixParseError.TooManyParameters)
+    let too_long_query = "x".repeat(MAX_HTTP_QUERY_BYTES + 1)
+    assert parse_error_eq(too_long_query, state, VmixParseError.QueryTooLong)
+    let too_long_line = "x".repeat(MAX_TCP_LINE_BYTES + 1)
+    assert vmix_state_error(too_long_line, state) == Option<VmixParseError>.Some(VmixParseError.LineTooLong)
+}
+
+test "vMix state rejects invalid references duplicates and input bounds" {
+    let one = [VmixCompatInput.new(vmid(1), "one", "Camera")].to_vec()
+    let bad_preview = try { VmixCompatState.new("29", one.clone(), vmid(1), vmid(2))?; false } catch { VmixStateError.InputNotFound => true, _ => false }
+    assert bad_preview
+    let dup = [
+        VmixCompatInput.new(vmid(1), "one", "Camera"),
+        VmixCompatInput.new(vmid(1), "two", "Camera"),
+    ].to_vec()
+    let duplicate = try { VmixCompatState.new("29", dup, vmid(1), vmid(1))?; false } catch { VmixStateError.DuplicateInput => true, _ => false }
+    assert duplicate
+    let many: Vec<VmixCompatInput> = []
+    for value in 1..=(VMIX_MAX_INPUTS + 1) {
+        many.push(VmixCompatInput.new(vmid(value), "${value}", "Camera"))
+    }
+    let too_many = try { VmixCompatState.new("29", many, vmid(1), vmid(2))?; false } catch { VmixStateError.TooManyInputs => true, _ => false }
+    assert too_many
+}
+
+test "vMix page navigation media and playlist mappings" {
+    let state = vmix_fixture()?
+    assert parse_http_query("Function=NextItem&Input=2", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.PageNavigate {
+            input: vmid(2),
+            navigation: freemix.protocol.PagedNavigation.Next,
+        })
+    assert parse_http_query("Function=PreviousPicture&Input=2", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.PageNavigate {
+            input: vmid(2),
+            navigation: freemix.protocol.PagedNavigation.Previous,
+        })
+    assert parse_http_query("Function=SelectIndex&Input=2&Value=3", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.PageNavigate {
+            input: vmid(2),
+            navigation: freemix.protocol.PagedNavigation.Goto(2),
+        })
+    for query in [
+        "Function=SelectIndex&Input=2&Value=0",
+        "Function=SelectIndex&Input=2",
+        "Function=NextItem",
+        "Function=NextItem&Input=2&Value=1",
+    ] {
+        assert vmix_parse_error(query, state) is .Some(_)
+    }
+    for function in ["Play", "Pause", "Stop", "Restart", "PlayPause"] {
+        match parse_http_query("Function=${function}&Input=2", state)? {
+            .Unsupported(report) => assert report.function == function,
+            _ => assert false,
+        }
+    }
+    for query in ["Function=Play", "Function=Play&Input=2&Value=1", "Function=PlayPause&Input=2&Input=3"] {
+        assert vmix_parse_error(query, state) is .Some(_)
+    }
+    assert parse_http_query("Function=StartPlayList", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.Playlist {
+            operation: freemix.protocol.PlaylistOperation.Start {
+                at: freemix.protocol.PlaylistStart.Now,
+                from: .None,
+            },
+        })
+    assert parse_http_query("Function=StopPlayList", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.Playlist {
+            operation: freemix.protocol.PlaylistOperation.Stop,
+        })
+    assert parse_http_query("Function=NextPlayListEntry", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.Playlist {
+            operation: freemix.protocol.PlaylistOperation.Next,
+        })
+    assert parse_http_query("Function=PreviousPlayListEntry", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.Playlist {
+            operation: freemix.protocol.PlaylistOperation.Previous,
+        })
+    assert vmix_parse_error("Function=StartPlayList&Input=1", state) is .Some(_)
+}
+
+test "vMix rename remove reorder and strict parameter validation" {
+    let state = vmix_fixture()?
+    assert parse_http_query("Function=SetInputName&Input=2&Value=Games", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.RenameInput {
+            input: vmid(2),
+            name: "Games",
+        })
+    assert vmix_parse_error("Function=SetInputName&Input=2&Value=", state) is .Some(_)
+    assert vmix_parse_error("Function=SetInputName&Value=Games", state) is .Some(_)
+    assert parse_http_query("Function=RemoveInput&Input=Spare", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.RemoveInput { input: vmid(3) })
+    assert vmix_parse_error("Function=RemoveInput&Input=99", state) is .Some(_)
+    assert vmix_parse_error("Function=RemoveInput", state) is .Some(_)
+    assert vmix_parse_error("Function=RemoveInput&Input=2&Extra=1", state) is .Some(_)
+    assert parse_http_query("Function=MoveInput&Input=3&Value=1", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.ReorderInputs {
+            inputs: [vmid(3), vmid(1), vmid(2)].to_vec(),
+        })
+    assert parse_http_query("Function=MoveInput&Input=Camera+%26+One&Value=3", state)?
+        == VmixTranslation.Protocol(freemix.protocol.CommandPayload.ReorderInputs {
+            inputs: [vmid(2), vmid(3), vmid(1)].to_vec(),
+        })
+    for query in [
+        "Function=MoveInput&Input=1",
+        "Function=MoveInput&Input=99&Value=1",
+        "Function=MoveInput&Input=1&Value=first",
+        "Function=MoveInput&Input=1&Value=0",
+        "Function=MoveInput&Input=1&Value=4",
+        "Function=MoveInput&Input=1&Value=1&Extra=1",
+    ] {
+        assert vmix_parse_error(query, state) is .Some(_)
+    }
+}
+
+test "vMix overlays audio and unsupported functions validate honestly" {
+    let state = vmix_fixture()?
+    match parse_http_query("Function=OverlayInput1&Input=1&Mix=1", state)? {
+        .Unsupported(report) => assert report.function == "OverlayInput1",
+        _ => assert false,
+    }
+    assert vmix_parse_error("Function=OverlayInput3Off&Input=2", state) is .Some(_)
+    for query in [
+        "Function=SetVolume&Input=2&Value=75",
+        "Function=AudioOff&Input=2",
+        "Function=AudioOn&Input=2",
+        "Function=AudioBusOn&Input=2&Value=A",
+        "Function=SetFader&Value=128",
+        "Function=SetBalance&Input=1&Value=-0.25",
+        "Function=SetOutput&Input=2",
+        "Function=SetOutputFullscreen2&Value=0",
+        "Function=SetStinger1&Input=Spare",
+        "Function=SetImage&Input=2&Value=https://example.com/a.png",
+    ] {
+        match parse_http_query(query, state)? {
+            .Unsupported(report) => assert report.reason.len() > 0,
+            _ => assert false,
+        }
+    }
+    for value in ["-1", "101", "x", ""] {
+        assert vmix_parse_error("Function=SetVolume&Input=2&Value=${value}", state) is .Some(_)
+    }
+    assert vmix_parse_error("Function=SetVolume&Input=2", state) is .Some(_)
+    assert vmix_parse_error("Function=AudioOn", state) is .Some(_)
+    assert vmix_parse_error("Function=SetFader&Value=256", state) is .Some(_)
+    assert vmix_parse_error("Function=SetBalance&Input=1&Value=2", state) is .Some(_)
+    assert vmix_parse_error("Function=SetOutput&Input=99", state) is .Some(_)
+    assert vmix_parse_error("Function=AudioBusOn&Input=2&Value=H", state) is .Some(_)
+    match parse_http_query("Function=SetOutputFullscreen", state)? {
+        .Unsupported(report) => assert report.reason == "fullscreen needs an input or Value=0 to turn it off",
+        _ => assert false,
+    }
+}
+
+test "vMix media rate position and stinger validations" {
+    let state = vmix_fixture()?
+    for value in ["0.25", "0.5", "1", "1.5", "2", "4"] {
+        match parse_http_query("Function=SetRate&Input=2&Value=${value}", state)? {
+            .Unsupported(report) => assert report.function == "SetRate",
+            _ => assert false,
+        }
+    }
+    for query in [
+        "Function=SetRate&Input=2",
+        "Function=SetRate&Input=2&Value=0.1",
+        "Function=SetRate&Input=2&Value=0.2499",
+        "Function=SetRate&Input=2&Value=4.1",
+        "Function=SetRate&Input=2&Value=0",
+        "Function=SetRate&Input=2&Value=1.",
+        "Function=SetRate&Input=2&Value=1.00001",
+        "Function=SetRate&Input=2&Value=abc",
+        "Function=SetRate&Input=2&Value=1&Extra=1",
+    ] {
+        assert vmix_parse_error(query, state) is .Some(_)
+    }
+    match parse_http_query("Function=SetPosition&Input=2&Value=1500", state)? {
+        .Unsupported(report) => assert report.function == "SetPosition",
+        _ => assert false,
+    }
+    for slot in 1..=4 {
+        assert vmix_parse_error("Function=SetStinger${slot}", state) is .Some(_)
+        assert vmix_parse_error("Function=SetStinger${slot}&Input=99", state) is .Some(_)
+        match parse_http_query("Function=SetStinger${slot}&Input=Spare", state)? {
+            .Unsupported(report) => assert report.function == "SetStinger${slot}",
+            _ => assert false,
+        }
+    }
+}
+
+test "vMix start stop toggles and network stream additions" {
+    let state = vmix_fixture()?
+    assert parse_http_query("Function=StartStopRecording", state)?
+        == VmixTranslation.Compat(VmixIntent.ToggleRecording)
+    assert parse_http_query("Function=StartStopStreaming", state)?
+        == VmixTranslation.Compat(VmixIntent.ToggleStreaming { stream: .None })
+    assert parse_http_query("Function=StartStopStreaming&Value=1", state)?
+        == VmixTranslation.Compat(VmixIntent.ToggleStreaming { stream: .Some(1) })
+    assert vmix_parse_error("Function=StartStopRecording&Value=1", state) is .Some(_)
+    assert parse_http_query("Function=OverlayInputAllOff", state)?
+        == VmixTranslation.Compat(VmixIntent.AllOverlaysOff)
+    assert parse_http_query("Function=FadeToBlack", state)?
+        == VmixTranslation.Compat(VmixIntent.ToggleFadeToBlack)
+    assert vmix_parse_error("Function=FadeToBlack&Input=1", state) is .Some(_)
+    assert parse_http_query("Function=AddInput&Value=rtmp://host/live", state)?
+        == VmixTranslation.Compat(VmixIntent.AddNetworkStream { url: "rtmp://host/live", name: .None })
+    assert parse_http_query("Function=AddInput&Input=Guest&Value=srt://host:9000", state)?
+        == VmixTranslation.Compat(VmixIntent.AddNetworkStream { url: "srt://host:9000", name: .Some("Guest") })
+    assert vmix_parse_error("Function=AddInput", state) is .Some(_)
+}
+
+test "vMix media state and audio reach XML and XPath documents" {
+    let state = vmix_fixture()?
+    let media = VmixCompatInput.new(vmid(2), "News <GT>", "GT\"").with_media("Running", 1_500, .Some(5_000))
+    state.inputs[1] = media
+    let xml = state.xml()
+    assert std.text.contains(xml, "<state>Running</state><position>1500</position><duration>5000</duration>")
+    assert state.xml_text("//input[2]/state")? == "Running"
+    assert state.xml_text("//input[2]/position")? == "1500"
+    assert state.xml_text("//input[2]/duration")? == "5000"
+    let audio = VmixCompatInput.new(vmid(2), "News <GT>", "GT\"").with_audio(true, 75)
+    state.inputs[1] = audio
+    assert std.text.contains(state.xml(), "<muted>True</muted><volume>75</volume>")
+    assert state.xml_text("//input[2]/muted")? == "True"
+    assert state.xml_text("//input[2]/volume")? == "75"
+}
+
+test "vMix overlay last restores previous input and outputs render" {
+    let state = vmix_fixture()?
+    state.set_overlay(1, .Some(vmid(1)))?
+    state.set_overlay(1, .Some(vmid(2)))?
+    assert state.restore_overlay(1)? == .Some(vmid(1))
+    assert state.overlays[0] == .Some(vmid(1))
+    assert state.previous_overlays[0] == .Some(vmid(2))
+    assert state.restore_overlay(1)? == .Some(vmid(2))
+    let bad_channel = try { let _ = state.restore_overlay(9)?; false } catch { VmixStateError.InvalidOverlayChannel => true, _ => false }
+    assert bad_channel
+    state.set_output(1, .Some(vmid(3)))?
+    let xml = state.xml()
+    assert std.text.contains(xml, "<outputs><output number=\"1\">3</output><output number=\"2\"></output>")
+    assert state.xml_text("//outputs/output[1]")? == "3"
+    assert state.xml_text("//outputs/output[2]")? == ""
+    assert state.xml_text("//transitions/transition[1]/effect")? == "fade"
+    assert state.xml_text("//transitions/transition[1]/duration_millis")? == "500"
+    let bad_output = try { state.set_output(5, .Some(vmid(1)))?; false } catch { VmixStateError.InvalidOutput => true, _ => false }
+    assert bad_output
+}

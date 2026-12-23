@@ -1,0 +1,642 @@
+namespace freemix.host
+
+// Live Linux hardware inventory over the pure Blood `std.sys.Fs` service.
+//
+// The real sysfs/procfs layout is read through `std.sys.Fs` (so every test
+// runs against `std.sys.MemFs` with zero OS calls and zero FFI), then fed into
+// `freemix.io`'s pure sysfs path parsers and ALSA procfs parsers. V4L2
+// `VIDIOC_QUERYCAP`/format probing still needs an open device descriptor and is
+// intentionally outside this Fs-only adapter: discovered capture devices carry
+// bounded sysfs metadata and empty `formats`.
+
+pub const HOST_SYSFS_ROOT: str = "/sys"
+pub const HOST_DEV_ROOT: str = "/dev"
+pub const HOST_ASOUND_ROOT: str = "/proc/asound"
+pub const HOST_VIDEO_BACKEND: str = "v4l2"
+pub const HOST_V4L2_KEY_PREFIX: str = "v4l2:"
+pub const HOST_SYSFS_SCAN_LIMIT: u64 = 64
+pub const HOST_SYSFS_ATTR_MAX_BYTES: u64 = 128
+pub const HOST_ALSA_CARDS_MISSING: str = "no ALSA driver is loaded (no /proc/asound)"
+
+/// Capability flags derived from the sysfs view of one video node.
+/// `VIDIOC_QUERYCAP` itself is not available over `std.sys.Fs`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct HostVideoCapabilities {
+    pub capture_node: bool
+    pub has_device_link: bool
+    pub has_paired_audio: bool
+    pub usb_bus: bool
+    pub pci_bus: bool
+    pub has_serial: bool
+    pub has_index_attr: bool
+    pub has_name_attr: bool
+}
+
+/// One discovered V4L2 node with the extra sysfs identity kept for the daemon.
+@derive(Eq, Show, std.Json)
+pub struct HostVideoNode {
+    pub node_number: u64
+    pub index: u64
+    pub name: str
+    pub path: str
+    pub stable_key: str
+    pub driver: str
+    pub bus: str
+    pub vendor_id: Option<str>
+    pub product_id: Option<str>
+    pub manufacturer: Option<str>
+    pub product: Option<str>
+    pub serial: Option<str>
+    pub audio: Option<str>
+    pub capabilities: HostVideoCapabilities
+}
+
+/// Detailed video discovery: the wire `CaptureInventory` plus per-node
+/// metadata and capability flags.
+@derive(Eq, Show, std.Json)
+pub struct HostVideoDiscovery {
+    pub inventory: freemix.io.CaptureInventory
+    pub nodes: Vec<HostVideoNode>
+}
+
+/// A malformed or missing sysfs attribute is never confused with a host logic
+/// error: `read_text` only fails `IoError` (missing/denied) or `Malformed`
+/// (non-UTF-8 content), and each maps to its own explicit outcome.
+priv enum HostAttrRead {
+    Found { text: str }
+    Missing
+    NonUtf8
+}
+
+priv enum HostListResult {
+    Found { names: Vec<str> }
+    Missing
+    Failed { detail: str }
+}
+
+priv struct HostVideoDirEntry {
+    pub number: u64,
+    pub name: str,
+}
+
+priv fn host_trim_trailing_slashes(root: str) -> str {
+    let r = root.trim()
+    if r.len() == 0 { return HOST_SYSFS_ROOT }
+    if r == "/" { return "/" }
+    let end = r.len()
+    while end > 1 && r.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let out: str = "${r[0..end]}"
+    if out.len() == 0 { "/" } else { out }
+}
+
+priv fn host_join_root(root: str, rel: str) -> str {
+    if root.len() == 0 { return rel.clone() }
+    if root == "/" { return rel.clone() }
+    "${root}${rel}"
+}
+
+priv fn host_list_names(dir: str) -> HostListResult needs { std.sys.Fs } {
+    try {
+        let entries = std.sys.Fs.list(dir)?
+        let names: Vec<str> = []
+        for entry in entries {
+            if names.len() >= HOST_SYSFS_SCAN_LIMIT { break }
+            names.push(entry.name.clone())
+        }
+        names.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+        HostListResult.Found { names: names }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                HostListResult.Missing
+            } else {
+                HostListResult.Failed { detail: kind.message() }
+            }
+        },
+    }
+}
+
+priv fn host_read_attr(path: str) -> HostAttrRead needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        HostAttrRead.Found { text: text }
+    } catch {
+        std.sys.IoError { .. } => HostAttrRead.Missing,
+        std.Malformed { .. } => HostAttrRead.NonUtf8,
+    }
+}
+
+priv fn host_parse_u64(text: str) -> Option<u64> {
+    if text.len() == 0 { return .None }
+    try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Resolves `rel` (relative to the sysfs root, starting with `/`) through
+/// `std.sys.Fs.resolve`, confirming the resolved path exists, and answers the
+/// concrete resolved path. Symlinked sysfs class entries are resolved before
+/// reading attributes so layers that do not follow intermediate symlinks (such
+/// as `std.sys.MemFs`) behave like the real kernel filesystem.
+priv fn host_resolve_actual_existing(sys_root: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+    let actual = host_join_root(sys_root, rel)
+    let resolved: Option<str> = try {
+        .Some(std.sys.Fs.resolve(actual)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match resolved {
+        .Some(path) => {
+            let present: bool = try {
+                std.sys.Fs.exists(path.clone())?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if present { .Some(path) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+/// Resolves `rel` (relative to the sysfs root, starting with `/`) and answers
+/// a canonical logical path under `/sys`.
+priv fn host_resolve_logical(sys_root: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+    match host_resolve_actual_existing(sys_root, rel) {
+        .Some(path) => {
+            if sys_root == "/" {
+                .Some("/sys${path}")
+            } else if path == sys_root {
+                .Some("/sys")
+            } else if std.text.starts_with(path, sys_root)
+                && path.len() > sys_root.len()
+                && path.byte(sys_root.len()) == '/'
+            {
+                let rest: str = "${path[sys_root.len()..path.len()]}"
+                .Some("/sys${rest}")
+            } else {
+                .Some("/sys${path}")
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Maps a logical `/sys/...` path back to the concrete path inside `sys_root`.
+priv fn host_logical_to_actual(sys_root: str, logical: str) -> str {
+    if sys_root == "/sys" || sys_root == "/" { return logical.clone() }
+    if std.text.starts_with(logical, "/sys") && logical.len() >= 4 {
+        let rest: str = "${logical[4..logical.len()]}"
+        "${sys_root}${rest}"
+    } else {
+        "${sys_root}${logical}"
+    }
+}
+
+priv fn host_bound_opt(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => {
+            let t = text.trim()
+            if t.len() == 0 {
+                .None
+            } else {
+                let bounded = freemix.io.capture_bounded_text(t, HOST_SYSFS_ATTR_MAX_BYTES)
+                if bounded.len() == 0 { .None } else { .Some(bounded) }
+            }
+        }
+        .None => .None,
+    }
+}
+
+// Key-safe text matching fm-io-linux `key_text`: bounded, trimmed of control
+// characters, and with the `#` / `@` key separators replaced by `_`.
+priv fn host_key_safe(text: str) -> str {
+    let bounded = freemix.io.capture_bounded_text(text, freemix.io.MAX_CAPTURE_TEXT_BYTES)
+    let out = std.bytes.Bytes.with_capacity(bounded.len())
+    let bytes: [u8] = bounded
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '#' || b == '@' {
+            out.push_byte('_')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Formats a V4L2 stable key exactly like `fm-io-linux::probe::V4l2Key::text`.
+pub fn host_video_key_text(bus: str, ordinal: u64, card: str) -> str {
+    let safe_bus = host_key_safe(bus)
+    let safe_card = host_key_safe(card)
+    if ordinal <= 1 {
+        "${HOST_V4L2_KEY_PREFIX}${safe_bus}#${safe_card}"
+    } else {
+        "${HOST_V4L2_KEY_PREFIX}${safe_bus}@${ordinal}#${safe_card}"
+    }
+}
+
+/// Parses a key produced by [[host_video_key_text]] into
+/// `(bus, ordinal, card)`.
+pub fn host_video_key_parse(key: str) -> Option<(str, u64, str)> {
+    if !std.text.starts_with(key, HOST_V4L2_KEY_PREFIX) { return .None }
+    let rest: str = "${key[HOST_V4L2_KEY_PREFIX.len()..key.len()]}"
+    let hash = match host_find_byte(rest, '#') {
+        .Some(index) => index,
+        .None => return .None,
+    }
+    let location: str = "${rest[0..hash]}"
+    let card: str = "${rest[hash + 1u64..rest.len()]}"
+    if location.len() == 0 || card.len() == 0 { return .None }
+    let bus = location.clone()
+    let ordinal: u64 = 1
+    let at = host_find_byte(location, '@')
+    match at {
+        .Some(index) => {
+            let suffix: str = "${location[index + 1u64..location.len()]}"
+            let digits = host_parse_u64(suffix) ?? 0
+            if digits < 2 || suffix.len() == 0 { return .None }
+            let prefix: str = "${location[0..index]}"
+            if prefix.len() == 0 { return .None }
+            bus = prefix
+            ordinal = digits
+        }
+        .None => (),
+    }
+    .Some((bus, ordinal, card))
+}
+
+priv fn host_find_byte(text: str, needle: u8) -> Option<u64> {
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == needle { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn host_scrape_identity_files(
+    mut map: freemix.io.SysfsMap,
+    sys_root: str,
+    base_logical: str,
+) needs { std.sys.Fs } {
+    let attributes: [str; 9] = [
+        "idVendor",
+        "idProduct",
+        "vendor",
+        "device",
+        "manufacturer",
+        "product",
+        "name",
+        "serial",
+        "id",
+    ]
+    let raw_base_actual = host_logical_to_actual(sys_root, base_logical)
+    let base_actual: str = try {
+        std.sys.Fs.resolve(raw_base_actual)?
+    } catch {
+        std.sys.IoError { .. } => host_logical_to_actual(sys_root, base_logical),
+    }
+    let i = 0
+    while i < attributes.len() {
+        let attr = attributes[i].clone()
+        let logical = "${base_logical}/${attr}"
+        let actual = "${base_actual}/${attr}"
+        match host_read_attr(actual) {
+            HostAttrRead.Found { text } => {
+                let trimmed = text.trim()
+                if trimmed.len() > 0 {
+                    map.set_file(logical, trimmed)
+                }
+            }
+            _ => (),
+        }
+        i += 1u64
+    }
+}
+
+priv fn host_scrape_sysfs_map(
+    sys_root: str,
+    video_entries: Vec<str>,
+    sound_entries: Vec<str>,
+) -> freemix.io.SysfsMap needs { std.sys.Fs } {
+    let map = freemix.io.sysfs_map_new()
+    map.set_dir("/sys/class/video4linux", video_entries.clone())
+    map.set_dir("/sys/class/sound", sound_entries.clone())
+    for name in video_entries {
+        let logical_dev = "/sys/class/video4linux/${name}/device"
+        match host_resolve_logical(sys_root, "/class/video4linux/${name}/device") {
+            .Some(target) => {
+                map.set_link(logical_dev, target.clone())
+                let base = freemix.io.sysfs_hardware_path(target)
+                host_scrape_identity_files(mut map, sys_root, base)
+            }
+            .None => (),
+        }
+    }
+    for card in sound_entries {
+        let logical_base = "/sys/class/sound/${card}"
+        let resolved = host_resolve_logical(sys_root, "/class/sound/${card}")
+        let list_target = match resolved.clone() {
+            .Some(rb) => host_logical_to_actual(sys_root, rb),
+            .None => host_join_root(sys_root, "/class/sound/${card}"),
+        }
+        match host_list_names(list_target) {
+            HostListResult.Found { names } => map.set_dir(logical_base.clone(), names),
+            _ => map.set_dir(logical_base.clone(), []),
+        }
+        let id_logical = "${logical_base}/id"
+        let resolved_base_logical = match resolved {
+            .Some(rb) => rb,
+            .None => logical_base.clone(),
+        }
+        let id_actual = host_logical_to_actual(sys_root, "${resolved_base_logical}/id")
+        match host_read_attr(id_actual) {
+            HostAttrRead.Found { text } => {
+                let t = text.trim()
+                if t.len() > 0 { map.set_file(id_logical, t) }
+            }
+            _ => (),
+        }
+        match host_resolve_logical(sys_root, "/class/sound/${card}/device") {
+            .Some(target) => map.set_link("${logical_base}/device", target),
+            .None => (),
+        }
+    }
+    map
+}
+
+/// Discovers Linux V4L2 capture nodes through `std.sys.Fs` using `/dev` as the
+/// node prefix.
+pub fn discover_video_inventory(sys_root: str) -> freemix.io.CaptureInventory needs { std.sys.Fs } {
+    discover_video_discovery(sys_root, HOST_DEV_ROOT).inventory
+}
+
+/// Like [[discover_video_inventory]] with an explicit device-node directory.
+pub fn discover_video_inventory_at(
+    sys_root: str,
+    dev_root: str,
+) -> freemix.io.CaptureInventory needs { std.sys.Fs } {
+    discover_video_discovery(sys_root, dev_root).inventory
+}
+
+/// Full discovery report: wire inventory plus per-node sysfs metadata and
+/// capability flags.
+pub fn discover_video_discovery(
+    sys_root: str,
+    dev_root: str,
+) -> HostVideoDiscovery needs { std.sys.Fs } {
+    let root = host_trim_trailing_slashes(sys_root)
+    let devs = host_trim_trailing_slashes(dev_root)
+    let class_path = host_join_root(root, "/class/video4linux")
+    let entries: Vec<HostVideoDirEntry> = []
+    let raw_video_names: Vec<str> = []
+    let list_error: Option<str> = .None
+    match host_list_names(class_path) {
+        HostListResult.Found { names } => {
+            for name in names {
+                match freemix.io.sysfs_video_node_number(name.clone()) {
+                    .Some(number) => {
+                        entries.push(HostVideoDirEntry { number: number, name: name.clone() })
+                        raw_video_names.push(name.clone())
+                    }
+                    .None => (),
+                }
+            }
+        }
+        HostListResult.Missing => (),
+        HostListResult.Failed { detail } => {
+            list_error = .Some("cannot list /sys/class/video4linux: ${detail}")
+        }
+    }
+    entries.sort_by(|a: HostVideoDirEntry, b: HostVideoDirEntry| -> std.Ordering {
+        a.number.cmp(b.number)
+    })
+
+    let sound_names: Vec<str> = []
+    match host_list_names(host_join_root(root, "/class/sound")) {
+        HostListResult.Found { names } => {
+            for name in names { sound_names.push(name.clone()) }
+        }
+        _ => (),
+    }
+
+    let map = host_scrape_sysfs_map(root, raw_video_names, sound_names)
+    let nodes: Vec<HostVideoNode> = []
+    let bus_ordinals: Map<str, u64> = Map.new()
+    for entry in entries {
+        let base_rel = "/class/video4linux/${entry.name}"
+        let node_actual: str = match host_resolve_actual_existing(root, base_rel.clone()) {
+            .Some(path) => path,
+            .None => continue,
+        }
+        let index = entry.number
+        let has_index_attr = false
+        match host_read_attr("${node_actual}/index") {
+            HostAttrRead.NonUtf8 => continue,
+            HostAttrRead.Missing => (),
+            HostAttrRead.Found { text } => {
+                let trimmed = text.trim()
+                match host_parse_u64(trimmed) {
+                    .Some(value) => {
+                        index = value
+                        has_index_attr = true
+                    }
+                    .None => continue,
+                }
+            }
+        }
+        let raw_name = "video${entry.number}"
+        let has_name_attr = false
+        match host_read_attr("${node_actual}/name") {
+            HostAttrRead.Found { text } => {
+                let trimmed = text.trim()
+                if trimmed.len() > 0 {
+                    raw_name = trimmed
+                    has_name_attr = true
+                }
+            }
+            _ => (),
+        }
+        let bounded_name = freemix.io.capture_bounded_text(raw_name, freemix.io.MAX_CAPTURE_TEXT_BYTES)
+        let name = if bounded_name.len() == 0 { "video${entry.number}" } else { bounded_name }
+
+        let logical_dev = "/sys/class/video4linux/${entry.name}/device"
+        let canonical = host_resolve_logical(root, "${base_rel}/device")
+        let identity = freemix.io.sysfs_device_identity(map.clone(), logical_dev)
+
+        let driver = "v4l2"
+        let driver_actual = match host_resolve_actual_existing(root, "${base_rel}/device") {
+            .Some(device_path) => "${device_path}/driver",
+            .None => "${node_actual}/device/driver",
+        }
+        let driver_link: Option<str> = try {
+            .Some(std.sys.Fs.read_link(driver_actual)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match driver_link {
+            .Some(target) => {
+                let link_base = freemix.io.sysfs_basename(target)
+                let trimmed = link_base.trim()
+                if trimmed.len() > 0 {
+                    let bounded = freemix.io.capture_bounded_text(trimmed, freemix.io.MAX_CAPTURE_TEXT_BYTES)
+                    if bounded.len() > 0 { driver = bounded }
+                }
+            }
+            .None => (),
+        }
+
+        let audio = freemix.io.sysfs_paired_alsa_device(map.clone(), "/dev/video${entry.number}")
+        let bus_key = if canonical is .Some(_) && identity.bus_kind != "unknown" {
+            identity.stable_id.clone()
+        } else {
+            "video${entry.number}"
+        }
+        let ordinal = (bus_ordinals.lookup(bus_key.clone()) ?? 0u64) + 1u64
+        bus_ordinals.insert(bus_key.clone(), ordinal)
+        let stable_key = host_video_key_text(bus_key.clone(), ordinal, name.clone())
+        let bus = if identity.bus_kind == "unknown" {
+            freemix.io.capture_bounded_text(bus_key, freemix.io.MAX_CAPTURE_TEXT_BYTES)
+        } else {
+            freemix.io.capture_bounded_text(identity.bus_kind.clone(), freemix.io.MAX_CAPTURE_TEXT_BYTES)
+        }
+        let path = "${devs}/video${entry.number}"
+        let path_bounded = freemix.io.capture_bounded_text(path, freemix.io.MAX_CAPTURE_TEXT_BYTES)
+        let driver_bounded = freemix.io.capture_bounded_text(driver, freemix.io.MAX_CAPTURE_TEXT_BYTES)
+        let capabilities = HostVideoCapabilities {
+            capture_node: true,
+            has_device_link: canonical is .Some(_),
+            has_paired_audio: audio is .Some(_),
+            usb_bus: identity.bus_kind == "usb",
+            pci_bus: identity.bus_kind == "pci",
+            has_serial: identity.serial is .Some(_),
+            has_index_attr: has_index_attr,
+            has_name_attr: has_name_attr,
+        }
+        nodes.push(HostVideoNode {
+            node_number: entry.number,
+            index: index,
+            name: name.clone(),
+            path: path_bounded.clone(),
+            stable_key: stable_key.clone(),
+            driver: driver_bounded.clone(),
+            bus: bus.clone(),
+            vendor_id: host_bound_opt(identity.vendor_id.clone()),
+            product_id: host_bound_opt(identity.product_id.clone()),
+            manufacturer: host_bound_opt(identity.manufacturer.clone()),
+            product: host_bound_opt(identity.product.clone()),
+            serial: host_bound_opt(identity.serial.clone()),
+            audio: audio.clone(),
+            capabilities: capabilities,
+        })
+    }
+    nodes.sort_by(|a: HostVideoNode, b: HostVideoNode| -> std.Ordering {
+        std.text.cmp(a.stable_key.clone(), b.stable_key.clone())
+    })
+    if nodes.len() > freemix.io.MAX_CAPTURE_DEVICES {
+        nodes.truncate(freemix.io.MAX_CAPTURE_DEVICES)
+    }
+    let devices: Vec<freemix.io.CaptureDevice> = []
+    for node in nodes.clone() {
+        devices.push(freemix.io.CaptureDevice {
+            stable_key: node.stable_key.clone(),
+            name: node.name.clone(),
+            path: node.path.clone(),
+            driver: node.driver.clone(),
+            bus: node.bus.clone(),
+            audio: node.audio.clone(),
+            formats: [],
+        })
+    }
+    let inventory = freemix.io.CaptureInventory {
+        backend: .Some(HOST_VIDEO_BACKEND)
+        error: list_error,
+        devices: devices,
+    }.fitted()
+    HostVideoDiscovery { inventory: inventory, nodes: nodes }
+}
+
+/// Discovers ALSA playback devices from procfs (`/proc/asound`) through
+/// `std.sys.Fs`, matching `fm-io-linux::audio_output::AudioOutputLister`.
+pub fn discover_audio_inventory(asound_root: str) -> freemix.io.AudioOutputInventory needs { std.sys.Fs } {
+    let root = host_trim_trailing_slashes(asound_root)
+    let cards_actual = host_join_root(root, "/cards")
+    let cards_text = ""
+    match host_read_attr(cards_actual) {
+        HostAttrRead.Missing => {
+            return freemix.io.AudioOutputInventory {
+                supported: true
+                devices: []
+                error: .Some(HOST_ALSA_CARDS_MISSING)
+            }.fitted()
+        }
+        HostAttrRead.NonUtf8 => {
+            return freemix.io.AudioOutputInventory {
+                supported: true
+                devices: []
+                error: .Some("cannot read the ALSA cards: invalid UTF-8")
+            }.fitted()
+        }
+        HostAttrRead.Found { text } => {
+            cards_text = text
+        }
+    }
+    let pcm_text = ""
+    match host_read_attr(host_join_root(root, "/pcm")) {
+        HostAttrRead.Found { text } => pcm_text = text,
+        _ => (),
+    }
+    let cards = freemix.io.parse_alsa_cards(cards_text)
+    let playback = freemix.io.parse_alsa_playback(pcm_text)
+    let devices: Vec<freemix.io.AudioOutputDevice> = []
+    devices.push(freemix.io.AudioOutputDevice {
+        device: freemix.io.ALSA_DEFAULT_DEVICE
+        description: "System default output"
+        channels: .None
+        default: true
+    })
+    for entry in playback {
+        let card: Option<freemix.io.AlsaCard> = .None
+        for candidate in cards {
+            if candidate.number == entry.card {
+                card = .Some(candidate.clone())
+                break
+            }
+        }
+        let found_card = match card {
+            .Some(value) => value,
+            .None => continue,
+        }
+        let stream_path = host_join_root(root, "/card${entry.card}/stream${entry.device}")
+        let stream_text = ""
+        match host_read_attr(stream_path) {
+            HostAttrRead.Found { text } => stream_text = text,
+            _ => (),
+        }
+        let channels = freemix.io.parse_stream_playback_channels(stream_text)
+        let description = if entry.name.len() == 0 {
+            found_card.name.clone()
+        } else {
+            "${found_card.name}: ${entry.name}"
+        }
+        devices.push(freemix.io.AudioOutputDevice {
+            device: freemix.io.playback_device_name(found_card.id.clone(), entry.device)
+            description: description
+            channels: channels
+            default: false
+        })
+    }
+    freemix.io.AudioOutputInventory {
+        supported: true
+        devices: devices
+        error: .None
+    }.fitted()
+}

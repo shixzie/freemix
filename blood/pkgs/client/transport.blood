@@ -1,0 +1,431 @@
+namespace freemix.client
+
+/// Transport seam failure: never a socket-specific trap.
+@derive(Eq, Show)
+pub struct ClientTransportError {
+    pub detail: str
+    pub retryable: bool
+}
+
+pub fn ClientTransportError.new(detail: str, retryable: bool) -> ClientTransportError {
+    ClientTransportError { detail: detail.clone(), retryable }
+}
+
+/// Newline-delimited transport seam. `send_line` takes one complete protocol
+/// record including its trailing newline; `poll` is a nonblocking receive of
+/// the next complete record. Extra ops expose scripted inspection for tests.
+pub service ClientTransport default ClientTransport.Memory {
+    fn connect(url: str) -> () fails { ClientTransportError }
+    fn send_line(line: str) fails { ClientTransportError }
+    fn poll() -> Option<str> fails { ClientTransportError }
+    fn close() -> ()
+    fn is_connected() -> bool
+    fn inject_inbound(line: str) fails { ClientTransportError }
+    fn outbound_len() -> u64
+    fn outbound_take() -> Option<str>
+    fn reset()
+}
+
+/// In-memory scripted transport: an inbound queue of server lines and a
+/// recorded outbound queue of client lines.
+pub layer ClientTransport.Memory: ClientTransport {
+    let connected: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    let inbound: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new(Vec.new())
+    let outbound: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new(Vec.new())
+
+    fn connect(url: str) -> () fails { ClientTransportError } {
+        if url.len() == 0 {
+            fail ClientTransportError.new("transport url must not be empty", false)
+        }
+        connected.with { mut value => value = true }
+    }
+
+    fn send_line(line: str) -> () fails { ClientTransportError } {
+        let up = connected.with { mut value => value }
+        if !up {
+            fail ClientTransportError.new("memory transport is not connected", true)
+        }
+        outbound.with { mut queue => queue.push(line.clone()) }
+    }
+
+    fn poll() -> Option<str> fails { ClientTransportError } {
+        let up = connected.with { mut value => value }
+        if !up {
+            return Option.None
+        }
+        inbound.with { mut queue =>
+            match queue.get_cloned(0) {
+                .Some(line) => {
+                    queue.drop_front(1)
+                    Option.Some(line)
+                }
+                .None => Option.None,
+            }
+        }
+    }
+
+    fn close() -> () {
+        connected.with { mut value => value = false }
+        inbound.with { mut queue => queue.clear() }
+    }
+
+    fn is_connected() -> bool {
+        connected.with { mut value => value }
+    }
+
+    fn inject_inbound(line: str) -> () fails { ClientTransportError } {
+        if line.len() == 0 || std.text.byte(line, line.len() - 1) != '\n' {
+            fail ClientTransportError.new("inbound transport line must end with a newline", false)
+        }
+        inbound.with { mut queue => queue.push(line.clone()) }
+    }
+
+    fn outbound_len() -> u64 {
+        outbound.with { mut queue => queue.len() }
+    }
+
+    fn outbound_take() -> Option<str> {
+        outbound.with { mut queue =>
+            match queue.get_cloned(0) {
+                .Some(line) => {
+                    queue.drop_front(1)
+                    Option.Some(line)
+                }
+                .None => Option.None,
+            }
+        }
+    }
+
+    fn reset() {
+        connected.with { mut value => value = false }
+        inbound.with { mut queue => queue.clear() }
+        outbound.with { mut queue => queue.clear() }
+    }
+}
+
+/// Bundle naming the scripted in-memory transport layer.
+pub bundle ClientMemoryRig = { ClientTransport.Memory }
+
+/// Bundle naming the socket-free authority loopback transport layer.
+pub bundle ClientAuthorityRig = { ClientTransport.AuthorityBridge }
+
+pub struct BridgeReply {
+    pub lines: Vec<str>
+    pub next_role: Option<freemix.protocol.Role>
+}
+
+priv fn bridge_server_line(
+    mut lines: Vec<str>,
+    message: freemix.protocol.ServerMessage,
+) -> () fails { ClientTransportError } {
+    match (try freemix.protocol.encode_server_line(message)) {
+        .Ok(line) => lines.push(line),
+        .Err(error) => fail ClientTransportError.new(
+            "authority returned an unencodable server line: ${error.code()}",
+            false,
+        ),
+    }
+}
+
+priv fn authority_error_code(error: freemix.ingress.AuthorityError) -> str {
+    match error.clone() {
+        .Unavailable { .. } => "authority_unavailable",
+        .Internal { .. } => "authority_internal",
+        .SessionInvalid { .. } => "authority_session_invalid",
+    }
+}
+
+priv fn authority_error_message(error: freemix.ingress.AuthorityError) -> str {
+    match error.clone() {
+        .Unavailable { detail } => detail.clone(),
+        .Internal { detail } => detail.clone(),
+        .SessionInvalid { reason } => reason.clone(),
+    }
+}
+
+priv fn authority_error_retryable(error: freemix.ingress.AuthorityError) -> bool {
+    match error.clone() {
+        .Unavailable { .. } => true,
+        .Internal { .. } => false,
+        .SessionInvalid { .. } => false,
+    }
+}
+
+priv fn authority_error_reason(error: freemix.ingress.AuthorityError) -> Option<freemix.protocol.RefusalCode> {
+    match error.clone() {
+        .Unavailable { .. } => Option.Some(freemix.protocol.RefusalCode.Unavailable),
+        .Internal { .. } => Option.Some(freemix.protocol.RefusalCode.Internal),
+        .SessionInvalid { .. } => Option.Some(freemix.protocol.RefusalCode.PermissionDenied),
+    }
+}
+
+priv fn authority_rejected_result(
+    id: str,
+    error: freemix.ingress.AuthorityError,
+) -> freemix.protocol.CommandResult {
+    freemix.protocol.CommandResult.Rejected {
+        id: id.clone(),
+        code: authority_error_code(error.clone()),
+        message: authority_error_message(error.clone()),
+        fields: Vec.new(),
+        current_revision: 0,
+        retryable: authority_error_retryable(error.clone()),
+        reason: authority_error_reason(error),
+    }
+}
+
+priv fn bridge_window_error(detail: str) -> freemix.protocol.ErrorMessage {
+    freemix.protocol.ErrorMessage {
+        request_id: Option.None,
+        current_revision: Option.None,
+        error: freemix.protocol.StructuredError.new("authority_window_failed", detail.clone(), true),
+    }
+}
+
+/// Dispatches one decoded client line against an Authority service and returns
+/// the complete outbound line sequence (handshake response + initial sync,
+/// command result envelope, or typed error) to enqueue on the inbound queue.
+pub fn bridge_dispatch_line(
+    line: str,
+    caller: freemix.ingress.CallerContext,
+) -> BridgeReply needs { freemix.ingress.Authority } fails { ClientTransportError } {
+    let message = match (try freemix.protocol.decode_client_line(line)) {
+        .Ok(value) => value,
+        .Err(error) => fail ClientTransportError.new(
+            "invalid client line: ${error.code()}",
+            false,
+        ),
+    }
+    let lines: Vec<str> = Vec.new()
+    let next_role: Option<freemix.protocol.Role> = Option.None
+    match message {
+        .Handshake(req) => {
+            let handshake_caller = freemix.ingress.CallerContext {
+                principal_id: caller.principal_id,
+                session_id: caller.session_id,
+                role: req.desired_role,
+            }
+            match (try freemix.ingress.Authority.handshake(handshake_caller, req.clone())) {
+                .Ok(reply) => {
+                    next_role = Option.Some(reply.response.granted_role)
+                    bridge_server_line(
+                        mut lines,
+                        freemix.protocol.ServerMessage.HandshakeResponse(reply.response.clone()),
+                    )?
+                    match reply.initial.clone() {
+                        .Some(freemix.ingress.InitialSync.SnapshotData(snapshot)) => {
+                            bridge_server_line(
+                                mut lines,
+                                freemix.protocol.ServerMessage.Snapshot(snapshot),
+                            )?
+                        }
+                        .Some(freemix.ingress.InitialSync.ResumeBatches(batches)) => {
+                            for batch in batches {
+                                bridge_server_line(
+                                    mut lines,
+                                    freemix.protocol.ServerMessage.DurableEventBatch(batch.clone()),
+                                )?
+                            }
+                        }
+                        .None => {
+                            match reply.response.outcome.clone() {
+                                .Snapshot { .. } => {
+                                    match (try freemix.ingress.Authority.snapshot()) {
+                                        .Ok(snapshot) => bridge_server_line(
+                                            mut lines,
+                                            freemix.protocol.ServerMessage.Snapshot(snapshot),
+                                        )?,
+                                        .Err(error) => bridge_server_line(
+                                            mut lines,
+                                            freemix.protocol.ServerMessage.Error(bridge_window_error(
+                                                "snapshot unavailable: ${authority_error_message(error)}",
+                                            )),
+                                        )?,
+                                    }
+                                }
+                                .Resume { cursor } => {
+                                    match (try freemix.ingress.Authority.events_page(cursor.revision, 64)) {
+                                        .Ok(page) => {
+                                            for batch in page.batches {
+                                                bridge_server_line(
+                                                    mut lines,
+                                                    freemix.protocol.ServerMessage.DurableEventBatch(batch.clone()),
+                                                )?
+                                            }
+                                        }
+                                        .Err(error) => bridge_server_line(
+                                            mut lines,
+                                            freemix.protocol.ServerMessage.Error(bridge_window_error(
+                                                "event page unavailable: ${authority_error_message(error)}",
+                                            )),
+                                        )?,
+                                    }
+                                }
+                                .Rejected { .. } => (),
+                            }
+                        }
+                    }
+                }
+                .Err(error) => {
+                    let structured = freemix.protocol.StructuredError.new(
+                        authority_error_code(error.clone()),
+                        authority_error_message(error.clone()),
+                        authority_error_retryable(error),
+                    )
+                    let response = freemix.protocol.HandshakeResponse {
+                        protocol: req.protocol,
+                        granted_role: req.desired_role,
+                        permissions: Vec.new(),
+                        capabilities: freemix.protocol.CapabilityReportSummary {
+                            digest: "authority_error".clone(),
+                            total: 0,
+                            available: 0,
+                            degraded: 0,
+                            unavailable: 0,
+                        },
+                        server: freemix.protocol.ServerIdentity {
+                            engine_id: "authority".clone(),
+                            project_id: "0".clone(),
+                            state_epoch: 0,
+                            log_id: "authority".clone(),
+                        },
+                        current_revision: 0,
+                        outcome: freemix.protocol.HandshakeOutcome.Rejected { error: structured },
+                    }
+                    bridge_server_line(
+                        mut lines,
+                        freemix.protocol.ServerMessage.HandshakeResponse(response),
+                    )?
+                }
+            }
+        }
+        .Command(command) => {
+            let result = match (try freemix.ingress.Authority.submit(caller, command.clone())) {
+                .Ok(value) => value,
+                .Err(error) => authority_rejected_result(command.id.clone(), error),
+            }
+            let result_line = match (try encode_command_result_line(result)) {
+                .Ok(line) => line,
+                .Err(error) => fail ClientTransportError.new(
+                    "authority returned an unencodable command result: ${error.code()}",
+                    false,
+                ),
+            }
+            lines.push(result_line)
+        }
+        .HeartbeatAcknowledgement(_) => (),
+        _ => {
+            bridge_server_line(
+                mut lines,
+                freemix.protocol.ServerMessage.Error(freemix.protocol.ErrorMessage {
+                    request_id: Option.None,
+                    current_revision: Option.None,
+                    error: freemix.protocol.StructuredError.new(
+                        "unsupported_request",
+                        "authority bridge does not serve this request",
+                        false,
+                    ),
+                }),
+            )?
+        }
+    }
+    BridgeReply { lines, next_role }
+}
+
+/// Socket-free loopback transport over the in-process `Authority` contract.
+/// Handshake frames become handshake + snapshot/batch records; command frames
+/// become command result envelopes; all lines are queued for `poll`.
+pub layer ClientTransport.AuthorityBridge: ClientTransport needs { freemix.ingress.Authority } {
+    let connected: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    let inbound: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new(Vec.new())
+    let outbound: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new(Vec.new())
+    let caller: std.sync.Mutex<freemix.ingress.CallerContext> = std.sync.Mutex.new(
+        freemix.ingress.CallerContext {
+            principal_id: 1,
+            session_id: 1,
+            role: freemix.protocol.Role.Viewer,
+        },
+    )
+
+    fn connect(url: str) -> () fails { ClientTransportError } {
+        if url.len() == 0 {
+            fail ClientTransportError.new("transport url must not be empty", false)
+        }
+        connected.with { mut value => value = true }
+    }
+
+    fn send_line(line: str) -> () fails { ClientTransportError } {
+        let up = connected.with { mut value => value }
+        if !up {
+            fail ClientTransportError.new("authority bridge transport is not connected", true)
+        }
+        outbound.with { mut queue => queue.push(line.clone()) }
+        let current = caller.with { mut value => value }
+        let reply = bridge_dispatch_line(line, current)?
+        match reply.next_role {
+            .Some(role) => caller.with { mut value => value.role = role },
+            .None => (),
+        }
+        for i in 0..reply.lines.len() {
+            match reply.lines.get_cloned(i) {
+                .Some(out_line) => inbound.with { mut queue => queue.push(out_line.clone()) },
+                .None => (),
+            }
+        }
+    }
+
+    fn poll() -> Option<str> fails { ClientTransportError } {
+        let up = connected.with { mut value => value }
+        if !up {
+            return Option.None
+        }
+        inbound.with { mut queue =>
+            match queue.get_cloned(0) {
+                .Some(line) => {
+                    queue.drop_front(1)
+                    Option.Some(line)
+                }
+                .None => Option.None,
+            }
+        }
+    }
+
+    fn close() -> () {
+        connected.with { mut value => value = false }
+        inbound.with { mut queue => queue.clear() }
+    }
+
+    fn is_connected() -> bool {
+        connected.with { mut value => value }
+    }
+
+    fn inject_inbound(line: str) -> () fails { ClientTransportError } {
+        if line.len() == 0 || std.text.byte(line, line.len() - 1) != '\n' {
+            fail ClientTransportError.new("inbound transport line must end with a newline", false)
+        }
+        inbound.with { mut queue => queue.push(line.clone()) }
+    }
+
+    fn outbound_len() -> u64 {
+        outbound.with { mut queue => queue.len() }
+    }
+
+    fn outbound_take() -> Option<str> {
+        outbound.with { mut queue =>
+            match queue.get_cloned(0) {
+                .Some(line) => {
+                    queue.drop_front(1)
+                    Option.Some(line)
+                }
+                .None => Option.None,
+            }
+        }
+    }
+
+    fn reset() {
+        connected.with { mut value => value = false }
+        inbound.with { mut queue => queue.clear() }
+        outbound.with { mut queue => queue.clear() }
+        caller.with { mut value => value.role = freemix.protocol.Role.Viewer }
+    }
+}

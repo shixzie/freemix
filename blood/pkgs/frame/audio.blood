@@ -1,0 +1,185 @@
+/// Bounded planar-f32 audio blocks with layout, allocation and length validation.
+namespace freemix.frame
+
+pub const AUDIO_MAX_SAMPLE_RATE_HZ: u64 = 768_000u64
+pub const AUDIO_MAX_CHANNELS: u64 = 64u64
+pub const AUDIO_MAX_SAMPLES_PER_CHANNEL: u64 = 1_048_576u64
+pub const AUDIO_MAX_ALLOCATION_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+pub const AUDIO_BYTES_PER_SAMPLE: u64 = 4u64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AudioBlockError {
+    SampleRateTooHigh { actual: u64, maximum: u64 }
+    ZeroSampleRate
+    TooManyChannels { actual: u64, maximum: u64 }
+    DuplicateChannel
+    PlaneCountMismatch { expected: u64, actual: u64 }
+    ZeroSamples
+    TooManySamples { actual: u64, maximum: u64 }
+    PlaneLengthMismatch { plane: u64, expected: u64, actual: u64 }
+    AllocationOverflow
+    AllocationTooLarge { required: u64, maximum: u64 }
+    InterleavedLengthMismatch { sample_count: u64, channels: u64 }
+}
+
+/// Validates discrete channel identifiers for duplicates and channel cap.
+pub fn validate_channel_ids(ids: [u64]) -> () fails { AudioBlockError } {
+    if ids.len() > AUDIO_MAX_CHANNELS {
+        fail AudioBlockError.TooManyChannels { actual: ids.len(), maximum: AUDIO_MAX_CHANNELS }
+    }
+    for i in 0..ids.len() {
+        for j in i + 1..ids.len() {
+            if ids[i] == ids[j] { fail AudioBlockError.DuplicateChannel }
+        }
+    }
+}
+
+/// Immutable planar-f32 audio block.
+@derive(Eq)
+pub struct AudioBlock {
+    priv timing: MediaTiming
+    priv sample_rate: u64
+    priv channel_layout: freemix.types.ChannelLayout
+    priv channel_count: u64
+    priv sample_count: u64
+    priv planes: Vec<Vec<f32>>
+}
+
+priv fn layout_channel_count(layout: freemix.types.ChannelLayout, plane_count: u64) -> u64 {
+    match layout {
+        .Custom => plane_count,
+        _ => layout.channels(),
+    }
+}
+
+priv fn validate_audio_layout(
+    sample_rate: u64,
+    channel_count: u64,
+    plane_count: u64,
+    sample_count: u64,
+) -> () fails { AudioBlockError } {
+    if sample_rate == 0u64 { fail AudioBlockError.ZeroSampleRate }
+    if sample_rate > AUDIO_MAX_SAMPLE_RATE_HZ {
+        fail AudioBlockError.SampleRateTooHigh { actual: sample_rate, maximum: AUDIO_MAX_SAMPLE_RATE_HZ }
+    }
+    if channel_count > AUDIO_MAX_CHANNELS {
+        fail AudioBlockError.TooManyChannels { actual: channel_count, maximum: AUDIO_MAX_CHANNELS }
+    }
+    if plane_count != channel_count {
+        fail AudioBlockError.PlaneCountMismatch { expected: channel_count, actual: plane_count }
+    }
+    if sample_count == 0u64 { fail AudioBlockError.ZeroSamples }
+    if sample_count > AUDIO_MAX_SAMPLES_PER_CHANNEL {
+        fail AudioBlockError.TooManySamples { actual: sample_count, maximum: AUDIO_MAX_SAMPLES_PER_CHANNEL }
+    }
+    if channel_count != 0u64 && sample_count > std.u64.MAX / channel_count {
+        fail AudioBlockError.AllocationOverflow
+    }
+    let samples: u64 = channel_count * sample_count
+    if samples > std.u64.MAX / AUDIO_BYTES_PER_SAMPLE {
+        fail AudioBlockError.AllocationOverflow
+    }
+    let required: u64 = samples * AUDIO_BYTES_PER_SAMPLE
+    if required > AUDIO_MAX_ALLOCATION_BYTES {
+        fail AudioBlockError.AllocationTooLarge { required, maximum: AUDIO_MAX_ALLOCATION_BYTES }
+    }
+}
+
+pub fn AudioBlock.new(
+    timing: MediaTiming,
+    sample_rate: u64,
+    channel_layout: freemix.types.ChannelLayout,
+    move planes: Vec<Vec<f32>>,
+) -> AudioBlock fails { AudioBlockError } {
+    let plane_count: u64 = planes.len()
+    let sample_count: u64 = if plane_count == 0u64 { 0u64 } else { planes[0].len() }
+    let channels: u64 = layout_channel_count(channel_layout, plane_count)
+    validate_audio_layout(sample_rate, channels, plane_count, sample_count)?
+    for i in 0..plane_count {
+        let actual: u64 = planes[i].len()
+        if actual != sample_count {
+            fail AudioBlockError.PlaneLengthMismatch { plane: i, expected: sample_count, actual }
+        }
+    }
+    AudioBlock { timing, sample_rate, channel_layout, channel_count: channels, sample_count, planes }
+}
+
+/// Allocates a bounded silence-filled block before validating limits.
+pub fn AudioBlock.silence(
+    timing: MediaTiming,
+    sample_rate: u64,
+    channel_layout: freemix.types.ChannelLayout,
+    sample_count: u64,
+) -> AudioBlock fails { AudioBlockError } {
+    let channels: u64 = match channel_layout {
+        .Custom => 0u64,
+        _ => channel_layout.channels(),
+    }
+    validate_audio_layout(sample_rate, channels, channels, sample_count)?
+    let planes: Vec<Vec<f32>> = []
+    for _ in 0..channels {
+        let plane: Vec<f32> = std.Vec.filled<f32>(sample_count, 0.0f32)
+        planes.push(move plane)
+    }
+    AudioBlock.new(timing, sample_rate, channel_layout, move planes)?
+}
+
+pub fn AudioBlock.timing(block: AudioBlock) -> MediaTiming { block.timing }
+pub fn AudioBlock.sample_rate(block: AudioBlock) -> u64 { block.sample_rate }
+pub fn AudioBlock.channel_layout(block: AudioBlock) -> freemix.types.ChannelLayout { block.channel_layout }
+pub fn AudioBlock.channel_count(block: AudioBlock) -> u64 { block.channel_count }
+pub fn AudioBlock.sample_count(block: AudioBlock) -> u64 { block.sample_count }
+pub fn AudioBlock.plane_count(block: AudioBlock) -> u64 { block.planes.len() }
+
+pub fn AudioBlock.plane(block: AudioBlock, channel: u64) -> Option<Vec<f32>> {
+    block.planes.get_cloned(channel)
+}
+
+pub fn AudioBlock.sample(block: AudioBlock, channel: u64, sample: u64) -> Option<f32> {
+    match block.planes.get_view(channel) {
+        .Some(plane) => if sample < plane.len() { .Some(plane[sample]) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn AudioBlock.planes(block: AudioBlock) -> Vec<Vec<f32>> { block.planes.clone() }
+
+/// Deinterleaves a `freemix.types.RawAudio` record into a validated planar block.
+pub fn AudioBlock.from_raw(
+    raw: freemix.types.RawAudio,
+    timing: MediaTiming,
+    channel_layout: freemix.types.ChannelLayout,
+) -> AudioBlock fails { AudioBlockError } {
+    let channels: u64 = raw.channels
+    if channels == 0u64 || raw.samples.len() % channels != 0u64 {
+        fail AudioBlockError.InterleavedLengthMismatch { sample_count: raw.samples.len(), channels }
+    }
+    let sample_count: u64 = raw.samples.len() / channels
+    let planes: Vec<Vec<f32>> = []
+    for ch in 0..channels {
+        let plane: Vec<f32> = std.Vec.with_capacity<f32>(sample_count)
+        for i in 0..sample_count {
+            plane.push(raw.samples[i * channels + ch])
+        }
+        planes.push(move plane)
+    }
+    AudioBlock.new(timing, raw.sample_rate, channel_layout, move planes)?
+}
+
+/// Interleaves a planar block into the engine `RawAudio` record.
+pub fn AudioBlock.to_raw(block: AudioBlock) -> freemix.types.RawAudio {
+    let channels: u64 = block.channel_count
+    let total: u64 = channels * block.sample_count
+    let samples: Vec<f32> = std.Vec.with_capacity<f32>(total)
+    for i in 0..block.sample_count {
+        for ch in 0..block.channel_count {
+            samples.push(block.planes[ch][i])
+        }
+    }
+    freemix.types.RawAudio {
+        samples: move samples,
+        channels,
+        sample_rate: block.sample_rate,
+        pts_ns: block.timing.presentation_timestamp.nanos,
+    }
+}

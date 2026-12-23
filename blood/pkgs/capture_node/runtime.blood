@@ -1,0 +1,510 @@
+namespace freemix.capture_node
+
+// Runtime helpers, deterministic simulation driver, telemetry emission, and
+// the command dispatcher used by the freemix-capture-node application.
+
+pub fn simulated_clock() -> freemix.io.IoClockCapability {
+    freemix.io.IoClockCapability {
+        domain: 1u64,
+        quality: .Monotonic,
+        resolution_nanos: 1_000u64,
+        max_error_nanos: .Some(10_000_000u64),
+        monotonic: true,
+        can_follow_external: true,
+    }
+}
+
+pub fn simulated_camera_format(
+    width: u64,
+    height: u64,
+    rate: freemix.types.FrameRate,
+    pixel_format: freemix.io.CapturePixelFormat,
+) -> freemix.io.CaptureFormat {
+    freemix.io.CaptureFormat {
+        width,
+        height,
+        rate,
+        pixel_format,
+        scan: .Progressive,
+    }
+}
+
+pub fn simulated_camera_source(
+    id: u64,
+    device_id: u64,
+    stable_key: str,
+    name: str,
+    formats: Vec<freemix.io.CaptureFormat>,
+) -> freemix.io.IoSourceDescriptor {
+    let io_formats: Vec<freemix.io.IoFormat> = []
+    for format in formats {
+        io_formats.push(io_format_for_capture(format))
+    }
+    freemix.io.IoSourceDescriptor {
+        id,
+        device_id,
+        stable_key: stable_key.clone(),
+        name: name.clone(),
+        capabilities: freemix.io.IoEndpointCapabilities {
+            formats: io_formats,
+            clocks: [simulated_clock()],
+            memory_domains: [1u64],
+            transfer: freemix.io.IoTransferLimits.new(4u64, 4u64 * 1024u64 * 1024u64),
+        },
+        permission: .Granted,
+        driver: .Ready,
+    }
+}
+
+/// Deterministic two-camera inventory used by `serve --sim` with no hardware.
+pub fn simulated_capture_snapshot() -> freemix.io.IoDiscoverySnapshot {
+    let thirty = freemix.types.FrameRate { num: 30u64, den: 1u64 }
+    let sixty = freemix.types.FrameRate { num: 60u64, den: 1u64 }
+    let f0 = simulated_camera_format(1920u64, 1080u64, thirty, .Yuyv)
+    let f1 = simulated_camera_format(1280u64, 720u64, sixty, .Yuyv)
+    let f2 = simulated_camera_format(1920u64, 1080u64, thirty, .Nv12)
+    let g0 = simulated_camera_format(1280u64, 720u64, thirty, .Yuyv)
+    let source0 = simulated_camera_source(
+        1u64,
+        101u64,
+        "sim.camera.0",
+        "Sim Camera 0",
+        [f0, f1, f2],
+    )
+    let source1 = simulated_camera_source(
+        2u64,
+        102u64,
+        "sim.camera.1",
+        "Sim Camera 1",
+        [g0],
+    )
+    freemix.io.IoDiscoverySnapshot {
+        generation: 1u64,
+        sources: [source0, source1],
+        sinks: [],
+    }
+}
+
+pub fn simulated_audio_snapshot() -> freemix.io.IoDiscoverySnapshot {
+    let format = freemix.io.IoFormat {
+        kind: AUDIO_FORMAT_KIND,
+        width: 48_000u64,
+        height: 2u64,
+        rate_num: 48_000u64,
+        rate_den: 1u64,
+        pixel: 0u64,
+        scan: 0u64,
+    }
+    let source = freemix.io.IoSourceDescriptor {
+        id: 21u64,
+        device_id: 201u64,
+        stable_key: "sim.audio.0".clone(),
+        name: "Sim Microphone".clone(),
+        capabilities: freemix.io.IoEndpointCapabilities {
+            formats: [format],
+            clocks: [simulated_clock()],
+            memory_domains: [1u64],
+            transfer: freemix.io.IoTransferLimits.new(16u64, 4u64 * 1024u64 * 1024u64),
+        },
+        permission: .Granted,
+        driver: .Ready,
+    }
+    freemix.io.IoDiscoverySnapshot {
+        generation: 1u64,
+        sources: [source],
+        sinks: [],
+    }
+}
+
+pub fn capture_node_health_check(core: CaptureNodeCore) -> freemix.observability.HealthCheck {
+    let phase = core.phase
+    let check: freemix.observability.HealthCheck = match phase {
+        .Registered { session, generation } => {
+            let base = freemix.observability.HealthCheck.new("capture_node", true, true, .Healthy)
+            base.with_detail("registered session ${session} generation ${generation}")
+        }
+        .Stopped => {
+            let base = freemix.observability.HealthCheck.new("capture_node", true, false, .Degraded)
+            base.with_detail("stopped")
+        }
+        .LoggedOut => {
+            let base = freemix.observability.HealthCheck.new("capture_node", true, false, .Unknown)
+            base.with_detail("logged out")
+        }
+        .Connecting => {
+            let base = freemix.observability.HealthCheck.new("capture_node", true, false, .Degraded)
+            base.with_detail("connecting to broker")
+        }
+        .AwaitingRegister => {
+            let base = freemix.observability.HealthCheck.new("capture_node", true, false, .Degraded)
+            base.with_detail("awaiting broker registration")
+        }
+        .Backoff { attempt, .. } => {
+            let base = freemix.observability.HealthCheck.new("capture_node", true, false, .Degraded)
+            base.with_detail("reconnecting attempt ${attempt}")
+        }
+    }
+    check
+}
+
+pub fn publish_capture_node_telemetry(
+    core: CaptureNodeCore,
+    now_ms: u64,
+) -> () needs { freemix.observability.Telemetry } {
+    freemix.observability.Telemetry.record_health(capture_node_health_check(core))
+    let labels = freemix.observability.LabelSet.new()
+    let at_ns = now_ms.saturating_mul(1_000_000u64)
+    let gauge_subscribers = try {
+        freemix.observability.emit_gauge(
+            "capture_node.subscribers",
+            labels.clone(),
+            at_ns,
+            core.subscriber_total().to_f64(),
+        )?
+    } catch {
+        _ => ()
+    }
+    let _ = gauge_subscribers
+    let gauge_cameras = try {
+        freemix.observability.emit_gauge(
+            "capture_node.cameras",
+            labels.clone(),
+            at_ns,
+            core.cameras.len().to_f64(),
+        )?
+    } catch {
+        _ => ()
+    }
+    let _ = gauge_cameras
+    let frames = try {
+        freemix.observability.emit_counter(
+            "capture_node.frames_received",
+            labels.clone(),
+            at_ns,
+            core.stats.frames_received,
+        )?
+    } catch {
+        _ => ()
+    }
+    let _ = frames
+    let dropped = try {
+        freemix.observability.emit_counter(
+            "capture_node.frames_dropped_slow",
+            labels.clone(),
+            at_ns,
+            core.stats.frames_dropped_slow,
+        )?
+    } catch {
+        _ => ()
+    }
+    let _ = dropped
+}
+
+@derive(Eq, Show)
+pub struct SimSessionReport {
+    pub session_id: str
+    pub node_id: str
+    pub endpoint: str
+    pub protocol: str
+    pub broker: str
+    pub registered: bool
+    pub cameras: u64
+    pub subscriptions: u64
+    pub frames_captured: u64
+    pub frames_delivered: u64
+    pub frames_dropped: u64
+    pub heartbeats_sent: u64
+    pub broker_lines_sent: u64
+    pub reconnects: u64
+    pub healthy: bool
+    pub ready: bool
+    pub final_phase: str
+}
+
+pub fn format_sim_session_report(report: SimSessionReport) -> str {
+    let out = "freemix-capture-node simulation\n"
+    out.push("session=${report.session_id} node=${report.node_id} endpoint=${report.endpoint} protocol=${report.protocol} broker=${report.broker}\n")
+    out.push("registered=${report.registered} cameras=${report.cameras} subscriptions=${report.subscriptions}\n")
+    out.push("frames_captured=${report.frames_captured} frames_delivered=${report.frames_delivered} frames_dropped=${report.frames_dropped}\n")
+    out.push("heartbeats_sent=${report.heartbeats_sent} broker_lines_sent=${report.broker_lines_sent} reconnects=${report.reconnects}\n")
+    let health_label = if report.healthy { "healthy" } else { "degraded" }
+    out.push("health=${health_label} ready=${report.ready} final_phase=${report.final_phase}")
+    out
+}
+
+pub fn serve_summary_line(config: ServeConfig) -> str {
+    "capture broker configured for session `${config.session_id}` at `${config.endpoint}` (publication limit ${config.max_publications})"
+}
+
+pub fn serve_config_report(config: ServeConfig) -> str {
+    let out = serve_summary_line(config.clone())
+    out.push("\n")
+    out.push("node=${config.node_id} name='${config.node_name}' protocol=${config.protocol.token()} broker=${config.broker.label()} cameras=${config.cameras.len()} max-publications=${config.max_publications}")
+    out.push("\n")
+    let fmt_text = match config.format {
+        .Some(format) => format.token()
+        .None => {
+            let target = config.requested_target()
+            "${target.width}x${target.height}@${target.rate.num}/${target.rate.den}"
+        }
+    }
+    out.push("format=${fmt_text} audio-map=${config.audio_map.label()} audio-channels=${config.audio_channels} audio-gain-millidb=${config.audio_gain_millidb} audio-mute=${config.audio_mute}")
+    out.push("\n")
+    out.push("reconnect initial=${config.backoff.initial_ms} max=${config.backoff.maximum_ms} simulation=${config.wants_simulation()}")
+    out
+}
+
+priv fn count_broker_lines(effects: Vec<NodeEffect>) -> u64 {
+    let count: u64 = 0u64
+    for effect in effects {
+        match effect {
+            .SendBrokerLine { .. } => count += 1u64
+            _ => ()
+        }
+    }
+    count
+}
+
+priv fn count_frames_delivered(effects: Vec<NodeEffect>) -> u64 {
+    let count: u64 = 0u64
+    for effect in effects {
+        match effect {
+            .SendFrameTo { .. } => count += 1u64
+            _ => ()
+        }
+    }
+    count
+}
+
+pub fn simulate_capture_session(serve: ServeConfig) -> SimSessionReport fails { CaptureNodeError } {
+    let snapshot = simulated_capture_snapshot()
+    let selectors: Vec<CameraSelector> = if serve.cameras.len() == 0u64 {
+        [CameraSelector.Index { index: 0u64 }].to_vec()
+    } else {
+        serve.cameras.clone()
+    }
+    let target = serve.requested_target()
+    let assignments = match (try assign_cameras(snapshot, selectors, serve.format, target)) {
+        .Ok(value) => value
+        .Err(error) => fail CaptureNodeError.InvalidConfig { detail: error.message },
+    }
+    let sample_rate = 48_000u64
+    let block_frames = audio_frame_count(sample_rate, 20u64)
+    let audio = match (try AudioMixConfig.from_cli(
+        2u64,
+        serve.audio_channels,
+        block_frames,
+        sample_rate,
+        sample_rate,
+        serve.audio_map.clone(),
+        serve.audio_gain_millidb,
+        serve.audio_mute,
+        .EmitSilence,
+    )) {
+        .Ok(value) => value
+        .Err(error) => fail CaptureNodeError.InvalidConfig { detail: error.message },
+    }
+    let engine = EngineIdentity {
+        engine_id: "sim-engine".clone(),
+        state_epoch: 1u64,
+        log_id: "sim-log".clone(),
+    }
+    let config = CaptureNodeConfig.from_serve(serve.clone(), assignments, audio, engine)
+    let core = match (try CaptureNodeCore.new(config)) {
+        .Ok(value) => value
+        .Err(error) => fail error,
+    }
+    let broker_lines: u64 = 0u64
+    let start_effects = core.start(0u64)
+    broker_lines += count_broker_lines(start_effects)
+
+    let registered_line = match (try encode_broker_message(BrokerToNode.Registered {
+        session: 1u64,
+        generation: 1u64,
+        heartbeat_interval_ms: core.config.heartbeat_interval_ms,
+        heartbeat_timeout_ms: core.config.heartbeat_timeout_ms,
+    })) {
+        .Ok(line) => line
+        .Err(error) => fail CaptureNodeError.Wire(error),
+    }
+    let reg_effects = core.on_broker_line(registered_line, 10u64)
+    broker_lines += count_broker_lines(reg_effects)
+    let registered = core.phase is .Registered { .. }
+
+    let first_camera: Option<u64> = if core.cameras.len() > 0u64 {
+        .Some(core.cameras[0u64].camera_id)
+    } else {
+        .None
+    }
+    let .Some(camera_id) = first_camera else {
+        fail CaptureNodeError.InvalidConfig { detail: "simulation needs at least one camera" }
+    }
+    let subscribe_line = match (try encode_broker_message(BrokerToNode.Subscribe {
+        session: 1u64,
+        generation: 1u64,
+        subscriber_id: 7u64,
+        camera_id,
+        media: .Video,
+    })) {
+        .Ok(line) => line
+        .Err(error) => fail CaptureNodeError.Wire(error),
+    }
+    let sub_effects = core.on_broker_line(subscribe_line, 20u64)
+    broker_lines += count_broker_lines(sub_effects)
+    let subscriptions = core.subscriber_total()
+
+    let rate = core.cameras[0u64].format.rate
+    let frames_total = DEFAULT_CAMERA_SMOKE_FRAMES
+    let frames_captured = frames_total
+    let frames_delivered: u64 = 0u64
+    let sequence: u64 = 0u64
+    while sequence < frames_total {
+        let pts = rate.pts_ns(sequence)
+        let payload = simulated_frame_payload(camera_id, sequence)
+        let frame = CaptureFrame.video(sequence, pts, payload)
+        let frame_effects = core.on_camera_frame(camera_id, frame, 30u64 + sequence)
+        for effect in frame_effects {
+            match effect {
+                .SendFrameTo { subscriber_id, media, .. } => {
+                    frames_delivered += 1u64
+                    let drained = core.on_frame_sent(camera_id, subscriber_id, media)
+                    let _ = drained
+                }
+                _ => ()
+            }
+        }
+        sequence += 1u64
+    }
+
+    let heartbeat_effects = core.tick(1_010u64)
+    broker_lines += count_broker_lines(heartbeat_effects)
+    let stop_effects = core.stop(2_000u64)
+    broker_lines += count_broker_lines(stop_effects)
+
+    let phase = core.phase
+    let final_phase = match phase {
+        .Stopped => "stopped".clone(),
+        .LoggedOut => "logged_out".clone(),
+        .Connecting => "connecting".clone(),
+        .AwaitingRegister => "awaiting_register".clone(),
+        .Registered { .. } => "registered".clone(),
+        .Backoff { .. } => "backoff".clone(),
+    }
+    let health_check = capture_node_health_check(core)
+    SimSessionReport {
+        session_id: serve.session_id.clone(),
+        node_id: serve.node_id.clone(),
+        endpoint: serve.endpoint.clone(),
+        protocol: serve.protocol.token(),
+        broker: serve.broker.label(),
+        registered,
+        cameras: core.cameras.len(),
+        subscriptions,
+        frames_captured,
+        frames_delivered,
+        frames_dropped: core.stats.frames_dropped_slow,
+        heartbeats_sent: core.stats.heartbeats_sent,
+        broker_lines_sent: broker_lines,
+        reconnects: core.stats.reconnects,
+        healthy: registered && frames_delivered == frames_captured,
+        ready: health_check.ready,
+        final_phase,
+    }
+}
+
+pub fn publish_simulation_telemetry(
+    report: SimSessionReport,
+    now_ms: u64,
+) -> () needs { freemix.observability.Telemetry } {
+    let health = if report.registered && report.frames_delivered >= report.frames_captured {
+        freemix.observability.ComponentHealth.Healthy
+    } else {
+        freemix.observability.ComponentHealth.Degraded
+    }
+    let check = freemix.observability.HealthCheck.new("capture_node.sim", true, report.registered, health)
+        .with_detail("simulated frames delivered ${report.frames_delivered}/${report.frames_captured}")
+    freemix.observability.Telemetry.record_health(check)
+    let labels = freemix.observability.LabelSet.new()
+    let at_ns = now_ms.saturating_mul(1_000_000u64)
+    let frames = try {
+        freemix.observability.emit_counter(
+            "capture_node.sim.frames_delivered",
+            labels.clone(),
+            at_ns,
+            report.frames_delivered,
+        )?
+    } catch {
+        _ => ()
+    }
+    let _ = frames
+    let sessions = try {
+        freemix.observability.emit_counter(
+            "capture_node.sim.sessions",
+            labels.clone(),
+            at_ns,
+            1u64,
+        )?
+    } catch {
+        _ => ()
+    }
+    let _ = sessions
+}
+
+@derive(Eq, Show)
+pub struct CommandOutcome {
+    pub output: str
+    pub error: Option<str>
+    pub exit_code: u8
+}
+
+pub fn execute_command(
+    command: Command,
+    platform: str,
+    max_polls: u64,
+    now_ms: u64,
+) -> CommandOutcome needs { freemix.io.IoCapture, freemix.observability.Telemetry } {
+    match command {
+        .Help => CommandOutcome { output: help_text(), error: .None, exit_code: 0u8 },
+        .Version => CommandOutcome { output: version_text(), error: .None, exit_code: 0u8 },
+        .Cameras(config) => match (try camera_diagnostics(config, platform)) {
+            .Ok(report) => CommandOutcome { output: report, error: .None, exit_code: 0u8 },
+            .Err(error) => CommandOutcome { output: "".clone(), error: .Some(error.message), exit_code: 1u8 },
+        },
+        .CameraSmoke(config) => match (try camera_smoke(config, platform, max_polls)) {
+            .Ok(report) => CommandOutcome { output: report, error: .None, exit_code: 0u8 },
+            .Err(error) => CommandOutcome { output: "".clone(), error: .Some(error.message), exit_code: 1u8 },
+        },
+        .AudioInputs(config) => match (try audio_diagnostics(config, platform)) {
+            .Ok(report) => CommandOutcome { output: report, error: .None, exit_code: 0u8 },
+            .Err(error) => CommandOutcome { output: "".clone(), error: .Some(error.message), exit_code: 1u8 },
+        },
+        .AudioSmoke(config) => match (try audio_smoke(config, platform, max_polls)) {
+            .Ok(report) => CommandOutcome { output: report, error: .None, exit_code: 0u8 },
+            .Err(error) => CommandOutcome { output: "".clone(), error: .Some(error.message), exit_code: 1u8 },
+        },
+        .Serve(config) => {
+            if config.wants_simulation() {
+                match (try simulate_capture_session(config)) {
+                    .Ok(report) => {
+                        publish_simulation_telemetry(report.clone(), now_ms)
+                        CommandOutcome {
+                            output: format_sim_session_report(report),
+                            error: .None,
+                            exit_code: 0u8,
+                        }
+                    }
+                    .Err(error) => CommandOutcome { output: "".clone(), error: .Some(error.message()), exit_code: 1u8 },
+                }
+            } else {
+                let check = freemix.observability.HealthCheck.new("capture_node", true, true, .Healthy)
+                    .with_detail("configured")
+                freemix.observability.Telemetry.record_health(check)
+                CommandOutcome {
+                    output: serve_config_report(config),
+                    error: .None,
+                    exit_code: 0u8,
+                }
+            }
+        }
+    }
+}

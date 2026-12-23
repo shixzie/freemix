@@ -1,0 +1,500 @@
+namespace freemix.ui
+
+priv fn t_server_identity() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity {
+        engine_id: "eng".clone(),
+        project_id: "1".clone(),
+        state_epoch: 1,
+        log_id: "log".clone(),
+    }
+}
+
+priv fn t_health_message(sequence: u64, health: freemix.protocol.DaemonHealth) -> freemix.protocol.HealthStatusMessage {
+    freemix.protocol.HealthStatusMessage {
+        server: t_server_identity(),
+        sequence,
+        request_id: .None,
+        health: health.clone(),
+    }
+}
+
+priv fn t_alert(rule: freemix.protocol.HealthAlertRule, severity: freemix.protocol.HealthSeverity, since_ms: u64) -> freemix.protocol.HealthAlert {
+    freemix.protocol.HealthAlert {
+        rule,
+        severity,
+        since_ms,
+        value_milli: .None,
+        acknowledged_until_ms: .None,
+    }
+}
+
+test "connection card: wording, tone and last error rules" {
+    assert connection_card(.Ready, true, .None, .None) is .None
+    let sync = match connection_card(.Ready, false, .None, .None) {
+        .Some(c) => c,
+        .None => return
+    }
+    assert sync.title == "Synchronizing"
+    assert sync.tone is .Busy
+    let connecting = match connection_card(.Connecting, false, .None, .Some("tcp refused".clone())) {
+        .Some(c) => c,
+        .None => return
+    }
+    assert connecting.title == "Connecting"
+    assert connecting.last_error == .Some("tcp refused")
+    let waiting = match connection_card(.Backoff, false, .None, .None) {
+        .Some(c) => c,
+        .None => return
+    }
+    assert waiting.title == "Reconnecting"
+    assert waiting.detail == "Waiting before the next connection attempt…"
+    let retry = match connection_card(
+        .Backoff,
+        false,
+        .Some(ReconnectInfo.new(3, 2_450)),
+        .Some("TCP connect refused".clone()),
+    ) {
+        .Some(c) => c,
+        .None => return
+    }
+    assert retry.title == "Reconnecting"
+    assert retry.detail == "Connection lost · attempt 3 · retrying after 2.4 s"
+    assert retry.last_error == .Some("TCP connect refused")
+    assert retry.tone is .Busy
+    let disconnected = match connection_card(.Disconnected, false, .None, .None) {
+        .Some(c) => c,
+        .None => return
+    }
+    assert disconnected.tone is .Idle
+    assert disconnected.title == "Disconnected"
+    let failed = match connection_card(.Failed, false, .None, .Some("daemon exited".clone())) {
+        .Some(c) => c,
+        .None => return
+    }
+    assert failed.title == "Connection failed"
+    assert failed.detail == "daemon exited"
+    assert failed.last_error is .None
+    assert failed.tone is .Error
+    let mismatch = match connection_card(.ProtocolMismatch, false, .None, .None) {
+        .Some(c) => c,
+        .None => return
+    }
+    assert mismatch.title == "Protocol mismatch"
+    assert mismatch.tone is .Error
+}
+
+test "reconnect clock countdown, delay backoff and RTT buckets" {
+    let clock = ReconnectClock.new(2, 1_500)
+    assert clock.countdown_text() == "Waiting before the next connection attempt…"
+    let (clock, ready) = reconnect_clock_tick(clock, 500)
+    assert !ready
+    assert clock.remaining_ms == 1_000
+    let (clock, ready) = reconnect_clock_tick(clock, 1_000)
+    assert ready
+    assert clock.remaining_ms == 0
+    assert clock.countdown_text() == "Connection lost · attempt 2 · retrying after 1.5 s"
+    assert reconnect_delay_ms(1, 500, 8_000) == 500
+    assert reconnect_delay_ms(4, 500, 8_000) == 4_000
+    assert reconnect_delay_ms(9, 500, 8_000) == 8_000
+    assert rtt_bucket(.None) is .Unknown
+    assert rtt_bucket(.Some(20)) is .Excellent
+    assert rtt_bucket(.Some(80)) is .Good
+    assert rtt_bucket(.Some(200)) is .Fair
+    assert rtt_bucket(.Some(900)) is .Poor
+    assert RttBucket.Unknown.label() == "-- ms"
+    assert RttBucket.Poor.label() == "POOR"
+}
+
+test "health strip: reports, stale lamps, critical alert pinning and summary" {
+    let health = freemix.protocol.DaemonHealth {
+        uptime_ms: 10_000,
+        cpu_permille: .Some(800),
+        gpu_permille: .None,
+        alerts: [
+            t_alert(.CpuSaturated, .Warning, 9_900),
+            t_alert(.OutputFailed, .Critical, 9_950),
+        ],
+        notifications: [],
+        silences: [],
+    }
+    let model = health_strip_observe(HealthStripModel.new(), t_health_message(1, health), 1_000)
+    assert model.last_sequence == .Some(1)
+    assert !model.is_stale(3_000)
+    assert model.is_stale(6_001)
+    let alerts = model.active_alerts()
+    assert alerts.len() == 2
+    assert alerts[0].rule is .OutputFailed
+    assert alerts[1].rule is .CpuSaturated
+    let summary = model.summary()
+    assert summary.label == "2 ALERTS"
+    assert summary.tone is .Fault
+    let items = model.items(1_000)
+    assert items.len() == 3
+    assert items[0].label == "CPU 80%"
+    assert items[0].tone is .Fault
+    assert items[1].tone is .Idle
+    assert items[2].label == "2 ALERTS"
+    let stale_items = model.items(7_000)
+    assert stale_items[0].label == "CPU STALE"
+    assert stale_items[0].tone is .Pending
+    let duplicate = health_strip_observe(model.clone(), t_health_message(1, freemix.protocol.DaemonHealth {
+        uptime_ms: 10_000,
+        cpu_permille: .Some(800),
+        gpu_permille: .None,
+        alerts: [],
+        notifications: [],
+        silences: [],
+    }), 2_000)
+    assert duplicate.last_sequence == .Some(1)
+    assert duplicate.alerts.len() == 2
+}
+
+test "health alerts: critical dismissal refused, acknowledge expires, resolve clears" {
+    let health = freemix.protocol.DaemonHealth {
+        uptime_ms: 10_000,
+        cpu_permille: .Some(100),
+        gpu_permille: .Some(100),
+        alerts: [
+            t_alert(.CpuSaturated, .Warning, 100),
+            t_alert(.OutputFailed, .Critical, 200),
+        ],
+        notifications: [],
+        silences: [],
+    }
+    let model = health_strip_observe(HealthStripModel.new(), t_health_message(1, health), 0)
+    let (same, changed) = model.dismiss(.OutputFailed)
+    assert !changed
+    assert same.active_alerts().len() == 2
+    let (hidden, changed) = model.dismiss(.CpuSaturated)
+    assert changed
+    assert hidden.active_alerts().len() == 1
+    assert hidden.active_alerts()[0].rule is .OutputFailed
+    let acked = hidden.acknowledge(.OutputFailed, 500, 100)
+    assert acked.active_alerts()[0].acknowledged
+    assert acked.active_alerts()[0].acknowledged_until_ms == .Some(600)
+    let expired = acked.tick(600)
+    assert !expired.active_alerts()[0].acknowledged
+    assert expired.active_alerts()[0].acknowledged_until_ms is .None
+    // A new firing interval resets dismissal, while the same interval keeps it.
+    let next_report = freemix.protocol.DaemonHealth {
+        uptime_ms: 10_100,
+        cpu_permille: .Some(120),
+        gpu_permille: .Some(100),
+        alerts: [
+            t_alert(.CpuSaturated, .Warning, 100),
+            t_alert(.OutputFailed, .Critical, 9_100),
+        ],
+        notifications: [],
+        silences: [],
+    }
+    let observed = health_strip_observe(hidden.clone(), t_health_message(2, next_report), 100)
+    assert observed.alerts[0].dismissed
+    let obs_critical = observed.alerts[1]
+    assert !obs_critical.dismissed
+    let resolved = health_strip_observe(observed, t_health_message(3, freemix.protocol.DaemonHealth {
+        uptime_ms: 10_200,
+        cpu_permille: .Some(10),
+        gpu_permille: .Some(10),
+        alerts: [],
+        notifications: [],
+        silences: [],
+    }), 200)
+    assert resolved.alerts.len() == 0
+    let empty_summary = resolved.summary()
+    assert empty_summary.label == "NO ALERTS"
+    assert empty_summary.tone is .Ready
+}
+
+test "dock workspace: default layout validates, toggle, activate, move and reset" {
+    let ws = DockWorkspace.new_default()
+    assert dock_validate(ws.clone())
+    assert dock_is_visible(ws.clone(), .Preview)
+    assert dock_is_visible(ws.clone(), .Mixer)
+    assert dock_is_visible(ws.clone(), .Replay)
+    assert dock_panel_from_key("mixer") == .Some(.Mixer)
+    assert dock_panel_from_key("nope") is .None
+    // Default groups have valid active tabs.
+    let group = ws.groups[0].clone()
+    assert group.active_panel() == .Some(.Preview)
+    // Activating another tab in the same group updates active index.
+    let activated = match dock_activate_tab(ws.clone(), .Program) {
+        .Ok(w) => w,
+        .Err(_) => ws.clone(),
+    }
+    assert dock_validate(activated.clone())
+    let gi = dock_find_panel(activated.clone(), .Program) ?? (0, 0)
+    assert activated.groups[gi.0].active_panel() == .Some(.Program)
+    // Hiding a panel then reopening it restores it on its home side.
+    let hidden = dock_toggle_panel(ws.clone(), .Mixer)
+    assert !dock_is_visible(hidden.clone(), .Mixer)
+    assert dock_is_hidden(hidden.clone(), .Mixer)
+    assert dock_validate(hidden.clone())
+    assert dock_activate_tab(hidden.clone(), .Mixer) is .Err(.NotVisible)
+    let shown = dock_toggle_panel(hidden.clone(), .Mixer)
+    assert dock_is_visible(shown.clone(), .Mixer)
+    assert dock_validate(shown.clone())
+    // Moving a panel to another dock side creates or reuses that side's group.
+    let moved = match dock_move_panel(ws.clone(), .Mixer, .Right) {
+        .Ok(w) => w,
+        .Err(_) => ws.clone(),
+    }
+    assert dock_validate(moved.clone())
+    let loc = dock_find_panel(moved.clone(), .Mixer) ?? (0, 0)
+    assert moved.groups[loc.0].side is .Right
+    let reset = DockWorkspace.new_default()
+    assert dock_validate(reset)
+    // Normalizing an invalid active tab falls back to tab 0.
+    let groups = ws.groups.clone()
+    groups[0].active = 99
+    let broken = DockWorkspace { groups, ..ws.clone() }
+    assert !dock_validate(broken.clone())
+    let fixed = dock_normalize(broken)
+    assert dock_validate(fixed.clone())
+    assert fixed.groups[0].active == 0
+}
+
+test "selection: single, toggle, shift range, anchor and deterministic order" {
+    let order: Vec<freemix.types.InputId> = [
+        input_from_u64(5),
+        input_from_u64(2),
+        input_from_u64(8),
+        input_from_u64(1),
+        input_from_u64(9),
+    ]
+    let sel = selection_single(input_from_u64(5))
+    assert sel.anchor == .Some(input_from_u64(5))
+    assert selection_contains(sel.clone(), input_from_u64(5))
+    let toggled = selection_click(sel.clone(), input_from_u64(8), SelectionModifiers { shift: false, toggle: true }, order.clone())
+    assert toggled.ids.len() == 2
+    assert toggled.ids[0].value == 5 && toggled.ids[1].value == 8
+    let toggled_off = selection_click(toggled.clone(), input_from_u64(5), SelectionModifiers { shift: false, toggle: true }, order.clone())
+    assert toggled_off.ids.len() == 1
+    assert toggled_off.ids[0].value == 8
+    // Shift selects the range in visible order, then sorts IDs deterministically.
+    let range = selection_click(
+        sel.clone(),
+        input_from_u64(1),
+        SelectionModifiers { shift: true, toggle: false },
+        order.clone(),
+    )
+    assert range.ids.len() == 4
+    assert range.ids[0].value == 1
+    assert range.ids[1].value == 2
+    assert range.ids[2].value == 5
+    assert range.ids[3].value == 8
+    assert range.anchor == .Some(input_from_u64(5))
+    let range_toggle = selection_click(
+        sel.clone(),
+        input_from_u64(1),
+        SelectionModifiers { shift: true, toggle: true },
+        order,
+    )
+    assert range_toggle.ids.len() == 4
+    let plain = selection_click(range_toggle, input_from_u64(2), SelectionModifiers.none(), [])
+    assert plain.ids.len() == 1
+    assert plain.anchor == .Some(input_from_u64(2))
+}
+
+test "toast queue: dedup repeats within window, expiry, dismiss and severity capacity" {
+    let queue = ToastQueue.new()
+    let (queue, id1) = toast_push(queue, .Notice, "Saved".clone(), .None, 1_000)
+    assert id1 == .Some(1)
+    let (queue, id2) = toast_push(queue, .Notice, "Saved".clone(), .None, 2_000)
+    assert id2 == .Some(1)
+    assert queue.items.len() == 1
+    assert queue.items[0].repeat_count == 2
+    assert queue.items[0].expires_at_ms == 7_000
+    let ticked = toast_tick(queue.clone(), 7_000)
+    assert ticked.items.len() == 0
+    let (queue, id3) = toast_push(ticked, .Error, "Lost".clone(), .None, 100)
+    assert id3 == .Some(2)
+    let (queue, id4) = toast_push(queue, .Notice, "Info 1".clone(), .None, 100)
+    let (queue, id5) = toast_push(queue, .Notice, "Info 2".clone(), .None, 100)
+    let (queue, id6) = toast_push(queue, .Pending, "Pending".clone(), .None, 100)
+    assert id4 is .Some(_) && id5 is .Some(_) && id6 is .Some(_)
+    assert queue.items.len() == 4
+    // A new error evicts the oldest lowest-severity toast instead of itself.
+    let (queue, id_err) = toast_push(queue.clone(), .Error, "Second error".clone(), .None, 200)
+    assert id_err is .Some(_)
+    assert queue.items.len() == 4
+    let has_error = false
+    let has_info1 = false
+    for item in queue.items.clone() {
+        if item.message == "Second error" { has_error = true }
+        if item.message == "Info 1" { has_info1 = true }
+    }
+    assert has_error && !has_info1
+    // Equal-severity new toast evicts the oldest low-severity toast; a
+    // lower-severity toast is dropped when every visible toast outranks it.
+    let (queue, kept_new) = toast_push(queue.clone(), .Notice, "Too late".clone(), .None, 300)
+    assert kept_new is .Some(_)
+    assert queue.items.len() == 4
+    let (high, _) = toast_push(ToastQueue.new(), .Error, "E1".clone(), .None, 10)
+    let (high, _) = toast_push(high, .Error, "E2".clone(), .None, 10)
+    let (high, _) = toast_push(high, .Error, "E3".clone(), .None, 10)
+    let (high, _) = toast_push(high, .Error, "E4".clone(), .None, 10)
+    let (high, dropped) = toast_push(high, .Notice, "Dropped".clone(), .None, 20)
+    assert dropped is .None
+    assert high.items.len() == 4
+    let (dismissed, removed) = toast_dismiss(queue, 2)
+    assert removed
+    assert dismissed.items.len() == 3
+    let (upserted, keyed_id) = toast_upsert(dismissed, "recording", .Pending, "Starting".clone(), .None, 1_000)
+    let (upserted, keyed_id2) = toast_upsert(upserted, "recording", .Success, "Recording".clone(), .Some("detail".clone()), 2_000)
+    assert keyed_id == keyed_id2
+    assert upserted.items.len() == 4
+    let remaining = toast_remaining_ms(upserted.items[3].clone(), 2_500)
+    assert remaining == 4_500
+}
+
+test "shortcuts: chord parse/format, conflict detection and text focus suppression" {
+    let stroke = match parse_key_stroke("Ctrl+Shift+K") {
+        .Some(s) => s,
+        .None => return
+    }
+    assert stroke.key == "K" && stroke.ctrl && stroke.shift && !stroke.alt
+    assert format_key_stroke(stroke.clone()) == "Ctrl+Shift+K"
+    assert parse_key_stroke("Shift+Ctrl+K") is .None
+    assert parse_key_stroke("Ctrl++") is .None
+    let chord = match parse_key_chord("Ctrl+K, 1") {
+        .Some(c) => c,
+        .None => return
+    }
+    assert chord.then is .Some(_)
+    assert format_key_chord(chord.clone()) == "Ctrl+K, 1"
+    assert parse_key_chord("Ctrl+K, 1, 2") is .None
+    // Bindings: conflict within overlapping scopes; different panels do not clash.
+    let map = ShortcutMap.empty()
+    let cut_chord = match parse_key_chord("X") {
+        .Some(c) => c,
+        .None => return,
+    }
+    let map = match shortcut_bind(map, ShortcutBinding {
+        id: "cut".clone(),
+        chord: cut_chord.clone(),
+        scope: .Global,
+        label: "Cut".clone(),
+    }) {
+        .Ok(m) => m,
+        .Err(_) => ShortcutMap.empty(),
+    }
+    let conflict = shortcut_bind(map.clone(), ShortcutBinding {
+        id: "other".clone(),
+        chord: cut_chord.clone(),
+        scope: .Panel("preview".clone()),
+        label: "Other".clone(),
+    })
+    match conflict {
+        .Err(.Conflict { existing_id }) => assert existing_id == "cut",
+        _ => assert false,
+    }
+    let ctrl_k = match parse_key_chord("Ctrl+K") {
+        .Some(c) => c,
+        .None => return,
+    }
+    let map = match shortcut_bind(map, ShortcutBinding {
+        id: "mixer-k".clone(),
+        chord: ctrl_k.clone(),
+        scope: .Panel("mixer".clone()),
+        label: "Mixer K".clone(),
+    }) {
+        .Ok(m) => m,
+        .Err(_) => map.clone(),
+    }
+    let map = match shortcut_bind(map, ShortcutBinding {
+        id: "preview-k".clone(),
+        chord: ctrl_k.clone(),
+        scope: .Panel("preview".clone()),
+        label: "Preview K".clone(),
+    }) {
+        .Ok(m) => m,
+        .Err(_) => map.clone(),
+    }
+    // Single-letter shortcut is suppressed while a text field is focused.
+    let focused = ShortcutContext { editing_text: true, panel: .Some("preview".clone()) }
+    let resolved = match shortcut_resolve(map.clone(), cut_chord.clone(), focused.clone()) {
+        .Some(m) => m,
+        .None => return
+    };
+    assert resolved.id == "cut"
+    assert resolved.suppressed
+    assert resolved.reason == "text input is focused"
+    let unfocused = ShortcutContext { editing_text: false, panel: .Some("preview".clone()) }
+    let live = match shortcut_resolve(map.clone(), cut_chord.clone(), unfocused) {
+        .Some(m) => m,
+        .None => return
+    }
+    assert !live.suppressed
+    // Ctrl chords still fire while editing text.
+    let chord_focused = shortcut_resolve(map.clone(), ctrl_k.clone(), focused.clone())
+    match chord_focused {
+        .Some(m) => {
+            assert m.id == "preview-k"
+            assert !m.suppressed
+        }
+        .None => assert false,
+    }
+    // Same Ctrl+K works in the mixer panel context.
+    let mixer_ctx = ShortcutContext { editing_text: false, panel: .Some("mixer".clone()) }
+    match shortcut_resolve(map.clone(), ctrl_k.clone(), mixer_ctx) {
+        .Some(m) => assert m.id == "mixer-k",
+        .None => assert false,
+    }
+    // A WhenTextEditing binding is explicit and never suppressed.
+    let map_text = match shortcut_bind(map.clone(), ShortcutBinding {
+        id: "text-accept".clone(),
+        chord: cut_chord.clone(),
+        scope: .WhenTextEditing,
+        label: "Accept".clone(),
+    }) {
+        .Ok(m) => m,
+        .Err(_) => map.clone(),
+    }
+    // Rebinding the existing id replaces it.
+    let rebound = match shortcut_bind(map_text, ShortcutBinding {
+        id: "cut".clone(),
+        chord: match parse_key_chord("Z") { .Some(c) => c, .None => cut_chord.clone() },
+        scope: .Global,
+        label: "Undo".clone(),
+    }) {
+        .Ok(m) => m,
+        .Err(_) => map.clone(),
+    };
+    let z = match parse_key_chord("Z") { .Some(c) => c, .None => cut_chord.clone() }
+    let z_resolved = shortcut_resolve(rebound.clone(), z, unfocused)
+    match z_resolved {
+        .Some(m) => {
+            assert m.id == "cut"
+            assert !m.suppressed
+        }
+        .None => assert false,
+    }
+    let removed = shortcut_unbind(rebound, "cut".clone())
+    assert shortcut_resolve(
+        removed,
+        match parse_key_chord("Z") { .Some(c) => c, .None => cut_chord.clone() },
+        ShortcutContext { editing_text: false, panel: .None },
+    ) is .None
+}
+
+test "appearance scale clamps, parses, steps presets and exposes theme tokens" {
+    let appearance = UiAppearance.default()
+    assert appearance.ui_scale_percent == 100
+    assert appearance.with_scale(40).ui_scale_percent == 90
+    assert appearance.with_scale(400).ui_scale_percent == 150
+    assert parse_ui_scale_value("125") == .Some(125)
+    assert parse_ui_scale_value(" 110% ") == .Some(110)
+    assert parse_ui_scale_value("big") is .None
+    assert parse_high_contrast_value("on") == .Some(true)
+    assert parse_high_contrast_value("off") == .Some(false)
+    assert parse_high_contrast_value("maybe") is .None
+    assert appearance.stepped_scale(true) == 110
+    assert appearance.stepped_scale(false) == 90
+    assert appearance.with_scale(150).stepped_scale(true) == 150
+    assert (appearance.with_scale(125).zoom_factor() - 1.25).abs() < 1.0e-9
+    let standard = theme_tokens(false)
+    let contrast = theme_tokens(true)
+    assert standard != contrast
+    assert contrast.background.r < standard.background.r
+    assert contrast.text.r == 255
+}

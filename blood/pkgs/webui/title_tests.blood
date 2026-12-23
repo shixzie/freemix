@@ -1,0 +1,607 @@
+namespace freemix.webui
+
+priv fn ti_input(value: u64) -> freemix.types.InputId {
+    freemix.types.InputId { value }
+}
+
+priv fn ti_field(value: u64) -> TitleFieldId {
+    TitleFieldId { value }
+}
+
+priv fn ti_text(value: str) -> TitleFieldValue {
+    TitleFieldValue.Text { value: value.clone() }
+}
+
+priv fn ti_snapshot(rev: u64, values: Vec<str>) -> TitleSnapshot {
+    let fields: Vec<ExposedField> = []
+    for i in 0..values.len() {
+        fields.push(ExposedField {
+            id: ti_field(i + 1),
+            name: "Field ${i + 1}",
+            value: ti_text(values[i].clone()),
+            revision: 0,
+        })
+    }
+    TitleSnapshot {
+        title: ti_input(3),
+        name: "Lower third",
+        revision: rev,
+        on_air: false,
+        fields,
+    }
+}
+
+priv fn ti_new_editor(rev: u64, values: Vec<str>) -> TitleEditor {
+    let editor = TitleEditor.new(TitleAccess.new(true, true, true))
+    let _ = TitleEditor.observe(mut editor, ti_snapshot(rev, values))
+    editor
+}
+
+priv fn ti_view(editor: TitleEditor) -> TitleEditorPresentation {
+    match TitleEditor.presentation(editor, ti_input(3)) {
+        .Ok(view) => view,
+        .Err(_) => TitleEditorPresentation {
+            title: ti_input(3),
+            name: "",
+            on_air: false,
+            live_revision: 0,
+            base_revision: 0,
+            dirty: false,
+            stale: false,
+            pending: false,
+            previewed: false,
+            can_edit: false,
+            take_channel: 1,
+            fields: [],
+            operations: [],
+            notice: .None,
+        },
+    }
+}
+
+priv fn ti_field_view(editor: TitleEditor, id: u64) -> FieldPresentation {
+    let view = ti_view(editor)
+    for field in view.fields {
+        if field.id == ti_field(id) { return field.clone() }
+    }
+    FieldPresentation {
+        id: ti_field(id),
+        name: "",
+        field_type: .Text,
+        live_value: .None,
+        input: "",
+        error: .None,
+        dirty: false,
+        changed_upstream: false,
+        conflict: .None,
+    }
+}
+
+priv fn ti_preview_blocked(got: Result<TitlePreview, TitleEditorError>, want: TitleBlocked) -> bool {
+    match got {
+        .Err(.Blocked { reason }) => reason == want,
+        _ => false,
+    }
+}
+
+priv fn ti_snapshot_error_is(got: Result<(), SnapshotError>, want: SnapshotError) -> bool {
+    match got {
+        .Err(error) => error == want,
+        .Ok(_) => false,
+    }
+}
+
+priv fn ti_blocked_is(got: Result<(), TitleEditorError>, want: TitleBlocked) -> bool {
+    match got {
+        .Err(.Blocked { reason }) => reason == want,
+        _ => false,
+    }
+}
+
+priv fn ti_error_is(got: Result<(), TitleEditorError>, want: TitleEditorError) -> bool {
+    match got {
+        .Err(error) => error == want,
+        .Ok(_) => false,
+    }
+}
+
+priv fn ti_ok(got: Result<(), TitleEditorError>) -> bool {
+    match got {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn ti_blocked_reason(editor: TitleEditor, title: freemix.types.InputId, op: TitleOperation) -> Option<TitleBlocked> {
+    match TitleEditor.check(editor, title, op) {
+        .Err(.Blocked { reason }) => .Some(reason),
+        _ => .None,
+    }
+}
+
+test "title field parsing and formatting cover every type" {
+    assert parse_field_input(.Text, "Hello") == .Ok(ti_text("Hello"))
+    assert parse_field_input(.Text, std.text.repeat("a", 4_096)) == .Ok(TitleFieldValue.Text { value: std.text.repeat("a", 4_096) })
+    let too_long = parse_field_input(.Text, std.text.repeat("a", 4_097))
+    assert too_long == .Err(.TextTooLong { max_chars: 4_096 })
+    assert FieldError.message(.TextTooLong { max_chars: 4_096 }) == "text is longer than 4096 characters"
+    assert parse_field_input(.Number, "  -42 ") == .Ok(.Number { value: -42 })
+    assert parse_field_input(.Number, "12x") == .Err(.InvalidNumber)
+    assert FieldError.message(.InvalidNumber) == "enter a whole number"
+    assert parse_field_input(.Number, "9223372036854775808") == .Err(.InvalidNumber)
+    let color = parse_field_input(.Color, " #ff00aa ")
+    assert color == .Ok(.Color { red: 255, green: 0, blue: 170, alpha: 255 })
+    let with_alpha = parse_field_input(.Color, "#11223344")
+    assert with_alpha == .Ok(.Color { red: 17, green: 34, blue: 51, alpha: 68 })
+    assert parse_field_input(.Color, "#fff") == .Err(.InvalidColor)
+    assert parse_field_input(.Color, "#gggggg") == .Err(.InvalidColor)
+    assert parse_field_input(.Color, "112233") == .Err(.InvalidColor)
+    assert parse_field_input(.Image, "  asset://img  ") == .Ok(.Image { asset_uri: "asset://img".clone() })
+    assert parse_field_input(.Image, "   ") == .Err(.EmptyImageAsset)
+    assert parse_field_input(.Image, std.text.repeat("a", 1_025)) == .Err(.ImageAssetTooLong { max_chars: 1_024 })
+    assert format_field_value(ti_text("abc")) == "abc"
+    assert format_field_value(.Number { value: -42 }) == "-42"
+    assert format_field_value(.Image { asset_uri: "asset://img" }) == "asset://img"
+    assert format_field_value(.Color { red: 255, green: 0, blue: 170, alpha: 255 }) == "#FF00AAFF"
+    assert format_field_value(.Color { red: 17, green: 34, blue: 51, alpha: 68 }) == "#11223344"
+    assert TitleFieldValue.field_type(ti_text("x")) == .Text
+    assert TitleFieldValue.field_type(.Number { value: 1 }) == .Number
+    assert TitleFieldValue.field_type(.Color { red: 0, green: 0, blue: 0, alpha: 0 }) == .Color
+    assert TitleFieldValue.field_type(.Image { asset_uri: "x" }) == .Image
+    assert TitleFieldValue.content_bytes(ti_text("abc")) == 3
+    assert TitleFieldValue.content_bytes(.Number { value: 1 }) == 0
+    assert FieldError.message(.FieldRemoved) == "field was removed from the title"
+}
+
+test "title snapshots validate bounds and duplicates" {
+    let snapshot = ti_snapshot(1, ["Ana", "x"])
+    assert snapshot.validate().is_ok()
+    assert snapshot.field(ti_field(1)).is_some()
+    assert snapshot.field(ti_field(9)) == .None
+    let underscored = TitleSnapshot { name: std.text.repeat("a", 256), ..snapshot.clone() }
+    assert underscored.validate().is_ok()
+    let long_name = TitleSnapshot { name: std.text.repeat("a", 257), ..snapshot.clone() }
+    assert ti_snapshot_error_is(long_name.validate(), .NameTooLong)
+    assert SnapshotError.message(.NameTooLong) == "name exceeds 256 chars"
+    let duplicate = TitleSnapshot {
+        fields: [
+            ExposedField { id: ti_field(1), name: "A", value: ti_text("a"), revision: 0 },
+            ExposedField { id: ti_field(1), name: "B", value: ti_text("b"), revision: 0 },
+        ],
+        ..snapshot.clone()
+    }
+    assert ti_snapshot_error_is(duplicate.validate(), .DuplicateField { field: ti_field(1) })
+    let many: Vec<ExposedField> = []
+    for i in 0..129 {
+        many.push(ExposedField { id: ti_field(i + 1), name: "F", value: ti_text("x"), revision: 0 })
+    }
+    let too_many = TitleSnapshot { fields: many, ..snapshot.clone() }
+    assert ti_snapshot_error_is(too_many.validate(), .TooManyFields)
+    let status = TitleStatus {
+        input: ti_input(3),
+        name: "Lower third",
+        complete: false,
+        field_revision: 1,
+        fields: [],
+    }
+    assert TitleSnapshot.from_status(status.clone(), false) == .None
+    let complete = TitleStatus { complete: true, ..status }
+    assert TitleSnapshot.from_status(complete, true).is_some()
+    let manager = TitleEditor.default()
+    let observes: u64 = 0
+    for i in 1..=256 {
+        let snap = TitleSnapshot { title: ti_input(i), ..snapshot.clone() }
+        let _ = TitleEditor.observe(mut manager, snap)
+        observes += 1
+    }
+    assert observes == 256
+    let overflow = TitleSnapshot { title: ti_input(300), ..snapshot }
+    assert ti_snapshot_error_is(TitleEditor.observe(mut manager, overflow), .TooManyTitles)
+    assert SnapshotError.message(.TooManyTitles) == "more than 256 titles"
+}
+
+test "title editor drafts, preview arming, and basic gating" {
+    let editor = ti_new_editor(1, ["Ana", "x"])
+    let base_snapshot = ti_snapshot(1, ["Ana", "4"])
+    base_snapshot.fields[1].value = .Number { value: 4 }
+    let _ = TitleEditor.discard_all(mut editor, ti_input(3))
+    let _ = TitleEditor.observe(mut editor, base_snapshot)
+    let view = ti_view(editor)
+    assert view.live_revision == 1 && view.base_revision == 1
+    assert !view.dirty && !view.stale && !view.pending && !view.previewed
+    assert view.fields.len() == 2
+    assert TitleEditor.set_input(mut editor, ti_input(3), ti_field(1), "Bea").is_ok()
+    let edited = ti_view(editor)
+    assert edited.dirty
+    let first = ti_field_view(editor, 1)
+    assert first.dirty && first.input == "Bea" && first.error == .None
+    assert first.changed_upstream == false
+    assert TitleEditor.set_input(mut editor, ti_input(3), ti_field(1), "Ana").is_ok()
+    assert !ti_view(editor).dirty
+    assert TitleEditor.set_input(mut editor, ti_input(3), ti_field(2), "abc").is_ok()
+    let bad = ti_field_view(editor, 2)
+    assert bad.error == .Some(.InvalidNumber)
+    assert ti_blocked_is(TitleEditor.check(editor, ti_input(3), .Save), .InvalidDraft)
+    assert ti_preview_blocked(TitleEditor.preview(mut editor, ti_input(3)), .InvalidDraft)
+    let _ = TitleEditor.discard_field(mut editor, ti_input(3), ti_field(2))
+    assert !ti_view(editor).dirty
+    let wrong_type = TitleEditor.set_value(mut editor, ti_input(3), ti_field(1), .Number { value: 9 })
+    assert wrong_type.is_ok()
+    let mismatched = ti_field_view(editor, 1)
+    assert mismatched.error == .Some(.TypeMismatch { expected: .Text, actual: .Number })
+    assert FieldError.message(.TypeMismatch { expected: .Text, actual: .Number }) == "field type does not match its value"
+    let _ = TitleEditor.discard_all(mut editor, ti_input(3))
+    assert !ti_view(editor).dirty
+    assert TitleEditor.set_input(mut editor, ti_input(3), ti_field(1), "Bea").is_ok()
+    let preview = match TitleEditor.preview(mut editor, ti_input(3)) {
+        .Ok(preview) => preview,
+        .Err(_) => TitlePreview { title: ti_input(3), base_revision: 0, fields: [] },
+    }
+    assert preview.title == ti_input(3)
+    assert preview.base_revision == 1
+    assert preview.fields.len() == 2
+    assert preview.fields[0].source == .Draft && preview.fields[0].value == ti_text("Bea")
+    assert preview.fields[1].source == .Live && preview.fields[1].value == .Number { value: 4 }
+    assert ti_view(editor).previewed
+    assert TitleEditor.set_input(mut editor, ti_input(3), ti_field(1), "Cara").is_ok()
+    assert !ti_view(editor).previewed
+    assert ti_blocked_is(TitleEditor.check(editor, ti_input(3), .Take), .NotPreviewed)
+    let _ = TitleEditor.preview(mut editor, ti_input(3))
+    assert ti_blocked_reason(editor, ti_input(3), .Save) == .None
+    let command = match TitleEditor.request(mut editor, ti_input(3), .Save) {
+        .Ok(command) => command,
+        .Err(_) => TitleCommand { request: 0, title: ti_input(1), body: .OffAir },
+    }
+    assert command.request == 1
+    assert command.title == ti_input(3)
+    assert command.body == .Save { base_revision: 1, fields: [TitleFieldUpdate { field: ti_field(1), value: ti_text("Cara") }] }
+    assert ti_view(editor).pending
+    assert ti_blocked_reason(editor, ti_input(3), .Save) == .Some(.Pending)
+    assert TitleEditor.abandon(mut editor, command.request)
+    assert !ti_view(editor).pending
+    let _ = TitleEditor.request(mut editor, ti_input(3), .Save)
+    assert TitleEditor.abandon_all(mut editor) == 1
+    assert TitleEditor.abandon_all(mut editor) == 0
+    assert TitleEditor.set_input(mut editor, ti_input(99), ti_field(1), "x").is_err()
+    let unknown_field = TitleEditor.set_input(mut editor, ti_input(3), ti_field(99), "x")
+    assert ti_error_is(unknown_field, .UnknownField { field: ti_field(99) })
+    assert ti_error_is(TitleEditor.set_take_channel(mut editor, ti_input(3), 0), .InvalidTakeChannel { channel: 0 })
+    assert ti_error_is(TitleEditor.set_take_channel(mut editor, ti_input(3), 9), .InvalidTakeChannel { channel: 9 })
+    assert TitleEditor.set_take_channel(mut editor, ti_input(3), 3).is_ok()
+    assert TitleEditor.take_channel(editor, ti_input(3)) == .Ok(3)
+    assert TitleEditor.remove(mut editor, ti_input(99)) == false
+    assert TitleEditor.remove(mut editor, ti_input(3))
+}
+
+test "title operations gate on permissions, air state, changes, and preview" {
+    let editor = ti_new_editor(1, ["Ana", "x"])
+    let bare = editor_without_edit()
+    assert ti_blocked_is(TitleEditor.set_input(mut bare, ti_input(3), ti_field(1), "Bea"), .NotPermitted)
+    assert TitleEditor.set_input(mut editor, ti_input(3), ti_field(1), "Bea").is_ok()
+    let command = match TitleEditor.request(mut editor, ti_input(3), .Save) {
+        .Ok(command) => command,
+        .Err(_) => TitleCommand { request: 0, title: ti_input(1), body: .OffAir },
+    }
+    assert TitleEditor.abandon(mut editor, command.request)
+    let no_changes = ti_new_editor(1, ["Ana", "x"])
+    assert ti_blocked_is(TitleEditor.check(no_changes, ti_input(3), .Save), .NoChanges)
+    assert ti_blocked_is(TitleEditor.check(no_changes, ti_input(3), .Update), .OffAir)
+    assert ti_blocked_is(TitleEditor.check(no_changes, ti_input(3), .OffAir), .OffAir)
+    assert ti_blocked_is(TitleEditor.check(no_changes, ti_input(3), .Take), .NotPreviewed)
+
+    let disconnected = TitleEditor.new(TitleAccess.from_permissions(false, .Some(Session.new(.Operator, ["edit_project", "transition"]))))
+    let _ = TitleEditor.observe(mut disconnected, ti_snapshot(1, ["Ana", "x"]))
+    assert ti_blocked_is(TitleEditor.check(disconnected, ti_input(3), .Save), .NotReady)
+    assert TitleEditor.set_input(mut disconnected, ti_input(3), ti_field(1), "Bea").is_ok()
+
+    let no_edit = TitleEditor.new(TitleAccess.new(true, false, true))
+    let _ = TitleEditor.observe(mut no_edit, ti_snapshot(1, ["Ana", "x"]))
+    assert ti_blocked_is(TitleEditor.set_input(mut no_edit, ti_input(3), ti_field(1), "Bea"), .NotPermitted)
+    assert TitleAccess.from_permissions(true, .None) == TitleAccess.new(true, false, false)
+    assert TitleAccess.from_permissions(true, .Some(Session.new(.Operator, ["edit_project", "transition"])))
+        == TitleAccess.new(true, true, true)
+    let access = title_access(.Ready, .Some(Session.new(.Operator, ["edit_project", "transition"])))
+    assert access.ready && access.can_edit() && access.can_air()
+    let offline_access = title_access(.Connecting, .Some(Session.new(.Operator, ["edit_project"])))
+    assert !offline_access.is_ready() && offline_access.can_edit() && !offline_access.can_air()
+
+    let mut_on_air = ti_new_editor(1, ["Ana", "x"])
+    let on_air_snapshot = TitleSnapshot { on_air: true, ..ti_snapshot(1, ["Ana", "x"]) }
+    let _ = TitleEditor.observe(mut mut_on_air, on_air_snapshot)
+    assert ti_blocked_is(TitleEditor.check(mut_on_air, ti_input(3), .Save), .OnAir)
+    assert ti_blocked_is(TitleEditor.check(mut_on_air, ti_input(3), .Take), .OnAir)
+    assert ti_blocked_is(TitleEditor.check(mut_on_air, ti_input(3), .Update), .NoChanges)
+    let off_air_result = TitleEditor.check(mut_on_air, ti_input(3), .OffAir)
+    assert off_air_result.is_ok()
+
+    let no_air = TitleEditor.new(TitleAccess.new(true, true, false))
+    let _ = TitleEditor.observe(mut no_air, ti_snapshot(1, ["Ana", "x"]))
+    let _ = TitleEditor.set_input(mut no_air, ti_input(3), ti_field(1), "Bea")
+    let _ = TitleEditor.preview(mut no_air, ti_input(3))
+    assert ti_blocked_is(TitleEditor.check(no_air, ti_input(3), .Take), .NotPermitted)
+    assert ti_blocked_is(TitleEditor.check(no_air, ti_input(3), .OffAir), .NotPermitted)
+    let no_edit_take = TitleEditor.new(TitleAccess.new(true, true, true))
+    let _ = TitleEditor.observe(mut no_edit_take, ti_snapshot(1, ["Ana", "x"]))
+    let _ = TitleEditor.set_input(mut no_edit_take, ti_input(3), ti_field(1), "Bea")
+    TitleEditor.set_access(mut no_edit_take, TitleAccess.new(true, false, true))
+    assert ti_blocked_is(TitleEditor.check(no_edit_take, ti_input(3), .Take), .NotPermitted)
+    assert TitleBlocked.message(.Stale) == "title changed on the server; rebase or discard your edits"
+}
+
+priv fn editor_without_edit() -> TitleEditor {
+    let editor = TitleEditor.new(TitleAccess.new(true, false, true))
+    let _ = TitleEditor.observe(mut editor, ti_snapshot(1, ["Ana", "x"]))
+    editor
+}
+
+test "title content bound counts text and image bytes" {
+    let editor = ti_new_editor(1, ["Ana", "x"])
+    let wide = std.text.repeat("😀", 3_000)
+    assert TitleEditor.set_input(mut editor, ti_input(3), ti_field(1), wide).is_ok()
+    assert ti_field_view(editor, 1).error == .None
+    assert ti_blocked_reason(editor, ti_input(3), .Save) == .None
+    let _ = TitleEditor.set_input(mut editor, ti_input(3), ti_field(2), std.text.repeat("a", 289))
+    assert ti_blocked_reason(editor, ti_input(3), .Save) == .Some(.ContentTooLarge)
+    assert TitleEditor.preview(mut editor, ti_input(3)).is_ok()
+    let _ = TitleEditor.set_input(mut editor, ti_input(3), ti_field(2), std.text.repeat("a", 288))
+    assert ti_blocked_reason(editor, ti_input(3), .Save) == .None
+}
+
+test "title conflicts, rebase, discard, remote updates, and removed fields" {
+    let editor = ti_new_editor(1, ["Ana", "x"])
+    let _ = TitleEditor.set_input(mut editor, ti_input(3), ti_field(1), "Bea")
+    let _ = TitleEditor.observe(mut editor, ti_snapshot(2, ["Cy", "x"]))
+    let stale_view = ti_view(editor)
+    assert stale_view.stale
+    assert ti_blocked_reason(editor, ti_input(3), .Save) == .Some(.Stale)
+    let conflicted = ti_field_view(editor, 1)
+    assert conflicted.dirty
+    assert conflicted.conflict == .Some(FieldConflict { base: ti_text("Ana"), theirs: .Some(ti_text("Cy")) })
+    assert TitleEditor.rebase(mut editor, ti_input(3)).is_ok()
+    let rebased = ti_view(editor)
+    assert !rebased.stale
+    assert rebased.base_revision == 2
+    let command = match TitleEditor.request(mut editor, ti_input(3), .Save) {
+        .Ok(command) => command,
+        .Err(_) => TitleCommand { request: 0, title: ti_input(1), body: .OffAir },
+    }
+    assert command.body == .Save { base_revision: 2, fields: [TitleFieldUpdate { field: ti_field(1), value: ti_text("Bea") }] }
+    let _ = TitleEditor.abandon(mut editor, command.request)
+
+    let non_conflict = ti_new_editor(1, ["Ana", "x"])
+    let _ = TitleEditor.set_input(mut non_conflict, ti_input(3), ti_field(1), "Bea")
+    let _ = TitleEditor.observe(mut non_conflict, ti_snapshot(2, ["Ana", "y"]))
+    let caught_up = ti_view(non_conflict)
+    assert !caught_up.stale
+    assert caught_up.base_revision == 2
+    assert ti_field_view(non_conflict, 1).dirty
+    assert !ti_field_view(non_conflict, 2).changed_upstream
+    assert ti_field_view(non_conflict, 2).input == "y"
+
+    let ignored = ti_new_editor(5, ["Ana", "x"])
+    let _ = TitleEditor.observe(mut ignored, ti_snapshot(4, ["Old", "x"]))
+    assert ti_view(ignored).live_revision == 5
+
+    let discarded = ti_new_editor(1, ["Ana", "x"])
+    let _ = TitleEditor.set_input(mut discarded, ti_input(3), ti_field(1), "Bea")
+    let _ = TitleEditor.observe(mut discarded, ti_snapshot(2, ["Cy", "x"]))
+    assert ti_view(discarded).stale
+    assert TitleEditor.discard_field(mut discarded, ti_input(3), ti_field(1)).is_ok()
+    let cleared = ti_view(discarded)
+    assert !cleared.dirty && !cleared.stale
+    assert cleared.base_revision == 2
+    assert ti_field_view(discarded, 1).input == "Cy"
+    let _ = TitleEditor.set_input(mut discarded, ti_input(3), ti_field(1), "Dea")
+    let _ = TitleEditor.discard_all(mut discarded, ti_input(3))
+    assert !ti_view(discarded).dirty
+
+    let removed = ti_new_editor(1, ["Ana", "x"])
+    let _ = TitleEditor.set_input(mut removed, ti_input(3), ti_field(1), "Bea")
+    let without_first = TitleSnapshot {
+        revision: 2,
+        fields: [ExposedField { id: ti_field(2), name: "Field 2", value: ti_text("x"), revision: 1 }],
+        ..ti_snapshot(2, ["Ana", "x"])
+    }
+    let _ = TitleEditor.observe(mut removed, without_first)
+    assert ti_view(removed).stale
+    let removed_field = ti_field_view(removed, 1)
+    assert removed_field.dirty
+    assert removed_field.live_value == .None
+    assert removed_field.error == .None
+    assert removed_field.conflict == .Some(FieldConflict { base: ti_text("Ana"), theirs: .None })
+    let _ = TitleEditor.rebase(mut removed, ti_input(3))
+    assert ti_field_view(removed, 1).error == .Some(.FieldRemoved)
+    let _ = TitleEditor.discard_field(mut removed, ti_input(3), ti_field(1))
+    assert !ti_view(removed).dirty
+}
+
+test "title reply reconciliation keeps drafts, clears applied values, and notices conflicts" {
+    let editor = ti_new_editor(1, ["Ana", "x"])
+    let _ = TitleEditor.set_input(mut editor, ti_input(3), ti_field(1), "Bea")
+    let command = match TitleEditor.request(mut editor, ti_input(3), .Save) {
+        .Ok(command) => command,
+        .Err(_) => TitleCommand { request: 0, title: ti_input(1), body: .OffAir },
+    }
+    let _ = TitleEditor.set_input(mut editor, ti_input(3), ti_field(2), "y")
+    let reply = TitleReply.Applied {
+        request: command.request,
+        snapshot: ti_snapshot(3, ["Bea", "z"]),
+    }
+    let outcome = match TitleEditor.apply_reply(mut editor, reply) {
+        .Ok(outcome) => outcome,
+        .Err(_) => ReplyOutcome.Conflict,
+    }
+    assert outcome == .Applied { operation: .Save }
+    let view = ti_view(editor)
+    assert view.stale
+    assert !ti_field_view(editor, 1).dirty
+    let typed = ti_field_view(editor, 2)
+    assert typed.dirty
+    assert typed.conflict == .Some(FieldConflict { base: ti_text("x"), theirs: .Some(ti_text("z")) })
+    assert ti_blocked_reason(editor, ti_input(3), .Save) == .Some(.Stale)
+    let unexpected = TitleEditor.apply_reply(
+        mut editor,
+        TitleReply.Conflict { request: command.request, current: ti_snapshot(3, ["Bea", "z"]) },
+    )
+    let is_unexpected = match unexpected {
+        .Err(error) => error.request == command.request,
+        .Ok(_) => false,
+    }
+    assert is_unexpected
+
+    let overwritten = ti_new_editor(1, ["Ana", "x"])
+    let _ = TitleEditor.set_input(mut overwritten, ti_input(3), ti_field(1), "Bea")
+    let command = match TitleEditor.request(mut overwritten, ti_input(3), .Save) {
+        .Ok(command) => command,
+        .Err(_) => TitleCommand { request: 0, title: ti_input(1), body: .OffAir },
+    }
+    let _ = TitleEditor.apply_reply(
+        mut overwritten,
+        TitleReply.Applied { request: command.request, snapshot: ti_snapshot(3, ["Cy", "x"]) },
+    )
+    let view = ti_view(overwritten)
+    assert !view.dirty && !view.stale
+    assert view.base_revision == 3
+    assert ti_field_view(overwritten, 1).input == "Cy"
+
+    let later = ti_new_editor(1, ["Ana", "x"])
+    let _ = TitleEditor.set_input(mut later, ti_input(3), ti_field(1), "Bea")
+    let command = match TitleEditor.request(mut later, ti_input(3), .Save) {
+        .Ok(command) => command,
+        .Err(_) => TitleCommand { request: 0, title: ti_input(1), body: .OffAir },
+    }
+    let _ = TitleEditor.set_input(mut later, ti_input(3), ti_field(2), "typed")
+    let _ = TitleEditor.apply_reply(
+        mut later,
+        TitleReply.Applied { request: command.request, snapshot: ti_snapshot(2, ["Bea", "x"]) },
+    )
+    assert !ti_field_view(later, 1).dirty
+    assert ti_field_view(later, 2).dirty
+    assert ti_field_view(later, 2).input == "typed"
+    assert ti_view(later).base_revision == 2
+
+    let conflicted = ti_new_editor(1, ["Ana", "x"])
+    let _ = TitleEditor.set_input(mut conflicted, ti_input(3), ti_field(1), "Bea")
+    let command = match TitleEditor.request(mut conflicted, ti_input(3), .Save) {
+        .Ok(command) => command,
+        .Err(_) => TitleCommand { request: 0, title: ti_input(1), body: .OffAir },
+    }
+    let outcome = match TitleEditor.apply_reply(
+        mut conflicted,
+        TitleReply.Conflict { request: command.request, current: ti_snapshot(2, ["Cy", "x"]) },
+    ) {
+        .Ok(outcome) => outcome,
+        .Err(_) => ReplyOutcome.Conflict,
+    }
+    assert outcome == .Conflict
+    assert ti_view(conflicted).notice == .Some(.Conflict)
+    assert ti_view(conflicted).stale
+    assert ti_field_view(conflicted, 1).dirty
+
+    let rejected = ti_new_editor(1, ["Ana", "x"])
+    let _ = TitleEditor.set_input(mut rejected, ti_input(3), ti_field(1), "Bea")
+    let command = match TitleEditor.request(mut rejected, ti_input(3), .Save) {
+        .Ok(command) => command,
+        .Err(_) => TitleCommand { request: 0, title: ti_input(1), body: .OffAir },
+    }
+    let outcome = match TitleEditor.apply_reply(
+        mut rejected,
+        TitleReply.Rejected {
+            request: command.request,
+            reason: .TypeMismatch { field: ti_field(1), expected: .Text, actual: .Number },
+            current: .Some(ti_snapshot(1, ["Ana", "x"])),
+        },
+    ) {
+        .Ok(outcome) => outcome,
+        .Err(_) => ReplyOutcome.Conflict,
+    }
+    assert outcome == .Rejected { reason: .TypeMismatch { field: ti_field(1), expected: .Text, actual: .Number } }
+    assert ti_field_view(rejected, 1).error == .Some(.TypeMismatch { expected: .Text, actual: .Number })
+    assert ti_view(rejected).notice == .Some(.Rejected { reason: .TypeMismatch { field: ti_field(1), expected: .Text, actual: .Number } })
+}
+
+test "title sync adopts authoritative lower revisions and forgets removed titles" {
+    let editor = ti_new_editor(5, ["Ana", "x"])
+    let _ = TitleEditor.set_input(mut editor, ti_input(3), ti_field(1), "Bea")
+    let view = ClientView.empty()
+    view.titles = [
+        TitleStatus {
+            input: ti_input(3),
+            name: "Lower third",
+            complete: true,
+            field_revision: 2,
+            fields: [
+                TitleFieldStatus { field: ti_field(1), name: "Field 1", value: ti_text("Old"), revision: 1 },
+                TitleFieldStatus { field: ti_field(2), name: "Field 2", value: ti_text("x"), revision: 0 },
+            ],
+        }
+    ]
+    view.titles_on_air = [ti_input(3)]
+    let synced = TitleEditor.sync(mut editor, view)
+    assert synced.is_ok()
+    let stale_view = ti_view(editor)
+    assert stale_view.live_revision == 2
+    assert stale_view.stale
+    assert stale_view.on_air
+    let _ = TitleEditor.rebase(mut editor, ti_input(3))
+    assert !ti_view(editor).stale
+
+    let removal_view = ClientView.empty()
+    removal_view.titles = []
+    assert TitleEditor.sync(mut editor, removal_view).is_ok()
+    assert TitleEditor.list(editor).len() == 0
+    assert TitleEditor.presentation(editor, ti_input(3)).is_err()
+}
+
+test "title protocol bridge helpers encode commands and classify rejections" {
+    let fields: Vec<TitleFieldUpdate> = [TitleFieldUpdate { field: ti_field(1), value: .Number { value: 4 } }]
+    let save = TitleCommand {
+        request: 1,
+        title: ti_input(3),
+        body: .Save { base_revision: 2, fields: fields.clone() },
+    }
+    assert title_payload(save) == .Ok(.SetTitleFields { input: ti_input(3), base_revision: 2, require: .OffAir, fields: fields.clone() })
+    let update = TitleCommand {
+        request: 2,
+        title: ti_input(3),
+        body: .Update { base_revision: 2, fields: fields.clone() },
+    }
+    assert title_payload(update) == .Ok(.SetTitleFields { input: ti_input(3), base_revision: 2, require: .OnAir, fields: fields.clone() })
+    let take = TitleCommand {
+        request: 3,
+        title: ti_input(3),
+        body: .Take { channel: 3, base_revision: 2, fields: fields.clone() },
+    }
+    assert title_payload(take) == .Ok(.TakeTitle { input: ti_input(3), channel: 3, base_revision: 2, fields: fields.clone() })
+    let bad_take = TitleCommand {
+        request: 4,
+        title: ti_input(3),
+        body: .Take { channel: 0, base_revision: 2, fields: fields.clone() },
+    }
+    let rejected = match title_payload(bad_take) {
+        .Err(error) => error.channel == 0,
+        .Ok(_) => false,
+    }
+    assert rejected
+    assert InvalidTakeChannel.message(InvalidTakeChannel { channel: 0 }) == "overlay channel 0 does not exist"
+    let off_air = TitleCommand { request: 5, title: ti_input(3), body: .OffAir }
+    assert title_payload(off_air) == .Ok(.TitleOffAir { input: ti_input(3) })
+    assert classify_rejection("conflict", .Some("title_revision_conflict")) == .Conflict
+    assert classify_rejection("permission_denied", .None) == .Rejected { reason: .NotPermitted }
+    assert classify_rejection("conflict", .Some("unknown_title")) == .Rejected { reason: .UnknownTitle }
+    assert classify_rejection("conflict", .Some("field_type_mismatch")) == .Rejected { reason: .InvalidFields }
+    assert classify_rejection("conflict", .Some("title_content_too_large")) == .Rejected { reason: .ContentTooLarge }
+    assert classify_rejection("conflict", .Some("title_on_air")) == .Rejected { reason: .AlreadyOnAir }
+    assert classify_rejection("conflict", .Some("title_off_air")) == .Rejected { reason: .NotOnAir }
+    assert classify_rejection("conflict", .Some("title_on_program")) == .Rejected { reason: .OnProgram }
+    assert classify_rejection("conflict", .Some("title_on_multiple_overlays")) == .Rejected { reason: .OnMultipleOverlays }
+    assert classify_rejection("conflict", .Some("title_revision_exhausted")) == .Rejected { reason: .RevisionExhausted }
+    assert classify_rejection("conflict", .Some("project_locked")) == .Rejected { reason: .Locked }
+    assert classify_rejection("conflict", .Some("something_new")) == .Rejected { reason: .Other }
+    assert classify_rejection("deadline_exceeded", .None) == .Rejected { reason: .Other }
+    assert TitleRejection.message(.OnProgram) == "the title is on Program; switch Program away instead"
+    assert TitleBlocked.message(.Pending) == "waiting for the server"
+    assert TitleCommandBody.Save { base_revision: 1, fields: [] }.operation() == .Save
+    assert TitleOperation.Take.label() == "Take"
+    assert TitleOperation.Update.accessibility_label() == "Update on-air title with previewed changes"
+}

@@ -1,0 +1,344 @@
+namespace freemix.model
+
+/// Why resolving an input or scene failed.
+@derive(Eq, Show)
+pub enum ResolveError {
+    UnknownInput { id: u64 }
+    UnknownScene { id: u64 }
+    AliasCycle { id: u64 }
+    SceneCycle { id: u64 }
+}
+
+/// What a renderer draws for one resolved input.
+@derive(Eq, Show)
+pub enum InputRenderSource {
+    Leaf { id: freemix.types.InputId }
+    Scene { id: freemix.types.SceneId }
+    MixFeed { feed: MixFeed }
+    Title { id: freemix.types.InputId }
+    Replay { id: freemix.types.InputId }
+    Browser { id: freemix.types.InputId }
+}
+
+/// One input resolved through aliases to its concrete source.
+@derive(Eq, Show)
+pub struct ResolvedInput {
+    pub requested: freemix.types.InputId
+    pub alias_chain: Vec<freemix.types.InputId>
+    pub concrete: freemix.types.InputId
+    pub crop: Option<CropRect>
+    pub source: InputRenderSource
+}
+
+/// Where a scene layer's picture resolves.
+@derive(Eq, Show)
+pub enum LayerRenderSource {
+    Scene { id: freemix.types.SceneId }
+    Input { resolved: ResolvedInput }
+}
+
+/// One enabled scene layer resolved in persisted order.
+@derive(Eq, Show)
+pub struct ResolvedLayer {
+    pub index: u64
+    pub layer_id: freemix.types.LayerId
+    pub source: LayerRenderSource
+}
+
+/// One scene resolved one level deep: nested scenes stay as ids, enabled
+/// layers only, in persisted order.
+@derive(Eq, Show)
+pub struct ResolvedScene {
+    pub scene: freemix.types.SceneId
+    pub layers: Vec<ResolvedLayer>
+}
+
+/// Where an input's audio comes from.
+@derive(Copy, Eq, Show)
+pub enum AudioRoute {
+    Input { id: freemix.types.InputId }
+    Silence
+}
+
+pub fn Project.resolve_input(project: Project, input_id: freemix.types.InputId) -> ResolvedInput fails { ResolveError } {
+    let first = match input_at(project, input_id) {
+        .Some(input) => input,
+        .None => fail ResolveError.UnknownInput { id: input_id.value },
+    }
+    let alias_chain: Vec<freemix.types.InputId> = []
+    let current = input_id
+    let steps = 0
+    let limit = project.inputs.len() + 1
+    while steps < limit {
+        match input_at(project, current) {
+            .None => fail ResolveError.UnknownInput { id: current.value },
+            .Some(input) => {
+                let kind = input.kind.clone()
+                match kind {
+                    .Alias { target, .. } => {
+                        alias_chain.push(current)
+                        current = target
+                    },
+                    _ => {
+                        let concrete = current
+                        let source = render_source_for(concrete, kind)
+                        let crop = first_alias_crop(project, input_id)
+                        return ResolvedInput {
+                            requested: input_id,
+                            alias_chain,
+                            concrete,
+                            crop,
+                            source,
+                        }
+                    },
+                }
+            },
+        }
+        steps += 1
+    }
+    let _ = first
+    fail ResolveError.AliasCycle { id: input_id.value }
+}
+
+priv fn first_alias_crop(project: Project, input_id: freemix.types.InputId) -> Option<CropRect> {
+    match input_at(project, input_id) {
+        .Some(input) => {
+            let kind = input.kind.clone()
+            match kind {
+                .Alias { crop, .. } => crop,
+                _ => Option.None,
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn render_source_for(concrete: freemix.types.InputId, kind: InputKind) -> InputRenderSource {
+    match kind {
+        .Scene { scene_id, .. } => InputRenderSource.Scene { id: scene_id },
+        .MixFeed(feed) => InputRenderSource.MixFeed { feed },
+        .Title { .. } => InputRenderSource.Title { id: concrete },
+        .Replay => InputRenderSource.Replay { id: concrete },
+        .Browser { .. } => InputRenderSource.Browser { id: concrete },
+        _ => InputRenderSource.Leaf { id: concrete },
+    }
+}
+
+pub fn Project.resolve_scene(project: Project, scene_id: freemix.types.SceneId) -> ResolvedScene fails { ResolveError } {
+    let scene = match project.scene(scene_id) {
+        .Some(scene) => scene,
+        .None => fail ResolveError.UnknownScene { id: scene_id.value },
+    }
+    if scene_reaches_itself(project, scene_id) {
+        fail ResolveError.SceneCycle { id: scene_id.value }
+    }
+    let layers: Vec<ResolvedLayer> = []
+    let index = 0
+    for layer in scene.layers {
+        if layer.enabled {
+            let source = match layer.source {
+                .Scene { id } => LayerRenderSource.Scene { id },
+                .Input { id } => LayerRenderSource.Input { resolved: project.resolve_input(id)? },
+            }
+            layers.push(ResolvedLayer { index, layer_id: layer.id, source })
+        }
+        index += 1
+    }
+    ResolvedScene { scene: scene.id, layers }
+}
+
+/// Whether the enabled or disabled layers, key/fill inputs, or aliases make
+/// `scene_id` reach itself.
+pub fn scene_reaches_itself(project: Project, scene_id: freemix.types.SceneId) -> bool {
+    let count = project.scenes.len()
+    if count == 0 { return false }
+    let edges: Vec<Vec<u64>> = []
+    let i = 0
+    while i < count {
+        let scene = project.scenes[i]
+        let nexts: Vec<u64> = []
+        for layer in scene.layers {
+            match layer.source {
+                .Scene { id } => match project.scene_position(id) {
+                    .Some(pos) => nexts.push(pos),
+                    .None => {},
+                },
+                .Input { id } => match resolve_scene_input(project, id) {
+                    .Some(pos) => nexts.push(pos),
+                    .None => {},
+                },
+            }
+            if layer.key is .Some(key) {
+                if key.key_input() is .Some(key_input) {
+                    match resolve_scene_input(project, key_input) {
+                        .Some(pos) => nexts.push(pos),
+                        .None => {},
+                    }
+                }
+            }
+        }
+        edges.push(nexts)
+        i += 1
+    }
+    match project.scene_position(scene_id) {
+        .Some(pos) => node_on_cycle(pos, edges),
+        .None => false,
+    }
+}
+
+priv fn resolve_scene_input(project: Project, input_id: freemix.types.InputId) -> Option<u64> {
+    let seen: Vec<freemix.types.InputId> = []
+    let current = input_id
+    while true {
+        if contains_input_id(seen, current) { return Option.None }
+        seen.push(current)
+        match input_at(project, current) {
+            .None => return Option.None,
+            .Some(input) => {
+                let kind = input.kind.clone()
+                match kind {
+                    .Alias { target, .. } => current = target,
+                    .Scene { scene_id, .. } => return project.scene_position(scene_id),
+                    _ => return Option.None,
+                }
+            },
+        }
+    }
+    Option.None
+}
+
+pub fn Project.resolve_audio(project: Project, input_id: freemix.types.InputId) -> AudioRoute fails { ResolveError } {
+    let seen: Vec<freemix.types.InputId> = []
+    let current = input_id
+    while true {
+        if contains_input_id(seen, current) {
+            fail ResolveError.AliasCycle { id: input_id.value }
+        }
+        seen.push(current)
+        match input_at(project, current) {
+            .None => fail ResolveError.UnknownInput { id: current.value },
+            .Some(input) => {
+                let kind = input.kind.clone()
+                match kind {
+                    .Alias { target, .. } => current = target,
+                    .Scene { audio_source, .. } => {
+                        match audio_source {
+                            .Some(source) => current = source,
+                            .None => return AudioRoute.Silence,
+                        }
+                    },
+                    .MixFeed(_) | .Document { .. } | .Title { .. } | .Image { .. } | .Slideshow { .. } | .Replay => return AudioRoute.Silence,
+                    _ => return AudioRoute.Input { id: current },
+                }
+            },
+        }
+    }
+    AudioRoute.Silence
+}
+
+/// Input lifecycle states derived from the persisted booleans.
+@derive(Copy, Eq, Hash, Show, std.Default, std.Json)
+pub enum LifecycleState {
+    @std.Default(default) Active
+    Paused
+    Closed
+}
+
+@derive(Copy, Eq, Hash, Show, std.Default, std.Json)
+pub enum LifecycleAction {
+    @std.Default(default) Pause
+    Resume
+    Close
+    Reopen
+}
+
+pub fn InputLifecycle.state(lifecycle: InputLifecycle) -> LifecycleState {
+    if lifecycle.closed { LifecycleState.Closed } else if lifecycle.paused { LifecycleState.Paused } else { LifecycleState.Active }
+}
+
+pub fn InputLifecycle.apply(lifecycle: InputLifecycle, action: LifecycleAction) -> InputLifecycle fails { ModelError } {
+    match lifecycle.state() {
+        .Active => match action {
+            .Pause => InputLifecycle { category: lifecycle.category, color: lifecycle.color, paused: true, closed: false },
+            .Close => InputLifecycle { category: lifecycle.category, color: lifecycle.color, paused: false, closed: true },
+            .Resume => fail ModelError.Invalid { field: "input_lifecycle", detail: "not paused" },
+            .Reopen => fail ModelError.Invalid { field: "input_lifecycle", detail: "not closed" },
+        },
+        .Paused => match action {
+            .Resume => InputLifecycle { category: lifecycle.category, color: lifecycle.color, paused: false, closed: false },
+            .Close => InputLifecycle { category: lifecycle.category, color: lifecycle.color, paused: false, closed: true },
+            .Pause => fail ModelError.Invalid { field: "input_lifecycle", detail: "already paused" },
+            .Reopen => fail ModelError.Invalid { field: "input_lifecycle", detail: "not closed" },
+        },
+        .Closed => match action {
+            .Reopen => InputLifecycle { category: lifecycle.category, color: lifecycle.color, paused: false, closed: false },
+            .Pause | .Resume => fail ModelError.Invalid { field: "input_lifecycle", detail: "closed" },
+            .Close => fail ModelError.Invalid { field: "input_lifecycle", detail: "already closed" },
+        },
+    }
+}
+
+pub fn Project.set_input_lifecycle_entry(
+    mut project: Project,
+    id: freemix.types.InputId,
+    lifecycle: InputLifecycle,
+) -> () fails { ModelError } {
+    if !has_input(project, id) {
+        fail ModelError.UnknownInput { id: id.value }
+    }
+    if lifecycle.category is .Some(category) {
+        if !has_category(project, InputCategoryId(category)) {
+            fail ModelError.UnknownCategory { id: category }
+        }
+    }
+    let i = 0
+    while i < project.input_lifecycle.len() {
+        if project.input_lifecycle[i].input == id {
+            if lifecycle.is_default() {
+                try { let _ = project.input_lifecycle.remove(i)? } catch { std.NotFound { .. } => {} }
+            } else {
+                project.input_lifecycle[i].lifecycle = lifecycle
+            }
+            return
+        }
+        i += 1
+    }
+    if !lifecycle.is_default() {
+        project.input_lifecycle.push(InputLifecycleEntry { input: id, lifecycle })
+    }
+}
+
+/// Applies a lifecycle action to an input's persisted lifecycle entry.
+pub fn Project.apply_lifecycle_action(
+    mut project: Project,
+    id: freemix.types.InputId,
+    action: LifecycleAction,
+) -> () fails { ModelError } {
+    if !has_input(project, id) {
+        fail ModelError.UnknownInput { id: id.value }
+    }
+    let current = project.input_lifecycle_of(id)
+    let next = current.apply(action)?
+    project.set_input_lifecycle_entry(id, next)?
+}
+
+pub fn Project.input_lifecycle_of(project: Project, id: freemix.types.InputId) -> InputLifecycle {
+    for entry in project.input_lifecycle {
+        if entry.input == id { return entry.lifecycle }
+    }
+    InputLifecycle {}
+}
+
+pub fn Project.lifecycle_state_of(project: Project, id: freemix.types.InputId) -> LifecycleState {
+    project.input_lifecycle_of(id).state()
+}
+
+/// A deterministic hash of a resolved scene's enabled layer order, useful
+/// for equality checks across resolvers.
+pub fn ResolvedScene.layer_ids(scene: ResolvedScene) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for layer in scene.layers {
+        ids.push(layer.layer_id.value)
+    }
+    ids
+}

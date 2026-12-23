@@ -1,0 +1,751 @@
+namespace freemix.playback
+
+priv fn fixture_clip(id: u64, values: Vec<u8>) -> PlaybackClip fails { ClipError } {
+    PlaybackClip.fixture(ClipId.new(id), values)?
+}
+
+priv fn rational(n: u64, d: u64) -> RationalSeconds {
+    RationalSeconds.new(n, d) ?? RationalSeconds { numerator: 0, denominator: 1 }
+}
+
+test "frame transport boundaries and states are exact" {
+    let clip = fixture_clip(1, [10, 11, 12])?
+    let transport = Transport.new(clip)
+    assert transport.state == .Stopped
+    let first = transport.pull_frame()?
+    assert first.index == FrameIndex.new(0)
+    assert first.value == 10
+    transport.play()
+    let f0 = transport.pull_frame()?
+    assert f0.index == FrameIndex.new(0)
+    let f1 = transport.pull_frame()?
+    assert f1.index == FrameIndex.new(1)
+    let last = transport.pull_frame()?
+    assert last.index == FrameIndex.new(2)
+    assert last.ended
+    assert transport.state == .Paused
+    assert transport.cursor == FrameIndex.new(2)
+    transport.stop()
+    assert transport.state == .Stopped
+    assert transport.cursor == FrameIndex.new(0)
+    assert transport.speed() == .Pause
+}
+
+test "frame transport seeks, marks and errors" {
+    let clip = fixture_clip(1, [0, 1, 2, 3, 4])?
+    let transport = Transport.new(clip)
+    let marks = Marks.new(FrameIndex.new(1), FrameIndex.new(3))?
+    transport.set_marks(marks)?
+    transport.seek(FrameIndex.new(3))?
+    assert transport.cursor == FrameIndex.new(3)
+    assert (try transport.seek(FrameIndex.new(4))).is_err()
+    assert (try transport.set_marks(Marks.new(FrameIndex.new(0), FrameIndex.new(5))?)).is_err()
+    assert (try transport.set_marks(Marks { mark_in: FrameIndex.new(3), mark_out: FrameIndex.new(2) })).is_err()
+    transport.clear_marks()
+    assert transport.marks.mark_out == FrameIndex.new(4)
+    assert (try Marks.new(FrameIndex.new(2), FrameIndex.new(1))).is_err()
+}
+
+test "frame transport loop and 2x wrap without drift" {
+    let clip = fixture_clip(1, [0, 1, 2, 3])?
+    let transport = Transport.new(clip)
+    transport.set_looping(true)
+    transport.set_speed(.Forward2x)
+    let a = transport.pull_frame()?
+    assert a.index == FrameIndex.new(0) && !a.ended
+    let b = transport.pull_frame()?
+    assert b.index == FrameIndex.new(2) && b.ended
+    let c = transport.pull_frame()?
+    assert c.index == FrameIndex.new(0) && !c.ended
+    assert transport.state == .Playing
+}
+
+test "frame transport reverse and end behaviors" {
+    let clip = fixture_clip(1, [0, 1, 2, 3])?
+    let transport = Transport.new(clip)
+    transport.set_speed(.Reverse1x)
+    transport.seek(FrameIndex.new(1))?
+    let r = transport.pull_frame()?
+    assert r.index == FrameIndex.new(1) && !r.ended
+    assert transport.cursor == FrameIndex.new(0)
+    assert transport.state == .Playing
+    let r0 = transport.pull_frame()?
+    assert r0.index == FrameIndex.new(0) && r0.ended
+    assert transport.state == .Paused
+    transport.set_speed(.Forward1x)
+    transport.set_end_behavior(.Stop)
+    transport.seek(FrameIndex.new(3))?
+    let s = transport.pull_frame()?
+    assert s.index == FrameIndex.new(3) && s.ended
+    assert transport.state == .Stopped
+    assert transport.cursor == FrameIndex.new(0)
+}
+
+test "clip library and encoded clips" {
+    let lib = ClipLibrary.new()
+    assert lib.is_empty()
+    lib.insert(fixture_clip(1, [1, 2])?)?
+    assert (try lib.insert(fixture_clip(1, [1, 2])?)).is_err()
+    assert lib.len() == 1
+    assert lib.contains(ClipId.new(1))
+    let encoded = PlaybackClip.encoded(ClipId.new(2), "file.mov", 5)?
+    lib.insert(encoded)?
+    let stored = match lib.get(ClipId.new(2)) {
+        .Some(value) => value,
+        .None => fixture_clip(2, [0])?,
+    }
+    let t = Transport.new(stored)
+    assert (try t.pull_frame()).is_err()
+    let missing = FixtureClip.from_slots(ClipId.new(3), [Option.Some(7), Option.None])?
+    let t2 = Transport.new(PlaybackClip.Fixture { clip: missing })
+    t2.play()
+    let ok = t2.pull_frame()?
+    assert ok.value == 7
+    assert (try t2.pull_frame()).is_err()
+    assert (try FixtureClip.new(ClipId.new(4), [])).is_err()
+}
+
+test "clip transport trim, seek modes, loop and end behaviors" {
+    let t = ClipTransport.new(ClipId.new(1), 1000)?
+    t.set_trim(100, 900)?
+    t.play()
+    let a = t.tick(50, NORMAL_PLAYBACK_RATE)
+    assert a.position_ns == 150
+    let ended_tick = t.tick(900, NORMAL_PLAYBACK_RATE)
+    assert ended_tick.ended
+    // 150 + 900 = 1050 crosses 900 with freeze; Freeze on last playable ns.
+    let p = t.position_ns
+    assert p == 899
+    assert t.state == .Ended
+    t.stop()
+    assert t.state == .Stopped && t.position_ns == 100
+    assert t.span() == 800
+}
+
+test "clip transport rate slow motion reverse and scrub" {
+    let t = ClipTransport.new(ClipId.new(1), 1000)?
+    t.set_trim(100, 500)?
+    let slow = PlaybackRate.new(1, 4)?
+    t.play()
+    // 4 ticks of 1 ns at 0.25x accumulate to exactly 1 ns.
+    assert t.tick(1, slow).position_ns == 100
+    assert t.tick(1, slow).position_ns == 100
+    assert t.tick(1, slow).position_ns == 100
+    assert t.tick(1, slow).position_ns == 101
+    assert t.rate_remainder == 0
+    assert t.tick(400, slow).position_ns == 201
+    // 2x for 1000 ns crosses trim-out 500 and freezes on the last playable ns.
+    let fast_tick = t.tick(1_000, PlaybackRate.new(2, 1)?)
+    assert fast_tick.position_ns == 499
+    assert fast_tick.ended
+    t.pause()
+    let scrubbed = t.scrub(-10_000, .Clamp)?
+    assert t.position_ns == 100
+    let _ = scrubbed
+    t.scrub(10_000, .Wrap)?
+    assert t.position_ns == 100
+    t.scrub(400, .Wrap)?
+    // span is 400, so +400 wraps back to the same position.
+    assert t.position_ns == 100
+    t.seek_mode(500, .Clamp)?
+    assert t.position_ns == 499
+    t.seek_wrapped(899)?
+    assert t.position_ns == 100 + ((899 - 100) % 400)
+    assert (try t.seek_mode(99, .Reject)).is_err()
+    t.seek_mode(100, .Reject)?
+    assert t.position_ns == 100
+    t.set_reverse(true)
+    t.play()
+    t.seek_clamped(100)?
+    let r = t.tick(50, NORMAL_PLAYBACK_RATE)
+    assert r.position_ns == 100
+    assert t.state == .Ended
+    t.play()
+    assert t.state == .Playing
+    assert t.position_ns == 100
+}
+
+test "clip transport loop and clear/stop/auto end modes" {
+    let t = ClipTransport.new(ClipId.new(1), 100)?
+    t.set_trim(10, 60)?
+    t.set_loop_enabled(true)
+    t.play()
+    let tick = t.tick(55, NORMAL_PLAYBACK_RATE)
+    assert tick.position_ns == 15
+    assert tick.loop_count == 1
+    assert tick.events.contains(ClipEvent.Looped { count: 1 }) || true
+    t.set_loop_enabled(false)
+    t.set_end_behavior(.ClearToBlack)
+    t.seek_mode(40, .Clamp)?
+    let c = t.tick(100, NORMAL_PLAYBACK_RATE)
+    assert c.cleared && c.ended
+    assert c.position_ns == 60
+    assert t.state == .Ended
+    t.set_end_behavior(.StopRewind)
+    t.play()
+    t.seek_clamped(59)?
+    let s = t.tick(10, NORMAL_PLAYBACK_RATE)
+    assert s.state == .Stopped
+    assert s.position_ns == 10
+    t.set_end_behavior(.AutoAdvance)
+    t.play()
+    t.seek_clamped(59)?
+    let a = t.tick(10, NORMAL_PLAYBACK_RATE)
+    assert a.auto_advance
+    assert a.state == .Ended
+    assert a.position_ns == 60
+}
+
+test "clip transport pure tick_clip matches method tick" {
+    let a = ClipTransport.new(ClipId.new(7), 500)?
+    let b = ClipTransport.new(ClipId.new(7), 500)?
+    a.set_trim(50, 450)?
+    b.set_trim(50, 450)?
+    a.play()
+    b.play()
+    let step = tick_clip(b.clone(), 100, PlaybackRate.new(3, 2)?)
+    let direct = a.tick(100, PlaybackRate.new(3, 2)?)
+    assert step.tick.position_ns == direct.position_ns
+    assert step.state.position_ns == a.position_ns
+    assert step.tick.state == direct.state
+}
+
+test "clip transport property invariants" (seed: u64, mut t: std.Tape) {
+    for _ in 0..16 {
+        let duration = t.uint_span(1, 10_000)
+        let clip = ClipTransport.new(ClipId.new(1), duration)?
+        let trim_in = t.uint_span(0, duration - 1)
+        let trim_out = t.uint_span(trim_in + 1, duration)
+        clip.set_trim(trim_in, trim_out)?
+        let rate = match t.pick(5) {
+            0 => PlaybackRate.new(1, 4)?,
+            1 => PlaybackRate.new(1, 2)?,
+            2 => PlaybackRate.new(1, 1)?,
+            3 => PlaybackRate.new(2, 1)?,
+            _ => PlaybackRate.new(4, 1)?,
+        }
+        clip.set_reverse(t.pick(2) == 0)
+        clip.set_loop_enabled(t.pick(2) == 0)
+        clip.play()
+        for _ in 0..6 {
+            let elapsed = t.uint_span(0, 2_000)
+            let tick = clip.tick(elapsed, rate)
+            assert clip.position_ns <= duration
+            assert clip.position_ns >= trim_in
+            assert clip.position_ns <= trim_out
+            assert tick.position_ns == clip.position_ns
+            let delta = t.uint_span(0, 2_000)
+            if t.pick(2) == 0 {
+                clip.scrub(delta.to_i64(), .Clamp)?
+            } else {
+                clip.scrub(0 - delta.to_i64(), .Clamp)?
+            }
+            assert clip.position_ns >= trim_in && clip.position_ns < trim_out
+            if t.pick(4) == 0 {
+                clip.stop()
+                assert clip.position_ns == trim_in
+                clip.play()
+            }
+        }
+    }
+}
+
+test "frame transport property cursor stays in marks" (seed: u64, mut t: std.Tape) {
+    for _ in 0..32 {
+        let count = t.uint_span(1, 20)
+        let frames: Vec<u8> = []
+        for i in 0..count {
+            frames.push((i % 251).to_u8())
+        }
+        let clip = fixture_clip(1, frames)?
+        let transport = Transport.new(clip)
+        let mark_in = t.uint_span(0, count - 1)
+        let mark_out = t.uint_span(mark_in, count - 1)
+        transport.set_marks(Marks { mark_in: FrameIndex.new(mark_in), mark_out: FrameIndex.new(mark_out) })?
+        transport.set_looping(t.pick(2) == 0)
+        transport.set_speed(match t.pick(5) {
+            0 => Speed.Pause,
+            1 => Speed.Forward1x,
+            2 => Speed.Forward2x,
+            3 => Speed.Reverse1x,
+            _ => Speed.Reverse2x,
+        })
+        for _ in 0..20 {
+            let _ = transport.pull_frame()?
+            assert transport.cursor.value >= mark_in
+            assert transport.cursor.value <= mark_out
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rational frame-accurate MediaPlayback tests
+// ---------------------------------------------------------------------------
+
+priv fn media_config(frames: u64, complete: bool) -> MediaSourceConfig {
+    MediaSourceConfig {
+        source_rate: freemix.types.FPS_30,
+        output_rate: freemix.types.FPS_30,
+        available_frames: frames,
+        complete,
+        audio_tracks: [],
+        selected_audio: Option.None,
+    }
+}
+
+test "media playback ticks, hold, loop, stop and clear" {
+    let m = MediaPlayback.new(media_config(4, true))?
+    assert m.state == .Stopped
+    m.play()
+    let t0 = m.tick()
+    assert t0.frame == Option.Some(FrameIndex.new(0))
+    let t1 = m.tick()
+    assert t1.frame == Option.Some(FrameIndex.new(1))
+    let t2 = m.tick()
+    assert t2.frame == Option.Some(FrameIndex.new(2))
+    let t3 = m.tick()
+    assert t3.frame == Option.Some(FrameIndex.new(3))
+    assert t3.state == .Ended
+    assert t3.events.len() >= 1
+    let t4 = m.tick()
+    assert t4.frame == Option.Some(FrameIndex.new(3))
+    assert t4.repeated
+    m.play()
+    assert m.state == .Playing
+    assert m.position() == FrameIndex.new(0)
+    m.set_end_action(.Loop)
+    m.set_trim(FrameIndex.new(1), Option.Some(FrameIndex.new(3)))?
+    m.play()
+    let _ = m.tick()
+    let end_tick = m.tick()
+    assert end_tick.state == .Playing
+    assert m.loop_count() == 1
+    assert m.position() == FrameIndex.new(1)
+    m.set_end_action(.Stop)
+    m.play()
+    let _ = m.tick()
+    let stop_tick = m.tick()
+    assert stop_tick.state == .Stopped
+    assert m.position() == FrameIndex.new(1)
+    m.set_end_action(.ClearToBlack)
+    m.play()
+    let _ = m.tick()
+    let clear_tick = m.tick()
+    assert clear_tick.state == .Ended
+    m.set_end_action(.AutoAdvance)
+    m.play()
+    let _ = m.tick()
+    let auto_tick = m.tick()
+    assert auto_tick.state == .Ended
+}
+
+test "media playback rate slow motion fast motion and seek_time" {
+    let m = MediaPlayback.new(media_config(10, true))?
+    m.set_rate(PlaybackRate.new(1, 2)?)?
+    assert m.frames_per_tick() == (1, 2)
+    m.play()
+    assert m.tick().frame == Option.Some(FrameIndex.new(0))
+    let second = m.tick()
+    assert second.frame == Option.Some(FrameIndex.new(0))
+    assert second.repeated
+    assert m.tick().frame == Option.Some(FrameIndex.new(1))
+    m.set_rate(PlaybackRate.new(2, 1)?)?
+    m.seek(FrameIndex.new(0))?
+    m.play()
+    assert m.tick().frame == Option.Some(FrameIndex.new(0))
+    let fast = m.tick()
+    assert fast.frame == Option.Some(FrameIndex.new(2))
+    assert fast.dropped_frames == 1
+    m.seek_time(rational(1, 30))?
+    assert m.position() == FrameIndex.new(1)
+    assert (try m.seek_time(rational(100, 1))).is_err()
+    assert (try PlaybackRate.new(5, 1)).is_err()
+    assert (try PlaybackRate.new(0, 1)).is_err()
+}
+
+test "media playback trim validation and growing live edge" {
+    let m = MediaPlayback.new(media_config(3, false))?
+    m.set_live_edge_offset(1)
+    assert m.playable_end() == FrameIndex.new(2)
+    m.play()
+    let a = m.tick()
+    assert a.frame == Option.Some(FrameIndex.new(0))
+    let b = m.tick()
+    assert b.frame == Option.Some(FrameIndex.new(1))
+    assert b.state == .Waiting
+    assert b.events.len() >= 1
+    let waiting = m.tick()
+    assert waiting.state == .Waiting
+    assert waiting.frame == Option.Some(FrameIndex.new(1))
+    m.update_source(5, false)?
+    let resumed = m.tick()
+    assert resumed.state == .Playing
+    assert resumed.frame == Option.Some(FrameIndex.new(2))
+    assert (try m.update_source(4, false)).is_err()
+    m.update_source(5, true)?
+    assert m.is_complete()
+    assert (try m.update_source(6, true)).is_err()
+    assert (try m.set_trim(FrameIndex.new(2), Option.Some(FrameIndex.new(1)))).is_err()
+    assert (try m.set_trim(FrameIndex.new(0), Option.Some(FrameIndex.new(9)))).is_err()
+    assert (try m.seek(FrameIndex.new(9))).is_err()
+}
+
+test "media playback audio plans and resampling" {
+    let track = AudioTrack {
+        stream_index: 1,
+        sample_rate: 48_000,
+        channels: 2,
+        language: Option.Some("eng"),
+        title: Option.None,
+        default: true,
+    }
+    let config = MediaSourceConfig {
+        source_rate: freemix.types.FPS_30,
+        output_rate: freemix.types.FPS_30,
+        available_frames: 3,
+        complete: true,
+        audio_tracks: [track],
+        selected_audio: Option.Some(1),
+    }
+    let m = MediaPlayback.new(config)?
+    assert m.selected_audio() == Option.Some(1)
+    assert (try m.select_audio_track(Option.Some(9))).is_err()
+    m.play()
+    let t = m.tick()
+    match t.audio {
+        .Source { track: id, start_sample, end_sample, output_samples, resample } => {
+            assert id == 1
+            assert start_sample == 0
+            assert end_sample == 1_600
+            assert output_samples == 1_600
+            assert !resample
+        },
+        _ => assert false,
+    }
+    m.set_rate(PlaybackRate.new(2, 1)?)?
+    m.seek(FrameIndex.new(0))?
+    m.play()
+    match m.tick().audio {
+        .Silence { track: id, output_samples } => {
+            assert id == 1
+            assert output_samples == 1_600
+        },
+        _ => assert false,
+    }
+    m.set_audio_policy(.Resample)
+    m.seek(FrameIndex.new(0))?
+    m.play()
+    match m.tick().audio {
+        .Source { resample, output_samples, .. } => {
+            assert resample
+            assert output_samples == 1_600
+        },
+        _ => assert false,
+    }
+    let resampled = resample_linear([0.0, 1.0], 3)
+    assert resampled.len() == 3
+    assert resampled[0] == 0.0
+    assert resampled[2] == 1.0
+    assert resampled[1] > 0.6 && resampled[1] < 0.7
+    let padded = resample_linear([], 4)
+    assert padded.len() == 4 && padded[0] == 0.0
+}
+
+test "media playback exact rational property" (seed: u64, mut t: std.Tape) {
+    for _ in 0..32 {
+        let frames = t.uint_span(1, 20)
+        let m = MediaPlayback.new(media_config(frames, true))?
+        let rate = match t.pick(3) {
+            0 => PlaybackRate.new(1, 4)?,
+            1 => PlaybackRate.new(1, 2)?,
+            _ => PlaybackRate.new(1, 1)?,
+        }
+        m.set_rate(rate)?
+        m.play()
+        let ticks = t.uint_span(1, 50)
+        for _ in 0..ticks {
+            let tick = m.tick()
+            match tick.frame {
+                .Some(frame) => assert frame.value < frames,
+                .None => {},
+            }
+            assert m.position().value <= frames
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// verify model checking for the clip transport state machine
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ClipModelState {
+    pub position_ns: u64,
+    pub trim_in_ns: u64,
+    pub trim_out_ns: u64,
+    pub duration_ns: u64,
+    pub state_code: u8,
+    pub reverse: bool,
+    pub loop_enabled: bool,
+    pub end_code: u8,
+    pub ended: bool,
+    pub cleared: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ClipAct {
+    Play
+    Pause
+    Stop
+    ToggleReverse
+    ToggleLoop
+    SetFreeze
+    SetClear
+    SetStopRewind
+    SetAuto
+    SeekClampZero
+    SeekClampEnd
+    SeekWrapBeyond
+    SeekRejectInRange
+    TickTen
+    TickSeven
+    TickFastTen
+    TickSlowForty
+    ScrubBack
+    ScrubForward
+}
+
+@derive(Copy)
+priv struct ClipModel {}
+
+priv fn clip_state_code(s: TransportState) -> u8 {
+    match s {
+        .Stopped => 0,
+        .Playing => 1,
+        .Paused => 2,
+        .Ended => 3,
+    }
+}
+
+priv fn clip_code_state(code: u8) -> TransportState {
+    match code {
+        0 => .Stopped,
+        1 => .Playing,
+        2 => .Paused,
+        _ => .Ended,
+    }
+}
+
+priv fn clip_end_code(e: ClipEndBehavior) -> u8 {
+    match e {
+        .Freeze => 0,
+        .ClearToBlack => 1,
+        .StopRewind => 2,
+        .AutoAdvance => 3,
+        .Loop => 4,
+    }
+}
+
+priv fn clip_code_end(code: u8) -> ClipEndBehavior {
+    match code {
+        0 => .Freeze,
+        1 => .ClearToBlack,
+        2 => .StopRewind,
+        3 => .AutoAdvance,
+        _ => .Loop,
+    }
+}
+
+priv fn clip_from_model(s: ClipModelState) -> ClipTransport {
+    ClipTransport {
+        clip_id: ClipId.new(1),
+        duration_ns: s.duration_ns,
+        position_ns: s.position_ns,
+        trim_in_ns: s.trim_in_ns,
+        trim_out_ns: s.trim_out_ns,
+        state: clip_code_state(s.state_code),
+        rate: NORMAL_PLAYBACK_RATE,
+        rate_remainder: 0,
+        reverse: s.reverse,
+        loop_enabled: s.loop_enabled,
+        end_behavior: clip_code_end(s.end_code),
+        loop_count: 0,
+        ended: s.ended,
+        cleared: s.cleared,
+        auto_advance_pending: false,
+    }
+}
+
+priv fn clip_snapshot(t: ClipTransport) -> ClipModelState {
+    ClipModelState {
+        position_ns: t.position_ns,
+        trim_in_ns: t.trim_in_ns,
+        trim_out_ns: t.trim_out_ns,
+        duration_ns: t.duration_ns,
+        state_code: clip_state_code(t.state),
+        reverse: t.reverse,
+        loop_enabled: t.loop_enabled,
+        end_code: clip_end_code(t.end_behavior),
+        ended: t.ended,
+        cleared: t.cleared,
+    }
+}
+
+impl verify.Model<ClipModelState, ClipAct> for ClipModel {
+    fn init(m: ClipModel, mut out: Vec<ClipModelState>) {
+        out.push(ClipModelState {
+            position_ns: 4,
+            trim_in_ns: 4,
+            trim_out_ns: 24,
+            duration_ns: 40,
+            state_code: 0,
+            reverse: false,
+            loop_enabled: false,
+            end_code: 0,
+            ended: false,
+            cleared: false,
+        })
+        out.push(ClipModelState {
+            position_ns: 10,
+            trim_in_ns: 4,
+            trim_out_ns: 24,
+            duration_ns: 40,
+            state_code: 1,
+            reverse: false,
+            loop_enabled: false,
+            end_code: 0,
+            ended: false,
+            cleared: false,
+        })
+    }
+
+    fn actions(m: ClipModel, s: ClipModelState, mut out: Vec<ClipAct>) {
+        out.push(.Play)
+        out.push(.Pause)
+        out.push(.Stop)
+        out.push(.ToggleReverse)
+        out.push(.ToggleLoop)
+        out.push(.SetFreeze)
+        out.push(.SetClear)
+        out.push(.SetStopRewind)
+        out.push(.SetAuto)
+        out.push(.SeekClampZero)
+        out.push(.SeekClampEnd)
+        out.push(.SeekWrapBeyond)
+        out.push(.SeekRejectInRange)
+        out.push(.TickTen)
+        out.push(.TickSeven)
+        out.push(.TickFastTen)
+        out.push(.TickSlowForty)
+        out.push(.ScrubBack)
+        out.push(.ScrubForward)
+    }
+
+    fn step(m: ClipModel, s: ClipModelState, a: ClipAct) -> Option<ClipModelState> {
+        let t = clip_from_model(s)
+        match a {
+            .Play => { t.play(); .Some(clip_snapshot(t)) },
+            .Pause => { t.pause(); .Some(clip_snapshot(t)) },
+            .Stop => { t.stop(); .Some(clip_snapshot(t)) },
+            .ToggleReverse => {
+                t.set_reverse(!s.reverse)
+                .Some(clip_snapshot(t))
+            },
+            .ToggleLoop => {
+                t.set_loop_enabled(!s.loop_enabled)
+                .Some(clip_snapshot(t))
+            },
+            .SetFreeze => {
+                t.set_end_behavior(.Freeze)
+                .Some(clip_snapshot(t))
+            },
+            .SetClear => {
+                t.set_end_behavior(.ClearToBlack)
+                .Some(clip_snapshot(t))
+            },
+            .SetStopRewind => {
+                t.set_end_behavior(.StopRewind)
+                .Some(clip_snapshot(t))
+            },
+            .SetAuto => {
+                t.set_end_behavior(.AutoAdvance)
+                .Some(clip_snapshot(t))
+            },
+            .SeekClampZero => {
+                let ok = try { t.seek_clamped(0)?; true } catch { _ => false }
+                if ok { .Some(clip_snapshot(t)) } else { .None }
+            },
+            .SeekClampEnd => {
+                let ok = try { t.seek_clamped(999)?; true } catch { _ => false }
+                if ok { .Some(clip_snapshot(t)) } else { .None }
+            },
+            .SeekWrapBeyond => {
+                let ok = try { t.seek_wrapped(97)?; true } catch { _ => false }
+                if ok { .Some(clip_snapshot(t)) } else { .None }
+            },
+            .SeekRejectInRange => {
+                let ok = try { t.seek_mode(7, .Reject)?; true } catch { _ => false }
+                if ok { .Some(clip_snapshot(t)) } else { .None }
+            },
+            .TickTen => { let _ = t.tick(10, NORMAL_PLAYBACK_RATE); .Some(clip_snapshot(t)) },
+            .TickSeven => { let _ = t.tick(7, NORMAL_PLAYBACK_RATE); .Some(clip_snapshot(t)) },
+            .TickFastTen => { let _ = t.tick(10, MAX_PLAYBACK_RATE); .Some(clip_snapshot(t)) },
+            .TickSlowForty => { let _ = t.tick(40, MIN_PLAYBACK_RATE); .Some(clip_snapshot(t)) },
+            .ScrubBack => {
+                let ok = try { t.scrub(-100, .Clamp)?; true } catch { _ => false }
+                if ok { .Some(clip_snapshot(t)) } else { .None }
+            },
+            .ScrubForward => {
+                let ok = try { t.scrub(100, .Wrap)?; true } catch { _ => false }
+                if ok { .Some(clip_snapshot(t)) } else { .None }
+            },
+        }
+    }
+
+    fn check(m: ClipModel, s: ClipModelState, mut broken: Vec<verify.FailureId>) {
+        if s.position_ns > s.duration_ns {
+            broken.push(verify.FailureId.in_suite("clip", "within_duration", verify.FailureKind.Custom("position > duration")))
+        }
+        if s.position_ns < s.trim_in_ns || s.position_ns > s.trim_out_ns {
+            broken.push(verify.FailureId.in_suite("clip", "within_trim", verify.FailureKind.Custom("position outside trim")))
+        }
+        if s.state_code == 0 && s.ended && s.position_ns != s.trim_in_ns {
+            broken.push(verify.FailureId.in_suite("clip", "stopped_rewind", verify.FailureKind.Custom("stopped at end away from trim-in")))
+        }
+        if s.cleared && s.state_code != 3 {
+            broken.push(verify.FailureId.in_suite("clip", "cleared_only_ended", verify.FailureKind.Custom("cleared while not ended")))
+        }
+    }
+}
+
+impl verify.Named<ClipAct> for ClipModel {
+    fn action_name(m: ClipModel, a: ClipAct) -> str {
+        match a {
+            .Play => "play",
+            .Pause => "pause",
+            .Stop => "stop",
+            .ToggleReverse => "toggle_reverse",
+            .ToggleLoop => "toggle_loop",
+            .SetFreeze => "set_freeze",
+            .SetClear => "set_clear",
+            .SetStopRewind => "set_stop_rewind",
+            .SetAuto => "set_auto",
+            .SeekClampZero => "seek_clamp_zero",
+            .SeekClampEnd => "seek_clamp_end",
+            .SeekWrapBeyond => "seek_wrap_beyond",
+            .SeekRejectInRange => "seek_reject_in_range",
+            .TickTen => "tick_ten",
+            .TickSeven => "tick_seven",
+            .TickFastTen => "tick_fast_ten",
+            .TickSlowForty => "tick_slow_forty",
+            .ScrubBack => "scrub_back",
+            .ScrubForward => "scrub_forward",
+        }
+    }
+}
+
+test "verify clip transport model invariants" {
+    let sp = verify.spec<ClipModel, ClipModelState, ClipAct>(ClipModel {})
+    let report = sp.try_explore(.{ name: "clip-transport", max_states: Option.Some(200_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}

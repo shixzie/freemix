@@ -1,0 +1,52 @@
+namespace freemix.virtualset
+
+// Non-zero opaque identifiers. The Rust source wraps NonZeroU128; Blood's
+// integer width is 64 bits, so ids are non-zero u64 values.
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct SetId { pub value: u64 }
+pub fn SetId.from_u64(value: u64) -> Option<SetId> {
+    if value == 0 { .None } else { .Some(SetId { value }) }
+}
+pub fn SetId.new(value: u64) -> SetId requires value != 0 { SetId { value } }
+pub fn SetId.get(id: SetId) -> u64 { id.value }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ShotId { pub value: u64 }
+pub fn ShotId.from_u64(value: u64) -> Option<ShotId> {
+    if value == 0 { .None } else { .Some(ShotId { value }) }
+}
+pub fn ShotId.new(value: u64) -> ShotId requires value != 0 { ShotId { value } }
+pub fn ShotId.get(id: ShotId) -> u64 { id.value }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct LayerId { pub value: u64 }
+pub fn LayerId.from_u64(value: u64) -> Option<LayerId> {
+    if value == 0 { .None } else { .Some(LayerId { value }) }
+}
+pub fn LayerId.new(value: u64) -> LayerId requires value != 0 { LayerId { value } }
+pub fn LayerId.get(id: LayerId) -> u64 { id.value }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct TalentId { pub value: u64 }
+pub fn TalentId.from_u64(value: u64) -> Option<TalentId> {
+    if value == 0 { .None } else { .Some(TalentId { value }) }
+}
+pub fn TalentId.new(value: u64) -> TalentId requires value != 0 { TalentId { value } }
+pub fn TalentId.get(id: TalentId) -> u64 { id.value }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct CameraId { pub value: u64 }
+pub fn CameraId.from_u64(value: u64) -> Option<CameraId> {
+    if value == 0 { .None } else { .Some(CameraId { value }) }
+}
+pub fn CameraId.new(value: u64) -> CameraId requires value != 0 { CameraId { value } }
+pub fn CameraId.get(id: CameraId) -> u64 { id.value }
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct PresetId { pub value: u64 }
+pub fn PresetId.from_u64(value: u64) -> Option<PresetId> {
+    if value == 0 { .None } else { .Some(PresetId { value }) }
+}
+pub fn PresetId.new(value: u64) -> PresetId requires value != 0 { PresetId { value } }
+pub fn PresetId.get(id: PresetId) -> u64 { id.value }

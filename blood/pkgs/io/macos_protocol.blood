@@ -1,0 +1,912 @@
+namespace freemix.io
+
+// Bounded binary protocol codecs for the macOS AVFoundation helper
+// (ported from fm-io-macos::protocol): discovery records, audio discovery,
+// length-prefixed video frame records, and length-prefixed audio blocks.
+
+pub const MAC_MAX_DISCOVERY_BYTES: u64 = 256 * 1024
+pub const MAC_MAX_DEVICES: u64 = 64
+pub const MAC_MAX_FORMATS_PER_DEVICE: u64 = 256
+pub const MAC_MAX_STRING_BYTES: u64 = 4096
+pub const MAC_MAX_FRAME_BYTES: u64 = 64 * 1024 * 1024
+pub const MAC_MAX_FRAME_WIDTH: u64 = 3840
+pub const MAC_MAX_FRAME_HEIGHT: u64 = 2160
+pub const MAC_MAX_FRAMES_PER_SECOND: u64 = 60
+pub const MAC_MAX_AUDIO_SAMPLE_RATE: u64 = 192_000
+pub const MAC_MAX_AUDIO_CHANNELS: u64 = 2
+pub const MAC_MAX_AUDIO_SAMPLES_PER_BLOCK: u64 = 16_384
+pub const MAC_MAX_AUDIO_BLOCK_BYTES: u64 = 16_384 * 2 * 4
+pub const MAC_FRAME_METADATA_BYTES: u64 = 58
+pub const MAC_AUDIO_BLOCK_METADATA_BYTES: u64 = 41
+
+pub const MAC_DISCOVERY_MAGIC: [u8; 8] = [70, 77, 67, 65, 77, 68, 50, 0]
+pub const MAC_CAPTURE_MAGIC: [u8; 8] = [70, 77, 67, 65, 77, 70, 51, 0]
+pub const MAC_AUDIO_DISCOVERY_MAGIC: [u8; 8] = [70, 77, 65, 85, 68, 68, 49, 0]
+pub const MAC_AUDIO_CAPTURE_MAGIC: [u8; 8] = [70, 77, 65, 85, 68, 70, 49, 0]
+
+@derive(Eq, Show)
+pub struct MacProtocolError {
+    pub detail: str
+    pub malformed: bool
+}
+
+pub fn mac_error(detail: str) -> MacProtocolError {
+    MacProtocolError { detail: detail.clone(), malformed: true }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MacHelperPermission {
+    Granted
+    PromptRequired
+    Denied
+    Restricted
+}
+
+pub fn MacHelperPermission.code(p: MacHelperPermission) -> u8 {
+    match p {
+        .Granted => 0
+        .PromptRequired => 1
+        .Denied => 2
+        .Restricted => 3
+    }
+}
+
+pub fn MacHelperPermission.from_code(code: u8) -> Option<MacHelperPermission> {
+    match code {
+        0 => .Some(.Granted)
+        1 => .Some(.PromptRequired)
+        2 => .Some(.Denied)
+        3 => .Some(.Restricted)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MacHelperFormat {
+    pub width: u64
+    pub height: u64
+    pub rate_num: u64
+    pub rate_den: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MacHelperDevice {
+    pub id: str
+    pub name: str
+    pub formats: Vec<MacHelperFormat>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MacHelperDiscovery {
+    pub permission: MacHelperPermission
+    pub devices: Vec<MacHelperDevice>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MacAudioFormat {
+    pub sample_rate: u64
+    pub channels: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MacAudioDevice {
+    pub id: str
+    pub name: str
+    pub formats: Vec<MacAudioFormat>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MacAudioDiscovery {
+    pub permission: MacHelperPermission
+    pub devices: Vec<MacAudioDevice>
+}
+
+priv fn mac_magic_matches(bytes: [u8], at: u64, magic: [u8; 8]) -> bool {
+    if at > bytes.len() || bytes.len() - at < 8 { return false }
+    let i: u64 = 0
+    while i < 8 {
+        if bytes[at + i] != magic[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn mac_gcd(a: u64, b: u64) -> u64 {
+    loop (x: u64 = a, y: u64 = b) {
+        if y == 0 { break x }
+        continue(y, x % y)
+    }
+}
+
+@derive(Eq, Show)
+priv struct MacStringRead {
+    value: str
+    next: u64
+}
+
+priv fn mac_read_string(
+    bytes: [u8],
+    at: u64,
+    max: u64,
+    name: str,
+) -> MacStringRead fails { MacProtocolError } {
+    let next = match io_u32_le(bytes, at) {
+        .Some(v) => at + 4,
+        .None => fail mac_error("truncated ${name} length"),
+    }
+    let length_u32 = io_u32_le(bytes, at) ?? 0
+    let length = length_u32.to_u64()
+    if length > max {
+        fail mac_error("${name} length ${length} exceeds ${max}")
+    }
+    if next > bytes.len() || bytes.len() - next < length {
+        fail mac_error("truncated ${name}")
+    }
+    let raw = bytes[next..next + length]
+    let value = match (try std.text.from_utf8_slice(raw)) {
+        .Ok(v) => v,
+        .Err(_) => fail mac_error("${name} is not UTF-8"),
+    }
+    MacStringRead { value, next: next + length }
+}
+
+pub fn mac_parse_discovery(bytes: [u8]) -> MacHelperDiscovery fails { MacProtocolError } {
+    if bytes.len() > MAC_MAX_DISCOVERY_BYTES {
+        fail mac_error("discovery output exceeds ${MAC_MAX_DISCOVERY_BYTES} bytes")
+    }
+    if !mac_magic_matches(bytes, 0, MAC_DISCOVERY_MAGIC) {
+        fail mac_error("invalid discovery magic")
+    }
+    let permission = match io_byte(bytes, 8) {
+        .Some(code) => match MacHelperPermission.from_code(code) {
+            .Some(p) => p,
+            .None => fail mac_error("unknown camera permission state ${code}"),
+        },
+        .None => fail mac_error("truncated discovery permission"),
+    }
+    let count = match io_u32_le(bytes, 9) {
+        .Some(v) => v.to_u64(),
+        .None => fail mac_error("truncated discovery device count"),
+    }
+    if count > MAC_MAX_DEVICES {
+        fail mac_error("device count ${count} exceeds ${MAC_MAX_DEVICES}")
+    }
+    let at: u64 = 13
+    let devices: Vec<MacHelperDevice> = []
+    let di: u64 = 0
+    while di < count {
+        let id_read = mac_read_string(bytes, at, MAC_MAX_STRING_BYTES, "device id")?
+        if id_read.value.len() == 0 {
+            fail mac_error("camera device id is empty")
+        }
+        let at2 = id_read.next
+        let name_read = mac_read_string(bytes, at2, MAC_MAX_STRING_BYTES, "device name")?
+        let at3 = name_read.next
+        let format_count = match io_u32_le(bytes, at3) {
+            .Some(v) => v.to_u64(),
+            .None => fail mac_error("truncated format count"),
+        }
+        if format_count > MAC_MAX_FORMATS_PER_DEVICE {
+            fail mac_error("format count ${format_count} exceeds ${MAC_MAX_FORMATS_PER_DEVICE}")
+        }
+        let at4 = at3 + 4
+        let formats: Vec<MacHelperFormat> = []
+        let fi: u64 = 0
+        while fi < format_count {
+            let fmt_at = at4 + fi * 16
+            let width = match io_u32_le(bytes, fmt_at) {
+                .Some(v) => v.to_u64(),
+                .None => fail mac_error("truncated camera format width"),
+            }
+            let height = match io_u32_le(bytes, fmt_at + 4) {
+                .Some(v) => v.to_u64(),
+                .None => fail mac_error("truncated camera format height"),
+            }
+            let rate_num = match io_u32_le(bytes, fmt_at + 8) {
+                .Some(v) => v.to_u64(),
+                .None => fail mac_error("truncated camera frame rate numerator"),
+            }
+            let rate_den = match io_u32_le(bytes, fmt_at + 12) {
+                .Some(v) => v.to_u64(),
+                .None => fail mac_error("truncated camera frame rate denominator"),
+            }
+            if width == 0 || height == 0 || width > MAC_MAX_FRAME_WIDTH || height > MAC_MAX_FRAME_HEIGHT {
+                fail mac_error("unsupported camera dimensions ${width}x${height}")
+            }
+            if rate_num == 0 || rate_den == 0 {
+                fail mac_error("unsupported camera frame rate ${rate_num}/${rate_den}")
+            }
+            if mac_gcd(rate_num, rate_den) != 1 {
+                fail mac_error("camera frame rate ${rate_num}/${rate_den} is not normalized")
+            }
+            if rate_num > 2_147_483_647 || rate_num > MAC_MAX_FRAMES_PER_SECOND * rate_den {
+                fail mac_error("unsupported camera frame rate ${rate_num}/${rate_den}")
+            }
+            formats.push(MacHelperFormat { width, height, rate_num, rate_den })
+            fi += 1
+        }
+        devices.push(MacHelperDevice { id: id_read.value, name: name_read.value, formats })
+        at = at4 + format_count * 16
+        di += 1
+    }
+    if at != bytes.len() {
+        fail mac_error("trailing discovery bytes")
+    }
+    MacHelperDiscovery { permission, devices }
+}
+
+pub fn mac_encode_discovery(discovery: MacHelperDiscovery) -> Vec<u8> fails { MacProtocolError } {
+    if discovery.devices.len() > MAC_MAX_DEVICES { fail mac_error("too many devices") }
+    let out: Vec<u8> = []
+    out.push_bytes(MAC_DISCOVERY_MAGIC)
+    out.push_byte(discovery.permission.code())
+    out.push_u32_le(discovery.devices.len().to_u32())
+    let devices_list = discovery.devices.clone()
+    for d in move devices_list {
+        if d.id.len() == 0 || d.id.len() > MAC_MAX_STRING_BYTES { fail mac_error("bad device id") }
+        if d.name.len() > MAC_MAX_STRING_BYTES { fail mac_error("bad device name") }
+        if d.formats.len() > MAC_MAX_FORMATS_PER_DEVICE { fail mac_error("too many formats") }
+        out.push_u32_le(d.id.len().to_u32())
+        out.push_str(d.id)
+        out.push_u32_le(d.name.len().to_u32())
+        out.push_str(d.name)
+        out.push_u32_le(d.formats.len().to_u32())
+        let formats_list = d.formats.clone()
+        for f in move formats_list {
+            if f.width == 0 || f.height == 0 || f.width > MAC_MAX_FRAME_WIDTH || f.height > MAC_MAX_FRAME_HEIGHT {
+                fail mac_error("bad format dimensions")
+            }
+            if f.rate_num == 0 || f.rate_den == 0 || mac_gcd(f.rate_num, f.rate_den) != 1 {
+                fail mac_error("bad format rate")
+            }
+            if f.rate_num > 2_147_483_647 || f.rate_num > MAC_MAX_FRAMES_PER_SECOND * f.rate_den {
+                fail mac_error("bad format rate")
+            }
+            out.push_u32_le(f.width.to_u32())
+            out.push_u32_le(f.height.to_u32())
+            out.push_u32_le(f.rate_num.to_u32())
+            out.push_u32_le(f.rate_den.to_u32())
+        }
+    }
+    if out.len() > MAC_MAX_DISCOVERY_BYTES { fail mac_error("discovery output too large") }
+    out
+}
+
+pub fn mac_parse_audio_discovery(bytes: [u8]) -> MacAudioDiscovery fails { MacProtocolError } {
+    if bytes.len() > MAC_MAX_DISCOVERY_BYTES {
+        fail mac_error("audio discovery output exceeds ${MAC_MAX_DISCOVERY_BYTES} bytes")
+    }
+    if !mac_magic_matches(bytes, 0, MAC_AUDIO_DISCOVERY_MAGIC) {
+        fail mac_error("invalid audio discovery magic")
+    }
+    let permission = match io_byte(bytes, 8) {
+        .Some(code) => match MacHelperPermission.from_code(code) {
+            .Some(p) => p,
+            .None => fail mac_error("unknown microphone permission state ${code}"),
+        },
+        .None => fail mac_error("truncated audio discovery permission"),
+    }
+    let count = match io_u32_le(bytes, 9) {
+        .Some(v) => v.to_u64(),
+        .None => fail mac_error("truncated audio device count"),
+    }
+    if count > MAC_MAX_DEVICES {
+        fail mac_error("audio device count ${count} exceeds ${MAC_MAX_DEVICES}")
+    }
+    let at: u64 = 13
+    let devices: Vec<MacAudioDevice> = []
+    let di: u64 = 0
+    while di < count {
+        let id_read = mac_read_string(bytes, at, MAC_MAX_STRING_BYTES, "audio device id")?
+        if id_read.value.len() == 0 { fail mac_error("audio device id is empty") }
+        let name_read = mac_read_string(bytes, id_read.next, MAC_MAX_STRING_BYTES, "audio device name")?
+        let at3 = name_read.next
+        let format_count = match io_u32_le(bytes, at3) {
+            .Some(v) => v.to_u64(),
+            .None => fail mac_error("truncated audio format count"),
+        }
+        if format_count > MAC_MAX_FORMATS_PER_DEVICE {
+            fail mac_error("audio format count ${format_count} exceeds ${MAC_MAX_FORMATS_PER_DEVICE}")
+        }
+        let at4 = at3 + 4
+        let formats: Vec<MacAudioFormat> = []
+        let fi: u64 = 0
+        while fi < format_count {
+            let fmt_at = at4 + fi * 5
+            let sample_rate = match io_u32_le(bytes, fmt_at) {
+                .Some(v) => v.to_u64(),
+                .None => fail mac_error("truncated audio format sample rate"),
+            }
+            let channels = match io_byte(bytes, fmt_at + 4) {
+                .Some(v) => v.to_u64(),
+                .None => fail mac_error("truncated audio format channels"),
+            }
+            if sample_rate == 0 {
+                fail mac_error("audio sample rate must be positive")
+            }
+            if sample_rate > MAC_MAX_AUDIO_SAMPLE_RATE {
+                fail mac_error("audio sample rate ${sample_rate} exceeds ${MAC_MAX_AUDIO_SAMPLE_RATE}")
+            }
+            if channels < 1 || channels > MAC_MAX_AUDIO_CHANNELS {
+                fail mac_error("unsupported audio channel count ${channels}")
+            }
+            formats.push(MacAudioFormat { sample_rate, channels })
+            fi += 1
+        }
+        devices.push(MacAudioDevice { id: id_read.value, name: name_read.value, formats })
+        at = at4 + format_count * 5
+        di += 1
+    }
+    if at != bytes.len() {
+        fail mac_error("trailing audio discovery bytes")
+    }
+    MacAudioDiscovery { permission, devices }
+}
+
+pub fn mac_encode_audio_discovery(discovery: MacAudioDiscovery) -> Vec<u8> fails { MacProtocolError } {
+    if discovery.devices.len() > MAC_MAX_DEVICES { fail mac_error("too many audio devices") }
+    let out: Vec<u8> = []
+    out.push_bytes(MAC_AUDIO_DISCOVERY_MAGIC)
+    out.push_byte(discovery.permission.code())
+    out.push_u32_le(discovery.devices.len().to_u32())
+    let devices_list = discovery.devices.clone()
+    for d in move devices_list {
+        if d.id.len() == 0 || d.id.len() > MAC_MAX_STRING_BYTES { fail mac_error("bad audio device id") }
+        if d.name.len() > MAC_MAX_STRING_BYTES { fail mac_error("bad audio device name") }
+        if d.formats.len() > MAC_MAX_FORMATS_PER_DEVICE { fail mac_error("too many audio formats") }
+        out.push_u32_le(d.id.len().to_u32())
+        out.push_str(d.id)
+        out.push_u32_le(d.name.len().to_u32())
+        out.push_str(d.name)
+        out.push_u32_le(d.formats.len().to_u32())
+        let formats_list = d.formats.clone()
+        for f in move formats_list {
+            if f.sample_rate == 0 || f.sample_rate > MAC_MAX_AUDIO_SAMPLE_RATE {
+                fail mac_error("bad audio sample rate")
+            }
+            if f.channels < 1 || f.channels > MAC_MAX_AUDIO_CHANNELS {
+                fail mac_error("bad audio channels")
+            }
+            out.push_u32_le(f.sample_rate.to_u32())
+            out.push_byte(f.channels.to_u8())
+        }
+    }
+    if out.len() > MAC_MAX_DISCOVERY_BYTES { fail mac_error("audio discovery output too large") }
+    out
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MacFrameMetadata {
+    pub sequence: u64
+    pub native_dropped_total: u64
+    pub pts_value: i64
+    pub pts_timescale: i64
+    pub duration_value: i64
+    pub duration_timescale: i64
+    pub width: u64
+    pub height: u64
+    pub stride: u64
+    pub payload_len: u64
+    pub primaries: u64
+    pub transfer: u64
+}
+
+@derive(Eq, Show)
+pub struct MacFrameRecord {
+    pub metadata: MacFrameMetadata
+    pub payload: Vec<u8>
+}
+
+pub fn mac_decode_frame_metadata(bytes: [u8]) -> MacFrameMetadata fails { MacProtocolError } {
+    if bytes.len() < MAC_FRAME_METADATA_BYTES {
+        fail mac_error("truncated frame metadata")
+    }
+    let sequence = match io_u64_le(bytes, 0) {
+        .Some(v) => v,
+        .None => fail mac_error("truncated frame sequence"),
+    }
+    let native_dropped_total = match io_u64_le(bytes, 8) {
+        .Some(v) => v,
+        .None => fail mac_error("truncated native dropped total"),
+    }
+    let pts_value = match io_i64_le(bytes, 16) {
+        .Some(v) => v,
+        .None => fail mac_error("truncated frame PTS"),
+    }
+    let pts_timescale = match io_i32_le(bytes, 24) {
+        .Some(v) => v.to_i64(),
+        .None => fail mac_error("truncated PTS timescale"),
+    }
+    let duration_value = match io_i64_le(bytes, 28) {
+        .Some(v) => v,
+        .None => fail mac_error("truncated frame duration"),
+    }
+    let duration_timescale = match io_i32_le(bytes, 36) {
+        .Some(v) => v.to_i64(),
+        .None => fail mac_error("truncated duration timescale"),
+    }
+    let width = match io_u32_le(bytes, 40) {
+        .Some(v) => v.to_u64(),
+        .None => fail mac_error("truncated frame width"),
+    }
+    let height = match io_u32_le(bytes, 44) {
+        .Some(v) => v.to_u64(),
+        .None => fail mac_error("truncated frame height"),
+    }
+    let stride = match io_u32_le(bytes, 48) {
+        .Some(v) => v.to_u64(),
+        .None => fail mac_error("truncated frame stride"),
+    }
+    let payload_len = match io_u32_le(bytes, 52) {
+        .Some(v) => v.to_u64(),
+        .None => fail mac_error("truncated frame payload length"),
+    }
+    let primaries = match io_byte(bytes, 56) {
+        .Some(v) => v.to_u64(),
+        .None => fail mac_error("truncated frame primaries"),
+    }
+    let transfer = match io_byte(bytes, 57) {
+        .Some(v) => v.to_u64(),
+        .None => fail mac_error("truncated frame transfer"),
+    }
+    if primaries < 1 || primaries > 3 {
+        fail mac_error("unsupported camera color primaries code ${primaries}")
+    }
+    if transfer < 1 || transfer > 2 {
+        fail mac_error("unsupported camera transfer function code ${transfer}")
+    }
+    if pts_timescale <= 0 {
+        fail mac_error("capture PTS timescale must be positive")
+    }
+    if duration_timescale <= 0 {
+        fail mac_error("capture duration timescale must be positive")
+    }
+    if duration_value <= 0 {
+        fail mac_error("capture duration must be positive")
+    }
+    if width == 0 || height == 0 || width > MAC_MAX_FRAME_WIDTH || height > MAC_MAX_FRAME_HEIGHT {
+        fail mac_error("unsupported frame dimensions ${width}x${height}")
+    }
+    let min_stride = width * 4
+    if stride < min_stride {
+        fail mac_error("BGRA frame stride is too small")
+    }
+    if height != 0 && stride > std.u64.MAX / height {
+        fail mac_error("frame payload size overflow")
+    }
+    let expected_payload = stride * height
+    if expected_payload != payload_len {
+        fail mac_error("frame payload length disagrees with stride and height")
+    }
+    if payload_len > MAC_MAX_FRAME_BYTES {
+        fail mac_error("frame payload exceeds ${MAC_MAX_FRAME_BYTES} bytes")
+    }
+    MacFrameMetadata {
+        sequence,
+        native_dropped_total,
+        pts_value,
+        pts_timescale,
+        duration_value,
+        duration_timescale,
+        width,
+        height,
+        stride,
+        payload_len,
+        primaries,
+        transfer,
+    }
+}
+
+pub fn mac_encode_frame_metadata(meta: MacFrameMetadata) -> Vec<u8> fails { MacProtocolError } {
+    if meta.pts_timescale <= 0 || meta.pts_timescale > 2_147_483_647 {
+        fail mac_error("capture PTS timescale must be positive")
+    }
+    if meta.duration_timescale <= 0 || meta.duration_timescale > 2_147_483_647 {
+        fail mac_error("capture duration timescale must be positive")
+    }
+    if meta.duration_value <= 0 { fail mac_error("capture duration must be positive") }
+    if meta.width == 0 || meta.height == 0 || meta.width > MAC_MAX_FRAME_WIDTH || meta.height > MAC_MAX_FRAME_HEIGHT {
+        fail mac_error("unsupported frame dimensions")
+    }
+    if meta.stride < meta.width * 4 { fail mac_error("BGRA frame stride is too small") }
+    if meta.stride > std.u64.MAX / meta.height { fail mac_error("frame payload size overflow") }
+    if meta.stride * meta.height != meta.payload_len { fail mac_error("frame payload length mismatch") }
+    if meta.primaries < 1 || meta.primaries > 3 { fail mac_error("invalid primaries") }
+    if meta.transfer < 1 || meta.transfer > 2 { fail mac_error("invalid transfer") }
+    if meta.payload_len > MAC_MAX_FRAME_BYTES { fail mac_error("frame payload too large") }
+    let out: Vec<u8> = []
+    out.push_u64_le(meta.sequence)
+    out.push_u64_le(meta.native_dropped_total)
+    out.push_u64_le(meta.pts_value.to_u64())
+    out.push_u32_le(meta.pts_timescale.to_u32())
+    out.push_u64_le(meta.duration_value.to_u64())
+    out.push_u32_le(meta.duration_timescale.to_u32())
+    out.push_u32_le(meta.width.to_u32())
+    out.push_u32_le(meta.height.to_u32())
+    out.push_u32_le(meta.stride.to_u32())
+    out.push_u32_le(meta.payload_len.to_u32())
+    out.push_byte(meta.primaries.to_u8())
+    out.push_byte(meta.transfer.to_u8())
+    out
+}
+
+pub fn mac_encode_frame_record(meta: MacFrameMetadata, payload: Vec<u8>) -> Vec<u8> fails { MacProtocolError } {
+    if payload.len() != meta.payload_len { fail mac_error("payload length mismatch") }
+    let metadata = mac_encode_frame_metadata(meta)?
+    if 58 + payload.len() > MAC_MAX_FRAME_BYTES {
+        fail mac_error("capture record exceeds ${MAC_MAX_FRAME_BYTES} bytes")
+    }
+    let record_len = 58 + payload.len()
+    let out: Vec<u8> = []
+    out.push_u32_le(record_len.to_u32())
+    out.push_bytes(metadata)
+    out.push_bytes(payload)
+    out
+}
+
+pub fn mac_decode_frame_record(bytes: [u8]) -> MacFrameRecord fails { MacProtocolError } {
+    let record_len = match io_u32_le(bytes, 0) {
+        .Some(v) => v.to_u64(),
+        .None => fail mac_error("truncated frame record length")
+    }
+    if record_len > MAC_MAX_FRAME_BYTES {
+        fail mac_error("capture record exceeds ${MAC_MAX_FRAME_BYTES} bytes")
+    }
+    if record_len < MAC_FRAME_METADATA_BYTES {
+        fail mac_error("capture record is shorter than metadata")
+    }
+    if bytes.len() < 4 + record_len {
+        fail mac_error("truncated frame record")
+    }
+    let metadata_bytes = bytes[4..4 + MAC_FRAME_METADATA_BYTES]
+    let metadata = mac_decode_frame_metadata(metadata_bytes)?
+    let payload_len = metadata.payload_len
+    if payload_len != record_len - MAC_FRAME_METADATA_BYTES {
+        fail mac_error("capture record and BGRA payload lengths disagree")
+    }
+    let payload = bytes[4 + MAC_FRAME_METADATA_BYTES..4 + record_len].to_vec()
+    let active = metadata.width * 4
+    let rows = metadata.height
+    let stride = metadata.stride
+    let ri: u64 = 0
+    while ri < rows {
+        let base = ri * stride
+        let px: u64 = 0
+        while px < metadata.width {
+            if payload[base + px * 4 + 3] != 255 {
+                fail mac_error("camera BGRA frame contains nonopaque active pixels")
+            }
+            px += 1
+        }
+        ri += 1
+    }
+    MacFrameRecord { metadata, payload }
+}
+
+priv fn mac_normalize_nanos(value: i64, timescale: i64) -> Option<i64> {
+    if timescale <= 0 { return .None }
+    let magnitude = value.unsigned_abs()
+    let ts = timescale.to_u64()
+    let q = magnitude / ts
+    let r = magnitude % ts
+    if q > 9_223_372_036 || q.saturating_mul(1_000_000_000) > 9_223_372_036_854_775_807 {
+        return .None
+    }
+    let whole = q * 1_000_000_000
+    let frac = r.saturating_mul(1_000_000_000) / ts
+    let total = whole.saturating_add(frac)
+    if total > 9_223_372_036_854_775_807 { return .None }
+    let signed = total.to_i64()
+    if value < 0 { .Some(0 - signed) } else { .Some(signed) }
+}
+
+priv fn mac_duration_nanos(value: i64, timescale: i64) -> Option<u64> {
+    if value <= 0 || timescale <= 0 { return .None }
+    let magnitude = value.unsigned_abs()
+    let ts = timescale.to_u64()
+    let q = magnitude / ts
+    let r = magnitude % ts
+    if q > 18_446_744_073 { return .None }
+    let whole = q.saturating_mul(1_000_000_000)
+    let frac = r.saturating_mul(1_000_000_000) / ts
+    .Some(std.u64.saturating_add(whole, frac))
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MacDimensions {
+    pub width: u64
+    pub height: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MacFrameReader {
+    pub clock_domain: u64,
+    pub expected: Option<MacDimensions>,
+    pub previous_sequence: Option<u64>,
+    pub previous_native_dropped_total: Option<u64>,
+    pub previous_pts_nanos: Option<i64>,
+    pub frames: u64,
+}
+
+pub fn MacFrameReader.new(clock_domain: u64, expected: Option<MacDimensions>) -> MacFrameReader {
+    MacFrameReader {
+        clock_domain,
+        expected,
+        previous_sequence: .None,
+        previous_native_dropped_total: .None,
+        previous_pts_nanos: .None,
+        frames: 0,
+    }
+}
+
+pub fn MacFrameReader.read_frame(
+    mut r: MacFrameReader,
+    bytes: [u8],
+) -> MacFrameRecord fails { MacProtocolError } {
+    let record = mac_decode_frame_record(bytes)?
+    if 4 + record.metadata.payload_len > MAC_MAX_FRAME_BYTES + 4 {
+        fail mac_error("capture record too large")
+    }
+    let meta = record.metadata
+    match r.expected {
+        .Some(dim) => {
+            if dim.width != meta.width || dim.height != meta.height {
+                fail mac_error("captured frame dimensions do not match negotiated size")
+            }
+        }
+        .None => (),
+    }
+    match r.previous_sequence {
+        .Some(prev) => {
+            if prev == std.u64.MAX { fail mac_error("capture sequence overflow") }
+            if meta.sequence != prev + 1 {
+                fail mac_error("capture sequence does not follow previous")
+            }
+        }
+        .None => (),
+    }
+    match r.previous_native_dropped_total {
+        .Some(prev) => {
+            if meta.native_dropped_total < prev {
+                fail mac_error("native dropped total went backwards")
+            }
+        }
+        .None => (),
+    }
+    let normalized = match mac_normalize_nanos(meta.pts_value, meta.pts_timescale) {
+        .Some(v) => v,
+        .None => fail mac_error("invalid PTS normalization"),
+    }
+    match r.previous_pts_nanos {
+        .Some(prev) => {
+            if normalized <= prev {
+                fail mac_error("capture PTS does not follow previous")
+            }
+        }
+        .None => (),
+    }
+    match mac_duration_nanos(meta.duration_value, meta.duration_timescale) {
+        .Some(_) => (),
+        .None => fail mac_error("invalid duration normalization"),
+    }
+    r.previous_sequence = .Some(meta.sequence)
+    r.previous_native_dropped_total = .Some(meta.native_dropped_total)
+    r.previous_pts_nanos = .Some(normalized)
+    if r.frames < std.u64.MAX { r.frames += 1 }
+    record
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MacAudioBlockMetadata {
+    pub sequence: u64
+    pub native_dropped_total: u64
+    pub pts_value: i64
+    pub pts_timescale: i64
+    pub sample_rate: u64
+    pub channels: u64
+    pub sample_count: u64,
+    pub payload_len: u64,
+}
+
+pub fn mac_decode_audio_block_metadata(bytes: [u8]) -> MacAudioBlockMetadata fails { MacProtocolError } {
+    if bytes.len() < MAC_AUDIO_BLOCK_METADATA_BYTES {
+        fail mac_error("truncated audio block metadata")
+    }
+    let sequence = match io_u64_le(bytes, 0) {
+        .Some(v) => v,
+        .None => fail mac_error("truncated audio sequence"),
+    }
+    let native_dropped_total = match io_u64_le(bytes, 8) {
+        .Some(v) => v,
+        .None => fail mac_error("truncated audio dropped total"),
+    }
+    let pts_value = match io_i64_le(bytes, 16) {
+        .Some(v) => v,
+        .None => fail mac_error("truncated audio PTS"),
+    }
+    let pts_timescale = match io_i32_le(bytes, 24) {
+        .Some(v) => v.to_i64(),
+        .None => fail mac_error("truncated audio PTS timescale"),
+    }
+    let sample_rate = match io_u32_le(bytes, 28) {
+        .Some(v) => v.to_u64(),
+        .None => fail mac_error("truncated audio sample rate"),
+    }
+    let channels = match io_byte(bytes, 32) {
+        .Some(v) => v.to_u64(),
+        .None => fail mac_error("truncated audio channels"),
+    }
+    let sample_count = match io_u32_le(bytes, 33) {
+        .Some(v) => v.to_u64(),
+        .None => fail mac_error("truncated audio sample count"),
+    }
+    let payload_len = match io_u32_le(bytes, 37) {
+        .Some(v) => v.to_u64(),
+        .None => fail mac_error("truncated audio payload length"),
+    }
+    if pts_timescale <= 0 { fail mac_error("audio PTS timescale must be positive") }
+    if sample_rate == 0 { fail mac_error("audio sample rate must be positive") }
+    if sample_rate > MAC_MAX_AUDIO_SAMPLE_RATE {
+        fail mac_error("audio sample rate ${sample_rate} exceeds ${MAC_MAX_AUDIO_SAMPLE_RATE}")
+    }
+    if channels < 1 || channels > MAC_MAX_AUDIO_CHANNELS {
+        fail mac_error("unsupported audio channel count ${channels}")
+    }
+    if sample_count < 1 || sample_count > MAC_MAX_AUDIO_SAMPLES_PER_BLOCK {
+        fail mac_error("audio sample count ${sample_count} is outside 1..=${MAC_MAX_AUDIO_SAMPLES_PER_BLOCK}")
+    }
+    let expected_payload = sample_count * channels * 4
+    if expected_payload != payload_len {
+        fail mac_error("audio record metadata and payload lengths disagree")
+    }
+    if payload_len > MAC_MAX_AUDIO_BLOCK_BYTES {
+        fail mac_error("audio payload exceeds ${MAC_MAX_AUDIO_BLOCK_BYTES} bytes")
+    }
+    MacAudioBlockMetadata {
+        sequence,
+        native_dropped_total,
+        pts_value,
+        pts_timescale,
+        sample_rate,
+        channels,
+        sample_count,
+        payload_len,
+    }
+}
+
+pub fn mac_encode_audio_block_metadata(meta: MacAudioBlockMetadata) -> Vec<u8> fails { MacProtocolError } {
+    if meta.pts_timescale <= 0 || meta.pts_timescale > 2_147_483_647 { fail mac_error("invalid audio PTS timescale") }
+    if meta.sample_rate < 1 || meta.sample_rate > MAC_MAX_AUDIO_SAMPLE_RATE { fail mac_error("invalid audio sample rate") }
+    if meta.channels < 1 || meta.channels > MAC_MAX_AUDIO_CHANNELS { fail mac_error("invalid audio channels") }
+    if meta.sample_count < 1 || meta.sample_count > MAC_MAX_AUDIO_SAMPLES_PER_BLOCK { fail mac_error("invalid audio sample count") }
+    if meta.sample_count * meta.channels * 4 != meta.payload_len { fail mac_error("invalid audio payload length") }
+    let out: Vec<u8> = []
+    out.push_u64_le(meta.sequence)
+    out.push_u64_le(meta.native_dropped_total)
+    out.push_u64_le(meta.pts_value.to_u64())
+    out.push_u32_le(meta.pts_timescale.to_u32())
+    out.push_u32_le(meta.sample_rate.to_u32())
+    out.push_byte(meta.channels.to_u8())
+    out.push_u32_le(meta.sample_count.to_u32())
+    out.push_u32_le(meta.payload_len.to_u32())
+    out
+}
+
+@derive(Eq, Show)
+pub struct MacAudioBlockRecord {
+    pub metadata: MacAudioBlockMetadata
+    pub payload: Vec<u8>
+}
+
+pub fn mac_encode_audio_block_record(
+    meta: MacAudioBlockMetadata,
+    payload: Vec<u8>,
+) -> Vec<u8> fails { MacProtocolError } {
+    if payload.len() != meta.payload_len { fail mac_error("audio payload length mismatch") }
+    let metadata = mac_encode_audio_block_metadata(meta)?
+    if 41 + payload.len() > 41 + MAC_MAX_AUDIO_BLOCK_BYTES {
+        fail mac_error("audio record exceeds bound")
+    }
+    let out: Vec<u8> = []
+    out.push_u32_le((41 + payload.len()).to_u32())
+    out.push_bytes(metadata)
+    out.push_bytes(payload)
+    out
+}
+
+pub fn mac_decode_audio_block_record(bytes: [u8]) -> MacAudioBlockRecord fails { MacProtocolError } {
+    let record_len = match io_u32_le(bytes, 0) {
+        .Some(v) => v.to_u64(),
+        .None => fail mac_error("truncated audio record length")
+    }
+    let max_record = MAC_AUDIO_BLOCK_METADATA_BYTES + MAC_MAX_AUDIO_BLOCK_BYTES
+    if record_len < MAC_AUDIO_BLOCK_METADATA_BYTES || record_len > max_record {
+        fail mac_error("audio record length ${record_len} is out of bounds")
+    }
+    if bytes.len() < 4 + record_len {
+        fail mac_error("truncated audio record")
+    }
+    let metadata = mac_decode_audio_block_metadata(bytes[4..4 + MAC_AUDIO_BLOCK_METADATA_BYTES])?
+    if metadata.payload_len != record_len - MAC_AUDIO_BLOCK_METADATA_BYTES {
+        fail mac_error("audio record metadata and payload lengths disagree")
+    }
+    let payload = bytes[4 + MAC_AUDIO_BLOCK_METADATA_BYTES..4 + record_len].to_vec()
+    let sample_total = metadata.sample_count * metadata.channels
+    let si: u64 = 0
+    while si < sample_total {
+        let bits = io_u32_le(payload, si * 4)
+        match bits {
+            .Some(v) => {
+                if (v & 0x7f80_0000) == 0x7f80_0000 {
+                    fail mac_error("audio payload contains a non-finite sample")
+                }
+            }
+            .None => fail mac_error("truncated audio payload sample"),
+        }
+        si += 1
+    }
+    MacAudioBlockRecord { metadata, payload }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MacAudioBlockReader {
+    pub clock_domain: u64,
+    pub expected_format: Option<MacAudioFormat>,
+    pub previous_sequence: Option<u64>,
+    pub previous_native_dropped_total: Option<u64>,
+    pub previous_pts_nanos: Option<i64>,
+    pub blocks: u64,
+}
+
+pub fn MacAudioBlockReader.new(clock_domain: u64, expected_format: Option<MacAudioFormat>) -> MacAudioBlockReader {
+    MacAudioBlockReader {
+        clock_domain,
+        expected_format,
+        previous_sequence: .None,
+        previous_native_dropped_total: .None,
+        previous_pts_nanos: .None,
+        blocks: 0,
+    }
+}
+
+pub fn MacAudioBlockReader.read_block(
+    mut r: MacAudioBlockReader,
+    bytes: [u8],
+) -> MacAudioBlockRecord fails { MacProtocolError } {
+    let record = mac_decode_audio_block_record(bytes)?
+    let meta = record.metadata
+    match r.expected_format {
+        .Some(expected) => {
+            if expected.sample_rate != meta.sample_rate || expected.channels != meta.channels {
+                fail mac_error("captured audio format does not match negotiated format")
+            }
+        }
+        .None => (),
+    }
+    match r.previous_sequence {
+        .Some(prev) => {
+            if prev == std.u64.MAX { fail mac_error("audio capture sequence overflow") }
+            if meta.sequence != prev + 1 { fail mac_error("audio capture sequence does not follow previous") }
+        }
+        .None => (),
+    }
+    match r.previous_native_dropped_total {
+        .Some(prev) => if meta.native_dropped_total < prev { fail mac_error("audio native dropped total went backwards") },
+        .None => (),
+    }
+    let normalized = match mac_normalize_nanos(meta.pts_value, meta.pts_timescale) {
+        .Some(v) => v,
+        .None => fail mac_error("invalid audio PTS normalization"),
+    }
+    match r.previous_pts_nanos {
+        .Some(prev) => if normalized <= prev { fail mac_error("audio capture PTS does not follow previous") },
+        .None => (),
+    }
+    let duration = meta.sample_count.saturating_mul(1_000_000_000) / meta.sample_rate
+    if duration == 0 { fail mac_error("audio duration is zero") }
+    r.previous_sequence = .Some(meta.sequence)
+    r.previous_native_dropped_total = .Some(meta.native_dropped_total)
+    r.previous_pts_nanos = .Some(normalized)
+    if r.blocks < std.u64.MAX { r.blocks += 1 }
+    record
+}

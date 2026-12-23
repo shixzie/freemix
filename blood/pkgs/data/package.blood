@@ -1,0 +1,11 @@
+Package {
+    name: "freemix.data"
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.caps" }
+        Dep { name: "toml", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

@@ -1,0 +1,449 @@
+namespace freemix.audio
+
+priv fn lufs_test_close(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn lufs_test_sine(frames: u64, sr: u64, freq_hz: f64, amplitude: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(frames)
+    let rate = sr.to_f64()
+    for i in 0..frames {
+        let t = i.to_f64() / rate
+        out.push((amplitude * std.f64.sin(std.f64.TAU * freq_hz * t)).to_f32())
+    }
+    out
+}
+
+priv fn lufs_test_select(val: Option<f64>) -> f64 {
+    match val {
+        .Some(v) => v,
+        .None => -999.0,
+    }
+}
+
+priv fn lufs_test_finite_reading(r: LoudnessReading) -> bool {
+    let ok = true
+    match r.integrated_lufs { .Some(v) => if !std.f64.is_finite(v) { ok = false }, .None => {} }
+    match r.momentary_lufs { .Some(v) => if !std.f64.is_finite(v) { ok = false }, .None => {} }
+    match r.short_term_lufs { .Some(v) => if !std.f64.is_finite(v) { ok = false }, .None => {} }
+    match r.lra_lu { .Some(v) => if !std.f64.is_finite(v) { ok = false }, .None => {} }
+    match r.true_peak_dbtp { .Some(v) => if !std.f64.is_finite(v) { ok = false }, .None => {} }
+    match r.max_true_peak_dbtp { .Some(v) => if !std.f64.is_finite(v) { ok = false }, .None => {} }
+    match r.sample_peak_dbfs { .Some(v) => if !std.f64.is_finite(v) { ok = false }, .None => {} }
+    match r.max_sample_peak_dbfs { .Some(v) => if !std.f64.is_finite(v) { ok = false }, .None => {} }
+    ok
+}
+
+priv fn lufs_test_feed_mono(
+    mut m: LoudnessMeter,
+    frames: u64,
+    sr: u64,
+    freq_hz: f64,
+    amplitude: f64,
+) -> () fails { LoudnessError } {
+    let data = lufs_test_sine(frames, sr, freq_hz, amplitude)
+    LoudnessMeter.push_block_interleaved(mut m, data, 1, sr)?
+}
+
+priv fn lufs_test_freq_response_gain_sq(c: LoudnessBiquadCoeffs, freq_hz: f64, sr: u64) -> f64 {
+    let w = std.f64.TAU * freq_hz / sr.to_f64()
+    let c1 = std.f64.cos(w)
+    let s1 = std.f64.sin(w)
+    let c2 = std.f64.cos(2.0 * w)
+    let s2 = std.f64.sin(2.0 * w)
+    // e^{-jw} = c1 - j s1, e^{-j2w} = c2 - j s2
+    let num_re = c.b0 + c.b1 * c1 + c.b2 * c2
+    let num_im = -(c.b1 * s1 + c.b2 * s2)
+    let den_re = 1.0 + c.a1 * c1 + c.a2 * c2
+    let den_im = -(c.a1 * s1 + c.a2 * s2)
+    let mag_num = num_re * num_re + num_im * num_im
+    let mag_den = den_re * den_re + den_im * den_im
+    mag_num / mag_den
+}
+
+test "BS.1770 48 kHz K-weighting coefficients match the published standard" {
+    let (shelf, hp) = loudness_k_weighting_coeffs(48_000)?
+    assert lufs_test_close(shelf.b0, 1.535_124_859_586_97, 1.0e-8)
+    assert lufs_test_close(shelf.b1, -2.691_696_189_406_38, 1.0e-8)
+    assert lufs_test_close(shelf.b2, 1.198_392_810_852_85, 1.0e-8)
+    assert lufs_test_close(shelf.a1, -1.690_659_293_182_41, 1.0e-8)
+    assert lufs_test_close(shelf.a2, 0.732_480_774_215_85, 1.0e-8)
+    assert lufs_test_close(hp.b0, 1.0, 1.0e-12)
+    assert lufs_test_close(hp.b1, -2.0, 1.0e-12)
+    assert lufs_test_close(hp.b2, 1.0, 1.0e-12)
+    assert lufs_test_close(hp.a1, -1.990_047_454_833_98, 1.0e-8)
+    assert lufs_test_close(hp.a2, 0.990_072_250_366_21, 1.0e-8)
+    // Stage 1 is +4 dB shelf; both filters are stable.
+    assert shelf.b0 > 1.0
+    assert hp.a2 < 1.0
+    // Validation: rejects out-of-range sample rate and layout mismatch.
+    let bad_rate = try {
+        let _ = loudness_k_weighting_coeffs(4_000)?
+        false
+    } catch { LoudnessError.InvalidSampleRate { .. } => true, _ => false }
+    assert bad_rate
+    let bad_layout = try {
+        let _ = loudness_layout_weights(.Stereo, 3)?
+        false
+    } catch { LoudnessError.LayoutChannelsMismatch { .. } => true, _ => false }
+    assert bad_layout
+}
+
+test "1 kHz 0 dBFS stereo sine matches analytic BS.1770 formula within 0.2 LU" {
+    let sr: u64 = 48_000
+    let frames: u64 = 24_000 // 0.5 s -> five 100 ms hops
+    let meter = LoudnessMeter.new(sr, .Stereo, 0)?
+    let mono = lufs_test_sine(frames, sr, 1_000.0, 1.0)
+    let stereo: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        stereo.push(mono[i])
+        stereo.push(mono[i])
+    }
+    LoudnessMeter.push_block_interleaved(mut meter, stereo, 2, sr)?
+    let reading = LoudnessMeter.reading(meter)
+    // Analytic BS.1770-4: L = -0.691 + 10 log10(sum_i G_i z_i).
+    // For two in-phase full-scale channels at 1 kHz with RMS^2 = 0.5 each,
+    // z_i = 0.5 * |H(1 kHz)|^2, G_i = 1, so sum = |H|^2 (about 1.169).
+    let (shelf, hp) = loudness_k_weighting_coeffs(sr)?
+    let gain_sq = lufs_test_freq_response_gain_sq(shelf, 1_000.0, sr)
+        * lufs_test_freq_response_gain_sq(hp, 1_000.0, sr)
+    let expected = -0.691 + 10.0 * std.f64.log10(gain_sq)
+    // EBU Tech 3341 reference: a 1 kHz 0 dBFS stereo sine reads ~0 LUFS
+    // (the raw -3.01 dBFS RMS is offset by the K-weighting shelf).
+    assert lufs_test_close(expected, 0.0, 0.25)
+    let momentary = lufs_test_select(reading.momentary_lufs)
+    let integrated = lufs_test_select(reading.integrated_lufs)
+    assert lufs_test_close(momentary, expected, 0.2)
+    assert lufs_test_close(integrated, expected, 0.2)
+    assert reading.short_term_lufs is .None
+    assert reading.lra_lu is .None
+    assert reading.gated_blocks >= 1
+    assert lufs_test_finite_reading(reading)
+    let tp = lufs_test_select(reading.true_peak_dbtp)
+    let sp = lufs_test_select(reading.sample_peak_dbfs)
+    assert tp >= sp - 1.0e-9
+    assert lufs_test_close(sp, 0.0, 0.1)
+    assert lufs_test_close(tp, 0.0, 0.5)
+}
+
+test "doubling signal amplitude increases loudness by 6.02 LU within 0.05 LU" {
+    let sr: u64 = 8_000
+    let frames: u64 = 4_000 // 0.5 s at 8 kHz
+    let quiet = LoudnessMeter.new(sr, .Stereo, 0)?
+    let loud = LoudnessMeter.new(sr, .Stereo, 0)?
+    let base: Vec<f32> = Vec.with_capacity(frames * 2)
+    let double: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        let s = (0.5 * std.f64.sin(std.f64.TAU * 1_000.0 * i.to_f64() / sr.to_f64())).to_f32()
+        base.push(s)
+        base.push(s)
+        double.push(s * 2.0)
+        double.push(s * 2.0)
+    }
+    LoudnessMeter.push_block_interleaved(mut quiet, base, 2, sr)?
+    LoudnessMeter.push_block_interleaved(mut loud, double, 2, sr)?
+    let lq = lufs_test_select(LoudnessMeter.reading(quiet).integrated_lufs)
+    let ll = lufs_test_select(LoudnessMeter.reading(loud).integrated_lufs)
+    let delta = ll - lq
+    assert lufs_test_close(delta, 6.020_599_913, 0.05)
+}
+
+test "silence is unmeasurable without NaN and sub-gate tone has no integrated loudness" {
+    let sr: u64 = 8_000
+    let frames: u64 = 3_300 // 0.4125 s -> three hops? 3300/800 = 4 completed hops
+    let silent_meter = LoudnessMeter.new(sr, .Stereo, 0)?
+    LoudnessMeter.push_silence(mut silent_meter, frames)
+    let sr_read = LoudnessMeter.reading(silent_meter)
+    assert sr_read.integrated_lufs is .None
+    assert sr_read.momentary_lufs is .None
+    assert sr_read.short_term_lufs is .None
+    assert sr_read.lra_lu is .None
+    assert sr_read.true_peak_dbtp is .None
+    assert sr_read.sample_peak_dbfs is .None
+    assert sr_read.gated_blocks == 0
+    assert sr_read.measured_hops == 4
+    assert lufs_test_finite_reading(sr_read)
+
+    // -75 dBFS 1 kHz stereo sits below the -70 LUFS absolute gate.
+    let quiet_meter = LoudnessMeter.new(sr, .Stereo, 0)?
+    let amp = std.f64.pow(10.0, -75.0 / 20.0)
+    let data: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        let s = (amp * std.f64.sin(std.f64.TAU * 1_000.0 * i.to_f64() / sr.to_f64())).to_f32()
+        data.push(s)
+        data.push(s)
+    }
+    LoudnessMeter.push_block_interleaved(mut quiet_meter, data, 2, sr)?
+    let quiet_read = LoudnessMeter.reading(quiet_meter)
+    assert quiet_read.integrated_lufs is .None
+    assert quiet_read.gated_blocks == 0
+    let mom = lufs_test_select(quiet_read.momentary_lufs)
+    assert mom > -80.0 && mom < -70.0
+    assert lufs_test_finite_reading(quiet_read)
+}
+
+test "non-finite input is measured as silence and never emits NaN" {
+    let sr: u64 = 8_000
+    let meter = LoudnessMeter.new(sr, .Stereo, 0)?
+    let bad: Vec<f32> = Vec.with_capacity(400)
+    for i in 0..200 {
+        if i % 2 == 0 {
+            bad.push(std.f32.from_bits(0x7FC0_0000)) // NaN
+            bad.push(std.f32.from_bits(0x7F80_0000)) // +inf
+        } else {
+            bad.push(0.25)
+            bad.push(std.f32.from_bits(0xFF80_0000)) // -inf
+        }
+    }
+    LoudnessMeter.push_block_interleaved(mut meter, bad, 2, sr)?
+    let r0 = LoudnessMeter.reading(meter)
+    assert r0.integrated_lufs is .None
+    assert lufs_test_finite_reading(r0)
+    // Follow with clean audio; all reported values must remain finite.
+    let frames: u64 = 3_300
+    let data: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        let s = (0.25 * std.f64.sin(std.f64.TAU * 1_000.0 * i.to_f64() / sr.to_f64())).to_f32()
+        data.push(s)
+        data.push(s)
+    }
+    LoudnessMeter.push_block_interleaved(mut meter, data, 2, sr)?
+    let r1 = LoudnessMeter.reading(meter)
+    assert r1.integrated_lufs is .Some(_)
+    assert r1.momentary_lufs is .Some(_)
+    assert lufs_test_finite_reading(r1)
+}
+
+test "channel weights include surround 1.41 and exclude LFE" {
+    assert LoudnessChannelLabel.LowFrequency.bs1770_weight() == 0.0
+    assert LoudnessChannelLabel.LeftSurround.bs1770_weight() == 1.41
+    assert LoudnessChannelLabel.Center.bs1770_weight() == 1.0
+    let w5 = loudness_layout_weights(.FiveOne, 0)?
+    assert w5.len() == 6
+    assert w5[3] == 0.0
+    assert w5[4] == 1.41
+
+    // 5.0: three front channels at -28 dBFS and surrounds 10 log10(1.41) dB
+    // lower -> every channel contributes equally, so expected is -28 +
+    // 10 log10(5 / 2) relative to a stereo -28 reading.
+    let sr: u64 = 8_000
+    let frames: u64 = 3_300
+    let layout5 = LoudnessMeter.new(sr, .FiveOne, 0)?
+    let front = std.f64.pow(10.0, -28.0 / 20.0)
+    let surround = front / std.f64.sqrt(1.41)
+    let data: Vec<f32> = Vec.with_capacity(frames * 6)
+    for i in 0..frames {
+        let t = i.to_f64() / sr.to_f64()
+        let s = std.f64.sin(std.f64.TAU * 1_000.0 * t).to_f32()
+        data.push((front * s.to_f64()).to_f32())
+        data.push((front * s.to_f64()).to_f32())
+        data.push((front * s.to_f64()).to_f32())
+        data.push(0.0)
+        data.push((surround * s.to_f64()).to_f32())
+        data.push((surround * s.to_f64()).to_f32())
+    }
+    LoudnessMeter.push_block_interleaved(mut layout5, data, 6, sr)?
+    let l50 = lufs_test_select(LoudnessMeter.reading(layout5).integrated_lufs)
+
+    let stereo_ref = LoudnessMeter.new(sr, .Stereo, 0)?
+    let ref_data: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        let t = i.to_f64() / sr.to_f64()
+        let s = (front * std.f64.sin(std.f64.TAU * 1_000.0 * t)).to_f32()
+        ref_data.push(s)
+        ref_data.push(s)
+    }
+    LoudnessMeter.push_block_interleaved(mut stereo_ref, ref_data, 2, sr)?
+    let lstereo = lufs_test_select(LoudnessMeter.reading(stereo_ref).integrated_lufs)
+    let extra = 10.0 * std.f64.log10(5.0 / 2.0)
+    assert lufs_test_close(l50 - lstereo, extra, 0.1)
+
+    // LFE-only input is not measured even at full scale.
+    let lfe_meter = LoudnessMeter.new(sr, .FiveOne, 0)?
+    let lfe_data: Vec<f32> = Vec.with_capacity(frames * 6)
+    for i in 0..frames {
+        let s = std.f64.sin(std.f64.TAU * 1_000.0 * i.to_f64() / sr.to_f64()).to_f32()
+        lfe_data.push(0.0)
+        lfe_data.push(0.0)
+        lfe_data.push(0.0)
+        lfe_data.push(s)
+        lfe_data.push(0.0)
+        lfe_data.push(0.0)
+    }
+    LoudnessMeter.push_block_interleaved(mut lfe_meter, lfe_data, 6, sr)?
+    let lfe_read = LoudnessMeter.reading(lfe_meter)
+    assert lfe_read.momentary_lufs is .None
+    assert lfe_read.integrated_lufs is .None
+    assert lfe_read.gated_blocks == 0
+    // Sample peak still observes the physical signal.
+    assert lufs_test_select(lfe_read.sample_peak_dbfs) > -0.1
+}
+
+test "inter-sample true peak exceeds sample peak on a 45 degree fs/4 sine" {
+    let sr: u64 = 48_000
+    let frames: u64 = 4_800
+    let meter = LoudnessMeter.new(sr, .Mono, 0)?
+    let data: Vec<f32> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        let t = i.to_f64() / sr.to_f64()
+        let phase = std.f64.TAU * (sr.to_f64() / 4.0) * t + std.f64.PI / 4.0
+        data.push((0.5 * std.f64.sin(phase)).to_f32())
+    }
+    LoudnessMeter.push_block_interleaved(mut meter, data, 1, sr)?
+    let reading = LoudnessMeter.reading(meter)
+    let sp = lufs_test_select(reading.sample_peak_dbfs)
+    let tp = lufs_test_select(reading.true_peak_dbtp)
+    // Samples sit at 0.5 / sqrt(2) = -9.03 dBFS; true crest is 0.5 = -6.02 dBTP.
+    assert lufs_test_close(sp, -9.030_9, 0.1)
+    assert lufs_test_close(tp, -6.020_6, 0.4)
+    assert tp > sp + 2.0
+    assert reading.momentary_lufs is .None
+}
+
+test "relative gate drops quiet passages and measures loud section level" {
+    let sr: u64 = 8_000
+    // Hop = 800 frames (100 ms). 5 hops quiet, 8 hops loud, 5 hops quiet.
+    let reference = LoudnessMeter.new(sr, .Mono, 0)?
+    lufs_test_feed_mono(mut reference, 3_200, sr, 1_000.0, std.f64.pow(10.0, -20.0 / 20.0))?
+    let ref_level = lufs_test_select(LoudnessMeter.reading(reference).momentary_lufs)
+    let meter = LoudnessMeter.new(sr, .Mono, 0)?
+    let quiet_amp = std.f64.pow(10.0, -40.0 / 20.0)
+    let loud_amp = std.f64.pow(10.0, -20.0 / 20.0)
+    for _ in 0..5 { lufs_test_feed_mono(mut meter, 800, sr, 1_000.0, quiet_amp)? }
+    for _ in 0..20 { lufs_test_feed_mono(mut meter, 800, sr, 1_000.0, loud_amp)? }
+    for _ in 0..5 { lufs_test_feed_mono(mut meter, 800, sr, 1_000.0, quiet_amp)? }
+    let reading = LoudnessMeter.reading(meter)
+    let integrated = lufs_test_select(reading.integrated_lufs)
+    assert lufs_test_close(integrated, ref_level, 1.0)
+    assert reading.gated_blocks > 0
+    assert lufs_test_finite_reading(reading)
+}
+
+test "loudness range is near zero for steady tone and grows for contrasting passages" {
+    let sr: u64 = 8_000
+    // Mono 4 s steady tone = 32_000 frames at 8 kHz.
+    let frames: u64 = 32_000
+    let steady = LoudnessMeter.new(sr, .Mono, 0)?
+    let steady_data = lufs_test_sine(frames, sr, 1_000.0, 0.2)
+    LoudnessMeter.push_block_interleaved(mut steady, steady_data, 1, sr)?
+    let steady_read = LoudnessMeter.reading(steady)
+    let lra_steady = lufs_test_select(steady_read.lra_lu)
+    assert lra_steady >= 0.0 && lra_steady <= 0.2
+    let short_term = lufs_test_select(steady_read.short_term_lufs)
+    let momentary = lufs_test_select(steady_read.momentary_lufs)
+    assert lufs_test_close(short_term, momentary, 0.1)
+
+    // 2 s at -20 dBFS then 2 s at -30 dBFS (10 LU apart).
+    let contrast = LoudnessMeter.new(sr, .Mono, 0)?
+    let high = lufs_test_sine(16_000, sr, 1_000.0, std.f64.pow(10.0, -20.0 / 20.0))
+    let low = lufs_test_sine(16_000, sr, 1_000.0, std.f64.pow(10.0, -30.0 / 20.0))
+    LoudnessMeter.push_block_interleaved(mut contrast, high, 1, sr)?
+    LoudnessMeter.push_block_interleaved(mut contrast, low, 1, sr)?
+    let contrast_read = LoudnessMeter.reading(contrast)
+    let lra_contrast = lufs_test_select(contrast_read.lra_lu)
+    assert lra_contrast > 2.0
+    assert lufs_test_finite_reading(contrast_read)
+}
+
+test "reset measurement restarts integrated, LRA and peaks but keeps momentary running" {
+    let sr: u64 = 8_000
+    let meter = LoudnessMeter.new(sr, .Mono, 0)?
+    let loud = lufs_test_sine(4_000, sr, 1_000.0, 0.25)
+    LoudnessMeter.push_block_interleaved(mut meter, loud, 1, sr)?
+    let before = LoudnessMeter.take_reading(mut meter)
+    assert before.integrated_lufs is .Some(_)
+    assert before.max_true_peak_dbtp is .Some(_)
+    assert before.true_peak_dbtp is .Some(_)
+    let after_take = LoudnessMeter.reading(meter)
+    assert after_take.true_peak_dbtp is .None // interval peak cleared
+
+    LoudnessMeter.reset_measurement(mut meter)
+    let reset_read = LoudnessMeter.reading(meter)
+    assert reset_read.integrated_lufs is .None
+    assert reset_read.lra_lu is .None
+    assert reset_read.max_true_peak_dbtp is .None
+    assert reset_read.momentary_lufs is .Some(_)
+    assert lufs_test_finite_reading(reset_read)
+
+    // Feeding 0.5 s after a mid-hop reset: first hop partial is skipped.
+    let fresh = LoudnessMeter.new(sr, .Mono, 0)?
+    let data = lufs_test_sine(4_000, sr, 1_000.0, 0.25)
+    LoudnessMeter.push_block_interleaved(mut fresh, data, 1, sr)?
+    LoudnessMeter.reset_measurement(mut fresh)
+    let after_data = lufs_test_sine(4_000, sr, 1_000.0, 0.25)
+    LoudnessMeter.push_block_interleaved(mut fresh, after_data, 1, sr)?
+    assert LoudnessMeter.reading(fresh).integrated_lufs is .Some(_)
+    LoudnessMeter.reset(mut fresh)
+    let empty = LoudnessMeter.reading(fresh)
+    assert empty.measured_hops == 0
+    assert empty.integrated_lufs is .None
+    assert empty.true_peak_dbtp is .None
+    assert empty.sample_peak_dbfs is .None
+}
+
+test "interleaved, planar and frame APIs measure the same" {
+    let sr: u64 = 8_000
+    let frames: u64 = 400
+    let m1 = LoudnessMeter.new(sr, .Stereo, 0)?
+    let m2 = LoudnessMeter.new(sr, .Stereo, 0)?
+    let m3 = LoudnessMeter.new(sr, .Stereo, 0)?
+    let left = lufs_test_sine(frames, sr, 440.0, 0.2)
+    let right = lufs_test_sine(frames, sr, 660.0, 0.1)
+    let interleaved: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        interleaved.push(left[i])
+        interleaved.push(right[i])
+    }
+    LoudnessMeter.push_interleaved(mut m1, interleaved, 2, sr)?
+    let planar: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames { planar.push(left[i]) }
+    for i in 0..frames { planar.push(right[i]) }
+    LoudnessMeter.push_planar(mut m2, planar, 2, frames, sr)?
+    let frame: Vec<f32> = Vec.filled(2, 0.0f32)
+    for i in 0..frames {
+        frame[0] = left[i]
+        frame[1] = right[i]
+        LoudnessMeter.push_frame(mut m3, frame)
+    }
+    let r1 = LoudnessMeter.reading(m1)
+    let r2 = LoudnessMeter.reading(m2)
+    let r3 = LoudnessMeter.reading(m3)
+    assert r1.measured_hops == r2.measured_hops && r1.measured_hops == r3.measured_hops
+    assert lufs_test_close(lufs_test_select(r1.sample_peak_dbfs), lufs_test_select(r2.sample_peak_dbfs), 1.0e-9)
+    assert lufs_test_close(lufs_test_select(r1.sample_peak_dbfs), lufs_test_select(r3.sample_peak_dbfs), 1.0e-9)
+    assert lufs_test_close(lufs_test_select(r1.true_peak_dbtp), lufs_test_select(r2.true_peak_dbtp), 1.0e-6)
+    assert lufs_test_close(lufs_test_select(r1.true_peak_dbtp), lufs_test_select(r3.true_peak_dbtp), 1.0e-6)
+    // Validation failures.
+    let bad_len = try {
+        let _ = LoudnessMeter.push_interleaved(mut m1, [1.0f32, 2.0, 3.0], 2, sr)?
+        false
+    } catch { LoudnessError.SampleCountMismatch { .. } => true, _ => false }
+    assert bad_len
+    let bad_rate = try {
+        let _ = LoudnessMeter.push_interleaved(mut m1, [1.0f32, 2.0], 2, 44_100)?
+        false
+    } catch { LoudnessError.SampleRateMismatch { .. } => true, _ => false }
+    assert bad_rate
+    let bad_channels = try {
+        let _ = LoudnessMeter.new(sr, .Stereo, 3)?
+        false
+    } catch { LoudnessError.LayoutChannelsMismatch { .. } => true, _ => false }
+    assert bad_channels
+}
+
+test "cross-check against Blood audio package measure_lufs reference" {
+    let sr: u64 = 48_000
+    let frames: u64 = 24_000
+    let meter = LoudnessMeter.new(sr, .Stereo, 0)?
+    let data: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        let s = std.f64.sin(std.f64.TAU * 997.0 * i.to_f64() / sr.to_f64()).to_f32()
+        data.push(s)
+        data.push(s)
+    }
+    LoudnessMeter.push_block_interleaved(mut meter, data.clone(), 2, sr)?
+    let ours = lufs_test_select(LoudnessMeter.reading(meter).momentary_lufs)
+    let reference = audio.measure_lufs(data.view_of(), 48_000u32)
+    let theirs = reference.integrated_lufs.to_f64()
+    assert lufs_test_close(ours, theirs, 0.2)
+}

@@ -1,0 +1,694 @@
+namespace freemix.telestrator
+
+// Collaborative keystroke board: ordered operations, per-author / global undo
+// and redo with bounded history, ephemeral lasers, and rendering entry points.
+// Ported from crates/features/fm-telestrator/src/lib.rs.
+
+enum UndoChange {
+    Add { stroke_id: StrokeId }
+    Update { stroke_id: StrokeId, old_len: u64 }
+    Finalize { stroke_id: StrokeId }
+    Delete { index: u64, stroke: Stroke }
+    Clear { strokes: Vec<Stroke> }
+}
+
+struct UndoRecord {
+    author: AuthorId
+    change: UndoChange
+}
+
+enum RedoChange {
+    Add { index: u64, stroke: Stroke }
+    Update { stroke_id: StrokeId, points: Vec<Point> }
+    Finalize { stroke_id: StrokeId }
+    Delete { stroke_id: StrokeId }
+    Clear { stroke_ids: Vec<StrokeId> }
+}
+
+struct RedoRecord {
+    author: AuthorId
+    change: RedoChange
+}
+
+priv fn insert_vec_at<T>(mut v: Vec<T>, i: u64, move x: T) -> () {
+    let len = v.len()
+    v.push(move x)
+    if i < len {
+        let s = v.slice_mut(i, len + 1)
+        let k = len - i
+        while k > 0 {
+            s.swap(k - 1, k)
+            k -= 1
+        }
+    }
+}
+
+/// The authoritative state of one collaborative board.
+pub struct Board {
+    priv id: BoardId
+    priv limits: Limits
+    priv last_sequence: u64
+    priv strokes: Vec<Stroke>
+    priv operations: Vec<Operation>
+    priv undo: Vec<UndoRecord>
+    priv redo: Vec<RedoRecord>
+    priv authors: Vec<AuthorId>
+    priv lasers: Map<AuthorId, LaserPointer>
+}
+
+pub fn Board.new(id: BoardId) -> Board {
+    Board {
+        id,
+        limits: Limits.DEFAULT,
+        last_sequence: 0,
+        strokes: Vec.new<Stroke>(),
+        operations: Vec.new<Operation>(),
+        undo: Vec.new<UndoRecord>(),
+        redo: Vec.new<RedoRecord>(),
+        authors: Vec.new<AuthorId>(),
+        lasers: Map.new<AuthorId, LaserPointer>(),
+    }
+}
+
+pub fn Board.with_limits(id: BoardId, limits: Limits) -> Board fails { ModelError } {
+    let valid = limits_validated(limits)?
+    Board {
+        id,
+        limits: valid,
+        last_sequence: 0,
+        strokes: Vec.new<Stroke>(),
+        operations: Vec.new<Operation>(),
+        undo: Vec.new<UndoRecord>(),
+        redo: Vec.new<RedoRecord>(),
+        authors: Vec.new<AuthorId>(),
+        lasers: Map.new<AuthorId, LaserPointer>(),
+    }
+}
+
+pub fn Board.id(b: Board) -> BoardId { b.id }
+pub fn Board.last_sequence(b: Board) -> u64 { b.last_sequence }
+pub fn Board.strokes(b: Board) -> [Stroke] { b.strokes.view_of() }
+pub fn Board.operation_history_len(b: Board) -> u64 { b.operations.len() }
+pub fn Board.undo_history_len(b: Board) -> u64 { b.undo.len() }
+pub fn Board.redo_history_len(b: Board) -> u64 { b.redo.len() }
+pub fn Board.limits(b: Board) -> Limits { b.limits }
+pub fn Board.authors(b: Board) -> Vec<AuthorId> { b.authors.clone() }
+
+pub fn Board.stroke(b: Board, id: StrokeId) -> Option<Stroke> {
+    let i: u64 = 0
+    while i < b.strokes.len() {
+        if b.strokes[i].id.value == id.value {
+            return .Some(b.strokes[i].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn board_find_stroke(b: Board, id: StrokeId) -> Option<u64> {
+    let i: u64 = 0
+    while i < b.strokes.len() {
+        if b.strokes[i].id.value == id.value {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn board_has_author(b: Board, author: AuthorId) -> bool {
+    let i: u64 = 0
+    while i < b.authors.len() {
+        if b.authors[i].value == author.value {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn board_admit_author(b: Board, author: AuthorId) -> () fails { ModelError } {
+    if !board_has_author(b, author) && b.authors.len() >= b.limits.max_authors {
+        fail ModelError.AuthorLimitExceeded
+    }
+}
+
+priv fn board_record_author(mut b: Board, author: AuthorId) -> () {
+    if board_has_author(b, author) {
+        return
+    }
+    let pos: u64 = 0
+    let p = pos
+    while p < b.authors.len() && b.authors[p].value < author.value {
+        p += 1
+    }
+    insert_vec_at(mut b.authors, p, author)
+}
+
+priv fn board_push_undo_keep_redo(mut b: Board, record: UndoRecord) -> () {
+    b.undo.push(record.clone())
+    if b.undo.len() > b.limits.max_history {
+        b.undo.drop_front(1)
+    }
+}
+
+/// Records a fresh mutation, discarding the author's pending redo records.
+priv fn board_push_undo(mut b: Board, record: UndoRecord) -> () {
+    let author = record.author
+    let kept: Vec<RedoRecord> = Vec.new<RedoRecord>()
+    let i: u64 = 0
+    while i < b.redo.len() {
+        let r = b.redo[i].clone()
+        if r.author.value != author.value {
+            kept.push(r)
+        }
+        i += 1
+    }
+    b.redo = kept
+    b.undo.push(record.clone())
+    if b.undo.len() > b.limits.max_history {
+        b.undo.drop_front(1)
+    }
+}
+
+pub fn Board.set_laser(
+    mut b: Board,
+    author: AuthorId,
+    laser: LaserPointer,
+) -> LaserOutcome fails { ModelError } {
+    laser_validate(laser)?
+    board_admit_author(b, author)?
+    match b.lasers.lookup(author) {
+        .Some(current) if current.at_ms > laser.at_ms => return .Stale,
+        _ => ()
+    }
+    board_record_author(mut b, author)
+    b.lasers.insert(author, laser)
+    .Updated
+}
+
+/// Hides `author`'s laser pointer. Returns whether one was present.
+pub fn Board.clear_laser(mut b: Board, author: AuthorId) -> bool {
+    match b.lasers.remove(author) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn Board.laser_active(b: Board, laser: LaserPointer, now_ms: u64) -> bool {
+    now_ms.saturating_sub(laser.at_ms) < b.limits.laser_ttl_ms
+}
+
+/// Laser pointers visible at `now_ms`, in ascending author order.
+pub fn Board.active_lasers(b: Board, now_ms: u64) -> Vec<(AuthorId, LaserPointer)> {
+    let out: Vec<(AuthorId, LaserPointer)> = Vec.new<(AuthorId, LaserPointer)>()
+    let keys = b.lasers.keys_view().to_vec()
+    keys.sort()
+    for key in keys {
+        match b.lasers.lookup(key) {
+            .Some(laser) if b.laser_active(laser, now_ms) => out.push((key, laser)),
+            _ => ()
+        }
+    }
+    out
+}
+
+/// Drops expired laser pointers and returns how many were removed.
+pub fn Board.prune_lasers(mut b: Board, now_ms: u64) -> u64 {
+    let expired: Vec<AuthorId> = Vec.new<AuthorId>()
+    let keys = b.lasers.keys_view().to_vec()
+    for key in keys {
+        match b.lasers.lookup(key) {
+            .Some(laser) if !b.laser_active(laser, now_ms) => expired.push(key),
+            _ => ()
+        }
+    }
+    let removed = expired.len()
+    for key in expired {
+        let _ = b.lasers.remove(key)
+    }
+    removed
+}
+
+/// Applies exactly the next operation. Replaying an exactly equal retained
+/// operation is idempotent and does not mutate state.
+pub fn Board.apply(mut b: Board, operation: Operation) -> ApplyOutcome fails { ModelError } {
+    if operation.board_id.value != b.id.value {
+        fail ModelError.WrongBoard { expected: b.id, actual: operation.board_id }
+    }
+    let oi: u64 = 0
+    while oi < b.operations.len() {
+        let previous = b.operations[oi].clone()
+        if previous.id.value == operation.id.value || previous.sequence == operation.sequence {
+            if previous == operation {
+                return .Duplicate
+            }
+            if previous.id.value == operation.id.value {
+                fail ModelError.OperationIdConflict(operation.id)
+            }
+            fail ModelError.SequenceConflict(operation.sequence)
+        }
+        oi += 1
+    }
+    if b.last_sequence == 0xFFFF_FFFF_FFFF_FFFF {
+        fail ModelError.SequenceExhausted
+    }
+    let expected = b.last_sequence + 1
+    if operation.sequence > expected {
+        fail ModelError.SequenceGap { expected, actual: operation.sequence }
+    }
+    if operation.sequence < expected {
+        fail ModelError.OperationTooOld(operation.sequence)
+    }
+    board_admit_author(b, operation.author_id)?
+    let outcome = board_apply_kind(mut b, operation)?
+    board_record_author(mut b, operation.author_id)
+    b.last_sequence = operation.sequence
+    b.operations.push(operation.clone())
+    if b.operations.len() > b.limits.max_history {
+        b.operations.drop_front(1)
+    }
+    outcome
+}
+
+priv fn board_apply_kind(mut b: Board, operation: Operation) -> ApplyOutcome fails { ModelError } {
+    let author = operation.author_id
+    let kind = operation.kind.clone()
+    match kind {
+        .Add(stroke) => {
+            stroke_validate(stroke, b.limits.max_points_per_stroke)?
+            if stroke.author.value != author.value {
+                fail ModelError.WrongAuthor
+            }
+            if board_find_stroke(b, stroke.id) is .Some(_) {
+                fail ModelError.DuplicateStroke(stroke.id)
+            }
+            if b.strokes.len() >= b.limits.max_strokes {
+                fail ModelError.StrokeLimitExceeded
+            }
+            let sid = stroke.id
+            b.strokes.push(stroke)
+            board_push_undo(mut b, UndoRecord {
+                author,
+                change: .Add { stroke_id: sid },
+            })
+        }
+        .Update { stroke_id, points } => {
+            validate_points(points.view_of())?
+            let index = match board_find_stroke(b, stroke_id) {
+                .Some(i) => i
+                .None => fail ModelError.UnknownStroke(stroke_id),
+            }
+            if b.strokes[index].author.value != author.value {
+                fail ModelError.WrongAuthor
+            }
+            if b.strokes[index].finalized {
+                fail ModelError.StrokeFinalized(stroke_id)
+            }
+            let current_len = b.strokes[index].points.len()
+            if points.len() > b.limits.max_points_per_stroke
+                || current_len > b.limits.max_points_per_stroke - points.len()
+            {
+                fail ModelError.PointLimitExceeded
+            }
+            let pi: u64 = 0
+            while pi < points.len() {
+                let point = points[pi]
+                if stroke_has_point(b.strokes[index], point.id) {
+                    fail ModelError.DuplicatePoint(point.id)
+                }
+                pi += 1
+            }
+            let old_len = b.strokes[index].points.len()
+            for point in points {
+                b.strokes[index].points.push(point)
+            }
+            board_push_undo(mut b, UndoRecord {
+                author,
+                change: .Update { stroke_id, old_len },
+            })
+        }
+        .Finalize { stroke_id } => {
+            let index = match board_find_stroke(b, stroke_id) {
+                .Some(i) => i
+                .None => fail ModelError.UnknownStroke(stroke_id),
+            }
+            if b.strokes[index].author.value != author.value {
+                fail ModelError.WrongAuthor
+            }
+            if b.strokes[index].finalized {
+                fail ModelError.StrokeFinalized(stroke_id)
+            }
+            if b.strokes[index].kind.requires_two_points() && b.strokes[index].points.len() < 2 {
+                fail ModelError.NotEnoughPoints
+            }
+            b.strokes[index].finalized = true
+            board_push_undo(mut b, UndoRecord {
+                author,
+                change: .Finalize { stroke_id },
+            })
+        }
+        .Delete { stroke_id } => {
+            let index = match board_find_stroke(b, stroke_id) {
+                .Some(i) => i
+                .None => fail ModelError.UnknownStroke(stroke_id),
+            }
+            let stroke = match b.strokes.try_remove(index) {
+                .Some(s) => s
+                .None => fail ModelError.UnknownStroke(stroke_id),
+            }
+            board_push_undo(mut b, UndoRecord {
+                author,
+                change: .Delete { index, stroke },
+            })
+        }
+        .Clear => {
+            if !b.strokes.is_empty() {
+                let strokes = b.strokes.clone()
+                b.strokes.clear()
+                board_push_undo(mut b, UndoRecord {
+                    author,
+                    change: .Clear { strokes },
+                })
+            }
+        }
+        .Undo(scope) => {
+            return board_apply_undo(mut b, scope, author)?
+        }
+        .Redo(scope) => {
+            return board_apply_redo(mut b, scope, author)?
+        }
+    }
+    .Applied
+}
+
+priv fn stroke_has_point(stroke: Stroke, id: PointId) -> bool {
+    let i: u64 = 0
+    while i < stroke.points.len() {
+        if stroke.points[i].id.value == id.value {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn redo_find_position(b: Board, scope: UndoScope, author: AuthorId) -> Option<u64> {
+    let pos: Option<u64> = .None
+    let i: u64 = 0
+    while i < b.redo.len() {
+        let ok = scope == .Global || b.redo[i].author.value == author.value
+        if ok {
+            pos = .Some(i)
+        }
+        i += 1
+    }
+    pos
+}
+
+priv fn undo_find_position(b: Board, scope: UndoScope, author: AuthorId) -> Option<u64> {
+    let pos: Option<u64> = .None
+    let i: u64 = 0
+    while i < b.undo.len() {
+        let ok = scope == .Global || b.undo[i].author.value == author.value
+        if ok {
+            pos = .Some(i)
+        }
+        i += 1
+    }
+    pos
+}
+
+priv fn board_apply_undo(mut b: Board, scope: UndoScope, author: AuthorId) -> ApplyOutcome fails { ModelError } {
+    let position = match undo_find_position(b, scope, author) {
+        .Some(p) => p
+        .None => return .NothingToUndo,
+    }
+    let change = b.undo[position].change.clone()
+    match change {
+        .Delete { index: _, stroke } => {
+            if b.strokes.len() == b.limits.max_strokes {
+                fail ModelError.StrokeLimitExceeded
+            }
+            if board_find_stroke(b, stroke.id) is .Some(_) {
+                fail ModelError.UndoConflict(stroke.id)
+            }
+        }
+        .Clear { strokes } => {
+            if b.strokes.len().saturating_add(strokes.len()) > b.limits.max_strokes {
+                fail ModelError.StrokeLimitExceeded
+            }
+            let i: u64 = 0
+            while i < strokes.len() {
+                if board_find_stroke(b, strokes[i].id) is .Some(_) {
+                    fail ModelError.UndoConflict(strokes[i].id)
+                }
+                i += 1
+            }
+        }
+        .Add { stroke_id } | .Finalize { stroke_id } => {
+            if board_find_stroke(b, stroke_id) is .None {
+                fail ModelError.UndoConflict(stroke_id)
+            }
+        }
+        .Update { stroke_id, old_len } => {
+            let index = match board_find_stroke(b, stroke_id) {
+                .Some(i) => i
+                .None => fail ModelError.UndoConflict(stroke_id),
+            }
+            let stride = b.strokes[index]
+            if stride.points.len() < old_len
+                || (stride.finalized && stride.kind.requires_two_points() && old_len < 2)
+            {
+                fail ModelError.UndoConflict(stroke_id)
+            }
+        }
+    }
+    let record = match b.undo.try_remove(position) {
+        .Some(r) => r
+        .None => return .Applied,
+    }
+    let record_author = record.author
+    let redo_change: RedoChange = match record.change {
+        .Add { stroke_id } => {
+            let index = match board_find_stroke(b, stroke_id) {
+                .Some(i) => i
+                .None => return .Applied,
+            }
+            let stroke = match b.strokes.try_remove(index) {
+                .Some(s) => s
+                .None => return .Applied,
+            }
+            .Add { index, stroke }
+        }
+        .Update { stroke_id, old_len } => {
+            let index = match board_find_stroke(b, stroke_id) {
+                .Some(i) => i
+                .None => return .Applied,
+            }
+            let total = b.strokes[index].points.len()
+            let points = b.strokes[index].points.slice(old_len, total)
+            let kept = b.strokes[index].points.slice(0, old_len)
+            b.strokes[index].points = kept
+            .Update { stroke_id, points }
+        }
+        .Finalize { stroke_id } => {
+            let index = match board_find_stroke(b, stroke_id) {
+                .Some(i) => i
+                .None => return .Applied,
+            }
+            b.strokes[index].finalized = false
+            .Finalize { stroke_id }
+        }
+        .Delete { index, stroke } => {
+            let stroke_id = stroke.id
+            let len = b.strokes.len()
+            let at = if index < len { index } else { len }
+            insert_vec_at(mut b.strokes, at, stroke)
+            .Delete { stroke_id }
+        }
+        .Clear { strokes } => {
+            let stroke_ids: Vec<StrokeId> = Vec.new<StrokeId>()
+            for s in strokes {
+                stroke_ids.push(s.id)
+            }
+            let current = b.strokes.clone()
+            b.strokes = strokes
+            for s in move current {
+                b.strokes.push(move s)
+            }
+            .Clear { stroke_ids }
+        }
+    }
+    b.redo.push(RedoRecord { author: record_author, change: redo_change })
+    if b.redo.len() > b.limits.max_history {
+        b.redo.drop_front(1)
+    }
+    .Applied
+}
+
+priv fn validate_redo(b: Board, change: RedoChange) -> () fails { ModelError } {
+    match change {
+        .Add { index: _, stroke } => {
+            if board_find_stroke(b, stroke.id) is .Some(_) {
+                fail ModelError.RedoConflict(stroke.id)
+            }
+            if b.strokes.len() == b.limits.max_strokes {
+                fail ModelError.StrokeLimitExceeded
+            }
+        }
+        .Update { stroke_id, points } => {
+            let index = match board_find_stroke(b, stroke_id) {
+                .Some(i) => i
+                .None => fail ModelError.RedoConflict(stroke_id),
+            }
+            if b.strokes[index].finalized {
+                fail ModelError.RedoConflict(stroke_id)
+            }
+            let i: u64 = 0
+            while i < points.len() {
+                if stroke_has_point(b.strokes[index], points[i].id) {
+                    fail ModelError.RedoConflict(stroke_id)
+                }
+                i += 1
+            }
+            if b.strokes[index].points.len().saturating_add(points.len())
+                > b.limits.max_points_per_stroke
+            {
+                fail ModelError.PointLimitExceeded
+            }
+        }
+        .Finalize { stroke_id } => {
+            let index = match board_find_stroke(b, stroke_id) {
+                .Some(i) => i
+                .None => fail ModelError.RedoConflict(stroke_id),
+            }
+            if b.strokes[index].finalized
+                || (b.strokes[index].kind.requires_two_points() && b.strokes[index].points.len() < 2)
+            {
+                fail ModelError.RedoConflict(stroke_id)
+            }
+        }
+        .Delete { stroke_id } => {
+            if board_find_stroke(b, stroke_id) is .None {
+                fail ModelError.RedoConflict(stroke_id)
+            }
+        }
+        .Clear { .. } => ()
+    }
+}
+
+priv fn board_apply_redo(mut b: Board, scope: UndoScope, author: AuthorId) -> ApplyOutcome fails { ModelError } {
+    let position = match redo_find_position(b, scope, author) {
+        .Some(p) => p
+        .None => return .NothingToRedo,
+    }
+    let change = b.redo[position].change.clone()
+    validate_redo(b, change)?
+    let record = match b.redo.try_remove(position) {
+        .Some(r) => r
+        .None => return .Applied,
+    }
+    let record_author = record.author
+    let undo_change: Option<UndoChange> = match record.change {
+        .Add { index, stroke } => {
+            let stroke_id = stroke.id
+            let len = b.strokes.len()
+            let at = if index < len { index } else { len }
+            insert_vec_at(mut b.strokes, at, stroke)
+            .Some(.Add { stroke_id })
+        }
+        .Update { stroke_id, points } => {
+            let index = match board_find_stroke(b, stroke_id) {
+                .Some(i) => i
+                .None => return .Applied,
+            }
+            let old_len = b.strokes[index].points.len()
+            for point in points {
+                b.strokes[index].points.push(point)
+            }
+            .Some(.Update { stroke_id, old_len })
+        }
+        .Finalize { stroke_id } => {
+            let index = match board_find_stroke(b, stroke_id) {
+                .Some(i) => i
+                .None => return .Applied,
+            }
+            b.strokes[index].finalized = true
+            .Some(.Finalize { stroke_id })
+        }
+        .Delete { stroke_id } => {
+            let index = match board_find_stroke(b, stroke_id) {
+                .Some(i) => i
+                .None => return .Applied,
+            }
+            let stroke = match b.strokes.try_remove(index) {
+                .Some(s) => s
+                .None => return .Applied,
+            }
+            .Some(.Delete { index, stroke })
+        }
+        .Clear { stroke_ids } => {
+            let current = b.strokes.clone()
+            b.strokes.clear()
+            let cleared: Vec<Stroke> = Vec.new<Stroke>()
+            for s in move current {
+                if stroke_ids.contains(s.id) {
+                    cleared.push(move s)
+                } else {
+                    b.strokes.push(move s)
+                }
+            }
+            if cleared.is_empty() {
+                .None
+            } else {
+                .Some(.Clear { strokes: cleared })
+            }
+        }
+    }
+    match undo_change {
+        .Some(change) => board_push_undo_keep_redo(mut b, UndoRecord {
+            author: record_author,
+            change,
+        }),
+        .None => ()
+    }
+    .Applied
+}
+
+/// Renders all strokes in insertion order into a transparent RGBA layer.
+pub fn Board.render(b: Board, width: u64, height: u64) -> RenderLayer fails { RenderError } {
+    let layer = RenderLayer.blank(width, height)?
+    let i: u64 = 0
+    while i < b.strokes.len() {
+        render_stroke(mut layer, b.strokes[i])
+        i += 1
+    }
+    layer
+}
+
+/// Renders strokes, then laser pointers visible at `now_ms` in ascending
+/// author order. Lasers are drawn as filled discs and are never erased.
+pub fn Board.render_with_lasers(
+    b: Board,
+    width: u64,
+    height: u64,
+    now_ms: u64,
+) -> RenderLayer fails { RenderError } {
+    let layer = b.render(width, height)?
+    let short = if width < height { width } else { height }
+    for item in b.active_lasers(now_ms) {
+        let laser = item.1
+        let max_x = width.to_f32() - 1.0
+        let max_y = height.to_f32() - 1.0
+        let cx = (laser.x * max_x * 1000.0).to_i64()
+        let cy = (laser.y * max_y * 1000.0).to_i64()
+        let radius = (laser.width * short.to_f32() * 500.0).to_i64()
+        if radius < 710 {
+            radius = 710
+        }
+        let alpha = effective_alpha(laser.color.alpha, 1.0)
+        layer.stamp_disc(cx, cy, radius, laser.color, alpha, .Over)
+    }
+    layer
+}

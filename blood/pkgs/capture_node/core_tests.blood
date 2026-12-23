@@ -1,0 +1,634 @@
+namespace freemix.capture_node
+
+priv fn crt_engine() -> EngineIdentity {
+    EngineIdentity { engine_id: "engine-a".clone(), state_epoch: 7u64, log_id: "log-a".clone() }
+}
+
+priv fn crt_camera_format(width: u64, height: u64, pix: freemix.io.CapturePixelFormat) -> freemix.io.CaptureFormat {
+    freemix.io.CaptureFormat {
+        width,
+        height,
+        rate: freemix.types.FrameRate { num: 30u64, den: 1u64 },
+        pixel_format: pix,
+        scan: .Progressive,
+    }
+}
+
+priv fn crt_config() -> CaptureNodeConfig {
+    let config = CaptureNodeConfig.defaults("user-7", "node-a", "Node A", "local.sock", crt_engine())
+    let cam1 = CameraConfigEntry {
+        camera_id: 1u64,
+        stable_key: "fake:cam0".clone(),
+        name: "Studio Cam".clone(),
+        format: crt_camera_format(1920u64, 1080u64, .Yuyv),
+        audio: true,
+    }
+    let cam2 = CameraConfigEntry {
+        camera_id: 2u64,
+        stable_key: "fake:cam1".clone(),
+        name: "Lobby Cam".clone(),
+        format: crt_camera_format(1280u64, 720u64, .Nv12),
+        audio: false,
+    }
+    let cameras: Vec<CameraConfigEntry> = []
+    cameras.push(cam1)
+    cameras.push(cam2)
+    config.cameras = cameras
+    config.backoff = BackoffPolicy { initial_ms: 250u64, maximum_ms: 1_000u64 }
+    config.max_subscribers_per_camera = 2u64
+    config.subscriber_queue_limit = 2u64
+    config.heartbeat_interval_ms = 1_000u64
+    config.heartbeat_timeout_ms = 3_000u64
+    config
+}
+
+priv fn crt_broker_line(message: BrokerToNode) -> str {
+    match (try encode_broker_message(message)) {
+        .Ok(line) => line
+        .Err(_) => "".clone()
+    }
+}
+
+priv fn crt_lines(effects: Vec<NodeEffect>) -> Vec<str> {
+    let lines: Vec<str> = []
+    for effect in effects {
+        match effect {
+            .SendBrokerLine { line } => lines.push(line.clone())
+            _ => ()
+        }
+    }
+    lines
+}
+
+priv fn crt_effect_counts(effects: Vec<NodeEffect>) -> (u64, u64, u64) {
+    let opens: u64 = 0u64
+    let closes: u64 = 0u64
+    let frames: u64 = 0u64
+    for effect in effects {
+        match effect {
+            .OpenCamera { .. } => opens += 1u64
+            .CloseCamera { .. } => closes += 1u64
+            .SendFrameTo { .. } => frames += 1u64
+            _ => ()
+        }
+    }
+    (opens, closes, frames)
+}
+
+priv fn crt_subscribe_line(session: u64, generation: u64, subscriber_id: u64, camera_id: u64, media: MediaKind) -> str fails { BrokerWireError } {
+    encode_broker_message(BrokerToNode.Subscribe { session, generation, subscriber_id, camera_id, media })?
+}
+
+priv fn crt_serve(words: Vec<str>) -> ServeConfig fails { ArgsError } {
+    match parse_args(words)? {
+        .Serve(config) => config
+        _ => fail ArgsError.UnexpectedArgument { argument: "expected serve".clone() }
+    }
+}
+
+test "start opens cameras connects and sends a full registration line" {
+    let core = CaptureNodeCore.new(crt_config())?
+    assert core.invariants_hold()
+    let effects = core.start(0u64)
+    let (opens, closes, frames) = crt_effect_counts(effects.clone())
+    assert opens == 2u64
+    assert closes == 0u64
+    assert frames == 0u64
+    let connected = false
+    for effect in effects.clone() {
+        match effect {
+            .ConnectBroker { endpoint, transport } => {
+                assert endpoint == "local.sock"
+                assert transport == BrokerTransport.Connect { endpoint: BrokerEndpoint { host: "127.0.0.1".clone(), port: 9_000u16 } }
+                connected = true
+            }
+            _ => ()
+        }
+    }
+    assert connected
+    let lines = crt_lines(effects)
+    assert lines.len() == 1u64
+    let message = decode_node_message(lines[0u64].clone())?
+    match message {
+        .Register { protocol, node_id, node_name, session_id, engine, cameras, publications } => {
+            assert protocol == BROKER_PROTOCOL_VERSION
+            assert node_id == "node-a"
+            assert node_name == "Node A"
+            assert session_id == "user-7"
+            assert engine.engine_id == "engine-a"
+            assert cameras.len() == 2u64
+            assert cameras[0u64].camera_id == 1u64
+            assert cameras[0u64].name == "Studio Cam"
+            assert cameras[0u64].format == "1920x1080@30/1:yuyv:p"
+            assert cameras[0u64].audio
+            assert !cameras[1u64].audio
+            assert publications.len() == 0u64
+        }
+        _ => assert false,
+    }
+    assert core.phase is .AwaitingRegister
+    assert core.session_token() is .None
+    assert core.invariants_hold()
+    let second = core.start(1u64)
+    assert second.len() == 0u64
+}
+
+test "registration heartbeat acknowledgements and timeout transitions" {
+    let core = CaptureNodeCore.new(crt_config())?
+    let start_effects = core.start(0u64)
+    let _ = crt_lines(start_effects)
+    let reg_effects = core.on_broker_line(crt_broker_line(BrokerToNode.Registered { session: 1u64, generation: 1u64, heartbeat_interval_ms: 1_000u64, heartbeat_timeout_ms: 3_000u64 }), 10u64)
+    let health_ok = false
+    for effect in reg_effects {
+        match effect {
+            .EmitHealth { live, ready, health, .. } => {
+                assert live && ready
+                assert health == freemix.observability.ComponentHealth.Healthy
+                health_ok = true
+            }
+            _ => ()
+        }
+    }
+    assert health_ok
+    assert core.phase is .Registered { session: 1u64, generation: 1u64 }
+    assert core.token_matches(1u64, 1u64)
+    assert !core.token_matches(1u64, 2u64)
+    let pairing = core.broker.pairing()
+    assert pairing.connection() == Option.Some(ConnectionState.Connected)
+    assert pairing.engine().is_some()
+    assert pairing.engine().unwrap_or(crt_engine()).engine_id == "engine-a"
+    assert core.invariants_hold()
+
+    let tick1 = crt_lines(core.tick(1_010u64))
+    assert tick1.len() == 1u64
+    match decode_node_message(tick1[0u64].clone())? {
+        .Heartbeat { session, generation, sequence, sent_at_ms } => {
+            assert session == 1u64 && generation == 1u64
+            assert sequence == 0u64
+            assert sent_at_ms == 1_010u64
+        }
+        _ => assert false,
+    }
+    assert core.stats.heartbeats_sent == 1u64
+    let tick_quiet = crt_lines(core.tick(1_011u64))
+    assert tick_quiet.len() == 0u64
+    let ack = crt_broker_line(BrokerToNode.HeartbeatAck { session: 1u64, generation: 1u64, sequence: 0u64, received_at_ms: 1_020u64 })
+    let ack_effects = core.on_broker_line(ack, 1_020u64)
+    assert ack_effects.len() == 0u64
+    assert core.stats.heartbeats_acked == 1u64
+    assert core.last_heartbeat_ack_sequence == 0u64
+
+    let tick2 = crt_lines(core.tick(2_010u64))
+    assert tick2.len() == 1u64
+    match decode_node_message(tick2[0u64].clone())? {
+        .Heartbeat { sequence, .. } => assert sequence == 1u64,
+        _ => assert false,
+    }
+    assert core.stats.heartbeats_sent == 2u64
+
+    let timeout_effects = core.tick(4_020u64)
+    let saw_disconnect = false
+    for effect in timeout_effects {
+        match effect {
+            .DisconnectBroker { .. } => saw_disconnect = true
+            _ => ()
+        }
+    }
+    assert saw_disconnect
+    assert core.phase is .Backoff { attempt: 1u32, until_ms: 4_270u64 }
+    assert core.session_token() is .None
+    assert core.subscriber_total() == 0u64
+    assert core.invariants_hold()
+}
+
+test "subscriptions are bounded deduplicated and validate camera ids and tokens" {
+    let core = CaptureNodeCore.new(crt_config())?
+    let _ = core.start(0u64)
+    let _ = core.on_broker_line(crt_broker_line(BrokerToNode.Registered { session: 1u64, generation: 1u64, heartbeat_interval_ms: 1_000u64, heartbeat_timeout_ms: 3_000u64 }), 10u64)
+    let first = crt_lines(core.on_broker_line(crt_subscribe_line(1u64, 1u64, 7u64, 1u64, .Video)?, 20u64))
+    assert first.len() == 1u64
+    match decode_node_message(first[0u64].clone())? {
+        .SubscriptionAck { session, generation, camera_id, subscription_id } => {
+            assert session == 1u64 && generation == 1u64
+            assert camera_id == 1u64
+            assert subscription_id == 1u64
+        }
+        _ => assert false,
+    }
+    assert core.subscriber_count(1u64) == 1u64
+    assert core.stats.subscriptions_accepted == 1u64
+
+    let duplicate = crt_lines(core.on_broker_line(crt_subscribe_line(1u64, 1u64, 7u64, 1u64, .Video)?, 21u64))
+    match decode_node_message(duplicate[0u64].clone())? {
+        .Error { code, .. } => assert code == "duplicate_subscription",
+        _ => assert false,
+    }
+    assert core.stats.subscriptions_rejected == 1u64
+
+    let second = crt_lines(core.on_broker_line(crt_subscribe_line(1u64, 1u64, 8u64, 1u64, .Video)?, 22u64))
+    match decode_node_message(second[0u64].clone())? {
+        .SubscriptionAck { subscription_id, .. } => assert subscription_id == 2u64,
+        _ => assert false,
+    }
+    let audio_sub = crt_lines(core.on_broker_line(crt_subscribe_line(1u64, 1u64, 7u64, 1u64, .Audio)?, 23u64))
+    match decode_node_message(audio_sub[0u64].clone())? {
+        .Error { code, .. } => assert code == "subscription_limit",
+        _ => assert false,
+    }
+    assert core.stats.subscriptions_rejected == 2u64
+
+    let unknown_cam = crt_lines(core.on_broker_line(crt_subscribe_line(1u64, 1u64, 9u64, 9u64, .Video)?, 24u64))
+    match decode_node_message(unknown_cam[0u64].clone())? {
+        .Error { code, .. } => assert code == "unknown_camera",
+        _ => assert false,
+    }
+    let unknown_cam2 = crt_lines(core.on_broker_line(crt_subscribe_line(1u64, 1u64, 7u64, 2u64, .Video)?, 25u64))
+    match decode_node_message(unknown_cam2[0u64].clone())? {
+        .SubscriptionAck { camera_id, subscription_id, .. } => {
+            assert camera_id == 2u64
+            assert subscription_id == 1u64
+        }
+        _ => assert false,
+    }
+    assert core.invariants_hold()
+}
+
+test "frame fan-out respects subscriber queue limits without blocking others" {
+    let core = CaptureNodeCore.new(crt_config())?
+    let _ = core.start(0u64)
+    let _ = core.on_broker_line(crt_broker_line(BrokerToNode.Registered { session: 1u64, generation: 1u64, heartbeat_interval_ms: 1_000u64, heartbeat_timeout_ms: 3_000u64 }), 10u64)
+    let _ = core.on_broker_line(crt_subscribe_line(1u64, 1u64, 7u64, 1u64, .Video)?, 20u64)
+    let _ = core.on_broker_line(crt_subscribe_line(1u64, 1u64, 8u64, 1u64, .Video)?, 21u64)
+    assert core.subscriber_count(1u64) == 2u64
+
+    let effects0 = core.on_camera_frame(1u64, CaptureFrame.video(0u64, 0i64, [1u8, 2u8].to_vec()), 30u64)
+    let (_, _, frames0) = crt_effect_counts(effects0.clone())
+    assert frames0 == 2u64
+    for effect in effects0 {
+        match effect {
+            .SendFrameTo { channel, subscriber_id, subscription_id, sequence, presentation_ns, payload, .. } => {
+                assert channel == "1/${subscriber_id}/video"
+                assert sequence == 0u64 && presentation_ns == 0i64
+                assert payload == [1u8, 2u8].to_vec()
+                if subscriber_id == 7u64 {
+                    assert subscription_id == 1u64
+                } else {
+                    assert subscription_id == 2u64
+                }
+            }
+            _ => ()
+        }
+    }
+    assert core.on_frame_sent(1u64, 8u64, .Video)
+    assert !core.on_frame_sent(1u64, 99u64, .Video)
+
+    let effects1 = core.on_camera_frame(1u64, CaptureFrame.video(1u64, 33_333_333i64, [3u8].to_vec()), 31u64)
+    let (_, _, frames1) = crt_effect_counts(effects1)
+    assert frames1 == 2u64
+    assert core.on_frame_sent(1u64, 8u64, .Video)
+
+    let effects2 = core.on_camera_frame(1u64, CaptureFrame.video(2u64, 66_666_666i64, [4u8].to_vec()), 32u64)
+    let (_, _, frames2) = crt_effect_counts(effects2.clone())
+    assert frames2 == 1u64
+    for effect in effects2 {
+        match effect {
+            .SendFrameTo { subscriber_id, .. } => assert subscriber_id == 8u64,
+            _ => ()
+        }
+    }
+    let slot = core.camera_slot(1u64)
+    assert slot is .Some(_)
+    match slot {
+        .Some(value) => {
+            assert value.frames_received == 3u64
+            assert value.frames_fanned_out == 5u64
+            assert value.subscribers[0u64].subscriber_id == 7u64
+            assert value.subscribers[0u64].frames_delivered == 2u64
+            assert value.subscribers[0u64].frames_dropped == 1u64
+            assert value.subscribers[0u64].slow_drops == 1u64
+            assert value.subscribers[0u64].queue_depth == 2u64
+            assert value.subscribers[1u64].frames_delivered == 3u64
+            assert value.subscribers[1u64].queue_depth == 1u64
+        }
+        .None => assert false,
+    }
+    assert core.stats.frames_received == 3u64
+    assert core.stats.frames_dropped_slow == 1u64
+    assert core.stats.frames_fanned_out == 5u64
+    let unknown = crt_lines(core.on_camera_frame(99u64, CaptureFrame.video(0u64, 0i64, [0u8].to_vec()), 33u64))
+    assert unknown.len() == 0u64
+    assert core.stats.unknown_camera_frames == 1u64
+    assert core.stats.frames_dropped_unknown == 1u64
+    assert core.invariants_hold()
+}
+
+test "unsubscribe removes subscriptions and stale tokens are ignored" {
+    let core = CaptureNodeCore.new(crt_config())?
+    let _ = core.start(0u64)
+    let _ = core.on_broker_line(crt_broker_line(BrokerToNode.Registered { session: 1u64, generation: 1u64, heartbeat_interval_ms: 1_000u64, heartbeat_timeout_ms: 3_000u64 }), 10u64)
+    let _ = core.on_broker_line(crt_subscribe_line(1u64, 1u64, 7u64, 1u64, .Video)?, 20u64)
+    assert core.subscriber_count(1u64) == 1u64
+    let unsub_line = crt_broker_line(BrokerToNode.Unsubscribe { session: 1u64, generation: 1u64, subscriber_id: 7u64, camera_id: 1u64, media: .Video })
+    let unsub = crt_lines(core.on_broker_line(unsub_line, 30u64))
+    match decode_node_message(unsub[0u64].clone())? {
+        .UnsubscribeAck { camera_id, subscription_id, .. } => {
+            assert camera_id == 1u64
+            assert subscription_id == 1u64
+        }
+        _ => assert false,
+    }
+    assert core.subscriber_count(1u64) == 0u64
+    assert core.stats.subscriptions_removed == 1u64
+    let unsub_again = crt_lines(core.on_broker_line(crt_broker_line(BrokerToNode.Unsubscribe { session: 1u64, generation: 1u64, subscriber_id: 7u64, camera_id: 1u64, media: .Video }), 31u64))
+    match decode_node_message(unsub_again[0u64].clone())? {
+        .Error { code, .. } => assert code == "unknown_subscription",
+        _ => assert false,
+    }
+    let stale = crt_lines(core.on_broker_line(crt_subscribe_line(1u64, 99u64, 7u64, 1u64, .Video)?, 32u64))
+    assert stale.len() == 0u64
+    assert core.stats.stale_token_drops == 1u64
+    assert core.subscriber_count(1u64) == 0u64
+    let malformed = crt_lines(core.on_broker_line("{broken".clone(), 33u64))
+    assert malformed.len() == 0u64
+    assert core.stats.protocol_errors == 1u64
+    assert core.invariants_hold()
+}
+
+test "reconnect invalidates old session tokens and backs off then re-registers" {
+    let core = CaptureNodeCore.new(crt_config())?
+    let _ = core.start(0u64)
+    let _ = core.on_broker_line(crt_broker_line(BrokerToNode.Registered { session: 1u64, generation: 1u64, heartbeat_interval_ms: 1_000u64, heartbeat_timeout_ms: 3_000u64 }), 10u64)
+    let _ = core.on_broker_line(crt_subscribe_line(1u64, 1u64, 7u64, 1u64, .Video)?, 20u64)
+    let _ = core.on_camera_frame(1u64, CaptureFrame.video(0u64, 0i64, [1u8].to_vec()), 30u64)
+    let _ = core.on_frame_sent(1u64, 7u64, .Video)
+    assert core.subscriber_count(1u64) == 1u64
+
+    let disconnect_effects = core.on_broker_disconnected(500u64, "link lost".clone())
+    let saw_disconnect = false
+    let saw_degraded = false
+    for effect in disconnect_effects {
+        match effect {
+            .DisconnectBroker { .. } => saw_disconnect = true
+            .EmitHealth { ready, health, .. } => {
+                assert !ready
+                assert health == freemix.observability.ComponentHealth.Degraded
+                saw_degraded = true
+            }
+            _ => ()
+        }
+    }
+    assert saw_disconnect && saw_degraded
+    assert core.phase is .Backoff { attempt: 1u32, until_ms: 750u64 }
+    assert core.session_token() is .None
+    assert core.subscriber_count(1u64) == 0u64
+    assert core.stats.subscriptions_removed == 1u64
+    assert core.invariants_hold()
+
+    let stale_after = crt_lines(core.on_broker_line(crt_subscribe_line(1u64, 1u64, 7u64, 1u64, .Video)?, 600u64))
+    assert stale_after.len() == 0u64
+    assert core.subscriber_count(1u64) == 0u64
+    assert core.invariants_hold()
+
+    let early = crt_lines(core.tick(749u64))
+    assert early.len() == 0u64
+    let reconnect = core.tick(750u64)
+    let reconnect_lines = crt_lines(reconnect.clone())
+    let connected = false
+    for effect in reconnect {
+        match effect {
+            .ConnectBroker { .. } => connected = true
+            _ => ()
+        }
+    }
+    assert connected
+    assert reconnect_lines.len() == 1u64
+    match decode_node_message(reconnect_lines[0u64].clone())? {
+        .Register { node_id, .. } => assert node_id == "node-a",
+        _ => assert false,
+    }
+    assert core.phase is .AwaitingRegister
+    assert core.invariants_hold()
+
+    let _ = core.on_broker_line(crt_broker_line(BrokerToNode.Registered { session: 1u64, generation: 2u64, heartbeat_interval_ms: 1_000u64, heartbeat_timeout_ms: 3_000u64 }), 760u64)
+    assert core.phase is .Registered { session: 1u64, generation: 2u64 }
+    let old_token = crt_lines(core.on_broker_line(crt_subscribe_line(1u64, 1u64, 7u64, 1u64, .Video)?, 770u64))
+    assert old_token.len() == 0u64
+    assert core.stats.stale_token_drops == 2u64
+    let new_token = crt_lines(core.on_broker_line(crt_subscribe_line(1u64, 2u64, 7u64, 1u64, .Video)?, 780u64))
+    assert new_token.len() == 1u64
+    match decode_node_message(new_token[0u64].clone())? {
+        .SubscriptionAck { subscription_id, .. } => assert subscription_id == 2u64,
+        _ => assert false,
+    }
+    assert core.invariants_hold()
+
+    let _ = core.on_broker_disconnected(1_000u64, "second drop".clone())
+    assert core.phase is .Backoff { attempt: 1u32, until_ms: 1_250u64 }
+    let _ = core.tick(1_250u64)
+    let rejected = crt_broker_line(BrokerToNode.RegisterRejected { code: "busy".clone(), message: "retry later".clone() })
+    let reject_effects = core.on_broker_line(rejected, 1_260u64)
+    assert reject_effects.len() == 2u64
+    assert crt_lines(reject_effects).len() == 0u64
+    assert core.phase is .Backoff { attempt: 2u32, until_ms: 1_760u64 }
+    let _ = core.tick(1_760u64)
+    let rejected2 = crt_broker_line(BrokerToNode.RegisterRejected { code: "busy".clone(), message: "retry later".clone() })
+    let _ = core.on_broker_line(rejected2, 1_770u64)
+    assert core.phase is .Backoff { attempt: 3u32, until_ms: 2_770u64 }
+    let _ = core.tick(2_770u64)
+    let rejected3 = crt_broker_line(BrokerToNode.RegisterRejected { code: "busy".clone(), message: "retry later".clone() })
+    let _ = core.on_broker_line(rejected3, 2_780u64)
+    assert core.phase is .Backoff { attempt: 4u32, until_ms: 3_780u64 }
+    assert core.invariants_hold()
+}
+
+test "camera errors clear subscriptions and schedule a bounded reopen" {
+    let core = CaptureNodeCore.new(crt_config())?
+    let _ = core.start(0u64)
+    let _ = core.on_broker_line(crt_broker_line(BrokerToNode.Registered { session: 1u64, generation: 1u64, heartbeat_interval_ms: 1_000u64, heartbeat_timeout_ms: 3_000u64 }), 10u64)
+    let _ = core.on_broker_line(crt_subscribe_line(1u64, 1u64, 7u64, 1u64, .Video)?, 20u64)
+    let _ = core.on_camera_frame(1u64, CaptureFrame.video(0u64, 0i64, [1u8].to_vec()), 30u64)
+    assert core.subscriber_count(1u64) == 1u64
+
+    let error_effects = core.on_camera_error(1u64, "unplugged".clone(), 100u64)
+    let (_, closes, _) = crt_effect_counts(error_effects.clone())
+    assert closes == 1u64
+    assert core.subscriber_count(1u64) == 0u64
+    assert core.stats.subscriptions_removed == 1u64
+    match core.camera_slot(1u64) {
+        .Some(slot) => {
+            assert slot.state == .Failed
+            assert slot.failure == Option.Some("unplugged".clone())
+            assert slot.reopen_at_ms == Option.Some(350u64)
+        }
+        .None => assert false,
+    }
+    assert core.invariants_hold()
+    let unavailable = crt_lines(core.on_broker_line(crt_subscribe_line(1u64, 1u64, 8u64, 1u64, .Video)?, 110u64))
+    match decode_node_message(unavailable[0u64].clone())? {
+        .Error { code, .. } => assert code == "camera_unavailable",
+        _ => assert false,
+    }
+    let early = core.tick(349u64)
+    let (opens_early, _, _) = crt_effect_counts(early)
+    assert opens_early == 0u64
+    let reopen = core.tick(350u64)
+    let (opens, _, _) = crt_effect_counts(reopen)
+    assert opens == 1u64
+    match core.camera_slot(1u64) {
+        .Some(slot) => assert slot.state == .Opening,
+        .None => assert false,
+    }
+    let frame_effects = core.on_camera_frame(1u64, CaptureFrame.video(5u64, 33_000_000i64, [9u8].to_vec()), 360u64)
+    let (_, _, frames) = crt_effect_counts(frame_effects)
+    assert frames == 0u64
+    match core.camera_slot(1u64) {
+        .Some(slot) => assert slot.state == .Streaming,
+        .None => assert false,
+    }
+    assert core.invariants_hold()
+}
+
+test "permission updates revoke and restore cameras and subscriptions" {
+    let core = CaptureNodeCore.new(crt_config())?
+    let _ = core.start(0u64)
+    let _ = core.on_broker_line(crt_broker_line(BrokerToNode.Registered { session: 1u64, generation: 1u64, heartbeat_interval_ms: 1_000u64, heartbeat_timeout_ms: 3_000u64 }), 10u64)
+    let _ = core.on_broker_line(crt_subscribe_line(1u64, 1u64, 7u64, 1u64, .Video)?, 20u64)
+    let revoke_line = crt_broker_line(BrokerToNode.SetPermission { session: 1u64, generation: 1u64, permission: .Camera, state: .Denied })
+    let revoke_effects = core.on_broker_line(revoke_line, 30u64)
+    let (_, closes, _) = crt_effect_counts(revoke_effects)
+    assert closes == 2u64
+    assert core.broker.permission(.Camera).state == .Denied
+    assert core.subscriber_count(1u64) == 0u64
+    assert core.stats.permission_updates == 1u64
+    match core.camera_slot(1u64) {
+        .Some(slot) => assert slot.state == .Closed,
+        .None => assert false,
+    }
+    assert core.invariants_hold()
+    let grant_line = crt_broker_line(BrokerToNode.SetPermission { session: 1u64, generation: 1u64, permission: .Camera, state: .Granted })
+    let grant_effects = core.on_broker_line(grant_line, 40u64)
+    let (opens, _, _) = crt_effect_counts(grant_effects)
+    assert opens == 2u64
+    assert core.broker.permission(.Camera).state == .Granted
+    match core.camera_slot(1u64) {
+        .Some(slot) => assert slot.state == .Opening,
+        .None => assert false,
+    }
+    assert core.invariants_hold()
+}
+
+test "shutdown and stop clean up cameras and allow restart" {
+    let core = CaptureNodeCore.new(crt_config())?
+    let _ = core.start(0u64)
+    let _ = core.on_broker_line(crt_broker_line(BrokerToNode.Registered { session: 1u64, generation: 1u64, heartbeat_interval_ms: 1_000u64, heartbeat_timeout_ms: 3_000u64 }), 10u64)
+    let _ = core.on_broker_line(crt_subscribe_line(1u64, 1u64, 7u64, 1u64, .Video)?, 20u64)
+    let shutdown_line = crt_broker_line(BrokerToNode.Shutdown { session: 1u64, generation: 1u64, reason: "maintenance".clone() })
+    let effects = core.on_broker_line(shutdown_line, 50u64)
+    let (_, closes, _) = crt_effect_counts(effects.clone())
+    assert closes == 2u64
+    let lines = crt_lines(effects)
+    assert lines.len() == 1u64
+    match decode_node_message(lines[0u64].clone())? {
+        .Logout { session, generation } => {
+            assert session == 1u64 && generation == 1u64
+        }
+        _ => assert false,
+    }
+    assert core.phase is .Stopped
+    assert core.session_token() is .None
+    assert core.subscriber_total() == 0u64
+    assert core.stopped_at_ms == Option.Some(50u64)
+    assert core.invariants_hold()
+    let stopped_tick = crt_lines(core.tick(4_000u64))
+    assert stopped_tick.len() == 0u64
+    let restart = core.start(5_000u64)
+    let (opens, _, _) = crt_effect_counts(restart.clone())
+    assert opens == 2u64
+    let restart_lines = crt_lines(restart)
+    assert restart_lines.len() == 1u64
+    assert core.phase is .AwaitingRegister
+    assert core.invariants_hold()
+    let stopped = core.stop(5_100u64)
+    let (_, stop_closes, _) = crt_effect_counts(stopped)
+    assert stop_closes == 2u64
+    assert core.phase is .Stopped
+    let frames_after = core.on_camera_frame(1u64, CaptureFrame.video(0u64, 0i64, [1u8].to_vec()), 5_200u64)
+    let (_, _, delivered) = crt_effect_counts(frames_after)
+    assert delivered == 0u64
+    assert core.invariants_hold()
+}
+
+test "core config validation rejects malformed nodes and catalogs" {
+    let blank_session = crt_config()
+    blank_session.session_id = "   ".clone()
+    let err = try { let _ = CaptureNodeCore.new(blank_session)?; false } catch { CaptureNodeError.Broker(.BlankSessionId) => true, _ => false }
+    assert err
+    let blank_node = crt_config()
+    blank_node.node_id = "".clone()
+    let err = try { let _ = CaptureNodeCore.new(blank_node)?; false } catch { CaptureNodeError.InvalidConfig { .. } => true, _ => false }
+    assert err
+    let duplicate_ids = crt_config()
+    duplicate_ids.cameras[1u64].camera_id = 1u64
+    let err = try { let _ = CaptureNodeCore.new(duplicate_ids)?; false } catch { CaptureNodeError.InvalidConfig { detail } => detail.contains("duplicated"), _ => false }
+    assert err
+    let zero_camera = crt_config()
+    zero_camera.cameras[0u64].camera_id = 0u64
+    let err = try { let _ = CaptureNodeCore.new(zero_camera)?; false } catch { CaptureNodeError.InvalidConfig { detail } => detail.contains("nonzero"), _ => false }
+    assert err
+    let small_format = crt_config()
+    small_format.cameras[0u64].format.width = 4u64
+    let err = try { let _ = CaptureNodeCore.new(small_format)?; false } catch { CaptureNodeError.InvalidConfig { detail } => detail.contains("format is invalid"), _ => false }
+    assert err
+    let zero_heartbeat = crt_config()
+    zero_heartbeat.heartbeat_interval_ms = 0u64
+    let err = try { let _ = CaptureNodeCore.new(zero_heartbeat)?; false } catch { CaptureNodeError.InvalidConfig { .. } => true, _ => false }
+    assert err
+    let bad_timeout = crt_config()
+    bad_timeout.heartbeat_timeout_ms = 500u64
+    let err = try { let _ = CaptureNodeCore.new(bad_timeout)?; false } catch { CaptureNodeError.InvalidConfig { detail } => detail.contains("timeout"), _ => false }
+    assert err
+    let bad_limit = crt_config()
+    bad_limit.subscriber_queue_limit = 0u64
+    let err = try { let _ = CaptureNodeCore.new(bad_limit)?; false } catch { CaptureNodeError.InvalidConfig { detail } => detail.contains("queue limit"), _ => false }
+    assert err
+    let bad_audio = crt_config()
+    bad_audio.audio.block_frames = 0u64
+    let err = try { let _ = CaptureNodeCore.new(bad_audio)?; false } catch { CaptureNodeError.InvalidConfig { detail } => detail.contains("block frames"), _ => false }
+    assert err
+}
+
+test "simulation session registers subscribes fans out heartbeats and stops" {
+    let serve = crt_serve(["serve", "--session-id", "demo", "--endpoint", "local.sock", "--sim"].to_vec())?
+    let report = simulate_capture_session(serve)?
+    assert report.session_id == "demo"
+    assert report.node_id == "demo"
+    assert report.endpoint == "local.sock"
+    assert report.protocol == "omt"
+    assert report.registered
+    assert report.cameras == 1u64
+    assert report.subscriptions == 1u64
+    assert report.frames_captured == 30u64
+    assert report.frames_delivered == 30u64
+    assert report.frames_dropped == 0u64
+    assert report.heartbeats_sent == 1u64
+    assert report.broker_lines_sent >= 4u64
+    assert report.reconnects == 0u64
+    assert report.final_phase == "stopped"
+    assert !report.ready
+    let text = format_sim_session_report(report)
+    assert text.starts_with("freemix-capture-node simulation\n")
+    assert text.contains("frames_captured=30 frames_delivered=30 frames_dropped=0")
+    assert text.contains("heartbeats_sent=1")
+    assert text.contains("final_phase=stopped")
+
+    let two = crt_serve(["serve", "--session-id", "u", "--endpoint", "e", "--camera", "0", "--camera", "1", "--format", "1280x720@30", "--demo"].to_vec())?
+    let two_report = simulate_capture_session(two)?
+    assert two_report.cameras == 2u64
+    assert two_report.registered
+    assert two_report.frames_delivered == 30u64
+    assert two_report.subscriptions == 1u64
+
+    let invalid = crt_serve(["serve", "--session-id", "u", "--endpoint", "e", "--camera", "9", "--sim"].to_vec())?
+    let failed = try { let _ = simulate_capture_session(invalid)?; false } catch { CaptureNodeError.InvalidConfig { detail } => detail.contains("unavailable"), _ => false }
+    assert failed
+}

@@ -1,0 +1,380 @@
+namespace freemix.replay
+
+/// Model 1: catalog protection. Protected bits (events/highlights) must always
+/// remain present in the catalog across adds, protects, releases, and evictions.
+@derive(Copy, Eq, Hash)
+pub struct CatalogModelState {
+    pub present: u64,
+    pub pinned: u64,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CatalogAct {
+    Add(u64)
+    Protect(u64)
+    Release(u64)
+    EvictAll
+}
+
+@derive(Copy)
+pub struct CatalogModel {}
+
+impl verify.Model<CatalogModelState, CatalogAct> for CatalogModel {
+    fn init(_m: Self, mut out: Vec<CatalogModelState>) {
+        out.push(CatalogModelState { present: 1u64, pinned: 0u64 })
+    }
+
+    fn actions(_m: Self, s: CatalogModelState, mut out: Vec<CatalogAct>) {
+        let bit: u64 = 0
+        while bit < 4 {
+            let mask = 1u64 << bit
+            if (s.present & mask) == 0 {
+                out.push(CatalogAct.Add(bit))
+            } else {
+                if (s.pinned & mask) == 0 { out.push(CatalogAct.Protect(bit)) }
+                if (s.pinned & mask) != 0 { out.push(CatalogAct.Release(bit)) }
+            }
+            bit += 1
+        }
+        if (s.present & (15u64 ^ s.pinned)) != 0 {
+            out.push(CatalogAct.EvictAll)
+        }
+    }
+
+    fn step(_m: Self, s: CatalogModelState, a: CatalogAct) -> Option<CatalogModelState> {
+        let mask: u64 = 15u64
+        match a {
+            CatalogAct.Add(bit) => {
+                if bit >= 4 { return Option.None }
+                let m = 1u64 << bit
+                if (s.present & m) != 0 { return Option.None }
+                Option.Some(CatalogModelState { present: s.present | m, pinned: s.pinned })
+            },
+            CatalogAct.Protect(bit) => {
+                if bit >= 4 { return Option.None }
+                let m = 1u64 << bit
+                if (s.present & m) == 0 || (s.pinned & m) != 0 { return Option.None }
+                Option.Some(CatalogModelState { present: s.present, pinned: s.pinned | m })
+            },
+            CatalogAct.Release(bit) => {
+                if bit >= 4 { return Option.None }
+                let m = 1u64 << bit
+                if (s.pinned & m) == 0 { return Option.None }
+                Option.Some(CatalogModelState { present: s.present, pinned: s.pinned & (mask ^ m) })
+            },
+            CatalogAct.EvictAll => {
+                // Eviction keeps only pinned segments, never protected ones' loss.
+                Option.Some(CatalogModelState { present: s.pinned, pinned: s.pinned })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: CatalogModelState, mut broken: Vec<verify.FailureId>) {
+        if (s.pinned & s.present) != s.pinned {
+            broken.push(verify.FailureId.in_suite(
+                "replay-catalog",
+                "protected-evicted",
+                verify.FailureKind.Custom("protected segment missing from catalog"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<CatalogAct> for CatalogModel {
+    fn action_name(_m: Self, a: CatalogAct) -> str {
+        match a {
+            CatalogAct.Add(bit) => "add ${bit}",
+            CatalogAct.Protect(bit) => "protect ${bit}",
+            CatalogAct.Release(bit) => "release ${bit}",
+            CatalogAct.EvictAll => "evict_all",
+        }
+    }
+}
+
+test "verify protected segments are never evicted" {
+    let sp = verify.spec<CatalogModel, CatalogModelState, CatalogAct>(CatalogModel {})
+    let report = sp.try_explore(.{ name: "replay-catalog-protection", max_states: .Some(100_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+/// Model 2: replay playback position stays inside coverage bounds [2, 9)
+/// during looped or play-once ticks and seeks.
+@derive(Copy, Eq, Hash)
+pub struct PlaybackModelState {
+    pub position: u64,
+    pub loop_mode: bool,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum PlaybackAct {
+    StepForward(u64)
+    StepBackward(u64)
+    Seek(u64)
+    ToggleLoop
+}
+
+@derive(Copy)
+pub struct PlaybackModel {}
+
+impl verify.Model<PlaybackModelState, PlaybackAct> for PlaybackModel {
+    fn init(_m: Self, mut out: Vec<PlaybackModelState>) {
+        out.push(PlaybackModelState { position: 2u64, loop_mode: false })
+    }
+
+    fn actions(_m: Self, _s: PlaybackModelState, mut out: Vec<PlaybackAct>) {
+        let k: u64 = 1
+        while k <= 3 {
+            out.push(PlaybackAct.StepForward(k))
+            out.push(PlaybackAct.StepBackward(k))
+            k += 1
+        }
+        let target: u64 = 0
+        while target <= 10 {
+            out.push(PlaybackAct.Seek(target))
+            target += 1
+        }
+        out.push(PlaybackAct.ToggleLoop)
+    }
+
+    fn step(_m: Self, s: PlaybackModelState, a: PlaybackAct) -> Option<PlaybackModelState> {
+        let lo: u64 = 2
+        let hi: u64 = 9
+        let span: u64 = 7
+        match a {
+            PlaybackAct.StepForward(k) => {
+                if s.loop_mode {
+                    let offset = (s.position - lo + k) % span
+                    Option.Some(PlaybackModelState { position: lo + offset, loop_mode: true })
+                } else {
+                    let raw = s.position + k
+                    let next = if raw >= hi { hi - 1 } else { raw }
+                    Option.Some(PlaybackModelState { position: next, loop_mode: false })
+                }
+            },
+            PlaybackAct.StepBackward(k) => {
+                if s.loop_mode {
+                    let offset = (s.position - lo + span - (k % span)) % span
+                    Option.Some(PlaybackModelState { position: lo + offset, loop_mode: true })
+                } else {
+                    let next = if k >= s.position - lo { lo } else { s.position - k }
+                    Option.Some(PlaybackModelState { position: next, loop_mode: false })
+                }
+            },
+            PlaybackAct.Seek(target) => {
+                let next = if target < lo { lo } else if target >= hi { hi - 1 } else { target }
+                Option.Some(PlaybackModelState { position: next, loop_mode: s.loop_mode })
+            },
+            PlaybackAct.ToggleLoop => {
+                Option.Some(PlaybackModelState { position: s.position, loop_mode: !s.loop_mode })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: PlaybackModelState, mut broken: Vec<verify.FailureId>) {
+        if s.position < 2u64 || s.position >= 9u64 {
+            broken.push(verify.FailureId.in_suite(
+                "replay-playback",
+                "position-out-of-bounds",
+                verify.FailureKind.Custom("position outside available coverage bounds"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<PlaybackAct> for PlaybackModel {
+    fn action_name(_m: Self, a: PlaybackAct) -> str {
+        match a {
+            PlaybackAct.StepForward(k) => "forward ${k}",
+            PlaybackAct.StepBackward(k) => "backward ${k}",
+            PlaybackAct.Seek(target) => "seek ${target}",
+            PlaybackAct.ToggleLoop => "toggle_loop",
+        }
+    }
+}
+
+test "verify playback position stays within coverage bounds" {
+    let sp = verify.spec<PlaybackModel, PlaybackModelState, PlaybackAct>(PlaybackModel {})
+    let report = sp.try_explore(.{ name: "replay-playback-bounds", max_states: .Some(100_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+/// Model 3: controller mode transitions never strand a channel in an
+/// impossible state. Mode is always canonical for the deck channel states and
+/// program/preview roles stay distinct.
+@derive(Copy, Eq, Hash)
+pub struct ControllerModelState {
+    pub mode: u64,
+    pub ch_a_recorded: bool,
+    pub ch_b_recorded: bool,
+    pub program: u64,
+    pub preview: u64,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum ControllerAct {
+    SetMode(u64)
+    Cue(u64)
+    GoLive(u64)
+    AssignProgram(u64)
+    AssignPreview(u64)
+}
+
+@derive(Copy)
+pub struct ControllerModel {}
+
+priv fn ctl_model_recorded(s: ControllerModelState, channel: u64) -> bool {
+    if channel == 0 { s.ch_a_recorded } else { s.ch_b_recorded }
+}
+
+priv fn ctl_model_with_recorded(
+    s: ControllerModelState,
+    channel: u64,
+    recorded: bool,
+) -> ControllerModelState {
+    let a = if channel == 0 { recorded } else { s.ch_a_recorded }
+    let b = if channel == 1 { recorded } else { s.ch_b_recorded }
+    ControllerModelState {
+        mode: s.mode,
+        ch_a_recorded: a,
+        ch_b_recorded: b,
+        program: s.program,
+        preview: s.preview,
+    }
+}
+
+priv fn ctl_model_canonical(s: ControllerModelState, program_recorded: bool, preview_recorded: bool) -> u64 {
+    if program_recorded { 1u64 }
+    else if preview_recorded { 2u64 }
+    else { 0u64 }
+}
+
+priv fn ctl_model_mode_for(s: ControllerModelState) -> u64 {
+    let program_recorded = if s.program == 0 { s.ch_a_recorded } else { s.ch_b_recorded }
+    let preview_recorded = if s.preview == 0 { s.ch_a_recorded } else { s.ch_b_recorded }
+    ctl_model_canonical(s, program_recorded, preview_recorded)
+}
+
+impl verify.Model<ControllerModelState, ControllerAct> for ControllerModel {
+    fn init(_m: Self, mut out: Vec<ControllerModelState>) {
+        out.push(ControllerModelState {
+            mode: 0u64,
+            ch_a_recorded: false,
+            ch_b_recorded: false,
+            program: 0u64,
+            preview: 1u64,
+        })
+    }
+
+    fn actions(_m: Self, _s: ControllerModelState, mut out: Vec<ControllerAct>) {
+        let mode: u64 = 0
+        while mode <= 2 {
+            out.push(ControllerAct.SetMode(mode))
+            mode += 1
+        }
+        let channel: u64 = 0
+        while channel <= 1 {
+            out.push(ControllerAct.Cue(channel))
+            out.push(ControllerAct.GoLive(channel))
+            out.push(ControllerAct.AssignProgram(channel))
+            out.push(ControllerAct.AssignPreview(channel))
+            channel += 1
+        }
+    }
+
+    fn step(_m: Self, s: ControllerModelState, a: ControllerAct) -> Option<ControllerModelState> {
+        match a {
+            ControllerAct.SetMode(mode) => {
+                if mode == 0 {
+                    let both_live = ControllerModelState {
+                        mode: 0u64,
+                        ch_a_recorded: false,
+                        ch_b_recorded: false,
+                        program: s.program,
+                        preview: s.preview,
+                    }
+                    return Option.Some(both_live)
+                }
+                if mode == 1 {
+                    let program_recorded = if s.program == 0 { s.ch_a_recorded } else { s.ch_b_recorded }
+                    if !program_recorded { return Option.None }
+                    let next = ControllerModelState { mode: 1u64, ..s }
+                    return Option.Some(next)
+                }
+                if mode == 2 {
+                    let program_recorded = if s.program == 0 { s.ch_a_recorded } else { s.ch_b_recorded }
+                    let preview_recorded = if s.preview == 0 { s.ch_a_recorded } else { s.ch_b_recorded }
+                    if program_recorded || !preview_recorded { return Option.None }
+                    let next = ControllerModelState { mode: 2u64, ..s }
+                    return Option.Some(next)
+                }
+                Option.None
+            },
+            ControllerAct.Cue(channel) => {
+                if channel > 1 { return Option.None }
+                let next_flag = ctl_model_with_recorded(s, channel, true)
+                let canonical = ctl_model_mode_for(next_flag)
+                Option.Some(ControllerModelState { mode: canonical, ..next_flag })
+            },
+            ControllerAct.GoLive(channel) => {
+                if channel > 1 { return Option.None }
+                let next_flag = ctl_model_with_recorded(s, channel, false)
+                let canonical = ctl_model_mode_for(next_flag)
+                Option.Some(ControllerModelState { mode: canonical, ..next_flag })
+            },
+            ControllerAct.AssignProgram(channel) => {
+                if channel > 1 { return Option.None }
+                let program = channel
+                let preview = if channel == s.preview { s.program } else { s.preview }
+                if program == preview { return Option.None }
+                let assigned = ControllerModelState { program, preview, ..s }
+                let canonical = ctl_model_mode_for(assigned)
+                Option.Some(ControllerModelState { mode: canonical, ..assigned })
+            },
+            ControllerAct.AssignPreview(channel) => {
+                if channel > 1 { return Option.None }
+                let preview = channel
+                let program = if channel == s.program { s.preview } else { s.program }
+                if program == preview { return Option.None }
+                let assigned = ControllerModelState { program, preview, ..s }
+                let canonical = ctl_model_mode_for(assigned)
+                Option.Some(ControllerModelState { mode: canonical, ..assigned })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: ControllerModelState, mut broken: Vec<verify.FailureId>) {
+        if s.program == s.preview {
+            broken.push(verify.FailureId.in_suite(
+                "replay-controller",
+                "roles-collide",
+                verify.FailureKind.Custom("program and preview assigned to the same channel"),
+            ))
+        }
+        let canonical = ctl_model_mode_for(s)
+        if s.mode != canonical {
+            broken.push(verify.FailureId.in_suite(
+                "replay-controller",
+                "mode-inconsistent",
+                verify.FailureKind.Custom("controller mode disagrees with channel deck states"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<ControllerAct> for ControllerModel {
+    fn action_name(_m: Self, a: ControllerAct) -> str {
+        match a {
+            ControllerAct.SetMode(mode) => "set_mode ${mode}",
+            ControllerAct.Cue(channel) => "cue ${channel}",
+            ControllerAct.GoLive(channel) => "go_live ${channel}",
+            ControllerAct.AssignProgram(channel) => "assign_program ${channel}",
+            ControllerAct.AssignPreview(channel) => "assign_preview ${channel}",
+        }
+    }
+}
+
+test "verify controller mode transitions never strand a channel" {
+    let sp = verify.spec<ControllerModel, ControllerModelState, ControllerAct>(ControllerModel {})
+    let report = sp.try_explore(.{ name: "replay-controller-modes", max_states: .Some(100_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}

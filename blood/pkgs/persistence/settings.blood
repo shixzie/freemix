@@ -1,0 +1,352 @@
+namespace freemix.persistence
+
+/// Top-level sections in the secret-free settings export document
+/// (`fm-persistence::settings_export::SettingsSection`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SettingsSection {
+    Format
+    RestartPolicy
+    Outputs
+    AudioBuses
+    StreamTargets
+}
+
+pub fn SettingsSection.name(section: SettingsSection) -> str {
+    match section {
+        .Format => "format"
+        .RestartPolicy => "restart_policy"
+        .Outputs => "outputs"
+        .AudioBuses => "audio_buses"
+        .StreamTargets => "stream_targets"
+    }
+}
+
+pub fn settings_section_from_name(name: str) -> Option<SettingsSection> {
+    if name == "format" { return .Some(.Format) }
+    if name == "restart_policy" { return .Some(.RestartPolicy) }
+    if name == "outputs" { return .Some(.Outputs) }
+    if name == "audio_buses" { return .Some(.AudioBuses) }
+    if name == "stream_targets" { return .Some(.StreamTargets) }
+    .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SettingReferenceKind {
+    Scene
+    AudioBus
+    Output
+}
+
+/// One scalar setting value. Secrets are represented only as a placeholder:
+/// secret text is never read into, stored in, or exported from a snapshot.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub enum SettingValue {
+    Integer { value: i64 }
+    Text { value: str }
+    Reference { kind: SettingReferenceKind, id: u64 }
+    SecretSlot
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SettingEntry {
+    pub key: str
+    pub value: SettingValue
+}
+
+/// Deterministic, sorted settings snapshot (at most 4096 entries).
+@derive(Eq, Show)
+pub struct SettingsSnapshot {
+    pub entries: Vec<SettingEntry>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SettingsExportDocument {
+    contract: str = ""
+    entries: Vec<SettingEntry> = []
+}
+
+/// Final key segments that always denote a credential; the value must be
+/// `SecretSlot` and the export never carries the credential's text.
+pub const SETTINGS_SECRET_FIELDS: [str; 3] = ["key", "token", "password"]
+
+pub fn is_secret_setting_field(key: str) -> bool {
+    let leaf = path_leaf(key.replace(".", "/"))
+    leaf == "key" || leaf == "token" || leaf == "password"
+}
+
+/// Validates a setting key path: 1..=4 dot-separated segments, each 1..=64
+/// bytes of lowercase ASCII letters/digits/underscore, rooted at a known
+/// section. Collection sections require a positive numeric id segment.
+pub fn validate_setting_key(key: str) fails { PersistenceError } {
+    if key.len() == 0 || key.len() > MAX_SETTING_KEY_BYTES {
+        fail PersistenceError.SettingsInvalid { detail: "setting key is empty or exceeds ${MAX_SETTING_KEY_BYTES} bytes" }
+    }
+    let segments = key.split(".")
+    if segments.len() < 2 || segments.len() > MAX_SETTING_KEY_SEGMENTS {
+        fail PersistenceError.SettingsInvalid { detail: "setting key `${key}` has an invalid segment count" }
+    }
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        if seg.len() == 0 || seg.len() > MAX_SETTING_KEY_SEGMENT_BYTES {
+            fail PersistenceError.SettingsInvalid { detail: "setting key segment is empty or too long" }
+        }
+        let bytes = std.bytes.of_str(seg)
+        for j in 0..bytes.len() {
+            let b = bytes[j]
+            let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+            if !ok {
+                fail PersistenceError.SettingsInvalid { detail: "setting key segment contains an invalid character" }
+            }
+        }
+    }
+    let section = match settings_section_from_name(segments[0].clone()) {
+        .Some(s) => s,
+        .None => fail PersistenceError.SettingsInvalid { detail: "unknown settings section `${segments[0]}`" },
+    }
+    match section {
+        .Outputs | .AudioBuses | .StreamTargets => {
+            if segments.len() < 3 {
+                fail PersistenceError.SettingsInvalid { detail: "collection setting key needs `<section>.<id>.<field>`" }
+            }
+            let id_seg = segments[1].clone()
+            let id_bytes = std.bytes.of_str(id_seg)
+            for j in 0..id_bytes.len() {
+                if id_bytes[j] < '0' || id_bytes[j] > '9' {
+                    fail PersistenceError.SettingsInvalid { detail: "collection setting key id must be numeric" }
+                }
+            }
+            let id = try {
+                std.text.parse_u64(id_seg)?
+            } catch {
+                _ => fail PersistenceError.SettingsInvalid { detail: "collection setting key id is out of range" }
+            }
+            if id == 0 {
+                fail PersistenceError.SettingsInvalid { detail: "collection setting key id must be nonzero" }
+            }
+        },
+        .Format | .RestartPolicy => {}
+    }
+}
+
+pub fn new_settings_snapshot() -> SettingsSnapshot {
+    SettingsSnapshot { entries: Vec.new() }
+}
+
+pub fn settings_snapshot_get(snapshot: SettingsSnapshot, key: str) -> Option<SettingValue> {
+    for entry in snapshot.entries {
+        if entry.key == key {
+            return .Some(entry.value.clone())
+        }
+    }
+    .None
+}
+
+/// Inserts or replaces one entry, enforcing all key/value bounds and the
+/// secret-field rule. Entries remain sorted by key.
+pub fn settings_snapshot_insert(snapshot: SettingsSnapshot, key: str, value: SettingValue) -> SettingsSnapshot fails { PersistenceError } {
+    validate_setting_key(key.clone())?
+    if is_secret_setting_field(key.clone()) {
+        if !(value is SettingValue.SecretSlot) {
+            fail PersistenceError.SettingsInvalid { detail: "secret field `${key}` must hold a placeholder, never text" }
+        }
+    } else if value is SettingValue.SecretSlot {
+        fail PersistenceError.SettingsInvalid { detail: "non-secret field `${key}` must not hold a secret placeholder" }
+    }
+    match value {
+        .Text { value: text } => if text.len() > MAX_SETTING_TEXT_BYTES {
+            fail PersistenceError.SettingsInvalid { detail: "setting text exceeds ${MAX_SETTING_TEXT_BYTES} bytes" }
+        },
+        _ => {}
+    }
+    let entries: Vec<SettingEntry> = Vec.new()
+    let replaced: bool = false
+    for entry in snapshot.entries {
+        if entry.key == key {
+            entries.push(SettingEntry { key: key.clone(), value: value.clone() })
+            replaced = true
+        } else {
+            entries.push(entry.clone())
+        }
+    }
+    if !replaced {
+        entries.push(SettingEntry { key: key.clone(), value: value.clone() })
+    }
+    entries.sort_by(|a: SettingEntry, b: SettingEntry| -> std.Ordering {
+        a.key.cmp(b.key)
+    })
+    if entries.len() > MAX_SETTINGS_ENTRIES {
+        fail PersistenceError.SettingsInvalid { detail: "settings snapshot exceeds ${MAX_SETTINGS_ENTRIES} entries" }
+    }
+    SettingsSnapshot { entries }
+}
+
+priv fn settings_text(value: str) -> SettingValue {
+    SettingValue.Text { value: value.clone() }
+}
+
+priv fn settings_int(value: u64) -> SettingValue {
+    SettingValue.Integer { value: value.to_i64() }
+}
+
+priv fn settings_startup(policy: freemix.model.StartupPolicy) -> str {
+    match policy {
+        .Stopped => "stopped"
+        .ReconcileDesiredState => "reconcile_desired_state"
+    }
+}
+
+priv fn settings_protocol(protocol: freemix.model.StreamProtocol) -> str {
+    match protocol {
+        .Rtmp => "rtmp"
+        .Rtmps => "rtmps"
+        .Srt => "srt"
+        .Hls => "hls"
+        .Omt => "omt"
+    }
+}
+
+/// Projects a project into the persisted settings surface only. Runtime and
+/// volatile state (`StreamTarget.running`, `srt_passphrase`, live routing,
+/// transitions, playlist/script run state, receipts, autosave) is excluded
+/// by construction, matching `SettingsSnapshot::from_project`.
+pub fn settings_snapshot_from_project(project: freemix.model.Project) -> SettingsSnapshot fails { PersistenceError } {
+    let snapshot = new_settings_snapshot()
+    let settings = project.settings
+    snapshot = settings_snapshot_insert(snapshot, "format.frame_rate.numerator", settings_int(settings.frame_rate.num))?
+    snapshot = settings_snapshot_insert(snapshot, "format.frame_rate.denominator", settings_int(settings.frame_rate.den))?
+    snapshot = settings_snapshot_insert(snapshot, "format.video.width", settings_int(settings.video.dims.width))?
+    snapshot = settings_snapshot_insert(snapshot, "format.video.height", settings_int(settings.video.dims.height))?
+    snapshot = settings_snapshot_insert(snapshot, "format.audio.sample_rate_hz", settings_int(settings.audio.sample_rate))?
+    snapshot = settings_snapshot_insert(snapshot, "format.audio.channel_count", settings_int(settings.audio.channels))?
+    match project.restart_policy {
+        .Never => {
+            snapshot = settings_snapshot_insert(snapshot, "restart_policy.mode", settings_text("never"))?
+        },
+        .OnFailure { max_attempts } => {
+            snapshot = settings_snapshot_insert(snapshot, "restart_policy.mode", settings_text("on_failure"))?
+            snapshot = settings_snapshot_insert(snapshot, "restart_policy.max_attempts", settings_int(max_attempts.to_u64()))?
+        },
+        .Always => {
+            snapshot = settings_snapshot_insert(snapshot, "restart_policy.mode", settings_text("always"))?
+        },
+    }
+    for output in project.outputs {
+        let prefix = "outputs.${output.id.value}"
+        snapshot = settings_snapshot_insert(snapshot, "${prefix}.name", settings_text(output.name.clone()))?
+        snapshot = settings_snapshot_insert(snapshot, "${prefix}.video_source", SettingValue.Reference { kind: SettingReferenceKind.Scene, id: output.video_source.value })?
+        snapshot = settings_snapshot_insert(snapshot, "${prefix}.audio_source", SettingValue.Reference { kind: SettingReferenceKind.AudioBus, id: output.audio_source.value })?
+        snapshot = settings_snapshot_insert(snapshot, "${prefix}.startup", settings_text(settings_startup(output.startup)))?
+    }
+    for bus in project.audio_buses {
+        snapshot = settings_snapshot_insert(snapshot, "audio_buses.${bus.id.value}.name", settings_text(bus.name.clone()))?
+    }
+    for target in project.stream_targets {
+        let prefix = "stream_targets.${target.id}"
+        snapshot = settings_snapshot_insert(snapshot, "${prefix}.name", settings_text(target.name.clone()))?
+        snapshot = settings_snapshot_insert(snapshot, "${prefix}.protocol", settings_text(settings_protocol(target.protocol)))?
+        snapshot = settings_snapshot_insert(snapshot, "${prefix}.endpoint", settings_text(target.endpoint.clone()))?
+        match target.backup_endpoint {
+            .Some(backup) => {
+                snapshot = settings_snapshot_insert(snapshot, "${prefix}.backup_endpoint", settings_text(backup.clone()))?
+            },
+            .None => {}
+        }
+        match target.key {
+            .Some(_) => {
+                // Never read or copy the stream key: the export records only
+                // that a credential slot exists.
+                snapshot = settings_snapshot_insert(snapshot, "${prefix}.key", SettingValue.SecretSlot)?
+            },
+            .None => {}
+        }
+        snapshot = settings_snapshot_insert(snapshot, "${prefix}.startup", settings_text(settings_startup(target.startup)))?
+        snapshot = settings_snapshot_insert(snapshot, "${prefix}.video_bitrate_kbps", settings_int(target.video_bitrate_kbps.to_u64()))?
+        snapshot = settings_snapshot_insert(snapshot, "${prefix}.output", SettingValue.Reference { kind: SettingReferenceKind.Output, id: target.output.value })?
+    }
+    snapshot
+}
+
+/// Encodes a snapshot as the strict, deterministic `freemix.settings-export`
+/// document (keys sorted, one compact JSON document + newline).
+pub fn encode_settings_export(snapshot: SettingsSnapshot) -> str fails { PersistenceError } {
+    if snapshot.entries.len() > MAX_SETTINGS_ENTRIES {
+        fail PersistenceError.SettingsInvalid { detail: "settings snapshot exceeds ${MAX_SETTINGS_ENTRIES} entries" }
+    }
+    let entries: Vec<SettingEntry> = Vec.new()
+    for i in 0..snapshot.entries.len() {
+        let entry = snapshot.entries[i]
+        validate_setting_key(entry.key.clone())?
+        if entries.len() > 0 && entries[entries.len() - 1].key >= entry.key {
+            fail PersistenceError.SettingsInvalid { detail: "settings snapshot entries must be strictly sorted by key" }
+        }
+        // Validate value bounds/secret slot via a one-entry insert.
+        let check = new_settings_snapshot()
+        let checked = settings_snapshot_insert(check, entry.key.clone(), entry.value.clone())?
+        let _ = checked
+        entries.push(entry.clone())
+    }
+    let doc = SettingsExportDocument { contract: SETTINGS_EXPORT_CONTRACT, entries }
+    let text = "${std.json.encode(doc)}\n"
+    if text.len() > MAX_SETTINGS_EXPORT_BYTES {
+        fail PersistenceError.SettingsTooLarge { bytes: text.len(), maximum: MAX_SETTINGS_EXPORT_BYTES }
+    }
+    text
+}
+
+/// Parses and validates an export document. Secret fields always yield
+/// `SecretSlot`; unknown fields, duplicate/unsorted keys, invalid key paths,
+/// secrets smuggled through text, and oversized documents are refused.
+pub fn parse_settings_export(source: str) -> SettingsSnapshot fails { PersistenceError } {
+    if source.len() > MAX_SETTINGS_EXPORT_BYTES {
+        fail PersistenceError.SettingsTooLarge { bytes: source.len(), maximum: MAX_SETTINGS_EXPORT_BYTES }
+    }
+    let doc = try {
+        std.json.decode<SettingsExportDocument>(source)?
+    } catch {
+        e => fail PersistenceError.SettingsInvalid { detail: std.text.show(e) }
+    }
+    if doc.contract != SETTINGS_EXPORT_CONTRACT {
+        fail PersistenceError.SettingsContract { found: doc.contract }
+    }
+    if doc.entries.len() > MAX_SETTINGS_ENTRIES {
+        fail PersistenceError.SettingsInvalid { detail: "settings export exceeds ${MAX_SETTINGS_ENTRIES} entries" }
+    }
+    let snapshot = new_settings_snapshot()
+    for i in 0..doc.entries.len() {
+        let entry = doc.entries[i]
+        if i > 0 && doc.entries[i - 1].key >= entry.key {
+            fail PersistenceError.SettingsInvalid { detail: "settings export keys must be unique and sorted" }
+        }
+        if is_secret_setting_field(entry.key.clone()) && !(entry.value is SettingValue.SecretSlot) {
+            fail PersistenceError.SettingsInvalid { detail: "secret field `${entry.key}` must be a placeholder" }
+        }
+        snapshot = settings_snapshot_insert(snapshot, entry.key.clone(), entry.value.clone())?
+    }
+    snapshot
+}
+
+/// Exports a project directly to its secret-free settings JSON.
+pub fn export_project_settings(project: freemix.model.Project) -> str fails { PersistenceError } {
+    let snapshot = settings_snapshot_from_project(project)?
+    encode_settings_export(snapshot)?
+}
+
+/// Simple two-way merge over sorted keys: when a key exists in both, the
+/// incoming value wins if `prefer_incoming` is true, otherwise the base
+/// value is kept. Result is re-sorted and bounded.
+pub fn merge_settings_snapshots(base: SettingsSnapshot, incoming: SettingsSnapshot, prefer_incoming: bool) -> SettingsSnapshot fails { PersistenceError } {
+    let merged = new_settings_snapshot()
+    for entry in base.entries {
+        merged = settings_snapshot_insert(merged, entry.key.clone(), entry.value.clone())?
+    }
+    for entry in incoming.entries {
+        let exists = settings_snapshot_get(merged.clone(), entry.key.clone()).is_some()
+        if !exists || prefer_incoming {
+            merged = settings_snapshot_insert(merged, entry.key.clone(), entry.value.clone())?
+        }
+    }
+    merged
+}

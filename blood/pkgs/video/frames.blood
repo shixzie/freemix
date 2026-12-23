@@ -1,0 +1,809 @@
+namespace freemix.video
+
+/// Exact nominal R'G'B' levels sharing one positive denominator (1 = 100%).
+@derive(Copy, Eq, Show, Hash)
+pub struct NominalRgb {
+    pub r: i64,
+    pub g: i64,
+    pub b: i64,
+    pub denominator: i64,
+}
+
+pub fn NominalRgb.new(r: i64, g: i64, b: i64, denominator: i64) -> Option<NominalRgb> {
+    if denominator <= 0 { return .None }
+    .Some(NominalRgb { r, g, b, denominator })
+}
+
+pub fn NominalRgb.percent(r: i64, g: i64, b: i64) -> NominalRgb {
+    NominalRgb { r, g, b, denominator: 100 }
+}
+
+pub fn NominalRgb.grey_percent(percent: i64) -> NominalRgb {
+    NominalRgb { r: percent, g: percent, b: percent, denominator: 100 }
+}
+
+pub fn NominalRgb.components(level: NominalRgb) -> (i64, i64, i64, i64) {
+    (level.r, level.g, level.b, level.denominator)
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum BarsColorimetry {
+    Bt709,
+    Bt601,
+}
+
+fn bars_coefficients(colorimetry: BarsColorimetry) -> (i64, i64) {
+    if colorimetry == .Bt709 { (2126, 722) } else { (2990, 1140) }
+}
+
+/// Narrow-range Y'CbCr metadata. Frozen `freemix.types` has no BT.601
+/// primaries variant, so BT.601 uses `Rec709` primaries with the `Bt470Bg`
+/// matrix and limited range.
+pub fn BarsColorimetry.ycbcr_metadata(colorimetry: BarsColorimetry) -> freemix.types.ColorMetadata {
+    let matrix = if colorimetry == .Bt709 { freemix.types.MatrixCoefficients.Bt709 } else { freemix.types.MatrixCoefficients.Bt470Bg }
+    freemix.types.ColorMetadata {
+        primaries: freemix.types.ColorPrimaries.Rec709,
+        transfer: freemix.types.TransferFunction.Rec709,
+        matrix,
+        range: freemix.types.SignalRange.Limited,
+    }
+}
+
+/// Full-range RGB metadata (matrix Bt709 with full range; frozen types has no
+/// identity matrix variant).
+pub fn BarsColorimetry.rgb_metadata(colorimetry: BarsColorimetry) -> freemix.types.ColorMetadata {
+    freemix.types.ColorMetadata {
+        primaries: freemix.types.ColorPrimaries.Rec709,
+        transfer: freemix.types.TransferFunction.Rec709,
+        matrix: freemix.types.MatrixCoefficients.Bt709,
+        range: freemix.types.SignalRange.Full,
+    }
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum YcbcrBitDepth {
+    Eight,
+    Ten,
+}
+
+pub fn YcbcrBitDepth.scale(depth: YcbcrBitDepth) -> i64 {
+    if depth == .Eight { 1 } else { 4 }
+}
+
+pub fn YcbcrBitDepth.permitted_range(depth: YcbcrBitDepth) -> (u16, u16) {
+    if depth == .Eight { (1, 254) } else { (4, 1019) }
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub struct YcbcrCode {
+    pub y: u16,
+    pub cb: u16,
+    pub cr: u16,
+}
+
+pub fn YcbcrCode.new(y: u16, cb: u16, cr: u16) -> YcbcrCode {
+    YcbcrCode { y, cb, cr }
+}
+
+fn round_ratio(numerator: i64, denominator: i64) -> i64 {
+    if numerator >= 0 {
+        (2 * numerator + denominator) / (2 * denominator)
+    } else {
+        -((-2 * numerator + denominator) / (2 * denominator))
+    }
+}
+
+fn clip_code(value: i64, low: u16, high: u16) -> u16 {
+    let v = min_i64(max_i64(value, low.to_i64()), high.to_i64())
+    v.to_u16()
+}
+
+fn colour_difference(difference: i64, denominator: i64, weight: i64, scale: i64) -> i64 {
+    let divisor = 2 * denominator * weight
+    round_ratio((224 * difference + 128 * divisor) * scale, divisor)
+}
+
+/// Quantizes exact nominal levels to narrow-range Y'CbCr code values.
+pub fn quantize_ycbcr(level: NominalRgb, colorimetry: BarsColorimetry, depth: YcbcrBitDepth) -> YcbcrCode {
+    let (kr, kb) = bars_coefficients(colorimetry)
+    let kg = 10_000 - kr - kb
+    let red = level.r
+    let green = level.g
+    let blue = level.b
+    let denominator = level.denominator
+    let scale = depth.scale()
+    let luma_sum = kr * red + kg * green + kb * blue
+    let luma = round_ratio((219 * luma_sum + 16 * 10_000 * denominator) * scale, 10_000 * denominator)
+    let cb = colour_difference(10_000 * blue - luma_sum, denominator, 10_000 - kb, scale)
+    let cr = colour_difference(10_000 * red - luma_sum, denominator, 10_000 - kr, scale)
+    let (low, high) = depth.permitted_range()
+    YcbcrCode.new(clip_code(luma, low, high), clip_code(cb, low, high), clip_code(cr, low, high))
+}
+
+/// Quantizes exact nominal levels to opaque full-range 8-bit R'G'B'.
+fn quantize_rgb8_channel(value: i64, denominator: i64) -> u8 {
+    let code = clamp_i64(round_ratio(255 * value, denominator), 0, 255)
+    code.to_u8()
+}
+
+pub fn quantize_rgb8_full(level: NominalRgb) -> Rgba8 {
+    let d = level.denominator
+    Rgba8 {
+        r: quantize_rgb8_channel(level.r, d),
+        g: quantize_rgb8_channel(level.g, d),
+        b: quantize_rgb8_channel(level.b, d),
+        a: 255,
+    }
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum BarsPattern {
+    Bars75,
+    Bars100,
+    Ebu100_75,
+    BarsPlugeRamp,
+}
+
+pub const PLUGE_LEVELS_PERCENT: [i64; 9] = [0, 100, 0, -2, 0, 2, 0, 4, 0]
+
+fn column_index(x: u32, width: u32, count: u64) -> u64 {
+    x.to_u64() * count / width.to_u64()
+}
+
+fn bars_at(pattern: BarsPattern, index: u64) -> NominalRgb {
+    if pattern == .Bars100 {
+        return match index {
+            0 => NominalRgb.percent(100, 100, 100),
+            1 => NominalRgb.percent(100, 100, 0),
+            2 => NominalRgb.percent(0, 100, 100),
+            3 => NominalRgb.percent(0, 100, 0),
+            4 => NominalRgb.percent(100, 0, 100),
+            5 => NominalRgb.percent(100, 0, 0),
+            6 => NominalRgb.percent(0, 0, 100),
+            _ => NominalRgb.percent(0, 0, 0),
+        }
+    }
+    if pattern == .Ebu100_75 && index == 0 {
+        return NominalRgb.percent(100, 100, 100)
+    }
+    match index {
+        0 => NominalRgb.percent(75, 75, 75),
+        1 => NominalRgb.percent(75, 75, 0),
+        2 => NominalRgb.percent(0, 75, 75),
+        3 => NominalRgb.percent(0, 75, 0),
+        4 => NominalRgb.percent(75, 0, 75),
+        5 => NominalRgb.percent(75, 0, 0),
+        6 => NominalRgb.percent(0, 0, 75),
+        _ => NominalRgb.percent(0, 0, 0),
+    }
+}
+
+/// Exact nominal level of pattern pixel `(x, y)` in a `width x height` raster.
+pub fn test_signal_level(pattern: BarsPattern, width: u32, height: u32, x: u32, y: u32) -> Option<NominalRgb> {
+    if width == 0 || height == 0 || x >= width || y >= height { return .None }
+    if pattern == .BarsPlugeRamp {
+        let height64 = height.to_u64()
+        let y64 = y.to_u64()
+        let bars_end = height64 * 2 / 3
+        let ramp_end = height64 * 3 / 4
+        if y64 < bars_end {
+            let idx = column_index(x, width, 7)
+            return .Some(bars_at(.Bars75, if idx > 6 { 6 } else { idx }))
+        }
+        if y64 < ramp_end {
+            if width == 1 { return .Some(NominalRgb.grey_percent(0)) }
+            return .Some(NominalRgb { r: x.to_i64(), g: x.to_i64(), b: x.to_i64(), denominator: (width - 1).to_i64() })
+        }
+        let idx = column_index(x, width, 9)
+        return .Some(NominalRgb.grey_percent(PLUGE_LEVELS_PERCENT[idx]))
+    }
+    .Some(bars_at(pattern, column_index(x, width, 8)))
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub struct TestSignalSpec {
+    pub pattern: BarsPattern,
+    pub colorimetry: BarsColorimetry,
+}
+
+/// Renders a pattern as opaque full-range R'G'B' 8-bit (straight alpha 255).
+pub fn render_test_signal_rgba8(spec: TestSignalSpec, width: u32, height: u32) -> FrameBuffer fails { VideoError } {
+    let frame = FrameBuffer.packed(width, height)?
+    let y: u64 = 0
+    while y < height.to_u64() {
+        let x: u64 = 0
+        while x < width.to_u64() {
+            let .Some(level) = test_signal_level(spec.pattern, width, height, x.to_u32(), y.to_u32()) else {
+                fail VideoError.LayoutOverflow
+            }
+            let p = quantize_rgb8_full(level)
+            let at = y * frame.stride + x * 4
+            frame.pixels[at] = p.r
+            frame.pixels[at + 1] = p.g
+            frame.pixels[at + 2] = p.b
+            frame.pixels[at + 3] = p.a
+            x += 1
+        }
+        y += 1
+    }
+    frame
+}
+
+/// Planar 4:4:4 narrow-range Y'CbCr code values, row-major and packed.
+@derive(Eq, Show)
+pub struct YcbcrPlanes {
+    pub width: u32,
+    pub height: u32,
+    pub depth: YcbcrBitDepth,
+    pub metadata: freemix.types.ColorMetadata,
+    pub y: Vec<u16>,
+    pub cb: Vec<u16>,
+    pub cr: Vec<u16>,
+}
+
+pub fn YcbcrPlanes.sample(planes: YcbcrPlanes, x: u32, y: u32) -> Option<YcbcrCode> {
+    if x >= planes.width || y >= planes.height { return .None }
+    let index = y.to_u64() * planes.width.to_u64() + x.to_u64()
+    .Some(YcbcrCode.new(planes.y[index], planes.cb[index], planes.cr[index]))
+}
+
+pub fn render_test_signal_ycbcr444(
+    spec: TestSignalSpec,
+    width: u32,
+    height: u32,
+    depth: YcbcrBitDepth,
+) -> YcbcrPlanes fails { VideoError } {
+    if width == 0 { fail VideoError.ZeroWidth }
+    if height == 0 { fail VideoError.ZeroHeight }
+    let samples = width.to_u64() * height.to_u64()
+    if samples > 134_217_728 {
+        fail VideoError.BufferTooLarge { required: samples * 6, maximum: MAX_FRAME_BYTES }
+    }
+    let y_plane: Vec<u16> = Vec.with_capacity<u16>(samples)
+    let cb_plane: Vec<u16> = Vec.with_capacity<u16>(samples)
+    let cr_plane: Vec<u16> = Vec.with_capacity<u16>(samples)
+    let y: u64 = 0
+    while y < height.to_u64() {
+        let x: u64 = 0
+        while x < width.to_u64() {
+            let .Some(level) = test_signal_level(spec.pattern, width, height, x.to_u32(), y.to_u32()) else {
+                fail VideoError.LayoutOverflow
+            }
+            let code = quantize_ycbcr(level, spec.colorimetry, depth)
+            y_plane.push(code.y)
+            cb_plane.push(code.cb)
+            cr_plane.push(code.cr)
+            x += 1
+        }
+        y += 1
+    }
+    YcbcrPlanes {
+        width,
+        height,
+        depth,
+        metadata: spec.colorimetry.ycbcr_metadata(),
+        y: y_plane,
+        cb: cb_plane,
+        cr: cr_plane,
+    }
+}
+
+/// Deterministic test patterns, including motion patterns that vary with
+/// `frame_idx`.
+@derive(Copy, Eq, Show, Hash)
+pub enum TestPattern {
+    Bars75,
+    Bars100,
+    Ebu100_75,
+    BarsPlugeRamp,
+    GrayscaleRamp,
+    MovingBox,
+    Clock,
+}
+
+pub fn TestPattern.to_bars(pattern: TestPattern) -> Option<BarsPattern> {
+    match pattern {
+        .Bars75 => .Some(.Bars75),
+        .Bars100 => .Some(.Bars100),
+        .Ebu100_75 => .Some(.Ebu100_75),
+        .BarsPlugeRamp => .Some(.BarsPlugeRamp),
+        .GrayscaleRamp | .MovingBox | .Clock => .None,
+    }
+}
+
+fn bounce_position(frame_idx: u64, travel: u64, speed: u64) -> u64 {
+    if travel == 0 { return 0 }
+    let period = travel * 2
+    let p = (frame_idx * speed) % period
+    if p <= travel { p } else { period - p }
+}
+
+/// Deterministic pattern frame as a function of `(width, height, frame_idx,
+/// pattern)`. Bars and ramp ignore `frame_idx`; `MovingBox` and `Clock` move
+/// with `frame_idx`.
+pub fn render_test_pattern(pattern: TestPattern, width: u32, height: u32, frame_idx: u64) -> FrameBuffer fails { VideoError } {
+    let .Some(bars) = pattern.to_bars() else {
+        if pattern == .GrayscaleRamp { return render_grayscale_ramp(width, height)? }
+        if pattern == .MovingBox { return render_moving_box(width, height, frame_idx)? }
+        return render_clock_pattern(width, height, frame_idx)?
+    }
+    render_test_signal_rgba8(TestSignalSpec { pattern: bars, colorimetry: .Bt709 }, width, height)?
+}
+
+fn render_grayscale_ramp(width: u32, height: u32) -> FrameBuffer fails { VideoError } {
+    let frame = FrameBuffer.packed(width, height)?
+    let y: u64 = 0
+    while y < height.to_u64() {
+        let x: u64 = 0
+        while x < width.to_u64() {
+            let level: u64 = if width == 1 { 0 } else { x * 255 / (width.to_u64() - 1) }
+            let v = level.to_u8()
+            let at = y * frame.stride + x * 4
+            frame.pixels[at] = v
+            frame.pixels[at + 1] = v
+            frame.pixels[at + 2] = v
+            frame.pixels[at + 3] = 255
+            x += 1
+        }
+        y += 1
+    }
+    frame
+}
+
+fn render_moving_box(width: u32, height: u32, frame_idx: u64) -> FrameBuffer fails { VideoError } {
+    let frame = FrameBuffer.packed(width, height)?
+    let background = Rgba8 { r: 24, g: 24, b: 32, a: 255 }
+    let box = Rgba8 { r: 255, g: 80, b: 20, a: 255 }
+    let small = if width < height { width } else { height }
+    let box_w: u64 = max_u64(small.to_u64() / 8, 1)
+    let box_h: u64 = box_w
+    let travel_x = width.to_u64().saturating_sub(box_w)
+    let travel_y = height.to_u64().saturating_sub(box_h)
+    let bx = bounce_position(frame_idx, travel_x, 4)
+    let by = bounce_position(frame_idx, travel_y, 3)
+    let y: u64 = 0
+    while y < height.to_u64() {
+        let x: u64 = 0
+        while x < width.to_u64() {
+            let inside = x >= bx && x < bx + box_w && y >= by && y < by + box_h
+            let p = if inside { box } else { background }
+            let at = y * frame.stride + x * 4
+            frame.pixels[at] = p.r
+            frame.pixels[at + 1] = p.g
+            frame.pixels[at + 2] = p.b
+            frame.pixels[at + 3] = p.a
+            x += 1
+        }
+        y += 1
+    }
+    frame
+}
+
+fn render_clock_pattern(width: u32, height: u32, frame_idx: u64) -> FrameBuffer fails { VideoError } {
+    let frame = FrameBuffer.packed(width, height)?
+    let background = Rgba8 { r: 16, g: 16, b: 20, a: 255 }
+    let ring = Rgba8 { r: 180, g: 180, b: 190, a: 255 }
+    let hand_color = Rgba8 { r: 255, g: 255, b: 255, a: 255 }
+    let center_x = width.to_f64() / 2.0
+    let center_y = height.to_f64() / 2.0
+    let min_dim = if width < height { width } else { height }
+    let radius = min_dim.to_f64() / 2.0 - 1.0
+    let y: u64 = 0
+    while y < height.to_u64() {
+        let x: u64 = 0
+        while x < width.to_u64() {
+            let at = y * frame.stride + x * 4
+            frame.pixels[at] = background.r
+            frame.pixels[at + 1] = background.g
+            frame.pixels[at + 2] = background.b
+            frame.pixels[at + 3] = background.a
+            if radius > 1.0 {
+                let dx = x.to_f64() + 0.5 - center_x
+                let dy = y.to_f64() + 0.5 - center_y
+                let dist = std.f64.sqrt(dx * dx + dy * dy)
+                let on_ring = (dist - radius).abs() < 0.9
+                let cardinal = (dx.abs() < 0.8 && dy.abs() > radius - 3.0 && dy.abs() < radius)
+                    || (dy.abs() < 0.8 && dx.abs() > radius - 3.0 && dx.abs() < radius)
+                if on_ring || cardinal {
+                    frame.pixels[at] = ring.r
+                    frame.pixels[at + 1] = ring.g
+                    frame.pixels[at + 2] = ring.b
+                    frame.pixels[at + 3] = ring.a
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    if radius > 1.0 {
+        let second = (frame_idx % 60).to_f64()
+        let radians = second * 6.0 * std.f64.PI / 180.0
+        let (sin, cos) = std.f64.sin_cos(radians)
+        let steps = radius.to_u64()
+        let t: u64 = 0
+        while t <= steps {
+            let px = std.f64.floor(center_x + sin * t.to_f64()).to_i64()
+            let py = std.f64.floor(center_y - cos * t.to_f64()).to_i64()
+            if px >= 0 && py >= 0 && px < width.to_i64() && py < height.to_i64() {
+                let at = py.to_u64() * frame.stride + px.to_u64() * 4
+                frame.pixels[at] = hand_color.r
+                frame.pixels[at + 1] = hand_color.g
+                frame.pixels[at + 2] = hand_color.b
+                frame.pixels[at + 3] = hand_color.a
+            }
+            t += 1
+        }
+    }
+    frame
+}
+
+/// Buffered static-source generator; renders only when the specification
+/// changes (port of `StaticGenerator`).
+pub struct StaticGenerator {
+    pub current: Option<FrameBuffer>,
+    pub spec: Option<TestSignalSpec>,
+    pub width: u32,
+    pub height: u32,
+    pub renders: u64,
+}
+
+pub fn StaticGenerator.new() -> StaticGenerator {
+    StaticGenerator { current: .None, spec: .None, width: 0, height: 0, renders: 0 }
+}
+
+pub fn StaticGenerator.frame(mut gen: StaticGenerator, spec: TestSignalSpec, width: u32, height: u32) -> FrameBuffer fails { VideoError } {
+    if gen.width == width && gen.height == height && gen.current is .Some(cached) && gen.spec is .Some(cached_spec) && cached_spec == spec {
+        return cached.clone()
+    }
+    let frame = render_test_signal_rgba8(spec, width, height)?
+    gen.renders += 1
+    gen.current = .Some(frame.clone())
+    gen.spec = .Some(spec)
+    gen.width = width
+    gen.height = height
+    frame
+}
+
+pub const MAX_DELAY_FRAMES: u64 = 1 << 16
+
+/// Ring-buffer frame delay line measured in frames. `tick` stores the incoming
+/// frame and returns the frame pushed `delay` ticks earlier, or `.None` while
+/// the line is still filling. Delay zero is a pass-through. Frames are stored
+/// by value; no timestamps are tracked.
+pub struct FrameDelayLine {
+    pub delay: u64,
+    pub slots: Vec<Option<FrameBuffer>>,
+    pub write: u64,
+    pub filled: u64,
+}
+
+pub fn FrameDelayLine.new(delay: u64) -> FrameDelayLine fails { VideoError } {
+    if delay > MAX_DELAY_FRAMES {
+        fail VideoError.InvalidDelay { requested: delay, maximum: MAX_DELAY_FRAMES }
+    }
+    let slots: Vec<Option<FrameBuffer>> = Vec.filled(delay, Option<FrameBuffer>.None)
+    FrameDelayLine { delay, slots, write: 0, filled: 0 }
+}
+
+pub fn FrameDelayLine.delay_frames(line: FrameDelayLine) -> u64 {
+    line.delay
+}
+
+pub fn FrameDelayLine.buffered(line: FrameDelayLine) -> u64 {
+    line.filled
+}
+
+pub fn FrameDelayLine.is_filling(line: FrameDelayLine) -> bool {
+    line.delay > 0 && line.filled < line.delay
+}
+
+pub fn FrameDelayLine.reset(mut line: FrameDelayLine) {
+    let i: u64 = 0
+    while i < line.delay {
+        line.slots[i] = Option<FrameBuffer>.None
+        i += 1
+    }
+    line.write = 0
+    line.filled = 0
+}
+
+/// Pushes one frame and returns the delayed frame when the delay is full.
+pub fn FrameDelayLine.tick(mut line: FrameDelayLine, move frame: FrameBuffer) -> Option<FrameBuffer> {
+    if line.delay == 0 { return .Some(frame) }
+    if line.filled < line.delay {
+        line.slots[line.write] = .Some(frame)
+        line.write = (line.write + 1) % line.delay
+        line.filled += 1
+        return .None
+    }
+    let old = line.slots[line.write].clone()
+    line.slots[line.write] = .Some(frame)
+    line.write = (line.write + 1) % line.delay
+    if old is .Some(value) { return .Some(value) }
+    .None
+}
+
+pub fn FrameDelayLine.push_tick(mut line: FrameDelayLine, move frame: FrameBuffer) -> Option<FrameBuffer> {
+    line.tick(move frame)
+}
+
+/// Changes the delay while preserving up to `new_delay` newest buffered
+/// frames. If fewer frames are available the line returns to filling.
+pub fn FrameDelayLine.set_delay(mut line: FrameDelayLine, new_delay: u64) fails { VideoError } {
+    if new_delay > MAX_DELAY_FRAMES {
+        fail VideoError.InvalidDelay { requested: new_delay, maximum: MAX_DELAY_FRAMES }
+    }
+    let old_delay = line.delay
+    let keep = min_u64(line.filled, new_delay)
+    let skipped = line.filled - keep
+    let frames: Vec<FrameBuffer> = Vec.with_capacity<FrameBuffer>(keep)
+    if old_delay > 0 && keep > 0 {
+        let oldest = (line.write + old_delay - line.filled) % old_delay
+        let i: u64 = 0
+        while i < keep {
+            let index = (oldest + skipped + i) % old_delay
+            if line.slots[index] is .Some(frame) {
+                frames.push(frame.clone())
+            }
+            i += 1
+        }
+    }
+    let slots: Vec<Option<FrameBuffer>> = Vec.filled(new_delay, Option<FrameBuffer>.None)
+    let count = min_u64(frames.len(), new_delay)
+    let i: u64 = 0
+    while i < count {
+        let frame = frames[i].clone()
+        slots[i] = .Some(frame)
+        i += 1
+    }
+    line.delay = new_delay
+    line.slots = slots
+    line.filled = count
+    line.write = if new_delay == 0 { 0 } else { count % new_delay }
+}
+
+/// Simple freeze latch: captures a snapshot on `freeze`, returns the snapshot
+/// while frozen, passes live frames through when unfrozen, and `clear`
+/// unfreezes.
+pub struct FreezeFrame {
+    pub frozen: bool,
+    pub snapshot: Option<FrameBuffer>,
+}
+
+pub fn FreezeFrame.new() -> FreezeFrame {
+    FreezeFrame { frozen: false, snapshot: .None }
+}
+
+/// Captures `frame` as the snapshot and enters the frozen state. Calling
+/// freeze again replaces the snapshot.
+pub fn FreezeFrame.freeze(mut latch: FreezeFrame, move frame: FrameBuffer) {
+    latch.snapshot = .Some(frame)
+    latch.frozen = true
+}
+
+pub fn FreezeFrame.process(mut latch: FreezeFrame, move frame: FrameBuffer) -> FrameBuffer {
+    if latch.frozen {
+        if latch.snapshot is .Some(held) { return held.clone() }
+        latch.frozen = false
+    }
+    frame
+}
+
+pub fn FreezeFrame.is_frozen(latch: FreezeFrame) -> bool {
+    latch.frozen
+}
+
+pub fn FreezeFrame.snapshot(latch: FreezeFrame) -> Option<FrameBuffer> {
+    latch.snapshot.clone()
+}
+
+pub fn FreezeFrame.clear(mut latch: FreezeFrame) {
+    latch.frozen = false
+    latch.snapshot = .None
+}
+
+// ---------------------------------------------------------------------------
+// Faithful freeze/live-pause controller (port of `fm-video/freeze.rs`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct FreezeSourceFrame {
+    pub index: u64,
+    pub pts_ns: i64,
+    pub payload: FrameBuffer,
+}
+
+pub fn FreezeSourceFrame.new(index: u64, pts_ns: i64, move payload: FrameBuffer) -> FreezeSourceFrame {
+    FreezeSourceFrame { index, pts_ns, payload }
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum FreezeOutputOrigin {
+    Live,
+    Frozen,
+}
+
+@derive(Eq, Show)
+pub struct FreezeOutputFrame {
+    pub pts_ns: i64,
+    pub source_index: u64,
+    pub source_pts_ns: i64,
+    pub payload: FrameBuffer,
+    pub origin: FreezeOutputOrigin,
+}
+
+@derive(Copy, Eq, Show, Hash)
+pub enum FreezeState {
+    Live,
+    FreezePending { at_index: u64 },
+    Frozen { latched_index: u64 },
+}
+
+pub struct FreezeController {
+    pub frame_duration_nanos: i64,
+    pub state: FreezeState,
+    pub origin: Option<i64>,
+    pub last_source: Option<(u64, i64)>,
+    pub last_output_pts: Option<i64>,
+    pub latched: Option<FreezeSourceFrame>,
+    pub latched_presented: bool,
+    pub newest_live: Option<FreezeSourceFrame>,
+    pub dropped_source_frames: u64,
+}
+
+const I64_MAX: i64 = 9_223_372_036_854_775_807
+
+pub fn FreezeController.new(frame_duration_nanos: u64) -> FreezeController fails { VideoError } {
+    if frame_duration_nanos == 0 || frame_duration_nanos > I64_MAX.to_u64() {
+        fail VideoError.FrameDurationTooLong { nanos: frame_duration_nanos }
+    }
+    FreezeController {
+        frame_duration_nanos: frame_duration_nanos.to_i64(),
+        state: .Live,
+        origin: .None,
+        last_source: .None,
+        last_output_pts: .None,
+        latched: .None,
+        latched_presented: false,
+        newest_live: .None,
+        dropped_source_frames: 0,
+    }
+}
+
+pub fn FreezeController.state(controller: FreezeController) -> FreezeState {
+    controller.state
+}
+
+pub fn FreezeController.dropped_source_frames(controller: FreezeController) -> u64 {
+    controller.dropped_source_frames
+}
+
+pub fn FreezeController.last_output_pts(controller: FreezeController) -> Option<i64> {
+    controller.last_output_pts
+}
+
+pub fn FreezeController.request_freeze(mut controller: FreezeController, at_index: u64) -> () fails { VideoError } {
+    match controller.state {
+        .Frozen { latched_index } => fail VideoError.AlreadyFrozen { latched_index },
+        .FreezePending { at_index: pending } => fail VideoError.FreezeAlreadyPending { at_index: pending },
+        .Live => {}
+    }
+    if controller.last_source is .Some(last) {
+        let (last_index, _) = last
+        if at_index <= last_index {
+            fail VideoError.BoundaryAlreadyPassed { requested: at_index, last_received: last_index }
+        }
+    }
+    controller.state = .FreezePending { at_index }
+}
+
+pub fn FreezeController.cancel_freeze(mut controller: FreezeController) -> () fails { VideoError } {
+    if controller.state is .FreezePending { .. } {
+        controller.state = .Live
+        return
+    }
+    fail VideoError.NoPendingFreeze
+}
+
+pub fn FreezeController.resume(mut controller: FreezeController) -> () fails { VideoError } {
+    if controller.state is .Frozen { .. } {
+        controller.state = .Live
+        controller.latched = .None
+        return
+    }
+    fail VideoError.NotFrozen
+}
+
+pub fn FreezeController.push_source(mut controller: FreezeController, move frame: FreezeSourceFrame) -> () fails { VideoError } {
+    if controller.last_source is .Some(last) {
+        let (previous_index, previous_pts) = last
+        if frame.index <= previous_index {
+            fail VideoError.SourceIndexNotIncreasing { previous: previous_index, actual: frame.index }
+        }
+        if frame.pts_ns <= previous_pts {
+            fail VideoError.SourcePtsNotIncreasing { previous: previous_pts, actual: frame.pts_ns }
+        }
+    }
+    let source_pts = frame.pts_ns
+    controller.last_source = .Some((frame.index, source_pts))
+    if controller.origin is .None {
+        controller.origin = .Some(source_pts)
+    }
+    let pending_at = controller.state
+    if pending_at is .FreezePending { at_index } && frame.index >= at_index {
+        controller.state = .Frozen { latched_index: frame.index }
+        if controller.newest_live is .Some(_) {
+            controller.dropped_source_frames = controller.dropped_source_frames.saturating_add(1)
+        }
+        controller.newest_live = .None
+        controller.latched = .Some(frame)
+        controller.latched_presented = false
+        return
+    }
+    if controller.newest_live is .Some(_) {
+        controller.dropped_source_frames = controller.dropped_source_frames.saturating_add(1)
+    }
+    controller.newest_live = .Some(frame)
+}
+
+fn map_to_cadence(controller: FreezeController, source_pts: i64) -> i64 fails { VideoError } {
+    let origin = controller.origin ?? source_pts
+    let duration = controller.frame_duration_nanos
+    if source_pts < origin { return origin } // source pts never regress for accepted frames
+    let offset = source_pts - origin
+    let slots = if offset == 0 { 0 } else {
+        if offset > I64_MAX - (duration - 1) { fail VideoError.TimestampOverflow }
+        (offset + duration - 1) / duration
+    }
+    if slots > 0 && duration > 0 && slots > I64_MAX / duration { fail VideoError.TimestampOverflow }
+    let advance = slots * duration
+    if advance > 0 && origin > I64_MAX - advance { fail VideoError.TimestampOverflow }
+    origin + advance
+}
+
+pub fn FreezeController.live_output_pts(controller: FreezeController, source_pts: i64) -> i64 fails { VideoError } {
+    let mapped = map_to_cadence(controller, source_pts)?
+    if controller.last_output_pts is .Some(last) {
+        if duration_overflow(last, controller.frame_duration_nanos) { fail VideoError.TimestampOverflow }
+        let floor = last + controller.frame_duration_nanos
+        return max_i64(mapped, floor)
+    }
+    mapped
+}
+
+fn duration_overflow(base: i64, duration: i64) -> bool {
+    if duration >= 0 { base > I64_MAX - duration } else { base < -I64_MAX - 1 - duration }
+}
+
+pub fn FreezeController.emit(mut controller: FreezeController) -> Option<FreezeOutputFrame> fails { VideoError } {
+    if controller.state is .Frozen { .. } {
+        let .Some(latched) = controller.latched.clone() else { return .None }
+        let pts = if controller.last_output_pts is .Some(last) && controller.latched_presented {
+            if duration_overflow(last, controller.frame_duration_nanos) { fail VideoError.TimestampOverflow }
+            last + controller.frame_duration_nanos
+        } else {
+            FreezeController.live_output_pts(controller, latched.pts_ns)?
+        }
+        let output = FreezeOutputFrame {
+            pts_ns: pts,
+            source_index: latched.index,
+            source_pts_ns: latched.pts_ns,
+            payload: latched.payload.clone(),
+            origin: .Frozen,
+        }
+        controller.last_output_pts = .Some(pts)
+        controller.latched_presented = true
+        return .Some(output)
+    }
+    let .Some(live) = controller.newest_live.clone() else { return .None }
+    let pts = FreezeController.live_output_pts(controller, live.pts_ns)?
+    controller.newest_live = .None
+    controller.last_output_pts = .Some(pts)
+    .Some(FreezeOutputFrame {
+        pts_ns: pts,
+        source_index: live.index,
+        source_pts_ns: live.pts_ns,
+        payload: live.payload.clone(),
+        origin: .Live,
+    })
+}

@@ -1,0 +1,630 @@
+namespace freemix.automation
+
+pub const MAX_FEEDBACK_BINDINGS: u64 = 1024
+
+/// The production state a feedback binding follows.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ActivatorRule {
+    Program(freemix.types.InputId)
+    Preview(freemix.types.InputId)
+    Overlay(freemix.types.InputId)
+    AudioActive(freemix.types.InputId)
+    Recording
+    Streaming
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TallySnapshot {
+    pub program: Option<freemix.types.InputId>
+    pub preview: Option<freemix.types.InputId>
+    pub overlays: Vec<freemix.types.InputId>
+    pub audio_active: Vec<freemix.types.InputId>
+    pub recording: bool
+    pub streaming: bool
+}
+
+pub fn TallySnapshot.empty() -> TallySnapshot {
+    TallySnapshot {
+        program: .None
+        preview: .None
+        overlays: []
+        audio_active: []
+        recording: false
+        streaming: false
+    }
+}
+
+pub fn TallySnapshot.contains_input(list: Vec<freemix.types.InputId>, id: freemix.types.InputId) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == id { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn ActivatorRule.active(rule: ActivatorRule, tally: TallySnapshot) -> bool {
+    match rule {
+        .Program(input) => match tally.program { .Some(p) => p == input, .None => false }
+        .Preview(input) => match tally.preview { .Some(p) => p == input, .None => false }
+        .Overlay(input) => TallySnapshot.contains_input(tally.overlays, input)
+        .AudioActive(input) => TallySnapshot.contains_input(tally.audio_active, input)
+        .Recording => tally.recording
+        .Streaming => tally.streaming
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum FeedbackSource {
+    Activator(ActivatorRule)
+    Level { key: str, minimum: f64, maximum: f64 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OscFeedbackFormat {
+    Float
+    Int { max: i32 }
+    Bool
+}
+
+@derive(Eq, Show, std.Json)
+pub enum FeedbackTarget {
+    MidiNote { channel: MidiChannel, note: u8, on_velocity: u8, off_velocity: u8 }
+    MidiCc { channel: MidiChannel, controller: u8, on_value: u8, off_value: u8 }
+    MidiCc14 { channel: MidiChannel, controller: u8 }
+    MidiPitchBend { channel: MidiChannel }
+    Osc { address: str, format: OscFeedbackFormat }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FeedbackBinding {
+    pub id: str
+    pub device: str
+    pub source: FeedbackSource
+    pub target: FeedbackTarget
+}
+
+@derive(Eq, Show, std.Json)
+pub enum FeedbackPayload {
+    Midi(Vec<u8>)
+    Osc(Vec<u8>)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FeedbackMessage {
+    pub device: str
+    pub binding: str
+    pub payload: FeedbackPayload
+}
+
+@derive(Eq, Show, std.Json)
+pub enum FeedbackError {
+    InvalidTarget
+    DuplicateBinding { id: str }
+    TooManyBindings { limit: u64 }
+    TargetConflict { existing_id: str }
+    NonFiniteValue
+    Encode { reason: str }
+    UnknownBinding { id: str }
+    NotALevel { id: str }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct FeedbackSchedule {
+    pub per_device_budget: u64
+    pub min_interval_ms: u64
+    pub per_device_bytes_per_second: u64
+    pub settle_after_release_ms: u64
+}
+
+pub fn FeedbackSchedule.standard() -> FeedbackSchedule {
+    FeedbackSchedule {
+        per_device_budget: 32
+        min_interval_ms: 0
+        per_device_bytes_per_second: 0
+        settle_after_release_ms: 0
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FeedbackTick {
+    pub messages: Vec<FeedbackMessage>
+    pub deferred_budget: u64
+    pub deferred_interval: u64
+    pub withheld_touched: u64
+    pub deferred_bytes: u64
+    pub deferred_settle: u64
+}
+
+priv fn feedback_validate_target(target: FeedbackTarget) -> () fails { FeedbackError } {
+    let ok = match target {
+        .MidiNote { note, on_velocity, off_velocity, .. } => note <= 127 && on_velocity <= 127 && off_velocity <= 127
+        .MidiCc { controller, on_value, off_value, .. } => controller <= 127 && on_value <= 127 && off_value <= 127
+        .MidiCc14 { controller, .. } => controller <= 31
+        .MidiPitchBend { .. } => true
+        .Osc { address, format } => {
+            let valid = try { validate_osc_address(address)?; true } catch { _ => false }
+            let format_ok = match format {
+                .Int { max } => max > 0
+                .Float | .Bool => true
+            }
+            valid && format_ok
+        }
+    }
+    if !ok { fail FeedbackError.InvalidTarget }
+}
+
+priv fn feedback_targets_overlap(a: FeedbackTarget, b: FeedbackTarget) -> bool {
+    match a {
+        .MidiNote { channel, note, .. } => match b {
+            .MidiNote { channel: c2, note: n2, .. } => channel == c2 && note == n2
+            _ => false
+        }
+        .MidiCc { channel, controller, .. } => match b {
+            .MidiCc { channel: c2, controller: k2, .. } => channel == c2 && controller == k2
+            .MidiCc14 { channel: c2, controller: k2 } => channel == c2 && (k2 == controller || k2 + 32 == controller)
+            _ => false
+        }
+        .MidiCc14 { channel, controller } => match b {
+            .MidiCc14 { channel: c2, controller: k2 } => channel == c2 && controller == k2
+            .MidiCc { channel: c2, controller: k2, .. } => channel == c2 && (controller == k2 || controller + 32 == k2)
+            _ => false
+        }
+        .MidiPitchBend { channel } => match b {
+            .MidiPitchBend { channel: c2 } => channel == c2
+            _ => false
+        }
+        .Osc { address, .. } => match b {
+            .Osc { address: a2, .. } => address == a2
+            _ => false
+        }
+    }
+}
+
+priv fn feedback_interpolate(normalized: f64, low: u16, high: u16) -> u16 {
+    let n = if normalized < 0.0 { 0.0 } else if normalized > 1.0 { 1.0 } else { normalized }
+    let value = low.to_f64() + n * (high.to_f64() - low.to_f64())
+    let rounded = std.f64.round(value)
+    if rounded <= 0.0 { 0 } else if rounded >= 65535.0 { 65535 } else { rounded.to_u16() }
+}
+
+priv fn feedback_seven(value: u16) -> u8 {
+    if value > 127 { 127 } else { value.to_u8() }
+}
+
+priv fn encode_feedback(target: FeedbackTarget, normalized: f64) -> FeedbackPayload fails { FeedbackError } {
+    match target {
+        .MidiNote { channel, note, on_velocity, off_velocity } => {
+            let velocity = feedback_seven(feedback_interpolate(normalized, off_velocity.to_u16(), on_velocity.to_u16()))
+            let message = MidiMessage.NoteOn { channel, note, velocity }
+            let bytes = try { message.encode()? } catch { _ => fail FeedbackError.Encode { reason: "midi encode failed" } }
+            .Midi(bytes)
+        }
+        .MidiCc { channel, controller, on_value, off_value } => {
+            let value = feedback_seven(feedback_interpolate(normalized, off_value.to_u16(), on_value.to_u16()))
+            let message = MidiMessage.ControlChange { channel, controller, value }
+            let bytes = try { message.encode()? } catch { _ => fail FeedbackError.Encode { reason: "midi encode failed" } }
+            .Midi(bytes)
+        }
+        .MidiCc14 { channel, controller } => {
+            let value = feedback_interpolate(normalized, 0, MIDI_14BIT_MAX)
+            let msb_msg = MidiMessage.ControlChange {
+                channel
+                controller
+                value: feedback_seven(value >> 7)
+            }
+            let lsb_msg = MidiMessage.ControlChange {
+                channel
+                controller: controller + 32
+                value: feedback_seven(value & 0x7F)
+            }
+            let msb = try { msb_msg.encode()? } catch { _ => fail FeedbackError.Encode { reason: "midi encode failed" } }
+            let lsb = try { lsb_msg.encode()? } catch { _ => fail FeedbackError.Encode { reason: "midi encode failed" } }
+            let bytes: Vec<u8> = []
+            let i: u64 = 0
+            while i < msb.len() { bytes.push(msb[i]); i += 1 }
+            let j: u64 = 0
+            while j < lsb.len() { bytes.push(lsb[j]); j += 1 }
+            .Midi(bytes)
+        }
+        .MidiPitchBend { channel } => {
+            let value = feedback_interpolate(normalized, 0, MIDI_14BIT_MAX)
+            let message = MidiMessage.PitchBend { channel, value }
+            let bytes = try { message.encode()? } catch { _ => fail FeedbackError.Encode { reason: "midi encode failed" } }
+            .Midi(bytes)
+        }
+        .Osc { address, format } => {
+            let arg: OscArg = match format {
+                .Float => OscArg.Float(normalized.to_f32())
+                .Int { max } => {
+                    let scaled = std.f64.round(normalized * max.to_f64())
+                    let clamped = if scaled < 0.0 { 0 } else if scaled > max.to_f64() { max } else { scaled.to_i32() }
+                    OscArg.Int(clamped)
+                }
+                .Bool => if normalized >= 0.5 { OscArg.True } else { OscArg.False }
+            }
+            let packet = OscPacket.Message(OscMessage.new(address, [arg]))
+            let bytes = try { encode_osc_packet(packet, OscLimits.standard())? } catch { _ => fail FeedbackError.Encode { reason: "osc encode failed" } }
+            .Osc(bytes)
+        }
+    }
+}
+
+priv fn payload_len(payload: FeedbackPayload) -> u64 {
+    match payload {
+        .Midi(bytes) => bytes.len()
+        .Osc(bytes) => bytes.len()
+    }
+}
+
+priv struct FeedbackSlot {
+    binding: FeedbackBinding
+    current: Option<FeedbackPayload>
+    sent: Option<FeedbackPayload>
+    touched: bool
+    released: bool
+    settle_started_ms: Option<u64>
+    last_sent_ms: Option<u64>
+}
+
+/// Derives coalesced, deduplicated outgoing feedback from typed state observations.
+pub struct FeedbackRouter {
+    slots: Vec<FeedbackSlot>
+    connected: Vec<str>
+    byte_window_start: Map<str, u64>
+    byte_used: Map<str, u64>
+}
+
+pub fn FeedbackRouter.new() -> FeedbackRouter {
+    FeedbackRouter { slots: [], connected: [], byte_window_start: Map.new(), byte_used: Map.new() }
+}
+
+pub fn FeedbackRouter.add(mut r: FeedbackRouter, binding: FeedbackBinding) -> () fails { FeedbackError } {
+    feedback_validate_target(binding.target.clone())?
+    match binding.source.clone() {
+        .Level { key, minimum, maximum } => {
+            if key.len() == 0 || key.len() > 128 || !minimum.is_finite() || !maximum.is_finite() || minimum >= maximum {
+                fail FeedbackError.InvalidTarget
+            }
+        }
+        .Activator(_) => {}
+    }
+    let i: u64 = 0
+    while i < r.slots.len() {
+        let existing = r.slots[i].binding.clone()
+        if existing.id == binding.id { fail FeedbackError.DuplicateBinding { id: binding.id.clone() } }
+        if existing.device == binding.device && feedback_targets_overlap(existing.target, binding.target.clone()) {
+            fail FeedbackError.TargetConflict { existing_id: existing.id.clone() }
+        }
+        i += 1
+    }
+    if r.slots.len() >= MAX_FEEDBACK_BINDINGS {
+        fail FeedbackError.TooManyBindings { limit: MAX_FEEDBACK_BINDINGS }
+    }
+    r.slots.push(FeedbackSlot {
+        binding: binding.clone()
+        current: .None
+        sent: .None
+        touched: false
+        released: false
+        settle_started_ms: .None
+        last_sent_ms: .None
+    })
+}
+
+pub fn FeedbackRouter.remove(mut r: FeedbackRouter, id: str) -> Option<FeedbackBinding> {
+    let i: u64 = 0
+    while i < r.slots.len() {
+        if r.slots[i].binding.id == id {
+            let slot = try { std.Vec.remove(mut r.slots, i)? } catch { _ => return .None }
+            return .Some(slot.binding.clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn FeedbackRouter.observe_tally(mut r: FeedbackRouter, tally: TallySnapshot) -> () fails { FeedbackError } {
+    let i: u64 = 0
+    while i < r.slots.len() {
+        match r.slots[i].binding.source.clone() {
+            .Activator(rule) => {
+                let normalized = if rule.active(tally) { 1.0 } else { 0.0 }
+                let payload = encode_feedback(r.slots[i].binding.target.clone(), normalized)?
+                r.slots[i].current = .Some(payload)
+            }
+            .Level { .. } => {}
+        }
+        i += 1
+    }
+}
+
+pub fn FeedbackRouter.observe_level(mut r: FeedbackRouter, key: str, value: f64) -> u64 fails { FeedbackError } {
+    if !value.is_finite() { fail FeedbackError.NonFiniteValue }
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < r.slots.len() {
+        match r.slots[i].binding.source.clone() {
+            .Level { key: bound, minimum, maximum } => {
+                if bound == key {
+                    let normalized = if maximum <= minimum { 0.0 }
+                        else { (value - minimum) / (maximum - minimum) }
+                    let clamped = if normalized < 0.0 { 0.0 } else if normalized > 1.0 { 1.0 } else { normalized }
+                    let payload = encode_feedback(r.slots[i].binding.target.clone(), clamped)?
+                    r.slots[i].current = .Some(payload)
+                    count += 1
+                }
+            }
+            .Activator(_) => {}
+        }
+        i += 1
+    }
+    count
+}
+
+priv fn feedback_is_connected(r: FeedbackRouter, device: str) -> bool {
+    let i: u64 = 0
+    while i < r.connected.len() {
+        if r.connected[i] == device { return true }
+        i += 1
+    }
+    false
+}
+
+/// Marks a device connected and forgets what it was sent, forcing a full resend.
+pub fn FeedbackRouter.attach(mut r: FeedbackRouter, device: str) {
+    if !feedback_is_connected(r, device) {
+        r.connected.push(device.clone())
+    }
+    let i: u64 = 0
+    while i < r.slots.len() {
+        if r.slots[i].binding.device == device {
+            r.slots[i].sent = .None
+            r.slots[i].touched = false
+            r.slots[i].released = false
+            r.slots[i].settle_started_ms = .None
+            r.slots[i].last_sent_ms = .None
+        }
+        i += 1
+    }
+}
+
+pub fn FeedbackRouter.detach(mut r: FeedbackRouter, device: str) {
+    let kept: Vec<str> = []
+    let i: u64 = 0
+    while i < r.connected.len() {
+        if r.connected[i] != device { kept.push(r.connected[i].clone()) }
+        i += 1
+    }
+    r.connected = kept
+    let j: u64 = 0
+    while j < r.slots.len() {
+        if r.slots[j].binding.device == device {
+            r.slots[j].touched = false
+            r.slots[j].released = false
+            r.slots[j].settle_started_ms = .None
+        }
+        j += 1
+    }
+}
+
+/// Forces every binding of one device to resend its current value.
+pub fn FeedbackRouter.resync_device(mut r: FeedbackRouter, device: str) {
+    let i: u64 = 0
+    while i < r.slots.len() {
+        if r.slots[i].binding.device == device {
+            r.slots[i].sent = .None
+        }
+        i += 1
+    }
+}
+
+/// Forces every binding to resend its current value.
+pub fn FeedbackRouter.resync_all(mut r: FeedbackRouter) {
+    let i: u64 = 0
+    while i < r.slots.len() {
+        r.slots[i].sent = .None
+        i += 1
+    }
+}
+
+pub fn FeedbackRouter.set_touched(mut r: FeedbackRouter, id: str, touched: bool) -> bool fails { FeedbackError } {
+    let i: u64 = 0
+    while i < r.slots.len() {
+        if r.slots[i].binding.id == id {
+            if r.slots[i].touched == touched { return false }
+            r.slots[i].touched = touched
+            if touched {
+                r.slots[i].released = false
+                r.slots[i].settle_started_ms = .None
+            } else {
+                r.slots[i].sent = .None
+                r.slots[i].last_sent_ms = .None
+                r.slots[i].released = true
+                r.slots[i].settle_started_ms = .None
+            }
+            return true
+        }
+        i += 1
+    }
+    fail FeedbackError.UnknownBinding { id: id.clone() }
+}
+
+pub fn FeedbackRouter.is_touched(r: FeedbackRouter, id: str) -> bool {
+    let i: u64 = 0
+    while i < r.slots.len() {
+        if r.slots[i].binding.id == id { return r.slots[i].touched }
+        i += 1
+    }
+    false
+}
+
+/// Records that the device already shows `value` (in level units) so no echo is sent.
+pub fn FeedbackRouter.acknowledge_level(mut r: FeedbackRouter, id: str, value: f64) -> () fails { FeedbackError } {
+    if !value.is_finite() { fail FeedbackError.NonFiniteValue }
+    let i: u64 = 0
+    while i < r.slots.len() {
+        if r.slots[i].binding.id == id {
+            match r.slots[i].binding.source.clone() {
+                .Level { minimum, maximum, .. } => {
+                    let normalized = if maximum <= minimum { 0.0 }
+                        else { (value - minimum) / (maximum - minimum) }
+                    let clamped = if normalized < 0.0 { 0.0 } else if normalized > 1.0 { 1.0 } else { normalized }
+                    let payload = encode_feedback(r.slots[i].binding.target.clone(), clamped)?
+                    r.slots[i].sent = .Some(payload)
+                    return
+                }
+                .Activator(_) => fail FeedbackError.NotALevel { id: id.clone() }
+            }
+        }
+        i += 1
+    }
+    fail FeedbackError.UnknownBinding { id: id.clone() }
+}
+
+priv fn feedback_slot_due(r: FeedbackRouter, slot: FeedbackSlot) -> bool {
+    if slot.current is .None { return false }
+    if slot.current == slot.sent { return false }
+    if slot.touched { return false }
+    feedback_is_connected(r, slot.binding.device)
+}
+
+pub fn FeedbackRouter.pending(r: FeedbackRouter) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < r.slots.len() {
+        if feedback_slot_due(r, r.slots[i].clone()) { count += 1 }
+        i += 1
+    }
+    count
+}
+
+/// Emits at most `max` coalesced feedback messages, deduplicated by payload.
+pub fn FeedbackRouter.drain(mut r: FeedbackRouter, max: u64) -> Vec<FeedbackMessage> {
+    let out: Vec<FeedbackMessage> = []
+    let i: u64 = 0
+    while i < r.slots.len() {
+        if out.len() >= max { break }
+        if feedback_slot_due(r, r.slots[i].clone()) {
+            match r.slots[i].current.clone() {
+                .Some(payload) => {
+                    r.slots[i].sent = .Some(payload.clone())
+                    out.push(FeedbackMessage {
+                        device: r.slots[i].binding.device.clone()
+                        binding: r.slots[i].binding.id.clone()
+                        payload
+                    })
+                }
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Emits one paced feedback tick with per-device budget, interval, byte-rate, and touch rules.
+pub fn FeedbackRouter.drain_tick(mut r: FeedbackRouter, now_ms: u64, schedule: FeedbackSchedule) -> FeedbackTick {
+    let tick = FeedbackTick {
+        messages: []
+        deferred_budget: 0
+        deferred_interval: 0
+        withheld_touched: 0
+        deferred_bytes: 0
+        deferred_settle: 0
+    }
+    let per_device: Map<str, u64> = Map.new()
+    let i: u64 = 0
+    while i < r.slots.len() {
+        let device = r.slots[i].binding.device.clone()
+        let current = r.slots[i].current.clone()
+        if feedback_is_connected(r, device) && current is .Some(_) && r.slots[i].current != r.slots[i].sent {
+            if r.slots[i].touched {
+                tick.withheld_touched += 1
+            } else {
+                let blocked: bool = false
+                if r.slots[i].released {
+                    if schedule.settle_after_release_ms > 0 {
+                        if r.slots[i].settle_started_ms is .None {
+                            r.slots[i].settle_started_ms = .Some(now_ms)
+                        }
+                        if r.slots[i].settle_started_ms is .Some(started) {
+                            if now_ms >= started && now_ms - started < schedule.settle_after_release_ms {
+                                tick.deferred_settle += 1
+                                blocked = true
+                            }
+                        }
+                    }
+                }
+                if !blocked && schedule.min_interval_ms > 0 {
+                    if r.slots[i].last_sent_ms is .Some(last) {
+                        if now_ms >= last && now_ms - last < schedule.min_interval_ms {
+                            tick.deferred_interval += 1
+                            blocked = true
+                        }
+                    }
+                }
+                if !blocked {
+                    let emitted = per_device.lookup_str(device) ?? 0
+                    if emitted >= schedule.per_device_budget {
+                        tick.deferred_budget += 1
+                        blocked = true
+                    }
+                }
+                let payload_opt = r.slots[i].current.clone()
+                let bytes = match payload_opt.clone() {
+                    .Some(payload) => payload_len(payload)
+                    .None => 0
+                }
+                let checked = false
+                if !blocked && schedule.per_device_bytes_per_second > 0 {
+                    match r.byte_window_start.lookup_str(device) {
+                        .None => {
+                            r.byte_window_start.insert(device.clone(), now_ms)
+                            r.byte_used.insert(device.clone(), 0)
+                        }
+                        .Some(start) => {
+                            if now_ms < start || now_ms - start >= 1000 {
+                                r.byte_window_start.insert(device.clone(), now_ms)
+                                r.byte_used.insert(device.clone(), 0)
+                            }
+                        }
+                    }
+                    let used_now = r.byte_used.lookup_str(device) ?? 0
+                    if used_now + bytes > schedule.per_device_bytes_per_second {
+                        tick.deferred_bytes += 1
+                        blocked = true
+                    } else {
+                        r.byte_used.insert(device.clone(), used_now + bytes)
+                        checked = true
+                    }
+                }
+                if !blocked {
+                    match payload_opt {
+                        .Some(payload) => {
+                            r.slots[i].sent = .Some(payload.clone())
+                            r.slots[i].last_sent_ms = .Some(now_ms)
+                            r.slots[i].released = false
+                            r.slots[i].settle_started_ms = .None
+                            let prev = per_device.lookup_str(device) ?? 0
+                            per_device.insert(device.clone(), prev + 1)
+                            if !checked && schedule.per_device_bytes_per_second > 0 {
+                                let used_now = r.byte_used.lookup_str(device) ?? 0
+                                r.byte_used.insert(device.clone(), used_now + bytes)
+                            }
+                            tick.messages.push(FeedbackMessage {
+                                device: device.clone()
+                                binding: r.slots[i].binding.id.clone()
+                                payload
+                            })
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    tick
+}
+

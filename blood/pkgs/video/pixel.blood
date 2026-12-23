@@ -1,0 +1,141 @@
+namespace freemix.video
+
+/// Converts packed straight RGBA8 bytes to packed BGRA8 bytes (swaps R and B
+/// per pixel; alpha stays in place). `pixels` is the number of 4-byte pixels.
+pub fn rgba8_to_bgra8(src: [u8], mut dst: [u8], pixels: u64) {
+    let i: u64 = 0
+    while i < pixels {
+        let at = i * 4
+        dst[at] = src[at + 2]
+        dst[at + 1] = src[at + 1]
+        dst[at + 2] = src[at]
+        dst[at + 3] = src[at + 3]
+        i += 1
+    }
+}
+
+/// Converts packed BGRA8 bytes to packed RGBA8 bytes.
+pub fn bgra8_to_rgba8(src: [u8], mut dst: [u8], pixels: u64) {
+    rgba8_to_bgra8(src, mut dst, pixels)
+}
+
+/// Swaps R and B of every packed 4-byte pixel in place; self-inverse.
+pub fn swap_rb_inplace(mut pixels: [u8]) {
+    let count = pixels.len() / 4
+    let i: u64 = 0
+    while i < count {
+        let at = i * 4
+        let r = pixels[at]
+        pixels[at] = pixels[at + 2]
+        pixels[at + 2] = r
+        i += 1
+    }
+}
+
+pub fn rgba8_to_bgra8_vec(src: [u8], pixels: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(pixels * 4, 0u8)
+    {
+        let out_view: [u8] = out.view_of_mut()
+        rgba8_to_bgra8(src, mut out_view, pixels)
+    }
+    out
+}
+
+/// Extracts the alpha byte of each RGBA8 pixel into a grayscale buffer.
+pub fn alpha_extract_rgba8(src: [u8], mut dst: [u8], pixels: u64) {
+    let i: u64 = 0
+    while i < pixels {
+        dst[i] = src[i * 4 + 3]
+        i += 1
+    }
+}
+
+pub fn alpha_extract_rgba8_vec(src: [u8], pixels: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(pixels, 0u8)
+    {
+        let out_view: [u8] = out.view_of_mut()
+        alpha_extract_rgba8(src, mut out_view, pixels)
+    }
+    out
+}
+
+/// Luma (Y) extraction honouring `ColorMetadata` matrix and range, matching
+/// the RGB->YUV fixed-point kernel.
+pub fn luma_extract_meta_into(src: [u8], mut dst: [u8], pixels: u64, meta: freemix.types.ColorMetadata) {
+    let matrix = color_matrix_of(meta)
+    let range = color_range_of(meta)
+    let i: u64 = 0
+    while i < pixels {
+        let at = i * 4
+        let pixel = Rgba8 { r: src[at], g: src[at + 1], b: src[at + 2], a: src[at + 3] }
+        dst[i] = rgb_to_yuv(pixel, matrix, range).y
+        i += 1
+    }
+}
+
+pub fn luma_extract_meta(src: [u8], pixels: u64, meta: freemix.types.ColorMetadata) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(pixels, 0u8)
+    {
+        let out_view: [u8] = out.view_of_mut()
+        luma_extract_meta_into(src, mut out_view, pixels, meta)
+    }
+    out
+}
+
+/// Converts a packed RGBA8 `FrameBuffer` to BGRA8 buffer order, preserving
+/// dimensions and stride (row padding copied untouched).
+pub fn rgba_frame_to_bgra8(frame: FrameBuffer) -> FrameBuffer fails { VideoError } {
+    validate_frame_rgba(frame)?
+    let out: Vec<u8> = Vec.filled(frame.pixels.len(), 0u8)
+    let i: u64 = 0
+    while i < out.len() { out[i] = frame.pixels[i]; i += 1 }
+    let y: u64 = 0
+    while y < frame.height.to_u64() {
+        let x: u64 = 0
+        while x < frame.width.to_u64() {
+            let at = y * frame.stride + x * 4
+            let r = out[at]
+            out[at] = out[at + 2]
+            out[at + 2] = r
+            x += 1
+        }
+        y += 1
+    }
+    FrameBuffer { width: frame.width, height: frame.height, stride: frame.stride, pixels: out }
+}
+
+/// Converts a packed BGRA8 `FrameBuffer` to RGBA8 buffer order (same swap,
+/// self-inverse).
+pub fn bgra8_frame_to_rgba8(frame: FrameBuffer) -> FrameBuffer fails { VideoError } {
+    validate_frame_rgba(frame)?
+    let out: Vec<u8> = Vec.filled(frame.pixels.len(), 0u8)
+    let i: u64 = 0
+    while i < out.len() { out[i] = frame.pixels[i]; i += 1 }
+    let y: u64 = 0
+    while y < frame.height.to_u64() {
+        let x: u64 = 0
+        while x < frame.width.to_u64() {
+            let at = y * frame.stride + x * 4
+            let b = out[at]
+            out[at] = out[at + 2]
+            out[at + 2] = b
+            x += 1
+        }
+        y += 1
+    }
+    FrameBuffer { width: frame.width, height: frame.height, stride: frame.stride, pixels: out }
+}
+
+/// Clamps arbitrary progress into 0..=1; NaN and negative values become 0.
+pub fn clamp_unit_progress(progress: f64) -> f64 {
+    if !(progress > 0.0) { return 0.0 }
+    if progress > 1.0 { return 1.0 }
+    progress
+}
+
+/// Converts unit progress to basis-point weight 0..=10_000 with rounding.
+pub fn progress_to_weight_bp(progress: f64) -> u16 {
+    let clamped = clamp_unit_progress(progress)
+    let value = (clamped * 10_000.0 + 0.5).to_i64()
+    clamp_i64(value, 0, FULL_ITEM_WEIGHT.to_i64()).to_u16()
+}

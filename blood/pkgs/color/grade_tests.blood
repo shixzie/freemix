@@ -1,0 +1,391 @@
+namespace freemix.color
+
+priv fn t_rgb_curve(points: [CurvePoint]) -> RgbCurve {
+    let pts: Vec<CurvePoint> = Vec.with_capacity(points.len())
+    let i: u64 = 0
+    while i < points.len() {
+        pts.push(points[i])
+        i += 1
+    }
+    RgbCurve.new(move pts)
+}
+
+priv fn t_hue_curve(points: [HuePoint]) -> HueCurve {
+    let pts: Vec<HuePoint> = Vec.with_capacity(points.len())
+    let i: u64 = 0
+    while i < points.len() {
+        pts.push(points[i])
+        i += 1
+    }
+    HueCurve.new(move pts)
+}
+
+priv fn t_identity_lut3() -> CubeLut fails { CubeError } {
+    let entries: Vec<color.Rgb> = Vec.with_capacity(8)
+    entries.push(color.Rgb.new(0.0, 0.0, 0.0))
+    entries.push(color.Rgb.new(1.0, 0.0, 0.0))
+    entries.push(color.Rgb.new(0.0, 1.0, 0.0))
+    entries.push(color.Rgb.new(1.0, 1.0, 0.0))
+    entries.push(color.Rgb.new(0.0, 0.0, 1.0))
+    entries.push(color.Rgb.new(1.0, 0.0, 1.0))
+    entries.push(color.Rgb.new(0.0, 1.0, 1.0))
+    entries.push(color.Rgb.new(1.0, 1.0, 1.0))
+    let lut = new_3d(2, move entries, color.Rgb.new(0.0, 0.0, 0.0), color.Rgb.new(1.0, 1.0, 1.0))?
+    lut
+}
+
+test "spline: monotone cubic passes knots, clamps overshoot, and rejects bad knots" {
+    let knots: [(f32, f32); 4] = [(0.0, 0.0), (0.25, 0.05), (0.5, 0.9), (1.0, 1.0)]
+    let mc = match MonotoneCubic.new(knots) {
+        Option.Some(c) => c
+        Option.None => return
+    }
+    assert (mc.evaluate(0.0) - 0.0).abs() < 1.0e-6
+    assert (mc.evaluate(0.25) - 0.05).abs() < 1.0e-6
+    assert (mc.evaluate(0.5) - 0.9).abs() < 1.0e-6
+    assert (mc.evaluate(1.0) - 1.0).abs() < 1.0e-6
+    assert mc.evaluate(-0.5) == 0.0 && mc.evaluate(2.0) == 1.0
+    let i: u64 = 0
+    while i < 400 {
+        let x = i.to_f32() / 400.0
+        let y = mc.evaluate(x)
+        assert y >= 0.0 && y <= 1.0
+        if x <= 0.5 && x >= 0.25 {
+            assert y <= 0.9 + 1.0e-5 && y >= 0.05 - 1.0e-5
+        }
+        i += 1
+    }
+    let bad: [(f32, f32); 2] = [(1.0, 0.0), (1.0, 1.0)]
+    assert MonotoneCubic.new(bad) is .None
+    let single: [(f32, f32); 1] = [(0.5, 0.25)]
+    match MonotoneCubic.new(single) {
+        Option.Some(c) => assert c.evaluate(0.0) == 0.25 && c.evaluate(0.9) == 0.25
+        Option.None => assert false
+    }
+    let color_curve = color.Curve.new([color.Knot { x: 0.0, y: 0.0 }, color.Knot { x: 0.5, y: 0.9 }, color.Knot { x: 1.0, y: 1.0 }])?
+    let ck: [(f32, f32); 3] = [(0.0, 0.0), (0.5, 0.9), (1.0, 1.0)]
+    let cc = match MonotoneCubic.new(ck) {
+        Option.Some(c) => c
+        Option.None => return
+    }
+    for x in [0.0f32, 0.1f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32] {
+        assert (color_curve.sample(x) - cc.evaluate(x)).abs() < 0.2
+    }
+}
+
+test "spline: periodic catmull-rom passes knots and wraps" {
+    let knots: [(f32, f32); 3] = [(0.0, 0.0), (0.333, 1.0), (0.666, 0.0)]
+    let curve = match PeriodicCatmullRom.new(knots, 1.0) {
+        Option.Some(c) => c
+        Option.None => return
+    }
+    assert (curve.evaluate(0.0) - 0.0).abs() < 1.0e-4
+    assert (curve.evaluate(0.333) - 1.0).abs() < 1.0e-4
+    assert (curve.evaluate(0.666) - 0.0).abs() < 1.0e-4
+    assert (curve.evaluate(1.0) - curve.evaluate(0.0)).abs() < 1.0e-4
+    let bad: [(f32, f32); 1] = [(1.0, 0.0)]
+    assert PeriodicCatmullRom.new(bad, 1.0) is .None
+    assert PeriodicCatmullRom.new(knots, 0.0) is .None
+}
+
+test "grade model: identity, presets, and bound validation" {
+    let identity = Grade.identity()
+    assert identity.is_identity()
+    identity.validate()?
+    let disabled_base = Grade.identity()
+    let disabled = Grade {
+        enabled: false
+        white_balance: WhiteBalance { temperature: 500, tint: 0 }
+        ..disabled_base
+    }
+    assert disabled.is_identity()
+    let presets = builtin_presets()
+    assert presets.len() == 6
+    assert presets[0].id == "neutral" && presets[1].id == "warm" && presets[5].id == "bw"
+    assert presets[0].grade == identity
+    let pidx: u64 = 0
+    while pidx < presets.len() {
+        presets[pidx].grade.validate()?
+        pidx += 1
+    }
+    let warm = match builtin_preset("warm") {
+        Option.Some(p) => p
+        Option.None => return
+    }
+    assert warm.id == "warm" && !warm.grade.is_identity()
+    assert builtin_preset("missing") is .None
+    let hot_base = Grade.identity()
+    let hot = Grade {
+        white_balance: WhiteBalance { temperature: 1001, tint: 0 }
+        ..hot_base
+    }
+    let rejected = try { hot.validate()?; false } catch {
+        GradeError.Temperature(v) => v == 1001
+        _ => false
+    }
+    assert rejected
+    let bad_curve_base = Grade.identity()
+    let bad_curve = Grade {
+        curves: RgbCurves {
+            master: t_rgb_curve([CurvePoint.new(100, 0), CurvePoint.new(10_000, 10_000)])
+            red: RgbCurve.identity()
+            green: RgbCurve.identity()
+            blue: RgbCurve.identity()
+        }
+        ..bad_curve_base
+    }
+    let curve_rejected = try { bad_curve.validate()?; false } catch {
+        GradeError.CurveStart { .. } => true
+        _ => false
+    }
+    assert curve_rejected
+    let bad_uri_base = Grade.identity()
+    let bad_uri = Grade {
+        lut: Option.Some(GradeLut.new("file:///x.cube", 500))
+        ..bad_uri_base
+    }
+    let uri_rejected = try { bad_uri.validate()?; false } catch {
+        GradeError.LutUriScheme => true
+        _ => false
+    }
+    assert uri_rejected
+    let good_uri_base = Grade.identity()
+    let good_uri = Grade {
+        lut: Option.Some(GradeLut.new("asset://luts/show/look.cube", 1000))
+        ..good_uri_base
+    }
+    good_uri.validate()?
+    let bad_wheel_base = Grade.identity()
+    let bad_wheel = Grade {
+        wheels: Wheels {
+            lift: Wheel { x: 800, y: 800, master: 0 }
+            ..Wheels.neutral()
+        }
+        ..bad_wheel_base
+    }
+    let wheel_rejected = try { bad_wheel.validate()?; false } catch {
+        GradeError.WheelRadius { .. } => true
+        _ => false
+    }
+    assert wheel_rejected
+}
+
+test "grade reference: stages behave as documented" {
+    let rgb = color.Rgb.new(0.25, 0.5, 0.75)
+    let neutral = white_balance_exposure(rgb, WhiteBalance.neutral(), 0)
+    assert neutral == rgb
+    let exposed = white_balance_exposure(rgb, WhiteBalance.neutral(), 1000)
+    assert exposed.g > rgb.g && exposed.r > rgb.r
+    assert wheels_stage(rgb, Wheels.neutral()) == rgb
+    assert contrast_stage(rgb, Contrast.neutral()) == rgb
+    assert saturation_stage(rgb, 1000) == rgb
+    let mono = saturation_stage(rgb, 0)
+    assert (mono.r - mono.g).abs() < 1.0e-6 && (mono.g - mono.b).abs() < 1.0e-6
+    let luma = LUMA_R * rgb.r + LUMA_G * rgb.g + LUMA_B * rgb.b
+    assert (mono.r - luma).abs() < 1.0e-6
+    let bright = saturation_stage(rgb, 1500)
+    assert (bright.g - luma) > (rgb.g - luma)
+    assert rgb_curves_stage(rgb, RgbCurves.identity()) == rgb
+    assert hue_curves_stage(rgb, HueCurves.identity()) == rgb
+    let curve_points: [CurvePoint; 3] = [
+        CurvePoint.new(0, 0)
+        CurvePoint.new(5_000, 4_000)
+        CurvePoint.new(10_000, 10_000)
+    ]
+    let curved_base = RgbCurves.identity()
+    let curves = RgbCurves {
+        master: t_rgb_curve(curve_points)
+        ..curved_base
+    }
+    let curved = rgb_curves_stage(rgb, curves)
+    assert curved.g < rgb.g
+    let hvh = HueCurves {
+        hue_vs_hue: t_hue_curve([HuePoint.new(0, 500)])
+        ..HueCurves.identity()
+    }
+    let rotated = hue_curves_stage(color.Rgb.new(0.8, 0.2, 0.2), hvh)
+    assert rotated != color.Rgb.new(0.8, 0.2, 0.2)
+    let gray_rotated = hue_curves_stage(color.Rgb.new(0.5, 0.5, 0.5), hvh)
+    assert (gray_rotated.r - 0.5).abs() < 1.0e-6
+    let lut = t_identity_lut3()?
+    let mixed = apply_grade_lut(rgb, lut, 1000)
+    assert (mixed.r - rgb.r).abs() < 1.0e-5 && (mixed.g - rgb.g).abs() < 1.0e-5 && (mixed.b - rgb.b).abs() < 1.0e-5
+    assert apply_grade_lut(rgb, lut, 0) == rgb
+    let contrast_grade_base = Grade.identity()
+    let contrast_grade = Grade {
+        contrast: Contrast { amount: 500, pivot_bp: 5000 }
+        ..contrast_grade_base
+    }
+    let pixel = evaluate_pixel(contrast_grade, Option.None, [200, 200, 200])
+    assert pixel[0] > 200
+}
+
+test "grade evaluation: identity passthrough, alpha untouched, compiled equals reference" {
+    let identity = Grade.identity()
+    assert evaluate_pixel(identity, Option.None, [17, 200, 99]) == [17, 200, 99]
+    assert evaluate_grade(identity, Option.None, color.Rgb.new(2.0, -1.0, 0.5)) == color.Rgb.new(1.0, 0.0, 0.5)
+    let sats_base = Grade.identity()
+    let sat_grade = Grade {
+        saturation_permille: 0
+        contrast: Contrast { amount: 100, pivot_bp: 5000 }
+        ..sats_base
+    }
+    let pixels: Vec<u8> = [200, 100, 50, 77, 10, 20, 30, 200]
+    evaluate_rgba8_in_place(mut pixels, sat_grade, Option.None)
+    assert pixels[3] == 77 && pixels[7] == 200
+    assert pixels[0] == pixels[1] && pixels[1] == pixels[2]
+    let curve_pts: [CurvePoint; 3] = [CurvePoint.new(0, 0), CurvePoint.new(5_000, 6000), CurvePoint.new(10_000, 10_000)]
+    let custom_base = Grade.identity()
+    let lut = t_identity_lut3()?
+    let custom = Grade {
+        white_balance: WhiteBalance { temperature: 300, tint: -120 }
+        exposure_millistops: 250
+        contrast: Contrast { amount: 200, pivot_bp: 4500 }
+        saturation_permille: 1200
+        wheels: Wheels {
+            lift: Wheel { x: 100, y: -50, master: 40 }
+            gamma: Wheel { x: 0, y: 0, master: 30 }
+            gain: Wheel { x: -80, y: 40, master: 20 }
+            offset: Wheel { x: 0, y: 0, master: 10 }
+        }
+        curves: RgbCurves {
+            master: t_rgb_curve(curve_pts)
+            ..RgbCurves.identity()
+        }
+        hue_curves: HueCurves {
+            hue_vs_hue: t_hue_curve([HuePoint.new(0, 200), HuePoint.new(1800, -200)])
+            hue_vs_saturation: t_hue_curve([HuePoint.new(0, 200)])
+            luma_vs_saturation: t_hue_curve([HuePoint.new(3000, 100)])
+        }
+        lut: Option.Some(GradeLut.new("asset://luts/test.cube", 500))
+        ..custom_base
+    }
+    custom.validate()?
+    let compiled = CompiledGrade.new(custom, Option.Some(lut.clone()))?
+    assert !compiled.is_identity()
+    assert !compiled.lut_missing()
+    assert compiled.primary_tables().len() == 768
+    assert compiled.direct_tables() is .None
+    let code: u64 = 0
+    while code < 256 {
+        let c = code.to_u8()
+        let expected = evaluate_pixel(custom, Option.Some(lut.clone()), [c, c, c])
+        let actual = compiled.apply_rgb8([c, c, c])
+        assert actual == expected
+        code += 1
+    }
+    let sample = color.Rgb.new(0.25, 0.5, 0.75)
+    let ref_eval = evaluate_grade(custom, Option.Some(lut.clone()), sample)
+    let comp_eval = compiled.evaluate(sample)
+    assert (ref_eval.r - comp_eval.r).abs() < 1.0e-6
+    assert (ref_eval.g - comp_eval.g).abs() < 1.0e-6
+    assert (ref_eval.b - comp_eval.b).abs() < 1.0e-6
+    let baked = compiled.bake(5)
+    assert baked.len() == 125
+    let baked_lut = compiled.bake_lut(3)?
+    assert baked_lut.size == 3 && baked_lut.kind == LutKind.ThreeD
+    let direct_base = Grade.identity()
+    let direct_grade = Grade {
+        exposure_millistops: -500
+        contrast: Contrast { amount: 150, pivot_bp: 5000 }
+        ..direct_base
+    }
+    let direct = CompiledGrade.new(direct_grade, Option.None)?
+    assert direct.direct_tables() is .Some(_)
+    let dcode: u64 = 0
+    while dcode < 256 {
+        let c = dcode.to_u8()
+        assert direct.apply_rgb8([c, c, c]) == evaluate_pixel(direct_grade, Option.None, [c, c, c])
+        dcode += 1
+    }
+    let missing_base = Grade.identity()
+    let missing = Grade {
+        lut: Option.Some(GradeLut.new("asset://luts/missing.cube", 750))
+        ..missing_base
+    }
+    let missing_compiled = CompiledGrade.new(missing, Option.None)?
+    assert missing_compiled.lut_missing()
+    assert missing_compiled.apply_rgb8([1, 2, 3]) == [1, 2, 3]
+    assert CompiledGrade.identity().is_identity()
+    let out_pixels: Vec<u8> = [32, 64, 160, 91]
+    compiled.apply_rgba8_in_place(mut out_pixels)
+    assert out_pixels[3] == 91
+}
+
+test "property: compiled grade matches reference for random grades and pixels" (seed: u64, mut t: std.Tape) {
+    let trials: u64 = 12
+    let trial: u64 = 0
+    while trial < trials {
+        let base = Grade.identity()
+        let curve_pts: [CurvePoint; 3] = [
+            CurvePoint.new(0, 0)
+            CurvePoint.new(5_000, t.uint_span(0, 10_000).to_u16())
+            CurvePoint.new(10_000, 10_000)
+        ]
+        let wheel_x = t.int_span(-300, 300).to_i16()
+        let wheel_y = t.int_span(-300, 300).to_i16()
+        let grade = Grade {
+            white_balance: WhiteBalance {
+                temperature: t.int_span(-1000, 1000).to_i16()
+                tint: t.int_span(-1000, 1000).to_i16()
+            }
+            exposure_millistops: t.int_span(-4000, 4000).to_i16()
+            contrast: Contrast {
+                amount: t.int_span(-1000, 1000).to_i16()
+                pivot_bp: t.uint_span(0, 10_000).to_u16()
+            }
+            saturation_permille: t.uint_span(0, 3000).to_u16()
+            wheels: Wheels {
+                lift: Wheel { x: wheel_x, y: wheel_y, master: t.int_span(-500, 500).to_i16() }
+                gamma: Wheel { x: -wheel_y, y: wheel_x, master: t.int_span(-500, 500).to_i16() }
+                gain: Wheel { x: wheel_y, y: -wheel_x, master: t.int_span(-500, 500).to_i16() }
+                offset: Wheel { x: wheel_x, y: 0, master: t.int_span(-500, 500).to_i16() }
+            }
+            curves: RgbCurves {
+                master: t_rgb_curve(curve_pts)
+                ..RgbCurves.identity()
+            }
+            hue_curves: HueCurves {
+                hue_vs_hue: t_hue_curve([HuePoint {
+                    position: t.uint_span(0, 3599).to_u16()
+                    value: t.int_span(-1000, 1000).to_i16()
+                }])
+                ..HueCurves.identity()
+            }
+            ..base
+        }
+        grade.validate()?
+        let compiled = CompiledGrade.new(grade, Option.None)?
+        let sample_idx: u64 = 0
+        while sample_idx < 16 {
+            let rgb = [
+                t.uint_span(0, 255).to_u8(),
+                t.uint_span(0, 255).to_u8(),
+                t.uint_span(0, 255).to_u8()
+            ]
+            assert compiled.apply_rgb8(rgb) == evaluate_pixel(grade, Option.None, rgb)
+            sample_idx += 1
+        }
+        trial += 1
+    }
+}
+
+test "property: monotone cubic never overshoots segment endpoints" {
+    verify.property(.{ seed: 494, trials: 60 }) { mut t =>
+        let x1 = 1.0 + t.uint_span(0, 500).to_f32()
+        let x2 = x1 + 1.0 + t.uint_span(0, 500).to_f32()
+        let y0 = t.int_span(0, 1000).to_f32()
+        let y1 = t.int_span(0, 1000).to_f32()
+        let y2 = t.int_span(0, 1000).to_f32()
+        let knots: [(f32, f32); 3] = [(0.0, y0), (x1, y1), (x2, y2)]
+        let mc = match MonotoneCubic.new(knots) {
+            Option.Some(c) => c
+            Option.None => return false
+        }
+        let mid = (x1 + x2) * 0.5
+        let v = mc.evaluate(mid)
+        let lo = std.f32.min(y1, y2)
+        let hi = std.f32.max(y1, y2)
+        v >= lo - 1.0e-3 && v <= hi + 1.0e-3
+    }
+}

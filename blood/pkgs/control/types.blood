@@ -1,0 +1,344 @@
+namespace freemix.control
+
+// ---------------------------------------------------------------------------
+// Shared control-authority types. Everything here is public because the
+// authority layer, persistence helpers, and tests live in sibling files and
+// external daemons may inspect snapshots/refusals.
+// ---------------------------------------------------------------------------
+
+/// Bounded retained durable batches kept in memory by the single writer.
+pub const CONTROL_RETAINED_BATCHES: u64 = 512
+/// Bounded retained volatile runtime events kept for observers.
+pub const CONTROL_RETAINED_RUNTIME_EVENTS: u64 = 1024
+/// Default accepted-commit cadence for automatic checkpoints.
+pub const CONTROL_CHECKPOINT_COMMITS: u64 = 30
+/// Default wall-time cadence for automatic checkpoints, in milliseconds.
+pub const CONTROL_CHECKPOINT_MS: u64 = 10_000
+/// Default autosave generation retention.
+pub const CONTROL_AUTOSAVE_RETAIN: u64 = 5
+/// Largest batch page served from `events_page`.
+pub const CONTROL_MAX_PAGE_BATCHES: u64 = 64
+
+/// A pure refusal returned by protocol -> engine mapping or local validation.
+@derive(Eq, Show)
+pub struct ControlRefusal {
+    pub code: str
+    pub message: str
+    pub field: str
+    pub issue: str
+    pub retryable: bool
+    pub reason: Option<freemix.protocol.RefusalCode>
+}
+
+pub fn ControlRefusal.invalid(field: str, issue: str, message: str) -> ControlRefusal {
+    ControlRefusal {
+        code: "invalid_command".clone(),
+        message: message.clone(),
+        field: field.clone(),
+        issue: issue.clone(),
+        retryable: false,
+        reason: .Some(freemix.protocol.RefusalCode.InvalidCommand),
+    }
+}
+
+pub fn ControlRefusal.unsupported(field: str, issue: str, message: str) -> ControlRefusal {
+    ControlRefusal {
+        code: "unsupported_command".clone(),
+        message: message.clone(),
+        field: field.clone(),
+        issue: issue.clone(),
+        retryable: false,
+        reason: .Some(freemix.protocol.RefusalCode.Unavailable),
+    }
+}
+
+/// One wire command translated into the ordered engine commands it applies.
+/// Most payloads map to exactly one command; `SetOverlay` with a transition
+/// duration maps to configure-transition followed by take/update under one
+/// atomic engine transaction/revision.
+@derive(Eq, Show)
+pub struct ControlCommandPlan {
+    pub commands: Vec<freemix.engine.EngineCommand>
+}
+
+/// Single-writer authority configuration. `project_template` supplies model
+/// fields the engine `ShowState` does not carry (outputs, cue lists, media
+/// metadata, ...) when checkpointing `project.json` through `project_from_show`.
+pub struct ControlConfig {
+    pub server: freemix.protocol.ServerIdentity
+    pub project_template: freemix.model.Project
+    pub initial_show: Option<freemix.engine.ShowState>
+    pub bundle_root: Option<str>
+    pub retained_batches: u64
+    pub checkpoint_interval_commits: u64
+    pub checkpoint_interval_ms: u64
+    pub autosave_retain: u64
+    pub now_ms: u64
+}
+
+pub fn ControlConfig.default_server() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity {
+        engine_id: "freemix-engine".clone(),
+        project_id: "1".clone(),
+        state_epoch: 1,
+        log_id: "log-1".clone(),
+    }
+}
+
+pub fn ControlConfig.demo() -> ControlConfig {
+    ControlConfig {
+        server: ControlConfig.default_server(),
+        project_template: freemix.model.Project {},
+        initial_show: .None,
+        bundle_root: .None,
+        retained_batches: CONTROL_RETAINED_BATCHES,
+        checkpoint_interval_commits: CONTROL_CHECKPOINT_COMMITS,
+        checkpoint_interval_ms: CONTROL_CHECKPOINT_MS,
+        autosave_retain: CONTROL_AUTOSAVE_RETAIN,
+        now_ms: 0,
+    }
+}
+
+pub fn ControlConfig.with_server(config: ControlConfig, server: freemix.protocol.ServerIdentity) -> ControlConfig {
+    let out = config.clone()
+    out.server = server.clone()
+    out
+}
+
+pub fn ControlConfig.with_bundle(config: ControlConfig, root: str) -> ControlConfig {
+    let out = config.clone()
+    out.bundle_root = .Some(root.clone())
+    out
+}
+
+pub fn ControlConfig.with_project(config: ControlConfig, project: freemix.model.Project) -> ControlConfig {
+    let out = config.clone()
+    out.project_template = project.clone()
+    out
+}
+
+pub fn ControlConfig.with_initial_show(config: ControlConfig, show: freemix.engine.ShowState) -> ControlConfig {
+    let out = config.clone()
+    out.initial_show = .Some(show.clone())
+    out
+}
+
+pub fn ControlConfig.with_checkpoint_cadence(config: ControlConfig, commits: u64, ms: u64) -> ControlConfig {
+    let out = config.clone()
+    out.checkpoint_interval_commits = commits
+    out.checkpoint_interval_ms = ms
+    out
+}
+
+pub fn ControlConfig.with_now(config: ControlConfig, now_ms: u64) -> ControlConfig {
+    let out = config.clone()
+    out.now_ms = now_ms
+    out
+}
+
+/// The single-writer control core: real engine authority state plus the
+/// bounded retained durable log, runtime tracker, and persistence bookkeeping.
+pub struct ControlCore {
+    pub engine: freemix.command.CommandState<freemix.engine.ShowState, Vec<freemix.engine.EngineOutcome>>
+    pub runtime: freemix.engine.EngineRuntime
+    pub server: freemix.protocol.ServerIdentity
+    pub project_template: freemix.model.Project
+    pub batches: Vec<freemix.protocol.DurableEventBatch>
+    pub runtime_events: Vec<freemix.engine.EngineRuntimeEvent>
+    pub bundle_root: Option<str>
+    pub journal_sequence: u64
+    pub commits_since_checkpoint: u64
+    pub last_checkpoint_ms: u64
+    pub now_frame: u64
+    pub now_ms: u64
+    pub retained_limit: u64
+    pub checkpoint_interval_commits: u64
+    pub checkpoint_interval_ms: u64
+    pub autosave_retain: u64
+}
+
+pub fn ControlCore.new(
+    show: freemix.engine.ShowState,
+    template: freemix.model.Project,
+    config: ControlConfig,
+) -> ControlCore {
+    let epoch = freemix.command.StateEpoch.new(config.server.state_epoch)
+    let engine = freemix.engine.new_authority(show.clone(), epoch)
+    let limit = if config.retained_batches >= 1 {
+        config.retained_batches
+    } else {
+        CONTROL_RETAINED_BATCHES
+    }
+    ControlCore {
+        engine,
+        runtime: freemix.engine.EngineRuntime.new(),
+        server: config.server.clone(),
+        project_template: template.clone(),
+        batches: Vec.new(),
+        runtime_events: Vec.new(),
+        bundle_root: config.bundle_root.clone(),
+        journal_sequence: 0,
+        commits_since_checkpoint: 0,
+        last_checkpoint_ms: 0,
+        now_frame: 0,
+        now_ms: config.now_ms,
+        retained_limit: limit,
+        checkpoint_interval_commits: config.checkpoint_interval_commits,
+        checkpoint_interval_ms: config.checkpoint_interval_ms,
+        autosave_retain: config.autosave_retain,
+    }
+}
+
+pub fn ControlCore.demo(config: ControlConfig) -> ControlCore {
+    let show = match config.initial_show.clone() {
+        .Some(value) => value,
+        .None => freemix.engine.ShowState.demo(),
+    }
+    ControlCore.new(show, config.project_template.clone(), config)
+}
+
+pub fn ControlCore.from_config(config: ControlConfig) -> ControlCore {
+    ControlCore.demo(config)
+}
+
+pub fn ControlCore.from_project(config: ControlConfig, project: freemix.model.Project) -> ControlCore fails { freemix.ingress.AuthorityError } {
+    let show = try {
+        freemix.engine.from_project(project.clone())?
+    } catch {
+        _ => fail freemix.ingress.AuthorityError.Internal {
+            detail: "project cannot be loaded into the engine",
+        }
+    }
+    ControlCore.new(show, project.clone(), config)
+}
+
+pub fn ControlCore.revision(core: ControlCore) -> u64 {
+    freemix.engine.authority_revision(core.engine)
+}
+
+pub fn ControlCore.show(core: ControlCore) -> freemix.engine.ShowState {
+    freemix.engine.authority_show(core.engine)
+}
+
+pub fn ControlCore.event_sequence(core: ControlCore) -> u64 {
+    freemix.engine.authority_event_sequence(core.engine)
+}
+
+pub fn ControlCore.engine_identity(core: ControlCore) -> freemix.protocol.EngineIdentity {
+    core.server.engine_identity()
+}
+
+/// First revision still retained in the bounded in-memory log. When empty it
+/// is one past the current revision (the next revision a snapshot starts at).
+pub fn ControlCore.available_from_revision(core: ControlCore) -> u64 {
+    if core.batches.len() > 0 {
+        return core.batches[0].cursor.revision
+    }
+    core.revision().saturating_add(1)
+}
+
+pub fn ControlCore.snapshot(core: ControlCore) -> freemix.protocol.SnapshotMessage {
+    snapshot_from_show(core.show(), core.revision(), core.engine_identity())
+}
+
+pub fn ControlCore.events_page(
+    core: ControlCore,
+    after_revision: u64,
+    max_batches: u64,
+) -> freemix.ingress.EventPage {
+    let latest = core.revision()
+    let available = core.available_from_revision()
+    let cap = if max_batches > CONTROL_MAX_PAGE_BATCHES {
+        CONTROL_MAX_PAGE_BATCHES
+    } else if max_batches == 0 {
+        0
+    } else {
+        max_batches
+    }
+    let out: Vec<freemix.protocol.DurableEventBatch> = Vec.new()
+    let history_gap = after_revision.saturating_add(1) < available
+    let start_revision: u64 = if history_gap { available } else { after_revision.saturating_add(1) }
+    let i = 0
+    while i < core.batches.len() && out.len() < cap {
+        let batch = core.batches[i].clone()
+        if batch.cursor.revision >= start_revision {
+            out.push(batch.clone())
+        }
+        i += 1
+    }
+    let reached: u64 = if out.len() > 0 {
+        out[out.len() - 1].cursor.revision
+    } else {
+        after_revision
+    }
+    let caught_up = !history_gap && after_revision <= latest && reached >= latest
+    freemix.ingress.EventPage {
+        batches: out,
+        latest_revision: latest,
+        available_from_revision: available,
+        caught_up,
+    }
+}
+
+/// Retains one durable batch, evicting the oldest when beyond the bound. The
+/// retained log is always contiguous one-batch-per-revision, so the oldest
+/// retained revision is the next replayable `available_from_revision`.
+pub fn ControlCore.retain_batch(mut core: ControlCore, batch: freemix.protocol.DurableEventBatch) {
+    if core.batches.len() > 0 {
+        let last = core.batches[core.batches.len() - 1].cursor.revision
+        if batch.cursor.revision <= last {
+            return
+        }
+        if batch.cursor.revision != last + 1 {
+            // A discontinuity cannot silently claim contiguity: clear the ring
+            // and keep only the newest batch.
+            core.batches.clear()
+        }
+    }
+    core.batches.push(batch.clone())
+    while core.batches.len() > core.retained_limit {
+        core.batches.drop_front(1)
+    }
+}
+
+pub fn ControlCore.retain_runtime_events(mut core: ControlCore, events: Vec<freemix.engine.EngineRuntimeEvent>) {
+    for event in events {
+        core.runtime_events.push(event.clone())
+    }
+    while core.runtime_events.len() > CONTROL_RETAINED_RUNTIME_EVENTS {
+        core.runtime_events.drop_front(1)
+    }
+}
+
+pub fn ControlCore.receipt_exists(core: ControlCore, key: str) -> bool {
+    freemix.engine.authority_receipt(core.engine, freemix.command.IdempotencyKey.new(key.clone())).is_some()
+}
+
+/// Advances durable-free runtime work one frame. Never bumps the durable
+/// revision or event sequence; observer events land in `runtime_events`.
+pub fn ControlCore.tick(
+    mut core: ControlCore,
+    frame: u64,
+    now_ms: u64,
+) -> freemix.engine.TickResult {
+    let result = freemix.engine.tick_authority(mut core.engine, core.runtime, frame, now_ms)
+    core.runtime = result.runtime.clone()
+    core.now_frame = frame
+    core.now_ms = now_ms
+    core.retain_runtime_events(result.runtime_events.clone())
+    result
+}
+
+pub fn ControlCore.set_now(mut core: ControlCore, now_ms: u64) {
+    core.now_ms = now_ms
+}
+
+pub fn ControlCore.next_server_identity(server: freemix.protocol.ServerIdentity) -> freemix.protocol.ServerIdentity {
+    let epoch = server.state_epoch.saturating_add(1)
+    freemix.protocol.ServerIdentity {
+        engine_id: server.engine_id.clone(),
+        project_id: server.project_id.clone(),
+        state_epoch: epoch,
+        log_id: "log-${epoch}".clone(),
+    }
+}

@@ -1,0 +1,728 @@
+namespace freemix.io
+
+// ---------------------------------------------------------------------------
+// macOS helper protocol tests
+// ---------------------------------------------------------------------------
+
+priv fn codec_mac_sample_discovery() -> MacHelperDiscovery {
+    MacHelperDiscovery {
+        permission: .Granted,
+        devices: [
+            MacHelperDevice {
+                id: "camera-1",
+                name: "FaceTime HD Camera",
+                formats: [
+                    MacHelperFormat { width: 1920, height: 1080, rate_num: 30_000, rate_den: 1_001 },
+                    MacHelperFormat { width: 1280, height: 720, rate_num: 30, rate_den: 1 },
+                ],
+            },
+        ],
+    }
+}
+
+priv fn codec_mac_sample_audio() -> MacAudioDiscovery {
+    MacAudioDiscovery {
+        permission: .PromptRequired,
+        devices: [
+            MacAudioDevice {
+                id: "mic-1",
+                name: "Microphone",
+                formats: [
+                    MacAudioFormat { sample_rate: 48_000, channels: 2 },
+                    MacAudioFormat { sample_rate: 44_100, channels: 1 },
+                ],
+            },
+        ],
+    }
+}
+
+test "mac discovery roundtrips and rejects malformed inputs" {
+    let discovery = codec_mac_sample_discovery()
+    let bytes = mac_encode_discovery(discovery.clone())?
+    assert mac_parse_discovery(bytes)? == discovery
+    assert bytes.len() >= 13 + 8 && bytes[0] == 70 && bytes[7] == 0
+
+    assert (try mac_parse_discovery(b"not a protocol")).is_err()
+    assert (try mac_parse_discovery(b"FMCAMD1\0\0\0\0\0\0")).is_err()
+    let banner: Vec<u8> = []
+    banner.push_bytes(MAC_DISCOVERY_MAGIC)
+    banner.push_byte(0)
+    banner.push_u32_le(65)
+    assert (try mac_parse_discovery(banner)).is_err()
+    let oversized: Vec<u8> = []
+    let zi: u64 = 0
+    while zi < MAC_MAX_DISCOVERY_BYTES + 1 {
+        oversized.push_byte(0)
+        zi += 1
+    }
+    assert (try mac_parse_discovery(oversized)).is_err()
+
+    let bad_permission = mac_encode_discovery(discovery.clone())?
+    bad_permission[8] = 9
+    assert (try mac_parse_discovery(bad_permission)).is_err()
+
+    let trailing = mac_encode_discovery(discovery.clone())?
+    trailing.push(0)
+    assert (try mac_parse_discovery(trailing)).is_err()
+
+    let mut_bad_rate = codec_mac_sample_discovery()
+    mut_bad_rate.devices[0].formats[0].rate_num = 60
+    mut_bad_rate.devices[0].formats[0].rate_den = 2
+    assert (try mac_encode_discovery(mut_bad_rate)).is_err()
+    let too_fast = codec_mac_sample_discovery()
+    too_fast.devices[0].formats[0].rate_num = 61
+    too_fast.devices[0].formats[0].rate_den = 1
+    assert (try mac_encode_discovery(too_fast)).is_err()
+    let too_wide = codec_mac_sample_discovery()
+    too_wide.devices[0].formats[0].width = MAC_MAX_FRAME_WIDTH + 1
+    assert (try mac_encode_discovery(too_wide)).is_err()
+
+    // Non-UTF-8 device id in a hand-built buffer.
+    let raw: Vec<u8> = []
+    raw.push_bytes(MAC_DISCOVERY_MAGIC)
+    raw.push_byte(0)
+    raw.push_u32_le(1)
+    raw.push_u32_le(1)
+    raw.push_byte(255)
+    raw.push_u32_le(0)
+    raw.push_u32_le(0)
+    assert (try mac_parse_discovery(raw)).is_err()
+}
+
+test "mac audio discovery roundtrips and validates format bounds" {
+    let discovery = codec_mac_sample_audio()
+    let bytes = mac_encode_audio_discovery(discovery.clone())?
+    assert mac_parse_audio_discovery(bytes)? == discovery
+    let bad = codec_mac_sample_audio()
+    bad.devices[0].formats[0].sample_rate = 0
+    assert (try mac_encode_audio_discovery(bad)).is_err()
+    let bad_channels = codec_mac_sample_audio()
+    bad_channels.devices[0].formats[0].channels = 3
+    assert (try mac_encode_audio_discovery(bad_channels)).is_err()
+    let high = codec_mac_sample_audio()
+    high.devices[0].formats[0].sample_rate = 192_001
+    assert (try mac_encode_audio_discovery(high)).is_err()
+    let trailing = mac_encode_audio_discovery(discovery)?
+    trailing.push(7)
+    assert (try mac_parse_audio_discovery(trailing)).is_err()
+}
+
+priv fn codec_frame_meta(w: u64, h: u64) -> MacFrameMetadata {
+    MacFrameMetadata {
+        sequence: 0,
+        native_dropped_total: 2,
+        pts_value: 1_000,
+        pts_timescale: 1_000,
+        duration_value: 33,
+        duration_timescale: 1_000,
+        width: w,
+        height: h,
+        stride: w * 4,
+        payload_len: w * 4 * h,
+        primaries: 1,
+        transfer: 1,
+    }
+}
+
+priv fn codec_bgra_pixel(w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            out.push_byte((x + y).to_u8())
+            out.push_byte(64)
+            out.push_byte(255)
+            out.push_byte(255)
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+test "mac frame record and audio block record roundtrip" {
+    let meta = codec_frame_meta(4, 2)
+    let payload = codec_bgra_pixel(4, 2)
+    let record_bytes = mac_encode_frame_record(meta, payload.clone())?
+    let record = mac_decode_frame_record(record_bytes)?
+    assert record.metadata == meta
+    assert record.payload == payload
+    let reader = MacFrameReader.new(1, .Some(MacDimensions { width: 4, height: 2 }))
+    let first = reader.read_frame(mac_encode_frame_record(meta, payload.clone())?)?
+    assert first.metadata.sequence == 0
+    let second_meta = MacFrameMetadata {
+        sequence: 1,
+        native_dropped_total: 3,
+        pts_value: 2_000,
+        ..meta.clone()
+    }
+    let second = reader.read_frame(mac_encode_frame_record(second_meta, payload.clone())?)?
+    assert second.metadata.sequence == 1
+    let skipped = MacFrameMetadata { sequence: 3, ..second_meta.clone() }
+    let skipped_bytes = mac_encode_frame_record(skipped, payload.clone())?
+    assert (try reader.read_frame(skipped_bytes)).is_err()
+    let backwards = MacFrameMetadata {
+        sequence: 2,
+        native_dropped_total: 1,
+        pts_value: 3_000,
+        ..meta.clone()
+    }
+    let backwards_bytes = mac_encode_frame_record(backwards, payload.clone())?
+    assert (try reader.read_frame(backwards_bytes)).is_err()
+    let wrong_dims = mac_encode_frame_record(meta, payload.clone())?
+    let expected_reader = MacFrameReader.new(1, .Some(MacDimensions { width: 8, height: 2 }))
+    assert (try expected_reader.read_frame(wrong_dims)).is_err()
+
+    // Invalid metadata: nonopaque pixels are refused.
+    let bad_pixels = codec_bgra_pixel(4, 2)
+    bad_pixels[3] = 128
+    assert (try mac_decode_frame_record(mac_encode_frame_record(meta, bad_pixels)?)).is_err()
+    let truncated = mac_encode_frame_record(meta, payload.clone())?
+    truncated.truncate(60)
+    assert (try mac_decode_frame_record(truncated)).is_err()
+    assert (try mac_decode_frame_metadata(b"short")).is_err()
+
+    let audio_meta = MacAudioBlockMetadata {
+        sequence: 0,
+        native_dropped_total: 0,
+        pts_value: 0,
+        pts_timescale: 48_000,
+        sample_rate: 48_000,
+        channels: 2,
+        sample_count: 2,
+        payload_len: 16,
+    }
+    let audio_payload: Vec<u8> = []
+    let samples = [0.0f32, 0.5f32, -0.25f32, 1.0f32]
+    for s in samples {
+        let bits = s.to_u32()
+        audio_payload.push_u32_le(bits)
+    }
+    let audio_bytes = mac_encode_audio_block_record(audio_meta, audio_payload.clone())?
+    let block = mac_decode_audio_block_record(audio_bytes)?
+    assert block.metadata == audio_meta
+    assert block.payload == audio_payload
+    let audio_reader = MacAudioBlockReader.new(1, .Some(MacAudioFormat { sample_rate: 48_000, channels: 2 }))
+    assert audio_reader.read_block(mac_encode_audio_block_record(audio_meta, audio_payload.clone())?)?.metadata.sequence == 0
+    let next_meta = MacAudioBlockMetadata { sequence: 1, pts_value: 2_000, ..audio_meta.clone() }
+    assert audio_reader.read_block(mac_encode_audio_block_record(next_meta, audio_payload.clone())?)?.metadata.sequence == 1
+    // Non-finite sample (infinity bits) refused.
+    let inf_payload: Vec<u8> = []
+    inf_payload.push_u32_le(0x7f80_0000)
+    inf_payload.push_u32_le(0)
+    inf_payload.push_u32_le(0)
+    inf_payload.push_u32_le(0)
+    assert (try mac_decode_audio_block_record(mac_encode_audio_block_record(audio_meta, inf_payload)?)).is_err()
+    let wrong_format = MacAudioBlockReader.new(1, .Some(MacAudioFormat { sample_rate: 44_100, channels: 2 }))
+    assert (try wrong_format.read_block(mac_encode_audio_block_record(audio_meta, audio_payload)?)).is_err()
+    let bad_channels = MacAudioBlockMetadata { channels: 3, ..audio_meta.clone() }
+    assert (try mac_encode_audio_block_metadata(bad_channels)).is_err()
+}
+
+priv fn codec_gen_discovery(mut t: std.Tape) -> MacHelperDiscovery {
+    let permission: MacHelperPermission = match t.pick(4) {
+        0 => .Granted
+        1 => .PromptRequired
+        2 => .Denied
+        _ => .Restricted
+    }
+    let devices: Vec<MacHelperDevice> = []
+    let dc = t.uint_span(0, 2)
+    let di: u64 = 0
+    while di < dc {
+        let formats: Vec<MacHelperFormat> = []
+        let fc = t.uint_span(0, 3)
+        let fi: u64 = 0
+        while fi < fc {
+            let rate_index = t.pick(4)
+            let rate_num = if rate_index == 0 { 30_000 } else if rate_index == 1 { 60_000 } else if rate_index == 2 { 30 } else { 60 }
+            let rate_den = if rate_index < 2 { 1_001 } else { 1 }
+            formats.push(MacHelperFormat {
+                width: 1 + t.uint_span(0, 3839),
+                height: 1 + t.uint_span(0, 2159),
+                rate_num,
+                rate_den,
+            })
+            fi += 1
+        }
+        devices.push(MacHelperDevice {
+            id: "cam-${t.uint_span(0, 1000)}",
+            name: "Camera ${di}",
+            formats,
+        })
+        di += 1
+    }
+    MacHelperDiscovery { permission, devices }
+}
+
+priv fn codec_gen_audio_discovery(mut t: std.Tape) -> MacAudioDiscovery {
+    let devices: Vec<MacAudioDevice> = []
+    let dc = t.uint_span(0, 2)
+    let di: u64 = 0
+    while di < dc {
+        let formats: Vec<MacAudioFormat> = []
+        let fc = t.uint_span(0, 3)
+        let fi: u64 = 0
+        while fi < fc {
+            let rate = match t.pick(3) {
+                0 => 48_000
+                1 => 44_100
+                _ => 96_000
+            }
+            formats.push(MacAudioFormat { sample_rate: rate, channels: 1 + t.pick(2) })
+            fi += 1
+        }
+        devices.push(MacAudioDevice { id: "mic-${di}", name: "Microphone ${di}", formats })
+        di += 1
+    }
+    MacAudioDiscovery { permission: .Granted, devices }
+}
+
+test "mac discovery encode decode property" (seed: u64, mut t: std.Tape) {
+    for _ in 0..16 {
+        let discovery = codec_gen_discovery(mut t)
+        let bytes = mac_encode_discovery(discovery.clone())?
+        assert mac_parse_discovery(bytes)? == discovery
+        let audio = codec_gen_audio_discovery(mut t)
+        let audio_bytes = mac_encode_audio_discovery(audio.clone())?
+        assert mac_parse_audio_discovery(audio_bytes)? == audio
+    }
+}
+
+test "mac frame record property roundtrip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..12 {
+        let width = 1 + t.uint_span(0, 12)
+        let height = 1 + t.uint_span(0, 8)
+        let stride = width * 4 + t.uint_span(0, 3) * 4
+        let payload_len = stride * height
+        let meta = MacFrameMetadata {
+            sequence: t.uint_span(0, 1_000_000),
+            native_dropped_total: t.uint_span(0, 1_000),
+            pts_value: t.uint_span(0, 1_000_000).to_i64(),
+            pts_timescale: 1 + t.uint_span(0, 100_000).to_i64(),
+            duration_value: 1 + t.uint_span(0, 100_000).to_i64(),
+            duration_timescale: 1 + t.uint_span(0, 100_000).to_i64(),
+            width,
+            height,
+            stride,
+            payload_len,
+            primaries: 1 + t.pick(3),
+            transfer: 1 + t.pick(2),
+        }
+        let payload: Vec<u8> = []
+        let ri: u64 = 0
+        while ri < height {
+            let xi: u64 = 0
+            while xi < width {
+                payload.push_byte(t.uint_span(0, 255).to_u8())
+                payload.push_byte(t.uint_span(0, 255).to_u8())
+                payload.push_byte(t.uint_span(0, 255).to_u8())
+                payload.push_byte(255)
+                xi += 1
+            }
+            let pad = stride - width * 4
+            let pi: u64 = 0
+            while pi < pad {
+                payload.push_byte(t.uint_span(0, 255).to_u8())
+                pi += 1
+            }
+            ri += 1
+        }
+        let bytes = mac_encode_frame_record(meta, payload.clone())?
+        let back = mac_decode_frame_record(bytes)?
+        assert back.metadata == meta
+        assert back.payload == payload
+    }
+}
+
+test "mac parser fuzz never traps and rejects safely" (seed: u64, mut t: std.Tape) {
+    let offer_discovery = mac_encode_discovery(codec_mac_sample_discovery())?
+    let offer_audio = mac_encode_audio_discovery(codec_mac_sample_audio())?
+    let meta = codec_frame_meta(4, 2)
+    let payload = codec_bgra_pixel(4, 2)
+    let offer_frame = mac_encode_frame_record(meta, payload.clone())?
+    let audio_meta = MacAudioBlockMetadata {
+        sequence: 0,
+        native_dropped_total: 0,
+        pts_value: 0,
+        pts_timescale: 48_000,
+        sample_rate: 48_000,
+        channels: 2,
+        sample_count: 1,
+        payload_len: 8,
+    }
+    let audio_payload: Vec<u8> = [0, 0, 0, 0, 0, 0, 128, 63]
+    let offer_audio_block = mac_encode_audio_block_record(audio_meta, audio_payload)?
+    for _ in 0..10 {
+        // Fully random bytes.
+        let raw = t.bytes(160)
+        try { let _ = mac_parse_discovery(raw.clone())? } catch { _ => () }
+        try { let _ = mac_parse_audio_discovery(raw.clone())? } catch { _ => () }
+        try { let _ = mac_decode_frame_metadata(raw.clone())? } catch { _ => () }
+        try { let _ = mac_decode_frame_record(raw.clone())? } catch { _ => () }
+        try { let _ = mac_decode_audio_block_metadata(raw.clone())? } catch { _ => () }
+        try { let _ = mac_decode_audio_block_record(raw.clone())? } catch { _ => () }
+        // Truncated near-valid frames and discoveries.
+        let cut = t.uint_span(0, offer_discovery.len())
+        try { let _ = mac_parse_discovery(offer_discovery[0..cut].to_vec())? } catch { _ => () }
+        let cut_audio = t.uint_span(0, offer_audio.len())
+        try { let _ = mac_parse_audio_discovery(offer_audio[0..cut_audio].to_vec())? } catch { _ => () }
+        let cut_frame = t.uint_span(0, offer_frame.len())
+        try { let _ = mac_decode_frame_record(offer_frame[0..cut_frame].to_vec())? } catch { _ => () }
+        let cut_block = t.uint_span(0, offer_audio_block.len())
+        try { let _ = mac_decode_audio_block_record(offer_audio_block[0..cut_block].to_vec())? } catch { _ => () }
+        // Single-byte mutations of valid records.
+        let pos = t.uint_span(0, offer_frame.len() - 1)
+        let flipped = offer_frame.clone()
+        flipped[pos] = t.uint_span(0, 255).to_u8()
+        try { let _ = mac_decode_frame_record(flipped)? } catch { _ => () }
+        let pos2 = t.uint_span(0, offer_discovery.len() - 1)
+        let flipped2 = offer_discovery.clone()
+        flipped2[pos2] = t.uint_span(0, 255).to_u8()
+        try { let _ = mac_parse_discovery(flipped2)? } catch { _ => () }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PipeWire SPA pod tests
+// ---------------------------------------------------------------------------
+
+priv fn codec_words(ws: Vec<u32>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for w in ws {
+        out.push_u32_le(w)
+    }
+    out
+}
+
+priv fn codec_offer_words() -> Vec<u32> {
+    [
+        0xf0u32, 0xfu32, 0x4_0003u32, 0x3u32, 0x1u32, 0x0u32, 0x4u32, 0x3u32, 0x2u32, 0x0u32,
+        0x2u32, 0x0u32, 0x4u32, 0x3u32, 0x1u32, 0x0u32, 0x2_0001u32, 0x0u32, 0x34u32, 0x13u32,
+        0x3u32, 0x0u32, 0x4u32, 0x3u32, 0x8u32, 0x8u32, 0x7u32, 0x9u32, 0xau32, 0xcu32,
+        0xbu32, 0xdu32, 0xeu32, 0x0u32, 0x2_0003u32, 0x0u32, 0x28u32, 0x13u32, 0x1u32, 0x0u32,
+        0x8u32, 0xau32, 0x780u32, 0x438u32, 0x1u32, 0x1u32, 0x4000u32, 0x4000u32,
+        0x2_0004u32, 0x0u32, 0x28u32, 0x13u32, 0x1u32, 0x0u32, 0x8u32, 0xbu32, 0x1eu32, 0x1u32,
+        0x0u32, 0x1u32, 0x3e8u32, 0x1u32,
+    ]
+}
+
+priv fn codec_format_words() -> Vec<u32> {
+    [
+        0xb8u32, 0xfu32, 0x4_0003u32, 0x4u32, 0x1u32, 0x0u32, 0x4u32, 0x3u32, 0x2u32, 0x0u32,
+        0x2u32, 0x0u32, 0x4u32, 0x3u32, 0x1u32, 0x0u32, 0x2_0001u32, 0x0u32, 0x4u32, 0x3u32,
+        0x8u32, 0x0u32, 0x2_0003u32, 0x0u32, 0x8u32, 0xau32, 0x280u32, 0x168u32,
+        0x2_0004u32, 0x0u32, 0x8u32, 0xbu32, 0x0u32, 0x1u32, 0x2_0005u32, 0x0u32, 0x28u32,
+        0x13u32, 0x1u32, 0x0u32, 0x8u32, 0xbu32, 0x1eu32, 0x1u32, 0x1u32, 0x1u32, 0x1eu32,
+        0x1u32,
+    ]
+}
+
+priv fn codec_buffers_words() -> Vec<u32> {
+    [0x30u32, 0xfu32, 0x4_0004u32, 0x5u32, 0x6u32, 0x0u32, 0x14u32, 0x13u32, 0x4u32, 0x0u32, 0x4u32, 0x4u32, 0x6u32, 0x0u32]
+}
+
+test "pipewire offer buffers and format match libspa bytes" {
+    let formats: Vec<u64> = [
+        PW_VIDEO_BGRX, PW_VIDEO_RGBX, PW_VIDEO_XRGB, PW_VIDEO_XBGR,
+        PW_VIDEO_BGRA, PW_VIDEO_RGBA, PW_VIDEO_ARGB, PW_VIDEO_ABGR,
+    ]
+    let offer = pipewire_video_offer(formats.clone())
+    assert offer == codec_words(codec_offer_words())
+    let offer_default = pipewire_video_offer([])
+    assert offer_default == pipewire_video_offer([PW_VIDEO_BGRX])
+    let buffers = pipewire_shared_memory_buffers()
+    assert buffers == codec_words(codec_buffers_words())
+
+    let format_bytes = codec_words(codec_format_words())
+    let decoded = PipewirePodValue.decode(format_bytes.clone())?
+    assert decoded.encode()? == format_bytes
+    if pipewire_raw_video(format_bytes.clone()) is .Some(video) {
+        assert video.format == PW_VIDEO_BGRX
+        assert video.width == 640 && video.height == 360
+    } else { assert false }
+    let offer_bytes = codec_words(codec_offer_words())
+    let offer_decoded = PipewirePodValue.decode(offer_bytes.clone())?
+    assert offer_decoded.encode()? == offer_bytes
+    assert pipewire_raw_video(offer_bytes.clone()) is .None
+    // An EnumFormat switched to a Format id reads its current choice defaults.
+    let mut_offer = offer_bytes.clone()
+    mut_offer.put_u32_le(12, PW_PARAM_FORMAT.to_u32())
+    if pipewire_raw_video(mut_offer) is .Some(video) {
+        assert video.format == PW_VIDEO_BGRX
+        assert video.width == 1920 && video.height == 1080
+    } else { assert false }
+    // A size that is not a rectangle is not raw video.
+    let mut_sizeless = format_bytes.clone()
+    mut_sizeless.put_u32_le(100, PW_TYPE_INT.to_u32())
+    assert pipewire_raw_video(mut_sizeless) is .None
+    // Encoded offer matches libspa words exactly.
+    assert pipewire_video_offer(formats) == codec_words(codec_offer_words())
+}
+
+test "pipewire malformed pods fail with typed errors and never trap" {
+    assert (try PipewirePodValue.decode([])).is_err()
+    assert (try PipewirePodValue.decode([1, 2, 3, 4])).is_err()
+    let truncated: Vec<u8> = []
+    truncated.push_u32_le(100)
+    truncated.push_u32_le(PW_TYPE_ID.to_u32())
+    assert (try PipewirePodValue.decode(truncated)).is_err()
+    // Choice with zero child size.
+    let bad_choice: Vec<u8> = []
+    bad_choice.push_u32_le(24)
+    bad_choice.push_u32_le(PW_TYPE_CHOICE.to_u32())
+    bad_choice.push_u32_le(3) // kind Enum
+    bad_choice.push_u32_le(0)
+    bad_choice.push_u32_le(0) // child size
+    bad_choice.push_u32_le(PW_TYPE_ID.to_u32())
+    bad_choice.push_u32_le(1)
+    bad_choice.push_u32_le(0)
+    assert (try PipewirePodValue.decode(bad_choice)).is_err()
+    // Misaligned choice elements.
+    let misaligned: Vec<u8> = []
+    misaligned.push_u32_le(24)
+    misaligned.push_u32_le(PW_TYPE_CHOICE.to_u32())
+    misaligned.push_u32_le(3)
+    misaligned.push_u32_le(0)
+    misaligned.push_u32_le(5)
+    misaligned.push_u32_le(PW_TYPE_ID.to_u32())
+    misaligned.push_u32_le(1)
+    misaligned.push_u32_le(0)
+    assert (try PipewirePodValue.decode(misaligned)).is_err()
+    // Unknown choice kind.
+    let bad_kind: Vec<u8> = []
+    bad_kind.push_u32_le(24)
+    bad_kind.push_u32_le(PW_TYPE_CHOICE.to_u32())
+    bad_kind.push_u32_le(9)
+    bad_kind.push_u32_le(0)
+    bad_kind.push_u32_le(4)
+    bad_kind.push_u32_le(PW_TYPE_ID.to_u32())
+    bad_kind.push_u32_le(1)
+    bad_kind.push_u32_le(0)
+    assert (try PipewirePodValue.decode(bad_kind)).is_err()
+    // Unencodable values.
+    assert (try PipewirePodValue.Other { type_id: 99 }.encode()).is_err()
+    let empty_choice = PipewirePodValue.Choice { kind: .Enum, values: [] }
+    assert (try empty_choice.encode()).is_err()
+    let mixed = PipewirePodValue.Choice {
+        kind: .Enum,
+        values: [
+            PipewirePodValue.Id { value: 1 },
+            PipewirePodValue.Rectangle { width: 1, height: 1 },
+        ],
+    }
+    assert (try mixed.encode()).is_err()
+    let big_int = PipewirePodValue.Int { value: 3_000_000_000 }
+    assert (try big_int.encode()).is_err()
+}
+
+priv fn codec_nested_objects(levels: u64) -> Vec<u8> {
+    let lengths: Vec<u64> = []
+    let inner: u64 = 16
+    let i: u64 = 0
+    while i < levels {
+        lengths.push(inner)
+        inner += 24
+        i += 1
+    }
+    let out: Vec<u8> = []
+    let li: u64 = lengths.len()
+    while li > 0 {
+        let nested_inner = lengths[li - 1]
+        let body = 16 + nested_inner
+        out.push_u32_le(body.to_u32())
+        out.push_u32_le(PW_TYPE_OBJECT.to_u32())
+        out.push_u32_le(PW_TYPE_OBJECT_FORMAT.to_u32())
+        out.push_u32_le(0)
+        out.push_u32_le(1)
+        out.push_u32_le(0)
+        li -= 1
+    }
+    out.push_u32_le(4)
+    out.push_u32_le(PW_TYPE_ID.to_u32())
+    out.push_u32_le(7)
+    out.push_u32_le(0)
+    out
+}
+
+test "pipewire deeply nested objects are refused without overflowing" {
+    let two = codec_nested_objects(2)
+    let decoded = PipewirePodValue.decode(two)?
+    assert decoded is .Object { .. }
+    let deep = codec_nested_objects(40)
+    let refused = try { let _ = PipewirePodValue.decode(deep)?; false } catch { PipewirePodError.TooDeep { maximum: 8 } => true, _ => false }
+    assert refused
+}
+
+priv fn codec_gen_pod(mut t: std.Tape, depth: u64) -> PipewirePodValue {
+    let kind = if depth < 2 { t.pick(6) } else { t.pick(4) }
+    match kind {
+        0 => .Id { value: t.uint_span(0, 100_000) },
+        1 => .Int { value: t.int_span(-100_000, 100_000) },
+        2 => .Rectangle { width: t.uint_span(1, 16_384), height: t.uint_span(1, 16_384) },
+        3 => .Fraction { num: t.uint_span(0, 10_000), denom: t.uint_span(1, 10_000) },
+        4 => {
+            let choice_kind: PipewireChoiceKind = match t.pick(5) {
+                0 => .None
+                1 => .Range
+                2 => .Step
+                3 => .Enum
+                _ => .Flags
+            }
+            let count = 1 + t.uint_span(0, 2)
+            let which = t.pick(4)
+            let values: Vec<PipewirePodValue> = []
+            let i: u64 = 0
+            while i < count {
+                if which == 0 {
+                    values.push(.Id { value: t.uint_span(0, 100_000) })
+                } else if which == 1 {
+                    values.push(.Int { value: t.int_span(-100_000, 100_000) })
+                } else if which == 2 {
+                    values.push(.Rectangle { width: 1 + t.uint_span(0, 1000), height: 1 + t.uint_span(0, 1000) })
+                } else {
+                    values.push(.Fraction { num: t.uint_span(0, 100), denom: 1 + t.uint_span(0, 100) })
+                }
+                i += 1
+            }
+            .Choice { kind: choice_kind, values }
+        }
+        _ => {
+            let props: Vec<PipewireProperty> = []
+            let pc = t.uint_span(0, 3)
+            let pi: u64 = 0
+            while pi < pc {
+                props.push(PipewireProperty {
+                    key: t.uint_span(1, 100),
+                    value: codec_gen_pod(mut t, depth + 1),
+                })
+                pi += 1
+            }
+            .Object {
+                object: PipewirePodObject {
+                    type_id: if t.pick(2) == 0 { PW_TYPE_OBJECT_FORMAT } else { PW_TYPE_OBJECT_PARAM_BUFFERS },
+                    id: t.uint_span(0, 10),
+                    properties: props,
+                },
+            }
+        }
+    }
+}
+
+test "pipewire pod encode decode property" (seed: u64, mut t: std.Tape) {
+    for _ in 0..24 {
+        let value = codec_gen_pod(mut t, 0)
+        let bytes = value.encode()?
+        let back = PipewirePodValue.decode(bytes)?
+        assert back == value
+    }
+}
+
+test "pipewire pod parser fuzz never traps" (seed: u64, mut t: std.Tape) {
+    let offer = pipewire_video_offer([PW_VIDEO_BGRX, PW_VIDEO_RGBX, PW_VIDEO_XRGB])
+    let buffers = pipewire_shared_memory_buffers()
+    for _ in 0..64 {
+        let raw = t.bytes(96)
+        try { let _ = PipewirePodValue.decode(raw.clone())? } catch { _ => () }
+        let _ = pipewire_raw_video(raw.clone())
+        try {
+            let _ = pipewire_negotiate_video(raw.clone(), PipewireVideoRequest {
+                format: .Some(PW_VIDEO_RGBX), width: .Some(1280), height: .Some(720), rate_num: .Some(25), rate_den: .Some(1),
+            })?
+        } catch { _ => () }
+        let cut = t.uint_span(0, offer.len())
+        try { let _ = PipewirePodValue.decode(offer[0..cut].to_vec())? } catch { _ => () }
+        let cut2 = t.uint_span(0, buffers.len())
+        try { let _ = PipewirePodValue.decode(buffers[0..cut2].to_vec())? } catch { _ => () }
+        let pos = t.uint_span(0, offer.len() - 1)
+        let corrupt = offer.clone()
+        corrupt[pos] = t.uint_span(0, 255).to_u8()
+        try { let _ = PipewirePodValue.decode(corrupt)? } catch { _ => () }
+        let pos2 = t.uint_span(0, buffers.len() - 1)
+        let corrupt2 = buffers.clone()
+        corrupt2[pos2] = t.uint_span(0, 255).to_u8()
+        try { let _ = PipewirePodValue.decode(corrupt2)? } catch { _ => () }
+    }
+}
+
+test "pipewire video and audio format negotiation filters offers" {
+    let offer = pipewire_video_offer([PW_VIDEO_BGRX, PW_VIDEO_RGBX, PW_VIDEO_XRGB, PW_VIDEO_XBGR])
+    let chosen = pipewire_negotiate_video(offer.clone(), PipewireVideoRequest {
+        format: .Some(PW_VIDEO_RGBX),
+        width: .Some(1280),
+        height: .Some(720),
+        rate_num: .Some(25),
+        rate_den: .Some(1),
+    })?
+    assert chosen.format == PW_VIDEO_RGBX
+    assert chosen.width == 1280 && chosen.height == 720
+    assert chosen.rate_num == 25 && chosen.rate_den == 1
+    let default_choice = pipewire_negotiate_video(offer.clone(), PipewireVideoRequest {
+        format: .None, width: .None, height: .None, rate_num: .None, rate_den: .None,
+    })?
+    assert default_choice.format == PW_VIDEO_BGRX
+    assert default_choice.width == 1920 && default_choice.height == 1080
+    assert default_choice.rate_num == 30 && default_choice.rate_den == 1
+    let clamped = pipewire_negotiate_video(offer.clone(), PipewireVideoRequest {
+        format: .Some(99),
+        width: .Some(50_000),
+        height: .Some(0),
+        rate_num: .Some(2000),
+        rate_den: .Some(1),
+    })?
+    assert clamped.format == PW_VIDEO_BGRX
+    assert clamped.width == 16_384 && clamped.height == 1
+    assert clamped.rate_num == 30 && clamped.rate_den == 1
+
+    let audio_offer = PipewirePodValue.Object {
+        object: PipewirePodObject {
+            type_id: PW_TYPE_OBJECT_FORMAT,
+            id: PW_PARAM_ENUM_FORMAT,
+            properties: [
+                PipewireProperty { key: PW_FORMAT_MEDIA_TYPE, value: .Id { value: PW_MEDIA_TYPE_AUDIO } },
+                PipewireProperty { key: PW_FORMAT_MEDIA_SUBTYPE, value: .Id { value: PW_MEDIA_SUBTYPE_RAW } },
+                PipewireProperty {
+                    key: PW_FORMAT_AUDIO_FORMAT,
+                    value: .Choice { kind: .Enum, values: [.Id { value: 3 }, .Id { value: 4 }] },
+                },
+                PipewireProperty {
+                    key: PW_FORMAT_AUDIO_RATE,
+                    value: .Choice {
+                        kind: .Range,
+                        values: [.Int { value: 48_000 }, .Int { value: 8_000 }, .Int { value: 96_000 }],
+                    },
+                },
+                PipewireProperty {
+                    key: PW_FORMAT_AUDIO_CHANNELS,
+                    value: .Choice {
+                        kind: .Range,
+                        values: [.Int { value: 2 }, .Int { value: 1 }, .Int { value: 8 }],
+                    },
+                },
+            ],
+        },
+    }
+    let audio_pod = audio_offer.encode()?
+    let negotiated = pipewire_negotiate_audio(audio_pod.clone(), PipewireAudioRequest {
+        format: .Some(4), sample_rate: .Some(44_100), channels: .Some(6),
+    })?
+    assert negotiated.format == 4
+    assert negotiated.sample_rate == 44_100
+    assert negotiated.channels == 6
+    let audio_default = pipewire_negotiate_audio(audio_pod.clone(), PipewireAudioRequest {
+        format: .None, sample_rate: .None, channels: .None,
+    })?
+    assert audio_default.format == 3
+    assert audio_default.sample_rate == 48_000 && audio_default.channels == 2
+    let audio_clamped = pipewire_negotiate_audio(audio_pod, PipewireAudioRequest {
+        format: .Some(99), sample_rate: .Some(4_000), channels: .Some(99),
+    })?
+    assert audio_clamped.format == 3
+    assert audio_clamped.sample_rate == 8_000 && audio_clamped.channels == 8
+    let video_as_audio = try {
+        let _ = pipewire_negotiate_audio(offer, PipewireAudioRequest { format: .None, sample_rate: .None, channels: .None })?
+        false
+    } catch { PipewirePodError.Malformed { .. } => true, _ => false }
+    assert video_as_audio
+}

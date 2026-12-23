@@ -1,0 +1,231 @@
+/// Normalized nanosecond timing, source timebases, flags and discontinuity metadata.
+namespace freemix.frame
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TimingError {
+    NormalizationOverflow
+    InvalidTimeBase
+    ZeroDuration
+    PresentationEndOverflow
+}
+
+/// Exact rational source timebase: one tick equals `numerator / denominator` seconds.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct TimeBase {
+    pub numerator: u64
+    pub denominator: u64
+}
+
+pub const TimeBase.UNITY: TimeBase = TimeBase { numerator: 1, denominator: 1 }
+
+pub fn TimeBase.make(numerator: u64, denominator: u64) -> TimeBase fails { TimingError } {
+    if numerator == 0 || denominator == 0 { fail TimingError.InvalidTimeBase }
+    TimeBase { numerator, denominator }
+}
+
+pub fn TimeBase.nanos_per_tick(tb: TimeBase) -> f64 {
+    tb.numerator.to_f64() * 1_000_000_000.0 / tb.denominator.to_f64()
+}
+
+/// An unnormalized source timestamp with its exact timebase.
+@derive(Copy, Eq, Show, std.Json)
+pub struct OriginalTimestamp {
+    pub timestamp: freemix.types.MediaTimestamp
+    pub time_base: TimeBase
+}
+
+pub fn OriginalTimestamp.new(timestamp: freemix.types.MediaTimestamp, time_base: TimeBase) -> OriginalTimestamp {
+    OriginalTimestamp { timestamp, time_base }
+}
+
+pub fn OriginalTimestamp.from_nanos(nanos: i64) -> OriginalTimestamp {
+    OriginalTimestamp { timestamp: freemix.types.MediaTimestamp { ns: nanos }, time_base: TimeBase.UNITY }
+}
+
+pub fn OriginalTimestamp.timestamp(ts: OriginalTimestamp) -> freemix.types.MediaTimestamp { ts.timestamp }
+pub fn OriginalTimestamp.time_base(ts: OriginalTimestamp) -> TimeBase { ts.time_base }
+
+/// Converts source ticks to the normalized signed nanosecond timeline.
+///
+/// The product is divided with an exact wide intermediate so no intermediate
+/// overflow can masquerade as a valid timestamp; truncation is toward zero.
+pub fn OriginalTimestamp.normalize(ts: OriginalTimestamp) -> NormalizedTimestamp fails { TimingError } {
+    let num: u64 = ts.time_base.numerator
+    let den: u64 = ts.time_base.denominator
+    if den == 0u64 || num == 0u64 { fail TimingError.NormalizationOverflow }
+    let ticks: i64 = ts.timestamp.ns
+    let negative: bool = ticks < 0i64
+    let mag: u64 = if ticks == std.i64.MIN {
+        9223372036854775808u64
+    } else if negative {
+        (0i64 - ticks).to_u64()
+    } else {
+        ticks.to_u64()
+    }
+    if mag == 0u64 { return NormalizedTimestamp { nanos: 0i64 } }
+    let g: u64 = gcd_u64(num, den)
+    let n: u64 = num / g
+    let d: u64 = den / g
+    let w: std.u64.Wide = std.u64.mul_wide(mag, n)
+    let (q1, r1): (u64, u64) = match wide_div_rem(w.hi, w.lo, d) {
+        .Some(qr) => qr,
+        .None => fail TimingError.NormalizationOverflow,
+    }
+    let billion: u64 = 1_000_000_000u64
+    let limit: u64 = if negative { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    if q1 > limit / billion { fail TimingError.NormalizationOverflow }
+    let base: u64 = q1 * billion
+    let fw: std.u64.Wide = std.u64.mul_wide(r1, billion)
+    let (frac, _rem): (u64, u64) = match wide_div_rem(fw.hi, fw.lo, d) {
+        .Some(qr) => qr,
+        .None => fail TimingError.NormalizationOverflow,
+    }
+    if base > limit - frac { fail TimingError.NormalizationOverflow }
+    let total: u64 = base + frac
+    if negative {
+        if total == 9223372036854775808u64 {
+            return NormalizedTimestamp { nanos: std.i64.MIN }
+        }
+        NormalizedTimestamp { nanos: 0i64 - total.to_i64() }
+    } else {
+        NormalizedTimestamp { nanos: total.to_i64() }
+    }
+}
+
+/// NaN-free signed nanosecond timestamp on the normalized timeline.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct NormalizedTimestamp { pub nanos: i64 = 0 }
+
+pub fn NormalizedTimestamp.from_nanos(nanos: i64) -> NormalizedTimestamp { NormalizedTimestamp { nanos } }
+pub fn NormalizedTimestamp.as_nanos(ts: NormalizedTimestamp) -> i64 { ts.nanos }
+
+/// Non-zero duration on the normalized nanosecond timeline.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct NormalizedDuration { pub nanos: u64 }
+
+pub fn NormalizedDuration.from_nanos(nanos: u64) -> NormalizedDuration fails { TimingError } {
+    if nanos == 0u64 { fail TimingError.ZeroDuration }
+    NormalizedDuration { nanos }
+}
+
+pub fn NormalizedDuration.as_nanos(dur: NormalizedDuration) -> u64 { dur.nanos }
+
+/// Bit flags describing transport/source discontinuity of a timed media item.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct MediaFlags { pub bits: u8 = 0 }
+
+pub const MediaFlags.NONE: MediaFlags = MediaFlags { bits: 0 }
+pub const MediaFlags.DISCONTINUITY: MediaFlags = MediaFlags { bits: 1 }
+pub const MediaFlags.CORRUPTED: MediaFlags = MediaFlags { bits: 2 }
+pub const MEDIA_FLAG_ALL_BITS: u8 = 3
+
+pub fn MediaFlags.from_bits(bits: u8) -> MediaFlags fails { MediaFlagError } {
+    if (bits & 252u8) != 0u8 { fail MediaFlagError { bits } }
+    MediaFlags { bits }
+}
+
+pub fn MediaFlags.bits(flags: MediaFlags) -> u8 { flags.bits }
+pub fn MediaFlags.contains(flags: MediaFlags, flag: MediaFlags) -> bool { (flags.bits & flag.bits) == flag.bits }
+pub fn MediaFlags.is_empty(flags: MediaFlags) -> bool { flags.bits == 0u8 }
+pub fn MediaFlags.union(flags: MediaFlags, other: MediaFlags) -> MediaFlags { MediaFlags { bits: flags.bits | other.bits } }
+pub fn MediaFlags.with(flags: MediaFlags, flag: MediaFlags) -> MediaFlags { flags.union(flag) }
+pub fn MediaFlags.has_discontinuity(flags: MediaFlags) -> bool { flags.contains(MediaFlags.DISCONTINUITY) }
+pub fn MediaFlags.has_corruption(flags: MediaFlags) -> bool { flags.contains(MediaFlags.CORRUPTED) }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MediaFlagError { pub bits: u8 }
+
+pub fn MediaFlagError.bits(err: MediaFlagError) -> u8 { err.bits }
+
+/// Complete validated timing envelope attached to video, audio and encoded frames.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MediaTiming {
+    priv original_timestamp: OriginalTimestamp
+    priv presentation_timestamp: NormalizedTimestamp
+    priv duration: NormalizedDuration
+    priv clock_domain: ClockDomainId
+    priv sequence: SequenceNumber
+    priv flags: MediaFlags = MediaFlags.NONE
+    priv capture_timestamp: Option<OriginalTimestamp> = .None
+    priv timecode: Option<freemix.types.Timecode> = .None
+}
+
+pub fn MediaTiming.new(
+    original_timestamp: OriginalTimestamp,
+    presentation_timestamp: NormalizedTimestamp,
+    duration: NormalizedDuration,
+    clock_domain: ClockDomainId,
+    sequence: SequenceNumber,
+) -> MediaTiming fails { TimingError } {
+    let dur: u64 = duration.nanos
+    if dur > 9223372036854775807u64 { fail TimingError.PresentationEndOverflow }
+    let dur_i: i64 = dur.to_i64()
+    let pts: i64 = presentation_timestamp.nanos
+    if pts > std.i64.MAX - dur_i { fail TimingError.PresentationEndOverflow }
+    MediaTiming {
+        original_timestamp,
+        presentation_timestamp,
+        duration,
+        clock_domain,
+        sequence,
+        flags: MediaFlags.NONE,
+        capture_timestamp: .None,
+        timecode: .None,
+    }
+}
+
+pub fn MediaTiming.with_flags(timing: MediaTiming, flags: MediaFlags) -> MediaTiming {
+    MediaTiming { flags, ..timing }
+}
+
+pub fn MediaTiming.with_capture_timestamp(timing: MediaTiming, timestamp: OriginalTimestamp) -> MediaTiming {
+    MediaTiming { capture_timestamp: .Some(timestamp), ..timing }
+}
+
+pub fn MediaTiming.with_timecode(timing: MediaTiming, timecode: freemix.types.Timecode) -> MediaTiming {
+    MediaTiming { timecode: .Some(timecode), ..timing }
+}
+
+pub fn MediaTiming.original_timestamp(timing: MediaTiming) -> OriginalTimestamp { timing.original_timestamp }
+pub fn MediaTiming.presentation_timestamp(timing: MediaTiming) -> NormalizedTimestamp { timing.presentation_timestamp }
+pub fn MediaTiming.duration(timing: MediaTiming) -> NormalizedDuration { timing.duration }
+pub fn MediaTiming.clock_domain(timing: MediaTiming) -> ClockDomainId { timing.clock_domain }
+pub fn MediaTiming.sequence(timing: MediaTiming) -> SequenceNumber { timing.sequence }
+pub fn MediaTiming.flags(timing: MediaTiming) -> MediaFlags { timing.flags }
+pub fn MediaTiming.capture_timestamp(timing: MediaTiming) -> Option<OriginalTimestamp> { timing.capture_timestamp }
+pub fn MediaTiming.timecode(timing: MediaTiming) -> Option<freemix.types.Timecode> { timing.timecode }
+
+/// Presentation end timestamp; safe because `new` validated the interval.
+pub fn MediaTiming.end_nanos(timing: MediaTiming) -> i64 {
+    timing.presentation_timestamp.nanos + timing.duration.nanos.to_i64()
+}
+
+pub fn MediaTiming.is_discontinuity(timing: MediaTiming) -> bool {
+    timing.flags.has_discontinuity()
+}
+
+pub fn MediaTiming.is_valid_timebase(timing: MediaTiming) -> bool {
+    timing.original_timestamp.time_base.numerator > 0u64 && timing.original_timestamp.time_base.denominator > 0u64
+}
+
+/// Euclidean greatest common divisor used to reduce timebases before normalization.
+pub fn gcd_u64(a: u64, b: u64) -> u64 {
+    loop (x: u64 = a, y: u64 = b) {
+        if y == 0u64 { break x }
+        continue(y, x % y)
+    }
+}
+
+/// Exact wide division `(hi * 2^64 + lo) / d`, returning None when d is zero or
+/// the quotient would not fit in `u64`.
+priv fn wide_div_rem(hi: u64, lo: u64, d: u64) -> Option<(u64, u64)> {
+    if d == 0u64 || hi >= d { return .None }
+    let out: Option<(u64, u64)> = try {
+        let qr: (u64, u64) = std.u64.div_rem_wide(std.u64.Wide { hi, lo }, d)?
+        .Some(qr)
+    } catch {
+        std.DivByZero { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    out
+}

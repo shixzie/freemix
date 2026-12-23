@@ -1,0 +1,405 @@
+namespace freemix.codec
+
+/// Counters for the bounded sequential audio metadata index.
+@derive(Copy, Eq, Show, std.Json)
+pub struct AudioMetadataIndexTelemetry {
+    pub probe_calls: u64
+    pub origin_probe_calls: u64
+    pub resumed_probe_calls: u64
+    pub packet_budget: u64
+    pub peak_packet_budget: u64
+    pub discovered_records: u64
+    pub reused_records: u64
+    pub recomputed_records: u64
+    pub evicted_records: u64
+    pub evicted_checkpoints: u64
+    pub invalidations: u64
+    pub retained_records: u64
+    pub retained_bytes: u64
+    pub retained_checkpoints: u64
+}
+
+/// One probed audio frame's metadata (`decode::FrameRecord`).
+@derive(Eq, Show, std.Json)
+pub struct FrameRecord {
+    pub pts: i64
+    pub duration: Option<i64>
+    pub width: Option<u64>
+    pub height: Option<u64>
+    pub pixel_format: Option<str>
+    pub interlaced: Option<bool>
+    pub sample_count: Option<u64>
+}
+
+pub fn FrameRecord.new(
+    pts: i64,
+    duration: Option<i64>,
+    width: Option<u64>,
+    height: Option<u64>,
+    pixel_format: Option<str>,
+    interlaced: Option<bool>,
+    sample_count: Option<u64>,
+) -> FrameRecord {
+    FrameRecord {
+        pts: pts,
+        duration: duration,
+        width: width,
+        height: height,
+        pixel_format: pixel_format.clone(),
+        interlaced: interlaced,
+        sample_count: sample_count,
+    }
+}
+
+pub fn FrameRecord.audio_frame(pts: i64, duration: i64, samples: u64) -> FrameRecord {
+    FrameRecord {
+        pts: pts,
+        duration: .Some(duration),
+        width: .None,
+        height: .None,
+        pixel_format: .None,
+        interlaced: .None,
+        sample_count: .Some(samples),
+    }
+}
+
+/// One indexed audio frame: ordinal, starting sample, and frame record.
+@derive(Eq, Show, std.Json)
+pub struct IndexedAudioRecord {
+    pub ordinal: u64
+    pub start_sample: u64
+    pub frame: FrameRecord
+}
+
+/// Periodic exact resume checkpoint retained by the index.
+@derive(Eq, Show, std.Json)
+pub struct AudioMetadataCheckpoint {
+    pub ordinal: u64
+    pub start_sample: u64
+    pub frame: FrameRecord
+}
+
+/// One bounded ffprobe resume plan.
+@derive(Eq, Show, std.Json)
+pub struct AudioProbePlan {
+    pub checkpoint: Option<AudioMetadataCheckpoint>
+    pub packet_budget: u64
+    pub target_ordinal: u64
+}
+
+/// Bounded sequential audio metadata index (source `audio_index.rs`).
+@derive(Eq, Show, std.Json)
+pub struct AudioMetadataIndex {
+    pub records: Vec<IndexedAudioRecord>
+    pub checkpoints: Vec<AudioMetadataCheckpoint>
+    pub next_ordinal: u64
+    pub next_sample: u64
+    pub end_of_stream: bool
+    pub limits: Limits
+    pub telemetry: AudioMetadataIndexTelemetry
+}
+
+pub fn AudioMetadataIndex.new(limits: Limits) -> AudioMetadataIndex {
+    AudioMetadataIndex {
+        records: []
+        checkpoints: []
+        next_ordinal: 0u64
+        next_sample: 0u64
+        end_of_stream: false
+        limits: limits
+        telemetry: AudioMetadataIndexTelemetry {
+            probe_calls: 0u64
+            origin_probe_calls: 0u64
+            resumed_probe_calls: 0u64
+            packet_budget: 0u64
+            peak_packet_budget: 0u64
+            discovered_records: 0u64
+            reused_records: 0u64
+            recomputed_records: 0u64
+            evicted_records: 0u64
+            evicted_checkpoints: 0u64
+            invalidations: 0u64
+            retained_records: 0u64
+            retained_bytes: 0u64
+            retained_checkpoints: 0u64
+        }
+    }
+}
+
+pub fn AudioMetadataIndex.index_telemetry(idx: AudioMetadataIndex) -> AudioMetadataIndexTelemetry {
+    let out = idx.telemetry
+    out.retained_records = idx.records.len()
+    out.retained_checkpoints = idx.checkpoints.len()
+    out.retained_bytes = audio_index_retained_bytes(idx)
+    out
+}
+
+pub fn AudioMetadataIndex.invalidate(mut idx: AudioMetadataIndex) {
+    idx.records.clear()
+    idx.checkpoints.clear()
+    idx.next_ordinal = 0u64
+    idx.next_sample = 0u64
+    idx.end_of_stream = false
+    idx.telemetry.invalidations = sat_inc(idx.telemetry.invalidations)
+}
+
+pub fn AudioMetadataIndex.contains(mut idx: AudioMetadataIndex, start: u64, required_end: u64) -> bool {
+    let available = required_end <= idx.next_ordinal || idx.end_of_stream
+    let retained_front = idx.records.len() > 0 && idx.records[0].ordinal <= start
+    let retained_back = idx.records.len() > 0 && idx.records[idx.records.len() - 1].ordinal >= start
+    let retained = start == idx.next_ordinal || (retained_front && retained_back)
+    if available && retained {
+        let upto = std.num.min<u64>(idx.next_ordinal, required_end)
+        let reused = if upto > start { upto - start } else { 0u64 }
+        idx.telemetry.reused_records = saturating_add_u64(idx.telemetry.reused_records, reused)
+    }
+    available && retained
+}
+
+pub fn AudioMetadataIndex.records_from(idx: AudioMetadataIndex, start: u64, maximum: u64) -> Vec<IndexedAudioRecord> {
+    let out: Vec<IndexedAudioRecord> = []
+    let i: u64 = 0
+    while i < idx.records.len() && out.len() < maximum {
+        if idx.records[i].ordinal >= start {
+            out.push(idx.records[i].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn AudioMetadataIndex.records_through(idx: AudioMetadataIndex, ordinal: u64, maximum: u64) -> Vec<IndexedAudioRecord> {
+    let reversed: Vec<IndexedAudioRecord> = []
+    let i = idx.records.len()
+    let cursor: u64 = i
+    while cursor > 0 && reversed.len() < maximum {
+        cursor -= 1
+        if idx.records[cursor].ordinal <= ordinal {
+            reversed.push(idx.records[cursor].clone())
+        }
+    }
+    reversed.reverse()
+    reversed
+}
+
+pub fn AudioMetadataIndex.sample_at(idx: AudioMetadataIndex, ordinal: u64) -> Option<u64> {
+    if ordinal == idx.next_ordinal { return .Some(idx.next_sample) }
+    let i: u64 = 0
+    while i < idx.records.len() {
+        if idx.records[i].ordinal == ordinal {
+            return .Some(idx.records[i].start_sample)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn AudioMetadataIndex.end_of_stream(idx: AudioMetadataIndex) -> bool {
+    idx.end_of_stream
+}
+
+pub fn AudioMetadataIndex.next_ordinal(idx: AudioMetadataIndex) -> u64 {
+    idx.next_ordinal
+}
+
+pub fn AudioMetadataIndex.probe_plans(
+    idx: AudioMetadataIndex,
+    required_end: u64,
+    packet_slack: u64,
+) -> Vec<AudioProbePlan> fails { FfmpegError } {
+    let target_ordinal = match checked_add_u64(required_end, idx.limits.audio_metadata_checkpoint_interval) {
+        .Some(value) => value
+        .None => fail FfmpegError.InvalidConfig
+    }
+    let new_records = if target_ordinal > idx.next_ordinal {
+        target_ordinal - idx.next_ordinal
+    } else {
+        0u64
+    }
+    if idx.next_ordinal == 0 {
+        let budget = match checked_add_u64(target_ordinal, packet_slack) {
+            .Some(value) => value
+            .None => fail FfmpegError.InvalidConfig
+        }
+        return [AudioProbePlan { checkpoint: .None, packet_budget: budget, target_ordinal: target_ordinal }]
+    }
+    let out: Vec<AudioProbePlan> = []
+    let attempts = std.num.min<u64>(idx.checkpoints.len(), idx.limits.max_audio_metadata_resume_attempts)
+    let taken: u64 = 0
+    let cursor: u64 = idx.checkpoints.len()
+    while taken < attempts && cursor > 0 {
+        cursor -= 1
+        let checkpoint = idx.checkpoints[cursor].clone()
+        let overlap = match checked_sub_u64(idx.next_ordinal, checkpoint.ordinal) {
+            .Some(value) => value
+            .None => fail FfmpegError.InvalidTimeline
+        }
+        let with_new = match checked_add_u64(overlap, new_records) {
+            .Some(value) => value
+            .None => fail FfmpegError.InvalidConfig
+        }
+        let budget = match checked_add_u64(with_new, packet_slack) {
+            .Some(value) => value
+            .None => fail FfmpegError.InvalidConfig
+        }
+        out.push(AudioProbePlan {
+            checkpoint: .Some(checkpoint)
+            packet_budget: budget
+            target_ordinal: target_ordinal
+        })
+        taken += 1
+    }
+    out
+}
+
+pub fn AudioMetadataIndex.note_probe(mut idx: AudioMetadataIndex, plan: AudioProbePlan) {
+    idx.telemetry.probe_calls = sat_inc(idx.telemetry.probe_calls)
+    match plan.checkpoint {
+        .Some(_) => idx.telemetry.resumed_probe_calls = sat_inc(idx.telemetry.resumed_probe_calls)
+        .None => idx.telemetry.origin_probe_calls = sat_inc(idx.telemetry.origin_probe_calls)
+    }
+    idx.telemetry.packet_budget = saturating_add_u64(idx.telemetry.packet_budget, plan.packet_budget)
+    idx.telemetry.peak_packet_budget = std.num.max<u64>(idx.telemetry.peak_packet_budget, plan.packet_budget)
+}
+
+pub fn AudioMetadataIndex.commit(
+    mut idx: AudioMetadataIndex,
+    plan: AudioProbePlan,
+    frames: Vec<FrameRecord>,
+    end_of_stream: bool,
+) -> () fails { FfmpegError } {
+    let first: u64 = match plan.checkpoint {
+        .Some(checkpoint) => {
+            let found: Option<u64> = .None
+            let i: u64 = 0
+            while i < frames.len() {
+                if frames[i] == checkpoint.frame {
+                    found = .Some(i)
+                    break
+                }
+                i += 1
+            }
+            match found {
+                .Some(pos) => pos
+                .None => fail FfmpegError.IncompleteFrameMetadata
+            }
+        }
+        .None => 0u64
+    }
+    let first_ordinal = match plan.checkpoint {
+        .Some(checkpoint) => checkpoint.ordinal
+        .None => 0u64
+    }
+    let first_sample = match plan.checkpoint {
+        .Some(checkpoint) => checkpoint.start_sample
+        .None => 0u64
+    }
+    let available_end = match checked_add_u64(first_ordinal, frames.len() - first) {
+        .Some(value) => value
+        .None => fail FfmpegError.InvalidTimeline
+    }
+    let ordinal = first_ordinal
+    let sample = first_sample
+    let appended: Vec<IndexedAudioRecord> = []
+    let pos = first
+    while pos < frames.len() {
+        if ordinal >= plan.target_ordinal { break }
+        let frame = frames[pos].clone()
+        let existing_index = find_record_index(idx.records, ordinal)
+        match existing_index {
+            .Some(record_index) => {
+                let existing = idx.records[record_index]
+                if existing.start_sample != sample || existing.frame != frame {
+                    fail FfmpegError.InvalidTimeline
+                }
+                idx.telemetry.recomputed_records = sat_inc(idx.telemetry.recomputed_records)
+            }
+            .None => {
+                if ordinal < idx.next_ordinal {
+                    fail FfmpegError.IncompleteFrameMetadata
+                }
+                appended.push(IndexedAudioRecord { ordinal: ordinal, start_sample: sample, frame: frame })
+            }
+        }
+        let sample_count = match frames[pos].sample_count {
+            .Some(count) => count
+            .None => fail FfmpegError.MalformedProbe
+        }
+        if sample_count == 0 { fail FfmpegError.InvalidTimeline }
+        ordinal = match checked_add_u64(ordinal, 1u64) {
+            .Some(value) => value
+            .None => fail FfmpegError.InvalidTimeline
+        }
+        sample = match checked_add_u64(sample, sample_count) {
+            .Some(value) => value
+            .None => fail FfmpegError.InvalidTimeline
+        }
+        pos += 1
+    }
+    if ordinal < idx.next_ordinal { fail FfmpegError.IncompleteFrameMetadata }
+
+    let ai: u64 = 0
+    while ai < appended.len() {
+        let record = appended[ai].clone()
+        if record.ordinal != idx.next_ordinal || record.start_sample != idx.next_sample {
+            fail FfmpegError.InvalidTimeline
+        }
+        idx.next_ordinal = sat_inc(idx.next_ordinal)
+        let samples = match record.frame.sample_count {
+            .Some(count) => count
+            .None => fail FfmpegError.MalformedProbe
+        }
+        idx.next_sample = match checked_add_u64(idx.next_sample, samples) {
+            .Some(value) => value
+            .None => fail FfmpegError.InvalidTimeline
+        }
+        if record.ordinal % idx.limits.audio_metadata_checkpoint_interval == 0 {
+            idx.checkpoints.push(AudioMetadataCheckpoint {
+                ordinal: record.ordinal
+                start_sample: record.start_sample
+                frame: record.frame.clone()
+            })
+        }
+        idx.records.push(record)
+        idx.telemetry.discovered_records = sat_inc(idx.telemetry.discovered_records)
+        ai += 1
+    }
+    idx.end_of_stream = end_of_stream && ordinal == available_end
+    audio_index_evict(mut idx)
+    ()
+}
+
+priv fn find_record_index(records: Vec<IndexedAudioRecord>, ordinal: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < records.len() {
+        if records[i].ordinal == ordinal { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn audio_index_evict(mut idx: AudioMetadataIndex) {
+    while idx.checkpoints.len() > idx.limits.max_audio_metadata_checkpoints {
+        let _ = std.Vec.try_remove(mut idx.checkpoints, 0u64)
+        idx.telemetry.evicted_checkpoints = sat_inc(idx.telemetry.evicted_checkpoints)
+    }
+    while idx.records.len() > idx.limits.max_audio_metadata_records
+        || audio_index_retained_bytes(idx) > idx.limits.max_audio_metadata_bytes
+    {
+        if idx.records.len() == 0 { break }
+        let _ = std.Vec.try_remove(mut idx.records, 0u64)
+        idx.telemetry.evicted_records = sat_inc(idx.telemetry.evicted_records)
+    }
+}
+
+priv fn audio_index_retained_bytes(idx: AudioMetadataIndex) -> u64 {
+    let record_size = std.mem.size_of<IndexedAudioRecord>()
+    let checkpoint_size = std.mem.size_of<AudioMetadataCheckpoint>()
+    let records_bytes = std.u64.saturating_mul(idx.records.len(), record_size)
+    let checkpoints_bytes = std.u64.saturating_mul(idx.checkpoints.len(), checkpoint_size)
+    std.u64.saturating_add(records_bytes, checkpoints_bytes)
+}
+
+priv fn sat_inc(value: u64) -> u64 {
+    if value == std.u64.MAX { value } else { value + 1u64 }
+}

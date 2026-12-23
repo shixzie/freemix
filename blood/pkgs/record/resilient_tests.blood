@@ -1,0 +1,364 @@
+namespace freemix.record
+
+priv fn t_res_cfg(name: str, roots: Vec<str>, format: RecFormat, policy: SegmentPolicy, min_free: u64) -> ResilientConfig {
+    let cfg = ResilientConfig.new(name, roots, format, policy) ?? ResilientConfig { name: "fallback", format, policy, roots: [], min_free_bytes: 0, max_errors: 32 }
+    cfg.min_free_bytes = min_free
+    cfg
+}
+
+test "space estimation levels, observed bitrate and hysteresis monitor" {
+    let t = SpaceThresholds.standard()
+    t.validate()?
+    let avail = 268_435_456 + 1_000_000_000
+    let est = estimate_recording_space(avail, 8_000_000, t)
+    assert est.usable_bytes == 1_000_000_000
+    assert est.remaining_ns == .Some(1_000_000_000_000)
+    assert est.level is .Warning
+    let exhausted = estimate_recording_space(100, 1_000_000, t)
+    assert exhausted.usable_bytes == 0 && exhausted.level is .Exhausted
+    let idle = estimate_recording_space(1_000_000_000, 0, t)
+    assert idle.remaining_ns is .None && idle.level is .Normal
+    assert observed_bitrate(1_000_000, 1_000_000_000) == .Some(8_000_000)
+    assert observed_bitrate(1000, 0) is .None
+
+    let thresholds = SpaceThresholds { warning_ns: 1000, critical_ns: 200, reserve_bytes: 0, clear_margin_ns: 100 }
+    thresholds.validate()?
+    let bad_thresholds = SpaceThresholds { warning_ns: 100, critical_ns: 200, reserve_bytes: 0, clear_margin_ns: 0 }
+    let bad = try { bad_thresholds.validate()?; false } catch { _ => true }
+    assert bad
+
+    // With bitrate 1e9 bits/s, remaining_ns == available_bytes * 8.
+    let m = SpaceMonitor.new(thresholds)
+    let first = m.observe(1000, 1_000_000_000)
+    assert first is .Some(_)
+    assert first.unwrap_or(SpaceTransition { from: .None, to: .Normal, estimate: exhausted }).to is .Normal
+    assert m.observe(1000, 1_000_000_000) is .None
+    let warn = m.observe(100, 1_000_000_000)
+    assert warn is .Some(_)
+    assert m.level == .Some(.Warning)
+    // 960 ns is still within warning threshold + clear margin (1100).
+    assert m.observe(120, 1_000_000_000) is .None
+    assert m.level == .Some(.Warning)
+    let cleared = m.observe(200, 1_000_000_000)
+    assert cleared is .Some(_)
+    assert m.level == .Some(.Normal)
+    let crit = m.observe(20, 1_000_000_000)
+    assert crit is .Some(_)
+    assert m.level == .Some(.Critical)
+    let partial = m.observe(40, 1_000_000_000)
+    assert partial is .Some(_)
+    assert m.level == .Some(.Warning)
+
+    let pre = preflight_roots([10, 500, 100], 100)
+    assert pre is .Some(_)
+    let chosen = pre ?? SpacePreflight { root_index: 99, free_bytes: 0, usable_bytes: 0 }
+    assert chosen.root_index == 1 && chosen.free_bytes == 500 && chosen.usable_bytes == 400
+    assert preflight_roots([10, 50], 100) is .None
+    assert space_accepts(100, 100) && !space_accepts(99, 100)
+}
+
+test "space level dampens with available capacity property" (seed: u64, mut t: std.Tape) {
+    let thresholds = SpaceThresholds.standard()
+    for _ in 0..40 {
+        let avail = t.uint_span(0, 1_000_000_000)
+        let bitrate = t.uint_span(0, 20_000_000)
+        let a = estimate_recording_space(avail, bitrate, thresholds)
+        let b = estimate_recording_space(avail + 1_000_000, bitrate, thresholds)
+        assert a.usable_bytes <= a.available_bytes
+        assert b.level <= a.level
+        if a.level is .Exhausted {
+            assert a.usable_bytes == 0
+        }
+    }
+}
+
+test "sim disk probe scripts free space and write failure responses" {
+    provide { RecDiskProbe.Sim } {
+        RecDiskProbe.reset()
+        assert RecDiskProbe.free_bytes("x") == REC_DISK_SIM_DEFAULT_FREE
+        assert !RecDiskProbe.fail_writes("x")
+        RecDiskProbe.set_free("x", 123)
+        assert RecDiskProbe.free_bytes("x") == 123
+        RecDiskProbe.set_fail_writes("x", true)
+        assert RecDiskProbe.fail_writes("x")
+        RecDiskProbe.clear("x")
+        assert RecDiskProbe.free_bytes("x") == REC_DISK_SIM_DEFAULT_FREE
+        assert !RecDiskProbe.fail_writes("x")
+    }
+}
+
+test "torn segment repair aligns PCM, WAV, fMP4 and spool records" {
+    let pcm = repair_raw_pcm(10, 4)
+    assert pcm.aligned_bytes == 8 && pcm.dropped_bytes == 2
+    assert repair_raw_pcm(8, 4).dropped_bytes == 0
+    assert repair_raw_pcm(7, 0).aligned_bytes == 7
+    let raw: [u8] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    let trimmed = truncate_raw_pcm(raw, 4)
+    assert trimmed.len() == 8 && std.bytes.eq(trimmed, raw[0..8])
+
+    let wav_fmt = WavFormat.new(1, 8_000, .Pcm16)?
+    let w = WavWriter.new(wav_fmt)?
+    w.write_samples([0.25, -0.25])?
+    let wav_file = w.finalize()?
+    assert wav_file.len() == 48
+    let torn_wav = wav_file[0..47].to_vec()
+    let wrep = repair_segment_bytes(.Wav, torn_wav)?
+    assert wrep.frames == 1
+    assert wrep.valid_bytes == 46
+    assert wrep.truncated_bytes == 1
+    let winfo = parse_wav_header(wrep.repaired)?
+    assert winfo.frames == 1 && winfo.declared_file_len == 46
+
+    let video = Fmp4TrackConfig.video(1, 90_000, 1280, 720, b"\x01\x42\x00\x1E\xFF")
+    let audio = Fmp4TrackConfig.audio(2, 48_000, 48_000, 2, .Mp4a, b"\x11\x90")
+    let init = build_init_segment([video, audio])?
+    let vt = Fmp4FragmentTrack.new(1, 0, [
+        Fmp4Sample { duration: 3000, size: 2, flags: FMP4_SAMPLE_FLAG_KEYFRAME },
+        Fmp4Sample { duration: 3000, size: 2, flags: FMP4_SAMPLE_FLAG_DELTA },
+    ], b"\x01\x02\x03\x04")?
+    let at = Fmp4FragmentTrack.new(2, 0, [Fmp4Sample { duration: 1024, size: 1, flags: 0 }], b"\x09")?
+    let frag1 = build_fragment(1, [vt, at])?
+    let vt2 = Fmp4FragmentTrack.new(1, 6000, [Fmp4Sample { duration: 3000, size: 2, flags: 0 }], b"\x05\x06")?
+    let at2 = Fmp4FragmentTrack.new(2, 1024, [Fmp4Sample { duration: 1024, size: 1, flags: 0 }], b"\x0A")?
+    let frag2 = build_fragment(2, [vt2, at2])?
+    let complete = std.bytes.Bytes.with_capacity(init.len() + frag1.len() + frag2.len())
+    complete.push_bytes(init.clone())
+    complete.push_bytes(frag1.clone())
+    complete.push_bytes(frag2.clone())
+    let torn_fmp4 = complete.view_of()[0..complete.len() - 3].to_vec()
+    let frep = repair_segment_bytes(.Fmp4, torn_fmp4)?
+    assert frep.valid_bytes == init.len() + frag1.len()
+    assert frep.truncated_bytes == complete.len() - 3 - (init.len() + frag1.len())
+    assert frep.frames == 3
+    assert validate_fmp4(frep.repaired)
+
+    let r1 = encode_record_frame(RECORD_KIND_VIDEO, b"one")?
+    let r2 = encode_record_frame(RECORD_KIND_AUDIO, b"two!")?
+    let spool = std.bytes.Bytes.with_capacity(64)
+    spool.push_bytes(r1.clone())
+    spool.push_bytes(r2.clone())
+    spool.push_bytes(b"FMRC\x01")
+    let srep = repair_spool_segment(spool.view_of())
+    assert srep.frames == 2 && srep.valid_bytes == r1.len() + r2.len()
+    assert srep.truncated_bytes == 5
+    assert srep.repaired.len() == r1.len() + r2.len()
+}
+
+test "resilient recorder refuses below reserve, fails over roots, and recovers" {
+    provide { RecDiskProbe.Sim, std.sys.MemFs } {
+        RecDiskProbe.reset()
+        RecDiskProbe.set_free("r1", 50)
+        RecDiskProbe.set_free("r2", 50)
+        let roots: Vec<str> = ["r1", "r2"].to_vec()
+        let cfg = t_res_cfg("take", roots, .Fmp4, SegmentPolicy.by_frames(2), 100)
+        let r = ResilientRecorder.new(cfg)?
+        let refused = try {
+            r.start()?
+            false
+        } catch { ResilientError.Exhausted { .. } => true, _ => false }
+        assert refused
+        assert r.session.state is .Idle
+        assert r.errors.len() >= 2
+        assert !(std.sys.Fs.exists("r1/take.fmsession")?)
+
+        RecDiskProbe.set_free("r2", 10_000)
+        r.start()?
+        assert r.session.state is .Recording
+        assert r.root_index == 1
+        assert r.session.segment_index == 1
+        assert std.sys.Fs.exists("r2/take-0001.mp4")?
+        assert std.sys.Fs.exists("r2/take.fmsession")?
+        let first_manifest = decode_manifest_envelope(std.sys.Fs.read_text("r2/take.fmsession")?)?
+        assert first_manifest.generation == r.generation
+        assert first_manifest.body.segments.len() == 1
+        assert first_manifest.body.segments[0].root == "r2"
+
+        let idx1 = r.append_frame(RECORD_KIND_VIDEO, b"aa", 1000)?
+        assert idx1 == 1
+        let idx2 = r.append_frame(RECORD_KIND_VIDEO, b"bb", 1000)?
+        assert idx2 == 2
+        assert r.session.segments.len() == 2
+        assert r.session.segments[0].state is .Committed
+        assert r.session.segments[1].state is .Open
+        let committed_bytes = std.sys.Fs.read("r2/take-0001.mp4")?
+        let committed_scan = scan_record_frames(committed_bytes)
+        assert committed_scan.frames.len() == 2 && !committed_scan.corrupt
+        assert std.bytes.eq(committed_scan.frames[0].payload, b"aa")
+        let committed_count = r.session.committed_segment_count()
+        let frames_before = r.session.total_frames
+        assert committed_count == 1 && frames_before == 2
+
+        // Give root 1 space back, then fail writes on root 2 mid-segment.
+        RecDiskProbe.set_free("r1", 10_000)
+        RecDiskProbe.set_fail_writes("r2", true)
+        let idx3 = r.append_frame(RECORD_KIND_VIDEO, b"cc", 1000)?
+        assert idx3 == 3
+        assert r.root_index == 0
+        assert r.session.segments.len() == 3
+        assert r.session.segments[0].state is .Committed
+        assert r.session.segments[1].state is .Incomplete
+        assert r.session.segments[2].state is .Open
+        assert r.session.segments[2].index == 3 && r.session.segments[2].frames == 1
+        assert r.session.failovers == 1
+        assert r.session.committed_segment_count() == committed_count
+        assert r.session.total_frames == frames_before + 1
+        assert std.sys.Fs.exists("r1/take-0003.mp4")?
+        let rehomed = std.sys.Fs.read("r1/take-0003.mp4")?
+        let rehomed_scan = scan_record_frames(rehomed)
+        assert rehomed_scan.frames.len() == 1
+        assert std.bytes.eq(rehomed_scan.frames[0].payload, b"cc")
+        let committed_after = std.sys.Fs.read("r2/take-0001.mp4")?
+        assert std.bytes.eq(committed_after, committed_bytes)
+        assert r.errors.len() >= 1
+
+        let latest_text = std.sys.Fs.read_text("r1/take.fmsession")?
+        let latest = decode_manifest_envelope(latest_text)?
+        assert latest.generation == r.generation
+        assert latest.body.failovers == 1
+        assert latest.body.segments.len() == 3
+        assert latest.body.segments[0].state is .Committed
+        assert latest.body.segments[1].state is .Incomplete
+        assert latest.body.segments[2].state is .Open
+        assert latest.body.segments[0].root == "r2" && latest.body.segments[2].root == "r1"
+
+        let roots_arr: [str] = ["r1", "r2"]
+        let recovery = recover_session(roots_arr, "take")?
+        assert recovery.manifest.generation == latest.generation
+        assert recovery.segments.len() == 3
+        assert recovery.segments[0].index == 1 && recovery.segments[0].frames == 2
+        assert recovery.segments[0].truncated_bytes == 0
+        assert recovery.segments[2].index == 3 && recovery.segments[2].frames == 1
+        assert recovery.segments[2].state is .Open
+
+        r.stop()?
+        assert r.session.state is .Stopped
+        let stopped = decode_manifest_envelope(std.sys.Fs.read_text("r1/take.fmsession")?)?
+        assert stopped.body.state is .Stopped
+        assert stopped.body.segments[2].state is .Committed
+    }
+}
+
+test "resilient recorder exhaustion marks failed session and preserves committed segment" {
+    provide { RecDiskProbe.Sim, std.sys.MemFs } {
+        RecDiskProbe.reset()
+        RecDiskProbe.set_free("a", 10_000)
+        RecDiskProbe.set_free("b", 10_000)
+        let roots: Vec<str> = ["a", "b"].to_vec()
+        let cfg = t_res_cfg("take", roots, .Fmp4, SegmentPolicy.by_frames(2), 100)
+        let r = ResilientRecorder.new(cfg)?
+        r.start()?
+        assert r.root_index == 0
+        let _ = r.append_frame(RECORD_KIND_VIDEO, b"aa", 1000)?
+        let _ = r.append_frame(RECORD_KIND_VIDEO, b"bb", 1000)?
+        assert r.session.segments[0].state is .Committed
+        let committed_before = r.session.committed_segment_count()
+        let committed_data = std.sys.Fs.read("a/take-0001.mp4")?
+        RecDiskProbe.set_fail_writes("a", true)
+        RecDiskProbe.set_free("b", 0)
+        let exhausted = try {
+            let _ = r.append_frame(RECORD_KIND_VIDEO, b"cc", 1000)?
+            false
+        } catch { ResilientError.Exhausted { .. } => true, _ => false }
+        assert exhausted
+        assert r.session.state is .Failed
+        assert r.session.segments[0].state is .Committed
+        assert r.session.segments[1].state is .Incomplete
+        assert r.session.committed_segment_count() == committed_before
+        let still_there = std.sys.Fs.read("a/take-0001.mp4")?
+        assert std.bytes.eq(still_there, committed_data)
+        let recovery = recover_session(["a", "b"], "take")?
+        assert recovery.segments.len() == 2
+        assert recovery.segments[0].frames == 2
+    }
+}
+
+test "resilient recorder pause keeps counters and manifest persists state" {
+    provide { RecDiskProbe.Sim, std.sys.MemFs } {
+        RecDiskProbe.reset()
+        RecDiskProbe.set_free("r", 10_000)
+        let roots: Vec<str> = ["r"].to_vec()
+        let cfg = t_res_cfg("take", roots, .Wav, SegmentPolicy.empty(), 100)
+        let r = ResilientRecorder.new(cfg)?
+        r.start()?
+        let _ = r.append_frame(RECORD_KIND_AUDIO, b"aa", 1000)?
+        let frames = r.session.total_frames
+        let bytes = r.session.total_bytes
+        let duration = r.session.total_duration_ns
+        r.pause()?
+        r.tick(4000)
+        r.tick(6000)
+        assert r.session.total_frames == frames
+        assert r.session.total_bytes == bytes
+        assert r.session.total_duration_ns == duration
+        assert r.session.paused_ns == 10_000
+        r.resume()?
+        assert r.session.state is .Recording
+        r.stop()?
+        let env = decode_manifest_envelope(std.sys.Fs.read_text("r/take.fmsession")?)?
+        assert env.body.state is .Stopped
+        assert env.body.paused_ns == 10_000
+        assert env.body.format is .Wav
+        assert std.sys.Fs.exists("r/take-0001.wav")?
+    }
+}
+
+test "manifest atomic file roundtrip ignores torn json copy in recovery" {
+    provide { std.sys.MemFs } {
+        let cfg = RecorderConfig.new("take", .Fmp4, SegmentPolicy.by_frames(4))?
+        let s = RecorderSession.new(cfg)?
+        s.start()?
+        let _ = s.record_frame(RECORD_KIND_VIDEO, b"aa", 1000)?
+        let body = s.manifest_body()
+        let env = build_manifest_envelope(3, body)
+        std.sys.Fs.make_dir_all("root")?
+        write_session_manifest_atomic("root/take.fmsession", env)?
+        assert std.sys.Fs.exists("root/take.fmsession")?
+        let read = read_session_manifest_file("root/take.fmsession")?
+        assert read == env
+
+        // A half-written/corrupt JSON file never survives roundtrip and is skipped by recovery.
+        std.sys.Fs.make_dir_all("badroot")?
+        let torn: Vec<u8> = std.bytes.of_str("{\"generation\":9,\"body\":")
+        std.sys.Fs.write("badroot/take.fmsession", torn)?
+        let bad_read = try {
+            let _ = read_session_manifest_file("badroot/take.fmsession")?
+            false
+        } catch { ResilientError.CorruptManifest { .. } => true, _ => false }
+        assert bad_read
+
+        let bad_checksum = SessionManifestEnvelope { generation: 4, body: env.body.clone(), checksum: "deadbeef".clone() }
+        let json = encode_manifest_envelope(bad_checksum)
+        let bytes: Vec<u8> = std.bytes.of_str(json)
+        std.sys.Fs.make_dir_all("badsum")?
+        std.sys.Fs.write("badsum/take.fmsession", bytes)?
+        let checksum_err = try {
+            let _ = read_session_manifest_file("badsum/take.fmsession")?
+            false
+        } catch { ResilientError.CorruptManifest { .. } => true, _ => false }
+        assert checksum_err
+
+        let roots: [str] = ["badroot", "badsum", "root"]
+        let recovery = recover_session(roots, "take")?
+        assert recovery.manifest.generation == 3
+        assert recovery.manifest.body.state is .Recording
+        assert recovery.segments.len() == 1
+    }
+}
+
+test "read-only Fs layer refuses resilient start cleanly" {
+    provide { RecDiskProbe.Sim, std.sys.Fs.Empty } {
+        RecDiskProbe.reset()
+        RecDiskProbe.set_free("ro", 10_000)
+        let roots: Vec<str> = ["ro"].to_vec()
+        let cfg = t_res_cfg("take", roots, .Fmp4, SegmentPolicy.empty(), 100)
+        let r = ResilientRecorder.new(cfg)?
+        let refused = try {
+            r.start()?
+            false
+        } catch { ResilientError.Exhausted { .. } => true, _ => false }
+        assert refused
+        assert r.session.state is .Idle
+        assert r.errors.len() >= 1
+        assert r.errors[0].kind is .ReadOnly
+    }
+}

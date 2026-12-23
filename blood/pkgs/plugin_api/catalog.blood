@@ -1,0 +1,279 @@
+namespace freemix.plugin_api
+
+/// The manifest file inside every plugin directory.
+pub const MANIFEST_FILE: str = "plugin.ini"
+/// Largest manifest read, in bytes.
+pub const MAX_MANIFEST_BYTES: u64 = 4 * 1024
+/// Most plugin directories one catalog holds.
+pub const MAX_INSTALLED_PLUGINS: u64 = 64
+/// Most capabilities one manifest requests.
+pub const MAX_CATALOG_CAPABILITIES: u64 = 32
+/// Longest plugin or capability identifier, in bytes.
+pub const MAX_IDENTIFIER_BYTES: u64 = 128
+/// Longest plugin name, in bytes.
+pub const MAX_NAME_BYTES: u64 = 128
+
+/// One installed plugin's manifest and display name.
+@derive(Eq, Show)
+pub struct InstalledPlugin {
+    pub manifest: PluginManifest,
+    pub name: str,
+}
+
+pub fn InstalledPlugin.id(plugin: InstalledPlugin) -> PluginId {
+    plugin.manifest.id.clone()
+}
+
+/// Why one plugin directory was skipped.
+@derive(Eq, Show)
+pub struct SkippedPlugin {
+    pub directory: str,
+    pub reason: CatalogError,
+}
+
+/// A manifest or catalog that cannot be used.
+@derive(Eq, Show)
+pub enum CatalogError {
+    Root(str)
+    Manifest(str)
+    TooLarge
+    Syntax(str)
+    DuplicateField(str)
+    MissingField(str)
+    InvalidField(str)
+    TooManyCapabilities
+    DuplicateId(str)
+    TooManyPlugins
+}
+
+/// The installed plugins under one root, sorted by id.
+@derive(Eq, Show)
+pub struct PluginCatalog {
+    plugins: Vec<InstalledPlugin>,
+    skipped: Vec<SkippedPlugin>,
+    error: Option<CatalogError>,
+}
+
+pub fn PluginCatalog.empty() -> PluginCatalog {
+    PluginCatalog { plugins: Vec.new(), skipped: Vec.new(), error: .None }
+}
+
+pub fn PluginCatalog.plugins(catalog: PluginCatalog) -> Vec<InstalledPlugin> {
+    catalog.plugins.clone()
+}
+
+pub fn PluginCatalog.identifiers(catalog: PluginCatalog) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for plugin in catalog.plugins {
+        out.push(plugin.manifest.id.text.clone())
+    }
+    out
+}
+
+pub fn PluginCatalog.plugin(catalog: PluginCatalog, id: str) -> Option<InstalledPlugin> {
+    for plugin in catalog.plugins {
+        if plugin.manifest.id.text == id { return .Some(plugin.clone()) }
+    }
+    .None
+}
+
+pub fn PluginCatalog.skipped(catalog: PluginCatalog) -> Vec<SkippedPlugin> {
+    catalog.skipped.clone()
+}
+
+pub fn PluginCatalog.error(catalog: PluginCatalog) -> Option<CatalogError> {
+    catalog.error.clone()
+}
+
+pub fn PluginCatalog.len(catalog: PluginCatalog) -> u64 { catalog.plugins.len() }
+pub fn PluginCatalog.is_empty(catalog: PluginCatalog) -> bool { catalog.plugins.is_empty() }
+
+fn catalog_identifier_valid(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_IDENTIFIER_BYTES { return false }
+    let i: u64 = 0
+    while i < value.len() {
+        let b = std.text.byte(value, i)
+        let ok = (b >= 97 && b <= 122)
+            || (b >= 65 && b <= 90)
+            || (b >= 48 && b <= 57)
+            || b == 46 || b == 95 || b == 45
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn find_byte(value: str, needle: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < value.len() {
+        if std.text.byte(value, i) == needle { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_u16_field(field: str, value: str) -> u16 fails { CatalogError } {
+    try {
+        std.num.parse_u16(value)?
+    } catch {
+        _ => fail CatalogError.InvalidField(field.clone())
+    }
+}
+
+priv fn parse_u32_field(field: str, value: str) -> u32 fails { CatalogError } {
+    try {
+        std.num.parse_u32(value)?
+    } catch {
+        _ => fail CatalogError.InvalidField(field.clone())
+    }
+}
+
+/// Parses one `plugin.ini` manifest: `key=value` lines, `#` comments, defaults
+/// of id for name and 0 for versions, up to 32 capability lines.
+pub fn parse_manifest(text: str) -> InstalledPlugin fails { CatalogError } {
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let api_major: Option<u16> = .None
+    let api_minor: Option<u16> = .None
+    let state_version: Option<u32> = .None
+    let capabilities: Vec<CapabilityId> = Vec.new()
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let eq = find_byte(line, 61)
+        if eq is .None { fail CatalogError.Syntax(line.clone()) }
+        let eq_at = eq ?? 0
+        let key = line[0..eq_at].trim()
+        let value = line[eq_at + 1..line.len()].trim()
+        if key == "id" {
+            if id is .Some(_) { fail CatalogError.DuplicateField("id".clone()) }
+            id = .Some(value.clone())
+        } else if key == "name" {
+            if name is .Some(_) { fail CatalogError.DuplicateField("name".clone()) }
+            name = .Some(value.clone())
+        } else if key == "api_major" {
+            if api_major is .Some(_) { fail CatalogError.DuplicateField("api_major".clone()) }
+            api_major = .Some(parse_u16_field("api_major", value)?)
+        } else if key == "api_minor" {
+            if api_minor is .Some(_) { fail CatalogError.DuplicateField("api_minor".clone()) }
+            api_minor = .Some(parse_u16_field("api_minor", value)?)
+        } else if key == "state_version" {
+            if state_version is .Some(_) { fail CatalogError.DuplicateField("state_version".clone()) }
+            state_version = .Some(parse_u32_field("state_version", value)?)
+        } else if key == "capability" {
+            if capabilities.len() >= MAX_CATALOG_CAPABILITIES { fail CatalogError.TooManyCapabilities }
+            if !catalog_identifier_valid(value) {
+                fail CatalogError.InvalidField("capability".clone())
+            }
+            capabilities.push(CapabilityId.new(value))
+        } else {
+            fail CatalogError.InvalidField(key.clone())
+        }
+    }
+    if id is .None { fail CatalogError.MissingField("id".clone()) }
+    let id_value = id ?? ""
+    if !catalog_identifier_valid(id_value) { fail CatalogError.InvalidField("id".clone()) }
+    let name_value = match name {
+        .Some(value) => value.clone(),
+        .None => id_value.clone(),
+    }
+    if name_value.is_empty() || name_value.len() > MAX_NAME_BYTES {
+        fail CatalogError.InvalidField("name".clone())
+    }
+    let manifest = PluginManifest.new(
+        PluginId.new(id_value),
+        ApiVersion.new(match api_major { .Some(v) => v, .None => 0 }, match api_minor { .Some(v) => v, .None => 0 }),
+        StateVersion.new(match state_version { .Some(v) => v, .None => 0 }),
+    )
+    manifest.requested_capabilities = capabilities
+    InstalledPlugin { manifest, name: name_value }
+}
+
+@derive(Eq, Show)
+priv struct CatalogEntry {
+    directory: str,
+    text: str,
+}
+
+priv fn sort_catalog_entries(mut entries: Vec<CatalogEntry>) {
+    let i: u64 = 1
+    while i < entries.len() {
+        let key = entries[i].clone()
+        let j: u64 = i
+        while j > 0 && std.text.cmp(entries[j - 1].directory, key.directory) is .Greater {
+            entries[j] = entries[j - 1].clone()
+            j -= 1
+        }
+        entries[j] = key
+        i += 1
+    }
+}
+
+priv fn insert_installed_sorted(mut plugins: Vec<InstalledPlugin>, plugin: InstalledPlugin) {
+    let at: u64 = 0
+    while at < plugins.len() {
+        if std.text.cmp(plugins[at].manifest.id.text, plugin.manifest.id.text) is .Greater { break }
+        at += 1
+    }
+    plugins.push(plugin.clone())
+    let j = plugins.len() - 1
+    while j > at {
+        plugins[j] = plugins[j - 1].clone()
+        j -= 1
+    }
+    plugins[at] = plugin.clone()
+}
+
+/// Scans an in-memory list of `(directory, manifest_text)` entries. Malformed
+/// manifests are skipped and reported, never failing the whole scan.
+pub fn scan_entries(entries: Vec<(str, str)>) -> PluginCatalog {
+    let mapped: Vec<CatalogEntry> = Vec.new()
+    for entry in entries {
+        mapped.push(CatalogEntry { directory: entry.0.clone(), text: entry.1.clone() })
+    }
+    sort_catalog_entries(mut mapped)
+    let plugins: Vec<InstalledPlugin> = Vec.new()
+    let skipped: Vec<SkippedPlugin> = Vec.new()
+    for entry in mapped {
+        if plugins.len() >= MAX_INSTALLED_PLUGINS {
+            skipped.push(SkippedPlugin {
+                directory: entry.directory.clone(),
+                reason: .TooManyPlugins,
+            })
+            continue
+        }
+        if entry.text.len() > MAX_MANIFEST_BYTES {
+            skipped.push(SkippedPlugin {
+                directory: entry.directory.clone(),
+                reason: .TooLarge,
+            })
+            continue
+        }
+        let parsed: Option<InstalledPlugin> = try {
+            .Some(parse_manifest(entry.text)?)
+        } catch {
+            e => {
+                skipped.push(SkippedPlugin { directory: entry.directory.clone(), reason: e })
+                .None
+            }
+        }
+        match parsed {
+            .None => {}
+            .Some(plugin) => {
+                let duplicate = false
+                for existing in plugins {
+                    if existing.manifest.id == plugin.manifest.id { duplicate = true }
+                }
+                if duplicate {
+                    skipped.push(SkippedPlugin {
+                        directory: entry.directory.clone(),
+                        reason: .DuplicateId(plugin.manifest.id.text.clone()),
+                    })
+                } else {
+                    insert_installed_sorted(mut plugins, plugin)
+                }
+            }
+        }
+    }
+    PluginCatalog { plugins, skipped, error: .None }
+}

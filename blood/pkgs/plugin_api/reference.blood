@@ -1,0 +1,243 @@
+namespace freemix.plugin_api
+
+/// Gain floor and ceiling a reference trim accepts, in millidB.
+pub const MIN_REFERENCE_TRIM_MILLIDB: i32 = -96_000
+pub const MAX_REFERENCE_TRIM_MILLIDB: i32 = 24_000
+/// Quietest and loudest soft-clip threshold, in millidB.
+pub const MIN_REFERENCE_CLIP_MILLIDB: i32 = -60_000
+pub const MAX_REFERENCE_CLIP_MILLIDB: i32 = 0
+
+/// The stable identifier of the reference trim.
+pub const REFERENCE_TRIM: str = "freemix.reference.trim"
+/// The stable identifier of the reference polarity inverter.
+pub const REFERENCE_POLARITY: str = "freemix.reference.polarity"
+/// The stable identifier of the reference soft clipper.
+pub const REFERENCE_SOFTCLIP: str = "freemix.reference.softclip"
+/// The trim's named gain parameter, in millidB.
+pub const PARAMETER_TRIM_GAIN_MILLIDB: str = "gain_millidb"
+/// The soft clipper's named threshold parameter, in millidB.
+pub const PARAMETER_SOFTCLIP_THRESHOLD_MILLIDB: str = "threshold_millidb"
+
+/// Whether `plugin` is one of the built-in reference processors.
+pub fn is_reference_plugin(plugin: PluginId) -> bool {
+    plugin.text == REFERENCE_TRIM
+        || plugin.text == REFERENCE_POLARITY
+        || plugin.text == REFERENCE_SOFTCLIP
+}
+
+/// One resolved reference processor configuration.
+@derive(Eq, Show)
+pub enum ReferenceProcessor {
+    Trim { gain_millidb: i32 }
+    Polarity
+    SoftClip { threshold_millidb: i32 }
+}
+
+/// One prepared reference stage.
+@derive(Eq, Show)
+pub struct ReferenceStage {
+    pub plugin: PluginId,
+    pub bypassed: bool,
+    pub processor: ReferenceProcessor,
+}
+
+/// Why a reference rack could not be prepared.
+@derive(Eq, Show)
+pub enum ReferenceError {
+    UnsupportedPlugin(PluginId)
+    InvalidState(PluginId)
+    InvalidParameter { plugin: PluginId, parameter: str }
+    InvalidSampleRate
+}
+
+/// One reference state as the little-endian bytes a chain slot carries.
+pub fn state_bytes(milli_db: i32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_u32_le(milli_db.to_u32())
+    out
+}
+
+/// Decodes a 0-byte (unity/zero) or 4-byte little-endian state value inside
+/// `minimum..=maximum`.
+pub fn decode_state_i32(
+    plugin: PluginId,
+    data: [u8],
+    minimum: i32,
+    maximum: i32,
+) -> i32 fails { ReferenceError } {
+    if data.len() == 0 { return 0 }
+    if data.len() != 4 { fail ReferenceError.InvalidState(plugin.clone()) }
+    let b0 = data[0].to_u32()
+    let b1 = data[1].to_u32()
+    let b2 = data[2].to_u32()
+    let b3 = data[3].to_u32()
+    let raw: u32 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    let value: i32 = raw.to_i32()
+    if value < minimum || value > maximum {
+        fail ReferenceError.InvalidState(plugin.clone())
+    }
+    value
+}
+
+priv fn parameter_i32(
+    slot: PluginSlot,
+    parameter: str,
+    minimum: i32,
+    maximum: i32,
+) -> Option<i32> fails { ReferenceError } {
+    let found = PluginSlot.parameter(slot, parameter)
+    if found is .None { return .None }
+    let value = found ?? 0.0
+    if !std.f32.is_finite(value) || std.f32.fract(value) != 0.0 {
+        fail ReferenceError.InvalidParameter { plugin: slot.plugin.clone(), parameter: parameter.clone() }
+    }
+    let numeric = value.to_f64()
+    if numeric < minimum.to_f64() || numeric > maximum.to_f64() {
+        fail ReferenceError.InvalidParameter { plugin: slot.plugin.clone(), parameter: parameter.clone() }
+    }
+    let whole = value.to_i64()
+    .Some(whole.to_i32())
+}
+
+priv fn state_i32(
+    slot: PluginSlot,
+    minimum: i32,
+    maximum: i32,
+) -> i32 fails { ReferenceError } {
+    let snapshot = slot.snapshot
+    if snapshot is .None { return 0 }
+    let snap = snapshot ?? StateSnapshot {
+        plugin_id: PluginId.new(""),
+        version: StateVersion.new(0),
+        data: Vec.new(),
+    }
+    if snap.plugin_id != slot.plugin {
+        fail ReferenceError.InvalidState(slot.plugin.clone())
+    }
+    decode_state_i32(slot.plugin.clone(), snap.data.view_of(), minimum, maximum)?
+}
+
+priv fn refuse_state(slot: PluginSlot) -> () fails { ReferenceError } {
+    let snapshot = slot.snapshot
+    if snapshot is .Some(_) {
+        let snap = snapshot ?? StateSnapshot {
+            plugin_id: PluginId.new(""),
+            version: StateVersion.new(0),
+            data: Vec.new(),
+        }
+        if !snap.data.is_empty() {
+            fail ReferenceError.InvalidState(slot.plugin.clone())
+        }
+    }
+}
+
+/// Resolves the processor configuration of one slot. A named parameter wins
+/// over opaque state, matching the reference plugin contract.
+pub fn resolve_slot(slot: PluginSlot) -> ReferenceProcessor fails { ReferenceError } {
+    let name = slot.plugin.text
+    if name == REFERENCE_TRIM {
+        let parameter = parameter_i32(
+            slot,
+            PARAMETER_TRIM_GAIN_MILLIDB,
+            MIN_REFERENCE_TRIM_MILLIDB,
+            MAX_REFERENCE_TRIM_MILLIDB,
+        )?
+        let milli_db = match parameter {
+            .Some(value) => value,
+            .None => state_i32(slot, MIN_REFERENCE_TRIM_MILLIDB, MAX_REFERENCE_TRIM_MILLIDB)?,
+        }
+        return ReferenceProcessor.Trim { gain_millidb: milli_db }
+    }
+    if name == REFERENCE_POLARITY {
+        refuse_state(slot)?
+        return ReferenceProcessor.Polarity
+    }
+    if name == REFERENCE_SOFTCLIP {
+        let parameter = parameter_i32(
+            slot,
+            PARAMETER_SOFTCLIP_THRESHOLD_MILLIDB,
+            MIN_REFERENCE_CLIP_MILLIDB,
+            MAX_REFERENCE_CLIP_MILLIDB,
+        )?
+        let milli_db = match parameter {
+            .Some(value) => value,
+            .None => state_i32(slot, MIN_REFERENCE_CLIP_MILLIDB, MAX_REFERENCE_CLIP_MILLIDB)?,
+        }
+        return ReferenceProcessor.SoftClip { threshold_millidb: milli_db }
+    }
+    fail ReferenceError.UnsupportedPlugin(slot.plugin.clone())
+}
+
+/// Resolves every slot of a chain in processing order. Bypassed slots are
+/// still resolved so malformed configuration is never silently ignored.
+pub fn resolve_rack(chain: PluginChain) -> Vec<ReferenceStage> fails { ReferenceError } {
+    let stages: Vec<ReferenceStage> = Vec.new()
+    for slot in PluginChain.slots(chain) {
+        let processor = resolve_slot(slot)?
+        stages.push(ReferenceStage {
+            plugin: PluginSlot.plugin(slot),
+            bypassed: PluginSlot.is_bypassed(slot),
+            processor,
+        })
+    }
+    stages
+}
+
+priv fn decibel_gain(milli_db: i32, minimum: f32, maximum: f32) -> f32 {
+    let exponent = milli_db.to_f32() / 20_000.0
+    let raw = std.f32.pow(10.0, exponent)
+    if raw < minimum {
+        minimum
+    } else if raw > maximum {
+        maximum
+    } else {
+        raw
+    }
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+/// Applies one resolved processor to a single sample.
+pub fn apply_processor(processor: ReferenceProcessor, sample: f32) -> f32 {
+    match processor {
+        .Trim { gain_millidb } => {
+            let gain = decibel_gain(gain_millidb, 0.0, 100.0)
+            if abs_f32(gain - 1.0) <= std.f32.EPSILON { sample } else { sample * gain }
+        }
+        .Polarity => -sample
+        .SoftClip { threshold_millidb } => {
+            let threshold = decibel_gain(threshold_millidb, 0.0001, 1.0)
+            let normalized = sample / threshold
+            let magnitude = abs_f32(normalized)
+            let clipped = if magnitude <= 1.0 {
+                normalized - normalized * normalized * normalized / 3.0
+            } else {
+                let sign = if normalized < 0.0 { -1.0 } else { 1.0 }
+                sign * (2.0 / 3.0)
+            }
+            clipped * threshold * 1.5
+        }
+    }
+}
+
+pub fn process_samples(processor: ReferenceProcessor, mut samples: [f32]) {
+    let i: u64 = 0
+    while i < samples.len() {
+        samples[i] = apply_processor(processor, samples[i])
+        i += 1
+    }
+}
+
+/// Processes one channel buffer through every active stage in order.
+pub fn process_rack(
+    stages: Vec<ReferenceStage>,
+    mut samples: [f32],
+) {
+    for stage in stages {
+        if !stage.bypassed {
+            process_samples(stage.processor, mut samples)
+        }
+    }
+}

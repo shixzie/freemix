@@ -1,0 +1,13 @@
+Package {
+    name: "freemix-plugin-host"
+    src: "."
+    entry: "freemix_plugin_host_main.main"
+    deps: [
+        Dep { name: "freemix.plugins" }
+        Dep { name: "freemix.plugin_api" }
+        Dep { name: "freemix.capabilities" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

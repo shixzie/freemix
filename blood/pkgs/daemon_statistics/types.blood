@@ -1,0 +1,265 @@
+namespace freemix.daemon_statistics
+
+/// Clock ticks per second in `/proc` CPU times (`USER_HZ`).
+pub const USER_HZ: u64 = 100
+/// Most processes one `/proc` CPU sample sums.
+pub const MAX_CPU_PROCESSES: u64 = 128
+/// Deepest descendant chain one `/proc` CPU sample follows.
+pub const MAX_CPU_DEPTH: u64 = 4
+/// Shortest spacing of two statistics samples.
+pub const STATISTICS_INTERVAL_MS: u64 = 1_000
+/// Most frame interval samples retained by the pacing ring buffer.
+pub const MAX_FRAME_SAMPLES: u64 = 4_096
+/// Default frame interval samples retained.
+pub const DEFAULT_FRAME_SAMPLES: u64 = 256
+
+/// A statistics refusal with stable, operator-facing meaning.
+@derive(Eq, Show)
+pub enum StatsError {
+    InvalidCapacity { requested: u64, max: u64 }
+    InvalidInterval { interval_ns: u64 }
+    InvalidPolicy { detail: str }
+    InvalidPercentile { value: u64 }
+}
+
+pub fn StatsError.message(error: StatsError) -> str {
+    match error {
+        .InvalidCapacity { requested, max } => "capacity ${requested} is outside 1..=${max}",
+        .InvalidInterval { interval_ns } => "sampling interval must be nonzero (got ${interval_ns} ns)",
+        .InvalidPolicy { detail } => "invalid alert policy: ${detail}",
+        .InvalidPercentile { value } => "percentile ${value} is outside 0..=100",
+    }
+}
+
+/// Converts a `0..=total` part into a clamped `0..=1000` permille share.
+/// Zero totals yield zero; values at or above the total clamp to 1000; the
+/// multiplication never overflows because it is carried out in f64 after a
+/// bounded ratio, then rounded and clamped into the refinement range.
+pub fn share_permille(part: u64, total: u64) -> u16 {
+    if total == 0 || part == 0 {
+        return 0
+    }
+    if part >= total {
+        return 1_000
+    }
+    let ratio = part.to_f64() / total.to_f64()
+    let scaled = std.f64.round(ratio * 1_000.0)
+    if scaled <= 0.0 {
+        return 0
+    }
+    if scaled >= 1_000.0 {
+        return 1_000
+    }
+    scaled.to_u16()
+}
+
+/// A `/proc/stat` CPU time pair: total jiffies and idle (including iowait)
+/// jiffies.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CpuTimes {
+    pub total: u64
+    pub idle: u64
+}
+
+/// Busy permille from one pair of `/proc/stat` samples. A counter reset or
+/// non-advancing total answers 0 instead of underflowing; idle growth is
+/// clamped to total growth so busy can never exceed 1000.
+pub fn cpu_busy_permille(prev_total: u64, prev_idle: u64, cur_total: u64, cur_idle: u64) -> u16 {
+    if cur_total <= prev_total {
+        return 0
+    }
+    let total_delta = cur_total - prev_total
+    let idle_delta = if cur_idle > prev_idle {
+        cur_idle - prev_idle
+    } else {
+        0
+    }
+    let idle_clamped = if idle_delta > total_delta {
+        total_delta
+    } else {
+        idle_delta
+    }
+    let busy_delta = total_delta - idle_clamped
+    share_permille(busy_delta, total_delta)
+}
+
+pub fn cpu_busy_permille_times(prev: CpuTimes, cur: CpuTimes) -> u16 {
+    cpu_busy_permille(prev.total, prev.idle, cur.total, cur.idle)
+}
+
+/// One core's utilization reading.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CpuCoreUsage {
+    pub core: u64
+    pub permille: u16
+}
+
+/// A sampled CPU utilization snapshot: the aggregate reading and per-core
+/// breakdown.
+@derive(Eq, Show, std.Json)
+pub struct CpuUsageSample {
+    pub aggregate_permille: u16
+    pub cores: Vec<CpuCoreUsage>
+}
+
+/// JSON CPU snapshot for health/statistics records.
+@derive(Eq, Show, std.Json)
+pub struct CpuSnapshot {
+    pub process_permille: Option<u16>
+    pub aggregate_permille: Option<u16>
+    pub cores: Vec<CpuCoreUsage>
+}
+
+/// Parsed `/proc/meminfo` values, in KiB.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MemoryInfo {
+    pub mem_total_kib: u64
+    pub mem_available_kib: u64
+    pub mem_free_kib: u64
+    pub buffers_kib: u64
+    pub cached_kib: u64
+    pub swap_total_kib: u64
+    pub swap_free_kib: u64
+}
+
+/// JSON memory utilization snapshot.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MemorySnapshot {
+    pub total_bytes: u64
+    pub available_bytes: u64
+    pub used_bytes: u64
+    pub utilization_permille: u16
+}
+
+/// A three-window smoothed load average (1m, 5m, 15m), where each sample is
+/// the runnable count divided by logical CPUs.
+@derive(Copy, Show, std.Json)
+pub struct LoadAverage {
+    pub one: f64
+    pub five: f64
+    pub fifteen: f64
+}
+
+/// Parsed `/proc/loadavg` values.
+@derive(Copy, Show, std.Json)
+pub struct ProcLoadAverage {
+    pub one: f64
+    pub five: f64
+    pub fifteen: f64
+    pub running: u64
+    pub total: u64
+    pub last_pid: u64
+}
+
+/// Network byte/packet counters for one sample.
+@derive(Copy, Eq, Show, std.Json)
+pub struct NetCounters {
+    pub rx_bytes: u64
+    pub tx_bytes: u64
+    pub rx_packets: u64
+    pub tx_packets: u64
+}
+
+/// One parsed `/proc/net/dev` interface row.
+@derive(Eq, Show, std.Json)
+pub struct NetworkInterfaceStat {
+    pub name: str
+    pub counters: NetCounters
+}
+
+/// Byte deltas and bits-per-second rates between two network counter samples.
+@derive(Copy, Eq, Show, std.Json)
+pub struct NetRates {
+    pub rx_bytes_delta: u64
+    pub tx_bytes_delta: u64
+    pub rx_bits_per_second: u64
+    pub tx_bits_per_second: u64
+}
+
+/// JSON network rate snapshot.
+@derive(Copy, Eq, Show, std.Json)
+pub struct NetworkSnapshot {
+    pub elapsed_ns: u64
+    pub rx_bytes_delta: u64
+    pub tx_bytes_delta: u64
+    pub rx_bits_per_second: u64
+    pub tx_bits_per_second: u64
+    pub rx_packets: u64
+    pub tx_packets: u64
+}
+
+/// Hysteretic alert state.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum AlertState {
+    Inactive
+    Firing
+}
+
+/// Only edge transitions are reported.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum AlertTransition {
+    None
+    Fired
+    Cleared
+}
+
+/// Which side of a threshold an alert watches.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ThresholdDirection {
+    Above
+    Below
+}
+
+/// Trigger and clear thresholds separated by a required hysteresis band.
+@derive(Copy, Show)
+pub struct AlertPolicy {
+    pub direction: ThresholdDirection
+    pub trigger: f64
+    pub clear: f64
+}
+
+/// Stateful evaluation of one threshold policy.
+@derive(Copy, Show)
+pub struct ThresholdAlert {
+    pub policy: AlertPolicy
+    pub state: AlertState
+}
+
+/// JSON disk utilization snapshot.
+@derive(Copy, Eq, Show, std.Json)
+pub struct DiskSnapshot {
+    pub total_bytes: u64
+    pub available_bytes: u64
+    pub used_bytes: u64
+    pub utilization_permille: u16
+    pub alert: AlertState
+}
+
+/// Frame pacing summary over the retained ring-buffer window.
+@derive(Copy, Show, std.Json)
+pub struct FramePacingSummary {
+    pub window_samples: u64
+    pub total_frames: u64
+    pub overwritten_samples: u64
+    pub fps_estimate: f64
+    pub frame_time_p50_ms: f64
+    pub frame_time_p95_ms: f64
+    pub frame_time_p99_ms: f64
+    pub jitter_ms: f64
+    pub late_frames: u64
+    pub dropped_frames: u64
+    pub late_permille: u16
+    pub dropped_permille: u16
+}
+
+/// The aggregate JSON snapshot the daemon's statistics endpoint carries.
+@derive(Show, std.Json)
+pub struct DaemonStatisticsSnapshot {
+    pub uptime_ms: u64
+    pub cpu: CpuSnapshot
+    pub memory: Option<MemorySnapshot>
+    pub disk: Option<DiskSnapshot>
+    pub network: Option<NetworkSnapshot>
+    pub load: LoadAverage
+    pub frames: FramePacingSummary
+}

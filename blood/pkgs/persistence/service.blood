@@ -1,0 +1,53 @@
+namespace freemix.persistence
+
+/// Persistence authority seam for the single-writer engine/control layer.
+/// All operations are engine-independent: no host command executes here, and
+/// payloads are persisted opaquely. The `.Disk` layer routes every op through
+/// `std.sys.Fs`, so tests can provide `std.sys.MemFs` under it.
+pub service ProjectPersistence default ProjectPersistence.Disk {
+    fn save_project(root: str, project: freemix.model.Project) fails { PersistenceError }
+    fn load_project(root: str) -> freemix.model.Project fails { PersistenceError }
+    fn recover(root: str) -> RecoveredState fails { PersistenceError }
+    fn append_accepted(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64) -> JournalMutation fails { PersistenceError }
+    fn append_irreversible(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64) -> JournalMutation fails { PersistenceError }
+    fn checkpoint(root: str, project: freemix.model.Project, applied_through_sequence: u64) -> CompactionReport fails { PersistenceError }
+    fn write_autosave(root: str, project: freemix.model.Project, retain: u64) -> AutosaveWrite fails { PersistenceError }
+    fn recover_autosave(root: str) -> AutosaveRecovery fails { PersistenceError }
+    fn store_asset(root: str, bytes: Vec<u8>) -> AssetRef fails { PersistenceError }
+    fn load_asset(root: str, hash: str) -> Vec<u8> fails { PersistenceError }
+}
+
+pub layer ProjectPersistence.Disk: ProjectPersistence needs { std.sys.Fs } {
+    fn save_project(root: str, project: freemix.model.Project) fails { PersistenceError } {
+        save_project_bundle(root, project)?
+    }
+    fn load_project(root: str) -> freemix.model.Project fails { PersistenceError } {
+        load_project_bundle(root)?
+    }
+    fn recover(root: str) -> RecoveredState fails { PersistenceError } {
+        recover_bundle(root)?
+    }
+    fn append_accepted(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64) -> JournalMutation fails { PersistenceError } {
+        freemix.persistence.append_accepted(root, base_revision, key, command_id, payload, target_frame)?
+    }
+    fn append_irreversible(root: str, base_revision: u64, key: str, command_id: str, payload: str, target_frame: u64) -> JournalMutation fails { PersistenceError } {
+        freemix.persistence.append_irreversible(root, base_revision, key, command_id, payload, target_frame)?
+    }
+    fn checkpoint(root: str, project: freemix.model.Project, applied_through_sequence: u64) -> CompactionReport fails { PersistenceError } {
+        freemix.persistence.checkpoint_and_compact(root, project, applied_through_sequence)?
+    }
+    fn write_autosave(root: str, project: freemix.model.Project, retain: u64) -> AutosaveWrite fails { PersistenceError } {
+        freemix.persistence.write_autosave(root, project, retain)?
+    }
+    fn recover_autosave(root: str) -> AutosaveRecovery fails { PersistenceError } {
+        recover_autosave(root)?
+    }
+    fn store_asset(root: str, bytes: Vec<u8>) -> AssetRef fails { PersistenceError } {
+        freemix.persistence.store_asset(root, bytes.view_of())?
+    }
+    fn load_asset(root: str, hash: str) -> Vec<u8> fails { PersistenceError } {
+        freemix.persistence.load_asset(root, hash)?
+    }
+}
+
+pub bundle PersistenceDisk = { ProjectPersistence.Disk }

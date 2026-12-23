@@ -1,0 +1,101 @@
+namespace freemix.titles
+
+test "horizontal crawl starts offscreen right, decreases, and wraps seamlessly" {
+    assert crawl_x_at(0, 1_920, 800, 120, 60) == 1_920
+    let t: u64 = 0
+    while t < 1_000 {
+        let a = crawl_x_at(t, 1_920, 800, 120, 60)
+        let b = crawl_x_at(t + 100, 1_920, 800, 120, 60)
+        assert b < a
+        t += 100
+    }
+    // At 1000 px/s the distance equals the cycle length at the cycle period.
+    let cycle = crawl_cycle_px(1_920, 800, 60)
+    assert cycle == 2_780
+    assert crawl_cycle_ms(cycle, 1_000) == 2_780
+    assert crawl_x_at(2_720, 1_920, 800, 1_000, 60) == -800
+    assert crawl_x_at(2_780, 1_920, 800, 1_000, 60) == 1_920
+    assert crawl_x_at(5_560, 1_920, 800, 1_000, 60) == 1_920
+    assert crawl_x_at(123, 1_920, 800, 0, 60) == 1_920
+}
+
+test "crawl property: bounded range and exact period" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let canvas = t.uint_span(1, 2_000)
+        let width = t.uint_span(0, 3_000)
+        let gap = t.uint_span(0, 200)
+        let cycle = crawl_cycle_px(canvas, width, gap)
+        // Speed exactly one cycle per second gives an exact 1000 ms period.
+        let x0 = crawl_x_at(t.uint_span(0, 5_000), canvas, width, cycle, gap)
+        let phase = t.uint_span(0, 50_000)
+        let x1 = crawl_x_at(phase, canvas, width, cycle, gap)
+        let x2 = crawl_x_at(phase + 1_000, canvas, width, cycle, gap)
+        assert x1 == x2
+        assert x0 <= canvas.to_i64()
+        assert x0 >= -(width + gap).to_i64()
+        assert x1 <= canvas.to_i64()
+        assert x1 >= -(width + gap).to_i64()
+    }
+}
+
+test "repeatable wrap at fractional speed" (seed: u64, mut t: std.Tape) {
+    let divisors: [u64; 8] = [1, 2, 4, 5, 8, 10, 20, 25]
+    for _ in 0..64 {
+        let canvas = t.uint_span(10, 1_000)
+        let width = t.uint_span(10, 1_000)
+        let gap = t.uint_span(0, 100)
+        let cycle = crawl_cycle_px(canvas, width, gap)
+        let index = t.uint_span(0, 7)
+        let speed = divisors[index]
+        // Speed divides 1000, so one cycle lasts an exact whole number of ms.
+        let period = crawl_cycle_ms(cycle, speed)
+        assert period * speed == cycle * 1_000
+        let time = t.uint_span(0, 2_000)
+        let a = crawl_x_at(time, canvas, width, speed, gap)
+        let b = crawl_x_at(time + period, canvas, width, speed, gap)
+        assert a == b
+    }
+}
+
+test "ticker spec evaluates left and right directions with start delay" {
+    let spec_left = TickerSpec {
+        field: FieldId.new(1),
+        direction: .Left,
+        pixels_per_second: 100,
+        gap_px: 20,
+        starts_at_ms: 500,
+    }
+    assert evaluate_ticker_position(spec_left, 0, 200, 50) == 200
+    assert evaluate_ticker_position(spec_left, 500, 200, 50) == 200
+    assert evaluate_ticker_position(spec_left, 1_500, 200, 50) == 100
+    let spec_right = TickerSpec {
+        field: FieldId.new(1),
+        direction: .Right,
+        pixels_per_second: 100,
+        gap_px: 20,
+        starts_at_ms: 0,
+    }
+    assert evaluate_ticker_position(spec_right, 0, 200, 50) == -50
+    assert evaluate_ticker_position(spec_right, 1_000, 200, 50) == 50
+    // Wrap over viewport + content + gap = 270 px.
+    assert evaluate_ticker_position(spec_right, 2_700, 200, 50) == -50
+}
+
+test "vertical roll starts below the viewport, moves up, and wraps" {
+    assert roll_y_at(0, 480, 1_200, 60, 40) == 480
+    let cycle = roll_cycle_px(480, 1_200, 40)
+    assert cycle == 1_720
+    assert roll_y_at(1_000, 480, 1_200, 1_000, 40) == 480 - 1_000
+    assert roll_y_at(1_720, 480, 1_200, 1_000, 40) == 480
+    let a = roll_y_at(1_000, 480, 1_200, 60, 40)
+    let b = roll_y_at(2_000, 480, 1_200, 60, 40)
+    assert b < a
+    let m = TextMetrics.new(14)
+    let lines: Vec<str> = [
+        "Line one is fairly long and should wrap inside a narrow viewport",
+        "Line two",
+    ]
+    let laid = layout_credit_roll(lines, m, 120)
+    assert laid.lines.len() >= 3
+    assert laid.height_px > 0
+}

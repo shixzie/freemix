@@ -1,0 +1,258 @@
+namespace freemix.virtualset
+
+// Canonical text codec for a virtual-set preset store (IN-021).
+// Format:
+//   freemix-virtual-set-presets 1
+//   preset <id> <name hex> <pan x> <pan y> <zoom> <move frames> <points> <t> <value>...
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PresetDocumentError {
+    /// The first line is not the current document header.
+    Header
+    /// A preset line is missing, malformed, or has the wrong field count.
+    Preset
+    /// Preset lines are not in strictly ascending id order.
+    Order
+    /// The preset failed camera, easing, or store validation.
+    Plan(PlanError)
+}
+
+pub fn PresetDocumentError.message(e: PresetDocumentError) -> str {
+    match e {
+        .Header => "virtual-set preset document header is unknown"
+        .Preset => "virtual-set preset line is malformed"
+        .Order => "virtual-set presets are not in ascending id order"
+        .Plan(inner) => "virtual-set preset is invalid: ${inner.message()}"
+    }
+}
+
+priv fn hex_digit(value: u8) -> u8 {
+    if value < 10 { 48 + value } else { 87 + value }
+}
+
+priv fn push_hex(mut out: std.bytes.Bytes, text: str) -> () {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        out.push_byte(hex_digit(b >> 4))
+        out.push_byte(hex_digit(b & 15))
+        i += 1
+    }
+}
+
+/// Encodes the store as canonical text in ascending preset-id order.
+pub fn PresetStore.to_document(store: PresetStore) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("freemix-virtual-set-presets 1\n")
+    for preset in store.items() {
+        out.push_str("preset ")
+        out.push_u64(preset.id().value)
+        out.push_byte(' ')
+        push_hex(mut out, preset.name())
+        let pose = preset.pose()
+        out.push_byte(' ')
+        out.push_u64(pose.pan_x_permille())
+        out.push_byte(' ')
+        out.push_u64(pose.pan_y_permille())
+        out.push_byte(' ')
+        out.push_u64(pose.zoom_permille())
+        out.push_byte(' ')
+        out.push_u64(preset.move_frames())
+        let easing = preset.easing()
+        out.push_byte(' ')
+        out.push_u64(easing.points().len())
+        for point in easing.points() {
+            out.push_byte(' ')
+            out.push_u64(point.t_permille)
+            out.push_byte(' ')
+            out.push_u64(point.value_permille)
+        }
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+priv fn unhex_value(byte: u8) -> Option<u8> {
+    if byte >= 48 && byte <= 57 {
+        return .Some(byte - 48)
+    }
+    if byte >= 97 && byte <= 102 {
+        return .Some(byte - 87)
+    }
+    .None
+}
+
+priv fn valid_utf8(bytes: Vec<u8>) -> bool {
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let b = bytes[i]
+        if b < 0x80 {
+            i += 1
+        } else if b >= 0xC2 && b <= 0xDF {
+            if i + 1 >= n { return false }
+            let b1 = bytes[i + 1]
+            if b1 < 0x80 || b1 > 0xBF { return false }
+            i += 2
+        } else if b == 0xE0 {
+            if i + 2 >= n { return false }
+            let b1 = bytes[i + 1]
+            let b2 = bytes[i + 2]
+            if b1 < 0xA0 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF { return false }
+            i += 3
+        } else if (b >= 0xE1 && b <= 0xEC) || (b >= 0xEE && b <= 0xEF) {
+            if i + 2 >= n { return false }
+            let b1 = bytes[i + 1]
+            let b2 = bytes[i + 2]
+            if b1 < 0x80 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF { return false }
+            i += 3
+        } else if b == 0xED {
+            if i + 2 >= n { return false }
+            let b1 = bytes[i + 1]
+            let b2 = bytes[i + 2]
+            if b1 < 0x80 || b1 > 0x9F || b2 < 0x80 || b2 > 0xBF { return false }
+            i += 3
+        } else if b == 0xF0 {
+            if i + 3 >= n { return false }
+            let b1 = bytes[i + 1]
+            let b2 = bytes[i + 2]
+            let b3 = bytes[i + 3]
+            if b1 < 0x90 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+                return false
+            }
+            i += 4
+        } else if b >= 0xF1 && b <= 0xF3 {
+            if i + 3 >= n { return false }
+            let b1 = bytes[i + 1]
+            let b2 = bytes[i + 2]
+            let b3 = bytes[i + 3]
+            if b1 < 0x80 || b1 > 0xBF || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+                return false
+            }
+            i += 4
+        } else if b == 0xF4 {
+            if i + 3 >= n { return false }
+            let b1 = bytes[i + 1]
+            let b2 = bytes[i + 2]
+            let b3 = bytes[i + 3]
+            if b1 < 0x80 || b1 > 0x8F || b2 < 0x80 || b2 > 0xBF || b3 < 0x80 || b3 > 0xBF {
+                return false
+            }
+            i += 4
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn unhex_text(text: str) -> Option<str> {
+    if text.is_empty() || text.len() % 2 != 0 {
+        return .None
+    }
+    let bytes: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0
+    while i < text.len() {
+        let hi = match unhex_value(text.byte(i)) {
+            .Some(v) => v
+            .None => return .None,
+        }
+        let lo = match unhex_value(text.byte(i + 1)) {
+            .Some(v) => v
+            .None => return .None,
+        }
+        bytes.push((hi << 4) | lo)
+        i += 2
+    }
+    if !valid_utf8(bytes) {
+        return .None
+    }
+    .Some(std.text.from_utf8(bytes) ?? "")
+}
+
+priv fn parse_u64_part(text: str) -> u64 fails { PresetDocumentError } {
+    try {
+        std.num.parse_u64(text)?
+    } catch {
+        e => fail PresetDocumentError.Preset
+    }
+}
+
+/// Restores a store from `document`.
+pub fn PresetStore.from_document(document: str) -> PresetStore fails { PresetDocumentError } {
+    let lines = document.lines()
+    if lines.len() == 0 || lines[0] != "freemix-virtual-set-presets 1" {
+        fail PresetDocumentError.Header
+    }
+    let store = PresetStore.new()
+    let previous: u64 = 0
+    let li: u64 = 1
+    while li < lines.len() {
+        let line = lines[li]
+        if !line.starts_with("preset ") {
+            fail PresetDocumentError.Preset
+        }
+        let rest: str = line[7..].clone()
+        let parts = rest.split(" ")
+        if parts.len() < 7 {
+            fail PresetDocumentError.Preset
+        }
+        let id = parse_u64_part(parts[0])?
+        if id == 0 {
+            fail PresetDocumentError.Preset
+        }
+        if id <= previous {
+            fail PresetDocumentError.Order
+        }
+        previous = id
+        let name = match unhex_text(parts[1]) {
+            .Some(n) => n
+            .None => fail PresetDocumentError.Preset,
+        }
+        let pan_x = parse_u64_part(parts[2])?
+        let pan_y = parse_u64_part(parts[3])?
+        let zoom = parse_u64_part(parts[4])?
+        let move_frames = parse_u64_part(parts[5])?
+        let count = parse_u64_part(parts[6])?
+        if count < 2 || count > MAX_EASING_POINTS || parts.len() != 7 + count * 2 {
+            fail PresetDocumentError.Preset
+        }
+        let points: Vec<EasingPoint> = Vec.new<EasingPoint>()
+        let k: u64 = 0
+        while k < count {
+            let t = parse_u64_part(parts[7 + k * 2])?
+            let value = parse_u64_part(parts[8 + k * 2])?
+            points.push(EasingPoint.new(t, value))
+            k += 1
+        }
+        let pose = try {
+            CameraPose.new(pan_x, pan_y, zoom)?
+        } catch {
+            e => fail PresetDocumentError.Plan(e)
+        }
+        let easing = try {
+            EasingCurve.new(points)?
+        } catch {
+            e => fail PresetDocumentError.Plan(e)
+        }
+        let preset_id = match PresetId.from_u64(id) {
+            .Some(pid) => pid
+            .None => fail PresetDocumentError.Preset,
+        }
+        let preset = try {
+            VirtualSetPreset.new(preset_id, name, pose, move_frames, easing)?
+        } catch {
+            e => fail PresetDocumentError.Plan(e)
+        }
+        try {
+            store.insert(preset)?
+        } catch {
+            e => fail PresetDocumentError.Plan(e)
+        }
+        li += 1
+    }
+    if store.is_empty() {
+        fail PresetDocumentError.Preset
+    }
+    store
+}

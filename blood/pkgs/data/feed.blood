@@ -1,0 +1,454 @@
+namespace freemix.data
+
+@derive(Eq, Show)
+pub enum FeedError {
+    Parse(ParseError)
+    NotAFeed
+    TooManyItems { limit: u64 }
+}
+
+pub fn FeedError.message(e: FeedError) -> str {
+    match e {
+        .Parse(error) => ParseError.message(error)
+        .NotAFeed => "the document is neither an RSS nor an Atom feed"
+        .TooManyItems { limit } => "the feed holds more than ${limit} items"
+    }
+}
+
+priv fn feed_tag_text(item: XmlNode, names: Vec<str>) -> DataValue {
+    for name in names {
+        match XmlNode.child(item.clone(), name.clone()) {
+            .Some(child) => {
+                let text = std.text.trim(XmlNode.text_content(child.clone()))
+                if text.len() > 0u64 { return .String(text) }
+            }
+            .None => {}
+        }
+    }
+    .Null
+}
+
+/// Reads the items of one RSS 2.0 or Atom feed into a table with columns
+/// `title`, `link`, `summary`, `published`, and `id`.
+pub fn parse_feed(bytes: [u8], limits: ParseLimits) -> DataTable fails { FeedError } {
+    let document: XmlNode = try {
+        parse_xml(bytes, limits.clone())?
+    } catch {
+        error => { fail FeedError.Parse(error) }
+    }
+    let root = document.name.clone()
+    let items: Vec<XmlNode> = []
+    let atom: bool = false
+    if root == "rss" {
+        match XmlNode.child(document.clone(), "channel".clone()) {
+            .Some(channel) => {
+                for child in channel.children {
+                    if child.name == "item" { items.push(child.clone()) }
+                }
+            }
+            .None => { fail FeedError.NotAFeed }
+        }
+    } else if root == "feed" {
+        atom = true
+        for child in document.children {
+            if child.name == "entry" { items.push(child.clone()) }
+        }
+    } else {
+        fail FeedError.NotAFeed
+    }
+    if items.len() > limits.max_rows {
+        fail FeedError.TooManyItems { limit: limits.max_rows }
+    }
+    let headers: Vec<str> = ["title".clone(), "link".clone(), "summary".clone(), "published".clone(), "id".clone()]
+    let rows: Vec<Vec<DataValue>> = []
+    for item in items {
+        let title = feed_tag_text(item.clone(), ["title".clone()])
+        let link: DataValue = if atom {
+            let found: Option<DataValue> = .None
+            for child in item.children {
+                if child.name == "link" {
+                    match XmlNode.attribute(child.clone(), "href".clone()) {
+                        .Some(href) => { found = .Some(.String(href)) }
+                        .None => {}
+                    }
+                    if found is .Some(_) { break }
+                }
+            }
+            match found {
+                .Some(v) => v
+                .None => feed_tag_text(item.clone(), ["link".clone()])
+            }
+        } else {
+            feed_tag_text(item.clone(), ["link".clone()])
+        }
+        let summary: DataValue = if atom {
+            feed_tag_text(item.clone(), ["summary".clone(), "content".clone()])
+        } else {
+            feed_tag_text(item.clone(), ["description".clone()])
+        }
+        let published: DataValue = if atom {
+            feed_tag_text(item.clone(), ["published".clone(), "updated".clone()])
+        } else {
+            feed_tag_text(item.clone(), ["pubDate".clone()])
+        }
+        let id: DataValue = if atom {
+            feed_tag_text(item.clone(), ["id".clone()])
+        } else {
+            feed_tag_text(item.clone(), ["guid".clone()])
+        }
+        rows.push([title, link, summary, published, id])
+    }
+    DataTable { headers, rows }
+}
+
+// ---------------------------------------------------------------- payload parsing
+
+fn sorted_keys(fields: Map<str, DataValue>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for key in fields.keys_view() { keys.push(key.clone()) }
+    // Insertion sort for deterministic column order.
+    let i: u64 = 1u64
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let j = i
+        while j > 0u64 {
+            match std.text.cmp(keys[j - 1u64].clone(), key.clone()) {
+                .Greater => {
+                    keys[j] = keys[j - 1u64].clone()
+                    j -= 1u64
+                }
+                _ => break
+            }
+        }
+        keys[j] = key
+        i += 1u64
+    }
+    keys
+}
+
+fn json_to_table(value: DataValue) -> DataTable fails { DataError } {
+    match value {
+        .List(items) => {
+            try {
+                table_from_objects(items)?
+            } catch {
+                e => { fail DataError.Parse { source_id: "".clone(), detail: TableError.message(e) } }
+            }
+        }
+        .Object(fields) => {
+            let keys = sorted_keys(fields.clone())
+            let row: Vec<DataValue> = []
+            for key in keys { 
+                match fields.get_cloned_str(key.clone()) {
+                    .Some(v) => row.push(v)
+                    .None => row.push(.Null)
+                }
+            }
+            DataTable { headers: keys, rows: [row] }
+        }
+        other => fail DataError.Parse { source_id: "".clone(), detail: "JSON source must be an array of rows or an object" }
+    }
+}
+
+pub fn parse_source_payload(format: SourceFormat, payload: str, schema: Option<TableSchema>) -> DataTable fails { DataError } {
+    let table: DataTable = match format {
+        .Csv(options) => {
+            let raw = try {
+                parse_csv(payload.clone(), options)?
+            } catch {
+                error => { fail DataError.Parse { source_id: "".clone(), detail: ParseError.message(error) } }
+            }
+            try {
+                table_from_raw(raw, schema.clone())?
+            } catch {
+                error => { fail DataError.Schema { source_id: "".clone(), detail: TableSchemaError.message(error) } }
+            }
+        }
+        .Tsv(options) => {
+            let raw = try {
+                parse_csv(payload.clone(), options)?
+            } catch {
+                error => { fail DataError.Parse { source_id: "".clone(), detail: ParseError.message(error) } }
+            }
+            try {
+                table_from_raw(raw, schema.clone())?
+            } catch {
+                error => { fail DataError.Schema { source_id: "".clone(), detail: TableSchemaError.message(error) } }
+            }
+        }
+        .Json(limits) => {
+            let value = try {
+                parse_json(payload.clone(), limits)?
+            } catch {
+                error => { fail DataError.Parse { source_id: "".clone(), detail: ParseError.message(error) } }
+            }
+            json_to_table(value)?
+        }
+        .HtmlTable(limits) => {
+            try {
+                parse_html_table(payload.clone(), limits)?
+            } catch {
+                error => { fail DataError.Parse { source_id: "".clone(), detail: ParseError.message(error) } }
+            }
+        }
+        .Feed(limits) => {
+            try {
+                parse_feed(payload.clone(), limits)?
+            } catch {
+                error => { fail DataError.Parse { source_id: "".clone(), detail: FeedError.message(error) } }
+            }
+        }
+        .Xlsx { sheet } => {
+            match sheet {
+                .Some(name) => try { parse_xlsx_sheet(payload.clone(), name)? } catch { error => { fail DataError.Parse { source_id: "".clone(), detail: XlsxError.message(error) } } }
+                .None => try { parse_xlsx(payload.clone())? } catch { error => { fail DataError.Parse { source_id: "".clone(), detail: XlsxError.message(error) } } }
+            }
+        }
+        .Ods { sheet } => {
+            match sheet {
+                .Some(name) => try { parse_ods_sheet(payload.clone(), name)? } catch { error => { fail DataError.Parse { source_id: "".clone(), detail: OdsError.message(error) } } }
+                .None => try { parse_ods(payload.clone())? } catch { error => { fail DataError.Parse { source_id: "".clone(), detail: OdsError.message(error) } } }
+            }
+        }
+    }
+    match schema {
+        .Some(required_schema) => {
+            try {
+                validate_table(required_schema, table.clone())?
+                table
+            } catch {
+                error => { fail DataError.Schema { source_id: "".clone(), detail: TableSchemaError.message(error) } }
+            }
+        }
+        .None => table
+    }
+}
+
+// ---------------------------------------------------------------- feed manager
+
+@derive(Eq, Show)
+pub struct FeedCacheEntry {
+    pub table: DataTable
+    pub sequence: u64
+    pub fetched_at_ms: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum FeedStatus {
+    Fresh
+    Stale
+    Unavailable
+}
+
+@derive(Eq, Show)
+pub enum FeedOutcome {
+    Success(DataTable)
+    Failure(str)
+}
+
+@derive(Eq, Show)
+pub struct FeedManagerState {
+    pub source_id: str
+    pub last_good: Option<FeedCacheEntry>
+    pub last_error: str
+    pub status: FeedStatus
+    pub failures_in_window: u64
+    pub retry_exhausted: bool
+    pub next_attempt_at_ms: Option<u64>
+    pub refresh_count: u64
+    pub failure_count: u64
+}
+
+@derive(Eq, Show)
+pub struct FeedManagerConfig {
+    pub source_id: str
+    pub format: SourceFormat
+    pub schema: Option<TableSchema>
+    pub retry: RetryPolicy
+    pub stale_ttl_ms: u64
+}
+
+pub fn FeedManagerConfig.new(source_id: str, format: SourceFormat) -> FeedManagerConfig {
+    FeedManagerConfig {
+        source_id: source_id.clone()
+        format: format.clone()
+        schema: .None
+        retry: RetryPolicy.default()
+        stale_ttl_ms: 30_000u64
+    }
+}
+
+pub fn FeedManagerState.new(source_id: str) -> FeedManagerState {
+    FeedManagerState {
+        source_id: source_id.clone()
+        last_good: .None
+        last_error: ""
+        status: .Unavailable
+        failures_in_window: 0u64
+        retry_exhausted: false
+        next_attempt_at_ms: .None
+        refresh_count: 0u64
+        failure_count: 0u64
+    }
+}
+
+pub fn feed_manager_status(state: FeedManagerState, config: FeedManagerConfig, now_ms: u64) -> FeedStatus {
+    match state.last_good {
+        .None => .Unavailable
+        .Some(entry) => {
+            let age: u64 = if now_ms >= entry.fetched_at_ms { now_ms - entry.fetched_at_ms } else { 0u64 }
+            if age > config.stale_ttl_ms {
+                .Unavailable
+            } else if state.last_error.len() > 0u64 {
+                .Stale
+            } else {
+                .Fresh
+            }
+        }
+    }
+}
+
+pub fn feed_manager_prepare(state: FeedManagerState, config: FeedManagerConfig, now_ms: u64) -> FeedManagerState {
+    let out = state.clone()
+    match out.next_attempt_at_ms {
+        .Some(at) => {
+            if now_ms >= at {
+                out.next_attempt_at_ms = .None
+                if out.retry_exhausted {
+                    out.retry_exhausted = false
+                    out.failures_in_window = 0u64
+                }
+            }
+        }
+        .None => {}
+    }
+    out.status = feed_manager_status(out.clone(), config, now_ms)
+    out
+}
+
+pub fn feed_manager_attempt_allowed(state: FeedManagerState, config: FeedManagerConfig, now_ms: u64) -> bool {
+    let prepared = feed_manager_prepare(state, config, now_ms)
+    if prepared.retry_exhausted { return false }
+    match prepared.next_attempt_at_ms {
+        .Some(at) => now_ms >= at
+        .None => true
+    }
+}
+
+pub fn feed_manager_apply(state: FeedManagerState, config: FeedManagerConfig, now_ms: u64, outcome: FeedOutcome) -> FeedManagerState {
+    let out = feed_manager_prepare(state, config.clone(), now_ms)
+    match outcome {
+        .Success(table) => {
+            let valid = true
+            match config.schema.clone() {
+                .Some(schema) => {
+                    let checked = try {
+                        validate_table(schema, table.clone())?
+                        true
+                    } catch {
+                        error => {
+                            out.last_error = "schema: ${TableSchemaError.message(error)}"
+                            false
+                        }
+                    }
+                    valid = checked
+                }
+                .None => {}
+            }
+            if valid {
+                let previous_seq: u64 = match out.last_good.clone() {
+                    .Some(entry) => entry.sequence
+                    .None => 0u64
+                }
+                let previous_ts: u64 = match out.last_good.clone() {
+                    .Some(entry) => entry.fetched_at_ms
+                    .None => 0u64
+                }
+                let fetched_at = if now_ms >= previous_ts { now_ms } else { previous_ts }
+                out.last_good = .Some(FeedCacheEntry { table: table.clone(), sequence: previous_seq + 1u64, fetched_at_ms: fetched_at })
+                out.last_error = ""
+                out.failures_in_window = 0u64
+                out.retry_exhausted = false
+                out.next_attempt_at_ms = .None
+                out.refresh_count = std.u64.saturating_add(out.refresh_count, 1u64)
+            } else {
+                out.failure_count = std.u64.saturating_add(out.failure_count, 1u64)
+                out.failures_in_window = std.u64.saturating_add(out.failures_in_window, 1u64)
+                let max_attempts = config.retry.max_attempts.to_u64()
+                if out.failures_in_window >= max_attempts {
+                    out.retry_exhausted = true
+                    out.next_attempt_at_ms = .Some(std.u64.saturating_add(now_ms, config.retry.max_backoff_ms))
+                } else {
+                    let next_attempt = out.failures_in_window.to_u32() + 1u32
+                    let delay = RetryPolicy.delay_before_ms(config.retry, next_attempt)
+                    out.next_attempt_at_ms = if delay > 0u64 { .Some(std.u64.saturating_add(now_ms, delay)) } else { .None }
+                }
+            }
+        }
+        .Failure(message) => {
+            out.last_error = message.clone()
+            out.failure_count = std.u64.saturating_add(out.failure_count, 1u64)
+            out.failures_in_window = std.u64.saturating_add(out.failures_in_window, 1u64)
+            let max_attempts = config.retry.max_attempts.to_u64()
+            if out.failures_in_window >= max_attempts {
+                out.retry_exhausted = true
+                out.next_attempt_at_ms = .Some(std.u64.saturating_add(now_ms, config.retry.max_backoff_ms))
+            } else {
+                let next_attempt = out.failures_in_window.to_u32() + 1u32
+                let delay = RetryPolicy.delay_before_ms(config.retry, next_attempt)
+                out.next_attempt_at_ms = if delay > 0u64 { .Some(std.u64.saturating_add(now_ms, delay)) } else { .None }
+            }
+        }
+    }
+    out.status = feed_manager_status(out.clone(), config, now_ms)
+    out
+}
+
+/// Returns the cached table while it is fresh or stale within the TTL.
+/// Transient failures never clear `last_good`.
+pub fn feed_manager_serve(state: FeedManagerState, config: FeedManagerConfig, now_ms: u64) -> Option<DataTable> {
+    let status = feed_manager_status(state.clone(), config, now_ms)
+    match status {
+        .Fresh | .Stale => match state.last_good {
+            .Some(entry) => .Some(entry.table.clone())
+            .None => .None
+        }
+        .Unavailable => .None
+    }
+}
+
+/// Binds a row of the currently served snapshot to title fields. When the
+/// snapshot is unavailable the row is treated as out of range so the chosen
+/// row policy (keep previous, clear, or binding fallback) applies.
+pub fn feed_manager_title_row(
+    state: FeedManagerState,
+    config: FeedManagerConfig,
+    now_ms: u64,
+    mapper: TitleMapper,
+    row_index: u64,
+    previous: Map<str, TitleFieldValue>,
+    policy: RowOutOfRangePolicy
+) -> TitleRowResult {
+    let table = match feed_manager_serve(state, config, now_ms) {
+        .Some(t) => t
+        .None => DataTable.empty()
+    }
+    TitleMapper.apply_row(mapper, table, row_index, previous, policy)
+}
+
+/// One service-backed refresh step; honors backoff budget.
+pub fn feed_manager_poll(state: FeedManagerState, config: FeedManagerConfig, now_ms: u64) -> FeedManagerState needs { DataSource } {
+    let prepared = feed_manager_prepare(state, config.clone(), now_ms)
+    if !feed_manager_attempt_allowed(prepared.clone(), config.clone(), now_ms) {
+        return prepared
+    }
+    let outcome: FeedOutcome = try {
+        let payload = DataSource.fetch(config.source_id.clone())?
+        let table = parse_source_payload(config.format.clone(), payload.clone(), .None)?
+        FeedOutcome.Success(table)
+    } catch {
+        error => .Failure(DataError.message(error))
+    }
+    feed_manager_apply(prepared, config, now_ms, outcome)
+}
+

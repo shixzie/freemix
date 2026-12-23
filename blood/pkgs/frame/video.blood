@@ -1,0 +1,324 @@
+/// Bounded CPU video frames, format-aware plane layout validation and metadata checks.
+namespace freemix.frame
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct VideoFrameMetadata {
+    pub color: freemix.types.ColorMetadata
+    pub alpha_mode: Option<freemix.types.AlphaMode> = .None
+}
+
+pub fn VideoFrameMetadata.new(color: freemix.types.ColorMetadata, alpha_mode: Option<freemix.types.AlphaMode>) -> VideoFrameMetadata {
+    VideoFrameMetadata { color, alpha_mode }
+}
+
+pub fn VideoFrameMetadata.color(meta: VideoFrameMetadata) -> freemix.types.ColorMetadata { meta.color }
+pub fn VideoFrameMetadata.alpha_mode(meta: VideoFrameMetadata) -> Option<freemix.types.AlphaMode> { meta.alpha_mode }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum VideoFrameMetadataError {
+    RgbMatrixMustBeIdentity { pixel_format: freemix.types.PixelFormat, matrix: freemix.types.MatrixCoefficients }
+    RgbAlphaModeRequired { pixel_format: freemix.types.PixelFormat }
+    YuvMatrixMustNotBeIdentity { pixel_format: freemix.types.PixelFormat }
+    YuvAlphaModeNotAllowed { pixel_format: freemix.types.PixelFormat, alpha_mode: freemix.types.AlphaMode }
+    UnsupportedPixelFormat { pixel_format: freemix.types.PixelFormat }
+}
+
+pub fn VideoFrameMetadata.validate_for(meta: VideoFrameMetadata, pixel_format: freemix.types.PixelFormat) -> () fails { VideoFrameMetadataError } {
+    match pixel_format {
+        .Rgba8 | .Bgra8 | .Argb8 | .Rgba16F | .Rgba32F => {
+            match meta.alpha_mode {
+                .Some(_) => {},
+                .None => fail VideoFrameMetadataError.RgbAlphaModeRequired { pixel_format },
+            }
+        },
+        .Nv12 | .I420 | .P010 => {
+            match meta.alpha_mode {
+                .Some(alpha_mode) => fail VideoFrameMetadataError.YuvAlphaModeNotAllowed { pixel_format, alpha_mode },
+                .None => {},
+            }
+        },
+        .Gray8 => {},
+    }
+}
+
+/// One bounded, otherwise format-independent CPU video plane.
+@derive(Eq, Show)
+pub struct CpuVideoPlane {
+    priv stride: u64
+    priv bytes: Vec<u8>
+}
+
+pub const CPU_VIDEO_MAX_TOTAL_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+pub const CPU_VIDEO_MAX_STRIDE_BYTES: u64 = 1024u64 * 1024u64
+pub const CPU_VIDEO_MAX_WIDTH: u64 = 16_384u64
+pub const CPU_VIDEO_MAX_HEIGHT: u64 = 16_384u64
+pub const CPU_VIDEO_MAX_PLANES: u64 = 3u64
+
+pub fn CpuVideoPlane.new(stride: u64, move bytes: Vec<u8>) -> CpuVideoPlane fails { VideoPayloadError } {
+    if stride == 0u64 { fail VideoPayloadError.ZeroStride }
+    if stride > CPU_VIDEO_MAX_STRIDE_BYTES {
+        fail VideoPayloadError.StrideTooLarge { stride, maximum: CPU_VIDEO_MAX_STRIDE_BYTES }
+    }
+    if bytes.len() > CPU_VIDEO_MAX_TOTAL_BYTES {
+        fail VideoPayloadError.PayloadTooLarge { required: bytes.len(), maximum: CPU_VIDEO_MAX_TOTAL_BYTES }
+    }
+    CpuVideoPlane { stride, bytes }
+}
+
+pub fn CpuVideoPlane.stride(plane: CpuVideoPlane) -> u64 { plane.stride }
+pub fn CpuVideoPlane.bytes(plane: CpuVideoPlane) -> [u8] { plane.bytes.view_of() }
+pub fn CpuVideoPlane.byte_len(plane: CpuVideoPlane) -> u64 { plane.bytes.len() }
+
+/// Validated planar CPU video payload with format-derived plane geometry.
+@derive(Eq, Show)
+pub struct CpuVideoPayload {
+    priv format: freemix.types.PixelFormat
+    priv dimensions: freemix.types.VideoDimensions
+    priv planes: Vec<CpuVideoPlane>
+    priv byte_len: u64
+}
+
+@derive(Copy, Eq, Show)
+priv struct PlaneLayout {
+    row_bytes: u64
+    rows: u64
+}
+
+priv fn plane_layouts(format: freemix.types.PixelFormat, dimensions: freemix.types.VideoDimensions) -> Vec<PlaneLayout> fails { VideoPayloadError } {
+    let width: u64 = dimensions.width
+    let height: u64 = dimensions.height
+    if width > CPU_VIDEO_MAX_WIDTH || height > CPU_VIDEO_MAX_HEIGHT {
+        fail VideoPayloadError.DimensionsTooLarge {
+            width,
+            height,
+            maximum_width: CPU_VIDEO_MAX_WIDTH,
+            maximum_height: CPU_VIDEO_MAX_HEIGHT,
+        }
+    }
+    let layouts: Vec<PlaneLayout> = []
+    match format {
+        .Rgba8 | .Bgra8 | .Argb8 => {
+            let row_bytes: u64 = checked_row_bytes(width, 4u64)?
+            layouts.push(PlaneLayout { row_bytes, rows: height })
+        },
+        .Gray8 => {
+            let row_bytes: u64 = checked_row_bytes(width, 1u64)?
+            layouts.push(PlaneLayout { row_bytes, rows: height })
+        },
+        .Rgba16F => {
+            let row_bytes: u64 = checked_row_bytes(width, 8u64)?
+            layouts.push(PlaneLayout { row_bytes, rows: height })
+        },
+        .Rgba32F => {
+            let row_bytes: u64 = checked_row_bytes(width, 16u64)?
+            layouts.push(PlaneLayout { row_bytes, rows: height })
+        },
+        .Nv12 => {
+            if width % 2u64 != 0u64 || height % 2u64 != 0u64 {
+                fail VideoPayloadError.SubsampledDimensionsMustBeEven
+            }
+            let row_bytes: u64 = checked_row_bytes(width, 1u64)?
+            layouts.push(PlaneLayout { row_bytes, rows: height })
+            layouts.push(PlaneLayout { row_bytes, rows: height / 2u64 })
+        },
+        .P010 => {
+            if width % 2u64 != 0u64 || height % 2u64 != 0u64 {
+                fail VideoPayloadError.SubsampledDimensionsMustBeEven
+            }
+            let row_bytes: u64 = checked_row_bytes(width, 2u64)?
+            layouts.push(PlaneLayout { row_bytes, rows: height })
+            layouts.push(PlaneLayout { row_bytes, rows: height / 2u64 })
+        },
+        .I420 => {
+            if width % 2u64 != 0u64 || height % 2u64 != 0u64 {
+                fail VideoPayloadError.SubsampledDimensionsMustBeEven
+            }
+            let luma_row: u64 = checked_row_bytes(width, 1u64)?
+            let chroma_row: u64 = checked_row_bytes(width / 2u64, 1u64)?
+            layouts.push(PlaneLayout { row_bytes: luma_row, rows: height })
+            layouts.push(PlaneLayout { row_bytes: chroma_row, rows: height / 2u64 })
+            layouts.push(PlaneLayout { row_bytes: chroma_row, rows: height / 2u64 })
+        },
+    }
+    layouts
+}
+
+priv fn checked_row_bytes(width: u64, bytes_per_pixel: u64) -> u64 fails { VideoPayloadError } {
+    if width != 0u64 && bytes_per_pixel > std.u64.MAX / width {
+        fail VideoPayloadError.LayoutOverflow
+    }
+    width * bytes_per_pixel
+}
+
+priv fn checked_plane_bytes(stride: u64, rows: u64) -> u64 fails { VideoPayloadError } {
+    if stride != 0u64 && rows > std.u64.MAX / stride {
+        fail VideoPayloadError.LayoutOverflow
+    }
+    stride * rows
+}
+
+priv fn validate_plane(index: u64, plane: CpuVideoPlane, layout: PlaneLayout) -> () fails { VideoPayloadError } {
+    if plane.stride < layout.row_bytes {
+        fail VideoPayloadError.StrideTooSmall { plane: index, minimum: layout.row_bytes, actual: plane.stride }
+    }
+    let expected: u64 = checked_plane_bytes(plane.stride, layout.rows)?
+    let actual: u64 = plane.bytes.len()
+    if actual != expected {
+        fail VideoPayloadError.PlaneLengthMismatch { plane: index, expected, actual }
+    }
+}
+
+pub fn CpuVideoPayload.new(
+    format: freemix.types.PixelFormat,
+    dimensions: freemix.types.VideoDimensions,
+    move planes: Vec<CpuVideoPlane>,
+) -> CpuVideoPayload fails { VideoPayloadError } {
+    let layouts: Vec<PlaneLayout> = plane_layouts(format, dimensions)?
+    if planes.len() != layouts.len() {
+        fail VideoPayloadError.PlaneCountMismatch { expected: layouts.len(), actual: planes.len() }
+    }
+    let byte_len: u64 = 0u64
+    for i in 0..planes.len() {
+        validate_plane(i, planes[i], layouts[i])?
+        let n: u64 = planes[i].bytes.len()
+        if byte_len > std.u64.MAX - n { fail VideoPayloadError.LayoutOverflow }
+        byte_len += n
+    }
+    if byte_len > CPU_VIDEO_MAX_TOTAL_BYTES {
+        fail VideoPayloadError.PayloadTooLarge { required: byte_len, maximum: CPU_VIDEO_MAX_TOTAL_BYTES }
+    }
+    CpuVideoPayload { format, dimensions, planes, byte_len }
+}
+
+pub fn CpuVideoPayload.allocate(format: freemix.types.PixelFormat, dimensions: freemix.types.VideoDimensions) -> CpuVideoPayload fails { VideoPayloadError } {
+    let layouts: Vec<PlaneLayout> = plane_layouts(format, dimensions)?
+    let total: u64 = 0u64
+    for i in 0..layouts.len() {
+        let size: u64 = checked_plane_bytes(layouts[i].row_bytes, layouts[i].rows)?
+        if total > std.u64.MAX - size { fail VideoPayloadError.LayoutOverflow }
+        total += size
+    }
+    if total > CPU_VIDEO_MAX_TOTAL_BYTES {
+        fail VideoPayloadError.PayloadTooLarge { required: total, maximum: CPU_VIDEO_MAX_TOTAL_BYTES }
+    }
+    let planes: Vec<CpuVideoPlane> = []
+    for i in 0..layouts.len() {
+        let size: u64 = layouts[i].row_bytes * layouts[i].rows
+        let bytes: Vec<u8> = std.Vec.zeroed_u8(size)
+        let plane: CpuVideoPlane = CpuVideoPlane.new(layouts[i].row_bytes, move bytes)?
+        planes.push(move plane)
+    }
+    CpuVideoPayload.new(format, dimensions, move planes)?
+}
+
+pub fn CpuVideoPayload.format(payload: CpuVideoPayload) -> freemix.types.PixelFormat { payload.format }
+pub fn CpuVideoPayload.dimensions(payload: CpuVideoPayload) -> freemix.types.VideoDimensions { payload.dimensions }
+pub fn CpuVideoPayload.plane_count(payload: CpuVideoPayload) -> u64 { payload.planes.len() }
+pub fn CpuVideoPayload.byte_len(payload: CpuVideoPayload) -> u64 { payload.byte_len }
+
+pub fn CpuVideoPayload.plane(payload: CpuVideoPayload, index: u64) -> Option<CpuVideoPlane> {
+    payload.planes.get_cloned(index)
+}
+
+/// Packed concatenation of all planes in plane order.
+pub fn CpuVideoPayload.packed_bytes(payload: CpuVideoPayload) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.with_capacity_u8(payload.byte_len)
+    for i in 0..payload.planes.len() {
+        let view: [u8] = payload.planes[i].bytes()
+        out.push_bytes(view)
+    }
+    out
+}
+
+/// Maximum payload bytes in a tightly packed CPU video frame.
+pub const CPU_VIDEO_MAX_DIMENSION: u64 = 16_384u64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum VideoPayloadError {
+    DimensionsTooLarge { width: u64, height: u64, maximum_width: u64, maximum_height: u64 }
+    SubsampledDimensionsMustBeEven
+    PlaneCountMismatch { expected: u64, actual: u64 }
+    ZeroStride
+    StrideTooSmall { plane: u64, minimum: u64, actual: u64 }
+    StrideTooLarge { stride: u64, maximum: u64 }
+    PlaneLengthMismatch { plane: u64, expected: u64, actual: u64 }
+    PayloadTooLarge { required: u64, maximum: u64 }
+    LayoutOverflow
+    RawVideoLengthMismatch { expected: u64, actual: u64 }
+}
+
+/// Timed CPU video frame with validated payload and optional color metadata.
+@derive(Eq)
+pub struct CpuVideoFrame {
+    priv timing: MediaTiming
+    priv payload: CpuVideoPayload
+    priv metadata: Option<VideoFrameMetadata> = .None
+}
+
+pub fn CpuVideoFrame.new(timing: MediaTiming, move payload: CpuVideoPayload) -> CpuVideoFrame {
+    CpuVideoFrame { timing, payload, metadata: .None }
+}
+
+/// Attaches metadata after validating it against the payload pixel format.
+pub fn CpuVideoFrame.with_metadata(move frame: CpuVideoFrame, metadata: VideoFrameMetadata) -> CpuVideoFrame fails { VideoFrameMetadataError } {
+    metadata.validate_for(frame.payload.format)?
+    CpuVideoFrame { metadata: .Some(metadata), ..frame }
+}
+
+pub fn CpuVideoFrame.timing(frame: CpuVideoFrame) -> MediaTiming { frame.timing }
+pub fn CpuVideoFrame.payload(frame: CpuVideoFrame) -> view CpuVideoPayload from { frame } { frame.payload }
+pub fn CpuVideoFrame.metadata(frame: CpuVideoFrame) -> Option<VideoFrameMetadata> { frame.metadata }
+pub fn CpuVideoFrame.into_payload(move frame: CpuVideoFrame) -> CpuVideoPayload {
+    let CpuVideoFrame { payload, .. } = frame
+    payload
+}
+
+/// Converts a packed `freemix.types.RawVideo` into a validated planar CPU frame.
+pub fn CpuVideoFrame.from_raw(move raw: freemix.types.RawVideo, timing: MediaTiming) -> CpuVideoFrame fails { VideoPayloadError } {
+    let format: freemix.types.PixelFormat = raw.format.pixel
+    let dims: freemix.types.VideoDimensions = raw.format.dims
+    let layouts: Vec<PlaneLayout> = plane_layouts(format, dims)?
+    let total: u64 = 0u64
+    for i in 0..layouts.len() {
+        let size: u64 = checked_plane_bytes(layouts[i].row_bytes, layouts[i].rows)?
+        if total > std.u64.MAX - size { fail VideoPayloadError.LayoutOverflow }
+        total += size
+    }
+    let actual: u64 = raw.data.len()
+    if actual != total {
+        fail VideoPayloadError.RawVideoLengthMismatch { expected: total, actual }
+    }
+    let planes: Vec<CpuVideoPlane> = []
+    let offset: u64 = 0u64
+    for i in 0..layouts.len() {
+        let size: u64 = layouts[i].row_bytes * layouts[i].rows
+        let bytes: Vec<u8> = raw.data[offset..offset + size].to_vec()
+        let plane: CpuVideoPlane = CpuVideoPlane.new(layouts[i].row_bytes, move bytes)?
+        planes.push(move plane)
+        offset += size
+    }
+    let payload: CpuVideoPayload = CpuVideoPayload.new(format, dims, move planes)?
+    CpuVideoFrame { timing, payload, metadata: .None }
+}
+
+/// Converts a CPU frame back into the packed engine `RawVideo` record.
+pub fn CpuVideoFrame.to_raw(frame: CpuVideoFrame, rate: freemix.types.FrameRate, scan: freemix.types.ScanMode) -> freemix.types.RawVideo {
+    let color: freemix.types.ColorMetadata = match frame.metadata {
+        .Some(meta) => meta.color,
+        .None => freemix.types.BT709_LIMITED,
+    }
+    let data: Vec<u8> = frame.payload.packed_bytes()
+    freemix.types.RawVideo {
+        data: move data,
+        format: freemix.types.VideoFormat {
+            dims: frame.payload.dimensions,
+            rate,
+            pixel: frame.payload.format,
+            scan,
+            color,
+        },
+        pts_ns: frame.timing.presentation_timestamp.nanos,
+        duration_ns: frame.timing.duration.nanos,
+        keyframe: false,
+    }
+}

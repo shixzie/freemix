@@ -1,0 +1,509 @@
+namespace freemix.host
+
+// Atomic diagnostics export over `std.sys.Fs`: support bundles, health and
+// statistics snapshots, plus a bounded JSONL telemetry sink. Every write goes
+// through `std.sys.Fs.write_atomic` (whole-file publish, never a partial JSON
+// body), and snapshot directories retain only the newest `max_retained`
+// entries per kind by filename sequence.
+
+pub const HOST_SNAPSHOT_KIND_SUPPORT: str = "support"
+pub const HOST_SNAPSHOT_KIND_HEALTH: str = "health"
+pub const HOST_SNAPSHOT_KIND_STATISTICS: str = "statistics"
+pub const HOST_SNAPSHOT_KIND_DAEMON: str = "daemon"
+pub const HOST_SNAPSHOT_DEFAULT_MAX_RETAINED: u64 = 8
+pub const HOST_SNAPSHOT_MAX_RETAINED: u64 = 1_024
+pub const HOST_SNAPSHOT_MAX_BYTES: u64 = 4 * 1024 * 1024
+
+@derive(Eq, Show, std.Json)
+pub enum ObsSinkError {
+    InvalidConfig { detail: str }
+    InvalidKind { kind: str }
+    InvalidJson { detail: str }
+    Io { detail: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ObsSinkReport {
+    pub kind: str
+    pub sequence: u64
+    pub path: str
+    pub bytes_written: u64
+    pub pruned: Vec<str>
+    pub retained: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HostHealthSnapshotRecord {
+    pub kind: str
+    pub sequence: u64
+    pub at_ms: u64
+    pub aggregate: freemix.observability.HealthAggregate
+    pub checks: Vec<freemix.observability.HealthCheck>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HostStatisticsSnapshotRecord {
+    pub kind: str
+    pub sequence: u64
+    pub at_ms: u64
+    pub statistics: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct JsonlAppendReport {
+    pub path: str
+    pub bytes_written: u64
+    pub appended_lines: u64
+    pub retained_lines: u64
+}
+
+pub fn host_snapshot_kind_valid(kind: str) -> bool {
+    if kind.len() == 0u64 || kind.len() > 32u64 { return false }
+    let bytes: [u8] = kind
+    let first = bytes[0]
+    if !(first >= 'a' && first <= 'z') { return false }
+    let i: u64 = 1
+    while i < bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn host_sequence_padded(sequence: u64) -> str {
+    let digits = "${sequence}"
+    let out = std.bytes.Bytes.with_capacity(if digits.len() < 10u64 { 10u64 } else { digits.len() })
+    let pad = if digits.len() < 10u64 { 10u64 - digits.len() } else { 0u64 }
+    let i: u64 = 0
+    while i < pad {
+        out.push_byte('0')
+        i += 1u64
+    }
+    out.push_str(digits)
+    out.to_str() ?? "0000000000"
+}
+
+pub fn host_snapshot_file_name(kind: str, sequence: u64) -> str {
+    "${kind}-${host_sequence_padded(sequence)}.json"
+}
+
+priv fn host_trim_dir(dir: str) -> str {
+    if dir.len() == 0u64 { return "" }
+    if dir == "/" { return "/" }
+    let end = dir.len()
+    while end > 1u64 && dir.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    "${dir[0..end]}"
+}
+
+pub fn obs_snapshot_path(dir: str, kind: str, sequence: u64) -> str {
+    let clean = host_trim_dir(dir)
+    let name = host_snapshot_file_name(kind, sequence)
+    if clean == "/" { "/${name}" } else if clean.len() == 0u64 { name } else { "${clean}/${name}" }
+}
+
+/// Extracts the numeric sequence from a snapshot filename
+/// (`<kind>-<digits>.json`). Unrelated or malformed names answer `None`.
+pub fn parse_snapshot_sequence(name: str, kind: str) -> Option<u64> {
+    let prefix = "${kind}-"
+    if !std.text.starts_with(name, prefix) || !std.text.ends_with(name, ".json") {
+        return .None
+    }
+    if name.len() <= prefix.len() + 5u64 { return .None }
+    let digits: str = "${name[prefix.len()..name.len() - 5u64]}"
+    let bytes: [u8] = digits
+    if bytes.len() == 0u64 { return .None }
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if !(b >= '0' && b <= '9') { return .None }
+        i += 1u64
+    }
+    try {
+        .Some(std.num.parse_u64(digits)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv struct HostSnapshotName {
+    pub sequence: u64
+    pub name: str
+}
+
+priv fn host_sorted_snapshot_names(
+    names: Vec<str>,
+    kind: str,
+) -> Vec<HostSnapshotName> {
+    let collected: Vec<HostSnapshotName> = []
+    for name in names {
+        match parse_snapshot_sequence(name.clone(), kind) {
+            .Some(sequence) => collected.push(HostSnapshotName {
+                sequence: sequence
+                name: name.clone()
+            }),
+            .None => (),
+        }
+    }
+    collected.sort_by(|a: HostSnapshotName, b: HostSnapshotName| -> std.Ordering {
+        let by_seq = a.sequence.cmp(b.sequence)
+        if by_seq != .Equal { by_seq } else { std.text.cmp(a.name.clone(), b.name.clone()) }
+    })
+    collected
+}
+
+/// Pure retention selection: given directory entry names, returns the oldest
+/// matching snapshot filenames (ascending sequence) that exceed
+/// `max_retained`, leaving the newest `max_retained` in place.
+pub fn select_prunable_snapshot_names(
+    names: Vec<str>,
+    kind: str,
+    max_retained: u64,
+) -> Vec<str> {
+    let sorted = host_sorted_snapshot_names(names, kind)
+    let count = sorted.len()
+    if count <= max_retained { return [] }
+    let prune_count = count - max_retained
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < prune_count {
+        out.push(sorted[i].name.clone())
+        i += 1u64
+    }
+    out
+}
+
+pub fn count_snapshot_names(names: Vec<str>, kind: str) -> u64 {
+    let count: u64 = 0
+    for name in names {
+        match parse_snapshot_sequence(name.clone(), kind) {
+            .Some(_) => count += 1u64,
+            .None => (),
+        }
+    }
+    count
+}
+
+/// Latest matching snapshot filename by sequence, if any.
+pub fn latest_snapshot_name(names: Vec<str>, kind: str) -> Option<str> {
+    let sorted = host_sorted_snapshot_names(names, kind)
+    if sorted.len() == 0u64 { return .None }
+    .Some(sorted[sorted.len() - 1u64].name.clone())
+}
+
+priv fn obs_dir_valid(dir: str) -> bool {
+    if dir.len() == 0u64 || dir.trim().len() == 0u64 { return false }
+    if dir.len() > 1024u64 { return false }
+    let bytes: [u8] = dir
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 32u8 || b == 127u8 { return false }
+        i += 1u64
+    }
+    let segments = dir.split("/")
+    for segment in segments {
+        if segment == ".." { return false }
+    }
+    true
+}
+
+priv fn obs_validate_config(
+    dir: str,
+    kind: str,
+    max_retained: u64,
+) -> () fails { ObsSinkError } {
+    if !obs_dir_valid(dir) {
+        fail ObsSinkError.InvalidConfig { detail: "snapshot directory must be a non-empty clean path" }
+    }
+    if !host_snapshot_kind_valid(kind) {
+        fail ObsSinkError.InvalidKind { kind: kind.clone() }
+    }
+    if max_retained == 0u64 || max_retained > HOST_SNAPSHOT_MAX_RETAINED {
+        fail ObsSinkError.InvalidConfig {
+            detail: "max_retained must be 1..${HOST_SNAPSHOT_MAX_RETAINED}"
+        }
+    }
+}
+
+priv fn obs_list_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { ObsSinkError } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ObsSinkError.Io {
+            detail: "list ${dir}: ${kind.message()}"
+        }
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        names.push(entry.name.clone())
+    }
+    names
+}
+
+priv fn obs_write_text(path: str, text: str) -> () needs { std.sys.Fs } fails { ObsSinkError } {
+    let bytes = std.bytes.of_str(text)
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ObsSinkError.Io {
+            detail: "write ${path}: ${kind.message()}"
+        }
+    }
+}
+
+priv fn obs_write_snapshot(
+    dir: str,
+    kind: str,
+    sequence: u64,
+    max_retained: u64,
+    text: str,
+) -> ObsSinkReport needs { std.sys.Fs } fails { ObsSinkError } {
+    obs_validate_config(dir, kind.clone(), max_retained)?
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ObsSinkError.Io {
+            detail: "mkdir ${dir}: ${kind.message()}"
+        }
+    }
+    let path = obs_snapshot_path(dir, kind.clone(), sequence)
+    obs_write_text(path.clone(), text.clone())?
+    let names = obs_list_names(dir)?
+    let total = count_snapshot_names(names.clone(), kind.clone())
+    let prune = select_prunable_snapshot_names(names.clone(), kind.clone(), max_retained)
+    let clean_dir = host_trim_dir(dir)
+    for name in prune.clone() {
+        let target = if clean_dir == "/" { "/${name}" } else { "${clean_dir}/${name}" }
+        try {
+            std.sys.Fs.remove(target)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail ObsSinkError.Io {
+                detail: "prune ${target}: ${kind.message()}"
+            }
+        }
+    }
+    let retained = if total > max_retained { max_retained } else { total }
+    ObsSinkReport {
+        kind: kind.clone()
+        sequence: sequence
+        path: path
+        bytes_written: text.len()
+        pruned: prune
+        retained: retained
+    }
+}
+
+/// Exports a capped `freemix.observability.SupportBundle` (`fm-support-v1` JSON)
+/// atomically and prunes old support snapshots to `max_retained`.
+pub fn export_support_bundle_snapshot(
+    dir: str,
+    max_retained: u64,
+    sequence: u64,
+    bundle: freemix.observability.SupportBundle,
+    maximum_bytes: u64,
+) -> ObsSinkReport needs { std.sys.Fs } fails { ObsSinkError } {
+    obs_validate_config(dir.clone(), HOST_SNAPSHOT_KIND_SUPPORT, max_retained)?
+    if maximum_bytes == 0u64 || maximum_bytes > HOST_SNAPSHOT_MAX_BYTES {
+        fail ObsSinkError.InvalidConfig {
+            detail: "support bundle byte cap must be 1..${HOST_SNAPSHOT_MAX_BYTES}"
+        }
+    }
+    let exported = bundle.export(maximum_bytes)
+    let report = obs_write_snapshot(dir, HOST_SNAPSHOT_KIND_SUPPORT, sequence, max_retained, exported.text)?
+    report
+}
+
+/// Exports a `HealthRegistry` aggregate + checks as one JSON snapshot.
+pub fn export_health_snapshot(
+    dir: str,
+    max_retained: u64,
+    sequence: u64,
+    at_ms: u64,
+    health: freemix.observability.HealthRegistry,
+) -> ObsSinkReport needs { std.sys.Fs } fails { ObsSinkError } {
+    obs_validate_config(dir.clone(), HOST_SNAPSHOT_KIND_HEALTH, max_retained)?
+    let record = HostHealthSnapshotRecord {
+        kind: HOST_SNAPSHOT_KIND_HEALTH
+        sequence: sequence
+        at_ms: at_ms
+        aggregate: health.aggregate()
+        checks: health.checks()
+    }
+    let json = std.json.encode<HostHealthSnapshotRecord>(record)
+    let report = obs_write_snapshot(dir, HOST_SNAPSHOT_KIND_HEALTH, sequence, max_retained, json)?
+    report
+}
+
+/// Exports the deterministic `fm-statistics-v1` rendering inside a JSON
+/// envelope so dashboards can parse metadata and text together.
+pub fn export_statistics_snapshot(
+    dir: str,
+    max_retained: u64,
+    sequence: u64,
+    at_ms: u64,
+    registry: freemix.observability.MetricRegistry,
+    alerts: Option<freemix.observability.AlertEngine>,
+) -> ObsSinkReport needs { std.sys.Fs } fails { ObsSinkError } {
+    obs_validate_config(dir.clone(), HOST_SNAPSHOT_KIND_STATISTICS, max_retained)?
+    let base = freemix.observability.StatisticsSnapshot.new(registry)
+    let snap = match alerts {
+        .Some(engine) => base.with_alerts(engine.clone()),
+        .None => base,
+    }
+    let record = HostStatisticsSnapshotRecord {
+        kind: HOST_SNAPSHOT_KIND_STATISTICS
+        sequence: sequence
+        at_ms: at_ms
+        statistics: snap.render()
+    }
+    let json = std.json.encode<HostStatisticsSnapshotRecord>(record)
+    let report = obs_write_snapshot(dir, HOST_SNAPSHOT_KIND_STATISTICS, sequence, max_retained, json)?
+    report
+}
+
+/// Generic JSON snapshot export (for example a daemon
+/// `DaemonStatisticsSnapshot` encoded by the caller). Validates JSON syntax
+/// before the atomic publish so a malformed document is never persisted.
+pub fn export_json_snapshot(
+    dir: str,
+    max_retained: u64,
+    kind: str,
+    sequence: u64,
+    json_text: str,
+) -> ObsSinkReport needs { std.sys.Fs } fails { ObsSinkError } {
+    obs_validate_config(dir.clone(), kind.clone(), max_retained)?
+    if json_text.len() == 0u64 || json_text.len() > HOST_SNAPSHOT_MAX_BYTES {
+        fail ObsSinkError.InvalidConfig {
+            detail: "JSON snapshot must be 1..${HOST_SNAPSHOT_MAX_BYTES} bytes"
+        }
+    }
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(json_text.clone())?)
+    } catch {
+        _ => .None,
+    }
+    match parsed {
+        .Some(_) => (),
+        .None => fail ObsSinkError.InvalidJson { detail: "snapshot text is not valid JSON" },
+    }
+    let report = obs_write_snapshot(dir, kind, sequence, max_retained, json_text.clone())?
+    report
+}
+
+priv fn obs_parent(path: str) -> str {
+    let bytes: [u8] = path
+    let i = bytes.len()
+    while i > 0u64 {
+        if bytes[i - 1u64] == '/' {
+            if i == 1u64 { return "/" }
+            return "${path[0..i - 1u64]}"
+        }
+        i -= 1u64
+    }
+    ""
+}
+
+priv fn obs_count_lines(text: str) -> u64 {
+    let count: u64 = 0
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 10u8 { count += 1u64 }
+        i += 1u64
+    }
+    count
+}
+
+/// Bounded JSONL append: validates each line as one JSON document, appends to
+/// the existing file (if present), keeps only the newest complete lines that
+/// fit `max_bytes`, and publishes the result atomically.
+pub fn append_telemetry_jsonl(
+    path: str,
+    max_bytes: u64,
+    lines: Vec<str>,
+) -> JsonlAppendReport needs { std.sys.Fs } fails { ObsSinkError } {
+    if !host_path_is_normalized(path) {
+        fail ObsSinkError.InvalidConfig { detail: "JSONL path must be absolute and normalized" }
+    }
+    if max_bytes == 0u64 || max_bytes > HOST_SNAPSHOT_MAX_BYTES {
+        fail ObsSinkError.InvalidConfig {
+            detail: "JSONL byte cap must be 1..${HOST_SNAPSHOT_MAX_BYTES}"
+        }
+    }
+    for line in lines {
+        if line.len() == 0u64 || line.len() + 1u64 > max_bytes {
+            fail ObsSinkError.InvalidConfig { detail: "JSONL line length out of bounds" }
+        }
+        let bytes: [u8] = line
+        let i: u64 = 0
+        while i < bytes.len() {
+            if bytes[i] < 32u8 || bytes[i] == 127u8 {
+                fail ObsSinkError.InvalidJson { detail: "JSONL line contains control bytes" }
+            }
+            i += 1u64
+        }
+        let parsed: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(line.clone())?)
+        } catch {
+            _ => .None,
+        }
+        match parsed {
+            .Some(_) => (),
+            .None => fail ObsSinkError.InvalidJson { detail: "JSONL line is not valid JSON" },
+        }
+    }
+    let parent = obs_parent(path.clone())
+    if parent.len() > 0u64 {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail ObsSinkError.Io {
+                detail: "mkdir ${parent}: ${kind.message()}"
+            }
+        }
+    }
+    let existing: str = try {
+        std.sys.Fs.read_text(path.clone())?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { "" } else { fail ObsSinkError.Io { detail: "read ${path}: ${kind.message()}" } }
+        },
+        std.Malformed { .. } => fail ObsSinkError.InvalidJson { detail: "existing JSONL file is not UTF-8" },
+    }
+    let combined = std.bytes.Bytes.with_capacity(existing.len() + 256u64)
+    combined.push_str(existing.clone())
+    if existing.len() > 0u64 && !std.text.ends_with(existing, "\n") {
+        combined.push_byte(10u8)
+    }
+    for line in lines.clone() {
+        combined.push_str(line.clone())
+        combined.push_byte(10u8)
+    }
+    let full = combined.to_str() ?? ""
+    let bounded: str = if full.len() <= max_bytes {
+        full
+    } else {
+        let start: u64 = full.len() - max_bytes
+        let cursor: u64 = start
+        while cursor < full.len() && full.byte(cursor) != 10u8 {
+            cursor += 1u64
+        }
+        if cursor >= full.len() {
+            ""
+        } else {
+            "${full[cursor + 1u64..full.len()]}"
+        }
+    }
+    obs_write_text(path.clone(), bounded.clone())?
+    JsonlAppendReport {
+        path: path.clone()
+        bytes_written: bounded.len()
+        appended_lines: lines.len()
+        retained_lines: obs_count_lines(bounded)
+    }
+}

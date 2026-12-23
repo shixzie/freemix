@@ -1,0 +1,363 @@
+namespace freemix.compositor
+
+// ---------------------------------------------------------------------------
+// Multiview grid planning (port of multiview.rs): bounded NxM grids with
+// exact integer cell rectangles, row-major source assignment, and validated
+// overlay flags.
+// ---------------------------------------------------------------------------
+
+pub const MAX_MULTIVIEW_CELLS: u64 = 16
+pub const MAX_MULTIVIEW_COLUMNS: u64 = 4
+pub const MAX_MULTIVIEW_ROWS: u64 = 4
+pub const MAX_MULTIVIEW_NAME_BYTES: u64 = 128
+pub const MAX_MULTIVIEW_MIX_NUMBER: u64 = 16
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum MultiviewSource {
+    Program
+    Preview
+    Input { id: u64 }
+    Mix { number: u8 }
+}
+
+pub fn MultiviewSource.default_label(s: MultiviewSource) -> str {
+    match s {
+        .Program => "PROGRAM"
+        .Preview => "PREVIEW"
+        .Input { id } => "INPUT ${id}"
+        .Mix { number } => "MIX ${number}"
+    }
+}
+
+/// A validated multiview grid shape (1..=4 columns and 1..=4 rows, at most 16 cells).
+@derive(Copy, Eq, Show, std.Json)
+pub struct GridLayout {
+    pub columns: u8
+    pub rows: u8
+}
+
+pub fn GridLayout.new(columns: u64, rows: u64) -> GridLayout fails { MultiviewError } {
+    if columns == 0u64 { fail MultiviewError.ZeroGridColumns }
+    if rows == 0u64 { fail MultiviewError.ZeroGridRows }
+    if columns > MAX_MULTIVIEW_COLUMNS {
+        fail MultiviewError.GridColumnsExceeded { columns, maximum: MAX_MULTIVIEW_COLUMNS }
+    }
+    if rows > MAX_MULTIVIEW_ROWS {
+        fail MultiviewError.GridRowsExceeded { rows, maximum: MAX_MULTIVIEW_ROWS }
+    }
+    let cells = columns * rows
+    if cells > MAX_MULTIVIEW_CELLS {
+        fail MultiviewError.GridCapacityExceeded { cells, maximum: MAX_MULTIVIEW_CELLS }
+    }
+    GridLayout { columns: columns.to_u8(), rows: rows.to_u8() }
+}
+
+pub fn GridLayout.one_by_one() -> GridLayout { GridLayout { columns: 1, rows: 1 } }
+pub fn GridLayout.two_by_two() -> GridLayout { GridLayout { columns: 2, rows: 2 } }
+pub fn GridLayout.three_by_three() -> GridLayout { GridLayout { columns: 3, rows: 3 } }
+pub fn GridLayout.four_by_four() -> GridLayout { GridLayout { columns: 4, rows: 4 } }
+
+pub fn GridLayout.capacity(layout: GridLayout) -> u64 {
+    layout.columns.to_u64() * layout.rows.to_u64()
+}
+
+/// The smallest square-ish grid that holds `cells` positions.
+pub fn GridLayout.for_cells(cells: u64) -> GridLayout fails { MultiviewError } {
+    if cells == 0u64 { fail MultiviewError.EmptyPlan }
+    if cells > MAX_MULTIVIEW_CELLS {
+        fail MultiviewError.TooManyCells { actual: cells, maximum: MAX_MULTIVIEW_CELLS }
+    }
+    let columns: u64 = 1u64
+    while columns < MAX_MULTIVIEW_COLUMNS && columns * columns < cells {
+        columns += 1u64
+    }
+    let rows = (cells + columns - 1u64) / columns
+    GridLayout.new(columns, rows)?
+}
+
+/// One grid cell in row-major order.
+@derive(Copy, Eq, Show, std.Json)
+pub struct GridCell {
+    pub row: u8
+    pub column: u8
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+}
+
+pub fn GridCell.contains(cell: GridCell, x: u64, y: u64) -> bool {
+    x >= cell.x && y >= cell.y && x < cell.x + cell.width && y < cell.y + cell.height
+}
+
+@derive(Eq, Show)
+pub struct GridPlan {
+    pub cells: Vec<GridCell>
+}
+
+pub fn GridPlan.len(p: GridPlan) -> u64 { p.cells.len() }
+
+pub fn GridPlan.cell(p: GridPlan, index: u64) -> Option<GridCell> {
+    p.cells.get_cloned(index)
+}
+
+pub fn GridPlan.hit_test(p: GridPlan, x: u64, y: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..p.cells.len() {
+        if p.cells[i].contains(x, y) { return .Some(i) }
+    }
+    found
+}
+
+/// Plans `cells` positions into `layout` over the canvas. Each column receives
+/// `canvas_width / columns` pixels plus one extra for the first remainder
+/// columns; rows follow the same rule topmost-first.
+pub fn plan_grid(
+    canvas_width: u64,
+    canvas_height: u64,
+    layout: GridLayout,
+    cells: u64,
+) -> GridPlan fails { MultiviewError } {
+    if canvas_width == 0u64 { fail MultiviewError.ZeroCanvasWidth }
+    if canvas_height == 0u64 { fail MultiviewError.ZeroCanvasHeight }
+    if cells == 0u64 { fail MultiviewError.EmptyPlan }
+    let capacity = layout.capacity()
+    if cells > capacity {
+        fail MultiviewError.GridCapacityExceeded { cells, maximum: capacity }
+    }
+    if canvas_width < layout.columns.to_u64() || canvas_height < layout.rows.to_u64() {
+        fail MultiviewError.CanvasSmallerThanGrid {
+            width: canvas_width,
+            height: canvas_height,
+            columns: layout.columns.to_u64(),
+            rows: layout.rows.to_u64(),
+        }
+    }
+    let columns = layout.columns.to_u64()
+    let rows = layout.rows.to_u64()
+    let column_base = canvas_width / columns
+    let column_remainder = canvas_width % columns
+    let row_base = canvas_height / rows
+    let row_remainder = canvas_height % rows
+    let planned: Vec<GridCell> = []
+    let y: u64 = 0u64
+    for row in 0..rows {
+        let height = row_base + if row < row_remainder { 1u64 } else { 0u64 }
+        let x: u64 = 0u64
+        for column in 0..columns {
+            let index = row * columns + column
+            let width = column_base + if column < column_remainder { 1u64 } else { 0u64 }
+            if index < cells {
+                planned.push(GridCell {
+                    row: row.to_u8(),
+                    column: column.to_u8(),
+                    x,
+                    y,
+                    width,
+                    height,
+                })
+            }
+            x += width
+        }
+        y += height
+    }
+    GridPlan { cells: planned }
+}
+
+/// Overlay flags for one multiview.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MultiviewOverlays {
+    pub labels: bool = false
+    pub tally: bool = false
+    pub clocks: bool = false
+    pub meters: bool = false
+}
+
+pub const MULTIVIEW_OVERLAYS_NONE: MultiviewOverlays = MultiviewOverlays {
+    labels: false,
+    tally: false,
+    clocks: false,
+    meters: false,
+}
+pub const MULTIVIEW_OVERLAYS_ALL: MultiviewOverlays = MultiviewOverlays {
+    labels: true,
+    tally: true,
+    clocks: true,
+    meters: true,
+}
+
+pub fn MultiviewOverlays.with_labels(o: MultiviewOverlays, labels: bool) -> MultiviewOverlays {
+    MultiviewOverlays { labels, tally: o.tally, clocks: o.clocks, meters: o.meters }
+}
+pub fn MultiviewOverlays.with_tally(o: MultiviewOverlays, tally: bool) -> MultiviewOverlays {
+    MultiviewOverlays { labels: o.labels, tally, clocks: o.clocks, meters: o.meters }
+}
+pub fn MultiviewOverlays.with_clocks(o: MultiviewOverlays, clocks: bool) -> MultiviewOverlays {
+    MultiviewOverlays { labels: o.labels, tally: o.tally, clocks, meters: o.meters }
+}
+pub fn MultiviewOverlays.with_meters(o: MultiviewOverlays, meters: bool) -> MultiviewOverlays {
+    MultiviewOverlays { labels: o.labels, tally: o.tally, clocks: o.clocks, meters }
+}
+
+/// One independent multiview selection.
+@derive(Eq, Show)
+pub struct MultiviewDefinition {
+    pub name: str
+    pub layout: GridLayout
+    pub sources: Vec<MultiviewSource>
+    pub overlays: MultiviewOverlays
+    pub audio_meters: Vec<MultiviewSource>
+}
+
+pub fn MultiviewDefinition.new(
+    name: str,
+    layout: GridLayout,
+    sources: Vec<MultiviewSource>,
+    overlays: MultiviewOverlays,
+) -> MultiviewDefinition fails { MultiviewError } {
+    let meters: Vec<MultiviewSource> = []
+    if overlays.meters {
+        for s in sources {
+            meters.push(s)
+        }
+    }
+    let definition = MultiviewDefinition { name: name.clone(), layout, sources: sources.clone(), overlays, audio_meters: meters }
+    validate_multiview(definition)?
+    definition
+}
+
+pub fn MultiviewDefinition.with_audio_meters(
+    d: MultiviewDefinition,
+    audio_meters: Vec<MultiviewSource>,
+) -> MultiviewDefinition fails { MultiviewError } {
+    let next = MultiviewDefinition {
+        name: d.name.clone(),
+        layout: d.layout,
+        sources: d.sources.clone(),
+        overlays: d.overlays,
+        audio_meters: audio_meters.clone(),
+    }
+    validate_multiview(next)?
+    next
+}
+
+pub fn validate_multiview(definition: MultiviewDefinition) -> () fails { MultiviewError } {
+    validate_multiview_name(definition.name)?
+    if definition.sources.len() == 0u64 { fail MultiviewError.NoSources }
+    if definition.sources.len() > MAX_MULTIVIEW_CELLS {
+        fail MultiviewError.SourceLimitExceeded {
+            actual: definition.sources.len(),
+            maximum: MAX_MULTIVIEW_CELLS,
+        }
+    }
+    let capacity = definition.layout.capacity()
+    if definition.sources.len() > capacity {
+        fail MultiviewError.SourceCapacityExceeded {
+            actual: definition.sources.len(),
+            capacity,
+        }
+    }
+    for i in 0..definition.sources.len() {
+        for j in 0..definition.sources.len() {
+            if i != j && definition.sources[i] == definition.sources[j] {
+                fail MultiviewError.DuplicateSource { source: definition.sources[i] }
+            }
+        }
+    }
+    if definition.overlays.meters {
+        for i in 0..definition.audio_meters.len() {
+            let meter = definition.audio_meters[i]
+            let present = false
+            for s in definition.sources {
+                if s == meter { present = true }
+            }
+            if !present {
+                fail MultiviewError.MeterSourceNotPresent { source: meter }
+            }
+        }
+    }
+}
+
+fn validate_multiview_name(name: str) -> () fails { MultiviewError } {
+    if name.len() == 0u64 { fail MultiviewError.EmptyName }
+    if name.len() > MAX_MULTIVIEW_NAME_BYTES {
+        fail MultiviewError.NameTooLong { actual: name.len(), maximum: MAX_MULTIVIEW_NAME_BYTES }
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b = name.byte(i)
+        if b < 32u8 || b == 127u8 {
+            fail MultiviewError.NameHasControlCharacter
+        }
+        i += 1u64
+    }
+}
+
+@derive(Eq, Show)
+pub struct MultiviewCell {
+    pub cell: GridCell
+    pub source: MultiviewSource
+}
+
+@derive(Eq, Show)
+pub struct MultiviewPlan {
+    pub width: u64
+    pub height: u64
+    pub cells: Vec<MultiviewCell>
+    pub overlays: MultiviewOverlays
+    pub audio_meters: Vec<MultiviewSource>
+}
+
+pub fn plan_multiview(
+    canvas_width: u64,
+    canvas_height: u64,
+    definition: MultiviewDefinition,
+) -> MultiviewPlan fails { MultiviewError } {
+    validate_multiview(definition)?
+    let grid = plan_grid(canvas_width, canvas_height, definition.layout, definition.sources.len())?
+    let cells: Vec<MultiviewCell> = Vec.with_capacity<MultiviewCell>(grid.cells.len())
+    for i in 0..grid.cells.len() {
+        cells.push(MultiviewCell {
+            cell: grid.cells[i],
+            source: definition.sources[i],
+        })
+    }
+    MultiviewPlan {
+        width: canvas_width,
+        height: canvas_height,
+        cells,
+        overlays: definition.overlays,
+        audio_meters: definition.audio_meters.clone(),
+    }
+}
+
+pub fn MultiviewPlan.hit_test(p: MultiviewPlan, x: u64, y: u64) -> Option<u64> {
+    for i in 0..p.cells.len() {
+        if p.cells[i].cell.contains(x, y) { return .Some(i) }
+    }
+    .None
+}
+
+@derive(Eq, Show, std.Json)
+pub enum MultiviewError {
+    ZeroGridColumns
+    ZeroGridRows
+    GridColumnsExceeded { columns: u64, maximum: u64 }
+    GridRowsExceeded { rows: u64, maximum: u64 }
+    GridCapacityExceeded { cells: u64, maximum: u64 }
+    EmptyPlan
+    TooManyCells { actual: u64, maximum: u64 }
+    ZeroCanvasWidth
+    ZeroCanvasHeight
+    CanvasSmallerThanGrid { width: u64, height: u64, columns: u64, rows: u64 }
+    EmptyName
+    NameTooLong { actual: u64, maximum: u64 }
+    NameHasControlCharacter
+    NoSources
+    SourceLimitExceeded { actual: u64, maximum: u64 }
+    SourceCapacityExceeded { actual: u64, capacity: u64 }
+    DuplicateSource { source: MultiviewSource }
+    MeterSourceNotPresent { source: MultiviewSource }
+    MissingFrame { source: MultiviewSource }
+    RenderFailed
+}

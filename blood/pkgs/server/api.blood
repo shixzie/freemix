@@ -1,0 +1,130 @@
+namespace freemix.server
+
+/// Typed admission refusal. `to_structured` yields the wire refusal shape
+/// used in rejected handshake responses and HTTP/transport replies.
+@derive(Eq, Show)
+pub enum AdmissionError {
+    Unauthorized { detail: str }
+    Busy { detail: str, retryable: bool }
+    RateLimited { retry_after_ns: u64 }
+}
+
+pub fn AdmissionError.code(error: AdmissionError) -> str {
+    match error {
+        .Unauthorized { .. } => "permission_denied",
+        .Busy { .. } => "resource_exhausted",
+        .RateLimited { .. } => "resource_exhausted",
+    }
+}
+
+pub fn AdmissionError.is_retryable(error: AdmissionError) -> bool {
+    match error {
+        .Unauthorized { .. } => false,
+        .Busy { retryable, .. } => retryable,
+        .RateLimited { .. } => true,
+    }
+}
+
+pub fn AdmissionError.message(error: AdmissionError) -> str {
+    match error {
+        .Unauthorized { detail } => detail.clone(),
+        .Busy { detail, .. } => detail.clone(),
+        .RateLimited { retry_after_ns } => {
+            "admission rate limit exceeded; retry after ${retry_after_ns} ns"
+        }
+    }
+}
+
+pub fn AdmissionError.to_structured(
+    error: AdmissionError,
+) -> freemix.protocol.StructuredError {
+    let code = error.code()
+    let message = error.message()
+    let retryable = error.is_retryable()
+    freemix.protocol.StructuredError.new(code, message, retryable)
+}
+
+/// Successful admission: a Handshaking session bound to a granted principal
+/// and role ceiling.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct SessionAdmission {
+    pub session_id: u64,
+    pub state: SessionState,
+    pub principal_id: u64,
+    pub max_role: freemix.protocol.Role,
+}
+
+/// Session-service failure for a lookup that no longer names a live
+/// session.
+@derive(Eq, Show)
+pub enum SessionError {
+    SessionNotFound { session_id: u64 }
+}
+
+pub fn SessionError.code(error: SessionError) -> str {
+    match error {
+        .SessionNotFound { .. } => "session_not_found",
+    }
+}
+
+/// Outcome of one submitted client line.
+@derive(Eq, Show, std.Json)
+pub enum SubmitOutcome {
+    Handled
+    RateLimited { retryable: bool }
+    ProtocolError { consecutive: u32, closed: bool }
+    Refused { code: str }
+    Closed
+    UnknownSession
+}
+
+/// Result of dispatching one client line into a session.
+@derive(Eq, Show, std.Json)
+pub struct SubmitReport {
+    pub session_id: u64,
+    pub outcome: SubmitOutcome,
+    pub state: SessionState,
+    pub authority_invoked: bool,
+    pub queued_messages: u64,
+}
+
+/// Result of one periodic sweep.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct TickReport {
+    pub now_ms: u64,
+    pub handshake_timeouts: u64,
+    pub idle_expired: u64,
+    pub drained_closed: u64,
+    pub heartbeats_sent: u64,
+    pub remaining: u64,
+}
+
+/// Outcome of enqueueing an outbound server record.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum EnqueueStatus {
+    Queued
+    Coalesced
+    TelemetryDropped
+    DurableOverflow
+    InvalidMessage
+    Closed
+    UnknownSession
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct EnqueueReport {
+    pub session_id: u64,
+    pub status: EnqueueStatus,
+    pub state: SessionState,
+    pub queued_messages: u64,
+    pub queued_bytes: u64,
+}
+
+/// Outcome of explicitly disconnecting one session.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct DisconnectReport {
+    pub session_id: u64,
+    pub closed: bool,
+    pub state: SessionState,
+    pub reason: CloseReason,
+}

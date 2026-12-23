@@ -1,0 +1,999 @@
+namespace freemix.capture_node
+
+// Capture node command-line parser (ported from
+// apps/freemix-capture-node/src/args.rs, extended with capture-node serving
+// options: camera selectors, input format/fps, audio device mapping, protocol,
+// broker listen/connect address, and deterministic simulation flags).
+
+pub const VERSION: str = "0.1.0"
+pub const DEFAULT_MAX_PUBLICATIONS: u64 = 32
+pub const DEFAULT_INITIAL_BACKOFF_MS: u64 = 250
+pub const DEFAULT_MAX_BACKOFF_MS: u64 = 10_000
+pub const DEFAULT_CAMERA_SMOKE_FRAMES: u64 = 30
+pub const MAX_CAMERA_SMOKE_FRAMES: u64 = 300
+pub const DEFAULT_CAMERA_SMOKE_TIMEOUT_MS: u64 = 10_000
+pub const MIN_CAMERA_SMOKE_TIMEOUT_MS: u64 = 1_000
+pub const MAX_CAMERA_SMOKE_TIMEOUT_MS: u64 = 60_000
+pub const DEFAULT_AUDIO_SMOKE_BLOCKS: u64 = 100
+pub const MAX_AUDIO_SMOKE_BLOCKS: u64 = 1_000
+pub const MAX_CAMERA_SELECTORS: u64 = 16
+pub const DEFAULT_NODE_NAME: str = "FreeMix Capture Node"
+pub const DEFAULT_AUDIO_CHANNELS: u64 = 2
+pub const DEFAULT_OUTPUT_FPS_NUM: u64 = 30
+pub const DEFAULT_OUTPUT_FPS_DEN: u64 = 1
+pub const DEFAULT_OUTPUT_WIDTH: u64 = 1920
+pub const DEFAULT_OUTPUT_HEIGHT: u64 = 1080
+pub const DEFAULT_BROKER_HOST: str = "127.0.0.1"
+pub const DEFAULT_BROKER_PORT: u16 = 9_000
+
+@derive(Eq, Show, std.Json)
+pub enum ArgsError {
+    MissingCommand
+    MissingOption { option: str }
+    MissingValue { field: str }
+    BlankValue { field: str }
+    DuplicateOption { option: str }
+    UnknownOption { option: str }
+    UnknownCommand { command: str }
+    InvalidNumber { field: str, value: str }
+    ValueOutOfRange { field: str, value: u64, minimum: u64, maximum: u64 }
+    PublicationLimit { value: u64, maximum: u64 }
+    InvalidBackoff { error: BackoffPolicyError }
+    UnexpectedArgument { argument: str }
+    InvalidValue { field: str, value: str, detail: str }
+}
+
+pub fn ArgsError.message(error: ArgsError) -> str {
+    match error {
+        .MissingCommand => "a command is required",
+        .MissingOption { option } => "required option ${option} is missing",
+        .MissingValue { field } => "missing value for ${field}",
+        .BlankValue { field } => "${field} must not be blank",
+        .DuplicateOption { option } => "option `${option}` was provided twice",
+        .UnknownOption { option } => "unknown option `${option}`",
+        .UnknownCommand { command } => "unknown command `${command}`",
+        .InvalidNumber { field, value } => "invalid ${field} value `${value}`",
+        .ValueOutOfRange { field, value, minimum, maximum } => "${field} value ${value} must be between ${minimum} and ${maximum}",
+        .PublicationLimit { value, maximum } => "publication limit ${value} must be between 1 and ${maximum}",
+        .InvalidBackoff { error } => error.message(),
+        .UnexpectedArgument { argument } => "unexpected argument `${argument}`",
+        .InvalidValue { field, value, detail } => "invalid ${field} value `${value}`: ${detail}",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CameraConfig {
+    pub request_permission: bool
+    pub helper: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CameraSmokeConfig {
+    pub source_index: u64
+    pub format_index: u64
+    pub frames: u64
+    pub timeout_ms: u64
+    pub helper: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AudioConfig {
+    pub request_permission: bool
+    pub helper: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AudioSmokeConfig {
+    pub stable_key: str
+    pub sample_rate: u32
+    pub channels: u8
+    pub blocks: u64
+    pub timeout_ms: u64
+    pub helper: Option<str>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OutputProtocol {
+    Omt
+    Hls
+    Rtmp
+    Srt
+}
+
+pub fn OutputProtocol.token(protocol: OutputProtocol) -> str {
+    match protocol {
+        .Omt => "omt"
+        .Hls => "hls"
+        .Rtmp => "rtmp"
+        .Srt => "srt"
+    }
+}
+
+pub fn OutputProtocol.parse(text: str) -> OutputProtocol fails { ArgsError } {
+    let trimmed = text.trim()
+    if trimmed == "omt" {
+        return OutputProtocol.Omt
+    }
+    if trimmed == "hls" {
+        return OutputProtocol.Hls
+    }
+    if trimmed == "rtmp" {
+        return OutputProtocol.Rtmp
+    }
+    if trimmed == "srt" {
+        return OutputProtocol.Srt
+    }
+    fail ArgsError.InvalidValue {
+        field: "--protocol",
+        value: text.clone(),
+        detail: "expected omt, hls, rtmp, or srt",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BrokerEndpoint {
+    pub host: str
+    pub port: u16
+}
+
+pub fn BrokerEndpoint.label(endpoint: BrokerEndpoint) -> str {
+    "${endpoint.host}:${endpoint.port}"
+}
+
+@derive(Eq, Show, std.Json)
+pub enum BrokerTransport {
+    Listen { endpoint: BrokerEndpoint }
+    Connect { endpoint: BrokerEndpoint }
+}
+
+pub fn BrokerTransport.default_connect() -> BrokerTransport {
+    BrokerTransport.Connect {
+        endpoint: BrokerEndpoint { host: DEFAULT_BROKER_HOST.clone(), port: DEFAULT_BROKER_PORT },
+    }
+}
+
+pub fn BrokerTransport.label(transport: BrokerTransport) -> str {
+    match transport {
+        .Listen { endpoint } => "listen:${endpoint.label()}",
+        .Connect { endpoint } => "connect:${endpoint.label()}",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ServeConfig {
+    pub session_id: str
+    pub endpoint: str
+    pub max_publications: u64
+    pub backoff: BackoffPolicy
+    pub node_id: str
+    pub node_name: str
+    pub cameras: Vec<CameraSelector>
+    pub format: Option<freemix.io.CaptureFormat>
+    pub fps: Option<freemix.types.FrameRate>
+    pub audio_input: Option<str>
+    pub audio_map: AudioMappingSpec
+    pub audio_channels: u64
+    pub audio_gain_millidb: i64
+    pub audio_mute: bool
+    pub protocol: OutputProtocol
+    pub broker: BrokerTransport
+    pub simulate: bool
+    pub demo: bool
+}
+
+pub fn ServeConfig.requested_target(config: ServeConfig) -> freemix.io.CaptureTarget {
+    match config.format {
+        .Some(format) => freemix.io.CaptureTarget {
+            width: format.width,
+            height: format.height,
+            rate: format.rate,
+        },
+        .None => {
+            let rate = match config.fps {
+                .Some(value) => value
+                .None => freemix.types.FrameRate {
+                    num: DEFAULT_OUTPUT_FPS_NUM,
+                    den: DEFAULT_OUTPUT_FPS_DEN,
+                },
+            }
+            freemix.io.CaptureTarget {
+                width: DEFAULT_OUTPUT_WIDTH,
+                height: DEFAULT_OUTPUT_HEIGHT,
+                rate,
+            }
+        }
+    }
+}
+
+pub fn ServeConfig.broker_connect(config: ServeConfig) -> BrokerTransport {
+    config.broker.clone()
+}
+
+pub fn ServeConfig.wants_simulation(config: ServeConfig) -> bool {
+    config.simulate || config.demo
+}
+
+@derive(Eq, Show, std.Json)
+pub enum Command {
+    Help
+    Version
+    Cameras(CameraConfig)
+    CameraSmoke(CameraSmokeConfig)
+    AudioInputs(AudioConfig)
+    AudioSmoke(AudioSmokeConfig)
+    Serve(ServeConfig)
+}
+
+pub fn help_text() -> str {
+    "freemix-capture-node - per-user-session capture broker
+
+Usage:
+  freemix-capture-node cameras [--request-permission] [--helper <PATH>]
+  freemix-capture-node camera-smoke --source-index <INDEX> [OPTIONS]
+  freemix-capture-node audio-inputs [--request-permission] [--helper <PATH>]
+  freemix-capture-node audio-smoke --stable-key <KEY> --sample-rate <HZ> --channels <COUNT> [OPTIONS]
+  freemix-capture-node serve --session-id <ID> --endpoint <ADDRESS> [OPTIONS]
+  freemix-capture-node help
+  freemix-capture-node version
+
+Camera options:
+  --request-permission           Explicitly request camera access interactively
+  --helper <PATH>                Packaged AVFoundation helper override
+
+Camera smoke options:
+  --source-index <INDEX>         Required index from the cameras report
+  --format-index <INDEX>         Advertised format index (default: 0)
+  --frames <COUNT>               Frames to acquire (default: 30, maximum: 300)
+  --timeout-ms <MS>              Frame deadline (default: 10000, range: 1000-60000)
+  --helper <PATH>                Packaged AVFoundation helper override
+
+Audio input options:
+  --request-permission           Explicitly request microphone access interactively
+  --helper <PATH>                Packaged AVFoundation helper override
+
+Audio smoke options:
+  --stable-key <KEY>             Required exact key from the audio-inputs report
+  --sample-rate <HZ>             Required exact advertised sample rate
+  --channels <COUNT>             Required exact advertised channel count
+  --blocks <COUNT>               Blocks to acquire (default: 100, maximum: 1000)
+  --timeout-ms <MS>              Block deadline (default: 10000, range: 1000-60000)
+  --helper <PATH>                Packaged AVFoundation helper override
+
+Serve options:
+  --session-id <ID>             Logged-in user-session identity
+  --endpoint <ADDRESS>          Authenticated local IPC endpoint
+  --max-publications <COUNT>    Publication limit (default: 32, maximum: 256)
+  --initial-backoff-ms <MS>     Initial reconnect delay (default: 250)
+  --max-backoff-ms <MS>         Maximum reconnect delay (default: 10000)
+  --node-id <ID>                Capture node identity (default: session id)
+  --node-name <NAME>            Capture node display name
+  --camera <SELECTOR>           Camera index, index:N, id:N, name:TEXT or key:KEY (repeatable)
+  --format <SPEC>               Input format WxH@NUM/DEN:PIXEL:SCAN (default: 1920x1080@30/1:yuyv:p)
+  --fps <RATE>                  Requested frame rate as NUM/DEN or integer
+  --audio-input <KEY>           Microphone stable key (or none)
+  --audio-map <SPEC>            direct, mono, stereo, swap or map:SRC>DST,...
+  --audio-channels <COUNT>      Output audio channels (default: 2, maximum: 32)
+  --audio-gain-millidb <DB>     Audio gain in millidB (range: -96000 to 12000)
+  --audio-mute                  Mute captured audio (emits configured silence fallback)
+  --protocol <NAME>             Output protocol: omt (default), hls, rtmp or srt
+  --broker-listen <HOST:PORT>   Listen for a broker connection
+  --broker-connect <HOST:PORT>  Connect to a broker (default: 127.0.0.1:9000)
+  --sim                         Run a deterministic simulated capture session
+  --demo                        Alias for --sim
+
+The built-in helper never prompts unless --request-permission is present on the
+matching discovery command. Smoke commands never request permission and are
+diagnostic-only. An overridden --helper is trusted application packaging. Serve
+models the broker session deterministically; --sim/--demo runs a bounded local
+simulation and prints a summary without opening hardware or sockets."
+}
+
+pub fn version_text() -> str {
+    "freemix-capture-node ${VERSION}"
+}
+
+pub fn parse_args(args: Vec<str>) -> Command fails { ArgsError } {
+    if args.len() == 0u64 {
+        fail ArgsError.MissingCommand
+    }
+    let command = args[0u64].clone()
+    let rest: Vec<str> = []
+    let i: u64 = 1u64
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1u64
+    }
+    if command == "help" || command == "--help" || command == "-h" {
+        reject_extra(rest)?
+        return Command.Help
+    }
+    if command == "version" || command == "--version" || command == "-V" {
+        reject_extra(rest)?
+        return Command.Version
+    }
+    if command == "cameras" {
+        return Command.Cameras(parse_cameras(rest)?)
+    }
+    if command == "camera-smoke" {
+        return Command.CameraSmoke(parse_camera_smoke(rest)?)
+    }
+    if command == "audio-inputs" {
+        return Command.AudioInputs(parse_audio_inputs(rest)?)
+    }
+    if command == "audio-smoke" {
+        return Command.AudioSmoke(parse_audio_smoke(rest)?)
+    }
+    if command == "serve" {
+        return Command.Serve(parse_serve(rest)?)
+    }
+    fail ArgsError.UnknownCommand { command }
+}
+
+priv fn reject_extra(args: Vec<str>) -> () fails { ArgsError } {
+    if args.len() > 0u64 {
+        fail ArgsError.UnexpectedArgument { argument: args[0u64].clone() }
+    }
+}
+
+priv fn split_option(raw: str) -> (str, Option<str>) {
+    let attempt = try std.text.split_once(raw, "=")
+    match attempt {
+        .Ok(pair) => (pair.before.clone(), .Some(pair.after.clone())),
+        .Err(_) => (raw.clone(), .None),
+    }
+}
+
+priv fn reject_inline(inline: Option<str>, option: str) -> () fails { ArgsError } {
+    match inline {
+        .Some(value) => fail ArgsError.InvalidValue {
+            field: option.clone(),
+            value: value.clone(),
+            detail: "option does not take a value",
+        },
+        .None => (),
+    }
+}
+
+priv fn duplicate(is_set: bool, option: str) -> () fails { ArgsError } {
+    if is_set {
+        fail ArgsError.DuplicateOption { option: option.clone() }
+    }
+}
+
+priv fn next_option_value(
+    args: Vec<str>,
+    at: u64,
+    inline: Option<str>,
+    field: str,
+    reject_dash: bool,
+) -> (str, u64) fails { ArgsError } {
+    match inline {
+        .Some(value) => {
+            if cn_is_blank(value) {
+                fail ArgsError.BlankValue { field: field.clone() }
+            }
+            if reject_dash && value.starts_with("-") {
+                fail ArgsError.MissingValue { field: field.clone() }
+            }
+            (value.clone(), at + 1u64)
+        }
+        .None => {
+            if at + 1u64 >= args.len() {
+                fail ArgsError.MissingValue { field: field.clone() }
+            }
+            let value = args[at + 1u64].clone()
+            if cn_is_blank(value) {
+                fail ArgsError.BlankValue { field: field.clone() }
+            }
+            if reject_dash && value.starts_with("-") {
+                fail ArgsError.MissingValue { field: field.clone() }
+            }
+            (value, at + 2u64)
+        }
+    }
+}
+
+priv fn parse_number_u64(value: str, field: str) -> u64 fails { ArgsError } {
+    match cn_parse_u64(value) {
+        .Some(number) => number,
+        .None => fail ArgsError.InvalidNumber { field: field.clone(), value: value.clone() },
+    }
+}
+
+priv fn parse_bounded_u64(value: str, field: str, minimum: u64, maximum: u64) -> u64 fails { ArgsError } {
+    let number = parse_number_u64(value, field)?
+    if number < minimum || number > maximum {
+        fail ArgsError.ValueOutOfRange { field: field.clone(), value: number, minimum, maximum }
+    }
+    number
+}
+
+priv fn parse_fps_spec(value: str) -> freemix.types.FrameRate fails { ArgsError } {
+    let trimmed = value.trim()
+    let num_text: str = trimmed.clone()
+    let den_text: str = "1".clone()
+    match (try std.text.split_once(trimmed, "/")) {
+        .Ok(pair) => {
+            num_text = pair.before.trim().clone()
+            den_text = pair.after.trim().clone()
+        }
+        .Err(_) => ()
+    }
+    let num = parse_number_u64(num_text, "frame rate")?
+    let den = parse_number_u64(den_text, "frame rate")?
+    if num == 0u64 || den == 0u64 {
+        fail ArgsError.InvalidValue {
+            field: "frame rate",
+            value: value.clone(),
+            detail: "numerator and denominator must be nonzero",
+        }
+    }
+    let limit = std.u64.saturating_mul(240u64, den)
+    if num > limit {
+        fail ArgsError.InvalidValue {
+            field: "frame rate",
+            value: value.clone(),
+            detail: "frame rate must not exceed 240 fps",
+        }
+    }
+    match (try freemix.types.FrameRate.make(num, den)) {
+        .Ok(rate) => rate,
+        .Err(_) => fail ArgsError.InvalidValue {
+            field: "frame rate",
+            value: value.clone(),
+            detail: "invalid frame rate",
+        },
+    }
+}
+
+priv fn parse_format_spec(value: str) -> freemix.io.CaptureFormat fails { ArgsError } {
+    let trimmed = value.trim()
+    if trimmed.len() == 0u64 {
+        fail ArgsError.BlankValue { field: "input format" }
+    }
+    let token_attempt = try freemix.io.CaptureFormat.from_token(trimmed)
+    match token_attempt {
+        .Ok(format) => return format,
+        .Err(_) => (),
+    }
+    let parts = trimmed.split(":")
+    if parts.len() < 1u64 || parts.len() > 3u64 {
+        fail ArgsError.InvalidValue {
+            field: "input format",
+            value: value.clone(),
+            detail: "expected WxH[@NUM[/DEN]][:PIXEL[:SCAN]]",
+        }
+    }
+    let mode_text = parts[0u64].clone()
+    let size_text: str = mode_text.trim().clone()
+    let rate_text: Option<str> = .None
+    match (try std.text.split_once(mode_text, "@")) {
+        .Ok(pair) => {
+            size_text = pair.before.trim().clone()
+            rate_text = .Some(pair.after.trim().clone())
+        }
+        .Err(_) => ()
+    }
+    let .Ok(pair) = (try std.text.split_once(size_text, "x")) else {
+        fail ArgsError.InvalidValue {
+            field: "input format",
+            value: value.clone(),
+            detail: "expected WIDTHxHEIGHT",
+        }
+    }
+    let width = parse_number_u64(pair.before.trim(), "input format width")?
+    let height = parse_number_u64(pair.after.trim(), "input format height")?
+    let rate = match rate_text {
+        .Some(text) => parse_fps_spec(text)?
+        .None => freemix.types.FrameRate { num: 30u64, den: 1u64 },
+    }
+    let pixel = if parts.len() >= 2u64 && parts[1u64].len() > 0u64 {
+        match freemix.io.CapturePixelFormat.from_token(parts[1u64]) {
+            .Some(value) => value,
+            .None => fail ArgsError.InvalidValue {
+                field: "input format pixel",
+                value: parts[1u64].clone(),
+                detail: "expected yuyv, nv12, or mjpeg",
+            },
+        }
+    } else {
+        freemix.io.CapturePixelFormat.Yuyv
+    }
+    let scan = if parts.len() >= 3u64 && parts[2u64].len() > 0u64 {
+        match freemix.io.CaptureScan.from_token(parts[2u64]) {
+            .Some(value) => value,
+            .None => fail ArgsError.InvalidValue {
+                field: "input format scan",
+                value: parts[2u64].clone(),
+                detail: "expected p, tff, or bff",
+            },
+        }
+    } else {
+        freemix.io.CaptureScan.Progressive
+    }
+    let format = freemix.io.CaptureFormat { width, height, rate, pixel_format: pixel, scan }
+    match (try format.validate()) {
+        .Ok(()) => format,
+        .Err(error) => fail ArgsError.InvalidValue {
+            field: "input format",
+            value: value.clone(),
+            detail: std.text.show(error),
+        },
+    }
+}
+
+priv fn parse_selector(value: str) -> CameraSelector fails { ArgsError } {
+    match (try CameraSelector.parse(value)) {
+        .Ok(selector) => selector,
+        .Err(error) => fail ArgsError.InvalidValue {
+            field: "camera selector",
+            value: value.clone(),
+            detail: error.message,
+        },
+    }
+}
+
+priv fn parse_broker_endpoint(value: str, option: str) -> BrokerEndpoint fails { ArgsError } {
+    let trimmed = value.trim()
+    let attempt = try std.text.split_once(trimmed, ":")
+    let .Ok(pair) = attempt else {
+        fail ArgsError.InvalidValue {
+            field: option.clone(),
+            value: value.clone(),
+            detail: "expected HOST:PORT",
+        }
+    }
+    let host = pair.before.trim()
+    if host.len() == 0u64 {
+        fail ArgsError.InvalidValue {
+            field: option.clone(),
+            value: value.clone(),
+            detail: "broker host must not be blank",
+        }
+    }
+    let port_value = parse_number_u64(pair.after.trim(), "broker port")?
+    if port_value < 1u64 || port_value > 65_535u64 {
+        fail ArgsError.InvalidValue {
+            field: option.clone(),
+            value: value.clone(),
+            detail: "broker port must be between 1 and 65535",
+        }
+    }
+    BrokerEndpoint { host: host.clone(), port: port_value.to_u16() }
+}
+
+pub fn parse_cameras(args: Vec<str>) -> CameraConfig fails { ArgsError } {
+    let request_permission = false
+    let helper: Option<str> = .None
+    let at: u64 = 0u64
+    while at < args.len() {
+        let raw = args[at].clone()
+        let (option, inline) = split_option(raw)
+        match option {
+            "--request-permission" => {
+                reject_inline(inline, "--request-permission")?
+                duplicate(request_permission, "--request-permission")?
+                request_permission = true
+                at += 1u64
+            }
+            "--helper" => {
+                duplicate(helper.is_some(), "--helper")?
+                let (value, next) = next_option_value(args, at, inline, "camera helper path", true)?
+                helper = .Some(value)
+                at = next
+            }
+            _ if option.starts_with("-") => fail ArgsError.UnknownOption { option },
+            _ => fail ArgsError.UnexpectedArgument { argument: option },
+        }
+    }
+    CameraConfig { request_permission, helper }
+}
+
+pub fn parse_camera_smoke(args: Vec<str>) -> CameraSmokeConfig fails { ArgsError } {
+    let source_index: Option<u64> = .None
+    let format_index: Option<u64> = .None
+    let frames: Option<u64> = .None
+    let timeout_ms: Option<u64> = .None
+    let helper: Option<str> = .None
+    let at: u64 = 0u64
+    while at < args.len() {
+        let raw = args[at].clone()
+        let (option, inline) = split_option(raw)
+        match option {
+            "--source-index" => {
+                duplicate(source_index.is_some(), "--source-index")?
+                let (value, next) = next_option_value(args, at, inline, "camera source index", true)?
+                source_index = .Some(parse_number_u64(value, "camera source index")?)
+                at = next
+            }
+            "--format-index" => {
+                duplicate(format_index.is_some(), "--format-index")?
+                let (value, next) = next_option_value(args, at, inline, "camera format index", true)?
+                format_index = .Some(parse_number_u64(value, "camera format index")?)
+                at = next
+            }
+            "--frames" => {
+                duplicate(frames.is_some(), "--frames")?
+                let (value, next) = next_option_value(args, at, inline, "camera frame count", true)?
+                frames = .Some(parse_bounded_u64(value, "camera frame count", 1u64, MAX_CAMERA_SMOKE_FRAMES)?)
+                at = next
+            }
+            "--timeout-ms" => {
+                duplicate(timeout_ms.is_some(), "--timeout-ms")?
+                let (value, next) = next_option_value(args, at, inline, "camera timeout", true)?
+                timeout_ms = .Some(parse_bounded_u64(
+                    value,
+                    "camera timeout",
+                    MIN_CAMERA_SMOKE_TIMEOUT_MS,
+                    MAX_CAMERA_SMOKE_TIMEOUT_MS,
+                )?)
+                at = next
+            }
+            "--helper" => {
+                duplicate(helper.is_some(), "--helper")?
+                let (value, next) = next_option_value(args, at, inline, "camera helper path", true)?
+                helper = .Some(value)
+                at = next
+            }
+            _ if option.starts_with("-") => fail ArgsError.UnknownOption { option },
+            _ => fail ArgsError.UnexpectedArgument { argument: option },
+        }
+    }
+    let .Some(source) = source_index else {
+        fail ArgsError.MissingOption { option: "--source-index" }
+    }
+    CameraSmokeConfig {
+        source_index: source,
+        format_index: format_index ?? 0u64,
+        frames: frames ?? DEFAULT_CAMERA_SMOKE_FRAMES,
+        timeout_ms: timeout_ms ?? DEFAULT_CAMERA_SMOKE_TIMEOUT_MS,
+        helper,
+    }
+}
+
+pub fn parse_audio_inputs(args: Vec<str>) -> AudioConfig fails { ArgsError } {
+    let request_permission = false
+    let helper: Option<str> = .None
+    let at: u64 = 0u64
+    while at < args.len() {
+        let raw = args[at].clone()
+        let (option, inline) = split_option(raw)
+        match option {
+            "--request-permission" => {
+                reject_inline(inline, "--request-permission")?
+                duplicate(request_permission, "--request-permission")?
+                request_permission = true
+                at += 1u64
+            }
+            "--helper" => {
+                duplicate(helper.is_some(), "--helper")?
+                let (value, next) = next_option_value(args, at, inline, "audio helper path", true)?
+                helper = .Some(value)
+                at = next
+            }
+            _ if option.starts_with("-") => fail ArgsError.UnknownOption { option },
+            _ => fail ArgsError.UnexpectedArgument { argument: option },
+        }
+    }
+    AudioConfig { request_permission, helper }
+}
+
+pub fn parse_audio_smoke(args: Vec<str>) -> AudioSmokeConfig fails { ArgsError } {
+    let stable_key: Option<str> = .None
+    let sample_rate: Option<u32> = .None
+    let channels: Option<u8> = .None
+    let blocks: Option<u64> = .None
+    let timeout_ms: Option<u64> = .None
+    let helper: Option<str> = .None
+    let at: u64 = 0u64
+    while at < args.len() {
+        let raw = args[at].clone()
+        let (option, inline) = split_option(raw)
+        match option {
+            "--stable-key" => {
+                duplicate(stable_key.is_some(), "--stable-key")?
+                let (value, next) = next_option_value(args, at, inline, "audio stable key", true)?
+                stable_key = .Some(value)
+                at = next
+            }
+            "--sample-rate" => {
+                duplicate(sample_rate.is_some(), "--sample-rate")?
+                let (value, next) = next_option_value(args, at, inline, "audio sample rate", true)?
+                let rate = parse_number_u64(value, "audio sample rate")?
+                if rate > 4_294_967_295u64 {
+                    fail ArgsError.InvalidNumber { field: "audio sample rate", value: value.clone() }
+                }
+                sample_rate = .Some(rate.to_u32())
+                at = next
+            }
+            "--channels" => {
+                duplicate(channels.is_some(), "--channels")?
+                let (value, next) = next_option_value(args, at, inline, "audio channel count", true)?
+                let count = parse_number_u64(value, "audio channel count")?
+                if count > 255u64 {
+                    fail ArgsError.InvalidNumber { field: "audio channel count", value: value.clone() }
+                }
+                channels = .Some(count.to_u8())
+                at = next
+            }
+            "--blocks" => {
+                duplicate(blocks.is_some(), "--blocks")?
+                let (value, next) = next_option_value(args, at, inline, "audio block count", true)?
+                blocks = .Some(parse_bounded_u64(value, "audio block count", 1u64, MAX_AUDIO_SMOKE_BLOCKS)?)
+                at = next
+            }
+            "--timeout-ms" => {
+                duplicate(timeout_ms.is_some(), "--timeout-ms")?
+                let (value, next) = next_option_value(args, at, inline, "audio timeout", true)?
+                timeout_ms = .Some(parse_bounded_u64(
+                    value,
+                    "audio timeout",
+                    MIN_CAMERA_SMOKE_TIMEOUT_MS,
+                    MAX_CAMERA_SMOKE_TIMEOUT_MS,
+                )?)
+                at = next
+            }
+            "--helper" => {
+                duplicate(helper.is_some(), "--helper")?
+                let (value, next) = next_option_value(args, at, inline, "audio helper path", true)?
+                helper = .Some(value)
+                at = next
+            }
+            _ if option.starts_with("-") => fail ArgsError.UnknownOption { option },
+            _ => fail ArgsError.UnexpectedArgument { argument: option },
+        }
+    }
+    let .Some(key) = stable_key else {
+        fail ArgsError.MissingOption { option: "--stable-key" }
+    }
+    let .Some(rate) = sample_rate else {
+        fail ArgsError.MissingOption { option: "--sample-rate" }
+    }
+    let .Some(count) = channels else {
+        fail ArgsError.MissingOption { option: "--channels" }
+    }
+    AudioSmokeConfig {
+        stable_key: key,
+        sample_rate: rate,
+        channels: count,
+        blocks: blocks ?? DEFAULT_AUDIO_SMOKE_BLOCKS,
+        timeout_ms: timeout_ms ?? DEFAULT_CAMERA_SMOKE_TIMEOUT_MS,
+        helper,
+    }
+}
+
+pub fn parse_serve(args: Vec<str>) -> ServeConfig fails { ArgsError } {
+    let session_id: Option<str> = .None
+    let endpoint: Option<str> = .None
+    let node_id: Option<str> = .None
+    let node_name: Option<str> = .None
+    let max_publications: Option<u64> = .None
+    let initial_backoff_ms: Option<u64> = .None
+    let max_backoff_ms: Option<u64> = .None
+    let cameras: Vec<CameraSelector> = []
+    let format: Option<freemix.io.CaptureFormat> = .None
+    let fps: Option<freemix.types.FrameRate> = .None
+    let audio_input: Option<str> = .None
+    let audio_map: Option<AudioMappingSpec> = .None
+    let audio_channels: Option<u64> = .None
+    let audio_gain: Option<i64> = .None
+    let audio_mute = false
+    let protocol: Option<OutputProtocol> = .None
+    let broker_listen: Option<BrokerEndpoint> = .None
+    let broker_connect: Option<BrokerEndpoint> = .None
+    let simulate = false
+    let demo = false
+    let at: u64 = 0u64
+    while at < args.len() {
+        let raw = args[at].clone()
+        let (option, inline) = split_option(raw)
+        match option {
+            "--session-id" => {
+                duplicate(session_id.is_some(), "--session-id")?
+                let (value, next) = next_option_value(args, at, inline, "session id", false)?
+                session_id = .Some(value)
+                at = next
+            }
+            "--endpoint" => {
+                duplicate(endpoint.is_some(), "--endpoint")?
+                let (value, next) = next_option_value(args, at, inline, "endpoint", false)?
+                endpoint = .Some(value)
+                at = next
+            }
+            "--node-id" => {
+                duplicate(node_id.is_some(), "--node-id")?
+                let (value, next) = next_option_value(args, at, inline, "node id", false)?
+                node_id = .Some(value)
+                at = next
+            }
+            "--node-name" => {
+                duplicate(node_name.is_some(), "--node-name")?
+                let (value, next) = next_option_value(args, at, inline, "node name", false)?
+                node_name = .Some(value)
+                at = next
+            }
+            "--max-publications" => {
+                duplicate(max_publications.is_some(), "--max-publications")?
+                let (value, next) = next_option_value(args, at, inline, "maximum publications", false)?
+                max_publications = .Some(parse_number_u64(value, "maximum publications")?)
+                at = next
+            }
+            "--initial-backoff-ms" => {
+                duplicate(initial_backoff_ms.is_some(), "--initial-backoff-ms")?
+                let (value, next) = next_option_value(args, at, inline, "initial backoff", false)?
+                initial_backoff_ms = .Some(parse_number_u64(value, "initial backoff")?)
+                at = next
+            }
+            "--max-backoff-ms" => {
+                duplicate(max_backoff_ms.is_some(), "--max-backoff-ms")?
+                let (value, next) = next_option_value(args, at, inline, "maximum backoff", false)?
+                max_backoff_ms = .Some(parse_number_u64(value, "maximum backoff")?)
+                at = next
+            }
+            "--camera" => {
+                let (value, next) = next_option_value(args, at, inline, "camera selector", false)?
+                if cameras.len() >= MAX_CAMERA_SELECTORS {
+                    fail ArgsError.ValueOutOfRange {
+                        field: "camera selector count",
+                        value: cameras.len() + 1u64,
+                        minimum: 0u64,
+                        maximum: MAX_CAMERA_SELECTORS,
+                    }
+                }
+                cameras.push(parse_selector(value)?)
+                at = next
+            }
+            "--format" => {
+                duplicate(format.is_some(), "--format")?
+                let (value, next) = next_option_value(args, at, inline, "input format", false)?
+                format = .Some(parse_format_spec(value)?)
+                at = next
+            }
+            "--fps" => {
+                duplicate(fps.is_some(), "--fps")?
+                let (value, next) = next_option_value(args, at, inline, "frame rate", false)?
+                fps = .Some(parse_fps_spec(value)?)
+                at = next
+            }
+            "--audio-input" => {
+                duplicate(audio_input.is_some(), "--audio-input")?
+                let (value, next) = next_option_value(args, at, inline, "audio input", false)?
+                audio_input = .Some(value)
+                at = next
+            }
+            "--audio-map" => {
+                duplicate(audio_map.is_some(), "--audio-map")?
+                let (value, next) = next_option_value(args, at, inline, "audio mapping", false)?
+                audio_map = .Some(match (try AudioMappingSpec.parse(value)) {
+                    .Ok(spec) => spec,
+                    .Err(error) => fail ArgsError.InvalidValue {
+                        field: "audio mapping",
+                        value: value.clone(),
+                        detail: error.message,
+                    },
+                })
+                at = next
+            }
+            "--audio-channels" => {
+                duplicate(audio_channels.is_some(), "--audio-channels")?
+                let (value, next) = next_option_value(args, at, inline, "audio channel count", false)?
+                audio_channels = .Some(parse_bounded_u64(value, "audio channel count", 1u64, AUDIO_MAX_CHANNELS)?)
+                at = next
+            }
+            "--audio-gain-millidb" => {
+                duplicate(audio_gain.is_some(), "--audio-gain-millidb")?
+                let (value, next) = next_option_value(args, at, inline, "audio gain", false)?
+                let parsed = match cn_parse_i64(value) {
+                    .Some(number) => number
+                    .None => fail ArgsError.InvalidNumber { field: "audio gain", value: value.clone() },
+                }
+                if parsed < AUDIO_GAIN_MIN_MILLIDB || parsed > AUDIO_GAIN_MAX_MILLIDB {
+                    fail ArgsError.InvalidValue {
+                        field: "audio gain",
+                        value: value.clone(),
+                        detail: "must be between ${AUDIO_GAIN_MIN_MILLIDB} and ${AUDIO_GAIN_MAX_MILLIDB} millidB",
+                    }
+                }
+                audio_gain = .Some(parsed)
+                at = next
+            }
+            "--audio-mute" => {
+                reject_inline(inline, "--audio-mute")?
+                duplicate(audio_mute, "--audio-mute")?
+                audio_mute = true
+                at += 1u64
+            }
+            "--protocol" => {
+                duplicate(protocol.is_some(), "--protocol")?
+                let (value, next) = next_option_value(args, at, inline, "protocol", false)?
+                protocol = .Some(OutputProtocol.parse(value)?)
+                at = next
+            }
+            "--broker-listen" => {
+                duplicate(broker_listen.is_some(), "--broker-listen")?
+                let (value, next) = next_option_value(args, at, inline, "broker listen address", false)?
+                broker_listen = .Some(parse_broker_endpoint(value, "--broker-listen")?)
+                at = next
+            }
+            "--broker-connect" => {
+                duplicate(broker_connect.is_some(), "--broker-connect")?
+                let (value, next) = next_option_value(args, at, inline, "broker connect address", false)?
+                broker_connect = .Some(parse_broker_endpoint(value, "--broker-connect")?)
+                at = next
+            }
+            "--sim" => {
+                reject_inline(inline, "--sim")?
+                duplicate(simulate, "--sim")?
+                simulate = true
+                at += 1u64
+            }
+            "--demo" => {
+                reject_inline(inline, "--demo")?
+                duplicate(demo, "--demo")?
+                demo = true
+                at += 1u64
+            }
+            _ if option.starts_with("-") => fail ArgsError.UnknownOption { option },
+            _ => fail ArgsError.UnexpectedArgument { argument: option },
+        }
+    }
+    let max_pub = max_publications ?? DEFAULT_MAX_PUBLICATIONS
+    if max_pub < 1u64 || max_pub > MAX_PUBLICATIONS {
+        fail ArgsError.PublicationLimit { value: max_pub, maximum: MAX_PUBLICATIONS }
+    }
+    let backoff = match (try BackoffPolicy.new(
+        initial_backoff_ms ?? DEFAULT_INITIAL_BACKOFF_MS,
+        max_backoff_ms ?? DEFAULT_MAX_BACKOFF_MS,
+    )) {
+        .Ok(value) => value,
+        .Err(error) => fail ArgsError.InvalidBackoff { error },
+    }
+    let .Some(session) = session_id else {
+        fail ArgsError.MissingOption { option: "--session-id" }
+    }
+    let .Some(ep) = endpoint else {
+        fail ArgsError.MissingOption { option: "--endpoint" }
+    }
+    if broker_listen.is_some() && broker_connect.is_some() {
+        fail ArgsError.InvalidValue {
+            field: "--broker-listen",
+            value: broker_listen_value(broker_listen.clone()),
+            detail: "cannot be combined with --broker-connect",
+        }
+    }
+    let broker = match broker_listen {
+        .Some(endpoint_value) => BrokerTransport.Listen { endpoint: endpoint_value }
+        .None => match broker_connect {
+            .Some(endpoint_value) => BrokerTransport.Connect { endpoint: endpoint_value }
+            .None => BrokerTransport.default_connect()
+        }
+    }
+    let node = node_id ?? session.clone()
+    ServeConfig {
+        session_id: session,
+        endpoint: ep,
+        max_publications: max_pub,
+        backoff,
+        node_id: node,
+        node_name: node_name ?? DEFAULT_NODE_NAME.clone(),
+        cameras,
+        format,
+        fps,
+        audio_input,
+        audio_map: audio_map ?? AudioMappingSpec.Direct,
+        audio_channels: audio_channels ?? DEFAULT_AUDIO_CHANNELS,
+        audio_gain_millidb: audio_gain ?? 0i64,
+        audio_mute,
+        protocol: protocol ?? OutputProtocol.Omt,
+        broker,
+        simulate,
+        demo,
+    }
+}
+
+priv fn broker_listen_value(endpoint: Option<BrokerEndpoint>) -> str {
+    match endpoint {
+        .Some(value) => value.label()
+        .None => ""
+    }
+}

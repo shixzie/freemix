@@ -1,0 +1,349 @@
+namespace freemix.titles
+
+/// Deepest undo history an editor may keep.
+pub const MAX_UNDO_DEPTH: u64 = 128
+/// Undo depth used by `TitleEditor.new`.
+pub const DEFAULT_UNDO_DEPTH: u64 = 64
+
+/// One atomic designer command.
+@derive(Eq, Show, std.Json)
+pub enum TitleEdit {
+    AddElement { element: Element }
+    RemoveElement { id: ElementId }
+    UpdateElement { element: Element }
+    MoveElement { id: ElementId, x: i32, y: i32 }
+    ResizeElement { id: ElementId, width: u32, height: u32 }
+    ReorderElement { id: ElementId, z_index: i32 }
+    SetElementVisible { id: ElementId, visible: bool }
+    SetElementOpacity { id: ElementId, opacity: u8 }
+    AddField { field: FieldDefinition }
+    RemoveField { id: FieldId }
+    UpdateField { field: FieldDefinition }
+    DuplicateElement { source: ElementId, new_id: ElementId }
+    DuplicateField { source: FieldId, new_id: FieldId, new_name: str }
+    SetCanvas { width: u32, height: u32 }
+    SetAnimation { animation: TitleAnimation }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum EditError {
+    InvalidTemplate { errors: Vec<ValidationError> }
+    UnknownElement(ElementId)
+    DuplicateElement(ElementId)
+    UnknownField(FieldId)
+    DuplicateField(FieldId)
+    NothingToUndo
+    NothingToRedo
+    RevisionExhausted
+}
+
+fn element_index(template: TitleTemplate, id: ElementId) -> Option<u64> {
+    let index: u64 = 0
+    for element in template.elements {
+        if element.id == id { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+fn field_index(template: TitleTemplate, id: FieldId) -> Option<u64> {
+    let index: u64 = 0
+    for field in template.fields {
+        if field.id == id { return .Some(index) }
+        index += 1
+    }
+    .None
+}
+
+fn remove_element(mut template: TitleTemplate, id: ElementId) -> () fails { EditError } {
+    match element_index(template, id) {
+        .None => fail EditError.UnknownElement(id)
+        .Some(_) => {}
+    }
+    let kept: Vec<Element> = []
+    for element in template.elements {
+        if element.id != id { kept.push(element.clone()) }
+    }
+    template.elements = kept
+    let kept_tracks: Vec<AnimationTrack> = []
+    for track in template.animation.tracks {
+        if track.element != id { kept_tracks.push(track.clone()) }
+    }
+    template.animation.tracks = kept_tracks
+}
+
+fn remove_field(mut template: TitleTemplate, id: FieldId) -> () fails { EditError } {
+    match field_index(template, id) {
+        .None => fail EditError.UnknownField(id)
+        .Some(_) => {}
+    }
+    let kept: Vec<FieldDefinition> = []
+    for field in template.fields {
+        if field.id != id { kept.push(field.clone()) }
+    }
+    template.fields = kept
+}
+
+fn apply_edit(mut doc: TitleTemplate, edit: TitleEdit) -> () fails { EditError } {
+    match edit {
+        .AddElement { element } => {
+            match element_index(doc, element.id) {
+                .Some(_) => fail EditError.DuplicateElement(element.id)
+                .None => {}
+            }
+            doc.elements.push(element.clone())
+        }
+        .RemoveElement { id } => remove_element(mut doc, id)?
+        .UpdateElement { element } => {
+            let index = match element_index(doc, element.id) {
+                .Some(i) => i
+                .None => fail EditError.UnknownElement(element.id)
+            }
+            doc.elements[index] = element.clone()
+        }
+        .MoveElement { id, x, y } => {
+            let index = match element_index(doc, id) {
+                .Some(i) => i
+                .None => fail EditError.UnknownElement(id)
+            }
+            doc.elements[index].bounds.x = x
+            doc.elements[index].bounds.y = y
+        }
+        .ResizeElement { id, width, height } => {
+            let index = match element_index(doc, id) {
+                .Some(i) => i
+                .None => fail EditError.UnknownElement(id)
+            }
+            doc.elements[index].bounds.width = width
+            doc.elements[index].bounds.height = height
+        }
+        .ReorderElement { id, z_index } => {
+            let index = match element_index(doc, id) {
+                .Some(i) => i
+                .None => fail EditError.UnknownElement(id)
+            }
+            doc.elements[index].z_index = z_index
+        }
+        .SetElementVisible { id, visible } => {
+            let index = match element_index(doc, id) {
+                .Some(i) => i
+                .None => fail EditError.UnknownElement(id)
+            }
+            doc.elements[index].visible = visible
+        }
+        .SetElementOpacity { id, opacity } => {
+            let index = match element_index(doc, id) {
+                .Some(i) => i
+                .None => fail EditError.UnknownElement(id)
+            }
+            doc.elements[index].opacity = opacity
+        }
+        .AddField { field } => {
+            match field_index(doc, field.id) {
+                .Some(_) => fail EditError.DuplicateField(field.id)
+                .None => {}
+            }
+            doc.fields.push(field.clone())
+        }
+        .RemoveField { id } => remove_field(mut doc, id)?
+        .UpdateField { field } => {
+            let index = match field_index(doc, field.id) {
+                .Some(i) => i
+                .None => fail EditError.UnknownField(field.id)
+            }
+            doc.fields[index] = field.clone()
+        }
+        .DuplicateElement { source, new_id } => {
+            let source_element = match element_index(doc, source) {
+                .Some(i) => doc.elements[i].clone()
+                .None => fail EditError.UnknownElement(source)
+            }
+            match element_index(doc, new_id) {
+                .Some(_) => fail EditError.DuplicateElement(new_id)
+                .None => {}
+            }
+            let copy = Element {
+                id: new_id,
+                name: "${source_element.name} copy",
+                z_index: source_element.z_index.saturating_add(1),
+                ..source_element
+            }
+            doc.elements.push(copy)
+        }
+        .DuplicateField { source, new_id, new_name } => {
+            let source_field = match field_index(doc, source) {
+                .Some(i) => doc.fields[i].clone()
+                .None => fail EditError.UnknownField(source)
+            }
+            match field_index(doc, new_id) {
+                .Some(_) => fail EditError.DuplicateField(new_id)
+                .None => {}
+            }
+            let copy = FieldDefinition {
+                id: new_id,
+                name: new_name.clone(),
+                ..source_field
+            }
+            doc.fields.push(copy)
+        }
+        .SetCanvas { width, height } => {
+            doc.width = width
+            doc.height = height
+        }
+        .SetAnimation { animation } => {
+            doc.animation = animation.clone()
+        }
+    }
+}
+
+/// A template under edit with bounded undo/redo snapshots. Each `apply` is
+/// one undo step; `apply_batch` coalesces its edits into one step. A refused
+/// edit leaves the document, history, and revision untouched.
+@derive(Eq, Show, std.Json)
+pub struct TitleEditor {
+    pub document: TitleTemplate
+    pub undo: Vec<TitleTemplate>
+    pub redo: Vec<TitleTemplate>
+    pub depth: u64
+    pub revision: u64
+}
+
+pub fn TitleEditor.new(template: TitleTemplate) -> TitleEditor fails { EditError } {
+    TitleEditor.with_undo_depth(template, DEFAULT_UNDO_DEPTH)?
+}
+
+pub fn TitleEditor.with_undo_depth(
+    template: TitleTemplate,
+    depth: u64,
+) -> TitleEditor fails { EditError } {
+    let errors = validate_template_structure(template)
+    if errors.len() > 0 {
+        fail EditError.InvalidTemplate { errors }
+    }
+    let clamped = std.num.min(depth, MAX_UNDO_DEPTH)
+    TitleEditor {
+        document: template.clone(),
+        undo: [],
+        redo: [],
+        depth: clamped,
+        revision: 0,
+    }
+}
+
+pub fn TitleEditor.document(editor: TitleEditor) -> TitleTemplate {
+    editor.document.clone()
+}
+
+pub fn TitleEditor.revision(editor: TitleEditor) -> u64 { editor.revision }
+pub fn TitleEditor.undo_len(editor: TitleEditor) -> u64 { editor.undo.len() }
+pub fn TitleEditor.redo_len(editor: TitleEditor) -> u64 { editor.redo.len() }
+pub fn TitleEditor.can_undo(editor: TitleEditor) -> bool { editor.undo.len() > 0 }
+pub fn TitleEditor.can_redo(editor: TitleEditor) -> bool { editor.redo.len() > 0 }
+
+fn push_undo(mut editor: TitleEditor, snapshot: TitleTemplate) {
+    if editor.depth == 0 { return }
+    if editor.undo.len() >= editor.depth {
+        let rest = editor.undo.slice(1, editor.undo.len())
+        editor.undo = rest
+    }
+    editor.undo.push(snapshot.clone())
+}
+
+/// Applies one edit atomically and clears the redo stack.
+pub fn TitleEditor.apply(mut editor: TitleEditor, edit: TitleEdit) -> u64 fails { EditError } {
+    if editor.revision == U64_MAX { fail EditError.RevisionExhausted }
+    let revision = editor.revision + 1
+    let candidate = editor.document.clone()
+    apply_edit(mut candidate, edit)?
+    let errors = validate_template_structure(candidate)
+    if errors.len() > 0 {
+        fail EditError.InvalidTemplate { errors }
+    }
+    let previous = editor.document.clone()
+    editor.document = candidate
+    push_undo(mut editor, previous)
+    editor.redo.clear()
+    editor.revision = revision
+    revision
+}
+
+/// Applies several edits as one atomic history step (coalescing).
+pub fn TitleEditor.apply_batch(
+    mut editor: TitleEditor,
+    edits: [TitleEdit],
+) -> u64 fails { EditError } {
+    if editor.revision == U64_MAX { fail EditError.RevisionExhausted }
+    let revision = editor.revision + 1
+    let candidate = editor.document.clone()
+    for edit in edits {
+        apply_edit(mut candidate, edit.clone())?
+    }
+    let errors = validate_template_structure(candidate)
+    if errors.len() > 0 {
+        fail EditError.InvalidTemplate { errors }
+    }
+    let previous = editor.document.clone()
+    editor.document = candidate
+    push_undo(mut editor, previous)
+    editor.redo.clear()
+    editor.revision = revision
+    revision
+}
+
+/// Restores the document before the last applied edit.
+pub fn TitleEditor.undo(mut editor: TitleEditor) -> u64 fails { EditError } {
+    if editor.revision == U64_MAX { fail EditError.RevisionExhausted }
+    let revision = editor.revision + 1
+    if editor.undo.len() == 0 { fail EditError.NothingToUndo }
+    let popped: Option<TitleTemplate> = try { .Some(editor.undo.pop()?) } catch { _ => .None }
+    let previous = match popped {
+        .Some(t) => t
+        .None => fail EditError.NothingToUndo
+    }
+    let current = editor.document.clone()
+    editor.document = previous
+    editor.redo.push(current)
+    editor.revision = revision
+    revision
+}
+
+/// Re-applies the edit most recently undone.
+pub fn TitleEditor.redo(mut editor: TitleEditor) -> u64 fails { EditError } {
+    if editor.revision == U64_MAX { fail EditError.RevisionExhausted }
+    let revision = editor.revision + 1
+    if editor.redo.len() == 0 { fail EditError.NothingToRedo }
+    let popped: Option<TitleTemplate> = try { .Some(editor.redo.pop()?) } catch { _ => .None }
+    let next = match popped {
+        .Some(t) => t
+        .None => fail EditError.NothingToRedo
+    }
+    let current = editor.document.clone()
+    editor.document = next
+    push_undo(mut editor, current)
+    editor.revision = revision
+    revision
+}
+
+/// Convenience: replace an element by id with an edited copy.
+pub fn TitleEditor.update_element(mut editor: TitleEditor, element: Element) -> u64 fails { EditError } {
+    editor.apply(TitleEdit.UpdateElement { element: element.clone() })?
+}
+
+/// Convenience: duplicate an element with a caller-supplied fresh id.
+pub fn TitleEditor.duplicate_element(
+    mut editor: TitleEditor,
+    source: ElementId,
+    new_id: ElementId,
+) -> u64 fails { EditError } {
+    editor.apply(TitleEdit.DuplicateElement { source, new_id })?
+}
+
+/// Convenience: duplicate a field with a caller-supplied fresh id and name.
+pub fn TitleEditor.duplicate_field(
+    mut editor: TitleEditor,
+    source: FieldId,
+    new_id: FieldId,
+    new_name: str,
+) -> u64 fails { EditError } {
+    editor.apply(TitleEdit.DuplicateField { source, new_id, new_name: new_name.clone() })?
+}

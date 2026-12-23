@@ -1,0 +1,325 @@
+namespace freemix.audio
+
+/// Number of mix buses: Master plus aux A-G.
+pub const BUS_COUNT: u64 = 8
+/// Auxiliary bus count (A-G).
+pub const AUX_BUS_COUNT: u64 = 7
+/// Maximum strips in one mixer.
+pub const MAX_STRIPS: u64 = 64
+/// Maximum group-bus membership count.
+pub const MAX_GROUPS: u64 = 16
+/// Maximum routed destinations.
+pub const MAX_DESTINATIONS: u64 = 32
+/// Maximum AFV gain groups (1-based ids 1..=8).
+pub const MAX_AFV_GROUPS: u64 = 8
+/// Engine render rate.
+pub const ENGINE_SAMPLE_RATE_HZ: u64 = 48_000
+/// Minimum supported sample rate.
+pub const MIN_SAMPLE_RATE_HZ: u64 = 8_000
+/// Maximum supported sample rate.
+pub const MAX_SAMPLE_RATE_HZ: u64 = 192_000
+/// Largest block in frames accepted by the mixer.
+pub const MAX_BLOCK_FRAMES: u64 = 65_536
+/// Largest absolute input sample accepted (+60 dBFS).
+pub const MAX_INPUT_MAGNITUDE: f32 = 1024.0
+/// Minimum gain in milli-dB (silence floor).
+pub const MIN_GAIN_MILLIDB: i64 = -96_000
+/// Maximum gain in milli-dB (+12 dB).
+pub const MAX_GAIN_MILLIDB: i64 = 12_000
+/// Linear maximum gain (+12 dB).
+pub const MAX_GAIN_LINEAR: f32 = 3.981_071_7
+/// Linear minimum gain (-96 dB).
+pub const MIN_GAIN_LINEAR: f32 = 0.000_015_848_93
+/// Unity gain in milli-dB.
+pub const UNITY_MILLIDB: i64 = 0
+/// Fixed monitor dim attenuation in milli-dB.
+pub const MONITOR_DIM_MILLIDB: i64 = -20_000
+
+/// Refined pan/balance position in thousandths, -1000 (left) ..= 1000 (right).
+pub type PanMilli = i64 where self >= -1_000 && self <= 1_000
+
+/// Refined meter decay per block in millionths (0..=1_000_000).
+pub type MeterDecay = i64 where self >= 0 && self <= 1_000_000
+
+/// Refined bus index 0..=7.
+pub type BusIndex = u64 where self < 8
+
+/// One of the eight mix buses. Master is index 0, aux A-G are 1..=7.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum MixBus {
+    Master
+    A
+    B
+    C
+    D
+    E
+    F
+    G
+}
+
+pub fn MixBus.index(b: MixBus) -> u64 {
+    match b {
+        .Master => 0
+        .A => 1
+        .B => 2
+        .C => 3
+        .D => 4
+        .E => 5
+        .F => 6
+        .G => 7
+    }
+}
+
+pub fn MixBus.from_index(i: u64) -> MixBus {
+    match i {
+        0 => .Master
+        1 => .A
+        2 => .B
+        3 => .C
+        4 => .D
+        5 => .E
+        6 => .F
+        _ => .G
+    }
+}
+
+pub fn MixBus.label(b: MixBus) -> str {
+    match b {
+        .Master => "Master"
+        .A => "A"
+        .B => "B"
+        .C => "C"
+        .D => "D"
+        .E => "E"
+        .F => "F"
+        .G => "G"
+    }
+}
+
+pub fn MixBus.is_master(b: MixBus) -> bool {
+    b is .Master
+}
+
+pub fn MixBus.is_aux(b: MixBus) -> bool {
+    !(b is .Master)
+}
+
+/// Where an aux send taps the strip: before or after its fader.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SendTap {
+    PreFader
+    PostFader
+}
+
+/// How a soloed strip is heard (matches FreeMix AU-001).
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SoloMode {
+    InPlace
+    Pfl
+    Afl
+}
+
+pub fn SoloMode.listens(m: SoloMode) -> bool {
+    match m {
+        .InPlace => false
+        .Pfl => true
+        .Afl => true
+    }
+}
+
+/// One strip-to-bus send configuration.
+@derive(Copy, Eq, Show, std.Json)
+pub struct StripSend {
+    pub enabled: bool
+    pub level_millidb: i64
+    pub tap: SendTap
+}
+
+pub const SEND_DISABLED: StripSend = StripSend {
+    enabled: false,
+    level_millidb: 0,
+    tap: .PostFader,
+}
+
+pub const SEND_UNITY: StripSend = StripSend {
+    enabled: true,
+    level_millidb: 0,
+    tap: .PostFader,
+}
+
+/// AFV (audio-follow-video) gain group state.
+@derive(Copy, Eq, Show, std.Json)
+pub struct AfvGroup {
+    pub video_present: bool
+    pub gain_millidb: i64
+}
+
+/// A channel strip's control state.
+@derive(Copy, Eq, Show)
+pub struct Strip {
+    pub id: u64
+    pub gain_millidb: i64
+    pub pan_milli: i64
+    pub balance_milli: i64
+    pub muted: bool
+    pub solo: bool
+    pub solo_safe: bool
+    pub monitor_solo: bool
+    pub follow_video: bool
+    pub afv_group: u64
+    pub group_id: u64
+    pub sends: [StripSend; 8]
+}
+
+/// A mixer group: carries no audio of its own, scales/mutes/solos member strips.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MixGroup {
+    pub id: u64
+    pub gain_millidb: i64
+    pub muted: bool
+    pub solo: bool
+}
+
+/// A mix bus fader/mute state.
+@derive(Copy, Eq, Show, std.Json)
+pub struct BusState {
+    pub gain_millidb: i64
+    pub muted: bool
+}
+
+/// Opaque typed destination identity (no I/O is performed for any kind).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum DestinationKind {
+    Device(u32)
+    Network(u32)
+    Record(u32)
+}
+
+/// One routed bus destination, optionally a mix-minus of one strip.
+@derive(Copy, Eq, Show, std.Json)
+pub struct BusDestination {
+    pub destination: DestinationKind
+    pub bus: MixBus
+    pub mix_minus: Option<u64>
+}
+
+/// Errors returned by mixer configuration and rendering.
+@derive(Eq, Show)
+pub enum AudioMixError {
+    InvalidId { value: u64 }
+    InvalidSampleRate { hz: u64 }
+    InvalidGain { millidb: i64 }
+    InvalidPan { milli: i64 }
+    StripLimit { maximum: u64 }
+    GroupLimit { maximum: u64 }
+    AfvGroupOutOfRange { group: u64 }
+    DuplicateStrip { id: u64 }
+    UnknownStrip { id: u64 }
+    UnknownGroup { id: u64 }
+    DestinationLimit { maximum: u64 }
+    DuplicateDestination { id: DestinationKind }
+    UnknownDestination { id: DestinationKind }
+    StripInUse { strip: u64, destination: DestinationKind }
+    SelfFeedback { bus: MixBus }
+    BlockFramesOutOfRange { frames: u64, maximum: u64 }
+    InputLengthMismatch { expected: u64, actual: u64 }
+    OutputLengthMismatch { what: str, expected: u64, actual: u64 }
+    NonFiniteInput { sample: u64 }
+    InputOutOfRange { sample: u64 }
+    InvalidDecay { value: i64 }
+    InvalidThreshold { value: i64 }
+    InvalidRamp { detail: str }
+}
+
+/// Clamp a gain to the valid milli-dB range.
+pub fn clamp_gain_millidb(millidb: i64) -> i64 {
+    if millidb < MIN_GAIN_MILLIDB { MIN_GAIN_MILLIDB } else if millidb > MAX_GAIN_MILLIDB { MAX_GAIN_MILLIDB } else { millidb }
+}
+
+/// Clamp a pan/balance position to -1000..=1000.
+pub fn clamp_pan_milli(milli: i64) -> i64 {
+    if milli < -1_000 { -1_000 } else if milli > 1_000 { 1_000 } else { milli }
+}
+
+/// Convert milli-dB to linear gain (clamped to the legal range).
+pub fn db_to_linear(millidb: i64) -> f32 {
+    let g = clamp_gain_millidb(millidb)
+    if g <= MIN_GAIN_MILLIDB { return 0.0 }
+    let db = g.to_f32() / 1_000.0
+    std.f32.pow(10.0, db / 20.0)
+}
+
+/// Convert linear gain to milli-dB, floored at -96000 (silence).
+pub fn linear_to_db_millidb(linear: f32) -> i64 {
+    if linear <= 0.0 { return MIN_GAIN_MILLIDB }
+    let db = 20.0 * std.f32.log10(linear)
+    let milli = (db * 1_000.0).to_i64()
+    clamp_gain_millidb(milli)
+}
+
+/// Balanced pan coefficient pair normalized so center is unity on both sides.
+pub fn pan_coefficients(pan_milli: i64) -> (f32, f32) {
+    let p = clamp_pan_milli(pan_milli).to_f32() / 1_000.0
+    audio.equal_power_pan(p)
+}
+
+/// Stereo balance attenuation pair: -1 mutes right, +1 mutes left.
+pub fn balance_coefficients(balance_milli: i64) -> (f32, f32) {
+    let b = clamp_pan_milli(balance_milli).to_f32() / 1_000.0
+    let left = if b > 0.0 { 1.0 - b } else { 1.0 }
+    let right = if b < 0.0 { 1.0 + b } else { 1.0 }
+    (left, right)
+}
+
+/// Default strip sends: Master unity post-fader, aux A-G disabled.
+pub fn default_sends() -> [StripSend; 8] {
+    [
+        SEND_UNITY,
+        SEND_DISABLED,
+        SEND_DISABLED,
+        SEND_DISABLED,
+        SEND_DISABLED,
+        SEND_DISABLED,
+        SEND_DISABLED,
+        SEND_DISABLED,
+    ]
+}
+
+/// New strip at unity gain, centered, unmuted, Master-only routing.
+pub fn strip_default(id: u64) -> Strip {
+    Strip {
+        id: id,
+        gain_millidb: 0,
+        pan_milli: 0,
+        balance_milli: 0,
+        muted: false,
+        solo: false,
+        solo_safe: false,
+        monitor_solo: false,
+        follow_video: false,
+        afv_group: 0,
+        group_id: 0,
+        sends: default_sends(),
+    }
+}
+
+/// Validate a gain before storing it.
+pub fn validate_gain(millidb: i64) -> () fails { AudioMixError } {
+    if millidb < MIN_GAIN_MILLIDB || millidb > MAX_GAIN_MILLIDB {
+        fail AudioMixError.InvalidGain { millidb }
+    }
+}
+
+/// Validate a pan/balance value before storing it.
+pub fn validate_pan(milli: i64) -> () fails { AudioMixError } {
+    if milli < -1_000 || milli > 1_000 {
+        fail AudioMixError.InvalidPan { milli }
+    }
+}
+
+/// Validate a sample rate.
+pub fn validate_rate(hz: u64) -> () fails { AudioMixError } {
+    if hz < MIN_SAMPLE_RATE_HZ || hz > MAX_SAMPLE_RATE_HZ {
+        fail AudioMixError.InvalidSampleRate { hz }
+    }
+}

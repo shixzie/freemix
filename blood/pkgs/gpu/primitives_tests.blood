@@ -1,0 +1,145 @@
+namespace freemix.gpu
+
+test "primitives: exact-fence lease tracker delegates generation and out-of-order completion" {
+    let tracker = GpuLeaseTracker.new(1u64, 4u64, 4u64, 16u64)
+    assert tracker.epoch() == 1u64
+    let a = tracker.bind(0u32, 7u64)
+    let b = tracker.bind(1u32, 7u64)
+    let .Some(ta) = a else { assert false; return }
+    let .Some(tb) = b else { assert false; return }
+    assert tracker.is_live(ta)
+    assert tracker.is_live(tb)
+    assert tracker.live_count() == 2u64
+    assert tracker.bind(0u32, 7u64) == .None
+
+    let used: Vec<GpuLeaseToken> = [ta, tb]
+    let fence1 = tracker.submit(7u64, used)?
+    assert tracker.in_flight() == 1u64
+    assert tracker.retire(ta)
+    assert !tracker.is_live(ta)
+    assert tracker.reclaim() == .None
+    assert tracker.retired_count() == 1u64
+    let fence2 = tracker.submit(7u64, [tb].to_vec())?
+    // Complete second submission first: leases are exact-fenced.
+    assert tracker.complete(fence2)
+    assert !tracker.complete(fence2)
+    assert tracker.retire(tb)
+    assert !tracker.retire(tb)
+    assert tracker.reclaim() == .None
+    assert tracker.complete(fence1)
+    assert tracker.in_flight() == 0u64
+    assert tracker.reclaim() == .Some(tb)
+    let reclaimed = tracker.reclaim()
+    let .Some(freed_a) = reclaimed else { assert false; return }
+    assert freed_a == ta
+    assert tracker.reclaim() == .None
+    let stale = try {
+        let _ = tracker.submit(7u64, [ta].to_vec())?
+        false
+    } catch { GpuLeaseError.StaleResource => true, _ => false }
+    assert stale
+
+    // Fresh epoch retires the device generation.
+    let retired = tracker.retire_device(7u64)
+    assert retired == 0u64
+    assert tracker.live_count() == 0u64
+    let c = tracker.bind(2u32, 8u64)
+    assert c is .Some(_)
+    let d = tracker.bind(3u32, 8u64)
+    assert d is .Some(_)
+    let retired2 = tracker.retire_device(8u64)
+    assert retired2 == 2u64
+    assert tracker.live_count() == 0u64
+}
+
+test "primitives: upload ring allocates aligned spans and locks busy slots" {
+    let ring_opt = GpuUploadRing.new(2u32, 1_024u64)
+    let .Some(ring) = ring_opt else { assert false; return }
+    assert ring.slot_count() == 2u32
+    assert ring.active_slot() == 0u32
+    let s1 = ring.alloc(100u64, 16u64)
+    let .Some(span1) = s1 else { assert false; return }
+    assert span1.slot == 0u32
+    assert span1.offset == 0u64
+    assert span1.size == 100u64
+    let s2 = ring.alloc(100u64, 256u64)
+    let .Some(span2) = s2 else { assert false; return }
+    assert span2.offset == 256u64
+    assert ring.used() == 356u64
+    assert ring.remaining() == 668u64
+    assert !ring.is_active_busy()
+    assert ring.alloc(4u64, 3u64) == .None
+
+    let tracker = GpuLeaseTracker.new(2u64, 4u64, 4u64, 16u64)
+    let token = tracker.bind(0u32, 1u64)
+    let .Some(t) = token else { assert false; return }
+    let fence = tracker.submit(1u64, [t].to_vec())?
+    assert ring.finish_frame(fence)
+    assert ring.active_slot() == 1u32
+    assert ring.active_fence() == .None
+    assert !ring.is_active_busy()
+    assert ring.alloc(8u64, 8u64) == .Some(GpuUploadSpan { slot: 1u32, offset: 0u64, size: 8u64 })
+    assert !ring.finish_frame(fence)
+    assert ring.complete(fence)
+    assert ring.active_fence() == .None
+    assert !ring.complete(fence)
+}
+
+test "primitives: LRU cache index enforces byte budget and recency order" {
+    let cache = GpuCacheLru.new(3u32, 1_000u64)
+    let k1 = GpuDigest { lo: 1u64, hi: 2u64 }
+    let k2 = GpuDigest { lo: 3u64, hi: 4u64 }
+    let k3 = GpuDigest { lo: 5u64, hi: 6u64 }
+    let s1 = cache.insert(k1, 400u64)
+    let s2 = cache.insert(k2, 400u64)
+    let s3 = cache.insert(k3, 200u64)
+    assert s1 == .Some(0u32)
+    assert s2 == .Some(1u32)
+    assert s3 == .Some(2u32)
+    assert cache.len() == 3u32
+    assert cache.used_bytes() == 1_000u64
+    assert cache.peek(k1) == .Some(0u32)
+    assert cache.touch(k1) == .Some(0u32)
+    assert cache.next_evict(100u64) == .Some(1u32)
+    let removed = cache.remove(1u32)
+    assert removed == .Some(k2)
+    assert cache.next_evict(100u64) == .None
+    assert cache.insert(GpuDigest { lo: 9u64, hi: 9u64 }, 600u64) == .None
+    let s4 = cache.insert(GpuDigest { lo: 7u64, hi: 8u64 }, 100u64)
+    assert s4 == .Some(1u32)
+    assert cache.used_bytes() == 700u64
+    cache.clear()
+    assert cache.len() == 0u32
+    assert cache.used_bytes() == 0u64
+    assert cache.insert(k1, 400u64) == .Some(0u32)
+}
+
+test "capability helpers cover feature and sample count gating" {
+    let backend = GpuSimulatedBackend.deterministic()
+    let adapter = backend.adapter_profile()
+    let extended = adapter.with_features([.TimestampQueries])?
+    assert extended.supports_feature(.TimestampQueries)
+    let dup = try {
+        let _ = adapter.with_features([.TimestampQueries, .TimestampQueries])?
+        false
+    } catch { GpuProfileError.DuplicateFeature { .. } => true, _ => false }
+    assert dup
+    let samples = adapter.with_sample_counts([1u32, 2u32, 4u32])?
+    assert samples.supports_sample_count(2u32)
+    let bad_sample = try {
+        let _ = adapter.with_sample_counts([3u32])?
+        false
+    } catch { GpuProfileError.InvalidSampleCount { .. } => true, _ => false }
+    assert bad_sample
+    let profile = backend.default_profile()
+    profile.validate_feature(.TimestampQueries)?
+    profile.validate_memory_domain(.Cpu)?
+    profile.validate_sample_count(4u32)?
+    let bad_feature = try {
+        let _ = profile.validate_feature(.ExternalResources)?
+        let limited = GpuDeviceProfile.new(adapter, profile.limits(), [])?
+        let _ = limited.validate_feature(.StorageTextures)?
+        false
+    } catch { GpuError.UnsupportedFeature { .. } => true, _ => false }
+    assert bad_feature
+}

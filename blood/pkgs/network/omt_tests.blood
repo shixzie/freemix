@@ -1,0 +1,246 @@
+namespace freemix.network
+
+test "omt metadata frame wire header is byte exact" {
+    let frame = OmtFrame.Metadata(OmtMetadataFrame.new("<a/>")?.at(1))
+    let bytes = OmtFrame.encode(frame)?
+    let expected: Vec<u8> = [1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, '<', 'a', '/', '>', 0]
+    assert bytes == expected
+    let header = OmtHeader.decode(bytes)?
+    assert header == OmtHeader {
+        kind: .Metadata,
+        timestamp: 1,
+        metadata_length: 0,
+        data_length: 5,
+    }
+    assert OmtFrame.frame_len(bytes)? == 21
+    let decoded = OmtFrame.decode(bytes)?
+    let m = match decoded {
+        .Metadata(m) => m,
+        _ => { assert false; OmtMetadataFrame.new("<x/>")? }
+    }
+    assert m.timestamp == 1 && m.xml == "<a/>"
+}
+
+test "omt video and audio frames roundtrip" {
+    let data: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    let video = OmtVideoFrame.new(.Bgra, 2, 2, 30, 1, data)?
+    assert video.aspect_ratio == 1.0
+    assert video.color_space == .Bt601
+    let bytes = OmtFrame.encode(OmtFrame.Video(video.clone()))?
+    assert bytes.len() == 64
+    let decoded = OmtFrame.decode(bytes)?
+    let v2 = match decoded {
+        .Video(v) => v,
+        _ => { assert false; video.clone() }
+    }
+    assert v2.codec == .Bgra && v2.width == 2 && v2.height == 2
+    assert v2.frame_rate_num == 30 && v2.frame_rate_den == 1
+    assert v2.data == video.data
+    assert v2.metadata.is_empty()
+
+    let audio = OmtAudioFrame.new(48_000, [[1.0, -0.5], [0.25, 0.0]])?
+    assert audio.samples_per_channel() == 2
+    assert audio.active_channels() == 3
+    let abytes = OmtFrame.encode(OmtFrame.Audio(audio.clone()))?
+    assert abytes.len() == 56
+    let adecoded = OmtFrame.decode(abytes)?
+    let a2 = match adecoded {
+        .Audio(a) => a,
+        _ => { assert false; audio.clone() }
+    }
+    assert a2.sample_rate == 48_000
+    assert a2.channels.len() == 2
+    assert a2.channels[0][0] == 1.0
+    assert a2.channels[0][1] == -0.5
+    assert a2.channels[1][0] == 0.25
+}
+
+test "omt frame validation rejects malformed headers and payloads" {
+    assert (try { let _ = OmtHeader.decode([2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])?; false } catch { _ => true })
+    assert (try { let _ = OmtHeader.decode([1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])?; false } catch { _ => true })
+    assert (try { let _ = OmtHeader.decode([1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255])?; false } catch { _ => true })
+    assert (try { let _ = OmtMetadataFrame.new("")?; false } catch { _ => true })
+    assert (try { let _ = OmtMetadataFrame.new("bad\0text")?; false } catch { _ => true })
+    assert OmtVideoCodec.Nv12.data_len(3, 2) is .None
+    assert OmtVideoCodec.Bgra.data_len(2, 2) is .Some(16)
+    assert OmtVideoCodec.Bgra.data_len(3, 2) is .Some(24)
+}
+
+test "omt metadata commands, tally, quality and sender info" {
+    assert OMT_SUBSCRIBE_VIDEO == "<OMTSubscribe Video=\"true\" />"
+    assert OMT_TALLY_PREVIEW == "<OMTTally Preview=\"true\" Program==\"false\" />"
+    assert OmtCommand.parse(OMT_SUBSCRIBE_VIDEO) == OmtCommand.Subscribe { kind: .Video }
+    assert OmtCommand.parse(OMT_PREVIEW_OFF) == OmtCommand.Preview { enabled: false }
+    assert OmtCommand.parse(OMT_SUBSCRIBE_AUDIO).command() == OMT_SUBSCRIBE_AUDIO
+
+    let t = OmtTally { preview: true, program: false }
+    assert t.command() == OMT_TALLY_PREVIEW
+    assert OmtTally.parse(OMT_TALLY_PREVIEW) == Option.Some(t)
+    assert OmtTally.parse("<OMTTally Preview=\"true\" Program=\"false\" />") == Option.Some(t)
+    let both = t.or(OmtTally { preview: false, program: true })
+    assert both.preview && both.program
+
+    assert OmtQuality.from_label("Medium") == Option.Some(OmtQuality.Medium)
+    assert OmtQuality.High.command() == "<OMTSettings Quality=\"High\" />"
+    assert OmtQuality.Low.strongest(OmtQuality.High) == .High
+    assert OmtQuality.Default.strongest(OmtQuality.Medium) == .Medium
+
+    let info = OmtSenderInfo {
+        product_name: "A&B<\"x\">",
+        manufacturer: "FreeMix",
+        version: "1.0",
+    }
+    let xml = info.command()
+    assert xml.contains("ProductName=\"A&amp;B&lt;&quot;x&quot;&gt;\"")
+    let back = OmtSenderInfo.parse(xml) ?? OmtSenderInfo { product_name: "", manufacturer: "", version: "" }
+    assert back == info
+}
+
+test "omt address xml and discovery registry" {
+    let a = OmtAddress.new("host", "Camera <1>", 6400)
+    let xml = a.to_xml()
+    assert xml == "<OMTAddress><Name>host (Camera &lt;1&gt;)</Name><Port>6400</Port><Addresses></Addresses></OMTAddress>"
+    let parsed = OmtAddress.from_xml(xml) ?? OmtAddress.new("x", "y", 0)
+    assert parsed.name == "host (Camera <1>)"
+    assert parsed.port == 6400
+    assert parsed.addresses.is_empty()
+    let with_addr = OmtAddress {
+        name: "host (Cam)",
+        port: 6401,
+        addresses: ["192.168.1.20", "10.0.0.2"],
+        removed: true,
+    }
+    let parsed2 = OmtAddress.from_xml(with_addr.to_xml()) ?? OmtAddress.new("x", "y", 0)
+    assert parsed2 == with_addr
+    assert OmtAddress.from_xml("<bad/>") == Option.None
+
+    let reg = OmtDiscoveryRegistry.new()
+    let registered = reg.register(7, OmtAddress.new("host", "Cam", 6400), "192.168.1.9")
+    assert registered.addresses == ["192.168.1.9"]
+    assert reg.len() == 1
+    let updated = reg.register(7, OmtAddress.new("host", "Cam", 6400), "192.168.1.10")
+    assert updated.addresses == ["192.168.1.10"]
+    assert reg.len() == 1
+    let removed = reg.deregister(7, "host (Cam)") ?? OmtAddress.new("x", "y", 0)
+    assert removed.removed
+    assert reg.is_empty()
+    let r2 = OmtAddress.new("host", "Two", 6402)
+    let _ = reg.register(8, r2, "10.0.0.1")
+    let removals = reg.remove_client(8)
+    assert removals.len() == 1 && removals[0].removed
+    assert reg.records().is_empty()
+}
+
+test "omt dns names, compression pointers and txt records" {
+    let wire = OmtDnsName.encode("_omt._tcp.local.")?
+    let expected: Vec<u8> = [4, '_', 'o', 'm', 't', 4, '_', 't', 'c', 'p', 5, 'l', 'o', 'c', 'a', 'l', 0]
+    assert wire == expected
+    let decoded = OmtDnsName.decode(wire, 0)?
+    assert decoded.name == "_omt._tcp.local"
+    assert decoded.next_offset == 17
+    assert decoded.jumps == 0
+
+    let compressed: Vec<u8> = [3, 'f', 'o', 'o', 0, 3, 'b', 'a', 'r', 0xC0, 0x00]
+    let d2 = OmtDnsName.decode(compressed, 5)?
+    assert d2.name == "bar.foo"
+    assert d2.next_offset == 11
+    assert d2.jumps == 1
+
+    let looped: Vec<u8> = [0xC0, 0x00]
+    assert (try { let _ = OmtDnsName.decode(looped, 0)?; false } catch { _ => true })
+    let oob: Vec<u8> = [0xC0, 0x09]
+    assert (try { let _ = OmtDnsName.decode(oob, 0)?; false } catch { _ => true })
+    assert (try { let _ = OmtDnsName.encode("a..b")?; false } catch { _ => true })
+    let long_label = std.text.repeat("a", 64)
+    assert (try { let _ = OmtDnsName.encode(long_label)?; false } catch { _ => true })
+
+    let txt = OmtDnsTxt { entries: [
+        OmtDnsTxtEntry { key: "product", value: "freemix" },
+        OmtDnsTxtEntry { key: "ver", value: "1" },
+    ] }
+    let bytes = txt.encode()?
+    assert bytes[0] == 15
+    let back = OmtDnsTxt.decode(bytes)?
+    assert back.entries.len() == 2
+    assert back.entries[0].key == "product" && back.entries[0].value == "freemix"
+    assert (try { let _ = OmtDnsTxt.decode([200u8, 1, 2])?; false } catch { _ => true })
+    let bad_txt = OmtDnsTxt { entries: [OmtDnsTxtEntry { key: "Bad Key", value: "x" }] }
+    assert (try { let _ = bad_txt.encode()?; false } catch { _ => true })
+}
+
+test "omt service info and hostname sanitization" {
+    assert OmtDnsName.local_hostname("My-Host.example.com") == "my-host"
+    assert OmtDnsName.local_hostname("___") == "freemix"
+    assert OmtDnsName.local_hostname("Hello World") == "hello-world"
+    let info = OmtServiceInfo.new("studio", "Source 1", 6400, ["192.168.1.5"], OmtDnsTxt.new())?
+    assert info.instance == "studio (Source 1)"
+    assert info.fullname() == "studio (Source 1)._omt._tcp.local."
+    assert info.host_fqdn() == "studio.local."
+    assert info.ptr_name() == "_omt._tcp.local."
+    assert OmtServiceInfo.instance_from_fullname(info.fullname()) == Option.Some("studio (Source 1)")
+    let name_bytes = info.encode_instance()?
+    assert OmtDnsName.decode(name_bytes, 0)?.name == "studio (Source 1)._omt._tcp.local"
+    let host_bytes = info.encode_host()?
+    assert OmtDnsName.decode(host_bytes, 0)?.name == "studio.local"
+    assert (try { let _ = OmtServiceInfo.new("bad host", "x", 1, [], OmtDnsTxt.new())?; false } catch { _ => true })
+}
+
+test "omt sender receiver source and sink state machines" {
+    let s = OmtSenderState.new()
+    let p1 = s.connect_peer()
+    let p2 = s.connect_peer()
+    assert p1 == 1 && p2 == 2 && s.peer_count() == 2
+    assert s.apply_command(p1, OmtCommand.Subscribe { kind: .Video })
+    assert s.apply_command(p1, OmtCommand.Preview { enabled: true })
+    assert s.apply_command(p1, OmtCommand.Tally { state: OmtTally { preview: true, program: false } })
+    assert s.apply_command(p2, OmtCommand.Subscribe { kind: .Video })
+    assert s.apply_command(p2, OmtCommand.Tally { state: OmtTally { preview: false, program: true } })
+    assert s.apply_command(p2, OmtCommand.Quality { value: .High })
+    assert s.subscribers(.Video) == 2
+    assert s.preview_requested()
+    let tally = s.tally()
+    assert tally.preview && tally.program
+    assert s.quality() == .High
+    let fan = s.fanout(.Video, false)
+    assert fan.recipient_count == 1 && fan.skipped_preview == 1
+    assert s.disconnect_peer(1)
+    assert s.peer_count() == 1
+
+    let r = OmtReceiverState.new()
+    let cmds = r.set_subscriptions(true, false, true)
+    assert cmds.len() == 2
+    assert r.set_preview(true) == OmtCommand.Preview { enabled: true }
+    let frame = OmtFrame.Metadata(OmtMetadataFrame.new("<x/>")?)
+    let bytes = OmtFrame.encode(frame)?
+    let got = r.accept_encoded(bytes)?
+    assert got == Option.Some(OmtFrame.Metadata(OmtMetadataFrame.new("<x/>")?))
+    assert r.frames_received == 1
+    let corrupt: Vec<u8> = [1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let corrupted = r.accept_encoded(corrupt)?
+    assert corrupted == Option.None
+    assert r.corrupt_frames == 1
+    let fatal = try { let _ = r.accept_encoded([1u8, 2, 3])?; false } catch { _ => true }
+    assert fatal
+
+    let src = OmtSourceState.new(.Bgra, 2, 2, 30, 1)
+    src.connect()?
+    src.mark_streaming()?
+    let meta = OmtFrame.Metadata(OmtMetadataFrame.new("<m/>")?)
+    let meta_phase = src.accept_frame(meta)?
+    assert meta_phase is .Metadata
+    let vid = OmtVideoFrame.new(.Bgra, 2, 2, 30, 1, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])?
+    let phase = src.accept_frame(OmtFrame.Video(vid))?
+    assert phase == OmtSourcePhase.Video { width: 2, height: 2 }
+    let wrong_data = std.Vec.zeroed_u8(64)
+    let wrong = OmtVideoFrame.new(.Bgra, 4, 4, 30, 1, wrong_data)?
+    let rejected = try { let _ = src.accept_frame(OmtFrame.Video(wrong))?; false } catch { _ => true }
+    assert rejected
+    src.mark_signal_lost("lost")
+    src.close()
+
+    let sink = OmtSinkState.new("host", "Cam", OmtSenderInfo { product_name: "F", manufacturer: "F", version: "1" })
+    sink.connect(6400)
+    assert sink.advertised_name() == Option.Some("host (Cam)._omt._tcp.local.")
+    sink.disconnect()
+    assert sink.advertised_name() == Option.None
+}

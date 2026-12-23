@@ -1,0 +1,367 @@
+namespace freemix.engine
+
+// ---------------------------------------------------------------------------
+// Undo/redo history (ported policies from fm-engine history.rs).
+//
+// - Project edits change durable configuration and are recorded with an exact
+//   inverse command (not a snapshot, so live switching survives undo).
+// - Live operations (switching, strips, title content/air, playlist transport,
+//   replay, clocks, cues, scripts, shortcuts firing) are never recorded and
+//   never clear redo.
+// - Input removal is a project edit without an inverse: it clears redo and
+//   forgets undo entries that name the removed input.
+// - History is bounded at MAX_EDIT_HISTORY (100).
+// ---------------------------------------------------------------------------
+
+pub fn command_class(command: EngineCommand) -> EngineCommandClass {
+    match command {
+        .Undo { .. } | .Redo { .. } => .History,
+        .SetEditLock { .. } => .EditLock,
+        .RenameInput { .. }
+        | .ReorderInputs { .. }
+        | .AddInput { .. }
+        | .RemoveInput { .. }
+        | .SetInputLifecycle { .. }
+        | .SetInputVideoDelay { .. }
+        | .AddSceneLayer { .. }
+        | .UpdateSceneLayer { .. }
+        | .RemoveSceneLayer { .. }
+        | .SetSceneFlatten { .. }
+        | .Grade { .. }
+        | .AddTitle { .. }
+        | .SetPlaylist { .. }
+        | .AddStream { .. }
+        | .RemoveStream { .. }
+        | .ConfigureStinger { .. }
+        | .RemoveStinger { .. }
+        | .ConfigureOverlayTransition { .. }
+        | .ConfigureOverlayAppearance { .. }
+        | .SetLogicalOutput { .. }
+        | .DisableLogicalOutput { .. }
+        | .SetLogicalOutputSource { .. }
+        | .SetLogicalOutputOverlays { .. }
+        | .SetLogicalOutputAudio { .. }
+        | .SetFadeToBlackCurve { .. }
+        | .SetCueList { .. }
+        | .SetShortcut { .. }
+        | .RemoveShortcut { .. }
+        | .SetScript { .. }
+        | .RemoveScript { .. } => .ProjectEdit,
+        .SetShowName { .. } | .ReplaceProject { .. } => .ProjectEdit,
+        _ => .LiveOperation,
+    }
+}
+
+/// Commands that name a removed input must be forgotten when it is removed.
+pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId) -> bool {
+    match command {
+        .AddInput { input: id, .. }
+        | .RemoveInput { input: id }
+        | .RenameInput { input: id, .. }
+        | .SetInputVideoDelay { input: id, .. } => id == input,
+        .SetInputLifecycle { edit } => match edit {
+            .SetCategory { input: target, .. }
+            | .SetColor { input: target, .. }
+            | .SetPaused { input: target, .. }
+            | .SetClosed { input: target, .. } => target == input,
+            .SetCategories { .. } => false,
+        },
+        .AddTitle { input: id, .. } => id == input,
+        .Grade { target, .. } => match target {
+            .Input(id) => id == input,
+            _ => false,
+        },
+        .SetStripGain { input: id, .. }
+        | .SetStripBalance { input: id, .. }
+        | .SetStripPan { input: id, .. }
+        | .SetStripMute { input: id, .. }
+        | .SetStripSolo { input: id, .. }
+        | .SetStripFollowVideo { input: id, .. }
+        | .SetStripDelay { input: id, .. }
+        | .SetStripMasterSend { input: id, .. }
+        | .SetStripSend { input: id, .. }
+        | .SetInputAudioStrip { input: id, .. }
+        | .ConfigureStripDsp { input: id, .. }
+        | .FreezeInput { input: id, .. } => id == input,
+        .ReorderInputs { inputs } => {
+            for id in inputs {
+                if id == input { return true }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn find_grade_assignment(show: ShowState, target: GradeTarget) -> Option<freemix.model.GradeSource> {
+    match target {
+        .Program => match show.grading.program {
+            .Some(source) => .Some(source)
+            .None => .None
+        }
+        .Input(id) => {
+            for row in show.grading.inputs {
+                if row.input == id { return .Some(row.source) }
+            }
+            .None
+        }
+        .Layer { scene, layer } => {
+            for row in show.grading.layers {
+                if row.target.scene == scene && row.target.layer == layer { return .Some(row.source) }
+            }
+            .None
+        }
+    }
+}
+
+fn find_grade_library(show: ShowState, id: u64) -> Option<freemix.model.ProjectGrade> {
+    for grade in show.grading.grades {
+        if grade.id == id { return .Some(grade.clone()) }
+    }
+    .None
+}
+
+fn find_lut(show: ShowState, id: u64) -> Option<freemix.model.ProjectLut> {
+    for lut in show.grading.luts {
+        if lut.id == id { return .Some(lut.clone()) }
+    }
+    .None
+}
+
+/// Computes the exact inverse command for an accepted project edit, from the
+/// pre-edit state. Returns None for edits that are not undoable.
+pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineCommand> {
+    match command {
+        .RenameInput { input, .. } => match show.input_by_id(input) {
+            .Some(existing) => .Some(EngineCommand.RenameInput { input, name: existing.name.clone() }),
+            .None => .None,
+        },
+        .ReorderInputs { .. } => {
+            let old: Vec<freemix.types.InputId> = []
+            for input in show.inputs { old.push(input.id) }
+            .Some(EngineCommand.ReorderInputs { inputs: old })
+        }
+        .AddInput { input, .. } => .Some(EngineCommand.RemoveInput { input }),
+        .AddTitle { input, .. } => .Some(EngineCommand.RemoveInput { input }),
+        .SetInputLifecycle { edit } => match edit {
+            .SetCategory { input, .. } => match show.input_by_id(input) {
+                .Some(existing) => .Some(EngineCommand.SetInputLifecycle {
+                    edit: .SetCategory { input, category: existing.lifecycle.category },
+                }),
+                .None => .None,
+            },
+            .SetColor { input, .. } => match show.input_by_id(input) {
+                .Some(existing) => .Some(EngineCommand.SetInputLifecycle {
+                    edit: .SetColor { input, color: existing.lifecycle.color },
+                }),
+                .None => .None,
+            },
+            .SetPaused { input, .. } => match show.input_by_id(input) {
+                .Some(existing) => .Some(EngineCommand.SetInputLifecycle {
+                    edit: .SetPaused { input, paused: existing.lifecycle.paused },
+                }),
+                .None => .None,
+            },
+            .SetClosed { input, .. } => match show.input_by_id(input) {
+                .Some(existing) => .Some(EngineCommand.SetInputLifecycle {
+                    edit: .SetClosed { input, closed: existing.lifecycle.closed },
+                }),
+                .None => .None,
+            },
+            .SetCategories { .. } => .Some(EngineCommand.SetInputLifecycle {
+                edit: .SetCategories { categories: show.categories.clone() },
+            }),
+        },
+        .SetInputVideoDelay { input, .. } => match show.input_by_id(input) {
+            .Some(existing) => .Some(EngineCommand.SetInputVideoDelay {
+                input,
+                frames: existing.video_delay_frames,
+            }),
+            .None => .None,
+        },
+        .AddSceneLayer { scene, layer, .. } => .Some(EngineCommand.RemoveSceneLayer { scene, layer: layer.id }),
+        .UpdateSceneLayer { scene, layer } => match show.scene_by_id(scene) {
+            .Some(existing) => match existing.layer_by_id(layer.id) {
+                .Some(old) => .Some(EngineCommand.UpdateSceneLayer { scene, layer: old.clone() }),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .RemoveSceneLayer { scene, layer } => match show.scene_by_id(scene) {
+            .Some(existing) => match existing.layer_index(layer) {
+                .Some(index) => .Some(EngineCommand.AddSceneLayer {
+                    scene,
+                    index,
+                    layer: existing.layers[index].clone(),
+                }),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .SetSceneFlatten { scene, .. } => {
+            let old: freemix.model.SceneFlattenMode = freemix.model.SceneFlattenMode.Auto
+            for entry in show.scene_flatten {
+                if entry.scene == scene { old = entry.mode }
+            }
+            .Some(EngineCommand.SetSceneFlatten { scene, mode: old })
+        }
+        .Grade { target, edit } => match edit {
+            .Assign { .. } => .Some(EngineCommand.Grade {
+                target,
+                edit: .Assign { source: find_grade_assignment(show, target) },
+            }),
+            .ApplyPreset { .. } => .Some(EngineCommand.Grade {
+                target,
+                edit: .Assign { source: find_grade_assignment(show, target) },
+            }),
+            .SetLibrary { grade } => match find_grade_library(show, grade.id) {
+                .Some(old) => .Some(EngineCommand.Grade { target, edit: .SetLibrary { grade: old } }),
+                .None => .Some(EngineCommand.Grade { target, edit: .RemoveLibrary { id: grade.id } }),
+            },
+            .RemoveLibrary { id } => match find_grade_library(show, id) {
+                .Some(old) => .Some(EngineCommand.Grade { target, edit: .SetLibrary { grade: old } }),
+                .None => .None,
+            },
+            .AddLut { lut } => .Some(EngineCommand.Grade { target, edit: .RemoveLut { id: lut.id } }),
+            .RemoveLut { id } => match find_lut(show, id) {
+                .Some(old) => .Some(EngineCommand.Grade { target, edit: .AddLut { lut: old } }),
+                .None => .None,
+            },
+        },
+        .SetPlaylist { .. } => .Some(EngineCommand.SetPlaylist {
+            entries: show.playlist.entries.clone(),
+            loop_mode: show.playlist.loop_mode,
+        }),
+        .SetCueList { list, .. } => {
+            let old_cues: Vec<freemix.automation.StackCue> = []
+            match show.cue_list_index(list) {
+                .Some(i) => old_cues = show.cues[i].stack.cues.clone(),
+                .None => {}
+            }
+            .Some(EngineCommand.SetCueList { list, cues: old_cues })
+        }
+        .SetShortcut { shortcut } => match show.shortcut_index(shortcut.id) {
+            .Some(i) => .Some(EngineCommand.SetShortcut { shortcut: show.shortcuts[i].clone() }),
+            .None => .Some(EngineCommand.RemoveShortcut { shortcut: shortcut.id }),
+        },
+        .RemoveShortcut { shortcut } => match show.shortcut_index(shortcut) {
+            .Some(i) => .Some(EngineCommand.SetShortcut { shortcut: show.shortcuts[i].clone() }),
+            .None => .None,
+        },
+        .SetScript { script, .. } => match show.script_index(script) {
+            .Some(i) => .Some(EngineCommand.SetScript {
+                script,
+                name: show.scripts[i].name.clone(),
+                source: show.scripts[i].source.clone(),
+            }),
+            .None => .Some(EngineCommand.RemoveScript { script }),
+        },
+        .RemoveScript { script } => match show.script_index(script) {
+            .Some(i) => .Some(EngineCommand.SetScript {
+                script,
+                name: show.scripts[i].name.clone(),
+                source: show.scripts[i].source.clone(),
+            }),
+            .None => .None,
+        },
+        .SetShowName { .. } => .Some(EngineCommand.SetShowName { name: show.name.clone() }),
+        .AddStream { target, .. } => .Some(EngineCommand.RemoveStream { target }),
+        .RemoveStream { target } => {
+            for stream in show.switcher.streams {
+                if stream.target == target {
+                    return .Some(EngineCommand.AddStream { target, name: stream.name.clone() })
+                }
+            }
+            .None
+        }
+        .ConfigureStinger { slot, .. } => {
+            let index = if slot < 1 || slot > 8 { 0 } else { (slot - 1).to_u64() }
+            let old = show.switcher.stingers[index].descriptor
+            match old {
+                .Some(descriptor) => .Some(EngineCommand.ConfigureStinger { slot, descriptor }),
+                .None => .Some(EngineCommand.RemoveStinger { slot }),
+            }
+        }
+        .RemoveStinger { slot } => {
+            let index = if slot < 1 || slot > 8 { 0 } else { (slot - 1).to_u64() }
+            let old = show.switcher.stingers[index].descriptor
+            match old {
+                .Some(descriptor) => .Some(EngineCommand.ConfigureStinger { slot, descriptor }),
+                .None => .None,
+            }
+        }
+        .ConfigureOverlayTransition { channel, .. } => {
+            let index = if channel < 1 || channel > 8 { 0 } else { (channel - 1).to_u64() }
+            let overlay = show.switcher.overlays[index].clone()
+            .Some(EngineCommand.ConfigureOverlayTransition {
+                channel,
+                transition: overlay.transition
+                duration_frames: overlay.duration_frames
+            })
+        }
+        .ConfigureOverlayAppearance { channel, .. } => {
+            let index = if channel < 1 || channel > 8 { 0 } else { (channel - 1).to_u64() }
+            let overlay = show.switcher.overlays[index].clone()
+            .Some(EngineCommand.ConfigureOverlayAppearance {
+                channel,
+                position: overlay.position
+                border: overlay.border
+            })
+        }
+        .SetFadeToBlackCurve { .. } => .Some(EngineCommand.SetFadeToBlackCurve {
+            curve: freemix.switcher.fade_curve_from_code(show.switcher.fade_to_black_curve),
+        }),
+        _ => .None,
+    }
+}
+
+/// Removes every undo/redo entry naming `input` (input removal forgets it).
+pub fn forget_input_entries(mut show: ShowState, input: freemix.types.InputId) {
+    let kept_undo: Vec<HistoryEntry> = []
+    for entry in show.history.undo {
+        if !command_names_input(entry.forward.clone(), input) && !command_names_input(entry.inverse.clone(), input) {
+            kept_undo.push(entry.clone())
+        }
+    }
+    let kept_redo: Vec<HistoryEntry> = []
+    for entry in show.history.redo {
+        if !command_names_input(entry.forward.clone(), input) && !command_names_input(entry.inverse.clone(), input) {
+            kept_redo.push(entry.clone())
+        }
+    }
+    show.history = ShowHistory { undo: kept_undo, redo: kept_redo }
+}
+
+/// Records one accepted project edit. Returns true when an entry was pushed.
+pub fn record_edit(mut show: ShowState, command: EngineCommand, inverse: Option<EngineCommand>) -> bool {
+    match inverse {
+        .Some(reverse) => {
+            let history: ShowHistory = ShowHistory { undo: show.history.undo.clone(), redo: [] }
+            let entry = HistoryEntry {
+                edit: show.next_edit
+                command_id: "edit-${show.next_edit}"
+                forward: command.clone()
+                inverse: reverse.clone()
+            }
+            history.undo.push(entry)
+            while history.undo.len() > MAX_EDIT_HISTORY {
+                let _ = history.undo.try_remove(0)
+            }
+            show.next_edit += 1
+            show.history = history
+            true
+        }
+        .None => {
+            match command {
+                .RemoveInput { input } => {
+                    show.history = ShowHistory { undo: show.history.undo.clone(), redo: [] }
+                    forget_input_entries(mut show, input)
+                }
+                _ => {
+                    show.history = ShowHistory { undo: show.history.undo.clone(), redo: [] }
+                }
+            }
+            false
+        }
+    }
+}

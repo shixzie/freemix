@@ -1,0 +1,113 @@
+/// Clip timebases and exact cross-rate positions.
+namespace freemix.animation
+
+/// The frame rate a clip's keyframes are authored in.
+@derive(Copy, Eq, Show)
+pub struct Timebase {
+    pub rate_value: freemix.types.FrameRate
+}
+
+pub fn Timebase.new(rate: freemix.types.FrameRate) -> Timebase { Timebase { rate_value: rate } }
+
+pub fn Timebase.rate(t: Timebase) -> freemix.types.FrameRate { t.rate_value }
+
+/// The exact clip position shown at `project_frame` of a project at `project_rate`.
+pub fn Timebase.position_at(t: Timebase, project_frame: u64, project_rate: freemix.types.FrameRate) -> ClipPosition {
+    let numerator = bi_u64(project_frame)
+        .mul(bi_u64(t.rate_value.num))
+        .mul(bi_u64(project_rate.den))
+    let denominator = bi_u64(t.rate_value.den).mul(bi_u64(project_rate.num))
+    ClipPosition.from_big(numerator, denominator)
+}
+
+/// How many frames a project at `project_rate` takes to play `clip_frames` frames.
+pub fn Timebase.project_frames(t: Timebase, clip_frames: u32, project_rate: freemix.types.FrameRate) -> u64 {
+    let numerator = bi_u64(clip_frames.to_u64())
+        .mul(bi_u64(t.rate_value.den))
+        .mul(bi_u64(project_rate.num))
+    let denom_raw = bi_u64(t.rate_value.num).mul(bi_u64(project_rate.den))
+    let denominator = if denom_raw.is_zero() { bi_one() } else { denom_raw }
+    let q = bceil_div(numerator, denominator)
+    try { q.to_u64_checked()? } catch { std.Overflow {} => std.u64.MAX }
+}
+
+/// The first clip frame at or after `seconds` whole seconds: `ceil(seconds * rate)`.
+pub fn Timebase.frame_at_second(t: Timebase, seconds: u64) -> u64 {
+    let numerator = bi_u64(seconds).mul(bi_u64(t.rate_value.num))
+    let denominator = bi_u64(t.rate_value.den)
+    let q = bceil_div(numerator, denominator)
+    try { q.to_u64_checked()? } catch { std.Overflow {} => std.u64.MAX }
+}
+
+/// An exact, non-negative rational clip frame in lowest terms.
+@derive(Eq, Hash, Show)
+pub struct ClipPosition {
+    priv numerator: std.bigint.BigInt
+    priv denominator: std.bigint.BigInt
+}
+
+/// A position from u64 numerator/denominator; a zero denominator is treated as one.
+pub fn ClipPosition.new(numerator: u64, denominator: u64) -> ClipPosition {
+    ClipPosition.from_big(bi_u64(numerator), bi_u64(if denominator == 0 { 1 } else { denominator }))
+}
+
+pub fn ClipPosition.from_big(numerator: std.bigint.BigInt, denominator: std.bigint.BigInt) -> ClipPosition {
+    let d = if denominator.is_zero() {
+        bi_one()
+    } else if denominator.is_neg() {
+        denominator.neg()
+    } else {
+        denominator.clone()
+    }
+    let n = if numerator.is_neg() { bi_zero() } else { numerator.clone() }
+    let g = big_gcd(mut n.clone(), mut d.clone())
+    ClipPosition { numerator: bdiv(n, g.clone()), denominator: bdiv(d, g) }
+}
+
+/// Exactly clip frame `frame`.
+pub fn ClipPosition.frame(frame: u32) -> ClipPosition {
+    ClipPosition { numerator: bi_u64(frame.to_u64()), denominator: bi_one() }
+}
+
+pub fn ClipPosition.numerator(p: ClipPosition) -> std.bigint.BigInt { p.numerator.clone() }
+
+pub fn ClipPosition.denominator(p: ClipPosition) -> std.bigint.BigInt { p.denominator.clone() }
+
+/// The whole frame at or before this position, saturating at `u32::MAX`.
+pub fn ClipPosition.floor_frame(p: ClipPosition) -> u32 {
+    let q = bdiv(p.numerator.clone(), p.denominator.clone())
+    let v = try { q.to_u64_checked()? } catch { std.Overflow {} => return 4_294_967_295u32 }
+    if v > 4_294_967_295 { 4_294_967_295u32 } else { v.to_u32() }
+}
+
+/// Whether this position is at or before whole frame `frame`.
+pub fn ClipPosition.at_or_before(p: ClipPosition, frame: u32) -> bool {
+    p.numerator <= bi_u64(frame.to_u64()).mul(p.denominator)
+}
+
+/// Whether this position is strictly before whole frame `frame`.
+pub fn ClipPosition.before(p: ClipPosition, frame: u32) -> bool {
+    p.numerator < bi_u64(frame.to_u64()).mul(p.denominator)
+}
+
+/// The position clamped to at most whole frame `frame`.
+pub fn ClipPosition.min_frame(p: ClipPosition, frame: u32) -> ClipPosition {
+    if p.at_or_before(frame) {
+        p.clone()
+    } else {
+        ClipPosition.frame(frame)
+    }
+}
+
+priv fn big_gcd(mut a: std.bigint.BigInt, mut b: std.bigint.BigInt) -> std.bigint.BigInt {
+    while !b.is_zero() {
+        let r = time_brem(a.clone(), b.clone())
+        a = b.clone()
+        b = r
+    }
+    if a.is_zero() { bi_one() } else { a.clone() }
+}
+
+priv fn time_brem(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    try { a.rem(b)? } catch { std.DivByZero {} => bi_zero() }
+}

@@ -1,0 +1,453 @@
+namespace freemix.data
+
+/// The concrete type of a `DataValue`.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ValueType {
+    Null
+    Bool
+    Integer
+    Float
+    Decimal
+    String
+    Timestamp
+    List
+    Object
+}
+
+pub fn ValueType.name(t: ValueType) -> str {
+    match t {
+        .Null => "null"
+        .Bool => "bool"
+        .Integer => "integer"
+        .Float => "float"
+        .Decimal => "decimal"
+        .String => "string"
+        .Timestamp => "timestamp"
+        .List => "list"
+        .Object => "object"
+    }
+}
+
+pub const DECIMAL_MAX_SCALE: u32 = 18
+
+/// An exact base-10 number backed by a signed coefficient and at most 18
+/// decimal places. Trailing insignificant zeroes are normalized away.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct DataDecimal {
+    pub coefficient: i64,
+    pub scale: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DecimalError {
+    Empty
+    Invalid
+    TooPrecise
+    OutOfRange
+}
+
+pub fn DecimalError.message(e: DecimalError) -> str {
+    match e {
+        .Empty => "decimal is empty"
+        .Invalid => "decimal has an invalid format"
+        .TooPrecise => "decimal has more than 18 fractional digits"
+        .OutOfRange => "decimal coefficient is out of range"
+    }
+}
+
+fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn pow10_u64(n: u32) -> u64 {
+    loop (i: u32 = 0, acc: u64 = 1u64) {
+        if i >= n { break acc }
+        continue(i + 1, acc * 10u64)
+    }
+}
+
+/// Creates an exact decimal, removing insignificant trailing zeroes.
+pub fn DataDecimal.new(coefficient: i64, scale: u32) -> DataDecimal fails { DecimalError } {
+    if scale > DECIMAL_MAX_SCALE { fail DecimalError.TooPrecise }
+    let c = coefficient
+    let s = scale
+    while s > 0 && c % 10i64 == 0i64 {
+        c /= 10i64
+        s -= 1
+    }
+    DataDecimal { coefficient: c, scale: s }
+}
+
+pub fn DataDecimal.from_integer(value: i64) -> DataDecimal {
+    DataDecimal { coefficient: value, scale: 0 }
+}
+
+pub fn DataDecimal.zero() -> DataDecimal {
+    DataDecimal { coefficient: 0, scale: 0 }
+}
+
+pub fn DataDecimal.from_parts(coefficient: i64, scale: u32) -> DataDecimal fails { DecimalError } {
+    DataDecimal.new(coefficient, scale)?
+}
+
+/// Parses `-?digits(.digits)?` with at most 18 fractional digits.
+pub fn DataDecimal.parse(text: str) -> DataDecimal fails { DecimalError } {
+    if text.len() == 0 { fail DecimalError.Empty }
+    if text.len() > 64 { fail DecimalError.OutOfRange }
+    let n = text.len()
+    let pos: u64 = 0
+    let negative: bool = false
+    if std.text.byte(text, 0) == '-' {
+        negative = true
+        pos = 1
+    }
+    if pos >= n { fail DecimalError.Invalid }
+    if std.text.byte(text, pos) == '+' { fail DecimalError.Invalid }
+    let whole_start = pos
+    while pos < n && is_digit_byte(std.text.byte(text, pos)) { pos += 1 }
+    if pos == whole_start { fail DecimalError.Invalid }
+    let whole_end = pos
+    let frac_start: u64 = pos
+    let frac_end: u64 = pos
+    let scale: u32 = 0
+    if pos < n && std.text.byte(text, pos) == '.' {
+        pos += 1
+        frac_start = pos
+        while pos < n && is_digit_byte(std.text.byte(text, pos)) { pos += 1 }
+        if pos == frac_start { fail DecimalError.Invalid }
+        let digits = pos - frac_start
+        if digits > 18 { fail DecimalError.TooPrecise }
+        scale = digits.to_u32()
+        frac_end = pos
+    }
+    if pos != n { fail DecimalError.Invalid }
+    let digits: str = ""
+    let i: u64 = whole_start
+    while i < whole_end {
+        digits.push(std.text.from_scalar(std.text.byte(text, i).to_u32()))
+        i += 1
+    }
+    i = frac_start
+    while i < frac_end {
+        digits.push(std.text.from_scalar(std.text.byte(text, i).to_u32()))
+        i += 1
+    }
+    let parsed: u64 = try {
+        std.num.parse_u64(digits)?
+    } catch {
+        _ => { fail DecimalError.OutOfRange }
+    }
+    let max_pos = 9_223_372_036_854_775_807u64
+    let coefficient: i64 = 0i64
+    if negative {
+        if parsed == max_pos + 1u64 {
+            let below = (parsed - 1u64).to_i64()
+            coefficient = -below - 1i64
+        } else if parsed <= max_pos {
+            coefficient = -parsed.to_i64()
+        } else {
+            fail DecimalError.OutOfRange
+        }
+    } else {
+        if parsed <= max_pos {
+            coefficient = parsed.to_i64()
+        } else {
+            fail DecimalError.OutOfRange
+        }
+    }
+    DataDecimal.new(coefficient, scale)?
+}
+
+/// Normalizes sign handling for the minimum i64 coefficient.
+fn decimal_negative(d: DataDecimal) -> bool {
+    d.coefficient < 0i64
+}
+
+fn decimal_magnitude(d: DataDecimal) -> u64 {
+    if d.coefficient < 0i64 {
+        let toward = d.coefficient + 1i64
+        (0i64 - toward).to_u64() + 1u64
+    } else {
+        d.coefficient.to_u64()
+    }
+}
+
+fn decimal_magnitude_digits(d: DataDecimal) -> str {
+    let digits: str = ""
+    digits.push_u64(decimal_magnitude(d))
+    digits
+}
+
+/// Canonical absolute decimal rendering without sign or trailing fraction zeroes.
+fn decimal_parts(d: DataDecimal) -> (str, str) {
+    let digits = decimal_magnitude_digits(d)
+    let scale = d.scale.to_u64()
+    let integer: str = ""
+    let fraction: str = ""
+    if scale == 0u64 {
+        integer = strip_leading_zeroes(digits)
+        fraction = ""
+    } else if digits.len() <= scale {
+        integer = "0"
+        let pad = scale - digits.len()
+        for _ in 0..pad { fraction.push("0") }
+        fraction.push(digits)
+    } else {
+        let split = digits.len() - scale
+        integer = strip_leading_zeroes(digits[0..split].clone())
+        fraction = digits[split..digits.len()].clone()
+    }
+    (integer, fraction)
+}
+
+fn strip_leading_zeroes(text: str) -> str {
+    let start: u64 = 0
+    while start + 1u64 < text.len() && std.text.byte(text, start) == '0' {
+        start += 1
+    }
+    if start == 0u64 { return text.clone() }
+    text[start..text.len()].clone()
+}
+
+fn strip_trailing_zeroes(text: str) -> str {
+    if text.len() == 0u64 { return text.clone() }
+    let end = text.len()
+    while end > 0u64 && std.text.byte(text, end - 1u64) == '0' {
+        end -= 1u64
+    }
+    text[0..end].clone()
+}
+
+/// Renders the decimal canonically.
+pub fn DataDecimal.text(d: DataDecimal) -> str {
+    let negative = decimal_negative(d)
+    let (integer, fraction) = decimal_parts(d)
+    let frac = strip_trailing_zeroes(fraction)
+    let out: str = ""
+    if negative && !(integer == "0" && frac.len() == 0u64) { out.push("-") }
+    out.push(integer.clone())
+    if frac.len() > 0u64 {
+        out.push(".")
+        out.push(frac)
+    }
+    out
+}
+
+/// Compares magnitudes of two non-negative decimals: -1, 0, or 1.
+fn compare_magnitude(a: DataDecimal, b: DataDecimal) -> i64 {
+    let (ai, af) = decimal_parts(a)
+    let (bi, bf) = decimal_parts(b)
+    if ai.len() != bi.len() {
+        return if ai.len() < bi.len() { -1i64 } else { 1i64 }
+    }
+    let ic = std.text.cmp(ai, bi)
+    match ic {
+        .Less => return -1i64
+        .Greater => return 1i64
+        .Equal => {}
+    }
+    let width = if af.len() >= bf.len() { af.len() } else { bf.len() }
+    let fa: str = ""
+    fa.push(af.clone())
+    for _ in 0..(width - af.len()) { fa.push("0") }
+    let fb: str = ""
+    fb.push(bf.clone())
+    for _ in 0..(width - bf.len()) { fb.push("0") }
+    match std.text.cmp(fa, fb) {
+        .Less => -1i64
+        .Greater => 1i64
+        .Equal => 0i64
+    }
+}
+
+/// Exact numeric compare returning -1, 0, or 1.
+pub fn DataDecimal.compare(a: DataDecimal, b: DataDecimal) -> i64 {
+    let na = decimal_negative(a)
+    let nb = decimal_negative(b)
+    let az = decimal_magnitude(a) == 0u64
+    let bz = decimal_magnitude(b) == 0u64
+    if az && bz { return 0i64 }
+    if na && !nb { return -1i64 }
+    if !na && nb { return 1i64 }
+    let mag = compare_magnitude(a, b)
+    if na { -mag } else { mag }
+}
+
+pub fn DataDecimal.is_negative(d: DataDecimal) -> bool {
+    d.coefficient < 0i64
+}
+
+pub fn DataDecimal.is_zero(d: DataDecimal) -> bool {
+    d.coefficient == 0i64
+}
+
+pub fn DataDecimal.abs(d: DataDecimal) -> DataDecimal {
+    if d.coefficient < 0i64 {
+        DataDecimal { coefficient: 0i64 - d.coefficient, scale: d.scale }
+    } else {
+        d
+    }
+}
+
+pub fn DataDecimal.negate(d: DataDecimal) -> DataDecimal {
+    DataDecimal { coefficient: 0i64 - d.coefficient, scale: d.scale }
+}
+
+/// Adds two exact decimals; fails when the normalized result leaves i64 range.
+pub fn DataDecimal.add(a: DataDecimal, b: DataDecimal) -> DataDecimal fails { DecimalError } {
+    let scale = if a.scale >= b.scale { a.scale } else { b.scale }
+    let da = decimal_magnitude(a)
+    let db = decimal_magnitude(b)
+    let sa = scale - a.scale
+    let sb = scale - b.scale
+    let digits_a = pad_decimal_digits(da, sa)
+    let digits_b = pad_decimal_digits(db, sb)
+    let signed_a = if decimal_negative(a) { "-" } else { "" }
+    let signed_b = if decimal_negative(b) { "-" } else { "" }
+    let text_a = "${signed_a}${digits_a}"
+    let text_b = "${signed_b}${digits_b}"
+    let int_a: i64 = try { std.num.parse_i64(text_a)? } catch { _ => { fail DecimalError.OutOfRange } }
+    let int_b: i64 = try { std.num.parse_i64(text_b)? } catch { _ => { fail DecimalError.OutOfRange } }
+    let sum = try {
+        std.i64.checked_add(int_a, int_b)?
+    } catch {
+        _ => { fail DecimalError.OutOfRange }
+    }
+    DataDecimal.new(sum, scale)?
+}
+
+fn pad_decimal_digits(magnitude: u64, zeros: u32) -> str {
+    let out: str = ""
+    out.push_u64(magnitude)
+    for _ in 0..zeros { out.push("0") }
+    out
+}
+
+/// Subtracts `b` from `a`.
+pub fn DataDecimal.subtract(a: DataDecimal, b: DataDecimal) -> DataDecimal fails { DecimalError } {
+    DataDecimal.add(a, DataDecimal.negate(b))?
+}
+
+/// A UTC instant as Unix seconds plus non-negative nanoseconds.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct DataTimestamp {
+    pub seconds: i64,
+    pub nanos: u32
+}
+
+pub const TIMESTAMP_MIN_SECONDS: i64 = -62_167_219_200
+pub const TIMESTAMP_MAX_SECONDS: i64 = 253_402_300_799
+
+pub fn DataTimestamp.new(seconds: i64, nanos: u32) -> DataTimestamp fails { FormatError } {
+    if seconds < TIMESTAMP_MIN_SECONDS || seconds > TIMESTAMP_MAX_SECONDS {
+        fail FormatError.DateOutOfRange
+    }
+    if nanos >= 1_000_000_000u32 { fail FormatError.DateOutOfRange }
+    DataTimestamp { seconds, nanos }
+}
+
+/// A value with no implicit type coercion.
+@derive(Eq, Show)
+pub enum DataValue {
+    Null
+    Bool(bool)
+    Integer(i64)
+    Float(f64)
+    Decimal(DataDecimal)
+    String(str)
+    Timestamp(DataTimestamp)
+    List(Vec<DataValue>)
+    Object(Map<str, DataValue>)
+}
+
+pub fn DataValue.value_type(v: DataValue) -> ValueType {
+    match v {
+        .Null => .Null
+        .Bool(_) => .Bool
+        .Integer(_) => .Integer
+        .Float(_) => .Float
+        .Decimal(_) => .Decimal
+        .String(_) => .String
+        .Timestamp(_) => .Timestamp
+        .List(_) => .List
+        .Object(_) => .Object
+    }
+}
+
+pub fn DataValue.is_null(v: DataValue) -> bool {
+    match v {
+        .Null => true
+        _ => false
+    }
+}
+
+/// Renders scalar values for formatting; containers are rejected.
+pub fn DataValue.scalar_text(v: DataValue) -> Option<str> {
+    match v {
+        .Null => .Some("null".clone())
+        .Bool(b) => if b { .Some("true".clone()) } else { .Some("false".clone()) }
+        .Integer(i) => {
+            let s: str = ""
+            s.push_i64(i)
+            .Some(s)
+        }
+        .Float(f) => .Some("${f}")
+        .Decimal(d) => .Some(DataDecimal.text(d))
+        .String(s) => .Some(s.clone())
+        .Timestamp(t) => .Some(timestamp_plain_text(t))
+        .List(_) => .None
+        .Object(_) => .None
+    }
+}
+
+pub fn timestamp_plain_text(t: DataTimestamp) -> str {
+    let sign = if t.seconds < 0i64 { "-" } else { "" }
+    let secs: u64 = if t.seconds < 0i64 {
+        let plus = t.seconds + 1i64
+        (0i64 - plus).to_u64() + 1u64
+    } else {
+        t.seconds.to_u64()
+    }
+    let s: str = ""
+    s.push("${sign}${secs}")
+    if t.nanos > 0u32 {
+        s.push(".")
+        s.push_u64(t.nanos.to_u64())
+    }
+    s
+}
+
+pub fn DataValue.from_integer(i: i64) -> DataValue { .Integer(i) }
+pub fn DataValue.from_bool(b: bool) -> DataValue { .Bool(b) }
+pub fn DataValue.from_string(s: str) -> DataValue { .String(s.clone()) }
+pub fn DataValue.from_float(f: f64) -> DataValue { .Float(f) }
+pub fn DataValue.from_decimal(d: DataDecimal) -> DataValue { .Decimal(d) }
+pub fn DataValue.from_timestamp(t: DataTimestamp) -> DataValue { .Timestamp(t) }
+pub fn DataValue.null() -> DataValue { .Null }
+pub fn DataValue.list(move items: Vec<DataValue>) -> DataValue { .List(items) }
+pub fn DataValue.object(move fields: Map<str, DataValue>) -> DataValue { .Object(fields) }
+
+/// Number of significant display characters used in deterministic key building.
+pub fn data_value_key(v: DataValue) -> str {
+    match v {
+        .Null => "N".clone()
+        .Bool(b) => if b { "B1".clone() } else { "B0".clone() }
+        .Integer(i) => "I${i}"
+        .Float(f) => "F${f}"
+        .Decimal(d) => "D${DataDecimal.text(d)}"
+        .String(s) => "S${s}"
+        .Timestamp(t) => "T${t.seconds}.${t.nanos}"
+        .List(items) => {
+            let out: str = "L["
+            for item in items {
+                out.push("${data_value_key(item)};")
+            }
+            out.push("]")
+            out
+        }
+        .Object(_) => {
+            let out: str = "${v}"
+            "O${out}"
+        }
+    }
+}

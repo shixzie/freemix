@@ -1,0 +1,868 @@
+namespace freemix.switcher
+
+/// One mix bank: its own Program/Preview bus pair, selected transition style
+/// and duration, in-flight automatic transition, T-bar, and Fade-to-Black.
+@derive(Copy, Eq, Hash, Show)
+pub struct MixState {
+    pub number: u8
+    pub program: MixSource
+    pub preview: Option<MixSource>
+    pub transition_kind: TransitionKind
+    pub transition_duration: u32
+    pub transition: Option<TransitionRun>
+    pub t_bar: Option<TBarState>
+    pub fade_to_black: FadeToBlackController
+}
+
+pub fn MixState.new(number: u8, config: MixConfig) -> MixState {
+    let program: MixSource = match config {
+        .PreviewProgram { program, .. } => program,
+        .OutputOnly { program } => program,
+    }
+    let preview: Option<MixSource> = match config {
+        .PreviewProgram { preview, .. } => .Some(preview),
+        .OutputOnly { .. } => .None,
+    }
+    MixState {
+        number,
+        program,
+        preview,
+        transition_kind: .Fade,
+        transition_duration: 30,
+        transition: .None,
+        t_bar: .None,
+        fade_to_black: FadeToBlackController.default(),
+    }
+}
+
+pub fn MixState.mode(mix: MixState) -> MixMode {
+    match mix.preview {
+        .Some(_) => .PreviewProgram,
+        .None => .OutputOnly,
+    }
+}
+
+/// Whether a mix is idle (no automatic transition and no T-bar).
+pub fn MixState.is_idle(mix: MixState) -> bool {
+    mix.transition is .None && mix.t_bar is .None
+}
+
+/// Complete desired switcher state. All fields are public for inspection and
+/// JSON/persistence bridging in Wave 2; mutation goes through `step`.
+@derive(Eq, Hash)
+pub struct SwitcherState {
+    pub inputs: Vec<freemix.types.InputId>
+    pub mixes: Vec<MixState>
+    pub overlays: Vec<OverlayChannelState>
+    pub stingers: Vec<StingerSlotState>
+    pub logical_outputs: Vec<Option<LogicalOutputConfig>>
+    pub streams: Vec<StreamState>
+    pub recorders: Vec<RecorderState>
+    pub fade_to_black_curve: u8
+}
+
+pub fn empty_overlays() -> Vec<OverlayChannelState> {
+    let overlays: Vec<OverlayChannelState> = Vec.with_capacity(OVERLAY_CHANNEL_COUNT)
+    for _ in 0..OVERLAY_CHANNEL_COUNT {
+        overlays.push(OverlayChannelState.empty())
+    }
+    overlays
+}
+
+pub fn empty_stingers() -> Vec<StingerSlotState> {
+    let stingers: Vec<StingerSlotState> = Vec.with_capacity(STINGER_SLOT_COUNT)
+    for _ in 0..STINGER_SLOT_COUNT {
+        stingers.push(StingerSlotState {
+            descriptor: .None,
+            preload_state: .NotRequested,
+            phase: .Idle,
+        })
+    }
+    stingers
+}
+
+pub fn empty_logical_outputs() -> Vec<Option<LogicalOutputConfig>> {
+    let outputs: Vec<Option<LogicalOutputConfig>> = Vec.with_capacity(LOGICAL_OUTPUT_COUNT)
+    for _ in 0..LOGICAL_OUTPUT_COUNT {
+        outputs.push(.None)
+    }
+    outputs
+}
+
+pub fn initial_recorders() -> Vec<RecorderState> {
+    let recorders: Vec<RecorderState> = Vec.with_capacity(RECORDER_SLOT_COUNT)
+    for slot in 1..=RECORDER_SLOT_COUNT {
+        recorders.push(RecorderState {
+            slot: slot.to_u8(),
+            armed: false,
+            running: false,
+        })
+    }
+    recorders
+}
+
+pub fn empty_state_shell(
+    move inputs: Vec<freemix.types.InputId>,
+    move mixes: Vec<MixState>,
+) -> SwitcherState {
+    SwitcherState {
+        inputs,
+        mixes,
+        overlays: empty_overlays(),
+        stingers: empty_stingers(),
+        logical_outputs: empty_logical_outputs(),
+        streams: [],
+        recorders: initial_recorders(),
+        fade_to_black_curve: 0,
+    }
+}
+
+/// Default valid switcher used by the service layer: inputs 1..=4, Main on 1
+/// with Preview on 2.
+pub fn SwitcherState.initial() -> SwitcherState {
+    let inputs: Vec<freemix.types.InputId> = [input(1), input(2), input(3), input(4)]
+    let main = MixState.new(1, .PreviewProgram { program: .Input(input(1)), preview: .Input(input(2)) })
+    let mixes: Vec<MixState> = [main]
+    empty_state_shell(move inputs, move mixes)
+}
+
+/// Creates a swallow with distinct initial Program and Preview inputs.
+pub fn SwitcherState.new(
+    inputs: Vec<freemix.types.InputId>,
+    program: freemix.types.InputId,
+    preview: freemix.types.InputId,
+) -> SwitcherState fails { Refusal } {
+    if inputs.len() > MAX_MIX_BANK_INPUTS {
+        fail Refusal.TooManyInputs { requested: inputs.len(), maximum: MAX_MIX_BANK_INPUTS }
+    }
+    for i in 0..inputs.len() {
+        if inputs[i].value == 0 {
+            fail Refusal.InvalidInputId { value: inputs[i].value }
+        }
+        for j in 0..i {
+            if inputs[j] == inputs[i] {
+                fail Refusal.DuplicateInput { input: inputs[i] }
+            }
+        }
+    }
+    let has_program = false
+    let has_preview = false
+    for candidate in inputs {
+        if candidate == program { has_program = true }
+        if candidate == preview { has_preview = true }
+    }
+    if !has_program { fail Refusal.UnknownInput { input: program } }
+    if !has_preview { fail Refusal.UnknownInput { input: preview } }
+    if program == preview {
+        fail Refusal.PreviewEqualsProgram { mix: 1, source: .Input(preview) }
+    }
+    let main = MixState.new(1, .PreviewProgram { program: .Input(program), preview: .Input(preview) })
+    let mixes: Vec<MixState> = [main]
+    empty_state_shell(inputs.clone(), move mixes)
+}
+
+pub fn SwitcherState.mix(state: SwitcherState, number: u8) -> Option<MixState> {
+    for i in 0..state.mixes.len() {
+        if state.mixes[i].number == number {
+            return .Some(state.mixes[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn mix_index(state: SwitcherState, number: u8) -> Option<u64> {
+    for i in 0..state.mixes.len() {
+        if state.mixes[i].number == number {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn SwitcherState.overlay_channel(state: SwitcherState, channel: u8) -> Option<OverlayChannelState> {
+    if channel < 1 || channel > OVERLAY_CHANNEL_COUNT {
+        return .None
+    }
+    let index = (channel - 1).to_u64()
+    if index >= state.overlays.len() {
+        return .None
+    }
+    .Some(state.overlays[index].clone())
+}
+
+pub fn SwitcherState.stinger_slot(state: SwitcherState, slot: u8) -> Option<StingerSlotState> {
+    if slot < 1 || slot > STINGER_SLOT_COUNT {
+        return .None
+    }
+    let index = (slot - 1).to_u64()
+    if index >= state.stingers.len() {
+        return .None
+    }
+    .Some(state.stingers[index].clone())
+}
+
+pub fn SwitcherState.logical_output(state: SwitcherState, slot: u8) -> Option<LogicalOutputConfig> {
+    if slot < 1 || slot > LOGICAL_OUTPUT_COUNT {
+        return .None
+    }
+    let index = (slot - 1).to_u64()
+    if index >= state.logical_outputs.len() {
+        return .None
+    }
+    match state.logical_outputs[index].clone() {
+        .Some(config) => .Some(config.clone()),
+        .None => .None,
+    }
+}
+
+pub fn SwitcherState.stream_state(state: SwitcherState, target: u64) -> Option<StreamState> {
+    for stream in state.streams {
+        if stream.target == target {
+            return .Some(stream.clone())
+        }
+    }
+    .None
+}
+
+pub fn SwitcherState.recorder_state(state: SwitcherState, slot: u8) -> Option<RecorderState> {
+    if slot < 1 || slot > RECORDER_SLOT_COUNT {
+        return .None
+    }
+    let index = (slot - 1).to_u64()
+    if index >= state.recorders.len() {
+        return .None
+    }
+    .Some(state.recorders[index])
+}
+
+pub fn SwitcherState.fade_to_black_curve_kind(state: SwitcherState) -> freemix.types.FadeToBlackCurve {
+    fade_curve_from_code(state.fade_to_black_curve)
+}
+
+pub fn MixSource.visual_program(mix: MixState) -> MixSource {
+    mix.program
+}
+
+/// Whether `mix` is referenced by another mix's Program, Preview, running
+/// automatic transition endpoints, or manual T-bar endpoints.
+pub fn mix_referenced_by(state: SwitcherState, target: u8) -> Option<u8> {
+    for mix in state.mixes {
+        if mix.number != target && mix_references_mix(mix, target) {
+            return .Some(mix.number)
+        }
+    }
+    .None
+}
+
+pub fn mix_references_mix(mix: MixState, target: u8) -> bool {
+    if source_references_mix(mix.program, target) { return true }
+    match mix.preview {
+        .Some(source) if source_references_mix(source, target) => return true,
+        _ => {},
+    }
+    match mix.transition {
+        .Some(run) if source_references_mix(run.from, target) || source_references_mix(run.to, target) => {
+            return true
+        }
+        _ => {},
+    }
+    match mix.t_bar {
+        .Some(t_bar) if source_references_mix(t_bar.from, target) || source_references_mix(t_bar.to, target) => {
+            return true
+        }
+        _ => {},
+    }
+    false
+}
+
+pub fn source_references_mix(source: MixSource, target: u8) -> bool {
+    match source {
+        .Mix(number) => number == target,
+        .Input(_) => false,
+    }
+}
+
+/// Whether following mix references from `from` reaches `target`. References
+/// include Program, Preview, transition endpoints, and T-bar endpoints.
+pub fn mix_reaches(state: SwitcherState, from: u8, target: u8) -> bool {
+    let stack: Vec<u8> = [from]
+    let visited: Vec<u8> = []
+    while stack.len() > 0 {
+        let last = stack.len() - 1
+        let current = stack[last]
+        stack.truncate(last)
+        if current == target {
+            return true
+        }
+        let seen = false
+        for v in visited {
+            if v == current { seen = true }
+        }
+        if seen { continue }
+        visited.push(current)
+        match mix_index(state, current) {
+            .Some(index) => {
+                let mix = state.mixes[index]
+                if source_references_mix(mix.program, mix.number) {
+                    stack.push(mix.number)
+                }
+                let refs: Vec<u8> = []
+                collect_mix_refs(mix, mut refs)
+                for number in refs {
+                    stack.push(number)
+                }
+            }
+            .None => {},
+        }
+    }
+    false
+}
+
+fn collect_mix_refs(mix: MixState, mut out: Vec<u8>) {
+    push_source_mix(mix.program, mut out)
+    match mix.preview {
+        .Some(source) => push_source_mix(source, mut out),
+        .None => {},
+    }
+    match mix.transition {
+        .Some(run) => {
+            push_source_mix(run.from, mut out)
+            push_source_mix(run.to, mut out)
+        }
+        .None => {},
+    }
+    match mix.t_bar {
+        .Some(t_bar) => {
+            push_source_mix(t_bar.from, mut out)
+            push_source_mix(t_bar.to, mut out)
+        }
+        .None => {},
+    }
+}
+
+fn push_source_mix(source: MixSource, mut out: Vec<u8>) {
+    match source {
+        .Mix(number) => out.push(number),
+        .Input(_) => {},
+    }
+}
+
+/// Whether any mix references itself directly or transitively.
+pub fn mix_has_cycle(state: SwitcherState) -> bool {
+    for mix in state.mixes {
+        let refs: Vec<u8> = []
+        collect_mix_refs(mix, mut refs)
+        for number in refs {
+            if number == mix.number {
+                return true
+            }
+            if mix_reaches(state, number, mix.number) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn stream_name_valid(name: str) -> bool {
+    if name.trim().len() == 0 { return false }
+    if name.len() > MAX_STREAM_NAME_BYTES { return false }
+    true
+}
+
+pub fn output_referenced_slots(config: LogicalOutputConfig) -> Vec<u8> {
+    let slots: Vec<u8> = []
+    let cfg = config.clone()
+    match cfg.source {
+        .MultiView(cells) => {
+            for cell in cells {
+                match cell {
+                    .Output(slot) => slots.push(slot),
+                    _ => {},
+                }
+            }
+        }
+        _ => {},
+    }
+    slots
+}
+
+/// Whether following multiview Output references from `start` reaches `target`.
+pub fn output_reaches(state: SwitcherState, start: u8, target: u8) -> bool {
+    let stack: Vec<u8> = [start]
+    let visited: Vec<u8> = []
+    while stack.len() > 0 {
+        let last = stack.len() - 1
+        let current = stack[last]
+        stack.truncate(last)
+        let seen = false
+        for v in visited {
+            if v == current { seen = true }
+        }
+        if seen { continue }
+        visited.push(current)
+        match state.logical_output(current) {
+            .Some(config) => {
+                let refs = output_referenced_slots(config)
+                for slot in refs {
+                    if slot == target {
+                        return true
+                    }
+                    stack.push(slot)
+                }
+            }
+            .None => {},
+        }
+    }
+    false
+}
+
+/// First switcher reference to `input`, if any (on-air, Preview, transition
+/// endpoints, overlay source or queue, Stinger media, or logical output).
+pub fn input_usage_of(state: SwitcherState, input: freemix.types.InputId) -> Option<InputUsage> {
+    for mix in state.mixes {
+        if mix.program == .Input(input) { return .Some(.Program) }
+        match mix.preview {
+            .Some(.Input(id)) if id == input => return .Some(.Preview),
+            _ => {},
+        }
+        match mix.transition {
+            .Some(run) if run.from == .Input(input) || run.to == .Input(input) => {
+                return .Some(.Transition)
+            }
+            _ => {},
+        }
+        match mix.t_bar {
+            .Some(t_bar) if t_bar.from == .Input(input) || t_bar.to == .Input(input) => {
+                return .Some(.ManualTransition)
+            }
+            _ => {},
+        }
+    }
+    for i in 0..state.overlays.len() {
+        let channel = state.overlays[i].clone()
+        let number = (i + 1).to_u8()
+        if channel.shows(input) {
+            return .Some(.Overlay(number))
+        }
+        for queued in channel.queue {
+            if queued == input {
+                return .Some(.OverlayQueue(number))
+            }
+        }
+    }
+    for i in 0..state.stingers.len() {
+        let slot = state.stingers[i]
+        match slot.descriptor {
+            .Some(descriptor) if descriptor.media_input == input => {
+                return .Some(.Stinger((i + 1).to_u8()))
+            }
+            _ => {},
+        }
+    }
+    for i in 0..state.logical_outputs.len() {
+        match state.logical_outputs[i].clone() {
+            .Some(config) => {
+                let slot = (i + 1).to_u8()
+                if config_source_uses_input(config.source, input) {
+                    return .Some(.LogicalOutput(slot))
+                }
+            }
+            .None => {},
+        }
+    }
+    .None
+}
+
+fn config_source_uses_input(source: OutputSource, input: freemix.types.InputId) -> bool {
+    let src = source.clone()
+    match src {
+        .Input(id) => id == input,
+        .MultiView(cells) => {
+            for cell in cells {
+                match cell {
+                    .Input(id) if id == input => return true,
+                    _ => {},
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Walks every state safety invariant and appends each violation. Used by the
+/// verify model checker and property tests without depending on `verify`.
+pub fn invariant_violations(state: SwitcherState) -> Vec<InvariantViolation> {
+    let broken: Vec<InvariantViolation> = []
+    // Input inventory.
+    if state.inputs.len() > MAX_MIX_BANK_INPUTS {
+        broken.push(.InvalidInputInventory)
+    }
+    for i in 0..state.inputs.len() {
+        if state.inputs[i].value == 0 {
+            broken.push(.InvalidInputInventory)
+        }
+        for j in 0..i {
+            if state.inputs[j] == state.inputs[i] {
+                broken.push(.InvalidInputInventory)
+            }
+        }
+    }
+    // Mix bank identity and Program/Preview source validity.
+    if state.mixes.len() > MIX_BANK_CAPACITY {
+        broken.push(.InvalidMixNumber)
+    }
+    let has_main = false
+    for i in 0..state.mixes.len() {
+        let mix = state.mixes[i]
+        if mix.number < 1 || mix.number > MIX_BANK_CAPACITY.to_u8() {
+            broken.push(.InvalidMixNumber)
+        }
+        if mix.number == 1 { has_main = true }
+        for j in 0..i {
+            if state.mixes[j].number == mix.number {
+                broken.push(.DuplicateMixNumber)
+            }
+        }
+    }
+    if !has_main {
+        broken.push(.MissingMainMix)
+    }
+    for i in 0..state.mixes.len() {
+        let mix = state.mixes[i]
+        if mix.number == 1 && mix.preview is .None {
+            broken.push(.MainMixWithoutPreview)
+        }
+        if !mix.program.is_known(state) {
+            broken.push(.UnknownProgramSource)
+        }
+        match mix.preview {
+            .Some(source) => {
+                if !source.is_known(state) {
+                    broken.push(.UnknownPreviewSource)
+                }
+                if source == mix.program {
+                    broken.push(.PreviewEqualsProgram)
+                }
+            }
+            .None => {},
+        }
+        if mix.transition_duration == 0 || mix.transition_duration > MAX_MIX_TRANSITION_DURATION_FRAMES {
+            broken.push(.DurationInvalid)
+        }
+        match mix.transition {
+            .Some(run) => {
+                if run.duration_frames == 0 || run.duration_frames > MAX_MIX_TRANSITION_DURATION_FRAMES || run.elapsed_frames > run.duration_frames {
+                    broken.push(.DurationInvalid)
+                }
+                if run.swapped {
+                    if mix.program != run.to {
+                        broken.push(.TransitionEndpointsMismatch)
+                    }
+                    match mix.preview {
+                        .Some(preview) if preview != run.from => broken.push(.TransitionEndpointsMismatch),
+                        _ => {},
+                    }
+                } else {
+                    if run.from != mix.program {
+                        broken.push(.TransitionEndpointsMismatch)
+                    }
+                    match mix.preview {
+                        .Some(preview) if run.to != preview => broken.push(.TransitionEndpointsMismatch),
+                        .None => {
+                            if !run.to.is_known(state) {
+                                broken.push(.TransitionEndpointsMismatch)
+                            }
+                        }
+                        _ => {},
+                    }
+                }
+                match run.kind {
+                    .Stinger { slot } => {
+                        if slot < 1 || slot > STINGER_SLOT_COUNT.to_u8() {
+                            broken.push(.StingerPhaseInvalid)
+                        }
+                        if run.cut_point_frames > run.duration_frames {
+                            broken.push(.StingerCutPointInvalid)
+                        }
+                    }
+                    _ => {},
+                }
+            }
+            .None => {},
+        }
+        match mix.t_bar {
+            .Some(t_bar) => {
+                if t_bar.position > T_BAR_MAX_BASIS_POINTS.to_u16() || t_bar.interval_start > T_BAR_MAX_BASIS_POINTS.to_u16() {
+                    broken.push(.TBarPositionOutOfRange)
+                }
+                if t_bar.from != mix.program {
+                    broken.push(.TBarEndpointsMismatch)
+                }
+                match mix.preview {
+                    .Some(preview) if t_bar.to != preview => broken.push(.TBarEndpointsMismatch),
+                    .None => broken.push(.TBarEndpointsMismatch),
+                    _ => {},
+                }
+            }
+            .None => {},
+        }
+        let ftb = mix.fade_to_black
+        if ftb.position > FADE_TO_BLACK_DENOMINATOR {
+            broken.push(.FadeToBlackPositionOutOfRange)
+        }
+        match ftb.target {
+            .Live => {
+                match ftb.automatic {
+                    .None => {
+                        if ftb.position != 0 {
+                            broken.push(.FadeToBlackTargetMovedWrongWay)
+                        }
+                    }
+                    .Some(motion) => {
+                        if ftb.position > motion.start {
+                            broken.push(.FadeToBlackTargetMovedWrongWay)
+                        }
+                    }
+                }
+            }
+            .Black => {
+                match ftb.automatic {
+                    .None => {
+                        if ftb.position != FADE_TO_BLACK_DENOMINATOR {
+                            broken.push(.FadeToBlackTargetMovedWrongWay)
+                        }
+                    }
+                    .Some(motion) => {
+                        if ftb.position < motion.start {
+                            broken.push(.FadeToBlackTargetMovedWrongWay)
+                        }
+                    }
+                }
+            }
+        }
+        match ftb.automatic {
+            .Some(motion) => {
+                if motion.duration_frames == 0 || motion.duration_frames > MAX_FADE_TO_BLACK_DURATION_FRAMES || motion.elapsed_frames > motion.duration_frames {
+                    broken.push(.FadeToBlackAutomaticOutOfRange)
+                }
+                if motion.start > FADE_TO_BLACK_DENOMINATOR {
+                    broken.push(.FadeToBlackAutomaticOutOfRange)
+                }
+                let end = fade_to_black_endpoint(motion.target)
+                if motion.target is .Black && ftb.position < motion.start {
+                    // already reported above
+                }
+                if motion.target is .Live && ftb.position > motion.start {
+                    // already reported above
+                }
+                if motion.target is .Black && end < motion.start {
+                    broken.push(.FadeToBlackAutomaticOutOfRange)
+                }
+                if motion.target is .Live && end > motion.start {
+                    broken.push(.FadeToBlackAutomaticOutOfRange)
+                }
+            }
+            .None => {},
+        }
+    }
+    if mix_has_cycle(state) {
+        broken.push(.MixCycle)
+    }
+    // Overlays.
+    if state.overlays.len() != OVERLAY_CHANNEL_COUNT {
+        broken.push(.OverlayInvalidDuration)
+    }
+    for i in 0..state.overlays.len() {
+        let channel = state.overlays[i].clone()
+        if channel.queue.len() > MAX_OVERLAY_QUEUE_DEPTH {
+            broken.push(.OverlayQueueTooDeep)
+        }
+        if channel.duration_frames == 0 || channel.duration_frames > MAX_OVERLAY_TRANSITION_DURATION_FRAMES {
+            broken.push(.OverlayInvalidDuration)
+        }
+        if channel.active && channel.source is .None {
+            broken.push(.OverlayUnknownInput)
+        }
+        match channel.source {
+            .Some(input) => {
+                if !input_known(state, input) {
+                    broken.push(.OverlayUnknownInput)
+                }
+            }
+            .None => {},
+        }
+        for queued in channel.queue {
+            if !input_known(state, queued) {
+                broken.push(.OverlayUnknownInput)
+            }
+        }
+        match channel.automatic {
+            .Some(automatic) => {
+                if automatic.duration_frames == 0 || automatic.elapsed_frames > automatic.duration_frames {
+                    broken.push(.OverlayInvalidDuration)
+                }
+            }
+            .None => {},
+        }
+    }
+    // Stinger slots.
+    if state.stingers.len() != STINGER_SLOT_COUNT {
+        broken.push(.StingerPhaseInvalid)
+    }
+    for i in 0..state.stingers.len() {
+        let slot = state.stingers[i]
+        match slot.descriptor {
+            .Some(descriptor) => {
+                if !input_known(state, descriptor.media_input) {
+                    broken.push(.StingerDescriptorUnknownInput)
+                }
+            }
+            .None => {
+                if slot.phase != .Idle {
+                    broken.push(.StingerPhaseInvalid)
+                }
+            }
+        }
+        match slot.phase {
+            .Armed => {
+                if slot.descriptor is .None || slot.preload_state != .Ready {
+                    broken.push(.StingerPhaseInvalid)
+                }
+            }
+            .PlayingBeforeCut | .SceneSwap | .Tail => {
+                // Must correspond to some mix's running Stinger transition.
+                let slot_number = (i + 1).to_u8()
+                let found = false
+                for mix in state.mixes {
+                    match mix.transition {
+                        .Some(run) => {
+                            match run.kind {
+                                .Stinger { slot: run_slot } if run_slot == slot_number => found = true,
+                                _ => {},
+                            }
+                        }
+                        .None => {},
+                    }
+                }
+                if !found {
+                    broken.push(.StingerPhaseInvalid)
+                }
+            }
+            .Complete => {
+                if slot.descriptor is .None || slot.preload_state != .Ready {
+                    broken.push(.StingerPhaseInvalid)
+                }
+            }
+            .Idle => {},
+        }
+    }
+    // Logical outputs and cross-point cycles.
+    if state.logical_outputs.len() != LOGICAL_OUTPUT_COUNT {
+        broken.push(.LogicalOutputDuplicateSlot)
+    }
+    for i in 0..state.logical_outputs.len() {
+        match state.logical_outputs[i].clone() {
+            .Some(config) => {
+                let slot = (i + 1).to_u8()
+                for j in 0..i {
+                    match state.logical_outputs[j].clone() {
+                        .Some(other) if other.output == config.output => {
+                            broken.push(.LogicalOutputDuplicateId)
+                        }
+                        _ => {},
+                    }
+                }
+                let cfg = config.clone()
+                match cfg.source {
+                    .Input(id) => {
+                        if !input_known(state, id) {
+                            broken.push(.LogicalOutputUnknownInput)
+                        }
+                    }
+                    .Mix(number) => {
+                        if !mix_configured(state, number) {
+                            broken.push(.LogicalOutputUnknownMix)
+                        }
+                    }
+                    .MultiView(cells) => {
+                        if cells.len() == 0 || cells.len() > MAX_OUTPUT_MULTIVIEW_CELLS {
+                            broken.push(.LogicalOutputInvalidMultiview)
+                        }
+                        for a in 0..cells.len() {
+                            for b in 0..a {
+                                if cells[a] == cells[b] {
+                                    broken.push(.LogicalOutputInvalidMultiview)
+                                }
+                            }
+                            match cells[a] {
+                                .Input(id) => {
+                                    if !input_known(state, id) {
+                                        broken.push(.LogicalOutputUnknownInput)
+                                    }
+                                }
+                                .Mix(number) => {
+                                    if !mix_configured(state, number) {
+                                        broken.push(.LogicalOutputUnknownMix)
+                                    }
+                                }
+                                .Output(referenced) => {
+                                    if referenced < 1 || referenced > LOGICAL_OUTPUT_COUNT.to_u8() {
+                                        broken.push(.LogicalOutputUnknownReference)
+                                    } else {
+                                        match state.logical_output(referenced) {
+                                            .None => broken.push(.LogicalOutputUnknownReference),
+                                            .Some(_) => {
+                                                if referenced == slot {
+                                                    broken.push(.LogicalOutputCycle)
+                                                } else if output_reaches(state, referenced, slot) {
+                                                    broken.push(.LogicalOutputCycle)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {},
+                            }
+                        }
+                    }
+                    _ => {},
+                }
+            }
+            .None => {},
+        }
+    }
+    // Streams.
+    if state.streams.len() > MAX_STREAM_COUNT {
+        broken.push(.StreamInventoryInvalid)
+    }
+    for i in 0..state.streams.len() {
+        let stream = state.streams[i].clone()
+        if stream.target == 0 || !stream_name_valid(stream.name) {
+            broken.push(.StreamInventoryInvalid)
+        }
+        for j in 0..i {
+            if state.streams[j].target == stream.target {
+                broken.push(.StreamInventoryInvalid)
+            }
+        }
+        if stream.running && !stream.armed {
+            broken.push(.StreamRunningWithoutArmed)
+        }
+    }
+    // Recorders.
+    if state.recorders.len() != RECORDER_SLOT_COUNT {
+        broken.push(.RecorderRunningWithoutArmed)
+    }
+    for i in 0..state.recorders.len() {
+        let recorder = state.recorders[i]
+        if recorder.slot != (i + 1).to_u8() {
+            broken.push(.RecorderRunningWithoutArmed)
+        }
+        if recorder.running && !recorder.armed {
+            broken.push(.RecorderRunningWithoutArmed)
+        }
+    }
+    broken
+}

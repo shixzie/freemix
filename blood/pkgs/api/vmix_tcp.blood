@@ -1,0 +1,675 @@
+namespace freemix.api
+
+/// Maximum number of concurrently open sessions in one TCP hub.
+pub const MAX_TCP_SESSIONS: u64 = 64
+/// Maximum byte length of an operator-facing error message in a response.
+pub const MAX_TCP_MESSAGE_BYTES: u64 = 256
+
+/// Event streams a TCP session may subscribe to.
+@derive(Copy, Eq, Show)
+pub enum VmixSubscriptionTopic {
+    Tally
+    Acts
+}
+
+pub fn VmixSubscriptionTopic.keyword(topic: VmixSubscriptionTopic) -> str {
+    match topic {
+        .Tally => "TALLY"
+        .Acts => "ACTS"
+    }
+}
+
+priv fn vmix_subscription_from_text(value: str) -> Option<VmixSubscriptionTopic> {
+    let lower = vmix_ascii_lower(value)
+    if lower == "tally" {
+        .Some(VmixSubscriptionTopic.Tally)
+    } else if lower == "acts" {
+        .Some(VmixSubscriptionTopic.Acts)
+    } else {
+        .None
+    }
+}
+
+/// One parsed TCP API request line.
+@derive(Eq, Show)
+pub enum VmixTcpRequest {
+    Function { function: str, query: str }
+    Tally
+    Xml
+    XmlText { xpath: str }
+    Subscribe(VmixSubscriptionTopic)
+    Unsubscribe(VmixSubscriptionTopic)
+    Acts { activator: str, input: Option<str> }
+    Version
+    Quit
+}
+
+/// A line that cannot be parsed into a `VmixTcpRequest`.
+@derive(Eq, Show)
+pub enum VmixTcpRequestError {
+    LineTooLong
+    EmbeddedLineEnding
+    UnknownCommand
+    InvalidArguments { command: str, reason: str }
+}
+
+pub fn VmixTcpRequestError.text(error: VmixTcpRequestError) -> str {
+    match error {
+        .LineTooLong => "Line too long"
+        .EmbeddedLineEnding => "Embedded line ending"
+        .UnknownCommand => "Unknown command"
+        .InvalidArguments { reason, .. } => reason.clone()
+    }
+}
+
+pub fn VmixTcpRequestError.response(error: VmixTcpRequestError) -> str {
+    match error {
+        .InvalidArguments { command, reason } => vmix_tcp_error_line(command, reason)
+        other => {
+            let message = VmixTcpRequestError.text(other)
+            "ERROR ${vmix_single_line(message, MAX_TCP_MESSAGE_BYTES)}\r\n"
+        }
+    }
+}
+
+/// Parses one TCP API line. Command keywords match ASCII case-insensitively;
+/// one trailing CRLF is accepted.
+pub fn parse_tcp_request(line: str) -> VmixTcpRequest fails { VmixTcpRequestError } {
+    let body = line.clone()
+    if std.text.ends_with(line, "\r\n") {
+        body = line[0..line.len() - 2].clone()
+    }
+    if body.len() > MAX_TCP_LINE_BYTES {
+        fail VmixTcpRequestError.LineTooLong
+    }
+    for i in 0..body.len() {
+        let byte = std.text.byte(body, i)
+        if byte == '\r' || byte == '\n' {
+            fail VmixTcpRequestError.EmbeddedLineEnding
+        }
+    }
+    let (keyword, rest) = vmix_split_space(body)
+    let upper = vmix_ascii_upper(keyword)
+    match upper {
+        "FUNCTION" => {
+            let (function, query) = vmix_split_space(rest)
+            if function.len() == 0 {
+                fail VmixTcpRequestError.InvalidArguments {
+                    command: "FUNCTION",
+                    reason: "Missing function name",
+                }
+            }
+            VmixTcpRequest.Function { function, query }
+        }
+        "TALLY" => {
+            if rest.len() > 0 {
+                fail VmixTcpRequestError.InvalidArguments {
+                    command: "TALLY",
+                    reason: "Command takes no arguments",
+                }
+            }
+            VmixTcpRequest.Tally
+        }
+        "XML" => {
+            if rest.len() > 0 {
+                fail VmixTcpRequestError.InvalidArguments {
+                    command: "XML",
+                    reason: "Command takes no arguments",
+                }
+            }
+            VmixTcpRequest.Xml
+        }
+        "VERSION" => {
+            if rest.len() > 0 {
+                fail VmixTcpRequestError.InvalidArguments {
+                    command: "VERSION",
+                    reason: "Command takes no arguments",
+                }
+            }
+            VmixTcpRequest.Version
+        }
+        "QUIT" => {
+            if rest.len() > 0 {
+                fail VmixTcpRequestError.InvalidArguments {
+                    command: "QUIT",
+                    reason: "Command takes no arguments",
+                }
+            }
+            VmixTcpRequest.Quit
+        }
+        "XMLTEXT" => {
+            if rest.len() == 0 {
+                fail VmixTcpRequestError.InvalidArguments {
+                    command: "XMLTEXT",
+                    reason: "Missing XPath",
+                }
+            }
+            VmixTcpRequest.XmlText { xpath: rest.clone() }
+        }
+        "SUBSCRIBE" => {
+            let topic = match vmix_subscription_from_text(rest) {
+                .Some(topic) => topic,
+                .None => fail VmixTcpRequestError.InvalidArguments {
+                    command: "SUBSCRIBE",
+                    reason: "Unknown subscription",
+                },
+            }
+            VmixTcpRequest.Subscribe(topic)
+        }
+        "UNSUBSCRIBE" => {
+            let topic = match vmix_subscription_from_text(rest) {
+                .Some(topic) => topic,
+                .None => fail VmixTcpRequestError.InvalidArguments {
+                    command: "UNSUBSCRIBE",
+                    reason: "Unknown subscription",
+                },
+            }
+            VmixTcpRequest.Unsubscribe(topic)
+        }
+        "ACTS" => {
+            let (activator, input) = vmix_split_space(rest)
+            if activator.len() == 0 {
+                fail VmixTcpRequestError.InvalidArguments {
+                    command: "ACTS",
+                    reason: "Missing activator",
+                }
+            }
+            let parsed_input: Option<str> = match input.len() {
+                0u64 => .None,
+                _ => .Some(input),
+            }
+            VmixTcpRequest.Acts { activator, input: parsed_input }
+        }
+        _ => fail VmixTcpRequestError.UnknownCommand,
+    }
+}
+
+/// Session-level misuse by the transport, distinct from client protocol errors.
+@derive(Copy, Eq, Show)
+pub enum VmixTcpSessionError {
+    Closed
+    FunctionPending
+    NoPendingFunction
+    TooManySessions
+    UnknownSession
+}
+
+pub fn VmixTcpSessionError.text(error: VmixTcpSessionError) -> str {
+    match error {
+        .Closed => "TCP session is closed"
+        .FunctionPending => "a FUNCTION response is still pending"
+        .NoPendingFunction => "no FUNCTION is pending"
+        .TooManySessions => "TCP session limit reached"
+        .UnknownSession => "unknown TCP session"
+    }
+}
+
+/// What the transport must do after one request line.
+@derive(Eq, Show)
+pub enum VmixTcpReply {
+    Respond { payload: str, close: bool }
+    Dispatch(VmixTranslation)
+}
+
+fn vmix_u8_from_bool(value: bool) -> u8 {
+    if value { 1u8 } else { 0u8 }
+}
+
+fn vmix_bit_mask(bit: u64) -> u16 {
+    let mask: u16 = 1u16
+    let i: u64 = 0
+    while i < bit {
+        mask = mask * 2u16
+        i += 1
+    }
+    mask
+}
+
+fn vmix_activator(index: u64) -> str {
+    match index {
+        0u64 => "Input"
+        1u64 => "InputPreview"
+        2u64 => "Overlay1"
+        3u64 => "Overlay2"
+        4u64 => "Overlay3"
+        5u64 => "Overlay4"
+        6u64 => "Overlay5"
+        7u64 => "Overlay6"
+        8u64 => "Overlay7"
+        _ => "Overlay8"
+    }
+}
+
+/// Activator values for one state, indexed by zero-based input ordinal.
+@derive(Eq, Show)
+priv struct VmixActsSnapshot {
+    inputs: Vec<u16>
+    recording: bool
+    streaming: bool
+}
+
+priv fn VmixActsSnapshot.capture(state: VmixCompatState) -> VmixActsSnapshot {
+    let inputs: Vec<u16> = []
+    for input in state.inputs {
+        let bits: u16 = 0
+        if input.id == state.active { bits = bits | 1u16 }
+        if input.id == state.preview { bits = bits | 2u16 }
+        for channel in 0..OVERLAY_CHANNELS {
+            match state.overlays[channel] {
+                .Some(overlay) => if overlay == input.id {
+                    bits = bits | vmix_bit_mask(channel + 2u64)
+                },
+                .None => (),
+            }
+        }
+        inputs.push(bits)
+    }
+    VmixActsSnapshot { inputs, recording: state.recording, streaming: state.streaming }
+}
+
+priv fn VmixActsSnapshot.diff(this: VmixActsSnapshot, next: VmixActsSnapshot, mut output: Vec<str>) {
+    let width = if this.inputs.len() > next.inputs.len() { this.inputs.len() } else { next.inputs.len() }
+    for bit in 0..10u64 {
+        let activator = vmix_activator(bit)
+        let mask = vmix_bit_mask(bit)
+        for target in 0..2u64 {
+            let want = target == 1u64
+            for index in 0..width {
+                let before = index < this.inputs.len() && (this.inputs[index] & mask) != 0u16
+                let after = index < next.inputs.len() && (next.inputs[index] & mask) != 0u16
+                if before != after && after == want {
+                    output.push("ACTS OK ${activator} ${index + 1} ${vmix_u8_from_bool(after)}\r\n")
+                }
+            }
+        }
+    }
+    if this.recording != next.recording {
+        output.push("ACTS OK Recording ${vmix_u8_from_bool(next.recording)}\r\n")
+    }
+    if this.streaming != next.streaming {
+        output.push("ACTS OK Streaming ${vmix_u8_from_bool(next.streaming)}\r\n")
+    }
+}
+
+/// Per-connection TCP API state machine.
+@derive(Eq, Show)
+pub struct VmixTcpSession {
+    tally_baseline: Option<str>
+    acts_baseline: Option<VmixActsSnapshot>
+    function_pending: bool
+    closed: bool
+}
+
+pub fn VmixTcpSession.new() -> VmixTcpSession {
+    VmixTcpSession {
+        tally_baseline: .None,
+        acts_baseline: .None,
+        function_pending: false,
+        closed: false,
+    }
+}
+
+pub fn VmixTcpSession.is_subscribed(this: VmixTcpSession, topic: VmixSubscriptionTopic) -> bool {
+    match topic {
+        .Tally => match this.tally_baseline { .Some(_) => true, .None => false }
+        .Acts => match this.acts_baseline { .Some(_) => true, .None => false }
+    }
+}
+
+pub fn VmixTcpSession.function_pending(this: VmixTcpSession) -> bool {
+    this.function_pending
+}
+
+pub fn VmixTcpSession.is_closed(this: VmixTcpSession) -> bool {
+    this.closed
+}
+
+pub fn VmixTcpSession.handle_line(
+    mut this: VmixTcpSession,
+    line: str,
+    state: VmixCompatState,
+) -> VmixTcpReply fails { VmixTcpSessionError } {
+    if this.closed {
+        fail VmixTcpSessionError.Closed
+    }
+    if this.function_pending {
+        fail VmixTcpSessionError.FunctionPending
+    }
+    let request = match (try { parse_tcp_request(line)? }) {
+        .Ok(request) => request,
+        .Err(error) => return VmixTcpReply.Respond { payload: error.response(), close: false },
+    }
+    match request {
+        .Function { function, query } => {
+            let translated = try {
+                vmix_translate_function(function, query, state)?
+            } catch {
+                error => return VmixTcpReply.Respond {
+                    payload: vmix_tcp_error_line("FUNCTION", VmixParseError.text(error)),
+                    close: false,
+                },
+            }
+            match translated {
+                .Unsupported(report) => VmixTcpReply.Respond {
+                    payload: vmix_tcp_error_line("FUNCTION", report.reason),
+                    close: false,
+                },
+                translation => {
+                    this.function_pending = true
+                    VmixTcpReply.Dispatch(translation)
+                }
+            }
+        }
+        .Tally => VmixTcpReply.Respond { payload: state.tally_response(), close: false },
+        .Xml => VmixTcpReply.Respond { payload: vmix_xml_response(state), close: false },
+        .XmlText { xpath } => {
+            let payload = try {
+                let value = state.xml_text(xpath)?
+                vmix_tcp_ok_line("XMLTEXT", value)
+            } catch {
+                error => vmix_tcp_error_line("XMLTEXT", VmixXPathError.text(error)),
+            }
+            VmixTcpReply.Respond { payload, close: false }
+        }
+        .Subscribe(topic) => {
+            match topic {
+                .Tally => match this.tally_baseline {
+                    .None => this.tally_baseline = .Some(state.tally()),
+                    .Some(_) => (),
+                },
+                .Acts => match this.acts_baseline {
+                    .None => this.acts_baseline = .Some(VmixActsSnapshot.capture(state)),
+                    .Some(_) => (),
+                },
+            }
+            VmixTcpReply.Respond {
+                payload: "SUBSCRIBE OK ${VmixSubscriptionTopic.keyword(topic)}\r\n",
+                close: false,
+            }
+        }
+        .Unsubscribe(topic) => {
+            match topic {
+                .Tally => this.tally_baseline = .None,
+                .Acts => this.acts_baseline = .None,
+            }
+            VmixTcpReply.Respond {
+                payload: "UNSUBSCRIBE OK ${VmixSubscriptionTopic.keyword(topic)}\r\n",
+                close: false,
+            }
+        }
+        .Acts { activator, input } => VmixTcpReply.Respond {
+            payload: vmix_acts_response(state, activator, input),
+            close: false,
+        },
+        .Version => VmixTcpReply.Respond {
+            payload: vmix_tcp_ok_line("VERSION", state.version),
+            close: false,
+        },
+        .Quit => {
+            this.closed = true
+            this.tally_baseline = .None
+            this.acts_baseline = .None
+            VmixTcpReply.Respond { payload: "QUIT OK Bye\r\n", close: true }
+        }
+    }
+}
+
+pub fn VmixTcpSession.complete_function(
+    mut this: VmixTcpSession,
+    result: Result<(), str>,
+) -> str fails { VmixTcpSessionError } {
+    if !this.function_pending {
+        fail VmixTcpSessionError.NoPendingFunction
+    }
+    this.function_pending = false
+    match result {
+        .Ok(_) => "FUNCTION OK Completed\r\n"
+        .Err(message) => vmix_tcp_error_line("FUNCTION", message),
+    }
+}
+
+pub fn VmixTcpSession.events(
+    mut this: VmixTcpSession,
+    state: VmixCompatState,
+) -> Vec<str> {
+    let output: Vec<str> = []
+    match this.tally_baseline.clone() {
+        .Some(baseline) => {
+            let tally = state.tally()
+            if baseline != tally {
+                output.push("TALLY OK ${tally}\r\n")
+                this.tally_baseline = .Some(tally)
+            }
+        }
+        .None => (),
+    }
+    match this.acts_baseline.clone() {
+        .Some(baseline) => {
+            let next = VmixActsSnapshot.capture(state)
+            baseline.diff(next.clone(), mut output)
+            this.acts_baseline = .Some(next)
+        }
+        .None => (),
+    }
+    output
+}
+
+/// Opaque identifier for a session in a `VmixTcpHub`. Never reused by one hub.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct VmixTcpSessionId {
+    pub value: u64
+}
+
+pub fn VmixTcpSessionId.get(this: VmixTcpSessionId) -> u64 {
+    this.value
+}
+
+/// One subscription event addressed to a session.
+@derive(Eq, Show)
+pub struct VmixTcpEvent {
+    pub session: VmixTcpSessionId
+    pub payload: str
+}
+
+@derive(Eq, Show)
+priv struct VmixTcpEntry {
+    id: VmixTcpSessionId
+    session: VmixTcpSession
+}
+
+/// Bounded set of TCP sessions with deterministic event fan-out.
+@derive(Eq, Show)
+pub struct VmixTcpHub {
+    sessions: Vec<VmixTcpEntry>
+    last_id: u64
+}
+
+pub fn VmixTcpHub.new() -> VmixTcpHub {
+    VmixTcpHub { sessions: [], last_id: 0 }
+}
+
+pub fn VmixTcpHub.len(this: VmixTcpHub) -> u64 {
+    this.sessions.len()
+}
+
+pub fn VmixTcpHub.is_empty(this: VmixTcpHub) -> bool {
+    this.sessions.len() == 0
+}
+
+pub fn VmixTcpHub.session(this: VmixTcpHub, id: VmixTcpSessionId) -> Option<VmixTcpSession> {
+    for entry in this.sessions {
+        if entry.id == id {
+            return .Some(entry.session.clone())
+        }
+    }
+    .None
+}
+
+pub fn VmixTcpHub.open(mut this: VmixTcpHub) -> VmixTcpSessionId fails { VmixTcpSessionError } {
+    if this.sessions.len() >= MAX_TCP_SESSIONS {
+        fail VmixTcpSessionError.TooManySessions
+    }
+    this.last_id += 1
+    let id = VmixTcpSessionId { value: this.last_id }
+    this.sessions.push(VmixTcpEntry { id, session: VmixTcpSession.new() })
+    id
+}
+
+pub fn VmixTcpHub.close(mut this: VmixTcpHub, id: VmixTcpSessionId) -> bool {
+    let before = this.sessions.len()
+    let kept: Vec<VmixTcpEntry> = []
+    for entry in this.sessions {
+        if entry.id != id {
+            kept.push(entry.clone())
+        }
+    }
+    this.sessions = kept
+    before != this.sessions.len()
+}
+
+pub fn VmixTcpHub.handle_line(
+    mut this: VmixTcpHub,
+    id: VmixTcpSessionId,
+    line: str,
+    state: VmixCompatState,
+) -> VmixTcpReply fails { VmixTcpSessionError } {
+    let index: Option<u64> = .None
+    for i in 0..this.sessions.len() {
+        if this.sessions[i].id == id {
+            index = .Some(i)
+            break
+        }
+    }
+    let at = match index {
+        .Some(value) => value,
+        .None => fail VmixTcpSessionError.UnknownSession,
+    }
+    let reply = this.sessions[at].session.handle_line(line, state)?
+    match reply {
+        .Respond { close: true, .. } => {
+            let _ = this.close(id)
+        }
+        _ => (),
+    }
+    reply
+}
+
+pub fn VmixTcpHub.complete_function(
+    mut this: VmixTcpHub,
+    id: VmixTcpSessionId,
+    result: Result<(), str>,
+) -> str fails { VmixTcpSessionError } {
+    for i in 0..this.sessions.len() {
+        if this.sessions[i].id == id {
+            return this.sessions[i].session.complete_function(result)?
+        }
+    }
+    fail VmixTcpSessionError.UnknownSession
+}
+
+pub fn VmixTcpHub.publish(mut this: VmixTcpHub, state: VmixCompatState) -> Vec<VmixTcpEvent> {
+    let events: Vec<VmixTcpEvent> = []
+    for i in 0..this.sessions.len() {
+        let id = this.sessions[i].id
+        let payloads = this.sessions[i].session.events(state)
+        for payload in payloads {
+            events.push(VmixTcpEvent { session: id, payload: payload.clone() })
+        }
+    }
+    events
+}
+
+/// Renders `XML <len>\r\n<payload>` where `len` is the payload's UTF-8 byte length.
+pub fn vmix_xml_response(state: VmixCompatState) -> str {
+    let xml = state.xml()
+    "XML ${xml.len()}\r\n${xml}"
+}
+
+priv fn vmix_acts_response(state: VmixCompatState, activator: str, input: Option<str>) -> str {
+    let channel: Option<u64> = .None
+    for i in 0..10u64 {
+        if vmix_activator(i) == activator {
+            channel = .Some(i)
+            break
+        }
+    }
+    match (channel, input) {
+        (.Some(bit), .Some(reference)) => try {
+            let id = state.resolve_input(reference)?
+            let index = match state.ordinal(id) {
+                .Some(ordinal) => ordinal - 1,
+                .None => 0,
+            }
+            let snapshot = VmixActsSnapshot.capture(state)
+            let bits = snapshot.inputs[index]
+            let mask = vmix_bit_mask(bit)
+            "ACTS OK ${activator} ${index + 1} ${vmix_u8_from_bool((bits & mask) != 0u16)}\r\n"
+        } catch {
+            error => vmix_tcp_error_line("ACTS", VmixParseError.text(error)),
+        },
+        (.Some(_), .None) => vmix_tcp_error_line("ACTS", "Missing input"),
+        (.None, .None) => {
+            if activator == "Recording" {
+                "ACTS OK Recording ${vmix_u8_from_bool(state.recording)}\r\n"
+            } else if activator == "Streaming" {
+                "ACTS OK Streaming ${vmix_u8_from_bool(state.streaming)}\r\n"
+            } else {
+                vmix_tcp_error_line("ACTS", "Unknown activator")
+            }
+        }
+        (.None, .Some(_)) => {
+            if activator == "Recording" || activator == "Streaming" {
+                vmix_tcp_error_line("ACTS", "Activator takes no input")
+            } else {
+                vmix_tcp_error_line("ACTS", "Unknown activator")
+            }
+        }
+    }
+}
+
+priv fn vmix_ascii_upper(text: str) -> str {
+    let out = std.text.Builder.new()
+    for i in 0..text.len() {
+        let byte = std.text.byte(text, i)
+        if byte >= 'a' && byte <= 'z' {
+            out.push_byte(byte - 32u8)
+        } else {
+            out.push_byte(byte)
+        }
+    }
+    out.to_str()
+}
+
+priv fn vmix_single_line(value: str, limit: u64) -> str {
+    let out = std.text.Builder.new()
+    let written: u64 = 0
+    for c in value.chars() {
+        let len: u64 = if c < 128u32 {
+            1
+        } else if c < 2048u32 {
+            2
+        } else if c < 65536u32 {
+            3
+        } else {
+            4
+        }
+        if limit != 0u64 && written + len > limit {
+            break
+        }
+        if c == 10u32 || c == 13u32 {
+            let _ = out.push_scalar(32u32)
+        } else {
+            let _ = out.push_scalar(c)
+        }
+        written += len
+    }
+    out.to_str()
+}
+
+priv fn vmix_tcp_ok_line(command: str, value: str) -> str {
+    "${command} OK ${vmix_single_line(value, 0)}\r\n"
+}
+
+priv fn vmix_tcp_error_line(command: str, message: str) -> str {
+    "${command} ER ${vmix_single_line(message, MAX_TCP_MESSAGE_BYTES)}\r\n"
+}

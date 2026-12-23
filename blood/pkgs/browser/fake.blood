@@ -1,0 +1,858 @@
+namespace freemix.browser
+
+/// Most in-page fetch URLs one fixture may declare.
+pub const MAX_PAGE_FETCHES: u64 = 64
+const FAKE_DEFAULT_FRAME_NANOS: u64 = 33_333_333
+const FAKE_DEFAULT_SAMPLE_RATE: u64 = 48_000
+
+/// A tiny HTML-like fixture. `data-color="#RRGGBB[AA]"` selects a solid
+/// frame, while `data-audio="0.0,0.5,-0.5"` supplies a repeating mono
+/// waveform.
+@derive(Eq)
+pub struct HtmlFixture {
+    priv html: str
+    priv color: Option<[u8; 4]>
+    priv audio: Vec<f32>
+    priv frame_duration_nanos: u64
+    priv sample_rate_hz: u64
+    priv requests: u64
+    priv response_bytes: u64
+    priv redirects: u64
+    priv fetches: Vec<str>
+}
+
+pub fn HtmlFixture.new(html: str) -> HtmlFixture fails { BrowserError } {
+    let color: Option<[u8; 4]> = .None
+    if find_sub_from(html, "data-color", 0u64) is .Some(_) {
+        let value = match attribute(html, "data-color") {
+            .Some(v) => v
+            .None => fail BrowserError.InvalidFixture { detail: "data-color must be quoted" }
+        }
+        color = .Some(parse_color(value)?)
+    }
+    let audio: Vec<f32> = []
+    if find_sub_from(html, "data-audio", 0u64) is .Some(_) {
+        let value = match attribute(html, "data-audio") {
+            .Some(v) => v
+            .None => fail BrowserError.InvalidFixture { detail: "data-audio must be quoted" }
+        }
+        audio = parse_audio(value)?
+    }
+    let frame_duration_nanos = match attribute(html, "data-frame-nanos") {
+        .Some(value) => parse_positive(value, "data-frame-nanos")?
+        .None => FAKE_DEFAULT_FRAME_NANOS
+    }
+    let sample_rate_hz = match attribute(html, "data-sample-rate") {
+        .Some(value) => parse_positive(value, "data-sample-rate")?
+        .None => FAKE_DEFAULT_SAMPLE_RATE
+    }
+    if sample_rate_hz == 0u64 || sample_rate_hz > 192_000u64 {
+        fail BrowserError.InvalidFixture { detail: "data-sample-rate must be a positive u32" }
+    }
+    let fetches: Vec<str> = []
+    if attribute(html, "data-fetch") is .Some(raw) {
+        let text = attribute(html, "data-fetch") ?? ""
+        for part in split_ws(text) {
+            fetches.push(part.clone())
+        }
+    }
+    if fetches.len() > MAX_PAGE_FETCHES {
+        fail BrowserError.InvalidFixture { detail: "data-fetch declares too many URLs" }
+    }
+    HtmlFixture {
+        html: html.clone()
+        color: color
+        audio: audio
+        frame_duration_nanos: frame_duration_nanos
+        sample_rate_hz: sample_rate_hz
+        requests: 1u64
+        response_bytes: html.len()
+        redirects: 0u64
+        fetches: fetches
+    }
+}
+
+pub fn HtmlFixture.html(fixture: HtmlFixture) -> str {
+    fixture.html.clone()
+}
+
+pub fn HtmlFixture.fetches(fixture: HtmlFixture) -> Vec<str> {
+    fixture.fetches.clone()
+}
+
+pub fn HtmlFixture.frame_duration_nanos(fixture: HtmlFixture) -> u64 {
+    fixture.frame_duration_nanos
+}
+
+pub fn HtmlFixture.with_network_cost(
+    move fixture: HtmlFixture,
+    requests: u64,
+    response_bytes: u64,
+    redirects: u64,
+) -> HtmlFixture {
+    fixture.requests = requests
+    fixture.response_bytes = response_bytes
+    fixture.redirects = redirects
+    fixture
+}
+
+fn split_ws(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && !(bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 10u8 || bytes[i] == 13u8) { i += 1u64 }
+        out.push(slice_owned(text, start, i))
+    }
+    out
+}
+
+fn attribute(source: str, name: str) -> Option<str> {
+    let at = match find_sub_from(source, name, 0u64) {
+        .Some(index) => index
+        .None => return .None
+    }
+    let rest_start = at + name.len()
+    let source_bytes: [u8] = source
+    while rest_start < source_bytes.len() && (source_bytes[rest_start] == 32u8 || source_bytes[rest_start] == 9u8 || source_bytes[rest_start] == 10u8 || source_bytes[rest_start] == 13u8) {
+        rest_start += 1u64
+    }
+    if rest_start >= source_bytes.len() || source_bytes[rest_start] != 61u8 { return .None }
+    rest_start += 1u64
+    while rest_start < source_bytes.len() && (source_bytes[rest_start] == 32u8 || source_bytes[rest_start] == 9u8 || source_bytes[rest_start] == 10u8 || source_bytes[rest_start] == 13u8) {
+        rest_start += 1u64
+    }
+    if rest_start >= source_bytes.len() { return .None }
+    let quote = source_bytes[rest_start]
+    if quote != 39u8 && quote != 34u8 { return .None }
+    let value_start = rest_start + 1u64
+    let j = value_start
+    while j < source_bytes.len() {
+        if source_bytes[j] == quote {
+            return .Some(slice_owned(source, value_start, j))
+        }
+        j += 1u64
+    }
+    .None
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    if byte >= 48u8 && byte <= 57u8 { return .Some(byte - 48u8) }
+    if byte >= 97u8 && byte <= 102u8 { return .Some(byte - 97u8 + 10u8) }
+    if byte >= 65u8 && byte <= 70u8 { return .Some(byte - 65u8 + 10u8) }
+    .None
+}
+
+fn parse_color(value: str) -> [u8; 4] fails { BrowserError } {
+    let digits = if value.starts_with("#") { slice_owned(value, 1u64, value.len()) } else { value.clone() }
+    let bytes: [u8] = digits
+    if bytes.len() != 6u64 && bytes.len() != 8u64 {
+        fail BrowserError.InvalidFixture { detail: "data-color must be #RRGGBB or #RRGGBBAA" }
+    }
+    let i: u64 = 0
+    while i < bytes.len() {
+        if hex_value(bytes[i]) is .None {
+            fail BrowserError.InvalidFixture { detail: "data-color must be hex" }
+        }
+        i += 1u64
+    }
+    let c0 = hex_value(bytes[0]) ?? 0u8
+    let c1 = hex_value(bytes[1]) ?? 0u8
+    let c2 = hex_value(bytes[2]) ?? 0u8
+    let c3 = hex_value(bytes[3]) ?? 0u8
+    let c4 = hex_value(bytes[4]) ?? 0u8
+    let c5 = hex_value(bytes[5]) ?? 0u8
+    let r = (c0 << 4u8) | c1
+    let g = (c2 << 4u8) | c3
+    let b = (c4 << 4u8) | c5
+    let a = if bytes.len() == 8u64 {
+        let c6 = hex_value(bytes[6]) ?? 0u8
+        let c7 = hex_value(bytes[7]) ?? 0u8
+        (c6 << 4u8) | c7
+    } else {
+        255u8
+    }
+    [r, g, b, a]
+}
+
+fn parse_audio(value: str) -> Vec<f32> fails { BrowserError } {
+    let out: Vec<f32> = []
+    if value.trim().len() == 0 { return out }
+    for part in split_char(value, 44u8) {
+        let sample = match parse_f32_opt(part.trim()) {
+            .Some(v) => v
+            .None => fail BrowserError.InvalidFixture { detail: "data-audio contains a non-number" }
+        }
+        let finite = std.f32.is_finite(sample)
+        if !finite || sample < -1.0 || sample > 1.0 {
+            fail BrowserError.InvalidFixture { detail: "data-audio samples must be finite and between -1 and 1" }
+        }
+        out.push(sample)
+    }
+    out
+}
+
+fn parse_positive(value: str, name: str) -> u64 fails { BrowserError } {
+    let parsed = match parse_u64_opt(value.trim()) {
+        .Some(v) => v
+        .None => fail BrowserError.InvalidFixture { detail: "${name} must be a positive integer" }
+    }
+    if parsed == 0u64 { fail BrowserError.InvalidFixture { detail: "${name} must be a positive integer" } }
+    parsed
+}
+
+/// Deterministic in-memory renderer state.
+pub struct FakeBrowserState {
+    pub policy: NetworkPolicy
+    pub limits: BrowserLimits
+    pub network_limits: NetworkLimits
+    pub supervisor: ChildSupervisor
+    pub browsers: Map<u64, BrowserRecord>
+    pub surfaces: Map<u64, FakeSurface>
+    pub fixtures: Map<str, HtmlFixture>
+    pub cookies: CookieJar
+    pub nav: NavigationMachine
+    pub shutdown: ShutdownLifecycle
+}
+
+pub struct BrowserRecord {
+    pub profile_id: ProfileId
+    pub state: BrowserState
+}
+
+pub struct FakeSurface {
+    pub browser_id: BrowserId
+    pub profile_id: ProfileId
+    pub config: SurfaceConfig
+    pub current_url: Option<str>
+    pub navigation_generation: u64
+    pub active: bool
+    pub budget: NetworkBudget
+    pub interactions: Vec<InteractionIntent>
+    pub capture: CapturePolicy
+}
+
+/// A deterministic scripted browser renderer. It performs no DNS, network,
+/// HTML, or JavaScript work.
+pub layer FakeBrowser: BrowserRenderer {
+    let state: std.sync.Mutex<FakeBrowserState> = std.sync.Mutex.new(FakeBrowserState {
+        policy: NetworkPolicy.new(NavigationPolicy.new(), HostRules.new(HOST_RULES_DEFAULT_MAX))
+        limits: DEFAULT_BROWSER_LIMITS
+        network_limits: DEFAULT_NETWORK_LIMITS
+        supervisor: ChildSupervisor { policy: DEFAULT_RESTART_POLICY, state: .Running, crashes: [] }
+        browsers: Map.new()
+        surfaces: Map.new()
+        fixtures: Map.new()
+        cookies: CookieJar.new()
+        nav: NavigationMachine.new()
+        shutdown: ShutdownLifecycle.new()
+    })
+
+    fn register_fixture(url: str, fixture: HtmlFixture) -> () fails { BrowserError } {
+        let error: Option<BrowserError> = .None
+        state.with { mut s =>
+            if fixture.html.len() > s.limits.max_html_bytes {
+                error = .Some(BrowserError.ResourceLimit {
+                    resource: "fixture HTML bytes"
+                    requested: fixture.html.len()
+                    maximum: s.limits.max_html_bytes
+                })
+            } else {
+                s.fixtures.insert(url.clone(), fixture.clone())
+            }
+        }
+        match error { .Some(err) => fail err, .None => {} }
+        ()
+    }
+
+    fn set_capture_policy(surface_id: SurfaceId, policy: CapturePolicy) -> () fails { BrowserError } {
+        let lifecycle = state.with { s => s.supervisor.state }
+        ensure_child_running(lifecycle)?
+        let error: Option<BrowserError> = .None
+        state.with { mut s =>
+            match s.surfaces.lookup(surface_id.value()) {
+                .None => error = .Some(BrowserError.UnknownSurface { id: surface_id })
+                .Some(record) => {
+                    record.capture = policy
+                    s.surfaces.insert(surface_id.value(), record)
+                }
+            }
+        }
+        match error { .Some(err) => fail err, .None => {} }
+        ()
+    }
+
+    fn child_lifecycle() -> ChildLifecycle {
+        state.with { s => s.supervisor.state }
+    }
+
+    fn create_browser(browser_id: BrowserId, profile_id: ProfileId) -> () fails { BrowserError } {
+        let lifecycle = state.with { s => s.supervisor.state }
+        ensure_child_running(lifecycle)?
+        let error: Option<BrowserError> = .None
+        state.with { mut s =>
+            if s.browsers.lookup(browser_id.value()) is .Some(_) {
+                error = .Some(BrowserError.DuplicateBrowser { id: browser_id })
+            } else if s.browsers.len() >= s.limits.max_browsers {
+                error = .Some(BrowserError.ResourceLimit {
+                    resource: "browser count"
+                    requested: s.browsers.len() + 1u64
+                    maximum: s.limits.max_browsers
+                })
+            } else {
+                let profiles: Vec<u64> = []
+                for key in s.browsers.keys_view() {
+                    let browser = match s.browsers.lookup(key.clone()) {
+                        .Some(value) => value
+                        .None => BrowserRecord { profile_id: profile_id, state: .Closed }
+                    }
+                    if browser.state is .Active {
+                        let pid = browser.profile_id.value()
+                        let found = false
+                        for existing in profiles { if existing == pid { found = true } }
+                        if !found { profiles.push(pid) }
+                    }
+                }
+                let already = false
+                for existing in profiles { if existing == profile_id.value() { already = true } }
+                if !already && profiles.len() >= s.limits.max_profiles {
+                    error = .Some(BrowserError.ResourceLimit {
+                        resource: "profile count"
+                        requested: profiles.len() + 1u64
+                        maximum: s.limits.max_profiles
+                    })
+                } else {
+                    s.browsers.insert(browser_id.value(), BrowserRecord { profile_id: profile_id, state: .Active })
+                    s.shutdown.track_browser()
+                }
+            }
+        }
+        match error { .Some(err) => fail err, .None => {} }
+        ()
+    }
+
+    fn create_surface(browser_id: BrowserId, surface_id: SurfaceId, config: SurfaceConfig) -> () fails { BrowserError } {
+        let lifecycle = state.with { s => s.supervisor.state }
+        ensure_child_running(lifecycle)?
+        let error: Option<BrowserError> = .None
+        state.with { mut s =>
+            let browser_opt = s.browsers.lookup(browser_id.value())
+            match browser_opt {
+                .None => error = .Some(BrowserError.UnknownBrowser { id: browser_id })
+                .Some(browser) => {
+                    if !(browser.state is .Active) {
+                        error = .Some(BrowserError.UnknownBrowser { id: browser_id })
+                    } else if s.surfaces.lookup(surface_id.value()) is .Some(_) {
+                        error = .Some(BrowserError.DuplicateSurface { id: surface_id })
+                    } else {
+                        let count: u64 = 0
+                        for key in s.surfaces.keys_view() {
+                            match s.surfaces.lookup(key.clone()) {
+                                .Some(record) => if record.browser_id == browser_id { count += 1u64 }
+                                .None => {}
+                            }
+                        }
+                        if count >= s.limits.max_surfaces_per_browser {
+                            error = .Some(BrowserError.ResourceLimit {
+                                resource: "surface count"
+                                requested: count + 1u64
+                                maximum: s.limits.max_surfaces_per_browser
+                            })
+                        } else {
+                            let validation: Result<(), BrowserError> = try {
+                                .Ok(config.validate(s.limits)?)
+                            } catch { err => .Err(err) }
+                            match validation {
+                                .Ok(_) => {
+                                    let capture = CapturePolicy {
+                                        viewport: config.dimensions
+                                        fps: freemix.types.FPS_30
+                                        audio_capture: false
+                                    }
+                                    s.surfaces.insert(surface_id.value(), FakeSurface {
+                                        browser_id: browser_id
+                                        profile_id: browser.profile_id
+                                        config: config.clone()
+                                        current_url: .None
+                                        navigation_generation: 0u64
+                                        active: false
+                                        budget: NetworkBudget.new()
+                                        interactions: []
+                                        capture: capture
+                                    })
+                                    s.shutdown.track_surface()
+                                }
+                                .Err(err) => error = .Some(err)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match error { .Some(err) => fail err, .None => {} }
+        ()
+    }
+
+    fn navigate(surface_id: SurfaceId, url: str) -> () fails { BrowserError } {
+        let lifecycle = state.with { s => s.supervisor.state }
+        ensure_child_running(lifecycle)?
+        let error: Option<BrowserError> = .None
+        state.with { mut s =>
+            let policy_check: Result<NormalizedUrl, NetworkPolicyError> = try {
+                .Ok(s.policy.check(url)?)
+            } catch { err => .Err(err) }
+            match policy_check {
+                .Err(err) => error = .Some(BrowserError.NetworkPolicy { error: err })
+                .Ok(normalized) => {
+                    let _ = normalized
+                    match s.fixtures.lookup(url.clone()) {
+                        .None => error = .Some(BrowserError.UnknownFixture { url: url.clone() })
+                        .Some(fixture) => {
+                            let fetches_ok = true
+                            for fetch_url in fixture.fetches.clone() {
+                                let fetch_check: Result<NormalizedUrl, NetworkPolicyError> = try {
+                                    .Ok(s.policy.check(fetch_url)?)
+                                } catch { err => .Err(err) }
+                                match fetch_check {
+                                    .Ok(_) => {}
+                                    .Err(err) => {
+                                        error = .Some(BrowserError.NetworkPolicy { error: err })
+                                        fetches_ok = false
+                                    }
+                                }
+                            }
+                            if fetches_ok && error.is_none() {
+                                let budget = NetworkBudget.new()
+                                let requests = std.u64.saturating_add(fixture.requests, fixture.fetches.len())
+                                let consume: Result<(), NetworkLimitError> = try {
+                                    .Ok(budget.consume(s.network_limits, requests, fixture.response_bytes, fixture.redirects)?)
+                                } catch { err => .Err(err) }
+                                match consume {
+                                    .Err(network_error) => error = .Some(BrowserError.NetworkLimit { error: network_error })
+                                    .Ok(_) => {
+                                        match s.surfaces.lookup(surface_id.value()) {
+                                            .None => error = .Some(BrowserError.UnknownSurface { id: surface_id })
+                                            .Some(record) => {
+                                                record.current_url = .Some(url.clone())
+                                                record.navigation_generation += 1u64
+                                                record.budget = budget
+                                                s.surfaces.insert(surface_id.value(), record)
+                                                let _ = s.nav.begin(surface_id, url)
+                                                let _ = s.nav.complete()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match error { .Some(err) => fail err, .None => {} }
+        ()
+    }
+
+    fn activate(surface_id: SurfaceId) -> () fails { BrowserError } {
+        let lifecycle = state.with { s => s.supervisor.state }
+        ensure_child_running(lifecycle)?
+        let error: Option<BrowserError> = .None
+        state.with { mut s =>
+            match s.surfaces.lookup(surface_id.value()) {
+                .None => error = .Some(BrowserError.UnknownSurface { id: surface_id })
+                .Some(record) => {
+                    record.active = true
+                    if record.config.refresh_on_activate && record.current_url.is_some() {
+                        record.navigation_generation += 1u64
+                    }
+                    s.surfaces.insert(surface_id.value(), record)
+                }
+            }
+        }
+        match error { .Some(err) => fail err, .None => {} }
+        ()
+    }
+
+    fn interact(intent: InteractionIntent) -> () fails { BrowserError } {
+        let lifecycle = state.with { s => s.supervisor.state }
+        ensure_child_running(lifecycle)?
+        let error: Option<BrowserError> = .None
+        state.with { mut s =>
+            let surface_opt = s.surfaces.lookup(intent.surface_id.value())
+            match surface_opt {
+                .None => error = .Some(BrowserError.UnknownSurface { id: intent.surface_id })
+                .Some(record) => {
+                    if !(record.config.interaction is .Enabled) {
+                        error = .Some(BrowserError.InteractionDisabled { id: intent.surface_id })
+                    } else {
+                        let point: Option<(u64, u64)> = match intent.kind {
+                            .PointerMove { x, y } => .Some((x, y))
+                            .PointerButton { x, y, .. } => .Some((x, y))
+                            _ => .None
+                        }
+                        let out_of_bounds = false
+                        match point {
+                            .Some(pair) => {
+                                if pair.0 >= record.config.dimensions.width || pair.1 >= record.config.dimensions.height {
+                                    out_of_bounds = true
+                                    error = .Some(BrowserError.InteractionOutOfBounds {
+                                        surface_id: intent.surface_id
+                                        x: pair.0
+                                        y: pair.1
+                                    })
+                                }
+                            }
+                            .None => {}
+                        }
+                        if !out_of_bounds {
+                            let zoom = record.config.zoom.percent().to_u64()
+                            let mapped = match intent.kind {
+                                .PointerMove { x, y } => InteractionKind.PointerMove { x: x * 100u64 / zoom, y: y * 100u64 / zoom }
+                                .PointerButton { x, y, button, state } => InteractionKind.PointerButton {
+                                    x: x * 100u64 / zoom
+                                    y: y * 100u64 / zoom
+                                    button: button
+                                    state: state
+                                }
+                                other => other.clone()
+                            }
+                            let text_bytes: u64 = match mapped {
+                                .Text(text) => text.len()
+                                .Key { code, .. } => code.len()
+                                _ => 0u64
+                            }
+                            if text_bytes > s.limits.max_interaction_text_bytes {
+                                error = .Some(BrowserError.ResourceLimit {
+                                    resource: "interaction text bytes"
+                                    requested: text_bytes
+                                    maximum: s.limits.max_interaction_text_bytes
+                                })
+                            } else {
+                                record.interactions.push(InteractionIntent { surface_id: intent.surface_id, kind: mapped })
+                                s.surfaces.insert(intent.surface_id.value(), record)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match error { .Some(err) => fail err, .None => {} }
+        ()
+    }
+
+    fn render(surface_id: SurfaceId, pts_nanos: i64) -> RenderOutput fails { BrowserError } {
+        let lifecycle = state.with { s => s.supervisor.state }
+        ensure_child_running(lifecycle)?
+        let error: Option<BrowserError> = .None
+        let result: Option<RenderOutput> = .None
+        state.with { s =>
+            let surface_opt = s.surfaces.lookup(surface_id.value())
+            match surface_opt {
+                .None => error = .Some(BrowserError.UnknownSurface { id: surface_id })
+                .Some(surface) => {
+                    match surface.current_url.clone() {
+                        .None => error = .Some(BrowserError.UnknownFixture { url: "surface has not navigated" })
+                        .Some(url) => {
+                            match s.fixtures.lookup(url.clone()) {
+                                .None => error = .Some(BrowserError.UnknownFixture { url: url.clone() })
+                                .Some(fixture) => {
+                                    let duration = fixture.frame_duration_nanos
+                                    let rendered = render_fixture(s, surface, fixture, pts_nanos, duration)
+                                    match rendered {
+                                        .Ok(output) => result = .Some(output)
+                                        .Err(err) => error = .Some(err)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match error { .Some(err) => fail err, .None => {} }
+        match result {
+            .Some(output) => output
+            .None => fail BrowserError.InvalidFixture { detail: "render produced no output" }
+        }
+    }
+
+    fn close_browser(browser_id: BrowserId) -> () fails { BrowserError } {
+        let error: Option<BrowserError> = .None
+        state.with { mut s =>
+            match s.browsers.lookup(browser_id.value()) {
+                .None => error = .Some(BrowserError.UnknownBrowser { id: browser_id })
+                .Some(record) => {
+                    record.state = .Closed
+                    s.browsers.insert(browser_id.value(), record)
+                    let keep: Vec<u64> = []
+                    for key in s.surfaces.keys_view() {
+                        match s.surfaces.lookup(key.clone()) {
+                            .Some(surface) => if !(surface.browser_id == browser_id) { keep.push(key.clone()) }
+                            .None => {}
+                        }
+                    }
+                    let removed: u64 = 0
+                    for key in s.surfaces.keys_view() {
+                        match s.surfaces.lookup(key.clone()) {
+                            .Some(surface) => if surface.browser_id == browser_id { removed += 1u64 }
+                            .None => {}
+                        }
+                    }
+                    let surfaces: Map<u64, FakeSurface> = Map.new()
+                    for key in keep {
+                        match s.surfaces.lookup(key.clone()) {
+                            .Some(value) => surfaces.insert(key, value)
+                            .None => {}
+                        }
+                    }
+                    s.surfaces = surfaces
+                    let i: u64 = 0
+                    while i < removed {
+                        s.shutdown.surface_closed()
+                        i += 1u64
+                    }
+                    s.shutdown.browser_closed()
+                }
+            }
+        }
+        match error { .Some(err) => fail err, .None => {} }
+        ()
+    }
+
+    fn crash_child(now_nanos: u64) -> CrashDisposition {
+        state.with { mut s =>
+            let disposition = s.supervisor.crash(now_nanos)
+            disposition
+        }
+    }
+
+    fn restart_child(now_nanos: u64) -> () fails { RestartError } {
+        let result: Result<(), RestartError> = state.with { mut s =>
+            try {
+                .Ok(s.supervisor.restart(now_nanos)?)
+            } catch { err => .Err(err) }
+        }
+        match result {
+            .Ok(_) => ()
+            .Err(err) => fail err
+        }
+    }
+
+    fn surface_snapshot(surface_id: SurfaceId) -> Option<SurfaceSnapshot> {
+        let out: Option<SurfaceSnapshot> = .None
+        state.with { s =>
+            match s.surfaces.lookup(surface_id.value()) {
+                .Some(surface) => {
+                    out = .Some(SurfaceSnapshot {
+                        browser_id: surface.browser_id
+                        profile_id: surface.profile_id
+                        config: surface.config.clone()
+                        current_url: surface.current_url.clone()
+                        navigation_generation: surface.navigation_generation
+                        active: surface.active
+                    })
+                }
+                .None => {}
+            }
+        }
+        out
+    }
+
+    fn network_budget(surface_id: SurfaceId) -> Option<NetworkBudget> {
+        let out: Option<NetworkBudget> = .None
+        state.with { s =>
+            match s.surfaces.lookup(surface_id.value()) {
+                .Some(surface) => out = .Some(surface.budget)
+                .None => {}
+            }
+        }
+        out
+    }
+
+    fn set_cookie(browser_id: BrowserId, host: str, name: str, value: str) -> () fails { BrowserError } {
+        let error: Option<BrowserError> = .None
+        state.with { mut s =>
+            match s.browsers.lookup(browser_id.value()) {
+                .None => error = .Some(BrowserError.UnknownBrowser { id: browser_id })
+                .Some(browser) => {
+                    let result: Result<(), CookieError> = try {
+                        .Ok(s.cookies.set(browser.profile_id, host, name, value, s.limits)?)
+                    } catch { err => .Err(err) }
+                    match result {
+                        .Ok(_) => {}
+                        .Err(err) => error = .Some(BrowserError.Cookie { error: err })
+                    }
+                }
+            }
+        }
+        match error { .Some(err) => fail err, .None => {} }
+        ()
+    }
+
+    fn cookie(browser_id: BrowserId, host: str, name: str) -> Option<str> {
+        let out: Option<str> = .None
+        state.with { s =>
+            match s.browsers.lookup(browser_id.value()) {
+                .Some(browser) => out = s.cookies.get(browser.profile_id, host, name)
+                .None => {}
+            }
+        }
+        out
+    }
+}
+
+priv fn ensure_child_running(lifecycle: ChildLifecycle) -> () fails { BrowserError } {
+    if lifecycle is .Running { return () }
+    fail BrowserError.ChildUnavailable { state: lifecycle }
+}
+
+priv fn render_fixture(
+    s: FakeBrowserState,
+    surface: FakeSurface,
+    fixture: HtmlFixture,
+    pts_nanos: i64,
+    duration_nanos: u64,
+) -> Result<RenderOutput, BrowserError> {
+    let duration_i64 = if duration_nanos > 9223372036854775807u64 { i64.MAX } else { duration_nanos.to_i64() }
+    if duration_i64 <= 0i64 { return .Err(BrowserError.InvalidFixture { detail: "frame duration must be positive" }) }
+    let timing_duration_ns = duration_nanos
+    let color = match css_background(surface.config.custom_css()) {
+        .Some(value) => value
+        .None => match fixture.color {
+            .Some(value) => value
+            .None => generated_color(fixture, surface.config)
+        }
+    }
+    let pixel_count = std.u64.saturating_mul(surface.config.dimensions.width, surface.config.dimensions.height)
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(pixel_count.saturating_mul(4u64))
+    let i: u64 = 0
+    while i < pixel_count {
+        bytes.push(color[0])
+        bytes.push(color[1])
+        bytes.push(color[2])
+        bytes.push(color[3])
+        i += 1u64
+    }
+    let format = freemix.types.VideoFormat {
+        dims: surface.config.dimensions
+        rate: freemix.types.FrameRate { num: 1_000_000_000u64, den: duration_nanos }
+        pixel: .Rgba8
+        scan: .Progressive
+        color: freemix.types.BT709_LIMITED
+    }
+    let video = freemix.types.RawVideo {
+        data: bytes
+        format: format
+        pts_ns: pts_nanos
+        duration_ns: timing_duration_ns
+        keyframe: true
+    }
+    let audio: Option<freemix.types.RawAudio> = .None
+    if surface.capture.audio_capture && fixture.audio.len() > 0 {
+        let sample_count_u128 = duration_nanos / 1_000_000_000u64 * fixture.sample_rate_hz
+            + (duration_nanos % 1_000_000_000u64) * fixture.sample_rate_hz / 1_000_000_000u64
+        let sample_count = if sample_count_u128 == 0u64 { 1u64 } else { sample_count_u128 }
+        if sample_count > s.limits.max_audio_samples_per_channel {
+            return .Err(BrowserError.ResourceLimit {
+                resource: "audio samples per channel"
+                requested: sample_count
+                maximum: s.limits.max_audio_samples_per_channel
+            })
+        }
+        let offset = audio_offset(pts_nanos, fixture.sample_rate_hz, fixture.audio.len())
+        let samples: Vec<f32> = []
+        let k: u64 = 0
+        while k < sample_count {
+            samples.push(fixture.audio[(offset + k) % fixture.audio.len()])
+            k += 1u64
+        }
+        audio = .Some(freemix.types.RawAudio {
+            samples: samples
+            channels: 1u64
+            sample_rate: fixture.sample_rate_hz
+            pts_ns: pts_nanos
+        })
+    }
+    let _ = surface.capture
+    .Ok(RenderOutput { video: video, audio: audio, navigation_generation: surface.navigation_generation })
+}
+
+fn css_background(css: Option<str>) -> Option<[u8; 4]> {
+    let text = match css {
+        .Some(value) => value
+        .None => return .None
+    }
+    let at = match find_sub_from(text, "background-color", 0u64) {
+        .Some(index) => index
+        .None => match find_sub_from(text, "background", 0u64) {
+            .Some(index) => index
+            .None => return .None
+        }
+    }
+    let hash_offset = match find_byte_from(text, 35u8, at) {
+        .Some(index) => index
+        .None => return .None
+    }
+    let bytes: [u8] = text
+    let start = hash_offset + 1u64
+    let end = start
+    while end < bytes.len() {
+        let b = bytes[end]
+        let is_hex = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+        if !is_hex { break }
+        end += 1u64
+    }
+    let digits = slice_owned(text, start, end)
+    let parsed: Result<[u8; 4], BrowserError> = try { .Ok(parse_color(digits)?) } catch { err => .Err(err) }
+    match parsed {
+        .Ok(value) => .Some(value)
+        .Err(_) => .None
+    }
+}
+
+fn generated_color(fixture: HtmlFixture, config: SurfaceConfig) -> [u8; 4] {
+    let hash: u64 = 14695981039346656037u64
+    let html_bytes: [u8] = fixture.html
+    let i: u64 = 0
+    while i < html_bytes.len() {
+        hash = (hash ^ html_bytes[i].to_u64()).wrapping_mul(1099511628211u64)
+        i += 1u64
+    }
+    let css_text = match config.custom_css() {
+        .Some(value) => value
+        .None => ""
+    }
+    let css_bytes: [u8] = css_text
+    let j: u64 = 0
+    while j < css_bytes.len() {
+        hash = (hash ^ css_bytes[j].to_u64()).wrapping_mul(1099511628211u64)
+        j += 1u64
+    }
+    let r = (hash & 255u64).to_u8()
+    let g = ((hash >> 8u64) & 255u64).to_u8()
+    let b = ((hash >> 16u64) & 255u64).to_u8()
+    let a = if config.transparent_background { 0u8 } else { 255u8 }
+    [r, g, b, a]
+}
+
+fn audio_offset(pts_nanos: i64, sample_rate_hz: u64, pattern_len: u64) -> u64 {
+    if pattern_len == 0u64 { return 0u64 }
+    let rate = sample_rate_hz
+    let sample: i64 = if pts_nanos >= 0 {
+        (pts_nanos / 1_000_000_000i64) * rate.to_i64()
+            + (pts_nanos % 1_000_000_000i64) * rate.to_i64() / 1_000_000_000i64
+    } else {
+        let magnitude = -(pts_nanos + 1i64)
+        let pos = (magnitude / 1_000_000_000i64 + 1i64) * rate.to_i64()
+            - (magnitude % 1_000_000_000i64) * rate.to_i64() / 1_000_000_000i64
+        0i64 - pos
+    }
+    let plen = pattern_len.to_i64()
+    let rem = sample % plen
+    let normalized = if rem < 0i64 { rem + plen } else { rem }
+    normalized.to_u64()
+}

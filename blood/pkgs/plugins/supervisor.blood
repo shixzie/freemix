@@ -1,0 +1,1470 @@
+namespace freemix.plugins
+
+// Deterministic supervisor for isolated plugin child processes. Ported from
+// `fm-plugin-host/src/supervisor.rs`: bounded IPC queue, liveness timeouts,
+// bounded crash-window backoff, quarantine and explicit release, monotonic
+// audit sequence, stale-child ignoring, and generation-tagged process handles.
+//
+// Differences from the Rust reference:
+//   * child processes are a Blood service seam (`ChildProcess`) with a fully
+//     scripted `Memory` layer, so tests spawn no real processes;
+//   * lifecycle phases distinguish Starting -> Handshaking -> Running and
+//     Unhealthy -> Restarting/Quarantined;
+//   * every (re)spawn re-negotiates capability grants against the current
+//     `PermissionPolicy` (default deny) before capabilities are published;
+//   * durable engine state is bridged through `freemix.plugin_api.PluginHost`.
+
+pub const SUPERVISOR_MAX_AUDIT_RECORDS: u64 = 4096
+
+@derive(Copy, Eq, Show)
+pub enum SupervisorState {
+    Discovered
+    Starting
+    Handshaking
+    Running
+    Unhealthy
+    Restarting
+    Quarantined
+    Stopped
+}
+
+pub fn SupervisorState.label(state: SupervisorState) -> str {
+    match state {
+        .Discovered => "discovered"
+        .Starting => "starting"
+        .Handshaking => "handshaking"
+        .Running => "running"
+        .Unhealthy => "unhealthy"
+        .Restarting => "restarting"
+        .Quarantined => "quarantined"
+        .Stopped => "stopped"
+    }
+}
+
+/// Restart and liveness policy using caller-provided monotonic milliseconds.
+@derive(Copy, Eq, Show)
+pub struct SupervisorPolicy {
+    pub heartbeat_timeout_ms: u64
+    pub crash_window_ms: u64
+    pub initial_backoff_ms: u64
+    pub maximum_backoff_ms: u64
+    pub crashes_before_quarantine: u64
+}
+
+pub fn SupervisorPolicy.default_policy() -> SupervisorPolicy {
+    SupervisorPolicy {
+        heartbeat_timeout_ms: 5_000,
+        crash_window_ms: 60_000,
+        initial_backoff_ms: 100,
+        maximum_backoff_ms: 1_600,
+        crashes_before_quarantine: 3,
+    }
+}
+
+pub fn SupervisorPolicy.new(
+    heartbeat_timeout_ms: u64,
+    crash_window_ms: u64,
+    initial_backoff_ms: u64,
+    maximum_backoff_ms: u64,
+    crashes_before_quarantine: u64,
+) -> SupervisorPolicy {
+    SupervisorPolicy {
+        heartbeat_timeout_ms,
+        crash_window_ms,
+        initial_backoff_ms,
+        maximum_backoff_ms,
+        crashes_before_quarantine,
+    }
+}
+
+pub fn SupervisorPolicy.is_valid(policy: SupervisorPolicy) -> bool {
+    policy.heartbeat_timeout_ms > 0
+        && policy.crash_window_ms > 0
+        && policy.initial_backoff_ms > 0
+        && policy.maximum_backoff_ms >= policy.initial_backoff_ms
+        && policy.crashes_before_quarantine > 0
+}
+
+/// Why one supervisor operation or child-process call was refused.
+@derive(Eq, Show)
+pub enum SupervisorError {
+    InvalidPolicy
+    InvalidIpcLimits
+    InvalidProtocolLimits
+    InvalidBudget
+    InvalidGrant { detail: str }
+    UnknownPlugin { plugin_id: str }
+    DuplicatePlugin { plugin_id: str }
+    InvalidState { state: SupervisorState }
+    Queue { error: QueueError }
+    HostRejected { code: freemix.plugin_api.HostRejectionCode, message: str }
+    SpawnFailed { detail: str }
+    SendFailed { detail: str }
+    RecvFailed { detail: str }
+    ExitStatusFailed { detail: str }
+    KillFailed { detail: str }
+    UnknownProcess { pid: u64 }
+}
+
+/// Generation-tagged handle to one spawned child. A replacement child always
+/// gets a fresh generation, so stale events from an older child are ignored.
+@derive(Copy, Eq, Show)
+pub struct ChildHandle {
+    pub pid: u64
+    pub generation: u64
+}
+
+@derive(Eq, Show)
+pub enum ChildEvent {
+    Ready { child: ChildHandle }
+    Heartbeat { child: ChildHandle, usage: ChildUsage }
+    Exited { child: ChildHandle, reason: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BudgetResource { Memory, Fuel, Deadline }
+
+@derive(Eq, Show)
+pub enum Failure {
+    SpawnFailed { detail: str }
+    ChildExited { reason: str }
+    IpcFailed { detail: str }
+    StartupDeadline
+    HeartbeatTimeout
+    BudgetExceeded { resource: BudgetResource, observed: u64, limit: u64 }
+    CapabilityConflict { detail: str }
+    PermissionDenied { detail: str }
+    HostRejected { code: freemix.plugin_api.HostRejectionCode, message: str }
+}
+
+@derive(Eq, Show)
+pub enum AuditEvent {
+    Discovered
+    Spawned { child: ChildHandle }
+    PermissionVerified { granted_count: u64 }
+    Ready { child: ChildHandle }
+    Heartbeat { child: ChildHandle, usage: ChildUsage }
+    IpcQueued { message_id: u64 }
+    IpcSent { message_id: u64 }
+    IpcRejected { message_id: u64, error: QueueError }
+    Failed { failure: Failure }
+    RestartScheduled { at_ms: u64 }
+    Quarantined
+    QuarantineReleased
+    CapabilitiesPublished { count: u64 }
+    CapabilitiesWithdrawn { count: u64 }
+    PolicyUpdated { rule_count: u64 }
+    Stopped
+    StaleChildEvent { child: ChildHandle }
+}
+
+@derive(Eq, Show)
+pub struct AuditRecord {
+    pub sequence: u64
+    pub at_ms: u64
+    pub plugin_id: freemix.plugin_api.PluginId
+    pub event: AuditEvent
+}
+
+/// One bundle managed by the supervisor: catalog metadata plus the host
+/// budget, argv, and capability grant requests.
+@derive(Eq, Show)
+pub struct ManagedPlugin {
+    pub directory: str
+    pub name: str
+    pub manifest: freemix.plugin_api.PluginManifest
+    pub budget: ResourceBudget
+    pub argv: Vec<str>
+    pub requested_grants: Vec<freemix.plugin_api.CapabilityGrant>
+}
+
+pub fn ManagedPlugin.new(
+    directory: str,
+    name: str,
+    manifest: freemix.plugin_api.PluginManifest,
+    budget: ResourceBudget,
+    argv: Vec<str>,
+    requested_grants: Vec<freemix.plugin_api.CapabilityGrant>,
+) -> ManagedPlugin {
+    ManagedPlugin {
+        directory: directory.clone(),
+        name: name.clone(),
+        manifest: manifest.clone(),
+        budget,
+        argv: argv.clone(),
+        requested_grants: requested_grants.clone(),
+    }
+}
+
+pub fn ManagedPlugin.from_installed(
+    installed: freemix.plugin_api.InstalledPlugin,
+    directory: str,
+    budget: ResourceBudget,
+    argv: Vec<str>,
+    requested_grants: Vec<freemix.plugin_api.CapabilityGrant>,
+) -> ManagedPlugin {
+    ManagedPlugin {
+        directory: directory.clone(),
+        name: installed.name.clone(),
+        manifest: installed.manifest.clone(),
+        budget,
+        argv: argv.clone(),
+        requested_grants: requested_grants.clone(),
+    }
+}
+
+pub fn ManagedPlugin.id(plugin: ManagedPlugin) -> freemix.plugin_api.PluginId {
+    plugin.manifest.id.clone()
+}
+
+@derive(Eq, Show)
+pub struct PluginStatus {
+    pub plugin_id: freemix.plugin_api.PluginId
+    pub state: SupervisorState
+    pub child: Option<ChildHandle>
+    pub restart_at_ms: Option<u64>
+    pub queued_messages: u64
+    pub recent_crashes: u64
+    pub published: bool
+    pub granted: Vec<freemix.plugin_api.CapabilityGrant>
+}
+
+pub fn PluginStatus.is_running(status: PluginStatus) -> bool {
+    status.state is .Running
+}
+
+pub fn PluginStatus.is_quarantined(status: PluginStatus) -> bool {
+    status.state is .Quarantined
+}
+
+@derive(Eq, Show)
+priv struct SupervisorInstance {
+    plugin: ManagedPlugin,
+    state: SupervisorState,
+    child: Option<ChildHandle>,
+    started_at_ms: Option<u64>,
+    last_heartbeat_ms: Option<u64>,
+    restart_at_ms: Option<u64>,
+    crashes: Vec<u64>,
+    queue: BoundedIpcQueue,
+    granted: Vec<freemix.plugin_api.CapabilityGrant>,
+    pending_granted: Vec<freemix.plugin_api.CapabilityGrant>,
+    published: bool,
+    next_generation: u64,
+    decoder: IpcStream,
+}
+
+pub struct Supervisor {
+    host: freemix.plugin_api.PluginHost,
+    host_api_version: freemix.plugin_api.ApiVersion,
+    instances: Vec<SupervisorInstance>,
+    policy: SupervisorPolicy,
+    ipc_limits: IpcLimits,
+    capability_policy: freemix.plugin_api.PermissionPolicy,
+    audit: Vec<AuditRecord>,
+    next_sequence: u64,
+}
+
+pub fn Supervisor.new(
+    policy: SupervisorPolicy,
+    ipc_limits: IpcLimits,
+    capability_policy: freemix.plugin_api.PermissionPolicy,
+    host_api_version: freemix.plugin_api.ApiVersion,
+    limits: freemix.plugin_api.ProtocolLimits,
+    state_epoch: freemix.plugin_api.StateEpoch,
+) -> Supervisor fails { SupervisorError } {
+    if !SupervisorPolicy.is_valid(policy) { fail SupervisorError.InvalidPolicy }
+    if !IpcLimits.is_valid(ipc_limits) { fail SupervisorError.InvalidIpcLimits }
+    let host: Option<freemix.plugin_api.PluginHost> = try {
+        .Some(freemix.plugin_api.PluginHost.new(host_api_version, limits, state_epoch)?)
+    } catch {
+        _ => .None
+    }
+    let valid_host = match host {
+        .Some(value) => value,
+        .None => fail SupervisorError.InvalidProtocolLimits,
+    }
+    Supervisor {
+        host: valid_host,
+        host_api_version,
+        instances: Vec.new(),
+        policy,
+        ipc_limits,
+        capability_policy: capability_policy.clone(),
+        audit: Vec.new(),
+        next_sequence: 0,
+    }
+}
+
+priv fn instance_index(instances: Vec<SupervisorInstance>, plugin_id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < instances.len() {
+        if instances[i].plugin.manifest.id.text == plugin_id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn require_index(
+    supervisor: Supervisor,
+    plugin_id: freemix.plugin_api.PluginId,
+) -> u64 fails { SupervisorError } {
+    match instance_index(supervisor.instances.clone(), plugin_id.text.clone()) {
+        .Some(index) => index,
+        .None => fail SupervisorError.UnknownPlugin { plugin_id: plugin_id.text.clone() },
+    }
+}
+
+priv fn host_rejection(outcome: freemix.plugin_api.ApplyOutcome) -> (freemix.plugin_api.HostRejectionCode, str) {
+    match outcome.rejection {
+        .Some(rejection) => (rejection.code, rejection.message.clone()),
+        .None => (freemix.plugin_api.HostRejectionCode.InvalidCommand, "host rejected the command".clone()),
+    }
+}
+
+priv fn error_text(error: SupervisorError) -> str {
+    std.text.show(error)
+}
+
+priv fn record_event(
+    mut supervisor: Supervisor,
+    at_ms: u64,
+    plugin_id: freemix.plugin_api.PluginId,
+    event: AuditEvent,
+) {
+    let sequence = supervisor.next_sequence
+    supervisor.next_sequence = supervisor.next_sequence + 1
+    if supervisor.audit.len() >= 2 * SUPERVISOR_MAX_AUDIT_RECORDS {
+        let excess = supervisor.audit.len() + 1 - SUPERVISOR_MAX_AUDIT_RECORDS
+        let dropped: u64 = 0
+        while dropped < excess {
+            let _ = try {
+                supervisor.audit.remove(0)?
+                true
+            } catch {
+                _ => false
+            }
+            dropped += 1
+        }
+    }
+    supervisor.audit.push(AuditRecord {
+        sequence,
+        at_ms,
+        plugin_id: plugin_id.clone(),
+        event: event.clone(),
+    })
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a >= std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn saturated_sub_nonzero(now_ms: u64, earlier: u64) -> u64 {
+    if now_ms > earlier { now_ms - earlier } else { 0 }
+}
+
+/// Registers a discovered bundle and records it in the durable PluginHost.
+pub fn Supervisor.register(
+    mut supervisor: Supervisor,
+    plugin: ManagedPlugin,
+    now_ms: u64,
+) -> () fails { SupervisorError } {
+    let plugin_id = plugin.manifest.id.clone()
+    if instance_index(supervisor.instances.clone(), plugin_id.text.clone()) is .Some(_) {
+        fail SupervisorError.DuplicatePlugin { plugin_id: plugin_id.text.clone() }
+    }
+    if plugin.budget.memory_bytes == 0 || plugin.budget.fuel == 0 || plugin.budget.deadline_ms == 0 {
+        fail SupervisorError.InvalidBudget
+    }
+    if plugin.manifest.api_version.major != supervisor.host_api_version.major
+        || plugin.manifest.api_version.minor != supervisor.host_api_version.minor
+    {
+        fail SupervisorError.HostRejected {
+            code: freemix.plugin_api.HostRejectionCode.InvalidCommand,
+            message: "plugin API version is not supported".clone(),
+        }
+    }
+    for grant in plugin.requested_grants.clone() {
+        let valid: bool = try {
+            freemix.plugin_api.CapabilityGrant.validate(grant.clone())?
+            true
+        } catch {
+            _ => false
+        }
+        if !valid {
+            fail SupervisorError.InvalidGrant { detail: "requested capability grant is invalid".clone() }
+        }
+    }
+    let outcome = supervisor.host.execute(
+        freemix.plugin_api.PluginCommand.Discover(plugin.manifest.clone()),
+        now_ms,
+    )
+    if !outcome.applied {
+        let rejected = host_rejection(outcome)
+        fail SupervisorError.HostRejected { code: rejected.0, message: rejected.1.clone() }
+    }
+    let queue = try {
+        BoundedIpcQueue.new(supervisor.ipc_limits)?
+    } catch {
+        _ => fail SupervisorError.InvalidIpcLimits
+    }
+    let decoder = try {
+        IpcStream.new(supervisor.ipc_limits)?
+    } catch {
+        _ => fail SupervisorError.InvalidIpcLimits
+    }
+    supervisor.instances.push(SupervisorInstance {
+        plugin: plugin.clone(),
+        state: .Discovered,
+        child: .None,
+        started_at_ms: .None,
+        last_heartbeat_ms: .None,
+        restart_at_ms: .None,
+        crashes: Vec.new(),
+        queue,
+        granted: Vec.new(),
+        pending_granted: Vec.new(),
+        published: false,
+        next_generation: 0,
+        decoder,
+    })
+    record_event(mut supervisor, now_ms, plugin_id.clone(), AuditEvent.Discovered)
+}
+
+pub fn Supervisor.status(
+    supervisor: Supervisor,
+    plugin_id: freemix.plugin_api.PluginId,
+) -> PluginStatus fails { SupervisorError } {
+    let index = require_index(supervisor.clone(), plugin_id.clone())?
+    let instance = supervisor.instances[index].clone()
+    PluginStatus {
+        plugin_id: instance.plugin.manifest.id.clone(),
+        state: instance.state,
+        child: instance.child,
+        restart_at_ms: instance.restart_at_ms,
+        queued_messages: instance.queue.len(),
+        recent_crashes: instance.crashes.len(),
+        published: instance.published,
+        granted: instance.granted.clone(),
+    }
+}
+
+pub fn Supervisor.audit(supervisor: Supervisor) -> Vec<AuditRecord> {
+    supervisor.audit.clone()
+}
+
+pub fn Supervisor.host_revision(supervisor: Supervisor) -> u64 {
+    freemix.plugin_api.PluginHost.revision(supervisor.host.clone())
+}
+
+pub fn Supervisor.host_state(
+    supervisor: Supervisor,
+    plugin_id: freemix.plugin_api.PluginId,
+) -> Option<freemix.plugin_api.PluginState> {
+    match freemix.plugin_api.PluginHost.plugin(supervisor.host.clone(), plugin_id.clone()) {
+        .Some(record) => .Some(freemix.plugin_api.PluginRecord.state(record)),
+        .None => .None,
+    }
+}
+
+/// Current host permission policy (cloned).
+pub fn Supervisor.permission_policy(supervisor: Supervisor) -> freemix.plugin_api.PermissionPolicy {
+    supervisor.capability_policy.clone()
+}
+
+pub fn Supervisor.replace_policy(
+    mut supervisor: Supervisor,
+    policy: freemix.plugin_api.PermissionPolicy,
+    now_ms: u64,
+) {
+    supervisor.capability_policy = policy.clone()
+    let count = supervisor.instances.len()
+    let i: u64 = 0
+    while i < count {
+        let instance = supervisor.instances[i].clone()
+        let new_grants = reverify_grants(instance.granted.clone(), policy.clone())
+        let new_pending = reverify_grants(instance.pending_granted.clone(), policy.clone())
+        if !same_grant_list(instance.granted.clone(), new_grants.clone()) {
+            record_event(
+                mut supervisor,
+                now_ms,
+                instance.plugin.manifest.id.clone(),
+                AuditEvent.CapabilitiesWithdrawn { count: instance.granted.len() },
+            )
+        }
+        let updated = supervisor.instances[i].clone()
+        updated.granted = new_grants
+        updated.pending_granted = new_pending
+        supervisor.instances[i] = updated
+        record_event(
+            mut supervisor,
+            now_ms,
+            instance.plugin.manifest.id.clone(),
+            AuditEvent.PolicyUpdated { rule_count: policy.rules.len() },
+        )
+        i += 1
+    }
+}
+
+priv fn same_grant_list(
+    left: Vec<freemix.plugin_api.CapabilityGrant>,
+    right: Vec<freemix.plugin_api.CapabilityGrant>,
+) -> bool {
+    if left.len() != right.len() { return false }
+    let i: u64 = 0
+    while i < left.len() {
+        let a = left[i]
+        let b = right[i]
+        if a.capability != b.capability
+            || a.permissions != b.permissions
+            || a.resource != b.resource
+        {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn Supervisor.enqueue(
+    mut supervisor: Supervisor,
+    plugin_id: freemix.plugin_api.PluginId,
+    message: IpcMessage,
+    now_ms: u64,
+) -> () fails { SupervisorError } {
+    let index = require_index(supervisor.clone(), plugin_id.clone())?
+    let instance = supervisor.instances[index].clone()
+    let message_id = message.id
+    let outcome: Option<QueueError> = try {
+        instance.queue.push(message.clone())?
+        .None
+    } catch {
+        error => .Some(error)
+    }
+    if outcome is .Some(error) {
+        let queue_error = error
+        record_event(
+            mut supervisor,
+            now_ms,
+            plugin_id.clone(),
+            AuditEvent.IpcRejected { message_id, error: queue_error },
+        )
+        fail SupervisorError.Queue { error: queue_error }
+    }
+    supervisor.instances[index] = instance
+    record_event(
+        mut supervisor,
+        now_ms,
+        plugin_id.clone(),
+        AuditEvent.IpcQueued { message_id },
+    )
+}
+
+pub fn Supervisor.start(
+    mut supervisor: Supervisor,
+    plugin_id: freemix.plugin_api.PluginId,
+    now_ms: u64,
+) -> () needs { ChildProcess } fails { SupervisorError } {
+    let index = require_index(supervisor.clone(), plugin_id.clone())?
+    let state = supervisor.instances[index].state
+    if !(state is .Discovered || state is .Stopped) {
+        fail SupervisorError.InvalidState { state }
+    }
+    spawn_plugin(mut supervisor, index, now_ms)
+}
+
+priv fn spawn_plugin(
+    mut supervisor: Supervisor,
+    index: u64,
+    now_ms: u64,
+) needs { ChildProcess } {
+    let instance = supervisor.instances[index].clone()
+    let plugin = instance.plugin.clone()
+    let plugin_id = plugin.manifest.id.clone()
+    let negotiation = negotiate_capabilities(
+        plugin.requested_grants.clone(),
+        supervisor.capability_policy.clone(),
+    )
+    record_event(
+        mut supervisor,
+        now_ms,
+        plugin_id.clone(),
+        AuditEvent.PermissionVerified { granted_count: negotiation.granted_count },
+    )
+
+    // Durable host validation: Discovered -> Validated -> Loaded happens
+    // once; subsequent starts after Stop reuse the Loaded/Stopped record.
+    match Supervisor.host_state(supervisor.clone(), plugin_id.clone()) {
+        .Some(state) if state is .Discovered => {
+            let validated = supervisor.host.execute(
+                freemix.plugin_api.PluginCommand.Validate { plugin_id: plugin_id.clone() },
+                now_ms,
+            )
+            if !validated.applied {
+                let rejected = host_rejection(validated)
+                force_quarantine(
+                    mut supervisor,
+                    index,
+                    now_ms,
+                    Failure.HostRejected { code: rejected.0, message: rejected.1.clone() },
+                )
+                return ()
+            }
+            let loaded = supervisor.host.execute(
+                freemix.plugin_api.PluginCommand.Load { plugin_id: plugin_id.clone(), snapshot: .None },
+                now_ms,
+            )
+            if !loaded.applied {
+                let rejected = host_rejection(loaded)
+                force_quarantine(
+                    mut supervisor,
+                    index,
+                    now_ms,
+                    Failure.HostRejected { code: rejected.0, message: rejected.1.clone() },
+                )
+                return ()
+            }
+        }
+        _ => {}
+    }
+
+    let spawn_error: Option<SupervisorError> = .None
+    let spawned: Option<u64> = try {
+        .Some(ChildProcess.spawn(plugin.directory.clone(), plugin.argv.clone())?)
+    } catch {
+        error => {
+            spawn_error = .Some(error)
+            .None
+        }
+    }
+    if spawned is .None {
+        let detail = match spawn_error {
+            .Some(error) => error_text(error),
+            .None => "spawn failed".clone(),
+        }
+        fail_instance(
+            mut supervisor,
+            index,
+            now_ms,
+            Failure.SpawnFailed { detail },
+            false,
+        )
+        return ()
+    }
+    let pid = spawned ?? 1
+    let updated = supervisor.instances[index].clone()
+    updated.next_generation = updated.next_generation + 1
+    let handle = ChildHandle { pid, generation: updated.next_generation }
+    updated.state = .Starting
+    updated.child = .Some(handle)
+    updated.started_at_ms = .Some(now_ms)
+    updated.last_heartbeat_ms = .Some(now_ms)
+    updated.restart_at_ms = .None
+    updated.granted = Vec.new()
+    updated.pending_granted = negotiation.granted.clone()
+    updated.published = false
+    let decoder = try {
+        IpcStream.new(supervisor.ipc_limits)?
+    } catch {
+        _ => supervisor.instances[index].decoder.clone()
+    }
+    updated.decoder = decoder
+    supervisor.instances[index] = updated
+    record_event(
+        mut supervisor,
+        now_ms,
+        plugin_id.clone(),
+        AuditEvent.Spawned { child: handle },
+    )
+
+    // Handshake hello carries the host API version.
+    let payload = encode_host_hello(supervisor.host_api_version.major, supervisor.host_api_version.minor)
+    let frame_result: Option<Vec<u8>> = try {
+        .Some(encode_frame(IpcMessage { id: 0, payload }, supervisor.ipc_limits)?)
+    } catch {
+        _ => .None
+    }
+    let frame = match frame_result {
+        .Some(bytes) => bytes,
+        .None => {
+            fail_instance(
+                mut supervisor,
+                index,
+                now_ms,
+                Failure.IpcFailed { detail: "could not encode hello frame".clone() },
+                true,
+            )
+            return ()
+        }
+    }
+    let send_failed: Option<SupervisorError> = .None
+    let sent: bool = try {
+        ChildProcess.send(pid, frame.view_of())?
+        true
+    } catch {
+        error => {
+            send_failed = .Some(error)
+            false
+        }
+    }
+    if !sent {
+        let detail = match send_failed {
+            .Some(error) => error_text(error),
+            .None => "hello send failed".clone(),
+        }
+        fail_instance(
+            mut supervisor,
+            index,
+            now_ms,
+            Failure.IpcFailed { detail },
+            true,
+        )
+        return ()
+    }
+    let handshaking = supervisor.instances[index].clone()
+    if handshaking.child is .Some(current) && current == handle && handshaking.state is .Starting {
+        handshaking.state = .Handshaking
+        supervisor.instances[index] = handshaking
+    }
+}
+
+priv fn force_quarantine(
+    mut supervisor: Supervisor,
+    index: u64,
+    now_ms: u64,
+    failure: Failure,
+) {
+    let instance = supervisor.instances[index].clone()
+    let plugin_id = instance.plugin.manifest.id.clone()
+    if instance.published {
+        record_event(
+            mut supervisor,
+            now_ms,
+            plugin_id.clone(),
+            AuditEvent.CapabilitiesWithdrawn { count: instance.granted.len() },
+        )
+    }
+    record_event(
+        mut supervisor,
+        now_ms,
+        plugin_id.clone(),
+        AuditEvent.Failed { failure: failure.clone() },
+    )
+    let updated = supervisor.instances[index].clone()
+    updated.state = .Quarantined
+    updated.child = .None
+    updated.started_at_ms = .None
+    updated.last_heartbeat_ms = .None
+    updated.restart_at_ms = .None
+    updated.published = false
+    updated.granted = Vec.new()
+    updated.pending_granted = Vec.new()
+    supervisor.instances[index] = updated
+    record_event(mut supervisor, now_ms, plugin_id.clone(), AuditEvent.Quarantined)
+}
+
+priv fn budget_failure(budget: ResourceBudget, usage: ChildUsage) -> Option<Failure> {
+    if usage.memory_bytes > budget.memory_bytes {
+        return .Some(Failure.BudgetExceeded {
+            resource: .Memory,
+            observed: usage.memory_bytes,
+            limit: budget.memory_bytes,
+        })
+    }
+    if usage.fuel > budget.fuel {
+        return .Some(Failure.BudgetExceeded {
+            resource: .Fuel,
+            observed: usage.fuel,
+            limit: budget.fuel,
+        })
+    }
+    if usage.operation_ms > budget.deadline_ms {
+        return .Some(Failure.BudgetExceeded {
+            resource: .Deadline,
+            observed: usage.operation_ms,
+            limit: budget.deadline_ms,
+        })
+    }
+    .None
+}
+
+priv fn expose_stale(supervisor: Supervisor, event: ChildEvent) -> Option<(u64, ChildHandle)> {
+    let handle = match event {
+        .Ready { child } => child,
+        .Heartbeat { child, .. } => child,
+        .Exited { child, .. } => child,
+    }
+    let i: u64 = 0
+    while i < supervisor.instances.len() {
+        let instance = supervisor.instances[i]
+        if instance.child is .Some(current) {
+            if current.pid == handle.pid && current.generation == handle.generation {
+                return .Some((i, handle))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn pid_owned_by_other_generation(supervisor: Supervisor, handle: ChildHandle) -> bool {
+    let i: u64 = 0
+    while i < supervisor.instances.len() {
+        let instance = supervisor.instances[i]
+        if instance.child is .Some(current) {
+            if current.pid == handle.pid && current.generation != handle.generation {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn handle_child_event(
+    mut supervisor: Supervisor,
+    now_ms: u64,
+    event: ChildEvent,
+) needs { ChildProcess } {
+    let handle = match event.clone() {
+        .Ready { child } => child,
+        .Heartbeat { child, .. } => child,
+        .Exited { child, .. } => child,
+    }
+    let resolved = expose_stale(supervisor.clone(), event.clone())
+    match resolved {
+        .None => {
+            if pid_owned_by_other_generation(supervisor.clone(), handle) {
+                record_event(
+                    mut supervisor,
+                    now_ms,
+                    find_plugin_for_handle(supervisor.clone(), handle),
+                    AuditEvent.StaleChildEvent { child: handle },
+                )
+            }
+            return ()
+        }
+        .Some(found) => {
+            let index = found.0
+            let plugin_id = supervisor.instances[index].plugin.manifest.id.clone()
+            let instance = supervisor.instances[index].clone()
+            let state = instance.state
+            match event {
+                .Ready { child } => {
+                    if !(state is .Handshaking || state is .Starting) {
+                        record_event(
+                            mut supervisor,
+                            now_ms,
+                            plugin_id.clone(),
+                            AuditEvent.StaleChildEvent { child },
+                        )
+                        return ()
+                    }
+                    let started = supervisor.host.execute(
+                        freemix.plugin_api.PluginCommand.Start { plugin_id: plugin_id.clone() },
+                        now_ms,
+                    )
+                    if !started.applied {
+                        let rejected = host_rejection(started)
+                        fail_instance(
+                            mut supervisor,
+                            index,
+                            now_ms,
+                            Failure.HostRejected { code: rejected.0, message: rejected.1.clone() },
+                            true,
+                        )
+                        return ()
+                    }
+                    let refreshed = negotiate_capabilities(
+                        instance.plugin.requested_grants.clone(),
+                        supervisor.capability_policy.clone(),
+                    )
+                    let updated = supervisor.instances[index].clone()
+                    updated.state = .Running
+                    updated.last_heartbeat_ms = .Some(now_ms)
+                    updated.pending_granted = refreshed.granted.clone()
+                    updated.granted = refreshed.granted.clone()
+                    updated.published = true
+                    let count = updated.granted.len()
+                    supervisor.instances[index] = updated
+                    record_event(
+                        mut supervisor,
+                        now_ms,
+                        plugin_id.clone(),
+                        AuditEvent.Ready { child },
+                    )
+                    record_event(
+                        mut supervisor,
+                        now_ms,
+                        plugin_id.clone(),
+                        AuditEvent.CapabilitiesPublished { count },
+                    )
+                }
+                .Heartbeat { child, usage } => {
+                    if !(state is .Starting || state is .Handshaking || state is .Running) {
+                        record_event(
+                            mut supervisor,
+                            now_ms,
+                            plugin_id.clone(),
+                            AuditEvent.StaleChildEvent { child },
+                        )
+                        return ()
+                    }
+                    let budget = instance.plugin.budget
+                    match budget_failure(budget, usage.clone()) {
+                        .Some(failure) => {
+                            fail_instance(mut supervisor, index, now_ms, failure, true)
+                        }
+                        .None => {
+                            let updated = supervisor.instances[index].clone()
+                            updated.last_heartbeat_ms = .Some(now_ms)
+                            supervisor.instances[index] = updated
+                            record_event(
+                                mut supervisor,
+                                now_ms,
+                                plugin_id.clone(),
+                                AuditEvent.Heartbeat { child, usage: usage.clone() },
+                            )
+                        }
+                    }
+                }
+                .Exited { reason, .. } => {
+                    if state is .Starting || state is .Handshaking || state is .Running {
+                        fail_instance(
+                            mut supervisor,
+                            index,
+                            now_ms,
+                            Failure.ChildExited { reason: reason.clone() },
+                            false,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn find_plugin_for_handle(
+    supervisor: Supervisor,
+    handle: ChildHandle,
+) -> freemix.plugin_api.PluginId {
+    let i: u64 = 0
+    while i < supervisor.instances.len() {
+        let instance = supervisor.instances[i].clone()
+        if instance.child is .Some(current) {
+            if current.pid == handle.pid {
+                return instance.plugin.manifest.id.clone()
+            }
+        }
+        i += 1
+    }
+    if supervisor.instances.len() > 0 {
+        return supervisor.instances[0].plugin.manifest.id.clone()
+    }
+    freemix.plugin_api.PluginId.new("")
+}
+
+priv fn fail_instance(
+    mut supervisor: Supervisor,
+    index: u64,
+    now_ms: u64,
+    failure: Failure,
+    terminate: bool,
+) needs { ChildProcess } {
+    let instance = supervisor.instances[index].clone()
+    let plugin_id = instance.plugin.manifest.id.clone()
+    if terminate {
+        match instance.child {
+            .Some(child) => {
+                let _ = try {
+                    ChildProcess.kill(child.pid)?
+                    true
+                } catch {
+                    _ => false
+                }
+            }
+            .None => {}
+        }
+    }
+    if instance.published {
+        record_event(
+            mut supervisor,
+            now_ms,
+            plugin_id.clone(),
+            AuditEvent.CapabilitiesWithdrawn { count: instance.granted.len() },
+        )
+    }
+    match Supervisor.host_state(supervisor.clone(), plugin_id.clone()) {
+        .Some(state) if state is .Started => {
+            let _ = supervisor.host.execute(
+                freemix.plugin_api.PluginCommand.Stop { plugin_id: plugin_id.clone() },
+                now_ms,
+            )
+        }
+        _ => {}
+    }
+    record_event(
+        mut supervisor,
+        now_ms,
+        plugin_id.clone(),
+        AuditEvent.Failed { failure: failure.clone() },
+    )
+
+    let updated = supervisor.instances[index].clone()
+    updated.state = .Unhealthy
+    updated.child = .None
+    updated.started_at_ms = .None
+    updated.last_heartbeat_ms = .None
+    updated.published = false
+    updated.granted = Vec.new()
+    updated.pending_granted = Vec.new()
+
+    while updated.crashes.len() > 0
+        && saturated_sub_nonzero(now_ms, updated.crashes[0]) > supervisor.policy.crash_window_ms
+    {
+        let _ = try {
+            updated.crashes.remove(0)?
+            true
+        } catch {
+            _ => false
+        }
+    }
+    updated.crashes.push(now_ms)
+
+    if updated.crashes.len() >= supervisor.policy.crashes_before_quarantine {
+        updated.state = .Quarantined
+        updated.restart_at_ms = .None
+        supervisor.instances[index] = updated
+        record_event(
+            mut supervisor,
+            now_ms,
+            plugin_id.clone(),
+            AuditEvent.Quarantined,
+        )
+        return ()
+    }
+
+    let exp = updated.crashes.len() - 1
+    let maximum = supervisor.policy.maximum_backoff_ms
+    let initial = supervisor.policy.initial_backoff_ms
+    let backoff = if exp >= 63 {
+        maximum
+    } else {
+        let multiplier = 1u64 << exp
+        if multiplier > std.u64.MAX / initial {
+            maximum
+        } else {
+            let scaled = initial * multiplier
+            if scaled > maximum { maximum } else { scaled }
+        }
+    }
+    let restart_at = saturating_add_u64(now_ms, backoff)
+    updated.state = .Restarting
+    updated.restart_at_ms = .Some(restart_at)
+    supervisor.instances[index] = updated
+    record_event(
+        mut supervisor,
+        now_ms,
+        plugin_id.clone(),
+        AuditEvent.RestartScheduled { at_ms: restart_at },
+    )
+}
+
+priv fn poll_incoming(
+    mut supervisor: Supervisor,
+    index: u64,
+    now_ms: u64,
+) needs { ChildProcess } {
+    let instance = supervisor.instances[index].clone()
+    let handle = match instance.child {
+        .Some(child) => child,
+        .None => return (),
+    }
+    if !(instance.state is .Starting || instance.state is .Handshaking || instance.state is .Running) {
+        return ()
+    }
+    let decoder = instance.decoder.clone()
+    let signals: Vec<ChildSignal> = Vec.new()
+    let recv_error: Option<SupervisorError> = .None
+    let decode_error: Option<IpcError> = .None
+    let keep_going = true
+    while keep_going {
+        let chunk_outcome: Option<Option<Vec<u8>>> = try {
+            .Some(ChildProcess.recv(handle.pid)?)
+        } catch {
+            error => {
+                recv_error = .Some(error)
+                .None
+            }
+        }
+        if recv_error is .Some(_) { break }
+        let chunk = match chunk_outcome {
+            .None => break,
+            .Some(.None) => break,
+            .Some(.Some(bytes)) => bytes,
+        }
+        IpcStream.push(mut decoder, chunk.view_of())
+        let draining = true
+        while draining {
+            let broken: Option<IpcError> = .None
+            let next: Option<IpcMessage> = try {
+                decoder.next_frame()?
+            } catch {
+                error => {
+                    broken = .Some(error)
+                    .None
+                }
+            }
+            if broken is .Some(error) {
+                decode_error = .Some(error)
+                break
+            }
+            match next {
+                .None => break,
+                .Some(message) => {
+                    signals.push(decode_child_signal(message.payload.clone()))
+                }
+            }
+        }
+        if decode_error is .Some(_) { break }
+    }
+    let saved = supervisor.instances[index].clone()
+    saved.decoder = decoder.clone()
+    supervisor.instances[index] = saved
+
+    if recv_error is .Some(error) {
+        let detail = error_text(error)
+        fail_instance(
+            mut supervisor,
+            index,
+            now_ms,
+            Failure.IpcFailed { detail },
+            true,
+        )
+        return ()
+    }
+    if decode_error is .Some(error) {
+        let detail = std.text.show(error)
+        fail_instance(
+            mut supervisor,
+            index,
+            now_ms,
+            Failure.IpcFailed { detail },
+            true,
+        )
+        return ()
+    }
+    for signal in signals {
+        match signal {
+            .Ready => {
+                handle_child_event(
+                    mut supervisor,
+                    now_ms,
+                    ChildEvent.Ready { child: handle },
+                )
+            }
+            .Heartbeat { usage } => {
+                handle_child_event(
+                    mut supervisor,
+                    now_ms,
+                    ChildEvent.Heartbeat { child: handle, usage: usage.clone() },
+                )
+            }
+            .Fatal { detail } => {
+                handle_child_event(
+                    mut supervisor,
+                    now_ms,
+                    ChildEvent.Exited { child: handle, reason: "fatal: ${detail}" },
+                )
+            }
+            .Reply { .. } => {}
+            .RackSamples { .. } => {}
+            .Malformed { detail } => {
+                handle_child_event(
+                    mut supervisor,
+                    now_ms,
+                    ChildEvent.Exited { child: handle, reason: "malformed child signal: ${detail}" },
+                )
+            }
+        }
+    }
+}
+
+priv fn poll_exit_status(
+    mut supervisor: Supervisor,
+    index: u64,
+    now_ms: u64,
+) needs { ChildProcess } {
+    let instance = supervisor.instances[index].clone()
+    let handle = match instance.child {
+        .Some(child) => child,
+        .None => return (),
+    }
+    if !(instance.state is .Starting || instance.state is .Handshaking || instance.state is .Running) {
+        return ()
+    }
+    let status_outcome: Option<Option<i64>> = try {
+        .Some(ChildProcess.exit_status(handle.pid)?)
+    } catch {
+        error => {
+            let _ = error
+            .None
+        }
+    }
+    match status_outcome {
+        .None => {
+            fail_instance(
+                mut supervisor,
+                index,
+                now_ms,
+                Failure.IpcFailed { detail: "exit status poll failed".clone() },
+                true,
+            )
+        }
+        .Some(.None) => {}
+        .Some(.Some(status)) => {
+            handle_child_event(
+                mut supervisor,
+                now_ms,
+                ChildEvent.Exited { child: handle, reason: "exit status ${status}" },
+            )
+        }
+    }
+}
+
+priv fn flush_ipc(
+    mut supervisor: Supervisor,
+    index: u64,
+    now_ms: u64,
+) needs { ChildProcess } {
+    loop {
+        let instance = supervisor.instances[index].clone()
+        if !(instance.state is .Running) { return () }
+        let handle = match instance.child {
+            .Some(child) => child,
+            .None => return (),
+        }
+        let message = match instance.queue.front() {
+            .Some(front) => front,
+            .None => return (),
+        }
+        let message_id = message.id
+        let encoded: Option<Vec<u8>> = try {
+            .Some(encode_frame(message.clone(), supervisor.ipc_limits)?)
+        } catch {
+            _ => .None
+        }
+        let frame = match encoded {
+            .Some(bytes) => bytes,
+            .None => {
+                fail_instance(
+                    mut supervisor,
+                    index,
+                    now_ms,
+                    Failure.IpcFailed { detail: "could not encode queued frame".clone() },
+                    true,
+                )
+                return ()
+            }
+        }
+        let send_failed: Option<SupervisorError> = .None
+        let sent: bool = try {
+            ChildProcess.send(handle.pid, frame.view_of())?
+            true
+        } catch {
+            error => {
+                send_failed = .Some(error)
+                false
+            }
+        }
+        if !sent {
+            let detail = match send_failed {
+                .Some(error) => error_text(error),
+                .None => "send failed".clone(),
+            }
+            fail_instance(
+                mut supervisor,
+                index,
+                now_ms,
+                Failure.IpcFailed { detail },
+                true,
+            )
+            return ()
+        }
+        let updated = supervisor.instances[index].clone()
+        let popped = updated.queue.pop()
+        let _ = popped
+        supervisor.instances[index] = updated
+        record_event(
+            mut supervisor,
+            now_ms,
+            instance.plugin.manifest.id.clone(),
+            AuditEvent.IpcSent { message_id },
+        )
+    }
+}
+
+/// Applies explicit events, drains child frames and exit statuses, enforces
+/// startup/heartbeat deadlines, executes due restarts, and flushes queued IPC.
+pub fn Supervisor.poll(
+    mut supervisor: Supervisor,
+    now_ms: u64,
+    events: Vec<ChildEvent>,
+) needs { ChildProcess } {
+    for event in events {
+        handle_child_event(mut supervisor, now_ms, event.clone())
+    }
+    let count = supervisor.instances.len()
+    let i: u64 = 0
+    while i < count {
+        poll_incoming(mut supervisor, i, now_ms)
+        poll_exit_status(mut supervisor, i, now_ms)
+        i += 1
+    }
+    let i: u64 = 0
+    while i < count {
+        let instance = supervisor.instances[i].clone()
+        match instance.state {
+            .Starting | .Handshaking => {
+                match instance.started_at_ms {
+                    .Some(started) => {
+                        if saturated_sub_nonzero(now_ms, started) > instance.plugin.budget.deadline_ms {
+                            fail_instance(mut supervisor, i, now_ms, Failure.StartupDeadline, true)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .Running => {
+                match instance.last_heartbeat_ms {
+                    .Some(heartbeat) => {
+                        if saturated_sub_nonzero(now_ms, heartbeat) > supervisor.policy.heartbeat_timeout_ms {
+                            fail_instance(mut supervisor, i, now_ms, Failure.HeartbeatTimeout, true)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    let i: u64 = 0
+    while i < count {
+        let instance = supervisor.instances[i].clone()
+        if instance.state is .Restarting {
+            match instance.restart_at_ms {
+                .Some(at) => {
+                    if now_ms >= at {
+                        spawn_plugin(mut supervisor, i, now_ms)
+                    }
+                }
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    let i: u64 = 0
+    while i < count {
+        flush_ipc(mut supervisor, i, now_ms)
+        i += 1
+    }
+}
+
+/// Stops a plugin, kills its live child, and withdraws capabilities. A
+/// quarantined plugin stays quarantined; stop cannot bypass quarantine.
+pub fn Supervisor.stop(
+    mut supervisor: Supervisor,
+    plugin_id: freemix.plugin_api.PluginId,
+    now_ms: u64,
+) -> () needs { ChildProcess } fails { SupervisorError } {
+    let index = require_index(supervisor.clone(), plugin_id.clone())?
+    let instance = supervisor.instances[index].clone()
+    match instance.child {
+        .Some(child) => {
+            let _ = try {
+                ChildProcess.kill(child.pid)?
+                true
+            } catch {
+                _ => false
+            }
+        }
+        .None => {}
+    }
+    if instance.published {
+        record_event(
+            mut supervisor,
+            now_ms,
+            plugin_id.clone(),
+            AuditEvent.CapabilitiesWithdrawn { count: instance.granted.len() },
+        )
+    }
+    match Supervisor.host_state(supervisor.clone(), plugin_id.clone()) {
+        .Some(state) if state is .Started => {
+            let _ = supervisor.host.execute(
+                freemix.plugin_api.PluginCommand.Stop { plugin_id: plugin_id.clone() },
+                now_ms,
+            )
+        }
+        _ => {}
+    }
+    let updated = supervisor.instances[index].clone()
+    if !(updated.state is .Quarantined) {
+        updated.state = .Stopped
+    }
+    updated.child = .None
+    updated.started_at_ms = .None
+    updated.last_heartbeat_ms = .None
+    updated.restart_at_ms = .None
+    updated.published = false
+    updated.granted = Vec.new()
+    updated.pending_granted = Vec.new()
+    supervisor.instances[index] = updated
+    record_event(mut supervisor, now_ms, plugin_id.clone(), AuditEvent.Stopped)
+}
+
+/// Returns a quarantined plugin to `Discovered`; the only transition that can
+/// lift quarantine before an explicit re-enable/start.
+pub fn Supervisor.release_quarantine(
+    mut supervisor: Supervisor,
+    plugin_id: freemix.plugin_api.PluginId,
+    now_ms: u64,
+) -> () fails { SupervisorError } {
+    let index = require_index(supervisor.clone(), plugin_id.clone())?
+    let state = supervisor.instances[index].state
+    if !(state is .Quarantined) {
+        fail SupervisorError.InvalidState { state }
+    }
+    let updated = supervisor.instances[index].clone()
+    updated.state = .Discovered
+    updated.crashes = Vec.new()
+    updated.restart_at_ms = .None
+    supervisor.instances[index] = updated
+    record_event(
+        mut supervisor,
+        now_ms,
+        plugin_id.clone(),
+        AuditEvent.QuarantineReleased,
+    )
+}
+
+/// Whether a child handle is still the live, generation-matched child of its
+/// plugin. Stale handles never match a replacement spawn.
+pub fn Supervisor.handle_is_live(
+    supervisor: Supervisor,
+    plugin_id: freemix.plugin_api.PluginId,
+    handle: ChildHandle,
+) -> bool {
+    let resolved: Option<u64> = try {
+        .Some(require_index(supervisor.clone(), plugin_id.clone())?)
+    } catch {
+        _ => .None
+    }
+    match resolved {
+        .Some(index) => match supervisor.instances[index].child {
+            .Some(current) => current == handle,
+            .None => false,
+        },
+        .None => false,
+    }
+}

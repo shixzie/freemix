@@ -1,0 +1,308 @@
+namespace freemix.automation
+
+/// A typed condition value.
+@derive(Eq, Show, std.Json)
+pub enum Value {
+    Bool(bool)
+    Number(i64)
+    Text(str)
+}
+
+/// Comparison predicate applied to one context field.
+@derive(Eq, Show, std.Json)
+pub enum Predicate {
+    Exists
+    Missing
+    Equal(Value)
+    NotEqual(Value)
+    GreaterThan(i64)
+    GreaterOrEqual(i64)
+    LessThan(i64)
+    LessOrEqual(i64)
+}
+
+/// One field/predicate test against a condition context.
+@derive(Eq, Show, std.Json)
+pub struct Condition {
+    pub field: str
+    pub predicate: Predicate
+}
+
+pub fn Condition.exists(field: str) -> Condition {
+    Condition { field: field.clone(), predicate: .Exists }
+}
+
+pub fn Condition.missing(field: str) -> Condition {
+    Condition { field: field.clone(), predicate: .Missing }
+}
+
+pub fn Condition.equal(field: str, value: Value) -> Condition {
+    Condition { field: field.clone(), predicate: .Equal(value.clone()) }
+}
+
+pub fn Condition.not_equal(field: str, value: Value) -> Condition {
+    Condition { field: field.clone(), predicate: .NotEqual(value.clone()) }
+}
+
+pub fn Condition.greater_than(field: str, value: i64) -> Condition {
+    Condition { field: field.clone(), predicate: .GreaterThan(value) }
+}
+
+pub fn Condition.greater_or_equal(field: str, value: i64) -> Condition {
+    Condition { field: field.clone(), predicate: .GreaterOrEqual(value) }
+}
+
+pub fn Condition.less_than(field: str, value: i64) -> Condition {
+    Condition { field: field.clone(), predicate: .LessThan(value) }
+}
+
+pub fn Condition.less_or_equal(field: str, value: i64) -> Condition {
+    Condition { field: field.clone(), predicate: .LessOrEqual(value) }
+}
+
+pub fn Condition.evaluate(c: Condition, context: ConditionContext) -> bool {
+    match context.get(c.field) {
+        .None => match c.predicate {
+            .Exists => false
+            .Missing => true
+            .Equal(_) => false
+            .NotEqual(_) => false
+            .GreaterThan(_) => false
+            .GreaterOrEqual(_) => false
+            .LessThan(_) => false
+            .LessOrEqual(_) => false
+        }
+        .Some(value) => match c.predicate {
+            .Exists => true
+            .Missing => false
+            .Equal(expected) => value == expected
+            .NotEqual(expected) => value != expected
+            .GreaterThan(n) => match value { .Number(x) => x > n, _ => false }
+            .GreaterOrEqual(n) => match value { .Number(x) => x >= n, _ => false }
+            .LessThan(n) => match value { .Number(x) => x < n, _ => false }
+            .LessOrEqual(n) => match value { .Number(x) => x <= n, _ => false }
+        }
+    }
+}
+
+/// All conditions must hold (empty list holds vacuously).
+pub fn conditions_match(conditions: Vec<Condition>, context: ConditionContext) -> bool {
+    let i: u64 = 0
+    while i < conditions.len() {
+        if !conditions[i].evaluate(context) { return false }
+        i += 1
+    }
+    true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ContextField {
+    pub field: str
+    pub value: Value
+}
+
+/// Named state flags evaluated by trigger and macro conditions.
+@derive(Eq, Show, std.Json)
+pub struct ConditionContext {
+    pub entries: Vec<ContextField>
+}
+
+pub fn ConditionContext.new() -> ConditionContext {
+    ConditionContext { entries: [] }
+}
+
+pub fn ConditionContext.set(mut c: ConditionContext, field: str, value: Value) {
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if c.entries[i].field == field {
+            c.entries[i] = ContextField { field: field.clone(), value: value.clone() }
+            return
+        }
+        i += 1
+    }
+    c.entries.push(ContextField { field: field.clone(), value: value.clone() })
+}
+
+pub fn ConditionContext.get(c: ConditionContext, field: str) -> Option<Value> {
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if c.entries[i].field == field { return .Some(c.entries[i].value.clone()) }
+        i += 1
+    }
+    .None
+}
+
+pub fn ConditionContext.has(c: ConditionContext, field: str) -> bool {
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if c.entries[i].field == field { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn ConditionContext.remove(mut c: ConditionContext, field: str) -> Option<Value> {
+    let removed: Option<Value> = .None
+    let kept: Vec<ContextField> = []
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if c.entries[i].field == field {
+            removed = .Some(c.entries[i].value.clone())
+        } else {
+            kept.push(c.entries[i].clone())
+        }
+        i += 1
+    }
+    c.entries = kept
+    removed
+}
+
+pub fn ConditionContext.len(c: ConditionContext) -> u64 {
+    c.entries.len()
+}
+
+pub fn ConditionContext.is_empty(c: ConditionContext) -> bool {
+    c.entries.len() == 0
+}
+
+/// Postfix token in a bounded boolean condition expression.
+@derive(Eq, Show, std.Json)
+pub enum ConditionToken {
+    Test { field: str, predicate: Predicate }
+    Constant(bool)
+    And
+    Or
+    Not
+}
+
+/// A flat, bounded boolean expression over context fields.
+@derive(Eq, Show, std.Json)
+pub struct ConditionExpr {
+    pub tokens: Vec<ConditionToken>
+}
+
+pub fn ConditionExpr.always(value: bool) -> ConditionExpr {
+    ConditionExpr { tokens: [ConditionToken.Constant(value)] }
+}
+
+pub fn ConditionExpr.test(c: Condition) -> ConditionExpr {
+    ConditionExpr { tokens: [ConditionToken.Test { field: c.field.clone(), predicate: c.predicate.clone() }] }
+}
+
+pub fn ConditionExpr.and(left: ConditionExpr, right: ConditionExpr) -> ConditionExpr {
+    let tokens: Vec<ConditionToken> = []
+    let i: u64 = 0
+    while i < left.tokens.len() { tokens.push(left.tokens[i].clone()); i += 1 }
+    let j: u64 = 0
+    while j < right.tokens.len() { tokens.push(right.tokens[j].clone()); j += 1 }
+    tokens.push(.And)
+    ConditionExpr { tokens }
+}
+
+pub fn ConditionExpr.or(left: ConditionExpr, right: ConditionExpr) -> ConditionExpr {
+    let tokens: Vec<ConditionToken> = []
+    let i: u64 = 0
+    while i < left.tokens.len() { tokens.push(left.tokens[i].clone()); i += 1 }
+    let j: u64 = 0
+    while j < right.tokens.len() { tokens.push(right.tokens[j].clone()); j += 1 }
+    tokens.push(.Or)
+    ConditionExpr { tokens }
+}
+
+pub fn ConditionExpr.not(inner: ConditionExpr) -> ConditionExpr {
+    let tokens: Vec<ConditionToken> = []
+    let i: u64 = 0
+    while i < inner.tokens.len() { tokens.push(inner.tokens[i].clone()); i += 1 }
+    tokens.push(.Not)
+    ConditionExpr { tokens }
+}
+
+/// Conjunction of a condition list in order (empty is true).
+pub fn ConditionExpr.all(conditions: Vec<Condition>) -> ConditionExpr {
+    if conditions.len() == 0 { return ConditionExpr.always(true) }
+    let expr = ConditionExpr.test(conditions[0])
+    let i: u64 = 1
+    while i < conditions.len() {
+        expr = ConditionExpr.and(expr, ConditionExpr.test(conditions[i]))
+        i += 1
+    }
+    expr
+}
+
+/// Disjunction of a condition list in order (empty is false).
+pub fn ConditionExpr.any(conditions: Vec<Condition>) -> ConditionExpr {
+    if conditions.len() == 0 { return ConditionExpr.always(false) }
+    let expr = ConditionExpr.test(conditions[0])
+    let i: u64 = 1
+    while i < conditions.len() {
+        expr = ConditionExpr.or(expr, ConditionExpr.test(conditions[i]))
+        i += 1
+    }
+    expr
+}
+
+pub const MAX_CONDITION_TOKENS: u64 = 256
+pub const MAX_CONDITION_STACK: u64 = 64
+
+/// Checks postfix well-formedness and bounds.
+pub fn ConditionExpr.is_valid(expr: ConditionExpr) -> bool {
+    if expr.tokens.len() == 0 || expr.tokens.len() > MAX_CONDITION_TOKENS { return false }
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < expr.tokens.len() {
+        match expr.tokens[i] {
+            .Test { .. } | .Constant(_) => {
+                depth += 1
+                if depth > MAX_CONDITION_STACK { return false }
+            }
+            .Not => {
+                if depth < 1 { return false }
+            }
+            .And | .Or => {
+                if depth < 2 { return false }
+                depth -= 1
+            }
+        }
+        i += 1
+    }
+    depth == 1
+}
+
+/// Evaluates a postfix condition expression; malformed expressions evaluate false.
+pub fn ConditionExpr.evaluate(expr: ConditionExpr, context: ConditionContext) -> bool {
+    if !expr.is_valid() { return false }
+    let stack: Vec<bool> = []
+    let sp: u64 = 0
+    let i: u64 = 0
+    while i < expr.tokens.len() {
+        match expr.tokens[i] {
+            .Test { field, predicate } => {
+                let cond = Condition { field: field.clone(), predicate: predicate.clone() }
+                stack.push(cond.evaluate(context))
+                sp += 1
+            }
+            .Constant(value) => {
+                stack.push(value)
+                sp += 1
+            }
+            .Not => {
+                let top = stack[sp - 1]
+                stack[sp - 1] = !top
+            }
+            .And => {
+                let right = stack[sp - 1]
+                let left = stack[sp - 2]
+                stack[sp - 2] = left && right
+                sp -= 1
+            }
+            .Or => {
+                let right = stack[sp - 1]
+                let left = stack[sp - 2]
+                stack[sp - 2] = left || right
+                sp -= 1
+            }
+        }
+        i += 1
+    }
+    stack[0]
+}

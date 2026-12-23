@@ -1,0 +1,873 @@
+/// Presentation lifecycle and paced swapchain model. Ported from
+/// `crates/gpu/fm-gpu/src/presentation.rs`, extended with data-driven swapchain acquisition,
+/// submission/present serials, max-frames-in-flight backpressure, out-of-order fence completion,
+/// and epoch invalidation on reconfigure.
+namespace freemix.gpu
+
+pub const GPU_DEFAULT_MAX_FRAMES_IN_FLIGHT: u64 = 2u64
+pub const GPU_MAX_FRAMES_IN_FLIGHT_LIMIT: u64 = 8u64
+pub const GPU_SWAPCHAIN_DEFAULT_IMAGE_COUNT: u64 = 3u64
+
+@derive(Copy, Eq, Show)
+pub struct GpuPresentationExtent {
+    priv width: u32
+    priv height: u32
+}
+
+pub fn GpuPresentationExtent.new(width: u32, height: u32) -> Option<GpuPresentationExtent> {
+    if width == 0u32 || height == 0u32 { .None } else { .Some(GpuPresentationExtent { width, height }) }
+}
+
+pub fn GpuPresentationExtent.width(e: GpuPresentationExtent) -> u32 { e.width }
+pub fn GpuPresentationExtent.height(e: GpuPresentationExtent) -> u32 { e.height }
+
+pub fn GpuPresentationExtent.pixels(e: GpuPresentationExtent) -> u64 {
+    e.width.to_u64() * e.height.to_u64()
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct GpuFrameGeneration {
+    pub value: u64
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct GpuResizeGeneration {
+    pub value: u64
+}
+
+pub const GPU_RESIZE_GENERATION_ZERO: GpuResizeGeneration = GpuResizeGeneration { value: 0u64 }
+
+pub fn GpuFrameGeneration.get(g: GpuFrameGeneration) -> u64 { g.value }
+pub fn GpuResizeGeneration.get(g: GpuResizeGeneration) -> u64 { g.value }
+
+@derive(Copy, Eq, Show)
+pub struct GpuPresentationFrame {
+    pub frame_generation: GpuFrameGeneration
+    pub resize_generation: GpuResizeGeneration
+}
+
+pub fn GpuPresentationFrame.new(
+    frame_generation: GpuFrameGeneration,
+    resize_generation: GpuResizeGeneration,
+) -> GpuPresentationFrame {
+    GpuPresentationFrame { frame_generation, resize_generation }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GpuSurfaceAcquisition {
+    Success,
+    Suboptimal,
+    Timeout,
+    Outdated,
+    Lost,
+    OutOfMemory,
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuPresentationFailure {
+    ConfigurationFailed,
+    OutOfMemory,
+    RecreationFailed,
+    ResizeGenerationExhausted,
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuPresentationState {
+    Unconfigured,
+    Configuring { extent: GpuPresentationExtent, resize_generation: GpuResizeGeneration }
+    Configured { extent: GpuPresentationExtent, resize_generation: GpuResizeGeneration }
+    Suspended { resize_generation: GpuResizeGeneration }
+    Recreate { extent: GpuPresentationExtent, resize_generation: GpuResizeGeneration }
+    Failed(GpuPresentationFailure)
+}
+
+pub fn GpuPresentationState.resize_generation(s: GpuPresentationState) -> Option<GpuResizeGeneration> {
+    match s {
+        .Unconfigured => .None,
+        .Failed(_) => .None,
+        .Configuring { resize_generation, .. } => .Some(resize_generation),
+        .Configured { resize_generation, .. } => .Some(resize_generation),
+        .Suspended { resize_generation } => .Some(resize_generation),
+        .Recreate { resize_generation, .. } => .Some(resize_generation),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuPresentationAction {
+    None,
+    RejectAcquisition(GpuSurfaceAcquisition)
+    Configure { extent: GpuPresentationExtent, resize_generation: GpuResizeGeneration }
+    Reconfigure { extent: GpuPresentationExtent, resize_generation: GpuResizeGeneration }
+    Suspend { resize_generation: GpuResizeGeneration }
+    Present(GpuPresentationFrame)
+    PresentAndReconfigure {
+        frame: GpuPresentationFrame,
+        extent: GpuPresentationExtent,
+        resize_generation: GpuResizeGeneration,
+    }
+    Retry
+    Recreate { extent: GpuPresentationExtent, resize_generation: GpuResizeGeneration }
+    Fail(GpuPresentationFailure)
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuFrameRejection {
+    NotConfigured
+    Failed(GpuPresentationFailure)
+    StaleResizeGeneration { expected: GpuResizeGeneration, actual: GpuResizeGeneration }
+    NonMonotonicGeneration { previous: GpuFrameGeneration, actual: GpuFrameGeneration }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuFrameDecision {
+    Queued
+    Replaced { dropped: GpuPresentationFrame }
+    Rejected(GpuFrameRejection)
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuPresentationTelemetry {
+    pub pending_depth: u64
+    pub peak_pending_depth: u64
+    pub frames_accepted: u64
+    pub frames_presented: u64
+    pub frames_replaced: u64
+    pub frames_dropped: u64
+    pub stale_frames: u64
+    pub successful_acquisitions: u64
+    pub timeouts: u64
+    pub suboptimal_acquisitions: u64
+    pub outdated_acquisitions: u64
+    pub surface_losses: u64
+    pub recreation_attempts: u64
+    pub recreation_failures: u64
+    pub out_of_memory_failures: u64
+}
+
+pub fn GpuPresentationTelemetry.new() -> GpuPresentationTelemetry {
+    GpuPresentationTelemetry {
+        pending_depth: 0u64,
+        peak_pending_depth: 0u64,
+        frames_accepted: 0u64,
+        frames_presented: 0u64,
+        frames_replaced: 0u64,
+        frames_dropped: 0u64,
+        stale_frames: 0u64,
+        successful_acquisitions: 0u64,
+        timeouts: 0u64,
+        suboptimal_acquisitions: 0u64,
+        outdated_acquisitions: 0u64,
+        surface_losses: 0u64,
+        recreation_attempts: 0u64,
+        recreation_failures: 0u64,
+        out_of_memory_failures: 0u64,
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum ConfigurationKind {
+    Configure,
+    Reconfigure,
+}
+
+/// Deterministic presentation lifecycle and latest-frame policy.
+pub struct GpuPresentationLifecycle {
+    priv state: GpuPresentationState
+    priv pending_frame: Option<GpuPresentationFrame>
+    priv presenting_frame: Option<GpuPresentationFrame>
+    priv last_frame_generation: Option<GpuFrameGeneration>
+    priv configuration_kind: Option<ConfigurationKind>
+    priv recreation_required: bool
+    priv telemetry: GpuPresentationTelemetry
+}
+
+pub fn GpuPresentationLifecycle.new() -> GpuPresentationLifecycle {
+    GpuPresentationLifecycle {
+        state: .Unconfigured,
+        pending_frame: .None,
+        presenting_frame: .None,
+        last_frame_generation: .None,
+        configuration_kind: .None,
+        recreation_required: false,
+        telemetry: GpuPresentationTelemetry.new(),
+    }
+}
+
+pub fn GpuPresentationLifecycle.state(l: GpuPresentationLifecycle) -> GpuPresentationState { l.state }
+pub fn GpuPresentationLifecycle.resize_generation(l: GpuPresentationLifecycle) -> Option<GpuResizeGeneration> {
+    l.state.resize_generation()
+}
+pub fn GpuPresentationLifecycle.pending_frame(l: GpuPresentationLifecycle) -> Option<GpuPresentationFrame> {
+    l.pending_frame
+}
+pub fn GpuPresentationLifecycle.presenting_frame(l: GpuPresentationLifecycle) -> Option<GpuPresentationFrame> {
+    l.presenting_frame
+}
+
+pub fn GpuPresentationLifecycle.telemetry(l: GpuPresentationLifecycle) -> GpuPresentationTelemetry {
+    let t = l.telemetry
+    let out = t
+    out.pending_depth = if l.pending_frame is .Some(_) { 1u64 } else { 0u64 }
+    out
+}
+
+pub fn GpuPresentationLifecycle.resize(mut l: GpuPresentationLifecycle, width: u32, height: u32) -> GpuPresentationAction {
+    match l.state {
+        .Failed(reason) => return .Fail(reason),
+        _ => (),
+    }
+    let next_gen = l.next_resize_generation(width, height)
+    let .Some(generation) = next_gen else {
+        match l.state {
+            .Failed(reason) => return .Fail(reason),
+            _ => return .None,
+        }
+    }
+    let maybe_extent = GpuPresentationExtent.new(width, height)
+    match maybe_extent {
+        .None => {
+            match l.state {
+                .Recreate { .. } => l.recreation_required = true,
+                _ => (),
+            }
+            l.abandon_present()
+            l.drop_pending_frame()
+            l.configuration_kind = .None
+            l.state = .Suspended { resize_generation: generation }
+            return .Suspend { resize_generation: generation }
+        },
+        .Some(extent) => {
+            let must_recreate = match l.state {
+                .Recreate { .. } => true,
+                .Suspended { .. } => l.recreation_required,
+                _ => false,
+            }
+            if must_recreate {
+                l.abandon_present()
+                l.drop_pending_frame()
+                l.configuration_kind = .None
+                l.recreation_required = true
+                l.state = .Recreate { extent, resize_generation: generation }
+                return .Recreate { extent, resize_generation: generation }
+            }
+            let kind_opt = match l.state {
+                .Unconfigured => Option.Some(ConfigurationKind.Configure),
+                .Suspended { .. } => Option.Some(ConfigurationKind.Configure),
+                .Configuring { .. } => l.configuration_kind,
+                .Configured { .. } => Option.Some(ConfigurationKind.Reconfigure),
+                .Recreate { .. } => {
+                    l.recreation_required = true
+                    l.state = .Recreate { extent, resize_generation: generation }
+                    return .Recreate { extent, resize_generation: generation }
+                },
+                .Failed(reason) => return .Fail(reason),
+            }
+            l.abandon_present()
+            l.drop_pending_frame()
+            l.recreation_required = false
+            l.state = .Configuring { extent, resize_generation: generation }
+            l.configuration_kind = kind_opt
+            match kind_opt {
+                .Some(kind) => configuration_action(kind, extent, generation),
+                .None => .None,
+            }
+        },
+    }
+}
+
+pub fn GpuPresentationLifecycle.submit_frame(
+    mut l: GpuPresentationLifecycle,
+    frame: GpuPresentationFrame,
+) -> GpuFrameDecision {
+    let expected_resize = match l.state {
+        .Configuring { resize_generation, .. } => resize_generation,
+        .Configured { resize_generation, .. } => resize_generation,
+        .Recreate { resize_generation, .. } => resize_generation,
+        .Failed(reason) => {
+            l.record_rejected_frame(false)
+            return .Rejected(.Failed(reason))
+        },
+        _ => {
+            l.record_rejected_frame(false)
+            return .Rejected(.NotConfigured)
+        },
+    };
+    if frame.resize_generation != expected_resize {
+        l.record_rejected_frame(true)
+        return .Rejected(.StaleResizeGeneration { expected: expected_resize, actual: frame.resize_generation })
+    }
+    match l.last_frame_generation {
+        .Some(previous) => {
+            if frame.frame_generation <= previous {
+                l.record_rejected_frame(true)
+                return .Rejected(.NonMonotonicGeneration { previous, actual: frame.frame_generation })
+            }
+        },
+        .None => (),
+    }
+    l.last_frame_generation = .Some(frame.frame_generation)
+    l.telemetry.frames_accepted = l.telemetry.frames_accepted.saturating_add(1u64)
+    if l.telemetry.peak_pending_depth < 1u64 {
+        l.telemetry.peak_pending_depth = 1u64
+    }
+    let existing = l.pending_frame
+    l.pending_frame = .Some(frame)
+    match existing {
+        .Some(dropped) => {
+            l.telemetry.frames_replaced = l.telemetry.frames_replaced.saturating_add(1u64)
+            l.telemetry.frames_dropped = l.telemetry.frames_dropped.saturating_add(1u64)
+            .Replaced { dropped }
+        },
+        .None => .Queued,
+    }
+}
+
+pub fn GpuPresentationLifecycle.handle_acquisition(
+    mut l: GpuPresentationLifecycle,
+    outcome: GpuSurfaceAcquisition,
+) -> GpuPresentationAction {
+    let extent_opt: Option<(GpuPresentationExtent, GpuResizeGeneration)> = match l.state {
+        .Configured { extent, resize_generation } => .Some((extent, resize_generation)),
+        .Failed(reason) => return .Fail(reason),
+        _ => .None,
+    }
+    let .Some(pair) = extent_opt else { return .None }
+    let (extent, resize_generation) = pair
+
+    if l.presenting_frame is .Some(_) {
+        match outcome {
+            .Success => {
+                l.telemetry.successful_acquisitions = l.telemetry.successful_acquisitions.saturating_add(1u64)
+            },
+            .Suboptimal => {
+                l.telemetry.successful_acquisitions = l.telemetry.successful_acquisitions.saturating_add(1u64)
+                l.telemetry.suboptimal_acquisitions = l.telemetry.suboptimal_acquisitions.saturating_add(1u64)
+            },
+            .Timeout => {
+                l.telemetry.timeouts = l.telemetry.timeouts.saturating_add(1u64)
+            },
+            .Outdated => {
+                l.telemetry.outdated_acquisitions = l.telemetry.outdated_acquisitions.saturating_add(1u64)
+            },
+            .Lost => (),
+            .OutOfMemory => (),
+        }
+        if !(outcome is .Lost || outcome is .OutOfMemory) {
+            return .RejectAcquisition(outcome)
+        }
+    }
+
+    match outcome {
+        .Success => {
+            l.telemetry.successful_acquisitions = l.telemetry.successful_acquisitions.saturating_add(1u64)
+            match l.begin_present() {
+                .Some(frame) => .Present(frame),
+                .None => .None,
+            }
+        },
+        .Suboptimal => {
+            l.telemetry.successful_acquisitions = l.telemetry.successful_acquisitions.saturating_add(1u64)
+            l.telemetry.suboptimal_acquisitions = l.telemetry.suboptimal_acquisitions.saturating_add(1u64)
+            l.state = .Configuring { extent, resize_generation }
+            l.configuration_kind = Option.Some(ConfigurationKind.Reconfigure)
+            match l.begin_present() {
+                .Some(frame) => .PresentAndReconfigure { frame, extent, resize_generation },
+                .None => .Reconfigure { extent, resize_generation },
+            }
+        },
+        .Timeout => {
+            l.telemetry.timeouts = l.telemetry.timeouts.saturating_add(1u64)
+            .Retry
+        },
+        .Outdated => {
+            l.telemetry.outdated_acquisitions = l.telemetry.outdated_acquisitions.saturating_add(1u64)
+            l.state = .Configuring { extent, resize_generation }
+            l.configuration_kind = Option.Some(ConfigurationKind.Reconfigure)
+            .Reconfigure { extent, resize_generation }
+        },
+        .Lost => {
+            l.telemetry.surface_losses = l.telemetry.surface_losses.saturating_add(1u64)
+            l.abandon_present()
+            l.configuration_kind = .None
+            l.recreation_required = true
+            l.state = .Recreate { extent, resize_generation }
+            .Recreate { extent, resize_generation }
+        },
+        .OutOfMemory => {
+            l.telemetry.out_of_memory_failures = l.telemetry.out_of_memory_failures.saturating_add(1u64)
+            l.fail(.OutOfMemory)
+        },
+    }
+}
+
+pub fn GpuPresentationLifecycle.finish_configuration(
+    mut l: GpuPresentationLifecycle,
+    resize_generation: GpuResizeGeneration,
+    succeeded: bool,
+) -> GpuPresentationAction {
+    let pair: Option<(GpuPresentationExtent, GpuResizeGeneration)> = match l.state {
+        .Configuring { extent, resize_generation } => .Some((extent, resize_generation)),
+        .Failed(reason) => return .Fail(reason),
+        _ => .None,
+    }
+    let .Some(matched) = pair else { return .None }
+    let (extent, expected_generation) = matched
+    if resize_generation != expected_generation {
+        return .None
+    }
+    l.configuration_kind = .None
+    if succeeded {
+        l.state = .Configured { extent, resize_generation }
+        .None
+    } else {
+        l.fail(.ConfigurationFailed)
+    }
+}
+
+pub fn GpuPresentationLifecycle.finish_present(
+    mut l: GpuPresentationLifecycle,
+    frame: GpuPresentationFrame,
+    succeeded: bool,
+) -> GpuPresentationAction {
+    if l.presenting_frame != .Some(frame) {
+        match l.state {
+            .Failed(reason) => return .Fail(reason),
+            _ => return .None,
+        }
+    }
+    l.presenting_frame = .None
+    if succeeded {
+        l.telemetry.frames_presented = l.telemetry.frames_presented.saturating_add(1u64)
+    } else {
+        l.telemetry.frames_dropped = l.telemetry.frames_dropped.saturating_add(1u64)
+    }
+    .None
+}
+
+pub fn GpuPresentationLifecycle.finish_recreation(
+    mut l: GpuPresentationLifecycle,
+    resize_generation: GpuResizeGeneration,
+    succeeded: bool,
+) -> GpuPresentationAction {
+    let pair: Option<(GpuPresentationExtent, GpuResizeGeneration)> = match l.state {
+        .Recreate { extent, resize_generation } => .Some((extent, resize_generation)),
+        .Failed(reason) => return .Fail(reason),
+        _ => .None,
+    }
+    let .Some(matched) = pair else { return .None }
+    let (extent, expected_generation) = matched
+    if resize_generation != expected_generation {
+        return .None
+    }
+    l.telemetry.recreation_attempts = l.telemetry.recreation_attempts.saturating_add(1u64)
+    if succeeded {
+        l.recreation_required = false
+        l.state = .Configuring { extent, resize_generation }
+        l.configuration_kind = Option.Some(ConfigurationKind.Configure)
+        .Configure { extent, resize_generation }
+    } else {
+        l.telemetry.recreation_failures = l.telemetry.recreation_failures.saturating_add(1u64)
+        l.fail(.RecreationFailed)
+    }
+}
+
+priv fn GpuPresentationLifecycle.next_resize_generation(
+    mut l: GpuPresentationLifecycle,
+    width: u32,
+    height: u32,
+) -> Option<GpuResizeGeneration> {
+    let requested = GpuPresentationExtent.new(width, height)
+    let unchanged = match l.state {
+        .Suspended { .. } => requested is .None,
+        .Configured { extent, .. } => match requested {
+            .Some(r) => extent == r,
+            .None => false,
+        },
+        .Configuring { extent, .. } => match requested {
+            .Some(r) => extent == r,
+            .None => false,
+        },
+        .Recreate { extent, .. } => match requested {
+            .Some(r) => extent == r,
+            .None => false,
+        },
+        _ => false,
+    }
+    if unchanged { return .None }
+    let current = match l.state.resize_generation() {
+        .Some(g) => g,
+        .None => GPU_RESIZE_GENERATION_ZERO,
+    }
+    if current.get() == std.u64.MAX {
+        let _ = l.fail(.ResizeGenerationExhausted)
+        return .None
+    }
+    .Some(GpuResizeGeneration { value: current.get() + 1u64 })
+}
+
+priv fn GpuPresentationLifecycle.begin_present(mut l: GpuPresentationLifecycle) -> Option<GpuPresentationFrame> {
+    if l.presenting_frame is .Some(_) {
+        return .None
+    }
+    match l.pending_frame {
+        .Some(frame) => {
+            l.pending_frame = .None
+            l.presenting_frame = .Some(frame)
+            .Some(frame)
+        },
+        .None => .None,
+    }
+}
+
+priv fn GpuPresentationLifecycle.abandon_present(mut l: GpuPresentationLifecycle) {
+    match l.presenting_frame {
+        .Some(_) => {
+            l.presenting_frame = .None
+            l.telemetry.frames_dropped = l.telemetry.frames_dropped.saturating_add(1u64)
+        },
+        .None => (),
+    }
+}
+
+priv fn GpuPresentationLifecycle.drop_pending_frame(mut l: GpuPresentationLifecycle) {
+    match l.pending_frame {
+        .Some(_) => {
+            l.pending_frame = .None
+            l.telemetry.frames_dropped = l.telemetry.frames_dropped.saturating_add(1u64)
+        },
+        .None => (),
+    }
+}
+
+priv fn GpuPresentationLifecycle.record_rejected_frame(mut l: GpuPresentationLifecycle, stale: bool) {
+    l.telemetry.frames_dropped = l.telemetry.frames_dropped.saturating_add(1u64)
+    if stale {
+        l.telemetry.stale_frames = l.telemetry.stale_frames.saturating_add(1u64)
+    }
+}
+
+priv fn GpuPresentationLifecycle.fail(
+    mut l: GpuPresentationLifecycle,
+    reason: GpuPresentationFailure,
+) -> GpuPresentationAction {
+    l.abandon_present()
+    l.drop_pending_frame()
+    l.configuration_kind = .None
+    l.recreation_required = false
+    l.state = .Failed(reason)
+    .Fail(reason)
+}
+
+priv fn configuration_action(
+    kind: ConfigurationKind,
+    extent: GpuPresentationExtent,
+    resize_generation: GpuResizeGeneration,
+) -> GpuPresentationAction {
+    match kind {
+        .Configure => .Configure { extent, resize_generation },
+        .Reconfigure => .Reconfigure { extent, resize_generation },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paced swapchain model
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct GpuSwapchainImage {
+    pub epoch: u64
+    pub serial: u64
+    pub slot: u64
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct GpuSwapchainFence {
+    pub epoch: u64
+    pub serial: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuSwapchainError {
+    InvalidConfig
+    InvalidExtent
+    GenerationExhausted
+    SerialExhausted
+    SlotExhausted
+    SurfaceOutdated { reason: GpuSurfaceAcquisition }
+    StaleEpoch { expected: u64, actual: u64 }
+    UnknownImage { slot: u64, serial: u64 }
+    NotSubmitted { slot: u64, serial: u64 }
+    AlreadySubmitted { slot: u64, serial: u64 }
+    AlreadyPresented { slot: u64, serial: u64 }
+    FenceUnknown { serial: u64 }
+    FenceNotPresented { serial: u64 }
+}
+
+pub fn GpuSwapchainError.text(e: GpuSwapchainError) -> str {
+    match e {
+        .InvalidConfig => "swapchain configuration is invalid",
+        .InvalidExtent => "swapchain extent must be non-zero",
+        .GenerationExhausted => "swapchain epoch is exhausted",
+        .SerialExhausted => "swapchain fence serial is exhausted",
+        .SlotExhausted => "swapchain image slots are exhausted",
+        .SurfaceOutdated { .. } => "surface is out-of-date or suboptimal",
+        .StaleEpoch { expected, actual } => "stale swapchain epoch ${actual}, expected ${expected}",
+        .UnknownImage { slot, serial } => "unknown swapchain image slot ${slot} serial ${serial}",
+        .NotSubmitted { slot, serial } => "swapchain image slot ${slot} serial ${serial} was not submitted",
+        .AlreadySubmitted { slot, serial } => "swapchain image slot ${slot} serial ${serial} was already submitted",
+        .AlreadyPresented { slot, serial } => "swapchain image slot ${slot} serial ${serial} was already presented",
+        .FenceUnknown { serial } => "unknown swapchain fence serial ${serial}",
+        .FenceNotPresented { serial } => "swapchain fence serial ${serial} has not been presented",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuSwapchainAcquire {
+    Acquired { image: GpuSwapchainImage, fence: GpuSwapchainFence }
+    WouldBlock { in_flight: u64, max_frames_in_flight: u64 }
+    ReconfigureRequired { reason: GpuSurfaceAcquisition }
+    Rejected { reason: GpuSwapchainError }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuSwapchainSubmit {
+    Submitted { fence: GpuSwapchainFence }
+    Rejected { reason: GpuSwapchainError }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuSwapchainPresent {
+    Presented { fence: GpuSwapchainFence }
+    Rejected { reason: GpuSwapchainError }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuSwapchainFenceOutcome {
+    Completed { fence: GpuSwapchainFence, in_flight: u64 }
+    Rejected { reason: GpuSwapchainError }
+}
+
+@derive(Copy, Eq, Show)
+priv enum GpuSwapchainStage {
+    Acquired,
+    Submitted,
+    Presented,
+}
+
+@derive(Copy, Eq, Show)
+priv struct GpuSwapchainFrame {
+    image: GpuSwapchainImage,
+    stage: GpuSwapchainStage,
+}
+
+pub struct GpuSwapchain {
+    priv epoch: u64
+    priv extent: GpuPresentationExtent
+    priv max_frames_in_flight: u64
+    priv image_count: u64
+    priv next_serial: u64
+    priv frames: Vec<GpuSwapchainFrame>
+    priv outdated: Option<GpuSurfaceAcquisition>
+}
+
+pub fn GpuSwapchain.new(
+    extent: GpuPresentationExtent,
+    max_frames_in_flight: u64,
+) -> GpuSwapchain fails { GpuSwapchainError } {
+    let images = std.num.max<u64>(GPU_SWAPCHAIN_DEFAULT_IMAGE_COUNT, max_frames_in_flight)
+    GpuSwapchain.new_with_images(extent, max_frames_in_flight, images)?
+}
+
+pub fn GpuSwapchain.new_with_images(
+    extent: GpuPresentationExtent,
+    max_frames_in_flight: u64,
+    image_count: u64,
+) -> GpuSwapchain fails { GpuSwapchainError } {
+    if max_frames_in_flight == 0u64 || max_frames_in_flight > GPU_MAX_FRAMES_IN_FLIGHT_LIMIT {
+        fail GpuSwapchainError.InvalidConfig
+    }
+    if image_count < max_frames_in_flight || image_count == 0u64 || image_count > 32u64 {
+        fail GpuSwapchainError.InvalidConfig
+    }
+    if extent.width == 0u32 || extent.height == 0u32 {
+        fail GpuSwapchainError.InvalidExtent
+    }
+    GpuSwapchain {
+        epoch: 1u64,
+        extent,
+        max_frames_in_flight,
+        image_count,
+        next_serial: 1u64,
+        frames: [],
+        outdated: .None,
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn gpu_swapchain_epoch_matches(current_epoch: u64, token_epoch: u64) -> bool {
+    current_epoch == token_epoch
+}
+
+pub fn GpuSwapchain.simulated_default() -> GpuSwapchain {
+    GpuSwapchain {
+        epoch: 1u64,
+        extent: GpuPresentationExtent { width: 1_920u32, height: 1_080u32 },
+        max_frames_in_flight: GPU_DEFAULT_MAX_FRAMES_IN_FLIGHT,
+        image_count: GPU_SWAPCHAIN_DEFAULT_IMAGE_COUNT,
+        next_serial: 1u64,
+        frames: [],
+        outdated: .None,
+    }
+}
+
+pub fn GpuSwapchain.epoch(s: GpuSwapchain) -> u64 { s.epoch }
+pub fn GpuSwapchain.extent(s: GpuSwapchain) -> GpuPresentationExtent { s.extent }
+pub fn GpuSwapchain.max_frames_in_flight(s: GpuSwapchain) -> u64 { s.max_frames_in_flight }
+pub fn GpuSwapchain.image_count(s: GpuSwapchain) -> u64 { s.image_count }
+pub fn GpuSwapchain.in_flight_count(s: GpuSwapchain) -> u64 { s.frames.len() }
+pub fn GpuSwapchain.next_serial(s: GpuSwapchain) -> u64 { s.next_serial }
+pub fn GpuSwapchain.outdated_reason(s: GpuSwapchain) -> Option<GpuSurfaceAcquisition> { s.outdated }
+
+pub fn GpuSwapchain.mark_surface_outdated(mut s: GpuSwapchain, reason: GpuSurfaceAcquisition) {
+    s.outdated = .Some(reason)
+    ()
+}
+
+pub fn GpuSwapchain.mark_surface_current(mut s: GpuSwapchain) {
+    s.outdated = .None
+    ()
+}
+
+pub fn GpuSwapchain.reconfigure(
+    mut s: GpuSwapchain,
+    extent: GpuPresentationExtent,
+) -> u64 fails { GpuSwapchainError } {
+    if extent.width == 0u32 || extent.height == 0u32 {
+        fail GpuSwapchainError.InvalidExtent
+    }
+    if s.epoch == std.u64.MAX {
+        fail GpuSwapchainError.GenerationExhausted
+    }
+    s.epoch += 1u64
+    s.extent = extent
+    s.frames.truncate(0u64)
+    s.outdated = .None
+    s.epoch
+}
+
+pub fn GpuSwapchain.acquire(mut s: GpuSwapchain) -> GpuSwapchainAcquire {
+    match s.outdated {
+        .Some(reason) => return .ReconfigureRequired { reason },
+        .None => (),
+    }
+    if s.frames.len() >= s.max_frames_in_flight {
+        return .WouldBlock { in_flight: s.frames.len(), max_frames_in_flight: s.max_frames_in_flight }
+    }
+    if s.next_serial == std.u64.MAX {
+        return .Rejected { reason: .SerialExhausted }
+    }
+    let slot_opt = s.find_free_slot()
+    let .Some(slot) = slot_opt else {
+        return .WouldBlock { in_flight: s.frames.len(), max_frames_in_flight: s.max_frames_in_flight }
+    }
+    let serial = s.next_serial
+    s.next_serial += 1u64
+    let image = GpuSwapchainImage { epoch: s.epoch, serial, slot }
+    let fence = GpuSwapchainFence { epoch: s.epoch, serial }
+    s.frames.push(GpuSwapchainFrame { image, stage: .Acquired })
+    .Acquired { image, fence }
+}
+
+pub fn GpuSwapchain.submit(mut s: GpuSwapchain, image: GpuSwapchainImage) -> GpuSwapchainSubmit {
+    if !gpu_swapchain_epoch_matches(s.epoch, image.epoch) {
+        return .Rejected { reason: .StaleEpoch { expected: s.epoch, actual: image.epoch } }
+    }
+    let index_opt = s.find_frame_index(image.serial, image.slot)
+    let .Some(index) = index_opt else {
+        return .Rejected { reason: .UnknownImage { slot: image.slot, serial: image.serial } }
+    }
+    let frame = s.frames[index]
+    match frame.stage {
+        .Acquired => {
+            s.frames[index] = GpuSwapchainFrame { image: frame.image, stage: .Submitted }
+            .Submitted { fence: GpuSwapchainFence { epoch: s.epoch, serial: image.serial } }
+        },
+        .Submitted => .Rejected { reason: .AlreadySubmitted { slot: image.slot, serial: image.serial } },
+        .Presented => .Rejected { reason: .AlreadyPresented { slot: image.slot, serial: image.serial } },
+    }
+}
+
+pub fn GpuSwapchain.present(mut s: GpuSwapchain, image: GpuSwapchainImage) -> GpuSwapchainPresent {
+    if !gpu_swapchain_epoch_matches(s.epoch, image.epoch) {
+        return .Rejected { reason: .StaleEpoch { expected: s.epoch, actual: image.epoch } }
+    }
+    let index_opt = s.find_frame_index(image.serial, image.slot)
+    let .Some(index) = index_opt else {
+        return .Rejected { reason: .UnknownImage { slot: image.slot, serial: image.serial } }
+    }
+    let frame = s.frames[index]
+    match frame.stage {
+        .Submitted => {
+            s.frames[index] = GpuSwapchainFrame { image: frame.image, stage: .Presented }
+            .Presented { fence: GpuSwapchainFence { epoch: s.epoch, serial: image.serial } }
+        },
+        .Acquired => .Rejected { reason: .NotSubmitted { slot: image.slot, serial: image.serial } },
+        .Presented => .Rejected { reason: .AlreadyPresented { slot: image.slot, serial: image.serial } },
+    }
+}
+
+pub fn GpuSwapchain.complete_fence(mut s: GpuSwapchain, fence: GpuSwapchainFence) -> GpuSwapchainFenceOutcome {
+    if !gpu_swapchain_epoch_matches(s.epoch, fence.epoch) {
+        return .Rejected { reason: .StaleEpoch { expected: s.epoch, actual: fence.epoch } }
+    }
+    let index: u64 = std.u64.MAX
+    let i: u64 = 0u64
+    while i < s.frames.len() {
+        if s.frames[i].image.serial == fence.serial {
+            index = i
+        }
+        i += 1u64
+    }
+    if index == std.u64.MAX {
+        return .Rejected { reason: .FenceUnknown { serial: fence.serial } }
+    }
+    if !(s.frames[index].stage is .Presented) {
+        return .Rejected { reason: .FenceNotPresented { serial: fence.serial } }
+    }
+    let kept: Vec<GpuSwapchainFrame> = []
+    let i: u64 = 0u64
+    while i < s.frames.len() {
+        if i != index {
+            kept.push(s.frames[i])
+        }
+        i += 1u64
+    }
+    s.frames = kept
+    .Completed { fence, in_flight: s.frames.len() }
+}
+
+priv fn GpuSwapchain.find_free_slot(s: GpuSwapchain) -> Option<u64> {
+    let slot: u64 = 0u64
+    while slot < s.image_count {
+        let used = false
+        for frame in s.frames {
+            if frame.image.slot == slot {
+                used = true
+            }
+        }
+        if !used { return .Some(slot) }
+        slot += 1u64
+    }
+    .None
+}
+
+priv fn GpuSwapchain.find_frame_index(s: GpuSwapchain, serial: u64, slot: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.frames.len() {
+        if s.frames[i].image.serial == serial && s.frames[i].image.slot == slot {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}

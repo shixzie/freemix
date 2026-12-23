@@ -1,0 +1,555 @@
+namespace freemix.video
+
+/// Separable blend modes over 8-bit channels. `Normal` is source-over; the
+/// other modes follow the usual W3C compositing formulas with rounded integer
+/// arithmetic.
+@derive(Copy, Eq, Show, Hash)
+pub enum BlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Add,
+    Darken,
+    Lighten,
+    Difference,
+    Exclusion,
+}
+
+/// Rounded `left * right / 255`, matching the Rust reference `multiply_u8`.
+pub fn multiply_u8(left: u8, right: u8) -> u8 {
+    ((left.to_i64() * right.to_i64() + 127) / 255).to_u8()
+}
+
+/// Rounded crossfade channel used by `blend.rs`:
+/// `(left * (denominator - numerator) + right * numerator + denominator / 2) / denominator`.
+pub fn crossfade_channel(left: u8, right: u8, numerator: u32, denominator: u32) -> u8 {
+    let d = denominator.to_i64()
+    if d == 0 { return left }
+    let n = min_i64(numerator.to_i64(), d)
+    let inverse = d - n
+    let value = left.to_i64() * inverse + right.to_i64() * n + d / 2
+    if value / d >= 255 { 255u8 } else { (value / d).to_u8() }
+}
+
+fn validate_blend_ratio(numerator: u32, denominator: u32) -> () fails { VideoError } {
+    if denominator == 0 { fail VideoError.ZeroDenominator }
+    if numerator > denominator {
+        fail VideoError.NumeratorExceedsDenominator { numerator: numerator.to_u64(), denominator: denominator.to_u64() }
+    }
+}
+
+pub fn premultiply_pixel(p: Rgba8) -> Rgba8 {
+    Rgba8 { r: multiply_u8(p.r, p.a), g: multiply_u8(p.g, p.a), b: multiply_u8(p.b, p.a), a: p.a }
+}
+
+pub fn unpremultiply_pixel(p: Rgba8) -> Rgba8 {
+    if p.a == 0 { return Rgba8.transparent() }
+    if p.a == 255 { return p }
+    let a = p.a.to_i64()
+    Rgba8 {
+        r: clamp_i64((p.r.to_i64() * 255 + a / 2) / a, 0, 255).to_u8(),
+        g: clamp_i64((p.g.to_i64() * 255 + a / 2) / a, 0, 255).to_u8(),
+        b: clamp_i64((p.b.to_i64() * 255 + a / 2) / a, 0, 255).to_u8(),
+        a: p.a,
+    }
+}
+
+/// Premultiplied source-over exactly as `composite.rs::source_over`.
+fn over_mix_channel(s: u8, d: u8, inverse: u8) -> u8 {
+    let value = s.to_i64() + multiply_u8(d, inverse).to_i64()
+    if value > 255 { 255 } else { value.to_u8() }
+}
+
+pub fn source_over_premultiplied(source: Rgba8, destination: Rgba8) -> Rgba8 {
+    let inverse = 255 - source.a
+    Rgba8 {
+        r: over_mix_channel(source.r, destination.r, inverse),
+        g: over_mix_channel(source.g, destination.g, inverse),
+        b: over_mix_channel(source.b, destination.b, inverse),
+        a: over_mix_channel(source.a, destination.a, inverse),
+    }
+}
+
+/// Straight-alpha source-over: premultiply both, composite, unpremultiply.
+pub fn source_over_straight(source: Rgba8, destination: Rgba8) -> Rgba8 {
+    if source.a == 0 { return destination }
+    if source.a == 255 { return source }
+    unpremultiply_pixel(source_over_premultiplied(premultiply_pixel(source), premultiply_pixel(destination)))
+}
+
+pub fn with_opacity_premultiplied(pixel: Rgba8, opacity: u8) -> Rgba8 {
+    Rgba8 {
+        r: multiply_u8(pixel.r, opacity),
+        g: multiply_u8(pixel.g, opacity),
+        b: multiply_u8(pixel.b, opacity),
+        a: multiply_u8(pixel.a, opacity),
+    }
+}
+
+pub fn validate_premultiplied_pixel(pixel: Rgba8, x: u32, y: u32) -> () fails { VideoError } {
+    if !pixel.is_premultiplied() {
+        fail VideoError.NotPremultiplied { x: x.to_u64(), y: y.to_u64() }
+    }
+}
+
+/// Validates that every visible pixel of a strided RGBA8 raster is
+/// premultiplied (`r,g,b <= a`). Returns the first offending coordinate.
+pub fn validate_premultiplied_rgba(pixels: [u8], width: u32, height: u32, stride: u64) -> () fails { VideoError } {
+    if width == 0 { fail VideoError.ZeroWidth }
+    if height == 0 { fail VideoError.ZeroHeight }
+    let row_bytes = width.to_u64() * 4
+    if stride < row_bytes {
+        fail VideoError.StrideTooSmall { minimum: row_bytes, actual: stride }
+    }
+    if pixels.len() != stride * height.to_u64() {
+        fail VideoError.BufferLengthMismatch { expected: stride * height.to_u64(), actual: pixels.len() }
+    }
+    let y: u64 = 0
+    while y < height.to_u64() {
+        let x: u64 = 0
+        while x < width.to_u64() {
+            let at = y * stride + x * 4
+            let p = Rgba8 { r: pixels[at], g: pixels[at + 1], b: pixels[at + 2], a: pixels[at + 3] }
+            if !p.is_premultiplied() {
+                fail VideoError.NotPremultiplied { x, y }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+pub fn premultiply_rgba8(pixels: [u8], width: u32, height: u32) -> Vec<u8> fails { VideoError } {
+    if width == 0 { fail VideoError.ZeroWidth }
+    if height == 0 { fail VideoError.ZeroHeight }
+    let count = width.to_u64() * height.to_u64()
+    if pixels.len() < count * 4 {
+        fail VideoError.BufferLengthMismatch { expected: count * 4, actual: pixels.len() }
+    }
+    let out: Vec<u8> = Vec.filled(count * 4, 0u8)
+    for i in 0..count {
+        let at = i * 4
+        let p = premultiply_pixel(Rgba8 { r: pixels[at], g: pixels[at + 1], b: pixels[at + 2], a: pixels[at + 3] })
+        out[at] = p.r
+        out[at + 1] = p.g
+        out[at + 2] = p.b
+        out[at + 3] = p.a
+    }
+    out
+}
+
+pub fn unpremultiply_rgba8(pixels: [u8], width: u32, height: u32) -> Vec<u8> fails { VideoError } {
+    if width == 0 { fail VideoError.ZeroWidth }
+    if height == 0 { fail VideoError.ZeroHeight }
+    let count = width.to_u64() * height.to_u64()
+    if pixels.len() < count * 4 {
+        fail VideoError.BufferLengthMismatch { expected: count * 4, actual: pixels.len() }
+    }
+    let out: Vec<u8> = Vec.filled(count * 4, 0u8)
+    for i in 0..count {
+        let at = i * 4
+        let p = unpremultiply_pixel(Rgba8 { r: pixels[at], g: pixels[at + 1], b: pixels[at + 2], a: pixels[at + 3] })
+        out[at] = p.r
+        out[at + 1] = p.g
+        out[at + 2] = p.b
+        out[at + 3] = p.a
+    }
+    out
+}
+
+/// Crossfades two equal-size strided RGBA8 frames. `numerator == 0` copies
+/// `left`, `numerator == denominator` copies `right` byte for byte. Row padding
+/// is copied from `left` (zero for packed frames).
+pub fn crossfade_rgba8_into(
+    left: [u8],
+    right: [u8],
+    mut output: [u8],
+    width: u32,
+    height: u32,
+    stride: u64,
+    numerator: u32,
+    denominator: u32,
+) fails { VideoError } {
+    validate_blend_ratio(numerator, denominator)?
+    if width == 0 { fail VideoError.ZeroWidth }
+    if height == 0 { fail VideoError.ZeroHeight }
+    let row_bytes = width.to_u64() * 4
+    if stride < row_bytes {
+        fail VideoError.StrideMismatch { left: stride, right: row_bytes }
+    }
+    let total = stride * height.to_u64()
+    if left.len() != total {
+        fail VideoError.WidthMismatch { left: left.len(), right: total }
+    }
+    if right.len() != total {
+        fail VideoError.WidthMismatch { left: right.len(), right: total }
+    }
+    if output.len() != total {
+        fail VideoError.WidthMismatch { left: output.len(), right: total }
+    }
+    if numerator == 0 {
+        for i in 0..total { output[i] = left[i] }
+        return
+    }
+    if numerator == denominator {
+        for i in 0..total { output[i] = right[i] }
+        return
+    }
+    let y: u64 = 0
+    while y < height.to_u64() {
+        let row = y * stride
+        let x: u64 = 0
+        while x < row_bytes {
+            output[row + x] = crossfade_channel(left[row + x], right[row + x], numerator, denominator)
+            x += 1
+        }
+        // Preserve left row padding.
+        let p = row_bytes
+        while p < stride {
+            output[row + p] = left[row + p]
+            p += 1
+        }
+        y += 1
+    }
+}
+
+pub fn crossfade_rgba8(
+    left: [u8],
+    right: [u8],
+    width: u32,
+    height: u32,
+    numerator: u32,
+    denominator: u32,
+) -> Vec<u8> fails { VideoError } {
+    if width == 0 { fail VideoError.ZeroWidth }
+    if height == 0 { fail VideoError.ZeroHeight }
+    let total = width.to_u64() * height.to_u64() * 4
+    if left.len() != total {
+        fail VideoError.WidthMismatch { left: left.len(), right: total }
+    }
+    if right.len() != total {
+        fail VideoError.WidthMismatch { left: right.len(), right: total }
+    }
+    let out: Vec<u8> = Vec.filled(total, 0u8)
+    {
+        let out_view: [u8] = out.view_of_mut()
+        crossfade_rgba8_into(left, right, mut out_view, width, height, width.to_u64() * 4, numerator, denominator)?
+    }
+    out
+}
+
+pub fn crossfade_pixel(left: Rgba8, right: Rgba8, numerator: u32, denominator: u32) -> Rgba8 fails { VideoError } {
+    validate_blend_ratio(numerator, denominator)?
+    Rgba8 {
+        r: crossfade_channel(left.r, right.r, numerator, denominator),
+        g: crossfade_channel(left.g, right.g, numerator, denominator),
+        b: crossfade_channel(left.b, right.b, numerator, denominator),
+        a: crossfade_channel(left.a, right.a, numerator, denominator),
+    }
+}
+
+/// Crossfades two validated `FrameBuffer`s with exact endpoint copies.
+pub fn crossfade_frames(left: FrameBuffer, right: FrameBuffer, numerator: u32, denominator: u32) -> FrameBuffer fails { VideoError } {
+    validate_blend_ratio(numerator, denominator)?
+    if left.width != right.width {
+        fail VideoError.WidthMismatch { left: left.width.to_u64(), right: right.width.to_u64() }
+    }
+    if left.height != right.height {
+        fail VideoError.HeightMismatch { left: left.height.to_u64(), right: right.height.to_u64() }
+    }
+    if left.stride != right.stride {
+        fail VideoError.StrideMismatch { left: left.stride, right: right.stride }
+    }
+    validate_frame_rgba(left)?
+    validate_frame_rgba(right)?
+    let out: Vec<u8> = Vec.filled(left.pixels.len(), 0u8)
+    {
+        let out_view: [u8] = out.view_of_mut()
+        crossfade_rgba8_into(left.pixels, right.pixels, mut out_view, left.width, left.height, left.stride, numerator, denominator)?
+    }
+    FrameBuffer { width: left.width, height: left.height, stride: left.stride, pixels: out }
+}
+
+/// Validates premultiplied input and multiplies all four channels by `opacity`.
+pub fn apply_opacity_premultiplied(source: FrameBuffer, opacity: u8) -> FrameBuffer fails { VideoError } {
+    validate_frame_rgba(source)?
+    validate_premultiplied_rgba(source.pixels, source.width, source.height, source.stride)?
+    let out: Vec<u8> = Vec.filled(source.pixels.len(), 0u8)
+    for i in 0..out.len() {
+        out[i] = source.pixels[i]
+    }
+    let y: u64 = 0
+    while y < source.height.to_u64() {
+        let x: u64 = 0
+        while x < source.width.to_u64() {
+            let at = y * source.stride + x * 4
+            let p = Rgba8 { r: out[at], g: out[at + 1], b: out[at + 2], a: out[at + 3] }
+            let q = with_opacity_premultiplied(p, opacity)
+            out[at] = q.r
+            out[at + 1] = q.g
+            out[at + 2] = q.b
+            out[at + 3] = q.a
+            x += 1
+        }
+        y += 1
+    }
+    FrameBuffer { width: source.width, height: source.height, stride: source.stride, pixels: out }
+}
+
+/// Separable blend of two straight 8-bit channels (both 0..=255).
+pub fn blend_mode_channel(mode: BlendMode, source: u8, destination: u8) -> u8 {
+    let s = source.to_i64()
+    let d = destination.to_i64()
+    let value: i64 = match mode {
+        .Normal => s,
+        .Multiply => (s * d + 127) / 255,
+        .Screen => 255 - ((255 - s) * (255 - d) + 127) / 255,
+        .Overlay => if d < 128 {
+            (2 * s * d + 127) / 255
+        } else {
+            255 - (2 * (255 - s) * (255 - d) + 127) / 255
+        },
+        .Add => min_i64(s + d, 255),
+        .Darken => min_i64(s, d),
+        .Lighten => max_i64(s, d),
+        .Difference => (s - d).abs(),
+        .Exclusion => clamp_i64(s + d - (2 * s * d + 127) / 255, 0, 255),
+    }
+    value.to_u8()
+}
+
+/// Blends `source` over `destination` with `mode`. When `premultiplied` is
+/// true both inputs are premultiplied RGBA8 and the result stays
+/// premultiplied; otherwise all three are straight alpha.
+pub fn blend_pixel(mode: BlendMode, source: Rgba8, destination: Rgba8, premultiplied: bool) -> Rgba8 {
+    if mode == .Normal {
+        if premultiplied { return source_over_premultiplied(source, destination) }
+        return source_over_straight(source, destination)
+    }
+    if premultiplied {
+        let straight_src = unpremultiply_pixel(source)
+        let straight_dst = unpremultiply_pixel(destination)
+        let out = blend_straight_with_mode(mode, straight_src, straight_dst)
+        return premultiply_pixel(out)
+    }
+    blend_straight_with_mode(mode, source, destination)
+}
+
+fn blend_straight_channel(mode: BlendMode, s: u8, d: u8, da: i64, sa: i64, out_a: i64, destination_a: u8) -> u8 {
+    let blended = blend_mode_channel(mode, s, d).to_i64()
+    let dst_premul = multiply_u8(d, destination_a).to_i64()
+    let num = (255 - sa) * dst_premul * 255 + sa * ((255 - da) * s.to_i64() + da * blended)
+    let premul = clamp_i64((num + 32_512) / 65_025, 0, 255)
+    if out_a == 0 { return 0u8 }
+    clamp_i64((premul * 255 + out_a / 2) / out_a, 0, 255).to_u8()
+}
+
+fn blend_straight_with_mode(mode: BlendMode, source: Rgba8, destination: Rgba8) -> Rgba8 {
+    if source.a == 0 { return destination }
+    if destination.a == 0 { return source }
+    let sa = source.a.to_i64()
+    let da = destination.a.to_i64()
+    let out_a = clamp_i64((sa * 255 + da * (255 - sa) + 127) / 255, 0, 255)
+    let out_a_u8 = out_a.to_u8()
+    Rgba8 {
+        r: blend_straight_channel(mode, source.r, destination.r, da, sa, out_a, destination.a),
+        g: blend_straight_channel(mode, source.g, destination.g, da, sa, out_a, destination.a),
+        b: blend_straight_channel(mode, source.b, destination.b, da, sa, out_a, destination.a),
+        a: out_a_u8,
+    }
+}
+
+/// Blends two equally sized straight-alpha RGBA8 rasters with `mode`.
+pub fn blend_frames(source: FrameBuffer, destination: FrameBuffer, mode: BlendMode) -> FrameBuffer fails { VideoError } {
+    if source.width != destination.width {
+        fail VideoError.WidthMismatch { left: source.width.to_u64(), right: destination.width.to_u64() }
+    }
+    if source.height != destination.height {
+        fail VideoError.HeightMismatch { left: source.height.to_u64(), right: destination.height.to_u64() }
+    }
+    validate_frame_rgba(source)?
+    validate_frame_rgba(destination)?
+    let out: Vec<u8> = Vec.filled(source.width.to_u64() * source.height.to_u64() * 4, 0u8)
+    let y: u64 = 0
+    while y < source.height.to_u64() {
+        let x: u64 = 0
+        while x < source.width.to_u64() {
+            let sp = source.pixel(x.to_u32(), y.to_u32()) ?? Rgba8.transparent()
+            let dp = destination.pixel(x.to_u32(), y.to_u32()) ?? Rgba8.transparent()
+            let r = blend_pixel(mode, sp, dp, false)
+            let at = (y * source.width.to_u64() + x) * 4
+            out[at] = r.r
+            out[at + 1] = r.g
+            out[at + 2] = r.b
+            out[at + 3] = r.a
+            x += 1
+        }
+        y += 1
+    }
+    FrameBuffer.from_packed(source.width, source.height, move out)?
+}
+
+/// A positioned premultiplied-alpha layer for `compose_layers`.
+@derive(Eq, Show)
+pub struct CompositedLayer {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u64,
+    pub pixels: Vec<u8>,
+    pub x: i64,
+    pub y: i64,
+    pub z: i32,
+    pub opacity: u8,
+}
+
+pub fn CompositedLayer.new(
+    width: u32,
+    height: u32,
+    move pixels: Vec<u8>,
+    x: i64,
+    y: i64,
+    z: i32,
+    opacity: u8,
+) -> CompositedLayer fails { VideoError } {
+    if width == 0 { fail VideoError.ZeroWidth }
+    if height == 0 { fail VideoError.ZeroHeight }
+    let stride = width.to_u64() * 4
+    let expected = stride * height.to_u64()
+    if pixels.len() != expected {
+        fail VideoError.BufferLengthMismatch { expected, actual: pixels.len() }
+    }
+    CompositedLayer { width, height, stride, pixels, x, y, z, opacity }
+}
+
+/// Composes layers over a premultiplied clear color. Lower `z` draws first;
+/// equal `z` preserves slice order; each layer's opacity multiplies all four
+/// channels before premultiplied source-over. Off-canvas pixels are clipped.
+pub fn compose_layers(width: u32, height: u32, clear: Rgba8, layers: [CompositedLayer]) -> FrameBuffer fails { VideoError } {
+    validate_premultiplied_pixel(clear, 0, 0)?
+    let layer_count = layers.len()
+    for layer in layers {
+        let expected = layer.stride * layer.height.to_u64()
+        if layer.pixels.len() != expected || layer.stride < layer.width.to_u64() * 4 {
+            fail VideoError.BufferLengthMismatch { expected, actual: layer.pixels.len() }
+        }
+        validate_premultiplied_rgba(layer.pixels, layer.width, layer.height, layer.stride)?
+    }
+    let out: Vec<u8> = Vec.filled(width.to_u64() * height.to_u64() * 4, 0u8)
+    let i: u64 = 0
+    while i < out.len() / 4 {
+        let at = i * 4
+        out[at] = clear.r
+        out[at + 1] = clear.g
+        out[at + 2] = clear.b
+        out[at + 3] = clear.a
+        i += 1
+    }
+    let count = layers.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(count)
+    let init_i: u64 = 0
+    while init_i < count {
+        order.push(init_i)
+        init_i += 1
+    }
+    // Stable insertion sort by (z, original index).
+    let a: u64 = 1
+    while a < count {
+        let key_index = order[a]
+        let key_z = layers[key_index].z
+        let b = a
+        while b > 0 {
+            let prev_index = order[b - 1]
+            let prev_z = layers[prev_index].z
+            if !(prev_z > key_z) { break }
+            order[b] = prev_index
+            b -= 1
+        }
+        order[b] = key_index
+        a += 1
+    }
+    for li in order {
+        let layer_ref = layers[li]
+        composite_layer_into(mut out, width, height, layer_ref)?
+    }
+    FrameBuffer.from_packed(width, height, move out)?
+}
+
+fn composite_layer_into(mut canvas: Vec<u8>, canvas_w: u32, canvas_h: u32, layer: CompositedLayer) -> () fails { VideoError } {
+    let sy: u64 = 0
+    while sy < layer.height.to_u64() {
+        let dest_y = layer.y + sy.to_i64()
+        if dest_y >= 0 && dest_y < canvas_h.to_i64() {
+            let sx: u64 = 0
+            while sx < layer.width.to_u64() {
+                let dest_x = layer.x + sx.to_i64()
+                if dest_x >= 0 && dest_x < canvas_w.to_i64() {
+                    let src_at = sy * layer.stride + sx * 4
+                    let source = with_opacity_premultiplied(
+                        Rgba8 { r: layer.pixels[src_at], g: layer.pixels[src_at + 1], b: layer.pixels[src_at + 2], a: layer.pixels[src_at + 3] },
+                        layer.opacity,
+                    )
+                    let dst_at = dest_y.to_u64() * canvas_w.to_u64() * 4 + dest_x.to_u64() * 4
+                    let destination = Rgba8 { r: canvas[dst_at], g: canvas[dst_at + 1], b: canvas[dst_at + 2], a: canvas[dst_at + 3] }
+                    let result = source_over_premultiplied(source, destination)
+                    canvas[dst_at] = result.r
+                    canvas[dst_at + 1] = result.g
+                    canvas[dst_at + 2] = result.b
+                    canvas[dst_at + 3] = result.a
+                }
+                sx += 1
+            }
+        }
+        sy += 1
+    }
+}
+
+/// Draws a clipped premultiplied border inside a rectangle in output
+/// coordinates. A zero-width border leaves the source unchanged.
+pub fn draw_inset_rect_border(
+    source: FrameBuffer,
+    x: i64,
+    y: i64,
+    rect_width: u32,
+    rect_height: u32,
+    border_width: u32,
+    color: Rgba8,
+) -> FrameBuffer fails { VideoError } {
+    validate_frame_rgba(source)?
+    validate_premultiplied_rgba(source.pixels, source.width, source.height, source.stride)?
+    if !color.is_premultiplied() {
+        fail VideoError.NotPremultiplied { x: 0, y: 0 }
+    }
+    let out: Vec<u8> = Vec.filled(source.pixels.len(), 0u8)
+    for i in 0..out.len() { out[i] = source.pixels[i] }
+    if border_width == 0 || rect_width == 0 || rect_height == 0 {
+        return FrameBuffer.from_packed(source.width, source.height, move out)?
+    }
+    let left = x
+    let top = y
+    let right = left + rect_width.to_i64()
+    let bottom = top + rect_height.to_i64()
+    let thickness = border_width.to_i64()
+    let oy: u64 = 0
+    while oy < source.height.to_u64() {
+        let py = oy.to_i64()
+        if py >= top && py < bottom {
+            let ox: u64 = 0
+            while ox < source.width.to_u64() {
+                let px = ox.to_i64()
+                if px >= left && px < right {
+                    if px - left < thickness || right - px <= thickness || py - top < thickness || bottom - py <= thickness {
+                        let at = oy * source.stride + ox * 4
+                        out[at] = color.r
+                        out[at + 1] = color.g
+                        out[at + 2] = color.b
+                        out[at + 3] = color.a
+                    }
+                }
+                ox += 1
+            }
+        }
+        oy += 1
+    }
+    FrameBuffer { width: source.width, height: source.height, stride: source.stride, pixels: out }
+}

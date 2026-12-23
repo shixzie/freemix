@@ -1,0 +1,485 @@
+namespace freemix.replay
+
+/// Segment writer config/manifest, startup reconciliation, and atomic JSON
+/// catalog persistence. Ported from `segment_writer.rs`, `storage.rs`, and
+/// `capacity.rs`.
+pub const DEFAULT_SEGMENT_UNIT_BYTES: u64 = 64 * 1024 * 1024
+
+@derive(Eq, Show)
+pub struct SegmentWriterConfig {
+    pub directory: str,
+    pub prefix: str,
+    pub fragments_per_segment: u64,
+    pub max_unit_bytes: u64,
+}
+
+pub fn SegmentWriterConfig.new(
+    directory: str,
+    prefix: str,
+    fragments_per_segment: u64,
+    max_unit_bytes: u64,
+) -> SegmentWriterConfig fails { ReplayError } {
+    if fragments_per_segment == 0 || max_unit_bytes == 0 { fail ReplayError.InvalidRange }
+    if prefix.trim().is_empty() { fail ReplayError.EmptyName }
+    SegmentWriterConfig {
+        directory: directory.clone(),
+        prefix: prefix.clone(),
+        fragments_per_segment,
+        max_unit_bytes,
+    }
+}
+
+priv fn pad6(index: u64) -> str {
+    let text: str = "${index}"
+    while text.len() < 6u64 {
+        text = "0${text}"
+    }
+    text
+}
+
+/// The path of segment `index` of `prefix` in `directory`:
+/// `<directory>/<prefix>-<index:06>.mp4`.
+pub fn segment_path(directory: str, prefix: str, index: u64) -> str {
+    let file: str = "${prefix}-${pad6(index)}.mp4"
+    std.path.join(directory, file)
+}
+
+pub fn SegmentWriterConfig.segment_path(config: SegmentWriterConfig, index: u64) -> str {
+    let file: str = "${config.prefix}-${pad6(index)}.mp4"
+    std.path.join(config.directory, file)
+}
+
+@derive(Eq, Show)
+pub enum SegmentFileEvent {
+    Opened { index: u64, path: str }
+    Closed { index: u64, path: str, video_frames: u64, bytes: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SegmentFileRecord {
+    pub index: u64,
+    pub path: str,
+    pub video_frames: u64,
+    pub bytes: u64,
+    pub completed: bool,
+}
+
+@derive(Eq, Show)
+pub struct SegmentWriterManifest {
+    pub directory: str,
+    pub prefix: str,
+    pub next_index: u64,
+    pub records: Vec<SegmentFileRecord>,
+    pub open_index: Option<u64>,
+    pub accounted_bytes: u64,
+    pub accounted_frames: u64,
+}
+
+pub fn SegmentWriterManifest.new(directory: str, prefix: str) -> SegmentWriterManifest {
+    SegmentWriterManifest {
+        directory: directory.clone(),
+        prefix: prefix.clone(),
+        next_index: 1u64,
+        records: Vec.new(),
+        open_index: Option.None,
+        accounted_bytes: 0,
+        accounted_frames: 0,
+    }
+}
+
+priv fn manifest_find(manifest: SegmentWriterManifest, index: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < manifest.records.len() {
+        if manifest.records[i].index == index { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn SegmentWriterManifest.open_segment(
+    mut manifest: SegmentWriterManifest,
+    index: u64,
+    path: str,
+) -> () fails { ReplayError } {
+    if index == 0 || manifest_find(manifest, index) is .Some(_) {
+        fail ReplayError.InvalidRange
+    }
+    manifest.records.push(SegmentFileRecord {
+        index,
+        path: path.clone(),
+        video_frames: 0,
+        bytes: 0,
+        completed: false,
+    })
+    manifest.open_index = Option.Some(index)
+    if index + 1 > manifest.next_index { manifest.next_index = index + 1 }
+}
+
+pub fn SegmentWriterManifest.close_segment(
+    mut manifest: SegmentWriterManifest,
+    index: u64,
+    path: str,
+    video_frames: u64,
+    bytes: u64,
+) -> () fails { ReplayError } {
+    if index == 0 { fail ReplayError.InvalidRange }
+    match manifest_find(manifest, index) {
+        Option.Some(at) => {
+            if manifest.records[at].completed { fail ReplayError.SegmentClosed(SegmentId { value: index }) }
+            let old_bytes = manifest.records[at].bytes
+            let old_frames = manifest.records[at].video_frames
+            manifest.records[at].path = path.clone()
+            manifest.records[at].video_frames = video_frames
+            manifest.records[at].bytes = bytes
+            manifest.records[at].completed = true
+            manifest.accounted_bytes = manifest.accounted_bytes - old_bytes + bytes
+            manifest.accounted_frames = manifest.accounted_frames - old_frames + video_frames
+        },
+        Option.None => {
+            manifest.records.push(SegmentFileRecord {
+                index,
+                path: path.clone(),
+                video_frames,
+                bytes,
+                completed: true,
+            })
+            manifest.accounted_bytes = saturating_add_u64(manifest.accounted_bytes, bytes)
+            manifest.accounted_frames = saturating_add_u64(manifest.accounted_frames, video_frames)
+        },
+    }
+    if index + 1 > manifest.next_index { manifest.next_index = index + 1 }
+    if manifest.open_index is .Some(open) {
+        if open == index { manifest.open_index = Option.None }
+    }
+}
+
+pub fn SegmentWriterManifest.apply_event(
+    mut manifest: SegmentWriterManifest,
+    event: SegmentFileEvent,
+) -> () fails { ReplayError } {
+    match event {
+        SegmentFileEvent.Opened { index, path } => {
+            SegmentWriterManifest.open_segment(mut manifest, index, path)?
+        },
+        SegmentFileEvent.Closed { index, path, video_frames, bytes } => {
+            SegmentWriterManifest.close_segment(mut manifest, index, path, video_frames, bytes)?
+        },
+    }
+}
+
+pub fn SegmentWriterManifest.record_count(manifest: SegmentWriterManifest) -> u64 {
+    manifest.records.len()
+}
+
+pub fn SegmentWriterManifest.completed_count(manifest: SegmentWriterManifest) -> u64 {
+    let count: u64 = 0
+    for record in manifest.records {
+        if record.completed { count += 1 }
+    }
+    count
+}
+
+pub fn SegmentWriterManifest.find(manifest: SegmentWriterManifest, index: u64) -> Option<SegmentFileRecord> {
+    match manifest_find(manifest, index) {
+        Option.Some(at) => Option.Some(manifest.records[at].clone()),
+        Option.None => Option.None,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ObservedFile {
+    pub key: str,
+    pub size_bytes: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ReconcileReport {
+    pub dropped_incomplete: Vec<u64>,
+    pub dropped_missing: Vec<u64>,
+    pub dropped_corrupt: Vec<u64>,
+    pub kept: Vec<u64>,
+    pub orphan_files: Vec<str>,
+}
+
+pub fn ReconcileReport.empty() -> ReconcileReport {
+    ReconcileReport {
+        dropped_incomplete: Vec.new(),
+        dropped_missing: Vec.new(),
+        dropped_corrupt: Vec.new(),
+        kept: Vec.new(),
+        orphan_files: Vec.new(),
+    }
+}
+
+priv fn observed_size(observed: Vec<ObservedFile>, key: str) -> Option<u64> {
+    for file in observed {
+        if file.key == key { return Option.Some(file.size_bytes) }
+    }
+    Option.None
+}
+
+/// Startup reconciliation of the writer manifest against the observed files:
+/// drops incomplete trailing segment records, drops missing or size-mismatched
+/// completed records, keeps matching completed segments, and reports orphan files.
+pub fn SegmentWriterManifest.reconcile(
+    mut manifest: SegmentWriterManifest,
+    observed: Vec<ObservedFile>,
+) -> ReconcileReport {
+    let report = ReconcileReport.empty()
+    let kept_records: Vec<SegmentFileRecord> = Vec.new()
+    for record in manifest.records {
+        if !record.completed {
+            report.dropped_incomplete.push(record.index)
+            continue
+        }
+        match observed_size(observed, record.path) {
+            Option.None => {
+                report.dropped_missing.push(record.index)
+            },
+            Option.Some(size) => {
+                if size != record.bytes || size == 0 {
+                    report.dropped_corrupt.push(record.index)
+                } else {
+                    report.kept.push(record.index)
+                    kept_records.push(record.clone())
+                }
+            },
+        }
+    }
+    // Orphans: observed files not named by any manifest record.
+    for file in observed {
+        let known = false
+        for record in manifest.records {
+            if record.path == file.key { known = true }
+        }
+        if !known { report.orphan_files.push(file.key.clone()) }
+    }
+    manifest.records = kept_records
+    let bytes: u64 = 0
+    let frames: u64 = 0
+    let next: u64 = 1
+    for record in manifest.records {
+        bytes = saturating_add_u64(bytes, record.bytes)
+        frames = saturating_add_u64(frames, record.video_frames)
+        if record.index + 1 > next { next = record.index + 1 }
+    }
+    manifest.accounted_bytes = bytes
+    manifest.accounted_frames = frames
+    manifest.next_index = next
+    manifest.open_index = Option.None
+    report
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CatalogReconcileReport {
+    pub dropped_open: Vec<u64>,
+    pub dropped_missing: Vec<u64>,
+    pub dropped_corrupt: Vec<u64>,
+    pub kept: Vec<u64>,
+}
+
+pub fn CatalogReconcileReport.empty() -> CatalogReconcileReport {
+    CatalogReconcileReport {
+        dropped_open: Vec.new(),
+        dropped_missing: Vec.new(),
+        dropped_corrupt: Vec.new(),
+        kept: Vec.new(),
+    }
+}
+
+/// Startup reconciliation of catalog segment metadata against observed files.
+/// Open (incomplete) segments and missing/corrupt completed records are dropped
+/// from the catalog; intact completed segments are kept.
+pub fn reconcile_catalog(
+    mut catalog: RollingSegmentCatalog,
+    observed: Vec<ObservedFile>,
+) -> CatalogReconcileReport {
+    let report = CatalogReconcileReport.empty()
+    let kept: Vec<SegmentMetadata> = Vec.new()
+    for segment in catalog.segments {
+        if segment.state == SegmentState.Open {
+            report.dropped_open.push(segment.id.value)
+            continue
+        }
+        match observed_size(observed, segment.file_key) {
+            Option.None => {
+                report.dropped_missing.push(segment.id.value)
+            },
+            Option.Some(size) => {
+                if size != segment.bytes || size == 0 {
+                    report.dropped_corrupt.push(segment.id.value)
+                } else {
+                    report.kept.push(segment.id.value)
+                    kept.push(segment.clone())
+                }
+            },
+        }
+    }
+    catalog.segments = kept
+    report
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PersistedSegment {
+    pub id: u64,
+    pub camera_id: u64,
+    pub storage_root_id: u64,
+    pub source_index: u64,
+    pub track_index: u64,
+    pub recorder_segment_index: u64,
+    pub start_pts_ns: i64,
+    pub end_pts_ns: i64,
+    pub file_key: str,
+    pub bytes: u64,
+    pub closed: bool,
+    pub protection_events: Vec<u64>,
+    pub protection_highlights: Vec<u64>,
+    pub protection_exports: Vec<u64>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PersistedRoot {
+    pub id: u64,
+    pub key: str,
+    pub capacity_bytes: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PersistedCameraRoot {
+    pub camera_id: u64,
+    pub storage_root_id: u64,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CatalogDocument {
+    pub version: u64,
+    pub cache_duration_ns: i64,
+    pub max_cache_bytes: u64,
+    pub roots: Vec<PersistedRoot>,
+    pub camera_roots: Vec<PersistedCameraRoot>,
+    pub segments: Vec<PersistedSegment>,
+}
+
+pub fn CatalogDocument.from_catalog(catalog: RollingSegmentCatalog) -> CatalogDocument {
+    let roots: Vec<PersistedRoot> = Vec.new()
+    for root in catalog.roots {
+        roots.push(PersistedRoot {
+            id: root.id.value,
+            key: root.key.clone(),
+            capacity_bytes: root.capacity_bytes,
+        })
+    }
+    let camera_roots: Vec<PersistedCameraRoot> = Vec.new()
+    for assignment in catalog.camera_roots {
+        camera_roots.push(PersistedCameraRoot {
+            camera_id: assignment.camera_id.value,
+            storage_root_id: assignment.storage_root_id.value,
+        })
+    }
+    let segments: Vec<PersistedSegment> = Vec.new()
+    for segment in catalog.segments {
+        let events: Vec<u64> = Vec.new()
+        let highlights: Vec<u64> = Vec.new()
+        let exports: Vec<u64> = Vec.new()
+        for protection in segment.protections {
+            match protection {
+                ProtectionRef.Event(id) => events.push(id.value),
+                ProtectionRef.Highlight(id) => highlights.push(id.value),
+                ProtectionRef.Export(id) => exports.push(id.value),
+            }
+        }
+        segments.push(PersistedSegment {
+            id: segment.id.value,
+            camera_id: segment.camera_id.value,
+            storage_root_id: segment.storage_root_id.value,
+            source_index: segment.source_index,
+            track_index: segment.track_index,
+            recorder_segment_index: segment.recorder_segment_index,
+            start_pts_ns: segment.start_pts_ns,
+            end_pts_ns: segment.end_pts_ns,
+            file_key: segment.file_key.clone(),
+            bytes: segment.bytes,
+            closed: segment.state == SegmentState.Closed,
+            protection_events: events,
+            protection_highlights: highlights,
+            protection_exports: exports,
+        })
+    }
+    CatalogDocument {
+        version: 1u64,
+        cache_duration_ns: catalog.cache_duration_ns,
+        max_cache_bytes: catalog.max_cache_bytes,
+        roots,
+        camera_roots,
+        segments,
+    }
+}
+
+pub fn CatalogDocument.to_catalog(doc: CatalogDocument) -> RollingSegmentCatalog fails { ReplayError } {
+    if doc.version != 1u64 { fail ReplayError.InvalidRange }
+    let catalog = RollingSegmentCatalog.with_cache_duration_ns(doc.cache_duration_ns, doc.max_cache_bytes)
+    for root in doc.roots {
+        let root_id = StorageRootId.from_u64(root.id)?
+        RollingSegmentCatalog.add_root(mut catalog, StorageRoot {
+            id: root_id,
+            key: root.key.clone(),
+            capacity_bytes: root.capacity_bytes,
+        })?
+    }
+    for assignment in doc.camera_roots {
+        let camera_id = CameraId.from_u64(assignment.camera_id)?
+        let root_id = StorageRootId.from_u64(assignment.storage_root_id)?
+        RollingSegmentCatalog.assign_camera(mut catalog, camera_id, root_id)?
+    }
+    for segment in doc.segments {
+        let id = SegmentId.from_u64(segment.id)?
+        let camera_id = CameraId.from_u64(segment.camera_id)?
+        let root_id = StorageRootId.from_u64(segment.storage_root_id)?
+        let protections: Vec<ProtectionRef> = Vec.new()
+        for event_id in segment.protection_events {
+            protections.push(ProtectionRef.Event(EventId.from_u64(event_id)?))
+        }
+        for highlight_id in segment.protection_highlights {
+            protections.push(ProtectionRef.Highlight(HighlightId.from_u64(highlight_id)?))
+        }
+        for export_id in segment.protection_exports {
+            protections.push(ProtectionRef.Export(ExportJobId.from_u64(export_id)?))
+        }
+        let metadata = SegmentMetadata {
+            id,
+            camera_id,
+            storage_root_id: root_id,
+            source_index: segment.source_index,
+            track_index: segment.track_index,
+            recorder_segment_index: segment.recorder_segment_index,
+            start_pts_ns: segment.start_pts_ns,
+            end_pts_ns: segment.end_pts_ns,
+            file_key: segment.file_key.clone(),
+            bytes: segment.bytes,
+            state: if segment.closed { SegmentState.Closed } else { SegmentState.Open },
+            protections,
+        }
+        RollingSegmentCatalog.insert_segment(mut catalog, metadata)?
+    }
+    catalog
+}
+
+/// Atomically writes the catalog as a versioned JSON document through
+/// `std.sys.Fs.write_atomic`.
+pub fn save_catalog(
+    path: str,
+    catalog: RollingSegmentCatalog,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let document = CatalogDocument.from_catalog(catalog)
+    let text = std.json.encode<CatalogDocument>(document)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+/// Reads and validates a catalog JSON document written by `save_catalog`.
+pub fn load_catalog(
+    path: str,
+) -> RollingSegmentCatalog needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, ReplayError } {
+    let text = std.sys.Fs.read_text(path)?
+    let document = std.json.decode<CatalogDocument>(text)?
+    CatalogDocument.to_catalog(document)?
+}

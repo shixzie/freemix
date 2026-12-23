@@ -1,0 +1,105 @@
+namespace freemix.codec
+
+priv fn is_ascii_space(byte: u8) -> bool {
+    byte == 32u8 || byte == 9u8 || byte == 10u8 || byte == 13u8 || byte == 12u8
+}
+
+priv fn is_ascii_digit(byte: u8) -> bool {
+    byte >= 48u8 && byte <= 57u8
+}
+
+priv fn is_ascii_hex(byte: u8) -> bool {
+    is_ascii_digit(byte) || (byte >= 65u8 && byte <= 70u8) || (byte >= 97u8 && byte <= 102u8)
+}
+
+priv fn find_byte_from(text: str, needle: u8, from: u64) -> Option<u64> {
+    let bytes: [u8] = text
+    let i: u64 = from
+    while i < bytes.len() {
+        if bytes[i] == needle { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn find_sub_from(text: str, needle: str, from: u64) -> Option<u64> {
+    let hay: [u8] = text
+    let ndl: [u8] = needle
+    if ndl.len() == 0 { return .Some(from) }
+    if hay.len() < ndl.len() { return .None }
+    let limit = hay.len() - ndl.len()
+    let i: u64 = from
+    while i <= limit {
+        let check: bool = true
+        let j: u64 = 0
+        while j < ndl.len() {
+            if hay[i + j] != ndl[j] {
+                check = false
+                break
+            }
+            j += 1
+        }
+        if check { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn slice_owned(text: str, from: u64, to: u64) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    let i: u64 = from
+    while i < to && i < bytes.len() {
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn split_whitespace(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_ascii_space(bytes[i]) { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_ascii_space(bytes[i]) { i += 1 }
+        out.push(slice_owned(text, start, i))
+    }
+    out
+}
+
+priv fn ascii_digits(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len() == 0 { return false }
+    let i: u64 = 0
+    while i < bytes.len() {
+        if !is_ascii_digit(bytes[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_u64_opt(text: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(text)?) } catch { _ => .None }
+}
+
+priv fn parse_i64_opt(text: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(text)?) } catch { _ => .None }
+}
+
+priv fn parse_u32_opt(text: str) -> Option<u64> {
+    let value = match parse_u64_opt(text) {
+        .Some(v) => v
+        .None => return .None
+    }
+    if value > 4294967295u64 { return .None }
+    .Some(value)
+}
+
+/// Lowercase ASCII helper used for JSON member scanning where needed.
+priv fn contains_byte(text: str, needle: u8) -> bool {
+    find_byte_from(text, needle, 0u64).is_some()
+}

@@ -1,0 +1,144 @@
+namespace freemix.network
+
+test "hls media playlist slides and renders exact tags" {
+    let rid = HlsRenditionId.from_u64(1)?
+    let p = HlsPlaylist.new(3, rid, 4_000_000_000, 0, 2, .Live)?
+    let s0 = HlsSegmentMetadata.new(rid, 0, 0, 0, 2_000_000_000, 1000, true, "seg0.ts")?
+    let s1 = HlsSegmentMetadata.new(rid, 1, 0, 2_000_000_000, 2_000_000_000, 1000, true, "seg1.ts")?
+    let s2 = HlsSegmentMetadata.new(rid, 2, 0, 4_000_000_000, 2_000_000_000, 1000, true, "seg2.ts")?
+    p.append(s0)?
+    p.append(s1)?
+    p.append(s2)?
+    p.finish()
+    let meta = p.metadata()
+    assert meta.media_sequence == 1
+    assert meta.segments.len() == 2
+    assert meta.segments[0].media_sequence == 1
+    assert meta.segments[1].media_sequence == 2
+    assert meta.end_list
+    let out = meta.render_m3u8()
+    let expected = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:1\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:2.000000,\nseg1.ts\n#EXTINF:2.000000,\nseg2.ts\n#EXT-X-ENDLIST\n"
+    assert out == expected
+    let ended = try { p.append(HlsSegmentMetadata.new(rid, 3, 0, 6_000_000_000, 2_000_000_000, 1000, true, "seg3.ts")?)?; false } catch { _ => true }
+    assert ended
+}
+
+test "hls full playlist roundtrips through render and parse" {
+    let rid = HlsRenditionId.from_u64(2)?
+    let p = HlsPlaylist.new(6, rid, 4_000_000_000, 5, 8, .Event)?
+    let a = HlsSegmentMetadata.new(rid, 5, 0, 0, 1_500_000_000, 4096, true, "a.ts")?
+    let b = HlsSegmentMetadata.new(rid, 6, 1, 1_500_000_000, 2_000_000_000, 5000, true, "b.ts")?
+    p.append(a)?
+    p.append(b)?
+    let rendered = p.metadata().render_m3u8()
+    let parsed = HlsPlaylistMetadata.parse_m3u8(rendered, rid, 4096)?
+    assert parsed.version == 6
+    assert parsed.media_sequence == 5
+    assert parsed.playlist_type == .Event
+    assert parsed.segments.len() == 2
+    assert parsed.segments[0].duration_ns == 1_500_000_000
+    assert parsed.segments[1].discontinuity_sequence == 1
+    assert rendered.contains("a.ts")
+}
+
+test "hls discontinuity parsing and sequence bump" {
+    let rid = HlsRenditionId.from_u64(3)?
+    let text = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:10\n#EXT-X-DISCONTINUITY-SEQUENCE:2\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:2.000,\nfirst.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:2.000,\nsecond.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:1.500,\nthird.ts\n#EXT-X-ENDLIST\n"
+    let meta = HlsPlaylistMetadata.parse_m3u8(text, rid, 1000)?
+    assert meta.media_sequence == 10
+    assert meta.discontinuity_sequence == 2
+    assert meta.playlist_type == .VideoOnDemand
+    assert meta.end_list
+    assert meta.segments.len() == 3
+    assert meta.segments[0].media_sequence == 10
+    assert meta.segments[0].discontinuity_sequence == 2
+    assert meta.segments[1].discontinuity_sequence == 3
+    assert meta.segments[2].discontinuity_sequence == 4
+    assert meta.segments[1].start_ns == 2_000_000_000
+    let again = meta.render_m3u8()
+    assert again.contains("#EXT-X-DISCONTINUITY-SEQUENCE:2\n")
+    assert again.contains("#EXT-X-PLAYLIST-TYPE:VOD\n")
+    assert again.contains("#EXT-X-DISCONTINUITY\n")
+    assert again.ends_with("#EXT-X-ENDLIST\n")
+}
+
+test "hls master playlist parses and renders canonical" {
+    let text = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-STREAM-INF:BANDWIDTH=1240800,RESOLUTION=640x360,CODECS=\"avc1.64001e,mp4a.40.2\"\nlow/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=3128000,RESOLUTION=1280x720,CODECS=\"avc1.64002a,mp4a.40.2\"\nhigh/index.m3u8\n"
+    let master = HlsMasterPlaylist.parse_m3u8(text)?
+    assert master.variants.len() == 2
+    assert master.variants[0].bandwidth_bps == 1_240_800
+    assert master.variants[0].width == 640
+    assert master.variants[0].height == 360
+    assert master.variants[0].codecs is .Some("avc1.64001e,mp4a.40.2")
+    assert master.variants[1].playlist_uri == "high/index.m3u8"
+    let rendered = master.render_m3u8()
+    assert rendered.starts_with("#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-INDEPENDENT-SEGMENTS\n")
+    assert rendered.contains("#EXT-X-STREAM-INF:BANDWIDTH=1240800,AVERAGE-BANDWIDTH=1240800,RESOLUTION=640x360,CODECS=\"avc1.64001e,mp4a.40.2\"\nlow/index.m3u8\n")
+    let reparsed = HlsMasterPlaylist.parse_m3u8(rendered)?
+    assert reparsed.variants.len() == 2
+    assert reparsed.variants[1].bandwidth_bps == 3_128_000
+}
+
+test "hls malformed playlists return typed errors" {
+    let rid = HlsRenditionId.from_u64(4)?
+    let no_header = try { let _ = HlsPlaylistMetadata.parse_m3u8("#EXT-X-TARGETDURATION:4\n", rid, 100)?; false } catch { _ => true }
+    assert no_header
+    let no_target = try { let _ = HlsPlaylistMetadata.parse_m3u8("#EXTM3U\n", rid, 100)?; false } catch { _ => true }
+    assert no_target
+    let bad_dur = try { let _ = HlsPlaylistMetadata.parse_m3u8("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:0.000,\na.ts\n", rid, 100)?; false } catch { _ => true }
+    assert bad_dur
+    let bad_uri = try { let _ = HlsSegmentMetadata.new(rid, 0, 0, 0, 1, 1, true, "#tag")?; false } catch { _ => true }
+    assert bad_uri
+    let zero_bw = try { let _ = HlsMasterPlaylist.parse_m3u8("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=0,RESOLUTION=640x360\na.m3u8\n")?; false } catch { _ => true }
+    assert zero_bw
+    let bad_version = try { let _ = HlsMasterPlaylist.parse_m3u8("#EXTM3U\n#EXT-X-VERSION:0\n")?; false } catch { _ => true }
+    assert bad_version
+}
+
+test "hls ladder validation and ordering" {
+    let good = HlsLadder.new([
+        HlsLadderRung { video_bitrate_kbps: 1_000, width: 640, height: 360 },
+        HlsLadderRung { video_bitrate_kbps: 2_500, width: 1280, height: 720 },
+        HlsLadderRung { video_bitrate_kbps: 6_000, width: 1920, height: 1080 },
+    ])?
+    assert good.top_bitrate_kbps() == 6_000
+    assert good.format() == "640x360@1000,1280x720@2500,1920x1080@6000"
+    assert (try { let _ = HlsLadder.new([HlsLadderRung { video_bitrate_kbps: 1000, width: 640, height: 360 }])?; false } catch { _ => true })
+    assert (try {
+        let _ = HlsLadder.new([
+            HlsLadderRung { video_bitrate_kbps: 2_000, width: 640, height: 360 },
+            HlsLadderRung { video_bitrate_kbps: 2_000, width: 1280, height: 720 },
+        ])?
+        false
+    } catch { _ => true })
+    assert (try {
+        let _ = HlsLadder.new([
+            HlsLadderRung { video_bitrate_kbps: 1_000, width: 641, height: 360 },
+            HlsLadderRung { video_bitrate_kbps: 2_000, width: 1280, height: 720 },
+        ])?
+        false
+    } catch { _ => true })
+}
+
+test "hls abr coordinator aligns variants and renders master" {
+    let r1 = HlsRenditionId.from_u64(1)?
+    let r2 = HlsRenditionId.from_u64(2)?
+    let v1 = HlsVariantMetadata.new(r1, "low", 1_000_000, 640, 360, "avc1.64001e,mp4a.40.2", "low.m3u8")?
+    let v2 = HlsVariantMetadata.new(r2, "high", 2_500_000, 1280, 720, "avc1.64002a,mp4a.40.2", "high.m3u8")?
+    let coord = HlsAbrCoordinator.new([v1, v2], 6, 4_000_000_000, 0, 4, .Live)?
+    let s1 = HlsSegmentMetadata.new(r1, 0, 0, 0, 2_000_000_000, 1000, true, "low0.ts")?
+    let s2 = HlsSegmentMetadata.new(r2, 0, 0, 0, 2_000_000_000, 2000, true, "high0.ts")?
+    coord.append(s1)?
+    coord.append(s2)?
+    let master = coord.render_master_m3u8()
+    assert master.contains("#EXT-X-STREAM-INF:BANDWIDTH=1000000,AVERAGE-BANDWIDTH=1000000,RESOLUTION=640x360,CODECS=\"avc1.64001e,mp4a.40.2\"\nlow.m3u8\n")
+    assert coord.playlist(r1) is .Some(_)
+    coord.finish()
+    let done = match coord.playlist(r2) { .Some(m) => m.end_list, .None => false }
+    assert done
+    let independent_err = try {
+        let _ = coord.append(HlsSegmentMetadata.new(r1, 1, 0, 2_000_000_000, 2_000_000_000, 1000, false, "x.ts")?)?
+        false
+    } catch { _ => true }
+    assert independent_err
+}

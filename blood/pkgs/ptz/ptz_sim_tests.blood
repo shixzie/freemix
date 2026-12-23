@@ -1,0 +1,504 @@
+namespace freemix.ptz
+
+// Simulated VISCA camera, VISCA-over-IP endpoint, adapter, mapping, and
+// virtual-input registry tests.
+
+priv fn codec_vec8(items: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for item in items { out.push(item) }
+    out
+}
+
+priv fn make_camera_id(text: str) -> CameraId {
+    let result: Result<CameraId, CameraIdError> = try CameraId.make(text)
+    match result {
+        .Ok(id) => id
+        .Err(_) => CameraId { value: "fallback" }
+    }
+}
+
+test "simulated camera applies pan tilt zoom focus and inquiries" {
+    let addr = ViscaAddress.make(1) ?? visca_default_address()
+    let camera = SimViscaCamera.new()
+    let absolute = ViscaCommand.PanTiltAbsolute {
+        speeds: visca_default_speeds(), pan: 100, tilt: -50,
+    }.encode(addr)?
+    let replies = camera.handle(absolute.view_of())
+    assert replies.len() == 2
+    assert ViscaReply.parse(replies[0].view_of())? == ViscaReply.Ack { address: 1, socket: 1 }
+    assert ViscaReply.parse(replies[1].view_of())? == ViscaReply.Completion { address: 1, socket: 1, data: Vec.new() }
+    assert camera.position.pan == 100 && camera.position.tilt == -50
+
+    let _ = camera.handle(ViscaCommand.ZoomDirect { position: 1_000 }.encode(addr)?.view_of())
+    let _ = camera.handle(ViscaCommand.FocusDirect { position: 200 }.encode(addr)?.view_of())
+    assert camera.position.zoom == .Some(1_000)
+    assert camera.position.focus == .Some(200)
+
+    let _ = camera.handle(ViscaCommand.FocusMode(.Manual).encode(addr)?.view_of())
+    assert camera.focus_mode == .Manual
+
+    let pan_tilt_inq = camera.handle(ViscaInquiry.PanTiltPosition.encode(addr).view_of())
+    assert pan_tilt_inq.len() == 2
+    match ViscaReply.parse(pan_tilt_inq[1].view_of())? {
+        .Completion { data, .. } => {
+            let (pan, tilt) = decode_pan_tilt_position(data)?
+            assert pan == 100 && tilt == -50
+        }
+        _ => assert false
+    }
+    let zoom_inq = camera.handle(ViscaInquiry.ZoomPosition.encode(addr).view_of())
+    match ViscaReply.parse(zoom_inq[1].view_of())? {
+        .Completion { data, .. } => assert decode_lens_position(data)? == 1_000
+        _ => assert false
+    }
+    let focus_inq = camera.handle(ViscaInquiry.FocusPosition.encode(addr).view_of())
+    match ViscaReply.parse(focus_inq[1].view_of())? {
+        .Completion { data, .. } => assert decode_lens_position(data)? == 200
+        _ => assert false
+    }
+}
+
+test "simulated camera tracks continuous velocity and advances" {
+    let addr = ViscaAddress.make(1) ?? visca_default_address()
+    let camera = SimViscaCamera.new()
+    let _ = camera.handle(ViscaCommand.PanTiltAbsolute {
+        speeds: visca_default_speeds(), pan: 100, tilt: -50,
+    }.encode(addr)?.view_of())
+    let _ = camera.handle(ViscaCommand.PanTiltDrive { pan: 3, tilt: -2 }.encode(addr)?.view_of())
+    assert camera.pan_velocity == 3 && camera.tilt_velocity == -2
+    camera.advance(5)
+    assert camera.position.pan == 115
+    assert camera.position.tilt == -60
+    let _ = camera.handle(ViscaCommand.PanTiltDrive { pan: 0, tilt: 0 }.encode(addr)?.view_of())
+    assert camera.pan_velocity == 0 && camera.tilt_velocity == 0
+    camera.advance(5)
+    assert camera.position.pan == 115
+    let _ = camera.handle(ViscaCommand.PanTiltRelative {
+        speeds: visca_default_speeds(), pan: 10, tilt: 10,
+    }.encode(addr)?.view_of())
+    assert camera.position.pan == 125
+    assert camera.position.tilt == -50
+    let _ = camera.handle(ViscaCommand.PanTiltHome.encode(addr)?.view_of())
+    assert camera.position.pan == 0 && camera.position.tilt == 0
+    let _ = camera.handle(ViscaCommand.ZoomDrive { speed: 2 }.encode(addr)?.view_of())
+    camera.advance(3)
+    assert camera.position.zoom == .Some(6)
+    let _ = camera.handle(ViscaCommand.ZoomDrive { speed: 0 }.encode(addr)?.view_of())
+    let _ = camera.handle(ViscaCommand.FocusDrive { speed: 1 }.encode(addr)?.view_of())
+    camera.advance(4)
+    assert camera.position.focus == .Some(4)
+    let _ = camera.handle(ViscaCommand.FocusDrive { speed: -1 }.encode(addr)?.view_of())
+    camera.advance(4)
+    assert camera.position.focus == .Some(0)
+}
+
+test "simulated camera stores recalls and resets presets with protocol errors" {
+    let addr = ViscaAddress.make(1) ?? visca_default_address()
+    let camera = SimViscaCamera.new()
+    let _ = camera.handle(ViscaCommand.PanTiltAbsolute {
+        speeds: visca_default_speeds(), pan: 120, tilt: 30,
+    }.encode(addr)?.view_of())
+    let _ = camera.handle(ViscaCommand.ZoomDirect { position: 500 }.encode(addr)?.view_of())
+    let _ = camera.handle(ViscaCommand.Preset { action: .Set, slot: 3 }.encode(addr)?.view_of())
+    assert camera.presets.contains(3)
+
+    let _ = camera.handle(ViscaCommand.PanTiltHome.encode(addr)?.view_of())
+    let _ = camera.handle(ViscaCommand.ZoomDirect { position: 0 }.encode(addr)?.view_of())
+    let recalled = camera.handle(ViscaCommand.Preset { action: .Recall, slot: 3 }.encode(addr)?.view_of())
+    assert recalled.len() == 2
+    assert camera.position.pan == 120 && camera.position.tilt == 30
+    assert camera.position.zoom == .Some(500)
+
+    let missing = camera.handle(ViscaCommand.Preset { action: .Recall, slot: 7 }.encode(addr)?.view_of())
+    assert missing.len() == 1
+    match ViscaReply.parse(missing[0].view_of())? {
+        .Error { code, .. } => assert code == .CommandNotExecutable
+        _ => assert false
+    }
+    let _ = camera.handle(ViscaCommand.Preset { action: .Reset, slot: 3 }.encode(addr)?.view_of())
+    assert !camera.presets.contains(3)
+    let missing_reset = camera.handle(ViscaCommand.Preset { action: .Reset, slot: 3 }.encode(addr)?.view_of())
+    match ViscaReply.parse(missing_reset[0].view_of())? {
+        .Error { code, .. } => assert code == .CommandNotExecutable
+        _ => assert false
+    }
+}
+
+test "simulated camera handles broadcasts addresses and malformed frames" {
+    let camera = SimViscaCamera.new()
+    let clear = camera.handle(ViscaCommand.IfClearBroadcast.encode(visca_default_address())?.view_of())
+    assert clear.len() == 1
+    assert ViscaReply.parse(clear[0].view_of())? == ViscaReply.IfClear
+    let address_set = camera.handle(ViscaCommand.AddressSetBroadcast.encode(visca_default_address())?.view_of())
+    assert address_set.len() == 1
+    assert ViscaReply.parse(address_set[0].view_of())? == ViscaReply.AddressSet { next_address: 2 }
+
+    let other = ViscaAddress.make(2) ?? visca_default_address()
+    let to_other = camera.handle(ViscaCommand.PanTiltHome.encode(other)?.view_of())
+    assert to_other.len() == 0
+
+    let malformed = camera.handle(codec_vec8([0x81, 0x01]).view_of())
+    assert malformed.len() == 1
+    match ViscaReply.parse(malformed[0].view_of())? {
+        .Error { code, .. } => assert code == .MessageLength
+        _ => assert false
+    }
+    let unknown = camera.handle(codec_vec8([0x81, 0x01, 0x05, 0x01, 0xFF]).view_of())
+    match ViscaReply.parse(unknown[0].view_of())? {
+        .Error { code, .. } => assert code == .Syntax
+        _ => assert false
+    }
+}
+
+test "visca ip simulated camera correlates sequences and recovers via reset" {
+    let addr = ViscaAddress.make(1) ?? visca_default_address()
+    let endpoint = SimViscaIpCamera.new(SimViscaCamera.new())
+    let command = ViscaCommand.PanTiltAbsolute {
+        speeds: visca_default_speeds(), pan: 50, tilt: 25,
+    }.encode(addr)?
+    let datagram = ViscaIpPacket { payload_type: .Command, sequence: 0, payload: command.clone() }.encode()?
+    let replies = endpoint.receive(datagram.view_of())
+    assert replies.len() == 2
+    let first = ViscaIpPacket.decode(replies[0].view_of())?
+    assert first.payload_type == .Reply
+    assert first.sequence == 0
+    assert ViscaReply.parse(first.payload.view_of())? == ViscaReply.Ack { address: 1, socket: 1 }
+    assert endpoint.camera.position.pan == 50
+
+    let stale = ViscaIpPacket { payload_type: .Command, sequence: 5, payload: command.clone() }.encode()?
+    let stale_replies = endpoint.receive(stale.view_of())
+    assert stale_replies.len() == 1
+    let stale_reply = ViscaIpPacket.decode(stale_replies[0].view_of())?
+    assert stale_reply.payload_type == .ControlReply
+    assert stale_reply.sequence == 5
+    assert ViscaIpControl.decode(stale_reply.payload_type, stale_reply.payload.view_of()) == .Some(.SequenceNumberError)
+
+    let reset = ViscaIpPacket {
+        payload_type: .ControlCommand,
+        sequence: 0,
+        payload: ViscaIpControl.Reset.payload(),
+    }.encode()?
+    let reset_replies = endpoint.receive(reset.view_of())
+    assert reset_replies.len() == 1
+    let reset_ack = ViscaIpPacket.decode(reset_replies[0].view_of())?
+    assert reset_ack.payload_type == .ControlReply
+    assert reset_ack.sequence == 0
+    assert ViscaIpControl.decode(reset_ack.payload_type, reset_ack.payload.view_of()) == .Some(.ResetAck)
+
+    let next = ViscaIpPacket {
+        payload_type: .Command,
+        sequence: 1,
+        payload: ViscaCommand.PanTiltHome.encode(addr)?,
+    }.encode()?
+    let next_replies = endpoint.receive(next.view_of())
+    assert next_replies.len() == 2
+    assert endpoint.camera.position.pan == 0
+
+    let bad_type = ViscaIpPacket {
+        payload_type: .Reply,
+        sequence: 2,
+        payload: codec_vec8([0x90, 0x41, 0xFF]),
+    }.encode()?
+    let bad_replies = endpoint.receive(bad_type.view_of())
+    assert bad_replies.len() == 1
+    let bad_reply = ViscaIpPacket.decode(bad_replies[0].view_of())?
+    assert ViscaIpControl.decode(bad_reply.payload_type, bad_reply.payload.view_of()) == .Some(.MessageTypeError)
+
+    let garbage = codec_vec8([0x01, 0x02])
+    assert endpoint.receive(garbage.view_of()).len() == 0
+}
+
+test "fake adapter clamps validates moves and manages presets" {
+    let cam_id = make_camera_id("cam-a")
+    let adapter = FakeViscaAdapter.new([FakeViscaCamera.new(cam_id.clone(), "Camera A")])
+    let outcome = adapter.execute(cam_id.clone(), PtzIntent.MoveAbsolute(AbsoluteMove {
+        pan: 99_999, tilt: -99_999, zoom: .Some(99_999), focus: .Some(-4),
+    }))?
+    assert outcome.applied == PtzIntent.MoveAbsolute(AbsoluteMove {
+        pan: 2_448, tilt: -432, zoom: .Some(16_384), focus: .Some(0),
+    })
+    assert outcome.telemetry.position.pan == 2_448
+    assert outcome.telemetry.position.tilt == -432
+    assert outcome.telemetry.commands_accepted == 1
+    assert outcome.movement is .Completed { kind: .Absolute, .. }
+
+    let moving = adapter.execute(cam_id.clone(), PtzIntent.MoveContinuous(ContinuousMove {
+        source: .Joystick, pan: 100, tilt: -100, zoom: 10, focus: -10,
+    }))?
+    assert moving.telemetry.position.pan == 2_448
+    assert moving.movement is .Moving { kind: .Continuous, .. }
+    let stopped = adapter.execute(cam_id.clone(), PtzIntent.Stop)?
+    assert stopped.movement is .Stopped { kind: .Continuous, .. }
+
+    adapter.execute(cam_id.clone(), PtzIntent.MoveAbsolute(AbsoluteMove {
+        pan: 100, tilt: 50, zoom: .Some(1_000), focus: .Some(200),
+    }))?
+    let saved = adapter.execute(cam_id.clone(), PtzIntent.SavePreset {
+        id: PresetId.new(3), name: "Wide",
+    })?
+    assert (saved.telemetry.movement is .Stopped { .. }) || (saved.telemetry.movement is .Completed { .. })
+    adapter.execute(cam_id.clone(), PtzIntent.MoveAbsolute(AbsoluteMove {
+        pan: 0, tilt: 0, zoom: .Some(0), focus: .Some(0),
+    }))?
+    let recalled = adapter.execute(cam_id.clone(), PtzIntent.RecallPreset(PresetId.new(3)))?
+    assert recalled.telemetry.position.pan == 100
+    assert recalled.telemetry.position.tilt == 50
+    assert recalled.telemetry.position.zoom == .Some(1_000)
+    assert recalled.movement is .Completed { kind: .Preset, .. }
+    assert adapter.presets(cam_id.clone())?.len() == 1
+    assert adapter.presets(cam_id.clone())?[0].name == "Wide"
+    adapter.execute(cam_id.clone(), PtzIntent.DeletePreset(PresetId.new(3)))?
+    assert adapter.presets(cam_id.clone())?.len() == 0
+    assert (try adapter.execute(cam_id.clone(), PtzIntent.RecallPreset(PresetId.new(3)))).is_err()
+    assert (try adapter.execute(cam_id.clone(), PtzIntent.RecallPreset(PresetId.new(255)))).is_err()
+
+    let home = adapter.execute(cam_id.clone(), PtzIntent.Home)?
+    assert home.telemetry.position.pan == 0
+    assert home.telemetry.position.zoom == .Some(0)
+    assert adapter.cameras().len() == 1
+    assert adapter.telemetry(cam_id.clone())?.commands_accepted >= 8
+}
+
+test "fake adapter validates unsupported axes and recovery lifecycle" {
+    let caps = visca_camera_capabilities()
+    let limited = CameraCapabilities {
+        zoom: .None,
+        focus: .None,
+        absolute_movement: false,
+        relative_movement: false,
+        home: false,
+        ..caps
+    }
+    let cam_id = make_camera_id("limited")
+    let config = FakeViscaCamera { id: cam_id.clone(), name: "Limited", capabilities: limited, initial_position: CameraPosition.origin() }
+    let adapter = FakeViscaAdapter.new([config])
+    assert (try adapter.execute(cam_id.clone(), PtzIntent.Home)).is_err()
+    assert (try adapter.execute(cam_id.clone(), PtzIntent.MoveAbsolute(AbsoluteMove {
+        pan: 0, tilt: 0, zoom: .None, focus: .None,
+    }))).is_err()
+    assert (try adapter.execute(cam_id.clone(), PtzIntent.MoveAbsolute(AbsoluteMove {
+        pan: 0, tilt: 0, zoom: .Some(10), focus: .None,
+    }))).is_err()
+    assert (try adapter.execute(cam_id.clone(), PtzIntent.MoveRelative(RelativeMove {
+        pan: 1, tilt: 1, zoom: .None, focus: .None,
+    }))).is_err()
+    let continuous = adapter.execute(cam_id.clone(), PtzIntent.MoveContinuous(ContinuousMove {
+        source: .Mouse, pan: 1, tilt: 0, zoom: 0, focus: 0,
+    }))?
+    assert continuous.telemetry.position.zoom == .None
+    assert continuous.movement is .Moving { .. }
+
+    let disconnected = adapter.disconnect(cam_id.clone(), .Timeout)?
+    assert disconnected.connection == .Disconnected { reason: .Timeout }
+    assert disconnected.movement is .Stopped { .. }
+    assert disconnected.last_error is .Some(_)
+    assert (try adapter.execute(cam_id.clone(), PtzIntent.Stop)).is_err()
+    let recovering = adapter.begin_recovery(cam_id.clone())?
+    assert recovering.connection == .Recovering { attempt: 1 }
+    let connected = adapter.complete_recovery(cam_id.clone())?
+    assert connected.connection == .Connected { generation: 2 }
+    assert connected.last_error is .None
+    assert (try adapter.complete_recovery(cam_id.clone())).is_err()
+    assert (try adapter.telemetry(make_camera_id("missing"))).is_err()
+    assert (try adapter.begin_recovery(make_camera_id("missing"))).is_err()
+}
+
+test "speed mapping deadzone response curves and pointer vector" {
+    assert SpeedMapping.new(-0.1, .Linear).is_none()
+    assert SpeedMapping.new(1.0, .Linear).is_none()
+    assert SpeedMapping.new(std.f64.NAN, .Linear).is_none()
+    let linear = SpeedMapping.default()
+    assert linear.deadzone() == 0.0
+    assert linear.curve() == .Linear
+    assert linear.map_axis(1.0, 24) == 24
+    assert linear.map_axis(-1.0, 24) == -24
+    assert linear.map_axis(0.5, 24) == 13
+    assert linear.map_axis(-0.5, 24) == -13
+    assert linear.map_axis(0.0, 24) == 0
+    assert linear.map_axis(2.0, 24) == 24
+    assert linear.map_axis(std.f64.NAN, 24) == 0
+    assert linear.map_axis(1.0, 0) == 0
+
+    let dead = SpeedMapping.new(0.2, .Quadratic) ?? linear
+    assert dead.deadzone() == 0.2
+    assert dead.curve() == .Quadratic
+    assert dead.map_axis(0.1, 24) == 0
+    assert dead.map_axis(0.2, 24) == 0
+    assert dead.map_axis(-0.2, 24) == 0
+    assert dead.map_axis(0.6, 24) == 7
+    assert dead.map_axis(-0.6, 24) == -7
+    let cubic = SpeedMapping.new(0.0, .Cubic) ?? linear
+    assert cubic.map_axis(0.5, 9) == 2
+
+    let caps = visca_camera_capabilities()
+    let no_focus = CameraCapabilities { focus: .None, ..caps }
+    let mapped = linear.map(.Joystick, ControlVector { pan: 1.0, tilt: -1.0, zoom: 0.5, focus: 1.0 }, no_focus)
+    assert mapped.source == .Joystick
+    assert mapped.pan == 24
+    assert mapped.tilt == -20
+    assert mapped.zoom == 4
+    assert mapped.focus == 0
+
+    assert MouseDragMapping.new(0, 4).is_none()
+    assert MouseDragMapping.new(100, 0).is_none()
+    let drag = MouseDragMapping.new(100, 4) ?? MouseDragMapping { radius_px: 100, wheel_notches_full_speed: 4 }
+    let vector = drag.vector(50, -25, 2)
+    assert vector.pan == 0.5
+    assert vector.tilt == 0.25
+    assert vector.zoom == 0.5
+    assert vector.focus == 0.0
+    let clamped = drag.vector(-999, 999, -99)
+    assert clamped.pan == -1.0
+    assert clamped.tilt == -1.0
+    assert clamped.zoom == -1.0
+}
+
+test "speed mapping property always stays within speed limits" {
+    verify.property(.{ seed: 733, trials: 160 }) { mut t =>
+        let deadzone_int = t.uint_span(0, 90)
+        let deadzone = deadzone_int.to_f64() / 100.0
+        let curve = if t.pick(3) == 0 { ResponseCurve.Linear }
+            else if t.pick(2) == 0 { ResponseCurve.Quadratic }
+            else { ResponseCurve.Cubic }
+        let mapping = SpeedMapping.new(deadzone, curve) ?? SpeedMapping.default()
+        let max_speed = t.uint_span(1, 40).to_i32()
+        let raw = t.int_span(-150, 150).to_i32()
+        let value = raw.to_f64() / 100.0
+        let speed = mapping.map_axis(value, max_speed)
+        let bounded = speed >= -max_speed && speed <= max_speed
+        let magnitude = if value < 0.0 { -value } else { value }
+        let inside = magnitude <= deadzone || magnitude == 0.0
+        if inside { bounded && speed == 0 }
+        else { bounded && speed != 0 && ((value < 0.0) == (speed < 0)) }
+    }
+}
+
+test "preset virtual input registry validates sorts and switches" {
+    let inputs = PresetVirtualInputs.new()
+    let id_a = PresetVirtualInputId.new(make_camera_id("cam-a"), PresetId.new(1))
+    let id_b = PresetVirtualInputId.new(make_camera_id("cam-b"), PresetId.new(2))
+    let id_a3 = PresetVirtualInputId.new(make_camera_id("cam-a"), PresetId.new(3))
+    inputs.insert(PresetVirtualInput.new(id_b).with_name("Close").with_thumbnail("asset://thumbs/close.png").enabled(true))?
+    inputs.insert(PresetVirtualInput.new(id_a).with_name("Wide").enabled(true))?
+    inputs.insert(PresetVirtualInput.new(id_a3).with_name("Mid").enabled(true))?
+    assert inputs.len() == 3
+    let listed = inputs.list()
+    assert listed.len() == 3
+    assert listed[0].name == "Wide"
+    assert listed[1].name == "Mid"
+    assert listed[2].name == "Close"
+    let switch = inputs.switch(id_b)?
+    assert switch.camera.as_str() == "cam-b"
+    assert switch.preset == PresetId.new(2)
+    assert switch.intent() == PtzIntent.RecallPreset(PresetId.new(2))
+    inputs.set_enabled(id_a, false)?
+    assert (try inputs.switch(id_a)).is_err()
+    assert (try inputs.switch(PresetVirtualInputId.new(make_camera_id("cam-z"), PresetId.new(9)))).is_err()
+    assert (try inputs.insert(PresetVirtualInput.new(PresetVirtualInputId.new(make_camera_id("cam-a"), PresetId.new(4))))).is_err()
+    assert (try inputs.insert(PresetVirtualInput.new(PresetVirtualInputId.new(make_camera_id("cam-a"), PresetId.new(5))).with_name("Bad").with_thumbnail("bad\nthumbnail"))).is_err()
+    match inputs.remove(id_a) {
+        .Some(removed) => assert removed.name == "Wide"
+        .None => assert false
+    }
+    assert inputs.len() == 2
+}
+
+test "preset virtual input registry enforces its bound" {
+    let inputs = PresetVirtualInputs.new()
+    let preset: u16 = 0
+    while preset < 256 {
+        let id = PresetVirtualInputId.new(make_camera_id("cam"), PresetId.new(preset))
+        inputs.insert(PresetVirtualInput.new(id).with_name("Preset").enabled(true))?
+        preset += 1
+    }
+    assert inputs.len() == MAX_PRESET_VIRTUAL_INPUTS
+    let overflow = PresetVirtualInputId.new(make_camera_id("cam"), PresetId.new(999))
+    assert (try inputs.insert(PresetVirtualInput.new(overflow).with_name("Overflow"))).is_err()
+    let replacement = PresetVirtualInputId.new(make_camera_id("cam"), PresetId.new(10))
+    inputs.insert(PresetVirtualInput.new(replacement).with_name("Replaced").enabled(true))?
+}
+
+test "preset virtual input documents round trip and reject malformed input" {
+    let inputs = PresetVirtualInputs.new()
+    inputs.insert(PresetVirtualInput.new(
+        PresetVirtualInputId.new(make_camera_id("cam-a"), PresetId.new(1)),
+    ).with_name("Wide").with_thumbnail("asset://thumbs/wide.png").enabled(true))?
+    inputs.insert(PresetVirtualInput.new(
+        PresetVirtualInputId.new(make_camera_id("cam-b"), PresetId.new(2)),
+    ).with_name("Close").enabled(true))?
+    let document = inputs.to_document()
+    let parsed = PresetVirtualInputs.from_document(document.clone())?
+    assert parsed == inputs
+    let bad_version = document.replace("freemix-ptz-presets 1", "freemix-ptz-presets 2")
+    assert (try PresetVirtualInputs.from_document(bad_version)).is_err()
+    let bad_count = document.replace("count 2", "count 1")
+    assert (try PresetVirtualInputs.from_document(bad_count)).is_err()
+    let extra_count = document.replace("count 2", "count 3")
+    assert (try PresetVirtualInputs.from_document(extra_count)).is_err()
+    let bad_line = document.replace("preset x", "preset")
+    assert (try PresetVirtualInputs.from_document(bad_line)).is_err()
+    let trailing = "count 2 "
+    let spaced = document.replace("count 2", trailing)
+    assert (try PresetVirtualInputs.from_document(spaced)).is_err()
+    assert (try PresetVirtualInputs.from_document("${document}extra\n")).is_err()
+    assert (try PresetVirtualInputs.from_document("")).is_err()
+    assert (try PresetVirtualInputs.from_document("freemix-ptz-presets 1\n")).is_err()
+}
+
+test "preset virtual inputs document property round trips" {
+    verify.property(.{ seed: 811, trials: 80 }) { mut t =>
+        let inputs = PresetVirtualInputs.new()
+        let count = t.uint_span(1, 6)
+        let i: u64 = 0
+        while i < count {
+            let camera = if t.pick(2) == 0 { "cam-a" } else { "cam-b" }
+            let preset = t.uint_span(0, 20).to_u16()
+            let id = PresetVirtualInputId.new(make_camera_id(camera), PresetId.new(preset))
+            let name_len = t.uint_span(1, 10)
+            let name = ""
+            let j: u64 = 0
+            while j < name_len {
+                name.push(std.text.from_scalar(97u32 + t.uint_span(0, 25).to_u32()))
+                j += 1
+            }
+            let entry = PresetVirtualInput.new(id).with_name(name).enabled(t.bool())
+            let thumb_input: PresetVirtualInput = if t.bool() {
+                entry.with_thumbnail("asset://t/${t.uint_span(0, 999)}")
+            } else {
+                entry
+            }
+            let inserted: Result<(), PresetVirtualInputError> = try inputs.insert(thumb_input)
+            match inserted { .Ok(_) => {}, .Err(_) => {} }
+            i += 1
+        }
+        let document = inputs.to_document()
+        let parsed: Result<PresetVirtualInputs, PresetVirtualInputDocumentError> = try PresetVirtualInputs.from_document(document)
+        match parsed {
+            .Ok(restored) => restored == inputs
+            .Err(_) => false
+        }
+    }
+}
+
+test "enabled preset virtual input switches its camera preset" {
+    let cam_id = make_camera_id("cam-a")
+    let adapter = FakeViscaAdapter.new([FakeViscaCamera.new(cam_id.clone(), "Cam")])
+    adapter.execute(cam_id.clone(), PtzIntent.SavePreset { id: PresetId.new(3), name: "Wide" })?
+    let inputs = PresetVirtualInputs.new()
+    let id = PresetVirtualInputId.new(cam_id.clone(), PresetId.new(3))
+    inputs.insert(PresetVirtualInput.new(id).with_name("Wide").enabled(true))?
+    let outcome = adapter.switch_preset_input(inputs, id)?
+    assert outcome.applied == PtzIntent.RecallPreset(PresetId.new(3))
+    inputs.set_enabled(id, false)?
+    let refused: Result<CommandOutcome, PresetSwitchError> = try adapter.switch_preset_input(inputs, id)
+    assert refused.is_err()
+
+    let inputs2 = PresetVirtualInputs.new()
+    let missing_id = PresetVirtualInputId.new(cam_id, PresetId.new(9))
+    inputs2.insert(PresetVirtualInput.new(missing_id).with_name("Missing").enabled(true))?
+    let missing: Result<CommandOutcome, PresetSwitchError> = try adapter.switch_preset_input(inputs2, missing_id)
+    match missing {
+        .Err(.Adapter(AdapterError.PresetNotFound(_))) => {}
+        _ => assert false
+    }
+}

@@ -1,0 +1,177 @@
+namespace freemix.render
+
+test "normalize image URI accepts bounded http(s) and asset references" {
+    assert normalize_image_uri("HTTPS://Example.TEST/logo.png#frag") == Option.Some("https://example.test/logo.png")
+    assert normalize_image_uri("http://example.test") == Option.Some("http://example.test/")
+    assert normalize_image_uri("HtTp://Example.TEST/Path") == Option.Some("http://example.test/Path")
+    assert normalize_image_uri("http://example.test:8080/a/b?x=1") == Option.Some("http://example.test:8080/a/b?x=1")
+    assert normalize_image_uri("asset://images/logo.png") == Option.Some("asset://images/logo.png")
+    assert normalize_image_uri("asset://../escape.png") == Option.None
+    assert normalize_image_uri("asset://images//logo.png") == Option.None
+    assert normalize_image_uri("ftp://example.test/logo.png") == Option.None
+    assert normalize_image_uri("/relative/logo.png") == Option.None
+    assert normalize_image_uri("https://user@example.test/logo.png") == Option.None
+    assert normalize_image_uri("https://example.test/a/../b.png") == Option.None
+    assert normalize_image_uri("https://example.test/a b.png") == Option.None
+    assert normalize_image_uri("https://example.test:99999/logo.png") == Option.None
+    let too_long = std.text.repeat("a", 2048u64)
+    assert normalize_image_uri(too_long) == Option.None
+}
+
+test "positive cache enforces entry/byte budgets with LRU eviction and rejects oversize" {
+    let cache = TitleImageCache.new().with_limits(2u64, 8u64, 1_000u64).with_entry_ttl(0u64)
+    assert cache.insert("u1".clone(), [1u8, 1, 1, 1].to_vec(), 0u64)
+    assert cache.insert("u2".clone(), [2u8, 2, 2, 2].to_vec(), 10u64)
+    assert cache.entry_count() == 2u64 && cache.total_bytes() == 8u64
+    assert cache.lookup("u1".clone(), 20u64) is .Hit(_)
+    let hit_bytes = match cache.lookup("u1".clone(), 25u64) {
+        .Hit(bytes) => bytes
+        _ => [0u8].to_vec()
+    }
+    assert hit_bytes.len() == 4u64
+    // Inserting u3 exceeds the byte budget: LRU u2 is evicted (u1 was hit).
+    assert cache.insert("u3".clone(), [3u8, 3, 3, 3].to_vec(), 30u64)
+    assert cache.entry_count() == 2u64 && cache.total_bytes() == 8u64
+    assert cache.lookup("u2".clone(), 35u64) is .Miss
+    assert cache.lookup("u1".clone(), 36u64) is .Hit(_)
+    assert cache.lookup("u3".clone(), 37u64) is .Hit(_)
+    assert cache.evictions == 1u64
+    // Entry budget evicts independently of bytes.
+    let cache2 = TitleImageCache.new().with_limits(1u64, 100u64, 100u64)
+    assert cache2.insert("a".clone(), [1u8].to_vec(), 0u64)
+    assert cache2.insert("b".clone(), [2u8].to_vec(), 1u64)
+    assert cache2.entry_count() == 1u64 && cache2.evictions == 1u64
+    assert cache2.lookup("a".clone(), 2u64) is .Miss
+    assert cache2.lookup("b".clone(), 2u64) is .Hit(_)
+    // Oversize payloads are rejected and counted.
+    let cache3 = TitleImageCache.new().with_limits(4u64, 5u64, 100u64)
+    assert !cache3.insert("big".clone(), [0u8, 0, 0, 0, 0, 0].to_vec(), 0u64)
+    assert cache3.entry_count() == 0u64 && cache3.rejected_large == 1u64
+}
+
+test "positive cache entry TTL expires cleanly" {
+    let cache = TitleImageCache.new().with_limits(4u64, 100u64, 100u64).with_entry_ttl(100u64)
+    assert cache.insert("x".clone(), [7u8].to_vec(), 100u64)
+    assert cache.lookup("x".clone(), 150u64) is .Hit(_)
+    assert cache.lookup("x".clone(), 200u64) is .Miss
+    assert cache.entry_count() == 0u64 && cache.expired_entries == 1u64
+}
+
+test "negative cache TTL prevents refetch storm during outage" {
+    let url = "https://outage.test/logo.png"
+    let entries: Vec<FetchedImage> = []
+    provide { ImageFetcher.Memory(entries) } {
+        let cache = TitleImageCache.new().with_limits(4u64, 100u64, 1_000u64)
+        let first = resolve_title_image(mut cache, url.clone(), 0u64)
+        assert first is .Failed { retry_after_ms: 1_000u64 }
+        assert ImageFetcher.attempts(url.clone()) == 1u64
+        assert cache.fetch_calls == 1u64 && cache.failure_count() == 1u64
+        // Every frame during the TTL is served from the negative cache without
+        // touching the fetcher.
+        let frame: u64 = 1u64
+        while frame < 20u64 {
+            let now_ms = frame * 50u64
+            let outcome = resolve_title_image(mut cache, url.clone(), now_ms)
+            assert outcome is .Backoff { .. }
+            frame += 1u64
+        }
+        assert ImageFetcher.attempts(url.clone()) == 1u64
+        assert cache.fetch_calls == 1u64 && cache.negative_hits == 19u64
+        // After the TTL expires one more fetch is attempted, then suppressed
+        // for another TTL window.
+        let retried = resolve_title_image(mut cache, url.clone(), 1_100u64)
+        assert retried is .Failed { .. }
+        assert ImageFetcher.attempts(url.clone()) == 2u64
+        let again = resolve_title_image(mut cache, url.clone(), 1_200u64)
+        assert again is .Backoff { .. }
+        assert ImageFetcher.attempts(url.clone()) == 2u64
+        assert cache.negative_retry_after(url.clone(), 1_200u64) is .Some(900u64)
+        assert cache.negative_retry_after(url.clone(), 2_100u64) is .None
+    }
+}
+
+test "cache-first fetch serves positives once and suppresses refetch until invalidated" {
+    let url = "https://cdn.test/logo.png"
+    let entries: Vec<FetchedImage> = [FetchedImage.new(url.clone(), [9u8, 8, 7, 6].to_vec())].to_vec()
+    provide { ImageFetcher.Memory(entries) } {
+        let cache = TitleImageCache.new()
+        let first = resolve_title_image(mut cache, url.clone(), 0u64)
+        assert first is .Fetched { .. }
+        let second = resolve_title_image(mut cache, url.clone(), 1_000u64)
+        assert second is .Cached { .. }
+        assert ImageFetcher.attempts(url.clone()) == 1u64
+        assert cache.fetch_calls == 1u64 && cache.hits == 1u64
+        assert cache.invalidate(url.clone())
+        let third = resolve_title_image(mut cache, url.clone(), 2_000u64)
+        assert third is .Fetched { .. }
+        assert ImageFetcher.attempts(url.clone()) == 2u64
+    }
+}
+
+test "prefetch_title_images warms remote fields once and reports local fields skipped" {
+    let remote = "https://cdn.test/title.png"
+    let entries: Vec<FetchedImage> = [FetchedImage.new(remote.clone(), [1u8, 2, 3, 4].to_vec())].to_vec()
+    let template = freemix.titles.TitleTemplate.new(
+        freemix.titles.TemplateId.new(11u64),
+        "Logo",
+        8u32,
+        8u32,
+        freemix.titles.COLOR_TRANSPARENT,
+    )
+    template.fields.push(freemix.titles.FieldDefinition.new(
+        freemix.titles.FieldId.new(1u64),
+        "remote",
+        freemix.titles.FieldValue.Image(remote.clone()),
+    ))
+    template.fields.push(freemix.titles.FieldDefinition.new(
+        freemix.titles.FieldId.new(2u64),
+        "local",
+        freemix.titles.FieldValue.Image("asset://images/local.png".clone()),
+    ))
+    template.fields.push(freemix.titles.FieldDefinition.new(
+        freemix.titles.FieldId.new(3u64),
+        "caption",
+        freemix.titles.FieldValue.Text("hello".clone()),
+    ))
+    let scene = template.instantiate(freemix.titles.TitleId.new(1u64))?
+    provide { ImageFetcher.Memory(entries) } {
+        let cache = TitleImageCache.new()
+        let report = prefetch_title_images(mut cache, scene.clone(), 0u64)
+        assert report.fetched == 1u64 && report.skipped == 1u64
+        assert report.entries.len() == 2u64
+        assert ImageFetcher.attempts(remote.clone()) == 1u64
+        let cached = prefetch_title_images(mut cache, scene.clone(), 100u64)
+        assert cached.cached == 1u64 && cached.fetched == 0u64
+        assert ImageFetcher.attempts(remote.clone()) == 1u64
+    }
+}
+
+test "decode_title_image decodes PNG and premultiplies straight RGBA" {
+    let frame = freemix.video.FrameBuffer.packed(2u32, 2u32)?
+    frame.set_pixel(0u32, 0u32, freemix.video.Rgba8.new(200u8, 100u8, 50u8, 128u8))
+    frame.set_pixel(1u32, 0u32, freemix.video.Rgba8.new(10u8, 20u8, 30u8, 255u8))
+    let png = freemix.video.png_encode_rgba8(frame)?
+    let decoded = match decode_title_image(png) {
+        .Some(img) => img
+        .None => return
+    }
+    assert decoded.width == 2u32 && decoded.height == 2u32
+    assert decoded.pixels.len() == 16u64
+    assert decoded.pixels[0] == 100u8 && decoded.pixels[1] == 50u8 && decoded.pixels[2] == 25u8 && decoded.pixels[3] == 128u8
+    assert decoded.pixels[4] == 10u8 && decoded.pixels[7] == 255u8
+    assert decode_title_image([0u8, 1, 2, 3].to_vec()) is .None
+}
+
+test "property: cache never exceeds entry or byte budget" (seed: u64, mut t: std.Tape) {
+    let max_entries = t.uint_span(1u64, 8u64)
+    let max_bytes = t.uint_span(1u64, 40u64)
+    let cache = TitleImageCache.new().with_limits(max_entries, max_bytes, 1_000u64)
+    for step in 0..40u64 {
+        let key = "u${t.uint_span(0u64, 12u64)}"
+        let len = t.uint_span(0u64, 12u64)
+        let bytes = Vec.filled(len, 7u8)
+        let _ = cache.insert(key, bytes, step * 10u64)
+        assert cache.entry_count() <= max_entries
+        assert cache.total_bytes() <= max_bytes
+    }
+}

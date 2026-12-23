@@ -1,0 +1,708 @@
+/// Pending command queue, receipt reconciliation, optimistic overlays, and
+/// shared undo/redo history presentation.
+namespace freemix.ui
+
+pub const COMMAND_QUEUE_CAPACITY: u64 = 128
+
+/// A command's position in the client-side lifecycle.
+@derive(Copy, Eq, Hash, Show)
+pub enum CommandPhase {
+    Empty,
+    Queued,
+    InFlight,
+    AwaitingEvent { accepted_revision: u64 },
+    Accepted,
+    Rejected,
+    TimedOut,
+}
+
+/// A local change displayed while its command is outstanding.
+@derive(Copy, Eq, Show)
+pub enum OptimisticChange {
+    DesiredSwitcher { program: freemix.types.InputId, preview: freemix.types.InputId }
+    DesiredProgram(freemix.types.InputId)
+    DesiredPreview(freemix.types.InputId)
+    DesiredFadeToBlack { target_active: bool }
+    OverlayActive {
+        channel: u8,
+        source: Option<freemix.types.InputId>,
+        active: bool,
+    }
+}
+
+/// One tracked command.
+@derive(Eq, Show)
+pub struct CommandEntry {
+    pub id: str,
+    pub idempotency_key: str,
+    pub token: str,
+    pub payload: freemix.protocol.CommandPayload,
+    pub expected_revision: Option<u64>,
+    pub deadline_ms: Option<u64>,
+    pub phase: CommandPhase,
+    pub optimistic: Option<OptimisticChange>,
+    pub attempts: u32,
+}
+
+/// A tracked command request ready to send.
+@derive(Eq, Show)
+pub struct PendingCommandView {
+    pub id: str,
+    pub token: str,
+    pub phase: CommandPhase,
+    pub optimistic: Option<OptimisticChange>,
+}
+
+/// Why the tracker refused a command.
+@derive(Copy, Eq, Show)
+pub enum CommandQueueError {
+    QueueFull,
+    DuplicateId,
+    DuplicateIdempotencyKey,
+    InvalidCommand,
+}
+
+@derive(Eq, Show)
+pub struct RejectedCommandRecord {
+    pub id: str,
+    pub code: str,
+    pub message: str,
+    pub current_revision: u64,
+    pub retryable: bool,
+    pub reason: Option<freemix.protocol.RefusalCode>,
+}
+
+/// Outcome of folding one command result into the tracker.
+@derive(Eq, Show)
+pub enum CommandReconcileOutcome {
+    Accepted {
+        id: str,
+        revision: u64,
+        awaiting_event: bool,
+    },
+    Rejected {
+        record: RejectedCommandRecord,
+        rolled_back: Option<OptimisticChange>,
+    },
+    DuplicateIgnored { id: str }
+    Unknown { id: str }
+}
+
+/// A command that timed out while awaiting its receipt or event.
+@derive(Eq, Show)
+pub struct CommandTimeout {
+    pub id: str,
+    pub rolled_back: Option<OptimisticChange>,
+    pub retryable: bool,
+}
+
+/// Bounded command tracker with duplicate protection and optimistic edit
+/// rollback.
+@derive(Eq, Show)
+pub struct CommandTracker {
+    pub entries: Vec<CommandEntry>,
+    pub next_id: u64,
+    pub capacity: u64,
+    pub known_revision: u64,
+    pub last_rejection: Option<RejectedCommandRecord>,
+    pub last_retryable: Option<freemix.protocol.CommandMessage>,
+    pub recently_reconciled: Vec<str>,
+}
+
+pub fn CommandTracker.new(capacity: u64) -> CommandTracker {
+    CommandTracker {
+        entries: [],
+        next_id: 0,
+        capacity: if capacity == 0 { 1 } else { capacity },
+        known_revision: 0,
+        last_rejection: .None,
+        last_retryable: .None,
+        recently_reconciled: [],
+    }
+}
+
+/// Builds a full wire command envelope at the current protocol version.
+pub fn build_command(
+    payload: freemix.protocol.CommandPayload,
+    next_id: u64,
+    idempotency_seed: u64,
+) -> freemix.protocol.CommandMessage {
+    freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        id: "cmd-${next_id}",
+        idempotency_key: "cmd-${next_id}-${idempotency_seed}",
+        expected_revision: .None,
+        deadline_ms: .None,
+        payload: payload.clone(),
+    }
+}
+
+fn tracker_find_active(tracker: CommandTracker, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < tracker.entries.len() {
+        if tracker.entries[i].id == id {
+            match tracker.entries[i].phase {
+                .Queued | .InFlight | .AwaitingEvent { .. } => return .Some(i),
+                _ => {}
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn tracker_remember_reconciled(tracker: CommandTracker, id: str) -> CommandTracker {
+    let base = tracker.clone()
+    let recent: Vec<str> = Vec.with_capacity(tracker.recently_reconciled.len() + 1)
+    for existing in tracker.recently_reconciled.clone() {
+        if existing != id {
+            recent.push(existing.clone())
+        }
+    }
+    recent.push(id.clone())
+    while recent.len() > 64 {
+        let _ = std.Vec.try_remove(mut recent, 0u64)
+    }
+    CommandTracker { recently_reconciled: recent, ..base }
+}
+
+fn tracker_in_recent(tracker: CommandTracker, id: str) -> bool {
+    for existing in tracker.recently_reconciled {
+        if existing == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Registers an already-built command.
+pub fn CommandTracker.track(
+    tracker: CommandTracker,
+    command: freemix.protocol.CommandMessage,
+    optimistic: Option<OptimisticChange>,
+) -> Result<CommandTracker, CommandQueueError> {
+    if tracker_find_active(tracker.clone(), command.id.clone()) is .Some(_) {
+        return Result.Err(CommandQueueError.DuplicateId)
+    }
+    for entry in tracker.entries {
+        if entry.idempotency_key == command.idempotency_key {
+            match entry.phase {
+                .Queued | .InFlight | .AwaitingEvent { .. } => return Result.Err(CommandQueueError.DuplicateIdempotencyKey),
+                _ => {}
+            }
+        }
+    }
+    if tracker.entries.len() >= tracker.capacity {
+        return Result.Err(CommandQueueError.QueueFull)
+    }
+    let valid = try {
+        let _ = freemix.protocol.CommandMessage.validate(command.clone())?
+        true
+    } catch {
+        _ => false
+    }
+    if !valid {
+        return Result.Err(CommandQueueError.InvalidCommand)
+    }
+    let token = freemix.protocol.CommandPayload.token(command.payload.clone())
+    let entries: Vec<CommandEntry> = Vec.with_capacity(tracker.entries.len() + 1)
+    for entry in tracker.entries {
+        entries.push(entry.clone())
+    }
+    entries.push(CommandEntry {
+        id: command.id.clone(),
+        idempotency_key: command.idempotency_key.clone(),
+        token,
+        payload: command.payload.clone(),
+        expected_revision: command.expected_revision,
+        deadline_ms: command.deadline_ms,
+        phase: .Queued,
+        optimistic,
+        attempts: 0,
+    })
+    let tracked = CommandTracker {
+        entries,
+        next_id: tracker.next_id,
+        capacity: tracker.capacity,
+        known_revision: tracker.known_revision,
+        last_rejection: tracker.last_rejection.clone(),
+        last_retryable: tracker.last_retryable.clone(),
+        recently_reconciled: tracker.recently_reconciled.clone(),
+    }
+    Result.Ok(tracked)
+}
+
+/// Builds and registers a command for `payload`, assigning the next id.
+pub fn CommandTracker.queue(
+    tracker: CommandTracker,
+    payload: freemix.protocol.CommandPayload,
+    optimistic: Option<OptimisticChange>,
+) -> Result<(CommandTracker, freemix.protocol.CommandMessage), CommandQueueError> {
+    let id = tracker.next_id + 1
+    let command = build_command(payload, id, id)
+    let next = CommandTracker.track(tracker, command.clone(), optimistic)?
+    Result.Ok((CommandTracker { next_id: id, ..next }, command))
+}
+
+/// Transitions the oldest queued command to in-flight and returns its wire
+/// envelope. Retries reuse the same id and idempotency key.
+pub fn CommandTracker.send_next(tracker: CommandTracker) -> (CommandTracker, Option<freemix.protocol.CommandMessage>) {
+    let base = tracker.clone()
+    let found = false
+    let index: u64 = 0
+    let i: u64 = 0
+    while i < tracker.entries.len() {
+        if !found {
+            match tracker.entries[i].phase {
+                .Queued => {
+                    found = true
+                    index = i
+                }
+                _ => {}
+            }
+        }
+        i += 1
+    }
+    if !found {
+        return (tracker.clone(), Option.None)
+    }
+    let entry = tracker.entries[index].clone()
+    let entries: Vec<CommandEntry> = Vec.with_capacity(tracker.entries.len())
+    let j: u64 = 0
+    while j < tracker.entries.len() {
+        let current = tracker.entries[j].clone()
+        if j == index {
+            entries.push(CommandEntry {
+                phase: .InFlight,
+                attempts: current.attempts + 1,
+                ..current
+            })
+        } else {
+            entries.push(current)
+        }
+        j += 1
+    }
+    let message = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        id: entry.id.clone(),
+        idempotency_key: entry.idempotency_key.clone(),
+        expected_revision: entry.expected_revision,
+        deadline_ms: entry.deadline_ms,
+        payload: entry.payload.clone(),
+    }
+    let updated = CommandTracker { entries, ..base }
+    (updated, Option.Some(message))
+}
+
+/// Removes `index` and remembers the id as reconciled.
+fn tracker_remove_at(tracker: CommandTracker, index: u64, moved_to_recent: bool) -> CommandTracker {
+    let base = tracker.clone()
+    let removed = tracker.entries[index].clone()
+    let entries: Vec<CommandEntry> = Vec.with_capacity(tracker.entries.len() - 1)
+    let i: u64 = 0
+    while i < tracker.entries.len() {
+        if i != index {
+            entries.push(tracker.entries[i].clone())
+        }
+        i += 1
+    }
+    let next = CommandTracker { entries, ..base }
+    if moved_to_recent {
+        tracker_remember_reconciled(next, removed.id.clone())
+    } else {
+        next
+    }
+}
+
+/// Applies one command receipt by id. Accepted optimistic state remains
+/// displayed until the durable event revision is applied; rejection rolls it
+/// back immediately.
+pub fn CommandTracker.apply_result(
+    tracker: CommandTracker,
+    result: freemix.protocol.CommandResult,
+) -> (CommandTracker, CommandReconcileOutcome) {
+    match result {
+        .Accepted { id, revision, .. } => {
+            match tracker_find_active(tracker.clone(), id.clone()) {
+                .None => {
+                    if tracker_in_recent(tracker.clone(), id.clone()) {
+                        (tracker.clone(), CommandReconcileOutcome.DuplicateIgnored { id: id.clone() })
+                    } else {
+                        (tracker.clone(), CommandReconcileOutcome.Unknown { id: id.clone() })
+                    }
+                }
+                .Some(index) => {
+                    let base = tracker.clone()
+                    if tracker.known_revision >= revision {
+                        let next = tracker_remove_at(tracker.clone(), index, true)
+                        (
+                            next,
+                            CommandReconcileOutcome.Accepted { id: id.clone(), revision, awaiting_event: false },
+                        )
+                    } else {
+                        let entries: Vec<CommandEntry> = Vec.with_capacity(tracker.entries.len())
+                        let i: u64 = 0
+                        while i < tracker.entries.len() {
+                            let current = tracker.entries[i].clone()
+                            if i == index {
+                                entries.push(CommandEntry {
+                                    phase: .AwaitingEvent { accepted_revision: revision },
+                                    ..current
+                                })
+                            } else {
+                                entries.push(current)
+                            }
+                            i += 1
+                        }
+                        let updated = CommandTracker { entries, ..base }
+                        (
+                            updated,
+                            CommandReconcileOutcome.Accepted { id: id.clone(), revision, awaiting_event: true },
+                        )
+                    }
+                }
+            }
+        }
+        .Rejected {
+            id,
+            code,
+            message,
+            fields,
+            current_revision,
+            retryable,
+            reason,
+        } => {
+            match tracker_find_active(tracker.clone(), id.clone()) {
+                .None => {
+                    if tracker_in_recent(tracker.clone(), id.clone()) {
+                        (tracker.clone(), CommandReconcileOutcome.DuplicateIgnored { id: id.clone() })
+                    } else {
+                        (tracker.clone(), CommandReconcileOutcome.Unknown { id: id.clone() })
+                    }
+                }
+                .Some(index) => {
+                    let removed = tracker.entries[index].clone()
+                    let rolled_back = removed.optimistic
+                    let record = RejectedCommandRecord {
+                        id: id.clone(),
+                        code: code.clone(),
+                        message: message.clone(),
+                        current_revision,
+                        retryable,
+                        reason,
+                    }
+                    let next = tracker_remove_at(tracker.clone(), index, true)
+                    let retryable_msg: Option<freemix.protocol.CommandMessage> = if retryable {
+                        .Some(freemix.protocol.CommandMessage {
+                            protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+                            id: removed.id.clone(),
+                            idempotency_key: removed.idempotency_key.clone(),
+                            expected_revision: removed.expected_revision,
+                            deadline_ms: removed.deadline_ms,
+                            payload: removed.payload.clone(),
+                        })
+                    } else {
+                        .None
+                    }
+                    let next = CommandTracker {
+                        last_rejection: Option.Some(record.clone()),
+                        last_retryable: retryable_msg,
+                        ..next.clone()
+                    }
+                    (
+                        next,
+                        CommandReconcileOutcome.Rejected { record, rolled_back },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Fails in-flight/awaiting commands whose deadline passed. Returns the
+/// rolled-back optimistic changes and leaves the payloads retryable because a
+/// timed-out command may have applied on the server.
+pub fn CommandTracker.tick_timeouts(
+    tracker: CommandTracker,
+    now_ms: u64,
+) -> (CommandTracker, Vec<CommandTimeout>) {
+    let base = tracker.clone()
+    let kept: Vec<CommandEntry> = Vec.with_capacity(tracker.entries.len())
+    let timeouts: Vec<CommandTimeout> = []
+    let last_retryable: Option<freemix.protocol.CommandMessage> = tracker.last_retryable.clone()
+    let i: u64 = 0
+    while i < tracker.entries.len() {
+        let entry = tracker.entries[i].clone()
+        let expired = match entry.deadline_ms {
+            .Some(deadline) => now_ms > deadline,
+            .None => false,
+        }
+        let active = match entry.phase {
+            .InFlight | .AwaitingEvent { .. } => true,
+            _ => false,
+        }
+        if expired && active {
+            timeouts.push(CommandTimeout {
+                id: entry.id.clone(),
+                rolled_back: entry.optimistic,
+                retryable: true,
+            })
+            last_retryable = Option.Some(freemix.protocol.CommandMessage {
+                protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+                id: entry.id.clone(),
+                idempotency_key: entry.idempotency_key.clone(),
+                expected_revision: entry.expected_revision,
+                deadline_ms: entry.deadline_ms,
+                payload: entry.payload.clone(),
+            })
+        } else {
+            kept.push(entry.clone())
+        }
+        i += 1
+    }
+    let updated = CommandTracker { entries: kept, last_retryable, ..base }
+    (updated, timeouts)
+}
+
+/// Advances the durable revision and completes accepted commands whose
+/// ordered event has now been applied.
+pub fn CommandTracker.reconcile_revision(tracker: CommandTracker, revision: u64) -> (CommandTracker, Vec<str>) {
+    let base = tracker.clone()
+    let known = if revision > tracker.known_revision { revision } else { tracker.known_revision }
+    let kept: Vec<CommandEntry> = Vec.with_capacity(tracker.entries.len())
+    let reconciled: Vec<str> = []
+    for entry in tracker.entries.clone() {
+        let done = match entry.phase {
+            .AwaitingEvent { accepted_revision } => accepted_revision <= revision,
+            _ => false,
+        }
+        if done {
+            reconciled.push(entry.id.clone())
+        } else {
+            kept.push(entry.clone())
+        }
+    }
+    let next = CommandTracker { entries: kept, known_revision: known, ..base }
+    let remembered = next
+    for id in reconciled.clone() {
+        remembered = tracker_remember_reconciled(remembered, id.clone())
+    }
+    (remembered, reconciled)
+}
+
+/// Retries the last retryable command with a fresh id and the same
+/// idempotency key. Returns none when nothing is retryable or the queue is
+/// full.
+pub fn CommandTracker.retry_last(tracker: CommandTracker) -> (CommandTracker, Option<freemix.protocol.CommandMessage>) {
+    let pending = match tracker.last_retryable {
+        .Some(msg) => msg,
+        .None => return (tracker.clone(), Option.None),
+    }
+    let id = tracker.next_id + 1
+    let message = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        id: "cmd-${id}",
+        idempotency_key: pending.idempotency_key.clone(),
+        expected_revision: pending.expected_revision,
+        deadline_ms: pending.deadline_ms,
+        payload: pending.payload.clone(),
+    }
+    match CommandTracker.track(tracker.clone(), message.clone(), .None) {
+        .Ok(next) => (CommandTracker { next_id: id, ..next }, Option.Some(message)),
+        .Err(_) => (tracker.clone(), Option.None),
+    }
+}
+
+/// Discards all outstanding commands, returning their optimistic changes for
+/// the caller to drop (used on disconnect / identity change).
+pub fn CommandTracker.clear_all(tracker: CommandTracker) -> (CommandTracker, Vec<OptimisticChange>) {
+    let rolled: Vec<OptimisticChange> = []
+    for entry in tracker.entries.clone() {
+        match entry.optimistic {
+            .Some(change) => rolled.push(change),
+            .None => {}
+        }
+    }
+    let base = tracker.clone()
+    (CommandTracker {
+        entries: [],
+        ..base
+    }, rolled)
+}
+
+/// Every outstanding command ID; used by invariant checks.
+pub fn CommandTracker.active_ids(tracker: CommandTracker) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in tracker.entries.clone() {
+        match entry.phase {
+            .Queued | .InFlight | .AwaitingEvent { .. } => out.push(entry.id.clone()),
+            _ => {}
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Undo / redo history presentation
+// ---------------------------------------------------------------------------
+
+pub const UNDO_SHORTCUT: str = "Ctrl+Z"
+pub const REDO_SHORTCUT: str = "Ctrl+Shift+Z"
+
+pub const PROJECT_LOCKED_REASON: str = "the project is locked against edits"
+pub const INPUT_LOCKED_REASON: str = "this input is locked against edits"
+pub const NOTHING_TO_UNDO_REASON: str = "there is no project edit to undo; only edits made since the server opened the show can be undone"
+pub const NOTHING_TO_REDO_REASON: str = "there is no project edit to redo"
+
+@derive(Copy, Eq, Show)
+pub enum HistoryVerb {
+    Undo,
+    Redo,
+}
+
+/// Availability of one history action.
+@derive(Eq, Show)
+pub struct HistoryActionAvailability {
+    pub expected_edit: Option<u64>,
+    pub reason: str,
+    pub locked: bool,
+    pub depth: u16,
+}
+
+pub fn HistoryActionAvailability.enabled(action: HistoryActionAvailability) -> bool {
+    action.expected_edit is .Some(_)
+}
+
+pub fn history_action_menu_label(action: HistoryActionAvailability, verb: HistoryVerb) -> str {
+    match action.expected_edit {
+        .Some(edit) => match verb {
+            .Undo => "Undo edit ${edit}",
+            .Redo => "Redo edit ${edit}",
+        },
+        .None => match verb {
+            .Undo => "Undo",
+            .Redo => "Redo",
+        },
+    }
+}
+
+@derive(Eq, Show)
+pub struct EditHistoryAvailability {
+    pub undo: HistoryActionAvailability,
+    pub redo: HistoryActionAvailability,
+}
+
+/// Computes Undo/Redo availability in the order an operator fixes it:
+/// connection, synchronized state, `edit_project` permission, project lock,
+/// then empty history.
+pub fn edit_history_availability(
+    gate: ControlGate,
+    project_locked: bool,
+    history: freemix.protocol.EditHistoryStatus,
+) -> EditHistoryAvailability {
+    let refusal = gate.control_refusal(.EditProject)
+    let blocked_reason: Option<str> = match refusal {
+        .Some(r) => Option.Some(switching_refusal_text(r))
+        .None => if project_locked { Option.Some(PROJECT_LOCKED_REASON.clone()) } else { Option.None }
+    }
+    let blocked_locked = refusal is .None && project_locked
+    let undo_edit = history.next_undo
+    let redo_edit = history.next_redo
+    let undo = match blocked_reason {
+        .Some(reason) => HistoryActionAvailability {
+            expected_edit: Option.None,
+            reason: reason.clone(),
+            locked: blocked_locked,
+            depth: history.undo_depth,
+        },
+        .None => match undo_edit {
+            .Some(edit) => HistoryActionAvailability {
+                expected_edit: .Some(edit),
+                reason: "",
+                locked: false,
+                depth: history.undo_depth,
+            },
+            .None => HistoryActionAvailability {
+                expected_edit: .None,
+                reason: NOTHING_TO_UNDO_REASON,
+                locked: false,
+                depth: history.undo_depth,
+            },
+        },
+    }
+    let redo = match blocked_reason {
+        .Some(reason) => HistoryActionAvailability {
+            expected_edit: Option.None,
+            reason: reason.clone(),
+            locked: blocked_locked,
+            depth: history.redo_depth,
+        },
+        .None => match redo_edit {
+            .Some(edit) => HistoryActionAvailability {
+                expected_edit: .Some(edit),
+                reason: "",
+                locked: false,
+                depth: history.redo_depth,
+            },
+            .None => HistoryActionAvailability {
+                expected_edit: .None,
+                reason: NOTHING_TO_REDO_REASON,
+                locked: false,
+                depth: history.redo_depth,
+            },
+        },
+    }
+    EditHistoryAvailability { undo, redo }
+}
+
+/// The top-bar padlock: current lock state and whether it toggles now.
+@derive(Eq, Show)
+pub struct PadlockToggle {
+    pub locked: bool,
+    pub enabled: bool,
+    pub reason: str,
+}
+
+pub fn padlock_toggle(gate: ControlGate, project_locked: bool) -> PadlockToggle {
+    match gate.control_refusal(.EditProject) {
+        .Some(refusal) => PadlockToggle {
+            locked: project_locked,
+            enabled: false,
+            reason: switching_refusal_text(refusal),
+        },
+        .None => PadlockToggle { locked: project_locked, enabled: true, reason: "" },
+    }
+}
+
+pub fn PadlockToggle.label(toggle: PadlockToggle) -> str {
+    if toggle.locked { "Locked" } else { "Unlocked" }
+}
+
+pub fn PadlockToggle.menu_label(toggle: PadlockToggle) -> str {
+    if toggle.locked { "Unlock edits" } else { "Lock edits" }
+}
+
+/// Console-wide padlock facts that badge editable controls.
+@derive(Copy, Eq, Show)
+pub struct EditLockSummary {
+    pub project: bool,
+    pub locked_inputs: u64,
+}
+
+pub fn EditLockSummary.any(summary: EditLockSummary) -> bool {
+    summary.project || summary.locked_inputs > 0
+}
+
+pub fn EditLockSummary.bank_chip(summary: EditLockSummary) -> Option<str> {
+    if summary.project {
+        .Some("EDITS LOCKED")
+    } else if summary.locked_inputs > 0 {
+        .Some("${summary.locked_inputs} INPUTS LOCKED")
+    } else {
+        .None
+    }
+}
+
+pub fn edit_lock_summary_from_protocol(status: freemix.protocol.EditLockStatus) -> EditLockSummary {
+    EditLockSummary { project: status.project, locked_inputs: status.inputs.len() }
+}

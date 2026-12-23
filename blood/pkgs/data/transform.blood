@@ -1,0 +1,561 @@
+namespace freemix.data
+
+/// Selects an input used by a transform.
+@derive(Eq, Show)
+pub enum ValueSelector {
+    Current
+    Path(DataPath)
+    Literal(DataValue)
+}
+
+/// A typed, deterministic mapping transform.
+@derive(Eq, Show)
+pub enum Transform {
+    Format(str)
+    Clamp { min: DataValue, max: DataValue }
+    Concatenate { parts: Vec<ValueSelector>, separator: str }
+    Fallback(DataValue)
+    Trim
+    Upper
+    Lower
+    ConcatTemplate(str)
+    AddInteger(i64)
+    SubtractInteger(i64)
+    MultiplyInteger(i64)
+    FormatNumber(NumberFormat)
+}
+
+@derive(Eq, Show)
+pub enum TransformError {
+    ExpectedScalar { actual: ValueType }
+    ExpectedString { actual: ValueType }
+    ExpectedInteger { actual: ValueType }
+    InvalidClampBounds
+    ClampTypeMismatch { value: ValueType, min: ValueType, max: ValueType }
+    Path(DataPathError)
+    Format(FormatError)
+    NumberOutOfRange
+    DivisionByZero
+}
+
+pub fn TransformError.message(e: TransformError) -> str {
+    match e {
+        .ExpectedScalar { actual } => "format requires a scalar, found ${ValueType.name(actual)}"
+        .ExpectedString { actual } => "string transform requires a string, found ${ValueType.name(actual)}"
+        .ExpectedInteger { actual } => "integer transform requires an integer, found ${ValueType.name(actual)}"
+        .InvalidClampBounds => "clamp minimum exceeds maximum"
+        .ClampTypeMismatch { value, min, max } => "clamp types differ: value=${ValueType.name(value)}, min=${ValueType.name(min)}, max=${ValueType.name(max)}"
+        .Path(error) => DataPathError.message(error)
+        .Format(error) => FormatError.message(error)
+        .NumberOutOfRange => "number is out of range"
+        .DivisionByZero => "division by zero"
+    }
+}
+
+pub fn has_fallback(transforms: Vec<Transform>) -> bool {
+    for transform in transforms {
+        match transform {
+            .Fallback(_) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn concat_template_impl(template: str, root: DataValue) -> str fails { TransformError } {
+    let out: str = ""
+    let n = template.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let b = std.text.byte(template, pos)
+        if b == '{' {
+            // Find a matching closing brace. An unmatched brace is literal.
+            let close: u64 = pos + 1u64
+            let found: bool = false
+            let scanning = true
+            while scanning && close < n {
+                let c = std.text.byte(template, close)
+                if c == '}' {
+                    found = true
+                    scanning = false
+                } else if c == '{' {
+                    // A nested opener makes the first brace literal and
+                    // resumes scanning at the nested opener.
+                    scanning = false
+                } else {
+                    close += 1u64
+                }
+            }
+            if found {
+                let name = template[pos + 1u64..close].clone()
+                match root.clone() {
+                    .Object(fields) => {
+                        match fields.get_cloned_str(name.clone()) {
+                            .Some(value) => {
+                                match DataValue.scalar_text(value.clone()) {
+                                    .Some(text) => out.push(text)
+                                    .None => { fail TransformError.ExpectedScalar { actual: value.value_type() } }
+                                }
+                            }
+                            .None => {
+                                // Unknown placeholder resolves to the empty string.
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                pos = close + 1u64
+            } else {
+                out.push("{")
+                pos += 1u64
+            }
+        } else if b == '}' {
+            out.push("}")
+            pos += 1u64
+        } else {
+            let start = pos
+            while pos < n {
+                let c = std.text.byte(template, pos)
+                if c == '{' || c == '}' { break }
+                pos += 1u64
+            }
+            out.push(template[start..pos].clone())
+        }
+    }
+    out
+}
+
+pub fn concat_template(template: str, root: DataValue) -> str fails { TransformError } {
+    concat_template_impl(template, root)?
+}
+
+fn clamp_value(value: DataValue, min: DataValue, max: DataValue) -> DataValue fails { TransformError } {
+    match (value.clone(), min.clone(), max.clone()) {
+        (.Integer(v), .Integer(lo), .Integer(hi)) => {
+            if lo > hi { fail TransformError.InvalidClampBounds }
+            if v < lo { .Integer(lo) }
+            else if v > hi { .Integer(hi) }
+            else { .Integer(v) }
+        }
+        (.Decimal(v), .Decimal(lo), .Decimal(hi)) => {
+            if DataDecimal.compare(lo, hi) > 0i64 { fail TransformError.InvalidClampBounds }
+            if DataDecimal.compare(v, lo) < 0i64 { .Decimal(lo) }
+            else if DataDecimal.compare(v, hi) > 0i64 { .Decimal(hi) }
+            else { .Decimal(v) }
+        }
+        (.Float(v), .Float(lo), .Float(hi)) => {
+            if lo > hi { fail TransformError.InvalidClampBounds }
+            if v < lo { .Float(lo) }
+            else if v > hi { .Float(hi) }
+            else { .Float(v) }
+        }
+        _ => fail TransformError.ClampTypeMismatch {
+            value: value.value_type()
+            min: min.value_type()
+            max: max.value_type()
+        }
+    }
+}
+
+pub fn Transform.apply(t: Transform, current: DataValue, root: DataValue) -> DataValue fails { TransformError } {
+    match t {
+        .Format(template) => {
+            let text = match DataValue.scalar_text(current.clone()) {
+                .Some(s) => s
+                .None => { fail TransformError.ExpectedScalar { actual: current.value_type() } }
+            }
+            .String(std.text.replace(template.clone(), "{value}", text))
+        }
+        .Clamp { min, max } => clamp_value(current, min, max)?
+        .Concatenate { parts, separator } => {
+            let out: str = ""
+            let first: bool = true
+            for part in parts {
+                let value = match part {
+                    .Current => current.clone(),
+                    .Path(path) => try {
+                        DataPath.extract(path.clone(), root.clone())?
+                    } catch {
+                        e => { fail TransformError.Path(e) }
+                    }
+                    .Literal(literal) => literal.clone()
+                }
+                match value {
+                    .String(text) => {
+                        if !first { out.push(separator.clone()) }
+                        out.push(text.clone())
+                        first = false
+                    }
+                    other => { fail TransformError.ExpectedString { actual: other.value_type() } }
+                }
+            }
+            .String(out)
+        }
+        .Fallback(fallback) => {
+            if current.is_null() { fallback.clone() } else { current.clone() }
+        }
+        .Trim => match current {
+            .String(text) => .String(std.text.trim(text.clone()))
+            other => fail TransformError.ExpectedString { actual: other.value_type() }
+        }
+        .Upper => match current {
+            .String(text) => .String(std.text.ascii_upper_str(text.clone()))
+            other => fail TransformError.ExpectedString { actual: other.value_type() }
+        }
+        .Lower => match current {
+            .String(text) => .String(std.text.ascii_lower_str(text.clone()))
+            other => fail TransformError.ExpectedString { actual: other.value_type() }
+        }
+        .ConcatTemplate(template) => .String(concat_template_impl(template, root)?)
+        .AddInteger(delta) => match current {
+            .Integer(v) => {
+                let sum: i64 = try {
+                    std.i64.checked_add(v, delta)?
+                } catch {
+                    _ => { fail TransformError.NumberOutOfRange }
+                }
+                .Integer(sum)
+            }
+            other => fail TransformError.ExpectedInteger { actual: other.value_type() }
+        }
+        .SubtractInteger(delta) => match current {
+            .Integer(v) => {
+                let result: i64 = try {
+                    std.i64.checked_sub(v, delta)?
+                } catch {
+                    _ => { fail TransformError.NumberOutOfRange }
+                }
+                .Integer(result)
+            }
+            other => fail TransformError.ExpectedInteger { actual: other.value_type() }
+        }
+        .MultiplyInteger(delta) => match current {
+            .Integer(v) => {
+                let result: i64 = try {
+                    std.i64.checked_mul(v, delta)?
+                } catch {
+                    _ => { fail TransformError.NumberOutOfRange }
+                }
+                .Integer(result)
+            }
+            other => fail TransformError.ExpectedInteger { actual: other.value_type() }
+        }
+        .FormatNumber(format) => {
+            let decimal = try {
+                numeric_value(current)?
+            } catch {
+                e => { fail TransformError.Format(e) }
+            }
+            let text = try {
+                NumberFormat.format_decimal(format, decimal)?
+            } catch {
+                e => { fail TransformError.Format(e) }
+            }
+            .String(text)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- table operations
+
+@derive(Eq, Show)
+pub enum DataPredicate {
+    Equals { column: str, value: DataValue }
+    NotEquals { column: str, value: DataValue }
+    Contains { column: str, needle: str }
+    GreaterThan { column: str, value: DataValue }
+    LessThan { column: str, value: DataValue }
+    IsNull { column: str }
+    NotNull { column: str }
+    NonEmpty { column: str }
+}
+
+@derive(Eq, Show)
+pub enum TableTransformError {
+    UnknownColumn(str)
+    DuplicateColumn(str)
+    EmptyColumnName
+    Transform { row: u64, column: str, error: TransformError }
+}
+
+pub fn TableTransformError.message(e: TableTransformError) -> str {
+    match e {
+        .UnknownColumn(name) => "unknown column `${name}`"
+        .DuplicateColumn(name) => "duplicate column `${name}`"
+        .EmptyColumnName => "column name is empty"
+        .Transform { row, column, error } => "row ${row} column `${column}`: ${TransformError.message(error)}"
+    }
+}
+
+pub fn compare_values(a: DataValue, b: DataValue) -> Option<i64> {
+    match (a.clone(), b.clone()) {
+        (.Null, .Null) => .Some(0i64)
+        (.Null, _) | (_, .Null) => .None
+        (.Bool(x), .Bool(y)) => {
+            if x == y { .Some(0i64) } else if !x { .Some(-1i64) } else { .Some(1i64) }
+        }
+        (.Integer(x), .Integer(y)) => {
+            if x < y { .Some(-1i64) } else if x > y { .Some(1i64) } else { .Some(0i64) }
+        }
+        (.String(x), .String(y)) => {
+            match std.text.cmp(x, y) {
+                .Less => .Some(-1i64)
+                .Greater => .Some(1i64)
+                .Equal => .Some(0i64)
+            }
+        }
+        (.Timestamp(x), .Timestamp(y)) => {
+            if x.seconds < y.seconds { .Some(-1i64) }
+            else if x.seconds > y.seconds { .Some(1i64) }
+            else if x.nanos < y.nanos { .Some(-1i64) }
+            else if x.nanos > y.nanos { .Some(1i64) }
+            else { .Some(0i64) }
+        }
+        (.Decimal(x), .Decimal(y)) => .Some(DataDecimal.compare(x, y))
+        (.Decimal(x), .Integer(y)) => .Some(DataDecimal.compare(x, DataDecimal.from_integer(y)))
+        (.Integer(x), .Decimal(y)) => .Some(DataDecimal.compare(DataDecimal.from_integer(x), y))
+        (.Float(x), .Float(y)) => {
+            if x < y { .Some(-1i64) } else if x > y { .Some(1i64) } else if x == y { .Some(0i64) } else { .None }
+        }
+        (left, right) => {
+            // Mixed numeric shapes compare through exact decimal where possible.
+            match (to_decimal_opt(left.clone()), to_decimal_opt(right.clone())) {
+                (.Some(x), .Some(y)) => .Some(DataDecimal.compare(x, y)),
+                _ => {
+                    match (DataValue.scalar_text(left), DataValue.scalar_text(right)) {
+                        (.Some(x), .Some(y)) => {
+                            match std.text.cmp(x, y) {
+                                .Less => .Some(-1i64)
+                                .Greater => .Some(1i64)
+                                .Equal => .Some(0i64)
+                            }
+                        }
+                        _ => .None
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn to_decimal_opt(value: DataValue) -> Option<DataDecimal> {
+    match value {
+        .Integer(i) => .Some(DataDecimal.from_integer(i))
+        .Decimal(d) => .Some(d)
+        _ => .None
+    }
+}
+
+fn column_index_or_error(t: DataTable, name: str) -> u64 fails { TableTransformError } {
+    match DataTable.column_index(t.clone(), name.clone()) {
+        .Some(i) => i
+        .None => { fail TableTransformError.UnknownColumn(name.clone()) }
+    }
+}
+
+pub fn DataTable.rename_column(t: DataTable, old_name: str, new_name: str) -> DataTable fails { TableTransformError } {
+    if new_name.len() == 0u64 { fail TableTransformError.EmptyColumnName }
+    let index = column_index_or_error(t.clone(), old_name.clone())?
+    if new_name != old_name && DataTable.has_column(t.clone(), new_name.clone()) {
+        fail TableTransformError.DuplicateColumn(new_name.clone())
+    }
+    let out = t.clone()
+    out.headers[index] = new_name.clone()
+    out
+}
+
+pub fn DataTable.select_columns(t: DataTable, names: Vec<str>) -> DataTable fails { TableTransformError } {
+    let indices: Vec<u64> = []
+    let seen: Map<str, bool> = Map.new()
+    for name in names {
+        if seen.contains_str(name) { fail TableTransformError.DuplicateColumn(name.clone()) }
+        seen.insert(name.clone(), true)
+        indices.push(column_index_or_error(t.clone(), name.clone())?)
+    }
+    let headers: Vec<str> = []
+    for i in indices { headers.push(t.headers[i].clone()) }
+    let rows: Vec<Vec<DataValue>> = []
+    for row in t.rows {
+        let cells: Vec<DataValue> = []
+        for i in indices {
+            if i < row.len() { cells.push(row[i].clone()) } else { cells.push(.Null) }
+        }
+        rows.push(cells)
+    }
+    DataTable { headers, rows }
+}
+
+fn predicate_column(predicate: DataPredicate) -> str {
+    match predicate {
+        .Equals { column, .. } => column.clone()
+        .NotEquals { column, .. } => column.clone()
+        .Contains { column, .. } => column.clone()
+        .GreaterThan { column, .. } => column.clone()
+        .LessThan { column, .. } => column.clone()
+        .IsNull { column } => column.clone()
+        .NotNull { column } => column.clone()
+        .NonEmpty { column } => column.clone()
+    }
+}
+
+fn predicate_matches(predicate: DataPredicate, cell: DataValue) -> bool {
+    match predicate {
+        .Equals { value, .. } => cell == value,
+        .NotEquals { value, .. } => cell != value,
+        .Contains { needle, .. } => match cell {
+            .String(text) => std.text.contains(text.clone(), needle.clone()),
+            _ => false
+        },
+        .GreaterThan { value, .. } => match compare_values(cell.clone(), value.clone()) {
+            .Some(c) => c > 0i64 && !cell.is_null() && !value.is_null()
+            .None => false
+        },
+        .LessThan { value, .. } => match compare_values(cell.clone(), value.clone()) {
+            .Some(c) => c < 0i64 && !cell.is_null() && !value.is_null()
+            .None => false
+        },
+        .IsNull { .. } => cell.is_null(),
+        .NotNull { .. } => !cell.is_null(),
+        .NonEmpty { .. } => match cell {
+            .Null => false,
+            .String(text) => std.text.trim(text.clone()).len() > 0u64,
+            _ => true
+        }
+    }
+}
+
+pub fn DataTable.filter_rows(t: DataTable, predicate: DataPredicate) -> DataTable fails { TableTransformError } {
+    let column = predicate_column(predicate.clone())
+    let index = column_index_or_error(t.clone(), column.clone())?
+    let rows: Vec<Vec<DataValue>> = []
+    for row in t.rows {
+        let cell: DataValue = if index < row.len() { row[index].clone() } else { DataValue.Null }
+        if predicate_matches(predicate.clone(), cell) { rows.push(row.clone()) }
+    }
+    DataTable { headers: t.headers.clone(), rows }
+}
+
+pub fn DataTable.map_column(t: DataTable, column: str, transform: Transform) -> DataTable fails { TableTransformError } {
+    let index = column_index_or_error(t.clone(), column.clone())?
+    let out = t.clone()
+    let row_index: u64 = 0u64
+    while row_index < out.rows.len() {
+        let row_obj: DataValue = match DataTable.row_object(out.clone(), row_index) {
+            .Some(obj) => obj
+            .None => .Object(Map.new())
+        }
+        let current: DataValue = if index < out.rows[row_index].len() { out.rows[row_index][index].clone() } else { DataValue.Null }
+        let mapped = try {
+            Transform.apply(transform.clone(), current, row_obj)?
+        } catch {
+            e => { fail TableTransformError.Transform { row: row_index, column: column.clone(), error: e } }
+        }
+        if index < out.rows[row_index].len() {
+            out.rows[row_index][index] = mapped
+        } else {
+            while out.rows[row_index].len() < index { out.rows[row_index].push(.Null) }
+            out.rows[row_index].push(mapped)
+        }
+        row_index += 1u64
+    }
+    out
+}
+
+pub fn DataTable.add_concat_column(t: DataTable, new_column: str, template: str) -> DataTable fails { TableTransformError } {
+    if new_column.len() == 0u64 { fail TableTransformError.EmptyColumnName }
+    if DataTable.has_column(t.clone(), new_column.clone()) {
+        fail TableTransformError.DuplicateColumn(new_column.clone())
+    }
+    let out = t.clone()
+    let row_index: u64 = 0u64
+    while row_index < out.rows.len() {
+        let row_obj: DataValue = match DataTable.row_object(out.clone(), row_index) {
+            .Some(obj) => obj
+            .None => .Object(Map.new())
+        }
+        let text = try {
+            concat_template_impl(template.clone(), row_obj)?
+        } catch {
+            e => { fail TableTransformError.Transform { row: row_index, column: new_column.clone(), error: e } }
+        }
+        out.rows[row_index].push(.String(text))
+        row_index += 1u64
+    }
+    out.headers.push(new_column.clone())
+    out
+}
+
+fn sort_compare(left: DataValue, right: DataValue, descending: bool) -> i64 {
+    let left_null = left.is_null()
+    let right_null = right.is_null()
+    if left_null && right_null { return 0i64 }
+    // Nulls always sort last regardless of direction.
+    if left_null { return 1i64 }
+    if right_null { return -1i64 }
+    let base = match compare_values(left.clone(), right.clone()) {
+        .Some(c) => c
+        .None => {
+            let l = DataValue.scalar_text(left.clone()) ?? ""
+            let r = DataValue.scalar_text(right.clone()) ?? ""
+            match std.text.cmp(l, r) {
+                .Less => -1i64
+                .Greater => 1i64
+                .Equal => 0i64
+            }
+        }
+    }
+    if descending { -base } else { base }
+}
+
+/// Stable sort by column; null cells always sort last.
+pub fn DataTable.sort_by_column(t: DataTable, column: str, descending: bool) -> DataTable fails { TableTransformError } {
+    let index = column_index_or_error(t.clone(), column.clone())?
+    let rows = t.rows.clone()
+    let n = rows.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key_row = rows[i].clone()
+        let key: DataValue = if index < key_row.len() { key_row[index].clone() } else { DataValue.Null }
+        let j = i
+        let shifting = true
+        while shifting && j > 0u64 {
+            let prev_row = rows[j - 1u64].clone()
+            let prev: DataValue = if index < prev_row.len() { prev_row[index].clone() } else { DataValue.Null }
+            let cmp = sort_compare(prev.clone(), key.clone(), descending)
+            if cmp <= 0i64 {
+                shifting = false
+            } else {
+                rows[j] = prev_row
+                j -= 1u64
+            }
+        }
+        rows[j] = key_row
+        i += 1u64
+    }
+    DataTable { headers: t.headers.clone(), rows }
+}
+
+/// Keeps the first row for each distinct key over `columns`.
+pub fn DataTable.deduplicate(t: DataTable, columns: Vec<str>) -> DataTable fails { TableTransformError } {
+    if columns.len() == 0u64 {
+        return t.clone()
+    }
+    let indices: Vec<u64> = []
+    for name in columns { indices.push(column_index_or_error(t.clone(), name.clone())?) }
+    let seen: Map<str, bool> = Map.new()
+    let rows: Vec<Vec<DataValue>> = []
+    for row in t.rows {
+        let key: str = ""
+        for idx in indices {
+            let value: DataValue = if idx < row.len() { row[idx].clone() } else { DataValue.Null }
+            let piece = data_value_key(value)
+            key.push("${piece.len()}:")
+            key.push(piece)
+        }
+        if !seen.contains_str(key) {
+            seen.insert(key.clone(), true)
+            rows.push(row.clone())
+        }
+    }
+    DataTable { headers: t.headers.clone(), rows }
+}

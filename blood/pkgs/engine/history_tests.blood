@@ -1,0 +1,246 @@
+namespace freemix.engine
+
+priv fn h_input1() -> freemix.types.InputId { freemix.switcher.input(1) }
+priv fn h_input3() -> freemix.types.InputId { freemix.switcher.input(3) }
+priv fn h_input4() -> freemix.types.InputId { freemix.switcher.input(4) }
+priv fn h_input5() -> freemix.types.InputId { freemix.switcher.input(5) }
+
+priv fn h_ok(show: ShowState, cmd: EngineCommand) -> StepOutcome {
+    let out = step(show, cmd)
+    assert out.outcome is .Some(_)
+    assert out.rejection is .None
+    out
+}
+
+priv fn h_refused(show: ShowState, cmd: EngineCommand) -> StepOutcome {
+    let out = step(show, cmd)
+    assert out.outcome is .None
+    assert out.rejection is .Some(_)
+    assert out.events.len() == 0
+    out
+}
+
+priv fn h_name(show: ShowState, id: freemix.types.InputId) -> str {
+    match show.input_by_id(id) {
+        .Some(value) => value.name.clone()
+        .None => ""
+    }
+}
+
+test "project edit records inverse, undo restores and redo reapplies" {
+    let s = ShowState.demo()
+    let out = h_ok(s, .RenameInput { input: h_input4(), name: "Wide".clone() })
+    assert h_name(out.show, h_input4()) == "Wide"
+    assert out.show.history.undo.len() == 1
+    assert out.show.history.undo[0].edit == 1
+    assert out.show.history.redo.len() == 0
+    let undone = h_ok(out.show, .Undo { expected_edit: .None })
+    assert h_name(undone.show, h_input4()) == "Camera 4"
+    assert undone.show.history.undo.len() == 0
+    assert undone.show.history.redo.len() == 1
+    assert undone.events[undone.events.len() - 1] is .Undo { .. }
+    let redone = h_ok(undone.show, .Redo { expected_edit: .None })
+    assert h_name(redone.show, h_input4()) == "Wide"
+    assert redone.show.history.undo.len() == 1
+    assert redone.show.history.redo.len() == 0
+    assert redone.events[redone.events.len() - 1] is .Redo { .. }
+}
+
+test "live operations are not recorded and do not clear redo; undo preserves live switching" {
+    let s = ShowState.demo()
+    let renamed = h_ok(s, .RenameInput { input: h_input4(), name: "Wide".clone() })
+    let undone = h_ok(renamed.show, .Undo { expected_edit: .None })
+    assert undone.show.history.redo.len() == 1
+    let live = h_ok(undone.show, .SelectPreview { input: h_input3() })
+    assert live.show.history.undo.len() == 0
+    assert live.show.history.redo.len() == 1
+    let cut = h_ok(live.show, .Cut)
+    assert cut.show.current_program() == .Some(h_input3())
+    assert cut.show.history.undo.len() == 0
+    assert cut.show.history.redo.len() == 1
+    let redone = h_ok(cut.show, .Redo { expected_edit: .None })
+    assert h_name(redone.show, h_input4()) == "Wide"
+    assert redone.show.current_program() == .Some(h_input3())
+    let undone_again = h_ok(redone.show, .Undo { expected_edit: .None })
+    assert h_name(undone_again.show, h_input4()) == "Camera 4"
+    assert undone_again.show.current_program() == .Some(h_input3())
+}
+
+test "a new project edit clears the redo stack" {
+    let s = ShowState.demo()
+    let out = h_ok(s, .RenameInput { input: h_input4(), name: "A".clone() })
+    let out = h_ok(out.show, .Undo { expected_edit: .None })
+    assert out.show.history.redo.len() == 1
+    let out = h_ok(out.show, .RenameInput { input: h_input4(), name: "B".clone() })
+    assert out.show.history.redo.len() == 0
+    assert out.show.history.undo.len() == 1
+    assert h_name(out.show, h_input4()) == "B"
+}
+
+test "undo and redo expected_edit mismatch is refused as history conflict" {
+    let s = ShowState.demo()
+    let out = h_ok(s, .RenameInput { input: h_input4(), name: "Wide".clone() })
+    let refused = h_refused(out.show, .Undo { expected_edit: .Some(99) })
+    match refused.rejection {
+        .Some(rejection) => {
+            assert rejection.code == freemix.command.RejectionCode.Conflict
+            assert rejection.fields[0].code == "history_conflict"
+        }
+        .None => assert false
+    }
+    assert h_name(refused.show, h_input4()) == "Wide"
+    assert refused.show.history.undo.len() == 1
+    let undone = h_ok(out.show, .Undo { expected_edit: .Some(1) })
+    assert h_name(undone.show, h_input4()) == "Camera 4"
+    let bad_redo = h_refused(undone.show, .Redo { expected_edit: .Some(7) })
+    assert bad_redo.show.history.redo.len() == 1
+    let redone = h_ok(undone.show, .Redo { expected_edit: .Some(1) })
+    assert h_name(redone.show, h_input4()) == "Wide"
+}
+
+test "nothing to undo or redo is refused" {
+    let s = ShowState.demo()
+    let out = h_refused(s.clone(), .Undo { expected_edit: .None })
+    match out.rejection {
+        .Some(rejection) => assert rejection.fields[0].code == "nothing_to_undo"
+        .None => assert false
+    }
+    let out = h_refused(s, .Redo { expected_edit: .None })
+    match out.rejection {
+        .Some(rejection) => assert rejection.fields[0].code == "nothing_to_redo"
+        .None => assert false
+    }
+}
+
+test "history depth is bounded to 100 and keeps the newest edits" {
+    let s = ShowState.demo()
+    let show = s
+    for i in 1..=105u64 {
+        let out = h_ok(show, .RenameInput { input: h_input4(), name: "N${i}".clone() })
+        show = out.show
+    }
+    assert show.history.undo.len() == MAX_EDIT_HISTORY
+    assert show.history.undo.len() == 100
+    assert show.history.undo[0].edit == 6
+    assert show.history.undo[99].edit == 105
+    let undone = h_ok(show, .Undo { expected_edit: .Some(105) })
+    assert h_name(undone.show, h_input4()) == "N104"
+}
+
+test "removing an input forgets history entries naming it and clears redo" {
+    let s = ShowState.demo()
+    let out = h_ok(s, .AddInput { input: h_input5(), name: "Temp".clone(), source: .Bars })
+    let out = h_ok(out.show, .RenameInput { input: h_input5(), name: "Temp2".clone() })
+    let out = h_ok(out.show, .RenameInput { input: h_input4(), name: "Kept".clone() })
+    let out = h_ok(out.show, .Undo { expected_edit: .None })
+    assert out.show.history.redo.len() == 1
+    let out = h_ok(out.show, .Redo { expected_edit: .None })
+    assert out.show.history.undo.len() == 3
+    let removed = h_ok(out.show, .RemoveInput { input: h_input5() })
+    assert removed.show.history.undo.len() == 1
+    assert removed.show.history.redo.len() == 0
+    assert command_names_input(removed.show.history.undo[0].forward.clone(), h_input5()) == false
+    assert h_name(removed.show, h_input4()) == "Kept"
+}
+
+test "input padlock blocks project edits on that input and its grade but not live switching" {
+    let s = ShowState.demo()
+    let out = h_ok(s, .SetEditLock { scope: .Input(h_input3()), locked: true })
+    assert out.show.history.undo.len() == 0
+    let refused = h_refused(out.show, .RenameInput { input: h_input3(), name: "Locked".clone() })
+    match refused.rejection {
+        .Some(rejection) => assert rejection.fields[0].code == "input_locked"
+        .None => assert false
+    }
+    let _ = h_refused(out.show, .SetInputLifecycle { edit: .SetPaused { input: h_input3(), paused: true } })
+    let _ = h_refused(out.show, .Grade { target: .Input(h_input3()), edit: .ApplyPreset { preset: "warm".clone() } })
+    let live = h_ok(out.show, .SelectPreview { input: h_input3() })
+    assert live.show.current_preview() == .Some(h_input3())
+    let unlocked = h_ok(live.show, .SetEditLock { scope: .Input(h_input3()), locked: false })
+    let renamed = h_ok(unlocked.show, .RenameInput { input: h_input3(), name: "Open".clone() })
+    assert h_name(renamed.show, h_input3()) == "Open"
+}
+
+test "project padlock blocks project edits and undo/redo but not live switching or unlocking" {
+    let s = ShowState.demo()
+    let out = h_ok(s, .RenameInput { input: h_input4(), name: "Before".clone() })
+    let out = h_ok(out.show, .SetEditLock { scope: .Project, locked: true })
+    assert out.show.project_locked
+    let refused = h_refused(out.show, .RenameInput { input: h_input4(), name: "Blocked".clone() })
+    match refused.rejection {
+        .Some(rejection) => assert rejection.fields[0].code == "project_locked"
+        .None => assert false
+    }
+    let _ = h_refused(out.show, .Undo { expected_edit: .None })
+    let _ = h_refused(out.show, .Redo { expected_edit: .None })
+    let live = h_ok(out.show, .SelectPreview { input: h_input3() })
+    let out = h_ok(live.show, .SetEditLock { scope: .Project, locked: false })
+    let undone = h_ok(out.show, .Undo { expected_edit: .None })
+    assert h_name(undone.show, h_input4()) == "Camera 4"
+}
+
+test "undo of AddInput removes it and redo restores the same definition" {
+    let s = ShowState.demo()
+    let out = h_ok(s, .AddInput { input: h_input5(), name: "Cam 5".clone(), source: .Bars })
+    assert out.show.inputs.len() == 5
+    let undone = h_ok(out.show, .Undo { expected_edit: .None })
+    assert undone.show.inputs.len() == 4
+    assert undone.show.input_index(h_input5()) is .None
+    assert undone.show.switcher.inputs.len() == 4
+    let redone = h_ok(undone.show, .Redo { expected_edit: .None })
+    assert redone.show.inputs.len() == 5
+    let restored = match redone.show.input_by_id(h_input5()) {
+        .Some(value) => value
+        .None => { assert false; ShowInput.initial(h_input5(), "x", .Bars) }
+    }
+    assert restored.name == "Cam 5"
+    assert restored.source == .Bars
+    // Undo is refused while the input is on Preview.
+    let out = h_ok(redone.show, .SelectPreview { input: h_input5() })
+    let _ = h_refused(out.show, .Undo { expected_edit: .None })
+}
+
+test "scene layer edits and grade edits undo and redo exactly" {
+    let s = ShowState.demo()
+    s.scenes.push(freemix.model.Scene { id: freemix.types.SceneId { value: 1 }, name: "Scene" })
+    let layer = freemix.model.Layer {
+        id: freemix.types.LayerId { value: 1 }
+        name: "L1"
+        source: .Input { id: h_input1() }
+    }
+    let out = h_ok(s, .AddSceneLayer { scene: freemix.types.SceneId { value: 1 }, index: 0, layer })
+    let undone = h_ok(out.show, .Undo { expected_edit: .None })
+    assert match undone.show.scene_by_id(freemix.types.SceneId { value: 1 }) {
+        .Some(scene) => scene.layers.len() == 0
+        .None => false
+    }
+    let redone = h_ok(undone.show, .Redo { expected_edit: .None })
+    assert match redone.show.scene_by_id(freemix.types.SceneId { value: 1 }) {
+        .Some(scene) => scene.layers.len() == 1
+        .None => false
+    }
+
+    let gradated = h_ok(redone.show, .Grade { target: .Program, edit: .ApplyPreset { preset: "punchy".clone() } })
+    assert gradated.show.grading.program is .Some(_)
+    let undone = h_ok(gradated.show, .Undo { expected_edit: .None })
+    assert undone.show.grading.program is .None
+    let redone = h_ok(undone.show, .Redo { expected_edit: .None })
+    assert redone.show.grading.program is .Some(_)
+
+    let lut = freemix.model.ProjectLut { id: 5, name: "Film" }
+    let out = h_ok(redone.show, .Grade { target: .Program, edit: .AddLut { lut } })
+    assert out.show.grading.luts.len() == 1
+    let undone = h_ok(out.show, .Undo { expected_edit: .None })
+    assert undone.show.grading.luts.len() == 0
+    let redone = h_ok(undone.show, .Redo { expected_edit: .None })
+    assert redone.show.grading.luts.len() == 1
+}
+
+test "edit lock commands are durable but never enter undo history" {
+    let s = ShowState.demo()
+    let out = h_ok(s, .SetEditLock { scope: .Input(h_input3()), locked: true })
+    assert out.show.history.undo.len() == 0
+    assert out.show.history.redo.len() == 0
+    let refused = h_refused(out.show, .Undo { expected_edit: .None })
+    assert refused.rejection is .Some(_)
+}

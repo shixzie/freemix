@@ -1,0 +1,21 @@
+/// Scheduler telemetry counters.
+namespace freemix.scheduler
+
+@derive(Copy, Eq, Show)
+pub struct SchedulerTelemetry {
+    pub late_frames: u64
+    pub dropped_frames: u64
+    pub realized_frames: u64
+}
+
+pub fn SchedulerTelemetry.record_late(mut t: SchedulerTelemetry) {
+    t.late_frames = std.u64.saturating_add(t.late_frames, 1)
+}
+
+pub fn SchedulerTelemetry.record_dropped(mut t: SchedulerTelemetry) {
+    t.dropped_frames = std.u64.saturating_add(t.dropped_frames, 1)
+}
+
+pub fn SchedulerTelemetry.record_realized(mut t: SchedulerTelemetry) {
+    t.realized_frames = std.u64.saturating_add(t.realized_frames, 1)
+}

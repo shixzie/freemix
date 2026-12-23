@@ -1,0 +1,2229 @@
+namespace freemix.model
+
+/// Restart policy for the project's services.
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum RestartPolicy {
+    @std.Default(default) Never
+    OnFailure { max_attempts: u8 = 3 }
+    Always
+}
+
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum StartupPolicy {
+    @std.Default(default) Stopped
+    ReconcileDesiredState
+}
+
+/// One project output (video scene + audio bus).
+@derive(Eq, Show, std.Json)
+pub struct Output {
+    pub id: freemix.types.OutputId = freemix.types.OutputId { value: 1 }
+    pub name: str = "Output"
+    pub video_source: freemix.types.SceneId = freemix.types.SceneId { value: 1 }
+    pub audio_source: freemix.types.BusId = freemix.types.BusId { value: 1 }
+    pub startup: StartupPolicy = StartupPolicy.Stopped
+    pub required_capabilities: Vec<str> = []
+}
+
+impl std.Default for Output {
+    fn default() -> Self {
+        Output {
+            id: freemix.types.OutputId { value: 1 },
+            name: "Output",
+            video_source: freemix.types.SceneId { value: 1 },
+            audio_source: freemix.types.BusId { value: 1 },
+            startup: StartupPolicy.Stopped,
+            required_capabilities: [],
+        }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct BusSend {
+    pub destination: freemix.types.BusId = freemix.types.BusId { value: 1 }
+}
+
+impl std.Default for BusSend {
+    fn default() -> Self { BusSend { destination: freemix.types.BusId { value: 1 } } }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AudioBus {
+    pub id: freemix.types.BusId = freemix.types.BusId { value: 1 }
+    pub name: str = "Bus"
+    pub sends: Vec<BusSend> = []
+}
+
+impl std.Default for AudioBus {
+    fn default() -> Self { AudioBus { id: freemix.types.BusId { value: 1 }, name: "Bus", sends: [] } }
+}
+
+/// Main program/preview selection.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MainMix {
+    pub desired_program: freemix.types.InputId = freemix.types.InputId { value: 1 }
+    pub desired_preview: freemix.types.InputId = freemix.types.InputId { value: 1 }
+}
+
+impl std.Default for MainMix {
+    fn default() -> Self {
+        MainMix {
+            desired_program: freemix.types.InputId { value: 1 },
+            desired_preview: freemix.types.InputId { value: 1 },
+        }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum StingerAudioPolicy {
+    @std.Default(default) Muted
+    StingerOnly
+    MixWithProgram
+}
+
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum StingerMissingMediaFallback {
+    @std.Default(default) Cut
+    Fade
+    KeepProgram
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct StingerConfig {
+    pub slot: StingerSlot
+    pub media_input: freemix.types.InputId = freemix.types.InputId { value: 1 }
+    pub preload: bool = false
+    pub cut_point_frames: u32 = 0
+    pub audio_policy: StingerAudioPolicy = StingerAudioPolicy.Muted
+    pub missing_media_fallback: StingerMissingMediaFallback = StingerMissingMediaFallback.Cut
+}
+
+impl std.Default for StingerConfig {
+    fn default() -> Self {
+        StingerConfig {
+            slot: StingerSlot(1),
+            media_input: freemix.types.InputId { value: 1 },
+            preload: false,
+            cut_point_frames: 0,
+            audio_policy: StingerAudioPolicy.Muted,
+            missing_media_fallback: StingerMissingMediaFallback.Cut,
+        }
+    }
+}
+
+/// Playlist automation state.
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum PlaylistLoop {
+    @std.Default(default) Off
+    All
+    One
+}
+
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum PlaylistTransitionKind {
+    @std.Default(default) Cut
+    Fade
+    AlphaFade
+    Wipe
+    Slide
+    Zoom
+    Stinger
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PlaylistTransition {
+    pub kind: PlaylistTransitionKind = PlaylistTransitionKind.Cut
+    pub duration_frames: u32 = 0
+    pub stinger_slot: Option<u64> = Option.None
+}
+
+impl std.Default for PlaylistTransition {
+    fn default() -> Self {
+        PlaylistTransition { kind: PlaylistTransitionKind.Cut, duration_frames: 0, stinger_slot: Option.None }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PlaylistEntry {
+    pub id: u64 = 1
+    pub input: freemix.types.InputId = freemix.types.InputId { value: 1 }
+    pub duration_frames: u64 = 30
+    pub follow_media: bool = false
+    pub transition: PlaylistTransition = PlaylistTransition {}
+    pub enabled: bool = true
+}
+
+impl std.Default for PlaylistEntry {
+    fn default() -> Self {
+        PlaylistEntry {
+            id: 1,
+            input: freemix.types.InputId { value: 1 },
+            duration_frames: 30,
+            follow_media: false,
+            transition: PlaylistTransition {},
+            enabled: true,
+        }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum PlaylistRunState {
+    @std.Default(default) Stopped
+    Armed { start_frame: u64 = 0, from: Option<u64> = Option.None }
+    Playing { entry: u64 = 1, take: u64 = 1, cycle: u64 = 0, started_frame: u64 = 0 }
+    Paused { entry: u64 = 1, take: u64 = 1, cycle: u64 = 0, elapsed_frames: u64 = 0 }
+    Finished { last: Option<u64> = Option.None }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Playlist {
+    pub loop_mode: PlaylistLoop = PlaylistLoop.Off
+    pub entries: Vec<PlaylistEntry> = []
+    pub state: PlaylistRunState = PlaylistRunState.Stopped
+    pub next_take: u64 = 1
+    pub observed_frame: u64 = 0
+}
+
+impl std.Default for Playlist {
+    fn default() -> Self {
+        Playlist {
+            loop_mode: PlaylistLoop.Off,
+            entries: [],
+            state: PlaylistRunState.Stopped,
+            next_take: 1,
+            observed_frame: 0,
+        }
+    }
+}
+
+pub fn validate_playlist_entries(entries: [PlaylistEntry]) -> () fails { ModelError } {
+    if entries.len() > MAX_PLAYLIST_ENTRIES {
+        fail ModelError.TooMany { what: "playlist.entries", count: entries.len(), maximum: MAX_PLAYLIST_ENTRIES }
+    }
+    let i = 0
+    while i < entries.len() {
+        let entry = entries[i]
+        let j = 0
+        while j < i {
+            if entries[j].id == entry.id {
+                fail ModelError.DuplicateId { what: "playlist.entries", id: entry.id }
+            }
+            j += 1
+        }
+        if entry.duration_frames == 0 || entry.duration_frames > MAX_PLAYLIST_ENTRY_FRAMES {
+            fail ModelError.OutOfRange { field: "playlist.entries" }
+        }
+        let frames = entry.transition.duration_frames
+        let slot_valid = match entry.transition.stinger_slot {
+            .None => true,
+            .Some(slot) => slot >= 1 && slot <= 8,
+        }
+        let valid = match entry.transition.kind {
+            .Cut => frames == 0 && entry.transition.stinger_slot is .None,
+            .Stinger => frames != 0 && frames <= MAX_PLAYLIST_TRANSITION_FRAMES
+                && frames.to_u64() <= entry.duration_frames && entry.transition.stinger_slot is .Some(_),
+            _ => frames != 0 && frames <= MAX_PLAYLIST_TRANSITION_FRAMES
+                && frames.to_u64() <= entry.duration_frames && entry.transition.stinger_slot is .None,
+        }
+        if !valid || !slot_valid {
+            fail ModelError.OutOfRange { field: "playlist.entries" }
+        }
+        i += 1
+    }
+}
+
+/// A playlist entry matched to its input (project playlist entries).
+pub fn Playlist.validate(playlist: Playlist) -> () fails { ModelError } {
+    validate_playlist_entries(playlist.entries)?
+    if playlist.next_take == 0 {
+        fail ModelError.OutOfRange { field: "playlist.next_take" }
+    }
+}
+
+/// Media list transitions (IN-006).
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum MediaListTransitionKind {
+    @std.Default(default) Cut
+    Fade
+    Dip
+    Wipe
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MediaListTransition {
+    pub kind: MediaListTransitionKind = MediaListTransitionKind.Cut
+    pub duration_frames: u32 = 15
+}
+
+impl std.Default for MediaListTransition {
+    fn default() -> Self { MediaListTransition { kind: MediaListTransitionKind.Cut, duration_frames: 15 } }
+}
+
+pub fn MediaListTransition.is_valid(transition: MediaListTransition) -> bool {
+    transition.duration_frames >= 1 && transition.duration_frames <= MAX_MEDIA_LIST_TRANSITION_FRAMES
+}
+
+pub fn MediaListTransition.blend_frames(transition: MediaListTransition) -> u32
+    ensures { result => result == 0 || result == transition.duration_frames } {
+    match transition.kind {
+        .Cut => 0,
+        _ => transition.duration_frames,
+    }
+}
+
+pub fn MediaListTransition.mix_basis_points(transition: MediaListTransition, step: u32) -> u64 {
+    let frames = transition.blend_frames()
+    if frames == 0 || step > frames { return 10_000 }
+    step.to_u64() * 10_000 / (frames.to_u64() + 1)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaListItem {
+    pub id: u32 = 1
+    pub asset_uri: str = ""
+    pub title: Option<str> = Option.None
+    pub mark_in: u64 = 0
+    pub mark_out: Option<u64> = Option.None
+}
+
+impl std.Default for MediaListItem {
+    fn default() -> Self {
+        MediaListItem { id: 1, asset_uri: "", title: Option.None, mark_in: 0, mark_out: Option.None }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MediaListOptions {
+    pub auto_next: bool = false
+    pub auto_first: bool = false
+    pub loop_list: bool = false
+    pub shuffle_seed: Option<u64> = Option.None
+    pub transition: MediaListTransition = MediaListTransition {}
+}
+
+impl std.Default for MediaListOptions {
+    fn default() -> Self {
+        MediaListOptions {
+            auto_next: false,
+            auto_first: false,
+            loop_list: false,
+            shuffle_seed: Option.None,
+            transition: MediaListTransition {},
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaList {
+    pub items: Vec<MediaListItem> = []
+    pub options: MediaListOptions = MediaListOptions {}
+    pub active: u32 = 1
+    pub cycle: u64 = 0
+}
+
+impl std.Default for MediaList {
+    fn default() -> Self {
+        MediaList { items: [], options: MediaListOptions {}, active: 1, cycle: 0 }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaListEntry {
+    pub input: freemix.types.InputId = freemix.types.InputId { value: 1 }
+    pub list: MediaList = MediaList {}
+}
+
+@derive(Eq, Show, Default, std.Json)
+pub struct MediaListDocument {
+    pub input: freemix.types.InputId = freemix.types.InputId { value: 1 }
+    pub document: str = ""
+}
+
+@derive(Eq, Show, Default, std.Json)
+pub struct TitleDocument {
+    pub input: freemix.types.InputId = freemix.types.InputId { value: 1 }
+    pub document: str = ""
+}
+
+@overflow(wrap)
+pub fn splitmix64_next(state: u64) -> u64 {
+    let next = state + 0x9E37_79B9_7F4A_7C15
+    let value = next
+    value = (value ^ (value >> 30)) * 0xBF58_476D_1CE4_E5B9
+    value = (value ^ (value >> 27)) * 0x94D0_49BB_1331_11EB
+    value ^ (value >> 31)
+}
+
+@overflow(wrap)
+pub fn media_list_play_order(len: u64, seed: Option<u64>, cycle: u64) -> Vec<u64>
+    ensures { result => result.len() == len } {
+    let order: Vec<u64> = []
+    for i in 0..len { order.push(i) }
+    match seed {
+        .None => order,
+        .Some(seed_value) => {
+            let state = seed_value ^ (cycle * 0xD1B5_4A32_D192_ED03)
+            let s = state
+            let index = len
+            while index > 1 {
+                index -= 1
+                s = splitmix64_next(s)
+                let pick = s % (index + 1)
+                let a = order[index]
+                order[index] = order[pick]
+                order[pick] = a
+            }
+            order
+        },
+    }
+}
+
+pub fn MediaList.active_item(list: MediaList) -> Option<MediaListItem> {
+    for item in list.items {
+        if item.id == list.active { return Option.Some(item.clone()) }
+    }
+    Option.None
+}
+
+pub fn MediaList.play_order(list: MediaList) -> Vec<u32> {
+    let indices = media_list_play_order(list.items.len(), list.options.shuffle_seed, list.cycle)
+    let ids: Vec<u32> = []
+    for index in indices {
+        ids.push(list.items[index].id)
+    }
+    ids
+}
+
+pub fn MediaList.position(list: MediaList) -> Option<u64> {
+    let order = list.play_order()
+    let i = 0
+    while i < order.len() {
+        if order[i] == list.active { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn MediaList.next_item_id(list: MediaList) -> u32 {
+    let max: u32 = 0
+    for item in list.items {
+        if item.id > max { max = item.id }
+    }
+    max + 1
+}
+
+pub fn media_list_wire_text_bytes(text: str) -> u64 {
+    let total: u64 = 0
+    let i = 0
+    while i < text.len() {
+        let byte = std.text.byte(text, i)
+        let simple = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+            || (byte >= 48 && byte <= 57) || byte == 45 || byte == 95 || byte == 46
+        if simple { total += 1 } else { total += 5 }
+        i += 1
+    }
+    total
+}
+
+pub fn media_list_title_is_valid(title: str) -> bool {
+    if title.trim().is_empty() || title.len() > MAX_MEDIA_LIST_TITLE_BYTES { return false }
+    for ch in title.chars() {
+        if ch < 32 || ch == 127 { return false }
+    }
+    true
+}
+
+pub fn validate_media_list_items(items: [MediaListItem]) -> () fails { ModelError } {
+    if items.is_empty() {
+        fail ModelError.EmptyName { what: "media_lists.items" }
+    }
+    if items.len() > MAX_MEDIA_LIST_ITEMS {
+        fail ModelError.TooMany { what: "media_lists.items", count: items.len(), maximum: MAX_MEDIA_LIST_ITEMS }
+    }
+    let text: u64 = 0
+    let wire: u64 = 0
+    let i = 0
+    while i < items.len() {
+        let item = items[i]
+        text += item.asset_uri.len()
+        wire += media_list_wire_text_bytes(item.asset_uri)
+        if item.title is .Some(title) {
+            text += title.len()
+            if title == "-" { wire += 5 } else { wire += media_list_wire_text_bytes(title) }
+        }
+        if item.id == 0 || item.id > MAX_MEDIA_LIST_ITEM_ID {
+            fail ModelError.OutOfRange { field: "media_lists.items" }
+        }
+        let j = 0
+        while j < i {
+            if items[j].id == item.id {
+                fail ModelError.DuplicateId { what: "media_lists.items", id: item.id.to_u64() }
+            }
+            j += 1
+        }
+        if !validate_asset_uri(item.asset_uri, 1024) || !is_media_file_name(item.asset_uri) || is_image_file_name(item.asset_uri) {
+            fail ModelError.FormatMismatch { field: "media_lists.items" }
+        }
+        if item.title is .Some(title) {
+            if !media_list_title_is_valid(title) {
+                fail ModelError.OutOfRange { field: "media_lists.items" }
+            }
+        }
+        if item.mark_in > 4_294_967_295u64 {
+            fail ModelError.OutOfRange { field: "media_lists.items" }
+        }
+        if item.mark_out is .Some(out) {
+            if out <= item.mark_in || out > 4_294_967_295u64 {
+                fail ModelError.OutOfRange { field: "media_lists.items" }
+            }
+        }
+        i += 1
+    }
+    if text > 16_384 || wire > 40_960 {
+        fail ModelError.OutOfRange { field: "media_lists.items" }
+    }
+}
+
+pub fn validate_media_list_options(options: MediaListOptions) -> () fails { ModelError } {
+    if !options.transition.is_valid() {
+        fail ModelError.OutOfRange { field: "media_lists.transition" }
+    }
+}
+
+pub fn MediaList.validate(list: MediaList) -> () fails { ModelError } {
+    validate_media_list_items(list.items)?
+    validate_media_list_options(list.options)?
+    if list.active_item() is .None {
+        fail ModelError.UnknownMix { number: list.active.to_u64() }
+    }
+}
+
+/// Dynamic input targets (RC-004).
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub enum InputTarget {
+    Fixed { input: freemix.types.InputId = freemix.types.InputId { value: 1 } }
+    Preview
+    Program
+    Selected
+}
+
+impl std.Default for InputTarget {
+    fn default() -> Self { InputTarget.Fixed { input: freemix.types.InputId { value: 1 } } }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TargetBindings {
+    pub preview: Option<freemix.types.InputId> = Option.None
+    pub program: Option<freemix.types.InputId> = Option.None
+    pub selected: Option<freemix.types.InputId> = Option.None
+}
+
+impl std.Default for TargetBindings {
+    fn default() -> Self {
+        TargetBindings { preview: Option.None, program: Option.None, selected: Option.None }
+    }
+}
+
+pub fn InputTarget.is_dynamic(target: InputTarget) -> bool {
+    match target {
+        .Fixed { .. } => false,
+        .Preview | .Program | .Selected => true,
+    }
+}
+
+pub fn InputTarget.resolve(target: InputTarget, bindings: TargetBindings) -> Option<freemix.types.InputId> {
+    match target {
+        .Fixed { input } => Option.Some(input),
+        .Preview => bindings.preview,
+        .Program => bindings.program,
+        .Selected => bindings.selected,
+    }
+}
+
+pub fn InputTarget.fixed(target: InputTarget) -> Option<freemix.types.InputId> {
+    match target {
+        .Fixed { input } => Option.Some(input),
+        _ => Option.None,
+    }
+}
+
+pub fn InputTarget.role_token(target: InputTarget) -> Option<str> {
+    match target {
+        .Fixed { .. } => Option.None,
+        .Preview => Option.Some("preview"),
+        .Program => Option.Some("program"),
+        .Selected => Option.Some("selected"),
+    }
+}
+
+/// Cue action media transport operation.
+@derive(Copy, Eq, Show, std.Json)
+pub enum CueMediaOperation {
+    Play
+    Pause
+    Stop
+    Restart
+    Next
+    Previous
+    Seek { frame: u64 = 0 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CueNumberUpdate {
+    Set { value: i64 = 0 }
+    Delta { delta: i64 = 0 }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum CueAction {
+    Take { input: InputTarget = InputTarget.Fixed { input: freemix.types.InputId { value: 1 } } }
+    Cut
+    Fade { input: InputTarget = InputTarget.Fixed { input: freemix.types.InputId { value: 1 } }, duration_frames: u32 = 25 }
+    TitleOn { input: InputTarget = InputTarget.Fixed { input: freemix.types.InputId { value: 1 } } }
+    TitleOff { input: InputTarget = InputTarget.Fixed { input: freemix.types.InputId { value: 1 } } }
+    TitleText { input: InputTarget = InputTarget.Fixed { input: freemix.types.InputId { value: 1 } }, field: u64 = 1, text: str = "" }
+    TitleNumber { input: InputTarget = InputTarget.Fixed { input: freemix.types.InputId { value: 1 } }, field: u64 = 1, update: CueNumberUpdate = CueNumberUpdate.Set { value: 0 } }
+    Media { input: InputTarget = InputTarget.Fixed { input: freemix.types.InputId { value: 1 } }, operation: CueMediaOperation = CueMediaOperation.Play }
+    Page { input: InputTarget = InputTarget.Fixed { input: freemix.types.InputId { value: 1 } }, page: u32 = 0 }
+    Stream { target: u64 = 1, on: bool = true }
+    Overlay { channel: OverlayChannel, input: InputTarget = InputTarget.Fixed { input: freemix.types.InputId { value: 1 } } }
+    AudioMute { input: InputTarget = InputTarget.Fixed { input: freemix.types.InputId { value: 1 } }, muted: bool = true }
+    AudioGain { input: InputTarget = InputTarget.Fixed { input: freemix.types.InputId { value: 1 } }, gain_millidb: i64 = 0 }
+    Wait { frames: u32 = 1 }
+    Delay { millis: u32 = 0 }
+    Script { script: u64 = 1 }
+    Cue { list: u64 = 1, cue: u64 = 1 }
+}
+
+impl std.Default for CueAction {
+    fn default() -> Self { CueAction.Cut }
+}
+
+pub fn CueAction.input(action: CueAction) -> Option<freemix.types.InputId> {
+    match action {
+        .Take { input } | .Fade { input, .. } | .TitleOn { input } | .TitleOff { input }
+        | .TitleText { input, .. } | .TitleNumber { input, .. } | .Media { input, .. }
+        | .Page { input, .. } | .Overlay { input, .. } | .AudioMute { input, .. } | .AudioGain { input, .. } => input.fixed(),
+        _ => Option.None,
+    }
+}
+
+pub fn CueAction.target(action: CueAction) -> Option<InputTarget> {
+    match action {
+        .Take { input } | .Fade { input, .. } | .TitleOn { input } | .TitleOff { input }
+        | .TitleText { input, .. } | .TitleNumber { input, .. } | .Media { input, .. }
+        | .Page { input, .. } | .Overlay { input, .. } | .AudioMute { input, .. } | .AudioGain { input, .. } => Option.Some(input),
+        _ => Option.None,
+    }
+}
+
+pub fn CueAction.is_title(action: CueAction) -> bool {
+    match action {
+        .TitleOn { .. } | .TitleText { .. } | .TitleNumber { .. } | .TitleOff { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn CueAction.is_media(action: CueAction) -> bool {
+    match action {
+        .Media { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn CueAction.is_page(action: CueAction) -> bool {
+    match action {
+        .Page { .. } => true,
+        _ => false,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Cue {
+    pub id: u64 = 1
+    pub name: str = "Cue"
+    pub actions: Vec<CueAction> = []
+    pub auto_follow: bool = false
+}
+
+impl std.Default for Cue {
+    fn default() -> Self {
+        Cue { id: 1, name: "Cue", actions: [], auto_follow: false }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CueList {
+    pub id: u64 = 1
+    pub name: str = "Cue List"
+    pub cues: Vec<Cue> = []
+}
+
+impl std.Default for CueList {
+    fn default() -> Self { CueList { id: 1, name: "Cue List", cues: [] } }
+}
+
+pub fn CueList.cue(list: CueList, id: u64) -> Option<Cue> {
+    for cue in list.cues {
+        if cue.id == id { return Option.Some(cue.clone()) }
+    }
+    Option.None
+}
+
+pub fn CueList.position(list: CueList, id: u64) -> Option<u64> {
+    let i = 0
+    while i < list.cues.len() {
+        if list.cues[i].id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+/// Safe action: checks cue action structural bounds only.
+pub fn cue_action_is_valid(action: CueAction) -> bool {
+    match action {
+        .Fade { duration_frames, .. } => duration_frames >= 1 && duration_frames <= 3_600,
+        .Wait { frames } => frames >= 1 && frames <= MAX_CUE_WAIT_FRAMES,
+        .Delay { millis } => millis <= 3_600_000,
+        .Overlay { channel, .. } => channel >= 1 && channel <= MAX_OVERLAY_CHANNELS,
+        .AudioGain { gain_millidb, .. } => gain_millidb >= -96_000 && gain_millidb <= 12_000,
+        .TitleText { text, .. } => text.len() <= MAX_CUE_TEXT_BYTES,
+        .TitleNumber { update, .. } => match update {
+            .Set { value } => value >= -999_999_999_999 && value <= 999_999_999_999,
+            .Delta { delta } => delta >= -999_999_999_999 && delta <= 999_999_999_999,
+        },
+        .Stream { target, .. } => target >= 1,
+        .Cue { list, cue } => list >= 1 && cue >= 1,
+        .Script { script } => script >= 1,
+        _ => true,
+    }
+}
+
+pub fn cue_name_is_valid(name: str) -> bool {
+    if name.trim().is_empty() || name.len() > MAX_CUE_NAME_BYTES { return false }
+    for ch in name.chars() {
+        if ch < 32 || ch == 127 { return false }
+    }
+    true
+}
+
+pub fn validate_cue_lists(lists: [CueList]) -> () fails { ModelError } {
+    if lists.len() > MAX_CUE_LISTS {
+        fail ModelError.TooMany { what: "cue_lists", count: lists.len(), maximum: MAX_CUE_LISTS }
+    }
+    let i = 0
+    while i < lists.len() {
+        let list = lists[i]
+        if list.id == 0 {
+            fail ModelError.InvalidId { value: 0 }
+        }
+        if !cue_name_is_valid(list.name) {
+            fail ModelError.EmptyName { what: "cue_lists.name" }
+        }
+        if list.cues.len() > MAX_CUES {
+            fail ModelError.TooMany { what: "cue_lists.cues", count: list.cues.len(), maximum: MAX_CUES }
+        }
+        let j = 0
+        while j < i {
+            if lists[j].id == list.id {
+                fail ModelError.DuplicateId { what: "cue_lists.id", id: list.id }
+            }
+            j += 1
+        }
+        let c = 0
+        while c < list.cues.len() {
+            let cue = list.cues[c]
+            if cue.id == 0 {
+                fail ModelError.InvalidId { value: 0 }
+            }
+            if !cue_name_is_valid(cue.name) {
+                fail ModelError.EmptyName { what: "cue_lists.cues.name" }
+            }
+            if cue.actions.len() > MAX_CUE_ACTIONS {
+                fail ModelError.TooMany { what: "cue_lists.cues.actions", count: cue.actions.len(), maximum: MAX_CUE_ACTIONS }
+            }
+            let k = 0
+            while k < c {
+                if list.cues[k].id == cue.id {
+                    fail ModelError.DuplicateId { what: "cue_lists.cues.id", id: cue.id }
+                }
+                k += 1
+            }
+            for action in cue.actions {
+                if !cue_action_is_valid(action) {
+                    fail ModelError.OutOfRange { field: "cue_lists.cues.actions" }
+                }
+            }
+            c += 1
+        }
+        i += 1
+    }
+}
+
+/// Shortcut key stroke.
+@derive(Eq, Show, std.Json)
+pub struct ShortcutKey {
+    pub key: str = ""
+    pub command: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+    pub scope: Option<str> = Option.None
+}
+
+impl std.Default for ShortcutKey {
+    fn default() -> Self { ShortcutKey { key: "", command: false, shift: false, alt: false, scope: Option.None } }
+}
+
+pub fn shortcut_key_stroke_is_valid(key: str) -> bool {
+    if key.is_empty() || key.len() > MAX_SHORTCUT_KEY_BYTES { return false }
+    let i = 0
+    while i < key.len() {
+        let b = std.text.byte(key, i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn shortcut_scope_is_valid(scope: str) -> bool {
+    match scope {
+        "program" | "preview" | "audio" | "media" | "titles" | "streaming" | "graphics"
+        | "playlist" | "cues" | "multiview" | "outputs" | "tools" | "window"
+        | "color" | "animation" | "designer" | "scopes" | "tool-color" | "tool-animation"
+        | "tool-designer" | "tool-scopes" => true,
+        _ => false,
+    }
+}
+
+pub fn shortcut_key_is_valid(stroke: ShortcutKey) -> bool {
+    shortcut_key_stroke_is_valid(stroke.key) && match stroke.scope {
+        .None => true,
+        .Some(scope) => shortcut_scope_is_valid(scope),
+    }
+}
+
+pub fn shortcut_key_is_mouse(stroke: ShortcutKey) -> bool {
+    stroke.key == "MouseMiddle" || stroke.key == "MouseBack" || stroke.key == "MouseForward"
+}
+
+pub fn shortcut_pair_clashes(a: ShortcutKey, b: ShortcutKey) -> bool {
+    let same = a.key == b.key && a.command == b.command && a.shift == b.shift && a.alt == b.alt
+    if !same { return false }
+    match (a.scope, b.scope) {
+        (.None, _) | (_, .None) => true,
+        (.Some(sa), .Some(sb)) => sa == sb,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ShortcutCueOperation {
+    Go { cue: Option<u64> = Option.None }
+    Stop
+    Back
+    Skip
+    Reset
+}
+
+impl std.Default for ShortcutCueOperation {
+    fn default() -> Self { ShortcutCueOperation.Go { cue: Option.None } }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ShortcutAction {
+    Actions { actions: Vec<CueAction> = [] }
+    Cue { list: u64 = 1, operation: ShortcutCueOperation = ShortcutCueOperation.Go { cue: Option.None } }
+    Script { script: u64 = 1 }
+}
+
+impl std.Default for ShortcutAction {
+    fn default() -> Self { ShortcutAction.Cue { list: 1, operation: ShortcutCueOperation.Stop } }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Shortcut {
+    pub id: u64 = 1
+    pub name: str = "Shortcut"
+    pub enabled: bool = true
+    pub key: Option<ShortcutKey> = Option.None
+    pub osc: Option<str> = Option.None
+    pub action: ShortcutAction = ShortcutAction.Cue { list: 1, operation: ShortcutCueOperation.Stop }
+}
+
+impl std.Default for Shortcut {
+    fn default() -> Self {
+        Shortcut {
+            id: 1,
+            name: "Shortcut",
+            enabled: true,
+            key: Option.None,
+            osc: Option.None,
+            action: ShortcutAction.Cue { list: 1, operation: ShortcutCueOperation.Stop },
+        }
+    }
+}
+
+pub fn validate_shortcut(shortcut: Shortcut) -> () fails { ModelError } {
+    if shortcut.id == 0 {
+        fail ModelError.InvalidId { value: 0 }
+    }
+    if shortcut.name.trim().is_empty() || shortcut.name.len() > MAX_SHORTCUT_NAME_BYTES {
+        fail ModelError.EmptyName { what: "shortcut.name" }
+    }
+    for ch in shortcut.name.chars() {
+        if ch < 32 || ch == 127 { fail ModelError.OutOfRange { field: "shortcut.name" } }
+    }
+    if shortcut.key is .Some(key) {
+        if !shortcut_key_is_valid(key) {
+            fail ModelError.OutOfRange { field: "shortcut.key" }
+        }
+    }
+    if shortcut.osc is .Some(osc) {
+        if osc.is_empty() || osc.len() > MAX_SHORTCUT_OSC_BYTES {
+            fail ModelError.OutOfRange { field: "shortcut.osc" }
+        }
+    }
+    match shortcut.action {
+        .Actions { actions } => {
+            if actions.is_empty() || actions.len() > 16 {
+                fail ModelError.OutOfRange { field: "shortcut.actions" }
+            }
+            for action in actions {
+                if !cue_action_is_valid(action) {
+                    fail ModelError.OutOfRange { field: "shortcut.actions" }
+                }
+                match action {
+                    .Wait { .. } | .Delay { .. } => fail ModelError.OutOfRange { field: "shortcut.actions" },
+                    _ => {},
+                }
+            }
+        },
+        .Cue { list, .. } => if list == 0 { fail ModelError.InvalidId { value: 0 } },
+        .Script { script } => if script == 0 { fail ModelError.InvalidId { value: 0 } },
+    }
+}
+
+pub fn validate_shortcuts(shortcuts: [Shortcut]) -> () fails { ModelError } {
+    if shortcuts.len() > MAX_SHORTCUTS {
+        fail ModelError.TooMany { what: "shortcuts", count: shortcuts.len(), maximum: MAX_SHORTCUTS }
+    }
+    let i = 0
+    while i < shortcuts.len() {
+        let shortcut = shortcuts[i]
+        validate_shortcut(shortcut)?
+        let j = 0
+        while j < i {
+            let prior = shortcuts[j]
+            if prior.id == shortcut.id {
+                fail ModelError.DuplicateId { what: "shortcuts.id", id: shortcut.id }
+            }
+            if prior.key is .Some(ka) && shortcut.key is .Some(kb) {
+                if shortcut_pair_clashes(ka, kb) {
+                    fail ModelError.DuplicateReference { what: "shortcut.key" }
+                }
+            }
+            if prior.osc is .Some(oa) && shortcut.osc is .Some(ob) {
+                if oa == ob {
+                    fail ModelError.DuplicateReference { what: "shortcut.osc" }
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+/// One named project script (RC-011).
+@derive(Eq, Show, Default, std.Json)
+pub struct Script {
+    pub id: u64 = 1
+    pub name: str = "Script"
+    pub source: str = ""
+}
+
+pub fn script_name_is_valid(name: str) -> bool {
+    if name.trim().is_empty() || name.len() > MAX_SCRIPT_NAME_BYTES { return false }
+    for ch in name.chars() {
+        if ch < 32 || ch == 127 { return false }
+    }
+    true
+}
+
+pub fn script_source_is_valid(source: str) -> bool {
+    if source.len() > MAX_SCRIPT_SOURCE_BYTES { return false }
+    for ch in source.chars() {
+        let allowed_control = ch == 10 || ch == 9 || ch == 13
+        if ch < 32 && !allowed_control { return false }
+    }
+    true
+}
+
+pub fn validate_scripts(scripts: [Script]) -> () fails { ModelError } {
+    if scripts.len() > MAX_SCRIPTS {
+        fail ModelError.TooMany { what: "scripts", count: scripts.len(), maximum: MAX_SCRIPTS }
+    }
+    let i = 0
+    while i < scripts.len() {
+        let script = scripts[i]
+        if script.id == 0 { fail ModelError.InvalidId { value: 0 } }
+        if !script_name_is_valid(script.name) {
+            fail ModelError.EmptyName { what: "scripts.name" }
+        }
+        if !script_source_is_valid(script.source) {
+            fail ModelError.OutOfRange { field: "scripts.source" }
+        }
+        let j = 0
+        while j < i {
+            if scripts[j].id == script.id {
+                fail ModelError.DuplicateId { what: "scripts.id", id: script.id }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+/// One waiting script run (schema 56/60).
+@derive(Copy, Eq, Show, std.Json)
+pub struct ScriptRun {
+    pub run: u64 = 1
+    pub script: u64 = 1
+    pub started_frame: u64 = 0
+    pub due_frame: u64 = 0
+}
+
+impl std.Default for ScriptRun {
+    fn default() -> Self { ScriptRun { run: 1, script: 1, started_frame: 0, due_frame: 0 } }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptFault {
+    pub run: u64 = 1
+    pub script: u64 = 1
+    pub frame: u64 = 0
+    pub detail: str = ""
+}
+
+impl std.Default for ScriptFault {
+    fn default() -> Self { ScriptFault { run: 1, script: 1, frame: 0, detail: "" } }
+}
+
+@derive(Eq, Show, std.Default, std.Json)
+pub struct ScriptRunState {
+    pub last_run: u64 = 0
+    pub runs: Vec<ScriptRun> = []
+    pub queued: Vec<ScriptRun> = []
+    pub faults: Vec<ScriptFault> = []
+}
+
+pub fn validate_script_run(state: ScriptRunState, scripts: [Script]) -> () fails { ModelError } {
+    if state.runs.len() > 8 || state.queued.len() > 8 {
+        fail ModelError.TooMany { what: "script_runs", count: state.runs.len() + state.queued.len(), maximum: 16 }
+    }
+    let all_runs: Vec<ScriptRun> = state.runs.clone()
+    all_runs.append_move(state.queued.clone())
+    let seen_scripts: Vec<u64> = []
+    let i = 0
+    while i < all_runs.len() {
+        let run = all_runs[i]
+        if run.run == 0 || run.run > state.last_run {
+            fail ModelError.OutOfRange { field: "script_runs" }
+        }
+        if contains_u64(seen_scripts, run.script) {
+            fail ModelError.DuplicateReference { what: "script_runs" }
+        }
+        seen_scripts.push(run.script)
+        let found = false
+        for script in scripts {
+            if script.id == run.script { found = true }
+        }
+        if !found { fail ModelError.UnknownInput { id: run.script } }
+        i += 1
+    }
+}
+
+/// Streaming protocol of a project stream target.
+@derive(Copy, Eq, Show, std.Json)
+pub enum StreamProtocol {
+    Rtmp
+    Rtmps
+    Srt
+    Hls
+    Omt
+}
+
+impl std.Default for StreamProtocol {
+    fn default() -> Self { StreamProtocol.Rtmp }
+}
+
+pub fn StreamProtocol.scheme(protocol: StreamProtocol) -> str {
+    match protocol {
+        .Rtmp => "rtmp",
+        .Rtmps => "rtmps",
+        .Srt => "srt",
+        .Hls => "hls",
+        .Omt => "omt",
+    }
+}
+
+pub fn StreamProtocol.carries_key(protocol: StreamProtocol) -> bool {
+    match protocol {
+        .Rtmp | .Rtmps | .Srt => true,
+        _ => false,
+    }
+}
+
+/// One configured streaming destination.
+@derive(Eq, Show, std.Json)
+pub struct StreamTarget {
+    pub id: u64 = 1
+    pub name: str = "Stream"
+    pub protocol: StreamProtocol = StreamProtocol.Rtmp
+    pub endpoint: str = ""
+    pub backup_endpoint: Option<str> = Option.None
+    pub key: Option<str> = Option.None
+    pub output: freemix.types.OutputId = freemix.types.OutputId { value: 1 }
+    pub startup: StartupPolicy = StartupPolicy.Stopped
+    pub running: bool = false
+    pub video_bitrate_kbps: u32 = 4500
+    pub reconnect_delay_ms: u32 = 200
+    pub reconnect_attempts: u32 = 10
+    pub srt_latency_ms: Option<u32> = Option.None
+    pub srt_passphrase: Option<str> = Option.None
+}
+
+impl std.Default for StreamTarget {
+    fn default() -> Self {
+        StreamTarget {
+            id: 1,
+            name: "Stream",
+            protocol: StreamProtocol.Rtmp,
+            endpoint: "",
+            backup_endpoint: Option.None,
+            key: Option.None,
+            output: freemix.types.OutputId { value: 1 },
+            startup: StartupPolicy.Stopped,
+            running: false,
+            video_bitrate_kbps: 4500,
+            reconnect_delay_ms: 200,
+            reconnect_attempts: 10,
+            srt_latency_ms: Option.None,
+            srt_passphrase: Option.None,
+        }
+    }
+}
+
+pub fn StreamTarget.validate(target: StreamTarget) -> () fails { ModelError } {
+    if target.id == 0 { fail ModelError.InvalidId { value: 0 } }
+    if target.name.trim().is_empty() {
+        fail ModelError.EmptyName { what: "stream_targets.name" }
+    }
+    if target.name.len() > MAX_STREAM_TARGET_NAME_BYTES {
+        fail ModelError.OutOfRange { field: "stream_targets.name" }
+    }
+    if target.endpoint.is_empty() || target.endpoint.len() > MAX_STREAM_ENDPOINT_BYTES {
+        fail ModelError.OutOfRange { field: "stream_targets.endpoint" }
+    }
+    let i = 0
+    while i < target.endpoint.len() {
+        let b = std.text.byte(target.endpoint, i)
+        if b <= 32 || b > 126 { fail ModelError.FormatMismatch { field: "stream_targets.endpoint" } }
+        i += 1
+    }
+    if StreamProtocol.carries_key(target.protocol) && target.key is .None {
+        fail ModelError.OutOfRange { field: "stream_targets.key" }
+    }
+    if !StreamProtocol.carries_key(target.protocol) && target.key is .Some(_) {
+        fail ModelError.FormatMismatch { field: "stream_targets.key" }
+    }
+    if target.key is .Some(key) {
+        if key.is_empty() || key.len() > 512 || key == "****" {
+            fail ModelError.OutOfRange { field: "stream_targets.key" }
+        }
+    }
+    if target.video_bitrate_kbps < 1000 || target.video_bitrate_kbps > 100_000 {
+        fail ModelError.OutOfRange { field: "stream_targets.video_bitrate_kbps" }
+    }
+    if target.reconnect_delay_ms < 100 || target.reconnect_delay_ms > 300_000 {
+        fail ModelError.OutOfRange { field: "stream_targets.reconnect" }
+    }
+    if target.reconnect_attempts > 10_000 {
+        fail ModelError.OutOfRange { field: "stream_targets.reconnect" }
+    }
+    if target.protocol == .Srt {
+        if target.srt_latency_ms is .Some(latency) {
+            if latency < 20 || latency > 60_000 {
+                fail ModelError.OutOfRange { field: "stream_targets.srt_latency" }
+            }
+        }
+        if target.srt_passphrase is .Some(passphrase) {
+            if passphrase.len() < 10 || passphrase.len() > 80 {
+                fail ModelError.OutOfRange { field: "stream_targets.srt_passphrase" }
+            }
+        }
+    } else if target.srt_latency_ms is .Some(_) || target.srt_passphrase is .Some(_) {
+        fail ModelError.FormatMismatch { field: "stream_targets.srt_options" }
+    }
+}
+
+/// A per-input video delay row (IN-022).
+@derive(Copy, Eq, Show, std.Json)
+pub struct InputVideoDelay {
+    pub input: freemix.types.InputId = freemix.types.InputId { value: 1 }
+    pub frames: u32 = 0
+}
+
+impl std.Default for InputVideoDelay {
+    fn default() -> Self { InputVideoDelay { input: freemix.types.InputId { value: 1 }, frames: 0 } }
+}
+
+pub fn validate_input_video_delays(delays: [InputVideoDelay], inputs: [freemix.types.InputId]) -> () fails { ModelError } {
+    for delay in delays {
+        let found = false
+        for input in inputs {
+            if input == delay.input { found = true }
+        }
+        if !found { fail ModelError.UnknownInput { id: delay.input.value } }
+        if delay.frames > MAX_INPUT_VIDEO_DELAY_FRAMES {
+            fail ModelError.OutOfRange { field: "input_video_delays.frames" }
+        }
+    }
+}
+
+/// Replay recording settings (OR-012).
+@derive(Eq, Show, std.Json)
+pub struct ReplaySettings {
+    pub sources: Vec<freemix.types.InputId> = []
+    pub retention_seconds: u32 = 600
+    pub storage_root: Option<str> = Option.None
+    pub auto_return_frames: Option<u32> = Option.None
+    pub transition_kind: ReplayTransitionKind = ReplayTransitionKind.Cut
+    pub transition_frames: u32 = 0
+}
+
+impl std.Default for ReplaySettings {
+    fn default() -> Self {
+        ReplaySettings {
+            sources: [],
+            retention_seconds: 600,
+            storage_root: Option.None,
+            auto_return_frames: Option.None,
+            transition_kind: ReplayTransitionKind.Cut,
+            transition_frames: 0,
+        }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum ReplayTransitionKind {
+    @std.Default(default) Cut
+    Fade
+}
+
+pub fn ReplaySettings.validate(settings: ReplaySettings, inputs: [freemix.types.InputId]) -> () fails { ModelError } {
+    if settings.sources.len() > MAX_REPLAY_SOURCES {
+        fail ModelError.TooMany { what: "replay.sources", count: settings.sources.len(), maximum: MAX_REPLAY_SOURCES }
+    }
+    if settings.retention_seconds < 10 || settings.retention_seconds > 3600 {
+        fail ModelError.OutOfRange { field: "replay.retention_seconds" }
+    }
+    if settings.storage_root is .Some(root) {
+        if root.is_empty() || root.len() > 1024 {
+            fail ModelError.OutOfRange { field: "replay.storage_root" }
+        }
+    }
+    if settings.auto_return_frames is .Some(frames) {
+        if frames > 300 { fail ModelError.OutOfRange { field: "replay.auto_return" } }
+    }
+    match settings.transition_kind {
+        .Cut => if settings.transition_frames != 0 { fail ModelError.OutOfRange { field: "replay.transition" } },
+        .Fade => if settings.transition_frames == 0 || settings.transition_frames > 600 {
+            fail ModelError.OutOfRange { field: "replay.transition" }
+        },
+    }
+    let i = 0
+    while i < settings.sources.len() {
+        let source = settings.sources[i]
+        let found = false
+        for input in inputs {
+            if input == source { found = true }
+        }
+        if !found { fail ModelError.UnknownInput { id: source.value } }
+        let j = 0
+        while j < i {
+            if settings.sources[j] == source {
+                fail ModelError.DuplicateReference { what: "replay.sources" }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+/// One highlight reel (OR-013 simplified).
+@derive(Eq, Show, Default, std.Json)
+pub struct ReelClip {
+    pub angle: freemix.types.InputId = freemix.types.InputId { value: 1 }
+    pub start_frame: u64 = 0
+    pub end_frame: u64 = 0
+    pub speed_basis_points: u32 = 10_000
+}
+
+@derive(Eq, Show, Default, std.Json)
+pub struct ReelSpec {
+    pub id: u64 = 1
+    pub name: str = "Reel"
+    pub clips: Vec<ReelClip> = []
+}
+
+pub fn validate_reels(reels: [ReelSpec], inputs: [freemix.types.InputId]) -> () fails { ModelError } {
+    if reels.len() > MAX_REELS {
+        fail ModelError.TooMany { what: "reels", count: reels.len(), maximum: MAX_REELS }
+    }
+    let i = 0
+    while i < reels.len() {
+        let reel = reels[i]
+        if reel.name.trim().is_empty() { fail ModelError.EmptyName { what: "reels.name" } }
+        if reel.name.len() > 128 { fail ModelError.OutOfRange { field: "reels.name" } }
+        if reel.clips.is_empty() { fail ModelError.EmptyName { what: "reels.clips" } }
+        let j = 0
+        while j < i {
+            if reels[j].id == reel.id {
+                fail ModelError.DuplicateId { what: "reels.id", id: reel.id }
+            }
+            j += 1
+        }
+        for clip in reel.clips {
+            if clip.end_frame <= clip.start_frame {
+                fail ModelError.OutOfRange { field: "reels.clips.trim" }
+            }
+            if clip.speed_basis_points < 2500 || clip.speed_basis_points > 40_000 {
+                fail ModelError.OutOfRange { field: "reels.clips.speed" }
+            }
+            let found = false
+            for input in inputs {
+                if input == clip.angle { found = true }
+            }
+            if !found { fail ModelError.UnknownInput { id: clip.angle.value } }
+        }
+        i += 1
+    }
+}
+
+/// Health alert rule override (RC-015 simplified).
+@derive(Eq, Show, Default, std.Json)
+pub struct AlertRuleSetting {
+    pub rule: str = ""
+    pub enabled: bool = true
+    pub threshold: i64 = 0
+    pub hysteresis: i64 = 0
+}
+
+pub fn validate_alert_rules(settings: [AlertRuleSetting]) -> () fails { ModelError } {
+    let i = 0
+    while i < settings.len() {
+        let s = settings[i]
+        if s.rule.is_empty() { fail ModelError.EmptyName { what: "alert_rules" } }
+        if s.threshold < 0 || s.hysteresis < 0 {
+            fail ModelError.OutOfRange { field: "alert_rules" }
+        }
+        let j = 0
+        while j < i {
+            if settings[j].rule == s.rule {
+                fail ModelError.DuplicateId { what: "alert_rules", id: i + 1 }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+/// Operator safe-area guide selection (SW-014).
+@derive(Copy, Eq, Show, std.Json)
+pub struct CustomGuide {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub width: u32 = 100
+    pub height: u32 = 100
+}
+
+impl std.Default for CustomGuide {
+    fn default() -> Self { CustomGuide { x: 0, y: 0, width: 100, height: 100 } }
+}
+
+pub fn CustomGuide.validate(guide: CustomGuide) -> () fails { ModelError } {
+    if guide.x > 10_000 || guide.y > 10_000 || guide.width > 10_000 || guide.height > 10_000 {
+        fail ModelError.OutOfRange { field: "safe_area_guides.custom" }
+    }
+    if guide.width == 0 || guide.height == 0 {
+        fail ModelError.EmptyName { what: "safe_area_guides.custom" }
+    }
+    if guide.x + guide.width > 10_000 || guide.y + guide.height > 10_000 {
+        fail ModelError.OutOfRange { field: "safe_area_guides.custom" }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SafeAreaGuideSelection {
+    pub action: bool = false
+    pub title: bool = true
+    pub center_4_3: bool = false
+    pub center_16_9: bool = false
+    pub center_9_16: bool = false
+    pub custom: Vec<CustomGuide> = []
+    pub outputs: bool = false
+}
+
+impl std.Default for SafeAreaGuideSelection {
+    fn default() -> Self {
+        SafeAreaGuideSelection {
+            action: false,
+            title: true,
+            center_4_3: false,
+            center_16_9: false,
+            center_9_16: false,
+            custom: [],
+            outputs: false,
+        }
+    }
+}
+
+pub fn SafeAreaGuideSelection.is_empty(guides: SafeAreaGuideSelection) -> bool {
+    !guides.action && !guides.title && !guides.center_4_3 && !guides.center_16_9
+        && !guides.center_9_16 && guides.custom.len() == 0
+}
+
+pub fn SafeAreaGuideSelection.validate(guides: SafeAreaGuideSelection) -> () fails { ModelError } {
+    if guides.custom.len() > MAX_CUSTOM_GUIDES {
+        fail ModelError.TooMany { what: "safe_area_guides.custom", count: guides.custom.len(), maximum: MAX_CUSTOM_GUIDES }
+    }
+    let i = 0
+    while i < guides.custom.len() {
+        guides.custom[i].validate()?
+        let j = 0
+        while j < i {
+            let a = guides.custom[j]
+            let b = guides.custom[i]
+            if a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height {
+                fail ModelError.DuplicateReference { what: "safe_area_guides.custom" }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+/// Scope monitor settings (SW-010).
+@derive(Copy, Eq, Show, std.Json)
+pub enum ScopeMonitorPoint {
+    Program
+    Preview
+    Input { input: freemix.types.InputId = freemix.types.InputId { value: 1 } }
+    Output { output: freemix.types.OutputId = freemix.types.OutputId { value: 1 } }
+    Bus { bus: freemix.types.BusId = freemix.types.BusId { value: 1 } }
+}
+
+impl std.Default for ScopeMonitorPoint {
+    fn default() -> Self { ScopeMonitorPoint.Program }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ScopeMonitorSettings {
+    pub point: ScopeMonitorPoint = ScopeMonitorPoint.Program
+    pub cadence_frames: u32 = 30
+}
+
+impl std.Default for ScopeMonitorSettings {
+    fn default() -> Self { ScopeMonitorSettings { point: ScopeMonitorPoint.Program, cadence_frames: 30 } }
+}
+
+/// One of the project's named production clocks (SW-013).
+@derive(Copy, Eq, Show, std.Json)
+pub enum ProductionClockKind {
+    ShowElapsed
+    TimeOfDay
+    MediaRemaining { input: Option<freemix.types.InputId> = Option.None }
+}
+
+impl std.Default for ProductionClockKind {
+    fn default() -> Self { ProductionClockKind.ShowElapsed }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProductionClock {
+    pub id: u64 = 1
+    pub name: str = "Clock"
+    pub kind: ProductionClockKind = ProductionClockKind.ShowElapsed
+}
+
+impl std.Default for ProductionClock {
+    fn default() -> Self { ProductionClock { id: 1, name: "Clock", kind: ProductionClockKind.ShowElapsed } }
+}
+
+pub fn validate_production_clocks(clocks: [ProductionClock], inputs: [freemix.types.InputId]) -> () fails { ModelError } {
+    let i = 0
+    while i < clocks.len() {
+        let clock = clocks[i]
+        if clock.id == 0 { fail ModelError.InvalidId { value: 0 } }
+        if clock.name.trim().is_empty() || clock.name.len() > 64 {
+            fail ModelError.EmptyName { what: "production_clocks.name" }
+        }
+        let j = 0
+        while j < i {
+            if clocks[j].id == clock.id {
+                fail ModelError.DuplicateId { what: "production_clocks.id", id: clock.id }
+            }
+            j += 1
+        }
+        match clock.kind {
+            .MediaRemaining { input } => {
+                if input is .Some(source) {
+                    let found = false
+                    for candidate in inputs {
+                        if candidate == source { found = true }
+                    }
+                    if !found { fail ModelError.UnknownInput { id: source.value } }
+                }
+            },
+            _ => {},
+        }
+        i += 1
+    }
+}
+
+/// Title timeline row (GX-001).
+@derive(Copy, Eq, Show, std.Json)
+pub struct TitleTimelineEntry {
+    pub input: freemix.types.InputId = freemix.types.InputId { value: 1 }
+    pub on: TitleShownOn = TitleShownOn.Program
+    pub since_frame: u64 = 0
+}
+
+impl std.Default for TitleTimelineEntry {
+    fn default() -> Self { TitleTimelineEntry { input: freemix.types.InputId { value: 1 }, on: TitleShownOn.Program, since_frame: 0 } }
+}
+
+/// Transition effects available to favourites (SW-002).
+@derive(Copy, Eq, Show, std.Json)
+pub enum TransitionEffect {
+    Cut
+    Fade
+    AlphaFade
+    Wipe
+    VerticalWipe
+    Slide
+    VerticalSlide
+    Zoom
+    Fly
+    FlyRotate
+    Cube
+    CubeZoom
+    CrossZoom
+    Merge
+    Stinger { slot: StingerSlot }
+}
+
+impl std.Default for TransitionEffect {
+    fn default() -> Self { TransitionEffect.Fade }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TransitionFavorite {
+    pub effect: TransitionEffect = TransitionEffect.Fade
+    pub duration_frames: TransitionFrames
+}
+
+impl std.Default for TransitionFavorite {
+    fn default() -> Self { TransitionFavorite { effect: TransitionEffect.Fade, duration_frames: TransitionFrames(30) } }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TransitionFavorites {
+    pub slots: Vec<TransitionFavorite> = default_transition_favorites()
+}
+
+pub fn default_transition_favorites() -> Vec<TransitionFavorite> {
+    [
+        TransitionFavorite { effect: TransitionEffect.Fade, duration_frames: transition_frames_default() },
+        TransitionFavorite { effect: TransitionEffect.Wipe, duration_frames: transition_frames_default() },
+        TransitionFavorite { effect: TransitionEffect.Fly, duration_frames: transition_frames_default() },
+        TransitionFavorite { effect: TransitionEffect.Cube, duration_frames: transition_frames_default() },
+    ].to_vec()
+}
+
+impl std.Default for TransitionFavorites {
+    fn default() -> Self { TransitionFavorites { slots: default_transition_favorites() } }
+}
+
+pub fn TransitionFavorites.validate(favorites: TransitionFavorites) -> () fails { ModelError } {
+    if favorites.slots.len() != TRANSITION_FAVORITE_COUNT {
+        fail ModelError.OutOfRange { field: "transition_favorites" }
+    }
+    for favorite in favorites.slots {
+        if favorite.duration_frames < 1 || favorite.duration_frames > MAX_TRANSITION_FAVORITE_DURATION_FRAMES {
+            fail ModelError.OutOfRange { field: "transition_favorites.duration_frames" }
+        }
+    }
+}
+
+/// One user animation preset (GX-011).
+@derive(Eq, Show, Default, std.Json)
+pub struct AnimationPreset {
+    pub id: u64 = 1
+    pub name: str = "Preset"
+    pub payload: str = ""
+}
+
+@derive(Eq, Show, Default, std.Json)
+pub struct AnimationPresetLibrary {
+    pub presets: Vec<AnimationPreset> = []
+}
+
+pub fn validate_animation_presets(library: AnimationPresetLibrary) -> () fails { ModelError } {
+    if library.presets.len() > MAX_ANIMATION_PRESETS {
+        fail ModelError.TooMany { what: "animation_presets", count: library.presets.len(), maximum: MAX_ANIMATION_PRESETS }
+    }
+    let i = 0
+    while i < library.presets.len() {
+        let preset = library.presets[i]
+        if preset.id == 0 { fail ModelError.InvalidId { value: 0 } }
+        if preset.name.trim().is_empty() {
+            fail ModelError.EmptyName { what: "animation_presets.name" }
+        }
+        if preset.name.len() > MAX_ANIMATION_PRESET_NAME_BYTES {
+            fail ModelError.OutOfRange { field: "animation_presets.name" }
+        }
+        let j = 0
+        while j < i {
+            let prior = library.presets[j]
+            if prior.id == preset.id {
+                fail ModelError.DuplicateId { what: "animation_presets.id", id: preset.id }
+            }
+            if prior.name == preset.name {
+                fail ModelError.DuplicateName { what: "animation_presets.name", name: preset.name }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+/// Grade value types (fm-grade simplified exact integer controls).
+@derive(Copy, Eq, Show, std.Json)
+pub struct GradeValues {
+    pub exposure_millistops: i64 = 0
+    pub contrast_milli: i64 = 1000
+    pub saturation_milli: i64 = 1000
+    pub temperature_kelvin: i64 = 6500
+    pub tint_milli: i64 = 0
+}
+
+impl std.Default for GradeValues {
+    fn default() -> Self {
+        GradeValues { exposure_millistops: 0, contrast_milli: 1000, saturation_milli: 1000, temperature_kelvin: 6500, tint_milli: 0 }
+    }
+}
+
+pub fn GradeValues.validate(values: GradeValues) -> () fails { ModelError } {
+    if values.exposure_millistops < -10_000 || values.exposure_millistops > 10_000 {
+        fail ModelError.OutOfRange { field: "grades.grade" }
+    }
+    if values.contrast_milli < 0 || values.contrast_milli > 4000 {
+        fail ModelError.OutOfRange { field: "grades.grade" }
+    }
+    if values.saturation_milli < 0 || values.saturation_milli > 4000 {
+        fail ModelError.OutOfRange { field: "grades.grade" }
+    }
+    if values.temperature_kelvin < 2000 || values.temperature_kelvin > 12_000 {
+        fail ModelError.OutOfRange { field: "grades.grade" }
+    }
+    if values.tint_milli < -1000 || values.tint_milli > 1000 {
+        fail ModelError.OutOfRange { field: "grades.grade" }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum CubeKind {
+    @std.Default(default) ThreeD
+    OneD
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectLut {
+    pub id: u64 = 1
+    pub name: str = "LUT"
+    pub kind: CubeKind = CubeKind.ThreeD
+    pub size: u32 = 17
+}
+
+impl std.Default for ProjectLut {
+    fn default() -> Self { ProjectLut { id: 1, name: "LUT", kind: CubeKind.ThreeD, size: 17 } }
+}
+
+pub fn ProjectLut.size_in_bounds(lut: ProjectLut) -> bool {
+    if lut.size < 2 { return false }
+    match lut.kind {
+        .OneD => lut.size <= 65_536,
+        .ThreeD => lut.size <= 128,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectGrade {
+    pub id: u64 = 1
+    pub name: str = "Grade"
+    pub grade: GradeValues = GradeValues {}
+}
+
+impl std.Default for ProjectGrade {
+    fn default() -> Self { ProjectGrade { id: 1, name: "Grade", grade: GradeValues {} } }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum GradeSource {
+    Library { id: u64 = 1 }
+    Inline { values: GradeValues = GradeValues {} }
+}
+
+impl std.Default for GradeSource {
+    fn default() -> Self { GradeSource.Inline { values: GradeValues {} } }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SceneLayerRef {
+    pub scene: freemix.types.SceneId = freemix.types.SceneId { value: 1 }
+    pub layer: freemix.types.LayerId = freemix.types.LayerId { value: 1 }
+}
+
+impl std.Default for SceneLayerRef {
+    fn default() -> Self { SceneLayerRef { scene: freemix.types.SceneId { value: 1 }, layer: freemix.types.LayerId { value: 1 } } }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct InputGradeAssignment {
+    pub input: freemix.types.InputId = freemix.types.InputId { value: 1 }
+    pub source: GradeSource = GradeSource.Inline { values: GradeValues {} }
+}
+
+impl std.Default for InputGradeAssignment {
+    fn default() -> Self {
+        InputGradeAssignment {
+            input: freemix.types.InputId { value: 1 },
+            source: GradeSource.Inline { values: GradeValues {} },
+        }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct LayerGradeAssignment {
+    pub target: SceneLayerRef = SceneLayerRef {}
+    pub source: GradeSource = GradeSource.Inline { values: GradeValues {} }
+}
+
+impl std.Default for LayerGradeAssignment {
+    fn default() -> Self {
+        LayerGradeAssignment { target: SceneLayerRef {}, source: GradeSource.Inline { values: GradeValues {} } }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectGrading {
+    pub grades: Vec<ProjectGrade> = []
+    pub luts: Vec<ProjectLut> = []
+    pub inputs: Vec<InputGradeAssignment> = []
+    pub layers: Vec<LayerGradeAssignment> = []
+    pub program: Option<GradeSource> = Option.None
+}
+
+impl std.Default for ProjectGrading {
+    fn default() -> Self {
+        ProjectGrading { grades: [], luts: [], inputs: [], layers: [], program: Option.None }
+    }
+}
+
+pub fn ProjectGrading.grade(grading: ProjectGrading, id: u64) -> Option<ProjectGrade> {
+    for grade in grading.grades {
+        if grade.id == id { return Option.Some(grade.clone()) }
+    }
+    Option.None
+}
+
+pub fn ProjectGrading.lut(grading: ProjectGrading, id: u64) -> Option<ProjectLut> {
+    for lut in grading.luts {
+        if lut.id == id { return Option.Some(lut.clone()) }
+    }
+    Option.None
+}
+
+pub fn ProjectGrading.check_source(grading: ProjectGrading, source: GradeSource) -> () fails { ModelError } {
+    match source {
+        .Library { id } => {
+            if grading.grade(id) is .None {
+                fail ModelError.UnknownInput { id }
+            }
+        },
+        .Inline { values } => values.validate()?,
+    }
+}
+
+pub fn ProjectGrading.validate(grading: ProjectGrading) -> () fails { ModelError } {
+    if grading.grades.len() > MAX_PROJECT_GRADES {
+        fail ModelError.TooMany { what: "grades", count: grading.grades.len(), maximum: MAX_PROJECT_GRADES }
+    }
+    if grading.luts.len() > MAX_PROJECT_LUTS {
+        fail ModelError.TooMany { what: "luts", count: grading.luts.len(), maximum: MAX_PROJECT_LUTS }
+    }
+    if grading.layers.len() > MAX_PROJECT_LAYER_GRADES {
+        fail ModelError.TooMany { what: "layer_grades", count: grading.layers.len(), maximum: MAX_PROJECT_LAYER_GRADES }
+    }
+    let i = 0
+    while i < grading.luts.len() {
+        let lut = grading.luts[i]
+        if lut.id == 0 { fail ModelError.InvalidId { value: 0 } }
+        if lut.name.trim().is_empty() { fail ModelError.EmptyName { what: "luts.name" } }
+        if lut.name.len() > MAX_LUT_NAME_BYTES { fail ModelError.OutOfRange { field: "luts.name" } }
+        if !lut.size_in_bounds() { fail ModelError.OutOfRange { field: "luts.size" } }
+        let j = 0
+        while j < i {
+            let prior = grading.luts[j]
+            if prior.id == lut.id { fail ModelError.DuplicateId { what: "luts.id", id: lut.id } }
+            if prior.name == lut.name { fail ModelError.DuplicateName { what: "luts.name", name: lut.name } }
+            j += 1
+        }
+        i += 1
+    }
+    let g = 0
+    while g < grading.grades.len() {
+        let grade = grading.grades[g]
+        if grade.id == 0 { fail ModelError.InvalidId { value: 0 } }
+        if grade.name.trim().is_empty() { fail ModelError.EmptyName { what: "grades.name" } }
+        if grade.name.len() > MAX_GRADE_NAME_BYTES { fail ModelError.OutOfRange { field: "grades.name" } }
+        grade.grade.validate()?
+        let j = 0
+        while j < g {
+            let prior = grading.grades[j]
+            if prior.id == grade.id { fail ModelError.DuplicateId { what: "grades.id", id: grade.id } }
+            if prior.name == grade.name { fail ModelError.DuplicateName { what: "grades.name", name: grade.name } }
+            j += 1
+        }
+        g += 1
+    }
+    for assignment in grading.inputs {
+        grading.check_source(assignment.source)?
+    }
+    for assignment in grading.layers {
+        grading.check_source(assignment.source)?
+    }
+    if grading.program is .Some(source) {
+        grading.check_source(source)?
+    }
+}
+
+/// Logical output routing (SW-012).
+@derive(Copy, Eq, Show, std.Json)
+pub enum LogicalMultiViewCell {
+    Program
+    Preview
+    Input { input: freemix.types.InputId = freemix.types.InputId { value: 1 } }
+    Mix { number: MixBankIndex }
+    Output { slot: LogicalOutputSlot }
+}
+
+impl std.Default for LogicalMultiViewCell {
+    fn default() -> Self { LogicalMultiViewCell.Program }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum LogicalOutputSource {
+    Program
+    Preview
+    Input { input: freemix.types.InputId = freemix.types.InputId { value: 1 } }
+    Mix { number: MixBankIndex }
+    MultiView { cells: Vec<LogicalMultiViewCell> = [] }
+}
+
+impl std.Default for LogicalOutputSource {
+    fn default() -> Self { LogicalOutputSource.Program }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum LogicalOverlayPolicy {
+    All
+    Clean
+    Channels { channels: Vec<u64> = [] }
+    Routed
+}
+
+impl std.Default for LogicalOverlayPolicy {
+    fn default() -> Self { LogicalOverlayPolicy.All }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LogicalAudioMap {
+    Master
+    Bus { bus: freemix.types.BusId = freemix.types.BusId { value: 1 } }
+    FollowVideo
+}
+
+impl std.Default for LogicalAudioMap {
+    fn default() -> Self { LogicalAudioMap.Master }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LogicalOutputConfig {
+    pub slot: LogicalOutputSlot
+    pub output: freemix.types.OutputId = freemix.types.OutputId { value: 1 }
+    pub source: LogicalOutputSource = LogicalOutputSource.Program
+    pub overlays: LogicalOverlayPolicy = LogicalOverlayPolicy.All
+    pub audio: LogicalAudioMap = LogicalAudioMap.Master
+}
+
+impl std.Default for LogicalOutputConfig {
+    fn default() -> Self {
+        LogicalOutputConfig {
+            slot: LogicalOutputSlot(1),
+            output: freemix.types.OutputId { value: 1 },
+            source: LogicalOutputSource.Program,
+            overlays: LogicalOverlayPolicy.All,
+            audio: LogicalAudioMap.Master,
+        }
+    }
+}
+
+pub fn validate_logical_outputs(
+    configs: [LogicalOutputConfig],
+    outputs: [freemix.types.OutputId],
+    inputs: [freemix.types.InputId],
+    buses: [freemix.types.BusId],
+) -> () fails { ModelError } {
+    if configs.len() > MAX_LOGICAL_OUTPUTS {
+        fail ModelError.TooMany { what: "logical_outputs", count: configs.len(), maximum: MAX_LOGICAL_OUTPUTS }
+    }
+    let i = 0
+    while i < configs.len() {
+        let config = configs[i]
+        if i > 0 && configs[i - 1].slot >= config.slot {
+            fail ModelError.OutOfRange { field: "logical_outputs" }
+        }
+        let j = 0
+        while j < i {
+            if configs[j].output == config.output {
+                fail ModelError.DuplicateId { what: "logical_outputs.output", id: config.output.value }
+            }
+            j += 1
+        }
+        let found_output = false
+        for output in outputs { if output == config.output { found_output = true } }
+        if !found_output { fail ModelError.UnknownOutput { id: config.output.value } }
+        match config.audio {
+            .Bus { bus } => {
+                let found = false
+                for candidate in buses { if candidate == bus { found = true } }
+                if !found { fail ModelError.UnknownBus { id: bus.value } }
+            },
+            _ => {},
+        }
+        match config.source {
+            .Program | .Preview => {},
+            .Input { input } => {
+                let found = false
+                for candidate in inputs { if candidate == input { found = true } }
+                if !found { fail ModelError.UnknownInput { id: input.value } }
+            },
+            .Mix { number } => {
+                if number < 1 || number > MAX_MIX_NUMBER {
+                    fail ModelError.UnknownMix { number }
+                }
+            },
+            .MultiView { cells } => {
+                if cells.is_empty() {
+                    fail ModelError.EmptyName { what: "logical_outputs.source" }
+                }
+                if cells.len() > MAX_MULTIVIEW_CELLS {
+                    fail ModelError.TooMany { what: "logical_outputs.source", count: cells.len(), maximum: MAX_MULTIVIEW_CELLS }
+                }
+                let c = 0
+                while c < cells.len() {
+                    let cell = cells[c]
+                    let d = 0
+                    while d < c {
+                        if cells[d] == cell {
+                            fail ModelError.DuplicateReference { what: "logical_outputs.source" }
+                        }
+                        d += 1
+                    }
+                    match cell {
+                        .Program | .Preview => {},
+                        .Input { input } => {
+                            let found = false
+                            for candidate in inputs { if candidate == input { found = true } }
+                            if !found { fail ModelError.UnknownInput { id: input.value } }
+                        },
+                        .Mix { number } => {
+                            if number < 1 || number > MAX_MIX_NUMBER {
+                                fail ModelError.UnknownMix { number }
+                            }
+                        },
+                        .Output { slot } => {
+                            if slot == config.slot {
+                                fail ModelError.SelfReference { what: "logical_outputs.source" }
+                            }
+                            let found = false
+                            for candidate in configs { if candidate.slot == slot { found = true } }
+                            if !found { fail ModelError.OutOfRange { field: "logical_outputs.source" } }
+                        },
+                    }
+                    c += 1
+                }
+            },
+        }
+        match config.overlays {
+            .Channels { channels } => {
+                if channels.len() > MAX_OVERLAY_CHANNELS {
+                    fail ModelError.OutOfRange { field: "logical_outputs.overlays" }
+                }
+                let a = 0
+                while a < channels.len() {
+                    if channels[a] < 1 || channels[a] > MAX_OVERLAY_CHANNELS {
+                        fail ModelError.OutOfRange { field: "logical_outputs.overlays" }
+                    }
+                    let b = 0
+                    while b < a {
+                        if channels[b] == channels[a] {
+                            fail ModelError.DuplicateReference { what: "logical_outputs.overlays" }
+                        }
+                        b += 1
+                    }
+                    a += 1
+                }
+            },
+            _ => {},
+        }
+        i += 1
+    }
+    let edges: Vec<Vec<u64>> = []
+    let c = 0
+    while c < configs.len() {
+        let nexts: Vec<u64> = []
+        match configs[c].source {
+            .MultiView { cells } => {
+                for cell in cells {
+                    match cell {
+                        .Output { slot: target } => {
+                            let target_value: u64 = target
+                            let d = 0
+                            while d < configs.len() {
+                                let slot_value: u64 = configs[d].slot
+                                if slot_value == target_value { nexts.push(d) }
+                                d += 1
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+        edges.push(nexts)
+        c += 1
+    }
+    let check = 0
+    while check < configs.len() {
+        if node_reaches(check, check, edges.clone()) {
+            fail ModelError.Cycle { what: "logical_outputs.source" }
+        }
+        check += 1
+    }
+}
+
+/// Fullscreen display output configuration (OR-011).
+@derive(Eq, Show, std.Json)
+pub enum DisplaySelector {
+    Id { id: u64 = 0 }
+    Name { name: str = "" }
+    Index { index: u64 = 0 }
+}
+
+impl std.Default for DisplaySelector {
+    fn default() -> Self { DisplaySelector.Id { id: 0 } }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DisplayOutputSource {
+    Program
+    Preview
+    Output { output: freemix.types.OutputId = freemix.types.OutputId { value: 1 } }
+    Multiview { slot: u64 = 1 }
+    Confidence { slot: u64 = 1 }
+}
+
+impl std.Default for DisplayOutputSource {
+    fn default() -> Self { DisplayOutputSource.Program }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DisplayModeRequest {
+    Current
+    Custom { width: u32 = 1920, height: u32 = 1080, refresh_millihertz: u32 = 60_000 }
+}
+
+impl std.Default for DisplayModeRequest {
+    fn default() -> Self { DisplayModeRequest.Current }
+}
+
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum HdrRequest {
+    @std.Default(default) Off
+    Auto
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DisplayOutputConfig {
+    pub display: DisplaySelector = DisplaySelector.Id { id: 0 }
+    pub source: DisplayOutputSource = DisplayOutputSource.Program
+    pub mode: DisplayModeRequest = DisplayModeRequest.Current
+    pub scaling: freemix.types.OutputScaling = freemix.types.OutputScaling.Fit
+    pub hdr: HdrRequest = HdrRequest.Off
+}
+
+impl std.Default for DisplayOutputConfig {
+    fn default() -> Self {
+        DisplayOutputConfig {
+            display: DisplaySelector.Id { id: 0 },
+            source: DisplayOutputSource.Program,
+            mode: DisplayModeRequest.Current,
+            scaling: freemix.types.OutputScaling.Fit,
+            hdr: HdrRequest.Off,
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DisplayOutputEntry {
+    pub slot: DisplayOutputSlot
+    pub config: DisplayOutputConfig = DisplayOutputConfig {}
+}
+
+impl std.Default for DisplayOutputEntry {
+    fn default() -> Self { DisplayOutputEntry { slot: DisplayOutputSlot(1), config: DisplayOutputConfig {} } }
+}
+
+pub fn validate_display_outputs(
+    entries: [DisplayOutputEntry],
+    outputs: [freemix.types.OutputId],
+) -> () fails { ModelError } {
+    if entries.len() > MAX_DISPLAY_OUTPUTS {
+        fail ModelError.TooMany { what: "display_outputs", count: entries.len(), maximum: MAX_DISPLAY_OUTPUTS }
+    }
+    let i = 0
+    while i < entries.len() {
+        let entry = entries[i]
+        if entry.slot < 1 || entry.slot > MAX_DISPLAY_OUTPUTS {
+            fail ModelError.OutOfRange { field: "display_outputs.slot" }
+        }
+        let j = 0
+        while j < i {
+            if entries[j].slot == entry.slot {
+                fail ModelError.DuplicateId { what: "display_outputs.slot", id: entry.slot }
+            }
+            j += 1
+        }
+        match entry.config.display {
+            .Id { id } => if id == 0 { fail ModelError.OutOfRange { field: "display_outputs.display" } },
+            .Name { name } => if name.trim().is_empty() { fail ModelError.EmptyName { what: "display_outputs.display" } },
+            .Index { index } => if index > 255 { fail ModelError.OutOfRange { field: "display_outputs.display" } },
+        }
+        match entry.config.mode {
+            .Current => {},
+            .Custom { width, height, refresh_millihertz } => {
+                if width < 1 || height < 1 || width > 16_384 || height > 16_384 || refresh_millihertz > 1_000_000 {
+                    fail ModelError.OutOfRange { field: "display_outputs.mode" }
+                }
+            },
+        }
+        match entry.config.source {
+            .Output { output } => {
+                let found = false
+                for candidate in outputs { if candidate == output { found = true } }
+                if !found { fail ModelError.UnknownOutput { id: output.value } }
+            },
+            .Multiview { slot } | .Confidence { slot } => {
+                if slot < 1 || slot > 2 { fail ModelError.OutOfRange { field: "display_outputs.source" } }
+            },
+            _ => {},
+        }
+        i += 1
+    }
+    // No display may be claimed by both slots.
+    if entries.len() == 2 {
+        let a = entries[0].config.display
+        let b = entries[1].config.display
+        if display_selector_equal(a, b) {
+            fail ModelError.DuplicateReference { what: "display_outputs.display" }
+        }
+    }
+}
+
+priv fn display_selector_equal(a: DisplaySelector, b: DisplaySelector) -> bool {
+    a == b
+}
+
+@derive(Eq, Show, Default, std.Json)
+pub struct FadeToBlackDuration {
+    pub output: freemix.types.OutputId = freemix.types.OutputId { value: 1 }
+    pub frames: u32 = 30
+}
+
+@derive(Eq, Show, Default, std.Json)
+pub struct RestoreTokenEntry {
+    pub input: freemix.types.InputId = freemix.types.InputId { value: 1 }
+    pub token: str = ""
+}
+
+/// Project frame rate, video, and audio format settings.
+@derive(Eq, Show, std.Json)
+pub struct ProjectSettings {
+    pub frame_rate: freemix.types.FrameRate = freemix.types.FPS_30
+    pub video: freemix.types.VideoFormat = default_video_format()
+    pub audio: freemix.types.AudioFormat = default_audio_format()
+}
+
+impl std.Default for ProjectSettings {
+    fn default() -> Self {
+        ProjectSettings {
+            frame_rate: freemix.types.FPS_30,
+            video: default_video_format(),
+            audio: default_audio_format(),
+        }
+    }
+}
+
+pub fn default_video_format() -> freemix.types.VideoFormat {
+    freemix.types.VideoFormat {
+        dims: freemix.types.VideoDimensions { width: 1920, height: 1080 },
+        rate: freemix.types.FPS_30,
+        pixel: freemix.types.PixelFormat.Rgba8,
+        scan: freemix.types.ScanMode.Progressive,
+        color: freemix.types.BT709_LIMITED,
+    }
+}
+
+pub fn default_audio_format() -> freemix.types.AudioFormat {
+    freemix.types.AudioFormat {
+        sample_rate: 48_000,
+        channels: 2,
+        layout: freemix.types.ChannelLayout.Stereo,
+        sample: freemix.types.SampleFormat.S16,
+    }
+}
+
+/// Output video and audio formats.
+@derive(Eq, Show, std.Json)
+pub struct OutputFormat {
+    pub video: freemix.types.VideoFormat = default_video_format()
+    pub audio: freemix.types.AudioFormat = default_audio_format()
+}
+
+impl std.Default for OutputFormat {
+    fn default() -> Self { OutputFormat { video: default_video_format(), audio: default_audio_format() } }
+}

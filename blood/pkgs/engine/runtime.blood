@@ -1,0 +1,573 @@
+namespace freemix.engine
+
+// ---------------------------------------------------------------------------
+// Volatile runtime realization tracking and the pure frame tick. Nothing in
+// this file reads a clock or touches host services: frame and now_ms are
+// explicit parameters and the whole tick is a pure value transition.
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct RealizationSnapshot {
+    pub revision: u64
+    pub phase: freemix.command.LifecyclePhase
+    pub scheduled: Vec<EngineDomain>
+    pub realized: Vec<EngineDomain>
+}
+
+pub struct EngineRuntime {
+    pub frame: u64
+    pub last_tick_ms: u64
+    pub lifecycle: Option<freemix.command.Lifecycle<EngineDomain, str>>
+    pub snapshot: Option<RealizationSnapshot>
+    pub diagnostics: Vec<EngineDiagnostic>
+}
+
+pub fn EngineRuntime.new() -> EngineRuntime {
+    EngineRuntime {
+        frame: 0
+        last_tick_ms: 0
+        lifecycle: .None
+        snapshot: .None
+        diagnostics: []
+    }
+}
+
+fn snapshot_of(lc: freemix.command.Lifecycle<EngineDomain, str>) -> RealizationSnapshot {
+    let realized: Vec<EngineDomain> = []
+    for i in 0..lc.scheduled.len() {
+        let domain = lc.scheduled[i].clone()
+        if lc.realized.contains(domain.clone()) {
+            realized.push(domain)
+        }
+    }
+    RealizationSnapshot {
+        revision: lc.revision.value
+        phase: lc.phase
+        scheduled: lc.scheduled.clone()
+        realized
+    }
+}
+
+/// CE domains touched by a command, used to schedule its realization.
+pub fn scheduled_domains(command: EngineCommand) -> Vec<EngineDomain> {
+    match command {
+        .StreamStart { .. } | .StreamStop { .. } | .StreamRestart { .. }
+        | .SetStreamArmed { .. } | .AddStream { .. } | .RemoveStream { .. } => [EngineDomain.Stream].to_vec(),
+        .RecordStart { .. } | .RecordStop { .. } | .ArmRecorder { .. } => [EngineDomain.Record].to_vec(),
+        .SetInputAudioStrip { .. } | .SetStripGain { .. } | .SetStripBalance { .. }
+        | .SetStripPan { .. } | .SetStripMute { .. } | .SetStripSolo { .. }
+        | .SetStripFollowVideo { .. } | .SetStripDelay { .. } | .SetStripMasterSend { .. }
+        | .SetStripSend { .. } | .ConfigureStripDsp { .. } | .SetBusGain { .. }
+        | .SetBusMute { .. } | .SetMasterGain { .. } | .SetMasterMute { .. } => [EngineDomain.Audio].to_vec(),
+        .AddTitle { .. } | .SetTitleFields { .. } | .SetTitleField { .. }
+        | .TitleAdjustNumber { .. } | .TitleTake { .. } | .TitleOffAir { .. }
+        | .TitlePlay { .. } | .TitlePause { .. } | .TitleSeek { .. }
+        | .TitleSetSpeed { .. } | .TitleSetMode { .. } => [EngineDomain.Titles].to_vec(),
+        .SetPlaylist { .. } | .PlaylistControl { .. } | .MediaConfigure { .. }
+        | .MediaControl { .. } => [EngineDomain.Playback].to_vec(),
+        .ReplayControl { .. } => [EngineDomain.Replay].to_vec(),
+        .SetCueList { .. } | .CueControl { .. } | .SetShortcut { .. }
+        | .RemoveShortcut { .. } | .FireShortcut { .. } => [EngineDomain.Automation, EngineDomain.Cues].to_vec(),
+        .SetScript { .. } | .RemoveScript { .. } | .RunScript { .. }
+        | .RunScriptActions { .. } | .StopScript { .. } => [EngineDomain.Script].to_vec(),
+        .ReplaceProject { .. } => [
+            EngineDomain.Switcher
+            EngineDomain.Audio
+            EngineDomain.Titles
+            EngineDomain.Playback
+            EngineDomain.Replay
+            EngineDomain.Record
+            EngineDomain.Stream
+            EngineDomain.Script
+            EngineDomain.Automation
+            EngineDomain.Cues
+        ].to_vec(),
+        _ => [EngineDomain.Switcher].to_vec(),
+    }
+}
+
+/// Begins realization tracking for a newly committed revision: supersedes an
+/// active older lifecycle, creates a new one, moves Accepted -> Preparing ->
+/// Scheduled over `domains`, and emits observer runtime events.
+pub fn runtime_begin(
+    mut runtime: EngineRuntime,
+    revision: u64,
+    domains: Vec<EngineDomain>,
+    boundary: u64,
+) -> Vec<EngineRuntimeEvent> {
+    let emitted: Vec<EngineRuntimeEvent> = []
+    match runtime.lifecycle.clone() {
+        .Some(previous) => {
+            let active = !previous.phase.is_terminal()
+            if active && revision > previous.revision.value {
+                let older = previous.clone()
+                try {
+                    older.supersede(freemix.command.Revision.new(revision))?
+                    emitted.push(EngineRuntimeEvent.Superseded {
+                        revision: older.revision.value
+                        by_revision: revision
+                    })
+                } catch {
+                    _ => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    let lc: freemix.command.Lifecycle<EngineDomain, str> =
+        freemix.command.Lifecycle.new(freemix.command.Revision.new(revision))
+    try {
+        lc.begin_preparing()?
+    } catch {
+        _ => {}
+    }
+    let schedule_list: Vec<freemix.command.ScheduledDomain<EngineDomain>> = []
+    for domain in domains {
+        schedule_list.push(freemix.command.ScheduledDomain.new(domain, boundary))
+    }
+    if schedule_list.len() > 0 {
+        try {
+            lc.schedule(schedule_list.clone())?
+        } catch {
+            _ => {}
+        }
+    }
+    let snap = snapshot_of(lc.clone())
+    runtime.snapshot = .Some(snap.clone())
+    runtime.lifecycle = .Some(lc)
+    emitted.push(EngineRuntimeEvent.LifecycleChanged {
+        revision
+        phase: snap.phase
+    })
+    emitted.push(EngineRuntimeEvent.Snapshot {
+        revision: snap.revision
+        phase: snap.phase
+        scheduled: snap.scheduled.clone()
+        realized: snap.realized.clone()
+    })
+    emitted
+}
+
+/// Marks one scheduled domain realized under a volatile runtime generation.
+pub fn runtime_realize(
+    mut runtime: EngineRuntime,
+    domain: EngineDomain,
+    generation: u64,
+) -> Vec<EngineRuntimeEvent> {
+    let emitted: Vec<EngineRuntimeEvent> = []
+    match runtime.lifecycle.clone() {
+        .Some(current) => {
+            let lc = current.clone()
+            try {
+                lc.realize(domain.clone(), freemix.command.RuntimeGeneration.new(generation))?
+            } catch {
+                _ => return emitted
+            }
+            let snap = snapshot_of(lc.clone())
+            runtime.snapshot = .Some(snap.clone())
+            runtime.lifecycle = .Some(lc)
+            emitted.push(EngineRuntimeEvent.DomainRealized {
+                revision: snap.revision
+                domain
+                generation
+            })
+            emitted.push(EngineRuntimeEvent.LifecycleChanged {
+                revision: snap.revision
+                phase: snap.phase
+            })
+            emitted.push(EngineRuntimeEvent.Snapshot {
+                revision: snap.revision
+                phase: snap.phase
+                scheduled: snap.scheduled.clone()
+                realized: snap.realized.clone()
+            })
+        }
+        .None => {}
+    }
+    emitted
+}
+
+/// Terminates the active lifecycle with a failure disposition.
+pub fn runtime_fail(
+    mut runtime: EngineRuntime,
+    detail: str,
+    disposition: freemix.command.FailureDisposition,
+) -> Vec<EngineRuntimeEvent> {
+    let emitted: Vec<EngineRuntimeEvent> = []
+    match runtime.lifecycle.clone() {
+        .Some(current) => {
+            let lc = current.clone()
+            try {
+                lc.fail(detail.clone(), disposition)?
+            } catch {
+                _ => return emitted
+            }
+            let snap = snapshot_of(lc.clone())
+            runtime.snapshot = .Some(snap.clone())
+            runtime.lifecycle = .Some(lc)
+            emitted.push(EngineRuntimeEvent.DomainFailed {
+                revision: snap.revision
+                detail: detail.clone()
+            })
+            emitted.push(EngineRuntimeEvent.LifecycleChanged {
+                revision: snap.revision
+                phase: snap.phase
+            })
+        }
+        .None => {}
+    }
+    emitted
+}
+
+/// Supersedes the active lifecycle without starting a new one.
+pub fn runtime_supersede(mut runtime: EngineRuntime, by_revision: u64) -> Vec<EngineRuntimeEvent> {
+    let emitted: Vec<EngineRuntimeEvent> = []
+    match runtime.lifecycle.clone() {
+        .Some(current) => {
+            let lc = current.clone()
+            try {
+                lc.supersede(freemix.command.Revision.new(by_revision))?
+            } catch {
+                _ => return emitted
+            }
+            let snap = snapshot_of(lc.clone())
+            runtime.snapshot = .Some(snap.clone())
+            runtime.lifecycle = .Some(lc)
+            emitted.push(EngineRuntimeEvent.Superseded {
+                revision: snap.revision
+                by_revision
+            })
+            emitted.push(EngineRuntimeEvent.LifecycleChanged {
+                revision: snap.revision
+                phase: snap.phase
+            })
+        }
+        .None => {}
+    }
+    emitted
+}
+
+pub fn runtime_phase(runtime: EngineRuntime) -> Option<freemix.command.LifecyclePhase> {
+    match runtime.lifecycle.clone() {
+        .Some(lc) => .Some(lc.phase),
+        .None => .None,
+    }
+}
+
+pub fn runtime_records(runtime: EngineRuntime) -> Vec<freemix.command.LifecycleRecord<EngineDomain, str>> {
+    match runtime.lifecycle.clone() {
+        .Some(lc) => lc.records(),
+        .None => [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tick.
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptWork {
+    pub run: u64
+    pub script: u64
+    pub frame: u64
+    pub resume: bool
+}
+
+pub struct TickResult {
+    pub show: ShowState
+    pub runtime: EngineRuntime
+    pub events: Vec<EngineEvent>
+    pub diagnostics: Vec<EngineDiagnostic>
+    pub script_work: Vec<ScriptWork>
+    pub runtime_events: Vec<EngineRuntimeEvent>
+}
+
+fn title_state_token(state: freemix.titles.RuntimeState) -> str {
+    match state {
+        .Loaded => "loaded"
+        .Idle => "idle"
+        .In => "in"
+        .OnAir => "on_air"
+        .Out => "out"
+        .OffAir => "off_air"
+    }
+}
+
+/// Advances every frame-driven subsystem by one output frame. The tick is a
+/// pure function: frame and now_ms are provided by the outer authority; the
+/// durable revision does not move (runtime_update), and volatile observations
+/// are returned separately.
+pub fn tick_frame(
+    show: ShowState,
+    runtime: EngineRuntime,
+    frame: u64,
+    now_ms: u64,
+) -> TickResult {
+    let draft = show.clone()
+    let next_runtime = runtime.clone()
+    next_runtime.frame = frame
+    next_runtime.last_tick_ms = now_ms
+    let events: Vec<EngineEvent> = []
+    let diagnostics: Vec<EngineDiagnostic> = []
+    let script_work: Vec<ScriptWork> = []
+    let runtime_events: Vec<EngineRuntimeEvent> = []
+    draft.current_frame = frame
+    draft.action_budget_used = 0
+
+    // 1. Switcher transitions, T-bar, FTB, overlays, stinger phases.
+    match apply_switcher(mut draft, freemix.switcher.SwitcherCommand.Tick, mut events) {
+        .Ok(()) => {}
+        .Err(rejection) => diagnostics.push(EngineDiagnostic.RefusedWork {
+            frame
+            detail: rejection.message.clone()
+        }),
+    }
+
+    // 2. Title playback (in/out phase elapsed, animation scene time).
+    let frame_ms = draft.frame_ms()
+    let i = 0
+    while i < draft.titles.len() {
+        let runtime = draft.titles[i].runtime.clone()
+        let before = runtime.playback.state
+        runtime.advance(frame_ms)
+        let after = runtime.playback.state
+        let channel = draft.titles[i].on_air_channel
+        draft.titles[i].runtime = runtime
+        if before != after {
+            let input = draft.titles[i].input
+            events.push(EngineEvent.TitlePlaybackChanged {
+                input
+                state: title_state_token(after)
+            })
+            if after == .OffAir {
+                match channel {
+                    .Some(ch) => {
+                        match apply_switcher(
+                            mut draft,
+                            freemix.switcher.SwitcherCommand.OverlayOff { channel: ch },
+                            mut events,
+                        ) {
+                            .Ok(()) => {
+                                draft.titles[i].on_air_channel = .None
+                                events.push(EngineEvent.TitleOffAir { input })
+                            }
+                            .Err(rejection) => diagnostics.push(EngineDiagnostic.RefusedWork {
+                                frame
+                                detail: rejection.message.clone()
+                            }),
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        i += 1
+    }
+
+    // 3. Media transports.
+    let m = 0
+    while m < draft.media.len() {
+        let playback = draft.media[m].playback.clone()
+        let before = playback.state
+        let tick = playback.tick()
+        let input = draft.media[m].input
+        draft.media[m].playback = playback
+        if before != tick.state {
+            events.push(EngineEvent.MediaStateChanged {
+                input
+                state: media_state_token(tick.state)
+            })
+        }
+        for media_event in tick.events {
+            match media_event {
+                .Ended { .. } | .Looped { .. } => {
+                    events.push(EngineEvent.MediaStateChanged {
+                        input
+                        state: media_state_token(tick.state)
+                    })
+                }
+                _ => {}
+            }
+        }
+        m += 1
+    }
+
+    // 4. Playlist auto-advance clock.
+    match draft.playlist.state {
+        .Playing { entry, take, cycle, started_frame } => {
+            let entries = draft.playlist.entries.clone()
+            let index = find_playlist_entry(entries.clone(), entry)
+            match index {
+                .Some(pos) => {
+                    let current = entries[pos].clone()
+                    let elapsed = frame.saturating_sub(started_frame)
+                    if elapsed >= current.duration_frames {
+                        let following = next_enabled_after(entries.clone(), entry)
+                        match following {
+                            .Some(next_id) => {
+                                match playlist_start_entry(mut draft, next_id, frame, cycle, mut events) {
+                                    .Ok(()) => {}
+                                    .Err(rejection) => diagnostics.push(EngineDiagnostic.RefusedWork {
+                                        frame
+                                        detail: rejection.message.clone()
+                                    }),
+                                }
+                            }
+                            .None => {
+                                match draft.playlist.loop_mode {
+                                    .Off => {
+                                        draft.playlist.state = .Finished { last: .Some(entry) }
+                                        events.push(EngineEvent.PlaylistChanged)
+                                    }
+                                    .One => {
+                                        match playlist_start_entry(mut draft, entry, frame, cycle + 1, mut events) {
+                                            .Ok(()) => {}
+                                            .Err(rejection) => diagnostics.push(EngineDiagnostic.RefusedWork {
+                                                frame
+                                                detail: rejection.message.clone()
+                                            }),
+                                        }
+                                    }
+                                    .All => {
+                                        match first_enabled_entry(entries) {
+                                            .Some(first_id) => {
+                                                match playlist_start_entry(mut draft, first_id, frame, cycle + 1, mut events) {
+                                                    .Ok(()) => {}
+                                                    .Err(rejection) => diagnostics.push(EngineDiagnostic.RefusedWork {
+                                                        frame
+                                                        detail: rejection.message.clone()
+                                                    }),
+                                                }
+                                            }
+                                            .None => {
+                                                draft.playlist.state = .Finished { last: .Some(entry) }
+                                                events.push(EngineEvent.PlaylistChanged)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .None => {
+                    draft.playlist.state = .Finished { last: .Some(entry) }
+                    events.push(EngineEvent.PlaylistChanged)
+                }
+            }
+        }
+        _ => {}
+    }
+
+    // 5. Cue pre/post-wait timers and armed GOs.
+    let c = 0
+    while c < draft.cues.len() {
+        let list = draft.cues[c].list
+        let stack = draft.cues[c].stack.clone()
+        let state = draft.cues[c].state.clone()
+        match freemix.automation.CueStack.due(state.clone()) {
+            .Some(pair) => {
+                let due = pair.0
+                if due <= frame {
+                    let advanced = try {
+                        stack.advance(state.clone(), frame)?
+                    } catch {
+                        _ => {
+                            c += 1
+                            continue
+                        }
+                    }
+                    let commands = match firing_actions_to_commands(draft.clone(), advanced.clone(), frame) {
+                        .Ok(value) => value,
+                        .Err(rejection) => {
+                            diagnostics.push(EngineDiagnostic.RefusedWork {
+                                frame
+                                detail: rejection.message.clone()
+                            })
+                            []
+                        }
+                    }
+                    draft.cues[c].state = advanced.state.clone()
+                                        for command in commands {
+                        if draft.action_budget_used >= MAX_AUTOMATION_ACTIONS_PER_TICK {
+                            diagnostics.push(EngineDiagnostic.RunawayBudget {
+                                frame
+                                used: draft.action_budget_used
+                                budget: MAX_AUTOMATION_ACTIONS_PER_TICK
+                            })
+                            events.push(EngineEvent.CueBudgetExhausted { list })
+                            break
+                        }
+                        draft.action_budget_used += 1
+                        match reduce_command(mut draft, command, mut events, false) {
+                            .Ok(_) => {}
+                            .Err(rejection) => {
+                                diagnostics.push(EngineDiagnostic.RefusedWork {
+                                    frame
+                                    detail: rejection.message.clone()
+                                })
+                            }
+                        }
+                    }
+                    for fired in advanced.fired {
+                        events.push(EngineEvent.CueFired { list, cue: fired })
+                    }
+                    events.push(EngineEvent.CueStateChanged { list })
+                }
+            }
+            .None => {}
+        }
+        c += 1
+    }
+
+    // 6. Script wait suspensions due on this frame. The outer host adapter
+    //    runs the interpreter and feeds ScriptActions back through the bridge.
+    let s = 0
+    while s < draft.script_runs.len() {
+        if draft.script_runs[s].waiting && draft.script_runs[s].due_frame <= frame {
+            let run = draft.script_runs[s].run
+            let script = draft.script_runs[s].script
+            let resume = draft.script_runs[s].suspension is .Some(_)
+            script_work.push(ScriptWork { run, script, frame, resume })
+            draft.script_runs[s].waiting = false
+        }
+        s += 1
+    }
+
+    // 7. Replay clock.
+    if draft.replay.playing && draft.replay.mode != .LivePassthrough && draft.replay.speed_permille != 0 {
+        let step = (frame_ms.to_i64() * draft.replay.speed_permille) / 1000
+        let next = draft.replay.position_ms.to_i64() + step
+        if next >= draft.replay.duration_ms.to_i64() {
+            draft.replay.position_ms = draft.replay.duration_ms
+            if draft.replay.speed_permille > 0 {
+                draft.replay.playing = false
+            }
+        } else if next <= 0 {
+            draft.replay.position_ms = 0
+            if draft.replay.speed_permille < 0 {
+                draft.replay.playing = false
+            }
+        } else {
+            draft.replay.position_ms = next.to_u64()
+        }
+    }
+
+    // 8. Production clocks.
+    let k = 0
+    while k < draft.clocks.len() {
+        if draft.clocks[k].running {
+            draft.clocks[k].value_ms += frame_ms.to_i64()
+        }
+        k += 1
+    }
+
+    TickResult {
+        show: draft
+        runtime: next_runtime
+        events
+        diagnostics
+        script_work
+        runtime_events
+    }
+}

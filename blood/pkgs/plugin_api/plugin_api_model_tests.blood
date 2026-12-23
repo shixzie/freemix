@@ -1,0 +1,252 @@
+namespace freemix.plugin_api
+
+priv fn model_pattern(index: u64) -> str {
+    match index {
+        0 => "/media/*"
+        1 => "/media/private/*"
+        2 => "/private/*"
+        _ => "/media"
+    }
+}
+
+priv fn model_resource(index: u64) -> str {
+    match index {
+        0 => "/media/a"
+        1 => "/media/private/b"
+        2 => "/private/c"
+        _ => "/media"
+    }
+}
+
+priv fn random_fs_permissions(mut t: std.Tape) -> u32 {
+    let p: u32 = 0
+    if t.pick(2) == 0 { p = p | FILESYSTEM_READ }
+    if t.pick(2) == 0 { p = p | FILESYSTEM_WRITE }
+    if t.pick(2) == 0 { p = p | FILESYSTEM_CREATE }
+    if p == 0 { p = FILESYSTEM_READ }
+    p
+}
+
+test "permission policy non-escalation property" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let policy = PermissionPolicy.new()
+        let allow_count = t.pick(4)
+        let a: u64 = 0
+        while a < allow_count {
+            let rule = PolicyRule.new(
+                .Filesystem,
+                random_fs_permissions(mut t),
+                model_pattern(t.pick(4)),
+                .Allow,
+            )?
+            PermissionPolicy.add_rule(mut policy, rule)?
+            a += 1
+        }
+        let deny_count = t.pick(3)
+        let d: u64 = 0
+        while d < deny_count {
+            let rule = PolicyRule.new(
+                .Filesystem,
+                random_fs_permissions(mut t),
+                model_pattern(t.pick(4)),
+                .Deny,
+            )?
+            PermissionPolicy.add_rule(mut policy, rule)?
+            d += 1
+        }
+        let request = CapabilityGrant.new(
+            .Filesystem,
+            random_fs_permissions(mut t),
+            model_resource(t.pick(4)),
+        )?
+        let decision = PermissionPolicy.evaluate(policy, request.clone())
+        if decision.allowed {
+            assert decision.reason is .Allow
+            assert (decision.effective_permissions & request.permissions) == request.permissions
+            assert decision.denied_permissions == 0
+            for rule in policy.rules {
+                if rule.effect is .Deny
+                    && rule.capability == request.capability
+                    && scope_matches(rule.capability, rule.resource_pattern, request.resource)
+                {
+                    assert (rule.permissions & request.permissions) == 0
+                }
+            }
+        } else {
+            assert !(decision.reason is .Allow)
+        }
+
+        // Adding a deny rule never turns a denied request into an allowed one.
+        let stricter = policy.clone()
+        PermissionPolicy.add_rule(
+            mut stricter,
+            PolicyRule.new(.Filesystem, FILESYSTEM_READ | FILESYSTEM_WRITE | FILESYSTEM_CREATE, "/media/*", .Deny)?,
+        )?
+        let strict_decision = PermissionPolicy.evaluate(stricter, request.clone())
+        if strict_decision.allowed {
+            assert decision.allowed
+        }
+
+        // Explicit allow for the exact request always grants it unless a deny
+        // subtracts one of its bits.
+        let explicit = PermissionPolicy.new()
+        PermissionPolicy.add_rule(
+            mut explicit,
+            PolicyRule.new(.Filesystem, FILESYSTEM_READ | FILESYSTEM_WRITE | FILESYSTEM_CREATE, request.resource.clone(), .Allow)?,
+        )?
+        let explicit_decision = PermissionPolicy.evaluate(explicit, request.clone())
+        assert explicit_decision.allowed
+        assert (explicit_decision.effective_permissions & request.permissions) == request.permissions
+
+        // Explicit deny on the exact resource always overrides the allow rule.
+        let challenged = explicit.clone()
+        PermissionPolicy.add_rule(
+            mut challenged,
+            PolicyRule.new(.Filesystem, FILESYSTEM_READ | FILESYSTEM_WRITE | FILESYSTEM_CREATE, request.resource.clone(), .Deny)?,
+        )?
+        let challenged_decision = PermissionPolicy.evaluate(challenged, request.clone())
+        assert !challenged_decision.allowed
+        assert challenged_decision.reason is .ExplicitDeny
+
+        // With no allow rules at all, least privilege denies everything.
+        let deny_only = PermissionPolicy.new()
+        PermissionPolicy.add_rule(
+            mut deny_only,
+            PolicyRule.new(.Filesystem, FILESYSTEM_READ, "/media/*", .Deny)?,
+        )?
+        let deny_only_decision = PermissionPolicy.evaluate(deny_only, request)
+        assert !deny_only_decision.allowed
+        assert !(deny_only_decision.reason is .Allow)
+    }
+}
+
+// Model of a one-slot generation-tagged reference table. A released reference
+// keeps its old generation; the slot advances so stale resolve/release calls
+// can never touch a live allocation or consume a slot twice.
+@derive(Copy)
+priv struct RefModel {}
+
+@derive(Copy, Eq, Hash)
+priv enum RefModelAct { Allocate, ReleaseHeld, ResolveHeld, ReleaseStale, ResolveStale }
+
+@derive(Copy, Eq, Hash)
+priv struct RefModelState {
+    slot_live: bool,
+    slot_gen: u32,
+    has_held: bool,
+    held_gen: u32,
+    has_stale: bool,
+    stale_gen: u32,
+    stale_success: u64,
+    stale_release: u64,
+}
+
+impl verify.Model<RefModelState, RefModelAct> for RefModel {
+    fn init(m: Self, mut out: Vec<RefModelState>) {
+        out.push(RefModelState {
+            slot_live: false,
+            slot_gen: 0,
+            has_held: false,
+            held_gen: 0,
+            has_stale: false,
+            stale_gen: 0,
+            stale_success: 0,
+            stale_release: 0,
+        })
+    }
+    fn actions(m: Self, s: RefModelState, mut out: Vec<RefModelAct>) {
+        if !s.slot_live && !s.has_held { out.push(.Allocate) }
+        if s.has_held {
+            out.push(.ResolveHeld)
+            if s.slot_gen < 4 { out.push(.ReleaseHeld) }
+        }
+        if s.has_stale {
+            out.push(.ResolveStale)
+            out.push(.ReleaseStale)
+        }
+    }
+    fn step(m: Self, s: RefModelState, a: RefModelAct) -> Option<RefModelState> {
+        match a {
+            .Allocate => if !s.slot_live && !s.has_held {
+                let next_gen = if s.slot_gen == 0 { 1 } else { s.slot_gen }
+                .Some(RefModelState {
+                    slot_live: true,
+                    slot_gen: next_gen,
+                    has_held: true,
+                    held_gen: next_gen,
+                    has_stale: s.has_stale,
+                    stale_gen: s.stale_gen,
+                    stale_success: s.stale_success,
+                    stale_release: s.stale_release,
+                })
+            } else { .None },
+            .ReleaseHeld => if s.has_held && s.slot_live && s.held_gen == s.slot_gen && s.slot_gen < 4 {
+                .Some(RefModelState {
+                    slot_live: false,
+                    slot_gen: s.slot_gen + 1,
+                    has_held: false,
+                    held_gen: s.held_gen,
+                    has_stale: true,
+                    stale_gen: s.held_gen,
+                    stale_success: s.stale_success,
+                    stale_release: s.stale_release,
+                })
+            } else { .None },
+            .ResolveHeld => if s.has_held && s.slot_live && s.held_gen == s.slot_gen {
+                .Some(s)
+            } else { .None },
+            .ResolveStale => if s.has_stale {
+                if s.slot_live && s.stale_gen == s.slot_gen {
+                    .Some(RefModelState { stale_success: s.stale_success + 1, ..s })
+                } else {
+                    .Some(s)
+                }
+            } else { .None },
+            .ReleaseStale => if s.has_stale {
+                if s.stale_gen == s.slot_gen && s.slot_live {
+                    .Some(RefModelState { stale_release: s.stale_release + 1, ..s })
+                } else {
+                    .Some(s)
+                }
+            } else { .None },
+        }
+    }
+    fn check(m: Self, s: RefModelState, mut broken: Vec<verify.FailureId>) {
+        if s.stale_success != 0 {
+            broken.push(verify.FailureId.invariant("stale_resolve", .Custom("stale reference resolved live")))
+        }
+        if s.stale_release != 0 {
+            broken.push(verify.FailureId.invariant("stale_release", .Custom("stale reference released a slot")))
+        }
+        if s.has_held && (!s.slot_live || s.held_gen != s.slot_gen) {
+            broken.push(verify.FailureId.invariant("held_valid", .Custom("held reference does not match live slot")))
+        }
+        if s.has_stale && s.stale_gen == s.slot_gen {
+            broken.push(verify.FailureId.invariant("stale_distinct", .Custom("stale generation equals live generation")))
+        }
+        if s.slot_live && s.slot_gen == 0 {
+            broken.push(verify.FailureId.invariant("positive_gen", .Custom("live slot has zero generation")))
+        }
+        if s.slot_gen > 4 {
+            broken.push(verify.FailureId.invariant("gen_bound", .Custom("generation exceeded model bound")))
+        }
+    }
+}
+
+impl verify.Named<RefModelAct> for RefModel {
+    fn action_name(m: Self, a: RefModelAct) -> str {
+        match a {
+            .Allocate => "allocate"
+            .ReleaseHeld => "release_held"
+            .ResolveHeld => "resolve_held"
+            .ReleaseStale => "release_stale"
+            .ResolveStale => "resolve_stale"
+        }
+    }
+}
+
+test "stale-generation reference model proves generations never alias" {
+    let sp = verify.spec<RefModel, RefModelState, RefModelAct>(RefModel {})
+    let explored = sp.try_explore(.{ name: "plugin_ref_table", max_states: .Some(20_000) })
+    assert explored.verdict is verify.Proof.Proved { .. }
+}

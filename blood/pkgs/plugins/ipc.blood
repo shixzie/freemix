@@ -1,0 +1,307 @@
+namespace freemix.plugins
+
+// Supervisor <-> plugin child framing.
+//
+// Every frame is a fixed 17-byte little-endian header followed by the payload:
+//
+//   offset  size  field
+//   0       4     magic bytes "FMPI" (0x46 0x4d 0x50 0x49)
+//   4       1     protocol version (currently 1)
+//   5       8     message id (u64 little-endian)
+//   13      4     payload length (u32 little-endian)
+//   17      N     payload bytes
+//
+// `IpcMessage` mirrors `fm_plugin_host::IpcMessage { id, payload }`, and
+// `IpcLimits` / `BoundedIpcQueue` mirror `ipc.rs`. The hard payload ceiling is
+// 16 MiB, matching plugin_api's HARD_MAX_PAYLOAD_BYTES.
+
+pub const IPC_MAGIC_0: u8 = 0x46
+pub const IPC_MAGIC_1: u8 = 0x4D
+pub const IPC_MAGIC_2: u8 = 0x50
+pub const IPC_MAGIC_3: u8 = 0x49
+pub const IPC_PROTOCOL_VERSION: u8 = 1
+pub const IPC_HEADER_BYTES: u64 = 17
+pub const IPC_HARD_MAX_MESSAGE_BYTES: u64 = 16 * 1024 * 1024
+pub const IPC_DEFAULT_MAX_MESSAGES: u64 = 64
+pub const IPC_DEFAULT_MAX_MESSAGE_BYTES: u64 = 1024 * 1024
+
+/// One opaque message sent to or received from an isolated child.
+@derive(Eq, Show)
+pub struct IpcMessage {
+    pub id: u64,
+    pub payload: Vec<u8>,
+}
+
+pub fn IpcMessage.new(id: u64, payload: Vec<u8>) -> IpcMessage {
+    IpcMessage { id, payload: payload.clone() }
+}
+
+/// Queue and frame bounds enforced before retaining message data.
+@derive(Copy, Eq, Show)
+pub struct IpcLimits {
+    pub max_messages: u64,
+    pub max_message_bytes: u64,
+}
+
+pub fn IpcLimits.new(max_messages: u64, max_message_bytes: u64) -> IpcLimits {
+    IpcLimits { max_messages, max_message_bytes }
+}
+
+pub fn IpcLimits.default_limits() -> IpcLimits {
+    IpcLimits {
+        max_messages: IPC_DEFAULT_MAX_MESSAGES,
+        max_message_bytes: IPC_DEFAULT_MAX_MESSAGE_BYTES,
+    }
+}
+
+pub fn IpcLimits.is_valid(limits: IpcLimits) -> bool {
+    limits.max_messages > 0
+        && limits.max_message_bytes > 0
+        && limits.max_message_bytes <= IPC_HARD_MAX_MESSAGE_BYTES
+}
+
+/// Why an IPC queue operation or frame decode was refused.
+@derive(Copy, Eq, Show)
+pub enum IpcError {
+    InvalidLimits
+    BadMagic
+    UnsupportedVersion { version: u32 }
+    MessageTooLarge { size: u64, maximum: u64 }
+    Incomplete
+    TrailingBytes { trailing: u64 }
+    QueueFull { capacity: u64 }
+    StreamPoisoned
+}
+
+/// Queue bounds failure, distinct from frame codec failures.
+@derive(Copy, Eq, Show)
+pub enum QueueError {
+    InvalidLimits
+    Full { capacity: u64 }
+    MessageTooLarge { size: u64, maximum: u64 }
+}
+
+/// A strict FIFO queue which never grows beyond its configured limits.
+@derive(Eq, Show)
+pub struct BoundedIpcQueue {
+    limits: IpcLimits,
+    messages: Vec<IpcMessage>,
+}
+
+pub fn BoundedIpcQueue.new(limits: IpcLimits) -> BoundedIpcQueue fails { QueueError } {
+    if !IpcLimits.is_valid(limits) { fail QueueError.InvalidLimits }
+    BoundedIpcQueue { limits, messages: Vec.new() }
+}
+
+pub fn BoundedIpcQueue.push(
+    mut queue: BoundedIpcQueue,
+    message: IpcMessage,
+) -> () fails { QueueError } {
+    if message.payload.len() > queue.limits.max_message_bytes {
+        fail QueueError.MessageTooLarge {
+            size: message.payload.len(),
+            maximum: queue.limits.max_message_bytes,
+        }
+    }
+    if queue.messages.len() >= queue.limits.max_messages {
+        fail QueueError.Full { capacity: queue.limits.max_messages }
+    }
+    queue.messages.push(message.clone())
+}
+
+pub fn BoundedIpcQueue.pop(mut queue: BoundedIpcQueue) -> Option<IpcMessage> {
+    if queue.messages.is_empty() { return .None }
+    let head = try {
+        queue.messages.remove(0)?
+    } catch {
+        std.NotFound { .. } => IpcMessage { id: 0, payload: Vec.new() }
+    }
+    .Some(head)
+}
+
+pub fn BoundedIpcQueue.front(queue: BoundedIpcQueue) -> Option<IpcMessage> {
+    if queue.messages.is_empty() { return .None }
+    .Some(queue.messages[0].clone())
+}
+
+pub fn BoundedIpcQueue.len(queue: BoundedIpcQueue) -> u64 { queue.messages.len() }
+pub fn BoundedIpcQueue.is_empty(queue: BoundedIpcQueue) -> bool { queue.messages.is_empty() }
+pub fn BoundedIpcQueue.limits(queue: BoundedIpcQueue) -> IpcLimits { queue.limits }
+
+priv fn frame_max_payload(limits: IpcLimits) -> u64 {
+    std.num.min(limits.max_message_bytes, IPC_HARD_MAX_MESSAGE_BYTES)
+}
+
+priv fn read_u32_le(bytes: [u8], at: u64) -> u32 {
+    let b0 = bytes[at].to_u32()
+    let b1 = bytes[at + 1].to_u32()
+    let b2 = bytes[at + 2].to_u32()
+    let b3 = bytes[at + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn read_u64_le(bytes: [u8], at: u64) -> u64 {
+    let lo = read_u32_le(bytes, at).to_u64()
+    let hi = read_u32_le(bytes, at + 4).to_u64()
+    lo | (hi << 32)
+}
+
+/// Encodes one message into a complete framed byte buffer.
+pub fn encode_frame(message: IpcMessage, limits: IpcLimits) -> Vec<u8> fails { IpcError } {
+    if !IpcLimits.is_valid(limits) { fail IpcError.InvalidLimits }
+    let size = message.payload.len()
+    let maximum = frame_max_payload(limits)
+    if size > maximum {
+        fail IpcError.MessageTooLarge { size, maximum }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(IPC_MAGIC_0)
+    out.push_byte(IPC_MAGIC_1)
+    out.push_byte(IPC_MAGIC_2)
+    out.push_byte(IPC_MAGIC_3)
+    out.push_byte(IPC_PROTOCOL_VERSION)
+    out.push_u64_le(message.id)
+    out.push_u32_le(size.to_u32())
+    out.push_bytes(message.payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn validate_header(
+    bytes: [u8],
+    limits: IpcLimits,
+) -> (u64, u64) fails { IpcError } {
+    if bytes[0] != IPC_MAGIC_0
+        || bytes[1] != IPC_MAGIC_1
+        || bytes[2] != IPC_MAGIC_2
+        || bytes[3] != IPC_MAGIC_3
+    {
+        fail IpcError.BadMagic
+    }
+    let version = bytes[4].to_u32()
+    if version != IPC_PROTOCOL_VERSION.to_u32() {
+        fail IpcError.UnsupportedVersion { version }
+    }
+    let id = read_u64_le(bytes, 5)
+    let length = read_u32_le(bytes, 13).to_u64()
+    let maximum = frame_max_payload(limits)
+    if length > maximum {
+        fail IpcError.MessageTooLarge { size: length, maximum }
+    }
+    (id, length)
+}
+
+/// Decodes one frame from the front of `bytes`, returning the message and the
+/// number of bytes consumed. Returns `Incomplete` when more bytes are needed.
+pub fn decode_one(
+    bytes: [u8],
+    limits: IpcLimits,
+) -> (IpcMessage, u64) fails { IpcError } {
+    if !IpcLimits.is_valid(limits) { fail IpcError.InvalidLimits }
+    if bytes.len() < IPC_HEADER_BYTES { fail IpcError.Incomplete }
+    let parsed = validate_header(bytes, limits)?
+    let id = parsed.0
+    let length = parsed.1
+    let total = IPC_HEADER_BYTES + length
+    if bytes.len() < total { fail IpcError.Incomplete }
+    let payload = bytes[IPC_HEADER_BYTES..total].to_vec()
+    (IpcMessage { id, payload }, total)
+}
+
+/// Decodes a buffer that must contain exactly one complete frame.
+pub fn decode_exact(bytes: [u8], limits: IpcLimits) -> IpcMessage fails { IpcError } {
+    let parsed = decode_one(bytes, limits)?
+    let message = parsed.0
+    let consumed = parsed.1
+    if consumed != bytes.len() {
+        fail IpcError.TrailingBytes { trailing: bytes.len() - consumed }
+    }
+    message
+}
+
+/// Decodes every complete frame in `bytes`; trailing partial or malformed
+/// bytes are reported as an error.
+pub fn decode_all(bytes: [u8], limits: IpcLimits) -> Vec<IpcMessage> fails { IpcError } {
+    if !IpcLimits.is_valid(limits) { fail IpcError.InvalidLimits }
+    let out: Vec<IpcMessage> = Vec.new()
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        let rest = bytes[offset..bytes.len()]
+        let parsed = decode_one(rest, limits)?
+        out.push(parsed.0)
+        offset += parsed.1
+    }
+    out
+}
+
+/// Incremental frame decoder tolerant of partial reads and coalesced frames.
+/// Once a malformed frame is observed the stream is poisoned until `reset`.
+@derive(Eq, Show)
+pub struct IpcStream {
+    limits: IpcLimits,
+    pending: Vec<u8>,
+    poisoned: Option<IpcError>,
+}
+
+pub fn IpcStream.new(limits: IpcLimits) -> IpcStream fails { IpcError } {
+    if !IpcLimits.is_valid(limits) { fail IpcError.InvalidLimits }
+    IpcStream { limits, pending: Vec.new(), poisoned: .None }
+}
+
+pub fn IpcStream.push(mut stream: IpcStream, bytes: [u8]) {
+    if bytes.is_empty() { return }
+    let i: u64 = 0
+    while i < bytes.len() {
+        stream.pending.push(bytes[i])
+        i += 1
+    }
+}
+
+pub fn IpcStream.pending_len(stream: IpcStream) -> u64 { stream.pending.len() }
+pub fn IpcStream.is_empty(stream: IpcStream) -> bool { stream.pending.is_empty() }
+pub fn IpcStream.limits(stream: IpcStream) -> IpcLimits { stream.limits }
+pub fn IpcStream.is_poisoned(stream: IpcStream) -> bool {
+    match stream.poisoned {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn IpcStream.reset(mut stream: IpcStream) {
+    stream.pending = Vec.new()
+    stream.poisoned = .None
+}
+
+/// Returns the next complete frame, `None` if more bytes are needed, or fails
+/// on a malformed/oversized frame without trapping.
+pub fn IpcStream.next_frame(mut stream: IpcStream) -> Option<IpcMessage> fails { IpcError } {
+    match stream.poisoned {
+        .Some(error) => {
+            let _ = error
+            fail IpcError.StreamPoisoned
+        }
+        .None => {}
+    }
+    if stream.pending.len() < IPC_HEADER_BYTES { return .None }
+    let broken: Option<IpcError> = .None
+    let parsed: Option<(u64, u64)> = try {
+        .Some(validate_header(stream.pending.view_of(), stream.limits)?)
+    } catch {
+        error => {
+            broken = .Some(error)
+            .None
+        }
+    }
+    if broken is .Some(error) {
+        stream.poisoned = .Some(error)
+        stream.pending = Vec.new()
+        fail error
+    }
+    let header = parsed ?? (0, 0)
+    let id = header.0
+    let length = header.1
+    let total = IPC_HEADER_BYTES + length
+    if stream.pending.len() < total { return .None }
+    let payload = stream.pending[IPC_HEADER_BYTES..total].to_vec()
+    stream.pending = stream.pending[total..stream.pending.len()].to_vec()
+    .Some(IpcMessage { id, payload })
+}

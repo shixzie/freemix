@@ -1,0 +1,377 @@
+namespace freemix_studio_main
+
+priv fn t_command(payload: freemix.protocol.CommandPayload) -> freemix.protocol.CommandMessage {
+    freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        id: "cmd-1".clone(),
+        idempotency_key: "cmd-1-1".clone(),
+        expected_revision: Option.None,
+        deadline_ms: Option.None,
+        payload: payload.clone(),
+    }
+}
+
+@derive(Eq, Show)
+priv struct TStatusError {
+    pub message: str
+}
+
+priv fn t_status_view(json: str) -> freemix.api.ApiStatusView fails { TStatusError } {
+    match studio_parse_status(json.clone()) {
+        .Ok(value) => value,
+        .Err(message) => fail TStatusError { message },
+    }
+}
+
+test "http mapping: preview cut fade transition overlay record stream and FTB paths/bodies" {
+    let rate = freemix.types.FPS_25
+    let preview = studio_command_for_http(
+        t_command(freemix.protocol.CommandPayload.SelectPreview {
+            input: freemix.protocol.WireInputId { value: 7u64 },
+        }),
+        rate,
+    )
+    match preview {
+        .Ok(request) => {
+            assert request.method == "POST"
+            assert request.path == "/api/switch/preview"
+            let body = std.json.decode<freemix.api.ApiPreviewRequest>(request.body.clone())?
+            assert body.input == 7u64
+        },
+        .Err(_) => assert false,
+    }
+    let cut_command = t_command(freemix.protocol.CommandPayload.Cut)
+    cut_command.expected_revision = Option.Some(9u64)
+    match studio_command_for_http(cut_command, rate) {
+        .Ok(request) => {
+            assert request.path == "/api/switch/cut"
+            let body = std.json.decode<freemix.api.ApiCutRequest>(request.body.clone())?
+            match body.expected_revision {
+                .Some(value) => assert value == 9u64,
+                .None => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    match studio_command_for_http(t_command(freemix.protocol.CommandPayload.Fade { duration_frames: 30u32 }), rate) {
+        .Ok(request) => {
+            assert request.path == "/api/switch/transition"
+            let body = std.json.decode<freemix.api.ApiTransitionRequest>(request.body.clone())?
+            assert body.kind == "fade"
+            match body.duration_ms {
+                .Some(ms) => assert ms == 1200u32,
+                .None => assert false,
+            }
+            assert body.input is .None
+        },
+        .Err(_) => assert false,
+    }
+    match studio_command_for_http(t_command(freemix.protocol.CommandPayload.Transition {
+        kind: freemix.protocol.AutoTransitionKind.Wipe,
+        duration_frames: 40u32,
+    }), rate) {
+        .Ok(request) => {
+            let body = std.json.decode<freemix.api.ApiTransitionRequest>(request.body.clone())?
+            assert body.kind == "wipe"
+            match body.duration_ms {
+                .Some(ms) => assert ms == 1600u32,
+                .None => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    match studio_command_for_http(t_command(freemix.protocol.CommandPayload.SetOverlay {
+        channel: freemix.protocol.WireOverlayChannelId { number: 2u8 },
+        source: Option.Some(freemix.protocol.WireInputId { value: 4u64 }),
+        active: true,
+        duration_frames: 1u32,
+    }), rate) {
+        .Ok(request) => {
+            assert request.path == "/api/overlays"
+            let body = std.json.decode<freemix.api.ApiOverlaySetRequest>(request.body.clone())?
+            assert body.channel == 2u8 && body.active
+            match body.source {
+                .Some(value) => assert value == 4u64,
+                .None => assert false,
+            }
+            match body.duration_ms {
+                .Some(ms) => assert ms == 40u32,
+                .None => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    match studio_command_for_http(t_command(freemix.protocol.CommandPayload.SetFadeToBlack { active: true, duration_frames: 25u32 }), rate) {
+        .Ok(request) => {
+            assert request.method == "GET"
+            assert request.path == "/api?Function=FadeToBlack"
+            assert request.body == ""
+        },
+        .Err(_) => assert false,
+    }
+    match studio_command_for_http(t_command(freemix.protocol.CommandPayload.RecordStart {
+        recorder: freemix.protocol.WireRecorderSlot { value: 1u8 },
+    }), rate) {
+        .Ok(request) => {
+            assert request.path == "/api/record/start"
+            let body = std.json.decode<freemix.api.ApiRecorderRequest>(request.body.clone())?
+            assert body.recorder == 1u8
+        },
+        .Err(_) => assert false,
+    }
+    match studio_command_for_http(t_command(freemix.protocol.CommandPayload.StreamStart {
+        target: freemix.protocol.WireStreamTargetId { value: 2u64 },
+    }), rate) {
+        .Ok(request) => {
+            assert request.path == "/api/stream/start"
+            let body = std.json.decode<freemix.api.ApiStreamRequest>(request.body.clone())?
+            assert body.target == 2u8
+        },
+        .Err(_) => assert false,
+    }
+    match studio_command_for_http(t_command(freemix.protocol.CommandPayload.RenameInput {
+        input: freemix.protocol.WireInputId { value: 1u64 },
+        name: "Renamed".clone(),
+    }), rate) {
+        .Ok(_) => assert false,
+        .Err(message) => assert message.contains("no freemixd HTTP route"),
+    }
+}
+
+test "http mapping: duration frames and milliseconds round-trip at 25 and 29.97 fps" {
+    assert studio_frames_to_ms(30u32, freemix.types.FPS_25) == 1200u32
+    match studio_ms_to_frames(1000u64, freemix.types.FPS_25) {
+        .Ok(frames) => assert frames == 25u32,
+        .Err(_) => assert false,
+    }
+    match studio_ms_to_frames(500u64, freemix.types.FPS_25) {
+        .Ok(frames) => assert frames == 13u32,
+        .Err(_) => assert false,
+    }
+    match studio_ms_to_frames(0u64, freemix.types.FPS_25) {
+        .Ok(_) => assert false,
+        .Err(message) => assert message.contains("duration_ms"),
+    }
+    let ntsc = freemix.types.FPS_2997
+    for frames in [1u32, 15u32, 30u32, 45u32, 60u32] {
+        let ms = studio_frames_to_ms(frames, ntsc)
+        match studio_ms_to_frames(ms.to_u64(), ntsc) {
+            .Ok(back) => assert back == frames,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "http memory layer: scripted routes, FIFO once routes, call log and failures" {
+    provide { StudioHttp.Memory } {
+        StudioHttpMemoryCtrl.route("GET", "/api/persist", 200u16, "one".clone())
+        StudioHttpMemoryCtrl.route_once("GET", "/api/once", 200u16, "first".clone())
+        StudioHttpMemoryCtrl.route_once("GET", "/api/once", 200u16, "second".clone())
+        let first = StudioHttp.get("/api/once", Option.Some("tok".clone()))?
+        assert first.status == 200u16 && first.body == "first"
+        let second = StudioHttp.get("/api/once", Option.Some("tok".clone()))?
+        assert second.body == "second"
+        let missing = StudioHttp.get("/api/once", Option.None)?
+        assert missing.status == 404u16
+        assert StudioHttp.get("/api/persist", Option.None)?.body == "one"
+        assert StudioHttp.get("/api/persist", Option.None)?.body == "one"
+        StudioHttpMemoryCtrl.fail_next("POST", "/api/switch/cut", "socket closed".clone())
+        let failed = try StudioHttp.post("/api/switch/cut", "{}".clone(), Option.None)
+        match failed {
+            .Ok(_) => assert false,
+            .Err(err) => match err {
+                .Transport { detail } => assert detail == "socket closed",
+                _ => assert false,
+            },
+        }
+        StudioHttpMemoryCtrl.route("POST", "/api/switch/cut", 200u16, "ok".clone())
+        let after = StudioHttp.post("/api/switch/cut", "{\"x\":1}".clone(), Option.Some("tok".clone()))?
+        assert after.status == 200u16 && after.body == "ok"
+        let calls = StudioHttpMemoryCtrl.calls()
+        assert calls.len() == 7u64
+        assert calls[0].method == "GET" && calls[0].path == "/api/once"
+        match calls[0].token {
+            .Some(value) => assert value == "tok",
+            .None => assert false,
+        }
+        assert calls[5].method == "POST" && calls[5].path == "/api/switch/cut"
+        assert calls[6].body == "{\"x\":1}"
+        match calls[6].token {
+            .Some(value) => assert value == "tok",
+            .None => assert false,
+        }
+        StudioHttpMemoryCtrl.clear_calls()
+        assert StudioHttpMemoryCtrl.calls().len() == 0u64
+        StudioHttpMemoryCtrl.clear_routes()
+        assert StudioHttp.get("/api/persist", Option.None)?.status == 404u16
+    }
+}
+
+test "http live layer: real request construction headers URL body and transport errors via Client.Stub" {
+    let status_json = studio_demo_status_json(3u64, 1u64, 2u64, false, Option.None)
+    let ack_json = studio_ack_json(true, 4u64)
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/api/status".clone() },
+            200u16,
+            status_json.clone(),
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/api/switch/preview".clone() },
+            200u16,
+            ack_json.clone(),
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/api/ping".clone() },
+            200u16,
+            "pong".clone(),
+        ))
+        .with_route(http.StubRoute.err(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/api/switch/cut".clone() },
+            http.RequestError.Transport { detail: "connect failed".clone() },
+        ))
+    provide { http.Client.Stub(move cfg), StudioHttp.Live("http://daemon.test".clone()) } {
+        let status_response = StudioHttp.get("/api/status", Option.Some("secret".clone()))?
+        assert status_response.status == 200u16
+        assert status_response.body.contains("Morning Show")
+        let preview_body = std.json.encode(freemix.api.ApiPreviewRequest { input: 3u64 })
+        let ack = StudioHttp.post("/api/switch/preview", preview_body.clone(), Option.Some("secret".clone()))?
+        assert ack.status == 200u16 && ack.body.contains("\"accepted\":true")
+        let ping = StudioHttp.get("/api/ping", Option.None)?
+        assert ping.body == "pong"
+        let cut_failed = try StudioHttp.post("/api/switch/cut", "{}".clone(), Option.None)
+        match cut_failed {
+            .Ok(_) => assert false,
+            .Err(err) => match err {
+                .Transport { detail } => assert detail.contains("connect failed"),
+                _ => assert false,
+            },
+        }
+        let invalid_token = try StudioHttp.get("/api/ping", Option.Some("bad token".clone()))
+        match invalid_token {
+            .Ok(_) => assert false,
+            .Err(err) => match err {
+                .InvalidToken { .. } => (),
+                _ => assert false,
+            },
+        }
+        let seen = http.ClientStubCtrl.requests()
+        assert seen.len() == 4u64
+        assert seen[0].url == "http://daemon.test/api/status"
+        assert seen[0].method == http.Method.Get
+        match seen[0].headers.get("Authorization".clone()) {
+            .Some(value) => assert value == "Bearer secret",
+            .None => assert false,
+        }
+        assert seen[1].url == "http://daemon.test/api/switch/preview"
+        assert seen[1].method == http.Method.Post
+        match seen[1].body.clone() {
+            http.ClientBody.Json { data } => {
+                let decoded = std.json.decode<freemix.api.ApiPreviewRequest>(data.clone())?
+                assert decoded.input == 3u64
+            },
+            _ => assert false,
+        }
+        assert seen[2].headers.get("Authorization".clone()) is .None
+        assert seen[3].headers.get("Authorization".clone()) is .None
+    }
+}
+
+test "http join and problem detail parse RFC 9457 JSON and raw fallback" {
+    assert studio_join_url("http://127.0.0.1:9000".clone(), "/api/status".clone()) == "http://127.0.0.1:9000/api/status"
+    assert studio_join_url("http://127.0.0.1:9000/".clone(), "/api/status".clone()) == "http://127.0.0.1:9000/api/status"
+    assert studio_join_url("http://127.0.0.1:9000".clone(), "api/status".clone()) == "http://127.0.0.1:9000/api/status"
+    let problem = StudioHttpResponse {
+        status: 409u16,
+        body: studio_problem_json(409u16, "Conflict".clone(), "revision conflict".clone()),
+    }
+    assert studio_problem_detail(problem) == "revision conflict"
+    let raw = StudioHttpResponse { status: 503u16, body: "  backend down \n".clone() }
+    assert studio_problem_detail(raw) == "backend down"
+    let empty = StudioHttpResponse { status: 500u16, body: "".clone() }
+    assert studio_problem_detail(empty) == "HTTP 500"
+}
+
+test "http rejection status mapping covers auth permission conflict validation and outage" {
+    let forbidden = studio_rejection_for_status(403u16, "no".clone())
+    assert forbidden.code == "permission_denied" && !forbidden.retryable
+    match forbidden.reason {
+        .Some(code) => assert code is .PermissionDenied,
+        .None => assert false,
+    }
+    let conflict = studio_rejection_for_status(409u16, "stale".clone())
+    assert conflict.code == "revision_conflict" && conflict.retryable
+    match conflict.reason {
+        .Some(code) => assert code is .RevisionConflict,
+        .None => assert false,
+    }
+    let invalid = studio_rejection_for_status(422u16, "bad".clone())
+    assert invalid.code == "invalid_command" && !invalid.retryable
+    let unavailable = studio_rejection_for_status(503u16, "down".clone())
+    assert unavailable.code == "unavailable" && unavailable.retryable
+    let unauthorized = studio_rejection_for_status(401u16, "auth".clone())
+    assert unauthorized.code == "unauthorized" && !unauthorized.retryable
+    assert unauthorized.reason is .None
+    let teapot = studio_rejection_for_status(418u16, "short".clone())
+    assert teapot.code == "http_error" && !teapot.retryable
+}
+
+test "status sync: ApiStatusView feeds StudioModel snapshot and overlay projections" {
+    let status = t_status_view(studio_demo_status_json(5u64, 3u64, 1u64, true, Option.Some(4u64)))?
+    let state = studio_apply_status_response(
+        StudioConsoleState.new(Option.Some("tok".clone()), freemix.protocol.Role.Operator),
+        status,
+    )
+    assert state.model.has_view
+    assert state.model.revision == 5u64
+    assert state.model.show_name == "Morning Show"
+    assert state.model.inputs.len() == 4u64
+    assert state.model.inputs[3].name == "Lower Third"
+    assert freemix.ui.studio_effective_program(state.model.clone()).value == 3u64
+    assert freemix.ui.studio_effective_preview(state.model.clone()).value == 1u64
+    assert freemix.ui.studio_effective_ftb_target(state.model.clone())
+    assert freemix.ui.studio_effective_fade_to_black(state.model.clone()).position.numerator == 65_535u16
+    assert state.frame_rate.num == 25u64 && state.frame_rate.den == 1u64
+    let gate = freemix.ui.studio_gate(state.model.clone())
+    match state.model.overlay_panel.channel_view(freemix.ui.OverlayGate.from_control(gate), 2u8) {
+        .Some(view) => {
+            assert view.desired_active
+            match view.desired_source {
+                .Some(source) => assert source.value == 4u64,
+                .None => assert false,
+            }
+            assert view.source_name == "Lower Third"
+        },
+        .None => assert false,
+    }
+    let bar = studio_status_bar(state.clone())
+    assert bar.contains("show=\"Morning Show\"")
+    assert bar.contains("rev=5")
+    assert bar.contains("FTB on (65535/65535)")
+    assert bar.contains("OVERLAYS ch2=on:Lower Third")
+    assert bar.contains("PROGRAM 3 \"Slides\"")
+    assert bar.contains("PREVIEW 1 \"Cam 1\"")
+}
+
+test "status sync: invalid JSON fails and frame rate parsing keeps fallback" {
+    match studio_parse_status("{not json".clone()) {
+        .Ok(_) => assert false,
+        .Err(message) => assert message.contains("invalid /api/status"),
+    }
+    let base = freemix.api.api_status_view(studio_demo_snapshot(4u64, 1u64, 2u64, false))
+    base.frame_rate_num = 30_000u64
+    base.frame_rate_den = 1_001u64
+    let parsed = t_status_view(std.json.encode(base))?
+    let rate = studio_status_frame_rate(parsed, freemix.types.FPS_25)
+    assert rate.num == 30_000u64 && rate.den == 1_001u64
+    let zero = freemix.api.api_status_view(studio_demo_snapshot(4u64, 1u64, 2u64, false))
+    zero.frame_rate_num = 0u64
+    zero.frame_rate_den = 0u64
+    let parsed_zero = t_status_view(std.json.encode(zero))?
+    let fallback = studio_status_frame_rate(parsed_zero, freemix.types.FPS_2997)
+    assert fallback.num == 30_000u64 && fallback.den == 1_001u64
+}

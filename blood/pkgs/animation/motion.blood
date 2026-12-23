@@ -1,0 +1,200 @@
+/// Saved motions: one phase of one target's animation, reusable on any target.
+namespace freemix.animation
+
+/// Most keyframes one motion may hold across its tracks.
+pub const MAX_MOTION_KEYS: u64 = 1_024
+
+/// The single target every track of a `Clip<MotionTarget>` animates.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub struct MotionTarget {}
+
+@derive(Eq, Show)
+pub enum MotionError {
+    Empty
+    NotOnePhase
+    TooManyKeys { count: u64 }
+    ZeroReference
+    Clip(ClipError)
+}
+
+/// One phase of one target's animation, relative to its resting pose.
+@derive(Eq, Show)
+pub struct PhaseMotion {
+    pub clip: Clip<MotionTarget>
+    pub width: u32
+    pub height: u32
+}
+
+pub fn PhaseMotion.new(clip: Clip<MotionTarget>, width: u32, height: u32) -> PhaseMotion fails { MotionError } {
+    check_motion(clip, width, height)?
+    PhaseMotion { clip: clip_copy(clip), width, height }
+}
+
+priv fn check_motion(clip: Clip<MotionTarget>, width: u32, height: u32) -> () fails { MotionError } {
+    let valid = try { clip.validate()? } catch { e => fail MotionError.Clip(e) }
+    let _ = valid
+    if clip.out_frames != 0 {
+        fail MotionError.NotOnePhase
+    }
+    for i in 0..clip.tracks.len() {
+        if clip.tracks[i].key.phase != Phase.In {
+            fail MotionError.NotOnePhase
+        }
+    }
+    if clip.tracks.len() == 0 {
+        fail MotionError.Empty
+    }
+    let count = clip.key_count()
+    if count > MAX_MOTION_KEYS {
+        fail MotionError.TooManyKeys { count }
+    }
+    if width == 0 || height == 0 {
+        fail MotionError.ZeroReference
+    }
+    ()
+}
+
+/// Captures `target`'s tracks in `phase` of `clip` into a reusable motion.
+pub fn PhaseMotion.capture<T: Copy + Ord>(
+    clip: Clip<T>,
+    target: T,
+    phase: Phase,
+    width: u32,
+    height: u32,
+) -> PhaseMotion fails { MotionError } {
+    let tracks: Vec<Track<MotionTarget>> = Vec.new<Track<MotionTarget>>()
+    let all = clip.tracks()
+    for i in 0..all.len() {
+        let t = all[i]
+        let same = !(t.key.target < target) && !(target < t.key.target)
+        if same && t.key.phase == phase {
+            let key = TrackKey.new(MotionTarget {}, Phase.In, t.key.property)
+            tracks.push(Track.new(key, t.keys))
+        }
+    }
+    if tracks.len() == 0 {
+        fail MotionError.Empty
+    }
+    let motion_clip = try {
+        Clip.from_tracks(clip.timebase, clip.phase_frames(phase), 0, tracks)?
+    } catch { e => fail MotionError.Clip(e) }
+    PhaseMotion.new(motion_clip, width, height)?
+}
+
+pub fn PhaseMotion.clip(m: PhaseMotion) -> Clip<MotionTarget> { clip_copy(m.clip) }
+pub fn PhaseMotion.timebase(m: PhaseMotion) -> Timebase { m.clip.timebase }
+pub fn PhaseMotion.frames(m: PhaseMotion) -> u32 { m.clip.in_frames }
+pub fn PhaseMotion.width(m: PhaseMotion) -> u32 { m.width }
+pub fn PhaseMotion.height(m: PhaseMotion) -> u32 { m.height }
+
+/// Every animated property, in property order.
+pub fn PhaseMotion.properties(m: PhaseMotion) -> Vec<Property> {
+    let out: Vec<Property> = []
+    for i in 0..m.clip.tracks.len() {
+        out.push(m.clip.tracks[i].key.property)
+    }
+    out
+}
+
+/// The motion's length in frames of `timebase`, rounded once, half up.
+pub fn PhaseMotion.frames_at(m: PhaseMotion, timebase: Timebase) -> u32 {
+    let own = m.timebase().rate_value
+    let target = timebase.rate_value
+    let numerator = bi_u64(m.clip.in_frames.to_u64())
+        .mul(bi_u64(target.num))
+        .mul(bi_u64(own.den))
+    let denominator = bi_u64(target.den).mul(bi_u64(own.num))
+    let divisor = if denominator.is_zero() { bi_one() } else { denominator }
+    let scaled = round_half_up_big(numerator, divisor)
+    if scaled.is_neg() { 0u32 }
+    else if scaled > bi_u64(MAX_PHASE_FRAMES.to_u64()) { MAX_PHASE_FRAMES }
+    else {
+        let v = try { scaled.to_u64_checked()? } catch { std.Overflow {} => return MAX_PHASE_FRAMES }
+        v.to_u32()
+    }
+}
+
+/// The tracks this motion puts on a `width` x `height` target over `frames` frames.
+pub fn PhaseMotion.fitted(
+    m: PhaseMotion,
+    frames: u32,
+    width: u32,
+    height: u32,
+) -> Vec<(Property, Vec<Keyframe<Value>>)> fails { ClipError } {
+    let clip = clip_copy(m.clip)
+    if frames != clip.in_frames {
+        if clip.in_frames == 0 {
+            clip.set_phase_frames_keeping_keys(Phase.In, frames)?
+        } else {
+            clip.stretch_phase(Phase.In, frames)?
+        }
+    }
+    let out: Vec<(Property, Vec<Keyframe<Value>>)> = []
+    for i in 0..clip.tracks.len() {
+        let track = clip.tracks[i]
+        let property = track.key.property
+        let keys: Vec<Keyframe<Value>> = Vec.with_capacity(track.keys.len())
+        for j in 0..track.keys.len() {
+            let k = track.keys[j]
+            if k.value is .Scalar(value) {
+                let scaled = match property {
+                    .CropLeft | .CropRight => scale_extent(value, width, m.width)
+                    .CropTop | .CropBottom => scale_extent(value, height, m.height)
+                    _ => value
+                }
+                keys.push(Keyframe.new(k.frame, Value.Scalar(scaled), k.easing))
+            } else {
+                keys.push(k)
+            }
+        }
+        out.push((property, keys))
+    }
+    out
+}
+
+priv fn scale_extent(value: i64, to: u32, from: u32) -> i64 {
+    if from == 0 { return 0 }
+    let scaled = round_half_up(value * to.to_i64(), from.to_i64())
+    if scaled < 0 { 0 }
+    else if scaled > 2_147_483_647 { 2_147_483_647 }
+    else { scaled }
+}
+
+
+/// Puts `motion` on `target` over `frames` frames of `phase`, atomically.
+pub fn Clip.apply_motion<T: Copy + Ord>(
+    mut c: Clip<T>,
+    target: T,
+    phase: Phase,
+    motion: PhaseMotion,
+    frames: u32,
+    width: u32,
+    height: u32,
+    animates: |Property| -> bool,
+) -> u64 fails { ClipError } {
+    let tracks = try { motion.fitted(frames, width, height)? } catch { e => fail e }
+    let pop = 0u64
+    let next = clip_copy(c)
+    let current = next.phase_frames(phase)
+    let length = if current > frames { current } else { frames }
+    next.set_phase_frames(phase, length)
+    for i in 0..tracks.len() {
+        let property = tracks[i].0
+        if animates(property) {
+            let key = TrackKey.new(target, phase, property)
+            next.put_track(Track.new(key, copy_keys_value(tracks[i].1)))
+            pop += 1
+        }
+    }
+    next.validate()?
+    clip_commit(mut c, move next)
+    pop
+}
+
+priv fn round_half_up_big(numerator: std.bigint.BigInt, denominator: std.bigint.BigInt) -> std.bigint.BigInt {
+    let twice = numerator.mul(bi_u64(2)).add(denominator.clone())
+    let denom = denominator.mul(bi_u64(2))
+    let q = bdiv(twice, denom)
+    let r = time_brem(twice, denom)
+    if r.is_neg() { q.sub(bi_one()) } else { q }
+}

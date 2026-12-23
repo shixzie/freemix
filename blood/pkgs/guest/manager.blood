@@ -1,0 +1,618 @@
+namespace freemix.guest
+
+// Deterministic guest lifecycle, routing, mix-minus, and chat aggregate.
+//
+// Ported from `GuestManager` in `crates/features/fm-guest/src/lib.rs`.
+// All identifiers and timestamps are supplied by the caller.
+
+@derive(Show)
+pub struct GuestManager {
+    pub invitations: Map<u64, Invitation>
+    pub identities: Map<u64, GuestIdentity>
+    pub lobby: Map<u64, LobbyEntry>
+    pub sessions: Map<u64, GuestSession>
+    pub chat_groups: Map<u64, Vec<GuestId>>
+    pub chat_messages: Vec<ChatMessage>
+}
+
+pub fn GuestManager.new() -> GuestManager {
+    return GuestManager {
+        invitations: Map.new(),
+        identities: Map.new(),
+        lobby: Map.new(),
+        sessions: Map.new(),
+        chat_groups: Map.new(),
+        chat_messages: [],
+    }
+}
+
+fn manager_invitation(g: GuestManager, id: InvitationId) -> Option<Invitation> {
+    return g.invitations.lookup(id.value)
+}
+
+fn manager_has_identity(g: GuestManager, id: GuestId) -> bool {
+    return g.identities.contains(id.value)
+}
+
+fn manager_slot_reserved(
+    g: GuestManager,
+    slot: GuestSlot,
+    now_ms: u64,
+    except_lobby_guest: Option<GuestId>,
+) -> bool {
+    let session_keys = g.sessions.keys_view().to_vec()
+    for i in 0..session_keys.len() {
+        match g.sessions.get_view(session_keys[i]) {
+            .Some(session) => {
+                if session.slot == slot { return true }
+            }
+            .None => {}
+        }
+    }
+    let inv_keys = g.invitations.keys_view().to_vec()
+    for i in 0..inv_keys.len() {
+        match g.invitations.get_view(inv_keys[i]) {
+            .Some(inv) => {
+                match inv.reserved_slot {
+                    .Some(reserved) => {
+                        if reserved == slot && Invitation.status_at(inv.clone(), now_ms) == .Available {
+                            return true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    let lobby_keys = g.lobby.keys_view().to_vec()
+    for i in 0..lobby_keys.len() {
+        let key = lobby_keys[i]
+        let skip = match except_lobby_guest {
+            .Some(ex) => ex.value == key
+            .None => false
+        }
+        if skip { continue }
+        match g.lobby.get_view(key) {
+            .Some(entry) => {
+                if entry.state == .Waiting {
+                    match entry.reserved_slot {
+                        .Some(reserved) => {
+                            if reserved == slot { return true }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    return false
+}
+
+pub fn GuestManager.create_invitation(
+    mut g: GuestManager,
+    id: InvitationId,
+    expires_at_ms: u64,
+    reserved_slot: Option<GuestSlot>,
+    now_ms: u64,
+) -> () fails { GuestError } {
+    if g.invitations.contains(id.value) { fail GuestError.InvitationExists }
+    if expires_at_ms <= now_ms { fail GuestError.InvalidExpiry }
+    match reserved_slot {
+        .Some(slot) => {
+            if manager_slot_reserved(g.clone(), slot, now_ms, .None) {
+                fail GuestError.SlotUnavailable { slot }
+            }
+        }
+        .None => {}
+    }
+    g.invitations.insert(id.value, Invitation {
+        id,
+        expires_at_ms,
+        reserved_slot,
+        state: .Available,
+    })
+}
+
+pub fn GuestManager.revoke_invitation(mut g: GuestManager, id: InvitationId) -> () fails { GuestError } {
+    let invitation = match g.invitations.lookup(id.value) {
+        .Some(v) => v
+        .None => { fail GuestError.InvitationNotFound }
+    }
+    match invitation.state {
+        .Available => {
+            g.invitations.insert(id.value, Invitation { state: .Revoked, ..invitation })
+        }
+        .Consumed { .. } => { fail GuestError.InvitationConsumed }
+        .Revoked => { fail GuestError.InvitationRevoked }
+    }
+}
+
+pub fn GuestManager.invitation(g: GuestManager, id: InvitationId) -> Option<Invitation> {
+    return g.invitations.lookup(id.value)
+}
+
+pub fn GuestManager.enter_lobby(
+    mut g: GuestManager,
+    invitation_id: InvitationId,
+    identity: GuestIdentity,
+    preflight: LobbyPreflight,
+    now_ms: u64,
+) -> () fails { GuestError } {
+    if g.identities.contains(identity.id.value) { fail GuestError.GuestExists }
+    let invitation = match g.invitations.lookup(invitation_id.value) {
+        .Some(v) => v
+        .None => { fail GuestError.InvitationNotFound }
+    }
+    match Invitation.status_at(invitation.clone(), now_ms) {
+        .Available => {}
+        .Expired => { fail GuestError.InvitationExpired }
+        .Consumed { .. } => { fail GuestError.InvitationConsumed }
+        .Revoked => { fail GuestError.InvitationRevoked }
+    }
+    let reserved_slot = invitation.reserved_slot
+    g.invitations.insert(invitation_id.value, Invitation {
+        state: .Consumed { guest_id: identity.id },
+        ..invitation
+    })
+    g.identities.insert(identity.id.value, identity.clone())
+    g.lobby.insert(identity.id.value, LobbyEntry {
+        identity: identity.clone(),
+        invitation_id,
+        reserved_slot,
+        preflight,
+        state: .Waiting,
+        entered_at_ms: now_ms,
+    })
+}
+
+pub fn GuestManager.update_preflight(
+    mut g: GuestManager,
+    guest_id: GuestId,
+    preflight: LobbyPreflight,
+) -> () fails { GuestError } {
+    let entry = match g.lobby.lookup(guest_id.value) {
+        .Some(v) => v
+        .None => { fail GuestError.LobbyEntryNotFound }
+    }
+    if entry.state != .Waiting { fail GuestError.LobbyEntryNotWaiting }
+    g.lobby.insert(guest_id.value, LobbyEntry { preflight, ..entry })
+}
+
+pub fn GuestManager.reject_lobby_guest(
+    mut g: GuestManager,
+    guest_id: GuestId,
+    reason: str,
+) -> () fails { GuestError } {
+    if reason.trim().len() == 0 || reason.len() > MAX_REASON_BYTES { fail GuestError.InvalidReason }
+    let entry = match g.lobby.lookup(guest_id.value) {
+        .Some(v) => v
+        .None => { fail GuestError.LobbyEntryNotFound }
+    }
+    if entry.state != .Waiting { fail GuestError.LobbyEntryNotWaiting }
+    g.lobby.insert(guest_id.value, LobbyEntry {
+        state: .Rejected { reason: reason.clone() },
+        ..entry
+    })
+}
+
+pub fn GuestManager.lobby_entry(g: GuestManager, guest_id: GuestId) -> Option<LobbyEntry> {
+    return g.lobby.lookup(guest_id.value)
+}
+
+pub fn GuestManager.admit_lobby_guest(
+    mut g: GuestManager,
+    guest_id: GuestId,
+    session_id: GuestSessionId,
+    now_ms: u64,
+) -> GuestSlot fails { GuestError } {
+    let entry = match g.lobby.lookup(guest_id.value) {
+        .Some(v) => v
+        .None => { fail GuestError.LobbyEntryNotFound }
+    }
+    if entry.state != .Waiting { fail GuestError.LobbyEntryNotWaiting }
+    if !entry.preflight.is_ready() { fail GuestError.PreflightNotReady }
+    if g.sessions.len() >= MAX_GUEST_SESSIONS { fail GuestError.SessionLimitReached }
+    let session_keys = g.sessions.keys_view().to_vec()
+    for i in 0..session_keys.len() {
+        match g.sessions.get_view(session_keys[i]) {
+            .Some(session) => {
+                if session.id == session_id { fail GuestError.SessionExists }
+            }
+            .None => {}
+        }
+    }
+    let slot = match entry.reserved_slot {
+        .Some(reserved) => {
+            for i in 0..session_keys.len() {
+                match g.sessions.get_view(session_keys[i]) {
+                    .Some(session) => {
+                        if session.slot == reserved { fail GuestError.SlotUnavailable { slot: reserved } }
+                    }
+                    .None => {}
+                }
+            }
+            reserved
+        }
+        .None => {
+            let found: Option<GuestSlot> = .None
+            let n: u8 = 1
+            while n <= 8 {
+                let candidate = GuestSlot { number: n }
+                if !manager_slot_reserved(g.clone(), candidate, now_ms, .Some(guest_id)) {
+                    found = .Some(candidate)
+                    break
+                }
+                n += 1
+            }
+            match found {
+                .Some(v) => v
+                .None => { fail GuestError.SessionLimitReached }
+            }
+        }
+    }
+    let identity = entry.identity.clone()
+    let health = entry.preflight.signal
+    g.sessions.insert(guest_id.value, GuestSession {
+        id: session_id,
+        identity,
+        slot,
+        connection: .Connected,
+        return_video: .Program,
+        return_audio: .Master,
+        audio: GuestAudioControl.default(),
+        talkback: .Off,
+        health,
+        admitted_at_ms: now_ms,
+    })
+    g.lobby.remove(guest_id.value)
+    return slot
+}
+
+pub fn GuestManager.disconnect_guest(
+    mut g: GuestManager,
+    guest_id: GuestId,
+    now_ms: u64,
+    reconnect_until_ms: u64,
+) -> () fails { GuestError } {
+    if reconnect_until_ms <= now_ms { fail GuestError.InvalidReconnectWindow }
+    let session = match g.sessions.lookup(guest_id.value) {
+        .Some(v) => v
+        .None => { fail GuestError.SessionNotFound }
+    }
+    g.sessions.insert(guest_id.value, GuestSession {
+        connection: .Disconnected { reconnect_until_ms },
+        ..session
+    })
+}
+
+pub fn GuestManager.reconnect_guest(mut g: GuestManager, guest_id: GuestId, now_ms: u64) -> () fails { GuestError } {
+    let session = match g.sessions.lookup(guest_id.value) {
+        .Some(v) => v
+        .None => { fail GuestError.SessionNotFound }
+    }
+    match session.connection {
+        .Connected => { fail GuestError.SessionAlreadyConnected }
+        .Disconnected { reconnect_until_ms } => {
+            if now_ms > reconnect_until_ms { fail GuestError.ReconnectExpired }
+        }
+    }
+    g.sessions.insert(guest_id.value, GuestSession { connection: .Connected, ..session })
+}
+
+pub fn GuestManager.end_session(mut g: GuestManager, guest_id: GuestId) -> GuestSession fails { GuestError } {
+    match g.sessions.remove(guest_id.value) {
+        .Some(session) => return session
+        .None => { fail GuestError.SessionNotFound }
+    }
+}
+
+fn sort_sessions_by_slot(sessions: Vec<GuestSession>) -> Vec<GuestSession> {
+    let out = sessions.clone()
+    let i: u64 = 1
+    while i < out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 && out[j - 1].slot > cur.slot {
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+        i += 1
+    }
+    return out
+}
+
+pub fn GuestManager.expire_reconnect_windows(mut g: GuestManager, now_ms: u64) -> Vec<GuestSession> {
+    let keys = g.sessions.keys_view().to_vec()
+    let removed: Vec<GuestSession> = []
+    for i in 0..keys.len() {
+        let expired = match g.sessions.get_view(keys[i]) {
+            .Some(session) => {
+                match session.connection {
+                    .Disconnected { reconnect_until_ms } => now_ms > reconnect_until_ms
+                    .Connected => false
+                }
+            }
+            .None => false
+        }
+        if expired {
+            match g.sessions.remove(keys[i]) {
+                .Some(session) => removed.push(session)
+                .None => {}
+            }
+        }
+    }
+    return sort_sessions_by_slot(removed)
+}
+
+pub fn GuestManager.session(g: GuestManager, guest_id: GuestId) -> Option<GuestSession> {
+    return g.sessions.lookup(guest_id.value)
+}
+
+pub fn GuestManager.sessions(g: GuestManager) -> Vec<GuestSession> {
+    let out: Vec<GuestSession> = []
+    let keys = g.sessions.keys_view().to_vec()
+    for i in 0..keys.len() {
+        match g.sessions.lookup(keys[i]) {
+            .Some(session) => out.push(session)
+            .None => {}
+        }
+    }
+    return out
+}
+
+pub fn GuestManager.session_count(g: GuestManager) -> u64 {
+    return g.sessions.len()
+}
+
+pub fn GuestManager.set_return_video(
+    mut g: GuestManager,
+    guest_id: GuestId,
+    selection: ReturnVideoSelection,
+) -> () fails { GuestError } {
+    let session = match g.sessions.lookup(guest_id.value) {
+        .Some(v) => v
+        .None => { fail GuestError.SessionNotFound }
+    }
+    g.sessions.insert(guest_id.value, GuestSession { return_video: selection, ..session })
+}
+
+pub fn GuestManager.set_return_audio(
+    mut g: GuestManager,
+    guest_id: GuestId,
+    source: ReturnAudioSource,
+) -> () fails { GuestError } {
+    let session = match g.sessions.lookup(guest_id.value) {
+        .Some(v) => v
+        .None => { fail GuestError.SessionNotFound }
+    }
+    g.sessions.insert(guest_id.value, GuestSession { return_audio: source, ..session })
+}
+
+pub fn GuestManager.set_guest_audio(
+    mut g: GuestManager,
+    guest_id: GuestId,
+    control: GuestAudioControl,
+) -> () fails { GuestError } {
+    let session = match g.sessions.lookup(guest_id.value) {
+        .Some(v) => v
+        .None => { fail GuestError.SessionNotFound }
+    }
+    g.sessions.insert(guest_id.value, GuestSession { audio: control, ..session })
+}
+
+pub fn GuestManager.set_talkback(
+    mut g: GuestManager,
+    guest_id: GuestId,
+    state: TalkbackState,
+) -> () fails { GuestError } {
+    let session = match g.sessions.lookup(guest_id.value) {
+        .Some(v) => v
+        .None => { fail GuestError.SessionNotFound }
+    }
+    g.sessions.insert(guest_id.value, GuestSession { talkback: state, ..session })
+}
+
+pub fn GuestManager.update_session_health(
+    mut g: GuestManager,
+    guest_id: GuestId,
+    health: LatencyEchoHealth,
+) -> () fails { GuestError } {
+    let session = match g.sessions.lookup(guest_id.value) {
+        .Some(v) => v
+        .None => { fail GuestError.SessionNotFound }
+    }
+    g.sessions.insert(guest_id.value, GuestSession { health, ..session })
+}
+
+fn sort_connected_by_slot_id(sessions: Vec<GuestSession>) -> Vec<GuestSession> {
+    let out = sessions.clone()
+    let i: u64 = 1
+    while i < out.len() {
+        let cur = out[i].clone()
+        let j = i
+        while j > 0 {
+            let prev = out[j - 1]
+            let greater = prev.slot > cur.slot
+                || (prev.slot == cur.slot && prev.identity.id.value > cur.identity.id.value)
+            if !greater { break }
+            out[j] = out[j - 1].clone()
+            j -= 1
+        }
+        out[j] = cur
+        i += 1
+    }
+    return out
+}
+
+// Builds a stable mix-minus matrix ordered by slot and guest ID.
+pub fn GuestManager.mix_minus_matrix(g: GuestManager) -> MixMinusMatrix {
+    let connected: Vec<GuestSession> = []
+    let keys = g.sessions.keys_view().to_vec()
+    for i in 0..keys.len() {
+        match g.sessions.lookup(keys[i]) {
+            .Some(session) => {
+                if session.connection == .Connected { connected.push(session) }
+            }
+            .None => {}
+        }
+    }
+    let ordered = sort_connected_by_slot_id(connected)
+    let routes: Vec<MixRoute> = []
+    for i in 0..ordered.len() {
+        let session = ordered[i]
+        if !session.audio.microphone_muted {
+            routes.push(MixRoute {
+                source: .GuestMicrophone { guest_id: session.identity.id },
+                destination: .Program,
+                gain_millidb: session.audio.microphone_gain_millidb,
+            })
+        }
+    }
+    for i in 0..ordered.len() {
+        let destination = ordered[i]
+        routes.push(MixRoute {
+            source: .CleanReturnBed { source: destination.return_audio },
+            destination: .GuestReturn { guest_id: destination.identity.id },
+            gain_millidb: 0,
+        })
+        for k in 0..ordered.len() {
+            let source = ordered[k]
+            if source.identity.id != destination.identity.id && !source.audio.microphone_muted {
+                routes.push(MixRoute {
+                    source: .GuestMicrophone { guest_id: source.identity.id },
+                    destination: .GuestReturn { guest_id: destination.identity.id },
+                    gain_millidb: source.audio.microphone_gain_millidb,
+                })
+            }
+        }
+        if destination.talkback == .On {
+            routes.push(MixRoute {
+                source: .ManagerTalkback,
+                destination: .GuestReturn { guest_id: destination.identity.id },
+                gain_millidb: 0,
+            })
+        }
+    }
+    return MixMinusMatrix { routes }
+}
+
+pub fn GuestManager.create_chat_group(
+    mut g: GuestManager,
+    id: ChatGroupId,
+    members: Vec<GuestId>,
+) -> () fails { GuestError } {
+    if g.chat_groups.contains(id.value) { fail GuestError.ChatGroupExists }
+    if g.chat_groups.len() >= MAX_CHAT_GROUPS { fail GuestError.ChatGroupLimitReached }
+    let unique: Vec<GuestId> = []
+    for member in members {
+        if !unique.contains(member) { unique.push(member) }
+    }
+    if unique.is_empty() { fail GuestError.ChatGroupEmpty }
+    if unique.len() > MAX_CHAT_GROUP_MEMBERS { fail GuestError.ChatGroupTooLarge }
+    for i in 0..unique.len() {
+        if !g.identities.contains(unique[i].value) { fail GuestError.ChatParticipantNotFound }
+    }
+    g.chat_groups.insert(id.value, unique)
+}
+
+pub fn GuestManager.send_chat(
+    mut g: GuestManager,
+    id: ChatMessageId,
+    sender: GuestId,
+    audience: ChatAudience,
+    body: str,
+    sent_at_ms: u64,
+) -> () fails { GuestError } {
+    if body.trim().len() == 0 || body.len() > MAX_CHAT_BODY_BYTES { fail GuestError.InvalidChatBody }
+    if !g.identities.contains(sender.value) { fail GuestError.ChatParticipantNotFound }
+    for i in 0..g.chat_messages.len() {
+        if g.chat_messages[i].id == id { fail GuestError.ChatMessageExists }
+    }
+    match audience {
+        .Private { first, second } => {
+            if first == second || !audience.contains_private_guest(sender) { fail GuestError.ChatAccessDenied }
+            if !g.identities.contains(first.value) || !g.identities.contains(second.value) {
+                fail GuestError.ChatParticipantNotFound
+            }
+        }
+        .Group { group_id } => {
+            let members = match g.chat_groups.lookup(group_id.value) {
+                .Some(v) => v
+                .None => { fail GuestError.ChatGroupNotFound }
+            }
+            if !members.contains(sender) { fail GuestError.ChatAccessDenied }
+        }
+    }
+    if g.chat_messages.len() == MAX_CHAT_MESSAGES {
+        let tail: Vec<ChatMessage> = []
+        for i in 1..g.chat_messages.len() {
+            tail.push(g.chat_messages[i].clone())
+        }
+        g.chat_messages = tail
+    }
+    g.chat_messages.push(ChatMessage.new(id, sender, audience, sent_at_ms, body))
+}
+
+pub fn GuestManager.redact_chat(
+    mut g: GuestManager,
+    id: ChatMessageId,
+    flag: RedactionFlag,
+) -> () fails { GuestError } {
+    let index: Option<u64> = .None
+    for i in 0..g.chat_messages.len() {
+        if g.chat_messages[i].id == id { index = .Some(i) }
+    }
+    let at = match index {
+        .Some(v) => v
+        .None => { fail GuestError.ChatMessageNotFound }
+    }
+    let updated = g.chat_messages[at].clone()
+    updated.redact(flag)
+    g.chat_messages[at] = updated
+}
+
+fn audience_contains(g: GuestManager, audience: ChatAudience, viewer: GuestId) -> bool fails { GuestError } {
+    match audience {
+        .Private { .. } => return audience.contains_private_guest(viewer)
+        .Group { group_id } => {
+            let members = match g.chat_groups.lookup(group_id.value) {
+                .Some(v) => v
+                .None => { fail GuestError.ChatGroupNotFound }
+            }
+            return members.contains(viewer)
+        }
+    }
+}
+
+pub fn GuestManager.chat_messages_for(
+    g: GuestManager,
+    viewer: GuestId,
+    audience: ChatAudience,
+) -> Vec<ChatMessage> fails { GuestError } {
+    let member = audience_contains(g, audience, viewer)?
+    if !member { fail GuestError.ChatAccessDenied }
+    let out: Vec<ChatMessage> = []
+    for i in 0..g.chat_messages.len() {
+        if g.chat_messages[i].audience == audience {
+            out.push(g.chat_messages[i].clone())
+        }
+    }
+    return out
+}
+
+pub fn GuestManager.chat_messages_for_manager(g: GuestManager, audience: ChatAudience) -> Vec<ChatMessage> {
+    let out: Vec<ChatMessage> = []
+    for i in 0..g.chat_messages.len() {
+        if g.chat_messages[i].audience == audience {
+            out.push(g.chat_messages[i].clone())
+        }
+    }
+    return out
+}
+
+pub fn GuestManager.retained_chat_message_count(g: GuestManager) -> u64 {
+    return g.chat_messages.len()
+}

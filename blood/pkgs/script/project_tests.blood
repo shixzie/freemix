@@ -1,0 +1,273 @@
+namespace freemix.script
+
+priv fn pt_script(id: u64, name: str, source: str) -> Script {
+    Script { id, name: name.clone(), source: source.clone() }
+}
+
+priv fn pt_suspended() -> Suspended {
+    Suspended {
+        path: [ResumePoint { statement: 0u32, branch: 0u64 }],
+        variables: [],
+        instructions: 1u32,
+        actions: 0u32,
+        waits: 1u32,
+        wait_frames: 1u32,
+    }
+}
+
+test "script names and sources enforce project storage bounds" {
+    assert script_name_is_valid("Lower third")
+    assert script_name_is_valid("x")
+    assert !script_name_is_valid("")
+    assert !script_name_is_valid("   ")
+    assert !script_name_is_valid("bad\nname")
+    assert !script_name_is_valid("bad\u{1}name")
+    let name64 = "a".repeat(64u64)
+    assert script_name_is_valid(name64)
+    let name65 = "a".repeat(65u64)
+    assert !script_name_is_valid(name65)
+
+    let source4096 = "#".repeat(4096u64)
+    assert script_source_is_valid(source4096)
+    let source4097 = "#".repeat(4097u64)
+    assert !script_source_is_valid(source4097)
+    assert script_source_is_valid("line1\n\tline2\r\n")
+    assert !script_source_is_valid("bad\u{1}source")
+    assert !script_source_is_valid("bad\u{7f}source")
+    assert script_source_is_valid("let x = ) # still a draft")
+}
+
+test "script_waits detects wait in any branch or loop and ignores invalid drafts" {
+    assert !script_waits("stop")
+    assert script_waits("wait 1")
+    assert script_waits("if true\n  wait 2\nend")
+    assert script_waits("repeat 2\n  if true\n    wait 1\n  end\nend")
+    assert !script_waits("let x = )")
+    assert !script_waits("wait")
+}
+
+test "validate_script_definition and validate_scripts enforce ids, uniqueness and count" {
+    match validate_script_definition("ok", "stop") {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    match validate_script_definition("", "stop") {
+        .Err(ScriptError.InvalidName) => {}
+        _ => assert false,
+    }
+    match validate_script_definition("ok", "bad\u{1}") {
+        .Err(ScriptError.InvalidSource) => {}
+        _ => assert false,
+    }
+
+    let scripts: Vec<Script> = []
+    for i in 0..MAX_SCRIPTS {
+        scripts.push(pt_script(i + 1u64, "s${i}", "stop"))
+    }
+    match validate_scripts(scripts) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    scripts.push(pt_script(99u64, "extra", "stop"))
+    match validate_scripts(scripts) {
+        .Err(ScriptError.TooManyScripts) => {}
+        _ => assert false,
+    }
+
+    let zero_scripts: Vec<Script> = [pt_script(0u64, "zero", "stop")]
+    match validate_scripts(zero_scripts) {
+        .Err(ScriptError.InvalidId) => {}
+        _ => assert false,
+    }
+    let dup_scripts: Vec<Script> = [pt_script(1u64, "a", "stop"), pt_script(1u64, "b", "stop")]
+    match validate_scripts(dup_scripts) {
+        .Err(ScriptError.DuplicateId(1u64)) => {}
+        _ => assert false,
+    }
+    let bad_name_scripts: Vec<Script> = [pt_script(1u64, "", "stop")]
+    match validate_scripts(bad_name_scripts) {
+        .Err(ScriptError.InvalidName) => {}
+        _ => assert false,
+    }
+    assert ScriptError.describe(ScriptError.InvalidRun).contains("does not fit")
+}
+
+test "script_wait_frames rounds up and script_limits sets waits" {
+    assert script_wait_frames(freemix.types.FPS_25) == 15_000u32
+    assert script_wait_frames(freemix.types.FPS_60) == 36_000u32
+    assert script_wait_frames(freemix.types.FPS_2997) == 17_983u32
+    let limits = script_limits(freemix.types.FPS_25)
+    assert limits.instructions == DEFAULT_INSTRUCTIONS
+    assert limits.actions == DEFAULT_ACTIONS
+    assert limits.variables == DEFAULT_VARIABLES
+    assert limits.string_bytes == DEFAULT_STRING_BYTES
+    assert limits.waits == MAX_SCRIPT_WAITS
+    assert limits.wait_frames == 15_000u32
+}
+
+test "ScriptRunState queries, promotion, fault clearing and validation" {
+    let scripts: Vec<Script> = [pt_script(1u64, "a", "wait 1"), pt_script(2u64, "b", "wait 1")]
+    let run1 = ScriptRun {
+        run: 1u64,
+        script: 1u64,
+        started_frame: 10u64,
+        due_frame: 11u64,
+        state: pt_suspended(),
+    }
+    let run2 = ScriptRun {
+        run: 2u64,
+        script: 2u64,
+        started_frame: 10u64,
+        due_frame: 11u64,
+        state: pt_suspended(),
+    }
+    let state = ScriptRunState {
+        last_run: 2u64,
+        runs: [run1.clone(), run2.clone()],
+        queued: [],
+        faults: [],
+    }
+    assert state.run_of(1u64) is .Some(_)
+    assert state.run_of(2u64) is .Some(_)
+    assert state.run_of(3u64) is .None
+    assert state.run(2u64) is .Some(_)
+    assert state.script_of(2u64) == Option.Some(2u64)
+    assert state.next_due() == Option.Some(run1.clone())
+    assert state.scripts() == [1u64, 2u64]
+    assert !state.is_empty()
+    match validate_script_run(state, scripts, freemix.types.FPS_25) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+
+    let early = ScriptRunState {
+        last_run: 1u64,
+        runs: [ScriptRun {
+            run: 1u64,
+            script: 1u64,
+            started_frame: 10u64,
+            due_frame: 10u64,
+            state: pt_suspended(),
+        }],
+        queued: [],
+        faults: [],
+    }
+    match validate_script_run(early, scripts, freemix.types.FPS_25) {
+        .Err(ScriptError.InvalidRun) => {}
+        _ => assert false,
+    }
+
+    let unknown_script = ScriptRunState {
+        last_run: 1u64,
+        runs: [ScriptRun {
+            run: 1u64,
+            script: 9u64,
+            started_frame: 0u64,
+            due_frame: 1u64,
+            state: pt_suspended(),
+        }],
+        queued: [],
+        faults: [],
+    }
+    match validate_script_run(unknown_script, scripts, freemix.types.FPS_25) {
+        .Err(ScriptError.InvalidRun) => {}
+        _ => assert false,
+    }
+
+    let duplicate_runs = ScriptRunState {
+        last_run: 2u64,
+        runs: [run1.clone()],
+        queued: [run1.clone()],
+        faults: [],
+    }
+    match validate_script_run(duplicate_runs, scripts, freemix.types.FPS_25) {
+        .Err(ScriptError.InvalidRun) => {}
+        _ => assert false,
+    }
+
+    let bad_fault = ScriptRunState {
+        last_run: 1u64,
+        runs: [],
+        queued: [],
+        faults: [ScriptFault {
+            run: 1u64,
+            script: 1u64,
+            frame: 2u64,
+            failure: FailureKind.Refused,
+            at: Span.new(0u32, 1u32),
+            detail: ScriptFaultDetail { reason: "Refused", message: "no" },
+        }],
+    }
+    match validate_script_run(bad_fault, scripts, freemix.types.FPS_25) {
+        .Err(ScriptError.InvalidRun) => {}
+        _ => assert false,
+    }
+
+    let good_fault = ScriptFault {
+        run: 1u64,
+        script: 1u64,
+        frame: 2u64,
+        failure: FailureKind.Refused,
+        at: Span.new(1u32, 1u32),
+        detail: ScriptFaultDetail { reason: "Refused", message: "no" },
+    }
+    let fault_state = ScriptRunState {
+        last_run: 1u64,
+        runs: [],
+        queued: [],
+        faults: [good_fault.clone()],
+    }
+    match validate_script_run(fault_state, scripts, freemix.types.FPS_25) {
+        .Ok(_) => {}
+        .Err(_) => assert false,
+    }
+    assert fault_state.fault_of(1u64) == Option.Some(good_fault.clone())
+    assert fault_state.script_of(1u64) == Option.Some(1u64)
+    assert fault_state.scripts() == [1u64]
+
+    let mut_state = ScriptRunState {
+        last_run: 1u64,
+        runs: [],
+        queued: [],
+        faults: [good_fault],
+    }
+    mut_state.clear_fault_of(1u64)
+    assert mut_state.is_empty()
+    assert mut_state.fault_of(1u64) is .None
+
+    let active: Vec<ScriptRun> = []
+    for i in 0..7u64 {
+        active.push(ScriptRun {
+            run: i + 1u64,
+            script: i + 1u64,
+            started_frame: 0u64,
+            due_frame: 1u64,
+            state: pt_suspended(),
+        })
+    }
+    let queued9 = ScriptRun {
+        run: 9u64,
+        script: 9u64,
+        started_frame: 0u64,
+        due_frame: 1u64,
+        state: pt_suspended(),
+    }
+    let queued10 = ScriptRun {
+        run: 10u64,
+        script: 10u64,
+        started_frame: 0u64,
+        due_frame: 1u64,
+        state: pt_suspended(),
+    }
+    let promote_state = ScriptRunState {
+        last_run: 10u64,
+        runs: active.clone(),
+        queued: [queued9.clone(), queued10.clone()],
+        faults: [],
+    }
+    assert promote_state.promote_queued()
+    assert promote_state.runs.len() == 8u64
+    assert promote_state.queued.len() == 1u64
+    assert promote_state.runs[7].run == 9u64
+    assert promote_state.queued[0].run == 10u64
+}

@@ -1,0 +1,278 @@
+namespace freemix.codec
+
+/// Typed file-playback failure (source `playback::FilePlaybackError`).
+@derive(Eq, Show, std.Json)
+pub enum FilePlaybackError {
+    Ffmpeg { error: FfmpegError }
+    InvalidConfig
+    NoVideoFrames
+    UnknownFrameRate
+    VariableFrameRate { frame: u64 }
+    InvalidIndex
+    SourceTruncated { previous_bytes: u64, current_bytes: u64 }
+    SourceReplaced
+    SourceRewritten
+    SourceChanged
+    SeekVerificationFailed { frame: u64 }
+    FrameUnavailable { frame: u64 }
+}
+
+/// Presentation-ordered video packet index, including keyframe ordinals.
+@derive(Eq, Show, std.Json)
+pub struct PacketIndex {
+    pub pts: Vec<i64>
+    pub keyframes: Vec<u64>
+}
+
+pub fn PacketIndex.frame_count(index: PacketIndex) -> u64 {
+    index.pts.len()
+}
+
+/// The last keyframe at or before `frame` (frame zero if none).
+pub fn PacketIndex.keyframe_at_or_before(index: PacketIndex, frame: u64) -> u64 {
+    let found: u64 = 0
+    let i: u64 = 0
+    while i < index.keyframes.len() {
+        if index.keyframes[i] <= frame {
+            found = index.keyframes[i]
+        }
+        i += 1
+    }
+    found
+}
+
+/// Every keyframe ordinal <= `frame`, nearest first.
+pub fn PacketIndex.keyframes_before(index: PacketIndex, frame: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let cursor = index.keyframes.len()
+    while cursor > 0 {
+        cursor -= 1
+        if index.keyframes[cursor] <= frame {
+            out.push(index.keyframes[cursor])
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Ord, Show)
+priv struct IndexEntry {
+    pts: i64
+    keyframe: bool
+}
+
+/// Parses bounded `ffprobe -show_entries packet=pts,flags` JSON into a sorted
+/// presentation index. B-frame reordering is handled by sorting timestamps.
+pub fn parse_packet_index(json: str, growing: bool) -> PacketIndex fails { FilePlaybackError } {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(json)?) } catch {
+        _ => fail FilePlaybackError.Ffmpeg { error: FfmpegError.MalformedProbe }
+    }
+    let .Some(root) = parsed else {
+        fail FilePlaybackError.Ffmpeg { error: FfmpegError.MalformedProbe }
+    }
+    let packets = match json_member(root, "packets") {
+        .Some(.List { items }) => items
+        .Some(_) => std.buf.new<std.json.Value>()
+        .None => std.buf.new<std.json.Value>()
+    }
+    let last = if packets.len() == 0 { std.u64.MAX } else { packets.len() - 1u64 }
+    let entries: Vec<IndexEntry> = []
+    let i: u64 = 0
+    while i < packets.len() {
+        let packet = packets.get(i).clone()
+        let flags = match json_member(packet, "flags") {
+            .Some(flags_value) => match json_string_value(flags_value) {
+                .Some(text) => text
+                .None => ""
+            }
+            .None => ""
+        }
+        let has_d = find_byte_from(flags, 68u8, 0u64).is_some()
+        let has_c = find_byte_from(flags, 67u8, 0u64).is_some()
+        let has_k = find_byte_from(flags, 75u8, 0u64).is_some()
+        if !has_d {
+            if has_c {
+                if growing && i == last {
+                    i += 1u64
+                    continue
+                }
+                fail FilePlaybackError.InvalidIndex
+            }
+            let pts_value = match json_member(packet, "pts") {
+                .Some(value) => value
+                .None => fail FilePlaybackError.InvalidIndex
+            }
+            let pts_opt: Option<i64> = match pts_value {
+                .Number { .. } => std.json.Value.as_i64(pts_value)
+                .Str { value } => parse_i64_opt(value)
+                _ => .None
+            }
+            let pts = match pts_opt {
+                .Some(value) => value
+                .None => fail FilePlaybackError.InvalidIndex
+            }
+            entries.push(IndexEntry { pts: pts, keyframe: has_k })
+        }
+        i += 1u64
+    }
+    entries.sort_unstable()
+    let a: u64 = 1u64
+    while a < entries.len() {
+        if entries[a - 1u64].pts == entries[a].pts { fail FilePlaybackError.InvalidIndex }
+        a += 1u64
+    }
+    let pts_list: Vec<i64> = []
+    let keyframe_list: Vec<u64> = []
+    let j: u64 = 0
+    while j < entries.len() {
+        if entries[j].keyframe { keyframe_list.push(j) }
+        pts_list.push(entries[j].pts)
+        j += 1u64
+    }
+    PacketIndex { pts: pts_list, keyframes: keyframe_list }
+}
+
+/// Source `playback::validate_constant_rate`: every timestamp must sit within
+/// half a nominal frame period of its constant-rate grid position.
+pub fn validate_constant_rate(
+    pts: Vec<i64>,
+    time_base: TimeBase,
+    frame_rate: freemix.types.FrameRate,
+) -> () fails { FilePlaybackError } {
+    if pts.len() == 0 { return () }
+    let first = pts[0]
+    let scale_opt: Option<u64> = try {
+        let a = std.u64.checked_mul(time_base.num, frame_rate.num)?
+        let b = std.u64.checked_mul(a, 2u64)?
+        .Some(b)
+    } catch { _ => .None }
+    let step_opt: Option<u64> = try {
+        let a = std.u64.checked_mul(time_base.den, frame_rate.den)?
+        let b = std.u64.checked_mul(a, 2u64)?
+        .Some(b)
+    } catch { _ => .None }
+    let scale = match scale_opt {
+        .Some(value) => value
+        .None => fail FilePlaybackError.VariableFrameRate { frame: 0u64 }
+    }
+    let step_twice = match step_opt {
+        .Some(value) => value
+        .None => fail FilePlaybackError.VariableFrameRate { frame: 0u64 }
+    }
+    let step = step_twice / 2u64
+    let i: u64 = 0
+    while i < pts.len() {
+        let delta = match checked_sub_i64(pts[i], first) {
+            .Some(value) => value
+            .None => fail FilePlaybackError.VariableFrameRate { frame: i }
+        }
+        let actual_opt: Option<i64> = checked_mul_i64(delta, scale.to_i64())
+        let actual = match actual_opt {
+            .Some(value) => value
+            .None => fail FilePlaybackError.VariableFrameRate { frame: i }
+        }
+        let ordinal_i64 = if i > 9223372036854775807u64 {
+            fail FilePlaybackError.VariableFrameRate { frame: i }
+        } else {
+            i.to_i64()
+        }
+        let nominal_opt: Option<i64> = match checked_mul_i64(ordinal_i64, step_twice.to_i64()) {
+            .Some(value) => .Some(value)
+            .None => .None
+        }
+        let nominal = match nominal_opt {
+            .Some(value) => value
+            .None => fail FilePlaybackError.VariableFrameRate { frame: i }
+        }
+        let diff = match checked_sub_i64(actual, nominal) {
+            .Some(value) => value
+            .None => fail FilePlaybackError.VariableFrameRate { frame: i }
+        }
+        let abs_diff = if diff < 0 {
+            match checked_mul_i64(diff, -1i64) {
+                .Some(value) => value
+                .None => fail FilePlaybackError.VariableFrameRate { frame: i }
+            }
+        } else {
+            diff
+        }
+        if abs_diff > step.to_i64() {
+            fail FilePlaybackError.VariableFrameRate { frame: i }
+        }
+        i += 1u64
+    }
+    ()
+}
+
+/// Source `playback::audio_only_index`: constructs `ceil(duration * rate)`
+/// frames on the output-rate grid from the format start time, every frame a
+/// keyframe, using quotient/remainder wide math rather than u128.
+pub fn audio_only_index(
+    start_microseconds: i64,
+    duration_microseconds: i64,
+    frame_rate: freemix.types.FrameRate,
+) -> PacketIndex fails { FilePlaybackError } {
+    if duration_microseconds <= 0 || frame_rate.num == 0 || frame_rate.den == 0 {
+        fail FilePlaybackError.NoVideoFrames
+    }
+    let unit_opt: Option<u64> = try {
+        .Some(std.u64.checked_mul(frame_rate.den, 1_000_000u64)?)
+    } catch { _ => .None }
+    let unit = match unit_opt {
+        .Some(value) => value
+        .None => fail FilePlaybackError.Ffmpeg { error: FfmpegError.InvalidTimeline }
+    }
+    let .Some(frames_div) = wide_mul_div(duration_microseconds.to_u64(), frame_rate.num, unit) else {
+        fail FilePlaybackError.Ffmpeg { error: FfmpegError.InvalidTimeline }
+    }
+    let frames = if frames_div.r != 0 { frames_div.q + 1u64 } else { frames_div.q }
+    let pts_list: Vec<i64> = []
+    let keyframes: Vec<u64> = []
+    let i: u64 = 0
+    while i < frames {
+        let .Some(step) = wide_mul_div(i, unit, frame_rate.num) else {
+            fail FilePlaybackError.Ffmpeg { error: FfmpegError.InvalidTimeline }
+        }
+        let .Some(offset) = checked_add_i64(start_microseconds, step.q.to_i64()) else {
+            fail FilePlaybackError.Ffmpeg { error: FfmpegError.InvalidTimeline }
+        }
+        pts_list.push(offset)
+        keyframes.push(i)
+        i += 1u64
+    }
+    PacketIndex { pts: pts_list, keyframes: keyframes }
+}
+
+/// Source `playback::showinfo_pts` re-export (implemented in `audio_seek`).
+pub fn parse_showinfo(stderr: str, filter: str) -> Vec<i64> {
+    showinfo_pts(stderr, filter)
+}
+
+/// Source `playback::deinterleave`: planarizes interleaved samples.
+pub fn deinterleave(interleaved: Vec<f32>, channels: u64) -> Vec<Vec<f32>> {
+    let ch = if channels == 0 { 1u64 } else { channels }
+    let out: Vec<Vec<f32>> = []
+    let c: u64 = 0
+    while c < ch {
+        let plane: Vec<f32> = []
+        let idx = c
+        while idx < interleaved.len() {
+            plane.push(interleaved[idx])
+            idx += ch
+        }
+        out.push(plane)
+        c += 1u64
+    }
+    out
+}
+
+/// Source `playback::nominal_frame_ticks`.
+pub fn nominal_frame_ticks(
+    time_base: TimeBase,
+    frame_rate: freemix.types.FrameRate,
+) -> i64 fails { FfmpegError } {
+    let numerator = std.u64.saturating_mul(time_base.den, frame_rate.den)
+    let denominator = std.u64.saturating_mul(time_base.num, frame_rate.num)
+    if denominator == 0 { return 1i64 }
+    let ticks = numerator / denominator
+    if ticks == 0 { 1i64 } else if ticks > 9223372036854775807u64 { fail FfmpegError.InvalidTimeline } else { ticks.to_i64() }
+}

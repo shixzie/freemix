@@ -1,0 +1,1419 @@
+namespace freemix.switcher
+
+priv fn refused_with(outcome: SwitcherOutcome, expected: Refusal) -> bool {
+    match outcome.result {
+        .Refused { reason } => reason == expected,
+        .Applied { .. } => false,
+    }
+}
+
+priv fn clean(state: SwitcherState) -> bool {
+    invariant_violations(state).len() == 0
+}
+
+priv fn with_secondary_mixes() -> SwitcherState {
+    let out1 = step(SwitcherState.initial(), SwitcherCommand.AddMix {
+        mix: 2,
+        config: .PreviewProgram { program: .Input(input(3)), preview: .Input(input(4)) },
+    })
+    assert out1.accepted()
+    let out2 = step(out1.state, SwitcherCommand.AddMix {
+        mix: 3,
+        config: .OutputOnly { program: .Mix(2) },
+    })
+    assert out2.accepted()
+    out2.state
+}
+
+test "initial state is valid and has distinct program and preview" {
+    let state = SwitcherState.initial()
+    assert clean(state)
+    let out = head_mix(state)
+    assert out.program == .Input(input(1))
+    assert out.preview == .Some(.Input(input(2)))
+    assert out.transition_kind is .Fade
+    assert out.transition_duration == 30
+    assert state.overlays.len() == 8
+    assert state.stingers.len() == 8
+    assert state.logical_outputs.len() == 4
+    assert state.recorders.len() == 2
+}
+
+priv fn head_mix(state: SwitcherState) -> MixState {
+    match state.mix(1) {
+        .Some(m) => m,
+        .None => MixState.new(1, .OutputOnly { program: .Input(input(1)) }),
+    }
+}
+
+test "constructor validates inputs and distinct selections" {
+    let state = SwitcherState.new([input(1), input(2), input(3)], input(1), input(3))?
+    assert state.inputs.len() == 3
+    let unknown = try {
+        let _ = SwitcherState.new([input(1), input(2)], input(9), input(2))?
+        false
+    } catch {
+        Refusal.UnknownInput { .. } => true,
+        _ => false,
+    }
+    assert unknown
+    let same = try {
+        let _ = SwitcherState.new([input(1), input(2)], input(2), input(2))?
+        false
+    } catch {
+        Refusal.PreviewEqualsProgram { .. } => true,
+        _ => false,
+    }
+    assert same
+    let duplicate = try {
+        let _ = SwitcherState.new([input(1), input(1)], input(1), input(1))?
+        false
+    } catch {
+        Refusal.DuplicateInput { .. } => true,
+        _ => false,
+    }
+    assert duplicate
+}
+
+test "select preview validates unknown, program, and unchanged preview" {
+    let state = SwitcherState.initial()
+    assert refused_with(step(state, SwitcherCommand.SelectPreview { mix: 1, source: .Input(input(9)) }), Refusal.UnknownInput { input: input(9) })
+    assert refused_with(step(state, SwitcherCommand.SelectPreview { mix: 1, source: .Input(input(1)) }), Refusal.PreviewEqualsProgram { mix: 1, source: .Input(input(1)) })
+    assert refused_with(step(state, SwitcherCommand.SelectPreview { mix: 1, source: .Input(input(2)) }), Refusal.PreviewAlreadySelected { mix: 1, source: .Input(input(2)) })
+    assert refused_with(step(state, SwitcherCommand.SelectPreview { mix: 9, source: .Input(input(3)) }), Refusal.UnknownMix { mix: 9 })
+    assert refused_with(step(state, SwitcherCommand.SelectPreview { mix: 5, source: .Input(input(3)) }), Refusal.UnknownMix { mix: 5 })
+    assert refused_with(step(state, SwitcherCommand.SelectPreview { mix: 0, source: .Input(input(3)) }), Refusal.InvalidMix { mix: 0 })
+    let out = step(state, SwitcherCommand.SelectPreview { mix: 1, source: .Input(input(3)) })
+    assert out.accepted()
+    assert clean(out.state)
+    assert out.events().len() == 1
+    assert head_mix(out.state).preview == .Some(.Input(input(3)))
+}
+
+test "cut and toggle swap program and preview" {
+    let out = step(SwitcherState.initial(), SwitcherCommand.SelectPreview { mix: 1, source: .Input(input(3)) })
+    assert out.accepted()
+    let cut = step(out.state, SwitcherCommand.Cut { mix: 1 })
+    assert cut.accepted()
+    assert clean(cut.state)
+    assert head_mix(cut.state).program == .Input(input(3))
+    assert head_mix(cut.state).preview == .Some(.Input(input(1)))
+    let toggled = step(cut.state, SwitcherCommand.Toggle { mix: 1 })
+    assert toggled.accepted()
+    assert head_mix(toggled.state).program == .Input(input(1))
+    assert head_mix(toggled.state).preview == .Some(.Input(input(3)))
+    match cut.events() {
+        events => {
+            assert events.len() == 1
+            match events[0] {
+                .ProgramChanged { previous, program, .. } => {
+                    assert previous == .Input(input(1))
+                    assert program == .Input(input(3))
+                }
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "auto transition runs to completion and swaps preview into program" {
+    let out = step(SwitcherState.initial(), SwitcherCommand.SelectTransition { mix: 1, kind: .Wipe })
+    assert out.accepted()
+    let out = step(out.state, SwitcherCommand.SetTransitionDuration { mix: 1, duration_frames: 3 })
+    assert out.accepted()
+    let auto = step(out.state, SwitcherCommand.Auto { mix: 1 })
+    assert auto.accepted()
+    assert clean(auto.state)
+    assert refused_with(step(auto.state, SwitcherCommand.Cut { mix: 1 }), Refusal.TransitionInProgress { mix: 1 })
+    assert refused_with(step(auto.state, SwitcherCommand.SelectPreview { mix: 1, source: .Input(input(4)) }), Refusal.TransitionInProgress { mix: 1 })
+    let state = auto.state.clone()
+    let tick = step(state, SwitcherCommand.Tick)
+    assert tick.accepted()
+    state = tick.state.clone()
+    assert head_mix(state).transition is .Some(_)
+    assert head_mix(state).transition_duration == 3
+    tick = step(state, SwitcherCommand.Tick)
+    state = tick.state.clone()
+    assert head_mix(state).transition is .Some(_)
+    tick = step(state, SwitcherCommand.Tick)
+    state = tick.state.clone()
+    assert clean(state)
+    assert head_mix(state).transition is .None
+    assert head_mix(state).program == .Input(input(2))
+    assert head_mix(state).preview == .Some(.Input(input(1)))
+    let saw_completed = false
+    for event in tick.events() {
+        match event {
+            .TransitionCompleted { program, .. } => {
+                saw_completed = true
+                assert program == .Input(input(2))
+            }
+            _ => {},
+        }
+    }
+    assert saw_completed
+}
+
+test "transition style and duration validation" {
+    let state = SwitcherState.initial()
+    assert refused_with(step(state, SwitcherCommand.SetTransitionDuration { mix: 1, duration_frames: 0 }), Refusal.ZeroDuration)
+    assert refused_with(step(state, SwitcherCommand.SetTransitionDuration { mix: 1, duration_frames: 3601 }), Refusal.DurationOutOfRange { duration_frames: 3601, maximum: 3600 })
+    assert refused_with(step(state, SwitcherCommand.SelectTransition { mix: 1, kind: .Stinger { slot: 9 } }), Refusal.InvalidStingerSlot { slot: 9 })
+    let out = step(state, SwitcherCommand.SetTransition { mix: 1, kind: .CubeZoom, duration_frames: 12 })
+    assert out.accepted()
+    assert head_mix(out.state).transition_kind is .CubeZoom
+    assert head_mix(out.state).transition_duration == 12
+    assert clean(out.state)
+}
+
+test "output-only mixes support direct takes and mode changes" {
+    let state = with_secondary_mixes()
+    assert clean(state)
+    let cut = step(state, SwitcherCommand.CutTo { mix: 3, source: .Input(input(4)) })
+    assert cut.accepted()
+    assert clean(cut.state)
+    match cut.state.mix(3) {
+        .Some(m) => assert m.program == .Input(input(4)),
+        .None => assert false,
+    }
+    assert refused_with(step(state, SwitcherCommand.Cut { mix: 3 }), Refusal.PreviewUnavailable { mix: 3 })
+    assert refused_with(step(state, SwitcherCommand.CutTo { mix: 2, source: .Input(input(1)) }), Refusal.DirectTakeRequiresOutputOnly { mix: 2 })
+    assert refused_with(step(cut.state, SwitcherCommand.CutTo { mix: 3, source: .Input(input(4)) }), Refusal.SourceAlreadyProgram { mix: 3, source: .Input(input(4)) })
+    assert refused_with(step(state, SwitcherCommand.SetOutputOnly { mix: 1 }), Refusal.MainMixRequiresPreview)
+    let hidden = step(state, SwitcherCommand.SetOutputOnly { mix: 2 })
+    assert hidden.accepted()
+    assert clean(hidden.state)
+    assert refused_with(step(hidden.state, SwitcherCommand.SelectPreview { mix: 2, source: .Input(input(1)) }), Refusal.PreviewUnavailable { mix: 2 })
+    assert refused_with(step(hidden.state, SwitcherCommand.EnablePreview { mix: 1, preview: .Input(input(4)) }), Refusal.PreviewAlreadyEnabled { mix: 1 })
+    let shown = step(hidden.state, SwitcherCommand.EnablePreview { mix: 2, preview: .Input(input(1)) })
+    assert shown.accepted()
+    assert clean(shown.state)
+    assert refused_with(step(shown.state, SwitcherCommand.EnablePreview { mix: 2, preview: .Input(input(1)) }), Refusal.PreviewAlreadyEnabled { mix: 2 })
+}
+
+test "mix removal protects main, referenced, and output-routed mixes" {
+    let state = with_secondary_mixes()
+    assert refused_with(step(state, SwitcherCommand.RemoveMix { mix: 1 }), Refusal.MainMixIsPermanent)
+    assert refused_with(step(state, SwitcherCommand.RemoveMix { mix: 9 }), Refusal.UnknownMix { mix: 9 })
+    assert refused_with(step(state, SwitcherCommand.RemoveMix { mix: 7 }), Refusal.UnknownMix { mix: 7 })
+    assert refused_with(step(state, SwitcherCommand.RemoveMix { mix: 2 }), Refusal.MixReferenced { mix: 2, by: 3 })
+    let removed = step(state, SwitcherCommand.RemoveMix { mix: 3 })
+    assert removed.accepted()
+    let moved = step(removed.state, SwitcherCommand.ConfigureLogicalOutput {
+        slot: 2,
+        config: LogicalOutputConfig {
+            output: output(11),
+            source: .Mix(2),
+            overlays: .Clean,
+            audio: .FollowVideo,
+        },
+    })
+    assert moved.accepted()
+    assert refused_with(step(moved.state, SwitcherCommand.RemoveMix { mix: 2 }), Refusal.MixUsedByOutput { mix: 2, slot: 2 })
+    let removed2 = step(removed.state, SwitcherCommand.RemoveMix { mix: 2 })
+    assert removed2.accepted()
+    assert clean(removed2.state)
+}
+
+test "routing refuses self and both direct and indirect cycles" {
+    let state = with_secondary_mixes()
+    assert refused_with(step(state, SwitcherCommand.SelectPreview { mix: 2, source: .Mix(2) }), Refusal.SelfRoute { mix: 2 })
+    assert refused_with(step(state, SwitcherCommand.SelectPreview { mix: 2, source: .Mix(3) }), Refusal.RoutingCycle { mix: 2, source: .Mix(3) })
+    assert refused_with(step(state, SwitcherCommand.AddMix {
+        mix: 4,
+        config: .OutputOnly { program: .Mix(4) },
+    }), Refusal.SelfRoute { mix: 4 })
+    assert refused_with(step(state, SwitcherCommand.AddMix {
+        mix: 4,
+        config: .OutputOnly { program: .Mix(9) },
+    }), Refusal.UnknownMix { mix: 9 })
+    let added = step(state, SwitcherCommand.AddMix {
+        mix: 4,
+        config: .PreviewProgram { program: .Mix(2), preview: .Input(input(1)) },
+    })
+    assert added.accepted()
+    assert clean(added.state)
+    assert refused_with(step(added.state, SwitcherCommand.SelectPreview { mix: 2, source: .Mix(4) }), Refusal.RoutingCycle { mix: 2, source: .Mix(4) })
+}
+
+test "routing cycle traversal includes transition endpoints" {
+    let state = SwitcherState.initial()
+    let added = step(state, SwitcherCommand.AddMix {
+        mix: 2,
+        config: .PreviewProgram { program: .Input(input(3)), preview: .Input(input(4)) },
+    })
+    assert added.accepted()
+    let bad = step(added.state, SwitcherCommand.AddMix {
+        mix: 3,
+        config: .OutputOnly { program: .Mix(2) },
+    })
+    assert bad.accepted()
+    let selected = step(bad.state, SwitcherCommand.SelectTransition { mix: 2, kind: .Fade })
+    assert selected.accepted()
+    let auto = step(selected.state, SwitcherCommand.Auto { mix: 2 })
+    assert auto.accepted()
+    assert head_mix_of(auto.state, 2).transition is .Some(_)
+    assert mix_referenced_by(auto.state, 2) == .Some(3)
+}
+
+priv fn head_mix_of(state: SwitcherState, number: u8) -> MixState {
+    match state.mix(number) {
+        .Some(m) => m,
+        .None => MixState.new(number, .OutputOnly { program: .Input(input(1)) }),
+    }
+}
+
+test "fade to black moves, reverses, completes, and ignores repeated target" {
+    let state = SwitcherState.initial()
+    let started = step(state, SwitcherCommand.FadeToBlack { mix: 1, active: true, duration_frames: 4, curve: .Linear })
+    assert started.accepted()
+    assert clean(started.state)
+    let m = head_mix(started.state)
+    assert m.fade_to_black.target is .Black
+    assert m.fade_to_black.position == 0
+    let state = started.state.clone()
+    let tick1 = step(state, SwitcherCommand.Tick)
+    assert tick1.accepted()
+    state = tick1.state.clone()
+    let p1 = head_mix(state).fade_to_black.position
+    assert p1 == 16_383
+    let repeated = step(state, SwitcherCommand.FadeToBlack { mix: 1, active: true, duration_frames: 99, curve: .EaseInOut })
+    assert repeated.accepted()
+    assert repeated.events().len() == 0
+    assert head_mix(repeated.state).fade_to_black.position == p1
+    assert head_mix(repeated.state).fade_to_black.automatic is .Some(_)
+    state = repeated.state.clone()
+    for _ in 0..3 {
+        let t = step(state, SwitcherCommand.Tick)
+        assert t.accepted()
+        state = t.state.clone()
+    }
+    let done = head_mix(state)
+    assert done.fade_to_black.position == FADE_TO_BLACK_DENOMINATOR
+    assert done.fade_to_black.target is .Black
+    assert done.fade_to_black.automatic is .None
+    assert clean(state)
+    let reverse = step(state, SwitcherCommand.FadeToBlack { mix: 1, active: false, duration_frames: 2, curve: .EaseInOut })
+    assert reverse.accepted()
+    assert clean(reverse.state)
+    let rev_mix = head_mix(reverse.state)
+    assert rev_mix.fade_to_black.target is .Live
+    assert rev_mix.fade_to_black.position == FADE_TO_BLACK_DENOMINATOR
+    let rstate = reverse.state.clone()
+    let last = FADE_TO_BLACK_DENOMINATOR
+    for _ in 0..3 {
+        let t = step(rstate, SwitcherCommand.Tick)
+        assert t.accepted()
+        rstate = t.state.clone()
+        let pos = head_mix(rstate).fade_to_black.position
+        assert clean(rstate)
+        if pos > last {
+            assert false
+        }
+        last = pos
+    }
+    assert head_mix(rstate).fade_to_black.position == 0
+    assert head_mix(rstate).fade_to_black.target is .Live
+    assert head_mix(rstate).fade_to_black.automatic is .None
+}
+
+test "fade to black duration, curve, and per-mix independence" {
+    let state = with_secondary_mixes()
+    assert refused_with(step(state, SwitcherCommand.FadeToBlack { mix: 1, active: true, duration_frames: 0, curve: .Linear }), Refusal.InvalidFadeToBlackDuration { duration_frames: 0, maximum: 3600 })
+    assert refused_with(step(state, SwitcherCommand.FadeToBlack { mix: 1, active: true, duration_frames: 3601, curve: .Linear }), Refusal.InvalidFadeToBlackDuration { duration_frames: 3601, maximum: 3600 })
+    let live = step(state, SwitcherCommand.FadeToBlack { mix: 1, active: false, duration_frames: 4, curve: .Linear })
+    assert live.accepted()
+    assert live.events().len() == 0
+    let curve = step(state, SwitcherCommand.SetFadeToBlackCurve { curve: .Smoothstep })
+    assert curve.accepted()
+    assert curve.state.fade_to_black_curve == 2
+    let black = step(curve.state, SwitcherCommand.FadeToBlack { mix: 1, active: true, duration_frames: 4, curve: .Smoothstep })
+    assert black.accepted()
+    let other = step(black.state, SwitcherCommand.FadeToBlack { mix: 2, active: true, duration_frames: 2, curve: .Linear })
+    assert other.accepted()
+    let state2 = other.state
+    for _ in 0..4 {
+        let t = step(state2, SwitcherCommand.Tick)
+        state2 = t.state
+        assert clean(state2)
+    }
+    assert head_mix_of(state2, 1).fade_to_black.position == FADE_TO_BLACK_DENOMINATOR
+    assert head_mix_of(state2, 2).fade_to_black.position == FADE_TO_BLACK_DENOMINATOR
+    assert fade_curve_offset(0, 100, 0, 4) == 0
+    assert fade_curve_offset(0, 100, 4, 4) == 100
+    assert fade_curve_offset(0, 100, 1, 4) == 25
+    assert fade_curve_offset(1, 100, 1, 4) < fade_curve_offset(0, 100, 1, 4)
+    assert fade_curve_offset(1, 100, 3, 4) > fade_curve_offset(0, 100, 3, 4)
+    assert fade_curve_offset(2, 100, 4, 4) == 100
+    assert fade_curve_offset(2, 100, 0, 4) == 0
+    let prev = 0
+    for e in 0..=8 {
+        let off = fade_curve_offset(2, 1000, e.to_u32(), 8)
+        assert off >= prev
+        prev = off
+    }
+}
+
+test "manual t-bar position, commit, cancel, and refusals" {
+    let state = SwitcherState.initial()
+    let started = step(state, SwitcherCommand.StartTBar { mix: 1, kind: .Fade })
+    assert started.accepted()
+    let moved = step(started.state, SwitcherCommand.SetTBarPosition { mix: 1, basis_points: 5_000 })
+    assert moved.accepted()
+    assert head_mix(moved.state).t_bar is .Some(_)
+    assert refused_with(step(moved.state, SwitcherCommand.SetTBarPosition { mix: 1, basis_points: 10_001 }), Refusal.InvalidTBarPosition { basis_points: 10_001, maximum: 10_000 })
+    assert refused_with(step(moved.state, SwitcherCommand.StartTBar { mix: 1, kind: .Wipe }), Refusal.TransitionInProgress { mix: 1 })
+    let committed = step(moved.state, SwitcherCommand.CommitTBar { mix: 1 })
+    assert committed.accepted()
+    assert clean(committed.state)
+    assert head_mix(committed.state).program == .Input(input(2))
+    assert head_mix(committed.state).preview == .Some(.Input(input(1)))
+    assert head_mix(committed.state).t_bar is .None
+    assert refused_with(step(committed.state, SwitcherCommand.SetTBarPosition { mix: 1, basis_points: 5_000 }), Refusal.NoTBar { mix: 1 })
+    assert refused_with(step(committed.state, SwitcherCommand.CommitTBar { mix: 1 }), Refusal.NoTBar { mix: 1 })
+    assert refused_with(step(committed.state, SwitcherCommand.CancelTBar { mix: 1 }), Refusal.NoTBar { mix: 1 })
+    let started2 = step(committed.state, SwitcherCommand.StartTBar { mix: 1, kind: .Slide })
+    assert started2.accepted()
+    let cancelled = step(started2.state, SwitcherCommand.CancelTBar { mix: 1 })
+    assert cancelled.accepted()
+    assert head_mix(cancelled.state).program == head_mix(committed.state).program
+    assert head_mix(cancelled.state).preview == head_mix(committed.state).preview
+    assert refused_with(step(state, SwitcherCommand.StartTBar { mix: 1, kind: .Stinger { slot: 1 } }), Refusal.UnsupportedManualTransitionKind { mix: 1 })
+    let clip = TBarState.new(.Stinger { slot: 1 }, .Input(input(1)), .Input(input(2))).with_clip_frames(10)
+    assert clip.clip_frame_at(0) == 0
+    assert clip.clip_frame_at(5_000) == 5
+    assert clip.clip_frame_at(10_000) == 9
+}
+
+test "stinger preload, refusal, and phase state machine" {
+    let state = SwitcherState.initial()
+    let slot = StingerDescriptor {
+        media_input: input(3),
+        preload: true,
+        cut_point_frames: 1,
+        audio_policy: .Muted,
+        missing_media_fallback: .Cut,
+    }
+    assert refused_with(step(state, SwitcherCommand.ConfigureStinger { slot: 9, descriptor: slot }), Refusal.InvalidStingerSlot { slot: 9 })
+    assert refused_with(step(state, SwitcherCommand.ConfigureStinger { slot: 1, descriptor: StingerDescriptor { media_input: input(9), ..slot } }), Refusal.UnknownInput { input: input(9) })
+    let configured = step(state, SwitcherCommand.ConfigureStinger { slot: 1, descriptor: slot })
+    assert configured.accepted()
+    assert clean(configured.state)
+    let m = configured.state.stinger_slot(1)
+    assert m is .Some(_)
+    match configured.state.stinger_slot(1) {
+        .Some(s) => {
+            assert s.phase is .Idle
+            assert s.preload_state is .NotRequested
+        }
+        .None => assert false,
+    }
+    assert refused_with(step(configured.state, SwitcherCommand.StartStingerTBar { mix: 1, slot: 1, duration_frames: 3 }), Refusal.StingerMediaUnavailable { slot: 1 })
+    let missing = step(configured.state, SwitcherCommand.PreloadStinger { slot: 1, media_available: false })
+    assert missing.accepted()
+    assert refused_with(step(missing.state, SwitcherCommand.StartStingerTBar { mix: 1, slot: 1, duration_frames: 3 }), Refusal.StingerMediaUnavailable { slot: 1 })
+    let ready = step(missing.state, SwitcherCommand.PreloadStinger { slot: 1, media_available: true })
+    assert ready.accepted()
+    match ready.state.stinger_slot(1) {
+        .Some(s) => {
+            assert s.phase is .Armed
+            assert s.preload_state is .Ready
+        }
+        .None => assert false,
+    }
+    let selected = step(ready.state, SwitcherCommand.SelectTransition { mix: 1, kind: .Stinger { slot: 1 } })
+    assert selected.accepted()
+    let timed = step(selected.state, SwitcherCommand.SetTransitionDuration { mix: 1, duration_frames: 3 })
+    assert timed.accepted()
+    let auto = step(timed.state, SwitcherCommand.Auto { mix: 1 })
+    assert auto.accepted()
+    assert clean(auto.state)
+    match auto.state.stinger_slot(1) {
+        .Some(s) => assert s.phase is .PlayingBeforeCut,
+        .None => assert false,
+    }
+    assert refused_with(step(auto.state, SwitcherCommand.ConfigureStinger { slot: 1, descriptor: slot }), Refusal.StingerInFlight { slot: 1 })
+    let t1 = step(auto.state, SwitcherCommand.Tick)
+    assert t1.accepted()
+    assert clean(t1.state)
+    assert head_mix(t1.state).program == .Input(input(2))
+    assert head_mix(t1.state).preview == .Some(.Input(input(1)))
+    match t1.state.stinger_slot(1) {
+        .Some(s) => assert s.phase is .SceneSwap,
+        .None => assert false,
+    }
+    let saw_scene = false
+    for event in t1.events() {
+        match event {
+            .StingerSceneSwapped { slot: s, .. } => {
+                saw_scene = true
+                assert s == 1
+            }
+            _ => {},
+        }
+    }
+    assert saw_scene
+    let t2 = step(t1.state, SwitcherCommand.Tick)
+    assert t2.accepted()
+    assert clean(t2.state)
+    match t2.state.stinger_slot(1) {
+        .Some(s) => assert s.phase is .Tail,
+        .None => assert false,
+    }
+    let t3 = step(t2.state, SwitcherCommand.Tick)
+    assert t3.accepted()
+    assert clean(t3.state)
+    assert head_mix(t3.state).transition is .None
+    assert head_mix(t3.state).program == .Input(input(2))
+    assert head_mix(t3.state).preview == .Some(.Input(input(1)))
+    match t3.state.stinger_slot(1) {
+        .Some(s) => assert s.phase is .Complete,
+        .None => assert false,
+    }
+    let saw_complete = false
+    for event in t3.events() {
+        match event {
+            .StingerCompleted { slot: s, .. } => {
+                saw_complete = true
+                assert s == 1
+            }
+            _ => {},
+        }
+    }
+    assert saw_complete
+    assert refused_with(step(state, SwitcherCommand.PreloadStinger { slot: 2, media_available: true }), Refusal.UnconfiguredStinger { slot: 2 })
+    let removed = step(ready.state, SwitcherCommand.RemoveStinger { slot: 1 })
+    assert removed.accepted()
+    match removed.state.stinger_slot(1) {
+        .Some(s) => assert s.phase is .Idle && s.descriptor is .None,
+        .None => assert false,
+    }
+}
+
+test "stinger cut point validation and missing media fallbacks" {
+    let state = SwitcherState.initial()
+    let cut_slot = StingerDescriptor {
+        media_input: input(3),
+        preload: false,
+        cut_point_frames: 3,
+        audio_policy: .StingerOnly,
+        missing_media_fallback: .Cut,
+    }
+    let configured = step(state, SwitcherCommand.ConfigureStinger { slot: 2, descriptor: cut_slot })
+    assert configured.accepted()
+    let ready = step(configured.state, SwitcherCommand.PreloadStinger { slot: 2, media_available: true })
+    assert ready.accepted()
+    assert refused_with(step(ready.state, SwitcherCommand.StartStingerTBar { mix: 1, slot: 2, duration_frames: 2 }), Refusal.StingerCutPointOutOfRange { slot: 2, cut_point_frames: 3, duration_frames: 2 })
+    let selected = step(ready.state, SwitcherCommand.SelectTransition { mix: 1, kind: .Stinger { slot: 2 } })
+    assert selected.accepted()
+    let timed = step(selected.state, SwitcherCommand.SetTransitionDuration { mix: 1, duration_frames: 2 })
+    assert timed.accepted()
+    assert refused_with(step(timed.state, SwitcherCommand.Auto { mix: 1 }), Refusal.StingerCutPointOutOfRange { slot: 2, cut_point_frames: 3, duration_frames: 2 })
+    let unconfigured = step(state, SwitcherCommand.SelectTransition { mix: 1, kind: .Stinger { slot: 8 } })
+    let unconfigured2 = step(unconfigured.state, SwitcherCommand.SetTransitionDuration { mix: 1, duration_frames: 2 })
+    let auto = step(unconfigured2.state, SwitcherCommand.Auto { mix: 1 })
+    assert refused_with(auto, Refusal.UnconfiguredStinger { slot: 8 })
+    // Fallback Cut.
+    let cut_desc = StingerDescriptor {
+        media_input: input(3),
+        preload: false,
+        cut_point_frames: 1,
+        audio_policy: .Muted,
+        missing_media_fallback: .Cut,
+    }
+    let c = step(state, SwitcherCommand.ConfigureStinger { slot: 3, descriptor: cut_desc })
+    assert c.accepted()
+    let sel = step(c.state, SwitcherCommand.SelectTransition { mix: 1, kind: .Stinger { slot: 3 } })
+    assert sel.accepted()
+    let dur = step(sel.state, SwitcherCommand.SetTransitionDuration { mix: 1, duration_frames: 2 })
+    assert dur.accepted()
+    let fallback_cut = step(dur.state, SwitcherCommand.Auto { mix: 1 })
+    assert fallback_cut.accepted()
+    assert head_mix(fallback_cut.state).program == .Input(input(2))
+    assert head_mix(fallback_cut.state).preview == .Some(.Input(input(1)))
+    assert head_mix(fallback_cut.state).transition is .None
+    assert clean(fallback_cut.state)
+    // Fallback Fade.
+    let fade_desc = StingerDescriptor {
+        media_input: input(3),
+        preload: false,
+        cut_point_frames: 1,
+        audio_policy: .Muted,
+        missing_media_fallback: .Fade,
+    }
+    let f = step(state, SwitcherCommand.ConfigureStinger { slot: 4, descriptor: fade_desc })
+    assert f.accepted()
+    let sel = step(f.state, SwitcherCommand.SelectTransition { mix: 1, kind: .Stinger { slot: 4 } })
+    assert sel.accepted()
+    let dur = step(sel.state, SwitcherCommand.SetTransitionDuration { mix: 1, duration_frames: 2 })
+    assert dur.accepted()
+    let fallback_fade = step(dur.state, SwitcherCommand.Auto { mix: 1 })
+    assert fallback_fade.accepted()
+    match fallback_fade.state.mix(1) {
+        .Some(m) => {
+            match m.transition {
+                .Some(run) => assert run.kind is .Fade,
+                .None => assert false,
+            }
+        }
+        .None => assert false,
+    }
+    assert clean(fallback_fade.state)
+    // Fallback KeepProgram.
+    let keep_desc = StingerDescriptor {
+        media_input: input(3),
+        preload: false,
+        cut_point_frames: 1,
+        audio_policy: .Muted,
+        missing_media_fallback: .KeepProgram,
+    }
+    let k = step(state, SwitcherCommand.ConfigureStinger { slot: 5, descriptor: keep_desc })
+    assert k.accepted()
+    let sel = step(k.state, SwitcherCommand.SelectTransition { mix: 1, kind: .Stinger { slot: 5 } })
+    assert sel.accepted()
+    let dur = step(sel.state, SwitcherCommand.SetTransitionDuration { mix: 1, duration_frames: 2 })
+    assert dur.accepted()
+    let fallback_keep = step(dur.state, SwitcherCommand.Auto { mix: 1 })
+    assert fallback_keep.accepted()
+    assert head_mix(fallback_keep.state).program == .Input(input(1))
+    assert head_mix(fallback_keep.state).transition is .None
+    assert clean(fallback_keep.state)
+    // Manual stinger T-bar with ready media.
+    let ready_slot = step(k.state, SwitcherCommand.ConfigureStinger {
+        slot: 6,
+        descriptor: StingerDescriptor {
+            media_input: input(4),
+            preload: true,
+            cut_point_frames: 1,
+            audio_policy: .MixWithProgram,
+            missing_media_fallback: .Cut,
+        },
+    })
+    assert ready_slot.accepted()
+    let preloaded = step(ready_slot.state, SwitcherCommand.PreloadStinger { slot: 6, media_available: true })
+    assert preloaded.accepted()
+    let started = step(preloaded.state, SwitcherCommand.StartStingerTBar { mix: 1, slot: 6, duration_frames: 4 })
+    assert started.accepted()
+    match head_mix(started.state).t_bar {
+        .Some(t_bar) => {
+            assert t_bar.clip_frames == 4
+            assert t_bar.kind is .Stinger { slot: 6 }
+        }
+        .None => assert false,
+    }
+    assert refused_with(step(preloaded.state, SwitcherCommand.StartStingerTBar { mix: 1, slot: 6, duration_frames: 0 }), Refusal.ZeroDuration)
+}
+
+test "overlays take, update, configure, off retention, and inclusion" {
+    let state = SwitcherState.initial()
+    assert refused_with(step(state, SwitcherCommand.TakeOverlay { channel: 0, source: input(3) }), Refusal.InvalidChannel { channel: 0 })
+    assert refused_with(step(state, SwitcherCommand.TakeOverlay { channel: 9, source: input(3) }), Refusal.InvalidChannel { channel: 9 })
+    assert refused_with(step(state, SwitcherCommand.TakeOverlay { channel: 1, source: input(9) }), Refusal.UnknownInput { input: input(9) })
+    let taken = step(state, SwitcherCommand.TakeOverlay { channel: 1, source: input(3) })
+    assert taken.accepted()
+    assert clean(taken.state)
+    let updated = step(taken.state, SwitcherCommand.UpdateOverlay { channel: 1, source: input(4) })
+    assert updated.accepted()
+    let configured = step(updated.state, SwitcherCommand.ConfigureOverlayTransition { channel: 1, transition: .Fade, duration_frames: 4 })
+    assert configured.accepted()
+    let appearance = step(configured.state, SwitcherCommand.ConfigureOverlayAppearance { channel: 1, position: .TopLeft, border: .ThinWhite })
+    assert appearance.accepted()
+    let included = step(appearance.state, SwitcherCommand.SetOverlayOutputInclusion { channel: 1, output: output(7), included: true })
+    assert included.accepted()
+    assert refused_with(step(included.state, SwitcherCommand.ConfigureOverlayTransition { channel: 1, transition: .Fade, duration_frames: 0 }), Refusal.InvalidOverlayTransitionDuration { duration_frames: 0, maximum: 3600 })
+    assert refused_with(step(included.state, SwitcherCommand.ConfigureOverlayTransition { channel: 1, transition: .Fade, duration_frames: 3601 }), Refusal.InvalidOverlayTransitionDuration { duration_frames: 3601, maximum: 3600 })
+    let off = step(included.state, SwitcherCommand.OverlayOff { channel: 1 })
+    assert off.accepted()
+    assert clean(off.state)
+    match off.state.overlay_channel(1) {
+        .Some(ch) => {
+            assert !ch.active
+            assert ch.opacity == 0
+            assert ch.source == .Some(input(4))
+            assert ch.transition is .Fade
+            assert ch.duration_frames == 4
+            assert ch.position is .TopLeft
+            assert ch.border is .ThinWhite
+            assert ch.is_included_in(output(7))
+        }
+        .None => assert false,
+    }
+    let removed = step(off.state, SwitcherCommand.SetOverlayOutputInclusion { channel: 1, output: output(7), included: false })
+    assert removed.accepted()
+    match removed.state.overlay_channel(1) {
+        .Some(ch) => assert !ch.is_included_in(output(7)),
+        .None => assert false,
+    }
+}
+
+test "overlay queue FIFO, depth bound, and clear on empty next" {
+    let state = SwitcherState.initial()
+    let q1 = step(state, SwitcherCommand.QueueOverlay { channel: 1, source: input(3) })
+    assert q1.accepted()
+    let q2 = step(q1.state, SwitcherCommand.QueueOverlay { channel: 1, source: input(4) })
+    assert q2.accepted()
+    let q3 = step(q2.state, SwitcherCommand.QueueOverlay { channel: 1, source: input(3) })
+    assert q3.accepted()
+    match q3.state.overlay_channel(1) {
+        .Some(ch) => assert ch.queue.len() == 3,
+        .None => assert false,
+    }
+    let n1 = step(q3.state, SwitcherCommand.TakeNextOverlay { channel: 1 })
+    assert n1.accepted()
+    match n1.state.overlay_channel(1) {
+        .Some(ch) => {
+            assert ch.source == .Some(input(3))
+            assert ch.active
+            assert ch.queue.len() == 2
+        }
+        .None => assert false,
+    }
+    let n2 = step(n1.state, SwitcherCommand.TakeNextOverlay { channel: 1 })
+    assert n2.accepted()
+    match n2.state.overlay_channel(1) {
+        .Some(ch) => {
+            assert ch.source == .Some(input(4))
+            assert ch.active
+            assert ch.queue.len() == 1
+        }
+        .None => assert false,
+    }
+    let n3 = step(n2.state, SwitcherCommand.TakeNextOverlay { channel: 1 })
+    assert n3.accepted()
+    match n3.state.overlay_channel(1) {
+        .Some(ch) => {
+            assert ch.source == .Some(input(3))
+            assert ch.queue.len() == 0
+        }
+        .None => assert false,
+    }
+    let cleared = step(n3.state, SwitcherCommand.TakeNextOverlay { channel: 1 })
+    assert cleared.accepted()
+    match cleared.state.overlay_channel(1) {
+        .Some(ch) => {
+            assert !ch.active
+            assert ch.opacity == 0
+            assert ch.source == .Some(input(3))
+        }
+        .None => assert false,
+    }
+    assert clean(cleared.state)
+    // Fill channel 2 to the maximum depth and refuse one more.
+    let sat = state.clone()
+    for i in 0..64 {
+        let src = if i % 2 == 0 { input(3) } else { input(4) }
+        let out = step(sat, SwitcherCommand.QueueOverlay { channel: 2, source: src })
+        assert out.accepted()
+        sat = out.state
+    }
+    match sat.overlay_channel(2) {
+        .Some(ch) => assert ch.queue.len() == MAX_OVERLAY_QUEUE_DEPTH,
+        .None => assert false,
+    }
+    assert refused_with(step(sat, SwitcherCommand.QueueOverlay { channel: 2, source: input(3) }), Refusal.OverlayQueueFull { channel: 2, maximum: 64 })
+    assert clean(sat)
+    assert refused_with(step(state, SwitcherCommand.QueueOverlay { channel: 1, source: input(9) }), Refusal.UnknownInput { input: input(9) })
+    assert refused_with(step(state, SwitcherCommand.TakeNextOverlay { channel: 0 }), Refusal.InvalidChannel { channel: 0 })
+}
+
+test "overlay fades, motion transitions, hold-off, and output inclusion" {
+    let state = SwitcherState.initial()
+    let configured = step(state, SwitcherCommand.ConfigureOverlayTransition { channel: 3, transition: .Fade, duration_frames: 4 })
+    assert configured.accepted()
+    let take = step(configured.state, SwitcherCommand.RequestOverlayTake { channel: 3, source: input(3) })
+    assert take.accepted()
+    match take.state.overlay_channel(3) {
+        .Some(ch) => {
+            assert ch.active
+            assert ch.opacity == 0
+            assert ch.automatic is .Some(_)
+        }
+        .None => assert false,
+    }
+    let tstate = take.state.clone()
+    for i in 0..4 {
+        let t = step(tstate, SwitcherCommand.Tick)
+        assert t.accepted()
+        tstate = t.state.clone()
+        assert clean(tstate)
+        match tstate.overlay_channel(3) {
+            .Some(ch) => {
+                if i == 3 {
+                    assert ch.opacity == 255
+                    assert ch.active
+                    assert ch.automatic is .None
+                } else {
+                    assert ch.opacity > 0 && ch.opacity < 255
+                }
+            }
+            .None => assert false,
+        }
+    }
+    let off = step(tstate, SwitcherCommand.RequestOverlayOff { channel: 3 })
+    assert off.accepted()
+    let ostate = off.state.clone()
+    for _ in 0..4 {
+        let t = step(ostate, SwitcherCommand.Tick)
+        assert t.accepted()
+        ostate = t.state.clone()
+        assert clean(ostate)
+    }
+    match ostate.overlay_channel(3) {
+        .Some(ch) => {
+            assert !ch.active
+            assert ch.opacity == 0
+            assert ch.source == .Some(input(3))
+        }
+        .None => assert false,
+    }
+    let motion_cfg = step(state, SwitcherCommand.ConfigureOverlayTransition { channel: 4, transition: .Wipe, duration_frames: 2 })
+    assert motion_cfg.accepted()
+    let motion_take = step(motion_cfg.state, SwitcherCommand.RequestOverlayTake { channel: 4, source: input(4) })
+    assert motion_take.accepted()
+    match motion_take.state.overlay_channel(4) {
+        .Some(ch) => {
+            assert ch.opacity == 255
+            match ch.motion() {
+                .Some(m) => {
+                    assert m.kind is .Wipe
+                    assert m.entering
+                }
+                .None => assert false,
+            }
+        }
+        .None => assert false,
+    }
+    let hold_cfg = step(state, SwitcherCommand.ConfigureOverlayTransition { channel: 5, transition: .Cut, duration_frames: 1 })
+    assert hold_cfg.accepted()
+    let hold_take = step(hold_cfg.state, SwitcherCommand.TakeOverlay { channel: 5, source: input(3) })
+    assert hold_take.accepted()
+    let held = step(hold_take.state, SwitcherCommand.RequestOverlayOffAfter { channel: 5, frames: 2 })
+    assert held.accepted()
+    let hstate = held.state.clone()
+    match hstate.overlay_channel(5) {
+        .Some(ch) => assert ch.active && ch.opacity == 255,
+        .None => assert false,
+    }
+    let h1 = step(hstate, SwitcherCommand.Tick); assert h1.accepted(); hstate = h1.state.clone()
+    match hstate.overlay_channel(5) {
+        .Some(ch) => assert ch.active && ch.opacity == 255,
+        .None => assert false,
+    }
+    let h2 = step(hstate, SwitcherCommand.Tick); assert h2.accepted(); hstate = h2.state.clone()
+    match hstate.overlay_channel(5) {
+        .Some(ch) => assert !ch.active && ch.opacity == 0,
+        .None => assert false,
+    }
+    assert clean(hstate)
+}
+
+test "logical outputs validate structure, sources, duplicate ids, and cycles" {
+    let state = with_secondary_mixes()
+    let p1 = step(state, SwitcherCommand.ConfigureLogicalOutput {
+        slot: 1,
+        config: LogicalOutputConfig.program(output(10)).clone(),
+    })
+    assert p1.accepted()
+    assert clean(p1.state)
+    assert refused_with(step(p1.state, SwitcherCommand.ConfigureLogicalOutput { slot: 2, config: LogicalOutputConfig.program(output(10)).clone() }), Refusal.DuplicateOutputId { slot: 2, output: output(10), existing: 1 })
+    assert refused_with(step(p1.state, SwitcherCommand.ConfigureLogicalOutput { slot: 9, config: LogicalOutputConfig.program(output(11)).clone() }), Refusal.InvalidOutputSlot { slot: 9 })
+    assert refused_with(step(p1.state, SwitcherCommand.ConfigureLogicalOutput {
+        slot: 2,
+        config: LogicalOutputConfig {
+            output: output(11),
+            source: .MultiView([]),
+            overlays: .All,
+            audio: .Master,
+        },
+    }), Refusal.EmptyMultiView { slot: 2 })
+    let many: Vec<MultiViewCell> = []
+    for _ in 0..17 { many.push(.Program) }
+    assert refused_with(step(p1.state, SwitcherCommand.ConfigureLogicalOutput {
+        slot: 2,
+        config: LogicalOutputConfig {
+            output: output(11),
+            source: .MultiView(many.clone()),
+            overlays: .All,
+            audio: .Master,
+        },
+    }), Refusal.MultiViewCellLimit { slot: 2, cells: 17, maximum: 16 })
+    let duplicate_cells: Vec<MultiViewCell> = [.Program, .Program]
+    assert refused_with(step(p1.state, SwitcherCommand.ConfigureLogicalOutput {
+        slot: 2,
+        config: LogicalOutputConfig {
+            output: output(11),
+            source: .MultiView(duplicate_cells),
+            overlays: .All,
+            audio: .Master,
+        },
+    }), Refusal.DuplicateMultiViewCell { slot: 2 })
+    assert refused_with(step(p1.state, SwitcherCommand.ConfigureLogicalOutput {
+        slot: 2,
+        config: LogicalOutputConfig { output: output(11), source: .Input(input(9)), overlays: .All, audio: .Master },
+    }), Refusal.UnknownInput { input: input(9) })
+    assert refused_with(step(p1.state, SwitcherCommand.ConfigureLogicalOutput {
+        slot: 2,
+        config: LogicalOutputConfig { output: output(11), source: .Mix(9), overlays: .All, audio: .Master },
+    }), Refusal.UnknownMix { mix: 9 })
+    let self_cells: Vec<MultiViewCell> = [.Output(1)]
+    assert refused_with(step(p1.state, SwitcherCommand.ConfigureLogicalOutput {
+        slot: 1,
+        config: LogicalOutputConfig { output: output(10), source: .MultiView(self_cells.clone()), overlays: .All, audio: .Master },
+    }), Refusal.MultiViewRecursion { output: 1, via: 1 })
+    let disabled_ref: Vec<MultiViewCell> = [.Output(2)]
+    assert refused_with(step(p1.state, SwitcherCommand.ConfigureLogicalOutput {
+        slot: 1,
+        config: LogicalOutputConfig { output: output(10), source: .MultiView(disabled_ref.clone()), overlays: .All, audio: .Master },
+    }), Refusal.UnknownOutputReference { slot: 1, referenced: 2 })
+    let p2 = step(p1.state, SwitcherCommand.ConfigureLogicalOutput {
+        slot: 2,
+        config: LogicalOutputConfig { output: output(11), source: .Program, overlays: .Clean, audio: .FollowVideo },
+    })
+    assert p2.accepted()
+    let view = step(p2.state, SwitcherCommand.SetLogicalOutputSource { slot: 1, source: .MultiView(disabled_ref.clone()) })
+    assert view.accepted()
+    assert clean(view.state)
+    assert refused_with(step(view.state, SwitcherCommand.SetLogicalOutputSource { slot: 2, source: .MultiView(self_cells.clone()) }), Refusal.MultiViewRecursion { output: 1, via: 2 })
+    let overlays = step(view.state, SwitcherCommand.SetLogicalOutputOverlays { slot: 1, overlays: .Channels([1, 2]) })
+    assert overlays.accepted()
+    let audio = step(overlays.state, SwitcherCommand.SetLogicalOutputAudio { slot: 1, audio: .Bus(bus(3)) })
+    assert audio.accepted()
+    assert clean(audio.state)
+    let disabled = step(audio.state, SwitcherCommand.DisableLogicalOutput { slot: 1 })
+    assert disabled.accepted()
+    assert clean(disabled.state)
+    assert refused_with(step(disabled.state, SwitcherCommand.SetLogicalOutputSource { slot: 1, source: .Preview }), Refusal.OutputDisabled { slot: 1 })
+    assert refused_with(step(disabled.state, SwitcherCommand.DisableLogicalOutput { slot: 0 }), Refusal.InvalidOutputSlot { slot: 0 })
+    let mixes = step(disabled.state, SwitcherCommand.ConfigureLogicalOutput {
+        slot: 3,
+        config: LogicalOutputConfig { output: output(12), source: .Mix(2), overlays: .Routed, audio: .Master },
+    })
+    assert mixes.accepted()
+    assert clean(mixes.state)
+    let cells_ok: Vec<MultiViewCell> = [.Program, .Preview, .Input(input(1)), .Mix(2), .Output(2)]
+    let ok_mv = step(mixes.state, SwitcherCommand.ConfigureLogicalOutput {
+        slot: 4,
+        config: LogicalOutputConfig { output: output(13), source: .MultiView(cells_ok), overlays: .All, audio: .Master },
+    })
+    assert ok_mv.accepted()
+    assert clean(ok_mv.state)
+}
+
+test "streams and recorders arm and run independently of switcher takes" {
+    let state = SwitcherState.initial()
+    assert refused_with(step(state, SwitcherCommand.ArmRecorder { slot: 0, armed: true }), Refusal.InvalidRecorderSlot { slot: 0 })
+    assert refused_with(step(state, SwitcherCommand.SetRecorderRunning { slot: 1, running: true }), Refusal.RecorderNotArmed { slot: 1 })
+    let armed = step(state, SwitcherCommand.ArmRecorder { slot: 1, armed: true })
+    assert armed.accepted()
+    let running = step(armed.state, SwitcherCommand.SetRecorderRunning { slot: 1, running: true })
+    assert running.accepted()
+    let disarmed = step(running.state, SwitcherCommand.ArmRecorder { slot: 1, armed: false })
+    assert disarmed.accepted()
+    match disarmed.state.recorder_state(1) {
+        .Some(r) => assert !r.armed && !r.running,
+        .None => assert false,
+    }
+    assert refused_with(step(state, SwitcherCommand.AddStream { target: 0, name: "cam" }), Refusal.InvalidStreamTarget { target: 0 })
+    assert refused_with(step(state, SwitcherCommand.AddStream { target: 1, name: "   " }), Refusal.InvalidStreamName)
+    assert refused_with(step(state, SwitcherCommand.SetStreamRunning { target: 1, running: true }), Refusal.UnknownStreamTarget { target: 1 })
+    let added = step(state, SwitcherCommand.AddStream { target: 1, name: "cam" })
+    assert added.accepted()
+    assert refused_with(step(added.state, SwitcherCommand.AddStream { target: 1, name: "again" }), Refusal.DuplicateStreamTarget { target: 1 })
+    assert refused_with(step(added.state, SwitcherCommand.SetStreamRunning { target: 1, running: true }), Refusal.StreamNotArmed { target: 1 })
+    let s_armed = step(added.state, SwitcherCommand.SetStreamArmed { target: 1, armed: true })
+    assert s_armed.accepted()
+    let s_running = step(s_armed.state, SwitcherCommand.SetStreamRunning { target: 1, running: true })
+    assert s_running.accepted()
+    let renamed = step(s_running.state, SwitcherCommand.RenameStream { target: 1, name: "program" })
+    assert renamed.accepted()
+    assert refused_with(step(renamed.state, SwitcherCommand.RenameStream { target: 9, name: "x" }), Refusal.UnknownStreamTarget { target: 9 })
+    assert refused_with(step(renamed.state, SwitcherCommand.RenameStream { target: 1, name: "" }), Refusal.InvalidStreamName)
+    match renamed.state.stream_state(1) {
+        .Some(s) => {
+            assert s.name == "program"
+            assert s.armed && s.running
+        }
+        .None => assert false,
+    }
+    let s_off = step(renamed.state, SwitcherCommand.SetStreamArmed { target: 1, armed: false })
+    assert s_off.accepted()
+    match s_off.state.stream_state(1) {
+        .Some(s) => assert !s.armed && !s.running,
+        .None => assert false,
+    }
+    let inventory = state.clone()
+    for target in 1..=5 {
+        let out = step(inventory, SwitcherCommand.AddStream { target, name: "s" })
+        assert out.accepted()
+        inventory = out.state
+    }
+    assert refused_with(step(inventory, SwitcherCommand.AddStream { target: 6, name: "s" }), Refusal.TooManyStreams { requested: 6, maximum: 5 })
+    let removed = step(inventory, SwitcherCommand.RemoveStream { target: 3 })
+    assert removed.accepted()
+    let refill = step(removed.state, SwitcherCommand.AddStream { target: 6, name: "s" })
+    assert refill.accepted()
+    assert clean(refill.state)
+    assert refused_with(step(refill.state, SwitcherCommand.RemoveStream { target: 99 }), Refusal.UnknownStreamTarget { target: 99 })
+    // Independence while a bus transition is running.
+    let auto = step(step(step(state, SwitcherCommand.SetTransitionDuration { mix: 1, duration_frames: 3 }).state, SwitcherCommand.Auto { mix: 1 }).state, SwitcherCommand.Tick)
+    assert auto.accepted()
+    assert head_mix(auto.state).transition is .Some(_)
+    let during_arm = step(auto.state, SwitcherCommand.ArmRecorder { slot: 1, armed: true })
+    assert during_arm.accepted()
+    let during_run = step(during_arm.state, SwitcherCommand.SetRecorderRunning { slot: 1, running: true })
+    assert during_run.accepted()
+    let during_stream = step(during_run.state, SwitcherCommand.AddStream { target: 1, name: "live" })
+    assert during_stream.accepted()
+    let during_sarm = step(during_stream.state, SwitcherCommand.SetStreamArmed { target: 1, armed: true })
+    assert during_sarm.accepted()
+    let during_srun = step(during_sarm.state, SwitcherCommand.SetStreamRunning { target: 1, running: true })
+    assert during_srun.accepted()
+    assert clean(during_srun.state)
+    assert head_mix(during_srun.state).program == .Input(input(1))
+    match during_srun.state.recorder_state(1) {
+        .Some(r) => assert r.armed && r.running,
+        .None => assert false,
+    }
+    match during_srun.state.stream_state(1) {
+        .Some(s) => assert s.armed && s.running,
+        .None => assert false,
+    }
+}
+
+test "input inventory validates additions, duplicate, and usage-protected removals" {
+    let state = SwitcherState.initial()
+    assert refused_with(step(state, SwitcherCommand.AddInput { input: input(0) }), Refusal.InvalidInputId { value: 0 })
+    assert refused_with(step(state, SwitcherCommand.AddInput { input: input(3) }), Refusal.DuplicateInput { input: input(3) })
+    let added = step(state, SwitcherCommand.AddInput { input: input(5) })
+    assert added.accepted()
+    assert clean(added.state)
+    let removed = step(added.state, SwitcherCommand.RemoveInput { input: input(5) })
+    assert removed.accepted()
+    assert refused_with(step(removed.state, SwitcherCommand.RemoveInput { input: input(9) }), Refusal.UnknownInput { input: input(9) })
+    assert refused_with(step(removed.state, SwitcherCommand.RemoveInput { input: input(1) }), Refusal.InputInUse { input: input(1), usage: .Program })
+    assert refused_with(step(removed.state, SwitcherCommand.RemoveInput { input: input(2) }), Refusal.InputInUse { input: input(2), usage: .Preview })
+    let queued = step(removed.state, SwitcherCommand.QueueOverlay { channel: 1, source: input(4) })
+    assert queued.accepted()
+    assert refused_with(step(queued.state, SwitcherCommand.RemoveInput { input: input(4) }), Refusal.InputInUse { input: input(4), usage: .OverlayQueue(1) })
+    let taken = step(removed.state, SwitcherCommand.TakeOverlay { channel: 1, source: input(4) })
+    assert taken.accepted()
+    assert refused_with(step(taken.state, SwitcherCommand.RemoveInput { input: input(4) }), Refusal.InputInUse { input: input(4), usage: .Overlay(1) })
+    let off = step(taken.state, SwitcherCommand.OverlayOff { channel: 1 })
+    assert off.accepted()
+    let released = step(off.state, SwitcherCommand.RemoveInput { input: input(4) })
+    assert released.accepted()
+    match released.state.overlay_channel(1) {
+        .Some(ch) => assert ch.source is .None,
+        .None => assert false,
+    }
+    let stinger = step(removed.state, SwitcherCommand.ConfigureStinger {
+        slot: 1,
+        descriptor: StingerDescriptor {
+            media_input: input(4),
+            preload: false,
+            cut_point_frames: 1,
+            audio_policy: .Muted,
+            missing_media_fallback: .Cut,
+        },
+    })
+    assert stinger.accepted()
+    assert refused_with(step(stinger.state, SwitcherCommand.RemoveInput { input: input(4) }), Refusal.InputInUse { input: input(4), usage: .Stinger(1) })
+    let output = step(removed.state, SwitcherCommand.ConfigureLogicalOutput {
+        slot: 1,
+        config: LogicalOutputConfig { output: output(1), source: .Input(input(4)), overlays: .All, audio: .Master },
+    })
+    assert output.accepted()
+    assert refused_with(step(output.state, SwitcherCommand.RemoveInput { input: input(4) }), Refusal.InputInUse { input: input(4), usage: .LogicalOutput(1) })
+}
+
+test "service SwitcherControl submits commands and keeps refused state unchanged" {
+    provide { SwitcherRig } {
+        SwitcherControl.reset(SwitcherState.initial())
+        let initial = SwitcherControl.snapshot()
+        assert head_mix(initial).program == .Input(input(1))
+        assert main_switcher_idle()
+        let out = SwitcherControl.submit(SwitcherCommand.SelectPreview { mix: 1, source: .Input(input(3)) })
+        assert out.accepted()
+        let after = SwitcherControl.snapshot()
+        assert head_mix(after).preview == .Some(.Input(input(3)))
+        let bad = SwitcherControl.submit(SwitcherCommand.SelectPreview { mix: 1, source: .Input(input(1)) })
+        assert refused_with(bad, Refusal.PreviewEqualsProgram { mix: 1, source: .Input(input(1)) })
+        assert SwitcherControl.snapshot() == after
+        let applied = apply_switcher_command(SwitcherCommand.Cut { mix: 1 })
+        assert head_mix(applied).program == .Input(input(3))
+        assert head_mix(applied).preview == .Some(.Input(input(1)))
+        assert SwitcherControl.snapshot() == applied
+        SwitcherControl.reset(SwitcherState.initial())
+        assert head_mix(SwitcherControl.snapshot()).program == .Input(input(1))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Random command properties via @derive(std.Draw)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Draw)
+priv enum RandomOp {
+    Input { op: u8, value: u64 }
+    Mix { op: u8, number: u8, config_code: u8, p_kind: u8, p_value: u64, q_kind: u8, q_value: u64 }
+    Preview { op: u8, mix: u8, kind: u8, value: u64 }
+    MixControl { op: u8, mix: u8, kind: u8, duration: u8, source_kind: u8, source_value: u64 }
+    TBarOp { op: u8, mix: u8, kind: u8, position: u16, slot: u8, duration: u8 }
+    Ftb { mix: u8, active: bool, duration: u8, curve: u8 }
+    Overlay { op: u8, channel: u8, source: u64, transition: u8, duration: u8, x: u8, y: u8, output: u64 }
+    Stinger { op: u8, slot: u8, media: u64, cut: u8, fallback: u8 }
+    Logical { op: u8, slot: u8, output_id: u64, source_kind: u8, input_value: u64, mix: u8, cell_count: u8, cell_kind: u8, cell_value: u64 }
+    Stream { op: u8, target: u8, name_code: u8, flag: bool }
+    Recorder { op: u8, slot: u8, flag: bool }
+    Tick,
+}
+
+priv fn random_source(kind: u8, value: u64) -> MixSource {
+    if kind % 3 == 0 {
+        .Input(input((value % 7) + 1))
+    } else {
+        .Mix(((value % 6) + 1).to_u8())
+    }
+}
+
+priv fn random_overlay_transition(code: u8) -> OverlayTransitionKind {
+    overlay_transition_kind_from_code(code.to_u64())
+}
+
+priv fn random_curve(code: u8) -> freemix.types.FadeToBlackCurve {
+    fade_curve_from_code(code % 3)
+}
+
+priv fn random_position(code: u8) -> OverlayPositionPreset {
+    match code % 5 {
+        0 => .FullFrame,
+        1 => .TopLeft,
+        2 => .TopRight,
+        3 => .BottomLeft,
+        _ => .BottomRight,
+    }
+}
+
+priv fn random_border(code: u8) -> OverlayBorderPreset {
+    match code % 3 {
+        0 => .None,
+        1 => .ThinWhite,
+        _ => .ThickWhite,
+    }
+}
+
+priv fn random_fallback(code: u8) -> MissingMediaFallback {
+    match code % 3 {
+        0 => .Cut,
+        1 => .Fade,
+        _ => .KeepProgram,
+    }
+}
+
+priv fn random_name(code: u8) -> str {
+    match code % 5 {
+        0 => "cam1",
+        1 => "cam2",
+        2 => "  ",
+        3 => "",
+        _ => "program",
+    }
+}
+
+priv fn random_source_for_output(kind: u8, in_val: u64, mix: u8, count: u8, cell_kind: u8, cell_value: u64) -> OutputSource {
+    match kind % 5 {
+        0 => .Program,
+        1 => .Preview,
+        2 => .Input(input(in_val % 6)),
+        3 => .Mix(mix % 5),
+        _ => {
+            let cells: Vec<MultiViewCell> = []
+            let n = count % 17
+            for _ in 0..n {
+                match cell_kind % 5 {
+                    0 => cells.push(.Program),
+                    1 => cells.push(.Preview),
+                    2 => cells.push(.Input(input(cell_value % 6))),
+                    3 => cells.push(.Mix(((cell_value % 5)).to_u8())),
+                    _ => cells.push(.Output(((cell_value % 5)).to_u8())),
+                }
+            }
+            .MultiView(cells)
+        }
+    }
+}
+
+priv fn random_op_to_command(op: RandomOp) -> SwitcherCommand {
+    match op {
+        .Tick => .Tick,
+        .Input { op, value } => {
+            if op % 2 == 0 {
+                .AddInput { input: input(value % 9) }
+            } else {
+                .RemoveInput { input: input(value % 9) }
+            }
+        }
+        .Mix { op, number, config_code, p_kind, p_value, q_kind, q_value } => {
+            let mix = number % 7
+            if op % 2 == 0 {
+                let program = random_source(p_kind, p_value)
+                if config_code % 2 == 0 {
+                    .AddMix { mix, config: .PreviewProgram { program, preview: random_source(q_kind, q_value) } }
+                } else {
+                    .AddMix { mix, config: .OutputOnly { program } }
+                }
+            } else {
+                .RemoveMix { mix }
+            }
+        }
+        .Preview { op, mix, kind, value } => {
+            let number = mix % 5
+            let source = random_source(kind, value)
+            match op % 3 {
+                0 => .SelectPreview { mix: number, source },
+                1 => .EnablePreview { mix: number, preview: source },
+                _ => .SetOutputOnly { mix: number },
+            }
+        }
+        .MixControl { op, mix, kind, duration, source_kind, source_value } => {
+            let number = mix % 5
+            let kind_value: TransitionKind = if kind % 4 == 3 {
+                .Stinger { slot: kind % 9 }
+            } else {
+                transition_kind_from_code(kind.to_u64())
+            }
+            let duration_frames = (duration % 6).to_u32()
+            let source = random_source(source_kind, source_value)
+            match op % 8 {
+                0 => .SelectTransition { mix: number, kind: kind_value },
+                1 => .SetTransitionDuration { mix: number, duration_frames },
+                2 => .SetTransition { mix: number, kind: kind_value, duration_frames },
+                3 => .Auto { mix: number },
+                4 => .Cut { mix: number },
+                5 => .Toggle { mix: number },
+                6 => .CutTo { mix: number, source },
+                _ => .TransitionTo { mix: number, source, kind: kind_value, duration_frames },
+            }
+        }
+        .TBarOp { op, mix, kind, position, slot, duration } => {
+            let number = mix % 5
+            let clip = (duration % 6).to_u32()
+            match op % 5 {
+                0 => .StartTBar { mix: number, kind: transition_kind_from_code(kind.to_u64()) },
+                1 => .SetTBarPosition { mix: number, basis_points: position.to_u64() },
+                2 => .CommitTBar { mix: number },
+                3 => .CancelTBar { mix: number },
+                _ => .StartStingerTBar { mix: number, slot: slot % 9, duration_frames: clip },
+            }
+        }
+        .Ftb { mix, active, duration, curve } => {
+            .FadeToBlack {
+                mix: mix % 5,
+                active,
+                duration_frames: (duration % 7).to_u32(),
+                curve: random_curve(curve),
+            }
+        }
+        .Overlay { op, channel, source, transition, duration, x, y, output: out_id } => {
+            let ch = channel % 10
+            let src = input((source % 7) + 1)
+            let dur = (duration % 10).to_u32()
+            let out = output((out_id % 5) + 1)
+            match op % 11 {
+                0 => .TakeOverlay { channel: ch, source: src },
+                1 => .RequestOverlayTake { channel: ch, source: src },
+                2 => .UpdateOverlay { channel: ch, source: src },
+                3 => .OverlayOff { channel: ch },
+                4 => .RequestOverlayOff { channel: ch },
+                5 => .RequestOverlayOffAfter { channel: ch, frames: dur },
+                6 => .ConfigureOverlayTransition { channel: ch, transition: random_overlay_transition(transition), duration_frames: dur },
+                7 => .ConfigureOverlayAppearance { channel: ch, position: random_position(x), border: random_border(y) },
+                8 => .QueueOverlay { channel: ch, source: src },
+                9 => .TakeNextOverlay { channel: ch },
+                _ => .SetOverlayOutputInclusion { channel: ch, output: out, included: (x % 2) == 0 },
+            }
+        }
+        .Stinger { op, slot, media, cut, fallback } => {
+            let s = slot % 10
+            match op % 3 {
+                0 => .ConfigureStinger {
+                    slot: s,
+                    descriptor: StingerDescriptor {
+                        media_input: input((media % 6) + 1),
+                        preload: cut % 2 == 0,
+                        cut_point_frames: (cut % 5).to_u32(),
+                        audio_policy: .Muted,
+                        missing_media_fallback: random_fallback(fallback),
+                    },
+                },
+                1 => .RemoveStinger { slot: s },
+                _ => .PreloadStinger { slot: s, media_available: cut % 2 == 0 },
+            }
+        }
+        .Logical { op, slot, output_id, source_kind, input_value, mix, cell_count, cell_kind, cell_value } => {
+            let s = slot % 5
+            let out = output((output_id % 4) + 1)
+            let source = random_source_for_output(source_kind, input_value, mix, cell_count, cell_kind, cell_value)
+            match op % 5 {
+                0 => .ConfigureLogicalOutput {
+                    slot: s,
+                    config: LogicalOutputConfig {
+                        output: out,
+                        source,
+                        overlays: .All,
+                        audio: .Master,
+                    },
+                },
+                1 => .DisableLogicalOutput { slot: s },
+                2 => .SetLogicalOutputSource { slot: s, source },
+                3 => .SetLogicalOutputOverlays {
+                    slot: s,
+                    overlays: if cell_count % 2 == 0 { .Clean } else { .Channels([1, 2]) },
+                },
+                _ => .SetLogicalOutputAudio {
+                    slot: s,
+                    audio: if cell_count % 2 == 0 { .Bus(bus(1)) } else { .FollowVideo },
+                },
+            }
+        }
+        .Stream { op, target, name_code, flag } => {
+            let t = (target % 7).to_u64()
+            match op % 5 {
+                0 => .AddStream { target: t, name: random_name(name_code) },
+                1 => .RenameStream { target: t, name: random_name(name_code) },
+                2 => .RemoveStream { target: t },
+                3 => .SetStreamArmed { target: t, armed: flag },
+                _ => .SetStreamRunning { target: t, running: flag },
+            }
+        }
+        .Recorder { op, slot, flag } => {
+            let s = slot % 4
+            if op % 2 == 0 {
+                .ArmRecorder { slot: s, armed: flag }
+            } else {
+                .SetRecorderRunning { slot: s, running: flag }
+            }
+        }
+    }
+}
+
+test "random command sequences preserve every invariant" (seed: u64, mut t: std.Tape) {
+    let state = SwitcherState.initial()
+    for _ in 0..200 {
+        let random: RandomOp = t.draw<RandomOp>()
+        let cmd = random_op_to_command(random)
+        let before = state.clone()
+        let out = step(state, cmd)
+        assert clean(out.state)
+        match out.result {
+            .Refused { .. } => assert out.state == before,
+            .Applied { .. } => {},
+        }
+        state = out.state.clone()
+    }
+}
+
+test "random longer sequences across several mix configurations" (seed: u64, mut t: std.Tape) {
+    let state = with_secondary_mixes()
+    for _ in 0..200 {
+        let random: RandomOp = t.draw<RandomOp>()
+        let cmd = random_op_to_command(random)
+        let before = state.clone()
+        let out = step(state, cmd)
+        assert clean(out.state)
+        match out.result {
+            .Refused { .. } => assert out.state == before,
+            .Applied { .. } => {},
+        }
+        state = out.state.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Focused properties: FIFO order, FTB monotonicity, queue bound
+// ---------------------------------------------------------------------------
+
+test "overlay FIFO pops in order and clears when empty" (seed: u64, mut t: std.Tape) {
+    for _ in 0..12 {
+        let state = SwitcherState.initial()
+        let expected: Vec<freemix.types.InputId> = []
+        let count = t.uint_span(1, 8)
+        let current = state
+        for _ in 0..count {
+            let src = input(t.uint_span(1, 4))
+            let out = step(current, SwitcherCommand.QueueOverlay { channel: 1, source: src })
+            assert out.accepted()
+            assert clean(out.state)
+            expected.push(src)
+            current = out.state
+        }
+        for i in 0..count {
+            let out = step(current, SwitcherCommand.TakeNextOverlay { channel: 1 })
+            assert out.accepted()
+            assert clean(out.state)
+            current = out.state
+            match current.overlay_channel(1) {
+                .Some(ch) => {
+                    assert ch.source == .Some(expected[i])
+                    assert ch.active
+                    assert ch.queue.len() == count - i - 1
+                }
+                .None => assert false,
+            }
+        }
+        let clear = step(current, SwitcherCommand.TakeNextOverlay { channel: 1 })
+        assert clear.accepted()
+        assert clean(clear.state)
+        match clear.state.overlay_channel(1) {
+            .Some(ch) => {
+                assert !ch.active
+                assert ch.source == .Some(expected[count - 1])
+                assert ch.queue.len() == 0
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "fade to black live target never raises position" (seed: u64, mut t: std.Tape) {
+    let state = SwitcherState.initial()
+    for _ in 0..24 {
+        let active = t.bool()
+        let duration = t.uint_span(1, 8).to_u32()
+        let curve = random_curve(t.pick(3).to_u8())
+        let target: FadeToBlackTarget = if active { .Black } else { .Live }
+        let out = step(state, SwitcherCommand.FadeToBlack { mix: 1, active, duration_frames: duration, curve })
+        assert out.accepted()
+        assert clean(out.state)
+        state = out.state.clone()
+        let ticks = t.uint_span(0, 10)
+        for _ in 0..ticks {
+            let previous = head_mix(state).fade_to_black.position
+            let tick = step(state, SwitcherCommand.Tick)
+            assert tick.accepted()
+            assert clean(tick.state)
+            state = tick.state.clone()
+            let next = head_mix(state).fade_to_black.position
+            if target is .Live && next > previous {
+                assert false
+            }
+        }
+    }
+}
+
+test "overlay queue never exceeds 64 under random enqueue pressure" (seed: u64, mut t: std.Tape) {
+    let state = SwitcherState.initial()
+    for _ in 0..90 {
+        let src = input(t.uint_span(1, 4))
+        let out = step(state, SwitcherCommand.QueueOverlay { channel: 1, source: src })
+        if out.accepted() {
+            assert out.state.overlay_channel(1) is .Some(_)
+            assert clean(out.state)
+        } else {
+            assert refused_with(out, Refusal.OverlayQueueFull { channel: 1, maximum: 64 })
+        }
+    }
+    let full = step(state, SwitcherCommand.Tick)
+    assert full.accepted()
+    assert clean(full.state)
+}

@@ -1,0 +1,29 @@
+namespace freemix.persistence
+
+test "service: ProjectPersistence.Disk routes through std.sys.Fs and MemFs" {
+    provide { std.sys.MemFs } {
+        provide { PersistenceDisk } {
+            let root = "show.freemix"
+            let project = freemix.model.Project.new(freemix.types.ProjectId { value: 2 }, "Service Show")?
+            ProjectPersistence.save_project(root, project.clone())?
+            assert ProjectPersistence.load_project(root)? == project
+            let mutation = ProjectPersistence.append_accepted(root, 0, "svc-k1", "svc-c1", "payload", 0)?
+            assert mutation.sequence == 1 && mutation.revision == 1
+            let recovered = ProjectPersistence.recover(root)?
+            assert recovered.last_revision == 1
+            assert receipt_for_key(recovered.receipts.view_of(), "svc-k1").is_some()
+            let irreversible = ProjectPersistence.append_irreversible(root, 1, "svc-k2", "svc-c2", "take", 5)?
+            assert irreversible.revision == 1
+            let project2 = freemix.model.Project.new(freemix.types.ProjectId { value: 2 }, "Service Show 2")?
+            let report = ProjectPersistence.checkpoint(root, project2.clone(), 2)?
+            assert report.applied_through_sequence == 2 && report.revision == 1
+            assert ProjectPersistence.load_project(root)? == project2
+            let auto = ProjectPersistence.write_autosave(root, project2.clone(), 2)?
+            assert auto.generation == 1
+            let recovery = ProjectPersistence.recover_autosave(root)?
+            assert recovery.recovered_generation == .Some(auto.generation)
+            let asset = ProjectPersistence.store_asset(root, std.bytes.of_str("service asset"))?
+            assert ProjectPersistence.load_asset(root, asset.hash.clone())? == std.bytes.of_str("service asset")
+        }
+    }
+}

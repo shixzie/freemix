@@ -1,0 +1,258 @@
+namespace freemix.daemon_arguments
+
+priv fn config_of(words: Vec<str>) -> DaemonConfig fails { ArgError } {
+    match parse_args(words)? {
+        .Serve { config } => config,
+        _ => fail ArgError { message: "expected serve" },
+    }
+}
+
+priv fn error_of(words: Vec<str>) -> str {
+    try {
+        let _ = parse_args(words)?
+        ""
+    } catch {
+        ArgError { message } => message.clone(),
+    }
+}
+
+priv fn serve_words(rest: Vec<str>) -> Vec<str> {
+    let words: Vec<str> = ["serve", "show.freemix"].to_vec()
+    for word in rest {
+        words.push(word.clone())
+    }
+    words
+}
+
+test "help, version, missing and unknown commands parse cleanly" {
+    assert parse_args(["help"].to_vec())? == DaemonCommand.Help
+    assert parse_args(["--help"].to_vec())? == DaemonCommand.Help
+    assert parse_args(["-h"].to_vec())? == DaemonCommand.Help
+    assert parse_args(["version"].to_vec())? == DaemonCommand.Version
+    assert parse_args(["--version"].to_vec())? == DaemonCommand.Version
+    let empty: Vec<str> = []
+    assert error_of(empty) == "a command is required"
+    assert error_of(["frobnicate"].to_vec()) == "unknown command `frobnicate`"
+    assert error_of(["help", "extra"].to_vec()) == "unexpected argument `extra`"
+    assert error_of(["serve"].to_vec()) == "missing project path"
+    assert help_text().contains("--native-media")
+    assert help_text().contains("--display-output")
+    assert version_text().contains("freemixd")
+}
+
+test "serve defaults and core listener options" {
+    let config = config_of(serve_words([]))?
+    assert config.project == "show.freemix"
+    assert config.listen == std.sys.SocketAddr.localhost(0)
+    assert config.web == WebSettings.default_settings()
+    assert !config.once && !config.native_media && !config.fullscreen_program
+    assert config.display_outputs.len() == 0 && !config.recover_to_checkpoint
+    assert !config.simulate && !config.demo && !config.headless
+    let custom = config_of(serve_words(["--listen", "127.0.0.1:8080", "--port", "9090", "--bind", "127.0.0.2", "--once"].to_vec()))?
+    assert std.sys.SocketAddr.port(custom.listen) == 9090
+    assert custom.listen == std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse("127.0.0.2")?, 9090)
+    assert custom.once
+    let host_alias = config_of(serve_words(["--bind", "0.0.0.0", "--port=8443"].to_vec()))?
+    assert std.sys.SocketAddr.port(host_alias.listen) == 8443
+    assert addr_is_unspecified(host_alias.listen)
+    let ipv6 = config_of(serve_words(["--listen", "[::1]:0"].to_vec()))?
+    assert addr_is_loopback(ipv6.listen)
+    assert error_of(serve_words(["--listen", "not-an-address"].to_vec())).contains("invalid --listen")
+    assert error_of(serve_words(["--port", "65536"].to_vec())).contains("expected an integer in 0..=65535")
+    assert error_of(serve_words(["--listen", "127.0.0.1:70000"].to_vec())).contains("invalid --listen")
+    assert error_of(serve_words(["--listen", "127.0.0.1:1", "--listen", "127.0.0.1:2"].to_vec())) == "duplicate option `--listen`"
+    assert error_of(serve_words(["--unknown"].to_vec())) == "unknown option `--unknown`"
+    assert error_of(serve_words(["stray"].to_vec())) == "unknown option `stray`"
+    assert error_of(serve_words(["--once=yes"].to_vec())) == "option `--once` does not take a value"
+    assert error_of(serve_words(["--listen"].to_vec())) == "missing value for --listen"
+}
+
+test "web gateway options require TLS on non-loopback and complete certificates" {
+    let loopback = config_of(serve_words(["--web-listen", "127.0.0.1:0"].to_vec()))?
+    assert loopback.web.tls == WebTls.Off
+    assert config_of(serve_words(["--web-listen", "[::1]:0"].to_vec()))?.web.tls == WebTls.Off
+    for address in ["0.0.0.0:0", "192.168.1.20:8443", "[::]:0"] {
+        let message = error_of(serve_words(["--web-listen", address.clone()].to_vec()))
+        assert message.contains("requires TLS")
+    }
+    let local_ca = config_of(serve_words(["--web-listen", "0.0.0.0:8443", "--web-tls"].to_vec()))?
+    assert local_ca.web.tls == WebTls.LocalCa
+    assert local_ca.web.advertises(local_ca.web_listen ?? std.sys.SocketAddr.localhost(0))
+    assert !local_ca.web.advertises(std.sys.SocketAddr.localhost(0))
+    let files = config_of(serve_words(["--web-listen", "0.0.0.0:8443", "--web-tls-cert", "c.pem", "--tls-key=k.pem"].to_vec()))?
+    assert files.web.tls == WebTls.Files { cert: "c.pem", key: "k.pem" }
+    assert error_of(serve_words(["--web-listen", "0.0.0.0:0", "--web-tls-cert", "c.pem"].to_vec())) == "--web-tls-cert and --web-tls-key must be given together"
+    assert error_of(serve_words(["--web-listen", "0.0.0.0:0", "--web-tls", "--web-tls-cert", "c", "--web-tls-key", "k"].to_vec())) == "--web-tls cannot be combined with --web-tls-cert/--web-tls-key"
+    assert error_of(serve_words(["--web-tls", "--web-tls"].to_vec())) == "duplicate option `--web-tls`"
+    assert error_of(serve_words(["--web-tls"].to_vec())) == "web gateway options require --web-listen"
+    assert error_of(serve_words(["--web-listen", "127.0.0.1:0", "--once"].to_vec())) == "--web-listen cannot be combined with --once"
+    let state = config_of(serve_words(["--web-listen", "127.0.0.1:0", "--web-state-dir", "/srv/fm"].to_vec()))?
+    assert state.web.state_dir == .Some("/srv/fm")
+    assert state.web.resolved_state_dir(.None, .None) == .Some("/srv/fm")
+    let resolved = WebSettings.default_settings().resolved_state_dir(.Some("/home/op"), .None)
+    assert resolved == .Some("/home/op/.local/state/freemix/web")
+    let xdg = WebSettings.default_settings().resolved_state_dir(.Some("/home/op"), .Some("/var/state"))
+    assert xdg == .Some("/var/state/freemix/web")
+}
+
+test "web hostnames and mDNS labels are validated and bounded" {
+    let hosts = config_of(serve_words(["--web-listen", "127.0.0.1:0", "--web-host", "Studio.local", "--web-host", "10.0.0.5", "--web-host", "studio.local"].to_vec()))?
+    assert hosts.web.hosts == ["studio.local", "10.0.0.5"].to_vec()
+    assert error_of(serve_words(["--web-host", "evil host"].to_vec())) == "invalid --web-host `evil host`"
+    assert error_of(serve_words(["--web-host", "a..b"].to_vec())) == "invalid --web-host `a..b`"
+    assert error_of(serve_words(["--web-host", "-x.local"].to_vec())) == "invalid --web-host `-x.local`"
+    let words: Vec<str> = []
+    for i in 0..9 {
+        words.push("--web-host".clone())
+        words.push("host${i}.local".clone())
+    }
+    assert error_of(serve_words(words)) == "at most 8 --web-host names"
+    let named = config_of(serve_words(["--web-listen", "0.0.0.0:8443", "--web-tls", "--web-mdns-name", "Studio-A.local"].to_vec()))?
+    assert named.web.mdns_name == .Some("studio-a")
+    for bad in ["a.b", "-x", "evil host"] {
+        assert error_of(serve_words(["--web-listen", "0.0.0.0:8443", "--web-tls", "--web-mdns-name", bad.clone()].to_vec())).contains("invalid --web-mdns-name")
+    }
+    assert error_of(serve_words(["--web-mdns-name", ""].to_vec())).contains("missing value for --web-mdns-name")
+    assert error_of(serve_words(["--web-listen", "0.0.0.0:8443", "--web-tls", "--no-web-mdns", "--web-mdns-name", "x"].to_vec())) == "--web-mdns-name cannot be combined with --no-web-mdns"
+    assert error_of(serve_words(["--web-listen", "127.0.0.1:0", "--web-mdns-name", "x"].to_vec())).contains("needs a LAN --web-listen")
+    assert valid_host_name("studio.local") && valid_host_name("10.0.0.5") && !valid_host_name("bad host")
+}
+
+test "native media, recording, and window options enforce their relationships" {
+    assert error_of(serve_words(["--fullscreen-program"].to_vec())) == "--fullscreen-program requires --native-media"
+    assert error_of(serve_words(["--fullscreen-display", "0"].to_vec())) == "--fullscreen-display requires --fullscreen-program"
+    assert error_of(serve_words(["--fullscreen-display", "nope"].to_vec())).contains("zero-based non-negative integer")
+    let windowed = config_of(serve_words(["--native-media", "--fullscreen-program", "--fullscreen-display", "2"].to_vec()))?
+    assert windowed.fullscreen_program && windowed.fullscreen_display == .Some(2)
+    assert windowed.display_outputs.len() == 1
+    assert windowed.display_outputs[0].source == OutputSource.Program
+    let recording = config_of(serve_words([
+        "--native-media",
+        "--record-program", "out.mp4",
+        "--record-output=7",
+        "--record-output-2", "8",
+        "--record-program-2=out2.mp4",
+        "--record-wav",
+        "--record-segment-seconds", "60",
+        "--record-segment-seconds-2=120",
+        "--record-bitrate-kbps", "5000",
+        "--record-bitrate-kbps-2=6000",
+        "--record-audio-bitrate-kbps", "128",
+        "--record-audio-bitrate-kbps-2=192",
+        "--record-fallback-dir", "/tmp/fallback",
+    ].to_vec()))?
+    assert recording.record_program == .Some("out.mp4")
+    assert recording.record_output == .Some(7) && recording.record_output_2 == .Some(8)
+    assert recording.record_segment_seconds == .Some(60u32)
+    assert recording.record_segment_seconds_2 == .Some(120u32)
+    assert recording.record_bitrate_kbps == .Some(5000u32)
+    assert recording.record_audio_bitrate_kbps_2 == .Some(192u32)
+    assert error_of(serve_words(["--record-program", "out.mp4"].to_vec())).contains("requires --native-media")
+    assert error_of(serve_words(["--native-media", "--record-output", "7"].to_vec())) == "--record-output requires --record-program"
+    assert error_of(serve_words(["--native-media", "--record-program", "out.mp4", "--record-output", "0"].to_vec())).contains("positive integer output id")
+    assert error_of(serve_words(["--native-media", "--record-program", "out.mp4", "--record-bitrate-kbps", "999"].to_vec())).contains("1000..=100000")
+    assert error_of(serve_words(["--native-media", "--record-program", "out.mp4", "--record-audio-bitrate-kbps", "1025"].to_vec())).contains("8..=1024")
+    assert error_of(serve_words(["--native-media", "--record-program", "out.mp4", "--record-segment-seconds", "0"].to_vec())).contains("1..=86400")
+    assert error_of(serve_words(["--native-media", "--record-program", "out.mp4", "--record-segment-seconds", "86401"].to_vec())).contains("1..=86400")
+    assert error_of(serve_words(["--native-media", "--record-wav"].to_vec())) == "--record-wav requires --record-program or --record-program-2"
+    assert error_of(serve_words(["--native-media", "--camera-helper", "--evil"].to_vec())) == "missing value for --camera-helper"
+    let helper = config_of(serve_words(["--native-media", "--camera-helper", "/opt/helper"].to_vec()))?
+    assert helper.camera_helper == .Some("/opt/helper")
+    let hls = config_of(serve_words(["--native-media", "--hls-listen", "127.0.0.1:0", "--live-lan-listen", "0.0.0.0:8090"].to_vec()))?
+    assert hls.hls_listen is .Some(_) && hls.live_lan_listen is .Some(_)
+    assert error_of(serve_words(["--hls-listen", "127.0.0.1:0"].to_vec())) == "--hls-listen requires --native-media"
+    assert error_of(serve_words(["--hls-listen", "192.168.1.2:0"].to_vec())) == "--hls-listen must use a loopback address"
+    assert error_of(serve_words(["--status-listen", "0.0.0.0:0"].to_vec())) == "--status-listen must use a loopback address"
+    assert error_of(serve_words(["--vmix-listen", "0.0.0.0:0"].to_vec())) == "--vmix-listen must use a loopback address"
+    assert error_of(serve_words(["--vmix-http-listen", "0.0.0.0:0"].to_vec())) == "--vmix-http-listen must use a loopback address"
+    let vmix = config_of(serve_words(["--vmix-port", "9999", "--sim", "--headless", "--config", "daemon.toml"].to_vec()))?
+    assert std.sys.SocketAddr.port(vmix.vmix_listen ?? std.sys.SocketAddr.localhost(0)) == 9999
+    assert vmix.simulate && vmix.headless && vmix.config_path == .Some("daemon.toml")
+    assert error_of(serve_words(["--sim", "--native-media"].to_vec())) == "--sim cannot be combined with --native-media"
+    assert error_of(serve_words(["--demo", "--native-media"].to_vec())) == "--demo cannot be combined with --native-media"
+    assert error_of(serve_words(["--headless", "--native-media", "--fullscreen-program"].to_vec())) == "--headless cannot be combined with a windowed display option"
+    assert error_of(serve_words(["--native-media", "--fullscreen-program", "--recover-to-checkpoint"].to_vec())).contains("--recover-to-checkpoint cannot be combined")
+    assert error_of(serve_words(["--native-media", "--fullscreen-program", "--status-listen", "127.0.0.1:0"].to_vec())) == "--status-listen cannot be combined with --fullscreen-program"
+    assert error_of(serve_words(["--native-media", "--fullscreen-program", "--vmix-port", "9999"].to_vec())) == "--vmix-listen cannot be combined with --fullscreen-program"
+}
+
+test "diagnostic durations and stop-after conflicts" {
+    assert parse_diagnostic_duration_ms("500ms")? == 500
+    assert parse_diagnostic_duration_ms("2s")? == 2_000
+    assert parse_diagnostic_duration_ms("3m")? == 180_000
+    assert parse_diagnostic_duration_ms("1h")? == 3_600_000
+    assert try { let _ = parse_diagnostic_duration_ms("0s")?; false } catch { ArgError { message } => message == "diagnostic duration must be nonzero" }
+    assert try { let _ = parse_diagnostic_duration_ms("25h")?; false } catch { ArgError { message } => message == "diagnostic duration cannot exceed 24h" }
+    assert try { let _ = parse_diagnostic_duration_ms("1d")?; false } catch { ArgError { .. } => true }
+    assert try { let _ = parse_diagnostic_duration_ms("abc")?; false } catch { ArgError { .. } => true }
+    let stopped = config_of(serve_words(["--native-media", "--diagnostic-stop-after", "10m"].to_vec()))?
+    assert stopped.diagnostic_stop_after_ms == .Some(600_000)
+    assert error_of(serve_words(["--diagnostic-stop-after", "10m", "--once"].to_vec())) == "--diagnostic-stop-after cannot be combined with --once"
+    assert error_of(serve_words(["--native-media", "--fullscreen-program", "--diagnostic-stop-after", "10m"].to_vec())).contains("headless native mode only")
+}
+
+test "display output specs parse and validate" {
+    let spec = parse_display_output("display=index:1,source=preview,mode=1920x1080@60,scaling=fill,hdr=auto")?
+    assert spec.selector == DisplaySelector.Index { index: 1 }
+    assert spec.source == OutputSource.Preview
+    assert spec.mode == DisplayMode { width: 1920, height: 1080, hz: 60 }
+    assert spec.scaling == DisplayScaling.Fill && spec.hdr
+    let defaulted = parse_display_output("display=name:studio")?
+    assert defaulted.source == OutputSource.Program
+    assert defaulted.mode == DisplayMode.current()
+    assert defaulted.scaling == DisplayScaling.Fit && !defaulted.hdr
+    let output_source = parse_display_output("display=id:abc,source=output:42,scaling=1:1")?
+    assert output_source.selector == DisplaySelector.PlatformId { id: "abc" }
+    assert output_source.source == OutputSource.Output { output_id: 42 }
+    assert output_source.scaling == DisplayScaling.OneToOne
+    let multiview = parse_display_output("display=index:0,source=multiview:2")?
+    assert multiview.source == OutputSource.Multiview { index: 2 }
+    let two = config_of(serve_words([
+        "--native-media",
+        "--display-output", "display=index:0",
+        "--display-output=display=index:1,source=output:9",
+    ].to_vec()))?
+    assert two.display_outputs.len() == 2
+    assert error_of(serve_words(["--display-output", "display=index:0"].to_vec())).contains("--display-output requires --native-media")
+    assert error_of(serve_words(["--native-media", "--fullscreen-program", "--display-output", "display=index:0"].to_vec())).contains("--display-output replaces")
+    assert error_of(serve_words(["--native-media", "--display-output", "display=index:0", "--display-output", "display=index:1", "--display-output", "display=index:2"].to_vec())) == "at most two --display-output options"
+    assert try { let _ = parse_display_output("display=index:0,display=name:x")?; false } catch { ArgError { message } => message == "duplicate --display-output field `display`" }
+    assert try { let _ = parse_display_output("source=program")?; false } catch { ArgError { message } => message.contains("display is required") }
+    assert try { let _ = parse_display_output("display=index:0,bogus=1")?; false } catch { ArgError { message } => message == "unknown --display-output field `bogus`" }
+    assert try { let _ = parse_display_output("display=index:0,scaling=zoom")?; false } catch { ArgError { message } => message.contains("invalid --display-output scaling") }
+    assert try { let _ = parse_display_output("display=index:0,hdr=maybe")?; false } catch { ArgError { message } => message.contains("invalid --display-output hdr") }
+    assert try { let _ = parse_display_output("display=index:0,mode=bad")?; false } catch { ArgError { message } => message.contains("invalid --display-output mode") }
+    assert try { let _ = parse_display_output("display=index:0,source=output:0")?; false } catch { ArgError { .. } => true }
+    assert try { let _ = parse_display_output("display=index:0,source=multiview:3")?; false } catch { ArgError { .. } => true }
+    assert try { let _ = parse_display_output("")?; false } catch { ArgError { .. } => true }
+}
+
+test "presenter-if-available falls back only in eligible configurations" {
+    let fallback = config_of(serve_words(["--display-presenter-if-available"].to_vec()))?
+    assert fallback.presenter_fallback && fallback.display_presenter
+    assert !fallback.native_media
+    let not_fallback = config_of(serve_words(["--display-presenter-if-available", "--status-listen", "127.0.0.1:0"].to_vec()))?
+    assert !not_fallback.presenter_fallback && !not_fallback.display_presenter
+    let explicit = config_of(serve_words(["--native-media", "--display-presenter-if-available", "--display-presenter"].to_vec()))?
+    assert !explicit.presenter_fallback && explicit.display_presenter
+    let inventory = config_of(serve_words(["--native-media", "--display-presenter-if-available", "--diagnostic-display-inventory", "/tmp/inv"].to_vec()))?
+    assert !inventory.presenter_fallback && !inventory.display_presenter
+    assert inventory.display_inventory == .Some("/tmp/inv")
+    assert error_of(serve_words(["--display-inventory", "/tmp/inv"].to_vec())).contains("--diagnostic-display-inventory requires --native-media")
+}
+
+test "port boundaries hold over random values" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let n = t.uint_span(0, 70_000)
+        let words: Vec<str> = ["serve", "show.freemix", "--port", "${n}"].to_vec()
+        if n <= 65_535 {
+            let config = parse_args(words)?
+            match config {
+                .Serve { config: parsed } => assert std.sys.SocketAddr.port(parsed.listen) == n.to_u16(),
+                _ => assert false,
+            }
+        } else {
+            assert try { let _ = parse_args(words)?; false } catch { ArgError { .. } => true }
+        }
+    }
+}

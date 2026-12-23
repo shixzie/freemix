@@ -1,0 +1,859 @@
+namespace freemix.webui
+
+priv fn ru_input(value: u64) -> freemix.types.InputId {
+    freemix.types.InputId { value }
+}
+
+priv fn ru_field(value: u64) -> TitleFieldId {
+    TitleFieldId { value }
+}
+
+priv fn ru_text(value: str) -> TitleFieldValue {
+    TitleFieldValue.Text { value: value.clone() }
+}
+
+priv fn ru_operator() -> Session {
+    Session.new(.Operator, ["view_status", "select_preview", "transition", "control_audio", "edit_project"])
+}
+
+priv fn ru_view() -> ClientView {
+    let view = ClientView.empty()
+    view.show_name = "Morning Show"
+    view.inputs = [ru_input(1), ru_input(2), ru_input(3)]
+    view.input_names = ["Camera", "Slides", "Guest"]
+    view.switcher.desired_program = ru_input(1)
+    view.switcher.desired_preview = ru_input(2)
+    view.switcher.realized_program = ru_input(1)
+    view.switcher.realized_preview = ru_input(2)
+    view.input_audio_strips = [
+        InputAudioStripStatus.default_for(ru_input(1)),
+        InputAudioStripStatus.default_for(ru_input(2)),
+        InputAudioStripStatus.default_for(ru_input(3)),
+    ]
+    view.desired_overlays = empty_overlays()
+    view.stingers = [
+        StingerStatus {
+            slot: 1,
+            media_input: ru_input(1),
+            preload: true,
+            cut_point_frames: 1,
+            audio_policy: .Muted,
+            missing_media_fallback: .Cut,
+            readiness: .Ready,
+        }
+    ]
+    view
+}
+
+priv fn ru_presentation(editor: TitleEditor, title: freemix.types.InputId) -> TitleEditorPresentation {
+    match TitleEditor.presentation(editor, title) {
+        .Ok(view) => view,
+        .Err(_) => TitleEditorPresentation {
+            title,
+            name: "",
+            on_air: false,
+            live_revision: 0,
+            base_revision: 0,
+            dirty: false,
+            stale: false,
+            pending: false,
+            previewed: false,
+            can_edit: false,
+            take_channel: 1,
+            fields: [],
+            operations: [],
+            notice: .None,
+        },
+    }
+}
+
+priv fn ru_apply(state: WebUiState, msg: WebUiMsg) -> UpdateResult {
+    update(state, msg)
+}
+
+priv fn ru_live_state() -> WebUiState {
+    let first = ru_apply(WebUiState.initial(), .SessionGranted { session: ru_operator() })
+    let second = ru_apply(first.state, .ConnectionChanged { connection: .Ready })
+    let third = ru_apply(second.state, .ViewUpdated { view: ru_view() })
+    third.state
+}
+
+priv fn ru_live_tally_state() -> WebUiState {
+    let state = ru_live_state()
+    state.tally.phase = .Open
+    state
+}
+
+priv fn ru_first(result: UpdateResult) -> Option<Effect> {
+    result.effects.get_cloned(0)
+}
+
+priv fn ru_only_effect(result: UpdateResult) -> Option<Effect> {
+    result.effects.get_cloned(0)
+}
+
+priv fn ru_apply_command(effect: Option<Effect>, command_id: u64, key: str, command: DaemonCommand) -> bool {
+    effect == .Some(.Send { payload: .Command { command_id, idempotency_key: key.clone(), command: command.clone() } })
+}
+
+priv fn ru_title_command(
+    result: UpdateResult,
+    request: u64,
+    key: str,
+    command: DaemonCommand,
+) -> bool {
+    result.effects.get_cloned(0) == .Some(.Send {
+        payload: .TitleCommand {
+            request,
+            idempotency_key: key.clone(),
+            command: command.clone(),
+        }
+    })
+}
+
+test "initial state serializes, round trips, and carries the schema version" {
+    let initial = WebUiState.initial()
+    assert initial.schema_version == WEBUI_SCHEMA_VERSION
+    assert initial.schema_version == 1
+    assert !webui_live(initial)
+    assert webui_connection(initial) == .Disconnected
+    assert webui_session(initial) == .None
+    assert pending_len(initial) == 0
+    assert initial.route == .Some(Route { role: .Operator, panel: .Transition })
+    let json = encode_state_json(initial)
+    let decoded = std.json.decode<WebUiState>(json)?
+    assert decoded == initial
+    let result = UpdateResult {
+        state: initial.clone(),
+        effects: [],
+    }
+    let result_json = encode_result_json(result)
+    let decoded_result = std.json.decode<UpdateResult>(result_json)?
+    assert decoded_result == result
+    assert initial.transition.duration_frames == 30
+    assert initial.fade_to_black.duration_frames == 30
+    assert initial.stinger_controls.duration_frames == 30
+    assert initial.manual_preset == .Fade
+    assert initial.selected_operator_transition == .Fade
+    assert manual_tbar_position(initial) == .None
+}
+
+test "session and connection messages drive live gating and title access" {
+    let empty = WebUiState.initial()
+    let first = ru_apply(empty, .SessionGranted { session: ru_operator() })
+    assert !webui_live(first.state)
+    assert first.state.title_editor.access == TitleAccess.new(false, true, true)
+    let second = ru_apply(first.state, .ConnectionChanged { connection: .Ready })
+    assert webui_live(second.state)
+    assert second.state.title_editor.access == TitleAccess.new(true, true, true)
+    let third = ru_apply(second.state, .ViewUpdated { view: ru_view() })
+    assert third.state.presented_view.inputs.len() == 3
+    let cleared = ru_apply(third.state, .SessionCleared)
+    assert !webui_live(cleared.state)
+    assert webui_session(cleared.state) == .None
+    assert cleared.state.title_editor.access == TitleAccess.new(false, false, false)
+    let routed = ru_apply(cleared.state, .SetRoute { route: Route { role: .Graphics, panel: .Graphics } })
+    assert routed.state.route == .Some(Route { role: .Graphics, panel: .Graphics })
+}
+
+test "operator preview command queues FIFO, acks, and updates presented state" {
+    let state = ru_live_state()
+    let result = ru_apply(state, .OperatorPress { control: .Preview { input: ru_input(3) } })
+    assert result.effects.len() == 1
+    assert ru_apply_command(
+        ru_first(result),
+        1,
+        "web-1",
+        .SelectPreview { input: ru_input(3) },
+    )
+    assert pending_len(result.state) == 1
+    assert pending_command_ids(result.state) == [1]
+    let second = ru_apply(result.state, .OperatorPress { control: .Cut })
+    assert pending_command_ids(second.state) == [1, 2]
+    assert ru_apply_command(ru_first(second), 2, "web-2", .Cut)
+    let acked = ru_apply(second.state, .CommandAck { command_id: 1 })
+    assert pending_command_ids(acked.state) == [2]
+    assert acked.effects.len() == 0
+    let mut_view = ru_view()
+    mut_view.switcher.desired_preview = ru_input(3)
+    let synced = ru_apply(acked.state, .ViewUpdated { view: mut_view })
+    let blocked = ru_apply(synced.state, .OperatorPress { control: .Preview { input: ru_input(3) } })
+    assert blocked.effects.len() == 0
+    assert pending_len(blocked.state) == 1
+    let acked2 = ru_apply(blocked.state, .CommandAck { command_id: 2 })
+    assert pending_len(acked2.state) == 0
+}
+
+test "operator toggles use optimistic state and rollback cleanly on rejection" {
+    let state = ru_live_state()
+    let pressed = ru_apply(state, .OperatorPress { control: .FadeToBlack })
+    assert ru_apply_command(
+        ru_first(pressed),
+        1,
+        "web-1",
+        .FadeToBlack { active: true, duration_frames: 30 },
+    )
+    assert pressed.state.presented_view.switcher.desired_fade_to_black.target_active
+    assert fade_to_black_phase_now(pressed.state) == .Some(.FadingToBlack)
+    let rejected = ru_apply(pressed.state, .CommandRejected { command_id: 1, code: "busy".clone() })
+    assert pending_len(rejected.state) == 0
+    assert !rejected.state.presented_view.switcher.desired_fade_to_black.target_active
+    assert fade_to_black_phase_now(rejected.state) == .Some(.Live)
+    assert rejected.state.last_rejection == .Some(CommandRejection { command_id: 1, code: "busy".clone() })
+    let accepted = ru_apply(rejected.state, .OperatorPress { control: .FadeToBlack })
+    let committed = ru_apply(accepted.state, .CommandAck { command_id: 2 })
+    assert pending_len(committed.state) == 0
+    assert committed.state.view.switcher.desired_fade_to_black.target_active
+    assert committed.state.fade_to_black.desired == .Present {
+        presentation: FadeToBlackPresentation {
+            target_active: true,
+            position: FADE_TO_BLACK_LIVE,
+        }
+    }
+    assert fade_to_black_phase_now(committed.state) == .Some(.FadingToBlack)
+    let to_live = ru_apply(committed.state, .FadeToBlackPress { control: .ToLive })
+    assert ru_apply_command(
+        ru_first(to_live),
+        3,
+        "web-3",
+        .FadeToBlack { active: false, duration_frames: 30 },
+    )
+    let duration = ru_apply(to_live.state, .SetDuration { target: .FadeToBlack, duration_frames: 0 })
+    assert duration.state.fade_to_black.duration_frames == 1
+    let duration2 = ru_apply(duration.state, .SetDuration { target: .FadeToBlack, duration_frames: 90 })
+    assert duration2.state.fade_to_black.duration_frames == 90
+    let rejected_live = ru_apply(duration2.state, .CommandRejected { command_id: 3, code: "x".clone() })
+    assert rejected_live.state.presented_view.switcher.desired_fade_to_black.target_active
+}
+
+test "operator overlay, audio mute, recorder, and stream commands become optimistic" {
+    let state = ru_live_state()
+    let mut_view = ru_view()
+    mut_view.desired_overlays[0].source = .Some(ru_input(2))
+    let with_overlay = ru_apply(state, .ViewUpdated { view: mut_view })
+    let taken = ru_apply(with_overlay.state, .OperatorPress { control: .Overlay { channel: 1 } })
+    assert ru_apply_command(
+        ru_first(taken),
+        1,
+        "web-1",
+        .TakeOverlay { channel: 1, source: ru_input(2) },
+    )
+    let shown = overlay_effective(taken.state, 1)
+    let overlay = match shown { .Some(o) => o, .None => OverlayStatus.empty_channel(1) }
+    assert overlay.active && overlay.source == .Some(ru_input(2))
+    let acked = ru_apply(taken.state, .CommandAck { command_id: 1 })
+    assert acked.state.view.desired_overlays[0].active
+    let off = ru_apply(acked.state, .OperatorPress { control: .Overlay { channel: 1 } })
+    assert ru_apply_command(ru_first(off), 2, "web-2", .OverlayOff { channel: 1 })
+    let off_shown = overlay_effective(off.state, 1)
+    let off_overlay = match off_shown { .Some(o) => o, .None => OverlayStatus.empty_channel(1) }
+    assert !off_overlay.active
+    let rejected = ru_apply(off.state, .CommandRejected { command_id: 2, code: "no".clone() })
+    let rejected_overlay = overlay_effective(rejected.state, 1)
+    match rejected_overlay {
+        .Some(o) => assert o.active,
+        .None => assert false,
+    }
+
+    let mut_audio_view = ru_view()
+    mut_audio_view.recordings = [RecordingStatus { recorder: 1, desired_active: false }]
+    mut_audio_view.streams = [
+        StreamStatus {
+            target: StreamTargetId { value: 9 },
+            name: "YouTube".clone(),
+            desired_running: false,
+            realized: .Stopped,
+            detail: .None,
+        }
+    ]
+    let audio_state = ru_apply(rejected.state, .ViewUpdated { view: mut_audio_view })
+    let recorded = ru_apply(audio_state.state, .OperatorPress { control: .Recorder { recorder: 1 } })
+    assert ru_apply_command(ru_first(recorded), 3, "web-3", .RecordStart { recorder: 1 })
+    let recording = ru_apply(recorded.state, .CommandAck { command_id: 3 })
+    assert recording.state.view.recordings[0].desired_active
+    let stopped = ru_apply(recording.state, .OperatorPress { control: .Recorder { recorder: 1 } })
+    assert ru_apply_command(ru_first(stopped), 4, "web-4", .RecordStop { recorder: 1 })
+    let stream = ru_apply(stopped.state, .OperatorPress { control: .Stream { target: StreamTargetId { value: 9 } } })
+    assert ru_apply_command(ru_first(stream), 5, "web-5", .StreamStart { target: StreamTargetId { value: 9 } })
+    let streamed = ru_apply(stream.state, .CommandAck { command_id: 5 })
+    assert streamed.state.presented_view.streams[0].desired_running
+    let muted = ru_apply(streamed.state, .OperatorPress { control: .Mute { input: ru_input(2) } })
+    let muted_strip = match audio_strip_effective(muted.state, ru_input(2)) {
+        .Some(strip) => strip,
+        .None => InputAudioStripStatus.default_for(ru_input(2)),
+    }
+    assert muted_strip.muted
+    match ru_first(muted) {
+        .Some(.Send { payload: .Command { command_id, idempotency_key, command } }) => {
+            assert command_id == 6
+            assert idempotency_key == "web-6"
+            match command {
+                .SetInputAudioStrip { gain_millidb, muted, .. } => {
+                    assert gain_millidb == 0
+                    assert muted
+                }
+                _ => assert false,
+            }
+        }
+        _ => assert false,
+    }
+    let rejected_mute = ru_apply(muted.state, .CommandRejected { command_id: 6, code: "locked".clone() })
+    let rolled = match audio_strip_effective(rejected_mute.state, ru_input(2)) {
+        .Some(strip) => strip,
+        .None => InputAudioStripStatus.default_for(ru_input(2)),
+    }
+    assert !rolled.muted
+}
+
+test "audio strip edits clamp ranges and reconcile stacked optimistic commands" {
+    let state = ru_live_state()
+    let edited = ru_apply(state, .AudioStripEdit {
+        input: ru_input(2),
+        edit: .SetGain { gain_millidb: 99_000 },
+    })
+    assert ru_apply_command(
+        ru_first(edited),
+        1,
+        "web-1",
+        .SetInputAudioStrip {
+            input: ru_input(2),
+            gain_millidb: 24_000,
+            balance_basis_points: 0,
+            pan_basis_points: 0,
+            muted: false,
+            soloed: false,
+            follow_video: true,
+            delay_samples: 0,
+            sends: AudioSends.master_only(),
+        },
+    )
+    let gain = match audio_strip_effective(edited.state, ru_input(2)) {
+        .Some(strip) => strip.gain_millidb,
+        .None => 0,
+    }
+    assert gain == 24_000
+    let muted = ru_apply(edited.state, .AudioStripEdit {
+        input: ru_input(2),
+        edit: .ToggleMute,
+    })
+    assert pending_command_ids(muted.state) == [1, 2]
+    let shown = match audio_strip_effective(muted.state, ru_input(2)) {
+        .Some(strip) => strip,
+        .None => InputAudioStripStatus.default_for(ru_input(2)),
+    }
+    assert shown.gain_millidb == 24_000 && shown.muted
+    let acked = ru_apply(muted.state, .CommandAck { command_id: 1 })
+    assert pending_command_ids(acked.state) == [2]
+    let after_ack = match audio_strip_effective(acked.state, ru_input(2)) {
+        .Some(strip) => strip,
+        .None => InputAudioStripStatus.default_for(ru_input(2)),
+    }
+    assert after_ack.gain_millidb == 24_000 && after_ack.muted
+    let rejected = ru_apply(acked.state, .CommandRejected { command_id: 2, code: "denied".clone() })
+    let rolled_back = match audio_strip_effective(rejected.state, ru_input(2)) {
+        .Some(strip) => strip,
+        .None => InputAudioStripStatus.default_for(ru_input(2)),
+    }
+    assert rolled_back.gain_millidb == 24_000 && !rolled_back.muted
+    let balanced = ru_apply(rejected.state, .AudioStripEdit {
+        input: ru_input(2),
+        edit: .SetBalance { value: -99_999 },
+    })
+    let bal_strip = match audio_strip_effective(balanced.state, ru_input(2)) {
+        .Some(strip) => strip,
+        .None => InputAudioStripStatus.default_for(ru_input(2)),
+    }
+    assert bal_strip.balance_basis_points == -10_000
+    assert bal_strip.gain_millidb == 24_000
+    let soloed = ru_apply(balanced.state, .AudioStripEdit {
+        input: ru_input(2),
+        edit: .ToggleSolo,
+    })
+    let solo_strip = match audio_strip_effective(soloed.state, ru_input(2)) {
+        .Some(strip) => strip,
+        .None => InputAudioStripStatus.default_for(ru_input(2)),
+    }
+    assert solo_strip.soloed
+    let delayed = ru_apply(soloed.state, .AudioStripEdit {
+        input: ru_input(2),
+        edit: .SetDelay { delay_samples: 99_999 },
+    })
+    let delay_strip = match audio_strip_effective(delayed.state, ru_input(2)) {
+        .Some(strip) => strip,
+        .None => InputAudioStripStatus.default_for(ru_input(2)),
+    }
+    assert delay_strip.delay_samples == 48_000
+    assert mix_gain_millidb(-6_000, false, false, false) == -6_000
+    assert mix_gain_millidb(-6_000, true, false, false) == -96_000
+    assert mix_gain_millidb(-6_000, false, false, true) == -96_000
+    assert mix_gain_millidb(-6_000, false, true, true) == -6_000
+    assert mix_gain_millidb(99_000, false, false, false) == 24_000
+    assert mix_gain_millidb(-99_999, false, false, false) == -96_000
+    let no_permission = ru_apply(ru_live_state(), .ViewUpdated { view: ru_view() })
+    let viewer = ru_apply(no_permission.state, .SessionGranted { session: Session.new(.Audio, ["view_status"]) })
+    let blocked = ru_apply(viewer.state, .AudioStripEdit {
+        input: ru_input(2),
+        edit: .ToggleMute,
+    })
+    assert blocked.effects.len() == 0
+    assert pending_len(blocked.state) == 0
+}
+
+test "overlay requests optimistically update take, queue, appearance, and off" {
+    let state = ru_live_state()
+    let channel = match OverlayControl.new(1) { .Some(control) => control, .None => OverlayControl { channel: 1 } }
+    let taken = ru_apply(state, .OverlayRequest {
+        request: .Take { control: channel, source: ru_input(2) },
+    })
+    assert ru_apply_command(
+        ru_first(taken),
+        1,
+        "web-1",
+        .TakeOverlay { channel: 1, source: ru_input(2) },
+    )
+    match overlay_effective(taken.state, 1) {
+        .Some(o) => assert o.active && o.source == .Some(ru_input(2)),
+        .None => assert false,
+    }
+    let rejected = ru_apply(taken.state, .CommandRejected { command_id: 1, code: "x".clone() })
+    match overlay_effective(rejected.state, 1) {
+        .Some(o) => assert !o.active && o.source == .None,
+        .None => assert false,
+    }
+    let queued = ru_apply(state, .OverlayRequest {
+        request: .Queue { control: channel, source: ru_input(3) },
+    })
+    assert ru_apply_command(ru_first(queued), 1, "web-1", .QueueOverlay { channel: 1, source: ru_input(3) })
+    let queued_ok = ru_apply(queued.state, .CommandAck { command_id: 1 })
+    match overlay_effective(queued_ok.state, 1) {
+        .Some(o) => assert o.queued_sources == [ru_input(3)],
+        .None => assert false,
+    }
+    let next = ru_apply(queued_ok.state, .OverlayRequest { request: .TakeNext { control: channel } })
+    assert ru_apply_command(ru_first(next), 2, "web-2", .TakeNextOverlay { channel: 1 })
+    match overlay_effective(next.state, 1) {
+        .Some(o) => {
+            assert o.active && o.source == .Some(ru_input(3))
+            assert o.queued_sources.len() == 0
+        }
+        .None => assert false,
+    }
+    let next_ok = ru_apply(next.state, .CommandAck { command_id: 2 })
+    assert next_ok.state.view.desired_overlays[0].active
+    let appearance = ru_apply(next_ok.state, .OverlayRequest {
+        request: .ConfigureAppearance { control: channel, position: .BottomLeft, border: .ThinWhite },
+    })
+    assert ru_apply_command(
+        ru_first(appearance),
+        3,
+        "web-3",
+        .ConfigureOverlayAppearance { channel: 1, position: .BottomLeft, border: .ThinWhite },
+    )
+    let transition = ru_apply(appearance.state, .OverlayRequest {
+        request: .ConfigureTransition { control: channel, transition: .Fade, duration_frames: 45 },
+    })
+    assert ru_apply_command(
+        ru_first(transition),
+        4,
+        "web-4",
+        .ConfigureOverlayTransition { channel: 1, transition: .Fade, duration_frames: 45 },
+    )
+    let output = freemix.types.OutputId { value: 7 }
+    let inclusion = ru_apply(transition.state, .OverlayRequest {
+        request: .SetOutputInclusion { control: channel, output, included: true },
+    })
+    assert ru_apply_command(
+        ru_first(inclusion),
+        5,
+        "web-5",
+        .SetOverlayOutputInclusion { channel: 1, output, included: true },
+    )
+    let off = ru_apply(inclusion.state, .OverlayRequest { request: .Off { control: channel } })
+    assert ru_apply_command(ru_first(off), 6, "web-6", .OverlayOff { channel: 1 })
+    let off_shown = match overlay_effective(off.state, 1) { .Some(o) => o, .None => OverlayStatus.empty_channel(1) }
+    assert !off_shown.active
+}
+
+test "stinger, transition, shortcut, and manual T-bar reducer flows" {
+    let state = ru_live_state()
+    let stinger = match StingerControl.new(1) { .Some(control) => control, .None => StingerControl { slot: 1 } }
+    let duration = ru_apply(state, .SetDuration { target: .Stinger, duration_frames: 0 })
+    assert duration.state.stinger_controls.duration_frames == 1
+    let duration = ru_apply(duration.state, .SetDuration { target: .Stinger, duration_frames: 45 })
+    assert duration.state.stinger_controls.duration_frames == 45
+    let fired = ru_apply(duration.state, .StingerPress { control: stinger })
+    assert ru_apply_command(ru_first(fired), 1, "web-1", .Stinger { slot: 1, duration_frames: 45 })
+    let trans = ru_apply(fired.state, .SetDuration { target: .Transition, duration_frames: 99_999 })
+    assert trans.state.transition.duration_frames == 3_600
+    let pressed = ru_apply(trans.state, .TransitionPress { control: .Wipe })
+    assert ru_apply_command(ru_first(pressed), 2, "web-2", .Wipe { duration_frames: 3_600 })
+    let preset = ru_apply(pressed.state, .SelectOperatorTransition { transition: .Slide })
+    let auto = ru_apply(preset.state, .OperatorAuto)
+    assert ru_apply_command(ru_first(auto), 3, "web-3", .Slide { duration_frames: 3_600 })
+    let shortcut = ShortcutStatus {
+        id: 11,
+        spec: ShortcutSpec {
+            enabled: true,
+            action: .Actions {
+                actions: [CueAction { kind: .Preview, target_selected: true, gain_fired: false }]
+            },
+        },
+    }
+    let missing_selection = ru_apply(auto.state, .ShortcutPress { shortcut: shortcut.clone() })
+    assert missing_selection.effects.len() == 0
+    let selected = ru_apply(missing_selection.state, .SelectOperatorInput { input: .Some(ru_input(3)) })
+    let shortcut_fired = ru_apply(selected.state, .ShortcutPress { shortcut: shortcut.clone() })
+    assert ru_apply_command(
+        ru_first(shortcut_fired),
+        4,
+        "web-4",
+        .FireShortcut { shortcut: 11, selected: .Some(ru_input(3)), value: .None },
+    )
+
+    let preset_state = ru_apply(shortcut_fired.state, .SelectManualPreset { preset: .Wipe })
+    assert preset_state.state.manual_preset == .Wipe
+    let started = ru_apply(preset_state.state, .ManualStartPreset)
+    assert ru_apply_command(
+        ru_first(started),
+        5,
+        "web-5",
+        .StartManualTransition { kind: .Wipe },
+    )
+    let started_shown = started.state.presented_view.switcher.desired_manual_transition
+    match started_shown {
+        .Active { state } => {
+            assert state.kind == .Wipe
+            assert state.from == ru_input(1)
+            assert state.to == ru_input(2)
+            assert state.position == ManualTransitionPosition.start()
+        }
+        .Inactive => assert false,
+    }
+    assert manual_tbar_position(started.state) == .Some(ManualTransitionPosition.start())
+    let committed_start = ru_apply(started.state, .CommandAck { command_id: 5 })
+    let moved = ru_apply(committed_start.state, .ManualMove { raw_position: 15_000 })
+    assert ru_apply_command(
+        ru_first(moved),
+        6,
+        "web-6",
+        .SetManualTransitionPosition { position: ManualTransitionPosition.end() },
+    )
+    assert manual_tbar_position(moved.state) == .Some(ManualTransitionPosition.end())
+    assert manual_tbar_motion(moved.state) == .Some(.Forward)
+    let moved_ack = ru_apply(moved.state, .CommandAck { command_id: 6 })
+    let moved_low = ru_apply(moved_ack.state, .ManualMove { raw_position: -50 })
+    assert ru_apply_command(
+        ru_first(moved_low),
+        7,
+        "web-7",
+        .SetManualTransitionPosition { position: ManualTransitionPosition.start() },
+    )
+    let rolled = ru_apply(moved_low.state, .CommandRejected { command_id: 7, code: "x".clone() })
+    assert manual_tbar_position(rolled.state) == .Some(ManualTransitionPosition.end())
+    let commit = ru_apply(rolled.state, .ManualControl { control: .Commit })
+    assert ru_apply_command(ru_first(commit), 8, "web-8", .CommitManualTransition)
+    match commit.state.presented_view.switcher.desired_manual_transition {
+        .Active { .. } => assert false,
+        .Inactive => {}
+    }
+    assert commit.state.presented_view.switcher.desired_program == ru_input(2)
+    assert commit.state.presented_view.switcher.desired_preview == ru_input(1)
+    let committed = ru_apply(commit.state, .CommandAck { command_id: 8 })
+    assert committed.state.view.switcher.desired_program == ru_input(2)
+    assert committed.state.view.switcher.desired_preview == ru_input(1)
+    let stale_blocked = ru_apply(committed.state, .ManualMove { raw_position: 500 })
+    assert stale_blocked.effects.len() == 0
+    let start_again = ru_apply(committed.state, .ManualControl { control: .StartFade })
+    assert ru_apply_command(ru_first(start_again), 9, "web-9", .StartManualTransition { kind: .Fade })
+    let cancelled = ru_apply(start_again.state, .ManualControl { control: .Cancel })
+    assert ru_apply_command(ru_first(cancelled), 10, "web-10", .CancelManualTransition)
+    match cancelled.state.presented_view.switcher.desired_manual_transition {
+        .Active { .. } => assert false,
+        .Inactive => {}
+    }
+    assert cancelled.state.presented_view.switcher.desired_program == ru_input(2)
+}
+
+test "tally driver, heartbeat, shortcuts, and offline safety through the reducer" {
+    let state = WebUiState.initial()
+    let started = ru_apply(state, .StartTally)
+    assert ru_first(started) == .Some(.OpenTransport)
+    let opened = ru_apply(started.state, .TransportOpened { now_ms: 1_000 })
+    match ru_first(opened) {
+        .Some(.Send { payload: .HandshakeRequest { client_id, desired_role, .. } }) => {
+            assert client_id == "web-console-1"
+            assert desired_role == .Operator
+        }
+        _ => assert false,
+    }
+    let accepted = ru_apply(opened.state, .TallyReceive {
+        inbound: .HandshakeAccepted { session: ru_operator() },
+        now_ms: 2_000,
+    })
+    assert accepted.effects.len() == 0
+    assert webui_live(accepted.state)
+    assert accepted.state.tally.attempt == 0
+    let tick = ru_apply(accepted.state, .Tick { now_ms: 7_000 })
+    assert ru_first(tick) == .Some(.Send { payload: .Heartbeat { sequence: 0 } })
+    assert tick.state.now_ms == 7_000
+    let late = ru_apply(tick.state, .Tick { now_ms: 12_000 })
+    assert ru_first(late) == .Some(.CloseTransport)
+    let closed = ru_apply(late.state, .TransportClosed { now_ms: 12_000 })
+    assert closed.state.tally.phase == .Waiting { retry_at_ms: 12_500, attempt: 1 }
+    assert closed.state.tally.session == .None
+    assert !webui_live(closed.state)
+
+    let tally_state = ru_live_tally_state()
+    let selected = ru_apply(tally_state, .TallySelectInput { input: .Some(ru_input(3)) })
+    let presented = tally_presentation_now(selected.state)
+    assert presented.connection == .Live
+    let preview_press = ru_apply(selected.state, .TallyPress {
+        shortcut: .PreviewSelected,
+        now_ms: 1_000,
+    })
+    assert ru_apply_command(ru_first(preview_press), 1, "web-1", .SelectPreview { input: ru_input(3) })
+    let key_toggle = ru_apply(preview_press.state, .TallyKey { key: 'f', now_ms: 1_000 })
+    assert key_toggle.effects.len() == 0
+    assert key_toggle.state.tally_screen.full_screen
+    let key_unknown = ru_apply(key_toggle.state, .TallyKey { key: 'z', now_ms: 1_000 })
+    assert key_unknown.effects.len() == 0
+    let cut_first = ru_apply(key_unknown.state, .TallyPress { shortcut: .Cut, now_ms: 2_000 })
+    assert cut_first.effects.len() == 0
+    let cut_second = ru_apply(cut_first.state, .TallyPress { shortcut: .Cut, now_ms: 3_000 })
+    assert ru_apply_command(ru_first(cut_second), 2, "web-2", .Cut)
+    let cleared = ru_apply(cut_second.state, .TallySelectInput { input: .None })
+    let no_preview = ru_apply(cleared.state, .TallyPress { shortcut: .PreviewSelected, now_ms: 3_000 })
+    assert no_preview.effects.len() == 0
+    let offline = ru_apply(cut_second.state, .TransportClosed { now_ms: 4_000 })
+    let offline_presentation = tally_presentation_now(offline.state)
+    assert offline_presentation.connection != .Live
+    assert offline_presentation.fade_to_black == .None
+    match offline_presentation.selected {
+        .Some(chosen) => {
+            assert chosen.indicator == .Offline
+            assert chosen.lock == .None
+        }
+        .None => assert false,
+    }
+}
+
+test "title editor reducer drafts, previews, requests, replies, and conflicts" {
+    let mut_view = ru_view()
+    mut_view.titles = [
+        TitleStatus {
+            input: ru_input(3),
+            name: "Lower third".clone(),
+            complete: true,
+            field_revision: 1,
+            fields: [
+                TitleFieldStatus { field: ru_field(1), name: "Field 1".clone(), value: ru_text("Ana"), revision: 0 },
+                TitleFieldStatus { field: ru_field(2), name: "Field 2".clone(), value: .Number { value: 4 }, revision: 0 },
+            ],
+        }
+    ]
+    let state = ru_apply(ru_live_state(), .ViewUpdated { view: mut_view.clone() })
+    assert TitleEditor.list(state.state.title_editor).len() == 1
+    let edited = ru_apply(state.state, .Title { msg: .SetInput {
+        title: ru_input(3),
+        field: ru_field(1),
+        input: "Bea".clone(),
+    } })
+    let view = ru_presentation(edited.state.title_editor, ru_input(3))
+    assert view.dirty && !view.previewed
+    let previewed = ru_apply(edited.state, .Title { msg: .Preview { title: ru_input(3) } })
+    let view_previewed = ru_presentation(previewed.state.title_editor, ru_input(3))
+    assert view_previewed.previewed
+    let requested = ru_apply(previewed.state, .Title { msg: .Request {
+        title: ru_input(3),
+        operation: .Save,
+    } })
+    assert ru_title_command(
+        requested,
+        1,
+        "web-title-1",
+        .SetTitleFields {
+            input: ru_input(3),
+            base_revision: 1,
+            require: .OffAir,
+            fields: [TitleFieldUpdate { field: ru_field(1), value: ru_text("Bea") }],
+        },
+    )
+    let view_pending = ru_presentation(requested.state.title_editor, ru_input(3))
+    assert view_pending.pending
+    let applied_snapshot = TitleSnapshot {
+        title: ru_input(3),
+        name: "Lower third".clone(),
+        revision: 2,
+        on_air: false,
+        fields: [
+            ExposedField { id: ru_field(1), name: "Field 1".clone(), value: ru_text("Bea"), revision: 1 },
+            ExposedField { id: ru_field(2), name: "Field 2".clone(), value: .Number { value: 4 }, revision: 0 },
+        ],
+    }
+    let replied = ru_apply(requested.state, .Title { msg: .ReplyReceived {
+        reply: .Applied { request: 1, snapshot: applied_snapshot.clone() },
+    } })
+    let view_replied = ru_presentation(replied.state.title_editor, ru_input(3))
+    assert !view_replied.dirty && !view_replied.pending
+    assert view_replied.base_revision == 2
+    let edit2 = ru_apply(replied.state, .Title { msg: .SetInput {
+        title: ru_input(3),
+        field: ru_field(2),
+        input: "9".clone(),
+    } })
+    let preview2 = ru_apply(edit2.state, .Title { msg: .Preview { title: ru_input(3) } })
+    let request2 = ru_apply(preview2.state, .Title { msg: .Request { title: ru_input(3), operation: .Save } })
+    assert request2.effects.len() == 1
+    let conflict_snapshot = TitleSnapshot {
+        title: ru_input(3),
+        name: "Lower third".clone(),
+        revision: 3,
+        on_air: false,
+        fields: [
+            ExposedField { id: ru_field(1), name: "Field 1".clone(), value: ru_text("Bea"), revision: 1 },
+            ExposedField { id: ru_field(2), name: "Field 2".clone(), value: .Number { value: 7 }, revision: 1 },
+        ],
+    }
+    let conflicted = ru_apply(request2.state, .Title { msg: .ReplyReceived {
+        reply: .Conflict { request: 2, current: conflict_snapshot },
+    } })
+    let view_conflict = ru_presentation(conflicted.state.title_editor, ru_input(3))
+    assert view_conflict.stale
+    assert view_conflict.notice == .Some(.Conflict)
+    assert view_conflict.dirty
+    let rebased = ru_apply(conflicted.state, .Title { msg: .Rebase { title: ru_input(3) } })
+    let view_rebased = ru_presentation(rebased.state.title_editor, ru_input(3))
+    assert !view_rebased.stale
+    assert view_rebased.base_revision == 3
+    let discarded = ru_apply(rebased.state, .Title { msg: .DiscardAll { title: ru_input(3) } })
+    let view_discarded = ru_presentation(discarded.state.title_editor, ru_input(3))
+    assert !view_discarded.dirty && view_discarded.notice == .None
+    let take_channel = ru_apply(discarded.state, .Title { msg: .SetTakeChannel { title: ru_input(3), channel: 3 } })
+    match TitleEditor.take_channel(take_channel.state.title_editor, ru_input(3)) {
+        .Ok(channel) => assert channel == 3,
+        .Err(_) => assert false,
+    }
+    let abandoned = ru_apply(take_channel.state, .Title { msg: .Abandon { request: 99 } })
+    assert abandoned.effects.len() == 0
+}
+
+test "wasm JSON boundary and pure helper exports round trip natively" {
+    let state_text = wasm_initial_state_json()
+    let state = std.json.decode<WebUiState>(state_text)?
+    assert state == WebUiState.initial()
+    let buffer: Vec<u8> = std.Vec.zeroed_u8(262_144)
+    let size = wasm_write_text(state_text, mut buffer.slice_mut(0, buffer.len()))
+    assert size > 0
+    assert std.text.from_utf8_slice(buffer.view_range(0, size.to_u64()))? == state_text
+    let tiny: Vec<u8> = std.Vec.zeroed_u8(4)
+    assert wasm_write_text(state_text, mut tiny.slice_mut(0, tiny.len())) == -3
+
+    let first_msg = std.json.encode(WebUiMsg.SessionGranted { session: ru_operator() })
+    let result_text = match wasm_reduce_json_impl(state_text, first_msg) {
+        .Ok(text) => text,
+        .Err(_) => "",
+    }
+    assert result_text.len() > 0
+    let result = std.json.decode<UpdateResult>(result_text)?
+    assert result.state.tally.session == .Some(ru_operator())
+    assert !webui_live(result.state)
+
+    let live_msg = std.json.encode(WebUiMsg.ConnectionChanged { connection: .Ready })
+    let result2_text = match wasm_reduce_json_impl(std.json.encode(result.state), live_msg) {
+        .Ok(text) => text,
+        .Err(_) => "",
+    }
+    assert result2_text.len() > 0
+    let result2 = std.json.decode<UpdateResult>(result2_text)?
+    assert webui_live(result2.state)
+
+    let bad_reduce = wasm_reduce_json_impl("not json", "{}")
+    let was_bad = match bad_reduce {
+        .Err(error) => error == .DecodeFailed && error.code() == -2,
+        .Ok(_) => false,
+    }
+    assert was_bad
+
+    let title_msg = WebUiMsg.Title { msg: .SetInput {
+        title: ru_input(3),
+        field: ru_field(1),
+        input: "Bea".clone(),
+    } }
+    let title_json = std.json.encode(title_msg)
+    let title_back = std.json.decode<WebUiMsg>(title_json)?
+    assert title_back == .Title { msg: .SetInput {
+        title: ru_input(3),
+        field: ru_field(1),
+        input: "Bea".clone(),
+    } }
+    let duration_msg = WebUiMsg.SetDuration { target: .Stinger, duration_frames: 45 }
+    let duration_back = std.json.decode<WebUiMsg>(std.json.encode(duration_msg))?
+    assert duration_back == .SetDuration { target: .Stinger, duration_frames: 45 }
+
+    let encoded = match wasm_encode_command_parts(CMD_PREVIEW_SELECT, 2, 0) {
+        .Ok(text) => text,
+        .Err(_) => "",
+    }
+    assert encoded.len() > 0
+    assert encoded.ends_with("\n")
+    let command = std.json.decode<DaemonCommand>(encoded.trim())?
+    assert command == .SelectPreview { input: ru_input(2) }
+    let bad_kind = wasm_encode_command_parts(9_999, 0, 0)
+    let unknown = match bad_kind {
+        .Err(error) => error == .UnknownCommand && error.code() == -4,
+        .Ok(_) => false,
+    }
+    assert unknown
+    let manual_line = match wasm_encode_command_parts(CMD_MANUAL_POSITION, 50_000, 0) {
+        .Ok(text) => text,
+        .Err(_) => "",
+    }
+    assert manual_line.len() > 0
+    let manual_command = std.json.decode<DaemonCommand>(manual_line.trim())?
+    assert manual_command == .SetManualTransitionPosition { position: ManualTransitionPosition.end() }
+
+    assert fm_web_tally_light_impl(1, 1, 2, 0, 0, 0) == 0
+    assert fm_web_tally_light_impl(2, 1, 2, 0, 0, 0) == 1
+    assert fm_web_tally_light_impl(3, 1, 2, 0, 0, 0) == 2
+    assert fm_web_tally_light_impl(3, 1, 2, 1, 1, 3) == 0
+    assert fm_web_fade_phase_impl(1, 65_535) == 2
+    assert fm_web_fade_phase_impl(1, 0) == 1
+    assert fm_web_fade_phase_impl(0, 0) == 0
+    assert fm_web_fade_phase_impl(0, 1) == 3
+    assert fm_web_fade_phase_impl(1, 70_000) == 2
+    assert fm_web_duration_frames_impl(1_000, 30, 1) == 30
+    assert fm_web_duration_frames_impl(0, 30, 1) == 1
+    assert fm_web_duration_frames_impl(1_000, 30_000, 1001) == 30
+    assert fm_web_mix_gain_impl(-6_000, 0, 0, 0) == -6_000
+    assert fm_web_mix_gain_impl(-6_000, 1, 0, 0) == -96_000
+    assert fm_web_mix_gain_impl(-6_000, 0, 0, 1) == -96_000
+    assert fm_web_mix_gain_impl(-6_000, 0, 1, 1) == -6_000
+    assert fm_web_mix_gain_impl(999_999, 0, 1, 1) == 24_000
+}
+
+test "clamp properties hold for arbitrary slider and gain inputs" (seed: u64, mut t: std.Tape) {
+    for _ in 0..128 {
+        let raw = t.uint_span(0, 200_000).to_i64() - 100_000
+        let position = clamp_manual_position(raw)
+        assert position.basis_points <= 10_000
+        let gain = raw
+        let clamped_gain = clamp_gain_millidb(gain)
+        assert clamped_gain >= -96_000 && clamped_gain <= 24_000
+        let balance = clamp_balance_basis_points(gain)
+        assert balance >= -10_000 && balance <= 10_000
+        let delay = clamp_delay_samples(t.uint_span(0, 200_000))
+        assert delay <= 48_000
+        let phase = fm_web_fade_phase_impl(t.pick(2), t.uint_span(0, 80_000))
+        assert phase <= 3
+        let light = fm_web_tally_light_impl(3, 1, 2, t.pick(2), 1, 3)
+        assert light <= 2
+    }
+}
+
+test "manual transition clamp property via verify" {
+    verify.property(.{ seed: 494, trials: 100 }) { mut t =>
+        let raw = t.uint_span(0, 100_000).to_i64() - 50_000
+        let position = clamp_manual_position(raw)
+        position.basis_points <= 10_000
+    }
+}

@@ -1,0 +1,522 @@
+namespace freemix.automation
+
+pub const MAX_MACRO_STEPS: u64 = 1024
+pub const MAX_PENDING_CONTROLLER_ACTIONS: u64 = 4096
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ControllerLimits {
+    pub max_intents_per_tick: u64
+    pub max_steps_per_tick: u64
+    pub max_call_depth: u64
+    pub max_concurrent_runs: u64
+}
+
+pub fn ControllerLimits.standard() -> ControllerLimits {
+    ControllerLimits {
+        max_intents_per_tick: 32
+        max_steps_per_tick: 256
+        max_call_depth: 8
+        max_concurrent_runs: 16
+    }
+}
+
+/// One executable macro step.
+@derive(Eq, Show, std.Json)
+pub enum MacroStep {
+    Act { kind: ActionKind, target: TargetRef, delay_ms: u64 }
+    Wait { ms: u64 }
+    Goto { step: u64 }
+    BranchIf { condition: ConditionExpr, step: u64 }
+    Call { macro_id: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MacroDef {
+    pub id: str
+    pub preconditions: ConditionExpr
+    pub steps: Vec<MacroStep>
+}
+
+pub fn MacroDef.new(id: str, preconditions: ConditionExpr, steps: Vec<MacroStep>) -> MacroDef {
+    MacroDef { id: id.clone(), preconditions: preconditions.clone(), steps: steps.clone() }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum MacroError {
+    EmptyId
+    DuplicateId { id: str }
+    EmptyMacro { id: str }
+    TooManySteps { id: str, maximum: u64 }
+    InvalidCondition { id: str }
+    InvalidStep { id: str, step: u64 }
+    UnknownMacro { id: str }
+    TooManyRuns { maximum: u64 }
+    ClockRegression { last_ms: u64, now_ms: u64 }
+    PreconditionFailed { id: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DispatchedIntent {
+    pub run: RunId
+    pub macro_id: str
+    pub sequence: u64
+    pub intent: Intent
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RunFinish {
+    pub run: RunId
+    pub outcome: RunOutcome
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ControllerPoll {
+    pub intents: Vec<DispatchedIntent>
+    pub finished: Vec<RunFinish>
+    pub deferred_actions: u64
+    pub steps_executed: u64
+}
+
+priv struct Frame {
+    macro_id: str
+    pc: u64
+}
+
+priv struct ActiveRun {
+    id: u64
+    root_macro: str
+    frames: Vec<Frame>
+    clock_ms: u64
+    block_until: Option<u64>
+}
+
+priv struct PendingControllerAction {
+    run_id: u64
+    macro_id: str
+    due_ms: u64
+    action: Action
+    target: ResolvedTarget
+    seq: u64
+}
+
+/// Executes validated macros into typed intents with dynamic target resolution,
+/// delayed steps, per-tick budgets, and a bounded call-depth guard.
+pub struct MacroController {
+    limits: ControllerLimits
+    macros: Map<str, MacroDef>
+    runs: Vec<ActiveRun>
+    pending: Vec<PendingControllerAction>
+    next_run: u64
+    next_sequence: u64
+    last_ms: Option<u64>
+}
+
+pub fn MacroController.new(limits: ControllerLimits) -> MacroController {
+    MacroController {
+        limits
+        macros: Map.new()
+        runs: []
+        pending: []
+        next_run: 1
+        next_sequence: 1
+        last_ms: .None
+    }
+}
+
+pub fn MacroController.standard() -> MacroController {
+    MacroController.new(ControllerLimits.standard())
+}
+
+pub fn MacroController.limits(c: MacroController) -> ControllerLimits {
+    c.limits
+}
+
+pub fn MacroController.insert(mut c: MacroController, def: MacroDef) -> () fails { MacroError } {
+    if def.id.len() == 0 { fail MacroError.EmptyId }
+    if c.macros.contains_str(def.id) { fail MacroError.DuplicateId { id: def.id.clone() } }
+    if def.steps.len() == 0 { fail MacroError.EmptyMacro { id: def.id.clone() } }
+    if def.steps.len() > MAX_MACRO_STEPS {
+        fail MacroError.TooManySteps { id: def.id.clone(), maximum: MAX_MACRO_STEPS }
+    }
+    if !def.preconditions.is_valid() {
+        fail MacroError.InvalidCondition { id: def.id.clone() }
+    }
+    let i: u64 = 0
+    while i < def.steps.len() {
+        match def.steps[i] {
+            .Goto { step } => if step > def.steps.len() {
+                fail MacroError.InvalidStep { id: def.id.clone(), step }
+            }
+            .BranchIf { condition, step } => {
+                if !condition.is_valid() {
+                    fail MacroError.InvalidCondition { id: def.id.clone() }
+                }
+                if step > def.steps.len() {
+                    fail MacroError.InvalidStep { id: def.id.clone(), step }
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    c.macros.insert(def.id.clone(), def.clone())
+}
+
+pub fn MacroController.is_installed(c: MacroController, id: str) -> bool {
+    c.macros.contains_str(id)
+}
+
+pub fn MacroController.macro_count(c: MacroController) -> u64 {
+    c.macros.len()
+}
+
+pub fn MacroController.active_runs(c: MacroController) -> u64 {
+    c.runs.len()
+}
+
+pub fn MacroController.pending_len(c: MacroController) -> u64 {
+    c.pending.len()
+}
+
+pub fn MacroController.is_active(c: MacroController, run_id: u64) -> bool {
+    let i: u64 = 0
+    while i < c.runs.len() {
+        if c.runs[i].id == run_id { return true }
+        i += 1
+    }
+    false
+}
+
+/// Starts one run after checking clock monotonicity, concurrency, and preconditions.
+pub fn MacroController.start(mut c: MacroController, macro_id: str, now_ms: u64, context: ContextSnapshot) -> RunId fails { MacroError } {
+    match c.last_ms {
+        .Some(last) => if now_ms < last {
+            fail MacroError.ClockRegression { last_ms: last, now_ms }
+        }
+        .None => {}
+    }
+    c.last_ms = .Some(now_ms)
+    let def = match c.macros.lookup_str(macro_id) {
+        .Some(d) => d,
+        .None => fail MacroError.UnknownMacro { id: macro_id.clone() }
+    }
+    if c.runs.len() >= c.limits.max_concurrent_runs {
+        fail MacroError.TooManyRuns { maximum: c.limits.max_concurrent_runs }
+    }
+    if !def.preconditions.evaluate(context.flags.clone()) {
+        fail MacroError.PreconditionFailed { id: macro_id.clone() }
+    }
+    let id = c.next_run
+    c.next_run += 1
+    c.runs.push(ActiveRun {
+        id
+        root_macro: macro_id.clone()
+        frames: [Frame { macro_id: macro_id.clone(), pc: 0 }]
+        clock_ms: now_ms
+        block_until: .None
+    })
+    RunId { value: id }
+}
+
+/// Advances all active runs and due delayed actions at `now_ms`.
+pub fn MacroController.poll(mut c: MacroController, now_ms: u64, context: ContextSnapshot) -> ControllerPoll fails { MacroError } {
+    match c.last_ms {
+        .Some(last) => if now_ms < last {
+            fail MacroError.ClockRegression { last_ms: last, now_ms }
+        }
+        .None => {}
+    }
+    c.last_ms = .Some(now_ms)
+
+    let intents_out: Vec<DispatchedIntent> = []
+    let finished: Vec<RunFinish> = []
+    let deferred: u64 = 0
+    let dispatched: u64 = 0
+    let steps: u64 = 0
+    let exhausted: bool = false
+
+    // 1. Drain due delayed actions first, in due/sequence order.
+    let due: Vec<PendingControllerAction> = []
+    let kept: Vec<PendingControllerAction> = []
+    let pi: u64 = 0
+    while pi < c.pending.len() {
+        let p = c.pending[pi].clone()
+        if p.due_ms <= now_ms { due.push(p) } else { kept.push(p) }
+        pi += 1
+    }
+    c.pending = kept
+    // Insertion sort due by (due_ms, seq).
+    let sorted: Vec<PendingControllerAction> = []
+    let di: u64 = 0
+    while di < due.len() {
+        let item = due[di].clone()
+        let at = sorted.len()
+        let k: u64 = 0
+        while k < sorted.len() {
+            if item.due_ms < sorted[k].due_ms || (item.due_ms == sorted[k].due_ms && item.seq < sorted[k].seq) {
+                at = k
+                break
+            }
+            k += 1
+        }
+        sorted.push(item)
+        let pos: u64 = sorted.len() - 1
+        while pos > at {
+            let tmp = sorted[pos - 1].clone()
+            sorted[pos - 1] = sorted[pos].clone()
+            sorted[pos] = tmp
+            pos -= 1
+        }
+        di += 1
+    }
+    let sj: u64 = 0
+    while sj < sorted.len() {
+        let p = sorted[sj].clone()
+        if dispatched >= c.limits.max_intents_per_tick {
+            deferred += 1
+            c.pending.push(p)
+        } else {
+            let seq = c.next_sequence
+            c.next_sequence += 1
+            dispatched += 1
+            intents_out.push(DispatchedIntent {
+                run: RunId { value: p.run_id }
+                macro_id: p.macro_id.clone()
+                sequence: seq
+                intent: Intent.discrete(p.action, p.target, p.due_ms)
+            })
+        }
+        sj += 1
+    }
+
+    // 2. Advance active runs in run-id order.
+    let rindex: u64 = 0
+    while rindex < c.runs.len() && !exhausted {
+        let run = c.runs[rindex].clone()
+        let state = run.clone()
+        let skip_run = false
+        if state.block_until is .Some(until) {
+            if now_ms < until {
+                skip_run = true
+            } else {
+                state.clock_ms = until
+                state.block_until = .None
+            }
+        }
+        if skip_run {
+            rindex += 1
+        } else {
+            let fail_reason: Option<str> = .None
+            let run_done = false
+            let active_flag = true
+            while active_flag {
+                if steps >= c.limits.max_steps_per_tick || dispatched >= c.limits.max_intents_per_tick {
+                    exhausted = true
+                    break
+                }
+                if state.frames.len() == 0 {
+                    run_done = true
+                    break
+                }
+                let fi = state.frames.len() - 1
+                let frame = state.frames[fi].clone()
+                let frame_macro = frame.macro_id.clone()
+                let def = match c.macros.lookup_str(frame_macro) {
+                    .Some(d) => d,
+                    .None => { fail_reason = .Some("missing macro"); break }
+                }
+                if frame.pc >= def.steps.len() {
+                    if state.frames.len() <= 1 {
+                        run_done = true
+                        break
+                    }
+                    let _ = try { std.Vec.pop(mut state.frames)?; true } catch { _ => false }
+                } else {
+                    let step = def.steps[frame.pc].clone()
+                    state.frames[fi].pc = frame.pc + 1
+                    steps += 1
+                    match step {
+                        .Wait { ms } => {
+                            match checked_add_u64(state.clock_ms, ms) {
+                                .Some(until) => state.block_until = .Some(until)
+                                .None => fail_reason = .Some("timestamp overflow")
+                            }
+                            break
+                        }
+                        .Goto { step: target } => {
+                            if target > def.steps.len() {
+                                fail_reason = .Some("step out of bounds")
+                                break
+                            }
+                            state.frames[fi].pc = target
+                        }
+                        .BranchIf { condition, step: target } => {
+                            if condition.evaluate(context.flags.clone()) {
+                                if target > def.steps.len() {
+                                    fail_reason = .Some("step out of bounds")
+                                    break
+                                }
+                                state.frames[fi].pc = target
+                            }
+                        }
+                        .Call { macro_id: callee } => {
+                            if state.frames.len() >= c.limits.max_call_depth {
+                                fail_reason = .Some("call depth exceeded")
+                                break
+                            }
+                            if !c.macros.contains_str(callee) {
+                                fail_reason = .Some("missing macro")
+                                break
+                            }
+                            state.frames.push(Frame { macro_id: callee.clone(), pc: 0 })
+                        }
+                        .Act { kind, target, delay_ms } => {
+                            let resolved = match target.resolve(context.clone()) {
+                                .Some(value) => value,
+                                .None => {
+                                    fail_reason = .Some("unresolved target")
+                                    break
+                                }
+                            }
+                            let action = match kind.compile(resolved) {
+                                .Some(value) => value,
+                                .None => {
+                                    fail_reason = .Some("unresolved target")
+                                    break
+                                }
+                            }
+                            if delay_ms == 0 {
+                                let seq = c.next_sequence
+                                c.next_sequence += 1
+                                dispatched += 1
+                                intents_out.push(DispatchedIntent {
+                                    run: RunId { value: state.id }
+                                    macro_id: state.root_macro.clone()
+                                    sequence: seq
+                                    intent: Intent.discrete(action, resolved, state.clock_ms)
+                                })
+                                if dispatched >= c.limits.max_intents_per_tick {
+                                    exhausted = true
+                                    break
+                                }
+                            } else {
+                                let due_ms = match checked_add_u64(state.clock_ms, delay_ms) {
+                                    .Some(value) => value,
+                                    .None => {
+                                        fail_reason = .Some("timestamp overflow")
+                                        break
+                                    }
+                                }
+                                if c.pending.len() >= MAX_PENDING_CONTROLLER_ACTIONS {
+                                    fail_reason = .Some("pending full")
+                                    break
+                                }
+                                let seq = c.next_sequence
+                                c.next_sequence += 1
+                                c.pending.push(PendingControllerAction {
+                                    run_id: state.id
+                                    macro_id: frame_macro.clone()
+                                    due_ms
+                                    action
+                                    target: resolved
+                                    seq
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            if fail_reason is .Some(reason) {
+                finished.push(RunFinish { run: RunId { value: state.id }, outcome: .Failed { reason } })
+                let _ = try { std.Vec.remove(mut c.runs, rindex)?; true } catch { _ => false }
+            } else if run_done {
+                finished.push(RunFinish { run: RunId { value: state.id }, outcome: .Completed })
+                let _ = try { std.Vec.remove(mut c.runs, rindex)?; true } catch { _ => false }
+            } else {
+                c.runs[rindex] = state.clone()
+                if !exhausted { rindex += 1 }
+            }
+        }
+    }
+
+    ControllerPoll {
+        intents: intents_out
+        finished
+        deferred_actions: deferred
+        steps_executed: steps
+    }
+}
+
+/// Cancels one run and every delayed action it armed.
+pub fn MacroController.cancel_run(mut c: MacroController, run_id: u64) -> bool {
+    let cancelled = false
+    let ri: u64 = 0
+    while ri < c.runs.len() {
+        if c.runs[ri].id == run_id {
+            let _ = try { std.Vec.remove(mut c.runs, ri)?; true } catch { _ => false }
+            cancelled = true
+        } else {
+            ri += 1
+        }
+    }
+    let kept: Vec<PendingControllerAction> = []
+    let i: u64 = 0
+    while i < c.pending.len() {
+        if c.pending[i].run_id == run_id {
+            cancelled = true
+        } else {
+            kept.push(c.pending[i].clone())
+        }
+        i += 1
+    }
+    c.pending = kept
+    cancelled
+}
+
+/// Revokes a macro: removes it, cancels runs using it, and drops its pending steps.
+pub fn MacroController.revoke_macro(mut c: MacroController, macro_id: str) -> u64 {
+    let _ = c.macros.remove(macro_id.clone())
+    let cancelled_ids: Vec<u64> = []
+    let kept_runs: Vec<ActiveRun> = []
+    let i: u64 = 0
+    while i < c.runs.len() {
+        let run = c.runs[i].clone()
+        let uses = run.root_macro == macro_id
+        let fi: u64 = 0
+        while fi < run.frames.len() {
+            if run.frames[fi].macro_id == macro_id { uses = true }
+            fi += 1
+        }
+        if uses {
+            cancelled_ids.push(run.id)
+        } else {
+            kept_runs.push(run)
+        }
+        i += 1
+    }
+    let cancelled = cancelled_ids.len()
+    c.runs = kept_runs
+    let kept_pending: Vec<PendingControllerAction> = []
+    let pj: u64 = 0
+    while pj < c.pending.len() {
+        let p = c.pending[pj].clone()
+        let drop = p.macro_id == macro_id
+        let ki: u64 = 0
+        while ki < cancelled_ids.len() {
+            if p.run_id == cancelled_ids[ki] { drop = true }
+            ki += 1
+        }
+        if !drop { kept_pending.push(p) }
+        pj += 1
+    }
+    c.pending = kept_pending
+    cancelled
+}
+
+/// Cancels every active run and delayed action.
+pub fn MacroController.disarm(mut c: MacroController) -> u64 {
+    let count = c.runs.len()
+    c.runs = []
+    c.pending = []
+    count
+}

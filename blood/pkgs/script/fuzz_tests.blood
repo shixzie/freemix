@@ -1,0 +1,175 @@
+namespace freemix.script
+
+priv const FT_CHARS: [u32; 27] = [
+    10, 9, 13, 32, 34, 92, 35, 48, 57, 97, 122, 65, 95,
+    43, 45, 42, 47, 37, 61, 60, 62, 33, 44, 40, 41, 1, 127,
+]
+
+priv const FT_MUTATION_CHARS: [u32; 18] = [
+    10, 32, 34, 92, 35, 48, 97, 122, 65, 95, 43, 45, 42,
+    47, 37, 61, 60, 62,
+]
+
+priv fn ft_limits() -> Limits {
+    Limits {
+        instructions: 400u32,
+        actions: 12u32,
+        variables: 16u32,
+        string_bytes: 64u32,
+        waits: 4u32,
+        wait_frames: 32u32,
+    }
+}
+
+priv fn ft_check_source(source: str, limits: Limits, salt: u64) needs { ScriptHost, ScriptHostControl, std.test.Asserts } {
+    ScriptHostControl.reset()
+    ScriptHostControl.configure((salt % 5u64).to_u32(), (salt % 4u64).to_u32())
+    match parse(source) {
+        .Err(failure) => {
+            assert failure.kind is FailureKind.Syntax
+            assert failure.at.line >= 1u32
+            assert failure.at.column >= 1u32
+            assert ScriptHostControl.actions().len() == 0u64
+        }
+        .Ok(program) => {
+            let report = run(program, limits)
+            assert report.instructions <= limits.instructions
+            assert report.actions <= limits.actions
+            assert !(report.failure.is_some() && report.suspension.is_some())
+            let refused = match report.failure {
+                .Some(failure) => {
+                    assert failure.at.line >= 1u32
+                    assert failure.at.column >= 1u32
+                    match failure.kind {
+                        .Syntax => assert false,
+                        .Runtime => {}
+                        .Refused => {}
+                        .Budget(budget) => {
+                            assert budget.token().len() > 0
+                        }
+                    }
+                    failure.kind is FailureKind.Refused
+                }
+                .None => false,
+            }
+            let recorded = ScriptHostControl.actions().len()
+            if refused {
+                assert recorded == report.actions.to_u64() + 1u64
+            } else {
+                assert recorded == report.actions.to_u64()
+            }
+            match report.suspension {
+                .Some(suspension) => {
+                    assert suspension.frames >= 1u32
+                    assert program.accepts(suspension.state, limits)
+                    match program.wait_at(suspension.state) {
+                        .Some(_) => {}
+                        .None => assert false,
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+priv fn ft_random_chars(mut t: std.Tape) -> str {
+    let out = ""
+    let n = t.uint_span(0u64, 80u64)
+    for _ in 0..n {
+        let code = FT_CHARS[t.pick(FT_CHARS.len())]
+        out.push_scalar(code)
+    }
+    out
+}
+
+priv fn ft_mutation_char(mut t: std.Tape) -> u32 {
+    FT_MUTATION_CHARS[t.pick(FT_MUTATION_CHARS.len())]
+}
+
+priv fn ft_mutate(mut t: std.Tape, source: str) -> str {
+    let current = source.clone()
+    let count = t.uint_span(0u64, 4u64)
+    for _ in 0..count {
+        let len = current.len()
+        let pos = if len == 0u64 { 0u64 } else { t.uint_span(0u64, len) }
+        let op = t.pick(3u64)
+        let next = ""
+        if op == 0u64 {
+            if pos < len {
+                next.push(current[0u64..pos])
+                next.push(current[pos + 1u64..len])
+            } else {
+                next.push(current)
+            }
+        } else if op == 1u64 {
+            next.push(current[0u64..pos])
+            next.push_scalar(ft_mutation_char(mut t))
+            next.push(current[pos..len])
+        } else if pos < len {
+            next.push(current[0u64..pos])
+            next.push_scalar(ft_mutation_char(mut t))
+            next.push(current[pos + 1u64..len])
+        } else {
+            next.push(current)
+        }
+        current = next
+    }
+    current
+}
+
+priv fn ft_base_script() -> str {
+    r#"let n = 3
+if program == 2
+  repeat n
+    title_text 1, 0, "cam " + n
+    wait 2
+  end
+else
+  while false
+    cut
+  end
+end
+transition fade, 10
+"#
+}
+
+test "fuzz arbitrary UTF-8 strings never trap: only typed failure or valid run" {
+    provide { ScriptHost.Memory } {
+        let limits = ft_limits()
+        for seed in 0..8u64 {
+            let tape = std.tape.fresh(0x5151_0001u64 + seed)
+            for i in 0..16u64 {
+                let raw = tape.utf8(96u64)
+                ft_check_source(raw, limits, seed * 16u64 + i)
+            }
+        }
+    }
+}
+
+test "fuzz curated random characters never trap: only typed failure or valid run" {
+    provide { ScriptHost.Memory } {
+        let limits = ft_limits()
+        for seed in 0..8u64 {
+            let tape = std.tape.fresh(0x5151_0002u64 + seed)
+            for i in 0..16u64 {
+                let raw = ft_random_chars(mut tape)
+                ft_check_source(raw, limits, seed * 16u64 + i)
+            }
+        }
+    }
+}
+
+test "fuzz mutated valid scripts never trap: only typed failure or valid run" {
+    provide { ScriptHost.Memory } {
+        let limits = ft_limits()
+        let base = ft_base_script()
+        for seed in 0..8u64 {
+            let tape = std.tape.fresh(0x5151_0003u64 + seed)
+            for i in 0..16u64 {
+                let mutated = ft_mutate(mut tape, base)
+                ft_check_source(mutated, limits, seed * 16u64 + i)
+            }
+        }
+    }
+}

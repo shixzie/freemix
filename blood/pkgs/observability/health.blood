@@ -1,0 +1,387 @@
+/// Component health, liveness/readiness, worst-of aggregation, and built-in
+/// subsystem checks (disk, render deadlines, audio, network ingest, recorder,
+/// source sync).
+namespace freemix.observability
+
+/// Component condition independent of liveness and readiness gates.
+///
+/// Severity lattice (least to most severe): Healthy < Unknown < Degraded <
+/// Unhealthy. Aggregation picks the worst component state.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ComponentHealth {
+    Healthy
+    Unknown
+    Degraded
+    Unhealthy
+}
+
+pub fn ComponentHealth.as_str(h: ComponentHealth) -> str {
+    match h {
+        ComponentHealth.Healthy => "healthy",
+        ComponentHealth.Unknown => "unknown",
+        ComponentHealth.Degraded => "degraded",
+        ComponentHealth.Unhealthy => "unhealthy",
+    }
+}
+
+pub fn ComponentHealth.severity_rank(h: ComponentHealth) -> u64 {
+    match h {
+        ComponentHealth.Healthy => 0,
+        ComponentHealth.Unknown => 1,
+        ComponentHealth.Degraded => 2,
+        ComponentHealth.Unhealthy => 3,
+    }
+}
+
+pub fn ComponentHealth.score(h: ComponentHealth) -> u64 {
+    match h {
+        ComponentHealth.Healthy => 100,
+        ComponentHealth.Unknown => 75,
+        ComponentHealth.Degraded => 50,
+        ComponentHealth.Unhealthy => 0,
+    }
+}
+
+/// Worst-of lattice join.
+pub fn ComponentHealth.worst(a: ComponentHealth, b: ComponentHealth) -> ComponentHealth {
+    if ComponentHealth.severity_rank(a) >= ComponentHealth.severity_rank(b) { a } else { b }
+}
+
+pub fn ComponentHealth.from_str(value: str) -> Option<ComponentHealth> {
+    if value == "healthy" { Option.Some(ComponentHealth.Healthy) }
+    else if value == "unknown" { Option.Some(ComponentHealth.Unknown) }
+    else if value == "degraded" { Option.Some(ComponentHealth.Degraded) }
+    else if value == "unhealthy" { Option.Some(ComponentHealth.Unhealthy) }
+    else { Option.None }
+}
+
+/// Latest health observation for one named component.
+@derive(Eq, Show, std.Json)
+pub struct HealthCheck {
+    pub component: str,
+    pub live: bool,
+    pub ready: bool,
+    pub health: ComponentHealth,
+    pub detail: Option<str>,
+}
+
+pub fn HealthCheck.new(
+    component: str,
+    live: bool,
+    ready: bool,
+    health: ComponentHealth,
+) -> HealthCheck {
+    HealthCheck {
+        component: component.clone(),
+        live: live,
+        ready: ready,
+        health: health,
+        detail: Option.None,
+    }
+}
+
+pub fn HealthCheck.with_detail(c: HealthCheck, detail: str) -> HealthCheck {
+    HealthCheck {
+        component: c.component.clone(),
+        live: c.live,
+        ready: c.ready,
+        health: c.health,
+        detail: Option.Some(detail.clone()),
+    }
+}
+
+/// Per-state counts for a health report.
+@derive(Copy, Eq, Show, std.Json)
+pub struct HealthCounts {
+    pub total: u64,
+    pub healthy: u64,
+    pub unknown: u64,
+    pub degraded: u64,
+    pub unhealthy: u64,
+}
+
+/// Process-level aggregation of all registered checks.
+@derive(Eq, Show, std.Json)
+pub struct HealthAggregate {
+    pub live: bool,
+    pub ready: bool,
+    pub degraded: bool,
+    pub health: ComponentHealth,
+    pub health_score: u64,
+    pub counts: HealthCounts,
+    pub failing_components: Vec<str>,
+}
+
+/// One stored health entry: the original lookup key plus the redacted check.
+@derive(Eq, Show, std.Json)
+pub struct HealthEntry {
+    pub key: str,
+    pub check: HealthCheck,
+}
+
+/// Explicitly owned latest-value registry, deterministically ordered by name.
+///
+/// Checks are keyed by the caller's original component name so `get` and
+/// `remove` work with the same name passed to `update`. The stored check (and
+/// therefore everything `iter`, `aggregate`, and support bundles expose) has
+/// its component name and detail redacted.
+pub struct HealthRegistry {
+    pub entries: Vec<HealthEntry>,
+    pub dropped: u64,
+}
+
+pub const MAX_HEALTH_COMPONENTS: u64 = 1_024
+
+pub fn HealthRegistry.new() -> HealthRegistry {
+    HealthRegistry { entries: Vec.new(), dropped: 0 }
+}
+
+pub fn HealthRegistry.with_redactor(redactor: Redactor) -> HealthRegistry {
+    let _ = redactor
+    HealthRegistry.new()
+}
+
+priv fn compare_health_entry(a: HealthEntry, b: HealthEntry) -> std.Ordering {
+    std.text.cmp(a.key, b.key)
+}
+
+/// Inserts or replaces a component's latest observation. Returns the previous
+/// check when replacing; a new component over `MAX_HEALTH_COMPONENTS` is
+/// dropped and counted.
+pub fn HealthRegistry.update(mut r: HealthRegistry, check: HealthCheck) -> Option<HealthCheck> {
+    let redactor = Redactor.new()
+    let key = check.component.clone()
+    let stored = HealthCheck {
+        component: redactor.redact(key.clone()),
+        live: check.live,
+        ready: check.ready,
+        health: check.health,
+        detail: match check.detail.clone() {
+            Option.Some(d) => Option.Some(redactor.redact(d)),
+            Option.None => Option.None,
+        },
+    }
+    let i: u64 = 0
+    while i < r.entries.len() {
+        if r.entries[i].key == key {
+            let old = r.entries[i].check.clone()
+            r.entries[i] = HealthEntry { key: key, check: stored }
+            return Option.Some(old)
+        }
+        i += 1
+    }
+    if r.entries.len() >= MAX_HEALTH_COMPONENTS {
+        r.dropped += 1
+        return Option.None
+    }
+    r.entries.push(HealthEntry { key: key, check: stored })
+    r.entries.sort_by(|a: HealthEntry, b: HealthEntry| -> std.Ordering {
+        compare_health_entry(a, b)
+    })
+    Option.None
+}
+
+/// Removes a component by the original name passed to `update`.
+pub fn HealthRegistry.remove(mut r: HealthRegistry, component: str) -> Option<HealthCheck> {
+    let i: u64 = 0
+    while i < r.entries.len() {
+        if r.entries[i].key == component {
+            let removed = r.entries[i].check.clone()
+            try { let _ = r.entries.remove(i)? } catch { std.NotFound { .. } => () }
+            return Option.Some(removed)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+/// Looks up a component by the original name passed to `update`.
+pub fn HealthRegistry.get(r: HealthRegistry, component: str) -> Option<HealthCheck> {
+    let i: u64 = 0
+    while i < r.entries.len() {
+        if r.entries[i].key == component { return Option.Some(r.entries[i].check.clone()) }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn HealthRegistry.dropped(r: HealthRegistry) -> u64 { r.dropped }
+
+pub fn HealthRegistry.len(r: HealthRegistry) -> u64 { r.entries.len() }
+
+pub fn HealthRegistry.is_empty(r: HealthRegistry) -> bool { r.entries.len() == 0 }
+
+/// Checks in ascending original component-name order.
+pub fn HealthRegistry.checks(r: HealthRegistry) -> Vec<HealthCheck> {
+    let out: Vec<HealthCheck> = Vec.with_capacity(r.entries.len())
+    let i: u64 = 0
+    while i < r.entries.len() {
+        out.push(r.entries[i].check.clone())
+        i += 1
+    }
+    out
+}
+
+pub fn HealthRegistry.aggregate(r: HealthRegistry) -> HealthAggregate {
+    let live = true
+    let all_ready = true
+    let health = ComponentHealth.Healthy
+    let healthy: u64 = 0
+    let unknown: u64 = 0
+    let degraded: u64 = 0
+    let unhealthy: u64 = 0
+    let failing: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < r.entries.len() {
+        let check = r.entries[i].check.clone()
+        if !check.live { live = false }
+        if !check.ready { all_ready = false }
+        health = ComponentHealth.worst(health, check.health)
+        match check.health {
+            ComponentHealth.Healthy => healthy += 1,
+            ComponentHealth.Unknown => unknown += 1,
+            ComponentHealth.Degraded => degraded += 1,
+            ComponentHealth.Unhealthy => unhealthy += 1,
+        }
+        if !check.live || !check.ready || check.health != ComponentHealth.Healthy {
+            failing.push(check.component.clone())
+        }
+        i += 1
+    }
+    if r.dropped > 0 {
+        health = ComponentHealth.worst(health, ComponentHealth.Degraded)
+    }
+    if !live {
+        health = ComponentHealth.worst(health, ComponentHealth.Unhealthy)
+    }
+    let ready = live && all_ready && r.dropped == 0 && health != ComponentHealth.Unhealthy
+    let degraded_flag = health == ComponentHealth.Degraded
+    HealthAggregate {
+        live: live,
+        ready: ready,
+        degraded: degraded_flag,
+        health: health,
+        health_score: ComponentHealth.score(health),
+        counts: HealthCounts {
+            total: r.entries.len(),
+            healthy: healthy,
+            unknown: unknown,
+            degraded: degraded,
+            unhealthy: unhealthy,
+        },
+        failing_components: failing,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in subsystem checks
+// ---------------------------------------------------------------------------
+
+pub fn permille(part: u64, total: u64) -> u64 {
+    if total == 0 { return 0 }
+    if part > std.u64.MAX / 1_000 { return 1_000 }
+    part * 1_000 / total
+}
+
+/// Disk free-space check. Unhealthy below `minimum_bytes`, Degraded below twice
+/// that watermark.
+pub fn check_disk_free(free_bytes: u64, minimum_bytes: u64) -> HealthCheck {
+    let health = if free_bytes < minimum_bytes {
+        ComponentHealth.Unhealthy
+    } else {
+        let double = if minimum_bytes > std.u64.MAX / 2 { std.u64.MAX } else { minimum_bytes * 2 }
+        if free_bytes < double { ComponentHealth.Degraded } else { ComponentHealth.Healthy }
+    }
+    let ready = health != ComponentHealth.Unhealthy
+    let detail = "free_bytes=${free_bytes} minimum_bytes=${minimum_bytes}"
+    HealthCheck.new("disk", true, ready, health).with_detail(detail)
+}
+
+/// GPU/render deadline miss check. `permille` is the late-frame share in
+/// thousandths (0..=1000).
+pub fn check_render_deadlines(
+    total_frames: u64,
+    late_frames: u64,
+    warn_permille: u64,
+    fail_permille: u64,
+) -> HealthCheck {
+    if total_frames == 0 {
+        return HealthCheck.new("render", true, true, ComponentHealth.Unknown)
+            .with_detail("no frames measured")
+    }
+    let share = permille(late_frames, total_frames)
+    let health = if share >= fail_permille {
+        ComponentHealth.Unhealthy
+    } else if share >= warn_permille {
+        ComponentHealth.Degraded
+    } else {
+        ComponentHealth.Healthy
+    }
+    let detail = "late_permille=${share} total_frames=${total_frames}"
+    HealthCheck.new("render", true, health != ComponentHealth.Unhealthy, health).with_detail(detail)
+}
+
+/// Audio underrun check.
+pub fn check_audio_underruns(underruns: u64, warn_underruns: u64, fail_underruns: u64) -> HealthCheck {
+    let health = if underruns >= fail_underruns {
+        ComponentHealth.Unhealthy
+    } else if underruns >= warn_underruns {
+        ComponentHealth.Degraded
+    } else {
+        ComponentHealth.Healthy
+    }
+    let detail = "underruns=${underruns}"
+    HealthCheck.new("audio", true, health != ComponentHealth.Unhealthy, health).with_detail(detail)
+}
+
+/// Network ingest bitrate and loss check (`loss_ppm` is parts per million).
+pub fn check_network_ingest(
+    bitrate_bps: u64,
+    min_bitrate_bps: u64,
+    loss_ppm: u64,
+    max_loss_ppm: u64,
+) -> HealthCheck {
+    let health = ComponentHealth.Healthy
+    if min_bitrate_bps > 0 && bitrate_bps < min_bitrate_bps {
+        health = ComponentHealth.worst(health, ComponentHealth.Unhealthy)
+    } else if min_bitrate_bps > 0 && bitrate_bps < min_bitrate_bps + min_bitrate_bps / 4 {
+        health = ComponentHealth.worst(health, ComponentHealth.Degraded)
+    }
+    if max_loss_ppm > 0 && loss_ppm > max_loss_ppm {
+        health = ComponentHealth.worst(health, ComponentHealth.Degraded)
+    }
+    let detail = "bitrate_bps=${bitrate_bps} loss_ppm=${loss_ppm}"
+    HealthCheck.new("network", true, health != ComponentHealth.Unhealthy, health).with_detail(detail)
+}
+
+/// Recorder state vocabulary.
+@derive(Copy, Eq, Show, std.Json)
+pub enum RecorderStatus {
+    Idle
+    Recording
+    Failed
+    Unknown
+}
+
+/// Recorder status check.
+pub fn check_recorder(status: RecorderStatus) -> HealthCheck {
+    match status {
+        RecorderStatus.Idle => HealthCheck.new("recorder", true, true, ComponentHealth.Healthy).with_detail("idle"),
+        RecorderStatus.Recording => HealthCheck.new("recorder", true, true, ComponentHealth.Healthy).with_detail("recording"),
+        RecorderStatus.Failed => HealthCheck.new("recorder", true, false, ComponentHealth.Unhealthy).with_detail("recorder failed"),
+        RecorderStatus.Unknown => HealthCheck.new("recorder", true, true, ComponentHealth.Unknown).with_detail("state unknown"),
+    }
+}
+
+/// Source clock-sync drift check.
+pub fn check_source_sync(drift_ms: u64, warn_ms: u64, fail_ms: u64) -> HealthCheck {
+    let health = if drift_ms >= fail_ms {
+        ComponentHealth.Unhealthy
+    } else if drift_ms >= warn_ms {
+        ComponentHealth.Degraded
+    } else {
+        ComponentHealth.Healthy
+    }
+    let detail = "drift_ms=${drift_ms}"
+    HealthCheck.new("source_sync", true, health != ComponentHealth.Unhealthy, health).with_detail(detail)
+}

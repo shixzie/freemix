@@ -1,0 +1,280 @@
+namespace freemix.playback
+
+/// Stable identity of one playback clip.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ClipId { pub value: u64 }
+pub fn ClipId.new(value: u64) -> ClipId { ClipId { value } }
+pub fn ClipId.get(id: ClipId) -> u64 { id.value }
+
+/// Stable identity of one playlist entry.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct PlaylistEntryId { pub value: u64 }
+pub fn PlaylistEntryId.new(value: u64) -> PlaylistEntryId { PlaylistEntryId { value } }
+pub fn PlaylistEntryId.get(id: PlaylistEntryId) -> u64 { id.value }
+
+/// Stable identity of a programmed GO command.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct GoId { pub value: u64 }
+pub fn GoId.new(value: u64) -> GoId { GoId { value } }
+pub fn GoId.get(id: GoId) -> u64 { id.value }
+
+/// Stable identity of one media-list item.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ListItemId { pub value: u64 }
+pub fn ListItemId.new(value: u64) -> ListItemId { ListItemId { value } }
+pub fn ListItemId.get(id: ListItemId) -> u64 { id.value }
+
+/// Stable identity of one slideshow slide.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct SlideId { pub value: u64 }
+pub fn SlideId.new(value: u64) -> SlideId { SlideId { value } }
+pub fn SlideId.get(id: SlideId) -> u64 { id.value }
+
+/// Zero-based frame index within a clip.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct FrameIndex { pub value: u64 }
+pub fn FrameIndex.new(value: u64) -> FrameIndex { FrameIndex { value } }
+pub fn FrameIndex.get(frame: FrameIndex) -> u64 { frame.value }
+
+/// Scheduler-independent output-frame coordinate.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ScheduleCoordinate { pub value: u64 }
+pub fn ScheduleCoordinate.new(value: u64) -> ScheduleCoordinate { ScheduleCoordinate { value } }
+pub fn ScheduleCoordinate.get(c: ScheduleCoordinate) -> u64 { c.value }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Speed { Pause, Forward1x, Forward2x, Reverse1x, Reverse2x }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SpeedDirection { Forward, Reverse }
+
+pub fn Speed.direction(s: Speed) -> Option<SpeedDirection> {
+    match s {
+        .Pause => .None,
+        .Forward1x | .Forward2x => .Some(.Forward),
+        .Reverse1x | .Reverse2x => .Some(.Reverse),
+    }
+}
+
+pub fn Speed.frame_step(s: Speed) -> u64 {
+    match s {
+        .Pause => 0,
+        .Forward1x | .Reverse1x => 1,
+        .Forward2x | .Reverse2x => 2,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TransportState { Stopped, Playing, Paused, Ended }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum EndBehavior { Hold, Stop }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Marks { pub mark_in: FrameIndex, pub mark_out: FrameIndex }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MarkError { Reversed { mark_in: FrameIndex, mark_out: FrameIndex } }
+
+pub fn Marks.new(mark_in: FrameIndex, mark_out: FrameIndex) -> Marks fails { MarkError } {
+    if mark_in > mark_out {
+        fail MarkError.Reversed { mark_in, mark_out }
+    }
+    Marks { mark_in, mark_out }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum PlaybackError {
+    InvalidMarks { error: MarkError }
+    MarkOutOfRange { mark_out: FrameIndex, frame_count: u64 }
+    SeekOutsideMarks { requested: FrameIndex, marks: Marks }
+    MissingFrame { clip: ClipId, frame: FrameIndex }
+    MissingCodec { clip: ClipId }
+    EmptyClip
+    InvalidTrim { in_frame: u64, out_frame: u64 }
+    TrimBeyondSource { out_frame: u64, frames: u64 }
+    SeekOutOfRange { requested: u64, start: u64, end: u64 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PlaybackFrame {
+    pub clip_id: ClipId,
+    pub index: FrameIndex,
+    pub value: u8,
+    pub ended: bool,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClipError { Empty }
+
+@derive(Eq, Show, std.Json)
+pub enum LibraryError {
+    DuplicateClip { clip: ClipId }
+    MissingClip { clip: ClipId }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum CodecError {
+    Unavailable
+    OpenFailed { reason: str }
+    DecodeFailed { frame: FrameIndex, reason: str }
+}
+
+// ---------------------------------------------------------------------------
+// Rational playback rate and duration helpers
+// ---------------------------------------------------------------------------
+
+pub const MIN_PLAYBACK_RATE_NUM: u64 = 1
+pub const MIN_PLAYBACK_RATE_DEN: u64 = 4
+pub const MAX_PLAYBACK_RATE_NUM: u64 = 4
+pub const MAX_PLAYBACK_RATE_DEN: u64 = 1
+pub const MAX_PLAYBACK_RATE_DENOMINATOR: u64 = 10_000
+
+pub fn gcd_u64(a: u64, b: u64) -> u64 {
+    loop (x: u64 = a, y: u64 = b) {
+        if y == 0 { break x }
+        continue(y, x % y)
+    }
+}
+
+/// A forward playback rate in 0.25..=4 held as a reduced fraction.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct PlaybackRate { pub numerator: u64, pub denominator: u64 }
+
+pub fn PlaybackRate.normal() -> PlaybackRate { PlaybackRate { numerator: 1, denominator: 1 } }
+
+pub fn PlaybackRate.new(numerator: u64, denominator: u64) -> PlaybackRate fails { MediaControlError } {
+    if numerator == 0 || denominator == 0 {
+        fail MediaControlError.RateOutOfRange { numerator, denominator }
+    }
+    let divisor = gcd_u64(numerator, denominator)
+    let n = numerator / divisor
+    let d = denominator / divisor
+    if n * MIN_PLAYBACK_RATE_DEN < MIN_PLAYBACK_RATE_NUM * d
+        || n * MAX_PLAYBACK_RATE_DEN > MAX_PLAYBACK_RATE_NUM * d
+        || d > MAX_PLAYBACK_RATE_DENOMINATOR
+    {
+        fail MediaControlError.RateOutOfRange { numerator, denominator }
+    }
+    PlaybackRate { numerator: n, denominator: d }
+}
+
+pub fn PlaybackRate.from_basis_points(bp: u64) -> PlaybackRate fails { MediaControlError } {
+    PlaybackRate.new(bp, 10_000)?
+}
+
+pub fn PlaybackRate.is_normal(r: PlaybackRate) -> bool { r.numerator == r.denominator }
+
+/// Exact `floor(elapsed_ns * numerator / denominator)`, saturating on overflow.
+/// A validated rate keeps the remainder product below 2^32.
+pub fn PlaybackRate.scale_ns(r: PlaybackRate, elapsed_ns: u64) -> u64 {
+    let whole = elapsed_ns / r.denominator
+    let rem = elapsed_ns % r.denominator
+    let high = whole.saturating_mul(r.numerator)
+    let low = (rem * r.numerator) / r.denominator
+    high.saturating_add(low)
+}
+
+pub fn PlaybackRate.delta_ns(r: PlaybackRate, elapsed_ns: u64, reverse: bool) -> i64 {
+    let mag = r.scale_ns(elapsed_ns)
+    if mag > 9_223_372_036_854_775_807 {
+        if reverse { -9_223_372_036_854_775_807 } else { 9_223_372_036_854_775_807 }
+    } else if reverse {
+        0 - mag.to_i64()
+    } else {
+        mag.to_i64()
+    }
+}
+
+/// An exact, reduced non-negative rational number of seconds.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct RationalSeconds { pub numerator: u64, pub denominator: u64 }
+
+pub fn RationalSeconds.new(numerator: u64, denominator: u64) -> Option<RationalSeconds> {
+    if denominator == 0 { return .None }
+    let divisor = gcd_u64(numerator, denominator)
+    let d = if divisor == 0 { 1 } else { divisor }
+    Option.Some(RationalSeconds { numerator: numerator / d, denominator: denominator / d })
+}
+
+/// What happens when a clip playhead reaches its playable end.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MediaEndAction { Stop, HoldLastFrame, Loop, ClearToBlack, AutoAdvance }
+
+/// Audio behaviour while playing at a rate other than real time.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum AudioSpeedPolicy { Mute, Resample }
+
+/// Transport state for rational / nanosecond playback.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MediaState { Stopped, Playing, Paused, Waiting, Ended }
+
+@derive(Eq, Show, std.Json)
+pub struct AudioTrack {
+    pub stream_index: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub language: Option<str>,
+    pub title: Option<str>,
+    pub default: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaSourceConfig {
+    pub source_rate: freemix.types.FrameRate,
+    pub output_rate: freemix.types.FrameRate,
+    pub available_frames: u64,
+    pub complete: bool,
+    pub audio_tracks: Vec<AudioTrack>,
+    pub selected_audio: Option<u32>,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum MediaEvent {
+    Seeked { frame: FrameIndex }
+    EndTrigger { remaining_frames: u64 }
+    Ended { action: MediaEndAction }
+    Looped { count: u64 }
+    LiveEdgeReached { frame: FrameIndex }
+    LiveEdgeResumed { frame: FrameIndex }
+    SourceGrew { available_frames: u64 }
+    SourceCompleted { frames: u64 }
+    AudioTrackChanged { from: Option<u32>, to: Option<u32> }
+    RateChanged { numerator: u64, denominator: u64 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AudioPlan {
+    None
+    Silence { track: u32, output_samples: u32 }
+    Source { track: u32, start_sample: u64, end_sample: u64, output_samples: u32, resample: bool }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaTick {
+    pub output_tick: u64,
+    pub frame: Option<FrameIndex>,
+    pub repeated: bool,
+    pub dropped_frames: u64,
+    pub discontinuity: bool,
+    pub state: MediaState,
+    pub audio: AudioPlan,
+    pub events: Vec<MediaEvent>,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum MediaControlError {
+    RateOutOfRange { numerator: u64, denominator: u64 }
+    InvalidTrim { in_frame: u64, out_frame: u64 }
+    TrimBeyondSource { out_frame: u64, frames: u64 }
+    SeekOutOfRange { requested: u64, start: u64, end: u64 }
+    NothingPlayable
+    UnknownAudioTrack { index: u32 }
+    SourceTruncated { previous_frames: u64, frames: u64 }
+    CompletedSourceChanged { frames: u64, reported: u64 }
+    TimelineOverflow
+}
+
+pub const MIN_PLAYBACK_RATE: PlaybackRate = PlaybackRate { numerator: 1, denominator: 4 }
+pub const MAX_PLAYBACK_RATE: PlaybackRate = PlaybackRate { numerator: 4, denominator: 1 }
+pub const NORMAL_PLAYBACK_RATE: PlaybackRate = PlaybackRate { numerator: 1, denominator: 1 }

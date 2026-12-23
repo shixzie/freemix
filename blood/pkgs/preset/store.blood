@@ -1,0 +1,183 @@
+namespace freemix.preset
+
+/// Longest preset name used as a bundle file stem.
+pub const MAX_STORE_PRESET_NAME_BYTES: u64 = 128
+
+/// Validates and returns a preset name that is safe as a single path
+/// component. Rejects blank names, path separators, `..`, and control
+/// characters.
+pub fn sanitize_preset_name(name: str) -> str fails { PresetError } {
+    match preset_name_problem(name, MAX_STORE_PRESET_NAME_BYTES) {
+        .Some(problem) => fail PresetError.Invalid { message: problem }
+        .None => ()
+    }
+    if name == "." || name.contains("..") {
+        fail PresetError.Invalid { message: "preset name must not contain `..` or be `.`" }
+    }
+    let bytes = std.bytes.of_str(name)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '/' || b == '\\' || b == ':' {
+            fail PresetError.Invalid { message: "preset name must not contain path separators" }
+        }
+    }
+    name.clone()
+}
+
+pub fn preset_store_dir(root: str, kind: PresetKind) -> str {
+    join_path(join_path(root, "presets"), kind.store_dir())
+}
+
+pub fn preset_store_path(root: str, kind: PresetKind, name: str) -> str fails { PresetError } {
+    let stem = sanitize_preset_name(name)?
+    let dir = preset_store_dir(root, kind)
+    join_path(dir, "${stem}.json")
+}
+
+@derive(Eq, Ord, Show)
+pub struct StoredPresetInfo {
+    pub kind: PresetKind
+    pub name: str
+    pub file_name: str
+    pub path: str
+}
+
+priv fn fs_fail(error: std.sys.IoError) -> PresetError {
+    PresetError.Io { detail: std.text.show(error) }
+}
+
+/// Saves a named preset under `<root>/presets/<kind>/<name>.json` atomically.
+pub fn save_preset(root: str, kind: PresetKind, name: str, preset: DecodedPreset) -> str needs { std.sys.Fs } fails { PresetError } {
+    if preset_kind_of(preset) != kind {
+        fail PresetError.Invalid { message: "preset kind does not match its target directory" }
+    }
+    let path = preset_store_path(root, kind, name)?
+    let dir = preset_store_dir(root, kind)
+    let document = encode_preset_document(preset)?
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail fs_fail(e)
+    }
+    write_preset_text(path, document)?
+    path
+}
+
+/// Loads a named preset from `<root>/presets/<kind>/<name>.json`.
+pub fn load_preset(root: str, kind: PresetKind, name: str) -> DecodedPreset needs { std.sys.Fs } fails { PresetError } {
+    let path = preset_store_path(root, kind, name)?
+    let text = read_preset_text(path, kind.max_file_bytes())?
+    match kind {
+        .AnimationPreset => DecodedPreset.Animation { preset: decode_animation_preset_file(text)? }
+        .Grade => DecodedPreset.Grade { preset: decode_grade_preset_file(text)? }
+        .ShortcutSet => DecodedPreset.ShortcutSet { set: decode_shortcut_set_file(text)? }
+    }
+}
+
+pub fn save_grade_preset(root: str, name: str, preset: GradePresetFile) -> str needs { std.sys.Fs } fails { PresetError } {
+    save_preset(root, PresetKind.Grade, name, DecodedPreset.Grade { preset: preset.clone() })?
+}
+
+pub fn load_grade_preset(root: str, name: str) -> GradePresetFile needs { std.sys.Fs } fails { PresetError } {
+    match load_preset(root, PresetKind.Grade, name)? {
+        .Grade { preset } => preset
+        _ => fail PresetError.Invalid { message: "stored preset is not a grade" }
+    }
+}
+
+pub fn save_animation_preset(root: str, name: str, preset: AnimationPresetFile) -> str needs { std.sys.Fs } fails { PresetError } {
+    save_preset(root, PresetKind.AnimationPreset, name, DecodedPreset.Animation { preset: preset.clone() })?
+}
+
+pub fn load_animation_preset(root: str, name: str) -> AnimationPresetFile needs { std.sys.Fs } fails { PresetError } {
+    match load_preset(root, PresetKind.AnimationPreset, name)? {
+        .Animation { preset } => preset
+        _ => fail PresetError.Invalid { message: "stored preset is not an animation preset" }
+    }
+}
+
+pub fn save_shortcut_set(root: str, name: str, set: ShortcutSetFile) -> str needs { std.sys.Fs } fails { PresetError } {
+    save_preset(root, PresetKind.ShortcutSet, name, DecodedPreset.ShortcutSet { set: set.clone() })?
+}
+
+pub fn load_shortcut_set(root: str, name: str) -> ShortcutSetFile needs { std.sys.Fs } fails { PresetError } {
+    match load_preset(root, PresetKind.ShortcutSet, name)? {
+        .ShortcutSet { set } => set
+        _ => fail PresetError.Invalid { message: "stored preset is not a shortcut set" }
+    }
+}
+
+/// Whether a preset file exists at the sanitized bundle path.
+pub fn preset_exists(root: str, kind: PresetKind, name: str) -> bool needs { std.sys.Fs } fails { PresetError } {
+    let path = preset_store_path(root, kind, name)?
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail fs_fail(e)
+    }
+}
+
+pub fn remove_preset(root: str, kind: PresetKind, name: str) needs { std.sys.Fs } fails { PresetError } {
+    let path = preset_store_path(root, kind, name)?
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        e => fail fs_fail(e)
+    }
+}
+
+/// Lists `.json` presets in one kind's directory, sorted by name.
+pub fn list_presets(root: str, kind: PresetKind) -> Vec<StoredPresetInfo> needs { std.sys.Fs } fails { PresetError } {
+    let out: Vec<StoredPresetInfo> = Vec.new()
+    let dir = preset_store_dir(root, kind)
+    let dir_exists = try {
+        std.sys.Fs.exists(dir)?
+    } catch {
+        e => fail fs_fail(e)
+    }
+    if !dir_exists {
+        return out
+    }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => fail fs_fail(e)
+    }
+    for entry in entries {
+        if !(entry.kind is std.sys.FileKind.File) {
+            continue
+        }
+        let file_name = entry.name.clone()
+        if !file_name.ends_with(".json") || file_name.len() <= 5 {
+            continue
+        }
+        let name = file_name[0..file_name.len() - 5].clone()
+        let safe = try {
+            let valid = sanitize_preset_name(name)?
+            valid
+        } catch {
+            _ => continue
+        }
+        let safe_name = safe
+        let path = join_path(dir, file_name.clone())
+        out.push(StoredPresetInfo { kind, name: safe_name, file_name, path })
+    }
+    out.sort()
+    out
+}
+
+/// Lists every stored preset across all three kinds, sorted by kind then name.
+pub fn list_all_presets(root: str) -> Vec<StoredPresetInfo> needs { std.sys.Fs } fails { PresetError } {
+    let out: Vec<StoredPresetInfo> = Vec.new()
+    for item in list_presets(root, PresetKind.AnimationPreset)? {
+        out.push(item.clone())
+    }
+    for item in list_presets(root, PresetKind.Grade)? {
+        out.push(item.clone())
+    }
+    for item in list_presets(root, PresetKind.ShortcutSet)? {
+        out.push(item.clone())
+    }
+    out.sort()
+    out
+}

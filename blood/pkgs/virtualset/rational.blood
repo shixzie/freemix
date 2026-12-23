@@ -1,0 +1,231 @@
+namespace freemix.virtualset
+
+// Exact, always-reduced rational arithmetic on i64 with checked operations.
+// Rational::cmp avoids cross-multiplication overflow by comparing integer
+// parts and then continued-fraction expansions, matching rational.rs.
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct Rational {
+    priv numer: i64
+    priv denom: i64
+}
+
+pub const Rational.ZERO: Rational = Rational { numer: 0, denom: 1 }
+pub const Rational.ONE: Rational = Rational { numer: 1, denom: 1 }
+
+priv fn abs_to_u64(n: i64) -> u64 {
+    if n >= 0 {
+        n.to_u64()
+    } else {
+        (0 - (n + 1)).to_u64() + 1
+    }
+}
+
+priv fn gcd_u64(left: u64, right: u64) -> u64 {
+    let a = left
+    let b = right
+    while b != 0 {
+        let remainder = a % b
+        a = b
+        b = remainder
+    }
+    if a == 0 { 1 } else { a }
+}
+
+priv fn add_i64(a: i64, b: i64) -> i64 fails { PlanError } {
+    let s = a.wrapping_add(b)
+    if (a >= 0) == (b >= 0) && (s >= 0) != (a >= 0) {
+        fail PlanError.ArithmeticOverflow
+    }
+    s
+}
+
+priv fn sub_i64(a: i64, b: i64) -> i64 fails { PlanError } {
+    let s = a.wrapping_sub(b)
+    if (a >= 0) != (b >= 0) && (s >= 0) != (a >= 0) {
+        fail PlanError.ArithmeticOverflow
+    }
+    s
+}
+
+priv fn neg_i64(a: i64) -> i64 fails { PlanError } {
+    if a == std.i64.MIN {
+        fail PlanError.ArithmeticOverflow
+    }
+    -a
+}
+
+priv fn mul_i64(a: i64, b: i64) -> i64 fails { PlanError } {
+    if a == -1 {
+        return neg_i64(b)?
+    }
+    let p = a.wrapping_mul(b)
+    if a != 0 && p / a != b {
+        fail PlanError.ArithmeticOverflow
+    }
+    p
+}
+
+pub fn Rational.new(numer: i64, denom: i64) -> Rational fails { PlanError } {
+    if denom == 0 {
+        fail PlanError.ZeroDenominator
+    }
+    let n = numer
+    let d = denom
+    if d < 0 {
+        n = neg_i64(n)?
+        d = neg_i64(d)?
+    }
+    let divisor = gcd_u64(abs_to_u64(n), d.to_u64())
+    let g = divisor.to_i64()
+    Rational { numer: n / g, denom: d / g }
+}
+
+pub fn Rational.integer(value: i64) -> Rational {
+    Rational { numer: value, denom: 1 }
+}
+
+/// `value / 1000`, the crate's integer control-point unit.
+pub fn Rational.permille(value: i64) -> Rational {
+    let g = gcd_u64(abs_to_u64(value), 1000)
+    let gi = g.to_i64()
+    Rational { numer: value / gi, denom: 1000 / gi }
+}
+
+pub fn Rational.numer(r: Rational) -> i64 { r.numer }
+pub fn Rational.denom(r: Rational) -> i64 { r.denom }
+
+pub fn Rational.text(r: Rational) -> str {
+    if r.denom == 1 { "${r.numer}" } else { "${r.numer}/${r.denom}" }
+}
+
+pub fn Rational.checked_add(a: Rational, b: Rational) -> Rational fails { PlanError } {
+    let left = mul_i64(a.numer, b.denom)?
+    let right = mul_i64(b.numer, a.denom)?
+    Rational.new(add_i64(left, right)?, mul_i64(a.denom, b.denom)?)?
+}
+
+pub fn Rational.checked_sub(a: Rational, b: Rational) -> Rational fails { PlanError } {
+    a.checked_add(b.checked_neg()?)?
+}
+
+pub fn Rational.checked_mul(a: Rational, b: Rational) -> Rational fails { PlanError } {
+    Rational.new(mul_i64(a.numer, b.numer)?, mul_i64(a.denom, b.denom)?)?
+}
+
+pub fn Rational.checked_div(a: Rational, b: Rational) -> Rational fails { PlanError } {
+    if b.numer == 0 {
+        fail PlanError.ZeroDenominator
+    }
+    Rational.new(mul_i64(a.numer, b.denom)?, mul_i64(a.denom, b.numer)?)?
+}
+
+pub fn Rational.checked_neg(a: Rational) -> Rational fails { PlanError } {
+    Rational { numer: neg_i64(a.numer)?, denom: a.denom }
+}
+
+/// Largest integer not greater than the value.
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+priv fn rem_euclid(a: i64, b: i64) -> i64 {
+    a - floor_div(a, b) * b
+}
+
+pub fn Rational.floor(r: Rational) -> i64 {
+    floor_div(r.numer, r.denom)
+}
+
+/// Nearest integer, with exact halves rounded toward positive infinity.
+pub fn Rational.round_half_up(r: Rational) -> i64 {
+    let quotient = floor_div(r.numer, r.denom)
+    let remainder = rem_euclid(r.numer, r.denom)
+    if remainder != 0 && remainder >= r.denom - remainder {
+        quotient + 1
+    } else {
+        quotient
+    }
+}
+
+/// Rounds onto the grid `k / denom` using `round_half_up`.
+pub fn Rational.quantize(r: Rational, denom: i64) -> Rational fails { PlanError } {
+    if denom == 0 {
+        fail PlanError.ZeroDenominator
+    }
+    let scaled = r.checked_mul(Rational.new(denom, 1)?)?
+    Rational.new(scaled.round_half_up(), denom)?
+}
+
+pub fn Rational.clamp_to(r: Rational, min: Rational, max: Rational) -> Rational {
+    if r < min { min } else if r > max { max } else { r }
+}
+
+priv fn compare_fractions(
+    ln_in: i64,
+    ld_in: i64,
+    rn_in: i64,
+    rd_in: i64,
+) -> Ordering {
+    let ln = ln_in
+    let ld = ld_in
+    let rn = rn_in
+    let rd = rd_in
+    let reversed = false
+    loop {
+        let left_zero = ln == 0
+        let right_zero = rn == 0
+        if left_zero || right_zero {
+            let order: Ordering = if left_zero && right_zero {
+                .Equal
+            } else if left_zero {
+                .Less
+            } else {
+                .Greater
+            }
+            return if reversed { order.reverse() } else { order }
+        }
+        let lw = ld / ln
+        let rw = rd / rn
+        if lw == rw {
+            let next_ln = ld % ln
+            let next_ld = ln
+            let next_rn = rd % rn
+            let next_rd = rn
+            ln = next_ln
+            ld = next_ld
+            rn = next_rn
+            rd = next_rd
+            reversed = !reversed
+        } else {
+            let order: Ordering = if lw < rw { .Greater } else { .Less }
+            return if reversed { order.reverse() } else { order }
+        }
+    }
+}
+
+impl std.Ord for Rational {
+    fn cmp(a: Rational, b: Rational) -> Ordering {
+        let fa = a.floor()
+        let fb = b.floor()
+        if fa < fb {
+            return .Less
+        }
+        if fa > fb {
+            return .Greater
+        }
+        compare_fractions(
+            rem_euclid(a.numer, a.denom),
+            a.denom,
+            rem_euclid(b.numer, b.denom),
+            b.denom,
+        )
+    }
+
+    fn unordered(r: Rational) -> bool {
+        let _ = r
+        false
+    }
+}

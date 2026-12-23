@@ -1,0 +1,227 @@
+namespace freemix.client
+
+/// Default number of recent completed command statuses retained locally.
+pub const DEFAULT_COMPLETED_COMMAND_CAPACITY: u64 = 256
+/// Largest accepted completed-command history bound.
+pub const MAX_COMPLETED_COMMAND_CAPACITY: u64 = 65_536
+/// Default bounded outbound frame queue capacity.
+pub const DEFAULT_OUTBOUND_CAPACITY: u64 = 256
+/// Default bounded unresolved command capacity.
+pub const DEFAULT_PENDING_CAPACITY: u64 = 256
+/// Default first reconnect delay in milliseconds.
+pub const DEFAULT_INITIAL_BACKOFF_MS: u64 = 250
+/// Default maximum reconnect delay in milliseconds.
+pub const DEFAULT_MAX_BACKOFF_MS: u64 = 30_000
+/// Default local command deadline in milliseconds (0 disables local expiry).
+pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 5_000
+/// Default server liveness deadline in milliseconds (0 disables liveness trips).
+pub const DEFAULT_LIVENESS_TIMEOUT_MS: u64 = 30_000
+
+/// Static client settings. An external scheduler supplies all clock behavior.
+@derive(Eq, Show)
+pub struct ClientConfig {
+    pub build: str
+    pub client_type: freemix.protocol.ClientType
+    pub desired_role: freemix.protocol.Role
+    pub client_id: str
+    pub project_id: freemix.types.ProjectId
+    pub outbound_capacity: u64
+    pub pending_capacity: u64
+    pub completed_capacity: u64
+    pub initial_backoff_ms: u64
+    pub max_backoff_ms: u64
+    pub command_timeout_ms: u64
+    pub liveness_timeout_ms: u64
+    pub resend_on_reconnect: bool
+}
+
+pub fn ClientConfig.new(
+    build: str,
+    client_type: freemix.protocol.ClientType,
+    desired_role: freemix.protocol.Role,
+    client_id: str,
+    project_id: freemix.types.ProjectId,
+) -> ClientConfig {
+    ClientConfig {
+        build: build.clone(),
+        client_type,
+        desired_role,
+        client_id: client_id.clone(),
+        project_id,
+        outbound_capacity: DEFAULT_OUTBOUND_CAPACITY,
+        pending_capacity: DEFAULT_PENDING_CAPACITY,
+        completed_capacity: DEFAULT_COMPLETED_COMMAND_CAPACITY,
+        initial_backoff_ms: DEFAULT_INITIAL_BACKOFF_MS,
+        max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
+        command_timeout_ms: DEFAULT_COMMAND_TIMEOUT_MS,
+        liveness_timeout_ms: DEFAULT_LIVENESS_TIMEOUT_MS,
+        resend_on_reconnect: true,
+    }
+}
+
+pub fn ClientConfig.validate(config: ClientConfig) -> () fails { ClientError } {
+    if config.client_id.len() == 0 {
+        fail ClientError.InvalidConfig { reason: "client ID must not be empty" }
+    }
+    if config.outbound_capacity == 0 {
+        fail ClientError.InvalidConfig { reason: "outbound capacity must be greater than zero" }
+    }
+    if config.pending_capacity == 0 {
+        fail ClientError.InvalidConfig { reason: "pending command capacity must be greater than zero" }
+    }
+    if config.completed_capacity == 0 || config.completed_capacity > MAX_COMPLETED_COMMAND_CAPACITY {
+        fail ClientError.InvalidConfig {
+            reason: "completed command capacity must be finite and between 1 and 65536",
+        }
+    }
+    if config.initial_backoff_ms == 0 || config.max_backoff_ms < config.initial_backoff_ms {
+        fail ClientError.InvalidConfig { reason: "invalid reconnect backoff range" }
+    }
+}
+
+/// Whether a successful handshake synchronizes by snapshot or by resume.
+@derive(Copy, Eq, Show)
+pub enum SyncMode {
+    Snapshot
+    Resume
+}
+
+/// A reconnect delay for the transport owner's scheduler to elapse.
+@derive(Copy, Eq, Show)
+pub struct ReconnectBackoff {
+    pub attempt: u32
+    pub delay_ms: u64
+}
+
+/// Digest-free pure backoff schedule: attempt is 1-based, delays double from
+/// `initial_backoff_ms` and clamp at `max_backoff_ms`.
+pub fn backoff_ms(attempt: u32, config: ClientConfig) -> u64 {
+    let initial = config.initial_backoff_ms
+    if initial == 0 {
+        return 0
+    }
+    let max = if config.max_backoff_ms < initial { initial } else { config.max_backoff_ms }
+    let exponent: u32 = if attempt <= 1 { 0 } else { attempt - 1 }
+    let clamped: u32 = if exponent > 63 { 63 } else { exponent }
+    let factor: u64 = 1u64 << clamped
+    if initial > max / factor {
+        max
+    } else {
+        let value = initial * factor
+        if value > max { max } else { value }
+    }
+}
+
+/// Deterministic connection state machine states.
+@derive(Eq, Show)
+pub enum ConnectionState {
+    Disconnected
+    Connecting
+    Handshaking
+    Synchronizing { mode: SyncMode, target_revision: u64 }
+    Ready
+    Reconnecting { attempt: u32, delay_ms: u64 }
+    ResyncRequired { expected_revision: u64, received_revision: u64 }
+    ProtocolMismatch { protocol: freemix.protocol.ProtocolVersion }
+    Failed { detail: str }
+    Closed
+}
+
+pub fn ConnectionState.is_established(state: ConnectionState) -> bool {
+    match state {
+        .Synchronizing { .. } | .Ready => true,
+        _ => false,
+    }
+}
+
+pub fn ConnectionState.is_terminal(state: ConnectionState) -> bool {
+    match state {
+        .Closed => true,
+        _ => false,
+    }
+}
+
+/// Metadata accepted from the current handshake.
+@derive(Eq, Show)
+pub struct Session {
+    pub protocol: freemix.protocol.ProtocolVersion
+    pub granted_role: freemix.protocol.Role
+    pub permissions: Vec<str>
+    pub server: freemix.protocol.ServerIdentity
+    pub capabilities_digest: str
+}
+
+/// Items waiting for a transport adapter. Connection setup is returned by
+/// `ClientSession.transport_connected` instead of sitting in this bounded queue.
+@derive(Eq, Show)
+pub enum Outbound {
+    Command(freemix.protocol.CommandMessage)
+    HeartbeatAcknowledgement(freemix.protocol.HeartbeatAcknowledgementMessage)
+}
+
+/// Lifecycle of one client-issued command.
+@derive(Eq, Show)
+pub enum CommandStatus {
+    Queued
+    Sent { sent_at_ms: u64 }
+    TimedOut { at_ms: u64 }
+    Completed { result: freemix.protocol.CommandResult }
+    TerminalUncertain { uncertainty: CommandUncertainty }
+}
+
+pub fn CommandStatus.is_terminal(status: CommandStatus) -> bool {
+    match status {
+        .Completed { .. } | .TerminalUncertain { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn CommandStatus.is_unresolved(status: CommandStatus) -> bool {
+    !status.is_terminal()
+}
+
+/// Why a command outcome became permanently uncertain.
+@derive(Eq, Show)
+pub enum CommandUncertainty {
+    IdempotencyReplayCollision { received_command_id: str }
+}
+
+/// One locally tracked command envelope and its transport state.
+@derive(Eq, Show)
+pub struct CommandRecord {
+    pub command: freemix.protocol.CommandMessage
+    pub status: CommandStatus
+    pub queued_at_ms: u64
+    pub sent_at_ms: Option<u64>
+    pub deadline_ms: Option<u64>
+}
+
+/// Classification of one accepted inbound record.
+@derive(Copy, Eq, Show)
+pub enum Intake {
+    Handshake
+    SnapshotApplied
+    EventApplied
+    DeltaApplied
+    BatchApplied
+    RuntimeEventObserved
+    ResultReconciled
+    DuplicateResult
+    HeartbeatObserved
+    ResyncRequested
+    Telemetry
+    ServerError
+}
+
+/// Result of advancing local timers at an explicit `now_ms`.
+@derive(Eq, Show)
+pub struct TickOutcome {
+    pub expired_commands: Vec<str>
+    pub disconnected: bool
+    pub backoff: Option<ReconnectBackoff>
+}
+
+/// The project id formatted as the canonical wire project identity string.
+pub fn project_id_text(project_id: freemix.types.ProjectId) -> str {
+    "${project_id.value}"
+}

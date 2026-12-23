@@ -1,0 +1,210 @@
+namespace freemix.titles
+
+test "editor adds, updates, moves, resizes, reorders, duplicates, and removes elements" {
+    let editor = TitleEditor.new(model_demo_template())?
+    assert editor.revision == 0
+    assert editor.undo_len() == 0
+    let extra = Element.new_shape(
+        ElementId.new(10),
+        "Bar",
+        Bounds.new(0, 50, 64, 6),
+        ShapeStyle.rect(COLOR_BLUE),
+    )
+    let rev = editor.apply(TitleEdit.AddElement { element: extra.clone() })?
+    assert rev == 1
+    assert editor.undo_len() == 1
+    assert editor.document.elements.len() == 4
+    assert editor.document.element(ElementId.new(10)) is .Some(_)
+
+    let rev = editor.apply(TitleEdit.MoveElement { id: ElementId.new(10), x: 5, y: 55 })?
+    assert rev == 2
+    let moved = match editor.document.element(ElementId.new(10)) { .Some(v) => v, .None => extra.clone() }
+    assert moved.bounds.x == 5 && moved.bounds.y == 55
+    let rev = editor.apply(TitleEdit.ResizeElement { id: ElementId.new(10), width: 30, height: 8 })?
+    assert rev == 3
+    let resized = editor.document.element(ElementId.new(10))
+    let r = match resized { .Some(v) => v, .None => extra.clone() }
+    assert r.bounds.width == 30 && r.bounds.height == 8
+    let rev = editor.apply(TitleEdit.ReorderElement { id: ElementId.new(10), z_index: 9 })?
+    assert rev == 4
+    let reordered = match editor.document.element(ElementId.new(10)) { .Some(v) => v, .None => extra.clone() }
+    assert reordered.z_index == 9
+    let rev = editor.apply(TitleEdit.SetElementVisible { id: ElementId.new(10), visible: false })?
+    assert rev == 5
+    let hidden = match editor.document.element(ElementId.new(10)) { .Some(v) => v, .None => extra.clone() }
+    assert !hidden.visible
+    let rev = editor.apply(TitleEdit.SetElementOpacity { id: ElementId.new(10), opacity: 128 })?
+    assert rev == 6
+    let faded = match editor.document.element(ElementId.new(10)) { .Some(v) => v, .None => extra.clone() }
+    assert faded.opacity == 128
+    let rev = editor.apply(TitleEdit.UpdateElement { element: faded })?
+    assert rev == 7
+    let rev = editor.apply(TitleEdit.DuplicateElement { source: ElementId.new(10), new_id: ElementId.new(11) })?
+    assert rev == 8
+    let copy = match editor.document.element(ElementId.new(11)) { .Some(v) => v, .None => extra.clone() }
+    assert copy.name == "Bar copy"
+    assert copy.z_index == 10
+    let rev = editor.apply(TitleEdit.RemoveElement { id: ElementId.new(11) })?
+    assert rev == 9
+    assert editor.document.element(ElementId.new(11)) is .None
+}
+
+test "editor manages fields and refuses removing a referenced field" {
+    let editor = TitleEditor.new(model_demo_template())?
+    let field = FieldDefinition.new(FieldId.new(5), "Subtitle", FieldValue.Text("Ready"))
+    let rev = editor.apply(TitleEdit.AddField { field })?
+    assert rev == 1
+    assert editor.document.fields.len() == 5
+    let renamed = FieldDefinition {
+        id: FieldId.new(5),
+        name: "Caption",
+        ..editor.document.fields[4].clone()
+    }
+    let rev = editor.apply(TitleEdit.UpdateField { field: renamed })?
+    assert rev == 2
+    assert editor.document.field_by_name("Caption") == .Some(FieldId.new(5))
+    let rev = editor.apply(TitleEdit.DuplicateField {
+        source: FieldId.new(5),
+        new_id: FieldId.new(6),
+        new_name: "Caption 2",
+    })?
+    assert rev == 3
+    assert editor.document.fields.len() == 6
+    // Removing an unused field succeeds; removing a bound field fails atomically.
+    let rev = editor.apply(TitleEdit.RemoveField { id: FieldId.new(6) })?
+    assert rev == 4
+    assert editor.document.field_by_name("Caption 2") is .None
+    let before = editor.document.clone()
+    let rev_before = editor.revision
+    let undo_before = editor.undo_len()
+    let refused = try {
+        let _ = editor.apply(TitleEdit.RemoveField { id: FieldId.new(1) })?
+        false
+    } catch {
+        EditError.InvalidTemplate { errors } => errors.contains(ValidationError.UnknownField {
+            element: ElementId.new(1),
+            field: FieldId.new(1),
+        }),
+        _ => false,
+    }
+    assert refused
+    assert editor.document == before
+    assert editor.revision == rev_before
+    assert editor.undo_len() == undo_before
+    // Duplicate ids are refused without side effects.
+    let dup = try {
+        let _ = editor.apply(TitleEdit.AddField {
+            field: FieldDefinition.new(FieldId.new(1), "Again", FieldValue.Text("x")),
+        })?
+        false
+    } catch {
+        EditError.DuplicateField(FieldId { value }) => value == 1,
+        _ => false,
+    }
+    assert dup
+}
+
+test "editor undo and redo restore documents and clear redo on new edit" {
+    let editor = TitleEditor.new(model_demo_template())?
+    editor.apply(TitleEdit.MoveElement { id: ElementId.new(1), x: 9, y: 9 })?
+    assert editor.revision == 1
+    assert editor.document.elements[1].bounds.x == 9
+    let doc_after_first = editor.document.clone()
+    editor.apply(TitleEdit.MoveElement { id: ElementId.new(1), x: 17, y: 18 })?
+    assert editor.document.elements[1].bounds.x == 17
+    let rev = editor.undo()?
+    assert rev == 3
+    assert editor.document == doc_after_first
+    assert editor.undo_len() == 1
+    assert editor.redo_len() == 1
+    let rev = editor.redo()?
+    assert rev == 4
+    assert editor.document.elements[1].bounds.x == 17
+    assert editor.redo_len() == 0
+    editor.undo()?
+    // A new edit after undo discards the redo stack.
+    editor.apply(TitleEdit.SetElementOpacity { id: ElementId.new(2), opacity: 200 })?
+    assert editor.redo_len() == 0
+    let nothing = try {
+        let _ = editor.redo()?
+        false
+    } catch {
+        EditError.NothingToRedo => true,
+        _ => false,
+    }
+    assert nothing
+    editor.undo()?
+    editor.undo()?
+    assert !editor.can_undo()
+    let nothing = try {
+        let _ = editor.undo()?
+        false
+    } catch {
+        EditError.NothingToUndo => true,
+        _ => false,
+    }
+    assert nothing
+}
+
+test "editor history depth is bounded and batch edits coalesce" {
+    let editor = TitleEditor.with_undo_depth(model_demo_template(), 2)?
+    for i in 0..5 {
+        editor.apply(TitleEdit.MoveElement { id: ElementId.new(1), x: i.to_i32(), y: 0 })?
+    }
+    assert editor.undo_len() == 2
+    assert editor.revision == 5
+    editor.undo()?
+    editor.undo()?
+    assert editor.document.elements[1].bounds.x == 2
+    assert !editor.can_undo()
+
+    let editor = TitleEditor.new(model_demo_template())?
+    let edits: Vec<TitleEdit> = [
+        TitleEdit.MoveElement { id: ElementId.new(1), x: 1, y: 1 },
+        TitleEdit.SetElementVisible { id: ElementId.new(1), visible: false },
+    ]
+    let rev = editor.apply_batch(edits.view_of())?
+    assert rev == 1
+    assert editor.undo_len() == 1
+    assert editor.document.elements[1].bounds.x == 1
+    assert !editor.document.elements[1].visible
+    editor.undo()?
+    assert editor.document.elements[1].bounds.x == 2
+    assert editor.document.elements[1].visible
+
+    let clamped = TitleEditor.with_undo_depth(model_demo_template(), 99_999)?
+    assert clamped.depth == MAX_UNDO_DEPTH
+}
+
+test "editor removes animation tracks when deleting an element" {
+    let base = model_demo_template()
+    let keys: Vec<Keyframe> = [Keyframe.linear(0, 0), Keyframe.linear(1_000, 255)]
+    let track = AnimationTrack.new(ElementId.new(1), .Opacity, keys)
+    let animation = TitleAnimation {
+        in_duration_ms: 1_000,
+        out_duration_ms: 500,
+        stagger_ms: 0,
+        tracks: [track].to_vec(),
+    }
+    let template = TitleTemplate { animation, ..base }
+    let editor = TitleEditor.new(template)?
+    assert editor.document.animation.track_count() == 1
+    editor.apply(TitleEdit.RemoveElement { id: ElementId.new(1) })?
+    assert editor.document.animation.track_count() == 0
+}
+
+test "editor invalid geometry edit is refused atomically" {
+    let editor = TitleEditor.new(model_demo_template())?
+    let before = editor.document.clone()
+    let refused = try {
+        let _ = editor.apply(TitleEdit.MoveElement { id: ElementId.new(1), x: 900_000, y: 0 })?
+        false
+    } catch {
+        EditError.InvalidTemplate { errors } => errors.contains(ValidationError.GeometryOutOfRange { element: ElementId.new(1) }),
+        _ => false,
+    }
+    assert refused
+    assert editor.revision == 0
+    assert editor.document == before
+    assert editor.undo_len() == 0
+}

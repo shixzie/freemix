@@ -1,0 +1,23 @@
+namespace freemix_cli_main
+
+// Process entrypoint: pass argv[1..] to `run_cli`, emit captured stdout and
+// stderr, and return the exit status (0 ok, 1 domain/IO error, 2 usage).
+pub fn main() -> u8 needs { std.sys.Host } {
+    // `std.os.args()` already excludes the program name.
+    let args = std.os.args()
+    let outcome = run_cli(args)
+    if outcome.stdout.len() > 0u64 {
+        let bytes = std.bytes.of_str(outcome.stdout.clone())
+        match (try std.sys.Stdio.write_out(bytes.view_of())) {
+            .Ok(()) => {},
+            .Err(error) => {
+                std.sys.Stdio.eprintln("error: stdout: ${std.text.show(error)}")
+                return 1u8
+            },
+        }
+    }
+    if outcome.stderr.len() > 0u64 {
+        std.sys.Stdio.eprintln(outcome.stderr.clone())
+    }
+    outcome.exit_code
+}

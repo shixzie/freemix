@@ -1,0 +1,436 @@
+namespace freemix.audio
+
+priv fn ret_test_route(from: MixBus, to: MixBus, enabled: bool, millidb: i64) -> BusReturnRoute {
+    BusReturnRoute { from: from, to: to, enabled: enabled, level_millidb: millidb }
+}
+
+priv fn glide_test_sine(frames: u64, sr: f64, freq: f64, amp: f64, phase_offset: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(frames)
+    for i in 0..frames {
+        let t = i.to_f64() / sr
+        out.push((amp * std.f64.sin(std.f64.TAU * freq * t + phase_offset)).to_f32())
+    }
+    out
+}
+
+priv fn glide_test_max_step(samples: [f32]) -> f32 {
+    let worst: f32 = 0.0
+    for i in 1..samples.len() {
+        let d = std.f32.abs(samples[i] - samples[i - 1])
+        if d > worst { worst = d }
+    }
+    worst
+}
+
+test "bus return graph rejects self-feedback, invalid gains and cycles without mutation" {
+    let graph = BusReturnGraph.new()
+    let p0 = BusReturnGraph.preview_set_route(graph, ret_test_route(.A, .B, true, 0))
+    assert p0.accepted
+    assert !p0.duplicate && !p0.would_cycle && !p0.self_feedback && !p0.invalid_gain
+    assert BusReturnGraph.route_count(graph) == 0
+    let r0 = BusReturnGraph.set_route(mut graph, ret_test_route(.A, .B, true, 0))?
+    assert r0.accepted
+    assert BusReturnGraph.route_count(graph) == 1
+
+    // Duplicate updates in place.
+    let p1 = BusReturnGraph.preview_set_route(graph, ret_test_route(.A, .B, true, -6_000))
+    assert p1.accepted && p1.duplicate && p1.route_index == 0
+    let r1 = BusReturnGraph.set_route(mut graph, ret_test_route(.A, .B, true, -6_000))?
+    assert r1.duplicate
+    assert BusReturnGraph.route_count(graph) == 1
+    let stored = BusReturnGraph.route(graph, .A, .B) ?? ret_test_route(.A, .B, false, 0)
+    assert stored.level_millidb == -6_000
+
+    // B -> A forms A -> B -> A cycle.
+    let cycle_preview = BusReturnGraph.preview_set_route(graph, ret_test_route(.B, .A, true, 0))
+    assert !cycle_preview.accepted
+    assert cycle_preview.would_cycle
+    assert cycle_preview.cycle_path_len == 3
+    assert cycle_preview.cycle_path[0] == .B
+    assert cycle_preview.cycle_path[1] == .A
+    assert cycle_preview.cycle_path[2] == .B
+    let cycle_error = try {
+        let _ = BusReturnGraph.set_route(mut graph, ret_test_route(.B, .A, true, 0))?
+        false
+    } catch { BusReturnError.Cycle { from, to } => from == .B && to == .A, _ => false }
+    assert cycle_error
+    assert BusReturnGraph.route_count(graph) == 1
+    assert BusReturnGraph.route(graph, .A, .B) is .Some(_)
+    assert BusReturnGraph.route(graph, .B, .A) is .None
+
+    // Self-feedback.
+    let self_p = BusReturnGraph.preview_set_route(graph, ret_test_route(.C, .C, true, 0))
+    assert !self_p.accepted && self_p.self_feedback
+    let self_e = try {
+        let _ = BusReturnGraph.set_route(mut graph, ret_test_route(.C, .C, true, 0))?
+        false
+    } catch { BusReturnError.SelfFeedback { bus } => bus == .C, _ => false }
+    assert self_e
+    // Invalid gain.
+    let gain_p = BusReturnGraph.preview_set_route(graph, ret_test_route(.C, .D, true, 99_000))
+    assert !gain_p.accepted && gain_p.invalid_gain
+    let gain_e = try {
+        let _ = BusReturnGraph.set_route(mut graph, ret_test_route(.C, .D, true, -97_000))?
+        false
+    } catch { BusReturnError.InvalidGain { millidb } => millidb == -97_000, _ => false }
+    assert gain_e
+    // Disabled routes do not add active edges.
+    let disabled_p = BusReturnGraph.preview_set_route(graph, ret_test_route(.B, .A, false, 0))
+    assert disabled_p.accepted && !disabled_p.would_cycle
+    let _ = BusReturnGraph.set_route(mut graph, ret_test_route(.B, .A, false, 0))?
+    assert BusReturnGraph.route_count(graph) == 2
+    assert BusReturnGraph.active_routes(graph) == 1
+    let topo = BusReturnGraph.topological_order(graph)
+    assert topo is .Some(_)
+    // Enabling the stored B -> A route now cycles.
+    let enable_err = try {
+        let _ = BusReturnGraph.set_route(mut graph, ret_test_route(.B, .A, true, 0))?
+        false
+    } catch { BusReturnError.Cycle { .. } => true, _ => false }
+    assert enable_err
+    // Disabling A -> B then enabling B -> A is legal.
+    let _ = BusReturnGraph.set_route(mut graph, ret_test_route(.A, .B, false, -6_000))?
+    let _ = BusReturnGraph.set_route(mut graph, ret_test_route(.B, .A, true, 0))?
+    assert BusReturnGraph.active_routes(graph) == 1
+    assert BusReturnGraph.validate_ok(graph)
+    assert BusReturnGraph.remove_route(mut graph, .B, .A)
+    assert !BusReturnGraph.remove_route(mut graph, .B, .A)
+    BusReturnGraph.clear(mut graph)
+    assert BusReturnGraph.route_count(graph) == 0
+}
+
+priv fn bus_return_validate_ok(g: BusReturnGraph) -> bool {
+    try {
+        BusReturnGraph.validate(g)?
+        true
+    } catch { _ => false }
+}
+
+priv fn glide_test_bus_return_validate_ok(g: BusReturnGraph) -> bool {
+    try {
+        BusReturnGraph.validate(g)?
+        true
+    } catch { _ => false }
+}
+
+priv fn BusReturnGraph.validate_ok(g: BusReturnGraph) -> bool {
+    glide_test_bus_return_validate_ok(g)
+}
+
+test "multi-hop cycle A->B->C->A is rejected and path preview lists the cycle" {
+    let graph = BusReturnGraph.new()
+    let _ = BusReturnGraph.set_route(mut graph, ret_test_route(.A, .B, true, 0))?
+    let _ = BusReturnGraph.set_route(mut graph, ret_test_route(.B, .C, true, 0))?
+    let preview = BusReturnGraph.preview_set_route(graph, ret_test_route(.C, .A, true, 0))
+    assert !preview.accepted && preview.would_cycle
+    assert preview.cycle_path_len == 4
+    assert preview.cycle_path[0] == .C
+    assert preview.cycle_path[1] == .A
+    assert preview.cycle_path[2] == .B
+    assert preview.cycle_path[3] == .C
+    let err = try {
+        let _ = BusReturnGraph.set_route(mut graph, ret_test_route(.C, .A, true, 0))?
+        false
+    } catch { BusReturnError.Cycle { .. } => true, _ => false }
+    assert err
+    assert BusReturnGraph.route_count(graph) == 2
+    // Topological order respects edges: A before B before C.
+    let order = BusReturnGraph.topological_order(graph) ?? Vec.new<MixBus>()
+    assert order.len() == 8
+    let pa: u64 = 0
+    let pb: u64 = 0
+    let pc: u64 = 0
+    for i in 0..order.len() {
+        match order[i] {
+            .A => pa = i,
+            .B => pb = i,
+            .C => pc = i,
+            _ => {}
+        }
+    }
+    assert pa < pb && pb < pc
+}
+
+test "MixerWithReturns dry-run and rejected sends never mutate mixer state" {
+    let m = MixerWithReturns.new(48_000)?
+    let _ = MixerState.add_strip(mut m.mixer, 1)?
+    let _ = MixerState.add_strip(mut m.mixer, 2)?
+    MixerState.set_bus_gain(mut m.mixer, .Master, -1_000)?
+    MixerState.set_bus_gain(mut m.mixer, .B, -3_000)?
+    MixerState.set_bus_mute(mut m.mixer, .B, true)
+    let strips_before = m.mixer.strips.len()
+    let master_before = m.mixer.buses[0].gain_millidb
+    let b_before = m.mixer.buses[2].gain_millidb
+    let b_muted_before = m.mixer.buses[2].muted
+    let p0 = MixerWithReturns.preview_route(m, ret_test_route(.A, .B, true, 0))
+    assert p0.accepted
+    assert m.returns.route_count() == 0
+    let _ = MixerWithReturns.set_bus_return(mut m, ret_test_route(.A, .B, true, 0))?
+    assert m.returns.route_count() == 1
+    // Attempt a cycle; every mixer field and return route stays untouched.
+    let p_cycle = MixerWithReturns.preview_route(m, ret_test_route(.B, .A, true, 0))
+    assert !p_cycle.accepted && p_cycle.would_cycle
+    let rejected = try {
+        let _ = MixerWithReturns.set_bus_return(mut m, ret_test_route(.B, .A, true, 0))?
+        false
+    } catch { BusReturnError.Cycle { .. } => true, _ => false }
+    assert rejected
+    assert m.returns.route_count() == 1
+    assert m.returns.route(.A, .B) is .Some(_)
+    assert m.returns.route(.B, .A) is .None
+    assert m.mixer.strips.len() == strips_before
+    assert m.mixer.buses[0].gain_millidb == master_before
+    assert m.mixer.buses[2].gain_millidb == b_before
+    assert m.mixer.buses[2].muted == b_muted_before
+    // Invalid gain rejected too.
+    let bad = try {
+        let _ = MixerWithReturns.set_bus_return(mut m, ret_test_route(.A, .C, false, -100_000))?
+        false
+    } catch { BusReturnError.InvalidGain { .. } => true, _ => false }
+    assert bad
+    assert m.returns.route_count() == 1
+}
+
+test "render_returns sums feathered returns in topological order with bus gains and mutes" {
+    let m = MixerWithReturns.new(48_000)?
+    let _ = MixerWithReturns.set_bus_return(mut m, ret_test_route(.A, .B, true, 0))?
+    let _ = MixerWithReturns.set_bus_return(mut m, ret_test_route(.B, .Master, true, 0))?
+    let frames: u64 = 2
+    let block = frames * 2 // 4 interleaved stereo samples per bus
+    let inputs: Vec<f32> = Vec.filled(8 * block, 0.0f32)
+    for i in 0..block {
+        inputs[1 * block + i] = 1.0f32 // aux A input
+        inputs[2 * block + i] = 2.0f32 // aux B input
+    }
+    let outputs: Vec<f32> = Vec.filled(8 * block, 0.0f32)
+    let rep = MixerWithReturns.render_returns(m, inputs, frames, mut outputs)?
+    assert rep.frames == frames
+    assert rep.buses_processed == 8
+    assert rep.routes_applied == 2
+    assert rep.destinations_fed == 2
+    for i in 0..block {
+        assert std.f32.abs(outputs[0 * block + i] - 3.0) < 1.0e-6 // Master = B output
+        assert std.f32.abs(outputs[1 * block + i] - 1.0) < 1.0e-6 // A
+        assert std.f32.abs(outputs[2 * block + i] - 3.0) < 1.0e-6 // B = 2 + A
+        assert outputs[3 * block + i] == 0.0
+    }
+
+    // Route level -6 dB on A -> B and bus gains/mutes apply after returns.
+    let _ = MixerWithReturns.set_bus_return(mut m, ret_test_route(.A, .B, true, -6_000))?
+    MixerState.set_bus_gain(mut m.mixer, .Master, -6_000)?
+    let outputs2: Vec<f32> = Vec.filled(8 * block, 0.0f32)
+    let _ = MixerWithReturns.render_returns(m, inputs, frames, mut outputs2)?
+    let g6 = db_to_linear(-6_000)
+    for i in 0..block {
+        assert std.f32.abs(outputs2[1 * block + i] - 1.0) < 1.0e-6
+        assert std.f32.abs(outputs2[2 * block + i] - (2.0 + g6)) < 1.0e-5
+        assert std.f32.abs(outputs2[0 * block + i] - (2.0 + g6) * g6) < 1.0e-5
+    }
+    // Mute aux A: its output is zero, so B receives only its direct input.
+    MixerState.set_bus_mute(mut m.mixer, .A, true)
+    let outputs3: Vec<f32> = Vec.filled(8 * block, 0.0f32)
+    let _ = MixerWithReturns.render_returns(m, inputs, frames, mut outputs3)?
+    for i in 0..block {
+        assert outputs3[1 * block + i] == 0.0
+        assert std.f32.abs(outputs3[2 * block + i] - 2.0) < 1.0e-5
+        assert std.f32.abs(outputs3[0 * block + i] - 2.0 * g6) < 1.0e-5
+    }
+    // Validation errors.
+    let bad_frames = try {
+        let _ = MixerWithReturns.render_returns(m, inputs, 0, mut outputs3)?
+        false
+    } catch { BusReturnError.BlockFramesOutOfRange { .. } => true, _ => false }
+    assert bad_frames
+    let bad_len = try {
+        let short: Vec<f32> = Vec.filled(4, 0.0f32)
+        let _ = MixerWithReturns.render_returns(m, inputs, frames, mut short)?
+        false
+    } catch { BusReturnError.BufferLengthMismatch { .. } => true, _ => false }
+    assert bad_len
+    let bad_inputs: Vec<f32> = inputs.clone()
+    bad_inputs[0] = std.f32.from_bits(0x7FC0_0000)
+    let bad_finite = try {
+        let _ = MixerWithReturns.render_returns(m, bad_inputs, frames, mut outputs3)?
+        false
+    } catch { BusReturnError.NonFiniteInput { sample } => sample == 0, _ => false }
+    assert bad_finite
+}
+
+test "strip glide interpolation glides frequency in log domain and gains linearly" {
+    let from_cfg = strip_chain_default_config()
+    from_cfg.high_pass_enabled = true
+    from_cfg.high_pass_hz = 100
+    from_cfg.low_pass_enabled = true
+    from_cfg.low_pass_hz = 16_000
+    from_cfg.eq_enabled = true
+    from_cfg.eq_hz = 100
+    from_cfg.eq_q_milli = 1_000
+    from_cfg.eq_gain_db_milli = 0
+    from_cfg.compressor.enabled = true
+    from_cfg.compressor.ratio_milli = 1_000
+    from_cfg.compressor.threshold_db_milli = -20_000
+    from_cfg.compressor.attack_us = 1_000
+    let target = from_cfg.clone()
+    target.high_pass_hz = 1_600
+    target.low_pass_hz = 1_600
+    target.eq_hz = 1_600
+    target.eq_q_milli = 4_000
+    target.eq_gain_db_milli = 12_000
+    target.compressor.ratio_milli = 10_000
+    target.compressor.threshold_db_milli = -6_000
+    target.compressor.attack_us = 500
+    target.limiter.enabled = true
+    target.limiter.ceiling_db_milli = -3_000
+    let mid = strip_glide_interpolate(from_cfg, target, 0.5)
+    // Geometric mean of 100 and 1600 is 400; of 16000 and 1600 is ~5060.
+    assert mid.high_pass_hz == 400
+    assert mid.low_pass_hz == 5_060
+    assert mid.eq_hz == 400
+    assert mid.eq_q_milli == 2_500
+    assert mid.eq_gain_db_milli == 6_000
+    assert mid.compressor.ratio_milli == 5_500
+    assert mid.compressor.threshold_db_milli == -13_000
+    // Time constants and enables take the target at once.
+    assert mid.compressor.attack_us == 500
+    assert mid.limiter.enabled
+    assert mid.limiter.ceiling_db_milli == -2_000
+    let start_cfg = strip_glide_interpolate(from_cfg, target, 0.0)
+    assert start_cfg.low_pass_hz == from_cfg.low_pass_hz
+    let end_cfg = strip_glide_interpolate(from_cfg, target, 1.0)
+    assert end_cfg.eq_gain_db_milli == 12_000
+    // Retarget validation rejects out-of-range configs without changing state.
+    let glide = StripChainGlide.new(from_cfg, 48_000, 480)?
+    assert StripChainGlide.is_settled(glide)
+    let before_cfg = glide.target
+    let bad = from_cfg.clone()
+    bad.gate.threshold_db_milli = -90_000
+    let rejected = try {
+        let _ = StripChainGlide.retarget(mut glide, bad)?
+        false
+    } catch { AudioMixError.InvalidThreshold { .. } => true, _ => false }
+    assert rejected
+    assert glide.target.gate.threshold_db_milli == before_cfg.gate.threshold_db_milli
+    let _ = StripChainGlide.retarget(mut glide, target)?
+    assert !StripChainGlide.is_settled(glide)
+    assert StripChainGlide.progress_millionths(glide) == 0
+    assert glide.retargets == 1
+    let block = glide_test_sine(240, 48_000.0, 440.0, 0.1, 0.0)
+    let _ = StripChainGlide.process_mono(mut glide, mut block)
+    assert StripChainGlide.progress_millionths(glide) == 500_000
+    let tail: Vec<f32> = glide_test_sine(480, 48_000.0, 440.0, 0.1, 0.0)
+    let _ = StripChainGlide.process_mono(mut glide, mut tail)
+    assert StripChainGlide.is_settled(glide)
+    assert StripChainGlide.progress_millionths(glide) == 1_000_000
+    assert glide.current.eq_gain_db_milli == target.eq_gain_db_milli
+    // Stereo odd length fails like StripDspChain; even length processes both
+    // channels and a 0-frame call returns a benign reading.
+    let odd: Vec<f32> = [0.0f32, 0.0, 0.0].to_vec()
+    let odd_err = try {
+        let _ = StripChainGlide.process_stereo(mut glide, mut odd)?
+        false
+    } catch { AudioMixError.OutputLengthMismatch { .. } => true, _ => false }
+    assert odd_err
+    let empty: Vec<f32> = Vec.new<f32>()
+    let empty_reading = StripChainGlide.process_mono(mut glide, mut empty)
+    assert empty_reading.gate_db_milli == 0
+}
+
+test "glided retune has smaller sample-to-sample steps than stepped retarget" {
+    let sr: u64 = 48_000
+    let frames: u64 = 4_800
+    let split: u64 = 2_520 // 100 Hz sine peak (5.25 cycles) so the reset clicks
+    let old_cfg = strip_chain_default_config()
+    old_cfg.eq_enabled = true
+    old_cfg.eq_hz = 1_000
+    old_cfg.eq_q_milli = 1_000
+    old_cfg.eq_gain_db_milli = 0
+    let new_cfg = old_cfg.clone()
+    new_cfg.eq_gain_db_milli = 12_000
+    let input = glide_test_sine(frames, sr.to_f64(), 100.0, 0.25, 0.0)
+
+    // Stepped baseline: existing retarget jumps and resets filter state.
+    let stepped_chain = StripDspChain.new(old_cfg, sr)?
+    let stepped: Vec<f32> = input.clone()
+    let _ = StripDspChain.process_mono(mut stepped_chain, mut stepped[0..split])
+    StripDspChain.retarget(mut stepped_chain, new_cfg)?
+    let _ = StripDspChain.process_mono(mut stepped_chain, mut stepped[split..frames])
+
+    // Glided wrapper interpolates the 12 dB EQ move over 480 frames.
+    let glide = StripChainGlide.new(old_cfg, sr, 480)?
+    let glided: Vec<f32> = input.clone()
+    let _ = StripChainGlide.process_mono(mut glide, mut glided[0..split])
+    let _ = StripChainGlide.retarget(mut glide, new_cfg)?
+    let _ = StripChainGlide.process_mono(mut glide, mut glided[split..frames])
+    assert StripChainGlide.is_settled(glide)
+    let stepped_step = glide_test_max_step(stepped)
+    let glided_step = glide_test_max_step(glided)
+    assert glided_step < stepped_step * 0.75
+    // Settled tail is stable at the target filter (the 100 Hz tone sees the
+    // low skirt of the 1 kHz peaking band, not a discontinuity).
+    let tail: f32 = 0.0
+    for i in (frames - 500)..frames {
+        let a = std.f32.abs(glided[i])
+        if a > tail { tail = a }
+    }
+    assert tail > 0.2 && tail < 0.5
+}
+
+test "glided LP cutoff and compressor ratio retunes stay click-free" {
+    let sr: u64 = 48_000
+    let frames: u64 = 2_400
+    let split: u64 = 1_212
+    let input = glide_test_sine(frames, sr.to_f64(), 1_000.0, 0.5, 0.0)
+
+    // LP cutoff 16 kHz -> 600 Hz.
+    let lp_old = strip_chain_default_config()
+    lp_old.low_pass_enabled = true
+    lp_old.low_pass_hz = 16_000
+    let lp_new = lp_old.clone()
+    lp_new.low_pass_hz = 600
+    let lp_stepped_chain = StripDspChain.new(lp_old, sr)?
+    let lp_stepped: Vec<f32> = input.clone()
+    let _ = StripDspChain.process_mono(mut lp_stepped_chain, mut lp_stepped[0..split])
+    StripDspChain.retarget(mut lp_stepped_chain, lp_new)?
+    let _ = StripDspChain.process_mono(mut lp_stepped_chain, mut lp_stepped[split..frames])
+    let lp_glide = StripChainGlide.new(lp_old, sr, 480)?
+    let lp_glided: Vec<f32> = input.clone()
+    let _ = StripChainGlide.process_mono(mut lp_glide, mut lp_glided[0..split])
+    let _ = StripChainGlide.retarget(mut lp_glide, lp_new)?
+    let _ = StripChainGlide.process_mono(mut lp_glide, mut lp_glided[split..frames])
+    assert glide_test_max_step(lp_glided) < glide_test_max_step(lp_stepped) * 0.75
+
+    // Compressor ratio 1:1 -> 10:1 on a hot sine.
+    let comp_old = strip_chain_default_config()
+    comp_old.compressor.enabled = true
+    comp_old.compressor.threshold_db_milli = -24_000
+    comp_old.compressor.ratio_milli = 1_000
+    comp_old.compressor.attack_us = 100
+    comp_old.compressor.release_us = 30_000
+    comp_old.compressor.knee_db_milli = 0
+    comp_old.compressor.makeup_db_milli = 0
+    let comp_new = comp_old.clone()
+    comp_new.compressor.ratio_milli = 10_000
+    let hot = glide_test_sine(frames, sr.to_f64(), 440.0, 0.5, 0.0)
+    let comp_stepped_chain = StripDspChain.new(comp_old, sr)?
+    let comp_stepped: Vec<f32> = hot.clone()
+    let _ = StripDspChain.process_mono(mut comp_stepped_chain, mut comp_stepped[0..split])
+    StripDspChain.retarget(mut comp_stepped_chain, comp_new)?
+    let _ = StripDspChain.process_mono(mut comp_stepped_chain, mut comp_stepped[split..frames])
+    let comp_glide = StripChainGlide.new(comp_old, sr, 480)?
+    let comp_glided: Vec<f32> = hot.clone()
+    let r0 = StripChainGlide.process_mono(mut comp_glide, mut comp_glided[0..split])
+    assert r0.compressor_db_milli >= 0
+    let _ = StripChainGlide.retarget(mut comp_glide, comp_new)?
+    let _ = StripChainGlide.process_mono(mut comp_glide, mut comp_glided[split..frames])
+    assert glide_test_max_step(comp_glided) < glide_test_max_step(comp_stepped)
+    let stereo_input = glide_test_sine(64, sr.to_f64(), 440.0, 0.2, 0.0)
+    let stereo_buf: Vec<f32> = Vec.with_capacity(128)
+    for i in 0..64 {
+        stereo_buf.push(stereo_input[i])
+        stereo_buf.push(stereo_input[i] * 0.5)
+    }
+    let _ = StripChainGlide.process_stereo(mut comp_glide, mut stereo_buf)?
+    for i in 0..128 {
+        assert std.f32.is_finite(stereo_buf[i])
+    }
+}

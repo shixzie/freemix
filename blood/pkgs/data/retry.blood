@@ -1,0 +1,124 @@
+namespace freemix.data
+
+/// Deterministic bounded exponential-backoff policy.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RetryPolicy {
+    pub max_attempts: u32
+    pub initial_backoff_ms: u64
+    pub max_backoff_ms: u64
+    pub multiplier: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum RetryError {
+    ZeroAttempts
+    ZeroMultiplier
+    InitialExceedsMaximum
+    Completed
+    AttemptsExhausted
+}
+
+pub fn RetryError.message(e: RetryError) -> str {
+    match e {
+        .ZeroAttempts => "retry policy requires at least one attempt"
+        .ZeroMultiplier => "retry multiplier must be greater than zero"
+        .InitialExceedsMaximum => "initial backoff exceeds maximum backoff"
+        .Completed => "retry operation is already complete"
+        .AttemptsExhausted => "retry attempts are exhausted"
+    }
+}
+
+pub fn RetryPolicy.default() -> RetryPolicy {
+    RetryPolicy {
+        max_attempts: 3u32
+        initial_backoff_ms: 250u64
+        max_backoff_ms: 30_000u64
+        multiplier: 2u32
+    }
+}
+
+pub fn RetryPolicy.validate(policy: RetryPolicy) -> RetryPolicy fails { RetryError } {
+    if policy.max_attempts == 0u32 { fail RetryError.ZeroAttempts }
+    if policy.multiplier == 0u32 { fail RetryError.ZeroMultiplier }
+    if policy.initial_backoff_ms > policy.max_backoff_ms { fail RetryError.InitialExceedsMaximum }
+    policy
+}
+
+fn saturating_pow_u32(base: u32, exponent: u32) -> u32 {
+    let acc: u32 = 1u32
+    let i: u32 = 0u32
+    while i < exponent {
+        acc = std.u32.saturating_mul(acc, base)
+        i += 1u32
+    }
+    acc
+}
+
+/// Delay before `attempt`, where attempt 1 has no delay.
+pub fn RetryPolicy.delay_before_ms(policy: RetryPolicy, attempt: u32) -> u64 {
+    if attempt <= 1u32 { return 0u64 }
+    let exponent = attempt - 2u32
+    let factor = saturating_pow_u32(policy.multiplier, exponent).to_u64()
+    let scaled = std.u64.saturating_mul(policy.initial_backoff_ms, factor)
+    if scaled > policy.max_backoff_ms { policy.max_backoff_ms } else { scaled }
+}
+
+@derive(Eq, Show)
+pub enum RetryOutcome {
+    Succeeded
+    Failed(str)
+}
+
+@derive(Eq, Show)
+pub struct RetryRecord {
+    pub attempt: u32
+    pub delay_before_ms: u64
+    pub outcome: RetryOutcome
+}
+
+/// State machine that records retry outcomes in attempt order.
+@derive(Eq, Show)
+pub struct RetryState {
+    pub policy: RetryPolicy
+    pub records: Vec<RetryRecord>
+    pub complete: bool
+}
+
+pub fn RetryState.new(policy: RetryPolicy) -> RetryState fails { RetryError } {
+    let validated = policy.validate()?
+    RetryState { policy: validated, records: [], complete: false }
+}
+
+pub fn RetryState.next_delay(state: RetryState) -> Option<u64> {
+    let attempt = state.records.len().to_u32() + 1u32
+    if attempt <= state.policy.max_attempts {
+        .Some(RetryPolicy.delay_before_ms(state.policy, attempt))
+    } else {
+        .None
+    }
+}
+
+pub fn RetryState.next_attempt(state: RetryState) -> u32 fails { RetryError } {
+    if state.complete { fail RetryError.Completed }
+    let attempt = state.records.len().to_u32() + 1u32
+    if attempt > state.policy.max_attempts { fail RetryError.AttemptsExhausted }
+    attempt
+}
+
+pub fn RetryState.record_failure(mut state: RetryState, message: str) -> () fails { RetryError } {
+    let attempt = RetryState.next_attempt(state.clone())?
+    let delay = RetryPolicy.delay_before_ms(state.policy, attempt)
+    state.records.push(RetryRecord { attempt, delay_before_ms: delay, outcome: .Failed(message.clone()) })
+    if attempt == state.policy.max_attempts { state.complete = true }
+}
+
+pub fn RetryState.record_success(mut state: RetryState) -> () fails { RetryError } {
+    let attempt = RetryState.next_attempt(state.clone())?
+    let delay = RetryPolicy.delay_before_ms(state.policy, attempt)
+    state.records.push(RetryRecord { attempt, delay_before_ms: delay, outcome: .Succeeded })
+    state.complete = true
+}
+
+pub fn RetryState.is_complete(state: RetryState) -> bool {
+    state.complete
+}

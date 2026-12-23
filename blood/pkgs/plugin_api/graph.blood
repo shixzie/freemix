@@ -1,0 +1,276 @@
+namespace freemix.plugin_api
+
+/// Most plugin nodes one topology graph holds.
+pub const MAX_CHAIN_GRAPH_NODES: u64 = 16
+/// Most directed edges one topology graph holds.
+pub const MAX_CHAIN_GRAPH_EDGES: u64 = 32
+
+/// One plugin node in a topology graph. Node ids are host-assigned and
+/// nonzero; plugin ids are unique within the graph.
+@derive(Eq, Show)
+pub struct ChainNode {
+    pub node_id: u64,
+    pub plugin: PluginId,
+    pub bypassed: bool,
+}
+
+/// One directed processing edge from `from` to `to`.
+@derive(Copy, Eq, Show)
+pub struct ChainEdge {
+    pub from: u64,
+    pub to: u64,
+}
+
+/// Why a topology graph edit or validation was refused.
+@derive(Eq, Show)
+pub enum ChainGraphError {
+    TooManyNodes { maximum: u64 }
+    TooManyEdges { maximum: u64 }
+    InvalidNodeId { node_id: u64 }
+    InvalidPlugin
+    DuplicateNode { node_id: u64 }
+    DuplicatePlugin { plugin: PluginId }
+    UnknownNode { node_id: u64 }
+    DuplicateEdge { from: u64, to: u64 }
+    SelfLoop { node_id: u64 }
+    Cycle
+}
+
+/// A bounded directed acyclic graph of plugin nodes in processing order.
+@derive(Eq, Show)
+pub struct ChainGraph {
+    nodes: Vec<ChainNode>,
+    edges: Vec<ChainEdge>,
+}
+
+pub fn ChainGraph.new() -> ChainGraph {
+    ChainGraph { nodes: Vec.new(), edges: Vec.new() }
+}
+
+pub fn ChainGraph.nodes(graph: ChainGraph) -> Vec<ChainNode> { graph.nodes.clone() }
+pub fn ChainGraph.edges(graph: ChainGraph) -> Vec<ChainEdge> { graph.edges.clone() }
+pub fn ChainGraph.node_count(graph: ChainGraph) -> u64 { graph.nodes.len() }
+pub fn ChainGraph.edge_count(graph: ChainGraph) -> u64 { graph.edges.len() }
+
+priv fn valid_plugin_identifier(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 { return false }
+    let i: u64 = 0
+    while i < value.len() {
+        let b = std.text.byte(value, i)
+        let ok = (b >= 97 && b <= 122)
+            || (b >= 65 && b <= 90)
+            || (b >= 48 && b <= 57)
+            || b == 46 || b == 95 || b == 45
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn node_index(graph: ChainGraph, node_id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < graph.nodes.len() {
+        if graph.nodes[i].node_id == node_id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn ChainGraph.add_node(
+    mut graph: ChainGraph,
+    node: ChainNode,
+) -> () fails { ChainGraphError } {
+    if node.node_id == 0 { fail ChainGraphError.InvalidNodeId { node_id: node.node_id } }
+    if !valid_plugin_identifier(node.plugin.text) { fail ChainGraphError.InvalidPlugin }
+    if graph.nodes.len() >= MAX_CHAIN_GRAPH_NODES {
+        fail ChainGraphError.TooManyNodes { maximum: MAX_CHAIN_GRAPH_NODES }
+    }
+    if node_index(graph, node.node_id) is .Some(_) {
+        fail ChainGraphError.DuplicateNode { node_id: node.node_id }
+    }
+    for existing in graph.nodes {
+        if existing.plugin == node.plugin {
+            fail ChainGraphError.DuplicatePlugin { plugin: node.plugin.clone() }
+        }
+    }
+    graph.nodes.push(node.clone())
+}
+
+/// Whether `goal` is reachable from `start` using existing edges.
+pub fn ChainGraph.reachable(graph: ChainGraph, start: u64, goal: u64) -> bool {
+    if start == goal { return true }
+    let visited: Vec<u64> = Vec.new()
+    let frontier: Vec<u64> = Vec.new()
+    frontier.push(start)
+    while !frontier.is_empty() {
+        let current = try { frontier.pop()? } catch { std.NotFound { .. } => 0 }
+        let seen = false
+        for id in visited {
+            if id == current { seen = true }
+        }
+        if seen { continue }
+        visited.push(current)
+        if current == goal { return true }
+        for edge in graph.edges {
+            if edge.from == current { frontier.push(edge.to) }
+        }
+    }
+    false
+}
+
+pub fn ChainGraph.add_edge(
+    mut graph: ChainGraph,
+    from: u64,
+    to: u64,
+) -> () fails { ChainGraphError } {
+    if graph.edges.len() >= MAX_CHAIN_GRAPH_EDGES {
+        fail ChainGraphError.TooManyEdges { maximum: MAX_CHAIN_GRAPH_EDGES }
+    }
+    if from == to { fail ChainGraphError.SelfLoop { node_id: from } }
+    if node_index(graph, from) is .None { fail ChainGraphError.UnknownNode { node_id: from } }
+    if node_index(graph, to) is .None { fail ChainGraphError.UnknownNode { node_id: to } }
+    for edge in graph.edges {
+        if edge.from == from && edge.to == to {
+            fail ChainGraphError.DuplicateEdge { from, to }
+        }
+    }
+    if ChainGraph.reachable(graph, to, from) { fail ChainGraphError.Cycle }
+    graph.edges.push(ChainEdge { from, to })
+}
+
+pub fn ChainGraph.set_bypassed(
+    mut graph: ChainGraph,
+    node_id: u64,
+    bypassed: bool,
+) -> () fails { ChainGraphError } {
+    let found = node_index(graph, node_id)
+    if found is .None { fail ChainGraphError.UnknownNode { node_id } }
+    let index = found ?? 0
+    graph.nodes[index].bypassed = bypassed
+}
+
+pub fn ChainGraph.remove_edge(mut graph: ChainGraph, from: u64, to: u64) -> bool {
+    let i: u64 = 0
+    while i < graph.edges.len() {
+        let edge = graph.edges[i]
+        if edge.from == from && edge.to == to {
+            let _ = try { graph.edges.remove(i)?; true } catch { std.NotFound { .. } => false }
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Removes a node and every incident edge, returning the removed node.
+pub fn ChainGraph.remove_node(mut graph: ChainGraph, node_id: u64) -> Option<ChainNode> {
+    let found = node_index(graph, node_id)
+    if found is .None { return .None }
+    let index = found ?? 0
+    let node = graph.nodes[index].clone()
+    let _ = try { graph.nodes.remove(index)?; true } catch { std.NotFound { .. } => false }
+    let kept: Vec<ChainEdge> = Vec.new()
+    for edge in graph.edges {
+        if edge.from != node_id && edge.to != node_id {
+            kept.push(edge)
+        }
+    }
+    graph.edges = kept
+    .Some(node)
+}
+
+/// Deterministic topological order: repeatedly emit the ready node with the
+/// smallest node id. Fails with `Cycle` if no node is ready before all nodes
+/// are emitted.
+pub fn ChainGraph.topological_order(graph: ChainGraph) -> Vec<u64> fails { ChainGraphError } {
+    let count = graph.nodes.len()
+    let indegrees: Vec<u64> = Vec.new()
+    for _ in 0..count { indegrees.push(0) }
+    for edge in graph.edges {
+        let from_at = node_index(graph, edge.from)
+        let to_at = node_index(graph, edge.to)
+        if from_at is .None || to_at is .None { fail ChainGraphError.UnknownNode { node_id: edge.to } }
+        let at = to_at ?? 0
+        indegrees[at] = indegrees[at] + 1
+    }
+    let emitted: Vec<bool> = Vec.new()
+    for _ in 0..count { emitted.push(false) }
+    let order: Vec<u64> = Vec.new()
+    let step: u64 = 0
+    while step < count {
+        let pick: u64 = count
+        let pick_id: u64 = 0
+        let i: u64 = 0
+        while i < count {
+            if !emitted[i] && indegrees[i] == 0 {
+                let id = graph.nodes[i].node_id
+                if pick == count || id < pick_id {
+                    pick = i
+                    pick_id = id
+                }
+            }
+            i += 1
+        }
+        if pick == count { fail ChainGraphError.Cycle }
+        emitted[pick] = true
+        order.push(pick_id)
+        for edge in graph.edges {
+            if edge.from == pick_id {
+                let to_at = node_index(graph, edge.to)
+                if to_at is .Some(_) {
+                    let at = to_at ?? 0
+                    if indegrees[at] > 0 { indegrees[at] = indegrees[at] - 1 }
+                }
+            }
+        }
+        step += 1
+    }
+    order
+}
+
+/// Full structural validation of an existing graph.
+pub fn ChainGraph.validate(graph: ChainGraph) -> () fails { ChainGraphError } {
+    if graph.nodes.len() > MAX_CHAIN_GRAPH_NODES {
+        fail ChainGraphError.TooManyNodes { maximum: MAX_CHAIN_GRAPH_NODES }
+    }
+    if graph.edges.len() > MAX_CHAIN_GRAPH_EDGES {
+        fail ChainGraphError.TooManyEdges { maximum: MAX_CHAIN_GRAPH_EDGES }
+    }
+    let i: u64 = 0
+    while i < graph.nodes.len() {
+        let node = graph.nodes[i]
+        if node.node_id == 0 { fail ChainGraphError.InvalidNodeId { node_id: node.node_id } }
+        if !valid_plugin_identifier(node.plugin.text) { fail ChainGraphError.InvalidPlugin }
+        let j: u64 = 0
+        while j < i {
+            if graph.nodes[j].node_id == node.node_id {
+                fail ChainGraphError.DuplicateNode { node_id: node.node_id }
+            }
+            if graph.nodes[j].plugin == node.plugin {
+                fail ChainGraphError.DuplicatePlugin { plugin: node.plugin.clone() }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    let e: u64 = 0
+    while e < graph.edges.len() {
+        let edge = graph.edges[e]
+        if edge.from == edge.to { fail ChainGraphError.SelfLoop { node_id: edge.from } }
+        if node_index(graph, edge.from) is .None {
+            fail ChainGraphError.UnknownNode { node_id: edge.from }
+        }
+        if node_index(graph, edge.to) is .None {
+            fail ChainGraphError.UnknownNode { node_id: edge.to }
+        }
+        let f: u64 = 0
+        while f < e {
+            if graph.edges[f].from == edge.from && graph.edges[f].to == edge.to {
+                fail ChainGraphError.DuplicateEdge { from: edge.from, to: edge.to }
+            }
+            f += 1
+        }
+        e += 1
+    }
+    let _ = ChainGraph.topological_order(graph)?
+}

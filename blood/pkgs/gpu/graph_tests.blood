@@ -1,0 +1,280 @@
+namespace freemix.gpu
+
+priv fn graph_res(id: u64, origin: GpuResourceOrigin) -> GpuGraphResource {
+    GpuGraphResource {
+        id: GpuGraphResourceId { value: id },
+        label: "r${id}",
+        origin,
+        kind: .Texture,
+        byte_size: 1024u64,
+    }
+}
+
+priv fn graph_pass(id: u64, label: str) -> GpuRenderPassDescriptor {
+    GpuRenderPassDescriptor.new(GpuPassId { value: id }, label)
+}
+
+test "graph compiles ordered barriers and final states" {
+    let g = GpuRenderGraph.new()
+    let r1 = GpuGraphResourceId { value: 1u64 }
+    let r2 = GpuGraphResourceId { value: 2u64 }
+    g.add_resource(graph_res(1u64, .Transient))?
+    g.add_resource(graph_res(2u64, .Transient))?
+    g.add_pass(graph_pass(1u64, "write1").with_write(r1))?
+    g.add_pass(graph_pass(2u64, "read1_write2").with_read(r1).with_write(r2))?
+    g.add_pass(graph_pass(3u64, "read2").with_read(r2))?
+
+    let compiled = g.compile()?
+    let order = compiled.pass_order()
+    assert order.len() == 3u64
+    assert order[0].value == 1u64
+    assert order[1].value == 2u64
+    assert order[2].value == 3u64
+
+    let p1 = compiled.barriers_for(GpuPassId { value: 1u64 })
+    assert p1.len() == 1u64
+    assert p1[0].resource == r1
+    assert p1[0].from_state is .Undefined
+    assert p1[0].to_state is .RenderTarget
+
+    let p2 = compiled.barriers_for(GpuPassId { value: 2u64 })
+    assert p2.len() == 2u64
+    assert p2[0].resource == r1
+    assert p2[0].from_state is .RenderTarget
+    assert p2[0].to_state is .ShaderRead
+    assert p2[1].resource == r2
+    assert p2[1].from_state is .Undefined
+    assert p2[1].to_state is .RenderTarget
+
+    let p3 = compiled.barriers_for(GpuPassId { value: 3u64 })
+    assert p3.len() == 1u64
+    assert p3[0].from_state is .RenderTarget
+    assert p3[0].to_state is .ShaderRead
+
+    assert compiled.final_state(r1) == .Some(.ShaderRead)
+    assert compiled.final_state(r2) == .Some(.ShaderRead)
+    assert compiled.verify_invariants(g)
+
+    let lifetime1 = compiled.lifetime_for(r1)
+    let .Some(l1) = lifetime1 else { assert false; return }
+    assert l1.first_use == 0u64
+    assert l1.last_use == 1u64
+    let lifetime2 = compiled.lifetime_for(r2)
+    let .Some(l2) = lifetime2 else { assert false; return }
+    assert l2.first_use == 1u64
+    assert l2.last_use == 2u64
+    assert l1.slot != l2.slot
+
+    let again = g.compile()?
+    assert compiled == again
+}
+
+test "graph aliases non-overlapping transient lifetimes and reuses slots" {
+    let g = GpuRenderGraph.new()
+    let r1 = GpuGraphResourceId { value: 1u64 }
+    let r2 = GpuGraphResourceId { value: 2u64 }
+    g.add_resource(graph_res(1u64, .Transient))?
+    g.add_resource(graph_res(2u64, .Transient))?
+    g.add_pass(graph_pass(1u64, "p1").with_write(r1))?
+    g.add_pass(graph_pass(2u64, "p2").with_read(r1))?
+    g.add_pass(graph_pass(3u64, "p3").with_write(r2))?
+    g.add_pass(graph_pass(4u64, "p4").with_read(r2))?
+    let compiled = g.compile()?
+    assert compiled.verify_invariants(g)
+    assert compiled.lifetime_for(r1) == .Some(GpuTransientLifetime { resource: r1, first_use: 0u64, last_use: 1u64, slot: 0u64 })
+    assert compiled.lifetime_for(r2) == .Some(GpuTransientLifetime { resource: r2, first_use: 2u64, last_use: 3u64, slot: 0u64 })
+    assert compiled.slot_for(r1) == .Some(0u64)
+    assert compiled.slot_for(r2) == .Some(0u64)
+    assert compiled.slot_count() == 1u64
+    assert compiled.slot_byte_size(0u64) == 1024u64
+}
+
+test "graph external resources start readable without barriers" {
+    let g = GpuRenderGraph.new()
+    let r1 = GpuGraphResourceId { value: 1u64 }
+    g.add_resource(graph_res(1u64, .External))?
+    g.add_pass(graph_pass(1u64, "consume").with_read(r1))?
+    let compiled = g.compile()?
+    assert compiled.barriers_for(GpuPassId { value: 1u64 }).is_empty()
+    assert compiled.verify_invariants(g)
+    assert compiled.final_state(r1) == .Some(.ShaderRead)
+}
+
+test "graph rejects duplicate and unknown declarations" {
+    let g = GpuRenderGraph.new()
+    g.add_resource(graph_res(1u64, .Transient))?
+    let dup_res = try {
+        let _ = g.add_resource(graph_res(1u64, .Transient))?
+        false
+    } catch { GpuGraphError.DuplicateResource { .. } => true, _ => false }
+    assert dup_res
+
+    let r1 = GpuGraphResourceId { value: 1u64 }
+    g.add_pass(graph_pass(1u64, "p1").with_write(r1))?
+    let dup_pass = try {
+        let _ = g.add_pass(graph_pass(1u64, "p1b"))?
+        false
+    } catch { GpuGraphError.DuplicatePass { .. } => true, _ => false }
+    assert dup_pass
+
+    let dup_use = try {
+        let _ = g.add_pass(graph_pass(2u64, "p2").with_read(r1).with_read(r1))?
+        false
+    } catch { GpuGraphError.DuplicateResourceUse { .. } => true, _ => false }
+    assert dup_use
+
+    let dup_dep = try {
+        let _ = g.add_pass(graph_pass(3u64, "p3").with_dependency(GpuPassId { value: 1u64 }).with_dependency(GpuPassId { value: 1u64 }))?
+        false
+    } catch { GpuGraphError.DuplicateDependency { .. } => true, _ => false }
+    assert dup_dep
+
+    let g2 = GpuRenderGraph.new()
+    let r9 = GpuGraphResourceId { value: 9u64 }
+    g2.add_pass(graph_pass(1u64, "unknown").with_read(r9))?
+    let unknown_resource = try {
+        let _ = g2.compile()?
+        false
+    } catch { GpuGraphError.UnknownResource { .. } => true, _ => false }
+    assert unknown_resource
+
+    let g3 = GpuRenderGraph.new()
+    g3.add_pass(graph_pass(1u64, "unknown_dep").with_dependency(GpuPassId { value: 9u64 }))?
+    let unknown_dep = try {
+        let _ = g3.compile()?
+        false
+    } catch { GpuGraphError.UnknownDependency { .. } => true, _ => false }
+    assert unknown_dep
+
+    let g4 = GpuRenderGraph.new()
+    g4.add_resource(graph_res(1u64, .Transient))?
+    g4.add_pass(graph_pass(1u64, "early_read").with_read(r1))?
+    let read_before_write = try {
+        let _ = g4.compile()?
+        false
+    } catch { GpuGraphError.ReadBeforeWrite { .. } => true, _ => false }
+    assert read_before_write
+}
+
+test "graph refuses cycles with a sorted witness" {
+    let g = GpuRenderGraph.new()
+    let p1 = GpuPassId { value: 1u64 }
+    let p2 = GpuPassId { value: 2u64 }
+    g.add_pass(graph_pass(1u64, "a").with_dependency(p2))?
+    g.add_pass(graph_pass(2u64, "b").with_dependency(p1))?
+    let witness: Vec<GpuPassId> = []
+    let failed = try {
+        let _ = g.compile()?
+        false
+    } catch {
+        GpuGraphError.Cycle { passes } => {
+            for p in passes { witness.push(p) }
+            true
+        },
+        _ => false,
+    }
+    assert failed
+    assert witness.len() == 2u64
+    assert witness[0].value == 1u64
+    assert witness[1].value == 2u64
+
+    let self_cycle = GpuRenderGraph.new()
+    let p1id = GpuPassId { value: 1u64 }
+    self_cycle.add_pass(graph_pass(1u64, "self").with_dependency(p1id))?
+    let self_failed = try {
+        let _ = self_cycle.compile()?
+        false
+    } catch { GpuGraphError.Cycle { .. } => true, _ => false }
+    assert self_failed
+}
+
+test "graph explicit dependencies break deterministic ready-set ties" {
+    let g = GpuRenderGraph.new()
+    let p3 = GpuPassId { value: 3u64 }
+    let p1 = GpuPassId { value: 1u64 }
+    g.add_pass(graph_pass(2u64, "two").with_dependency(p3))?
+    g.add_pass(graph_pass(3u64, "three").with_dependency(p1))?
+    g.add_pass(graph_pass(1u64, "one"))?
+    let compiled = g.compile()?
+    let order = compiled.pass_order()
+    assert order[0].value == 1u64
+    assert order[1].value == 3u64
+    assert order[2].value == 2u64
+    assert compiled.verify_invariants(g)
+}
+
+test "graph hazard edges order RAW WAW and WAR accesses" {
+    let g = GpuRenderGraph.new()
+    let r1 = GpuGraphResourceId { value: 1u64 }
+    g.add_resource(graph_res(1u64, .Transient))?
+    g.add_pass(graph_pass(1u64, "p1").with_write(r1))?
+    g.add_pass(graph_pass(2u64, "p2").with_read(r1))?
+    g.add_pass(graph_pass(3u64, "p3").with_write(r1))?
+    g.add_pass(graph_pass(4u64, "p4").with_read(r1))?
+    // Insert passes in a mixed order; id ordering + hazards must produce 1,2,3,4.
+    let compiled = g.compile()?
+    let order = compiled.pass_order()
+    assert order[0].value == 1u64
+    assert order[1].value == 2u64
+    assert order[2].value == 3u64
+    assert order[3].value == 4u64
+    assert compiled.barriers_for(GpuPassId { value: 3u64 })[0].from_state is .ShaderRead
+    assert compiled.barriers_for(GpuPassId { value: 3u64 })[0].to_state is .RenderTarget
+    assert compiled.verify_invariants(g)
+}
+
+test "graph fuzz produces valid schedules, barriers and slot aliasing" (seed: u64, mut t: std.Tape) {
+    for _ in 0..12 {
+        let g = GpuRenderGraph.new()
+        let pass_count = 1u64 + t.uint_span(0u64, 4u64)
+        let res_count = 1u64 + t.uint_span(0u64, 4u64)
+        let resources: Vec<GpuGraphResourceId> = []
+        let transients: Vec<GpuGraphResourceId> = []
+        let ri: u64 = 1u64
+        while ri <= res_count {
+            let id = GpuGraphResourceId { value: ri }
+            let origin: GpuResourceOrigin = if t.bool() { .External } else { .Transient }
+            g.add_resource(GpuGraphResource {
+                id,
+                label: "r${ri}",
+                origin,
+                kind: .Texture,
+                byte_size: 256u64 * ri,
+            })?
+            resources.push(id)
+            if origin is .Transient {
+                transients.push(id)
+            }
+            ri += 1u64
+        }
+        let first = graph_pass(1u64, "first")
+        for rid in transients {
+            first = first.with_write(rid)
+        }
+        g.add_pass(first)?
+        let pi: u64 = 2u64
+        while pi <= pass_count {
+            let p = graph_pass(pi, "p${pi}")
+            let dep = 1u64 + t.uint_span(0u64, pi - 2u64)
+            p = p.with_dependency(GpuPassId { value: dep })
+            for rid in resources {
+                let mode = t.uint_span(0u64, 3u64)
+                if mode == 1u64 {
+                    p = p.with_read(rid)
+                } else if mode == 2u64 {
+                    p = p.with_write(rid)
+                } else if mode == 3u64 {
+                    p = p.with_read(rid).with_write(rid)
+                }
+            }
+            g.add_pass(p)?
+            pi += 1u64
+        }
+        let compiled = g.compile()?
+        let again = g.compile()?
+        assert compiled == again
+        assert compiled.verify_invariants(g)
+        assert compiled.pass_order().len() == pass_count
+        assert compiled.slot_count() <= res_count
+    }
+}

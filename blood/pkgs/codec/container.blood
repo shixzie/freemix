@@ -1,0 +1,315 @@
+namespace freemix.codec
+
+/// Why a portable container identifier was refused.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ContainerFormatError {
+    Empty
+    TooLong { actual: u64, maximum: u64 }
+    Invalid
+}
+
+/// Portable container identifier such as `container/mp4`.
+@derive(Eq, Hash, Show, std.Json)
+pub struct ContainerFormat {
+    priv raw: str
+}
+
+pub fn ContainerFormat.new(value: str) -> ContainerFormat fails { ContainerFormatError } {
+    if value.len() == 0 { fail ContainerFormatError.Empty }
+    if value.len() > MAX_IDENTIFIER_BYTES {
+        fail ContainerFormatError.TooLong { actual: value.len(), maximum: MAX_IDENTIFIER_BYTES }
+    }
+    let bytes: [u8] = value
+    let i: u64 = 0
+    while i < bytes.len() {
+        let byte = bytes[i]
+        let ok = (byte >= 'a' && byte <= 'z')
+            || (byte >= 'A' && byte <= 'Z')
+            || (byte >= '0' && byte <= '9')
+            || byte == '-'
+            || byte == '_'
+            || byte == '.'
+            || byte == '/'
+        if !ok { fail ContainerFormatError.Invalid }
+        i += 1
+    }
+    ContainerFormat { raw: value.clone() }
+}
+
+priv fn slice_owned_codec(text: str, from: u64, to: u64) -> str {
+    let bytes: [u8] = text
+    let end = if to < bytes.len() { to } else { bytes.len() }
+    let out = std.bytes.Bytes.with_capacity(if end > from { end - from } else { 0 })
+    let i = from
+    while i < end {
+        out.push_byte(bytes[i])
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn ContainerFormat.as_str(value: ContainerFormat) -> str {
+    value.raw.clone()
+}
+
+/// Named container families the local adapter can mux or recognize.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ContainerKind {
+    Mp4
+    Mov
+    Matroska
+    MpegTs
+    Mxf
+    Wav
+    Nut
+    Unknown
+}
+
+pub fn ContainerKind.ffmpeg_muxer(kind: ContainerKind) -> Option<str> {
+    match kind {
+        .Mp4 => .Some("mp4")
+        .Mov => .Some("mov")
+        .Matroska => .Some("matroska")
+        .MpegTs => .Some("mpegts")
+        .Mxf => .Some("mxf")
+        .Wav => .Some("wav")
+        .Nut => .Some("nut")
+        .Unknown => .None
+    }
+}
+
+pub fn ContainerKind.extension(kind: ContainerKind) -> str {
+    match kind {
+        .Mp4 => "mp4"
+        .Mov => "mov"
+        .Matroska => "mkv"
+        .MpegTs => "ts"
+        .Mxf => "mxf"
+        .Wav => "wav"
+        .Nut => "nut"
+        .Unknown => ""
+    }
+}
+
+pub fn ContainerKind.from_extension(extension: str) -> ContainerKind {
+    let lower = ascii_lower(extension)
+    match lower {
+        "mp4" | "m4v" => .Mp4
+        "mov" => .Mov
+        "mkv" | "webm" => .Matroska
+        "ts" | "m2ts" | "mts" | "mpg" | "mpeg" => .MpegTs
+        "mxf" => .Mxf
+        "wav" => .Wav
+        "nut" => .Nut
+        _ => .Unknown
+    }
+}
+
+/// Classifies a container identifier (`container/mp4`, `mp4`, `matroska`).
+pub fn ContainerFormat.kind(value: ContainerFormat) -> ContainerKind {
+    let text = value.raw.clone()
+    let cutoff: Option<u64> = try { .Some(std.text.rfind(text, "/")?) } catch { _ => .None }
+    let tail = match cutoff {
+        .Some(index) => slice_owned_codec(text, index + 1u64, text.len()),
+        .None => text.clone(),
+    }
+    let lower = ascii_lower(tail)
+    match lower {
+        "mp4" => .Mp4
+        "mov" | "quicktime" => .Mov
+        "mkv" | "matroska" | "webm" => .Matroska
+        "ts" | "mpegts" | "m2ts" => .MpegTs
+        "mxf" => .Mxf
+        "wav" | "wave" => .Wav
+        "nut" => .Nut
+        _ => .Unknown
+    }
+}
+
+/// A stream attached to a demuxer or muxer.
+@derive(Eq, Show, std.Json)
+pub struct StreamDescriptor {
+    pub stream_id: u32
+    pub format: EncodedFormat
+}
+
+pub fn StreamDescriptor.new(stream_id: u32, format: EncodedFormat) -> StreamDescriptor {
+    StreamDescriptor { stream_id: stream_id, format: format.clone() }
+}
+
+/// Demuxer capability declaration.
+@derive(Eq, Show, std.Json)
+pub struct DemuxerCapabilities {
+    pub containers: Vec<ContainerFormat>
+    pub seekable: bool
+}
+
+pub fn DemuxerCapabilities.new(containers: Vec<ContainerFormat>, seekable: bool) -> DemuxerCapabilities {
+    DemuxerCapabilities { containers: containers.clone(), seekable: seekable }
+}
+
+/// Typed demuxer failure classification.
+@derive(Eq, Show, std.Json)
+pub enum DemuxerErrorKind {
+    InvalidContainer
+    CapabilityMismatch
+    InvalidState
+    SeekUnsupported
+    TimestampOutOfRange
+    AdapterFailure { code: u32, message: str }
+}
+
+/// A demuxer failure.
+@derive(Eq, Show, std.Json)
+pub struct DemuxerError {
+    pub kind: DemuxerErrorKind
+}
+
+pub fn DemuxerError.new(kind: DemuxerErrorKind) -> DemuxerError {
+    DemuxerError { kind: kind.clone() }
+}
+
+/// Result of polling a demuxer.
+@derive(Eq, Show, std.Json)
+pub enum DemuxerStatus {
+    Packet { bytes: Vec<u8>, timestamp: i64 }
+    NeedData
+    End
+}
+
+/// How a muxer emits segments.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SegmentMode {
+    Single
+    Segmented
+}
+
+/// How a segment was finalized.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SegmentFinalization {
+    Complete
+    RecoveredAfterError
+}
+
+/// Recovery action attached to a muxer error.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MuxerRecovery {
+    None
+    FinalizeCurrentSegment
+}
+
+/// Muxer failure classification.
+@derive(Eq, Show, std.Json)
+pub enum MuxerErrorKind {
+    InvalidContainer
+    CapabilityMismatch
+    InvalidState
+    DuplicateStream
+    UnknownStream
+    TimestampRegression
+    AdapterFailure { code: u32, message: str }
+}
+
+/// A muxer failure with recovery guidance.
+@derive(Eq, Show, std.Json)
+pub struct MuxerError {
+    pub kind: MuxerErrorKind
+    pub recovery: MuxerRecovery
+}
+
+pub fn MuxerError.new(kind: MuxerErrorKind, recovery: MuxerRecovery) -> MuxerError {
+    MuxerError { kind: kind.clone(), recovery: recovery }
+}
+
+pub fn MuxerError.fatal(kind: MuxerErrorKind) -> MuxerError {
+    MuxerError { kind: kind.clone(), recovery: .None }
+}
+
+/// Muxer configuration.
+@derive(Eq, Show, std.Json)
+pub struct MuxerConfig {
+    pub container: ContainerFormat
+    pub mode: SegmentMode
+    pub queue_capacity: QueueCapacity
+}
+
+/// Muxer capability declaration.
+@derive(Eq, Show, std.Json)
+pub struct MuxerCapabilities {
+    pub containers: Vec<ContainerFormat>
+    pub codecs: Vec<CodecId>
+    pub maximum_streams: u64
+    pub maximum_queue_capacity: QueueCapacity
+    pub segmented: bool
+    pub recoverable_finalization: bool
+}
+
+pub fn MuxerCapabilities.new(
+    containers: Vec<ContainerFormat>,
+    codecs: Vec<CodecId>,
+    maximum_streams: u64,
+    maximum_queue_capacity: QueueCapacity,
+) -> MuxerCapabilities fails { CapabilityMismatch } {
+    if maximum_streams == 0 { fail CapabilityMismatch.EncodedFormat }
+    MuxerCapabilities {
+        containers: containers.clone(),
+        codecs: codecs.clone(),
+        maximum_streams: maximum_streams,
+        maximum_queue_capacity: maximum_queue_capacity,
+        segmented: false,
+        recoverable_finalization: false,
+    }
+}
+
+pub fn MuxerCapabilities.with_segmentation(move value: MuxerCapabilities, recoverable_finalization: bool) -> MuxerCapabilities {
+    value.segmented = true
+    value.recoverable_finalization = recoverable_finalization
+    value
+}
+
+pub fn MuxerCapabilities.supports_config(caps: MuxerCapabilities, config: MuxerConfig) -> bool {
+    let container = config.container.as_str()
+    let found: bool = false
+    for candidate in caps.containers {
+        if candidate.as_str() == container { found = true }
+    }
+    found
+        && (config.mode is .Single || caps.segmented)
+        && config.queue_capacity.get() <= caps.maximum_queue_capacity.get()
+}
+
+pub fn MuxerCapabilities.supports_stream(caps: MuxerCapabilities, stream: StreamDescriptor) -> bool {
+    let codec = stream.format.codec.as_str()
+    let found: bool = false
+    for candidate in caps.codecs {
+        if candidate.as_str() == codec { found = true }
+    }
+    found
+}
+
+/// One packet count per stream in a finalized segment.
+@derive(Eq, Show, std.Json)
+pub struct SegmentPacketCount {
+    pub stream_id: u32
+    pub packets: u64
+}
+
+/// Metadata for one finalized segment.
+@derive(Eq, Show, std.Json)
+pub struct SegmentMetadata {
+    pub number: u64
+    pub start: Option<i64>
+    pub end: Option<i64>
+    pub packet_counts: Vec<SegmentPacketCount>
+    pub bytes_written: u64
+    pub independently_decodable: bool
+    pub finalization: SegmentFinalization
+}
+
+/// Result of polling a muxer.
+@derive(Eq, Show, std.Json)
+pub enum MuxerStatus {
+    NeedInput
+    SegmentFinalized(SegmentMetadata)
+    End
+}

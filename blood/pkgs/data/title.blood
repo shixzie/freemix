@@ -1,0 +1,621 @@
+namespace freemix.data
+
+/// The declared type of a title template field.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum TitleFieldKind {
+    Text
+    Number
+    Color
+    Image
+}
+
+/// A straight-alpha RGBA8 color.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct TitleColor {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+/// A coerced, title-ready field value.
+@derive(Eq, Show, std.Json)
+pub enum TitleFieldValue {
+    Text(str)
+    Number(i64)
+    Color(TitleColor)
+    Image(str)
+}
+
+pub fn TitleFieldValue.kind(v: TitleFieldValue) -> TitleFieldKind {
+    match v {
+        .Text(_) => .Text
+        .Number(_) => .Number
+        .Color(_) => .Color
+        .Image(_) => .Image
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum NumberRounding {
+    Reject
+    Truncate
+    HalfAwayFromZero
+}
+
+/// Explicit coercion rules. Nothing is coerced unless listed here.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CoercionPolicy {
+    pub rounding: NumberRounding
+    pub empty_string_is_missing: bool
+    pub max_text_bytes: u64
+}
+
+pub const DEFAULT_COERCION_MAX_TEXT_BYTES: u64 = 4096
+
+pub fn CoercionPolicy.default() -> CoercionPolicy {
+    CoercionPolicy {
+        rounding: .Reject
+        empty_string_is_missing: true
+        max_text_bytes: DEFAULT_COERCION_MAX_TEXT_BYTES
+    }
+}
+
+@derive(Eq, Show)
+pub enum CoercionError {
+    Unsupported { kind: TitleFieldKind, actual: ValueType }
+    InvalidNumber(str)
+    FractionalNumber(DataDecimal)
+    NumberOutOfRange
+    InvalidColor(str)
+    EmptyImageReference
+    ControlCharacter
+    TextTooLong { limit: u64, actual: u64 }
+}
+
+pub fn CoercionError.message(e: CoercionError) -> str {
+    match e {
+        .Unsupported { kind, actual } => "cannot coerce ${ValueType.name(actual)} into a title field"
+        .InvalidNumber(text) => "`${text}` is not a number"
+        .FractionalNumber(value) => "${DataDecimal.text(value)} has a fraction and rounding is disabled"
+        .NumberOutOfRange => "number is out of range"
+        .InvalidColor(text) => "`${text}` is not #RGB, #RRGGBB, or #RRGGBBAA"
+        .EmptyImageReference => "image reference is empty"
+        .ControlCharacter => "image reference contains a control character"
+        .TextTooLong { limit, actual } => "text is ${actual} bytes; limit is ${limit}"
+    }
+}
+
+fn title_text_has_control(text: str) -> bool {
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        if b < 32u8 || b == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn title_check_length(text: str, policy: CoercionPolicy) -> () fails { CoercionError } {
+    if text.len() > policy.max_text_bytes {
+        fail CoercionError.TextTooLong { limit: policy.max_text_bytes, actual: text.len() }
+    }
+}
+
+fn signed_from_magnitude(magnitude: u64, negative: bool) -> i64 fails { CoercionError } {
+    let max_pos = 9_223_372_036_854_775_807u64
+    if negative {
+        if magnitude == max_pos + 1u64 {
+            let below = (magnitude - 1u64).to_i64()
+            return -below - 1i64
+        }
+        if magnitude <= max_pos { return -magnitude.to_i64() }
+        fail CoercionError.NumberOutOfRange
+    }
+    if magnitude <= max_pos { return magnitude.to_i64() }
+    fail CoercionError.NumberOutOfRange
+}
+
+fn round_decimal_value(decimal: DataDecimal, rounding: NumberRounding) -> i64 fails { CoercionError } {
+    if decimal.scale == 0u32 { return decimal.coefficient }
+    let negative = decimal_negative(decimal)
+    let (integer, fraction) = decimal_parts(decimal)
+    let magnitude: u64 = try {
+        std.num.parse_u64(integer.clone())?
+    } catch {
+        _ => { fail CoercionError.NumberOutOfRange }
+    }
+    match rounding {
+        .Reject => fail CoercionError.FractionalNumber(decimal)
+        .Truncate => signed_from_magnitude(magnitude, negative)?
+        .HalfAwayFromZero => {
+            let first = std.text.byte(fraction, 0u64)
+            let bumped: u64 = if first >= '5' {
+                if magnitude == std.u64.MAX { fail CoercionError.NumberOutOfRange }
+                magnitude + 1u64
+            } else {
+                magnitude
+            }
+            signed_from_magnitude(bumped, negative)?
+        }
+    }
+}
+
+fn hex_digit_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+fn parse_hex_channel(hex: str, index: u64) -> Option<u8> {
+    let hi = match hex_digit_value(std.text.byte(hex, index * 2u64)) { .Some(v) => v, .None => return .None }
+    let lo = match hex_digit_value(std.text.byte(hex, index * 2u64 + 1u64)) { .Some(v) => v, .None => return .None }
+    .Some(hi * 16u8 + lo)
+}
+
+fn parse_color_text(text: str) -> Option<TitleColor> {
+    if text.len() < 4u64 || std.text.byte(text, 0u64) != '#' { return .None }
+    let hex = text[1u64..text.len()].clone()
+    let n = hex.len()
+    if n != 3u64 && n != 6u64 && n != 8u64 { return .None }
+    let i: u64 = 0u64
+    while i < n {
+        if hex_digit_value(std.text.byte(hex, i)) is .None { return .None }
+        i += 1u64
+    }
+    if n == 3u64 {
+        let r = match hex_digit_value(std.text.byte(hex, 0u64)) { .Some(v) => v * 17u8, .None => return .None }
+        let g = match hex_digit_value(std.text.byte(hex, 1u64)) { .Some(v) => v * 17u8, .None => return .None }
+        let b = match hex_digit_value(std.text.byte(hex, 2u64)) { .Some(v) => v * 17u8, .None => return .None }
+        return .Some(TitleColor { r, g, b, a: 255u8 })
+    }
+    let r = match parse_hex_channel(hex.clone(), 0u64) { .Some(v) => v, .None => return .None }
+    let g = match parse_hex_channel(hex.clone(), 1u64) { .Some(v) => v, .None => return .None }
+    let b = match parse_hex_channel(hex.clone(), 2u64) { .Some(v) => v, .None => return .None }
+    let a = if n == 8u64 {
+        match parse_hex_channel(hex.clone(), 3u64) { .Some(v) => v, .None => return .None }
+    } else {
+        255u8
+    }
+    .Some(TitleColor { r, g, b, a })
+}
+
+/// Coerces one present value into a title field value.
+pub fn coerce_title_value(value: DataValue, kind: TitleFieldKind, policy: CoercionPolicy) -> TitleFieldValue fails { CoercionError } {
+    match kind {
+        .Text => {
+            let text: str = match value.clone() {
+                .String(s) => s
+                .Bool(_) | .Integer(_) | .Float(_) | .Decimal(_) | .Timestamp(_) => {
+                    match DataValue.scalar_text(value.clone()) {
+                        .Some(s) => s
+                        .None => { fail CoercionError.Unsupported { kind, actual: value.value_type() } }
+                    }
+                }
+                _ => { fail CoercionError.Unsupported { kind, actual: value.value_type() } }
+            }
+            title_check_length(text.clone(), policy)?
+            .Text(text)
+        }
+        .Number => {
+            match value.clone() {
+                .Integer(i) => .Number(i)
+                .Decimal(d) => .Number(round_decimal_value(d, policy.rounding)?)
+                .String(text) => {
+                    let trimmed = std.text.trim(text.clone())
+                    let decoded: str = ""
+                    if trimmed.len() > 0u64 && std.text.byte(trimmed, 0u64) == '+' {
+                        if trimmed.len() == 1u64 || std.text.byte(trimmed, 1u64) == '-' {
+                            fail CoercionError.InvalidNumber(text.clone())
+                        }
+                        decoded.push(trimmed[1u64..trimmed.len()].clone())
+                    } else {
+                        decoded.push(trimmed.clone())
+                    }
+                    let decimal = try {
+                        DataDecimal.parse(decoded)?
+                    } catch {
+                        _ => { fail CoercionError.InvalidNumber(text.clone()) }
+                    }
+                    .Number(round_decimal_value(decimal, policy.rounding)?)
+                }
+                _ => { fail CoercionError.Unsupported { kind, actual: value.value_type() } }
+            }
+        }
+        .Color => {
+            match value.clone() {
+                .String(text) => {
+                    let trimmed = std.text.trim(text.clone())
+                    match parse_color_text(trimmed.clone()) {
+                        .Some(color) => .Color(color)
+                        .None => { fail CoercionError.InvalidColor(text.clone()) }
+                    }
+                }
+                _ => { fail CoercionError.Unsupported { kind, actual: value.value_type() } }
+            }
+        }
+        .Image => {
+            match value.clone() {
+                .String(text) => {
+                    let trimmed = std.text.trim(text.clone())
+                    if trimmed.len() == 0u64 { fail CoercionError.EmptyImageReference }
+                    if title_text_has_control(trimmed.clone()) { fail CoercionError.ControlCharacter }
+                    title_check_length(trimmed.clone(), policy)?
+                    .Image(trimmed)
+                }
+                _ => { fail CoercionError.Unsupported { kind, actual: value.value_type() } }
+            }
+        }
+    }
+}
+
+/// Binds one data path onto one title template field.
+@derive(Eq, Show)
+pub struct TitleFieldBinding {
+    pub field: str
+    pub source: DataPath
+    pub kind: TitleFieldKind
+    pub transforms: Vec<Transform>
+    pub required: bool
+    pub fallback: Option<TitleFieldValue>
+}
+
+pub fn TitleFieldBinding.new(field: str, source: DataPath, kind: TitleFieldKind) -> TitleFieldBinding {
+    TitleFieldBinding {
+        field: field.clone()
+        source: source.clone()
+        kind
+        transforms: []
+        required: true
+        fallback: .None
+    }
+}
+
+pub fn TitleFieldBinding.optional(b: TitleFieldBinding) -> TitleFieldBinding {
+    let out = b.clone()
+    out.required = false
+    out
+}
+
+pub fn TitleFieldBinding.with_fallback(b: TitleFieldBinding, fallback: TitleFieldValue) -> TitleFieldBinding {
+    let out = b.clone()
+    out.fallback = .Some(fallback.clone())
+    out
+}
+
+pub fn TitleFieldBinding.with_transform(b: TitleFieldBinding, transform: Transform) -> TitleFieldBinding {
+    let out = b.clone()
+    out.transforms.push(transform.clone())
+    out
+}
+
+@derive(Eq, Show)
+pub enum TitleMapperError {
+    TooManyBindings { limit: u64, actual: u64 }
+    TooManyTransforms { field: str, limit: u64 }
+    EmptyFieldName
+    DuplicateField(str)
+    FallbackKindMismatch { field: str, expected: TitleFieldKind, actual: TitleFieldKind }
+    InvalidFallback { field: str, error: CoercionError }
+}
+
+pub fn TitleMapperError.message(e: TitleMapperError) -> str {
+    match e {
+        .TooManyBindings { limit, actual } => "${actual} bindings exceed the limit of ${limit}"
+        .TooManyTransforms { field, limit } => "field `${field}` exceeds ${limit} transforms"
+        .EmptyFieldName => "title field name is empty"
+        .DuplicateField(field) => "field `${field}` is bound twice"
+        .FallbackKindMismatch { field, expected, actual } => {
+            "fallback for `${field}` has the wrong kind; expected ${kind_name(expected)}, found ${kind_name(actual)}"
+        }
+        .InvalidFallback { field, error } => "fallback for `${field}` is invalid: ${CoercionError.message(error)}"
+    }
+}
+
+fn kind_name(k: TitleFieldKind) -> str {
+    match k {
+        .Text => "text"
+        .Number => "number"
+        .Color => "color"
+        .Image => "image"
+    }
+}
+
+/// The outcome for one title field.
+@derive(Eq, Show)
+pub enum TitleFieldStatus {
+    Mapped
+    Fallback
+    Omitted
+    Missing
+    Retained
+    Path(DataPathError)
+    Transform(TransformError)
+    Coercion(CoercionError)
+}
+
+pub fn TitleFieldStatus.is_error(s: TitleFieldStatus) -> bool {
+    match s {
+        .Missing | .Path(_) | .Transform(_) | .Coercion(_) => true
+        _ => false
+    }
+}
+
+pub fn TitleFieldStatus.message(s: TitleFieldStatus) -> str {
+    match s {
+        .Mapped => "mapped"
+        .Fallback => "fallback"
+        .Omitted => "omitted"
+        .Missing => "missing"
+        .Retained => "retained"
+        .Path(e) => DataPathError.message(e)
+        .Transform(e) => TransformError.message(e)
+        .Coercion(e) => CoercionError.message(e)
+    }
+}
+
+@derive(Eq, Show)
+pub struct TitleFieldReport {
+    pub field: str
+    pub status: TitleFieldStatus
+}
+
+@derive(Eq, Show)
+pub struct TitleTargetUpdate {
+    pub field_id: str
+    pub value: TitleFieldValue
+}
+
+@derive(Eq, Show)
+pub struct TitleMappingReport {
+    pub values: Map<str, TitleFieldValue>
+    pub fields: Vec<TitleFieldReport>
+}
+
+pub fn TitleMappingReport.is_complete(r: TitleMappingReport) -> bool {
+    for field in r.fields {
+        if TitleFieldStatus.is_error(field.status.clone()) { return false }
+    }
+    true
+}
+
+pub fn TitleMappingReport.error_fields(r: TitleMappingReport) -> Vec<TitleFieldReport> {
+    let out: Vec<TitleFieldReport> = []
+    for field in r.fields {
+        if TitleFieldStatus.is_error(field.status.clone()) { out.push(field.clone()) }
+    }
+    out
+}
+
+pub fn TitleMappingReport.updates(r: TitleMappingReport) -> Vec<TitleTargetUpdate> {
+    let out: Vec<TitleTargetUpdate> = []
+    for field in r.fields {
+        match r.values.get_cloned_str(field.field.clone()) {
+            .Some(value) => out.push(TitleTargetUpdate { field_id: field.field.clone(), value })
+            .None => {}
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RowOutOfRangePolicy {
+    KeepPrevious
+    Clear
+    UseBindingFallback
+}
+
+@derive(Eq, Show)
+pub struct TitleMapper {
+    pub bindings: Vec<TitleFieldBinding>
+    pub policy: CoercionPolicy
+}
+
+pub const TITLE_MAX_BINDINGS: u64 = 256
+pub const TITLE_MAX_TRANSFORMS_PER_BINDING: u64 = 16
+
+fn validate_fallback_value(fallback: TitleFieldValue, policy: CoercionPolicy) -> () fails { CoercionError } {
+    match fallback {
+        .Text(text) => title_check_length(text.clone(), policy)?
+        .Image(reference) => {
+            let coerced = coerce_title_value(.String(reference.clone()), .Image, policy)?
+            let _ = coerced
+        }
+        .Number(_) | .Color(_) => {}
+    }
+}
+
+pub fn TitleMapper.new(raw_bindings: Vec<TitleFieldBinding>, policy: CoercionPolicy) -> TitleMapper fails { TitleMapperError } {
+    if raw_bindings.len() > TITLE_MAX_BINDINGS {
+        fail TitleMapperError.TooManyBindings { limit: TITLE_MAX_BINDINGS, actual: raw_bindings.len() }
+    }
+    let bindings = raw_bindings.clone()
+    let seen: Map<str, bool> = Map.new()
+    let i: u64 = 0u64
+    while i < bindings.len() {
+        let binding = bindings[i].clone()
+        if binding.field.len() == 0u64 { fail TitleMapperError.EmptyFieldName }
+        if seen.contains_str(binding.field.clone()) {
+            fail TitleMapperError.DuplicateField(binding.field.clone())
+        }
+        seen.insert(binding.field.clone(), true)
+        if binding.transforms.len() > TITLE_MAX_TRANSFORMS_PER_BINDING {
+            fail TitleMapperError.TooManyTransforms { field: binding.field.clone(), limit: TITLE_MAX_TRANSFORMS_PER_BINDING }
+        }
+        match binding.fallback.clone() {
+            .Some(fallback) => {
+                if TitleFieldValue.kind(fallback.clone()) != binding.kind {
+                    fail TitleMapperError.FallbackKindMismatch {
+                        field: binding.field.clone()
+                        expected: binding.kind
+                        actual: TitleFieldValue.kind(fallback.clone())
+                    }
+                }
+                try {
+                    validate_fallback_value(fallback.clone(), policy)?
+                } catch {
+                    error => {
+                        fail TitleMapperError.InvalidFallback { field: binding.field.clone(), error }
+                    }
+                }
+            }
+            .None => {}
+        }
+        i += 1u64
+    }
+    TitleMapper { bindings, policy }
+}
+
+priv fn map_title_binding(binding: TitleFieldBinding, row: DataValue, policy: CoercionPolicy) -> (Option<TitleFieldValue>, TitleFieldStatus) {
+    let chain_has_fallback = has_fallback(binding.transforms.clone())
+    let extracted: DataValue = try {
+        DataPath.extract(binding.source.clone(), row.clone())?
+    } catch {
+        e => {
+            if path_error_is_missing(e.clone()) {
+                if chain_has_fallback {
+                    .Null
+                } else {
+                    return (.None, .Missing)
+                }
+            } else {
+                return (.None, .Path(e))
+            }
+        }
+    }
+    let value = extracted
+    if value.is_null() && !chain_has_fallback { return (.None, .Missing) }
+    for transform in binding.transforms {
+        let mapped: DataValue = try {
+            Transform.apply(transform.clone(), value.clone(), row.clone())?
+        } catch {
+            error => { return (.None, .Transform(error)) }
+        }
+        value = mapped
+    }
+    if value.is_null() { return (.None, .Missing) }
+    if binding.kind != .Text && policy.empty_string_is_missing {
+        match value.clone() {
+            .String(text) => {
+                if std.text.trim(text.clone()).len() == 0u64 { return (.None, .Missing) }
+            }
+            _ => {}
+        }
+    }
+    try {
+        let coerced = coerce_title_value(value.clone(), binding.kind, policy)?
+        (.Some(coerced), .Mapped)
+    } catch {
+        error => (.None, .Coercion(error))
+    }
+}
+
+pub fn TitleMapper.map_row(mapper: TitleMapper, row: DataValue) -> TitleMappingReport {
+    let values: Map<str, TitleFieldValue> = Map.new()
+    let fields: Vec<TitleFieldReport> = []
+    for binding in mapper.bindings {
+        let (resolved, status) = map_title_binding(binding.clone(), row.clone(), mapper.policy)
+        let final_status = match resolved.clone() {
+            .Some(value) => {
+                values.insert(binding.field.clone(), value)
+                status
+            }
+            .None => {
+                if status == .Missing {
+                    match binding.fallback.clone() {
+                        .Some(fallback) => {
+                            values.insert(binding.field.clone(), fallback)
+                            TitleFieldStatus.Fallback
+                        }
+                        .None => if binding.required { TitleFieldStatus.Missing } else { TitleFieldStatus.Omitted }
+                    }
+                } else {
+                    status
+                }
+            }
+        }
+        fields.push(TitleFieldReport { field: binding.field.clone(), status: final_status })
+    }
+    TitleMappingReport { values, fields }
+}
+
+pub fn TitleMapper.map_table_row(mapper: TitleMapper, table: DataTable, row_index: u64) -> TitleMappingReport {
+    match DataTable.row_object(table, row_index) {
+        .Some(row) => TitleMapper.map_row(mapper, row)
+        .None => TitleMapper.map_row(mapper, .Object(Map.new()))
+    }
+}
+
+pub fn TitleMapper.apply_row(
+    mapper: TitleMapper,
+    table: DataTable,
+    row_index: u64,
+    previous: Map<str, TitleFieldValue>,
+    policy: RowOutOfRangePolicy
+) -> TitleRowResult {
+    if row_index < table.rows.len() {
+        let report = TitleMapper.map_table_row(mapper.clone(), table.clone(), row_index)
+        let updates = TitleMappingReport.updates(report.clone())
+        return TitleRowResult {
+            updates
+            values: report.values
+            fields: report.fields
+            stale: false
+        }
+    }
+    let values: Map<str, TitleFieldValue> = Map.new()
+    let fields: Vec<TitleFieldReport> = []
+    let updates: Vec<TitleTargetUpdate> = []
+    match policy {
+        .Clear => {
+            for binding in mapper.bindings {
+                fields.push(TitleFieldReport { field: binding.field.clone(), status: .Omitted })
+            }
+        }
+        .KeepPrevious => {
+            for binding in mapper.bindings {
+                match previous.get_cloned_str(binding.field.clone()) {
+                    .Some(prev) => {
+                        values.insert(binding.field.clone(), prev.clone())
+                        updates.push(TitleTargetUpdate { field_id: binding.field.clone(), value: prev })
+                        fields.push(TitleFieldReport { field: binding.field.clone(), status: .Retained })
+                    }
+                    .None => {
+                        match binding.fallback.clone() {
+                            .Some(fallback) => {
+                                values.insert(binding.field.clone(), fallback.clone())
+                                updates.push(TitleTargetUpdate { field_id: binding.field.clone(), value: fallback })
+                                fields.push(TitleFieldReport { field: binding.field.clone(), status: .Fallback })
+                            }
+                            .None => {
+                                let status: TitleFieldStatus = if binding.required { .Missing } else { .Omitted }
+                                fields.push(TitleFieldReport { field: binding.field.clone(), status })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .UseBindingFallback => {
+            let report = TitleMapper.map_row(mapper.clone(), .Object(Map.new()))
+            for update in TitleMappingReport.updates(report.clone()) { updates.push(update.clone()) }
+            for field in report.fields { fields.push(field.clone()) }
+            for binding in mapper.bindings {
+                match report.values.get_cloned_str(binding.field.clone()) {
+                    .Some(v) => { values.insert(binding.field.clone(), v) }
+                    .None => {}
+                }
+            }
+        }
+    }
+    TitleRowResult { updates, values, fields, stale: true }
+}
+
+@derive(Eq, Show)
+pub struct TitleRowResult {
+    pub updates: Vec<TitleTargetUpdate>
+    pub values: Map<str, TitleFieldValue>
+    pub fields: Vec<TitleFieldReport>
+    pub stale: bool
+}

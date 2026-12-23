@@ -1,0 +1,208 @@
+namespace freemix.studio
+
+/// A numeric socket address (IPv4 `a.b.c.d:port` or bracketed IPv6
+/// `[addr]:port`), matching the Rust `SocketAddr::from_str` shapes Studio
+/// accepts on its command line and readiness records.
+@derive(Eq, Show, std.Json)
+pub struct StudioSocketAddr {
+    /// Host text: dotted IPv4 without brackets, or IPv6 literal without brackets.
+    pub host: str
+    pub port: u16
+}
+
+/// Why a socket address text could not be parsed.
+@derive(Copy, Eq, Show)
+pub enum StudioAddrError {
+    EmptyHost
+    InvalidPort
+    InvalidIpv4
+    InvalidIpv6
+    MissingBrackets
+}
+
+priv fn studio_find_index(text: str, needle: str) -> Option<u64> {
+    let found: Option<u64> = try {
+        .Some(std.text.find(text.clone(), needle.clone())?)
+    } catch {
+        _ => .None
+    }
+    found
+}
+
+pub fn StudioSocketAddr.parse(text: str) -> StudioSocketAddr fails { StudioAddrError } {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 { fail StudioAddrError.EmptyHost }
+    if std.text.starts_with(trimmed.clone(), "[") {
+        let close = match studio_find_index(trimmed.clone(), "]") {
+            .Some(value) => value,
+            .None => fail StudioAddrError.MissingBrackets,
+        }
+        if close + 1 >= trimmed.len() || std.text.byte(trimmed.clone(), close + 1) != ':' {
+            fail StudioAddrError.MissingBrackets
+        }
+        let host: str = trimmed[1..close].clone()
+        if !studio_valid_ipv6(host.clone()) { fail StudioAddrError.InvalidIpv6 }
+        let port_text: str = trimmed[close + 2..trimmed.len()].clone()
+        let port = studio_parse_port(port_text)?
+        StudioSocketAddr { host, port }
+    } else {
+        let parts = match (try std.text.split_once(trimmed.clone(), ":")) {
+            .Ok(pair) => pair,
+            .Err(_) => fail StudioAddrError.InvalidPort,
+        }
+        let host: str = parts.before.clone()
+        let port_text: str = parts.after.clone()
+        if host.contains(":") { fail StudioAddrError.MissingBrackets }
+        if !studio_valid_ipv4(host.clone()) { fail StudioAddrError.InvalidIpv4 }
+        let port = studio_parse_port(port_text)?
+        StudioSocketAddr { host, port }
+    }
+}
+
+pub fn StudioSocketAddr.parse_or_none(text: str) -> Option<StudioSocketAddr> {
+    let parsed: Option<StudioSocketAddr> = try {
+        .Some(StudioSocketAddr.parse(text.clone())?)
+    } catch {
+        _ => .None
+    }
+    parsed
+}
+
+/// Canonical text form; IPv6 hosts are bracketed.
+pub fn StudioSocketAddr.to_text(addr: StudioSocketAddr) -> str {
+    if addr.host.contains(":") {
+        "[${addr.host}]:${addr.port}"
+    } else {
+        "${addr.host}:${addr.port}"
+    }
+}
+
+pub fn StudioSocketAddr.is_loopback(addr: StudioSocketAddr) -> bool {
+    if addr.host == "::1" { return true }
+    if addr.host.starts_with("127.") {
+        return studio_valid_ipv4(addr.host.clone())
+    }
+    false
+}
+
+pub fn StudioSocketAddr.has_nonzero_port(addr: StudioSocketAddr) -> bool {
+    addr.port != 0
+}
+
+pub fn StudioSocketAddr.with_port(addr: StudioSocketAddr, port: u16) -> StudioSocketAddr {
+    StudioSocketAddr { host: addr.host.clone(), port }
+}
+
+pub fn studio_default_listen() -> StudioSocketAddr {
+    StudioSocketAddr { host: "127.0.0.1".clone(), port: 0 }
+}
+
+pub fn studio_default_listen_text() -> str {
+    "127.0.0.1:0"
+}
+
+priv fn studio_parse_port(text: str) -> u16 fails { StudioAddrError } {
+    if text.len() == 0 || text.len() > 5 { fail StudioAddrError.InvalidPort }
+    for i in 0..text.len() {
+        let byte = std.text.byte(text.clone(), i)
+        if byte < '0' || byte > '9' { fail StudioAddrError.InvalidPort }
+    }
+    let parsed: Option<u16> = try {
+        .Some(std.num.parse_u16(text.clone())?)
+    } catch {
+        _ => .None
+    }
+    match parsed {
+        .Some(value) => value,
+        .None => fail StudioAddrError.InvalidPort,
+    }
+}
+
+priv fn studio_valid_ipv4(host: str) -> bool {
+    let bytes = std.bytes.of_str(host.clone())
+    let octets: u64 = 1
+    let digits: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '.' {
+            if digits == 0 || digits > 3 { return false }
+            octets += 1
+            digits = 0
+        } else if b >= '0' && b <= '9' {
+            if digits == 0 && b == '0' && i + 1 < bytes.len() && bytes[i + 1] != '.' {
+                return false
+            }
+            digits += 1
+        } else {
+            return false
+        }
+        i += 1
+    }
+    if digits == 0 || digits > 3 || octets != 4 { return false }
+    let parts = std.text.split(host.clone(), ".")
+    for part in parts {
+        let value: Option<u64> = try {
+            .Some(std.num.parse_u64(part.clone())?)
+        } catch {
+            _ => .None
+        }
+        match value {
+            .Some(v) => if v > 255 { return false },
+            .None => return false,
+        }
+    }
+    true
+}
+
+priv fn studio_hex_digit(b: u8) -> Option<u16> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u16()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10).to_u16()) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A' + 10).to_u16()) }
+    else { .None }
+}
+
+priv fn studio_ipv6_group_ok(part: str) -> bool {
+    if part.len() == 0 || part.len() > 4 { return false }
+    let value: u32 = 0
+    for j in 0..part.len() {
+        let digit = match studio_hex_digit(std.text.byte(part.clone(), j)) {
+            .Some(d) => d.to_u32(),
+            .None => return false,
+        }
+        value = value * 16 + digit
+    }
+    value <= 65535
+}
+
+/// A bounded IPv6 literal validator: eight 16-bit groups, at most one `::`
+/// compression (`::1`, `fe80::1`), and no zone identifier.
+priv fn studio_valid_ipv6(host: str) -> bool {
+    if host.len() == 0 { return false }
+    let bytes = std.bytes.of_str(host.clone())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == ':'
+        if !ok { return false }
+    }
+    if std.text.count(host.clone(), "::") > 1 { return false }
+    let compressed = host.contains("::")
+    let parts = std.text.split(host.clone(), ":")
+    let total: u64 = 0
+    for part in parts {
+        if part.len() > 0 {
+            if !studio_ipv6_group_ok(part.clone()) { return false }
+            total += 1
+        }
+    }
+    if compressed {
+        if total >= 8 { return false }
+        // A lone leading or trailing single colon (":1" or "1:") is invalid unless
+        // it is part of "::"; reject segments with empty groups other than the
+        // compression point by checking the split length.
+        if parts.len() > total + 2 { return false }
+        true
+    } else {
+        total == 8 && parts.len() == 8
+    }
+}

@@ -1,0 +1,459 @@
+namespace freemix.ptz
+
+// Coalescing intent queue and bounded VISCA-over-IP command queue tests.
+
+priv fn queue_camera(text: str) -> CameraId {
+    let result: Result<CameraId, CameraIdError> = try CameraId.make(text)
+    match result {
+        .Ok(id) => id
+        .Err(_) => CameraId { value: "cam" }
+    }
+}
+
+priv fn continuous_intent(source: ContinuousSource, pan: i32) -> PtzIntent {
+    PtzIntent.MoveContinuous(ContinuousMove { source, pan, tilt: 0, zoom: 0, focus: 0 })
+}
+
+priv fn stop_frame() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(0x81)
+    out.push(0x01)
+    out.push(0x06)
+    out.push(0x04)
+    out.push(0xFF)
+    out
+}
+
+priv fn reply_packet(sequence: u32, payload: Vec<u8>) -> ViscaIpPacket {
+    ViscaIpPacket { payload_type: .Reply, sequence, payload: payload.clone() }
+}
+
+priv fn control_reply_packet(sequence: u32, payload: Vec<u8>) -> ViscaIpPacket {
+    ViscaIpPacket { payload_type: .ControlReply, sequence, payload: payload.clone() }
+}
+
+
+priv fn make_coalescing_queue(capacity: u64) -> CoalescingQueue {
+    let result: Result<CoalescingQueue, QueueError> = try CoalescingQueue.new(capacity)
+    match result {
+        .Ok(queue) => queue
+        .Err(_) => CoalescingQueue { capacity: 1, items: Vec.new() }
+    }
+}
+
+priv fn make_wire_queue(capacity: u64, attempts: u32, resets: u32) -> ViscaCommandQueue {
+    let result: Result<ViscaCommandQueue, ViscaQueueError> = try ViscaCommandQueue.new(capacity, attempts, resets)
+    match result {
+        .Ok(queue) => queue
+        .Err(_) => ViscaCommandQueue {
+            capacity: 1,
+            max_attempts: 1,
+            max_sequence_resets: 0,
+            sequencer: ViscaIpSequencer.new(),
+            pending: Vec.new(),
+            in_flight: .None,
+            failed: Vec.new(),
+            sent: 0,
+            retransmitted: 0,
+            completed: 0,
+            unmatched: 0,
+            malformed: 0,
+            timeouts: 0,
+            sequence_resets: 0,
+        }
+    }
+}
+
+test "coalescing queue coalesces adjacent continuous input and protects discrete intents" {
+    assert (try CoalescingQueue.new(0)).is_err()
+    let queue = CoalescingQueue.new(2)?
+    assert queue.capacity() == 2
+    assert queue.is_empty()
+    let cam = queue_camera("cam-a")
+    let first = QueuedIntent.new(cam.clone(), continuous_intent(.Joystick, 1))
+    assert queue.push(first)? == .Enqueued
+    let second = QueuedIntent.new(cam.clone(), continuous_intent(.Joystick, 4))
+    assert queue.push(second)? == .Coalesced
+    assert queue.len() == 1
+    let items = queue.items()
+    match items[0].intent.clone() {
+        .MoveContinuous(movement) => assert movement.pan == 4
+        _ => assert false
+    }
+    let other_source = QueuedIntent.new(cam.clone(), continuous_intent(.Mouse, 7))
+    assert queue.push(other_source)? == .Enqueued
+    assert queue.len() == 2
+    let stop = QueuedIntent.new(cam.clone(), PtzIntent.Stop)
+    assert queue.push(stop)? == .ReplacedContinuous
+    assert queue.len() == 2
+    let items2 = queue.items()
+    assert items2[0].intent == PtzIntent.MoveContinuous(ContinuousMove {
+        source: .Mouse, pan: 7, tilt: 0, zoom: 0, focus: 0,
+    })
+    assert items2[1].intent == PtzIntent.Stop
+    let home = QueuedIntent.new(cam.clone(), PtzIntent.Home)
+    assert queue.push(home)? == .ReplacedContinuous
+    let items3 = queue.items()
+    assert items3[0].intent == PtzIntent.Stop
+    assert items3[1].intent == PtzIntent.Home
+    let dropped = queue.push(QueuedIntent.new(cam.clone(), continuous_intent(.Joystick, 2)))?
+    assert dropped == .DroppedContinuous
+    let rejected: Result<PushOutcome, QueueError> = try queue.push(QueuedIntent.new(cam.clone(), PtzIntent.Stop))
+    assert rejected.is_err()
+    assert queue.len() == 2
+
+    let popped = queue.pop()
+    match popped {
+        .Some(queued) => assert queued.intent == PtzIntent.Stop
+        .None => assert false
+    }
+    let popped2 = queue.pop()
+    match popped2 {
+        .Some(queued) => assert queued.intent == PtzIntent.Home
+        .None => assert false
+    }
+    assert queue.pop() is .None
+}
+
+test "coalescing queue drops continuous input when all slots are discrete" {
+    let queue = CoalescingQueue.new(2)?
+    let cam = queue_camera("cam-a")
+    assert queue.push(QueuedIntent.new(cam.clone(), PtzIntent.Home))? == .Enqueued
+    assert queue.push(QueuedIntent.new(cam.clone(), PtzIntent.Stop))? == .Enqueued
+    let continuous = QueuedIntent.new(cam.clone(), continuous_intent(.Mouse, 3))
+    assert queue.push(continuous)? == .DroppedContinuous
+    assert queue.len() == 2
+    let rejected: Result<PushOutcome, QueueError> = try queue.push(QueuedIntent.new(cam.clone(), PtzIntent.Home))
+    assert rejected.is_err()
+    match queue.pop() {
+        .Some(queued) => assert queued.intent == PtzIntent.Home
+        .None => assert false
+    }
+    match queue.pop() {
+        .Some(queued) => assert queued.intent == PtzIntent.Stop
+        .None => assert false
+    }
+    assert queue.pop() is .None
+}
+
+test "coalescing queue property respects capacity and coalescing" {
+    verify.property(.{ seed: 271, trials: 120 }) { mut t =>
+        let capacity = t.uint_span(1, 4)
+        let queue = make_coalescing_queue(capacity)
+        let cam = queue_camera("cam-a")
+        let ok = true
+        let i: u64 = 0
+        while i < 40 {
+            let action = t.pick(5)
+            let len_before = queue.len()
+            if action < 2 {
+                let source = if action == 0 { ContinuousSource.Joystick } else { ContinuousSource.Mouse }
+                let intent = continuous_intent(source, t.int_span(-20, 20).to_i32())
+                let outcome = queue.push(QueuedIntent.new(cam.clone(), intent)) catch { _ => PushOutcome.DroppedContinuous }
+                let len_after = queue.len()
+                if len_after > capacity { ok = false }
+                if outcome == .Coalesced && len_after != len_before { ok = false }
+                if outcome == .DroppedContinuous && len_after != len_before { ok = false }
+            } else if action == 2 {
+                let intent = if t.pick(2) == 0 { PtzIntent.Stop } else { PtzIntent.Home }
+                let result: Result<PushOutcome, QueueError> = try queue.push(QueuedIntent.new(cam.clone(), intent))
+                match result {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+                if queue.len() > capacity { ok = false }
+            } else if action == 3 {
+                let popped = queue.pop()
+                if popped is .Some(_) {
+                    if queue.len() + 1 != len_before { ok = false }
+                } else if len_before != 0 {
+                    ok = false
+                }
+            } else {
+                if queue.len() > capacity { ok = false }
+            }
+            if !ok { return false }
+            i += 1
+        }
+        ok
+    }
+}
+
+test "wire queue enforces capacity sequences and matched completion" {
+    assert (try ViscaCommandQueue.new(0, 1, 1)).is_err()
+    assert (try ViscaCommandQueue.new(1, 0, 1)).is_err()
+    let queue = ViscaCommandQueue.new(2, 2, 1)?
+    assert queue.capacity() == 2
+    let payload = stop_frame()
+    queue.enqueue(.Command, payload.view_of())?
+    queue.enqueue(.Command, payload.view_of())?
+    assert queue.pending_len() == 2
+    assert queue.active_len() == 2
+    assert (try queue.enqueue(.Command, payload.view_of())).is_err()
+    let empty: Vec<u8> = Vec.new()
+    assert (try queue.enqueue(.Command, empty.view_of())).is_err()
+
+    let sent = queue.schedule() ?? ViscaIpPacket { payload_type: .Command, sequence: 99, payload: Vec.new() }
+    assert sent.payload_type == .Command
+    assert sent.sequence == 0
+    assert sent.payload == payload
+    assert queue.in_flight_sequence() == .Some(0)
+    assert queue.in_flight_attempts() == .Some(1)
+    assert queue.schedule() is .None
+    assert queue.active_len() == 2
+
+    let stale = queue.on_reply(reply_packet(5, {
+        let ack: Vec<u8> = Vec.new()
+        ack.push(0x90)
+        ack.push(0x41)
+        ack.push(0xFF)
+        ack
+    }))
+    assert stale is .Unmatched { expected: .Some(0), got: 5 }
+    assert queue.in_flight_sequence() == .Some(0)
+
+    let ack_bytes: Vec<u8> = Vec.new()
+    ack_bytes.push(0x90)
+    ack_bytes.push(0x41)
+    ack_bytes.push(0xFF)
+    let ack = queue.on_reply(reply_packet(0, ack_bytes))
+    assert ack == .Ack { sequence: 0, socket: 1 }
+    assert queue.in_flight_sequence() == .Some(0)
+
+    let timeout = queue.on_timeout()
+    match timeout {
+        .Retransmit { packet, attempts } => {
+            assert attempts == 2
+            assert packet.sequence == 0
+            assert queue.in_flight_attempts() == .Some(2)
+        }
+        _ => assert false
+    }
+
+    let completion_bytes: Vec<u8> = Vec.new()
+    completion_bytes.push(0x90)
+    completion_bytes.push(0x51)
+    completion_bytes.push(0xFF)
+    let completed = queue.on_reply(reply_packet(0, completion_bytes))
+    assert completed == .Completed { sequence: 0, data: Vec.new() }
+    assert queue.in_flight_sequence() is .None
+    assert queue.active_len() == 1
+    assert queue.counters().completed == 1
+    assert queue.counters().timeouts == 1
+    assert queue.counters().retransmitted == 1
+
+    let second = queue.schedule() ?? ViscaIpPacket { payload_type: .Command, sequence: 99, payload: Vec.new() }
+    assert second.sequence == 1
+    let error_bytes: Vec<u8> = Vec.new()
+    error_bytes.push(0x90)
+    error_bytes.push(0x61)
+    error_bytes.push(0x41)
+    error_bytes.push(0xFF)
+    let failed = queue.on_reply(reply_packet(1, error_bytes))
+    assert failed == .DeviceError { sequence: 1, code: .CommandNotExecutable }
+    assert queue.failed_count() == 1
+    assert queue.in_flight_sequence() is .None
+    assert queue.active_len() == 0
+    assert queue.schedule() is .None
+    let failed_list = queue.failed()
+    assert failed_list[0].reason == .DeviceError(.CommandNotExecutable)
+    assert failed_list[0].attempts == 1
+}
+
+test "wire queue bounds timeouts and frees the slot after max attempts" {
+    let queue = ViscaCommandQueue.new(1, 2, 1)?
+    queue.enqueue(.Command, stop_frame().view_of())?
+    let packet = queue.schedule() ?? ViscaIpPacket { payload_type: .Command, sequence: 0, payload: Vec.new() }
+    assert packet.sequence == 0
+    let first = queue.on_timeout()
+    assert first is .Retransmit { attempts: 2, .. }
+    let second = queue.on_timeout()
+    assert second == .Failed { sequence: 0, attempts: 2 }
+    assert queue.in_flight_sequence() is .None
+    assert queue.failed_count() == 1
+    assert queue.failed()[0].reason == .Timeout
+    assert queue.active_len() == 0
+
+    queue.enqueue(.Command, stop_frame().view_of())?
+    let next = queue.schedule() ?? ViscaIpPacket { payload_type: .Command, sequence: 99, payload: Vec.new() }
+    assert next.sequence == 1
+    let idle_timeout = queue.on_timeout()
+    assert idle_timeout is .Retransmit { .. }
+    let fresh = ViscaCommandQueue.new(1, 1, 0)?
+    let idle = fresh.on_timeout()
+    assert idle == .Idle
+    let idle_reply = queue.on_reply(reply_packet(7, Vec.new()))
+    assert idle_reply is .Unmatched { .. }
+}
+
+test "wire queue sequence reset is bounded and reissues with a new sequence" {
+    let queue = ViscaCommandQueue.new(1, 2, 1)?
+    queue.enqueue(.Command, stop_frame().view_of())?
+    let first = queue.schedule() ?? ViscaIpPacket { payload_type: .Command, sequence: 0, payload: Vec.new() }
+    assert first.sequence == 0
+    let seq_error: Vec<u8> = Vec.new()
+    seq_error.push(0x0F)
+    seq_error.push(0x01)
+    let reset = queue.on_reply(control_reply_packet(0, seq_error.clone()))
+    match reset {
+        .SequenceReset { old_sequence, new_sequence, reset_packet, packet } => {
+            assert old_sequence == 0
+            assert new_sequence == 1
+            assert reset_packet.payload_type == .ControlCommand
+            assert reset_packet.sequence == 0
+            assert reset_packet.payload == ViscaIpControl.Reset.payload()
+            assert packet.payload_type == .Command
+            assert packet.sequence == 1
+            assert packet.payload == stop_frame()
+        }
+        _ => assert false
+    }
+    assert queue.in_flight_sequence() == .Some(1)
+    assert queue.in_flight_attempts() == .Some(1)
+    assert queue.counters().sequence_resets == 1
+    let again = queue.on_reply(control_reply_packet(1, seq_error))
+    assert again == .SequenceUnresolved { sequence: 1 }
+    assert queue.in_flight_sequence() is .None
+    assert queue.failed_count() == 1
+    assert queue.failed()[0].reason == .SequenceUnresolved
+
+    let strict = ViscaCommandQueue.new(1, 1, 0)?
+    strict.enqueue(.Command, stop_frame().view_of())?
+    let scheduled = strict.schedule() ?? ViscaIpPacket { payload_type: .Command, sequence: 0, payload: Vec.new() }
+    assert scheduled.sequence == 0
+    let immediate_error: Vec<u8> = Vec.new()
+    immediate_error.push(0x0F)
+    immediate_error.push(0x01)
+    let immediate = strict.on_reply(control_reply_packet(0, immediate_error))
+    assert immediate == .SequenceUnresolved { sequence: 0 }
+    assert strict.failed_count() == 1
+}
+
+test "wire queue classifies malformed unexpected and message-type replies" {
+    let queue = ViscaCommandQueue.new(2, 3, 1)?
+    queue.enqueue(.Command, stop_frame().view_of())?
+    let packet = queue.schedule() ?? ViscaIpPacket { payload_type: .Command, sequence: 0, payload: Vec.new() }
+    assert packet.sequence == 0
+
+    let malformed: Vec<u8> = Vec.new()
+    malformed.push(0x01)
+    malformed.push(0xFF)
+    assert queue.on_reply(reply_packet(0, malformed)) == .Malformed { sequence: 0 }
+    assert queue.in_flight_sequence() == .Some(0)
+    assert queue.counters().malformed == 1
+
+    let unexpected: Vec<u8> = Vec.new()
+    unexpected.push(0x88)
+    unexpected.push(0x30)
+    unexpected.push(0x02)
+    unexpected.push(0xFF)
+    assert queue.on_reply(reply_packet(0, unexpected)) == .UnexpectedReply { sequence: 0 }
+    assert queue.in_flight_sequence() == .Some(0)
+
+    let wrong_type = ViscaIpPacket { payload_type: .Inquiry, sequence: 0, payload: stop_frame() }
+    assert queue.on_reply(wrong_type) is .Unmatched { .. }
+
+    let message_type_error: Vec<u8> = Vec.new()
+    message_type_error.push(0x0F)
+    message_type_error.push(0x02)
+    let result = queue.on_reply(control_reply_packet(0, message_type_error))
+    assert result == .MessageTypeError { sequence: 0 }
+    assert queue.failed_count() == 1
+    assert queue.failed()[0].reason == .MessageType
+    assert queue.in_flight_sequence() is .None
+
+    let idle_queue = ViscaCommandQueue.new(1, 1, 0)?
+    assert idle_queue.on_reply(reply_packet(0, Vec.new())) == .Idle
+    assert idle_queue.on_reply(control_reply_packet(0, Vec.new())) == .Idle
+}
+
+test "wire queue property keeps bounds and bounded retries" {
+    verify.property(.{ seed: 613, trials: 140 }) { mut t =>
+        let capacity = t.uint_span(1, 3)
+        let max_attempts = t.uint_span(1, 3).to_u32()
+        let max_resets = t.uint_span(0, 2).to_u32()
+        let queue = make_wire_queue(capacity, max_attempts, max_resets)
+        let ok = true
+        let i: u64 = 0
+        while i < 80 {
+            let action = t.pick(11)
+            if action == 0 {
+                let result: Result<(), ViscaQueueError> = try queue.enqueue(.Command, stop_frame().view_of())
+                match result { .Ok(_) => {}, .Err(_) => {} }
+            } else if action == 1 {
+                if queue.schedule() is .Some(packet) {
+                    match queue.in_flight_sequence() {
+                        .Some(sequence) => if sequence != packet.sequence { ok = false }
+                        .None => ok = false
+                    }
+                }
+            } else if action == 2 {
+                let outcome = queue.on_timeout()
+                match outcome {
+                    .Retransmit { attempts, .. } => if attempts > max_attempts { ok = false }
+                    .Failed { attempts, .. } => if attempts != max_attempts { ok = false }
+                    .Idle => {}
+                }
+            } else {
+                let sequence: u32 = queue.in_flight_sequence() ?? 0
+                let target: u32 = if action == 3 || action == 6 {
+                    if sequence == 4_294_967_295 { 0 } else { sequence + 1 }
+                } else {
+                    sequence
+                }
+                let reply = if action == 4 {
+                    let body: Vec<u8> = Vec.new()
+                    body.push(0x90)
+                    body.push(0x41)
+                    body.push(0xFF)
+                    reply_packet(target, body)
+                } else if action == 5 {
+                    let body: Vec<u8> = Vec.new()
+                    body.push(0x90)
+                    body.push(0x51)
+                    body.push(0xFF)
+                    reply_packet(target, body)
+                } else if action == 6 {
+                    let body: Vec<u8> = Vec.new()
+                    body.push(0x90)
+                    body.push(0x41)
+                    body.push(0xFF)
+                    reply_packet(target, body)
+                } else if action == 7 {
+                    let body: Vec<u8> = Vec.new()
+                    body.push(0x90)
+                    body.push(0xFF)
+                    reply_packet(target, body)
+                } else if action == 8 {
+                    let body: Vec<u8> = Vec.new()
+                    body.push(0x0F)
+                    body.push(0x01)
+                    control_reply_packet(target, body)
+                } else if action == 9 {
+                    let body: Vec<u8> = Vec.new()
+                    body.push(0x0F)
+                    body.push(0x02)
+                    control_reply_packet(target, body)
+                } else {
+                    let body: Vec<u8> = Vec.new()
+                    body.push(0x90)
+                    body.push(0x61)
+                    body.push(0x41)
+                    body.push(0xFF)
+                    reply_packet(target, body)
+                }
+                let _ = queue.on_reply(reply)
+            }
+            if queue.active_len() > capacity { ok = false }
+            if queue.pending_len() > capacity { ok = false }
+            match queue.in_flight_attempts() {
+                .Some(attempts) => if attempts < 1 || attempts > max_attempts { ok = false }
+                .None => {}
+            }
+            if queue.in_flight_sequence() is .None && queue.in_flight_attempts() is .Some(_) { ok = false }
+            if !ok { return false }
+            i += 1
+        }
+        ok
+    }
+}

@@ -1,0 +1,188 @@
+namespace freemix.persistence
+
+/// A content-addressed asset reference returned by `store_asset`.
+/// `uri` is `asset://<2-char-prefix>/<sha256>` and `key` is the relative
+/// `assets/` path under the bundle root.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct AssetRef {
+    pub hash: str
+    pub size: u64
+    pub uri: str
+    pub key: str
+}
+
+/// Pure digest of asset bytes: lowercase 64-character SHA-256 hex, the same
+/// `ContentDigest` format `fm-persistence::digest` computes.
+pub fn asset_digest(bytes: [u8]) -> str {
+    sha256_hex(bytes)
+}
+
+/// Relative content-addressed key `assets/<first-two-hex>/<full-hash>`.
+/// Source media keys live beneath `assets/`; content addressing adds the
+/// digest fan-out so identical bytes always land on one file.
+pub fn asset_blob_key(hash: str) -> str fails { PersistenceError } {
+    if !is_sha256_hex(hash) {
+        fail PersistenceError.InvalidAssetHash { hash: hash.clone() }
+    }
+    let prefix = hash[0..2].clone()
+    "${ASSETS_DIRECTORY}/${prefix}/${hash}"
+}
+
+pub fn asset_blob_path(root: str, hash: str) -> str fails { PersistenceError } {
+    let key = asset_blob_key(hash)?
+    safe_bundle_path(root, key)?
+}
+
+pub fn asset_ref_for_hash(hash: str, size: u64) -> AssetRef fails { PersistenceError } {
+    let key = asset_blob_key(hash)?
+    let prefix = hash[0..2].clone()
+    AssetRef { hash: hash.clone(), size, uri: asset_uri("${prefix}/${hash}"), key }
+}
+
+/// Verifies that `bytes` hash to `expected_hash`.
+pub fn verify_asset_bytes(bytes: [u8], expected_hash: str) -> bool {
+    is_sha256_hex(expected_hash) && sha256_hex(bytes) == expected_hash
+}
+
+/// Imports `bytes` into the bundle's content-addressed store, enforcing the
+/// standard 32 MiB asset cap.
+pub fn store_asset(root: str, bytes: [u8]) -> AssetRef needs { std.sys.Fs } fails { PersistenceError } {
+    store_asset_bounded(root, bytes, MAX_ASSET_BYTES)?
+}
+
+/// Imports `bytes` with an explicit byte cap (the effective cap is the
+/// smaller of `maximum` and `MAX_ASSET_BYTES`). Identical bytes deduplicate:
+/// importing the same content twice writes one file and returns the same
+/// `AssetRef`. A pre-existing file whose bytes do not match its digest fails
+/// `AssetCorrupt` and is never silently overwritten.
+pub fn store_asset_bounded(root: str, bytes: [u8], maximum: u64) -> AssetRef needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    let cap = if maximum < MAX_ASSET_BYTES { maximum } else { MAX_ASSET_BYTES }
+    if bytes.len() > cap {
+        fail PersistenceError.AssetTooLarge { bytes: bytes.len(), maximum: cap }
+    }
+    let hash = asset_digest(bytes)
+    let key = asset_blob_key(hash.clone())?
+    let path = safe_bundle_path(root, key.clone())?
+    let exists = path_exists(path)?
+    if exists {
+        let st = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            e => fail fs_io_error(path, e)
+        }
+        if !(st.kind is std.sys.FileKind.File) {
+            fail PersistenceError.AssetCorrupt { hash: hash.clone(), expected: hash.clone(), actual: "not-a-file" }
+        }
+        let stored = read_bytes_bounded(path, MAX_ASSET_BYTES, "asset")?
+        let actual = asset_digest(stored.view_of())
+        if actual != hash {
+            fail PersistenceError.AssetCorrupt { hash: hash.clone(), expected: hash.clone(), actual }
+        }
+        return asset_ref_for_hash(hash, bytes.len())?
+    }
+    let dir = path_parent(path)
+    ensure_dir(dir)?
+    write_bytes_atomic(path, bytes.to_vec())?
+    asset_ref_for_hash(hash, bytes.len())?
+}
+
+/// Loads an asset by digest, verifying the stored bytes hash back to `hash`.
+/// Nonexistent hashes fail `MissingAsset`; mismatched bytes fail
+/// `AssetCorrupt`. A malformed digest fails `InvalidAssetHash`.
+pub fn load_asset(root: str, hash: str) -> Vec<u8> needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    if !is_sha256_hex(hash) {
+        fail PersistenceError.InvalidAssetHash { hash: hash.clone() }
+    }
+    let path = asset_blob_path(root, hash.clone())?
+    let exists = path_exists(path)?
+    if !exists {
+        fail PersistenceError.MissingAsset { hash: hash.clone() }
+    }
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail fs_io_error(path, e)
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail PersistenceError.MissingAsset { hash: hash.clone() }
+    }
+    if st.len > MAX_ASSET_BYTES {
+        fail PersistenceError.AssetTooLarge { bytes: st.len, maximum: MAX_ASSET_BYTES }
+    }
+    let bytes = read_bytes_bounded(path, MAX_ASSET_BYTES, "asset")?
+    let actual = asset_digest(bytes.view_of())
+    if actual != hash {
+        fail PersistenceError.AssetCorrupt { hash: hash.clone(), expected: hash.clone(), actual }
+    }
+    bytes
+}
+
+/// Reads an asset and returns whether it exists and verifies.
+pub fn verify_stored_asset(root: str, hash: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = load_asset(root, hash.clone())?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+/// Lists content-addressed assets under `assets/<2-hex>/<64-hex>`, sorted by
+/// hash. Other asset subdirectories (`luts`, `titles`, `fonts`) are ignored.
+pub fn list_assets(root: str) -> Vec<AssetRef> needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    let out: Vec<AssetRef> = Vec.new()
+    let assets = assets_root(root)
+    if !path_exists(assets)? {
+        return out
+    }
+    let buckets = try {
+        std.sys.Fs.list(assets)?
+    } catch {
+        e => fail fs_io_detail(assets, e)
+    }
+    for bucket in buckets {
+        if !(bucket.kind is std.sys.FileKind.Dir) || bucket.name.len() != 2 || !is_lower_hex(bucket.name) {
+            continue
+        }
+        let dir = join_path(assets, bucket.name.clone())
+        let files = try {
+            std.sys.Fs.list(dir)?
+        } catch {
+            e => fail fs_io_detail(dir, e)
+        }
+        for file in files {
+            if !(file.kind is std.sys.FileKind.File) || !is_sha256_hex(file.name) {
+                continue
+            }
+            if file.name[0..2].clone() != bucket.name {
+                continue
+            }
+            let path = join_path(dir, file.name.clone())
+            let st = try {
+                std.sys.Fs.stat(path)?
+            } catch {
+                e => fail fs_io_error(path, e)
+            }
+            out.push(asset_ref_for_hash(file.name.clone(), st.len)?)
+        }
+    }
+    out.sort_by(|a: AssetRef, b: AssetRef| -> std.Ordering {
+        a.hash.cmp(b.hash)
+    })
+    out
+}
+
+priv fn is_lower_hex(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+    }
+    true
+}

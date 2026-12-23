@@ -1,0 +1,688 @@
+namespace freemix.webui
+
+// Replicated show state consumed by the transport-free web models. This is
+// the browser-facing projection of the daemon's snapshot/events: the same
+// fields the Rust `OperatorSurface`, `TallyBoard`, `ManualTransitionModel`,
+// `FadeToBlackModel`, `OverlayControls`, `StingerControls`, and `TitleEditor`
+// read, without any protocol codec dependency.
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct FadeToBlackPosition {
+    pub numerator: u16
+}
+
+pub const FADE_TO_BLACK_LIVE: FadeToBlackPosition = FadeToBlackPosition { numerator: 0 }
+pub const FADE_TO_BLACK_BLACK: FadeToBlackPosition = FadeToBlackPosition { numerator: 65_535 }
+
+pub fn FadeToBlackPosition.new(numerator: u16) -> FadeToBlackPosition {
+    FadeToBlackPosition { numerator }
+}
+
+pub fn FadeToBlackPosition.from_basis_points(basis_points: u64) -> FadeToBlackPosition {
+    let bounded = basis_points
+    if bounded > 65_535 { bounded = 65_535 }
+    FadeToBlackPosition { numerator: bounded.to_u16() }
+}
+
+pub fn FadeToBlackPosition.fraction(position: FadeToBlackPosition) -> f64 {
+    position.numerator.to_f64() / 65_535.0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct FadeToBlackState {
+    pub target_active: bool
+    pub position: FadeToBlackPosition
+}
+
+pub fn FadeToBlackState.live() -> FadeToBlackState {
+    FadeToBlackState { target_active: false, position: FADE_TO_BLACK_LIVE }
+}
+
+pub fn FadeToBlackState.black() -> FadeToBlackState {
+    FadeToBlackState { target_active: true, position: FADE_TO_BLACK_BLACK }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ManualTransitionKind {
+    Fade
+    AlphaFade
+    Wipe
+    VerticalWipe
+    Slide
+    VerticalSlide
+    Zoom
+    Fly
+    FlyRotate
+    Cube
+    CubeZoom
+    CrossZoom
+    Merge
+    Stinger { slot: u8, duration_frames: u32 }
+}
+
+pub fn ManualTransitionKind.token(kind: ManualTransitionKind) -> str {
+    match kind {
+        .Fade => "fade"
+        .AlphaFade => "alpha_fade"
+        .Wipe => "wipe"
+        .VerticalWipe => "vertical_wipe"
+        .Slide => "slide"
+        .VerticalSlide => "vertical_slide"
+        .Zoom => "zoom"
+        .Fly => "fly"
+        .FlyRotate => "fly_rotate"
+        .Cube => "cube"
+        .CubeZoom => "cube_zoom"
+        .CrossZoom => "cross_zoom"
+        .Merge => "merge"
+        .Stinger { slot, .. } => "stinger_${slot}"
+    }
+}
+
+pub fn ManualTransitionKind.duration_frames(kind: ManualTransitionKind) -> Option<u32> {
+    match kind {
+        .Stinger { duration_frames, .. } => .Some(duration_frames),
+        _ => .None,
+    }
+}
+
+pub fn ManualTransitionKind.from_token(token: str) -> Option<ManualTransitionKind> {
+    match token {
+        "fade" => .Some(.Fade)
+        "alpha_fade" => .Some(.AlphaFade)
+        "wipe" => .Some(.Wipe)
+        "vertical_wipe" => .Some(.VerticalWipe)
+        "slide" => .Some(.Slide)
+        "vertical_slide" => .Some(.VerticalSlide)
+        "zoom" => .Some(.Zoom)
+        "fly" => .Some(.Fly)
+        "fly_rotate" => .Some(.FlyRotate)
+        "cube" => .Some(.Cube)
+        "cube_zoom" => .Some(.CubeZoom)
+        "cross_zoom" => .Some(.CrossZoom)
+        "merge" => .Some(.Merge)
+        _ => .None,
+    }
+}
+
+/// Exact normalized manual-transition position in basis points, 0..=10_000.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ManualTransitionPosition {
+    pub basis_points: u16
+}
+
+pub const MANUAL_POSITION_MAX: u16 = 10_000
+
+pub fn ManualTransitionPosition.new(basis_points: u16) -> Option<ManualTransitionPosition> {
+    if basis_points <= MANUAL_POSITION_MAX {
+        .Some(ManualTransitionPosition { basis_points })
+    } else {
+        .None
+    }
+}
+
+pub fn ManualTransitionPosition.start() -> ManualTransitionPosition {
+    ManualTransitionPosition { basis_points: 0 }
+}
+
+pub fn ManualTransitionPosition.end() -> ManualTransitionPosition {
+    ManualTransitionPosition { basis_points: MANUAL_POSITION_MAX }
+}
+
+/// Converts a raw T-bar slider value to a clamped protocol position.
+pub fn clamp_manual_position(raw: i64) -> ManualTransitionPosition {
+    let bounded: i64 = raw
+    if bounded < 0 { bounded = 0 }
+    if bounded > 10_000 { bounded = 10_000 }
+    ManualTransitionPosition { basis_points: bounded.to_u16() }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ManualTransitionState {
+    pub kind: ManualTransitionKind
+    pub from: freemix.types.InputId
+    pub to: freemix.types.InputId
+    pub interval_start: ManualTransitionPosition
+    pub position: ManualTransitionPosition
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ManualTransitionStatus {
+    Inactive
+    Active { state: ManualTransitionState }
+}
+
+pub fn ManualTransitionStatus.is_active(status: ManualTransitionStatus) -> bool {
+    match status {
+        .Active { .. } => true,
+        .Inactive => false,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OverlayTransitionKind {
+    Cut
+    Fade
+    Wipe
+    VerticalWipe
+    Slide
+    VerticalSlide
+    Zoom
+    Fly
+    FlyRotate
+    Cube
+    CubeZoom
+    CrossZoom
+    Merge
+}
+
+pub fn OverlayTransitionKind.token(kind: OverlayTransitionKind) -> str {
+    match kind {
+        .Cut => "cut"
+        .Fade => "fade"
+        .Wipe => "wipe"
+        .VerticalWipe => "vertical_wipe"
+        .Slide => "slide"
+        .VerticalSlide => "vertical_slide"
+        .Zoom => "zoom"
+        .Fly => "fly"
+        .FlyRotate => "fly_rotate"
+        .Cube => "cube"
+        .CubeZoom => "cube_zoom"
+        .CrossZoom => "cross_zoom"
+        .Merge => "merge"
+    }
+}
+
+pub fn OverlayTransitionKind.from_token(token: str) -> Option<OverlayTransitionKind> {
+    match token {
+        "cut" => .Some(.Cut)
+        "fade" => .Some(.Fade)
+        "wipe" => .Some(.Wipe)
+        "vertical_wipe" => .Some(.VerticalWipe)
+        "slide" => .Some(.Slide)
+        "vertical_slide" => .Some(.VerticalSlide)
+        "zoom" => .Some(.Zoom)
+        "fly" => .Some(.Fly)
+        "fly_rotate" => .Some(.FlyRotate)
+        "cube" => .Some(.Cube)
+        "cube_zoom" => .Some(.CubeZoom)
+        "cross_zoom" => .Some(.CrossZoom)
+        "merge" => .Some(.Merge)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OverlayPositionPreset {
+    FullFrame
+    TopLeft
+    TopRight
+    BottomLeft
+    BottomRight
+}
+
+pub fn OverlayPositionPreset.token(preset: OverlayPositionPreset) -> str {
+    match preset {
+        .FullFrame => "full_frame"
+        .TopLeft => "top_left"
+        .TopRight => "top_right"
+        .BottomLeft => "bottom_left"
+        .BottomRight => "bottom_right"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OverlayBorderPreset {
+    None
+    ThinWhite
+    ThickWhite
+}
+
+pub fn OverlayBorderPreset.token(preset: OverlayBorderPreset) -> str {
+    match preset {
+        .None => "none"
+        .ThinWhite => "thin_white"
+        .ThickWhite => "thick_white"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StingerReadiness {
+    NotRequested
+    Ready
+    Missing
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StingerAudioPolicy {
+    Muted
+    StingerOnly
+    MixWithProgram
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StingerMissingMediaFallback {
+    Cut
+    Fade
+    KeepProgram
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StreamRealizedState {
+    Stopped
+    Starting
+    Live
+    WaitingToReconnect
+    Congested
+    Failed
+    Unavailable
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SendTap {
+    PreFader
+    PostFader
+}
+
+pub const AUX_BUS_COUNT: u64 = 7
+
+/// One strip's send to one aux bus.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct BusSendState {
+    pub enabled: bool
+    pub level_millidb: i64
+    pub tap: SendTap
+}
+
+pub fn BusSendState.unity() -> BusSendState {
+    BusSendState { enabled: true, level_millidb: 0, tap: .PostFader }
+}
+
+pub fn BusSendState.disabled() -> BusSendState {
+    BusSendState { enabled: false, level_millidb: 0, tap: .PostFader }
+}
+
+pub fn BusSendState.level_is_valid(level: i64) -> bool {
+    level >= -96_000 && level <= 24_000
+}
+
+/// Every send of one strip: Master plus aux buses A-G.
+@derive(Eq, Show, std.Json)
+pub struct AudioSends {
+    pub master: bool
+    pub aux: Vec<BusSendState>
+}
+
+pub fn AudioSends.master_only() -> AudioSends {
+    let aux: Vec<BusSendState> = []
+    for _ in 0..AUX_BUS_COUNT {
+        aux.push(BusSendState.disabled())
+    }
+    AudioSends { master: true, aux }
+}
+
+pub fn AudioSends.none() -> AudioSends {
+    let aux: Vec<BusSendState> = []
+    for _ in 0..AUX_BUS_COUNT {
+        aux.push(BusSendState.disabled())
+    }
+    AudioSends { master: false, aux }
+}
+
+pub fn AudioSends.token(sends: AudioSends) -> str {
+    let any_aux: bool = false
+    for send in sends.aux {
+        if send.enabled { any_aux = true }
+    }
+    if !sends.master && !any_aux { return "-" }
+    let text: str = ""
+    if sends.master { text.push("M") }
+    let letters = ["A", "B", "C", "D", "E", "F", "G"]
+    for i in 0..7 {
+        if i < sends.aux.len() && sends.aux[i].enabled {
+            text.push(letters[i])
+        }
+    }
+    text
+}
+
+pub fn AudioSends.from_token(token: str) -> Option<AudioSends> {
+    if token == "-" { return .Some(AudioSends.none()) }
+    if token.len() == 0 { return .None }
+    let sends = AudioSends.none()
+    let start: u64 = 0
+    if std.text.byte(token, 0) == 'M' {
+        sends.master = true
+        start = 1
+    }
+    if start == token.len() { return .Some(sends) }
+    let letters = ["A", "B", "C", "D", "E", "F", "G"]
+    let previous: u64 = 0
+    for i in start..token.len() {
+        let b = std.text.byte(token, i)
+        let found: i64 = -1
+        for j in 0..7 {
+            if b == (letters[j].byte(0)) {
+                found = j.to_i64()
+                break
+            }
+        }
+        if found < 0 { return .None }
+        let index = found.to_u64()
+        if index + 1 <= previous { return .None }
+        previous = index + 1
+        sends.aux[index] = BusSendState { enabled: true, ..sends.aux[index] }
+    }
+    .Some(sends)
+}
+
+pub fn AudioSends.validate(sends: AudioSends) -> bool {
+    if sends.aux.len() != AUX_BUS_COUNT { return false }
+    for send in sends.aux {
+        if !BusSendState.level_is_valid(send.level_millidb) { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq, Hash, Ord, Show, std.Json)
+pub struct TitleFieldId {
+    pub value: u64
+}
+
+pub fn TitleFieldId.new(value: u64) -> Option<TitleFieldId> {
+    if value == 0 { .None } else { .Some(TitleFieldId { value }) }
+}
+
+@derive(Copy, Eq, Hash, Ord, Show, std.Json)
+pub struct StreamTargetId {
+    pub value: u64
+}
+
+pub fn StreamTargetId.new(value: u64) -> Option<StreamTargetId> {
+    if value == 0 { .None } else { .Some(StreamTargetId { value }) }
+}
+
+/// One typed title field value.
+@derive(Eq, Show, std.Json)
+pub enum TitleFieldValue {
+    Text { value: str }
+    Number { value: i64 }
+    Color { red: u8, green: u8, blue: u8, alpha: u8 }
+    Image { asset_uri: str }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum TitleFieldType {
+    Text
+    Number
+    Color
+    Image
+}
+
+pub fn TitleFieldValue.field_type(value: TitleFieldValue) -> TitleFieldType {
+    match value {
+        .Text { .. } => .Text
+        .Number { .. } => .Number
+        .Color { .. } => .Color
+        .Image { .. } => .Image
+    }
+}
+
+pub fn TitleFieldValue.content_bytes(value: TitleFieldValue) -> u64 {
+    match value {
+        .Text { value } => value.len()
+        .Image { asset_uri } => asset_uri.len()
+        .Number { .. } | .Color { .. } => 0
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitleFieldStatus {
+    pub field: TitleFieldId
+    pub name: str
+    pub value: TitleFieldValue
+    pub revision: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitleStatus {
+    pub input: freemix.types.InputId
+    pub name: str
+    pub complete: bool
+    pub field_revision: u64
+    pub fields: Vec<TitleFieldStatus>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InputAudioStripStatus {
+    pub input: freemix.types.InputId
+    pub gain_millidb: i64
+    pub balance_basis_points: i64
+    pub pan_basis_points: i64
+    pub muted: bool
+    pub soloed: bool
+    pub follow_video: bool
+    pub delay_samples: u64
+    pub sends: AudioSends
+}
+
+pub fn InputAudioStripStatus.default_for(input: freemix.types.InputId) -> InputAudioStripStatus {
+    InputAudioStripStatus {
+        input,
+        gain_millidb: 0,
+        balance_basis_points: 0,
+        pan_basis_points: 0,
+        muted: false,
+        soloed: false,
+        follow_video: true,
+        delay_samples: 0,
+        sends: AudioSends.master_only(),
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OverlayStatus {
+    pub channel: u8
+    pub source: Option<freemix.types.InputId>
+    pub active: bool
+    pub opacity: u8
+    pub transition: OverlayTransitionKind
+    pub duration_frames: u32
+    pub position: OverlayPositionPreset
+    pub border: OverlayBorderPreset
+    pub queued_sources: Vec<freemix.types.InputId>
+    pub included_outputs: Vec<freemix.types.OutputId>
+}
+
+pub fn OverlayStatus.empty_channel(channel: u8) -> OverlayStatus {
+    OverlayStatus {
+        channel,
+        source: .None,
+        active: false,
+        opacity: 0,
+        transition: .Cut,
+        duration_frames: 1,
+        position: .FullFrame,
+        border: .None,
+        queued_sources: [],
+        included_outputs: [],
+    }
+}
+
+pub fn empty_overlays() -> Vec<OverlayStatus> {
+    let out: Vec<OverlayStatus> = []
+    for channel in 1..=8 {
+        out.push(OverlayStatus.empty_channel(channel.to_u8()))
+    }
+    out
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct StingerStatus {
+    pub slot: u8
+    pub media_input: freemix.types.InputId
+    pub preload: bool
+    pub cut_point_frames: u32
+    pub audio_policy: StingerAudioPolicy
+    pub missing_media_fallback: StingerMissingMediaFallback
+    pub readiness: StingerReadiness
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct RecordingStatus {
+    pub recorder: u8
+    pub desired_active: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StreamStatus {
+    pub target: StreamTargetId
+    pub name: str
+    pub desired_running: bool
+    pub realized: StreamRealizedState
+    pub detail: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EditLocks {
+    pub project: bool
+    pub locked_inputs: Vec<freemix.types.InputId>
+}
+
+pub fn EditLocks.none() -> EditLocks {
+    EditLocks { project: false, locked_inputs: [] }
+}
+
+pub fn EditLocks.is_input_locked(locks: EditLocks, input: freemix.types.InputId) -> bool {
+    for locked in locks.locked_inputs {
+        if locked == input { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SwitcherView {
+    pub desired_program: freemix.types.InputId
+    pub desired_preview: freemix.types.InputId
+    pub realized_program: freemix.types.InputId
+    pub realized_preview: freemix.types.InputId
+    pub desired_manual_transition: ManualTransitionStatus
+    pub realized_manual_transition: ManualTransitionStatus
+    pub desired_fade_to_black: FadeToBlackState
+    pub realized_fade_to_black: FadeToBlackState
+}
+
+pub fn SwitcherView.initial() -> SwitcherView {
+    let one = freemix.types.InputId { value: 1 }
+    SwitcherView {
+        desired_program: one,
+        desired_preview: one,
+        realized_program: one,
+        realized_preview: one,
+        desired_manual_transition: .Inactive,
+        realized_manual_transition: .Inactive,
+        desired_fade_to_black: FadeToBlackState.live(),
+        realized_fade_to_black: FadeToBlackState.live(),
+    }
+}
+
+/// The replicated show state the browser surface derives its controls from.
+@derive(Eq, Show, std.Json)
+pub struct ClientView {
+    pub show_name: str
+    pub inputs: Vec<freemix.types.InputId>
+    pub input_names: Vec<str>
+    pub switcher: SwitcherView
+    pub input_audio_strips: Vec<InputAudioStripStatus>
+    pub desired_overlays: Vec<OverlayStatus>
+    pub stingers: Vec<StingerStatus>
+    pub recordings: Vec<RecordingStatus>
+    pub streams: Vec<StreamStatus>
+    pub edit_locks: EditLocks
+    pub titles: Vec<TitleStatus>
+    pub titles_on_air: Vec<freemix.types.InputId>
+}
+
+pub fn ClientView.empty() -> ClientView {
+    let one = freemix.types.InputId { value: 1 }
+    ClientView {
+        show_name: "",
+        inputs: [one],
+        input_names: ["Camera 1"],
+        switcher: SwitcherView.initial(),
+        input_audio_strips: [InputAudioStripStatus.default_for(one)],
+        desired_overlays: empty_overlays(),
+        stingers: [],
+        recordings: [],
+        streams: [],
+        edit_locks: EditLocks.none(),
+        titles: [],
+        titles_on_air: [],
+    }
+}
+
+pub fn ClientView.has_input(view: ClientView, input: freemix.types.InputId) -> bool {
+    for candidate in view.inputs {
+        if candidate == input { return true }
+    }
+    false
+}
+
+pub fn ClientView.input_name(view: ClientView, input: freemix.types.InputId) -> Option<str> {
+    for i in 0..view.inputs.len() {
+        if view.inputs[i] == input && i < view.input_names.len() {
+            return .Some(view.input_names[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn ClientView.audio_strip(view: ClientView, input: freemix.types.InputId) -> Option<InputAudioStripStatus> {
+    for strip in view.input_audio_strips {
+        if strip.input == input { return .Some(strip.clone()) }
+    }
+    .None
+}
+
+pub fn ClientView.overlay(view: ClientView, channel: u8) -> Option<OverlayStatus> {
+    for overlay in view.desired_overlays {
+        if overlay.channel == channel { return .Some(overlay.clone()) }
+    }
+    .None
+}
+
+pub fn ClientView.stinger(view: ClientView, slot: u8) -> Option<StingerStatus> {
+    for stinger in view.stingers {
+        if stinger.slot == slot { return .Some(stinger) }
+    }
+    .None
+}
+
+pub fn ClientView.recording(view: ClientView, recorder: u8) -> Option<RecordingStatus> {
+    for status in view.recordings {
+        if status.recorder == recorder { return .Some(status) }
+    }
+    .None
+}
+
+pub fn ClientView.stream(view: ClientView, target: StreamTargetId) -> Option<StreamStatus> {
+    for status in view.streams {
+        if status.target == target { return .Some(status.clone()) }
+    }
+    .None
+}
+
+pub fn ClientView.title(view: ClientView, input: freemix.types.InputId) -> Option<TitleStatus> {
+    for title in view.titles {
+        if title.input == input { return .Some(title.clone()) }
+    }
+    .None
+}
+
+pub fn ClientView.title_on_air(view: ClientView, input: freemix.types.InputId) -> bool {
+    for candidate in view.titles_on_air {
+        if candidate == input { return true }
+    }
+    false
+}

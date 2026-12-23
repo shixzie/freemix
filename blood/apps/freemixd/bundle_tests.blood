@@ -1,0 +1,189 @@
+namespace freemixd_main
+
+priv fn bun_operator() -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext {
+        principal_id: OPERATOR_PRINCIPAL_ID
+        session_id: OPERATOR_PRINCIPAL_ID
+        role: freemix.protocol.Role.Operator
+    }
+}
+
+priv fn bun_viewer() -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext {
+        principal_id: VIEWER_PRINCIPAL_ID
+        session_id: VIEWER_PRINCIPAL_ID
+        role: freemix.protocol.Role.Viewer
+    }
+}
+
+priv fn bun_command(
+    id: str,
+    key: str,
+    payload: freemix.protocol.CommandPayload,
+) -> freemix.protocol.CommandMessage {
+    freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION
+        id: id.clone()
+        idempotency_key: key.clone()
+        expected_revision: Option.None
+        deadline_ms: Option.None
+        payload: payload.clone()
+    }
+}
+
+priv fn bun_options(bundle: str) -> DaemonRuntimeOptions fails { freemix.daemon_arguments.ArgError } {
+    let command = resolve_options([
+        "serve".clone(),
+        bundle.clone(),
+        "--port".clone(),
+        "8123".clone(),
+    ].to_vec())?
+    match command {
+        .Serve { options } => options,
+        _ => fail freemix.daemon_arguments.ArgError { message: "expected serve command".clone() },
+    }
+}
+
+priv fn bun_wire_input(value: u64) -> freemix.protocol.WireInputId {
+    freemix.protocol.WireInputId { value }
+}
+
+test "bundle: bootstrap creates schema 118 four-input project and preserves existing edits" {
+    provide { std.sys.MemFs } {
+        let first = ensure_daemon_bundle("show.freemix")?
+        assert first.status == BundleStatus.CreatedDefault
+        assert first.project.schema_version == freemix.model.CURRENT_SCHEMA_VERSION
+        assert first.project.schema_version == 118u64
+        assert first.project.inputs.len() == 4u64
+        match first.project.main_mix.clone() {
+            .Some(mix) => {
+                assert mix.desired_program.value == 1u64
+                assert mix.desired_preview.value == 2u64
+                assert mix.desired_program != mix.desired_preview
+            },
+            .None => assert false,
+        }
+        assert std.sys.Fs.exists("show.freemix/project.json")?
+        let text = std.sys.Fs.read_text("show.freemix/project.json")?
+        let doc = std.json.decode<freemix.model.ProjectDocument>(text)?
+        assert doc.schema_version == 118u64
+        assert doc.project.inputs.len() == 4u64
+        assert doc.project.name == "Demo ShowState"
+
+        // Edit the persisted project; a second bootstrap must load it untouched.
+        let edited = first.project.clone()
+        edited.name = "Operator Edited Show".clone()
+        freemix.persistence.save_project_bundle("show.freemix", edited)?
+        let second = ensure_daemon_bundle("show.freemix")?
+        assert second.status == BundleStatus.LoadedExisting
+        assert second.project.name == "Operator Edited Show"
+        assert second.project.inputs.len() == 4u64
+        assert second.project.main_mix == first.project.main_mix
+        let reread_text = std.sys.Fs.read_text("show.freemix/project.json")?
+        let reread = std.json.decode<freemix.model.ProjectDocument>(reread_text)?
+        assert reread.project.name == "Operator Edited Show"
+    }
+}
+
+test "bundle: refuses non-bundle paths and preserves corrupt manifests" {
+    provide { std.sys.MemFs } {
+        let bad_root: bool = try {
+            let _ = ensure_daemon_bundle("not-a-bundle")?
+            false
+        } catch {
+            error => match error {
+                .Persistence { detail } => std.text.contains(detail, ".freemix"),
+                _ => false,
+            },
+        }
+        assert bad_root
+        std.sys.Fs.make_dir_all("corrupt.freemix")?
+        std.sys.Fs.write_atomic("corrupt.freemix/project.json", b"not-json")?
+        let corrupt = try {
+            let _ = ensure_daemon_bundle("corrupt.freemix")?
+            false
+        } catch {
+            error => match error {
+                .Persistence { .. } => true,
+                _ => false,
+            },
+        }
+        assert corrupt
+        assert std.sys.Fs.read_text("corrupt.freemix/project.json")? == "not-json"
+    }
+}
+
+test "bundle: recovered authority checkpoint persists program preview and revision across restart" {
+    provide { std.sys.MemFs } {
+        let ready = ensure_daemon_bundle("show.freemix")?
+        let opts = bun_options("show.freemix")?
+        let config = control_config_for(opts, ready.project.clone())
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config.clone(), "show.freemix")?
+            assert freemix.control.ControlCore.revision(core) == 0u64
+            provide { DaemonControlLayer(core) } {
+                assert DaemonMaintenance.revision() == 0u64
+                let r1 = freemix.ingress.Authority.submit(
+                    bun_operator(),
+                    bun_command(
+                        "cmd-1",
+                        "key-1",
+                        freemix.protocol.CommandPayload.SelectPreview { input: bun_wire_input(3) },
+                    ),
+                )?
+                match r1 {
+                    .Accepted { revision, .. } => assert revision == 1u64,
+                    _ => assert false,
+                }
+                let r2 = freemix.ingress.Authority.submit(
+                    bun_operator(),
+                    bun_command("cmd-2", "key-2", freemix.protocol.CommandPayload.Cut),
+                )?
+                match r2 {
+                    .Accepted { revision, .. } => assert revision == 2u64,
+                    _ => assert false,
+                }
+                let ticked = DaemonMaintenance.tick(4u64, 133u64)
+                assert ticked.frame == 4u64
+                assert ticked.revision == 2u64
+                let autosave = DaemonMaintenance.autosave()?
+                assert autosave.generation >= 1u64
+                assert std.sys.Fs.exists(autosave.path)?
+                let saved = DaemonMaintenance.checkpoint()?
+                assert saved == 2u64
+                assert std.sys.Fs.exists("show.freemix/journal/journal.log")?
+                // A viewer is denied by the inner AuthGate policy and never moves state.
+                let denied = freemix.ingress.Authority.submit(
+                    bun_viewer(),
+                    bun_command("cmd-3", "key-3", freemix.protocol.CommandPayload.Cut),
+                )?
+                match denied {
+                    .Rejected { code, .. } => assert code == "forbidden",
+                    _ => assert false,
+                }
+                assert DaemonMaintenance.revision() == 2u64
+            }
+            let recovered = freemix.control.recover_control_core(config.clone(), "show.freemix")?
+            assert freemix.control.ControlCore.revision(recovered) == 2u64
+            let show = freemix.control.ControlCore.show(recovered)
+            match show.current_program() {
+                .Some(id) => assert id.value == 3u64,
+                .None => assert false,
+            }
+            match show.current_preview() {
+                .Some(id) => assert id.value != 3u64,
+                .None => assert false,
+            }
+            let manifest_text = std.sys.Fs.read_text("show.freemix/project.json")?
+            let doc = std.json.decode<freemix.model.ProjectDocument>(manifest_text)?
+            assert doc.schema_version == 118u64
+            match doc.project.main_mix.clone() {
+                .Some(mix) => {
+                    assert mix.desired_program.value == 3u64
+                    assert mix.desired_preview != mix.desired_program
+                },
+                .None => assert false,
+            }
+        }
+    }
+}

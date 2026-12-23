@@ -1,0 +1,369 @@
+namespace freemix.control
+
+// ---------------------------------------------------------------------------
+// EngineEvent -> protocol event mapping and durable batch assembly.
+// ---------------------------------------------------------------------------
+
+fn switcher_event_to_payload(
+    event: freemix.switcher.SwitcherEvent,
+) -> Option<freemix.protocol.EventPayload> {
+    match event {
+        .OverlayTaken { channel, source } => .Some(freemix.protocol.EventPayload.OverlayChanged {
+            channel: freemix.protocol.WireOverlayChannelId { number: channel }
+            source: .Some(snapshot_wire_input(source))
+            active: true
+        }),
+        .OverlayUpdated { channel, source } => .Some(freemix.protocol.EventPayload.OverlayChanged {
+            channel: freemix.protocol.WireOverlayChannelId { number: channel }
+            source: .Some(snapshot_wire_input(source))
+            active: true
+        }),
+        .OverlayTurnedOff { channel } => .Some(freemix.protocol.EventPayload.OverlayChanged {
+            channel: freemix.protocol.WireOverlayChannelId { number: channel }
+            source: .None
+            active: false
+        }),
+        .StreamRunningChanged { target, running } => .Some(freemix.protocol.EventPayload.StreamChanged {
+            target: freemix.protocol.WireStreamTargetId { value: target }
+            desired_running: running
+        }),
+        .RecorderRunningChanged { slot, running } => .Some(freemix.protocol.EventPayload.RecordingChanged {
+            recorder: freemix.protocol.WireRecorderSlot { value: slot }
+            desired_active: running
+        }),
+        _ => .None,
+    }
+}
+
+fn switcher_event_changes_desired(event: freemix.switcher.SwitcherEvent) -> bool {
+    match event {
+        .ProgramChanged { .. }
+        | .PreviewSelected { .. }
+        | .ModeChanged { .. }
+        | .TransitionStarted { .. }
+        | .TransitionCompleted { .. }
+        | .TBarStarted { .. }
+        | .TBarPositionChanged { .. }
+        | .TBarCancelled { .. }
+        | .FadeToBlackStarted { .. }
+        | .FadeToBlackPositionChanged { .. }
+        | .FadeToBlackCompleted { .. }
+        | .FadeToBlackCurveChanged { .. }
+        | .OverlayTaken { .. }
+        | .OverlayUpdated { .. }
+        | .OverlayTurnedOff { .. }
+        | .OverlayTransitionConfigured { .. }
+        | .OverlayAppearanceConfigured { .. }
+        | .OverlayQueued { .. }
+        | .OverlayQueueAdvanced { .. }
+        | .OverlayOpacityChanged { .. }
+        | .OverlayTransitionCompleted { .. }
+        | .OverlayOutputInclusionChanged { .. }
+        | .StingerSceneSwapped { .. }
+        | .StingerTailStarted { .. }
+        | .StingerCompleted { .. } => true,
+        _ => false,
+    }
+}
+
+/// Exact structural mapping when the engine event carries every field the
+/// protocol payload needs. Events that need post-commit show state (names,
+/// desired switcher projection) map through `engine_event_to_payload_in`.
+pub fn engine_event_to_payload(
+    event: freemix.engine.EngineEvent,
+) -> Option<freemix.protocol.EventPayload> {
+    match event {
+        .Switcher(inner) => switcher_event_to_payload(inner.clone()),
+        .InputRemoved { input } => .Some(freemix.protocol.EventPayload.InputRemoved {
+            input: snapshot_wire_input(input)
+        }),
+        .InputRenamed { input, name } => .Some(freemix.protocol.EventPayload.InputRenamed {
+            input: snapshot_wire_input(input)
+            name: name.clone()
+        }),
+        .InputAdded { .. }
+        | .InputsReordered
+        | .InputLifecycleChanged { .. }
+        | .InputVideoDelayChanged { .. }
+        | .InputFrozenChanged { .. }
+        | .LockChanged { .. }
+        | .StripChanged { .. }
+        | .BusChanged { .. }
+        | .MasterChanged
+        | .SceneLayerChanged { .. }
+        | .SceneFlattenChanged { .. }
+        | .GradeChanged { .. }
+        | .TitleAdded { .. }
+        | .TitleFieldsUpdated { .. }
+        | .TitleTaken { .. }
+        | .TitleOffAir { .. }
+        | .TitlePlaybackChanged { .. }
+        | .PlaylistChanged
+        | .PlaylistEntryChanged { .. }
+        | .MediaConfigured { .. }
+        | .MediaStateChanged { .. }
+        | .ReplayChanged
+        | .ClockChanged { .. }
+        | .CueListSet { .. }
+        | .CueFired { .. }
+        | .CueBudgetExhausted { .. }
+        | .CueStateChanged { .. }
+        | .ShortcutSet { .. }
+        | .ShortcutFired { .. }
+        | .ScriptSet { .. }
+        | .ScriptStarted { .. }
+        | .ScriptFault { .. }
+        | .ScriptBudgetExhausted { .. }
+        | .ScriptStopped { .. }
+        | .Undo { .. }
+        | .Redo { .. }
+        | .ProjectReplaced { .. }
+        | .ShowRenamed { .. } => .None,
+    }
+}
+
+fn script_run_status_from_show(
+    show: freemix.engine.ShowState,
+    script: u64,
+    frame: u64,
+) -> freemix.protocol.ScriptRunStatus {
+    for run in show.script_runs {
+        if run.script == script {
+            if run.fault is .Some(_) {
+                return freemix.protocol.ScriptRunStatus.Faulted {
+                    run: run.run
+                    frame: show.current_frame
+                    failure: freemix.protocol.ScriptFailureKind.Runtime
+                    line: 1u32
+                    column: 1u32
+                }
+            }
+            if run.waiting {
+                let wait_frames: u32 = match run.suspension {
+                    .Some(s) => s.frames,
+                    .None => 0,
+                }
+                return freemix.protocol.ScriptRunStatus.Waiting {
+                    run: run.run
+                    started_frame: frame
+                    due_frame: run.due_frame
+                    waits: 0u32
+                    wait_frames
+                    line: 1u32
+                }
+            }
+        }
+    }
+    freemix.protocol.ScriptRunStatus.Idle
+}
+
+/// Show-aware mapping used for durable journal events; covers names, input
+/// order, strip values, desired switcher projection, media/scripts/replay.
+pub fn engine_event_to_payload_in(
+    show: freemix.engine.ShowState,
+    event: freemix.engine.EngineEvent,
+) -> Option<freemix.protocol.EventPayload> {
+    match event.clone() {
+        .Switcher(inner) => {
+            match switcher_event_to_payload(inner.clone()) {
+                .Some(payload) => .Some(payload),
+                .None => if switcher_event_changes_desired(inner.clone()) {
+                    .Some(desired_switcher_event(show))
+                } else {
+                    .None
+                },
+            }
+        }
+        .InputAdded { input } => match show.input_by_id(input) {
+            .Some(found) => .Some(freemix.protocol.EventPayload.InputAdded {
+                input: snapshot_wire_input(input)
+                name: found.name.clone()
+            }),
+            .None => .None,
+        },
+        .InputsReordered => {
+            let ids: Vec<freemix.protocol.WireInputId> = Vec.new()
+            for input in show.inputs {
+                ids.push(snapshot_wire_input(input.id))
+            }
+            .Some(freemix.protocol.EventPayload.InputOrderChanged { inputs: ids })
+        }
+        .StripChanged { input } => match show.input_by_id(input) {
+            .Some(found) => {
+                let gain: i32 = if found.strip.gain_millidb > 2_147_483_647 {
+                    2_147_483_647
+                } else if found.strip.gain_millidb < -2_147_483_648 {
+                    -2_147_483_648
+                } else {
+                    found.strip.gain_millidb.to_i32()
+                }
+                .Some(freemix.protocol.EventPayload.InputAudioChanged {
+                    input: snapshot_wire_input(input)
+                    gain_millidb: gain
+                    muted: found.strip.muted
+                    soloed: found.strip.soloed
+                })
+            }
+            .None => .None,
+        },
+        .MediaStateChanged { input, state } => .Some(freemix.protocol.EventPayload.MediaChanged {
+            input: snapshot_wire_input(input)
+            operation: state.clone()
+            frame: show.current_frame
+        }),
+        .ReplayChanged => .Some(freemix.protocol.EventPayload.ReplayChanged {
+            input: .None
+            operation: "changed".clone()
+            frame: show.current_frame
+        }),
+        .ScriptSet { script } => match show.script_index(script) {
+            .Some(index) => .Some(freemix.protocol.EventPayload.ScriptChanged {
+                script
+                script_name: show.scripts[index].name.clone()
+                source: show.scripts[index].source.clone()
+            }),
+            .None => .Some(freemix.protocol.EventPayload.ScriptRemoved { script }),
+        },
+        .ScriptStarted { script, frame } => .Some(freemix.protocol.EventPayload.ScriptRunChanged {
+            script
+            frame
+            run: script_run_status_from_show(show, script, frame)
+        }),
+        other => engine_event_to_payload(other),
+    }
+}
+
+/// Generic stable type token for durable events with no exact EventPayload.
+pub fn engine_event_type_token(event: freemix.engine.EngineEvent) -> str {
+    match event {
+        .Switcher(_) => "switcher_event".clone(),
+        .InputAdded { .. } => "input_added".clone(),
+        .InputRemoved { .. } => "input_removed".clone(),
+        .InputRenamed { .. } => "input_renamed".clone(),
+        .InputsReordered => "inputs_reordered".clone(),
+        .InputLifecycleChanged { .. } => "input_lifecycle_changed".clone(),
+        .InputVideoDelayChanged { .. } => "input_video_delay_changed".clone(),
+        .InputFrozenChanged { .. } => "input_frozen_changed".clone(),
+        .LockChanged { .. } => "lock_changed".clone(),
+        .StripChanged { .. } => "strip_changed".clone(),
+        .BusChanged { .. } => "bus_changed".clone(),
+        .MasterChanged => "master_changed".clone(),
+        .SceneLayerChanged { .. } => "scene_layer_changed".clone(),
+        .SceneFlattenChanged { .. } => "scene_flatten_changed".clone(),
+        .GradeChanged { .. } => "grade_changed".clone(),
+        .TitleAdded { .. } => "title_added".clone(),
+        .TitleFieldsUpdated { .. } => "title_fields_updated".clone(),
+        .TitleTaken { .. } => "title_taken".clone(),
+        .TitleOffAir { .. } => "title_off_air".clone(),
+        .TitlePlaybackChanged { .. } => "title_playback_changed".clone(),
+        .PlaylistChanged => "playlist_changed".clone(),
+        .PlaylistEntryChanged { .. } => "playlist_entry_changed".clone(),
+        .MediaConfigured { .. } => "media_configured".clone(),
+        .MediaStateChanged { .. } => "media_state_changed".clone(),
+        .ReplayChanged => "replay_changed".clone(),
+        .ClockChanged { .. } => "clock_changed".clone(),
+        .CueListSet { .. } => "cue_list_set".clone(),
+        .CueFired { .. } => "cue_fired".clone(),
+        .CueBudgetExhausted { .. } => "cue_budget_exhausted".clone(),
+        .CueStateChanged { .. } => "cue_state_changed".clone(),
+        .ShortcutSet { .. } => "shortcut_set".clone(),
+        .ShortcutFired { .. } => "shortcut_fired".clone(),
+        .ScriptSet { .. } => "script_set".clone(),
+        .ScriptStarted { .. } => "script_started".clone(),
+        .ScriptFault { .. } => "script_fault".clone(),
+        .ScriptBudgetExhausted { .. } => "script_budget_exhausted".clone(),
+        .ScriptStopped { .. } => "script_stopped".clone(),
+        .Undo { .. } => "undo".clone(),
+        .Redo { .. } => "redo".clone(),
+        .ProjectReplaced { .. } => "project_replaced".clone(),
+        .ShowRenamed { .. } => "show_renamed".clone(),
+    }
+}
+
+/// Packs engine durable events into protocol `DurableEvent` records. Every
+/// event is preserved: mapped ones as canonical EventPayload JSON, the rest as
+/// generic engine-event JSON with a stable `event_type` token.
+pub fn durable_events_from_engine(
+    show: freemix.engine.ShowState,
+    events: Vec<freemix.command.DurableEvent<freemix.engine.EngineEvent>>,
+) -> Vec<freemix.protocol.DurableEvent> {
+    let out: Vec<freemix.protocol.DurableEvent> = Vec.new()
+    let limit: u64 = 256
+    for event in events {
+        if out.len() >= limit {
+            break
+        }
+        let sequence: u16 = out.len().to_u16()
+        let engine_event = event.payload.clone()
+        match engine_event_to_payload_in(show.clone(), engine_event.clone()) {
+            .Some(payload) => out.push(freemix.protocol.DurableEvent {
+                sequence
+                event_type: payload.kind()
+                payload: std.json.encode(payload)
+            }),
+            .None => out.push(freemix.protocol.DurableEvent {
+                sequence
+                event_type: engine_event_type_token(engine_event.clone())
+                payload: std.json.encode(engine_event)
+            }),
+        }
+    }
+    out
+}
+
+/// One atomic batch for exactly one durable revision. A command that produced
+/// zero engine events still yields a synthetic `outcome` record so
+/// `DurableEventBatch.validate` (>=1 event, contiguous sequences from zero)
+/// always holds and the cursor advances exactly one revision.
+pub fn durable_batch_from_engine(
+    server: freemix.protocol.ServerIdentity,
+    revision: u64,
+    show: freemix.engine.ShowState,
+    events: Vec<freemix.command.DurableEvent<freemix.engine.EngineEvent>>,
+    summary_payload: str,
+) -> freemix.protocol.DurableEventBatch {
+    let durable = durable_events_from_engine(show, events)
+    if durable.len() == 0 {
+        let synthesized: Vec<freemix.protocol.DurableEvent> = [freemix.protocol.DurableEvent {
+            sequence: 0u16
+            event_type: "outcome".clone()
+            payload: summary_payload.clone()
+        }].to_vec()
+        return freemix.protocol.DurableEventBatch {
+            cursor: freemix.protocol.ResumeCursor { server: server.clone(), revision }
+            events: synthesized
+        }
+    }
+    freemix.protocol.DurableEventBatch {
+        cursor: freemix.protocol.ResumeCursor { server: server.clone(), revision }
+        events: durable
+    }
+}
+
+/// Converts engine durable events into protocol `EventMessage`s for the
+/// exact-mapped payload variants at revisions strictly after `from_rev`.
+pub fn engine_events_to_messages(
+    events: Vec<freemix.command.DurableEvent<freemix.engine.EngineEvent>>,
+    engine: freemix.protocol.EngineIdentity,
+    from_rev: u64,
+    edit_history: freemix.protocol.EditHistoryStatus,
+) -> Vec<freemix.protocol.EventMessage> {
+    let out: Vec<freemix.protocol.EventMessage> = Vec.new()
+    for event in events {
+        if event.revision.value <= from_rev {
+            continue
+        }
+        match engine_event_to_payload(event.payload.clone()) {
+            .Some(payload) => out.push(freemix.protocol.EventMessage {
+                cursor: freemix.protocol.EventCursor {
+                    engine: engine.clone()
+                    revision: event.revision.value
+                }
+                payload
+                edit_history
+            }),
+            .None => (),
+        }
+    }
+    out
+}

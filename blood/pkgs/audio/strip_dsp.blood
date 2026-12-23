@@ -1,0 +1,577 @@
+namespace freemix.audio
+
+/// Envelope floor for logarithmic dynamics detectors.
+pub const ENVELOPE_FLOOR: f64 = 1.0e-12
+/// Minimum dynamics time in microseconds (0.1 ms).
+pub const MIN_TIME_US: u64 = 100
+/// Maximum dynamics time in microseconds (one second).
+pub const MAX_TIME_US: u64 = 1_000_000
+/// Maximum gate/expander release in microseconds (5 s).
+pub const MAX_GATE_RELEASE_US: u64 = 5_000_000
+/// Default bypass crossfade time in milliseconds.
+pub const BYPASS_CROSSFADE_MS: u64 = 10
+
+/// Transposed-direct-form-II biquad coefficients.
+@derive(Copy, Show)
+pub struct BiquadCoeffs {
+    pub b0: f64
+    pub b1: f64
+    pub b2: f64
+    pub a1: f64
+    pub a2: f64
+}
+
+/// Biquad state.
+@derive(Copy, Show)
+pub struct BiquadState {
+    pub z1: f64
+    pub z2: f64
+}
+
+/// RBJ audio-EQ cookbook peaking filter.
+pub fn biquad_peaking(freq_hz: f32, q: f32, gain_db: f32, sample_rate_hz: f32) -> BiquadCoeffs fails { AudioMixError } {
+    if !(freq_hz > 20.0 && freq_hz < sample_rate_hz * 0.49) {
+        fail AudioMixError.InvalidThreshold { value: freq_hz.to_i64() }
+    }
+    if !(q > 0.0 && q <= 40.0) {
+        fail AudioMixError.InvalidRamp { detail: "invalid EQ Q" }
+    }
+    if !(gain_db >= -24.0 && gain_db <= 24.0) {
+        fail AudioMixError.InvalidGain { millidb: (gain_db * 1_000.0).to_i64() }
+    }
+    let sr = sample_rate_hz.to_f64()
+    let w0 = 2.0 * std.f64.PI * freq_hz.to_f64() / sr
+    let alpha = std.f64.sin(w0) / (2.0 * q.to_f64())
+    let a = std.f64.pow(10.0, gain_db.to_f64() / 40.0)
+    let a0 = 1.0 + alpha / a
+    BiquadCoeffs {
+        b0: (1.0 + alpha * a) / a0,
+        b1: (-2.0 * std.f64.cos(w0)) / a0,
+        b2: (1.0 - alpha * a) / a0,
+        a1: (-2.0 * std.f64.cos(w0)) / a0,
+        a2: (1.0 - alpha / a) / a0,
+    }
+}
+
+/// Process one sample through a biquad in transposed direct form II.
+pub fn BiquadState.process(mut s: BiquadState, c: BiquadCoeffs, input: f32) -> f32 {
+    let x = input.to_f64()
+    let y = c.b0 * x + s.z1
+    s.z1 = c.b1 * x - c.a1 * y + s.z2
+    s.z2 = c.b2 * x - c.a2 * y
+    y.to_f32()
+}
+
+/// Gate configuration: threshold and range in milli-dB, times in microseconds.
+@derive(Copy, Eq, Show, std.Json)
+pub struct GateConfig {
+    pub enabled: bool
+    pub threshold_db_milli: i64
+    pub range_db_milli: i64
+    pub attack_us: u64
+    pub hold_us: u64
+    pub release_us: u64
+}
+
+/// Compressor configuration.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CompressorConfig {
+    pub enabled: bool
+    pub threshold_db_milli: i64
+    pub ratio_milli: u64
+    pub attack_us: u64
+    pub release_us: u64
+    pub knee_db_milli: i64
+    pub makeup_db_milli: i64
+}
+
+/// Limiter configuration.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LimiterConfig {
+    pub enabled: bool
+    pub ceiling_db_milli: i64
+    pub release_us: u64
+}
+
+/// Fixed-order strip DSP chain configuration:
+/// high-pass -> low-pass -> EQ band -> gate -> compressor -> limiter.
+@derive(Copy, Eq, Show, std.Json)
+pub struct StripChainConfig {
+    pub high_pass_enabled: bool
+    pub high_pass_hz: u64
+    pub low_pass_enabled: bool
+    pub low_pass_hz: u64
+    pub eq_enabled: bool
+    pub eq_hz: u64
+    pub eq_q_milli: u64
+    pub eq_gain_db_milli: i64
+    pub gate: GateConfig
+    pub compressor: CompressorConfig
+    pub limiter: LimiterConfig
+    pub bypassed: bool
+}
+
+/// Transparent default chain with every stage disabled.
+pub fn strip_chain_default_config() -> StripChainConfig {
+    StripChainConfig {
+        high_pass_enabled: false,
+        high_pass_hz: 80,
+        low_pass_enabled: false,
+        low_pass_hz: 18_000,
+        eq_enabled: false,
+        eq_hz: 1_000,
+        eq_q_milli: 1_000,
+        eq_gain_db_milli: 0,
+        gate: GateConfig {
+            enabled: false,
+            threshold_db_milli: -40_000,
+            range_db_milli: 60_000,
+            attack_us: 1_000,
+            hold_us: 50_000,
+            release_us: 100_000,
+        },
+        compressor: CompressorConfig {
+            enabled: false,
+            threshold_db_milli: -18_000,
+            ratio_milli: 3_000,
+            attack_us: 10_000,
+            release_us: 120_000,
+            knee_db_milli: 6_000,
+            makeup_db_milli: 0,
+        },
+        limiter: LimiterConfig {
+            enabled: false,
+            ceiling_db_milli: -1_000,
+            release_us: 50_000,
+        },
+        bypassed: false,
+    }
+}
+
+/// Validate a strip chain configuration.
+pub fn validate_strip_chain_config(c: StripChainConfig) -> () fails { AudioMixError } {
+    if c.high_pass_hz < 20 || c.high_pass_hz > 2_000 {
+        fail AudioMixError.InvalidThreshold { value: c.high_pass_hz.to_i64() }
+    }
+    if c.low_pass_hz < 20 || c.low_pass_hz > 20_000 {
+        fail AudioMixError.InvalidThreshold { value: c.low_pass_hz.to_i64() }
+    }
+    if c.eq_hz < 20 || c.eq_hz > 20_000 {
+        fail AudioMixError.InvalidThreshold { value: c.eq_hz.to_i64() }
+    }
+    if c.eq_q_milli < 100 || c.eq_q_milli > 10_000 {
+        fail AudioMixError.InvalidRamp { detail: "EQ Q out of range" }
+    }
+    if c.eq_gain_db_milli < -24_000 || c.eq_gain_db_milli > 24_000 {
+        fail AudioMixError.InvalidGain { millidb: c.eq_gain_db_milli }
+    }
+    if c.gate.threshold_db_milli < -80_000 || c.gate.threshold_db_milli > 0 {
+        fail AudioMixError.InvalidThreshold { value: c.gate.threshold_db_milli }
+    }
+    if c.gate.range_db_milli < 0 || c.gate.range_db_milli > 80_000 {
+        fail AudioMixError.InvalidThreshold { value: c.gate.range_db_milli }
+    }
+    if c.gate.attack_us < MIN_TIME_US || c.gate.attack_us > MAX_TIME_US
+        || c.gate.hold_us > MAX_TIME_US
+        || c.gate.release_us < MIN_TIME_US || c.gate.release_us > MAX_GATE_RELEASE_US {
+        fail AudioMixError.InvalidRamp { detail: "gate time out of range" }
+    }
+    if c.compressor.threshold_db_milli < -60_000 || c.compressor.threshold_db_milli > 0 {
+        fail AudioMixError.InvalidThreshold { value: c.compressor.threshold_db_milli }
+    }
+    if c.compressor.ratio_milli < 1_000 || c.compressor.ratio_milli > 20_000 {
+        fail AudioMixError.InvalidRamp { detail: "compressor ratio out of range" }
+    }
+    if c.compressor.attack_us < MIN_TIME_US || c.compressor.attack_us > MAX_TIME_US
+        || c.compressor.release_us < MIN_TIME_US || c.compressor.release_us > MAX_TIME_US {
+        fail AudioMixError.InvalidRamp { detail: "compressor time out of range" }
+    }
+    if c.compressor.knee_db_milli < 0 || c.compressor.knee_db_milli > 24_000 {
+        fail AudioMixError.InvalidThreshold { value: c.compressor.knee_db_milli }
+    }
+    if c.compressor.makeup_db_milli < 0 || c.compressor.makeup_db_milli > 24_000 {
+        fail AudioMixError.InvalidGain { millidb: c.compressor.makeup_db_milli }
+    }
+    if c.limiter.ceiling_db_milli < -60_000 || c.limiter.ceiling_db_milli > 0 {
+        fail AudioMixError.InvalidThreshold { value: c.limiter.ceiling_db_milli }
+    }
+    if c.limiter.release_us < MIN_TIME_US || c.limiter.release_us > MAX_TIME_US {
+        fail AudioMixError.InvalidRamp { detail: "limiter release out of range" }
+    }
+}
+
+/// One-pole smoothing coefficient for a time constant in microseconds.
+pub fn one_pole_coefficient(time_us: u64, sample_rate_hz: f64) -> f64 {
+    if time_us == 0 { return 1.0 }
+    let seconds = time_us.to_f64() / 1_000_000.0
+    let x = seconds * sample_rate_hz
+    if x <= 0.0 { return 1.0 }
+    1.0 - std.f64.exp(-1.0 / x)
+}
+
+/// Noise gate with threshold, range, attack, hold, and release.
+pub struct GateState {
+    pub config: GateConfig
+    threshold_linear: f64
+    closed_gain: f64
+    attack_coeff: f64
+    release_coeff: f64
+    hold_samples: u64
+    hold_remaining: u64
+    gain: f64
+}
+
+pub fn GateState.new(config: GateConfig, sample_rate_hz: f64) -> GateState {
+    let threshold_linear = std.f64.pow(10.0, config.threshold_db_milli.to_f64() / 20_000.0)
+    let closed_gain = std.f64.pow(10.0, -config.range_db_milli.to_f64() / 20_000.0)
+    let hold_seconds = config.hold_us.to_f64() / 1_000_000.0
+    let hold_samples = std.f64.round(hold_seconds * sample_rate_hz).to_u64()
+    GateState {
+        config: config,
+        threshold_linear: threshold_linear,
+        closed_gain: closed_gain,
+        attack_coeff: one_pole_coefficient(config.attack_us, sample_rate_hz),
+        release_coeff: one_pole_coefficient(config.release_us, sample_rate_hz),
+        hold_samples: hold_samples,
+        hold_remaining: 0,
+        gain: 1.0,
+    }
+}
+
+pub fn GateState.reset(mut g: GateState) {
+    g.gain = 1.0
+    g.hold_remaining = 0
+}
+
+pub fn GateState.attenuation_db(g: GateState) -> f32 {
+    if g.gain >= 1.0 { 0.0 } else {
+        let v = -20.0 * std.f64.log10(g.gain)
+        if v > 0.0 { v.to_f32() } else { 0.0 }
+    }
+}
+
+pub fn GateState.process(mut g: GateState, sample: f32) -> f32 {
+    let level = std.f64.abs(sample.to_f64())
+    if level > g.threshold_linear {
+        g.hold_remaining = g.hold_samples
+        g.gain += (1.0 - g.gain) * g.attack_coeff
+    } else if g.hold_remaining > 0 {
+        g.hold_remaining -= 1
+    } else {
+        g.gain += (g.closed_gain - g.gain) * g.release_coeff
+    }
+    (sample.to_f64() * g.gain).to_f32()
+}
+
+/// Feed-forward peak compressor with a soft knee.
+pub struct CompressorState {
+    pub config: CompressorConfig
+    attack_coeff: f64
+    release_coeff: f64
+    envelope: f64
+    reduction_db: f64
+}
+
+pub fn CompressorState.new(config: CompressorConfig, sample_rate_hz: f64) -> CompressorState {
+    CompressorState {
+        config: config,
+        attack_coeff: one_pole_coefficient(config.attack_us, sample_rate_hz),
+        release_coeff: one_pole_coefficient(config.release_us, sample_rate_hz),
+        envelope: 0.0,
+        reduction_db: 0.0,
+    }
+}
+
+pub fn CompressorState.reset(mut c: CompressorState) {
+    c.envelope = 0.0
+    c.reduction_db = 0.0
+}
+
+pub fn CompressorState.current_reduction_db(c: CompressorState) -> f32 {
+    if c.reduction_db > 0.0 { c.reduction_db.to_f32() } else { 0.0 }
+}
+
+fn compressor_reduction_db(over_db: f64, ratio: f64, knee_db: f64) -> f64 {
+    let slope = 1.0 - 1.0 / ratio
+    if knee_db <= 0.0 {
+        if over_db > 0.0 { slope * over_db } else { 0.0 }
+    } else if over_db <= -knee_db * 0.5 {
+        0.0
+    } else if over_db >= knee_db * 0.5 {
+        slope * over_db
+    } else {
+        let t = over_db + knee_db * 0.5
+        slope * t * t / (2.0 * knee_db)
+    }
+}
+
+pub fn CompressorState.process(mut c: CompressorState, sample: f32) -> f32 {
+    let level = std.f64.abs(sample.to_f64())
+    let coeff = if level > c.envelope { c.attack_coeff } else { c.release_coeff }
+    c.envelope += (level - c.envelope) * coeff
+    let floored = if c.envelope > ENVELOPE_FLOOR { c.envelope } else { ENVELOPE_FLOOR }
+    let level_db = 20.0 * std.f64.log10(floored)
+    let over_db = level_db - c.config.threshold_db_milli.to_f64() / 1_000.0
+    let ratio = c.config.ratio_milli.to_f64() / 1_000.0
+    let knee = c.config.knee_db_milli.to_f64() / 1_000.0
+    c.reduction_db = compressor_reduction_db(over_db, ratio, knee)
+    let makeup = c.config.makeup_db_milli.to_f64() / 1_000.0
+    let gain_db = makeup - c.reduction_db
+    let gain = std.f64.pow(10.0, gain_db / 20.0)
+    (sample.to_f64() * gain).to_f32()
+}
+
+/// Peak limiter with instant attack, smoothed release, and hard ceiling.
+pub struct LimiterState {
+    pub config: LimiterConfig
+    ceiling_linear: f64
+    release_coeff: f64
+    gain: f64
+    reduction_db: f64
+}
+
+pub fn LimiterState.new(config: LimiterConfig, sample_rate_hz: f64) -> LimiterState {
+    LimiterState {
+        config: config,
+        ceiling_linear: std.f64.pow(10.0, config.ceiling_db_milli.to_f64() / 20_000.0),
+        release_coeff: one_pole_coefficient(config.release_us, sample_rate_hz),
+        gain: 1.0,
+        reduction_db: 0.0,
+    }
+}
+
+pub fn LimiterState.ceiling_linear(l: LimiterState) -> f32 { l.ceiling_linear.to_f32() }
+
+pub fn LimiterState.reset(mut l: LimiterState) {
+    l.gain = 1.0
+    l.reduction_db = 0.0
+}
+
+pub fn LimiterState.current_reduction_db(l: LimiterState) -> f32 {
+    if l.reduction_db > 0.0 { l.reduction_db.to_f32() } else { 0.0 }
+}
+
+pub fn LimiterState.process(mut l: LimiterState, sample: f32) -> f32 {
+    let input = sample.to_f64()
+    let magnitude = std.f64.abs(input)
+    let required = if magnitude > l.ceiling_linear { l.ceiling_linear / magnitude } else { 1.0 }
+    if required < l.gain {
+        l.gain = required
+    } else {
+        l.gain += (required - l.gain) * l.release_coeff
+    }
+    l.reduction_db = if l.gain >= 1.0 { 0.0 } else { -20.0 * std.f64.log10(l.gain) }
+    if std.f64.is_infinite(input) {
+        return std.f64.copysign(l.ceiling_linear, input).to_f32()
+    }
+    let out = input * l.gain
+    let clamped = std.f64.clamp(out, -l.ceiling_linear, l.ceiling_linear)
+    clamped.to_f32()
+}
+
+/// Per-channel filter and dynamics state.
+pub struct StripChannelDsp {
+    hp: audio.CytomicSvf
+    lp: audio.CytomicSvf
+    eq: BiquadState
+    eq_coeffs: BiquadCoeffs
+    gate: GateState
+    compressor: CompressorState
+    limiter: LimiterState
+}
+
+/// Gain-reduction reading of the most recent processed block, in positive dB.
+@derive(Copy, Eq, Show, std.Json)
+pub struct DynamicsReading {
+    pub gate_db_milli: i64
+    pub compressor_db_milli: i64
+    pub limiter_db_milli: i64
+    pub bypass_active: bool
+}
+
+pub fn StripChannelDsp.new(config: StripChainConfig, sample_rate_hz: f32) -> StripChannelDsp fails { AudioMixError } {
+    let sr = sample_rate_hz.to_f64()
+    let eq = biquad_peaking(
+        config.eq_hz.to_f32(),
+        config.eq_q_milli.to_f32() / 1_000.0,
+        config.eq_gain_db_milli.to_f32() / 1_000.0,
+        sample_rate_hz,
+    )?
+    StripChannelDsp {
+        hp: audio.CytomicSvf.new_at_sr(config.high_pass_hz.to_f32(), 0.707_106_8, sample_rate_hz),
+        lp: audio.CytomicSvf.new_at_sr(config.low_pass_hz.to_f32(), 0.707_106_8, sample_rate_hz),
+        eq: BiquadState { z1: 0.0, z2: 0.0 },
+        eq_coeffs: eq,
+        gate: GateState.new(config.gate, sr),
+        compressor: CompressorState.new(config.compressor, sr),
+        limiter: LimiterState.new(config.limiter, sr),
+    }
+}
+
+pub fn StripChannelDsp.configure(
+    mut ch: StripChannelDsp,
+    config: StripChainConfig,
+    sample_rate_hz: f32,
+) -> () fails { AudioMixError } {
+    ch.hp.set_params_at_sr(config.high_pass_hz.to_f32(), 0.707_106_8, sample_rate_hz)
+    ch.lp.set_params_at_sr(config.low_pass_hz.to_f32(), 0.707_106_8, sample_rate_hz)
+    ch.eq_coeffs = biquad_peaking(
+        config.eq_hz.to_f32(),
+        config.eq_q_milli.to_f32() / 1_000.0,
+        config.eq_gain_db_milli.to_f32() / 1_000.0,
+        sample_rate_hz,
+    )?
+    let sr = sample_rate_hz.to_f64()
+    ch.gate = GateState.new(config.gate, sr)
+    ch.compressor = CompressorState.new(config.compressor, sr)
+    ch.limiter = LimiterState.new(config.limiter, sr)
+}
+
+pub fn StripChannelDsp.process(mut ch: StripChannelDsp, sample: f32, config: StripChainConfig) -> f32 {
+    let x = sample
+    if config.high_pass_enabled {
+        x = ch.hp.step(.HighPass, x)
+    }
+    if config.low_pass_enabled {
+        x = ch.lp.step(.LowPass, x)
+    }
+    if config.eq_enabled {
+        x = ch.eq.process(ch.eq_coeffs, x)
+    }
+    if config.gate.enabled {
+        x = ch.gate.process(x)
+    }
+    if config.compressor.enabled {
+        x = ch.compressor.process(x)
+    }
+    if config.limiter.enabled {
+        x = ch.limiter.process(x)
+    }
+    x
+}
+
+/// Stereo strip DSP chain with click-free bypass crossfade.
+pub struct StripDspChain {
+    pub config: StripChainConfig
+    sample_rate_hz: f32
+    left: StripChannelDsp
+    right: StripChannelDsp
+    wet_gain: f32
+    wet_target: f32
+    wet_step: f32
+    blend_active: bool
+}
+
+pub fn StripDspChain.new(config: StripChainConfig, sample_rate_hz: u64) -> StripDspChain fails { AudioMixError } {
+    validate_rate(sample_rate_hz)?
+    validate_strip_chain_config(config)?
+    let sr_f = sample_rate_hz.to_f32()
+    let left = StripChannelDsp.new(config, sr_f)?
+    let right = StripChannelDsp.new(config, sr_f)?
+    let wet = if config.bypassed { 0.0 } else { 1.0 }
+    let ramp_frames = sample_rate_hz * BYPASS_CROSSFADE_MS / 1_000
+    let step = if ramp_frames == 0 { 1.0 } else { 1.0 / ramp_frames.to_f32() }
+    StripDspChain {
+        config: config,
+        sample_rate_hz: sr_f,
+        left: left,
+        right: right,
+        wet_gain: wet,
+        wet_target: wet,
+        wet_step: step,
+        blend_active: true,
+    }
+}
+
+pub fn StripDspChain.retarget(mut c: StripDspChain, config: StripChainConfig) -> () fails { AudioMixError } {
+    validate_strip_chain_config(config)?
+    let sr_f = c.sample_rate_hz
+    let left_new = StripChannelDsp.new(config, sr_f)?
+    let right_new = StripChannelDsp.new(config, sr_f)?
+    c.left = left_new
+    c.right = right_new
+    c.config = config
+    c.wet_target = if config.bypassed { 0.0 } else { 1.0 }
+}
+
+pub fn StripDspChain.wet_gain(c: StripDspChain) -> f32 { c.wet_gain }
+
+pub fn StripDspChain.is_bypass_settled(c: StripDspChain) -> bool { c.wet_gain == c.wet_target }
+
+fn advance_wet(mut c: StripDspChain) -> (f32, f32) {
+    let wet = c.wet_gain
+    if c.wet_gain < c.wet_target {
+        c.wet_gain += c.wet_step
+        if c.wet_gain > c.wet_target { c.wet_gain = c.wet_target }
+    } else if c.wet_gain > c.wet_target {
+        c.wet_gain -= c.wet_step
+        if c.wet_gain < c.wet_target { c.wet_gain = c.wet_target }
+    }
+    (wet, 1.0 - wet)
+}
+
+/// Process interleaved stereo samples in place. Returns the block's deepest
+/// gain reductions.
+pub fn StripDspChain.process_stereo(mut c: StripDspChain, mut interleaved: [f32]) -> DynamicsReading fails { AudioMixError } {
+    if interleaved.len() % 2 != 0 {
+        fail AudioMixError.OutputLengthMismatch { what: "stereo strip", expected: interleaved.len() - 1, actual: interleaved.len() }
+    }
+    let frames = interleaved.len() / 2
+    let bypassed = c.config.bypassed
+    let f: u64 = 0
+    let gate_max: f32 = 0.0
+    let comp_max: f32 = 0.0
+    let lim_max: f32 = 0.0
+    while f < frames {
+        let dry_l = interleaved[f * 2]
+        let dry_r = interleaved[f * 2 + 1]
+        let wet_l = c.left.process(dry_l, c.config)
+        let wet_r = c.right.process(dry_r, c.config)
+        let (wet, dry) = advance_wet(mut c)
+        let out_l = if bypassed && wet == 0.0 { dry_l } else { wet_l * wet + dry_l * dry }
+        let out_r = if bypassed && wet == 0.0 { dry_r } else { wet_r * wet + dry_r * dry }
+        interleaved[f * 2] = out_l
+        interleaved[f * 2 + 1] = out_r
+        let g = c.left.gate.attenuation_db()
+        if g > gate_max { gate_max = g }
+        let cp = c.left.compressor.current_reduction_db()
+        if cp > comp_max { comp_max = cp }
+        let lm = c.left.limiter.current_reduction_db()
+        if lm > lim_max { lim_max = lm }
+        f += 1
+    }
+    DynamicsReading {
+        gate_db_milli: (gate_max * 1_000.0).to_i64(),
+        compressor_db_milli: (comp_max * 1_000.0).to_i64(),
+        limiter_db_milli: (lim_max * 1_000.0).to_i64(),
+        bypass_active: bypassed,
+    }
+}
+
+/// Process mono samples in place.
+pub fn StripDspChain.process_mono(mut c: StripDspChain, mut samples: [f32]) -> DynamicsReading {
+    let bypassed = c.config.bypassed
+    let i: u64 = 0
+    let gate_max: f32 = 0.0
+    let comp_max: f32 = 0.0
+    let lim_max: f32 = 0.0
+    while i < samples.len() {
+        let dry_s = samples[i]
+        let wet_s = c.left.process(dry_s, c.config)
+        let (wet, dry) = advance_wet(mut c)
+        samples[i] = if bypassed && wet == 0.0 { dry_s } else { wet_s * wet + dry_s * dry }
+        let g = c.left.gate.attenuation_db()
+        if g > gate_max { gate_max = g }
+        let cp = c.left.compressor.current_reduction_db()
+        if cp > comp_max { comp_max = cp }
+        let lm = c.left.limiter.current_reduction_db()
+        if lm > lim_max { lim_max = lm }
+        i += 1
+    }
+    DynamicsReading {
+        gate_db_milli: (gate_max * 1_000.0).to_i64(),
+        compressor_db_milli: (comp_max * 1_000.0).to_i64(),
+        limiter_db_milli: (lim_max * 1_000.0).to_i64(),
+        bypass_active: bypassed,
+    }
+}

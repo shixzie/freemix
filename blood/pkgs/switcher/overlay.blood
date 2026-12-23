@@ -1,0 +1,313 @@
+namespace freemix.switcher
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct AutomaticOverlayTransition {
+    pub start_opacity: u8
+    pub target_opacity: u8
+    pub target_active: bool
+    pub duration_frames: u32
+    pub elapsed_frames: u32
+    pub hold: bool
+    pub motion: Option<OverlayTransitionKind>
+}
+
+pub fn AutomaticOverlayTransition.opacity_at(a: AutomaticOverlayTransition, elapsed_frames: u32) -> u8 {
+    if a.hold || a.motion is .Some(_) {
+        return a.start_opacity
+    }
+    let distance: u32 = if a.target_opacity >= a.start_opacity {
+        (a.target_opacity - a.start_opacity).to_u32()
+    } else {
+        (a.start_opacity - a.target_opacity).to_u32()
+    }
+    let offset = distance * elapsed_frames / a.duration_frames
+    let start = a.start_opacity.to_u32()
+    let value: u32 = if a.target_opacity >= a.start_opacity {
+        start + offset
+    } else {
+        if offset > start { 0 } else { start - offset }
+    }
+    if value > 255 { 255 } else { value.to_u8() }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct OverlayTransitionAdvance {
+    pub opacity_changed: Option<u8>
+    pub completed: Option<bool>
+}
+
+/// Desired and realized state for one downstream-key overlay channel.
+@derive(Eq, Hash, Show, std.Json)
+pub struct OverlayChannelState {
+    pub source: Option<freemix.types.InputId>
+    pub active: bool
+    pub opacity: u8
+    pub transition: OverlayTransitionKind
+    pub duration_frames: u32
+    pub position: OverlayPositionPreset
+    pub border: OverlayBorderPreset
+    pub queue: Vec<freemix.types.InputId>
+    pub automatic: Option<AutomaticOverlayTransition>
+    pub included_outputs: Vec<freemix.types.OutputId>
+}
+
+pub fn OverlayChannelState.empty() -> OverlayChannelState {
+    OverlayChannelState {
+        source: .None,
+        active: false,
+        opacity: 0,
+        transition: .Cut,
+        duration_frames: 1,
+        position: .FullFrame,
+        border: .None,
+        queue: [],
+        automatic: .None,
+        included_outputs: [],
+    }
+}
+
+pub fn OverlayChannelState.is_transitioning(ch: OverlayChannelState) -> bool {
+    ch.automatic is .Some(_)
+}
+
+pub fn OverlayChannelState.is_included_in(ch: OverlayChannelState, output: freemix.types.OutputId) -> bool {
+    for candidate in ch.included_outputs {
+        if candidate == output { return true }
+    }
+    false
+}
+
+/// Whether this channel currently shows `input`: on air or in a transition.
+pub fn OverlayChannelState.shows(ch: OverlayChannelState, input: freemix.types.InputId) -> bool {
+    ch.source == .Some(input) && (ch.active || ch.is_transitioning())
+}
+
+/// The motion transition moving the layer in this frame, if any.
+pub fn OverlayChannelState.motion(ch: OverlayChannelState) -> Option<OverlayMotion> {
+    let automatic = match ch.automatic {
+        .Some(a) => a,
+        .None => return .None,
+    }
+    let kind = match automatic.motion {
+        .Some(k) => k,
+        .None => return .None,
+    }
+    .Some(OverlayMotion {
+        kind,
+        entering: automatic.target_active,
+        numerator: automatic.elapsed_frames,
+        denominator: automatic.duration_frames,
+    })
+}
+
+/// Whether two channels show the same source the same way, ignoring config.
+pub fn OverlayChannelState.shows_like(ch: OverlayChannelState, other: OverlayChannelState) -> bool {
+    ch.source == other.source
+        && ch.active == other.active
+        && ch.opacity == other.opacity
+        && ch.automatic == other.automatic
+}
+
+pub fn OverlayChannelState.take(mut ch: OverlayChannelState, source: freemix.types.InputId) {
+    ch.source = .Some(source)
+    ch.active = true
+    ch.opacity = 255
+    ch.automatic = .None
+}
+
+pub fn OverlayChannelState.update(mut ch: OverlayChannelState, source: freemix.types.InputId) {
+    ch.source = .Some(source)
+}
+
+/// Immediate cut off: retains source, transition, appearance, queue and routing.
+pub fn OverlayChannelState.off(mut ch: OverlayChannelState) {
+    ch.active = false
+    ch.opacity = 0
+    ch.automatic = .None
+}
+
+pub fn OverlayChannelState.release(mut ch: OverlayChannelState, input: freemix.types.InputId) {
+    if ch.source == .Some(input) && !ch.shows(input) {
+        ch.source = .None
+    }
+}
+
+pub fn OverlayChannelState.configure_transition(
+    mut ch: OverlayChannelState,
+    transition: OverlayTransitionKind,
+    duration_frames: u32,
+) {
+    ch.transition = transition
+    ch.duration_frames = duration_frames
+}
+
+pub fn OverlayChannelState.configure_appearance(
+    mut ch: OverlayChannelState,
+    position: OverlayPositionPreset,
+    border: OverlayBorderPreset,
+) {
+    ch.position = position
+    ch.border = border
+}
+
+pub fn OverlayChannelState.enqueue(mut ch: OverlayChannelState, source: freemix.types.InputId) -> bool {
+    if ch.queue.len() >= MAX_OVERLAY_QUEUE_DEPTH {
+        return false
+    }
+    ch.queue.push(source)
+    true
+}
+
+pub fn OverlayChannelState.pop_next(mut ch: OverlayChannelState) -> Option<freemix.types.InputId> {
+    if ch.queue.len() == 0 {
+        return .None
+    }
+    let source = ch.queue[0]
+    ch.queue.drop_front(1)
+    .Some(source)
+}
+
+/// Pops the queue head and takes it immediately at full opacity.
+pub fn OverlayChannelState.take_next(mut ch: OverlayChannelState) -> Option<freemix.types.InputId> {
+    match ch.pop_next() {
+        .Some(source) => {
+            ch.take(source)
+            .Some(source)
+        }
+        .None => .None,
+    }
+}
+
+/// Pops the queue head and starts the configured realized transition.
+pub fn OverlayChannelState.request_take_next(mut ch: OverlayChannelState) -> Option<freemix.types.InputId> {
+    match ch.pop_next() {
+        .Some(source) => {
+            ch.request_take(source)
+            .Some(source)
+        }
+        .None => .None,
+    }
+}
+
+pub fn OverlayChannelState.request_take(mut ch: OverlayChannelState, source: freemix.types.InputId) {
+    ch.source = .Some(source)
+    ch.active = true
+    match ch.transition {
+        .Cut => {
+            ch.opacity = 255
+            ch.automatic = .None
+        }
+        .Fade => {
+            ch.opacity = 0
+            ch.automatic = .Some(AutomaticOverlayTransition {
+                start_opacity: 0,
+                target_opacity: 255,
+                target_active: true,
+                duration_frames: ch.duration_frames,
+                elapsed_frames: 0,
+                hold: false,
+                motion: .None,
+            })
+        }
+        kind => {
+            ch.opacity = 255
+            ch.automatic = .Some(AutomaticOverlayTransition {
+                start_opacity: 255,
+                target_opacity: 255,
+                target_active: true,
+                duration_frames: ch.duration_frames,
+                elapsed_frames: 0,
+                hold: false,
+                motion: .Some(kind),
+            })
+        }
+    }
+}
+
+pub fn OverlayChannelState.request_off(mut ch: OverlayChannelState) {
+    match ch.transition {
+        .Fade if ch.active => {
+            ch.automatic = .Some(AutomaticOverlayTransition {
+                start_opacity: ch.opacity,
+                target_opacity: 0,
+                target_active: false,
+                duration_frames: ch.duration_frames,
+                elapsed_frames: 0,
+                hold: false,
+                motion: .None,
+            })
+        }
+        kind if kind.is_motion() && ch.active => {
+            ch.automatic = .Some(AutomaticOverlayTransition {
+                start_opacity: ch.opacity,
+                target_opacity: 0,
+                target_active: false,
+                duration_frames: ch.duration_frames,
+                elapsed_frames: 0,
+                hold: false,
+                motion: .Some(kind),
+            })
+        }
+        _ => ch.off(),
+    }
+}
+
+/// Holds an active channel at its current opacity for `frames` frames, then
+/// turns it off; zero frames or an inactive channel turns off at once.
+pub fn OverlayChannelState.request_off_after(mut ch: OverlayChannelState, frames: u32) {
+    if frames == 0 || !ch.active {
+        ch.off()
+        return
+    }
+    ch.automatic = .Some(AutomaticOverlayTransition {
+        start_opacity: ch.opacity,
+        target_opacity: 0,
+        target_active: false,
+        duration_frames: frames,
+        elapsed_frames: 0,
+        hold: true,
+        motion: .None,
+    })
+}
+
+pub fn OverlayChannelState.advance(mut ch: OverlayChannelState) -> OverlayTransitionAdvance {
+    let automatic = match ch.automatic {
+        .Some(a) => a,
+        .None => return OverlayTransitionAdvance { opacity_changed: .None, completed: .None },
+    }
+    let previous = ch.opacity
+    let next_auto = automatic
+    next_auto.elapsed_frames = automatic.elapsed_frames + 1
+    ch.opacity = next_auto.opacity_at(next_auto.elapsed_frames)
+    let completed = next_auto.elapsed_frames >= next_auto.duration_frames
+    let target_active = next_auto.target_active
+    if completed {
+        ch.opacity = next_auto.target_opacity
+        ch.active = target_active
+        ch.automatic = .None
+    } else {
+        ch.automatic = .Some(next_auto)
+    }
+    OverlayTransitionAdvance {
+        opacity_changed: if ch.opacity != previous { .Some(ch.opacity) } else { .None },
+        completed: if completed { .Some(target_active) } else { .None },
+    }
+}
+
+pub fn OverlayChannelState.set_output_inclusion(
+    mut ch: OverlayChannelState,
+    output: freemix.types.OutputId,
+    included: bool,
+) {
+    if included {
+        if !ch.is_included_in(output) {
+            ch.included_outputs.push(output)
+        }
+    } else {
+        let kept: Vec<freemix.types.OutputId> = []
+        for candidate in ch.included_outputs {
+            if candidate != output { kept.push(candidate) }
+        }
+        ch.included_outputs = kept
+    }
+}

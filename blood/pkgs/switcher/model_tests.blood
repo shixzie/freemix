@@ -1,0 +1,805 @@
+namespace freemix.switcher
+
+priv fn push_invariants(s: SwitcherState, mut broken: Vec<verify.FailureId>) {
+    let violations = invariant_violations(s)
+    for violation in violations {
+        let name = violation.name()
+        broken.push(verify.FailureId.invariant(name, verify.FailureKind.Custom(name.clone())))
+    }
+}
+
+priv fn applied_or_none(next: SwitcherOutcome) -> Option<SwitcherState> {
+    match next.result {
+        .Applied { .. } => .Some(next.state.clone()),
+        .Refused { .. } => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive model 1: mix Program/Preview, transitions, T-bar, cycles.
+// Its state is the real SwitcherState and its step calls the real reducer.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv enum MixAct {
+    SelectPreview3
+    SelectPreview4
+    SelectPreview1
+    Cut
+    Toggle
+    Auto
+    Tick
+    StartTBar
+    TBarMid
+    TBarEnd
+    CommitTBar
+    CancelTBar
+    CyclePreview
+    SelfPreview
+    RemoveReferenced
+}
+
+@derive(Copy)
+priv struct MixModel {}
+
+priv fn mix_init() -> SwitcherState {
+    let s = SwitcherState.initial()
+    let s = step(s, SwitcherCommand.SetTransitionDuration { mix: 1, duration_frames: 2 }).state
+    let s = step(s, SwitcherCommand.AddMix {
+        mix: 2,
+        config: .PreviewProgram { program: .Input(input(3)), preview: .Input(input(4)) },
+    }).state
+    step(s, SwitcherCommand.AddMix {
+        mix: 3,
+        config: .OutputOnly { program: .Mix(2) },
+    }).state
+}
+
+priv fn mix_act_command(a: MixAct) -> SwitcherCommand {
+    match a {
+        .SelectPreview3 => .SelectPreview { mix: 1, source: .Input(input(3)) },
+        .SelectPreview4 => .SelectPreview { mix: 1, source: .Input(input(4)) },
+        .SelectPreview1 => .SelectPreview { mix: 1, source: .Input(input(1)) },
+        .Cut => .Cut { mix: 1 },
+        .Toggle => .Toggle { mix: 1 },
+        .Auto => .Auto { mix: 1 },
+        .Tick => .Tick,
+        .StartTBar => .StartTBar { mix: 1, kind: .Fade },
+        .TBarMid => .SetTBarPosition { mix: 1, basis_points: 5_000 },
+        .TBarEnd => .SetTBarPosition { mix: 1, basis_points: 10_000 },
+        .CommitTBar => .CommitTBar { mix: 1 },
+        .CancelTBar => .CancelTBar { mix: 1 },
+        .CyclePreview => .SelectPreview { mix: 2, source: .Mix(3) },
+        .SelfPreview => .SelectPreview { mix: 2, source: .Mix(2) },
+        .RemoveReferenced => .RemoveMix { mix: 2 },
+    }
+}
+
+priv fn mix_act_name(a: MixAct) -> str {
+    match a {
+        .SelectPreview3 => "select_preview_3",
+        .SelectPreview4 => "select_preview_4",
+        .SelectPreview1 => "select_preview_1",
+        .Cut => "cut",
+        .Toggle => "toggle",
+        .Auto => "auto",
+        .Tick => "tick",
+        .StartTBar => "start_tbar",
+        .TBarMid => "tbar_mid",
+        .TBarEnd => "tbar_end",
+        .CommitTBar => "commit_tbar",
+        .CancelTBar => "cancel_tbar",
+        .CyclePreview => "cycle_preview",
+        .SelfPreview => "self_preview",
+        .RemoveReferenced => "remove_referenced",
+    }
+}
+
+impl verify.Model<SwitcherState, MixAct> for MixModel {
+    fn init(_m: Self, mut out: Vec<SwitcherState>) {
+        out.push(mix_init())
+    }
+    fn actions(_m: Self, _s: SwitcherState, mut out: Vec<MixAct>) {
+        out.push(.SelectPreview3)
+        out.push(.SelectPreview4)
+        out.push(.SelectPreview1)
+        out.push(.Cut)
+        out.push(.Toggle)
+        out.push(.Auto)
+        out.push(.Tick)
+        out.push(.StartTBar)
+        out.push(.TBarMid)
+        out.push(.TBarEnd)
+        out.push(.CommitTBar)
+        out.push(.CancelTBar)
+        out.push(.CyclePreview)
+        out.push(.SelfPreview)
+        out.push(.RemoveReferenced)
+    }
+    fn step(_m: Self, s: SwitcherState, a: MixAct) -> Option<SwitcherState> {
+        applied_or_none(step(s, mix_act_command(a)))
+    }
+    fn check(_m: Self, s: SwitcherState, mut broken: Vec<verify.FailureId>) {
+        push_invariants(s, mut broken)
+    }
+}
+
+impl verify.Named<MixAct> for MixModel {
+    fn action_name(_m: Self, a: MixAct) -> str { mix_act_name(a) }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive model 2: Fade-to-Black and overlay FIFO channels.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv enum AuxAct {
+    FadeBlack
+    FadeLive
+    OverlayTake
+    OverlayQueue
+    OverlayNext
+    OverlayOff
+    OverlayFadeConfigure
+    OverlayFadeTake
+    OverlayFadeOff
+    Tick
+}
+
+@derive(Copy)
+priv struct AuxModel {}
+
+priv fn aux_init() -> SwitcherState {
+    let s = SwitcherState.initial()
+    step(s, SwitcherCommand.ConfigureOverlayTransition { channel: 1, transition: .Cut, duration_frames: 1 }).state
+}
+
+priv fn aux_act_command(a: AuxAct) -> SwitcherCommand {
+    match a {
+        .FadeBlack => .FadeToBlack { mix: 1, active: true, duration_frames: 2, curve: .Linear },
+        .FadeLive => .FadeToBlack { mix: 1, active: false, duration_frames: 2, curve: .Linear },
+        .OverlayTake => .TakeOverlay { channel: 1, source: input(3) },
+        .OverlayQueue => .QueueOverlay { channel: 1, source: input(4) },
+        .OverlayNext => .TakeNextOverlay { channel: 1 },
+        .OverlayOff => .OverlayOff { channel: 1 },
+        .OverlayFadeConfigure => .ConfigureOverlayTransition { channel: 2, transition: .Fade, duration_frames: 2 },
+        .OverlayFadeTake => .RequestOverlayTake { channel: 2, source: input(3) },
+        .OverlayFadeOff => .RequestOverlayOff { channel: 2 },
+        .Tick => .Tick,
+    }
+}
+
+priv fn aux_act_name(a: AuxAct) -> str {
+    match a {
+        .FadeBlack => "fade_black",
+        .FadeLive => "fade_live",
+        .OverlayTake => "overlay_take",
+        .OverlayQueue => "overlay_queue",
+        .OverlayNext => "overlay_next",
+        .OverlayOff => "overlay_off",
+        .OverlayFadeConfigure => "overlay_fade_configure",
+        .OverlayFadeTake => "overlay_fade_take",
+        .OverlayFadeOff => "overlay_fade_off",
+        .Tick => "tick",
+    }
+}
+
+priv fn main_ftb_is_settled(s: SwitcherState) -> bool {
+    match s.mix(1) {
+        .Some(m) => m.fade_to_black.automatic is .None,
+        .None => false,
+    }
+}
+
+priv fn main_ftb_target_black(s: SwitcherState) -> bool {
+    match s.mix(1) {
+        .Some(m) => m.fade_to_black.target is .Black,
+        .None => false,
+    }
+}
+
+priv fn channel_queue_short(s: SwitcherState) -> bool {
+    match s.overlay_channel(1) {
+        .Some(ch) => ch.queue.len() < 2,
+        .None => false,
+    }
+}
+
+impl verify.Model<SwitcherState, AuxAct> for AuxModel {
+    fn init(_m: Self, mut out: Vec<SwitcherState>) {
+        out.push(aux_init())
+    }
+    fn actions(_m: Self, s: SwitcherState, mut out: Vec<AuxAct>) {
+        if main_ftb_is_settled(s) {
+            if main_ftb_target_black(s) {
+                out.push(.FadeLive)
+            } else {
+                out.push(.FadeBlack)
+            }
+        }
+        out.push(.OverlayTake)
+        if channel_queue_short(s) { out.push(.OverlayQueue) }
+        out.push(.OverlayNext)
+        out.push(.OverlayOff)
+        out.push(.OverlayFadeConfigure)
+        out.push(.OverlayFadeTake)
+        out.push(.OverlayFadeOff)
+        out.push(.Tick)
+    }
+    fn step(_m: Self, s: SwitcherState, a: AuxAct) -> Option<SwitcherState> {
+        applied_or_none(step(s, aux_act_command(a)))
+    }
+    fn check(_m: Self, s: SwitcherState, mut broken: Vec<verify.FailureId>) {
+        push_invariants(s, mut broken)
+    }
+}
+
+impl verify.Named<AuxAct> for AuxModel {
+    fn action_name(_m: Self, a: AuxAct) -> str { aux_act_name(a) }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive model 3: logical outputs, cross-point cycles, streams/recorders.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv enum RouteAct {
+    ConfigureOut1
+    ConfigureOut2
+    SetOut1Output2
+    SetOut2Output1
+    DisableOut1
+    DisableOut2
+    ConfigureOutMix
+    AddStreamCam
+    AddStreamBlank
+    RemoveStream1
+    ArmStream
+    RunStream
+    ArmRecorder
+    RunRecorder
+    TryCut
+    Tick
+}
+
+@derive(Copy)
+priv struct RouteModel {}
+
+priv fn route_init() -> SwitcherState {
+    let s = SwitcherState.initial()
+    let s = step(s, SwitcherCommand.AddMix {
+        mix: 2,
+        config: .PreviewProgram { program: .Input(input(3)), preview: .Input(input(4)) },
+    }).state
+    let s = step(s, SwitcherCommand.AddMix {
+        mix: 3,
+        config: .OutputOnly { program: .Mix(2) },
+    }).state
+    step(s, SwitcherCommand.SetTransitionDuration { mix: 1, duration_frames: 2 }).state
+}
+
+priv fn route_act_command(a: RouteAct) -> SwitcherCommand {
+    match a {
+        .ConfigureOut1 => .ConfigureLogicalOutput { slot: 1, config: LogicalOutputConfig.program(output(10)).clone() },
+        .ConfigureOut2 => .ConfigureLogicalOutput { slot: 2, config: LogicalOutputConfig.program(output(20)).clone() },
+        .SetOut1Output2 => .SetLogicalOutputSource { slot: 1, source: .MultiView([.Output(2)]) },
+        .SetOut2Output1 => .SetLogicalOutputSource { slot: 2, source: .MultiView([.Output(1)]) },
+        .DisableOut1 => .DisableLogicalOutput { slot: 1 },
+        .DisableOut2 => .DisableLogicalOutput { slot: 2 },
+        .ConfigureOutMix => .ConfigureLogicalOutput {
+            slot: 3,
+            config: LogicalOutputConfig {
+                output: output(30),
+                source: .Mix(2),
+                overlays: .Routed,
+                audio: .FollowVideo,
+            },
+        },
+        .AddStreamCam => .AddStream { target: 1, name: "cam" },
+        .AddStreamBlank => .AddStream { target: 2, name: "  " },
+        .RemoveStream1 => .RemoveStream { target: 1 },
+        .ArmStream => .SetStreamArmed { target: 1, armed: true },
+        .RunStream => .SetStreamRunning { target: 1, running: true },
+        .ArmRecorder => .ArmRecorder { slot: 1, armed: true },
+        .RunRecorder => .SetRecorderRunning { slot: 1, running: true },
+        .TryCut => .Cut { mix: 1 },
+        .Tick => .Tick,
+    }
+}
+
+priv fn route_act_name(a: RouteAct) -> str {
+    match a {
+        .ConfigureOut1 => "configure_out1",
+        .ConfigureOut2 => "configure_out2",
+        .SetOut1Output2 => "set_out1_output2",
+        .SetOut2Output1 => "set_out2_output1",
+        .DisableOut1 => "disable_out1",
+        .DisableOut2 => "disable_out2",
+        .ConfigureOutMix => "configure_out_mix",
+        .AddStreamCam => "add_stream_cam",
+        .AddStreamBlank => "add_stream_blank",
+        .RemoveStream1 => "remove_stream_1",
+        .ArmStream => "arm_stream",
+        .RunStream => "run_stream",
+        .ArmRecorder => "arm_recorder",
+        .RunRecorder => "run_recorder",
+        .TryCut => "try_cut",
+        .Tick => "tick",
+    }
+}
+
+impl verify.Model<SwitcherState, RouteAct> for RouteModel {
+    fn init(_m: Self, mut out: Vec<SwitcherState>) {
+        out.push(route_init())
+    }
+    fn actions(_m: Self, _s: SwitcherState, mut out: Vec<RouteAct>) {
+        out.push(.ConfigureOut1)
+        out.push(.ConfigureOut2)
+        out.push(.SetOut1Output2)
+        out.push(.SetOut2Output1)
+        out.push(.DisableOut1)
+        out.push(.DisableOut2)
+        out.push(.ConfigureOutMix)
+        out.push(.AddStreamCam)
+        out.push(.AddStreamBlank)
+        out.push(.RemoveStream1)
+        out.push(.ArmStream)
+        out.push(.RunStream)
+        out.push(.ArmRecorder)
+        out.push(.RunRecorder)
+        out.push(.TryCut)
+        out.push(.Tick)
+    }
+    fn step(_m: Self, s: SwitcherState, a: RouteAct) -> Option<SwitcherState> {
+        applied_or_none(step(s, route_act_command(a)))
+    }
+    fn check(_m: Self, s: SwitcherState, mut broken: Vec<verify.FailureId>) {
+        push_invariants(s, mut broken)
+    }
+}
+
+impl verify.Named<RouteAct> for RouteModel {
+    fn action_name(_m: Self, a: RouteAct) -> str { route_act_name(a) }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive model 4: Stinger preload/playback state machine.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv enum StingerAct {
+    Configure
+    PreloadReady
+    PreloadMissing
+    SelectStinger
+    DurationThree
+    Auto
+    StartStingerTBar
+    Tick
+}
+
+@derive(Copy)
+priv struct StingerModel {}
+
+priv fn stinger_init() -> SwitcherState {
+    let s = SwitcherState.initial()
+    step(s, SwitcherCommand.SetTransitionDuration { mix: 1, duration_frames: 3 }).state
+}
+
+priv fn stinger_act_command(a: StingerAct) -> SwitcherCommand {
+    match a {
+        .Configure => .ConfigureStinger {
+            slot: 1,
+            descriptor: StingerDescriptor {
+                media_input: input(3),
+                preload: true,
+                cut_point_frames: 1,
+                audio_policy: .Muted,
+                missing_media_fallback: .Cut,
+            },
+        },
+        .PreloadReady => .PreloadStinger { slot: 1, media_available: true },
+        .PreloadMissing => .PreloadStinger { slot: 1, media_available: false },
+        .SelectStinger => .SelectTransition { mix: 1, kind: .Stinger { slot: 1 } },
+        .DurationThree => .SetTransitionDuration { mix: 1, duration_frames: 3 },
+        .Auto => .Auto { mix: 1 },
+        .StartStingerTBar => .StartStingerTBar { mix: 1, slot: 1, duration_frames: 3 },
+        .Tick => .Tick,
+    }
+}
+
+priv fn stinger_act_name(a: StingerAct) -> str {
+    match a {
+        .Configure => "configure",
+        .PreloadReady => "preload_ready",
+        .PreloadMissing => "preload_missing",
+        .SelectStinger => "select_stinger",
+        .DurationThree => "duration_three",
+        .Auto => "auto",
+        .StartStingerTBar => "start_stinger_tbar",
+        .Tick => "tick",
+    }
+}
+
+impl verify.Model<SwitcherState, StingerAct> for StingerModel {
+    fn init(_m: Self, mut out: Vec<SwitcherState>) {
+        out.push(stinger_init())
+    }
+    fn actions(_m: Self, _s: SwitcherState, mut out: Vec<StingerAct>) {
+        out.push(.Configure)
+        out.push(.PreloadReady)
+        out.push(.PreloadMissing)
+        out.push(.SelectStinger)
+        out.push(.DurationThree)
+        out.push(.Auto)
+        out.push(.StartStingerTBar)
+        out.push(.Tick)
+    }
+    fn step(_m: Self, s: SwitcherState, a: StingerAct) -> Option<SwitcherState> {
+        applied_or_none(step(s, stinger_act_command(a)))
+    }
+    fn check(_m: Self, s: SwitcherState, mut broken: Vec<verify.FailureId>) {
+        push_invariants(s, mut broken)
+    }
+}
+
+impl verify.Named<StingerAct> for StingerModel {
+    fn action_name(_m: Self, a: StingerAct) -> str { stinger_act_name(a) }
+}
+
+// ---------------------------------------------------------------------------
+// Model tests: exhaustive proofs.
+// ---------------------------------------------------------------------------
+
+test "model: mix bank transitions, T-bar, and routing cycles preserve invariants" {
+    let sp = verify.spec<MixModel, SwitcherState, MixAct>(MixModel {})
+    let found = sp.try_explore(.{ name: "switcher-mix", max_states: .Some(50_000) })
+    assert found.verdict is verify.Proof.Proved { .. }
+}
+
+test "model: fade-to-black and overlay FIFO channels preserve invariants" {
+    let sp = verify.spec<AuxModel, SwitcherState, AuxAct>(AuxModel {})
+    let found = sp.try_explore(.{ name: "switcher-aux", max_states: .Some(50_000) })
+    assert found.verdict is verify.Proof.Proved { .. }
+}
+
+test "model: logical outputs, streams, and recorders preserve invariants" {
+    let sp = verify.spec<RouteModel, SwitcherState, RouteAct>(RouteModel {})
+    let found = sp.try_explore(.{ name: "switcher-route", max_states: .Some(50_000) })
+    assert found.verdict is verify.Proof.Proved { .. }
+}
+
+test "model: stinger preload and playback phases preserve invariants" {
+    let sp = verify.spec<StingerModel, SwitcherState, StingerAct>(StingerModel {})
+    let found = sp.try_explore(.{ name: "switcher-stinger", max_states: .Some(50_000) })
+    assert found.verdict is verify.Proof.Proved { .. }
+}
+
+// ---------------------------------------------------------------------------
+// Conformance: independent compact model vs the real freemix.switcher reducer.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ConformState {
+    pub program: u64
+    pub preview: u64
+    pub transition_running: bool
+    pub transition_elapsed: u8
+    pub ftb_position: u16
+    pub ftb_target_black: bool
+    pub overlay_active: bool
+    pub overlay_source: u64
+    pub overlay_queue_len: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ConformAct {
+    SelectPreview(u64)
+    Cut
+    Auto
+    Tick
+    FadeBlack
+    FadeLive
+    OverlayTake
+    OverlayQueue
+    OverlayNext
+    OverlayOff
+}
+
+@derive(Copy)
+priv struct ConformModel {}
+
+priv fn conform_real_init() -> SwitcherState {
+    let s = SwitcherState.initial()
+    step(s, SwitcherCommand.SetTransitionDuration { mix: 1, duration_frames: 2 }).state
+}
+
+priv fn conform_project(state: SwitcherState) -> ConformState {
+    let mix = match state.mix(1) {
+        .Some(m) => m,
+        .None => MixState.new(1, .PreviewProgram { program: .Input(input(1)), preview: .Input(input(2)) }),
+    }
+    let program = match mix.program {
+        .Input(id) => id.value,
+        .Mix(_) => 0,
+    }
+    let preview = match mix.preview {
+        .Some(source) => {
+            match source {
+                .Input(id) => id.value,
+                .Mix(_) => 0,
+            }
+        }
+        .None => 0,
+    }
+    let running = mix.transition is .Some(_)
+    let elapsed: u8 = match mix.transition {
+        .Some(run) => run.elapsed_frames.to_u8(),
+        .None => 0,
+    }
+    let ftb_pos = mix.fade_to_black.position.to_u16()
+    let ftb_black = mix.fade_to_black.target is .Black
+    let channel = match state.overlay_channel(1) {
+        .Some(ch) => ch,
+        .None => OverlayChannelState.empty(),
+    }
+    let source = match channel.source {
+        .Some(id) => id.value,
+        .None => 0,
+    }
+    ConformState {
+        program,
+        preview,
+        transition_running: running,
+        transition_elapsed: elapsed,
+        ftb_position: ftb_pos,
+        ftb_target_black: ftb_black,
+        overlay_active: channel.active,
+        overlay_source: source,
+        overlay_queue_len: channel.queue.len(),
+    }
+}
+
+priv fn conform_command(a: ConformAct) -> SwitcherCommand {
+    match a {
+        .SelectPreview(value) => .SelectPreview { mix: 1, source: .Input(input(value)) },
+        .Cut => .Cut { mix: 1 },
+        .Auto => .Auto { mix: 1 },
+        .Tick => .Tick,
+        .FadeBlack => .FadeToBlack { mix: 1, active: true, duration_frames: 2, curve: .Linear },
+        .FadeLive => .FadeToBlack { mix: 1, active: false, duration_frames: 2, curve: .Linear },
+        .OverlayTake => .TakeOverlay { channel: 1, source: input(3) },
+        .OverlayQueue => .QueueOverlay { channel: 1, source: input(3) },
+        .OverlayNext => .TakeNextOverlay { channel: 1 },
+        .OverlayOff => .OverlayOff { channel: 1 },
+    }
+}
+
+priv fn conform_act_name(a: ConformAct) -> str {
+    match a {
+        .SelectPreview(v) => "select_preview_${v}",
+        .Cut => "cut",
+        .Auto => "auto",
+        .Tick => "tick",
+        .FadeBlack => "fade_black",
+        .FadeLive => "fade_live",
+        .OverlayTake => "overlay_take",
+        .OverlayQueue => "overlay_queue",
+        .OverlayNext => "overlay_next",
+        .OverlayOff => "overlay_off",
+    }
+}
+
+priv fn conform_ftb_tick(s: ConformState) -> ConformState {
+    let next = s
+    if !s.ftb_target_black {
+        if s.ftb_position == 65535 {
+            next.ftb_position = 32_768
+        } else if s.ftb_position > 0 {
+            next.ftb_position = 0
+        }
+    } else {
+        if s.ftb_position == 0 {
+            next.ftb_position = 32_767
+        } else if s.ftb_position < 65535 {
+            next.ftb_position = 65535
+        }
+    }
+    next
+}
+
+priv fn conform_step(s: ConformState, a: ConformAct) -> Option<ConformState> {
+    let next = s
+    match a {
+        .SelectPreview(value) => {
+            if s.transition_running || value == s.program || value == s.preview {
+                return .None
+            }
+            next.preview = value
+            .Some(next)
+        }
+        .Cut => {
+            if s.transition_running { return .None }
+            let previous = s.program
+            next.program = s.preview
+            next.preview = previous
+            .Some(next)
+        }
+        .Auto => {
+            if s.transition_running { return .None }
+            next.transition_running = true
+            next.transition_elapsed = 0
+            .Some(next)
+        }
+        .Tick => {
+            if s.transition_running {
+                let elapsed = s.transition_elapsed + 1
+                if elapsed >= 2 {
+                    let previous = s.program
+                    next.program = s.preview
+                    next.preview = previous
+                    next.transition_running = false
+                    next.transition_elapsed = 0
+                } else {
+                    next.transition_elapsed = elapsed
+                }
+            }
+            let advanced = conform_ftb_tick(next)
+            .Some(advanced)
+        }
+        .FadeBlack => {
+            if !(s.ftb_position == 0 && !s.ftb_target_black) { return .None }
+            next.ftb_target_black = true
+            .Some(next)
+        }
+        .FadeLive => {
+            if !(s.ftb_position == 65535 && s.ftb_target_black) { return .None }
+            next.ftb_target_black = false
+            .Some(next)
+        }
+        .OverlayTake => {
+            next.overlay_active = true
+            next.overlay_source = 3
+            .Some(next)
+        }
+        .OverlayQueue => {
+            next.overlay_queue_len = s.overlay_queue_len + 1
+            .Some(next)
+        }
+        .OverlayNext => {
+            if s.overlay_queue_len > 0 {
+                next.overlay_queue_len = s.overlay_queue_len - 1
+                next.overlay_active = true
+                next.overlay_source = 3
+            } else {
+                next.overlay_active = false
+            }
+            .Some(next)
+        }
+        .OverlayOff => {
+            next.overlay_active = false
+            .Some(next)
+        }
+    }
+}
+
+impl verify.Model<ConformState, ConformAct> for ConformModel {
+    fn init(_m: Self, mut out: Vec<ConformState>) {
+        out.push(ConformState {
+            program: 1,
+            preview: 2,
+            transition_running: false,
+            transition_elapsed: 0,
+            ftb_position: 0,
+            ftb_target_black: false,
+            overlay_active: false,
+            overlay_source: 0,
+            overlay_queue_len: 0,
+        })
+    }
+    fn actions(_m: Self, s: ConformState, mut out: Vec<ConformAct>) {
+        out.push(.SelectPreview(3))
+        out.push(.SelectPreview(4))
+        out.push(.Cut)
+        out.push(.Auto)
+        out.push(.Tick)
+        if !s.ftb_target_black && s.ftb_position == 0 { out.push(.FadeBlack) }
+        if s.ftb_target_black && s.ftb_position == 65535 { out.push(.FadeLive) }
+        out.push(.OverlayTake)
+        if s.overlay_queue_len < 2 { out.push(.OverlayQueue) }
+        out.push(.OverlayNext)
+        out.push(.OverlayOff)
+    }
+    fn step(_m: Self, s: ConformState, a: ConformAct) -> Option<ConformState> {
+        conform_step(s, a)
+    }
+    fn check(_m: Self, s: ConformState, mut broken: Vec<verify.FailureId>) {
+        if s.program == 0 || s.preview == 0 || s.program == s.preview {
+            broken.push(verify.FailureId.invariant("conform", verify.FailureKind.Custom("program_preview")))
+        }
+        if s.overlay_queue_len > 64 {
+            broken.push(verify.FailureId.invariant("conform", verify.FailureKind.Custom("overlay_depth")))
+        }
+    }
+}
+
+impl verify.Named<ConformAct> for ConformModel {
+    fn action_name(_m: Self, a: ConformAct) -> str { conform_act_name(a) }
+}
+
+priv struct RealSwitcherSut {
+    state: SwitcherState,
+}
+
+impl verify.Sut<ConformState, ConformAct> for RealSwitcherSut {
+    fn reset(mut sut: Self) {
+        sut.state = conform_real_init()
+    }
+    fn apply(mut sut: Self, a: ConformAct) fails { verify.Refused } {
+        let outcome = step(sut.state.clone(), conform_command(a))
+        match outcome.result {
+            .Applied { .. } => {
+                sut.state = outcome.state
+            }
+            .Refused { .. } => fail verify.Refused {},
+        }
+    }
+    fn observe(sut: Self) -> ConformState {
+        conform_project(sut.state)
+    }
+}
+
+priv struct DriftSut {
+    state: SwitcherState,
+    drift: bool,
+}
+
+impl verify.Sut<ConformState, ConformAct> for DriftSut {
+    fn reset(mut sut: Self) {
+        sut.state = conform_real_init()
+        sut.drift = false
+    }
+    fn apply(mut sut: Self, a: ConformAct) fails { verify.Refused } {
+        let outcome = step(sut.state.clone(), conform_command(a))
+        match outcome.result {
+            .Applied { .. } => {
+                sut.state = outcome.state
+                match a {
+                    .Cut => { sut.drift = true }
+                    _ => {},
+                }
+            }
+            .Refused { .. } => fail verify.Refused {},
+        }
+    }
+    fn observe(sut: Self) -> ConformState {
+        let projected = conform_project(sut.state)
+        if sut.drift {
+            projected.program = projected.program + 10
+        }
+        projected
+    }
+}
+
+test "conformance: compact spec matches the real switcher reducer on every edge" {
+    let sp = verify.spec<ConformModel, ConformState, ConformAct>(ConformModel {})
+    let found = sp.try_explore(.{ name: "switcher-conform", max_states: .Some(50_000) })
+    assert found.verdict is verify.Proof.Proved { .. }
+    let sut: RealSwitcherSut = RealSwitcherSut { state: conform_real_init() }
+    let result: verify.Proof<ConformAct> = sp.try_conform(found.space, mut sut, .{ name: "switcher-conform" })
+    assert result is verify.Proof.Proved { .. }
+}
+
+test "conformance: a drifting observer is caught on its shortest edge" {
+    let sp = verify.spec<ConformModel, ConformState, ConformAct>(ConformModel {})
+    let found = sp.try_explore(.{ name: "switcher-drift", max_states: .Some(50_000) })
+    assert found.verdict is verify.Proof.Proved { .. }
+    let sut: DriftSut = DriftSut { state: conform_real_init(), drift: false }
+    let result: verify.Proof<ConformAct> = sp.try_conform(found.space, mut sut, .{ name: "switcher-drift" })
+    match result {
+        verify.Proof.Violated { id, .. } => {
+            assert id.kind is verify.FailureKind.ConformDrift
+        }
+        _ => assert false,
+    }
+}

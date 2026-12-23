@@ -1,0 +1,222 @@
+namespace freemix.video
+
+test "bt709 limited fixed-point reference values" {
+    let red = Rgba8.new(255, 0, 0, 255)
+    let yuv = rgb_to_yuv(red, .Bt709, .Limited)
+    assert yuv.y == 63 && yuv.u == 102 && yuv.v == 240
+    let black = rgb_to_yuv(Rgba8.new(0, 0, 0, 255), .Bt709, .Limited)
+    assert black.y == 16 && black.u == 128 && black.v == 128
+    let white = rgb_to_yuv(Rgba8.new(255, 255, 255, 255), .Bt709, .Limited)
+    assert white.y == 235 && white.u == 128 && white.v == 128
+    let green = rgb_to_yuv(Rgba8.new(0, 255, 0, 255), .Bt709, .Limited)
+    assert green.y == 172 && green.u == 42 && green.v == 26
+}
+
+test "bt601 and bt709 full range reference values" {
+    let red = Rgba8.new(255, 0, 0, 255)
+    let full601 = rgb_to_yuv(red, .Bt601, .Full)
+    assert full601.y == 77 && full601.u == 85 && full601.v == 255
+    let full709 = rgb_to_yuv(red, .Bt709, .Full)
+    assert full709.y == 54 && full709.u == 99 && full709.v == 255
+    let white = rgb_to_yuv(Rgba8.new(255, 255, 255, 255), .Bt709, .Full)
+    assert white.y == 255 && white.u == 128 && white.v == 128
+    let mid = rgb_to_yuv(Rgba8.new(128, 128, 128, 255), .Bt709, .Full)
+    assert mid.u == 128 && mid.v == 128
+}
+
+test "yuv to rgb neutral and primary reference values" {
+    let black = yuv_to_rgb(Yuv8.new(16, 128, 128), .Bt709, .Limited)
+    assert black == Rgba8.new(0, 0, 0, 255)
+    let white = yuv_to_rgb(Yuv8.new(235, 128, 128), .Bt709, .Limited)
+    assert white == Rgba8.new(255, 255, 255, 255)
+    let grey = yuv_to_rgb(Yuv8.new(128, 128, 128), .Bt709, .Full)
+    assert grey == Rgba8.new(128, 128, 128, 255)
+    let red = yuv_to_rgb(Yuv8.new(63, 102, 240), .Bt709, .Limited)
+    assert red.a == 255 && red.r >= 250 && red.g <= 4 && red.b <= 4
+}
+
+test "metadata maps matrix and range" {
+    assert color_matrix_of(freemix.types.BT709_LIMITED) == .Bt709
+    assert color_range_of(freemix.types.BT709_LIMITED) == .Limited
+    let six01 = freemix.types.ColorMetadata {
+        matrix: freemix.types.MatrixCoefficients.Bt470Bg,
+        range: freemix.types.SignalRange.Full,
+        ..freemix.types.BT709_LIMITED
+    }
+    assert color_matrix_of(six01) == .Bt601
+    assert color_range_of(six01) == .Full
+    let pixel = Rgba8.new(200, 100, 50, 255)
+    let yuv = rgb_to_yuv_meta(pixel, freemix.types.BT709_LIMITED)
+    assert yuv == rgb_to_yuv(pixel, .Bt709, .Limited)
+    let black = Yuv8.new(16, 128, 128)
+    assert yuv_to_rgb_meta(black, freemix.types.BT709_LIMITED).r == 0
+}
+
+test "i420 and nv12 round trip solid colours" {
+    let width: u32 = 8
+    let height: u32 = 6
+    let source: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4)
+    let y: u64 = 0
+    while y < height.to_u64() {
+        let x: u64 = 0
+        while x < width.to_u64() {
+            source.push(180)
+            source.push(90)
+            source.push(40)
+            source.push(255)
+            x += 1
+        }
+        y += 1
+    }
+    let meta = freemix.types.BT709_LIMITED
+    let i420 = rgba8_to_i420(source, width, height, meta)?
+    assert i420.len() == 8 * 6 + 2 * 4 * 3
+    let back = i420_to_rgba8(i420, width, height, meta)?
+    assert back.len() == source.len()
+    let i: u64 = 0
+    while i < width.to_u64() * height.to_u64() {
+        let at = i * 4
+        assert (back[at].to_i64() - 180).abs() <= 3
+        assert (back[at + 1].to_i64() - 90).abs() <= 3
+        assert (back[at + 2].to_i64() - 40).abs() <= 3
+        assert back[at + 3] == 255
+        i += 1
+    }
+    let nv12 = rgba8_to_nv12(source, width, height, meta)?
+    assert nv12.len() == i420.len()
+    let back2 = nv12_to_rgba8(nv12, width, height, meta)?
+    assert back2 == back
+}
+
+test "i420 supports odd dimensions with ceil chroma planes" {
+    let source: Vec<u8> = Vec.filled(3 * 3 * 4, 255u8)
+    let meta = freemix.types.BT709_LIMITED
+    let i420 = rgba8_to_i420(source, 3, 3, meta)?
+    assert i420.len() == 9 + 2 * 2 * 2
+    let back = i420_to_rgba8(i420, 3, 3, meta)?
+    assert back.len() == 9 * 4
+    assert back[3] == 255
+}
+
+test "gray8 conversion expands opaque pixels" {
+    let gray = [0u8, 128, 255]
+    let rgba = gray8_to_rgba8(gray, 3, 1)?
+    assert rgba.len() == 12
+    assert rgba[0] == 0 && rgba[3] == 255
+    assert rgba[4] == 128 && rgba[7] == 255
+    assert rgba[8] == 255 && rgba[9] == 255 && rgba[10] == 255
+    let frame = i420_to_frame([16u8, 128, 128, 128, 128, 128], 2, 1, freemix.types.BT709_LIMITED)?
+    assert frame.width == 2 && frame.height == 1
+    let _ = try { frame_to_i420(frame, freemix.types.BT709_LIMITED)?; true } catch { _ => false }
+}
+
+test "luma scalar reference values" {
+    let pixel = Rgba8.new(255, 0, 0, 255)
+    assert luma709_full_pixel(pixel) == 54
+    assert luma709_full_pixel(Rgba8.new(0, 0, 0, 255)) == 0
+    assert luma709_full_pixel(Rgba8.new(255, 255, 255, 255)) == 255
+    let src = [255u8, 0, 0, 255, 0, 255, 0, 255, 10, 20, 30, 40]
+    let dst: Vec<u8> = Vec.filled(3, 0u8)
+    {
+        let dst_view: [u8] = dst.view_of_mut()
+        luma_extract_bt709_full_scalar(src, mut dst_view, 3)
+    }
+    assert dst[0] == 54
+    assert dst[1] == 182
+    let expected_luma: u64 = (54 * 10 + 183 * 20 + 19 * 30 + 128) / 256
+    assert dst[2] == expected_luma.to_u8()
+    let simd_out = luma_extract_bt709_full(src, 3)
+    assert simd_out == dst
+}
+
+test "simd luma matches scalar on arbitrary buffers" {
+    verify.property(.{ seed: 712, trials: 80 }) { mut t =>
+        let pixels = t.uint_span(0, 19)
+        let src: Vec<u8> = Vec.with_capacity(pixels * 4)
+        for _ in 0..pixels * 4 {
+            src.push(t.uint_span(0, 255).to_u8())
+        }
+        let scalar: Vec<u8> = Vec.filled(pixels, 0u8)
+        {
+            let scalar_view: [u8] = scalar.view_of_mut()
+            luma_extract_bt709_full_scalar(src, mut scalar_view, pixels)
+        }
+        let simd: Vec<u8> = Vec.filled(pixels, 0u8)
+        {
+            let simd_view: [u8] = simd.view_of_mut()
+            luma_extract_bt709_full_simd(src, mut simd_view, pixels)
+        }
+        let ok = true
+        for i in 0..pixels {
+            if scalar[i] != simd[i] { ok = false }
+        }
+        ok
+    }
+}
+
+test "simd luma handles every tail offset" {
+    let src: Vec<u8> = Vec.with_capacity(9 * 4)
+    for i in 0..9 {
+        src.push((i * 29 + 7).to_u8())
+        src.push((i * 17 + 3).to_u8())
+        src.push((i * 53 + 11).to_u8())
+        src.push(255u8)
+    }
+    for n in 0..9u64 {
+        let scalar: Vec<u8> = Vec.filled(n, 0u8)
+        {
+            let scalar_view: [u8] = scalar.view_of_mut()
+            luma_extract_bt709_full_scalar(src, mut scalar_view, n)
+        }
+        let simd = luma_extract_bt709_full(src, n)
+        assert simd == scalar
+    }
+}
+
+test "rgba bgra swap converts both directions" {
+    let src = [10u8, 20, 30, 255, 40, 50, 60, 128]
+    let bgra = rgba8_to_bgra8_vec(src, 2)
+    assert bgra == [30u8, 20, 10, 255, 60, 50, 40, 128].to_vec()
+    let back: Vec<u8> = Vec.filled(8, 0u8)
+    {
+        let back_view: [u8] = back.view_of_mut()
+        bgra8_to_rgba8(bgra, mut back_view, 2)
+    }
+    assert back == src.to_vec()
+    let in_place = src.to_vec()
+    {
+        let view: [u8] = in_place.view_of_mut()
+        swap_rb_inplace(mut view)
+    }
+    assert in_place == bgra
+    {
+        let view: [u8] = in_place.view_of_mut()
+        swap_rb_inplace(mut view)
+    }
+    assert in_place == src.to_vec()
+    let frame = FrameBuffer.from_packed(2, 1, move src.to_vec())?
+    let swapped = rgba_frame_to_bgra8(frame.clone())?
+    assert swapped.pixels == bgra
+    let restored = bgra8_frame_to_rgba8(swapped)?
+    assert restored == frame
+}
+
+test "alpha extraction and metadata luma extraction" {
+    let src = [255u8, 0, 0, 128, 0, 255, 0, 0, 10, 20, 30, 255]
+    let alpha = alpha_extract_rgba8_vec(src, 3)
+    assert alpha == [128u8, 0, 255].to_vec()
+    let luma = luma_extract_meta(src, 3, freemix.types.BT709_LIMITED)
+    assert luma[0] == rgb_to_yuv(Rgba8.new(255, 0, 0, 128), .Bt709, .Limited).y
+    assert luma[1] == rgb_to_yuv(Rgba8.new(0, 255, 0, 0), .Bt709, .Limited).y
+    assert luma[2] == rgb_to_yuv(Rgba8.new(10, 20, 30, 255), .Bt709, .Limited).y
+    assert luma[0] == 63
+}
+
+test "unit progress clamping maps to basis point weight" {
+    assert clamp_unit_progress(-0.5) == 0.0
+    assert clamp_unit_progress(0.25) == 0.25
+    assert clamp_unit_progress(2.0) == 1.0
+    assert progress_to_weight_bp(-1.0) == 0
+    assert progress_to_weight_bp(0.5) == 5_000
+    assert progress_to_weight_bp(1.5) == 10_000
+}

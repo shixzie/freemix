@@ -1,0 +1,240 @@
+namespace freemix.automation
+
+priv fn ch(index: u8) -> MidiChannel {
+    MidiChannel { index }
+}
+
+priv fn expect_msg(r: Result<MidiMessage, MidiError>, want: MidiMessage) {
+    match r {
+        .Ok(got) => assert got == want
+        .Err(_) => assert false
+    }
+}
+
+priv fn expect_err(r: Result<MidiMessage, MidiError>, want: MidiError) {
+    match r {
+        .Ok(_) => assert false
+        .Err(got) => assert got == want
+    }
+}
+
+priv fn bytes_is(got: Vec<u8>, want: [u8]) -> bool {
+    if got.len() != want.len() { return false }
+    let i: u64 = 0
+    while i < got.len() {
+        if got[i] != want[i] { return false }
+        i += 1
+    }
+    true
+}
+
+test "midi encode exact byte fixtures" {
+    let note = MidiMessage.NoteOn { channel: ch(0), note: 0x3C, velocity: 0x64 }
+    let expected: Vec<u8> = b"\x90\x3C\x64"
+    assert note.encode()? == expected
+    let off = MidiMessage.NoteOff { channel: ch(15), note: 1, velocity: 2 }
+    let expected_off: Vec<u8> = b"\x8F\x01\x02"
+    assert off.encode()? == expected_off
+    assert bytes_is(MidiMessage.PolyPressure { channel: ch(3), note: 60, pressure: 9 }.encode()?, b"\xA3\x3C\x09")
+    assert bytes_is(MidiMessage.ControlChange { channel: ch(0), controller: 7, value: 127 }.encode()?, b"\xB0\x07\x7F")
+    assert bytes_is(MidiMessage.ProgramChange { channel: ch(2), program: 5 }.encode()?, b"\xC2\x05")
+    assert bytes_is(MidiMessage.ChannelPressure { channel: ch(4), pressure: 99 }.encode()?, b"\xD4\x63")
+    assert bytes_is(MidiMessage.PitchBend { channel: ch(1), value: MIDI_PITCH_BEND_CENTER }.encode()?, b"\xE1\x00\x40")
+    assert bytes_is(MidiMessage.PitchBend { channel: ch(1), value: 0x3FFF }.encode()?, b"\xE1\x7F\x7F")
+    assert bytes_is(MidiMessage.SysEx { payload: [0x7F, 0x00] }.encode()?, b"\xF0\x7F\x00\xF7")
+    assert bytes_is(MidiMessage.TimeCodeQuarterFrame { value: 0x35 }.encode()?, b"\xF1\x35")
+    assert bytes_is(MidiMessage.SongPosition { value: 0x0101 }.encode()?, b"\xF2\x01\x02")
+    assert bytes_is(MidiMessage.SongSelect { song: 4 }.encode()?, b"\xF3\x04")
+    assert bytes_is(MidiMessage.TuneRequest.encode()?, b"\xF6")
+    assert bytes_is(MidiMessage.RealTime { kind: .TimingClock }.encode()?, b"\xF8")
+    assert bytes_is(MidiMessage.RealTime { kind: .Start }.encode()?, b"\xFA")
+    assert bytes_is(MidiMessage.RealTime { kind: .Continue }.encode()?, b"\xFB")
+    assert bytes_is(MidiMessage.RealTime { kind: .Stop }.encode()?, b"\xFC")
+    assert bytes_is(MidiMessage.RealTime { kind: .ActiveSensing }.encode()?, b"\xFE")
+    assert bytes_is(MidiMessage.RealTime { kind: .SystemReset }.encode()?, b"\xFF")
+}
+
+test "midi encode validation rejects out of range values" {
+    let bad_data = try {
+        let _ = MidiMessage.ControlChange { channel: ch(0), controller: 0x80, value: 0 }.encode()?
+        false
+    } catch { MidiError.InvalidDataByte { .. } => true, _ => false }
+    assert bad_data
+    let bad_bend = try {
+        let _ = MidiMessage.PitchBend { channel: ch(0), value: 0x4000 }.encode()?
+        false
+    } catch { MidiError.Invalid14BitValue { .. } => true, _ => false }
+    assert bad_bend
+    let mut_bad_sysex: Vec<u8> = []
+    for i in 0..(MAX_MIDI_SYSEX_BYTES + 1) { mut_bad_sysex.push(0x11) }
+    let oversized = try {
+        let _ = MidiMessage.SysEx { payload: mut_bad_sysex }.encode()?
+        false
+    } catch { MidiError.SysExOverflow { .. } => true, _ => false }
+    assert oversized
+}
+
+test "midi parser running status and interleaved realtime" {
+    let parser = MidiParser.new(.Skip)?
+    let input: Vec<u8> = b"\x90\x3C\xF8\x64\x3E\x00\xB1\x07\xFE\x7F\x0A\x40\xE0\x00\x40\xC2\x05\x06"
+    let msgs = parser.feed(input)
+    assert msgs.len() == 9
+    expect_msg(msgs[0], MidiMessage.RealTime { kind: .TimingClock })
+    expect_msg(msgs[1], MidiMessage.NoteOn { channel: ch(0), note: 0x3C, velocity: 0x64 })
+    expect_msg(msgs[2], MidiMessage.NoteOn { channel: ch(0), note: 0x3E, velocity: 0 })
+    expect_msg(msgs[3], MidiMessage.RealTime { kind: .ActiveSensing })
+    expect_msg(msgs[4], MidiMessage.ControlChange { channel: ch(1), controller: 7, value: 0x7F })
+    expect_msg(msgs[5], MidiMessage.ControlChange { channel: ch(1), controller: 0x0A, value: 0x40 })
+    expect_msg(msgs[6], MidiMessage.PitchBend { channel: ch(0), value: 0x2000 })
+    expect_msg(msgs[7], MidiMessage.ProgramChange { channel: ch(2), program: 0x05 })
+    expect_msg(msgs[8], MidiMessage.ProgramChange { channel: ch(2), program: 0x06 })
+}
+
+test "midi parser incremental split messages across chunks" {
+    let parser = MidiParser.new(.Skip)?
+    let a = parser.feed(b"\x90\x3C")
+    assert a.len() == 0
+    let b = parser.feed(b"\x64\x3E")
+    assert b.len() == 1
+    expect_msg(b[0], MidiMessage.NoteOn { channel: ch(0), note: 0x3C, velocity: 0x64 })
+    let c = parser.feed(b"\x00")
+    assert c.len() == 1
+    expect_msg(c[0], MidiMessage.NoteOn { channel: ch(0), note: 0x3E, velocity: 0 })
+}
+
+test "midi system common clears running status" {
+    let parser = MidiParser.new(.Skip)?
+    let bytes: Vec<u8> = b"\x90\x40\x7F\xF3\x02\x41\x10"
+    let msgs = parser.feed(bytes)
+    assert msgs.len() == 4
+    expect_msg(msgs[0], MidiMessage.NoteOn { channel: ch(0), note: 0x40, velocity: 0x7F })
+    expect_msg(msgs[1], MidiMessage.SongSelect { song: 2 })
+    expect_err(msgs[2], MidiError.UnexpectedDataByte { byte: 0x41 })
+    expect_err(msgs[3], MidiError.UnexpectedDataByte { byte: 0x10 })
+    let more = parser.feed(b"\xF2\x01\x02\xF1\x35\xF6")
+    assert more.len() == 3
+    expect_msg(more[0], MidiMessage.SongPosition { value: 0x0101 })
+    expect_msg(more[1], MidiMessage.TimeCodeQuarterFrame { value: 0x35 })
+    expect_msg(more[2], MidiMessage.TuneRequest)
+}
+
+test "midi sysex capture skip overflow and unterminated" {
+    let skip = MidiParser.new(.Skip)?
+    let skipped = skip.feed(b"\xF0\x7E\xF8\x01\x02\xF7\x90\x01\x02")
+    // Realtime interleaves inside SysEx and must not terminate it.
+    assert skipped.len() == 2
+    expect_msg(skipped[0], MidiMessage.RealTime { kind: .TimingClock })
+    // Skip policy emits no SysEx message, only the following NoteOn.
+    expect_msg(skipped[1], MidiMessage.NoteOn { channel: ch(0), note: 1, velocity: 2 })
+
+    let capture = MidiParser.new(.Capture { max_bytes: 4 })?
+    let captured = capture.feed(b"\xF0\x7E\xF8\x01\x02\xF7")
+    assert captured.len() == 2
+    expect_msg(captured[0], MidiMessage.RealTime { kind: .TimingClock })
+    expect_msg(captured[1], MidiMessage.SysEx { payload: [0x7E, 0x01, 0x02] })
+
+    let over = MidiParser.new(.Capture { max_bytes: 4 })?
+    let overflowed = over.feed(b"\xF0\x01\x02\x03\x04\x05\x06\xF7")
+    assert overflowed.len() == 1
+    expect_err(overflowed[0], MidiError.SysExOverflow { limit: 4 })
+
+    let cut = MidiParser.new(.Capture { max_bytes: 4 })?
+    let unterminated = cut.feed(b"\xF0\x01\xB0\x07\x10")
+    assert unterminated.len() == 2
+    expect_err(unterminated[0], MidiError.UnterminatedSysEx)
+    expect_msg(unterminated[1], MidiMessage.ControlChange { channel: ch(0), controller: 7, value: 0x10 })
+
+    let invalid = try {
+        let _ = MidiParser.new(.Capture { max_bytes: 0 })?
+        false
+    } catch { MidiError.InvalidSysExLimit { .. } => true, _ => false }
+    assert invalid
+}
+
+test "midi parser undefined stray and incomplete errors" {
+    let parser = MidiParser.new(.Skip)?
+    let msgs = parser.feed(b"\xF7\xF4\xFD")
+    assert msgs.len() == 3
+    expect_err(msgs[0], MidiError.StrayEndOfExclusive)
+    expect_err(msgs[1], MidiError.UndefinedStatus { byte: 0xF4 })
+    expect_err(msgs[2], MidiError.UndefinedStatus { byte: 0xFD })
+    let incomplete = parser.feed(b"\x80\x10\x90")
+    assert incomplete.len() == 1
+    expect_err(incomplete[0], MidiError.IncompleteMessage { status: 0x80 })
+    // reset forgets the partial 0x90 status
+    parser.reset()
+    let after = parser.feed(b"\x10")
+    assert after.len() == 1
+    expect_err(after[0], MidiError.UnexpectedDataByte { byte: 0x10 })
+}
+
+test "midi encode decode property roundtrip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let channel = ch(t.uint_span(0, 15).to_u8())
+        let d1 = t.uint_span(0, 127).to_u8()
+        let d2 = t.uint_span(0, 127).to_u8()
+        let kind = t.pick(9)
+        let message = if kind == 0 {
+            MidiMessage.NoteOn { channel, note: d1, velocity: d2 }
+        } else if kind == 1 {
+            MidiMessage.NoteOff { channel, note: d1, velocity: d2 }
+        } else if kind == 2 {
+            MidiMessage.PolyPressure { channel, note: d1, pressure: d2 }
+        } else if kind == 3 {
+            MidiMessage.ControlChange { channel, controller: d1, value: d2 }
+        } else if kind == 4 {
+            MidiMessage.ProgramChange { channel, program: d1 }
+        } else if kind == 5 {
+            MidiMessage.ChannelPressure { channel, pressure: d1 }
+        } else if kind == 6 {
+            MidiMessage.PitchBend { channel, value: t.uint_span(0, 0x3FFF).to_u16() }
+        } else if kind == 7 {
+            let len = t.pick(8)
+            let payload: Vec<u8> = []
+            for _ in 0..len { payload.push(t.uint_span(0, 127).to_u8()) }
+            MidiMessage.SysEx { payload }
+        } else {
+            let rt = t.pick(6)
+            if rt == 0 { MidiMessage.RealTime { kind: .TimingClock } }
+            else if rt == 1 { MidiMessage.RealTime { kind: .Start } }
+            else if rt == 2 { MidiMessage.RealTime { kind: .Continue } }
+            else if rt == 3 { MidiMessage.RealTime { kind: .Stop } }
+            else if rt == 4 { MidiMessage.RealTime { kind: .ActiveSensing } }
+            else { MidiMessage.RealTime { kind: .SystemReset } }
+        }
+        let encoded = message.encode()?
+        let parser = MidiParser.new(.Capture { max_bytes: 64 })?
+        let decoded = parser.feed(encoded)
+        assert decoded.len() == 1
+        expect_msg(decoded[0], message)
+    }
+}
+
+test "midi control decoder notes 14bit pitch bend" {
+    let decoder = MidiControlDecoder.new()
+    decoder.enable_14bit(ch(0), 7)?
+    let parser = MidiParser.new(.Skip)?
+    let msgs = parser.feed(b"\x90\x24\x50\x24\x00\x80\x24\x40\xB0\x07\x40\x27\x05\x27\x06\x08\x10\xE3\x7F\x7F\xC0\x03")
+    let events: Vec<ControlEvent> = []
+    for m in msgs {
+        match m {
+            .Ok(msg) => match decoder.decode(msg) {
+                .Some(ev) => events.push(ev),
+                .None => {}
+            }
+            .Err(_) => assert false
+        }
+    }
+    assert events.len() == 8
+    assert events[0].control == ControlId.MidiNote { channel: ch(0), note: 0x24 }
+    assert events[0].value.same(.Button { pressed: true, velocity: 0x50 })
+    assert events[1].value.same(.Button { pressed: false, velocity: 0 })
+    assert events[2].value.same(.Button { pressed: false, velocity: 0x40 })
+    assert events[3].control == ControlId.MidiCc14 { channel: ch(0), controller: 7 }
+    assert events[3].value.same(.Absolute { raw: (0x40 << 7) | 5, max: 0x3FFF })
+    assert events[4].value.same(.Absolute { raw: (0x40 << 7) | 6, max: 0x3FFF })
+    assert events[5].control == ControlId.MidiCc { channel: ch(0), controller: 8 }
+    assert events[5].value.same(.Absolute { raw: 0x10, max: 127 })
+    assert events[6].value.same(.Absolute { raw: 0x3FFF, max: 0x3FFF })
+    assert events[7].control == ControlId.MidiProgram { channel: ch(0), program: 3 }
+}

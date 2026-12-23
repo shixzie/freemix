@@ -1,0 +1,437 @@
+namespace freemix.network
+
+/// `<OMTSubscribe Video="true" />`
+pub const OMT_SUBSCRIBE_VIDEO: str = "<OMTSubscribe Video=\"true\" />"
+/// `<OMTSubscribe Audio="true" />`
+pub const OMT_SUBSCRIBE_AUDIO: str = "<OMTSubscribe Audio=\"true\" />"
+/// `<OMTSubscribe Metadata="true" />`
+pub const OMT_SUBSCRIBE_METADATA: str = "<OMTSubscribe Metadata=\"true\" />"
+/// `<OMTSettings Preview="true" />`
+pub const OMT_PREVIEW_ON: str = "<OMTSettings Preview=\"true\" />"
+/// `<OMTSettings Preview="false" />`
+pub const OMT_PREVIEW_OFF: str = "<OMTSettings Preview=\"false\" />"
+/// `<OMTTally Preview="true" Program=="false" />` (the protocol's typo).
+pub const OMT_TALLY_PREVIEW: str = "<OMTTally Preview=\"true\" Program==\"false\" />"
+/// `<OMTTally Preview="false" Program=="true" />`
+pub const OMT_TALLY_PROGRAM: str = "<OMTTally Preview=\"false\" Program==\"true\" />"
+/// `<OMTTally Preview="true" Program=="true" />`
+pub const OMT_TALLY_BOTH: str = "<OMTTally Preview=\"true\" Program==\"true\" />"
+/// `<OMTTally Preview="false" Program=="false" />`
+pub const OMT_TALLY_NONE: str = "<OMTTally Preview=\"false\" Program==\"false\" />"
+
+pub fn omt_find(text: str, needle: str) -> Option<u64> {
+    if needle.is_empty() { return .Some(0) }
+    if needle.len() > text.len() { return .None }
+    let at: u64 = 0
+    while at + needle.len() <= text.len() {
+        let ok = true
+        let j: u64 = 0
+        while j < needle.len() {
+            if std.text.byte(text, at + j) != std.text.byte(needle, j) {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn omt_tally_parse(xml: str) -> Option<OmtTally> {
+    let trimmed = xml.trim()
+    if trimmed == OMT_TALLY_NONE || trimmed == "<OMTTally Preview=\"false\" Program=\"false\" />" {
+        return .Some(OmtTally { preview: false, program: false })
+    }
+    if trimmed == OMT_TALLY_PREVIEW || trimmed == "<OMTTally Preview=\"true\" Program=\"false\" />" {
+        return .Some(OmtTally { preview: true, program: false })
+    }
+    if trimmed == OMT_TALLY_PROGRAM || trimmed == "<OMTTally Preview=\"false\" Program=\"true\" />" {
+        return .Some(OmtTally { preview: false, program: true })
+    }
+    if trimmed == OMT_TALLY_BOTH || trimmed == "<OMTTally Preview=\"true\" Program=\"true\" />" {
+        return .Some(OmtTally { preview: true, program: true })
+    }
+    .None
+}
+
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct OmtTally { pub preview: bool, pub program: bool }
+
+pub fn OmtTally.command(t: OmtTally) -> str {
+    match (t.preview, t.program) {
+        (false, false) => OMT_TALLY_NONE,
+        (true, false) => OMT_TALLY_PREVIEW,
+        (false, true) => OMT_TALLY_PROGRAM,
+        (true, true) => OMT_TALLY_BOTH,
+    }
+}
+
+pub fn OmtTally.parse(xml: str) -> Option<OmtTally> {
+    omt_tally_parse(xml)
+}
+
+pub fn OmtTally.or(a: OmtTally, b: OmtTally) -> OmtTally {
+    OmtTally { preview: a.preview || b.preview, program: a.program || b.program }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OmtQuality { Default, Low, Medium, High }
+
+pub fn OmtQuality.label(q: OmtQuality) -> str {
+    match q {
+        .Default => "Default",
+        .Low => "Low",
+        .Medium => "Medium",
+        .High => "High",
+    }
+}
+
+pub fn OmtQuality.from_label(label: str) -> Option<OmtQuality> {
+    if label == "Default" { return .Some(.Default) }
+    if label == "Low" { return .Some(.Low) }
+    if label == "Medium" { return .Some(.Medium) }
+    if label == "High" { return .Some(.High) }
+    .None
+}
+
+pub fn OmtQuality.command(q: OmtQuality) -> str {
+    "<OMTSettings Quality=\"${q.label()}\" />"
+}
+
+pub fn OmtQuality.strongest(a: OmtQuality, b: OmtQuality) -> OmtQuality {
+    match (a, b) {
+        (.Default, other) => other,
+        (this, .Default) => this,
+        (.High, _) => .High,
+        (_, .High) => .High,
+        (.Medium, _) => .Medium,
+        (_, .Medium) => .Medium,
+        (.Low, .Low) => .Low,
+    }
+}
+
+priv fn omt_escape_attr(text: str) -> str {
+    let s = text.replace("&", "&amp;")
+    s = s.replace("\"", "&quot;")
+    s = s.replace("<", "&lt;")
+    s.replace(">", "&gt;")
+}
+
+priv fn omt_unescape_attr(text: str) -> str {
+    let s = text.replace("&quot;", "\"")
+    s = s.replace("&lt;", "<")
+    s = s.replace("&gt;", ">")
+    s.replace("&amp;", "&")
+}
+
+priv fn omt_escape_element(text: str) -> str {
+    let s = text.replace("&", "&amp;")
+    s = s.replace("<", "&lt;")
+    s.replace(">", "&gt;")
+}
+
+priv fn omt_unescape_element(text: str) -> str {
+    let s = text.replace("&lt;", "<")
+    s = s.replace("&gt;", ">")
+    s.replace("&amp;", "&")
+}
+
+priv fn omt_attribute(xml: str, name: str) -> Option<str> {
+    let needle = "${name}=\""
+    let .Some(start) = omt_find(xml, needle) else { return .None }
+    let value_start = start + needle.len()
+    let .Some(end_rel) = omt_find(xml[value_start..].clone(), "\"") else { return .None }
+    let value = xml[value_start..value_start + end_rel]
+    .Some(omt_unescape_attr(value.clone()))
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OmtSenderInfo {
+    pub product_name: str
+    pub manufacturer: str
+    pub version: str
+}
+
+pub fn OmtSenderInfo.command(s: OmtSenderInfo) -> str {
+    "<OMTInfo ProductName=\"${omt_escape_attr(s.product_name)}\" Manufacturer=\"${omt_escape_attr(s.manufacturer)}\" Version=\"${omt_escape_attr(s.version)}\" />"
+}
+
+pub fn OmtSenderInfo.parse(xml: str) -> Option<OmtSenderInfo> {
+    let trimmed = xml.trim()
+    if !trimmed.starts_with("<OMTInfo") { return .None }
+    .Some(OmtSenderInfo {
+        product_name: omt_attribute(trimmed, "ProductName") ?? "",
+        manufacturer: omt_attribute(trimmed, "Manufacturer") ?? "",
+        version: omt_attribute(trimmed, "Version") ?? "",
+    })
+}
+
+@derive(Eq, Show)
+pub enum OmtCommand {
+    Subscribe { kind: OmtFrameKind }
+    Preview { enabled: bool }
+    Tally { state: OmtTally }
+    Quality { value: OmtQuality }
+    Info { info: OmtSenderInfo }
+    Metadata { xml: str }
+}
+
+priv fn omt_quality_parse(xml: str) -> Option<OmtQuality> {
+    let prefix = "<OMTSettings Quality=\""
+    if !xml.starts_with(prefix) || !xml.ends_with("\" />") { return .None }
+    let label = xml[prefix.len()..xml.len() - 4]
+    OmtQuality.from_label(label)
+}
+
+pub fn OmtCommand.parse(xml: str) -> OmtCommand {
+    let trimmed = xml.trim()
+    if trimmed == OMT_SUBSCRIBE_VIDEO { return .Subscribe { kind: .Video } }
+    if trimmed == OMT_SUBSCRIBE_AUDIO { return .Subscribe { kind: .Audio } }
+    if trimmed == OMT_SUBSCRIBE_METADATA { return .Subscribe { kind: .Metadata } }
+    if trimmed == OMT_PREVIEW_ON { return .Preview { enabled: true } }
+    if trimmed == OMT_PREVIEW_OFF { return .Preview { enabled: false } }
+    if omt_tally_parse(trimmed) is .Some(tally) { return .Tally { state: tally } }
+    if omt_quality_parse(trimmed) is .Some(q) { return .Quality { value: q } }
+    if OmtSenderInfo.parse(trimmed) is .Some(info) { return .Info { info } }
+    .Metadata { xml: xml.clone() }
+}
+
+pub fn OmtCommand.command(c: OmtCommand) -> str {
+    match c {
+        .Subscribe { kind } => match kind {
+            .Video => OMT_SUBSCRIBE_VIDEO,
+            .Audio => OMT_SUBSCRIBE_AUDIO,
+            .Metadata => OMT_SUBSCRIBE_METADATA,
+        },
+        .Preview { enabled: true } => OMT_PREVIEW_ON,
+        .Preview { enabled: false } => OMT_PREVIEW_OFF,
+        .Tally { state } => state.command(),
+        .Quality { value } => value.command(),
+        .Info { info } => info.command(),
+        .Metadata { xml } => xml.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Discovery address records
+
+@derive(Eq, Show, std.Json)
+pub struct OmtAddress {
+    pub name: str
+    pub port: u16
+    pub addresses: Vec<str>
+    pub removed: bool
+}
+
+pub fn OmtAddress.name_is_valid(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = std.text.byte(name, i)
+        if b < 0x20 || b == 0x7f { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn OmtAddress.new(hostname: str, source: str, port: u16) -> OmtAddress {
+    OmtAddress {
+        name: "${hostname} (${source})",
+        port,
+        addresses: [],
+        removed: false,
+    }
+}
+
+pub fn OmtAddress.service_name(a: OmtAddress) -> str {
+    "${a.name}.${OMT_SERVICE_TYPE}.local"
+}
+
+pub fn OmtAddress.to_xml(a: OmtAddress) -> str {
+    let addresses = ""
+    for address in a.addresses {
+        addresses.push("<Address>")
+        addresses.push(address)
+        addresses.push("</Address>")
+    }
+    let removed = if a.removed { "<Removed>True</Removed>" } else { "" }
+    "<OMTAddress><Name>${omt_escape_element(a.name)}</Name><Port>${a.port}</Port><Addresses>${addresses}</Addresses>${removed}</OMTAddress>"
+}
+
+priv fn omt_element(xml: str, name: str) -> Option<str> {
+    let open = "<${name}>"
+    let close = "</${name}>"
+    let .Some(start) = omt_find(xml, open) else { return .None }
+    let value_start = start + open.len()
+    let rest = xml[value_start..].clone()
+    let .Some(end_rel) = omt_find(rest, close) else { return .None }
+    .Some(xml[value_start..value_start + end_rel].clone())
+}
+
+pub fn OmtAddress.from_xml(xml: str) -> Option<OmtAddress> {
+    let trimmed = xml.trim()
+    if !trimmed.starts_with("<OMTAddress") { return .None }
+    let .Some(escaped_name) = omt_element(trimmed, "Name") else { return .None }
+    let name = omt_unescape_element(escaped_name)
+    if !OmtAddress.name_is_valid(name) { return .None }
+    let .Some(port_text) = omt_element(trimmed, "Port") else { return .None }
+    let port_value = try { std.num.parse_u64(port_text.trim())? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if port_value > 65_535 { return .None }
+    let addresses: Vec<str> = []
+    let rest = trimmed
+    let at: u64 = 0
+    while at < rest.len() {
+        let tail = rest[at..].clone()
+        let .Some(start_rel) = omt_find(tail, "<Address>") else { break }
+        let after_start = at + start_rel + 9
+        let after = rest[after_start..].clone()
+        let .Some(end_rel) = omt_find(after, "</Address>") else { break }
+        let address = after[..end_rel].trim()
+        if !address.is_empty() { addresses.push(address.clone()) }
+        at = after_start + end_rel + 10
+    }
+    let removed = omt_find(trimmed, "<Removed>True</Removed>") is .Some(_)
+    .Some(OmtAddress {
+        name,
+        port: port_value.to_u16(),
+        addresses,
+        removed,
+    })
+}
+
+@derive(Eq, Show)
+pub struct OmtClientEntry {
+    pub client: u64
+    pub entries: Vec<OmtAddress>,
+}
+
+@derive(Eq, Show)
+pub struct OmtDiscoveryRegistry {
+    pub clients: Vec<OmtClientEntry>,
+}
+
+pub fn OmtDiscoveryRegistry.new() -> OmtDiscoveryRegistry {
+    OmtDiscoveryRegistry { clients: [] }
+}
+
+pub fn OmtDiscoveryRegistry.register(
+    mut r: OmtDiscoveryRegistry,
+    client: u64,
+    address: OmtAddress,
+    observed: str,
+) -> OmtAddress {
+    let observed_vec: Vec<str> = [observed.clone()]
+    let updated = address.clone()
+    updated.addresses = observed_vec
+    updated.removed = false
+    let ci: u64 = 0
+    while ci < r.clients.len() {
+        if r.clients[ci].client == client {
+            let ei: u64 = 0
+            while ei < r.clients[ci].entries.len() {
+                let existing = r.clients[ci].entries[ei]
+                if existing.name == updated.name && existing.port == updated.port {
+                    r.clients[ci].entries[ei] = updated.clone()
+                    return updated
+                }
+                ei += 1
+            }
+            r.clients[ci].entries.push(updated.clone())
+            return updated
+        }
+        ci += 1
+    }
+    r.clients.push(OmtClientEntry { client, entries: [updated.clone()] })
+    updated
+}
+
+pub fn OmtDiscoveryRegistry.deregister(
+    mut r: OmtDiscoveryRegistry,
+    client: u64,
+    name: str,
+) -> Option<OmtAddress> {
+    let ci: u64 = 0
+    while ci < r.clients.len() {
+        if r.clients[ci].client == client {
+            let ei: u64 = 0
+            while ei < r.clients[ci].entries.len() {
+                if r.clients[ci].entries[ei].name == name {
+                    let removed = r.clients[ci].entries[ei].clone()
+                    let keep: Vec<OmtAddress> = []
+                    let k: u64 = 0
+                    while k < r.clients[ci].entries.len() {
+                        if k != ei { keep.push(r.clients[ci].entries[k].clone()) }
+                        k += 1
+                    }
+                    r.clients[ci].entries = keep
+                    removed.removed = true
+                    if r.clients[ci].entries.is_empty() {
+                        let keep_clients: Vec<OmtClientEntry> = []
+                        let kc: u64 = 0
+                        while kc < r.clients.len() {
+                            if kc != ci { keep_clients.push(r.clients[kc].clone()) }
+                            kc += 1
+                        }
+                        r.clients = keep_clients
+                    }
+                    return .Some(removed)
+                }
+                ei += 1
+            }
+            return .None
+        }
+        ci += 1
+    }
+    .None
+}
+
+pub fn OmtDiscoveryRegistry.remove_client(mut r: OmtDiscoveryRegistry, client: u64) -> Vec<OmtAddress> {
+    let removed: Vec<OmtAddress> = []
+    let ci: u64 = 0
+    while ci < r.clients.len() {
+        if r.clients[ci].client == client {
+            for entry in r.clients[ci].entries {
+                let copy = entry.clone()
+                copy.removed = true
+                removed.push(copy)
+            }
+            let keep_clients: Vec<OmtClientEntry> = []
+            let kc: u64 = 0
+            while kc < r.clients.len() {
+                if kc != ci { keep_clients.push(r.clients[kc].clone()) }
+                kc += 1
+            }
+            r.clients = keep_clients
+            return removed
+        }
+        ci += 1
+    }
+    removed
+}
+
+pub fn OmtDiscoveryRegistry.records(r: OmtDiscoveryRegistry) -> Vec<OmtAddress> {
+    let out: Vec<OmtAddress> = []
+    for entry in r.clients {
+        for address in entry.entries {
+            out.push(address.clone())
+        }
+    }
+    out
+}
+
+pub fn OmtDiscoveryRegistry.len(r: OmtDiscoveryRegistry) -> u64 {
+    let total: u64 = 0
+    for entry in r.clients {
+        total += entry.entries.len()
+    }
+    total
+}
+
+pub fn OmtDiscoveryRegistry.is_empty(r: OmtDiscoveryRegistry) -> bool {
+    r.len() == 0
+}

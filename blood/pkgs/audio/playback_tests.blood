@@ -1,0 +1,67 @@
+namespace freemix.audio
+
+priv fn pzeros(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+
+test "mix output service forwards validated blocks through AudioOut layer" {
+    provide { AudioRig } {
+        assert emitted_block_count() == 0
+        let samples: Vec<f32> = [0.25f32, -0.25, 0.5, -0.5].to_vec()
+        emit_rendered_block(samples, 2, 48_000, 0)?
+        assert MixOutput.emitted_blocks() == 1
+        assert emitted_block_count() == 1
+        let mono: Vec<f32> = [0.1f32, 0.2].to_vec()
+        emit_rendered_block(mono, 1, 44_100, 1_000_000)?
+        assert MixOutput.emitted_blocks() == 2
+    }
+}
+
+test "mix output rejects malformed raw audio blocks" {
+    provide { AudioRig } {
+        let empty: Vec<f32> = Vec.with_capacity(0)
+        let bad_channels = try {
+            emit_rendered_block(empty.clone(), 0, 48_000, 0)?
+            false
+        } catch { freemix.caps.SinkError.InvalidFrame => true, _ => false }
+        assert bad_channels
+        let bad_len = try {
+            let odd: Vec<f32> = [1.0f32, 2.0, 3.0].to_vec()
+            emit_rendered_block(odd, 2, 48_000, 0)?
+            false
+        } catch { freemix.caps.SinkError.InvalidFrame => true, _ => false }
+        assert bad_len
+        let bad_rate = try {
+            let one: Vec<f32> = [1.0f32].to_vec()
+            emit_rendered_block(one, 1, 1_000, 0)?
+            false
+        } catch { freemix.caps.SinkError.InvalidFrame => true, _ => false }
+        assert bad_rate
+        let nonfinite = try {
+            let nan: Vec<f32> = [std.f32.NAN].to_vec()
+            emit_rendered_block(nan, 1, 48_000, 0)?
+            false
+        } catch { freemix.caps.SinkError.InvalidFrame => true, _ => false }
+        assert nonfinite
+        assert emitted_block_count() == 0
+    }
+}
+
+test "mixer render output plays through the output service" {
+    provide { AudioRig } {
+        let state = MixerState.new(48_000)?
+        let _ = MixerState.add_strip(mut state, 1)?
+        let ids: Vec<u64> = [1u64].to_vec()
+        let input: Vec<f32> = [0.5f32, 0.5, 0.25, 0.25].to_vec()
+        let bus = pzeros(8 * 4)
+        let dest = pzeros(0)
+        let mon = pzeros(4)
+        let report = mix_block(mut state, 2, ids, input, mut bus, mut dest, mut mon)?
+        assert report.strips_audible == 1
+        let master = bus[0..4]
+        emit_rendered_block(master, 2, 48_000, 0)?
+        assert MixOutput.emitted_blocks() == 1
+    }
+}

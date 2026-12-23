@@ -1,0 +1,72 @@
+/// Exact rational frame pacing with a deterministic cursor.
+namespace freemix.scheduler
+
+@derive(Copy, Eq, Show)
+pub enum PacingError {
+    DeadlineOverflow
+    FrameNumberExhausted
+}
+
+priv fn pacing_timebase(rate: freemix.types.FrameRate) -> timeline.Timebase fails { PacingError } {
+    if rate.num == 0 || rate.den == 0 {
+        fail PacingError.DeadlineOverflow
+    }
+    try { timeline.Timebase.new(rate.num, rate.den)? } catch {
+        timeline.Error.Timeline { .. } => fail PacingError.DeadlineOverflow
+    }
+}
+
+/// An exact rational frame timeline with a deterministic cursor.
+@derive(Copy, Eq, Show)
+pub struct FramePacer {
+    pub frame_rate: freemix.types.FrameRate
+    pub origin_ns: u64
+    pub next_frame: FrameNumber
+}
+
+pub fn FramePacer.new(frame_rate: freemix.types.FrameRate, origin_ns: u64) -> FramePacer {
+    FramePacer { frame_rate, origin_ns, next_frame: FrameNumber.new(0) }
+}
+
+/// Restores a pacer whose next frame is `next_frame`.
+pub fn FramePacer.restore(
+    frame_rate: freemix.types.FrameRate,
+    origin_ns: u64,
+    next_frame: FrameNumber,
+) -> FramePacer fails { PacingError } {
+    let pacer = FramePacer { frame_rate, origin_ns, next_frame }
+    let _ = pacer.next_deadline()?
+    if next_frame.get() == std.u64.MAX {
+        fail PacingError.FrameNumberExhausted
+    }
+    pacer
+}
+
+pub fn FramePacer.frame_rate(p: FramePacer) -> freemix.types.FrameRate { p.frame_rate }
+pub fn FramePacer.next_frame(p: FramePacer) -> FrameNumber { p.next_frame }
+
+/// Computes the deadline of a frame without advancing the cursor.
+pub fn FramePacer.deadline_for(p: FramePacer, frame: FrameNumber) -> FrameDeadline fails { PacingError } {
+    let tb = pacing_timebase(p.frame_rate)?
+    let offset = try { tb.frame_to_ns_checked(frame.get())? } catch {
+        timeline.Error.Timeline { .. } => fail PacingError.DeadlineOverflow
+    }
+    if p.origin_ns > std.u64.MAX - offset {
+        fail PacingError.DeadlineOverflow
+    }
+    FrameDeadline { frame, at_ns: p.origin_ns + offset }
+}
+
+pub fn FramePacer.next_deadline(p: FramePacer) -> FrameDeadline fails { PacingError } {
+    p.deadline_for(p.next_frame)?
+}
+
+/// Advances by one frame and returns the consumed deadline.
+pub fn FramePacer.advance(mut p: FramePacer) -> FrameDeadline fails { PacingError } {
+    let deadline = p.next_deadline()?
+    if p.next_frame.get() == std.u64.MAX {
+        fail PacingError.FrameNumberExhausted
+    }
+    p.next_frame = FrameNumber.new(p.next_frame.get() + 1)
+    deadline
+}

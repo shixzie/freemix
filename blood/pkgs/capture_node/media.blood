@@ -1,0 +1,92 @@
+namespace freemix.capture_node
+
+// Media helpers bridging capture formats and frames to the OMT wire codec in
+// `freemix.network`.
+
+pub fn camera_omt_codec(pixel: freemix.io.CapturePixelFormat) -> freemix.network.OmtVideoCodec {
+    match pixel {
+        .Yuyv => .Yuy2
+        .Nv12 => .Nv12
+        .Mjpeg => .Vmx1
+    }
+}
+
+pub fn camera_omt_frame(
+    format: freemix.io.CaptureFormat,
+    sequence: u64,
+    pts_ns: i64,
+    payload: Vec<u8>,
+) -> freemix.network.OmtVideoFrame fails { freemix.network.OmtError } {
+    let codec = camera_omt_codec(format.pixel_format)
+    let width = format.width.to_u32()
+    let height = format.height.to_u32()
+    let rate_num = format.rate.num.to_u32()
+    let rate_den = format.rate.den.to_u32()
+    let frame = freemix.network.OmtVideoFrame.new(
+        codec,
+        width,
+        height,
+        rate_num,
+        rate_den,
+        payload,
+    )?
+    let stamped = frame.at(pts_ns)
+    stamped
+}
+
+pub fn encode_omt_video_frame(
+    format: freemix.io.CaptureFormat,
+    pts_ns: i64,
+    payload: Vec<u8>,
+) -> Vec<u8> fails { freemix.network.OmtError } {
+    let frame = camera_omt_frame(format, 0u64, pts_ns, payload)?
+    let envelope = freemix.network.OmtFrame.Video(frame)
+    envelope.encode()?
+}
+
+pub fn decode_omt_video_frame(bytes: [u8]) -> freemix.network.OmtVideoFrame fails { freemix.network.OmtError } {
+    let frame = freemix.network.OmtFrame.decode(bytes)?
+    match frame {
+        .Video(video) => video,
+        .Audio(_) => fail freemix.network.OmtError.Video { reason: "expected a video frame" },
+        .Metadata(_) => fail freemix.network.OmtError.Video { reason: "expected a video frame" },
+    }
+}
+
+pub fn camera_omt_audio_frame(
+    sample_rate: u64,
+    channels: Vec<Vec<f32>>,
+) -> freemix.network.OmtAudioFrame fails { freemix.network.OmtError } {
+    freemix.network.OmtAudioFrame.new(sample_rate.to_u32(), channels)?
+}
+
+pub fn camera_frame_kind_token(media: MediaKind) -> str {
+    media.token()
+}
+
+/// Builds a small synthetic payload for a capture slot used by the pure
+/// simulation driver.
+pub fn simulated_frame_payload(camera_id: u64, sequence: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(70u8)
+    out.push(77u8)
+    out.push(65u8)
+    out.push(70u8)
+    let i: u64 = 0
+    while i < 4u64 {
+        out.push(((camera_id >> (8u64 * i)) & 255u64).to_u8())
+        out.push(((sequence >> (8u64 * i)) & 255u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+/// Content hash (FNV-1a 64-bit) of a frame payload for tests.
+@overflow(wrap)
+pub fn payload_digest(bytes: [u8]) -> u64 {
+    let hash: u64 = 14695981039346656037u64
+    for byte in bytes {
+        hash = (hash ^ byte.to_u64()) * 1099511628211u64
+    }
+    hash
+}

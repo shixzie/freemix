@@ -1,0 +1,707 @@
+namespace freemix.server
+
+priv fn preactivated_core(
+    config: ServerConfig,
+    max_role: freemix.protocol.Role,
+    desired: freemix.protocol.Role,
+    now_ms: u64,
+) -> ServerCore fails { ConfigError, StatusTransitionError, AdmissionError } {
+    let core = ready_core(config)?
+    let _ = admit_and_activate(mut core, max_role, desired, now_ms)?
+    core
+}
+
+priv fn handshake_service_session(
+    token: str,
+    desired: freemix.protocol.Role,
+    now_ms: u64,
+) -> u64 needs { SessionServer } fails { AdmissionError } {
+    let admission = SessionServer.connect(token, now_ms)?
+    let report = SessionServer.submit_client_line(
+        admission.session_id,
+        test_handshake_line(desired),
+        now_ms + 1,
+    )
+    assert report.outcome is .Handled
+    admission.session_id
+}
+
+test "service rejects unknown tokens and exposes monotonic session ids" {
+    let core = ready_core(test_config())?
+    provide { RecordingAuthority, RolePolicy.TokenTable, SessionServer.MemoryWith(core) } {
+        let refused = try {
+            let _ = SessionServer.connect("unknown-token", 0)?
+            false
+        } catch {
+            AdmissionError.Unauthorized { .. } => true,
+            _ => false,
+        }
+        assert refused
+        assert SessionServer.session_count() == 0
+        assert SessionServer.status().readiness is .Ready
+        let first = SessionServer.connect("operator-token", 0)?
+        assert first.session_id == 1 && first.principal_id == 15 && first.max_role is .Operator
+        let second = SessionServer.connect("viewer-token", 0)?
+        assert second.session_id == 2 && second.principal_id == 11 && second.max_role is .Viewer
+        assert SessionServer.session_count() == 2
+        let d = SessionServer.disconnect(first.session_id, .ClientDisconnect)
+        assert d.closed && d.state is .Closed
+        let third = SessionServer.connect("operator-token", 0)?
+        assert third.session_id == 3
+        assert SessionServer.session_count() == 2
+    }
+}
+
+test "service handshake forwards authority reply and clamped role, then dispatches commands" {
+    let core = ready_core(test_config())?
+    provide { RecordingAuthority, RolePolicy.TokenTable, SessionServer.MemoryWith(core) } {
+        let admission = SessionServer.connect("viewer-token", 0)?
+        let report = SessionServer.submit_client_line(
+            admission.session_id,
+            test_handshake_line(.Admin),
+            10,
+        )
+        assert report.outcome is .Handled && report.authority_invoked && report.state is .Active
+        assert report.queued_messages == 2
+        let batch = SessionServer.take_outbound(admission.session_id)
+        assert !batch.closed && batch.lines.len() == 2
+        match decode_server_message_line(batch.lines[0]) {
+            .HandshakeResponse(response) => {
+                assert response.granted_role is .Viewer
+                assert response.current_revision == 7
+                let saw_role: u64 = 0
+                let saw_count: u64 = 0
+                for permission in response.permissions {
+                    if permission == "role:viewer" {
+                        saw_role += 1
+                    }
+                    if permission == "handshakes:1" {
+                        saw_count += 1
+                    }
+                }
+                assert saw_role == 1 && saw_count == 1
+            }
+            _ => assert false,
+        }
+        match decode_server_message_line(batch.lines[1]) {
+            .Snapshot(snapshot) => assert snapshot.revision == 7,
+            _ => assert false,
+        }
+        let info = match SessionServer.session_info(admission.session_id) {
+            .Some(value) => value,
+            .None => {
+                assert false
+                session_core_info_fallback()
+            }
+        }
+        assert info.state is .Active && info.principal_id == 11
+        match info.role {
+            .Some(role) => assert role is .Viewer,
+            .None => assert false,
+        }
+        match info.caller {
+            .Some(caller) => assert caller.role is .Viewer && caller.session_id == admission.session_id,
+            .None => assert false,
+        }
+
+        let command_report = SessionServer.submit_client_line(
+            admission.session_id,
+            test_command_line("req-1"),
+            20,
+        )
+        assert command_report.outcome is .Handled && command_report.authority_invoked
+        let result_batch = SessionServer.take_outbound(admission.session_id)
+        assert result_batch.lines.len() == 1
+        match decode_command_result_line(result_batch.lines[0]) {
+            .Accepted { id, revision, scheduled_frame } => {
+                assert id == "req-1" && revision == 101
+                assert scheduled_frame is Option.None
+            }
+            _ => assert false,
+        }
+        let metrics = SessionServer.metrics()
+        assert metrics.handshakes_total == 1
+        assert metrics.commands_admitted_total == 1
+        assert metrics.sessions_admitted_total == 1
+    }
+}
+
+test "service rate limits commands before authority and never calls it on refusal" {
+    let config = ServerConfig {
+        command_rate: RateLimit { per_second: 1, burst: 1 },
+        ..test_config()
+    }
+    let core = ready_core(config)?
+    provide { RecordingAuthority, RolePolicy.TokenTable, SessionServer.MemoryWith(core) } {
+        let session_id = handshake_service_session("operator-token", .Operator, 0)?
+        let batch = SessionServer.take_outbound(session_id)
+        assert batch.lines.len() == 2
+        let first = SessionServer.submit_client_line(session_id, test_command_line("r1"), 10)
+        assert first.outcome is .Handled && first.authority_invoked
+        let accepted_batch = SessionServer.take_outbound(session_id)
+        assert accepted_batch.lines.len() == 1
+        match decode_command_result_line(accepted_batch.lines[0]) {
+            .Accepted { id, revision, .. } => assert id == "r1" && revision == 101,
+            _ => assert false,
+        }
+        let limited = SessionServer.submit_client_line(session_id, test_command_line("r2"), 11)
+        match limited.outcome {
+            .RateLimited { retryable } => assert retryable,
+            _ => assert false,
+        }
+        assert !limited.authority_invoked
+        assert limited.state is .Active
+        let rejected_batch = SessionServer.take_outbound(session_id)
+        assert rejected_batch.lines.len() == 1
+        match decode_command_result_line(rejected_batch.lines[0]) {
+            .Rejected { id, code, retryable, reason, message, .. } => {
+                assert id == "r2"
+                assert code == "resource_exhausted"
+                assert retryable
+                assert message.contains("rate limit")
+                match reason {
+                    .Some(value) => assert value is .ResourceExhausted,
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        let after = SessionServer.submit_client_line(session_id, test_command_line("r3"), 2_000)
+        assert after.outcome is .Handled && after.authority_invoked
+        let final_batch = SessionServer.take_outbound(session_id)
+        assert final_batch.lines.len() == 1
+        match decode_command_result_line(final_batch.lines[0]) {
+            .Accepted { id, revision, .. } => assert id == "r3" && revision == 102,
+            _ => assert false,
+        }
+        assert SessionServer.metrics().commands_rate_limited_total == 1
+        assert SessionServer.metrics().commands_admitted_total == 2
+    }
+}
+
+test "malformed lines count toward consecutive errors and close the session; unknown ids are refused" {
+    let config = ServerConfig { max_consecutive_protocol_errors: 2, ..test_config() }
+    let core = ready_core(config)?
+    provide { RecordingAuthority, RolePolicy.TokenTable, SessionServer.MemoryWith(core) } {
+        let session_id = handshake_service_session("operator-token", .Operator, 0)?
+        let _ = SessionServer.take_outbound(session_id)
+        let first = SessionServer.submit_client_line(session_id, "not json\n", 10)
+        match first.outcome {
+            .ProtocolError { consecutive, closed } => assert consecutive == 1 && !closed,
+            _ => assert false,
+        }
+        assert !first.authority_invoked && first.state is .Active
+        let error_batch = SessionServer.take_outbound(session_id)
+        assert error_batch.lines.len() == 1 && !error_batch.closed
+        match decode_server_message_line(error_batch.lines[0]) {
+            .Error(error) => {
+                assert error.error.code == "malformed_json"
+                assert error.current_revision is Option.Some(7)
+            }
+            _ => assert false,
+        }
+        let second = SessionServer.submit_client_line(session_id, "still-not-json\n", 11)
+        match second.outcome {
+            .ProtocolError { consecutive, closed } => assert consecutive == 2 && closed,
+            _ => assert false,
+        }
+        assert second.state is .Draining
+        let final_batch = SessionServer.take_outbound(session_id)
+        assert final_batch.closed && final_batch.state is .Closed
+        assert final_batch.lines.len() == 1
+        assert first.state is .Active
+        assert SessionServer.session_count() == 0
+        assert SessionServer.metrics().protocol_errors_total == 2
+
+        let gone = SessionServer.submit_client_line(session_id, test_command_line("closed"), 12)
+        assert gone.outcome is .UnknownSession && !gone.authority_invoked
+        assert gone.queued_messages == 0
+        assert SessionServer.metrics().commands_admitted_total == 0
+    }
+}
+
+test "first message must be handshake and non-handshake before admission closes the session" {
+    let core = ready_core(test_config())?
+    provide { RecordingAuthority, RolePolicy.TokenTable, SessionServer.MemoryWith(core) } {
+        let admission = SessionServer.connect("operator-token", 0)?
+        let report = SessionServer.submit_client_line(
+            admission.session_id,
+            test_command_line("early"),
+            5,
+        )
+        assert !report.authority_invoked
+        match report.outcome {
+            .Refused { code } => assert code == "handshake_required",
+            _ => assert false,
+        }
+        assert report.state is .Draining
+        let batch = SessionServer.take_outbound(admission.session_id)
+        assert batch.closed
+        match decode_server_message_line(batch.lines[0]) {
+            .Error(error) => assert error.error.code == "handshake_required",
+            _ => assert false,
+        }
+        assert SessionServer.session_count() == 0
+        assert SessionServer.metrics().commands_admitted_total == 0
+    }
+}
+
+test "unsupported request DTOs answer structured unsupported errors without authority work" {
+    let core = ready_core(test_config())?
+    provide { RecordingAuthority, RolePolicy.TokenTable, SessionServer.MemoryWith(core) } {
+        let session_id = handshake_service_session("operator-token", .Operator, 0)?
+        let _ = SessionServer.take_outbound(session_id)
+        let diag = SessionServer.submit_client_line(session_id, diagnostics_line("diag-1"), 10)
+        match diag.outcome {
+            .Refused { code } => assert code == "unsupported",
+            _ => assert false,
+        }
+        assert !diag.authority_invoked && diag.state is .Active
+        let error_batch = SessionServer.take_outbound(session_id)
+        assert error_batch.lines.len() == 1
+        match decode_server_message_line(error_batch.lines[0]) {
+            .Error(error) => {
+                assert error.request_id is Option.Some("diag-1")
+                assert error.error.code == "unsupported"
+                assert !error.error.retryable
+                assert error.current_revision is Option.Some(7)
+            }
+            _ => assert false,
+        }
+        let thumb = SessionServer.submit_client_line(session_id, thumbnail_subscription_line(), 11)
+        match thumb.outcome {
+            .Refused { code } => assert code == "unsupported",
+            _ => assert false,
+        }
+        let thumb_batch = SessionServer.take_outbound(session_id)
+        match decode_server_message_line(thumb_batch.lines[0]) {
+            .Error(error) => {
+                assert error.request_id is Option.None
+                assert error.error.code == "unsupported"
+            }
+            _ => assert false,
+        }
+        assert SessionServer.session_info(session_id) is Option.Some(_)
+        assert SessionServer.active_session_count() == 1
+    }
+}
+
+test "heartbeat acknowledgements refresh liveness and mismatched identities are refused" {
+    let core = ready_core(test_config())?
+    provide { RecordingAuthority, RolePolicy.TokenTable, SessionServer.MemoryWith(core) } {
+        let session_id = handshake_service_session("operator-token", .Operator, 0)?
+        let _ = SessionServer.take_outbound(session_id)
+        let tick_report = SessionServer.tick(1_001)
+        assert tick_report.heartbeats_sent == 1
+        let heartbeat_batch = SessionServer.take_outbound(session_id)
+        assert heartbeat_batch.lines.len() == 1
+        let ack = SessionServer.submit_client_line(session_id, test_heartbeat_ack_line(1), 1_500)
+        assert ack.outcome is .Handled && !ack.authority_invoked
+        let info = match SessionServer.session_info(session_id) {
+            .Some(value) => value,
+            .None => {
+                assert false
+                session_core_info_fallback()
+            }
+        }
+        assert info.last_heartbeat_ms == 1_500
+        assert info.heartbeat_sequence == 1
+
+        let wrong = freemix.protocol.HeartbeatAcknowledgementMessage {
+            server: freemix.protocol.ServerIdentity {
+                engine_id: "other",
+                project_id: "project-1",
+                state_epoch: 3,
+                log_id: "log-1",
+            },
+            heartbeat_sequence: 1,
+            received_at_ms: 1_600,
+        }
+        let wrong_line = encode_client_or_fail(
+            freemix.protocol.ClientMessage.HeartbeatAcknowledgement(wrong),
+        )
+        let refused = SessionServer.submit_client_line(session_id, wrong_line, 1_600)
+        match refused.outcome {
+            .Refused { code } => assert code == "invalid_heartbeat",
+            _ => assert false,
+        }
+        let error_batch = SessionServer.take_outbound(session_id)
+        assert error_batch.lines.len() == 1
+        match decode_server_message_line(error_batch.lines[0]) {
+            .Error(error) => assert error.error.code == "invalid_heartbeat",
+            _ => assert false,
+        }
+    }
+}
+
+test "closed and timed-out sessions never reach authority; the next session starts authority count fresh" {
+    let config = ServerConfig { handshake_timeout_ms: 500, ..test_config() }
+    let core = ready_core(config)?
+    provide { RecordingAuthority, RolePolicy.TokenTable, SessionServer.MemoryWith(core) } {
+        let timed_out = SessionServer.connect("operator-token", 0)?
+        let swept = SessionServer.tick(600)
+        assert swept.handshake_timeouts == 1 && swept.remaining == 0
+        let stale = SessionServer.submit_client_line(
+            timed_out.session_id,
+            test_handshake_line(.Operator),
+            601,
+        )
+        assert stale.outcome is .UnknownSession && !stale.authority_invoked
+        assert stale.queued_messages == 0
+        assert SessionServer.session_count() == 0
+
+        let live_admission = SessionServer.connect("operator-token", 700)?
+        let handshake = SessionServer.submit_client_line(
+            live_admission.session_id,
+            test_handshake_line(.Operator),
+            701,
+        )
+        assert handshake.outcome is .Handled && handshake.authority_invoked
+        let batch = SessionServer.take_outbound(live_admission.session_id)
+        match decode_server_message_line(batch.lines[0]) {
+            .HandshakeResponse(response) => {
+                let saw_first: u64 = 0
+                for permission in response.permissions {
+                    if permission == "handshakes:1" {
+                        saw_first += 1
+                    }
+                }
+                assert saw_first == 1
+            }
+            _ => assert false,
+        }
+        let command = SessionServer.submit_client_line(
+            live_admission.session_id,
+            test_command_line("first-real-command"),
+            702,
+        )
+        assert command.outcome is .Handled && command.authority_invoked
+        let result_batch = SessionServer.take_outbound(live_admission.session_id)
+        match decode_command_result_line(result_batch.lines[0]) {
+            .Accepted { id, revision, .. } => assert id == "first-real-command" && revision == 101,
+            _ => assert false,
+        }
+        let disconnected = SessionServer.disconnect(live_admission.session_id, .Revoked)
+        assert disconnected.closed
+        let after_revoke = SessionServer.submit_client_line(
+            live_admission.session_id,
+            test_command_line("after-revoke"),
+            703,
+        )
+        assert after_revoke.outcome is .UnknownSession && !after_revoke.authority_invoked
+        assert SessionServer.metrics().authority_submit_errors_total == 0
+    }
+}
+
+test "authority failures become retryable rejected handshakes and command results" {
+    let core = ready_core(test_config())?
+    provide { FailingAuthority, RolePolicy.TokenTable, SessionServer.MemoryWith(core) } {
+        let admission = SessionServer.connect("operator-token", 0)?
+        let report = SessionServer.submit_client_line(
+            admission.session_id,
+            test_handshake_line(.Operator),
+            10,
+        )
+        assert report.outcome is .Handled && report.authority_invoked
+        assert report.state is .Draining
+        let batch = SessionServer.take_outbound(admission.session_id)
+        assert batch.closed && batch.close_reason is Option.Some(.HandshakeRejected)
+        match decode_server_message_line(batch.lines[0]) {
+            .HandshakeResponse(response) => match response.outcome {
+                .Rejected { error } => assert error.code == "unavailable" && error.retryable,
+                _ => assert false,
+            },
+            _ => assert false,
+        }
+        assert SessionServer.session_count() == 0
+        assert SessionServer.metrics().handshakes_rejected_total == 1
+    }
+
+    let active = preactivated_core(test_config(), .Operator, .Operator, 0)?
+    provide { FailingAuthority, RolePolicy.TokenTable, SessionServer.MemoryWith(active) } {
+        let _ = SessionServer.take_outbound(1)
+        let report = SessionServer.submit_client_line(1, test_command_line("cmd-1"), 10)
+        assert report.outcome is .Handled && report.authority_invoked
+        assert report.state is .Active
+        let batch = SessionServer.take_outbound(1)
+        assert !batch.closed && batch.lines.len() == 1
+        match decode_command_result_line(batch.lines[0]) {
+            .Rejected { id, code, retryable, reason, .. } => {
+                assert id == "cmd-1"
+                assert code == "unavailable"
+                assert retryable
+                match reason {
+                    .Some(value) => assert value is .Unavailable,
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        }
+        assert SessionServer.metrics().authority_submit_errors_total == 1
+        assert SessionServer.session_info(1) is Option.Some(_)
+    }
+}
+
+test "service admission burst never exceeds the configured session cap" {
+    let config = ServerConfig {
+        max_sessions: 2,
+        max_pending_handshakes: 2,
+        admission_rate: RateLimit { per_second: 1_000, burst: 100 },
+        ..test_config()
+    }
+    let core = ready_core(config)?
+    provide { RecordingAuthority, RolePolicy.TokenTable, SessionServer.MemoryWith(core) } {
+        let admitted: u64 = 0
+        let refused: u64 = 0
+        for i in 0..8 {
+            match (try SessionServer.connect("operator-token", i)) {
+                .Ok(admission) => {
+                    admitted += 1
+                    assert admission.session_id == admitted
+                }
+                .Err(AdmissionError.Busy { .. }) => {
+                    refused += 1
+                }
+                .Err(_) => assert false,
+            }
+            assert SessionServer.session_count() <= 2
+        }
+        assert admitted == 2 && refused == 6
+        assert SessionServer.session_count() == 2
+        let d = SessionServer.disconnect(1, .ClientDisconnect)
+        assert d.closed
+        assert SessionServer.session_count() == 1
+        let next = SessionServer.connect("operator-token", 100)?
+        assert next.session_id == 3
+        assert SessionServer.session_count() == 2
+    }
+}
+
+test "default Memory layer uses default config and deny-all rig refuses admission" {
+    provide { ServerDenyRig } {
+        let config = SessionServer.config()
+        assert config.max_sessions == 24
+        assert SessionServer.status().readiness is .Starting
+        let _ = SessionServer.mark_ready()?
+        assert SessionServer.status().readiness is .Ready
+        let refused = try {
+            let _ = SessionServer.connect("any-token", 0)?
+            false
+        } catch {
+            AdmissionError.Unauthorized { .. } => true,
+            _ => false,
+        }
+        assert refused
+        assert SessionServer.session_count() == 0
+    }
+}
+
+test "telemetry spam through the service keeps the session connected and coalesces" {
+    let config = ServerConfig {
+        max_outbound_messages: 2,
+        max_outbound_bytes: 1_024,
+        ..test_config()
+    }
+    let active = preactivated_core(config, .Operator, .Operator, 0)?
+    provide { RecordingAuthority, RolePolicy.TokenTable, SessionServer.MemoryWith(active) } {
+        let _ = SessionServer.take_outbound(1)
+        for i in 0..30 {
+            let report = SessionServer.enqueue_message(1, test_monitor_frame(i + 1, .Preview), 10 + i)
+            assert report.state is .Active
+        }
+        let info = match SessionServer.session_info(1) {
+            .Some(value) => value,
+            .None => {
+                assert false
+                session_core_info_fallback()
+            }
+        }
+        assert info.state is .Active
+        assert info.queued_messages == 1
+        let batch = SessionServer.take_outbound(1)
+        assert !batch.closed && batch.state is .Active
+        assert batch.lines.len() == 1
+        match decode_server_message_line(batch.lines[0]) {
+            .MonitorFrame(frame) => assert frame.sequence == 30,
+            _ => assert false,
+        }
+        assert SessionServer.metrics().telemetry_coalesced_total == 29
+    }
+}
+
+priv fn session_core_info_fallback() -> SessionInfo {
+    SessionInfo {
+        id: 0,
+        state: .Closed,
+        principal_id: 0,
+        max_role: .Viewer,
+        client_type: Option.None,
+        role: Option.None,
+        caller: Option.None,
+        protocol: Option.None,
+        connected_at_ms: 0,
+        handshake_deadline_ms: 0,
+        activated_at_ms: Option.None,
+        last_activity_ms: 0,
+        last_heartbeat_ms: 0,
+        last_heartbeat_sent_ms: 0,
+        heartbeat_sequence: 0,
+        consecutive_protocol_errors: 0,
+        current_revision: 0,
+        close_reason: Option.None,
+        queued_messages: 0,
+        queued_bytes: 0,
+        overflowed_durable: false,
+    }
+}
+
+@derive(Eq, Show)
+priv struct RecordingState {
+    pub handshakes: u64,
+    pub submits: u64,
+    pub last_role: Option<freemix.protocol.Role>,
+    pub last_session_id: u64,
+    pub last_principal_id: u64,
+}
+
+priv fn recording_state() -> RecordingState {
+    RecordingState {
+        handshakes: 0,
+        submits: 0,
+        last_role: Option.None,
+        last_session_id: 0,
+        last_principal_id: 0,
+    }
+}
+
+/// Test authority that answers every handshake with a snapshot and every
+/// command with Accepted (revision counting calls). Its caller observations
+/// are reflected in permissions (`role:<token>`) so wire tests can inspect
+/// what the session forwarded.
+priv layer RecordingAuthority: freemix.ingress.Authority {
+    let state: std.sync.Mutex<RecordingState> = std.sync.Mutex.new(recording_state())
+
+    fn handshake(
+        caller: freemix.ingress.CallerContext,
+        req: freemix.protocol.HandshakeRequest,
+    ) -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } {
+        let count = state.with { mut s => {
+            s.handshakes += 1
+            s.last_role = Option.Some(caller.role)
+            s.last_session_id = caller.session_id
+            s.last_principal_id = caller.principal_id
+            s.handshakes
+        } }
+        let identity = test_server_identity()
+        let outcome = freemix.protocol.negotiate_handshake(
+            req.clone(),
+            identity.clone(),
+            7,
+            1,
+        )
+        let permissions: Vec<str> = []
+        permissions.push("role:${caller.role.token()}")
+        permissions.push("handshakes:${count}")
+        freemix.ingress.HandshakeReply {
+            response: freemix.protocol.HandshakeResponse {
+                protocol: req.protocol,
+                granted_role: caller.role,
+                permissions,
+                capabilities: test_caps(),
+                server: identity,
+                current_revision: 7,
+                outcome,
+            },
+            initial: Option.Some(freemix.ingress.InitialSync.SnapshotData(test_snapshot())),
+        }
+    }
+
+    fn submit(
+        caller: freemix.ingress.CallerContext,
+        cmd: freemix.protocol.CommandMessage,
+    ) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        let count = state.with { mut s => {
+            s.submits += 1
+            s.last_role = Option.Some(caller.role)
+            s.last_session_id = caller.session_id
+            s.last_principal_id = caller.principal_id
+            s.submits
+        } }
+        freemix.protocol.CommandResult.Accepted {
+            id: cmd.id.clone(),
+            revision: 100 + count,
+            scheduled_frame: Option.None,
+        }
+    }
+
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
+        fail freemix.ingress.AuthorityError.Internal { detail: "unused in session tests" }
+    }
+
+    fn events_page(
+        after_revision: u64,
+        max_batches: u64,
+    ) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        let _ = after_revision
+        let _ = max_batches
+        freemix.ingress.EventPage {
+            batches: [],
+            latest_revision: 7,
+            available_from_revision: 1,
+            caught_up: true,
+        }
+    }
+}
+
+/// Test authority whose handshake and submit both fail with Unavailable.
+priv layer FailingAuthority: freemix.ingress.Authority {
+    fn handshake(
+        caller: freemix.ingress.CallerContext,
+        req: freemix.protocol.HandshakeRequest,
+    ) -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } {
+        let _ = caller
+        let _ = req
+        fail freemix.ingress.AuthorityError.Unavailable { detail: "no engine attached" }
+    }
+
+    fn submit(
+        caller: freemix.ingress.CallerContext,
+        cmd: freemix.protocol.CommandMessage,
+    ) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        let _ = caller
+        let _ = cmd
+        fail freemix.ingress.AuthorityError.Unavailable { detail: "no engine attached" }
+    }
+
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
+        fail freemix.ingress.AuthorityError.Unavailable { detail: "no engine attached" }
+    }
+
+    fn events_page(
+        after_revision: u64,
+        max_batches: u64,
+    ) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        let _ = after_revision
+        let _ = max_batches
+        fail freemix.ingress.AuthorityError.Unavailable { detail: "no engine attached" }
+    }
+}
+
+
+priv fn test_role_grant(token: str) -> Option<RoleGrant> {
+    match token {
+        "viewer-token" => Option.Some(RoleGrant { principal_id: 11, max_role: .Viewer }),
+        "audio-token" => Option.Some(RoleGrant { principal_id: 12, max_role: .Audio }),
+        "graphics-token" => Option.Some(RoleGrant { principal_id: 13, max_role: .Graphics }),
+        "replay-token" => Option.Some(RoleGrant { principal_id: 14, max_role: .Replay }),
+        "operator-token" => Option.Some(RoleGrant { principal_id: 15, max_role: .Operator }),
+        "admin-token" => Option.Some(RoleGrant { principal_id: 16, max_role: .Admin }),
+        _ => Option.None,
+    }
+}
+
+priv layer RolePolicy.TokenTable: RolePolicy {
+    fn resolve(token: str) -> Option<RoleGrant> {
+        test_role_grant(token)
+    }
+}

@@ -1,0 +1,1227 @@
+namespace freemix.switcher
+
+/// Pure reducer entry point. On refusal the original state is returned unchanged.
+pub fn step(state: SwitcherState, cmd: SwitcherCommand) -> SwitcherOutcome {
+    let next = state.clone()
+    match apply_command(mut next, cmd) {
+        .Ok(events) => SwitcherOutcome { state: next, result: .Applied { events } },
+        .Err(reason) => SwitcherOutcome { state: state.clone(), result: .Refused { reason } },
+    }
+}
+
+fn require_input(state: SwitcherState, input: freemix.types.InputId) -> Result<(), Refusal> {
+    if input_known(state, input) {
+        .Ok(())
+    } else {
+        .Err(Refusal.UnknownInput { input })
+    }
+}
+
+fn require_mix_index(state: SwitcherState, mix: u8) -> Result<u64, Refusal> {
+    if mix < 1 || mix > MIX_BANK_CAPACITY.to_u8() {
+        return .Err(Refusal.InvalidMix { mix })
+    }
+    match mix_index(state, mix) {
+        .Some(index) => .Ok(index),
+        .None => .Err(Refusal.UnknownMix { mix }),
+    }
+}
+
+fn require_channel_index(state: SwitcherState, channel: u8) -> Result<u64, Refusal> {
+    if channel < 1 || channel > OVERLAY_CHANNEL_COUNT.to_u8() {
+        return .Err(Refusal.InvalidChannel { channel })
+    }
+    .Ok((channel - 1).to_u64())
+}
+
+fn require_stinger_slot(slot: u8) -> Result<u64, Refusal> {
+    if slot < 1 || slot > STINGER_SLOT_COUNT.to_u8() {
+        return .Err(Refusal.InvalidStingerSlot { slot })
+    }
+    .Ok((slot - 1).to_u64())
+}
+
+fn require_recorder_slot(slot: u8) -> Result<u64, Refusal> {
+    if slot < 1 || slot > RECORDER_SLOT_COUNT.to_u8() {
+        return .Err(Refusal.InvalidRecorderSlot { slot })
+    }
+    .Ok((slot - 1).to_u64())
+}
+
+fn require_output_slot(slot: u8) -> Result<u64, Refusal> {
+    if slot < 1 || slot > LOGICAL_OUTPUT_COUNT.to_u8() {
+        return .Err(Refusal.InvalidOutputSlot { slot })
+    }
+    .Ok((slot - 1).to_u64())
+}
+
+fn require_mix_idle(state: SwitcherState, index: u64) -> Result<(), Refusal> {
+    let mix = state.mixes[index]
+    if mix.transition is .Some(_) || mix.t_bar is .Some(_) {
+        .Err(Refusal.TransitionInProgress { mix: mix.number })
+    } else {
+        .Ok(())
+    }
+}
+
+fn validate_mix_duration(duration_frames: u32) -> Result<(), Refusal> {
+    if duration_frames == 0 {
+        return .Err(Refusal.ZeroDuration)
+    }
+    if duration_frames > MAX_MIX_TRANSITION_DURATION_FRAMES {
+        return .Err(Refusal.DurationOutOfRange {
+            duration_frames,
+            maximum: MAX_MIX_TRANSITION_DURATION_FRAMES,
+        })
+    }
+    .Ok(())
+}
+
+fn validate_transition_kind(kind: TransitionKind) -> Result<(), Refusal> {
+    match kind {
+        .Stinger { slot } => {
+            let _ = require_stinger_slot(slot)?
+            .Ok(())
+        }
+        _ => .Ok(()),
+    }
+}
+
+fn validate_mix_route(state: SwitcherState, mix: u8, source: MixSource) -> Result<(), Refusal> {
+    match source {
+        .Input(id) => require_input(state, id),
+        .Mix(upstream) => {
+            if upstream == mix {
+                return .Err(Refusal.SelfRoute { mix })
+            }
+            if upstream < 1 || upstream > MIX_BANK_CAPACITY.to_u8() {
+                return .Err(Refusal.InvalidMix { mix: upstream })
+            }
+            if !mix_configured(state, upstream) {
+                return .Err(Refusal.UnknownMix { mix: upstream })
+            }
+            if mix_reaches(state, upstream, mix) {
+                return .Err(Refusal.RoutingCycle { mix, source: .Mix(upstream) })
+            }
+            .Ok(())
+        }
+    }
+}
+
+fn stinger_playback_decision_at(state: SwitcherState, slot_index: u64) -> StingerPlaybackDecision {
+    let slot = state.stingers[slot_index]
+    let descriptor = match slot.descriptor {
+        .Some(d) => d,
+        .None => return .Unconfigured,
+    }
+    if slot.preload_state == .Ready {
+        .Play
+    } else {
+        .Fallback(descriptor.missing_media_fallback)
+    }
+}
+
+fn stinger_in_flight(state: SwitcherState, slot: u8) -> bool {
+    for mix in state.mixes {
+        match mix.transition {
+            .Some(run) => {
+                match run.kind {
+                    .Stinger { slot: s } if s == slot => return true,
+                    _ => {},
+                }
+            }
+            .None => {},
+        }
+        match mix.t_bar {
+            .Some(t_bar) => {
+                match t_bar.kind {
+                    .Stinger { slot: s } if s == slot => return true,
+                    _ => {},
+                }
+            }
+            .None => {},
+        }
+    }
+    false
+}
+
+fn require_playable_stinger(
+    state: SwitcherState,
+    slot: u8,
+    duration_frames: u32,
+) -> Result<StingerDescriptor, Refusal> {
+    let slot_index = require_stinger_slot(slot)?
+    if duration_frames == 0 {
+        return .Err(Refusal.ZeroDuration)
+    }
+    if duration_frames > MAX_MIX_TRANSITION_DURATION_FRAMES {
+        return .Err(Refusal.DurationOutOfRange {
+            duration_frames,
+            maximum: MAX_MIX_TRANSITION_DURATION_FRAMES,
+        })
+    }
+    match stinger_playback_decision_at(state, slot_index) {
+        .Unconfigured => .Err(Refusal.UnconfiguredStinger { slot }),
+        .Fallback(_) => .Err(Refusal.StingerMediaUnavailable { slot }),
+        .Play => {
+            let descriptor = match state.stingers[slot_index].descriptor {
+                .Some(d) => d,
+                .None => return .Err(Refusal.UnconfiguredStinger { slot }),
+            }
+            if descriptor.cut_point_frames > duration_frames {
+                .Err(Refusal.StingerCutPointOutOfRange {
+                    slot,
+                    cut_point_frames: descriptor.cut_point_frames,
+                    duration_frames,
+                })
+            } else {
+                .Ok(descriptor)
+            }
+        }
+    }
+}
+
+fn set_stinger_phase(mut state: SwitcherState, slot: u8, phase: StingerPhase) {
+    if slot >= 1 && slot <= STINGER_SLOT_COUNT.to_u8() {
+        let index = (slot - 1).to_u64()
+        if index < state.stingers.len() {
+            state.stingers[index].phase = phase
+        }
+    }
+}
+
+fn swap_take_on_mix(
+    mut state: SwitcherState,
+    mix_index: u64,
+    to: MixSource,
+    mut events: Vec<SwitcherEvent>,
+) {
+    let mix = state.mixes[mix_index]
+    let previous = mix.program
+    state.mixes[mix_index].program = to
+    match mix.preview {
+        .Some(_) => {
+            state.mixes[mix_index].preview = .Some(previous)
+        }
+        .None => {},
+    }
+    events.push(SwitcherEvent.ProgramChanged { mix: mix.number, previous, program: to })
+}
+
+fn start_transition(
+    mut state: SwitcherState,
+    mix_index: u64,
+    kind: TransitionKind,
+    duration_frames: u32,
+    to: MixSource,
+) -> Result<Vec<SwitcherEvent>, Refusal> {
+    validate_mix_duration(duration_frames)?
+    validate_transition_kind(kind)?
+    let mix = state.mixes[mix_index]
+    let from = mix.program
+    match kind {
+        .Stinger { slot } => {
+            let slot_index = require_stinger_slot(slot)?
+            match stinger_playback_decision_at(state, slot_index) {
+                .Unconfigured => .Err(Refusal.UnconfiguredStinger { slot }),
+                .Play => {
+                    let descriptor = match state.stingers[slot_index].descriptor {
+                        .Some(d) => d,
+                        .None => return .Err(Refusal.UnconfiguredStinger { slot }),
+                    }
+                    if descriptor.cut_point_frames > duration_frames {
+                        return .Err(Refusal.StingerCutPointOutOfRange {
+                            slot,
+                            cut_point_frames: descriptor.cut_point_frames,
+                            duration_frames,
+                        })
+                    }
+                    state.mixes[mix_index].transition = .Some(TransitionRun.for_stinger(
+                        slot,
+                        from,
+                        to,
+                        duration_frames,
+                        descriptor.cut_point_frames,
+                    ))
+                    state.stingers[slot_index].phase = .PlayingBeforeCut
+                    let events: Vec<SwitcherEvent> = [SwitcherEvent.TransitionStarted {
+                        mix: mix.number,
+                        kind,
+                        from,
+                        to,
+                        duration_frames,
+                    }]
+                    return .Ok(events)
+                }
+                .Fallback(fallback) => {
+                    let events: Vec<SwitcherEvent> = [SwitcherEvent.StingerFallbackApplied { slot, fallback }]
+                    match fallback {
+                        .Cut => {
+                            swap_take_on_mix(mut state, mix_index, to, mut events)
+                            return .Ok(events)
+                        }
+                        .Fade => {
+                            state.mixes[mix_index].transition = .Some(TransitionRun.for_mix(
+                                .Fade,
+                                from,
+                                to,
+                                duration_frames,
+                            ))
+                            events.push(.TransitionStarted {
+                                mix: mix.number,
+                                kind: .Fade,
+                                from,
+                                to,
+                                duration_frames,
+                            })
+                            return .Ok(events)
+                        }
+                        .KeepProgram => return .Ok(events),
+                    }
+                }
+            }
+        }
+        _ => {
+            state.mixes[mix_index].transition = .Some(TransitionRun.for_mix(
+                kind,
+                from,
+                to,
+                duration_frames,
+            ))
+            let events: Vec<SwitcherEvent> = [SwitcherEvent.TransitionStarted {
+                mix: mix.number,
+                kind,
+                from,
+                to,
+                duration_frames,
+            }]
+            return .Ok(events)
+        }
+    }
+}
+
+fn candidate_output_reaches(
+    slots: Vec<Option<LogicalOutputConfig>>,
+    start: u8,
+    target: u8,
+) -> bool {
+    let stack: Vec<u8> = [start]
+    let visited: Vec<u8> = []
+    while stack.len() > 0 {
+        let last = stack.len() - 1
+        let current = stack[last]
+        stack.truncate(last)
+        let seen = false
+        for v in visited {
+            if v == current { seen = true }
+        }
+        if seen { continue }
+        visited.push(current)
+        if current >= 1 && current <= LOGICAL_OUTPUT_COUNT.to_u8() {
+            let index = (current - 1).to_u64()
+            if index < slots.len() {
+                match slots[index].clone() {
+                    .Some(config) => {
+                        match config.source {
+                            .MultiView(cells) => {
+                                for cell in cells {
+                                    match cell {
+                                        .Output(next) => {
+                                            if next == target { return true }
+                                            stack.push(next)
+                                        }
+                                        _ => {},
+                                    }
+                                }
+                            }
+                            _ => {},
+                        }
+                    }
+                    .None => {},
+                }
+            }
+        }
+    }
+    false
+}
+
+fn validate_logical_outputs(state: SwitcherState, slots: Vec<Option<LogicalOutputConfig>>) -> Result<(), Refusal> {
+    for i in 0..slots.len() {
+        let slot = (i + 1).to_u8()
+        match slots[i].clone() {
+            .Some(config) => {
+                for j in 0..i {
+                    match slots[j].clone() {
+                        .Some(other) => {
+                            if other.output == config.output {
+                                return .Err(Refusal.DuplicateOutputId {
+                                    slot,
+                                    output: config.output,
+                                    existing: (j + 1).to_u8(),
+                                })
+                            }
+                        }
+                        .None => {},
+                    }
+                }
+                let cfg = config.clone()
+                match cfg.source {
+                    .Program | .Preview => {},
+                    .Input(id) => {
+                        if !input_known(state, id) {
+                            return .Err(Refusal.UnknownInput { input: id })
+                        }
+                    }
+                    .Mix(number) => {
+                        if !mix_configured(state, number) {
+                            return .Err(Refusal.UnknownMix { mix: number })
+                        }
+                    }
+                    .MultiView(cells) => {
+                        if cells.len() == 0 {
+                            return .Err(Refusal.EmptyMultiView { slot })
+                        }
+                        if cells.len() > MAX_OUTPUT_MULTIVIEW_CELLS {
+                            return .Err(Refusal.MultiViewCellLimit {
+                                slot,
+                                cells: cells.len(),
+                                maximum: MAX_OUTPUT_MULTIVIEW_CELLS,
+                            })
+                        }
+                        for a in 0..cells.len() {
+                            for b in 0..a {
+                                if cells[a] == cells[b] {
+                                    return .Err(Refusal.DuplicateMultiViewCell { slot })
+                                }
+                            }
+                            match cells[a] {
+                                .Program | .Preview => {},
+                                .Input(id) => {
+                                    if !input_known(state, id) {
+                                        return .Err(Refusal.UnknownInput { input: id })
+                                    }
+                                }
+                                .Mix(number) => {
+                                    if !mix_configured(state, number) {
+                                        return .Err(Refusal.UnknownMix { mix: number })
+                                    }
+                                }
+                                .Output(referenced) => {
+                                    if referenced < 1 || referenced > LOGICAL_OUTPUT_COUNT.to_u8() {
+                                        return .Err(Refusal.UnknownOutputReference { slot, referenced })
+                                    }
+                                    let ref_index = (referenced - 1).to_u64()
+                                    if ref_index >= slots.len() || slots[ref_index].is_none() {
+                                        return .Err(Refusal.UnknownOutputReference { slot, referenced })
+                                    }
+                                    if referenced == slot {
+                                        return .Err(Refusal.MultiViewRecursion { output: slot, via: slot })
+                                    }
+                                    if candidate_output_reaches(slots, referenced, slot) {
+                                        return .Err(Refusal.MultiViewRecursion { output: slot, via: referenced })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .None => {},
+        }
+    }
+    .Ok(())
+}
+
+fn checked_logical_outputs(state: SwitcherState, move candidate: Vec<Option<LogicalOutputConfig>>) -> Result<Vec<Option<LogicalOutputConfig>>, Refusal> {
+    validate_logical_outputs(state, candidate)?
+    .Ok(candidate)
+}
+
+fn cut_mix(mut state: SwitcherState, mix: u8) -> Result<Vec<SwitcherEvent>, Refusal> {
+    let index = require_mix_index(state, mix)?
+    require_mix_idle(state, index)?
+    let current = state.mixes[index]
+    let preview = match current.preview {
+        .Some(p) => p,
+        .None => return .Err(Refusal.PreviewUnavailable { mix }),
+    }
+    let previous = current.program
+    state.mixes[index].program = preview
+    state.mixes[index].preview = .Some(previous)
+    .Ok([SwitcherEvent.ProgramChanged { mix, previous, program: preview }])
+}
+
+fn apply_command(mut state: SwitcherState, cmd: SwitcherCommand) -> Result<Vec<SwitcherEvent>, Refusal> {
+    match cmd {
+        .Tick => {
+            tick(mut state)
+        }
+        .AddInput { input } => {
+            if input.value == 0 {
+                return .Err(Refusal.InvalidInputId { value: input.value })
+            }
+            if input_known(state, input) {
+                return .Err(Refusal.DuplicateInput { input })
+            }
+            if state.inputs.len() >= MAX_MIX_BANK_INPUTS {
+                return .Err(Refusal.TooManyInputs {
+                    requested: state.inputs.len() + 1,
+                    maximum: MAX_MIX_BANK_INPUTS,
+                })
+            }
+            state.inputs.push(input)
+            .Ok([SwitcherEvent.InputAdded { input }])
+        }
+        .RemoveInput { input } => {
+            require_input(state, input)?
+            match input_usage_of(state, input) {
+                .Some(usage) => return .Err(Refusal.InputInUse { input, usage }),
+                .None => {},
+            }
+            let kept: Vec<freemix.types.InputId> = []
+            for candidate in state.inputs {
+                if candidate != input { kept.push(candidate) }
+            }
+            state.inputs = kept
+            for i in 0..state.overlays.len() {
+                let ch = state.overlays[i].clone()
+                ch.release(input)
+                state.overlays[i] = ch
+            }
+            .Ok([SwitcherEvent.InputRemoved { input }])
+        }
+        .AddMix { mix, config } => {
+            if mix < 1 || mix > MIX_BANK_CAPACITY.to_u8() {
+                return .Err(Refusal.InvalidMix { mix })
+            }
+            if mix_configured(state, mix) {
+                return .Err(Refusal.MixAlreadyExists { mix })
+            }
+            match config {
+                .PreviewProgram { program, preview } => {
+                    if program == preview {
+                        return .Err(Refusal.PreviewEqualsProgram { mix, source: preview })
+                    }
+                    validate_mix_route(state, mix, program)?
+                    validate_mix_route(state, mix, preview)?
+                }
+                .OutputOnly { program } => {
+                    if mix == 1 {
+                        return .Err(Refusal.MainMixRequiresPreview)
+                    }
+                    validate_mix_route(state, mix, program)?
+                }
+            }
+            let new_mix = MixState.new(mix, config)
+            let new_mixes: Vec<MixState> = Vec.with_capacity(state.mixes.len() + 1)
+            let inserted = false
+            for i in 0..state.mixes.len() {
+                if !inserted && state.mixes[i].number > mix {
+                    new_mixes.push(new_mix)
+                    inserted = true
+                }
+                new_mixes.push(state.mixes[i])
+            }
+            if !inserted {
+                new_mixes.push(new_mix)
+            }
+            state.mixes = new_mixes
+            .Ok([SwitcherEvent.MixAdded { mix }])
+        }
+        .RemoveMix { mix } => {
+            if mix == 1 {
+                return .Err(Refusal.MainMixIsPermanent)
+            }
+            let index = require_mix_index(state, mix)?
+            require_mix_idle(state, index)?
+            match mix_referenced_by(state, mix) {
+                .Some(by) => return .Err(Refusal.MixReferenced { mix, by }),
+                .None => {},
+            }
+            for i in 0..state.logical_outputs.len() {
+                match state.logical_outputs[i].clone() {
+                    .Some(config) => {
+                        if config_uses_mix(config, mix) {
+                            return .Err(Refusal.MixUsedByOutput { mix, slot: (i + 1).to_u8() })
+                        }
+                    }
+                    .None => {},
+                }
+            }
+            let new_mixes: Vec<MixState> = Vec.with_capacity(state.mixes.len() - 1)
+            for i in 0..state.mixes.len() {
+                if i != index {
+                    new_mixes.push(state.mixes[i])
+                }
+            }
+            state.mixes = new_mixes
+            .Ok([SwitcherEvent.MixRemoved { mix }])
+        }
+        .SelectPreview { mix, source } => {
+            let index = require_mix_index(state, mix)?
+            require_mix_idle(state, index)?
+            let current = state.mixes[index]
+            let preview = match current.preview {
+                .Some(p) => p,
+                .None => return .Err(Refusal.PreviewUnavailable { mix }),
+            }
+            if source == current.program {
+                return .Err(Refusal.PreviewEqualsProgram { mix, source })
+            }
+            if source == preview {
+                return .Err(Refusal.PreviewAlreadySelected { mix, source })
+            }
+            validate_mix_route(state, mix, source)?
+            state.mixes[index].preview = .Some(source)
+            .Ok([SwitcherEvent.PreviewSelected { mix, source }])
+        }
+        .SetOutputOnly { mix } => {
+            let index = require_mix_index(state, mix)?
+            if mix == 1 {
+                return .Err(Refusal.MainMixRequiresPreview)
+            }
+            require_mix_idle(state, index)?
+            if state.mixes[index].preview is .None {
+                return .Ok([])
+            }
+            state.mixes[index].preview = .None
+            .Ok([SwitcherEvent.ModeChanged { mix, mode: .OutputOnly }])
+        }
+        .EnablePreview { mix, preview } => {
+            let index = require_mix_index(state, mix)?
+            require_mix_idle(state, index)?
+            if state.mixes[index].preview is .Some(_) {
+                return .Err(Refusal.PreviewAlreadyEnabled { mix })
+            }
+            if preview == state.mixes[index].program {
+                return .Err(Refusal.PreviewEqualsProgram { mix, source: preview })
+            }
+            validate_mix_route(state, mix, preview)?
+            state.mixes[index].preview = .Some(preview)
+            .Ok([
+                SwitcherEvent.ModeChanged { mix, mode: .PreviewProgram },
+                SwitcherEvent.PreviewSelected { mix, source: preview },
+            ])
+        }
+        .SelectTransition { mix, kind } => {
+            let index = require_mix_index(state, mix)?
+            require_mix_idle(state, index)?
+            validate_transition_kind(kind)?
+            state.mixes[index].transition_kind = kind
+            .Ok([SwitcherEvent.TransitionStyleSelected { mix, kind }])
+        }
+        .SetTransitionDuration { mix, duration_frames } => {
+            let index = require_mix_index(state, mix)?
+            require_mix_idle(state, index)?
+            validate_mix_duration(duration_frames)?
+            state.mixes[index].transition_duration = duration_frames
+            .Ok([SwitcherEvent.TransitionDurationSet { mix, duration_frames }])
+        }
+        .SetTransition { mix, kind, duration_frames } => {
+            let index = require_mix_index(state, mix)?
+            require_mix_idle(state, index)?
+            validate_transition_kind(kind)?
+            validate_mix_duration(duration_frames)?
+            state.mixes[index].transition_kind = kind
+            state.mixes[index].transition_duration = duration_frames
+            .Ok([
+                SwitcherEvent.TransitionStyleSelected { mix, kind },
+                SwitcherEvent.TransitionDurationSet { mix, duration_frames },
+            ])
+        }
+        .Cut { mix } => cut_mix(mut state, mix),
+        .Toggle { mix } => cut_mix(mut state, mix),
+        .Auto { mix } => {
+            let index = require_mix_index(state, mix)?
+            require_mix_idle(state, index)?
+            let current = state.mixes[index]
+            let preview = match current.preview {
+                .Some(p) => p,
+                .None => return .Err(Refusal.PreviewUnavailable { mix }),
+            }
+            let kind = current.transition_kind
+            let duration = current.transition_duration
+            start_transition(mut state, index, kind, duration, preview)
+        }
+        .CutTo { mix, source } => {
+            let index = require_mix_index(state, mix)?
+            require_mix_idle(state, index)?
+            let current = state.mixes[index]
+            if current.preview is .Some(_) {
+                return .Err(Refusal.DirectTakeRequiresOutputOnly { mix })
+            }
+            if source == current.program {
+                return .Err(Refusal.SourceAlreadyProgram { mix, source })
+            }
+            validate_mix_route(state, mix, source)?
+            state.mixes[index].program = source
+            .Ok([SwitcherEvent.ProgramChanged { mix, previous: current.program, program: source }])
+        }
+        .TransitionTo { mix, source, kind, duration_frames } => {
+            let index = require_mix_index(state, mix)?
+            require_mix_idle(state, index)?
+            let current = state.mixes[index]
+            if current.preview is .Some(_) {
+                return .Err(Refusal.DirectTakeRequiresOutputOnly { mix })
+            }
+            if source == current.program {
+                return .Err(Refusal.SourceAlreadyProgram { mix, source })
+            }
+            validate_mix_route(state, mix, source)?
+            start_transition(mut state, index, kind, duration_frames, source)
+        }
+        .StartTBar { mix, kind } => {
+            let index = require_mix_index(state, mix)?
+            require_mix_idle(state, index)?
+            let current = state.mixes[index]
+            let preview = match current.preview {
+                .Some(p) => p,
+                .None => return .Err(Refusal.PreviewUnavailable { mix }),
+            }
+            if kind.is_stinger() {
+                return .Err(Refusal.UnsupportedManualTransitionKind { mix })
+            }
+            state.mixes[index].t_bar = .Some(TBarState.new(kind, current.program, preview))
+            .Ok([SwitcherEvent.TBarStarted { mix, kind, from: current.program, to: preview }])
+        }
+        .StartStingerTBar { mix, slot, duration_frames } => {
+            let index = require_mix_index(state, mix)?
+            require_mix_idle(state, index)?
+            let current = state.mixes[index]
+            let preview = match current.preview {
+                .Some(p) => p,
+                .None => return .Err(Refusal.PreviewUnavailable { mix }),
+            }
+            let _descriptor = require_playable_stinger(state, slot, duration_frames)?
+            let kind: TransitionKind = .Stinger { slot }
+            let t_bar = TBarState.new(kind, current.program, preview).with_clip_frames(duration_frames)
+            state.mixes[index].t_bar = .Some(t_bar)
+            .Ok([SwitcherEvent.TBarStarted { mix, kind, from: current.program, to: preview }])
+        }
+        .SetTBarPosition { mix, basis_points } => {
+            let index = require_mix_index(state, mix)?
+            let t_bar = match state.mixes[index].t_bar {
+                .Some(t) => t,
+                .None => return .Err(Refusal.NoTBar { mix }),
+            }
+            if basis_points > T_BAR_MAX_BASIS_POINTS {
+                return .Err(Refusal.InvalidTBarPosition {
+                    basis_points,
+                    maximum: T_BAR_MAX_BASIS_POINTS,
+                })
+            }
+            let updated = t_bar
+            updated.position = basis_points.to_u16()
+            state.mixes[index].t_bar = .Some(updated)
+            .Ok([SwitcherEvent.TBarPositionChanged { mix, position: basis_points.to_u16() }])
+        }
+        .CommitTBar { mix } => {
+            let index = require_mix_index(state, mix)?
+            let t_bar = match state.mixes[index].t_bar {
+                .Some(t) => t,
+                .None => return .Err(Refusal.NoTBar { mix }),
+            }
+            state.mixes[index].t_bar = .None
+            let current = state.mixes[index]
+            let previous = current.program
+            state.mixes[index].program = t_bar.to
+            match current.preview {
+                .Some(_) => {
+                    state.mixes[index].preview = .Some(t_bar.from)
+                }
+                .None => {},
+            }
+            .Ok([
+                SwitcherEvent.ProgramChanged { mix, previous, program: t_bar.to },
+                SwitcherEvent.TransitionCompleted { mix, kind: t_bar.kind, program: t_bar.to },
+            ])
+        }
+        .CancelTBar { mix } => {
+            let index = require_mix_index(state, mix)?
+            if state.mixes[index].t_bar is .None {
+                return .Err(Refusal.NoTBar { mix })
+            }
+            state.mixes[index].t_bar = .None
+            .Ok([SwitcherEvent.TBarCancelled { mix }])
+        }
+        .FadeToBlack { mix, active, duration_frames, curve } => {
+            let index = require_mix_index(state, mix)?
+            let target: FadeToBlackTarget = if active { .Black } else { .Live }
+            let (next_controller, request) = fade_to_black_request(
+                state.mixes[index].fade_to_black,
+                target,
+                duration_frames,
+                fade_curve_code(curve),
+            )?
+            state.mixes[index].fade_to_black = next_controller
+            match request {
+                .Unchanged => .Ok([]),
+                .Started { from, target, duration_frames } => .Ok([
+                    SwitcherEvent.FadeToBlackStarted { mix, from, target, duration_frames },
+                ]),
+                .Completed { active } => .Ok([SwitcherEvent.FadeToBlackCompleted { mix, active }]),
+            }
+        }
+        .SetFadeToBlackCurve { curve } => {
+            state.fade_to_black_curve = fade_curve_code(curve)
+            .Ok([SwitcherEvent.FadeToBlackCurveChanged { curve: curve.clone() }])
+        }
+        .TakeOverlay { channel, source } => {
+            let index = require_channel_index(state, channel)?
+            require_input(state, source)?
+            let ch = state.overlays[index].clone()
+            ch.take(source)
+            state.overlays[index] = ch
+            .Ok([SwitcherEvent.OverlayTaken { channel, source }])
+        }
+        .RequestOverlayTake { channel, source } => {
+            let index = require_channel_index(state, channel)?
+            require_input(state, source)?
+            let ch = state.overlays[index].clone()
+            ch.request_take(source)
+            state.overlays[index] = ch
+            .Ok([SwitcherEvent.OverlayTaken { channel, source }])
+        }
+        .UpdateOverlay { channel, source } => {
+            let index = require_channel_index(state, channel)?
+            require_input(state, source)?
+            let ch = state.overlays[index].clone()
+            ch.update(source)
+            state.overlays[index] = ch
+            .Ok([SwitcherEvent.OverlayUpdated { channel, source }])
+        }
+        .OverlayOff { channel } => {
+            let index = require_channel_index(state, channel)?
+            let ch = state.overlays[index].clone()
+            ch.off()
+            state.overlays[index] = ch
+            .Ok([SwitcherEvent.OverlayTurnedOff { channel }])
+        }
+        .RequestOverlayOff { channel } => {
+            let index = require_channel_index(state, channel)?
+            let ch = state.overlays[index].clone()
+            ch.request_off()
+            state.overlays[index] = ch
+            .Ok([SwitcherEvent.OverlayTurnedOff { channel }])
+        }
+        .RequestOverlayOffAfter { channel, frames } => {
+            let index = require_channel_index(state, channel)?
+            let ch = state.overlays[index].clone()
+            ch.request_off_after(frames)
+            state.overlays[index] = ch
+            .Ok([SwitcherEvent.OverlayTurnedOff { channel }])
+        }
+        .ConfigureOverlayTransition { channel, transition, duration_frames } => {
+            let index = require_channel_index(state, channel)?
+            if duration_frames == 0 || duration_frames > MAX_OVERLAY_TRANSITION_DURATION_FRAMES {
+                return .Err(Refusal.InvalidOverlayTransitionDuration {
+                    duration_frames,
+                    maximum: MAX_OVERLAY_TRANSITION_DURATION_FRAMES,
+                })
+            }
+            let ch = state.overlays[index].clone()
+            ch.configure_transition(transition, duration_frames)
+            state.overlays[index] = ch
+            .Ok([SwitcherEvent.OverlayTransitionConfigured { channel, transition, duration_frames }])
+        }
+        .ConfigureOverlayAppearance { channel, position, border } => {
+            let index = require_channel_index(state, channel)?
+            let ch = state.overlays[index].clone()
+            ch.configure_appearance(position, border)
+            state.overlays[index] = ch
+            .Ok([SwitcherEvent.OverlayAppearanceConfigured { channel, position, border }])
+        }
+        .QueueOverlay { channel, source } => {
+            let index = require_channel_index(state, channel)?
+            require_input(state, source)?
+            let ch = state.overlays[index].clone()
+            if !ch.enqueue(source) {
+                return .Err(Refusal.OverlayQueueFull {
+                    channel,
+                    maximum: MAX_OVERLAY_QUEUE_DEPTH,
+                })
+            }
+            let depth = ch.queue.len()
+            state.overlays[index] = ch
+            .Ok([SwitcherEvent.OverlayQueued { channel, source, depth }])
+        }
+        .TakeNextOverlay { channel } => {
+            let index = require_channel_index(state, channel)?
+            let ch = state.overlays[index].clone()
+            match ch.pop_next() {
+                .Some(source) => {
+                    ch.request_take(source)
+                    let remaining = ch.queue.len()
+                    state.overlays[index] = ch
+                    .Ok([SwitcherEvent.OverlayQueueAdvanced { channel, source, remaining }])
+                }
+                .None => {
+                    ch.off()
+                    state.overlays[index] = ch
+                    .Ok([SwitcherEvent.OverlayTurnedOff { channel }])
+                }
+            }
+        }
+        .SetOverlayOutputInclusion { channel, output, included } => {
+            let index = require_channel_index(state, channel)?
+            let ch = state.overlays[index].clone()
+            ch.set_output_inclusion(output, included)
+            state.overlays[index] = ch
+            .Ok([SwitcherEvent.OverlayOutputInclusionChanged { channel, output, included }])
+        }
+        .ConfigureStinger { slot, descriptor } => {
+            let slot_index = require_stinger_slot(slot)?
+            if stinger_in_flight(state, slot) {
+                return .Err(Refusal.StingerInFlight { slot })
+            }
+            require_input(state, descriptor.media_input)?
+            state.stingers[slot_index] = StingerSlotState {
+                descriptor: .Some(descriptor),
+                preload_state: .NotRequested,
+                phase: .Idle,
+            }
+            .Ok([SwitcherEvent.StingerConfigured { slot }])
+        }
+        .RemoveStinger { slot } => {
+            let slot_index = require_stinger_slot(slot)?
+            if stinger_in_flight(state, slot) {
+                return .Err(Refusal.StingerInFlight { slot })
+            }
+            state.stingers[slot_index] = StingerSlotState {
+                descriptor: .None,
+                preload_state: .NotRequested,
+                phase: .Idle,
+            }
+            .Ok([SwitcherEvent.StingerRemoved { slot }])
+        }
+        .PreloadStinger { slot, media_available } => {
+            let slot_index = require_stinger_slot(slot)?
+            if stinger_in_flight(state, slot) {
+                return .Err(Refusal.StingerInFlight { slot })
+            }
+            if state.stingers[slot_index].descriptor is .None {
+                return .Err(Refusal.UnconfiguredStinger { slot })
+            }
+            let preload_state: StingerPreloadState = if media_available { .Ready } else { .Missing }
+            state.stingers[slot_index].preload_state = preload_state
+            state.stingers[slot_index].phase = if media_available { .Armed } else { .Idle }
+            .Ok([SwitcherEvent.StingerPreloadChanged { slot, state: preload_state }])
+        }
+        .AddStream { target, name } => {
+            if target == 0 {
+                return .Err(Refusal.InvalidStreamTarget { target })
+            }
+            match state.stream_state(target) {
+                .Some(_) => return .Err(Refusal.DuplicateStreamTarget { target }),
+                .None => {},
+            }
+            if state.streams.len() >= MAX_STREAM_COUNT {
+                return .Err(Refusal.TooManyStreams {
+                    requested: state.streams.len() + 1,
+                    maximum: MAX_STREAM_COUNT,
+                })
+            }
+            if !stream_name_valid(name) {
+                return .Err(Refusal.InvalidStreamName)
+            }
+            state.streams.push(StreamState {
+                target,
+                name: name.clone(),
+                armed: false,
+                running: false,
+            })
+            .Ok([SwitcherEvent.StreamAdded { target }])
+        }
+        .RenameStream { target, name } => {
+            let index = match find_stream_index(state, target) {
+                .Some(i) => i,
+                .None => return .Err(Refusal.UnknownStreamTarget { target }),
+            }
+            if !stream_name_valid(name) {
+                return .Err(Refusal.InvalidStreamName)
+            }
+            state.streams[index].name = name.clone()
+            .Ok([SwitcherEvent.StreamRenamed { target }])
+        }
+        .RemoveStream { target } => {
+            let index = match find_stream_index(state, target) {
+                .Some(i) => i,
+                .None => return .Err(Refusal.UnknownStreamTarget { target }),
+            }
+            let kept: Vec<StreamState> = []
+            for i in 0..state.streams.len() {
+                if i != index { kept.push(state.streams[i].clone()) }
+            }
+            state.streams = kept
+            .Ok([SwitcherEvent.StreamRemoved { target }])
+        }
+        .SetStreamArmed { target, armed } => {
+            let index = match find_stream_index(state, target) {
+                .Some(i) => i,
+                .None => return .Err(Refusal.UnknownStreamTarget { target }),
+            }
+            if state.streams[index].armed == armed {
+                return .Ok([])
+            }
+            state.streams[index].armed = armed
+            let events: Vec<SwitcherEvent> = [SwitcherEvent.StreamArmedChanged { target, armed }]
+            if !armed && state.streams[index].running {
+                state.streams[index].running = false
+                events.push(.StreamRunningChanged { target, running: false })
+            }
+            .Ok(events)
+        }
+        .SetStreamRunning { target, running } => {
+            let index = match find_stream_index(state, target) {
+                .Some(i) => i,
+                .None => return .Err(Refusal.UnknownStreamTarget { target }),
+            }
+            if running && !state.streams[index].armed {
+                return .Err(Refusal.StreamNotArmed { target })
+            }
+            if state.streams[index].running == running {
+                return .Ok([])
+            }
+            state.streams[index].running = running
+            .Ok([SwitcherEvent.StreamRunningChanged { target, running }])
+        }
+        .ArmRecorder { slot, armed } => {
+            let index = require_recorder_slot(slot)?
+            if state.recorders[index].armed == armed {
+                return .Ok([])
+            }
+            state.recorders[index].armed = armed
+            let events: Vec<SwitcherEvent> = [SwitcherEvent.RecorderArmedChanged { slot, armed }]
+            if !armed && state.recorders[index].running {
+                state.recorders[index].running = false
+                events.push(.RecorderRunningChanged { slot, running: false })
+            }
+            .Ok(events)
+        }
+        .SetRecorderRunning { slot, running } => {
+            let index = require_recorder_slot(slot)?
+            if running && !state.recorders[index].armed {
+                return .Err(Refusal.RecorderNotArmed { slot })
+            }
+            if state.recorders[index].running == running {
+                return .Ok([])
+            }
+            state.recorders[index].running = running
+            .Ok([SwitcherEvent.RecorderRunningChanged { slot, running }])
+        }
+        .ConfigureLogicalOutput { slot, config } => {
+            let index = require_output_slot(slot)?
+            let candidate = state.logical_outputs.clone()
+            candidate[index] = .Some(config.clone())
+            let checked = checked_logical_outputs(state, move candidate)?
+            state.logical_outputs = checked
+            .Ok([SwitcherEvent.LogicalOutputConfigured { slot }])
+        }
+        .DisableLogicalOutput { slot } => {
+            let index = require_output_slot(slot)?
+            let candidate = state.logical_outputs.clone()
+            candidate[index] = .None
+            let checked = checked_logical_outputs(state, move candidate)?
+            state.logical_outputs = checked
+            .Ok([SwitcherEvent.LogicalOutputDisabled { slot }])
+        }
+        .SetLogicalOutputSource { slot, source } => {
+            let index = require_output_slot(slot)?
+            let config = match state.logical_outputs[index].clone() {
+                .Some(c) => c,
+                .None => return .Err(Refusal.OutputDisabled { slot }),
+            }
+            let updated = config
+            updated.source = source.clone()
+            let candidate = state.logical_outputs.clone()
+            candidate[index] = .Some(updated)
+            let checked = checked_logical_outputs(state, move candidate)?
+            state.logical_outputs = checked
+            .Ok([SwitcherEvent.LogicalOutputSourceChanged { slot }])
+        }
+        .SetLogicalOutputOverlays { slot, overlays } => {
+            let index = require_output_slot(slot)?
+            let config = match state.logical_outputs[index].clone() {
+                .Some(c) => c,
+                .None => return .Err(Refusal.OutputDisabled { slot }),
+            }
+            let updated = config
+            updated.overlays = overlays.clone()
+            state.logical_outputs[index] = .Some(updated)
+            .Ok([SwitcherEvent.LogicalOutputOverlaysChanged { slot }])
+        }
+        .SetLogicalOutputAudio { slot, audio } => {
+            let index = require_output_slot(slot)?
+            let config = match state.logical_outputs[index].clone() {
+                .Some(c) => c,
+                .None => return .Err(Refusal.OutputDisabled { slot }),
+            }
+            let updated = config
+            updated.audio = audio
+            state.logical_outputs[index] = .Some(updated)
+            .Ok([SwitcherEvent.LogicalOutputAudioChanged { slot }])
+        }
+    }
+}
+
+fn find_stream_index(state: SwitcherState, target: u64) -> Option<u64> {
+    for i in 0..state.streams.len() {
+        if state.streams[i].target == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn config_uses_mix(config: LogicalOutputConfig, mix: u8) -> bool {
+    let cfg = config.clone()
+    match cfg.source {
+        .Mix(number) => number == mix,
+        .MultiView(cells) => {
+            for cell in cells {
+                match cell {
+                    .Mix(number) if number == mix => return true,
+                    _ => {},
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn tick(mut state: SwitcherState) -> Result<Vec<SwitcherEvent>, Refusal> {
+    let events: Vec<SwitcherEvent> = []
+    for i in 0..state.mixes.len() {
+        match state.mixes[i].t_bar {
+            .Some(t_bar) => {
+                let updated = t_bar
+                updated.interval_start = updated.position
+                state.mixes[i].t_bar = .Some(updated)
+            }
+            .None => {},
+        }
+    }
+    for i in 0..state.mixes.len() {
+        let mix = state.mixes[i]
+        match mix.transition {
+            .Some(run) => {
+                let r = run
+                r.elapsed_frames = r.elapsed_frames + 1
+                let keep = true
+                match r.kind {
+                    .Stinger { slot } => {
+                        let slot_index = (slot - 1).to_u64()
+                        if !r.swapped && r.elapsed_frames >= r.cut_point_frames {
+                            let previous = state.mixes[i].program
+                            let to = r.to
+                            state.mixes[i].program = to
+                            match state.mixes[i].preview {
+                                .Some(_) => state.mixes[i].preview = .Some(previous),
+                                .None => {},
+                            }
+                            r.swapped = true
+                            r.stinger_phase = .Some(.SceneSwap)
+                            if slot_index < state.stingers.len() {
+                                state.stingers[slot_index].phase = .SceneSwap
+                            }
+                            events.push(SwitcherEvent.ProgramChanged { mix: mix.number, previous, program: to })
+                            events.push(SwitcherEvent.StingerSceneSwapped { mix: mix.number, slot })
+                        } else if r.swapped && r.stinger_phase == .Some(.SceneSwap) {
+                            r.stinger_phase = .Some(.Tail)
+                            if slot_index < state.stingers.len() {
+                                state.stingers[slot_index].phase = .Tail
+                            }
+                            events.push(SwitcherEvent.StingerTailStarted { mix: mix.number, slot })
+                        }
+                        if r.elapsed_frames >= r.duration_frames {
+                            if !r.swapped {
+                                let previous = state.mixes[i].program
+                                let to = r.to
+                                state.mixes[i].program = to
+                                match state.mixes[i].preview {
+                                    .Some(_) => state.mixes[i].preview = .Some(previous),
+                                    .None => {},
+                                }
+                                r.swapped = true
+                                events.push(SwitcherEvent.ProgramChanged { mix: mix.number, previous, program: to })
+                                events.push(SwitcherEvent.StingerSceneSwapped { mix: mix.number, slot })
+                            }
+                            state.mixes[i].transition = .None
+                            if slot_index < state.stingers.len() {
+                                state.stingers[slot_index].phase = .Complete
+                            }
+                            events.push(SwitcherEvent.TransitionCompleted {
+                                mix: mix.number,
+                                kind: r.kind,
+                                program: state.mixes[i].program,
+                            })
+                            events.push(SwitcherEvent.StingerCompleted { mix: mix.number, slot })
+                            keep = false
+                        }
+                    }
+                    _ => {
+                        if r.elapsed_frames >= r.duration_frames {
+                            if !r.swapped {
+                                let previous = state.mixes[i].program
+                                state.mixes[i].program = r.to
+                                match state.mixes[i].preview {
+                                    .Some(_) => state.mixes[i].preview = .Some(previous),
+                                    .None => {},
+                                }
+                                r.swapped = true
+                                events.push(SwitcherEvent.ProgramChanged {
+                                    mix: mix.number,
+                                    previous,
+                                    program: r.to,
+                                })
+                            }
+                            state.mixes[i].transition = .None
+                            events.push(SwitcherEvent.TransitionCompleted {
+                                mix: mix.number,
+                                kind: r.kind,
+                                program: state.mixes[i].program,
+                            })
+                            keep = false
+                        }
+                    }
+                }
+                if keep {
+                    state.mixes[i].transition = .Some(r)
+                }
+            }
+            .None => {},
+        }
+    }
+    for i in 0..state.mixes.len() {
+        let mix = state.mixes[i]
+        let advanced = fade_to_black_advance(mix.fade_to_black)
+        state.mixes[i].fade_to_black = advanced.controller
+        match advanced.position_changed {
+            .Some(position) => events.push(SwitcherEvent.FadeToBlackPositionChanged {
+                mix: mix.number,
+                position,
+            }),
+            .None => {},
+        }
+        match advanced.completed {
+            .Some(active) => events.push(SwitcherEvent.FadeToBlackCompleted { mix: mix.number, active }),
+            .None => {},
+        }
+    }
+    for i in 0..state.overlays.len() {
+        let ch = state.overlays[i].clone()
+        let advanced = ch.advance()
+        state.overlays[i] = ch
+        let channel = (i + 1).to_u8()
+        match advanced.opacity_changed {
+            .Some(opacity) => events.push(SwitcherEvent.OverlayOpacityChanged { channel, opacity }),
+            .None => {},
+        }
+        match advanced.completed {
+            .Some(active) => events.push(SwitcherEvent.OverlayTransitionCompleted { channel, active }),
+            .None => {},
+        }
+    }
+    .Ok(events)
+}

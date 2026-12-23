@@ -1,0 +1,254 @@
+/// Bounded collecting sinks: ring-style bounded FIFO with explicit overflow
+/// policies, telemetry counters and deterministic stream digests.
+namespace freemix.sim
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum OverflowPolicy {
+    DropOldest
+    DropNewest
+    Reject
+}
+
+/// Cumulative sink counters. `high_watermark` can never exceed capacity.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SinkTelemetry {
+    pub received: u64
+    pub accepted: u64
+    pub dropped_oldest: u64
+    pub dropped_newest: u64
+    pub rejected: u64
+    pub high_watermark: u64
+}
+
+pub fn SinkTelemetry.dropped(t: SinkTelemetry) -> u64 {
+    t.dropped_oldest + t.dropped_newest
+}
+
+pub fn SinkTelemetry.empty() -> SinkTelemetry {
+    SinkTelemetry {
+        received: 0u64,
+        accepted: 0u64,
+        dropped_oldest: 0u64,
+        dropped_newest: 0u64,
+        rejected: 0u64,
+        high_watermark: 0u64,
+    }
+}
+
+pub enum CollectOutcome<T> {
+    Collected
+    DroppedOldest(T)
+    DroppedNewest(T)
+}
+
+pub enum CollectError<T> {
+    Full(T)
+}
+
+/// Generic bounded in-memory sink. Memory never grows past `capacity`.
+pub struct CollectingSink<T> {
+    priv capacity: u64
+    priv policy: OverflowPolicy
+    priv items: Vec<T>
+    priv telemetry: SinkTelemetry
+}
+
+pub fn CollectingSink.new<T: ?Discard>(
+    capacity: u64,
+    policy: OverflowPolicy,
+) -> CollectingSink<T> fails { SimError } {
+    if capacity == 0u64 {
+        fail SimError.ZeroCapacity
+    }
+    CollectingSink {
+        capacity,
+        policy,
+        items: Vec.with_capacity<T>(capacity),
+        telemetry: SinkTelemetry.empty(),
+    }
+}
+
+pub fn CollectingSink.capacity<T: ?Discard>(s: CollectingSink<T>) -> u64 { s.capacity }
+pub fn CollectingSink.policy<T: ?Discard>(s: CollectingSink<T>) -> OverflowPolicy { s.policy }
+pub fn CollectingSink.len<T: ?Discard>(s: CollectingSink<T>) -> u64 { s.items.len() }
+pub fn CollectingSink.is_empty<T: ?Discard>(s: CollectingSink<T>) -> bool { s.items.len() == 0u64 }
+pub fn CollectingSink.telemetry<T: ?Discard>(s: CollectingSink<T>) -> SinkTelemetry { s.telemetry }
+
+/// Collects one item according to the configured overflow policy. A full sink
+/// with `Reject` returns ownership of the item in `CollectError.Full`.
+pub fn CollectingSink.collect<T: ?Discard>(
+    mut s: CollectingSink<T>,
+    move item: T,
+) -> Result<CollectOutcome<T>, CollectError<T>> {
+    s.telemetry.received += 1u64
+    if s.items.len() < s.capacity {
+        s.items.push(item)
+        s.telemetry.accepted += 1u64
+        if s.items.len() > s.telemetry.high_watermark {
+            s.telemetry.high_watermark = s.items.len()
+        }
+        return Result.Ok(CollectOutcome.Collected)
+    }
+    match s.policy {
+        .DropOldest => {
+            let dropped = match std.Vec.try_remove(mut s.items, 0u64) {
+                .Some(v) => v,
+                .None => {
+                    s.items.push(item)
+                    s.telemetry.accepted += 1u64
+                    if s.items.len() > s.telemetry.high_watermark {
+                        s.telemetry.high_watermark = s.items.len()
+                    }
+                    return Result.Ok(CollectOutcome.Collected)
+                }
+            }
+            s.items.push(item)
+            s.telemetry.dropped_oldest += 1u64
+            s.telemetry.accepted += 1u64
+            Result.Ok(CollectOutcome.DroppedOldest(dropped))
+        }
+        .DropNewest => {
+            s.telemetry.dropped_newest += 1u64
+            Result.Ok(CollectOutcome.DroppedNewest(item))
+        }
+        .Reject => {
+            s.telemetry.rejected += 1u64
+            Result.Err(CollectError.Full(item))
+        }
+    }
+}
+
+pub fn CollectingSink.pop_front<T: ?Discard>(mut s: CollectingSink<T>) -> Option<T> {
+    std.Vec.try_remove(mut s.items, 0u64)
+}
+
+pub fn CollectingSink.clear<T>(mut s: CollectingSink<T>) {
+    s.items.clear()
+    s.telemetry = SinkTelemetry.empty()
+}
+
+pub fn CollectingSink.cloned_items<T: std.Clone>(s: CollectingSink<T>) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(s.items.len())
+    for i in 0..s.items.len() {
+        out.push(s.items[i].clone())
+    }
+    out
+}
+
+/// Bounded program-frame sink with accepted/received stream digests.
+pub struct SimVideoSink {
+    priv inner: CollectingSink<SimProgramFrame>
+    priv accepted_digest: u64
+    priv received_digest: u64
+}
+
+pub fn SimVideoSink.new(capacity: u64, policy: OverflowPolicy) -> SimVideoSink fails { SimError } {
+    let inner = CollectingSink.new<SimProgramFrame>(capacity, policy)?
+    SimVideoSink {
+        inner,
+        accepted_digest: SIM_FNV_OFFSET,
+        received_digest: SIM_FNV_OFFSET,
+    }
+}
+
+pub fn SimVideoSink.collect(
+    mut s: SimVideoSink,
+    move frame: SimProgramFrame,
+) -> Result<CollectOutcome<SimProgramFrame>, CollectError<SimProgramFrame>> {
+    let item_digest = SimProgramFrame.digest(frame)
+    let will_accept = s.inner.items.len() < s.inner.capacity || s.inner.policy == .DropOldest
+    s.received_digest = sim_digest_combine(s.received_digest, item_digest)
+    if will_accept {
+        s.accepted_digest = sim_digest_combine(s.accepted_digest, item_digest)
+    }
+    let result = CollectingSink.collect(mut s.inner, move frame)
+    result
+}
+
+pub fn SimVideoSink.capacity(s: SimVideoSink) -> u64 { s.inner.capacity }
+pub fn SimVideoSink.policy(s: SimVideoSink) -> OverflowPolicy { s.inner.policy }
+pub fn SimVideoSink.len(s: SimVideoSink) -> u64 { s.inner.items.len() }
+pub fn SimVideoSink.is_empty(s: SimVideoSink) -> bool { s.inner.items.len() == 0u64 }
+pub fn SimVideoSink.telemetry(s: SimVideoSink) -> SinkTelemetry { s.inner.telemetry }
+pub fn SimVideoSink.accepted_digest(s: SimVideoSink) -> u64 { s.accepted_digest }
+pub fn SimVideoSink.received_digest(s: SimVideoSink) -> u64 { s.received_digest }
+pub fn SimVideoSink.pop_front(mut s: SimVideoSink) -> Option<SimProgramFrame> {
+    std.Vec.try_remove(mut s.inner.items, 0u64)
+}
+pub fn SimVideoSink.frames(s: SimVideoSink) -> Vec<SimProgramFrame> {
+    CollectingSink.cloned_items(s.inner)
+}
+pub fn SimVideoSink.reset(mut s: SimVideoSink) {
+    s.inner.items.clear()
+    s.inner.telemetry = SinkTelemetry.empty()
+    s.accepted_digest = SIM_FNV_OFFSET
+    s.received_digest = SIM_FNV_OFFSET
+}
+pub fn SimVideoSink.newest_pts(s: SimVideoSink) -> Option<i64> {
+    if s.inner.items.len() == 0u64 { return .None }
+    let n = s.inner.items.len()
+    .Some(s.inner.items[n - 1u64].frame.pts_ns)
+}
+pub fn SimVideoSink.oldest_pts(s: SimVideoSink) -> Option<i64> {
+    if s.inner.items.len() == 0u64 { return .None }
+    .Some(s.inner.items[0u64].frame.pts_ns)
+}
+
+/// Bounded audio-block sink with accepted/received stream digests.
+pub struct SimAudioSink {
+    priv inner: CollectingSink<SimAudioBlock>
+    priv accepted_digest: u64
+    priv received_digest: u64
+}
+
+pub fn SimAudioSink.new(capacity: u64, policy: OverflowPolicy) -> SimAudioSink fails { SimError } {
+    let inner = CollectingSink.new<SimAudioBlock>(capacity, policy)?
+    SimAudioSink {
+        inner,
+        accepted_digest: SIM_FNV_OFFSET,
+        received_digest: SIM_FNV_OFFSET,
+    }
+}
+
+pub fn SimAudioSink.collect(
+    mut s: SimAudioSink,
+    move block: SimAudioBlock,
+) -> Result<CollectOutcome<SimAudioBlock>, CollectError<SimAudioBlock>> {
+    let item_digest = SimAudioBlock.digest(block)
+    let will_accept = s.inner.items.len() < s.inner.capacity || s.inner.policy == .DropOldest
+    s.received_digest = sim_digest_combine(s.received_digest, item_digest)
+    if will_accept {
+        s.accepted_digest = sim_digest_combine(s.accepted_digest, item_digest)
+    }
+    let result = CollectingSink.collect(mut s.inner, move block)
+    result
+}
+
+pub fn SimAudioSink.capacity(s: SimAudioSink) -> u64 { s.inner.capacity }
+pub fn SimAudioSink.policy(s: SimAudioSink) -> OverflowPolicy { s.inner.policy }
+pub fn SimAudioSink.len(s: SimAudioSink) -> u64 { s.inner.items.len() }
+pub fn SimAudioSink.is_empty(s: SimAudioSink) -> bool { s.inner.items.len() == 0u64 }
+pub fn SimAudioSink.telemetry(s: SimAudioSink) -> SinkTelemetry { s.inner.telemetry }
+pub fn SimAudioSink.accepted_digest(s: SimAudioSink) -> u64 { s.accepted_digest }
+pub fn SimAudioSink.received_digest(s: SimAudioSink) -> u64 { s.received_digest }
+pub fn SimAudioSink.pop_front(mut s: SimAudioSink) -> Option<SimAudioBlock> {
+    std.Vec.try_remove(mut s.inner.items, 0u64)
+}
+pub fn SimAudioSink.blocks(s: SimAudioSink) -> Vec<SimAudioBlock> {
+    CollectingSink.cloned_items(s.inner)
+}
+pub fn SimAudioSink.reset(mut s: SimAudioSink) {
+    s.inner.items.clear()
+    s.inner.telemetry = SinkTelemetry.empty()
+    s.accepted_digest = SIM_FNV_OFFSET
+    s.received_digest = SIM_FNV_OFFSET
+}
+pub fn SimAudioSink.newest_pts(s: SimAudioSink) -> Option<i64> {
+    if s.inner.items.len() == 0u64 { return .None }
+    let n = s.inner.items.len()
+    .Some(s.inner.items[n - 1u64].pts_ns)
+}
+pub fn SimAudioSink.oldest_pts(s: SimAudioSink) -> Option<i64> {
+    if s.inner.items.len() == 0u64 { return .None }
+    .Some(s.inner.items[0u64].pts_ns)
+}

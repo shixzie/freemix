@@ -1,0 +1,311 @@
+/// Flat compiled grade: stages 1-4 are baked into three 256-entry `f32`
+/// tables (or three byte tables when stages 5-8 are neutral), while stages
+/// 5-8 keep precompiled curve samplers and LUT data. Output is bit-identical
+/// to `evaluate_grade` / `evaluate_pixel`.
+namespace freemix.color
+
+pub const MIN_BAKE_EDGE: u64 = 2
+pub const MAX_BAKE_EDGE: u64 = 65
+
+/// A validated grade prepared for fast, exact per-pixel evaluation.
+pub struct CompiledGrade {
+    priv identity: bool
+    priv primary_neutral: bool
+    priv gains_active: bool
+    priv gains: [f32; 3]
+    priv wheels_active: bool
+    priv wheel_coeffs: WheelCoeffs
+    priv contrast_active: bool
+    priv contrast_slope: f32
+    priv contrast_pivot: f32
+    priv saturation_active: bool
+    priv saturation_permille: u16
+    priv curves_active: bool
+    priv curves: CompiledRgbCurves
+    priv hue_active: bool
+    priv hue: CompiledHue
+    priv lut_active: bool
+    priv lut_strength_permille: u16
+    priv lut_missing: bool
+    priv lut: Option<CubeLut>
+    priv primary: Vec<f32>
+    priv direct: Option<Vec<u8>>
+}
+
+priv fn compiled_identity_wheels() -> WheelCoeffs {
+    WheelCoeffs {
+        lift: [0.0, 0.0, 0.0]
+        gain: [1.0, 1.0, 1.0]
+        gamma: [1.0, 1.0, 1.0]
+        offset: [0.0, 0.0, 0.0]
+    }
+}
+
+priv fn compiled_identity_curves() -> CompiledRgbCurves {
+    CompiledRgbCurves {
+        master: Option.None
+        red: Option.None
+        green: Option.None
+        blue: Option.None
+    }
+}
+
+priv fn compiled_identity_hue() -> CompiledHue {
+    CompiledHue {
+        hue_vs_hue: Option.None
+        hue_vs_saturation: Option.None
+        luma_vs_saturation: Option.None
+    }
+}
+
+priv fn compiled_primary_stage(grade: Grade, rgb: color.Rgb) -> color.Rgb {
+    let out = white_balance_exposure(rgb, grade.white_balance, grade.exposure_millistops)
+    let out = wheels_stage(out, grade.wheels)
+    contrast_stage(out, grade.contrast)
+}
+
+priv fn compiled_build(grade: Grade, lut: Option<CubeLut>) -> CompiledGrade {
+    let gains_opt = prepare_white_balance(grade.white_balance, grade.exposure_millistops)
+    let gains_active = gains_opt is .Some(_)
+    let gains: [f32; 3] = match gains_opt {
+        Option.Some(g) => g
+        Option.None => [0.0, 0.0, 0.0]
+    }
+    let wheels_opt = prepare_wheels(grade.wheels)
+    let wheels_active = wheels_opt is .Some(_)
+    let wheel_coeffs = match wheels_opt {
+        Option.Some(c) => c
+        Option.None => compiled_identity_wheels()
+    }
+    let contrast_opt = prepare_contrast(grade.contrast)
+    let contrast_active = contrast_opt is .Some(_)
+    let contrast_slope = match contrast_opt {
+        Option.Some(c) => c.0
+        Option.None => 1.0
+    }
+    let contrast_pivot = match contrast_opt {
+        Option.Some(c) => c.1
+        Option.None => 0.5
+    }
+    let saturation_active = grade.saturation_permille != 1000
+    let curves_opt = compile_rgb_curves(grade.curves)
+    let curves_active = curves_opt is .Some(_)
+    let curves = match curves_opt {
+        Option.Some(c) => c
+        Option.None => compiled_identity_curves()
+    }
+    let hue_opt = compile_hue_curves(grade.hue_curves)
+    let hue_active = hue_opt is .Some(_)
+    let hue = match hue_opt {
+        Option.Some(c) => c
+        Option.None => compiled_identity_hue()
+    }
+    let lut_ref_strength: u16 = match grade.lut {
+        Option.Some(reference) => reference.strength_permille
+        Option.None => 0
+    }
+    let lut_active = lut_ref_strength != 0 && lut is .Some(_)
+    let lut_missing = grade.enabled && lut_ref_strength != 0 && lut is .None
+    let lut_value: Option<CubeLut> = if lut_active {
+        match lut {
+            Option.Some(cube) => Option.Some(cube.clone())
+            Option.None => Option.None
+        }
+    } else {
+        Option.None
+    }
+    let primary_neutral = !gains_active && !wheels_active && !contrast_active
+    let secondary_neutral = !saturation_active && !curves_active && !hue_active
+    let identity = grade.is_identity() || (primary_neutral && secondary_neutral && !lut_active)
+    let table: Vec<f32> = Vec.with_capacity(768)
+    let init_i: u64 = 0
+    while init_i < 768 { table.push(0.0); init_i += 1 }
+    let code: u64 = 0
+    while code < 256 {
+        let value = normalize_code(code.to_u8())
+        let graded = compiled_primary_stage(grade, color.Rgb.new(value, value, value))
+        table[code] = graded.r
+        table[256 + code] = graded.g
+        table[512 + code] = graded.b
+        code += 1
+    }
+    let direct: Option<Vec<u8>> = if secondary_neutral && !lut_active {
+        let bytes: Vec<u8> = Vec.with_capacity(768)
+        let init_j: u64 = 0
+        while init_j < 768 { bytes.push(0u8); init_j += 1 }
+        let dcode: u64 = 0
+        while dcode < 256 {
+            bytes[dcode] = quantize_channel(table[dcode])
+            bytes[256 + dcode] = quantize_channel(table[256 + dcode])
+            bytes[512 + dcode] = quantize_channel(table[512 + dcode])
+            dcode += 1
+        }
+        Option.Some(bytes)
+    } else {
+        Option.None
+    }
+    CompiledGrade {
+        identity
+        primary_neutral
+        gains_active
+        gains
+        wheels_active
+        wheel_coeffs
+        contrast_active
+        contrast_slope
+        contrast_pivot
+        saturation_active
+        saturation_permille: grade.saturation_permille
+        curves_active
+        curves
+        hue_active
+        hue
+        lut_active
+        lut_strength_permille: lut_ref_strength
+        lut_missing
+        lut: lut_value
+        primary: table
+        direct
+    }
+}
+
+pub fn CompiledGrade.new(grade: Grade, lut: Option<CubeLut>) -> CompiledGrade fails { GradeError } {
+    grade.validate()?
+    compiled_build(grade, lut)
+}
+
+pub fn CompiledGrade.identity() -> CompiledGrade {
+    compiled_build(Grade.identity(), Option.None)
+}
+
+pub fn CompiledGrade.is_identity(g: CompiledGrade) -> bool {
+    g.identity
+}
+
+pub fn CompiledGrade.lut_missing(g: CompiledGrade) -> bool {
+    g.lut_missing
+}
+
+/// Flat primary tables `[red 256][green 256][blue 256]`.
+pub fn CompiledGrade.primary_tables(g: CompiledGrade) -> [f32] {
+    g.primary
+}
+
+/// Flat direct byte tables `[red 256][green 256][blue 256]` when present.
+pub fn CompiledGrade.direct_tables(g: CompiledGrade) -> Option<[u8]> {
+    match g.direct {
+        Option.Some(bytes) => Option.Some(bytes)
+        Option.None => Option.None
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn compiled_primary_continuous(g: CompiledGrade, rgb: color.Rgb) -> color.Rgb {
+    let out = if g.gains_active { apply_gains_rgb(rgb, g.gains) } else { rgb }
+    let out = if g.wheels_active { apply_wheel_coeffs(out, g.wheel_coeffs) } else { out }
+    if g.contrast_active { apply_contrast_rgb(out, g.contrast_slope, g.contrast_pivot) } else { out }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compiled_secondary(g: CompiledGrade, rgb: color.Rgb) -> color.Rgb {
+    let out = if g.saturation_active {
+        saturation_stage(rgb, g.saturation_permille)
+    } else {
+        rgb
+    }
+    let out = if g.curves_active { g.curves.apply(out) } else { out }
+    let out = if g.hue_active { g.hue.apply(out) } else { out }
+    if g.lut_active {
+        match g.lut {
+            Option.Some(lut) => apply_grade_lut(out, lut, g.lut_strength_permille)
+            Option.None => out
+        }
+    } else {
+        out
+    }
+}
+
+/// Grades one straight 8-bit RGB pixel.
+@budget(max_heap_allocs: 0)
+pub fn CompiledGrade.apply_rgb8(g: CompiledGrade, rgb: [u8; 3]) -> [u8; 3] {
+    if g.identity { return rgb }
+    match g.direct {
+        Option.Some(bytes) => {
+            return [
+                bytes[rgb[0].to_u64()],
+                bytes[256 + rgb[1].to_u64()],
+                bytes[512 + rgb[2].to_u64()],
+            ]
+        }
+        Option.None => { }
+    }
+    let primary = color.Rgb.new(
+        g.primary[rgb[0].to_u64()],
+        g.primary[256 + rgb[1].to_u64()],
+        g.primary[512 + rgb[2].to_u64()],
+    )
+    let graded = compiled_secondary(g, primary)
+    [quantize_channel(graded.r), quantize_channel(graded.g), quantize_channel(graded.b)]
+}
+
+/// Grades packed straight RGBA8 pixels in place; alpha is untouched and a
+/// trailing partial pixel is ignored.
+pub fn CompiledGrade.apply_rgba8_in_place(g: CompiledGrade, mut pixels: [u8]) {
+    if g.identity { return }
+    let count = pixels.len() / 4
+    let i: u64 = 0
+    while i < count {
+        let base = i * 4
+        let src = [pixels[base], pixels[base + 1], pixels[base + 2]]
+        let out = apply_rgb8(g, src)
+        pixels[base] = out[0]
+        pixels[base + 1] = out[1]
+        pixels[base + 2] = out[2]
+        i += 1
+    }
+}
+
+/// The full continuous grade (stages 2-8 then clamp01) at `rgb`.
+@budget(max_heap_allocs: 0)
+pub fn CompiledGrade.evaluate(g: CompiledGrade, rgb: color.Rgb) -> color.Rgb {
+    if g.identity { return clamp01_rgb(rgb) }
+    let primary = compiled_primary_continuous(g, rgb)
+    clamp01_rgb(compiled_secondary(g, primary))
+}
+
+/// Samples the continuous grade on a red-fastest `edge^3` grid over `[0, 1]^3`.
+pub fn CompiledGrade.bake(g: CompiledGrade, edge: u64) -> Vec<color.Rgb> {
+    let clamped_edge = if edge < MIN_BAKE_EDGE { MIN_BAKE_EDGE } else if edge > MAX_BAKE_EDGE { MAX_BAKE_EDGE } else { edge }
+    let denom = (clamped_edge - 1).to_f32()
+    let grid: Vec<color.Rgb> = Vec.with_capacity(clamped_edge * clamped_edge * clamped_edge)
+    let b: u64 = 0
+    while b < clamped_edge {
+        let bf = b.to_f32() / denom
+        let green: u64 = 0
+        while green < clamped_edge {
+            let gf = green.to_f32() / denom
+            let r: u64 = 0
+            while r < clamped_edge {
+                let rf = r.to_f32() / denom
+                grid.push(g.evaluate(color.Rgb.new(rf, gf, bf)))
+                r += 1
+            }
+            green += 1
+        }
+        b += 1
+    }
+    grid
+}
+
+/// Bake a compiled grade to a 3D CubeLut over `[0, 1]^3`.
+pub fn CompiledGrade.bake_lut(g: CompiledGrade, edge: u64) -> CubeLut fails { CubeError } {
+    let clamped_edge = if edge < MIN_BAKE_EDGE { MIN_BAKE_EDGE } else if edge > MAX_BAKE_EDGE { MAX_BAKE_EDGE } else { edge }
+    let grid = g.bake(clamped_edge)
+    let lut = new_3d(
+        clamped_edge,
+        move grid,
+        color.Rgb.new(0.0, 0.0, 0.0),
+        color.Rgb.new(1.0, 1.0, 1.0),
+    )?
+    lut
+}

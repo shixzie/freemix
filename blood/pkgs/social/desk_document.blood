@@ -1,0 +1,887 @@
+namespace freemix.social
+
+// Canonical moderation-desk document (version 4) serialization and strict
+// restoration. Field values are hex-encoded so every line stays space-split.
+
+/// Most hidden message keys one desk document may hold.
+pub const DESK_DOCUMENT_MAX_HIDDEN: u64 = 65_536
+/// Most aggregated messages one desk document may hold.
+pub const DESK_DOCUMENT_MAX_MESSAGES: u64 = 65_536
+/// Most moderation flags one restored message may carry.
+pub const DESK_DOCUMENT_MAX_FLAGS: u64 = 256
+
+/// Why a moderation-desk document could not be restored.
+@derive(Eq, Show)
+pub enum DeskDocumentError {
+    /// The first line is not the current document header.
+    Header
+    /// The required config line is missing, malformed, or non-canonical.
+    Config
+    /// An operator line is missing, malformed, or has an invalid role.
+    Operator
+    /// Operator IDs are not in strictly ascending order.
+    Order
+    /// Two operator lines name the same ID.
+    DuplicateOperator
+    /// More operators than the configured maximum.
+    TooManyOperators
+    /// No operator is an admin.
+    NoAdmin
+    /// A configured capacity is zero.
+    ZeroCapacity
+    /// The rotation dwell is zero.
+    ZeroDwell
+    /// A state line is missing, out of order, duplicated, or malformed.
+    State
+    /// The next audit sequence is zero.
+    Sequence
+    /// The rotation cursor does not name an entry of the rotation.
+    RotationCursor
+    /// Two hidden or rotation lines name the same message.
+    DuplicateKey
+    /// Hidden message lines are not in strictly ascending key order.
+    HiddenOrder
+    /// More hidden messages than the document limit.
+    TooManyHidden
+    /// More rotation entries than the configured capacity.
+    TooManyRotation
+    /// The on-air line names an invalid state.
+    OnAir
+    /// An audit line is malformed, out of sequence, or too large.
+    Audit
+    /// A message or blocked-author line is malformed or inconsistent.
+    Message
+}
+
+priv fn hex_digit(value: u8) -> str {
+    let code: u32 = if value < 10 { 48 + value.to_u32() } else { 87 + value.to_u32() }
+    std.text.from_scalar(code)
+}
+
+pub fn desk_hex_text(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = std.text.byte(text, i)
+        out.push(hex_digit(byte >> 4))
+        out.push(hex_digit(byte & 0x0F))
+        i += 1
+    }
+    out
+}
+
+priv fn hex_value(byte: u8) -> Option<u32> {
+    if byte >= 48 && byte <= 57 { .Some(byte.to_u32() - 48) }
+    else if byte >= 97 && byte <= 102 { .Some(byte.to_u32() - 87) }
+    else { .None }
+}
+
+pub fn desk_unhex_text(text: str) -> Option<str> {
+    if text.is_empty() || text.len() % 2 != 0 { return .None }
+    let bytes: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let hi: u32 = match hex_value(std.text.byte(text, i)) { .Some(v) => v, .None => return .None }
+        let lo: u32 = match hex_value(std.text.byte(text, i + 1)) { .Some(v) => v, .None => return .None }
+        bytes.push(((hi << 4) | lo).to_u8())
+        i += 2
+    }
+    let decoded: Result<str, std.Malformed> = try std.text.from_utf8(bytes)
+    match decoded {
+        .Ok(value) => .Some(value)
+        .Err(_) => .None
+    }
+}
+
+priv fn identity_document(text: str) -> str {
+    if text.is_empty() { "-" } else { desk_hex_text(text) }
+}
+
+priv fn identity_text(text: str) -> Option<str> {
+    if text == "-" { .Some("") } else { desk_unhex_text(text) }
+}
+
+priv fn parse_dec(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let byte = std.text.byte(text, i)
+        if byte < 48 || byte > 57 { return .None }
+        if value > 1_844_674_407_370_955_161 { return .None }
+        value = value * 10 + (byte - 48).to_u64()
+    }
+    .Some(value)
+}
+
+priv fn push_key(mut parts: Vec<str>, key: MessageKey) {
+    parts.push(identity_document(key.provider_id.value.clone()))
+    parts.push(identity_document(key.account_id.value.clone()))
+    parts.push(identity_document(key.message_id.value.clone()))
+}
+
+priv fn push_command(mut parts: Vec<str>, command: DeskCommand) {
+    match command {
+        .Approve(key) => { parts.push("approve".clone()); push_key(mut parts, key) }
+        .Reject { key, reason } => {
+            parts.push("reject".clone())
+            push_key(mut parts, key)
+            parts.push(identity_document(reason))
+        }
+        .Block(key) => { parts.push("block".clone()); push_key(mut parts, key) }
+        .Unblock { provider_id, account_id, author_id } => {
+            parts.push("unblock".clone())
+            parts.push(identity_document(provider_id.value))
+            parts.push(identity_document(account_id.value))
+            parts.push(identity_document(author_id.value))
+        }
+        .Hide(key) => { parts.push("hide".clone()); push_key(mut parts, key) }
+        .Unhide(key) => { parts.push("unhide".clone()); push_key(mut parts, key) }
+        .Feature(key) => { parts.push("feature".clone()); push_key(mut parts, key) }
+        .ClearOnAir => parts.push("clear-on-air".clone()),
+        .AddToRotation(key) => { parts.push("add-rotation".clone()); push_key(mut parts, key) }
+        .RemoveFromRotation(key) => { parts.push("remove-rotation".clone()); push_key(mut parts, key) }
+        .SetRole { operator, role } => {
+            parts.push("set-role".clone())
+            parts.push(identity_document(operator.value))
+            parts.push(Role.token(role).clone())
+        }
+        .RemoveOperator(operator) => {
+            parts.push("remove-operator".clone())
+            parts.push(identity_document(operator.value))
+        }
+    }
+}
+
+priv fn push_social_error(mut parts: Vec<str>, error: SocialError) {
+    match error {
+        .QueueFull { capacity } => {
+            parts.push("queue-full".clone())
+            parts.push("${capacity}")
+        }
+        .MessageNotFound(key) => {
+            parts.push("message-not-found".clone())
+            push_key(mut parts, key)
+        }
+        .MessageNotPending(key) => {
+            parts.push("message-not-pending".clone())
+            push_key(mut parts, key)
+        }
+    }
+}
+
+priv fn push_desk_error(mut parts: Vec<str>, error: DeskError) {
+    match error {
+        .UnknownOperator(operator) => {
+            parts.push("unknown-operator".clone())
+            parts.push(identity_document(operator.value))
+        }
+        .PermissionDenied { operator, role, required } => {
+            parts.push("permission-denied".clone())
+            parts.push(identity_document(operator.value))
+            parts.push(Role.token(role).clone())
+            parts.push(Role.token(required).clone())
+        }
+        .Social(social) => {
+            parts.push("social".clone())
+            push_social_error(mut parts, social)
+        }
+        .NotApproved(key) => { parts.push("not-approved".clone()); push_key(mut parts, key) }
+        .Hidden(key) => { parts.push("hidden".clone()); push_key(mut parts, key) }
+        .NotHidden(key) => { parts.push("not-hidden".clone()); push_key(mut parts, key) }
+        .AlreadyInRotation(key) => { parts.push("already-in-rotation".clone()); push_key(mut parts, key) }
+        .NotInRotation(key) => { parts.push("not-in-rotation".clone()); push_key(mut parts, key) }
+        .RotationFull { capacity } => {
+            parts.push("rotation-full".clone())
+            parts.push("${capacity}")
+        }
+        .AuthorNotBlocked => parts.push("author-not-blocked".clone()),
+        .OperatorLimit { capacity } => {
+            parts.push("operator-limit".clone())
+            parts.push("${capacity}")
+        }
+        .LastAdmin(operator) => {
+            parts.push("last-admin".clone())
+            parts.push(identity_document(operator.value))
+        }
+        .ClockRegression { last, now } => {
+            parts.push("clock-regression".clone())
+            parts.push("${last.ms}")
+            parts.push("${now.ms}")
+        }
+    }
+}
+
+priv fn audit_entry_document(entry: AuditEntry) -> str {
+    let parts: Vec<str> = Vec.new()
+    parts.push("${entry.sequence}")
+    parts.push("${entry.at.ms}")
+    match entry.actor {
+        .System => parts.push("system".clone())
+        .Operator(operator) => {
+            parts.push("operator".clone())
+            parts.push(identity_document(operator.value))
+        }
+    }
+    match entry.action {
+        .RotationAdvanced(key) => {
+            parts.push("rotation-advanced".clone())
+            push_key(mut parts, key)
+        }
+        .Command(command) => {
+            parts.push("command".clone())
+            push_command(mut parts, command)
+        }
+    }
+    match entry.result {
+        .Applied => parts.push("applied".clone()),
+        .Denied(error) => {
+            parts.push("denied".clone())
+            push_desk_error(mut parts, error)
+        }
+        .Failed(error) => {
+            parts.push("failed".clone())
+            push_desk_error(mut parts, error)
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn message_document(message: SocialMessage) -> str {
+    let parts: Vec<str> = Vec.new()
+    push_key(mut parts, message.key.clone())
+    parts.push(identity_document(message.author_id.value))
+    parts.push(identity_document(message.author_name))
+    match message.author_handle {
+        .Some(handle) => parts.push(identity_document(handle))
+        .None => parts.push("none".clone())
+    }
+    parts.push(identity_document(message.body))
+    parts.push("${message.created_at.ms}")
+    parts.push("${message.ingested_at.ms}")
+    match message.expires_at {
+        .Some(expires) => parts.push("${expires.ms}")
+        .None => parts.push("none".clone())
+    }
+    match message.moderation {
+        .Pending => parts.push("pending".clone()),
+        .Approved => parts.push("approved".clone()),
+        .Rejected { reason } => {
+            parts.push("rejected".clone())
+            parts.push(identity_document(reason))
+        }
+        .Blocked => parts.push("blocked".clone()),
+        .Expired => parts.push("expired".clone()),
+    }
+    parts.push("${message.flags.len()}")
+    for flag in message.flags {
+        match flag {
+            .Profanity(text) => {
+                parts.push("profanity".clone())
+                parts.push(identity_document(text))
+            }
+            .Redacted(text) => {
+                parts.push("redacted".clone())
+                parts.push(identity_document(text))
+            }
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+/// Encodes the desk's config, operators, messages, hidden, rotation, on-air,
+/// and audit state as canonical text.
+pub fn ModerationDesk.to_document(desk: ModerationDesk) -> str {
+    let out = "freemix-social-desk 4\n"
+    let config = desk.config
+    out.push("config ${config.audit_capacity} ${config.rotation_capacity} ${config.max_operators} ${config.rotation_dwell}\n")
+    let operator_ids: Vec<OperatorId> = Vec.new()
+    for key in desk.operators.keys_view() { operator_ids.push(key.clone()) }
+    operator_ids.sort_by { (a: OperatorId, b: OperatorId) -> std.Ordering => std.text.cmp(a.value, b.value) }
+    for operator in operator_ids {
+        match desk.operators.lookup(operator.clone()) {
+            .Some(role) => out.push("operator ${desk_hex_text(operator.value)} ${Role.token(role)}\n")
+            .None => {}
+        }
+    }
+    out.push("sequence ${desk.next_sequence}\n")
+    out.push("rotation-cursor ${desk.rotation_cursor}\n")
+    out.push("evicted ${desk.evicted_audit_entries}\n")
+    out.push("last ${desk.last_time.ms}\n")
+    let hidden_keys = desk.hidden()
+    for key in hidden_keys {
+        let parts: Vec<str> = Vec.new()
+        parts.push("hidden".clone())
+        push_key(mut parts, key)
+        out.push("${std.text.join(parts, " ")}\n")
+    }
+    for key in desk.rotation {
+        let parts: Vec<str> = Vec.new()
+        parts.push("rotation".clone())
+        push_key(mut parts, key.clone())
+        out.push("${std.text.join(parts, " ")}\n")
+    }
+    match desk.on_air {
+        .None => {}
+        .Some(on_air) => {
+            let parts: Vec<str> = Vec.new()
+            parts.push("on-air".clone())
+            push_key(mut parts, on_air.key.clone())
+            parts.push("${on_air.since.ms}")
+            parts.push(OnAirSource.token(on_air.source).clone())
+            parts.push("${desk.on_air_generation}")
+            out.push("${std.text.join(parts, " ")}\n")
+        }
+    }
+    for entry in desk.audit {
+        out.push("audit ${audit_entry_document(entry)}\n")
+    }
+    for key in desk.social.message_order {
+        match desk.social.messages.lookup(key.clone()) {
+            .Some(message) => out.push("message ${message_document(message)}\n")
+            .None => {}
+        }
+    }
+    let blocked: Vec<BlockedAuthor> = Vec.new()
+    for author in desk.social.blocked_authors.items_view() {
+        blocked.push(author.clone())
+    }
+    blocked.sort_by { (a: BlockedAuthor, b: BlockedAuthor) -> std.Ordering =>
+        let p = std.text.cmp(a.provider_id.value, b.provider_id.value)
+        if p != .Equal { p } else {
+            let acc = std.text.cmp(a.account_id.value, b.account_id.value)
+            if acc != .Equal { acc } else { std.text.cmp(a.author_id.value, b.author_id.value) }
+        }
+    }
+    for author in blocked {
+        out.push("blocked-author ${identity_document(author.provider_id.value)} ${identity_document(author.account_id.value)} ${identity_document(author.author_id.value)}\n")
+    }
+    out
+}
+
+priv struct DocTokens {
+    pub parts: Vec<str>
+    pub at: u64
+}
+
+priv fn DocTokens.new(rest: str) -> DocTokens {
+    DocTokens { parts: rest.split(" "), at: 0 }
+}
+
+priv fn DocTokens.take(mut tokens: DocTokens) -> Option<str> {
+    if tokens.at >= tokens.parts.len() {
+        .None
+    } else {
+        let value = tokens.parts[tokens.at].clone()
+        tokens.at += 1
+        .Some(value)
+    }
+}
+
+priv fn DocTokens.done(tokens: DocTokens) -> bool {
+    tokens.at == tokens.parts.len()
+}
+
+priv fn take_audit(mut tokens: DocTokens) -> str fails { DeskDocumentError } {
+    match tokens.take() {
+        .Some(value) => value
+        .None => fail DeskDocumentError.Audit
+    }
+}
+
+priv fn take_message(mut tokens: DocTokens) -> str fails { DeskDocumentError } {
+    match tokens.take() {
+        .Some(value) => value
+        .None => fail DeskDocumentError.Message
+    }
+}
+
+priv fn audit_identity(mut tokens: DocTokens) -> str fails { DeskDocumentError } {
+    let token = take_audit(mut tokens)?
+    match identity_text(token) {
+        .Some(value) => value
+        .None => fail DeskDocumentError.Audit
+    }
+}
+
+priv fn message_identity(mut tokens: DocTokens) -> str fails { DeskDocumentError } {
+    let token = take_message(mut tokens)?
+    match identity_text(token) {
+        .Some(value) => value
+        .None => fail DeskDocumentError.Message
+    }
+}
+
+priv fn audit_u64(mut tokens: DocTokens) -> u64 fails { DeskDocumentError } {
+    let token = take_audit(mut tokens)?
+    match parse_dec(token) {
+        .Some(value) => value
+        .None => fail DeskDocumentError.Audit
+    }
+}
+
+priv fn message_u64(mut tokens: DocTokens) -> u64 fails { DeskDocumentError } {
+    let token = take_message(mut tokens)?
+    match parse_dec(token) {
+        .Some(value) => value
+        .None => fail DeskDocumentError.Message
+    }
+}
+
+priv fn audit_key(mut tokens: DocTokens) -> MessageKey fails { DeskDocumentError } {
+    let provider = audit_identity(mut tokens)?
+    let account = audit_identity(mut tokens)?
+    let message = audit_identity(mut tokens)?
+    MessageKey.new(ProviderId.new(provider), AccountId.new(account), MessageId.new(message))
+}
+
+priv fn message_key_parse(mut tokens: DocTokens) -> MessageKey fails { DeskDocumentError } {
+    let provider = message_identity(mut tokens)?
+    let account = message_identity(mut tokens)?
+    let message = message_identity(mut tokens)?
+    MessageKey.new(ProviderId.new(provider), AccountId.new(account), MessageId.new(message))
+}
+
+priv fn audit_role(mut tokens: DocTokens) -> Role fails { DeskDocumentError } {
+    let token = take_audit(mut tokens)?
+    match Role.from_token(token) {
+        .Some(role) => role
+        .None => fail DeskDocumentError.Audit
+    }
+}
+
+priv fn parse_social_error(mut tokens: DocTokens) -> SocialError fails { DeskDocumentError } {
+    let tag = take_audit(mut tokens)?
+    if tag == "queue-full" {
+        return SocialError.QueueFull { capacity: audit_u64(mut tokens)? }
+    }
+    if tag == "message-not-found" {
+        return SocialError.MessageNotFound(audit_key(mut tokens)?)
+    }
+    if tag == "message-not-pending" {
+        return SocialError.MessageNotPending(audit_key(mut tokens)?)
+    }
+    fail DeskDocumentError.Audit
+}
+
+priv fn parse_desk_error(mut tokens: DocTokens) -> DeskError fails { DeskDocumentError } {
+    let tag = take_audit(mut tokens)?
+    if tag == "unknown-operator" {
+        return DeskError.UnknownOperator(OperatorId.new(audit_identity(mut tokens)?))
+    }
+    if tag == "permission-denied" {
+        let operator = OperatorId.new(audit_identity(mut tokens)?)
+        let role = audit_role(mut tokens)?
+        let required = audit_role(mut tokens)?
+        return DeskError.PermissionDenied { operator, role, required }
+    }
+    if tag == "social" {
+        return DeskError.Social(parse_social_error(mut tokens)?)
+    }
+    if tag == "not-approved" { return DeskError.NotApproved(audit_key(mut tokens)?) }
+    if tag == "hidden" { return DeskError.Hidden(audit_key(mut tokens)?) }
+    if tag == "not-hidden" { return DeskError.NotHidden(audit_key(mut tokens)?) }
+    if tag == "already-in-rotation" { return DeskError.AlreadyInRotation(audit_key(mut tokens)?) }
+    if tag == "not-in-rotation" { return DeskError.NotInRotation(audit_key(mut tokens)?) }
+    if tag == "rotation-full" { return DeskError.RotationFull { capacity: audit_u64(mut tokens)? } }
+    if tag == "author-not-blocked" { return DeskError.AuthorNotBlocked }
+    if tag == "operator-limit" { return DeskError.OperatorLimit { capacity: audit_u64(mut tokens)? } }
+    if tag == "last-admin" { return DeskError.LastAdmin(OperatorId.new(audit_identity(mut tokens)?)) }
+    if tag == "clock-regression" {
+        let last = Timestamp.new(audit_u64(mut tokens)?)
+        let now = Timestamp.new(audit_u64(mut tokens)?)
+        return DeskError.ClockRegression { last, now }
+    }
+    fail DeskDocumentError.Audit
+}
+
+priv fn parse_command(mut tokens: DocTokens) -> DeskCommand fails { DeskDocumentError } {
+    let tag = take_audit(mut tokens)?
+    if tag == "approve" { return DeskCommand.Approve(audit_key(mut tokens)?) }
+    if tag == "reject" {
+        let key = audit_key(mut tokens)?
+        let reason = audit_identity(mut tokens)?
+        return DeskCommand.Reject { key, reason }
+    }
+    if tag == "block" { return DeskCommand.Block(audit_key(mut tokens)?) }
+    if tag == "unblock" {
+        let provider_id = ProviderId.new(audit_identity(mut tokens)?)
+        let account_id = AccountId.new(audit_identity(mut tokens)?)
+        let author_id = AuthorId.new(audit_identity(mut tokens)?)
+        return DeskCommand.Unblock { provider_id, account_id, author_id }
+    }
+    if tag == "hide" { return DeskCommand.Hide(audit_key(mut tokens)?) }
+    if tag == "unhide" { return DeskCommand.Unhide(audit_key(mut tokens)?) }
+    if tag == "feature" { return DeskCommand.Feature(audit_key(mut tokens)?) }
+    if tag == "clear-on-air" { return DeskCommand.ClearOnAir }
+    if tag == "add-rotation" { return DeskCommand.AddToRotation(audit_key(mut tokens)?) }
+    if tag == "remove-rotation" { return DeskCommand.RemoveFromRotation(audit_key(mut tokens)?) }
+    if tag == "set-role" {
+        let operator = OperatorId.new(audit_identity(mut tokens)?)
+        let role = audit_role(mut tokens)?
+        return DeskCommand.SetRole { operator, role }
+    }
+    if tag == "remove-operator" {
+        return DeskCommand.RemoveOperator(OperatorId.new(audit_identity(mut tokens)?))
+    }
+    fail DeskDocumentError.Audit
+}
+
+priv fn parse_audit_entry(line: str) -> AuditEntry fails { DeskDocumentError } {
+    if !std.text.starts_with(line, "audit ") { fail DeskDocumentError.Audit }
+    let rest = line[6..].clone()
+    let tokens = DocTokens.new(rest)
+    let sequence = audit_u64(mut tokens)?
+    let at = Timestamp.new(audit_u64(mut tokens)?)
+    let actor_tag = take_audit(mut tokens)?
+    let actor: Actor = if actor_tag == "system" {
+        .System
+    } else if actor_tag == "operator" {
+        .Operator(OperatorId.new(audit_identity(mut tokens)?))
+    } else {
+        fail DeskDocumentError.Audit
+    }
+    let action_tag = take_audit(mut tokens)?
+    let action: AuditAction = if action_tag == "rotation-advanced" {
+        .RotationAdvanced(audit_key(mut tokens)?)
+    } else if action_tag == "command" {
+        .Command(parse_command(mut tokens)?)
+    } else {
+        fail DeskDocumentError.Audit
+    }
+    let result_tag = take_audit(mut tokens)?
+    let result: AuditResult = if result_tag == "applied" {
+        .Applied
+    } else if result_tag == "denied" {
+        .Denied(parse_desk_error(mut tokens)?)
+    } else if result_tag == "failed" {
+        .Failed(parse_desk_error(mut tokens)?)
+    } else {
+        fail DeskDocumentError.Audit
+    }
+    if !tokens.done() { fail DeskDocumentError.Audit }
+    AuditEntry { sequence, at, actor, action, result }
+}
+
+priv fn parse_message(line: str) -> SocialMessage fails { DeskDocumentError } {
+    if !std.text.starts_with(line, "message ") { fail DeskDocumentError.Message }
+    let rest = line[8..].clone()
+    let tokens = DocTokens.new(rest)
+    let key = message_key_parse(mut tokens)?
+    let author_id = AuthorId.new(message_identity(mut tokens)?)
+    let author_name = message_identity(mut tokens)?
+    let handle_token = take_message(mut tokens)?
+    let author_handle: Option<str> = if handle_token == "none" {
+        .None
+    } else {
+        .Some(match identity_text(handle_token) {
+            .Some(value) => value
+            .None => fail DeskDocumentError.Message
+        })
+    }
+    let body = message_identity(mut tokens)?
+    let created_at = Timestamp.new(message_u64(mut tokens)?)
+    let ingested_at = Timestamp.new(message_u64(mut tokens)?)
+    let expires_token = take_message(mut tokens)?
+    let expires_at: Option<Timestamp> = if expires_token == "none" {
+        .None
+    } else {
+        .Some(Timestamp.new(match parse_dec(expires_token) {
+            .Some(value) => value
+            .None => fail DeskDocumentError.Message
+        }))
+    }
+    let moderation_tag = take_message(mut tokens)?
+    let moderation: ModerationState = if moderation_tag == "pending" {
+        .Pending
+    } else if moderation_tag == "approved" {
+        .Approved
+    } else if moderation_tag == "rejected" {
+        .Rejected { reason: message_identity(mut tokens)? }
+    } else if moderation_tag == "blocked" {
+        .Blocked
+    } else if moderation_tag == "expired" {
+        .Expired
+    } else {
+        fail DeskDocumentError.Message
+    }
+    let flag_count = message_u64(mut tokens)?
+    if flag_count > DESK_DOCUMENT_MAX_FLAGS { fail DeskDocumentError.Message }
+    let flags: Vec<ModerationFlag> = Vec.new()
+    let f: u64 = 0
+    while f < flag_count {
+        let flag_tag = take_message(mut tokens)?
+        if flag_tag == "profanity" {
+            flags.push(ModerationFlag.Profanity(message_identity(mut tokens)?))
+        } else if flag_tag == "redacted" {
+            flags.push(ModerationFlag.Redacted(message_identity(mut tokens)?))
+        } else {
+            fail DeskDocumentError.Message
+        }
+        f += 1
+    }
+    if !tokens.done() { fail DeskDocumentError.Message }
+    SocialMessage {
+        key,
+        author_id,
+        author_name,
+        author_handle,
+        body,
+        created_at,
+        ingested_at,
+        expires_at,
+        moderation,
+        flags,
+    }
+}
+
+priv fn parse_blocked_author(line: str) -> BlockedAuthor fails { DeskDocumentError } {
+    if !std.text.starts_with(line, "blocked-author ") { fail DeskDocumentError.Message }
+    let rest = line[15..].clone()
+    let parts = rest.split(" ")
+    if parts.len() != 3 { fail DeskDocumentError.Message }
+    let provider = match identity_text(parts[0].clone()) { .Some(v) => v, .None => fail DeskDocumentError.Message }
+    let account = match identity_text(parts[1].clone()) { .Some(v) => v, .None => fail DeskDocumentError.Message }
+    let author = match identity_text(parts[2].clone()) { .Some(v) => v, .None => fail DeskDocumentError.Message }
+    BlockedAuthor {
+        provider_id: ProviderId.new(provider),
+        account_id: AccountId.new(account),
+        author_id: AuthorId.new(author),
+    }
+}
+
+priv fn parse_key_triple(line: str, prefix: str) -> MessageKey fails { DeskDocumentError } {
+    if !std.text.starts_with(line, prefix) { fail DeskDocumentError.State }
+    let rest = line[prefix.len()..].clone()
+    let parts = rest.split(" ")
+    if parts.len() != 3 { fail DeskDocumentError.State }
+    let provider = match identity_text(parts[0].clone()) { .Some(v) => v, .None => fail DeskDocumentError.State }
+    let account = match identity_text(parts[1].clone()) { .Some(v) => v, .None => fail DeskDocumentError.State }
+    let message = match identity_text(parts[2].clone()) { .Some(v) => v, .None => fail DeskDocumentError.State }
+    MessageKey.new(ProviderId.new(provider), AccountId.new(account), MessageId.new(message))
+}
+
+/// Restores a desk from a strict canonical document over social.
+pub fn ModerationDesk.from_document(
+    document: str,
+    social: SocialAggregator,
+) -> ModerationDesk fails { DeskDocumentError } {
+    let lines = document.lines()
+    if lines.len() == 0 { fail DeskDocumentError.Header }
+    if lines[0] != "freemix-social-desk 4" { fail DeskDocumentError.Header }
+    if lines.len() < 2 { fail DeskDocumentError.Config }
+    let config_parts = lines[1].split(" ")
+    if config_parts.len() != 5 || config_parts[0] != "config" { fail DeskDocumentError.Config }
+    let audit_cap = match parse_dec(config_parts[1].clone()) { .Some(v) => v, .None => fail DeskDocumentError.Config }
+    let rotation_cap = match parse_dec(config_parts[2].clone()) { .Some(v) => v, .None => fail DeskDocumentError.Config }
+    let max_ops = match parse_dec(config_parts[3].clone()) { .Some(v) => v, .None => fail DeskDocumentError.Config }
+    let dwell = match parse_dec(config_parts[4].clone()) { .Some(v) => v, .None => fail DeskDocumentError.Config }
+    if audit_cap == 0 || rotation_cap == 0 || max_ops == 0 { fail DeskDocumentError.ZeroCapacity }
+    if dwell == 0 { fail DeskDocumentError.ZeroDwell }
+    let config = DeskConfig {
+        audit_capacity: audit_cap,
+        rotation_capacity: rotation_cap,
+        max_operators: max_ops,
+        rotation_dwell: dwell,
+    }
+
+    let index: u64 = 2
+    let operators: Map<OperatorId, Role> = Map.new()
+    let previous_id = ""
+    let have_previous = false
+    while index < lines.len() && std.text.starts_with(lines[index], "operator ") {
+        if !std.text.starts_with(lines[index], "operator ") { fail DeskDocumentError.Operator }
+        let rest = lines[index][9..].clone()
+        let parts = rest.split(" ")
+        if parts.len() != 2 { fail DeskDocumentError.Operator }
+        let id_text = match desk_unhex_text(parts[0].clone()) { .Some(v) => v, .None => fail DeskDocumentError.Operator }
+        if have_previous {
+            if id_text == previous_id { fail DeskDocumentError.DuplicateOperator }
+            if std.text.cmp(id_text, previous_id) == .Less { fail DeskDocumentError.Order }
+        }
+        previous_id = id_text.clone()
+        have_previous = true
+        let role = match Role.from_token(parts[1].clone()) { .Some(v) => v, .None => fail DeskDocumentError.Operator }
+        operators.insert(OperatorId.new(id_text), role)
+        index += 1
+    }
+    if operators.len() == 0 { fail DeskDocumentError.Operator }
+    if operators.len() > config.max_operators { fail DeskDocumentError.TooManyOperators }
+    let admin_count: u64 = 0
+    for key in operators.keys_view() {
+        match operators.lookup(key.clone()) {
+            .Some(role) => if role == Role.Admin { admin_count += 1 }
+            .None => {}
+        }
+    }
+    if admin_count == 0 { fail DeskDocumentError.NoAdmin }
+
+    if index >= lines.len() { fail DeskDocumentError.State }
+    let next_sequence = parse_state_u64(lines[index].clone(), "sequence")?
+    if next_sequence == 0 { fail DeskDocumentError.Sequence }
+    index += 1
+    if index >= lines.len() { fail DeskDocumentError.State }
+    let rotation_cursor = parse_state_u64(lines[index].clone(), "rotation-cursor")?
+    if rotation_cursor > 1_844_674_407_370_955_161 { fail DeskDocumentError.State }
+    index += 1
+    if index >= lines.len() { fail DeskDocumentError.State }
+    let evicted = parse_state_u64(lines[index].clone(), "evicted")?
+    index += 1
+    if index >= lines.len() { fail DeskDocumentError.State }
+    let last_time = Timestamp.new(parse_state_u64(lines[index].clone(), "last")?)
+    index += 1
+
+    let hidden: Set<MessageKey> = Set.new()
+    let previous_hidden: Option<MessageKey> = .None
+    while index < lines.len() && std.text.starts_with(lines[index], "hidden ") {
+        let key = parse_key_triple(lines[index].clone(), "hidden ")?
+        match previous_hidden {
+            .Some(previous) => {
+                if key == previous { fail DeskDocumentError.DuplicateKey }
+                if MessageKey.compare(key.clone(), previous) == .Less { fail DeskDocumentError.HiddenOrder }
+            }
+            .None => {}
+        }
+        previous_hidden = .Some(key.clone())
+        hidden.insert(key)
+        if hidden.len() > DESK_DOCUMENT_MAX_HIDDEN { fail DeskDocumentError.TooManyHidden }
+        index += 1
+    }
+
+    let rotation: Vec<MessageKey> = Vec.new()
+    let rotation_keys: Set<MessageKey> = Set.new()
+    while index < lines.len() && std.text.starts_with(lines[index], "rotation ") {
+        let key = parse_key_triple(lines[index].clone(), "rotation ")?
+        if hidden.contains(key.clone()) { fail DeskDocumentError.OnAir }
+        if !rotation_keys.insert(key.clone()) { fail DeskDocumentError.DuplicateKey }
+        rotation.push(key)
+        if rotation.len() > config.rotation_capacity { fail DeskDocumentError.TooManyRotation }
+        index += 1
+    }
+    if rotation.is_empty() {
+        if rotation_cursor != 0 { fail DeskDocumentError.RotationCursor }
+    } else if rotation_cursor >= rotation.len() {
+        fail DeskDocumentError.RotationCursor
+    }
+
+    let on_air: Option<OnAir> = .None
+    let on_air_generation: u64 = 0
+    if index < lines.len() && std.text.starts_with(lines[index], "on-air ") {
+        if !std.text.starts_with(lines[index], "on-air ") { fail DeskDocumentError.State }
+        let rest = lines[index][7..].clone()
+        let parts = rest.split(" ")
+        if parts.len() != 6 { fail DeskDocumentError.OnAir }
+        let key = MessageKey.new(
+            ProviderId.new(match identity_text(parts[0].clone()) { .Some(v) => v, .None => fail DeskDocumentError.OnAir }),
+            AccountId.new(match identity_text(parts[1].clone()) { .Some(v) => v, .None => fail DeskDocumentError.OnAir }),
+            MessageId.new(match identity_text(parts[2].clone()) { .Some(v) => v, .None => fail DeskDocumentError.OnAir }),
+        )
+        let since_ms = match parse_dec(parts[3].clone()) { .Some(v) => v, .None => fail DeskDocumentError.OnAir }
+        if since_ms > last_time.ms { fail DeskDocumentError.OnAir }
+        let source = match OnAirSource.from_token(parts[4].clone()) { .Some(v) => v, .None => fail DeskDocumentError.OnAir }
+        let generation = match parse_dec(parts[5].clone()) { .Some(v) => v, .None => fail DeskDocumentError.OnAir }
+        if generation == 0 { fail DeskDocumentError.OnAir }
+        if hidden.contains(key.clone()) { fail DeskDocumentError.OnAir }
+        if source == .Rotation && !rotation_keys.contains(key.clone()) { fail DeskDocumentError.OnAir }
+        on_air = .Some(OnAir { key, since: Timestamp.new(since_ms), source })
+        on_air_generation = generation
+        index += 1
+    }
+
+    let audit: Vec<AuditEntry> = Vec.new()
+    let previous_sequence: u64 = 0
+    let previous_at = Timestamp.new(0)
+    while index < lines.len() && std.text.starts_with(lines[index], "audit ") {
+        let entry = parse_audit_entry(lines[index].clone())?
+        if entry.sequence == 0 || entry.sequence >= next_sequence
+            || entry.sequence <= previous_sequence
+            || entry.at.ms < previous_at.ms
+            || entry.at.ms > last_time.ms
+            || audit.len() >= config.audit_capacity
+        {
+            fail DeskDocumentError.Audit
+        }
+        previous_sequence = entry.sequence
+        previous_at = entry.at
+        audit.push(entry)
+        index += 1
+    }
+
+    let messages: Map<MessageKey, SocialMessage> = Map.new()
+    let message_order: Vec<MessageKey> = Vec.new()
+    let pending: Vec<MessageKey> = Vec.new()
+    while index < lines.len() && std.text.starts_with(lines[index], "message ") {
+        let message = parse_message(lines[index].clone())?
+        if messages.contains(message.key.clone()) { fail DeskDocumentError.DuplicateKey }
+        if message.ingested_at.ms > last_time.ms { fail DeskDocumentError.Message }
+        if message.moderation is .Pending {
+            if pending.len() >= social.queue_capacity { fail DeskDocumentError.Message }
+            pending.push(message.key.clone())
+        }
+        message_order.push(message.key.clone())
+        messages.insert(message.key.clone(), message)
+        if messages.len() > DESK_DOCUMENT_MAX_MESSAGES { fail DeskDocumentError.Message }
+        index += 1
+    }
+
+    let blocked_authors: Set<BlockedAuthor> = Set.new()
+    while index < lines.len() && std.text.starts_with(lines[index], "blocked-author ") {
+        let author = parse_blocked_author(lines[index].clone())?
+        if !blocked_authors.insert(author) { fail DeskDocumentError.Message }
+        index += 1
+    }
+    if index < lines.len() { fail DeskDocumentError.State }
+
+    for key in hidden.items_view() {
+        let message = match messages.lookup(key.clone()) {
+            .Some(value) => value
+            .None => fail DeskDocumentError.Message
+        }
+        if !(message.moderation is .Approved) { fail DeskDocumentError.Message }
+    }
+    for key in rotation {
+        let message = match messages.lookup(key.clone()) {
+            .Some(value) => value
+            .None => fail DeskDocumentError.Message
+        }
+        if !(message.moderation is .Approved) { fail DeskDocumentError.Message }
+    }
+    match on_air {
+        .Some(on_air_value) => {
+            let message = match messages.lookup(on_air_value.key.clone()) {
+                .Some(value) => value
+                .None => fail DeskDocumentError.Message
+            }
+            if !(message.moderation is .Approved) { fail DeskDocumentError.Message }
+        }
+        .None => {}
+    }
+
+    let social_copy = social.clone()
+    social_copy.messages = messages
+    social_copy.message_order = message_order
+    social_copy.pending = pending
+    social_copy.blocked_authors = blocked_authors
+    ModerationDesk {
+        social: social_copy,
+        config,
+        operators,
+        hidden,
+        rotation,
+        rotation_cursor,
+        on_air,
+        on_air_generation,
+        audit,
+        next_sequence,
+        evicted_audit_entries: evicted,
+        last_time,
+    }
+}
+
+priv fn parse_state_u64(line: str, name: str) -> u64 fails { DeskDocumentError } {
+    let parts = line.split(" ")
+    if parts.len() != 2 || parts[0] != name { fail DeskDocumentError.State }
+    match parse_dec(parts[1].clone()) {
+        .Some(value) => value
+        .None => fail DeskDocumentError.State
+    }
+}

@@ -1,0 +1,450 @@
+/// Direct, uncached reference evaluation of every grading stage, ported from
+/// `fm-grade/src/reference.rs`. Stage functions are exposed individually so
+/// callers and tests can compare against the compiled path.
+namespace freemix.color
+
+pub const WHITE_BALANCE_STOPS_PER_UNIT: f32 = 0.5
+pub const WHEEL_CR_TO_R: f32 = 1.5748
+pub const WHEEL_CB_TO_G: f32 = -0.1873
+pub const WHEEL_CR_TO_G: f32 = -0.4681
+pub const WHEEL_CB_TO_B: f32 = 1.8556
+pub const LIFT_MASTER_SCALE: f32 = 0.25
+pub const LIFT_CHROMA_SCALE: f32 = 0.10
+pub const GAIN_CHROMA_SCALE: f32 = 0.25
+pub const GAMMA_CHROMA_SCALE: f32 = 0.25
+pub const OFFSET_MASTER_SCALE: f32 = 0.25
+pub const OFFSET_CHROMA_SCALE: f32 = 0.10
+pub const HUE_SHIFT_TURNS_PER_UNIT: f32 = 0.5
+
+const GRADE_PER_MILLE: f32 = 1000.0
+const GRADE_BASIS_POINTS: f32 = 10_000.0
+
+/// Precomputed wheel channel coefficients.
+@derive(Copy, Eq, Show)
+pub struct WheelCoeffs {
+    pub lift: [f32; 3]
+    pub gain: [f32; 3]
+    pub gamma: [f32; 3]
+    pub offset: [f32; 3]
+}
+
+/// Compiled monotone curves for master plus red/green/blue channels.
+@derive(Eq)
+pub struct CompiledRgbCurves {
+    pub master: Option<MonotoneCubic>
+    pub red: Option<MonotoneCubic>
+    pub green: Option<MonotoneCubic>
+    pub blue: Option<MonotoneCubic>
+}
+
+/// Compiled periodic hue curves and monotone luma curve.
+@derive(Eq)
+pub struct CompiledHue {
+    pub hue_vs_hue: Option<PeriodicCatmullRom>
+    pub hue_vs_saturation: Option<PeriodicCatmullRom>
+    pub luma_vs_saturation: Option<MonotoneCubic>
+}
+
+/// Precompute white-balance and exposure linear gains; `None` when neutral.
+pub fn prepare_white_balance(wb: WhiteBalance, exposure_millistops: i16) -> Option<[f32; 3]> {
+    if wb.is_neutral() && exposure_millistops == 0 { return Option.None }
+    let temperature = wb.temperature.to_f32() / GRADE_PER_MILLE
+    let tint = wb.tint.to_f32() / GRADE_PER_MILLE
+    let raw = [
+        std.f32.exp2(WHITE_BALANCE_STOPS_PER_UNIT * temperature),
+        std.f32.exp2(-WHITE_BALANCE_STOPS_PER_UNIT * tint),
+        std.f32.exp2(-WHITE_BALANCE_STOPS_PER_UNIT * temperature)
+    ]
+    let normalization = grade_luma(color.Rgb.new(raw[0], raw[1], raw[2]))
+    let exposure = std.f32.exp2(exposure_millistops.to_f32() / GRADE_PER_MILLE)
+    Option.Some([
+        raw[0] / normalization * exposure,
+        raw[1] / normalization * exposure,
+        raw[2] / normalization * exposure
+    ])
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn apply_gains_rgb(rgb: color.Rgb, gains: [f32; 3]) -> color.Rgb {
+    color.Rgb.new(
+        srgb_oetf(srgb_eotf(rgb.r) * gains[0]),
+        srgb_oetf(srgb_eotf(rgb.g) * gains[1]),
+        srgb_oetf(srgb_eotf(rgb.b) * gains[2]),
+    )
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn wheel_chroma_direction(wheel: Wheel) -> [f32; 3] {
+    let u = wheel.x.to_f32() / GRADE_PER_MILLE
+    let v = wheel.y.to_f32() / GRADE_PER_MILLE
+    [
+        WHEEL_CR_TO_R * v,
+        WHEEL_CB_TO_G * u + WHEEL_CR_TO_G * v,
+        WHEEL_CB_TO_B * u
+    ]
+}
+
+/// Precompute wheel coefficients; `None` when all wheels are neutral.
+pub fn prepare_wheels(wheels: Wheels) -> Option<WheelCoeffs> {
+    if wheels.is_neutral() { return Option.None }
+    let lift_dir = wheel_chroma_direction(wheels.lift)
+    let gain_dir = wheel_chroma_direction(wheels.gain)
+    let gamma_dir = wheel_chroma_direction(wheels.gamma)
+    let offset_dir = wheel_chroma_direction(wheels.offset)
+    let lift_master = wheels.lift.master.to_f32() / GRADE_PER_MILLE
+    let gain_master = std.f32.exp2(wheels.gain.master.to_f32() / GRADE_PER_MILLE)
+    let gamma_master = wheels.gamma.master.to_f32() / GRADE_PER_MILLE
+    let offset_master = wheels.offset.master.to_f32() / GRADE_PER_MILLE
+    Option.Some(WheelCoeffs {
+        lift: [
+            LIFT_MASTER_SCALE * lift_master + LIFT_CHROMA_SCALE * lift_dir[0],
+            LIFT_MASTER_SCALE * lift_master + LIFT_CHROMA_SCALE * lift_dir[1],
+            LIFT_MASTER_SCALE * lift_master + LIFT_CHROMA_SCALE * lift_dir[2]
+        ]
+        gain: [
+            gain_master * (1.0 + GAIN_CHROMA_SCALE * gain_dir[0]),
+            gain_master * (1.0 + GAIN_CHROMA_SCALE * gain_dir[1]),
+            gain_master * (1.0 + GAIN_CHROMA_SCALE * gain_dir[2])
+        ]
+        gamma: [
+            std.f32.exp2(-gamma_master - GAMMA_CHROMA_SCALE * gamma_dir[0]),
+            std.f32.exp2(-gamma_master - GAMMA_CHROMA_SCALE * gamma_dir[1]),
+            std.f32.exp2(-gamma_master - GAMMA_CHROMA_SCALE * gamma_dir[2])
+        ]
+        offset: [
+            OFFSET_MASTER_SCALE * offset_master + OFFSET_CHROMA_SCALE * offset_dir[0],
+            OFFSET_MASTER_SCALE * offset_master + OFFSET_CHROMA_SCALE * offset_dir[1],
+            OFFSET_MASTER_SCALE * offset_master + OFFSET_CHROMA_SCALE * offset_dir[2]
+        ]
+    })
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn apply_wheel_channel(x: f32, lift: f32, gain: f32, gamma: f32, offset: f32) -> f32 {
+    let t = gain * (x + lift * (1.0 - x))
+    let y = if t <= 0.0 { t } else { std.f32.pow(t, gamma) }
+    y + offset
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn apply_wheel_coeffs(rgb: color.Rgb, c: WheelCoeffs) -> color.Rgb {
+    color.Rgb.new(
+        apply_wheel_channel(rgb.r, c.lift[0], c.gain[0], c.gamma[0], c.offset[0]),
+        apply_wheel_channel(rgb.g, c.lift[1], c.gain[1], c.gamma[1], c.offset[1]),
+        apply_wheel_channel(rgb.b, c.lift[2], c.gain[2], c.gamma[2], c.offset[2]),
+    )
+}
+
+/// Precompute contrast slope and pivot; `None` when neutral.
+pub fn prepare_contrast(contrast: Contrast) -> Option<(f32, f32)> {
+    if contrast.is_neutral() { return Option.None }
+    Option.Some((
+        1.0 + contrast.amount.to_f32() / GRADE_PER_MILLE,
+        contrast.pivot_bp.to_f32() / GRADE_BASIS_POINTS,
+    ))
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn apply_contrast_rgb(rgb: color.Rgb, slope: f32, pivot: f32) -> color.Rgb {
+    color.Rgb.new(
+        (rgb.r - pivot) * slope + pivot,
+        (rgb.g - pivot) * slope + pivot,
+        (rgb.b - pivot) * slope + pivot,
+    )
+}
+
+/// Stage 2: white balance and exposure in linear light.
+@budget(max_heap_allocs: 0)
+pub fn white_balance_exposure(rgb: color.Rgb, wb: WhiteBalance, exposure_millistops: i16) -> color.Rgb {
+    match prepare_white_balance(wb, exposure_millistops) {
+        Option.Some(gains) => apply_gains_rgb(rgb, gains)
+        Option.None => rgb
+    }
+}
+
+/// Stage 3: lift, gamma, gain, and offset wheels.
+@budget(max_heap_allocs: 0)
+pub fn wheels_stage(rgb: color.Rgb, wheels: Wheels) -> color.Rgb {
+    match prepare_wheels(wheels) {
+        Option.Some(c) => apply_wheel_coeffs(rgb, c)
+        Option.None => rgb
+    }
+}
+
+/// Stage 4: linear contrast around the pivot.
+@budget(max_heap_allocs: 0)
+pub fn contrast_stage(rgb: color.Rgb, contrast: Contrast) -> color.Rgb {
+    match prepare_contrast(contrast) {
+        Option.Some(c) => apply_contrast_rgb(rgb, c.0, c.1)
+        Option.None => rgb
+    }
+}
+
+/// Stage 5: saturation around BT.709 luma.
+@budget(max_heap_allocs: 0)
+pub fn saturation_stage(rgb: color.Rgb, saturation_permille: u16) -> color.Rgb {
+    if saturation_permille == 1000 { return rgb }
+    let factor = saturation_permille.to_f32() / GRADE_PER_MILLE
+    let y = grade_luma(rgb)
+    color.Rgb.new(
+        y + factor * (rgb.r - y),
+        y + factor * (rgb.g - y),
+        y + factor * (rgb.b - y),
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn eval_monotone(curve: Option<MonotoneCubic>, value: f32) -> f32 {
+    match curve {
+        Option.Some(c) => c.evaluate(value)
+        Option.None => value
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn CompiledRgbCurves.apply(curves: CompiledRgbCurves, rgb: color.Rgb) -> color.Rgb {
+    let r0 = eval_monotone(curves.master, std.f32.clamp(rgb.r, 0.0, 1.0))
+    let g0 = eval_monotone(curves.master, std.f32.clamp(rgb.g, 0.0, 1.0))
+    let b0 = eval_monotone(curves.master, std.f32.clamp(rgb.b, 0.0, 1.0))
+    color.Rgb.new(
+        eval_monotone(curves.red, r0),
+        eval_monotone(curves.green, g0),
+        eval_monotone(curves.blue, b0),
+    )
+}
+
+priv fn compile_single_curve(curve: RgbCurve) -> Option<MonotoneCubic> {
+    if curve.is_identity() { return Option.None }
+    let pts = curve.points.view_of()
+    let knots: Vec<(f32, f32)> = Vec.with_capacity(pts.len())
+    let scale = MAX_CURVE_COORDINATE.to_f32()
+    let i: u64 = 0
+    while i < pts.len() {
+        let p = pts[i]
+        knots.push((p.x.to_f32() / scale, p.y.to_f32() / scale))
+        i += 1
+    }
+    MonotoneCubic.new(knots)
+}
+
+/// Compile all RGB curves; `None` when every curve is the identity.
+pub fn compile_rgb_curves(curves: RgbCurves) -> Option<CompiledRgbCurves> {
+    if curves.is_identity() { return Option.None }
+    Option.Some(CompiledRgbCurves {
+        master: compile_single_curve(curves.master)
+        red: compile_single_curve(curves.red)
+        green: compile_single_curve(curves.green)
+        blue: compile_single_curve(curves.blue)
+    })
+}
+
+/// Stage 6: master then per-channel monotone RGB curves.
+pub fn rgb_curves_stage(rgb: color.Rgb, curves: RgbCurves) -> color.Rgb {
+    match compile_rgb_curves(curves) {
+        Option.Some(c) => c.apply(rgb)
+        Option.None => rgb
+    }
+}
+
+priv fn compile_periodic_hue(curve: HueCurve) -> Option<PeriodicCatmullRom> {
+    if curve.is_identity() { return Option.None }
+    let pts = curve.points.view_of()
+    let knots: Vec<(f32, f32)> = Vec.with_capacity(pts.len())
+    let period = (MAX_HUE_POSITION.to_f32() + 1.0)
+    let i: u64 = 0
+    while i < pts.len() {
+        let p = pts[i]
+        knots.push((
+            p.position.to_f32() / period,
+            p.value.to_f32() / GRADE_PER_MILLE,
+        ))
+        i += 1
+    }
+    PeriodicCatmullRom.new(knots, 1.0)
+}
+
+priv fn compile_luma_hue(curve: HueCurve) -> Option<MonotoneCubic> {
+    if curve.is_identity() { return Option.None }
+    let pts = curve.points.view_of()
+    let knots: Vec<(f32, f32)> = Vec.with_capacity(pts.len())
+    let scale = MAX_LUMA_POSITION.to_f32()
+    let i: u64 = 0
+    while i < pts.len() {
+        let p = pts[i]
+        knots.push((
+            p.position.to_f32() / scale,
+            p.value.to_f32() / GRADE_PER_MILLE,
+        ))
+        i += 1
+    }
+    MonotoneCubic.new(knots)
+}
+
+/// Compile hue-vs-hue, hue-vs-saturation, and luma-vs-saturation curves.
+pub fn compile_hue_curves(curves: HueCurves) -> Option<CompiledHue> {
+    if curves.is_identity() { return Option.None }
+    Option.Some(CompiledHue {
+        hue_vs_hue: compile_periodic_hue(curves.hue_vs_hue)
+        hue_vs_saturation: compile_periodic_hue(curves.hue_vs_saturation)
+        luma_vs_saturation: compile_luma_hue(curves.luma_vs_saturation)
+    })
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn eval_periodic(curve: Option<PeriodicCatmullRom>, value: f32) -> f32 {
+    match curve {
+        Option.Some(c) => c.evaluate(value)
+        Option.None => 0.0
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn eval_luma_tweak(curve: Option<MonotoneCubic>, value: f32) -> f32 {
+    match curve {
+        Option.Some(c) => c.evaluate(value)
+        Option.None => 0.0
+    }
+}
+
+/// Hue in turns `[0, 1)`, saturation, and value; `None` when `S == 0`.
+priv fn rgb_to_hsv(rgb: color.Rgb) -> Option<(f32, f32, f32)> {
+    let r = rgb.r
+    let g = rgb.g
+    let b = rgb.b
+    let maximum = std.f32.max(std.f32.max(r, g), b)
+    let minimum = std.f32.min(std.f32.min(r, g), b)
+    let delta = maximum - minimum
+    if delta <= 0.0 || maximum <= 0.0 { return Option.None }
+    let sector = if maximum == r {
+        std.f32.rem_euclid((g - b) / delta, 6.0)
+    } else if maximum == g {
+        (b - r) / delta + 2.0
+    } else {
+        (r - g) / delta + 4.0
+    }
+    let hue = sector / 6.0
+    let hue_fixed = if hue >= 1.0 { 0.0 } else { hue }
+    Option.Some((hue_fixed, delta / maximum, maximum))
+}
+
+priv fn hsv_to_rgb(hue: f32, saturation: f32, value: f32) -> color.Rgb {
+    let scaled = hue * 6.0
+    let sector = std.f32.floor(scaled)
+    let fraction = scaled - sector
+    let p = value * (1.0 - saturation)
+    let q = value * (1.0 - saturation * fraction)
+    let t = value * (1.0 - saturation * (1.0 - fraction))
+    let idx = (sector.to_i64() % 6 + 6) % 6
+    match idx {
+        0 => color.Rgb.new(value, t, p)
+        1 => color.Rgb.new(q, value, p)
+        2 => color.Rgb.new(p, value, t)
+        3 => color.Rgb.new(p, q, value)
+        4 => color.Rgb.new(t, p, value)
+        _ => color.Rgb.new(value, p, q)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn CompiledHue.apply(hue_curves: CompiledHue, rgb: color.Rgb) -> color.Rgb {
+    let clamped = clamp01_rgb(rgb)
+    let hsv = rgb_to_hsv(clamped)
+    match hsv {
+        Option.None => clamped
+        Option.Some(values) => {
+            let hue = values.0
+            let saturation = values.1
+            let value = values.2
+            let shift = std.f32.clamp(eval_periodic(hue_curves.hue_vs_hue, hue), -1.0, 1.0)
+                * HUE_SHIFT_TURNS_PER_UNIT
+            let hue_multiplier = std.f32.max(
+                1.0 + std.f32.clamp(eval_periodic(hue_curves.hue_vs_saturation, hue), -1.0, 1.0),
+                0.0,
+            )
+            let luma_multiplier = std.f32.max(
+                1.0 + std.f32.clamp(eval_luma_tweak(hue_curves.luma_vs_saturation, grade_luma(clamped)), -1.0, 1.0),
+                0.0,
+            )
+            let shifted = std.f32.rem_euclid(hue + shift, 1.0)
+            let new_hue = if shifted >= 1.0 { 0.0 } else { shifted }
+            let new_sat = std.f32.clamp(saturation * hue_multiplier * luma_multiplier, 0.0, 1.0)
+            hsv_to_rgb(new_hue, new_sat, value)
+        }
+    }
+}
+
+/// Stage 7: hue-vs-hue, hue-vs-saturation, and luma-vs-saturation in HSV.
+pub fn hue_curves_stage(rgb: color.Rgb, curves: HueCurves) -> color.Rgb {
+    match compile_hue_curves(curves) {
+        Option.Some(c) => c.apply(rgb)
+        Option.None => rgb
+    }
+}
+
+/// Stage 8: LUT sampled with input clamped to its domain, mixed by strength.
+@budget(max_heap_allocs: 0)
+pub fn apply_grade_lut(rgb: color.Rgb, lut: CubeLut, strength_permille: u16) -> color.Rgb {
+    if strength_permille == 0 { return rgb }
+    let strength = strength_permille.to_f32() / GRADE_PER_MILLE
+    let sampled = lut.sample(rgb, LutInterpolation.Trilinear)
+    color.Rgb.new(
+        rgb.r + strength * (sampled.r - rgb.r),
+        rgb.g + strength * (sampled.g - rgb.g),
+        rgb.b + strength * (sampled.b - rgb.b),
+    )
+}
+
+/// Stages 2-8 followed by clamp01, on continuous input.
+pub fn evaluate_grade(grade: Grade, lut: Option<CubeLut>, rgb: color.Rgb) -> color.Rgb {
+    if grade.is_identity() { return clamp01_rgb(rgb) }
+    let out = white_balance_exposure(rgb, grade.white_balance, grade.exposure_millistops)
+    out = wheels_stage(out, grade.wheels)
+    out = contrast_stage(out, grade.contrast)
+    out = saturation_stage(out, grade.saturation_permille)
+    out = rgb_curves_stage(out, grade.curves)
+    out = hue_curves_stage(out, grade.hue_curves)
+    if grade.lut is .Some(lut_ref) {
+        if lut_ref.strength_permille != 0 && lut is .Some(cube) {
+            out = apply_grade_lut(out, cube, lut_ref.strength_permille)
+        }
+    }
+    clamp01_rgb(out)
+}
+
+/// Grades one straight 8-bit RGB pixel through stages 1-9.
+pub fn evaluate_pixel(grade: Grade, lut: Option<CubeLut>, rgb: [u8; 3]) -> [u8; 3] {
+    if grade.is_identity() { return rgb }
+    let normalized = color.Rgb.new(
+        normalize_code(rgb[0]),
+        normalize_code(rgb[1]),
+        normalize_code(rgb[2]),
+    )
+    let graded = evaluate_grade(grade, lut, normalized)
+    [quantize_channel(graded.r), quantize_channel(graded.g), quantize_channel(graded.b)]
+}
+
+/// Grades packed straight RGBA8 pixels in place; alpha is untouched and a
+/// trailing partial pixel is ignored.
+pub fn evaluate_rgba8_in_place(mut pixels: [u8], grade: Grade, lut: Option<CubeLut>) {
+    let count = pixels.len() / 4
+    let i: u64 = 0
+    while i < count {
+        let base = i * 4
+        let src = [pixels[base], pixels[base + 1], pixels[base + 2]]
+        let out = evaluate_pixel(grade, lut, src)
+        pixels[base] = out[0]
+        pixels[base + 1] = out[1]
+        pixels[base + 2] = out[2]
+        i += 1
+    }
+}
+
+/// Working representation metadata: premultiplied linear BT.2020 RGB.
+pub fn working_color_metadata() -> freemix.types.ColorMetadata {
+    freemix.types.ColorMetadata {
+        primaries: freemix.types.ColorPrimaries.Rec2020
+        transfer: freemix.types.TransferFunction.Linear
+        matrix: freemix.types.MatrixCoefficients.Bt2020Ncl
+        range: freemix.types.SignalRange.Full
+    }
+}

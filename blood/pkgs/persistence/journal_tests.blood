@@ -1,0 +1,502 @@
+namespace freemix.persistence
+
+priv fn contains_u64(xs: [u64], value: u64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == value {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy, std.Eq, std.Hash)
+priv enum JournalAct {
+    Append
+    Irreversible
+    Reject
+    Checkpoint
+    Compact
+    TornTail
+    CrashRecover
+}
+
+/// Abstract journal recovery model: tracks durable revision, latest
+/// checkpoint, unapplied committed records, bounded receipts, and a torn-tail
+/// flag. Invariants prove acknowledged checkpoints are never lost, recovery
+/// reports the last committed (non-torn) revision, and receipt presence
+/// survives checkpoint/compaction/recovery.
+@derive(Copy, std.Eq, std.Hash)
+priv struct JournalModelState {
+    revision: u64
+    committed_head: u64
+    checkpoint_rev: u64
+    highest_checkpoint: u64
+    unapplied: u64
+    receipts: u64
+    has_key: bool
+    torn: bool
+    recovered: bool
+}
+
+@derive(Copy)
+priv struct JournalModel {}
+
+impl verify.Model<JournalModelState, JournalAct> for JournalModel {
+    fn init(m: Self, mut out: Vec<JournalModelState>) {
+        out.push(JournalModelState {
+            revision: 0,
+            committed_head: 0,
+            checkpoint_rev: 0,
+            highest_checkpoint: 0,
+            unapplied: 0,
+            receipts: 0,
+            has_key: false,
+            torn: false,
+            recovered: false,
+        })
+    }
+    fn actions(m: Self, s: JournalModelState, mut out: Vec<JournalAct>) {
+        if !s.torn {
+            if s.revision < 3 {
+                out.push(JournalAct.Append)
+            }
+            if s.unapplied < 4 {
+                out.push(JournalAct.Irreversible)
+                out.push(JournalAct.Reject)
+            }
+            if s.unapplied > 0 {
+                out.push(JournalAct.Checkpoint)
+                out.push(JournalAct.Compact)
+            }
+            out.push(JournalAct.TornTail)
+        } else {
+            out.push(JournalAct.CrashRecover)
+        }
+    }
+    fn step(m: Self, s: JournalModelState, a: JournalAct) -> Option<JournalModelState> {
+        match a {
+            .Append => {
+                if s.torn || s.revision >= 3 || s.unapplied >= 4 { return .None }
+                Option.Some(JournalModelState {
+                    revision: s.revision + 1,
+                    committed_head: s.revision + 1,
+                    unapplied: s.unapplied + 1,
+                    receipts: if s.receipts < 4 { s.receipts + 1 } else { 4 },
+                    has_key: true,
+                    ..s
+                })
+            },
+            .Irreversible | .Reject => {
+                if s.torn || s.unapplied >= 4 { return .None }
+                Option.Some(JournalModelState {
+                    unapplied: s.unapplied + 1,
+                    receipts: if s.receipts < 4 { s.receipts + 1 } else { 4 },
+                    has_key: true,
+                    ..s
+                })
+            },
+            .Checkpoint | .Compact => {
+                if s.torn || s.unapplied == 0 { return .None }
+                Option.Some(JournalModelState {
+                    checkpoint_rev: s.revision,
+                    highest_checkpoint: s.revision,
+                    unapplied: 0,
+                    ..s
+                })
+            },
+            .TornTail => {
+                if s.torn { return .None }
+                Option.Some(JournalModelState { torn: true, recovered: false, ..s })
+            },
+            .CrashRecover => {
+                if !s.torn { return .None }
+                Option.Some(JournalModelState { torn: false, recovered: true, ..s })
+            },
+        }
+    }
+    fn check(m: Self, s: JournalModelState, mut broken: Vec<verify.FailureId>) {
+        if s.checkpoint_rev > s.revision || s.highest_checkpoint != s.checkpoint_rev {
+            broken.push(verify.FailureId.in_suite("persistence_journal", "checkpoint_never_lost", verify.FailureKind.Custom("checkpoint-lost")))
+        }
+        if s.revision != s.committed_head {
+            broken.push(verify.FailureId.in_suite("persistence_journal", "recovered_revision_is_committed", verify.FailureKind.Custom("torn-revision")))
+        }
+        if s.has_key && s.receipts == 0 {
+            broken.push(verify.FailureId.in_suite("persistence_journal", "receipts_survive_restart", verify.FailureKind.Custom("receipt-lost")))
+        }
+        if s.receipts > 4 {
+            broken.push(verify.FailureId.in_suite("persistence_journal", "receipts_bounded", verify.FailureKind.Custom("receipt-overflow")))
+        }
+        if s.recovered && s.torn {
+            broken.push(verify.FailureId.in_suite("persistence_journal", "recovery_clears_torn", verify.FailureKind.Custom("torn-remains")))
+        }
+    }
+}
+
+impl verify.Named<JournalAct> for JournalModel {
+    fn action_name(m: Self, a: JournalAct) -> str {
+        match a {
+            .Append => "append"
+            .Irreversible => "irreversible"
+            .Reject => "reject"
+            .Checkpoint => "checkpoint"
+            .Compact => "compact"
+            .TornTail => "torn_tail"
+            .CrashRecover => "crash_recover"
+        }
+    }
+}
+
+test "journal model proves checkpoint durability, committed revision, and receipt survival" {
+    let sp = verify.spec<JournalModel, JournalModelState, JournalAct>(JournalModel {})
+    let report = sp.try_explore(.{ name: "persistence_journal", max_states: Option.Some(50_000u64) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+test "journal: append declarative/irreversible/refusal, chain checks, and duplicate key protection" {
+    provide { std.sys.MemFs } {
+        let root = "show.freemix"
+        let project = freemix.model.Project.new(freemix.types.ProjectId { value: 1 }, "Show")?
+        save_project_bundle(root, project.clone())?
+        let m1 = append_accepted(root, 0, "k1", "c1", "payload-1", 0)?
+        assert m1.sequence == 1 && m1.revision == 1 && m1.effect is JournalEffect.DeclarativeMutation
+        let scan1 = scan_journal(root)?
+        assert scan1.head_sequence == 1 && scan1.head_revision == 1
+        assert scan1.records.len() == 1 && scan1.receipts.len() == 1
+        let r1 = match receipt_for_key(scan1.receipts.view_of(), "k1") {
+            .Some(r) => r,
+            .None => fail PersistenceError.NotFound { path: "receipt k1" },
+        }
+        match r1.outcome {
+            .Accepted { revision, target_frame } => assert revision == 1 && target_frame == 0,
+            _ => assert false,
+        }
+
+        let m2 = append_refusal(root, 1, "k2", "c2", "payload-2", "invalid_command", "bad command", false)?
+        assert m2.sequence == 2 && m2.revision == 1
+        let m3 = append_irreversible(root, 1, "k3", "c3", "payload-3", 42)?
+        assert m3.sequence == 3 && m3.revision == 1
+        let scan3 = scan_journal(root)?
+        assert scan3.head_sequence == 3 && scan3.head_revision == 1
+        assert scan3.receipts.len() == 3
+        match receipt_for_key(scan3.receipts.view_of(), "k2") {
+            .Some(r) => match r.outcome {
+                .Rejected { current_revision, code, retryable, .. } => assert current_revision == 1 && code == "invalid_command" && !retryable,
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        match receipt_for_key(scan3.receipts.view_of(), "k3") {
+            .Some(r) => match r.outcome {
+                .Accepted { revision, target_frame } => assert revision == 1 && target_frame == 42,
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        let m4 = append_accepted(root, 1, "k4", "c4", "payload-4", 0)?
+        assert m4.sequence == 4 && m4.revision == 2
+        // Duplicate idempotency key is refused before writing.
+        assert (try { let _ = append_accepted(root, 2, "k1", "c5", "x", 0)?; false } catch { PersistenceError.InvalidRecord { .. } => true, _ => false })
+        // Stale base revision is refused with a typed revision gap.
+        assert (try { let _ = append_accepted(root, 0, "k5", "c5", "x", 0)?; false } catch { PersistenceError.JournalRevisionGap { .. } => true, _ => false })
+        // Direct record with a sequence gap is refused.
+        let bad_seq = accepted_mutation(99, 2, "k6", "c6", "x", 0)
+        assert (try { append_record(root, bad_seq)?; false } catch { PersistenceError.JournalSequenceGap { expected, found } => expected == 5 && found == 99, _ => false })
+        // Oversized payload is refused before creating a record.
+        assert (try { let _ = append_accepted(root, 2, "k7", "c7", std.text.repeat("x", MAX_JOURNAL_RECORD_BYTES + 10), 0)?; false } catch { PersistenceError.RecordTooLarge { .. } => true, _ => false })
+        // Nothing above touched the journal head.
+        assert scan_journal(root)?.head_sequence == 4 && scan_journal(root)?.head_revision == 2
+        // Receipt bounds are enforced.
+        assert (try { validate_receipt(receipt_accepted("", "c", 1, 0))?; false } catch { PersistenceError.InvalidReceipt { .. } => true, _ => false })
+        assert (try { validate_receipt(receipt_accepted("k", "c", 1, 0).clone())?; true } catch { _ => false })
+    }
+}
+
+test "journal: checkpoint_and_compact saves manifest first, preserves receipts, and retains later records" {
+    provide { std.sys.MemFs } {
+        let root = "show.freemix"
+        let project = freemix.model.Project.new(freemix.types.ProjectId { value: 1 }, "Show")?
+        save_project_bundle(root, project.clone())?
+        let _ = append_accepted(root, 0, "k1", "c1", "p1", 0)?
+        let _ = append_accepted(root, 1, "k2", "c2", "p2", 0)?
+        let _ = append_accepted(root, 2, "k3", "c3", "p3", 0)?
+        let updated = freemix.model.Project.new(freemix.types.ProjectId { value: 1 }, "Checkpointed")?
+        // Unknown checkpoint sequence refuses without saving the project.
+        assert (try { let _ = checkpoint_and_compact(root, updated.clone(), 99)?; false } catch { PersistenceError.JournalUnknownCheckpoint { .. } => true, _ => false })
+        assert load_project_bundle(root)?.name == "Show"
+        // Checkpoint at sequence 2: keeps record 3 in the compacted journal.
+        let report = checkpoint_and_compact(root, updated.clone(), 2)?
+        assert report.applied_through_sequence == 2 && report.revision == 2
+        assert report.removed_records == 2 && report.retained_records == 1 && report.receipt_count == 2
+        assert load_project_bundle(root)?.name == "Checkpointed"
+        let scan = scan_journal(root)?
+        assert scan.checkpoint_sequence == 2 && scan.checkpoint_revision == 2
+        assert scan.records.len() == 1 && scan.records[0].sequence == 3 && scan.records[0].revision == 3
+        assert scan.head_sequence == 3 && scan.head_revision == 3
+        // Receipts include compacted k1/k2 plus replayed k3.
+        assert scan.receipts.len() == 3
+        assert receipt_for_key(scan.receipts.view_of(), "k1").is_some()
+        assert receipt_for_key(scan.receipts.view_of(), "k2").is_some()
+        assert receipt_for_key(scan.receipts.view_of(), "k3").is_some()
+        // After compaction, appending continues from the retained head revision 3.
+        let _ = append_accepted(root, 3, "k4", "c4", "p4", 0)?
+        assert scan_journal(root)?.head_sequence == 4 && scan_journal(root)?.head_revision == 4
+        // Compacting through head removes all applied records and keeps receipts.
+        let full = checkpoint_and_compact(root, updated, 4)?
+        assert full.removed_records == 2 && full.retained_records == 0 && full.receipt_count == 4
+        let scan2 = scan_journal(root)?
+        assert scan2.records.len() == 0 && scan2.checkpoint_sequence == 4 && scan2.checkpoint_revision == 4
+        assert scan2.receipts.len() == 4
+    }
+}
+
+test "journal: torn tail is ignored and healed; interior corruption is an error; uncommitted suffix is skipped" {
+    provide { std.sys.MemFs } {
+        let root = "show.freemix"
+        let project = freemix.model.Project.new(freemix.types.ProjectId { value: 1 }, "Show")?
+        save_project_bundle(root, project)?
+        let _ = append_accepted(root, 0, "k1", "c1", "payload one", 0)?
+        let _ = append_accepted(root, 1, "k2", "c2", "payload two", 0)?
+        let raw = std.sys.Fs.read(journal_path(root))?
+        assert raw.len() > 10
+        // Pure truncation: every proper prefix ending mid-line is a torn tail.
+        let cut = raw.len() - 5
+        let prefix: Vec<u8> = Vec.new()
+        for i in 0..cut {
+            prefix.push(raw[i])
+        }
+        let last_nl: u64 = 0
+        for i in 0..cut {
+            if prefix[i] == 10u8 {
+                last_nl = i + 1
+            }
+        }
+        assert cut > last_nl
+        let expected_torn = cut - last_nl
+        let torn = scan_journal_bytes(prefix.view_of())?
+        assert torn.truncated_tail_bytes == expected_torn
+        assert torn.head_revision == 1 && torn.head_sequence == 1
+        assert torn.records.len() == 1
+        // Physical torn tail: scan ignores it, append heals before appending.
+        let torn_root = "torn.freemix"
+        std.sys.Fs.make_dir_all(journal_directory(torn_root))?
+        std.sys.Fs.write(journal_path(torn_root), prefix)?
+        let scanned = scan_journal(torn_root)?
+        assert scanned.truncated_tail_bytes == expected_torn && scanned.head_revision == 1
+        let _ = append_accepted(torn_root, 1, "k2", "c2", "payload two", 0)?
+        let healed = scan_journal(torn_root)?
+        assert healed.truncated_tail_bytes == 0
+        assert healed.records.len() == 2 && healed.head_revision == 2
+        // Interior corruption: flip a byte in the first record line.
+        let corrupt_root = "corrupt.freemix"
+        std.sys.Fs.make_dir_all(journal_directory(corrupt_root))?
+        let bad: Vec<u8> = Vec.new()
+        for i in 0..raw.len() {
+            if i == 20 {
+                bad.push(if raw[i] == 65u8 { 66u8 } else { 65u8 })
+            } else {
+                bad.push(raw[i])
+            }
+        }
+        std.sys.Fs.write(journal_path(corrupt_root), bad)?
+        assert (try { let _ = scan_journal(corrupt_root)?; false } catch { PersistenceError.JournalCorrupt { .. } => true, _ => false })
+        // Uncommitted record and following valid record are skipped, not committed.
+        let r1 = accepted_mutation(1, 0, "a", "ca", "pa", 0)
+        let mut_r2 = accepted_mutation(2, 1, "b", "cb", "pb", 0)
+        mut_r2.committed = false
+        let r3 = accepted_mutation(3, 2, "c", "cc", "pc", 0)
+        let bytes = encode_journal_bytes(0, 0, [], [r1, mut_r2, r3])?
+        let uncommitted = scan_journal_bytes(bytes.view_of())?
+        assert uncommitted.records.len() == 1
+        assert uncommitted.head_revision == 1 && uncommitted.head_sequence == 1
+        assert uncommitted.skipped_uncommitted_records == 2
+        assert uncommitted.receipts.len() == 1
+        assert receipt_for_key(uncommitted.receipts.view_of(), "b").is_none()
+        // recover_journal physically trims the uncommitted suffix.
+        let pending_root = "pending.freemix"
+        std.sys.Fs.make_dir_all(journal_directory(pending_root))?
+        std.sys.Fs.write(journal_path(pending_root), bytes)?
+        let rec = recover_journal(pending_root)?
+        assert rec.skipped_uncommitted_records == 2
+        let after = scan_journal(pending_root)?
+        assert after.skipped_uncommitted_records == 0 && after.records.len() == 1
+        // Direct line decode/checksum round-trip.
+        let line = encode_journal_entry(JournalEntry.Mutation(accepted_mutation(1, 0, "x", "cx", "px", 0)))?
+        let trimmed = line.trim()
+        let decoded = decode_journal_line(trimmed.clone(), 1)?
+        match decoded {
+            JournalEntry.Mutation(_) => {}
+            _ => assert false,
+        }
+        let broken = "00000000${trimmed[8..trimmed.len()]}"
+        assert (try { let _ = decode_journal_line(broken, 1)?; false } catch { PersistenceError.JournalCorrupt { .. } => true, _ => false })
+    }
+}
+
+test "journal: crash-cut sweep over every byte prefix recovers a valid committed prefix or cleanly heals" {
+    provide { std.sys.MemFs } {
+        let source = "source.freemix"
+        let project = freemix.model.Project.new(freemix.types.ProjectId { value: 1 }, "Crash")?
+        save_project_bundle(source, project.clone())?
+        let _ = append_accepted(source, 0, "k1", "c1", "declarative one", 0)?
+        let _ = append_irreversible(source, 1, "k2", "c2", "irreversible take", 12)?
+        let _ = append_accepted(source, 1, "k3", "c3", "declarative two", 0)?
+        // Compact through sequence 1: checkpoint(seq1, rev1) + records seq2,seq3.
+        let _ = checkpoint_and_compact(source, project.clone(), 1)?
+        let raw = std.sys.Fs.read(journal_path(source))?
+        let line_ends: Vec<u64> = Vec.new()
+        for i in 0..raw.len() {
+            if raw[i] == '\n' {
+                line_ends.push(i + 1)
+            }
+        }
+        assert line_ends.len() == 3
+        let cut_root = "cut.freemix"
+        save_project_bundle(cut_root, project.clone())?
+        for cut in 0..=raw.len() {
+            let prefix: Vec<u8> = Vec.new()
+            for i in 0..cut {
+                prefix.push(raw[i])
+            }
+            // Pure scan must never trap and never return a partial committed record.
+            let scan = scan_journal_bytes(prefix.view_of())?
+            let at_line_end = contains_u64(line_ends.view_of(), cut)
+            let expected_rev: u64 = if cut >= line_ends[2] {
+                2
+            } else if cut >= line_ends[1] {
+                1
+            } else if cut >= line_ends[0] {
+                1
+            } else {
+                0
+            }
+            assert scan.head_revision == expected_rev
+            assert scan.total_bytes == cut
+            if at_line_end {
+                assert scan.truncated_tail_bytes == 0
+            } else if cut > 0 {
+                assert scan.truncated_tail_bytes > 0
+            } else {
+                assert scan.truncated_tail_bytes == 0
+            }
+            // Every prefix is written to the bundle journal and recovered:
+            // recovery either keeps the committed prefix or cleanly discards a
+            // torn tail, then leaves a journal that scans without corruption.
+            std.sys.Fs.make_dir_all(journal_directory(cut_root))?
+            std.sys.Fs.write(journal_path(cut_root), prefix)?
+            let fs_recovered = recover_journal(cut_root)?
+            assert fs_recovered.head_revision == expected_rev
+            assert fs_recovered.truncated_tail_bytes == scan.truncated_tail_bytes
+            assert fs_recovered.skipped_uncommitted_records == 0
+            let healed = scan_journal(cut_root)?
+            assert healed.truncated_tail_bytes == 0
+            assert healed.skipped_uncommitted_records == 0
+            assert healed.head_revision == expected_rev
+            let at_boundary = at_line_end || cut == 0 || cut == raw.len() || cut % 37 == 0
+            if at_boundary {
+                // Rewrite the exact prefix, then recover the full bundle
+                // (manifest + receipts + irreversible outcomes).
+                let again: Vec<u8> = Vec.new()
+                for i in 0..cut {
+                    again.push(raw[i])
+                }
+                std.sys.Fs.write(journal_path(cut_root), again)?
+                let recovered = recover_bundle(cut_root)?
+                assert recovered.last_revision == expected_rev
+                let healed = scan_journal(cut_root)?
+                assert healed.truncated_tail_bytes == 0
+                assert healed.skipped_uncommitted_records == 0
+                assert healed.head_revision == expected_rev
+                // Receipts only cover the committed prefix (the checkpoint
+                // carries k1, then replayed records add k2 and k3).
+                if cut >= line_ends[2] {
+                    assert recovered.receipts.len() == 3
+                    assert receipt_for_key(recovered.receipts.view_of(), "k1").is_some()
+                    assert receipt_for_key(recovered.receipts.view_of(), "k3").is_some()
+                    assert recovered.replayed_records == 2
+                    assert recovered.irreversible_outcomes.len() == 1
+                } else if cut >= line_ends[1] {
+                    assert recovered.receipts.len() == 2
+                    assert receipt_for_key(recovered.receipts.view_of(), "k1").is_some()
+                    assert receipt_for_key(recovered.receipts.view_of(), "k2").is_some()
+                    assert recovered.replayed_records == 1
+                } else if cut >= line_ends[0] {
+                    assert recovered.receipts.len() == 1
+                    assert receipt_for_key(recovered.receipts.view_of(), "k1").is_some()
+                    assert recovered.replayed_records == 0
+                } else {
+                    assert recovered.receipts.len() == 0
+                    assert recovered.replayed_records == 0
+                }
+            }
+        }
+    }
+}
+
+test "journal: crash after manifest save before journal compaction leaves journal recoverable" {
+    provide { std.sys.MemFs } {
+        let root = "show.freemix"
+        let project1 = freemix.model.Project.new(freemix.types.ProjectId { value: 1 }, "Before")?
+        save_project_bundle(root, project1)?
+        let _ = append_accepted(root, 0, "k1", "c1", "one", 0)?
+        let _ = append_accepted(root, 1, "k2", "c2", "two", 0)?
+        // Crash window: manifest is saved at revision 2 while the pre-compaction
+        // journal still holds both acknowledged records.
+        let project2 = freemix.model.Project.new(freemix.types.ProjectId { value: 1 }, "After Manifest")?
+        save_project_bundle(root, project2.clone())?
+        let recovered = recover_bundle(root)?
+        assert recovered.project == project2
+        assert recovered.last_revision == 2
+        assert recovered.receipts.len() == 2
+        assert receipt_for_key(recovered.receipts.view_of(), "k1").is_some()
+        assert receipt_for_key(recovered.receipts.view_of(), "k2").is_some()
+        // Compaction can still run over the surviving records.
+        let report = checkpoint_and_compact(root, project2, 2)?
+        assert report.removed_records == 2 && report.retained_records == 0 && report.receipt_count == 2
+        let scan = scan_journal(root)?
+        assert scan.checkpoint_revision == 2 && scan.records.len() == 0
+    }
+}
+
+test "journal: recovery rebuilds bounded receipts and idempotent retry replays without re-applying" {
+    provide { std.sys.MemFs } {
+        let root = "show.freemix"
+        let project = freemix.model.Project.new(freemix.types.ProjectId { value: 9 }, "Recover")?
+        save_project_bundle(root, project.clone())?
+        let _ = append_accepted(root, 0, "go-1", "cmd-1", "{\"input\":1}", 0)?
+        let _ = append_irreversible(root, 1, "take-1", "cmd-2", "{\"cut\":true}", 12)?
+        let recovered = recover_bundle(root)?
+        assert recovered.last_revision == 1
+        assert recovered.replayed_records == 2
+        assert recovered.project == project
+        assert recovered.truncated_tail_bytes == 0
+        assert recovered.irreversible_outcomes.len() == 1
+        assert recovered.irreversible_outcomes[0].idempotency_key == "take-1"
+        let original = match replay_receipt(recovered.clone(), "go-1") {
+            .Some(r) => r,
+            .None => fail PersistenceError.NotFound { path: "receipt" },
+        }
+        assert replay_receipt(recovered.clone(), "missing-key").is_none()
+        // Retry of a persisted key is recognized before re-applying (duplicate append refused).
+        assert (try { let _ = append_accepted(root, 1, "go-1", "cmd-3", "{}", 0)?; false } catch { PersistenceError.InvalidRecord { .. } => true, _ => false })
+        // Irreversible outcome is retained and also not re-fired.
+        assert (try { let _ = append_irreversible(root, 1, "take-1", "cmd-4", "{}", 12)?; false } catch { PersistenceError.InvalidRecord { .. } => true, _ => false })
+        let recovered2 = recover_bundle(root)?
+        match replay_receipt(recovered2, "go-1") {
+            .Some(r) => assert r == original,
+            .None => assert false,
+        }
+        // Receipt retention stays bounded to 1024 entries.
+        assert MAX_RETAINED_RECEIPTS == 1_024
+        let receipts: Vec<PersistedReceipt> = Vec.new()
+        for i in 0..1_100u64 {
+            let r = receipt_accepted("key-${i}", "cmd-${i}", i + 1, 0)
+            receipts = insert_receipt(receipts.view_of(), r)
+        }
+        assert receipts.len() == MAX_RETAINED_RECEIPTS
+        assert receipt_for_key(receipts.view_of(), "key-0").is_none()
+        assert receipt_for_key(receipts.view_of(), "key-1099").is_some()
+        assert receipt_for_key(receipts.view_of(), "key-76").is_some()
+        assert receipt_for_key(receipts.view_of(), "key-75").is_none()
+    }
+}

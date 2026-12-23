@@ -1,0 +1,171 @@
+namespace freemix.render
+
+priv fn g_frame_solid(w: u64, h: u64, r: u8, g: u8, b: u8, a: u8) -> freemix.types.RawVideo {
+    let data: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    let i: u64 = 0u64
+    while i < w * h {
+        data.push(r)
+        data.push(g)
+        data.push(b)
+        data.push(a)
+        i += 1u64
+    }
+    freemix.types.RawVideo {
+        data,
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: w, height: h },
+            rate: freemix.types.FPS_25,
+            pixel: .Rgba8,
+            scan: .Progressive,
+            color: freemix.types.BT709_LIMITED,
+        },
+        pts_ns: 0,
+        duration_ns: 40_000_000,
+        keyframe: true,
+    }
+}
+
+priv fn g_sat_zero() -> freemix.color.Grade {
+    let base = freemix.color.Grade.identity()
+    freemix.color.Grade { saturation_permille: 0u16, ..base.clone() }
+}
+
+priv fn g_exposed(amount: i16) -> freemix.color.Grade {
+    let base = freemix.color.Grade.identity()
+    freemix.color.Grade { exposure_millistops: amount, ..base.clone() }
+}
+
+test "grade cache compiles once, reuses, invalidates on parameter change, rejects invalid" {
+    let cache = CompiledGradeCache.new()
+    let spec = GradeSpec.new(g_sat_zero(), 1u64)
+    let key = grade_cache_key(1u8, 7u64, spec.clone())
+    let compiled_a = cache.get_or_compile(key, spec.clone())?
+    assert cache.compiles == 1u64 && cache.reuses == 0u64
+    let compiled_b = cache.get_or_compile(key, spec.clone())?
+    assert cache.compiles == 1u64 && cache.reuses == 1u64
+    assert compiled_a.apply_rgb8([10, 200, 90]) == compiled_b.apply_rgb8([10, 200, 90])
+    // Changing a grade parameter changes the fingerprint and recompiles even
+    // with the same version and owner.
+    let spec2 = GradeSpec.new(g_exposed(500), 1u64)
+    assert grade_fingerprint(spec2.grade) != grade_fingerprint(spec.grade)
+    let key2 = grade_cache_key(1u8, 7u64, spec2.clone())
+    let _compiled_c = cache.get_or_compile(key2, spec2.clone())?
+    assert cache.compiles == 2u64 && cache.reuses == 1u64
+    // Changing only the explicit version also recompiles.
+    let spec3 = GradeSpec { version: 2u64, ..spec.clone() }
+    let key3 = grade_cache_key(1u8, 7u64, spec3.clone())
+    let _compiled_d = cache.get_or_compile(key3, spec3)?
+    assert cache.compiles == 3u64
+    // Invalid grade bounds fail and count a failure without poisoning the cache.
+    let bad = GradeSpec.new(g_exposed(20_000), 9u64)
+    let bad_key = grade_cache_key(1u8, 7u64, bad.clone())
+    let refused = try {
+        let _ = cache.get_or_compile(bad_key, bad.clone())?
+        false
+    } catch {
+        freemix.color.GradeError.Exposure(_) => true,
+        _ => false,
+    }
+    assert refused
+    assert cache.failures == 1u64 && cache.len() == 3u64
+    assert cache.invalidate_scope(1u8, 7u64) == 3u64
+    assert cache.len() == 0u64
+}
+
+test "neutral grade leaves every pixel bit-identical and compiles nothing" {
+    let frame = g_frame_solid(4u64, 3u64, 17u8, 200u8, 99u8, 255u8)
+    let grades = GradeSet.new()
+    assert grades.is_empty()
+    let cache = CompiledGradeCache.new()
+    let out_input = grade_input_frame(mut cache, grades.clone(), 1u64, frame.clone(), false)?
+    assert out_input == frame
+    let out_program = grade_program_frame(mut cache, grades.clone(), frame.clone())?
+    assert out_program == frame
+    // Explicit identity specs are also bit-identical and skip compilation.
+    let with_identity = GradeSet.new()
+    with_identity.set_input(1u64, freemix.color.Grade.identity(), 1u64)
+    with_identity.set_layer(5u64, 0u64, freemix.color.Grade.identity(), 1u64)
+    with_identity.set_program(freemix.color.Grade.identity(), 1u64)
+    let out_identity = grade_input_frame(mut cache, with_identity.clone(), 1u64, frame.clone(), false)?
+    assert out_identity == frame
+    let out_layer = grade_layer_frame(mut cache, with_identity.clone(), 5u64, 0u64, frame.clone())?
+    assert out_layer == frame
+    let out_prog_id = grade_program_frame(mut cache, with_identity.clone(), frame.clone())?
+    assert out_prog_id == frame
+    assert cache.compiles == 0u64
+    // Direct compiled identity application is also exact.
+    let identity = freemix.color.CompiledGrade.identity()
+    assert apply_compiled_straight(identity.clone(), frame.clone()) == frame
+    assert apply_compiled_premultiplied(identity.clone(), frame.clone()) == frame
+    let half = g_frame_solid(1u64, 1u64, 200u8, 100u8, 50u8, 128u8)
+    assert apply_compiled_premultiplied(identity, half.clone()) == half
+}
+
+test "input, layer and program grades apply in documented pipeline order" {
+    let frame = g_frame_solid(2u64, 2u64, 20u8, 180u8, 90u8, 255u8)
+    let grades = GradeSet.new()
+    grades.set_input(1u64, g_sat_zero(), 1u64)
+    grades.set_input(2u64, g_exposed(1_000), 1u64)
+    let cache = CompiledGradeCache.new()
+    let input_graded = grade_input_frame(mut cache, grades.clone(), 1u64, frame.clone(), false)?
+    assert input_graded.data[0] == input_graded.data[1] && input_graded.data[1] == input_graded.data[2]
+    assert input_graded.data[3] == 255u8
+    let unchanged = grade_input_frame(mut cache, grades.clone(), 99u64, frame.clone(), false)?
+    assert unchanged == frame
+    // Layer grade stacks on top of the input grade using the layer key.
+    grades.set_layer(4u64, 0u64, g_exposed(500), 1u64)
+    let layered = grade_layer_frame(mut cache, grades.clone(), 4u64, 0u64, input_graded.clone())?
+    assert layered != input_graded
+    assert cache.compiles == 2u64
+    // Program grade applies independently.
+    grades.set_program(g_sat_zero(), 1u64)
+    let program_graded = grade_program_frame(mut cache, grades.clone(), frame.clone())?
+    assert program_graded.data[0] == program_graded.data[1] && program_graded.data[1] == program_graded.data[2]
+    assert cache.compiles == 3u64
+    // Repeating each call with unchanged config reuses all three compiled grades.
+    let _ = grade_input_frame(mut cache, grades.clone(), 1u64, frame.clone(), false)?
+    let _ = grade_layer_frame(mut cache, grades.clone(), 4u64, 0u64, frame.clone())?
+    let _ = grade_program_frame(mut cache, grades.clone(), frame.clone())?
+    assert cache.compiles == 3u64 && cache.reuses == 3u64
+}
+
+test "premultiplied grade straightens, grades straight colour, and preserves alpha" {
+    let base = freemix.color.Grade.identity()
+    let sat = freemix.color.Grade { saturation_permille: 0u16, ..base.clone() }
+    let compiled = freemix.color.CompiledGrade.new(sat, Option.None)?
+    let premult = g_frame_solid(1u64, 1u64, 100u8, 50u8, 25u8, 128u8)
+    let graded = apply_compiled_premultiplied(compiled.clone(), premult.clone())
+    assert graded.data[3] == 128u8
+    // Premultiplied channels never exceed alpha.
+    assert graded.data[0] <= 128u8 && graded.data[1] <= 128u8 && graded.data[2] <= 128u8
+    // Opaque pixels grade exactly like straight-alpha pixels.
+    let opaque = g_frame_solid(1u64, 1u64, 200u8, 90u8, 30u8, 255u8)
+    let straight = apply_compiled_straight(compiled.clone(), opaque.clone())
+    let via_premult = apply_compiled_premultiplied(compiled, opaque)
+    assert straight.data == via_premult.data
+}
+
+test "property: unchanged grade config never recompiles and fingerprint tracks parameters" (seed: u64, mut t: std.Tape) {
+    let cache = CompiledGradeCache.new()
+    let base = freemix.color.Grade.identity()
+    for trial in 0..32u64 {
+        let exposure = t.uint_span(0u64, 2_000u64).to_i16() - 1_000i16
+        let sat = t.uint_span(0u64, 2_000u64).to_u16()
+        let amount = t.uint_span(0u64, 600u64).to_i16()
+        let grade = freemix.color.Grade {
+            exposure_millistops: exposure,
+            saturation_permille: sat,
+            contrast: freemix.color.Contrast { amount, pivot_bp: 5000u16 },
+            ..base.clone()
+        }
+        let spec = GradeSpec.new(grade.clone(), 1u64)
+        let key = grade_cache_key(1u8, trial, spec.clone())
+        let before = cache.compiles
+        let a = cache.get_or_compile(key, spec.clone())?
+        assert cache.compiles == before + 1u64
+        let b = cache.get_or_compile(key, spec.clone())?
+        assert cache.compiles == before + 1u64
+        assert a.apply_rgb8([12, 200, 125]) == b.apply_rgb8([12, 200, 125])
+        assert grade_fingerprint(grade.clone()) == grade_fingerprint(spec.grade)
+    }
+}

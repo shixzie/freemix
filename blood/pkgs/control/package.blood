@@ -1,0 +1,18 @@
+Package {
+    name: "freemix.control"
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.protocol" }
+        Dep { name: "freemix.ingress" }
+        Dep { name: "freemix.command" }
+        Dep { name: "freemix.engine" }
+        Dep { name: "freemix.persistence" }
+        Dep { name: "freemix.auth" }
+        Dep { name: "freemix.model" }
+        Dep { name: "freemix.switcher" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+        Dep { name: "freemix.client" }
+    ]
+}

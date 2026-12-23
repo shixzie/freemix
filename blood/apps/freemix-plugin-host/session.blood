@@ -1,0 +1,744 @@
+namespace freemix_plugin_host_main
+
+// Pure child-side host session over the framed FMPI protocol from
+// `freemix.plugins`. No OS pipes or process-global state live here: bytes go
+// in, framed reply bytes come out, and the binary main is a thin stdin/stdout
+// adapter around `SessionProcessor`.
+
+pub const PLUGIN_HOST_VERSION: str = "0.1.0"
+pub const HOST_API_MAJOR: u16 = 1
+pub const HOST_API_MINOR: u16 = 2
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_USAGE: u8 = 2
+pub const EXIT_PROTOCOL: u8 = 3
+pub const EXIT_IO: u8 = 4
+
+pub const HELP_TEXT: str = "Restricted child process for FreeMix plugins (framed IPC host)\n\nUsage: freemix-plugin-host --mode <native|wasm> [OPTIONS]\n       freemix-plugin-host --demo\n       freemix-plugin-host --once <command-line>\n\nOptions:\n  -h, --help                     Print help\n  -V, --version                  Print version\n      --mode <native|wasm>       Select the plugin execution mode\n      --allow-fs-read <PATH>     Allow filesystem reads at PATH (repeatable)\n      --allow-fs-write <PATH>    Allow filesystem writes at PATH (repeatable)\n      --allow-network <ENDPOINT> Allow connecting to ENDPOINT (repeatable)\n      --allow-clock <KIND>       Allow monotonic or wall clock access (repeatable)\n      --allow-command <NAME>     Allow submitting command NAME (repeatable)\n      --max-memory-bytes <N>     Memory limit (default: 268435456)\n      --max-fuel <N>             Wasm fuel limit (default: 10000000)\n      --deadline-ms <N>          Operation deadline (default: 1000)\n      --demo                     Run a deterministic framed session and print replies\n      --once <COMMAND>           Run one plugin command line after handshake and print replies\n\nProtocol on stdin/stdout: length-prefixed FMPI frames (host requests in, child signals out).\nThe loop stops cleanly on a shutdown request or end of input."
+
+pub fn host_api_version() -> freemix.plugin_api.ApiVersion {
+    freemix.plugin_api.ApiVersion.new(HOST_API_MAJOR, HOST_API_MINOR)
+}
+
+@derive(Copy, Eq, Show)
+pub struct SessionMetrics {
+    pub frames_received: u64
+    pub replies_sent: u64
+    pub malformed_frames: u64
+    pub fatal_replies: u64
+    pub shutdown_requested: bool
+}
+
+pub fn SessionMetrics.empty() -> SessionMetrics {
+    SessionMetrics {
+        frames_received: 0,
+        replies_sent: 0,
+        malformed_frames: 0,
+        fatal_replies: 0,
+        shutdown_requested: false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SessionStop {
+    EndOfInput
+    Shutdown
+    ProtocolError
+    Help
+    Version
+    ArgsError
+}
+
+@derive(Eq, Show)
+pub enum SessionError {
+    Args { error: freemix.plugins.HostArgsError }
+    HostInit { error: freemix.plugin_api.HostError }
+    Ipc { error: freemix.plugins.IpcError }
+    ReplyEncode { error: freemix.plugins.IpcError }
+    Protocol { detail: str }
+}
+
+pub fn session_error_exit_code(error: SessionError) -> u8 {
+    match error {
+        .Args { .. } => EXIT_USAGE,
+        .HostInit { .. } | .Ipc { .. } | .ReplyEncode { .. } | .Protocol { .. } => EXIT_PROTOCOL,
+    }
+}
+
+priv fn host_limits_error_message(error: freemix.plugins.HostLimitsError) -> str {
+    match error.clone() {
+        .Zero { field } => "${field} must be greater than zero",
+        .AboveMaximum { field, value, maximum } => "${field} value ${value} exceeds maximum ${maximum}",
+    }
+}
+
+pub fn host_args_error_message(error: freemix.plugins.HostArgsError) -> str {
+    match error.clone() {
+        .MissingMode => "--mode is required",
+        .MissingValue { option } => "missing value for ${option}",
+        .InvalidValue { option, value, reason } => "invalid value `${value}` for ${option}: ${reason}",
+        .UnknownOption { option } => "unknown option `${option}`",
+        .UnexpectedArgument { argument } => "unexpected argument `${argument}`",
+        .DuplicateOption { option } => "duplicate option `${option}`",
+        .InvalidLimits { problem } => host_limits_error_message(problem),
+    }
+}
+
+pub fn session_error_message(error: SessionError) -> str {
+    match error {
+        .Args { error } => host_args_error_message(error),
+        .HostInit { error } => "invalid plugin host protocol limits: ${std.text.show(error)}",
+        .Ipc { error } => "ipc error: ${std.text.show(error)}",
+        .ReplyEncode { error } => "reply encode error: ${std.text.show(error)}",
+        .Protocol { detail } => detail.clone(),
+    }
+}
+
+pub struct SessionRunResult {
+    pub output: std.bytes.Bytes
+    pub metrics: SessionMetrics
+    pub stop: SessionStop
+    pub clean_shutdown: bool
+    pub error: Option<SessionError>
+    pub exit_code: u8
+}
+
+priv fn clone_args(args: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < args.len() {
+        out.push(args[i].clone())
+        i += 1
+    }
+    out
+}
+
+pub fn join_words(parts: [str]) -> str {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < parts.len() {
+        out.push(parts[i].clone())
+        i += 1
+    }
+    std.text.join(out, " ")
+}
+
+// ---------------------------------------------------------------------------
+// Incremental, pure session processor
+// ---------------------------------------------------------------------------
+
+pub struct SessionProcessor {
+    state: freemix.plugins.ChildHostState
+    input: freemix.plugins.IpcStream
+    limits: freemix.plugins.IpcLimits
+    capabilities: freemix.plugins.HostCapabilityManifest
+    mode: freemix.plugins.HostMode
+    resource_limits: freemix.plugins.HostResourceLimits
+    metrics: SessionMetrics
+    halted: bool
+    stop: Option<SessionStop>
+    error: Option<SessionError>
+}
+
+priv fn force_lifecycle(
+    mut lifecycle: freemix.plugins.HostLifecycle,
+    next: freemix.plugins.HostLifecycleState,
+) -> freemix.plugins.HostLifecycle {
+    let _ = try {
+        lifecycle.transition(next)?
+        true
+    } catch {
+        _ => false
+    }
+    lifecycle
+}
+
+priv fn close_lifecycle(
+    mut lifecycle: freemix.plugins.HostLifecycle,
+) -> freemix.plugins.HostLifecycle {
+    match lifecycle.state {
+        .Starting => {
+            lifecycle = force_lifecycle(mut lifecycle, .Ready)
+            lifecycle = force_lifecycle(mut lifecycle, .ShuttingDown)
+            lifecycle = force_lifecycle(mut lifecycle, .Stopped)
+        }
+        .Ready => {
+            lifecycle = force_lifecycle(mut lifecycle, .ShuttingDown)
+            lifecycle = force_lifecycle(mut lifecycle, .Stopped)
+        }
+        .ShuttingDown => {
+            lifecycle = force_lifecycle(mut lifecycle, .Stopped)
+        }
+        .Stopped => {}
+        .Failed => {}
+    }
+    lifecycle
+}
+
+pub fn SessionProcessor.new(
+    config: freemix.plugins.HostConfig,
+    limits: freemix.plugins.IpcLimits,
+) -> SessionProcessor fails { SessionError } {
+    let api = host_api_version()
+    let host: freemix.plugin_api.PluginHost = try {
+        freemix.plugin_api.PluginHost.new(
+            api,
+            freemix.plugin_api.ProtocolLimits.default_limits(),
+            freemix.plugin_api.StateEpoch.new(1),
+        )?
+    } catch {
+        error => fail SessionError.HostInit { error }
+    }
+    let state: freemix.plugins.ChildHostState = try {
+        freemix.plugins.ChildHostState.new(api, host, limits)?
+    } catch {
+        error => fail SessionError.Ipc { error }
+    }
+    let input: freemix.plugins.IpcStream = try {
+        freemix.plugins.IpcStream.new(limits)?
+    } catch {
+        error => fail SessionError.Ipc { error }
+    }
+    SessionProcessor {
+        state,
+        input,
+        limits,
+        capabilities: config.capabilities.clone(),
+        mode: config.mode,
+        resource_limits: config.limits,
+        metrics: SessionMetrics.empty(),
+        halted: false,
+        stop: .None,
+        error: .None,
+    }
+}
+
+pub fn SessionProcessor.from_args(
+    args: [str],
+    limits: freemix.plugins.IpcLimits,
+) -> SessionProcessor fails { SessionError } {
+    let config_opt: Option<freemix.plugins.HostConfig> = try {
+        match freemix.plugins.parse_host_args(clone_args(args))? {
+            .Run(config) => .Some(config),
+            .Help | .Version => .None,
+        }
+    } catch {
+        error => fail SessionError.Args { error }
+    }
+    match config_opt {
+        .Some(config) => SessionProcessor.new(config, limits)?,
+        .None => fail SessionError.Protocol {
+            detail: "arguments do not select host run mode".clone(),
+        },
+    }
+}
+
+pub fn SessionProcessor.metrics(processor: SessionProcessor) -> SessionMetrics {
+    processor.metrics
+}
+
+pub fn SessionProcessor.lifecycle_state(
+    processor: SessionProcessor,
+) -> freemix.plugins.HostLifecycleState {
+    processor.state.lifecycle.state
+}
+
+pub fn SessionProcessor.is_halted(processor: SessionProcessor) -> bool {
+    processor.halted
+}
+
+pub fn SessionProcessor.shutdown_requested(processor: SessionProcessor) -> bool {
+    processor.state.shutdown
+}
+
+pub fn SessionProcessor.error(processor: SessionProcessor) -> Option<SessionError> {
+    processor.error.clone()
+}
+
+pub fn SessionProcessor.pending_input(processor: SessionProcessor) -> u64 {
+    freemix.plugins.IpcStream.pending_len(processor.input)
+}
+
+pub fn SessionProcessor.capabilities(
+    processor: SessionProcessor,
+) -> freemix.plugins.HostCapabilityManifest {
+    processor.capabilities.clone()
+}
+
+pub fn SessionProcessor.mode(processor: SessionProcessor) -> freemix.plugins.HostMode {
+    processor.mode
+}
+
+pub fn SessionProcessor.resource_limits(
+    processor: SessionProcessor,
+) -> freemix.plugins.HostResourceLimits {
+    processor.resource_limits
+}
+
+pub fn SessionProcessor.allows(
+    processor: SessionProcessor,
+    capability: freemix.plugins.HostCapability,
+) -> bool {
+    freemix.plugins.HostCapabilityManifest.allows(processor.capabilities.clone(), capability)
+}
+
+pub fn SessionProcessor.require_capability(
+    processor: SessionProcessor,
+    capability: freemix.plugins.HostCapability,
+) -> () fails { freemix.plugins.HostCapabilityDenied } {
+    freemix.plugins.HostCapabilityManifest.require(processor.capabilities.clone(), capability)?
+}
+
+pub fn SessionProcessor.host(processor: SessionProcessor) -> freemix.plugin_api.PluginHost {
+    processor.state.host.clone()
+}
+
+pub fn SessionProcessor.rack_stage_count(processor: SessionProcessor) -> u64 {
+    processor.state.rack_stages.len()
+}
+
+priv fn emit_fatal_reply(
+    mut processor: SessionProcessor,
+    mut out: std.bytes.Bytes,
+    message_id: u64,
+    detail: str,
+) -> bool {
+    let reply = freemix.plugins.HostReply {
+        message_id,
+        payload: freemix.plugins.encode_child_fatal(detail.clone()),
+    }
+    let encoded: Option<Vec<u8>> = try {
+        .Some(freemix.plugins.encode_host_reply(reply, processor.limits)?)
+    } catch {
+        error => {
+            processor.error = .Some(SessionError.ReplyEncode { error })
+            .None
+        }
+    }
+    match encoded {
+        .Some(bytes) => {
+            out.push_bytes(bytes.view_of())
+            processor.metrics.replies_sent += 1
+            processor.metrics.fatal_replies += 1
+            true
+        }
+        .None => false,
+    }
+}
+
+priv fn fail_protocol(
+    mut processor: SessionProcessor,
+    mut out: std.bytes.Bytes,
+    detail: str,
+    malformed_frame: bool,
+) {
+    if malformed_frame {
+        processor.metrics.malformed_frames += 1
+    }
+    let _ = emit_fatal_reply(mut processor, mut out, 0, detail.clone())
+    let old_lc = processor.state.lifecycle.clone()
+    processor.state.lifecycle = force_lifecycle(mut old_lc, .Failed)
+    processor.error = .Some(SessionError.Protocol { detail: detail.clone() })
+    processor.stop = .Some(.ProtocolError)
+    processor.halted = true
+}
+
+/// Feeds an arbitrary chunk into the incremental framer and runs each complete
+/// frame through `ChildHostState`. Returns any encoded reply frames produced by
+/// this chunk. Partial frames stay buffered, a malformed frame poisons the
+/// session after one fatal reply, and a shutdown request halts further work.
+pub fn SessionProcessor.push_bytes(
+    mut processor: SessionProcessor,
+    bytes: [u8],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if processor.halted { return std.bytes.Bytes.into_vec(move out) }
+    freemix.plugins.IpcStream.push(mut processor.input, bytes)
+    loop {
+        let broken: Option<freemix.plugins.IpcError> = .None
+        let next: Option<freemix.plugins.IpcMessage> = try {
+            processor.input.next_frame()?
+        } catch {
+            error => {
+                broken = .Some(error)
+                .None
+            }
+        }
+        if broken is .Some(_) {
+            fail_protocol(mut processor, mut out, "ipc decode failed".clone(), true)
+            break
+        }
+        let frame = match next {
+            .Some(message) => message,
+            .None => break,
+        }
+        let frame_encoded: Option<Vec<u8>> = try {
+            .Some(freemix.plugins.encode_frame(frame, processor.limits)?)
+        } catch {
+            error => {
+                processor.error = .Some(SessionError.Ipc { error })
+                .None
+            }
+        }
+        let frame_bytes = match frame_encoded {
+            .Some(value) => value,
+            .None => {
+                fail_protocol(mut processor, mut out, "ipc frame encode failed".clone(), true)
+                break
+            }
+        }
+        processor.metrics.frames_received += 1
+        let replies = freemix.plugins.handle_host_message(mut processor.state, frame_bytes.view_of())
+        for reply in replies {
+            if !processor.halted {
+                let reply_encoded: Option<Vec<u8>> = try {
+                    .Some(freemix.plugins.encode_host_reply(reply.clone(), processor.limits)?)
+                } catch {
+                    error => {
+                        processor.error = .Some(SessionError.ReplyEncode { error })
+                        .None
+                    }
+                }
+                match reply_encoded {
+                    .Some(reply_bytes) => {
+                        out.push_bytes(reply_bytes.view_of())
+                        processor.metrics.replies_sent += 1
+                        let signal = freemix.plugins.decode_child_signal(reply.payload.clone())
+                        if signal is .Fatal { processor.metrics.fatal_replies += 1 }
+                    }
+                    .None => {
+                        let _ = emit_fatal_reply(
+                            mut processor,
+                            mut out,
+                            reply.message_id,
+                            "ipc reply encode failed".clone(),
+                        )
+                        processor.stop = .Some(.ProtocolError)
+                        processor.halted = true
+                    }
+                }
+            }
+        }
+        if !processor.halted && processor.state.lifecycle.state is .Failed {
+            processor.error = .Some(SessionError.Protocol {
+                detail: "child host lifecycle failed".clone(),
+            })
+            processor.stop = .Some(.ProtocolError)
+            processor.halted = true
+        }
+        if !processor.halted && processor.state.shutdown {
+            processor.metrics.shutdown_requested = true
+            processor.stop = .Some(.Shutdown)
+            processor.halted = true
+        }
+        if processor.halted { break }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Ends the session at EOF. A truncated trailing frame or failed host lifecycle
+/// is a protocol error; otherwise the lifecycle closes cleanly to Stopped.
+pub fn SessionProcessor.finish(mut processor: SessionProcessor) -> SessionStop {
+    match processor.stop {
+        .Some(stop) => return stop,
+        .None => {}
+    }
+    if processor.state.lifecycle.state is .Failed {
+        processor.error = .Some(SessionError.Protocol {
+            detail: "child host lifecycle failed".clone(),
+        })
+        processor.stop = .Some(.ProtocolError)
+        processor.halted = true
+        return .ProtocolError
+    }
+    if freemix.plugins.IpcStream.pending_len(processor.input) > 0 {
+        processor.error = .Some(SessionError.Protocol {
+            detail: "truncated frame at end of input".clone(),
+        })
+        processor.stop = .Some(.ProtocolError)
+        processor.halted = true
+        return .ProtocolError
+    }
+    let old_lc = processor.state.lifecycle.clone()
+    processor.state.lifecycle = close_lifecycle(mut old_lc)
+    processor.halted = true
+    processor.stop = .Some(.EndOfInput)
+    .EndOfInput
+}
+
+/// Pure whole-session entry point: parse CLI args, run all input bytes through
+/// the framed host protocol, and return encoded replies plus session metrics.
+pub fn run_session_bytes(args: [str], input_bytes: [u8]) -> SessionRunResult {
+    let parse_error: Option<freemix.plugins.HostArgsError> = .None
+    let action_opt: Option<freemix.plugins.HostAction> = try {
+        .Some(freemix.plugins.parse_host_args(clone_args(args))?)
+    } catch {
+        error => {
+            parse_error = .Some(error)
+            .None
+        }
+    }
+    match parse_error {
+        .Some(error) => {
+            let empty = std.bytes.Bytes.new()
+            return SessionRunResult {
+                output: empty,
+                metrics: SessionMetrics.empty(),
+                stop: .ArgsError,
+                clean_shutdown: false,
+                error: .Some(SessionError.Args { error }),
+                exit_code: EXIT_USAGE,
+            }
+        }
+        .None => {}
+    }
+    let action = match action_opt {
+        .Some(value) => value,
+        .None => {
+            let empty = std.bytes.Bytes.new()
+            return SessionRunResult {
+                output: empty,
+                metrics: SessionMetrics.empty(),
+                stop: .ArgsError,
+                clean_shutdown: false,
+                error: .Some(SessionError.Protocol {
+                    detail: "host arguments were not parsed".clone(),
+                }),
+                exit_code: EXIT_USAGE,
+            }
+        }
+    }
+    match action {
+        .Help => {
+            let out = std.bytes.Bytes.new()
+            out.push_str(HELP_TEXT)
+            out.push_str("\n")
+            SessionRunResult {
+                output: out,
+                metrics: SessionMetrics.empty(),
+                stop: .Help,
+                clean_shutdown: true,
+                error: .None,
+                exit_code: EXIT_OK,
+            }
+        }
+        .Version => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("freemix-plugin-host ${PLUGIN_HOST_VERSION}\n")
+            SessionRunResult {
+                output: out,
+                metrics: SessionMetrics.empty(),
+                stop: .Version,
+                clean_shutdown: true,
+                error: .None,
+                exit_code: EXIT_OK,
+            }
+        }
+        .Run(config) => {
+            let init_error: Option<SessionError> = .None
+            let processor_opt: Option<SessionProcessor> = try {
+                .Some(SessionProcessor.new(config, freemix.plugins.IpcLimits.default_limits())?)
+            } catch {
+                error => {
+                    init_error = .Some(error)
+                    .None
+                }
+            }
+            let built = match processor_opt {
+                .Some(value) => value,
+                .None => {
+                    let empty = std.bytes.Bytes.new()
+                    let init_failure = match init_error {
+                        .Some(error) => error,
+                        .None => SessionError.Protocol {
+                            detail: "could not initialize session".clone(),
+                        },
+                    }
+                    return SessionRunResult {
+                        output: empty,
+                        metrics: SessionMetrics.empty(),
+                        stop: .ProtocolError,
+                        clean_shutdown: false,
+                        error: .Some(init_failure.clone()),
+                        exit_code: session_error_exit_code(init_failure),
+                    }
+                }
+            }
+            let reply_bytes = SessionProcessor.push_bytes(mut built, input_bytes)
+            let metrics = SessionProcessor.metrics(built)
+            let stop = SessionProcessor.finish(mut built)
+            let error = SessionProcessor.error(built)
+            let clean_shutdown = stop is .EndOfInput || stop is .Shutdown
+            let exit_code = match error.clone() {
+                .Some(value) => session_error_exit_code(value),
+                .None => if stop is .ProtocolError { EXIT_PROTOCOL } else { EXIT_OK },
+            }
+            SessionRunResult {
+                output: std.bytes.Bytes.from_vec(move reply_bytes),
+                metrics,
+                stop,
+                clean_shutdown,
+                error,
+                exit_code,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic demo and --once transcript builders / renderers
+// ---------------------------------------------------------------------------
+
+pub fn render_child_signal(signal: freemix.plugins.ChildSignal) -> str {
+    match signal.clone() {
+        .Ready => "ready",
+        .Heartbeat { usage } => "heartbeat memory=${usage.memory_bytes} fuel=${usage.fuel} operation-ms=${usage.operation_ms}",
+        .Reply { request_tag, ok, text } => {
+            let _ = request_tag
+            if ok {
+                text.clone()
+            } else if text.starts_with("error ") {
+                text.clone()
+            } else {
+                "error ${text}"
+            }
+        }
+        .RackSamples { samples } => {
+            let line = "rack ${samples.len()} samples:"
+            for sample in samples {
+                line.push(" ${std.text.show(sample)}")
+            }
+            line
+        }
+        .Fatal { detail } => "fatal ${detail}",
+        .Malformed { detail } => "malformed ${detail}",
+    }
+}
+
+pub fn render_reply_frames(
+    bytes: [u8],
+    limits: freemix.plugins.IpcLimits,
+) -> Vec<str> fails { freemix.plugins.IpcError } {
+    let messages = freemix.plugins.decode_all(bytes, limits)?
+    let lines: Vec<str> = Vec.new()
+    for message in messages {
+        let signal = freemix.plugins.decode_child_signal(message.payload.clone())
+        lines.push(render_child_signal(signal))
+    }
+    lines
+}
+
+pub fn demo_host_args() -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    args.push("--mode".clone())
+    args.push("wasm".clone())
+    args.push("--allow-clock".clone())
+    args.push("monotonic".clone())
+    args.push("--allow-command".clone())
+    args.push("switch.preview".clone())
+    args.push("--allow-fs-read".clone())
+    args.push("/media".clone())
+    args.push("--max-memory-bytes".clone())
+    args.push("4096".clone())
+    args
+}
+
+pub fn once_host_args() -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    args.push("--mode".clone())
+    args.push("wasm".clone())
+    args
+}
+
+priv fn append_frame(
+    mut out: std.bytes.Bytes,
+    id: u64,
+    payload: Vec<u8>,
+    limits: freemix.plugins.IpcLimits,
+) -> () fails { freemix.plugins.IpcError } {
+    let frame = freemix.plugins.encode_frame(
+        freemix.plugins.IpcMessage.new(id, payload),
+        limits,
+    )?
+    out.push_bytes(frame.view_of())
+}
+
+pub fn demo_input_frames() -> Vec<u8> fails { freemix.plugins.IpcError } {
+    let limits = freemix.plugins.IpcLimits.default_limits()
+    let out = std.bytes.Bytes.new()
+    append_frame(
+        mut out,
+        1,
+        freemix.plugins.encode_host_hello(HOST_API_MAJOR, HOST_API_MINOR),
+        limits,
+    )?
+    append_frame(mut out, 2, freemix.plugins.encode_host_control("ping"), limits)?
+    append_frame(mut out, 3, freemix.plugins.encode_host_control("status"), limits)?
+    append_frame(
+        mut out,
+        4,
+        freemix.plugins.encode_host_plugin_line("discover dev.mixer 1 2 3"),
+        limits,
+    )?
+    append_frame(
+        mut out,
+        5,
+        freemix.plugins.encode_host_plugin_line("validate dev.mixer"),
+        limits,
+    )?
+    append_frame(
+        mut out,
+        6,
+        freemix.plugins.encode_host_plugin_line("load dev.mixer"),
+        limits,
+    )?
+    append_frame(
+        mut out,
+        7,
+        freemix.plugins.encode_host_plugin_line("start dev.mixer"),
+        limits,
+    )?
+    append_frame(
+        mut out,
+        8,
+        freemix.plugins.encode_host_plugin_line("request dev.mixer audio.process"),
+        limits,
+    )?
+    append_frame(
+        mut out,
+        9,
+        freemix.plugins.encode_host_plugin_line("decide dev.mixer audio.process grant"),
+        limits,
+    )?
+    let stages: Vec<freemix.plugins.RackStageSpec> = [
+        freemix.plugins.RackStageSpec.Trim { gain_millidb: -6000, bypassed: false },
+        freemix.plugins.RackStageSpec.Polarity { bypassed: false },
+    ]
+    let samples: Vec<f32> = [0.5, -0.25]
+    append_frame(
+        mut out,
+        10,
+        freemix.plugins.encode_host_process_rack(stages, samples),
+        limits,
+    )?
+    append_frame(mut out, 11, freemix.plugins.encode_host_shutdown(), limits)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn once_input_frames(command_line: str) -> Vec<u8> fails { freemix.plugins.IpcError } {
+    let limits = freemix.plugins.IpcLimits.default_limits()
+    let out = std.bytes.Bytes.new()
+    append_frame(
+        mut out,
+        1,
+        freemix.plugins.encode_host_hello(HOST_API_MAJOR, HOST_API_MINOR),
+        limits,
+    )?
+    append_frame(
+        mut out,
+        2,
+        freemix.plugins.encode_host_plugin_line(command_line.clone()),
+        limits,
+    )?
+    std.bytes.Bytes.into_vec(move out)
+}

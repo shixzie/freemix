@@ -1,0 +1,131 @@
+/// Daemon render service seam: `service SceneRenderer` with a pure CPU layer
+/// and a title-service layer, plus a `render_and_present` integration helper
+/// composed against the existing `Compositor` + `VideoOut` authorities.
+namespace freemix.render
+
+/// Mutable state owned by renderer layers: compiled-grade cache, title frame
+/// cache, and completed render counter.
+pub struct SceneRendererState {
+    pub grade_cache: CompiledGradeCache
+    pub title_cache: TitleRenderCache
+    pub renders: u64
+}
+
+pub fn SceneRendererState.new() -> SceneRendererState {
+    SceneRendererState {
+        grade_cache: CompiledGradeCache.new(),
+        title_cache: TitleRenderCache.new(),
+        renders: 0u64,
+    }
+}
+
+/// Rasterizes render targets from a plan and source frames.
+pub service SceneRenderer default SceneRenderer.Cpu {
+    fn render_target(
+        input: ShowRenderInput,
+        target: RenderTarget,
+        frames: Vec<SourceFrame>,
+        grades: GradeSet,
+    ) -> RenderOutput fails { RenderError }
+    fn renders_completed() -> u64
+}
+
+/// Pure CPU reference layer: plans, rasterizes titles with the pure
+/// `render_scene_at` path, applies cached grades, composes through the CPU
+/// compositor, and caches title frames + compiled grades in its layer state.
+pub layer SceneRenderer.Cpu: SceneRenderer {
+    let state: std.sync.Mutex<SceneRendererState> = std.sync.Mutex.new(SceneRendererState.new())
+
+    fn render_target(
+        input: ShowRenderInput,
+        target: RenderTarget,
+        frames: Vec<SourceFrame>,
+        grades: GradeSet,
+    ) -> RenderOutput fails { RenderError } {
+        state.with_try(|mut s: SceneRendererState| -> RenderOutput {
+            let out = render_scene_plan(
+                input.clone(),
+                target,
+                frames.clone(),
+                grades.clone(),
+                mut s.grade_cache,
+                mut s.title_cache,
+            )?
+            s.renders += 1u64
+            out
+        })
+    }
+
+    fn renders_completed() -> u64 {
+        state.with { mut s => s.renders }
+    }
+}
+
+/// Title-service layer: rasterizes resolved title overlays through
+/// `freemix.titles.TitleRenderer` instead of the pure function.
+pub layer SceneRenderer.Titled: SceneRenderer needs { freemix.titles.TitleRenderer } {
+    let state: std.sync.Mutex<SceneRendererState> = std.sync.Mutex.new(SceneRendererState.new())
+
+    fn render_target(
+        input: ShowRenderInput,
+        target: RenderTarget,
+        frames: Vec<SourceFrame>,
+        grades: GradeSet,
+    ) -> RenderOutput fails { RenderError } {
+        let plan = plan_scene_render(input.clone(), target)?
+        let titles = render_titles_service(plan.clone())?
+        state.with_try(|mut s: SceneRendererState| -> RenderOutput {
+            let out = assemble_scene_plan(
+                plan.clone(),
+                frames.clone(),
+                grades.clone(),
+                mut s.grade_cache,
+                mut s.title_cache,
+                titles.clone(),
+                false,
+            )?
+            s.renders += 1u64
+            out
+        })
+    }
+
+    fn renders_completed() -> u64 {
+        state.with { mut s => s.renders }
+    }
+}
+
+pub bundle SceneRendererBundle = { SceneRenderer.Cpu }
+
+pub bundle SceneRendererTitledBundle = { SceneRenderer.Titled }
+
+pub bundle RenderRig = { SceneRenderer.Cpu, ImageFetcher.Offline }
+
+/// Plans, rasterizes titles, grades, composes through the `Compositor`
+/// authority service, applies multiview overlays + program grade, and presents
+/// the frame through `freemix.caps.VideoOut`.
+pub fn render_and_present(
+    output: u64,
+    input: ShowRenderInput,
+    target: RenderTarget,
+    frames: Vec<SourceFrame>,
+    grades: GradeSet,
+) -> RenderOutput needs { freemix.compositor.Compositor, freemix.caps.VideoOut } fails { RenderError, freemix.caps.SinkError } {
+    let plan = plan_scene_render(input.clone(), target)?
+    let grade_cache = CompiledGradeCache.new()
+    let title_cache = TitleRenderCache.new()
+    let prep = prepare_scene_composition(
+        plan,
+        frames,
+        grades.clone(),
+        mut grade_cache,
+        mut title_cache,
+        [],
+        true,
+    )?
+    let composed = try {
+        freemix.compositor.Compositor.compose(prep.exec_plan.clone(), prep.inputs.clone())?
+    } catch { e => fail RenderError.Compositor(e) }
+    let out = finalize_scene_output(prep, composed, grades, mut grade_cache)?
+    freemix.caps.VideoOut.present(output, out.frame.clone())?
+    out
+}

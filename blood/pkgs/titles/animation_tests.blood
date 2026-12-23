@@ -1,0 +1,172 @@
+namespace freemix.titles
+
+priv fn approx(a: f64, b: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= 0.000_1 } else { d <= 0.000_1 }
+}
+
+test "easing endpoints, exact formulas, and bounds" {
+    let all: [Easing; 19] = [
+        .Linear, .Smoothstep, .QuadIn, .QuadOut, .QuadInOut,
+        .CubicIn, .CubicOut, .CubicInOut, .SineIn, .SineOut,
+        .SineInOut, .ExpoIn, .ExpoOut, .ExpoInOut, .BackIn,
+        .BackOut, .BackInOut, .ElasticIn, .ElasticOut,
+    ]
+    for easing in all {
+        assert ease(easing, 0.0) == 0.0
+        assert ease(easing, 1.0) == 1.0
+        assert ease(easing, -2.0) == 0.0
+        assert ease(easing, 5.0) == 1.0
+    }
+    assert approx(ease(.Linear, 0.5), 0.5)
+    assert approx(ease(.Smoothstep, 0.5), 0.5)
+    assert approx(ease(.QuadIn, 0.5), 0.25)
+    assert approx(ease(.QuadOut, 0.5), 0.75)
+    assert approx(ease(.QuadInOut, 0.5), 0.5)
+    assert approx(ease(.CubicIn, 0.5), 0.125)
+    assert approx(ease(.CubicOut, 0.5), 0.875)
+    assert approx(ease(.CubicInOut, 0.25), 0.0625)
+    assert approx(ease(.SineIn, 0.5), 1.0 - std.f64.cos(3.141_592_653_589_793 / 4.0))
+    assert approx(ease(.SineOut, 0.5), std.f64.sin(3.141_592_653_589_793 / 4.0))
+    assert approx(ease(.SineInOut, 0.5), 0.5)
+    let expo_half = (1.0 - std.f64.pow(2.0, -5.0)) * 1.000_977_5
+    assert approx(ease(.ExpoOut, 0.5), expo_half)
+    assert approx(ease(.ExpoIn, 0.5), (std.f64.pow(2.0, -5.0) - 0.000_976_562_5) * 1.000_977_5)
+    let back_out = 1.0 - 2.25 * 0.25 * 0.25 * 0.25 + 1.25 * 0.25 * 0.25
+    assert approx(ease(.BackOut, 0.75), back_out)
+    assert ease(.BackOut, 0.75) > 1.0
+    assert ease(.ElasticOut, 0.5) > 1.0
+    assert ease(.BackIn, 0.25) < 0.0
+    assert ease(.ElasticIn, 0.5) < 0.0
+    assert ease(.ElasticInOut, 0.25) < 0.5
+    assert approx(lerp(10.0, 20.0, 0.25), 12.5)
+    assert approx(ease_between(0.0, 10.0, .QuadIn, 0.5), 2.5)
+    assert progress(100, 100, 200) == 0.0
+    assert progress(200, 100, 200) == 0.5
+    assert progress(300, 100, 200) == 1.0
+    assert progress(101, 100, 0) == 1.0
+    assert approx(eased_progress(.QuadOut, 200, 100, 200), 0.75)
+}
+
+test "easing property: simple curves are monotonic" {
+    verify.property(.{ seed: 31, trials: 100 }) { mut t =>
+        let a = t.uint_span(0, 1_000).to_f64() / 1000.0
+        let b = t.uint_span(0, 1_000).to_f64() / 1000.0
+        let lo = std.num.min(a, b)
+        let hi = std.num.max(a, b)
+        let curves: [Easing; 8] = [
+            .Linear, .QuadIn, .QuadOut, .CubicIn, .CubicOut, .SineIn, .SineOut, .ExpoOut,
+        ]
+        let ok = true
+        for curve in curves {
+            if ease(curve, lo) > ease(curve, hi) + 0.000_001 { ok = false }
+        }
+        ok
+    }
+}
+
+priv fn animation_demo_template() -> TitleTemplate {
+    let a = Element.new_shape(ElementId.new(1), "A", Bounds.new(0, 0, 10, 10), ShapeStyle.rect(COLOR_RED))
+    let b = Element.new_shape(ElementId.new(2), "B", Bounds.new(20, 0, 10, 10), ShapeStyle.rect(COLOR_BLUE))
+    let opacity_a = AnimationTrack.fade(ElementId.new(1), 0, 255, 1_000, .Linear)
+    let opacity_b = AnimationTrack.fade(ElementId.new(2), 0, 255, 1_000, .Linear)
+    let slide = AnimationTrack.slide_x(ElementId.new(1), 0, 100, 1_000, .Linear)
+    let y = AnimationTrack.slide_y(ElementId.new(1), -20, 0, 1_000, .Linear)
+    let scale = AnimationTrack.scale(ElementId.new(1), 5_000, 10_000, 1_000, .Linear)
+    let rotate = AnimationTrack.rotate(ElementId.new(1), 0, 90_000, 1_000, .Linear)
+    let tracks: Vec<AnimationTrack> = [opacity_a, opacity_b, slide, y, scale, rotate]
+    let anim = TitleAnimation {
+        in_duration_ms: 1_000,
+        out_duration_ms: 1_000,
+        stagger_ms: 100,
+        tracks,
+    }
+    let template = TitleTemplate {
+        id: TemplateId.new(3),
+        name: "Animated".clone(),
+        width: 64,
+        height: 64,
+        background: COLOR_TRANSPARENT,
+        fields: [],
+        elements: [a, b].to_vec(),
+        animation: anim,
+    }
+    template
+}
+
+test "keyframe sampling interpolates and clamps" {
+    let keys: Vec<Keyframe> = [Keyframe.new(0, 100, .QuadOut), Keyframe.linear(1_000, 200)]
+    let track = AnimationTrack.new(ElementId.new(1), .OffsetX, keys)
+    assert sample_track(track.clone(), -5.0) == 100.0
+    assert sample_track(track.clone(), 0.0) == 100.0
+    assert approx(sample_track(track.clone(), 500.0), 175.0)
+    assert sample_track(track.clone(), 1_000.0) == 200.0
+    assert sample_track(track, 5_000.0) == 200.0
+    let single = AnimationTrack.single(ElementId.new(1), .Opacity, 300, 128)
+    assert sample_track(single, 100.0) == 128.0
+    assert AnimationProperty.Opacity.default_value() == 255
+    assert AnimationProperty.Scale.default_value() == 10_000
+    assert AnimationProperty.Rotation.default_value() == 0
+}
+
+test "title animation evaluates in, hold, and reversed out with stagger" {
+    let template = animation_demo_template()
+    let anim = template.animation.clone()
+    assert anim.in_duration_ms == 1_000 && anim.out_duration_ms == 1_000 && anim.stagger_ms == 100
+    assert anim.track_count() == 6
+    assert anim.track_for(ElementId.new(1), .Opacity) is .Some(_)
+    assert anim.track_for(ElementId.new(9), .Opacity) is .None
+
+    let in_start = sample_pose(anim.clone(), ElementId.new(1), 0, 0, .In)
+    assert in_start.opacity == 0.0
+    assert in_start.offset_x == 0.0
+    assert in_start.offset_y == -20.0
+    assert in_start.scale == 0.5
+    assert in_start.rotation_deg == 0.0
+    let in_150 = sample_pose(anim.clone(), ElementId.new(2), 1, 150, .In)
+    assert approx(in_150.opacity, 0.05)
+    let delayed = sample_pose(anim.clone(), ElementId.new(2), 1, 50, .In)
+    assert delayed.opacity == 0.0
+    let in_end = sample_pose(anim.clone(), ElementId.new(1), 0, 1_000, .In)
+    assert approx(in_end.opacity, 1.0)
+    assert approx(in_end.offset_x, 100.0)
+    assert approx(in_end.offset_y, 0.0)
+    assert approx(in_end.scale, 1.0)
+    assert approx(in_end.rotation_deg, 90.0)
+    let hold_b = sample_pose(anim.clone(), ElementId.new(2), 1, 10_000, .Hold)
+    assert approx(hold_b.opacity, 1.0)
+    let out_start = sample_pose(anim.clone(), ElementId.new(1), 0, 0, .Out)
+    assert approx(out_start.opacity, 1.0)
+    assert approx(out_start.offset_x, 100.0)
+    let out_mid = sample_pose(anim.clone(), ElementId.new(1), 0, 500, .Out)
+    assert approx(out_mid.opacity, 0.5)
+    assert approx(out_mid.offset_x, 50.0)
+    assert approx(out_mid.scale, 0.75)
+    assert approx(out_mid.rotation_deg, 45.0)
+    let out_b = sample_pose(anim.clone(), ElementId.new(2), 1, 500, .Out)
+    assert approx(out_b.opacity, 0.6)
+    let out_end = sample_pose(anim.clone(), ElementId.new(1), 0, 1_000, .Out)
+    assert approx(out_end.opacity, 0.0)
+    assert approx(out_end.offset_x, 0.0)
+    let out_end_b = sample_pose(anim.clone(), ElementId.new(2), 1, 1_100, .Out)
+    assert approx(out_end_b.opacity, 0.0)
+
+    let identity = sample_pose(anim.clone(), ElementId.new(9), 0, 0, .In)
+    assert identity.opacity == 1.0 && identity.offset_x == 0.0 && identity.offset_y == 0.0
+    assert identity.scale == 1.0 && identity.rotation_deg == 0.0
+    let via_template = anim.pose_for(template.clone(), ElementId.new(1), 500, .In)
+    let direct = sample_pose(anim.clone(), ElementId.new(1), 0, 500, .In)
+    assert approx(via_template.opacity, direct.opacity)
+    assert phase_at(anim.clone(), 200) == .In
+    assert phase_at(anim.clone(), 2_000) == .Hold
+    let moved = ElementPose.identity().offset(5, -3)
+    assert moved.offset_x == 5.0 && moved.offset_y == -3.0
+    assert ElementPose.identity().opacity == 1.0
+
+    let made = TitleAnimation.empty()
+    made.push_track(AnimationTrack.single(ElementId.new(1), .Opacity, 10, 42))
+    assert made.track_count() == 1
+    assert made.with_stagger(50).stagger_ms == 50
+    assert made.with_durations(30, 40).out_duration_ms == 40
+    assert TitleAnimation.empty().is_static()
+}

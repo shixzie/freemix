@@ -1,0 +1,475 @@
+/// Fixed-point easing curves and easing preset identifiers.
+namespace freemix.animation
+
+/// Q16 fixed-point `1.0`.
+pub const EASE_ONE: u32 = 65_536
+/// Smallest permitted cubic-bezier control `y`, `-1.0` in Q16.
+pub const MIN_BEZIER_Y: i32 = -65_536
+/// Largest permitted cubic-bezier control `y`, `2.0` in Q16.
+pub const MAX_BEZIER_Y: i32 = 131_072
+
+/// A CSS-style cubic bezier from `(0, 0)` through `(x1, y1)` and `(x2, y2)` to `(1, 1)`.
+@derive(Copy, Eq, Show)
+pub struct CubicBezier {
+    priv x1: u32
+    priv y1: i32
+    priv x2: u32
+    priv y2: i32
+}
+
+@derive(Copy, Eq, Show)
+pub enum EasingError {
+    ControlXOutOfRange(u32)
+    ControlYOutOfRange(i32)
+}
+
+pub fn CubicBezier.new(x1: u32, y1: i32, x2: u32, y2: i32) -> CubicBezier fails { EasingError } {
+    if x1 > EASE_ONE { fail EasingError.ControlXOutOfRange(x1) }
+    if x2 > EASE_ONE { fail EasingError.ControlXOutOfRange(x2) }
+    if y1 < MIN_BEZIER_Y || y1 > MAX_BEZIER_Y { fail EasingError.ControlYOutOfRange(y1) }
+    if y2 < MIN_BEZIER_Y || y2 > MAX_BEZIER_Y { fail EasingError.ControlYOutOfRange(y2) }
+    CubicBezier { x1, y1, x2, y2 }
+}
+
+pub fn CubicBezier.control_points(c: CubicBezier) -> (u32, i32, u32, i32) {
+    (c.x1, c.y1, c.x2, c.y2)
+}
+
+pub fn CubicBezier.apply(c: CubicBezier, progress: u32) -> i32 {
+    let clamped = if progress > EASE_ONE { EASE_ONE } else { progress }
+    let target = bi_u64(clamped.to_u64()).shl(48u64)
+    let low: u64 = 0
+    let high: u64 = 65_536
+    while low < high {
+        let middle = low + (high - low) / 2
+        if bezier_x_q64(c, middle) >= target {
+            high = middle
+        } else {
+            low = middle + 1
+        }
+    }
+    let y = bezier_y_q64(c, low)
+    let rounded = bfloor_div(y.add(bi_u64(1).shl(47u64)), bi_u64(1).shl(48u64))
+    sat_i32(rounded)
+}
+
+priv fn bezier_x_q64(c: CubicBezier, t: u64) -> std.bigint.BigInt {
+    let tb = bi_u64(t)
+    let one = bi_u64(65_536)
+    let u = one.sub(tb)
+    let x1 = bi_u64(c.x1.to_u64())
+    let x2 = bi_u64(c.x2.to_u64())
+    let term1 = u.mul(u).mul(tb).mul(x1).mul(bi_u64(3))
+    let term2 = u.mul(tb).mul(tb).mul(x2).mul(bi_u64(3))
+    let term3 = tb.mul(tb).mul(tb).mul(one)
+    term1.add(term2).add(term3)
+}
+
+priv fn bezier_y_q64(c: CubicBezier, t: u64) -> std.bigint.BigInt {
+    let tb = bi_u64(t)
+    let one = bi_u64(65_536)
+    let u = one.sub(tb)
+    let y1 = bi_i64(c.y1.to_i64())
+    let y2 = bi_i64(c.y2.to_i64())
+    let term1 = u.mul(u).mul(tb).mul(y1).mul(bi_u64(3))
+    let term2 = u.mul(tb).mul(tb).mul(y2).mul(bi_u64(3))
+    let term3 = tb.mul(tb).mul(tb).mul(one)
+    term1.add(term2).add(term3)
+}
+
+/// An easing curve applied to the interval from one keyframe to the next.
+@derive(Copy, Eq, Show)
+pub enum Easing {
+    Linear
+    Step
+    QuadIn
+    QuadOut
+    QuadInOut
+    CubicIn
+    CubicOut
+    CubicInOut
+    CubicBezier(CubicBezier)
+    Hold
+    SineIn
+    SineOut
+    SineInOut
+    BackIn
+    BackOut
+    BackInOut
+    BounceIn
+    BounceOut
+    BounceInOut
+}
+
+pub fn Easing.apply(e: Easing, progress: u32) -> i32 {
+    let p: u64 = if progress > EASE_ONE { EASE_ONE.to_u64() } else { progress.to_u64() }
+    let one: u64 = 65_536
+    let value: u64 = match e {
+        .Linear => p
+        .Step | .Hold => if p >= one { one } else { 0 }
+        .QuadIn => quad_in(p)
+        .QuadOut => one - quad_in(one - p)
+        .QuadInOut => {
+            if 2 * p < one {
+                round_div(2 * p * p, one)
+            } else {
+                let q = one - p
+                one - round_div(2 * q * q, one)
+            }
+        }
+        .CubicIn => cubic_in(p)
+        .CubicOut => one - cubic_in(one - p)
+        .CubicInOut => {
+            if 2 * p < one {
+                round_div(4 * p * p * p, one * one)
+            } else {
+                let q = one - p
+                one - round_div(4 * q * q * q, one * one)
+            }
+        }
+        .CubicBezier(curve) => return curve.apply(progress),
+        .SineIn => sine_in(p),
+        .SineOut => one - sine_in(one - p),
+        .SineInOut => {
+            if 2 * p < one {
+                sine_in_out_low(p)
+            } else {
+                one - sine_in_out_low(one - p)
+            }
+        }
+        .BackIn => return back_in(p),
+        .BackOut => return 65_536i32 - back_in(one - p),
+        .BackInOut => {
+            return if 2 * p < one {
+                back_in_out_low(p)
+            } else {
+                65_536i32 - back_in_out_low(one - p)
+            }
+        }
+        .BounceIn => one - bounce_out(one - p),
+        .BounceOut => bounce_out(p),
+        .BounceInOut => {
+            if 2 * p < one {
+                bounce_in_out_low(p)
+            } else {
+                one - bounce_in_out_low(one - p)
+            }
+        }
+    }
+    value.to_i32()
+}
+
+priv const HALF_PI_Q60: u64 = 1_811_004_864_519_280_711
+
+priv fn bdiv(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    try { a.div(b)? } catch { std.DivByZero {} => bi_zero() }
+}
+
+priv fn bfloor_div(n: std.bigint.BigInt, d: std.bigint.BigInt) -> std.bigint.BigInt {
+    let q = bdiv(n, d)
+    let r = try { n.rem(d)? } catch { std.DivByZero {} => bi_zero() }
+    if r.is_neg() { q.sub(bi_one()) } else { q }
+}
+
+priv fn bceil_div(n: std.bigint.BigInt, d: std.bigint.BigInt) -> std.bigint.BigInt {
+    let q = bdiv(n, d)
+    let r = try { n.rem(d)? } catch { std.DivByZero {} => bi_zero() }
+    if r.is_neg() || r.is_zero() { q } else { q.add(bi_one()) }
+}
+
+priv fn bi_i64(n: i64) -> std.bigint.BigInt { std.bigint.BigInt.from_i64(n) }
+priv fn bi_u64(n: u64) -> std.bigint.BigInt { std.bigint.BigInt.from_u64(n) }
+priv fn bi_zero() -> std.bigint.BigInt { std.bigint.BigInt.zero() }
+priv fn bi_one() -> std.bigint.BigInt { std.bigint.BigInt.one() }
+
+priv fn sat_i32(x: std.bigint.BigInt) -> i32 {
+    let v = try { x.to_i64_checked()? } catch {
+        std.Overflow {} => return if x.is_neg() { -2_147_483_648i32 } else { 2_147_483_647i32 }
+    }
+    if v > 2_147_483_647 { 2_147_483_647 } else if v < -2_147_483_648 { -2_147_483_648 } else { v.to_i32() }
+}
+
+priv fn sat_i64(x: std.bigint.BigInt) -> i64 {
+    try { x.to_i64_checked()? } catch {
+        std.Overflow {} => if x.is_neg() { -9_223_372_036_854_775_808 } else { 9_223_372_036_854_775_807 }
+    }
+}
+
+/// `1 - cos(pi/2 * p)` by its Taylor series in Q60, rounded to Q16.
+priv fn one_minus_cos_q60(angle: std.bigint.BigInt) -> std.bigint.BigInt {
+    let square = angle.mul(angle).shr(60u64)
+    let term = bdiv(square, bi_u64(2))
+    let sum = term.clone()
+    let k: u64 = 2
+    while k <= 11 {
+        let denom = bi_u64((2 * k - 1) * (2 * k))
+        term = bdiv(term.mul(square).shr(60u64), denom)
+        if k % 2 == 0 {
+            sum = sum.sub(term)
+        } else {
+            sum = sum.add(term)
+        }
+        k += 1
+    }
+    sum
+}
+
+priv fn round_q60(value: std.bigint.BigInt, extra: u64) -> u64 {
+    let shift = 44 + extra
+    let half = bi_one().shl(shift - 1)
+    let rounded = bfloor_div(value.add(half), bi_one().shl(shift))
+    let capped = if rounded > bi_u64(65_536) { bi_u64(65_536) } else { rounded }
+    try { capped.to_u64_checked()? } catch { std.Overflow {} => 65_536 }
+}
+
+priv fn sine_in(p: u64) -> u64 {
+    let angle = bdiv(bi_u64(HALF_PI_Q60).mul(bi_u64(p)), bi_u64(65_536))
+    round_q60(one_minus_cos_q60(angle), 0)
+}
+
+priv fn sine_in_out_low(p: u64) -> u64 {
+    let angle = bdiv(bi_u64(HALF_PI_Q60).mul(bi_u64(2 * p)), bi_u64(65_536))
+    round_q60(one_minus_cos_q60(angle), 1)
+}
+
+priv const BACK_C1: i64 = 170_158
+priv const BACK_DENOMINATOR: i64 = 100_000
+priv const BACK_C2: i64 = 25_949_095
+priv const BACK_C2_DENOMINATOR: i64 = 10_000_000
+
+priv fn round_signed(num: std.bigint.BigInt, den: std.bigint.BigInt) -> i32 {
+    let rounded = bfloor_div(num.add(bdiv(den.clone(), bi_u64(2))), den)
+    sat_i32(rounded)
+}
+
+priv fn back_in(p: u64) -> i32 {
+    let pb = bi_u64(p)
+    let one = bi_u64(65_536)
+    let c1 = bi_i64(BACK_C1)
+    let den = bi_i64(BACK_DENOMINATOR)
+    let factor = pb.mul(bi_i64(BACK_C1 + BACK_DENOMINATOR)).sub(c1.mul(one))
+    let numerator = pb.mul(pb).mul(factor)
+    round_signed(numerator, den.mul(bi_u64(65_536)).mul(bi_u64(65_536)))
+}
+
+priv fn back_in_out_low(p: u64) -> i32 {
+    let u = bi_u64(2 * p)
+    let one = bi_u64(65_536)
+    let c2 = bi_i64(BACK_C2)
+    let den = bi_i64(BACK_C2_DENOMINATOR)
+    let factor = u.mul(bi_i64(BACK_C2 + BACK_C2_DENOMINATOR)).sub(c2.mul(one))
+    let numerator = u.mul(u).mul(factor)
+    let denominator = bi_i64(2).mul(den).mul(bi_u64(65_536)).mul(bi_u64(65_536))
+    round_signed(numerator, denominator)
+}
+
+priv fn bounce_out_q36(p: u64) -> u64 {
+    let eleven_p = 11 * p
+    let a: u64 = 0
+    let c: u64 = 0
+    if eleven_p < 4 * 65_536 {
+        a = 0
+        c = 0
+    } else if eleven_p < 8 * 65_536 {
+        a = 3 << 17
+        c = 3 << 34
+    } else if eleven_p < 10 * 65_536 {
+        a = 9 << 16
+        c = 15 << 32
+    } else {
+        a = 21 << 15
+        c = 63 << 30
+    }
+    let distance = if eleven_p >= a { eleven_p - a } else { a - eleven_p }
+    distance * distance + c
+}
+
+priv fn bounce_out(p: u64) -> u64 {
+    (bounce_out_q36(p) + (1 << 19)) >> 20
+}
+
+priv fn bounce_in_out_low(p: u64) -> u64 {
+    let value = (1u64 << 36) - bounce_out_q36(65_536 - 2 * p)
+    (value + (1 << 20)) >> 21
+}
+
+priv fn quad_in(p: u64) -> u64 { round_div(p * p, 65_536) }
+
+priv fn cubic_in(p: u64) -> u64 { round_div(p * p * p, 65_536 * 65_536) }
+
+priv fn round_div(numerator: u64, denominator: u64) -> u64 {
+    (numerator + denominator / 2) / denominator
+}
+
+/// Q16 progress `floor(elapsed * EASE_ONE / duration)`; `EASE_ONE` when elapsed >= duration.
+pub fn progress_q16(elapsed: u64, duration: u64) -> u32 {
+    if duration == 0 || elapsed >= duration {
+        return EASE_ONE
+    }
+    let value = bdiv(bi_u64(elapsed).mul(bi_u64(65_536)), bi_u64(duration))
+    let n = try { value.to_u64_checked()? } catch { std.Overflow {} => return EASE_ONE }
+    if n > 65_536 { EASE_ONE } else { n.to_u32() }
+}
+
+/// `from + trunc((to - from) * eased / EASE_ONE)`, saturating at the `i64` range.
+pub fn ease_between(from: i64, to: i64, eased: i32) -> i64 {
+    let difference = bi_i64(to).sub(bi_i64(from))
+    let offset = bdiv(difference.mul(bi_i64(eased.to_i64())), bi_u64(65_536))
+    sat_i64(bi_i64(from).add(offset))
+}
+
+/// A named easing the editor offers, with a stable string id.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum EasingPreset {
+    Linear
+    Hold
+    QuadIn
+    QuadOut
+    QuadInOut
+    CubicIn
+    CubicOut
+    CubicInOut
+    SineIn
+    SineOut
+    SineInOut
+    BackIn
+    BackOut
+    BackInOut
+    BounceIn
+    BounceOut
+    BounceInOut
+}
+
+pub const EasingPreset.ALL: [EasingPreset; 17] = [
+    EasingPreset.Linear,
+    EasingPreset.Hold,
+    EasingPreset.QuadIn,
+    EasingPreset.QuadOut,
+    EasingPreset.QuadInOut,
+    EasingPreset.CubicIn,
+    EasingPreset.CubicOut,
+    EasingPreset.CubicInOut,
+    EasingPreset.SineIn,
+    EasingPreset.SineOut,
+    EasingPreset.SineInOut,
+    EasingPreset.BackIn,
+    EasingPreset.BackOut,
+    EasingPreset.BackInOut,
+    EasingPreset.BounceIn,
+    EasingPreset.BounceOut,
+    EasingPreset.BounceInOut,
+]
+
+pub fn EasingPreset.id(p: EasingPreset) -> str {
+    match p {
+        .Linear => "linear"
+        .Hold => "hold"
+        .QuadIn => "quad-in"
+        .QuadOut => "quad-out"
+        .QuadInOut => "quad-in-out"
+        .CubicIn => "cubic-in"
+        .CubicOut => "cubic-out"
+        .CubicInOut => "cubic-in-out"
+        .SineIn => "sine-in"
+        .SineOut => "sine-out"
+        .SineInOut => "sine-in-out"
+        .BackIn => "back-in"
+        .BackOut => "back-out"
+        .BackInOut => "back-in-out"
+        .BounceIn => "bounce-in"
+        .BounceOut => "bounce-out"
+        .BounceInOut => "bounce-in-out"
+    }
+}
+
+pub fn EasingPreset.from_id(id: str) -> Option<EasingPreset> {
+    for i in 0..17u64 {
+        let preset = EasingPreset.ALL[i]
+        if preset.id() == id {
+            return Option.Some(preset)
+        }
+    }
+    Option.None
+}
+
+pub fn EasingPreset.easing(p: EasingPreset) -> Easing {
+    match p {
+        .Linear => Easing.Linear
+        .Hold => Easing.Hold
+        .QuadIn => Easing.QuadIn
+        .QuadOut => Easing.QuadOut
+        .QuadInOut => Easing.QuadInOut
+        .CubicIn => Easing.CubicIn
+        .CubicOut => Easing.CubicOut
+        .CubicInOut => Easing.CubicInOut
+        .SineIn => Easing.SineIn
+        .SineOut => Easing.SineOut
+        .SineInOut => Easing.SineInOut
+        .BackIn => Easing.BackIn
+        .BackOut => Easing.BackOut
+        .BackInOut => Easing.BackInOut
+        .BounceIn => Easing.BounceIn
+        .BounceOut => Easing.BounceOut
+        .BounceInOut => Easing.BounceInOut
+    }
+}
+
+pub fn EasingPreset.from_easing(easing: Easing) -> Option<EasingPreset> {
+    if easing is .Step { return Option.Some(EasingPreset.Hold) }
+    if easing is .CubicBezier(_) { return Option.None }
+    for i in 0..17u64 {
+        let preset = EasingPreset.ALL[i]
+        if preset.easing() == easing {
+            return Option.Some(preset)
+        }
+    }
+    Option.None
+}
+
+/// A cubic bezier approximating this preset, used to seed the curve editor.
+pub fn EasingPreset.to_bezier(p: EasingPreset) -> Option<CubicBezier> {
+    if p is .Hold { return Option.None }
+    if p is .Linear {
+        return bezier_opt(21_845, 21_845, 43_691, 43_691)
+    }
+    let (x1, y1, x2, y2): (u32, i32, u32, i32) = match p {
+        .Hold => (0, 0, 0, 0)
+        .Linear => (0, 0, 0, 0)
+        .QuadIn => (110, 0, 500, 0)
+        .QuadOut => (500, 1_000, 890, 1_000)
+        .QuadInOut => (450, 0, 550, 1_000)
+        .CubicIn => (320, 0, 670, 0)
+        .CubicOut => (330, 1_000, 680, 1_000)
+        .CubicInOut => (650, 0, 350, 1_000)
+        .SineIn => (120, 0, 390, 0)
+        .SineOut => (610, 1_000, 880, 1_000)
+        .SineInOut => (370, 0, 630, 1_000)
+        .BackIn => (360, 0, 660, -560)
+        .BackOut => (340, 1_560, 640, 1_000)
+        .BackInOut => (680, -600, 320, 1_600)
+        .BounceIn => (700, 0, 840, 0)
+        .BounceOut => (160, 1_000, 300, 1_000)
+        .BounceInOut => (700, 0, 300, 1_000)
+    }
+    bezier_opt(
+        thousandths_q16_x(x1),
+        thousandths_q16_y(y1),
+        thousandths_q16_x(x2),
+        thousandths_q16_y(y2),
+    )
+}
+
+priv fn bezier_opt(x1: u32, y1: i32, x2: u32, y2: i32) -> Option<CubicBezier> {
+    try { Option.Some(CubicBezier.new(x1, y1, x2, y2)?) } catch { _ => Option.None }
+}
+
+priv fn thousandths_q16_y(value: i32) -> i32 {
+    let scaled = value.to_i64() * 65_536
+    let rounded = std.i64.div_floor(scaled + 500, 1_000)
+    rounded.to_i32()
+}
+
+priv fn thousandths_q16_x(value: u32) -> u32 {
+    let scaled = value.to_u64() * 65_536
+    ((scaled + 500) / 1_000).to_u32()
+}

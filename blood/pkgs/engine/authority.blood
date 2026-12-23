@@ -1,0 +1,211 @@
+namespace freemix.engine
+
+// ---------------------------------------------------------------------------
+// Single-writer authority seam on top of freemix.command.CommandState.
+//
+// Durable state is ShowState; receipts hold EngineOutcome summaries, idempotency
+// keys replay the original receipt with zero state/event/revision changes,
+// deadlines and expected_revision are checked by CommandState before the
+// domain reducer runs, and prepare/commit let an outer authority persist the
+// staged draft + receipt between the two calls.
+// ---------------------------------------------------------------------------
+
+/// Mutation applied by CommandState.prepare to an isolated ShowState draft.
+pub struct EngineMutation {
+    pub command: EngineCommand
+}
+
+impl freemix.command.Mutation<ShowState, EngineEvent, Vec<EngineOutcome>> for EngineMutation {
+    fn apply(
+        move mutation: EngineMutation,
+        mut state: ShowState,
+        mut events: Vec<EngineEvent>,
+    ) -> Result<Vec<EngineOutcome>, freemix.command.Rejection> {
+        let outcome = reduce_engine(mut state, mutation.command, mut events)?
+        let results: Vec<EngineOutcome> = [outcome]
+        .Ok(results)
+    }
+}
+
+/// Mutation shape used inside CommandState.prepare_transaction (each command
+/// produces one EngineOutcome which the machine collects into Vec<R>).
+pub struct EngineBatchMutation {
+    pub command: EngineCommand
+}
+
+impl freemix.command.Mutation<ShowState, EngineEvent, EngineOutcome> for EngineBatchMutation {
+    fn apply(
+        move mutation: EngineBatchMutation,
+        mut state: ShowState,
+        mut events: Vec<EngineEvent>,
+    ) -> Result<EngineOutcome, freemix.command.Rejection> {
+        reduce_engine(mut state, mutation.command, mut events)
+    }
+}
+
+fn prepare_engine_mutation(
+    _state: ShowState,
+    command: EngineCommand,
+) -> Result<EngineMutation, freemix.command.Rejection> {
+    .Ok(EngineMutation { command: command.clone() })
+}
+
+fn prepare_batch_mutation(
+    _state: ShowState,
+    command: EngineCommand,
+) -> Result<EngineBatchMutation, freemix.command.Rejection> {
+    .Ok(EngineBatchMutation { command: command.clone() })
+}
+
+pub fn new_authority(
+    move show: ShowState,
+    epoch: freemix.command.StateEpoch,
+) -> freemix.command.CommandState<ShowState, Vec<EngineOutcome>> {
+    let state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>> =
+        freemix.command.CommandState.new(show, epoch)
+    match freemix.command.ReceiptLimit.check(MAX_RECEIPTS) {
+        .Some(limit) => state.with_receipt_limit(limit),
+        .None => state,
+    }
+}
+
+/// Restores durable authority state with previously persisted receipts.
+pub fn restore_authority(
+    move show: ShowState,
+    epoch: freemix.command.StateEpoch,
+    revision: freemix.command.Revision,
+    event_sequence: freemix.command.EventSequence,
+    move receipts: Vec<(freemix.command.IdempotencyKey, freemix.command.CommandReceipt<Vec<EngineOutcome>>)>,
+) -> freemix.command.CommandState<ShowState, Vec<EngineOutcome>> {
+    let state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>> =
+        freemix.command.CommandState.restore_with_receipts(
+            show,
+            epoch,
+            revision,
+            event_sequence,
+            receipts,
+        )
+    match freemix.command.ReceiptLimit.check(MAX_RECEIPTS) {
+        .Some(limit) => state.with_receipt_limit(limit),
+        .None => state,
+    }
+}
+
+/// Returns the receipt log for the outer persistence adapter to write next
+/// to the project snapshot.
+pub fn export_receipts(
+    state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>>,
+) -> Vec<(freemix.command.IdempotencyKey, freemix.command.CommandReceipt<Vec<EngineOutcome>>)> {
+    state.receipts()
+}
+
+pub fn authority_show(state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>>) -> ShowState {
+    state.state()
+}
+
+pub fn authority_revision(state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>>) -> u64 {
+    state.revision().value
+}
+
+pub fn authority_event_sequence(
+    state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>>,
+) -> u64 {
+    state.event_sequence().value
+}
+
+pub fn authority_receipt(
+    state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>>,
+    key: freemix.command.IdempotencyKey,
+) -> Option<freemix.command.CommandReceipt<Vec<EngineOutcome>>> {
+    state.receipt(key)
+}
+
+/// Side-effect-free preparation: validates deadline, expected_revision,
+/// idempotency replay and the domain reducer against a cloned draft. The
+/// committed ShowState is not modified until commit.
+pub fn prepare(
+    state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>>,
+    move envelope: freemix.command.CommandEnvelope<EngineCommand>,
+    now_ms: u64,
+) -> freemix.command.PrepareOutcome<ShowState, Vec<EngineOutcome>, EngineEvent> {
+    state.prepare(move envelope, now_ms, { state, command => prepare_engine_mutation(state, command) })
+}
+
+/// Commits a prepared decision if its authority snapshot is still current;
+/// returns StaleAuthority otherwise (single writer: only superseded tokens).
+pub fn commit(
+    mut state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>>,
+    move prepared: freemix.command.PreparedCommit<ShowState, Vec<EngineOutcome>, EngineEvent>,
+) -> freemix.command.ApplyOutcome<Vec<EngineOutcome>, EngineEvent> fails { freemix.command.CommitError } {
+    freemix.command.CommandState.commit(mut state, move prepared)?
+}
+
+/// Prepare + commit convenience for the single-writer path (no I/O between).
+pub fn apply(
+    mut state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>>,
+    move envelope: freemix.command.CommandEnvelope<EngineCommand>,
+    now_ms: u64,
+) -> freemix.command.ApplyOutcome<Vec<EngineOutcome>, EngineEvent> {
+    freemix.command.CommandState.apply(mut state, move envelope, now_ms, { state, command => prepare_engine_mutation(state, command) })
+}
+
+/// Atomic transaction: all commands apply to one isolated draft under ONE
+/// durable revision; any rejection discards every draft change and event.
+pub fn prepare_batch(
+    state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>>,
+    move envelope: freemix.command.CommandEnvelope<freemix.command.Transaction<EngineCommand>>,
+    now_ms: u64,
+) -> freemix.command.PrepareOutcome<ShowState, Vec<EngineOutcome>, EngineEvent> {
+    freemix.command.CommandState.prepare_transaction(
+        state,
+        move envelope,
+        now_ms,
+        { state, command => prepare_batch_mutation(state, command) },
+    )
+}
+
+pub fn apply_batch(
+    mut state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>>,
+    move envelope: freemix.command.CommandEnvelope<freemix.command.Transaction<EngineCommand>>,
+    now_ms: u64,
+) -> freemix.command.ApplyOutcome<Vec<EngineOutcome>, EngineEvent> fails { freemix.command.CommitError } {
+    let outcome: freemix.command.PrepareOutcome<ShowState, Vec<EngineOutcome>, EngineEvent> =
+        freemix.command.CommandState.prepare_transaction(
+            state,
+            move envelope,
+            now_ms,
+            { state, command => prepare_batch_mutation(state, command) },
+        )
+    match outcome {
+        .Replayed { outcome: replayed } => replayed,
+        .Prepared { prepared } => freemix.command.CommandState.commit(mut state, move prepared)?,
+    }
+}
+
+/// Runtime tick on authority state: updates runtime-derived ShowState state via
+/// CommandState.runtime_update WITHOUT advancing the durable revision or
+/// event sequence, and returns the tick's events/diagnostics/script work.
+pub fn tick_authority(
+    mut state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>>,
+    runtime: EngineRuntime,
+    frame: u64,
+    now_ms: u64,
+) -> TickResult {
+    let show = state.state()
+    let result = tick_frame(show, runtime, frame, now_ms)
+    let next_show = result.show.clone()
+    state.runtime_update { mut current => current = next_show.clone() }
+    result
+}
+
+/// Convenience for the outer scheduler: begins realization tracking for the
+/// revision just committed, scheduling domains touched by `command`.
+pub fn track_commit(
+    mut runtime: EngineRuntime,
+    revision: u64,
+    command: EngineCommand,
+    frame: u64,
+) -> Vec<EngineRuntimeEvent> {
+    let domains = scheduled_domains(command)
+    runtime_begin(mut runtime, revision, domains, frame)
+}

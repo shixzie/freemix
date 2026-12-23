@@ -1,0 +1,669 @@
+/// Bounded title image fetch + cache seam (ported from
+/// `fm-title-render/image_cache.rs` and `http_fetch.rs` bounds). The fetch is
+/// an effect service (`ImageFetcher`) so tests use scripted payloads; the
+/// cache is a pure deterministic state machine with LRU eviction, a byte and
+/// entry budget, positive-entry expiry, and negative failure caching with a
+/// TTL so a broken image is not refetched every frame during an outage.
+namespace freemix.render
+
+/// Why an image fetch failed.
+@derive(Eq, Show)
+pub enum FetchError {
+    NotFound { url: str }
+    Unavailable { url: str }
+    TooLarge { url: str, bytes: u64 }
+}
+
+/// One scripted image payload for the `.Memory` fetcher layer.
+@derive(Eq, Show)
+pub struct FetchedImage {
+    pub url: str
+    pub bytes: Vec<u8>
+}
+
+pub fn FetchedImage.new(url: str, bytes: Vec<u8>) -> FetchedImage {
+    FetchedImage { url: url.clone(), bytes: bytes.clone() }
+}
+
+/// Remote/local title image fetch authority. Production provides a bounded
+/// HTTP client; tests provide `ImageFetcher.Memory(entries)` or `.Offline`.
+pub service ImageFetcher default ImageFetcher.Offline {
+    fn fetch(url: str) -> Vec<u8> fails { FetchError }
+    fn attempts(url: str) -> u64
+}
+
+@derive(Eq, Show)
+priv enum FetchMemoryLookup {
+    Missing
+    Found(Vec<u8>)
+    TooLarge { bytes: u64 }
+}
+
+pub struct FetchMemoryState {
+    pub entries: Vec<FetchedImage>
+    pub attempts: Map<str, u64>
+    pub total: u64
+}
+
+priv fn fetch_memory_state(entries: Vec<FetchedImage>) -> std.sync.Mutex<FetchMemoryState> {
+    std.sync.Mutex.new(FetchMemoryState {
+        entries: entries.clone(),
+        attempts: Map.new(),
+        total: 0u64,
+    })
+}
+
+/// Always-failing fetcher used by production defaults and outage tests.
+pub layer ImageFetcher.Offline: ImageFetcher {
+    fn fetch(url: str) -> Vec<u8> fails { FetchError } {
+        fail FetchError.Unavailable { url: url.clone() }
+    }
+    fn attempts(url: str) -> u64 { 0u64 }
+}
+
+/// Scripted deterministic fetcher: exact byte payload per URL, counts every
+/// call so tests can prove the negative cache suppresses refetch storms.
+pub layer ImageFetcher.Memory(entries: Vec<FetchedImage>): ImageFetcher {
+    let state: std.sync.Mutex<FetchMemoryState> = fetch_memory_state(entries)
+
+    fn fetch(url: str) -> Vec<u8> fails { FetchError } {
+        let result: FetchMemoryLookup = state.with { mut s =>
+            let cur = s.attempts.lookup(url) ?? 0u64
+            s.attempts.insert(url.clone(), cur + 1u64)
+            s.total += 1u64
+            let found: FetchMemoryLookup = .Missing
+            for entry in s.entries {
+                if entry.url == url {
+                    if entry.bytes.len() > MAX_TITLE_IMAGE_ENCODED_BYTES {
+                        found = .TooLarge { bytes: entry.bytes.len() }
+                    } else {
+                        found = .Found(entry.bytes.clone())
+                    }
+                }
+            }
+            found
+        }
+        match result {
+            .Found(bytes) => bytes
+            .TooLarge { bytes } => fail FetchError.TooLarge { url: url.clone(), bytes }
+            .Missing => fail FetchError.NotFound { url: url.clone() }
+        }
+    }
+
+    fn attempts(url: str) -> u64 {
+        state.with { mut s => s.attempts.lookup(url) ?? 0u64 }
+    }
+}
+
+pub bundle ImageFetchOffline = { ImageFetcher.Offline }
+
+/// Result of one cache lookup.
+@derive(Eq, Show)
+pub enum ImageCacheLookup {
+    Hit(Vec<u8>)
+    Negative { retry_after_ms: u64 }
+    Miss
+}
+
+@derive(Eq, Show)
+pub struct ImageCacheEntry {
+    pub url: str
+    pub bytes: Vec<u8>
+    pub inserted_ms: u64
+    pub last_used_tick: u64
+}
+
+@derive(Eq, Show)
+pub struct ImageFailureEntry {
+    pub url: str
+    pub failed_at_ms: u64
+    pub error: str
+    pub attempts: u64
+    pub last_used_tick: u64
+}
+
+/// Bounded title image cache state. All times are explicit milliseconds.
+@derive(Eq, Show)
+pub struct TitleImageCache {
+    pub max_entries: u64
+    pub max_bytes: u64
+    pub max_entry_bytes: u64
+    pub entry_ttl_ms: u64
+    pub negative_ttl_ms: u64
+    pub entries: Vec<ImageCacheEntry>
+    pub failures: Vec<ImageFailureEntry>
+    pub tick: u64
+    pub hits: u64
+    pub misses: u64
+    pub negative_hits: u64
+    pub inserts: u64
+    pub evictions: u64
+    pub expired_entries: u64
+    pub failures_recorded: u64
+    pub rejected_large: u64
+    pub fetch_calls: u64
+}
+
+pub fn TitleImageCache.new() -> TitleImageCache {
+    TitleImageCache {
+        max_entries: MAX_IMAGE_CACHE_ENTRIES,
+        max_bytes: MAX_IMAGE_CACHE_BYTES,
+        max_entry_bytes: MAX_TITLE_IMAGE_ENCODED_BYTES,
+        entry_ttl_ms: 0u64,
+        negative_ttl_ms: DEFAULT_NEGATIVE_CACHE_TTL_MS,
+        entries: [],
+        failures: [],
+        tick: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+        negative_hits: 0u64,
+        inserts: 0u64,
+        evictions: 0u64,
+        expired_entries: 0u64,
+        failures_recorded: 0u64,
+        rejected_large: 0u64,
+        fetch_calls: 0u64,
+    }
+}
+
+pub fn TitleImageCache.with_limits(
+    cache: TitleImageCache,
+    max_entries: u64,
+    max_bytes: u64,
+    negative_ttl_ms: u64,
+) -> TitleImageCache {
+    TitleImageCache {
+        max_entries,
+        max_bytes,
+        negative_ttl_ms,
+        ..cache.clone()
+    }
+}
+
+pub fn TitleImageCache.with_entry_ttl(cache: TitleImageCache, entry_ttl_ms: u64) -> TitleImageCache {
+    TitleImageCache { entry_ttl_ms, ..cache.clone() }
+}
+
+pub fn TitleImageCache.total_bytes(cache: TitleImageCache) -> u64 {
+    let total: u64 = 0u64
+    for entry in cache.entries {
+        total += entry.bytes.len()
+    }
+    total
+}
+
+pub fn TitleImageCache.entry_count(cache: TitleImageCache) -> u64 { cache.entries.len() }
+
+pub fn TitleImageCache.failure_count(cache: TitleImageCache) -> u64 { cache.failures.len() }
+
+priv fn cache_entry_index(cache: TitleImageCache, url: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < cache.entries.len() {
+        if cache.entries[i].url == url { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn cache_failure_index(cache: TitleImageCache, url: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < cache.failures.len() {
+        if cache.failures[i].url == url { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn cache_remove_entry(mut cache: TitleImageCache, index: u64) {
+    let kept: Vec<ImageCacheEntry> = []
+    let i: u64 = 0u64
+    while i < cache.entries.len() {
+        if i != index { kept.push(cache.entries[i].clone()) }
+        i += 1u64
+    }
+    cache.entries = kept
+}
+
+priv fn cache_remove_failure(mut cache: TitleImageCache, index: u64) {
+    let kept: Vec<ImageFailureEntry> = []
+    let i: u64 = 0u64
+    while i < cache.failures.len() {
+        if i != index { kept.push(cache.failures[i].clone()) }
+        i += 1u64
+    }
+    cache.failures = kept
+}
+
+/// Removes expired positive entries and expired negative failures. Returns
+/// how many records were removed.
+pub fn TitleImageCache.prune_expired(mut cache: TitleImageCache, now_ms: u64) -> u64 {
+    let removed: u64 = 0u64
+    if cache.entry_ttl_ms > 0u64 {
+        let kept: Vec<ImageCacheEntry> = []
+        let i: u64 = 0u64
+        while i < cache.entries.len() {
+            let entry = cache.entries[i].clone()
+            let age = if now_ms >= entry.inserted_ms { now_ms - entry.inserted_ms } else { 0u64 }
+            if age >= cache.entry_ttl_ms {
+                removed += 1u64
+                cache.expired_entries += 1u64
+            } else {
+                kept.push(entry)
+            }
+            i += 1u64
+        }
+        cache.entries = kept
+    }
+    let kept_failures: Vec<ImageFailureEntry> = []
+    let j: u64 = 0u64
+    while j < cache.failures.len() {
+        let failure = cache.failures[j].clone()
+        let age = if now_ms >= failure.failed_at_ms { now_ms - failure.failed_at_ms } else { 0u64 }
+        if cache.negative_ttl_ms > 0u64 && age >= cache.negative_ttl_ms {
+            removed += 1u64
+        } else {
+            kept_failures.push(failure)
+        }
+        j += 1u64
+    }
+    cache.failures = kept_failures
+    removed
+}
+
+/// Looks up `url` at `now_ms`, refreshing LRU position on hit/negative hit.
+pub fn TitleImageCache.lookup(mut cache: TitleImageCache, url: str, now_ms: u64) -> ImageCacheLookup {
+    match cache_entry_index(cache.clone(), url) {
+        .Some(index) => {
+            let entry = cache.entries[index].clone()
+            let expired = cache.entry_ttl_ms > 0u64
+                && now_ms >= entry.inserted_ms
+                && now_ms - entry.inserted_ms >= cache.entry_ttl_ms
+            if expired {
+                cache_remove_entry(mut cache, index)
+                cache.expired_entries += 1u64
+            } else {
+                cache.tick += 1u64
+                cache.hits += 1u64
+                cache.entries[index].last_used_tick = cache.tick
+                return .Hit(entry.bytes)
+            }
+        }
+        .None => ()
+    }
+    match cache_failure_index(cache.clone(), url) {
+        .Some(index) => {
+            let failure = cache.failures[index].clone()
+            let elapsed = if now_ms >= failure.failed_at_ms { now_ms - failure.failed_at_ms } else { 0u64 }
+            if cache.negative_ttl_ms > 0u64 && elapsed < cache.negative_ttl_ms {
+                cache.tick += 1u64
+                cache.negative_hits += 1u64
+                cache.failures[index].last_used_tick = cache.tick
+                return .Negative { retry_after_ms: cache.negative_ttl_ms - elapsed }
+            }
+            cache_remove_failure(mut cache, index)
+        }
+        .None => ()
+    }
+    cache.misses += 1u64
+    .Miss
+}
+
+/// Inserts decoded/fetched `bytes` under `url`, removing any failure record and
+/// evicting least-recently-used positive entries until both the entry and byte
+/// budgets hold. Rejects single payloads over `max_entry_bytes`/`max_bytes`.
+pub fn TitleImageCache.insert(
+    mut cache: TitleImageCache,
+    url: str,
+    bytes: Vec<u8>,
+    now_ms: u64,
+) -> bool {
+    let len = bytes.len()
+    if len > cache.max_entry_bytes || len > cache.max_bytes {
+        cache.rejected_large += 1u64
+        return false
+    }
+    match cache_entry_index(cache.clone(), url) {
+        .Some(index) => {
+            cache_remove_entry(mut cache, index)
+        }
+        .None => ()
+    }
+    match cache_failure_index(cache.clone(), url) {
+        .Some(index) => cache_remove_failure(mut cache, index)
+        .None => ()
+    }
+    cache.tick += 1u64
+    cache.inserts += 1u64
+    cache.entries.push(ImageCacheEntry {
+        url: url.clone(),
+        bytes: bytes.clone(),
+        inserted_ms: now_ms,
+        last_used_tick: cache.tick,
+    })
+    // Evict oldest (smallest last_used_tick) until within both budgets.
+    while cache.entries.len() > cache.max_entries || TitleImageCache.total_bytes(cache.clone()) > cache.max_bytes {
+        if cache.entries.len() == 0u64 { break }
+        let oldest: u64 = 0u64
+        let oldest_tick = cache.entries[0].last_used_tick
+        let i: u64 = 1u64
+        while i < cache.entries.len() {
+            if cache.entries[i].last_used_tick < oldest_tick {
+                oldest = i
+                oldest_tick = cache.entries[i].last_used_tick
+            }
+            i += 1u64
+        }
+        cache_remove_entry(mut cache, oldest)
+        cache.evictions += 1u64
+    }
+    true
+}
+
+/// Records a failed fetch/decode in the bounded negative cache with TTL.
+pub fn TitleImageCache.record_failure(
+    mut cache: TitleImageCache,
+    url: str,
+    error: str,
+    now_ms: u64,
+) {
+    cache.tick += 1u64
+    cache.failures_recorded += 1u64
+    match cache_failure_index(cache.clone(), url) {
+        .Some(index) => {
+            cache.failures[index].failed_at_ms = now_ms
+            cache.failures[index].error = error.clone()
+            cache.failures[index].attempts += 1u64
+            cache.failures[index].last_used_tick = cache.tick
+        }
+        .None => {
+            cache.failures.push(ImageFailureEntry {
+                url: url.clone(),
+                failed_at_ms: now_ms,
+                error: error.clone(),
+                attempts: 1u64,
+                last_used_tick: cache.tick,
+            })
+        }
+    }
+    while cache.failures.len() > cache.max_entries {
+        let oldest: u64 = 0u64
+        let oldest_tick = cache.failures[0].last_used_tick
+        let i: u64 = 1u64
+        while i < cache.failures.len() {
+            if cache.failures[i].last_used_tick < oldest_tick {
+                oldest = i
+                oldest_tick = cache.failures[i].last_used_tick
+            }
+            i += 1u64
+        }
+        cache_remove_failure(mut cache, oldest)
+    }
+}
+
+pub fn TitleImageCache.negative_retry_after(cache: TitleImageCache, url: str, now_ms: u64) -> Option<u64> {
+    match cache_failure_index(cache, url) {
+        .Some(index) => {
+            let failure = cache.failures[index]
+            let elapsed = if now_ms >= failure.failed_at_ms { now_ms - failure.failed_at_ms } else { 0u64 }
+            if cache.negative_ttl_ms > 0u64 && elapsed < cache.negative_ttl_ms {
+                .Some(cache.negative_ttl_ms - elapsed)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Drops both the positive entry and any negative record for `url`.
+pub fn TitleImageCache.invalidate(mut cache: TitleImageCache, url: str) -> bool {
+    let removed: bool = false
+    match cache_entry_index(cache.clone(), url) {
+        .Some(index) => { cache_remove_entry(mut cache, index); removed = true }
+        .None => ()
+    }
+    match cache_failure_index(cache.clone(), url) {
+        .Some(index) => { cache_remove_failure(mut cache, index); removed = true }
+        .None => ()
+    }
+    removed
+}
+
+/// Normalizes one title image URI: strict `asset://` references or bounded
+/// `http://` / `https://` URLs (scheme and host lowercased, default path `/`,
+/// fragment dropped, no userinfo/control characters/traversal).
+pub fn normalize_image_uri(uri: str) -> Option<str> {
+    let trimmed = std.text.trim(uri)
+    if trimmed.len() == 0u64 || trimmed.len() > 2048u64 { return .None }
+    let raw: [u8] = trimmed
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] < 0x20u8 || raw[i] == 0x7fu8 { return .None }
+        if raw[i] == ' ' || raw[i] == '\t' { return .None }
+        i += 1u64
+    }
+    let scheme_end: u64 = try { std.text.find(trimmed, "://")? } catch { _ => return .None }
+    let scheme_raw = trimmed[0..scheme_end].clone()
+    if scheme_raw == "asset" {
+        let rest = trimmed[scheme_end + 3u64..trimmed.len()].clone()
+        if rest.len() == 0u64 || rest.starts_with("/") || rest.contains("\\") { return .None }
+        let segs = rest.split("/")
+        let s: u64 = 0u64
+        while s < segs.len() {
+            let seg = segs[s]
+            if seg.len() == 0u64 || seg == "." || seg == ".." { return .None }
+            s += 1u64
+        }
+        return .Some("asset://${rest}")
+    }
+    let lower_scheme: str = ascii_lower(scheme_raw)
+    if lower_scheme != "http" && lower_scheme != "https" { return .None }
+    let after = trimmed[scheme_end + 3u64..trimmed.len()].clone()
+    if after.len() == 0u64 { return .None }
+    let slash: u64 = try { std.text.find(after, "/")? } catch { _ => after.len() }
+    let authority = after[0..slash].clone()
+    let path_raw = if slash < after.len() { after[slash..after.len()].clone() } else { "/".clone() }
+    if authority.len() == 0u64 || authority.contains("@") { return .None }
+    // Drop any fragment from the path.
+    let path: u64 = try { std.text.find(path_raw, "#")? } catch { _ => path_raw.len() }
+    let path_clean = path_raw[0..path].clone()
+    let path_final = if path_clean.len() == 0u64 { "/".clone() } else { path_clean }
+    // Split host and optional port.
+    let colon: u64 = try { std.text.rfind(authority, ":")? } catch { _ => authority.len() }
+    let host_raw = authority[0..colon].clone()
+    if host_raw.len() == 0u64 { return .None }
+    let host: str = ascii_lower(host_raw)
+    let port_part: str = if colon < authority.len() {
+        let p = authority[colon + 1u64..authority.len()].clone()
+        if p.len() == 0u64 || p.len() > 5u64 { return .None }
+        let k: u64 = 0u64
+        while k < p.len() {
+            if p.byte(k) < '0' || p.byte(k) > '9' { return .None }
+            k += 1u64
+        }
+        let port_num: u64 = std.num.parse_u64(p) ?? 0u64
+        if port_num == 0u64 || port_num > 65_535u64 { return .None }
+        ":${p}"
+    } else {
+        "".clone()
+    }
+    // Reject dot-dot path segments (traversal protection).
+    let segs = path_final.split("/")
+    let s: u64 = 0u64
+    while s < segs.len() {
+        if segs[s] == ".." { return .None }
+        s += 1u64
+    }
+    .Some("${lower_scheme}://${host}${port_part}${path_final}")
+}
+
+fn ascii_lower(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b - 'A' + 'a')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Outcome of a cache-backed fetch at an explicit `now_ms`.
+@derive(Eq, Show)
+pub enum ImageFetchOutcome {
+    Cached { bytes: Vec<u8> }
+    Fetched { bytes: Vec<u8> }
+    Backoff { retry_after_ms: u64 }
+    Failed { retry_after_ms: u64 }
+}
+
+/// Cache-first fetch: served from the positive cache, suppressed by the
+/// negative cache TTL, or fetched through `ImageFetcher` and inserted (or
+/// recorded as a negative entry on failure).
+pub fn resolve_title_image(
+    mut cache: TitleImageCache,
+    url: str,
+    now_ms: u64,
+) -> ImageFetchOutcome needs { ImageFetcher } {
+    match cache.lookup(url.clone(), now_ms) {
+        .Hit(bytes) => return .Cached { bytes }
+        .Negative { retry_after_ms } => return .Backoff { retry_after_ms }
+        .Miss => ()
+    }
+    cache.fetch_calls += 1u64
+    let fetched: Option<Vec<u8>> = try {
+        let got = ImageFetcher.fetch(url.clone())?
+        .Some(got)
+    } catch { _ => .None }
+    match fetched {
+        .Some(bytes) => {
+            if cache.insert(url.clone(), bytes.clone(), now_ms) {
+                .Fetched { bytes }
+            } else {
+                cache.record_failure(url.clone(), "too_large", now_ms)
+                .Failed { retry_after_ms: cache.negative_ttl_ms }
+            }
+        }
+        .None => {
+            cache.record_failure(url.clone(), "fetch_failed", now_ms)
+            .Failed { retry_after_ms: cache.negative_ttl_ms }
+        }
+    }
+}
+
+/// One image field prefetched for a title scene.
+@derive(Eq, Show)
+pub struct ImagePrefetchEntry {
+    pub url: str
+    pub status: str
+    pub bytes: u64
+}
+
+@derive(Eq, Show)
+pub struct ImagePrefetchReport {
+    pub entries: Vec<ImagePrefetchEntry>
+    pub fetched: u64
+    pub cached: u64
+    pub backoff: u64
+    pub failed: u64
+    pub skipped: u64
+}
+
+/// Warms the cache for every remote image field referenced by `scene`'s field
+/// values. Local `asset://` references are counted as skipped (they resolve
+/// from the bundle) and remote URLs go through the cache/fetcher.
+pub fn prefetch_title_images(
+    mut cache: TitleImageCache,
+    scene: freemix.titles.TitleScene,
+    now_ms: u64,
+) -> ImagePrefetchReport needs { ImageFetcher } {
+    let entries: Vec<ImagePrefetchEntry> = []
+    let fetched: u64 = 0u64
+    let cached: u64 = 0u64
+    let backoff: u64 = 0u64
+    let failed: u64 = 0u64
+    let skipped: u64 = 0u64
+    for value in scene.fields.values {
+        match value {
+            .Image(asset) => {
+                let uri = match normalize_image_uri(asset) {
+                    .Some(uri) => uri
+                    .None => {
+                        skipped += 1u64
+                        entries.push(ImagePrefetchEntry { url: asset.clone(), status: "invalid".clone(), bytes: 0u64 })
+                        continue
+                    }
+                }
+                if uri.starts_with("asset://") {
+                    skipped += 1u64
+                    entries.push(ImagePrefetchEntry { url: uri, status: "local".clone(), bytes: 0u64 })
+                    continue
+                }
+                match resolve_title_image(mut cache, uri.clone(), now_ms) {
+                    .Cached { bytes } => {
+                        cached += 1u64
+                        entries.push(ImagePrefetchEntry { url: uri, status: "cached".clone(), bytes: bytes.len() })
+                    }
+                    .Fetched { bytes } => {
+                        fetched += 1u64
+                        entries.push(ImagePrefetchEntry { url: uri, status: "fetched".clone(), bytes: bytes.len() })
+                    }
+                    .Backoff { retry_after_ms } => {
+                        backoff += 1u64
+                        entries.push(ImagePrefetchEntry { url: uri, status: "backoff:${retry_after_ms}".clone(), bytes: 0u64 })
+                    }
+                    .Failed { retry_after_ms } => {
+                        failed += 1u64
+                        entries.push(ImagePrefetchEntry { url: uri, status: "failed:${retry_after_ms}".clone(), bytes: 0u64 })
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    ImagePrefetchReport { entries, fetched, cached, backoff, failed, skipped }
+}
+
+/// One decoded title image ready for rendering (premultiplied RGBA8).
+@derive(Eq, Show)
+pub struct DecodedTitleImage {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+/// Decodes encoded title image bytes with the shared still decoder bounds and
+/// premultiplies straight RGBA (rounded to nearest), mirroring
+/// `decode_image_asset` in `fm-title-render`.
+pub fn decode_title_image(encoded: [u8]) -> Option<DecodedTitleImage> {
+    let limits = freemix.video.StillDecodeLimits {
+        max_encoded_bytes: MAX_TITLE_IMAGE_ENCODED_BYTES,
+        max_width: 8_192u32,
+        max_height: 8_192u32,
+        max_decoded_rgba_bytes: 128 * 1024 * 1024,
+        max_icc_bytes: 4 * 1024 * 1024,
+        max_image_alloc_bytes: 512 * 1024 * 1024,
+    }
+    let still = try { freemix.video.decode_still(encoded, limits)? } catch { _ => return .None }
+    let w = still.frame.width
+    let h = still.frame.height
+    let pixels: Vec<u8> = Vec.with_capacity(still.frame.pixels.len())
+    let count = w.to_u64() * h.to_u64()
+    let i: u64 = 0u64
+    while i < count {
+        let at = i * 4u64
+        let rgb = [still.frame.pixels[at], still.frame.pixels[at + 1u64], still.frame.pixels[at + 2u64]]
+        let alpha = still.frame.pixels[at + 3u64]
+        let a = alpha.to_u64()
+        pixels.push(((rgb[0].to_u64() * a + 127u64) / 255u64).to_u8())
+        pixels.push(((rgb[1].to_u64() * a + 127u64) / 255u64).to_u8())
+        pixels.push(((rgb[2].to_u64() * a + 127u64) / 255u64).to_u8())
+        pixels.push(alpha)
+        i += 1u64
+    }
+    .Some(DecodedTitleImage { width: w, height: h, pixels })
+}

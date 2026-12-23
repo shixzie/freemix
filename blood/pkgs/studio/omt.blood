@@ -1,0 +1,224 @@
+namespace freemix.studio
+
+/// One OMT sender discovered on the LAN, rendered as a stream source.
+@derive(Eq, Show, std.Json)
+pub struct StudioOmtSource {
+    pub name: str
+    /// Host address without brackets (IPv4 or IPv6 literal).
+    pub address: str
+    pub port: u16
+    /// Canonical stream URL: `omt://192.168.1.20:6500` or `omt://[::1]:6500`.
+    pub url: str
+}
+
+/// One DNS-SD OMT address record (matches `fm_io_omt::OmtAddress`).
+@derive(Eq, Show)
+pub struct StudioOmtAddressRecord {
+    pub name: str
+    pub port: u16
+    pub addresses: Vec<str>
+    pub removed: bool
+}
+
+pub fn studio_omt_source_url(host: str, port: u16) -> str {
+    if host.contains(":") {
+        "omt://[${host}]:${port}"
+    } else {
+        "omt://${host}:${port}"
+    }
+}
+
+priv fn studio_omt_is_ipv4_literal(address: str) -> bool {
+    !address.contains(":") && address.contains(".")
+}
+
+/// Converts one discovered address record into a stream source, preferring
+/// IPv4 over IPv6 and skipping withdrawn or address-less records.
+pub fn studio_omt_source_from_address(
+    name: str,
+    port: u16,
+    addresses: Vec<str>,
+    removed: bool,
+) -> Option<StudioOmtSource> {
+    if removed || addresses.len() == 0 {
+        return Option.None
+    }
+    let host: str = ""
+    for i in 0..addresses.len() {
+        let candidate = match addresses.get_cloned(i) {
+            .Some(value) => value,
+            .None => continue,
+        }
+        if studio_omt_is_ipv4_literal(candidate.clone()) {
+            host = candidate.clone()
+            break
+        }
+        if host.len() == 0 {
+            host = candidate.clone()
+        }
+    }
+    if host.len() == 0 { return Option.None }
+    Option.Some(StudioOmtSource {
+        name: name.clone()
+        address: host.clone()
+        port
+        url: studio_omt_source_url(host.clone(), port)
+    })
+}
+
+pub fn studio_omt_source(record: StudioOmtAddressRecord) -> Option<StudioOmtSource> {
+    studio_omt_source_from_address(record.name.clone(), record.port, record.addresses.clone(), record.removed)
+}
+
+pub fn studio_omt_source_key(source: StudioOmtSource) -> str {
+    "${source.name}\t${source.url}"
+}
+
+/// Deduplicates sources by name + URL, keeping the first occurrence.
+pub fn studio_omt_dedup_sources(sources: Vec<StudioOmtSource>) -> Vec<StudioOmtSource> {
+    let out: Vec<StudioOmtSource> = Vec.new()
+    let keys: Vec<str> = Vec.new()
+    for source in sources {
+        let key = studio_omt_source_key(source.clone())
+        if keys.contains(key.clone()) { continue }
+        keys.push(key)
+        out.push(source.clone())
+    }
+    out
+}
+
+pub fn studio_omt_sources_from_records(records: Vec<StudioOmtAddressRecord>) -> Vec<StudioOmtSource> {
+    let found: Vec<StudioOmtSource> = Vec.new()
+    for record in records {
+        match studio_omt_source(record) {
+            .Some(source) => found.push(source),
+            .None => (),
+        }
+    }
+    studio_omt_dedup_sources(found)
+}
+
+/// Auto-discovered and manual OMT sources for the Add Input dialog; auto
+/// entries update from browse results and manual entries are operator-owned.
+@derive(Eq, Show, std.Json)
+pub struct StudioOmtSourceList {
+    pub auto: Vec<StudioOmtSource>
+    pub manual: Vec<StudioOmtSource>
+    pub browse_count: u64
+    pub last_browse_ok: bool
+}
+
+pub fn StudioOmtSourceList.new() -> StudioOmtSourceList {
+    StudioOmtSourceList {
+        auto: Vec.new()
+        manual: Vec.new()
+        browse_count: 0
+        last_browse_ok: false
+    }
+}
+
+/// Applies one browse outcome: a successful browse (even an empty list)
+/// replaces the auto list; a failed browse keeps the previous one.
+pub fn studio_omt_apply_browse(
+    mut list: StudioOmtSourceList,
+    result: Option<Vec<StudioOmtSource>>,
+) -> bool {
+    list.browse_count += 1
+    match result {
+        .Some(found) => {
+            list.last_browse_ok = true
+            let deduped = studio_omt_dedup_sources(found)
+            if deduped == list.auto { return false }
+            list.auto = deduped
+            true
+        }
+        .None => {
+            list.last_browse_ok = false
+            false
+        }
+    }
+}
+
+pub fn studio_omt_contains(sources: Vec<StudioOmtSource>, source: StudioOmtSource) -> bool {
+    let key = studio_omt_source_key(source.clone())
+    for existing in sources {
+        if studio_omt_source_key(existing.clone()) == key { return true }
+    }
+    false
+}
+
+/// Adds a manual source, rejecting duplicates by name + address (URL).
+pub fn studio_omt_add_manual(mut list: StudioOmtSourceList, source: StudioOmtSource) -> bool {
+    if studio_omt_contains(list.manual.clone(), source.clone()) { return false }
+    list.manual.push(source.clone())
+    true
+}
+
+/// Removes a source (manual or auto) matching name + URL.
+pub fn studio_omt_remove_source(mut list: StudioOmtSourceList, name: str, url: str) -> bool {
+    let key = "${name}\t${url}"
+    let removed = false
+    let new_manual: Vec<StudioOmtSource> = Vec.new()
+    for item in list.manual.clone() {
+        if studio_omt_source_key(item.clone()) == key {
+            removed = true
+        } else {
+            new_manual.push(item.clone())
+        }
+    }
+    if removed { list.manual = new_manual }
+    let new_auto: Vec<StudioOmtSource> = Vec.new()
+    for item in list.auto.clone() {
+        if studio_omt_source_key(item.clone()) == key {
+            removed = true
+        } else {
+            new_auto.push(item.clone())
+        }
+    }
+    if removed { list.auto = new_auto }
+    removed
+}
+
+/// Replaces one manual source identified by its previous name + URL,
+/// rejecting a replacement that collides with another manual source.
+pub fn studio_omt_update_manual(
+    mut list: StudioOmtSourceList,
+    old_name: str,
+    old_url: str,
+    replacement: StudioOmtSource,
+) -> bool {
+    let old_key = "${old_name}\t${old_url}"
+    let new_key = studio_omt_source_key(replacement.clone())
+    let found = false
+    let collides = false
+    for item in list.manual {
+        let key = studio_omt_source_key(item.clone())
+        if key == old_key {
+            found = true
+        } else if key == new_key {
+            collides = true
+        }
+    }
+    if !found || collides { return false }
+    let updated: Vec<StudioOmtSource> = Vec.new()
+    for item in list.manual.clone() {
+        if studio_omt_source_key(item.clone()) == old_key {
+            updated.push(replacement.clone())
+        } else {
+            updated.push(item.clone())
+        }
+    }
+    list.manual = updated
+    true
+}
+
+pub fn studio_omt_all_sources(list: StudioOmtSourceList) -> Vec<StudioOmtSource> {
+    let out: Vec<StudioOmtSource> = Vec.new()
+    for source in list.manual.clone() { out.push(source.clone()) }
+    for source in list.auto.clone() {
+        if !studio_omt_contains(out.clone(), source.clone()) {
+            out.push(source.clone())
+        }
+    }
+    out
+}

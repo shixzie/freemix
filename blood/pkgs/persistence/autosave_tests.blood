@@ -1,0 +1,97 @@
+namespace freemix.persistence
+
+priv fn t_auto_project(id: u64, name: str) -> freemix.model.Project {
+    freemix.model.Project { id: freemix.types.ProjectId { value: id }, name: name.clone(), ..freemix.model.Project {} }
+}
+
+test "autosave: generations increment, rotate with retention, and never overwrite project.json" {
+    provide { std.sys.MemFs } {
+        let root = "show.freemix"
+        let base = t_auto_project(3, "Base")
+        save_project_bundle(root, base.clone())?
+        let manifest_before = std.sys.Fs.read_text("show.freemix/project.json")?
+        let w1 = write_autosave(root, t_auto_project(3, "Dirty 1"), 3)?
+        assert w1.generation == 1 && w1.pruned.len() == 0
+        assert w1.path == "show.freemix/autosave/autosave-00000000000000000001.json"
+        assert std.sys.Fs.read_text("show.freemix/project.json")? == manifest_before
+        let w2 = write_autosave(root, t_auto_project(3, "Dirty 2"), 3)?
+        assert w2.generation == 2
+        let w3 = write_autosave(root, t_auto_project(3, "Dirty 3"), 3)?
+        assert w3.generation == 3
+        assert w3.pruned.len() == 0
+        let w4 = write_autosave(root, t_auto_project(3, "Dirty 4"), 3)?
+        assert w4.generation == 4
+        assert w4.pruned == [1u64]
+        assert !std.sys.Fs.exists("show.freemix/autosave/autosave-00000000000000000001.json")?
+        let all = list_autosaves(root)?
+        assert all.len() == 3
+        assert all[0].generation == 2 && all[2].generation == 4
+        assert (try { write_autosave(root, base.clone(), 0)?; false } catch { PersistenceError.AutosaveRetention { .. } => true, _ => false })
+        assert (try { write_autosave(root, base.clone(), MAX_AUTOSAVE_GENERATIONS + 1)?; false } catch { PersistenceError.AutosaveRetention { .. } => true, _ => false })
+    }
+}
+
+test "autosave: recovery picks newest valid matching project and reports skipped generations" {
+    provide { std.sys.MemFs } {
+        let root = "show.freemix"
+        let base = t_auto_project(9, "Manifest")
+        save_project_bundle(root, base.clone())?
+        let w = write_autosave(root, t_auto_project(9, "Newest Dirty"), 5)?
+        assert autosave_newer_than_project(root)?
+        // Corrupt a newer generation and make it foreign; recovery skips them.
+        let w_foreign = write_autosave(root, t_auto_project(99, "Other Project"), 5)?
+        let w_bad = write_autosave(root, t_auto_project(9, "Bad"), 5)?
+        std.sys.Fs.write(w_bad.path.clone(), std.bytes.of_str("{not json"))?
+        let recovery = recover_autosave(root)?
+        assert recovery.recovered_generation == .Some(w.generation)
+        assert recovery.differs_from_manifest
+        if recovery.recovered_project is .Some(p) {
+            assert p.name == "Newest Dirty"
+        } else {
+            assert false
+        }
+        assert recovery.rejected.len() == 2
+        assert recovery.rejected[0].0 == w_bad.generation
+        match recovery.rejected[0].1 {
+            .Unreadable { .. } => {}
+            _ => assert false
+        }
+        match recovery.rejected[1].1 {
+            .ForeignProject { found_id, expected_id } => assert found_id == 99 && expected_id == 9
+            _ => assert false
+        }
+        let _ = w_foreign
+        let restored = restore_autosave(root)?
+        assert restored.restored_generation == .Some(1u64)
+        if restored.project is .Some(p) {
+            assert p.name == "Newest Dirty"
+        } else {
+            assert false
+        }
+        assert load_project_bundle(root)?.name == "Newest Dirty"
+        assert list_autosaves(root)?.len() == 0
+        assert !autosave_newer_than_project(root)?
+    }
+}
+
+test "autosave: clean save clears pending autosaves and missing bundle recovers nothing" {
+    provide { std.sys.MemFs } {
+        let root = "show.freemix"
+        save_project_bundle(root, t_auto_project(1, "Clean"))?
+        let _ = write_autosave(root, t_auto_project(1, "Dirty"), DEFAULT_AUTOSAVE_GENERATIONS)?
+        assert list_autosaves(root)?.len() == 1
+        save_project_bundle(root, t_auto_project(1, "Clean 2"))?
+        assert !std.sys.Fs.exists("show.freemix/autosave")?
+        let empty = recover_autosave(root)?
+        assert empty.recovered_generation == .None && empty.recovered_project == .None && !empty.differs_from_manifest
+        // When the manifest is missing/corrupt, any valid autosave is accepted as differing.
+        let root2 = "broken.freemix"
+        std.sys.Fs.make_dir_all(root2)?
+        let _ = write_autosave(root2, t_auto_project(4, "Salvage"), 2)?
+        let rec = recover_autosave(root2)?
+        assert rec.recovered_generation == .Some(1u64) && rec.differs_from_manifest
+        let restored = restore_autosave(root2)?
+        assert load_project_bundle(root2)?.name == "Salvage"
+        assert restored.restored_generation == .Some(1u64)
+    }
+}

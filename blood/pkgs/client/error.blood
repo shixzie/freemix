@@ -1,0 +1,76 @@
+namespace freemix.client
+
+/// Typed client failure. Every rejection is a structured value rather than a
+/// stringly typed panic, and rejected intake never corrupts the local replica.
+@derive(Eq, Show)
+pub enum ClientError {
+    InvalidConfig { reason: str }
+    InvalidState { operation: str, state: ConnectionState }
+    ProtocolMismatch { protocol: freemix.protocol.ProtocolVersion }
+    HandshakeRejected { error: freemix.protocol.StructuredError }
+    InvalidHandshake { reason: str }
+    InvalidSnapshot { reason: str }
+    EngineMismatch { expected: freemix.protocol.EngineIdentity, received: freemix.protocol.EngineIdentity }
+    IdentityMismatch { expected: freemix.protocol.ServerIdentity, received: freemix.protocol.ServerIdentity }
+    StaleEvent { expected_revision: u64, received_revision: u64 }
+    StaleDelta { expected_revision: u64, from_revision: u64 }
+    StaleBatch { expected_revision: u64, received_revision: u64 }
+    InvalidDelta { reason: str }
+    InvalidBatch { reason: str }
+    InvalidGap { reason: str }
+    InvalidEvent { reason: str }
+    InvalidHeartbeat { reason: str }
+    ResyncRequired { expected_revision: u64, received_revision: u64 }
+    RuntimeIdentityMismatch { expected: freemix.protocol.ServerIdentity, received: freemix.protocol.ServerIdentity }
+    RuntimeRevisionAhead { current_revision: u64, received_revision: u64 }
+    RuntimeSequenceGap { generation: u64, expected_sequence: u64, received_sequence: u64 }
+    RuntimeGenerationRegressed { current_generation: u64, received_generation: u64 }
+    QueueFull { capacity: u64 }
+    PendingFull { capacity: u64 }
+    EmptyIdempotencyKey
+    DuplicateIdempotencyKey { key: str }
+    CommandIdExhausted
+    HeartbeatSequenceExhausted
+    UnknownCommand { id: str }
+    CommandAlreadyCompleted { id: str }
+    CommandTerminalUncertain { id: str }
+    ConflictingResult { id: str }
+    IdempotencyReplayCollision { received_command_id: str, affected_command_ids: Vec<str> }
+    UnexpectedMessage
+    Wire { error: freemix.protocol.WireError }
+    MalformedLine { detail: str }
+    LineTooLarge { bytes: u64, maximum: u64 }
+    TooManyMessages { maximum: u64 }
+    TrailingData
+    Transport { detail: str, retryable: bool }
+}
+
+pub fn ClientError.from_wire(error: freemix.protocol.WireError) -> ClientError {
+    ClientError.Wire { error: error.clone() }
+}
+
+/// Stable reply id of a command result.
+pub fn command_result_id(result: freemix.protocol.CommandResult) -> str {
+    match result {
+        .Accepted { id, .. } => id.clone(),
+        .Rejected { id, .. } => id.clone(),
+    }
+}
+
+/// Durable or declared revision carried by a command result.
+pub fn command_result_revision(result: freemix.protocol.CommandResult) -> u64 {
+    match result {
+        .Accepted { revision, .. } => revision,
+        .Rejected { current_revision, .. } => current_revision,
+    }
+}
+
+/// Encodes a client heartbeat acknowledgement line for the transport seam.
+pub fn encode_heartbeat_ack_line(acknowledgement: freemix.protocol.HeartbeatAcknowledgementMessage) -> str fails { ClientError } {
+    match (try freemix.protocol.encode_client_line(
+        freemix.protocol.ClientMessage.HeartbeatAcknowledgement(acknowledgement.clone()),
+    )) {
+        .Ok(line) => line,
+        .Err(error) => fail ClientError.Wire { error },
+    }
+}

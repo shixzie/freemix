@@ -1,0 +1,9 @@
+Package {
+    name: "freemix.gpu"
+    deps: [
+        Dep { name: "gpu", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

@@ -1,0 +1,1120 @@
+namespace freemix.playback
+
+/// Maximum number of items accepted by `MediaList.new`.
+pub const MAX_LIST_ITEMS: u64 = 4_096
+/// Maximum number of pending programmed GO commands per list input.
+pub const MAX_PENDING_LIST_GO: u64 = 1_024
+/// Maximum number of retained GO records per input.
+pub const MAX_LIST_GO_RECORDS: u64 = 4_096
+
+// ---------------------------------------------------------------------------
+// MediaList and ListPlayer (port of fm-playback list.rs)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ListItem {
+    id: ListItemId,
+    clip_id: ClipId,
+    marks: Option<Marks>,
+    duration: Option<u64>,
+}
+
+pub fn ListItem.new(id: ListItemId, clip_id: ClipId) -> ListItem {
+    ListItem { id, clip_id, marks: Option.None, duration: Option.None }
+}
+
+pub fn ListItem.with_marks(item: ListItem, marks: Marks) -> ListItem {
+    let out = item.clone()
+    out.marks = Option.Some(marks)
+    out
+}
+
+pub fn ListItem.with_duration(item: ListItem, frames: u64) -> ListItem {
+    let out = item.clone()
+    out.duration = Option.Some(frames)
+    out
+}
+
+pub fn ListItem.id(item: ListItem) -> ListItemId { item.id }
+pub fn ListItem.clip_id(item: ListItem) -> ClipId { item.clip_id }
+pub fn ListItem.marks(item: ListItem) -> Option<Marks> { item.marks }
+pub fn ListItem.duration(item: ListItem) -> Option<u64> { item.duration }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ListOptions {
+    pub auto_next: bool,
+    pub auto_first: bool,
+    pub loop_list: bool,
+    pub shuffle_seed: Option<u64>,
+}
+
+pub fn ListOptions.new() -> ListOptions {
+    ListOptions { auto_next: false, auto_first: false, loop_list: false, shuffle_seed: Option.None }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ListError {
+    Empty
+    TooManyItems { count: u64, max: u64 }
+    DuplicateItem { item: ListItemId }
+    ZeroDuration { item: ListItemId }
+    Library { error: LibraryError }
+    InvalidMarks { item: ListItemId, source: PlaybackError }
+}
+
+pub struct MediaList {
+    items: Vec<ListItem>,
+    options: ListOptions,
+}
+
+pub fn MediaList.new(items: Vec<ListItem>, options: ListOptions) -> MediaList fails { ListError } {
+    if items.len() == 0 { fail ListError.Empty }
+    if items.len() > MAX_LIST_ITEMS {
+        fail ListError.TooManyItems { count: items.len(), max: MAX_LIST_ITEMS }
+    }
+    let seen: Vec<ListItemId> = []
+    for item in items {
+        if vec_has_list_item(seen, item.id) {
+            fail ListError.DuplicateItem { item: item.id }
+        }
+        seen.push(item.id)
+        match item.duration {
+            .Some(0) => fail ListError.ZeroDuration { item: item.id },
+            _ => {},
+        }
+    }
+    MediaList { items: items.clone(), options }
+}
+
+priv fn vec_has_list_item(ids: Vec<ListItemId>, id: ListItemId) -> bool {
+    for existing in ids {
+        if existing == id { return true }
+    }
+    false
+}
+
+pub fn MediaList.len(list: MediaList) -> u64 { list.items.len() }
+
+pub fn MediaList.is_empty(list: MediaList) -> bool { list.items.len() == 0 }
+
+pub fn MediaList.items(list: MediaList) -> Vec<ListItem> { list.items.clone() }
+
+pub fn MediaList.options(list: MediaList) -> ListOptions { list.options }
+
+pub fn MediaList.item(list: MediaList, id: ListItemId) -> Option<ListItem> {
+    for item in list.items {
+        if item.id == id { return .Some(item) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ListAction { Play { item: ListItemId }, Next, Previous, First, Stop }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ListGo {
+    pub id: GoId,
+    pub coordinate: ScheduleCoordinate,
+    pub action: ListAction,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ActivationCause { Manual, Go { id: GoId }, AutoNext, Loop, AutoFirst }
+
+@derive(Eq, Show, std.Json)
+pub enum ListControlError {
+    NoActiveItem
+    EndOfList
+    MissingItem { item: ListItemId }
+    Library { error: LibraryError }
+    InvalidMarks { item: ListItemId, source: PlaybackError }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ListEvent {
+    GoExecuted { go: GoId, scheduled: ScheduleCoordinate }
+    GoIgnored { go: GoId, reason: ListControlError }
+    ItemActivated { item: ListItemId, position: u64, cause: ActivationCause }
+    ItemEnded { item: ListItemId }
+    ListCompleted { cycle: u64 }
+    Stopped { item: ListItemId }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ListGoError {
+    UnknownGo { go: GoId }
+    ConflictingGo { go: GoId }
+    CoordinateElapsed { coordinate: ScheduleCoordinate }
+    CoordinateOverflow
+    MissingItem { item: ListItemId }
+    TooManyPending { max: u64 }
+    TooManyRecords { max: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ListTickError {
+    CoordinateNotAdvanced { previous: ScheduleCoordinate, requested: ScheduleCoordinate }
+    Playback { item: ListItemId, source: PlaybackError }
+    Control { error: ListControlError }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ListTick {
+    pub coordinate: ScheduleCoordinate,
+    pub frame: Option<PlaybackFrame>,
+    pub item: Option<ListItemId>,
+    pub events: Vec<ListEvent>,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum GoStatus { Pending, Cancelled, Executed }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum GoScheduleOutcome { Scheduled, Unchanged { status: GoStatus } }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CancelGoOutcome { Cancelled, AlreadyCancelled, AlreadyExecuted }
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct GoRecord {
+    command: ListGo,
+    status: GoStatus,
+}
+
+@derive(Copy, Eq, Ord, Show, std.Json)
+priv struct PendingGo {
+    coordinate: ScheduleCoordinate,
+    id: GoId,
+}
+
+pub struct ActiveItem {
+    pub position: u64,
+    pub transport: Transport,
+    pub playing: bool,
+    pub elapsed: u64,
+}
+
+/// Deterministic transport for one media-list input.
+pub struct ListPlayer {
+    library: ClipLibrary,
+    list: MediaList,
+    order: Vec<u64>,
+    cycle: u64,
+    active: Option<ActiveItem>,
+    go_records: Vec<GoRecord>,
+    pending: Vec<PendingGo>,
+    last_tick: Option<ScheduleCoordinate>,
+}
+
+pub fn ListPlayer.new(library: ClipLibrary, list: MediaList) -> ListPlayer fails { ListError } {
+    for item in list.items {
+        let clip = match library.get(item.clip_id) {
+            .Some(value) => value,
+            .None => fail ListError.Library {
+                error: LibraryError.MissingClip { clip: item.clip_id },
+            },
+        }
+        match item.marks {
+            .Some(marks) => {
+                let transport = Transport.new(clip)
+                let checked = try { transport.set_marks(marks)?; true } catch {
+                    error => fail ListError.InvalidMarks { item: item.id, source: error }
+                }
+                let _ = checked
+            },
+            .None => {},
+        }
+    }
+    let order = list_play_order(list.items.len(), list.options.shuffle_seed, 0)
+    ListPlayer {
+        library: library.clone(),
+        list: list.clone(),
+        order,
+        cycle: 0,
+        active: Option.None,
+        go_records: [],
+        pending: [],
+        last_tick: Option.None,
+    }
+}
+
+pub fn ListPlayer.list(player: ListPlayer) -> MediaList {
+    player.list.clone()
+}
+
+pub fn ListPlayer.order(player: ListPlayer) -> Vec<ListItemId> {
+    let out: Vec<ListItemId> = []
+    for index in player.order {
+        out.push(player.list.items[index].id)
+    }
+    out
+}
+
+pub fn ListPlayer.cycle(player: ListPlayer) -> u64 { player.cycle }
+
+pub fn ListPlayer.current_item(player: ListPlayer) -> Option<ListItemId> {
+    match player.active {
+        .Some(active) => .Some(player.list.items[player.order[active.position]].id),
+        .None => .None,
+    }
+}
+
+pub fn ListPlayer.position(player: ListPlayer) -> Option<u64> {
+    match player.active {
+        .Some(active) => .Some(active.position),
+        .None => .None,
+    }
+}
+
+pub fn ListPlayer.is_playing(player: ListPlayer) -> bool {
+    match player.active {
+        .Some(active) => active.playing,
+        .None => false,
+    }
+}
+
+pub fn ListPlayer.elapsed_frames(player: ListPlayer) -> Option<u64> {
+    match player.active {
+        .Some(active) => .Some(active.elapsed),
+        .None => .None,
+    }
+}
+
+pub fn ListPlayer.transport(player: ListPlayer) -> Option<Transport> {
+    match player.active {
+        .Some(active) => .Some(active.transport.clone()),
+        .None => .None,
+    }
+}
+
+pub fn ListPlayer.last_coordinate(player: ListPlayer) -> Option<ScheduleCoordinate> {
+    player.last_tick
+}
+
+pub fn ListPlayer.control(mut player: ListPlayer, action: ListAction) -> () fails { ListControlError } {
+    let events: Vec<ListEvent> = []
+    player.perform(action, .Manual, mut events)?
+}
+
+pub fn ListPlayer.pause(mut player: ListPlayer) -> () fails { ListControlError } {
+    let active_opt = player.active.clone()
+    match active_opt {
+        .None => fail ListControlError.NoActiveItem,
+        .Some(active) => {
+            let next = active.clone()
+            next.playing = false
+            next.transport.pause()
+            player.active = Option.Some(next)
+        },
+    }
+}
+
+pub fn ListPlayer.resume(mut player: ListPlayer) -> () fails { ListControlError } {
+    let active_opt = player.active.clone()
+    match active_opt {
+        .None => fail ListControlError.NoActiveItem,
+        .Some(active) => {
+            let next = active.clone()
+            next.playing = true
+            next.transport.set_speed(.Forward1x)
+            player.active = Option.Some(next)
+        },
+    }
+}
+
+pub fn ListPlayer.schedule_go(mut player: ListPlayer, command: ListGo) -> GoScheduleOutcome fails { ListGoError } {
+    match command.action {
+        .Play { item } => {
+            if player.list.item(item) == Option.None {
+                fail ListGoError.MissingItem { item }
+            }
+        },
+        _ => {},
+    }
+    match find_go_record(player.go_records, command.id) {
+        .Some(index) => {
+            let record = player.go_records[index]
+            if record.command == command {
+                return GoScheduleOutcome.Unchanged { status: record.status }
+            }
+            fail ListGoError.ConflictingGo { go: command.id }
+        },
+        .None => {},
+    }
+    match player.last_tick {
+        .Some(coordinate) => {
+            if command.coordinate <= coordinate {
+                fail ListGoError.CoordinateElapsed { coordinate: command.coordinate }
+            }
+        },
+        .None => {},
+    }
+    if player.pending.len() >= MAX_PENDING_LIST_GO {
+        fail ListGoError.TooManyPending { max: MAX_PENDING_LIST_GO }
+    }
+    if player.go_records.len() >= MAX_LIST_GO_RECORDS {
+        fail ListGoError.TooManyRecords { max: MAX_LIST_GO_RECORDS }
+    }
+    player.pending.push(PendingGo { coordinate: command.coordinate, id: command.id })
+    player.pending.sort()
+    player.go_records.push(GoRecord { command, status: .Pending })
+    GoScheduleOutcome.Scheduled
+}
+
+pub fn ListPlayer.schedule_go_in(
+    mut player: ListPlayer,
+    id: GoId,
+    frames: u64,
+    action: ListAction,
+) -> (ListGo, GoScheduleOutcome) fails { ListGoError } {
+    let base: u64 = match player.last_tick {
+        .Some(c) => c.value,
+        .None => 0,
+    }
+    if base > 18_446_744_073_709_551_615 - frames {
+        fail ListGoError.CoordinateOverflow
+    }
+    let coordinate = ScheduleCoordinate.new(base + frames)
+    let command = ListGo { id, coordinate, action }
+    let outcome = player.schedule_go(command)?
+    (command, outcome)
+}
+
+pub fn ListPlayer.cancel_go(mut player: ListPlayer, id: GoId) -> CancelGoOutcome fails { ListGoError } {
+    let index = match find_go_record(player.go_records, id) {
+        .Some(value) => value,
+        .None => fail ListGoError.UnknownGo { go: id },
+    }
+    let status = player.go_records[index].status
+    match status {
+        .Pending => {
+            let coordinate = player.go_records[index].command.coordinate
+            player.pending = remove_pending_one(player.pending, PendingGo { coordinate, id })
+            player.go_records[index].status = .Cancelled
+            CancelGoOutcome.Cancelled
+        },
+        .Cancelled => CancelGoOutcome.AlreadyCancelled,
+        .Executed => CancelGoOutcome.AlreadyExecuted,
+    }
+}
+
+pub fn ListPlayer.go_status(player: ListPlayer, id: GoId) -> Option<GoStatus> {
+    match find_go_record(player.go_records, id) {
+        .Some(index) => .Some(player.go_records[index].status),
+        .None => .None,
+    }
+}
+
+pub fn ListPlayer.pending_go_count(player: ListPlayer) -> u64 { player.pending.len() }
+
+pub fn ListPlayer.pending_go(player: ListPlayer) -> Vec<(ScheduleCoordinate, GoId)> {
+    let out: Vec<(ScheduleCoordinate, GoId)> = []
+    for pending in player.pending {
+        out.push((pending.coordinate, pending.id))
+    }
+    out
+}
+
+pub fn ListPlayer.prune_go_history(mut player: ListPlayer, through: ScheduleCoordinate) -> u64 {
+    let before = player.go_records.len()
+    let kept: Vec<GoRecord> = []
+    for record in player.go_records {
+        if record.status == .Pending || record.command.coordinate > through {
+            kept.push(record)
+        }
+    }
+    player.go_records = kept
+    before - player.go_records.len()
+}
+
+pub fn ListPlayer.tick(mut player: ListPlayer, coordinate: ScheduleCoordinate) -> ListTick fails { ListTickError } {
+    match player.last_tick {
+        .Some(previous) => {
+            if coordinate <= previous {
+                fail ListTickError.CoordinateNotAdvanced { previous, requested: coordinate }
+            }
+        },
+        .None => {},
+    }
+    player.last_tick = Option.Some(coordinate)
+    let events: Vec<ListEvent> = []
+    // Apply due programmed GO commands in (coordinate, ID) order.
+    let due: Vec<PendingGo> = []
+    for pending in player.pending {
+        if pending.coordinate <= coordinate { due.push(pending) }
+    }
+    for entry in due {
+        player.pending = remove_pending_one(player.pending, entry)
+        match find_go_record(player.go_records, entry.id) {
+            .Some(index) => {
+                player.go_records[index].status = .Executed
+                let action = player.go_records[index].command.action
+                events.push(ListEvent.GoExecuted { go: entry.id, scheduled: entry.coordinate })
+                let ignored: Option<ListControlError> = try {
+                    player.perform(action, .Go { id: entry.id }, mut events)?
+                    Option.None
+                } catch {
+                    reason => Option.Some(reason)
+                }
+                match ignored {
+                    .Some(reason) => events.push(ListEvent.GoIgnored { go: entry.id, reason }),
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    let active_opt = player.active.clone()
+    let active = match active_opt {
+        .Some(value) => value,
+        .None => return ListTick {
+            coordinate,
+            frame: Option.None,
+            item: Option.None,
+            events,
+        },
+    }
+    let item = player.list.items[player.order[active.position]]
+    let active_copy = active.clone()
+    let output = try { active_copy.transport.pull_frame()? } catch {
+        source => fail ListTickError.Playback { item: item.id, source }
+    }
+    let ended = false
+    if active_copy.playing {
+        active_copy.elapsed = active_copy.elapsed.saturating_add(1)
+        ended = match item.duration {
+            .Some(duration) => active_copy.elapsed >= duration,
+            .None => output.ended,
+        }
+    }
+    let out_frame = output.clone()
+    out_frame.ended = ended
+    player.active = Option.Some(active_copy)
+    if ended {
+        let outcome: Option<ListControlError> = try {
+            player.finish_item(item.id, mut events)?
+            Option.None
+        } catch {
+            error => Option.Some(error)
+        }
+        match outcome {
+            .Some(error) => fail ListTickError.Control { error },
+            .None => {},
+        }
+    }
+    ListTick {
+        coordinate,
+        frame: Option.Some(out_frame),
+        item: Option.Some(item.id),
+        events,
+    }
+}
+
+priv fn ListPlayer.finish_item(
+    mut player: ListPlayer,
+    item: ListItemId,
+    mut events: Vec<ListEvent>,
+) -> () fails { ListControlError } {
+    events.push(ListEvent.ItemEnded { item })
+    let options = player.list.options
+    let position = match player.position() {
+        .Some(value) => value,
+        .None => fail ListControlError.NoActiveItem,
+    }
+    let last = position + 1 == player.order.len()
+    if options.auto_next && !last {
+        return player.activate(position + 1, true, .AutoNext, mut events)?
+    }
+    if last {
+        events.push(ListEvent.ListCompleted { cycle: player.cycle })
+    }
+    if options.auto_next && last && options.loop_list {
+        player.advance_cycle()
+        return player.activate(0, true, .Loop, mut events)?
+    }
+    if options.auto_next && last && options.auto_first {
+        return player.activate(0, false, .AutoFirst, mut events)?
+    }
+    let active_opt = player.active.clone()
+    match active_opt {
+        .Some(active) => {
+            let next = active.clone()
+            next.playing = false
+            next.transport.pause()
+            player.active = Option.Some(next)
+        },
+        .None => {},
+    }
+}
+
+priv fn ListPlayer.perform(
+    mut player: ListPlayer,
+    action: ListAction,
+    cause: ActivationCause,
+    mut events: Vec<ListEvent>,
+) -> () fails { ListControlError } {
+    let len = player.order.len()
+    let loop_list = player.list.options.loop_list
+    match action {
+        .Play { item } => {
+            let position: Option<u64> = find_order_item(player.order, player.list.items, item)
+            match position {
+                .Some(index) => player.activate(index, true, cause, mut events)?,
+                .None => fail ListControlError.MissingItem { item },
+            }
+        },
+        .First => player.activate(0, true, cause, mut events)?,
+        .Next => {
+            let position = match player.position() {
+                .Some(value) => value,
+                .None => fail ListControlError.NoActiveItem,
+            }
+            if position + 1 < len {
+                player.activate(position + 1, true, cause, mut events)?
+            } else if loop_list {
+                player.advance_cycle()
+                player.activate(0, true, cause, mut events)?
+            } else {
+                fail ListControlError.EndOfList
+            }
+        },
+        .Previous => {
+            let position = match player.position() {
+                .Some(value) => value,
+                .None => fail ListControlError.NoActiveItem,
+            }
+            let target = if position > 0 {
+                position - 1
+            } else if loop_list {
+                len - 1
+            } else {
+                0
+            }
+            player.activate(target, true, cause, mut events)?
+        },
+        .Stop => {
+            let item = match player.current_item() {
+                .Some(value) => value,
+                .None => fail ListControlError.NoActiveItem,
+            }
+            let active_opt = player.active.clone()
+            match active_opt {
+                .Some(active) => {
+                    let next = active.clone()
+                    next.playing = false
+                    next.elapsed = 0
+                    next.transport.stop()
+                    player.active = Option.Some(next)
+                },
+                .None => {},
+            }
+            events.push(ListEvent.Stopped { item })
+        },
+    }
+}
+
+priv fn find_order_item(order: Vec<u64>, items: Vec<ListItem>, id: ListItemId) -> Option<u64> {
+    let i: u64 = 0
+    while i < order.len() {
+        if items[order[i]].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn ListPlayer.activate(
+    mut player: ListPlayer,
+    position: u64,
+    playing: bool,
+    cause: ActivationCause,
+    mut events: Vec<ListEvent>,
+) -> () fails { ListControlError } {
+    let item = player.list.items[player.order[position]]
+    let clip = match player.library.get(item.clip_id) {
+        .Some(value) => value,
+        .None => fail ListControlError.Library {
+            error: LibraryError.MissingClip { clip: item.clip_id },
+        },
+    }
+    let transport = Transport.new(clip)
+    match item.marks {
+        .Some(marks) => {
+            let checked = try { transport.set_marks(marks)?; true } catch {
+                source => fail ListControlError.InvalidMarks { item: item.id, source }
+            }
+            let _ = checked
+        },
+        .None => {},
+    }
+    transport.set_end_behavior(.Hold)
+    if playing {
+        transport.set_speed(.Forward1x)
+    } else {
+        transport.pause()
+    }
+    player.active = Option.Some(ActiveItem { position, transport, playing, elapsed: 0 })
+    events.push(ListEvent.ItemActivated { item: item.id, position, cause })
+}
+
+priv fn ListPlayer.advance_cycle(mut player: ListPlayer) {
+    player.cycle = player.cycle.wrapping_add(1)
+    player.order = list_play_order(player.list.items.len(), player.list.options.shuffle_seed, player.cycle)
+}
+
+priv fn find_go_record(records: Vec<GoRecord>, id: GoId) -> Option<u64> {
+    let i: u64 = 0
+    while i < records.len() {
+        if records[i].command.id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn remove_pending_one(pending: Vec<PendingGo>, entry: PendingGo) -> Vec<PendingGo> {
+    let out: Vec<PendingGo> = []
+    for item in pending {
+        if item != entry { out.push(item) }
+    }
+    out
+}
+
+/// Deterministic play order of `len` items: identity without a seed, otherwise
+/// a Fisher-Yates permutation driven by SplitMix64 seeded from (seed, cycle).
+pub fn list_play_order(len: u64, seed: Option<u64>, cycle: u64) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let i: u64 = 0
+    while i < len {
+        order.push(i)
+        i += 1
+    }
+    let actual_seed = match seed {
+        .Some(value) => value,
+        .None => return order,
+    }
+    let mut_state: u64 = actual_seed ^ cycle.wrapping_mul(0xD1B5_4A32_D192_ED03)
+    if len > 1 {
+        let index: u64 = len - 1
+        while index >= 1 {
+            let bound = index + 1
+            mut_state = mut_state.wrapping_add(0x9E37_79B9_7F4A_7C15)
+            let pick = splitmix_value(mut_state) % bound
+            order.swap(index, pick)
+            if index == 1 { break }
+            index -= 1
+        }
+    }
+    order
+}
+
+// ---------------------------------------------------------------------------
+// Playlist and PlaylistPlayer (port of fm-playback playlist.rs)
+// ---------------------------------------------------------------------------
+
+pub const MAX_PENDING_PLAYLIST_GO: u64 = 1_024
+pub const MAX_PLAYLIST_GO_RECORDS: u64 = 4_096
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum EndAction { Stop, Loop, Next { entry: PlaylistEntryId } }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PlaylistEntry {
+    id: PlaylistEntryId,
+    clip_id: ClipId,
+    marks: Option<Marks>,
+    speed: Speed,
+    end_action: EndAction,
+}
+
+pub fn PlaylistEntry.new(id: PlaylistEntryId, clip_id: ClipId) -> PlaylistEntry {
+    PlaylistEntry {
+        id,
+        clip_id,
+        marks: Option.None,
+        speed: .Forward1x,
+        end_action: .Stop,
+    }
+}
+
+pub fn PlaylistEntry.with_marks(entry: PlaylistEntry, marks: Marks) -> PlaylistEntry {
+    let out = entry.clone()
+    out.marks = Option.Some(marks)
+    out
+}
+
+pub fn PlaylistEntry.with_speed(entry: PlaylistEntry, speed: Speed) -> PlaylistEntry {
+    let out = entry.clone()
+    out.speed = speed
+    out
+}
+
+pub fn PlaylistEntry.with_end_action(entry: PlaylistEntry, end_action: EndAction) -> PlaylistEntry {
+    let out = entry.clone()
+    out.end_action = end_action
+    out
+}
+
+pub fn PlaylistEntry.id(entry: PlaylistEntry) -> PlaylistEntryId { entry.id }
+pub fn PlaylistEntry.clip_id(entry: PlaylistEntry) -> ClipId { entry.clip_id }
+pub fn PlaylistEntry.marks(entry: PlaylistEntry) -> Option<Marks> { entry.marks }
+pub fn PlaylistEntry.speed(entry: PlaylistEntry) -> Speed { entry.speed }
+pub fn PlaylistEntry.end_action(entry: PlaylistEntry) -> EndAction { entry.end_action }
+
+@derive(Eq, Show, std.Json)
+pub enum PlaylistError {
+    Empty
+    DuplicateEntry { entry: PlaylistEntryId }
+    MissingEntry { entry: PlaylistEntryId }
+    DanglingNext { entry: PlaylistEntryId, next: PlaylistEntryId }
+    Library { error: LibraryError }
+    InvalidMarks { entry: PlaylistEntryId, source: PlaybackError }
+}
+
+pub struct Playlist {
+    entries: Vec<PlaylistEntry>,
+    first: PlaylistEntryId,
+}
+
+pub fn Playlist.new(entries: Vec<PlaylistEntry>) -> Playlist fails { PlaylistError } {
+    if entries.len() == 0 { fail PlaylistError.Empty }
+    let first = entries[0].id
+    let seen: Vec<PlaylistEntryId> = []
+    for entry in entries {
+        let duplicate = false
+        for existing in seen {
+            if existing == entry.id { duplicate = true }
+        }
+        if duplicate { fail PlaylistError.DuplicateEntry { entry: entry.id } }
+        seen.push(entry.id)
+    }
+    for entry in entries {
+        match entry.end_action {
+            .Next { entry: next } => {
+                let found = false
+                for existing in entries {
+                    if existing.id == next { found = true }
+                }
+                if !found {
+                    fail PlaylistError.DanglingNext { entry: entry.id, next }
+                }
+            },
+            _ => {},
+        }
+    }
+    Playlist { entries: entries.clone(), first }
+}
+
+pub fn Playlist.len(list: Playlist) -> u64 { list.entries.len() }
+
+pub fn Playlist.is_empty(list: Playlist) -> bool { list.entries.len() == 0 }
+
+pub fn Playlist.first(list: Playlist) -> PlaylistEntryId { list.first }
+
+pub fn Playlist.entry(list: Playlist, id: PlaylistEntryId) -> Option<PlaylistEntry> {
+    for entry in list.entries {
+        if entry.id == id { return .Some(entry) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ProgrammedGo {
+    pub id: GoId,
+    pub coordinate: ScheduleCoordinate,
+    pub entry: PlaylistEntryId,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum GoError {
+    UnknownGo { go: GoId }
+    ConflictingGo { go: GoId }
+    CoordinateElapsed { coordinate: ScheduleCoordinate }
+    CoordinateReversed { previous: ScheduleCoordinate, requested: ScheduleCoordinate }
+    TooManyPending { max: u64 }
+    TooManyRecords { max: u64 }
+    Playlist { error: PlaylistError }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct PlaylistGoRecord {
+    command: ProgrammedGo,
+    status: GoStatus,
+}
+
+@derive(Copy, Eq, Ord, Show, std.Json)
+priv struct PendingPlaylistGo {
+    coordinate: ScheduleCoordinate,
+    id: GoId,
+}
+
+pub struct PlaylistPlayer {
+    library: ClipLibrary,
+    playlist: Playlist,
+    current_entry: Option<PlaylistEntryId>,
+    transport: Option<Transport>,
+    go_records: Vec<PlaylistGoRecord>,
+    pending_go: Vec<PendingPlaylistGo>,
+    applied_coordinate: Option<ScheduleCoordinate>,
+}
+
+pub fn PlaylistPlayer.new(library: ClipLibrary, playlist: Playlist) -> PlaylistPlayer fails { PlaylistError } {
+    for entry in playlist.entries {
+        let clip = match library.get(entry.clip_id) {
+            .Some(value) => value,
+            .None => fail PlaylistError.Library {
+                error: LibraryError.MissingClip { clip: entry.clip_id },
+            },
+        }
+        match entry.marks {
+            .Some(marks) => {
+                let transport = Transport.new(clip)
+                let checked = try { transport.set_marks(marks)?; true } catch {
+                    source => fail PlaylistError.InvalidMarks { entry: entry.id, source }
+                }
+                let _ = checked
+            },
+            .None => {},
+        }
+    }
+    PlaylistPlayer {
+        library: library.clone(),
+        playlist: playlist.clone(),
+        current_entry: Option.None,
+        transport: Option.None,
+        go_records: [],
+        pending_go: [],
+        applied_coordinate: Option.None,
+    }
+}
+
+pub fn PlaylistPlayer.current_entry(player: PlaylistPlayer) -> Option<PlaylistEntryId> {
+    player.current_entry
+}
+
+pub fn PlaylistPlayer.transport(player: PlaylistPlayer) -> Option<Transport> {
+    player.transport.clone()
+}
+
+pub fn PlaylistPlayer.go(mut player: PlaylistPlayer, entry: PlaylistEntryId) -> () fails { PlaylistError } {
+    player.activate(entry)?
+}
+
+pub fn PlaylistPlayer.schedule_go(mut player: PlaylistPlayer, command: ProgrammedGo) -> GoScheduleOutcome fails { GoError } {
+    if player.playlist.entry(command.entry) == Option.None {
+        fail GoError.Playlist { error: PlaylistError.MissingEntry { entry: command.entry } }
+    }
+    match find_playlist_go_record(player.go_records, command.id) {
+        .Some(index) => {
+            let record = player.go_records[index]
+            if record.command == command {
+                return GoScheduleOutcome.Unchanged { status: record.status }
+            }
+            fail GoError.ConflictingGo { go: command.id }
+        },
+        .None => {},
+    }
+    match player.applied_coordinate {
+        .Some(coordinate) => {
+            if command.coordinate <= coordinate {
+                fail GoError.CoordinateElapsed { coordinate: command.coordinate }
+            }
+        },
+        .None => {},
+    }
+    if player.pending_go.len() >= MAX_PENDING_PLAYLIST_GO {
+        fail GoError.TooManyPending { max: MAX_PENDING_PLAYLIST_GO }
+    }
+    if player.go_records.len() >= MAX_PLAYLIST_GO_RECORDS {
+        fail GoError.TooManyRecords { max: MAX_PLAYLIST_GO_RECORDS }
+    }
+    player.pending_go.push(PendingPlaylistGo { coordinate: command.coordinate, id: command.id })
+    player.pending_go.sort()
+    player.go_records.push(PlaylistGoRecord { command, status: .Pending })
+    GoScheduleOutcome.Scheduled
+}
+
+pub fn PlaylistPlayer.cancel_go(mut player: PlaylistPlayer, id: GoId) -> CancelGoOutcome fails { GoError } {
+    let index = match find_playlist_go_record(player.go_records, id) {
+        .Some(value) => value,
+        .None => fail GoError.UnknownGo { go: id },
+    }
+    let status = player.go_records[index].status
+    match status {
+        .Pending => {
+            let coordinate = player.go_records[index].command.coordinate
+            player.pending_go = remove_pending_playlist_go(player.pending_go, PendingPlaylistGo { coordinate, id })
+            player.go_records[index].status = .Cancelled
+            CancelGoOutcome.Cancelled
+        },
+        .Cancelled => CancelGoOutcome.AlreadyCancelled,
+        .Executed => CancelGoOutcome.AlreadyExecuted,
+    }
+}
+
+pub fn PlaylistPlayer.go_status(player: PlaylistPlayer, id: GoId) -> Option<GoStatus> {
+    match find_playlist_go_record(player.go_records, id) {
+        .Some(index) => .Some(player.go_records[index].status),
+        .None => .None,
+    }
+}
+
+pub fn PlaylistPlayer.pending_go_count(player: PlaylistPlayer) -> u64 { player.pending_go.len() }
+
+pub fn PlaylistPlayer.prune_go_history(mut player: PlaylistPlayer, through: ScheduleCoordinate) -> u64 {
+    let before = player.go_records.len()
+    let kept: Vec<PlaylistGoRecord> = []
+    for record in player.go_records {
+        if record.status == .Pending || record.command.coordinate > through {
+            kept.push(record)
+        }
+    }
+    player.go_records = kept
+    before - player.go_records.len()
+}
+
+pub fn PlaylistPlayer.apply_scheduled(
+    mut player: PlaylistPlayer,
+    coordinate: ScheduleCoordinate,
+) -> Vec<GoId> fails { GoError } {
+    match player.applied_coordinate {
+        .Some(previous) => {
+            if coordinate < previous {
+                fail GoError.CoordinateReversed { previous, requested: coordinate }
+            }
+        },
+        .None => {},
+    }
+    let due: Vec<PendingPlaylistGo> = []
+    for pending in player.pending_go {
+        if pending.coordinate <= coordinate { due.push(pending) }
+    }
+    let executed: Vec<GoId> = []
+    for target in due {
+        let entry = match find_playlist_go_record(player.go_records, target.id) {
+            .Some(index) => player.go_records[index].command.entry,
+            .None => continue,
+        }
+        let outcome: Option<PlaylistError> = try {
+            player.activate(entry)?
+            Option.None
+        } catch {
+            error => Option.Some(error)
+        }
+        match outcome {
+            .Some(error) => fail GoError.Playlist { error },
+            .None => {},
+        }
+        player.pending_go = remove_pending_playlist_go(player.pending_go, target)
+        match find_playlist_go_record(player.go_records, target.id) {
+            .Some(index) => { player.go_records[index].status = .Executed },
+            .None => {},
+        }
+        executed.push(target.id)
+    }
+    player.applied_coordinate = Option.Some(coordinate)
+    executed
+}
+
+@derive(Eq, Show, std.Json)
+pub enum PlayerError {
+    NoActiveEntry
+    Playback { error: PlaybackError }
+    Playlist { error: PlaylistError }
+}
+
+pub fn PlaylistPlayer.pull_frame(mut player: PlaylistPlayer) -> PlaybackFrame fails { PlayerError } {
+    let entry_id = match player.current_entry {
+        .Some(value) => value,
+        .None => fail PlayerError.NoActiveEntry,
+    }
+    let transport_opt = match player.transport.clone() {
+        .Some(value) => value,
+        .None => fail PlayerError.NoActiveEntry,
+    }
+    let transport = transport_opt
+    let output = try { transport.pull_frame()? } catch {
+        error => fail PlayerError.Playback { error }
+    }
+    player.transport = Option.Some(transport)
+    if output.ended {
+        let end_action = match player.playlist.entry(entry_id) {
+            .Some(entry) => entry.end_action,
+            .None => fail PlayerError.Playlist {
+                error: PlaylistError.MissingEntry { entry: entry_id },
+            },
+        }
+        let next_entry: Option<PlaylistEntryId> = match end_action {
+            .Stop => Option.None,
+            .Loop => Option.Some(entry_id),
+            .Next { entry } => Option.Some(entry),
+        }
+        match next_entry {
+            .Some(entry) => {
+                let outcome: Option<PlaylistError> = try {
+                    player.activate(entry)?
+                    Option.None
+                } catch {
+                    error => Option.Some(error)
+                }
+                match outcome {
+                    .Some(error) => fail PlayerError.Playlist { error },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    output
+}
+
+priv fn PlaylistPlayer.activate(mut player: PlaylistPlayer, entry_id: PlaylistEntryId) -> () fails { PlaylistError } {
+    let entry = match player.playlist.entry(entry_id) {
+        .Some(value) => value,
+        .None => fail PlaylistError.MissingEntry { entry: entry_id },
+    }
+    let clip = match player.library.get(entry.clip_id) {
+        .Some(value) => value,
+        .None => fail PlaylistError.Library {
+            error: LibraryError.MissingClip { clip: entry.clip_id },
+        },
+    }
+    let transport = Transport.new(clip)
+    match entry.marks {
+        .Some(marks) => {
+            let checked = try { transport.set_marks(marks)?; true } catch {
+                source => fail PlaylistError.InvalidMarks { entry: entry_id, source }
+            }
+            let _ = checked
+        },
+        .None => {},
+    }
+    if entry.speed.direction() == Option.Some(.Reverse) {
+        let mark_out = transport.marks.mark_out
+        let checked = try { transport.seek(mark_out)?; true } catch {
+            source => fail PlaylistError.InvalidMarks { entry: entry_id, source }
+        }
+        let _ = checked
+    }
+    if entry.end_action == .Stop {
+        transport.set_end_behavior(.Stop)
+    }
+    transport.set_speed(entry.speed)
+    player.current_entry = Option.Some(entry_id)
+    player.transport = Option.Some(transport)
+}
+
+priv fn find_playlist_go_record(records: Vec<PlaylistGoRecord>, id: GoId) -> Option<u64> {
+    let i: u64 = 0
+    while i < records.len() {
+        if records[i].command.id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn remove_pending_playlist_go(pending: Vec<PendingPlaylistGo>, entry: PendingPlaylistGo) -> Vec<PendingPlaylistGo> {
+    let out: Vec<PendingPlaylistGo> = []
+    for item in pending {
+        if item != entry { out.push(item) }
+    }
+    out
+}

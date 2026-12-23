@@ -1,0 +1,113 @@
+/// Deterministic action queue ordered by (target frame, insertion id).
+namespace freemix.scheduler
+
+@derive(Copy, Eq, Show)
+pub enum ActionError {
+    SequenceExhausted
+    UnknownAction(ActionId)
+}
+
+pub struct ScheduledAction<A> {
+    pub id: ActionId
+    pub target_frame: FrameNumber
+    pub action: A,
+}
+
+pub struct ActionQueue<A> {
+    pub next_sequence: u64
+    pub actions: Vec<ScheduledAction<A>>
+}
+
+pub fn ActionQueue.new<A>() -> ActionQueue<A> {
+    ActionQueue { next_sequence: 0, actions: Vec.new<ScheduledAction<A>>() }
+}
+
+pub fn ActionQueue.len<A>(q: ActionQueue<A>) -> u64 { q.actions.len() }
+
+pub fn ActionQueue.is_empty<A>(q: ActionQueue<A>) -> bool { q.actions.len() == 0 }
+
+priv fn action_position<A>(q: ActionQueue<A>, target_frame: FrameNumber) -> u64 {
+    let i: u64 = 0
+    while i < q.actions.len() {
+        if q.actions[i].target_frame.get() > target_frame.get() {
+            return i
+        }
+        i += 1
+    }
+    q.actions.len()
+}
+
+priv fn find_action<A>(q: ActionQueue<A>, id: ActionId) -> Option<u64> {
+    let i: u64 = 0
+    while i < q.actions.len() {
+        if q.actions[i].id.get() == id.get() {
+            return Option.Some(i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+/// Schedules an action, preserving insertion order within a frame.
+pub fn ActionQueue.schedule<A>(mut q: ActionQueue<A>, target_frame: FrameNumber, move action: A) -> ActionId fails { ActionError } {
+    if q.next_sequence == std.u64.MAX {
+        fail ActionError.SequenceExhausted
+    }
+    q.next_sequence += 1
+    let id = ActionId.new(q.next_sequence)
+    let item = ScheduledAction { id, target_frame, action }
+    let position = action_position(q, target_frame)
+    try { let _ = q.actions.insert(position, item)? } catch { std.NotFound {} => fail ActionError.SequenceExhausted }
+    id
+}
+
+pub fn ActionQueue.cancel<A>(mut q: ActionQueue<A>, id: ActionId) -> Option<ScheduledAction<A>> {
+    let index = match find_action(q, id) {
+        .Some(i) => i,
+        .None => return Option.None
+    }
+    try { Option.Some(q.actions.remove(index)?) } catch { std.NotFound {} => Option.None }
+}
+
+/// Atomically replaces a scheduled action with a newly ordered action.
+pub fn ActionQueue.supersede<A>(
+    mut q: ActionQueue<A>,
+    superseded: ActionId,
+    target_frame: FrameNumber,
+    move action: A,
+) -> (ActionId, ScheduledAction<A>) fails { ActionError } {
+    let index = match find_action(q, superseded) {
+        .Some(i) => i,
+        .None => fail ActionError.UnknownAction(superseded)
+    }
+    if q.next_sequence == std.u64.MAX {
+        fail ActionError.SequenceExhausted
+    }
+    q.next_sequence += 1
+    let id = ActionId.new(q.next_sequence)
+    let previous = try { q.actions.remove(index)? } catch { std.NotFound {} => fail ActionError.UnknownAction(superseded) }
+    let item = ScheduledAction { id, target_frame, action }
+    let position = action_position(q, target_frame)
+    try { let _ = q.actions.insert(position, item)? } catch { std.NotFound {} => fail ActionError.SequenceExhausted }
+    (id, previous)
+}
+
+/// Removes and returns every action due at or before `frame`, in order.
+pub fn ActionQueue.drain_due<A>(mut q: ActionQueue<A>, frame: FrameNumber) -> Vec<ScheduledAction<A>> {
+    let out: Vec<ScheduledAction<A>> = Vec.new<ScheduledAction<A>>()
+    let scanning = true
+    while scanning && q.actions.len() > 0 {
+        if q.actions[0].target_frame.get() <= frame.get() {
+            let removed = false
+            try {
+                let item = q.actions.remove(0)?
+                out.push(item)
+                removed = true
+            } catch { std.NotFound {} => () }
+            if !removed { scanning = false }
+        } else {
+            scanning = false
+        }
+    }
+    out
+}

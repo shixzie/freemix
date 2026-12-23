@@ -1,0 +1,1047 @@
+namespace freemix.io
+
+// Display enumeration model and the platform-neutral fullscreen display-output
+// hot-plug state machine (ported from fm-types::display and fm-io-api::display).
+
+pub const MAX_DISPLAY_OUTPUTS: u64 = 2
+pub const MAX_DISPLAY_TEXT_BYTES: u64 = 256
+pub const MAX_DISPLAY_MODE_SIDE: u64 = 16_384
+pub const MAX_DISPLAY_REFRESH_MILLIHERTZ: u64 = 1_000_000
+pub const MAX_DISPLAY_INDEX: u64 = 255
+
+@derive(Eq, Show, std.Json)
+pub enum DisplayConfigError {
+    InvalidText { text: str }
+    InvalidMode { text: str }
+    InvalidSelector { text: str }
+    InvalidSource { text: str }
+    InvalidScaling { text: str }
+    InvalidHdr { text: str }
+    InvalidField { text: str }
+    DuplicateField { key: str }
+    MissingDisplay
+    Empty
+    TooMany { maximum: u64, actual: u64 }
+    DuplicateSelector { selector: str }
+}
+
+pub fn validate_display_text(value: str) -> () fails { DisplayConfigError } {
+    if value.len() == 0 || value.len() > MAX_DISPLAY_TEXT_BYTES {
+        fail DisplayConfigError.InvalidText { text: value.clone() }
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 32 || b == 127 || b == ',' {
+            fail DisplayConfigError.InvalidText { text: value.clone() }
+        }
+    }
+}
+
+@derive(Eq, Ord, Show, std.Json)
+pub struct DisplayId {
+    pub value: str
+}
+
+pub fn DisplayId.make(value: str) -> DisplayId fails { DisplayConfigError } {
+    validate_display_text(value)?
+    DisplayId { value: value.clone() }
+}
+
+@derive(Copy, Eq, Hash, Ord, Show, std.Json)
+pub struct DisplayMode {
+    pub width: u64
+    pub height: u64
+    pub refresh_millihertz: u64
+}
+
+pub fn DisplayMode.new(width: u64, height: u64, refresh_millihertz: u64) -> DisplayMode {
+    DisplayMode { width, height, refresh_millihertz }
+}
+
+pub fn DisplayMode.is_valid(m: DisplayMode) -> bool {
+    m.width >= 1 && m.width <= MAX_DISPLAY_MODE_SIDE
+        && m.height >= 1 && m.height <= MAX_DISPLAY_MODE_SIDE
+        && m.refresh_millihertz <= MAX_DISPLAY_REFRESH_MILLIHERTZ
+}
+
+pub fn DisplayMode.matches(m: DisplayMode, other: DisplayMode) -> bool {
+    if m.width != other.width || m.height != other.height { return false }
+    if m.refresh_millihertz == 0 || other.refresh_millihertz == 0 { return true }
+    let diff = if m.refresh_millihertz >= other.refresh_millihertz {
+        m.refresh_millihertz - other.refresh_millihertz
+    } else {
+        other.refresh_millihertz - m.refresh_millihertz
+    }
+    diff < 1_000
+}
+
+pub fn DisplayMode.format(m: DisplayMode) -> str {
+    "${m.width}x${m.height}@${m.refresh_millihertz}"
+}
+
+priv fn display_parse_refresh(text: str) -> Option<u64> {
+    if text.len() == 0 { return .None }
+    let pair = io_split_once(text, ".")
+    let whole_text = match pair {
+        .Some(p) => p.before,
+        .None => text,
+    }
+    let frac_text = match pair {
+        .Some(p) => p.after,
+        .None => "",
+    }
+    if whole_text.len() == 0 || frac_text.len() > 3 { return .None }
+    let whole = io_parse_u64(whole_text)?
+    if frac_text.len() == 0 && whole >= 1_000 { return .Some(whole) }
+    if whole > 2_000_000 { return .None }
+    let millis: u64 = 0
+    if frac_text.len() > 0 {
+        let d0 = io_hex_digit(frac_text.byte(0)) ?? 99
+        if d0 > 9 { return .None }
+        millis += d0 * 100
+    }
+    if frac_text.len() > 1 && frac_text.byte(1) != ' ' {
+        let d1 = io_hex_digit(frac_text.byte(1)) ?? 99
+        if d1 > 9 { return .None }
+        millis += d1 * 10
+    }
+    if frac_text.len() > 2 && frac_text.byte(2) != ' ' {
+        let d2 = io_hex_digit(frac_text.byte(2)) ?? 99
+        if d2 > 9 { return .None }
+        millis += d2
+    }
+    .Some(whole * 1_000 + millis)
+}
+
+pub fn parse_display_mode(value: str) -> DisplayMode fails { DisplayConfigError } {
+    let pair = io_split_once(value, "@")
+    let raster = match pair {
+        .Some(p) => p.before,
+        .None => value,
+    }
+    let refresh_text: Option<str> = match pair {
+        .Some(p) => .Some(p.after.clone()),
+        .None => .None,
+    }
+    let size = match io_split_once(raster, "x") {
+        .Some(p) => p,
+        .None => fail DisplayConfigError.InvalidMode { text: value.clone() },
+    }
+    let width = match io_parse_u64(size.before) {
+        .Some(v) => v,
+        .None => fail DisplayConfigError.InvalidMode { text: value.clone() },
+    }
+    let height = match io_parse_u64(size.after) {
+        .Some(v) => v,
+        .None => fail DisplayConfigError.InvalidMode { text: value.clone() },
+    }
+    let refresh: u64 = match refresh_text {
+        .Some(text) => match display_parse_refresh(text) {
+            .Some(v) => v,
+            .None => fail DisplayConfigError.InvalidMode { text: value.clone() },
+        },
+        .None => 0,
+    }
+    let mode = DisplayMode.new(width, height, refresh)
+    if !mode.is_valid() {
+        fail DisplayConfigError.InvalidMode { text: value.clone() }
+    }
+    mode
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum HdrCapability {
+    Unknown
+    Sdr
+    Hdr
+}
+
+pub fn HdrCapability.as_str(c: HdrCapability) -> str {
+    match c {
+        .Unknown => "unknown"
+        .Sdr => "sdr"
+        .Hdr => "hdr"
+    }
+}
+
+pub fn HdrCapability.parse(s: str) -> HdrCapability fails { DisplayConfigError } {
+    match s {
+        "unknown" => .Unknown
+        "sdr" => .Sdr
+        "hdr" => .Hdr
+        _ => fail DisplayConfigError.InvalidHdr { text: s.clone() },
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum DisplaySelector {
+    Id { id: DisplayId }
+    Name { name: str }
+    Index { index: u64 }
+    IdOrName { id: DisplayId, name: str }
+}
+
+pub fn DisplaySelector.id(s: DisplaySelector) -> Option<DisplayId> {
+    match s {
+        .Id { id } => .Some(id.clone()),
+        .IdOrName { id, name: _ } => .Some(id.clone()),
+        .Name { name: _ } => .None,
+        .Index { index: _ } => .None,
+    }
+}
+
+pub fn DisplaySelector.name(s: DisplaySelector) -> Option<str> {
+    match s {
+        .Name { name } => .Some(name.clone()),
+        .IdOrName { id: _, name } => .Some(name.clone()),
+        .Id { id: _ } => .None,
+        .Index { index: _ } => .None,
+    }
+}
+
+pub fn DisplaySelector.index(s: DisplaySelector) -> Option<u64> {
+    match s {
+        .Index { index } => .Some(index),
+        _ => .None,
+    }
+}
+
+pub fn DisplaySelector.conflicts_with(s: DisplaySelector, other: DisplaySelector) -> bool {
+    let left = s.id()
+    let right = other.id()
+    match (left, right) {
+        (.Some(l), .Some(r)) => l.value == r.value,
+        (.Some(_), .None) => false,
+        (.None, .Some(_)) => false,
+        (.None, .None) => {
+            match (s, other) {
+                (.Name { name: a }, .Name { name: b }) => a == b,
+                (.Index { index: a }, .Index { index: b }) => a == b,
+                _ => false,
+            }
+        }
+    }
+}
+
+pub fn DisplaySelector.make_from_parts(
+    id: Option<str>,
+    name: Option<str>,
+    index: Option<u64>,
+) -> DisplaySelector fails { DisplayConfigError } {
+    match (id, name, index) {
+        (.Some(id_text), .None, .None) => DisplaySelector.Id { id: DisplayId.make(id_text)? },
+        (.Some(id_text), .Some(name_text), .None) => {
+            validate_display_text(name_text)?
+            DisplaySelector.IdOrName { id: DisplayId.make(id_text)?, name: name_text.clone() }
+        }
+        (.None, .Some(name_text), .None) => {
+            validate_display_text(name_text)?
+            DisplaySelector.Name { name: name_text.clone() }
+        }
+        (.None, .None, .Some(index_value)) if index_value <= MAX_DISPLAY_INDEX => {
+            DisplaySelector.Index { index: index_value }
+        }
+        _ => fail DisplayConfigError.InvalidSelector {
+            text: "invalid selector fields",
+        },
+    }
+}
+
+pub fn parse_display_selector(value: str) -> DisplaySelector fails { DisplayConfigError } {
+    let id_prefix = io_strip_prefix(value, "id:")
+    if id_prefix is .Some(rest) {
+        let split = io_split_once(rest, "|name:")
+        match split {
+            .Some(p) => return DisplaySelector.make_from_parts(.Some(p.before), .Some(p.after), .None)?,
+            .None => return DisplaySelector.Id { id: DisplayId.make(rest)? },
+        }
+    }
+    let name_prefix = io_strip_prefix(value, "name:")
+    if name_prefix is .Some(rest) {
+        validate_display_text(rest)?
+        return DisplaySelector.Name { name: rest.clone() }
+    }
+    let index_text = match io_strip_prefix(value, "index:") {
+        .Some(rest) => rest,
+        .None => value.clone(),
+    }
+    match io_parse_u64(index_text) {
+        .Some(index) => {
+            if index > MAX_DISPLAY_INDEX {
+                fail DisplayConfigError.InvalidSelector { text: value.clone() }
+            }
+            DisplaySelector.Index { index }
+        }
+        .None => fail DisplayConfigError.InvalidSelector { text: value.clone() },
+    }
+}
+
+pub fn DisplaySelector.format(s: DisplaySelector) -> str {
+    match s {
+        .Id { id } => "id:${id.value}"
+        .Name { name } => "name:${name}"
+        .Index { index } => "index:${index}"
+        .IdOrName { id, name } => "id:${id.value}|name:${name}"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum DisplayOutputSource {
+    Program
+    Preview
+    Output { id: u64 }
+    Multiview { slot: u64 }
+    Confidence { slot: u64 }
+}
+
+pub fn DisplayOutputSource.format(s: DisplayOutputSource) -> str {
+    match s {
+        .Program => "program"
+        .Preview => "preview"
+        .Output { id } => "output:${id}"
+        .Multiview { slot } => "multiview:${slot}"
+        .Confidence { slot } => "confidence:${slot}"
+    }
+}
+
+pub fn parse_display_source(value: str) -> DisplayOutputSource fails { DisplayConfigError } {
+    match value {
+        "program" => .Program
+        "preview" => .Preview
+        _ => {
+            let out_id = io_strip_prefix(value, "output:")
+            if out_id is .Some(rest) {
+                match io_parse_u64(rest) {
+                    .Some(id) if id > 0 => return .Output { id }
+                    _ => fail DisplayConfigError.InvalidSource { text: value.clone() },
+                }
+            }
+            let multi = io_strip_prefix(value, "multiview:")
+            if multi is .Some(rest) {
+                if rest == "1" { return .Multiview { slot: 1 } }
+                if rest == "2" { return .Multiview { slot: 2 } }
+                fail DisplayConfigError.InvalidSource { text: value.clone() }
+            }
+            let conf = io_strip_prefix(value, "confidence:")
+            if conf is .Some(rest) {
+                if rest == "1" { return .Confidence { slot: 1 } }
+                if rest == "2" { return .Confidence { slot: 2 } }
+                fail DisplayConfigError.InvalidSource { text: value.clone() }
+            }
+            fail DisplayConfigError.InvalidSource { text: value.clone() }
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ModeRequest {
+    Current
+    Exact { mode: DisplayMode }
+}
+
+pub fn ModeRequest.format(r: ModeRequest) -> str {
+    match r {
+        .Current => "current"
+        .Exact { mode } => mode.format()
+    }
+}
+
+pub fn parse_mode_request(value: str) -> ModeRequest fails { DisplayConfigError } {
+    if value == "current" { return .Current }
+    .Exact { mode: parse_display_mode(value)? }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum HdrRequest {
+    Off
+    Auto
+}
+
+pub fn HdrRequest.format(r: HdrRequest) -> str {
+    match r {
+        .Off => "off"
+        .Auto => "auto"
+    }
+}
+
+pub fn parse_hdr_request(value: str) -> HdrRequest fails { DisplayConfigError } {
+    match value {
+        "off" | "sdr" => .Off
+        "auto" => .Auto
+        _ => fail DisplayConfigError.InvalidHdr { text: value.clone() },
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WaitReason {
+    DisplayAbsent
+    DisplayInUse
+    AmbiguousName
+    EnumerationFailed
+    NoPresenter
+}
+
+pub fn WaitReason.as_str(r: WaitReason) -> str {
+    match r {
+        .DisplayAbsent => "display-absent"
+        .DisplayInUse => "display-in-use"
+        .AmbiguousName => "ambiguous-name"
+        .EnumerationFailed => "enumeration-failed"
+        .NoPresenter => "no-presenter"
+    }
+}
+
+pub fn parse_wait_reason(value: str) -> WaitReason fails { DisplayConfigError } {
+    match value {
+        "display-absent" => .DisplayAbsent
+        "display-in-use" => .DisplayInUse
+        "ambiguous-name" => .AmbiguousName
+        "enumeration-failed" => .EnumerationFailed
+        "no-presenter" => .NoPresenter
+        _ => fail DisplayConfigError.InvalidField { text: value.clone() },
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum HdrState {
+    Sdr
+    SdrDisplayNotCapable
+    SdrCapabilityUnknown
+    SdrPresenterLimited
+    Hdr
+}
+
+pub fn HdrState.as_str(s: HdrState) -> str {
+    match s {
+        .Sdr => "sdr"
+        .SdrDisplayNotCapable => "sdr-display-not-capable"
+        .SdrCapabilityUnknown => "sdr-capability-unknown"
+        .SdrPresenterLimited => "sdr-presenter-limited"
+        .Hdr => "hdr"
+    }
+}
+
+pub fn HdrState.resolve(
+    request: HdrRequest,
+    display: HdrCapability,
+    presenter_supports_hdr: bool,
+) -> HdrState {
+    match (request, display) {
+        (.Off, _) => .Sdr,
+        (.Auto, .Sdr) => .SdrDisplayNotCapable,
+        (.Auto, .Unknown) => .SdrCapabilityUnknown,
+        (.Auto, .Hdr) => if presenter_supports_hdr { .Hdr } else { .SdrPresenterLimited },
+    }
+}
+
+pub fn parse_output_scaling(value: str) -> freemix.types.OutputScaling fails { DisplayConfigError } {
+    match value {
+        "fit" => .Fit
+        "fill" => .Fill
+        "stretch" => .Stretch
+        "1:1" | "one-to-one" => .OneToOne
+        _ => fail DisplayConfigError.InvalidScaling { text: value.clone() },
+    }
+}
+
+pub fn format_output_scaling(s: freemix.types.OutputScaling) -> str {
+    match s {
+        .Fit => "fit"
+        .Fill => "fill"
+        .Stretch => "stretch"
+        .OneToOne => "1:1"
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DisplayOutputConfig {
+    pub display: DisplaySelector
+    pub source: DisplayOutputSource
+    pub mode: ModeRequest
+    pub scaling: freemix.types.OutputScaling
+    pub hdr: HdrRequest
+}
+
+pub fn DisplayOutputConfig.program_on(display: DisplaySelector) -> DisplayOutputConfig {
+    DisplayOutputConfig {
+        display: display.clone(),
+        source: .Program,
+        mode: .Current,
+        scaling: .Fit,
+        hdr: .Off,
+    }
+}
+
+pub fn DisplayOutputConfig.format(c: DisplayOutputConfig) -> str {
+    "display=${c.display.format()},source=${c.source.format()},mode=${c.mode.format()},scaling=${format_output_scaling(c.scaling)},hdr=${c.hdr.format()}"
+}
+
+pub fn parse_display_output_config(value: str) -> DisplayOutputConfig fails { DisplayConfigError } {
+    let display: Option<DisplaySelector> = .None
+    let source: Option<DisplayOutputSource> = .None
+    let mode: Option<ModeRequest> = .None
+    let scaling: Option<freemix.types.OutputScaling> = .None
+    let hdr: Option<HdrRequest> = .None
+    let has_display = false
+    let has_source = false
+    let has_mode = false
+    let has_scaling = false
+    let has_hdr = false
+    for field in value.split(",") {
+        let pair = match io_split_once(field, "=") {
+            .Some(p) => p,
+            .None => fail DisplayConfigError.InvalidField { text: field.clone() },
+        }
+        let key = pair.before
+        let text = pair.after
+        if key == "display" {
+            if has_display { fail DisplayConfigError.DuplicateField { key: "display" } }
+            has_display = true
+            display = .Some(parse_display_selector(text)?)
+        } else if key == "source" {
+            if has_source { fail DisplayConfigError.DuplicateField { key: "source" } }
+            has_source = true
+            source = .Some(parse_display_source(text)?)
+        } else if key == "mode" {
+            if has_mode { fail DisplayConfigError.DuplicateField { key: "mode" } }
+            has_mode = true
+            mode = .Some(parse_mode_request(text)?)
+        } else if key == "scaling" {
+            if has_scaling { fail DisplayConfigError.DuplicateField { key: "scaling" } }
+            has_scaling = true
+            scaling = .Some(parse_output_scaling(text)?)
+        } else if key == "hdr" {
+            if has_hdr { fail DisplayConfigError.DuplicateField { key: "hdr" } }
+            has_hdr = true
+            hdr = .Some(parse_hdr_request(text)?)
+        } else {
+            fail DisplayConfigError.InvalidField { text: field.clone() }
+        }
+    }
+    let chosen_display = match display {
+        .Some(d) => d,
+        .None => fail DisplayConfigError.MissingDisplay,
+    }
+    DisplayOutputConfig {
+        display: chosen_display,
+        source: match source { .Some(s) => s, .None => .Program },
+        mode: match mode { .Some(m) => m, .None => .Current },
+        scaling: match scaling { .Some(s) => s, .None => .Fit },
+        hdr: match hdr { .Some(h) => h, .None => .Off },
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DisplayOutputSet {
+    pub outputs: Vec<DisplayOutputConfig>
+}
+
+pub fn DisplayOutputSet.make(outputs: Vec<DisplayOutputConfig>) -> DisplayOutputSet fails { DisplayConfigError } {
+    if outputs.len() == 0 { fail DisplayConfigError.Empty }
+    if outputs.len() > MAX_DISPLAY_OUTPUTS {
+        fail DisplayConfigError.TooMany { maximum: MAX_DISPLAY_OUTPUTS, actual: outputs.len() }
+    }
+    let i: u64 = 0
+    while i < outputs.len() {
+        let j: u64 = 0
+        while j < i {
+            if outputs[j].display.conflicts_with(outputs[i].display.clone()) {
+                fail DisplayConfigError.DuplicateSelector { selector: outputs[i].display.format() }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    DisplayOutputSet { outputs: outputs.clone() }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DisplayInfo {
+    pub id: DisplayId
+    pub name: str
+    pub x: i64
+    pub y: i64
+    pub current_mode: DisplayMode
+    pub modes: Vec<DisplayMode>
+    pub hdr: HdrCapability
+}
+
+pub fn DisplayInfo.new(id: DisplayId, name: str, current_mode: DisplayMode) -> DisplayInfo {
+    DisplayInfo {
+        id: id.clone(),
+        name: name.clone(),
+        x: 0,
+        y: 0,
+        current_mode,
+        modes: [current_mode],
+        hdr: .Unknown,
+    }
+}
+
+pub fn DisplayInfo.supports(info: DisplayInfo, mode: DisplayMode) -> Option<DisplayMode> {
+    if info.current_mode.matches(mode) { return .Some(info.current_mode) }
+    for known in info.modes {
+        if known.matches(mode) { return .Some(known) }
+    }
+    .None
+}
+
+pub fn sort_displays(displays: Vec<DisplayInfo>) -> Vec<DisplayInfo> {
+    let out = displays.clone()
+    out.sort_by(|left: DisplayInfo, right: DisplayInfo| -> std.Ordering {
+        left.x.cmp(right.x)
+            .then(left.y.cmp(right.y))
+            .then(left.name.cmp(right.name))
+            .then(left.id.value.cmp(right.id.value))
+    })
+    out
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ActiveDisplay {
+    pub id: DisplayId
+    pub name: str
+    pub x: i64
+    pub y: i64
+    pub mode: DisplayMode
+    pub mode_fallback: bool
+    pub hdr: HdrState
+}
+
+@derive(Eq, Show, std.Json)
+pub enum DisplayOutputState {
+    Waiting(WaitReason)
+    Active(ActiveDisplay)
+}
+
+pub fn DisplayOutputState.active(s: DisplayOutputState) -> Option<ActiveDisplay> {
+    match s {
+        .Active(active) => .Some(active.clone()),
+        .Waiting(_) => .None,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DisplayOutputChange {
+    pub output: u64
+    pub previous: DisplayOutputState
+    pub current: DisplayOutputState
+}
+
+pub fn DisplayOutputChange.detached(c: DisplayOutputChange) -> bool {
+    match (c.previous, c.current) {
+        (.Active(_), .Waiting(_)) => true,
+        (.Active(before), .Active(after)) => before.id != after.id,
+        _ => false,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum DisplayOutputReconfiguration {
+    Unchanged
+    Retargeted
+    Rebinding
+    Cleared
+}
+
+@derive(Eq, Show)
+pub struct DisplayBinding {
+    pub id: DisplayId
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub struct TrackedOutput {
+    pub config: DisplayOutputConfig
+    pub binding: Option<DisplayBinding>
+    pub state: DisplayOutputState
+}
+
+pub fn TrackedOutput.make(config: DisplayOutputConfig) -> TrackedOutput {
+    let binding: Option<DisplayBinding> = match config.display.clone() {
+        .IdOrName { id, name } => .Some(DisplayBinding { id, name }),
+        _ => .None,
+    }
+    TrackedOutput {
+        config: config.clone(),
+        binding,
+        state: .Waiting(.DisplayAbsent),
+    }
+}
+
+@derive(Eq, Show)
+pub enum DisplayMatch {
+    Found { position: u64 }
+    Absent
+    Ambiguous
+}
+
+@derive(Eq, Show)
+pub struct DisplayOutputTracker {
+    pub outputs: Vec<Option<TrackedOutput>>
+    pub presenter_supports_hdr: bool
+}
+
+pub fn DisplayOutputTracker.new(
+    set: DisplayOutputSet,
+    presenter_supports_hdr: bool,
+) -> DisplayOutputTracker {
+    let outputs: Vec<Option<TrackedOutput>> = []
+    for config in set.outputs {
+        outputs.push(.Some(TrackedOutput.make(config)))
+    }
+    DisplayOutputTracker { outputs, presenter_supports_hdr }
+}
+
+pub fn DisplayOutputTracker.empty(presenter_supports_hdr: bool) -> DisplayOutputTracker {
+    DisplayOutputTracker { outputs: [], presenter_supports_hdr }
+}
+
+pub fn DisplayOutputTracker.len(t: DisplayOutputTracker) -> u64 {
+    t.outputs.len()
+}
+
+pub fn DisplayOutputTracker.is_empty(t: DisplayOutputTracker) -> bool {
+    for slot in t.outputs {
+        if slot is .Some(_) { return false }
+    }
+    true
+}
+
+pub fn DisplayOutputTracker.config(t: DisplayOutputTracker, output: u64) -> Option<DisplayOutputConfig> {
+    if output >= t.outputs.len() { return .None }
+    match t.outputs[output] {
+        .Some(tracked) => .Some(tracked.config.clone()),
+        .None => .None,
+    }
+}
+
+pub fn DisplayOutputTracker.state(t: DisplayOutputTracker, output: u64) -> Option<DisplayOutputState> {
+    if output >= t.outputs.len() { return .None }
+    match t.outputs[output] {
+        .Some(tracked) => .Some(tracked.state.clone()),
+        .None => .None,
+    }
+}
+
+pub fn DisplayOutputTracker.is_bound(t: DisplayOutputTracker, output: u64) -> bool {
+    if output >= t.outputs.len() { return false }
+    match t.outputs[output] {
+        .Some(tracked) => tracked.binding is .Some(_),
+        .None => false,
+    }
+}
+
+pub fn DisplayOutputTracker.set_source(
+    mut t: DisplayOutputTracker,
+    output: u64,
+    source: DisplayOutputSource,
+) -> bool {
+    if output >= t.outputs.len() { return false }
+    match t.outputs[output].clone() {
+        .Some(tracked) => {
+            let updated = tracked.clone()
+            updated.config.source = source
+            t.outputs[output] = .Some(updated)
+            true
+        }
+        .None => false,
+    }
+}
+
+pub fn DisplayOutputTracker.configure(
+    mut t: DisplayOutputTracker,
+    output: u64,
+    config: Option<DisplayOutputConfig>,
+) -> DisplayOutputReconfiguration {
+    if output >= MAX_DISPLAY_OUTPUTS { return .Unchanged }
+    while t.outputs.len() <= output {
+        t.outputs.push(.None)
+    }
+    let current = t.outputs[output].clone()
+    match (current, config) {
+        (.None, .None) => .Unchanged,
+        (.Some(_), .None) => {
+            t.outputs[output] = .None
+            .Cleared
+        }
+        (.Some(tracked), .Some(cfg)) => {
+            if tracked.config.display == cfg.display {
+                if tracked.config == cfg {
+                    .Unchanged
+                } else {
+                    let updated = tracked.clone()
+                    updated.config = cfg.clone()
+                    t.outputs[output] = .Some(updated)
+                    .Retargeted
+                }
+            } else {
+                t.outputs[output] = .Some(TrackedOutput.make(cfg))
+                .Rebinding
+            }
+        }
+        (.None, .Some(cfg)) => {
+            t.outputs[output] = .Some(TrackedOutput.make(cfg))
+            .Rebinding
+        }
+    }
+}
+
+pub fn DisplayOutputTracker.enumeration_failed(
+    mut t: DisplayOutputTracker,
+) -> Vec<DisplayOutputChange> {
+    let changes: Vec<DisplayOutputChange> = []
+    let i: u64 = 0
+    while i < t.outputs.len() {
+        let slot = t.outputs[i].clone()
+        match slot {
+            .Some(tracked) => {
+                let next = DisplayOutputState.Waiting(.EnumerationFailed)
+                if tracked.state != next {
+                    changes.push(DisplayOutputChange {
+                        output: i,
+                        previous: tracked.state.clone(),
+                        current: next.clone(),
+                    })
+                    let updated = tracked.clone()
+                    updated.state = next
+                    t.outputs[i] = .Some(updated)
+                }
+            }
+            .None => (),
+        }
+        i += 1
+    }
+    changes
+}
+
+pub fn DisplayOutputTracker.reconcile(
+    mut t: DisplayOutputTracker,
+    displays: Vec<DisplayInfo>,
+) -> Vec<DisplayOutputChange> {
+    let inventory = sort_displays(displays)
+    let claimed: Vec<bool> = []
+    let ci: u64 = 0
+    while ci < inventory.len() {
+        claimed.push(false)
+        ci += 1
+    }
+    let bindings: Vec<Option<DisplayId>> = []
+    for slot in t.outputs.clone() {
+        match slot {
+            .Some(tracked) => match tracked.binding.clone() {
+                .Some(b) => bindings.push(.Some(b.id)),
+                .None => bindings.push(.None),
+            },
+            .None => bindings.push(.None),
+        }
+    }
+    let order: Vec<u64> = []
+    let oi: u64 = 0
+    while oi < t.outputs.len() {
+        match bindings[oi] {
+            .Some(_) => order.push(oi),
+            .None => (),
+        }
+        oi += 1
+    }
+    oi = 0
+    while oi < t.outputs.len() {
+        match bindings[oi] {
+            .Some(_) => (),
+            .None => order.push(oi),
+        }
+        oi += 1
+    }
+    let changes: Vec<DisplayOutputChange> = []
+    for index in order {
+        let reserved: Vec<DisplayId> = []
+        let bi: u64 = 0
+        while bi < bindings.len() {
+            if bi != index {
+                match bindings[bi].clone() {
+                    .Some(id) => reserved.push(id),
+                    .None => (),
+                }
+            }
+            bi += 1
+        }
+        let slot = t.outputs[index].clone()
+        let tracked = match slot {
+            .Some(tr) => tr,
+            .None => continue,
+        }
+        let found = find_display(tracked.clone(), inventory.clone(), reserved)
+        let updated = tracked.clone()
+        let next: DisplayOutputState = match found {
+            .Absent => .Waiting(.DisplayAbsent),
+            .Ambiguous => .Waiting(.AmbiguousName),
+            .Found { position } => {
+                if claimed[position] {
+                    .Waiting(.DisplayInUse)
+                } else {
+                    claimed[position] = true
+                    let display = inventory[position].clone()
+                    updated.binding = .Some(DisplayBinding {
+                        id: display.id.clone(),
+                        name: display.name.clone(),
+                    })
+                    let resolved_mode: (DisplayMode, bool) = match tracked.config.mode {
+                        .Current => (display.current_mode, false),
+                        .Exact { mode: requested } => {
+                            match display.supports(requested) {
+                                .Some(m) => (m, false),
+                                .None => (display.current_mode, true),
+                            }
+                        }
+                    }
+                    let hdr = HdrState.resolve(
+                        tracked.config.hdr,
+                        display.hdr,
+                        t.presenter_supports_hdr,
+                    )
+                    .Active(ActiveDisplay {
+                        id: display.id.clone(),
+                        name: display.name.clone(),
+                        x: display.x,
+                        y: display.y,
+                        mode: resolved_mode.0,
+                        mode_fallback: resolved_mode.1,
+                        hdr,
+                    })
+                }
+            }
+        }
+        if updated.state != next {
+            changes.push(DisplayOutputChange {
+                output: index,
+                previous: updated.state.clone(),
+                current: next.clone(),
+            })
+        }
+        updated.state = next
+        t.outputs[index] = .Some(updated)
+    }
+    changes.sort_by(|a: DisplayOutputChange, b: DisplayOutputChange| -> std.Ordering {
+        a.output.cmp(b.output)
+    })
+    changes
+}
+
+priv fn find_by_id(inventory: Vec<DisplayInfo>, id: DisplayId) -> DisplayMatch {
+    let i: u64 = 0
+    while i < inventory.len() {
+        if inventory[i].id == id { return .Found { position: i } }
+        i += 1
+    }
+    .Absent
+}
+
+priv fn find_by_name(
+    inventory: Vec<DisplayInfo>,
+    name: str,
+    reserved: Vec<DisplayId>,
+) -> DisplayMatch {
+    let matches: Vec<u64> = []
+    let i: u64 = 0
+    while i < inventory.len() {
+        if inventory[i].name == name {
+            let is_reserved = false
+            for r in reserved.clone() {
+                if r == inventory[i].id { is_reserved = true }
+            }
+            if !is_reserved { matches.push(i) }
+        }
+        i += 1
+    }
+    if matches.len() == 0 { return .Absent }
+    if matches.len() > 1 { return .Ambiguous }
+    .Found { position: matches[0] }
+}
+
+priv fn find_display(
+    tracked: TrackedOutput,
+    inventory: Vec<DisplayInfo>,
+    reserved: Vec<DisplayId>,
+) -> DisplayMatch {
+    match tracked.binding.clone() {
+        .Some(binding) => {
+            let by_id = find_by_id(inventory.clone(), binding.id)
+            match by_id {
+                .Found { position } => .Found { position },
+                _ => find_by_name(inventory, binding.name, reserved),
+            }
+        }
+        .None => {
+            match tracked.config.display.clone() {
+                .Id { id } => find_by_id(inventory, id),
+                .Name { name } => find_by_name(inventory, name, []),
+                .IdOrName { id, name } => {
+                    let by_id = find_by_id(inventory.clone(), id)
+                    match by_id {
+                        .Found { position } => .Found { position },
+                        _ => find_by_name(inventory, name, []),
+                    }
+                }
+                .Index { index } => {
+                    if index < inventory.len() { .Found { position: index } } else { .Absent }
+                }
+            }
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DisplayEnumerationError {
+    pub detail: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FakeDisplayInventory {
+    pub displays: Vec<DisplayInfo>
+    pub fail: Option<str>
+}
+
+pub fn fake_display_inventory_new(displays: Vec<DisplayInfo>) -> FakeDisplayInventory {
+    FakeDisplayInventory { displays: displays.clone(), fail: .None }
+}
+
+pub fn FakeDisplayInventory.connect(mut inv: FakeDisplayInventory, display: DisplayInfo) -> () {
+    let kept: Vec<DisplayInfo> = []
+    let old = inv.displays.clone()
+    for known in move old {
+        if known.id != display.id { kept.push(known) }
+    }
+    kept.push(display.clone())
+    inv.displays = kept
+}
+
+pub fn FakeDisplayInventory.disconnect(mut inv: FakeDisplayInventory, id: DisplayId) -> Option<DisplayInfo> {
+    let kept: Vec<DisplayInfo> = []
+    let removed: Option<DisplayInfo> = .None
+    let old = inv.displays.clone()
+    for known in move old {
+        if known.id == id && removed is .None {
+            removed = .Some(known)
+        } else {
+            kept.push(known)
+        }
+    }
+    inv.displays = kept
+    removed
+}
+
+pub fn FakeDisplayInventory.replace(mut inv: FakeDisplayInventory, displays: Vec<DisplayInfo>) -> () {
+    inv.displays = displays.clone()
+}
+
+pub fn FakeDisplayInventory.fail_with(mut inv: FakeDisplayInventory, reason: Option<str>) -> () {
+    inv.fail = reason.clone()
+}
+
+pub fn FakeDisplayInventory.enumerate(inv: FakeDisplayInventory) -> Vec<DisplayInfo> fails { DisplayEnumerationError } {
+    match inv.fail {
+        .Some(reason) => fail DisplayEnumerationError { detail: reason.clone() },
+        .None => inv.displays.clone(),
+    }
+}

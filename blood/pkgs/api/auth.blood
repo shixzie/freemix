@@ -1,0 +1,76 @@
+namespace freemix.api
+
+/// Maps an HTTP bearer token to an authenticated caller context. The auth
+/// package can replace these layers with its device/session store later.
+pub service TokenAuthenticator default TokenAuthenticator.DenyAll {
+    fn authenticate(token: str) -> Option<freemix.ingress.CallerContext>
+}
+
+/// Refuses every token.
+pub layer TokenAuthenticator.DenyAll: TokenAuthenticator {
+    fn authenticate(token: str) -> Option<freemix.ingress.CallerContext> {
+        let _ = token
+        .None
+    }
+}
+
+/// Accepts one exact token with a fixed caller context.
+pub layer TokenAuthenticator.Fixed(
+    token: str,
+    caller: freemix.ingress.CallerContext,
+): TokenAuthenticator {
+    fn authenticate(candidate: str) -> Option<freemix.ingress.CallerContext> {
+        if candidate == token {
+            .Some(caller)
+        } else {
+            .None
+        }
+    }
+}
+
+/// One token binding for the in-memory test authenticator.
+@derive(Eq, Show)
+pub struct TokenBinding {
+    pub token: str
+    pub caller: freemix.ingress.CallerContext
+}
+
+/// Accepts any token present in the supplied binding list.
+pub layer TokenAuthenticator.Memory(entries: Vec<TokenBinding>): TokenAuthenticator {
+    fn authenticate(candidate: str) -> Option<freemix.ingress.CallerContext> {
+        for binding in entries {
+            if binding.token == candidate {
+                return .Some(binding.caller)
+            }
+        }
+        .None
+    }
+}
+
+/// Extracts the token from an `Authorization: Bearer <token>` header.
+pub fn bearer_token(auth_header: Option<str>) -> Option<str> {
+    match auth_header {
+        .Some(value) => {
+            if std.text.starts_with(value, "Bearer ") && value.len() > 7 {
+                .Some(value[7..value.len()].clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Authenticates the presented Authorization header, failing Unauthorized.
+pub fn require_caller(
+    auth_header: Option<str>,
+) -> freemix.ingress.CallerContext needs { TokenAuthenticator } fails { ApiError } {
+    let token = match bearer_token(auth_header) {
+        .Some(token) => token,
+        .None => fail ApiError.Unauthorized { detail: "missing or malformed bearer token" },
+    }
+    match TokenAuthenticator.authenticate(token) {
+        .Some(caller) => caller,
+        .None => fail ApiError.Unauthorized { detail: "unknown bearer token" },
+    }
+}

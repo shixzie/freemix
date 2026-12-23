@@ -1,0 +1,200 @@
+namespace freemix.command
+
+// Tape-driven properties over the command machine, transactions, refusal
+// tokens, and scoped refusal tickets.
+
+test "property: duplicate submissions replay receipts and revisions never regress" (seed: u64, mut t: std.Tape) {
+    let commands: CommandState<TestState, i32> =
+        CommandState.new(TestState { value: 0 }, StateEpoch.new(3))
+    let seen: Map<str, CommandReceipt<i32>> = Map.new<str, CommandReceipt<i32>>()
+    for step in 0..96 {
+        let key_num = t.uint_span(0, 4)
+        let value = t.uint_span(0, 3).to_i32()
+        let key = "k$key_num"
+        let before_state = commands.state()
+        let before_rev = commands.revision()
+        let before_seq = commands.event_sequence()
+        let outcome: ApplyOutcome<i32, TestEvent> =
+            commands.apply(envelope(key, value), step, { state, v => set_value(state, v) })
+        assert commands.revision() >= before_rev
+        assert commands.event_sequence() >= before_seq
+        if seen.contains(key) {
+            let prior = seen.lookup(key.clone()).get()?
+            assert outcome.replayed
+            assert outcome.receipt == prior
+            assert outcome.events.len() == 0
+            assert commands.state() == before_state
+            assert commands.revision() == before_rev
+            assert commands.event_sequence() == before_seq
+        } else {
+            assert !outcome.replayed
+            seen.insert(key.clone(), outcome.receipt.clone())
+            if before_state.value == value {
+                assert !outcome.receipt.is_accepted()
+                assert outcome.receipt.rejected().get()?.rejection.code == RejectionCode.Conflict
+                assert outcome.events.len() == 0
+                assert commands.state() == before_state
+                assert commands.revision() == before_rev
+                assert commands.event_sequence() == before_seq
+            } else {
+                assert outcome.receipt.is_accepted()
+                assert outcome.receipt.accepted().get()?.result == value
+                assert outcome.receipt.accepted().get()?.revision == Revision.new(before_rev.value + 1)
+                assert outcome.events.len() == 2
+                assert outcome.events[0].sequence == EventSequence.new(before_seq.value + 1)
+                assert outcome.events[1].sequence == EventSequence.new(before_seq.value + 2)
+                assert outcome.events[0].revision == Revision.new(before_rev.value + 1)
+                assert outcome.events[0].state_epoch == StateEpoch.new(3)
+                assert commands.state().value == value
+                assert commands.revision().value == before_rev.value + 1
+                assert commands.event_sequence().value == before_seq.value + 2
+            }
+        }
+    }
+}
+
+test "property: failed transactions roll back all commands and events" (seed: u64, mut t: std.Tape) {
+    let commands: CommandState<TestState, Vec<i32>> =
+        CommandState.new(TestState { value: 0 }, StateEpoch.new(5))
+    for step in 0..64 {
+        let count = t.uint_span(1, 3)
+        let cmds: Vec<BatchCommand> = []
+        let will_fail = false
+        let last_value: i32 = 0
+        let event_total: u64 = 0
+        for _ in 0..count {
+            let value = t.uint_span(0, 3).to_i32()
+            let kind = t.uint_span(0, 3)
+            let cmd = if kind == 0 {
+                event_total += 2
+                BatchCommand.Set(value)
+            } else if kind == 1 {
+                will_fail = true
+                BatchCommand.FailAfterSetting(value)
+            } else {
+                BatchCommand.QuietSet(value)
+            }
+            last_value = value
+            cmds.push(cmd)
+        }
+        let before_state = commands.state()
+        let before_rev = commands.revision()
+        let before_seq = commands.event_sequence()
+        let env = tx_envelope("tx$step", move cmds)?
+        let prepared_outcome: PrepareOutcome<TestState, Vec<i32>, TestEvent> =
+            commands.prepare_transaction(env, step, { state, command => prepare_batch(state, command) })
+        let prepared = prepared_outcome.prepared().get()?
+        let outcome: ApplyOutcome<Vec<i32>, TestEvent> = commands.commit(prepared)?
+        if will_fail {
+            assert !outcome.replayed
+            assert !outcome.receipt.is_accepted()
+            assert outcome.receipt.rejected().get()?.rejection.code == RejectionCode.Conflict
+            assert outcome.events.len() == 0
+            assert commands.state() == before_state
+            assert commands.revision() == before_rev
+            assert commands.event_sequence() == before_seq
+        } else {
+            assert outcome.receipt.is_accepted()
+            assert outcome.receipt.accepted().get()?.result.len() == count
+            assert outcome.events.len() == event_total
+            assert commands.state().value == last_value
+            assert commands.revision().value == before_rev.value + 1
+            assert commands.event_sequence().value == before_seq.value + event_total
+            assert commands.event_sequence().value == before_seq.value + outcome.events.len()
+        }
+    }
+}
+
+test "property: refusal tokens are exact inverses on generated reasons" (seed: u64, mut t: std.Tape) {
+    for _ in 0..128 {
+        let reason: RefusalReason = t.draw<RefusalReason>()
+        match reason.token() {
+            .Some(text) => {
+                assert text.len() > 0
+                match RefusalReason.from_token(text) {
+                    .Some(back) => {
+                        assert back == reason
+                        assert (back.token() ?? "") == text
+                    }
+                    .None => assert false,
+                }
+            }
+            .None => ()
+        }
+    }
+    for _ in 0..128 {
+        let raw = t.ascii(24)
+        match RefusalReason.from_token(raw) {
+            .Some(back) => assert (back.token() ?? "") == raw,
+            .None => ()
+        }
+    }
+}
+
+test "property: scoped refusal tokens are single-use and expire after the deadline" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let deadline_millis = t.uint_span(0, 100)
+        let issue_id = t.uint_span(0, 3)
+        let issue_scope = RefusalScope.Command { id: issue_id }
+        let deadline = Deadline.from_millis(deadline_millis)
+        let ticket = ScopedRefusalToken.issue(RefusalReason.ProjectLocked, issue_scope, deadline)?
+        let use_scope = if t.bool() {
+            issue_scope
+        } else {
+            RefusalScope.Command { id: t.uint_span(0, 3) }
+        }
+        let now = if t.bool() { deadline_millis } else { deadline_millis + 1 }
+        let expected_ok = use_scope == issue_scope && now <= deadline_millis
+        let res = try ticket.redeem(use_scope, now)
+        assert res.is_ok() == expected_ok
+        if expected_ok {
+            assert ticket.state == RefusalTokenState.Redeemed
+            if res is .Ok(reason) {
+                assert reason == RefusalReason.ProjectLocked
+            } else {
+                assert false
+            }
+            let second = try ticket.redeem(issue_scope, now)
+            assert second.is_err()
+            if second is .Err(err) {
+                assert err == RefusalTokenError.AlreadyUsed
+            }
+            assert ticket.state == RefusalTokenState.Redeemed
+        } else {
+            assert ticket.state == RefusalTokenState.Active
+            let recovered = ticket.redeem(issue_scope, deadline_millis)?
+            assert recovered == RefusalReason.ProjectLocked
+            assert ticket.state == RefusalTokenState.Redeemed
+        }
+    }
+}
+
+test "property: bounded receipt retention keeps the newest receipts and replays survivors" (seed: u64, mut t: std.Tape) {
+    let limit_value = t.uint_span(1, 5)
+    let limit = ReceiptLimit(limit_value)
+    let commands: CommandState<TestState, i32> =
+        CommandState.new<TestState, i32>(TestState { value: -1 }, StateEpoch.new(1)).with_receipt_limit(limit)
+    let seen: Map<str, CommandReceipt<i32>> = Map.new<str, CommandReceipt<i32>>()
+    for step in 0..48 {
+        let key_num = t.uint_span(0, 7)
+        let value = t.uint_span(0, 4).to_i32()
+        let key = "r$key_num"
+        let outcome: ApplyOutcome<i32, TestEvent> =
+            commands.apply(envelope(key, value), step, { state, v => set_value(state, v) })
+        if seen.contains(key) {
+            let prior = seen.lookup(key.clone()).get()?
+            if outcome.replayed {
+                assert outcome.receipt == prior
+                assert outcome.events.len() == 0
+            } else {
+                assert outcome.receipt != prior
+                seen.insert(key.clone(), outcome.receipt.clone())
+            }
+        } else {
+            assert !outcome.replayed
+            seen.insert(key.clone(), outcome.receipt.clone())
+        }
+        assert commands.receipt_count() <= limit_value
+        assert commands.receipt_count() >= 1
+    }
+}

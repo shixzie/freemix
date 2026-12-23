@@ -1,0 +1,325 @@
+# FreeMix in Blood — Agent Playbook (v0.0.19)
+
+Read this whole file before writing a single `.blood` line. Everything in the snippets below has been executed and passed on `blood 0.0.19`.
+
+## Non-negotiable rules
+
+1. **Pure Blood only.** NEVER run `cargo`, `rustc`, `xtask`, or build/test any Rust. Rust files under `../crates` and `../apps` are read-only domain references: mine them for state machines, algorithms, wire formats, invariants, and constants.
+2. **Stay inside your assigned package directories.** Only create/edit files inside the `blood/pkgs/<yours>/` folders listed in your prompt. Never touch `blood/workspace.blood`, `blood/package.lock`, `blood/.blood/`, `pkgs/_deps`, or another agent's package (including `freemix.types` and `freemix.caps`, which are frozen and green).
+3. **Never run `blood pkg add`, `lock`, `fetch`, `remove`, or `update`.** All external `.Blood` packages you may use are already fetched in `blood/.blood/pkgs` and recorded in `blood/package.lock`. Just add `Dep { ... }` lines to your own `package.blood` per the cheat sheet below.
+4. **Namespace hygiene.** Every file (including `*_tests.blood`) starts with `namespace <your.package.name>` matching `Package { name }` exactly (dot names like `freemix.switcher`). One namespace per package — never share a namespace with another package. Internal subfolders inherit the parent namespace (do not add child `package.blood` unless you own that subpackage boundary). Prefix public type names by subdomain when a package covers several protocols (e.g. `OmtHeader`, `WebrtcSdp`) so names never collide within your namespace.
+5. **Visibility.** Write `pub` on exported types, functions, fields, services, layers, bundles; `priv` on internal helpers. Public names must be unique across the package. Note: `priv fn` free helpers are callable from sibling files in the same package+namespace; `priv fn T.method` is file-only. Avoid `priv` on struct fields you construct in sibling files of the same package (struct literal construction with private fields is restricted to the type's home namespace — sibling same-namespace files ARE fine, other packages are not).
+
+## Isolated test runner (STRONGLY RECOMMENDED while other agents work in parallel)
+
+Shared-workspace `blood check` and `blood test` load workspace members, so another agent's half-written file or empty package directory (`'pkgs/x/' matched no files`, parse errors in another package) can refuse your run. NEVER edit other agents' files to fix that. Use:
+
+```sh
+/Users/shixzie/.local/share/opencode/worktree/f3bda3/blood-rewrite/blood/tools/iso_test.sh <unique-slug> <pkg-folder-name> [more-pkg-folder-names...]
+# append `-- --engine vm` after `--` to pass extra flags to `blood test`
+```
+
+It copies `_deps`, `types`, `caps`, and your requested `pkgs/<name>` folders into an isolated private workspace `${TMPDIR}/blood-iso-<slug>`, generates a private `package.lock` and store DB there, and runs `blood test` on your packages. If you depend on another `freemix.*` package (only when explicitly assigned, e.g. Wave 2), pass that package's folder name as an extra argument too.
+
+## Syntax reminders that bit first drafts
+
+- Locals: `let x = ...` ONLY (`let mut` and `var` are rejected).
+- Pattern binding: `if x is .Some(v) { ... }` or `let .Some(v) = x else { return }` — `if let` does NOT exist.
+- Methods/traits: `fn TypeName.method(t: TypeName, ...) -> R { ... }` for inherent methods (dot call `t.method()` works); `impl TraitName for TypeName { ... }` for traits (`impl verify.Model<S,A> for M` is valid). Plain `impl Type { ... }` blocks do NOT exist.
+- `string` concatenation: `"${a}${b}"` interpolation or `std.bytes.Bytes` — `+` is numeric only.
+- Keep statements one per line; never use `/* */` comments; no `;` needed.
+
+## How to run Blood directly in the shared workspace (for single-agent runs or Wave 2 integration)
+
+Always run from `blood/` (this directory) and ALWAYS pass a `--db` unique to YOU so parallel agents never share an incremental store:
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+cd /Users/shixzie/.local/share/opencode/worktree/f3bda3/blood-rewrite/blood
+
+# Check just your package(s):
+blood check --db /tmp/blood-db-<your-slug> pkgs/<pkg1> pkgs/<pkg2>
+
+# Run tests for just your package(s) (sibling *_tests.blood and inline tests):
+blood test --db /tmp/blood-db-<your-slug> pkgs/<pkg1>
+
+# Run specific VM fiber/tape tests if ever needed explicitly:
+blood test --engine vm --db /tmp/blood-db-<your-slug> pkgs/<pkg1> -k "pattern"
+```
+
+Do NOT run bare `blood check` or `blood test` with no package path — other agents' unfinished packages would be loaded and fail your run. Do NOT pass `--all-reaching` with a bare workspace target.
+
+Fast offline API lookup (uses precompiled std store and local `.blood/pkgs`, takes <1s):
+```sh
+blood map --sig 'color.*'          # list public signatures matching pattern
+blood map --sig 'std.bytes.*'
+blood show image.Image             # show exact struct fields or enum variants
+blood show --docs verify.Spec.try_explore
+blood guide language               # offline reference cards: language, ownership, effects, concurrency, testing, ffi, perf, traps, style, naming, bytes
+```
+
+Full Blood source checkout (READ ONLY reference, never edit, never run builds in):
+`/private/var/folders/zp/83tmvztn43xcts8tgmg17ybw0000gn/T/blood-ref`
+- Skill references: `skills/blood/references/{language,errors,traps}.md`
+- Working examples you can copy patterns from: `pkg/verify/*_tests.blood`, `std/json_derive_tests.blood`, `std/cli/cli_tests.blood`, `std/tasks_*_tests.blood`, `std/draw_tests.blood`, `pkg/http/derive_api_tests.blood`.
+
+## `package.blood` cheat sheet (verified against authority checker)
+
+Minimal package:
+```blood
+Package {
+    name: "freemix.switcher"
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.caps" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}
+```
+- Workspace internal deps: `Dep { name: "freemix.types" }`, `Dep { name: "freemix.caps" }` (no `source`, no `caps`). Do NOT add deps on other `freemix.*` packages being built in Wave 1 — they are unfinished right now.
+- Leave `caps` OFF your own `Package` header (so your `needs` are unrestricted) — only `Dep` edges need the exact `caps`/`allow_ffi` shown below.
+- Plain external deps (no `caps` field!):
+  `color`, `gpu`, `timeline`, `motion`, `math`, `rational`, `graph`, `cache`, `pool`, `ratelimit`, `metrics`, `toml`
+  -> `Dep { name: "color", source: .Blood }`
+- `verify`: ONLY in `test_deps` (never regular `deps`, so `verify` stays out of non-test production code): `Dep { name: "verify", source: .Blood }`
+- Special external deps (exact fields required or authority check rejects you):
+  - `http`: `Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }`
+  - `audio`: `Dep { name: "audio", source: .Blood, caps: [.Fs] }`
+  - `log`: `Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }`
+  - `image`: `Dep { name: "image", source: .Blood, allow_ffi: true }`
+  - `schedule`: avoid direct dependency (use `std.tasks` and `with_timeout` from `std` instead). If truly required: `Dep { name: "schedule", source: .Blood, caps: [.Clock] }` — and do not combine with `http`'s `via` grant issues (prefer no direct `schedule`).
+
+## Verified Blood patterns
+
+### Types, derives, refinements, enums, failures
+
+```blood
+namespace freemix.example
+
+pub type Percent = u64 where self <= 100
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct Point { pub x: i64, pub y: i64 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Mode { Live, Replay { speed_permille: u64 } }
+
+@derive(Eq, Show)  // NOT Copy because `detail: str` is heap text
+pub enum Error {
+    NotFound { id: u64 }
+    Bad { detail: str }
+}
+
+pub fn lookup_pct(n: u64) -> Percent fails { Error } {
+    if n > 100 { fail Error.Bad { detail: "over 100" } }
+    Percent(n)  // literal or guarded u64 constructs refinement; otherwise Percent.check(n) -> Option<Percent>
+}
+
+pub fn parse_or_default(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+// Use `try ... catch` (or `(try f()).is_err()`) to test failing calls. `f() is .Err(...)` DOES NOT catch `fails`!
+pub fn refuses(n: u64) -> bool {
+    try { let _ = lookup_pct(n)?; false } catch { Error.Bad { .. } => true, _ => false }
+}
+```
+
+- `@derive` supports: `Copy`, `Eq`, `Ord`, `Hash`, `Show`, `Default`, `std.Json`, `std.Draw`, `std.SoA`. NEVER put `Clone` in `@derive` (`.clone()` is built in structurally).
+- `std.Json` works on structs and enums; use `@std.Json(rename: "wire_name")` or `@std.Json(rename_all: "camelCase")` attributes on fields, and field defaults `foo: u64 = 0` for optional decode keys. `std.json.encode(x)` -> `str`; `std.json.decode<T>(s)?` fails `std.json.Bad`.
+- String building: NO `+` on `str` (`+` is numeric only). Use interpolation `"${a}/${b}"` (parentheses or braces for expressions: `"${u.age + 1}"`, `"${r#if}"` if reserved word), `s.push(...)`, or `std.bytes.Bytes` (`b.push_str(...)`, `b.push_byte(...)`, `b.push_u64(...)`, `b.push_u16_le(...)`, `b.to_str()?`, `std.bytes.Bytes.into_vec(move b)`).
+- Char literals are integer-typed by slot: `':'` (`u8` in `push_byte`, `u8` compare).
+- Casts: NO `as`. Write `x.to_u64()`, `x.to_u32()`, `x.to_u8()`, `x.to_i64()`, `x.to_f64()`. Floats from ints: `x.to_f64()`.
+- Comparisons: `< <= > >=` work on primitives and on types with `@derive(Ord)` (std.Ord). `==` uses `Eq`.
+- Integer math is overflow-checked by default. Use `@overflow(wrap)` on functions that intentionally wrap, or `wrapping_add`.
+
+### Ownership and loops
+
+- `let x = ...` — locals are mutable by assignment (`x += 1`, `x = v`). NEVER write `let mut` or `var` (`old_syntax` error). There is no `++`.
+- Params borrow by default (`x: T`), exclusive borrow `mut x: T` (call `f(mut x)` or dot receiver `v.push(x)`), take ownership `move x: T` (call `f(move x)`).
+- A borrowed heap param (`Vec`, `str`, struct with `Vec`/`str`) cannot be returned as owner without `.clone()`: write `s.clone()`, or `x.to_owned()` on a view, or `s.to_vec()` on `[T]`.
+- Slices `v[a..b]` / `v.view_of()[a..b]` give views; `let w: view str = s[a..b]` borrows text without copying. `.to_vec()` copies a slice to `Vec<T>` (for `view str` `.to_owned()`).
+- `v[i]` borrows and traps out of range; `v.get_view(i)` -> `Option<view T>`; `v.get_cloned(i)` / `m.lookup(k)` -> `Option<T>` (clones); `m.get(k)` -> `V fails { NotFound }` (clones); `m.get_view(k)` -> `Option<view V>`.
+- Never `move v[i]`: use `std.Vec.take(mut v, i)` (swaps/removes) or `.clone()`.
+- `Map` methods: `m.insert(k, v)`, `m.remove(k) -> Option<V>`, `m.lookup(k) -> Option<V>`, `m.get_view(k) -> Option<view V>`, `m.contains(k)`, `m.len()`, `m.for_each { k, v => ... }`, `for k in m.keys_view() { ... }`. `Map` keys need `Eq + Hash`.
+- Loops:
+  - `for i in 0..n { ... }` / `1..=n` (binder `i` is `u64`); `for item in xs { ... }` borrows; `for item in mut xs { ... }` mutates elements in place (do not alias `xs` inside); `for item in move xs { ... }` consumes `Vec`.
+  - `while cond { ... }` / `while expr is .Some(v) { ... }`.
+  - Stateful loop: `loop (i: u64 = 0, acc: u64 = 0) { if i >= n { break acc } continue(i + 1, acc + i) }`.
+- Match: exhaustive, trailing comma optional per line:
+  `match x { .Some(v) if v > 0 => v, .Some(_) => 0, .None => 0 }`
+  Leading-dot variants work in `match` and `if x is .Some(v)`. Single-field variants: `.Some(x)`, `.Fade(250)` (or `.Fade { ms: 250 }`). Multi-field named: `.Note { tag: t, score: 1 }` (or positional tuple variant `Pt(u64, u64)` matched with `.Pt(a, b)`).
+- One statement per line. Use `//` and `///` comments ONLY (`/* */` is a syntax error). Omit trailing `;`.
+
+### Services, layers, bundles (Blood's effect system — use this INSTEAD of mocks!)
+
+```blood
+@derive(Eq, Show)
+pub struct ClockFault { pub detail: str }
+
+pub service Tally default Tally.Memory {
+    fn set(input: u64, red: bool, green: bool) fails { ClockFault }
+    fn is_program(input: u64) -> bool
+}
+
+pub layer Tally.Memory: Tally {
+    let state: std.sync.Mutex<Map<u64, bool>> = std.sync.Mutex.new(Map.new())
+    fn set(input: u64, red: bool, green: bool) fails { ClockFault } {
+        state.with { mut m =>
+            m.insert(input, red || green)
+        }
+    }
+    fn is_program(input: u64) -> bool {
+        state.with { mut s => s.get(input) ?? false }
+    }
+}
+
+pub bundle SimRig = { Tally.Memory }
+
+// A helper uses authority via `needs` (never `provide` host services inside helpers — `service_wiring` refusal):
+pub fn program_count() -> u64 needs { Tally } {
+    if Tally.is_program(1) { 1 } else { 0 }
+}
+```
+
+Test with:
+```blood
+test "tally service" {
+    provide { SimRig } {
+        Tally.set(1, true, false)?
+        assert program_count() == 1
+    }
+}
+```
+- Layer ops may narrow or omit the service op's `fails` row, never widen it.
+- Forwarding/middleware layers: `pub layer S.Auth: S needs { S } { fn op(...) ... , .. }` (trailing `..` delegates remaining ops; `S` must be a nonempty Blood service in `needs`).
+- Stateful layers: take `view` or `move` params (never `mut`), store `let` fields; wrap mutable collections/counters in `std.sync.Mutex<T>` and access via `state.with { mut s => ... }` (binder `s` is the value itself, no `*` deref). Clean up linear state with `defer`.
+
+### Structured concurrency (VM vs native!)
+
+- Deterministic concurrency tests (`std.tasks.Tasks.Deterministic` + `std.tasks.SimClock`, `race`, `race_ok`, `scope` + `fork`, `with_timeout`) MUST be run under `--engine vm` (default `blood test` auto-routes pure fiber tests to VM, but if a test fails on native determinism run `blood test --engine vm ...`). Plain `PoolTasks` tests run natively.
+- `std.tasks.sleep(std.time.millis(40))?` needs `std.tasks.Tasks`, fails `std.tasks.Cancelled`.
+- `all { expr1, expr2 }` runs concurrently and joins; `race { ... }` returns first result/error and cancels siblings; `race_ok { ... }` first success.
+- `std.sync.Channel<T>` is LINEAR (`Channel.new<T>(capacity)`; capacity `0` means UNBOUNDED). `ch.try_send(move item)` returns `.Ok(())` / `.Err(.Full { item })` / `.Err(.Closed { item })`; `ch.try_recv()` -> `.Ok(v)` / `.Err(.Empty)` / `.Err(.Closed)`; `ch.recv()` blocks (cancellation does NOT wake blocked channel recv/send!). Close with `Channel.close(ch)` and release/consume with `Channel.release(move ch)` (discardable T) or drain. Every linear value (`Channel`, `Task`, `Shared`, `Fd`) must be consumed/released exactly once (`linear_not_consumed` error otherwise). Never put a linear value inside a `fails` error payload (`fails` requires `Discard`); return rejected ownership in a result enum instead.
+
+### Zero-allocation SIMD, SoA, budgets
+
+```blood
+pub fn apply_gain(mut xs: [f32], gain: f32) {
+    let g = std.simd.f32x4.splat(gain)
+    let i: u64 = 0
+    while i + 4 <= xs.len() {
+        let v = std.simd.f32x4.load_slice(xs, i)
+        (v * g).store_slice(mut xs, i)
+        i += 4
+    }
+    while i < xs.len() {
+        xs[i] = xs[i] * gain
+        i += 1
+    }
+}
+```
+- Use `@budget(max_heap_allocs: 0)` on small pure hot-kernel functions (or test wrappers — note budgets stop inlining, so don't put budgets on deep public orchestration functions).
+- `@derive(std.SoA)` on a `@derive(Copy)` struct creates `T.SoA.new()`, `.push(item)`, `.len()`, and `.get_view(i)` — inspect generated methods with compiler hints if unsure.
+
+### Property tests and `verify` model checking (verified!)
+
+Put tests in `*_tests.blood` with `namespace <same.package.name>` and `test_deps` including `verify`. Tests automatically have `std.test.Asserts` and infer `fails` — `?` inside a test fails the test cleanly.
+
+```blood
+namespace freemix.example
+
+// 1. Simple seeded property test: MUST return () (use `assert`, not `return false` or trailing bool).
+test "inverse holds" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let n = t.uint_span(0, 10_000)
+        assert n * 2 / 2 == n
+    }
+}
+
+// 2. verify.property closure RETURNS bool:
+test "property closure" {
+    verify.property(.{ seed: 494, trials: 100 }) { mut t =>
+        let n = t.uint_span(0, 100)
+        n <= 100
+    }
+}
+
+// 3. Model checking with exhaustive state exploration (runs fast natively):
+@derive(Copy, std.Eq, std.Hash)
+priv enum Act { Inc, Reset }
+
+@derive(Copy)
+priv struct Model {}
+
+impl verify.Model<u64, Act> for Model {
+    fn init(m: Self, mut out: Vec<u64>) { out.push(0) }
+    fn actions(m: Self, s: u64, mut out: Vec<Act>) {
+        if s < 10 { out.push(.Inc) }
+        if s > 0 { out.push(.Reset) }
+    }
+    fn step(m: Self, s: u64, a: Act) -> Option<u64> {
+        match a {
+            .Inc => if s < 10 { .Some(s + 1) } else { .None }
+            .Reset => .Some(0)
+        }
+    }
+}
+
+impl verify.Named<Act> for Model {
+    fn action_name(m: Self, a: Act) -> str {
+        match a { .Inc => "inc", .Reset => "reset" }
+    }
+}
+
+test "model never exceeds 10" {
+    let sp = verify.spec<Model, u64, Act>(Model {})
+    let report = sp.try_explore(.{ name: "counter", max_states: 10_000 }) // returns report directly, NO `?`
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+```
+- For state invariants in models, encode the invariant inside `step` (return `.None` on violation? No — `.None` means refused action, not violation!) — instead use `fn check(m: Self, s: S, mut broken: Vec<verify.FailureId>) { if violated { broken.push(verify.FailureId.in_suite("suite", "inv_name", verify.FailureKind.Custom("broken"))) } }` (exact signature: `blood show --docs verify.Model` or see `pkg/verify/model.blood:593` and nearby `FailureId` helpers). Also check `blood show --docs verify.Spec.try_conform` before writing `Sut` conformance tests.
+- Random struct/enum generation: `@derive(std.Draw)` on a type lets you call `let v = t.draw<MyType>()` or `std.Draw.draw<MyType>(mut t)` inside a `(seed: u64, mut t: std.Tape)` test.
+
+### Filesystem and persistence testing (pure in-memory!)
+
+```blood
+test "atomic save with MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("proj.freemix")?
+        std.sys.Fs.write_atomic("proj.freemix/project.json", b"{}")?
+        assert std.sys.Fs.exists("proj.freemix/project.json")?
+        let s = std.sys.Fs.read_text("proj.freemix/project.json")?
+        assert s == "{}"
+    }
+}
+```
+- `std.sys.Fs` functions fail `std.sys.IoError` (even `Fs.exists` -> use `?`). `Fs.read_text` also fails `std.json`/`Malformed`? Its row: `fails { std.sys.IoError, Malformed }` — `?` in tests handles both.
+
+### `@derive(http.Api)` + socket-free loopback test (verified pattern)
+
+```blood
+@derive(std.Json, Eq, Show)
+pub struct Item { pub id: u64, pub name: str }
+
+@derive(http.Api)
+pub service Items {
+    @http.get(path: "/items/{id}")
+    fn get(id: u64) -> Item
+}
+
+priv layer ItemsLive: Items {
+    fn get(id: u64) -> Item { Item { id, name: "cam" } }
+}
+
+// In *_tests.blood (needs http in deps and matching Dep caps):
+// provide { ItemsLive, Items.App } { provide { http.Call.Loopback } { assert Items.Client { base: "http://local" }.get(42)?.id == 42 } }
+```
+- For POST bodies see `pkg/http/derive_api_tests.blood` in the Blood reference checkout. `@http.get(path: "/...")` path params bind from `{id}`.
+
+## Engineering bar
+
+- Port REAL logic from the corresponding FreeMix Rust crates — real state transitions, validation rules, codecs, formats, math, and edge cases. Do not write hollow stubs or hardcoded constant-return functions.
+- Aim for well-structured multi-file packages (e.g. `types.blood`, `state.blood`, `codec.blood`, `engine.blood`, `*_tests.blood` — all in your package folder, same namespace) with substantial domain coverage (typically ~2,000–5,000 lines per package group including rich tests).
+- Use Blood's strengths naturally: refinement types `where` at API boundaries, `needs`/`provide` service contracts with `.Memory`/`.Sim` layers instead of mock frameworks, `verify` model checking + `std.Tape` properties for core invariants, `std.Json` derives for wire/persistence records, zero-copy `view`/slice borrowing and SIMD/budgets where hot.
+- Verify your own packages with `blood check` and `blood test` (targeted at your `pkgs/<...>` directories with your unique `--db`) until green. Fix compiler diagnostics methodically (`--all-errors` and `blood show` help). Do NOT run full-workspace checks or `cargo`.

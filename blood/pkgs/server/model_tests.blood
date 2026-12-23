@@ -1,0 +1,468 @@
+namespace freemix.server
+
+priv const MODEL_MAX_SESSIONS: u64 = 1
+priv const MODEL_MAX_PENDING: u64 = 1
+priv const MODEL_HANDSHAKE_TIMEOUT_MS: u64 = 1
+priv const MODEL_IDLE_TIMEOUT_MS: u64 = 2
+priv const MODEL_MAX_MESSAGES: u64 = 2
+priv const MODEL_MAX_BYTES: u64 = 4
+priv const MODEL_MAX_TIME: u64 = 4
+
+@derive(Eq, Hash, Show)
+priv struct ModelSessionState {
+    pub state: SessionState,
+    pub deadline_ms: u64,
+    pub last_heartbeat_ms: u64,
+    pub queue: OutboundQueue,
+    pub overflow_flagged: bool,
+    pub close_reason: Option<CloseReason>,
+}
+
+@derive(Eq, Hash, Show)
+priv struct ModelState {
+    pub now_ms: u64,
+    pub slot0: Option<ModelSessionState>,
+    pub slot1: Option<ModelSessionState>,
+    pub last_authority_state: Option<SessionState>,
+    pub accepted_overflowed_active: bool,
+    pub telemetry_broke_active: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ModelAct {
+    Connect0
+    Connect1
+    Handshake(u8)
+    Tick
+    Advance
+    Disconnect(u8)
+    Submit(u8)
+    TelemetryPreview(u8)
+    TelemetryProgram(u8)
+    TelemetryMeter(u8)
+    Durable(u8)
+    AcceptedResult(u8)
+    Take(u8)
+}
+
+@derive(Copy)
+priv struct ServerModel {}
+
+priv fn model_initial() -> ModelState {
+    ModelState {
+        now_ms: 0,
+        slot0: Option.None,
+        slot1: Option.None,
+        last_authority_state: Option.None,
+        accepted_overflowed_active: false,
+        telemetry_broke_active: false,
+    }
+}
+
+priv fn model_slot(s: ModelState, index: u64) -> Option<ModelSessionState> {
+    if index == 0 {
+        s.slot0.clone()
+    } else {
+        s.slot1.clone()
+    }
+}
+
+priv fn model_with_slot(
+    s: ModelState,
+    index: u64,
+    value: Option<ModelSessionState>,
+) -> ModelState {
+    let out = s.clone()
+    if index == 0 {
+        out.slot0 = value.clone()
+    } else {
+        out.slot1 = value.clone()
+    }
+    out
+}
+
+priv fn model_live_count(s: ModelState) -> u64 {
+    let count: u64 = 0
+    if s.slot0 is .Some(session) && session.state != .Closed {
+        count += 1
+    }
+    if s.slot1 is .Some(session) && session.state != .Closed {
+        count += 1
+    }
+    count
+}
+
+priv fn model_pending_count(s: ModelState) -> u64 {
+    let count: u64 = 0
+    if s.slot0 is .Some(session) && session.state is .Handshaking {
+        count += 1
+    }
+    if s.slot1 is .Some(session) && session.state is .Handshaking {
+        count += 1
+    }
+    count
+}
+
+priv fn model_new_session(now_ms: u64) -> ModelSessionState {
+    ModelSessionState {
+        state: .Handshaking,
+        deadline_ms: now_ms + MODEL_HANDSHAKE_TIMEOUT_MS,
+        last_heartbeat_ms: now_ms,
+        queue: OutboundQueue.new(),
+        overflow_flagged: false,
+        close_reason: Option.None,
+    }
+}
+
+priv fn model_connect(s: ModelState, index: u64) -> ModelState {
+    if model_live_count(s) >= MODEL_MAX_SESSIONS {
+        return s.clone()
+    }
+    if model_pending_count(s) >= MODEL_MAX_PENDING {
+        return s.clone()
+    }
+    match model_slot(s, index) {
+        .None => model_with_slot(s, index, Option.Some(model_new_session(s.now_ms))),
+        .Some(_) => s.clone(),
+    }
+}
+
+priv fn model_handshake(s: ModelState, index: u64) -> ModelState {
+    match model_slot(s, index) {
+        .Some(session) if session.state is .Handshaking => {
+            let updated = session.clone()
+            updated.state = .Active
+            updated.last_heartbeat_ms = s.now_ms
+            updated.close_reason = Option.None
+            model_with_slot(s, index, Option.Some(updated))
+        }
+        _ => s.clone(),
+    }
+}
+
+priv fn model_submit(s: ModelState, index: u64) -> ModelState {
+    match model_slot(s, index) {
+        .Some(session) if session.state is .Active => {
+            let out = s.clone()
+            out.last_authority_state = Option.Some(.Active)
+            out
+        }
+        _ => s.clone(),
+    }
+}
+
+priv fn model_tick_slot(
+    slot: Option<ModelSessionState>,
+    now_ms: u64,
+) -> Option<ModelSessionState> {
+    match slot {
+        .None => Option.None,
+        .Some(session) => {
+            match session.state {
+                .Handshaking => {
+                    if now_ms >= session.deadline_ms {
+                        Option.None
+                    } else {
+                        Option.Some(session.clone())
+                    }
+                }
+                .Active => {
+                    let elapsed = now_ms.saturating_sub(session.last_heartbeat_ms)
+                    if elapsed >= MODEL_IDLE_TIMEOUT_MS {
+                        if session.queue.is_empty() {
+                            Option.None
+                        } else {
+                            let drained = session.clone()
+                            drained.state = .Draining
+                            drained.close_reason = Option.Some(.HeartbeatTimeout)
+                            Option.Some(drained)
+                        }
+                    } else {
+                        Option.Some(session.clone())
+                    }
+                }
+                .Draining => {
+                    if session.queue.is_empty() {
+                        Option.None
+                    } else {
+                        Option.Some(session.clone())
+                    }
+                }
+                .Closed => Option.None,
+            }
+        }
+    }
+}
+
+priv fn model_tick(s: ModelState) -> ModelState {
+    let out = s.clone()
+    out.slot0 = model_tick_slot(s.slot0.clone(), s.now_ms)
+    out.slot1 = model_tick_slot(s.slot1.clone(), s.now_ms)
+    out
+}
+
+priv fn model_take(s: ModelState, index: u64) -> ModelState {
+    match model_slot(s, index) {
+        .None => s.clone(),
+        .Some(session) => {
+            let updated = session.clone()
+            updated.queue = OutboundQueue.new()
+            if updated.state is .Draining {
+                model_with_slot(s, index, Option.None)
+            } else {
+                model_with_slot(s, index, Option.Some(updated))
+            }
+        }
+    }
+}
+
+priv fn model_telemetry(
+    s: ModelState,
+    index: u64,
+    slot: TelemetryKind,
+    line: str,
+) -> ModelState {
+    match model_slot(s, index) {
+        .Some(session) if session.state is .Active => {
+            let updated = session.clone()
+            let outcome = updated.queue.enqueue_telemetry(
+                slot,
+                line,
+                MODEL_MAX_MESSAGES,
+                MODEL_MAX_BYTES,
+            )
+            let _ = outcome
+            if !(updated.state is .Active) {
+                let out = s.clone()
+                out.telemetry_broke_active = true
+                model_with_slot(out, index, Option.Some(updated))
+            } else {
+                model_with_slot(s, index, Option.Some(updated))
+            }
+        }
+        _ => s.clone(),
+    }
+}
+
+priv fn model_durable(s: ModelState, index: u64, line: str) -> ModelState {
+    match model_slot(s, index) {
+        .Some(session) if session.state is .Active => {
+            let updated = session.clone()
+            let outcome = updated.queue.enqueue_durable(
+                line,
+                MODEL_MAX_MESSAGES,
+                MODEL_MAX_BYTES,
+            )
+            if outcome is .DurableOverflow {
+                updated.overflow_flagged = true
+                updated.state = .Draining
+                updated.close_reason = Option.Some(.DurableOverflow)
+            }
+            let out = s.clone()
+            if outcome is .DurableOverflow && updated.state is .Active {
+                out.accepted_overflowed_active = true
+            }
+            model_with_slot(out, index, Option.Some(updated))
+        }
+        _ => s.clone(),
+    }
+}
+
+priv fn model_disconnect(s: ModelState, index: u64) -> ModelState {
+    match model_slot(s, index) {
+        .Some(_) => model_with_slot(s, index, Option.None),
+        .None => s.clone(),
+    }
+}
+
+priv fn model_action_name(a: ModelAct) -> str {
+    match a {
+        .Connect0 => "connect0",
+        .Connect1 => "connect1",
+        .Handshake(0) => "handshake0",
+        .Handshake(1) => "handshake1",
+        .Handshake(_) => "handshake",
+        .Tick => "tick",
+        .Advance => "advance",
+        .Disconnect(0) => "disconnect0",
+        .Disconnect(1) => "disconnect1",
+        .Disconnect(_) => "disconnect",
+        .Submit(0) => "submit0",
+        .Submit(1) => "submit1",
+        .Submit(_) => "submit",
+        .TelemetryPreview(0) => "preview0",
+        .TelemetryPreview(1) => "preview1",
+        .TelemetryPreview(_) => "preview",
+        .TelemetryProgram(0) => "program0",
+        .TelemetryProgram(1) => "program1",
+        .TelemetryProgram(_) => "program",
+        .TelemetryMeter(0) => "meter0",
+        .TelemetryMeter(1) => "meter1",
+        .TelemetryMeter(_) => "meter",
+        .Durable(0) => "durable0",
+        .Durable(1) => "durable1",
+        .Durable(_) => "durable",
+        .AcceptedResult(0) => "accepted0",
+        .AcceptedResult(1) => "accepted1",
+        .AcceptedResult(_) => "accepted",
+        .Take(0) => "take0",
+        .Take(1) => "take1",
+        .Take(_) => "take",
+    }
+}
+
+priv fn model_push_slot_actions(index: u8, s: ModelState, mut out: Vec<ModelAct>) {
+    let occupied = false
+    if index == 0 {
+        occupied = s.slot0 is .Some(_)
+    } else {
+        occupied = s.slot1 is .Some(_)
+    }
+    out.push(.Submit(index))
+    if occupied {
+        out.push(.Handshake(index))
+        out.push(.Disconnect(index))
+        out.push(.Take(index))
+        out.push(.TelemetryPreview(index))
+        out.push(.TelemetryProgram(index))
+        out.push(.TelemetryMeter(index))
+        out.push(.Durable(index))
+        out.push(.AcceptedResult(index))
+    }
+}
+
+impl verify.Model<ModelState, ModelAct> for ServerModel {
+    fn init(_m: Self, mut out: Vec<ModelState>) {
+        out.push(model_initial())
+    }
+
+    fn actions(_m: Self, s: ModelState, mut out: Vec<ModelAct>) {
+        out.push(.Connect0)
+        out.push(.Connect1)
+        out.push(.Tick)
+        if s.now_ms < MODEL_MAX_TIME {
+            out.push(.Advance)
+        }
+        model_push_slot_actions(0, s.clone(), mut out)
+        model_push_slot_actions(1, s, mut out)
+    }
+
+    fn step(_m: Self, s: ModelState, a: ModelAct) -> Option<ModelState> {
+        match a {
+            .Connect0 => .Some(model_connect(s, 0)),
+            .Connect1 => .Some(model_connect(s, 1)),
+            .Handshake(index) => .Some(model_handshake(s, index.to_u64())),
+            .Tick => .Some(model_tick(s)),
+            .Advance => {
+                let out = s.clone()
+                if s.now_ms < MODEL_MAX_TIME {
+                    out.now_ms = s.now_ms + 1
+                }
+                .Some(out)
+            }
+            .Disconnect(index) => .Some(model_disconnect(s, index.to_u64())),
+            .Submit(index) => .Some(model_submit(s, index.to_u64())),
+            .TelemetryPreview(index) => .Some(model_telemetry(s, index.to_u64(), .PreviewFrame, "pp")),
+            .TelemetryProgram(index) => .Some(model_telemetry(s, index.to_u64(), .ProgramFrame, "gg")),
+            .TelemetryMeter(index) => .Some(model_telemetry(s, index.to_u64(), .AudioMeters, "mm")),
+            .Durable(index) => .Some(model_durable(s, index.to_u64(), "dd")),
+            .AcceptedResult(index) => .Some(model_durable(s, index.to_u64(), "aa")),
+            .Take(index) => .Some(model_take(s, index.to_u64())),
+        }
+    }
+
+    fn check(_m: Self, s: ModelState, mut broken: Vec<verify.FailureId>) {
+        if model_live_count(s) > MODEL_MAX_SESSIONS {
+            broken.push(verify.FailureId.invariant(
+                "session_cap",
+                verify.FailureKind.Custom("session_cap".clone()),
+            ))
+        }
+        if model_pending_count(s) > MODEL_MAX_PENDING {
+            broken.push(verify.FailureId.invariant(
+                "pending_cap",
+                verify.FailureKind.Custom("pending_cap".clone()),
+            ))
+        }
+        if s.last_authority_state is .Some(state) && state != .Active {
+            broken.push(verify.FailureId.invariant(
+                "authority_only_active",
+                verify.FailureKind.Custom("authority_only_active".clone()),
+            ))
+        }
+        if s.accepted_overflowed_active {
+            broken.push(verify.FailureId.invariant(
+                "accepted_never_dropped_active",
+                verify.FailureKind.Custom("accepted_never_dropped_active".clone()),
+            ))
+        }
+        if s.telemetry_broke_active {
+            broken.push(verify.FailureId.invariant(
+                "telemetry_stays_active",
+                verify.FailureKind.Custom("telemetry_stays_active".clone()),
+            ))
+        }
+        let slots: Vec<Option<ModelSessionState>> = [s.slot0.clone(), s.slot1.clone()].to_vec()
+        for slot in slots {
+            match slot {
+                .None => ()
+                .Some(session) => {
+                    if session.state is .Closed {
+                        broken.push(verify.FailureId.invariant(
+                            "closed_removed",
+                            verify.FailureKind.Custom("closed_removed".clone()),
+                        ))
+                    }
+                    if !session.queue.bytes_match()
+                        || session.queue.count > MODEL_MAX_MESSAGES
+                        || session.queue.bytes > MODEL_MAX_BYTES
+                    {
+                        broken.push(verify.FailureId.invariant(
+                            "queue_bounds",
+                            verify.FailureKind.Custom("queue_bounds".clone()),
+                        ))
+                    }
+                    if count_outbound_telemetry(session.queue.clone(), .PreviewFrame) > 1
+                        || count_outbound_telemetry(session.queue.clone(), .ProgramFrame) > 1
+                        || count_outbound_telemetry(session.queue.clone(), .AudioMeters) > 1
+                    {
+                        broken.push(verify.FailureId.invariant(
+                            "telemetry_latest_wins",
+                            verify.FailureKind.Custom("telemetry_latest_wins".clone()),
+                        ))
+                    }
+                    if session.overflow_flagged && session.state is .Active {
+                        broken.push(verify.FailureId.invariant(
+                            "overflow_drains",
+                            verify.FailureKind.Custom("overflow_drains".clone()),
+                        ))
+                    }
+                    if session.state is .Draining && session.close_reason is .None {
+                        broken.push(verify.FailureId.invariant(
+                            "draining_has_reason",
+                            verify.FailureKind.Custom("draining_has_reason".clone()),
+                        ))
+                    }
+                    if session.state is .Active && session.close_reason is .Some(_) {
+                        broken.push(verify.FailureId.invariant(
+                            "active_has_no_close_reason",
+                            verify.FailureKind.Custom("active_has_no_close_reason".clone()),
+                        ))
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl verify.Named<ModelAct> for ServerModel {
+    fn action_name(_m: Self, a: ModelAct) -> str {
+        model_action_name(a)
+    }
+}
+
+test "model: session cap, timeouts, command gating, telemetry coalescing, durable overflow" {
+    let sp = verify.spec<ServerModel, ModelState, ModelAct>(ServerModel {})
+    let found = sp.try_explore(.{ name: "server-sessions", max_states: .Some(100_000) })
+    assert found.verdict is verify.Proof.Proved { .. }
+}

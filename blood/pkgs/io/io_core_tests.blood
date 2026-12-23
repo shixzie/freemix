@@ -1,0 +1,762 @@
+namespace freemix.io
+
+// ---------------------------------------------------------------------------
+// Contract and timestamp validation tests
+// ---------------------------------------------------------------------------
+
+priv fn ct_clock() -> IoClockCapability {
+    IoClockCapability {
+        domain: 7,
+        quality: .Monotonic,
+        resolution_nanos: 1_000,
+        max_error_nanos: .Some(1_000_000),
+        monotonic: true,
+        can_follow_external: true,
+    }
+}
+
+priv fn ct_timing(seq: u64, ns: i64) -> IoMediaTiming {
+    IoMediaTiming {
+        clock_domain: 7,
+        original_ns: ns,
+        presentation_ns: ns,
+        duration_ns: 33_333_333,
+        sequence: seq,
+    }
+}
+
+test "timestamp validator checks clock normalization monotonicity and sequence" {
+    let v = IoTimestampValidator.new(ct_clock())
+    v.validate(ct_timing(0, 0))?
+    v.validate(ct_timing(1, 10_000))?
+    let wrong = try {
+        v.validate(IoMediaTiming {
+            clock_domain: 8,
+            original_ns: 20_000,
+            presentation_ns: 20_000,
+            duration_ns: 1,
+            sequence: 2,
+        })?
+        false
+    } catch { IoTimestampError.WrongClock { expected: 7, actual: 8 } => true, _ => false }
+    assert wrong
+    let nonmono = try { v.validate(ct_timing(2, 10_000))?; false } catch { IoTimestampError.NonMonotonic { .. } => true, _ => false }
+    assert nonmono
+    let nonseq = try { v.validate(ct_timing(5, 20_000))?; false } catch { IoTimestampError.NonSequential { expected: 2, actual: 5 } => true, _ => false }
+    assert nonseq
+    // Failed samples did not advance state: sequence 2 at a later time succeeds.
+    v.validate(ct_timing(2, 20_000))?
+    let mismatch = try {
+        v.validate(IoMediaTiming {
+            clock_domain: 7,
+            original_ns: 30_000,
+            presentation_ns: 200_000_000,
+            duration_ns: 1,
+            sequence: 3,
+        })?
+        false
+    } catch { IoTimestampError.NormalizationMismatch { .. } => true, _ => false }
+    assert mismatch
+    v.reset()
+    v.validate(ct_timing(9, 1))?
+}
+
+test "permission and driver states expose remediation" {
+    let granted = IoPermissionState.Granted
+    assert granted.is_granted() && granted.remediation() is .None
+    let denied = IoPermissionState.Denied { remediation: .RequestPermission }
+    assert !denied.is_granted()
+    assert denied.remediation() is .Some(.RequestPermission)
+    let missing = IoDriverState.Missing { remediation: .InstallDriver }
+    assert !missing.is_ready()
+    assert missing.remediation() is .Some(.InstallDriver)
+    assert IoDriverState.Ready.is_ready()
+    let health = IoEndpointHealth.healthy()
+    assert health.is_usable()
+    assert !IoEndpointHealth { state: .SignalLost, detail: .None, remediation: .None }.is_usable()
+}
+
+test "validate_open follows permission driver format clock memory capacity order" {
+    let caps = IoEndpointCapabilities {
+        formats: [IoFormat.video(1, 1920, 1080, 30, 1, 1, 0)],
+        clocks: [ct_clock()],
+        memory_domains: [1],
+        transfer: IoTransferLimits.new(4, 1024),
+    }
+    let good = IoOpenOptions {
+        format: IoFormat.video(1, 1920, 0, 0, 1, 0, 0),
+        clock_domain: 7,
+        memory_domain: 1,
+        queue_capacity: 2,
+        signal_loss: .Hold,
+    }
+    let opened = io_validate_open(caps.clone(), .Granted, .Ready, good.clone())?
+    assert opened.domain == 7
+    let perm_first = try {
+        io_validate_open(
+            IoEndpointCapabilities { formats: [], clocks: [], memory_domains: [], transfer: IoTransferLimits.new(1, 1) },
+            .PromptRequired { remediation: .RequestPermission },
+            .Ready,
+            good.clone(),
+        )?
+        false
+    } catch { IoError.PermissionDenied { remediation: .RequestPermission } => true, _ => false }
+    assert perm_first
+    let driver = try {
+        io_validate_open(caps.clone(), .Granted, .Outdated { remediation: .UpdateDriver }, good.clone())?
+        false
+    } catch { IoError.DriverUnavailable { remediation: .UpdateDriver } => true, _ => false }
+    assert driver
+    let bad_format = IoOpenOptions { format: IoFormat.video(1, 1280, 720, 30, 1, 1, 0), ..good.clone() }
+    let unsupported_format = try { io_validate_open(caps.clone(), .Granted, .Ready, bad_format)?; false } catch { IoError.UnsupportedFormat => true, _ => false }
+    assert unsupported_format
+    let bad_clock = IoOpenOptions { clock_domain: 99, ..good.clone() }
+    let unsupported_clock = try { io_validate_open(caps.clone(), .Granted, .Ready, bad_clock)?; false } catch { IoError.UnsupportedClock => true, _ => false }
+    assert unsupported_clock
+    let bad_mem = IoOpenOptions { memory_domain: 2, ..good.clone() }
+    let unsupported_mem = try { io_validate_open(caps.clone(), .Granted, .Ready, bad_mem)?; false } catch { IoError.UnsupportedMemoryDomain => true, _ => false }
+    assert unsupported_mem
+    let too_big = IoOpenOptions { queue_capacity: 5, ..good.clone() }
+    let cap_err = try { io_validate_open(caps.clone(), .Granted, .Ready, too_big)?; false } catch { IoError.QueueCapacityUnsupported { requested: 5, maximum: 4 } => true, _ => false }
+    assert cap_err
+    assert !caps.supports(IoOpenOptions { queue_capacity: 5, ..good })
+    assert (try io_validate_media(IoMedia.new(ct_timing(0, 0), [1, 2, 3]), 3)).is_ok()
+}
+
+test "timestamp validator accepts generated monotonic streams" (seed: u64, mut t: std.Tape) {
+    for _ in 0..16 {
+        let v = IoTimestampValidator.new(ct_clock())
+        let base = t.uint_span(0, 1_000_000).to_i64()
+        let ns = base
+        for seq in 0..32 {
+            ns += t.uint_span(1, 100_000).to_i64()
+            v.validate(ct_timing(seq, ns))?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capture value types and negotiation
+// ---------------------------------------------------------------------------
+
+priv fn ct_format(w: u64, h: u64, num: u64, den: u64, pixel: CapturePixelFormat, scan: CaptureScan) -> CaptureFormat fails { freemix.types.Error } {
+    CaptureFormat {
+        width: w,
+        height: h,
+        rate: freemix.types.FrameRate.make(num, den)?,
+        pixel_format: pixel,
+        scan,
+    }
+}
+
+test "capture format tokens labels and bounds" {
+    let ntsc = ct_format(720, 480, 30_000, 1_001, .Yuyv, .InterlacedBff)?
+    assert ntsc.token() == "720x480@30000/1001:yuyv:bff"
+    assert CaptureFormat.from_token(ntsc.token())? == ntsc
+    assert ntsc.label() == "720x480 59.94i YUYV"
+    assert ntsc.class() == .Sd
+    let uhd = ct_format(3840, 2160, 60, 1, .Nv12, .Progressive)?
+    assert uhd.label() == "3840x2160 60p NV12"
+    assert uhd.class() == .Uhd
+    assert ct_format(1920, 1080, 30, 1, .Mjpeg, .Progressive)?.class() == .Hd
+    for bad in [
+        "",
+        "1920x1080@30/1:yuyv",
+        "1920x1080@30/1:yuyv:p:x",
+        "1920x1080@60/2:yuyv:p",
+        "1920x1080@30/0:yuyv:p",
+        "1920x1080@+30/1:yuyv:p",
+        "1920x@30/1:yuyv:p",
+        "1920x1080@30/1:rgb:p",
+        "1920x1080@30/1:yuyv:i",
+        "8x8@30/1:yuyv:p",
+        "1920x1080@241/1:yuyv:p",
+    ] {
+        let refused = try { let _ = CaptureFormat.from_token(bad)?; false } catch { _ => true }
+        assert refused
+    }
+    assert CapturePixelFormat.Mjpeg.is_compressed()
+    assert !CapturePixelFormat.Yuyv.is_compressed()
+    assert CapturePixelFormat.from_fourcc("JPEG") == .Some(.Mjpeg)
+    assert CapturePixelFormat.from_token("nv12") == .Some(.Nv12)
+    assert CaptureScan.from_token("tff") == .Some(.InterlacedTff)
+}
+
+test "capture audio tokens and settings validation" {
+    for audio in [
+        CaptureAudio.None,
+        CaptureAudio.Paired,
+        CaptureAudio.Alsa { device: "hw:CARD=C920,DEV=0" },
+    ] {
+        assert CaptureAudio.from_token(audio.token())? == audio
+    }
+    let bad_alsa = try { let _ = CaptureAudio.from_token("alsa:")?; false } catch { CaptureError.AlsaDevice => true, _ => false }
+    assert bad_alsa
+    let bad_token = try { let _ = CaptureAudio.from_token("pulse")?; false } catch { CaptureError.Token => true, _ => false }
+    assert bad_token
+    assert CaptureLossSlate.from_token("black") == .Some(.Black)
+    let bad_key = try { capture_validate_stable_key(" ")?; false } catch { CaptureError.StableKey => true, _ => false }
+    assert bad_key
+    capture_validate_stable_key("v4l2:usb-1#Cam")?
+    let settings = CaptureSettings { format: .Some(ct_format(1920, 1080, 30, 1, .Nv12, .Progressive)?), audio: .Paired, loss: .Black }
+    settings.validate()?
+    let invalid = CaptureSettings { format: .None, audio: .Alsa { device: "bad device" }, loss: .Hold }
+    let refused = try { invalid.validate()?; false } catch { CaptureError.AlsaDevice => true, _ => false }
+    assert refused
+}
+
+test "capture negotiation prefers exact then scan size rate and pixel" {
+    let offered: Vec<CaptureFormat> = [
+        ct_format(640, 480, 30, 1, .Yuyv, .Progressive)?,
+        ct_format(1280, 720, 10, 1, .Yuyv, .Progressive)?,
+        ct_format(1280, 720, 30, 1, .Mjpeg, .Progressive)?,
+        ct_format(1920, 1080, 5, 1, .Yuyv, .Progressive)?,
+        ct_format(1920, 1080, 30, 1, .Mjpeg, .Progressive)?,
+        ct_format(1920, 1080, 30, 1, .Nv12, .Progressive)?,
+        ct_format(1920, 1080, 30_000, 1_001, .Yuyv, .InterlacedTff)?,
+    ]
+    let program = capture_target(1920, 1080, freemix.types.FPS_30)
+    assert capture_negotiate(offered.clone(), .None, program) == .Some(offered[5])
+    assert capture_negotiate(offered.clone(), .Some(offered[4]), program) == .Some(offered[4])
+    assert capture_negotiate(offered.clone(), .Some(offered[6]), program) == .Some(offered[6])
+    let wanted = ct_format(1280, 720, 25, 1, .Mjpeg, .Progressive)?
+    assert capture_negotiate(offered.clone(), .Some(wanted), program) == .Some(offered[2])
+    let interlaced = ct_format(1920, 1080, 25, 1, .Yuyv, .InterlacedTff)?
+    assert capture_negotiate(offered.clone(), .Some(interlaced), program) == .Some(offered[6])
+    let small = capture_target(640, 360, freemix.types.FPS_30)
+    assert capture_negotiate(offered.clone(), .None, small) == .Some(offered[0])
+    let huge = capture_target(3840, 2160, freemix.types.FPS_30)
+    assert capture_negotiate(offered.clone(), .None, huge) == .Some(offered[5])
+    let empty: Vec<CaptureFormat> = []
+    assert capture_negotiate(empty, .None, program) is .None
+}
+
+test "capture inventory bounds text and devices" {
+    let inv = CaptureInventory {
+        backend: .Some("fake"),
+        error: .Some("line\nbreak"),
+        devices: [CaptureDevice {
+            stable_key: "v4l2:usb-1#Cam",
+            name: "Cam",
+            path: "/dev/video0",
+            driver: "uvc",
+            bus: "usb-1",
+            audio: .None,
+            formats: [ct_format(1920, 1080, 30, 1, .Nv12, .Progressive)?],
+        }],
+    }
+    let fitted = inv.fitted()
+    assert fitted.error == .Some("line break")
+    assert fitted.devices.len() == 1
+    assert capture_bounded_text("  hi\n ", 10) == "hi"
+}
+
+// ---------------------------------------------------------------------------
+// V4L2 model tests
+// ---------------------------------------------------------------------------
+
+test "v4l2 fourcc codec and pixel mapping" {
+    let yuyv_opt = v4l2_fourcc_from_str("YUYV")
+    assert yuyv_opt is .Some(_)
+    if yuyv_opt is .Some(yuyv) {
+        assert yuyv.text() == "YUYV"
+        assert yuyv.code == v4l2_fourcc('Y', 'U', 'Y', 'V').code
+        assert yuyv.pixel_format() == .Some(.Yuyv)
+    }
+    if v4l2_fourcc_from_str("MJPG") is .Some(f) { assert f.pixel_format() == .Some(.Mjpeg) }
+    if v4l2_fourcc_from_str("JPEG") is .Some(f) { assert f.pixel_format() == .Some(.Mjpeg) }
+    if v4l2_fourcc_from_str("NV12") is .Some(f) { assert f.pixel_format() == .Some(.Nv12) }
+    if v4l2_fourcc_from_str("RGB3") is .Some(f) { assert f.pixel_format() is .None } else { assert false }
+    assert v4l2_fourcc_from_str("YUY") is .None
+    if v4l2_fourcc_to_u32("NV12") is .Some(code) { assert code == v4l2_fourcc('N', 'V', '1', '2').code } else { assert false }
+    assert v4l2_u32_to_fourcc(v4l2_fourcc('Y', 'U', 'Y', 'V').code).text() == "YUYV"
+}
+
+test "v4l2 fourcc roundtrips every generated four-character code" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let a = t.uint_span(32, 126).to_u8()
+        let b = t.uint_span(32, 126).to_u8()
+        let c = t.uint_span(32, 126).to_u8()
+        let d = t.uint_span(32, 126).to_u8()
+        let text = "${std.text.from_scalar(a.to_u32())}${std.text.from_scalar(b.to_u32())}${std.text.from_scalar(c.to_u32())}${std.text.from_scalar(d.to_u32())}"
+        let code_opt = v4l2_fourcc_from_str(text)
+        assert code_opt is .Some(_)
+        if code_opt is .Some(code) { assert code.text() == text }
+    }
+}
+
+test "v4l2 keys parse and reject malformed text" {
+    let first = V4l2Key { bus: "usb-0000:00:14.0-1", ordinal: 1, card: "HD Pro Webcam C920" }
+    assert first.text() == "v4l2:usb-0000:00:14.0-1#HD Pro Webcam C920"
+    if v4l2_key_parse(first.text()) is .Some(parsed) { assert parsed == first } else { assert false }
+    let second = V4l2Key { bus: "PCI:0000:03:00.0", ordinal: 2, card: "Quad" }
+    assert second.text() == "v4l2:PCI:0000:03:00.0@2#Quad"
+    if v4l2_key_parse(second.text()) is .Some(parsed) { assert parsed == second } else { assert false }
+    for bad in ["", "v4l2:", "v4l2:#Cam", "v4l2:usb-1#", "usb-1#Cam", "v4l2:usb@1#Cam"] {
+        assert v4l2_key_parse(bad) is .None
+    }
+}
+
+test "v4l2 stepwise ranges intervals and field scan" {
+    let sizes = v4l2_stepwise_sizes(16, 1920, 2, 16, 1080, 2)
+    assert sizes.len() == 9
+    assert sizes[0] == V4l2Size { width: 640, height: 360 }
+    assert sizes[8] == V4l2Size { width: 1920, height: 1080 }
+    let exact = v4l2_stepwise_sizes(1280, 1280, 1, 720, 720, 1)
+    assert exact.len() == 1 && exact[0] == V4l2Size { width: 1280, height: 720 }
+    let range = v4l2_interval_rates(.Range {
+        min: V4l2Rate { num: 1, den: 30 },
+        max: V4l2Rate { num: 1, den: 1 },
+    })
+    assert range.len() == 5
+    assert range[0].num == 24_000 && range[0].den == 1_001
+    assert range[4].num == 30 && range[4].den == 1
+    let discrete = v4l2_interval_rates(.Discrete {
+        intervals: [
+            V4l2Rate { num: 1, den: 30 },
+            V4l2Rate { num: 1, den: 30 },
+            V4l2Rate { num: 1_001, den: 60_000 },
+            V4l2Rate { num: 0, den: 1 },
+        ],
+    })
+    assert discrete.len() == 2
+    assert discrete[1].num == 60_000 && discrete[1].den == 1_001
+    assert v4l2_field_scan(V4L2_FIELD_NONE, 1080) == .Progressive
+    assert v4l2_field_scan(V4L2_FIELD_INTERLACED_TB, 1080) == .InterlacedTff
+    assert v4l2_field_scan(V4L2_FIELD_INTERLACED_BT, 576) == .InterlacedBff
+    assert v4l2_field_scan(V4L2_FIELD_INTERLACED, 480) == .InterlacedBff
+    assert v4l2_field_scan(V4L2_FIELD_INTERLACED, 576) == .InterlacedTff
+}
+
+priv fn ct_raw_node(path: str, bus: str, card: str, fourcc: str, sizes: Vec<V4l2RawSize>) -> V4l2RawNode {
+    let code = match v4l2_fourcc_from_str(fourcc) {
+        .Some(c) => c,
+        .None => V4l2Fourcc { code: 0 },
+    }
+    V4l2RawNode {
+        path: path.clone(),
+        driver: "uvcvideo",
+        card: card.clone(),
+        bus_info: bus.clone(),
+        capture: true,
+        formats: [V4l2RawFormat { fourcc: code.code, sizes: sizes.clone() }],
+        current: .None,
+        no_signal: false,
+    }
+}
+
+test "v4l2 node formats and device enumeration" {
+    let node = ct_raw_node(
+        "/dev/video0",
+        "usb-1",
+        "Cam",
+        "YUYV",
+        [V4l2RawSize {
+            width: 1280,
+            height: 720,
+            intervals: .Discrete { intervals: [V4l2Rate { num: 1, den: 30 }, V4l2Rate { num: 1, den: 60 }] },
+        }],
+    )
+    let formats = v4l2_node_formats(node.clone())
+    assert formats.len() == 2
+    // Largest/fastest first within the same pixel format.
+    assert formats[0].rate.num == 60
+    assert formats[1].rate.num == 30
+    let nodes: Vec<V4l2RawNode> = [
+        node.clone(),
+        V4l2RawNode {
+            current: .Some(V4l2CurrentFormat { width: 720, height: 480, field: V4L2_FIELD_INTERLACED }),
+            ..ct_raw_node(
+                "/dev/video1",
+                "pci-1",
+                "Card",
+                "YUYV",
+                [V4l2RawSize {
+                    width: 720,
+                    height: 480,
+                    intervals: .Discrete { intervals: [V4l2Rate { num: 1_001, den: 30_000 }] },
+                }],
+            )
+        },
+    ]
+    let audio: Vec<V4l2AudioPair> = [V4l2AudioPair { path: "/dev/video0", device: .Some("hw:CARD=Cam,DEV=0") }]
+    let devices = v4l2_devices_from_nodes(nodes, audio)
+    assert devices.len() == 2
+    // sorted by stable key: pci before usb
+    assert devices[0].info.stable_key == "v4l2:pci-1#Card"
+    assert devices[0].info.formats[0].scan == .InterlacedBff
+    assert devices[1].info.stable_key == "v4l2:usb-1#Cam"
+    assert devices[1].info.audio == .Some("hw:CARD=Cam,DEV=0")
+    assert v4l2_resolve("v4l2:usb-1#Cam", devices.clone()) == .Some(1)
+    assert v4l2_resolve("/dev/video0", devices.clone()) == .Some(1)
+    assert v4l2_resolve("v4l2:other#Nope", devices.clone()) == .None
+    // Same card and ordinal on another bus resolves uniquely.
+    assert v4l2_resolve("v4l2:moved#Cam", devices.clone()) == .Some(1)
+    // A second node on the same bus gets ordinal 2.
+    let two_nodes: Vec<V4l2RawNode> = [node.clone(), ct_raw_node(
+            "/dev/video2",
+            "usb-1",
+            "Cam",
+            "NV12",
+            [V4l2RawSize {
+                width: 640,
+                height: 480,
+                intervals: .Discrete { intervals: [V4l2Rate { num: 1, den: 30 }] },
+            }],
+        )]
+    let two = v4l2_devices_from_nodes(two_nodes, [])
+    assert two.len() == 2
+    assert two[0].info.stable_key == "v4l2:usb-1#Cam"
+    assert two[1].info.stable_key == "v4l2:usb-1@2#Cam"
+}
+
+test "v4l2 fake inventory parser accepts valid lines and refuses bad ones" {
+    let text = "key=v4l2:usb-1#Fake Cam\tname=Fake Cam\tpath=/dev/video0\tformats=1280x720@30/1:yuyv:p,1920x1080@30/1:mjpeg:p\trgba=ff0000ff\tstalled=1\tno_signal=0\n"
+    let devices = v4l2_parse_fake_inventory(text)?
+    assert devices.len() == 1
+    assert devices[0].info.stable_key == "v4l2:usb-1#Fake Cam"
+    assert devices[0].info.name == "Fake Cam"
+    assert devices[0].info.bus == "usb-1"
+    assert devices[0].info.formats.len() == 2
+    assert devices[0].rgba == 0xFF0000FF
+    assert devices[0].stalled && !devices[0].no_signal
+    let missing = try { let _ = v4l2_parse_fake_inventory("key=v4l2:usb-1#X\n")?; false } catch { IoError.AdapterFailure { .. } => true, _ => false }
+    assert missing
+    let bad_field = try { let _ = v4l2_parse_fake_inventory("nope=1\n")?; false } catch { IoError.AdapterFailure { .. } => true, _ => false }
+    assert bad_field
+}
+
+// ---------------------------------------------------------------------------
+// Sysfs and ALSA parsing tests
+// ---------------------------------------------------------------------------
+
+test "sysfs paths and usb interfaces parse" {
+    assert sysfs_is_usb_interface("1-4:1.0")
+    assert sysfs_is_usb_interface("3-1.2.4:1.12")
+    assert !sysfs_is_usb_interface("1-4")
+    assert !sysfs_is_usb_interface("0000:03:00.0")
+    assert !sysfs_is_usb_interface("usb1")
+    assert sysfs_hardware_path("/sys/devices/usb1/1-4/1-4:1.0") == "/sys/devices/usb1/1-4"
+    assert sysfs_hardware_path("/sys/devices/pci0000:00/0000:03:00.0") == "/sys/devices/pci0000:00/0000:03:00.0"
+    if sysfs_parse_usb_interface("3-1.2.4:1.12") is .Some(iface) {
+        assert iface.bus == 3 && iface.ports == "1.2.4" && iface.config == 1 && iface.interface == 12
+    } else { assert false }
+    assert sysfs_video_node_number("video10") == .Some(10)
+    assert sysfs_sound_card_number("card2") == .Some(2)
+    if sysfs_parse_pcm_entry("pcmC2D1c") is .Some(pcm) {
+        assert pcm.card == 2 && pcm.device == 1 && pcm.capture
+    } else { assert false }
+    if sysfs_parse_pcm_entry("pcmC2D1p") is .Some(pcm) { assert !pcm.capture } else { assert false }
+    assert sysfs_parse_pcm_entry("pcmC2Dx") is .None
+    assert sysfs_is_pci_address("0000:03:00.0")
+    assert !sysfs_is_pci_address("00:03:00.0")
+}
+
+test "sysfs pairs usb video node with its alsa capture card" {
+    let m = sysfs_map_new()
+    m.set_link("/sys/class/video4linux/video0/device", "/sys/devices/usb1/1-4/1-4:1.0")
+    m.set_dir("/sys/class/sound", ["card1", "card2"])
+    m.set_file("/sys/class/sound/card1/id", "PCH")
+    m.set_link("/sys/class/sound/card1/device", "/sys/devices/pci0000:00/0000:00:1f.3")
+    m.set_link("/sys/class/sound/card2/device", "/sys/devices/usb1/1-4/1-4:1.2")
+    m.set_file("/sys/class/sound/card2/id", "C920")
+    m.set_dir("/sys/class/sound/card2", ["pcmC2D0c", "pcmC2D1c", "pcmC2D0p"])
+    assert sysfs_paired_alsa_device(m, "/dev/video0") == .Some("hw:CARD=C920,DEV=0")
+    assert sysfs_paired_alsa_device(m, "/dev/video9") is .None
+}
+
+test "sysfs reads stable device identity vendor and product names" {
+    let m = sysfs_map_new()
+    m.set_link("/sys/class/video4linux/video0/device", "/sys/devices/usb1/1-4/1-4:1.0")
+    let base = "/sys/devices/usb1/1-4"
+    m.set_file("${base}/idVendor", "046d")
+    m.set_file("${base}/idProduct", "082d")
+    m.set_file("${base}/manufacturer", "Logitech")
+    m.set_file("${base}/product", "HD Pro Webcam C920")
+    m.set_file("${base}/serial", "ABC123")
+    let id = sysfs_device_identity(m, "/sys/class/video4linux/video0/device")
+    assert id.stable_id == "usb:1-4"
+    assert id.bus_kind == "usb"
+    assert id.vendor_id == .Some("046d")
+    assert id.product_id == .Some("082d")
+    assert id.manufacturer == .Some("Logitech")
+    assert id.product == .Some("HD Pro Webcam C920")
+    assert id.serial == .Some("ABC123")
+    let pci = sysfs_parse_device_path("/sys/devices/pci0000:00/0000:03:00.0")
+    assert pci.pci_address == .Some("0000:03:00.0")
+    let video = sysfs_parse_device_path("/sys/class/video4linux/video3")
+    assert video.video_node == .Some(3) && video.node_kind == "video"
+}
+
+test "alsa procfs parsers and presence follow card id and number" {
+    let cards = " 0 [PCH            ]: HDA-Intel - HDA Intel PCH\n                         HDA Intel PCH at 0xf7f10000 irq 31\n 1 [Headset        ]: USB-Audio - USB Headset\n                         Logitech USB Headset at usb-0000:00:14.0-2\n"
+    let pcm = "00-00: ALC892 Analog : ALC892 Analog : playback 1 : capture 1\n00-02: ALC892 Alt Analog : ALC892 Alt Analog : capture 1\n00-03: HDMI 0 : HDMI 0 : playback 1\n01-00: USB Audio : USB Audio : playback 1 : capture 1\n07-00: Ghost : Ghost : playback 1\n"
+    let parsed_cards = parse_alsa_cards(cards)
+    assert parsed_cards.len() == 2
+    assert parsed_cards[0].number == 0 && parsed_cards[0].id == "PCH" && parsed_cards[0].name == "HDA Intel PCH"
+    assert parsed_cards[1].id == "Headset"
+    let pcms = parse_alsa_playback(pcm)
+    assert pcms.len() == 4
+    assert pcms[0].card == 0 && pcms[0].device == 0 && pcms[0].name == "ALC892 Analog"
+    let stream = "Playback:\n  Status: Stop\n  Altset 1\n    Format: S16_LE\n    Channels: 2\nCapture:\n  Channels: 6\n"
+    assert parse_stream_playback_channels(stream) == .Some(2)
+    assert parse_stream_playback_channels("Capture:\n  Channels: 2\n") is .None
+    assert playback_device_name("Headset", 0) == "plughw:CARD=Headset,DEV=0"
+    let cases: Vec<(str, Option<bool>)> = [
+        ("plughw:CARD=Headset,DEV=0", Option.Some(true)),
+        ("hw:CARD=Headset", Option.Some(true)),
+        ("hw:Headset,0", Option.Some(true)),
+        ("hw:1,0", Option.Some(true)),
+        ("front:CARD=PCH,DEV=0", Option.Some(true)),
+        ("plughw:CARD=PCH,DEV=2", Option.Some(false)),
+        ("plughw:CARD=Gone,DEV=0", Option.Some(false)),
+        ("hw:4", Option.Some(false)),
+        ("default", Option.None),
+        ("pulse", Option.None),
+        ("hw:CARD=,DEV=0", Option.None),
+        ("hw:PCH,x", Option.None),
+    ]
+    for (device, present) in cases {
+        let got = alsa_device_present(device, parse_alsa_cards(cards), parse_alsa_playback(pcm))
+        assert got == present
+    }
+    let inventory = alsa_list_outputs(
+        .Some(cards),
+        pcm,
+        [AlsaStreamFile { card: 1, device: 0, text: stream }],
+    )
+    assert inventory.supported
+    assert inventory.devices.len() == 4
+    assert inventory.devices[0].device == "default" && inventory.devices[0].default
+    assert inventory.devices[1].device == "plughw:CARD=Headset,DEV=0"
+    assert inventory.devices[1].channels == .Some(2)
+    assert inventory.devices[1].description == "USB Headset: USB Audio"
+    assert inventory.devices[3].device == "plughw:CARD=PCH,DEV=3"
+    let missing = alsa_list_outputs(.None, "", [])
+    assert missing.devices.len() == 0
+    assert missing.error == .Some("no ALSA driver is loaded (no /proc/asound)")
+    let simulated = AudioOutputInventory.simulated()
+    assert simulated.devices.len() == 3
+    let default_device = simulated.device("default")
+    assert default_device is .Some(_)
+    if default_device is .Some(dev) { assert dev.default }
+    let invalid_name = "a".repeat(65)
+    assert !audio_output_device_is_valid(invalid_name)
+    assert !audio_output_device_is_valid("-odd")
+    assert audio_output_device_is_valid("default")
+    let fitted = AudioOutputInventory {
+        supported: true,
+        devices: [
+            AudioOutputDevice { device: "plughw:CARD=B,DEV=0", description: "  Two\nlines ", channels: .Some(0), default: true },
+            AudioOutputDevice { device: "default", description: "Default", channels: .None, default: true },
+            AudioOutputDevice { device: "bad name", description: "x", channels: .None, default: false },
+            AudioOutputDevice { device: "default", description: "Default", channels: .None, default: false },
+        ],
+        error: .Some(" \n "),
+    }.fitted()
+    assert fitted.devices.len() == 2
+    assert fitted.devices[0].device == "default" && fitted.devices[0].default
+    assert !fitted.devices[1].default
+    assert fitted.devices[0].description == "Default"
+    assert fitted.devices[0].channels is .None
+    assert fitted.error is .None
+}
+
+// ---------------------------------------------------------------------------
+// Display and display-output tracker tests
+// ---------------------------------------------------------------------------
+
+test "display modes parse format and match" {
+    let mode = parse_display_mode("1920x1080@60")?
+    assert mode == DisplayMode.new(1920, 1080, 60_000)
+    assert mode.format() == "1920x1080@60000"
+    assert parse_display_mode("1920x1080@59.94")? == DisplayMode.new(1920, 1080, 59_940)
+    assert parse_display_mode("640x480")? == DisplayMode.new(640, 480, 0)
+    assert DisplayMode.new(1920, 1080, 59_940).matches(DisplayMode.new(1920, 1080, 60_000))
+    assert !DisplayMode.new(1920, 1080, 30_000).matches(DisplayMode.new(1920, 1080, 60_000))
+    assert mode.is_valid()
+    assert !DisplayMode.new(0, 1080, 60_000).is_valid()
+    assert (try parse_display_mode("1920x1080@60.1234")).is_err()
+    assert (try parse_display_mode("1920@60")).is_err()
+}
+
+test "display selectors and output config parsing" {
+    let sel = DisplaySelector.make_from_parts(.Some("id-1"), .Some("Dell"), .None)?
+    if sel.id() is .Some(id) { assert id.value == "id-1" } else { assert false }
+    assert sel.name() == .Some("Dell")
+    assert sel.index() is .None
+    let idx = parse_display_selector("index:1")?
+    assert idx == DisplaySelector.Index { index: 1 }
+    assert idx.conflicts_with(DisplaySelector.Index { index: 1 })
+    assert !idx.conflicts_with(DisplaySelector.Name { name: "A" })
+    let by_id = parse_display_selector("id:AAA")?
+    let same_id_other_name = DisplaySelector.IdOrName { id: DisplayId { value: "AAA" }, name: "B" }
+    assert by_id.conflicts_with(same_id_other_name)
+    assert DisplaySelector.Name { name: "Same" }.conflicts_with(DisplaySelector.Name { name: "Same" })
+    let parsed = parse_display_output_config("display=id:AAA,source=output:5,mode=1920x1080@60,scaling=fill,hdr=auto")?
+    assert parsed.display == DisplaySelector.Id { id: DisplayId { value: "AAA" } }
+    assert parsed.source == .Output { id: 5 }
+    assert parsed.mode == .Exact { mode: DisplayMode.new(1920, 1080, 60_000) }
+    assert parsed.scaling == .Fill
+    assert parsed.hdr == .Auto
+    assert parse_display_output_config(parsed.format())? == parsed
+    let missing = try { let _ = parse_display_output_config("source=program")?; false } catch { DisplayConfigError.MissingDisplay => true, _ => false }
+    assert missing
+    let dup = try { let _ = parse_display_output_config("display=id:A,mode=current,mode=current")?; false } catch { DisplayConfigError.DuplicateField { key: "mode" } => true, _ => false }
+    assert dup
+    let cfg = DisplayOutputConfig.program_on(sel)
+    assert cfg.source == .Program && cfg.mode == .Current && cfg.scaling == .Fit && cfg.hdr == .Off
+}
+
+test "hdr state resolution covers every capability" {
+    assert HdrState.resolve(.Off, .Hdr, true) == .Sdr
+    assert HdrState.resolve(.Auto, .Sdr, true) == .SdrDisplayNotCapable
+    assert HdrState.resolve(.Auto, .Unknown, true) == .SdrCapabilityUnknown
+    assert HdrState.resolve(.Auto, .Hdr, true) == .Hdr
+    assert HdrState.resolve(.Auto, .Hdr, false) == .SdrPresenterLimited
+}
+
+priv fn dt_display(id: str, name: str, x: i64, y: i64, w: u64, h: u64, hdr: HdrCapability) -> DisplayInfo {
+    DisplayInfo {
+        id: DisplayId { value: id.clone() },
+        name: name.clone(),
+        x,
+        y,
+        current_mode: DisplayMode.new(w, h, 60_000),
+        modes: [DisplayMode.new(w, h, 60_000), DisplayMode.new(w, h, 30_000)],
+        hdr,
+    }
+}
+
+test "display output set validates count and conflicts" {
+    let a = DisplayOutputConfig.program_on(DisplaySelector.Id { id: DisplayId { value: "a" } })
+    let b = DisplayOutputConfig.program_on(DisplaySelector.Id { id: DisplayId { value: "b" } })
+    let set = DisplayOutputSet.make([a.clone(), b.clone()])?
+    assert set.outputs.len() == 2
+    let empty = try { let _ = DisplayOutputSet.make([])?; false } catch { DisplayConfigError.Empty => true, _ => false }
+    assert empty
+    let dup = try { let _ = DisplayOutputSet.make([a.clone(), a.clone()])?; false } catch { DisplayConfigError.DuplicateSelector { .. } => true, _ => false }
+    assert dup
+    let too_many = try { let _ = DisplayOutputSet.make([a.clone(), b.clone(), a.clone()])?; false } catch { DisplayConfigError.TooMany { maximum: 2, actual: 3 } => true, _ => false }
+    assert too_many
+}
+
+test "display tracker binds reconciles hot-plugs and resolves modes hdr" {
+    let d1 = dt_display("a", "Main", 0, 0, 1920, 1080, .Hdr)
+    let d2 = dt_display("b", "Side", 1920, 0, 1280, 720, .Unknown)
+    assert sort_displays([d2.clone(), d1.clone()])[0].id.value == "a"
+    let config = DisplayOutputConfig {
+        display: DisplaySelector.Id { id: DisplayId { value: "a" } },
+        source: .Program,
+        mode: .Exact { mode: DisplayMode.new(1280, 720, 60_000) },
+        scaling: .Fit,
+        hdr: .Auto,
+    }
+    let set = DisplayOutputSet.make([config])?
+    let tracker = DisplayOutputTracker.new(set, true)
+    assert !tracker.is_bound(0)
+    assert tracker.state(0) == .Some(.Waiting(.DisplayAbsent))
+    let changes = tracker.reconcile([d1.clone(), d2.clone()])
+    assert changes.len() == 1 && !changes[0].detached()
+    let state_opt = tracker.state(0)
+    assert state_opt is .Some(_)
+    if state_opt is .Some(state) {
+        if state.active() is .Some(active) {
+            assert active.id.value == "a"
+            assert active.mode == DisplayMode.new(1920, 1080, 60_000)
+            assert active.mode_fallback
+            assert active.hdr == .Hdr
+        } else { assert false }
+    }
+    assert tracker.is_bound(0)
+    assert tracker.reconcile([d1.clone(), d2.clone()]).len() == 0
+    // Unplug: waiting absent, detached change.
+    let unplugged = tracker.reconcile([d2.clone()])
+    assert unplugged.len() == 1 && unplugged[0].detached()
+    // Return renumbered: follows stable binding name uniquely.
+    let returned = dt_display("a-new", "Main", 0, 0, 1920, 1080, .Hdr)
+    let back = tracker.reconcile([returned, d2.clone()])
+    assert back.len() == 1 && !back[0].detached()
+    if tracker.state(0) is .Some(recovered) {
+        if recovered.active() is .Some(active) { assert active.id.value == "a-new" } else { assert false }
+    } else { assert false }
+    // Failed enumeration moves active to waiting enumeration-failed.
+    let failed = tracker.enumeration_failed()
+    assert failed.len() == 1 && failed[0].current == .Waiting(.EnumerationFailed)
+    assert tracker.reconcile([d1, d2]).len() == 1
+}
+
+test "display tracker never lets a later output steal a bound display" {
+    let d1 = dt_display("one", "Monitor", 0, 0, 1920, 1080, .Sdr)
+    let d2 = dt_display("two", "Side", 1920, 0, 1920, 1080, .Sdr)
+    let first = DisplayOutputConfig.program_on(DisplaySelector.Name { name: "Monitor" })
+    let second = DisplayOutputConfig.program_on(DisplaySelector.Index { index: 1 })
+    let tracker = DisplayOutputTracker.new(DisplayOutputSet.make([first, second])?, false)
+    // Index 1 sorts to display "two" (position 1); both bound.
+    let changes = tracker.reconcile([d1.clone(), d2.clone()])
+    assert changes.len() == 2
+    if tracker.state(0) is .Some(s0) {
+        if s0.active() is .Some(a0) { assert a0.id.value == "one" } else { assert false }
+    } else { assert false }
+    if tracker.state(1) is .Some(s1) {
+        if s1.active() is .Some(a1) { assert a1.id.value == "two" } else { assert false }
+    } else { assert false }
+    // If display "two" disappears, output 1 is absent; output 0 keeps "one".
+    let after = tracker.reconcile([d1])
+    assert after.len() == 1 && after[0].output == 1 && after[0].current == .Waiting(.DisplayAbsent)
+    // Configure changes: retarget, rebind, clear.
+    assert tracker.configure(0, .None) == .Cleared
+    assert tracker.configure(0, .None) == .Unchanged
+    let cfg_a = DisplayOutputConfig.program_on(DisplaySelector.Id { id: DisplayId { value: "one" } })
+    assert tracker.configure(0, .Some(cfg_a.clone())) == .Rebinding
+    let retarget = DisplayOutputConfig { source: .Preview, ..cfg_a.clone() }
+    assert tracker.configure(0, .Some(retarget)) == .Retargeted
+    assert tracker.configure(0, .Some(cfg_a.clone())) == .Retargeted
+    assert tracker.configure(0, .Some(cfg_a)) == .Unchanged
+    assert tracker.configure(9, .None) == .Unchanged
+    assert !tracker.set_source(9, .Program)
+    assert tracker.set_source(0, .Preview)
+}
+
+test "display tracker reports ambiguous names and display-in-use" {
+    let a_name = DisplayOutputConfig.program_on(DisplaySelector.Name { name: "Same" })
+    let b_name = DisplayOutputConfig.program_on(DisplaySelector.Name { name: "Other" })
+    let d1 = dt_display("a", "Same", 0, 0, 800, 600, .Sdr)
+    let d2 = dt_display("b", "Same", 800, 0, 800, 600, .Sdr)
+    let amb = DisplayOutputTracker.new(DisplayOutputSet.make([a_name])?, false)
+    let changes = amb.reconcile([d1.clone(), d2.clone()])
+    assert changes.len() == 1 && changes[0].current == .Waiting(.AmbiguousName)
+    // Two outputs configured for the same named display: earlier claims the unique one.
+    let c1 = DisplayOutputConfig.program_on(DisplaySelector.Name { name: "Same" })
+    let c2 = DisplayOutputConfig.program_on(DisplaySelector.Name { name: "Same" })
+    // Duplicate selectors are refused by the set; force via configure slots.
+    let tracker = DisplayOutputTracker.empty(false)
+    assert tracker.configure(0, .Some(c1)) == .Rebinding
+    assert tracker.configure(1, .Some(c2)) == .Rebinding
+    let d_unique = dt_display("u", "Same", 0, 0, 800, 600, .Sdr)
+    let changes2 = tracker.reconcile([d_unique])
+    assert changes2.len() == 2
+    if tracker.state(0) is .Some(s0) {
+        if s0.active() is .Some(a0) { assert a0.id.value == "u" } else { assert false }
+    } else { assert false }
+    assert tracker.state(1) == .Some(.Waiting(.DisplayInUse))
+}
+
+test "fake display inventory connects disconnects and fails" {
+    let d1 = dt_display("a", "A", 0, 0, 800, 600, .Sdr)
+    let d2 = dt_display("b", "B", 800, 0, 800, 600, .Sdr)
+    let inv = fake_display_inventory_new([d1.clone()])
+    assert inv.enumerate()?.len() == 1
+    inv.connect(d2.clone())
+    assert inv.enumerate()?.len() == 2
+    let removed = inv.disconnect(d2.id.clone())
+    assert removed is .Some(_)
+    if removed is .Some(r) { assert r.id == d2.id }
+    assert inv.disconnect(d2.id.clone()) is .None
+    inv.fail_with(.Some("no display server"))
+    let failed = try { let _ = inv.enumerate()?; false } catch { DisplayEnumerationError { detail: "no display server" } => true, _ => false }
+    assert failed
+    inv.fail_with(.None)
+    inv.replace([d1, d2])
+    assert inv.enumerate()?.len() == 2
+}

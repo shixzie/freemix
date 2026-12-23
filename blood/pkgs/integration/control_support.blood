@@ -1,0 +1,131 @@
+namespace freemix.integration
+
+// ---------------------------------------------------------------------------
+// Helpers for the vertical control-stack integration tests. All names are
+// prefixed `ci_`/`Ci` to avoid collisions with `support.blood`.
+// ---------------------------------------------------------------------------
+
+pub fn ci_input(value: u64) -> freemix.protocol.WireInputId {
+    freemix.protocol.WireInputId { value }
+}
+
+pub fn ci_caller(
+    principal_id: u64,
+    session_id: u64,
+    role: freemix.protocol.Role,
+) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext {
+        principal_id
+        session_id
+        role
+    }
+}
+
+pub fn ci_command(
+    id: str,
+    key: str,
+    payload: freemix.protocol.CommandPayload,
+) -> freemix.protocol.CommandMessage {
+    freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION
+        id: id.clone()
+        idempotency_key: key.clone()
+        expected_revision: Option.None
+        deadline_ms: Option.None
+        payload: payload.clone()
+    }
+}
+
+pub fn ci_client_config(
+    role: freemix.protocol.Role,
+    client_id: str,
+) -> freemix.client.ClientConfig {
+    let config = freemix.client.ClientConfig.new(
+        "0.1.0".clone(),
+        freemix.protocol.ClientType.Studio,
+        role,
+        client_id.clone(),
+        integration_project_id(),
+    )
+    config.outbound_capacity = 16
+    config.pending_capacity = 8
+    config.completed_capacity = 8
+    config.initial_backoff_ms = 100
+    config.max_backoff_ms = 1_000
+    config.command_timeout_ms = 5_000
+    config.liveness_timeout_ms = 30_000
+    config
+}
+
+pub fn ci_role_table() -> Vec<freemix.server.RoleTokenEntry> {
+    [
+        freemix.server.RoleTokenEntry.new(
+            "viewer-token".clone(),
+            11,
+            freemix.protocol.Role.Viewer,
+        ),
+        freemix.server.RoleTokenEntry.new(
+            "operator-token".clone(),
+            7,
+            freemix.protocol.Role.Operator,
+        ),
+    ].to_vec()
+}
+
+pub fn ci_snapshot_valid(snapshot: freemix.protocol.SnapshotMessage) -> bool {
+    try {
+        freemix.protocol.SnapshotMessage.validate(snapshot.clone())?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn ci_accepted_revision(result: freemix.protocol.CommandResult) -> Option<u64> {
+    match result.clone() {
+        .Accepted { revision, .. } => .Some(revision),
+        _ => .None,
+    }
+}
+
+pub fn ci_completed_result(
+    session: freemix.client.ClientSession,
+    id: str,
+) -> Option<freemix.protocol.CommandResult> {
+    match session.command_record(id.clone()) {
+        .Some(record) => match record.status.clone() {
+            .Completed { result } => .Some(result),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Fetches retained durable batches from the authority after `after_revision`
+/// and queues each one on the server session outbound queue so the normal
+/// server-to-client line pump delivers them over the real wire protocol.
+pub fn ci_broadcast_durable_batches(
+    session_id: u64,
+    after_revision: u64,
+    max_batches: u64,
+    now_ms: u64,
+) -> u64 needs { freemix.ingress.Authority, freemix.server.SessionServer } fails { freemix.ingress.AuthorityError } {
+    let page = freemix.ingress.Authority.events_page(after_revision, max_batches)?
+    let queued: u64 = 0
+    for i in 0..page.batches.len() {
+        match page.batches.get_cloned(i) {
+            .Some(batch) => {
+                let report = freemix.server.SessionServer.enqueue_message(
+                    session_id,
+                    freemix.protocol.ServerMessage.DurableEventBatch(batch),
+                    now_ms,
+                )
+                if report.status == freemix.server.EnqueueStatus.Queued {
+                    queued += 1
+                }
+            }
+            .None => ()
+        }
+    }
+    queued
+}

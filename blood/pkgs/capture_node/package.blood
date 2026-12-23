@@ -1,0 +1,12 @@
+Package {
+    name: "freemix.capture_node"
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.io" }
+        Dep { name: "freemix.network" }
+        Dep { name: "freemix.observability" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

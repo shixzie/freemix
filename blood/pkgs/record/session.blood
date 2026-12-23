@@ -1,0 +1,394 @@
+namespace freemix.record
+
+/// One segment tracked by the recorder coordinator/session state machine.
+@derive(Eq, Show)
+pub struct SegmentRecord {
+    pub index: u64
+    pub name: str
+    pub state: SegmentState
+    pub frames: u64
+    pub bytes: u64
+    pub duration_ns: u64
+    pub data: Vec<u8>
+}
+
+/// Recorder session state machine with segment rotation and failover bookkeeping.
+pub struct RecorderSession {
+    pub config: RecorderConfig
+    pub state: RecorderState
+    pub segments: Vec<SegmentRecord>
+    pub segment_index: u64
+    pub total_frames: u64
+    pub total_bytes: u64
+    pub total_duration_ns: u64
+    pub paused_ns: u64
+    pub rotations: u64
+    pub failovers: u64
+    pub failure: Option<str>
+    pub bare_first_segment: bool
+}
+
+pub fn RecorderSession.new(config: RecorderConfig) -> RecorderSession fails { RecError } {
+    config.validate()?
+    RecorderSession {
+        config: config.clone(),
+        state: .Idle,
+        segments: [],
+        segment_index: 0,
+        total_frames: 0,
+        total_bytes: 0,
+        total_duration_ns: 0,
+        paused_ns: 0,
+        rotations: 0,
+        failovers: 0,
+        failure: .None,
+        bare_first_segment: false,
+    }
+}
+
+priv fn RecorderSession.open_next_segment(mut s: RecorderSession) -> () fails { RecError } {
+    if s.segment_index >= MAX_SESSION_SEGMENTS {
+        fail RecError.TooLarge { what: "segment index exceeds 9999" }
+    }
+    let next = s.segment_index + 1
+    let name = session_segment_name(s.config.name, next, s.config.format, s.bare_first_segment)?
+    s.segment_index = next
+    s.segments.push(SegmentRecord {
+        index: next,
+        name,
+        state: .Open,
+        frames: 0,
+        bytes: 0,
+        duration_ns: 0,
+        data: [],
+    })
+}
+
+priv fn RecorderSession.commit_current(mut s: RecorderSession) {
+    if s.segments.len() == 0 { return }
+    let last = s.segments.len() - 1
+    if s.segments[last].state is .Open {
+        s.segments[last].state = .Committed
+    }
+}
+
+priv fn RecorderSession.append_record_internal(
+    mut s: RecorderSession,
+    kind: u8,
+    payload: [u8],
+    duration_ns: u64,
+    counts_frame: bool,
+) -> () fails { RecError } {
+    if !(s.state is .Recording) {
+        fail RecError.InvalidState { operation: "append to recorder" }
+    }
+    if s.segments.len() == 0 {
+        fail RecError.InvalidState { operation: "append without an open segment" }
+    }
+    let frame = encode_record_frame(kind, payload)?
+    let frame_len = frame.len()
+    let last = s.segments.len() - 1
+    if !(s.segments[last].state is .Open) {
+        fail RecError.InvalidState { operation: "append to closed segment" }
+    }
+    for b in frame {
+        s.segments[last].data.push(b)
+    }
+    s.segments[last].bytes += frame_len
+    if counts_frame {
+        s.segments[last].frames += 1
+        s.segments[last].duration_ns = s.segments[last].duration_ns.saturating_add(duration_ns)
+        s.total_frames += 1
+        s.total_bytes += frame_len
+        s.total_duration_ns = s.total_duration_ns.saturating_add(duration_ns)
+    } else {
+        s.total_bytes += frame_len
+    }
+}
+
+/// Starts a recording session from Idle, opening segment 1.
+pub fn RecorderSession.start(mut s: RecorderSession) -> () fails { RecError } {
+    if !(s.state is .Idle) {
+        fail RecError.InvalidState { operation: "start" }
+    }
+    s.config.validate()?
+    s.state = .Recording
+    s.segments.clear()
+    s.segment_index = 0
+    s.total_frames = 0
+    s.total_bytes = 0
+    s.total_duration_ns = 0
+    s.paused_ns = 0
+    s.rotations = 0
+    s.failovers = 0
+    s.failure = .None
+    s.open_next_segment()?
+}
+
+/// Pauses a recording session; paused time never advances written counters.
+pub fn RecorderSession.pause(mut s: RecorderSession) -> () fails { RecError } {
+    if !(s.state is .Recording) {
+        fail RecError.InvalidState { operation: "pause" }
+    }
+    s.state = .Paused
+}
+
+pub fn RecorderSession.resume(mut s: RecorderSession) -> () fails { RecError } {
+    if !(s.state is .Paused) {
+        fail RecError.InvalidState { operation: "resume" }
+    }
+    s.state = .Recording
+}
+
+/// Wall-clock tick: only paused time accumulates while paused; written counters never move.
+pub fn RecorderSession.tick(mut s: RecorderSession, ns: u64) -> () {
+    if s.state is .Paused {
+        s.paused_ns = s.paused_ns.saturating_add(ns)
+    }
+}
+
+/// Appends one media frame record to the current open segment.
+pub fn RecorderSession.append_frame(mut s: RecorderSession, kind: u8, payload: [u8], duration_ns: u64) -> () fails { RecError } {
+    s.append_record_internal(kind, payload, duration_ns, true)?
+}
+
+/// Appends a discontinuity/marker record that does not count as a media frame.
+pub fn RecorderSession.append_marker(mut s: RecorderSession, kind: u8, payload: [u8]) -> () fails { RecError } {
+    s.append_record_internal(kind, payload, 0, false)?
+}
+
+/// Appends a frame, then rotates exactly once if the segment policy boundary was reached.
+/// Returns the segment index the frame landed in.
+pub fn RecorderSession.record_frame(mut s: RecorderSession, kind: u8, payload: [u8], duration_ns: u64) -> u64 fails { RecError } {
+    let landed = s.segment_index
+    s.append_frame(kind, payload, duration_ns)?
+    let _ = s.rotate_if_needed()?
+    landed
+}
+
+/// Commits the current segment and opens the next once; true if a rotation happened.
+pub fn RecorderSession.rotate_if_needed(mut s: RecorderSession) -> bool fails { RecError } {
+    if !(s.state is .Recording) { return false }
+    if s.segments.len() == 0 { return false }
+    let last = s.segments.len() - 1
+    let seg = s.segments[last]
+    if !(seg.state is .Open) { return false }
+    let boundary = false
+    match s.config.policy.max_frames {
+        .Some(limit) => if seg.frames >= limit { boundary = true },
+        .None => { }
+    }
+    match s.config.policy.max_bytes {
+        .Some(limit) => if seg.bytes >= limit { boundary = true },
+        .None => { }
+    }
+    match s.config.policy.max_duration_ns {
+        .Some(limit) => if seg.duration_ns >= limit { boundary = true },
+        .None => { }
+    }
+    if !boundary { return false }
+    s.commit_current()
+    s.open_next_segment()?
+    s.rotations += 1
+    true
+}
+
+/// Unconditionally closes the current segment and opens a fresh index (recording only).
+pub fn RecorderSession.rotate(mut s: RecorderSession) -> () fails { RecError } {
+    if !(s.state is .Recording) {
+        fail RecError.InvalidState { operation: "rotate" }
+    }
+    s.commit_current()
+    s.open_next_segment()?
+    s.rotations += 1
+}
+
+/// Begins stopping: finalizes the open segment and enters Stopping.
+pub fn RecorderSession.begin_stop(mut s: RecorderSession) -> () fails { RecError } {
+    if !(s.state is .Recording) && !(s.state is .Paused) {
+        fail RecError.InvalidState { operation: "stop" }
+    }
+    s.commit_current()
+    s.state = .Stopping
+}
+
+/// Completes the stop transition: Stopping -> Stopped.
+pub fn RecorderSession.finish_stop(mut s: RecorderSession) -> () fails { RecError } {
+    if !(s.state is .Stopping) {
+        fail RecError.InvalidState { operation: "finish stop" }
+    }
+    s.state = .Stopped
+}
+
+/// Convenience stop from Recording or Paused through Stopping to Stopped.
+pub fn RecorderSession.stop(mut s: RecorderSession) -> () fails { RecError } {
+    if !(s.state is .Recording) && !(s.state is .Paused) {
+        fail RecError.InvalidState { operation: "stop" }
+    }
+    s.begin_stop()?
+    s.finish_stop()?
+}
+
+/// Marks the session Failed and the current open segment Incomplete.
+pub fn RecorderSession.fail(mut s: RecorderSession, reason: str) -> () {
+    if s.segments.len() > 0 {
+        let last = s.segments.len() - 1
+        if s.segments[last].state is .Open {
+            s.segments[last].state = .Incomplete
+        }
+    }
+    s.state = .Failed
+    s.failure = .Some(reason.clone())
+}
+
+/// Marks the current open segment Incomplete and opens a fresh segment index with no data.
+/// Session state and prior committed segments are preserved.
+pub fn RecorderSession.failover(mut s: RecorderSession, reason: str) -> u64 fails { RecError } {
+    if !(s.state is .Recording) && !(s.state is .Paused) {
+        fail RecError.InvalidState { operation: "failover" }
+    }
+    if s.segments.len() > 0 {
+        let last = s.segments.len() - 1
+        if s.segments[last].state is .Open {
+            s.segments[last].state = .Incomplete
+        }
+    }
+    s.failure = .Some(reason.clone())
+    s.open_next_segment()?
+    s.failovers += 1
+    s.segment_index
+}
+
+/// Like failover, but moves the failed open segment's bytes/frame metadata into the fresh segment
+/// so no accepted media is lost; session totals are not double-counted.
+pub fn RecorderSession.failover_rehome(mut s: RecorderSession, reason: str) -> u64 fails { RecError } {
+    if !(s.state is .Recording) && !(s.state is .Paused) {
+        fail RecError.InvalidState { operation: "failover" }
+    }
+    if s.segments.len() == 0 {
+        fail RecError.InvalidState { operation: "failover without segment" }
+    }
+    let last = s.segments.len() - 1
+    if !(s.segments[last].state is .Open) {
+        fail RecError.InvalidState { operation: "failover without open segment" }
+    }
+    let old_data = s.segments[last].data.clone()
+    let old_frames = s.segments[last].frames
+    let old_bytes = s.segments[last].bytes
+    let old_duration = s.segments[last].duration_ns
+    s.segments[last].state = .Incomplete
+    s.failure = .Some(reason.clone())
+    s.open_next_segment()?
+    let now = s.segments.len() - 1
+    s.segments[now].data = old_data
+    s.segments[now].frames = old_frames
+    s.segments[now].bytes = old_bytes
+    s.segments[now].duration_ns = old_duration
+    s.failovers += 1
+    s.segment_index
+}
+
+/// Number of committed segments in the session.
+pub fn RecorderSession.committed_segment_count(s: RecorderSession) -> u64 {
+    let count: u64 = 0
+    for seg in s.segments {
+        if seg.state is .Committed { count += 1 }
+    }
+    count
+}
+
+/// Current open segment snapshot, or None before start/after stop.
+pub fn RecorderSession.current_segment(s: RecorderSession) -> Option<SegmentRecord> {
+    if s.segments.len() == 0 { return .None }
+    let last = s.segments.len() - 1
+    .Some(s.segments[last].clone())
+}
+
+// --- Atomic session manifest JSON ---
+
+@derive(Eq, Show, std.Json)
+pub struct ManifestSegment {
+    pub index: u64
+    pub name: str
+    pub root: str
+    pub state: SegmentState
+    pub frames: u64
+    pub bytes: u64
+    pub duration_ns: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SessionManifestBody {
+    pub version: u64
+    pub name: str
+    pub format: RecFormat
+    pub state: RecorderState
+    pub segment_index: u64
+    pub total_frames: u64
+    pub total_bytes: u64
+    pub total_duration_ns: u64
+    pub paused_ns: u64
+    pub rotations: u64
+    pub failovers: u64
+    pub segments: Vec<ManifestSegment>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SessionManifestEnvelope {
+    pub generation: u64
+    pub body: SessionManifestBody
+    pub checksum: str
+}
+
+pub fn manifest_checksum(generation: u64, body: SessionManifestBody) -> str {
+    let body_json = std.json.encode(body)
+    let text = "${generation}:${body_json}"
+    hex_u32(crc32(std.bytes.of_str(text)))
+}
+
+pub fn build_manifest_envelope(generation: u64, body: SessionManifestBody) -> SessionManifestEnvelope {
+    let checksum = manifest_checksum(generation, body)
+    SessionManifestEnvelope { generation, body: body.clone(), checksum }
+}
+
+pub fn encode_manifest_envelope(env: SessionManifestEnvelope) -> str {
+    std.json.encode(env)
+}
+
+pub fn decode_manifest_envelope(text: str) -> SessionManifestEnvelope fails { RecError } {
+    let env = try { std.json.decode<SessionManifestEnvelope>(text)? } catch { _ => fail RecError.Corrupt { offset: 0, detail: "session manifest JSON decode failed" } }
+    let expected = manifest_checksum(env.generation, env.body)
+    if env.checksum != expected {
+        fail RecError.Corrupt { offset: 0, detail: "session manifest checksum mismatch" }
+    }
+    env
+}
+
+pub fn RecorderSession.manifest_body(s: RecorderSession) -> SessionManifestBody {
+    let segments: Vec<ManifestSegment> = []
+    for seg in s.segments {
+        segments.push(ManifestSegment {
+            index: seg.index,
+            name: seg.name.clone(),
+            root: "".clone(),
+            state: seg.state,
+            frames: seg.frames,
+            bytes: seg.bytes,
+            duration_ns: seg.duration_ns,
+        })
+    }
+    SessionManifestBody {
+        version: 1,
+        name: s.config.name.clone(),
+        format: s.config.format,
+        state: s.state,
+        segment_index: s.segment_index,
+        total_frames: s.total_frames,
+        total_bytes: s.total_bytes,
+        total_duration_ns: s.total_duration_ns,
+        paused_ns: s.paused_ns,
+        rotations: s.rotations,
+        failovers: s.failovers,
+        segments,
+    }
+}

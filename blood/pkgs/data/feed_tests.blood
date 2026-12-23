@@ -1,0 +1,396 @@
+namespace freemix.data
+
+priv fn feed_test_config() -> FeedManagerConfig {
+    FeedManagerConfig {
+        source_id: "feed".clone()
+        format: .Csv(CsvOptions.default())
+        schema: .Some(TableSchema {
+            columns: [ColumnSchema { name: "name".clone(), column_type: .String, required: true, nullable: false }]
+            mode: .Lenient
+            allow_extra_columns: true
+        })
+        retry: RetryPolicy { max_attempts: 3u32, initial_backoff_ms: 10u64, max_backoff_ms: 40u64, multiplier: 2u32 }
+        stale_ttl_ms: 100u64
+    }
+}
+
+priv fn feed_test_table(value: str) -> DataTable {
+    DataTable { headers: ["name".clone()], rows: [[.String(value.clone())]] }
+}
+
+priv fn feed_test_row(state: FeedManagerState) -> str {
+    match state.last_good {
+        .Some(entry) => match DataTable.cell(entry.table.clone(), 0u64, 0u64) {
+            .Some(.String(text)) => text.clone()
+            _ => "".clone()
+        }
+        .None => "".clone()
+    }
+}
+
+test "feed manager keeps last good snapshot across failures, schema errors and staleness" {
+    provide { DataSim } {
+        DataSource.reset()
+        let config = feed_test_config()
+        let state = FeedManagerState.new("feed".clone())
+        assert feed_manager_status(state.clone(), config.clone(), 0u64) == .Unavailable
+        assert feed_manager_serve(state.clone(), config.clone(), 0u64) is .None
+
+        DataSource.queue_payload("feed".clone(), "name\nAda\n".clone())
+        let s1 = feed_manager_poll(state, config.clone(), 1000u64)
+        assert s1.status == .Fresh
+        assert s1.refresh_count == 1u64
+        assert feed_test_row(s1.clone()) == "Ada"
+        let served = match feed_manager_serve(s1.clone(), config.clone(), 1000u64) {
+            .Some(t) => t
+            .None => DataTable.empty()
+        }
+        assert DataTable.cell(served, 0u64, 0u64) == .Some(.String("Ada".clone()))
+        match s1.last_good.clone() {
+            .Some(entry) => {
+                assert entry.sequence == 1u64
+                assert entry.fetched_at_ms == 1000u64
+            }
+            .None => assert false
+        }
+
+        // Transient fetch failure: cached snapshot is still served as stale.
+        DataSource.queue_error("feed".clone(), "timeout".clone())
+        let s2 = feed_manager_poll(s1, config.clone(), 1010u64)
+        assert s2.status == .Stale
+        assert s2.failure_count == 1u64
+        assert s2.failures_in_window == 1u64
+        assert s2.last_error.contains("timeout")
+        assert feed_test_row(s2.clone()) == "Ada"
+        assert feed_manager_serve(s2.clone(), config.clone(), 1010u64) is .Some(_)
+        match s2.last_good.clone() {
+            .Some(entry) => assert entry.sequence == 1u64 && entry.fetched_at_ms == 1000u64
+            .None => assert false
+        }
+
+        // Schema-invalid success must NOT replace the last good snapshot.
+        assert feed_manager_attempt_allowed(s2.clone(), config.clone(), 1020u64)
+        DataSource.queue_payload("feed".clone(), "other\nx\n".clone())
+        let s3 = feed_manager_poll(s2, config.clone(), 1020u64)
+        assert s3.status == .Stale
+        assert s3.failures_in_window == 2u64
+        assert s3.last_error.contains("schema")
+        assert feed_test_row(s3.clone()) == "Ada"
+        match s3.last_good.clone() {
+            .Some(entry) => assert entry.sequence == 1u64 && entry.fetched_at_ms == 1000u64
+            .None => assert false
+        }
+
+        // Third failure exhausts the retry window and enters a cooldown.
+        assert feed_manager_attempt_allowed(s3.clone(), config.clone(), 1040u64)
+        DataSource.queue_error("feed".clone(), "still down".clone())
+        let s4 = feed_manager_poll(s3, config.clone(), 1040u64)
+        assert s4.failures_in_window == 3u64
+        assert s4.retry_exhausted
+        assert !feed_manager_attempt_allowed(s4.clone(), config.clone(), 1050u64)
+        let s5 = feed_manager_poll(s4.clone(), config.clone(), 1050u64)
+        assert s5.refresh_count == 1u64 && s5.failure_count == 3u64
+        assert feed_test_row(s5.clone()) == "Ada"
+
+        // Past stale TTL the manager reports unavailable but retains last_good.
+        assert feed_manager_status(s5.clone(), config.clone(), 1101u64) == .Unavailable
+        assert feed_manager_serve(s5.clone(), config.clone(), 1101u64) is .None
+        assert s5.last_good is .Some(_)
+
+        // After cooldown the window resets and a good fetch recovers monotonically.
+        assert feed_manager_attempt_allowed(s5.clone(), config.clone(), 1080u64)
+        DataSource.queue_payload("feed".clone(), "name\nGrace\n".clone())
+        let s6 = feed_manager_poll(s5, config.clone(), 1080u64)
+        assert s6.status == .Fresh
+        assert s6.failures_in_window == 0u64
+        assert !s6.retry_exhausted
+        assert s6.refresh_count == 2u64
+        assert feed_test_row(s6.clone()) == "Grace"
+        match s6.last_good.clone() {
+            .Some(entry) => assert entry.sequence == 2u64 && entry.fetched_at_ms == 1080u64
+            .None => assert false
+        }
+        assert feed_manager_serve(s6, config, 1080u64) is .Some(_)
+    }
+}
+
+test "feed manager failure before any success serves nothing and records unavailable" {
+    provide { DataSim } {
+        DataSource.reset()
+        let config = feed_test_config()
+        let state = FeedManagerState.new("feed".clone())
+        DataSource.queue_error("feed".clone(), "dns".clone())
+        let s1 = feed_manager_poll(state, config.clone(), 10u64)
+        assert s1.status == .Unavailable
+        assert s1.last_good is .None
+        assert s1.failure_count == 1u64
+        assert feed_manager_serve(s1.clone(), config.clone(), 10u64) is .None
+        DataSource.queue_payload("feed".clone(), "name\nAda\n".clone())
+        let s2 = feed_manager_poll(s1, config, 20u64)
+        assert s2.status == .Fresh
+        assert feed_test_row(s2) == "Ada"
+    }
+}
+
+test "feed snapshot binds title fields and keeps live values on failure" {
+    provide { DataSim } {
+        DataSource.reset()
+        let config = feed_test_config()
+        let mapper = TitleMapper.new([
+            TitleFieldBinding.new("headline".clone(), DataPath.parse("name")?, .Text)
+        ], CoercionPolicy.default())?
+        DataSource.queue_payload("feed".clone(), "name\nAda\n".clone())
+        let s1 = feed_manager_poll(FeedManagerState.new("feed".clone()), config.clone(), 100u64)
+        let row1 = feed_manager_title_row(s1.clone(), config.clone(), 100u64, mapper.clone(), 0u64, Map.new(), .KeepPrevious)
+        assert row1.updates.len() == 1u64
+        assert row1.updates[0].field_id == "headline"
+        assert row1.updates[0].value == .Text("Ada".clone())
+
+        DataSource.queue_error("feed".clone(), "blip".clone())
+        let s2 = feed_manager_poll(s1, config.clone(), 110u64)
+        let previous: Map<str, TitleFieldValue> = Map.new()
+        previous.insert("headline".clone(), .Text("Ada".clone()))
+        // Even if the cached table is gone, KeepPrevious holds live graphics.
+        let retained = TitleMapper.apply_row(mapper.clone(), DataTable.empty(), 0u64, previous, .KeepPrevious)
+        assert retained.stale
+        assert retained.values.get_cloned_str("headline".clone()) == .Some(.Text("Ada".clone()))
+        let served_row = feed_manager_title_row(s2.clone(), config.clone(), 110u64, mapper.clone(), 0u64, previous.clone(), .KeepPrevious)
+        assert !served_row.stale
+        assert served_row.updates.len() == 1u64
+        // After the stale TTL expires, the policy keeps the previous title values.
+        let expired_row = feed_manager_title_row(s2, config, 5000u64, mapper, 0u64, previous, .KeepPrevious)
+        assert expired_row.stale
+        assert expired_row.values.get_cloned_str("headline".clone()) == .Some(.Text("Ada".clone()))
+    }
+}
+
+// ---------------------------------------------------------------- verify model
+
+@derive(Copy, Eq, Hash, Show)
+priv struct FeedModelState {
+    has_good: bool
+    seq: u64
+    ts: u64
+    failures: u64
+    exhausted: bool
+    next_at: u64
+    now: u64
+    last_error: bool
+    tamper: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum FeedAct {
+    FetchGood
+    FetchBadSchema
+    FetchFailure
+    Wait
+}
+
+@derive(Copy)
+priv struct FeedModel {}
+
+priv fn feed_model_real_state(s: FeedModelState) -> FeedManagerState {
+    let last_good: Option<FeedCacheEntry> = if s.has_good {
+        .Some(FeedCacheEntry { table: feed_test_table("cached".clone()), sequence: s.seq, fetched_at_ms: s.ts })
+    } else {
+        .None
+    }
+    FeedManagerState {
+        source_id: "feed".clone()
+        last_good
+        last_error: if s.last_error { "failed".clone() } else { "".clone() }
+        status: .Unavailable
+        failures_in_window: s.failures
+        retry_exhausted: s.exhausted
+        next_attempt_at_ms: if s.next_at > 0u64 { .Some(s.next_at) } else { .None }
+        refresh_count: 0u64
+        failure_count: 0u64
+    }
+}
+
+priv fn feed_model_from_real(state: FeedManagerState, now_ms: u64, tamper: bool) -> FeedModelState {
+    let has_good: bool = match state.last_good.clone() {
+        .Some(_) => true
+        .None => false
+    }
+    let seq: u64 = match state.last_good.clone() {
+        .Some(entry) => entry.sequence
+        .None => 0u64
+    }
+    let ts: u64 = match state.last_good.clone() {
+        .Some(entry) => entry.fetched_at_ms
+        .None => 0u64
+    }
+    let next_at: u64 = match state.next_attempt_at_ms {
+        .Some(at) => at
+        .None => 0u64
+    }
+    FeedModelState {
+        has_good
+        seq
+        ts
+        failures: state.failures_in_window
+        exhausted: state.retry_exhausted
+        next_at
+        now: now_ms
+        last_error: state.last_error.len() > 0u64
+        tamper
+    }
+}
+
+priv fn feed_model_step(s: FeedModelState, act: FeedAct) -> Option<FeedModelState> {
+    let config = feed_test_config()
+    if s.tamper { return .None }
+    match act {
+        .Wait => {
+            let now = if s.now + 20u64 > 200u64 { 200u64 } else { s.now + 20u64 }
+            let real = feed_model_real_state(s)
+            let prepared = feed_manager_prepare(real, config, now)
+            let out = feed_model_from_real(prepared, now, false)
+            .Some(FeedModelState {
+                has_good: s.has_good
+                seq: s.seq
+                ts: s.ts
+                failures: out.failures
+                exhausted: out.exhausted
+                next_at: out.next_at
+                now
+                last_error: s.last_error
+                tamper: out.tamper
+            })
+        }
+        .FetchGood => {
+            let real = feed_model_real_state(s)
+            let next = feed_manager_apply(real, config, s.now, .Success(feed_test_table("new".clone())))
+            let tamper = false
+            let new_has: bool = match next.last_good.clone() {
+                .Some(_) => true
+                .None => false
+            }
+            let new_seq: u64 = match next.last_good.clone() {
+                .Some(entry) => entry.sequence
+                .None => 0u64
+            }
+            let new_ts: u64 = match next.last_good.clone() {
+                .Some(entry) => entry.fetched_at_ms
+                .None => 0u64
+            }
+            if !new_has { tamper = true }
+            if new_seq < s.seq + 1u64 { tamper = true }
+            if new_ts < s.ts || new_ts < s.now { tamper = true }
+            if next.failures_in_window != 0u64 { tamper = true }
+            if next.retry_exhausted { tamper = true }
+            .Some(feed_model_from_real(next, s.now, tamper))
+        }
+        .FetchBadSchema => {
+            let bad_table = DataTable { headers: ["other".clone()], rows: [[.String("x".clone())]] }
+            let real = feed_model_real_state(s)
+            let next = feed_manager_apply(real, config, s.now, .Success(bad_table))
+            let tamper = false
+            let new_has: bool = match next.last_good.clone() {
+                .Some(_) => true
+                .None => false
+            }
+            let new_seq: u64 = match next.last_good.clone() {
+                .Some(entry) => entry.sequence
+                .None => 0u64
+            }
+            let new_ts: u64 = match next.last_good.clone() {
+                .Some(entry) => entry.fetched_at_ms
+                .None => 0u64
+            }
+            if s.has_good && (!new_has || new_seq != s.seq || new_ts != s.ts) { tamper = true }
+            if new_seq < s.seq { tamper = true }
+            if next.failures_in_window > 3u64 { tamper = true }
+            if s.exhausted && s.now < s.next_at && !next.retry_exhausted { tamper = true }
+            .Some(feed_model_from_real(next, s.now, tamper))
+        }
+        .FetchFailure => {
+            let real = feed_model_real_state(s)
+            let next = feed_manager_apply(real, config, s.now, .Failure("transport".clone()))
+            let tamper = false
+            let new_has: bool = match next.last_good.clone() {
+                .Some(_) => true
+                .None => false
+            }
+            let new_seq: u64 = match next.last_good.clone() {
+                .Some(entry) => entry.sequence
+                .None => 0u64
+            }
+            let new_ts: u64 = match next.last_good.clone() {
+                .Some(entry) => entry.fetched_at_ms
+                .None => 0u64
+            }
+            if s.has_good && (!new_has || new_seq != s.seq || new_ts != s.ts) { tamper = true }
+            if new_seq < s.seq { tamper = true }
+            if next.failures_in_window > 3u64 { tamper = true }
+            if s.exhausted && s.now < s.next_at && !next.retry_exhausted { tamper = true }
+            .Some(feed_model_from_real(next, s.now, tamper))
+        }
+    }
+}
+
+impl verify.Model<FeedModelState, FeedAct> for FeedModel {
+    fn init(m: Self, mut out: Vec<FeedModelState>) {
+        out.push(FeedModelState {
+            has_good: false
+            seq: 0u64
+            ts: 0u64
+            failures: 0u64
+            exhausted: false
+            next_at: 0u64
+            now: 0u64
+            last_error: false
+            tamper: false
+        })
+    }
+    fn actions(m: Self, s: FeedModelState, mut out: Vec<FeedAct>) {
+        let config = feed_test_config()
+        if s.now < 200u64 { out.push(.Wait) }
+        let real = feed_model_real_state(s)
+        let prepared = feed_manager_prepare(real, config.clone(), s.now)
+        if feed_manager_attempt_allowed(prepared, config, s.now) {
+            if s.seq < 8u64 { out.push(.FetchGood) }
+            out.push(.FetchBadSchema)
+            if s.failures < 5u64 { out.push(.FetchFailure) }
+        }
+    }
+    fn step(m: Self, s: FeedModelState, a: FeedAct) -> Option<FeedModelState> {
+        feed_model_step(s, a)
+    }
+    fn check(m: Self, s: FeedModelState, mut broken: Vec<verify.FailureId>) {
+        if s.tamper {
+            broken.push(verify.FailureId.invariant("feed_invariants", .Custom("real transition violated a cache/retry invariant")))
+        }
+        if s.failures > 3u64 {
+            broken.push(verify.FailureId.invariant("retry_budget", .Custom("window failures exceeded max attempts")))
+        }
+        if s.has_good && s.seq == 0u64 {
+            broken.push(verify.FailureId.invariant("cache_version", .Custom("cached snapshot has zero version")))
+        }
+        if s.exhausted && s.next_at <= s.now {
+            broken.push(verify.FailureId.invariant("exhausted_cooldown", .Custom("exhausted retry window has no cooldown")))
+        }
+        if s.ts > s.now {
+            broken.push(verify.FailureId.invariant("timestamp_monotonic", .Custom("snapshot timestamp is in the future")))
+        }
+    }
+}
+
+impl verify.Named<FeedAct> for FeedModel {
+    fn action_name(m: Self, a: FeedAct) -> str {
+        match a {
+            .FetchGood => "fetch_good"
+            .FetchBadSchema => "fetch_bad_schema"
+            .FetchFailure => "fetch_failure"
+            .Wait => "wait"
+        }
+    }
+}
+
+test "feed manager model proves cache, retry and freshness invariants" {
+    let sp = verify.spec<FeedModel, FeedModelState, FeedAct>(FeedModel {})
+    let report = sp.try_explore(.{ name: "feed_manager", max_states: .Some(40_000u64) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}

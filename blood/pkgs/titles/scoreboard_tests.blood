@@ -1,0 +1,319 @@
+namespace freemix.titles
+
+priv fn scoreboard_basketball() -> Scoreboard fails { ScoreboardError } {
+    ScoreboardPreset.Basketball.board(
+        TeamState.new("Hawks", "HOM"),
+        TeamState.new("Bears", "AWY"),
+        freemix.types.FPS_30,
+    )?
+}
+
+test "scoreboard presets define rules, period labels, and clock directions" {
+    let bball = ScoreboardPreset.Basketball.rules()
+    assert bball.max_score == 199 && bball.max_period == 4
+    assert bball.shot_clock_ms == .Some(24_000)
+    assert bball.period_kind == .Quarter
+    assert bball.period_length_ms == 600_000
+    let football = ScoreboardPreset.AmericanFootball.rules()
+    assert football.period_length_ms == 900_000
+    assert football.shot_clock_ms == .Some(40_000)
+    let hockey = ScoreboardPreset.IceHockey.rules()
+    assert hockey.max_period == 3 && hockey.period_kind == .Period
+    assert hockey.period_length_ms == 1_200_000
+    let soccer = ScoreboardPreset.Soccer.rules()
+    assert soccer.max_score == 99 && soccer.max_period == 2
+    assert soccer.period_kind == .Half && soccer.shot_clock_ms is .None
+    assert soccer.period_length_ms == 2_700_000
+
+    let bclock = ScoreboardPreset.Basketball.clock(freemix.types.FPS_30)
+    assert bclock.direction == .CountDown
+    assert bclock.initial_ms == 600_000 && bclock.limit_ms is .None
+    let sclock = ScoreboardPreset.Soccer.clock(freemix.types.FPS_30)
+    assert sclock.direction == .CountUp
+    assert sclock.initial_ms == 0 && sclock.limit_ms == .Some(2_700_000)
+    assert PeriodKind.Inning.label(3) == "Inning 3"
+    assert PeriodKind.Quarter.label(2) == "Q2"
+}
+
+test "clock formatting rounds countdown up and countup down" {
+    assert format_clock_ms(0, .MinutesSeconds, .CountDown) == "00:00"
+    assert format_clock_ms(1, .MinutesSeconds, .CountDown) == "00:01"
+    assert format_clock_ms(59_500, .MinutesSeconds, .CountDown) == "01:00"
+    assert format_clock_ms(59_500, .MinutesSeconds, .CountUp) == "00:59"
+    assert format_clock_ms(600_000, .MinutesSeconds, .CountDown) == "10:00"
+    assert format_clock_ms(65_000, .MinutesSecondsCompact, .CountUp) == "1:05"
+    assert format_clock_ms(0, .MinutesSecondsCompact, .CountDown) == "0:00"
+    assert format_clock_ms(1_250, .MinutesSecondsTenths, .CountDown) == "00:01.3"
+    assert format_clock_ms(1_250, .MinutesSecondsTenths, .CountUp) == "00:01.2"
+    assert parse_clock_format_token("minutes_seconds") == .Some(.MinutesSeconds)
+    assert parse_clock_format_token("minutes_seconds_compact") == .Some(.MinutesSecondsCompact)
+    assert parse_clock_format_token("bogus") is .None
+}
+
+test "scoreboard starts at period one with counts and clamped score adjustments" {
+    let board = scoreboard_basketball()?
+    assert board.period == 1
+    assert board.period_display() == "Q1"
+    assert board.home.name == "Hawks" && board.away.abbreviation == "AWY"
+    assert board.home_score() == 0 && board.away_score() == 0
+    assert board.clock_display(0) == "10:00"
+    assert board.shot_clock_display(0) == .Some("00:24")
+    assert board.revision == 0
+    let o1 = board.add_score(.Home, 3, 0)?
+    assert board.home_score() == 3 && o1.revision == 1 && o1.saturated.len() == 0
+    let o2 = board.add_score(.Away, -5, 0)?
+    assert board.away_score() == 0 && o2.saturated.len() == 1 && o2.saturated[0] == 0
+    let o3 = board.add_score(.Home, 500, 0)?
+    assert board.home_score() == 199 && o3.saturated.len() == 1
+    let o4 = board.add_score(.Home, -10_000, 0)?
+    assert board.home_score() == 0 && o4.saturated.len() == 1
+    // A set outside the bounds is refused atomically.
+    let refused = try {
+        let _ = board.apply_current(0, ScoreboardAction.SetScore { side: .Away, score: 500 })?
+        false
+    } catch {
+        ScoreboardError.ScoreOutOfRange { side, score, maximum } =>
+            side == .Away && score == 500 && maximum == 199,
+        _ => false,
+    }
+    assert refused
+    assert board.revision == 4
+}
+
+test "countdown clock runs, pauses, resumes, and resets" {
+    let board = scoreboard_basketball()?
+    board.start_clock(0)?
+    assert board.clock.is_running()
+    assert board.clock.value_ms(1_800) == 540_000
+    assert board.clock_display(1_800) == "09:00"
+    board.stop_clock(900)?
+    assert !board.clock.is_running()
+    assert board.clock_display(1_800) == "09:30"
+    board.start_clock(1_800)?
+    assert board.clock_display(3_600) == "08:30"
+    board.apply_current(3_600, ScoreboardAction.ResetClock)?
+    assert !board.clock.is_running()
+    assert board.clock_display(0) == "10:00"
+    assert board.clock.value_ms(9_999) == 600_000
+    board.apply_current(3_600, ScoreboardAction.SetClock { value_ms: 40_000 })?
+    assert board.clock_display(3_600) == "00:40"
+    board.start_clock(3_600)?
+    assert board.clock_display(4_500) == "00:10"
+}
+
+test "countdown expiry fires one event, stops, and re-arms on reset" {
+    let board = scoreboard_basketball()?
+    board.apply_current(0, ScoreboardAction.SetClock { value_ms: 1_000 })?
+    board.start_clock(0)?
+    let events = board.advance(31)?
+    assert events.len() == 1
+    assert events[0] == ScoreboardEvent.ClockExpired { frame: 30 }
+    assert board.clock.value_ms(31) == 0
+    assert board.clock_display(31) == "00:00"
+    assert !board.clock.is_running()
+    assert board.clock.expired_at == .Some(30)
+    let again = board.advance(60)?
+    assert again.len() == 0
+    let expired_start = try {
+        let _ = board.start_clock(60)?
+        false
+    } catch {
+        ScoreboardError.ClockExpired => true,
+        _ => false,
+    }
+    assert expired_start
+    board.reset_clock(60)?
+    assert board.clock.expired_at is .None
+    assert board.clock.value_ms(60) == 600_000
+    board.start_clock(60)?
+    assert board.clock.is_running()
+}
+
+test "countup soccer clock expires at its limit" {
+    let board = ScoreboardPreset.Soccer.board(
+        TeamState.new("Home", "HOM"),
+        TeamState.new("Away", "AWY"),
+        freemix.types.FPS_30,
+    )?
+    assert board.rules.shot_clock_ms is .None
+    assert board.shot_clock is .None
+    let no_shot = try {
+        let _ = board.apply_current(0, ScoreboardAction.StartShotClock)?
+        false
+    } catch {
+        ScoreboardError.NoShotClock => true,
+        _ => false,
+    }
+    assert no_shot
+    assert board.clock_display(0) == "00:00"
+    board.start_clock(0)?
+    assert board.clock.value_ms(1_800) == 60_000
+    assert board.clock_display(1_800) == "01:00"
+    // 45:00 at 30 fps is 81_000 frames.
+    let events = board.advance(81_001)?
+    assert events.len() == 1
+    assert events[0] == ScoreboardEvent.ClockExpired { frame: 81_000 }
+    assert board.clock.value_ms(90_000) == 2_700_000
+    assert board.clock_display(90_000) == "45:00"
+    assert !board.clock.is_running()
+}
+
+test "next period advances and saturates; period change stops the clock" {
+    let board = scoreboard_basketball()?
+    board.start_clock(0)?
+    board.next_period(60)?
+    assert board.period == 2
+    assert !board.clock.is_running()
+    board.next_period(60)?
+    assert board.period == 3
+    board.next_period(60)?
+    assert board.period == 4
+    let outcome = board.next_period(60)?
+    assert board.period == 4
+    assert outcome.saturated.len() == 1
+    let bad = try {
+        let _ = board.apply_current(60, ScoreboardAction.SetPeriod { period: 0 })?
+        false
+    } catch {
+        ScoreboardError.PeriodOutOfRange { period, maximum } => period == 0 && maximum == 4,
+        _ => false,
+    }
+    assert bad
+    let adjust = board.apply_current(60, ScoreboardAction.AdjustPeriod { delta: -99 })?
+    assert board.period == 1 && adjust.saturated.len() == 1
+}
+
+test "shot clock runs, stops, resets, and can change duration" {
+    let board = scoreboard_basketball()?
+    board.apply_current(0, ScoreboardAction.StartShotClock)?
+    assert board.shot_clock_display(30) == .Some("00:23")
+    board.apply_current(30, ScoreboardAction.StopShotClock)?
+    assert board.shot_clock_display(300) == .Some("00:23")
+    board.apply_current(300, ScoreboardAction.ResetShotClock)?
+    assert board.shot_clock_display(0) == .Some("00:24")
+    board.apply_current(300, ScoreboardAction.SetShotClock { value_ms: 12_500 })?
+    assert board.shot_clock_display(0) == .Some("00:13")
+    board.apply_current(300, ScoreboardAction.SetShotClockDuration { value_ms: 30_000 })?
+    assert board.shot_clock_display(0) == .Some("00:30")
+    assert board.rules.shot_clock_ms == .Some(30_000)
+}
+
+test "stoppage rule stops the clock on score for football" {
+    let board = ScoreboardPreset.AmericanFootball.board(
+        TeamState.new("Home", "HOM"),
+        TeamState.new("Away", "AWY"),
+        freemix.types.FPS_30,
+    )?
+    board.start_clock(0)?
+    assert board.clock.is_running()
+    board.add_score(.Home, 7, 60)?
+    assert !board.clock.is_running()
+    assert board.home_score() == 7
+    // Basketball does not stop the game clock on a score, but stops the shot clock.
+    let basketball = scoreboard_basketball()?
+    basketball.start_clock(0)?
+    basketball.apply_current(0, ScoreboardAction.StartShotClock)?
+    basketball.add_score(.Home, 2, 60)?
+    assert basketball.clock.is_running()
+    let shot_stopped = match basketball.shot_clock {
+        .Some(shot) => !shot.is_running(),
+        .None => false,
+    }
+    assert shot_stopped
+}
+
+test "scoreboard validates text, revisions, frames, and action batch bounds" {
+    let board = scoreboard_basketball()?
+    let too_long = std.bytes.Bytes.new()
+    for _ in 0..65 {
+        too_long.push_str("x")
+    }
+    let long_name = too_long.to_str()?
+    let long = try {
+        let _ = board.apply_current(0, ScoreboardAction.SetTeamName { side: .Home, name: long_name })?
+        false
+    } catch {
+        ScoreboardError.TextTooLong { maximum } => maximum == 64,
+        _ => false,
+    }
+    assert long
+    let ctrl_bytes = std.bytes.Bytes.new()
+    ctrl_bytes.push_byte(1)
+    let ctrl_name = ctrl_bytes.to_str()?
+    let ctrl = try {
+        let _ = board.apply_current(0, ScoreboardAction.SetTeamName { side: .Away, name: ctrl_name })?
+        false
+    } catch {
+        ScoreboardError.ControlCharacter => true,
+        _ => false,
+    }
+    assert ctrl
+    board.apply_current(0, ScoreboardAction.SetTeamName { side: .Away, name: "Tigers" })?
+    assert board.away.name == "Tigers"
+    board.apply_current(0, ScoreboardAction.SetAbbreviation { side: .Away, abbreviation: "TGR" })?
+    assert board.away.abbreviation == "TGR"
+
+    let conflict = try {
+        let _ = board.apply(0, 0, [])?
+        false
+    } catch {
+        ScoreboardError.RevisionConflict { expected, actual } => expected == 0 && actual == 2,
+        _ => false,
+    }
+    assert conflict
+    board.advance(10)?
+    let regressed = try {
+        let _ = board.advance(9)?
+        false
+    } catch {
+        ScoreboardError.FrameRegressed { frame, last_frame } => frame == 9 && last_frame == 10,
+        _ => false,
+    }
+    assert regressed
+    let actions: Vec<ScoreboardAction> = []
+    for _ in 0..65 {
+        actions.push(ScoreboardAction.StopClock)
+    }
+    let too_many = try {
+        let _ = board.apply(2, 10, actions.view_of())?
+        false
+    } catch {
+        ScoreboardError.TooManyActions { count, maximum } => count == 65 && maximum == 64,
+        _ => false,
+    }
+    assert too_many
+}
+
+test "scoreboard snapshot restores scores, period, and running clocks" {
+    let board = scoreboard_basketball()?
+    board.start_clock(0)?
+    board.apply_current(0, ScoreboardAction.StartShotClock)?
+    board.add_score(.Home, 11, 30)?
+    board.add_score(.Away, 7, 30)?
+    board.advance(60)?
+    let snapshot = board.snapshot()
+    let restored = Scoreboard.restore(snapshot.clone())?
+    assert restored.home_score() == 11 && restored.away_score() == 7
+    assert restored.period == 1
+    assert restored.revision == board.revision
+    assert restored.last_frame == 60
+    assert restored.clock.is_running()
+    assert restored.clock_display(120) == board.clock_display(120)
+    assert restored.shot_clock_display(120) == board.shot_clock_display(120)
+    assert restored == board
+    let bad_clock = GameClockSnapshot { running_since: .Some(100), ..snapshot.clock }
+    let broken = ScoreboardSnapshot {
+        clock: bad_clock,
+        last_frame: 50,
+        ..snapshot
+    }
+    let bad = try {
+        let _ = Scoreboard.restore(broken)?
+        false
+    } catch {
+        ScoreboardError.ClockSnapshotRunningAfterLastFrame { running_since, last_frame } =>
+            running_since == 100 && last_frame == 50,
+        _ => false,
+    }
+    assert bad
+}

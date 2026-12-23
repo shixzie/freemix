@@ -1,0 +1,632 @@
+namespace freemix.transport
+
+/// Configuration for the poll-driven TCP line server that bridges raw TCP
+/// sockets to `freemix.server.SessionServer`.
+@derive(Eq, Show)
+pub struct TcpServerOptions {
+    pub bind_host: str
+    pub port: u16
+    /// Token passed to `SessionServer.connect` for each accepted connection.
+    pub auth_token: str
+    pub max_conns: u64
+    pub max_line_bytes: u64
+    pub backlog: i32
+}
+
+pub fn TcpServerOptions.default() -> TcpServerOptions {
+    TcpServerOptions {
+        bind_host: "127.0.0.1".clone(),
+        port: 0,
+        auth_token: "".clone(),
+        max_conns: 16,
+        max_line_bytes: freemix.protocol.MAX_LINE_BYTES,
+        backlog: 64,
+    }
+}
+
+/// Loopback-bound options with an explicit admission token. `port` stays `0`
+/// (ephemeral) and is read back via `tcp_server_port` after opening.
+pub fn TcpServerOptions.loopback(auth_token: str) -> TcpServerOptions {
+    let options = TcpServerOptions.default()
+    options.bind_host = "127.0.0.1".clone()
+    options.auth_token = auth_token.clone()
+    options
+}
+
+/// Typed setup/configuration failure for `tcp_server_open`.
+@derive(Eq, Show)
+pub enum TcpServerError {
+    InvalidOptions { detail: str }
+    InvalidBindHost { host: str }
+    Bind { detail: str }
+    Socket { detail: str }
+}
+
+pub fn TcpServerError.code(error: TcpServerError) -> str {
+    match error {
+        .InvalidOptions { .. } => "invalid_options".clone(),
+        .InvalidBindHost { .. } => "invalid_bind_host".clone(),
+        .Bind { .. } => "bind_failed".clone(),
+        .Socket { .. } => "socket_failed".clone(),
+    }
+}
+
+pub fn TcpServerError.message(error: TcpServerError) -> str {
+    match error {
+        .InvalidOptions { detail } => "invalid tcp server options: ${detail}".clone(),
+        .InvalidBindHost { host } => "invalid tcp bind host `${host}`".clone(),
+        .Bind { detail } => "tcp bind failed: ${detail}".clone(),
+        .Socket { detail } => "tcp listener setup failed: ${detail}".clone(),
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct TcpServerStats {
+    pub accepts_seen_total: u64,
+    pub accepts_total: u64,
+    pub accepts_refused_total: u64,
+    pub admission_refused_total: u64,
+    pub accept_errors_total: u64,
+    pub reads_total: u64,
+    pub bytes_in_total: u64,
+    pub lines_in_total: u64,
+    pub framing_errors_total: u64,
+    pub read_errors_total: u64,
+    pub writes_total: u64,
+    pub bytes_out_total: u64,
+    pub lines_out_total: u64,
+    pub partial_writes_total: u64,
+    pub write_would_block_total: u64,
+    pub write_errors_total: u64,
+    pub conns_closed_total: u64,
+    pub eof_closed_total: u64,
+    pub ticks_total: u64,
+    pub steps_total: u64,
+    pub active_conns: u64,
+}
+
+pub fn TcpServerStats.new() -> TcpServerStats {
+    TcpServerStats {
+        accepts_seen_total: 0,
+        accepts_total: 0,
+        accepts_refused_total: 0,
+        admission_refused_total: 0,
+        accept_errors_total: 0,
+        reads_total: 0,
+        bytes_in_total: 0,
+        lines_in_total: 0,
+        framing_errors_total: 0,
+        read_errors_total: 0,
+        writes_total: 0,
+        bytes_out_total: 0,
+        lines_out_total: 0,
+        partial_writes_total: 0,
+        write_would_block_total: 0,
+        write_errors_total: 0,
+        conns_closed_total: 0,
+        eof_closed_total: 0,
+        ticks_total: 0,
+        steps_total: 0,
+        active_conns: 0,
+    }
+}
+
+/// One accepted TCP connection paired with its `SessionServer` session.
+pub struct TcpConnection {
+    pub conn_id: u64,
+    pub fd_raw: i32,
+    pub session_id: u64,
+    pub inbound: TcpLineSplitter,
+    pub outbound: TcpOutboundBuffer,
+    pub eof: bool,
+    pub closing: bool,
+    pub session_disconnected: bool,
+    pub lines_in: u64,
+    pub lines_out: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+}
+
+/// Poll-driven TCP line-socket server. Contains raw socket integers only; all
+/// resources are closed by `tcp_server_close` (idempotent).
+pub struct TcpLineServer {
+    pub listener_raw: i32,
+    pub port: u16,
+    pub options: TcpServerOptions,
+    pub conns: Vec<TcpConnection>,
+    pub stats: TcpServerStats,
+    pub next_conn_id: u64,
+    pub closed: bool,
+}
+
+pub fn validate_tcp_server_options(options: TcpServerOptions) -> () fails { TcpServerError } {
+    if options.bind_host.len() == 0 || !freemix.server.bind_host_is_valid(options.bind_host) {
+        fail TcpServerError.InvalidBindHost { host: options.bind_host.clone() }
+    }
+    if options.max_conns == 0 {
+        fail TcpServerError.InvalidOptions { detail: "max_conns must be greater than zero".clone() }
+    }
+    if options.max_line_bytes == 0 || options.max_line_bytes > freemix.protocol.MAX_LINE_BYTES {
+        fail TcpServerError.InvalidOptions {
+            detail: "max_line_bytes must be in 1..=65536".clone(),
+        }
+    }
+    if options.backlog < 1 {
+        fail TcpServerError.InvalidOptions { detail: "backlog must be positive".clone() }
+    }
+    if options.auth_token.len() == 0 || options.auth_token.len() > 256 {
+        fail TcpServerError.InvalidOptions { detail: "auth_token must be 1..=256 bytes".clone() }
+    }
+}
+
+/// Binds and starts a nonblocking TCP listener on the configured address.
+/// Port `0` binds an ephemeral loopback port, readable via `tcp_server_port`.
+pub fn tcp_server_open(
+    options: TcpServerOptions,
+) -> TcpLineServer needs { std.sys.Net } fails { TcpServerError } {
+    validate_tcp_server_options(options.clone())?
+    let addr = match (try tcp_socket_addr(options.bind_host.clone(), options.port)) {
+        .Ok(value) => value,
+        .Err(_) => fail TcpServerError.InvalidBindHost { host: options.bind_host.clone() },
+    }
+    let listen_options = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: options.backlog,
+    }
+    let listener: std.os.Fd = match (try std.sys.Net.listen(addr, listen_options)) {
+        .Ok(value) => value,
+        .Err(error) => fail TcpServerError.Bind { detail: tcp_io_detail(error) },
+    }
+    let setup_error: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        Option.None
+    } catch {
+        error => Option.Some(error),
+    }
+    if setup_error is Option.Some(error) {
+        let detail = tcp_io_detail(error)
+        std.sys.Net.close_quiet(move listener)
+        fail TcpServerError.Socket { detail }
+    }
+    let port_result: Result<u16, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.local_port(listener)?)
+    } catch {
+        error => Result.Err(error),
+    }
+    match port_result {
+        .Err(error) => {
+            let detail = tcp_io_detail(error)
+            std.sys.Net.close_quiet(move listener)
+            fail TcpServerError.Socket { detail }
+        }
+        .Ok(port) => {
+            let listener_raw = std.os.into_raw(move listener)
+            TcpLineServer {
+                listener_raw,
+                port,
+                options: options.clone(),
+                conns: Vec.new(),
+                stats: TcpServerStats.new(),
+                next_conn_id: 0,
+                closed: false,
+            }
+        }
+    }
+}
+
+pub fn tcp_server_port(server: TcpLineServer) -> u16 {
+    server.port
+}
+
+pub fn tcp_server_is_closed(server: TcpLineServer) -> bool {
+    server.closed
+}
+
+pub fn tcp_server_active_conns(server: TcpLineServer) -> u64 {
+    server.conns.len()
+}
+
+pub fn tcp_server_stats(server: TcpLineServer) -> TcpServerStats {
+    let snapshot = server.stats
+    snapshot.active_conns = server.conns.len()
+    snapshot
+}
+
+priv struct TcpReadReport {
+    pub reads: u64
+    pub bytes: u64
+    pub lines: Vec<str>
+    pub eof: bool
+    pub framing_error: bool
+    pub read_error: bool
+    pub detail: str
+}
+
+priv fn tcp_empty_read_report() -> TcpReadReport {
+    TcpReadReport {
+        reads: 0,
+        bytes: 0,
+        lines: Vec.new(),
+        eof: false,
+        framing_error: false,
+        read_error: false,
+        detail: "".clone(),
+    }
+}
+
+priv fn tcp_conn_read_phase(
+    mut conn: TcpConnection,
+    max_reads: u64,
+) -> TcpReadReport needs { std.sys.Net } {
+    let report = tcp_empty_read_report()
+    if max_reads == 0 {
+        return report
+    }
+    if conn.fd_raw < 0 {
+        report.eof = true
+        return report
+    }
+    let budget = max_reads
+    let stop = false
+    while report.reads < budget
+        && !stop
+        && !report.eof
+        && !report.framing_error
+        && !report.read_error
+    {
+        if conn.inbound.buffered_len() >= conn.inbound.max_line_bytes {
+            let maximum = conn.inbound.max_line_bytes
+            conn.inbound.buffer.clear()
+            conn.inbound.poisoned = true
+            report.framing_error = true
+            report.detail = "inbound line exceeds ${maximum} bytes".clone()
+            stop = true
+        } else {
+            let room = conn.inbound.remaining_room()
+            let limit = if room < 4096 { room } else { 4096 }
+            let received = tcp_raw_recv(conn.fd_raw, mut conn.inbound.buffer, limit)
+            match received {
+                .Ok(count) => {
+                    if count == 0 {
+                        report.eof = true
+                        stop = true
+                    } else {
+                        report.reads += 1
+                        report.bytes += count
+                        conn.bytes_in += count
+                        let extracted: Result<Vec<str>, TcpFramingError> = try {
+                            Result.Ok(conn.inbound.extract_lines()?)
+                        } catch {
+                            error => Result.Err(error),
+                        }
+                        match extracted {
+                            .Ok(lines) => {
+                                for i in 0..lines.len() {
+                                    let line_opt = lines.get_cloned(i)
+                                    match line_opt {
+                                        .Some(line) => report.lines.push(line),
+                                        .None => (),
+                                    }
+                                }
+                            }
+                            .Err(error) => {
+                                report.framing_error = true
+                                report.detail = error.message()
+                                stop = true
+                            }
+                        }
+                    }
+                }
+                .Err(error) => {
+                    if tcp_is_would_block(error.clone()) {
+                        stop = true
+                    } else {
+                        report.read_error = true
+                        report.detail = tcp_io_detail(error)
+                        stop = true
+                    }
+                }
+            }
+        }
+    }
+    report
+}
+
+priv struct TcpWriteReport {
+    pub writes: u64
+    pub bytes: u64
+    pub partial: bool
+    pub would_block: bool
+    pub write_error: bool
+    pub detail: str
+}
+
+priv fn tcp_conn_write_phase(
+    mut conn: TcpConnection,
+    max_writes: u64,
+) -> TcpWriteReport needs { std.sys.Net } {
+    let report = TcpWriteReport {
+        writes: 0,
+        bytes: 0,
+        partial: false,
+        would_block: false,
+        write_error: false,
+        detail: "".clone(),
+    }
+    if conn.fd_raw < 0 || max_writes == 0 || conn.outbound.pending_len() == 0 {
+        return report
+    }
+    let budget = max_writes
+    let blocked = false
+    let failed = false
+    while report.writes < budget
+        && !blocked
+        && !failed
+        && conn.outbound.pending_len() > 0
+    {
+        let before = conn.outbound.pending_len()
+        let sent = tcp_raw_send_from(conn.fd_raw, conn.outbound.pending, 0)
+        match sent {
+            .Ok(count) => {
+                if count == 0 {
+                    failed = true
+                    report.write_error = true
+                    report.detail = "peer closed before accepting bytes".clone()
+                } else {
+                    report.writes += 1
+                    if count < before {
+                        report.partial = true
+                    }
+                    conn.outbound.advance(count)
+                    report.bytes += count
+                    conn.bytes_out += count
+                }
+            }
+            .Err(error) => {
+                if tcp_is_would_block(error.clone()) {
+                    blocked = true
+                    report.would_block = true
+                } else {
+                    failed = true
+                    report.write_error = true
+                    report.detail = tcp_io_detail(error)
+                }
+            }
+        }
+    }
+    report
+}
+
+/// One bounded, nonblocking poll-driven server step:
+/// 1. accepts up to `max_accepts` sockets (each admitted as a new
+///    `SessionServer` session using `options.auth_token`; excess or refused
+///    sockets are accepted and closed cleanly),
+/// 2. performs up to `max_reads` reads across connections, framing complete
+///    `\n`-terminated lines and feeding them to
+///    `SessionServer.submit_client_line`,
+/// 3. drains `SessionServer.take_outbound` into per-connection buffers and
+///    flushes them with nonblocking partial-write safe `send_from`,
+/// 4. ticks `SessionServer.tick(now_ms)` and removes closed connections,
+///    closing each raw socket descriptor once.
+pub fn tcp_server_step(
+    mut srv: TcpLineServer,
+    now_ms: u64,
+    max_accepts: u64,
+    max_reads: u64,
+) -> TcpServerStats needs { std.sys.Net, freemix.server.SessionServer } {
+    if srv.closed || srv.listener_raw < 0 {
+        return tcp_server_stats(srv)
+    }
+    srv.stats.steps_total += 1
+    let accepted: u64 = 0
+    while accepted < max_accepts {
+        let outcome = tcp_raw_accept_nonblocking(srv.listener_raw)
+        match outcome {
+            .Ok(inner) => {
+                match inner {
+                    .Some(raw) => {
+                        accepted += 1
+                        srv.stats.accepts_seen_total += 1
+                        if srv.conns.len() >= srv.options.max_conns {
+                            srv.stats.accepts_refused_total += 1
+                            tcp_close_raw(raw)
+                        } else {
+                            let admitted = try freemix.server.SessionServer.connect(
+                                srv.options.auth_token,
+                                now_ms,
+                            )
+                            match admitted {
+                                .Ok(admission) => {
+                                    srv.next_conn_id += 1
+                                    srv.stats.accepts_total += 1
+                                    srv.conns.push(TcpConnection {
+                                        conn_id: srv.next_conn_id,
+                                        fd_raw: raw,
+                                        session_id: admission.session_id,
+                                        inbound: TcpLineSplitter.with_max(srv.options.max_line_bytes),
+                                        outbound: TcpOutboundBuffer.new(),
+                                        eof: false,
+                                        closing: false,
+                                        session_disconnected: false,
+                                        lines_in: 0,
+                                        lines_out: 0,
+                                        bytes_in: 0,
+                                        bytes_out: 0,
+                                    })
+                                }
+                                .Err(_) => {
+                                    srv.stats.admission_refused_total += 1
+                                    tcp_close_raw(raw)
+                                }
+                            }
+                        }
+                    }
+                    .None => break,
+                }
+            }
+            .Err(_) => {
+                srv.stats.accept_errors_total += 1
+                break
+            }
+        }
+    }
+    let reads_left: u64 = max_reads
+    let kept: Vec<TcpConnection> = Vec.with_capacity(srv.conns.len())
+    while srv.conns.len() > 0 {
+        let removed = srv.conns.try_remove(0)
+        let conn = match removed {
+            .Some(value) => value,
+            .None => break,
+        }
+        let read_report = if conn.closing || reads_left == 0 || conn.fd_raw < 0 {
+            tcp_empty_read_report()
+        } else {
+            let report = tcp_conn_read_phase(mut conn, reads_left)
+            reads_left -= report.reads
+            report
+        }
+        srv.stats.reads_total += read_report.reads
+        srv.stats.bytes_in_total += read_report.bytes
+        for i in 0..read_report.lines.len() {
+            let line_opt = read_report.lines.get_cloned(i)
+            match line_opt {
+                .Some(line) => {
+                    srv.stats.lines_in_total += 1
+                    conn.lines_in += 1
+                    let submit = freemix.server.SessionServer.submit_client_line(
+                        conn.session_id,
+                        line,
+                        now_ms,
+                    )
+                    match submit.outcome {
+                        .UnknownSession => {
+                            conn.closing = true
+                            conn.session_disconnected = true
+                        }
+                        _ => (),
+                    }
+                }
+                .None => (),
+            }
+        }
+        if read_report.framing_error {
+            srv.stats.framing_errors_total += 1
+        }
+        if read_report.read_error {
+            srv.stats.read_errors_total += 1
+        }
+        if !conn.session_disconnected {
+            let batch = freemix.server.SessionServer.take_outbound(conn.session_id)
+            for i in 0..batch.lines.len() {
+                let line_opt = batch.lines.get_cloned(i)
+                match line_opt {
+                    .Some(line) => {
+                        conn.lines_out += 1
+                        srv.stats.lines_out_total += 1
+                        conn.outbound.push_line(line)
+                    }
+                    .None => (),
+                }
+            }
+            if batch.closed || (batch.state is .Closed) {
+                conn.closing = true
+                conn.session_disconnected = true
+            }
+        }
+        if read_report.eof && !conn.session_disconnected {
+            let _ = freemix.server.SessionServer.disconnect(
+                conn.session_id,
+                freemix.server.CloseReason.ClientDisconnect,
+            )
+            conn.session_disconnected = true
+            conn.closing = true
+            srv.stats.eof_closed_total += 1
+        }
+        if (read_report.framing_error || read_report.read_error) && !conn.session_disconnected {
+            let reason = if read_report.framing_error {
+                freemix.server.CloseReason.ProtocolErrors
+            } else {
+                freemix.server.CloseReason.ClientDisconnect
+            }
+            let _ = freemix.server.SessionServer.disconnect(conn.session_id, reason)
+            conn.session_disconnected = true
+            conn.closing = true
+        }
+        if read_report.framing_error || read_report.read_error {
+            conn.closing = true
+        }
+        let write_report = tcp_conn_write_phase(mut conn, 32)
+        srv.stats.writes_total += write_report.writes
+        srv.stats.bytes_out_total += write_report.bytes
+        if write_report.partial {
+            srv.stats.partial_writes_total += 1
+        }
+        if write_report.would_block {
+            srv.stats.write_would_block_total += 1
+        }
+        if write_report.write_error {
+            srv.stats.write_errors_total += 1
+            conn.closing = true
+            if !conn.session_disconnected {
+                let _ = freemix.server.SessionServer.disconnect(
+                    conn.session_id,
+                    freemix.server.CloseReason.ClientDisconnect,
+                )
+                conn.session_disconnected = true
+            }
+        }
+        let close_now = read_report.framing_error
+            || read_report.read_error
+            || write_report.write_error
+            || (conn.closing && conn.outbound.pending_len() == 0)
+        if close_now {
+            if !conn.session_disconnected {
+                let _ = freemix.server.SessionServer.disconnect(
+                    conn.session_id,
+                    freemix.server.CloseReason.ClientDisconnect,
+                )
+            }
+            if conn.fd_raw >= 0 {
+                tcp_close_raw(conn.fd_raw)
+            }
+            srv.stats.conns_closed_total += 1
+        } else {
+            kept.push(conn)
+        }
+    }
+    srv.conns = kept
+    let _ = freemix.server.SessionServer.tick(now_ms)
+    srv.stats.ticks_total += 1
+    tcp_server_stats(srv)
+}
+
+/// Closes the listener and every live connection, disconnecting all sessions
+/// with `ServerShutdown`. Idempotent: a second call is a safe no-op.
+pub fn tcp_server_close(
+    mut srv: TcpLineServer,
+) needs { std.sys.Net, freemix.server.SessionServer } {
+    if srv.listener_raw >= 0 {
+        tcp_close_raw(srv.listener_raw)
+        srv.listener_raw = -1
+    }
+    while srv.conns.len() > 0 {
+        let removed = srv.conns.try_remove(0)
+        match removed {
+            .Some(conn) => {
+                if !conn.session_disconnected {
+                    let _ = freemix.server.SessionServer.disconnect(
+                        conn.session_id,
+                        freemix.server.CloseReason.ServerShutdown,
+                    )
+                }
+                if conn.fd_raw >= 0 {
+                    tcp_close_raw(conn.fd_raw)
+                }
+                srv.stats.conns_closed_total += 1
+            }
+            .None => break,
+        }
+    }
+    srv.closed = true
+}

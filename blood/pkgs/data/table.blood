@@ -1,0 +1,169 @@
+namespace freemix.data
+
+@derive(Eq, Show)
+pub enum TableError {
+    DuplicateHeader(str)
+    EmptyHeader { column: u64 }
+    RowWidth { row: u64, expected: u64, actual: u64 }
+}
+
+pub fn TableError.message(e: TableError) -> str {
+    match e {
+        .DuplicateHeader(name) => "duplicate header `${name}`"
+        .EmptyHeader { column } => "header ${column} is empty"
+        .RowWidth { row, expected, actual } => "row ${row} has ${actual} cells; expected ${expected}"
+    }
+}
+
+/// A typed tabular value: ordered column names plus equally wide rows.
+@derive(Eq, Show)
+pub struct DataTable {
+    pub headers: Vec<str>
+    pub rows: Vec<Vec<DataValue>>
+}
+
+pub fn DataTable.empty() -> DataTable {
+    DataTable { headers: [], rows: [] }
+}
+
+pub fn DataTable.new(move headers: Vec<str>, move rows: Vec<Vec<DataValue>>) -> DataTable fails { TableError } {
+    let seen: Map<str, bool> = Map.new()
+    let i: u64 = 0u64
+    for header in headers {
+        if header.len() == 0u64 { fail TableError.EmptyHeader { column: i } }
+        if seen.contains_str(header) { fail TableError.DuplicateHeader(header.clone()) }
+        seen.insert(header.clone(), true)
+        i += 1u64
+    }
+    let expected = headers.len()
+    let r: u64 = 0u64
+    for row in rows {
+        if row.len() != expected {
+            fail TableError.RowWidth { row: r, expected, actual: row.len() }
+        }
+        r += 1u64
+    }
+    DataTable { headers, rows }
+}
+
+pub fn DataTable.row_count(t: DataTable) -> u64 {
+    t.rows.len()
+}
+
+pub fn DataTable.column_count(t: DataTable) -> u64 {
+    t.headers.len()
+}
+
+pub fn DataTable.is_empty(t: DataTable) -> bool {
+    t.rows.len() == 0u64
+}
+
+pub fn DataTable.column_index(t: DataTable, name: str) -> Option<u64> {
+    raw_column_index(t.headers.clone(), name.clone())
+}
+
+pub fn DataTable.has_column(t: DataTable, name: str) -> bool {
+    match raw_column_index(t.headers.clone(), name) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+pub fn DataTable.cell(t: DataTable, row: u64, column: u64) -> Option<DataValue> {
+    if row >= t.rows.len() { return .None }
+    if column >= t.rows[row].len() { return .None }
+    .Some(t.rows[row][column].clone())
+}
+
+pub fn DataTable.cell_by_name(t: DataTable, row: u64, name: str) -> Option<DataValue> {
+    match DataTable.column_index(t.clone(), name) {
+        .Some(column) => DataTable.cell(t, row, column)
+        .None => .None
+    }
+}
+
+pub fn DataTable.row_object(t: DataTable, row: u64) -> Option<DataValue> {
+    if row >= t.rows.len() { return .None }
+    let fields: Map<str, DataValue> = Map.new()
+    let i: u64 = 0u64
+    while i < t.headers.len() && i < t.rows[row].len() {
+        fields.insert(t.headers[i].clone(), t.rows[row][i].clone())
+        i += 1u64
+    }
+    .Some(.Object(fields))
+}
+
+pub fn DataTable.column_values(t: DataTable, column: u64) -> Vec<DataValue> {
+    let values: Vec<DataValue> = []
+    for row in t.rows {
+        if column < row.len() { values.push(row[column].clone()) }
+    }
+    values
+}
+
+pub fn DataTable.to_data_value(t: DataTable) -> DataValue {
+    let out: Vec<DataValue> = []
+    let r: u64 = 0u64
+    while r < t.rows.len() {
+        match DataTable.row_object(t.clone(), r) {
+            .Some(obj) => out.push(obj)
+            .None => {}
+        }
+        r += 1u64
+    }
+    .List(out)
+}
+
+pub fn table_from_objects(rows: Vec<DataValue>) -> DataTable fails { TableError } {
+    let headers: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for value in rows {
+        match value {
+            .Object(fields) => {
+                for key in fields.keys_view() {
+                    if !seen.contains_str(key) {
+                        seen.insert(key.clone(), true)
+                        headers.push(key.clone())
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Deterministic column order regardless of Map iteration order.
+    let hi: u64 = 1u64
+    while hi < headers.len() {
+        let key = headers[hi].clone()
+        let hj = hi
+        while hj > 0u64 {
+            match std.text.cmp(headers[hj - 1u64].clone(), key.clone()) {
+                .Greater => {
+                    headers[hj] = headers[hj - 1u64].clone()
+                    hj -= 1u64
+                }
+                _ => break
+            }
+        }
+        headers[hj] = key
+        hi += 1u64
+    }
+    let out_rows: Vec<Vec<DataValue>> = []
+    for value in rows {
+        let cells: Vec<DataValue> = []
+        match value {
+            .Object(fields) => {
+                for header in headers {
+                    match fields.lookup_str(header) {
+                        .Some(v) => cells.push(v)
+                        .None => cells.push(.Null)
+                    }
+                }
+            }
+            _ => {
+                for _ in headers { cells.push(.Null) }
+            }
+        }
+        out_rows.push(cells)
+    }
+    DataTable.new(headers, out_rows)?
+}

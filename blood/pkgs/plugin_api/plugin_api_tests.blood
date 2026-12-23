@@ -1,0 +1,1386 @@
+namespace freemix.plugin_api
+
+priv fn pid(text: str) -> PluginId { PluginId.new(text) }
+priv fn cid(text: str) -> CapabilityId { CapabilityId.new(text) }
+priv fn lim() -> ProtocolLimits { ProtocolLimits.default_limits() }
+
+priv fn empty_bytes() -> Vec<u8> { Vec.new() }
+
+priv fn f32_abs(x: f32) -> f32 { if x < 0.0 { -x } else { x } }
+
+priv fn parse_error_text(text: str) -> Option<CatalogError> {
+    try {
+        let _ = parse_manifest(text)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+priv fn grant_status(
+    capability: GrantCapability,
+    permissions: u32,
+    resource: str,
+) -> Option<ApiStatus> {
+    try {
+        let _ = CapabilityGrant.new(capability, permissions, resource)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+priv fn test_manifest() -> PluginManifest {
+    PluginManifest.new(pid("dev.mixer"), ApiVersion.new(1, 2), StateVersion.new(3))
+}
+
+priv fn snapshot_for(plugin: str, data: Vec<u8>) -> StateSnapshot fails { ExchangeError } {
+    StateSnapshot.new(pid(plugin), StateVersion.new(3), data, lim())?
+}
+
+test "status codes, bounded values, and handle lifecycle" {
+    assert ApiStatus.as_u32(.Ok) == 0
+    assert ApiStatus.as_u32(.InvalidArgument) == 1
+    assert ApiStatus.as_u32(.AbiIncompatible) == 2
+    assert ApiStatus.as_u32(.ManifestInvalid) == 3
+    assert ApiStatus.as_u32(.LimitExceeded) == 4
+    assert ApiStatus.as_u32(.PermissionDenied) == 5
+    assert ApiStatus.as_u32(.InvalidHandle) == 6
+    assert ApiStatus.as_u32(.HandleBorrowed) == 7
+    assert ApiStatus.as_u32(.HandleReleased) == 8
+    assert ApiStatus.as_u32(.NotSupported) == 9
+    assert ApiStatus.as_u32(.Internal) == 10
+    let i: u32 = 0
+    while i <= 10 {
+        let status = ApiStatus.from_u32(i) ?? ApiStatus.Internal
+        assert ApiStatus.as_u32(status) == i
+        i += 1
+    }
+    assert ApiStatus.from_u32(11) is .None
+    assert ApiStatus.is_ok(.Ok)
+
+    let small = ApiMessage.new("ok")?
+    assert small.as_str() == "ok"
+    let exact = ApiMessage.new(std.text.repeat("x", 1024))?
+    assert exact.as_str().len() == 1024
+    let big = std.text.repeat("x", 1025)
+    let over = try { let _ = ApiMessage.new(big)?; false } catch {
+        ApiStatus.LimitExceeded => true
+        _ => false
+    }
+    assert over
+    let record = ApiErrorRecord.new(.PermissionDenied, "denied")?
+    assert record.code == .PermissionDenied
+
+    let abi = AbiVersion.new(1, 2, 0)
+    assert abi.major == 1 && abi.minor == 2 && abi.patch == 0
+    assert !PluginId128.is_valid(PluginId128.invalid())
+    let owner = PluginId128.new(1, 10)
+    let borrower = PluginId128.new(2, 20)
+    assert PluginId128.is_valid(owner)
+    assert !HandleId.is_valid(HandleId.invalid())
+    let handle_id = HandleId.new(9)
+    assert HandleId.as_u64(handle_id) == 9
+    assert CommandId.is_valid(CommandId.new(4))
+    assert !CommandId.is_valid(CommandId.invalid())
+
+    let bad_handle = try {
+        let _ = HandleRecord.owned(HandleId.invalid(), 42, owner)?
+        false
+    } catch {
+        ApiStatus.InvalidHandle => true
+        _ => false
+    }
+    assert bad_handle
+    let zero_resource = try {
+        let _ = HandleRecord.owned(handle_id, 0, owner)?
+        false
+    } catch {
+        ApiStatus.InvalidHandle => true
+        _ => false
+    }
+    assert zero_resource
+    let handle = HandleRecord.owned(handle_id, 42, owner)?
+    let borrowed = HandleRecord.borrow_to(handle.clone(), owner, borrower)?
+    HandleRecord.validate_use(borrowed.clone(), borrower)?
+    let borrowed_release = try {
+        let borrowed_copy = borrowed.clone()
+        HandleRecord.release(mut borrowed_copy, borrower)?
+        false
+    } catch {
+        ApiStatus.HandleBorrowed => true
+        _ => false
+    }
+    assert borrowed_release
+    let wrong_caller = try {
+        let handle_copy = handle.clone()
+        HandleRecord.release(mut handle_copy, borrower)?
+        false
+    } catch {
+        ApiStatus.InvalidHandle => true
+        _ => false
+    }
+    assert wrong_caller
+    HandleRecord.release(mut handle, owner)?
+    let released_use = try {
+        HandleRecord.validate_use(handle, owner)?
+        false
+    } catch {
+        ApiStatus.HandleReleased => true
+        _ => false
+    }
+    assert released_use
+    let released_again = try {
+        HandleRecord.release(mut handle, owner)?
+        false
+    } catch {
+        ApiStatus.HandleReleased => true
+        _ => false
+    }
+    assert released_again
+
+    assert ApiValueKind.as_u32(.String) == 5
+    assert ApiValueKind.from_u32(7) == .Some(.Handle)
+    assert ApiValueKind.from_u32(8) is .None
+    let v_null = ApiValue.null()
+    ApiValue.validate(v_null)?
+    ApiValue.validate(ApiValue.boolean(true))?
+    assert ApiValue.boolean(false).scalar == 0
+    let v_signed = ApiValue.signed(-5)
+    assert v_signed.scalar == (-5i64).to_u64()
+    let v_text = ApiValue.text_value("hello")?
+    assert v_text.as_text()? == "hello"
+    let v_bytes = ApiValue.byte_value([1, 2, 3])?
+    assert v_bytes.data.len() == 3
+    let oversized_bytes: Vec<u8> = Vec.new()
+    let b_i: u64 = 0
+    while b_i < 1025 {
+        oversized_bytes.push(0u8)
+        b_i += 1
+    }
+    let byte_over = try {
+        let _ = ApiValue.byte_value(oversized_bytes.view_of())?
+        false
+    } catch {
+        ApiStatus.LimitExceeded => true
+        _ => false
+    }
+    assert byte_over
+    let bad_handle_value = try {
+        let _ = ApiValue.handle_value(HandleId.invalid())?
+        false
+    } catch {
+        ApiStatus.InvalidHandle => true
+        _ => false
+    }
+    assert bad_handle_value
+    let bad_flags_value = ApiValue { kind: .Null, flags: 1, scalar: 0, data: Vec.new() }
+    let flag_rejected = try {
+        ApiValue.validate(bad_flags_value)?
+        false
+    } catch {
+        ApiStatus.InvalidArgument => true
+        _ => false
+    }
+    assert flag_rejected
+    let bad_bool = ApiValue { kind: .Bool, flags: 0, scalar: 2, data: Vec.new() }
+    let bool_rejected = try {
+        ApiValue.validate(bad_bool)?
+        false
+    } catch {
+        ApiStatus.InvalidArgument => true
+        _ => false
+    }
+    assert bool_rejected
+    let bad_string = ApiValue { kind: .String, flags: 0, scalar: 0, data: [255u8].to_vec() }
+    let string_rejected = try {
+        ApiValue.validate(bad_string)?
+        false
+    } catch {
+        ApiStatus.InvalidArgument => true
+        _ => false
+    }
+    assert string_rejected
+
+    let command = ApiCommandRecord.new(CommandId.new(7), 99)?
+    let i: u64 = 0
+    while i < 8 {
+        command.push_argument(ApiValue.unsigned(i))?
+        i += 1
+    }
+    let ninth = try {
+        command.push_argument(ApiValue.null())?
+        false
+    } catch {
+        ApiStatus.LimitExceeded => true
+        _ => false
+    }
+    assert ninth
+    ApiCommandRecord.validate(command)?
+    command.flags = 1
+    let bad_flags = try {
+        ApiCommandRecord.validate(command)?
+        false
+    } catch {
+        ApiStatus.InvalidArgument => true
+        _ => false
+    }
+    assert bad_flags
+    let bad_command = try {
+        let _ = ApiCommandRecord.new(CommandId.invalid(), 1)?
+        false
+    } catch {
+        ApiStatus.InvalidArgument => true
+        _ => false
+    }
+    assert bad_command
+}
+
+test "granular grants validate, default-deny, and never widen exactly" {
+    assert grant_status(.Filesystem, FILESYSTEM_READ, "/media") is .None
+    assert grant_status(.Filesystem, 0, "/media") == .Some(.InvalidArgument)
+    assert grant_status(.Filesystem, 8, "/media") == .Some(.InvalidArgument)
+    assert grant_status(.Filesystem, FILESYSTEM_READ, "") == .Some(.InvalidArgument)
+    assert grant_status(.Filesystem, FILESYSTEM_READ, "media") == .Some(.InvalidArgument)
+    assert grant_status(.Filesystem, FILESYSTEM_READ, "/media/../etc") == .Some(.InvalidArgument)
+    assert grant_status(.Filesystem, FILESYSTEM_READ, "/media/*") == .Some(.InvalidArgument)
+    assert grant_status(.Clock, CLOCK_MONOTONIC, "") is .None
+    assert grant_status(.Clock, CLOCK_MONOTONIC, "clock") == .Some(.InvalidArgument)
+    assert grant_status(.Network, NETWORK_CONNECT, "api.example.test:443") is .None
+    assert grant_status(.Network, NETWORK_CONNECT, "api.example.test") == .Some(.InvalidArgument)
+    assert grant_status(.Network, NETWORK_CONNECT, "api.example.test:x") == .Some(.InvalidArgument)
+    assert grant_status(.Inputs, INPUTS_READ, "device.camera") is .None
+    assert grant_status(.Audio, AUDIO_CAPTURE | AUDIO_PLAYBACK, "default") is .None
+    assert grant_status(.Audio, 8, "default") == .Some(.InvalidArgument)
+    assert grant_status(.Outputs, OUTPUTS_OPEN, "monitor.1") is .None
+    assert grant_status(.Memory, MEMORY_ALLOCATE | MEMORY_MAP, "domain.vram") is .None
+    assert grant_status(.Process, PROCESS_SPAWN | PROCESS_ISOLATE, "child.1") is .None
+    assert grant_status(.PluginHost, PLUGIN_LOAD | PLUGIN_CALL, "plugin.*") == .Some(.InvalidArgument)
+    let too_long = std.text.repeat("a", 257)
+    assert grant_status(.Inputs, INPUTS_READ, too_long) == .Some(.InvalidArgument)
+
+    let request = CapabilityGrant.new(.Filesystem, FILESYSTEM_READ, "/media")?
+    let empty = GrantSet.empty()
+    assert !GrantSet.allows(empty, request.clone())
+    let set = GrantSet.empty()
+    GrantSet.push(mut set, CapabilityGrant.new(.Filesystem, FILESYSTEM_READ | FILESYSTEM_WRITE, "/media")?)?
+    assert GrantSet.allows(set, request.clone())
+    assert GrantSet.allows(
+        set,
+        CapabilityGrant.new(.Filesystem, FILESYSTEM_WRITE, "/media")?,
+    )
+    assert !GrantSet.allows(
+        set,
+        CapabilityGrant.new(.Filesystem, FILESYSTEM_READ | FILESYSTEM_CREATE, "/media")?,
+    )
+    assert !GrantSet.allows(
+        set,
+        CapabilityGrant.new(.Filesystem, FILESYSTEM_READ, "/media/sub")?,
+    )
+    assert !GrantSet.allows(
+        set,
+        CapabilityGrant.new(.Network, NETWORK_CONNECT, "api.example.test:443")?,
+    )
+    let dup = try {
+        GrantSet.push(mut set, CapabilityGrant.new(.Filesystem, FILESYSTEM_CREATE, "/media")?)?
+        false
+    } catch {
+        ApiStatus.InvalidArgument => true
+        _ => false
+    }
+    assert dup
+    assert GrantSet.len(set) == 1
+    let many = GrantSet.empty()
+    let i: u64 = 0
+    while i < 32 {
+        GrantSet.push(
+            mut many,
+            CapabilityGrant.new(.Inputs, INPUTS_READ, "device.dev${i}")?,
+        )?
+        i += 1
+    }
+    let over = try {
+        GrantSet.push(mut many, CapabilityGrant.new(.Inputs, INPUTS_READ, "device.dev32")?)?
+        false
+    } catch {
+        ApiStatus.LimitExceeded => true
+        _ => false
+    }
+    assert over
+    assert !CapabilityGrant.allows(
+        CapabilityGrant { capability: .Filesystem, permissions: 0, resource: "/media".clone() },
+        request,
+    )
+}
+
+test "permission policy overrides allow with explicit deny and defaults deny" {
+    let policy = PermissionPolicy.new()
+    PermissionPolicy.add_rule(
+        mut policy,
+        PolicyRule.new(.Filesystem, FILESYSTEM_READ | FILESYSTEM_WRITE, "/media/*", .Allow)?,
+    )?
+    PermissionPolicy.add_rule(
+        mut policy,
+        PolicyRule.new(.Filesystem, FILESYSTEM_WRITE, "/media/private/*", .Deny)?,
+    )?
+    PermissionPolicy.add_rule(
+        mut policy,
+        PolicyRule.new(.Network, NETWORK_CONNECT, "*.example.test:443", .Allow)?,
+    )?
+    PermissionPolicy.add_rule(
+        mut policy,
+        PolicyRule.new(.Inputs, INPUTS_READ, "device.*", .Allow)?,
+    )?
+    PermissionPolicy.add_rule(
+        mut policy,
+        PolicyRule.new(.Inputs, INPUTS_READ, "device.camera", .Deny)?,
+    )?
+    PermissionPolicy.add_rule(
+        mut policy,
+        PolicyRule.new(.Clock, CLOCK_MONOTONIC, "", .Allow)?,
+    )?
+
+    let read_media = PermissionPolicy.evaluate(
+        policy,
+        CapabilityGrant.new(.Filesystem, FILESYSTEM_READ, "/media/clip.mov")?,
+    )
+    assert read_media.allowed && read_media.reason is .Allow
+
+    let write_nested = PermissionPolicy.evaluate(
+        policy,
+        CapabilityGrant.new(.Filesystem, FILESYSTEM_WRITE, "/media/a/b/c.wav")?,
+    )
+    assert write_nested.allowed
+
+    let outside = PermissionPolicy.evaluate(
+        policy,
+        CapabilityGrant.new(.Filesystem, FILESYSTEM_READ, "/private/clip.mov")?,
+    )
+    assert !outside.allowed && outside.reason is .DefaultDeny
+
+    let create = PermissionPolicy.evaluate(
+        policy,
+        CapabilityGrant.new(.Filesystem, FILESYSTEM_CREATE, "/media/clip.mov")?,
+    )
+    assert !create.allowed && create.reason is .DefaultDeny
+
+    let private_read = PermissionPolicy.evaluate(
+        policy,
+        CapabilityGrant.new(.Filesystem, FILESYSTEM_READ, "/media/private/x")?,
+    )
+    assert private_read.allowed
+
+    let private_write = PermissionPolicy.evaluate(
+        policy,
+        CapabilityGrant.new(.Filesystem, FILESYSTEM_WRITE, "/media/private/x")?,
+    )
+    assert !private_write.allowed
+    assert private_write.reason is .ExplicitDeny
+    assert private_write.denied_permissions == FILESYSTEM_WRITE
+
+    let private_mixed = PermissionPolicy.evaluate(
+        policy,
+        CapabilityGrant.new(.Filesystem, FILESYSTEM_READ | FILESYSTEM_WRITE, "/media/private/x")?,
+    )
+    assert !private_mixed.allowed
+    assert private_mixed.reason is .ExplicitDeny
+    assert private_mixed.effective_permissions == FILESYSTEM_READ
+    assert private_mixed.denied_permissions == FILESYSTEM_WRITE
+
+    let net_ok = PermissionPolicy.evaluate(
+        policy,
+        CapabilityGrant.new(.Network, NETWORK_CONNECT, "api.example.test:443")?,
+    )
+    assert net_ok.allowed
+    let net_wrong_port = PermissionPolicy.evaluate(
+        policy,
+        CapabilityGrant.new(.Network, NETWORK_CONNECT, "api.example.test:8443")?,
+    )
+    assert !net_wrong_port.allowed && net_wrong_port.reason is .DefaultDeny
+    let net_suffix_trick = PermissionPolicy.evaluate(
+        policy,
+        CapabilityGrant.new(.Network, NETWORK_CONNECT, "badexample.test:443")?,
+    )
+    assert !net_suffix_trick.allowed
+    let net_listen = PermissionPolicy.evaluate(
+        policy,
+        CapabilityGrant.new(.Network, NETWORK_LISTEN, "api.example.test:443")?,
+    )
+    assert !net_listen.allowed
+
+    let input_ok = PermissionPolicy.evaluate(
+        policy,
+        CapabilityGrant.new(.Inputs, INPUTS_READ, "device.mic")?,
+    )
+    assert input_ok.allowed
+    let input_denied = PermissionPolicy.evaluate(
+        policy,
+        CapabilityGrant.new(.Inputs, INPUTS_READ, "device.camera")?,
+    )
+    assert !input_denied.allowed && input_denied.reason is .ExplicitDeny
+    let input_other_bits = PermissionPolicy.evaluate(
+        policy,
+        CapabilityGrant.new(.Inputs, INPUTS_CONTROL, "device.mic")?,
+    )
+    assert !input_other_bits.allowed && input_other_bits.reason is .DefaultDeny
+
+    let clock = PermissionPolicy.evaluate(
+        policy,
+        CapabilityGrant.new(.Clock, CLOCK_MONOTONIC, "")?,
+    )
+    assert clock.allowed
+
+    let invalid_request = PermissionPolicy.evaluate(
+        policy,
+        CapabilityGrant { capability: .Filesystem, permissions: 0, resource: "/media/x".clone() },
+    )
+    assert !invalid_request.allowed && invalid_request.reason is .InvalidRequest
+
+    assert grant_status(.Network, NETWORK_CONNECT, "*:443") == .Some(.InvalidArgument)
+    assert grant_status(.Network, NETWORK_CONNECT, "*.example.test:*") == .Some(.InvalidArgument)
+    assert grant_status(.Network, NETWORK_CONNECT, "host..name:443") == .Some(.InvalidArgument)
+    assert grant_status(.Filesystem, FILESYSTEM_READ, "/media//x") == .Some(.InvalidArgument)
+    let bad_rule = try {
+        let _ = PolicyRule.new(.Network, NETWORK_CONNECT, "*:443", .Allow)?
+        false
+    } catch {
+        ApiStatus.InvalidArgument => true
+        _ => false
+    }
+    assert bad_rule
+    let rules_policy = PermissionPolicy.new()
+    let rule_i: u64 = 0
+    while rule_i < MAX_POLICY_RULES {
+        PermissionPolicy.add_rule(
+            mut rules_policy,
+            PolicyRule.new(.Clock, CLOCK_MONOTONIC, "", .Allow)?,
+        )?
+        rule_i += 1
+    }
+    let rule_over = try {
+        PermissionPolicy.add_rule(
+            mut rules_policy,
+            PolicyRule.new(.Clock, CLOCK_MONOTONIC, "", .Allow)?,
+        )?
+        false
+    } catch {
+        ApiStatus.LimitExceeded => true
+        _ => false
+    }
+    assert rule_over
+}
+
+test "permission manifest enforces exact ABI, grants, and policy" {
+    let manifest = PermissionManifest.new(
+        PluginId128.new(10, 20),
+        AbiVersion.new(1, 0, 0),
+        AbiVersion.new(1, 2, 0),
+        "mixer",
+    )?
+    let media = CapabilityGrant.new(.Filesystem, FILESYSTEM_READ | FILESYSTEM_WRITE, "/media")?
+    GrantSet.push(mut manifest.requested_capabilities, media.clone())?
+    PermissionManifest.validate(manifest)?
+    let wrong_abi = try {
+        PermissionManifest.validate_current(
+            manifest,
+            AbiVersion.new(1, 3, 0),
+            GrantSet.empty(),
+        )?
+        false
+    } catch {
+        ApiStatus.AbiIncompatible => true
+        _ => false
+    }
+    assert wrong_abi
+    let no_grant = try {
+        PermissionManifest.validate_current(manifest, AbiVersion.new(1, 2, 0), GrantSet.empty())?
+        false
+    } catch {
+        ApiStatus.PermissionDenied => true
+        _ => false
+    }
+    assert no_grant
+    let grants = GrantSet.empty()
+    GrantSet.push(mut grants, CapabilityGrant.new(.Filesystem, FILESYSTEM_READ, "/media")?)?
+    let read_only = try {
+        PermissionManifest.validate_current(manifest, AbiVersion.new(1, 2, 0), grants)?
+        false
+    } catch {
+        ApiStatus.PermissionDenied => true
+        _ => false
+    }
+    assert read_only
+    let full_grants = GrantSet.empty()
+    GrantSet.push(
+        mut full_grants,
+        CapabilityGrant.new(.Filesystem, FILESYSTEM_READ | FILESYSTEM_WRITE, "/media")?,
+    )?
+    PermissionManifest.validate_current(manifest, AbiVersion.new(1, 2, 0), full_grants)?
+
+    let policy = PermissionPolicy.new()
+    PermissionPolicy.add_rule(
+        mut policy,
+        PolicyRule.new(.Filesystem, FILESYSTEM_READ | FILESYSTEM_WRITE, "/media/*", .Allow)?,
+    )?
+    PermissionManifest.validate_with_policy(manifest, AbiVersion.new(1, 2, 0), policy)?
+    let denied_policy = PermissionPolicy.new()
+    PermissionPolicy.add_rule(
+        mut denied_policy,
+        PolicyRule.new(.Filesystem, FILESYSTEM_READ | FILESYSTEM_WRITE, "/media/*", .Allow)?,
+    )?
+    PermissionPolicy.add_rule(
+        mut denied_policy,
+        PolicyRule.new(.Filesystem, FILESYSTEM_WRITE, "/media/*", .Deny)?,
+    )?
+    let policy_denied = try {
+        PermissionManifest.validate_with_policy(manifest, AbiVersion.new(1, 2, 0), denied_policy)?
+        false
+    } catch {
+        ApiStatus.PermissionDenied => true
+        _ => false
+    }
+    assert policy_denied
+    let bad_manifest = PermissionManifest.new(
+        PluginId128.invalid(),
+        AbiVersion.new(1, 0, 0),
+        AbiVersion.new(1, 2, 0),
+        "bad",
+    )?
+    let invalid_manifest = try {
+        PermissionManifest.validate(bad_manifest)?
+        false
+    } catch {
+        ApiStatus.ManifestInvalid => true
+        _ => false
+    }
+    assert invalid_manifest
+    let unnamed = PermissionManifest.new(
+        PluginId128.new(1, 1),
+        AbiVersion.new(1, 0, 0),
+        AbiVersion.new(1, 2, 0),
+        "",
+    )?
+    let empty_name = try {
+        PermissionManifest.validate(unnamed)?
+        false
+    } catch {
+        ApiStatus.ManifestInvalid => true
+        _ => false
+    }
+    assert empty_name
+}
+
+test "catalog manifest parsing and resilient entry scanning" {
+    let plugin = parse_manifest(
+        "# comment\nid=com.example.eq\nname=Example EQ\napi_major=2\napi_minor=1\nstate_version=7\ncapability=audio.process\ncapability=ui.panel\n",
+    )?
+    assert plugin.manifest.id.text == "com.example.eq"
+    assert plugin.name == "Example EQ"
+    assert plugin.manifest.api_version == ApiVersion.new(2, 1)
+    assert plugin.manifest.state_version == StateVersion.new(7)
+    assert plugin.manifest.requested_capabilities.len() == 2
+    assert plugin.manifest.requested_capabilities[0].text == "audio.process"
+    assert InstalledPlugin.id(plugin).text == "com.example.eq"
+    let minimal = parse_manifest("id=plain\n")?
+    assert minimal.name == "plain"
+    assert minimal.manifest.api_version == ApiVersion.new(0, 0)
+    assert minimal.manifest.state_version.get() == 0
+
+    assert parse_error_text("name=No id\n") is .Some(.MissingField(_))
+    assert parse_error_text("id=a\nid=b\n") is .Some(.DuplicateField(_))
+    assert parse_error_text("id=two words\n") is .Some(.InvalidField(_))
+    assert parse_error_text("id=a\napi_major=x\n") is .Some(.InvalidField(_))
+    assert parse_error_text("id=a\nunknown=1\n") is .Some(.InvalidField(_))
+    assert parse_error_text("id=a\nbroken\n") is .Some(.Syntax(_))
+    assert parse_error_text("id=a\ncapability=bad cap\n") is .Some(.InvalidField(_))
+    let big_name = std.text.repeat("n", 129)
+    assert parse_error_text("id=a\nname=${big_name}\n") is .Some(.InvalidField(_))
+    let many_lines: Vec<str> = Vec.new()
+    many_lines.push("id=many".clone())
+    let cap_i: u64 = 0
+    while cap_i < 33 {
+        many_lines.push("capability=audio.cap${cap_i}".clone())
+        cap_i += 1
+    }
+    let many_text = std.text.join(many_lines, "\n")
+    assert parse_error_text(many_text) is .Some(.TooManyCapabilities)
+
+    let entries: Vec<(str, str)> = Vec.new()
+    entries.push(("zz-dup".clone(), "id=com.example.eq\n".clone()))
+    entries.push(("first".clone(), "id=com.example.eq\nname=Example EQ\napi_major=1\napi_minor=2\n".clone()))
+    entries.push(("second".clone(), "id=com.example.clip\n".clone()))
+    entries.push(("broken".clone(), "id=two words\n".clone()))
+    entries.push(("huge".clone(), std.text.repeat("#", 5000)))
+    let catalog = scan_entries(entries)
+    assert PluginCatalog.error(catalog) is .None
+    assert PluginCatalog.identifiers(catalog) == ["com.example.clip", "com.example.eq"]
+    let eq = PluginCatalog.plugin(catalog, "com.example.eq") ?? parse_manifest("id=placeholder")?
+    assert eq.name == "Example EQ"
+    assert PluginCatalog.plugin(catalog, "com.example.missing") is .None
+    assert PluginCatalog.skipped(catalog).len() == 3
+    let empty = scan_entries([])
+    assert PluginCatalog.is_empty(empty)
+    assert PluginCatalog.len(empty) == 0
+}
+
+test "ordered chain bounds latency, unique slots, and parameter state" {
+    let slot = PluginSlot.new(pid("com.example.trim"))
+    assert !PluginSlot.is_bypassed(slot)
+    assert PluginSlot.latency_frames(slot) == 0
+    PluginSlot.set_bypassed(mut slot, true)
+    assert PluginSlot.is_bypassed(slot)
+    PluginSlot.set_latency(mut slot, 60_000)?
+    assert PluginSlot.latency_frames(slot) == 60_000
+    let latency_over = try {
+        PluginSlot.set_latency(mut slot, 60_001)?
+        false
+    } catch {
+        PluginChainError.LatencyTooLarge { frames, maximum, .. } => frames == 60_001 && maximum == 60_000
+        _ => false
+    }
+    assert latency_over
+    let bad_snap = snapshot_for("com.example.other", [1u8, 2u8].to_vec())?
+    let mismatched = try {
+        PluginSlot.store_snapshot(mut slot, bad_snap)?
+        false
+    } catch {
+        PluginChainError.SnapshotPluginMismatch { expected, found } => {
+            expected.text == "com.example.trim" && found.text == "com.example.other"
+        }
+        _ => false
+    }
+    assert mismatched
+    let snap = snapshot_for("com.example.trim", [3u8, 4u8].to_vec())?
+    PluginSlot.store_snapshot(mut slot, snap)?
+    assert PluginSlot.snapshot(slot) is .Some(_)
+    PluginSlot.clear_snapshot(mut slot)
+    assert PluginSlot.snapshot(slot) is .None
+
+    PluginSlot.set_parameter(mut slot, "gain_millidb", -6000.0)?
+    assert PluginSlot.parameter_count(slot) == 1
+    let value = PluginSlot.parameter(slot, "gain_millidb") ?? 0.0
+    assert value == -6000.0
+    PluginSlot.set_parameter(mut slot, "gain_millidb", 3.0)?
+    assert PluginSlot.parameter_count(slot) == 1
+    assert (PluginSlot.parameter(slot, "gain_millidb") ?? 0.0) == 3.0
+    assert PluginSlot.clear_parameter(mut slot, "gain_millidb") is .Some(_)
+    assert PluginSlot.clear_parameter(mut slot, "gain_millidb") is .None
+    let bad_name = try {
+        PluginSlot.set_parameter(mut slot, "", 1.0)?
+        false
+    } catch {
+        PluginChainError.ParameterNameTooLong { .. } => true
+        _ => false
+    }
+    assert bad_name
+    let bad_value = try {
+        PluginSlot.set_parameter(mut slot, "gain_millidb", std.f32.NAN)?
+        false
+    } catch {
+        PluginChainError.InvalidParameterValue {} => true
+        _ => false
+    }
+    assert bad_value
+    let p: u64 = 0
+    while p < 64 {
+        PluginSlot.set_parameter(mut slot, "p${p}", p.to_f32())?
+        p += 1
+    }
+    let too_many = try {
+        PluginSlot.set_parameter(mut slot, "p64", 1.0)?
+        false
+    } catch {
+        PluginChainError.TooManyParameters { maximum, .. } => maximum == 64
+        _ => false
+    }
+    assert too_many
+
+    let chain = PluginChain.new()
+    assert PluginChain.is_empty(chain)
+    let s0 = PluginSlot.new(pid("plugin.a"))
+    let s1 = PluginSlot.new(pid("plugin.b"))
+    let s2 = PluginSlot.new(pid("plugin.c"))
+    PluginChain.push(mut chain, s0)?
+    PluginChain.push(mut chain, s1)?
+    PluginChain.insert(mut chain, 1, s2)?
+    assert PluginChain.len(chain) == 3
+    let slots = PluginChain.slots(chain)
+    assert slots[0].plugin.text == "plugin.a"
+    assert slots[1].plugin.text == "plugin.c"
+    assert slots[2].plugin.text == "plugin.b"
+    assert PluginChain.contains(chain, pid("plugin.c"))
+    assert !PluginChain.contains(chain, pid("plugin.z"))
+    assert PluginChain.slot(chain, pid("plugin.b")) is .Some(_)
+    let dup = try {
+        PluginChain.push(mut chain, PluginSlot.new(pid("plugin.a")))?
+        false
+    } catch {
+        PluginChainError.DuplicatePlugin(p) => p.text == "plugin.a"
+        _ => false
+    }
+    assert dup
+    let out_of_range = try {
+        PluginChain.insert(mut chain, 9, PluginSlot.new(pid("plugin.z")))?
+        false
+    } catch {
+        PluginChainError.OutOfRange { index, len } => index == 9 && len == 3
+        _ => false
+    }
+    assert out_of_range
+
+    PluginChain.set_latency(mut chain, 0, 10)?
+    PluginChain.set_latency(mut chain, 1, 20)?
+    PluginChain.set_latency(mut chain, 2, 30)?
+    assert PluginChain.effective_latency_frames(chain) == 60
+    PluginChain.set_bypassed(mut chain, 1, true)?
+    assert PluginChain.effective_latency_frames(chain) == 40
+    let active = PluginChain.active_plugins(chain)
+    assert active.len() == 2
+    assert active[0].text == "plugin.a"
+    assert active[1].text == "plugin.b"
+    PluginChain.move_to(mut chain, 2, 0)?
+    let moved = PluginChain.slots(chain)
+    assert moved[0].plugin.text == "plugin.b"
+    assert moved[1].plugin.text == "plugin.a"
+    assert moved[2].plugin.text == "plugin.c"
+    PluginChain.set_plugin_bypassed(mut chain, pid("plugin.b"), true)?
+    let missing_plugin = try {
+        PluginChain.set_plugin_bypassed(mut chain, pid("plugin.zz"), true)?
+        false
+    } catch {
+        PluginChainError.UnknownPlugin(p) => p.text == "plugin.zz"
+        _ => false
+    }
+    assert missing_plugin
+    PluginChain.set_parameter(mut chain, 0, "gain_millidb", -3000.0)?
+    let slot_b = PluginChain.require_slot(chain, pid("plugin.b"))?
+    assert (slot_b.parameter("gain_millidb") ?? 0.0) == -3000.0
+    PluginChain.store_snapshot(mut chain, 0, snapshot_for("plugin.b", [9u8].to_vec())?)?
+    let slot_b2 = PluginChain.require_slot(chain, pid("plugin.b"))?
+    assert slot_b2.snapshot() is .Some(_)
+    let removed = PluginChain.remove(mut chain, 0)
+    assert removed is .Some(_)
+    assert PluginChain.remove(mut chain, 9) is .None
+    assert PluginChain.len(chain) == 2
+
+    let big_chain = PluginChain.new()
+    let k: u64 = 0
+    while k < 8 {
+        PluginChain.push(mut big_chain, PluginSlot.new(pid("slot.${k}")))?
+        k += 1
+    }
+    let over_slots = try {
+        PluginChain.push(mut big_chain, PluginSlot.new(pid("slot.extra")))?
+        false
+    } catch {
+        PluginChainError.TooManySlots { maximum } => maximum == 8
+        _ => false
+    }
+    assert over_slots
+}
+
+test "chain topology graph validates DAG constraints and ordering" {
+    let graph = ChainGraph.new()
+    ChainGraph.add_node(mut graph, ChainNode { node_id: 1, plugin: pid("plugin.a"), bypassed: false })?
+    ChainGraph.add_node(mut graph, ChainNode { node_id: 2, plugin: pid("plugin.b"), bypassed: false })?
+    ChainGraph.add_node(mut graph, ChainNode { node_id: 3, plugin: pid("plugin.c"), bypassed: false })?
+    assert ChainGraph.node_count(graph) == 3
+    let duplicate_node = try {
+        ChainGraph.add_node(mut graph, ChainNode { node_id: 1, plugin: pid("plugin.d"), bypassed: false })?
+        false
+    } catch {
+        ChainGraphError.DuplicateNode { node_id } => node_id == 1
+        _ => false
+    }
+    assert duplicate_node
+    let duplicate_plugin = try {
+        ChainGraph.add_node(mut graph, ChainNode { node_id: 4, plugin: pid("plugin.a"), bypassed: false })?
+        false
+    } catch {
+        ChainGraphError.DuplicatePlugin { plugin } => plugin.text == "plugin.a"
+        _ => false
+    }
+    assert duplicate_plugin
+    let zero_node = try {
+        ChainGraph.add_node(mut graph, ChainNode { node_id: 0, plugin: pid("plugin.e"), bypassed: false })?
+        false
+    } catch {
+        ChainGraphError.InvalidNodeId { node_id } => node_id == 0
+        _ => false
+    }
+    assert zero_node
+    let bad_plugin = try {
+        ChainGraph.add_node(mut graph, ChainNode { node_id: 5, plugin: pid("bad plugin"), bypassed: false })?
+        false
+    } catch {
+        ChainGraphError.InvalidPlugin {} => true
+        _ => false
+    }
+    assert bad_plugin
+    ChainGraph.add_edge(mut graph, 1, 2)?
+    ChainGraph.add_edge(mut graph, 2, 3)?
+    assert ChainGraph.reachable(graph, 1, 3)
+    assert !ChainGraph.reachable(graph, 3, 1)
+    assert ChainGraph.edge_count(graph) == 2
+    let self_loop = try {
+        ChainGraph.add_edge(mut graph, 2, 2)?
+        false
+    } catch {
+        ChainGraphError.SelfLoop { node_id } => node_id == 2
+        _ => false
+    }
+    assert self_loop
+    let unknown_edge = try {
+        ChainGraph.add_edge(mut graph, 1, 9)?
+        false
+    } catch {
+        ChainGraphError.UnknownNode { node_id } => node_id == 9
+        _ => false
+    }
+    assert unknown_edge
+    let duplicate_edge = try {
+        ChainGraph.add_edge(mut graph, 1, 2)?
+        false
+    } catch {
+        ChainGraphError.DuplicateEdge { from, to } => from == 1 && to == 2
+        _ => false
+    }
+    assert duplicate_edge
+    let cycle = try {
+        ChainGraph.add_edge(mut graph, 3, 1)?
+        false
+    } catch {
+        ChainGraphError.Cycle {} => true
+        _ => false
+    }
+    assert cycle
+    assert ChainGraph.edge_count(graph) == 2
+    let order = ChainGraph.topological_order(graph)?
+    assert order == [1, 2, 3]
+    ChainGraph.set_bypassed(mut graph, 2, true)?
+    ChainGraph.validate(graph)?
+    let removed = ChainGraph.remove_node(mut graph, 2)
+    assert removed is .Some(_)
+    assert ChainGraph.node_count(graph) == 2
+    assert ChainGraph.edge_count(graph) == 0
+    assert ChainGraph.remove_node(mut graph, 2) is .None
+    ChainGraph.add_edge(mut graph, 1, 3)?
+    assert ChainGraph.remove_edge(mut graph, 1, 3)
+    assert !ChainGraph.remove_edge(mut graph, 1, 3)
+    let unknown_bypass = try {
+        ChainGraph.set_bypassed(mut graph, 99, true)?
+        false
+    } catch {
+        ChainGraphError.UnknownNode { node_id } => node_id == 99
+        _ => false
+    }
+    assert unknown_bypass
+}
+
+test "generation-tagged references reject stale handles after release and reuse" {
+    let table = PluginRefTable.new()
+    let ref_a = PluginRefTable.allocate(mut table, pid("plugin.a"))?
+    let ref_b = PluginRefTable.allocate(mut table, pid("plugin.b"))?
+    assert ref_a.slot == 0 && ref_a.generation == 1
+    assert ref_b.slot == 1 && ref_b.generation == 1
+    assert PluginRefTable.live_count(table) == 2
+    assert PluginRefTable.slot_count(table) == 2
+    let resolved = PluginRefTable.resolve(table, ref_a) ?? pid("wrong")
+    assert resolved.text == "plugin.a"
+    assert PluginRefTable.require(table, ref_b)?.text == "plugin.b"
+    assert PluginRefTable.is_live(table, ref_a)
+    PluginRefTable.release(mut table, ref_a)?
+    assert !PluginRefTable.is_live(table, ref_a)
+    assert PluginRefTable.resolve(table, ref_a) is .None
+    let stale = try {
+        let _ = PluginRefTable.require(table, ref_a)?
+        false
+    } catch {
+        RefError.StaleReference {} => true
+        _ => false
+    }
+    assert stale
+    let release_stale = try {
+        PluginRefTable.release(mut table, ref_a)?
+        false
+    } catch {
+        RefError.StaleReference {} => true
+        _ => false
+    }
+    assert release_stale
+    let ref_c = PluginRefTable.allocate(mut table, pid("plugin.c"))?
+    assert ref_c.slot == 0 && ref_c.generation == 2
+    assert PluginRefTable.resolve(table, ref_c) is .Some(_)
+    assert (PluginRefTable.resolve(table, ref_c) ?? pid("wrong")).text == "plugin.c"
+    assert PluginRefTable.resolve(table, ref_a) is .None
+    let out_of_range = try {
+        PluginRefTable.release(mut table, PluginRef { slot: 99, generation: 1 })?
+        false
+    } catch {
+        RefError.OutOfRange {} => true
+        _ => false
+    }
+    assert out_of_range
+    let wrong_gen = try {
+        PluginRefTable.release(mut table, PluginRef { slot: 0, generation: 1 })?
+        false
+    } catch {
+        RefError.StaleReference {} => true
+        _ => false
+    }
+    assert wrong_gen
+    assert PluginRefTable.live_count(table) == 2
+    let closed = PluginRefTable.release_all(mut table)
+    assert closed == 2
+    assert PluginRefTable.live_count(table) == 0
+    assert PluginRefTable.resolve(table, ref_c) is .None
+
+    let full = PluginRefTable.new()
+    let i: u64 = 0
+    while i < MAX_REF_SLOTS {
+        let _ = PluginRefTable.allocate(mut full, pid("plugin.${i}"))?
+        i += 1
+    }
+    let full_err = try {
+        let _ = PluginRefTable.allocate(mut full, pid("plugin.extra"))?
+        false
+    } catch {
+        RefError.TableFull {} => true
+        _ => false
+    }
+    assert full_err
+}
+
+test "exchange envelopes enforce bounded payloads, batches, and identifiers" {
+    let defaults = lim()
+    ProtocolLimits.validate(defaults)?
+    let bad_zero = ProtocolLimits { max_event_bytes: 0, ..defaults }
+    let invalid = try {
+        ProtocolLimits.validate(bad_zero)?
+        false
+    } catch {
+        ExchangeError.InvalidLimits {} => true
+        _ => false
+    }
+    assert invalid
+    let excessive = ProtocolLimits { max_event_bytes: HARD_MAX_PAYLOAD_BYTES + 1, ..defaults }
+    let invalid_excess = try {
+        ProtocolLimits.validate(excessive)?
+        false
+    } catch {
+        ExchangeError.InvalidLimits {} => true
+        _ => false
+    }
+    assert invalid_excess
+    let small = ProtocolLimits {
+        max_event_bytes: 8,
+        max_data_bytes: 16,
+        max_events_per_batch: 2,
+        max_data_per_batch: 1,
+        max_snapshot_bytes: 32,
+        max_crash_report_bytes: 32,
+        max_identifier_bytes: 16,
+        max_capabilities: 2,
+    }
+    ProtocolLimits.validate(small)?
+    let event = EventMessage.new(pid("plug"), "channel", [1u8, 2u8, 3u8].to_vec(), small)?
+    assert EventMessage.channel(event) == "channel"
+    assert EventMessage.payload_len(event) == 3
+    let big_event = try {
+        let _ = EventMessage.new(pid("plug"), "ch", [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8].to_vec(), small)?
+        false
+    } catch {
+        ExchangeError.PayloadTooLarge { actual, maximum, .. } => actual == 9 && maximum == 8
+        _ => false
+    }
+    assert big_event
+    let empty_id = try {
+        let _ = EventMessage.new(pid(""), "ch", empty_bytes(), small)?
+        false
+    } catch {
+        ExchangeError.EmptyIdentifier { field } => field == "plugin_id"
+        _ => false
+    }
+    assert empty_id
+    let long_channel = try {
+        let _ = EventMessage.new(pid("plug"), "channel-too-longer", empty_bytes(), small)?
+        false
+    } catch {
+        ExchangeError.PayloadTooLarge { kind, .. } => kind == "channel"
+        _ => false
+    }
+    assert long_channel
+    let events: Vec<EventMessage> = Vec.new()
+    events.push(event.clone())
+    events.push(event.clone())
+    let batch = EventBatch.new(events.clone(), small)?
+    assert EventBatch.len(batch) == 2
+    events.push(event.clone())
+    let batch_over = try {
+        let _ = EventBatch.new(events.clone(), small)?
+        false
+    } catch {
+        ExchangeError.BatchTooLarge { kind, actual, maximum, .. } => {
+            kind == "event batch" && actual == 3 && maximum == 2
+        }
+        _ => false
+    }
+    assert batch_over
+    let data = DataMessage.new(pid("plug"), "video", [1u8].to_vec(), small)?
+    assert DataMessage.payload_len(data) == 1
+    let data_batch = DataBatch.new([data.clone()], small)?
+    assert DataBatch.len(data_batch) == 1
+    let data_batch_over = try {
+        let _ = DataBatch.new([data.clone(), data.clone()], small)?
+        false
+    } catch {
+        ExchangeError.BatchTooLarge { kind, .. } => kind == "data batch"
+        _ => false
+    }
+    assert data_batch_over
+    let deadline = Deadline.from_millis(100)
+    assert !Deadline.is_exceeded_at(deadline, 100)
+    assert Deadline.is_exceeded_at(deadline, 101)
+    let beat = HeartbeatMessage.new(1, 50, deadline)
+    assert !HeartbeatMessage.deadline_exceeded_at(beat, 100)
+    assert HeartbeatMessage.deadline_exceeded_at(beat, 101)
+    let mutation = MutationRequest.new(1, 2, [4u8, 5u8].to_vec(), small)?
+    assert mutation.command_id == 1
+    let envelope = ExchangeEnvelope.new(.PluginToHost, 9, "event", [1u8, 2u8].to_vec(), small)?
+    assert envelope.payload_len() == 2
+    let env_kind_too_long = try {
+        let _ = ExchangeEnvelope.new(.HostToPlugin, 1, "event-kind-too-long", empty_bytes(), small)?
+        false
+    } catch {
+        ExchangeError.PayloadTooLarge { kind, .. } => kind == "kind"
+        _ => false
+    }
+    assert env_kind_too_long
+    let caps: Vec<CapabilityId> = [cid("audio.process"), cid("ui.panel")]
+    validate_capabilities(caps, small)?
+    let dup_caps: Vec<CapabilityId> = [cid("audio.process"), cid("audio.process")]
+    let duplicate = try {
+        validate_capabilities(dup_caps, small)?
+        false
+    } catch {
+        ExchangeError.DuplicateCapability {} => true
+        _ => false
+    }
+    assert duplicate
+    let too_many_caps: Vec<CapabilityId> = [
+        cid("a.b"),
+        cid("c.d"),
+        cid("e.f"),
+    ]
+    let cap_over = try {
+        validate_capabilities(too_many_caps, small)?
+        false
+    } catch {
+        ExchangeError.BatchTooLarge { kind, .. } => kind == "capabilities"
+        _ => false
+    }
+    assert cap_over
+}
+
+test "reference processors resolve state, parameters, and sample kernels" {
+    let bytes = state_bytes(-6000)
+    assert bytes.len() == 4
+    let decoded = decode_state_i32(pid(REFERENCE_TRIM), bytes.view_of(), -96_000, 24_000)?
+    assert decoded == -6000
+    assert decode_state_i32(pid(REFERENCE_TRIM), empty_bytes().view_of(), -96_000, 24_000)? == 0
+    assert decode_state_i32(pid(REFERENCE_TRIM), state_bytes(0).view_of(), -96_000, 24_000)? == 0
+    let short_state = try {
+        let _ = decode_state_i32(pid(REFERENCE_TRIM), [1u8, 2u8].to_vec().view_of(), -96_000, 24_000)?
+        false
+    } catch {
+        ReferenceError.InvalidState(p) => p.text == REFERENCE_TRIM
+        _ => false
+    }
+    assert short_state
+    let out_of_range_state = try {
+        let _ = decode_state_i32(pid(REFERENCE_TRIM), state_bytes(30_000).view_of(), -96_000, 24_000)?
+        false
+    } catch {
+        ReferenceError.InvalidState(p) => p.text == REFERENCE_TRIM
+        _ => false
+    }
+    assert out_of_range_state
+
+    let trim = PluginSlot.new(pid(REFERENCE_TRIM))
+    PluginSlot.set_parameter(mut trim, PARAMETER_TRIM_GAIN_MILLIDB, -6000.0)?
+    let trim_cfg = resolve_slot(trim)?
+    assert trim_cfg == ReferenceProcessor.Trim { gain_millidb: -6000 }
+    let expected_gain = std.f32.pow(10.0, -6000.0 / 20_000.0)
+    let processed = apply_processor(trim_cfg, 1.0)
+    assert f32_abs(processed - expected_gain) < 0.00001
+
+    let trim_state = PluginSlot.new(pid(REFERENCE_TRIM))
+    PluginSlot.store_snapshot(mut trim_state, snapshot_for(REFERENCE_TRIM, state_bytes(-6000))?)?
+    assert resolve_slot(trim_state)? == ReferenceProcessor.Trim { gain_millidb: -6000 }
+    let trim_override = PluginSlot.new(pid(REFERENCE_TRIM))
+    PluginSlot.store_snapshot(mut trim_override, snapshot_for(REFERENCE_TRIM, state_bytes(-12_000))?)?
+    PluginSlot.set_parameter(mut trim_override, PARAMETER_TRIM_GAIN_MILLIDB, 0.0)?
+    assert resolve_slot(trim_override)? == ReferenceProcessor.Trim { gain_millidb: 0 }
+    assert f32_abs(apply_processor(ReferenceProcessor.Trim { gain_millidb: 0 }, 0.75) - 0.75) < 0.00001
+
+    let trim_bad = PluginSlot.new(pid(REFERENCE_TRIM))
+    PluginSlot.set_parameter(mut trim_bad, PARAMETER_TRIM_GAIN_MILLIDB, 0.5)?
+    let fractional = try {
+        let _ = resolve_slot(trim_bad)?
+        false
+    } catch {
+        ReferenceError.InvalidParameter { parameter, .. } => parameter == PARAMETER_TRIM_GAIN_MILLIDB
+        _ => false
+    }
+    assert fractional
+    let trim_range = PluginSlot.new(pid(REFERENCE_TRIM))
+    PluginSlot.set_parameter(mut trim_range, PARAMETER_TRIM_GAIN_MILLIDB, 24_001.0)?
+    let range = try {
+        let _ = resolve_slot(trim_range)?
+        false
+    } catch {
+        ReferenceError.InvalidParameter { .. } => true
+        _ => false
+    }
+    assert range
+
+    let polarity = PluginSlot.new(pid(REFERENCE_POLARITY))
+    assert resolve_slot(polarity)? == ReferenceProcessor.Polarity
+    assert apply_processor(ReferenceProcessor.Polarity, 0.25) == -0.25
+    let polarity_empty_state = PluginSlot.new(pid(REFERENCE_POLARITY))
+    PluginSlot.store_snapshot(
+        mut polarity_empty_state,
+        snapshot_for(REFERENCE_POLARITY, empty_bytes())?,
+    )?
+    assert resolve_slot(polarity_empty_state)? == ReferenceProcessor.Polarity
+    let polarity_bad = PluginSlot.new(pid(REFERENCE_POLARITY))
+    PluginSlot.store_snapshot(
+        mut polarity_bad,
+        snapshot_for(REFERENCE_POLARITY, [1u8].to_vec())?,
+    )?
+    let invalid_polarity = try {
+        let _ = resolve_slot(polarity_bad)?
+        false
+    } catch {
+        ReferenceError.InvalidState(p) => p.text == REFERENCE_POLARITY
+        _ => false
+    }
+    assert invalid_polarity
+
+    let clip = PluginSlot.new(pid(REFERENCE_SOFTCLIP))
+    PluginSlot.set_parameter(mut clip, PARAMETER_SOFTCLIP_THRESHOLD_MILLIDB, -6000.0)?
+    let clip_cfg = resolve_slot(clip)?
+    assert clip_cfg == ReferenceProcessor.SoftClip { threshold_millidb: -6000 }
+    let clipped = apply_processor(clip_cfg, 1.0)
+    assert clipped > 0.0 && clipped < 1.0
+    let clip_zero = apply_processor(ReferenceProcessor.SoftClip { threshold_millidb: 0 }, 0.0)
+    assert clip_zero == 0.0
+
+    let unknown = PluginSlot.new(pid("freemix.unknown"))
+    let unsupported = try {
+        let _ = resolve_slot(unknown)?
+        false
+    } catch {
+        ReferenceError.UnsupportedPlugin(p) => p.text == "freemix.unknown"
+        _ => false
+    }
+    assert unsupported
+
+    let chain = PluginChain.new()
+    PluginChain.push(mut chain, trim)? 
+    PluginChain.push(mut chain, PluginSlot.new(pid(REFERENCE_POLARITY)))?
+    let bypassed = PluginSlot.new(pid(REFERENCE_SOFTCLIP))
+    PluginSlot.set_bypassed(mut bypassed, true)
+    PluginChain.push(mut chain, bypassed)?
+    let stages = resolve_rack(chain)?
+    assert stages.len() == 3
+    assert stages[1].processor is .Polarity
+    assert stages[2].bypassed
+    let samples: Vec<f32> = [1.0, -1.0]
+    process_rack(stages, mut samples)
+    let expected_neg = -expected_gain
+    assert f32_abs(samples[0] - expected_neg) < 0.00001
+    assert f32_abs(samples[1] + expected_neg) < 0.00001
+    let raw_samples: Vec<f32> = [0.5, 0.25]
+    process_samples(ReferenceProcessor.Polarity, mut raw_samples)
+    assert raw_samples[0] == -0.5 && raw_samples[1] == -0.25
+}
+
+test "host lifecycle enforces transitions, capabilities, snapshots, and deadlines" {
+    let bad_host = try {
+        let _ = PluginHost.new(
+            ApiVersion.new(1, 2),
+            ProtocolLimits { max_event_bytes: 0, ..lim() },
+            StateEpoch.new(1),
+        )?
+        false
+    } catch {
+        HostError.InvalidLimits(e) => e is ExchangeError.InvalidLimits
+    }
+    assert bad_host
+    let host = PluginHost.new(ApiVersion.new(1, 2), lim(), StateEpoch.new(7))?
+    let manifest = test_manifest().requesting(cid("audio.process"))
+    let discover = host.execute(.Discover(manifest.clone()), 0)
+    assert discover.applied && discover.revision == 1
+    assert discover.result == .Some(.Discovered)
+    assert discover.events.len() == 1
+    assert PluginHost.revision(host) == 1
+    assert PluginHost.state_epoch(host) == StateEpoch.new(7)
+    let dup = host.execute(.Discover(manifest.clone()), 0)
+    assert !dup.applied && dup.revision == 1
+    assert dup.rejection is .Some(_)
+    let events_after_dup = dup.events.len()
+    assert events_after_dup == 0
+    assert host.require_plugin(pid("dev.mixer"))?.state() is .Discovered
+
+    let early_start = host.execute(.Start { plugin_id: pid("dev.mixer") }, 0)
+    assert !early_start.applied
+    let early_decision = host.execute(
+        .DecideCapability {
+            plugin_id: pid("dev.mixer"),
+            capability: cid("ui.panel"),
+            decision: .Granted,
+        },
+        0,
+    )
+    assert !early_decision.applied
+
+    let wrong_api_manifest = PluginManifest.new(pid("dev.old"), ApiVersion.new(0, 9), StateVersion.new(1))
+    assert host.execute(.Discover(wrong_api_manifest), 0).applied
+    let wrong_validate = host.execute(.Validate { plugin_id: pid("dev.old") }, 0)
+    assert !wrong_validate.applied
+    assert host.require_plugin(pid("dev.old"))?.state() is .Discovered
+
+    let validated = host.execute(.Validate { plugin_id: pid("dev.mixer") }, 0)
+    assert validated.applied && validated.result == .Some(.Validated)
+    assert host.require_plugin(pid("dev.mixer"))?.state() is .Validated
+    let loaded = host.execute(.Load { plugin_id: pid("dev.mixer"), snapshot: .None }, 0)
+    assert loaded.applied && loaded.result == .Some(.Loaded)
+    let started = host.execute(.Start { plugin_id: pid("dev.mixer") }, 0)
+    assert started.applied && started.result == .Some(.Started)
+    let stopped = host.execute(.Stop { plugin_id: pid("dev.mixer") }, 0)
+    assert stopped.applied && stopped.result == .Some(.Stopped)
+    let restarted = host.execute(.Start { plugin_id: pid("dev.mixer") }, 0)
+    assert restarted.applied
+
+    let request = host.execute(
+        .RequestCapability { plugin_id: pid("dev.mixer"), capability: cid("audio.process") },
+        0,
+    )
+    assert request.applied && request.result == .Some(.CapabilityRequested)
+    assert host.require_plugin(pid("dev.mixer"))?.capability_requested(cid("audio.process"))
+    assert host.require_plugin(pid("dev.mixer"))?.capability_decision(cid("audio.process")) is .Denied
+    let decided = host.execute(
+        .DecideCapability {
+            plugin_id: pid("dev.mixer"),
+            capability: cid("audio.process"),
+            decision: .Granted,
+        },
+        0,
+    )
+    assert decided.applied
+    assert decided.result == .Some(.CapabilityDecided(.Granted))
+    assert host.require_plugin(pid("dev.mixer"))?.capability_decision(cid("audio.process")) is .Granted
+    let unrequested = host.execute(
+        .DecideCapability {
+            plugin_id: pid("dev.mixer"),
+            capability: cid("ui.panel"),
+            decision: .Granted,
+        },
+        0,
+    )
+    assert !unrequested.applied
+    let empty_cap = host.execute(
+        .RequestCapability { plugin_id: pid("dev.mixer"), capability: cid("") },
+        0,
+    )
+    assert !empty_cap.applied
+
+    let good_snapshot = snapshot_for("dev.mixer", [1u8, 2u8, 3u8].to_vec())?
+    let stored = host.execute(.StoreSnapshot(good_snapshot.clone()), 10)
+    assert stored.applied && stored.result == .Some(.SnapshotStored)
+    assert host.require_plugin(pid("dev.mixer"))?.snapshot() is .Some(_)
+    let wrong_version = StateSnapshot.new(
+        pid("dev.mixer"),
+        StateVersion.new(9),
+        [1u8].to_vec(),
+        lim(),
+    )?
+    let version_refused = host.execute(.StoreSnapshot(wrong_version), 10)
+    assert !version_refused.applied
+    let wrong_plugin_snapshot = snapshot_for("dev.other", [1u8].to_vec())?
+    let identity_refused = host.execute(.StoreSnapshot(wrong_plugin_snapshot), 10)
+    assert !identity_refused.applied
+    let bad_load_snapshot = StateSnapshot.new(pid("dev.mixer"), StateVersion.new(9), [1u8].to_vec(), lim())?
+    let load_mismatch = host.execute(
+        .Load { plugin_id: pid("dev.mixer"), snapshot: .Some(bad_load_snapshot) },
+        10,
+    )
+    assert !load_mismatch.applied
+
+    let beat1 = HeartbeatMessage.new(1, 100, Deadline.from_millis(200))
+    let beat_ok = host.execute(.Heartbeat { plugin_id: pid("dev.mixer"), heartbeat: beat1 }, 150)
+    assert beat_ok.applied && beat_ok.result == .Some(.HeartbeatRecorded)
+    let beat_same = host.execute(
+        .Heartbeat { plugin_id: pid("dev.mixer"), heartbeat: beat1 },
+        160,
+    )
+    assert !beat_same.applied
+    let beat_old = HeartbeatMessage.new(0, 100, Deadline.from_millis(200))
+    let beat_old_out = host.execute(
+        .Heartbeat { plugin_id: pid("dev.mixer"), heartbeat: beat_old },
+        160,
+    )
+    assert !beat_old_out.applied
+    let beat_late = HeartbeatMessage.new(2, 100, Deadline.from_millis(150))
+    let beat_late_out = host.execute(
+        .Heartbeat { plugin_id: pid("dev.mixer"), heartbeat: beat_late },
+        160,
+    )
+    assert !beat_late_out.applied
+    let not_due = host.execute(
+        .CheckHeartbeatDeadline { plugin_id: pid("dev.mixer"), deadline: Deadline.from_millis(300) },
+        200,
+    )
+    assert !not_due.applied
+    let due = host.execute(
+        .CheckHeartbeatDeadline { plugin_id: pid("dev.mixer"), deadline: Deadline.from_millis(150) },
+        200,
+    )
+    assert due.applied
+    assert host.require_plugin(pid("dev.mixer"))?.state() is .Quarantined
+    assert host.require_plugin(pid("dev.mixer"))?.quarantine_reason() is .Some(_)
+    let denied_after = host.execute(.Stop { plugin_id: pid("dev.mixer") }, 201)
+    assert !denied_after.applied
+    let request_after = host.execute(
+        .RequestCapability { plugin_id: pid("dev.mixer"), capability: cid("ui.panel") },
+        201,
+    )
+    assert !request_after.applied
+
+    let crash_plugin = PluginManifest.new(pid("dev.crash"), ApiVersion.new(1, 2), StateVersion.new(1))
+    assert host.execute(.Discover(crash_plugin), 0).applied
+    let report = CrashReport.new(pid("dev.crash"), 555, "segfault", [9u8, 8u8].to_vec(), lim())?
+    let crashed = host.execute(.ReportCrash(report), 555)
+    assert crashed.applied && crashed.result == .Some(.Quarantined)
+    assert crashed.events.len() == 2
+    assert crashed.events[0] is .CrashReported(_)
+    assert host.require_plugin(pid("dev.crash"))?.state() is .Quarantined
+    assert host.require_plugin(pid("dev.crash"))?.quarantine_reason() is .Some(_)
+    assert host.require_plugin(pid("dev.crash"))?.crash_report() is .Some(_)
+    let quarantine_policy = host.execute(
+        .Quarantine { plugin_id: pid("dev.old"), reason: .Policy("manual".clone()) },
+        600,
+    )
+    assert quarantine_policy.applied
+    assert host.require_plugin(pid("dev.old"))?.quarantine_reason() is .Some(_)
+    let policy_empty = PluginManifest.new(pid("dev.empty"), ApiVersion.new(1, 2), StateVersion.new(1))
+    assert host.execute(.Discover(policy_empty), 0).applied
+    let bad_policy = host.execute(
+        .Quarantine { plugin_id: pid("dev.empty"), reason: .Policy("".clone()) },
+        0,
+    )
+    assert !bad_policy.applied
+    assert PluginHost.plugins(host).len() == 4
+    assert PluginHost.limits(host) == lim()
+}

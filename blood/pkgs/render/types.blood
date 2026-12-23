@@ -1,0 +1,385 @@
+/// Shared render-domain records for the daemon render seam (ported from
+/// `fm-daemon-render` + `fm-title-render`). Pure value types; no wall clock,
+/// no device handles, no hidden state.
+namespace freemix.render
+
+/// Full overlay opacity in basis points.
+pub const FULL_OPACITY_BP: u64 = 10_000
+/// Protocol monitor frame cap (matches 640x360).
+pub const MAX_MONITOR_FRAME_WIDTH: u64 = 640
+pub const MAX_MONITOR_FRAME_HEIGHT: u64 = 360
+/// Steady simulated monitor cadence (5 fps) and minimum burst gap.
+pub const SIMULATED_MONITOR_INTERVAL_MS: u64 = 200
+pub const SIMULATED_MONITOR_MIN_GAP_MS: u64 = 50
+/// Largest encoded title image accepted (same as `fm-title-render`).
+pub const MAX_TITLE_IMAGE_ENCODED_BYTES: u64 = 32 * 1024 * 1024
+/// Bounded on-disk/in-memory title image cache limits.
+pub const MAX_IMAGE_CACHE_ENTRIES: u64 = 128
+pub const MAX_IMAGE_CACHE_BYTES: u64 = 64 * 1024 * 1024
+/// How long a failed image fetch is remembered before retrying.
+pub const DEFAULT_NEGATIVE_CACHE_TTL_MS: u64 = 30_000
+/// Bounded exported still metadata records.
+pub const MAX_STILL_RECORDS: u64 = 256
+pub const MAX_STILL_BYTES: u64 = 64 * 1024 * 1024
+
+/// What one render call produces: the live Program, the Preview bus, a clean
+/// Program feed with overlay channels and overlay-routed scene layers removed,
+/// a multiview grid, or an operator Display with routed guides.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum RenderTarget {
+    Program
+    Preview
+    CleanProgram
+    Multiview
+    Display
+}
+
+/// Mapping of a render target onto the compositor's output routing enum.
+pub fn RenderTarget.compositor_target(t: RenderTarget) -> freemix.compositor.OutputTarget {
+    match t {
+        .Program => .Program
+        .Preview => .Preview
+        .CleanProgram => .Program
+        .Multiview => .Operator
+        .Display => .Operator
+    }
+}
+
+pub fn RenderTarget.is_clean(t: RenderTarget) -> bool {
+    t == .CleanProgram
+}
+
+/// What to draw when an input frame the plan needs is absent.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MissingSourcePolicy {
+    /// Deterministic SMPTE-style bars (the honest "source missing" picture).
+    TestPattern
+    /// Opaque black.
+    Black
+    /// Refuse the render with `RenderError.MissingSource`.
+    Fail
+}
+
+/// Source slot role used by the scene render planner.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SlotKind {
+    Input
+    Overlay
+    Title
+}
+
+/// One source slot binding from a `SceneSpec` layer slot to a show input id.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SourceSlotBinding {
+    pub slot: u64
+    pub input: u64
+    pub kind: SlotKind = .Input
+}
+
+pub fn SourceSlotBinding.new(slot: u64, input: u64) -> SourceSlotBinding {
+    SourceSlotBinding { slot, input, kind: .Input }
+}
+
+/// Overlay channel placement presets, ported from `fm-overlay-layout`.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OverlayPosition {
+    FullFrame
+    TopLeft
+    TopRight
+    BottomLeft
+    BottomRight
+}
+
+/// Overlay border presets, ported from `fm-overlay-layout`.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OverlayBorder {
+    None
+    ThinWhite
+    ThickWhite
+}
+
+/// Live title state carried by one overlay channel.
+@derive(Eq, Show)
+pub struct TitleOverlayState {
+    pub scene: freemix.titles.TitleScene
+    pub time_ms: u64
+    pub phase: freemix.titles.AnimationPhase
+}
+
+pub fn TitleOverlayState.new(
+    scene: freemix.titles.TitleScene,
+    time_ms: u64,
+    phase: freemix.titles.AnimationPhase,
+) -> TitleOverlayState {
+    TitleOverlayState { scene: scene.clone(), time_ms, phase }
+}
+
+/// One active overlay channel the Program (or routed target) composites.
+@derive(Eq, Show)
+pub struct RenderOverlay {
+    pub channel: u64
+    pub source_input: u64
+    pub opacity_bp: u64 = FULL_OPACITY_BP
+    pub position: OverlayPosition = .FullFrame
+    pub border: OverlayBorder = .None
+    pub enabled: bool = true
+    /// Output inclusion bit set (compositor `INCLUSION_*`). Program is bit 1,
+    /// Preview bit 2, Operator bit 16. Default is Program-only, matching the
+    /// daemon monitor tap.
+    pub inclusion: u8 = 1
+    pub title: Option<TitleOverlayState> = .None
+}
+
+pub fn RenderOverlay.new(channel: u64, source_input: u64) -> RenderOverlay {
+    RenderOverlay {
+        channel,
+        source_input,
+        opacity_bp: FULL_OPACITY_BP,
+        position: .FullFrame,
+        border: .None,
+        enabled: true,
+        inclusion: 1,
+        title: .None,
+    }
+}
+
+pub fn RenderOverlay.with_title(
+    o: RenderOverlay,
+    scene: freemix.titles.TitleScene,
+    time_ms: u64,
+    phase: freemix.titles.AnimationPhase,
+) -> RenderOverlay {
+    RenderOverlay { title: .Some(TitleOverlayState { scene: scene.clone(), time_ms, phase }), ..o }
+}
+
+pub fn RenderOverlay.is_included(o: RenderOverlay, target: RenderTarget) -> bool {
+    if !o.enabled || o.opacity_bp == 0u64 { return false }
+    if target == .Multiview { return false }
+    if target == .CleanProgram { return false }
+    let bit: u8 = match target {
+        .Program => 1u8
+        .Preview => 2u8
+        .CleanProgram => 0u8
+        .Multiview => 0u8
+        .Display => 16u8
+    }
+    (o.inclusion & bit) != 0u8
+}
+
+/// One pure render request for the scene render planner: bus inputs, overlays,
+/// the active scene's layers/slot bindings, and the target output.
+@derive(Eq, Show)
+pub struct ShowRenderInput {
+    pub program_input: u64
+    pub preview_input: u64
+    pub frame_number: u64
+    pub pts_ns: i64
+    pub width: u64
+    pub height: u64
+    /// Scene identity for per-layer grade lookup.
+    pub scene_id: u64 = 0u64
+    /// Active scene layers; source slots reference `bindings`. `None` builds a
+    /// single full-frame busy scene drawing the target's bus input.
+    pub scene: Option<freemix.compositor.SceneSpec> = .None
+    pub bindings: Vec<SourceSlotBinding> = []
+    pub overlays: Vec<RenderOverlay> = []
+    pub missing_policy: MissingSourcePolicy = .TestPattern
+    /// Multiview definition when `target == .Multiview`.
+    pub multiview: Option<freemix.compositor.MultiviewDefinition> = .None
+    pub multiview_overlays: Option<freemix.compositor.MultiviewOverlayState> = .None
+}
+
+pub fn ShowRenderInput.new(
+    program_input: u64,
+    preview_input: u64,
+    frame_number: u64,
+    pts_ns: i64,
+    width: u64,
+    height: u64,
+) -> ShowRenderInput {
+    ShowRenderInput {
+        program_input,
+        preview_input,
+        frame_number,
+        pts_ns,
+        width,
+        height,
+        scene_id: 0u64,
+        scene: .None,
+        bindings: [],
+        overlays: [],
+        missing_policy: .TestPattern,
+        multiview: .None,
+        multiview_overlays: .None,
+    }
+}
+
+pub fn ShowRenderInput.bus_input(input: ShowRenderInput, target: RenderTarget) -> u64 {
+    match target {
+        .Preview => input.preview_input
+        _ => input.program_input,
+    }
+}
+
+/// One source slot the renderer must bind before composing.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SlotNeed {
+    pub slot: u64
+    pub input: u64
+    pub kind: SlotKind
+}
+
+/// One overlay layer kept in the plan, bottom-to-top.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PlannedOverlay {
+    pub channel: u64
+    pub source_input: u64
+    pub slot: u64
+    pub opacity_bp: u64
+    pub position: OverlayPosition
+    pub border: OverlayBorder
+    pub title: bool
+}
+
+/// One resolved title overlay slot ready for rasterization.
+@derive(Eq, Show)
+pub struct ResolvedTitleOverlay {
+    pub channel: u64
+    pub source_input: u64
+    pub slot: u64
+    pub scene: freemix.titles.TitleScene
+    pub time_ms: u64
+    pub phase: freemix.titles.AnimationPhase
+    pub width: u64
+    pub height: u64
+}
+
+/// Planning result: a compiled compositor plan plus every source slot and
+/// title slot the renderer needs.
+@derive(Eq, Show)
+pub struct SceneRenderPlan {
+    pub target: RenderTarget
+    pub plan: freemix.compositor.RenderPlan
+    pub slots: Vec<SlotNeed>
+    pub overlays: Vec<PlannedOverlay>
+    pub titles: Vec<ResolvedTitleOverlay>
+    pub excluded_channels: Vec<u64>
+    pub clean: bool
+    pub frame_number: u64
+    pub width: u64
+    pub height: u64
+    pub pts_ns: i64
+    pub multiview: Option<freemix.compositor.MultiviewPlan> = .None
+    pub multiview_overlays: Option<freemix.compositor.MultiviewOverlayState> = .None
+    pub scene_id: u64 = 0u64
+    pub scene_authored: bool = false
+    pub missing_policy: MissingSourcePolicy = .TestPattern
+}
+
+/// One provided source frame keyed by show input id.
+@derive(Eq, Show)
+pub struct SourceFrame {
+    pub input: u64
+    pub frame: freemix.types.RawVideo
+}
+
+pub fn SourceFrame.new(input: u64, frame: freemix.types.RawVideo) -> SourceFrame {
+    SourceFrame { input, frame: frame.clone() }
+}
+
+/// Why a slot was filled with a fallback instead of a real input frame.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MissingSourceReport {
+    pub input: u64
+    pub slot: u64
+    pub fallback: MissingSourcePolicy
+}
+
+/// Execution telemetry: what happened to every slot and overlay.
+@derive(Eq, Show, std.Json)
+pub struct RenderReport {
+    pub target: RenderTarget
+    pub width: u64
+    pub height: u64
+    pub frame_number: u64
+    pub slots_rendered: u64
+    pub slots_missing: u64
+    pub missing: Vec<MissingSourceReport>
+    pub titles_rendered: u64
+    pub title_cache_hits: u64
+    pub overlays_composited: u64
+    pub graded_inputs: u64
+    pub program_graded: bool
+    pub clean_feed: bool
+    pub output_checksum: u64
+}
+
+/// A rendered frame plus its execution report.
+@derive(Eq, Show)
+pub struct RenderOutput {
+    pub frame: freemix.types.RawVideo
+    pub report: RenderReport
+}
+
+/// Failures shared by the scene renderer, grading, stills, and image fetch.
+@derive(Eq, Show)
+pub enum RenderError {
+    InvalidDimensions { width: u64, height: u64 }
+    MissingMultiview
+    InvalidOverlayOpacity { channel: u64, opacity_bp: u64 }
+    MissingBinding { slot: u64 }
+    DuplicateBinding { slot: u64 }
+    MissingSource { input: u64 }
+    DimensionMismatch { expected_width: u64, expected_height: u64, actual_width: u64, actual_height: u64 }
+    UnsupportedMultiviewSource { detail: str }
+    Compositor(freemix.compositor.CompositorError)
+    Multiview(freemix.compositor.MultiviewError)
+    Fit(freemix.compositor.FitError)
+    Title(freemix.titles.RenderError)
+    Grade(freemix.color.GradeError)
+    Video(freemix.video.VideoError)
+    ImageCache { detail: str }
+    Fetch { url: str }
+    StillTooLarge { requested_bytes: u64, capacity_bytes: u64 }
+}
+
+/// Deterministic 64-bit FNV-1a over bytes (used for pixel/scene hashes and
+/// still integrity digests).
+@budget(max_heap_allocs: 0)
+pub fn fnv1a_64(bytes: [u8]) -> u64 {
+    let hash: u64 = 14_695_981_039_346_656_037u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        hash = (hash ^ bytes[i].to_u64()).wrapping_mul(1_099_511_628_211u64)
+        i += 1u64
+    }
+    hash
+}
+
+/// Deterministic CRC-32 (IEEE 802.3, reflected polynomial `0xEDB88320`).
+@budget(max_heap_allocs: 0)
+pub fn crc32_ieee(bytes: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFFu32
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        crc = crc ^ bytes[i].to_u32()
+        let bit: u64 = 0u64
+        while bit < 8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB8_8320u32
+            } else {
+                crc = crc >> 1u32
+            }
+            bit += 1u64
+        }
+        i += 1u64
+    }
+    crc ^ 0xFFFF_FFFFu32
+}
+
+/// Hash of a rendered frame's geometry and pixels.
+pub fn raw_video_checksum(frame: freemix.types.RawVideo) -> u64 {
+    let h = fnv1a_64(frame.data)
+    let dims = frame.format.dims
+    h ^ dims.width.wrapping_mul(0x9e37_79b9_7f4a_7c15u64) ^ dims.height.wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+}

@@ -1,0 +1,1039 @@
+namespace freemix.record
+
+/// File name of the track-limits document inside a bundle's recorders directory.
+pub const TRACK_LIMITS_FILE_NAME: str = "limits.tracklimits"
+/// Canonical header line of the track-limits document.
+pub const TRACK_LIMITS_HEADER: str = "freemix-record-track-limits 1"
+/// Longest track-file rollover span (24 hours).
+pub const MAX_TRACK_SEGMENT_SECONDS: u64 = 86_400
+/// Largest track-file rollover size (1 TiB).
+pub const MAX_TRACK_SEGMENT_BYTES: u64 = 1_099_511_627_776
+/// File name of the loudness document.
+pub const TRACK_LOUDNESS_FILE_NAME: str = "loudness.trackloudness"
+/// Canonical header line of the loudness document.
+pub const TRACK_LOUDNESS_HEADER: str = "freemix-record-track-loudness 1"
+/// File name of the deterministic ISO tap manifest.
+pub const ISO_MANIFEST_NAME: str = "iso-manifest.txt"
+/// Canonical header line of the ISO tap manifest.
+pub const ISO_MANIFEST_HEADER: str = "freemix-record-iso-manifest 1"
+/// Canonical header line of the track map document.
+pub const TRACK_MAP_HEADER: str = "freemix-record-track-map 1"
+
+// --- Track map model ---
+
+/// Bus a recorder may take audio from: the program Master or aux A-G.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum RecBus {
+    Master
+    Aux { number: u64 }
+}
+
+pub const RECBUS_MASTER: RecBus = RecBus.Master
+
+pub fn RecBus.aux(number: u64) -> RecBus fails { TrackMapError } {
+    if number < 1 || number > 7 {
+        fail TrackMapError.UnknownBus { track: 0, bus: RecBus.Aux { number } }
+    }
+    RecBus.Aux { number }
+}
+
+pub fn RecBus.code(b: RecBus) -> u64 {
+    match b {
+        .Master => 0
+        .Aux { number } => number
+    }
+}
+
+pub fn RecBus.token(b: RecBus) -> str {
+    match b {
+        .Master => "master"
+        .Aux { number } => "aux:${number}"
+    }
+}
+
+pub fn parse_rec_bus(token: str) -> Option<RecBus> {
+    if token == "master" { return .Some(.Master) }
+    if !token.starts_with("aux:") { return .None }
+    let rest = token[4..token.len()]
+    let number = try { std.num.parse_u64(rest)? } catch { _ => return .None }
+    if number < 1 || number > 7 { return .None }
+    .Some(.Aux { number })
+}
+
+/// One zero-based channel of one bus.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct TrackSource {
+    pub bus: RecBus
+    pub channel: u64
+}
+
+pub fn TrackSource.new(bus: RecBus, channel: u64) -> TrackSource {
+    TrackSource { bus, channel }
+}
+
+pub fn TrackSource.master(channel: u64) -> TrackSource {
+    TrackSource { bus: .Master, channel }
+}
+
+/// Channel layout of one recorded track, derived from its source count.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum TrackLayout {
+    Mono
+    Stereo
+    Multichannel { channels: u64 }
+}
+
+pub fn TrackLayout.channel_count(l: TrackLayout) -> u64 {
+    match l {
+        .Mono => 1
+        .Stereo => 2
+        .Multichannel { channels } => channels
+    }
+}
+
+/// An ordered set of bus channels recorded as one track.
+@derive(Eq, Show)
+pub struct RecordTrack {
+    pub name: str
+    pub sources: Vec<TrackSource>
+}
+
+pub fn RecordTrack.new(name: str, sources: Vec<TrackSource>) -> RecordTrack {
+    RecordTrack { name: name.clone(), sources: sources.clone() }
+}
+
+pub fn RecordTrack.from_slice(name: str, sources: [TrackSource]) -> RecordTrack {
+    RecordTrack { name: name.clone(), sources: sources.to_vec() }
+}
+
+pub fn RecordTrack.mono(name: str, source: TrackSource) -> RecordTrack {
+    let sources: Vec<TrackSource> = [source].to_vec()
+    RecordTrack.new(name, sources)
+}
+
+pub fn RecordTrack.stereo(name: str, left: TrackSource, right: TrackSource) -> RecordTrack {
+    let sources: Vec<TrackSource> = [left, right].to_vec()
+    RecordTrack.new(name, sources)
+}
+
+pub fn RecordTrack.whole_bus(name: str, bus: RecBus, channels: u64) -> RecordTrack {
+    let sources: Vec<TrackSource> = Vec.with_capacity(channels)
+    let i: u64 = 0
+    while i < channels {
+        sources.push(TrackSource { bus, channel: i })
+        i += 1
+    }
+    RecordTrack.new(name, sources)
+}
+
+pub fn RecordTrack.layout(t: RecordTrack) -> TrackLayout {
+    match t.sources.len() {
+        0 | 1 => .Mono,
+        2 => .Stereo,
+        count => .Multichannel { channels: count }
+    }
+}
+
+/// One bus and its channel count in a [`BusInventory`].
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct BusEntry {
+    pub bus: RecBus
+    pub channels: u64
+}
+
+/// Buses (and their channel counts) available to recorders.
+@derive(Eq, Show, std.Json)
+pub struct BusInventory {
+    pub buses: Vec<BusEntry>
+}
+
+pub fn BusInventory.new(buses: Vec<BusEntry>) -> BusInventory fails { TrackMapError } {
+    if buses.len() > MAX_INVENTORY_BUSES {
+        fail TrackMapError.TooManyBuses { count: buses.len() }
+    }
+    let i: u64 = 0
+    while i < buses.len() {
+        let e = buses[i]
+        if e.channels == 0 || e.channels > MAX_BUS_CHANNELS {
+            fail TrackMapError.InvalidBusChannelCount { bus: e.bus, channels: e.channels }
+        }
+        let j: u64 = 0
+        while j < i {
+            if buses[j].bus == e.bus {
+                fail TrackMapError.DuplicateBus { bus: e.bus }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    BusInventory { buses: buses.clone() }
+}
+
+pub fn BusInventory.stereo_master() -> BusInventory {
+    let buses: Vec<BusEntry> = [BusEntry { bus: .Master, channels: 2 }].to_vec()
+    BusInventory { buses }
+}
+
+pub fn BusInventory.channel_count(inv: BusInventory, bus: RecBus) -> Option<u64> {
+    for e in inv.buses {
+        if e.bus == bus { return .Some(e.channels) }
+    }
+    .None
+}
+
+/// Validation and routing failures for track maps.
+@derive(Eq, Show)
+pub enum TrackMapError {
+    NoTracks
+    TooManyTracks { count: u64 }
+    TooManyChannels { count: u64 }
+    TooManyBuses { count: u64 }
+    InvalidBusChannelCount { bus: RecBus, channels: u64 }
+    BusChannelUnavailable { bus: RecBus, mapped: u64, available: u64 }
+    DuplicateBus { bus: RecBus }
+    EmptyTrack { track: u64 }
+    TrackTooWide { track: u64, channels: u64 }
+    InvalidTrackName { track: u64 }
+    DuplicateTrackName { track: u64 }
+    UnknownBus { track: u64, bus: RecBus }
+    ChannelOutOfRange { track: u64, bus: RecBus, channel: u64, bus_channels: u64 }
+    DuplicateSource { track: u64, bus: RecBus, channel: u64 }
+    TooManyFrames { frames: u64 }
+    MissingBusInput { bus: RecBus }
+    DuplicateBusInput { bus: RecBus }
+    UnexpectedBusInput { bus: RecBus }
+    BusInputLength { bus: RecBus, expected: u64, actual: u64 }
+}
+
+/// How a map's tracks are laid out on disk.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum TrackMapLayout {
+    Interleaved
+    SplitPerTrack
+}
+
+/// Validated, ordered mapping of bus channels into recorder tracks.
+@derive(Eq, Show)
+pub struct RecorderTrackMap {
+    pub tracks: Vec<RecordTrack>
+    pub inventory: BusInventory
+    pub layout: TrackMapLayout
+}
+
+pub fn RecorderTrackMap.new(tracks: Vec<RecordTrack>, inventory: BusInventory) -> RecorderTrackMap fails { TrackMapError } {
+    if tracks.len() == 0 {
+        fail TrackMapError.NoTracks
+    }
+    if tracks.len() > MAX_RECORDER_TRACKS {
+        fail TrackMapError.TooManyTracks { count: tracks.len() }
+    }
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < tracks.len() {
+        let t = tracks[i]
+        if !valid_track_name(t.name) {
+            fail TrackMapError.InvalidTrackName { track: i }
+        }
+        let j: u64 = 0
+        while j < i {
+            if tracks[j].name == t.name {
+                fail TrackMapError.DuplicateTrackName { track: i }
+            }
+            j += 1
+        }
+        if t.sources.len() == 0 {
+            fail TrackMapError.EmptyTrack { track: i }
+        }
+        if t.sources.len() > MAX_TRACK_CHANNELS {
+            fail TrackMapError.TrackTooWide { track: i, channels: t.sources.len() }
+        }
+        let k: u64 = 0
+        while k < t.sources.len() {
+            let src = t.sources[k]
+            let available = match inventory.channel_count(src.bus) {
+                .Some(v) => v,
+                .None => fail TrackMapError.UnknownBus { track: i, bus: src.bus },
+            }
+            if src.channel >= available {
+                fail TrackMapError.ChannelOutOfRange { track: i, bus: src.bus, channel: src.channel, bus_channels: available }
+            }
+            let m: u64 = 0
+            while m < k {
+                if t.sources[m] == src {
+                    fail TrackMapError.DuplicateSource { track: i, bus: src.bus, channel: src.channel }
+                }
+                m += 1
+            }
+            k += 1
+        }
+        total += t.sources.len()
+        i += 1
+    }
+    if total > MAX_RECORDER_CHANNELS {
+        fail TrackMapError.TooManyChannels { count: total }
+    }
+    RecorderTrackMap { tracks: tracks.clone(), inventory: inventory.clone(), layout: .Interleaved }
+}
+
+pub fn RecorderTrackMap.master_stereo() -> RecorderTrackMap {
+    let tracks: Vec<RecordTrack> = [RecordTrack.stereo("Master", TrackSource.master(0), TrackSource.master(1))].to_vec()
+    RecorderTrackMap { tracks, inventory: BusInventory.stereo_master(), layout: .Interleaved }
+}
+
+pub fn RecorderTrackMap.with_layout(m: RecorderTrackMap, layout: TrackMapLayout) -> RecorderTrackMap {
+    let out = m.clone()
+    out.layout = layout
+    out
+}
+
+pub fn RecorderTrackMap.total_channels(m: RecorderTrackMap) -> u64 {
+    let total: u64 = 0
+    for t in m.tracks { total += t.sources.len() }
+    total
+}
+
+pub fn RecorderTrackMap.interleaved_sources(m: RecorderTrackMap) -> Vec<TrackSource> {
+    let out: Vec<TrackSource> = []
+    for t in m.tracks {
+        for s in t.sources { out.push(s) }
+    }
+    out
+}
+
+pub fn RecorderTrackMap.validate_against_channels(m: RecorderTrackMap, channels: u64) -> () fails { TrackMapError } {
+    for e in m.inventory.buses {
+        if e.channels > channels {
+            fail TrackMapError.BusChannelUnavailable { bus: e.bus, mapped: e.channels, available: channels }
+        }
+    }
+}
+
+/// Routes interleaved bus frames into one interleaved buffer per track.
+pub fn RecorderTrackMap.route(m: RecorderTrackMap, frames: u64, bus_inputs: Map<u64, Vec<f32>>) -> Vec<Vec<f32>> fails { TrackMapError } {
+    if frames > MAX_ROUTE_FRAMES {
+        fail TrackMapError.TooManyFrames { frames }
+    }
+    // Validate every supplied input and check for unknown buses.
+    for code in bus_inputs.keys_view() {
+        let bus = bus_from_code(code) ?? fail TrackMapError.UnexpectedBusInput { bus: .Aux { number: code } }
+        match m.inventory.channel_count(bus) {
+            .Some(_) => { }
+            .None => fail TrackMapError.UnexpectedBusInput { bus },
+        }
+        let data = bus_inputs.lookup(code) ?? []
+        let expected = frames * (m.inventory.channel_count(bus) ?? 0)
+        if data.len() != expected {
+            fail TrackMapError.BusInputLength { bus, expected, actual: data.len() }
+        }
+    }
+    let outputs: Vec<Vec<f32>> = []
+    for t in m.tracks {
+        let width = t.sources.len()
+        let track_inputs: Vec<Vec<f32>> = []
+        for src in t.sources {
+            let data = match bus_inputs.lookup(src.bus.code()) {
+                .Some(v) => v,
+                .None => fail TrackMapError.MissingBusInput { bus: src.bus },
+            }
+            let bus_channels = m.inventory.channel_count(src.bus) ?? 0
+            let expected = frames * bus_channels
+            if data.len() != expected {
+                fail TrackMapError.BusInputLength { bus: src.bus, expected, actual: data.len() }
+            }
+            track_inputs.push(data)
+        }
+        let out: Vec<f32> = Vec.with_capacity(frames * width)
+        let frame: u64 = 0
+        while frame < frames {
+            let s: u64 = 0
+            while s < width {
+                let src = t.sources[s]
+                let bus_channels = m.inventory.channel_count(src.bus) ?? 0
+                let data = track_inputs[s]
+                out.push(data[frame * bus_channels + src.channel])
+                s += 1
+            }
+            frame += 1
+        }
+        outputs.push(out)
+    }
+    outputs
+}
+
+priv fn bus_from_code(code: u64) -> Option<RecBus> {
+    if code == 0 { .Some(.Master) } else if code <= 7 { .Some(.Aux { number: code }) } else { .None }
+}
+
+pub fn valid_track_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > MAX_TRACK_NAME_BYTES { return false }
+    let bytes: [u8] = name
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 0x20 || b == 0x7F { return false }
+        i += 1
+    }
+    true
+}
+
+/// Why a track-map document could not be restored.
+@derive(Eq, Show)
+pub enum TrackMapDocumentError {
+    Header
+    Layout
+    Inventory
+    Track
+    Order
+    Map { source: TrackMapError }
+}
+
+pub fn RecorderTrackMap.to_document(m: RecorderTrackMap) -> str {
+    let out: str = "${TRACK_MAP_HEADER}\n"
+    if m.layout is .SplitPerTrack {
+        out.push("layout split\n")
+    }
+    let buses = m.inventory.buses.clone()
+    buses.sort()
+    for e in buses {
+        out.push("inventory ${e.bus.token()} ${e.channels}\n")
+    }
+    for t in m.tracks {
+        let line: str = "track ${hex_encode(std.bytes.of_str(t.name))}"
+        for s in t.sources {
+            line.push(" ${s.bus.token()} ${s.channel}")
+        }
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn RecorderTrackMap.from_document(document: str) -> RecorderTrackMap fails { TrackMapDocumentError } {
+    let lines = document.lines()
+    if lines.len() == 0 || lines[0] != TRACK_MAP_HEADER {
+        fail TrackMapDocumentError.Header
+    }
+    let layout: TrackMapLayout = .Interleaved
+    let layout_seen: bool = false
+    let inventory: Vec<BusEntry> = []
+    let tracks: Vec<RecordTrack> = []
+    let i: u64 = 1
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        if line.starts_with("layout ") {
+            if layout_seen || inventory.len() > 0 || tracks.len() > 0 {
+                fail TrackMapDocumentError.Layout
+            }
+            let rest: str = line[7..line.len()].clone()
+            if rest != "split" {
+                fail TrackMapDocumentError.Layout
+            }
+            layout = .SplitPerTrack
+            layout_seen = true
+        } else if line.starts_with("inventory ") {
+            if tracks.len() > 0 {
+                fail TrackMapDocumentError.Order
+            }
+            let rest: str = line[10..line.len()].clone()
+            let parts = rest.split(" ")
+            if parts.len() != 2 {
+                fail TrackMapDocumentError.Inventory
+            }
+            let bus = parse_rec_bus(parts[0]) ?? fail TrackMapDocumentError.Inventory
+            let channels = try { std.num.parse_u64(parts[1])? } catch { _ => fail TrackMapDocumentError.Inventory }
+            if inventory.len() >= MAX_INVENTORY_BUSES {
+                fail TrackMapDocumentError.Inventory
+            }
+            if inventory.len() > 0 {
+                let previous = inventory[inventory.len() - 1].bus
+                if bus == previous { fail TrackMapDocumentError.Inventory }
+                if bus < previous { fail TrackMapDocumentError.Order }
+            }
+            inventory.push(BusEntry { bus, channels })
+        } else if line.starts_with("track ") {
+            let rest: str = line[6..line.len()].clone()
+            let parts = rest.split(" ")
+            if parts.len() < 3 || ((parts.len() - 1) % 2) != 0 {
+                fail TrackMapDocumentError.Track
+            }
+            let name_bytes = hex_decode(parts[0]) ?? fail TrackMapDocumentError.Track
+            let name = try { std.text.from_utf8(name_bytes)? } catch { _ => fail TrackMapDocumentError.Track }
+            let sources: Vec<TrackSource> = []
+            let p: u64 = 1
+            while p < parts.len() {
+                let bus = parse_rec_bus(parts[p]) ?? fail TrackMapDocumentError.Track
+                let channel = try { std.num.parse_u64(parts[p + 1])? } catch { _ => fail TrackMapDocumentError.Track }
+                sources.push(TrackSource { bus, channel })
+                p += 2
+            }
+            if tracks.len() >= MAX_RECORDER_TRACKS {
+                fail TrackMapDocumentError.Track
+            }
+            tracks.push(RecordTrack.new(name, sources))
+        } else {
+            if tracks.len() == 0 { fail TrackMapDocumentError.Inventory } else { fail TrackMapDocumentError.Track }
+        }
+        i += 1
+    }
+    if inventory.len() == 0 {
+        fail TrackMapDocumentError.Inventory
+    }
+    if tracks.len() == 0 {
+        fail TrackMapDocumentError.Track
+    }
+    let inv = try { BusInventory.new(inventory)? } catch { e => fail TrackMapDocumentError.Map { source: e } }
+    let map = try { RecorderTrackMap.new(tracks, inv)? } catch { e => fail TrackMapDocumentError.Map { source: e } }
+    map.with_layout(layout)
+}
+
+// --- Track rollover limits document ---
+
+/// Validated track-file rollover limits.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RecTrackLimits {
+    pub max_seconds: Option<u64> = .None
+    pub max_bytes: Option<u64> = .None
+}
+
+/// Why limits could not be built or decoded.
+@derive(Eq, Show)
+pub enum TrackLimitsError {
+    Header
+    Line
+    Duplicate { field: str }
+    Order
+    UnknownKey
+    Range { field: str, max: u64 }
+}
+
+pub fn RecTrackLimits.new(max_seconds: Option<u64>, max_bytes: Option<u64>) -> RecTrackLimits fails { TrackLimitsError } {
+    match max_seconds {
+        .Some(v) => {
+            if v == 0 || v > MAX_TRACK_SEGMENT_SECONDS {
+                fail TrackLimitsError.Range { field: "max-seconds", max: MAX_TRACK_SEGMENT_SECONDS }
+            }
+        }
+        .None => { }
+    }
+    match max_bytes {
+        .Some(v) => {
+            if v == 0 || v > MAX_TRACK_SEGMENT_BYTES {
+                fail TrackLimitsError.Range { field: "max-bytes", max: MAX_TRACK_SEGMENT_BYTES }
+            }
+        }
+        .None => { }
+    }
+    RecTrackLimits { max_seconds, max_bytes }
+}
+
+pub fn RecTrackLimits.unlimited() -> RecTrackLimits {
+    RecTrackLimits { max_seconds: .None, max_bytes: .None }
+}
+
+pub fn RecTrackLimits.to_document(l: RecTrackLimits) -> str {
+    let out: str = "${TRACK_LIMITS_HEADER}\n"
+    match l.max_seconds {
+        .Some(v) => out.push("max-seconds=${v}\n"),
+        .None => { }
+    }
+    match l.max_bytes {
+        .Some(v) => out.push("max-bytes=${v}\n"),
+        .None => { }
+    }
+    out
+}
+
+pub fn RecTrackLimits.from_document(text: str) -> RecTrackLimits fails { TrackLimitsError } {
+    if !text.ends_with("\n") {
+        fail TrackLimitsError.Line
+    }
+    let body: str = text[0..text.len() - 1].clone()
+    let lines = body.split("\n")
+    if lines.len() == 0 || lines[0] != TRACK_LIMITS_HEADER {
+        fail TrackLimitsError.Header
+    }
+    let seconds: Option<u64> = .None
+    let bytes: Option<u64> = .None
+    let i: u64 = 1
+    while i < lines.len() {
+        let parts = lines[i].split("=")
+        if parts.len() != 2 {
+            fail TrackLimitsError.Line
+        }
+        let key: str = parts[0].clone()
+        let value = try { std.num.parse_u64(parts[1])? } catch { _ => fail TrackLimitsError.Line }
+        if key == "max-seconds" {
+            if seconds is .Some(_) {
+                fail TrackLimitsError.Duplicate { field: "max-seconds" }
+            }
+            if bytes is .Some(_) {
+                fail TrackLimitsError.Order
+            }
+            if value == 0 || value > MAX_TRACK_SEGMENT_SECONDS {
+                fail TrackLimitsError.Range { field: "max-seconds", max: MAX_TRACK_SEGMENT_SECONDS }
+            }
+            seconds = .Some(value)
+        } else if key == "max-bytes" {
+            if bytes is .Some(_) {
+                fail TrackLimitsError.Duplicate { field: "max-bytes" }
+            }
+            if value == 0 || value > MAX_TRACK_SEGMENT_BYTES {
+                fail TrackLimitsError.Range { field: "max-bytes", max: MAX_TRACK_SEGMENT_BYTES }
+            }
+            bytes = .Some(value)
+        } else {
+            fail TrackLimitsError.UnknownKey
+        }
+        i += 1
+    }
+    RecTrackLimits.new(seconds, bytes)?
+}
+
+// --- Loudness metadata document and target validation ---
+
+/// Broadcast Wave Format bext loudness fields (version 2), hundredths of LUFS/LU/dBTP.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LoudnessMeta {
+    pub integrated_lufs: i64
+    pub range_lu: i64
+    pub max_true_peak_dbtp: i64
+    pub max_momentary_lufs: i64
+    pub max_short_term_lufs: i64
+}
+
+/// Why a loudness document could not be decoded.
+@derive(Eq, Show)
+pub enum TrackLoudnessError {
+    Header
+    Line
+    Missing { field: str }
+    Duplicate { field: str }
+    Order
+    UnknownKey
+    Value { field: str }
+}
+
+/// Target LUFS / true-peak ceiling for validating recorded loudness metadata.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LoudnessTarget {
+    pub target_integrated_lufs: i64
+    pub tolerance_lu: i64
+    pub max_true_peak_dbtp: i64
+}
+
+pub fn hundredths_text(value: i64) -> str {
+    let sign: str = if value < 0 { "-" } else { "" }
+    let mag: u64 = if value < 0 { (-value).to_u64() } else { value.to_u64() }
+    let whole = mag / 100
+    let frac = mag % 100
+    if frac < 10 { "${sign}${whole}.0${frac}" } else { "${sign}${whole}.${frac}" }
+}
+
+pub fn encode_track_loudness(l: LoudnessMeta) -> str {
+    "${TRACK_LOUDNESS_HEADER}\nintegrated=${hundredths_text(l.integrated_lufs)}\nrange=${hundredths_text(l.range_lu)}\ntrue-peak=${hundredths_text(l.max_true_peak_dbtp)}\nmomentary=${hundredths_text(l.max_momentary_lufs)}\nshort-term=${hundredths_text(l.max_short_term_lufs)}\n"
+}
+
+priv fn parse_hundredths(text: str) -> Option<i64> {
+    let sign: i64 = 1
+    let digits: str = text
+    if text.starts_with("-") {
+        sign = -1
+        digits = text[1..text.len()]
+    }
+    if digits.len() == 0 { return .None }
+    let dot = try { std.text.find(digits, ".")? } catch { _ => digits.len() }
+    let whole_part = digits[0..dot]
+    let frac_part: str = if dot < digits.len() { digits[dot + 1..digits.len()] } else { "" }
+    if whole_part.len() == 0 || frac_part.len() > 2 { return .None }
+    let whole_bytes: [u8] = whole_part
+    let i: u64 = 0
+    while i < whole_bytes.len() {
+        if whole_bytes[i] < 48 || whole_bytes[i] > 57 { return .None }
+        i += 1
+    }
+    let frac_bytes: [u8] = frac_part
+    let j: u64 = 0
+    while j < frac_bytes.len() {
+        if frac_bytes[j] < 48 || frac_bytes[j] > 57 { return .None }
+        j += 1
+    }
+    let whole = try { std.num.parse_u64(whole_part)? } catch { _ => return .None }
+    let frac_val: u64 = if frac_part.len() == 0 {
+        0
+    } else if frac_part.len() == 1 {
+        (frac_bytes[0] - 48).to_u64() * 10
+    } else {
+        (frac_bytes[0] - 48).to_u64() * 10 + (frac_bytes[1] - 48).to_u64()
+    }
+    let total = sign * (whole.to_i64() * 100 + frac_val.to_i64())
+    if total < -32_768 || total > 32_767 { return .None }
+    .Some(total)
+}
+
+priv fn loudness_field_name(index: u64) -> str {
+    match index {
+        0 => "integrated",
+        1 => "range",
+        2 => "true-peak",
+        3 => "momentary",
+        _ => "short-term"
+    }
+}
+
+pub fn decode_track_loudness(text: str) -> LoudnessMeta fails { TrackLoudnessError } {
+    if !text.ends_with("\n") {
+        fail TrackLoudnessError.Line
+    }
+    let body: str = text[0..text.len() - 1].clone()
+    let lines = body.split("\n")
+    if lines.len() == 0 || lines[0] != TRACK_LOUDNESS_HEADER {
+        fail TrackLoudnessError.Header
+    }
+    let values: [i64; 5] = [0, 0, 0, 0, 0]
+    let next: u64 = 0
+    let i: u64 = 1
+    while i < lines.len() {
+        let parts = lines[i].split("=")
+        if parts.len() != 2 {
+            fail TrackLoudnessError.Line
+        }
+        let key: str = parts[0].clone()
+        let position: u64 = 99
+        let f: u64 = 0
+        while f < 5 {
+            if key == loudness_field_name(f) {
+                if f < next {
+                    fail TrackLoudnessError.Duplicate { field: key }
+                }
+                if f > next {
+                    fail TrackLoudnessError.Order
+                }
+                position = f
+            }
+            f += 1
+        }
+        if position == 99 {
+            fail TrackLoudnessError.UnknownKey
+        }
+        let value = parse_hundredths(parts[1]) ?? fail TrackLoudnessError.Value { field: key }
+        values[position] = value
+        next += 1
+        i += 1
+    }
+    if next < 5 {
+        fail TrackLoudnessError.Missing { field: loudness_field_name(next) }
+    }
+    LoudnessMeta {
+        integrated_lufs: values[0],
+        range_lu: values[1],
+        max_true_peak_dbtp: values[2],
+        max_momentary_lufs: values[3],
+        max_short_term_lufs: values[4],
+    }
+}
+
+pub fn LoudnessTarget.reference_ebu_r128() -> LoudnessTarget {
+    LoudnessTarget { target_integrated_lufs: -2300, tolerance_lu: 100, max_true_peak_dbtp: -100 }
+}
+
+pub fn LoudnessTarget.validate(t: LoudnessTarget) -> () fails { RecError } {
+    if t.target_integrated_lufs < -7000 || t.target_integrated_lufs > 0 {
+        fail RecError.InvalidConfig { detail: "loudness target must be -70..=0 LUFS" }
+    }
+    if t.tolerance_lu < 0 || t.tolerance_lu > 1200 {
+        fail RecError.InvalidConfig { detail: "loudness tolerance must be 0..=12 LU" }
+    }
+    if t.max_true_peak_dbtp < -9000 || t.max_true_peak_dbtp > 0 {
+        fail RecError.InvalidConfig { detail: "true-peak ceiling must be -90..=0 dBTP" }
+    }
+}
+
+pub fn loudness_within_target(l: LoudnessMeta, t: LoudnessTarget) -> bool {
+    let diff: i64 = l.integrated_lufs - t.target_integrated_lufs
+    let abs_diff: i64 = if diff < 0 { -diff } else { diff }
+    abs_diff <= t.tolerance_lu && l.max_true_peak_dbtp <= t.max_true_peak_dbtp
+}
+
+pub fn validate_loudness_target(l: LoudnessMeta, t: LoudnessTarget) -> () fails { RecError } {
+    t.validate()?
+    let diff: i64 = l.integrated_lufs - t.target_integrated_lufs
+    let abs_diff: i64 = if diff < 0 { -diff } else { diff }
+    if abs_diff > t.tolerance_lu {
+        fail RecError.InvalidConfig { detail: "integrated loudness is outside target tolerance" }
+    }
+    if l.max_true_peak_dbtp > t.max_true_peak_dbtp {
+        fail RecError.InvalidConfig { detail: "true peak exceeds the configured ceiling" }
+    }
+}
+
+// --- ISO recording per-input roster and deterministic manifest ---
+
+/// Timecode domain used for a tap's resolved start timecode.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum IsoTimecodeSource {
+    SharedMaster
+    SourceOriginal
+}
+
+/// Configuration for one ISO tap / input enable entry.
+@derive(Eq, Show)
+pub struct IsoTapConfig {
+    pub slot: u64
+    pub recorder_id: u64
+    pub video_input: u64
+    pub audio_input: Option<u64>
+    pub timecode_source: IsoTimecodeSource
+    pub source_timecode: Option<freemix.types.Timecode>
+    pub policy: SegmentPolicy
+    pub queue: QueueLimits
+    pub enabled: bool = true
+}
+
+pub fn IsoTapConfig.validate(t: IsoTapConfig) -> () fails { IsoTapError } {
+    if t.slot == 0 || t.slot > MAX_ISO_TAPS {
+        fail IsoTapError.InvalidSlot { slot: t.slot }
+    }
+    if t.recorder_id == 0 || t.video_input == 0 {
+        fail IsoTapError.Malformed { detail: "tap recorder and video input ids must be nonzero" }
+    }
+    match t.audio_input {
+        .Some(id) => if id == 0 { fail IsoTapError.Malformed { detail: "tap audio input id must be nonzero" } },
+        .None => { }
+    }
+    match t.timecode_source {
+        .SourceOriginal => if t.source_timecode is .None {
+            fail IsoTapError.MissingSourceTimecode { slot: t.slot }
+        },
+        .SharedMaster => if t.source_timecode is .Some(_) {
+            fail IsoTapError.UnexpectedSourceTimecode { slot: t.slot }
+        },
+    }
+    try { t.policy.validate()? } catch { e => fail IsoTapError.InvalidConfig { slot: t.slot, detail: rec_error_text(e) } }
+    try { t.queue.validate()? } catch { e => fail IsoTapError.InvalidConfig { slot: t.slot, detail: rec_error_text(e) } }
+}
+
+pub fn rec_error_text(e: RecError) -> str {
+    match e {
+        RecError.InvalidConfig { detail } => detail.clone(),
+        RecError.InvalidState { operation } => operation.clone(),
+        RecError.UnsupportedFormat { detail } => detail.clone(),
+        RecError.Malformed { detail } => detail.clone(),
+        RecError.SizeLimit { requested, limit } => "size ${requested} exceeds ${limit}",
+        RecError.TooLarge { what } => what.clone(),
+        RecError.Corrupt { offset, detail } => "corrupt at ${offset}: ${detail}",
+        RecError.NotFound { what } => what.clone(),
+        RecError.PartialFrame { len, frame } => "partial frame ${len}/${frame}",
+        RecError.Io { detail } => detail.clone(),
+    }
+}
+
+/// Errors from validating or decoding an ISO tap roster.
+@derive(Eq, Show)
+pub enum IsoTapError {
+    InvalidTapCount { count: u64 }
+    InvalidSlot { slot: u64 }
+    DuplicateSlot { slot: u64 }
+    DuplicateRecorder { id: u64 }
+    DuplicateVideoInput { id: u64 }
+    UnknownInput { input: u64 }
+    MissingSourceTimecode { slot: u64 }
+    UnexpectedSourceTimecode { slot: u64 }
+    InvalidConfig { slot: u64, detail: str }
+    Malformed { detail: str }
+}
+
+/// Ordered roster of ISO taps with per-input enable flags.
+@derive(Eq, Show)
+pub struct IsoTapRoster {
+    pub taps: Vec<IsoTapConfig>
+}
+
+pub fn IsoTapRoster.new(taps: Vec<IsoTapConfig>) -> IsoTapRoster fails { IsoTapError } {
+    if taps.len() == 0 || taps.len() > MAX_ISO_TAPS {
+        fail IsoTapError.InvalidTapCount { count: taps.len() }
+    }
+    let i: u64 = 0
+    while i < taps.len() {
+        let t = taps[i]
+        t.validate()?
+        let j: u64 = 0
+        while j < i {
+            let o = taps[j]
+            if o.slot == t.slot {
+                fail IsoTapError.DuplicateSlot { slot: t.slot }
+            }
+            if o.recorder_id == t.recorder_id {
+                fail IsoTapError.DuplicateRecorder { id: t.recorder_id }
+            }
+            if o.video_input == t.video_input {
+                fail IsoTapError.DuplicateVideoInput { id: t.video_input }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    IsoTapRoster { taps: taps.clone() }
+}
+
+pub fn IsoTapRoster.enabled_taps(r: IsoTapRoster) -> Vec<IsoTapConfig> {
+    let out: Vec<IsoTapConfig> = []
+    for t in r.taps {
+        if t.enabled { out.push(t.clone()) }
+    }
+    out
+}
+
+pub fn IsoTapRoster.enabled_count(r: IsoTapRoster) -> u64 {
+    let count: u64 = 0
+    for t in r.taps {
+        if t.enabled { count += 1 }
+    }
+    count
+}
+
+pub fn IsoTapRoster.with_input_enabled(r: IsoTapRoster, input: u64, enabled: bool) -> IsoTapRoster fails { IsoTapError } {
+    let out = r.clone()
+    let found: bool = false
+    let i: u64 = 0
+    while i < out.taps.len() {
+        if out.taps[i].video_input == input {
+            out.taps[i].enabled = enabled
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        fail IsoTapError.UnknownInput { input }
+    }
+    out
+}
+
+pub fn IsoTapRoster.to_manifest(r: IsoTapRoster) -> str {
+    let out: str = "${ISO_MANIFEST_HEADER}\n"
+    for t in r.taps {
+        let audio: str = match t.audio_input {
+            .Some(v) => "${v}",
+            .None => "none"
+        }
+        let source: str = match t.timecode_source {
+            .SharedMaster => "master",
+            .SourceOriginal => "original"
+        }
+        let tc: str = match t.source_timecode {
+            .Some(v) => v.format(),
+            .None => "none"
+        }
+        let max_frames: str = match t.policy.max_frames {
+            .Some(v) => "${v}",
+            .None => "none"
+        }
+        let max_bytes: str = match t.policy.max_bytes {
+            .Some(v) => "${v}",
+            .None => "none"
+        }
+        let max_duration: str = match t.policy.max_duration_ns {
+            .Some(v) => "${v}",
+            .None => "none"
+        }
+        let flag: str = if t.enabled { "enabled" } else { "disabled" }
+        out.push("tap ${t.slot} ${t.recorder_id} ${t.video_input} ${audio} ${source} ${tc} ${max_frames} ${max_bytes} ${max_duration} ${t.queue.max_events} ${t.queue.max_bytes} ${flag}\n")
+    }
+    out
+}
+
+priv fn parse_tc_text(text: str) -> Option<freemix.types.Timecode> {
+    if text.len() != 11 { return .None }
+    let b: [u8] = text
+    if !(b[2] == 58 && b[5] == 58) { return .None }
+    if !(b[8] == 58 || b[8] == 59) { return .None }
+    let drop = b[8] == 59
+    let hours = parse_two_digits(b[0], b[1]) ?? return .None
+    let minutes = parse_two_digits(b[3], b[4]) ?? return .None
+    let seconds = parse_two_digits(b[6], b[7]) ?? return .None
+    let frames = parse_two_digits(b[9], b[10]) ?? return .None
+    if minutes >= 60 || seconds >= 60 || frames >= 100 { return .None }
+    .Some(freemix.types.Timecode { hours, minutes, seconds, frames, drop_frame: drop })
+}
+
+priv fn parse_two_digits(a: u8, b: u8) -> Option<u8> {
+    if a < 48 || a > 57 || b < 48 || b > 57 { return .None }
+    .Some((a - 48) * 10 + (b - 48))
+}
+
+pub fn IsoTapRoster.from_manifest(text: str) -> IsoTapRoster fails { IsoTapError } {
+    let lines = text.lines()
+    if lines.len() == 0 || lines[0] != ISO_MANIFEST_HEADER {
+        fail IsoTapError.Malformed { detail: "ISO manifest header is unknown" }
+    }
+    let taps: Vec<IsoTapConfig> = []
+    let i: u64 = 1
+    while i < lines.len() {
+        if lines[i].len() == 0 {
+            i += 1
+            continue
+        }
+        let parts = lines[i].split(" ")
+        if parts.len() != 13 || parts[0] != "tap" {
+            fail IsoTapError.Malformed { detail: "ISO manifest tap line is malformed" }
+        }
+        let slot = try { std.num.parse_u64(parts[1])? } catch { _ => fail IsoTapError.Malformed { detail: "bad slot" } }
+        let recorder_id = try { std.num.parse_u64(parts[2])? } catch { _ => fail IsoTapError.Malformed { detail: "bad recorder" } }
+        let video_input = try { std.num.parse_u64(parts[3])? } catch { _ => fail IsoTapError.Malformed { detail: "bad video input" } }
+        let audio_input: Option<u64> = if parts[4] == "none" {
+            .None
+        } else {
+            .Some(try { std.num.parse_u64(parts[4])? } catch { _ => fail IsoTapError.Malformed { detail: "bad audio input" } })
+        }
+        let timecode_source: IsoTimecodeSource = if parts[5] == "master" {
+            .SharedMaster
+        } else if parts[5] == "original" {
+            .SourceOriginal
+        } else {
+            fail IsoTapError.Malformed { detail: "bad timecode source" }
+        }
+        let source_timecode: Option<freemix.types.Timecode> = if parts[6] == "none" {
+            .None
+        } else {
+            .Some(parse_tc_text(parts[6]) ?? fail IsoTapError.Malformed { detail: "bad timecode" })
+        }
+        let max_frames: Option<u64> = if parts[7] == "none" { .None } else { .Some(try { std.num.parse_u64(parts[7])? } catch { _ => fail IsoTapError.Malformed { detail: "bad max_frames" } }) }
+        let max_bytes: Option<u64> = if parts[8] == "none" { .None } else { .Some(try { std.num.parse_u64(parts[8])? } catch { _ => fail IsoTapError.Malformed { detail: "bad max_bytes" } }) }
+        let max_duration: Option<u64> = if parts[9] == "none" { .None } else { .Some(try { std.num.parse_u64(parts[9])? } catch { _ => fail IsoTapError.Malformed { detail: "bad max_duration" } }) }
+        let queue_events = try { std.num.parse_u64(parts[10])? } catch { _ => fail IsoTapError.Malformed { detail: "bad queue events" } }
+        let queue_bytes = try { std.num.parse_u64(parts[11])? } catch { _ => fail IsoTapError.Malformed { detail: "bad queue bytes" } }
+        let enabled: bool = if parts[12] == "enabled" {
+            true
+        } else if parts[12] == "disabled" {
+            false
+        } else {
+            fail IsoTapError.Malformed { detail: "bad enabled flag" }
+        }
+        taps.push(IsoTapConfig {
+            slot,
+            recorder_id,
+            video_input,
+            audio_input,
+            timecode_source,
+            source_timecode,
+            policy: SegmentPolicy { max_frames, max_bytes, max_duration_ns: max_duration },
+            queue: QueueLimits { max_events: queue_events, max_bytes: queue_bytes },
+            enabled,
+        })
+        i += 1
+    }
+    IsoTapRoster.new(taps)?
+}
+
+/// Sanitizes `track_name` and builds the split-track WAV file name.
+pub fn split_track_file_name(stem: str, track_index: u64, track_name: str) -> str {
+    let sanitized: str = ""
+    let bytes: [u8] = track_name
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45
+        if ok { sanitized.push_byte(b) } else { sanitized.push_byte(95) }
+        i += 1
+    }
+    "${stem}_${zero_padded(track_index + 1, 2)}_${sanitized}.wav"
+}

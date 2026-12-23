@@ -1,0 +1,157 @@
+namespace freemix.ptz
+
+// Bounded VISCA serial exchange model: frame validation on send, reply
+// decoding on receive, queued replies from one read, typed timeouts and
+// counters. A deterministic in-memory byte source stands in for a serial port.
+
+/// Largest command accepted by the serial exchange.
+pub const MAX_VISCA_SERIAL_COMMAND_LEN: u64 = VISCA_MAX_MESSAGE_LEN
+
+/// Counters kept by one serial exchange.
+@derive(Copy, Eq, Show)
+pub struct ViscaSerialCounters {
+    /// Commands successfully written.
+    pub commands: u64
+    /// Replies successfully parsed and returned.
+    pub replies: u64
+    /// Replies the decoder rejected.
+    pub malformed_replies: u64
+    /// Reads that timed out waiting for a reply.
+    pub timeouts: u64
+    /// Command bytes written to the port.
+    pub bytes_written: u64
+}
+
+pub fn ViscaSerialCounters.empty() -> ViscaSerialCounters {
+    ViscaSerialCounters { commands: 0, replies: 0, malformed_replies: 0, timeouts: 0, bytes_written: 0 }
+}
+
+/// Why a serial VISCA exchange failed.
+@derive(Eq, Show)
+pub enum ViscaSerialError {
+    /// A command is empty, longer than a VISCA message, lacks its terminator,
+    /// or embeds one.
+    InvalidCommand
+    /// No complete reply arrived before the port's read timeout.
+    Timeout
+    /// The port failed; the detail is kept for diagnostics.
+    Io(str)
+    /// A complete reply did not decode.
+    Malformed(ViscaParseError)
+}
+
+/// One camera's blocking VISCA serial link over an in-memory port.
+pub struct ViscaSerialTransport {
+    priv incoming: Vec<u8>
+    priv incoming_pos: u64
+    priv written: Vec<u8>
+    priv decoder: ViscaReplyDecoder
+    priv queued: Vec<ViscaDecoded>
+    priv blocked: bool
+    priv counters: ViscaSerialCounters
+    priv timeout_ms: u64
+}
+
+pub fn ViscaSerialTransport.new(replies: [u8], timeout_ms: u64) -> ViscaSerialTransport {
+    let bytes: Vec<u8> = Vec.new()
+    for byte in replies { bytes.push(byte) }
+    ViscaSerialTransport {
+        incoming: bytes,
+        incoming_pos: 0,
+        written: Vec.new(),
+        decoder: ViscaReplyDecoder.new(),
+        queued: Vec.new(),
+        blocked: false,
+        counters: ViscaSerialCounters.empty(),
+        timeout_ms,
+    }
+}
+
+pub fn ViscaSerialTransport.set_blocked(
+    mut transport: ViscaSerialTransport,
+    blocked: bool,
+) -> ViscaSerialTransport {
+    transport.blocked = blocked
+    transport.clone()
+}
+
+pub fn ViscaSerialTransport.timeout_ms(transport: ViscaSerialTransport) -> u64 {
+    transport.timeout_ms
+}
+
+pub fn ViscaSerialTransport.counters(transport: ViscaSerialTransport) -> ViscaSerialCounters {
+    transport.counters
+}
+
+pub fn ViscaSerialTransport.written(transport: ViscaSerialTransport) -> Vec<u8> {
+    transport.written.clone()
+}
+
+/// Writes one complete VISCA command frame.
+pub fn ViscaSerialTransport.send(
+    mut transport: ViscaSerialTransport,
+    command: [u8],
+) -> () fails { ViscaSerialError } {
+    if command.len() == 0
+        || command.len() > MAX_VISCA_SERIAL_COMMAND_LEN
+        || command[command.len() - 1] != VISCA_TERMINATOR
+    {
+        fail ViscaSerialError.InvalidCommand
+    }
+    for i in 0..command.len() - 1 {
+        if command[i] == VISCA_TERMINATOR {
+            fail ViscaSerialError.InvalidCommand
+        }
+    }
+    for byte in command {
+        transport.written.push(byte)
+    }
+    transport.counters.commands += 1
+    transport.counters.bytes_written += command.len()
+}
+
+/// Waits for the next complete reply.
+pub fn ViscaSerialTransport.receive(
+    mut transport: ViscaSerialTransport,
+) -> ViscaReply fails { ViscaSerialError } {
+    if transport.queued.len() == 0 {
+        if transport.incoming_pos < transport.incoming.len() {
+            let remaining = transport.incoming.clone()
+            let start = transport.incoming_pos
+            transport.incoming_pos = transport.incoming.len()
+            let slice = remaining[start..].to_vec()
+            let decoded = transport.decoder.push(slice.view_of())
+            for item in move decoded {
+                transport.queued.push(item)
+            }
+        }
+    }
+    let next = std.Vec.try_remove(mut transport.queued, 0)
+    match next {
+        .Some(.Reply(reply)) => {
+            transport.counters.replies += 1
+            reply
+        }
+        .Some(.Malformed(error)) => {
+            transport.counters.malformed_replies += 1
+            fail ViscaSerialError.Malformed(error)
+        }
+        .None => {
+            if transport.blocked {
+                transport.counters.timeouts += 1
+                fail ViscaSerialError.Timeout
+            } else {
+                fail ViscaSerialError.Io("unexpected end of serial stream")
+            }
+        }
+    }
+}
+
+/// Sends one command and waits for its first reply.
+pub fn ViscaSerialTransport.transaction(
+    mut transport: ViscaSerialTransport,
+    command: [u8],
+) -> ViscaReply fails { ViscaSerialError } {
+    transport.send(command)?
+    transport.receive()?
+}

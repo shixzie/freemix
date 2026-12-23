@@ -1,0 +1,946 @@
+namespace freemix.playback
+
+/// Maximum number of slides in one slideshow.
+pub const MAX_SLIDES: u64 = 65_536
+/// Maximum per-slide hold duration in output frames.
+pub const MAX_SLIDE_DURATION_FRAMES: u64 = 4_294_967_296
+/// Maximum crossfade length in output frames.
+pub const MAX_SLIDE_TRANSITION_FRAMES: u32 = 3_600
+/// Maximum source image width or height in pixels.
+pub const MAX_SLIDE_SOURCE_DIMENSION: u32 = 65_536
+/// Maximum filename length in bytes.
+pub const MAX_SLIDE_FILENAME_BYTES: u64 = 1_024
+/// Maximum number of entries returned by `Slideshow.browser_page`.
+pub const MAX_SLIDE_BROWSER_PAGE: u64 = 1_024
+/// Default slide count above which thumbnails are suppressed.
+pub const DEFAULT_LARGE_SET_THRESHOLD: u64 = 500
+/// Full incoming weight in basis points.
+pub const FULL_MIX_BASIS_POINTS: u16 = 10_000
+
+/// An integer pixel rectangle inside a source image.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct PixelRect { pub x: u32, pub y: u32, pub width: u32, pub height: u32 }
+
+pub fn PixelRect.new(x: u32, y: u32, width: u32, height: u32) -> PixelRect {
+    PixelRect { x, y, width, height }
+}
+
+pub fn PixelRect.fits(r: PixelRect, source_width: u32, source_height: u32) -> bool {
+    r.width > 0 && r.height > 0
+        && r.x.to_u64() + r.width.to_u64() <= source_width.to_u64()
+        && r.y.to_u64() + r.height.to_u64() <= source_height.to_u64()
+}
+
+/// Ken Burns motion from a start crop to an end crop.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct KenBurns { pub start: PixelRect, pub end: PixelRect }
+
+/// An exact rational crop rectangle: every coordinate is `numerator / denominator`
+/// source pixels, fully reduced.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct CropRect {
+    pub x: u64,
+    pub y: u64,
+    pub width: u64,
+    pub height: u64,
+    pub denominator: u64,
+}
+
+pub fn CropRect.x_numerator(c: CropRect) -> u64 { c.x }
+pub fn CropRect.y_numerator(c: CropRect) -> u64 { c.y }
+pub fn CropRect.width_numerator(c: CropRect) -> u64 { c.width }
+pub fn CropRect.height_numerator(c: CropRect) -> u64 { c.height }
+pub fn CropRect.denominator(c: CropRect) -> u64 { c.denominator }
+
+pub fn CropRect.as_pixel_rect(c: CropRect) -> Option<PixelRect> {
+    if c.denominator != 1 { return .None }
+    let max32 = 4_294_967_295
+    if c.x > max32 || c.y > max32 || c.width > max32 || c.height > max32 { return .None }
+    .Some(PixelRect {
+        x: c.x.to_u32(),
+        y: c.y.to_u32(),
+        width: c.width.to_u32(),
+        height: c.height.to_u32(),
+    })
+}
+
+/// One still-image slide.
+@derive(Eq, Show, std.Json)
+pub struct Slide {
+    id: SlideId,
+    filename: str,
+    source_width: u32,
+    source_height: u32,
+    duration: Option<u64>,
+    ken_burns: Option<KenBurns>,
+}
+
+pub fn Slide.new(id: SlideId, filename: str, source_width: u32, source_height: u32) -> Slide {
+    Slide {
+        id,
+        filename: filename.clone(),
+        source_width,
+        source_height,
+        duration: Option.None,
+        ken_burns: Option.None,
+    }
+}
+
+pub fn Slide.with_duration(s: Slide, frames: u64) -> Slide {
+    let out = s.clone()
+    out.duration = Option.Some(frames)
+    out
+}
+
+pub fn Slide.with_ken_burns(s: Slide, motion: KenBurns) -> Slide {
+    let out = s.clone()
+    out.ken_burns = Option.Some(motion)
+    out
+}
+
+pub fn Slide.id(s: Slide) -> SlideId { s.id }
+
+pub fn Slide.filename(s: Slide) -> str { s.filename.clone() }
+
+pub fn Slide.source_size(s: Slide) -> (u32, u32) { (s.source_width, s.source_height) }
+
+pub fn Slide.duration(s: Slide) -> Option<u64> { s.duration }
+
+pub fn Slide.ken_burns(s: Slide) -> Option<KenBurns> { s.ken_burns }
+
+/// Transition between consecutive slides.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SlideTransition { Cut, Crossfade { frames: u32 } }
+
+pub fn SlideTransition.frames(t: SlideTransition) -> u64 {
+    match t {
+        .Cut => 0,
+        .Crossfade { frames } => frames.to_u64(),
+    }
+}
+
+/// Play order.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SlideOrder { Ordered, Random { seed: u64 } }
+
+/// Slideshow configuration.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SlideshowConfig {
+    pub default_duration_frames: u64,
+    pub transition: SlideTransition,
+    pub order: SlideOrder,
+    pub loop_show: bool,
+    pub large_set_threshold: u64,
+    pub suppress_thumbnails: bool,
+    pub auto_advance: bool,
+}
+
+pub fn SlideshowConfig.new(default_duration_frames: u64) -> SlideshowConfig {
+    SlideshowConfig {
+        default_duration_frames,
+        transition: .Cut,
+        order: .Ordered,
+        loop_show: false,
+        large_set_threshold: DEFAULT_LARGE_SET_THRESHOLD,
+        suppress_thumbnails: false,
+        auto_advance: true,
+    }
+}
+
+/// Which Ken Burns rectangle failed validation.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum RectEdge { Start, End }
+
+@derive(Eq, Show, std.Json)
+pub enum SlideshowError {
+    Empty
+    TooManySlides { count: u64, max: u64 }
+    DuplicateSlide { slide: SlideId }
+    InvalidFilename { slide: SlideId }
+    InvalidSourceSize { slide: SlideId }
+    InvalidDuration { slide: SlideId }
+    CropOutOfBounds { slide: SlideId, edge: RectEdge }
+    InvalidDefaultDuration
+    InvalidTransition { frames: u32 }
+    ZeroLargeSetThreshold
+}
+
+@derive(Eq, Show, std.Json)
+pub enum SlideshowEditError {
+    Invalid { error: SlideshowError }
+    DuplicateSlide { slide: SlideId }
+    UnknownSlide { slide: SlideId }
+    OnAir { slide: SlideId }
+    IndexOutOfRange { index: u64, len: u64 }
+    TooManySlides { max: u64 }
+}
+
+/// One visible slide in an output frame.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SlideView {
+    pub id: SlideId,
+    pub local_frame: u64,
+    pub crop: CropRect,
+}
+
+/// The output for one tick.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SlideshowFrame {
+    pub frame: u64,
+    pub cycle: u64,
+    pub outgoing: Option<SlideView>,
+    pub incoming: SlideView,
+    pub mix_basis_points: u16,
+    pub at_end: bool,
+}
+
+/// A browser/list label for one slide.
+@derive(Eq, Show, std.Json)
+pub struct SlideBrowserEntry {
+    pub id: SlideId,
+    pub filename: str,
+    pub show_thumbnail: bool,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct OnAir {
+    id: SlideId,
+    duration: u64,
+    source_width: u32,
+    source_height: u32,
+    ken_burns: Option<KenBurns>,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum Phase {
+    Hold { slide: OnAir, elapsed: u64 }
+    Transition { outgoing: OnAir, incoming: OnAir, step: u64, outgoing_base: u64 }
+}
+
+priv struct NextPlan {
+    id: SlideId,
+    new_cycle: bool,
+    pending: Vec<SlideId>,
+}
+
+priv fn validate_optional_duration(frames: u64) -> bool {
+    frames >= 1 && frames <= MAX_SLIDE_DURATION_FRAMES
+}
+
+priv fn filename_has_nul(name: str) -> bool {
+    let i: u64 = 0
+    while i < name.len {
+        if name.byte(i) == 0 { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn validate_slide(slide: Slide) -> () fails { SlideshowError } {
+    let id = slide.id
+    if slide.filename.len == 0 || slide.filename.len > MAX_SLIDE_FILENAME_BYTES
+        || filename_has_nul(slide.filename)
+    {
+        fail SlideshowError.InvalidFilename { slide: id }
+    }
+    if slide.source_width == 0 || slide.source_height == 0
+        || slide.source_width > MAX_SLIDE_SOURCE_DIMENSION
+        || slide.source_height > MAX_SLIDE_SOURCE_DIMENSION
+    {
+        fail SlideshowError.InvalidSourceSize { slide: id }
+    }
+    match slide.duration {
+        .Some(frames) => {
+            if !validate_optional_duration(frames) { fail SlideshowError.InvalidDuration { slide: id } }
+        },
+        .None => {},
+    }
+    match slide.ken_burns {
+        .Some(motion) => {
+            if !motion.start.fits(slide.source_width, slide.source_height) {
+                fail SlideshowError.CropOutOfBounds { slide: id, edge: .Start }
+            }
+            if !motion.end.fits(slide.source_width, slide.source_height) {
+                fail SlideshowError.CropOutOfBounds { slide: id, edge: .End }
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn validate_config(config: SlideshowConfig) -> () fails { SlideshowError } {
+    if !validate_optional_duration(config.default_duration_frames) {
+        fail SlideshowError.InvalidDefaultDuration
+    }
+    match config.transition {
+        .Crossfade { frames } => {
+            if frames == 0 || frames > MAX_SLIDE_TRANSITION_FRAMES {
+                fail SlideshowError.InvalidTransition { frames }
+            }
+        },
+        .Cut => {},
+    }
+    if config.large_set_threshold == 0 {
+        fail SlideshowError.ZeroLargeSetThreshold
+    }
+}
+
+priv fn vec_has_id(ids: Vec<SlideId>, id: SlideId) -> bool {
+    for existing in ids {
+        if existing == id { return true }
+    }
+    false
+}
+
+priv fn vec_add_id(ids: Vec<SlideId>, id: SlideId) -> Vec<SlideId> {
+    let out = ids.clone()
+    if !vec_has_id(ids, id) { out.push(id) }
+    out
+}
+
+priv fn vec_remove_id(ids: Vec<SlideId>, id: SlideId) -> Vec<SlideId> {
+    let out: Vec<SlideId> = []
+    for existing in ids {
+        if existing != id { out.push(existing) }
+    }
+    out
+}
+
+priv fn remove_slide_at(slides: Vec<Slide>, index: u64) -> (Slide, Vec<Slide>) {
+    let owned = slides.clone()
+    let out: Vec<Slide> = []
+    let removed: Option<Slide> = Option.None
+    let i: u64 = 0
+    for slide in move owned {
+        if i == index {
+            removed = Option.Some(slide)
+        } else {
+            out.push(slide)
+        }
+        i += 1
+    }
+    let gone = match removed {
+        .Some(slide) => slide,
+        .None => Slide.new(SlideId.new(0), "missing", 1, 1),
+    }
+    (gone, out)
+}
+
+priv fn insert_slide_at(slides: Vec<Slide>, index: u64, slide: Slide) -> Vec<Slide> {
+    let owned = slides.clone()
+    let out: Vec<Slide> = []
+    let i: u64 = 0
+    let inserted = false
+    for existing in move owned {
+        if i == index {
+            out.push(slide.clone())
+            inserted = true
+        }
+        out.push(existing)
+        i += 1
+    }
+    if !inserted { out.push(slide.clone()) }
+    out
+}
+
+priv fn vec_pop_front_id(mut ids: Vec<SlideId>) -> Option<SlideId> {
+    if ids.len() == 0 { return .None }
+    let head = ids[0]
+    let rest: Vec<SlideId> = []
+    let i: u64 = 1
+    while i < ids.len() {
+        rest.push(ids[i])
+        i += 1
+    }
+    ids = rest
+    .Some(head)
+}
+
+priv fn splitmix_value(state: u64) -> u64 {
+    let z = state
+    let z1 = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    let z2 = (z1 ^ (z1 >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB)
+    z2 ^ (z2 >> 31)
+}
+
+priv fn random_cycle(slides: Vec<Slide>, seed: u64, cycle: u64, avoid_first: Option<SlideId>) -> Vec<SlideId> {
+    let order: Vec<SlideId> = []
+    for slide in slides {
+        order.push(slide.id)
+    }
+    let mut_state: u64 = seed ^ cycle.wrapping_mul(0xA076_1D64_78BD_642F) ^ 0x5D1D_E5A0_5EED_0001
+    if order.len() > 1 {
+        let index: u64 = order.len() - 1
+        while index >= 1 {
+            let bound = index + 1
+            mut_state = mut_state.wrapping_add(0x9E37_79B9_7F4A_7C15)
+            let pick = (splitmix_value(mut_state) % bound)
+            order.swap(index, pick)
+            if index == 1 { break }
+            index -= 1
+        }
+    }
+    match avoid_first {
+        .Some(id) => {
+            if order.len() > 1 && order[0] == id {
+                order.swap(0, order.len() - 1)
+            }
+        },
+        .None => {},
+    }
+    order
+}
+
+priv fn on_air(slide: Slide, config: SlideshowConfig) -> OnAir {
+    OnAir {
+        id: slide.id,
+        duration: match slide.duration {
+            .Some(d) => d,
+            .None => config.default_duration_frames,
+        },
+        source_width: slide.source_width,
+        source_height: slide.source_height,
+        ken_burns: slide.ken_burns,
+    }
+}
+
+priv fn abs_i64(v: i64) -> i64 {
+    if v < 0 { 0 - v } else { v }
+}
+
+priv fn gcd_i64(a: i64, b: i64) -> i64 {
+    loop (x: i64 = a, y: i64 = b) {
+        if y == 0 {
+            if x < 1 { break 1 } else { break x }
+        }
+        continue(y, x % y)
+    }
+}
+
+priv fn crop_at(slide: OnAir, k: u64, span: u64) -> CropRect {
+    let full = PixelRect { x: 0, y: 0, width: slide.source_width, height: slide.source_height }
+    let motion = match slide.ken_burns {
+        .Some(m) => m,
+        .None => KenBurns { start: full, end: full },
+    }
+    let span_den = if span > 1 { (span - 1).to_i64() } else { 1 }
+    let kk = k.to_i64()
+    let x = motion.start.x.to_i64() * span_den + (motion.end.x.to_i64() - motion.start.x.to_i64()) * kk
+    let y = motion.start.y.to_i64() * span_den + (motion.end.y.to_i64() - motion.start.y.to_i64()) * kk
+    let w = motion.start.width.to_i64() * span_den + (motion.end.width.to_i64() - motion.start.width.to_i64()) * kk
+    let h = motion.start.height.to_i64() * span_den + (motion.end.height.to_i64() - motion.start.height.to_i64()) * kk
+    let divisor = gcd_i64(span_den, abs_i64(x))
+    let divisor2 = gcd_i64(divisor, abs_i64(y))
+    let divisor3 = gcd_i64(divisor2, abs_i64(w))
+    let divisor4 = gcd_i64(divisor3, abs_i64(h))
+    CropRect {
+        x: (x / divisor4).to_u64(),
+        y: (y / divisor4).to_u64(),
+        width: (w / divisor4).to_u64(),
+        height: (h / divisor4).to_u64(),
+        denominator: (span_den / divisor4).to_u64(),
+    }
+}
+
+priv fn view_of(slide: OnAir, local_frame: u64, transition_frames: u64) -> SlideView {
+    let span = slide.duration + 2 * transition_frames
+    let clamped = if local_frame > span - 1 { span - 1 } else { local_frame }
+    SlideView {
+        id: slide.id,
+        local_frame,
+        crop: crop_at(slide, clamped, span),
+    }
+}
+
+/// Deterministic slideshow transport.
+priv fn validate_slide_edit(slide: Slide) -> () fails { SlideshowEditError } {
+    let outcome: Option<SlideshowError> = try { validate_slide(slide)?; Option.None } catch {
+        error => Option.Some(error)
+    }
+    match outcome {
+        .Some(error) => fail SlideshowEditError.Invalid { error },
+        .None => {},
+    }
+}
+
+pub struct Slideshow {
+    slides: Vec<Slide>,
+    config: SlideshowConfig,
+    phase: Phase,
+    cycle: u64,
+    frame: u64,
+    pending: Vec<SlideId>,
+    played: Vec<SlideId>,
+    retiring: Vec<SlideId>,
+}
+
+pub fn Slideshow.new(slides: Vec<Slide>, config: SlideshowConfig) -> Slideshow fails { SlideshowError } {
+    validate_config(config)?
+    if slides.len() == 0 { fail SlideshowError.Empty }
+    if slides.len() > MAX_SLIDES {
+        fail SlideshowError.TooManySlides { count: slides.len(), max: MAX_SLIDES }
+    }
+    let seen: Vec<SlideId> = []
+    for slide in slides {
+        if vec_has_id(seen, slide.id) { fail SlideshowError.DuplicateSlide { slide: slide.id } }
+        seen.push(slide.id)
+        validate_slide(slide)?
+    }
+    let pending = match config.order {
+        .Ordered => [],
+        .Random { seed } => random_cycle(slides, seed, 0, Option.None),
+    }
+    let first_id = match config.order {
+        .Ordered => slides[0].id,
+        .Random { .. } => match vec_pop_front_id(mut pending) {
+            .Some(id) => id,
+            .None => slides[0].id,
+        },
+    }
+    let first_index = find_slide_index(slides, first_id) ?? 0
+    let first = on_air(slides[first_index], config)
+    let played: Vec<SlideId> = [first_id]
+    let show = Slideshow {
+        slides: slides.clone(),
+        config,
+        phase: Phase.Hold { slide: first, elapsed: 0 },
+        cycle: 0,
+        frame: 0,
+        pending,
+        played,
+        retiring: [],
+    }
+    show
+}
+
+pub fn Slideshow.new_at(
+    slides: Vec<Slide>,
+    config: SlideshowConfig,
+    first: SlideId,
+) -> Slideshow fails { SlideshowError } {
+    let show = Slideshow.new(slides, config)?
+    let index = find_slide_index(show.slides, first)
+    let idx = match index {
+        .Some(value) => value,
+        .None => fail SlideshowError.Empty,
+    }
+    show.phase = Phase.Hold { slide: on_air(show.slides[idx], config), elapsed: 0 }
+    show.played = [first]
+    match config.order {
+        .Random { seed } => {
+            let order = random_cycle(show.slides, seed, 0, Option.None)
+            let filtered = vec_remove_id(order, first)
+            show.pending = filtered
+        },
+        .Ordered => {},
+    }
+    show
+}
+
+priv fn find_slide_index(slides: Vec<Slide>, id: SlideId) -> Option<u64> {
+    let i: u64 = 0
+    while i < slides.len() {
+        if slides[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn Slideshow.slides(show: Slideshow) -> Vec<Slide> { show.slides.clone() }
+
+pub fn Slideshow.config(show: Slideshow) -> SlideshowConfig { show.config }
+
+pub fn Slideshow.cycle(show: Slideshow) -> u64 { show.cycle }
+
+pub fn Slideshow.len(show: Slideshow) -> u64 { show.slides.len() }
+
+pub fn Slideshow.is_empty(show: Slideshow) -> bool { show.slides.len() == 0 }
+
+pub fn Slideshow.on_air(show: Slideshow) -> Vec<SlideId> {
+    match show.phase {
+        .Hold { slide, .. } => [slide.id],
+        .Transition { outgoing, incoming, .. } => [outgoing.id, incoming.id],
+    }
+}
+
+pub fn Slideshow.peek_next(show: Slideshow) -> Option<SlideId> {
+    match show.phase {
+        .Hold { slide, .. } => match show.plan_next(slide.id) {
+            .Some(plan) => .Some(plan.id),
+            .None => .None,
+        },
+        .Transition { .. } => .None,
+    }
+}
+
+pub fn Slideshow.is_large_set(show: Slideshow) -> bool {
+    show.slides.len() > show.config.large_set_threshold
+}
+
+pub fn Slideshow.thumbnails_suppressed(show: Slideshow) -> bool {
+    show.config.suppress_thumbnails || show.is_large_set()
+}
+
+pub fn Slideshow.browser_page(
+    show: Slideshow,
+    offset: u64,
+    limit: u64,
+) -> Vec<SlideBrowserEntry> fails { SlideshowEditError } {
+    if offset > show.slides.len() {
+        fail SlideshowEditError.IndexOutOfRange { index: offset, len: show.slides.len() }
+    }
+    let show_thumbnail = !show.thumbnails_suppressed()
+    let out: Vec<SlideBrowserEntry> = []
+    let capped = std.num.min<u64>(limit, MAX_SLIDE_BROWSER_PAGE)
+    let i: u64 = offset
+    while i < show.slides.len() && i < offset + capped {
+        out.push(SlideBrowserEntry {
+            id: show.slides[i].id,
+            filename: show.slides[i].filename.clone(),
+            show_thumbnail,
+        })
+        i += 1
+    }
+    out
+}
+
+pub fn Slideshow.insert(mut show: Slideshow, index: u64, slide: Slide) -> () fails { SlideshowEditError } {
+    if index > show.slides.len() {
+        fail SlideshowEditError.IndexOutOfRange { index, len: show.slides.len() }
+    }
+    if show.slides.len() >= MAX_SLIDES {
+        fail SlideshowEditError.TooManySlides { max: MAX_SLIDES }
+    }
+    match find_slide_index(show.slides, slide.id) {
+        .Some(_) => fail SlideshowEditError.DuplicateSlide { slide: slide.id },
+        .None => {},
+    }
+    validate_slide_edit(slide)?
+    let id = slide.id
+    show.slides = insert_slide_at(show.slides, index, slide)
+    match show.config.order {
+        .Random { .. } => {
+            if !vec_has_id(show.played, id) {
+                show.pending.push(id)
+            }
+        },
+        .Ordered => {},
+    }
+}
+
+pub fn Slideshow.remove(mut show: Slideshow, id: SlideId) -> Slide fails { SlideshowEditError } {
+    let index = match find_slide_index(show.slides, id) {
+        .Some(value) => value,
+        .None => fail SlideshowEditError.UnknownSlide { slide: id },
+    }
+    for on_air_id in show.on_air() {
+        if on_air_id == id { fail SlideshowEditError.OnAir { slide: id } }
+    }
+    show.pending = vec_remove_id(show.pending, id)
+    let (removed, rest) = remove_slide_at(show.slides, index)
+    show.slides = rest
+    removed
+}
+
+pub fn Slideshow.move_slide(mut show: Slideshow, id: SlideId, index: u64) -> () fails { SlideshowEditError } {
+    let from = match find_slide_index(show.slides, id) {
+        .Some(value) => value,
+        .None => fail SlideshowEditError.UnknownSlide { slide: id },
+    }
+    if index >= show.slides.len() {
+        fail SlideshowEditError.IndexOutOfRange { index, len: show.slides.len() }
+    }
+    let (slide, rest) = remove_slide_at(show.slides, from)
+    show.slides = insert_slide_at(rest, index, slide)
+}
+
+pub fn Slideshow.current(show: Slideshow) -> SlideId {
+    match show.phase {
+        .Hold { slide, .. } => slide.id,
+        .Transition { incoming, .. } => incoming.id,
+    }
+}
+
+pub fn Slideshow.index_of(show: Slideshow, id: SlideId) -> Option<u64> {
+    find_slide_index(show.slides, id)
+}
+
+pub fn Slideshow.is_retiring(show: Slideshow, id: SlideId) -> bool {
+    vec_has_id(show.retiring, id)
+}
+
+pub fn Slideshow.tick(mut show: Slideshow) -> SlideshowFrame {
+    let frame = show.render()
+    show.advance()
+    show.frame = show.frame.saturating_add(1)
+    frame
+}
+
+priv fn Slideshow.transition_frames(show: Slideshow) -> u64 {
+    show.config.transition.frames()
+}
+
+priv fn Slideshow.render(show: Slideshow) -> SlideshowFrame {
+    let t = show.transition_frames()
+    match show.phase {
+        .Hold { slide, elapsed } => SlideshowFrame {
+            frame: show.frame,
+            cycle: show.cycle,
+            outgoing: Option.None,
+            incoming: view_of(slide, t + elapsed, t),
+            mix_basis_points: FULL_MIX_BASIS_POINTS,
+            at_end: show.config.auto_advance && elapsed >= slide.duration,
+        },
+        .Transition { outgoing, incoming, step, outgoing_base } => {
+            let mix = (step + 1) * FULL_MIX_BASIS_POINTS.to_u64() / (t + 1)
+            let clamped = if mix > 65_535 { 65_535 } else { mix }
+            SlideshowFrame {
+                frame: show.frame,
+                cycle: show.cycle,
+                outgoing: Option.Some(view_of(outgoing, outgoing_base + step, t)),
+                incoming: view_of(incoming, step, t),
+                mix_basis_points: clamped.to_u16(),
+                at_end: false,
+            }
+        },
+    }
+}
+
+priv fn Slideshow.advance(mut show: Slideshow) {
+    let t = show.transition_frames()
+    let phase = match show.phase {
+        .Hold { slide, elapsed } => {
+            let next_elapsed = elapsed.saturating_add(1)
+            if next_elapsed < slide.duration {
+                Phase.Hold { slide, elapsed: next_elapsed }
+            } else if !show.config.auto_advance {
+                let clamped = std.num.min<u64>(next_elapsed, slide.duration)
+                Phase.Hold { slide, elapsed: clamped }
+            } else {
+                match show.plan_next(slide.id) {
+                    .Some(plan) => {
+                        let incoming = show.commit(plan)
+                        if t == 0 {
+                            Phase.Hold { slide: incoming, elapsed: 0 }
+                        } else {
+                            Phase.Transition {
+                                outgoing: slide,
+                                incoming,
+                                step: 0,
+                                outgoing_base: t + slide.duration,
+                            }
+                        }
+                    },
+                    .None => {
+                        let clamped = std.num.min<u64>(next_elapsed, slide.duration)
+                        Phase.Hold { slide, elapsed: clamped }
+                    },
+                }
+            }
+        },
+        .Transition { outgoing, incoming, step, outgoing_base } => {
+            let next_step = step + 1
+            if next_step >= t {
+                Phase.Hold { slide: incoming, elapsed: 0 }
+            } else {
+                Phase.Transition { outgoing, incoming, step: next_step, outgoing_base }
+            }
+        },
+    }
+    show.phase = phase
+    show.retire_off_air()
+}
+
+priv fn Slideshow.retire_off_air(mut show: Slideshow) {
+    if show.retiring.len() == 0 { return }
+    let on_air_ids = show.on_air()
+    let gone: Vec<SlideId> = []
+    for id in show.retiring {
+        let visible = false
+        for air in on_air_ids {
+            if air == id { visible = true }
+        }
+        if !visible { gone.push(id) }
+    }
+    for id in gone {
+        show.retiring = vec_remove_id(show.retiring, id)
+        show.pending = vec_remove_id(show.pending, id)
+        match find_slide_index(show.slides, id) {
+            .Some(index) => {
+                let (_removed, rest) = remove_slide_at(show.slides, index)
+                show.slides = rest
+            },
+            .None => {},
+        }
+    }
+}
+
+pub fn Slideshow.jump(mut show: Slideshow, id: SlideId) -> () fails { SlideshowEditError } {
+    let index = match find_slide_index(show.slides, id) {
+        .Some(value) => value,
+        .None => fail SlideshowEditError.UnknownSlide { slide: id },
+    }
+    let t = show.transition_frames()
+    let shown = match show.phase {
+        .Hold { slide, elapsed } => (slide, t + elapsed),
+        .Transition { incoming, step, .. } => (incoming, step),
+    }
+    let (shown_slide, local) = shown
+    if shown_slide.id == id { return () }
+    show.played = vec_add_id(show.played, id)
+    show.pending = vec_remove_id(show.pending, id)
+    let incoming = on_air(show.slides[index], show.config)
+    show.phase = if t == 0 {
+        Phase.Hold { slide: incoming, elapsed: 0 }
+    } else {
+        Phase.Transition { outgoing: shown_slide, incoming, step: 0, outgoing_base: local }
+    }
+    show.retire_off_air()
+}
+
+pub fn Slideshow.jump_next(mut show: Slideshow) -> Option<SlideId> {
+    let current_id = match show.phase {
+        .Hold { slide, .. } => slide.id,
+        .Transition { .. } => return .None,
+    }
+    let plan = match show.plan_next(current_id) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let id = plan.id
+    if plan.new_cycle {
+        show.cycle = show.cycle.saturating_add(1)
+        show.played = []
+    }
+    show.pending = plan.pending.clone()
+    show.played = vec_add_id(show.played, id)
+    let jumped = try { show.jump(id)?; true } catch { _ => false }
+    if !jumped { return .None }
+    .Some(id)
+}
+
+pub fn Slideshow.sync(mut show: Slideshow, slides: Vec<Slide>) -> () fails { SlideshowEditError } {
+    if slides.len() == 0 {
+        fail SlideshowEditError.Invalid { error: SlideshowError.Empty }
+    }
+    if slides.len() > MAX_SLIDES {
+        fail SlideshowEditError.TooManySlides { max: MAX_SLIDES }
+    }
+    let seen: Vec<SlideId> = []
+    for slide in slides {
+        if vec_has_id(seen, slide.id) {
+            fail SlideshowEditError.DuplicateSlide { slide: slide.id }
+        }
+        seen.push(slide.id)
+        validate_slide_edit(slide)?
+    }
+    let mut_next = slides.clone()
+    let retiring: Vec<SlideId> = []
+    for id in show.on_air() {
+        if vec_has_id(seen, id) { continue }
+        match find_slide_index(show.slides, id) {
+            .Some(old_index) => {
+                let old = show.slides[old_index].clone()
+                let index = std.num.min<u64>(old_index, mut_next.len())
+                mut_next = insert_slide_at(mut_next, index, old)
+                retiring.push(id)
+            },
+            .None => {},
+        }
+    }
+    if mut_next.len() > MAX_SLIDES {
+        fail SlideshowEditError.TooManySlides { max: MAX_SLIDES }
+    }
+    match show.config.order {
+        .Random { .. } => {
+            let kept_pending: Vec<SlideId> = []
+            for id in show.pending {
+                if vec_has_id(seen, id) && !vec_has_id(retiring, id) {
+                    kept_pending.push(id)
+                }
+            }
+            show.pending = kept_pending
+            for slide in mut_next {
+                if !vec_has_id(show.played, slide.id)
+                    && !vec_has_id(show.pending, slide.id)
+                    && !vec_has_id(retiring, slide.id)
+                {
+                    show.pending.push(slide.id)
+                }
+            }
+        },
+        .Ordered => {},
+    }
+    let kept_played: Vec<SlideId> = []
+    for id in show.played {
+        if vec_has_id(seen, id) || vec_has_id(retiring, id) {
+            kept_played.push(id)
+        }
+    }
+    show.played = kept_played
+    show.slides = mut_next
+    show.retiring = retiring
+}
+
+priv fn Slideshow.commit(mut show: Slideshow, plan: NextPlan) -> OnAir {
+    if plan.new_cycle {
+        show.cycle = show.cycle.saturating_add(1)
+        show.played = []
+    }
+    show.pending = plan.pending.clone()
+    show.played = vec_add_id(show.played, plan.id)
+    let index = find_slide_index(show.slides, plan.id) ?? 0
+    on_air(show.slides[index], show.config)
+}
+
+priv fn Slideshow.plan_next(show: Slideshow, current: SlideId) -> Option<NextPlan> {
+    match show.config.order {
+        .Ordered => {
+            let index = find_slide_index(show.slides, current)
+            let idx = match index {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            if idx + 1 < show.slides.len() {
+                .Some(NextPlan {
+                    id: show.slides[idx + 1].id,
+                    new_cycle: false,
+                    pending: [],
+                })
+            } else if show.config.loop_show {
+                .Some(NextPlan { id: show.slides[0].id, new_cycle: true, pending: [] })
+            } else {
+                .None
+            }
+        },
+        .Random { seed } => {
+            if show.pending.len() > 0 {
+                let head = show.pending[0]
+                let rest: Vec<SlideId> = []
+                let i: u64 = 1
+                while i < show.pending.len() {
+                    rest.push(show.pending[i])
+                    i += 1
+                }
+                return .Some(NextPlan { id: head, new_cycle: false, pending: rest })
+            }
+            if !show.config.loop_show { return .None }
+            let next_cycle = show.cycle.saturating_add(1)
+            let live = show.live_slides()
+            let order = random_cycle(live, seed, next_cycle, Option.Some(current))
+            let head = match vec_pop_front_id(mut order) {
+                .Some(value) => value,
+                .None => return .None,
+            }
+            .Some(NextPlan { id: head, new_cycle: true, pending: order })
+        },
+    }
+}
+
+priv fn Slideshow.live_slides(show: Slideshow) -> Vec<Slide> {
+    let out: Vec<Slide> = []
+    for slide in show.slides {
+        if !vec_has_id(show.retiring, slide.id) { out.push(slide.clone()) }
+    }
+    out
+}

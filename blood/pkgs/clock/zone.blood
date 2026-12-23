@@ -1,0 +1,545 @@
+/// Explicit time-zone descriptions without a time-zone database: fixed offsets and one
+/// annual POSIX daylight-saving rule.
+namespace freemix.clock
+
+const MAX_ABBREVIATION_LEN: u64 = 16
+/// POSIX limits offsets to 24 hours; minutes and seconds may be added.
+const MAX_OFFSET_SECONDS: i64 = 24 * 3_600 + 59 * 60 + 59
+/// RFC 8536 extends the transition time range to ±167 hours.
+const MAX_TRANSITION_SECONDS: i64 = 167 * 3_600 + 59 * 60 + 59
+const DEFAULT_TRANSITION_SECONDS: i32 = 2 * 3_600
+
+@derive(Eq, Show)
+pub enum ZoneError {
+    Syntax { reason: str }
+    InvalidAbbreviation
+    OffsetOutOfRange
+    TransitionTimeOutOfRange
+    InvalidTransitionDate
+    MissingRule
+    DegenerateDaylightOffset
+}
+
+/// The local date on which a daylight-saving transition happens.
+@derive(Copy, Eq, Hash, Show)
+pub enum TransitionDate {
+    /// `Mm.w.d`: weekday `d` (0 = Sunday) of week `w` (1..=5, 5 = last) of month `m`.
+    MonthWeekDay { month: u8, week: u8, weekday: u8 }
+    /// `Jn`: day 1..=365, never counting February 29.
+    JulianNoLeap(u16)
+    /// `n`: zero-based day 0..=365, counting February 29 in leap years.
+    ZeroBased(u16)
+}
+
+pub fn TransitionDate.validate(d: TransitionDate) -> TransitionDate fails { ZoneError } {
+    let valid = match d {
+        .MonthWeekDay { month, week, weekday } => {
+            month >= 1 && month <= 12 && week >= 1 && week <= 5 && weekday <= 6
+        }
+        .JulianNoLeap(day) => day >= 1 && day <= 365
+        .ZeroBased(day) => day <= 365
+    }
+    if valid { d } else { fail ZoneError.InvalidTransitionDate }
+}
+
+/// Days since 1970-01-01 of this date in `year`.
+pub fn TransitionDate.days_in_year(d: TransitionDate, year: i32) -> i64 {
+    let january_first = days_from_civil(year, 1, 1)
+    match d {
+        .MonthWeekDay { month, week, weekday } => {
+            let first = days_from_civil(year, month, 1)
+            let first_weekday = weekday_from_days(first).index_from_sunday().to_i64()
+            let day: i64 = 1
+                + rem_euclid(weekday.to_i64() - first_weekday, 7)
+                + (week.to_i64() - 1) * 7
+            let length = days_in_month(year, month).to_i64()
+            while day > length {
+                day -= 7
+            }
+            first + day - 1
+        }
+        .JulianNoLeap(day) => {
+            let leap_skip: i64 = if is_leap_year(year) && day >= 60 { 1 } else { 0 }
+            january_first + day.to_i64() - 1 + leap_skip
+        }
+        .ZeroBased(day) => january_first + day.to_i64()
+    }
+}
+
+priv fn rem_euclid(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 { r + b } else { r }
+}
+
+/// The daylight-saving half of a `TimeZone`.
+@derive(Eq, Hash, Show)
+pub struct DaylightRule {
+    pub abbreviation: str
+    pub utc_offset_seconds: i32
+    pub start: TransitionDate
+    pub start_time_seconds: i32
+    pub end: TransitionDate
+    pub end_time_seconds: i32
+}
+
+/// A fixed offset or a standard offset plus one annual daylight rule.
+@derive(Eq, Hash, Show)
+pub struct TimeZone {
+    priv abbreviation: str
+    priv utc_offset_seconds: i32
+    priv daylight: Option<DaylightRule>
+}
+
+/// The offset in effect at one instant.
+@derive(Eq, Show)
+pub struct ZoneResolution {
+    pub utc_offset_seconds: i32
+    pub abbreviation: str
+    pub is_dst: bool
+}
+
+pub fn TimeZone.utc() -> TimeZone {
+    TimeZone { abbreviation: "UTC", utc_offset_seconds: 0, daylight: Option.None }
+}
+
+/// A zone with a fixed offset east of UTC.
+pub fn TimeZone.fixed(abbreviation: str, utc_offset_seconds: i32) -> TimeZone fails { ZoneError } {
+    TimeZone.new(abbreviation, utc_offset_seconds, Option.None)?
+}
+
+/// A zone with a standard offset and an optional daylight rule.
+pub fn TimeZone.new(
+    abbreviation: str,
+    utc_offset_seconds: i32,
+    daylight: Option<DaylightRule>,
+) -> TimeZone fails { ZoneError } {
+    validate_abbreviation(abbreviation, 1)?
+    validate_offset(utc_offset_seconds)?
+    if daylight is .Some(rule) {
+        validate_abbreviation(rule.abbreviation, 1)?
+        validate_offset(rule.utc_offset_seconds)?
+        if rule.utc_offset_seconds == utc_offset_seconds {
+            fail ZoneError.DegenerateDaylightOffset
+        }
+        let _ = rule.start.validate()?
+        let _ = rule.end.validate()?
+        validate_transition_time(rule.start_time_seconds)?
+        validate_transition_time(rule.end_time_seconds)?
+    }
+    TimeZone { abbreviation: abbreviation.clone(), utc_offset_seconds, daylight: daylight.clone() }
+}
+
+/// Parses a POSIX `TZ` string (IEEE 1003.1 section 8.3 with RFC 8536 transition times).
+pub fn TimeZone.parse_posix(text: str) -> TimeZone fails { ZoneError } {
+    let parser = Parser { bytes: std.bytes.of_str(text), position: 0 }
+    let abbreviation = parser.abbreviation()?
+    let utc_offset_seconds = -parser.offset()?
+    if parser.is_done() {
+        return TimeZone.new(abbreviation, utc_offset_seconds, Option.None)?
+    }
+    let daylight_abbreviation = parser.abbreviation()?
+    let daylight_offset = if parser.peek_digit_or_sign() {
+        -parser.offset()?
+    } else {
+        if utc_offset_seconds > 25 * 3_600 {
+            fail ZoneError.OffsetOutOfRange
+        }
+        utc_offset_seconds + 3_600
+    }
+    if parser.is_done() {
+        fail ZoneError.MissingRule
+    }
+    parser.expect(',', "expected ',' before the daylight start rule")?
+    let (start, start_time_seconds) = parser.rule()?
+    parser.expect(',', "expected ',' before the daylight end rule")?
+    let (end, end_time_seconds) = parser.rule()?
+    if !parser.is_done() {
+        fail ZoneError.Syntax { reason: "unexpected trailing text" }
+    }
+    TimeZone.new(
+        abbreviation,
+        utc_offset_seconds,
+        Option.Some(DaylightRule {
+            abbreviation: daylight_abbreviation,
+            utc_offset_seconds: daylight_offset,
+            start,
+            start_time_seconds,
+            end,
+            end_time_seconds,
+        }),
+    )?
+}
+
+pub fn TimeZone.abbreviation(z: TimeZone) -> str { z.abbreviation.clone() }
+
+pub fn TimeZone.utc_offset_seconds(z: TimeZone) -> i32 { z.utc_offset_seconds }
+
+pub fn TimeZone.daylight(z: TimeZone) -> Option<DaylightRule> { z.daylight.clone() }
+
+/// Returns the offset and abbreviation in effect at `instant`.
+pub fn TimeZone.resolve(z: TimeZone, instant: UtcInstant) -> ZoneResolution {
+    let standard = ZoneResolution {
+        utc_offset_seconds: z.utc_offset_seconds,
+        abbreviation: z.abbreviation.clone(),
+        is_dst: false,
+    }
+    let rule_opt = z.daylight.clone()
+    let .Some(rule) = rule_opt else {
+        return standard
+    }
+    let seconds = instant.unix_seconds()
+    let local_standard = seconds + z.utc_offset_seconds.to_i64()
+    let (year, _, _) = civil_from_days(std.i64.div_floor(local_standard, SECONDS_PER_DAY))
+    let is_dst = false
+    let rule_year = year - 2
+    while rule_year <= year + 1 {
+        let start = rule.start.days_in_year(rule_year) * SECONDS_PER_DAY
+            + rule.start_time_seconds.to_i64()
+            - z.utc_offset_seconds.to_i64()
+        let same_year_end = rule.end.days_in_year(rule_year) * SECONDS_PER_DAY
+            + rule.end_time_seconds.to_i64()
+            - rule.utc_offset_seconds.to_i64()
+        if start != same_year_end {
+            let end = if start < same_year_end {
+                same_year_end
+            } else {
+                rule.end.days_in_year(rule_year + 1) * SECONDS_PER_DAY
+                    + rule.end_time_seconds.to_i64()
+                    - rule.utc_offset_seconds.to_i64()
+            }
+            if start <= seconds && seconds < end {
+                is_dst = true
+            }
+        }
+        rule_year += 1
+    }
+    if is_dst {
+        ZoneResolution {
+            utc_offset_seconds: rule.utc_offset_seconds,
+            abbreviation: rule.abbreviation.clone(),
+            is_dst: true,
+        }
+    } else {
+        standard
+    }
+}
+
+/// Converts `instant` to local civil time in this zone.
+pub fn TimeZone.to_local(z: TimeZone, instant: UtcInstant) -> LocalDateTime {
+    let resolution = z.resolve(instant)
+    instant.to_civil(resolution.utc_offset_seconds)
+}
+
+/// Writes the canonical POSIX `TZ` form.
+pub fn TimeZone.to_tz_string(z: TimeZone) -> str {
+    let base = "${tz_abbreviation(z.abbreviation)}${tz_hms(-z.utc_offset_seconds.to_i64())}"
+    let .Some(rule) = z.daylight.clone() else {
+        return base
+    }
+    let out = base
+    out.push(tz_abbreviation(rule.abbreviation))
+    if rule.utc_offset_seconds.to_i64() != z.utc_offset_seconds.to_i64() + 3_600 {
+        out.push(tz_hms(-rule.utc_offset_seconds.to_i64()))
+    }
+    out.push(",${tz_rule_text(rule.start, rule.start_time_seconds)}")
+    out.push(",${tz_rule_text(rule.end, rule.end_time_seconds)}")
+    out
+}
+
+priv fn tz_rule_text(date: TransitionDate, time_seconds: i32) -> str {
+    let date_text = match date {
+        .MonthWeekDay { month, week, weekday } => "M${month}.${week}.${weekday}"
+        .JulianNoLeap(day) => "J${day}"
+        .ZeroBased(day) => "${day}"
+    }
+    if time_seconds == DEFAULT_TRANSITION_SECONDS {
+        date_text
+    } else {
+        "${date_text}/${tz_hms(time_seconds.to_i64())}"
+    }
+}
+
+priv fn tz_abbreviation(a: str) -> str {
+    let all_alpha = all_alpha_str(a)
+    if a.len() >= 3 && all_alpha {
+        a.clone()
+    } else {
+        "<${a}>"
+    }
+}
+
+priv fn all_alpha_str(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_alpha(s.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn tz_hms(seconds: i64) -> str {
+    let sign = if seconds < 0 { "-" } else { "" }
+    let magnitude = std.i64.unsigned_abs(seconds)
+    let hours = magnitude / 3_600
+    let minutes = magnitude / 60 % 60
+    let secs = magnitude % 60
+    let out = "${sign}${hours}"
+    if minutes != 0 || secs != 0 {
+        out.push(":${pad2(minutes)}")
+    }
+    if secs != 0 {
+        out.push(":${pad2(secs)}")
+    }
+    out
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_alnum(b: u8) -> bool { is_alpha(b) || is_digit(b) }
+
+priv fn validate_abbreviation(abbreviation: str, min_len: u64) -> () fails { ZoneError } {
+    let valid_len = abbreviation.len() >= min_len && abbreviation.len() <= MAX_ABBREVIATION_LEN
+    let valid_bytes = true
+    let i: u64 = 0
+    while i < abbreviation.len() {
+        let b = abbreviation.byte(i)
+        if !(is_alnum(b) || b == '+' || b == '-') {
+            valid_bytes = false
+        }
+        i += 1
+    }
+    if !(valid_len && valid_bytes) {
+        fail ZoneError.InvalidAbbreviation
+    }
+    ()
+}
+
+priv fn validate_offset(seconds: i32) -> () fails { ZoneError } {
+    let magnitude: i64 = if seconds < 0 { -seconds.to_i64() } else { seconds.to_i64() }
+    if magnitude > MAX_OFFSET_SECONDS {
+        fail ZoneError.OffsetOutOfRange
+    }
+    ()
+}
+
+priv fn validate_transition_time(seconds: i32) -> () fails { ZoneError } {
+    let magnitude: i64 = if seconds < 0 { -seconds.to_i64() } else { seconds.to_i64() }
+    if magnitude > MAX_TRANSITION_SECONDS {
+        fail ZoneError.TransitionTimeOutOfRange
+    }
+    ()
+}
+
+priv struct Parser {
+    pub bytes: Vec<u8>
+    pub position: u64
+}
+
+priv fn Parser.peek(p: Parser) -> Option<u8> {
+    if p.position < p.bytes.len() {
+        Option.Some(p.bytes[p.position])
+    } else {
+        Option.None
+    }
+}
+
+priv fn Parser.peek_digit(p: Parser) -> bool {
+    if p.peek() is .Some(b) {
+        is_digit(b)
+    } else {
+        false
+    }
+}
+
+priv fn Parser.peek_digit_or_sign(p: Parser) -> bool {
+    if p.peek() is .Some(b) {
+        is_digit(b) || b == '+' || b == '-'
+    } else {
+        false
+    }
+}
+
+priv fn Parser.is_done(p: Parser) -> bool { p.position == p.bytes.len() }
+
+priv fn Parser.bump(mut p: Parser) -> Option<u8> {
+    if p.position < p.bytes.len() {
+        let b = p.bytes[p.position]
+        p.position += 1
+        Option.Some(b)
+    } else {
+        Option.None
+    }
+}
+
+priv fn Parser.expect(mut p: Parser, expected: u8, message: str) -> () fails { ZoneError } {
+    if p.bump() is .Some(b) {
+        if b == expected {
+            return ()
+        }
+    }
+    fail ZoneError.Syntax { reason: message.clone() }
+}
+
+priv fn Parser.abbreviation(mut p: Parser) -> str fails { ZoneError } {
+    let quoted = p.peek() is .Some('<')
+    if quoted {
+        let _ = p.bump()
+    }
+    let start = p.position
+    let scanning = true
+    while scanning {
+        if p.peek() is .Some(b) {
+            let accepted = if quoted {
+                is_alnum(b) || b == '+' || b == '-'
+            } else {
+                is_alpha(b)
+            }
+            if accepted {
+                p.position += 1
+            } else {
+                scanning = false
+            }
+        } else {
+            scanning = false
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    let i = start
+    while i < p.position {
+        buf.push_byte(p.bytes[i])
+        i += 1
+    }
+    let text = buf.to_str() ?? ""
+    if quoted {
+        p.expect( '>', "unterminated quoted abbreviation")?
+    }
+    validate_abbreviation(text, 3)?
+    text
+}
+
+priv fn Parser.number(mut p: Parser, min_digits: u64, max_digits: u64, message: str) -> i32 fails { ZoneError } {
+    let start = p.position
+    while p.position - start < max_digits {
+        if p.peek() is .Some(b) {
+            if is_digit(b) {
+                p.position += 1
+            } else {
+                // Stop at a non-digit.
+                let count = p.position - start
+                if count < min_digits {
+                    fail ZoneError.Syntax { reason: message.clone() }
+                }
+                return parser_accumulate(p.bytes, start, p.position)
+            }
+        } else {
+            let count = p.position - start
+            if count < min_digits {
+                fail ZoneError.Syntax { reason: message.clone() }
+            }
+            return parser_accumulate(p.bytes, start, p.position)
+        }
+    }
+    let count = p.position - start
+    if count < min_digits {
+        fail ZoneError.Syntax { reason: message.clone() }
+    }
+    parser_accumulate(p.bytes, start, p.position)
+}
+
+priv fn parser_accumulate(bytes: Vec<u8>, start: u64, end: u64) -> i32 {
+    let value: i32 = 0
+    let i = start
+    while i < end {
+        value = value * 10 + (bytes[i] - '0').to_i32()
+        i += 1
+    }
+    value
+}
+
+priv fn Parser.signed_hms(mut p: Parser, max_hour_digits: u64) -> i32 fails { ZoneError } {
+    let negative = false
+    if p.peek() is .Some(b) {
+        if b == '-' {
+            p.position += 1
+            negative = true
+        } else if b == '+' {
+            p.position += 1
+        }
+    }
+    let hours = p.number( 1, max_hour_digits, "expected hours")?
+    let total = hours * 3_600
+    let scale: u64 = 0
+    while scale < 2 {
+        if p.peek() is .Some(':') {
+            p.position += 1
+            let part = p.number( 2, 2, "expected two-digit minutes or seconds")?
+            if part >= 60 {
+                fail ZoneError.Syntax { reason: "minutes and seconds must be below 60" }
+            }
+            if scale == 0 {
+                total = total + part * 60
+            } else {
+                total = total + part
+            }
+            scale += 1
+        } else {
+            scale = 2
+        }
+    }
+    if negative { -total } else { total }
+}
+
+priv fn Parser.offset(mut p: Parser) -> i32 fails { ZoneError } {
+    let seconds = p.signed_hms( 2)?
+    validate_offset(seconds)?
+    seconds
+}
+
+priv fn Parser.rule(mut p: Parser) -> (TransitionDate, i32) fails { ZoneError } {
+    let date = if p.peek() is .Some('M') {
+        p.position += 1
+        let month = p.small_number( 2, "expected a month")?
+        p.expect( '.', "expected '.' after the month")?
+        let week = p.small_number( 1, "expected a week")?
+        p.expect( '.', "expected '.' after the week")?
+        let weekday = p.small_number( 1, "expected a weekday")?
+        TransitionDate.MonthWeekDay { month, week, weekday }
+    } else if p.peek() is .Some('J') {
+        p.position += 1
+        TransitionDate.JulianNoLeap(p.day_number()?)
+    } else if p.peek_digit() {
+        TransitionDate.ZeroBased(p.day_number()?)
+    } else {
+        fail ZoneError.Syntax { reason: "expected a transition date" }
+    }
+    let checked = date.validate()?
+    let time = if p.peek() is .Some('/') {
+        p.position += 1
+        let t = p.signed_hms( 3)?
+        validate_transition_time(t)?
+        t
+    } else {
+        DEFAULT_TRANSITION_SECONDS
+    }
+    (checked, time)
+}
+
+priv fn Parser.small_number(mut p: Parser, max_digits: u64, message: str) -> u8 fails { ZoneError } {
+    let value = p.number( 1, max_digits, message)?
+    if value < 0 || value > 255 {
+        fail ZoneError.InvalidTransitionDate
+    }
+    value.to_u8()
+}
+
+priv fn Parser.day_number(mut p: Parser) -> u16 fails { ZoneError } {
+    let value = p.number( 1, 3, "expected a day number")?
+    if value < 0 || value > 65_535 {
+        fail ZoneError.InvalidTransitionDate
+    }
+    value.to_u16()
+}

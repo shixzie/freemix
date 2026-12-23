@@ -1,0 +1,399 @@
+namespace freemix.auth
+
+/// Maximum accepted pairing-code lifetime: ten minutes (`pairing.rs`).
+pub const MAX_PAIRING_LIFETIME_SECONDS: u64 = 600
+/// Maximum accepted pairing-code lifetime in milliseconds.
+pub const MAX_PAIRING_LIFETIME_MS: u64 = 600_000
+/// Default web pairing lifetime from `fm-protocol/web_access.rs` (two minutes).
+pub const DEFAULT_PAIRING_LIFETIME_MS: u64 = 120_000
+/// Maximum incorrect guesses tolerated per outstanding code; the guess that
+/// reaches this limit invalidates the code permanently.
+pub const MAX_PAIRING_FAILED_ATTEMPTS: u64 = 5
+/// Digits in the code an operator types on a phone.
+pub const PAIRING_CODE_DIGITS: u64 = 6
+/// The shortest and longest link code a QR carries.
+pub const MIN_LINK_CODE_BYTES: u64 = 16
+pub const MAX_LINK_CODE_BYTES: u64 = 64
+/// Default link-code length for a pairing request issued in this package.
+pub const DEFAULT_LINK_CODE_BYTES: u64 = 32
+
+/// Pairing-attempt limiter defaults (per source IP/device key and global).
+pub const PAIRING_RATE_WINDOW_MS: u64 = 60_000
+pub const PAIRING_RATE_PER_SOURCE: u64 = 10
+pub const PAIRING_RATE_GLOBAL: u64 = 60
+pub const PAIRING_RATE_MAX_SOURCES: u64 = 128
+
+/// Caller-supplied or deterministically generated opaque pairing secret.
+/// Equality via [`PairingCode.matches`] compares every byte without an early
+/// exit on equal lengths; different lengths are unequal.
+@derive(Eq)
+pub struct PairingCode { priv value: str }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct InvalidPairingCode {}
+
+pub fn PairingCode.new(value: str) -> PairingCode fails { InvalidPairingCode } {
+    if value.len() == 0 { fail InvalidPairingCode {} }
+    PairingCode { value: value.clone() }
+}
+
+/// Reveals the code to the console that shows it to the operator.
+pub fn PairingCode.as_str(code: PairingCode) -> str { code.value.clone() }
+
+pub fn PairingCode.len(code: PairingCode) -> u64 { code.value.len() }
+
+/// Constant-time-ish equality over equal-length codes (no early exit).
+pub fn PairingCode.matches(expected: PairingCode, candidate: PairingCode) -> bool {
+    let left: [u8] = expected.value
+    let right: [u8] = candidate.value
+    if left.len != right.len { return false }
+    let difference: u8 = 0
+    let i: u64 = 0
+    while i < left.len {
+        difference = difference | (left[i] ^ right[i])
+        i += 1
+    }
+    difference == 0
+}
+
+/// Generates a deterministic six-ASCII-digit short code from injected
+/// entropy (`entropy % 1_000_000`, zero padded). Simulation boundary: the
+/// daemon uses OS randomness; tests/model checks inject entropy explicitly.
+pub fn PairingCode.generate_short(entropy: u64) -> PairingCode {
+    let n: u64 = entropy % 1_000_000
+    let out = std.bytes.Bytes.with_capacity(PAIRING_CODE_DIGITS)
+    // Six digits, most significant first, with leading zeroes preserved.
+    let d0: u64 = n / 100_000
+    let d1: u64 = (n / 10_000) % 10
+    let d2: u64 = (n / 1_000) % 10
+    let d3: u64 = (n / 100) % 10
+    let d4: u64 = (n / 10) % 10
+    let d5: u64 = n % 10
+    out.push_byte(48u8 + d0.to_u8())
+    out.push_byte(48u8 + d1.to_u8())
+    out.push_byte(48u8 + d2.to_u8())
+    out.push_byte(48u8 + d3.to_u8())
+    out.push_byte(48u8 + d4.to_u8())
+    out.push_byte(48u8 + d5.to_u8())
+    PairingCode { value: out.to_str() ?? "000000" }
+}
+
+/// Generates a deterministic base64url link code of `length` bytes
+/// (16..=64 per web protocol) from injected entropy. Simulation boundary:
+/// deterministic stand-in for the daemon's random base64url token.
+pub fn PairingCode.generate_link(entropy: u64, length: u64) -> PairingCode fails { InvalidPairingCode } {
+    if length < MIN_LINK_CODE_BYTES || length > MAX_LINK_CODE_BYTES {
+        fail InvalidPairingCode {}
+    }
+    let alphabet: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let chars: [u8] = alphabet
+    let out = std.bytes.Bytes.with_capacity(length)
+    let state: u64 = mix64(entropy ^ 0x6a09_e667_f3bc_c909)
+    let i: u64 = 0
+    while i < length {
+        state = mix64(state.wrapping_add(i.wrapping_mul(0x9e37_79b9_7f4a_7c15)))
+        out.push_byte(chars[state & 63])
+        i += 1
+    }
+    PairingCode { value: out.to_str() ?? "AAAAAAAAAAAAAAAA" }
+}
+
+/// One-use pairing-code validator with caller-injected time and secret
+/// (ported from `pairing.rs`, with millisecond timestamps).
+pub struct PairingCodeValidator {
+    priv expected: PairingCode
+    priv expires_at_ms: u64
+    priv consumed: bool
+    priv failed_attempts: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PairingConfigurationError {
+    LifetimeTooLong { provided_ms: u64, maximum_ms: u64 }
+    LifetimeZero
+    ExpiryOverflow
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PairingError {
+    Invalid
+    Expired
+    AlreadyConsumed
+    /// Too many incorrect guesses; the code is permanently invalidated.
+    AttemptsExhausted
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PairingStatus {
+    Active
+    Consumed
+    Expired
+    Exhausted
+}
+
+/// Creates a validator without reading clocks or generating randomness.
+pub fn PairingCodeValidator.new(
+    expected: PairingCode,
+    issued_at_ms: u64,
+    lifetime_ms: u64,
+) -> PairingCodeValidator fails { PairingConfigurationError } {
+    if lifetime_ms == 0 { fail PairingConfigurationError.LifetimeZero }
+    if lifetime_ms > MAX_PAIRING_LIFETIME_MS {
+        fail PairingConfigurationError.LifetimeTooLong {
+            provided_ms: lifetime_ms,
+            maximum_ms: MAX_PAIRING_LIFETIME_MS,
+        }
+    }
+    if issued_at_ms > std.u64.MAX - lifetime_ms {
+        fail PairingConfigurationError.ExpiryOverflow
+    }
+    PairingCodeValidator {
+        expected: expected.clone(),
+        expires_at_ms: issued_at_ms + lifetime_ms,
+        consumed: false,
+        failed_attempts: 0,
+    }
+}
+
+pub fn PairingCodeValidator.expires_at_ms(validator: PairingCodeValidator) -> u64 {
+    validator.expires_at_ms
+}
+
+pub fn PairingCodeValidator.is_consumed(validator: PairingCodeValidator) -> bool {
+    validator.consumed
+}
+
+pub fn PairingCodeValidator.failed_attempts(validator: PairingCodeValidator) -> u64 {
+    validator.failed_attempts
+}
+
+pub fn PairingCodeValidator.is_exhausted(validator: PairingCodeValidator) -> bool {
+    validator.failed_attempts >= MAX_PAIRING_FAILED_ATTEMPTS
+}
+
+pub fn PairingCodeValidator.is_expired(validator: PairingCodeValidator, now_ms: u64) -> bool {
+    now_ms >= validator.expires_at_ms
+}
+
+pub fn PairingCodeValidator.status(validator: PairingCodeValidator, now_ms: u64) -> PairingStatus {
+    if validator.consumed { return .Consumed }
+    if validator.is_exhausted() { return .Exhausted }
+    if validator.is_expired(now_ms) { return .Expired }
+    .Active
+}
+
+/// Validates and consumes the code at an injected timestamp. Order matches
+/// the source: already consumed, exhausted, expired (does not consume or
+/// count), wrong (counts a failure), then success consumes exactly once.
+pub fn PairingCodeValidator.consume(
+    mut validator: PairingCodeValidator,
+    candidate: PairingCode,
+    now_ms: u64,
+) -> () fails { PairingError } {
+    if validator.consumed { fail PairingError.AlreadyConsumed }
+    if validator.is_exhausted() { fail PairingError.AttemptsExhausted }
+    if validator.is_expired(now_ms) { fail PairingError.Expired }
+    if !validator.expected.matches(candidate) {
+        validator.failed_attempts += 1
+        if validator.is_exhausted() {
+            fail PairingError.AttemptsExhausted
+        } else {
+            fail PairingError.Invalid
+        }
+    }
+    validator.consumed = true
+}
+
+/// Rebuilds a validator in a chosen state for exhaustive model exploration
+/// and tests (not part of the public API).
+priv fn pairing_validator_from_parts(
+    expected: str,
+    expires_at_ms: u64,
+    consumed: bool,
+    failed_attempts: u64,
+) -> PairingCodeValidator {
+    let code: PairingCode = try {
+        PairingCode.new(expected)?
+    } catch {
+        _ => PairingCode.generate_short(0)
+    }
+    PairingCodeValidator {
+        expected: code,
+        expires_at_ms,
+        consumed,
+        failed_attempts,
+    }
+}
+
+/// The outstanding pairing: a short code to type and a long code carried by
+/// the QR link, both one-use and sharing one failed-attempt budget.
+@derive(Eq)
+pub struct DevicePairing {
+    pub short: PairingCode
+    pub link: PairingCode
+    pub role: DeviceRole
+    pub expires_at_ms: u64
+    pub failed_attempts: u64
+}
+
+pub fn DevicePairing.short_code(pairing: DevicePairing) -> str {
+    pairing.short.as_str()
+}
+
+pub fn DevicePairing.link_code(pairing: DevicePairing) -> str {
+    pairing.link.as_str()
+}
+
+pub fn DevicePairing.is_expired(pairing: DevicePairing, now_ms: u64) -> bool {
+    now_ms >= pairing.expires_at_ms
+}
+
+pub fn DevicePairing.is_exhausted(pairing: DevicePairing) -> bool {
+    pairing.failed_attempts >= MAX_PAIRING_FAILED_ATTEMPTS
+}
+
+/// Outcome of checking one pairing redemption attempt.
+@derive(Copy, Eq, Show)
+pub enum PairingRedemption {
+    Matched
+    Invalid
+    AttemptsExhausted
+    Expired
+}
+
+/// Checks `candidate` against either outstanding code, updating the shared
+/// failed-attempt budget on a wrong code. Never returns `Matched` when
+/// expired or exhausted. `DeviceRegistry.redeem` wraps this and consumes the
+/// pairing on success.
+pub fn DevicePairing.attempt(
+    mut pairing: DevicePairing,
+    candidate: PairingCode,
+    now_ms: u64,
+) -> PairingRedemption {
+    if now_ms >= pairing.expires_at_ms || pairing.is_exhausted() {
+        return .Expired
+    }
+    // Both comparisons always run (no short-circuit between the two codes).
+    let short_match: bool = pairing.short.matches(candidate)
+    let link_match: bool = pairing.link.matches(candidate)
+    if !(short_match || link_match) {
+        pairing.failed_attempts += 1
+        if pairing.is_exhausted() {
+            return .AttemptsExhausted
+        }
+        return .Invalid
+    }
+    .Matched
+}
+
+/// Per-source + global pairing attempt rate limiter built on `pkg/ratelimit`
+/// (`KeyedLimiter<str>` and `Limiter`), with explicit `now_ns` timestamps.
+/// The source's sliding-window `AttemptLimiter` is modelled as token buckets
+/// with burst = per-window budget and replenishment over the window; the
+/// source key is bounded by `max_sources` so untrusted IP strings cannot grow
+/// the table without limit.
+pub struct PairingLimiter {
+    priv per_source: ratelimit.KeyedLimiter<str>
+    priv global: ratelimit.Limiter
+    priv window_ns: u64
+    priv per_source_limit: u64
+    priv global_limit: u64
+}
+
+@derive(Eq, Show)
+pub enum PairingRateDecision {
+    Allowed
+    Denied { retry_after_ns: u64 }
+}
+
+pub fn PairingRateDecision.is_allowed(decision: PairingRateDecision) -> bool {
+    decision is .Allowed
+}
+
+pub fn PairingRateDecision.retry_after_ns(decision: PairingRateDecision) -> u64 {
+    match decision {
+        .Allowed => 0
+        .Denied { retry_after_ns } => retry_after_ns
+    }
+}
+
+/// Builds a limiter with explicit window and ceilings. Fails only on
+/// impossible ratelimit configuration (e.g. zero window); defaults are valid.
+pub fn PairingLimiter.new_with(
+    window_ms: u64,
+    per_source: u64,
+    global: u64,
+    max_sources: u64,
+) -> PairingLimiter fails { ratelimit.Error } {
+    let window_ns: u64 = window_ms * 1_000_000
+    let source_rate: ratelimit.Rate = ratelimit.Rate.per_period(per_source, window_ns) ?? ratelimit.Rate.unlimited()
+    let global_rate: ratelimit.Rate = ratelimit.Rate.per_period(global, window_ns) ?? ratelimit.Rate.unlimited()
+    let keyed_cfg = ratelimit.KeyedConfig {
+        rate: source_rate,
+        burst: per_source,
+        max_keys: max_sources,
+    }
+    let source_limiter: ratelimit.KeyedLimiter<str> = ratelimit.KeyedLimiter.with_capacity<str>(keyed_cfg, max_sources)?
+    let global_lim: ratelimit.Limiter = ratelimit.Limiter.new(ratelimit.Config {
+        rate: global_rate,
+        burst: global,
+    })
+    PairingLimiter {
+        per_source: source_limiter,
+        global: global_lim,
+        window_ns,
+        per_source_limit: per_source,
+        global_limit: global,
+    }
+}
+
+/// Default pairing limiter (10 per source and 60 global per minute, at most
+/// 128 tracked sources).
+pub fn PairingLimiter.new() -> PairingLimiter fails { ratelimit.Error } {
+    PairingLimiter.new_with(
+        PAIRING_RATE_WINDOW_MS,
+        PAIRING_RATE_PER_SOURCE,
+        PAIRING_RATE_GLOBAL,
+        PAIRING_RATE_MAX_SOURCES,
+    )?
+}
+
+pub fn PairingLimiter.config_summary(limiter: PairingLimiter) -> (u64, u64, u64) {
+    (limiter.per_source_limit, limiter.global_limit, limiter.window_ns / 1_000_000)
+}
+
+/// Records one attempt from `source` at `now_ns` when both ceilings allow it.
+pub fn PairingLimiter.check(
+    mut limiter: PairingLimiter,
+    source: str,
+    now_ns: u64,
+) -> PairingRateDecision fails { ratelimit.Error } {
+    let source_decision: ratelimit.Decision = limiter.per_source.check(source.clone(), now_ns)?
+    match source_decision {
+        .Allowed => (),
+        .Denied { retry_after_ns } => return .Denied { retry_after_ns },
+        .ExceedsBurst => return .Denied { retry_after_ns: limiter.window_ns },
+    }
+    let global_decision: ratelimit.Decision = limiter.global.check(now_ns)
+    match global_decision {
+        .Allowed => .Allowed,
+        .Denied { retry_after_ns } => .Denied { retry_after_ns },
+        .ExceedsBurst => .Denied { retry_after_ns: limiter.window_ns },
+    }
+}
+
+pub fn PairingLimiter.tracked_sources(limiter: PairingLimiter) -> u64 {
+    limiter.per_source.len()
+}
+
+pub fn PairingLimiter.retain_recent(mut limiter: PairingLimiter, now_ns: u64) -> u64 {
+    limiter.per_source.retain_recent(now_ns)
+}
+
+pub fn PairingLimiter.remove_source(mut limiter: PairingLimiter, source: str) -> bool {
+    limiter.per_source.remove(source.clone())
+}
+
+pub fn PairingLimiter.available_for_source(limiter: PairingLimiter, source: str, now_ns: u64) -> u64 {
+    limiter.per_source.available_tokens(source.clone(), now_ns)
+}

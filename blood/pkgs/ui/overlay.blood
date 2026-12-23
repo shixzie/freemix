@@ -1,0 +1,967 @@
+/// Pure overlay channel panel state: 8 channels, desired vs realized
+/// projection, local pending take/off until acknowledgement, FIFO queue and
+/// transition/position/border cycling.
+namespace freemix.ui
+
+pub const OVERLAY_CHANNEL_COUNT: u64 = 8
+pub const MAX_OVERLAY_QUEUE_DEPTH: u64 = 64
+pub const MIN_OVERLAY_TRANSITION_DURATION_FRAMES: u32 = 1
+pub const MAX_OVERLAY_TRANSITION_DURATION_FRAMES: u32 = 3_600
+
+/// One local overlay operator action awaiting confirmation.
+@derive(Copy, Eq, Hash, Show)
+pub enum OverlayPendingAction {
+    Take { source: freemix.types.InputId }
+    Update { source: freemix.types.InputId }
+    Off
+    Queue { source: freemix.types.InputId }
+    Next { source: freemix.types.InputId }
+}
+
+/// One channel's desired, confirmed and local pending state.
+@derive(Eq, Show)
+pub struct OverlayPanelChannel {
+    pub desired: freemix.protocol.OverlayStatus,
+    pub realized: freemix.protocol.OverlayStatus,
+    pub pending: Option<OverlayPendingAction>,
+    pub pending_restore: Option<freemix.protocol.OverlayStatus>,
+}
+
+/// Availability of one overlay channel's controls.
+@derive(Copy, Eq, Show)
+pub struct OverlayChannelAvailability {
+    pub desired_active: bool,
+    pub confirmed_active: bool,
+    pub take: bool,
+    pub update: bool,
+    pub off: bool,
+    pub queue: bool,
+    pub next: bool,
+    pub transition: bool,
+    pub position: bool,
+    pub border: bool,
+    pub outputs: bool,
+}
+
+pub fn OverlayChannelAvailability.unavailable() -> OverlayChannelAvailability {
+    OverlayChannelAvailability {
+        desired_active: false,
+        confirmed_active: false,
+        take: false,
+        update: false,
+        off: false,
+        queue: false,
+        next: false,
+        transition: false,
+        position: false,
+        border: false,
+        outputs: false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum OverlayRefusal {
+    Session(SwitchingRefusal)
+    UnknownChannel(u8)
+    UnknownInput(freemix.types.InputId)
+    NoPreviewSource
+    AlreadyOff
+    UpdateUnavailable
+    QueueFull(u8)
+    QueueEmpty(u8)
+    InvalidTransitionDuration { duration_frames: u32, maximum: u32 }
+    Pending
+}
+
+pub fn overlay_refusal_text(refusal: OverlayRefusal) -> str {
+    match refusal {
+        .Session(inner) => switching_refusal_text(inner),
+        .UnknownChannel(_) => "the current state does not allow it",
+        .UnknownInput(_) => "the input no longer exists",
+        .NoPreviewSource => "no Preview source is selected",
+        .AlreadyOff => "this overlay channel is already off",
+        .UpdateUnavailable => "the channel is off or already shows the Preview source",
+        .QueueFull(_) => "the overlay queue is full",
+        .QueueEmpty(_) => "this overlay queue is empty",
+        .InvalidTransitionDuration { .. } => "the transition duration is out of range",
+        .Pending => "an overlay command for this channel is pending",
+    }
+}
+
+/// The exact desired overlay of one channel.
+@derive(Eq, Show)
+pub struct OverlayChannelView {
+    pub channel: u8,
+    pub desired_active: bool,
+    pub confirmed_active: bool,
+    pub desired_source: Option<freemix.types.InputId>,
+    pub source_name: str,
+    pub transition: freemix.protocol.OverlayTransitionKind,
+    pub transition_indicator: str,
+    pub position: freemix.protocol.OverlayPositionPreset,
+    pub border: freemix.protocol.OverlayBorderPreset,
+    pub pending: Option<OverlayPendingAction>,
+    pub pending_disable: bool,
+    pub queue: Vec<freemix.types.InputId>,
+    pub queue_next: Option<freemix.types.InputId>,
+    pub availability: OverlayChannelAvailability,
+}
+
+/// Overlay panel state for the 8 channels.
+@derive(Eq, Show)
+pub struct OverlayPanelState {
+    pub channels: Vec<OverlayPanelChannel>,
+    pub preview: Option<freemix.types.InputId>,
+    pub inputs: Vec<freemix.types.InputId>,
+    pub input_names: Vec<str>,
+    pub outputs: Vec<u32>,
+}
+
+pub fn overlay_empty_status(channel: u8) -> freemix.protocol.OverlayStatus {
+    freemix.protocol.OverlayStatus {
+        channel: freemix.protocol.WireOverlayChannelId { number: channel },
+        source: .None,
+        active: false,
+        opacity: 0,
+        transition: .Cut,
+        duration_frames: 1,
+        position: .FullFrame,
+        border: .None,
+        queued_sources: [],
+        included_outputs: [],
+    }
+}
+
+pub fn OverlayPanelState.new() -> OverlayPanelState {
+    let channels: Vec<OverlayPanelChannel> = Vec.with_capacity(OVERLAY_CHANNEL_COUNT)
+    let n: u8 = 1
+    while n <= 8 {
+        let empty = overlay_empty_status(n)
+        channels.push(OverlayPanelChannel {
+            desired: empty.clone(),
+            realized: empty,
+            pending: .None,
+            pending_restore: .None,
+        })
+        n += 1
+    }
+    OverlayPanelState {
+        channels,
+        preview: .None,
+        inputs: [],
+        input_names: [],
+        outputs: [],
+    }
+}
+
+pub fn OverlayPanelState.set_roster(
+    panel: OverlayPanelState,
+    inputs: Vec<freemix.types.InputId>,
+    input_names: Vec<str>,
+    outputs: Vec<u32>,
+    preview: Option<freemix.types.InputId>,
+) -> OverlayPanelState {
+    let base = panel.clone()
+    OverlayPanelState { inputs: inputs.clone(), input_names: input_names.clone(), outputs: outputs.clone(), preview, ..base }
+}
+
+pub fn overlay_channel_index(channel: u8) -> Option<u64> {
+    if channel < 1 || channel > 8 {
+        return .None
+    }
+    .Some((channel - 1).to_u64())
+}
+
+fn overlay_input_known(panel: OverlayPanelState, input: freemix.types.InputId) -> bool {
+    for candidate in panel.inputs {
+        if candidate == input { return true }
+    }
+    false
+}
+
+fn overlay_source_name(panel: OverlayPanelState, source: Option<freemix.types.InputId>) -> str {
+    match source {
+        .None => "no source",
+        .Some(input) => {
+            let i: u64 = 0
+            while i < panel.inputs.len() {
+                if panel.inputs[i] == input {
+                    if i < panel.input_names.len() {
+                        return panel.input_names[i].clone()
+                    }
+                    return "Input ${input.value}"
+                }
+                i += 1
+            }
+            "Input ${input.value}"
+        }
+    }
+}
+
+pub fn next_overlay_transition(kind: freemix.protocol.OverlayTransitionKind) -> freemix.protocol.OverlayTransitionKind {
+    match kind {
+        .Cut => .Fade,
+        .Fade => .Wipe,
+        .Wipe => .VerticalWipe,
+        .VerticalWipe => .Slide,
+        .Slide => .VerticalSlide,
+        .VerticalSlide => .Zoom,
+        .Zoom => .Fly,
+        .Fly => .FlyRotate,
+        .FlyRotate => .Cube,
+        .Cube => .CubeZoom,
+        .CubeZoom => .CrossZoom,
+        .CrossZoom => .Merge,
+        .Merge => .Cut,
+    }
+}
+
+pub fn next_overlay_position(position: freemix.protocol.OverlayPositionPreset) -> freemix.protocol.OverlayPositionPreset {
+    match position {
+        .FullFrame => .TopLeft,
+        .TopLeft => .TopRight,
+        .TopRight => .BottomLeft,
+        .BottomLeft => .BottomRight,
+        .BottomRight => .FullFrame,
+    }
+}
+
+pub fn next_overlay_border(border: freemix.protocol.OverlayBorderPreset) -> freemix.protocol.OverlayBorderPreset {
+    match border {
+        .None => .ThinWhite,
+        .ThinWhite => .ThickWhite,
+        .ThickWhite => .None,
+    }
+}
+
+pub fn overlay_transition_label(kind: freemix.protocol.OverlayTransitionKind) -> str {
+    match kind {
+        .Cut => "CUT",
+        .Fade => "FADE",
+        .Wipe => "WIPE",
+        .VerticalWipe => "VWIPE",
+        .Slide => "SLIDE",
+        .VerticalSlide => "VSLIDE",
+        .Zoom => "ZOOM",
+        .Fly => "FLY",
+        .FlyRotate => "FLY ROTATE",
+        .Cube => "CUBE",
+        .CubeZoom => "CUBE ZOOM",
+        .CrossZoom => "CROSS ZOOM",
+        .Merge => "MERGE",
+    }
+}
+
+pub fn overlay_position_label(position: freemix.protocol.OverlayPositionPreset) -> str {
+    match position {
+        .FullFrame => "FULL",
+        .TopLeft => "TL",
+        .TopRight => "TR",
+        .BottomLeft => "BL",
+        .BottomRight => "BR",
+    }
+}
+
+pub fn overlay_border_label(border: freemix.protocol.OverlayBorderPreset) -> str {
+    match border {
+        .None => "NO BORDER",
+        .ThinWhite => "THIN",
+        .ThickWhite => "THICK",
+    }
+}
+
+pub fn overlay_queue_depth_valid(depth: u64) -> bool {
+    depth <= MAX_OVERLAY_QUEUE_DEPTH
+}
+
+pub fn overlay_queue_has_room(depth: u64) -> bool {
+    depth < MAX_OVERLAY_QUEUE_DEPTH
+}
+
+pub fn overlay_transition_duration_valid(duration_frames: u32) -> bool {
+    duration_frames >= MIN_OVERLAY_TRANSITION_DURATION_FRAMES
+        && duration_frames <= MAX_OVERLAY_TRANSITION_DURATION_FRAMES
+}
+
+pub fn overlay_desired_output_included(
+    desired: freemix.protocol.OverlayStatus,
+    output: u32,
+) -> bool {
+    let wire_output = freemix.protocol.WireOutputId { value: output.to_u64() }
+    for candidate in desired.included_outputs {
+        if candidate == wire_output {
+            return true
+        }
+    }
+    false
+}
+
+pub fn OverlayPanelState.availability(
+    panel: OverlayPanelState,
+    gate: OverlayGate,
+    channel: u8,
+) -> OverlayChannelAvailability {
+    let index = match overlay_channel_index(channel) {
+        .Some(i) => i,
+        .None => return OverlayChannelAvailability.unavailable(),
+    }
+    if index >= panel.channels.len() {
+        return OverlayChannelAvailability.unavailable()
+    }
+    let ch = panel.channels[index].clone()
+    let base = gate.base_refusal() is .None
+    let pending = ch.pending is .Some(_)
+    let preview = panel.preview is .Some(_)
+    let preview_differs = match panel.preview {
+        .Some(input) => match ch.desired.source {
+            .Some(source) => input_from_wire(source) != input,
+            .None => true,
+        },
+        .None => false,
+    }
+    let has_outputs = panel.outputs.len() > 0
+    OverlayChannelAvailability {
+        desired_active: ch.desired.active,
+        confirmed_active: ch.realized.active,
+        take: base && !pending && preview,
+        update: base && !pending && preview && ch.desired.active && preview_differs,
+        off: base && !pending && ch.desired.active,
+        queue: base && !pending && preview && overlay_queue_has_room(ch.desired.queued_sources.len()),
+        next: base && !pending && ch.desired.queued_sources.len() > 0,
+        transition: base && !pending,
+        position: base && !pending,
+        border: base && !pending,
+        outputs: base && has_outputs,
+    }
+}
+
+pub fn OverlayPanelState.channel_view(
+    panel: OverlayPanelState,
+    gate: OverlayGate,
+    channel: u8,
+) -> Option<OverlayChannelView> {
+    let index = match overlay_channel_index(channel) {
+        .Some(i) => i,
+        .None => return Option.None,
+    }
+    if index >= panel.channels.len() {
+        return Option.None
+    }
+    let ch = panel.channels[index].clone()
+    let availability = panel.availability(gate, channel)
+    let source: Option<freemix.types.InputId> = match ch.desired.source {
+        .Some(wire) => Option.Some(input_from_wire(wire)),
+        .None => Option.None,
+    }
+    let queue: Vec<freemix.types.InputId> = Vec.with_capacity(ch.desired.queued_sources.len())
+    for wire in ch.desired.queued_sources {
+        queue.push(input_from_wire(wire))
+    }
+    let next_source: Option<freemix.types.InputId> = if queue.len() > 0 { Option.Some(queue[0]) } else { Option.None }
+    Option.Some(OverlayChannelView {
+        channel,
+        desired_active: ch.desired.active,
+        confirmed_active: ch.realized.active,
+        desired_source: source,
+        source_name: overlay_source_name(panel, source),
+        transition: ch.desired.transition,
+        transition_indicator: overlay_transition_label(ch.desired.transition),
+        position: ch.desired.position,
+        border: ch.desired.border,
+        pending: ch.pending,
+        pending_disable: ch.pending is .Some(_),
+        queue,
+        queue_next: next_source,
+        availability,
+    })
+}
+
+/// Performs one overlay intent against the desired state. Returns the updated
+/// panel and the intent to dispatch, or the refusal. All local pending flags
+/// clear only when an authoritative snapshot/event confirms the target or a
+/// rejection rolls the optimistic change back.
+@derive(Eq, Show)
+pub struct OverlayRequestResult {
+    pub panel: OverlayPanelState,
+    pub intent: Option<OverlayPanelIntent>,
+    pub refusal: Option<OverlayRefusal>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum OverlayPanelIntent {
+    TakeOverlay { channel: u8, source: freemix.types.InputId }
+    UpdateOverlay { channel: u8, source: freemix.types.InputId }
+    OverlayOff { channel: u8 }
+    QueueOverlay { channel: u8, source: freemix.types.InputId }
+    TakeNextOverlay { channel: u8 }
+    CycleOverlayTransition { channel: u8, duration_frames: u32 }
+    SetOverlayTransition {
+        channel: u8,
+        transition: freemix.protocol.OverlayTransitionKind,
+        duration_frames: u32,
+    }
+    CycleOverlayPosition { channel: u8 }
+    CycleOverlayBorder { channel: u8 }
+}
+
+pub fn overlay_panel_refuse(panel: OverlayPanelState, refusal: OverlayRefusal) -> OverlayRequestResult {
+    OverlayRequestResult { panel: panel.clone(), intent: Option.None, refusal: Option.Some(refusal) }
+}
+
+fn overlay_check_gate(gate: OverlayGate, panel: OverlayPanelState, channel: u8) -> Option<OverlayRefusal> {
+    match gate.base_refusal() {
+        .Some(refusal) => return .Some(.Session(refusal)),
+        .None => {}
+    }
+    match overlay_channel_index(channel) {
+        .None => return Option.Some(OverlayRefusal.UnknownChannel(channel)),
+        .Some(index) => if index >= panel.channels.len() {
+            return Option.Some(OverlayRefusal.UnknownChannel(channel))
+        },
+    }
+    match panel.channels[(overlay_channel_index(channel) ?? 0)].pending {
+        .Some(_) => return Option.Some(OverlayRefusal.Pending),
+        .None => {}
+    }
+    .None
+}
+
+fn overlay_replace_desired(
+    panel: OverlayPanelState,
+    index: u64,
+    desired: freemix.protocol.OverlayStatus,
+    pending: OverlayPendingAction,
+    restore: Option<freemix.protocol.OverlayStatus>,
+) -> OverlayPanelState {
+    let channels: Vec<OverlayPanelChannel> = Vec.with_capacity(panel.channels.len())
+    let i: u64 = 0
+    while i < panel.channels.len() {
+        let current = panel.channels[i].clone()
+        if i == index {
+            channels.push(OverlayPanelChannel {
+                desired: desired.clone(),
+                pending: Option.Some(pending),
+                pending_restore: restore.clone(),
+                ..current
+            })
+        } else {
+            channels.push(current)
+        }
+        i += 1
+    }
+    let base = panel.clone()
+    OverlayPanelState { channels, ..base }
+}
+
+pub fn OverlayPanelState.begin_take(
+    panel: OverlayPanelState,
+    gate: OverlayGate,
+    channel: u8,
+    source: freemix.types.InputId,
+) -> OverlayRequestResult {
+    match overlay_check_gate(gate, panel.clone(), channel) {
+        .Some(refusal) => return overlay_panel_refuse(panel, refusal),
+        .None => {}
+    }
+    if !overlay_input_known(panel.clone(), source) {
+        return overlay_panel_refuse(panel, .UnknownInput(source))
+    }
+    let index = overlay_channel_index(channel) ?? 0
+    let old = panel.channels[index].clone()
+    let desired = freemix.protocol.OverlayStatus {
+        source: .Some(wire_input(source)),
+        active: true,
+        ..old.desired.clone()
+    }
+    let next = overlay_replace_desired(
+        panel,
+        index,
+        desired,
+        .Take { source },
+        .Some(old.desired.clone()),
+    )
+    OverlayRequestResult {
+        panel: next,
+        intent: .Some(.TakeOverlay { channel, source }),
+        refusal: .None,
+    }
+}
+
+pub fn OverlayPanelState.begin_update(
+    panel: OverlayPanelState,
+    gate: OverlayGate,
+    channel: u8,
+    source: freemix.types.InputId,
+) -> OverlayRequestResult {
+    match overlay_check_gate(gate, panel.clone(), channel) {
+        .Some(refusal) => return overlay_panel_refuse(panel, refusal),
+        .None => {}
+    }
+    if !overlay_input_known(panel.clone(), source) {
+        return overlay_panel_refuse(panel, .UnknownInput(source))
+    }
+    let index = overlay_channel_index(channel) ?? 0
+    let old = panel.channels[index].clone()
+    if !old.desired.active {
+        return overlay_panel_refuse(panel, .UpdateUnavailable)
+    }
+    let same_source = match old.desired.source {
+        .Some(wire) => input_from_wire(wire) == source,
+        .None => false,
+    }
+    if same_source {
+        return overlay_panel_refuse(panel, .UpdateUnavailable)
+    }
+    let desired = freemix.protocol.OverlayStatus {
+        source: .Some(wire_input(source)),
+        ..old.desired.clone()
+    }
+    let next = overlay_replace_desired(
+        panel,
+        index,
+        desired,
+        .Update { source },
+        .Some(old.desired.clone()),
+    )
+    OverlayRequestResult {
+        panel: next,
+        intent: .Some(.UpdateOverlay { channel, source }),
+        refusal: .None,
+    }
+}
+
+pub fn OverlayPanelState.begin_off(
+    panel: OverlayPanelState,
+    gate: OverlayGate,
+    channel: u8,
+) -> OverlayRequestResult {
+    match overlay_check_gate(gate, panel.clone(), channel) {
+        .Some(refusal) => return overlay_panel_refuse(panel, refusal),
+        .None => {}
+    }
+    let index = overlay_channel_index(channel) ?? 0
+    let old = panel.channels[index].clone()
+    if !old.desired.active {
+        return overlay_panel_refuse(panel, .AlreadyOff)
+    }
+    let desired = freemix.protocol.OverlayStatus {
+        active: false,
+        ..old.desired.clone()
+    }
+    let next = overlay_replace_desired(panel, index, desired, .Off, .Some(old.desired.clone()))
+    OverlayRequestResult {
+        panel: next,
+        intent: .Some(.OverlayOff { channel }),
+        refusal: .None,
+    }
+}
+
+pub fn OverlayPanelState.begin_queue(
+    panel: OverlayPanelState,
+    gate: OverlayGate,
+    channel: u8,
+    source: freemix.types.InputId,
+) -> OverlayRequestResult {
+    match overlay_check_gate(gate, panel.clone(), channel) {
+        .Some(refusal) => return overlay_panel_refuse(panel, refusal),
+        .None => {}
+    }
+    if !overlay_input_known(panel.clone(), source) {
+        return overlay_panel_refuse(panel, .UnknownInput(source))
+    }
+    let index = overlay_channel_index(channel) ?? 0
+    let old = panel.channels[index].clone()
+    if !overlay_queue_has_room(old.desired.queued_sources.len()) {
+        return overlay_panel_refuse(panel, .QueueFull(channel))
+    }
+    let queued = old.desired.queued_sources.clone()
+    queued.push(wire_input(source))
+    let desired = freemix.protocol.OverlayStatus {
+        queued_sources: queued,
+        ..old.desired.clone()
+    }
+    let next = overlay_replace_desired(
+        panel,
+        index,
+        desired,
+        .Queue { source },
+        .Some(old.desired.clone()),
+    )
+    OverlayRequestResult {
+        panel: next,
+        intent: .Some(.QueueOverlay { channel, source }),
+        refusal: .None,
+    }
+}
+
+pub fn OverlayPanelState.begin_next(
+    panel: OverlayPanelState,
+    gate: OverlayGate,
+    channel: u8,
+) -> OverlayRequestResult {
+    match overlay_check_gate(gate, panel.clone(), channel) {
+        .Some(refusal) => return overlay_panel_refuse(panel, refusal),
+        .None => {}
+    }
+    let index = overlay_channel_index(channel) ?? 0
+    let old = panel.channels[index].clone()
+    if old.desired.queued_sources.len() == 0 {
+        return overlay_panel_refuse(panel, .QueueEmpty(channel))
+    }
+    let head_wire = old.desired.queued_sources[0]
+    let source = input_from_wire(head_wire)
+    let queued: Vec<freemix.protocol.WireInputId> = Vec.with_capacity(old.desired.queued_sources.len() - 1)
+    let qi: u64 = 1
+    while qi < old.desired.queued_sources.len() {
+        queued.push(old.desired.queued_sources[qi])
+        qi += 1
+    }
+    let desired = freemix.protocol.OverlayStatus {
+        source: .Some(head_wire),
+        active: true,
+        queued_sources: queued,
+        ..old.desired.clone()
+    }
+    let next = overlay_replace_desired(
+        panel,
+        index,
+        desired,
+        .Next { source },
+        .Some(old.desired.clone()),
+    )
+    OverlayRequestResult {
+        panel: next,
+        intent: .Some(.TakeNextOverlay { channel }),
+        refusal: .None,
+    }
+}
+
+pub fn OverlayPanelState.begin_cycle_transition(
+    panel: OverlayPanelState,
+    gate: OverlayGate,
+    channel: u8,
+    duration_frames: u32,
+) -> OverlayRequestResult {
+    match overlay_check_gate(gate, panel.clone(), channel) {
+        .Some(refusal) => return overlay_panel_refuse(panel, refusal),
+        .None => {}
+    }
+    if !overlay_transition_duration_valid(duration_frames) {
+        return overlay_panel_refuse(panel, .InvalidTransitionDuration {
+            duration_frames,
+            maximum: MAX_OVERLAY_TRANSITION_DURATION_FRAMES,
+        })
+    }
+    let index = overlay_channel_index(channel) ?? 0
+    let old = panel.channels[index].clone()
+    OverlayRequestResult {
+        panel: panel.clone(),
+        intent: Option.Some(OverlayPanelIntent.CycleOverlayTransition { channel, duration_frames }),
+        refusal: Option.None,
+    }
+}
+
+pub fn OverlayPanelState.begin_cycle_position(
+    panel: OverlayPanelState,
+    gate: OverlayGate,
+    channel: u8,
+) -> OverlayRequestResult {
+    match overlay_check_gate(gate, panel.clone(), channel) {
+        .Some(refusal) => return overlay_panel_refuse(panel, refusal),
+        .None => {}
+    }
+    OverlayRequestResult {
+        panel: panel.clone(),
+        intent: Option.Some(OverlayPanelIntent.CycleOverlayPosition { channel }),
+        refusal: Option.None,
+    }
+}
+
+pub fn OverlayPanelState.begin_cycle_border(
+    panel: OverlayPanelState,
+    gate: OverlayGate,
+    channel: u8,
+) -> OverlayRequestResult {
+    match overlay_check_gate(gate, panel.clone(), channel) {
+        .Some(refusal) => return overlay_panel_refuse(panel, refusal),
+        .None => {}
+    }
+    OverlayRequestResult {
+        panel: panel.clone(),
+        intent: Option.Some(OverlayPanelIntent.CycleOverlayBorder { channel }),
+        refusal: Option.None,
+    }
+}
+
+/// The protocol payload for an overlay intent, derived from the desired
+/// channel state. Queue cycling keeps its local FIFO and emits SetOverlay
+/// only when taken; transition/position/border cycles are local UI state.
+pub fn overlay_intent_payload(
+    panel: OverlayPanelState,
+    intent: OverlayPanelIntent,
+) -> Option<freemix.protocol.CommandPayload> {
+    let wire_channel = match intent {
+        .TakeOverlay { channel, .. }
+        | .UpdateOverlay { channel, .. }
+        | .OverlayOff { channel }
+        | .QueueOverlay { channel, .. }
+        | .TakeNextOverlay { channel }
+        | .CycleOverlayTransition { channel, .. }
+        | .SetOverlayTransition { channel, .. }
+        | .CycleOverlayPosition { channel }
+        | .CycleOverlayBorder { channel } => channel,
+    }
+    let channel_id = match freemix.protocol.WireOverlayChannelId.new(wire_channel) {
+        .Some(id) => id,
+        .None => return Option.None,
+    }
+    let index = match overlay_channel_index(wire_channel) {
+        .Some(i) => i,
+        .None => return Option.None,
+    }
+    if index >= panel.channels.len() {
+        return Option.None
+    }
+    let desired = panel.channels[index].desired.clone()
+    match intent {
+        .TakeOverlay { source, .. } => Option.Some(freemix.protocol.CommandPayload.SetOverlay {
+            channel: channel_id,
+            source: .Some(wire_input(source)),
+            active: true,
+            duration_frames: desired.duration_frames,
+        }),
+        .UpdateOverlay { source, .. } => Option.Some(freemix.protocol.CommandPayload.SetOverlay {
+            channel: channel_id,
+            source: .Some(wire_input(source)),
+            active: true,
+            duration_frames: desired.duration_frames,
+        }),
+        .OverlayOff { .. } => Option.Some(freemix.protocol.CommandPayload.SetOverlay {
+            channel: channel_id,
+            source: desired.source,
+            active: false,
+            duration_frames: desired.duration_frames,
+        }),
+        .TakeNextOverlay { .. } => Option.Some(freemix.protocol.CommandPayload.SetOverlay {
+            channel: channel_id,
+            source: desired.source,
+            active: true,
+            duration_frames: desired.duration_frames,
+        }),
+        .QueueOverlay { .. }
+        | .CycleOverlayTransition { .. }
+        | .SetOverlayTransition { .. }
+        | .CycleOverlayPosition { .. }
+        | .CycleOverlayBorder { .. } => Option.None,
+    }
+}
+
+fn overlay_pending_matches(
+    pending: OverlayPendingAction,
+    desired: freemix.protocol.OverlayStatus,
+    realized: freemix.protocol.OverlayStatus,
+) -> bool {
+    match pending {
+        .Take { source } => {
+            let wire = wire_input(source)
+            (desired.active && desired.source == .Some(wire))
+                || (realized.active && realized.source == .Some(wire))
+        }
+        .Update { source } => {
+            let wire = wire_input(source)
+            desired.active && desired.source == .Some(wire)
+        }
+        .Off => !desired.active || !realized.active,
+        .Queue { source } => {
+            let wire = wire_input(source)
+            let found = false
+            for queued in desired.queued_sources {
+                if queued == wire { found = true }
+            }
+            found
+        }
+        .Next { source } => {
+            let wire = wire_input(source)
+            (desired.active && desired.source == .Some(wire))
+                || (realized.active && realized.source == .Some(wire))
+        }
+    }
+}
+
+/// Folds authoritative desired and realized overlays into the panel. Pending
+/// flags clear when the matching target is confirmed.
+pub fn OverlayPanelState.observe_snapshot(
+    panel: OverlayPanelState,
+    desired_overlays: Vec<freemix.protocol.OverlayStatus>,
+    realized_overlays: Vec<freemix.protocol.OverlayStatus>,
+) -> OverlayPanelState {
+    let channels: Vec<OverlayPanelChannel> = Vec.with_capacity(panel.channels.len())
+    for existing in panel.channels.clone() {
+        let next = existing.clone()
+        let channel_number = existing.desired.channel.number
+        let desired = existing.desired.clone()
+        let realized = existing.realized.clone()
+        for overlay in desired_overlays.clone() {
+            if overlay.channel.number == channel_number {
+                desired = overlay.clone()
+            }
+        }
+        for overlay in realized_overlays.clone() {
+            if overlay.channel.number == channel_number {
+                realized = overlay.clone()
+            }
+        }
+        let clear = match existing.pending {
+            .Some(action) => overlay_pending_matches(action, desired.clone(), realized.clone()),
+            .None => false,
+        }
+        next.desired = desired
+        next.realized = realized
+        if clear {
+            next.pending = .None
+            next.pending_restore = .None
+        }
+        channels.push(next)
+    }
+    let base = panel.clone()
+    OverlayPanelState { channels, ..base }
+}
+
+/// Applies the authoritative desired overlay list from DesiredSwitcher.
+pub fn OverlayPanelState.observe_desired_switcher(
+    panel: OverlayPanelState,
+    overlays: Vec<freemix.protocol.OverlayStatus>,
+) -> OverlayPanelState {
+    let realized: Vec<freemix.protocol.OverlayStatus> = Vec.with_capacity(panel.channels.len())
+    for ch in panel.channels {
+        realized.push(ch.realized.clone())
+    }
+    panel.observe_snapshot(overlays, realized)
+}
+
+/// Applies an authoritative OverlayChanged event to one channel and clears a
+/// matching pending action.
+pub fn OverlayPanelState.observe_overlay_changed(
+    panel: OverlayPanelState,
+    channel: u8,
+    source: Option<freemix.protocol.WireInputId>,
+    active: bool,
+) -> OverlayPanelState {
+    let index = match overlay_channel_index(channel) {
+        .Some(i) => i,
+        .None => return panel.clone(),
+    }
+    if index >= panel.channels.len() {
+        return panel.clone()
+    }
+    let channels: Vec<OverlayPanelChannel> = Vec.with_capacity(panel.channels.len())
+    let i: u64 = 0
+    while i < panel.channels.len() {
+        let current = panel.channels[i].clone()
+        if i == index {
+            let desired = freemix.protocol.OverlayStatus {
+                source,
+                active,
+                ..current.desired.clone()
+            }
+            let clear = match current.pending {
+                .Some(action) => overlay_pending_matches(action, desired.clone(), current.realized.clone()),
+                .None => false,
+            }
+            let pending: Option<OverlayPendingAction> = if clear { Option.None } else { current.pending };
+            let pending_restore: Option<freemix.protocol.OverlayStatus> = if clear { Option.None } else { current.pending_restore.clone() }
+            channels.push(OverlayPanelChannel {
+                desired,
+                pending,
+                pending_restore,
+                ..current
+            })
+        } else {
+            channels.push(current)
+        }
+        i += 1
+    }
+    let base = panel.clone()
+    OverlayPanelState { channels, ..base }
+}
+
+/// Rejection rolls the optimistic overlay change back to the saved desired
+/// state and clears the pending flag.
+pub fn OverlayPanelState.reject_pending(panel: OverlayPanelState, channel: u8) -> OverlayPanelState {
+    let index = match overlay_channel_index(channel) {
+        .Some(i) => i,
+        .None => return panel.clone(),
+    }
+    if index >= panel.channels.len() {
+        return panel.clone()
+    }
+    let channels: Vec<OverlayPanelChannel> = Vec.with_capacity(panel.channels.len())
+    let i: u64 = 0
+    while i < panel.channels.len() {
+        let current = panel.channels[i].clone()
+        if i == index {
+            let desired = match current.pending_restore.clone() {
+                .Some(restore) => restore,
+                .None => current.desired.clone(),
+            }
+            channels.push(OverlayPanelChannel {
+                desired,
+                pending: .None,
+                pending_restore: .None,
+                ..current
+            })
+        } else {
+            channels.push(current)
+        }
+        i += 1
+    }
+    let base = panel.clone()
+    OverlayPanelState { channels, ..base }
+}
+
+/// Applies an overlay channel transition/position/border cycle locally so
+/// repeated clicks are cumulative before dispatch.
+pub fn OverlayPanelState.apply_local_cycle(panel: OverlayPanelState, intent: OverlayPanelIntent) -> OverlayPanelState {
+    let channel = match intent {
+        .CycleOverlayTransition { channel, .. } => channel,
+        .CycleOverlayPosition { channel } => channel,
+        .CycleOverlayBorder { channel } => channel,
+        _ => return panel.clone(),
+    }
+    let index = match overlay_channel_index(channel) {
+        .Some(i) => i,
+        .None => return panel.clone(),
+    }
+    if index >= panel.channels.len() {
+        return panel.clone()
+    }
+    let channels: Vec<OverlayPanelChannel> = Vec.with_capacity(panel.channels.len())
+    let i: u64 = 0
+    while i < panel.channels.len() {
+        let current = panel.channels[i].clone()
+        if i == index {
+            let desired = match intent {
+                .CycleOverlayTransition { duration_frames, .. } => freemix.protocol.OverlayStatus {
+                    transition: next_overlay_transition(current.desired.transition),
+                    duration_frames,
+                    ..current.desired.clone()
+                },
+                .CycleOverlayPosition { .. } => freemix.protocol.OverlayStatus {
+                    position: next_overlay_position(current.desired.position),
+                    ..current.desired.clone()
+                },
+                .CycleOverlayBorder { .. } => freemix.protocol.OverlayStatus {
+                    border: next_overlay_border(current.desired.border),
+                    ..current.desired.clone()
+                },
+                _ => current.desired.clone(),
+            }
+            channels.push(OverlayPanelChannel { desired, ..current })
+        } else {
+            channels.push(current)
+        }
+        i += 1
+    }
+    let base = panel.clone()
+    OverlayPanelState { channels, ..base }
+}

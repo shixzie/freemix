@@ -1,0 +1,518 @@
+namespace freemix.io
+
+// Pure per-input capture supervisor state machine (ported from
+// fm-io-linux::supervisor) with explicit phases, deterministic restart
+// backoff, failure budget, and permission refusal (no infinite retry).
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SupervisorTiming {
+    pub stall_after_ms: u64
+    pub start_grace_ms: u64
+    pub retry_after_ms: u64
+}
+
+pub fn supervisor_timing_default() -> SupervisorTiming {
+    SupervisorTiming {
+        stall_after_ms: 1_000,
+        start_grace_ms: 6_000,
+        retry_after_ms: 1_000,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct BackoffPolicy {
+    pub base_ms: u64
+    pub max_ms: u64
+    pub max_consecutive_failures: u64
+    pub jitter: bool
+}
+
+pub fn backoff_policy_default() -> BackoffPolicy {
+    BackoffPolicy {
+        base_ms: 500,
+        max_ms: 5_000,
+        max_consecutive_failures: 12,
+        jitter: false,
+    }
+}
+
+// Exponential backoff: base_ms * 2^(attempt-1), capped at max_ms. When
+// jitter is disabled the sequence is deterministic; otherwise rng_bits is an
+// injectable random source that trims up to 25% off the delay.
+pub fn BackoffPolicy.delay_ms(p: BackoffPolicy, attempt: u64, rng_bits: u64) -> u64 {
+    if attempt == 0 { return 0 }
+    let shift_count = if attempt > 1 {
+        std.num.min<u64>(attempt - 1, 8)
+    } else {
+        0
+    }
+    let factor = 1u64 << shift_count
+    let scaled = std.u64.saturating_mul(p.base_ms, factor)
+    let capped = std.num.min<u64>(scaled, p.max_ms)
+    if !p.jitter { return capped }
+    let spread = capped / 4
+    if spread == 0 { return capped }
+    let trim = rng_bits % (spread + 1)
+    capped - trim
+}
+
+@derive(Eq, Show, std.Json)
+pub enum AcquisitionHealth {
+    Starting
+    Live
+    Stalled
+    Failed { detail: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AcquireRequest {
+    pub device: CaptureDevice
+    pub format: CaptureFormat
+    pub audio: Option<str>
+    pub width: u64
+    pub height: u64
+    pub rate: freemix.types.FrameRate
+    pub sample_rate: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub enum SupervisorOutcome {
+    Idle
+    Running { audio_active: bool, health: AcquisitionHealth, last_error: Option<str> }
+    OpenFailed { detail: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CapturePull {
+    pub picture: PulledPicture
+    pub audio: Option<Vec<Vec<f32>>>
+}
+
+@derive(Eq, Show, std.Json)
+pub enum PulledPicture {
+    Keep
+    New { picture: Vec<u8> }
+    Black
+}
+
+@derive(Eq, Show, std.Json)
+pub enum CapturePhase {
+    Spawn
+    Opening
+    Streaming
+    Restarting { attempt: u64 }
+    Backoff { attempt: u64, until_ms: u64 }
+    Stopped
+    Refused { reason: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SupervisorStep {
+    pub request: Option<AcquireRequest>
+    pub phase: CapturePhase
+    pub status: CaptureStatus
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CaptureSupervisor {
+    pub key: str
+    pub settings: CaptureSettings
+    pub target: CaptureTarget
+    pub sample_rate: u64
+    pub timing: SupervisorTiming
+    pub backoff: BackoffPolicy
+    pub phase: CapturePhase
+    pub active_device: Option<str>
+    pub active_format: Option<CaptureFormat>
+    pub started_at_ms: Option<u64>
+    pub last_picture_ms: Option<u64>
+    pub retry_at_ms: Option<u64>
+    pub status: CaptureStatus
+    pub ever_live: bool
+    pub slate_pending: bool
+    pub closed: bool
+    pub consecutive_failures: u64
+    pub permission_refused: bool
+}
+
+pub fn CaptureSupervisor.new(
+    key: str,
+    settings: CaptureSettings,
+    target: CaptureTarget,
+    timing: SupervisorTiming,
+    backoff: BackoffPolicy,
+) -> CaptureSupervisor {
+    let initial = capture_default_status()
+    initial.state = .Starting
+    CaptureSupervisor {
+        key: key.clone(),
+        settings: settings.clone(),
+        target,
+        sample_rate: 48_000,
+        timing,
+        backoff,
+        phase: .Spawn,
+        active_device: .None,
+        active_format: .None,
+        started_at_ms: .None,
+        last_picture_ms: .None,
+        retry_at_ms: .None,
+        status: initial,
+        ever_live: false,
+        slate_pending: false,
+        closed: false,
+        consecutive_failures: 0,
+        permission_refused: false,
+    }
+}
+
+pub fn CaptureSupervisor.with_sample_rate(s: CaptureSupervisor, hertz: u64) -> CaptureSupervisor {
+    let out = s.clone()
+    out.sample_rate = hertz
+    out
+}
+
+pub fn CaptureSupervisor.settings(s: CaptureSupervisor) -> CaptureSettings {
+    s.settings.clone()
+}
+
+pub fn CaptureSupervisor.status(s: CaptureSupervisor) -> CaptureStatus {
+    s.status.clone()
+}
+
+pub fn CaptureSupervisor.phase(s: CaptureSupervisor) -> CapturePhase {
+    s.phase.clone()
+}
+
+priv fn supervisor_stop_active(mut s: CaptureSupervisor) -> () {
+    s.active_device = .None
+    s.active_format = .None
+    s.started_at_ms = .None
+    s.last_picture_ms = .None
+}
+
+pub fn CaptureSupervisor.set_settings(mut s: CaptureSupervisor, settings: CaptureSettings) -> () {
+    if settings != s.settings {
+        let reopen = settings.format != s.settings.format || settings.audio != s.settings.audio
+        s.settings = settings.clone()
+        if reopen {
+            supervisor_stop_active(mut s)
+            if s.phase is .Streaming | .Opening { s.phase = .Spawn }
+        }
+    }
+}
+
+pub fn CaptureSupervisor.set_closed(mut s: CaptureSupervisor, closed: bool) -> () {
+    if closed == s.closed { return }
+    s.closed = closed
+    supervisor_stop_active(mut s)
+    s.slate_pending = false
+    s.retry_at_ms = .None
+    s.status.state = if closed { .Idle } else { .Starting }
+    s.status.reason = .None
+    s.status.device = .None
+    s.status.format = .None
+    s.status.audio = false
+    if closed {
+        s.phase = .Stopped
+    } else {
+        s.phase = .Spawn
+    }
+}
+
+pub fn CaptureSupervisor.refuse_permission(mut s: CaptureSupervisor, reason: str) -> () {
+    supervisor_stop_active(mut s)
+    s.permission_refused = true
+    s.phase = .Refused { reason: reason.clone() }
+    s.status.state = .Failed
+    s.status.reason = .None
+    s.status.device = .None
+    s.status.format = .None
+    s.status.audio = false
+    s.status.last_error = .Some(capture_bounded_text(reason, MAX_CAPTURE_ERROR_BYTES))
+}
+
+priv fn supervisor_lose(
+    mut s: CaptureSupervisor,
+    reason: CaptureLossReason,
+    error: Option<str>,
+) -> () {
+    if s.status.state != .SignalLost {
+        if s.ever_live {
+            if s.status.losses < std.u64.MAX { s.status.losses += 1 }
+        }
+        if s.settings.loss == .Black {
+            s.slate_pending = true
+        }
+    }
+    s.status.state = .SignalLost
+    s.status.reason = .Some(reason)
+    match error {
+        .Some(detail) => {
+            s.status.last_error = .Some(capture_bounded_text(detail, MAX_CAPTURE_ERROR_BYTES))
+        }
+        .None => (),
+    }
+}
+
+priv fn supervisor_reason_is(s: CaptureSupervisor, reason: CaptureLossReason) -> bool {
+    match s.status.reason {
+        .Some(r) => r == reason,
+        .None => false,
+    }
+}
+
+pub fn CaptureSupervisor.update(
+    mut s: CaptureSupervisor,
+    devices: Vec<V4l2ProbedDevice>,
+    outcome: SupervisorOutcome,
+    now_ms: u64,
+) -> SupervisorStep {
+    if s.closed {
+        return SupervisorStep { request: .None, phase: s.phase.clone(), status: s.status.clone() }
+    }
+    if s.phase is .Refused { 
+        return SupervisorStep { request: .None, phase: s.phase.clone(), status: s.status.clone() }
+    }
+    if s.phase is .Stopped {
+        return SupervisorStep { request: .None, phase: s.phase.clone(), status: s.status.clone() }
+    }
+    // Advance an expired backoff window.
+    match s.phase.clone() {
+        .Backoff { until_ms, .. } => {
+            if now_ms >= until_ms {
+                s.phase = .Spawn
+                s.retry_at_ms = .None
+            } else {
+                return SupervisorStep { request: .None, phase: s.phase.clone(), status: s.status.clone() }
+            }
+        }
+        _ => (),
+    }
+    // Opening failure reported by the caller: count it and enter backoff.
+    match outcome.clone() {
+        .OpenFailed { detail } => {
+            supervisor_stop_active(mut s)
+            if s.consecutive_failures < std.u64.MAX { s.consecutive_failures += 1 }
+            let retry_at = now_ms + s.timing.retry_after_ms
+            s.retry_at_ms = .Some(retry_at)
+            supervisor_lose(mut s, .Error, .Some(detail))
+            if s.consecutive_failures >= s.backoff.max_consecutive_failures {
+                s.phase = .Stopped
+                s.status.state = .Failed
+            } else {
+                s.phase = .Backoff { attempt: s.consecutive_failures, until_ms: retry_at }
+            }
+            return SupervisorStep { request: .None, phase: s.phase.clone(), status: s.status.clone() }
+        }
+        _ => (),
+    }
+    let resolved = v4l2_resolve(s.key, devices.clone())
+    let position = match resolved {
+        .Some(i) => i,
+        .None => {
+            supervisor_stop_active(mut s)
+            s.status.device = .None
+            s.status.audio = false
+            supervisor_lose(mut s, .Unplugged, .Some("device not present"))
+            if s.phase != .Streaming {
+                s.phase = .Restarting { attempt: s.consecutive_failures }
+            } else {
+                s.phase = .Restarting { attempt: s.consecutive_failures }
+            }
+            return SupervisorStep { request: .None, phase: s.phase.clone(), status: s.status.clone() }
+        }
+    }
+    let device = devices[position].clone()
+    let negotiated = capture_negotiate(
+        device.info.formats.clone(),
+        s.settings.format,
+        s.target,
+    )
+    let format = match negotiated {
+        .Some(f) => f,
+        .None => {
+            supervisor_stop_active(mut s)
+            s.status.state = .Failed
+            s.status.reason = .None
+            s.status.format = .None
+            s.status.last_error = .Some("the device offers no usable format")
+            s.phase = .Restarting { attempt: s.consecutive_failures }
+            return SupervisorStep { request: .None, phase: s.phase.clone(), status: s.status.clone() }
+        }
+    }
+    let reopen = false
+    match s.active_device.clone() {
+        .Some(path) => {
+            if path != device.info.path {
+                reopen = true
+            } else {
+                match s.active_format {
+                    .Some(active_format) => {
+                        if active_format != format {
+                            if s.status.renegotiations < std.u64.MAX { s.status.renegotiations += 1 }
+                            reopen = true
+                        }
+                    }
+                    .None => (),
+                }
+            }
+        }
+        .None => (),
+    }
+    if reopen {
+        supervisor_stop_active(mut s)
+        s.phase = .Spawn
+    }
+    if device.no_signal {
+        supervisor_lose(mut s, .NoSignal, .Some("the device reports no input signal"))
+    } else if supervisor_reason_is(s, .NoSignal) {
+        s.status.reason = .Some(.Stalled)
+    }
+    // Process a running acquisition report.
+    match outcome.clone() {
+        .Running { audio_active, health, last_error } => {
+            if s.active_device is .Some(_) {
+                s.status.audio = audio_active
+                match health {
+                    .Failed { detail } => {
+                        supervisor_stop_active(mut s)
+                        if s.consecutive_failures < std.u64.MAX { s.consecutive_failures += 1 }
+                        let retry_at = now_ms + s.timing.retry_after_ms
+                        s.retry_at_ms = .Some(retry_at)
+                        supervisor_lose(mut s, .Error, .Some(detail))
+                        if s.consecutive_failures >= s.backoff.max_consecutive_failures {
+                            s.phase = .Stopped
+                            s.status.state = .Failed
+                        } else {
+                            s.phase = .Backoff { attempt: s.consecutive_failures, until_ms: retry_at }
+                        }
+                        return SupervisorStep { request: .None, phase: s.phase.clone(), status: s.status.clone() }
+                    }
+                    _ => (),
+                }
+                let started = match s.started_at_ms {
+                    .Some(t) => t,
+                    .None => now_ms,
+                }
+                let reference = match s.last_picture_ms {
+                    .Some(t) => t,
+                    .None => started,
+                }
+                let silent_for = if now_ms > reference { now_ms - reference } else { 0 }
+                let limit = if s.last_picture_ms is .Some(_) {
+                    s.timing.stall_after_ms
+                } else {
+                    s.timing.start_grace_ms
+                }
+                if silent_for >= limit && s.status.state != .SignalLost {
+                    let error = match last_error {
+                        .Some(e) => e,
+                        .None => "no picture for ${silent_for} ms",
+                    }
+                    supervisor_lose(mut s, .Stalled, .Some(error))
+                }
+            }
+        }
+        .Idle => {
+            if s.active_device is .None {
+                let ready = match s.retry_at_ms {
+                    .Some(at) => now_ms >= at,
+                    .None => true,
+                }
+                if ready {
+                    s.retry_at_ms = .None
+                    let audio: Option<str> = match s.settings.audio.clone() {
+                        .None => .None,
+                        .Paired => device.info.audio.clone(),
+                        .Alsa { device: name } => .Some(name),
+                    }
+                    let request = AcquireRequest {
+                        device: device.info.clone(),
+                        format,
+                        audio,
+                        width: s.target.width,
+                        height: s.target.height,
+                        rate: s.target.rate,
+                        sample_rate: s.sample_rate,
+                    }
+                    s.active_device = .Some(device.info.path.clone())
+                    s.active_format = .Some(format)
+                    s.started_at_ms = .Some(now_ms)
+                    s.last_picture_ms = .None
+                    s.status.device = .Some(device.info.path.clone())
+                    s.status.format = .Some(format)
+                    if s.status.state != .SignalLost {
+                        s.status.state = .Starting
+                    }
+                    s.phase = .Opening
+                    return SupervisorStep {
+                        request: .Some(request),
+                        phase: s.phase.clone(),
+                        status: s.status.clone(),
+                    }
+                }
+            }
+        }
+        .OpenFailed { detail: _ } => (),
+    }
+    SupervisorStep { request: .None, phase: s.phase.clone(), status: s.status.clone() }
+}
+
+priv fn supervisor_take_slate(mut s: CaptureSupervisor) -> PulledPicture {
+    if s.slate_pending {
+        s.slate_pending = false
+        .Black
+    } else {
+        .Keep
+    }
+}
+
+pub fn CaptureSupervisor.pull(
+    mut s: CaptureSupervisor,
+    now_ms: u64,
+    picture: Option<Vec<u8>>,
+    audio: Option<Vec<Vec<f32>>>,
+) -> CapturePull {
+    if s.closed {
+        return CapturePull { picture: .Keep, audio: .None }
+    }
+    if s.active_device is .None {
+        return CapturePull { picture: supervisor_take_slate(mut s), audio: .None }
+    }
+    match picture.clone() {
+        .None => {
+            let lost = s.status.state == .SignalLost
+            CapturePull {
+                picture: supervisor_take_slate(mut s),
+                audio: if lost { .None } else { audio.clone() },
+            }
+        }
+        .Some(frame) => {
+            s.last_picture_ms = .Some(now_ms)
+            if s.status.frames < std.u64.MAX { s.status.frames += 1 }
+            if supervisor_reason_is(s, .NoSignal) {
+                s.slate_pending = false
+                return CapturePull { picture: .New { picture: frame }, audio: .None }
+            }
+            if s.status.state != .Live {
+                if s.ever_live && s.status.state == .SignalLost {
+                    if s.status.recoveries < std.u64.MAX { s.status.recoveries += 1 }
+                }
+                s.status.state = .Live
+                s.status.reason = .None
+                s.status.last_error = .None
+                s.slate_pending = false
+                s.ever_live = true
+                s.consecutive_failures = 0
+                s.retry_at_ms = .None
+                s.phase = .Streaming
+            }
+            CapturePull { picture: .New { picture: frame }, audio: audio.clone() }
+        }
+    }
+}
+
+pub fn CaptureSupervisor.report_permission_refusal(s: CaptureSupervisor) -> bool {
+    s.permission_refused
+}

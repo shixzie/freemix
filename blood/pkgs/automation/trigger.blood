@@ -1,0 +1,620 @@
+namespace freemix.automation
+
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if a > 0xFFFF_FFFF_FFFF_FFFF - b { .None } else { .Some(a + b) }
+}
+
+// --------------------------------------------------------------- schedules
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ScheduleKind {
+    Once
+    Every { interval_ms: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScheduleFire {
+    pub id: str
+    pub occurrence_ms: u64
+    pub observed_at_ms: u64
+    pub missed_occurrences: u64
+    pub intent: Intent
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ScheduleError {
+    DuplicateId { id: str }
+    UnknownId { id: str }
+    ZeroInterval
+    TimestampOverflow
+}
+
+priv struct ScheduledEntry {
+    id: str
+    kind: ScheduleKind
+    intent: Intent
+    due_ms: u64
+    seq: u64
+}
+
+pub struct ScheduleSet {
+    entries: Vec<ScheduledEntry>
+    next_seq: u64
+}
+
+pub fn ScheduleSet.new() -> ScheduleSet {
+    ScheduleSet { entries: [], next_seq: 1 }
+}
+
+pub fn ScheduleSet.schedule_at(mut s: ScheduleSet, id: str, at_ms: u64, kind: ScheduleKind, intent: Intent) -> () fails { ScheduleError } {
+    let i: u64 = 0
+    while i < s.entries.len() {
+        if s.entries[i].id == id { fail ScheduleError.DuplicateId { id: id.clone() } }
+        i += 1
+    }
+    match kind {
+        .Every { interval_ms } => if interval_ms == 0 { fail ScheduleError.ZeroInterval }
+        .Once => {}
+    }
+    let seq = s.next_seq
+    s.next_seq += 1
+    s.entries.push(ScheduledEntry { id: id.clone(), kind, intent: intent.clone(), due_ms: at_ms, seq })
+}
+
+pub fn ScheduleSet.start_timer(mut s: ScheduleSet, id: str, now_ms: u64, delay_ms: u64, intent: Intent) -> () fails { ScheduleError } {
+    let at_ms = match checked_add_u64(now_ms, delay_ms) {
+        .Some(v) => v,
+        .None => fail ScheduleError.TimestampOverflow
+    }
+    s.schedule_at(id, at_ms, .Once, intent)?
+}
+
+pub fn ScheduleSet.cancel(mut s: ScheduleSet, id: str) -> Option<Intent> {
+    let i: u64 = 0
+    while i < s.entries.len() {
+        if s.entries[i].id == id {
+            let removed = s.entries[i].intent.clone()
+            let _ = try { std.Vec.remove(mut s.entries, i)?; true } catch { _ => false }
+            return .Some(removed)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Drains due schedules anchored to their original boundaries.
+pub fn ScheduleSet.poll(mut s: ScheduleSet, now_ms: u64) -> Vec<ScheduleFire> {
+    let out: Vec<ScheduleFire> = []
+    let budget: u64 = 1024
+    let iteration: u64 = 0
+    while iteration < budget {
+        iteration += 1
+        let best: Option<u64> = .None
+        let i: u64 = 0
+        while i < s.entries.len() {
+            let entry = s.entries[i].clone()
+            if entry.due_ms <= now_ms {
+                match best {
+                    .None => best = .Some(i)
+                    .Some(current) => {
+                        let cur = s.entries[current].clone()
+                        if entry.due_ms < cur.due_ms || (entry.due_ms == cur.due_ms && entry.seq < cur.seq) {
+                            best = .Some(i)
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        let index = match best {
+            .None => break,
+            .Some(index) => index
+        }
+        let entry = s.entries[index].clone()
+        let _ = try { std.Vec.remove(mut s.entries, index)?; true } catch { _ => false }
+        let occurrence_ms = entry.due_ms
+        let missed_occurrences: u64 = 0
+        let reschedule: Option<u64> = .None
+        match entry.kind {
+            .Once => {}
+            .Every { interval_ms } => {
+                let elapsed = now_ms - occurrence_ms
+                missed_occurrences = elapsed / interval_ms
+                let steps = missed_occurrences + 1
+                if steps <= 0xFFFF_FFFF_FFFF_FFFF / interval_ms {
+                    let advance = steps * interval_ms
+                    reschedule = checked_add_u64(occurrence_ms, advance)
+                }
+            }
+        }
+        match reschedule {
+            .Some(next) => {
+                s.entries.push(ScheduledEntry {
+                    id: entry.id.clone()
+                    kind: entry.kind
+                    intent: entry.intent.clone()
+                    due_ms: next
+                    seq: entry.seq
+                })
+            }
+            .None => {}
+        }
+        out.push(ScheduleFire {
+            id: entry.id.clone()
+            occurrence_ms
+            observed_at_ms: now_ms
+            missed_occurrences
+            intent: entry.intent.clone()
+        })
+    }
+    out
+}
+
+pub fn ScheduleSet.contains(s: ScheduleSet, id: str) -> bool {
+    let i: u64 = 0
+    while i < s.entries.len() {
+        if s.entries[i].id == id { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn ScheduleSet.len(s: ScheduleSet) -> u64 {
+    s.entries.len()
+}
+
+pub fn ScheduleSet.is_empty(s: ScheduleSet) -> bool {
+    s.entries.len() == 0
+}
+
+// ------------------------------------------------------------ event triggers
+
+@derive(Eq, Show, std.Json)
+pub struct AutomationEvent {
+    pub kind: str
+    pub source: Option<str>
+    pub fields: ConditionContext
+    pub timestamp_ms: u64
+}
+
+pub fn AutomationEvent.new(kind: str, timestamp_ms: u64) -> AutomationEvent {
+    AutomationEvent { kind: kind.clone(), source: .None, fields: ConditionContext.new(), timestamp_ms }
+}
+
+pub fn AutomationEvent.set_source(mut e: AutomationEvent, source: str) {
+    e.source = .Some(source.clone())
+}
+
+pub fn AutomationEvent.set_field(mut e: AutomationEvent, field: str, value: Value) {
+    e.fields.set(field, value)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EventFilter {
+    pub kind: str
+    pub source: Option<str>
+    pub conditions: Vec<Condition>
+}
+
+pub fn EventFilter.new(kind: str) -> EventFilter {
+    EventFilter { kind: kind.clone(), source: .None, conditions: [] }
+}
+
+pub fn EventFilter.matches(filter: EventFilter, event: AutomationEvent) -> bool {
+    if filter.kind != event.kind { return false }
+    match filter.source {
+        .Some(expected) => match event.source {
+            .Some(actual) => if expected != actual { return false }
+            .None => return false
+        }
+        .None => {}
+    }
+    conditions_match(filter.conditions, event.fields)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TriggerDef {
+    pub id: str
+    pub filter: EventFilter
+    pub delay_ms: u64
+    pub cooldown_ms: u64
+    pub conditions: Vec<Condition>
+    pub intents: Vec<Intent>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TriggerFire {
+    pub trigger_id: str
+    pub event_timestamp_ms: u64
+    pub scheduled_for_ms: u64
+    pub observed_at_ms: u64
+    pub intents: Vec<Intent>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TriggerPoll {
+    pub fires: Vec<TriggerFire>
+    pub dispatched_actions: u64
+    pub deferred_triggers: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub enum TriggerError {
+    DuplicateId { id: str }
+    EmptyActions { id: str }
+    TimestampOverflow { trigger_id: str }
+    EmptyId
+}
+
+priv struct PendingTrigger {
+    action_id: u64
+    trigger_id: str
+    event_timestamp_ms: u64
+    scheduled_for_ms: u64
+    intents: Vec<Intent>
+    conditions: Vec<Condition>
+}
+
+pub struct TriggerEngine {
+    triggers: Vec<TriggerDef>
+    pending: Vec<PendingTrigger>
+    next_action_id: u64
+    last_ingest_ms: Map<str, u64>
+}
+
+pub fn TriggerEngine.new() -> TriggerEngine {
+    TriggerEngine {
+        triggers: []
+        pending: []
+        next_action_id: 1
+        last_ingest_ms: Map.new()
+    }
+}
+
+pub fn TriggerEngine.insert(mut e: TriggerEngine, trigger: TriggerDef) -> () fails { TriggerError } {
+    if trigger.id.len() == 0 { fail TriggerError.EmptyId }
+    let i: u64 = 0
+    while i < e.triggers.len() {
+        if e.triggers[i].id == trigger.id { fail TriggerError.DuplicateId { id: trigger.id.clone() } }
+        i += 1
+    }
+    if trigger.intents.len() == 0 { fail TriggerError.EmptyActions { id: trigger.id.clone() } }
+    e.triggers.push(trigger.clone())
+}
+
+/// Matches an event and schedules all corresponding trigger actions.
+pub fn TriggerEngine.ingest(mut e: TriggerEngine, event: AutomationEvent) -> Vec<u64> fails { TriggerError } {
+    let matched: Vec<TriggerDef> = []
+    let i: u64 = 0
+    while i < e.triggers.len() {
+        let trigger = e.triggers[i].clone()
+        if trigger.filter.matches(event) {
+            let cooled = false
+            if trigger.cooldown_ms > 0 {
+                if e.last_ingest_ms.lookup_str(trigger.id) is .Some(last) {
+                    if event.timestamp_ms >= last && event.timestamp_ms - last < trigger.cooldown_ms {
+                        cooled = true
+                    }
+                }
+            }
+            if !cooled {
+                let due = match checked_add_u64(event.timestamp_ms, trigger.delay_ms) {
+                    .Some(v) => v,
+                    .None => fail TriggerError.TimestampOverflow { trigger_id: trigger.id.clone() }
+                }
+                matched.push(trigger)
+            }
+        }
+        i += 1
+    }
+    let ids: Vec<u64> = []
+    let j: u64 = 0
+    while j < matched.len() {
+        let trigger = matched[j].clone()
+        let due = match checked_add_u64(event.timestamp_ms, trigger.delay_ms) {
+            .Some(v) => v,
+            .None => fail TriggerError.TimestampOverflow { trigger_id: trigger.id.clone() }
+        }
+        let id = e.next_action_id
+        e.next_action_id += 1
+        e.last_ingest_ms.insert(trigger.id.clone(), event.timestamp_ms)
+        e.pending.push(PendingTrigger {
+            action_id: id
+            trigger_id: trigger.id.clone()
+            event_timestamp_ms: event.timestamp_ms
+            scheduled_for_ms: due
+            intents: trigger.intents.clone()
+            conditions: trigger.conditions.clone()
+        })
+        ids.push(id)
+        j += 1
+    }
+    ids
+}
+
+priv fn TriggerEngine.take_due(mut e: TriggerEngine, now_ms: u64) -> Vec<PendingTrigger> {
+    let due: Vec<PendingTrigger> = []
+    let kept: Vec<PendingTrigger> = []
+    let i: u64 = 0
+    while i < e.pending.len() {
+        if e.pending[i].scheduled_for_ms <= now_ms {
+            due.push(e.pending[i].clone())
+        } else {
+            kept.push(e.pending[i].clone())
+        }
+        i += 1
+    }
+    e.pending = kept
+    // Sort due by (scheduled_for_ms, action_id) via insertion sort.
+    let sorted: Vec<PendingTrigger> = []
+    let j: u64 = 0
+    while j < due.len() {
+        let item = due[j].clone()
+        let at = sorted.len()
+        let k: u64 = 0
+        while k < sorted.len() {
+            if item.scheduled_for_ms < sorted[k].scheduled_for_ms
+                || (item.scheduled_for_ms == sorted[k].scheduled_for_ms && item.action_id < sorted[k].action_id) {
+                at = k
+                break
+            }
+            k += 1
+        }
+        sorted.push(item)
+        // move the appended item left to its sorted position
+        let pos = sorted.len() - 1
+        while pos > at {
+            let tmp = sorted[pos - 1].clone()
+            sorted[pos - 1] = sorted[pos].clone()
+            sorted[pos] = tmp
+            pos -= 1
+        }
+        j += 1
+    }
+    sorted
+}
+
+/// Drains triggers due at or before `now_ms`, preserving due time and action order.
+pub fn TriggerEngine.poll(mut e: TriggerEngine, now_ms: u64, state: ConditionContext) -> Vec<TriggerFire> {
+    let due = e.take_due(now_ms)
+    let out: Vec<TriggerFire> = []
+    let i: u64 = 0
+    while i < due.len() {
+        let p = due[i].clone()
+        if conditions_match(p.conditions, state) {
+            out.push(TriggerFire {
+                trigger_id: p.trigger_id.clone()
+                event_timestamp_ms: p.event_timestamp_ms
+                scheduled_for_ms: p.scheduled_for_ms
+                observed_at_ms: now_ms
+                intents: p.intents.clone()
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+/// Drains triggers due by `now_ms` with a per-tick action dispatch budget.
+pub fn TriggerEngine.poll_budgeted(mut e: TriggerEngine, now_ms: u64, state: ConditionContext, max_actions: u64) -> TriggerPoll {
+    let due = e.take_due(now_ms)
+    let fires: Vec<TriggerFire> = []
+    let undispatched: Vec<PendingTrigger> = []
+    let dispatched: u64 = 0
+    let deferred: u64 = 0
+    let i: u64 = 0
+    while i < due.len() {
+        let p = due[i].clone()
+        if conditions_match(p.conditions, state) {
+            let needed = p.intents.len()
+            if dispatched + needed > max_actions {
+                undispatched.push(p)
+                deferred += 1
+            } else {
+                fires.push(TriggerFire {
+                    trigger_id: p.trigger_id.clone()
+                    event_timestamp_ms: p.event_timestamp_ms
+                    scheduled_for_ms: p.scheduled_for_ms
+                    observed_at_ms: now_ms
+                    intents: p.intents.clone()
+                })
+                dispatched += needed
+            }
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < undispatched.len() {
+        e.pending.push(undispatched[j].clone())
+        j += 1
+    }
+    TriggerPoll { fires, dispatched_actions: dispatched, deferred_triggers: deferred }
+}
+
+pub fn TriggerEngine.cancel_action(mut e: TriggerEngine, action_id: u64) -> bool {
+    let i: u64 = 0
+    while i < e.pending.len() {
+        if e.pending[i].action_id == action_id {
+            let _ = try { std.Vec.remove(mut e.pending, i)?; true } catch { _ => false }
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn TriggerEngine.cancel_trigger(mut e: TriggerEngine, trigger_id: str) -> u64 {
+    let kept: Vec<PendingTrigger> = []
+    let cancelled: u64 = 0
+    let i: u64 = 0
+    while i < e.pending.len() {
+        if e.pending[i].trigger_id == trigger_id {
+            cancelled += 1
+        } else {
+            kept.push(e.pending[i].clone())
+        }
+        i += 1
+    }
+    e.pending = kept
+    cancelled
+}
+
+/// Unregisters a trigger and cancels every action it has already armed.
+pub fn TriggerEngine.remove(mut e: TriggerEngine, trigger_id: str) -> bool {
+    let before = e.triggers.len()
+    let kept: Vec<TriggerDef> = []
+    let i: u64 = 0
+    while i < e.triggers.len() {
+        if e.triggers[i].id != trigger_id { kept.push(e.triggers[i].clone()) }
+        i += 1
+    }
+    e.triggers = kept
+    if e.triggers.len() == before { return false }
+    let _ = e.cancel_trigger(trigger_id)
+    true
+}
+
+pub fn TriggerEngine.registered_len(e: TriggerEngine) -> u64 {
+    e.triggers.len()
+}
+
+pub fn TriggerEngine.pending_len(e: TriggerEngine) -> u64 {
+    e.pending.len()
+}
+
+// ------------------------------------------------------- typed trigger specs
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum InputStateKind {
+    Program
+    Preview
+    Overlay
+}
+
+@derive(Eq, Show, std.Json)
+pub enum TriggerKind {
+    Shortcut { key: str, modifiers: Modifiers, scope: str }
+    MidiNote { channel: u8, note: u8, min_velocity: u8 }
+    MidiControl { channel: u8, controller: u8, min_value: u8, max_value: u8 }
+    MidiProgram { channel: u8, program: u8 }
+    /// `arg_count < 0` and `first_tag == 0` are wildcards.
+    Osc { address_pattern: str, arg_count: i64, first_tag: u8 }
+    Timer { schedule_id: str }
+    InputState { input: freemix.types.InputId, state: InputStateKind, active: bool }
+    Manual { button_id: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum TriggerInput {
+    Shortcut { key: str, modifiers: Modifiers, scope: str, at_ms: u64 }
+    Midi { message: MidiMessage, at_ms: u64 }
+    Osc { packet: OscPacket, at_ms: u64 }
+    Timer { schedule_id: str, at_ms: u64 }
+    Input { input: freemix.types.InputId, program: bool, preview: bool, overlay: bool, at_ms: u64 }
+    Manual { button_id: str, at_ms: u64 }
+}
+
+pub fn TriggerInput.at_ms(input: TriggerInput) -> u64 {
+    match input {
+        .Shortcut { at_ms, .. } => at_ms
+        .Midi { at_ms, .. } => at_ms
+        .Osc { at_ms, .. } => at_ms
+        .Timer { at_ms, .. } => at_ms
+        .Input { at_ms, .. } => at_ms
+        .Manual { at_ms, .. } => at_ms
+    }
+}
+
+priv fn osc_message_matches(kind: TriggerKind, message: OscMessage) -> bool {
+    match kind {
+        .Osc { address_pattern, arg_count, first_tag } => {
+            let matched = try { osc_address_matches(address_pattern, message.address)? } catch { _ => false }
+            if !matched { return false }
+            if arg_count >= 0 && message.args.len() != arg_count.to_u64() { return false }
+            if first_tag != 0 {
+                if message.args.len() == 0 { return false }
+                let tag = message.args[0].tag()
+                if tag != first_tag { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn osc_packet_matches(kind: TriggerKind, packet: OscPacket) -> bool {
+    match packet {
+        .Message(message) => osc_message_matches(kind.clone(), message),
+        .Bundle(bundle) => {
+            let i: u64 = 0
+            while i < bundle.elements.len() {
+                if osc_packet_matches(kind.clone(), bundle.elements[i]) { return true }
+                i += 1
+            }
+            false
+        }
+    }
+}
+
+/// Matches one typed trigger specification against an incoming input event.
+pub fn TriggerKind.matches(kind: TriggerKind, input: TriggerInput) -> bool {
+    match kind {
+        .Shortcut { key, modifiers, scope } => match input {
+            .Shortcut { key: input_key, modifiers: input_modifiers, scope: input_scope, .. } => {
+                if key != input_key { return false }
+                if modifiers.bits != input_modifiers.bits { return false }
+                if scope.len() > 0 && scope != input_scope { return false }
+                true
+            }
+            _ => false
+        }
+        .MidiNote { channel, note, min_velocity } => match input {
+            .Midi { message, .. } => match message {
+                .NoteOn { channel: c, note: n, velocity } => {
+                    c.index == channel && n == note && velocity > 0 && velocity >= min_velocity
+                }
+                .NoteOff { channel: c, note: n, .. } => c.index == channel && n == note && min_velocity == 0,
+                _ => false
+            }
+            _ => false
+        }
+        .MidiControl { channel, controller, min_value, max_value } => match input {
+            .Midi { message, .. } => match message {
+                .ControlChange { channel: c, controller: k, value } => {
+                    c.index == channel && k == controller && value >= min_value && value <= max_value
+                }
+                _ => false
+            }
+            _ => false
+        }
+        .MidiProgram { channel, program } => match input {
+            .Midi { message, .. } => match message {
+                .ProgramChange { channel: c, program: p } => c.index == channel && p == program,
+                _ => false
+            }
+            _ => false
+        }
+        .Osc { .. } => match input {
+            .Osc { packet, .. } => osc_packet_matches(kind.clone(), packet.clone()),
+            _ => false
+        },
+        .Timer { schedule_id } => match input {
+            .Timer { schedule_id: actual, .. } => actual == schedule_id,
+            _ => false
+        },
+        .InputState { input: wanted, state, active } => match input {
+            .Input { input: actual, program, preview, overlay, .. } => {
+                if actual != wanted { return false }
+                let value = if state == .Program { program }
+                    else if state == .Preview { preview }
+                    else { overlay }
+                value == active
+            }
+            _ => false
+        },
+        .Manual { button_id } => match input {
+            .Manual { button_id: actual, .. } => actual == button_id,
+            _ => false
+        }
+    }
+}

@@ -1,0 +1,102 @@
+namespace freemixd_main
+
+// Bundle bootstrap and control-config helpers for the daemon: a missing
+// `<show>.freemix/project.json` is initialized with a validated four-input
+// simulated project (`ShowState.demo()` folded through `project_from_show`),
+// while an existing valid bundle is loaded verbatim and never overwritten.
+
+@derive(Copy, Eq, Show)
+pub enum BundleStatus {
+    CreatedDefault
+    LoadedExisting
+}
+
+@derive(Eq, Show)
+pub struct BundleReady {
+    pub root: str
+    pub project: freemix.model.Project
+    pub status: BundleStatus
+}
+
+@derive(Eq, Show)
+pub enum BootError {
+    Persistence { detail: str }
+    Model { detail: str }
+}
+
+pub fn boot_error_message(error: BootError) -> str {
+    match error {
+        .Persistence { detail } => detail.clone(),
+        .Model { detail } => detail.clone(),
+    }
+}
+
+pub fn authority_error_message(error: freemix.ingress.AuthorityError) -> str {
+    match error {
+        .Unavailable { detail } => detail.clone(),
+        .Internal { detail } => detail.clone(),
+        .SessionInvalid { reason } => reason.clone(),
+    }
+}
+
+/// Builds the deterministic four-input default show project (schema 118).
+pub fn default_demo_project() -> freemix.model.Project fails { BootError } {
+    let base = try {
+        freemix.model.Project.new(freemix.types.ProjectId { value: 1u64 }, "FreeMix Show")?
+    } catch {
+        error => fail BootError.Model { detail: std.text.show(error) }
+    }
+    let project = freemix.control.project_from_show(base, freemix.engine.ShowState.demo())
+    let report = freemix.model.validate_project(project.clone())
+    if !report.is_valid() {
+        let detail = if report.errors.len() > 0u64 {
+            std.text.show(report.errors[0])
+        } else {
+            "invalid default project".clone()
+        }
+        fail BootError.Model { detail }
+    }
+    project
+}
+
+/// Ensures `root` is a valid `.freemix` bundle: creates `project.json` with a
+/// default four-input simulated project when absent, or loads the existing
+/// manifest without overwriting it (corrupt manifests fail cleanly).
+pub fn ensure_daemon_bundle(root: str) -> BundleReady needs { std.sys.Fs } fails { BootError } {
+    if !freemix.persistence.is_bundle_root(root) {
+        fail BootError.Persistence {
+            detail: "project path `${root}` must be a .freemix directory bundle"
+        }
+    }
+    let manifest = std.path.join(root.clone(), "project.json")
+    let manifest_exists: bool = try {
+        std.sys.Fs.exists(manifest)?
+    } catch {
+        error => fail BootError.Persistence { detail: "cannot inspect `${root}`: ${std.text.show(error)}" }
+    }
+    if manifest_exists {
+        let project = try {
+            freemix.persistence.load_project_bundle(root)?
+        } catch {
+            error => fail BootError.Persistence { detail: freemix.persistence.PersistenceError.message(error) }
+        }
+        return BundleReady { root: root.clone(), project, status: BundleStatus.LoadedExisting }
+    }
+    let project = default_demo_project()?
+    try {
+        freemix.persistence.save_project_bundle(root.clone(), project.clone())?
+    } catch {
+        error => fail BootError.Persistence { detail: freemix.persistence.PersistenceError.message(error) }
+    }
+    BundleReady { root: root.clone(), project, status: BundleStatus.CreatedDefault }
+}
+
+/// Builds the control-authority configuration attached to the daemon bundle.
+pub fn control_config_for(
+    options: DaemonRuntimeOptions,
+    project: freemix.model.Project,
+) -> freemix.control.ControlConfig {
+    freemix.control.ControlConfig.demo()
+        .with_bundle(options.bundle.clone())
+        .with_project(project)
+}

@@ -1,0 +1,353 @@
+/// Count-up and countdown timers driven by caller-supplied monotonic time.
+namespace freemix.clock
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TimerDirection {
+    CountUp
+    CountDown
+}
+
+/// Display rounding that matches this direction.
+pub fn TimerDirection.rounding(d: TimerDirection) -> Rounding {
+    match d {
+        .CountUp => Rounding.Floor
+        .CountDown => Rounding.Ceil
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OverrunPolicy {
+    StopAtTarget
+    Continue
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct TimerConfig {
+    pub direction: TimerDirection
+    pub preset: ClockValue
+    pub limit: Option<ClockValue>
+    pub overrun: OverrunPolicy
+}
+
+/// A countdown from `preset` to zero.
+pub fn TimerConfig.countdown(preset: ClockValue, overrun: OverrunPolicy) -> TimerConfig {
+    TimerConfig { direction: TimerDirection.CountDown, preset, limit: Option.None, overrun }
+}
+
+/// A count-up from zero with no limit.
+pub fn TimerConfig.stopwatch() -> TimerConfig {
+    TimerConfig {
+        direction: TimerDirection.CountUp,
+        preset: ClockValue.ZERO,
+        limit: Option.None,
+        overrun: OverrunPolicy.Continue,
+    }
+}
+
+/// A count-up from `preset` that expires at `limit`.
+pub fn TimerConfig.count_up_to(preset: ClockValue, limit: ClockValue, overrun: OverrunPolicy) -> TimerConfig {
+    TimerConfig { direction: TimerDirection.CountUp, preset, limit: Option.Some(limit), overrun }
+}
+
+pub fn TimerConfig.validate(c: TimerConfig) -> TimerConfig fails { TimerError } {
+    if c.preset.is_negative() {
+        fail TimerError.NegativePreset
+    }
+    if c.direction is .CountDown && c.limit is .Some(_) {
+        fail TimerError.LimitOnCountdown
+    }
+    if c.direction is .CountUp {
+        if c.limit is .Some(limit) {
+            if limit.as_nanos() <= c.preset.as_nanos() {
+                fail TimerError.LimitNotAbovePreset
+            }
+        }
+    }
+    c
+}
+
+/// The value at which the timer expires, if any.
+pub fn TimerConfig.target(c: TimerConfig) -> Option<ClockValue> {
+    match c.direction {
+        .CountDown => Option.Some(ClockValue.ZERO)
+        .CountUp => c.limit
+    }
+}
+
+pub fn TimerConfig.has_reached_target(c: TimerConfig, value: ClockValue) -> bool {
+    match c.target() {
+        .Some(target) => match c.direction {
+            .CountDown => value.as_nanos() <= target.as_nanos()
+            .CountUp => value.as_nanos() >= target.as_nanos()
+        }
+        .None => false
+    }
+}
+
+pub fn TimerConfig.bounds(c: TimerConfig) -> (ClockValue, ClockValue) {
+    match c.direction {
+        .CountDown => match c.overrun {
+            .StopAtTarget => (ClockValue.ZERO, ClockValue.MAX)
+            .Continue => (ClockValue.MIN, ClockValue.MAX)
+        }
+        .CountUp => match (c.overrun, c.limit) {
+            (.StopAtTarget, Option.Some(limit)) => (ClockValue.ZERO, limit)
+            _ => (ClockValue.ZERO, ClockValue.MAX)
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub enum TimerError {
+    NegativePreset
+    LimitOnCountdown
+    LimitNotAbovePreset
+    ValueOutOfRange
+    TimeRegression { last: ClockTime, attempted: ClockTime }
+    Expired
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TimerPhase {
+    Idle
+    Running
+    Paused
+    Expired
+}
+
+/// Maximum number of undrained events a timer keeps; older ones are dropped.
+pub const MAX_PENDING_TIMER_EVENTS: u64 = 8
+
+@derive(Copy, Eq, Show)
+pub enum TimerEvent {
+    Expired { at: ClockTime }
+}
+
+@derive(Copy, Eq, Show)
+pub struct TimerSnapshot {
+    pub config: TimerConfig
+    pub phase: TimerPhase
+    pub value: ClockValue
+    pub expired: bool
+    pub expired_at: Option<ClockTime>
+}
+
+@derive(Copy, Eq, Show)
+enum Mode {
+    Idle
+    Running { anchor: ClockTime, base: ClockValue }
+    Paused { value: ClockValue }
+    Stopped { value: ClockValue }
+}
+
+@derive(Eq, Show)
+pub struct Timer {
+    pub config: TimerConfig
+    pub mode: Mode
+    pub expired_at: Option<ClockTime>
+    pub pending: Vec<TimerEvent>
+    pub last_operation: Option<ClockTime>
+}
+
+/// Creates an idle timer.
+pub fn Timer.new(config: TimerConfig) -> Timer fails { TimerError } {
+    let checked = config.validate()?
+    Timer {
+        config: checked,
+        mode: Mode.Idle,
+        expired_at: Option.None,
+        pending: Vec.new<TimerEvent>(),
+        last_operation: Option.None,
+    }
+}
+
+pub fn Timer.config(t: Timer) -> TimerConfig { t.config }
+
+priv fn timer_phase(m: Mode) -> TimerPhase {
+    match m {
+        .Idle => TimerPhase.Idle
+        .Running { .. } => TimerPhase.Running
+        .Paused { .. } => TimerPhase.Paused
+        .Stopped { .. } => TimerPhase.Expired
+    }
+}
+
+/// Reads the timer at `now` without changing it.
+pub fn Timer.snapshot(t: Timer, now: ClockTime) -> TimerSnapshot {
+    let settled = t.clone()
+    settled.settle(now)
+    let value = settled.value_now(now)
+    TimerSnapshot {
+        config: t.config,
+        phase: timer_phase(settled.mode),
+        value,
+        expired: settled.expired_at is .Some(_),
+        expired_at: settled.expired_at,
+    }
+}
+
+/// Starts an idle timer or resumes a paused one.
+pub fn Timer.start(mut t: Timer, now: ClockTime) -> () fails { TimerError } {
+    t.begin(now)?
+    let base = match t.mode {
+        .Running { .. } => return ()
+        .Stopped { .. } => fail TimerError.Expired
+        .Idle => t.config.preset
+        .Paused { value } => value
+    }
+    t.mode = Mode.Running { anchor: now, base }
+    t.arm_if_reached(base, now)
+    t.settle(now)
+    ()
+}
+
+/// Pauses a running timer.
+pub fn Timer.pause(mut t: Timer, now: ClockTime) -> () fails { TimerError } {
+    t.begin(now)?
+    if t.mode is .Running { .. } {
+        t.mode = Mode.Paused { value: t.value_now(now) }
+    }
+    ()
+}
+
+/// Returns to the idle preset and re-arms expiry.
+pub fn Timer.reset(mut t: Timer, now: ClockTime) -> () fails { TimerError } {
+    t.begin(now)?
+    t.mode = Mode.Idle
+    t.expired_at = Option.None
+    ()
+}
+
+/// Changes the preset and resets to it.
+pub fn Timer.set_preset(mut t: Timer, now: ClockTime, preset: ClockValue) -> () fails { TimerError } {
+    let candidate = TimerConfig { preset, ..t.config }
+    let config = candidate.validate()?
+    t.check_time(now)?
+    t.config = config
+    t.reset(now)?
+}
+
+/// Sets the current value, keeping the timer running or paused.
+pub fn Timer.set_value(mut t: Timer, now: ClockTime, value: ClockValue) -> () fails { TimerError } {
+    let (low, high) = t.config.bounds()
+    if value.as_nanos() < low.as_nanos() || value.as_nanos() > high.as_nanos() {
+        fail TimerError.ValueOutOfRange
+    }
+    t.begin(now)?
+    let reached = t.config.has_reached_target(value)
+    if reached && t.config.overrun is .StopAtTarget {
+        t.mode = Mode.Stopped { value }
+    } else if t.mode is .Running { .. } {
+        t.mode = Mode.Running { anchor: now, base: value }
+    } else {
+        t.mode = Mode.Paused { value }
+    }
+    if reached {
+        t.mark_expired(now)
+    } else {
+        t.expired_at = Option.None
+    }
+    ()
+}
+
+/// Adds a signed amount to the current value, clamped to the timer's range.
+pub fn Timer.adjust(mut t: Timer, now: ClockTime, delta: ClockValue) -> () fails { TimerError } {
+    t.check_time(now)?
+    let settled = t.clone()
+    settled.settle(now)
+    let (low, high) = t.config.bounds()
+    let value = ClockValue.clamp(settled.value_now(now).saturating_add(delta), low, high)
+    t.set_value(now, value)?
+}
+
+/// Settles the timer at `now` and drains events raised since the last poll, oldest first.
+pub fn Timer.poll(mut t: Timer, now: ClockTime) -> Vec<TimerEvent> fails { TimerError } {
+    t.begin(now)?
+    let events = t.pending.clone()
+    t.pending.clear()
+    events
+}
+
+priv fn timer_check_time(t: Timer, now: ClockTime) -> () fails { TimerError } {
+    if t.last_operation is .Some(last) {
+        if now.nanos < last.nanos {
+            fail TimerError.TimeRegression { last, attempted: now }
+        }
+    }
+    ()
+}
+
+priv fn timer_begin(mut t: Timer, now: ClockTime) -> () fails { TimerError } {
+    t.check_time(now)?
+    t.last_operation = Option.Some(now)
+    t.settle(now)
+    ()
+}
+
+priv fn timer_arm_if_reached(mut t: Timer, value: ClockValue, now: ClockTime) {
+    if t.config.has_reached_target(value) {
+        t.mark_expired(now)
+    }
+}
+
+priv fn timer_mark_expired(mut t: Timer, at: ClockTime) {
+    if t.expired_at is .Some(_) {
+        return ()
+    }
+    t.expired_at = Option.Some(at)
+    if t.pending.len() >= MAX_PENDING_TIMER_EVENTS {
+        try { let _ = t.pending.remove(0)? } catch { std.NotFound {} => () }
+    }
+    t.pending.push(TimerEvent.Expired { at })
+}
+
+priv fn timer_value_now(t: Timer, now: ClockTime) -> ClockValue {
+    match t.mode {
+        .Idle => t.config.preset
+        .Paused { value } | .Stopped { value } => value
+        .Running { anchor, base } => {
+            let elapsed = if now.nanos >= anchor.nanos {
+                ClockValue.saturating_from_duration(ClockDuration { nanos: now.nanos - anchor.nanos })
+            } else {
+                ClockValue.ZERO
+            }
+            let raw = match t.config.direction {
+                .CountUp => base.saturating_add(elapsed)
+                .CountDown => base.saturating_sub(elapsed)
+            }
+            let (low, high) = t.config.bounds()
+            ClockValue.clamp(raw, low, high)
+        }
+    }
+}
+
+priv fn timer_settle(mut t: Timer, now: ClockTime) {
+    let .Running { anchor, base } = t.mode else {
+        return ()
+    }
+    let .Some(target) = t.config.target() else {
+        return ()
+    }
+    let distance_value = match t.config.direction {
+        .CountDown => base.saturating_sub(target)
+        .CountUp => target.saturating_sub(base)
+    }
+    let distance: u64 = if distance_value.as_nanos() <= 0 { 0 } else { distance_value.as_nanos().to_u64() }
+    let elapsed: u64 = if now.nanos >= anchor.nanos { now.nanos - anchor.nanos } else { 0 }
+    if elapsed < distance {
+        return ()
+    }
+    let at = ClockTime.from_nanos(std.u64.saturating_add(anchor.nanos, distance))
+    t.mark_expired(at)
+    if t.config.overrun is .StopAtTarget {
+        t.mode = Mode.Stopped { value: target }
+    }
+}
+
+// Method-style aliases so internal calls read like methods.
+pub fn Timer.check_time(t: Timer, now: ClockTime) -> () fails { TimerError } { timer_check_time(t, now)? }
+pub fn Timer.begin(mut t: Timer, now: ClockTime) -> () fails { TimerError } { timer_begin(mut t, now)? }
+pub fn Timer.arm_if_reached(mut t: Timer, value: ClockValue, now: ClockTime) { timer_arm_if_reached(mut t, value, now) }
+pub fn Timer.mark_expired(mut t: Timer, at: ClockTime) { timer_mark_expired(mut t, at) }
+pub fn Timer.value_now(t: Timer, now: ClockTime) -> ClockValue { timer_value_now(t, now) }
+pub fn Timer.settle(mut t: Timer, now: ClockTime) { timer_settle(mut t, now) }

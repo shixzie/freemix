@@ -1,0 +1,782 @@
+namespace freemix.script
+
+priv fn mt_report(source: str, limits: Limits) -> ScriptReport needs { ScriptHost, std.test.Asserts } {
+    match parse(source) {
+        .Ok(program) => run(program, limits),
+        .Err(failure) => ScriptReport {
+            actions: 0u32,
+            instructions: 0u32,
+            failure: Option.Some(failure),
+            suspension: Option.None,
+        },
+    }
+}
+
+priv fn mt_expect_ok(source: str, limits: Limits) -> ScriptReport needs { ScriptHost, std.test.Asserts } {
+    let report = mt_report(source, limits)
+    assert report.failure.is_none()
+    report
+}
+
+priv fn mt_failure(report: ScriptReport) -> ScriptFailure needs { std.test.Asserts } {
+    match report.failure {
+        .Some(failure) => failure.clone(),
+        .None => {
+            assert false
+            ScriptFailure.new(FailureKind.Syntax, Span.new(1u32, 1u32), "no failure")
+        }
+    }
+}
+
+test "machine runs variables, conditions, concatenation and records exact host actions" {
+    provide { ScriptHost.Memory } {
+        ScriptHostControl.configure(2u32, 1u32)
+        let source = r#"let n = 3
+let label = "cam"
+if program == 2 and not (preview == 0)
+  title_text 1, 0, label + " " + n
+  title_number "name", 2, (n + 1) * 2
+end
+repeat n
+  let n = n - 1
+end
+while n > 0
+  stop
+end
+"#
+        let report = mt_expect_ok(source, Limits.default())
+        assert report.actions == 2u32
+        assert report.instructions > 0u32
+        assert ScriptHostControl.actions() == [
+            ScriptAction.TitleText {
+                input: InputRef.Number(1),
+                field: 0u64,
+                text: "cam 3",
+            },
+            ScriptAction.TitleNumber {
+                input: InputRef.Name("name"),
+                field: 2u64,
+                add: false,
+                value: 8i64,
+            },
+        ]
+    }
+}
+
+test "flat run-local variables reassign the first slot and outlive blocks" {
+    provide { ScriptHost.Memory } {
+        let source = r#"let x = 1
+if true
+  let x = 2
+  let y = 3
+end
+title_number 1, 0, x
+title_number 1, 1, y
+"#
+        let report = mt_expect_ok(source, Limits.default())
+        assert report.actions == 2u32
+        let actions = ScriptHostControl.actions()
+        match actions[0] {
+            .TitleNumber { value, .. } => assert value == 2i64,
+            _ => assert false,
+        }
+        match actions[1] {
+            .TitleNumber { value, .. } => assert value == 3i64,
+            _ => assert false,
+        }
+    }
+}
+
+test "arithmetic precedence, checked operations and comparison semantics" {
+    provide { ScriptHost.Memory } {
+        let source = r#"title_number 1, 0, 1 + 2 * 3
+title_number 2, 0, (1 + 2) * 3
+title_number 3, 0, 10 / 3
+title_number 4, 0, 10 % 3
+title_number 5, 0, -5 + 2
+title_number 6, 0, -9223372036854775808
+if 1 < 2 and 2 <= 2 and 3 > 2 and 3 >= 3 and "a" < "b" and "a" != "b"
+  title_text 1, 0, "v=" + 5 + " b=" + true
+end
+if false and (1 / 0 == 1)
+  title_text 1, 1, "never"
+end
+if true or (1 / 0 == 1)
+  title_number 9, 0, 5 - 5
+end
+"#
+        let report = mt_expect_ok(source, Limits.default())
+        let actions = ScriptHostControl.actions()
+        assert actions.len() == 8u64
+        let expected_values: [i64; 6] = [7, 9, 3, 1, -3, std.i64.MIN]
+        for i in 0..6u64 {
+            match actions[i] {
+                .TitleNumber { value, .. } => assert value == expected_values[i],
+                _ => assert false,
+            }
+        }
+        match actions[6] {
+            .TitleText { text, .. } => assert text == "v=5 b=true",
+            _ => assert false,
+        }
+        match actions[7] {
+            .TitleNumber { input, value, .. } => {
+                assert input == InputRef.Number(9)
+                assert value == 0i64
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "string concatenation coerces numbers and booleans on either side" {
+    provide { ScriptHost.Memory } {
+        let source = r#"title_text 1, 0, "n=" + 5
+title_text 1, 1, 5 + "=n"
+title_text 1, 2, "b=" + false
+title_text 1, 3, true + "!"
+title_text 1, 4, "a" + "b"
+"#
+        let report = mt_expect_ok(source, Limits.default())
+        assert report.actions == 5u32
+        let actions = ScriptHostControl.actions()
+        let texts: [str; 5] = ["n=5", "5=n", "b=false", "true!", "ab"]
+        for i in 0..5u64 {
+            match actions[i] {
+                .TitleText { text, .. } => assert text == texts[i],
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "empty and comment-only scripts parse and run cleanly" {
+    provide { ScriptHost.Memory } {
+        let program = must_parse("  # comment only\n\n   \n")
+        assert program.statements.len() == 0u64
+        assert !program.waits()
+        assert program.verbs().len() == 0u64
+        let report = run(program, Limits.default())
+        assert report.failure.is_none() && report.suspension.is_none()
+        assert report.actions == 0u32 && report.instructions == 0u32
+    }
+}
+
+test "runtime failures report typed messages and spans" {
+    provide { ScriptHost.Memory } {
+        let div0 = mt_report("title_number 1, 0, 1 / 0", Limits.default())
+        let div0_f = mt_failure(div0)
+        assert div0_f.kind == FailureKind.Runtime
+        assert div0_f.message == "division by zero"
+        assert div0_f.at == Span.new(1u32, 22u32)
+
+        let rem0 = mt_failure(mt_report("let x = 5 % 0", Limits.default()))
+        assert rem0.message == "division by zero"
+
+        let overflow = mt_failure(mt_report("let x = 9223372036854775807 + 1", Limits.default()))
+        assert overflow.message == "the number overflows"
+
+        let min_div = mt_failure(mt_report("let x = -9223372036854775808 / -1", Limits.default()))
+        assert min_div.message == "the number overflows"
+
+        let neg_overflow = mt_failure(mt_report("let x = -(-9223372036854775808)", Limits.default()))
+        assert neg_overflow.message == "the number overflows"
+
+        let undefined = mt_failure(mt_report("let x = y", Limits.default()))
+        assert undefined.message == "y is not defined"
+        assert undefined.at == Span.new(1u32, 9u32)
+
+        let bad_cond = mt_failure(mt_report("if 1\nend", Limits.default()))
+        assert bad_cond.message == "a condition must be true or false, not a number"
+        assert bad_cond.at == Span.new(1u32, 4u32)
+
+        let not_number = mt_failure(mt_report("let x = not 1", Limits.default()))
+        assert not_number.message == "not needs true or false, not a number"
+
+        let neg_str = mt_failure(mt_report("let x = -\"a\"", Limits.default()))
+        assert neg_str.message == "- needs a number, not a string"
+
+        let mixed_eq = mt_failure(mt_report("let x = 1 == true", Limits.default()))
+        assert mixed_eq.message == "cannot compare a number with true or false"
+
+        let mixed_order = mt_failure(mt_report("let x = 1 < \"a\"", Limits.default()))
+        assert mixed_order.message == "cannot order a number and a string"
+
+        let sub_str = mt_failure(mt_report("let x = \"a\" - 1", Limits.default()))
+        assert sub_str.message == "- cannot combine a string and a number"
+
+        let mul_bool = mt_failure(mt_report("let x = true * 2", Limits.default()))
+        assert mul_bool.message == "* cannot combine true or false and a number"
+
+        let and_num = mt_failure(mt_report("if 1 and true\nend", Limits.default()))
+        assert and_num.message == "a condition must be true or false, not a number"
+
+        let rep_neg = mt_failure(mt_report("repeat -1\nend", Limits.default()))
+        assert rep_neg.message == "repeat needs a count of 0 or more, not -1"
+
+        let rep_type = mt_failure(mt_report("repeat \"x\"\nend", Limits.default()))
+        assert rep_type.message == "repeat needs a number, not a string"
+
+        let wait_zero = mt_failure(mt_report("wait 0", Limits.default()))
+        assert wait_zero.message == "wait needs 1 or more frames, not 0"
+        assert wait_zero.at == Span.new(1u32, 6u32)
+
+        let wait_type = mt_failure(mt_report("wait true", Limits.default()))
+        assert wait_type.message == "wait needs a number of frames, not true or false"
+    }
+}
+
+test "action argument validation produces typed runtime errors" {
+    provide { ScriptHost.Memory } {
+        let input_zero = mt_failure(mt_report("preview 0", Limits.default()))
+        assert input_zero.message == "there is no input number 0"
+        assert input_zero.at == Span.new(1u32, 9u32)
+
+        let input_neg = mt_failure(mt_report("preview -2", Limits.default()))
+        assert input_neg.message == "there is no input number -2"
+
+        let input_bool = mt_failure(mt_report("overlay 1, true", Limits.default()))
+        assert input_bool.message == "overlay needs an input number or name, not true or false"
+
+        let gain_range = mt_failure(mt_report("gain 1, 99999999999", Limits.default()))
+        assert gain_range.message.contains("out of range for a gain in millidecibels")
+
+        let slot_range = mt_failure(mt_report("stinger 256, 5", Limits.default()))
+        assert slot_range.message.contains("out of range for a Stinger slot")
+
+        let text_bool = mt_failure(mt_report("title_text 1, 0, true", Limits.default()))
+        assert text_bool.message == "title_text needs text, not true or false"
+
+        let clock_name = mt_failure(mt_report("clock \"bad name\", \"start\"", Limits.default()))
+        assert clock_name.message.contains("clock needs a name")
+
+        let clock_op = mt_failure(mt_report("clock \"show\", \"bogus\"", Limits.default()))
+        assert clock_op.message.contains("unknown clock operation bogus")
+
+        let clock_range = mt_failure(mt_report("clock \"show\", \"set\", 360000000000000001", Limits.default()))
+        assert clock_range.message == "the clock value is out of range"
+    }
+}
+
+test "all 32 action verbs build typed ScriptActions in order" {
+    provide { ScriptHost.Memory } {
+        let source = r#"preview 1
+cut
+cut "cam"
+transition fade, 25
+transition wipe, 10, 2
+stinger 1, 5, 3
+overlay 2, 4
+overlay_off 2
+title_on 1, 3
+title_text 1, 0, "hello"
+title_number 2, 1, 42
+title_add 2, 1, -5
+title_off 1
+ftb 12
+ftb_off 8
+playlist_start
+playlist_stop
+gain "cam", -6000
+mute 1
+unmute 1
+record_start 1
+record_stop 1
+stream_start 7
+stream_stop 7
+play 1
+pause 1
+restart 1
+seek 1, 120
+page_next 1
+page_previous 1
+page_first 1
+page_last 1
+page_goto 1, 4
+clock "show", "start"
+clock "show", "pause"
+clock "show", "reset"
+clock "show", "set", 1000
+clock "show", "adjust", -50
+clock "show", "preset", 360000000000000000
+"#
+        let report = mt_expect_ok(source, Limits.default())
+        assert report.actions == 39u32
+        let actions = ScriptHostControl.actions()
+        assert actions.len() == 39u64
+        assert actions[0] == ScriptAction.Preview(InputRef.Number(1))
+        assert actions[1] == ScriptAction.Take { input: Option.None, effect: TakeEffect.Cut, frames: 0u32 }
+        assert actions[2] == ScriptAction.Take { input: Option.Some(InputRef.Name("cam")), effect: TakeEffect.Cut, frames: 0u32 }
+        assert actions[3] == ScriptAction.Take { input: Option.None, effect: TakeEffect.Transition(Effect.Fade), frames: 25u32 }
+        assert actions[4] == ScriptAction.Take { input: Option.Some(InputRef.Number(2)), effect: TakeEffect.Transition(Effect.Wipe), frames: 10u32 }
+        assert actions[5] == ScriptAction.Take { input: Option.Some(InputRef.Number(3)), effect: TakeEffect.Stinger(1u8), frames: 5u32 }
+        assert actions[6] == ScriptAction.OverlayOn { channel: 2u8, input: InputRef.Number(4) }
+        assert actions[7] == ScriptAction.OverlayOff { channel: 2u8 }
+        assert actions[8] == ScriptAction.TitleOn { input: InputRef.Number(1), channel: 3u8 }
+        assert actions[9] == ScriptAction.TitleText { input: InputRef.Number(1), field: 0u64, text: "hello" }
+        assert actions[10] == ScriptAction.TitleNumber { input: InputRef.Number(2), field: 1u64, add: false, value: 42i64 }
+        assert actions[11] == ScriptAction.TitleNumber { input: InputRef.Number(2), field: 1u64, add: true, value: -5i64 }
+        assert actions[12] == ScriptAction.TitleOff(InputRef.Number(1))
+        assert actions[13] == ScriptAction.FadeToBlack { active: true, frames: 12u32 }
+        assert actions[14] == ScriptAction.FadeToBlack { active: false, frames: 8u32 }
+        assert actions[15] == ScriptAction.PlaylistStart
+        assert actions[16] == ScriptAction.PlaylistStop
+        assert actions[17] == ScriptAction.Gain { input: InputRef.Name("cam"), millidb: -6000i32 }
+        assert actions[18] == ScriptAction.Mute { input: InputRef.Number(1), muted: true }
+        assert actions[19] == ScriptAction.Mute { input: InputRef.Number(1), muted: false }
+        assert actions[20] == ScriptAction.Record { recorder: 1u8, start: true }
+        assert actions[21] == ScriptAction.Record { recorder: 1u8, start: false }
+        assert actions[22] == ScriptAction.Stream { target: 7u64, start: true }
+        assert actions[23] == ScriptAction.Stream { target: 7u64, start: false }
+        assert actions[24] == ScriptAction.Media { input: InputRef.Number(1), operation: MediaOperation.Play }
+        assert actions[25] == ScriptAction.Media { input: InputRef.Number(1), operation: MediaOperation.Pause }
+        assert actions[26] == ScriptAction.Media { input: InputRef.Number(1), operation: MediaOperation.Restart }
+        assert actions[27] == ScriptAction.Media { input: InputRef.Number(1), operation: MediaOperation.Seek(120u64) }
+        assert actions[28] == ScriptAction.Page { input: InputRef.Number(1), operation: PageOperation.Next }
+        assert actions[29] == ScriptAction.Page { input: InputRef.Number(1), operation: PageOperation.Previous }
+        assert actions[30] == ScriptAction.Page { input: InputRef.Number(1), operation: PageOperation.First }
+        assert actions[31] == ScriptAction.Page { input: InputRef.Number(1), operation: PageOperation.Last }
+        assert actions[32] == ScriptAction.Page { input: InputRef.Number(1), operation: PageOperation.Goto(4u32) }
+        assert actions[33] == ScriptAction.Clock { name: "show", operation: ClockOperation.Start }
+        assert actions[34] == ScriptAction.Clock { name: "show", operation: ClockOperation.Pause }
+        assert actions[35] == ScriptAction.Clock { name: "show", operation: ClockOperation.Reset }
+        assert actions[36] == ScriptAction.Clock { name: "show", operation: ClockOperation.Set(1000i64) }
+        assert actions[37] == ScriptAction.Clock { name: "show", operation: ClockOperation.Adjust(-50i64) }
+        assert actions[38] == ScriptAction.Clock { name: "show", operation: ClockOperation.SetPreset(360_000_000_000_000_000i64) }
+    }
+}
+
+test "program and preview builtins read the host values" {
+    provide { ScriptHost.Memory } {
+        ScriptHostControl.configure(7u32, 3u32)
+        let report = mt_expect_ok("title_number 1, 0, program * 10 + preview", Limits.default())
+        assert report.actions == 1u32
+        match ScriptHostControl.actions()[0] {
+            .TitleNumber { value, .. } => assert value == 73i64,
+            _ => assert false,
+        }
+        ScriptHostControl.set_preview(4u32)
+        let _ = mt_expect_ok("title_number 1, 0, preview", Limits.default())
+        match ScriptHostControl.actions()[1] {
+            .TitleNumber { value, .. } => assert value == 4i64,
+            _ => assert false,
+        }
+    }
+}
+
+test "host refusals stop the run with typed Refused errors and keep prior actions" {
+    provide { ScriptHost.Memory } {
+        ScriptHostControl.refuse_next("padlock is closed")
+        let report = mt_report("preview 1\npreview 2", Limits.default())
+        let failure = mt_failure(report)
+        assert failure.kind == FailureKind.Refused
+        assert failure.message == "padlock is closed"
+        assert failure.at == Span.new(1u32, 1u32)
+        assert report.actions == 0u32
+        assert ScriptHostControl.actions().len() == 1u64
+        assert ScriptHostControl.actions()[0] == ScriptAction.Preview(InputRef.Number(1))
+        assert ScriptHostControl.refusals_left() == 0u64
+
+        let next = mt_expect_ok("preview 2", Limits.default())
+        assert next.actions == 1u32
+        assert ScriptHostControl.actions().len() == 2u64
+        assert ScriptHostControl.actions()[1] == ScriptAction.Preview(InputRef.Number(2))
+
+        ScriptHostControl.clear_refusals()
+        ScriptHostControl.refuse_next("first")
+        ScriptHostControl.refuse_next("second")
+        assert ScriptHostControl.refusals_left() == 2u64
+        ScriptHostControl.clear_refusals()
+        assert ScriptHostControl.refusals_left() == 0u64
+
+        ScriptHostControl.clear_actions()
+        assert ScriptHostControl.actions().len() == 0u64
+        ScriptHostControl.configure(0u32, 0u32)
+        assert ScriptHostControl.actions().len() == 0u64
+        ScriptHostControl.reset()
+    }
+}
+
+test "instruction fuel halts infinite loops deterministically" {
+    provide { ScriptHost.Memory } {
+        let limits = Limits {
+            instructions: 50u32,
+            actions: 10u32,
+            variables: 10u32,
+            string_bytes: 64u32,
+            waits: 4u32,
+            wait_frames: 100u32,
+        }
+        let report = mt_report("while true\n  let x = 1\nend", limits)
+        let failure = mt_failure(report)
+        assert failure.kind == FailureKind.Budget(Budget.Instructions)
+        assert failure.message == "the script ran more than 50 instructions"
+        assert report.instructions == 50u32
+        assert report.actions == 0u32
+
+        let repeat_report = mt_report("repeat 1000000\n  let x = 1\nend", limits)
+        let repeat_failure = mt_failure(repeat_report)
+        assert repeat_failure.kind == FailureKind.Budget(Budget.Instructions)
+        assert repeat_report.instructions == 50u32
+    }
+}
+
+test "action, variable and string budgets stop runs with typed Budget errors" {
+    provide { ScriptHost.Memory } {
+        let action_limits = Limits {
+            instructions: 1000u32,
+            actions: 2u32,
+            variables: 8u32,
+            string_bytes: 64u32,
+            waits: 4u32,
+            wait_frames: 100u32,
+        }
+        let action_report = mt_report("preview 1\npreview 2\npreview 3", action_limits)
+        let action_failure = mt_failure(action_report)
+        assert action_failure.kind == FailureKind.Budget(Budget.Actions)
+        assert action_failure.at == Span.new(3u32, 1u32)
+        assert action_report.actions == 2u32
+        assert ScriptHostControl.actions().len() == 2u64
+
+        let var_limits = Limits {
+            instructions: 1000u32,
+            actions: 8u32,
+            variables: 2u32,
+            string_bytes: 64u32,
+            waits: 4u32,
+            wait_frames: 100u32,
+        }
+        let var_ok = mt_expect_ok("let a = 1\nlet b = 2\nlet a = 3", var_limits)
+        assert var_ok.failure.is_none()
+        let var_bad = mt_report("let a = 1\nlet b = 2\nlet c = 3", var_limits)
+        let var_failure = mt_failure(var_bad)
+        assert var_failure.kind == FailureKind.Budget(Budget.Variables)
+        assert var_failure.at == Span.new(3u32, 1u32)
+
+        let str_limits = Limits {
+            instructions: 1000u32,
+            actions: 8u32,
+            variables: 8u32,
+            string_bytes: 4u32,
+            waits: 4u32,
+            wait_frames: 100u32,
+        }
+        let str_ok = mt_expect_ok("let s = \"abcd\"", str_limits)
+        assert str_ok.failure.is_none()
+        let str_bad = mt_report("let s = \"abcde\"", str_limits)
+        let str_failure = mt_failure(str_bad)
+        assert str_failure.kind == FailureKind.Budget(Budget.StringBytes)
+        assert str_failure.message == "a string is longer than 4 bytes"
+        let concat_bad = mt_report("let s = \"abc\" + \"de\"", str_limits)
+        assert mt_failure(concat_bad).kind == FailureKind.Budget(Budget.StringBytes)
+    }
+}
+
+test "wait suspends with saved state and resume continues with shared budgets" {
+    provide { ScriptHost.Memory } {
+        let limits = Limits.default()
+        let source = r#"let x = 1
+wait 5
+title_text 1, 0, "after " + x
+wait 3
+title_number 1, 0, x
+"#
+        let program = must_parse(source)
+        let report = run(program, limits)
+        assert report.failure.is_none()
+        assert report.actions == 0u32
+        match report.suspension {
+            .Some(suspension) => {
+                assert suspension.frames == 5u32
+                let state = suspension.state
+                assert program.accepts(state, limits)
+                assert state.variables.len() == 1u64
+                assert state.variables[0].0 == "x" && state.variables[0].1 == ScriptValue.Int(1)
+                assert state.waits == 1u32 && state.wait_frames == 5u32
+                assert state.path.len() == 1u64
+                assert state.path[0] == ResumePoint { statement: 1u32, branch: 0u64 }
+                assert program.wait_at(state) == Option.Some(Span.new(2u32, 1u32))
+
+                let second = resume(program, state, limits)
+                assert second.failure.is_none()
+                assert second.actions == 1u32
+                match second.suspension {
+                    .Some(next) => {
+                        assert next.frames == 3u32
+                        assert next.state.waits == 2u32 && next.state.wait_frames == 8u32
+                        assert next.state.instructions > state.instructions
+                        assert program.wait_at(next.state) == Option.Some(Span.new(4u32, 1u32))
+                        let third = resume(program, next.state, limits)
+                        assert third.failure.is_none()
+                        assert third.suspension.is_none()
+                        assert third.actions == 2u32
+                    }
+                    .None => assert false,
+                }
+            }
+            .None => assert false,
+        }
+        let actions = ScriptHostControl.actions()
+        assert actions.len() == 2u64
+        assert actions[0] == ScriptAction.TitleText { input: InputRef.Number(1), field: 0u64, text: "after 1" }
+        assert actions[1] == ScriptAction.TitleNumber { input: InputRef.Number(1), field: 0u64, add: false, value: 1i64 }
+    }
+}
+
+test "wait inside repeat and if saves branch path and resumes remaining turns" {
+    provide { ScriptHost.Memory } {
+        let limits = Limits.default()
+        let source = r#"repeat 3
+  if true
+    wait 2
+  end
+  title_number 1, 0, 1
+end
+"#
+        let program = must_parse(source)
+        let report = run(program, limits)
+        assert report.failure.is_none()
+        match report.suspension {
+            .Some(suspension) => {
+                assert suspension.frames == 2u32
+                assert suspension.state.path.len() == 3u64
+                assert suspension.state.path[0].statement == 0u32
+                assert suspension.state.path[0].branch == 2u64
+                assert suspension.state.path[2].statement == 0u32
+                assert program.accepts(suspension.state, limits)
+                assert program.wait_at(suspension.state) == Option.Some(Span.new(3u32, 5u32))
+
+                let second = resume(program, suspension.state, limits)
+                assert second.failure.is_none()
+                assert second.actions == 1u32
+                match second.suspension {
+                    .Some(next) => {
+                        assert next.frames == 2u32
+                        assert next.state.path[0].branch == 1u64
+                        assert program.accepts(next.state, limits)
+                        let third = resume(program, next.state, limits)
+                        assert third.failure.is_none()
+                        assert third.actions == 2u32
+                        match third.suspension {
+                            .Some(last) => {
+                                assert last.state.path[0].branch == 0u64
+                                let done = resume(program, last.state, limits)
+                                assert done.failure.is_none()
+                                assert done.suspension.is_none()
+                                assert done.actions == 3u32
+                            }
+                            .None => assert false,
+                        }
+                    }
+                    .None => assert false,
+                }
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "wait budgets and tampered suspended states fail with typed errors" {
+    provide { ScriptHost.Memory } {
+        let no_waits = Limits {
+            instructions: 1000u32,
+            actions: 8u32,
+            variables: 8u32,
+            string_bytes: 64u32,
+            waits: 0u32,
+            wait_frames: 100u32,
+        }
+        let report = mt_report("wait 1", no_waits)
+        let failure = mt_failure(report)
+        assert failure.kind == FailureKind.Budget(Budget.Waits)
+        assert failure.message == "the script waits more than 0 times"
+
+        let frame_limits = Limits {
+            instructions: 1000u32,
+            actions: 8u32,
+            variables: 8u32,
+            string_bytes: 64u32,
+            waits: 10u32,
+            wait_frames: 4u32,
+        }
+        let program = must_parse("wait 3\nwait 2")
+        let first = run(program, frame_limits)
+        assert first.failure.is_none()
+        match first.suspension {
+            .Some(suspension) => {
+                let second = resume(program, suspension.state, frame_limits)
+                let second_failure = mt_failure(second)
+                assert second_failure.kind == FailureKind.Budget(Budget.WaitFrames)
+                assert second_failure.message == "the script waits more than 4 frames in all"
+                assert second_failure.at == Span.new(2u32, 1u32)
+            }
+            .None => assert false,
+        }
+
+        let wait_program = must_parse("wait 1")
+        let bad_empty = Suspended {
+            path: [],
+            variables: [],
+            instructions: 0u32,
+            actions: 0u32,
+            waits: 0u32,
+            wait_frames: 0u32,
+        }
+        let bad_report = resume(wait_program, bad_empty, Limits.default())
+        let bad_failure = mt_failure(bad_report)
+        assert bad_failure.kind == FailureKind.Runtime
+        assert bad_failure.at == Span.new(1u32, 1u32)
+        assert bad_failure.message == "the saved run does not match the script's source"
+
+        let bad_path = Suspended {
+            path: [ResumePoint { statement: 99u32, branch: 0u64 }],
+            variables: [],
+            instructions: 1u32,
+            actions: 0u32,
+            waits: 1u32,
+            wait_frames: 1u32,
+        }
+        assert !wait_program.accepts(bad_path, Limits.default())
+        let bad_path_report = resume(wait_program, bad_path, Limits.default())
+        assert mt_failure(bad_path_report).message.contains("does not match")
+
+        let good_path = Suspended {
+            path: [ResumePoint { statement: 0u32, branch: 0u64 }],
+            variables: [],
+            instructions: 1u32,
+            actions: 0u32,
+            waits: 1u32,
+            wait_frames: 1u32,
+        }
+        assert wait_program.accepts(good_path, Limits.default())
+
+        let duplicate_vars = Suspended {
+            path: [ResumePoint { statement: 0u32, branch: 0u64 }],
+            variables: [("a", ScriptValue.Int(1)), ("a", ScriptValue.Int(2))],
+            instructions: 1u32,
+            actions: 0u32,
+            waits: 1u32,
+            wait_frames: 1u32,
+        }
+        assert !wait_program.accepts(duplicate_vars, Limits.default())
+
+        let reserved_var = Suspended {
+            path: [ResumePoint { statement: 0u32, branch: 0u64 }],
+            variables: [("if", ScriptValue.Int(1))],
+            instructions: 1u32,
+            actions: 0u32,
+            waits: 1u32,
+            wait_frames: 1u32,
+        }
+        assert !wait_program.accepts(reserved_var, Limits.default())
+
+        let long_var = Suspended {
+            path: [ResumePoint { statement: 0u32, branch: 0u64 }],
+            variables: [("a", ScriptValue.Str("toolong"))],
+            instructions: 1u32,
+            actions: 0u32,
+            waits: 1u32,
+            wait_frames: 1u32,
+        }
+        let short_limits = Limits {
+            instructions: 1000u32,
+            actions: 8u32,
+            variables: 8u32,
+            string_bytes: 3u32,
+            waits: 4u32,
+            wait_frames: 10u32,
+        }
+        assert !wait_program.accepts(long_var, short_limits)
+
+        let over_limit = Suspended {
+            path: [ResumePoint { statement: 0u32, branch: 0u64 }],
+            variables: [],
+            instructions: 1001u32,
+            actions: 0u32,
+            waits: 1u32,
+            wait_frames: 1u32,
+        }
+        assert !wait_program.accepts(over_limit, Limits {
+            instructions: 1000u32,
+            actions: 8u32,
+            variables: 8u32,
+            string_bytes: 64u32,
+            waits: 4u32,
+            wait_frames: 10u32,
+        })
+    }
+}
+
+test "run_source reports syntax errors with zero counters and runs valid sources" {
+    provide { ScriptHost.Memory } {
+        let bad = run_source("let x =", Limits.default())
+        assert bad.actions == 0u32 && bad.instructions == 0u32
+        let bad_failure = mt_failure(bad)
+        assert bad_failure.kind == FailureKind.Syntax
+
+        let good = run_source("preview 1", Limits.default())
+        assert good.failure.is_none()
+        assert good.actions == 1u32
+        assert ScriptHostControl.actions()[0] == ScriptAction.Preview(InputRef.Number(1))
+    }
+}
+
+test "stop halts only the current repeat body then ends the run" {
+    provide { ScriptHost.Memory } {
+        let source = r#"repeat 3
+  preview 1
+  stop
+end
+preview 2
+"#
+        let report = mt_expect_ok(source, Limits.default())
+        assert report.actions == 1u32
+        assert ScriptHostControl.actions()[0] == ScriptAction.Preview(InputRef.Number(1))
+    }
+}
+
+test "if and elif evaluate arms lazily and only execute the taken body" {
+    provide { ScriptHost.Memory } {
+        let source = r#"let n = 2
+if n == 1
+  preview 1
+elif n == 2
+  preview 2
+  preview 3
+elif n == 2
+  preview 4
+else
+  preview 5
+end
+if false
+  preview 6
+elif false
+  preview 7
+else
+  preview 8
+end
+"#
+        let report = mt_expect_ok(source, Limits.default())
+        assert report.actions == 3u32
+        let actions = ScriptHostControl.actions()
+        assert actions[0] == ScriptAction.Preview(InputRef.Number(2))
+        assert actions[1] == ScriptAction.Preview(InputRef.Number(3))
+        assert actions[2] == ScriptAction.Preview(InputRef.Number(8))
+    }
+}
+
+test "Host Memory control reset clears actions refusals and readings" {
+    provide { ScriptHost.Memory } {
+        ScriptHostControl.configure(5u32, 6u32)
+        ScriptHostControl.refuse_next("no")
+        let report = mt_report("preview 1", Limits.default())
+        assert mt_failure(report).kind == FailureKind.Refused
+        assert ScriptHostControl.actions().len() == 1u64
+        assert ScriptHostControl.refusals_left() == 0u64
+        ScriptHostControl.reset()
+        assert ScriptHostControl.actions().len() == 0u64
+        assert ScriptHostControl.refusals_left() == 0u64
+        assert ScriptHost.program() == 0u32
+        assert ScriptHost.preview() == 0u32
+    }
+}

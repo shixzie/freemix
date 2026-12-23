@@ -1,0 +1,1020 @@
+namespace freemix.webui
+
+// Pure Elm-style reducer for the FreeMix web operator surface. The host JS
+// owns the transport and clock; it calls `update(state, msg)` with transport
+// events and ticks, renders `state.presented_view`, and executes the returned
+// effects (open/close transport, send commands/heartbeats/handshake).
+
+@derive(Eq, Show, std.Json)
+pub struct CommandRejection {
+    pub command_id: u64
+    pub code: str
+}
+
+@derive(Eq, Show, std.Json)
+pub enum AudioStripEdit {
+    SetGain { gain_millidb: i64 }
+    SetBalance { value: i64 }
+    SetPan { value: i64 }
+    ToggleMute
+    ToggleSolo
+    SetFollowVideo { follow_video: bool }
+    SetDelay { delay_samples: u64 }
+    SetSends { sends: AudioSends }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum OverlayRequest {
+    Take { control: OverlayControl, source: freemix.types.InputId }
+    Update { control: OverlayControl, source: freemix.types.InputId }
+    Off { control: OverlayControl }
+    SetOutputInclusion {
+        control: OverlayControl
+        output: freemix.types.OutputId
+        included: bool
+    }
+    ConfigureTransition {
+        control: OverlayControl
+        transition: OverlayTransitionKind
+        duration_frames: u32
+    }
+    ConfigureAppearance {
+        control: OverlayControl
+        position: OverlayPositionPreset
+        border: OverlayBorderPreset
+    }
+    Queue { control: OverlayControl, source: freemix.types.InputId }
+    TakeNext { control: OverlayControl }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DurationTarget {
+    Transition
+    Stinger
+    FadeToBlack
+}
+
+@derive(Eq, Show, std.Json)
+pub enum TitleMsg {
+    Observe { snapshot: TitleSnapshot }
+    Remove { title: freemix.types.InputId }
+    SetInput { title: freemix.types.InputId, field: TitleFieldId, input: str }
+    SetValue { title: freemix.types.InputId, field: TitleFieldId, value: TitleFieldValue }
+    DiscardField { title: freemix.types.InputId, field: TitleFieldId }
+    DiscardAll { title: freemix.types.InputId }
+    Rebase { title: freemix.types.InputId }
+    Preview { title: freemix.types.InputId }
+    SetTakeChannel { title: freemix.types.InputId, channel: u8 }
+    Request { title: freemix.types.InputId, operation: TitleOperation }
+    Abandon { request: u64 }
+    AbandonAll
+    ReplyReceived { reply: TitleReply }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum WebUiMsg {
+    StartTally
+    StopTally
+    Tick { now_ms: u64 }
+    TransportOpened { now_ms: u64 }
+    TransportClosed { now_ms: u64 }
+    TallyReceive { inbound: TallyInbound, now_ms: u64 }
+    ConnectionChanged { connection: ConnectionState }
+    SessionGranted { session: Session }
+    SessionCleared
+    ViewUpdated { view: ClientView }
+    SetRoute { route: Route }
+    SelectOperatorInput { input: Option<freemix.types.InputId> }
+    SelectOperatorTransition { transition: OperatorTransition }
+    OperatorAuto
+    OperatorPress { control: OperatorControl }
+    ShortcutPress { shortcut: ShortcutStatus }
+    TransitionPress { control: TransitionControl }
+    SetDuration { target: DurationTarget, duration_frames: u32 }
+    SelectManualPreset { preset: ManualTransitionKind }
+    ManualControl { control: ManualTransitionControl }
+    ManualMove { raw_position: i64 }
+    ManualStartPreset
+    FadeToBlackPress { control: FadeToBlackControl }
+    AudioStripEdit { input: freemix.types.InputId, edit: AudioStripEdit }
+    OverlayRequest { request: OverlayRequest }
+    StingerPress { control: StingerControl }
+    CommandAck { command_id: u64 }
+    CommandRejected { command_id: u64, code: str }
+    TallyPress { shortcut: TallyShortcut, now_ms: u64 }
+    TallyKey { key: u8, now_ms: u64 }
+    TallySelectInput { input: Option<freemix.types.InputId> }
+    Title { msg: TitleMsg }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UpdateResult {
+    pub state: WebUiState
+    pub effects: Vec<Effect>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WebUiState {
+    pub schema_version: u64
+    pub next_command_id: u64
+    pub tally: TallyLink
+    pub route: Option<Route>
+    pub view: ClientView
+    pub presented_view: ClientView
+    pub transition: TransitionControls
+    pub fade_to_black: FadeToBlackModel
+    pub manual_model: ManualTransitionModel
+    pub manual_preset: ManualTransitionKind
+    pub stinger_controls: StingerControls
+    pub title_editor: TitleEditor
+    pub pending: Vec<PendingCommand>
+    pub operator_selected: Option<freemix.types.InputId>
+    pub selected_operator_transition: OperatorTransition
+    pub tally_screen: TallyScreen
+    pub now_ms: u64
+    pub last_rejection: Option<CommandRejection>
+}
+
+pub const WEBUI_SCHEMA_VERSION: u64 = 1;
+
+pub fn WebUiState.initial() -> WebUiState {
+    let view = ClientView.empty()
+    let state = WebUiState {
+        schema_version: WEBUI_SCHEMA_VERSION,
+        next_command_id: 0,
+        tally: TallyLink.default(),
+        route: .Some(Route { role: .Operator, panel: .Transition }),
+        view: view.clone(),
+        presented_view: view,
+        transition: TransitionControls.default(),
+        fade_to_black: FadeToBlackModel.new(
+            .Some(FadeToBlackState.live()),
+            .Some(FadeToBlackState.live()),
+        ),
+        manual_model: ManualTransitionModel.new(.Some(.Inactive), .Some(.Inactive)),
+        manual_preset: .Fade,
+        stinger_controls: StingerControls.default(),
+        title_editor: TitleEditor.default(),
+        pending: [],
+        operator_selected: .None,
+        selected_operator_transition: .Fade,
+        tally_screen: TallyScreen.default(),
+        now_ms: 0,
+        last_rejection: .None,
+    }
+    state
+}
+
+pub fn initial_state() -> WebUiState {
+    WebUiState.initial()
+}
+
+pub fn webui_connection(state: WebUiState) -> ConnectionState {
+    state.tally.client_state
+}
+
+pub fn webui_session(state: WebUiState) -> Option<Session> {
+    state.tally.session.clone()
+}
+
+pub fn webui_live(state: WebUiState) -> bool {
+    state.tally.client_state == .Ready && state.tally.session.is_some()
+}
+
+pub fn effective_view(state: WebUiState) -> ClientView {
+    state.presented_view.clone()
+}
+
+pub fn pending_len(state: WebUiState) -> u64 {
+    state.pending.len()
+}
+
+pub fn pending_command_ids(state: WebUiState) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for pending in state.pending {
+        ids.push(pending.command_id)
+    }
+    ids
+}
+
+pub fn manual_tbar_position(state: WebUiState) -> Option<ManualTransitionPosition> {
+    match state.presented_view.switcher.desired_manual_transition {
+        .Active { state } => .Some(state.position),
+        .Inactive => .None,
+    }
+}
+
+pub fn manual_tbar_motion(state: WebUiState) -> Option<ManualTransitionMotion> {
+    match state.presented_view.switcher.desired_manual_transition {
+        .Active { state } => .Some(ManualTransitionPresentation {
+            kind: state.kind,
+            from: state.from,
+            to: state.to,
+            interval_start: state.interval_start,
+            position: state.position,
+        }.motion()),
+        .Inactive => .None,
+    }
+}
+
+pub fn audio_strip_effective(
+    state: WebUiState,
+    input: freemix.types.InputId,
+) -> Option<InputAudioStripStatus> {
+    state.presented_view.audio_strip(input)
+}
+
+pub fn overlay_effective(state: WebUiState, channel: u8) -> Option<OverlayStatus> {
+    state.presented_view.overlay(channel)
+}
+
+pub fn tally_presentation_now(state: WebUiState) -> TallyPresentation {
+    TallyLink.presentation(
+        state.tally,
+        state.tally_screen,
+        state.presented_view,
+        state.now_ms,
+    )
+}
+
+pub fn fade_to_black_phase_now(state: WebUiState) -> Option<FadeToBlackPhase> {
+    operator_fade_to_black_phase(webui_live(state), state.presented_view)
+}
+
+pub fn fold_pending_view(
+    view: ClientView,
+    pending: Vec<PendingCommand>,
+) -> ClientView {
+    let out = view.clone()
+    for item in pending {
+        match item.optimistic {
+            .Some(change) => {
+                let updated = apply_optimistic(out.clone(), change)
+                out = updated
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn apply_optimistic(
+    view: ClientView,
+    change: OptimisticChange,
+) -> ClientView {
+    let out = view.clone()
+    match change {
+        .AudioStrip { input, strip } => {
+            let found: bool = false
+            for i in 0..out.input_audio_strips.len() {
+                if out.input_audio_strips[i].input == input {
+                    out.input_audio_strips[i] = strip.clone()
+                    found = true
+                }
+            }
+            if !found { out.input_audio_strips.push(strip.clone()) }
+        }
+        .Overlay { channel, status } => {
+            let found: bool = false
+            for i in 0..out.desired_overlays.len() {
+                if out.desired_overlays[i].channel == channel {
+                    out.desired_overlays[i] = status.clone()
+                    found = true
+                }
+            }
+            if !found { out.desired_overlays.push(status.clone()) }
+        }
+        .FadeToBlack { target_active } => {
+            out.switcher.desired_fade_to_black.target_active = target_active
+        }
+        .ManualStart { kind } => {
+            out.switcher.desired_manual_transition = .Active {
+                state: ManualTransitionState {
+                    kind,
+                    from: out.switcher.desired_program,
+                    to: out.switcher.desired_preview,
+                    interval_start: ManualTransitionPosition.start(),
+                    position: ManualTransitionPosition.start(),
+                }
+            }
+        }
+        .ManualPosition { position } => {
+            match out.switcher.desired_manual_transition {
+                .Active { state } => {
+                    out.switcher.desired_manual_transition = .Active {
+                        state: ManualTransitionState { position, ..state }
+                    }
+                }
+                .Inactive => {}
+            }
+        }
+        .ManualCommit => {
+            match out.switcher.desired_manual_transition {
+                .Active { state } => {
+                    let from = state.from
+                    let to = state.to
+                    out.switcher.desired_program = to
+                    out.switcher.desired_preview = from
+                    out.switcher.desired_manual_transition = .Inactive
+                }
+                .Inactive => {}
+            }
+        }
+        .ManualCancel => {
+            out.switcher.desired_manual_transition = .Inactive
+        }
+        .Recording { recorder, active } => {
+            let found: bool = false
+            for i in 0..out.recordings.len() {
+                if out.recordings[i].recorder == recorder {
+                    out.recordings[i] = RecordingStatus { recorder, desired_active: active }
+                    found = true
+                }
+            }
+            if !found {
+                out.recordings.push(RecordingStatus { recorder, desired_active: active })
+            }
+        }
+        .Stream { target, running } => {
+            for i in 0..out.streams.len() {
+                if out.streams[i].target == target {
+                    let existing = out.streams[i].clone()
+                    out.streams[i] = StreamStatus { desired_running: running, ..existing }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn refresh_derived(mut state: WebUiState) {
+    let presented = fold_pending_view(state.view.clone(), state.pending.clone())
+    state.presented_view = presented.clone()
+    let connection = state.tally.client_state
+    let session = state.tally.session.clone()
+    TitleEditor.set_access(mut state.title_editor, title_access(connection, session.clone()))
+    state.fade_to_black = FadeToBlackModel {
+        duration_frames: state.fade_to_black.duration_frames,
+        desired: FadeToBlackProjection.from_state(
+            .Some(presented.switcher.desired_fade_to_black),
+        ),
+        realized: FadeToBlackProjection.from_state(
+            .Some(presented.switcher.realized_fade_to_black),
+        ),
+    }
+    state.manual_model = ManualTransitionModel.from_switcher(presented.clone())
+}
+
+priv fn push_effect(mut effects: Vec<Effect>, effect: Option<Effect>) {
+    match effect {
+        .Some(effect) => effects.push(effect.clone()),
+        .None => {}
+    }
+}
+
+priv fn queue_command(
+    mut state: WebUiState,
+    command: DaemonCommand,
+    optimistic: Option<OptimisticChange>,
+) -> Option<Effect> {
+    if !command.is_valid() { return .None }
+    state.next_command_id += 1
+    let command_id = state.next_command_id
+    let key = "web-${command_id}"
+    state.pending.push(PendingCommand {
+        command_id,
+        idempotency_key: key.clone(),
+        command: command.clone(),
+        optimistic: optimistic.clone(),
+    })
+    .Some(.Send {
+        payload: .Command {
+            command_id,
+            idempotency_key: key,
+            command: command.clone(),
+        }
+    })
+}
+
+priv fn optimistic_overlay_from_command(
+    command: DaemonCommand,
+    shown: ClientView,
+) -> Option<OptimisticChange> {
+    let channel: u8 = match command {
+        .TakeOverlay { channel, .. }
+        | .UpdateOverlay { channel, .. }
+        | .OverlayOff { channel }
+        | .SetOverlayOutputInclusion { channel, .. }
+        | .ConfigureOverlayTransition { channel, .. }
+        | .ConfigureOverlayAppearance { channel, .. }
+        | .QueueOverlay { channel, .. }
+        | .TakeNextOverlay { channel } => channel,
+        _ => return .None,
+    }
+    let base = match shown.overlay(channel) {
+        .Some(overlay) => overlay,
+        .None => OverlayStatus.empty_channel(channel),
+    }
+    let updated = base.clone()
+    match command {
+        .TakeOverlay { source, .. } => {
+            updated.source = .Some(source)
+            updated.active = true
+        }
+        .UpdateOverlay { source, .. } => {
+            updated.source = .Some(source)
+        }
+        .OverlayOff { .. } => {
+            updated.active = false
+        }
+        .SetOverlayOutputInclusion { output, included, .. } => {
+            if included {
+                if !updated.included_outputs.contains(output) { updated.included_outputs.push(output) }
+            } else {
+                let kept: Vec<freemix.types.OutputId> = []
+                for candidate in updated.included_outputs {
+                    if candidate != output { kept.push(candidate) }
+                }
+                updated.included_outputs = kept
+            }
+        }
+        .ConfigureOverlayTransition { transition, duration_frames, .. } => {
+            updated.transition = transition
+            updated.duration_frames = duration_frames
+        }
+        .ConfigureOverlayAppearance { position, border, .. } => {
+            updated.position = position
+            updated.border = border
+        }
+        .QueueOverlay { source, .. } => {
+            updated.queued_sources.push(source)
+        }
+        .TakeNextOverlay { .. } => {
+            if updated.queued_sources.len() > 0 {
+                let next = updated.queued_sources[0]
+                let removed: Option<freemix.types.InputId> = try {
+                    Option.Some(updated.queued_sources.remove(0)?)
+                } catch { _ => Option.None }
+                let _ = removed
+                updated.source = .Some(next)
+                updated.active = true
+            } else if updated.source.is_some() {
+                updated.active = true
+            }
+        }
+        _ => {}
+    }
+    .Some(.Overlay { channel, status: updated })
+}
+
+priv fn optimistic_audio_from_command(command: DaemonCommand) -> Option<OptimisticChange> {
+    match command.clone() {
+        .SetInputAudioStrip {
+            input,
+            gain_millidb,
+            balance_basis_points,
+            pan_basis_points,
+            muted,
+            soloed,
+            follow_video,
+            delay_samples,
+            sends,
+        } => .Some(.AudioStrip {
+            input,
+            strip: InputAudioStripStatus {
+                input,
+                gain_millidb,
+                balance_basis_points,
+                pan_basis_points,
+                muted,
+                soloed,
+                follow_video,
+                delay_samples,
+                sends,
+            },
+        }),
+        _ => .None,
+    }
+}
+
+priv fn optimistic_for_command(
+    command: DaemonCommand,
+    shown: ClientView,
+) -> Option<OptimisticChange> {
+    match command {
+        .FadeToBlack { active, .. } => .Some(.FadeToBlack { target_active: active }),
+        .SetInputAudioStrip { .. } => optimistic_audio_from_command(command.clone()),
+        .TakeOverlay { .. }
+        | .UpdateOverlay { .. }
+        | .OverlayOff { .. }
+        | .SetOverlayOutputInclusion { .. }
+        | .ConfigureOverlayTransition { .. }
+        | .ConfigureOverlayAppearance { .. }
+        | .QueueOverlay { .. }
+        | .TakeNextOverlay { .. } => optimistic_overlay_from_command(command.clone(), shown),
+        .RecordStart { recorder } => .Some(.Recording { recorder, active: true }),
+        .RecordStop { recorder } => .Some(.Recording { recorder, active: false }),
+        .StreamStart { target } => .Some(.Stream { target, running: true }),
+        .StreamStop { target } => .Some(.Stream { target, running: false }),
+        _ => .None,
+    }
+}
+
+priv fn handle_operator_press(
+    mut state: WebUiState,
+    control: OperatorControl,
+) -> Option<Effect> {
+    let live = webui_live(state)
+    let shown = state.presented_view.clone()
+    let session = state.tally.session.clone()
+    let selected = state.operator_selected
+    let duration = state.transition.duration_frames
+    match operator_command(live, shown.clone(), session, selected, control, duration) {
+        .Some(command) => {
+            let optimistic = optimistic_for_command(command.clone(), shown)
+            queue_command(mut state, command, optimistic)
+        }
+        .None => .None,
+    }
+}
+
+priv fn handle_shortcut_press(
+    mut state: WebUiState,
+    shortcut: ShortcutStatus,
+) -> Option<Effect> {
+    let live = webui_live(state)
+    let shown = state.presented_view.clone()
+    let session = state.tally.session.clone()
+    let selected = state.operator_selected
+    match shortcut_command(live, shown, session, selected, shortcut) {
+        .Some(command) => queue_command(mut state, command, .None),
+        .None => .None,
+    }
+}
+
+priv fn handle_transition_press(
+    mut state: WebUiState,
+    control: TransitionControl,
+) -> Option<Effect> {
+    let connection = state.tally.client_state
+    let session = state.tally.session.clone()
+    match TransitionControls.command_payload(state.transition, control, connection, session) {
+        .Some(command) => queue_command(mut state, command, .None),
+        .None => .None,
+    }
+}
+
+priv fn handle_manual_control(
+    mut state: WebUiState,
+    control: ManualTransitionControl,
+) -> Option<Effect> {
+    let shown = state.presented_view.clone()
+    let model = ManualTransitionModel.from_switcher(shown)
+    let connection = state.tally.client_state
+    let session = state.tally.session.clone()
+    match ManualTransitionModel.command_payload(model, control, connection, session) {
+        .Some(command) => {
+            let optimistic: Option<OptimisticChange> = match control {
+                .StartFade => .Some(.ManualStart { kind: .Fade })
+                .StartWipe => .Some(.ManualStart { kind: .Wipe })
+                .StartAlphaFade => .Some(.ManualStart { kind: .AlphaFade })
+                .StartSlide => .Some(.ManualStart { kind: .Slide })
+                .Position { position } => .Some(.ManualPosition { position })
+                .Commit => .Some(.ManualCommit)
+                .Cancel => .Some(.ManualCancel)
+            }
+            queue_command(mut state, command, optimistic)
+        }
+        .None => .None,
+    }
+}
+
+priv fn handle_manual_start_preset(mut state: WebUiState) -> Option<Effect> {
+    let preset = state.manual_preset
+    let shown = state.presented_view.clone()
+    let model = ManualTransitionModel.from_switcher(shown)
+    let connection = state.tally.client_state
+    let session = state.tally.session.clone()
+    if !ManualTransitionModel.control_state(
+        model,
+        ManualTransitionControl.StartFade,
+        connection,
+        session,
+    ).is_enabled()
+    {
+        return .None
+    }
+    let command = DaemonCommand.StartManualTransition { kind: preset }
+    queue_command(mut state, command, .Some(.ManualStart { kind: preset }))
+}
+
+priv fn handle_fade_to_black_press(
+    mut state: WebUiState,
+    control: FadeToBlackControl,
+) -> Option<Effect> {
+    let shown = state.presented_view.clone()
+    let model = FadeToBlackModel.from_switcher(shown)
+    FadeToBlackModel.set_duration_frames(mut model, state.fade_to_black.duration_frames)
+    let connection = state.tally.client_state
+    let session = state.tally.session.clone()
+    match FadeToBlackModel.command_payload(model, control, connection, session) {
+        .Some(command) => {
+            let optimistic: Option<OptimisticChange> = match command {
+                .FadeToBlack { active, .. } => .Some(.FadeToBlack { target_active: active }),
+                _ => .None,
+            }
+            queue_command(mut state, command, optimistic)
+        }
+        .None => .None,
+    }
+}
+
+priv fn handle_stinger_press(
+    mut state: WebUiState,
+    control: StingerControl,
+) -> Option<Effect> {
+    let shown = state.presented_view.clone()
+    let connection = state.tally.client_state
+    let session = state.tally.session.clone()
+    let controls = state.stinger_controls
+    match StingerControls.command_payload(controls, control, connection, session, shown.stingers) {
+        .Some(command) => queue_command(mut state, command, .None),
+        .None => .None,
+    }
+}
+
+priv fn handle_audio_strip_edit(
+    mut state: WebUiState,
+    input: freemix.types.InputId,
+    edit: AudioStripEdit,
+) -> Option<Effect> {
+    let connection = state.tally.client_state
+    let session = state.tally.session.clone()
+    let controls = AudioStripControls.default()
+    if !AudioStripControls.control_state(controls, connection, session).is_enabled() {
+        return .None
+    }
+    let strip = match state.presented_view.audio_strip(input) {
+        .Some(strip) => strip,
+        .None => return .None,
+    }
+    let updated = match edit.clone() {
+        .SetGain { gain_millidb } => strip_with_gain(strip, gain_millidb)
+        .SetBalance { value } => strip_with_balance(strip, value)
+        .SetPan { value } => strip_with_pan(strip, value)
+        .ToggleMute => strip_with_muted(strip, !strip.muted)
+        .ToggleSolo => strip_with_soloed(strip, !strip.soloed)
+        .SetFollowVideo { follow_video } => strip_with_follow_video(strip, follow_video)
+        .SetDelay { delay_samples } => strip_with_delay(strip, delay_samples)
+        .SetSends { sends } => strip_with_sends(strip, sends)
+    }
+    let command = strip_to_command(updated.clone())
+    queue_command(mut state, command, .Some(.AudioStrip { input, strip: updated }))
+}
+
+priv fn handle_overlay_request(
+    mut state: WebUiState,
+    request: OverlayRequest,
+) -> Option<Effect> {
+    let connection = state.tally.client_state
+    let session = state.tally.session.clone()
+    let controls = OverlayControls.default()
+    let command_result: Option<DaemonCommand> = match request {
+        .Take { control, source } => OverlayControls.take(
+            controls,
+            control,
+            source,
+            connection,
+            session,
+        ),
+        .Update { control, source } => OverlayControls.update(
+            controls,
+            control,
+            source,
+            connection,
+            session,
+        ),
+        .Off { control } => OverlayControls.off(controls, control, connection, session),
+        .SetOutputInclusion { control, output, included } => OverlayControls.set_output_inclusion(
+            controls,
+            control,
+            output,
+            included,
+            connection,
+            session,
+        ),
+        .ConfigureTransition { control, transition, duration_frames } => {
+            OverlayControls.configure_transition(
+                controls,
+                control,
+                transition,
+                duration_frames,
+                connection,
+                session,
+            )
+        }
+        .ConfigureAppearance { control, position, border } => {
+            OverlayControls.configure_appearance(
+                controls,
+                control,
+                position,
+                border,
+                connection,
+                session,
+            )
+        }
+        .Queue { control, source } => OverlayControls.queue(
+            controls,
+            control,
+            source,
+            connection,
+            session,
+        ),
+        .TakeNext { control } => OverlayControls.take_next(controls, control, connection, session),
+    }
+    match command_result {
+        .Some(command) => {
+            let optimistic = optimistic_overlay_from_command(
+                command.clone(),
+                state.presented_view.clone(),
+            )
+            queue_command(mut state, command, optimistic)
+        }
+        .None => .None,
+    }
+}
+
+priv fn handle_ack(mut state: WebUiState, command_id: u64) {
+    let index: Option<u64> = .None
+    for i in 0..state.pending.len() {
+        if state.pending[i].command_id == command_id { index = .Some(i) }
+    }
+    match index {
+        .Some(i) => {
+            let removed: Option<PendingCommand> = try {
+                Option.Some(state.pending.remove(i)?)
+            } catch { _ => Option.None }
+            match removed {
+                .Some(pending) => {
+                    match pending.optimistic {
+                        .Some(change) => {
+                            let committed = apply_optimistic(state.view.clone(), change)
+                            state.view = committed
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn handle_rejected(mut state: WebUiState, command_id: u64, code: str) {
+    let index: Option<u64> = .None
+    for i in 0..state.pending.len() {
+        if state.pending[i].command_id == command_id { index = .Some(i) }
+    }
+    match index {
+        .Some(i) => {
+            let removed: Option<PendingCommand> = try {
+                Option.Some(state.pending.remove(i)?)
+            } catch { _ => Option.None }
+            let _ = removed
+        }
+        .None => {}
+    }
+    state.last_rejection = .Some(CommandRejection { command_id, code: code.clone() })
+}
+
+priv fn handle_title_request(
+    mut state: WebUiState,
+    title: freemix.types.InputId,
+    operation: TitleOperation,
+) -> Option<Effect> {
+    match TitleEditor.request(mut state.title_editor, title, operation) {
+        .Err(_) => .None,
+        .Ok(command) => match title_payload(command.clone()) {
+            .Err(_) => {
+                let _ = TitleEditor.abandon(mut state.title_editor, command.request)
+                .None
+            }
+            .Ok(payload) => {
+                state.next_command_id += 1
+                let key = "web-title-${state.next_command_id}"
+                .Some(.Send {
+                    payload: .TitleCommand {
+                        request: command.request,
+                        idempotency_key: key,
+                        command: payload,
+                    }
+                })
+            }
+        }
+    }
+}
+
+pub fn update(
+    state: WebUiState,
+    msg: WebUiMsg,
+) -> UpdateResult {
+    let next = state.clone()
+    let effects: Vec<Effect> = []
+    let effect: Option<Effect> = match msg.clone() {
+        .StartTally => map_tally_action(TallyLink.start(mut next.tally)),
+        .StopTally => map_tally_action(TallyLink.stop(mut next.tally)),
+        .Tick { now_ms } => {
+            next.now_ms = now_ms
+            map_tally_action(TallyLink.poll(mut next.tally, now_ms))
+        }
+        .TransportOpened { now_ms } => {
+            match TallyLink.transport_opened(mut next.tally, now_ms) {
+                .Ok(action) => map_tally_action(.Some(action)),
+                .Err(_) => .None,
+            }
+        }
+        .TransportClosed { now_ms } => {
+            TallyLink.transport_closed(mut next.tally, now_ms)
+            let _ = TitleEditor.abandon_all(mut next.title_editor)
+            .None
+        }
+        .TallyReceive { inbound, now_ms } => {
+            map_tally_action(TallyLink.receive(mut next.tally, inbound, now_ms))
+        }
+        .ConnectionChanged { connection } => {
+            next.tally.client_state = connection
+            .None
+        }
+        .SessionGranted { session } => {
+            next.tally.session = .Some(session)
+            .None
+        }
+        .SessionCleared => {
+            next.tally.session = .None
+            .None
+        }
+        .ViewUpdated { view } => {
+            next.view = view.clone()
+            let _ = TitleEditor.sync(mut next.title_editor, view)
+            .None
+        }
+        .SetRoute { route } => {
+            next.route = .Some(route)
+            .None
+        }
+        .SelectOperatorInput { input } => {
+            next.operator_selected = input
+            .None
+        }
+        .SelectOperatorTransition { transition } => {
+            next.selected_operator_transition = transition
+            .None
+        }
+        .OperatorAuto => {
+            let transition = next.selected_operator_transition
+            handle_operator_press(mut next, OperatorControl.Auto { transition })
+        }
+        .OperatorPress { control } => handle_operator_press(mut next, control),
+        .ShortcutPress { shortcut } => handle_shortcut_press(mut next, shortcut),
+        .TransitionPress { control } => handle_transition_press(mut next, control),
+        .SetDuration { target, duration_frames } => {
+            match target {
+                .Transition => TransitionControls.set_duration_frames(mut next.transition, duration_frames),
+                .Stinger => StingerControls.set_duration_frames(mut next.stinger_controls, duration_frames),
+                .FadeToBlack => FadeToBlackModel.set_duration_frames(mut next.fade_to_black, duration_frames),
+            }
+            .None
+        }
+        .SelectManualPreset { preset } => {
+            next.manual_preset = preset
+            .None
+        }
+        .ManualControl { control } => handle_manual_control(mut next, control),
+        .ManualMove { raw_position } => {
+            let position = clamp_manual_position(raw_position)
+            handle_manual_control(mut next, .Position { position })
+        }
+        .ManualStartPreset => handle_manual_start_preset(mut next),
+        .FadeToBlackPress { control } => handle_fade_to_black_press(mut next, control),
+        .AudioStripEdit { input, edit } => handle_audio_strip_edit(mut next, input, edit),
+        .OverlayRequest { request } => handle_overlay_request(mut next, request),
+        .StingerPress { control } => handle_stinger_press(mut next, control),
+        .CommandAck { command_id } => {
+            handle_ack(mut next, command_id)
+            .None
+        }
+        .CommandRejected { command_id, code } => {
+            handle_rejected(mut next, command_id, code)
+            .None
+        }
+        .TallyPress { shortcut, now_ms } => {
+            let shown = next.presented_view.clone()
+            let result = TallyLink.press(
+                mut next.tally,
+                shortcut,
+                next.tally_screen,
+                now_ms,
+                shown,
+            )
+            next.tally_screen = result.screen
+            match result.command {
+                .Some(command) => queue_command(mut next, command, .None),
+                .None => .None,
+            }
+        }
+        .TallyKey { key, now_ms } => match TallyShortcut.from_key(key) {
+            .Some(shortcut) => {
+                let shown = next.presented_view.clone()
+                let result = TallyLink.press(
+                    mut next.tally,
+                    shortcut,
+                    next.tally_screen,
+                    now_ms,
+                    shown,
+                )
+                next.tally_screen = result.screen
+                match result.command {
+                    .Some(command) => queue_command(mut next, command, .None),
+                    .None => .None,
+                }
+            }
+            .None => .None,
+        },
+        .TallySelectInput { input } => {
+            let screen = next.tally_screen
+            screen.selected = input
+            next.tally_screen = screen
+            .None
+        }
+        .Title { msg } => match msg {
+            .Observe { snapshot } => {
+                let _ = TitleEditor.observe(mut next.title_editor, snapshot)
+                .None
+            }
+            .Remove { title } => {
+                let _ = TitleEditor.remove(mut next.title_editor, title)
+                .None
+            }
+            .SetInput { title, field, input } => {
+                let _ = TitleEditor.set_input(mut next.title_editor, title, field, input)
+                .None
+            }
+            .SetValue { title, field, value } => {
+                let _ = TitleEditor.set_value(mut next.title_editor, title, field, value)
+                .None
+            }
+            .DiscardField { title, field } => {
+                let _ = TitleEditor.discard_field(mut next.title_editor, title, field)
+                .None
+            }
+            .DiscardAll { title } => {
+                let _ = TitleEditor.discard_all(mut next.title_editor, title)
+                .None
+            }
+            .Rebase { title } => {
+                let _ = TitleEditor.rebase(mut next.title_editor, title)
+                .None
+            }
+            .Preview { title } => {
+                let _ = TitleEditor.preview(mut next.title_editor, title)
+                .None
+            }
+            .SetTakeChannel { title, channel } => {
+                let _ = TitleEditor.set_take_channel(mut next.title_editor, title, channel)
+                .None
+            }
+            .Request { title, operation } => handle_title_request(mut next, title, operation),
+            .Abandon { request } => {
+                let _ = TitleEditor.abandon(mut next.title_editor, request)
+                .None
+            }
+            .AbandonAll => {
+                let _ = TitleEditor.abandon_all(mut next.title_editor)
+                .None
+            }
+            .ReplyReceived { reply } => {
+                let _ = TitleEditor.apply_reply(mut next.title_editor, reply)
+                .None
+            }
+        },
+    }
+    push_effect(mut effects, effect)
+    refresh_derived(mut next)
+    UpdateResult { state: next, effects }
+}
+
+priv fn map_tally_action(action: Option<TallyAction>) -> Option<Effect> {
+    match action {
+        .Some(action) => .Some(tally_action_to_effect(action)),
+        .None => .None,
+    }
+}
+
+pub fn encode_state_json(state: WebUiState) -> str {
+    std.json.encode(state)
+}
+
+pub fn encode_result_json(result: UpdateResult) -> str {
+    std.json.encode(result)
+}

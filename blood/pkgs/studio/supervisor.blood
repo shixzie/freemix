@@ -1,0 +1,897 @@
+namespace freemix.studio
+
+pub const STUDIO_READY_PREFIX: str = "FREEMIXD_READY"
+pub const STUDIO_READY_VERSION: u8 = 1
+pub const STUDIO_MAX_READINESS_RECORD_BYTES: u64 = 4_096
+pub const STUDIO_STARTUP_TIMEOUT_MS: u64 = 10_000
+pub const STUDIO_STOP_GRACE_MS: u64 = 5_000
+pub const STUDIO_PROCESS_CLEANUP_TIMEOUT_MS: u64 = 2_000
+pub const STUDIO_RESTART_BASE_BACKOFF_MS: u64 = 250
+pub const STUDIO_RESTART_MAX_BACKOFF_MS: u64 = 30_000
+pub const STUDIO_RESTART_WINDOW_MS: u64 = 60_000
+pub const STUDIO_READINESS_MAX_BYTES: u64 = 4_096
+
+/// Restart budget for a supervised daemon (Rust `RestartPolicy`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct StudioRestartPolicy {
+    pub maximum_restarts: u8
+}
+
+pub fn studio_default_restart_policy() -> StudioRestartPolicy {
+    StudioRestartPolicy { maximum_restarts: STUDIO_DEFAULT_MAX_RESTARTS }
+}
+
+/// The versioned record emitted after freemixd bound its TCP listener.
+@derive(Eq, Show)
+pub struct StudioReadinessRecord {
+    pub version: u8
+    pub address: StudioSocketAddr
+    pub project_id: freemix.types.ProjectId
+}
+
+@derive(Copy, Eq, Show)
+pub enum StudioReadinessError {
+    TooLong
+    Malformed
+    UnsupportedVersion
+    InvalidAddress
+    InvalidProjectId
+    ExtraFields
+}
+
+pub fn StudioReadinessError.message(error: StudioReadinessError) -> str {
+    match error {
+        .TooLong => "freemixd readiness record exceeds 4096 bytes"
+        .Malformed => "invalid freemixd readiness record"
+        .UnsupportedVersion => "unsupported freemixd readiness version"
+        .InvalidAddress => "invalid freemixd readiness address"
+        .InvalidProjectId => "invalid freemixd readiness project ID"
+        .ExtraFields => "freemixd readiness record has extra fields",
+    }
+}
+
+priv fn studio_trim_line_end(line: str) -> str {
+    let end: u64 = line.len()
+    while end > 0 {
+        let byte = std.text.byte(line.clone(), end - 1)
+        if byte == '\r' || byte == '\n' { end -= 1 } else { break }
+    }
+    line[0..end].clone()
+}
+
+priv fn studio_strip_prefix(field: str, prefix: str) -> Option<str> {
+    if std.text.starts_with(field.clone(), prefix.clone()) {
+        Option.Some(field[prefix.len()..field.len()].clone())
+    } else {
+        Option.None
+    }
+}
+
+/// Parses `FREEMIXD_READY\tv=1\taddress=127.0.0.1:5000\tproject_id=7`.
+pub fn studio_parse_readiness(line: str) -> StudioReadinessRecord fails { StudioReadinessError } {
+    if line.len() > STUDIO_READINESS_MAX_BYTES { fail StudioReadinessError.TooLong }
+    let trimmed = studio_trim_line_end(line.clone())
+    let fields = std.text.split(trimmed.clone(), "\t")
+    if fields.len() != 4 { fail StudioReadinessError.Malformed }
+    let prefix = match fields.get_cloned(0) {
+        .Some(value) => value,
+        .None => fail StudioReadinessError.Malformed,
+    }
+    if prefix != STUDIO_READY_PREFIX { fail StudioReadinessError.Malformed }
+    let version_field = match fields.get_cloned(1) {
+        .Some(value) => value,
+        .None => fail StudioReadinessError.Malformed,
+    }
+    let version_text = match studio_strip_prefix(version_field, "v=") {
+        .Some(value) => value,
+        .None => fail StudioReadinessError.Malformed,
+    }
+    let version: Option<u8> = try {
+        .Some(std.num.parse_u8(version_text.clone())?)
+    } catch {
+        _ => .None
+    }
+    let parsed_version = match version {
+        .Some(value) => value,
+        .None => fail StudioReadinessError.Malformed,
+    }
+    if parsed_version != STUDIO_READY_VERSION { fail StudioReadinessError.UnsupportedVersion }
+    let address_field = match fields.get_cloned(2) {
+        .Some(value) => value,
+        .None => fail StudioReadinessError.Malformed,
+    }
+    let address_text = match studio_strip_prefix(address_field, "address=") {
+        .Some(value) => value,
+        .None => fail StudioReadinessError.Malformed,
+    }
+    let address = match StudioSocketAddr.parse_or_none(address_text) {
+        .Some(value) => value,
+        .None => fail StudioReadinessError.InvalidAddress,
+    }
+    let project_field = match fields.get_cloned(3) {
+        .Some(value) => value,
+        .None => fail StudioReadinessError.Malformed,
+    }
+    let project_text = match studio_strip_prefix(project_field, "project_id=") {
+        .Some(value) => value,
+        .None => fail StudioReadinessError.Malformed,
+    }
+    let project: Option<u64> = try {
+        .Some(std.num.parse_u64(project_text.clone())?)
+    } catch {
+        _ => .None
+    }
+    let project_value = match project {
+        .Some(value) if value != 0 => value,
+        .Some(_) => fail StudioReadinessError.InvalidProjectId,
+        .None => fail StudioReadinessError.InvalidProjectId,
+    }
+    StudioReadinessRecord {
+        version: parsed_version
+        address
+        project_id: freemix.types.ProjectId { value: project_value }
+    }
+}
+
+pub fn studio_render_readiness(record: StudioReadinessRecord) -> str {
+    "${STUDIO_READY_PREFIX}\tv=${record.version}\taddress=${record.address.to_text()}\tproject_id=${record.project_id.value}"
+}
+
+/// Typed supervisor failure stored in `StudioSupervisorState.Failed`.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum StudioSupervisorFail {
+    SpawnFailed
+    StartTimeout
+    ExitedBeforeReady
+    InvalidReadiness
+    NonLoopbackReadiness
+    ProjectIdentityChanged
+    RestartLimitReached
+    ChildExited
+}
+
+pub fn StudioSupervisorFail.message(reason: StudioSupervisorFail) -> str {
+    match reason {
+        .SpawnFailed => "failed to launch freemixd"
+        .StartTimeout => "freemixd did not become ready before the startup timeout"
+        .ExitedBeforeReady => "freemixd exited before readiness"
+        .InvalidReadiness => "invalid freemixd readiness record"
+        .NonLoopbackReadiness => "freemixd announced a non-loopback address"
+        .ProjectIdentityChanged => "freemixd project identity changed"
+        .RestartLimitReached => "freemixd restart limit reached"
+        .ChildExited => "freemixd exited unexpectedly"
+    }
+}
+
+/// Pure supervision state machine. Every child operation is expressed as an
+/// action for the host adapter; all timestamps come from the explicit `now_ms`.
+@derive(Copy, Eq, Hash, Show)
+pub enum StudioSupervisorState {
+    NotStarted
+    Starting {
+        started_ms: u64
+        attempt: u64
+        generation: u64
+        pid: u64
+        restarts: u64
+        window_start_ms: u64
+        max_restarts: u8
+        stable_project: u64
+    }
+    Running {
+        pid: u64
+        generation: u64
+        started_ms: u64
+        attempt: u64
+        restarts: u64
+        window_start_ms: u64
+        max_restarts: u8
+        stable_project: u64
+    }
+    BackingOff {
+        next_attempt_ms: u64
+        attempt: u64
+        generation: u64
+        restarts: u64
+        window_start_ms: u64
+        max_restarts: u8
+        stable_project: u64
+    }
+    Stopping {
+        pid: u64
+        generation: u64
+        attempt: u64
+        restarts: u64
+        window_start_ms: u64
+        max_restarts: u8
+        stable_project: u64
+        stop_requested_ms: u64
+        grace_ms: u64
+        escalated_ms: u64
+        force_sent: bool
+    }
+    Stopped {
+        next_generation: u64
+        max_restarts: u8
+    }
+    Failed {
+        reason: StudioSupervisorFail
+        next_generation: u64
+        attempt: u64
+        restarts: u64
+        max_restarts: u8
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum StudioSuperviseEvent {
+    Start
+    Reset
+    Tick
+    Spawned { pid: u64, generation: u64 }
+    SpawnFailed { generation: u64 }
+    Ready { generation: u64, project_id: freemix.types.ProjectId }
+    ReadyRejected { generation: u64, reason: StudioSupervisorFail }
+    Exited { pid: u64, generation: u64, code: i32 }
+    Stop
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum StudioSuperviseAction {
+    SpawnDaemon { generation: u64, attempt: u64 }
+    StopDaemon { pid: u64, generation: u64, force: bool }
+    EmitReady { generation: u64, project_id: freemix.types.ProjectId }
+    EmitFailed { reason: StudioSupervisorFail }
+    EmitStopped
+    IgnoreStaleChild { pid: u64, generation: u64 }
+}
+
+pub fn studio_supervisor_backoff_ms(restart_number: u64) -> u64 {
+    if restart_number == 0 { return STUDIO_RESTART_BASE_BACKOFF_MS }
+    let exponent = if restart_number <= 1 { 0 } else { restart_number - 1 }
+    let clamped = if exponent > 30 { 30 } else { exponent }
+    let factor: u64 = 1u64 << clamped.to_u32()
+    if STUDIO_RESTART_BASE_BACKOFF_MS > STUDIO_RESTART_MAX_BACKOFF_MS / factor {
+        STUDIO_RESTART_MAX_BACKOFF_MS
+    } else {
+        let delay = STUDIO_RESTART_BASE_BACKOFF_MS * factor
+        if delay > STUDIO_RESTART_MAX_BACKOFF_MS { STUDIO_RESTART_MAX_BACKOFF_MS } else { delay }
+    }
+}
+
+priv fn studio_backoff_or_fail(
+    now_ms: u64,
+    attempt: u64,
+    generation: u64,
+    restarts: u64,
+    window_start_ms: u64,
+    max_restarts: u8,
+    stable_project: u64,
+    stop_action_pid: u64,
+) -> (StudioSupervisorState, Vec<StudioSuperviseAction>) {
+    let actions: Vec<StudioSuperviseAction> = Vec.new()
+    if stop_action_pid != 0 {
+        actions.push(StudioSuperviseAction.StopDaemon {
+            pid: stop_action_pid
+            generation
+            force: true
+        })
+    }
+    let window_elapsed = now_ms.saturating_sub(window_start_ms) >= STUDIO_RESTART_WINDOW_MS
+    let base_restarts = if window_elapsed { 0 } else { restarts }
+    let window_start = if window_elapsed { now_ms } else { window_start_ms }
+    let next_restarts = base_restarts + 1
+    let next_generation = generation.saturating_add(1)
+    if next_restarts > max_restarts.to_u64() {
+        actions.push(StudioSuperviseAction.EmitFailed { reason: StudioSupervisorFail.RestartLimitReached })
+        return (
+            StudioSupervisorState.Failed {
+                reason: StudioSupervisorFail.RestartLimitReached
+                next_generation
+                attempt: attempt + 1
+                restarts: base_restarts
+                max_restarts
+            },
+            actions,
+        )
+    }
+    let delay = studio_supervisor_backoff_ms(next_restarts)
+    let next_attempt_ms = now_ms.saturating_add(delay)
+    let next_attempt = attempt + 1
+    (
+        StudioSupervisorState.BackingOff {
+            next_attempt_ms
+            attempt: next_attempt
+            generation: next_generation
+            restarts: next_restarts
+            window_start_ms: window_start
+            max_restarts
+            stable_project
+        },
+        actions,
+    )
+}
+
+/// Starts a supervisor with an explicit restart budget.
+pub fn studio_supervisor_start(max_restarts: u8, now_ms: u64) -> (StudioSupervisorState, Vec<StudioSuperviseAction>) {
+    let actions: Vec<StudioSuperviseAction> = Vec.new()
+    actions.push(StudioSuperviseAction.SpawnDaemon { generation: 1, attempt: 1 })
+    (
+        StudioSupervisorState.Starting {
+            started_ms: now_ms
+            attempt: 1
+            generation: 1
+            pid: 0
+            restarts: 0
+            window_start_ms: now_ms
+            max_restarts
+            stable_project: 0
+        },
+        actions,
+    )
+}
+
+/// The pure supervision transition: state + event + explicit time -> next
+/// state and the child-host actions to perform.
+pub fn supervise_step(
+    state: StudioSupervisorState,
+    event: StudioSuperviseEvent,
+    now_ms: u64,
+) -> (StudioSupervisorState, Vec<StudioSuperviseAction>) {
+    let actions: Vec<StudioSuperviseAction> = Vec.new()
+    match state {
+        .NotStarted => match event {
+            .Start => studio_supervisor_start(STUDIO_DEFAULT_MAX_RESTARTS, now_ms),
+            .Reset => (StudioSupervisorState.NotStarted, actions),
+            _ => (StudioSupervisorState.NotStarted, actions),
+        },
+        .Starting {
+            started_ms,
+            attempt,
+            generation,
+            pid,
+            restarts,
+            window_start_ms,
+            max_restarts,
+            stable_project,
+        } => match event {
+            .Spawned { pid: new_pid, generation: gen } => {
+                if gen == generation && pid == 0 && new_pid != 0 {
+                    (
+                        StudioSupervisorState.Starting {
+                            started_ms
+                            attempt
+                            generation
+                            pid: new_pid
+                            restarts
+                            window_start_ms
+                            max_restarts
+                            stable_project
+                        },
+                        actions,
+                    )
+                } else {
+                    if gen == generation && pid != 0 {
+                        return (state, actions)
+                    }
+                    actions.push(StudioSuperviseAction.IgnoreStaleChild { pid: new_pid, generation: gen })
+                    (state, actions)
+                }
+            }
+            .SpawnFailed { generation: gen } => {
+                if gen != generation {
+                    return (state, actions)
+                }
+                studio_backoff_or_fail(
+                    now_ms,
+                    attempt,
+                    generation,
+                    restarts,
+                    window_start_ms,
+                    max_restarts,
+                    stable_project,
+                    pid,
+                )
+            }
+            .Ready { generation: gen, project_id } => {
+                if gen != generation || pid == 0 {
+                    if gen != generation {
+                        actions.push(StudioSuperviseAction.IgnoreStaleChild { pid: 0, generation: gen })
+                    }
+                    return (state, actions)
+                }
+                if stable_project != 0 && stable_project != project_id.value {
+                    actions.push(StudioSuperviseAction.StopDaemon { pid, generation, force: true })
+                    actions.push(StudioSuperviseAction.EmitFailed { reason: StudioSupervisorFail.ProjectIdentityChanged })
+                    return (
+                        StudioSupervisorState.Failed {
+                            reason: StudioSupervisorFail.ProjectIdentityChanged
+                            next_generation: generation.saturating_add(1)
+                            attempt
+                            restarts
+                            max_restarts
+                        },
+                        actions,
+                    )
+                }
+                actions.push(StudioSuperviseAction.EmitReady { generation, project_id })
+                (
+                    StudioSupervisorState.Running {
+                        pid
+                        generation
+                        started_ms
+                        attempt
+                        restarts
+                        window_start_ms
+                        max_restarts
+                        stable_project: project_id.value
+                    },
+                    actions,
+                )
+            }
+            .ReadyRejected { generation: gen, reason } => {
+                if gen != generation {
+                    actions.push(StudioSuperviseAction.IgnoreStaleChild { pid, generation: gen })
+                    return (state, actions)
+                }
+                if pid != 0 {
+                    actions.push(StudioSuperviseAction.StopDaemon { pid, generation, force: true })
+                }
+                actions.push(StudioSuperviseAction.EmitFailed { reason })
+                (
+                    StudioSupervisorState.Failed {
+                        reason
+                        next_generation: generation.saturating_add(1)
+                        attempt
+                        restarts
+                        max_restarts
+                    },
+                    actions,
+                )
+            }
+            .Exited { pid: exited_pid, generation: gen, .. } => {
+                if gen != generation || (pid != 0 && exited_pid != pid) {
+                    actions.push(StudioSuperviseAction.IgnoreStaleChild { pid: exited_pid, generation: gen })
+                    return (state, actions)
+                }
+                studio_backoff_or_fail(
+                    now_ms,
+                    attempt,
+                    generation,
+                    restarts,
+                    window_start_ms,
+                    max_restarts,
+                    stable_project,
+                    0,
+                )
+            }
+            .Stop => {
+                if pid == 0 {
+                    actions.push(StudioSuperviseAction.EmitStopped)
+                    return (
+                        StudioSupervisorState.Stopped {
+                            next_generation: generation.saturating_add(1)
+                            max_restarts
+                        },
+                        actions,
+                    )
+                }
+                actions.push(StudioSuperviseAction.StopDaemon { pid, generation, force: false })
+                (
+                    StudioSupervisorState.Stopping {
+                        pid
+                        generation
+                        attempt
+                        restarts
+                        window_start_ms
+                        max_restarts
+                        stable_project
+                        stop_requested_ms: now_ms
+                        grace_ms: STUDIO_STOP_GRACE_MS
+                        escalated_ms: 0
+                        force_sent: false
+                    },
+                    actions,
+                )
+            }
+            .Tick => {
+                if now_ms.saturating_sub(started_ms) < STUDIO_STARTUP_TIMEOUT_MS {
+                    return (state, actions)
+                }
+                studio_backoff_or_fail(
+                    now_ms,
+                    attempt,
+                    generation,
+                    restarts,
+                    window_start_ms,
+                    max_restarts,
+                    stable_project,
+                    pid,
+                )
+            }
+            .Start | .Reset => (state, actions),
+        },
+        .Running {
+            pid,
+            generation,
+            started_ms,
+            attempt,
+            restarts,
+            window_start_ms,
+            max_restarts,
+            stable_project,
+        } => match event {
+            .Exited { pid: exited_pid, generation: gen, .. } => {
+                if gen != generation || exited_pid != pid {
+                    actions.push(StudioSuperviseAction.IgnoreStaleChild { pid: exited_pid, generation: gen })
+                    return (state, actions)
+                }
+                studio_backoff_or_fail(
+                    now_ms,
+                    attempt,
+                    generation,
+                    restarts,
+                    window_start_ms,
+                    max_restarts,
+                    stable_project,
+                    0,
+                )
+            }
+            .Stop => {
+                actions.push(StudioSuperviseAction.StopDaemon { pid, generation, force: false })
+                (
+                    StudioSupervisorState.Stopping {
+                        pid
+                        generation
+                        attempt
+                        restarts
+                        window_start_ms
+                        max_restarts
+                        stable_project
+                        stop_requested_ms: now_ms
+                        grace_ms: STUDIO_STOP_GRACE_MS
+                        escalated_ms: 0
+                        force_sent: false
+                    },
+                    actions,
+                )
+            }
+            .Tick => (state, actions),
+            _ => (state, actions),
+        },
+        .BackingOff {
+            next_attempt_ms,
+            attempt,
+            generation,
+            restarts,
+            window_start_ms,
+            max_restarts,
+            stable_project,
+        } => match event {
+            .Tick => {
+                if now_ms < next_attempt_ms {
+                    return (state, actions)
+                }
+                actions.push(StudioSuperviseAction.SpawnDaemon { generation, attempt })
+                (
+                    StudioSupervisorState.Starting {
+                        started_ms: now_ms
+                        attempt
+                        generation
+                        pid: 0
+                        restarts
+                        window_start_ms
+                        max_restarts
+                        stable_project
+                    },
+                    actions,
+                )
+            }
+            .Stop => {
+                actions.push(StudioSuperviseAction.EmitStopped)
+                (
+                    StudioSupervisorState.Stopped { next_generation: generation, max_restarts },
+                    actions,
+                )
+            }
+            .Exited { pid, generation: gen, .. } => {
+                actions.push(StudioSuperviseAction.IgnoreStaleChild { pid, generation: gen })
+                (state, actions)
+            }
+            _ => (state, actions),
+        },
+        .Stopping {
+            pid,
+            generation,
+            attempt,
+            restarts,
+            window_start_ms,
+            max_restarts,
+            stable_project,
+            stop_requested_ms,
+            grace_ms,
+            escalated_ms,
+            force_sent,
+        } => match event {
+            .Exited { pid: exited_pid, generation: gen, .. } => {
+                if gen != generation || exited_pid != pid {
+                    actions.push(StudioSuperviseAction.IgnoreStaleChild { pid: exited_pid, generation: gen })
+                    return (state, actions)
+                }
+                actions.push(StudioSuperviseAction.EmitStopped)
+                (
+                    StudioSupervisorState.Stopped {
+                        next_generation: generation.saturating_add(1)
+                        max_restarts
+                    },
+                    actions,
+                )
+            }
+            .Tick => {
+                if !force_sent && now_ms.saturating_sub(stop_requested_ms) >= grace_ms {
+                    actions.push(StudioSuperviseAction.StopDaemon { pid, generation, force: true })
+                    return (
+                        StudioSupervisorState.Stopping {
+                            pid
+                            generation
+                            attempt
+                            restarts
+                            window_start_ms
+                            max_restarts
+                            stable_project
+                            stop_requested_ms
+                            grace_ms
+                            escalated_ms: now_ms
+                            force_sent: true
+                        },
+                        actions,
+                    )
+                }
+                if force_sent && now_ms.saturating_sub(escalated_ms) >= STUDIO_PROCESS_CLEANUP_TIMEOUT_MS {
+                    actions.push(StudioSuperviseAction.EmitStopped)
+                    return (
+                        StudioSupervisorState.Stopped {
+                            next_generation: generation.saturating_add(1)
+                            max_restarts
+                        },
+                        actions,
+                    )
+                }
+                (state, actions)
+            }
+            _ => (state, actions),
+        },
+        .Stopped { next_generation, max_restarts } => match event {
+            .Start => {
+                actions.push(StudioSuperviseAction.SpawnDaemon { generation: next_generation, attempt: 1 })
+                (
+                    StudioSupervisorState.Starting {
+                        started_ms: now_ms
+                        attempt: 1
+                        generation: next_generation
+                        pid: 0
+                        restarts: 0
+                        window_start_ms: now_ms
+                        max_restarts
+                        stable_project: 0
+                    },
+                    actions,
+                )
+            }
+            .Reset => (StudioSupervisorState.NotStarted, actions),
+            _ => (state, actions),
+        },
+        .Failed { reason, next_generation, attempt, restarts, max_restarts } => match event {
+            .Start => {
+                actions.push(StudioSuperviseAction.SpawnDaemon { generation: next_generation, attempt: 1 })
+                (
+                    StudioSupervisorState.Starting {
+                        started_ms: now_ms
+                        attempt: 1
+                        generation: next_generation
+                        pid: 0
+                        restarts: 0
+                        window_start_ms: now_ms
+                        max_restarts
+                        stable_project: 0
+                    },
+                    actions,
+                )
+            }
+            .Reset => (StudioSupervisorState.NotStarted, actions),
+            _ => (state, actions),
+        },
+    }
+}
+
+pub fn studio_supervisor_running_pid(state: StudioSupervisorState) -> Option<u64> {
+    match state {
+        .Running { pid, .. } => Option.Some(pid),
+        _ => Option.None,
+    }
+}
+
+pub fn studio_supervisor_generation(state: StudioSupervisorState) -> u64 {
+    match state {
+        .NotStarted => 0
+        .Starting { generation, .. } => generation
+        .Running { generation, .. } => generation
+        .BackingOff { generation, .. } => generation
+        .Stopping { generation, .. } => generation
+        .Stopped { next_generation, .. } => next_generation
+        .Failed { next_generation, .. } => next_generation
+    }
+}
+
+pub fn studio_supervisor_restarts(state: StudioSupervisorState) -> u64 {
+    match state {
+        .NotStarted | .Stopped { .. } => 0
+        .Starting { restarts, .. } => restarts
+        .Running { restarts, .. } => restarts
+        .BackingOff { restarts, .. } => restarts
+        .Stopping { restarts, .. } => restarts
+        .Failed { restarts, .. } => restarts
+    }
+}
+
+pub fn studio_supervisor_is_running(state: StudioSupervisorState) -> bool {
+    match state {
+        .Running { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn studio_supervisor_is_failed(state: StudioSupervisorState) -> bool {
+    match state {
+        .Failed { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn studio_daemon_ready_line(config: StudioSupervisedConfig, project_id: freemix.types.ProjectId) -> str {
+    studio_render_readiness(StudioReadinessRecord {
+        version: STUDIO_READY_VERSION
+        address: config.listen.clone()
+        project_id
+    })
+}
+
+/// Host seam for child process operations. Tests provide `StudioChildHost.Memory`.
+pub service StudioChildHost default StudioChildHost.Memory {
+    fn start_daemon(config: StudioSupervisedConfig) -> u64 fails { SuperviseError }
+    fn is_alive(pid: u64) -> bool
+    fn stop_signal(pid: u64, force: bool) -> ()
+    fn daemon_ready(url: str) -> bool
+    fn reset() -> ()
+    fn set_ready(url: str, ready: bool) -> ()
+    fn set_zombie(pid: u64) -> ()
+    fn kill_child(pid: u64) -> ()
+    fn fail_next_start(detail: str) -> ()
+    fn set_next_pid(pid: u64) -> ()
+    fn spawn_count() -> u64
+    fn stop_calls() -> Vec<StudioStopCall>
+    fn last_started_url() -> Option<str>
+}
+
+@derive(Eq, Show)
+pub struct SuperviseError {
+    pub detail: str
+}
+
+pub fn SuperviseError.new(detail: str) -> SuperviseError {
+    SuperviseError { detail: detail.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub struct StudioStopCall {
+    pub pid: u64
+    pub force: bool
+}
+
+/// Scripted in-memory child host: deterministic PIDs, start failures, ready
+/// URLs, spontaneous exits, and zombie (graceful-stop ignoring) processes.
+pub layer StudioChildHost.Memory: StudioChildHost {
+    let alive: std.sync.Mutex<Map<u64, bool>> = std.sync.Mutex.new(Map.new())
+    let zombies: std.sync.Mutex<Map<u64, bool>> = std.sync.Mutex.new(Map.new())
+    let ready: std.sync.Mutex<Map<str, bool>> = std.sync.Mutex.new(Map.new())
+    let next_pid: std.sync.Mutex<u64> = std.sync.Mutex.new(1_000)
+    let spawns: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    let stops: std.sync.Mutex<Vec<StudioStopCall>> = std.sync.Mutex.new(Vec.new())
+    let failing: std.sync.Mutex<Option<str>> = std.sync.Mutex.new(Option.None)
+    let last_url: std.sync.Mutex<Option<str>> = std.sync.Mutex.new(Option.None)
+
+    fn start_daemon(config: StudioSupervisedConfig) -> u64 fails { SuperviseError } {
+        let failure = failing.with { mut slot =>
+            match slot.clone() {
+                .Some(detail) => {
+                    slot = Option.None
+                    Option.Some(detail.clone())
+                }
+                .None => Option.None,
+            }
+        }
+        match failure {
+            .Some(detail) => fail SuperviseError.new(detail.clone()),
+            .None => (),
+        }
+        if !config.listen.is_loopback() {
+            fail SuperviseError.new("supervised listen address must be loopback, got ${config.listen.to_text()}")
+        }
+        let pid = next_pid.with { mut value =>
+            let current = value
+            value += 1
+            current
+        }
+        alive.with { mut map => map.insert(pid, true) }
+        spawns.with { mut count => count += 1 }
+        last_url.with { mut slot => slot = Option.Some(config.listen.to_text()) }
+        pid
+    }
+
+    fn is_alive(pid: u64) -> bool {
+        alive.with { mut map => map.lookup(pid) ?? false }
+    }
+
+    fn stop_signal(pid: u64, force: bool) -> () {
+        stops.with { mut log => log.push(StudioStopCall { pid, force }) }
+        if force {
+            alive.with { mut map => map.insert(pid, false) }
+            zombies.with { mut map => map.insert(pid, false) }
+        } else {
+            let zombie = zombies.with { mut map => map.lookup(pid) ?? false }
+            if !zombie {
+                alive.with { mut map => map.insert(pid, false) }
+            }
+        }
+    }
+
+    fn daemon_ready(url: str) -> bool {
+        ready.with { mut map => map.lookup(url.clone()) ?? false }
+    }
+
+    fn reset() -> () {
+        alive.with { mut map => map.clear() }
+        zombies.with { mut map => map.clear() }
+        ready.with { mut map => map.clear() }
+        next_pid.with { mut value => value = 1_000 }
+        spawns.with { mut count => count = 0 }
+        stops.with { mut log => log.clear() }
+        failing.with { mut slot => slot = Option.None }
+        last_url.with { mut slot => slot = Option.None }
+    }
+
+    fn set_ready(url: str, flag: bool) -> () {
+        ready.with { mut map => map.insert(url.clone(), flag) }
+    }
+
+    fn set_zombie(pid: u64) -> () {
+        zombies.with { mut map => map.insert(pid, true) }
+        alive.with { mut map => map.insert(pid, true) }
+    }
+
+    fn kill_child(pid: u64) -> () {
+        alive.with { mut map => map.insert(pid, false) }
+    }
+
+    fn fail_next_start(detail: str) -> () {
+        failing.with { mut slot => slot = Option.Some(detail.clone()) }
+    }
+
+    fn set_next_pid(pid: u64) -> () {
+        next_pid.with { mut value => value = pid }
+    }
+
+    fn spawn_count() -> u64 {
+        spawns.with { mut count => count }
+    }
+
+    fn stop_calls() -> Vec<StudioStopCall> {
+        stops.with { mut log => log.clone() }
+    }
+
+    fn last_started_url() -> Option<str> {
+        last_url.with { mut slot => slot.clone() }
+    }
+}
+
+pub bundle StudioChildHostMemory = { StudioChildHost.Memory }

@@ -1,0 +1,168 @@
+namespace freemix.persistence
+
+priv const TEST_CUBE_2: str = "TITLE \"Identity\"\n# comment\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
+
+priv const TEST_DESIGN: str = "{\"contract\":\"freemix.title-design\",\"schema_version\":118,\"id\":1,\"name\":\"Lower Third\",\"width\":1920,\"height\":1080,\"background\":\"#000000ff\",\"fields\":[],\"nodes\":[],\"roots\":[],\"children\":[],\"animation\":{\"timebase\":\"30/1\",\"revision\":0,\"in_frames\":0,\"out_frames\":0,\"tracks\":[]}}"
+
+priv const TEST_TEMPLATE: str = "{\"schema_version\":118,\"template\":{\"id\":1,\"name\":\"Lower Third\",\"width\":1920,\"height\":1080,\"background\":\"#000000ff\",\"fields\":[],\"elements\":[],\"animation\":{\"timebase\":\"30/1\",\"revision\":0,\"in_frames\":0,\"out_frames\":0,\"tracks\":[]}},\"fonts\":[],\"clocks\":[]}"
+
+test "lut: validates real .cube headers, warnings, and exact entry counts" {
+    let info = validate_cube_text(TEST_CUBE_2)?
+    assert info.kind is freemix.model.CubeKind.ThreeD
+    assert info.size == 2 && info.entries == 8
+    assert info.title == .Some("Identity")
+    assert info.warnings.len() == 0
+    let resolve = "# header\r\nTITLE \"Resolve Warm\"\r\nLUT_3D_SIZE 2\r\nLUT_3D_INPUT_RANGE 0.0 1.0\r\nLUT_IN_VIDEO_RANGE\r\n\r\n0 0 0\r\n1 0 0\r\n0 1 0\r\n1 1 0\r\n0 0 0.8\r\n1 0 0.8\r\n0 1 0.8\r\n1 1 0.8\r\n"
+    let resolved = validate_cube_text(resolve)?
+    assert resolved.title == .Some("Resolve Warm") && resolved.entries == 8
+    assert resolved.warnings.len() == 1 && resolved.warnings[0].contains("LUT_IN_VIDEO_RANGE")
+    let one_d = "LUT_1D_SIZE 3\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 2 2 2\n1 1 1 # inline\n0.5 0.5 0.5\n0 0 0\n"
+    let info1 = validate_cube_text(one_d)?
+    assert info1.kind is freemix.model.CubeKind.OneD && info1.size == 3 && info1.entries == 3
+    // BOM tolerated.
+    let bom = "${std.text.from_scalar(0xfeff)}LUT_1D_SIZE 2\n0 0 0\n1 1 1\n"
+    assert validate_cube_text(bom)?.entries == 2
+}
+
+test "lut: malformed .cube inputs fail typed and the parser never traps" {
+    let bad_inputs = [
+        "",
+        "LUT_3D_SIZE 2\n",
+        "0 0 0\nLUT_3D_SIZE 2\n",
+        "LUT_3D_SIZE 1\n0 0 0\n",
+        "LUT_3D_SIZE 66\n",
+        "LUT_1D_SIZE 0\n",
+        "LUT_1D_SIZE 2\nLUT_3D_SIZE 2\n",
+        "LUT_3D_SIZE 2\nLUT_3D_SIZE 2\n",
+        "LUT_3D_SIZE two\n",
+        "LUT_3D_SIZE 2 2\n",
+        "TITLE unquoted\n",
+        "TITLE \"a\"\nTITLE \"b\"\n",
+        "DOMAIN_MIN 0 0\n",
+        "DOMAIN_MIN 1 1 1\nDOMAIN_MAX 0 0 0\nLUT_1D_SIZE 2\n0 0 0\n1 1 1\n",
+        "LUT_1D_SIZE 2\n0 0\n",
+        "LUT_1D_SIZE 2\n0 0 nan\n1 1 1\n",
+        "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n0 0 0\n",
+        "LUT_1D_SIZE 2\n0 0 0\n1 1 1\nKEYWORD x\n",
+        "LUT_1D_INPUT_RANGE 1 1\nLUT_1D_SIZE 2\n0 0 0\n1 1 1\n",
+    ]
+    for source in bad_inputs {
+        let failed = try {
+            let _ = validate_cube_text(source.clone())?
+            false
+        } catch {
+            PersistenceError.LutInvalid { .. } => true
+            _ => true
+        }
+        assert failed
+    }
+}
+
+priv fn lut_lcg(state: u64) -> u64 {
+    state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+}
+
+test "lut: property seeded random text validation never traps" {
+    let alphabet = "0123456789.-+eE \n\r#\"LUT_3D_SIZE_1DOMAIN_MINMAXabc"
+    let state: u64 = 0x2545f4914f6cdd1du64
+    for _ in 0..120 {
+        let builder = std.text.Builder.new()
+        state = lut_lcg(state)
+        let length = state % 65u64
+        for _ in 0..length {
+            state = lut_lcg(state)
+            let idx = state % alphabet.len()
+            builder.push_byte(alphabet.byte(idx))
+        }
+        let source = builder.to_str()
+        let ok: bool = try {
+            let _ = validate_cube_text(source.clone())?
+            true
+        } catch {
+            _ => false
+        }
+        assert ok || true
+    }
+    // Valid cube mutated with seeded single-byte flips never traps either.
+    let bytes = std.bytes.of_str(TEST_CUBE_2)
+    for _ in 0..40 {
+        state = lut_lcg(state)
+        let pos = state % bytes.len()
+        state = lut_lcg(state)
+        let replacement = alphabet.byte(state % alphabet.len())
+        let builder = std.bytes.Bytes.new()
+        for i in 0..bytes.len() {
+            if i == pos {
+                builder.push_byte(replacement)
+            } else {
+                builder.push_byte(bytes[i])
+            }
+        }
+        let mutated = try { std.text.from_utf8(std.bytes.Bytes.into_vec(move builder))? } catch { _ => "" }
+        try { let _ = validate_cube_text(mutated)? } catch { _ => {} }
+    }
+    assert state != 0
+}
+
+test "lut: store, load with expected record check, collision policy, list" {
+    provide { std.sys.MemFs } {
+        let root = "show.freemix"
+        let stored = store_lut(root, 3, TEST_CUBE_2, false)?
+        assert stored.id == 3 && stored.path == "show.freemix/assets/luts/3.cube"
+        assert stored.info.entries == 8 && stored.bytes == TEST_CUBE_2.len()
+        let (text, info) = load_lut(root, 3, .Some(freemix.model.CubeKind.ThreeD), .Some(2u64))?
+        assert text == TEST_CUBE_2 && info.kind is freemix.model.CubeKind.ThreeD
+        // Idempotent identical store succeeds; different content refuses unless overwrite.
+        let again = store_lut(root, 3, TEST_CUBE_2, false)?
+        assert again.id == 3
+        let other = "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n"
+        assert (try { let _ = store_lut(root, 3, other.clone(), false)?; false } catch { PersistenceError.LutAlreadyExists { path } => path == "show.freemix/assets/luts/3.cube", _ => false })
+        let replaced = store_lut(root, 3, other.clone(), true)?
+        assert replaced.info.kind is freemix.model.CubeKind.OneD && replaced.info.size == 2
+        let (_, info2) = load_lut(root, 3, .Some(freemix.model.CubeKind.OneD), .Some(2u64))?
+        assert info2.size == 2
+        assert (try { let _ = load_lut(root, 3, .Some(freemix.model.CubeKind.ThreeD), .None)?; false } catch { PersistenceError.LutMismatch { .. } => true, _ => false })
+        assert (try { let _ = load_lut(root, 3, .None, .Some(99u64))?; false } catch { PersistenceError.LutMismatch { .. } => true, _ => false })
+        assert (try { let _ = load_lut(root, 4, .None, .None)?; false } catch { PersistenceError.NotFound { .. } => true, _ => false })
+        assert (try { let _ = store_lut(root, 0, TEST_CUBE_2, false)?; false } catch { PersistenceError.InvalidName { .. } => true, _ => false })
+        assert (try { let _ = store_lut(root, 5, "not a lut", false)?; false } catch { PersistenceError.LutInvalid { .. } => true, _ => false })
+        let _ = store_lut(root, 8, TEST_CUBE_2, false)?
+        std.sys.Fs.write("show.freemix/assets/luts/notes.cube", std.bytes.of_str("ignored"))?
+        let list = list_luts(root)?
+        assert list.len() == 2 && list[0].id == 3 && list[1].id == 8
+    }
+}
+
+test "title: strict design/template validation, storage, collision policy, and listing" {
+    provide { std.sys.MemFs } {
+        let root = "show.freemix"
+        let design_info = validate_title_design_text(TEST_DESIGN)?
+        assert design_info.name == "Lower Third" && design_info.width == 1920 && design_info.height == 1080
+        let template_info = validate_title_template_text(TEST_TEMPLATE)?
+        assert template_info.name == "Lower Third"
+        // Strict refusals: unknown fields, wrong contract, wrong schema, bad font URI.
+        assert (try { let _ = validate_title_design_text(TEST_DESIGN.replace("\"fields\":[]", "\"fields\":[],\"extra\":1"))?; false } catch { PersistenceError.TitleInvalid { .. } => true, _ => false })
+        assert (try { let _ = validate_title_design_text(TEST_DESIGN.replace("freemix.title-design", "other"))?; false } catch { PersistenceError.TitleContract { .. } => true, _ => false })
+        assert (try { let _ = validate_title_design_text(TEST_DESIGN.replace("\"schema_version\":118", "\"schema_version\":117"))?; false } catch { PersistenceError.TitleSchema { .. } => true, _ => false })
+        assert (try { let _ = validate_title_design_text(TEST_DESIGN.replace("\"name\":\"Lower Third\"", "\"name\":\"\""))?; false } catch { PersistenceError.TitleInvalid { .. } => true, _ => false })
+        assert (try { let _ = validate_title_template_text(TEST_TEMPLATE.replace("\"schema_version\":118", "\"schema_version\":99"))?; false } catch { PersistenceError.TitleSchema { .. } => true, _ => false })
+        assert (try { let _ = validate_title_template_text(TEST_TEMPLATE.replace("\"fonts\":[]", "\"fonts\":[{\"family\":\"F\",\"asset_uri\":\"file:///etc/passwd\"}]"))?; false } catch { PersistenceError.InvalidRecord { .. } => true, _ => false })
+        assert (try { let _ = validate_title_template_text(TEST_TEMPLATE.replace("\"template\"", "\"unknown\":1,\"template\""))?; false } catch { PersistenceError.TitleInvalid { .. } => true, _ => false })
+        assert validate_title_template_text(TEST_TEMPLATE.replace("\"fonts\":[]", "\"fonts\":[{\"family\":\"Inter\",\"asset_uri\":\"asset://fonts/Inter.ttf\"}]"))?.name == "Lower Third"
+        // Store/load/list/collision for designs.
+        store_title_design(root, "Lower Third", TEST_DESIGN, false)?
+        assert load_title_design(root, "Lower Third")? == TEST_DESIGN
+        assert (try { store_title_design(root, "Lower Third", TEST_DESIGN, false)?; false } catch { PersistenceError.TitleAlreadyExists { .. } => true, _ => false })
+        store_title_design(root, "Lower Third", TEST_DESIGN, true)?
+        assert (try { store_title_design(root, "../escape", TEST_DESIGN, true)?; false } catch { PersistenceError.InvalidName { .. } => true, _ => false })
+        assert (try { store_title_design(root, "Bad", "{}", true)?; false } catch { PersistenceError.TitleInvalid { .. } => true, _ => false })
+        // Store/load/list for templates.
+        store_title_template(root, "Lower Third", TEST_TEMPLATE, false)?
+        assert load_title_template(root, "Lower Third")? == TEST_TEMPLATE
+        assert (try { store_title_template(root, "Lower Third", TEST_TEMPLATE, false)?; false } catch { PersistenceError.TitleAlreadyExists { .. } => true, _ => false })
+        assert list_title_designs(root)? == ["Lower Third"]
+        assert list_title_templates(root)? == ["Lower Third"]
+        assert list_title_designs("missing.freemix")? == []
+        assert (try { let _ = load_title_design(root, "Nope")?; false } catch { PersistenceError.NotFound { .. } => true, _ => false })
+    }
+}

@@ -1,0 +1,289 @@
+namespace freemix.titles
+
+/// Where in a title's life it is sampled.
+@derive(Copy, Eq, Show, std.Json)
+pub enum AnimationPhase { In, Hold, Out }
+
+/// Animated properties. Keyframe values use one fixed unit per property:
+/// `Opacity` is `0..=255`; `OffsetX`/`OffsetY` are pixels; `Scale` is basis
+/// points (`10_000` is identity); `Rotation` is millidegrees clockwise.
+@derive(Copy, Eq, Show, std.Json)
+pub enum AnimationProperty { Opacity, OffsetX, OffsetY, Scale, Rotation }
+
+pub const SCALE_IDENTITY_BP: i64 = 10_000
+
+pub fn AnimationProperty.default_value(p: AnimationProperty) -> i64 {
+    match p {
+        .Opacity => 255
+        .Scale => SCALE_IDENTITY_BP
+        .OffsetX | .OffsetY | .Rotation => 0
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Keyframe {
+    pub time_ms: u64
+    pub value: i64
+    pub easing: Easing
+}
+
+pub fn Keyframe.new(time_ms: u64, value: i64, easing: Easing) -> Keyframe {
+    Keyframe { time_ms, value, easing }
+}
+
+pub fn Keyframe.linear(time_ms: u64, value: i64) -> Keyframe {
+    Keyframe { time_ms, value, easing: .Linear }
+}
+
+/// One property of one element over title-local time.
+@derive(Eq, Show, std.Json)
+pub struct AnimationTrack {
+    pub element: ElementId
+    pub property: AnimationProperty
+    pub keyframes: Vec<Keyframe>
+}
+
+pub fn AnimationTrack.new(
+    element: ElementId,
+    property: AnimationProperty,
+    keys: Vec<Keyframe>,
+) -> AnimationTrack {
+    AnimationTrack { element, property, keyframes: keys.clone() }
+}
+
+pub fn AnimationTrack.single(element: ElementId, property: AnimationProperty, time_ms: u64, value: i64) -> AnimationTrack {
+    let keys: Vec<Keyframe> = [Keyframe.linear(time_ms, value)]
+    AnimationTrack { element, property, keyframes: keys.clone() }
+}
+
+pub fn AnimationTrack.fade(element: ElementId, from: i64, to: i64, duration_ms: u64, easing: Easing) -> AnimationTrack {
+    let keys: Vec<Keyframe> = [
+        Keyframe.new(0, from, easing),
+        Keyframe.linear(duration_ms, to),
+    ]
+    AnimationTrack { element, property: .Opacity, keyframes: keys }
+}
+
+pub fn AnimationTrack.slide_x(element: ElementId, from: i64, to: i64, duration_ms: u64, easing: Easing) -> AnimationTrack {
+    let keys: Vec<Keyframe> = [
+        Keyframe.new(0, from, easing),
+        Keyframe.linear(duration_ms, to),
+    ]
+    AnimationTrack { element, property: .OffsetX, keyframes: keys }
+}
+
+pub fn AnimationTrack.slide_y(element: ElementId, from: i64, to: i64, duration_ms: u64, easing: Easing) -> AnimationTrack {
+    let keys: Vec<Keyframe> = [
+        Keyframe.new(0, from, easing),
+        Keyframe.linear(duration_ms, to),
+    ]
+    AnimationTrack { element, property: .OffsetY, keyframes: keys }
+}
+
+pub fn AnimationTrack.scale(element: ElementId, from_bp: i64, to_bp: i64, duration_ms: u64, easing: Easing) -> AnimationTrack {
+    let keys: Vec<Keyframe> = [
+        Keyframe.new(0, from_bp, easing),
+        Keyframe.linear(duration_ms, to_bp),
+    ]
+    AnimationTrack { element, property: .Scale, keyframes: keys }
+}
+
+pub fn AnimationTrack.rotate(element: ElementId, from_mdeg: i64, to_mdeg: i64, duration_ms: u64, easing: Easing) -> AnimationTrack {
+    let keys: Vec<Keyframe> = [
+        Keyframe.new(0, from_mdeg, easing),
+        Keyframe.linear(duration_ms, to_mdeg),
+    ]
+    AnimationTrack { element, property: .Rotation, keyframes: keys }
+}
+
+/// A template's keyframe animation: an In phase, an Out phase played in
+/// reverse, and the stagger delay between successive elements.
+@derive(Eq, Show, std.Json)
+pub struct TitleAnimation {
+    pub in_duration_ms: u64
+    pub out_duration_ms: u64
+    pub stagger_ms: u64
+    pub tracks: Vec<AnimationTrack>
+}
+
+pub fn TitleAnimation.empty() -> TitleAnimation {
+    TitleAnimation { in_duration_ms: 0, out_duration_ms: 0, stagger_ms: 0, tracks: [] }
+}
+
+pub fn TitleAnimation.with_durations(anim: TitleAnimation, in_duration_ms: u64, out_duration_ms: u64) -> TitleAnimation {
+    TitleAnimation { in_duration_ms, out_duration_ms, stagger_ms: anim.stagger_ms, tracks: anim.tracks.clone() }
+}
+
+pub fn TitleAnimation.with_stagger(anim: TitleAnimation, stagger_ms: u64) -> TitleAnimation {
+    TitleAnimation { in_duration_ms: anim.in_duration_ms, out_duration_ms: anim.out_duration_ms, stagger_ms, tracks: anim.tracks.clone() }
+}
+
+pub fn TitleAnimation.push_track(mut anim: TitleAnimation, track: AnimationTrack) {
+    anim.tracks.push(track.clone())
+}
+
+pub fn TitleAnimation.is_static(anim: TitleAnimation) -> bool {
+    anim.tracks.is_empty()
+}
+
+pub fn TitleAnimation.track_for(
+    anim: TitleAnimation,
+    element: ElementId,
+    property: AnimationProperty,
+) -> Option<AnimationTrack> {
+    for track in anim.tracks {
+        if track.element == element && track.property == property {
+            return .Some(track.clone())
+        }
+    }
+    .None
+}
+
+pub fn TitleAnimation.track_count(anim: TitleAnimation) -> u64 {
+    anim.tracks.len()
+}
+
+/// Samples one track at `at_ms` (clamped to its keys).
+pub fn sample_track(track: AnimationTrack, at_ms: f64) -> f64 {
+    let n = track.keyframes.len()
+    if n == 0 { return track.property.default_value().to_f64() }
+    if n == 1 { return track.keyframes[0].value.to_f64() }
+    let first = track.keyframes[0]
+    if at_ms <= first.time_ms.to_f64() { return first.value.to_f64() }
+    let last = track.keyframes[n - 1]
+    if at_ms >= last.time_ms.to_f64() { return last.value.to_f64() }
+    let i: u64 = 0
+    while i + 1 < n {
+        let a = track.keyframes[i]
+        let b = track.keyframes[i + 1]
+        if at_ms >= a.time_ms.to_f64() && at_ms <= b.time_ms.to_f64() {
+            let span = (b.time_ms - a.time_ms).to_f64()
+            if span <= 0.0 { return b.value.to_f64() }
+            let u = (at_ms - a.time_ms.to_f64()) / span
+            let eased = ease(a.easing, u)
+            return lerp(a.value.to_f64(), b.value.to_f64(), eased)
+        }
+        i += 1
+    }
+    last.value.to_f64()
+}
+
+fn track_last_ms(track: AnimationTrack) -> u64 {
+    let n = track.keyframes.len()
+    if n == 0 { 0 } else { track.keyframes[n - 1].time_ms }
+}
+
+/// Evaluated animation pose of one element. `opacity` is `0.0..=1.0`,
+/// offsets are pixels, `scale` is a factor (1.0 identity), and `rotation_deg`
+/// is clockwise degrees.
+@derive(Copy, Show, std.Json)
+pub struct ElementPose {
+    pub opacity: f64
+    pub offset_x: f64
+    pub offset_y: f64
+    pub scale: f64
+    pub rotation_deg: f64
+}
+
+pub fn ElementPose.identity() -> ElementPose {
+    ElementPose { opacity: 1.0, offset_x: 0.0, offset_y: 0.0, scale: 1.0, rotation_deg: 0.0 }
+}
+
+pub fn ElementPose.offset(pose: ElementPose, dx: i64, dy: i64) -> ElementPose {
+    ElementPose {
+        offset_x: pose.offset_x + dx.to_f64(),
+        offset_y: pose.offset_y + dy.to_f64(),
+        ..pose
+    }
+}
+
+fn sample_track_for_phase(
+    track: AnimationTrack,
+    element_index: u64,
+    stagger_ms: u64,
+    time_ms: u64,
+    out_duration_ms: u64,
+    phase: AnimationPhase,
+) -> f64 {
+    let delay = element_index.saturating_mul(stagger_ms)
+    let last = track_last_ms(track).to_f64()
+    match phase {
+        .In => {
+            let local = time_ms.saturating_sub(delay)
+            sample_track(track, local.to_f64())
+        }
+        .Hold => sample_track(track, last)
+        .Out => {
+            let local = time_ms.saturating_sub(delay)
+            if out_duration_ms == 0 || local >= out_duration_ms {
+                sample_track(track, 0.0)
+            } else {
+                let remaining = (out_duration_ms - local).to_f64()
+                let t = last * remaining / out_duration_ms.to_f64()
+                sample_track(track, t)
+            }
+        }
+    }
+}
+
+/// Samples every property of `element` at title-local `time_ms`.
+pub fn sample_pose(
+    anim: TitleAnimation,
+    element: ElementId,
+    element_index: u64,
+    time_ms: u64,
+    phase: AnimationPhase,
+) -> ElementPose {
+    if anim.tracks.is_empty() { return ElementPose.identity() }
+    let opacity: f64 = 1.0
+    let offset_x: f64 = 0.0
+    let offset_y: f64 = 0.0
+    let scale: f64 = 1.0
+    let rotation_deg: f64 = 0.0
+    for track in anim.tracks {
+        if track.element != element { continue }
+        let value = sample_track_for_phase(
+            track,
+            element_index,
+            anim.stagger_ms,
+            time_ms,
+            anim.out_duration_ms,
+            phase,
+        )
+        match track.property {
+            .Opacity => opacity = value.clamp(0.0, 255.0) / 255.0
+            .OffsetX => offset_x = value
+            .OffsetY => offset_y = value
+            .Scale => scale = value / SCALE_IDENTITY_BP.to_f64()
+            .Rotation => rotation_deg = value / 1000.0
+        }
+    }
+    ElementPose { opacity, offset_x, offset_y, scale, rotation_deg }
+}
+
+/// Samples an element at its index in `template.elements`, so stagger uses
+/// the element's authored paint position.
+pub fn TitleAnimation.pose_for(
+    anim: TitleAnimation,
+    template: TitleTemplate,
+    element: ElementId,
+    time_ms: u64,
+    phase: AnimationPhase,
+) -> ElementPose {
+    let index: u64 = 0
+    let found: u64 = 0
+    for candidate in template.elements {
+        if candidate.id == element {
+            found = index
+            break
+        }
+        index += 1
+    }
+    sample_pose(anim, element, found, time_ms, phase)
+}
+
+/// Phase a playback position maps to: In while `time_ms < in_duration`,
+/// Hold until leaving, Out while the reverse phase plays.
+pub fn phase_at(anim: TitleAnimation, time_ms: u64) -> AnimationPhase {
+    if anim.in_duration_ms > 0 && time_ms < anim.in_duration_ms { .In } else { .Hold }
+}

@@ -1,0 +1,737 @@
+namespace freemix.data
+
+/// Explicit resource limits shared by the CSV, JSON, XML, and HTML parsers.
+@derive(Copy, Eq, Show)
+pub struct ParseLimits {
+    pub max_input_bytes: u64
+    pub max_rows: u64
+    pub max_columns: u64
+    pub max_field_bytes: u64
+    pub max_depth: u64
+    pub max_nodes: u64
+}
+
+pub const DEFAULT_PARSE_MAX_INPUT_BYTES: u64 = 4_194_304
+pub const DEFAULT_PARSE_MAX_ROWS: u64 = 10_000
+pub const DEFAULT_PARSE_MAX_COLUMNS: u64 = 256
+pub const DEFAULT_PARSE_MAX_FIELD_BYTES: u64 = 65_536
+pub const DEFAULT_PARSE_MAX_DEPTH: u64 = 64
+pub const DEFAULT_PARSE_MAX_NODES: u64 = 100_000
+
+pub fn ParseLimits.default() -> ParseLimits {
+    ParseLimits {
+        max_input_bytes: DEFAULT_PARSE_MAX_INPUT_BYTES
+        max_rows: DEFAULT_PARSE_MAX_ROWS
+        max_columns: DEFAULT_PARSE_MAX_COLUMNS
+        max_field_bytes: DEFAULT_PARSE_MAX_FIELD_BYTES
+        max_depth: DEFAULT_PARSE_MAX_DEPTH
+        max_nodes: DEFAULT_PARSE_MAX_NODES
+    }
+}
+
+@derive(Eq, Show)
+pub enum ParseErrorKind {
+    InputTooLarge { limit: u64, actual: u64 }
+    InvalidUtf8
+    InvalidDelimiter(u8)
+    TooManyRows { limit: u64 }
+    TooManyColumns { limit: u64 }
+    FieldTooLarge { limit: u64 }
+    DepthExceeded { limit: u64 }
+    TooManyNodes { limit: u64 }
+    UnterminatedString
+    UnexpectedQuote
+    TextAfterQuote
+    EmptyHeader { column: u64 }
+    DuplicateHeader(str)
+    RowWidth { row: u64, expected: u64, actual: u64 }
+    UnexpectedEnd
+    UnexpectedCharacter(u8)
+    InvalidEscape
+    ControlCharacterInString
+    InvalidNumber
+    NumberOutOfRange
+    DuplicateKey(str)
+    TrailingData
+    UnsupportedXmlDoctype
+    InvalidXml { reason: str }
+}
+
+pub fn ParseErrorKind.message(k: ParseErrorKind) -> str {
+    match k {
+        .InputTooLarge { limit, actual } => "input is ${actual} bytes; limit is ${limit}"
+        .InvalidUtf8 => "input is not valid UTF-8"
+        .InvalidDelimiter(b) => "invalid CSV delimiter byte ${b}"
+        .TooManyRows { limit } => "more than ${limit} rows"
+        .TooManyColumns { limit } => "more than ${limit} columns"
+        .FieldTooLarge { limit } => "field exceeds ${limit} bytes"
+        .DepthExceeded { limit } => "nesting exceeds depth ${limit}"
+        .TooManyNodes { limit } => "more than ${limit} values"
+        .UnterminatedString => "unterminated quoted string"
+        .UnexpectedQuote => "quote inside unquoted CSV field"
+        .TextAfterQuote => "text after closing quote"
+        .EmptyHeader { column } => "CSV header ${column} is empty"
+        .DuplicateHeader(name) => "duplicate CSV header `${name}`"
+        .RowWidth { row, expected, actual } => "CSV row ${row} has ${actual} columns; expected ${expected}"
+        .UnexpectedEnd => "unexpected end of input"
+        .UnexpectedCharacter(b) => "unexpected byte ${b}"
+        .InvalidEscape => "invalid string escape"
+        .ControlCharacterInString => "unescaped control character in string"
+        .InvalidNumber => "invalid number"
+        .NumberOutOfRange => "number is not representable"
+        .DuplicateKey(key) => "duplicate object key `${key}`"
+        .TrailingData => "trailing data after document"
+        .UnsupportedXmlDoctype => "XML documents must not carry a DOCTYPE"
+        .InvalidXml { reason } => "invalid XML: ${reason}"
+    }
+}
+
+@derive(Eq, Show)
+pub struct ParseError {
+    pub kind: ParseErrorKind
+    pub offset: u64
+    pub line: u64
+    pub column: u64
+}
+
+pub fn ParseError.message(e: ParseError) -> str {
+    "${ParseErrorKind.message(e.kind)} at line ${e.line}, column ${e.column}"
+}
+
+fn error_at(text: str, offset: u64, kind: ParseErrorKind) -> ParseError {
+    let off = offset
+    if off > text.len() { off = text.len() }
+    let line: u64 = 1u64
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < off {
+        if std.text.byte(text, i) == '\n' {
+            line += 1u64
+            line_start = i + 1u64
+        }
+        i += 1u64
+    }
+    ParseError { kind: kind.clone(), offset: off, line, column: off - line_start + 1u64 }
+}
+
+priv fn decode_text(bytes: [u8], limits: ParseLimits) -> str fails { ParseError } {
+    if bytes.len() > limits.max_input_bytes {
+        fail ParseError {
+            kind: .InputTooLarge { limit: limits.max_input_bytes, actual: bytes.len() }
+            offset: 0u64
+            line: 1u64
+            column: 1u64
+        }
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        _ => {
+            fail ParseError { kind: .InvalidUtf8, offset: 0u64, line: 1u64, column: 1u64 }
+        }
+    }
+    text
+}
+
+priv fn has_bom(text: str) -> bool {
+    text.len() >= 3u64
+        && std.text.byte(text, 0u64) == 0xEFu8
+        && std.text.byte(text, 1u64) == 0xBBu8
+        && std.text.byte(text, 2u64) == 0xBFu8
+}
+
+// ---------------------------------------------------------------- CSV
+
+@derive(Copy, Eq, Show)
+pub struct CsvOptions {
+    pub delimiter: u8
+    pub has_header: bool
+    pub limits: ParseLimits
+}
+
+pub fn CsvOptions.default() -> CsvOptions {
+    CsvOptions { delimiter: ',', has_header: true, limits: ParseLimits.default() }
+}
+
+pub fn CsvOptions.tsv() -> CsvOptions {
+    CsvOptions { delimiter: '\t', has_header: true, limits: ParseLimits.default() }
+}
+
+@derive(Eq, Show)
+pub struct RawCsv {
+    pub headers: Vec<str>
+    pub rows: Vec<Vec<str>>
+}
+
+pub fn RawCsv.row_count(raw: RawCsv) -> u64 {
+    raw.rows.len()
+}
+
+/// Parses RFC 4180-style CSV bytes into headers and raw text rows.
+pub fn parse_csv(bytes: [u8], options: CsvOptions) -> RawCsv fails { ParseError } {
+    let text = decode_text(bytes, options.limits)?
+    let delimiter = options.delimiter
+    if delimiter >= 128u8 || delimiter == '"' || delimiter == '\r' || delimiter == '\n' {
+        fail error_at(text, 0u64, .InvalidDelimiter(delimiter))
+    }
+    let n = text.len()
+    let limits = options.limits
+    let pos: u64 = if has_bom(text) { 3u64 } else { 0u64 }
+    let headers: Option<Vec<str>> = .None
+    let rows: Vec<Vec<str>> = []
+    let done: bool = false
+    while !done {
+        // Skip completely empty lines.
+        let skipping = true
+        while skipping && pos < n {
+            let b = std.text.byte(text, pos)
+            if b == '\n' {
+                pos += 1u64
+            } else if b == '\r' {
+                pos += 1u64
+                if pos < n && std.text.byte(text, pos) == '\n' { pos += 1u64 }
+            } else {
+                break
+            }
+        }
+        if pos >= n { break }
+        let record_offset = pos
+        let record: Vec<str> = []
+        let record_done = false
+        while !record_done {
+            let field_offset = pos
+            let field: str = ""
+            if pos < n && std.text.byte(text, pos) == '"' {
+                let open = pos
+                pos += 1u64
+                let field_bytes: Vec<u8> = []
+                let quoted_done = false
+                while !quoted_done {
+                    let run_start = pos
+                    while pos < n && std.text.byte(text, pos) != '"' {
+                        field_bytes.push(std.text.byte(text, pos))
+                        pos += 1u64
+                    }
+                    if field_bytes.len() > limits.max_field_bytes {
+                        fail error_at(text, open, .FieldTooLarge { limit: limits.max_field_bytes })
+                    }
+                    let _ = run_start
+                    if pos >= n {
+                        fail error_at(text, open, .UnterminatedString)
+                    }
+                    if pos + 1u64 < n && std.text.byte(text, pos + 1u64) == '"' {
+                        field_bytes.push('"')
+                        pos += 2u64
+                    } else {
+                        pos += 1u64
+                        quoted_done = true
+                    }
+                }
+                field = try {
+                    std.text.from_utf8_slice(field_bytes)?
+                } catch {
+                    _ => { fail error_at(text, field_offset, .InvalidUtf8) }
+                }
+            } else {
+                let start = pos
+                let scanning = true
+                while scanning && pos < n {
+                    let b = std.text.byte(text, pos)
+                    if b == delimiter || b == '\n' || b == '\r' {
+                        scanning = false
+                    } else if b == '"' {
+                        fail error_at(text, pos, .UnexpectedQuote)
+                    } else {
+                        pos += 1u64
+                    }
+                }
+                if pos - start > limits.max_field_bytes {
+                    fail error_at(text, start, .FieldTooLarge { limit: limits.max_field_bytes })
+                }
+                field = text[start..pos].clone()
+            }
+            if record.len() == limits.max_columns {
+                fail error_at(text, field_offset, .TooManyColumns { limit: limits.max_columns })
+            }
+            record.push(field.clone())
+            if pos >= n {
+                record_done = true
+            } else {
+                let b = std.text.byte(text, pos)
+                if b == delimiter {
+                    pos += 1u64
+                } else if b == '\n' {
+                    pos += 1u64
+                    record_done = true
+                } else if b == '\r' {
+                    pos += 1u64
+                    if pos < n && std.text.byte(text, pos) == '\n' { pos += 1u64 }
+                    record_done = true
+                } else {
+                    fail error_at(text, pos, .TextAfterQuote)
+                }
+            }
+        }
+        match headers.clone() {
+            .None => {
+                if options.has_header {
+                    let seen: Map<str, bool> = Map.new()
+                    let col: u64 = 0u64
+                    for header in record {
+                        if header.len() == 0u64 {
+                            fail error_at(text, record_offset, .EmptyHeader { column: col })
+                        }
+                        if seen.contains_str(header) {
+                            fail error_at(text, record_offset, .DuplicateHeader(header.clone()))
+                        }
+                        seen.insert(header.clone(), true)
+                        col += 1u64
+                    }
+                    headers = .Some(record.clone())
+                } else {
+                    let generated: Vec<str> = []
+                    let col: u64 = 0u64
+                    while col < record.len() {
+                        generated.push("column_${col + 1u64}")
+                        col += 1u64
+                    }
+                    headers = .Some(generated)
+                    if rows.len() == limits.max_rows {
+                        fail error_at(text, record_offset, .TooManyRows { limit: limits.max_rows })
+                    }
+                    rows.push(record.clone())
+                }
+            }
+            .Some(expected_headers) => {
+                if record.len() != expected_headers.len() {
+                    fail error_at(text, record_offset, .RowWidth {
+                        row: rows.len()
+                        expected: expected_headers.len()
+                        actual: record.len()
+                    })
+                }
+                if rows.len() == limits.max_rows {
+                    fail error_at(text, record_offset, .TooManyRows { limit: limits.max_rows })
+                }
+                rows.push(record.clone())
+            }
+        }
+    }
+    let final_headers = match headers {
+        .Some(h) => h
+        .None => []
+    }
+    RawCsv { headers: final_headers, rows }
+}
+
+pub fn parse_csv_table(bytes: [u8], options: CsvOptions, schema: Option<TableSchema>) -> DataTable fails { ParseError, TableSchemaError } {
+    let raw = parse_csv(bytes, options)?
+    try {
+        table_from_raw(raw, schema)?
+    } catch {
+        e => { fail e }
+    }
+}
+
+// ---------------------------------------------------------------- JSON
+
+priv struct JsonParser {
+    text: str
+    pos: u64
+    depth: u64
+    nodes: u64
+    limits: ParseLimits
+}
+
+priv fn JsonParser.at_end(p: JsonParser) -> bool {
+    p.pos >= p.text.len()
+}
+
+priv fn JsonParser.peek(p: JsonParser) -> Option<u8> {
+    if p.pos < p.text.len() { .Some(std.text.byte(p.text, p.pos)) } else { .None }
+}
+
+priv fn JsonParser.error(p: JsonParser, kind: ParseErrorKind) -> ParseError {
+    error_at(p.text, p.pos, kind)
+}
+
+priv fn JsonParser.error_at_pos(p: JsonParser, offset: u64, kind: ParseErrorKind) -> ParseError {
+    error_at(p.text, offset, kind)
+}
+
+priv fn JsonParser.unexpected(p: JsonParser) -> ParseError {
+    match p.peek() {
+        .Some(b) => p.error(.UnexpectedCharacter(b))
+        .None => p.error(.UnexpectedEnd)
+    }
+}
+
+priv fn JsonParser.skip_ws(mut p: JsonParser) {
+    let running = true
+    while running {
+        match p.peek() {
+            .Some(b) => {
+                if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                    p.pos += 1u64
+                } else {
+                    running = false
+                }
+            }
+            .None => { running = false }
+        }
+    }
+}
+
+priv fn JsonParser.expect(mut p: JsonParser, expected: u8) -> () fails { ParseError } {
+    match p.peek() {
+        .Some(b) => {
+            if b == expected {
+                p.pos += 1u64
+                return ()
+            }
+        }
+        .None => {}
+    }
+    fail p.unexpected()
+}
+
+priv fn JsonParser.count_node(mut p: JsonParser) -> () fails { ParseError } {
+    if p.nodes == p.limits.max_nodes {
+        fail p.error(.TooManyNodes { limit: p.limits.max_nodes })
+    }
+    p.nodes += 1u64
+}
+
+priv fn JsonParser.enter(mut p: JsonParser) -> () fails { ParseError } {
+    if p.depth == p.limits.max_depth {
+        fail p.error(.DepthExceeded { limit: p.limits.max_depth })
+    }
+    p.depth += 1u64
+    p.pos += 1u64
+}
+
+priv fn JsonParser.literal(mut p: JsonParser, word: str, value: DataValue) -> DataValue fails { ParseError } {
+    if std.text.matches_at(p.text, p.pos, word) {
+        p.pos += word.len()
+        value.clone()
+    } else {
+        fail p.unexpected()
+    }
+}
+
+priv fn JsonParser.value(mut p: JsonParser) -> DataValue fails { ParseError } {
+    p.count_node()?
+    match p.peek() {
+        .None => fail p.error(.UnexpectedEnd)
+        .Some(b) => {
+            if b == '{' { return p.object()? }
+            if b == '[' { return p.array()? }
+            if b == '"' {
+                let s = p.string()?
+                return .String(s)
+            }
+            if b == 't' { return p.literal("true", .Bool(true))? }
+            if b == 'f' { return p.literal("false", .Bool(false))? }
+            if b == 'n' { return p.literal("null", .Null)? }
+            if b == '-' || (b >= '0' && b <= '9') { return p.number()? }
+            fail p.unexpected()
+        }
+    }
+}
+
+priv fn JsonParser.array(mut p: JsonParser) -> DataValue fails { ParseError } {
+    p.enter()?
+    let items: Vec<DataValue> = []
+    p.skip_ws()
+    if p.peek() is .Some(b) && b == ']' {
+        p.pos += 1u64
+        p.depth -= 1u64
+        return .List(items)
+    }
+    let running = true
+    while running {
+        p.skip_ws()
+        items.push(p.value()?)
+        p.skip_ws()
+        match p.peek() {
+            .Some(b) => {
+                if b == ',' {
+                    p.pos += 1u64
+                } else if b == ']' {
+                    p.pos += 1u64
+                    p.depth -= 1u64
+                    return .List(items)
+                } else {
+                    fail p.unexpected()
+                }
+            }
+            .None => { fail p.unexpected() }
+        }
+    }
+    .List(items)
+}
+
+priv fn JsonParser.object(mut p: JsonParser) -> DataValue fails { ParseError } {
+    p.enter()?
+    let fields: Map<str, DataValue> = Map.new()
+    p.skip_ws()
+    if p.peek() is .Some(b) && b == '}' {
+        p.pos += 1u64
+        p.depth -= 1u64
+        return .Object(fields)
+    }
+    let running = true
+    while running {
+        p.skip_ws()
+        let key_offset = p.pos
+        match p.peek() {
+            .Some(b) if b == '"' => {}
+            _ => { fail p.unexpected() }
+        }
+        let key = p.string()?
+        p.skip_ws()
+        p.expect(':')?
+        p.skip_ws()
+        let value = p.value()?
+        if fields.contains_str(key) {
+            fail p.error_at_pos(key_offset, .DuplicateKey(key.clone()))
+        }
+        fields.insert(key.clone(), value)
+        p.skip_ws()
+        match p.peek() {
+            .Some(b) => {
+                if b == ',' {
+                    p.pos += 1u64
+                } else if b == '}' {
+                    p.pos += 1u64
+                    p.depth -= 1u64
+                    return .Object(fields)
+                } else {
+                    fail p.unexpected()
+                }
+            }
+            .None => { fail p.unexpected() }
+        }
+    }
+    .Object(fields)
+}
+
+priv fn push_scalar_bytes(mut out: Vec<u8>, code: u32) -> bool {
+    if code > 0x10FFFFu32 || (code >= 0xD800u32 && code <= 0xDFFFu32) { return false }
+    let ch = std.text.from_scalar(code)
+    let i: u64 = 0u64
+    while i < ch.len() {
+        out.push(std.text.byte(ch, i))
+        i += 1u64
+    }
+    true
+}
+
+priv fn JsonParser.hex4(mut p: JsonParser, escape_offset: u64) -> u32 fails { ParseError } {
+    if p.pos + 4u64 > p.text.len() {
+        fail p.error_at_pos(escape_offset, .InvalidEscape)
+    }
+    let value: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let b = std.text.byte(p.text, p.pos + i)
+        let digit: u32 = 0u32
+        if b >= '0' && b <= '9' {
+            digit = (b - '0').to_u32()
+        } else if b >= 'a' && b <= 'f' {
+            digit = (b - 'a').to_u32() + 10u32
+        } else if b >= 'A' && b <= 'F' {
+            digit = (b - 'A').to_u32() + 10u32
+        } else {
+            fail p.error_at_pos(escape_offset, .InvalidEscape)
+        }
+        value = value * 16u32 + digit
+        i += 1u64
+    }
+    p.pos += 4u64
+    value
+}
+
+priv fn JsonParser.escape(mut p: JsonParser, mut out: Vec<u8>, escape_offset: u64) -> () fails { ParseError } {
+    match p.peek() {
+        .None => { fail p.error_at_pos(escape_offset, .UnterminatedString) }
+        .Some(b) => {
+            p.pos += 1u64
+            if b == '"' { out.push('"') }
+            else if b == '\\' { out.push('\\') }
+            else if b == '/' { out.push('/') }
+            else if b == 'b' { out.push(8u8) }
+            else if b == 'f' { out.push(12u8) }
+            else if b == 'n' { out.push('\n') }
+            else if b == 'r' { out.push('\r') }
+            else if b == 't' { out.push('\t') }
+            else if b == 'u' {
+                let high = p.hex4(escape_offset)?
+                let code: u32 = 0u32
+                if high >= 0xD800u32 && high <= 0xDBFFu32 {
+                    if p.pos + 2u64 > p.text.len()
+                        || std.text.byte(p.text, p.pos) != '\\'
+                        || std.text.byte(p.text, p.pos + 1u64) != 'u' {
+                        fail p.error_at_pos(escape_offset, .InvalidEscape)
+                    }
+                    p.pos += 2u64
+                    let low = p.hex4(escape_offset)?
+                    if low < 0xDC00u32 || low >= 0xE000u32 {
+                        fail p.error_at_pos(escape_offset, .InvalidEscape)
+                    }
+                    code = 0x10000u32 + ((high - 0xD800u32) << 10u32) + (low - 0xDC00u32)
+                } else {
+                    code = high
+                }
+                if !push_scalar_bytes(mut out, code) {
+                    fail p.error_at_pos(escape_offset, .InvalidEscape)
+                }
+            } else {
+                fail p.error_at_pos(escape_offset, .InvalidEscape)
+            }
+        }
+    }
+}
+
+priv fn JsonParser.string(mut p: JsonParser) -> str fails { ParseError } {
+    let open = p.pos
+    p.pos += 1u64
+    let out: Vec<u8> = []
+    let running = true
+    while running {
+        match p.peek() {
+            .None => { fail p.error_at_pos(open, .UnterminatedString) }
+            .Some(b) => {
+                if b == '"' {
+                    p.pos += 1u64
+                    if out.len() > p.limits.max_field_bytes {
+                        fail p.error_at_pos(open, .FieldTooLarge { limit: p.limits.max_field_bytes })
+                    }
+                    let decoded: str = try {
+                        std.text.from_utf8_slice(out)?
+                    } catch {
+                        _ => { fail p.error_at_pos(open, .InvalidUtf8) }
+                    }
+                    return decoded
+                } else if b == '\\' {
+                    p.pos += 1u64
+                    p.escape(mut out, open)?
+                } else if b < 0x20u8 {
+                    fail p.error(.ControlCharacterInString)
+                } else {
+                    out.push(b)
+                    p.pos += 1u64
+                    if out.len() > p.limits.max_field_bytes {
+                        fail p.error_at_pos(open, .FieldTooLarge { limit: p.limits.max_field_bytes })
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn json_digits_count(text: str, start: u64) -> u64 {
+    let pos = start
+    while pos < text.len() {
+        let b = std.text.byte(text, pos)
+        if b >= '0' && b <= '9' { pos += 1u64 } else { break }
+    }
+    pos - start
+}
+
+priv fn JsonParser.number(mut p: JsonParser) -> DataValue fails { ParseError } {
+    let start = p.pos
+    let n = p.text.len()
+    let negative: bool = false
+    if p.pos < n && std.text.byte(p.text, p.pos) == '-' {
+        negative = true
+        p.pos += 1u64
+    }
+    let whole_start = p.pos
+    let whole_len = json_digits_count(p.text, p.pos)
+    p.pos += whole_len
+    if whole_len == 0u64 || (whole_len > 1u64 && std.text.byte(p.text, whole_start) == '0') {
+        fail p.error_at_pos(start, .InvalidNumber)
+    }
+    let is_integer: bool = true
+    if p.pos < n && std.text.byte(p.text, p.pos) == '.' {
+        p.pos += 1u64
+        let frac_len = json_digits_count(p.text, p.pos)
+        if frac_len == 0u64 { fail p.error_at_pos(start, .InvalidNumber) }
+        p.pos += frac_len
+        is_integer = false
+    }
+    if p.pos < n && (std.text.byte(p.text, p.pos) == 'e' || std.text.byte(p.text, p.pos) == 'E') {
+        p.pos += 1u64
+        if p.pos < n && (std.text.byte(p.text, p.pos) == '+' || std.text.byte(p.text, p.pos) == '-') {
+            p.pos += 1u64
+        }
+        let exp_len = json_digits_count(p.text, p.pos)
+        if exp_len == 0u64 { fail p.error_at_pos(start, .InvalidNumber) }
+        if exp_len > 4u64 { fail p.error_at_pos(start, .NumberOutOfRange) }
+        p.pos += exp_len
+        is_integer = false
+    }
+    let slice = p.text[start..p.pos].clone()
+    if is_integer {
+        let parsed: i64 = try {
+            std.num.parse_i64(slice.clone())?
+        } catch {
+            _ => {
+                // Fall through to exact decimal then float for large integers.
+                let dec: Option<DataDecimal> = try { .Some(DataDecimal.parse(slice.clone())?) } catch { _ => .None }
+                match dec {
+                    .Some(d) => return .Decimal(d)
+                    .None => {
+                        let fl = try { parse_json_float(slice.clone())? } catch { _ => { fail p.error_at_pos(start, .NumberOutOfRange) } }
+                        return .Float(fl)
+                    }
+                }
+            }
+        }
+        return .Integer(parsed)
+    }
+    let dec: Option<DataDecimal> = try { .Some(DataDecimal.parse(slice.clone())?) } catch { _ => .None }
+    match dec {
+        .Some(d) => .Decimal(d)
+        .None => {
+            let fl = try {
+                parse_json_float(slice.clone())?
+            } catch {
+                _ => { fail p.error_at_pos(start, .NumberOutOfRange) }
+            }
+            if fl.is_nan() || fl > 1.0e308 || fl < -1.0e308 { fail p.error_at_pos(start, .NumberOutOfRange) }
+            .Float(fl)
+        }
+    }
+}
+
+priv fn parse_json_float(text: str) -> f64 fails { ParseErrorKind } {
+    let parsed: f64 = try {
+        std.num.parse_f64(text)?
+    } catch {
+        _ => { fail ParseErrorKind.NumberOutOfRange }
+    }
+    if parsed.is_nan() { fail ParseErrorKind.NumberOutOfRange }
+    parsed
+}
+
+/// Parses one JSON document into an exact typed `DataValue`.
+pub fn parse_json(bytes: [u8], limits: ParseLimits) -> DataValue fails { ParseError } {
+    let text = decode_text(bytes, limits)?
+    let parser = JsonParser {
+        text
+        pos: if has_bom(text) { 3u64 } else { 0u64 }
+        depth: 0u64
+        nodes: 0u64
+        limits
+    }
+    parser.skip_ws()
+    let value = parser.value()?
+    parser.skip_ws()
+    if !parser.at_end() {
+        fail parser.error(.TrailingData)
+    }
+    value
+}

@@ -1,0 +1,376 @@
+namespace freemix.webui
+
+// Outgoing daemon commands, optimistic changes, and transport effects.
+// The reducer never performs I/O: every command becomes an Effect the host
+// WebSocket bridge sends to the daemon.
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TitleAirRequirement {
+    OffAir
+    OnAir
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitleFieldUpdate {
+    pub field: TitleFieldId
+    pub value: TitleFieldValue
+}
+
+@derive(Eq, Show, std.Json)
+pub enum DaemonCommand {
+    SelectPreview { input: freemix.types.InputId }
+    Cut
+    Fade { duration_frames: u32 }
+    AlphaFade { duration_frames: u32 }
+    Slide { duration_frames: u32 }
+    Zoom { duration_frames: u32 }
+    Wipe { duration_frames: u32 }
+    FadeToBlack { active: bool, duration_frames: u32 }
+    Stinger { slot: u8, duration_frames: u32 }
+    StartManualTransition { kind: ManualTransitionKind }
+    SetManualTransitionPosition { position: ManualTransitionPosition }
+    CommitManualTransition
+    CancelManualTransition
+    TakeOverlay { channel: u8, source: freemix.types.InputId }
+    UpdateOverlay { channel: u8, source: freemix.types.InputId }
+    OverlayOff { channel: u8 }
+    SetOverlayOutputInclusion { channel: u8, output: freemix.types.OutputId, included: bool }
+    ConfigureOverlayTransition { channel: u8, transition: OverlayTransitionKind, duration_frames: u32 }
+    ConfigureOverlayAppearance { channel: u8, position: OverlayPositionPreset, border: OverlayBorderPreset }
+    QueueOverlay { channel: u8, source: freemix.types.InputId }
+    TakeNextOverlay { channel: u8 }
+    SetInputAudioStrip {
+        input: freemix.types.InputId
+        gain_millidb: i64
+        balance_basis_points: i64
+        pan_basis_points: i64
+        muted: bool
+        soloed: bool
+        follow_video: bool
+        delay_samples: u64
+        sends: AudioSends
+    }
+    RecordStart { recorder: u8 }
+    RecordStop { recorder: u8 }
+    StreamStart { target: StreamTargetId }
+    StreamStop { target: StreamTargetId }
+    StreamRetry { target: StreamTargetId }
+    SetTitleFields {
+        input: freemix.types.InputId
+        base_revision: u64
+        require: TitleAirRequirement
+        fields: Vec<TitleFieldUpdate>
+    }
+    TakeTitle {
+        input: freemix.types.InputId
+        channel: u8
+        base_revision: u64
+        fields: Vec<TitleFieldUpdate>
+    }
+    TitleOffAir { input: freemix.types.InputId }
+    FireShortcut { shortcut: u64, selected: Option<freemix.types.InputId>, value: Option<i64> }
+}
+
+/// The current-protocol wire payload token of a command.
+pub fn DaemonCommand.kind_token(command: DaemonCommand) -> str {
+    match command {
+        .SelectPreview { .. } => "select_preview"
+        .Cut => "cut"
+        .Fade { .. } => "fade"
+        .AlphaFade { .. } => "alpha_fade"
+        .Slide { .. } => "slide"
+        .Zoom { .. } => "zoom"
+        .Wipe { .. } => "wipe"
+        .FadeToBlack { .. } => "fade_to_black"
+        .Stinger { .. } => "stinger"
+        .StartManualTransition { .. } => "manual_start"
+        .SetManualTransitionPosition { .. } => "manual_position"
+        .CommitManualTransition => "manual_commit"
+        .CancelManualTransition => "manual_cancel"
+        .TakeOverlay { .. } => "overlay_take"
+        .UpdateOverlay { .. } => "overlay_update"
+        .OverlayOff { .. } => "overlay_off"
+        .SetOverlayOutputInclusion { .. } => "overlay_output"
+        .ConfigureOverlayTransition { .. } => "overlay_transition"
+        .ConfigureOverlayAppearance { .. } => "overlay_appearance"
+        .QueueOverlay { .. } => "overlay_queue"
+        .TakeNextOverlay { .. } => "overlay_next"
+        .SetInputAudioStrip { .. } => "input_audio_strip"
+        .RecordStart { .. } => "record_start"
+        .RecordStop { .. } => "record_stop"
+        .StreamStart { .. } => "stream_start"
+        .StreamStop { .. } => "stream_stop"
+        .StreamRetry { .. } => "stream_retry"
+        .SetTitleFields { .. } => "title_fields"
+        .TakeTitle { .. } => "title_take"
+        .TitleOffAir { .. } => "title_off_air"
+        .FireShortcut { .. } => "shortcut_fire"
+    }
+}
+
+fn valid_duration(duration_frames: u32) -> bool {
+    duration_frames >= 1 && duration_frames <= 3_600
+}
+
+/// Validates the bounds of a command before it is queued for the daemon.
+pub fn DaemonCommand.is_valid(command: DaemonCommand) -> bool {
+    match command {
+        .Fade { duration_frames }
+        | .AlphaFade { duration_frames }
+        | .Slide { duration_frames }
+        | .Zoom { duration_frames }
+        | .Wipe { duration_frames }
+        | .Stinger { duration_frames, .. } => valid_duration(duration_frames),
+        .FadeToBlack { duration_frames, .. } => duration_frames <= 3_600,
+        .StartManualTransition { kind } => match kind {
+            .Stinger { slot, duration_frames } => slot >= 1 && slot <= 8 && duration_frames > 0,
+            _ => true,
+        },
+        .TakeOverlay { channel, .. }
+        | .UpdateOverlay { channel, .. }
+        | .OverlayOff { channel }
+        | .QueueOverlay { channel, .. }
+        | .TakeNextOverlay { channel } => channel >= 1 && channel <= 8,
+        .SetOverlayOutputInclusion { channel, .. } => channel >= 1 && channel <= 8,
+        .ConfigureOverlayTransition { channel, duration_frames, .. } => {
+            channel >= 1 && channel <= 8 && valid_duration(duration_frames)
+        }
+        .ConfigureOverlayAppearance { channel, .. } => channel >= 1 && channel <= 8,
+        .SetInputAudioStrip {
+            gain_millidb,
+            balance_basis_points,
+            pan_basis_points,
+            delay_samples,
+            sends,
+            ..
+        } => {
+            gain_millidb >= -96_000
+                && gain_millidb <= 24_000
+                && balance_basis_points >= -10_000
+                && balance_basis_points <= 10_000
+                && pan_basis_points >= -10_000
+                && pan_basis_points <= 10_000
+                && delay_samples <= 48_000
+                && AudioSends.validate(sends)
+        }
+        .RecordStart { recorder } | .RecordStop { recorder } => recorder >= 1 && recorder <= 2,
+        .StreamStart { target } | .StreamStop { target } | .StreamRetry { target } => {
+            target.value != 0
+        }
+        .TakeTitle { channel, .. } => channel >= 1 && channel <= 8,
+        _ => true,
+    }
+}
+
+/// The payload token, matching DaemonCommand.kind_token, used by the stateless
+/// numeric command encoder exported to WebAssembly.
+pub const CMD_PREVIEW_SELECT: u64 = 0
+pub const CMD_CUT: u64 = 1
+pub const CMD_FADE: u64 = 2
+pub const CMD_ALPHA_FADE: u64 = 3
+pub const CMD_SLIDE: u64 = 4
+pub const CMD_ZOOM: u64 = 5
+pub const CMD_WIPE: u64 = 6
+pub const CMD_FADE_TO_BLACK: u64 = 7
+pub const CMD_STINGER: u64 = 8
+pub const CMD_MANUAL_START: u64 = 9
+pub const CMD_MANUAL_POSITION: u64 = 10
+pub const CMD_MANUAL_COMMIT: u64 = 11
+pub const CMD_MANUAL_CANCEL: u64 = 12
+pub const CMD_OVERLAY_TAKE: u64 = 13
+pub const CMD_OVERLAY_UPDATE: u64 = 14
+pub const CMD_OVERLAY_OFF: u64 = 15
+pub const CMD_OVERLAY_QUEUE: u64 = 16
+pub const CMD_OVERLAY_NEXT: u64 = 17
+pub const CMD_RECORD_START: u64 = 18
+pub const CMD_RECORD_STOP: u64 = 19
+pub const CMD_STREAM_START: u64 = 20
+pub const CMD_STREAM_STOP: u64 = 21
+pub const CMD_STREAM_RETRY: u64 = 22
+pub const CMD_TITLE_OFF_AIR: u64 = 23
+pub const CMD_FIRE_SHORTCUT: u64 = 24
+
+pub fn manual_kind_from_code(code: u64) -> Option<ManualTransitionKind> {
+    match code {
+        0 => .Some(.Fade)
+        1 => .Some(.AlphaFade)
+        2 => .Some(.Wipe)
+        3 => .Some(.VerticalWipe)
+        4 => .Some(.Slide)
+        5 => .Some(.VerticalSlide)
+        6 => .Some(.Zoom)
+        7 => .Some(.Fly)
+        8 => .Some(.FlyRotate)
+        9 => .Some(.Cube)
+        10 => .Some(.CubeZoom)
+        11 => .Some(.CrossZoom)
+        12 => .Some(.Merge)
+        _ => .None
+    }
+}
+
+/// Flattens one of the simple operator commands into a DaemonCommand.
+/// `target` and `value` mean: input id, channel (1..=8), recorder (1..=2),
+/// stream target id, fade/stinger duration frames, FTB active flag in target
+/// and duration in value, or manual-kind code in target.
+pub fn command_from_code(cmd_kind: u64, target: u64, value: i64) -> Option<DaemonCommand> {
+    match cmd_kind {
+        CMD_PREVIEW_SELECT => {
+            if target == 0 { return .None }
+            .Some(.SelectPreview { input: freemix.types.InputId { value: target } })
+        }
+        CMD_CUT => .Some(.Cut),
+        CMD_FADE | CMD_ALPHA_FADE | CMD_SLIDE | CMD_ZOOM | CMD_WIPE => {
+            if value < 1 || value > 3_600 { return .None }
+            let duration_frames = value.to_u32()
+            if cmd_kind == CMD_FADE { return .Some(.Fade { duration_frames }) }
+            if cmd_kind == CMD_ALPHA_FADE { return .Some(.AlphaFade { duration_frames }) }
+            if cmd_kind == CMD_SLIDE { return .Some(.Slide { duration_frames }) }
+            if cmd_kind == CMD_ZOOM { return .Some(.Zoom { duration_frames }) }
+            .Some(.Wipe { duration_frames })
+        }
+        CMD_FADE_TO_BLACK => {
+            if value < 0 || value > 3_600 { return .None }
+            .Some(.FadeToBlack { active: target != 0, duration_frames: value.to_u32() })
+        }
+        CMD_STINGER => {
+            if target < 1 || target > 8 || value < 1 || value > 3_600 { return .None }
+            .Some(.Stinger { slot: target.to_u8(), duration_frames: value.to_u32() })
+        }
+        CMD_MANUAL_START => match manual_kind_from_code(target) {
+            .Some(kind) => .Some(.StartManualTransition { kind })
+            .None => .None
+        },
+        CMD_MANUAL_POSITION => {
+            let position = clamp_manual_position(target.to_i64())
+            .Some(.SetManualTransitionPosition { position })
+        }
+        CMD_MANUAL_COMMIT => .Some(.CommitManualTransition),
+        CMD_MANUAL_CANCEL => .Some(.CancelManualTransition),
+        CMD_OVERLAY_TAKE | CMD_OVERLAY_UPDATE | CMD_OVERLAY_QUEUE => {
+            if target < 1 || target > 8 || value <= 0 { return .None }
+            let channel = target.to_u8()
+            let source = freemix.types.InputId { value: value.to_u64() }
+            if cmd_kind == CMD_OVERLAY_TAKE { return .Some(.TakeOverlay { channel, source }) }
+            if cmd_kind == CMD_OVERLAY_UPDATE { return .Some(.UpdateOverlay { channel, source }) }
+            .Some(.QueueOverlay { channel, source })
+        }
+        CMD_OVERLAY_OFF => {
+            if target < 1 || target > 8 { return .None }
+            .Some(.OverlayOff { channel: target.to_u8() })
+        }
+        CMD_OVERLAY_NEXT => {
+            if target < 1 || target > 8 { return .None }
+            .Some(.TakeNextOverlay { channel: target.to_u8() })
+        }
+        CMD_RECORD_START => {
+            if target < 1 || target > 2 { return .None }
+            .Some(.RecordStart { recorder: target.to_u8() })
+        }
+        CMD_RECORD_STOP => {
+            if target < 1 || target > 2 { return .None }
+            .Some(.RecordStop { recorder: target.to_u8() })
+        }
+        CMD_STREAM_START | CMD_STREAM_STOP | CMD_STREAM_RETRY => {
+            if target == 0 { return .None }
+            let target_id = StreamTargetId { value: target }
+            if cmd_kind == CMD_STREAM_START { return .Some(.StreamStart { target: target_id }) }
+            if cmd_kind == CMD_STREAM_STOP { return .Some(.StreamStop { target: target_id }) }
+            .Some(.StreamRetry { target: target_id })
+        }
+        CMD_TITLE_OFF_AIR => {
+            if target == 0 { return .None }
+            .Some(.TitleOffAir { input: freemix.types.InputId { value: target } })
+        }
+        CMD_FIRE_SHORTCUT => {
+            if target == 0 { return .None }
+            let selected: Option<freemix.types.InputId> = if value > 0 {
+                .Some(freemix.types.InputId { value: value.to_u64() })
+            } else {
+                .None
+            }
+            .Some(.FireShortcut { shortcut: target, selected, value: .None })
+        }
+        _ => .None,
+    }
+}
+
+/// A JSON command line (newline terminated) for the host bridge.
+@derive(Eq, Show, std.Json)
+pub struct CommandLine {
+    pub command_id: u64
+    pub idempotency_key: str
+    pub command: DaemonCommand
+}
+
+pub fn encode_command_json(command: DaemonCommand) -> str {
+    "${std.json.encode(command)}\n"
+}
+
+/// Optimistic local state change carried by a pending command. Folding every
+/// pending change in queue order over the authoritative view gives the view
+/// the UI displays; rejecting a command removes its fold and snaps back.
+@derive(Eq, Show, std.Json)
+pub enum OptimisticChange {
+    AudioStrip { input: freemix.types.InputId, strip: InputAudioStripStatus }
+    Overlay { channel: u8, status: OverlayStatus }
+    FadeToBlack { target_active: bool }
+    ManualStart { kind: ManualTransitionKind }
+    ManualPosition { position: ManualTransitionPosition }
+    ManualCommit
+    ManualCancel
+    Recording { recorder: u8, active: bool }
+    Stream { target: StreamTargetId, running: bool }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PendingCommand {
+    pub command_id: u64
+    pub idempotency_key: str
+    pub command: DaemonCommand
+    pub optimistic: Option<OptimisticChange>
+}
+
+pub fn PendingCommand.describe(pending: PendingCommand) -> str {
+    pending.command.kind_token()
+}
+
+/// A transport operation requested by the reducer. The host executes it.
+@derive(Eq, Show, std.Json)
+pub enum TallySend {
+    HandshakeRequest {
+        build: str
+        client_type: str
+        desired_role: Role
+        client_id: str
+        project_id: u64
+    }
+    Heartbeat { sequence: u64 }
+    Command {
+        command_id: u64
+        idempotency_key: str
+        command: DaemonCommand
+    }
+    TitleCommand {
+        request: u64
+        idempotency_key: str
+        command: DaemonCommand
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum Effect {
+    OpenTransport
+    Send { payload: TallySend }
+    CloseTransport
+}
+
+pub fn Effect.send_command(
+    command_id: u64,
+    idempotency_key: str,
+    command: DaemonCommand,
+) -> Effect {
+    Effect.Send {
+        payload: .Command { command_id, idempotency_key: idempotency_key.clone(), command: command.clone() }
+    }
+}

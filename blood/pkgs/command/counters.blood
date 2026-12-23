@@ -1,0 +1,63 @@
+namespace freemix.command
+
+/// The durable revision space is exhausted.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CounterOverflow {}
+
+/// A positive idempotency receipt retention bound.
+pub type ReceiptLimit = u64 where self >= 1
+
+/// A durable state revision, advanced by one per accepted command or transaction.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Draw)
+pub struct Revision { pub value: u64 }
+
+pub fn Revision.new(value: u64) -> Revision { Revision { value } }
+pub fn Revision.get(r: Revision) -> u64 { r.value }
+pub fn Revision.checked_next(r: Revision) -> Revision fails { CounterOverflow } {
+    if r.value == std.u64.MAX { fail CounterOverflow {} }
+    Revision { value: r.value + 1 }
+}
+
+/// Identifies one persisted snapshot of domain state.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Draw)
+pub struct StateEpoch { pub value: u64 }
+
+pub fn StateEpoch.new(value: u64) -> StateEpoch { StateEpoch { value } }
+pub fn StateEpoch.get(e: StateEpoch) -> u64 { e.value }
+pub fn StateEpoch.checked_next(e: StateEpoch) -> StateEpoch fails { CounterOverflow } {
+    if e.value == std.u64.MAX { fail CounterOverflow {} }
+    StateEpoch { value: e.value + 1 }
+}
+
+/// Identifies a realized runtime instance on a clock domain.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Draw)
+pub struct RuntimeGeneration { pub value: u64 }
+
+pub fn RuntimeGeneration.new(value: u64) -> RuntimeGeneration { RuntimeGeneration { value } }
+pub fn RuntimeGeneration.get(g: RuntimeGeneration) -> u64 { g.value }
+pub fn RuntimeGeneration.checked_next(g: RuntimeGeneration) -> RuntimeGeneration fails { CounterOverflow } {
+    if g.value == std.u64.MAX { fail CounterOverflow {} }
+    RuntimeGeneration { value: g.value + 1 }
+}
+
+/// Monotonic sequence number of a durable event.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Draw)
+pub struct EventSequence { pub value: u64 }
+
+pub fn EventSequence.new(value: u64) -> EventSequence { EventSequence { value } }
+pub fn EventSequence.get(s: EventSequence) -> u64 { s.value }
+pub fn EventSequence.checked_next(s: EventSequence) -> EventSequence fails { CounterOverflow } {
+    if s.value == std.u64.MAX { fail CounterOverflow {} }
+    EventSequence { value: s.value + 1 }
+}
+
+/// Monotonic sequence number of a runtime lifecycle record.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Draw)
+pub struct RuntimeSequence { pub value: u64 }
+
+pub fn RuntimeSequence.new(value: u64) -> RuntimeSequence { RuntimeSequence { value } }
+pub fn RuntimeSequence.get(s: RuntimeSequence) -> u64 { s.value }
+pub fn RuntimeSequence.checked_next(s: RuntimeSequence) -> RuntimeSequence fails { CounterOverflow } {
+    if s.value == std.u64.MAX { fail CounterOverflow {} }
+    RuntimeSequence { value: s.value + 1 }
+}

@@ -1,0 +1,402 @@
+namespace freemix.network
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct OmtPeerState {
+    pub video: bool
+    pub audio: bool
+    pub metadata: bool
+    pub preview: bool
+    pub tally: OmtTally
+    pub quality: OmtQuality
+}
+
+pub fn OmtPeerState.subscribed(s: OmtPeerState, kind: OmtFrameKind) -> bool {
+    match kind {
+        .Video => s.video,
+        .Audio => s.audio,
+        .Metadata => s.metadata,
+    }
+}
+
+@derive(Eq, Show)
+pub struct OmtSenderPeer {
+    pub id: u64
+    pub state: OmtPeerState,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct OmtFanout {
+    pub recipient_count: u64
+    pub skipped_preview: u64
+}
+
+/// Pure sender session state: peer subscriptions, combined tally, quality,
+/// and fan-out accounting.
+@derive(Eq, Show)
+pub struct OmtSenderState {
+    pub peers: Vec<OmtSenderPeer>
+    pub info: Option<OmtSenderInfo>
+    pub next_id: u64
+}
+
+pub fn OmtSenderState.new() -> OmtSenderState {
+    OmtSenderState { peers: [], info: .None, next_id: 1 }
+}
+
+pub fn OmtSenderState.connect_peer(mut s: OmtSenderState) -> u64 {
+    let id = s.next_id
+    s.next_id = s.next_id.saturating_add(1)
+    s.peers.push(OmtSenderPeer {
+        id,
+        state: OmtPeerState {
+            video: false,
+            audio: false,
+            metadata: false,
+            preview: false,
+            tally: OmtTally { preview: false, program: false },
+            quality: .Default,
+        },
+    })
+    id
+}
+
+pub fn OmtSenderState.disconnect_peer(mut s: OmtSenderState, peer: u64) -> bool {
+    let index: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.peers.len() {
+        if s.peers[i].id == peer { index = .Some(i) }
+        i += 1
+    }
+    let .Some(at) = index else { return false }
+    let keep: Vec<OmtSenderPeer> = []
+    let i2: u64 = 0
+    while i2 < s.peers.len() {
+        if i2 != at { keep.push(s.peers[i2].clone()) }
+        i2 += 1
+    }
+    s.peers = keep
+    true
+}
+
+pub fn OmtSenderState.apply_command(mut s: OmtSenderState, peer: u64, command: OmtCommand) -> bool {
+    let index: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.peers.len() {
+        if s.peers[i].id == peer { index = .Some(i) }
+        i += 1
+    }
+    let .Some(at) = index else { return false }
+    match command {
+        .Subscribe { kind } => {
+            match kind {
+                .Video => s.peers[at].state.video = true,
+                .Audio => s.peers[at].state.audio = true,
+                .Metadata => s.peers[at].state.metadata = true,
+            }
+        }
+        .Preview { enabled } => s.peers[at].state.preview = enabled,
+        .Tally { state } => s.peers[at].state.tally = state,
+        .Quality { value } => s.peers[at].state.quality = value,
+        .Info { info: sender_info } => s.info = .Some(sender_info.clone()),
+        .Metadata { xml: _ } => {}
+    }
+    true
+}
+
+pub fn OmtSenderState.peer_count(s: OmtSenderState) -> u64 { s.peers.len() }
+
+pub fn OmtSenderState.subscribers(s: OmtSenderState, kind: OmtFrameKind) -> u64 {
+    let count: u64 = 0
+    for peer in s.peers {
+        if peer.state.subscribed(kind) { count += 1 }
+    }
+    count
+}
+
+pub fn OmtSenderState.preview_requested(s: OmtSenderState) -> bool {
+    let any = false
+    for peer in s.peers {
+        if peer.state.preview { any = true }
+    }
+    any
+}
+
+pub fn OmtSenderState.tally(s: OmtSenderState) -> OmtTally {
+    let combined = OmtTally { preview: false, program: false }
+    for peer in s.peers {
+        combined = combined.or(peer.state.tally)
+    }
+    combined
+}
+
+pub fn OmtSenderState.quality(s: OmtSenderState) -> OmtQuality {
+    let best = OmtQuality.Default
+    for peer in s.peers {
+        best = best.strongest(peer.state.quality)
+    }
+    best
+}
+
+/// Returns how many receivers would get `frame`, honoring video preview gating.
+pub fn OmtSenderState.fanout(s: OmtSenderState, kind: OmtFrameKind, preview_available: bool) -> OmtFanout {
+    let count: u64 = 0
+    let skipped: u64 = 0
+    for peer in s.peers {
+        if !peer.state.subscribed(kind) { continue }
+        if kind == .Video && peer.state.preview && !preview_available {
+            skipped += 1
+            continue
+        }
+        count += 1
+    }
+    OmtFanout { recipient_count: count, skipped_preview: skipped }
+}
+
+// ---------------------------------------------------------------------------
+// Receiver session state
+
+@derive(Eq, Show)
+pub struct OmtReceiverState {
+    pub subscribed_video: bool
+    pub subscribed_audio: bool
+    pub subscribed_metadata: bool
+    pub preview: bool
+    pub tally: OmtTally
+    pub quality: OmtQuality
+    pub corrupt_frames: u64
+    pub frames_received: u64
+}
+
+pub fn OmtReceiverState.new() -> OmtReceiverState {
+    OmtReceiverState {
+        subscribed_video: false,
+        subscribed_audio: false,
+        subscribed_metadata: false,
+        preview: false,
+        tally: OmtTally { preview: false, program: false },
+        quality: .Default,
+        corrupt_frames: 0,
+        frames_received: 0,
+    }
+}
+
+pub fn OmtReceiverState.subscribe_commands(
+    video: bool,
+    audio: bool,
+    metadata: bool,
+) -> Vec<OmtCommand> {
+    let commands: Vec<OmtCommand> = []
+    if video { commands.push(OmtCommand.Subscribe { kind: .Video }) }
+    if audio { commands.push(OmtCommand.Subscribe { kind: .Audio }) }
+    if metadata { commands.push(OmtCommand.Subscribe { kind: .Metadata }) }
+    commands
+}
+
+pub fn OmtReceiverState.set_subscriptions(
+    mut r: OmtReceiverState,
+    video: bool,
+    audio: bool,
+    metadata: bool,
+) -> Vec<OmtCommand> {
+    r.subscribed_video = video
+    r.subscribed_audio = audio
+    r.subscribed_metadata = metadata
+    OmtReceiverState.subscribe_commands(video, audio, metadata)
+}
+
+pub fn OmtReceiverState.set_preview(mut r: OmtReceiverState, preview: bool) -> OmtCommand {
+    r.preview = preview
+    OmtCommand.Preview { enabled: preview }
+}
+
+pub fn OmtReceiverState.set_tally(mut r: OmtReceiverState, tally: OmtTally) -> OmtCommand {
+    r.tally = tally
+    OmtCommand.Tally { state: tally }
+}
+
+pub fn OmtReceiverState.suggest_quality(mut r: OmtReceiverState, quality: OmtQuality) -> OmtCommand {
+    r.quality = quality
+    OmtCommand.Quality { value: quality }
+}
+
+fn omt_is_corrupt(error: OmtError) -> bool {
+    error is .Codec { .. } || error is .Video { .. } || error is .Audio { .. }
+        || error is .Metadata { .. } || error is .Utf8
+}
+
+/// Decodes one encoded frame, skipping payload-corrupt frames like the source
+/// receiver does. Fatal framing errors are returned.
+pub fn OmtReceiverState.accept_encoded(mut r: OmtReceiverState, bytes: [u8]) -> Option<OmtFrame> fails { OmtError } {
+    let decoded = try { Option.Some(OmtFrame.decode(bytes)?) } catch {
+        OmtError.Codec { .. } => .None,
+        OmtError.Video { .. } => .None,
+        OmtError.Audio { .. } => .None,
+        OmtError.Metadata { .. } => .None,
+        OmtError.Utf8 => .None,
+        _ => ?,
+    }
+    let .Some(frame) = decoded else {
+        r.corrupt_frames = r.corrupt_frames.saturating_add(1)
+        return .None
+    }
+    r.frames_received = r.frames_received.saturating_add(1)
+    .Some(frame)
+}
+
+// ---------------------------------------------------------------------------
+// Source and sink lifecycle state machines
+
+@derive(Eq, Show, std.Json)
+pub enum OmtSourceStatus {
+    Closed
+    Connecting { attempt: u32 }
+    Streaming { sequence: u64 }
+    SignalLost { detail: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum OmtSourcePhase {
+    Video { width: u32, height: u32 },
+    Audio { sample_rate: u32, channels: u64 },
+    Metadata,
+    Skipped,
+}
+
+@derive(Eq, Show)
+pub enum OmtSourceError {
+    InvalidState { operation: str }
+    UnsupportedFormat
+    SignalLost
+    Frame(OmtError)
+}
+
+/// One OMT input source's deterministic lifecycle and frame acceptance.
+@derive(Eq, Show)
+pub struct OmtSourceState {
+    pub status: OmtSourceStatus
+    pub expected_codec: Option<OmtVideoCodec>
+    pub expected_width: u32
+    pub expected_height: u32
+    pub expected_rate_num: u32
+    pub expected_rate_den: u32
+    pub receiver: OmtReceiverState
+    pub sequence: u64
+}
+
+pub fn OmtSourceState.new(
+    codec: OmtVideoCodec,
+    width: u32,
+    height: u32,
+    rate_num: u32,
+    rate_den: u32,
+) -> OmtSourceState {
+    OmtSourceState {
+        status: .Closed,
+        expected_codec: .Some(codec),
+        expected_width: width,
+        expected_height: height,
+        expected_rate_num: rate_num,
+        expected_rate_den: rate_den,
+        receiver: OmtReceiverState.new(),
+        sequence: 0,
+    }
+}
+
+pub fn OmtSourceState.connect(mut s: OmtSourceState) -> () fails { OmtSourceError } {
+    if s.status is .Connecting { fail OmtSourceError.InvalidState { operation: "connect" } }
+    s.status = .Connecting { attempt: 0 }
+}
+
+pub fn OmtSourceState.mark_streaming(mut s: OmtSourceState) -> () fails { OmtSourceError } {
+    if s.status is .Connecting { s.status = .Streaming { sequence: s.sequence } } else {
+        fail OmtSourceError.InvalidState { operation: "mark streaming" }
+    }
+}
+
+pub fn OmtSourceState.mark_signal_lost(mut s: OmtSourceState, detail: str) -> () {
+    s.status = .SignalLost { detail: detail.clone() }
+}
+
+pub fn OmtSourceState.close(mut s: OmtSourceState) -> () {
+    s.status = .Closed
+}
+
+pub fn OmtSourceState.accept_frame(mut s: OmtSourceState, frame: OmtFrame) -> OmtSourcePhase fails { OmtSourceError } {
+    if !(s.status is .Streaming { .. } || s.status is .SignalLost { .. }) {
+        fail OmtSourceError.InvalidState { operation: "receive" }
+    }
+    match frame {
+        .Video(video) => {
+            let codec_mismatch = match s.expected_codec {
+                .Some(c) => c != video.codec,
+                .None => false,
+            }
+            if video.width != s.expected_width || video.height != s.expected_height
+                || codec_mismatch
+                || video.frame_rate_num != s.expected_rate_num
+                || video.frame_rate_den != s.expected_rate_den
+            {
+                fail OmtSourceError.UnsupportedFormat
+            }
+            s.sequence = s.sequence.saturating_add(1)
+            s.status = .Streaming { sequence: s.sequence }
+            .Video { width: video.width, height: video.height }
+        }
+        .Audio(audio) => {
+            s.sequence = s.sequence.saturating_add(1)
+            s.status = .Streaming { sequence: s.sequence }
+            .Audio { sample_rate: audio.sample_rate, channels: audio.channels.len() }
+        }
+        .Metadata(_) => {
+            s.sequence = s.sequence.saturating_add(1)
+            s.status = .Streaming { sequence: s.sequence }
+            .Metadata
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum OmtSinkStatus {
+    Stopped
+    Advertising { port: u16, advertised: Option<str> }
+}
+
+@derive(Eq, Show)
+pub struct OmtSinkState {
+    pub status: OmtSinkStatus
+    pub sender: OmtSenderState
+    pub info: OmtSenderInfo
+    pub hostname: str
+    pub source: str
+}
+
+pub fn OmtSinkState.new(hostname: str, source: str, info: OmtSenderInfo) -> OmtSinkState {
+    OmtSinkState {
+        status: .Stopped,
+        sender: OmtSenderState.new(),
+        info: info.clone(),
+        hostname: hostname.clone(),
+        source: source.clone(),
+    }
+}
+
+pub fn OmtSinkState.connect(mut s: OmtSinkState, port: u16) -> () {
+    let advertised: Option<str> = .None
+    if !s.hostname.is_empty() && OmtAddress.name_is_valid("${s.hostname} (${s.source})") {
+        advertised = .Some("${s.hostname} (${s.source}).${OMT_SERVICE_TYPE}.local.")
+    }
+    s.status = .Advertising { port, advertised }
+    s.sender.info = .Some(s.info.clone())
+}
+
+pub fn OmtSinkState.disconnect(mut s: OmtSinkState) -> () {
+    s.status = .Stopped
+    s.sender = OmtSenderState.new()
+}
+
+pub fn OmtSinkState.advertised_name(s: OmtSinkState) -> Option<str> {
+    match s.status {
+        .Advertising { advertised, .. } => advertised.clone(),
+        .Stopped => .None,
+    }
+}

@@ -1,0 +1,156 @@
+namespace freemix.api
+
+/// Escapes the five XML metacharacters in element text and attribute values.
+pub fn xml_escape(value: str) -> str {
+    let out = std.text.Builder.new()
+    for c: u32 in value.chars() {
+        if c == 38u32 {
+            out.push_str("&amp;")
+        } else if c == 60u32 {
+            out.push_str("&lt;")
+        } else if c == 62u32 {
+            out.push_str("&gt;")
+        } else if c == 39u32 {
+            out.push_str("&apos;")
+        } else if c == 34u32 {
+            out.push_str("&quot;")
+        } else {
+            let _ = out.push_scalar(c)
+        }
+    }
+    out.to_str()
+}
+
+/// Renders a wire input ID in canonical 36-character UUID form.
+/// The current wire ID is a nonzero u64, so the first 16 hex digits are zero.
+pub fn vmix_uuid(id: freemix.protocol.WireInputId) -> str {
+    let out = std.text.Builder.new()
+    for position in 0..32u64 {
+        let nibble = if position < 16u64 {
+            0u8
+        } else {
+            let shift = (31u64 - position) * 4u64
+            ((id.value >> shift) & 15u64).to_u8()
+        }
+        let byte = if nibble < 10u8 { nibble + 48u8 } else { nibble + 87u8 }
+        out.push_byte(byte)
+        if position == 7u64 || position == 11u64 || position == 15u64 || position == 19u64 {
+            out.push_byte(45u8)
+        }
+    }
+    out.to_str()
+}
+
+/// Renders deterministic vMix-shaped XML without an XML declaration.
+pub fn VmixCompatState.xml(this: VmixCompatState) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("<vmix><version>")
+    out.push_str(xml_escape(this.version))
+    out.push_str("</version><inputs>")
+    for index in 0..this.inputs.len() {
+        let input = this.inputs[index]
+        out.push_str("<input key=\"")
+        out.push_str(vmix_uuid(input.id))
+        out.push_str("\" number=\"")
+        out.push_u64(index + 1)
+        out.push_str("\" type=\"")
+        out.push_str(xml_escape(input.kind))
+        out.push_str("\" title=\"")
+        out.push_str(xml_escape(input.title))
+        out.push_str("\">")
+        out.push_str(xml_escape(input.title))
+        for field_index in 0..input.text_fields.len() {
+            let field = input.text_fields[field_index]
+            out.push_str("<text index=\"")
+            out.push_u64(field_index)
+            out.push_str("\" name=\"")
+            out.push_str(xml_escape(field.name))
+            out.push_str("\">")
+            out.push_str(xml_escape(field.value))
+            out.push_str("</text>")
+        }
+        match input.state {
+            .Some(value) => {
+                out.push_str("<state>")
+                out.push_str(xml_escape(value))
+                out.push_str("</state>")
+            }
+            .None => (),
+        }
+        match input.position_ms {
+            .Some(position) => {
+                out.push_str("<position>")
+                out.push_u64(position)
+                out.push_str("</position>")
+            }
+            .None => (),
+        }
+        match input.duration_ms {
+            .Some(duration) => {
+                out.push_str("<duration>")
+                out.push_u64(duration)
+                out.push_str("</duration>")
+            }
+            .None => (),
+        }
+        match input.muted {
+            .Some(muted) => {
+                out.push_str("<muted>")
+                out.push_str(if muted { "True" } else { "False" })
+                out.push_str("</muted>")
+            }
+            .None => (),
+        }
+        match input.volume_percent {
+            .Some(volume) => {
+                out.push_str("<volume>")
+                out.push_u64(volume.to_u64())
+                out.push_str("</volume>")
+            }
+            .None => (),
+        }
+        out.push_str("</input>")
+    }
+    out.push_str("</inputs><overlays>")
+    for index in 0..this.overlays.len() {
+        out.push_str("<overlay number=\"")
+        out.push_u64(index + 1)
+        out.push_str("\">")
+        match this.overlays[index] {
+            .Some(input) => match this.ordinal(input) {
+                .Some(ordinal) => out.push_u64(ordinal),
+                .None => (),
+            },
+            .None => (),
+        }
+        out.push_str("</overlay>")
+    }
+    out.push_str("</overlays><outputs>")
+    for index in 0..this.outputs.len() {
+        out.push_str("<output number=\"")
+        out.push_u64(index + 1)
+        out.push_str("\">")
+        match this.outputs[index] {
+            .Some(input) => match this.ordinal(input) {
+                .Some(ordinal) => out.push_u64(ordinal),
+                .None => (),
+            },
+            .None => (),
+        }
+        out.push_str("</output>")
+    }
+    out.push_str("</outputs><transitions><transition number=\"1\"><effect>")
+    out.push_str(xml_escape(freemix.protocol.TransitionFavoriteEffect.token(this.transition_effect)))
+    out.push_str("</effect><duration_millis>")
+    out.push_u64(this.transition_millis.to_u64())
+    out.push_str("</duration_millis></transition></transitions><preview>")
+    out.push_u64(this.ordinal(this.preview) ?? 0)
+    out.push_str("</preview><active>")
+    out.push_u64(this.ordinal(this.active) ?? 0)
+    out.push_str("</active><recording>")
+    out.push_str(if this.recording { "True" } else { "False" })
+    out.push_str("</recording><streaming>")
+    out.push_str(if this.streaming { "True" } else { "False" })
+    out.push_str("</streaming></vmix>")
+    out.to_str()
+}

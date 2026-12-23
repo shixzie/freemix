@@ -1,0 +1,403 @@
+namespace freemix.codec
+
+/// Lifecycle of a decoder or encoder adapter.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CodecLifecycle {
+    Ready
+    Draining
+    Ended
+    Failed
+}
+
+pub fn CodecLifecycle.can_submit(state: CodecLifecycle) -> bool {
+    state is .Ready
+}
+
+pub fn CodecLifecycle.after_drain(state: CodecLifecycle) -> Option<CodecLifecycle> {
+    match state {
+        .Ready => .Some(.Draining)
+        _ => .None
+    }
+}
+
+pub fn CodecLifecycle.after_flush(state: CodecLifecycle) -> CodecLifecycle {
+    match state {
+        .Failed => .Failed
+        _ => .Ready
+    }
+}
+
+pub fn CodecLifecycle.after_output_drained(state: CodecLifecycle) -> CodecLifecycle {
+    match state {
+        .Draining => .Ended
+        _ => state
+    }
+}
+
+/// Result of submitting input. Backpressure returns the unconsumed input.
+pub enum SubmitStatus<T> {
+    Accepted
+    Backpressure(T)
+}
+
+/// Result of polling output.
+pub enum OutputStatus<T> {
+    Output(T)
+    NeedInput
+    End
+}
+
+/// A request for a random-access output packet.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum KeyframeRequest {
+    NextFrame
+    AtOrAfter(i64)
+}
+
+/// Capability declaration of one decoder.
+@derive(Eq, Show, std.Json)
+pub struct DecoderCapability {
+    pub codec: CodecId
+    pub media_kind: MediaKind
+    pub profiles: Vec<CodecProfile>
+    pub outputs: Vec<DecodedFormat>
+    pub maximum_queue_capacity: QueueCapacity
+    pub supports_reconfiguration: bool
+}
+
+pub fn DecoderCapability.new(
+    codec: CodecId,
+    media_kind: MediaKind,
+    outputs: Vec<DecodedFormat>,
+    maximum_queue_capacity: QueueCapacity,
+) -> DecoderCapability {
+    DecoderCapability {
+        codec: codec.clone(),
+        media_kind: media_kind,
+        profiles: [],
+        outputs: outputs.clone(),
+        maximum_queue_capacity: maximum_queue_capacity,
+        supports_reconfiguration: false,
+    }
+}
+
+pub fn DecoderCapability.with_profiles(move value: DecoderCapability, profiles: Vec<CodecProfile>) -> DecoderCapability {
+    value.profiles = profiles.clone()
+    value
+}
+
+pub fn DecoderCapability.with_reconfiguration(move value: DecoderCapability, supported: bool) -> DecoderCapability {
+    value.supports_reconfiguration = supported
+    value
+}
+
+fn profile_in(profiles: Vec<CodecProfile>, profile: Option<CodecProfile>) -> bool {
+    if profiles.len() == 0 { return true }
+    match profile {
+        .None => false
+        .Some(value) => {
+            let needle = value.as_str()
+            let found: bool = false
+            for candidate in profiles {
+                if candidate.as_str() == needle { found = true }
+            }
+            found
+        }
+    }
+}
+
+pub fn DecoderCapability.supports(caps: DecoderCapability, config: DecoderConfig) -> bool {
+    let input_codec = config.input.codec.as_str()
+    let output_kind: MediaKind = match config.output {
+        .Audio(_) => .Audio
+        .Video(_) => .Video
+    }
+    let output_present: bool = false
+    for candidate in caps.outputs {
+        if candidate == config.output { output_present = true }
+    }
+    caps.codec.as_str() == input_codec
+        && caps.media_kind == config.input.media_kind
+        && output_kind == caps.media_kind
+        && profile_in(caps.profiles, config.input.profile)
+        && output_present
+        && config.queue_capacity.get() <= caps.maximum_queue_capacity.get()
+}
+
+/// Capability declaration of one encoder.
+@derive(Eq, Show, std.Json)
+pub struct EncoderCapability {
+    pub codec: CodecId
+    pub media_kind: MediaKind
+    pub profiles: Vec<CodecProfile>
+    pub inputs: Vec<DecodedFormat>
+    pub maximum_queue_capacity: QueueCapacity
+    pub supports_reconfiguration: bool
+    pub supports_keyframe_requests: bool
+}
+
+pub fn EncoderCapability.new(
+    codec: CodecId,
+    media_kind: MediaKind,
+    inputs: Vec<DecodedFormat>,
+    maximum_queue_capacity: QueueCapacity,
+) -> EncoderCapability {
+    EncoderCapability {
+        codec: codec.clone(),
+        media_kind: media_kind,
+        profiles: [],
+        inputs: inputs.clone(),
+        maximum_queue_capacity: maximum_queue_capacity,
+        supports_reconfiguration: false,
+        supports_keyframe_requests: false,
+    }
+}
+
+pub fn EncoderCapability.with_profiles(move value: EncoderCapability, profiles: Vec<CodecProfile>) -> EncoderCapability {
+    value.profiles = profiles.clone()
+    value
+}
+
+pub fn EncoderCapability.with_reconfiguration(move value: EncoderCapability, supported: bool) -> EncoderCapability {
+    value.supports_reconfiguration = supported
+    value
+}
+
+pub fn EncoderCapability.with_keyframe_requests(move value: EncoderCapability, supported: bool) -> EncoderCapability {
+    value.supports_keyframe_requests = supported
+    value
+}
+
+pub fn EncoderCapability.supports(caps: EncoderCapability, config: EncoderConfig) -> bool {
+    let output_codec = config.output.codec.as_str()
+    let input_kind: MediaKind = match config.input {
+        .Audio(_) => .Audio
+        .Video(_) => .Video
+    }
+    let input_present: bool = false
+    for candidate in caps.inputs {
+        if candidate == config.input { input_present = true }
+    }
+    caps.codec.as_str() == output_codec
+        && caps.media_kind == config.output.media_kind
+        && input_kind == caps.media_kind
+        && profile_in(caps.profiles, config.output.profile)
+        && input_present
+        && config.queue_capacity.get() <= caps.maximum_queue_capacity.get()
+}
+
+/// Health of a codec provider.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CodecHealth {
+    Healthy
+    Degraded
+    Unavailable
+}
+
+pub fn CodecHealth.is_usable(health: CodecHealth) -> bool {
+    !(health is .Unavailable)
+}
+
+/// Capability set of one codec provider.
+@derive(Eq, Show, std.Json)
+pub struct CodecCapabilities {
+    pub provider: str
+    pub version: str
+    pub health: CodecHealth
+    pub decoders: Vec<DecoderCapability>
+    pub encoders: Vec<EncoderCapability>
+}
+
+pub fn CodecCapabilities.new(provider: str, version: str) -> CodecCapabilities {
+    CodecCapabilities {
+        provider: provider.clone(),
+        version: version.clone(),
+        health: .Healthy,
+        decoders: [],
+        encoders: [],
+    }
+}
+
+pub fn CodecCapabilities.with_health(move value: CodecCapabilities, health: CodecHealth) -> CodecCapabilities {
+    value.health = health
+    value
+}
+
+pub fn CodecCapabilities.with_decoder(move value: CodecCapabilities, capability: DecoderCapability) -> CodecCapabilities {
+    value.decoders.push(capability.clone())
+    value
+}
+
+pub fn CodecCapabilities.with_encoder(move value: CodecCapabilities, capability: EncoderCapability) -> CodecCapabilities {
+    value.encoders.push(capability.clone())
+    value
+}
+
+pub fn CodecCapabilities.supports_decoder(caps: CodecCapabilities, config: DecoderConfig) -> bool {
+    if !caps.health.is_usable() { return false }
+    for candidate in caps.decoders {
+        if candidate.supports(config) { return true }
+    }
+    false
+}
+
+pub fn CodecCapabilities.supports_encoder(caps: CodecCapabilities, config: EncoderConfig) -> bool {
+    if !caps.health.is_usable() { return false }
+    for candidate in caps.encoders {
+        if candidate.supports(config) { return true }
+    }
+    false
+}
+
+/// Catalog wrapper that produces typed capability mismatches.
+@derive(Eq, Show, std.Json)
+pub struct CodecCatalog {
+    pub capabilities: CodecCapabilities
+}
+
+pub fn CodecCatalog.new(capabilities: CodecCapabilities) -> CodecCatalog {
+    CodecCatalog { capabilities: capabilities.clone() }
+}
+
+pub fn CodecCatalog.require_decoder(catalog: CodecCatalog, config: DecoderConfig) -> () fails { CodecError } {
+    if !catalog.capabilities.supports_decoder(config) {
+        fail CodecError { kind: .CapabilityMismatch { mismatch: .Codec } }
+    }
+}
+
+pub fn CodecCatalog.require_encoder(catalog: CodecCatalog, config: EncoderConfig) -> () fails { CodecError } {
+    if !catalog.capabilities.supports_encoder(config) {
+        fail CodecError { kind: .CapabilityMismatch { mismatch: .Codec } }
+    }
+}
+
+/// Decoder configuration: encoded input, decoded output, and queue bound.
+@derive(Eq, Show, std.Json)
+pub struct DecoderConfig {
+    pub input: EncodedFormat
+    pub output: DecodedFormat
+    pub queue_capacity: QueueCapacity
+}
+
+pub fn DecoderConfig.new(
+    input: EncodedFormat,
+    output: DecodedFormat,
+    queue_capacity: QueueCapacity,
+) -> DecoderConfig fails { CodecError } {
+    let output_kind: MediaKind = match output {
+        .Audio(_) => .Audio
+        .Video(_) => .Video
+    }
+    if input.media_kind != output_kind {
+        fail CodecError { kind: .CapabilityMismatch { mismatch: .MediaKind } }
+    }
+    DecoderConfig { input: input.clone(), output: output.clone(), queue_capacity: queue_capacity }
+}
+
+/// Encoder configuration: decoded input, encoded output, and queue bound.
+@derive(Eq, Show, std.Json)
+pub struct EncoderConfig {
+    pub input: DecodedFormat
+    pub output: EncodedFormat
+    pub queue_capacity: QueueCapacity
+}
+
+pub fn EncoderConfig.new(
+    input: DecodedFormat,
+    output: EncodedFormat,
+    queue_capacity: QueueCapacity,
+) -> EncoderConfig fails { CodecError } {
+    let input_kind: MediaKind = match input {
+        .Audio(_) => .Audio
+        .Video(_) => .Video
+    }
+    if input_kind != output.media_kind {
+        fail CodecError { kind: .CapabilityMismatch { mismatch: .MediaKind } }
+    }
+    EncoderConfig { input: input.clone(), output: output.clone(), queue_capacity: queue_capacity }
+}
+
+/// Validates a decoded video format against adapter limits.
+pub fn validate_video_format(format: DecodedVideoFormat, limits: VideoLimits) -> DecodedVideoFormat fails { ProbeError } {
+    check_dimension(format.dimensions.width, limits.max_width, .Width)?
+    check_dimension(format.dimensions.height, limits.max_height, .Height)?
+    let bytes = freemix.types.PixelFormat.frame_bytes(format.pixel_format, format.dimensions)
+    if bytes > limits.max_frame_bytes {
+        fail ProbeError.LimitExceeded { kind: .DecodedBytes, actual: bytes, maximum: limits.max_frame_bytes }
+    }
+    format
+}
+
+/// Resource limits for format negotiation and stream validation.
+@derive(Copy, Eq, Show, std.Json)
+pub struct VideoLimits {
+    pub max_width: u64
+    pub max_height: u64
+    pub max_frame_bytes: u64
+}
+
+pub const DEFAULT_VIDEO_LIMITS: VideoLimits = VideoLimits {
+    max_width: 4096,
+    max_height: 2304,
+    max_frame_bytes: 64 * 1024 * 1024,
+}
+
+/// Validates a decoded audio format against a channel/sample-rate bound.
+pub fn validate_audio_format(format: DecodedAudioFormat) -> DecodedAudioFormat fails { FormatError } {
+    let checked = DecodedAudioFormat.new(format.sample_rate, format.channels, format.layout)?
+    checked
+}
+
+/// Lightweight decoder state machine enforcing the source adapter's
+/// lifecycle and backpressure rules over an in-memory queue.
+pub struct CodecDecoderState {
+    pub lifecycle: CodecLifecycle
+    pub capacity: QueueCapacity
+}
+
+pub fn CodecDecoderState.new(capacity: QueueCapacity) -> CodecDecoderState {
+    CodecDecoderState { lifecycle: .Ready, capacity: capacity }
+}
+
+pub fn CodecDecoderState.can_submit(state: CodecDecoderState) -> bool {
+    state.lifecycle is .Ready
+}
+
+pub fn CodecDecoderState.begin_drain(mut state: CodecDecoderState) -> () fails { CodecError } {
+    if !(state.lifecycle is .Ready) {
+        fail CodecError { kind: .InvalidState { state: state.lifecycle, operation: .Drain } }
+    }
+    state.lifecycle = .Draining
+}
+
+pub fn CodecDecoderState.flush(mut state: CodecDecoderState) {
+    state.lifecycle = .Ready
+}
+
+pub fn CodecDecoderState.finish_if_drained(mut state: CodecDecoderState, queue_len: u64) {
+    if (state.lifecycle is .Draining) && queue_len == 0 {
+        state.lifecycle = .Ended
+    }
+}
+
+/// Validates a keyframe request against an encoder capability.
+pub fn validate_keyframe_request(
+    caps: EncoderCapability,
+    lifecycle: CodecLifecycle,
+    request: KeyframeRequest,
+) -> () fails { CodecError } {
+    if !(lifecycle is .Ready) {
+        fail CodecError { kind: .InvalidState { state: lifecycle, operation: .RequestKeyframe } }
+    }
+    if !caps.supports_keyframe_requests {
+        fail CodecError { kind: .CapabilityMismatch { mismatch: .KeyframeRequests } }
+    }
+    match request {
+        .NextFrame => {}
+        .AtOrAfter(pts) => {
+            if pts < 0 {
+                fail CodecError { kind: .TimestampRegression }
+            }
+        }
+    }
+}

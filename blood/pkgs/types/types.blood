@@ -1,0 +1,313 @@
+namespace freemix.types
+
+pub const MAX_INPUT_NAME_BYTES: u64 = 128
+pub const FULL_BASIS_POINTS: u64 = 10_000
+pub const CUE_GAIN_MIN_MILLIDB: i64 = -96_000
+pub const CUE_GAIN_MAX_MILLIDB: i64 = 12_000
+
+pub type Percent = u64 where self <= 100
+pub type BasisPoints = u64 where self <= 10_000
+pub type GainMilliDb = i64 where self >= -96_000 && self <= 12_000
+
+@derive(Eq, Show)
+pub enum Error {
+    InvalidId { value: u64 }
+    InvalidRate { num: u64, den: u64 }
+    InvalidTimecode { reason: str }
+    InvalidDimensions { width: u64, height: u64 }
+    InvalidAudioFormat { reason: str }
+    InvalidName { reason: str }
+    UnknownInput { id: u64 }
+    DuplicateInput { id: u64 }
+    WrongOrderLength { expected: u64, got: u64 }
+    OutOfRange { what: str }
+}
+
+pub fn gcd_u64(a: u64, b: u64) -> u64 {
+    loop (x: u64 = a, y: u64 = b) {
+        if y == 0 { break x }
+        continue(y, x % y)
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct InputId { pub value: u64 }
+pub fn InputId.from_u64(v: u64) -> InputId fails { Error } {
+    if v == 0 { fail Error.InvalidId { value: v } }
+    InputId { value: v }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct OutputId { pub value: u64 }
+pub fn OutputId.from_u64(v: u64) -> OutputId fails { Error } {
+    if v == 0 { fail Error.InvalidId { value: v } }
+    OutputId { value: v }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct BusId { pub value: u64 }
+pub fn BusId.from_u64(v: u64) -> BusId fails { Error } {
+    if v == 0 { fail Error.InvalidId { value: v } }
+    BusId { value: v }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ProjectId { pub value: u64 }
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct SceneId { pub value: u64 }
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct LayerId { pub value: u64 }
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct CueId { pub value: u64 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct FrameRate { pub num: u64, pub den: u64 }
+
+pub const FPS_25: FrameRate = FrameRate { num: 25, den: 1 }
+pub const FPS_30: FrameRate = FrameRate { num: 30, den: 1 }
+pub const FPS_50: FrameRate = FrameRate { num: 50, den: 1 }
+pub const FPS_60: FrameRate = FrameRate { num: 60, den: 1 }
+pub const FPS_2398: FrameRate = FrameRate { num: 24000, den: 1001 }
+pub const FPS_2997: FrameRate = FrameRate { num: 30000, den: 1001 }
+pub const FPS_5994: FrameRate = FrameRate { num: 60000, den: 1001 }
+
+pub fn FrameRate.make(num: u64, den: u64) -> FrameRate fails { Error } {
+    if num == 0 || den == 0 { fail Error.InvalidRate { num, den } }
+    let g = gcd_u64(num, den)
+    FrameRate { num: num / g, den: den / g }
+}
+
+pub fn FrameRate.fps(r: FrameRate) -> f64 { r.num.to_f64() / r.den.to_f64() }
+
+pub fn FrameRate.fps_nominal(r: FrameRate) -> u64 { (r.num + r.den / 2) / r.den }
+
+/// Exact frame presentation timestamp in nanoseconds with no accumulated drift.
+pub fn FrameRate.pts_ns(r: FrameRate, frame: u64) -> i64 {
+    let total = frame * r.den
+    let secs_ns = (total / r.num) * 1_000_000_000
+    let frac_ns = (total % r.num) * 1_000_000_000 / r.num
+    (secs_ns + frac_ns).to_i64()
+}
+
+pub fn FrameRate.frame_ns(r: FrameRate) -> u64 { r.den * 1_000_000_000 / r.num }
+
+pub fn FrameRate.ns_to_frame(r: FrameRate, ns: u64) -> u64 { ns * r.num / (1_000_000_000 * r.den) }
+
+pub fn FrameRate.is_drop_frame(r: FrameRate) -> bool {
+    (r.num == 30_000 && r.den == 1001) || (r.num == 60_000 && r.den == 1001)
+}
+
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub struct MediaTimestamp { pub ns: i64 }
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub struct MediaDuration { pub ns: u64 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Timecode {
+    pub hours: u8,
+    pub minutes: u8,
+    pub seconds: u8,
+    pub frames: u8,
+    pub drop_frame: bool,
+}
+
+/// SMPTE drop-frame label conversion for 29.97 / 59.94 timebases.
+pub fn Timecode.from_frames(frame: u64, rate: FrameRate, drop: bool) -> Timecode fails { Error } {
+    let nominal = rate.fps_nominal()
+    if nominal == 0 || nominal > 240 { fail Error.InvalidTimecode { reason: "unsupported nominal fps" } }
+    let drop_frames: u64 = if rate.num == 60_000 { 4 } else { 2 }
+    let per_ten: u64 = nominal * 600 - drop_frames * 9
+    let per_min: u64 = nominal * 60
+    let n = if drop {
+        let d10 = frame / per_ten
+        let rem = frame % per_ten
+        let extra_min: u64 = if rem < per_min { 0 } else { 1 + (rem - per_min) / (per_min - drop_frames) }
+        frame + drop_frames * (d10 * 9 + extra_min)
+    } else {
+        frame
+    }
+    let secs_total = n / nominal
+    Timecode {
+        hours: (secs_total / 3600 % 24).to_u8(),
+        minutes: (secs_total / 60 % 60).to_u8(),
+        seconds: (secs_total % 60).to_u8(),
+        frames: (n % nominal).to_u8(),
+        drop_frame: drop,
+    }
+}
+
+pub fn Timecode.to_frames(t: Timecode, rate: FrameRate) -> u64 fails { Error } {
+    let nominal = rate.fps_nominal()
+    if t.minutes >= 60 || t.seconds >= 60 || t.frames.to_u64() >= nominal || t.hours >= 24 {
+        fail Error.InvalidTimecode { reason: "component out of range" }
+    }
+    let h = t.hours.to_u64()
+    let m = t.minutes.to_u64()
+    let s = t.seconds.to_u64()
+    let f = t.frames.to_u64()
+    let label = ((h * 60 + m) * 60 + s) * nominal + f
+    if !t.drop_frame { return label }
+    if rate.num != 30_000 && rate.num != 60_000 {
+        fail Error.InvalidTimecode { reason: "drop frame requires 29.97 or 59.94" }
+    }
+    let drop_frames: u64 = if rate.num == 60_000 { 4 } else { 2 }
+    if m % 10 != 0 && s == 0 && f < drop_frames {
+        fail Error.InvalidTimecode { reason: "skipped drop-frame label" }
+    }
+    let total_min = h * 60 + m
+    label - drop_frames * (total_min - total_min / 10)
+}
+
+pub fn Timecode.format(t: Timecode) -> str {
+    let body = std.text.join([pad2(t.hours.to_u64()), pad2(t.minutes.to_u64()), pad2(t.seconds.to_u64())], ":")
+    let mut_body = std.bytes.Bytes.with_capacity(16)
+    mut_body.push_str(body)
+    mut_body.push_byte(if t.drop_frame { ';' } else { ':' })
+    mut_body.push_str(pad2(t.frames.to_u64()))
+    mut_body.to_str() ?? ""
+}
+
+fn pad2(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PixelFormat { Rgba8, Bgra8, Argb8, Gray8, Nv12, I420, P010, Rgba16F, Rgba32F }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ScanMode { Progressive, InterlacedTff, InterlacedBff }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct VideoDimensions { pub width: u64, pub height: u64 }
+
+pub fn VideoDimensions.pixels(d: VideoDimensions) -> u64 { d.width * d.height }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AlphaMode { Straight, Premultiplied }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ColorPrimaries { Rec709, Srgb, DisplayP3, Rec2020, AcesAP1 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TransferFunction { Srgb, Rec709, Gamma22, Gamma24, Linear, Pq, Hlg }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MatrixCoefficients { Bt709, Fcc, Bt470Bg, Smpte170M, Bt2020Ncl }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SignalRange { Limited, Full }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ColorMetadata {
+    pub primaries: ColorPrimaries,
+    pub transfer: TransferFunction,
+    pub matrix: MatrixCoefficients,
+    pub range: SignalRange,
+}
+
+pub const BT709_LIMITED: ColorMetadata = ColorMetadata {
+    primaries: .Rec709,
+    transfer: .Rec709,
+    matrix: .Bt709,
+    range: .Limited,
+}
+
+pub fn PixelFormat.bytes_per_pixel(p: PixelFormat) -> u64 {
+    match p {
+        .Rgba8 | .Bgra8 | .Argb8 => 4
+        .Gray8 => 1
+        .Nv12 | .I420 => 2
+        .P010 => 4
+        .Rgba16F => 8
+        .Rgba32F => 16
+    }
+}
+
+/// Storage bytes for a tightly packed frame; planar 4:2:0 formats use 3/2 luma size.
+pub fn PixelFormat.frame_bytes(p: PixelFormat, d: VideoDimensions) -> u64 {
+    let px = d.pixels()
+    match p {
+        .Nv12 | .I420 => px + px / 2
+        .P010 => px * 3
+        _ => px * p.bytes_per_pixel()
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct VideoFormat {
+    pub dims: VideoDimensions,
+    pub rate: FrameRate,
+    pub pixel: PixelFormat,
+    pub scan: ScanMode,
+    pub color: ColorMetadata,
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SampleFormat { U8, S16, S24, S32, F32, F64 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ChannelLayout { Mono, Stereo, Quad, FiveOne, SevenOne, Custom }
+
+pub fn ChannelLayout.channels(l: ChannelLayout) -> u64 {
+    match l {
+        .Mono => 1
+        .Stereo => 2
+        .Quad => 4
+        .FiveOne => 6
+        .SevenOne => 8
+        .Custom => 0
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct AudioFormat {
+    pub sample_rate: u64,
+    pub channels: u64,
+    pub layout: ChannelLayout,
+    pub sample: SampleFormat,
+}
+
+@derive(Eq, Show)
+pub struct RawVideo {
+    pub data: Vec<u8>,
+    pub format: VideoFormat,
+    pub pts_ns: i64,
+    pub duration_ns: u64,
+    pub keyframe: bool = true,
+}
+
+@derive(Eq, Show)
+pub struct RawAudio {
+    pub samples: Vec<f32>,
+    pub channels: u64,
+    pub sample_rate: u64,
+    pub pts_ns: i64,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum FadeToBlackCurve { Linear, EaseInOut, Smoothstep }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum OutputScaling { Fit, Fill, Stretch, OneToOne }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SceneFlattenMode { PreserveLayers, FlattenComposite, ActiveOnly }
+
+pub fn validate_input_order(current: [InputId], requested: [InputId]) -> () fails { Error } {
+    if requested.is_empty() { fail Error.InvalidName { reason: "empty order" } }
+    if requested.len() != current.len() {
+        fail Error.WrongOrderLength { expected: current.len(), got: requested.len() }
+    }
+    for r in requested {
+        check_occurs(current, r)?
+    }
+}
+
+priv fn check_occurs(current: [InputId], needle: InputId) -> () fails { Error } {
+    let count: u64 = 0
+    for c in current {
+        if c.value == needle.value { count += 1 }
+    }
+    if count == 0 { fail Error.UnknownInput { id: needle.value } }
+    if count > 1 { fail Error.DuplicateInput { id: needle.value } }
+}

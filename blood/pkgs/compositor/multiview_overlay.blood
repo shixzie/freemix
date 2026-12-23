@@ -1,0 +1,585 @@
+namespace freemix.compositor
+
+// ---------------------------------------------------------------------------
+// Deterministic multiview overlays: built-in 5x7 bitmap labels, UMD colour
+// boxes, Program/Preview tally borders, stereo audio meters with peak hold,
+// and a top-right clock (port of multiview_overlay.rs plus peak markers).
+// ---------------------------------------------------------------------------
+
+pub const MAX_MULTIVIEW_LABEL_CHARS: u64 = 64
+pub const MAX_MULTIVIEW_CLOCK_CHARS: u64 = 32
+pub const GLYPH_WIDTH: u64 = 5
+pub const GLYPH_HEIGHT: u64 = 7
+pub const GLYPH_ADVANCE: u64 = 6
+
+pub const OVERLAY_LABEL_BACKGROUND: Rgba8 = Rgba8 { r: 0, g: 0, b: 0, a: 160 }
+pub const OVERLAY_WHITE: Rgba8 = Rgba8 { r: 255, g: 255, b: 255, a: 255 }
+pub const TALLY_PROGRAM_COLOR: Rgba8 = Rgba8 { r: 255, g: 0, b: 0, a: 255 }
+pub const TALLY_PREVIEW_COLOR: Rgba8 = Rgba8 { r: 0, g: 255, b: 0, a: 255 }
+pub const UMD_INPUT_COLOR: Rgba8 = Rgba8 { r: 0, g: 90, b: 200, a: 255 }
+pub const METER_GREEN: Rgba8 = Rgba8 { r: 0, g: 220, b: 0, a: 255 }
+pub const METER_YELLOW: Rgba8 = Rgba8 { r: 240, g: 200, b: 0, a: 255 }
+pub const METER_RED: Rgba8 = Rgba8 { r: 240, g: 40, b: 40, a: 255 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MultiviewTally {
+    Off
+    Program
+    Preview
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MultiviewAudioMeter {
+    pub left: u8 = 0
+    pub right: u8 = 0
+    /// Peak-hold marker level per channel (`0` hides the marker).
+    pub peak_left: u8 = 0
+    pub peak_right: u8 = 0
+}
+
+pub fn MultiviewAudioMeter.silent() -> MultiviewAudioMeter {
+    MultiviewAudioMeter { left: 0, right: 0, peak_left: 0, peak_right: 0 }
+}
+
+pub fn MultiviewAudioMeter.new(left: u8, right: u8) -> MultiviewAudioMeter {
+    MultiviewAudioMeter { left, right, peak_left: left, peak_right: right }
+}
+
+pub fn MultiviewAudioMeter.with_peaks(
+    m: MultiviewAudioMeter,
+    peak_left: u8,
+    peak_right: u8,
+) -> MultiviewAudioMeter {
+    MultiviewAudioMeter { left: m.left, right: m.right, peak_left, peak_right }
+}
+
+/// Overlay data for one rendered multiview frame.
+@derive(Eq, Show)
+pub struct MultiviewOverlayState {
+    pub labels: Map<MultiviewSource, str>
+    pub tally: Map<MultiviewSource, MultiviewTally>
+    pub meters: Map<MultiviewSource, MultiviewAudioMeter>
+    pub clock: Option<str>
+}
+
+pub fn MultiviewOverlayState.new() -> MultiviewOverlayState {
+    MultiviewOverlayState {
+        labels: Map.new(),
+        tally: Map.new(),
+        meters: Map.new(),
+        clock: .None,
+    }
+}
+
+pub fn MultiviewOverlayState.with_label(
+    s: MultiviewOverlayState,
+    source: MultiviewSource,
+    label: str,
+) -> MultiviewOverlayState {
+    let labels = s.labels.clone()
+    let _ = labels.insert(source, label.clone())
+    MultiviewOverlayState {
+        labels,
+        tally: s.tally.clone(),
+        meters: s.meters.clone(),
+        clock: s.clock.clone(),
+    }
+}
+
+pub fn MultiviewOverlayState.with_tally(
+    s: MultiviewOverlayState,
+    source: MultiviewSource,
+    tally: MultiviewTally,
+) -> MultiviewOverlayState {
+    let map = s.tally.clone()
+    let _ = map.insert(source, tally)
+    MultiviewOverlayState {
+        labels: s.labels.clone(),
+        tally: map,
+        meters: s.meters.clone(),
+        clock: s.clock.clone(),
+    }
+}
+
+pub fn MultiviewOverlayState.with_meter(
+    s: MultiviewOverlayState,
+    source: MultiviewSource,
+    meter: MultiviewAudioMeter,
+) -> MultiviewOverlayState {
+    let map = s.meters.clone()
+    let _ = map.insert(source, meter)
+    MultiviewOverlayState {
+        labels: s.labels.clone(),
+        tally: s.tally.clone(),
+        meters: map,
+        clock: s.clock.clone(),
+    }
+}
+
+pub fn MultiviewOverlayState.with_clock(
+    s: MultiviewOverlayState,
+    clock: str,
+) -> MultiviewOverlayState {
+    MultiviewOverlayState {
+        labels: s.labels.clone(),
+        tally: s.tally.clone(),
+        meters: s.meters.clone(),
+        clock: .Some(clock.clone()),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct OverlayRect {
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+}
+
+fn rect_contains(r: OverlayRect, x: u64, y: u64) -> bool {
+    x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height
+}
+
+fn overlay_blend(mut data: [u8], width: u64, r: OverlayRect, x: u64, y: u64, color: Rgba8) {
+    if !rect_contains(r, x, y) || x >= width { return }
+    let offset = (y * width + x) * 4u64
+    let dest = pixel_at(data, offset)
+    let out = source_over(color, dest)
+    set_pixel_at(mut data, offset, out)
+}
+
+fn overlay_fill(
+    mut data: [u8],
+    canvas_width: u64,
+    canvas_height: u64,
+    clip: OverlayRect,
+    x: u64,
+    y: u64,
+    width: u64,
+    height: u64,
+    color: Rgba8,
+) {
+    let left = if x > clip.x { x } else { clip.x }
+    let top = if y > clip.y { y } else { clip.y }
+    let right_raw = x + width
+    let clip_right = clip.x + clip.width
+    let right = if right_raw < clip_right { right_raw } else { clip_right }
+    let right2 = if right < canvas_width { right } else { canvas_width }
+    let bottom_raw = y + height
+    let clip_bottom = clip.y + clip.height
+    let bottom = if bottom_raw < clip_bottom { bottom_raw } else { clip_bottom }
+    let bottom2 = if bottom < canvas_height { bottom } else { canvas_height }
+    let row = top
+    while row < bottom2 {
+        let column = left
+        while column < right2 {
+            overlay_blend(mut data, canvas_width, clip, column, row, color)
+            column += 1u64
+        }
+        row += 1u64
+    }
+}
+
+fn text_width(text: str, limit: u64) -> u64 {
+    let count = if text.len() < limit { text.len() } else { limit }
+    if count == 0u64 { 0u64 } else { count * GLYPH_ADVANCE - 1u64 }
+}
+
+fn draw_text(
+    mut data: [u8],
+    canvas_width: u64,
+    canvas_height: u64,
+    clip: OverlayRect,
+    x: u64,
+    y: u64,
+    text: str,
+    limit: u64,
+    foreground: Rgba8,
+    background: Option<Rgba8>,
+) {
+    let width = text_width(text, limit)
+    if width == 0u64 { return }
+    match background {
+        .Some(bg) => overlay_fill(
+            mut data,
+            canvas_width,
+            canvas_height,
+            clip,
+            if x >= 2u64 { x - 2u64 } else { 0u64 },
+            if y >= 2u64 { y - 2u64 } else { 0u64 },
+            width + 4u64,
+            GLYPH_HEIGHT + 4u64,
+            bg,
+        ),
+        .None => ()
+    }
+    let count = if text.len() < limit { text.len() } else { limit }
+    let index: u64 = 0u64
+    while index < count {
+        let ch = text.byte(index)
+        let origin_x = x + index * GLYPH_ADVANCE
+        let rows = glyph_rows(ch)
+        let row_index: u64 = 0u64
+        while row_index < 7u64 {
+            let bits = rows[row_index]
+            let column: u64 = 0u64
+            while column < GLYPH_WIDTH {
+                let mask = 1u8 << (GLYPH_WIDTH - 1u64 - column).to_u8()
+                if (bits & mask) != 0u8 {
+                    overlay_blend(
+                        mut data,
+                        canvas_width,
+                        clip,
+                        origin_x + column,
+                        y + row_index,
+                        foreground,
+                    )
+                }
+                column += 1u64
+            }
+            row_index += 1u64
+        }
+        index += 1u64
+    }
+}
+
+fn draw_label(
+    mut data: [u8],
+    canvas_width: u64,
+    canvas_height: u64,
+    cell: GridCell,
+    clip: OverlayRect,
+    label: str,
+    umd_color: Rgba8,
+) {
+    let x = if cell.width > 8u64 { cell.x + 4u64 } else { cell.x }
+    let y = if cell.height > 8u64 { cell.y + 4u64 } else { cell.y }
+    let has_box = cell.width >= 16u64 && cell.height >= 12u64
+    if has_box {
+        // UMD colour box (red Program / green Preview / blue input) left of text.
+        let width = text_width(label, MAX_MULTIVIEW_LABEL_CHARS)
+        overlay_fill(
+            mut data,
+            canvas_width,
+            canvas_height,
+            clip,
+            if x >= 2u64 { x - 2u64 } else { 0u64 },
+            if y >= 2u64 { y - 2u64 } else { 0u64 },
+            width + 18u64,
+            GLYPH_HEIGHT + 4u64,
+            OVERLAY_LABEL_BACKGROUND,
+        )
+        overlay_fill(mut data, canvas_width, canvas_height, clip, x, y, 7u64, 7u64, umd_color)
+        draw_text(
+            mut data,
+            canvas_width,
+            canvas_height,
+            clip,
+            x + 10u64,
+            y,
+            label,
+            MAX_MULTIVIEW_LABEL_CHARS,
+            OVERLAY_WHITE,
+            .None,
+        )
+    } else {
+        draw_text(
+            mut data,
+            canvas_width,
+            canvas_height,
+            clip,
+            x,
+            y,
+            label,
+            MAX_MULTIVIEW_LABEL_CHARS,
+            OVERLAY_WHITE,
+            .Some(OVERLAY_LABEL_BACKGROUND),
+        )
+    }
+}
+
+fn draw_tally(
+    mut data: [u8],
+    canvas_width: u64,
+    canvas_height: u64,
+    clip: OverlayRect,
+    tally: MultiviewTally,
+) {
+    let color = match tally {
+        .Off => return,
+        .Program => TALLY_PROGRAM_COLOR,
+        .Preview => TALLY_PREVIEW_COLOR,
+    }
+    let thickness = if clip.width >= 4u64 && clip.height >= 4u64 { 2u64 } else { 1u64 }
+    let right = clip.x + clip.width
+    let bottom = clip.y + clip.height
+    let th = if thickness < clip.height { thickness } else { clip.height }
+    let tw = if thickness < clip.width { thickness } else { clip.width }
+    overlay_fill(mut data, canvas_width, canvas_height, clip, clip.x, clip.y, clip.width, th, color)
+    overlay_fill(mut data, canvas_width, canvas_height, clip, clip.x, bottom - th, clip.width, th, color)
+    overlay_fill(mut data, canvas_width, canvas_height, clip, clip.x, clip.y, tw, clip.height, color)
+    overlay_fill(mut data, canvas_width, canvas_height, clip, right - tw, clip.y, tw, clip.height, color)
+}
+
+fn draw_meter(
+    mut data: [u8],
+    canvas_width: u64,
+    canvas_height: u64,
+    cell: GridCell,
+    clip: OverlayRect,
+    meter: MultiviewAudioMeter,
+) {
+    let available_raw = if cell.height > 8u64 { cell.height - 8u64 } else { 0u64 }
+    let available = if available_raw < 48u64 { available_raw } else { 48u64 }
+    if available < 4u64 || cell.width < 12u64 { return }
+    let top = cell.y + 4u64
+    let bars_x = cell.x + cell.width - 11u64
+    let bottom_margin_raw = if cell.height >= 4u64 { cell.y + cell.height - 4u64 } else { cell.y }
+    let top_plus = top + available
+    let bottom = if bottom_margin_raw < top_plus { bottom_margin_raw } else { top_plus }
+    if bottom <= top { return }
+    let height = bottom - top
+    if height < 4u64 { return }
+    let levels: [u8; 2] = [meter.left, meter.right]
+    let peaks: [u8; 2] = [meter.peak_left, meter.peak_right]
+    let channel: u64 = 0u64
+    while channel < 2u64 {
+        let x = bars_x + channel * 4u64
+        overlay_fill(mut data, canvas_width, canvas_height, clip, x, top, 3u64, height, OVERLAY_LABEL_BACKGROUND)
+        let filled = levels[channel].to_u64() * height / 255u64
+        let row: u64 = 0u64
+        while row < filled {
+            let y = bottom - row - 1u64
+            let color = if row * 100u64 < height * 70u64 {
+                METER_GREEN
+            } else if row * 100u64 < height * 88u64 {
+                METER_YELLOW
+            } else {
+                METER_RED
+            }
+            overlay_blend(mut data, canvas_width, clip, x, y, color)
+            overlay_blend(mut data, canvas_width, clip, x + 1u64, y, color)
+            overlay_blend(mut data, canvas_width, clip, x + 2u64, y, color)
+            row += 1u64
+        }
+        let peak_level = if peaks[channel] > levels[channel] { peaks[channel] } else { levels[channel] }
+        if peaks[channel] > 0u8 {
+            let peak_row = peak_level.to_u64() * height / 255u64
+            let peak_row_c = if peak_row >= height { height - 1u64 } else { peak_row }
+            let py = bottom - peak_row_c - 1u64
+            overlay_blend(mut data, canvas_width, clip, x, py, OVERLAY_WHITE)
+            overlay_blend(mut data, canvas_width, clip, x + 1u64, py, OVERLAY_WHITE)
+            overlay_blend(mut data, canvas_width, clip, x + 2u64, py, OVERLAY_WHITE)
+        }
+        channel += 1u64
+    }
+}
+
+fn draw_clock(
+    mut data: [u8],
+    canvas_width: u64,
+    canvas_height: u64,
+    clock: str,
+) {
+    let width = text_width(clock, MAX_MULTIVIEW_CLOCK_CHARS)
+    if width == 0u64 { return }
+    let x = if canvas_width >= width + 8u64 { canvas_width - width - 8u64 } else { 0u64 }
+    let y = if canvas_height > 8u64 { 4u64 } else { 0u64 }
+    let canvas_rect = OverlayRect { x: 0, y: 0, width: canvas_width, height: canvas_height }
+    draw_text(
+        mut data,
+        canvas_width,
+        canvas_height,
+        canvas_rect,
+        x,
+        y,
+        clock,
+        MAX_MULTIVIEW_CLOCK_CHARS,
+        OVERLAY_WHITE,
+        .Some(OVERLAY_LABEL_BACKGROUND),
+    )
+}
+
+fn overlay_label_for(state: MultiviewOverlayState, source: MultiviewSource) -> Option<str> {
+    match state.labels.lookup(source) {
+        .Some(label) => {
+            if label.len() == 0u64 { .None } else { .Some(label) }
+        }
+        .None => .Some(source.default_label())
+    }
+}
+
+fn meter_sources_contains(sources: Vec<MultiviewSource>, source: MultiviewSource) -> bool {
+    for s in sources {
+        if s == source { return true }
+    }
+    false
+}
+
+/// Draws all enabled multiview overlays onto a composed frame in place.
+pub fn draw_multiview_overlays(
+    plan: MultiviewPlan,
+    state: MultiviewOverlayState,
+    mut data: [u8],
+) {
+    let width = plan.width
+    let height = plan.height
+    let overlays = plan.overlays
+    for i in 0..plan.cells.len() {
+        let cell = plan.cells[i].cell
+        let source = plan.cells[i].source
+        let clip = OverlayRect { x: cell.x, y: cell.y, width: cell.width, height: cell.height }
+        let tally: MultiviewTally = match state.tally.lookup(source) {
+            .Some(t) => t,
+            .None => MultiviewTally.Off,
+        }
+        if overlays.labels {
+            match overlay_label_for(state, source) {
+                .Some(label) => {
+                    let umd_color = match tally {
+                        .Program => TALLY_PROGRAM_COLOR,
+                        .Preview => TALLY_PREVIEW_COLOR,
+                        .Off => UMD_INPUT_COLOR,
+                    }
+                    draw_label(mut data, width, height, cell, clip, label, umd_color)
+                }
+                .None => ()
+            }
+        }
+        if overlays.meters && meter_sources_contains(plan.audio_meters, source) {
+            let meter = match state.meters.lookup(source) {
+                .Some(m) => m,
+                .None => MultiviewAudioMeter.silent(),
+            }
+            draw_meter(mut data, width, height, cell, clip, meter)
+        }
+        if overlays.tally {
+            draw_tally(mut data, width, height, clip, tally)
+        }
+    }
+    if overlays.clocks {
+        match state.clock {
+            .Some(clock) => if clock.len() > 0u64 { draw_clock(mut data, width, height, clock) },
+            .None => ()
+        }
+    }
+}
+
+/// Renders one multiview frame: fits each cell's input frame (cell order),
+/// composes over black, then draws enabled overlays.
+pub fn render_multiview_frame(
+    plan: MultiviewPlan,
+    frames: Vec<freemix.types.RawVideo>,
+    state: MultiviewOverlayState,
+) -> freemix.types.RawVideo fails { MultiviewError } {
+    let scene = try {
+        SceneSpec.new(plan.width, plan.height, Rgba8.new(0, 0, 0, 255))?
+    } catch {
+        _ => { fail MultiviewError.RenderFailed }
+    }
+    let scene_mut = scene
+    for i in 0..plan.cells.len() {
+        if i >= frames.len() {
+            fail MultiviewError.MissingFrame { source: plan.cells[i].source }
+        }
+        let frame = frames[i]
+        if frame.format.pixel != .Rgba8 {
+            fail MultiviewError.RenderFailed
+        }
+        let cell = plan.cells[i].cell
+        let placement = try {
+            place_source(
+                frame.format.dims.width,
+                frame.format.dims.height,
+                .None,
+                CanvasRect { x: cell.x, y: cell.y, width: cell.width, height: cell.height },
+                .Deg0,
+                .Fit,
+            )?
+        } catch {
+            _ => { fail MultiviewError.RenderFailed }
+        }
+        let layer = placement.layer(i, i.to_i64())
+        scene_mut.push_layer(layer)
+    }
+    let compiled = try {
+        compile_scene(scene_mut, .Program, .OperatorOnly)?
+    } catch {
+        _ => { fail MultiviewError.RenderFailed }
+    }
+    let render_plan = compiled.0
+    let out = try {
+        compose_cpu(render_plan, frames)?
+    } catch {
+        _ => { fail MultiviewError.RenderFailed }
+    }
+    draw_multiview_overlays(plan, state, mut out.data)
+    out
+}
+
+/// Built-in uppercase 5x7 glyph rows; lowercase maps to uppercase, space is
+/// blank, and unknown characters draw as `?`.
+fn glyph_rows(character: u8) -> [u8; 7] {
+    let ch = character
+    if ch >= 'a' && ch <= 'z' { ch = ch - 32u8 }
+    match ch {
+        'A' => [0b01110u8, 0b10001u8, 0b10001u8, 0b11111u8, 0b10001u8, 0b10001u8, 0b10001u8],
+        'B' => [0b11110u8, 0b10001u8, 0b10001u8, 0b11110u8, 0b10001u8, 0b10001u8, 0b11110u8],
+        'C' => [0b01110u8, 0b10001u8, 0b10000u8, 0b10000u8, 0b10000u8, 0b10001u8, 0b01110u8],
+        'D' => [0b11100u8, 0b10010u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b10010u8, 0b11100u8],
+        'E' => [0b11111u8, 0b10000u8, 0b10000u8, 0b11110u8, 0b10000u8, 0b10000u8, 0b11111u8],
+        'F' => [0b11111u8, 0b10000u8, 0b10000u8, 0b11110u8, 0b10000u8, 0b10000u8, 0b10000u8],
+        'G' => [0b01110u8, 0b10001u8, 0b10000u8, 0b10111u8, 0b10001u8, 0b10001u8, 0b01110u8],
+        'H' => [0b10001u8, 0b10001u8, 0b10001u8, 0b11111u8, 0b10001u8, 0b10001u8, 0b10001u8],
+        'I' => [0b01110u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b01110u8],
+        'J' => [0b00111u8, 0b00010u8, 0b00010u8, 0b00010u8, 0b00010u8, 0b10010u8, 0b01100u8],
+        'K' => [0b10001u8, 0b10010u8, 0b10100u8, 0b11000u8, 0b10100u8, 0b10010u8, 0b10001u8],
+        'L' => [0b10000u8, 0b10000u8, 0b10000u8, 0b10000u8, 0b10000u8, 0b10000u8, 0b11111u8],
+        'M' => [0b10001u8, 0b11011u8, 0b10101u8, 0b10101u8, 0b10001u8, 0b10001u8, 0b10001u8],
+        'N' => [0b10001u8, 0b11001u8, 0b10101u8, 0b10011u8, 0b10001u8, 0b10001u8, 0b10001u8],
+        'O' => [0b01110u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b01110u8],
+        'P' => [0b11110u8, 0b10001u8, 0b10001u8, 0b11110u8, 0b10000u8, 0b10000u8, 0b10000u8],
+        'Q' => [0b01110u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b10101u8, 0b10010u8, 0b01101u8],
+        'R' => [0b11110u8, 0b10001u8, 0b10001u8, 0b11110u8, 0b10100u8, 0b10010u8, 0b10001u8],
+        'S' => [0b01111u8, 0b10000u8, 0b10000u8, 0b01110u8, 0b00001u8, 0b00001u8, 0b11110u8],
+        'T' => [0b11111u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8],
+        'U' => [0b10001u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b01110u8],
+        'V' => [0b10001u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b01010u8, 0b00100u8],
+        'W' => [0b10001u8, 0b10001u8, 0b10001u8, 0b10101u8, 0b10101u8, 0b10101u8, 0b01010u8],
+        'X' => [0b10001u8, 0b10001u8, 0b01010u8, 0b00100u8, 0b01010u8, 0b10001u8, 0b10001u8],
+        'Y' => [0b10001u8, 0b10001u8, 0b01010u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8],
+        'Z' => [0b11111u8, 0b00001u8, 0b00010u8, 0b00100u8, 0b01000u8, 0b10000u8, 0b11111u8],
+        '0' => [0b01110u8, 0b10001u8, 0b10011u8, 0b10101u8, 0b11001u8, 0b10001u8, 0b01110u8],
+        '1' => [0b00100u8, 0b01100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b01110u8],
+        '2' => [0b01110u8, 0b10001u8, 0b00001u8, 0b00010u8, 0b00100u8, 0b01000u8, 0b11111u8],
+        '3' => [0b11110u8, 0b00001u8, 0b00001u8, 0b01110u8, 0b00001u8, 0b00001u8, 0b11110u8],
+        '4' => [0b00010u8, 0b00110u8, 0b01010u8, 0b10010u8, 0b11111u8, 0b00010u8, 0b00010u8],
+        '5' => [0b11111u8, 0b10000u8, 0b10000u8, 0b11110u8, 0b00001u8, 0b00001u8, 0b11110u8],
+        '6' => [0b00110u8, 0b01000u8, 0b10000u8, 0b11110u8, 0b10001u8, 0b10001u8, 0b01110u8],
+        '7' => [0b11111u8, 0b00001u8, 0b00010u8, 0b00100u8, 0b01000u8, 0b01000u8, 0b01000u8],
+        '8' => [0b01110u8, 0b10001u8, 0b10001u8, 0b01110u8, 0b10001u8, 0b10001u8, 0b01110u8],
+        '9' => [0b01110u8, 0b10001u8, 0b10001u8, 0b01111u8, 0b00001u8, 0b00010u8, 0b01100u8],
+        ':' => [0b00000u8, 0b00100u8, 0b00100u8, 0b00000u8, 0b00100u8, 0b00100u8, 0b00000u8],
+        '.' => [0b00000u8, 0b00000u8, 0b00000u8, 0b00000u8, 0b00000u8, 0b00100u8, 0b00100u8],
+        '-' => [0b00000u8, 0b00000u8, 0b00000u8, 0b11111u8, 0b00000u8, 0b00000u8, 0b00000u8],
+        '_' => [0b00000u8, 0b00000u8, 0b00000u8, 0b00000u8, 0b00000u8, 0b00000u8, 0b11111u8],
+        '/' => [0b00001u8, 0b00010u8, 0b00010u8, 0b00100u8, 0b01000u8, 0b01000u8, 0b10000u8],
+        '+' => [0b00000u8, 0b00100u8, 0b00100u8, 0b11111u8, 0b00100u8, 0b00100u8, 0b00000u8],
+        '%' => [0b11001u8, 0b11001u8, 0b00010u8, 0b00100u8, 0b01000u8, 0b10011u8, 0b10011u8],
+        '(' => [0b00010u8, 0b00100u8, 0b01000u8, 0b01000u8, 0b01000u8, 0b00100u8, 0b00010u8],
+        ')' => [0b01000u8, 0b00100u8, 0b00010u8, 0b00010u8, 0b00010u8, 0b00100u8, 0b01000u8],
+        '[' => [0b01110u8, 0b01000u8, 0b01000u8, 0b01000u8, 0b01000u8, 0b01000u8, 0b01110u8],
+        ']' => [0b01110u8, 0b00010u8, 0b00010u8, 0b00010u8, 0b00010u8, 0b00010u8, 0b01110u8],
+        '#' => [0b01010u8, 0b01010u8, 0b11111u8, 0b01010u8, 0b11111u8, 0b01010u8, 0b01010u8],
+        '=' => [0b00000u8, 0b00000u8, 0b11111u8, 0b00000u8, 0b11111u8, 0b00000u8, 0b00000u8],
+        '*' => [0b00000u8, 0b10101u8, 0b01110u8, 0b11111u8, 0b01110u8, 0b10101u8, 0b00000u8],
+        ',' => [0b00000u8, 0b00000u8, 0b00000u8, 0b00000u8, 0b00100u8, 0b00100u8, 0b01000u8],
+        '\'' => [0b00100u8, 0b00100u8, 0b00000u8, 0b00000u8, 0b00000u8, 0b00000u8, 0b00000u8],
+        '<' => [0b00010u8, 0b00100u8, 0b01000u8, 0b10000u8, 0b01000u8, 0b00100u8, 0b00010u8],
+        '>' => [0b01000u8, 0b00100u8, 0b00010u8, 0b00001u8, 0b00010u8, 0b00100u8, 0b01000u8],
+        '&' => [0b01100u8, 0b10010u8, 0b10100u8, 0b01000u8, 0b10101u8, 0b10010u8, 0b01101u8],
+        '!' => [0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00000u8, 0b00100u8],
+        ' ' => [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        _ => [0b01110u8, 0b10001u8, 0b00001u8, 0b00010u8, 0b00100u8, 0b00000u8, 0b00100u8],
+    }
+}

@@ -1,0 +1,287 @@
+/// Persisted project clock definitions and validation (SW-013 shape).
+namespace freemix.clock
+
+/// Maximum clocks one project may define.
+pub const MAX_PROJECT_CLOCKS: u64 = 256
+/// Maximum clock name length in bytes.
+pub const MAX_PROJECT_CLOCK_NAME_LEN: u64 = 64
+/// Maximum POSIX time-zone text length in bytes.
+pub const MAX_PROJECT_CLOCK_ZONE_LEN: u64 = 256
+/// Largest clock value: 100,000 hours, matching production clocks.
+pub const MAX_PROJECT_CLOCK_NANOS: i64 = 359_999_999_999_999_999
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ProjectClockDirection {
+    CountUp
+    CountDown
+}
+
+pub fn ProjectClockDirection.token(d: ProjectClockDirection) -> str {
+    match d {
+        .CountUp => "count_up"
+        .CountDown => "count_down"
+    }
+}
+
+pub fn ProjectClockDirection.from_token(token: str) -> Option<ProjectClockDirection> {
+    if token == "count_up" {
+        Option.Some(ProjectClockDirection.CountUp)
+    } else if token == "count_down" {
+        Option.Some(ProjectClockDirection.CountDown)
+    } else {
+        Option.None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ProjectClockOverrun {
+    StopAtTarget
+    Continue
+}
+
+pub fn ProjectClockOverrun.token(o: ProjectClockOverrun) -> str {
+    match o {
+        .StopAtTarget => "stop_at_target"
+        .Continue => "continue"
+    }
+}
+
+pub fn ProjectClockOverrun.from_token(token: str) -> Option<ProjectClockOverrun> {
+    if token == "stop_at_target" {
+        Option.Some(ProjectClockOverrun.StopAtTarget)
+    } else if token == "continue" {
+        Option.Some(ProjectClockOverrun.Continue)
+    } else {
+        Option.None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ProjectSessionKind {
+    Stream
+    Recording
+    Replay
+    MultiCorder
+    External
+}
+
+pub fn ProjectSessionKind.token(k: ProjectSessionKind) -> str {
+    match k {
+        .Stream => "stream"
+        .Recording => "recording"
+        .Replay => "replay"
+        .MultiCorder => "multicorder"
+        .External => "external"
+    }
+}
+
+pub fn ProjectSessionKind.from_token(token: str) -> Option<ProjectSessionKind> {
+    if token == "stream" { Option.Some(ProjectSessionKind.Stream) }
+    else if token == "recording" { Option.Some(ProjectSessionKind.Recording) }
+    else if token == "replay" { Option.Some(ProjectSessionKind.Replay) }
+    else if token == "multicorder" { Option.Some(ProjectSessionKind.MultiCorder) }
+    else if token == "external" { Option.Some(ProjectSessionKind.External) }
+    else { Option.None }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ProjectDurationFormat {
+    HoursMinutesSeconds
+    MinutesSeconds
+    Seconds
+    HoursMinutesSecondsTenths
+    MinutesSecondsTenths
+    HoursMinutesSecondsMillis
+    HoursMinutesSecondsFrames { numerator: u32, denominator: u32 }
+    HoursMinutesSecondsDropFrame { numerator: u32, denominator: u32 }
+    Compact
+}
+
+pub fn ProjectDurationFormat.token(f: ProjectDurationFormat) -> str {
+    match f {
+        .HoursMinutesSeconds => "hours_minutes_seconds"
+        .MinutesSeconds => "minutes_seconds"
+        .Seconds => "seconds"
+        .HoursMinutesSecondsTenths => "hours_minutes_seconds_tenths"
+        .MinutesSecondsTenths => "minutes_seconds_tenths"
+        .HoursMinutesSecondsMillis => "hours_minutes_seconds_millis"
+        .HoursMinutesSecondsFrames { .. } => "hours_minutes_seconds_frames"
+        .HoursMinutesSecondsDropFrame { .. } => "hours_minutes_seconds_drop_frame"
+        .Compact => "compact"
+    }
+}
+
+pub fn ProjectDurationFormat.from_token(token: str) -> Option<ProjectDurationFormat> {
+    if token == "hours_minutes_seconds" { Option.Some(ProjectDurationFormat.HoursMinutesSeconds) }
+    else if token == "minutes_seconds" { Option.Some(ProjectDurationFormat.MinutesSeconds) }
+    else if token == "seconds" { Option.Some(ProjectDurationFormat.Seconds) }
+    else if token == "hours_minutes_seconds_tenths" { Option.Some(ProjectDurationFormat.HoursMinutesSecondsTenths) }
+    else if token == "minutes_seconds_tenths" { Option.Some(ProjectDurationFormat.MinutesSecondsTenths) }
+    else if token == "hours_minutes_seconds_millis" { Option.Some(ProjectDurationFormat.HoursMinutesSecondsMillis) }
+    else if token == "compact" { Option.Some(ProjectDurationFormat.Compact) }
+    else { Option.None }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ProjectTimeFormat {
+    Hours24
+    Hours24Minutes
+    Hours12
+    Hours12Minutes
+    Date
+    Rfc3339
+}
+
+pub fn ProjectTimeFormat.token(f: ProjectTimeFormat) -> str {
+    match f {
+        .Hours24 => "hours_24"
+        .Hours24Minutes => "hours_24_minutes"
+        .Hours12 => "hours_12"
+        .Hours12Minutes => "hours_12_minutes"
+        .Date => "date"
+        .Rfc3339 => "rfc3339"
+    }
+}
+
+pub fn ProjectTimeFormat.from_token(token: str) -> Option<ProjectTimeFormat> {
+    if token == "hours_24" { Option.Some(ProjectTimeFormat.Hours24) }
+    else if token == "hours_24_minutes" { Option.Some(ProjectTimeFormat.Hours24Minutes) }
+    else if token == "hours_12" { Option.Some(ProjectTimeFormat.Hours12) }
+    else if token == "hours_12_minutes" { Option.Some(ProjectTimeFormat.Hours12Minutes) }
+    else if token == "date" { Option.Some(ProjectTimeFormat.Date) }
+    else if token == "rfc3339" { Option.Some(ProjectTimeFormat.Rfc3339) }
+    else { Option.None }
+}
+
+/// What a project clock shows.
+@derive(Eq, Show, std.Json)
+pub enum ProjectClockKind {
+    Timer {
+        direction: ProjectClockDirection
+        preset_nanos: i64
+        limit_nanos: Option<i64>
+        overrun: ProjectClockOverrun
+        format: ProjectDurationFormat
+    }
+    TimeOfDay { zone: str, format: ProjectTimeFormat }
+    MediaRemaining { input: Option<u64>, format: ProjectDurationFormat }
+    Session { kind: ProjectSessionKind, format: ProjectDurationFormat }
+}
+
+/// A named clock a project defines.
+@derive(Eq, Show, std.Json)
+pub struct ProjectClock {
+    pub name: str
+    pub kind: ProjectClockKind
+}
+
+@derive(Eq, Show)
+pub enum ProjectClockError {
+    TooMany { count: u64, maximum: u64 }
+    InvalidName { name: str }
+    DuplicateName { name: str }
+    EmptyZone { name: str }
+    ZoneTooLong { name: str }
+    ValueOutOfRange { name: str }
+    InvalidLimit { name: str }
+    InvalidFrameRate { name: str }
+}
+
+priv fn valid_project_clock_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_PROJECT_CLOCK_NAME_LEN {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn check_project_value(name: str, nanos: i64) -> () fails { ProjectClockError } {
+    if nanos < 0 || nanos > MAX_PROJECT_CLOCK_NANOS {
+        fail ProjectClockError.ValueOutOfRange { name: name.clone() }
+    }
+    ()
+}
+
+priv fn validate_project_format(name: str, format: ProjectDurationFormat) -> () fails { ProjectClockError } {
+    match format {
+        .HoursMinutesSecondsFrames { numerator, denominator } => {
+            if numerator == 0 || denominator == 0 {
+                fail ProjectClockError.InvalidFrameRate { name: name.clone() }
+            }
+        }
+        .HoursMinutesSecondsDropFrame { numerator, denominator } => {
+            let ok = (numerator == 30_000 || numerator == 60_000) && denominator == 1_001
+            if !ok {
+                fail ProjectClockError.InvalidFrameRate { name: name.clone() }
+            }
+        }
+        _ => {}
+    }
+    ()
+}
+
+priv fn validate_project_clock_kind(name: str, kind: ProjectClockKind) -> () fails { ProjectClockError } {
+    match kind {
+        .Timer { direction, preset_nanos, limit_nanos, overrun: _, format } => {
+            check_project_value(name, preset_nanos)?
+            match direction {
+                .CountDown => {
+                    if limit_nanos is .Some(_) {
+                        fail ProjectClockError.InvalidLimit { name: name.clone() }
+                    }
+                }
+                .CountUp => {
+                    if limit_nanos is .Some(limit) {
+                        check_project_value(name, limit)?
+                        if limit < preset_nanos {
+                            fail ProjectClockError.InvalidLimit { name: name.clone() }
+                        }
+                    }
+                }
+            }
+            validate_project_format(name, format)?
+        }
+        .TimeOfDay { zone, format: _ } => {
+            if zone.is_empty() {
+                fail ProjectClockError.EmptyZone { name: name.clone() }
+            }
+            if zone.len() > MAX_PROJECT_CLOCK_ZONE_LEN {
+                fail ProjectClockError.ZoneTooLong { name: name.clone() }
+            }
+        }
+        .MediaRemaining { input: _, format } => validate_project_format(name, format)?
+        .Session { kind: _, format } => validate_project_format(name, format)?
+    }
+    ()
+}
+
+/// Validates a project clock list: bounds, names, values, and formats.
+pub fn validate_project_clocks(clocks: Vec<ProjectClock>) -> () fails { ProjectClockError } {
+    if clocks.len() > MAX_PROJECT_CLOCKS {
+        fail ProjectClockError.TooMany { count: clocks.len(), maximum: MAX_PROJECT_CLOCKS }
+    }
+    let index: u64 = 0
+    while index < clocks.len() {
+        let name = clocks[index].name.clone()
+        if !valid_project_clock_name(name) {
+            fail ProjectClockError.InvalidName { name }
+        }
+        let prev: u64 = 0
+        while prev < index {
+            if clocks[prev].name == name {
+                fail ProjectClockError.DuplicateName { name }
+            }
+            prev += 1
+        }
+        validate_project_clock_kind(name, clocks[index].kind)?
+        index += 1
+    }
+    ()
+}

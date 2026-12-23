@@ -1,0 +1,1199 @@
+namespace freemix.command
+
+// ---------------------------------------------------------------------------
+// verify.Model: durable command machine driven through the real CommandState.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ModelState {
+    pub value: i32,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ModelEvent {
+    Changed(i32),
+    Audited,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ModelSet {
+    pub value: i32,
+}
+
+impl Mutation<ModelState, ModelEvent, i32> for ModelSet {
+    fn apply(move mutation: ModelSet, mut state: ModelState, mut events: Vec<ModelEvent>) -> Result<i32, Rejection> {
+        state.value = mutation.value
+        events.push(ModelEvent.Changed(mutation.value))
+        events.push(ModelEvent.Audited)
+        .Ok(mutation.value)
+    }
+}
+
+priv fn model_set_prepare(state: ModelState, value: i32) -> Result<ModelSet, Rejection> {
+    if state.value == value {
+        .Err(Rejection.new(RejectionCode.Conflict, "value is already current"))
+    } else {
+        .Ok(ModelSet { value })
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CmdSlotKind {
+    Accepted(i32),
+    Deadline,
+    RevisionConflict,
+    ValueRejected,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct CmdSlot {
+    pub kind: CmdSlotKind,
+    pub revision: u64,
+    pub current: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct CmdModelState {
+    pub value: i32,
+    pub revision: u64,
+    pub event_sequence: u64,
+    pub slot0: Option<CmdSlot>,
+    pub slot1: Option<CmdSlot>,
+    pub broken: bool,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Draw)
+priv struct CmdAct {
+    pub key: u8,
+    pub value: i32,
+    pub stale_expectation: bool,
+    pub expired_deadline: bool,
+}
+
+@derive(Copy)
+priv struct CmdModel {}
+
+priv fn cmd_slot_key(key: u8) -> str {
+    if key == 0 { "k0" } else { "k1" }
+}
+
+priv fn cmd_slot_receipt(key: u8, slot: CmdSlot) -> CommandReceipt<i32> {
+    let command_id = CommandId.new("cmd-${cmd_slot_key(key)}")
+    match slot.kind {
+        .Accepted(value) => CommandReceipt.Accepted {
+            command_id,
+            acceptance: AcceptedReceipt {
+                revision: Revision.new(slot.revision),
+                result: value,
+            },
+        }
+        .Deadline => CommandReceipt.Rejected {
+            command_id,
+            rejection: RejectedReceipt {
+                rejection: Rejection.new(RejectionCode.DeadlineExceeded, "command deadline exceeded")
+                    .with_reason(RefusalReason.DeadlineExceeded),
+                current_revision: Revision.new(slot.current),
+            },
+        }
+        .RevisionConflict => CommandReceipt.Rejected {
+            command_id,
+            rejection: RejectedReceipt {
+                rejection: Rejection.new(
+                    RejectionCode.RevisionConflict,
+                    "expected revision does not match current revision",
+                )
+                    .retryable(true)
+                    .with_reason(RefusalReason.RevisionConflict { current: slot.current }),
+                current_revision: Revision.new(slot.current),
+            },
+        }
+        .ValueRejected => CommandReceipt.Rejected {
+            command_id,
+            rejection: RejectedReceipt {
+                rejection: Rejection.new(RejectionCode.Conflict, "value is already current"),
+                current_revision: Revision.new(slot.current),
+            },
+        },
+    }
+}
+
+priv fn cmd_slot_receipts(s: CmdModelState) -> Vec<(IdempotencyKey, CommandReceipt<i32>)> {
+    let out: Vec<(IdempotencyKey, CommandReceipt<i32>)> = []
+    match s.slot0 {
+        .Some(slot) => out.push((IdempotencyKey.new("k0"), cmd_slot_receipt(0, slot))),
+        .None => ()
+    }
+    match s.slot1 {
+        .Some(slot) => out.push((IdempotencyKey.new("k1"), cmd_slot_receipt(1, slot))),
+        .None => ()
+    }
+    out
+}
+
+priv fn cmd_model_step(s: CmdModelState, a: CmdAct) -> CmdModelState {
+    let receipts = cmd_slot_receipts(s)
+    let commands: CommandState<ModelState, i32> = CommandState.restore_with_receipts(
+        ModelState { value: s.value },
+        StateEpoch.new(7),
+        Revision.new(s.revision),
+        EventSequence.new(s.event_sequence),
+        move receipts,
+    )
+    let key_text = cmd_slot_key(a.key)
+    let expected_revision = if a.stale_expectation {
+        Revision.new(s.revision + 1)
+    } else {
+        Revision.new(s.revision)
+    }
+    let base_env: CommandEnvelope<i32> = CommandEnvelope.new(
+        CommandId.new("cmd-$key_text"),
+        IdempotencyKey.new(key_text.clone()),
+        a.value,
+    ).expecting(expected_revision)
+    let env = if a.expired_deadline {
+        base_env.with_deadline(Deadline.from_millis(10))
+    } else {
+        base_env
+    }
+    let now: u64 = if a.expired_deadline { 11 } else { 0 }
+    let outcome: ApplyOutcome<i32, ModelEvent> =
+        commands.apply(env, now, { state, value => model_set_prepare(state, value) })
+
+    let prior = if a.key == 0 { s.slot0 } else { s.slot1 }
+    let broken = s.broken
+    let next_slot0 = s.slot0
+    let next_slot1 = s.slot1
+
+    if commands.revision().value < s.revision {
+        broken = true
+    }
+
+    match prior {
+        .Some(slot) => {
+            let prior_receipt = cmd_slot_receipt(a.key, slot)
+            if !outcome.replayed { broken = true }
+            if outcome.receipt != prior_receipt { broken = true }
+            if outcome.events.len() != 0 { broken = true }
+            if commands.revision().value != s.revision { broken = true }
+            if commands.state().value != s.value { broken = true }
+            if commands.event_sequence().value != s.event_sequence { broken = true }
+        }
+        .None => {
+            if outcome.replayed { broken = true }
+            if a.expired_deadline || a.stale_expectation || s.value == a.value {
+                let expected_kind = if a.expired_deadline {
+                    CmdSlotKind.Deadline
+                } else if a.stale_expectation {
+                    CmdSlotKind.RevisionConflict
+                } else {
+                    CmdSlotKind.ValueRejected
+                }
+                let expected_slot = CmdSlot {
+                    kind: expected_kind,
+                    revision: s.revision,
+                    current: s.revision,
+                }
+                let expected_receipt = cmd_slot_receipt(a.key, expected_slot)
+                if outcome.receipt != expected_receipt { broken = true }
+                if outcome.events.len() != 0 { broken = true }
+                if commands.revision().value != s.revision { broken = true }
+                if commands.state().value != s.value { broken = true }
+                if commands.event_sequence().value != s.event_sequence { broken = true }
+                if a.key == 0 { next_slot0 = .Some(expected_slot) } else { next_slot1 = .Some(expected_slot) }
+            } else {
+                let new_revision = s.revision + 1
+                let new_sequence = s.event_sequence + 2
+                let expected_slot = CmdSlot {
+                    kind: CmdSlotKind.Accepted(a.value),
+                    revision: new_revision,
+                    current: s.revision,
+                }
+                let expected_receipt = cmd_slot_receipt(a.key, expected_slot)
+                if outcome.receipt != expected_receipt { broken = true }
+                if outcome.events.len() == 2 {
+                    if outcome.events[0].sequence.value != s.event_sequence + 1 { broken = true }
+                    if outcome.events[1].sequence.value != s.event_sequence + 2 { broken = true }
+                    if outcome.events[0].revision.value != new_revision { broken = true }
+                    if outcome.events[1].revision.value != new_revision { broken = true }
+                    if outcome.events[0].state_epoch.value != 7 { broken = true }
+                    if outcome.events[0].payload != ModelEvent.Changed(a.value) { broken = true }
+                    if outcome.events[1].payload != ModelEvent.Audited { broken = true }
+                } else {
+                    broken = true
+                }
+                if commands.revision().value != new_revision { broken = true }
+                if commands.state().value != a.value { broken = true }
+                if commands.event_sequence().value != new_sequence { broken = true }
+                if a.key == 0 { next_slot0 = .Some(expected_slot) } else { next_slot1 = .Some(expected_slot) }
+            }
+        }
+    }
+
+    CmdModelState {
+        value: commands.state().value,
+        revision: commands.revision().value,
+        event_sequence: commands.event_sequence().value,
+        slot0: next_slot0,
+        slot1: next_slot1,
+        broken,
+    }
+}
+
+impl verify.Model<CmdModelState, CmdAct> for CmdModel {
+    fn init(m: Self, mut out: Vec<CmdModelState>) {
+        out.push(CmdModelState {
+            value: 0,
+            revision: 0,
+            event_sequence: 0,
+            slot0: .None,
+            slot1: .None,
+            broken: false,
+        })
+    }
+
+    fn actions(m: Self, s: CmdModelState, mut out: Vec<CmdAct>) {
+        for key in 0..2u64 {
+            for value in 0..2u64 {
+                for stale in 0..2u64 {
+                    for expired in 0..2u64 {
+                        out.push(CmdAct {
+                            key: key.to_u8(),
+                            value: value.to_i32(),
+                            stale_expectation: stale == 1,
+                            expired_deadline: expired == 1,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, s: CmdModelState, a: CmdAct) -> Option<CmdModelState> {
+        .Some(cmd_model_step(s, a))
+    }
+
+    fn check(m: Self, s: CmdModelState, mut broken: Vec<verify.FailureId>) {
+        if s.broken {
+            broken.push(verify.FailureId.in_suite(
+                "command-machine",
+                "history",
+                verify.FailureKind.Custom("receipt-or-refusal-invariant"),
+            ))
+        }
+        if s.event_sequence != s.revision * 2 {
+            broken.push(verify.FailureId.in_suite(
+                "command-machine",
+                "sequence",
+                verify.FailureKind.Custom("two-events-per-accepted-revision"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<CmdAct> for CmdModel {
+    fn action_name(m: Self, a: CmdAct) -> str {
+        let expectation = if a.stale_expectation { "stale" } else { "current" }
+        let deadline = if a.expired_deadline { "expired" } else { "fresh" }
+        "submit-key${a.key}-value${a.value}-$expectation-$deadline"
+    }
+}
+
+test "model: command machine keeps receipts idempotent and refusals non-mutating" {
+    let spec = verify.spec<CmdModel, CmdModelState, CmdAct>(CmdModel {})
+    let report = spec.try_explore(.{ name: "command-machine", max_states: .Some(200_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+// ---------------------------------------------------------------------------
+// verify.Model: transactional batch atomicity.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show, std.Draw)
+priv enum TxCommand {
+    Set(i32),
+    Fail(i32),
+    Quiet(i32),
+}
+
+@derive(Copy, Eq, Show)
+priv struct TxMutation {
+    pub command: TxCommand,
+}
+
+impl Mutation<ModelState, ModelEvent, i32> for TxMutation {
+    fn apply(move mutation: TxMutation, mut state: ModelState, mut events: Vec<ModelEvent>) -> Result<i32, Rejection> {
+        match mutation.command {
+            .Set(value) => {
+                state.value = value
+                events.push(ModelEvent.Changed(value))
+                events.push(ModelEvent.Audited)
+                .Ok(value)
+            }
+            .Fail(value) => {
+                state.value = value
+                events.push(ModelEvent.Changed(value))
+                .Err(Rejection.new(RejectionCode.Conflict, "transaction command failed"))
+            }
+            .Quiet(value) => {
+                state.value = value
+                .Ok(value)
+            }
+        }
+    }
+}
+
+priv fn tx_model_prepare(state: ModelState, command: TxCommand) -> Result<TxMutation, Rejection> {
+    .Ok(TxMutation { command: command.clone() })
+}
+
+@derive(Copy, Eq, Hash, Show, std.Draw)
+priv enum TxMode {
+    SetSet,
+    SetFail,
+    QuietQuiet,
+    SetQuiet,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TxSlotKind {
+    Accepted { v1: i32, v2: i32 },
+    RejectedConflict,
+    RejectedDeadline,
+    RejectedRevisionConflict,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TxSlot {
+    pub kind: TxSlotKind,
+    pub revision: u64,
+    pub current: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TxModelState {
+    pub value: i32,
+    pub revision: u64,
+    pub event_sequence: u64,
+    pub slot: Option<TxSlot>,
+    pub broken: bool,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Draw)
+priv struct TxAct {
+    pub mode: TxMode,
+    pub v1: i32,
+    pub v2: i32,
+    pub stale_expectation: bool,
+    pub expired_deadline: bool,
+}
+
+@derive(Copy)
+priv struct TxModel {}
+
+priv fn tx_slot_receipt(slot: TxSlot) -> CommandReceipt<Vec<i32>> {
+    let command_id = CommandId.new("tx")
+    match slot.kind {
+        .Accepted { v1, v2 } => {
+            let results: Vec<i32> = []
+            results.push(v1)
+            results.push(v2)
+            CommandReceipt.Accepted {
+                command_id,
+                acceptance: AcceptedReceipt {
+                    revision: Revision.new(slot.revision),
+                    result: results,
+                },
+            }
+        }
+        .RejectedConflict => CommandReceipt.Rejected {
+            command_id,
+            rejection: RejectedReceipt {
+                rejection: Rejection.new(RejectionCode.Conflict, "transaction command failed"),
+                current_revision: Revision.new(slot.current),
+            },
+        },
+        .RejectedDeadline => CommandReceipt.Rejected {
+            command_id,
+            rejection: RejectedReceipt {
+                rejection: Rejection.new(RejectionCode.DeadlineExceeded, "command deadline exceeded")
+                    .with_reason(RefusalReason.DeadlineExceeded),
+                current_revision: Revision.new(slot.current),
+            },
+        },
+        .RejectedRevisionConflict => CommandReceipt.Rejected {
+            command_id,
+            rejection: RejectedReceipt {
+                rejection: Rejection.new(
+                    RejectionCode.RevisionConflict,
+                    "expected revision does not match current revision",
+                )
+                    .retryable(true)
+                    .with_reason(RefusalReason.RevisionConflict { current: slot.current }),
+                current_revision: Revision.new(slot.current),
+            },
+        },
+    }
+}
+
+priv fn tx_model_commands(mode: TxMode, v1: i32, v2: i32) -> Vec<TxCommand> {
+    let cmds: Vec<TxCommand> = []
+    match mode {
+        .SetSet => {
+            cmds.push(TxCommand.Set(v1))
+            cmds.push(TxCommand.Set(v2))
+        }
+        .SetFail => {
+            cmds.push(TxCommand.Set(v1))
+            cmds.push(TxCommand.Fail(v2))
+        }
+        .QuietQuiet => {
+            cmds.push(TxCommand.Quiet(v1))
+            cmds.push(TxCommand.Quiet(v2))
+        }
+        .SetQuiet => {
+            cmds.push(TxCommand.Set(v1))
+            cmds.push(TxCommand.Quiet(v2))
+        }
+    }
+    cmds
+}
+
+priv fn tx_model_expected_events(mode: TxMode) -> u64 {
+    match mode {
+        .SetSet => 4,
+        .SetFail => 0,
+        .QuietQuiet => 0,
+        .SetQuiet => 2,
+    }
+}
+
+priv fn tx_model_step(s: TxModelState, a: TxAct) -> TxModelState {
+    let receipts: Vec<(IdempotencyKey, CommandReceipt<Vec<i32>>)> = []
+    match s.slot {
+        .Some(slot) => receipts.push((IdempotencyKey.new("tx"), tx_slot_receipt(slot))),
+        .None => ()
+    }
+    let commands: CommandState<ModelState, Vec<i32>> = CommandState.restore_with_receipts(
+        ModelState { value: s.value },
+        StateEpoch.new(5),
+        Revision.new(s.revision),
+        EventSequence.new(s.event_sequence),
+        move receipts,
+    )
+    let expected_revision = if a.stale_expectation {
+        Revision.new(s.revision + 1)
+    } else {
+        Revision.new(s.revision)
+    }
+    let cmds = tx_model_commands(a.mode, a.v1, a.v2)
+    let tx = Transaction { commands: cmds }
+    let base_env: CommandEnvelope<Transaction<TxCommand>> = CommandEnvelope.new(
+        CommandId.new("tx"),
+        IdempotencyKey.new("tx"),
+        move tx,
+    ).expecting(expected_revision)
+    let env = if a.expired_deadline {
+        base_env.with_deadline(Deadline.from_millis(10))
+    } else {
+        base_env
+    }
+    let now: u64 = if a.expired_deadline { 11 } else { 0 }
+    let outcome: PrepareOutcome<ModelState, Vec<i32>, ModelEvent> =
+        commands.prepare_transaction(env, now, { state, command => tx_model_prepare(state, command) })
+    let broken = s.broken
+    let next_slot = s.slot
+    let next_value = s.value
+    let next_revision = s.revision
+    let next_sequence = s.event_sequence
+    match s.slot {
+        .Some(slot) => {
+            let prior_receipt = tx_slot_receipt(slot)
+            match outcome.replayed() {
+                .Some(applied) => {
+                    if !applied.replayed { broken = true }
+                    if applied.receipt != prior_receipt { broken = true }
+                    if applied.events.len() != 0 { broken = true }
+                    if commands.revision().value != s.revision { broken = true }
+                    if commands.state().value != s.value { broken = true }
+                    if commands.event_sequence().value != s.event_sequence { broken = true }
+                }
+                .None => broken = true,
+            }
+        }
+        .None => {
+            match outcome {
+                .Replayed { .. } => broken = true,
+                .Prepared { prepared } => {
+                    match (try commands.commit(prepared)) {
+                        .Ok(applied) => {
+                            if applied.replayed { broken = true }
+                            if a.expired_deadline || a.stale_expectation {
+                                let rejected_kind = if a.expired_deadline {
+                                    TxSlotKind.RejectedDeadline
+                                } else if a.stale_expectation {
+                                    TxSlotKind.RejectedRevisionConflict
+                                } else {
+                                    TxSlotKind.RejectedConflict
+                                }
+                                let expected_slot = TxSlot {
+                                    kind: rejected_kind,
+                                    revision: s.revision,
+                                    current: s.revision,
+                                }
+                                let expected_receipt = tx_slot_receipt(expected_slot)
+                                if applied.receipt != expected_receipt { broken = true }
+                                if applied.events.len() != 0 { broken = true }
+                                if commands.state().value != s.value { broken = true }
+                                if commands.revision().value != s.revision { broken = true }
+                                if commands.event_sequence().value != s.event_sequence { broken = true }
+                                next_slot = .Some(expected_slot)
+                            } else if a.mode == .SetFail {
+                                let expected_slot = TxSlot {
+                                    kind: .RejectedConflict,
+                                    revision: s.revision,
+                                    current: s.revision,
+                                }
+                                let expected_receipt = tx_slot_receipt(expected_slot)
+                                if applied.receipt != expected_receipt { broken = true }
+                                if applied.events.len() != 0 { broken = true }
+                                if commands.state().value != s.value { broken = true }
+                                if commands.revision().value != s.revision { broken = true }
+                                if commands.event_sequence().value != s.event_sequence { broken = true }
+                                next_slot = .Some(expected_slot)
+                            } else {
+                                let new_revision = s.revision + 1
+                                let event_count = tx_model_expected_events(a.mode)
+                                let new_sequence = s.event_sequence + event_count
+                                let expected_slot = TxSlot {
+                                    kind: .Accepted { v1: a.v1, v2: a.v2 },
+                                    revision: new_revision,
+                                    current: s.revision,
+                                }
+                                let expected_receipt = tx_slot_receipt(expected_slot)
+                                if applied.receipt != expected_receipt { broken = true }
+                                if commands.state().value != a.v2 { broken = true }
+                                if commands.revision().value != new_revision { broken = true }
+                                if commands.event_sequence().value != new_sequence { broken = true }
+                                if applied.events.len() != event_count { broken = true }
+                                if commands.event_sequence().value != s.event_sequence + applied.events.len() { broken = true }
+                                next_slot = .Some(expected_slot)
+                                next_value = commands.state().value
+                                next_revision = commands.revision().value
+                                next_sequence = commands.event_sequence().value
+                            }
+                        }
+                        .Err(_) => broken = true,
+                    }
+                }
+            }
+        }
+    }
+    TxModelState {
+        value: next_value,
+        revision: next_revision,
+        event_sequence: next_sequence,
+        slot: next_slot,
+        broken,
+    }
+}
+
+impl verify.Model<TxModelState, TxAct> for TxModel {
+    fn init(m: Self, mut out: Vec<TxModelState>) {
+        out.push(TxModelState {
+            value: 0,
+            revision: 0,
+            event_sequence: 0,
+            slot: .None,
+            broken: false,
+        })
+    }
+
+    fn actions(m: Self, s: TxModelState, mut out: Vec<TxAct>) {
+        let modes: Vec<TxMode> = [TxMode.SetSet, TxMode.SetFail, TxMode.QuietQuiet, TxMode.SetQuiet].to_vec()
+        for mode in modes {
+            for v1 in 0..2u64 {
+                for v2 in 0..2u64 {
+                    for stale in 0..2u64 {
+                        for expired in 0..2u64 {
+                            out.push(TxAct {
+                                mode: mode.clone(),
+                                v1: v1.to_i32(),
+                                v2: v2.to_i32(),
+                                stale_expectation: stale == 1,
+                                expired_deadline: expired == 1,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, s: TxModelState, a: TxAct) -> Option<TxModelState> {
+        .Some(tx_model_step(s, a))
+    }
+
+    fn check(m: Self, s: TxModelState, mut broken: Vec<verify.FailureId>) {
+        if s.broken {
+            broken.push(verify.FailureId.in_suite(
+                "transaction-machine",
+                "atomicity",
+                verify.FailureKind.Custom("all-or-nothing-invariant"),
+            ))
+        }
+    }
+}
+
+priv fn tx_mode_name(mode: TxMode) -> str {
+    match mode {
+        .SetSet => "set-set"
+        .SetFail => "set-fail"
+        .QuietQuiet => "quiet-quiet"
+        .SetQuiet => "set-quiet"
+    }
+}
+
+impl verify.Named<TxAct> for TxModel {
+    fn action_name(m: Self, a: TxAct) -> str {
+        let expectation = if a.stale_expectation { "stale" } else { "current" }
+        let deadline = if a.expired_deadline { "expired" } else { "fresh" }
+        "tx-${tx_mode_name(a.mode)}-v1-${a.v1}-v2-${a.v2}-$expectation-$deadline"
+    }
+}
+
+test "model: transactions commit atomically or roll back completely" {
+    let spec = verify.spec<TxModel, TxModelState, TxAct>(TxModel {})
+    let report = spec.try_explore(.{ name: "transaction-machine", max_states: .Some(200_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+// ---------------------------------------------------------------------------
+// verify.Model: lifecycle realization terminal safety and domain scheduling.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Draw)
+priv enum LifeDomain {
+    Video,
+    Audio,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Draw)
+priv enum LifeFail {
+    Lost,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct LifeModelState {
+    pub phase: LifecyclePhase,
+    pub sequence: u64,
+    pub records: u64,
+    pub scheduled_mask: u8,
+    pub realized_mask: u8,
+    pub video_gen: u64,
+    pub audio_gen: u64,
+    pub broken: bool,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Draw)
+priv enum LifeAct {
+    BeginPreparing,
+    Schedule { video_count: u8, audio_count: u8 },
+    RealizeVideo { generation: u64 },
+    RealizeAudio { generation: u64 },
+    Fail,
+    Supersede { by_revision: u64 },
+}
+
+@derive(Copy)
+priv struct LifeModel {}
+
+priv fn life_rebuild(s: LifeModelState) -> Lifecycle<LifeDomain, LifeFail> {
+    let scheduled: Vec<LifeDomain> = []
+    if (s.scheduled_mask & 1) != 0 { scheduled.push(LifeDomain.Video) }
+    if (s.scheduled_mask & 2) != 0 { scheduled.push(LifeDomain.Audio) }
+    let realized: Map<LifeDomain, RuntimeGeneration> = Map.new<LifeDomain, RuntimeGeneration>()
+    if s.video_gen != 0 { realized.insert(LifeDomain.Video, RuntimeGeneration.new(s.video_gen)) }
+    if s.audio_gen != 0 { realized.insert(LifeDomain.Audio, RuntimeGeneration.new(s.audio_gen)) }
+    let records: Vec<LifecycleRecord<LifeDomain, LifeFail>> = []
+    for i in 0..s.records {
+        records.push(LifecycleRecord {
+            revision: Revision.new(3),
+            sequence: RuntimeSequence.new(i + 1),
+            event: LifecycleEvent.Accepted,
+        })
+    }
+    Lifecycle {
+        revision: Revision.new(3),
+        phase: s.phase,
+        sequence: RuntimeSequence.new(s.sequence),
+        scheduled,
+        realized,
+        records,
+    }
+}
+
+priv fn life_model_unchanged(
+    lc: Lifecycle<LifeDomain, LifeFail>,
+    phase: LifecyclePhase,
+    sequence: RuntimeSequence,
+    records: u64,
+    scheduled_mask: u8,
+    realized_mask: u8,
+    video_gen: u64,
+    audio_gen: u64,
+) -> bool {
+    if lc.phase != phase { return false }
+    if lc.sequence.value != sequence.value { return false }
+    if lc.records.len() != records { return false }
+    let video_scheduled: u8 = if lc.scheduled.contains(LifeDomain.Video) { 1 } else { 0 }
+    let audio_scheduled: u8 = if lc.scheduled.contains(LifeDomain.Audio) { 2 } else { 0 }
+    let new_mask: u8 = video_scheduled + audio_scheduled
+    if new_mask != scheduled_mask { return false }
+    let vg = match lc.realized.lookup(LifeDomain.Video) { .Some(g) => g.value, .None => 0 }
+    let ag = match lc.realized.lookup(LifeDomain.Audio) { .Some(g) => g.value, .None => 0 }
+    if vg != video_gen || ag != audio_gen { return false }
+    let vg_set: u8 = if vg != 0 { 1 } else { 0 }
+    let ag_set: u8 = if ag != 0 { 2 } else { 0 }
+    let new_realized_mask: u8 = vg_set + ag_set
+    new_realized_mask == realized_mask
+}
+
+priv fn life_model_step(s: LifeModelState, a: LifeAct) -> LifeModelState {
+    let lc = life_rebuild(s)
+    let before_phase = lc.phase
+    let before_sequence = lc.sequence
+    let before_records = lc.records.len()
+    let before_scheduled_mask = s.scheduled_mask
+    let before_realized_mask = s.realized_mask
+    let before_video_gen = s.video_gen
+    let before_audio_gen = s.audio_gen
+    let broken = s.broken
+    let expected_ok = match a {
+        .BeginPreparing => s.phase == .Accepted,
+        .Schedule { video_count, audio_count } => {
+            s.phase == .Preparing && video_count + audio_count > 0 && video_count <= 1 && audio_count <= 1
+        }
+        .RealizeVideo { .. } => {
+            s.phase == .Scheduled && (s.scheduled_mask & 1) != 0 && (s.realized_mask & 1) == 0
+        }
+        .RealizeAudio { .. } => {
+            s.phase == .Scheduled && (s.scheduled_mask & 2) != 0 && (s.realized_mask & 2) == 0
+        }
+        .Fail => s.phase == .Accepted || s.phase == .Preparing || s.phase == .Scheduled,
+        .Supersede { by_revision } => {
+            (s.phase == .Accepted || s.phase == .Preparing || s.phase == .Scheduled) && by_revision > 3
+        }
+    }
+    match a {
+        .BeginPreparing => {
+            let res = try lc.begin_preparing()
+            if res.is_ok() != expected_ok { broken = true }
+            match res {
+                .Ok(_) => {
+                    if lc.phase != .Preparing { broken = true }
+                }
+                .Err(err) => {
+                    if s.phase != .Accepted {
+                        match err {
+                            .InvalidTransition { from, to } => {
+                                if from != s.phase || to != .Preparing { broken = true }
+                            }
+                            _ => broken = true,
+                        }
+                    } else {
+                        broken = true
+                    }
+                }
+            }
+        }
+        .Schedule { video_count, audio_count } => {
+            let domains: Vec<ScheduledDomain<LifeDomain>> = []
+            for i in 0..video_count.to_u64() { domains.push(ScheduledDomain.new(LifeDomain.Video, i + 1)) }
+            for i in 0..audio_count.to_u64() { domains.push(ScheduledDomain.new(LifeDomain.Audio, i + 100)) }
+            let res = try lc.schedule(move domains)
+            if res.is_ok() != expected_ok { broken = true }
+            match res {
+                .Ok(_) => {
+                    if lc.phase != .Scheduled { broken = true }
+                }
+                .Err(err) => {
+                    if s.phase != .Preparing {
+                        match err {
+                            .InvalidTransition { from, to } => {
+                                if from != s.phase || to != .Scheduled { broken = true }
+                            }
+                            _ => broken = true,
+                        }
+                    } else if video_count + audio_count == 0 {
+                        match err { .EmptySchedule => (), _ => broken = true }
+                    } else {
+                        match err { .DuplicateDomain => (), _ => broken = true }
+                    }
+                }
+            }
+        }
+        .RealizeVideo { generation } => {
+            let res = try lc.realize(LifeDomain.Video, RuntimeGeneration.new(generation))
+            if res.is_ok() != expected_ok { broken = true }
+            match res {
+                .Ok(_) => ()
+                .Err(err) => {
+                    if s.phase != .Scheduled {
+                        match err {
+                            .InvalidTransition { from, to } => {
+                                if from != s.phase || to != .Realized { broken = true }
+                            }
+                            _ => broken = true,
+                        }
+                    } else if (s.scheduled_mask & 1) == 0 {
+                        match err { .UnknownDomain => (), _ => broken = true }
+                    } else {
+                        match err { .DomainAlreadyRealized => (), _ => broken = true }
+                    }
+                }
+            }
+        }
+        .RealizeAudio { generation } => {
+            let res = try lc.realize(LifeDomain.Audio, RuntimeGeneration.new(generation))
+            if res.is_ok() != expected_ok { broken = true }
+            match res {
+                .Ok(_) => ()
+                .Err(err) => {
+                    if s.phase != .Scheduled {
+                        match err {
+                            .InvalidTransition { from, to } => {
+                                if from != s.phase || to != .Realized { broken = true }
+                            }
+                            _ => broken = true,
+                        }
+                    } else if (s.scheduled_mask & 2) == 0 {
+                        match err { .UnknownDomain => (), _ => broken = true }
+                    } else {
+                        match err { .DomainAlreadyRealized => (), _ => broken = true }
+                    }
+                }
+            }
+        }
+        .Fail => {
+            let res = try lc.fail(LifeFail.Lost, FailureDisposition.RolledBack)
+            if res.is_ok() != expected_ok { broken = true }
+            match res {
+                .Ok(_) => {
+                    if lc.phase != .Failed { broken = true }
+                }
+                .Err(err) => {
+                    match err {
+                        .InvalidTransition { from, to } => {
+                            if from != s.phase || to != .Failed { broken = true }
+                        }
+                        _ => broken = true,
+                    }
+                }
+            }
+        }
+        .Supersede { by_revision } => {
+            let res = try lc.supersede(Revision.new(by_revision))
+            if res.is_ok() != expected_ok { broken = true }
+            match res {
+                .Ok(_) => {
+                    if lc.phase != .Superseded { broken = true }
+                }
+                .Err(err) => {
+                    if s.phase != .Accepted && s.phase != .Preparing && s.phase != .Scheduled {
+                        match err {
+                            .InvalidTransition { from, to } => {
+                                if from != s.phase || to != .Superseded { broken = true }
+                            }
+                            _ => broken = true,
+                        }
+                    } else {
+                        match err { .InvalidSupersedingRevision => (), _ => broken = true }
+                    }
+                }
+            }
+        }
+    }
+    if !expected_ok {
+        if !life_model_unchanged(
+            lc,
+            before_phase,
+            before_sequence,
+            before_records,
+            before_scheduled_mask,
+            before_realized_mask,
+            before_video_gen,
+            before_audio_gen,
+        ) {
+            broken = true
+        }
+    }
+    let new_scheduled_mask: u8 = 0
+    for domain in lc.scheduled {
+        if domain == LifeDomain.Video { new_scheduled_mask = new_scheduled_mask | 1 }
+        if domain == LifeDomain.Audio { new_scheduled_mask = new_scheduled_mask | 2 }
+    }
+    let new_video_gen = match lc.realized.lookup(LifeDomain.Video) { .Some(g) => g.value, .None => 0 }
+    let new_audio_gen = match lc.realized.lookup(LifeDomain.Audio) { .Some(g) => g.value, .None => 0 }
+    let nv_set: u8 = if new_video_gen != 0 { 1 } else { 0 }
+    let na_set: u8 = if new_audio_gen != 0 { 2 } else { 0 }
+    let new_realized_mask: u8 = nv_set + na_set
+    if lc.records.len() != lc.sequence.value { broken = true }
+    if lc.phase == .Realized && (new_scheduled_mask == 0 || new_realized_mask != new_scheduled_mask) { broken = true }
+    if lc.phase == .Scheduled && new_realized_mask == new_scheduled_mask { broken = true }
+    LifeModelState {
+        phase: lc.phase,
+        sequence: lc.sequence.value,
+        records: lc.records.len(),
+        scheduled_mask: new_scheduled_mask,
+        realized_mask: new_realized_mask,
+        video_gen: new_video_gen,
+        audio_gen: new_audio_gen,
+        broken,
+    }
+}
+
+impl verify.Model<LifeModelState, LifeAct> for LifeModel {
+    fn init(m: Self, mut out: Vec<LifeModelState>) {
+        out.push(LifeModelState {
+            phase: .Accepted,
+            sequence: 1,
+            records: 1,
+            scheduled_mask: 0,
+            realized_mask: 0,
+            video_gen: 0,
+            audio_gen: 0,
+            broken: false,
+        })
+    }
+
+    fn actions(m: Self, s: LifeModelState, mut out: Vec<LifeAct>) {
+        out.push(LifeAct.BeginPreparing)
+        for vc in 0..3u64 {
+            for ac in 0..3u64 {
+                out.push(LifeAct.Schedule {
+                    video_count: vc.to_u8(),
+                    audio_count: ac.to_u8(),
+                })
+            }
+        }
+        out.push(LifeAct.RealizeVideo { generation: 1 })
+        out.push(LifeAct.RealizeVideo { generation: 2 })
+        out.push(LifeAct.RealizeAudio { generation: 1 })
+        out.push(LifeAct.RealizeAudio { generation: 2 })
+        out.push(LifeAct.Fail)
+        out.push(LifeAct.Supersede { by_revision: 3 })
+        out.push(LifeAct.Supersede { by_revision: 4 })
+    }
+
+    fn step(m: Self, s: LifeModelState, a: LifeAct) -> Option<LifeModelState> {
+        .Some(life_model_step(s, a))
+    }
+
+    fn check(m: Self, s: LifeModelState, mut broken: Vec<verify.FailureId>) {
+        if s.broken {
+            broken.push(verify.FailureId.in_suite(
+                "lifecycle-model",
+                "terminal",
+                verify.FailureKind.Custom("terminal-never-changes"),
+            ))
+        }
+        if s.records != s.sequence {
+            broken.push(verify.FailureId.in_suite(
+                "lifecycle-model",
+                "sequence",
+                verify.FailureKind.Custom("record-sequence-contiguous"),
+            ))
+        }
+        if s.phase == .Realized && (s.scheduled_mask == 0 || s.realized_mask != s.scheduled_mask) {
+            broken.push(verify.FailureId.in_suite(
+                "lifecycle-model",
+                "realized",
+                verify.FailureKind.Custom("all-scheduled-domains-realized"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<LifeAct> for LifeModel {
+    fn action_name(m: Self, a: LifeAct) -> str {
+        match a {
+            .BeginPreparing => "begin-preparing"
+            .Schedule { video_count, audio_count } => "schedule-v$video_count-a$audio_count"
+            .RealizeVideo { generation } => "realize-video-$generation"
+            .RealizeAudio { generation } => "realize-audio-$generation"
+            .Fail => "fail"
+            .Supersede { by_revision } => "supersede-$by_revision"
+        }
+    }
+}
+
+test "model: lifecycle terminal states never change and schedules must be nonempty and distinct" {
+    let spec = verify.spec<LifeModel, LifeModelState, LifeAct>(LifeModel {})
+    let report = spec.try_explore(.{ name: "lifecycle-model", max_states: .Some(200_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+// ---------------------------------------------------------------------------
+// verify.Model: scoped refusal token single-use and expiry rules.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show, std.Draw)
+priv enum TokenOp {
+    Validate,
+    Redeem,
+    Revoke,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Draw)
+priv struct TokenAct {
+    pub op: TokenOp,
+    pub scope_id: u8,
+    pub now: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TokenModelState {
+    pub state: RefusalTokenState,
+    pub broken: bool,
+}
+
+@derive(Copy)
+priv struct TokenModel {}
+
+priv fn token_model_ticket(state: RefusalTokenState) -> ScopedRefusalToken {
+    ScopedRefusalToken {
+        reason: RefusalReason.ProjectLocked,
+        scope: RefusalScope.Command { id: 1 },
+        expires_at: Deadline.from_millis(10),
+        state,
+    }
+}
+
+priv fn token_model_step(s: TokenModelState, a: TokenAct) -> TokenModelState {
+    let ticket = token_model_ticket(s.state)
+    let broken = s.broken
+    let active = s.state == .Active
+    let scope_matches = a.scope_id == 1
+    let within_deadline = a.now <= 10
+    let expect_ok = active && scope_matches && within_deadline
+    match a.op {
+        .Validate => {
+            let res = try ticket.validate(RefusalScope.Command { id: a.scope_id.to_u64() }, a.now)
+            if res.is_ok() != expect_ok { broken = true }
+            if ticket.state != s.state { broken = true }
+            match res {
+                .Ok(_) => {
+                    if ticket.token_text() != .Some("project_locked") { broken = true }
+                }
+                .Err(err) => {
+                    if s.state == .Revoked {
+                        match err { .Revoked => (), _ => broken = true }
+                    } else if s.state == .Redeemed {
+                        match err { .AlreadyUsed => (), _ => broken = true }
+                    } else if !scope_matches {
+                        match err { .MismatchedScope => (), _ => broken = true }
+                    } else {
+                        match err { .Expired => (), _ => broken = true }
+                    }
+                }
+            }
+        }
+        .Redeem => {
+            let res = try ticket.redeem(RefusalScope.Command { id: a.scope_id.to_u64() }, a.now)
+            if res.is_ok() != expect_ok { broken = true }
+            match res {
+                .Ok(reason) => {
+                    if reason != RefusalReason.ProjectLocked { broken = true }
+                    if ticket.state != .Redeemed { broken = true }
+                }
+                .Err(err) => {
+                    if ticket.state != s.state { broken = true }
+                    if s.state == .Revoked {
+                        match err { .Revoked => (), _ => broken = true }
+                    } else if s.state == .Redeemed {
+                        match err { .AlreadyUsed => (), _ => broken = true }
+                    } else if !scope_matches {
+                        match err { .MismatchedScope => (), _ => broken = true }
+                    } else {
+                        match err { .Expired => (), _ => broken = true }
+                    }
+                }
+            }
+        }
+        .Revoke => {
+            let expect_revoke_ok = active
+            let res = try ticket.revoke()
+            if res.is_ok() != expect_revoke_ok { broken = true }
+            match res {
+                .Ok(_) => {
+                    if ticket.state != .Revoked { broken = true }
+                }
+                .Err(err) => {
+                    if ticket.state != s.state { broken = true }
+                    if s.state == .Revoked {
+                        match err { .Revoked => (), _ => broken = true }
+                    } else if s.state == .Redeemed {
+                        match err { .AlreadyUsed => (), _ => broken = true }
+                    } else {
+                        broken = true
+                    }
+                }
+            }
+        }
+    }
+    TokenModelState { state: ticket.state, broken }
+}
+
+impl verify.Model<TokenModelState, TokenAct> for TokenModel {
+    fn init(m: Self, mut out: Vec<TokenModelState>) {
+        out.push(TokenModelState { state: .Active, broken: false })
+    }
+
+    fn actions(m: Self, s: TokenModelState, mut out: Vec<TokenAct>) {
+        let ops: Vec<TokenOp> = [TokenOp.Validate, TokenOp.Redeem].to_vec()
+        let scopes: Vec<u8> = [0u8, 1, 2].to_vec()
+        let times: Vec<u64> = [0u64, 10, 11].to_vec()
+        for op in ops {
+            for scope_id in scopes {
+                for now in times {
+                    out.push(TokenAct { op: op.clone(), scope_id, now })
+                }
+            }
+        }
+        out.push(TokenAct { op: .Revoke, scope_id: 1, now: 0 })
+    }
+
+    fn step(m: Self, s: TokenModelState, a: TokenAct) -> Option<TokenModelState> {
+        .Some(token_model_step(s, a))
+    }
+
+    fn check(m: Self, s: TokenModelState, mut broken: Vec<verify.FailureId>) {
+        if s.broken {
+            broken.push(verify.FailureId.in_suite(
+                "refusal-token-model",
+                "single-use",
+                verify.FailureKind.Custom("expired-or-mismatched-token-rejected"),
+            ))
+        }
+    }
+}
+
+priv fn token_op_name(op: TokenOp) -> str {
+    match op {
+        .Validate => "validate"
+        .Redeem => "redeem"
+        .Revoke => "revoke"
+    }
+}
+
+impl verify.Named<TokenAct> for TokenModel {
+    fn action_name(m: Self, a: TokenAct) -> str {
+        "token-${token_op_name(a.op)}-scope${a.scope_id}-now${a.now}"
+    }
+}
+
+test "model: expired and mismatched refusal tokens are rejected and terminals never revalidate" {
+    let spec = verify.spec<TokenModel, TokenModelState, TokenAct>(TokenModel {})
+    let report = spec.try_explore(.{ name: "refusal-token-model", max_states: .Some(20_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}

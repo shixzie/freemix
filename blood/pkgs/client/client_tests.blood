@@ -1,0 +1,1193 @@
+namespace freemix.client
+
+priv struct BridgeAuthorityState {
+    pub revision: u64
+    pub commands: Vec<str>
+}
+
+priv layer freemix.ingress.Authority.BridgeTest: freemix.ingress.Authority {
+    let state: std.sync.Mutex<BridgeAuthorityState> = std.sync.Mutex.new(
+        BridgeAuthorityState { revision: 3, commands: Vec.new() },
+    )
+
+    fn handshake(
+        caller: freemix.ingress.CallerContext,
+        req: freemix.protocol.HandshakeRequest,
+    ) -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } {
+        let current = state.with { mut s => s.revision }
+        let server = ts_server()
+        let outcome = freemix.protocol.choose_handshake_outcome(
+            server.clone(),
+            current,
+            1,
+            req.resume_cursor.clone(),
+        )
+        let initial: Option<freemix.ingress.InitialSync> = match outcome.clone() {
+            .Snapshot { .. } => Option.Some(
+                freemix.ingress.InitialSync.SnapshotData(ts_snapshot(current)),
+            ),
+            .Resume { cursor } => {
+                let batches: Vec<freemix.protocol.DurableEventBatch> = Vec.new()
+                let rev = cursor.revision + 1
+                while rev <= current {
+                    batches.push(ts_batch(rev, "cut".clone()))
+                    rev += 1
+                }
+                if batches.len() > 0 {
+                    Option.Some(freemix.ingress.InitialSync.ResumeBatches(batches))
+                } else {
+                    Option.None
+                }
+            }
+            .Rejected { .. } => Option.None,
+        }
+        freemix.ingress.HandshakeReply {
+            response: freemix.protocol.HandshakeResponse {
+                protocol: req.protocol,
+                granted_role: req.desired_role,
+                permissions: ["view".clone(), "operate".clone()],
+                capabilities: ts_caps(),
+                server,
+                current_revision: current,
+                outcome,
+            },
+            initial,
+        }
+    }
+
+    fn submit(
+        _caller: freemix.ingress.CallerContext,
+        cmd: freemix.protocol.CommandMessage,
+    ) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        let revision = state.with { mut s =>
+            s.revision += 1
+            s.commands.push("${cmd.id}|${cmd.idempotency_key}")
+            s.revision
+        }
+        freemix.protocol.CommandResult.Accepted {
+            id: cmd.id.clone(),
+            revision,
+            scheduled_frame: Option.None,
+        }
+    }
+
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
+        let current = state.with { mut s => s.revision }
+        ts_snapshot(current)
+    }
+
+    fn events_page(
+        after_revision: u64,
+        max_batches: u64,
+    ) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        let current = state.with { mut s => s.revision }
+        let batches: Vec<freemix.protocol.DurableEventBatch> = Vec.new()
+        let rev = after_revision + 1
+        let limit = after_revision + max_batches
+        while rev <= current && rev <= limit {
+            batches.push(ts_batch(rev, "cut".clone()))
+            rev += 1
+        }
+        freemix.ingress.EventPage {
+            batches,
+            latest_revision: current,
+            available_from_revision: 1,
+            caught_up: true,
+        }
+    }
+}
+
+test "config validation and deterministic backoff schedule" {
+    let bad = ts_config()
+    bad.client_id = "".clone()
+    let refused = match (try ClientSession.new(bad)) {
+        .Err(ClientError.InvalidConfig { .. }) => true,
+        _ => false,
+    }
+    assert refused
+
+    let zero_out = ts_config()
+    zero_out.outbound_capacity = 0
+    assert match (try ClientSession.new(zero_out)) {
+        .Err(ClientError.InvalidConfig { .. }) => true,
+        _ => false,
+    }
+    let zero_pending = ts_config()
+    zero_pending.pending_capacity = 0
+    assert match (try ClientSession.new(zero_pending)) {
+        .Err(ClientError.InvalidConfig { .. }) => true,
+        _ => false,
+    }
+    let bad_completed = ts_config()
+    bad_completed.completed_capacity = MAX_COMPLETED_COMMAND_CAPACITY + 1
+    assert match (try ClientSession.new(bad_completed)) {
+        .Err(ClientError.InvalidConfig { .. }) => true,
+        _ => false,
+    }
+    let bad_backoff = ts_config()
+    bad_backoff.max_backoff_ms = 50
+    assert match (try ClientSession.new(bad_backoff)) {
+        .Err(ClientError.InvalidConfig { .. }) => true,
+        _ => false,
+    }
+
+    let config = ts_config()
+    assert backoff_ms(0, config) == 100
+    assert backoff_ms(1, config) == 100
+    assert backoff_ms(2, config) == 200
+    assert backoff_ms(3, config) == 400
+    assert backoff_ms(4, config) == 800
+    assert backoff_ms(5, config) == 1_000
+    assert backoff_ms(64, config) == 1_000
+    assert backoff_ms(1_000_000, config) == 1_000
+}
+
+test "connection state machine snapshot then resume" {
+    let session = ClientSession.new(ts_config())?
+    assert session.state == ConnectionState.Disconnected
+    session.start_connect(10)?
+    assert session.state == ConnectionState.Connecting
+    let request = session.transport_connected(10)?
+    assert request.protocol == freemix.protocol.CURRENT_PROTOCOL_VERSION
+    assert request.build == "0.1.0"
+    assert request.desired_role == freemix.protocol.Role.Operator
+    assert request.resume_cursor is .None
+    assert session.state == ConnectionState.Handshaking
+    session.accept_handshake(ts_handshake_snapshot(5, freemix.protocol.SnapshotReason.NoCursor), 11)?
+    assert session.state == ConnectionState.Synchronizing {
+        mode: SyncMode.Snapshot,
+        target_revision: 5,
+    }
+    assert session.last_snapshot_reason is .Some(freemix.protocol.SnapshotReason.NoCursor)
+    assert session.replica.is_installed() == false
+
+    let wrong_rev = match (try session.apply_snapshot(ts_snapshot(4), 12)) {
+        .Err(ClientError.InvalidSnapshot { .. }) => true,
+        _ => false,
+    }
+    assert wrong_rev
+    assert session.replica.is_installed() == false
+    let wrong_engine_snapshot = ts_snapshot(5)
+    wrong_engine_snapshot.engine = ts_other_engine()
+    let wrong_engine = match (try session.apply_snapshot(wrong_engine_snapshot, 12)) {
+        .Err(ClientError.InvalidSnapshot { .. }) => true,
+        _ => false,
+    }
+    assert wrong_engine
+
+    session.apply_snapshot(ts_snapshot(5), 13)?
+    assert session.state == ConnectionState.Ready
+    assert session.replica.revision == 5
+    let active = match session.session {
+        .Some(value) => value,
+        .None => {
+            assert false
+            Session {
+                protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+                granted_role: freemix.protocol.Role.Operator,
+                permissions: [],
+                server: ts_server(),
+                capabilities_digest: "".clone(),
+            }
+        }
+    }
+    assert active.granted_role == freemix.protocol.Role.Operator
+    assert active.permissions.len() == 2
+    assert active.server == ts_server()
+    assert active.capabilities_digest == "caps-digest"
+    assert session.last_applied_cursor() == Option.Some(ts_cursor(5))
+
+    let backoff = session.transport_disconnected(100)
+    assert backoff.attempt == 1
+    assert backoff.delay_ms == 100
+    assert session.state == ConnectionState.Reconnecting { attempt: 1, delay_ms: 100 }
+    assert session.session is .None
+    assert session.last_applied_cursor() == Option.Some(ts_cursor(5))
+
+    session.start_connect(150)?
+    let resume_request = session.transport_connected(150)?
+    assert resume_request.resume_cursor == Option.Some(ts_cursor(5))
+    session.accept_handshake(ts_handshake_resume(7, ts_cursor(5)), 151)?
+    assert session.state == ConnectionState.Synchronizing {
+        mode: SyncMode.Resume,
+        target_revision: 7,
+    }
+    session.apply_event(ts_event(6, freemix.protocol.EventPayload.InputRenamed {
+        input: ts_id(1),
+        name: "Resumed".clone(),
+    }), 152)?
+    assert session.state == ConnectionState.Synchronizing {
+        mode: SyncMode.Resume,
+        target_revision: 7,
+    }
+    session.apply_event(ts_event(7, freemix.protocol.EventPayload.InputRenamed {
+        input: ts_id(1),
+        name: "Resumed 2".clone(),
+    }), 153)?
+    assert session.state == ConnectionState.Ready
+    assert session.last_applied_cursor() == Option.Some(ts_cursor(7))
+    let second_backoff = session.transport_disconnected(200)
+    assert second_backoff.attempt == 1
+    assert second_backoff.delay_ms == 100
+}
+
+test "handshake rejection mismatch protocol mismatch and invalid resume cursor" {
+    let rejected_response = freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        granted_role: freemix.protocol.Role.Operator,
+        permissions: [],
+        capabilities: ts_caps(),
+        server: ts_server(),
+        current_revision: 1,
+        outcome: freemix.protocol.HandshakeOutcome.Rejected {
+            error: freemix.protocol.StructuredError.new(
+                "permission_denied".clone(),
+                "not allowed".clone(),
+                false,
+            ),
+        },
+    }
+    let session = ClientSession.new(ts_config())?
+    session.start_connect(0)?
+    let _ = session.transport_connected(0)?
+    let rejected = match (try session.accept_handshake(rejected_response, 1)) {
+        .Err(ClientError.HandshakeRejected { error }) => error.code == "permission_denied",
+        _ => false,
+    }
+    assert rejected
+    assert session.state == ConnectionState.Disconnected
+
+    let mismatch = ClientSession.new(ts_config())?
+    mismatch.start_connect(0)?
+    let _ = mismatch.transport_connected(0)?
+    let bad_protocol = freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.ProtocolVersion.new(2, 196),
+        granted_role: freemix.protocol.Role.Operator,
+        permissions: [],
+        capabilities: ts_caps(),
+        server: ts_server(),
+        current_revision: 1,
+        outcome: freemix.protocol.HandshakeOutcome.Snapshot {
+            reason: freemix.protocol.SnapshotReason.NoCursor,
+        },
+    }
+    let protocol_refused = match (try mismatch.accept_handshake(bad_protocol, 1)) {
+        .Err(ClientError.ProtocolMismatch { protocol }) => protocol.minor == 196,
+        _ => false,
+    }
+    assert protocol_refused
+    assert mismatch.state == ConnectionState.ProtocolMismatch {
+        protocol: freemix.protocol.ProtocolVersion.new(2, 196),
+    }
+    let cannot_connect = match (try mismatch.start_connect(2)) {
+        .Err(ClientError.InvalidState { .. }) => true,
+        _ => false,
+    }
+    assert cannot_connect
+
+    let wrong_project = ClientSession.new(ts_config())?
+    wrong_project.start_connect(0)?
+    let _ = wrong_project.transport_connected(0)?
+    let wrong_response = ts_handshake_snapshot(1, freemix.protocol.SnapshotReason.NoCursor)
+    wrong_response.server.project_id = "2".clone()
+    assert match (try wrong_project.accept_handshake(wrong_response, 1)) {
+        .Err(ClientError.InvalidHandshake { .. }) => true,
+        _ => false,
+    }
+    assert wrong_project.state == ConnectionState.Handshaking
+
+    let cursor_session = ts_ready_session(5)?
+    let _ = cursor_session.transport_disconnected(10)
+    cursor_session.start_connect(20)?
+    let _ = cursor_session.transport_connected(20)?
+    assert match (try cursor_session.accept_handshake(ts_handshake_resume(7, ts_cursor(4)), 21)) {
+        .Err(ClientError.InvalidHandshake { .. }) => true,
+        _ => false,
+    }
+    assert match (try cursor_session.accept_handshake(ts_handshake_resume(4, ts_cursor(5)), 21)) {
+        .Err(ClientError.InvalidHandshake { .. }) => true,
+        _ => false,
+    }
+
+    let closed = ClientSession.new(ts_config())?
+    closed.close()
+    assert closed.state == ConnectionState.Closed
+    assert match (try closed.start_connect(5)) {
+        .Err(ClientError.InvalidState { .. }) => true,
+        _ => false,
+    }
+
+    let failed = ClientSession.new(ts_config())?
+    failed.mark_failed("transport rejected configuration".clone())
+    assert failed.state == ConnectionState.Failed { detail: "transport rejected configuration".clone() }
+    failed.start_connect(6)?
+    assert failed.state == ConnectionState.Connecting
+}
+
+test "command queue idempotency pending correlation and duplicate results" {
+    let session = ts_ready_session(5)?
+    let first = session.queue_command(
+        freemix.protocol.CommandPayload.Cut,
+        Option.None,
+        Option.None,
+        10,
+    )?
+    assert first.id == "client:1"
+    assert first.idempotency_key == "client:idem:1"
+    assert first.protocol == freemix.protocol.CURRENT_PROTOCOL_VERSION
+    assert session.pending_count() == 1
+    assert session.outbound_len() == 1
+
+    let second = session.queue_command_with_key(
+        freemix.protocol.CommandPayload.RenameInput { input: ts_id(1), name: "Cam A".clone() },
+        "explicit-key".clone(),
+        Option.Some(5),
+        Option.Some(1_000),
+        10,
+    )?
+    assert second.id == "client:2"
+    assert second.idempotency_key == "explicit-key"
+    assert second.expected_revision == Option.Some(5)
+
+    assert match (try session.queue_command_with_key(
+        freemix.protocol.CommandPayload.Cut,
+        "explicit-key".clone(),
+        Option.None,
+        Option.None,
+        10,
+    )) {
+        .Err(ClientError.DuplicateIdempotencyKey { key }) => key == "explicit-key",
+        _ => false,
+    }
+    assert match (try session.queue_command_with_key(
+        freemix.protocol.CommandPayload.Cut,
+        "   ".clone(),
+        Option.None,
+        Option.None,
+        10,
+    )) {
+        .Err(ClientError.EmptyIdempotencyKey) => true,
+        _ => false,
+    }
+
+    let popped_first = match session.pop_outbound(12) {
+        .Some(item) => item,
+        .None => {
+            assert false
+            Outbound.Command(first.clone())
+        }
+    }
+    match popped_first {
+        .Command(command) => assert command == first,
+        .HeartbeatAcknowledgement(_) => assert false,
+    }
+    let first_record = session.command_record("client:1")
+    match first_record {
+        .Some(record) => assert record.status == CommandStatus.Sent { sent_at_ms: 12 },
+        .None => assert false,
+    }
+    let popped_second = session.pop_outbound(13)
+    match popped_second {
+        .Some(Outbound.Command(command)) => assert command == second,
+        _ => assert false,
+    }
+
+    let intake = session.reconcile_result(ts_accepted("client:1", 6), 14)?
+    assert intake == Intake.ResultReconciled
+    match session.command_record("client:1") {
+        .Some(record) => assert record.status == CommandStatus.Completed {
+            result: ts_accepted("client:1", 6),
+        },
+        .None => assert false,
+    }
+    let duplicate = session.reconcile_result(ts_accepted("client:1", 6), 15)?
+    assert duplicate == Intake.DuplicateResult
+    assert match (try session.reconcile_result(ts_accepted("client:1", 7), 16)) {
+        .Err(ClientError.ConflictingResult { id }) => id == "client:1",
+        _ => false,
+    }
+    session.reconcile_result(ts_accepted("client:2", 6), 16)?
+    assert session.pending_count() == 0
+    assert match (try session.reconcile_result(ts_accepted("client:99", 6), 16)) {
+        .Err(ClientError.UnknownCommand { id }) => id == "client:99",
+        _ => false,
+    }
+}
+
+test "bounded pending and outbound backpressure" {
+    let config = ts_config()
+    config.pending_capacity = 2
+    config.outbound_capacity = 4
+    let session = ClientSession.new(config)?
+    session.start_connect(0)?
+    let _ = session.transport_connected(0)?
+    session.accept_handshake(ts_handshake_snapshot(1, freemix.protocol.SnapshotReason.NoCursor), 0)?
+    session.apply_snapshot(ts_snapshot(1), 0)?
+    let _ = session.queue_command(freemix.protocol.CommandPayload.Cut, Option.None, Option.None, 1)?
+    let _ = session.queue_command(freemix.protocol.CommandPayload.Cut, Option.None, Option.None, 1)?
+    assert match (try session.queue_command(
+        freemix.protocol.CommandPayload.Cut,
+        Option.None,
+        Option.None,
+        1,
+    )) {
+        .Err(ClientError.PendingFull { capacity }) => capacity == 2,
+        _ => false,
+    }
+    let _ = session.pop_outbound(2)
+    let _ = session.pop_outbound(2)
+    assert session.pending_count() == 2
+    assert match (try session.queue_command(
+        freemix.protocol.CommandPayload.Cut,
+        Option.None,
+        Option.None,
+        1,
+    )) {
+        .Err(ClientError.PendingFull { capacity }) => capacity == 2,
+        _ => false,
+    }
+
+    let outbound_config = ts_config()
+    outbound_config.pending_capacity = 10
+    outbound_config.outbound_capacity = 1
+    let tight = ClientSession.new(outbound_config)?
+    tight.start_connect(0)?
+    let _ = tight.transport_connected(0)?
+    tight.accept_handshake(ts_handshake_snapshot(1, freemix.protocol.SnapshotReason.NoCursor), 0)?
+    tight.apply_snapshot(ts_snapshot(1), 0)?
+    let _ = tight.queue_command(freemix.protocol.CommandPayload.Cut, Option.None, Option.None, 1)?
+    assert match (try tight.queue_command(
+        freemix.protocol.CommandPayload.Cut,
+        Option.None,
+        Option.None,
+        1,
+    )) {
+        .Err(ClientError.QueueFull { capacity }) => capacity == 1,
+        _ => false,
+    }
+    assert tight.pending_count() == 1
+}
+
+test "timeouts resend same envelope and explicit retry" {
+    let config = ts_config()
+    config.command_timeout_ms = 0
+    let session = ClientSession.new(config)?
+    session.start_connect(0)?
+    let _ = session.transport_connected(0)?
+    session.accept_handshake(ts_handshake_snapshot(5, freemix.protocol.SnapshotReason.NoCursor), 0)?
+    session.apply_snapshot(ts_snapshot(5), 0)?
+    let command = session.queue_command_with_key(
+        freemix.protocol.CommandPayload.Cut,
+        "timeout-key".clone(),
+        Option.None,
+        Option.Some(100),
+        10,
+    )?
+    let _ = session.pop_outbound(10)
+    let early = session.tick(100)?
+    assert early.expired_commands.len() == 0
+    assert early.disconnected == false
+    let expired = session.tick(101)?
+    assert expired.expired_commands.len() == 1
+    assert expired.expired_commands[0] == command.id
+    match session.command_record(command.id) {
+        .Some(record) => {
+            assert record.command == command
+            assert record.status == CommandStatus.TimedOut { at_ms: 101 }
+            assert record.queued_at_ms == 10
+            assert record.sent_at_ms == Option.Some(10)
+            assert record.deadline_ms == Option.Some(100)
+        }
+        .None => assert false,
+    }
+    assert session.tick(102)?.expired_commands.len() == 0
+
+    let _ = session.transport_disconnected(110)
+    assert session.outbound_len() == 0
+    session.start_connect(150)?
+    let request = session.transport_connected(150)?
+    assert request.resume_cursor == Option.Some(ts_cursor(5))
+    session.accept_handshake(ts_handshake_resume(5, ts_cursor(5)), 151)?
+    assert session.state == ConnectionState.Ready
+    assert session.outbound_len() == 1
+    let resent = session.pop_outbound(152)
+    match resent {
+        .Some(Outbound.Command(again)) => {
+            assert again.id == command.id
+            assert again.idempotency_key == command.idempotency_key
+            assert again.payload == command.payload
+        }
+        _ => assert false,
+    }
+
+    assert match (try session.retry_command("missing", 160)) {
+        .Err(ClientError.UnknownCommand { .. }) => true,
+        _ => false,
+    }
+    session.reconcile_result(ts_accepted(command.id, 6), 160)?
+    assert match (try session.retry_command(command.id, 161)) {
+        .Err(ClientError.CommandAlreadyCompleted { .. }) => true,
+        _ => false,
+    }
+}
+
+test "resend policy false leaves sent command until explicit retry" {
+    let config = ts_config()
+    config.resend_on_reconnect = false
+    let session = ClientSession.new(config)?
+    session.start_connect(0)?
+    let _ = session.transport_connected(0)?
+    session.accept_handshake(ts_handshake_snapshot(5, freemix.protocol.SnapshotReason.NoCursor), 0)?
+    session.apply_snapshot(ts_snapshot(5), 0)?
+    let command = session.queue_command_with_key(
+        freemix.protocol.CommandPayload.Cut,
+        "keep-key".clone(),
+        Option.None,
+        Option.Some(500),
+        10,
+    )?
+    let _ = session.pop_outbound(10)
+    let _ = session.transport_disconnected(20)
+    session.start_connect(30)?
+    let _ = session.transport_connected(30)?
+    session.accept_handshake(ts_handshake_resume(5, ts_cursor(5)), 31)?
+    assert session.state == ConnectionState.Ready
+    assert session.outbound_len() == 0
+    session.retry_command(command.id, 32)?
+    let popped = session.pop_outbound(33)
+    match popped {
+        .Some(Outbound.Command(again)) => {
+            assert again.id == command.id
+            assert again.idempotency_key == command.idempotency_key
+        }
+        _ => assert false,
+    }
+}
+
+test "completed history pruning frees idempotency key" {
+    let config = ts_config()
+    config.completed_capacity = 1
+    let session = ClientSession.new(config)?
+    session.start_connect(0)?
+    let _ = session.transport_connected(0)?
+    session.accept_handshake(ts_handshake_snapshot(5, freemix.protocol.SnapshotReason.NoCursor), 0)?
+    session.apply_snapshot(ts_snapshot(5), 0)?
+    let first = session.queue_command_with_key(
+        freemix.protocol.CommandPayload.Cut,
+        "key-1".clone(),
+        Option.None,
+        Option.None,
+        1,
+    )?
+    session.reconcile_result(ts_accepted(first.id, 6), 2)?
+    assert session.retained_command_count() == 1
+    let second = session.queue_command_with_key(
+        freemix.protocol.CommandPayload.Cut,
+        "key-2".clone(),
+        Option.None,
+        Option.None,
+        3,
+    )?
+    session.reconcile_result(ts_accepted(second.id, 7), 4)?
+    assert session.retained_command_count() == 1
+    assert session.command_record(first.id) is .None
+    let _ = session.queue_command_with_key(
+        freemix.protocol.CommandPayload.Cut,
+        "key-1".clone(),
+        Option.None,
+        Option.None,
+        5,
+    )?
+    assert session.pending_count() == 1
+}
+
+test "unknown result collision marks sent commands uncertain and requires resync" {
+    let session = ts_ready_session(5)?
+    let first = session.queue_command(freemix.protocol.CommandPayload.Cut, Option.None, Option.None, 1)?
+    let second = session.queue_command(freemix.protocol.CommandPayload.Cut, Option.None, Option.None, 1)?
+    let _ = session.pop_outbound(2)
+    let _ = session.pop_outbound(2)
+    let collision = match (try session.reconcile_result(ts_accepted("client:99", 9), 3)) {
+        .Err(ClientError.IdempotencyReplayCollision {
+            received_command_id,
+            affected_command_ids,
+        }) => received_command_id == "client:99"
+            && affected_command_ids.len() == 2
+            && affected_command_ids[0] == first.id
+            && affected_command_ids[1] == second.id,
+        _ => false,
+    }
+    assert collision
+    assert session.state == ConnectionState.ResyncRequired {
+        expected_revision: 6,
+        received_revision: 9,
+    }
+    assert session.pending_count() == 0
+    assert session.outbound_len() == 0
+    match session.command_record(first.id) {
+        .Some(record) => assert record.status is .TerminalUncertain { .. },
+        .None => assert false,
+    }
+    assert match (try session.reconcile_result(ts_accepted(first.id, 9), 4)) {
+        .Err(ClientError.CommandTerminalUncertain { .. }) => true,
+        _ => false,
+    }
+    session.start_connect(10)?
+    let request = session.transport_connected(10)?
+    assert request.resume_cursor is .None
+}
+
+test "replica events stale gaps engine mismatch and fresh snapshot reason" {
+    let session = ts_ready_session(5)?
+    session.apply_event(ts_event(6, freemix.protocol.EventPayload.InputRenamed {
+        input: ts_id(1),
+        name: "Renamed".clone(),
+    }), 10)?
+    assert session.replica.revision == 6
+    assert session.replica.applied_event_count == 1
+    assert session.replica.last_event_kind == Option.Some("input_renamed")
+    match session.replica.snapshot.clone() {
+        .Some(snapshot) => {
+            assert snapshot.inputs[0].name == "Renamed"
+            assert snapshot.desired_program == ts_id(1)
+        }
+        .None => assert false,
+    }
+    assert match (try session.apply_event(ts_event(6, freemix.protocol.EventPayload.InputRemoved {
+        input: ts_id(2),
+    }), 11)) {
+        .Err(ClientError.StaleEvent { expected_revision, received_revision }) =>
+            expected_revision == 7 && received_revision == 6,
+        _ => false,
+    }
+    assert session.replica.revision == 6
+    match session.replica.snapshot.clone() {
+        .Some(snapshot) => assert snapshot.inputs.len() == 2,
+        .None => assert false,
+    }
+    assert match (try session.apply_event(ts_event(8, freemix.protocol.EventPayload.InputRemoved {
+        input: ts_id(2),
+    }), 12)) {
+        .Err(ClientError.ResyncRequired { expected_revision, received_revision }) =>
+            expected_revision == 7 && received_revision == 8,
+        _ => false,
+    }
+    assert session.state == ConnectionState.ResyncRequired {
+        expected_revision: 7,
+        received_revision: 8,
+    }
+    assert session.replica.revision == 6
+    session.start_connect(20)?
+    let resync_request = session.transport_connected(20)?
+    assert resync_request.resume_cursor is .None
+    session.accept_handshake(ts_handshake_snapshot(8, freemix.protocol.SnapshotReason.HistoryUnavailable), 21)?
+    session.apply_snapshot(ts_snapshot(8), 22)?
+    assert session.state == ConnectionState.Ready
+    assert session.replica.revision == 8
+    assert session.last_snapshot_reason is .Some(freemix.protocol.SnapshotReason.HistoryUnavailable)
+
+    let engine_session = ts_ready_session(5)?
+    let bad_engine_event = freemix.protocol.EventMessage {
+        cursor: freemix.protocol.EventCursor { engine: ts_other_engine(), revision: 6 },
+        payload: freemix.protocol.EventPayload.InputRemoved { input: ts_id(2) },
+        edit_history: freemix.protocol.EditHistoryStatus.empty(),
+    }
+    assert match (try engine_session.apply_event(bad_engine_event, 5)) {
+        .Err(ClientError.EngineMismatch { .. }) => true,
+        _ => false,
+    }
+    assert engine_session.state == ConnectionState.ResyncRequired {
+        expected_revision: 6,
+        received_revision: 6,
+    }
+    assert engine_session.replica.revision == 5
+}
+
+test "revision deltas and durable batches enforce contiguity" {
+    let session = ts_ready_session(5)?
+    session.apply_revision_delta(ts_delta(5, 7), 10)?
+    assert session.replica.revision == 7
+    assert session.replica.applied_event_count == 2
+    assert match (try session.apply_revision_delta(ts_delta(5, 6), 11)) {
+        .Err(ClientError.StaleDelta { expected_revision, from_revision }) =>
+            expected_revision == 7 && from_revision == 5,
+        _ => false,
+    }
+    assert session.replica.revision == 7
+    assert match (try session.apply_revision_delta(ts_delta(9, 10), 12)) {
+        .Err(ClientError.ResyncRequired { expected_revision, received_revision }) =>
+            expected_revision == 8 && received_revision == 9,
+        _ => false,
+    }
+    assert session.replica.revision == 7
+    assert session.state == ConnectionState.ResyncRequired {
+        expected_revision: 8,
+        received_revision: 9,
+    }
+
+    let invalid_session = ts_ready_session(5)?
+    let bad_delta = freemix.protocol.RevisionDelta {
+        server: ts_server(),
+        from_revision: 5,
+        to_revision: 7,
+        events: [ts_event(6, freemix.protocol.EventPayload.InputRemoved { input: ts_id(2) })],
+    }
+    assert match (try invalid_session.apply_revision_delta(bad_delta, 10)) {
+        .Err(ClientError.InvalidDelta { .. }) => true,
+        _ => false,
+    }
+    assert invalid_session.replica.revision == 5
+    assert invalid_session.state == ConnectionState.Ready
+
+    let wrong_server_delta = freemix.protocol.RevisionDelta {
+        server: ts_other_server(),
+        from_revision: 5,
+        to_revision: 6,
+        events: [freemix.protocol.EventMessage {
+            cursor: freemix.protocol.EventCursor { engine: ts_other_engine(), revision: 6 },
+            payload: freemix.protocol.EventPayload.InputRemoved { input: ts_id(2) },
+            edit_history: freemix.protocol.EditHistoryStatus.empty(),
+        }],
+    }
+    assert match (try invalid_session.apply_revision_delta(wrong_server_delta, 11)) {
+        .Err(ClientError.IdentityMismatch { .. }) => true,
+        _ => false,
+    }
+    assert invalid_session.replica.revision == 5
+    assert invalid_session.state == ConnectionState.ResyncRequired {
+        expected_revision: 6,
+        received_revision: 5,
+    }
+
+    let batch_session = ts_ready_session(5)?
+    assert match (try batch_session.apply_durable_batch(
+        freemix.protocol.DurableEventBatch {
+            cursor: ts_cursor(6),
+            events: [freemix.protocol.DurableEvent {
+                sequence: 1,
+                event_type: "cut".clone(),
+                payload: "{}".clone(),
+            }],
+        },
+        10,
+    )) {
+        .Err(ClientError.InvalidBatch { .. }) => true,
+        _ => false,
+    }
+    batch_session.apply_durable_batch(ts_batch(6, "cut".clone()), 11)?
+    assert batch_session.replica.revision == 6
+    assert batch_session.replica.durable_batches_applied == 1
+    assert match (try batch_session.apply_durable_batch(ts_batch(6, "cut".clone()), 12)) {
+        .Err(ClientError.StaleBatch { expected_revision, received_revision }) =>
+            expected_revision == 7 && received_revision == 6,
+        _ => false,
+    }
+    assert match (try batch_session.apply_durable_batch(ts_batch(8, "cut".clone()), 13)) {
+        .Err(ClientError.ResyncRequired { .. }) => true,
+        _ => false,
+    }
+    assert batch_session.state == ConnectionState.ResyncRequired {
+        expected_revision: 7,
+        received_revision: 8,
+    }
+
+    let wrong_batch_session = ts_ready_session(5)?
+    let wrong_batch = ts_batch(6, "cut".clone())
+    wrong_batch.cursor.server = ts_other_server()
+    assert match (try wrong_batch_session.apply_durable_batch(wrong_batch, 10)) {
+        .Err(ClientError.IdentityMismatch { .. }) => true,
+        _ => false,
+    }
+    assert wrong_batch_session.replica.revision == 5
+    assert wrong_batch_session.state is .ResyncRequired { .. }
+}
+
+test "resume synchronizes through batch and delta to ready" {
+    let session = ts_ready_session(5)?
+    let _ = session.transport_disconnected(10)
+    session.start_connect(20)?
+    let request = session.transport_connected(20)?
+    assert request.resume_cursor == Option.Some(ts_cursor(5))
+    session.accept_handshake(ts_handshake_resume(7, ts_cursor(5)), 21)?
+    assert session.state == ConnectionState.Synchronizing {
+        mode: SyncMode.Resume,
+        target_revision: 7,
+    }
+    session.apply_durable_batch(ts_batch(6, "cut".clone()), 22)?
+    assert session.state == ConnectionState.Synchronizing {
+        mode: SyncMode.Resume,
+        target_revision: 7,
+    }
+    session.apply_revision_delta(ts_delta(6, 7), 23)?
+    assert session.state == ConnectionState.Ready
+    assert session.replica.revision == 7
+}
+
+test "durable gap heartbeat validation and liveness trip" {
+    let session = ts_ready_session(5)?
+    let ack = session.accept_heartbeat(ts_heartbeat(1, 50), 20)?
+    assert ack.server == ts_server()
+    assert ack.heartbeat_sequence == 1
+    assert ack.received_at_ms == 20
+    assert session.last_heartbeat_ms == Option.Some(20)
+    assert session.last_heartbeat_sequence == Option.Some(1)
+    assert session.last_server_message_ms == Option.Some(20)
+    let line = encode_heartbeat_ack_line(ack)?
+    let decoded = freemix.protocol.decode_client_line(line)?
+    match decoded {
+        .HeartbeatAcknowledgement(value) => {
+            assert value.server == ts_server()
+            assert value.heartbeat_sequence == 1
+            assert value.received_at_ms == 20
+        }
+        _ => assert false,
+    }
+    let popped = session.pop_outbound(20)
+    match popped {
+        .Some(Outbound.HeartbeatAcknowledgement(value)) => assert value.heartbeat_sequence == 1,
+        _ => assert false,
+    }
+    assert match (try session.accept_heartbeat(ts_heartbeat(0, 60), 21)) {
+        .Err(ClientError.InvalidHeartbeat { .. }) => true,
+        _ => false,
+    }
+    let wrong_heartbeat = ts_heartbeat(2, 70)
+    wrong_heartbeat.server = ts_other_server()
+    assert match (try session.accept_heartbeat(wrong_heartbeat, 22)) {
+        .Err(ClientError.IdentityMismatch { .. }) => true,
+        _ => false,
+    }
+
+    let gap = ts_gap(4, 6, 8)
+    let intake = session.intake_server(freemix.protocol.ServerMessage.DurableGap(gap), 30)?
+    assert intake == Intake.ResyncRequested
+    assert session.state == ConnectionState.ResyncRequired {
+        expected_revision: 5,
+        received_revision: 6,
+    }
+    assert session.last_gap is .Some(_)
+    assert session.replica.revision == 5
+
+    let invalid_gap_session = ts_ready_session(5)?
+    let invalid = try invalid_gap_session.intake_server(
+        freemix.protocol.ServerMessage.DurableGap(freemix.protocol.DurableGap {
+            server: ts_server(),
+            requested_after_revision: 5,
+            available_from_revision: 5,
+            current_revision: 8,
+        }),
+        30,
+    )
+    let invalid_refused = match invalid {
+        .Err(ClientError.InvalidGap { .. }) => true,
+        _ => false,
+    }
+    assert invalid_refused
+    let wrong_gap = ts_gap(4, 6, 8)
+    wrong_gap.server = ts_other_server()
+    assert match (try invalid_gap_session.apply_gap(wrong_gap, 31)) {
+        .Err(ClientError.IdentityMismatch { .. }) => true,
+        _ => false,
+    }
+
+    let config = ts_config()
+    config.liveness_timeout_ms = 100
+    let live_session = ClientSession.new(config)?
+    live_session.start_connect(0)?
+    let _ = live_session.transport_connected(0)?
+    live_session.accept_handshake(ts_handshake_snapshot(1, freemix.protocol.SnapshotReason.NoCursor), 0)?
+    live_session.apply_snapshot(ts_snapshot(1), 0)?
+    assert live_session.tick(99)?.disconnected == false
+    let expiry = live_session.tick(100)?
+    assert expiry.disconnected == true
+    assert expiry.backoff is .Some(ReconnectBackoff { attempt: 1, delay_ms: 100 })
+    assert live_session.state == ConnectionState.Reconnecting { attempt: 1, delay_ms: 100 }
+
+    let heartbeat_session = ts_ready_session(1)?
+    let _ = heartbeat_session.accept_heartbeat(ts_heartbeat(1, 90), 90)?
+    assert heartbeat_session.tick(150)?.disconnected == false
+    let shutdown = freemix.protocol.ErrorMessage {
+        request_id: Option.None,
+        current_revision: Option.Some(1),
+        error: freemix.protocol.StructuredError.new(
+            "server_shutting_down".clone(),
+            "shutting down".clone(),
+            true,
+        ),
+    }
+    let intake = heartbeat_session.intake_server(
+        freemix.protocol.ServerMessage.Error(shutdown),
+        160,
+    )?
+    assert intake == Intake.ServerError
+    assert heartbeat_session.state == ConnectionState.Reconnecting { attempt: 1, delay_ms: 100 }
+}
+
+test "optimistic preview reconciles with authoritative event or rejection" {
+    let session = ts_ready_session(5)?
+    let _ = session.queue_command(
+        freemix.protocol.CommandPayload.SelectPreview { input: ts_id(1) },
+        Option.None,
+        Option.None,
+        10,
+    )?
+    assert session.replica.optimistic_preview == Option.Some(ts_id(1))
+    assert session.replica.effective_desired_preview() == Option.Some(ts_id(1))
+    session.apply_event(ts_desired_switcher(6, 1, 1), 11)?
+    assert session.replica.optimistic_preview is .None
+    assert session.replica.effective_desired_preview() == Option.Some(ts_id(1))
+    match session.replica.snapshot.clone() {
+        .Some(snapshot) => assert snapshot.desired_preview == ts_id(1),
+        .None => assert false,
+    }
+
+    let second = session.queue_command(
+        freemix.protocol.CommandPayload.SelectPreview { input: ts_id(2) },
+        Option.None,
+        Option.None,
+        12,
+    )?
+    assert session.replica.effective_desired_preview() == Option.Some(ts_id(2))
+    session.reconcile_result(ts_rejected(second.id, "invalid_command".clone(), 6), 13)?
+    assert session.replica.optimistic_preview is .None
+    assert session.replica.effective_desired_preview() == Option.Some(ts_id(1))
+}
+
+test "runtime events validate identity revision generation and sequence" {
+    let session = ts_ready_session(5)?
+    let accepted_event = freemix.protocol.RuntimeLifecycleEvent.Accepted
+    session.apply_runtime_event(ts_runtime_event(5, 1, 1, accepted_event.clone()), 10)?
+    session.apply_runtime_event(ts_runtime_event(5, 1, 2, accepted_event.clone()), 11)?
+    assert match (try session.apply_runtime_event(ts_runtime_event(5, 1, 4, accepted_event.clone()), 12)) {
+        .Err(ClientError.RuntimeSequenceGap {
+            generation,
+            expected_sequence,
+            received_sequence,
+        }) => generation == 1 && expected_sequence == 3 && received_sequence == 4,
+        _ => false,
+    }
+    assert match (try session.apply_runtime_event(ts_runtime_event(5, 0, 1, accepted_event.clone()), 12)) {
+        .Err(ClientError.RuntimeGenerationRegressed { current_generation, received_generation }) =>
+            current_generation == 1 && received_generation == 0,
+        _ => false,
+    }
+    assert match (try session.apply_runtime_event(ts_runtime_event(6, 1, 3, accepted_event.clone()), 12)) {
+        .Err(ClientError.RuntimeRevisionAhead { current_revision, received_revision }) =>
+            current_revision == 5 && received_revision == 6,
+        _ => false,
+    }
+    let wrong = ts_runtime_event(5, 1, 3, accepted_event.clone())
+    wrong.server = ts_other_server()
+    assert match (try session.apply_runtime_event(wrong, 12)) {
+        .Err(ClientError.RuntimeIdentityMismatch { .. }) => true,
+        _ => false,
+    }
+    session.apply_runtime_event(ts_runtime_event(5, 2, 1, accepted_event.clone()), 13)?
+    let realized = freemix.protocol.RuntimeLifecycleEvent.Realized {
+        domain: "switcher".clone(),
+        manual_transition: freemix.protocol.ManualTransitionStatus.Inactive,
+        fade_to_black: freemix.protocol.FadeToBlackState {
+            target_active: true,
+            position: freemix.protocol.FadeToBlackPosition.black(),
+        },
+    }
+    session.apply_runtime_event(ts_runtime_event(5, 2, 2, realized), 14)?
+    match session.replica.snapshot.clone() {
+        .Some(snapshot) => {
+            assert snapshot.realized_fade_to_black.target_active == true
+            assert snapshot.realized_fade_to_black.position.numerator == 65_535
+        }
+        .None => assert false,
+    }
+}
+
+test "memory transport loopback drives full session flow" {
+    provide { ClientTransport.Memory } {
+        reset_transport()
+        enqueue_server_message(freemix.protocol.ServerMessage.HandshakeResponse(
+            ts_handshake_snapshot(5, freemix.protocol.SnapshotReason.NoCursor),
+        ))?
+        enqueue_server_message(freemix.protocol.ServerMessage.Snapshot(ts_snapshot(5)))?
+        let session = ClientSession.new(ts_config())?
+        client_connect(mut session, "memory://loopback", 0)?
+        assert transport_connected()
+        let handshake_line = take_outbound_line()
+        match handshake_line {
+            .Some(line) => match freemix.protocol.decode_client_line(line)? {
+                .Handshake(request) => {
+                    assert request.protocol == freemix.protocol.CURRENT_PROTOCOL_VERSION
+                    assert request.resume_cursor is .None
+                }
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        let drained = client_drain(mut session, 0)?
+        assert drained.frame_count() == 2
+        assert session.state == ConnectionState.Ready
+        assert session.replica.revision == 5
+
+        let command = session.queue_command(
+            freemix.protocol.CommandPayload.Cut,
+            Option.None,
+            Option.None,
+            10,
+        )?
+        assert client_flush(mut session, 10)? == 1
+        match take_outbound_line() {
+            .Some(line) => match freemix.protocol.decode_client_line(line)? {
+                .Command(sent) => {
+                    assert sent.id == command.id
+                    assert sent.idempotency_key == command.idempotency_key
+                    assert sent.idempotency_key == "client:idem:1"
+                }
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        enqueue_command_result(ts_accepted(command.id, 6))?
+        let drained_result = client_drain(mut session, 20)?
+        assert drained_result.received_results().len() == 1
+        match session.command_record(command.id) {
+            .Some(record) => assert record.status == CommandStatus.Completed {
+                result: ts_accepted(command.id, 6),
+            },
+            .None => assert false,
+        }
+
+        let backoff = client_disconnect(mut session, 30)
+        assert backoff.attempt == 1
+        assert transport_connected() == false
+        assert match (try ClientTransport.send_line("late\n".clone())) {
+            .Err(ClientTransportError { .. }) => true,
+            _ => false,
+        }
+        assert match (try ClientTransport.inject_inbound("no-newline".clone())) {
+            .Err(ClientTransportError { .. }) => true,
+            _ => false,
+        }
+        enqueue_server_message(freemix.protocol.ServerMessage.HandshakeResponse(
+            ts_handshake_resume(6, ts_cursor(5)),
+        ))?
+        enqueue_server_message(freemix.protocol.ServerMessage.RevisionDelta(ts_delta(5, 6)))?
+        client_connect(mut session, "memory://loopback", 40)?
+        let resumed = client_drain(mut session, 40)?
+        assert resumed.frame_count() == 2
+        assert session.state == ConnectionState.Ready
+        assert session.replica.revision == 6
+    }
+}
+
+test "authority bridge loopback handshake command and resume" {
+    provide { freemix.ingress.Authority.BridgeTest, ClientTransport.AuthorityBridge } {
+        reset_transport()
+        let session = ClientSession.new(ts_config())?
+        client_connect(mut session, "authority://loopback", 0)?
+        match take_outbound_line() {
+            .Some(line) => match freemix.protocol.decode_client_line(line)? {
+                .Handshake(request) => assert request.resume_cursor is .None,
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        let initial = client_drain(mut session, 0)?
+        assert initial.frame_count() == 2
+        assert session.state == ConnectionState.Ready
+        assert session.replica.revision == 3
+        match session.session {
+            .Some(active) => assert active.server == ts_server(),
+            .None => assert false,
+        }
+
+        let command = session.queue_command(
+            freemix.protocol.CommandPayload.Cut,
+            Option.None,
+            Option.None,
+            5,
+        )?
+        assert client_flush(mut session, 5)? == 1
+        match take_outbound_line() {
+            .Some(line) => match freemix.protocol.decode_client_line(line)? {
+                .Command(sent) => {
+                    assert sent.id == command.id
+                    assert sent.idempotency_key == command.idempotency_key
+                }
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        let answer = client_drain(mut session, 6)?
+        assert answer.received_results().len() == 1
+        match session.command_record(command.id) {
+            .Some(record) => assert record.status == CommandStatus.Completed {
+                result: ts_accepted(command.id, 4),
+            },
+            .None => assert false,
+        }
+
+        let backoff = client_disconnect(mut session, 10)
+        assert backoff.attempt == 1
+        client_connect(mut session, "authority://loopback", 20)?
+        let resumed = client_drain(mut session, 20)?
+        assert resumed.frame_count() == 2
+        assert session.state == ConnectionState.Ready
+        assert session.replica.revision == 4
+        assert session.replica.durable_batches_applied == 1
+    }
+}
+
+test "authority bridge rejects handshake when authority unavailable" {
+    provide { freemix.ingress.Authority.Unavailable, ClientTransport.AuthorityBridge } {
+        reset_transport()
+        let session = ClientSession.new(ts_config())?
+        client_connect(mut session, "authority://loopback", 0)?
+        let refused = match (try client_drain(mut session, 0)) {
+            .Err(ClientError.HandshakeRejected { error }) => error.code == "authority_unavailable",
+            _ => false,
+        }
+        assert refused
+        assert session.state == ConnectionState.Disconnected
+    }
+}
+
+test "framing rejects oversized lines resets buffer and requires LF" {
+    let decoder = LineFrameDecoder.new()
+    let huge: Vec<u8> = Vec.new()
+    for _ in 0..(freemix.protocol.MAX_LINE_BYTES + 16) {
+        huge.push_byte('a')
+    }
+    let refused = match (try decoder.push_chunk(huge.view_of())) {
+        .Err(ClientError.LineTooLarge { .. }) => true,
+        _ => false,
+    }
+    assert refused
+    assert decoder.buffered_len() == 0
+    let line = freemix.protocol.encode_server_line(
+        freemix.protocol.ServerMessage.Heartbeat(ts_heartbeat(1, 10)),
+    )?
+    let frames = decoder.push_chunk(std.bytes.of_str(line))?
+    assert frames.len() == 1
+    assert decoder.buffered_len() == 0
+
+    let crlf = LineFrameDecoder.new()
+    let encoded = freemix.protocol.encode_server_line(
+        freemix.protocol.ServerMessage.Heartbeat(ts_heartbeat(2, 20)),
+    )?
+    let body = encoded[0..encoded.len() - 1].clone()
+    let bytes = std.bytes.of_str("${body}\r\n")
+    let rejected_crlf = match (try crlf.push_chunk(bytes.view_of())) {
+        .Err(ClientError.Wire { .. }) => true,
+        _ => false,
+    }
+    assert rejected_crlf
+    assert crlf.buffered_len() == 0
+
+    let partial = LineFrameDecoder.new()
+    let frames_partial = partial.push_chunk(std.bytes.of_str("{\"partial\""))?
+    assert frames_partial.len() == 0
+    assert partial.buffered_len() > 0
+    assert match (try partial.finish()) {
+        .Err(ClientError.TrailingData) => true,
+        _ => false,
+    }
+}

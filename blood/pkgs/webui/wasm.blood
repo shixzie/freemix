@@ -1,0 +1,151 @@
+namespace freemix.webui
+
+// Small host-import-free Wasm C-ABI surface. Blood exports pass [u8]/mut [u8]
+// as (ptr, size_t); scalars are plain. Return conventions:
+//   fm_web_*_json / fm_web_initial_state: byte count written, or negative:
+//     -1 invalid UTF-8 input, -2 JSON decode failure, -3 output buffer too
+//     small, -4 unknown/invalid command code.
+//   fm_web_encode_command: JSON command line (newline terminated) byte count,
+//     or the negative codes above.
+// The reduce export returns a JSON UpdateResult envelope:
+//   { "state": <WebUiState>, "effects": [<Effect>, ...] }
+// The host stores `state` for the next call and executes each effect.
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WasmJsonError {
+    InvalidUtf8
+    DecodeFailed
+    BufferTooSmall
+    UnknownCommand
+}
+
+pub fn WasmJsonError.code(error: WasmJsonError) -> i64 {
+    match error {
+        .InvalidUtf8 => -1
+        .DecodeFailed => -2
+        .BufferTooSmall => -3
+        .UnknownCommand => -4
+    }
+}
+
+priv fn wasm_text(bytes: [u8]) -> Option<str> {
+    try { .Some(std.text.from_utf8_slice(bytes)?) } catch { _ => .None }
+}
+
+pub fn wasm_decode_state_text(text: str) -> Option<WebUiState> {
+    try { .Some(std.json.decode<WebUiState>(text)?) } catch { _ => .None }
+}
+
+pub fn wasm_decode_msg_text(text: str) -> Option<WebUiMsg> {
+    try { .Some(std.json.decode<WebUiMsg>(text)?) } catch { _ => .None }
+}
+
+pub fn wasm_initial_state_json() -> str {
+    let state = WebUiState.initial()
+    std.json.encode(state)
+}
+
+pub fn wasm_reduce_json_impl(state_text: str, msg_text: str) -> Result<str, WasmJsonError> {
+    let state = match wasm_decode_state_text(state_text) {
+        .Some(state) => state,
+        .None => return .Err(.DecodeFailed),
+    }
+    let msg = match wasm_decode_msg_text(msg_text) {
+        .Some(msg) => msg,
+        .None => return .Err(.DecodeFailed),
+    }
+    let result = update(state, msg)
+    .Ok(encode_result_json(result))
+}
+
+pub fn wasm_encode_command_parts(
+    cmd_kind: u64,
+    target: u64,
+    value: i64,
+) -> Result<str, WasmJsonError> {
+    let command = match command_from_code(cmd_kind, target, value) {
+        .Some(command) => command,
+        .None => return .Err(.UnknownCommand),
+    }
+    .Ok(encode_command_json(command))
+}
+
+pub fn wasm_write_text(text: str, mut out: [u8]) -> i64 {
+    if text.len() > out.len() { return -3 }
+    for i in 0..text.len() {
+        out[i] = std.text.byte(text, i)
+    }
+    text.len().to_i64()
+}
+
+pub fn fm_web_tally_light_impl(
+    input: u64,
+    program: u64,
+    preview: u64,
+    manual_active: u64,
+    manual_from: u64,
+    manual_to: u64,
+) -> u64 {
+    let one = freemix.types.InputId { value: 1 }
+    let manual: ManualTransitionStatus = if manual_active != 0 {
+        .Active {
+            state: ManualTransitionState {
+                kind: .Fade,
+                from: freemix.types.InputId { value: manual_from },
+                to: freemix.types.InputId { value: manual_to },
+                interval_start: ManualTransitionPosition.start(),
+                position: ManualTransitionPosition.start(),
+            }
+        }
+    } else {
+        .Inactive
+    }
+    let switcher = SwitcherView {
+        desired_program: one,
+        desired_preview: one,
+        realized_program: freemix.types.InputId { value: program },
+        realized_preview: freemix.types.InputId { value: preview },
+        desired_manual_transition: .Inactive,
+        realized_manual_transition: manual,
+        desired_fade_to_black: FadeToBlackState.live(),
+        realized_fade_to_black: FadeToBlackState.live(),
+    }
+    let light = tally_light_for(freemix.types.InputId { value: input }, switcher)
+    match light {
+        .Program => 0,
+        .Preview => 1,
+        .Idle => 2,
+    }
+}
+
+pub fn fm_web_fade_phase_impl(target_black: u64, position: u64) -> u64 {
+    let numerator = if position > 65_535 { 65_535 } else { position.to_u16() }
+    let phase = FadeToBlackPhase.from_state(target_black != 0, FadeToBlackPosition.new(numerator))
+    match phase {
+        .Live => 0,
+        .FadingToBlack => 1,
+        .Black => 2,
+        .FadingUp => 3,
+    }
+}
+
+pub fn fm_web_duration_frames_impl(
+    milliseconds: u64,
+    numerator: u64,
+    denominator: u64,
+) -> u64 {
+    let max_u32: u64 = 4_294_967_295
+    let ms = if milliseconds > max_u32 { max_u32 } else { milliseconds }
+    let num = if numerator > max_u32 { max_u32 } else { numerator }
+    let den = if denominator > max_u32 { max_u32 } else { denominator }
+    duration_frames(ms.to_u32(), num.to_u32(), den.to_u32()).to_u64()
+}
+
+pub fn fm_web_mix_gain_impl(
+    gain_millidb: i64,
+    muted: u64,
+    soloed: u64,
+    any_soloed: u64,
+) -> i64 {
+    mix_gain_millidb(gain_millidb, muted != 0, soloed != 0, any_soloed != 0)
+}

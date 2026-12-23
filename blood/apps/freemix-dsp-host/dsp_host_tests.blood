@@ -1,0 +1,1179 @@
+namespace freemix_dsp_host_main
+
+priv fn test_config_small() -> DspHostConfig {
+    DspHostConfig {
+        sample_rate_hz: 48_000,
+        channels: 1,
+        block_frames: 16,
+        deadline_micros: 1_000,
+        misses_before_bypass: 1,
+        bypass_ramp_frames: 16,
+    }
+}
+
+priv fn test_configure_message(config: DspHostConfig) -> DspHostMessage {
+    DspHostMessage.Configure {
+        sample_rate_hz: config.sample_rate_hz,
+        channels: config.channels,
+        block_frames: config.block_frames,
+        deadline_micros: config.deadline_micros,
+        misses_before_bypass: config.misses_before_bypass,
+        bypass_ramp_frames: config.bypass_ramp_frames,
+    }
+}
+
+priv fn test_decode_replies(bytes: [u8]) -> Vec<DspHostReply> fails { DspWireError } {
+    let out: Vec<DspHostReply> = Vec.new()
+    if bytes.len() == 0 {
+        return out
+    }
+    let decoder = DspWireDecoder.new(DSP_WIRE_DEFAULT_MAX_PAYLOAD_BYTES)
+    let pushed = DspWireDecoder.push(mut decoder, bytes)
+    let _ = pushed
+    loop {
+        match DspWireDecoder.try_next(mut decoder) {
+            .Frame { payload, .. } => {
+                out.push(decode_dsp_reply_payload(payload)?)
+            },
+            .NeedMore => break,
+            .Failed { error, .. } => fail error,
+        }
+    }
+    out
+}
+
+priv fn test_feed(
+    mut session: DspHostSession,
+    id: u64,
+    message: DspHostMessage,
+) -> (DspSessionOutput, Vec<DspHostReply>) fails { DspWireError } {
+    let frame = encode_dsp_frame(id, message)?
+    let output = process_wire_input(mut session, frame)
+    let replies = test_decode_replies(output.replies.view_of())?
+    (output, replies)
+}
+
+priv fn test_first_reply(replies: Vec<DspHostReply>) -> DspHostReply {
+    assert replies.len() == 1
+    replies[0].clone()
+}
+
+priv fn test_expect_error(replies: Vec<DspHostReply>, code: u16) {
+    assert replies.len() == 1
+    match replies[0] {
+        .Error { code: actual, .. } => assert actual == code,
+        _ => assert false,
+    }
+}
+
+priv fn test_abs(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn test_zero_block(count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        out.push(0.0)
+        i += 1
+    }
+    out
+}
+
+priv fn test_const_block(count: u64, value: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        out.push(value)
+        i += 1
+    }
+    out
+}
+
+priv fn test_close(a: f32, b: f32, eps: f32) -> bool {
+    test_abs(a - b) <= eps
+}
+
+priv fn test_block_samples(message: DspHostMessage) -> Vec<f32> {
+    match message {
+        .Process { samples } => samples.clone(),
+        _ => Vec.new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Codec: framing, payloads, properties
+// ---------------------------------------------------------------------------
+
+test "wire frame header layout is deterministic little-endian FMDH" {
+    let config = test_config_small()
+    let msg = test_configure_message(config)
+    let frame = encode_dsp_frame(0x0102_0304_0506_0708u64, msg.clone())?
+    assert frame.len() == 17 + 1 + 48
+    assert frame[0] == 0x46 && frame[1] == 0x4D && frame[2] == 0x44 && frame[3] == 0x48
+    assert frame[4] == 1
+    assert std.bytes.load_u64_le(frame.view_of(), 5) == 0x0102_0304_0506_0708u64
+    assert std.bytes.load_u32_le(frame.view_of(), 13) == 49
+    assert frame[17] == DSP_TAG_CONFIGURE
+    let decoded = decode_dsp_frame(frame)?
+    assert decoded.0 == 0x0102_0304_0506_0708u64
+    assert decoded.1 == msg
+    // deterministic encoding
+    let again = encode_dsp_frame(0x0102_0304_0506_0708u64, test_configure_message(config))?
+    for i in 0..frame.len() {
+        assert frame[i] == again[i]
+    }
+}
+
+test "all request variants roundtrip through framed bytes" {
+    let messages: Vec<DspHostMessage> = [
+        test_configure_message(test_config_small()),
+        .SetSlot {
+            id: 7,
+            kind: .GainTrim { gain_millidb: -6_000 },
+            latency_frames: 17,
+            cost_micros: 42,
+        },
+        .SetSlot { id: 8, kind: .Polarity, latency_frames: 0, cost_micros: 1 },
+        .SetSlot { id: 9, kind: .ClipCeiling { ceiling_millidb: -3_000 }, latency_frames: 0, cost_micros: 2 },
+        .SetParam { id: 7, param: .GainMillidb { value: -12_000 } },
+        .SetParam { id: 9, param: .CeilingMillidb { value: -1_500 } },
+        .Process { samples: [0.0f32, 0.5, -0.5, 1.25].to_vec() },
+        .Bypass { enabled: true },
+        .Bypass { enabled: false },
+        .SetSlotBypass { id: 7, bypassed: true },
+        .SetSlotEnabled { id: 7, enabled: false },
+        .Reset,
+        .Recover { slot_id: .None },
+        .Recover { slot_id: .Some(7) },
+        .Ping,
+        .Status,
+        .Quit,
+    ]
+    let i: u64 = 0
+    while i < messages.len() {
+        let frame = encode_dsp_frame(i + 100, messages[i].clone())?
+        let decoded = decode_dsp_frame(frame)?
+        assert decoded.0 == i + 100
+        assert decoded.1 == messages[i]
+        i += 1
+    }
+}
+
+test "request codec roundtrip property over random values" (seed: u64, mut t: std.Tape) {
+    for _ in 0..48 {
+        let mode = t.uint_span(0, 11)
+        let id = t.draw<u64>()
+        let message: DspHostMessage = if mode == 0 {
+            .Configure {
+                sample_rate_hz: t.uint_span(8_000, 192_000),
+                channels: t.uint_span(1, 64),
+                block_frames: t.uint_span(16, 8_192),
+                deadline_micros: t.uint_span(100, 1_000_000),
+                misses_before_bypass: t.uint_span(1, 16),
+                bypass_ramp_frames: t.uint_span(0, 65_536),
+            }
+        } else if mode == 1 {
+            let kind_pick = t.uint_span(0, 2)
+            let kind: freemix.audio.HostPluginKind = if kind_pick == 0 {
+                .GainTrim { gain_millidb: t.int_span(-96_000, 24_000) }
+            } else if kind_pick == 1 {
+                .Polarity
+            } else {
+                .ClipCeiling { ceiling_millidb: t.int_span(-60_000, 0) }
+            }
+            .SetSlot {
+                id,
+                kind,
+                latency_frames: t.uint_span(0, 60_000),
+                cost_micros: t.uint_span(0, 1_000_000_000),
+            }
+        } else if mode == 2 {
+            let param: DspHostParam = if t.bool() {
+                .GainMillidb { value: t.int_span(-96_000, 24_000) }
+            } else {
+                .CeilingMillidb { value: t.int_span(-60_000, 0) }
+            }
+            .SetParam { id, param }
+        } else if mode == 3 {
+            let count = t.uint_span(0, 24)
+            let samples: Vec<f32> = Vec.with_capacity(count)
+            let i: u64 = 0
+            while i < count {
+                samples.push((t.int_span(-10_000, 10_000)).to_f32() / 100.0)
+                i += 1
+            }
+            .Process { samples }
+        } else if mode == 4 {
+            .Bypass { enabled: t.bool() }
+        } else if mode == 5 {
+            .SetSlotBypass { id, bypassed: t.bool() }
+        } else if mode == 6 {
+            .SetSlotEnabled { id, enabled: t.bool() }
+        } else if mode == 7 {
+            .Reset
+        } else if mode == 8 {
+            if t.bool() { .Recover { slot_id: .Some(id) } } else { .Recover { slot_id: .None } }
+        } else if mode == 9 {
+            .Ping
+        } else if mode == 10 {
+            .Status
+        } else {
+            .Quit
+        }
+        let frame = encode_dsp_frame(id, message.clone())?
+        let decoded = decode_dsp_frame(frame)?
+        assert decoded.0 == id
+        assert decoded.1 == message
+    }
+}
+
+test "float sample bits roundtrip exactly including special values" {
+    let samples: Vec<f32> = [
+        0.0f32,
+        -0.0,
+        1.0,
+        -1.0,
+        0.1,
+        std.f32.NAN,
+        std.f32.INFINITY,
+        std.f32.NEG_INFINITY,
+        std.f32.MIN_POSITIVE,
+    ].to_vec()
+    let frame = encode_dsp_frame(5, DspHostMessage.Process { samples: samples.clone() })?
+    let decoded = decode_dsp_frame(frame)?
+    let got = test_block_samples(decoded.1)
+    assert got.len() == samples.len()
+    for i in 0..samples.len() {
+        assert got[i].to_bits() == samples[i].to_bits()
+    }
+}
+
+test "reply codec roundtrips block report and status" {
+    let report = freemix.audio.HostBlockReport {
+        input_sequence: 12,
+        output_sequence: 11,
+        has_output: true,
+        elapsed_micros: 150,
+        deadline_micros: 100,
+        deadline_missed: true,
+        consecutive_deadline_misses: 2,
+        total_deadline_misses: 5,
+        substitutions: 1,
+        bypass_reason: .Some(.Deadline),
+        wet_gain_millionths: 250_000,
+    }
+    let slots: Vec<DspHostSlotStatus> = Vec.with_capacity(2)
+    slots.push(DspHostSlotStatus { id: 7, health: .Active, substitutions: 0 })
+    slots.push(DspHostSlotStatus { id: 9, health: .TimedOut, substitutions: 3 })
+    let status = DspHostStatus {
+        lifecycle: .Running,
+        configured: true,
+        bypass_reason: .Some(.Manual),
+        sample_rate_hz: 48_000,
+        channels: 2,
+        block_frames: 128,
+        deadline_micros: 1_000,
+        misses_before_bypass: 3,
+        bypass_ramp_frames: 64,
+        heartbeat_count: 4,
+        block_count: 9,
+        frames_in: 1_152,
+        frames_out: 1_024,
+        missed_deadline_count: 2,
+        consecutive_deadline_misses: 1,
+        bypass_events: 2,
+        substitutions: 1,
+        latency_frames: 128,
+        latency_samples: 256,
+        wet_gain_millionths: 875_000,
+        protocol_errors: 0,
+        slots,
+    }
+    let replies: Vec<DspHostReply> = [
+        .Block { samples: [0.25f32, -0.25].to_vec(), report },
+        .Bypassed { enabled: true, bypass_reason: .Some(.Manual) },
+        .SlotBypassSet { id: 7, bypassed: true, health: .Some(.ManuallyBypassed) },
+        .SlotBypassSet { id: 7, bypassed: false, health: .None },
+        .Recovered { slot_id: .Some(9), restored_count: 1, bypass_reason: .Some(.Deadline) },
+        .Recovered { slot_id: .None, restored_count: 3, bypass_reason: .None },
+        .Pong { heartbeat: 7 },
+        .Status { status },
+        .Error { code: DSP_HOST_ERR_BLOCK_SIZE, detail: "expected 16 got 3".clone() },
+        .QuitAccepted { lifecycle: .Stopped },
+    ]
+    let i: u64 = 0
+    while i < replies.len() {
+        let frame = encode_dsp_reply_frame(i + 200, replies[i].clone())?
+        let decoded = decode_dsp_reply_frame(frame)?
+        assert decoded.0 == i + 200
+        assert decoded.1 == replies[i]
+        i += 1
+    }
+}
+
+test "block report roundtrip property" (seed: u64, mut t: std.Tape) {
+    for _ in 0..48 {
+        let reason_tag = t.uint_span(0, 2)
+        let reason: Option<freemix.audio.BypassReason> = if reason_tag == 0 {
+            .None
+        } else if reason_tag == 1 {
+            .Some(.Manual)
+        } else {
+            .Some(.Deadline)
+        }
+        let report = freemix.audio.HostBlockReport {
+            input_sequence: t.draw<u64>(),
+            output_sequence: t.draw<u64>(),
+            has_output: t.bool(),
+            elapsed_micros: t.draw<u64>(),
+            deadline_micros: t.draw<u64>(),
+            deadline_missed: t.bool(),
+            consecutive_deadline_misses: t.draw<u64>(),
+            total_deadline_misses: t.draw<u64>(),
+            substitutions: t.draw<u64>(),
+            bypass_reason: reason,
+            wet_gain_millionths: t.int_span(-1_000_000, 1_000_000),
+        }
+        let count = t.uint_span(0, 8)
+        let samples: Vec<f32> = Vec.with_capacity(count)
+        let i: u64 = 0
+        while i < count {
+            samples.push((t.int_span(-1000, 1000)).to_f32() / 20.0)
+            i += 1
+        }
+        let reply = DspHostReply.Block { samples, report }
+        let frame = encode_dsp_reply_frame(t.draw<u64>(), reply.clone())?
+        let decoded = decode_dsp_reply_frame(frame)?
+        assert decoded.1 == reply
+    }
+}
+
+test "decoder rejects malformed headers, unsupported version, and oversize frames cleanly" {
+    let decoder = DspWireDecoder.new(32)
+    let valid = encode_dsp_frame(9, DspHostMessage.Ping)?
+    // Bad magic
+    let bad_magic: Vec<u8> = b"XXXX\x01\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x09".to_vec()
+    let pushed = DspWireDecoder.push(mut decoder, bad_magic)
+    assert pushed == bad_magic.len()
+    match DspWireDecoder.try_next(mut decoder) {
+        .Failed { id, error } => {
+            assert id == 0
+            assert error is .BadMagic
+        },
+        _ => assert false,
+    }
+    assert DspWireDecoder.is_empty(decoder)
+    assert DspWireDecoder.protocol_errors(decoder) == 1
+    // Valid frame still decodes after clean reset.
+    let pushed2 = DspWireDecoder.push(mut decoder, valid)
+    assert pushed2 == valid.len()
+    match DspWireDecoder.try_next(mut decoder) {
+        .Frame { id, payload } => {
+            assert id == 9
+            assert decode_dsp_payload(payload)? == DspHostMessage.Ping
+        },
+        _ => assert false,
+    }
+    // Unsupported version
+    let bad_version = encode_dsp_frame(10, DspHostMessage.Ping)?
+    bad_version[4] = 99
+    let pushed3 = DspWireDecoder.push(mut decoder, bad_version)
+    let _ = pushed3
+    match DspWireDecoder.try_next(mut decoder) {
+        .Failed { id, error } => {
+            assert id == 10
+            match error {
+                .UnsupportedVersion { version } => assert version == 99,
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    // Oversize length refused before buffering.
+    let header: Vec<u8> = [
+        DSP_WIRE_MAGIC_0, DSP_WIRE_MAGIC_1, DSP_WIRE_MAGIC_2, DSP_WIRE_MAGIC_3,
+        1,
+        5, 0, 0, 0, 0, 0, 0, 0,
+        100, 0, 0, 0,
+    ].to_vec()
+    let pushed4 = DspWireDecoder.push(mut decoder, header)
+    let _ = pushed4
+    match DspWireDecoder.try_next(mut decoder) {
+        .Failed { id, error } => {
+            assert id == 5
+            match error {
+                .FrameTooLarge { size, maximum } => {
+                    assert size == 100
+                    assert maximum == 32
+                },
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    assert DspWireDecoder.pending_len(decoder) == 0
+}
+
+test "session handles oversized frame length with typed error and recovers" {
+    let session = DspHostSession.new()?
+    let header: Vec<u8> = [
+        DSP_WIRE_MAGIC_0, DSP_WIRE_MAGIC_1, DSP_WIRE_MAGIC_2, DSP_WIRE_MAGIC_3,
+        1,
+        55, 0, 0, 0, 0, 0, 0, 0,
+        0xFF, 0xFF, 0xFF, 0x7F,
+    ].to_vec()
+    let out = process_wire_input(mut session, header)
+    assert out.protocol_errors == 1
+    let replies = test_decode_replies(out.replies.view_of())?
+    assert replies.len() == 1
+    match replies[0] {
+        .Error { code, .. } => assert code == DSP_HOST_ERR_FRAME_TOO_LARGE,
+        _ => assert false,
+    }
+    let (_, next_replies) = test_feed(mut session, 2, DspHostMessage.Status)?
+    assert next_replies.len() == 1
+    match next_replies[0] {
+        .Status { status } => assert status.lifecycle is .Configured,
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Incremental instantiation / partial chunks
+// ---------------------------------------------------------------------------
+
+test "one-byte chunks match whole-buffer feed and partial frames buffer cleanly" {
+    let config = test_config_small()
+    let block_a = test_const_block(16, 0.5)
+    let block_b = test_const_block(16, -0.25)
+    let messages: Vec<DspHostMessage> = [
+        test_configure_message(config),
+        .SetSlot { id: 7, kind: .GainTrim { gain_millidb: -6_000 }, latency_frames: 0, cost_micros: 5 },
+        .Process { samples: block_a.clone() },
+        .Process { samples: block_b.clone() },
+        .Ping,
+        .Status,
+    ]
+    let stream: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < messages.len() {
+        let frame = encode_dsp_frame(i + 1, messages[i].clone())?
+        let j: u64 = 0
+        while j < frame.len() {
+            stream.push(frame[j])
+            j += 1
+        }
+        i += 1
+    }
+
+    let whole = DspHostSession.new()?
+    let out_whole = process_wire_input(mut whole, stream)
+
+    let chunked = DspHostSession.new()?
+    let replies_chunked: Vec<u8> = Vec.new()
+    let j: u64 = 0
+    while j < stream.len() {
+        let out = process_wire_input(mut chunked, stream[j..j + 1])
+        let k: u64 = 0
+        while k < out.replies.len() {
+            replies_chunked.push(out.replies[k])
+            k += 1
+        }
+        j += 1
+    }
+    assert replies_chunked.len() == out_whole.replies.len()
+    for k in 0..replies_chunked.len() {
+        assert replies_chunked[k] == out_whole.replies[k]
+    }
+    assert out_whole.blocks_processed == 2
+    assert out_whole.messages_handled == messages.len()
+    assert out_whole.protocol_errors == 0
+    assert chunked.blocks_processed == 2
+    assert DspHostSession.pending_input_bytes(whole) == 0
+    assert DspHostSession.pending_input_bytes(chunked) == 0
+
+    // Split one frame across three chunks: no reply until complete.
+    let split_session = DspHostSession.new()?
+    let frame = encode_dsp_frame(77, DspHostMessage.Ping)?
+    let first = process_wire_input(mut split_session, frame[0..5])
+    assert first.replies.len() == 0
+    assert first.frames_emitted == 0
+    assert DspHostSession.pending_input_bytes(split_session) == 5
+    let second = process_wire_input(mut split_session, frame[5..12])
+    assert second.replies.len() == 0
+    assert DspHostSession.pending_input_bytes(split_session) == 12
+    let third = process_wire_input(mut split_session, frame[12..frame.len()])
+    assert third.replies.len() > 0
+    let replies = test_decode_replies(third.replies.view_of())?
+    test_expect_error(replies, DSP_HOST_ERR_NOT_RUNNING)
+}
+
+test "fuzz arbitrary random chunks through session and decoder never trap" (seed: u64, mut t: std.Tape) {
+    let session = DspHostSession.new()?
+    for _ in 0..48 {
+        let len = t.uint_span(0, 64)
+        let chunk = t.bytes(len)
+        let out = process_wire_input(mut session, chunk)
+        assert DspHostSession.pending_input_bytes(session) <= DSP_WIRE_HARD_MAX_PAYLOAD_BYTES + DSP_WIRE_HEADER_BYTES
+        let emitted = out.frames_emitted
+        let _ = emitted
+    }
+    // Also fuzz the raw decoder state machine with a small bound.
+    let decoder = DspWireDecoder.new(128)
+    for _ in 0..48 {
+        let len = t.uint_span(0, 64)
+        let chunk = t.bytes(len)
+        let pushed = DspWireDecoder.push(mut decoder, chunk)
+        let _ = pushed
+        let draining = true
+        while draining {
+            match DspWireDecoder.try_next(mut decoder) {
+                .NeedMore => draining = false,
+                .Frame { payload, .. } => {
+                    let decoded: DspHostMessage = try { decode_dsp_payload(payload)? } catch { _ => DspHostMessage.Ping }
+                    let _ = decoded
+                },
+                .Failed { .. } => draining = false,
+            }
+        }
+        assert DspWireDecoder.pending_len(decoder) <= DspWireDecoder.max_frame_bytes(decoder)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Config validation / lifecycle / slot control
+// ---------------------------------------------------------------------------
+
+test "configure validates block size, channels, sample rate, deadline and thresholds" {
+    let session = DspHostSession.new()?
+    let defaults = DspHostConfig.default_config()
+    let bad_configs: Vec<DspHostConfig> = [
+        DspHostConfig { sample_rate_hz: 0, ..defaults },
+        DspHostConfig { sample_rate_hz: 7_999, ..defaults },
+        DspHostConfig { channels: 0, ..defaults },
+        DspHostConfig { channels: 65, ..defaults },
+        DspHostConfig { block_frames: 15, ..defaults },
+        DspHostConfig { block_frames: 8_193, ..defaults },
+        DspHostConfig { deadline_micros: 99, ..defaults },
+        DspHostConfig { deadline_micros: 1_000_001, ..defaults },
+        DspHostConfig { misses_before_bypass: 0, ..defaults },
+        DspHostConfig { bypass_ramp_frames: 65_537, ..defaults },
+    ]
+    let i: u64 = 0
+    while i < bad_configs.len() {
+        let (_, replies) = test_feed(mut session, i + 1, test_configure_message(bad_configs[i]))?
+        test_expect_error(replies, DSP_HOST_ERR_INVALID_CONFIG)
+        assert DspHostSession.lifecycle(session) is .Configured
+        assert !DspHostSession.is_configured(session)
+        i += 1
+    }
+    // Boundary values are accepted.
+    let config = DspHostConfig {
+        sample_rate_hz: 8_000,
+        channels: 1,
+        block_frames: 16,
+        deadline_micros: 100,
+        misses_before_bypass: 1,
+        bypass_ramp_frames: 0,
+    }
+    let (_, replies) = test_feed(mut session, 99, test_configure_message(config))?
+    match test_first_reply(replies) {
+        .Configured { slot_count, latency_samples, block_frames, .. } => {
+            assert slot_count == 1
+            assert latency_samples == 16
+            assert block_frames == 16
+        },
+        _ => assert false,
+    }
+    assert DspHostSession.lifecycle(session) is .Running
+    assert DspHostSession.is_configured(session)
+    // Config is immutable after processing starts.
+    let (_, _) = test_feed(mut session, 100, DspHostMessage.Process { samples: test_const_block(16, 0.0) })?
+    let (_, replies2) = test_feed(mut session, 101, test_configure_message(test_config_small()))?
+    test_expect_error(replies2, DSP_HOST_ERR_ALREADY_CONFIGURED)
+}
+
+test "configure is still allowed in running session before first block" {
+    let session = DspHostSession.new_configured(DspHostConfig.default_config())?
+    assert DspHostSession.lifecycle(session) is .Running
+    let config = test_config_small()
+    let (_, replies) = test_feed(mut session, 1, test_configure_message(config))?
+    match test_first_reply(replies) {
+        .Configured { block_frames, channels, .. } => {
+            assert block_frames == 16
+            assert channels == 1
+        },
+        _ => assert false,
+    }
+    let (_, replies2) = test_feed(mut session, 2, DspHostMessage.Ping)?
+    match test_first_reply(replies2) {
+        .Pong { heartbeat } => assert heartbeat == 1,
+        _ => assert false,
+    }
+}
+
+test "lifecycle, ping, bypass, status, quit and invalid states" {
+    let session = DspHostSession.new()?
+    // Ping before Configure is refused.
+    let (_, replies0) = test_feed(mut session, 1, DspHostMessage.Ping)?
+    test_expect_error(replies0, DSP_HOST_ERR_NOT_RUNNING)
+    let (_, replies1) = test_feed(mut session, 2, DspHostMessage.Process { samples: test_zero_block(32) })?
+    test_expect_error(replies1, DSP_HOST_ERR_NOT_RUNNING)
+
+    let (_, configured) = test_feed(mut session, 3, test_configure_message(test_config_small()))?
+    assert configured.len() == 1
+    let (_, pong) = test_feed(mut session, 4, DspHostMessage.Ping)?
+    match test_first_reply(pong) {
+        .Pong { heartbeat } => assert heartbeat == 1,
+        _ => assert false,
+    }
+    let (_, pong2) = test_feed(mut session, 5, DspHostMessage.Ping)?
+    match test_first_reply(pong2) {
+        .Pong { heartbeat } => assert heartbeat == 2,
+        _ => assert false,
+    }
+    let (_, bypassed) = test_feed(mut session, 6, DspHostMessage.Bypass { enabled: true })?
+    match test_first_reply(bypassed) {
+        .Bypassed { enabled, bypass_reason } => {
+            assert enabled
+            assert bypass_reason is .Some(.Manual)
+        },
+        _ => assert false,
+    }
+    let (_, status_replies) = test_feed(mut session, 7, DspHostMessage.Status)?
+    match test_first_reply(status_replies) {
+        .Status { status } => {
+            assert status.lifecycle is .Running
+            assert status.configured
+            assert status.heartbeat_count == 2
+            assert status.bypass_reason is .Some(.Manual)
+            assert status.bypass_events == 1
+            assert status.slots.len() == 1
+            assert status.slots[0].id == 1
+        },
+        _ => assert false,
+    }
+    let (_, cleared) = test_feed(mut session, 8, DspHostMessage.Bypass { enabled: false })?
+    match test_first_reply(cleared) {
+        .Bypassed { enabled, bypass_reason } => {
+            assert !enabled
+            assert bypass_reason is .None
+        },
+        _ => assert false,
+    }
+    let (_, quit) = test_feed(mut session, 9, DspHostMessage.Quit)?
+    match test_first_reply(quit) {
+        .QuitAccepted { lifecycle } => assert lifecycle is .Stopped,
+        _ => assert false,
+    }
+    assert DspHostSession.lifecycle(session) is .Stopped
+    let (output, after) = test_feed(mut session, 10, DspHostMessage.Ping)?
+    test_expect_error(after, DSP_HOST_ERR_NOT_RUNNING)
+    assert output.should_quit
+}
+
+test "slot load, param set, enable/disable bypass and health reporting" {
+    let session = DspHostSession.new()?
+    let (_, replies) = test_feed(mut session, 1, test_configure_message(test_config_small()))?
+    assert replies.len() == 1
+    // Load slot 7 gain trim.
+    let (_, slot_replies) = test_feed(
+        mut session,
+        2,
+        DspHostMessage.SetSlot {
+            id: 7,
+            kind: .GainTrim { gain_millidb: -6_000 },
+            latency_frames: 0,
+            cost_micros: 5,
+        },
+    )?
+    match test_first_reply(slot_replies) {
+        .SlotSet { id, slot_count } => {
+            assert id == 7
+            assert slot_count == 2
+        },
+        _ => assert false,
+    }
+    // Param set updates gain, wrong kind refused.
+    let (_, param_replies) = test_feed(mut session, 3, DspHostMessage.SetParam { id: 7, param: .GainMillidb { value: -12_000 } })?
+    match test_first_reply(param_replies) {
+        .ParamSet { id, .. } => assert id == 7,
+        _ => assert false,
+    }
+    let (_, wrong_replies) = test_feed(mut session, 4, DspHostMessage.SetParam { id: 7, param: .CeilingMillidb { value: -100 } })?
+    test_expect_error(wrong_replies, DSP_HOST_ERR_WRONG_PARAM)
+    let (_, unknown_replies) = test_feed(mut session, 5, DspHostMessage.SetParam { id: 99, param: .GainMillidb { value: 0 } })?
+    test_expect_error(unknown_replies, DSP_HOST_ERR_UNKNOWN_SLOT)
+    // Disable via SetSlotEnabled(false) -> bypassed.
+    let (_, disabled_replies) = test_feed(mut session, 6, DspHostMessage.SetSlotEnabled { id: 7, enabled: false })?
+    match test_first_reply(disabled_replies) {
+        .SlotBypassSet { id, bypassed, health } => {
+            assert id == 7
+            assert bypassed
+            assert health is .Some(.ManuallyBypassed)
+        },
+        _ => assert false,
+    }
+    let (_, enabled_replies) = test_feed(mut session, 7, DspHostMessage.SetSlotBypass { id: 7, bypassed: false })?
+    match test_first_reply(enabled_replies) {
+        .SlotBypassSet { id, bypassed, health } => {
+            assert id == 7
+            assert !bypassed
+            assert health is .Some(.Active)
+        },
+        _ => assert false,
+    }
+    let (_, bad_slot) = test_feed(mut session, 8, DspHostMessage.SetSlotBypass { id: 42, bypassed: true })?
+    test_expect_error(bad_slot, DSP_HOST_ERR_UNKNOWN_SLOT)
+}
+
+// ---------------------------------------------------------------------------
+// DSP pipeline: latency, bypass, deadline, quarantine/recovery
+// ---------------------------------------------------------------------------
+
+test "one-block latency and manual bypass dry ramp align output blocks" {
+    let session = DspHostSession.new()?
+    let config = test_config_small()
+    let (_, _) = test_feed(mut session, 1, test_configure_message(config))?
+    let (_, _) = test_feed(
+        mut session,
+        2,
+        DspHostMessage.SetSlot {
+            id: 7,
+            kind: .GainTrim { gain_millidb: -6_000 },
+            latency_frames: 0,
+            cost_micros: 5,
+        },
+    )?
+    let gain = freemix.audio.db_to_linear(-6_000)
+    let block_a = test_const_block(16, 1.0)
+    let (_, replies_a) = test_feed(mut session, 3, DspHostMessage.Process { samples: block_a.clone() })?
+    match test_first_reply(replies_a) {
+        .Block { samples, report } => {
+            assert samples.len() == 16
+            for i in 0..16 {
+                assert samples[i] == 0.0
+            }
+            assert report.input_sequence == 1
+            assert !report.has_output
+            assert report.output_sequence == 0
+            assert report.bypass_reason is .None
+            assert report.wet_gain_millionths == 1_000_000
+        },
+        _ => assert false,
+    }
+    assert DspHostSession.latency_samples(session) == 16
+    let block_b = test_const_block(16, 0.5)
+    let (_, replies_b) = test_feed(mut session, 4, DspHostMessage.Process { samples: block_b.clone() })?
+    match test_first_reply(replies_b) {
+        .Block { samples, report } => {
+            assert report.input_sequence == 2
+            assert report.has_output
+            assert report.output_sequence == 1
+            for i in 0..16 {
+                assert test_close(samples[i], gain, 0.0005)
+            }
+        },
+        _ => assert false,
+    }
+    // Engage manual bypass: output ramps from wet to dry over 16 frames.
+    let (_, _) = test_feed(mut session, 5, DspHostMessage.Bypass { enabled: true })?
+    let block_c = test_const_block(16, 0.75)
+    let (_, replies_c) = test_feed(mut session, 6, DspHostMessage.Process { samples: block_c.clone() })?
+    match test_first_reply(replies_c) {
+        .Block { samples, report } => {
+            assert report.bypass_reason is .Some(.Manual)
+            assert report.has_output
+            assert report.output_sequence == 2
+            // First frame still full wet (gain*0.5), last frame nearly full dry (0.5).
+            assert test_close(samples[0], 0.5 * gain, 0.0005)
+            assert samples[15] > samples[0]
+            assert test_close(samples[15], 0.5, 0.05)
+            assert report.wet_gain_millionths == 0
+        },
+        _ => assert false,
+    }
+    // Fully dry now: output is the delayed dry block C.
+    let block_d = test_const_block(16, 0.25)
+    let (_, replies_d) = test_feed(mut session, 7, DspHostMessage.Process { samples: block_d.clone() })?
+    match test_first_reply(replies_d) {
+        .Block { samples, report } => {
+            assert report.bypass_reason is .Some(.Manual)
+            for i in 0..16 {
+                assert test_close(samples[i], 0.75, 0.0005)
+            }
+        },
+        _ => assert false,
+    }
+    let (_, status_replies) = test_feed(mut session, 8, DspHostMessage.Status)?
+    match test_first_reply(status_replies) {
+        .Status { status } => {
+            assert status.lifecycle is .Running
+            assert status.bypass_reason is .Some(.Manual)
+            assert status.wet_gain_millionths == 0
+            assert status.frames_in == 64
+            assert status.frames_out == 48
+            assert status.bypass_events == 1
+            assert status.block_count == 4
+        },
+        _ => assert false,
+    }
+}
+
+test "nonfinite input and wrong block size are refused without changing sequence" {
+    let session = DspHostSession.new()?
+    let config = test_config_small()
+    let (_, _) = test_feed(mut session, 1, test_configure_message(config))?
+    let (_, wrong) = test_feed(mut session, 2, DspHostMessage.Process { samples: test_zero_block(15) })?
+    test_expect_error(wrong, DSP_HOST_ERR_BLOCK_SIZE)
+    let bad_block: Vec<f32> = test_zero_block(16)
+    bad_block[3] = std.f32.NAN
+    let (_, nonfinite) = test_feed(mut session, 3, DspHostMessage.Process { samples: bad_block })?
+    test_expect_error(nonfinite, DSP_HOST_ERR_NON_FINITE)
+    assert DspHostSession.blocks_processed(session) == 0
+    let (_, ok_replies) = test_feed(mut session, 4, DspHostMessage.Process { samples: test_const_block(16, 1.0) })?
+    match test_first_reply(ok_replies) {
+        .Block { report, .. } => assert report.input_sequence == 1,
+        _ => assert false,
+    }
+}
+
+test "deadline overrun quarantines slot, engages bypass, and returns dry passthrough" {
+    let session = DspHostSession.new()?
+    let config = DspHostConfig {
+        sample_rate_hz: 48_000,
+        channels: 1,
+        block_frames: 16,
+        deadline_micros: 100,
+        misses_before_bypass: 1,
+        bypass_ramp_frames: 16,
+    }
+    let (_, _) = test_feed(mut session, 1, test_configure_message(config))?
+    let (_, _) = test_feed(
+        mut session,
+        2,
+        DspHostMessage.SetSlot {
+            id: 9,
+            kind: .GainTrim { gain_millidb: -6_000 },
+            latency_frames: 0,
+            cost_micros: 150,
+        },
+    )?
+    let (_, first) = test_feed(mut session, 3, DspHostMessage.Process { samples: test_const_block(16, 0.5) })?
+    match test_first_reply(first) {
+        .Block { samples, report } => {
+            assert !report.has_output
+            assert report.deadline_missed
+            assert report.elapsed_micros == 150
+            assert report.deadline_micros == 100
+            assert report.substitutions == 1
+            assert report.consecutive_deadline_misses == 1
+            assert report.bypass_reason is .Some(.Deadline)
+            assert report.wet_gain_millionths == 1_000_000
+            for i in 0..16 {
+                assert samples[i] == 0.0
+            }
+        },
+        _ => assert false,
+    }
+    let (_, status1) = test_feed(mut session, 4, DspHostMessage.Status)?
+    match test_first_reply(status1) {
+        .Status { status } => {
+            assert status.bypass_reason is .Some(.Deadline)
+            assert status.missed_deadline_count == 1
+            assert status.bypass_events == 1
+            assert status.slots.len() == 2
+            let slot9 = status.slots[1]
+            assert slot9.id == 9
+            assert slot9.health is .TimedOut
+            assert slot9.substitutions == 1
+        },
+        _ => assert false,
+    }
+    // Second block: quarantined slot is skipped, sticky bypass preserves dry.
+    let (_, second) = test_feed(mut session, 5, DspHostMessage.Process { samples: test_const_block(16, 0.25) })?
+    match test_first_reply(second) {
+        .Block { samples, report } => {
+            assert report.has_output
+            assert !report.deadline_missed
+            assert report.substitutions == 0
+            assert report.bypass_reason is .Some(.Deadline)
+            // Delayed block A was substituted at the slot, so wet == dry == 0.5.
+            for i in 0..16 {
+                assert test_close(samples[i], 0.5, 0.0005)
+            }
+            assert report.wet_gain_millionths == 0
+        },
+        _ => assert false,
+    }
+    // Third block: fully dry, delayed block B (0.25).
+    let (_, third) = test_feed(mut session, 6, DspHostMessage.Process { samples: test_const_block(16, 0.75) })?
+    match test_first_reply(third) {
+        .Block { samples, report } => {
+            assert report.bypass_reason is .Some(.Deadline)
+            for i in 0..16 {
+                assert test_close(samples[i], 0.25, 0.0005)
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "three consecutive deadline misses engage sticky bypass exactly at threshold" {
+    let session = DspHostSession.new()?
+    let config = DspHostConfig {
+        sample_rate_hz: 48_000,
+        channels: 1,
+        block_frames: 16,
+        deadline_micros: 100,
+        misses_before_bypass: 3,
+        bypass_ramp_frames: 16,
+    }
+    // Load three slow slots before Configure.
+    let (_, _) = test_feed(mut session, 1, DspHostMessage.SetSlot {
+        id: 11,
+        kind: .GainTrim { gain_millidb: -6_000 },
+        latency_frames: 0,
+        cost_micros: 150,
+    })?
+    let (_, _) = test_feed(mut session, 2, DspHostMessage.SetSlot {
+        id: 12,
+        kind: .GainTrim { gain_millidb: -6_000 },
+        latency_frames: 0,
+        cost_micros: 150,
+    })?
+    let (_, _) = test_feed(mut session, 3, DspHostMessage.SetSlot {
+        id: 13,
+        kind: .GainTrim { gain_millidb: -6_000 },
+        latency_frames: 0,
+        cost_micros: 150,
+    })?
+    let (_, _) = test_feed(mut session, 4, test_configure_message(config))?
+    // Disable slots 12 and 13 so each block has exactly one runnable slow slot.
+    let (_, _) = test_feed(mut session, 5, DspHostMessage.SetSlotBypass { id: 12, bypassed: true })?
+    let (_, _) = test_feed(mut session, 6, DspHostMessage.SetSlotBypass { id: 13, bypassed: true })?
+
+    let (_, first) = test_feed(mut session, 7, DspHostMessage.Process { samples: test_const_block(16, 0.5) })?
+    match test_first_reply(first) {
+        .Block { report, .. } => {
+            assert report.deadline_missed
+            assert report.consecutive_deadline_misses == 1
+            assert report.bypass_reason is .None
+        },
+        _ => assert false,
+    }
+    // Enable slot 12 for the second miss.
+    let (_, _) = test_feed(mut session, 8, DspHostMessage.SetSlotBypass { id: 12, bypassed: false })?
+    let (_, second) = test_feed(mut session, 9, DspHostMessage.Process { samples: test_const_block(16, 0.5) })?
+    match test_first_reply(second) {
+        .Block { report, .. } => {
+            assert report.deadline_missed
+            assert report.consecutive_deadline_misses == 2
+            assert report.bypass_reason is .None
+        },
+        _ => assert false,
+    }
+    // Enable slot 13 for the third miss, which engages sticky bypass.
+    let (_, _) = test_feed(mut session, 10, DspHostMessage.SetSlotBypass { id: 13, bypassed: false })?
+    let (_, third) = test_feed(mut session, 11, DspHostMessage.Process { samples: test_const_block(16, 0.5) })?
+    match test_first_reply(third) {
+        .Block { report, .. } => {
+            assert report.deadline_missed
+            assert report.consecutive_deadline_misses == 3
+            assert report.bypass_reason is .Some(.Deadline)
+        },
+        _ => assert false,
+    }
+    let (_, status_replies) = test_feed(mut session, 12, DspHostMessage.Status)?
+    match test_first_reply(status_replies) {
+        .Status { status } => {
+            assert status.bypass_reason is .Some(.Deadline)
+            assert status.missed_deadline_count == 3
+            assert status.bypass_events == 1
+            assert status.consecutive_deadline_misses == 3
+            assert status.slots.len() == 4
+            assert status.slots[0].id == 1
+            assert status.slots[0].health is .Active
+            assert status.slots[1].health is .TimedOut
+            assert status.slots[2].health is .TimedOut
+            assert status.slots[3].health is .TimedOut
+        },
+        _ => assert false,
+    }
+}
+
+test "recover restores quarantined slots and reset flushes pipeline cleanly" {
+    let session = DspHostSession.new()?
+    let config = DspHostConfig {
+        sample_rate_hz: 48_000,
+        channels: 1,
+        block_frames: 16,
+        deadline_micros: 100,
+        misses_before_bypass: 1,
+        bypass_ramp_frames: 16,
+    }
+    let (_, _) = test_feed(mut session, 1, test_configure_message(config))?
+    let (_, _) = test_feed(mut session, 2, DspHostMessage.SetSlot {
+        id: 9,
+        kind: .GainTrim { gain_millidb: -6_000 },
+        latency_frames: 0,
+        cost_micros: 150,
+    })?
+    let (_, _) = test_feed(mut session, 3, DspHostMessage.Process { samples: test_const_block(16, 0.5) })?
+    let (_, status1) = test_feed(mut session, 4, DspHostMessage.Status)?
+    match test_first_reply(status1) {
+        .Status { status } => assert status.bypass_reason is .Some(.Deadline),
+        _ => assert false,
+    }
+    // Recover all slots: clears deadline bypass and quarantined health.
+    let (_, recovered) = test_feed(mut session, 5, DspHostMessage.Recover { slot_id: .None })?
+    match test_first_reply(recovered) {
+        .Recovered { slot_id, restored_count, bypass_reason } => {
+            assert slot_id is .None
+            assert restored_count == 2
+            assert bypass_reason is .None
+        },
+        _ => assert false,
+    }
+    let (_, status2) = test_feed(mut session, 6, DspHostMessage.Status)?
+    match test_first_reply(status2) {
+        .Status { status } => {
+            assert status.bypass_reason is .None
+            assert status.consecutive_deadline_misses == 0
+            assert status.slots[1].id == 9
+            assert status.slots[1].health is .Active
+        },
+        _ => assert false,
+    }
+    // Replace the expensive slot with a fast one and confirm processing resumes.
+    let (_, _) = test_feed(mut session, 7, DspHostMessage.SetSlot {
+        id: 9,
+        kind: .GainTrim { gain_millidb: -6_000 },
+        latency_frames: 0,
+        cost_micros: 5,
+    })?
+    let gain = freemix.audio.db_to_linear(-6_000)
+    let (_, _) = test_feed(mut session, 8, DspHostMessage.Process { samples: test_const_block(16, 1.0) })?
+    let (_, replies) = test_feed(mut session, 9, DspHostMessage.Process { samples: test_const_block(16, 0.5) })?
+    match test_first_reply(replies) {
+        .Block { samples, report } => {
+            assert report.bypass_reason is .None
+            assert report.deadline_missed == false
+            for i in 0..16 {
+                assert test_close(samples[i], gain, 0.0005)
+            }
+        },
+        _ => assert false,
+    }
+    // Trigger quarantine again and Reset: chain restarts at sequence 1/silence.
+    let (_, _) = test_feed(mut session, 10, DspHostMessage.SetSlot {
+        id: 9,
+        kind: .GainTrim { gain_millidb: -6_000 },
+        latency_frames: 0,
+        cost_micros: 150,
+    })?
+    let (_, _) = test_feed(mut session, 11, DspHostMessage.Process { samples: test_const_block(16, 0.5) })?
+    let (_, reset_reply) = test_feed(mut session, 12, DspHostMessage.Reset)?
+    match test_first_reply(reset_reply) {
+        .ResetComplete { lifecycle, latency_samples } => {
+            assert lifecycle is .Running
+            assert latency_samples == 16
+        },
+        _ => assert false,
+    }
+    let (_, status3) = test_feed(mut session, 13, DspHostMessage.Status)?
+    match test_first_reply(status3) {
+        .Status { status } => {
+            assert status.bypass_reason is .None
+            assert status.block_count == 0
+            assert status.frames_in == 0
+            assert status.frames_out == 0
+            assert status.bypass_events == 0
+            assert status.slots[1].health is .Active
+        },
+        _ => assert false,
+    }
+    let (_, after_reset) = test_feed(mut session, 14, DspHostMessage.Process { samples: test_const_block(16, 1.0) })?
+    match test_first_reply(after_reset) {
+        .Block { samples, report } => {
+            assert report.input_sequence == 1
+            assert !report.has_output
+            for i in 0..16 {
+                assert samples[i] == 0.0
+            }
+        },
+        _ => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI and self-test
+// ---------------------------------------------------------------------------
+
+test "cli args parse source options, help/version, and reject bad invocations" {
+    let action = parse_dsp_host_args(["--block-frames", "512", "--channels", "8", "--deadline-us", "2000"].to_vec())?
+    match action {
+        .Run { config } => {
+            assert config.block_frames == 512
+            assert config.channels == 8
+            assert config.deadline_micros == 2_000
+            assert config.sample_rate_hz == 48_000
+        },
+        _ => assert false,
+    }
+    assert parse_dsp_host_args(["--help"].to_vec())? is .Help
+    assert parse_dsp_host_args(["-h"].to_vec())? is .Help
+    assert parse_dsp_host_args(["--version"].to_vec())? is .Version
+    assert parse_dsp_host_args(["--self-test"].to_vec())? is .SelfTest
+    assert parse_dsp_host_args(["--demo"].to_vec())? is .SelfTest
+
+    let bad_values: Vec<Vec<str>> = [
+        ["--block-frames", "15"].to_vec(),
+        ["--channels", "0"].to_vec(),
+        ["--deadline-us", "99"].to_vec(),
+        ["--block-frames"].to_vec(),
+        ["--channels", "abc"].to_vec(),
+        ["--block-frames", "16", "--block-frames", "16"].to_vec(),
+        ["--bogus"].to_vec(),
+        ["positional"].to_vec(),
+    ]
+    let i: u64 = 0
+    while i < bad_values.len() {
+        let refused = try {
+            let _ = parse_dsp_host_args(bad_values[i].clone())?
+            false
+        } catch {
+            _ => true
+        }
+        assert refused
+        i += 1
+    }
+}
+
+test "self-test runs deterministic DSP session with expected summary stats" {
+    let summary = run_self_test()?
+    assert summary.mode == "self-test"
+    assert summary.blocks == 16
+    assert summary.frames_in == 2_048
+    assert summary.frames_out == 1_920
+    assert summary.latency_samples == 256
+    assert summary.latency_frames == 128
+    assert summary.bypass_events == 0
+    assert summary.substitutions == 0
+    assert summary.deadline_misses == 0
+    assert summary.wet_gain_millionths == 1_000_000
+    assert summary.peak_in > 0.5 && summary.peak_in < 0.6
+    assert summary.peak_out > 0.25 && summary.peak_out < 0.3
+    assert summary.peak_out < summary.peak_in
+    assert summary.reference_peak > 0.25 && summary.reference_peak < 0.3
+    assert test_abs((summary.reference_peak - summary.peak_out).to_f32()) < 0.0001
+    // JSON encoding of the summary produces the expected keys.
+    let json = std.json.encode(summary)
+    assert json.contains("\"frames_in\":2048")
+    assert json.contains("\"latency_samples\":256")
+    assert json.contains("\"bypass_events\":0")
+    let again = run_self_test()?
+    assert again.peak_in == summary.peak_in
+    assert again.peak_out == summary.peak_out
+}

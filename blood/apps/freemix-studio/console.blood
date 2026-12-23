@@ -1,0 +1,840 @@
+namespace freemix_studio_main
+
+/// One line of operator input translated by the console parser.
+@derive(Eq, Show)
+pub enum StudioOperatorCommand {
+    Preview { input: u64 }
+    Cut
+    Fade { ms: Option<u64> }
+    Transition { kind: freemix.protocol.AutoTransitionKind, ms: Option<u64> }
+    FadeToBlack { target: Option<bool> }
+    OverlayTake { channel: u8, source: u64 }
+    OverlayOff { channel: u8 }
+    Status
+    Role { role: freemix.protocol.Role }
+    Help
+    Quit
+    Empty
+    Invalid { message: str }
+}
+
+/// Live console session state wrapping the pure `freemix.ui` StudioModel.
+@derive(Eq)
+pub struct StudioConsoleState {
+    pub model: freemix.ui.StudioModel
+    pub token: Option<str>
+    pub role: freemix.protocol.Role
+    pub frame_rate: freemix.types.FrameRate
+    pub now_ms: u64
+    pub done: bool
+}
+
+pub fn StudioConsoleState.new(token: Option<str>, role: freemix.protocol.Role) -> StudioConsoleState {
+    StudioConsoleState {
+        model: freemix.ui.StudioModel.new(),
+        token: token.clone(),
+        role,
+        frame_rate: freemix.types.FPS_25,
+        now_ms: 0u64,
+        done: false,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum StudioLineKind {
+    Continue
+    Quit
+    Info
+    Error
+    Refused
+    Accepted
+    Rejected
+}
+
+@derive(Eq)
+pub struct StudioLineResult {
+    pub state: StudioConsoleState
+    pub output: str
+    pub kind: StudioLineKind
+}
+
+@derive(Eq, Show)
+pub struct StudioRunResult {
+    pub exit_code: u8
+    pub stdout: str
+    pub stderr: str
+}
+
+pub fn StudioRunResult.failure(exit_code: u8, message: str) -> StudioRunResult {
+    StudioRunResult { exit_code, stdout: "", stderr: message.clone() }
+}
+
+priv fn studio_pending_count(model: freemix.ui.StudioModel) -> u64 {
+    let count: u64 = 0u64
+    for entry in model.tracker.entries {
+        match entry.phase {
+            .Queued | .InFlight | .AwaitingEvent { .. } => { count += 1u64 },
+            _ => (),
+        }
+    }
+    count
+}
+
+pub fn studio_input_label(model: freemix.ui.StudioModel, id: freemix.types.InputId) -> str {
+    for entry in model.inputs {
+        if entry.input.value == id.value {
+            return "${id.value} \"${entry.name}\""
+        }
+    }
+    "${id.value} (unknown)"
+}
+
+pub fn studio_connection_text(model: freemix.ui.StudioModel) -> str {
+    match freemix.ui.connection_card(
+        model.connection,
+        model.has_view,
+        Option.None,
+        Option.None,
+    ) {
+        .Some(card) => "${card.title}: ${card.detail}",
+        .None => model.connection.operator_label(),
+    }
+}
+
+pub fn studio_overlay_summary(state: StudioConsoleState) -> str {
+    let model: freemix.ui.StudioModel = state.model.clone()
+    let gate = freemix.ui.studio_gate(model.clone())
+    let overlay_gate = freemix.ui.OverlayGate.from_control(gate)
+    let out: str = ""
+    let channel: u8 = 1u8
+    while channel <= 8u8 {
+        match model.overlay_panel.channel_view(overlay_gate, channel) {
+            .Some(view) => {
+                let pending: bool = match view.pending {
+                    .Some(_) => true,
+                    .None => false,
+                }
+                if view.desired_active || view.confirmed_active || pending {
+                    if out.len > 0u64 {
+                        out.push(" ")
+                    }
+                    let flag: str = if view.desired_active { "on" } else { "off" }
+                    out.push("ch${view.channel}=${flag}:${view.source_name}")
+                    if pending { out.push("*") }
+                }
+            },
+            .None => (),
+        }
+        channel += 1u8
+    }
+    if out.len == 0u64 { "none".clone() } else { out }
+}
+
+/// Concise operator status bar rendered from the pure UI model projections.
+pub fn studio_status_bar(state: StudioConsoleState) -> str {
+    let model: freemix.ui.StudioModel = state.model.clone()
+    let program = freemix.ui.studio_effective_program(model.clone())
+    let preview = freemix.ui.studio_effective_preview(model.clone())
+    let ftb_target: bool = freemix.ui.studio_effective_ftb_target(model.clone())
+    let ftb_number: u16 = freemix.ui.studio_effective_fade_to_black(model.clone()).position.numerator
+    let pending: u64 = studio_pending_count(model.clone())
+    let connection: str = studio_connection_text(model.clone())
+    let role_token: str = freemix.protocol.Role.token(state.role)
+    let out: str = ""
+    out.push("─ Freemix Studio ─ show=\"${model.show_name}\" rev=${model.revision} conn=${connection} role=${role_token} pending=${pending}\n")
+    let ftb_text: str = if ftb_target { "on" } else { "off" }
+    out.push("  PROGRAM ${studio_input_label(model.clone(), program)}  PREVIEW ${studio_input_label(model.clone(), preview)}  FTB ${ftb_text} (${ftb_number}/65535)\n")
+    out.push("  OVERLAYS ${studio_overlay_summary(state.clone())}\n")
+    out
+}
+
+priv fn studio_parse_u64_arg(text: str, what: str) -> Result<u64, str> {
+    let parsed: Result<u64, str> = try {
+        let value: u64 = std.num.parse_u64(text.clone())?
+        Result.Ok(value)
+    } catch {
+        _ => Result.Err("invalid ${what} `${text}`"),
+    }
+    parsed
+}
+
+/// Parses one operator line into a console command (pure; no I/O).
+pub fn parse_operator_line(line: str) -> StudioOperatorCommand {
+    let trimmed: str = line.trim()
+    let words: Vec<str> = std.text.split_whitespace(trimmed.clone())
+    if words.len() == 0u64 {
+        return StudioOperatorCommand.Empty
+    }
+    let verb: str = words[0].clone()
+    if verb == "preview" || verb == "select" {
+        if words.len() != 2u64 {
+            return StudioOperatorCommand.Invalid { message: "usage: preview <input>".clone() }
+        }
+        match studio_parse_u64_arg(words[1].clone(), "input id") {
+            .Ok(input) => if input == 0u64 {
+                StudioOperatorCommand.Invalid { message: "input id must be a positive integer".clone() }
+            } else {
+                StudioOperatorCommand.Preview { input }
+            },
+            .Err(message) => StudioOperatorCommand.Invalid { message },
+        }
+    } else if verb == "cut" {
+        if words.len() != 1u64 {
+            return StudioOperatorCommand.Invalid { message: "usage: cut".clone() }
+        }
+        StudioOperatorCommand.Cut
+    } else if verb == "fade" {
+        if words.len() > 2u64 {
+            return StudioOperatorCommand.Invalid { message: "usage: fade [ms]".clone() }
+        }
+        let ms: Option<u64> = .None
+        if words.len() == 2u64 {
+            match studio_parse_u64_arg(words[1].clone(), "duration ms") {
+                .Ok(value) => { ms = Option.Some(value) },
+                .Err(message) => return StudioOperatorCommand.Invalid { message },
+            }
+        }
+        StudioOperatorCommand.Fade { ms }
+    } else if verb == "transition" {
+        if words.len() < 2u64 || words.len() > 3u64 {
+            return StudioOperatorCommand.Invalid { message: "usage: transition <kind> [ms]".clone() }
+        }
+        let kind = match freemix.protocol.AutoTransitionKind.from_token(words[1].clone()) {
+            .Some(value) => value,
+            .None => return StudioOperatorCommand.Invalid {
+                message: "unknown transition kind `${words[1]}` (fade, wipe, slide, zoom, cube, ...)".clone()
+            },
+        }
+        let ms: Option<u64> = .None
+        if words.len() == 3u64 {
+            match studio_parse_u64_arg(words[2].clone(), "duration ms") {
+                .Ok(value) => { ms = Option.Some(value) },
+                .Err(message) => return StudioOperatorCommand.Invalid { message },
+            }
+        }
+        StudioOperatorCommand.Transition { kind, ms }
+    } else if verb == "ftb" {
+        if words.len() == 1u64 {
+            StudioOperatorCommand.FadeToBlack { target: .None }
+        } else if words.len() == 2u64 {
+            if words[1] == "on" {
+                StudioOperatorCommand.FadeToBlack { target: Option.Some(true) }
+            } else if words[1] == "off" {
+                StudioOperatorCommand.FadeToBlack { target: Option.Some(false) }
+            } else {
+                StudioOperatorCommand.Invalid { message: "usage: ftb [on|off]".clone() }
+            }
+        } else {
+            StudioOperatorCommand.Invalid { message: "usage: ftb [on|off]".clone() }
+        }
+    } else if verb == "overlay" {
+        if words.len() != 3u64 {
+            return StudioOperatorCommand.Invalid { message: "usage: overlay <channel> <input|off>".clone() }
+        }
+        let channel = match studio_parse_u64_arg(words[1].clone(), "overlay channel") {
+            .Ok(value) => value,
+            .Err(message) => return StudioOperatorCommand.Invalid { message },
+        }
+        if channel < 1u64 || channel > 8u64 {
+            return StudioOperatorCommand.Invalid { message: "overlay channel must be 1..=8".clone() }
+        }
+        let channel_u8: u8 = channel.to_u8()
+        if words[2] == "off" {
+            StudioOperatorCommand.OverlayOff { channel: channel_u8 }
+        } else {
+            match studio_parse_u64_arg(words[2].clone(), "overlay source") {
+                .Ok(source) => if source == 0u64 {
+                    StudioOperatorCommand.Invalid { message: "overlay source must be a positive input id".clone() }
+                } else {
+                    StudioOperatorCommand.OverlayTake { channel: channel_u8, source }
+                },
+                .Err(message) => StudioOperatorCommand.Invalid { message },
+            }
+        }
+    } else if verb == "status" {
+        if words.len() != 1u64 {
+            return StudioOperatorCommand.Invalid { message: "usage: status".clone() }
+        }
+        StudioOperatorCommand.Status
+    } else if verb == "help" {
+        if words.len() != 1u64 {
+            return StudioOperatorCommand.Invalid { message: "usage: help".clone() }
+        }
+        StudioOperatorCommand.Help
+    } else if verb == "quit" || verb == "exit" {
+        if words.len() != 1u64 {
+            return StudioOperatorCommand.Invalid { message: "usage: quit".clone() }
+        }
+        StudioOperatorCommand.Quit
+    } else if verb == "role" {
+        if words.len() != 2u64 {
+            return StudioOperatorCommand.Invalid { message: "usage: role <viewer|graphics|audio|replay|operator|admin>".clone() }
+        }
+        match freemix.protocol.Role.from_token(words[1].clone()) {
+            .Some(role) => StudioOperatorCommand.Role { role },
+            .None => StudioOperatorCommand.Invalid {
+                message: "unknown role `${words[1]}` (viewer, graphics, audio, replay, operator, admin)".clone()
+            },
+        }
+    } else {
+        StudioOperatorCommand.Invalid { message: "unknown command `${verb}` (try `help`)".clone() }
+    }
+}
+
+/// Applies an `/api/status` answer to the model and advances the session
+/// connection to Ready with the session role's permissions.
+pub fn studio_apply_status_response(
+    state: StudioConsoleState,
+    status: freemix.api.ApiStatusView,
+) -> StudioConsoleState {
+    let connected = freemix.ui.update(
+        state.model.clone(),
+        freemix.ui.StudioMsg.ConnectionChanged {
+            status: freemix.ui.UiConnectionStatus.Ready,
+            reconnect: Option.None,
+            error: Option.None,
+        },
+    )
+    let granted = freemix.ui.update(
+        connected.model.clone(),
+        freemix.ui.StudioMsg.RoleGranted { role: state.role },
+    )
+    let model = studio_apply_api_status(granted.model.clone(), status.clone(), state.now_ms)
+    let next = state.clone()
+    next.model = model
+    next.frame_rate = studio_status_frame_rate(status, state.frame_rate)
+    next.now_ms = state.now_ms + 1000u64
+    next
+}
+
+priv fn studio_status_failure(state: StudioConsoleState, detail: str) -> StudioLineResult {
+    let failed = freemix.ui.update(
+        state.model.clone(),
+        freemix.ui.StudioMsg.ConnectionChanged {
+            status: freemix.ui.UiConnectionStatus.Failed,
+            reconnect: Option.None,
+            error: Option.Some(detail.clone()),
+        },
+    )
+    let next = state.clone()
+    next.model = failed.model.clone()
+    let out: str = ""
+    out.push("error: ${detail}\n")
+    out.push(studio_status_bar(next.clone()))
+    StudioLineResult { state: next, output: out, kind: .Error }
+}
+
+/// GET /api/status, apply the snapshot to the UI model and print the status bar.
+pub fn studio_refresh_status(state: StudioConsoleState) -> StudioLineResult needs { StudioHttp } {
+    let attempted = try StudioHttp.get("/api/status", state.token.clone())
+    match attempted {
+        .Err(err) => studio_status_failure(state, "status request failed: ${StudioHttpError.message(err)}"),
+        .Ok(response) => if response.status != 200u16 {
+            let detail: str = studio_problem_detail(response.clone())
+            studio_status_failure(state, "status request failed (${response.status}): ${detail}")
+        } else {
+            match studio_parse_status(response.body.clone()) {
+                .Err(detail) => studio_status_failure(state, detail),
+                .Ok(status) => {
+                    let next = studio_apply_status_response(state, status)
+                    let out: str = ""
+                    out.push("status synced: rev ${next.model.revision} show \"${next.model.show_name}\"\n")
+                    out.push(studio_status_bar(next.clone()))
+                    StudioLineResult { state: next, output: out, kind: .Info }
+                },
+            }
+        },
+    }
+}
+
+/// Initial connection probe: GET /api/status and label the session connected.
+pub fn studio_connect(state: StudioConsoleState) -> StudioLineResult needs { StudioHttp } {
+    let refreshed = studio_refresh_status(state)
+    if refreshed.state.model.connection is .Ready {
+        let out: str = ""
+        out.push("connected: freemixd status rev ${refreshed.state.model.revision} show \"${refreshed.state.model.show_name}\" role ${freemix.protocol.Role.token(refreshed.state.role)}\n")
+        out.push(studio_status_bar(refreshed.state.clone()))
+        return StudioLineResult { state: refreshed.state, output: out, kind: .Info }
+    }
+    refreshed
+}
+
+priv fn studio_http_call(
+    request: StudioHttpRequest,
+    token: Option<str>,
+) -> Result<StudioHttpResponse, StudioHttpError> needs { StudioHttp } {
+    if request.method == "GET" {
+        try StudioHttp.get(request.path.clone(), token.clone())
+    } else {
+        try StudioHttp.post(request.path.clone(), request.body.clone(), token.clone())
+    }
+}
+
+priv fn studio_quiet_status_refresh(
+    state: StudioConsoleState,
+) -> (StudioConsoleState, Option<str>) needs { StudioHttp } {
+    let attempted = try StudioHttp.get("/api/status", state.token.clone())
+    match attempted {
+        .Err(err) => (state.clone(), Option.Some(StudioHttpError.message(err))),
+        .Ok(response) => if response.status != 200u16 {
+            let detail: str = studio_problem_detail(response.clone())
+            (state.clone(), Option.Some(detail))
+        } else {
+            match studio_parse_status(response.body.clone()) {
+                .Err(detail) => (state.clone(), Option.Some(detail)),
+                .Ok(status) => (studio_apply_status_response(state, status), Option.None),
+            }
+        },
+    }
+}
+
+priv fn studio_reject_command(
+    state: StudioConsoleState,
+    command: freemix.protocol.CommandMessage,
+    code: str,
+    message: str,
+    reason: Option<freemix.protocol.RefusalCode>,
+    retryable: bool,
+) -> (StudioConsoleState, str, StudioLineKind) {
+    let token_label: str = freemix.protocol.CommandPayload.token(command.payload.clone())
+    let result = freemix.protocol.CommandResult.Rejected {
+        id: command.id.clone(),
+        code: code.clone(),
+        message: message.clone(),
+        fields: [],
+        current_revision: state.model.revision,
+        retryable,
+        reason,
+    }
+    let stepped = freemix.ui.update(
+        state.model.clone(),
+        freemix.ui.StudioMsg.CommandResult(result),
+    )
+    let next = state.clone()
+    next.model = stepped.model.clone()
+    next.now_ms = state.now_ms + 1000u64
+    let out: str = ""
+    out.push("rejected ${token_label} ${code}: ${message}\n")
+    for notice in stepped.notices {
+        if notice != "${code}: ${message}" {
+            out.push("notice: ${notice}\n")
+        }
+    }
+    (next, out, .Rejected)
+}
+
+priv fn studio_accept_command(
+    state: StudioConsoleState,
+    command: freemix.protocol.CommandMessage,
+    revision: u64,
+    scheduled_frame: Option<u64>,
+) -> (StudioConsoleState, str, StudioLineKind) needs { StudioHttp } {
+    let token_label: str = freemix.protocol.CommandPayload.token(command.payload.clone())
+    let result = freemix.protocol.CommandResult.Accepted {
+        id: command.id.clone(),
+        revision,
+        scheduled_frame,
+    }
+    let stepped = freemix.ui.update(
+        state.model.clone(),
+        freemix.ui.StudioMsg.CommandResult(result),
+    )
+    let accepted = state.clone()
+    accepted.model = stepped.model.clone()
+    accepted.now_ms = state.now_ms + 1000u64
+    let out: str = ""
+    out.push("accepted ${token_label} id=${command.id} revision=${revision}\n")
+    for notice in stepped.notices {
+        out.push("notice: ${notice}\n")
+    }
+    let refresh = studio_quiet_status_refresh(accepted.clone())
+    let next: StudioConsoleState = refresh.0.clone()
+    let refresh_error: Option<str> = refresh.1.clone()
+    match refresh_error {
+        .Some(detail) => out.push("warning: status refresh failed: ${detail}\n"),
+        .None => (),
+    }
+    (next, out, .Accepted)
+}
+
+priv fn studio_dispatch_command(
+    state: StudioConsoleState,
+    command: freemix.protocol.CommandMessage,
+) -> (StudioConsoleState, str, StudioLineKind) needs { StudioHttp } {
+    let token_label: str = freemix.protocol.CommandPayload.token(command.payload.clone())
+    let mapped = studio_command_for_http(command.clone(), state.frame_rate)
+    match mapped {
+        .Err(reason) => studio_reject_command(
+            state,
+            command,
+            "unsupported_command".clone(),
+            reason,
+            Option.None,
+            false,
+        ),
+        .Ok(request) => {
+            let attempted = studio_http_call(request.clone(), state.token.clone())
+            match attempted {
+                .Err(err) => studio_reject_command(
+                    state,
+                    command,
+                    "transport_error".clone(),
+                    StudioHttpError.message(err),
+                    Option.Some(freemix.protocol.RefusalCode.Unavailable),
+                    true,
+                ),
+                .Ok(response) => if response.status >= 200u16 && response.status < 300u16 {
+                    let decoded = try std.json.decode<freemix.api.ApiCommandAck>(response.body.clone())
+                    match decoded {
+                        .Ok(ack) => if ack.accepted {
+                            studio_accept_command(state, command, ack.revision, ack.scheduled_frame)
+                        } else {
+                            studio_reject_command(
+                                state,
+                                command,
+                                "command_rejected".clone(),
+                                "daemon did not accept the command".clone(),
+                                Option.None,
+                                false,
+                            )
+                        },
+                        .Err(_) => {
+                            let trimmed: str = response.body.trim()
+                            if trimmed == "OK" {
+                                studio_accept_command(state, command, state.model.revision, Option.None)
+                            } else if trimmed.starts_with("Error:") {
+                                studio_reject_command(
+                                    state,
+                                    command,
+                                    "command_rejected".clone(),
+                                    trimmed.clone(),
+                                    Option.None,
+                                    false,
+                                )
+                            } else {
+                                studio_reject_command(
+                                    state,
+                                    command,
+                                    "invalid_response".clone(),
+                                    "unexpected daemon response: ${trimmed}",
+                                    Option.None,
+                                    false,
+                                )
+                            }
+                        },
+                    }
+                } else {
+                    let detail: str = studio_problem_detail(response.clone())
+                    let rejection = studio_rejection_for_status(response.status, detail)
+                    studio_reject_command(
+                        state,
+                        command,
+                        rejection.code.clone(),
+                        rejection.message.clone(),
+                        rejection.reason,
+                        rejection.retryable,
+                    )
+                },
+            }
+        },
+    }
+}
+
+priv fn studio_finish_step(
+    state: StudioConsoleState,
+    step: freemix.ui.UiStep,
+) -> StudioLineResult needs { StudioHttp } {
+    let base = state.clone()
+    base.model = step.model.clone()
+    base.now_ms = state.now_ms + 1000u64
+    if step.refused {
+        let out: str = ""
+        for notice in step.notices.clone() {
+            out.push("refused: ${notice}\n")
+        }
+        if out.len == 0u64 {
+            out.push("refused\n")
+        }
+        out.push(studio_status_bar(base.clone()))
+        return StudioLineResult { state: base, output: out, kind: .Refused }
+    }
+    let out: str = ""
+    for notice in step.notices.clone() {
+        out.push("notice: ${notice}\n")
+    }
+    let kind: StudioLineKind = if step.commands.len() == 0u64 { .Info } else { .Accepted }
+    let current = base
+    for command in step.commands {
+        let outcome = studio_dispatch_command(current.clone(), command.clone())
+        let outcome_state: StudioConsoleState = outcome.0.clone()
+        let outcome_text: str = outcome.1.clone()
+        let outcome_kind: StudioLineKind = outcome.2
+        out.push(outcome_text)
+        current = outcome_state
+        if outcome_kind is .Rejected {
+            kind = .Rejected
+        }
+    }
+    out.push(studio_status_bar(current.clone()))
+    StudioLineResult { state: current, output: out, kind }
+}
+
+priv fn studio_fade_frames(state: StudioConsoleState, ms: Option<u64>) -> Result<u32, str> {
+    let millis: u64 = match ms {
+        .Some(value) => value,
+        .None => 1000u64,
+    }
+    studio_ms_to_frames(millis, state.frame_rate)
+}
+
+/// Handles one operator line against the UI reducer and HTTP daemon seam.
+pub fn handle_operator_line(
+    state: StudioConsoleState,
+    line: str,
+) -> StudioLineResult needs { StudioHttp } {
+    let parsed = parse_operator_line(line.clone())
+    match parsed {
+        .Empty => StudioLineResult { state: state.clone(), output: "".clone(), kind: .Continue },
+        .Invalid { message } => StudioLineResult {
+            state: state.clone(),
+            output: "error: ${message}\n",
+            kind: .Error,
+        },
+        .Help => StudioLineResult {
+            state: state.clone(),
+            output: operator_help_text(),
+            kind: .Info,
+        },
+        .Quit => {
+            let next = state.clone()
+            next.done = true
+            StudioLineResult { state: next, output: "bye\n", kind: .Quit }
+        },
+        .Status => studio_refresh_status(state),
+        .Role { role } => {
+            let stepped = freemix.ui.update(
+                state.model.clone(),
+                freemix.ui.StudioMsg.RoleGranted { role },
+            )
+            let next = state.clone()
+            next.model = stepped.model.clone()
+            next.role = role
+            let out: str = ""
+            out.push("role set to ${freemix.protocol.Role.token(role)}\n")
+            out.push(studio_status_bar(next.clone()))
+            StudioLineResult { state: next, output: out, kind: .Info }
+        },
+        .Preview { input } => {
+            let stepped = freemix.ui.update(
+                state.model.clone(),
+                freemix.ui.StudioMsg.SelectPreview(freemix.ui.input_from_u64(input)),
+            )
+            studio_finish_step(state, stepped)
+        },
+        .Cut => {
+            let stepped = freemix.ui.update(state.model.clone(), freemix.ui.StudioMsg.Cut)
+            studio_finish_step(state, stepped)
+        },
+        .Fade { ms } => match studio_fade_frames(state.clone(), ms) {
+            .Err(detail) => {
+                let out: str = "refused: fade duration: ${detail}\n${studio_status_bar(state.clone())}"
+                StudioLineResult { state: state.clone(), output: out, kind: .Refused }
+            },
+            .Ok(frames) => {
+                let stepped = freemix.ui.update(
+                    state.model.clone(),
+                    freemix.ui.StudioMsg.Fade(frames),
+                )
+                studio_finish_step(state, stepped)
+            },
+        },
+        .Transition { kind, ms } => match studio_fade_frames(state.clone(), ms) {
+            .Err(detail) => {
+                let out: str = "refused: transition duration: ${detail}\n${studio_status_bar(state.clone())}"
+                StudioLineResult { state: state.clone(), output: out, kind: .Refused }
+            },
+            .Ok(frames) => {
+                let stepped = freemix.ui.update(
+                    state.model.clone(),
+                    freemix.ui.StudioMsg.Transition { kind, duration_frames: frames },
+                )
+                studio_finish_step(state, stepped)
+            },
+        },
+        .FadeToBlack { target } => {
+            let frames: u32 = match studio_ms_to_frames(1000u64, state.frame_rate) {
+                .Ok(value) => value,
+                .Err(_) => 25u32,
+            }
+            let msg: freemix.ui.StudioMsg = match target {
+                .Some(active) => freemix.ui.StudioMsg.SetFadeToBlack { active, duration_frames: frames },
+                .None => freemix.ui.StudioMsg.ToggleFadeToBlack { duration_frames: frames },
+            }
+            let stepped = freemix.ui.update(state.model.clone(), msg)
+            studio_finish_step(state, stepped)
+        },
+        .OverlayTake { channel, source } => {
+            let stepped = freemix.ui.update(
+                state.model.clone(),
+                freemix.ui.StudioMsg.OverlayTake {
+                    channel,
+                    source: freemix.ui.input_from_u64(source),
+                },
+            )
+            studio_finish_step(state, stepped)
+        },
+        .OverlayOff { channel } => {
+            let stepped = freemix.ui.update(
+                state.model.clone(),
+                freemix.ui.StudioMsg.OverlayOff { channel },
+            )
+            studio_finish_step(state, stepped)
+        },
+    }
+}
+
+/// Pure line-driven REPL (splits `input` into lines like stdin) so console
+/// sessions are fully testable without OS stdin. EOF simply ends with exit 0.
+pub fn run_repl(state: StudioConsoleState, input: str) -> (StudioConsoleState, StudioRunResult) needs { StudioHttp } {
+    let current: StudioConsoleState = state.clone()
+    let out: str = ""
+    for line_view in std.text.lines_views(input) {
+        if current.done {
+            break
+        }
+        let line: str = line_view.to_owned()
+        let result = handle_operator_line(current.clone(), line.clone())
+        let result_state: StudioConsoleState = result.state.clone()
+        let result_output: str = result.output.clone()
+        let result_kind: StudioLineKind = result.kind
+        current = result_state
+        out.push(result_output)
+        if result_kind is .Quit {
+            break
+        }
+    }
+    (current, StudioRunResult { exit_code: 0u8, stdout: out, stderr: "" })
+}
+
+/// Executes one command for `--once`: 0 ok, 1 refused/rejected, 2 usage line.
+pub fn run_once(
+    state: StudioConsoleState,
+    line: str,
+) -> (StudioConsoleState, StudioRunResult) needs { StudioHttp } {
+    let result = handle_operator_line(state, line)
+    let exit_code: u8 = match result.kind {
+        .Error => 2u8,
+        .Refused => 1u8,
+        .Rejected => 1u8,
+        _ => 0u8,
+    }
+    let next: StudioConsoleState = result.state.clone()
+    let output: str = result.output.clone()
+    (
+        next,
+        StudioRunResult { exit_code, stdout: output, stderr: "".clone() },
+    )
+}
+
+/// Reads one line from stdio byte-by-byte; returns None on EOF (never hangs on
+/// a closed pipe because read_in_max reports 0 bytes at end of input).
+pub fn studio_read_stdin_line() -> Option<str> needs { std.sys.Stdio } {
+    let line: str = ""
+    loop {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let attempted = try std.sys.Stdio.read_in_max(mut buf, 1u64)
+        match attempted {
+            .Err(_) => {
+                if line.len == 0u64 {
+                    return Option.None
+                }
+                return Option.Some(line.clone())
+            },
+            .Ok(0u64) => {
+                if line.len == 0u64 {
+                    return Option.None
+                }
+                return Option.Some(line.clone())
+            },
+            .Ok(_) => {
+                let decoded = try buf.to_str()
+                match decoded {
+                    .Err(_) => (),
+                    .Ok(piece) => {
+                        if piece == "\n" {
+                            return Option.Some(line.clone())
+                        }
+                        if piece != "\r" {
+                            line.push(piece.clone())
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+pub fn studio_write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    if text.len == 0u64 {
+        return true
+    }
+    let bytes = std.bytes.of_str(text.clone())
+    let attempted = try std.sys.Stdio.write_out(bytes.view_of())
+    match attempted {
+        .Ok(()) => true,
+        .Err(error) => {
+            std.sys.Stdio.eprintln("error: stdout: ${std.text.show(error)}")
+            false
+        },
+    }
+}
+
+/// Runs the real console: initial connect, then `--once` or the interactive
+/// REPL over stdio until quit or EOF. Returns the process exit status.
+pub fn run_console_session(opts: StudioCliOptions) -> u8 needs { StudioHttp, std.sys.Stdio } {
+    let initial = StudioConsoleState.new(opts.token.clone(), opts.role)
+    let connected = studio_connect(initial)
+    if !studio_write_stdout(connected.output.clone()) {
+        return 1u8
+    }
+    let once_line: Option<str> = opts.once.clone()
+    let connected_state: StudioConsoleState = connected.state.clone()
+    match once_line {
+        .Some(line) => {
+            let pair = run_once(connected_state, line)
+            let outcome: StudioRunResult = pair.1.clone()
+            if !studio_write_stdout(outcome.stdout.clone()) {
+                return 1u8
+            }
+            outcome.exit_code
+        },
+        .None => {
+            let current = connected_state
+            let tty: bool = std.sys.Stdio.is_tty(0)
+            while !current.done {
+                if tty {
+                    if !studio_write_stdout("freemix-studio> ".clone()) {
+                        return 1u8
+                    }
+                }
+                let next_line = studio_read_stdin_line()
+                match next_line {
+                    .None => {
+                        if tty {
+                            let _ = studio_write_stdout("\n".clone())
+                        }
+                        break
+                    },
+                    .Some(line) => {
+                        let result = handle_operator_line(current.clone(), line)
+                        current = result.state
+                        if !studio_write_stdout(result.output.clone()) {
+                            return 1u8
+                        }
+                    },
+                }
+            }
+            0u8
+        },
+    }
+}

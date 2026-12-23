@@ -1,0 +1,951 @@
+/// Replay panel (speeds, decks, jog/shuttle, marks, reels) plus media
+/// transport drag/seek and playlist row state presentation.
+namespace freemix.ui
+
+pub const SHUTTLE_MAX_RATE_MILLI: i32 = 16_000
+pub const SHUTTLE_DEADZONE_PERMILLE: i32 = 40
+pub const JOG_ACCELERATION_WINDOW_MS: u64 = 400
+pub const JOG_MAX_FRAMES: i32 = 30
+pub const REPLAY_EVENT_NAME_MAX_BYTES: u64 = 64
+pub const REEL_MUSIC_DEFAULT_LEVEL: u8 = 80
+pub const REEL_MUSIC_DEFAULT_DUCK: u8 = 25
+
+/// Replay speed presets in permille: 0.25x, 0.5x, 0.75x, 1x.
+pub const REPLAY_SPEED_PERMILLE: [u32; 4] = [250, 500, 750, 1_000]
+
+pub fn replay_speed_permille(speed: freemix.protocol.ReplaySpeed) -> u32 {
+    speed.percent().to_u32() * 10
+}
+
+pub fn replay_speed_from_permille(permille: u32) -> Option<freemix.protocol.ReplaySpeed> {
+    match permille {
+        250 => Option.Some(freemix.protocol.ReplaySpeed.Quarter),
+        500 => Option.Some(freemix.protocol.ReplaySpeed.Half),
+        750 => Option.Some(freemix.protocol.ReplaySpeed.ThreeQuarters),
+        1_000 => Option.Some(freemix.protocol.ReplaySpeed.Full),
+        _ => Option.None,
+    }
+}
+
+pub fn replay_speed_label(permille: u32) -> str {
+    let percent = permille / 10
+    "${percent}%"
+}
+
+pub fn cycle_replay_speed(speed: freemix.protocol.ReplaySpeed, forward: bool) -> freemix.protocol.ReplaySpeed {
+    match speed {
+        .Quarter => if forward { .Half } else { .Full },
+        .Half => if forward { .ThreeQuarters } else { .Quarter },
+        .ThreeQuarters => if forward { .Full } else { .Half },
+        .Full => if forward { .Quarter } else { .ThreeQuarters },
+    }
+}
+
+/// The two replay decks (A and B).
+@derive(Copy, Eq, Hash, Show)
+pub enum ReplayDeck {
+    A,
+    B,
+}
+
+pub fn replay_deck_toggle(deck: ReplayDeck) -> ReplayDeck {
+    match deck {
+        .A => .B,
+        .B => .A,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ReplayStepDirection {
+    Forward,
+    Back,
+}
+
+/// Repeated step keys accelerate within 400 ms: 1, 2, 4, ... up to 30.
+@derive(Copy, Eq, Show)
+pub struct JogAcceleration {
+    pub action: Option<ReplayStepDirection>,
+    pub last_at_ms: Option<u64>,
+    pub frames: i32,
+}
+
+pub fn JogAcceleration.new() -> JogAcceleration {
+    JogAcceleration { action: .None, last_at_ms: .None, frames: 0 }
+}
+
+pub fn jog_acceleration_step(
+    acc: JogAcceleration,
+    direction: ReplayStepDirection,
+    now_ms: u64,
+) -> (JogAcceleration, i32) {
+    let repeated = match (acc.action, acc.last_at_ms) {
+        (.Some(previous), .Some(at)) => {
+            previous == direction && now_ms >= at && now_ms - at <= JOG_ACCELERATION_WINDOW_MS
+        }
+        _ => false,
+    }
+    let frames = if repeated {
+        let doubled = acc.frames.saturating_mul(2)
+        if doubled > JOG_MAX_FRAMES { JOG_MAX_FRAMES } else if doubled < 1 { 1 } else { doubled }
+    } else {
+        1
+    }
+    (
+        JogAcceleration {
+            action: .Some(direction),
+            last_at_ms: .Some(now_ms),
+            frames,
+        },
+        frames,
+    )
+}
+
+/// Signed replay step operation frames (+forward, -back).
+pub fn jog_frame_delta(frames: i32, direction: ReplayStepDirection) -> i32 {
+    match direction {
+        .Forward => frames,
+        .Back => -frames,
+    }
+}
+
+/// Maps a center-zero shuttle slider (-1000..=1000 permille) to the wire
+/// rate in thousandths of real time (-16000..=16000). Values inside the
+/// deadzone snap to zero.
+pub fn shuttle_rate_milli(slider_permille: i32) -> i32 {
+    let clamped = ui_clamp_i32(slider_permille, -1_000, 1_000)
+    let magnitude = if clamped < 0 { -clamped } else { clamped }
+    if magnitude <= SHUTTLE_DEADZONE_PERMILLE {
+        return 0
+    }
+    let scaled = std.f64.round(magnitude.to_f64() * SHUTTLE_MAX_RATE_MILLI.to_f64() / 1_000.0).to_i64()
+    let rate = ui_clamp_i64(scaled, 0, SHUTTLE_MAX_RATE_MILLI.to_i64()).to_i32()
+    if clamped < 0 { -rate } else { rate }
+}
+
+/// Inverse mapping for drawing the shuttle bar from a player rate.
+pub fn shuttle_slider_permille(rate_milli: i32) -> i32 {
+    let clamped = ui_clamp_i32(rate_milli, -SHUTTLE_MAX_RATE_MILLI, SHUTTLE_MAX_RATE_MILLI)
+    if clamped == 0 {
+        return 0
+    }
+    let magnitude = if clamped < 0 { -clamped } else { clamped }
+    let scaled = std.f64.round(magnitude.to_f64() * 1_000.0 / SHUTTLE_MAX_RATE_MILLI.to_f64()).to_i64()
+    let slider = ui_clamp_i64(scaled, 0, 1_000).to_i32()
+    if clamped < 0 { -slider } else { slider }
+}
+
+/// Frame coverage of the recorded replay timeline.
+@derive(Copy, Eq, Show)
+pub struct ReplayCoverage {
+    pub first_frame: u64,
+    pub last_frame: u64,
+}
+
+/// Mark in/out draft state for the replay event capture.
+@derive(Eq, Show)
+pub struct ReplayMarkState {
+    pub live_frame: Option<u64>,
+    pub coverage: Option<ReplayCoverage>,
+    pub mark_in: Option<u64>,
+    pub mark_out: Option<u64>,
+    pub event_name: str,
+}
+
+pub fn ReplayMarkState.new() -> ReplayMarkState {
+    ReplayMarkState {
+        live_frame: .None,
+        coverage: .None,
+        mark_in: .None,
+        mark_out: .None,
+        event_name: "",
+    }
+}
+
+pub fn ReplayMarkState.observe(
+    state: ReplayMarkState,
+    live_frame: Option<u64>,
+    coverage: Option<ReplayCoverage>,
+) -> ReplayMarkState {
+    let base = state.clone()
+    ReplayMarkState { live_frame, coverage, ..base }
+}
+
+pub fn replay_mark_in(state: ReplayMarkState, frame: u64) -> ReplayMarkState {
+    let base = state.clone()
+    ReplayMarkState {
+        mark_in: Option.Some(frame),
+        mark_out: match state.mark_out {
+            .Some(out) => if out <= frame { Option.None } else { Option.Some(out) },
+            .None => Option.None,
+        },
+        ..base
+    }
+}
+
+pub fn replay_mark_out(state: ReplayMarkState, frame: u64) -> ReplayMarkState {
+    let base = state.clone()
+    ReplayMarkState { mark_out: Option.Some(frame), ..base }
+}
+
+pub fn replay_clear_marks(state: ReplayMarkState) -> ReplayMarkState {
+    let base = state.clone()
+    ReplayMarkState { mark_in: Option.None, mark_out: Option.None, ..base }
+}
+
+pub fn replay_marks_valid(state: ReplayMarkState) -> bool {
+    let mark_in = match state.mark_in {
+        .Some(frame) => frame,
+        .None => return false,
+    }
+    let mark_out = match state.mark_out {
+        .Some(frame) => frame,
+        .None => return false,
+    }
+    if mark_in >= mark_out {
+        return false
+    }
+    let coverage = match state.coverage {
+        .Some(c) => c,
+        .None => return false,
+    }
+    coverage.first_frame <= mark_in && mark_out <= coverage.last_frame
+}
+
+pub fn replay_event_name_valid(name: str) -> bool {
+    let trimmed = name.trim()
+    if trimmed.len() == 0 || name.len() > REPLAY_EVENT_NAME_MAX_BYTES {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let byte = std.text.byte(name, i)
+        if byte < 0x20 || byte == 0x7f {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn replay_can_create_event(state: ReplayMarkState) -> bool {
+    replay_marks_valid(state.clone()) && replay_event_name_valid(state.event_name)
+}
+
+pub fn replay_capture_marks_operation(state: ReplayMarkState) -> Option<freemix.protocol.ReplayOperation> {
+    if !replay_can_create_event(state.clone()) {
+        return Option.None
+    }
+    Option.Some(freemix.protocol.ReplayOperation.CaptureMarks {
+        name: Option.Some(state.event_name.trim().clone()),
+    })
+}
+
+/// Replay input event brief used by reels and highlight lists.
+@derive(Eq, Show)
+pub struct ReplayEventBrief {
+    pub id: u32,
+    pub name: str,
+    pub in_frame: u64,
+    pub out_frame: u64,
+    pub angles: Vec<freemix.types.InputId>,
+    pub complete: bool,
+}
+
+/// Builds a new reel from an event's first recorded angle, if an id is free.
+pub fn reel_new_from_event(
+    reels: Vec<freemix.protocol.ReelStatus>,
+    event: ReplayEventBrief,
+) -> Option<(freemix.protocol.ReelStatus, freemix.protocol.ReelOperation)> {
+    if reels.len() >= freemix.protocol.MAX_REELS {
+        return Option.None
+    }
+    let max = freemix.protocol.MAX_REELS
+    let id: u64 = 1
+    let free = false
+    while id <= max && !free {
+        let taken = false
+        for reel in reels.clone() {
+            if reel.id == id { taken = true }
+        }
+        if !taken { free = true } else { id += 1 }
+    }
+    if !free {
+        return Option.None
+    }
+    let angle = if event.angles.len() > 0 {
+        event.angles[0]
+    } else {
+        return Option.None
+    }
+    let clip = freemix.protocol.ReelClip {
+        event: event.id,
+        angle: wire_input(angle),
+        trim_in_frames: 0,
+        trim_out_frames: 0,
+        speed_percent: 100,
+        reverse: false,
+        dissolve_frames: 0,
+    }
+    let clips: Vec<freemix.protocol.ReelClip> = [clip]
+    let spec = freemix.protocol.ReelSpec {
+        id,
+        name: "Reel ${id}",
+        clips,
+        music: .None,
+    }
+    let status = freemix.protocol.ReelStatus {
+        id,
+        spec: spec.clone(),
+        total_frames: .None,
+        error: .None,
+    }
+    Option.Some((status, freemix.protocol.ReelOperation.Set { spec }))
+}
+
+pub fn reel_add_event_clip(
+    reel: freemix.protocol.ReelStatus,
+    event: ReplayEventBrief,
+) -> Option<freemix.protocol.ReelOperation> {
+    if reel.spec.clips.len() >= freemix.protocol.MAX_REEL_CLIPS {
+        return Option.None
+    }
+    if event.angles.len() == 0 {
+        return Option.None
+    }
+    let angle = event.angles[0]
+    let clip = freemix.protocol.ReelClip {
+        event: event.id,
+        angle: wire_input(angle),
+        trim_in_frames: 0,
+        trim_out_frames: 0,
+        speed_percent: 100,
+        reverse: false,
+        dissolve_frames: 0,
+    }
+    let spec = reel.spec.clone()
+    spec.clips.push(clip)
+    Option.Some(freemix.protocol.ReelOperation.Set { spec })
+}
+
+pub fn reel_rename(reel: freemix.protocol.ReelStatus, name: str) -> Option<freemix.protocol.ReelOperation> {
+    if name == reel.spec.name || !freemix.protocol.reel_name_is_valid(name) {
+        return Option.None
+    }
+    let spec = reel.spec.clone()
+    spec.name = name.clone()
+    Option.Some(freemix.protocol.ReelOperation.Set { spec })
+}
+
+pub fn reel_remove_clip(reel: freemix.protocol.ReelStatus, index: u64) -> Option<freemix.protocol.ReelOperation> {
+    if reel.spec.clips.len() <= 1 || index >= reel.spec.clips.len() {
+        return Option.None
+    }
+    let spec = reel.spec.clone()
+    let clips: Vec<freemix.protocol.ReelClip> = Vec.with_capacity(spec.clips.len() - 1)
+    let i: u64 = 0
+    while i < spec.clips.len() {
+        if i != index {
+            clips.push(spec.clips[i])
+        }
+        i += 1
+    }
+    if clips.len() > 0 {
+        let first = clips[0]
+        clips[0] = freemix.protocol.ReelClip { dissolve_frames: 0, ..first }
+    }
+    spec.clips = clips
+    Option.Some(freemix.protocol.ReelOperation.Set { spec })
+}
+
+pub fn reel_move_clip(
+    reel: freemix.protocol.ReelStatus,
+    index: u64,
+    up: bool,
+) -> Option<freemix.protocol.ReelOperation> {
+    let clips_len = reel.spec.clips.len()
+    if up {
+        if index == 0 { return Option.None }
+    } else {
+        if index + 1 >= clips_len { return Option.None }
+    }
+    let target = if up { index - 1 } else { index + 1 }
+    let spec = reel.spec.clone()
+    std.Vec.swap(mut spec.clips, index, target)
+    let first = spec.clips[0]
+    spec.clips[0] = freemix.protocol.ReelClip { dissolve_frames: 0, ..first }
+    Option.Some(freemix.protocol.ReelOperation.Set { spec })
+}
+
+pub fn reel_music_with_path(reel: freemix.protocol.ReelStatus, path: str) -> freemix.protocol.ReelMusic {
+    match reel.spec.music {
+        .Some(existing) => freemix.protocol.ReelMusic {
+            path: path.trim().clone(),
+            level_percent: existing.level_percent,
+            duck_percent: existing.duck_percent,
+        },
+        .None => freemix.protocol.ReelMusic {
+            path: path.trim().clone(),
+            level_percent: REEL_MUSIC_DEFAULT_LEVEL,
+            duck_percent: REEL_MUSIC_DEFAULT_DUCK,
+        },
+    }
+}
+
+pub fn reel_set_music(
+    reel: freemix.protocol.ReelStatus,
+    music: Option<freemix.protocol.ReelMusic>,
+) -> Option<freemix.protocol.ReelOperation> {
+    if music == reel.spec.music {
+        return Option.None
+    }
+    match music {
+        .Some(value) => if !freemix.protocol.ReelMusic.is_valid(value.clone()) {
+            return Option.None
+        },
+        .None => {}
+    }
+    let spec = reel.spec.clone()
+    spec.music = music.clone()
+    Option.Some(freemix.protocol.ReelOperation.Set { spec })
+}
+
+pub fn reel_export(
+    reel: freemix.protocol.ReelStatus,
+    job: u64,
+    destination: str,
+) -> Option<freemix.protocol.ReelOperation> {
+    if job == 0 || reel.error is .Some(_) || reel.spec.clips.len() == 0
+        || !freemix.protocol.reel_export_path_is_valid(destination) {
+        return Option.None
+    }
+    Option.Some(freemix.protocol.ReelOperation.Export {
+        job,
+        reel: reel.id,
+        destination: destination.clone(),
+    })
+}
+
+pub fn next_export_job(exports: Vec<freemix.protocol.ReelExportStatus>) -> Option<u64> {
+    let max = freemix.protocol.MAX_REEL_EXPORTS
+    let job: u64 = 1
+    while job <= max {
+        let taken = false
+        for export in exports.clone() {
+            if export.job == job { taken = true }
+        }
+        if !taken { return Option.Some(job) }
+        job += 1
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Media transport
+// ---------------------------------------------------------------------------
+
+/// Media speed menu in basis points: 0.25x to 4x.
+pub const MEDIA_SPEEDS: [u32; 9] = [2_500, 5_000, 7_500, 10_000, 12_500, 15_000, 20_000, 30_000, 40_000]
+pub const MIN_MEDIA_SPEED_BASIS_POINTS: u32 = 2_500
+pub const MAX_MEDIA_SPEED_BASIS_POINTS: u32 = 40_000
+
+/// Formats a speed in basis points as a multiplier (`0.25×`, `1×`, `4×`).
+pub fn media_speed_label(speed_basis_points: u32) -> str {
+    let whole = speed_basis_points / 10_000
+    let frac = speed_basis_points % 10_000
+    if frac == 0 {
+        return "${whole}×"
+    }
+    let thousands = frac / 1_000
+    let hundreds = frac % 1_000 / 100
+    let tens = frac % 100 / 10
+    let ones = frac % 10
+    let suffix = if ones != 0 {
+        "${thousands}${hundreds}${tens}${ones}"
+    } else if tens != 0 {
+        "${thousands}${hundreds}${tens}"
+    } else if hundreds != 0 {
+        "${thousands}${hundreds}"
+    } else {
+        "${thousands}"
+    }
+    "${whole}.${suffix}×"
+}
+
+pub fn media_speed_valid(speed_basis_points: u32) -> bool {
+    speed_basis_points >= MIN_MEDIA_SPEED_BASIS_POINTS
+        && speed_basis_points <= MAX_MEDIA_SPEED_BASIS_POINTS
+}
+
+pub fn media_speed_next(current: u32, forward: bool) -> u32 {
+    let i: u64 = 0
+    while i < MEDIA_SPEEDS.len() {
+        if MEDIA_SPEEDS[i] == current {
+            if forward {
+                if i + 1 < MEDIA_SPEEDS.len() { return MEDIA_SPEEDS[i + 1] }
+                return MEDIA_SPEEDS[0]
+            } else {
+                if i > 0 { return MEDIA_SPEEDS[i - 1] }
+                return MEDIA_SPEEDS[MEDIA_SPEEDS.len() - 1]
+            }
+        }
+        i += 1
+    }
+    MEDIA_SPEEDS[3]
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MediaTransportStateView {
+    Stopped,
+    Playing,
+    Paused,
+    Waiting,
+    Ended,
+}
+
+/// The transport state's chip label and lamp tone.
+pub fn media_state_chip(state: MediaTransportStateView) -> (str, HealthTone) {
+    match state {
+        .Stopped => ("STOPPED", HealthTone.Idle),
+        .Playing => ("PLAYING", HealthTone.OnAir),
+        .Paused => ("PAUSED", HealthTone.Pending),
+        .Waiting => ("WAITING", HealthTone.Pending),
+        .Ended => ("ENDED", HealthTone.Ready),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MediaSeekIntent {
+    pub input: Option<freemix.types.InputId>,
+    pub position_ms: u64,
+}
+
+/// Media transport panel. Seeking is a drag-preview: intermediate mouse moves
+/// update only `drag_preview_ms`; a seek intent is produced on release.
+@derive(Eq, Show)
+pub struct MediaTransportPanel {
+    pub input: Option<freemix.types.InputId>,
+    pub state: MediaTransportStateView,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub speed_basis_points: u32,
+    pub dragging: bool,
+    pub drag_preview_ms: Option<u64>,
+}
+
+pub fn MediaTransportPanel.new() -> MediaTransportPanel {
+    MediaTransportPanel {
+        input: .None,
+        state: .Stopped,
+        position_ms: 0,
+        duration_ms: 0,
+        speed_basis_points: 10_000,
+        dragging: false,
+        drag_preview_ms: .None,
+    }
+}
+
+pub fn MediaTransportPanel.observe(
+    panel: MediaTransportPanel,
+    state: MediaTransportStateView,
+    position_ms: u64,
+    duration_ms: u64,
+) -> MediaTransportPanel {
+    let base = panel.clone()
+    MediaTransportPanel { state, position_ms, duration_ms, ..base }
+}
+
+pub fn MediaTransportPanel.begin_seek_drag(panel: MediaTransportPanel) -> MediaTransportPanel {
+    let base = panel.clone()
+    MediaTransportPanel {
+        dragging: true,
+        drag_preview_ms: Option.Some(panel.position_ms),
+        ..base
+    }
+}
+
+/// Updates only the drag preview; no seek command is emitted here.
+pub fn MediaTransportPanel.drag_to_permille(panel: MediaTransportPanel, permille: u16) -> MediaTransportPanel {
+    if !panel.dragging {
+        return panel.clone()
+    }
+    let clamped = if permille > 1_000 { 1_000u64 } else { permille.to_u64() }
+    let preview = panel.duration_ms * clamped / 1_000
+    let base = panel.clone()
+    MediaTransportPanel { drag_preview_ms: Option.Some(preview), ..base }
+}
+
+pub fn MediaTransportPanel.display_position_ms(panel: MediaTransportPanel) -> u64 {
+    match (panel.dragging, panel.drag_preview_ms) {
+        (true, .Some(preview)) => preview,
+        _ => panel.position_ms,
+    }
+}
+
+/// Releases the drag: returns a seek intent only when the preview moved.
+pub fn MediaTransportPanel.release_seek_drag(panel: MediaTransportPanel) -> (MediaTransportPanel, Option<MediaSeekIntent>) {
+    let base = panel.clone()
+    let preview = match panel.drag_preview_ms {
+        .Some(value) => value,
+        .None => panel.position_ms,
+    }
+    let clear = MediaTransportPanel { dragging: false, drag_preview_ms: Option.None, ..base }
+    if preview == panel.position_ms {
+        return (clear, Option.None)
+    }
+    let intent = MediaSeekIntent { input: panel.input, position_ms: preview }
+    (MediaTransportPanel { position_ms: preview, ..clear }, Option.Some(intent))
+}
+
+pub fn MediaTransportPanel.cancel_seek_drag(panel: MediaTransportPanel) -> MediaTransportPanel {
+    let base = panel.clone()
+    MediaTransportPanel { dragging: false, drag_preview_ms: Option.None, ..base }
+}
+
+pub fn MediaTransportPanel.set_speed(panel: MediaTransportPanel, speed_basis_points: u32) -> Option<MediaTransportPanel> {
+    if !media_speed_valid(speed_basis_points) {
+        return Option.None
+    }
+    let base = panel.clone()
+    Option.Some(MediaTransportPanel { speed_basis_points, ..base })
+}
+
+// ---------------------------------------------------------------------------
+// Playlist rows, loop cycling and transport intents
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PlaylistLoopModeView {
+    Off,
+    All,
+    One,
+}
+
+pub fn playlist_loop_cycle(mode: PlaylistLoopModeView) -> PlaylistLoopModeView {
+    match mode {
+        .Off => .All,
+        .All => .One,
+        .One => .Off,
+    }
+}
+
+pub fn playlist_loop_label(mode: PlaylistLoopModeView) -> str {
+    match mode {
+        .Off => "Off",
+        .All => "All",
+        .One => "One",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PlaylistRowStatus {
+    Ready,
+    Queued,
+    Playing,
+    Paused,
+    Error,
+}
+
+pub fn playlist_row_status_chip(status: PlaylistRowStatus) -> str {
+    match status {
+        .Ready => "READY",
+        .Queued => "QUEUED",
+        .Playing => "PLAYING",
+        .Paused => "PAUSED",
+        .Error => "ERROR",
+    }
+}
+
+@derive(Eq, Show)
+pub struct PlaylistRow {
+    pub id: u64,
+    pub name: str,
+    pub duration_frames: u64,
+    pub enabled: bool,
+    pub status: PlaylistRowStatus,
+    pub error: Option<str>,
+}
+
+pub fn PlaylistRow.new(id: u64, name: str, duration_frames: u64) -> PlaylistRow {
+    PlaylistRow {
+        id,
+        name: name.clone(),
+        duration_frames,
+        enabled: true,
+        status: .Ready,
+        error: .None,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PlaylistPhaseView {
+    Stopped,
+    Armed,
+    Playing,
+    Paused,
+    Finished,
+}
+
+pub fn playlist_phase_running(phase: PlaylistPhaseView) -> bool {
+    phase is .Armed || phase is .Playing || phase is .Paused
+}
+
+pub fn playlist_phase_on_air(phase: PlaylistPhaseView) -> bool {
+    phase is .Playing || phase is .Paused
+}
+
+@derive(Eq, Show)
+pub struct PlaylistPanelState {
+    pub rows: Vec<PlaylistRow>,
+    pub loop_mode: PlaylistLoopModeView,
+    pub phase: PlaylistPhaseView,
+    pub on_air: Option<u64>,
+    pub starts_at_frame: u64,
+    pub started_frame: u64,
+    pub paused_elapsed_frames: u64,
+    pub selected: Option<u64>,
+}
+
+pub fn PlaylistPanelState.new() -> PlaylistPanelState {
+    PlaylistPanelState {
+        rows: [],
+        loop_mode: .Off,
+        phase: .Stopped,
+        on_air: .None,
+        starts_at_frame: 0,
+        started_frame: 0,
+        paused_elapsed_frames: 0,
+        selected: .None,
+    }
+}
+
+pub fn playlist_row_index(panel: PlaylistPanelState, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < panel.rows.len() {
+        if panel.rows[i].id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+fn playlist_next_enabled_after(rows: Vec<PlaylistRow>, index: u64) -> Option<u64> {
+    let i = index + 1
+    while i < rows.len() {
+        if rows[i].enabled { return Option.Some(rows[i].id) }
+    }
+    Option.None
+}
+
+fn playlist_first_enabled_upto(rows: Vec<PlaylistRow>, include_index: Option<u64>) -> Option<u64> {
+    let limit = match include_index {
+        .Some(index) => index + 1,
+        .None => rows.len(),
+    }
+    let i: u64 = 0
+    while i < limit && i < rows.len() {
+        if rows[i].enabled { return Option.Some(rows[i].id) }
+        i += 1
+    }
+    Option.None
+}
+
+/// Entry that goes on air next under the current loop mode.
+pub fn playlist_next_entry(panel: PlaylistPanelState) -> Option<u64> {
+    match panel.phase {
+        .Armed => match panel.on_air {
+            .Some(from) => Option.Some(from),
+            .None => playlist_first_enabled_upto(panel.rows.clone(), .None),
+        },
+        .Playing | .Paused => {
+            let current = match panel.on_air {
+                .Some(id) => id,
+                .None => return Option.None,
+            }
+            let index = match playlist_row_index(panel.clone(), current) {
+                .Some(i) => i,
+                .None => return Option.None,
+            }
+            match panel.loop_mode {
+                .One => {
+                    if panel.rows[index].enabled { Option.Some(current) } else {
+                        playlist_next_enabled_after(panel.rows.clone(), index)
+                    }
+                }
+                .All => match playlist_next_enabled_after(panel.rows.clone(), index) {
+                    .Some(next) => Option.Some(next),
+                    .None => playlist_first_enabled_upto(panel.rows.clone(), Option.Some(index)),
+                },
+                .Off => playlist_next_enabled_after(panel.rows.clone(), index),
+            }
+        }
+        .Stopped | .Finished => Option.None,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PlaylistRowRole {
+    OnAir,
+    Next,
+    Idle,
+}
+
+pub fn playlist_row_role(panel: PlaylistPanelState, id: u64) -> PlaylistRowRole {
+    if panel.phase is .Playing || panel.phase is .Paused {
+        if panel.on_air == Option.Some(id) {
+            return .OnAir
+        }
+    }
+    if playlist_next_entry(panel) == Option.Some(id) {
+        return .Next
+    }
+    .Idle
+}
+
+/// Recomputes each row's status chip from the run state.
+pub fn playlist_refresh_statuses(panel: PlaylistPanelState) -> PlaylistPanelState {
+    let next_id = playlist_next_entry(panel.clone())
+    let rows: Vec<PlaylistRow> = Vec.with_capacity(panel.rows.len())
+    for row in panel.rows.clone() {
+        let status = if row.error is .Some(_) {
+            PlaylistRowStatus.Error
+        } else if (panel.phase is .Playing || panel.phase is .Paused) && panel.on_air == Option.Some(row.id) {
+            if panel.phase is .Paused { PlaylistRowStatus.Paused } else { PlaylistRowStatus.Playing }
+        } else if next_id == Option.Some(row.id) {
+            PlaylistRowStatus.Queued
+        } else {
+            PlaylistRowStatus.Ready
+        }
+        let owned = row.clone()
+        rows.push(PlaylistRow { status, ..owned })
+    }
+    let base = panel.clone()
+    PlaylistPanelState { rows, ..base }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlaylistCountdown {
+    Remaining { frames: u64, duration: u64 }
+    StartsIn(u64)
+}
+
+pub fn playlist_countdown(panel: PlaylistPanelState, now_frame: u64) -> Option<PlaylistCountdown> {
+    match panel.phase {
+        .Playing => {
+            let id = match panel.on_air { .Some(id) => id, .None => return Option.None }
+            let index = match playlist_row_index(panel.clone(), id) {
+                .Some(i) => i,
+                .None => return Option.None,
+            }
+            let duration = panel.rows[index].duration_frames
+            let end = panel.started_frame.saturating_add(duration)
+            let remaining = end.saturating_sub(now_frame)
+            let clamped = if remaining > duration { duration } else { remaining }
+            Option.Some(PlaylistCountdown.Remaining { frames: clamped, duration })
+        }
+        .Paused => {
+            let id = match panel.on_air { .Some(id) => id, .None => return Option.None }
+            let index = match playlist_row_index(panel.clone(), id) {
+                .Some(i) => i,
+                .None => return Option.None,
+            }
+            let duration = panel.rows[index].duration_frames
+            let remaining = duration.saturating_sub(panel.paused_elapsed_frames)
+            Option.Some(PlaylistCountdown.Remaining { frames: remaining, duration })
+        }
+        .Armed => Option.Some(PlaylistCountdown.StartsIn(panel.starts_at_frame.saturating_sub(now_frame))),
+        .Stopped | .Finished => Option.None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlaylistPanelIntent {
+    Start { from: Option<u64> }
+    Stop
+    Pause
+    Resume
+    Next
+    Previous
+    Jump { entry: u64 }
+}
+
+pub fn playlist_intent_payload(intent: PlaylistPanelIntent) -> freemix.protocol.CommandPayload {
+    let operation = match intent {
+        .Start { from } => freemix.protocol.PlaylistOperation.Start {
+            at: freemix.protocol.PlaylistStart.Now,
+            from,
+        },
+        .Stop => freemix.protocol.PlaylistOperation.Stop,
+        .Pause => freemix.protocol.PlaylistOperation.Pause,
+        .Resume => freemix.protocol.PlaylistOperation.Resume,
+        .Next => freemix.protocol.PlaylistOperation.Next,
+        .Previous => freemix.protocol.PlaylistOperation.Previous,
+        .Jump { entry } => freemix.protocol.PlaylistOperation.Jump { entry },
+    }
+    freemix.protocol.CommandPayload.Playlist { operation }
+}
+
+/// A row's take key: Jump while on air; Start from that row while
+/// stopped/finished.
+pub fn playlist_row_take(
+    panel: PlaylistPanelState,
+    row_id: u64,
+    block: Option<str>,
+) -> Result<PlaylistPanelIntent, str> {
+    match block {
+        .Some(reason) => return Result.Err(reason.clone()),
+        .None => {}
+    }
+    let index = match playlist_row_index(panel.clone(), row_id) {
+        .Some(i) => i,
+        .None => return Result.Err("unknown playlist entry"),
+    }
+    if !panel.rows[index].enabled {
+        return Result.Err("the playlist entry is disabled")
+    }
+    match panel.phase {
+        .Stopped | .Finished => Result.Ok(PlaylistPanelIntent.Start { from: Option.Some(row_id) }),
+        .Armed => Result.Err("the playlist is armed"),
+        .Playing | .Paused => Result.Ok(PlaylistPanelIntent.Jump { entry: row_id }),
+    }
+}
+
+/// Transport key intents and whether each is blocked.
+pub fn playlist_transport_pause_intent(panel: PlaylistPanelState) -> PlaylistPanelIntent {
+    if panel.phase is .Paused {
+        .Resume
+    } else {
+        .Pause
+    }
+}
+
+/// Moves or removes a playlist row locally (editing before commit).
+pub fn playlist_move_row(panel: PlaylistPanelState, row_id: u64, up: bool) -> Option<PlaylistPanelState> {
+    let index = playlist_row_index(panel.clone(), row_id)?
+    let len = panel.rows.len()
+    if up {
+        if index == 0 { return Option.None }
+    } else {
+        if index + 1 >= len { return Option.None }
+    }
+    let target = if up { index - 1 } else { index + 1 }
+    let rows = panel.rows.clone()
+    std.Vec.swap(mut rows, index, target)
+    let base = panel.clone()
+    Option.Some(PlaylistPanelState { rows, ..base })
+}
+
+pub fn playlist_remove_row(panel: PlaylistPanelState, row_id: u64) -> Option<PlaylistPanelState> {
+    let index = playlist_row_index(panel.clone(), row_id)?
+    if panel.phase is .Playing || panel.phase is .Paused || panel.phase is .Armed {
+        return Option.None
+    }
+    let rows: Vec<PlaylistRow> = Vec.with_capacity(panel.rows.len() - 1)
+    let i: u64 = 0
+    while i < panel.rows.len() {
+        if i != index {
+            rows.push(panel.rows[i].clone())
+        }
+        i += 1
+    }
+    let base = panel.clone()
+    Option.Some(PlaylistPanelState { rows, ..base })
+}

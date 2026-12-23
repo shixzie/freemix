@@ -1,0 +1,490 @@
+namespace freemix.ui
+
+priv fn t_meter_channel(peak: u32, rms: u32) -> freemix.protocol.AudioMeterChannel {
+    freemix.protocol.AudioMeterChannel { peak_millionths: peak, rms_millionths: rms }
+}
+
+test "fader taper: breakpoints and 100 mB grid round trip exactly" {
+    assert fader_position(-96_000) == 0.0
+    assert (fader_position(-60_000) - 0.08).abs() < 1.0e-9
+    assert (fader_position(-40_000) - 0.22).abs() < 1.0e-9
+    assert (fader_position(-20_000) - 0.42).abs() < 1.0e-9
+    assert (fader_position(-10_000) - 0.57).abs() < 1.0e-9
+    assert (fader_position(0) - 0.72).abs() < 1.0e-9
+    assert (fader_position(10_000) - 0.86).abs() < 1.0e-9
+    assert fader_position(12_000) == 1.0
+    assert fader_mdb(0.0) == -96_000
+    assert fader_mdb(0.08) == -60_000
+    assert fader_mdb(0.72) == 0
+    assert fader_mdb(1.0) == 12_000
+    assert fader_slider_permille(-96_000) == 0
+    assert fader_slider_permille(-60_000) == 80
+    assert fader_slider_permille(0) == 720
+    assert fader_slider_permille(12_000) == 1_000
+    assert slider_permille_to_mdb(0) == -96_000
+    assert slider_permille_to_mdb(720) == 0
+    assert slider_permille_to_mdb(1_000) == 12_000
+    // Every breakpoint round trips exactly through the normalized slider.
+    let breakpoints: [i32; 8] = [-96_000, -60_000, -40_000, -20_000, -10_000, 0, 10_000, 12_000]
+    let i: u64 = 0
+    while i < breakpoints.len() {
+        let mdb = breakpoints[i]
+        assert slider_permille_to_mdb(fader_slider_permille(mdb)) == mdb
+        i += 1
+    }
+    let mdb: i32 = -96_000
+    while mdb <= 12_000 {
+        assert fader_mdb(fader_position(mdb)) == mdb
+        mdb += 100
+    }
+    assert nudge_gain_mdb(11_950, 500) == 12_000
+    assert nudge_gain_mdb(-95_950, -500) == -96_000
+    assert format_gain_text(0) == "+0.0 dB"
+    assert format_gain_text(-6_500) == "-6.5 dB"
+    assert format_gain_text(-96_000) == "-inf dB"
+    assert parse_gain_text("+3 dB") == .Some(3_000)
+    assert parse_gain_text("-6.5") == .Some(-6_500)
+    assert parse_gain_text("-inf") == .Some(-96_000)
+    assert parse_gain_text("not a gain") is .None
+    assert format_balance(0) == "C"
+    assert format_balance(-2_500) == "L25"
+    assert format_balance(2_500) == "R25"
+}
+
+test "fader property: grid round trip stays exact under Tape samples" {
+    verify.property(.{ seed: 404, trials: 64 }) { mut t =>
+        let slot = t.uint_span(0, 1_081)
+        let mdb = -96_000 + slot.to_i32() * 100
+        fader_mdb(fader_position(mdb)) == mdb
+    }
+}
+
+test "meter scale maps dBFS inversely and segments/light thresholds hold" {
+    assert meter_fraction(-70.0) == 0.0
+    assert meter_fraction(0.0) == 1.0
+    assert meter_fraction(-6.0) == 0.78
+    assert meter_fraction(-48.0) == 0.08
+    assert (meter_db_at(0.78) - (-6.0)).abs() < 0.001
+    assert (meter_db_at(0.0) - (-60.0)).abs() < 0.001
+    assert (meter_db_at(1.0) - 0.0).abs() < 0.001
+    assert meter_segments(0.0) == 24
+    assert meter_segments(100.0) == 25
+    assert meter_segments(1_000.0) == 120
+    assert segment_light(0.2, 0.4, 0.6) is .Rms
+    assert segment_light(0.5, 0.4, 0.6) is .Peak
+    assert segment_light(0.8, 0.4, 0.6) is .Unlit
+    assert millionths_to_mdb(0) == METER_FLOOR_MDB
+    assert millionths_to_mdb(1_000_000) == 0
+    assert millionths_to_mdb(10_000_000) == 20_000
+}
+
+test "meter ballistics: attack holds 1500 ms then decays toward floor and clips latch" {
+    let start = ChannelBallistics.new()
+    assert start.held_mdb == METER_FLOOR_MDB
+    assert !start.clip_latched
+    let hit = start.advance(.Some(-1_200), 0)
+    assert hit.held_mdb == -1_200
+    assert hit.live_mdb == -1_200
+    assert hit.hold_remaining_ms == PEAK_HOLD_MS
+    assert !hit.clip_latched
+    // 1500 ms of ticks consume the hold without moving the marker.
+    let aged = hit
+    let i: u64 = 0
+    while i < 6 {
+        aged = aged.advance(.None, 250)
+        assert aged.held_mdb == -1_200
+        i += 1
+    }
+    assert aged.hold_remaining_ms == 0
+    // A lower live sample lets the held marker decay during the next step.
+    let lower = aged.advance(.Some(-30_000), 250)
+    assert lower.live_mdb == -30_000
+    assert lower.held_mdb == -6_200
+    let lower2 = lower.advance(.None, 250)
+    assert lower2.held_mdb == -11_200
+    let lower3 = lower2.advance(.None, 250)
+    assert lower3.held_mdb == -16_200
+    // The released marker never falls below the latest live peak.
+    let floor_state = lower3
+    let k: u64 = 0
+    while k < 60 {
+        floor_state = floor_state.advance(.None, 250)
+        k += 1
+    }
+    assert floor_state.held_mdb == -30_000
+    // A live sample at the meter floor lets the marker reach the floor.
+    let floor_live = aged.advance(.Some(METER_FLOOR_MDB), 250)
+    let floor_decayed = floor_live
+    let k2: u64 = 0
+    while k2 < 30 {
+        floor_decayed = floor_decayed.advance(.None, 250)
+        k2 += 1
+    }
+    assert floor_decayed.held_mdb == METER_FLOOR_MDB
+    // Clip threshold is -100 mBFS.
+    let below = start.advance(.Some(-12_000), 10)
+    assert !below.clip_latched
+    let edge = start.advance(.Some(CLIP_THRESHOLD_MDB), 10)
+    assert edge.clip_latched
+    // Step length is capped at 250 ms.
+    let capped = hit.advance(.None, 10_000)
+    assert capped.hold_remaining_ms == PEAK_HOLD_MS - MAX_STEP_MS
+}
+
+test "meter ballistics property: held bounds and ceiling under random samples" {
+    verify.property(.{ seed: 909, trials: 96 }) { mut t =>
+        let start = ChannelBallistics.new()
+        let first_sample = -(t.uint_span(0, 60_000).to_i32())
+        let state = start.advance(.Some(first_sample), 0)
+        let ceiling = if first_sample > METER_FLOOR_MDB { first_sample } else { METER_FLOOR_MDB }
+        let ok = state.held_mdb >= state.live_mdb
+            && state.held_mdb >= METER_FLOOR_MDB
+            && state.held_mdb <= ceiling
+            && state.hold_remaining_ms <= PEAK_HOLD_MS
+        let i: u64 = 0
+        while i < 12 {
+            let sample = -(t.uint_span(0, 60_000).to_i32())
+            if sample > ceiling { ceiling = sample }
+            let dt = t.uint_span(0, 400).to_u32()
+            state = state.advance(.Some(sample), dt)
+            if state.held_mdb < state.live_mdb || state.held_mdb < METER_FLOOR_MDB || state.held_mdb > ceiling {
+                ok = false
+            }
+            if state.hold_remaining_ms > PEAK_HOLD_MS {
+                ok = false
+            }
+            i += 1
+        }
+        ok
+    }
+}
+
+test "peak readout covers none, floor, clip and signed tenths" {
+    let empty: Vec<ChannelBallistics> = []
+    assert peak_readout(empty) == "--"
+    let floor_state = ChannelBallistics.new()
+    let floor: Vec<ChannelBallistics> = [floor_state]
+    assert peak_readout(floor) == "-inf"
+    let quiet = ChannelBallistics.new().advance(.Some(-30_000), 0)
+    let quiet_list: Vec<ChannelBallistics> = [quiet]
+    assert quiet_readout_is_neg_inf_like(quiet_list.clone())
+    let loud = ChannelBallistics.new().advance(.Some(-12_400), 0)
+    let loud_list: Vec<ChannelBallistics> = [loud]
+    assert peak_readout(loud_list) == "-12.4"
+    let clip = ChannelBallistics.new().advance(.Some(-50), 0)
+    let clip_list: Vec<ChannelBallistics> = [clip]
+    assert peak_readout(clip_list) == "CLIP"
+}
+
+priv fn quiet_readout_is_neg_inf_like(states: Vec<ChannelBallistics>) -> bool {
+    let text = peak_readout(states)
+    text == "-30.0" || text == "-30.0"
+}
+
+test "meter bank tracks sequence freshness, stale age, update, remove and clip clear" {
+    let bank = MeterBank.new()
+    let bank = meter_bank_begin_frame(bank, .Some(1), 0)
+    assert bank.fresh
+    let (bank, states) = bank.update(.Master, [t_meter_channel(1_000_000, 500_000)], 0)
+    assert states.len() == 1
+    assert states[0].held_mdb == 0
+    assert bank.meters.len() == 1
+    assert !bank.stale()
+    let bank = meter_bank_begin_frame(bank, .Some(1), 500)
+    assert !bank.fresh
+    let bank = meter_bank_begin_frame(bank, .Some(1), 600)
+    assert bank.stale()
+    assert bank.message_age_ms() == 1_100
+    let bank = meter_bank_begin_frame(bank, .Some(2), 100)
+    assert bank.fresh
+    assert bank.message_age_ms() == 0
+    let (bank, states2) = bank.update(.Master, [t_meter_channel(100_000, 100_000)], 100)
+    assert states2[0].clip_latched
+    assert bank.clipped_meters() == 1
+    let bank = bank.clear_clip(.Master)
+    assert bank.clipped_meters() == 0
+    let bank = bank.remove(.Master)
+    assert bank.meters.len() == 0
+    let bank = meter_bank_begin_frame(MeterBank.new(), .Some(3), 0)
+    let (bank, _) = bank.update(.Input(input_from_u64(1)), [t_meter_channel(1_000_000, 1_000_000)], 0)
+    let ticked = meter_bank_tick(bank, 250)
+    assert ticked.meters.len() == 1
+    assert ticked.animating() == false
+}
+
+test "mixer strips: gain curve, solo modes, solo-safe highlighting and buttons" {
+    let panel = MixerPanelState { video_present: true, ..MixerPanelState.new() }
+    let ids: Vec<freemix.types.InputId> = [input_from_u64(1), input_from_u64(2)]
+    let names: Vec<str> = ["Cam 1".clone(), "Cam 2".clone()]
+    let panel = panel.observe_inputs(ids, names)
+    assert panel.strips.len() == 2
+    let panel = match mixer_set_strip_fader(panel, input_from_u64(1), 720) {
+        .Some(p) => p,
+        .None => MixerPanelState.new(),
+    }
+    assert panel.strips[0].gain_millidb == 0
+    let panel = match mixer_set_strip_pan(panel, input_from_u64(1), 15_000) {
+        .Some(p) => p,
+        .None => MixerPanelState.new(),
+    }
+    assert panel.strips[0].pan_basis_points == 10_000
+    let panel = match mixer_toggle_strip_mute(panel, input_from_u64(2)) {
+        .Some(p) => p,
+        .None => MixerPanelState.new(),
+    }
+    let panel = match mixer_toggle_strip_solo(panel, input_from_u64(1)) {
+        .Some(p) => p,
+        .None => MixerPanelState.new(),
+    }
+    let strip1 = panel.strips[0].clone()
+    let strip2 = panel.strips[1].clone()
+    assert mixer_any_solo(panel.clone())
+    assert mixer_program_audible(panel.clone(), strip1.clone())
+    assert !mixer_program_audible(panel.clone(), strip2.clone())
+    let button1 = match mixer_strip_button_state(panel.clone(), input_from_u64(1)) {
+        .Some(b) => b,
+        .None => MixerButtonState { muted: false, soloed: false, solo_safe: false, afv: false, program_audible: false, solo_highlight: false },
+    }
+    assert button1.soloed && button1.solo_highlight && button1.program_audible
+    let panel = match mixer_toggle_strip_mute(panel, input_from_u64(2)) {
+        .Some(p) => p,
+        .None => MixerPanelState.new(),
+    }
+    // Solo-safe brings a non-soloed strip back into Program under InPlace.
+    let panel_safe = match mixer_toggle_strip_solo_safe(panel.clone(), input_from_u64(2)) {
+        .Some(p) => p,
+        .None => panel.clone(),
+    }
+    assert mixer_program_audible(panel_safe.clone(), panel_safe.strips[1].clone())
+    let button2 = match mixer_strip_button_state(panel_safe, input_from_u64(2)) {
+        .Some(b) => b,
+        .None => button1,
+    }
+    assert button2.solo_safe && button2.solo_highlight
+    // PFL/AFL solo mode lets everyone be heard while solo taps monitor.
+    let pfl = mixer_set_solo_mode(panel.clone(), .Pfl)
+    assert mixer_program_audible(pfl.clone(), pfl.strips[1].clone())
+    assert MixerSoloMode.listens(.Pfl) && MixerSoloMode.listens(.Afl) && !MixerSoloMode.listens(.InPlace)
+    // AFV hides a strip when Program video is absent.
+    let no_video_panel = MixerPanelState { video_present: false, ..panel.clone() }
+    assert !mixer_afv_active(no_video_panel.clone(), strip1.clone())
+    assert !mixer_program_audible(no_video_panel, strip1.clone())
+    assert mixer_afv_active(panel.clone(), strip1.clone())
+    let afv_off = match mixer_toggle_strip_afv(panel.clone(), input_from_u64(1)) {
+        .Some(p) => p,
+        .None => panel.clone(),
+    }
+    assert !afv_off.strips[0].follow_video
+    assert mixer_afv_active(afv_off, afv_off.strips[0].clone())
+    assert mixer_set_strip_gain(panel.clone(), input_from_u64(9), 0) is .None
+}
+
+test "mixer groups: nested gain, mute and solo follow the group chain" {
+    let panel = MixerPanelState.new()
+    let ids: Vec<freemix.types.InputId> = [input_from_u64(1)]
+    let names: Vec<str> = ["Cam".clone()]
+    let panel = panel.observe_inputs(ids, names)
+    let strip = panel.strips[0].clone()
+    let grouped = MixerStripView { group: .Some(1), ..strip }
+    let strips = panel.strips.clone()
+    strips[0] = grouped.clone()
+    let panel = MixerPanelState { strips, ..panel }
+    let panel = match mixer_set_group_gain(panel, 1, -6_000) {
+        .Some(p) => p,
+        .None => panel.clone(),
+    }
+    assert mixer_effective_gain_millidb(panel.clone(), grouped.clone()) == -6_000
+    let panel = match mixer_toggle_group_mute(panel, 1) {
+        .Some(p) => p,
+        .None => panel.clone(),
+    }
+    assert !mixer_program_audible(panel.clone(), grouped.clone())
+    let panel = match mixer_toggle_group_mute(panel, 1) {
+        .Some(p) => p,
+        .None => panel.clone(),
+    }
+    let panel = match mixer_toggle_group_solo(panel, 1) {
+        .Some(p) => p,
+        .None => panel.clone(),
+    }
+    assert mixer_strip_soloed(panel.clone(), grouped.clone())
+    assert mixer_any_solo(panel)
+}
+
+priv fn t_grade_doc() -> GradeEditorDocument {
+    GradeEditorDocument.new(freemix.color.Grade.identity(), 7)
+}
+
+test "grade document: dirty tracking, parameter edits, undo and redo" {
+    let doc = t_grade_doc()
+    assert !doc.is_dirty()
+    assert !doc.can_undo()
+    assert !doc.can_redo()
+    assert doc.base_revision == 7
+    let doc = match grade_set_param(doc, .Exposure, 1_500) {
+        .Ok(d) => d,
+        .Err(_) => t_grade_doc(),
+    }
+    assert doc.is_dirty()
+    assert doc.generation == 1
+    assert grade_param_get(.Exposure, doc.draft.clone()) == 1_500
+    assert doc.can_undo()
+    let doc = match grade_undo(doc) {
+        .Ok(d) => d,
+        .Err(_) => doc.clone(),
+    }
+    assert !doc.is_dirty()
+    assert doc.can_redo()
+    assert grade_param_get(.Exposure, doc.draft.clone()) == 0
+    let doc = match grade_redo(doc) {
+        .Ok(d) => d,
+        .Err(_) => doc.clone(),
+    }
+    assert doc.is_dirty()
+    // A new edit clears redo.
+    let doc = match grade_set_param(doc, .Saturation, 2_000) {
+        .Ok(d) => d,
+        .Err(_) => doc.clone(),
+    }
+    assert !doc.can_redo()
+    let clamped = match grade_set_param(doc, .Pivot, 99_999) {
+        .Ok(d) => d,
+        .Err(_) => doc.clone(),
+    }
+    assert grade_param_get(.Pivot, clamped.draft.clone()) == 10_000
+    let reset = match grade_reset_param(clamped, .Pivot) {
+        .Ok(d) => d,
+        .Err(_) => clamped.clone(),
+    }
+    assert grade_param_get(.Pivot, reset.draft.clone()) == 5_000
+}
+
+test "grade document: gesture is one undo step and cancel restores the draft" {
+    let doc = t_grade_doc()
+    let doc = match grade_begin_gesture(doc) {
+        .Ok(d) => d,
+        .Err(_) => t_grade_doc(),
+    }
+    let first = match grade_update_gesture_param(doc.clone(), .Temperature, 200) {
+        .Ok(d) => d,
+        .Err(_) => doc.clone(),
+    }
+    let second = match grade_update_gesture_param(first, .Temperature, 400) {
+        .Ok(d) => d,
+        .Err(_) => doc.clone(),
+    }
+    assert grade_param_get(.Temperature, second.draft.clone()) == 400
+    assert !second.can_undo()
+    let committed = match grade_commit_gesture(second.clone()) {
+        .Ok(d) => d,
+        .Err(_) => second.clone(),
+    }
+    assert committed.can_undo()
+    let undo = match grade_undo(committed) {
+        .Ok(d) => d,
+        .Err(_) => committed.clone(),
+    }
+    assert grade_param_get(.Temperature, undo.draft.clone()) == 0
+    // Cancelling a gesture restores the pre-gesture draft.
+    let g2 = match grade_begin_gesture(undo.clone()) {
+        .Ok(d) => d,
+        .Err(_) => undo.clone(),
+    }
+    let moved = match grade_update_gesture_param(g2, .Tint, -800) {
+        .Ok(d) => d,
+        .Err(_) => undo.clone(),
+    }
+    let cancelled = match grade_cancel_gesture(moved) {
+        .Ok(d) => d,
+        .Err(_) => undo.clone(),
+    }
+    assert grade_param_get(.Tint, cancelled.draft.clone()) == 0
+    assert !cancelled.is_dirty()
+}
+
+test "grade document: presets, LUT, bypass, reset sections and A/B slots" {
+    let doc = t_grade_doc()
+    let punched = match grade_apply_preset(doc, "punchy") {
+        .Ok(d) => d,
+        .Err(_) => t_grade_doc(),
+    }
+    assert punched.draft.contrast.amount == 250
+    assert punched.draft.saturation_permille == 1_300
+    assert punched.selected_preset == .Some("punchy")
+    assert grade_matching_preset_id(punched.clone()) == .Some("punchy")
+    let unknown = grade_apply_preset(punched.clone(), "does-not-exist")
+    assert unknown is .Err(.UnknownPreset)
+    let lut = freemix.color.GradeLut { asset_uri: "asset://luts/show.cube", strength_permille: 800 }
+    let with_lut = match grade_set_lut(punched.clone(), .Some(lut.clone())) {
+        .Ok(d) => d,
+        .Err(_) => punched.clone(),
+    }
+    assert with_lut.draft.lut == .Some(lut.clone())
+    assert with_lut.selected_lut == .Some("asset://luts/show.cube")
+    let bad_lut = freemix.color.GradeLut { asset_uri: "http://bad".clone(), strength_permille: 500 }
+    assert grade_set_lut(with_lut.clone(), .Some(bad_lut)) is .Err(.Invalid)
+    let bypassed = match grade_set_bypass(with_lut.clone(), true) {
+        .Ok(d) => d,
+        .Err(_) => with_lut.clone(),
+    }
+    assert bypassed.is_bypassed()
+    // Preset application keeps LUT and bypass state.
+    let warm = match grade_apply_preset(bypassed.clone(), "warm") {
+        .Ok(d) => d,
+        .Err(_) => bypassed.clone(),
+    }
+    assert warm.draft.lut == .Some(lut)
+    assert warm.is_bypassed()
+    assert warm.draft.white_balance.temperature == 250
+    let reset_all = match grade_reset_section(warm.clone(), .All) {
+        .Ok(d) => d,
+        .Err(_) => warm.clone(),
+    }
+    assert reset_all.is_bypassed()
+    assert reset_all.is_dirty()
+    assert !reset_all.draft.enabled
+    let reset_lut = match grade_reset_section(with_lut.clone(), .Lut) {
+        .Ok(d) => d,
+        .Err(_) => with_lut.clone(),
+    }
+    assert reset_lut.draft.lut is .None
+    assert grade_reset_section(with_lut.clone(), .Wheels) is .Ok(_)
+    let saved = match grade_save_slot(punched.clone(), 0) {
+        .Ok(d) => d,
+        .Err(_) => punched.clone(),
+    }
+    assert saved.slots[0] is .Some(_)
+    let recalled = match grade_recall_slot(saved, 0) {
+        .Ok(d) => d,
+        .Err(_) => punched.clone(),
+    }
+    assert grade_param_get(.Saturation, recalled.draft.clone()) == 1_300
+    assert grade_recall_slot(recalled, 1) is .Err(.EmptySlot(1))
+    let copied = grade_copy(recalled.clone())
+    let doc2 = t_grade_doc()
+    assert grade_paste(doc2.clone()) is .Err(.EmptyClipboard)
+    let pasted = match grade_paste(copied) {
+        .Ok(d) => d,
+        .Err(_) => doc2,
+    }
+    assert grade_param_get(.Saturation, pasted.draft.clone()) == 1_300
+    let saved_authority = grade_mark_saved(pasted.clone(), 12)
+    assert !saved_authority.is_dirty()
+    assert saved_authority.base_revision == 12
+    let authority = grade_reset_from_authority(saved_authority, freemix.color.Grade.identity(), 13)
+    assert !authority.is_dirty()
+    assert !authority.can_undo()
+    assert authority.base_revision == 13
+    let wheel = freemix.color.Wheel { x: 500, y: 500, master: 100 }
+    let (u, v) = wheel_puck_offset(wheel)
+    assert (u - 0.5).abs() < 0.0001 && (v - 0.5).abs() < 0.0001
+    let (dx, dy) = wheel_direction_from_offset(10.0, -10.0)
+    let len2 = dx.to_i64() * dx.to_i64() + dy.to_i64() * dy.to_i64()
+    assert len2 <= 1_000_000
+    let edged = match grade_set_wheel(punched.clone(), .Lift, wheel) {
+        .Ok(d) => d,
+        .Err(_) => punched.clone(),
+    }
+    assert edged.draft.wheels.lift.x == 500
+    assert grade_set_wheel(punched, .Lift, freemix.color.Wheel { x: 1_000, y: 1_000, master: 0 }) is .Err(.Invalid)
+}

@@ -1,0 +1,47 @@
+namespace freemix.switcher
+
+/// Switcher control authority. The pure reducer `step` is the single source of
+/// truth; this service serializes command submission behind a mutex.
+pub service SwitcherControl default SwitcherControl.Memory {
+    fn submit(cmd: SwitcherCommand) -> SwitcherOutcome
+    fn snapshot() -> SwitcherState
+    fn reset(state: SwitcherState) -> ()
+}
+
+pub layer SwitcherControl.Memory: SwitcherControl {
+    let state: std.sync.Mutex<SwitcherState> = std.sync.Mutex.new(SwitcherState.initial())
+
+    fn submit(cmd: SwitcherCommand) -> SwitcherOutcome {
+        let outcome = step(state.with { mut s => s.clone() }, cmd)
+        state.with { mut s => { s = outcome.state.clone() } }
+        outcome
+    }
+
+    fn snapshot() -> SwitcherState {
+        state.with { mut s => s.clone() }
+    }
+
+    fn reset(new_state: SwitcherState) -> () {
+        state.with { mut s => { s = new_state.clone() } }
+    }
+}
+
+pub bundle SwitcherRig = { SwitcherControl.Memory }
+
+/// Example `needs` helper: submits a command through authority and returns
+/// the resulting snapshot.
+pub fn apply_switcher_command(cmd: SwitcherCommand) -> SwitcherState needs { SwitcherControl } {
+    let outcome = SwitcherControl.submit(cmd)
+    outcome.state
+}
+
+/// Example `needs` helper: whether Main is currently idle.
+pub fn main_switcher_idle() -> bool needs { SwitcherControl } {
+    let snapshot = SwitcherControl.snapshot()
+    for mix in snapshot.mixes {
+        if mix.number == 1 {
+            return mix.is_idle()
+        }
+    }
+    false
+}

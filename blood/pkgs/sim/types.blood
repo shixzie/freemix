@@ -1,0 +1,159 @@
+/// Shared simulation flags, lifecycle states and failure values.
+namespace freemix.sim
+
+/// Bit-set describing how a simulated frame or audio block differs from a
+/// clean stream. Mirrors the `MediaFlags` contract of the native sources.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct SimMediaFlags {
+    pub bits: u8,
+}
+
+pub const SimMediaFlags.NONE: SimMediaFlags = SimMediaFlags { bits: 0 }
+pub const SimMediaFlags.DISCONTINUITY: SimMediaFlags = SimMediaFlags { bits: 1 }
+pub const SimMediaFlags.CORRUPTED: SimMediaFlags = SimMediaFlags { bits: 2 }
+pub const SimMediaFlags.FROZEN: SimMediaFlags = SimMediaFlags { bits: 4 }
+pub const SimMediaFlags.UNDERRUN: SimMediaFlags = SimMediaFlags { bits: 8 }
+
+pub fn SimMediaFlags.with(f: SimMediaFlags, flag: SimMediaFlags) -> SimMediaFlags {
+    SimMediaFlags { bits: f.bits | flag.bits }
+}
+
+pub fn SimMediaFlags.union(a: SimMediaFlags, b: SimMediaFlags) -> SimMediaFlags {
+    SimMediaFlags { bits: a.bits | b.bits }
+}
+
+pub fn SimMediaFlags.contains(f: SimMediaFlags, flag: SimMediaFlags) -> bool {
+    (f.bits & flag.bits) == flag.bits
+}
+
+pub fn SimMediaFlags.is_empty(f: SimMediaFlags) -> bool {
+    f.bits == 0u8
+}
+
+pub fn SimMediaFlags.count(f: SimMediaFlags) -> u64 {
+    let n: u64 = 0
+    let b: u8 = f.bits
+    while b != 0u8 {
+        if (b & 1u8) != 0u8 { n += 1 }
+        b >>= 1u8
+    }
+    n
+}
+
+/// Lifecycle of a pure stepping pipeline. The only legal transitions are:
+/// Created -> Running (start); Running <-> Paused (pause/resume);
+/// Running | Paused -> Stopping (stop); Stopping -> Stopped (finish stop).
+/// `Tick` is a self-transition legal only while Running.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum PipelineLifecycle {
+    Created
+    Running
+    Paused
+    Stopping
+    Stopped
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum PipelineAction {
+    Start
+    Pause
+    Resume
+    Stop
+    FinishStop
+    Tick
+}
+
+pub fn lifecycle_can_transition(state: PipelineLifecycle, action: PipelineAction) -> bool {
+    match state {
+        .Created => action == .Start
+        .Running => action == .Pause || action == .Stop || action == .Tick
+        .Paused => action == .Resume || action == .Stop
+        .Stopping => action == .FinishStop
+        .Stopped => false
+    }
+}
+
+pub fn lifecycle_transition(state: PipelineLifecycle, action: PipelineAction) -> PipelineLifecycle fails { SimError } {
+    if !lifecycle_can_transition(state, action) {
+        fail SimError.InvalidTransition { from: state, action }
+    }
+    match state {
+        .Created => PipelineLifecycle.Running
+        .Running => match action {
+            .Pause => PipelineLifecycle.Paused
+            .Stop => PipelineLifecycle.Stopping
+            _ => PipelineLifecycle.Running
+        }
+        .Paused => match action {
+            .Resume => PipelineLifecycle.Running
+            .Stop => PipelineLifecycle.Stopping
+            _ => PipelineLifecycle.Paused
+        }
+        .Stopping => PipelineLifecycle.Stopped
+        .Stopped => PipelineLifecycle.Stopped
+    }
+}
+
+/// Pipeline lifecycle states in a fixed index order, for exhaustive tables.
+pub fn lifecycle_values() -> Vec<PipelineLifecycle> {
+    [
+        PipelineLifecycle.Created,
+        PipelineLifecycle.Running,
+        PipelineLifecycle.Paused,
+        PipelineLifecycle.Stopping,
+        PipelineLifecycle.Stopped,
+    ].to_vec()
+}
+
+pub fn pipeline_action_values() -> Vec<PipelineAction> {
+    [
+        PipelineAction.Start,
+        PipelineAction.Pause,
+        PipelineAction.Resume,
+        PipelineAction.Stop,
+        PipelineAction.FinishStop,
+        PipelineAction.Tick,
+    ].to_vec()
+}
+
+/// Every failure the `freemix.sim` package reports. All values are plain data
+/// so tests can match variants without formatting.
+@derive(Copy, Eq, Show)
+pub enum SimError {
+    ZeroDimension
+    DimensionTooSmall { width: u64, height: u64 }
+    InvalidRate { num: u64, den: u64 }
+    InvalidSampleRate { rate: u64 }
+    InvalidChannels { channels: u64 }
+    InvalidGain { channel: u64 }
+    InvalidTone { channel: u64 }
+    ZeroCapacity
+    EmptySources
+    InvalidSource { source: u64 }
+    DuplicateSource { source: u64 }
+    UnknownSource { source: u64 }
+    InvalidProgramSource { source: u64 }
+    InvalidFaultSource { source: u64 }
+    InvalidFaultDuration { source: u64, at_frame: u64 }
+    UnclosedFault { source: u64, at_frame: u64 }
+    OrphanRecover { source: u64, at_frame: u64 }
+    FaultOverlap { source: u64, at_frame: u64 }
+    TimelineOverflow
+    InvalidTransition { from: PipelineLifecycle, action: PipelineAction }
+    NotRunning { state: PipelineLifecycle }
+    InvalidFrameDimensions { expected: u64, actual: u64 }
+    LayoutMismatch { expected: u64, actual: u64 }
+    InvalidMix { numerator: u64, denominator: u64 }
+    CadenceTooLarge { samples: u64 }
+    EmptyPlanes
+    PlaneCountMismatch { expected: u64, actual: u64 }
+    PlaneLengthMismatch { plane: u64, expected: u64, actual: u64 }
+    SampleCountMismatch { expected: u64, actual: u64 }
+    NonFiniteSample { channel: u64, index: u64 }
+    InvalidBlock {
+        channels: u64
+        samples: u64
+        sample_rate: u64
+    }
+    ConcurrentFailure
+}

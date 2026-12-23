@@ -1,0 +1,225 @@
+namespace freemix.api
+
+priv fn xp_id(value: u64) -> freemix.protocol.WireInputId {
+    freemix.protocol.WireInputId { value }
+}
+
+priv fn xpath_state() -> VmixCompatState fails { VmixStateError } {
+    let state = VmixCompatState.new(
+        "29<&\"'",
+        [
+            VmixCompatInput.new(xp_id(1), "Camera & One", "Camera"),
+            VmixCompatInput.new(xp_id(2), "News <GT>", "GT\"").with_text_fields([
+                VmixTextField.new("Headline\"", "A < B & C > D 'ok' \"yes\""),
+            ].to_vec()),
+            VmixCompatInput.new(xp_id(3), "Spare", "Colour"),
+        ].to_vec(),
+        xp_id(1),
+        xp_id(2),
+    )?
+    state.set_overlay(2, .Some(xp_id(3)))?
+    state.recording = true
+    state
+}
+
+priv fn tcp_xpath_state() -> VmixCompatState fails { VmixStateError } {
+    let state = VmixCompatState.new(
+        "29.0.0.1",
+        [
+            VmixCompatInput.new(xp_id(1), "Camera 1", "Camera"),
+            VmixCompatInput.new(xp_id(2), "Lower Third", "GT").with_text_fields([
+                VmixTextField.new("Headline.Text", "Breaking & <news>"),
+                VmixTextField.new("Sub.Text", "line one\r\nline two"),
+            ].to_vec()),
+            VmixCompatInput.new(xp_id(3), "Logo", "Image"),
+            VmixCompatInput.new(xp_id(4), "Spare 'quoted'", "Colour"),
+        ].to_vec(),
+        xp_id(1),
+        xp_id(2),
+    )?
+    state.set_overlay(1, .Some(xp_id(3)))?
+    state
+}
+
+priv fn xpath_error(state: VmixCompatState, xpath: str) -> Option<VmixXPathError> {
+    try {
+        let _ = state.xml_text(xpath)?
+        Option<VmixXPathError>.None
+    } catch {
+        error => Option<VmixXPathError>.Some(error)
+    }
+}
+
+priv fn xpath_not_found(state: VmixCompatState, xpath: str) -> bool {
+    xpath_error(state, xpath) == Option<VmixXPathError>.Some(VmixXPathError.NotFound)
+}
+
+priv fn xpath_is_syntax(state: VmixCompatState, xpath: str) -> bool {
+    match xpath_error(state, xpath) {
+        .Some(error) => match error {
+            .Syntax { .. } => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+test "XPath descendant and wildcard steps select nodes" {
+    let state = xpath_state()?
+    assert state.xml_text("//input[1]/@title")? == "Camera & One"
+    assert state.xml_text("/vmix//text[@name='Headline\"']")? == "A < B & C > D 'ok' \"yes\""
+    assert state.xml_text("//*[@name='Headline\"']")? == "A < B & C > D 'ok' \"yes\""
+    assert state.xml_text("//inputs/input[2]/text[1]/@index")? == "0"
+    assert xpath_not_found(state, "//missing")
+    assert xpath_is_syntax(state, "/vmix//@title")
+}
+
+test "XPath functions select attribute matches and text values" {
+    let state = xpath_state()?
+    assert state.xml_text("/vmix/inputs/input[1]/text()")? == "Camera & One"
+    assert state.xml_text("/vmix/inputs/input[contains(@title,'Cam')]/@number")? == "1"
+    assert state.xml_text("/vmix/inputs/input[starts-with(@title,'News')]/@number")? == "2"
+    assert state.xml_text("//input[contains(@title,'Spare')]")? == "Spare"
+    assert xpath_is_syntax(state, "/vmix/inputs/input[contains(@title)]")
+    assert xpath_is_syntax(state, "/vmix/inputs/input[unknown(@title,'Cam')]")
+}
+
+test "XPath unions pick the first node in document order" {
+    let state = xpath_state()?
+    assert state.xml_text("//input[2]/@title | //input[1]/@title")? == "Camera & One"
+    assert state.xml_text("//missing | /vmix/version")? == "29<&\"'"
+    assert state.xml_text("/vmix/overlays | /vmix/version")? == "29<&\"'"
+    assert state.xml_text("//text[@name='Headline\"'] | //missing")? == "A < B & C > D 'ok' \"yes\""
+    assert xpath_not_found(state, "//missing | //missing")
+    assert xpath_is_syntax(state, "//input[1] |")
+    assert xpath_is_syntax(state, "| //input[1]")
+    assert xpath_error(state, "//a | //b | //c | //d | //e") == Option<VmixXPathError>.Some(VmixXPathError.TooComplex)
+}
+
+test "XPath numeric comparisons select nodes" {
+    let state = xpath_state()?
+    assert state.xml_text("//input[@number>1]/@title")? == "News <GT>"
+    assert state.xml_text("//input[@number>=2][1]/@number")? == "2"
+    assert state.xml_text("//input[@number<=2]/@title")? == "Camera & One"
+    assert state.xml_text("//input[@number!=2]/@number")? == "1"
+    assert state.xml_text("//input[position()>1]/@number")? == "2"
+    assert state.xml_text("//input[position()=3]/@title")? == "Spare"
+    assert state.xml_text("//input[@number='2']/@title")? == "News <GT>"
+    assert state.xml_text("//input[@number+1=2]/@title")? == "Camera & One"
+    assert state.xml_text("//input[@number*2>2]/@title")? == "News <GT>"
+    assert state.xml_text("//input[position()+1=3]/@title")? == "News <GT>"
+    assert state.xml_text("//input[@number div 2 = 1]/@title")? == "News <GT>"
+    assert state.xml_text("//input[@number mod 2 = 1]/@title")? == "Camera & One"
+    assert state.xml_text("//input[(1+1)=@number]/@title")? == "News <GT>"
+    assert xpath_not_found(state, "//input[position() div 0 = 1]/@title")
+    assert state.xml_text("//input[position()=last()]/@title")? == "Spare"
+    assert state.xml_text("//input[last()-1=@number]/@title")? == "News <GT>"
+    assert state.xml_text("//inputs[count(input)=3]/input[1]/@title")? == "Camera & One"
+    assert state.xml_text("//input[count(text)=1]/@title")? == "News <GT>"
+    assert state.xml_text("//input[count(*)=1]/@title")? == "News <GT>"
+    assert state.xml_text("//input[string-length(@title)>10]/@number")? == "1"
+    assert state.xml_text("//input[string-length(@title)=5]/@title")? == "Spare"
+    for path in [
+        "//input[@number>x]",
+        "//input[@number>02]",
+        "//input[@number>-0]",
+        "//input[position()]",
+        "//input[@number]",
+        "//input[1+]/@title",
+        "//input[(1+1]/@title",
+        "//input[count()=1]/@title",
+        "//input[count(@title)=1]/@title",
+        "//input[string-length(title)=1]/@title",
+    ] {
+        assert xpath_is_syntax(state, path)
+    }
+}
+
+test "XPath axes select parents ancestors and siblings" {
+    let state = xpath_state()?
+    assert xpath_error(state, "//input[2]/ancestor::vmix/version") is .None
+    assert xpath_error(state, "//input[1]/following-sibling::input[1]/@title") is .None
+    assert xpath_error(state, "//input[3]/preceding-sibling::input[1]/@title") is .None
+    assert xpath_error(state, "//input/child::text[1]") is .None
+    assert state.xml_text("//input/parent::inputs/input[1]/@title")? == "Camera & One"
+    assert state.xml_text("//input/self::input[2]/@title")? == "News <GT>"
+    assert state.xml_text("//input[2]/ancestor::vmix/version")? == "29<&\"'"
+    assert state.xml_text("//input[1]/following-sibling::input[1]/@title")? == "News <GT>"
+    assert state.xml_text("//input[3]/preceding-sibling::input[1]/@title")? == "Camera & One"
+    assert state.xml_text("//input/child::text[1]")? == "A < B & C > D 'ok' \"yes\""
+    assert xpath_is_syntax(state, "//parent::vmix")
+    assert xpath_is_syntax(state, "//input/following::input")
+}
+
+test "XPath selects values from the TCP fixture document" {
+    let state = tcp_xpath_state()?
+    assert state.xml_text("vmix/version")? == "29.0.0.1"
+    assert state.xml_text("/vmix/active")? == "1"
+    assert state.xml_text("vmix/preview")? == "2"
+    assert state.xml_text("vmix/recording")? == "False"
+    assert state.xml_text("vmix/streaming")? == "False"
+    assert state.xml_text("vmix/inputs/input[1]/@title")? == "Camera 1"
+    assert state.xml_text("vmix/inputs/input[2]/@type")? == "GT"
+    assert state.xml_text("vmix/inputs/input[3]/@number")? == "3"
+    assert state.xml_text("vmix/inputs/input[4]/@key")? == "00000000-0000-0000-0000-000000000004"
+    assert state.xml_text("vmix/inputs/input[1]")? == "Camera 1"
+    assert state.xml_text("vmix/inputs/input[@title='Logo']/@number")? == "3"
+    assert state.xml_text("vmix/inputs/input[@title=\"Spare 'quoted'\"]/@number")? == "4"
+    assert state.xml_text("vmix/inputs/input[@key='00000000-0000-0000-0000-000000000002']/text[1]")? == "Breaking & <news>"
+    assert state.xml_text("vmix/inputs/input[2]/text[@name='Sub.Text']/@index")? == "1"
+    assert state.xml_text("vmix/inputs/input[@type='GT'][1]/@title")? == "Lower Third"
+    assert state.xml_text("vmix/inputs/input/@title")? == "Camera 1"
+    assert state.xml_text("vmix/overlays/overlay[1]")? == "3"
+    assert state.xml_text("vmix/overlays/overlay[@number='2']")? == ""
+    assert state.xml_text("vmix/overlays/overlay[8]/@number")? == "8"
+    assert state.xml_text("vmix/inputs/input[2]")? == "Lower ThirdBreaking & <news>line one\r\nline two"
+}
+
+test "XPath errors are distinct and bounded" {
+    let state = tcp_xpath_state()?
+    for xpath in [
+        "vmix/inputs/input[5]",
+        "vmix/inputs/input[@title='Nope']",
+        "vmix/missing",
+        "other/version",
+        "vmix/inputs/input[1]/@missing",
+        "vmix/inputs/input[@type='GT'][2]",
+    ] {
+        assert xpath_not_found(state, xpath)
+    }
+    for xpath in [
+        "vmix/",
+        "vmix/inputs/input[0]",
+        "vmix/inputs/input[",
+        "vmix/inputs/input[1",
+        "vmix/inputs/input[@title='x]",
+        "vmix/inputs/input[@title=x]",
+        "vmix/@x/y",
+        "vmix/text(1)",
+        "vmix/inputs/input[1]/text()/@x",
+        "@x",
+    ] {
+        assert xpath_is_syntax(state, xpath)
+    }
+    assert xpath_error(state, "") == Option<VmixXPathError>.Some(VmixXPathError.Empty)
+    let too_long = "a".repeat(MAX_XPATH_BYTES + 1)
+    assert xpath_error(state, too_long) == Option<VmixXPathError>.Some(VmixXPathError.TooLong)
+    let deep_parts: Vec<str> = []
+    for _ in 0..=(MAX_XPATH_STEPS + 1) {
+        deep_parts.push("a")
+    }
+    let deep = std.text.join(deep_parts, "/")
+    assert xpath_error(state, deep) == Option<VmixXPathError>.Some(VmixXPathError.TooComplex)
+    let step_parts: Vec<str> = []
+    for _ in 0..MAX_XPATH_STEPS {
+        step_parts.push("a")
+    }
+    let at_step_limit = std.text.join(step_parts, "/")
+    assert xpath_not_found(state, at_step_limit)
+    let predicates = "[1]".repeat(MAX_XPATH_PREDICATES + 1)
+    let many_predicates = "vmix${predicates}"
+    assert xpath_error(state, many_predicates) == Option<VmixXPathError>.Some(VmixXPathError.TooComplex)
+    let one_predicate = "[1]".repeat(MAX_XPATH_PREDICATES)
+    let at_predicate_limit = "vmix${one_predicate}/version"
+    assert state.xml_text(at_predicate_limit)? == "29.0.0.1"
+}

@@ -1,0 +1,347 @@
+namespace freemix.replay
+
+/// Deterministic source catalog and synchronized observation timeline, ported from
+/// `fm-replay/src/source.rs`. Observations are kept in ascending synchronized time.
+@derive(Eq, Show)
+pub struct CameraSource {
+    pub id: CameraId,
+    pub name: str,
+    pub storage_root_id: StorageRootId,
+    pub recorder_id: u64,
+    pub clock_domain: u64,
+    pub audio_channels: u64,
+}
+
+@derive(Eq, Show)
+pub struct SourceCatalog {
+    pub sources: Vec<CameraSource>,
+}
+
+pub fn SourceCatalog.new(sources: Vec<CameraSource>) -> SourceCatalog fails { ReplayError } {
+    if sources.len() > MAX_REPLAY_SOURCES {
+        fail ReplayError.TooManySources(sources.len())
+    }
+    let catalog = SourceCatalog { sources: Vec.new() }
+    for source in sources {
+        if source.name.trim().is_empty() { fail ReplayError.EmptyName }
+        if source.audio_channels > MAX_AUDIO_CHANNELS {
+            fail ReplayError.TooManySources(source.audio_channels)
+        }
+        for existing in catalog.sources {
+            if existing.id == source.id { fail ReplayError.DuplicateCamera(source.id) }
+        }
+        catalog.sources.push(source.clone())
+    }
+    catalog
+}
+
+pub fn SourceCatalog.len(c: SourceCatalog) -> u64 { c.sources.len() }
+
+pub fn SourceCatalog.is_empty(c: SourceCatalog) -> bool { c.sources.len() == 0 }
+
+pub fn SourceCatalog.get(c: SourceCatalog, id: CameraId) -> Option<CameraSource> {
+    for source in c.sources {
+        if source.id == id { return Option.Some(source.clone()) }
+    }
+    Option.None
+}
+
+pub fn SourceCatalog.has(c: SourceCatalog, id: CameraId) -> bool {
+    for source in c.sources {
+        if source.id == id { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SourceObservation {
+    pub synchronized_at_ns: i64,
+    pub source_sequence: u64,
+    pub source_frame: u64,
+    pub discontinuity_epoch: u64,
+}
+
+@derive(Eq, Show)
+pub struct TimelineDiscontinuity {
+    pub camera_id: CameraId,
+    pub synchronized_at_ns: i64,
+    pub epoch: u64,
+    pub reason: str,
+}
+
+@derive(Copy, Eq, Show)
+pub struct FrameSpan {
+    pub camera_id: CameraId,
+    pub first: SourceObservation,
+    pub last: SourceObservation,
+    pub frame_count: u64,
+    pub discontinuities: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct QuadCell {
+    pub camera_id: CameraId,
+    pub observation: SourceObservation,
+}
+
+@derive(Eq, Show)
+pub struct QuadViewDescription {
+    pub synchronized_at_ns: i64,
+    pub cells: Vec<QuadCell>,
+    pub skew_nanos: u64,
+    pub tolerance_nanos: u64,
+    pub in_sync: bool,
+}
+
+@derive(Eq, Show)
+priv struct CameraTrack {
+    priv camera_id: CameraId,
+    priv epoch: u64,
+    priv observations: Vec<SourceObservation>,
+}
+
+@derive(Eq, Show)
+pub struct SourceTimeline {
+    pub tracks: Vec<CameraTrack>,
+    pub discontinuities: Vec<TimelineDiscontinuity>,
+    pub observation_limit: u64,
+}
+
+pub fn SourceTimeline.new(catalog: SourceCatalog, observation_limit: u64) -> SourceTimeline {
+    let tracks = Vec.new()
+    for source in catalog.sources {
+        tracks.push(CameraTrack {
+            camera_id: source.id,
+            epoch: 0,
+            observations: Vec.new(),
+        })
+    }
+    SourceTimeline {
+        tracks,
+        discontinuities: Vec.new(),
+        observation_limit: max_u64(observation_limit, 1),
+    }
+}
+
+priv fn find_track_index(timeline: SourceTimeline, camera_id: CameraId) -> Option<u64> {
+    let i: u64 = 0
+    while i < timeline.tracks.len() {
+        if timeline.tracks[i].camera_id == camera_id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn SourceTimeline.observation_count(timeline: SourceTimeline, camera_id: CameraId) -> u64 {
+    match find_track_index(timeline, camera_id) {
+        Option.Some(i) => timeline.tracks[i].observations.len(),
+        Option.None => 0,
+    }
+}
+
+pub fn SourceTimeline.observe(
+    mut timeline: SourceTimeline,
+    camera_id: CameraId,
+    synchronized_at_ns: i64,
+    source_sequence: u64,
+    source_frame: u64,
+) -> SourceObservation fails { ReplayError } {
+    let index = match find_track_index(timeline, camera_id) {
+        Option.Some(i) => i,
+        Option.None => fail ReplayError.UnknownCamera(camera_id),
+    }
+    let count = timeline.tracks[index].observations.len()
+    if count >= timeline.observation_limit {
+        fail ReplayError.CoverageGap { camera: camera_id, gap: TimelineRange { start_ns: synchronized_at_ns, end_ns: synchronized_at_ns + 1 } }
+    }
+    let epoch = timeline.tracks[index].epoch
+    if count > 0 {
+        let prev = timeline.tracks[index].observations[count - 1]
+        if synchronized_at_ns <= prev.synchronized_at_ns {
+            fail ReplayError.TimelineRegression(camera_id)
+        }
+        if prev.discontinuity_epoch == epoch && source_sequence <= prev.source_sequence {
+            fail ReplayError.TimelineRegression(camera_id)
+        }
+    }
+    let observation = SourceObservation {
+        synchronized_at_ns,
+        source_sequence,
+        source_frame,
+        discontinuity_epoch: epoch,
+    }
+    timeline.tracks[index].observations.push(observation)
+    observation
+}
+
+pub fn SourceTimeline.record_discontinuity(
+    mut timeline: SourceTimeline,
+    camera_id: CameraId,
+    synchronized_at_ns: i64,
+    reason: str,
+) -> TimelineDiscontinuity fails { ReplayError } {
+    if reason.trim().is_empty() { fail ReplayError.EmptyName }
+    let index = match find_track_index(timeline, camera_id) {
+        Option.Some(i) => i,
+        Option.None => fail ReplayError.UnknownCamera(camera_id),
+    }
+    let count = timeline.tracks[index].observations.len()
+    if count > 0 {
+        let prev = timeline.tracks[index].observations[count - 1]
+        if synchronized_at_ns < prev.synchronized_at_ns {
+            fail ReplayError.TimelineRegression(camera_id)
+        }
+    }
+    timeline.tracks[index].epoch = timeline.tracks[index].epoch + 1
+    let epoch = timeline.tracks[index].epoch
+    let marker = TimelineDiscontinuity {
+        camera_id,
+        synchronized_at_ns,
+        epoch,
+        reason: reason.clone(),
+    }
+    timeline.discontinuities.push(marker.clone())
+    marker
+}
+
+/// Latest observation at or before `at_ns`.
+pub fn SourceTimeline.resolve(
+    timeline: SourceTimeline,
+    camera_id: CameraId,
+    at_ns: i64,
+) -> SourceObservation fails { ReplayError } {
+    let index = match find_track_index(timeline, camera_id) {
+        Option.Some(i) => i,
+        Option.None => fail ReplayError.UnknownCamera(camera_id),
+    }
+    let observations = timeline.tracks[index].observations
+    let found: Option<SourceObservation> = Option.None
+    let i: u64 = 0
+    while i < observations.len() {
+        let obs = observations[i]
+        if obs.synchronized_at_ns <= at_ns { found = Option.Some(obs) }
+        else { break }
+        i += 1
+    }
+    match found {
+        Option.Some(obs) => obs,
+        Option.None => fail ReplayError.ObservationUnavailable(camera_id),
+    }
+}
+
+/// Observed frames whose synchronized time lies inside `range`.
+pub fn SourceTimeline.frames_in(
+    timeline: SourceTimeline,
+    camera_id: CameraId,
+    range: TimelineRange,
+) -> FrameSpan fails { ReplayError } {
+    let index = match find_track_index(timeline, camera_id) {
+        Option.Some(i) => i,
+        Option.None => fail ReplayError.UnknownCamera(camera_id),
+    }
+    let observations = timeline.tracks[index].observations
+    let count: u64 = 0
+    let first: Option<SourceObservation> = Option.None
+    let last: Option<SourceObservation> = Option.None
+    let i: u64 = 0
+    while i < observations.len() {
+        let obs = observations[i]
+        if obs.synchronized_at_ns >= range.start_ns && obs.synchronized_at_ns < range.end_ns {
+            if count == 0 { first = Option.Some(obs) }
+            last = Option.Some(obs)
+            count += 1
+        }
+        i += 1
+    }
+    if count == 0 || first is Option.None || last is Option.None {
+        fail ReplayError.NoFramesInRange(camera_id)
+    }
+    let first_obs = first ?? SourceObservation { synchronized_at_ns: 0, source_sequence: 0, source_frame: 0, discontinuity_epoch: 0 }
+    let last_obs = last ?? first_obs
+    let disc = if last_obs.discontinuity_epoch > first_obs.discontinuity_epoch {
+        last_obs.discontinuity_epoch - first_obs.discontinuity_epoch
+    } else { 0 }
+    FrameSpan {
+        camera_id,
+        first: first_obs,
+        last: last_obs,
+        frame_count: count,
+        discontinuities: disc,
+    }
+}
+
+/// Drops observations strictly older than `cutoff`, keeping each camera's latest
+/// observation at or before it so the cutoff instant still resolves.
+pub fn SourceTimeline.prune_before(mut timeline: SourceTimeline, cutoff_ns: i64) -> u64 {
+    let dropped: u64 = 0
+    let t: u64 = 0
+    while t < timeline.tracks.len() {
+        let keep_from: u64 = 0
+        let at_or_before: u64 = 0
+        let i: u64 = 0
+        while i < timeline.tracks[t].observations.len() {
+            if timeline.tracks[t].observations[i].synchronized_at_ns <= cutoff_ns { at_or_before = i + 1 }
+            else { break }
+            i += 1
+        }
+        if at_or_before > 1 { keep_from = at_or_before - 1 }
+        if keep_from > 0 {
+            let k: u64 = 0
+            while k < keep_from {
+                let _ = timeline.tracks[t].observations.try_remove(0)
+                k += 1
+            }
+            dropped += keep_from
+        }
+        t += 1
+    }
+    let kept = Vec.new()
+    for marker in timeline.discontinuities {
+        if marker.synchronized_at_ns >= cutoff_ns { kept.push(marker.clone()) }
+    }
+    timeline.discontinuities = kept
+    dropped
+}
+
+pub fn SourceTimeline.discontinuity_count(timeline: SourceTimeline) -> u64 {
+    timeline.discontinuities.len()
+}
+
+/// Resolves four distinct cameras at one target time and measures skew.
+pub fn SourceTimeline.quad_view(
+    timeline: SourceTimeline,
+    cameras: Vec<CameraId>,
+    synchronized_at_ns: i64,
+    tolerance_nanos: u64,
+) -> QuadViewDescription fails { ReplayError } {
+    if cameras.len() != 4 { fail ReplayError.TooManySources(cameras.len()) }
+    let cells = Vec.new()
+    let i: u64 = 0
+    while i < cameras.len() {
+        let camera = cameras[i]
+        let duplicate = false
+        let j: u64 = 0
+        while j < i {
+            if cameras[j] == camera { duplicate = true }
+            j += 1
+        }
+        if duplicate { fail ReplayError.DuplicateCamera(camera) }
+        let observation = SourceTimeline.resolve(timeline, camera, synchronized_at_ns)?
+        cells.push(QuadCell { camera_id: camera, observation })
+        i += 1
+    }
+    let minimum = cells[0].observation.synchronized_at_ns
+    let maximum = minimum
+    for cell in cells {
+        if cell.observation.synchronized_at_ns < minimum { minimum = cell.observation.synchronized_at_ns }
+        if cell.observation.synchronized_at_ns > maximum { maximum = cell.observation.synchronized_at_ns }
+    }
+    let skew = (maximum - minimum).to_u64()
+    QuadViewDescription {
+        synchronized_at_ns,
+        cells,
+        skew_nanos: skew,
+        tolerance_nanos,
+        in_sync: skew <= tolerance_nanos,
+    }
+}

@@ -1,0 +1,427 @@
+namespace freemix.studio
+
+/// Longest MIDI device name accepted in a Studio trigger token.
+pub const STUDIO_MIDI_DEVICE_MAX_BYTES: u64 = 128
+/// Default cap on hardware events produced by one feed call.
+pub const STUDIO_HARDWARE_EVENTS_PER_FEED: u64 = 1_024
+
+/// Which kind of MIDI message a Studio trigger answers.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum StudioMidiControlKind {
+    Note
+    Control
+    Nrpn
+    Rpn
+}
+
+pub fn StudioMidiControlKind.token(kind: StudioMidiControlKind) -> str {
+    match kind {
+        .Note => "note"
+        .Control => "cc"
+        .Nrpn => "nrpn"
+        .Rpn => "rpn"
+    }
+}
+
+pub fn StudioMidiControlKind.label(kind: StudioMidiControlKind) -> str {
+    match kind {
+        .Note => "Note"
+        .Control => "Control"
+        .Nrpn => "NRPN"
+        .Rpn => "RPN"
+    }
+}
+
+/// One note or controller of one MIDI channel.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct StudioMidiTrigger {
+    pub kind: StudioMidiControlKind
+    /// Channel, `1..=16` (displayed to the operator 1-based).
+    pub channel: u8
+    /// Note/controller number (`0..=127`), or parameter number (`0..=16383`).
+    pub number: u16
+}
+
+pub fn StudioMidiTrigger.new(kind: StudioMidiControlKind, channel: u8, number: u16) -> Option<StudioMidiTrigger> {
+    let maximum: u16 = match kind {
+        .Note | .Control => 127
+        .Nrpn | .Rpn => 16_383
+    }
+    if channel == 0 || channel > 16 || number > maximum {
+        return Option.None
+    }
+    Option.Some(StudioMidiTrigger { kind, channel, number })
+}
+
+pub fn StudioMidiTrigger.token(trigger: StudioMidiTrigger) -> str {
+    "${trigger.kind.token()}.${trigger.channel}.${trigger.number}"
+}
+
+priv fn studio_midi_parse_canonical_u16(text: str) -> Option<u16> {
+    if text.len() == 0 || text.len() > 5 { return Option.None }
+    if text.len() > 1 && std.text.byte(text.clone(), 0) == '0' { return Option.None }
+    for i in 0..text.len() {
+        let b = std.text.byte(text.clone(), i)
+        if b < '0' || b > '9' { return Option.None }
+    }
+    let parsed: Option<u16> = try {
+        .Some(std.num.parse_u16(text.clone())?)
+    } catch {
+        _ => .None
+    }
+    parsed
+}
+
+pub fn StudioMidiTrigger.from_token(token: str) -> Option<StudioMidiTrigger> {
+    let fields = std.text.split(token.clone(), ".")
+    if fields.len() != 3 { return Option.None }
+    let kind_field = match fields.get_cloned(0) {
+        .Some(value) => value,
+        .None => return Option.None,
+    }
+    let channel_field = match fields.get_cloned(1) {
+        .Some(value) => value,
+        .None => return Option.None,
+    }
+    let number_field = match fields.get_cloned(2) {
+        .Some(value) => value,
+        .None => return Option.None,
+    }
+    let kind = match kind_field {
+        "note" => StudioMidiControlKind.Note
+        "cc" => StudioMidiControlKind.Control
+        "nrpn" => StudioMidiControlKind.Nrpn
+        "rpn" => StudioMidiControlKind.Rpn
+        _ => return Option.None,
+    }
+    let channel = match studio_midi_parse_canonical_u16(channel_field) {
+        .Some(value) if value <= 255 => value.to_u8()
+        _ => return Option.None,
+    }
+    let number = match studio_midi_parse_canonical_u16(number_field) {
+        .Some(value) => value
+        _ => return Option.None,
+    }
+    StudioMidiTrigger.new(kind, channel, number)
+}
+
+/// The trigger as the console shows it: `Note 60 · ch 1`.
+pub fn StudioMidiTrigger.text(trigger: StudioMidiTrigger) -> str {
+    "${trigger.kind.label()} ${trigger.number} · ch ${trigger.channel}"
+}
+
+/// One note or controller message a controller sent.
+@derive(Copy, Eq, Show, std.Json)
+pub struct StudioMidiInput {
+    pub trigger: StudioMidiTrigger
+    pub value: u8
+}
+
+/// One bound control's lamp value (127 lights it, 0 darkens it).
+@derive(Copy, Eq, Show, std.Json)
+pub struct StudioMidiFeedback {
+    pub trigger: StudioMidiTrigger
+    pub value: u8
+}
+
+/// Controller bytes that set a bound control's lamp: note on, control change,
+/// or (NRPN/RPN) the select controllers followed by data entry 6.
+pub fn studio_midi_feedback_bytes(feedback: StudioMidiFeedback) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let channel = (feedback.trigger.channel - 1) & 0x0F
+    let kind = feedback.trigger.kind
+    if kind == StudioMidiControlKind.Note {
+        out.push(0x90 | channel)
+        out.push((feedback.trigger.number & 0x7F).to_u8())
+        out.push(feedback.value)
+        return out
+    }
+    if kind == StudioMidiControlKind.Control {
+        out.push(0xB0 | channel)
+        out.push((feedback.trigger.number & 0x7F).to_u8())
+        out.push(feedback.value)
+        return out
+    }
+    let select: u8 = if kind == StudioMidiControlKind.Nrpn { 99 } else { 101 }
+    let entry: u8 = if kind == StudioMidiControlKind.Nrpn { 98 } else { 100 }
+    let high = (feedback.trigger.number >> 7).to_u8() & 0x7F
+    let low = (feedback.trigger.number & 0x7F).to_u8()
+    out.push(0xB0 | channel)
+    out.push(select)
+    out.push(high)
+    out.push(0xB0 | channel)
+    out.push(entry)
+    out.push(low)
+    out.push(0xB0 | channel)
+    out.push(6)
+    out.push(feedback.value)
+    out
+}
+
+/// Streaming note/control parser ported from `device_io.rs`: note on, note
+/// off, control change, and NRPN/RPN parameter selects; running status and
+/// interleaved real-time bytes are kept, all other messages skipped.
+pub struct StudioNoteParser {
+    status: Option<u8>
+    data: [u8; 2]
+    len: u64
+    nrpn: [u16; 16]
+    rpn: [u16; 16]
+    /// 0 = none, 1 = NRPN, 2 = RPN.
+    selected: [u8; 16]
+}
+
+pub fn StudioNoteParser.new() -> StudioNoteParser {
+    StudioNoteParser {
+        status: Option.None
+        data: [0u8, 0u8]
+        len: 0
+        nrpn: [0u16; 16]
+        rpn: [0u16; 16]
+        selected: [0u8; 16]
+    }
+}
+
+pub fn StudioNoteParser.reset(mut parser: StudioNoteParser) {
+    parser.status = Option.None
+    parser.len = 0
+    parser.nrpn = [0u16; 16]
+    parser.rpn = [0u16; 16]
+    parser.selected = [0u8; 16]
+}
+
+/// Feeds bytes and returns every completed Studio MIDI input in order.
+pub fn StudioNoteParser.feed(mut parser: StudioNoteParser, bytes: [u8]) -> Vec<StudioMidiInput> {
+    let out: Vec<StudioMidiInput> = Vec.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let byte = bytes[i]
+        i += 1
+        if byte >= 0xF8 {
+            continue
+        }
+        if byte >= 0x80 {
+            if byte < 0xF0 {
+                parser.status = Option.Some(byte)
+            } else {
+                parser.status = Option.None
+            }
+            parser.len = 0
+            continue
+        }
+        let status = match parser.status {
+            .Some(value) => value
+            .None => continue,
+        }
+        parser.data[parser.len] = byte
+        parser.len += 1
+        let high = status & 0xF0
+        let needed: u64 = if high == 0xC0 || high == 0xD0 { 1 } else { 2 }
+        if parser.len < needed {
+            continue
+        }
+        parser.len = 0
+        let channel = (status & 0x0F) + 1
+        let first = parser.data[0]
+        let second = parser.data[1]
+        let slot = (channel - 1).to_u64()
+        if high == 0x80 {
+            if StudioMidiTrigger.new(StudioMidiControlKind.Note, channel, first.to_u16()) is .Some(trigger) {
+                out.push(StudioMidiInput { trigger, value: 0 })
+            }
+        } else if high == 0x90 {
+            if StudioMidiTrigger.new(StudioMidiControlKind.Note, channel, first.to_u16()) is .Some(trigger) {
+                out.push(StudioMidiInput { trigger, value: second })
+            }
+        } else if high == 0xB0 {
+            if first == 99 {
+                parser.nrpn[slot] = (parser.nrpn[slot] & 0x007F) | (second.to_u16() << 7)
+                parser.selected[slot] = 1
+            } else if first == 98 {
+                parser.nrpn[slot] = (parser.nrpn[slot] & 0x3F80) | second.to_u16()
+                parser.selected[slot] = 1
+            } else if first == 101 {
+                parser.rpn[slot] = (parser.rpn[slot] & 0x007F) | (second.to_u16() << 7)
+                parser.selected[slot] = 2
+            } else if first == 100 {
+                parser.rpn[slot] = (parser.rpn[slot] & 0x3F80) | second.to_u16()
+                parser.selected[slot] = 2
+            } else if first == 6 {
+                let selection = parser.selected[slot]
+                if selection == 1 {
+                    let number = parser.nrpn[slot]
+                    if StudioMidiTrigger.new(StudioMidiControlKind.Nrpn, channel, number) is .Some(trigger) {
+                        out.push(StudioMidiInput { trigger, value: second })
+                    }
+                } else if selection == 2 && parser.rpn[slot] != 16_383 {
+                    let number = parser.rpn[slot]
+                    if StudioMidiTrigger.new(StudioMidiControlKind.Rpn, channel, number) is .Some(trigger) {
+                        out.push(StudioMidiInput { trigger, value: second })
+                    }
+                }
+            } else if StudioMidiTrigger.new(StudioMidiControlKind.Control, channel, first.to_u16()) is .Some(trigger) {
+                out.push(StudioMidiInput { trigger, value: second })
+            }
+        }
+    }
+    out
+}
+
+/// Whether a `/dev/snd` entry name is an ALSA raw MIDI port (`midiC<n>D<n>`).
+pub fn studio_is_midi_port_file(name: str) -> bool {
+    std.text.starts_with(name.clone(), "midiC")
+        && name.contains("D")
+        && name.len() > 6
+}
+
+/// The Linux raw-MIDI port filename portion of a path.
+pub fn studio_midi_port_file(path: str) -> str {
+    let slash: Option<u64> = try {
+        .Some(std.text.rfind(path.clone(), "/")?)
+    } catch {
+        _ => .None
+    }
+    match slash {
+        .Some(at) => path[at + 1..path.len()].clone()
+        .None => path.clone(),
+    }
+}
+
+/// Port name from its ALSA card id and filename, like `midi.rs`'s `port_name`.
+pub fn studio_midi_port_name(path: str, card_id: Option<str>) -> str {
+    let file = studio_midi_port_file(path.clone())
+    match card_id {
+        .Some(id) if id.trim().len() > 0 => "${id.trim()} (${file})"
+        _ => file
+    }
+}
+
+/// One decoded MIDI control event as a daemon-independent Studio hardware event.
+@derive(Eq, Show)
+pub enum StudioMidiHardwareEvent {
+    Note { port: str, channel: u8, note: u8, velocity: u8, pressed: bool }
+    Control { port: str, channel: u8, controller: u8, value: u8 }
+    Control14 { port: str, channel: u8, controller: u8, value: u16 }
+    Program { port: str, channel: u8, program: u8 }
+    PitchBend { port: str, channel: u8, value: u16 }
+    Pressure { port: str, channel: u8, value: u8 }
+}
+
+/// Streaming reader built on `freemix.automation.MidiParser` and
+/// `MidiControlDecoder` that yields bounded Studio hardware events.
+pub struct StudioMidiHardwareReader {
+    pub port: str
+    pub parser: freemix.automation.MidiParser
+    pub decoder: freemix.automation.MidiControlDecoder
+    pub max_events: u64
+    pub dropped: u64
+    pub parse_errors: u64
+}
+
+pub fn StudioMidiHardwareReader.new(port: str, max_events: u64) -> StudioMidiHardwareReader {
+    let bounded = if max_events == 0 { 1 } else { max_events }
+    StudioMidiHardwareReader {
+        port: port.clone()
+        parser: freemix.automation.MidiParser.default_parser()
+        decoder: freemix.automation.MidiControlDecoder.new()
+        max_events: bounded
+        dropped: 0
+        parse_errors: 0
+    }
+}
+
+pub fn StudioMidiHardwareReader.reset(mut reader: StudioMidiHardwareReader) {
+    reader.parser.reset()
+    reader.decoder.reset()
+    reader.dropped = 0
+    reader.parse_errors = 0
+}
+
+priv fn studio_midi_decode_event(
+    reader: StudioMidiHardwareReader,
+    event: freemix.automation.ControlEvent,
+) -> Option<StudioMidiHardwareEvent> {
+    match event.control.clone() {
+        .MidiNote { channel, note } => match event.value.clone() {
+            .Button { pressed, velocity } => Option.Some(StudioMidiHardwareEvent.Note {
+                port: reader.port.clone()
+                channel: channel.index + 1
+                note
+                velocity
+                pressed
+            })
+            _ => Option.None,
+        }
+        .MidiCc { channel, controller } => match event.value.clone() {
+            .Absolute { raw, .. } => Option.Some(StudioMidiHardwareEvent.Control {
+                port: reader.port.clone()
+                channel: channel.index + 1
+                controller
+                value: raw.to_u8()
+            })
+            _ => Option.None,
+        }
+        .MidiCc14 { channel, controller } => match event.value.clone() {
+            .Absolute { raw, .. } => Option.Some(StudioMidiHardwareEvent.Control14 {
+                port: reader.port.clone()
+                channel: channel.index + 1
+                controller
+                value: raw
+            })
+            _ => Option.None,
+        }
+        .MidiProgram { channel, program } => Option.Some(StudioMidiHardwareEvent.Program {
+            port: reader.port.clone()
+            channel: channel.index + 1
+            program
+        }),
+        .MidiPitchBend { channel } => match event.value.clone() {
+            .Absolute { raw, .. } => Option.Some(StudioMidiHardwareEvent.PitchBend {
+                port: reader.port.clone()
+                channel: channel.index + 1
+                value: raw
+            })
+            _ => Option.None,
+        }
+        .MidiChannelPressure { channel } => match event.value.clone() {
+            .Absolute { raw, .. } => Option.Some(StudioMidiHardwareEvent.Pressure {
+                port: reader.port.clone()
+                channel: channel.index + 1
+                value: raw.to_u8()
+            })
+            _ => Option.None,
+        }
+        _ => Option.None,
+    }
+}
+
+/// Feeds MIDI bytes through the automation parser/decoder into bounded events.
+pub fn StudioMidiHardwareReader.feed(mut reader: StudioMidiHardwareReader, bytes: [u8]) -> Vec<StudioMidiHardwareEvent> {
+    let out: Vec<StudioMidiHardwareEvent> = Vec.new()
+    let messages = reader.parser.feed(bytes)
+    for item in move messages {
+        match item {
+            .Ok(message) => {
+                match reader.decoder.decode(message) {
+                    .Some(control) => {
+                        match studio_midi_decode_event(reader.clone(), control) {
+                            .Some(event) => {
+                                if out.len() >= reader.max_events {
+                                    reader.dropped += 1
+                                } else {
+                                    out.push(event)
+                                }
+                            }
+                            .None => (),
+                        }
+                    }
+                    .None => (),
+                }
+            }
+            .Err(_) => {
+                reader.parse_errors += 1
+            }
+        }
+    }
+    out
+}

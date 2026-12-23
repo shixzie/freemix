@@ -1,0 +1,123 @@
+/// Remaining media time with optional mark-in/mark-out range and playback speed.
+namespace freemix.clock
+
+/// Normal real-time playback speed in basis points.
+pub const NORMAL_PLAYBACK_BASIS_POINTS: u32 = 10_000
+/// Slowest supported playback speed: 0.25x.
+pub const MIN_PLAYBACK_BASIS_POINTS: u32 = 2_500
+/// Fastest supported playback speed: 4x.
+pub const MAX_PLAYBACK_BASIS_POINTS: u32 = 40_000
+
+@derive(Copy, Eq, Show)
+pub enum MediaProgressError {
+    OutOfRange
+    InvalidRange
+    InvalidSpeed
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct MediaProgress {
+    priv position: u64
+    priv range_start: u64
+    priv range_end: u64
+    priv speed_basis_points: u32
+}
+
+/// Position within the whole media.
+pub fn MediaProgress.new(position_nanos: u64, duration_nanos: u64) -> MediaProgress fails { MediaProgressError } {
+    MediaProgress.with_range(position_nanos, duration_nanos, 0, duration_nanos)?
+}
+
+/// Position within a mark-in/mark-out range of the media.
+pub fn MediaProgress.with_range(
+    position_nanos: u64,
+    duration_nanos: u64,
+    mark_in_nanos: u64,
+    mark_out_nanos: u64,
+) -> MediaProgress fails { MediaProgressError } {
+    let max = MAX_CLOCK_VALUE_NANOS.to_u64()
+    if position_nanos > max || duration_nanos > max {
+        fail MediaProgressError.OutOfRange
+    }
+    let whole_empty = duration_nanos == 0 && mark_in_nanos == 0 && mark_out_nanos == 0
+    if !whole_empty && (mark_in_nanos >= mark_out_nanos || mark_out_nanos > duration_nanos) {
+        fail MediaProgressError.InvalidRange
+    }
+    MediaProgress {
+        position: position_nanos,
+        range_start: mark_in_nanos,
+        range_end: mark_out_nanos,
+        speed_basis_points: NORMAL_PLAYBACK_BASIS_POINTS,
+    }
+}
+
+/// This progress read at `speed_basis_points` (2500 through 40000).
+pub fn MediaProgress.with_speed(mut p: MediaProgress, speed_basis_points: u32) -> MediaProgress fails { MediaProgressError } {
+    if speed_basis_points < MIN_PLAYBACK_BASIS_POINTS || speed_basis_points > MAX_PLAYBACK_BASIS_POINTS {
+        fail MediaProgressError.InvalidSpeed
+    }
+    p.speed_basis_points = speed_basis_points
+    p
+}
+
+pub fn MediaProgress.speed_basis_points(p: MediaProgress) -> u32 { p.speed_basis_points }
+
+/// Converts frame indexes at `rate` to exact nanosecond positions using frame start times.
+pub fn MediaProgress.from_frames(
+    position_frame: u64,
+    duration_frames: u64,
+    rate: freemix.types.FrameRate,
+) -> MediaProgress fails { MediaProgressError } {
+    MediaProgress.new(
+        media_frame_to_nanos(position_frame, rate)?,
+        media_frame_to_nanos(duration_frames, rate)?,
+    )?
+}
+
+priv fn clamped_position(p: MediaProgress) -> u64 {
+    if p.position < p.range_start {
+        p.range_start
+    } else if p.position > p.range_end {
+        p.range_end
+    } else {
+        p.position
+    }
+}
+
+/// Wall-clock time left until mark-out at the current playback speed, rounded up.
+pub fn MediaProgress.remaining(p: MediaProgress) -> ClockValue {
+    let content = p.range_end - clamped_position(p)
+    let numerator = bi_u64(content).mul(bi_u64(NORMAL_PLAYBACK_BASIS_POINTS.to_u64()))
+    let denominator = bi_u64(p.speed_basis_points.to_u64())
+    let scaled = try { bi_ceil_div(numerator, denominator)? } catch { std.DivByZero {} => bi_zero() }
+    let maximum = bi_u64(MAX_CLOCK_VALUE_NANOS.to_u64())
+    let clamped = if scaled > maximum { maximum } else { scaled }
+    ClockValue { nanos: big_to_i64_sat(clamped) }
+}
+
+/// Time played since mark-in (or the start).
+pub fn MediaProgress.elapsed(p: MediaProgress) -> ClockValue {
+    let elapsed = clamped_position(p) - p.range_start
+    ClockValue { nanos: elapsed.to_i64() }
+}
+
+/// Length of the play range.
+pub fn MediaProgress.length(p: MediaProgress) -> ClockValue {
+    ClockValue { nanos: (p.range_end - p.range_start).to_i64() }
+}
+
+pub fn MediaProgress.is_finished(p: MediaProgress) -> bool {
+    clamped_position(p) == p.range_end
+}
+
+priv fn media_frame_to_nanos(frame: u64, rate: freemix.types.FrameRate) -> u64 fails { MediaProgressError } {
+    if rate.num == 0 || rate.den == 0 {
+        fail MediaProgressError.OutOfRange
+    }
+    let nanos = bi_div_or_zero(
+        bi_u64(frame).mul(bi_u64(rate.den)).mul(bi_u64(1_000_000_000)),
+        bi_u64(rate.num),
+    )
+    let value = try { nanos.to_u64_checked()? } catch { std.Overflow {} => fail MediaProgressError.OutOfRange }
+    value
+}

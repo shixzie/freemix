@@ -1,0 +1,664 @@
+namespace freemix.replay
+
+/// Replay marks, multi-angle events, instant highlights, and the ordered
+/// highlight reel playlist. Ported from `event.rs`, `highlight.rs`, and `reel.rs`.
+@derive(Copy, Eq, Show)
+pub struct ReplayMarks {
+    pub mark_in_ns: Option<i64>,
+    pub mark_out_ns: Option<i64>,
+}
+
+pub fn ReplayMarks.new() -> ReplayMarks {
+    ReplayMarks { mark_in_ns: Option.None, mark_out_ns: Option.None }
+}
+
+pub fn ReplayMarks.set_in(mut marks: ReplayMarks, at_ns: i64) {
+    marks.mark_in_ns = Option.Some(at_ns)
+}
+
+pub fn ReplayMarks.set_out(mut marks: ReplayMarks, at_ns: i64) {
+    marks.mark_out_ns = Option.Some(at_ns)
+}
+
+pub fn ReplayMarks.clear(mut marks: ReplayMarks) {
+    marks.mark_in_ns = Option.None
+    marks.mark_out_ns = Option.None
+}
+
+pub fn ReplayMarks.range(marks: ReplayMarks) -> TimelineRange fails { ReplayError } {
+    let start = match marks.mark_in_ns {
+        Option.Some(v) => v,
+        Option.None => fail ReplayError.MarkIncomplete,
+    }
+    let end = match marks.mark_out_ns {
+        Option.Some(v) => v,
+        Option.None => fail ReplayError.MarkIncomplete,
+    }
+    TimelineRange.new(start, end)?
+}
+
+/// Last-N-seconds range ending exactly at `live_edge_ns`.
+pub fn ReplayMarks.last_n(live_edge_ns: i64, seconds: u64) -> TimelineRange fails { ReplayError } {
+    if seconds == 0 { fail ReplayError.InvalidLastN }
+    let duration_u = saturating_mul_u64(seconds, NANOS_PER_SECOND.to_u64())
+    if duration_u > 9_223_372_036_854_775_807u64 { fail ReplayError.InvalidLastN }
+    let duration: i64 = duration_u.to_i64()
+    if live_edge_ns < 0 - 9_223_372_036_854_775_807i64 + duration {
+        fail ReplayError.InvalidLastN
+    }
+    TimelineRange.new(live_edge_ns - duration, live_edge_ns)?
+}
+
+@derive(Eq, Show)
+pub struct ReplayEvent {
+    pub id: EventId,
+    pub name: str,
+    pub timeline: TimelineRange,
+    pub angles: Vec<CameraId>,
+    pub preferred_angle: CameraId,
+    pub tags: Vec<str>,
+    pub note: str,
+    pub folders: Vec<FolderId>,
+}
+
+pub fn ReplayEvent.has_angle(event: ReplayEvent, camera: CameraId) -> bool {
+    for angle in event.angles {
+        if angle == camera { return true }
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub struct EventFolder {
+    pub id: FolderId,
+    pub name: str,
+}
+
+@derive(Eq, Show)
+pub struct AngleSpan {
+    pub camera_id: CameraId,
+    pub frames: FrameSpan,
+    pub segments: Vec<SegmentId>,
+}
+
+@derive(Eq, Show)
+pub struct CapturedEvent {
+    pub event_id: EventId,
+    pub timeline: TimelineRange,
+    pub angles: Vec<AngleSpan>,
+}
+
+@derive(Eq, Show)
+pub struct EventDatabase {
+    pub events: Vec<ReplayEvent>,
+    pub folders: Vec<EventFolder>,
+}
+
+pub fn EventDatabase.new() -> EventDatabase {
+    EventDatabase { events: Vec.new(), folders: Vec.new() }
+}
+
+pub fn EventDatabase.event_count(db: EventDatabase) -> u64 { db.events.len() }
+
+pub fn EventDatabase.event(db: EventDatabase, id: EventId) -> Option<ReplayEvent> {
+    for event in db.events {
+        if event.id == id { return Option.Some(event.clone()) }
+    }
+    Option.None
+}
+
+pub fn EventDatabase.folder(db: EventDatabase, id: FolderId) -> Option<EventFolder> {
+    for folder in db.folders {
+        if folder.id == id { return Option.Some(folder.clone()) }
+    }
+    Option.None
+}
+
+priv fn validate_name_bytes(name: str) -> () fails { ReplayError } {
+    if name.trim().is_empty() { fail ReplayError.EmptyName }
+    if name.len() > MAX_NAME_BYTES { fail ReplayError.NameTooLong }
+}
+
+priv fn validate_event(db: EventDatabase, event: ReplayEvent) -> () fails { ReplayError } {
+    if event.timeline.start_ns >= event.timeline.end_ns { fail ReplayError.InvalidRange }
+    validate_name_bytes(event.name)?
+    if event.note.len() > MAX_NOTE_BYTES { fail ReplayError.NoteTooLong }
+    if event.tags.len() > MAX_TAGS_PER_EVENT { fail ReplayError.TooManyTags }
+    for tag in event.tags {
+        validate_name_bytes(tag)?
+    }
+    if event.angles.len() > MAX_REPLAY_SOURCES {
+        fail ReplayError.TooManySources(event.angles.len())
+    }
+    if !ReplayEvent.has_angle(event, event.preferred_angle) {
+        fail ReplayError.PreferredAngleUnavailable(event.preferred_angle)
+    }
+    for folder_id in event.folders {
+        let found = false
+        for folder in db.folders {
+            if folder.id == folder_id { found = true }
+        }
+        if !found { fail ReplayError.UnknownFolder(folder_id) }
+    }
+    for existing in db.events {
+        if existing.id == event.id { fail ReplayError.DuplicateEvent(event.id) }
+    }
+    if db.events.len() >= MAX_EVENTS { fail ReplayError.TooManyEvents }
+}
+
+/// Adds a validated multi-angle event.
+pub fn EventDatabase.insert_event(
+    mut db: EventDatabase,
+    event: ReplayEvent,
+) -> () fails { ReplayError } {
+    validate_event(db, event)?
+    db.events.push(event.clone())
+}
+
+/// Validates an event against recorded media for every angle, protects its
+/// covering segments, and inserts it atomically.
+pub fn EventDatabase.capture_event(
+    mut db: EventDatabase,
+    event: ReplayEvent,
+    mut catalog: RollingSegmentCatalog,
+    timeline: SourceTimeline,
+) -> CapturedEvent fails { ReplayError } {
+    validate_event(db, event)?
+    let spans: Vec<AngleSpan> = Vec.new()
+    for angle in event.angles {
+        let coverage = RollingSegmentCatalog.coverage(catalog, angle, event.timeline)
+        if coverage.gaps.len() > 0 {
+            fail ReplayError.CoverageGap { camera: angle, gap: coverage.gaps[0] }
+        }
+        let frames = SourceTimeline.frames_in(timeline, angle, event.timeline)?
+        spans.push(AngleSpan {
+            camera_id: angle,
+            frames,
+            segments: coverage.segments.clone(),
+        })
+    }
+    let reference = ProtectionRef.Event(event.id)
+    for angle in event.angles {
+        let _protected = RollingSegmentCatalog.protect_range(
+            mut catalog,
+            angle,
+            event.timeline,
+            reference,
+        )
+    }
+    let captured = CapturedEvent {
+        event_id: event.id,
+        timeline: event.timeline,
+        angles: spans,
+    }
+    db.events.push(event.clone())
+    captured
+}
+
+/// Removes an event and releases only its own protection reference; segments
+/// still referenced by a highlight or another event stay protected.
+pub fn EventDatabase.remove_event(
+    mut db: EventDatabase,
+    id: EventId,
+    mut catalog: RollingSegmentCatalog,
+) -> ReplayEvent fails { ReplayError } {
+    let idx = match find_event_index(db, id) {
+        Option.Some(v) => v,
+        Option.None => fail ReplayError.UnknownEvent(id),
+    }
+    let removed = match db.events.try_remove(idx) {
+        Option.Some(event) => event,
+        Option.None => fail ReplayError.UnknownEvent(id),
+    }
+    RollingSegmentCatalog.release_reference(mut catalog, ProtectionRef.Event(id))
+    removed
+}
+
+priv fn find_event_index(db: EventDatabase, id: EventId) -> Option<u64> {
+    let i: u64 = 0
+    while i < db.events.len() {
+        if db.events[i].id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn EventDatabase.set_note(
+    mut db: EventDatabase,
+    id: EventId,
+    note: str,
+) -> () fails { ReplayError } {
+    if note.len() > MAX_NOTE_BYTES { fail ReplayError.NoteTooLong }
+    match find_event_index(db, id) {
+        Option.Some(index) => { db.events[index].note = note.clone() },
+        Option.None => fail ReplayError.UnknownEvent(id),
+    }
+}
+
+pub fn EventDatabase.add_tag(
+    mut db: EventDatabase,
+    id: EventId,
+    tag: str,
+) -> () fails { ReplayError } {
+    validate_name_bytes(tag)?
+    match find_event_index(db, id) {
+        Option.Some(index) => {
+            let present = false
+            for existing in db.events[index].tags {
+                if existing == tag { present = true }
+            }
+            if !present {
+                if db.events[index].tags.len() >= MAX_TAGS_PER_EVENT {
+                    fail ReplayError.TooManyTags
+                }
+                db.events[index].tags.push(tag.clone())
+            }
+        },
+        Option.None => fail ReplayError.UnknownEvent(id),
+    }
+}
+
+pub fn EventDatabase.add_folder(
+    mut db: EventDatabase,
+    folder: EventFolder,
+) -> () fails { ReplayError } {
+    validate_name_bytes(folder.name)?
+    for existing in db.folders {
+        if existing.id == folder.id { fail ReplayError.DuplicateFolder(folder.id) }
+    }
+    if db.folders.len() >= MAX_FOLDERS { fail ReplayError.TooManyFolders }
+    db.folders.push(folder.clone())
+}
+
+pub fn EventDatabase.place_in_folder(
+    mut db: EventDatabase,
+    event_id: EventId,
+    folder_id: FolderId,
+) -> () fails { ReplayError } {
+    let found_folder = false
+    for folder in db.folders {
+        if folder.id == folder_id { found_folder = true }
+    }
+    if !found_folder { fail ReplayError.UnknownFolder(folder_id) }
+    match find_event_index(db, event_id) {
+        Option.Some(index) => {
+            let present = false
+            for existing in db.events[index].folders {
+                if existing == folder_id { present = true }
+            }
+            if !present { db.events[index].folders.push(folder_id) }
+        },
+        Option.None => fail ReplayError.UnknownEvent(event_id),
+    }
+}
+
+pub fn EventDatabase.events_with_tag(db: EventDatabase, tag: str) -> Vec<EventId> {
+    let ids: Vec<EventId> = Vec.new()
+    for event in db.events {
+        for existing in event.tags {
+            if existing == tag { ids.push(event.id); break }
+        }
+    }
+    ids
+}
+
+pub fn EventDatabase.events_in_folder(db: EventDatabase, folder_id: FolderId) -> Vec<EventId> {
+    let ids: Vec<EventId> = Vec.new()
+    for event in db.events {
+        for existing in event.folders {
+            if existing == folder_id { ids.push(event.id); break }
+        }
+    }
+    ids
+}
+
+/// How a highlight enters from the previous reel item.
+@derive(Copy, Eq, Show)
+pub enum ReelTransition {
+    Cut
+    Dissolve { duration_ns: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct HighlightItem {
+    pub id: HighlightId,
+    pub event_id: EventId,
+    pub timeline: TimelineRange,
+    pub angle: CameraId,
+    pub speed_permille: i64,
+    pub transition: ReelTransition,
+    pub program_audio: bool,
+}
+
+pub fn HighlightItem.new(
+    id: HighlightId,
+    event_id: EventId,
+    timeline: TimelineRange,
+    angle: CameraId,
+    speed_permille: i64,
+    transition: ReelTransition,
+    program_audio: bool,
+) -> HighlightItem fails { ReplayError } {
+    if speed_permille == 0 || speed_permille > MAX_PLAYBACK_PERMILLE || speed_permille < MIN_PLAYBACK_PERMILLE {
+        fail ReplayError.InvalidSpeed(speed_permille)
+    }
+    if timeline.start_ns >= timeline.end_ns { fail ReplayError.InvalidRange }
+    match transition {
+        ReelTransition.Dissolve { duration_ns } => {
+            if duration_ns == 0 { fail ReplayError.InvalidRange }
+        },
+        ReelTransition.Cut => {},
+    }
+    HighlightItem { id, event_id, timeline, angle, speed_permille, transition, program_audio }
+}
+
+pub fn HighlightItem.source_duration_ns(item: HighlightItem) -> u64 {
+    item.timeline.duration_ns()
+}
+
+/// Exact output duration = ceil(source span * 1000 / |speed permille|).
+/// Positive and negative speeds play the span forward/reverse; magnitude sets rate.
+pub fn HighlightItem.output_duration_ns(item: HighlightItem) -> u64 {
+    let span = item.timeline.duration_ns()
+    let speed = abs_i64(item.speed_permille).to_u64()
+    if speed == 0 { return 0 }
+    let scaled = saturating_mul_u64(span, 1_000u64)
+    ceil_div_u64(scaled, speed)
+}
+
+@derive(Eq, Show)
+pub struct HighlightReel {
+    pub items: Vec<HighlightItem>,
+    pub auto_play_next: bool,
+    pub current_index: Option<u64>,
+}
+
+pub fn HighlightReel.new() -> HighlightReel {
+    HighlightReel { items: Vec.new(), auto_play_next: true, current_index: Option.None }
+}
+
+pub fn HighlightReel.len(reel: HighlightReel) -> u64 { reel.items.len() }
+
+pub fn HighlightReel.is_empty(reel: HighlightReel) -> bool { reel.items.len() == 0 }
+
+pub fn HighlightReel.set_auto_play_next(mut reel: HighlightReel, enabled: bool) {
+    reel.auto_play_next = enabled
+}
+
+pub fn HighlightReel.find_index(reel: HighlightReel, id: HighlightId) -> Option<u64> {
+    let i: u64 = 0
+    while i < reel.items.len() {
+        if reel.items[i].id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn HighlightReel.find(reel: HighlightReel, id: HighlightId) -> Option<HighlightItem> {
+    match HighlightReel.find_index(reel, id) {
+        Option.Some(i) => Option.Some(reel.items[i]),
+        Option.None => Option.None,
+    }
+}
+
+pub fn HighlightReel.push(
+    mut reel: HighlightReel,
+    item: HighlightItem,
+) -> () fails { ReplayError } {
+    if HighlightReel.find_index(reel, item.id) is .Some(_) {
+        fail ReplayError.DuplicateHighlight(item.id)
+    }
+    if reel.items.len() >= MAX_HIGHLIGHT_ITEMS { fail ReplayError.TooManyReelItems }
+    reel.items.push(item)
+}
+
+pub fn HighlightReel.remove(
+    mut reel: HighlightReel,
+    id: HighlightId,
+) -> HighlightItem fails { ReplayError } {
+    let index = match HighlightReel.find_index(reel, id) {
+        Option.Some(i) => i,
+        Option.None => fail ReplayError.UnknownHighlight(id),
+    }
+    let removed = match reel.items.try_remove(index) {
+        Option.Some(item) => item,
+        Option.None => fail ReplayError.UnknownHighlight(id),
+    }
+    match reel.current_index {
+        Option.Some(current) => {
+            if current == index {
+                if reel.items.len() == 0 {
+                    reel.current_index = Option.None
+                } else if current >= reel.items.len() {
+                    reel.current_index = Option.Some(reel.items.len() - 1)
+                }
+            } else if current > index {
+                reel.current_index = Option.Some(current - 1)
+            }
+        },
+        Option.None => {},
+    }
+    removed
+}
+
+priv fn reel_current_id(reel: HighlightReel) -> Option<HighlightId> {
+    match reel.current_index {
+        Option.Some(i) => {
+            if i < reel.items.len() { Option.Some(reel.items[i].id) } else { Option.None }
+        },
+        Option.None => Option.None,
+    }
+}
+
+priv fn reel_restore_current(mut reel: HighlightReel, id: Option<HighlightId>) {
+    match id {
+        Option.Some(highlight_id) => {
+            match HighlightReel.find_index(reel, highlight_id) {
+                Option.Some(i) => { reel.current_index = Option.Some(i) },
+                Option.None => { reel.current_index = Option.None },
+            }
+        },
+        Option.None => { reel.current_index = Option.None },
+    }
+}
+
+/// Manual reorder: moves `id` to `index` clamped to the last position.
+pub fn HighlightReel.move_item(
+    mut reel: HighlightReel,
+    id: HighlightId,
+    index: u64,
+) -> () fails { ReplayError } {
+    let from = match HighlightReel.find_index(reel, id) {
+        Option.Some(i) => i,
+        Option.None => fail ReplayError.UnknownHighlight(id),
+    }
+    let current_id = reel_current_id(reel)
+    let item = match reel.items.try_remove(from) {
+        Option.Some(v) => v,
+        Option.None => fail ReplayError.UnknownHighlight(id),
+    }
+    let to = min_u64(index, reel.items.len())
+    reel.items.push(item)
+    let cursor_start = reel.items.len() - 1
+    let cursor = cursor_start
+    while cursor > to {
+        std.Vec.swap(mut reel.items, cursor, cursor - 1)
+        cursor -= 1
+    }
+    reel_restore_current(mut reel, current_id)
+}
+
+priv fn xorshift64(state: u64) -> u64 {
+    let x0 = if state == 0 { 0x9E3779B97F4A7C15u64 } else { state }
+    let x1 = x0 ^ (x0 << 13u64)
+    let x2 = x1 ^ (x1 >> 7u64)
+    x2 ^ (x2 << 17u64)
+}
+
+/// Deterministic Fisher-Yates shuffle of the ordered playlist.
+pub fn HighlightReel.shuffle(mut reel: HighlightReel, seed: u64) {
+    let current_id = reel_current_id(reel)
+    let n = reel.items.len()
+    let state: u64 = seed
+    if n > 1 {
+        let i = n
+        while i > 1 {
+            state = xorshift64(state)
+            let j = state % i
+            std.Vec.swap(mut reel.items, i - 1, j)
+            i -= 1
+        }
+    }
+    reel_restore_current(mut reel, current_id)
+}
+
+pub fn HighlightReel.start(mut reel: HighlightReel) {
+    if reel.items.len() == 0 { reel.current_index = Option.None }
+    else { reel.current_index = Option.Some(0) }
+}
+
+pub fn HighlightReel.stop(mut reel: HighlightReel) {
+    reel.current_index = Option.None
+}
+
+pub fn HighlightReel.current_item(reel: HighlightReel) -> Option<HighlightItem> {
+    match reel.current_index {
+        Option.Some(i) => {
+            if i < reel.items.len() { Option.Some(reel.items[i]) } else { Option.None }
+        },
+        Option.None => Option.None,
+    }
+}
+
+pub fn HighlightReel.advance(mut reel: HighlightReel) -> Option<HighlightItem> {
+    if reel.items.len() == 0 {
+        reel.current_index = Option.None
+        return Option.None
+    }
+    let next = match reel.current_index {
+        Option.Some(i) => i + 1,
+        Option.None => 0,
+    }
+    if next >= reel.items.len() {
+        reel.current_index = Option.None
+        return Option.None
+    }
+    reel.current_index = Option.Some(next)
+    Option.Some(reel.items[next])
+}
+
+/// Called when the current item finishes: advances only when auto-play-next is on.
+pub fn HighlightReel.on_item_finished(mut reel: HighlightReel) -> Option<HighlightItem> {
+    if !reel.auto_play_next { return Option.None }
+    HighlightReel.advance(mut reel)
+}
+
+pub fn HighlightReel.total_duration_ns(reel: HighlightReel) -> u64 {
+    let total: u64 = 0
+    for item in reel.items {
+        total = saturating_add_u64(total, HighlightItem.output_duration_ns(item))
+    }
+    total
+}
+
+pub fn HighlightReel.total_source_duration_ns(reel: HighlightReel) -> u64 {
+    let total: u64 = 0
+    for item in reel.items {
+        total = saturating_add_u64(total, HighlightItem.source_duration_ns(item))
+    }
+    total
+}
+
+/// Captures an instant highlight from the live edge with `duration_ns`,
+/// clamped to the parent event, protecting its segments under Highlight(id).
+pub fn EventDatabase.instant_highlight(
+    mut db: EventDatabase,
+    mut reel: HighlightReel,
+    mut catalog: RollingSegmentCatalog,
+    id: HighlightId,
+    event_id: EventId,
+    angle: CameraId,
+    end_ns: i64,
+    duration_ns: u64,
+    speed_permille: i64,
+    transition: ReelTransition,
+) -> HighlightItem fails { ReplayError } {
+    if duration_ns == 0 { fail ReplayError.InvalidRange }
+    if duration_ns > 9_223_372_036_854_775_807u64 { fail ReplayError.InvalidRange }
+    let event = match EventDatabase.event(db, event_id) {
+        Option.Some(v) => v,
+        Option.None => fail ReplayError.UnknownEvent(event_id),
+    }
+    if !ReplayEvent.has_angle(event, angle) {
+        fail ReplayError.AngleNotInEvent { event: event_id, camera: angle }
+    }
+    let effective_end = min_i64(end_ns, event.timeline.end_ns)
+    let requested_start = effective_end - duration_ns.to_i64()
+    let effective_start = max_i64(event.timeline.start_ns, requested_start)
+    if effective_start >= effective_end { fail ReplayError.InvalidRange }
+    EventDatabase.capture_highlight(
+        mut db,
+        mut reel,
+        mut catalog,
+        id,
+        event_id,
+        angle,
+        effective_start,
+        effective_end,
+        speed_permille,
+        transition,
+    )?
+}
+
+/// Captures a highlight on an explicit range inside an existing event.
+pub fn EventDatabase.capture_highlight(
+    mut db: EventDatabase,
+    mut reel: HighlightReel,
+    mut catalog: RollingSegmentCatalog,
+    id: HighlightId,
+    event_id: EventId,
+    angle: CameraId,
+    start_ns: i64,
+    end_ns: i64,
+    speed_permille: i64,
+    transition: ReelTransition,
+) -> HighlightItem fails { ReplayError } {
+    let event = match EventDatabase.event(db, event_id) {
+        Option.Some(v) => v,
+        Option.None => fail ReplayError.UnknownEvent(event_id),
+    }
+    if !ReplayEvent.has_angle(event, angle) {
+        fail ReplayError.AngleNotInEvent { event: event_id, camera: angle }
+    }
+    let range = TimelineRange.new(start_ns, end_ns)?
+    if range.start_ns < event.timeline.start_ns || range.end_ns > event.timeline.end_ns {
+        fail ReplayError.InvalidRange
+    }
+    let item = HighlightItem.new(id, event_id, range, angle, speed_permille, transition, false)?
+    let coverage = RollingSegmentCatalog.coverage(catalog, angle, range)
+    if coverage.gaps.len() > 0 {
+        fail ReplayError.CoverageGap { camera: angle, gap: coverage.gaps[0] }
+    }
+    if HighlightReel.find_index(reel, id) is .Some(_) {
+        fail ReplayError.DuplicateHighlight(id)
+    }
+    HighlightReel.push(mut reel, item)?
+    let _protected = RollingSegmentCatalog.protect_range(
+        mut catalog,
+        angle,
+        range,
+        ProtectionRef.Highlight(id),
+    )
+    item
+}
+
+/// Removes a highlight from the reel and releases its protection reference.
+pub fn remove_highlight(
+    mut reel: HighlightReel,
+    mut catalog: RollingSegmentCatalog,
+    id: HighlightId,
+) -> HighlightItem fails { ReplayError } {
+    let removed = HighlightReel.remove(mut reel, id)?
+    RollingSegmentCatalog.release_reference(mut catalog, ProtectionRef.Highlight(id))
+    removed
+}

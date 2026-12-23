@@ -1,0 +1,1275 @@
+/// Deterministic in-memory GPU device model and the `GpuDevice.Sim` service layer.
+/// Buffers and textures have real `Vec<u8>` backing storage so uploads, fills, and copies are
+/// byte-verifiable. Fences, device loss/recovery generations, fault scripts, and swapchain pacing
+/// are deterministic.
+namespace freemix.gpu
+
+@derive(Eq, Show)
+pub struct SimGpuResource {
+    pub kind: GpuResourceKind
+    pub generation: u64
+    pub state: GpuResourceState
+    pub buffer: Option<GpuBufferDescriptor>
+    pub texture: Option<GpuTextureDescriptor>
+    pub sampler: Option<GpuSamplerDescriptor>
+    pub byte_size: u64
+    pub data: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub struct SimFenceRecord {
+    pub fence: GpuFence
+    pub state: GpuFenceState
+}
+
+pub struct SimGpuState {
+    pub profile: GpuDeviceProfile
+    pub status: GpuDeviceState
+    pub device_generation: u64
+    pub recovery_attempted: bool
+    pub next_generation: u64
+    pub slots: Map<u64, SimGpuResource>
+    pub next_fence_serial: u64
+    pub fences: Vec<SimFenceRecord>
+    pub auto_complete: bool
+    pub fail_submits: u64
+    pub fail_uploads: u64
+    pub live_bytes: u64
+    pub peak_live_bytes: u64
+    pub swapchain: GpuSwapchain
+    pub buffers_created: u64
+    pub textures_created: u64
+    pub samplers_created: u64
+    pub uploads: u64
+    pub texture_uploads: u64
+    pub readbacks: u64
+    pub copies: u64
+    pub submits: u64
+    pub submits_failed: u64
+    pub fences_completed: u64
+    pub fences_lost: u64
+    pub surface_acquires: u64
+    pub surface_presents: u64
+    pub device_losses: u64
+    pub recoveries: u64
+}
+
+pub fn SimGpuState.new() -> SimGpuState {
+    let backend = GpuSimulatedBackend.deterministic()
+    let profile = backend.default_profile()
+    SimGpuState {
+        profile,
+        status: .Active,
+        device_generation: 1u64,
+        recovery_attempted: false,
+        next_generation: 1u64,
+        slots: Map.new(),
+        next_fence_serial: 1u64,
+        fences: [],
+        auto_complete: false,
+        fail_submits: 0u64,
+        fail_uploads: 0u64,
+        live_bytes: 0u64,
+        peak_live_bytes: 0u64,
+        swapchain: GpuSwapchain.simulated_default(),
+        buffers_created: 0u64,
+        textures_created: 0u64,
+        samplers_created: 0u64,
+        uploads: 0u64,
+        texture_uploads: 0u64,
+        readbacks: 0u64,
+        copies: 0u64,
+        submits: 0u64,
+        submits_failed: 0u64,
+        fences_completed: 0u64,
+        fences_lost: 0u64,
+        surface_acquires: 0u64,
+        surface_presents: 0u64,
+        device_losses: 0u64,
+        recoveries: 0u64,
+    }
+}
+
+pub fn SimGpuState.device_state(s: SimGpuState) -> GpuDeviceState { s.status.clone() }
+pub fn SimGpuState.device_lost(s: SimGpuState) -> bool { !s.status.is_active() }
+pub fn SimGpuState.device_generation(s: SimGpuState) -> u64 { s.device_generation }
+pub fn SimGpuState.profile(s: SimGpuState) -> GpuDeviceProfile { s.profile.clone() }
+
+pub fn SimGpuState.create_buffer(
+    mut s: SimGpuState,
+    desc: GpuBufferDescriptor,
+) -> GpuResourceHandle fails { GpuError } {
+    sim_require_active(s)?
+    let validation: Result<(), GpuDescriptorError> = try {
+        .Ok(desc.validate(s.profile)?)
+    } catch {
+        e => .Err(e)
+    }
+    match validation {
+        .Ok(()) => (),
+        .Err(error) => fail GpuError.InvalidDescriptor { error },
+    }
+    let bytes: u64 = try { desc.byte_size()? } catch { _ => 0u64 }
+    sim_ensure_memory(s, bytes)?
+    let slot = sim_alloc_slot(s)?
+    let gen = sim_alloc_generation(mut s)?
+    let resource = SimGpuResource {
+        kind: .Buffer,
+        generation: gen,
+        state: .Undefined,
+        buffer: .Some(desc.clone()),
+        texture: .None,
+        sampler: .None,
+        byte_size: bytes,
+        data: Vec.filled<u8>(bytes, 0u8),
+    }
+    s.slots.insert(slot, resource)
+    s.live_bytes += bytes
+    if s.live_bytes > s.peak_live_bytes {
+        s.peak_live_bytes = s.live_bytes
+    }
+    s.buffers_created += 1u64
+    GpuResourceHandle { slot, generation: gen, kind: .Buffer }
+}
+
+pub fn SimGpuState.create_texture(
+    mut s: SimGpuState,
+    desc: GpuTextureDescriptor,
+) -> GpuResourceHandle fails { GpuError } {
+    sim_require_active(s)?
+    let validation: Result<(), GpuDescriptorError> = try {
+        .Ok(desc.validate(s.profile)?)
+    } catch {
+        e => .Err(e)
+    }
+    match validation {
+        .Ok(()) => (),
+        .Err(error) => fail GpuError.InvalidDescriptor { error },
+    }
+    let bytes: u64 = try { desc.byte_size()? } catch { _ => 0u64 }
+    sim_ensure_memory(s, bytes)?
+    let slot = sim_alloc_slot(s)?
+    let gen = sim_alloc_generation(mut s)?
+    let resource = SimGpuResource {
+        kind: .Texture,
+        generation: gen,
+        state: .Undefined,
+        buffer: .None,
+        texture: .Some(desc.clone()),
+        sampler: .None,
+        byte_size: bytes,
+        data: Vec.filled<u8>(bytes, 0u8),
+    }
+    s.slots.insert(slot, resource)
+    s.live_bytes += bytes
+    if s.live_bytes > s.peak_live_bytes {
+        s.peak_live_bytes = s.live_bytes
+    }
+    s.textures_created += 1u64
+    GpuResourceHandle { slot, generation: gen, kind: .Texture }
+}
+
+pub fn SimGpuState.create_sampler(
+    mut s: SimGpuState,
+    desc: GpuSamplerDescriptor,
+) -> GpuResourceHandle fails { GpuError } {
+    sim_require_active(s)?
+    let validation: Result<(), GpuDescriptorError> = try {
+        .Ok(desc.validate()?)
+    } catch {
+        e => .Err(e)
+    }
+    match validation {
+        .Ok(()) => (),
+        .Err(error) => fail GpuError.InvalidDescriptor { error },
+    }
+    let slot = sim_alloc_slot(s)?
+    let gen = sim_alloc_generation(mut s)?
+    let resource = SimGpuResource {
+        kind: .Sampler,
+        generation: gen,
+        state: .Undefined,
+        buffer: .None,
+        texture: .None,
+        sampler: .Some(desc),
+        byte_size: 0u64,
+        data: [],
+    }
+    s.slots.insert(slot, resource)
+    s.samplers_created += 1u64
+    GpuResourceHandle { slot, generation: gen, kind: .Sampler }
+}
+
+pub fn SimGpuState.destroy_resource(
+    mut s: SimGpuState,
+    handle: GpuResourceHandle,
+) -> () fails { GpuError } {
+    sim_require_active(s)?
+    let resource = sim_get_resource(s, handle)?
+    let _ = s.slots.remove(handle.slot)
+    if s.live_bytes >= resource.byte_size {
+        s.live_bytes -= resource.byte_size
+    }
+    ()
+}
+
+pub fn SimGpuState.transition_resource(
+    mut s: SimGpuState,
+    handle: GpuResourceHandle,
+    to_state: GpuResourceState,
+) -> () fails { GpuError } {
+    sim_require_active(s)?
+    let resource = sim_get_resource(s, handle)?
+    sim_validate_state(resource, to_state)?
+    let updated = SimGpuResource {
+        kind: resource.kind,
+        generation: resource.generation,
+        state: to_state,
+        buffer: resource.buffer.clone(),
+        texture: resource.texture.clone(),
+        sampler: resource.sampler.clone(),
+        byte_size: resource.byte_size,
+        data: resource.data,
+    }
+    s.slots.insert(handle.slot, updated)
+    ()
+}
+
+pub fn SimGpuState.upload_buffer(
+    mut s: SimGpuState,
+    handle: GpuResourceHandle,
+    offset: u64,
+    bytes: [u8],
+) -> () fails { GpuError } {
+    sim_require_active(s)?
+    if s.fail_uploads > 0u64 {
+        s.fail_uploads -= 1u64
+        fail GpuError.UploadFailed { reason: "injected upload failure" }
+    }
+    let resource = sim_get_resource(s, handle)?
+    if handle.kind != .Buffer || resource.kind != .Buffer {
+        fail GpuError.WrongResourceKind { slot: handle.slot, expected: .Buffer, actual: resource.kind }
+    }
+    let desc = match resource.buffer.clone() {
+        .Some(d) => d,
+        .None => fail GpuError.InvalidCommand { reason: "buffer descriptor is missing" },
+    }
+    sim_validate_state(resource, .CopyDst)?
+    if !desc.usage.supports_state(.CopyDst) {
+        fail GpuError.UsageIncompatible { kind: .Buffer, state: .CopyDst }
+    }
+    if (offset % GPU_COPY_ALIGN) != 0u64 || (bytes.len() % GPU_COPY_ALIGN) != 0u64 {
+        fail GpuError.Unaligned { offset, align: GPU_COPY_ALIGN }
+    }
+    sim_check_range(offset, bytes.len(), desc.size)?
+    let data = resource.data.clone()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        data[offset + i] = bytes[i]
+        i += 1u64
+    }
+    let updated = SimGpuResource {
+        kind: resource.kind,
+        generation: resource.generation,
+        state: .CopyDst,
+        buffer: resource.buffer.clone(),
+        texture: resource.texture.clone(),
+        sampler: resource.sampler.clone(),
+        byte_size: resource.byte_size,
+        data,
+    }
+    s.slots.insert(handle.slot, updated)
+    s.uploads += 1u64
+    ()
+}
+
+pub fn SimGpuState.read_buffer(
+    mut s: SimGpuState,
+    handle: GpuResourceHandle,
+    offset: u64,
+    length: u64,
+) -> Vec<u8> fails { GpuError } {
+    sim_require_active(s)?
+    let resource = sim_get_resource(s, handle)?
+    if handle.kind != .Buffer || resource.kind != .Buffer {
+        fail GpuError.WrongResourceKind { slot: handle.slot, expected: .Buffer, actual: resource.kind }
+    }
+    let desc = match resource.buffer.clone() {
+        .Some(d) => d,
+        .None => fail GpuError.InvalidCommand { reason: "buffer descriptor is missing" },
+    }
+    sim_validate_state(resource, .CopySrc)?
+    if !desc.usage.supports_state(.CopySrc) {
+        fail GpuError.UsageIncompatible { kind: .Buffer, state: .CopySrc }
+    }
+    if (offset % GPU_COPY_ALIGN) != 0u64 || (length % GPU_COPY_ALIGN) != 0u64 {
+        fail GpuError.Unaligned { offset, align: GPU_COPY_ALIGN }
+    }
+    sim_check_range(offset, length, desc.size)?
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < length {
+        out.push(resource.data[offset + i])
+        i += 1u64
+    }
+    let updated = SimGpuResource {
+        kind: resource.kind,
+        generation: resource.generation,
+        state: .CopySrc,
+        buffer: resource.buffer.clone(),
+        texture: resource.texture.clone(),
+        sampler: resource.sampler.clone(),
+        byte_size: resource.byte_size,
+        data: resource.data,
+    }
+    s.slots.insert(handle.slot, updated)
+    s.readbacks += 1u64
+    out
+}
+
+pub fn SimGpuState.upload_texture(
+    mut s: SimGpuState,
+    handle: GpuResourceHandle,
+    mip_level: u32,
+    bytes: [u8],
+) -> () fails { GpuError } {
+    sim_require_active(s)?
+    if s.fail_uploads > 0u64 {
+        s.fail_uploads -= 1u64
+        fail GpuError.UploadFailed { reason: "injected upload failure" }
+    }
+    let resource = sim_get_resource(s, handle)?
+    if handle.kind != .Texture || resource.kind != .Texture {
+        fail GpuError.WrongResourceKind { slot: handle.slot, expected: .Texture, actual: resource.kind }
+    }
+    let desc = match resource.texture.clone() {
+        .Some(d) => d,
+        .None => fail GpuError.InvalidCommand { reason: "texture descriptor is missing" },
+    }
+    if mip_level >= desc.mip_levels {
+        fail GpuError.InvalidCommand { reason: "texture mip level out of range" }
+    }
+    sim_validate_state(resource, .CopyDst)?
+    if !desc.usage.supports_state(.CopyDst) {
+        fail GpuError.UsageIncompatible { kind: .Texture, state: .CopyDst }
+    }
+    let tight_opt = desc.tight_mip_bytes(mip_level)
+    let .Some(tight) = tight_opt else {
+        fail GpuError.InvalidCommand { reason: "texture mip dimensions are invalid" }
+    }
+    if bytes.len() != tight {
+        fail GpuError.InvalidCommand { reason: "texture upload length does not match tight mip size" }
+    }
+    let offset = sim_mip_offset(desc, mip_level)?
+    sim_check_range(offset, tight, resource.data.len())?
+    let data = resource.data.clone()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        data[offset + i] = bytes[i]
+        i += 1u64
+    }
+    let updated = SimGpuResource {
+        kind: resource.kind,
+        generation: resource.generation,
+        state: .CopyDst,
+        buffer: resource.buffer.clone(),
+        texture: resource.texture.clone(),
+        sampler: resource.sampler.clone(),
+        byte_size: resource.byte_size,
+        data,
+    }
+    s.slots.insert(handle.slot, updated)
+    s.texture_uploads += 1u64
+    ()
+}
+
+pub fn SimGpuState.read_texture(
+    mut s: SimGpuState,
+    handle: GpuResourceHandle,
+    mip_level: u32,
+) -> Vec<u8> fails { GpuError } {
+    sim_require_active(s)?
+    let resource = sim_get_resource(s, handle)?
+    if handle.kind != .Texture || resource.kind != .Texture {
+        fail GpuError.WrongResourceKind { slot: handle.slot, expected: .Texture, actual: resource.kind }
+    }
+    let desc = match resource.texture.clone() {
+        .Some(d) => d,
+        .None => fail GpuError.InvalidCommand { reason: "texture descriptor is missing" },
+    }
+    if mip_level >= desc.mip_levels {
+        fail GpuError.InvalidCommand { reason: "texture mip level out of range" }
+    }
+    sim_validate_state(resource, .CopySrc)?
+    if !desc.usage.supports_state(.CopySrc) {
+        fail GpuError.UsageIncompatible { kind: .Texture, state: .CopySrc }
+    }
+    let tight_opt = desc.tight_mip_bytes(mip_level)
+    let .Some(tight) = tight_opt else {
+        fail GpuError.InvalidCommand { reason: "texture mip dimensions are invalid" }
+    }
+    let offset = sim_mip_offset(desc, mip_level)?
+    sim_check_range(offset, tight, resource.data.len())?
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < tight {
+        out.push(resource.data[offset + i])
+        i += 1u64
+    }
+    let updated = SimGpuResource {
+        kind: resource.kind,
+        generation: resource.generation,
+        state: .CopySrc,
+        buffer: resource.buffer.clone(),
+        texture: resource.texture.clone(),
+        sampler: resource.sampler.clone(),
+        byte_size: resource.byte_size,
+        data: resource.data,
+    }
+    s.slots.insert(handle.slot, updated)
+    s.readbacks += 1u64
+    out
+}
+
+pub fn SimGpuState.submit_passes(
+    mut s: SimGpuState,
+    plan: GpuSubmitPlan,
+) -> GpuFence fails { GpuError } {
+    sim_require_active(s)?
+    if s.fail_submits > 0u64 {
+        s.fail_submits -= 1u64
+        s.submits_failed += 1u64
+        fail GpuError.SubmitFailed { reason: "injected submit failure" }
+    }
+    if s.next_fence_serial == std.u64.MAX {
+        s.submits_failed += 1u64
+        fail GpuError.SubmitFailed { reason: "fence serial exhausted" }
+    }
+    let shadow = sim_clone_slots(s)
+    let copy_count: u64 = 0u64
+    for cmd in plan.commands {
+        sim_apply_command(mut shadow, cmd)?
+        match cmd {
+            .CopyBuffer { .. } => copy_count += 1u64,
+            .CopyBufferToTexture { .. } => copy_count += 1u64,
+            .CopyTextureToBuffer { .. } => copy_count += 1u64,
+            _ => (),
+        }
+    }
+    let serial = s.next_fence_serial
+    s.next_fence_serial += 1u64
+    s.slots = shadow
+    s.copies += copy_count
+    s.submits += 1u64
+    let fence = GpuFence { serial, device_generation: s.device_generation }
+    let state: GpuFenceState = if s.auto_complete { .Completed } else { .Pending }
+    if state is .Completed {
+        s.fences_completed += 1u64
+    }
+    s.fences.push(SimFenceRecord { fence, state })
+    fence
+}
+
+pub fn SimGpuState.poll_fence(s: SimGpuState, fence: GpuFence) -> bool {
+    for record in s.fences {
+        if record.fence == fence && record.state is .Completed {
+            return true
+        }
+    }
+    false
+}
+
+pub fn SimGpuState.fence_state(s: SimGpuState, fence: GpuFence) -> GpuFenceState {
+    for record in s.fences {
+        if record.fence == fence {
+            return record.state
+        }
+    }
+    .Unknown
+}
+
+pub fn SimGpuState.poll_fences(s: SimGpuState) -> Vec<GpuFence> {
+    let out: Vec<GpuFence> = []
+    for record in s.fences {
+        if record.state is .Completed {
+            out.push(record.fence)
+        }
+    }
+    out
+}
+
+pub fn SimGpuState.complete_fence(mut s: SimGpuState, fence: GpuFence) -> bool {
+    let i: u64 = 0u64
+    while i < s.fences.len() {
+        if s.fences[i].fence == fence {
+            if s.fences[i].state is .Pending {
+                s.fences[i] = SimFenceRecord { fence, state: .Completed }
+                s.fences_completed += 1u64
+                return true
+            }
+            return false
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn SimGpuState.advance_fences(mut s: SimGpuState, count: u64) -> u64 {
+    let completed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.fences.len() && completed < count {
+        if s.fences[i].state is .Pending {
+            s.fences[i] = SimFenceRecord { fence: s.fences[i].fence, state: .Completed }
+            s.fences_completed += 1u64
+            completed += 1u64
+        }
+        i += 1u64
+    }
+    completed
+}
+
+pub fn SimGpuState.set_auto_complete(mut s: SimGpuState, on: bool) {
+    s.auto_complete = on
+    ()
+}
+
+pub fn SimGpuState.inject_submit_failures(mut s: SimGpuState, count: u64) {
+    s.fail_submits = count
+    ()
+}
+
+pub fn SimGpuState.inject_upload_failures(mut s: SimGpuState, count: u64) {
+    s.fail_uploads = count
+    ()
+}
+
+pub fn SimGpuState.clear_faults(mut s: SimGpuState) {
+    s.fail_submits = 0u64
+    s.fail_uploads = 0u64
+    ()
+}
+
+pub fn SimGpuState.inject_device_loss(mut s: SimGpuState, reason: str) -> () fails { GpuError } {
+    if !s.status.is_active() {
+        fail GpuError.NotActive
+    }
+    s.status = .Lost { reason: reason.clone() }
+    s.recovery_attempted = false
+    let lost: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.fences.len() {
+        if s.fences[i].state is .Pending {
+            s.fences[i] = SimFenceRecord { fence: s.fences[i].fence, state: .Lost }
+            lost += 1u64
+        }
+        i += 1u64
+    }
+    s.fences_lost += lost
+    s.device_losses += 1u64
+    s.swapchain.mark_surface_outdated(.Lost)
+    ()
+}
+
+pub fn SimGpuState.begin_device_recovery(mut s: SimGpuState) -> () fails { GpuError } {
+    if s.recovery_attempted {
+        fail GpuError.Recovery { error: .AttemptAlreadyUsed }
+    }
+    match s.status {
+        .Lost { reason } => {
+            s.recovery_attempted = true
+            s.status = .Recovering { reason: reason.clone() }
+            ()
+        },
+        _ => fail GpuError.Recovery { error: .NotLost },
+    }
+}
+
+pub fn SimGpuState.finish_device_recovery(mut s: SimGpuState, succeeds: bool) -> () fails { GpuError } {
+    let reason = match s.status {
+        .Recovering { reason } => reason.clone(),
+        _ => fail GpuError.Recovery { error: .NotRecovering },
+    }
+    if succeeds {
+        if s.device_generation == std.u64.MAX {
+            fail GpuError.Recovery { error: .GenerationExhausted }
+        }
+        s.device_generation += 1u64
+        s.status = .Active
+        s.slots.clear()
+        s.fences.truncate(0u64)
+        s.next_fence_serial = 1u64
+        s.live_bytes = 0u64
+        s.fail_submits = 0u64
+        s.fail_uploads = 0u64
+        let extent = s.swapchain.extent()
+        let epoch_result: Result<u64, GpuSwapchainError> = try {
+            .Ok(s.swapchain.reconfigure(extent)?)
+        } catch {
+            e => .Err(e)
+        }
+        match epoch_result {
+            .Ok(_) => (),
+            .Err(error) => fail GpuError.Surface { error },
+        }
+        s.recoveries += 1u64
+    } else {
+        s.status = .Failed { reason: reason.clone() }
+    }
+    ()
+}
+
+pub fn SimGpuState.recover_device(mut s: SimGpuState, succeeds: bool) -> bool {
+    let begun: Result<(), GpuError> = try {
+        .Ok(s.begin_device_recovery()?)
+    } catch {
+        e => .Err(e)
+    }
+    match begun {
+        .Err(_) => return false,
+        .Ok(()) => (),
+    }
+    let finished: Result<(), GpuError> = try {
+        .Ok(s.finish_device_recovery(succeeds)?)
+    } catch {
+        e => .Err(e)
+    }
+    match finished {
+        .Err(_) => false,
+        .Ok(()) => succeeds,
+    }
+}
+
+pub fn SimGpuState.configure_surface(
+    mut s: SimGpuState,
+    width: u32,
+    height: u32,
+) -> u64 fails { GpuError } {
+    sim_require_active(s)?
+    let maybe_extent = GpuPresentationExtent.new(width, height)
+    let .Some(extent) = maybe_extent else {
+        fail GpuError.Surface { error: .InvalidExtent }
+    }
+    let epoch_result: Result<u64, GpuSwapchainError> = try {
+        .Ok(s.swapchain.reconfigure(extent)?)
+    } catch {
+        e => .Err(e)
+    }
+    match epoch_result {
+        .Ok(epoch) => epoch,
+        .Err(error) => fail GpuError.Surface { error },
+    }
+}
+
+pub fn SimGpuState.acquire_surface(mut s: SimGpuState) -> GpuSwapchainAcquire fails { GpuError } {
+    sim_require_active(s)?
+    let outcome = s.swapchain.acquire()
+    match outcome {
+        .Acquired { .. } => s.surface_acquires += 1u64,
+        _ => (),
+    }
+    outcome
+}
+
+pub fn SimGpuState.submit_surface(
+    mut s: SimGpuState,
+    image: GpuSwapchainImage,
+) -> GpuSwapchainSubmit fails { GpuError } {
+    sim_require_active(s)?
+    s.swapchain.submit(image)
+}
+
+pub fn SimGpuState.present(
+    mut s: SimGpuState,
+    image: GpuSwapchainImage,
+) -> GpuSwapchainPresent fails { GpuError } {
+    sim_require_active(s)?
+    let outcome = s.swapchain.present(image)
+    match outcome {
+        .Presented { .. } => s.surface_presents += 1u64,
+        _ => (),
+    }
+    outcome
+}
+
+pub fn SimGpuState.complete_surface_fence(
+    mut s: SimGpuState,
+    fence: GpuSwapchainFence,
+) -> GpuSwapchainFenceOutcome {
+    s.swapchain.complete_fence(fence)
+}
+
+pub fn SimGpuState.mark_surface_outdated(mut s: SimGpuState, reason: GpuSurfaceAcquisition) {
+    s.swapchain.mark_surface_outdated(reason)
+}
+
+pub fn SimGpuState.stats(s: SimGpuState) -> GpuDeviceStats {
+    let live_resources: u64 = 0u64
+    let live_buffers: u64 = 0u64
+    let live_textures: u64 = 0u64
+    let live_samplers: u64 = 0u64
+    for key in s.slots.keys_view() {
+        let id: u64 = key.clone()
+        match s.slots.lookup(id) {
+            .Some(resource) => {
+                live_resources += 1u64
+                match resource.kind {
+                    .Buffer => live_buffers += 1u64,
+                    .Texture => live_textures += 1u64,
+                    .Sampler => live_samplers += 1u64,
+                }
+            },
+            .None => (),
+        }
+    }
+    GpuDeviceStats {
+        device_generation: s.device_generation,
+        device_active: s.status.is_active(),
+        live_resources,
+        live_buffers,
+        live_textures,
+        live_samplers,
+        live_bytes: s.live_bytes,
+        peak_live_bytes: s.peak_live_bytes,
+        buffers_created: s.buffers_created,
+        textures_created: s.textures_created,
+        samplers_created: s.samplers_created,
+        uploads: s.uploads,
+        texture_uploads: s.texture_uploads,
+        readbacks: s.readbacks,
+        copies: s.copies,
+        submits: s.submits,
+        submits_failed: s.submits_failed,
+        fences_completed: s.fences_completed,
+        fences_lost: s.fences_lost,
+        surface_acquires: s.surface_acquires,
+        surface_presents: s.surface_presents,
+        device_losses: s.device_losses,
+        recoveries: s.recoveries,
+    }
+}
+
+// --- internal helpers ---
+
+priv fn sim_require_active(s: SimGpuState) -> () fails { GpuError } {
+    match s.status {
+        .Active => (),
+        .Lost { reason } => fail GpuError.DeviceLost { reason: reason.clone() },
+        .Recovering { reason } => fail GpuError.DeviceLost { reason: reason.clone() },
+        .Failed { reason } => fail GpuError.DeviceLost { reason: reason.clone() },
+    }
+}
+
+priv fn sim_ensure_memory(s: SimGpuState, bytes: u64) -> () fails { GpuError } {
+    let limit = s.profile.limits.max_video_memory_bytes
+    let available = if s.live_bytes >= limit { 0u64 } else { limit - s.live_bytes }
+    if bytes > available {
+        fail GpuError.OutOfMemory { requested: bytes, available }
+    }
+    ()
+}
+
+priv fn sim_alloc_slot(s: SimGpuState) -> u64 fails { GpuError } {
+    let slot: u64 = 0u64
+    while s.slots.contains(slot) {
+        slot += 1u64
+        if slot == std.u64.MAX {
+            fail GpuError.OutOfMemory { requested: 1u64, available: 0u64 }
+        }
+    }
+    slot
+}
+
+priv fn sim_alloc_generation(mut s: SimGpuState) -> u64 fails { GpuError } {
+    if s.next_generation == std.u64.MAX {
+        fail GpuError.OutOfMemory { requested: 1u64, available: 0u64 }
+    }
+    let gen = s.next_generation
+    s.next_generation += 1u64
+    gen
+}
+
+priv fn sim_get_resource(s: SimGpuState, handle: GpuResourceHandle) -> SimGpuResource fails { GpuError } {
+    match s.slots.lookup(handle.slot) {
+        .None => fail GpuError.StaleHandle { slot: handle.slot, generation: handle.generation },
+        .Some(resource) => {
+            if resource.generation != handle.generation {
+                fail GpuError.StaleHandle { slot: handle.slot, generation: handle.generation }
+            }
+            if resource.kind != handle.kind {
+                fail GpuError.WrongResourceKind { slot: handle.slot, expected: handle.kind, actual: resource.kind }
+            }
+            resource
+        },
+    }
+}
+
+priv fn sim_validate_state(resource: SimGpuResource, to_state: GpuResourceState) -> () fails { GpuError } {
+    match resource.kind {
+        .Sampler => fail GpuError.InvalidCommand { reason: "sampler has no pipeline state" },
+        _ => (),
+    }
+    if !resource.state.can_transition(to_state) {
+        fail GpuError.InvalidTransition { from: resource.state, to: to_state }
+    }
+    let supported = match resource.kind {
+        .Buffer => match resource.buffer.clone() {
+            .Some(desc) => desc.usage.supports_state(to_state),
+            .None => false,
+        },
+        .Texture => match resource.texture.clone() {
+            .Some(desc) => desc.usage.supports_state(to_state),
+            .None => false,
+        },
+        .Sampler => false,
+    }
+    if !supported {
+        fail GpuError.UsageIncompatible { kind: resource.kind, state: to_state }
+    }
+    ()
+}
+
+priv fn sim_check_range(offset: u64, length: u64, size: u64) -> () fails { GpuError } {
+    if offset > size || length > size - offset {
+        fail GpuError.OutOfBounds { offset, length, size }
+    }
+    ()
+}
+
+priv fn sim_clone_slots(s: SimGpuState) -> Map<u64, SimGpuResource> {
+    let shadow: Map<u64, SimGpuResource> = Map.new()
+    for key in s.slots.keys_view() {
+        let id: u64 = key.clone()
+        match s.slots.lookup(id) {
+            .Some(resource) => shadow.insert(id, resource.clone()),
+            .None => (),
+        }
+    }
+    shadow
+}
+
+priv fn sim_mip_offset(desc: GpuTextureDescriptor, mip_level: u32) -> u64 fails { GpuError } {
+    if mip_level >= desc.mip_levels {
+        fail GpuError.InvalidCommand { reason: "texture mip level out of range" }
+    }
+    let base_result: Result<u64, GpuDescriptorError> = try {
+        .Ok(desc.base_bytes()?)
+    } catch {
+        e => .Err(e)
+    }
+    let base = match base_result {
+        .Ok(v) => v,
+        .Err(error) => fail GpuError.InvalidDescriptor { error },
+    }
+    let level = mip_level.to_u64()
+    if level > 0u64 && base > std.u64.MAX / level {
+        fail GpuError.InvalidCommand { reason: "texture mip offset overflow" }
+    }
+    base * level
+}
+
+priv fn sim_shadow_get(shadow: Map<u64, SimGpuResource>, handle: GpuResourceHandle) -> SimGpuResource fails { GpuError } {
+    match shadow.lookup(handle.slot) {
+        .None => fail GpuError.StaleHandle { slot: handle.slot, generation: handle.generation },
+        .Some(resource) => {
+            if resource.generation != handle.generation {
+                fail GpuError.StaleHandle { slot: handle.slot, generation: handle.generation }
+            }
+            if resource.kind != handle.kind {
+                fail GpuError.WrongResourceKind { slot: handle.slot, expected: handle.kind, actual: resource.kind }
+            }
+            resource
+        },
+    }
+}
+
+priv fn sim_shadow_put(mut shadow: Map<u64, SimGpuResource>, slot: u64, resource: SimGpuResource) {
+    shadow.insert(slot, resource.clone())
+    ()
+}
+
+priv fn sim_apply_command(
+    mut shadow: Map<u64, SimGpuResource>,
+    cmd: GpuCommand,
+) -> () fails { GpuError } {
+    match cmd {
+        .Barrier { resource: handle, to_state } => {
+            let resource = sim_shadow_get(shadow, handle)?
+            sim_validate_state(resource, to_state)?
+            let updated = SimGpuResource {
+                kind: resource.kind,
+                generation: resource.generation,
+                state: to_state,
+                buffer: resource.buffer.clone(),
+                texture: resource.texture.clone(),
+                sampler: resource.sampler.clone(),
+                byte_size: resource.byte_size,
+                data: resource.data,
+            }
+            sim_shadow_put(mut shadow, handle.slot, updated)
+        },
+        .FillBuffer { dst, offset, value, length } => {
+            let resource = sim_shadow_get(shadow, dst)?
+            if dst.kind != .Buffer || resource.kind != .Buffer {
+                fail GpuError.WrongResourceKind { slot: dst.slot, expected: .Buffer, actual: resource.kind }
+            }
+            let desc = match resource.buffer.clone() {
+                .Some(d) => d,
+                .None => fail GpuError.InvalidCommand { reason: "buffer descriptor is missing" },
+            }
+            sim_validate_state(resource, .CopyDst)?
+            if (offset % GPU_COPY_ALIGN) != 0u64 || (length % GPU_COPY_ALIGN) != 0u64 {
+                fail GpuError.Unaligned { offset, align: GPU_COPY_ALIGN }
+            }
+            sim_check_range(offset, length, desc.size)?
+            let data = resource.data.clone()
+            let i: u64 = 0u64
+            while i < length {
+                data[offset + i] = value
+                i += 1u64
+            }
+            let updated = SimGpuResource {
+                kind: resource.kind,
+                generation: resource.generation,
+                state: .CopyDst,
+                buffer: resource.buffer.clone(),
+                texture: resource.texture.clone(),
+                sampler: resource.sampler.clone(),
+                byte_size: resource.byte_size,
+                data,
+            }
+            sim_shadow_put(mut shadow, dst.slot, updated)
+        },
+        .CopyBuffer { src, src_offset, dst, dst_offset, length } => {
+            if src.slot == dst.slot && src.generation == dst.generation {
+                fail GpuError.InvalidCommand { reason: "buffer self-copy is unsupported" }
+            }
+            let source = sim_shadow_get(shadow, src)?
+            let dest = sim_shadow_get(shadow, dst)?
+            if src.kind != .Buffer || source.kind != .Buffer {
+                fail GpuError.WrongResourceKind { slot: src.slot, expected: .Buffer, actual: source.kind }
+            }
+            if dst.kind != .Buffer || dest.kind != .Buffer {
+                fail GpuError.WrongResourceKind { slot: dst.slot, expected: .Buffer, actual: dest.kind }
+            }
+            let src_desc = match source.buffer.clone() {
+                .Some(d) => d,
+                .None => fail GpuError.InvalidCommand { reason: "source buffer descriptor missing" },
+            }
+            let dst_desc = match dest.buffer.clone() {
+                .Some(d) => d,
+                .None => fail GpuError.InvalidCommand { reason: "destination buffer descriptor missing" },
+            }
+            sim_validate_state(source, .CopySrc)?
+            sim_validate_state(dest, .CopyDst)?
+            if (src_offset % GPU_COPY_ALIGN) != 0u64 || (dst_offset % GPU_COPY_ALIGN) != 0u64 || (length % GPU_COPY_ALIGN) != 0u64 {
+                fail GpuError.Unaligned { offset: src_offset, align: GPU_COPY_ALIGN }
+            }
+            sim_check_range(src_offset, length, src_desc.size)?
+            sim_check_range(dst_offset, length, dst_desc.size)?
+            let copied: Vec<u8> = []
+            let i: u64 = 0u64
+            while i < length {
+                copied.push(source.data[src_offset + i])
+                i += 1u64
+            }
+            let dst_data = dest.data.clone()
+            let j: u64 = 0u64
+            while j < length {
+                dst_data[dst_offset + j] = copied[j]
+                j += 1u64
+            }
+            let src_updated = SimGpuResource {
+                kind: source.kind,
+                generation: source.generation,
+                state: .CopySrc,
+                buffer: source.buffer.clone(),
+                texture: source.texture.clone(),
+                sampler: source.sampler.clone(),
+                byte_size: source.byte_size,
+                data: source.data,
+            }
+            let dst_updated = SimGpuResource {
+                kind: dest.kind,
+                generation: dest.generation,
+                state: .CopyDst,
+                buffer: dest.buffer.clone(),
+                texture: dest.texture.clone(),
+                sampler: dest.sampler.clone(),
+                byte_size: dest.byte_size,
+                data: dst_data,
+            }
+            sim_shadow_put(mut shadow, src.slot, src_updated)
+            sim_shadow_put(mut shadow, dst.slot, dst_updated)
+        },
+        .CopyBufferToTexture { src, src_offset, dst, mip_level } => {
+            let source = sim_shadow_get(shadow, src)?
+            let dest = sim_shadow_get(shadow, dst)?
+            if src.kind != .Buffer || source.kind != .Buffer {
+                fail GpuError.WrongResourceKind { slot: src.slot, expected: .Buffer, actual: source.kind }
+            }
+            if dst.kind != .Texture || dest.kind != .Texture {
+                fail GpuError.WrongResourceKind { slot: dst.slot, expected: .Texture, actual: dest.kind }
+            }
+            let src_desc = match source.buffer.clone() {
+                .Some(d) => d,
+                .None => fail GpuError.InvalidCommand { reason: "source buffer descriptor missing" },
+            }
+            let tex_desc = match dest.texture.clone() {
+                .Some(d) => d,
+                .None => fail GpuError.InvalidCommand { reason: "destination texture descriptor missing" },
+            }
+            if mip_level >= tex_desc.mip_levels {
+                fail GpuError.InvalidCommand { reason: "texture mip level out of range" }
+            }
+            sim_validate_state(source, .CopySrc)?
+            sim_validate_state(dest, .CopyDst)?
+            let layout_opt = tex_desc.aligned_row_layout(mip_level)
+            let .Some(layout) = layout_opt else {
+                fail GpuError.InvalidCommand { reason: "texture layout is invalid" }
+            }
+            let total = layout.total_bytes()
+            let tight_bytes = layout.tight_bytes()
+            if (src_offset % GPU_COPY_ALIGN) != 0u64 {
+                fail GpuError.Unaligned { offset: src_offset, align: GPU_COPY_ALIGN }
+            }
+            sim_check_range(src_offset, total, src_desc.size)?
+            let tight: Vec<u8> = Vec.filled<u8>(tight_bytes, 0u8)
+            let source_view = source.data.view_of()
+            let copied = gpu.copy_rows(mut tight, layout.tight_bpr(), source_view[src_offset..src_offset + total], layout.aligned_bpr(), layout.tight_bpr(), layout.height())
+            if !copied {
+                fail GpuError.InvalidCommand { reason: "buffer-to-texture row copy failed" }
+            }
+            let dest_offset = sim_mip_offset(tex_desc, mip_level)?
+            sim_check_range(dest_offset, tight_bytes, dest.data.len())?
+            let dest_data = dest.data.clone()
+            let i: u64 = 0u64
+            while i < tight_bytes {
+                dest_data[dest_offset + i] = tight[i]
+                i += 1u64
+            }
+            let src_updated = SimGpuResource {
+                kind: source.kind,
+                generation: source.generation,
+                state: .CopySrc,
+                buffer: source.buffer.clone(),
+                texture: source.texture.clone(),
+                sampler: source.sampler.clone(),
+                byte_size: source.byte_size,
+                data: source.data,
+            }
+            let dst_updated = SimGpuResource {
+                kind: dest.kind,
+                generation: dest.generation,
+                state: .CopyDst,
+                buffer: dest.buffer.clone(),
+                texture: dest.texture.clone(),
+                sampler: dest.sampler.clone(),
+                byte_size: dest.byte_size,
+                data: dest_data,
+            }
+            sim_shadow_put(mut shadow, src.slot, src_updated)
+            sim_shadow_put(mut shadow, dst.slot, dst_updated)
+        },
+        .CopyTextureToBuffer { src, mip_level, dst, dst_offset } => {
+            let source = sim_shadow_get(shadow, src)?
+            let dest = sim_shadow_get(shadow, dst)?
+            if src.kind != .Texture || source.kind != .Texture {
+                fail GpuError.WrongResourceKind { slot: src.slot, expected: .Texture, actual: source.kind }
+            }
+            if dst.kind != .Buffer || dest.kind != .Buffer {
+                fail GpuError.WrongResourceKind { slot: dst.slot, expected: .Buffer, actual: dest.kind }
+            }
+            let tex_desc = match source.texture.clone() {
+                .Some(d) => d,
+                .None => fail GpuError.InvalidCommand { reason: "source texture descriptor missing" },
+            }
+            let dst_desc = match dest.buffer.clone() {
+                .Some(d) => d,
+                .None => fail GpuError.InvalidCommand { reason: "destination buffer descriptor missing" },
+            }
+            if mip_level >= tex_desc.mip_levels {
+                fail GpuError.InvalidCommand { reason: "texture mip level out of range" }
+            }
+            sim_validate_state(source, .CopySrc)?
+            sim_validate_state(dest, .CopyDst)?
+            let layout_opt = tex_desc.aligned_row_layout(mip_level)
+            let .Some(layout) = layout_opt else {
+                fail GpuError.InvalidCommand { reason: "texture layout is invalid" }
+            }
+            let total = layout.total_bytes()
+            let tight_bytes = layout.tight_bytes()
+            if (dst_offset % GPU_COPY_ALIGN) != 0u64 {
+                fail GpuError.Unaligned { offset: dst_offset, align: GPU_COPY_ALIGN }
+            }
+            sim_check_range(dst_offset, total, dst_desc.size)?
+            let src_offset = sim_mip_offset(tex_desc, mip_level)?
+            sim_check_range(src_offset, tight_bytes, source.data.len())?
+            let tight: Vec<u8> = Vec.filled<u8>(tight_bytes, 0u8)
+            let i: u64 = 0u64
+            while i < tight_bytes {
+                tight[i] = source.data[src_offset + i]
+                i += 1u64
+            }
+            let aligned: Vec<u8> = Vec.filled<u8>(total, 0u8)
+            let copied = gpu.copy_rows(mut aligned, layout.aligned_bpr(), tight, layout.tight_bpr(), layout.tight_bpr(), layout.height())
+            if !copied {
+                fail GpuError.InvalidCommand { reason: "texture-to-buffer row copy failed" }
+            }
+            let dst_data = dest.data.clone()
+            let j: u64 = 0u64
+            while j < total {
+                dst_data[dst_offset + j] = aligned[j]
+                j += 1u64
+            }
+            let src_updated = SimGpuResource {
+                kind: source.kind,
+                generation: source.generation,
+                state: .CopySrc,
+                buffer: source.buffer.clone(),
+                texture: source.texture.clone(),
+                sampler: source.sampler.clone(),
+                byte_size: source.byte_size,
+                data: source.data,
+            }
+            let dst_updated = SimGpuResource {
+                kind: dest.kind,
+                generation: dest.generation,
+                state: .CopyDst,
+                buffer: dest.buffer.clone(),
+                texture: dest.texture.clone(),
+                sampler: dest.sampler.clone(),
+                byte_size: dest.byte_size,
+                data: dst_data,
+            }
+            sim_shadow_put(mut shadow, src.slot, src_updated)
+            sim_shadow_put(mut shadow, dst.slot, dst_updated)
+        },
+    }
+    ()
+}
+
+// ---------------------------------------------------------------------------
+// Service layer
+// ---------------------------------------------------------------------------
+
+pub layer GpuDevice.Sim: GpuDevice {
+    let state: std.sync.Mutex<SimGpuState> = std.sync.Mutex.new(SimGpuState.new())
+
+    fn device_state() -> GpuDeviceState {
+        state.with { s => s.device_state() }
+    }
+    fn device_lost() -> bool {
+        state.with { s => s.device_lost() }
+    }
+    fn device_generation() -> u64 {
+        state.with { s => s.device_generation() }
+    }
+    fn profile() -> GpuDeviceProfile {
+        state.with { s => s.profile() }
+    }
+    fn create_buffer(desc: GpuBufferDescriptor) -> GpuResourceHandle fails { GpuError } {
+        state.with_try(|mut s: SimGpuState| -> GpuResourceHandle { s.create_buffer(desc)? })
+    }
+    fn create_texture(desc: GpuTextureDescriptor) -> GpuResourceHandle fails { GpuError } {
+        state.with_try(|mut s: SimGpuState| -> GpuResourceHandle { s.create_texture(desc)? })
+    }
+    fn create_sampler(desc: GpuSamplerDescriptor) -> GpuResourceHandle fails { GpuError } {
+        state.with_try(|mut s: SimGpuState| -> GpuResourceHandle { s.create_sampler(desc)? })
+    }
+    fn destroy_resource(handle: GpuResourceHandle) -> () fails { GpuError } {
+        state.with_try(|mut s: SimGpuState| -> () { s.destroy_resource(handle)? })
+    }
+    fn transition_resource(handle: GpuResourceHandle, to_state: GpuResourceState) -> () fails { GpuError } {
+        state.with_try(|mut s: SimGpuState| -> () { s.transition_resource(handle, to_state)? })
+    }
+    fn upload_buffer(handle: GpuResourceHandle, offset: u64, bytes: [u8]) -> () fails { GpuError } {
+        state.with_try(|mut s: SimGpuState| -> () { s.upload_buffer(handle, offset, bytes)? })
+    }
+    fn read_buffer(handle: GpuResourceHandle, offset: u64, length: u64) -> Vec<u8> fails { GpuError } {
+        state.with_try(|mut s: SimGpuState| -> Vec<u8> { s.read_buffer(handle, offset, length)? })
+    }
+    fn upload_texture(handle: GpuResourceHandle, mip_level: u32, bytes: [u8]) -> () fails { GpuError } {
+        state.with_try(|mut s: SimGpuState| -> () { s.upload_texture(handle, mip_level, bytes)? })
+    }
+    fn read_texture(handle: GpuResourceHandle, mip_level: u32) -> Vec<u8> fails { GpuError } {
+        state.with_try(|mut s: SimGpuState| -> Vec<u8> { s.read_texture(handle, mip_level)? })
+    }
+    fn submit_passes(plan: GpuSubmitPlan) -> GpuFence fails { GpuError } {
+        state.with_try(|mut s: SimGpuState| -> GpuFence { s.submit_passes(plan)? })
+    }
+    fn poll_fence(fence: GpuFence) -> bool {
+        state.with { s => s.poll_fence(fence) }
+    }
+    fn fence_state(fence: GpuFence) -> GpuFenceState {
+        state.with { s => s.fence_state(fence) }
+    }
+    fn poll_fences() -> Vec<GpuFence> {
+        state.with { s => s.poll_fences() }
+    }
+    fn complete_fence(fence: GpuFence) -> bool {
+        state.with { mut s => s.complete_fence(fence) }
+    }
+    fn advance_fences(count: u64) -> u64 {
+        state.with { mut s => s.advance_fences(count) }
+    }
+    fn set_auto_complete(on: bool) -> () {
+        state.with { mut s => s.set_auto_complete(on) }
+    }
+    fn inject_submit_failures(count: u64) -> () {
+        state.with { mut s => s.inject_submit_failures(count) }
+    }
+    fn inject_upload_failures(count: u64) -> () {
+        state.with { mut s => s.inject_upload_failures(count) }
+    }
+    fn clear_faults() -> () {
+        state.with { mut s => s.clear_faults() }
+    }
+    fn inject_device_loss(reason: str) -> () fails { GpuError } {
+        state.with_try(|mut s: SimGpuState| -> () { s.inject_device_loss(reason)? })
+    }
+    fn begin_device_recovery() -> () fails { GpuError } {
+        state.with_try(|mut s: SimGpuState| -> () { s.begin_device_recovery()? })
+    }
+    fn finish_device_recovery(succeeds: bool) -> () fails { GpuError } {
+        state.with_try(|mut s: SimGpuState| -> () { s.finish_device_recovery(succeeds)? })
+    }
+    fn recover_device(succeeds: bool) -> bool {
+        state.with { mut s => s.recover_device(succeeds) }
+    }
+    fn configure_surface(width: u32, height: u32) -> u64 fails { GpuError } {
+        state.with_try(|mut s: SimGpuState| -> u64 { s.configure_surface(width, height)? })
+    }
+    fn reconfigure_surface(width: u32, height: u32) -> u64 fails { GpuError } {
+        state.with_try(|mut s: SimGpuState| -> u64 { s.configure_surface(width, height)? })
+    }
+    fn acquire_surface() -> GpuSwapchainAcquire fails { GpuError } {
+        state.with_try(|mut s: SimGpuState| -> GpuSwapchainAcquire { s.acquire_surface()? })
+    }
+    fn submit_surface(image: GpuSwapchainImage) -> GpuSwapchainSubmit fails { GpuError } {
+        state.with_try(|mut s: SimGpuState| -> GpuSwapchainSubmit { s.submit_surface(image)? })
+    }
+    fn present(image: GpuSwapchainImage) -> GpuSwapchainPresent fails { GpuError } {
+        state.with_try(|mut s: SimGpuState| -> GpuSwapchainPresent { s.present(image)? })
+    }
+    fn complete_surface_fence(fence: GpuSwapchainFence) -> GpuSwapchainFenceOutcome {
+        state.with { mut s => s.complete_surface_fence(fence) }
+    }
+    fn mark_surface_outdated(reason: GpuSurfaceAcquisition) -> () {
+        state.with { mut s => s.mark_surface_outdated(reason) }
+    }
+    fn stats() -> GpuDeviceStats {
+        state.with { s => s.stats() }
+    }
+}
+
+pub bundle SimGpu = { GpuDevice.Sim }
+
+/// Example `needs` helper: creates a buffer, uploads bytes, and returns a completed fence after
+/// advancing fences one step. Used by compositor/daemon integration layers.
+pub fn gpu_smoke_submit(desc: GpuBufferDescriptor, bytes: [u8]) -> GpuFence needs { GpuDevice } fails { GpuError } {
+    let handle = GpuDevice.create_buffer(desc)?
+    GpuDevice.upload_buffer(handle, 0u64, bytes)?
+    let fence = GpuDevice.submit_passes(GpuSubmitPlan.empty())?
+    let _ = GpuDevice.advance_fences(1u64)
+    fence
+}

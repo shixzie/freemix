@@ -1,0 +1,940 @@
+namespace freemix.titles
+
+/// Maximum characters in a team name or abbreviation.
+pub const MAX_SCOREBOARD_TEXT_CHARS: u64 = 64
+/// Maximum actions in one atomic scoreboard batch.
+pub const MAX_SCOREBOARD_ACTIONS: u64 = 64
+/// Largest score accepted before clamping/refusal.
+pub const MAX_SCOREBOARD_SCORE: u32 = 999
+/// Largest game clock value, in milliseconds (100 hours).
+pub const MAX_GAME_CLOCK_MS: u64 = MAX_CLOCK_MS
+/// Default shot clock duration.
+pub const DEFAULT_SHOT_CLOCK_MS: u64 = 24_000
+
+@derive(Copy, Eq, Hash, Ord, Show, std.Json)
+pub enum TeamSide { Home, Away }
+
+@derive(Eq, Show, std.Json)
+pub struct TeamState {
+    pub name: str
+    pub abbreviation: str
+    pub score: u32
+}
+
+pub fn TeamState.new(name: str, abbreviation: str) -> TeamState {
+    TeamState { name: name.clone(), abbreviation: abbreviation.clone(), score: 0 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PeriodKind { Quarter, Half, Period, Inning }
+
+pub fn PeriodKind.label(kind: PeriodKind, period: u16) -> str {
+    match kind {
+        .Quarter => "Q${period}"
+        .Half => "H${period}"
+        .Period => "P${period}"
+        .Inning => "Inning ${period}"
+    }
+}
+
+/// When a scoreboard clock stops on a scoring or period action.
+@derive(Copy, Eq, Show, std.Json)
+pub struct StoppageRules {
+    pub stop_clock_on_score: bool
+    pub stop_clock_on_period_change: bool
+    pub stop_shot_clock_on_score: bool
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ScoreboardPreset { Basketball, AmericanFootball, IceHockey, Soccer }
+
+pub const SCOREBOARD_PRESETS: [ScoreboardPreset; 4] = [
+    ScoreboardPreset.Basketball,
+    ScoreboardPreset.AmericanFootball,
+    ScoreboardPreset.IceHockey,
+    ScoreboardPreset.Soccer,
+]
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ScoreboardRules {
+    pub max_score: u32
+    pub max_period: u16
+    pub shot_clock_ms: Option<u64>
+    pub period_kind: PeriodKind
+    pub period_length_ms: u64
+    pub stoppage: StoppageRules
+}
+
+pub fn ScoreboardRules.standard() -> ScoreboardRules {
+    ScoreboardRules {
+        max_score: 199,
+        max_period: 4,
+        shot_clock_ms: .Some(DEFAULT_SHOT_CLOCK_MS),
+        period_kind: .Quarter,
+        period_length_ms: 10 * 60 * 1_000,
+        stoppage: StoppageRules {
+            stop_clock_on_score: false,
+            stop_clock_on_period_change: true,
+            stop_shot_clock_on_score: true,
+        },
+    }
+}
+
+pub fn ScoreboardPreset.rules(preset: ScoreboardPreset) -> ScoreboardRules {
+    match preset {
+        .Basketball => ScoreboardRules {
+            max_score: 199,
+            max_period: 4,
+            shot_clock_ms: .Some(24_000),
+            period_kind: .Quarter,
+            period_length_ms: 10 * 60 * 1_000,
+            stoppage: StoppageRules {
+                stop_clock_on_score: false,
+                stop_clock_on_period_change: true,
+                stop_shot_clock_on_score: true,
+            },
+        }
+        .AmericanFootball => ScoreboardRules {
+            max_score: 199,
+            max_period: 4,
+            shot_clock_ms: .Some(40_000),
+            period_kind: .Quarter,
+            period_length_ms: 15 * 60 * 1_000,
+            stoppage: StoppageRules {
+                stop_clock_on_score: true,
+                stop_clock_on_period_change: true,
+                stop_shot_clock_on_score: true,
+            },
+        }
+        .IceHockey => ScoreboardRules {
+            max_score: 99,
+            max_period: 3,
+            shot_clock_ms: .Some(30_000),
+            period_kind: .Period,
+            period_length_ms: 20 * 60 * 1_000,
+            stoppage: StoppageRules {
+                stop_clock_on_score: true,
+                stop_clock_on_period_change: true,
+                stop_shot_clock_on_score: true,
+            },
+        }
+        .Soccer => ScoreboardRules {
+            max_score: 99,
+            max_period: 2,
+            shot_clock_ms: .None,
+            period_kind: .Half,
+            period_length_ms: 45 * 60 * 1_000,
+            stoppage: StoppageRules {
+                stop_clock_on_score: false,
+                stop_clock_on_period_change: true,
+                stop_shot_clock_on_score: false,
+            },
+        }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct GameClockConfig {
+    pub direction: ClockDirection
+    pub format: ClockFormat
+    pub frame_rate: freemix.types.FrameRate
+    pub initial_ms: u64
+    pub limit_ms: Option<u64>
+}
+
+pub fn ScoreboardPreset.clock(preset: ScoreboardPreset, frame_rate: freemix.types.FrameRate) -> GameClockConfig {
+    let rules = preset.rules()
+    let direction: ClockDirection = match preset {
+        .Basketball | .AmericanFootball | .IceHockey => .CountDown
+        .Soccer => .CountUp
+    }
+    let initial_ms: u64 = match preset {
+        .Basketball | .AmericanFootball | .IceHockey => rules.period_length_ms
+        .Soccer => 0
+    }
+    let limit_ms: Option<u64> = match preset {
+        .Basketball | .AmericanFootball | .IceHockey => .None
+        .Soccer => .Some(rules.period_length_ms)
+    }
+    GameClockConfig {
+        direction,
+        format: .MinutesSeconds,
+        frame_rate,
+        initial_ms,
+        limit_ms,
+    }
+}
+
+fn check_clock_ms(value_ms: u64) -> () fails { ScoreboardError } {
+    if value_ms > MAX_GAME_CLOCK_MS {
+        fail ScoreboardError.ClockOutOfRange { value_ms, maximum: MAX_GAME_CLOCK_MS }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct GameClockSnapshot {
+    pub config: GameClockConfig
+    pub base_ms: u64
+    pub accumulated_frames: u64
+    pub running_since: Option<u64>
+    pub expired_at: Option<u64>
+    pub expiry_pending: bool
+}
+
+/// A frame-driven game clock. Running time accumulates in whole engine frames
+/// and converts with `elapsed_ms = floor(frames * 1000 * rate_den / rate_num)`,
+/// so start/stop cycles never drift. A countdown expires at zero; a count-up
+/// with a limit expires at that limit. Expiry stops the clock at the exact
+/// first frame crossing the target and raises one event.
+@derive(Copy, Eq, Show, std.Json)
+pub struct GameClock {
+    pub config: GameClockConfig
+    pub base_ms: u64
+    pub accumulated_frames: u64
+    pub running_since: Option<u64>
+    pub expired_at: Option<u64>
+    pub expiry_pending: bool
+}
+
+pub fn GameClock.new(config: GameClockConfig) -> GameClock fails { ScoreboardError } {
+    check_clock_ms(config.initial_ms)?
+    match config.limit_ms {
+        .Some(limit) => check_clock_ms(limit)?
+        .None => {}
+    }
+    GameClock {
+        config,
+        base_ms: config.initial_ms,
+        accumulated_frames: 0,
+        running_since: .None,
+        expired_at: .None,
+        expiry_pending: false,
+    }
+}
+
+pub fn GameClock.is_running(g: GameClock) -> bool {
+    g.running_since.is_some()
+}
+
+fn clock_elapsed_frames(g: GameClock, frame: u64) -> u64 {
+    let running = match g.running_since {
+        .Some(since) => frame.saturating_sub(since)
+        .None => 0
+    }
+    g.accumulated_frames.saturating_add(running)
+}
+
+fn clock_frames_to_ms(rate: freemix.types.FrameRate, frames: u64) -> u64 {
+    frames.saturating_mul(1000).saturating_mul(rate.den) / rate.num
+}
+
+fn clock_target_ms(g: GameClock) -> Option<u64> {
+    match g.config.direction {
+        .CountDown => .Some(g.base_ms)
+        .CountUp => match g.config.limit_ms {
+            .Some(limit) => .Some(limit.saturating_sub(g.base_ms))
+            .None => .None,
+        }
+    }
+}
+
+fn clock_target_frames(g: GameClock) -> Option<u64> {
+    match clock_target_ms(g) {
+        .Some(target) => {
+            let rate = g.config.frame_rate
+            let numerator = target.saturating_mul(rate.num)
+            let denom = 1000 * rate.den
+            let frames = (numerator + denom - 1) / denom
+            Option.Some(frames)
+        }
+        .None => .None
+    }
+}
+
+/// First frame at which a running clock reaches its target.
+pub fn GameClock.expiry_frame(g: GameClock) -> Option<u64> {
+    match g.running_since {
+        .None => .None
+        .Some(since) => match clock_target_frames(g) {
+            .None => .None
+            .Some(target_frames) => {
+                let remaining = target_frames.saturating_sub(g.accumulated_frames)
+                .Some(since.saturating_add(remaining))
+            }
+        }
+    }
+}
+
+/// Clock value at `frame`, in milliseconds.
+pub fn GameClock.value_ms(g: GameClock, frame: u64) -> u64 {
+    let rate = g.config.frame_rate
+    let elapsed = clock_frames_to_ms(rate, clock_elapsed_frames(g, frame))
+    match g.config.direction {
+        .CountDown => g.base_ms.saturating_sub(elapsed)
+        .CountUp => {
+            let value = g.base_ms.saturating_add(elapsed)
+            match g.config.limit_ms {
+                .Some(limit) => std.num.min(value, limit)
+                .None => value
+            }
+        }
+    }
+}
+
+/// Display text at `frame` in the configured format.
+pub fn GameClock.display(g: GameClock, frame: u64) -> str {
+    format_clock_ms(g.value_ms(frame), g.config.format, g.config.direction)
+}
+
+pub fn GameClock.settle(mut g: GameClock, frame: u64) {
+    match g.expiry_frame() {
+        .None => {}
+        .Some(expiry) => {
+            if expiry > frame { return }
+            match g.running_since {
+                .Some(since) => {
+                    g.accumulated_frames = g.accumulated_frames.saturating_add(expiry.saturating_sub(since))
+                    g.running_since = .None
+                }
+                .None => {}
+            }
+            g.expired_at = .Some(expiry)
+            g.expiry_pending = true
+        }
+    }
+}
+
+pub fn GameClock.start(mut g: GameClock, frame: u64) -> () fails { ScoreboardError } {
+    if g.running_since.is_some() { return }
+    if g.expired_at.is_some() { fail ScoreboardError.ClockExpired }
+    g.running_since = .Some(frame)
+    g.settle(frame)
+}
+
+pub fn GameClock.stop(mut g: GameClock, frame: u64) {
+    match g.running_since {
+        .Some(since) => {
+            g.accumulated_frames = g.accumulated_frames.saturating_add(frame.saturating_sub(since))
+            g.running_since = .None
+        }
+        .None => {}
+    }
+}
+
+pub fn GameClock.set(mut g: GameClock, frame: u64, value_ms: u64) -> () fails { ScoreboardError } {
+    check_clock_ms(value_ms)?
+    g.base_ms = value_ms
+    g.accumulated_frames = 0
+    g.expired_at = .None
+    g.expiry_pending = false
+    if g.running_since.is_some() {
+        g.running_since = .Some(frame)
+        g.settle(frame)
+    }
+}
+
+pub fn GameClock.set_format(mut g: GameClock, format: ClockFormat) {
+    g.config.format = format
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ScoreboardAction {
+    AdjustScore { side: TeamSide, delta: i64 }
+    SetScore { side: TeamSide, score: u32 }
+    ResetScores
+    SetTeamName { side: TeamSide, name: str }
+    SetAbbreviation { side: TeamSide, abbreviation: str }
+    AdjustPeriod { delta: i32 }
+    SetPeriod { period: u16 }
+    NextPeriod
+    StartClock
+    StopClock
+    SetClock { value_ms: u64 }
+    ResetClock
+    StartShotClock
+    StopShotClock
+    SetShotClock { value_ms: u64 }
+    ResetShotClock
+    SetShotClockDuration { value_ms: u64 }
+    SetClockFormat { format: ClockFormat }
+    SetShotClockFormat { format: ClockFormat }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ScoreboardEvent {
+    ClockExpired { frame: u64 }
+    ShotClockExpired { frame: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScoreboardOutcome {
+    pub revision: u64
+    pub saturated: Vec<u64>
+    pub events: Vec<ScoreboardEvent>
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ScoreboardError {
+    RevisionConflict { expected: u64, actual: u64 }
+    RevisionExhausted
+    FrameRegressed { frame: u64, last_frame: u64 }
+    TooManyActions { count: u64, maximum: u64 }
+    InvalidRules
+    ScoreOutOfRange { side: TeamSide, score: u32, maximum: u32 }
+    PeriodOutOfRange { period: u16, maximum: u16 }
+    TextTooLong { maximum: u64 }
+    ControlCharacter
+    ClockOutOfRange { value_ms: u64, maximum: u64 }
+    ClockExpired
+    NoShotClock
+    ClockSnapshotRunningAfterLastFrame { running_since: u64, last_frame: u64 }
+}
+
+fn check_text(text: str) -> () fails { ScoreboardError } {
+    if char_count(text) > MAX_SCOREBOARD_TEXT_CHARS {
+        fail ScoreboardError.TextTooLong { maximum: MAX_SCOREBOARD_TEXT_CHARS }
+    }
+    for c: u32 in text.chars() {
+        if c < 32 || c == 127 { fail ScoreboardError.ControlCharacter }
+    }
+}
+
+fn check_team(side: TeamSide, team: TeamState, rules: ScoreboardRules) -> () fails { ScoreboardError } {
+    check_text(team.name)?
+    check_text(team.abbreviation)?
+    if team.score > rules.max_score {
+        fail ScoreboardError.ScoreOutOfRange { side, score: team.score, maximum: rules.max_score }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScoreboardSnapshot {
+    pub rules: ScoreboardRules
+    pub home: TeamState
+    pub away: TeamState
+    pub period: u16
+    pub clock: GameClockSnapshot
+    pub shot_clock: Option<GameClockSnapshot>
+    pub revision: u64
+    pub last_frame: u64
+}
+
+/// Typed scoreboard with two teams, a period, a frame-driven game clock, and
+/// an optional shot clock.
+@derive(Eq, Show, std.Json)
+pub struct Scoreboard {
+    pub home: TeamState
+    pub away: TeamState
+    pub period: u16
+    pub clock: GameClock
+    pub shot_clock: Option<GameClock>
+    pub rules: ScoreboardRules
+    pub revision: u64
+    pub last_frame: u64
+}
+
+pub fn Scoreboard.new(
+    home: TeamState,
+    away: TeamState,
+    rules: ScoreboardRules,
+    clock_config: GameClockConfig,
+) -> Scoreboard fails { ScoreboardError } {
+    if rules.max_period == 0 { fail ScoreboardError.InvalidRules }
+    check_clock_ms(rules.period_length_ms)?
+    check_team(.Home, home.clone(), rules)?
+    check_team(.Away, away.clone(), rules)?
+    let clock = GameClock.new(clock_config)?
+    let shot_clock = match rules.shot_clock_ms {
+        .Some(initial_ms) => {
+            let shot_config = GameClockConfig {
+                direction: .CountDown,
+                format: .MinutesSeconds,
+                frame_rate: clock_config.frame_rate,
+                initial_ms,
+                limit_ms: .None,
+            }
+            Option.Some(GameClock.new(shot_config)?)
+        }
+        .None => Option<GameClock>.None
+    }
+    Scoreboard {
+        home: home.clone(),
+        away: away.clone(),
+        period: 1,
+        clock,
+        shot_clock,
+        rules,
+        revision: 0,
+        last_frame: 0,
+    }
+}
+
+pub fn ScoreboardPreset.board(
+    preset: ScoreboardPreset,
+    home: TeamState,
+    away: TeamState,
+    frame_rate: freemix.types.FrameRate,
+) -> Scoreboard fails { ScoreboardError } {
+    Scoreboard.new(home, away, preset.rules(), preset.clock(frame_rate))?
+}
+
+pub fn Scoreboard.team(b: Scoreboard, side: TeamSide) -> TeamState {
+    match side {
+        .Home => b.home.clone()
+        .Away => b.away.clone()
+    }
+}
+
+pub fn Scoreboard.home_score(b: Scoreboard) -> u32 { b.home.score }
+pub fn Scoreboard.away_score(b: Scoreboard) -> u32 { b.away.score }
+pub fn Scoreboard.period(b: Scoreboard) -> u16 { b.period }
+pub fn Scoreboard.clock_display(b: Scoreboard, frame: u64) -> str { b.clock.display(frame) }
+
+pub fn Scoreboard.shot_clock_display(b: Scoreboard, frame: u64) -> Option<str> {
+    match b.shot_clock {
+        .Some(clock) => .Some(clock.display(frame))
+        .None => .None
+    }
+}
+
+pub fn Scoreboard.period_display(b: Scoreboard) -> str {
+    b.rules.period_kind.label(b.period)
+}
+
+pub fn GameClock.snapshot(g: GameClock) -> GameClockSnapshot {
+    GameClockSnapshot {
+        config: g.config,
+        base_ms: g.base_ms,
+        accumulated_frames: g.accumulated_frames,
+        running_since: g.running_since,
+        expired_at: g.expired_at,
+        expiry_pending: g.expiry_pending,
+    }
+}
+
+pub fn GameClock.from_snapshot(
+    snapshot: GameClockSnapshot,
+    last_frame: u64,
+) -> GameClock fails { ScoreboardError } {
+    check_clock_ms(snapshot.base_ms)?
+    check_clock_ms(snapshot.config.initial_ms)?
+    match snapshot.config.limit_ms {
+        .Some(limit) => check_clock_ms(limit)?
+        .None => {}
+    }
+    match snapshot.running_since {
+        .Some(since) => {
+            if since > last_frame {
+                fail ScoreboardError.ClockSnapshotRunningAfterLastFrame {
+                    running_since: since,
+                    last_frame,
+                }
+            }
+        }
+        .None => {}
+    }
+    GameClock {
+        config: snapshot.config,
+        base_ms: snapshot.base_ms,
+        accumulated_frames: snapshot.accumulated_frames,
+        running_since: snapshot.running_since,
+        expired_at: snapshot.expired_at,
+        expiry_pending: snapshot.expiry_pending,
+    }
+}
+
+pub fn Scoreboard.snapshot(b: Scoreboard) -> ScoreboardSnapshot {
+    let shot: Option<GameClockSnapshot> = match b.shot_clock {
+        .Some(clock) => .Some(clock.snapshot())
+        .None => .None
+    }
+    ScoreboardSnapshot {
+        rules: b.rules,
+        home: b.home.clone(),
+        away: b.away.clone(),
+        period: b.period,
+        clock: b.clock.snapshot(),
+        shot_clock: shot,
+        revision: b.revision,
+        last_frame: b.last_frame,
+    }
+}
+
+pub fn Scoreboard.restore(snapshot: ScoreboardSnapshot) -> Scoreboard fails { ScoreboardError } {
+    let board = Scoreboard.new(snapshot.home.clone(), snapshot.away.clone(), snapshot.rules, snapshot.clock.config)?
+    if snapshot.period == 0 || snapshot.period > snapshot.rules.max_period {
+        fail ScoreboardError.PeriodOutOfRange { period: snapshot.period, maximum: snapshot.rules.max_period }
+    }
+    let clock = GameClock.from_snapshot(snapshot.clock, snapshot.last_frame)?
+    let shot: Option<GameClock> = match snapshot.shot_clock {
+        .Some(s) => Option.Some(GameClock.from_snapshot(s, snapshot.last_frame)?)
+        .None => Option<GameClock>.None
+    }
+    if shot.is_some() != snapshot.rules.shot_clock_ms.is_some() {
+        fail ScoreboardError.InvalidRules
+    }
+    Scoreboard {
+        rules: snapshot.rules,
+        home: snapshot.home.clone(),
+        away: snapshot.away.clone(),
+        period: snapshot.period,
+        clock,
+        shot_clock: shot,
+        revision: snapshot.revision,
+        last_frame: snapshot.last_frame,
+    }
+}
+
+fn check_frame(b: Scoreboard, frame: u64) -> () fails { ScoreboardError } {
+    if frame < b.last_frame {
+        fail ScoreboardError.FrameRegressed { frame, last_frame: b.last_frame }
+    }
+}
+
+fn Scoreboard.take_events(mut b: Scoreboard) -> Vec<ScoreboardEvent> {
+    let events: Vec<ScoreboardEvent> = []
+    if b.clock.expiry_pending {
+        b.clock.expiry_pending = false
+        match b.clock.expired_at {
+            .Some(frame) => events.push(ScoreboardEvent.ClockExpired { frame })
+            .None => {}
+        }
+    }
+    match b.shot_clock {
+        .Some(shot_in) => {
+                let shot = shot_in
+            if shot.expiry_pending {
+                shot.expiry_pending = false
+                match shot.expired_at {
+                    .Some(frame) => events.push(ScoreboardEvent.ShotClockExpired { frame })
+                    .None => {}
+                }
+                b.shot_clock = .Some(shot)
+            }
+        }
+        .None => {}
+    }
+    events
+}
+
+/// Advances to `frame` without operator actions, settling clock expiry.
+pub fn Scoreboard.advance(mut b: Scoreboard, frame: u64) -> Vec<ScoreboardEvent> fails { ScoreboardError } {
+    check_frame(b, frame)?
+    b.clock.settle(frame)
+    match b.shot_clock {
+        .Some(shot_in) => {
+                let shot = shot_in
+            shot.settle(frame)
+            b.shot_clock = .Some(shot)
+        }
+        .None => {}
+    }
+    b.last_frame = frame
+    b.take_events()
+}
+
+/// Applies one action to a candidate board; returns whether it saturated.
+fn Scoreboard.apply_one(mut b: Scoreboard, frame: u64, action: ScoreboardAction) -> bool fails { ScoreboardError } {
+    match action {
+        .AdjustScore { side, delta } => {
+            let current = match side {
+                .Home => b.home.score
+                .Away => b.away.score
+            }
+            let current_i = current.to_i64()
+            let max_i = b.rules.max_score.to_i64()
+            let saturated = false
+            let new_score: u32 = if delta > 0 {
+                if delta > max_i - current_i {
+                    saturated = true
+                    b.rules.max_score
+                } else {
+                    (current_i + delta).to_u32()
+                }
+            } else if delta < 0 - current_i {
+                saturated = true
+                0
+            } else {
+                (current_i + delta).to_u32()
+            }
+            match side {
+                .Home => b.home.score = new_score
+                .Away => b.away.score = new_score
+            }
+            if delta > 0 {
+                if b.rules.stoppage.stop_clock_on_score {
+                    b.clock.stop(frame)
+                }
+                if b.rules.stoppage.stop_shot_clock_on_score {
+                    match b.shot_clock {
+                        .Some(shot_in) => {
+                let shot = shot_in
+                            shot.stop(frame)
+                            b.shot_clock = .Some(shot)
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            saturated
+        }
+        .SetScore { side, score } => {
+            if score > b.rules.max_score {
+                fail ScoreboardError.ScoreOutOfRange { side, score, maximum: b.rules.max_score }
+            }
+            match side {
+                .Home => b.home.score = score
+                .Away => b.away.score = score
+            }
+            if b.rules.stoppage.stop_clock_on_score {
+                b.clock.stop(frame)
+            }
+            if b.rules.stoppage.stop_shot_clock_on_score {
+                match b.shot_clock {
+                    .Some(shot_in) => {
+                let shot = shot_in
+                        shot.stop(frame)
+                        b.shot_clock = .Some(shot)
+                    }
+                    .None => {}
+                }
+            }
+            false
+        }
+        .ResetScores => {
+            b.home.score = 0
+            b.away.score = 0
+            false
+        }
+        .SetTeamName { side, name } => {
+            check_text(name)?
+            match side {
+                .Home => b.home.name = name.clone()
+                .Away => b.away.name = name.clone()
+            }
+            false
+        }
+        .SetAbbreviation { side, abbreviation } => {
+            check_text(abbreviation)?
+            match side {
+                .Home => b.home.abbreviation = abbreviation.clone()
+                .Away => b.away.abbreviation = abbreviation.clone()
+            }
+            false
+        }
+        .AdjustPeriod { delta } => {
+            let wanted = b.period.to_i64() + delta.to_i64()
+            let clamped = std.num.clamp(wanted, 1, b.rules.max_period.to_i64())
+            let new_period = clamped.to_u16()
+            let changed = new_period != b.period
+            b.period = new_period
+            if changed && b.rules.stoppage.stop_clock_on_period_change {
+                b.clock.stop(frame)
+            }
+            clamped != wanted
+        }
+        .SetPeriod { period } => {
+            if period == 0 || period > b.rules.max_period {
+                fail ScoreboardError.PeriodOutOfRange { period, maximum: b.rules.max_period }
+            }
+            if period != b.period && b.rules.stoppage.stop_clock_on_period_change {
+                b.clock.stop(frame)
+            }
+            b.period = period
+            false
+        }
+        .NextPeriod => {
+            if b.period < b.rules.max_period {
+                b.period += 1
+                if b.rules.stoppage.stop_clock_on_period_change {
+                    b.clock.stop(frame)
+                }
+                false
+            } else {
+                true
+            }
+        }
+        .StartClock => {
+            b.clock.start(frame)?
+            false
+        }
+        .StopClock => {
+            b.clock.stop(frame)
+            false
+        }
+        .SetClock { value_ms } => {
+            b.clock.set(frame, value_ms)?
+            false
+        }
+        .ResetClock => {
+            b.clock.stop(frame)
+            b.clock.set(frame, b.clock.config.initial_ms)?
+            false
+        }
+        .StartShotClock => {
+            match b.shot_clock {
+                .Some(shot_in) => {
+                let shot = shot_in
+                    shot.start(frame)?
+                    b.shot_clock = .Some(shot)
+                }
+                .None => fail ScoreboardError.NoShotClock
+            }
+            false
+        }
+        .StopShotClock => {
+            match b.shot_clock {
+                .Some(shot_in) => {
+                let shot = shot_in
+                    shot.stop(frame)
+                    b.shot_clock = .Some(shot)
+                }
+                .None => fail ScoreboardError.NoShotClock
+            }
+            false
+        }
+        .SetShotClock { value_ms } => {
+            match b.shot_clock {
+                .Some(shot_in) => {
+                let shot = shot_in
+                    shot.set(frame, value_ms)?
+                    b.shot_clock = .Some(shot)
+                }
+                .None => fail ScoreboardError.NoShotClock
+            }
+            false
+        }
+        .ResetShotClock => {
+            match b.shot_clock {
+                .Some(shot_in) => {
+                let shot = shot_in
+                    shot.stop(frame)
+                    shot.set(frame, shot.config.initial_ms)?
+                    b.shot_clock = .Some(shot)
+                }
+                .None => fail ScoreboardError.NoShotClock
+            }
+            false
+        }
+        .SetShotClockDuration { value_ms } => {
+            check_clock_ms(value_ms)?
+            match b.shot_clock {
+                .None => fail ScoreboardError.NoShotClock
+                .Some(shot_in) => {
+                let shot = shot_in
+                    b.rules.shot_clock_ms = .Some(value_ms)
+                    let config = GameClockConfig {
+                        direction: .CountDown,
+                        format: shot.config.format,
+                        frame_rate: b.clock.config.frame_rate,
+                        initial_ms: value_ms,
+                        limit_ms: .None,
+                    }
+                    b.shot_clock = .Some(GameClock.new(config)?)
+                }
+            }
+            false
+        }
+        .SetClockFormat { format } => {
+            b.clock.set_format(format)
+            false
+        }
+        .SetShotClockFormat { format } => {
+            match b.shot_clock {
+                .Some(shot_in) => {
+                let shot = shot_in
+                    shot.set_format(format)
+                    b.shot_clock = .Some(shot)
+                }
+                .None => fail ScoreboardError.NoShotClock
+            }
+            false
+        }
+    }
+}
+
+/// Applies `actions` atomically at `frame`.
+pub fn Scoreboard.apply(
+    mut b: Scoreboard,
+    expected_revision: u64,
+    frame: u64,
+    actions: [ScoreboardAction],
+) -> ScoreboardOutcome fails { ScoreboardError } {
+    if expected_revision != b.revision {
+        fail ScoreboardError.RevisionConflict { expected: expected_revision, actual: b.revision }
+    }
+    check_frame(b, frame)?
+    if actions.len() > MAX_SCOREBOARD_ACTIONS {
+        fail ScoreboardError.TooManyActions { count: actions.len(), maximum: MAX_SCOREBOARD_ACTIONS }
+    }
+    let next = b.clone()
+    next.clock.settle(frame)
+    match next.shot_clock {
+        .Some(shot_in) => {
+                let shot = shot_in
+            shot.settle(frame)
+            next.shot_clock = .Some(shot)
+        }
+        .None => {}
+    }
+    next.last_frame = frame
+    let saturated: Vec<u64> = []
+    let index: u64 = 0
+    for action in actions {
+        let did_saturate = next.apply_one(frame, action.clone())?
+        if did_saturate {
+            saturated.push(index)
+        }
+        index += 1
+    }
+    if actions.len() > 0 {
+        if b.revision == U64_MAX { fail ScoreboardError.RevisionExhausted }
+        next.revision = b.revision + 1
+    }
+    b.home = next.home.clone()
+    b.away = next.away.clone()
+    b.period = next.period
+    b.clock = next.clock
+    b.shot_clock = next.shot_clock
+    b.rules = next.rules
+    b.revision = next.revision
+    b.last_frame = next.last_frame
+    let events = b.take_events()
+    ScoreboardOutcome { revision: b.revision, saturated, events }
+}
+
+/// Convenience: apply one action at the board's current revision.
+pub fn Scoreboard.apply_current(
+    mut b: Scoreboard,
+    frame: u64,
+    action: ScoreboardAction,
+) -> ScoreboardOutcome fails { ScoreboardError } {
+    let actions: Vec<ScoreboardAction> = [action.clone()]
+    let revision = b.revision
+    b.apply(revision, frame, actions.view_of())?
+}
+
+pub fn Scoreboard.add_score(
+    mut b: Scoreboard,
+    side: TeamSide,
+    delta: i64,
+    frame: u64,
+) -> ScoreboardOutcome fails { ScoreboardError } {
+    b.apply_current(frame, ScoreboardAction.AdjustScore { side, delta })?
+}
+
+pub fn Scoreboard.reset_clock(mut b: Scoreboard, frame: u64) -> ScoreboardOutcome fails { ScoreboardError } {
+    b.apply_current(frame, ScoreboardAction.ResetClock)?
+}
+
+pub fn Scoreboard.next_period(mut b: Scoreboard, frame: u64) -> ScoreboardOutcome fails { ScoreboardError } {
+    b.apply_current(frame, ScoreboardAction.NextPeriod)?
+}
+
+pub fn Scoreboard.start_clock(mut b: Scoreboard, frame: u64) -> ScoreboardOutcome fails { ScoreboardError } {
+    b.apply_current(frame, ScoreboardAction.StartClock)?
+}
+
+pub fn Scoreboard.stop_clock(mut b: Scoreboard, frame: u64) -> ScoreboardOutcome fails { ScoreboardError } {
+    b.apply_current(frame, ScoreboardAction.StopClock)?
+}

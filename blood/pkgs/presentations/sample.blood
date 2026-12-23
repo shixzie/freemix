@@ -1,0 +1,204 @@
+namespace freemix.presentations
+
+// Small, valid sample documents built in memory for tests, demos, and
+// diagnostics: a PDF of solid-colour pages and `.pptx` / `.odp` packages
+// with presenter notes, ported from `sample.rs`. Packages are written with
+// real deflate compression so the pure-Blood ZIP reader is exercised.
+
+@derive(Copy, Eq, Show)
+pub struct SolidPage {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: [u8; 3],
+}
+
+fn pad_num(n: u64, width: u64) -> str {
+    let digits: str = "${n}"
+    let out: str = ""
+    let i = digits.len()
+    while i < width {
+        out.push("0")
+        i += 1
+    }
+    out.push(digits)
+    return out
+}
+
+fn fixed4(channel: u8) -> str {
+    let scaled = channel.to_u64() * 10_000 / 255
+    let whole = scaled / 10_000
+    let frac = scaled % 10_000
+    return "${whole}.${pad_num(frac, 4)}"
+}
+
+fn pdf_escape(text: str) -> str {
+    let out: str = ""
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if b == '(' || b == ')' || b == '\\' { out.push("\\") }
+        out.push(std.text.from_scalar(b.to_u32()))
+    }
+    return out
+}
+
+// A PDF whose pages are each filled with one colour, with `title` in its
+// document information dictionary.
+pub fn solid_pages_pdf(title: Option<str>, pages: Vec<SolidPage>) -> Vec<u8> {
+    let objects: Vec<str> = []
+    let kids: str = ""
+    for i in 0..pages.len() {
+        if i > 0 { kids.push(" ") }
+        kids.push("${4 + i * 2} 0 R")
+    }
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>".clone())
+    objects.push("<< /Type /Pages /Kids [${kids}] /Count ${pages.len()} >>".clone())
+    let escaped_title = match title {
+        .Some(t) => pdf_escape(t)
+        .None => ""
+    }
+    objects.push("<< /Title (${escaped_title}) /Producer (FreeMix) >>".clone())
+    for i in 0..pages.len() {
+        let page = pages[i]
+        let content = "${fixed4(page.rgb[0])} ${fixed4(page.rgb[1])} ${fixed4(page.rgb[2])} rg 0 0 ${page.width} ${page.height} re f"
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${page.width} ${page.height}] /Contents ${5 + i * 2} 0 R /Resources << >> >>".clone())
+        objects.push("<< /Length ${content.len()} >>\nstream\n${content}\nendstream".clone())
+    }
+    let pdf: str = "%PDF-1.4\n"
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(pdf.len())
+        pdf.push("${i + 1} 0 obj\n")
+        pdf.push(objects[i])
+        pdf.push("\nendobj\n")
+    }
+    let xref = pdf.len()
+    pdf.push("xref\n0 ${objects.len() + 1}\n0000000000 65535 f \n")
+    for offset in offsets {
+        pdf.push("${pad_num(offset, 10)} 00000 n \n")
+    }
+    pdf.push("trailer\n<< /Size ${objects.len() + 1} /Root 1 0 R /Info 3 0 R >>\nstartxref\n${xref}\n%%EOF\n")
+    return std.bytes.of_str(pdf)
+}
+
+@derive(Eq, Show)
+pub struct SampleSlide {
+    pub notes: Option<str>
+    pub hidden: bool
+}
+
+pub fn xml_escape(text: str) -> str {
+    let out: str = ""
+    for i in 0..text.len() {
+        let b = std.text.byte(text, i)
+        if b == '&' {
+            out.push("&amp;")
+        } else if b == '<' {
+            out.push("&lt;")
+        } else if b == '>' {
+            out.push("&gt;")
+        } else if b == '"' {
+            out.push("&quot;")
+        } else {
+            out.push(std.text.from_scalar(b.to_u32()))
+        }
+    }
+    return out
+}
+
+pub fn zip_package(parts: Vec<(str, str)>) -> Vec<u8> {
+    return write_deflated_zip(parts)
+}
+
+// A minimal `.pptx` package: `slides` in order, each with optional notes,
+// and `title` in its core properties.
+pub fn pptx(title: Option<str>, slides: Vec<SampleSlide>) -> Vec<u8> {
+    let parts: Vec<(str, str)> = []
+    let ids: str = ""
+    let rels: str = ""
+    for i in 0..slides.len() {
+        let slide = slides[i]
+        let number = i + 1
+        ids.push("<p:sldId id=\"${255 + number}\" r:id=\"rId${number}\"/>")
+        rels.push("<Relationship Id=\"rId${number}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide${number}.xml\"/>")
+        let show = if slide.hidden { " show=\"0\"" } else { "" }
+        parts.push((
+            "ppt/slides/slide${number}.xml".clone(),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"${show}><p:cSld><p:spTree/></p:cSld></p:sld>".clone(),
+        ))
+        match slide.notes {
+            .Some(notes) => {
+                parts.push((
+                    "ppt/slides/_rels/slide${number}.xml.rels".clone(),
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide\" Target=\"../notesSlides/notesSlide${number}.xml\"/></Relationships>".clone(),
+                ))
+                let paragraphs: str = ""
+                for line in notes.lines() {
+                    paragraphs.push("<a:p><a:r><a:t>${xml_escape(line)}</a:t></a:r></a:p>")
+                }
+                parts.push((
+                    "ppt/notesSlides/notesSlide${number}.xml".clone(),
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?><p:notes xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Slide Image\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"sldImg\"/></p:nvPr></p:nvSpPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Notes\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:txBody>${paragraphs}</p:txBody></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"4\" name=\"Number\"/><p:cNvSpPr/><p:nvPr><p:ph type=\"sldNum\" idx=\"5\"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>${number}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>".clone(),
+                ))
+            }
+            .None => {}
+        }
+    }
+    parts.push((
+        "ppt/presentation.xml".clone(),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><p:sldIdLst>${ids}</p:sldIdLst><p:sldSz cx=\"9144000\" cy=\"6858000\"/></p:presentation>".clone(),
+    ))
+    parts.push((
+        "ppt/_rels/presentation.xml.rels".clone(),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">${rels}</Relationships>".clone(),
+    ))
+    match title {
+        .Some(t) => {
+            parts.push((
+                "docProps/core.xml".clone(),
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>${xml_escape(t)}</dc:title></cp:coreProperties>".clone(),
+            ))
+        }
+        .None => {}
+    }
+    parts.push((
+        "[Content_Types].xml".clone(),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>".clone(),
+    ))
+    return zip_package(parts)
+}
+
+// A minimal `.odp` package: one `draw:page` per slide with its notes.
+pub fn odp(title: Option<str>, slides: Vec<SampleSlide>) -> Vec<u8> {
+    let pages: str = ""
+    for i in 0..slides.len() {
+        let slide = slides[i]
+        let notes: str = ""
+        match slide.notes {
+            .Some(text) => {
+                let paragraphs: str = ""
+                for line in text.lines() {
+                    paragraphs.push("<text:p>${xml_escape(line)}</text:p>")
+                }
+                notes.push("<presentation:notes><draw:frame><draw:text-box>${paragraphs}</draw:text-box></draw:frame></presentation:notes>")
+            }
+            .None => {}
+        }
+        pages.push("<draw:page draw:name=\"page${i + 1}\"><draw:frame><draw:text-box><text:p>Slide body</text:p></draw:text-box></draw:frame>${notes}</draw:page>")
+    }
+    let parts: Vec<(str, str)> = []
+    parts.push(("mimetype".clone(), "application/vnd.oasis.opendocument.presentation".clone()))
+    parts.push((
+        "content.xml".clone(),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:presentation=\"urn:oasis:names:tc:opendocument:xmlns:presentation:1.0\"><office:body><office:presentation>${pages}</office:presentation></office:body></office:document-content>".clone(),
+    ))
+    match title {
+        .Some(t) => {
+            parts.push((
+                "meta.xml".clone(),
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><office:document-meta xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><office:meta><dc:title>${xml_escape(t)}</dc:title></office:meta></office:document-meta>".clone(),
+            ))
+        }
+        .None => {}
+    }
+    return zip_package(parts)
+}

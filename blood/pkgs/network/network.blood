@@ -1,0 +1,293 @@
+namespace freemix.network
+
+/// Maximum independently controlled destination slots.
+pub const NETWORK_MAX_DESTINATIONS: u8 = 5
+/// Longest credential lookup reference.
+pub const NETWORK_MAX_CREDENTIAL_REFERENCE_BYTES: u64 = 512
+/// Longest endpoint path.
+pub const NETWORK_MAX_PATH_BYTES: u64 = 2_048
+/// Longest local HLS directory: the whole `hls://<path>` destination fits 2048 bytes.
+pub const NETWORK_MAX_LOCAL_DIRECTORY_BYTES: u64 = 2_048 - 6
+
+@derive(Eq, Show)
+pub enum NetworkError {
+    InvalidDestinationId { value: u8 }
+    EmptyCredentialReference
+    CredentialReferenceTooLong
+    InvalidCredentialReference
+    InvalidHost
+    InvalidPort
+    InvalidPath
+    InvalidTlsServerName
+    TlsRequired
+    TlsNotSupported
+    BackupNotSupported
+    CredentialNotSupported
+    InvalidReconnectDelay
+    InvalidReconnectMultiplier
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct NetworkDestinationId { pub value: u8 }
+
+pub fn NetworkDestinationId.first() -> NetworkDestinationId {
+    NetworkDestinationId { value: 1 }
+}
+
+pub fn NetworkDestinationId.from_u8(value: u8) -> NetworkDestinationId fails { NetworkError } {
+    if value == 0 || value > NETWORK_MAX_DESTINATIONS {
+        fail NetworkError.InvalidDestinationId { value }
+    }
+    NetworkDestinationId { value }
+}
+
+pub fn NetworkDestinationId.get(id: NetworkDestinationId) -> u8 { id.value }
+
+fn ascii_control(byte: u8) -> bool {
+    byte < 0x20 || byte == 0x7f
+}
+
+fn text_has_control(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if ascii_control(std.text.byte(s, i)) { return true }
+        i += 1
+    }
+    false
+}
+
+fn text_is_ascii_printable_no_space(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        if b < 0x21 || b > 0x7e { return false }
+        i += 1
+    }
+    true
+}
+
+fn valid_local_directory(path: str) -> bool {
+    if !path.starts_with("/") || path.len() < 2 || path.len() > NETWORK_MAX_LOCAL_DIRECTORY_BYTES {
+        return false
+    }
+    if path.ends_with("/") || path.contains("//") || path.contains("%") || !text_is_ascii_printable_no_space(path) {
+        return false
+    }
+    let rest = path[1..].clone()
+    let segments = rest.split("/")
+    for segment in segments {
+        if segment == "." || segment == ".." { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum NetworkOutputProtocol { Rtmp, Rtmps, Srt, Hls, Omt, LiveLan }
+
+pub fn NetworkOutputProtocol.requires_tls(x: NetworkOutputProtocol) -> bool {
+    x is .Rtmps
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct NetworkCredentialReference { pub value: str }
+
+pub fn NetworkCredentialReference.new(value: str) -> NetworkCredentialReference fails { NetworkError } {
+    if value.is_empty() { fail NetworkError.EmptyCredentialReference }
+    if value.len() > NETWORK_MAX_CREDENTIAL_REFERENCE_BYTES {
+        fail NetworkError.CredentialReferenceTooLong
+    }
+    if value.trim() != value || text_has_control(value) {
+        fail NetworkError.InvalidCredentialReference
+    }
+    NetworkCredentialReference { value: value.clone() }
+}
+
+pub fn NetworkCredentialReference.as_str(x: NetworkCredentialReference) -> str { x.value.clone() }
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct NetworkEndpoint {
+    pub host: str
+    pub port: u16
+    pub path: str
+}
+
+pub fn NetworkEndpoint.new(host: str, port: u16, path: str) -> NetworkEndpoint fails { NetworkError } {
+    if host.is_empty()
+        || host.len() > 253
+        || host.trim() != host
+        || text_has_control(host)
+        || host.contains("/")
+    {
+        fail NetworkError.InvalidHost
+    }
+    if port == 0 { fail NetworkError.InvalidPort }
+    if path.is_empty()
+        || path.len() > NETWORK_MAX_PATH_BYTES
+        || !path.starts_with("/")
+        || text_has_control(path)
+    {
+        fail NetworkError.InvalidPath
+    }
+    NetworkEndpoint { host: host.clone(), port, path: path.clone() }
+}
+
+/// Creates the local-directory endpoint carried by HLS output.
+pub fn NetworkEndpoint.local_directory(path: str) -> NetworkEndpoint fails { NetworkError } {
+    if !valid_local_directory(path) { fail NetworkError.InvalidPath }
+    NetworkEndpoint { host: "localhost", port: 1, path: path.clone() }
+}
+
+pub fn NetworkEndpoint.host(x: NetworkEndpoint) -> str { x.host.clone() }
+pub fn NetworkEndpoint.port(x: NetworkEndpoint) -> u16 { x.port }
+pub fn NetworkEndpoint.path(x: NetworkEndpoint) -> str { x.path.clone() }
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum NetworkTlsMinimumVersion { Tls12, Tls13 }
+
+@derive(Eq, Hash, Show, std.Json)
+pub enum NetworkTlsVerification {
+    SystemRoots
+    PinnedCertificate { reference: NetworkCredentialReference }
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct NetworkTlsConfig {
+    pub server_name: Option<str>
+    pub minimum_version: NetworkTlsMinimumVersion
+    pub verification: NetworkTlsVerification
+    pub client_identity: Option<NetworkCredentialReference>
+}
+
+fn valid_tls_server_name(name: str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.trim() == name
+        && !name.contains("/")
+        && !text_has_control(name)
+}
+
+pub fn NetworkTlsConfig.new(
+    server_name: Option<str>,
+    minimum_version: NetworkTlsMinimumVersion,
+    verification: NetworkTlsVerification,
+    client_identity: Option<NetworkCredentialReference>,
+) -> NetworkTlsConfig fails { NetworkError } {
+    if server_name is .Some(name) {
+        if !valid_tls_server_name(name) { fail NetworkError.InvalidTlsServerName }
+    }
+    NetworkTlsConfig {
+        server_name: server_name.clone(),
+        minimum_version,
+        verification: verification.clone(),
+        client_identity: client_identity.clone(),
+    }
+}
+
+pub fn NetworkTlsConfig.system_roots(server_name: Option<str>) -> NetworkTlsConfig fails { NetworkError } {
+    NetworkTlsConfig.new(server_name, .Tls12, .SystemRoots, .None)?
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct NetworkReconnectPolicy {
+    pub initial_delay_ms: u64
+    pub maximum_delay_ms: u64
+    pub multiplier: u32
+    pub maximum_attempts: Option<u32>
+}
+
+pub fn NetworkReconnectPolicy.fallback() -> NetworkReconnectPolicy {
+    NetworkReconnectPolicy {
+        initial_delay_ms: 1_000,
+        maximum_delay_ms: 5_000,
+        multiplier: 2,
+        maximum_attempts: .Some(3),
+    }
+}
+
+pub fn NetworkReconnectPolicy.disabled() -> NetworkReconnectPolicy {
+    NetworkReconnectPolicy {
+        initial_delay_ms: 1,
+        maximum_delay_ms: 1,
+        multiplier: 2,
+        maximum_attempts: .Some(0),
+    }
+}
+
+pub fn NetworkReconnectPolicy.new(
+    initial_delay_ms: u64,
+    maximum_delay_ms: u64,
+    multiplier: u32,
+    maximum_attempts: Option<u32>,
+) -> NetworkReconnectPolicy fails { NetworkError } {
+    if initial_delay_ms == 0 || maximum_delay_ms < initial_delay_ms {
+        fail NetworkError.InvalidReconnectDelay
+    }
+    if multiplier < 2 { fail NetworkError.InvalidReconnectMultiplier }
+    NetworkReconnectPolicy {
+        initial_delay_ms,
+        maximum_delay_ms,
+        multiplier,
+        maximum_attempts,
+    }
+}
+
+pub fn NetworkReconnectPolicy.permits_attempt(x: NetworkReconnectPolicy, attempt: u32) -> bool {
+    match x.maximum_attempts {
+        .Some(maximum) => attempt <= maximum,
+        .None => true,
+    }
+}
+
+pub fn NetworkReconnectPolicy.delay_ms(x: NetworkReconnectPolicy, attempt: u32) -> u64 {
+    let exponent: u32 = if attempt == 0 { 0 } else { attempt - 1 }
+    let delay: u64 = x.initial_delay_ms
+    let i: u32 = 0
+    while i < exponent {
+        let scaled = delay.saturating_mul(x.multiplier.to_u64())
+        delay = std.num.min(scaled, x.maximum_delay_ms)
+        i += 1
+    }
+    delay
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NetworkDestinationConfig {
+    pub id: NetworkDestinationId
+    pub protocol: NetworkOutputProtocol
+    pub endpoint: NetworkEndpoint
+    pub backup_endpoint: Option<NetworkEndpoint>
+    pub tls: Option<NetworkTlsConfig>
+    pub credential: Option<NetworkCredentialReference>
+    pub queue_capacity: u64
+    pub reconnect: NetworkReconnectPolicy
+}
+
+pub fn NetworkDestinationConfig.new(
+    id: NetworkDestinationId,
+    protocol: NetworkOutputProtocol,
+    endpoint: NetworkEndpoint,
+    backup_endpoint: Option<NetworkEndpoint>,
+    tls: Option<NetworkTlsConfig>,
+    credential: Option<NetworkCredentialReference>,
+    queue_capacity: u64,
+    reconnect: NetworkReconnectPolicy,
+) -> NetworkDestinationConfig fails { NetworkError } {
+    if protocol.requires_tls() && tls is .None { fail NetworkError.TlsRequired }
+    if (protocol is .Rtmp || protocol is .Srt || protocol is .Hls || protocol is .Omt) && tls is .Some(_) {
+        fail NetworkError.TlsNotSupported
+    }
+    if protocol is .Hls || protocol is .Omt {
+        if backup_endpoint is .Some(_) { fail NetworkError.BackupNotSupported }
+        if credential is .Some(_) { fail NetworkError.CredentialNotSupported }
+    }
+    NetworkDestinationConfig {
+        id,
+        protocol,
+        endpoint: endpoint.clone(),
+        backup_endpoint: backup_endpoint.clone(),
+        tls: tls.clone(),
+        credential: credential.clone(),
+        queue_capacity,
+        reconnect,
+    }
+}

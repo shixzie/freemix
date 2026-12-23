@@ -1,0 +1,305 @@
+namespace freemix.color
+
+priv fn t_cube_rejects(source: str) -> bool {
+    try {
+        let _ = parse_cube(source)?
+        false
+    } catch {
+        _ => true
+    }
+}
+
+priv fn t_entries_near(a: color.Rgb, b: color.Rgb) -> bool {
+    (a.r - b.r).abs() < 1.0e-5 && (a.g - b.g).abs() < 1.0e-5 && (a.b - b.b).abs() < 1.0e-5
+}
+
+test "cube: strict parser reads BOM, CRLF, comments, and independent domains" {
+    let bom = std.text.from_utf8_slice([239u8, 187u8, 191u8])?
+    let lut = parse_cube("${bom}# File\r\nTITLE \"Film #2\" # title\nDOMAIN_MIN -1 0 -2\rLUT_1D_SIZE\t3\nDOMAIN_MAX 1 4 2\n \t-1 0 2\n0 2 0 # middle\n+1.0 4e0 -2.0")?
+    assert lut.title == "Film #2" && lut.size == 3 && lut.kind == LutKind.OneD
+    assert lut.domain_min == color.Rgb.new(-1.0, 0.0, -2.0)
+    assert lut.domain_max == color.Rgb.new(1.0, 4.0, 2.0)
+    assert lut.entries.len() == 3
+    assert lut.entries[0] == color.Rgb.new(-1.0, 0.0, 2.0)
+    assert lut.entries[1] == color.Rgb.new(0.0, 2.0, 0.0)
+    assert lut.entries[2] == color.Rgb.new(1.0, 4.0, -2.0)
+    let sampled = lut.sample(color.Rgb.new(-0.5, 3.0, 1.5), LutInterpolation.Trilinear)
+    assert t_entries_near(sampled, color.Rgb.new(-0.5, 3.0, -1.5))
+}
+
+test "cube: parser rejects malformed, out-of-range, and non-finite payloads" {
+    assert t_cube_rejects("")
+    assert t_cube_rejects("# only\n0 0 0")
+    assert t_cube_rejects("0 0 0")
+    assert t_cube_rejects("LUT_1D_SIZE 2\n0 0 0")
+    assert t_cube_rejects("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n2 2 2")
+    assert t_cube_rejects("LUT_1D_SIZE 2\n0 1")
+    assert t_cube_rejects("LUT_1D_SIZE 2\n0 nope 1")
+    assert t_cube_rejects("LUT_1D_SIZE 2\n0 NaN 0\n1 1 1")
+    assert t_cube_rejects("FOO 2")
+    assert t_cube_rejects("LUT_1D_SIZE 1")
+    assert t_cube_rejects("LUT_1D_SIZE 65537")
+    assert t_cube_rejects("LUT_3D_SIZE 66")
+    assert t_cube_rejects("LUT_3D_SIZE 2\nLUT_1D_SIZE 4")
+    assert t_cube_rejects("LUT_1D_SIZE 2\n0 0 0\n1 1 1\nTITLE \"late\"")
+    assert t_cube_rejects("LUT_1D_SIZE 2\n0 0 0\nDOMAIN_MIN 0 0 0")
+    assert t_cube_rejects("TITLE not quoted")
+    assert t_cube_rejects("TITLE \"open")
+    assert t_cube_rejects("TITLE \"closed\" extra")
+    assert t_cube_rejects("TITLE \"a\"\nTITLE \"b\"")
+    assert t_cube_rejects("DOMAIN_MIN 0 0 0\nDOMAIN_MIN 0 0 0")
+    assert t_cube_rejects("LUT_1D_SIZE 2\nDOMAIN_MIN -1 1 0\n0 0 0\n1 1 1")
+    assert t_cube_rejects("LUT_3D_SIZE 2")
+    let missing = try { let _ = parse_cube("")?; false } catch {
+        CubeError.MissingSize => true
+        _ => false
+    }
+    assert missing
+    let wrong_3d = try {
+        let _ = parse_3d("LUT_1D_SIZE 2\n0 0 0\n1 1 1", 2)?
+        false
+    } catch { _ => true }
+    assert wrong_3d
+    let bounded = try {
+        let _ = parse_3d("LUT_3D_SIZE 3", 2)?
+        false
+    } catch { _ => true }
+    assert bounded
+}
+
+test "cube: 1D known-value interpolation, domain clamping, and NaN handling" {
+    let entries: Vec<color.Rgb> = []
+    entries.push(color.Rgb.new(0.0, 0.0, 0.0))
+    entries.push(color.Rgb.new(2.0, 1.0, 0.5))
+    let lut = new_1d(move entries, color.Rgb.new(0.0, 0.0, 0.0), color.Rgb.new(1.0, 1.0, 1.0))?
+    let mid = lut.sample(color.Rgb.new(0.5, 0.5, 0.5), LutInterpolation.Tetrahedral)
+    assert t_entries_near(mid, color.Rgb.new(1.0, 0.5, 0.25))
+    let low = lut.sample(color.Rgb.new(-5.0, std.f32.NAN, -0.1), LutInterpolation.Trilinear)
+    assert low == color.Rgb.new(0.0, 0.0, 0.0)
+    let high = lut.sample(color.Rgb.new(5.0, std.f32.INFINITY, 2.0), LutInterpolation.Trilinear)
+    assert high == color.Rgb.new(2.0, 1.0, 0.5)
+    let entries2: Vec<color.Rgb> = []
+    entries2.push(color.Rgb.new(0.0, 0.0, 0.0))
+    entries2.push(color.Rgb.new(2.0, 1.0, 0.5))
+    let custom = new_1d(move entries2, color.Rgb.new(-1.0, -2.0, -3.0), color.Rgb.new(1.0, 2.0, 3.0))?
+    let center = custom.sample(color.Rgb.new(0.0, 0.0, 0.0), LutInterpolation.Trilinear)
+    assert t_entries_near(center, color.Rgb.new(1.0, 0.5, 0.25))
+}
+
+priv fn t_nonlinear_lut() -> CubeLut fails { CubeError } {
+    let entries: Vec<color.Rgb> = []
+    entries.push(color.Rgb.new(0.0, 0.0, 0.0))
+    entries.push(color.Rgb.new(0.0, 0.0, 0.0))
+    entries.push(color.Rgb.new(0.0, 0.0, 0.0))
+    entries.push(color.Rgb.new(1.0, 0.0, 0.0))
+    entries.push(color.Rgb.new(0.0, 0.0, 0.0))
+    entries.push(color.Rgb.new(0.0, 0.0, 1.0))
+    entries.push(color.Rgb.new(0.0, 1.0, 0.0))
+    entries.push(color.Rgb.new(1.0, 1.0, 1.0))
+    let lut = new_3d(2, move entries, color.Rgb.new(0.0, 0.0, 0.0), color.Rgb.new(1.0, 1.0, 1.0))?
+    let titled = lut
+    titled.title = "Nonlinear"
+    titled
+}
+
+test "cube: trilinear and tetrahedral interpolate nonlinear corners and match color.CubeLut" {
+    let lut = t_nonlinear_lut()?
+    let text = serialize_cube(lut)?
+    let external = color.CubeLut.parse(text)?
+    for i in 0..125 {
+        let r = (i % 5).to_f32() / 4.0
+        let g = (i / 5 % 5).to_f32() / 4.0
+        let b = (i / 25).to_f32() / 4.0
+        let input = color.Rgb.new(r, g, b)
+        let tri = lut.sample(input, LutInterpolation.Trilinear)
+        let tet = lut.sample(input, LutInterpolation.Tetrahedral)
+        assert t_entries_near(tri, color.Rgb.new(r * g, g * b, b * r))
+        assert t_entries_near(tet, color.Rgb.new(std.f32.min(r, g), std.f32.min(g, b), std.f32.min(b, r)))
+        let ext_tri = external.sample(input, color.Interpolation.Trilinear)
+        let ext_tet = external.sample(input, color.Interpolation.Tetrahedral)
+        assert t_entries_near(tri, ext_tri)
+        assert t_entries_near(tet, ext_tet)
+        let wrapped = sample_with_color_lut(text, input, color.Interpolation.Tetrahedral)?
+        assert t_entries_near(tet, wrapped)
+    }
+    let identity_entries: Vec<color.Rgb> = []
+    identity_entries.push(color.Rgb.new(0.0, 0.0, 0.0))
+    identity_entries.push(color.Rgb.new(1.0, 0.0, 0.0))
+    identity_entries.push(color.Rgb.new(0.0, 1.0, 0.0))
+    identity_entries.push(color.Rgb.new(1.0, 1.0, 0.0))
+    identity_entries.push(color.Rgb.new(0.0, 0.0, 1.0))
+    identity_entries.push(color.Rgb.new(1.0, 0.0, 1.0))
+    identity_entries.push(color.Rgb.new(0.0, 1.0, 1.0))
+    identity_entries.push(color.Rgb.new(1.0, 1.0, 1.0))
+    let cube = new_3d(2, move identity_entries, color.Rgb.new(0.0, 0.0, 0.0), color.Rgb.new(1.0, 1.0, 1.0))?
+    assert t_entries_near(cube.sample(color.Rgb.new(0.3, 0.6, 0.9), LutInterpolation.Trilinear), color.Rgb.new(0.3, 0.6, 0.9))
+    assert t_entries_near(cube.sample(color.Rgb.new(0.3, 0.6, 0.9), LutInterpolation.Tetrahedral), color.Rgb.new(0.3, 0.6, 0.9))
+    let clamped = cube.sample(color.Rgb.new(std.f32.NAN, -2.0, 3.0), LutInterpolation.Tetrahedral)
+    assert t_entries_near(clamped, color.Rgb.new(0.0, 0.0, 1.0))
+}
+
+test "cube: canonical serialization roundtrips title, domain, size, and samples" {
+    let entries: Vec<color.Rgb> = []
+    entries.push(color.Rgb.new(0.0, 0.0, 0.0))
+    entries.push(color.Rgb.new(0.5, 0.25, 0.75))
+    entries.push(color.Rgb.new(1.0, 1.0, 1.0))
+    let lut = new_1d(move entries, color.Rgb.new(-0.5, -0.25, 0.0), color.Rgb.new(0.5, 0.75, 1.5))?
+    lut.title = "Look #42"
+    let text = serialize_cube(lut)?
+    assert text.starts_with("TITLE \"Look #42\"\nLUT_1D_SIZE 3\nDOMAIN_MIN")
+    let back = parse_cube(text)?
+    assert back.title == lut.title && back.kind == lut.kind && back.size == lut.size
+    assert back.domain_min == lut.domain_min && back.domain_max == lut.domain_max
+    assert back.entries == lut.entries
+    assert serialize_cube(back)? == text
+    let default_lut = t_nonlinear_lut()?
+    let default_text = serialize_cube(default_lut)?
+    assert default_text.starts_with("TITLE \"Nonlinear\"\nLUT_3D_SIZE 2\n")
+    assert !default_text.contains("DOMAIN_MIN")
+    let default_back = parse_cube(default_text)?
+    assert default_back.title == "Nonlinear" && default_back.size == 2
+    let id_entries: Vec<color.Rgb> = []
+    id_entries.push(color.Rgb.new(0.0, 0.0, 0.0))
+    id_entries.push(color.Rgb.new(1.0, 0.0, 0.0))
+    id_entries.push(color.Rgb.new(0.0, 1.0, 0.0))
+    id_entries.push(color.Rgb.new(1.0, 1.0, 0.0))
+    id_entries.push(color.Rgb.new(0.0, 0.0, 1.0))
+    id_entries.push(color.Rgb.new(1.0, 0.0, 1.0))
+    id_entries.push(color.Rgb.new(0.0, 1.0, 1.0))
+    id_entries.push(color.Rgb.new(1.0, 1.0, 1.0))
+    let plain = new_3d(2, move id_entries, color.Rgb.new(0.0, 0.0, 0.0), color.Rgb.new(1.0, 1.0, 1.0))?
+    let plain_text = serialize_cube(plain)?
+    assert plain_text == "LUT_3D_SIZE 2\n0.0 0.0 0.0\n1.0 0.0 0.0\n0.0 1.0 0.0\n1.0 1.0 0.0\n0.0 0.0 1.0\n1.0 0.0 1.0\n0.0 1.0 1.0\n1.0 1.0 1.0\n"
+}
+
+test "property: parse(serialize(lut)) preserves random 1D and 3D LUTs" (seed: u64, mut t: std.Tape) {
+    let trials: u64 = 16
+    let trial: u64 = 0
+    while trial < trials {
+        let use_3d = t.bool()
+        let title_choice = t.pick(3)
+        let title = if title_choice == 0 { "" } else if title_choice == 1 { "Look One" } else { "Film #2" }
+        let min_r = -(t.uint_span(1, 500).to_f32()) / 100.0
+        let min_g = -(t.uint_span(1, 500).to_f32()) / 100.0
+        let min_b = -(t.uint_span(1, 500).to_f32()) / 100.0
+        let max_r = min_r + 0.5 + t.uint_span(1, 500).to_f32() / 100.0
+        let max_g = min_g + 0.5 + t.uint_span(1, 500).to_f32() / 100.0
+        let max_b = min_b + 0.5 + t.uint_span(1, 500).to_f32() / 100.0
+        let dmin = color.Rgb.new(min_r, min_g, min_b)
+        let dmax = color.Rgb.new(max_r, max_g, max_b)
+        let edge: u64 = if use_3d { 2 + t.uint_span(0, 2) } else { 0 }
+        let count: u64 = if use_3d { edge * edge * edge } else { 2 + t.uint_span(0, 6) }
+        let entries: Vec<color.Rgb> = Vec.with_capacity(count)
+        let i: u64 = 0
+        while i < count {
+            entries.push(color.Rgb.new(
+                t.int_span(-200, 300).to_f32() / 100.0,
+                t.int_span(-200, 300).to_f32() / 100.0,
+                t.int_span(-200, 300).to_f32() / 100.0,
+            ))
+            i += 1
+        }
+        let lut = if use_3d {
+            let built = new_3d(edge, move entries, dmin, dmax)?
+            built.title = title.clone()
+            built
+        } else {
+            let built = new_1d(move entries, dmin, dmax)?
+            built.title = title.clone()
+            built
+        }
+        let text = serialize_cube(lut)?
+        let back = parse_cube(text)?
+        assert back.title == lut.title
+        assert back.kind == lut.kind
+        assert back.size == lut.size
+        assert back.domain_min == lut.domain_min && back.domain_max == lut.domain_max
+        assert back.entries.len() == lut.entries.len()
+        let j: u64 = 0
+        while j < lut.entries.len() {
+            assert back.entries[j] == lut.entries[j]
+            j += 1
+        }
+        assert serialize_cube(back)? == text
+        trial += 1
+    }
+}
+
+test "cube chain: compose, bake, curve LUTs, and monotone curve LUT" {
+    let e1: Vec<color.Rgb> = []
+    e1.push(color.Rgb.new(0.0, 0.0, 0.0))
+    e1.push(color.Rgb.new(0.5, 0.5, 0.5))
+    let half = new_1d(move e1, color.Rgb.new(0.0, 0.0, 0.0), color.Rgb.new(1.0, 1.0, 1.0))?
+    let stages: Vec<CubeLut> = []
+    stages.push(half.clone())
+    stages.push(half.clone())
+    let chain = LutChain.new(move stages)
+    let chained = chain.sample(color.Rgb.new(1.0, 1.0, 1.0), LutInterpolation.Trilinear)
+    assert t_entries_near(chained, color.Rgb.new(0.25, 0.25, 0.25))
+    let baked = chain.bake(3, LutInterpolation.Trilinear)?
+    assert baked.size == 3 && baked.kind == LutKind.ThreeD
+    let baked_sample = baked.sample(color.Rgb.new(0.8, 0.8, 0.8), LutInterpolation.Trilinear)
+    assert t_entries_near(baked_sample, color.Rgb.new(0.2, 0.2, 0.2))
+    let composed = compose_luts(half.clone(), half.clone(), 3, LutInterpolation.Tetrahedral)?
+    assert composed.size == 3
+    let composed_sample = composed.sample(color.Rgb.new(0.6, 0.6, 0.6), LutInterpolation.Tetrahedral)
+    assert t_entries_near(composed_sample, color.Rgb.new(0.15, 0.15, 0.15))
+    let knots: [color.Knot; 3] = [
+        color.Knot { x: 0.0, y: 0.0 }
+        color.Knot { x: 0.5, y: 0.8 }
+        color.Knot { x: 1.0, y: 1.0 }
+    ]
+    let curve = color.Curve.new(knots)?
+    let curve_lut = curve_lut_1d(curve, 33, 0.0, 1.0)?
+    assert curve_lut.size == 33 && curve_lut.kind == LutKind.OneD
+    for x in [0.0f32, 0.1f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32] {
+        let expected = curve.sample(x)
+        let actual = curve_lut.sample(color.Rgb.new(x, x, x), LutInterpolation.Trilinear)
+        assert (actual.r - expected).abs() < 5.0e-3
+    }
+    let prev: f32 = -1.0
+    let idx: u64 = 0
+    while idx < curve_lut.entries.len() {
+        let e = curve_lut.entries[idx]
+        assert e.r >= prev - 1.0e-6
+        prev = e.r
+        idx += 1
+    }
+    let pts: [CurvePoint; 3] = [
+        CurvePoint.new(0, 0)
+        CurvePoint.new(5_000, 4_000)
+        CurvePoint.new(10_000, 10_000)
+    ]
+    let mono = match monotone_curve_lut(pts, 17) {
+        Option.Some(lut) => lut
+        Option.None => return
+    }
+    assert mono.size == 17
+    assert mono.entries[0].r == 0.0 && (mono.entries[16].r - 1.0).abs() < 1.0e-6
+    let mid = mono.sample(color.Rgb.new(0.5, 0.5, 0.5), LutInterpolation.Trilinear)
+    assert (mid.r - 0.4).abs() < 1.0e-4
+    let bad_pts: [CurvePoint; 2] = [CurvePoint.new(5_000, 0), CurvePoint.new(5_000, 1)]
+    assert monotone_curve_lut(bad_pts, 17) is .None
+    assert monotone_curve_lut(pts, 1) is .None
+}
+
+test "lut: validation rejects bad size, domain, and non-finite entries" {
+    let bad_size: Vec<color.Rgb> = []
+    bad_size.push(color.Rgb.new(0.0, 0.0, 0.0))
+    let too_few = try { let _ = new_1d(move bad_size, color.Rgb.new(0.0, 0.0, 0.0), color.Rgb.new(1.0, 1.0, 1.0))?; false } catch { _ => true }
+    assert too_few
+    let entries: Vec<color.Rgb> = []
+    entries.push(color.Rgb.new(0.0, 0.0, 0.0))
+    entries.push(color.Rgb.new(1.0, 1.0, 1.0))
+    let bad_domain = try { let _ = new_1d(move entries, color.Rgb.new(1.0, 0.0, 0.0), color.Rgb.new(1.0, 1.0, 1.0))?; false } catch { _ => true }
+    assert bad_domain
+    let entries_nan: Vec<color.Rgb> = []
+    entries_nan.push(color.Rgb.new(std.f32.NAN, 0.0, 0.0))
+    entries_nan.push(color.Rgb.new(1.0, 1.0, 1.0))
+    let nonfinite = try { let _ = new_1d(move entries_nan, color.Rgb.new(0.0, 0.0, 0.0), color.Rgb.new(1.0, 1.0, 1.0))?; false } catch { _ => true }
+    assert nonfinite
+    let entries_3d: Vec<color.Rgb> = []
+    entries_3d.push(color.Rgb.new(0.0, 0.0, 0.0))
+    let mismatch = try { let _ = new_3d(2, move entries_3d, color.Rgb.new(0.0, 0.0, 0.0), color.Rgb.new(1.0, 1.0, 1.0))?; false } catch { _ => true }
+    assert mismatch
+}

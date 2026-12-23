@@ -1,0 +1,51 @@
+namespace freemix_studio_main
+
+/// Process entrypoint for the native Studio operator console (pure Blood).
+/// Exit codes: 0 success/clean EOF, 1 runtime/refusal/verification failure,
+/// 2 usage error.
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = std.os.args()
+    let parsed = try parse_args(args)
+    match parsed {
+        .Err(error) => {
+            std.sys.Stdio.eprintln("error: ${error.message}")
+            std.sys.Stdio.eprintln("")
+            std.sys.Stdio.eprintln(help_text())
+            return 2u8
+        },
+        .Ok(command) => match command {
+            .Help => if studio_write_stdout("${help_text()}\n".clone()) { 0u8 } else { 1u8 },
+            .Version => if studio_write_stdout("${version_text()}\n".clone()) { 0u8 } else { 1u8 },
+            .Run(opts) => {
+                if opts.demo {
+                    let demo_token: str = match opts.token.clone() {
+                        .Some(value) => value.clone(),
+                        .None => "demo-token".clone(),
+                    }
+                    let outcome = provide { StudioHttp.Memory } {
+                        run_demo_session(demo_token)
+                    }
+                    if outcome.stdout.len > 0u64 {
+                        let _ = studio_write_stdout(outcome.stdout.clone())
+                    }
+                    if outcome.stderr.len > 0u64 {
+                        std.sys.Stdio.eprintln(outcome.stderr.clone())
+                    }
+                    outcome.exit_code
+                } else {
+                    let cfg: http.ClientFetchConfig = http.ClientFetchConfig {
+                        allow_http: true,
+                        allow_private_ips: true,
+                    }
+                    provide {
+                        http.DnsLookup,
+                        http.ClientFetch(cfg),
+                        StudioHttp.Live(opts.url.clone()),
+                    } {
+                        run_console_session(opts.clone())
+                    }
+                }
+            },
+        },
+    }
+}

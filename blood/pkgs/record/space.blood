@@ -1,0 +1,165 @@
+namespace freemix.record
+
+/// Thresholds on estimated remaining recording time (all durations in nanoseconds).
+@derive(Copy, Eq, Show, std.Json)
+pub struct SpaceThresholds {
+    pub warning_ns: u64 = 1_800_000_000_000
+    pub critical_ns: u64 = 300_000_000_000
+    pub reserve_bytes: u64 = 268_435_456
+    pub clear_margin_ns: u64 = 120_000_000_000
+}
+
+pub fn SpaceThresholds.standard() -> SpaceThresholds {
+    SpaceThresholds {
+        warning_ns: 1_800_000_000_000,
+        critical_ns: 300_000_000_000,
+        reserve_bytes: 268_435_456,
+        clear_margin_ns: 120_000_000_000,
+    }
+}
+
+pub fn SpaceThresholds.validate(t: SpaceThresholds) -> () fails { RecError } {
+    if t.critical_ns > t.warning_ns {
+        fail RecError.InvalidConfig { detail: "space critical threshold exceeds warning threshold" }
+    }
+}
+
+/// Severity of remaining recording space; ordered Normal < Warning < Critical < Exhausted.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum SpaceLevel {
+    Normal
+    Warning
+    Critical
+    Exhausted
+}
+
+/// Remaining-time estimate for one directory.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SpaceEstimate {
+    pub available_bytes: u64
+    pub usable_bytes: u64
+    pub bitrate_bits_per_second: u64
+    pub remaining_ns: Option<u64>
+    pub level: SpaceLevel
+}
+
+priv fn bits_to_nanos(bits: u64, bitrate: u64) -> u64 {
+    if bitrate == 0 { return std.u64.MAX }
+    let secs = bits / bitrate
+    let rem = bits % bitrate
+    let secs_ns = secs.saturating_mul(1_000_000_000)
+    let rem_ns: u64 = if rem == 0 {
+        0
+    } else if rem <= std.u64.MAX / 1_000_000_000 {
+        (rem * 1_000_000_000) / bitrate
+    } else {
+        let f = rem.to_f64() * 1_000_000_000.0 / bitrate.to_f64()
+        if f >= std.u64.MAX.to_f64() { std.u64.MAX } else { f.to_u64() }
+    }
+    secs_ns.saturating_add(rem_ns)
+}
+
+pub fn estimate_recording_space(available_bytes: u64, bitrate_bits_per_second: u64, thresholds: SpaceThresholds) -> SpaceEstimate {
+    let usable_bytes = available_bytes.saturating_sub(thresholds.reserve_bytes)
+    let remaining: Option<u64> = if bitrate_bits_per_second > 0 {
+        let bits = usable_bytes.saturating_mul(8)
+        .Some(bits_to_nanos(bits, bitrate_bits_per_second))
+    } else {
+        .None
+    }
+    let level = level_for(usable_bytes, remaining, thresholds, 0)
+    SpaceEstimate { available_bytes, usable_bytes, bitrate_bits_per_second, remaining_ns: remaining, level }
+}
+
+priv fn level_for(usable_bytes: u64, remaining: Option<u64>, thresholds: SpaceThresholds, margin_ns: u64) -> SpaceLevel {
+    if usable_bytes == 0 { return .Exhausted }
+    match remaining {
+        .Some(r) => {
+            if r <= thresholds.critical_ns.saturating_add(margin_ns) {
+                .Critical
+            } else if r <= thresholds.warning_ns.saturating_add(margin_ns) {
+                .Warning
+            } else {
+                .Normal
+            }
+        }
+        .None => .Normal,
+    }
+}
+
+/// Average bitrate of `bytes` written over `duration_ns`, or None for an empty span.
+pub fn observed_bitrate(bytes: u64, duration_ns: u64) -> Option<u64> {
+    if duration_ns == 0 { return .None }
+    let bits = bytes.saturating_mul(8)
+    if bits <= std.u64.MAX / 1_000_000_000 {
+        .Some((bits * 1_000_000_000) / duration_ns)
+    } else {
+        let f = bits.to_f64() * 1_000_000_000.0 / duration_ns.to_f64()
+        if f >= std.u64.MAX.to_f64() { .Some(std.u64.MAX) } else { .Some(f.to_u64()) }
+    }
+}
+
+/// A level change reported by [`SpaceMonitor`].
+@derive(Copy, Eq, Show, std.Json)
+pub struct SpaceTransition {
+    pub from: Option<SpaceLevel>
+    pub to: SpaceLevel
+    pub estimate: SpaceEstimate
+}
+
+/// Hysteretic level tracker over successive estimates.
+@derive(Copy, Eq, Show)
+pub struct SpaceMonitor {
+    pub thresholds: SpaceThresholds
+    pub level: Option<SpaceLevel>
+}
+
+pub fn SpaceMonitor.new(thresholds: SpaceThresholds) -> SpaceMonitor {
+    SpaceMonitor { thresholds, level: .None }
+}
+
+pub fn SpaceMonitor.observe(mut m: SpaceMonitor, available_bytes: u64, bitrate_bits_per_second: u64) -> Option<SpaceTransition> {
+    let estimate = estimate_recording_space(available_bytes, bitrate_bits_per_second, m.thresholds)
+    let next: SpaceLevel = match m.level {
+        .Some(current) if estimate.level < current => {
+            let clear = level_for(estimate.usable_bytes, estimate.remaining_ns, m.thresholds, m.thresholds.clear_margin_ns)
+            std.num.min(clear, current)
+        }
+        _ => estimate.level,
+    }
+    if m.level == .Some(next) {
+        return .None
+    }
+    let from = m.level
+    m.level = .Some(next)
+    .Some(SpaceTransition { from, to: next, estimate })
+}
+
+/// Minimum-free-space preflight decision for a set of candidate roots.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SpacePreflight {
+    pub root_index: u64
+    pub free_bytes: u64
+    pub usable_bytes: u64
+}
+
+/// Chooses the first root whose free space clears `min_free_bytes`; None when every root is low.
+pub fn preflight_roots(free: [u64], min_free_bytes: u64) -> Option<SpacePreflight> {
+    let i: u64 = 0
+    while i < free.len() {
+        if free[i] >= min_free_bytes {
+            return .Some(SpacePreflight {
+                root_index: i,
+                free_bytes: free[i],
+                usable_bytes: free[i].saturating_sub(min_free_bytes),
+            })
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Whether the given free space can accept a recording (at or above the reserve).
+pub fn space_accepts(free_bytes: u64, min_free_bytes: u64) -> bool {
+    free_bytes >= min_free_bytes
+}

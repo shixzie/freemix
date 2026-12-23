@@ -1,0 +1,334 @@
+namespace freemix.automation
+
+priv fn fb_input(v: u64) -> freemix.types.InputId {
+    freemix.types.InputId { value: v }
+}
+
+priv fn fb_ch(i: u8) -> MidiChannel {
+    MidiChannel { index: i }
+}
+
+priv fn fb_vec_is(got: Vec<u8>, want: [u8]) -> bool {
+    if got.len() != want.len() { return false }
+    let i: u64 = 0
+    while i < got.len() {
+        if got[i] != want[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn fb_midi_is(payload: FeedbackPayload, want: [u8]) -> bool {
+    match payload {
+        .Midi(bytes) => fb_vec_is(bytes, want)
+        .Osc(_) => false
+    }
+}
+
+priv fn fb_binding(id: str, device: str, source: FeedbackSource, target: FeedbackTarget) -> FeedbackBinding {
+    FeedbackBinding { id: id.clone(), device: device.clone(), source: source.clone(), target: target.clone() }
+}
+
+priv fn fb_tally_led(device: str) -> FeedbackBinding {
+    fb_binding(
+        "led"
+        device
+        .Activator(.Program(fb_input(1)))
+        .MidiNote { channel: fb_ch(0), note: 60, on_velocity: 127, off_velocity: 0 }
+    )
+}
+
+test "feedback note led dedup attach resync and detach" {
+    let r = FeedbackRouter.new()
+    r.add(fb_tally_led("dev"))?
+    r.attach("dev")
+    let tally = TallySnapshot.empty()
+    tally.program = .Some(fb_input(1))
+    r.observe_tally(tally.clone())?
+    assert r.pending() == 1
+    let msgs = r.drain(10)
+    assert msgs.len() == 1
+    assert msgs[0].device == "dev"
+    assert msgs[0].binding == "led"
+    assert fb_midi_is(msgs[0].payload.clone(), b"\x90\x3C\x7F")
+    assert r.pending() == 0
+    // Unchanged observation encodes identically and is not re-sent.
+    r.observe_tally(tally)?
+    assert r.pending() == 0
+    assert r.drain(10).len() == 0
+    // Off value sends the off velocity.
+    let off = TallySnapshot.empty()
+    off.program = .Some(fb_input(2))
+    r.observe_tally(off)?
+    let off_msgs = r.drain(10)
+    assert off_msgs.len() == 1
+    assert fb_midi_is(off_msgs[0].payload.clone(), b"\x90\x3C\x00")
+    // Forced resync re-sends even when the value is unchanged.
+    r.resync_device("dev")
+    assert r.pending() == 1
+    assert r.drain(1).len() == 1
+    // Re-attaching forces a full initial sync again.
+    r.detach("dev")
+    r.observe_tally(tally)?
+    assert r.pending() == 0
+    assert r.drain(10).len() == 0
+    r.attach("dev")
+    assert r.pending() == 1
+    let resend = r.drain(10)
+    assert resend.len() == 1
+    assert fb_midi_is(resend[0].payload.clone(), b"\x90\x3C\x7F")
+    // Removing stops emissions for the binding.
+    assert r.remove("led") is .Some(_)
+    assert r.pending() == 0
+    assert r.remove("led") is .None
+}
+
+test "feedback level 14-bit motor fader and acknowledge" {
+    let r = FeedbackRouter.new()
+    r.add(fb_binding(
+        "motor"
+        "dev"
+        .Level { key: "vol", minimum: 0.0, maximum: 1.0 }
+        .MidiCc14 { channel: fb_ch(0), controller: 7 }
+    ))?
+    r.attach("dev")
+    assert r.observe_level("vol", 0.5)? == 1
+    assert r.pending() == 1
+    let first = r.drain(10)
+    assert first.len() == 1
+    assert fb_midi_is(first[0].payload.clone(), b"\xB0\x07\x40\xB0\x27\x00")
+    r.acknowledge_level("motor", 0.5)?
+    r.observe_level("vol", 0.5)?
+    assert r.pending() == 0
+    r.observe_level("vol", 0.75)?
+    assert r.pending() == 1
+    let second = r.drain(10)
+    assert second.len() == 1
+    assert fb_midi_is(second[0].payload.clone(), b"\xB0\x07\x5F\xB0\x27\x7F")
+    // Clamping keeps out-of-range observations at the endpoint encoding.
+    r.observe_level("vol", 99.0)?
+    let clamped = r.drain(10)
+    assert clamped.len() == 1
+    assert fb_midi_is(clamped[0].payload.clone(), b"\xB0\x07\x7F\xB0\x27\x7F")
+    let nonfinite = try { let _ = r.observe_level("vol", std.f64.NAN)?; false }
+        catch { FeedbackError.NonFiniteValue => true, _ => false }
+    assert nonfinite
+    r.add(fb_binding(
+        "note"
+        "dev"
+        .Activator(.Recording)
+        .MidiNote { channel: fb_ch(1), note: 61, on_velocity: 127, off_velocity: 0 }
+    ))?
+    let ack_note = try { r.acknowledge_level("note", 0.5)?; false }
+        catch { FeedbackError.NotALevel { .. } => true, _ => false }
+    assert ack_note
+}
+
+test "feedback osc payload encoding and dedup" {
+    let r = FeedbackRouter.new()
+    r.add(fb_binding(
+        "osc-led"
+        "surface"
+        .Activator(.Recording)
+        .Osc { address: "/led", format: .Int { max: 100 } }
+    ))?
+    r.attach("surface")
+    let tally = TallySnapshot.empty()
+    tally.recording = true
+    r.observe_tally(tally)?
+    let msgs = r.drain(10)
+    assert msgs.len() == 1
+    match msgs[0].payload.clone() {
+        .Osc(bytes) => {
+            let packet = decode_osc_packet(bytes, OscLimits.standard())?
+            assert packet == OscPacket.Message(OscMessage.new("/led", [OscArg.Int(100)]))
+        }
+        .Midi(_) => assert false
+    }
+    let again = TallySnapshot.empty()
+    again.recording = true
+    r.observe_tally(again)?
+    assert r.pending() == 0
+    let off = TallySnapshot.empty()
+    r.observe_tally(off)?
+    let off_msgs = r.drain(10)
+    assert off_msgs.len() == 1
+    match off_msgs[0].payload.clone() {
+        .Osc(bytes) => {
+            let packet = decode_osc_packet(bytes, OscLimits.standard())?
+            assert packet == OscPacket.Message(OscMessage.new("/led", [OscArg.Int(0)]))
+        }
+        .Midi(_) => assert false
+    }
+}
+
+test "feedback pacing budget interval bytes and touch settle" {
+    // Per-device message budget defers the rest to the next tick.
+    let r = FeedbackRouter.new()
+    r.add(fb_tally_led("dev"))?
+    r.add(fb_binding(
+        "prev"
+        "dev"
+        .Activator(.Preview(fb_input(2)))
+        .MidiCc { channel: fb_ch(0), controller: 1, on_value: 127, off_value: 0 }
+    ))?
+    r.attach("dev")
+    let tally = TallySnapshot.empty()
+    tally.program = .Some(fb_input(1))
+    tally.preview = .Some(fb_input(2))
+    r.observe_tally(tally)?
+    let schedule = FeedbackSchedule {
+        per_device_budget: 1
+        min_interval_ms: 0
+        per_device_bytes_per_second: 0
+        settle_after_release_ms: 0
+    }
+    let first = r.drain_tick(0, schedule)
+    assert first.messages.len() == 1
+    assert first.deferred_budget == 1
+    let second = r.drain_tick(1, schedule)
+    assert second.messages.len() == 1
+    assert second.deferred_budget == 0
+    assert r.drain_tick(2, schedule).messages.len() == 0
+
+    // Minimum interval defers a changed value until the interval elapses.
+    let interval = FeedbackRouter.new()
+    interval.add(fb_binding(
+        "osc"
+        "surf"
+        .Level { key: "gain", minimum: 0.0, maximum: 1.0 }
+        .Osc { address: "/gain", format: .Float }
+    ))?
+    interval.attach("surf")
+    let interval_schedule = FeedbackSchedule {
+        per_device_budget: 4
+        min_interval_ms: 100
+        per_device_bytes_per_second: 0
+        settle_after_release_ms: 0
+    }
+    interval.observe_level("gain", 0.25)?
+    assert interval.drain_tick(0, interval_schedule).messages.len() == 1
+    interval.observe_level("gain", 0.5)?
+    let deferred = interval.drain_tick(50, interval_schedule)
+    assert deferred.messages.len() == 0
+    assert deferred.deferred_interval == 1
+    let sent = interval.drain_tick(100, interval_schedule)
+    assert sent.messages.len() == 1
+    assert sent.deferred_interval == 0
+
+    // Byte-rate limit defers messages that do not fit the current second.
+    let bytes_router = FeedbackRouter.new()
+    bytes_router.add(fb_tally_led("dev"))?
+    bytes_router.add(fb_binding(
+        "prev"
+        "dev"
+        .Activator(.Preview(fb_input(2)))
+        .MidiCc { channel: fb_ch(0), controller: 1, on_value: 127, off_value: 0 }
+    ))?
+    bytes_router.attach("dev")
+    bytes_router.observe_tally(tally)?
+    let byte_schedule = FeedbackSchedule {
+        per_device_budget: 4
+        min_interval_ms: 0
+        per_device_bytes_per_second: 4
+        settle_after_release_ms: 0
+    }
+    let b1 = bytes_router.drain_tick(0, byte_schedule)
+    assert b1.messages.len() == 1
+    assert b1.deferred_bytes == 1
+    let b2 = bytes_router.drain_tick(10, byte_schedule)
+    assert b2.messages.len() == 0
+    assert b2.deferred_bytes == 1
+    let b3 = bytes_router.drain_tick(1000, byte_schedule)
+    assert b3.messages.len() == 1
+    assert b3.deferred_bytes == 0
+
+    // Touch withholding and post-release settle hold.
+    let touch = FeedbackRouter.new()
+    touch.add(fb_tally_led("dev"))?
+    touch.attach("dev")
+    let on = TallySnapshot.empty()
+    on.program = .Some(fb_input(1))
+    touch.observe_tally(on)?
+    assert touch.set_touched("led", true)?
+    assert touch.is_touched("led")
+    assert !touch.set_touched("led", true)?
+    let touch_schedule = FeedbackSchedule {
+        per_device_budget: 4
+        min_interval_ms: 0
+        per_device_bytes_per_second: 0
+        settle_after_release_ms: 100
+    }
+    let held = touch.drain_tick(0, touch_schedule)
+    assert held.messages.len() == 0
+    assert held.withheld_touched == 1
+    assert touch.set_touched("led", false)?
+    let settling = touch.drain_tick(0, touch_schedule)
+    assert settling.messages.len() == 0
+    assert settling.deferred_settle == 1
+    let still = touch.drain_tick(50, touch_schedule)
+    assert still.messages.len() == 0
+    assert still.deferred_settle == 1
+    let released = touch.drain_tick(100, touch_schedule)
+    assert released.messages.len() == 1
+    assert released.deferred_settle == 0
+    let unknown = try { let _ = touch.set_touched("nope", true)?; false }
+        catch { FeedbackError.UnknownBinding { .. } => true, _ => false }
+    assert unknown
+}
+
+test "feedback validation conflicts and errors" {
+    let r = FeedbackRouter.new()
+    r.add(fb_tally_led("dev"))?
+    let dup = try { r.add(fb_tally_led("dev"))?; false }
+        catch { FeedbackError.DuplicateBinding { .. } => true, _ => false }
+    assert dup
+    let conflict = try {
+        r.add(fb_binding(
+            "led2"
+            "dev"
+            .Activator(.Program(fb_input(2)))
+            .MidiNote { channel: fb_ch(0), note: 60, on_velocity: 127, off_velocity: 0 }
+        ))?
+        false
+    } catch { FeedbackError.TargetConflict { .. } => true, _ => false }
+    assert conflict
+    let bad_cc = try {
+        r.add(fb_binding(
+            "bad"
+            "dev2"
+            .Activator(.Recording)
+            .MidiCc14 { channel: fb_ch(0), controller: 40 }
+        ))?
+        false
+    } catch { FeedbackError.InvalidTarget => true, _ => false }
+    assert bad_cc
+    // A 7-bit CC on the paired LSB controller overlaps its 14-bit target.
+    let overlap_router = FeedbackRouter.new()
+    overlap_router.add(fb_binding(
+        "wide"
+        "dev"
+        .Level { key: "a", minimum: 0.0, maximum: 1.0 }
+        .MidiCc14 { channel: fb_ch(0), controller: 7 }
+    ))?
+    let overlap = try {
+        overlap_router.add(fb_binding(
+            "narrow"
+            "dev"
+            .Level { key: "b", minimum: 0.0, maximum: 1.0 }
+            .MidiCc { channel: fb_ch(0), controller: 39, on_value: 127, off_value: 0 }
+        ))?
+        false
+    } catch { FeedbackError.TargetConflict { .. } => true, _ => false }
+    assert overlap
+    let bad_osc = try {
+        r.add(fb_binding(
+            "bad-osc"
+            "dev3"
+            .Activator(.Streaming)
+            .Osc { address: "no-slash", format: .Bool }
+        ))?
+        false
+    } catch { FeedbackError.InvalidTarget => true, _ => false }
+    assert bad_osc
+}

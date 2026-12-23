@@ -1,0 +1,857 @@
+namespace freemix_dsp_host_main
+
+// Pure DSP host session state machine.
+//
+// The session wraps `freemix.audio.DspHostChain` (one-block latency ring,
+// deadline/quarantine substitutions, click-free wet/dry ramp) with the
+// control-plane state from `apps/freemix-dsp-host` (lifecycle, heartbeat,
+// deadline accounting) and `fm-dsp-host` (fixed interleaved block format,
+// per-slot bypass, sticky deadline bypass).  It accepts wire frames through
+// `process_wire_input` without any OS pipes so the full protocol is testable
+// over byte buffers.
+
+/// Block frame bounds from `apps/freemix-dsp-host` (`Config::new`).
+pub const MIN_BLOCK_FRAMES: u64 = 16
+pub const MAX_BLOCK_FRAMES: u64 = 8_192
+/// Channel bounds from `apps/freemix-dsp-host`.
+pub const MIN_CHANNELS: u64 = 1
+pub const MAX_CHANNELS: u64 = 64
+/// Deadline bounds in microseconds from `apps/freemix-dsp-host`.
+pub const MIN_DEADLINE_US: u64 = 100
+pub const MAX_DEADLINE_US: u64 = 1_000_000
+/// Application-level sticky bypass threshold (three consecutive misses).
+pub const MISSED_DEADLINE_BYPASS_THRESHOLD: u64 = 3
+/// Longest accepted control line, kept for source parity.
+pub const MAX_CONTROL_LINE_BYTES: u64 = 4 * 1024
+/// Upper bound for a single slot's simulated cost, preventing overflow in the
+/// audio host chain's checked microsecond accounting.
+pub const MAX_SLOT_COST_MICROS: u64 = 1_000_000_000
+
+/// Validated DSP host configuration (mirrors `fm_dsp_host::BlockFormat` +
+/// `HostConfig` and the app's `Config` bounds).
+@derive(Copy, Eq, Show)
+pub struct DspHostConfig {
+    pub sample_rate_hz: u64
+    pub channels: u64
+    pub block_frames: u64
+    pub deadline_micros: u64
+    pub misses_before_bypass: u64
+    pub bypass_ramp_frames: u64
+}
+
+pub fn DspHostConfig.default_config() -> DspHostConfig {
+    DspHostConfig {
+        sample_rate_hz: 48_000,
+        channels: 2,
+        block_frames: 256,
+        deadline_micros: 5_000,
+        misses_before_bypass: MISSED_DEADLINE_BYPASS_THRESHOLD,
+        bypass_ramp_frames: 64,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DspHostConfigError {
+    SampleRateOutOfRange { value: u64 }
+    ChannelsOutOfRange { value: u64 }
+    BlockFramesOutOfRange { value: u64 }
+    DeadlineOutOfRange { value: u64 }
+    MissThresholdZero
+    BypassRampTooLong { value: u64 }
+}
+
+pub fn DspHostConfigError.message(error: DspHostConfigError) -> str {
+    match error {
+        .SampleRateOutOfRange { value } => "sample rate ${value} is outside 8000..=192000",
+        .ChannelsOutOfRange { value } => "channels ${value} is outside 1..=64",
+        .BlockFramesOutOfRange { value } => "block frames ${value} is outside 16..=8192",
+        .DeadlineOutOfRange { value } => "deadline ${value} us is outside 100..=1000000",
+        .MissThresholdZero => "deadline miss threshold must be nonzero".clone(),
+        .BypassRampTooLong { value } => "bypass ramp ${value} frames exceeds maximum",
+    }
+}
+
+/// Validates a host configuration against both the app and audio-chain bounds.
+pub fn validate_dsp_host_config(config: DspHostConfig) -> () fails { DspHostConfigError } {
+    if config.sample_rate_hz < freemix.audio.MIN_SAMPLE_RATE_HZ
+        || config.sample_rate_hz > freemix.audio.MAX_SAMPLE_RATE_HZ
+    {
+        fail DspHostConfigError.SampleRateOutOfRange { value: config.sample_rate_hz }
+    }
+    if config.channels < MIN_CHANNELS || config.channels > MAX_CHANNELS {
+        fail DspHostConfigError.ChannelsOutOfRange { value: config.channels }
+    }
+    if config.block_frames < MIN_BLOCK_FRAMES || config.block_frames > MAX_BLOCK_FRAMES {
+        fail DspHostConfigError.BlockFramesOutOfRange { value: config.block_frames }
+    }
+    if config.deadline_micros < MIN_DEADLINE_US || config.deadline_micros > MAX_DEADLINE_US {
+        fail DspHostConfigError.DeadlineOutOfRange { value: config.deadline_micros }
+    }
+    if config.misses_before_bypass == 0 {
+        fail DspHostConfigError.MissThresholdZero
+    }
+    if config.bypass_ramp_frames > freemix.audio.MAX_HOST_BLOCK_FRAMES {
+        fail DspHostConfigError.BypassRampTooLong { value: config.bypass_ramp_frames }
+    }
+}
+
+/// One-block-latency sample count for a configuration.
+pub fn dsp_host_latency_samples(config: DspHostConfig) -> u64 {
+    config.block_frames * config.channels
+}
+
+/// Default chain slots: one unity-gain trim at zero simulated cost.
+pub fn dsp_host_default_specs() -> Vec<freemix.audio.HostPluginSpec> {
+    let specs: Vec<freemix.audio.HostPluginSpec> = Vec.with_capacity(1)
+    specs.push(freemix.audio.HostPluginSpec {
+        id: 1,
+        kind: .GainTrim { gain_millidb: 0 },
+        latency_frames: 0,
+        cost_micros: 0,
+    })
+    specs
+}
+
+pub fn dsp_lifecycle_can_transition(from: DspHostLifecycle, to: DspHostLifecycle) -> bool {
+    match from {
+        .Configured => to is .Running,
+        .Running => to is .Stopping,
+        .Stopping => to is .Stopped,
+        .Stopped => false,
+    }
+}
+
+priv fn audio_config(config: DspHostConfig) -> freemix.audio.HostChainConfig {
+    freemix.audio.HostChainConfig {
+        sample_rate_hz: config.sample_rate_hz,
+        channels: config.channels,
+        block_frames: config.block_frames,
+        deadline_micros: config.deadline_micros,
+        misses_before_bypass: config.misses_before_bypass,
+        bypass_ramp_frames: config.bypass_ramp_frames,
+    }
+}
+
+priv fn build_chain_for(
+    config: DspHostConfig,
+    specs: Vec<freemix.audio.HostPluginSpec>,
+) -> freemix.audio.DspHostChain fails { freemix.audio.AudioMixError } {
+    freemix.audio.DspHostChain.new(audio_config(config), specs)?
+}
+
+priv fn zero_samples(count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        out.push(0.0)
+        i += 1
+    }
+    out
+}
+
+/// Full DSP host session; the chain owns all rendering buffers.
+pub struct DspHostSession {
+    config: DspHostConfig,
+    specs: Vec<freemix.audio.HostPluginSpec>,
+    bypassed_slot_ids: Vec<u64>,
+    chain: freemix.audio.DspHostChain,
+    decoder: DspWireDecoder,
+    lifecycle: DspHostLifecycle,
+    configured: bool,
+    blocks_processed: u64,
+    frames_in: u64,
+    frames_out: u64,
+    heartbeat_count: u64,
+    missed_deadline_count: u64,
+    consecutive_deadline_misses: u64,
+    bypass_events: u64,
+    total_substitutions: u64,
+    bypass_active: bool,
+    manual_bypass: bool,
+    last_report: Option<freemix.audio.HostBlockReport>,
+    protocol_errors: u64,
+    messages_handled: u64,
+}
+
+/// Creates a session in the `Configured` lifecycle with default format/slots.
+/// Send a `Configure` message to enter `Running`.
+pub fn DspHostSession.new() -> DspHostSession fails { freemix.audio.AudioMixError } {
+    let config = DspHostConfig.default_config()
+    let specs = dsp_host_default_specs()
+    let chain = build_chain_for(config, specs.clone())?
+    DspHostSession {
+        config,
+        specs,
+        bypassed_slot_ids: Vec.new(),
+        chain,
+        decoder: DspWireDecoder.default_decoder(),
+        lifecycle: .Configured,
+        configured: false,
+        blocks_processed: 0,
+        frames_in: 0,
+        frames_out: 0,
+        heartbeat_count: 0,
+        missed_deadline_count: 0,
+        consecutive_deadline_misses: 0,
+        bypass_events: 0,
+        total_substitutions: 0,
+        bypass_active: false,
+        manual_bypass: false,
+        last_report: .None,
+        protocol_errors: 0,
+        messages_handled: 0,
+    }
+}
+
+/// Creates a pre-configured `Running` session (used by the stdio entry so the
+/// process can process blocks with the default/CLI configuration immediately;
+/// a wire `Configure` before the first block is still accepted).
+pub fn DspHostSession.new_configured(
+    config: DspHostConfig,
+) -> DspHostSession fails { DspHostConfigError, freemix.audio.AudioMixError } {
+    validate_dsp_host_config(config)?
+    let specs = dsp_host_default_specs()
+    let chain = build_chain_for(config, specs.clone())?
+    DspHostSession {
+        config,
+        specs,
+        bypassed_slot_ids: Vec.new(),
+        chain,
+        decoder: DspWireDecoder.default_decoder(),
+        lifecycle: .Running,
+        configured: true,
+        blocks_processed: 0,
+        frames_in: 0,
+        frames_out: 0,
+        heartbeat_count: 0,
+        missed_deadline_count: 0,
+        consecutive_deadline_misses: 0,
+        bypass_events: 0,
+        total_substitutions: 0,
+        bypass_active: false,
+        manual_bypass: false,
+        last_report: .None,
+        protocol_errors: 0,
+        messages_handled: 0,
+    }
+}
+
+pub fn DspHostSession.config(session: DspHostSession) -> DspHostConfig { session.config }
+pub fn DspHostSession.lifecycle(session: DspHostSession) -> DspHostLifecycle { session.lifecycle }
+pub fn DspHostSession.is_configured(session: DspHostSession) -> bool { session.configured }
+pub fn DspHostSession.blocks_processed(session: DspHostSession) -> u64 { session.blocks_processed }
+pub fn DspHostSession.messages_handled(session: DspHostSession) -> u64 { session.messages_handled }
+pub fn DspHostSession.protocol_errors(session: DspHostSession) -> u64 { session.protocol_errors }
+pub fn DspHostSession.slot_count(session: DspHostSession) -> u64 { session.specs.len() }
+pub fn DspHostSession.last_report(session: DspHostSession) -> Option<freemix.audio.HostBlockReport> {
+    session.last_report
+}
+pub fn DspHostSession.latency_samples(session: DspHostSession) -> u64 {
+    dsp_host_latency_samples(session.config)
+}
+pub fn DspHostSession.pending_input_bytes(session: DspHostSession) -> u64 {
+    DspWireDecoder.pending_len(session.decoder)
+}
+
+/// Snapshot of current host state for `Status` replies.
+pub fn DspHostSession.status(session: DspHostSession) -> DspHostStatus {
+    let audio_statuses = freemix.audio.DspHostChain.slot_statuses(session.chain)
+    let slots: Vec<DspHostSlotStatus> = Vec.with_capacity(audio_statuses.len())
+    for st in audio_statuses {
+        slots.push(DspHostSlotStatus {
+            id: st.id,
+            health: st.health,
+            substitutions: st.substitutions,
+        })
+    }
+    let reason = freemix.audio.DspHostChain.bypass_reason(session.chain)
+    let wet_gain = freemix.audio.DspHostChain.current_wet_gain(session.chain)
+    DspHostStatus {
+        lifecycle: session.lifecycle,
+        configured: session.configured,
+        bypass_reason: reason,
+        sample_rate_hz: session.config.sample_rate_hz,
+        channels: session.config.channels,
+        block_frames: session.config.block_frames,
+        deadline_micros: session.config.deadline_micros,
+        misses_before_bypass: session.config.misses_before_bypass,
+        bypass_ramp_frames: session.config.bypass_ramp_frames,
+        heartbeat_count: session.heartbeat_count,
+        block_count: session.blocks_processed,
+        frames_in: session.frames_in,
+        frames_out: session.frames_out,
+        missed_deadline_count: session.missed_deadline_count,
+        consecutive_deadline_misses: session.consecutive_deadline_misses,
+        bypass_events: session.bypass_events,
+        substitutions: session.total_substitutions,
+        latency_frames: session.config.block_frames,
+        latency_samples: dsp_host_latency_samples(session.config),
+        wet_gain_millionths: (wet_gain * 1_000_000.0).to_i64(),
+        protocol_errors: session.protocol_errors,
+        slots,
+    }
+}
+
+/// Transitions `Running`/`Configured` to `Stopped` when stdin reaches EOF.
+pub fn DspHostSession.shutdown_on_eof(mut session: DspHostSession) {
+    match session.lifecycle {
+        .Configured => session.lifecycle = .Stopped,
+        .Running => {
+            if dsp_lifecycle_can_transition(session.lifecycle, .Stopping) {
+                session.lifecycle = .Stopping
+            }
+            if dsp_lifecycle_can_transition(session.lifecycle, .Stopped) {
+                session.lifecycle = .Stopped
+            }
+        },
+        .Stopping => session.lifecycle = .Stopped,
+        .Stopped => (),
+    }
+}
+
+priv fn slot_index(session: DspHostSession, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < session.specs.len() {
+        if session.specs[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn slot_is_bypassed(session: DspHostSession, id: u64) -> bool {
+    let i: u64 = 0
+    while i < session.bypassed_slot_ids.len() {
+        if session.bypassed_slot_ids[i] == id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn mark_slot_bypassed(mut session: DspHostSession, id: u64, bypassed: bool) {
+    if bypassed {
+        if !slot_is_bypassed(session, id) {
+            session.bypassed_slot_ids.push(id)
+        }
+        return
+    }
+    let next: Vec<u64> = Vec.new()
+    let i: u64 = 0
+    while i < session.bypassed_slot_ids.len() {
+        let existing = session.bypassed_slot_ids[i]
+        if existing != id {
+            next.push(existing)
+        }
+        i += 1
+    }
+    session.bypassed_slot_ids = next
+}
+
+priv fn apply_slot_bypass_state(mut session: DspHostSession) {
+    let i: u64 = 0
+    while i < session.bypassed_slot_ids.len() {
+        let id = session.bypassed_slot_ids[i]
+        let applied = freemix.audio.DspHostChain.set_slot_bypass(mut session.chain, id, true)
+        let _ = applied
+        i += 1
+    }
+    if session.manual_bypass {
+        freemix.audio.DspHostChain.set_manual_bypass(mut session.chain, true)
+    }
+}
+
+priv fn install_chain(
+    mut session: DspHostSession,
+    move next_specs: Vec<freemix.audio.HostPluginSpec>,
+    move next_chain: freemix.audio.DspHostChain,
+) {
+    session.specs = move next_specs
+    session.chain = move next_chain
+    apply_slot_bypass_state(mut session)
+}
+
+priv fn error_reply(code: u16, detail: str) -> DspHostReply {
+    DspHostReply.Error { code, detail: detail.clone() }
+}
+
+priv fn sync_bypass_events(mut session: DspHostSession, reason: Option<freemix.audio.BypassReason>) {
+    if reason is .Some(_) {
+        if !session.bypass_active {
+            session.bypass_events += 1
+        }
+        session.bypass_active = true
+    } else {
+        session.bypass_active = false
+    }
+}
+
+priv fn reset_runtime_counters(mut session: DspHostSession) {
+    session.blocks_processed = 0
+    session.frames_in = 0
+    session.frames_out = 0
+    session.missed_deadline_count = 0
+    session.consecutive_deadline_misses = 0
+    session.bypass_events = 0
+    session.total_substitutions = 0
+    session.last_report = .None
+    session.bypass_active = false
+}
+
+/// Result of feeding one arbitrary input chunk into the wire session.
+@derive(Eq, Show)
+pub struct DspSessionOutput {
+    pub replies: Vec<u8>
+    pub blocks_processed: u64
+    pub status: DspHostStatus
+    pub messages_handled: u64
+    pub frames_emitted: u64
+    pub protocol_errors: u64
+    pub should_quit: bool
+}
+
+priv fn handle_configure(mut session: DspHostSession, requested: DspHostConfig) -> DspHostReply {
+    let validation: Option<DspHostConfigError> = try {
+        validate_dsp_host_config(requested)?
+        .None
+    } catch {
+        problem => .Some(problem)
+    }
+    if validation is .Some(problem) {
+        return error_reply(DSP_HOST_ERR_INVALID_CONFIG, problem.message())
+    }
+    let can_configure = session.lifecycle is .Configured
+        || (session.lifecycle is .Running && session.blocks_processed == 0)
+    if !can_configure {
+        return error_reply(
+            DSP_HOST_ERR_ALREADY_CONFIGURED,
+            "DSP host configuration is immutable after processing starts",
+        )
+    }
+    let new_chain = try {
+        build_chain_for(requested, session.specs.clone())?
+    } catch {
+        _ => return error_reply(DSP_HOST_ERR_INVALID_CONFIG, "invalid DSP host configuration or chain specification"),
+    }
+    session.config = requested
+    session.chain = new_chain
+    session.configured = true
+    session.lifecycle = .Running
+    session.bypassed_slot_ids = Vec.new()
+    session.manual_bypass = false
+    reset_runtime_counters(mut session)
+    DspHostReply.Configured {
+        sample_rate_hz: requested.sample_rate_hz,
+        channels: requested.channels,
+        block_frames: requested.block_frames,
+        deadline_micros: requested.deadline_micros,
+        misses_before_bypass: requested.misses_before_bypass,
+        bypass_ramp_frames: requested.bypass_ramp_frames,
+        slot_count: session.specs.len(),
+        latency_samples: dsp_host_latency_samples(requested),
+    }
+}
+
+priv fn handle_set_slot(
+    mut session: DspHostSession,
+    id: u64,
+    kind: freemix.audio.HostPluginKind,
+    latency_frames: u64,
+    cost_micros: u64,
+) -> DspHostReply {
+    if session.lifecycle is .Stopped {
+        return error_reply(DSP_HOST_ERR_INVALID_STATE, "host is stopped")
+    }
+    if cost_micros > MAX_SLOT_COST_MICROS {
+        return error_reply(DSP_HOST_ERR_INVALID_CONFIG, "slot processing cost exceeds maximum")
+    }
+    if latency_frames > freemix.audio.MAX_HOST_LATENCY_FRAMES {
+        return error_reply(DSP_HOST_ERR_INVALID_CONFIG, "slot latency exceeds maximum")
+    }
+    let next_specs = session.specs.clone()
+    let spec = freemix.audio.HostPluginSpec {
+        id,
+        kind,
+        latency_frames,
+        cost_micros,
+    }
+    let existing = slot_index(session, id)
+    match existing {
+        .Some(index) => {
+            next_specs[index] = spec
+        },
+        .None => {
+            if next_specs.len() >= freemix.audio.MAX_HOST_CHAIN_SLOTS {
+                return error_reply(DSP_HOST_ERR_SLOT_LIMIT, "DSP chain slot limit reached")
+            }
+            next_specs.push(spec)
+        },
+    }
+    let new_chain = try {
+        build_chain_for(session.config, next_specs.clone())?
+    } catch {
+        _ => return error_reply(DSP_HOST_ERR_INVALID_CONFIG, "slot specification rejected by audio host"),
+    }
+    session.specs = next_specs
+    session.chain = new_chain
+    apply_slot_bypass_state(mut session)
+    DspHostReply.SlotSet { id, slot_count: session.specs.len() }
+}
+
+/// Scripted fault-injection hook for tests/supervision: changes a slot's
+/// deterministic processing cost (the same mechanism as
+/// `FakeGainPlugin::with_processing_cost`).  A cost above the configured host
+/// deadline forces the deadline-miss, timeout-substitution, and sticky bypass
+/// path in `DspHostChain`.
+pub fn DspHostSession.script_slot_cost(
+    mut session: DspHostSession,
+    id: u64,
+    cost_micros: u64,
+) -> DspHostReply {
+    let found = slot_index(session, id)
+    if found is .None {
+        return error_reply(DSP_HOST_ERR_UNKNOWN_SLOT, "unknown slot ${id}")
+    }
+    let index = found ?? 0
+    let spec = session.specs[index]
+    handle_set_slot(mut session, id, spec.kind, spec.latency_frames, cost_micros)
+}
+
+priv fn handle_set_param(
+    mut session: DspHostSession,
+    id: u64,
+    param: DspHostParam,
+) -> DspHostReply {
+    if session.lifecycle is .Stopped {
+        return error_reply(DSP_HOST_ERR_INVALID_STATE, "host is stopped")
+    }
+    let found = slot_index(session, id)
+    if found is .None {
+        return error_reply(DSP_HOST_ERR_UNKNOWN_SLOT, "unknown slot ${id}")
+    }
+    let index = found ?? 0
+    let old = session.specs[index]
+    let next_kind: Option<freemix.audio.HostPluginKind> = match old.kind {
+        .GainTrim { .. } => match param {
+            .GainMillidb { value } => .Some(.GainTrim { gain_millidb: value }),
+            _ => .None,
+        },
+        .ClipCeiling { .. } => match param {
+            .CeilingMillidb { value } => .Some(.ClipCeiling { ceiling_millidb: value }),
+            _ => .None,
+        },
+        .Polarity => .None,
+    }
+    if next_kind is .None {
+        return error_reply(DSP_HOST_ERR_WRONG_PARAM, "parameter is not valid for slot ${id}")
+    }
+    let kind = next_kind ?? freemix.audio.HostPluginKind.Polarity
+    let next_specs = session.specs.clone()
+    next_specs[index] = freemix.audio.HostPluginSpec {
+        id: old.id,
+        kind,
+        latency_frames: old.latency_frames,
+        cost_micros: old.cost_micros,
+    }
+    let new_chain = try {
+        build_chain_for(session.config, next_specs.clone())?
+    } catch {
+        _ => return error_reply(DSP_HOST_ERR_INVALID_CONFIG, "parameter change rejected by audio host"),
+    }
+    session.specs = next_specs
+    session.chain = new_chain
+    apply_slot_bypass_state(mut session)
+    DspHostReply.ParamSet { id, param }
+}
+
+priv fn handle_slot_bypass(
+    mut session: DspHostSession,
+    id: u64,
+    bypassed: bool,
+) -> DspHostReply {
+    if session.lifecycle is .Stopped {
+        return error_reply(DSP_HOST_ERR_INVALID_STATE, "host is stopped")
+    }
+    if slot_index(session, id) is .None {
+        return error_reply(DSP_HOST_ERR_UNKNOWN_SLOT, "unknown slot ${id}")
+    }
+    let changed = freemix.audio.DspHostChain.set_slot_bypass(mut session.chain, id, bypassed)
+    if !changed {
+        return error_reply(DSP_HOST_ERR_UNKNOWN_SLOT, "unknown slot ${id}")
+    }
+    mark_slot_bypassed(mut session, id, bypassed)
+    let health = freemix.audio.DspHostChain.slot_health(session.chain, id)
+    DspHostReply.SlotBypassSet { id, bypassed, health }
+}
+
+priv fn handle_process(mut session: DspHostSession, samples: Vec<f32>) -> DspHostReply {
+    if session.lifecycle != .Running {
+        return error_reply(DSP_HOST_ERR_NOT_RUNNING, "DSP host is not running")
+    }
+    let expected = session.config.block_frames * session.config.channels
+    if samples.len() != expected {
+        return error_reply(
+            DSP_HOST_ERR_BLOCK_SIZE,
+            "received ${samples.len()} samples; expected ${expected}",
+        )
+    }
+    let i: u64 = 0
+    while i < samples.len() {
+        if !std.f32.is_finite(samples[i]) {
+            return error_reply(DSP_HOST_ERR_NON_FINITE, "sample ${i} is not finite")
+        }
+        i += 1
+    }
+    let output = zero_samples(expected)
+    let report = try {
+        freemix.audio.DspHostChain.process_block(mut session.chain, samples, mut output)?
+    } catch {
+        error => return error_reply(DSP_HOST_ERR_AUDIO, "audio block processing failed: ${std.text.show(error)}"),
+    }
+    session.blocks_processed += 1
+    session.frames_in += session.config.block_frames
+    if report.has_output {
+        session.frames_out += session.config.block_frames
+    }
+    if report.deadline_missed {
+        session.missed_deadline_count += 1
+    }
+    session.consecutive_deadline_misses = report.consecutive_deadline_misses
+    session.total_substitutions += report.substitutions
+    sync_bypass_events(mut session, report.bypass_reason)
+    session.last_report = .Some(report)
+    DspHostReply.Block { samples: output, report }
+}
+
+priv fn handle_reset(mut session: DspHostSession) -> DspHostReply {
+    if session.lifecycle is .Stopped {
+        return error_reply(DSP_HOST_ERR_INVALID_STATE, "host is stopped")
+    }
+    let new_chain = try {
+        build_chain_for(session.config, session.specs.clone())?
+    } catch {
+        _ => return error_reply(DSP_HOST_ERR_AUDIO, "reset failed to rebuild DSP chain"),
+    }
+    session.chain = new_chain
+    session.bypassed_slot_ids = Vec.new()
+    session.manual_bypass = false
+    reset_runtime_counters(mut session)
+    DspHostReply.ResetComplete {
+        lifecycle: session.lifecycle,
+        latency_samples: dsp_host_latency_samples(session.config),
+    }
+}
+
+priv fn handle_recover(mut session: DspHostSession, slot_id: Option<u64>) -> DspHostReply {
+    if session.lifecycle != .Running {
+        return error_reply(DSP_HOST_ERR_NOT_RUNNING, "DSP host is not running")
+    }
+    match slot_id {
+        .Some(id) => {
+            if slot_index(session, id) is .None {
+                return error_reply(DSP_HOST_ERR_UNKNOWN_SLOT, "unknown slot ${id}")
+            }
+        },
+        .None => (),
+    }
+    freemix.audio.DspHostChain.clear_deadline_bypass(mut session.chain)
+    let restored_count: u64 = 0
+    match slot_id {
+        .Some(id) => {
+            let restored = freemix.audio.DspHostChain.restore_slot(mut session.chain, id)
+            if restored {
+                restored_count += 1
+            }
+        },
+        .None => {
+            let i: u64 = 0
+            while i < session.specs.len() {
+                let id = session.specs[i].id
+                let restored = freemix.audio.DspHostChain.restore_slot(mut session.chain, id)
+                if restored {
+                    restored_count += 1
+                }
+                i += 1
+            }
+        },
+    }
+    session.consecutive_deadline_misses = 0
+    let reason = freemix.audio.DspHostChain.bypass_reason(session.chain)
+    sync_bypass_events(mut session, reason)
+    DspHostReply.Recovered {
+        slot_id,
+        restored_count,
+        bypass_reason: reason,
+    }
+}
+
+/// Applies one decoded request message to the session and returns a reply.
+/// Host-level validation/control failures are returned as `DspHostReply.Error`
+/// rather than failing or trapping.
+pub fn DspHostSession.handle_message(
+    mut session: DspHostSession,
+    message: DspHostMessage,
+) -> DspHostReply {
+    session.messages_handled += 1
+    match message {
+        .Configure {
+            sample_rate_hz,
+            channels,
+            block_frames,
+            deadline_micros,
+            misses_before_bypass,
+            bypass_ramp_frames,
+        } => handle_configure(mut session, DspHostConfig {
+            sample_rate_hz,
+            channels,
+            block_frames,
+            deadline_micros,
+            misses_before_bypass,
+            bypass_ramp_frames,
+        }),
+        .SetSlot { id, kind, latency_frames, cost_micros } => {
+            handle_set_slot(mut session, id, kind, latency_frames, cost_micros)
+        },
+        .SetParam { id, param } => handle_set_param(mut session, id, param),
+        .Process { samples } => handle_process(mut session, samples),
+        .Bypass { enabled } => {
+            if session.lifecycle != .Running {
+                return error_reply(DSP_HOST_ERR_NOT_RUNNING, "DSP host is not running")
+            }
+            freemix.audio.DspHostChain.set_manual_bypass(mut session.chain, enabled)
+            session.manual_bypass = enabled
+            let reason = freemix.audio.DspHostChain.bypass_reason(session.chain)
+            sync_bypass_events(mut session, reason)
+            DspHostReply.Bypassed { enabled, bypass_reason: reason }
+        },
+        .SetSlotBypass { id, bypassed } => handle_slot_bypass(mut session, id, bypassed),
+        .SetSlotEnabled { id, enabled } => handle_slot_bypass(mut session, id, !enabled),
+        .Reset => handle_reset(mut session),
+        .Recover { slot_id } => handle_recover(mut session, slot_id),
+        .Ping => {
+            if session.lifecycle != .Running {
+                return error_reply(DSP_HOST_ERR_NOT_RUNNING, "DSP host is not running")
+            }
+            session.heartbeat_count += 1
+            DspHostReply.Pong { heartbeat: session.heartbeat_count }
+        },
+        .Status => DspHostReply.Status { status: DspHostSession.status(session) },
+        .Quit => {
+            if !dsp_lifecycle_can_transition(session.lifecycle, .Stopping) {
+                return error_reply(DSP_HOST_ERR_NOT_RUNNING, "DSP host is not running")
+            }
+            session.lifecycle = .Stopping
+            if dsp_lifecycle_can_transition(session.lifecycle, .Stopped) {
+                session.lifecycle = .Stopped
+            }
+            DspHostReply.QuitAccepted { lifecycle: session.lifecycle }
+        },
+    }
+}
+
+priv fn emit_reply_frame(mut replies: Vec<u8>, id: u64, reply: DspHostReply) -> u64 {
+    let encoded = try {
+        encode_dsp_reply_frame(id, reply)?
+    } catch {
+        _ => Vec.new()
+    }
+    if encoded.len() == 0 {
+        return 0
+    }
+    let i: u64 = 0
+    while i < encoded.len() {
+        replies.push(encoded[i])
+        i += 1
+    }
+    1
+}
+
+priv fn handle_wire_frame(
+    mut session: DspHostSession,
+    mut replies: Vec<u8>,
+    id: u64,
+    payload: Vec<u8>,
+) -> u64 {
+    let decoded: Result<DspHostMessage, DspWireError> = try {
+        .Ok(decode_dsp_payload(payload)?)
+    } catch {
+        error => .Err(error)
+    }
+    match decoded {
+        .Err(error) => {
+            session.protocol_errors += 1
+            emit_reply_frame(
+                mut replies,
+                id,
+                error_reply(DSP_HOST_ERR_MALFORMED, error.message()),
+            )
+        },
+        .Ok(message) => {
+            let reply = DspHostSession.handle_message(mut session, message)
+            emit_reply_frame(mut replies, id, reply)
+        },
+    }
+}
+
+/// Feeds an arbitrary input chunk into the bounded incremental decoder and
+/// handles every complete frame, returning concatenated reply frames and
+/// session counters.  Partial frames remain buffered for the next call.
+pub fn process_wire_input(
+    mut session: DspHostSession,
+    input_chunk: [u8],
+) -> DspSessionOutput {
+    let replies: Vec<u8> = Vec.new()
+    let frames_emitted: u64 = 0
+    let offset: u64 = 0
+    loop {
+        let draining = true
+        while draining {
+            match DspWireDecoder.try_next(mut session.decoder) {
+                .NeedMore => draining = false,
+                .Frame { id, payload } => {
+                    frames_emitted += handle_wire_frame(mut session, mut replies, id, payload)
+                },
+                .Failed { id, error } => {
+                    session.protocol_errors += 1
+                    let code = if error is .FrameTooLarge {
+                        DSP_HOST_ERR_FRAME_TOO_LARGE
+                    } else {
+                        DSP_HOST_ERR_PROTOCOL
+                    }
+                    frames_emitted += emit_reply_frame(mut replies, id, error_reply(code, error.message()))
+                },
+            }
+        }
+        if offset >= input_chunk.len() {
+            break
+        }
+        let room = DspWireDecoder.room(session.decoder)
+        if room == 0 {
+            DspWireDecoder.clear(mut session.decoder)
+            session.protocol_errors += 1
+            frames_emitted += emit_reply_frame(
+                mut replies,
+                0,
+                error_reply(DSP_HOST_ERR_PROTOCOL, "decoder could not make progress"),
+            )
+            break
+        }
+        let remaining = input_chunk.len() - offset
+        let take = if remaining < room { remaining } else { room }
+        let pushed = DspWireDecoder.push(mut session.decoder, input_chunk[offset..offset + take])
+        let _ = pushed
+        offset += take
+    }
+    let status = DspHostSession.status(session)
+    DspSessionOutput {
+        replies,
+        blocks_processed: session.blocks_processed,
+        status,
+        messages_handled: session.messages_handled,
+        frames_emitted,
+        protocol_errors: session.protocol_errors,
+        should_quit: session.lifecycle is .Stopped,
+    }
+}

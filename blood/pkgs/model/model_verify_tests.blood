@@ -1,0 +1,64 @@
+namespace freemix.model
+
+@derive(Copy)
+priv struct LifecycleModel {}
+
+/// State bits: bit 0 paused, bit 1 closed. Valid states are 0 (active),
+/// 1 (paused), 2 (closed); 3 (closed and paused) must never be reached.
+@derive(Copy, Eq, Hash)
+priv struct VerifyState {
+    bits: u8
+}
+
+impl verify.Model<VerifyState, LifecycleAction> for LifecycleModel {
+    fn init(m: Self, mut out: Vec<VerifyState>) {
+        out.push(VerifyState { bits: 0 })
+    }
+    fn actions(m: Self, s: VerifyState, mut out: Vec<LifecycleAction>) {
+        if s.bits == 0 {
+            out.push(LifecycleAction.Pause)
+            out.push(LifecycleAction.Close)
+        } else if s.bits == 1 {
+            out.push(LifecycleAction.Resume)
+            out.push(LifecycleAction.Close)
+        } else if s.bits == 2 {
+            out.push(LifecycleAction.Reopen)
+        }
+    }
+    fn step(m: Self, s: VerifyState, a: LifecycleAction) -> Option<VerifyState> {
+        let paused = (s.bits & 1) != 0
+        let closed = (s.bits & 2) != 0
+        let lifecycle = InputLifecycle { category: Option.None, color: Option.None, paused, closed }
+        try {
+            let next = lifecycle.apply(a)?
+            let bits: u8 = 0
+            if next.paused { bits |= 1 }
+            if next.closed { bits |= 2 }
+            Option.Some(VerifyState { bits })
+        } catch {
+            _ => Option.None
+        }
+    }
+    fn check(m: Self, s: VerifyState, mut broken: Vec<verify.FailureId>) {
+        if s.bits > 2 {
+            broken.push(verify.FailureId.in_suite("lifecycle", "never_paused_and_closed", verify.FailureKind.Custom("closed-paused")))
+        }
+    }
+}
+
+impl verify.Named<LifecycleAction> for LifecycleModel {
+    fn action_name(m: Self, a: LifecycleAction) -> str {
+        match a {
+            .Pause => "pause",
+            .Resume => "resume",
+            .Close => "close",
+            .Reopen => "reopen",
+        }
+    }
+}
+
+test "lifecycle state machine proves no invalid transition or paused-closed state" {
+    let sp = verify.spec<LifecycleModel, VerifyState, LifecycleAction>(LifecycleModel {})
+    let report = sp.try_explore(.{ name: "model_lifecycle", max_states: Option.Some(32u64) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}

@@ -1,0 +1,841 @@
+namespace freemix.engine
+
+// ---------------------------------------------------------------------------
+// Bounds (ported from fm-engine: history 100, receipts 1024, inputs 256).
+// ---------------------------------------------------------------------------
+
+pub const MAX_EDIT_HISTORY: u64 = 100
+pub const MAX_RECEIPTS: u64 = 1024
+pub const MAX_SHOW_INPUTS: u64 = 256
+pub const MAX_AUX_SENDS: u64 = 7
+pub const MAX_SCRIPT_ACTIONS_PER_TICK: u64 = 64
+pub const MAX_AUTOMATION_ACTIONS_PER_TICK: u64 = 32
+pub const MAX_INPUT_NAME_BYTES: u64 = 128
+pub const MIN_GAIN_MILLIDB: i64 = -96_000
+pub const MAX_GAIN_MILLIDB: i64 = 12_000
+pub const MIN_SEND_MILLIDB: i64 = -96_000
+pub const MAX_SEND_MILLIDB: i64 = 24_000
+pub const MAX_BALANCE_BP: i64 = 10_000
+pub const MAX_DELAY_SAMPLES: u32 = 48_000
+pub const MAX_VIDEO_DELAY_FRAMES: u32 = 600
+pub const MAX_TRANSITION_FRAMES: u32 = 3_600
+pub const MAX_MEDIA_LIST_ITEMS: u64 = 256
+pub const MAX_TITLE_FIELDS_UPDATES: u64 = 128
+
+// ---------------------------------------------------------------------------
+// Edit lock / command classes / domains.
+// ---------------------------------------------------------------------------
+
+/// The padlock target of an edit lock (ported from fm-engine history.rs).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum EditLockScope {
+    Project
+    Input(freemix.types.InputId)
+}
+
+/// The safety class of an engine command.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum EngineCommandClass {
+    ProjectEdit
+    LiveOperation
+    History
+    EditLock
+}
+
+/// Runtime realization domain of an accepted revision.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum EngineDomain {
+    Switcher
+    Audio
+    Titles
+    Playback
+    Replay
+    Record
+    Stream
+    Script
+    Automation
+    Cues
+}
+
+pub fn EngineDomain.token(domain: EngineDomain) -> str {
+    match domain {
+        .Switcher => "switcher"
+        .Audio => "audio"
+        .Titles => "titles"
+        .Playback => "playback"
+        .Replay => "replay"
+        .Record => "record"
+        .Stream => "stream"
+        .Script => "script"
+        .Automation => "automation"
+        .Cues => "cues"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input catalogue records.
+// ---------------------------------------------------------------------------
+
+/// Where a show input's media comes from. Plain data so the pure engine never
+/// touches capture, filesystem or network APIs.
+@derive(Eq, Show, std.Json)
+pub enum EngineInputSource {
+    Color { r: u8, g: u8, b: u8, a: u8 }
+    Bars
+    Media { asset_uri: str }
+    Device { stable_key: str }
+    Network { url: str }
+    Scene { scene: freemix.types.SceneId }
+    Title
+    Replay
+}
+
+pub fn EngineInputSource.kind_token(source: EngineInputSource) -> str {
+    match source {
+        .Color { .. } => "color"
+        .Bars => "bars"
+        .Media { .. } => "media"
+        .Device { .. } => "device"
+        .Network { .. } => "network"
+        .Scene { .. } => "scene"
+        .Title => "title"
+        .Replay => "replay"
+    }
+}
+
+/// One auxiliary send of a strip.
+@derive(Copy, Eq, Show, std.Json)
+pub struct EngineStripSend {
+    pub enabled: bool = false
+    pub level_millidb: i64 = 0
+    pub pre_fader: bool = false
+}
+
+pub fn EngineStripSend.default() -> EngineStripSend {
+    EngineStripSend { enabled: false, level_millidb: 0, pre_fader: false }
+}
+
+pub fn EngineStripSend.validate(send: EngineStripSend) -> bool {
+    send.level_millidb >= MIN_SEND_MILLIDB && send.level_millidb <= MAX_SEND_MILLIDB
+}
+
+/// Plain strip DSP parameters (AU-005) carried in durable show state.
+@derive(Copy, Eq, Show, std.Json)
+pub struct EngineStripDsp {
+    pub bypass: bool = false
+    pub delay_us: u32 = 0
+    pub invert_polarity: bool = false
+    pub high_pass_enabled: bool = false
+    pub high_pass_hz: u32 = 80
+    pub eq_enabled: bool = false
+    pub gate_enabled: bool = false
+    pub gate_threshold_millidb: i32 = -50_000
+    pub compressor_enabled: bool = false
+    pub limiter_enabled: bool = false
+    pub limiter_ceiling_millidb: i32 = -1_000
+}
+
+pub fn EngineStripDsp.default() -> EngineStripDsp {
+    EngineStripDsp {
+        bypass: false
+        delay_us: 0
+        invert_polarity: false
+        high_pass_enabled: false
+        high_pass_hz: 80
+        eq_enabled: false
+        gate_enabled: false
+        gate_threshold_millidb: -50_000
+        compressor_enabled: false
+        limiter_enabled: false
+        limiter_ceiling_millidb: -1_000
+    }
+}
+
+pub fn EngineStripDsp.validate(dsp: EngineStripDsp) -> bool {
+    if dsp.high_pass_hz < 10 || dsp.high_pass_hz > 24_000 { return false }
+    if dsp.gate_threshold_millidb.to_i64() < MIN_GAIN_MILLIDB || dsp.gate_threshold_millidb.to_i64() > MAX_GAIN_MILLIDB { return false }
+    if dsp.limiter_ceiling_millidb.to_i64() < MIN_GAIN_MILLIDB || dsp.limiter_ceiling_millidb > 0 { return false }
+    dsp.delay_us <= 500_000
+}
+
+/// Durable input audio strip controls (gain, balance, pan, mute/solo, AFV,
+/// delay, sends and DSP stage switches). Mirrors EngineInputAudioStripState.
+@derive(Eq, Show, std.Json)
+pub struct EngineStrip {
+    pub gain_millidb: i64 = 0
+    pub balance_bp: i64 = 0
+    pub pan_bp: i64 = 0
+    pub delay_samples: u32 = 0
+    pub muted: bool = false
+    pub soloed: bool = false
+    pub follow_video: bool = true
+    pub master_send: bool = true
+    pub aux_sends: Vec<EngineStripSend> = []
+    pub dsp: EngineStripDsp = EngineStripDsp {}
+}
+
+pub fn default_aux_sends() -> Vec<EngineStripSend> {
+    let out: Vec<EngineStripSend> = []
+    for _ in 0..MAX_AUX_SENDS {
+        out.push(EngineStripSend.default())
+    }
+    out
+}
+
+pub fn EngineStrip.default() -> EngineStrip {
+    EngineStrip {
+        gain_millidb: 0
+        balance_bp: 0
+        pan_bp: 0
+        delay_samples: 0
+        muted: false
+        soloed: false
+        follow_video: true
+        master_send: true
+        aux_sends: default_aux_sends()
+        dsp: EngineStripDsp.default()
+    }
+}
+
+pub fn EngineStrip.validate(strip: EngineStrip) -> bool {
+    if strip.gain_millidb < MIN_GAIN_MILLIDB || strip.gain_millidb > MAX_GAIN_MILLIDB { return false }
+    if strip.balance_bp < -MAX_BALANCE_BP || strip.balance_bp > MAX_BALANCE_BP { return false }
+    if strip.pan_bp < -MAX_BALANCE_BP || strip.pan_bp > MAX_BALANCE_BP { return false }
+    if strip.delay_samples > MAX_DELAY_SAMPLES { return false }
+    if strip.aux_sends.len() > MAX_AUX_SENDS { return false }
+    for send in strip.aux_sends {
+        if !send.validate() { return false }
+    }
+    strip.dsp.validate()
+}
+
+pub fn EngineStrip.with_aux_count(strip: EngineStrip, count: u64) -> EngineStrip {
+    let out = EngineStrip { aux_sends: strip.aux_sends.clone(), ..strip }
+    while out.aux_sends.len() < count {
+        out.aux_sends.push(EngineStripSend.default())
+    }
+    out
+}
+
+pub fn EngineStrip.aux_send(strip: EngineStrip, aux: u8) -> Option<EngineStripSend> {
+    if aux < 1 { return .None }
+    let index = (aux - 1).to_u64()
+    if index < strip.aux_sends.len() { .Some(strip.aux_sends[index]) } else { .None }
+}
+
+pub fn EngineStrip.with_aux_send(strip: EngineStrip, aux: u8, send: EngineStripSend) -> EngineStrip {
+    let out = EngineStrip { aux_sends: strip.aux_sends.clone(), ..strip }
+    let index = if aux < 1 { 0 } else { (aux - 1).to_u64() }
+    while out.aux_sends.len() <= index {
+        out.aux_sends.push(EngineStripSend.default())
+    }
+    if index < MAX_AUX_SENDS {
+        out.aux_sends[index] = send
+    }
+    out
+}
+
+pub fn EngineStrip.validate_update(strip: EngineStrip) -> () fails { Reason } {
+    if strip.gain_millidb < MIN_GAIN_MILLIDB || strip.gain_millidb > MAX_GAIN_MILLIDB {
+        fail Reason.Bounds { field: "strip.gain_millidb" }
+    }
+    if strip.balance_bp < -MAX_BALANCE_BP || strip.balance_bp > MAX_BALANCE_BP {
+        fail Reason.Bounds { field: "strip.balance_bp" }
+    }
+    if strip.pan_bp < -MAX_BALANCE_BP || strip.pan_bp > MAX_BALANCE_BP {
+        fail Reason.Bounds { field: "strip.pan_bp" }
+    }
+    if strip.delay_samples > MAX_DELAY_SAMPLES {
+        fail Reason.Bounds { field: "strip.delay_samples" }
+    }
+    if strip.aux_sends.len() > MAX_AUX_SENDS {
+        fail Reason.Bounds { field: "strip.sends" }
+    }
+    for send in strip.aux_sends {
+        if !send.validate() {
+            fail Reason.Bounds { field: "strip.sends" }
+        }
+    }
+    if !strip.dsp.validate() {
+        fail Reason.Bounds { field: "strip.dsp" }
+    }
+}
+
+/// Why a pure engine helper refused something (domain reflection of a Rejection).
+@derive(Eq, Show, std.Json)
+pub enum Reason {
+    Bounds { field: str }
+    Invalid { detail: str }
+}
+
+// ---------------------------------------------------------------------------
+// ShowState records.
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct ShowInput {
+    pub id: freemix.types.InputId
+    pub name: str
+    pub source: EngineInputSource
+    pub lifecycle: freemix.model.InputLifecycle
+    pub strip: EngineStrip
+    pub video_delay_frames: u32
+    pub frozen: bool
+    pub locked: bool
+}
+
+pub fn ShowInput.initial(id: freemix.types.InputId, name: str, source: EngineInputSource) -> ShowInput {
+    ShowInput {
+        id
+        name: name.clone()
+        source: source.clone()
+        lifecycle: freemix.model.InputLifecycle {}
+        strip: EngineStrip.default()
+        video_delay_frames: 0
+        frozen: false
+        locked: false
+    }
+}
+
+/// A live title instance owned by a title input.
+@derive(Eq, Show)
+pub struct ShowTitle {
+    pub input: freemix.types.InputId
+    pub runtime: freemix.titles.TitleRuntime
+    pub template_id: u64
+    pub on_air_channel: Option<u8>
+}
+
+/// One media input's pure transport state (freemix.playback.MediaPlayback).
+@derive(Eq, Show)
+pub struct ShowMedia {
+    pub input: freemix.types.InputId
+    pub playback: freemix.playback.MediaPlayback
+}
+
+/// A cue list definition + run state (freemix.automation.CueStack).
+@derive(Eq, Show, std.Json)
+pub struct ShowCueList {
+    pub list: u64
+    pub stack: freemix.automation.CueStack
+    pub state: freemix.automation.CueStackState
+}
+
+/// A user script definition.
+@derive(Eq, Show, std.Json)
+pub struct ShowScript {
+    pub script: u64
+    pub name: str
+    pub source: str
+}
+
+/// One waiting or faulted script run (RC-011).
+@derive(Eq, Show)
+pub struct ShowScriptRun {
+    pub run: u64
+    pub script: u64
+    pub due_frame: u64
+    pub waiting: bool
+    pub suspension: Option<freemix.script.Suspension>
+    pub fault: Option<str>
+}
+
+/// Durable production clock state (SW-013).
+@derive(Eq, Show, std.Json)
+pub struct ShowClock {
+    pub name: str
+    pub value_ms: i64 = 0
+    pub running: bool = false
+}
+
+/// One replay mark.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReplayMark {
+    pub id: u64
+    pub position_ms: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ReplayMode {
+    LivePassthrough
+    ReplayOutput
+    PreviewReplay
+}
+
+/// Durable replay deck state; volatile segment catalogs stay outside ShowState.
+@derive(Eq, Show, std.Json)
+pub struct ShowReplay {
+    pub mode: ReplayMode = ReplayMode.LivePassthrough
+    pub position_ms: u64 = 0
+    pub duration_ms: u64 = 0
+    pub speed_permille: i64 = 1000
+    pub playing: bool = false
+    pub active_channel: u8 = 1
+    pub marks: Vec<ReplayMark> = []
+    pub return_frame: u64 = 0
+}
+
+pub fn ShowReplay.default() -> ShowReplay {
+    ShowReplay {
+        mode: .LivePassthrough
+        position_ms: 0
+        duration_ms: 0
+        speed_permille: 1000
+        playing: false
+        active_channel: 1
+        marks: []
+        return_frame: 0
+    }
+}
+
+/// Undo/redo entries. History stores exact inverse commands (not snapshots).
+@derive(Eq, Show)
+pub struct HistoryEntry {
+    pub edit: u64
+    pub command_id: str
+    pub forward: EngineCommand
+    pub inverse: EngineCommand
+}
+
+@derive(Eq, Show)
+pub struct ShowHistory {
+    pub undo: Vec<HistoryEntry>
+    pub redo: Vec<HistoryEntry>
+}
+
+pub fn ShowHistory.empty() -> ShowHistory {
+    ShowHistory { undo: [], redo: [] }
+}
+
+// ---------------------------------------------------------------------------
+// Command payloads.
+// ---------------------------------------------------------------------------
+
+/// Input lifecycle edits (IN-026 subset with exact inverses).
+@derive(Eq, Show, std.Json)
+pub enum EngineInputLifecycleEdit {
+    SetCategory { input: freemix.types.InputId, category: Option<u64> }
+    SetColor { input: freemix.types.InputId, color: Option<freemix.model.InputColorLabel> }
+    SetPaused { input: freemix.types.InputId, paused: bool }
+    SetClosed { input: freemix.types.InputId, closed: bool }
+    SetCategories { categories: Vec<freemix.model.InputCategory> }
+}
+
+pub fn EngineInputLifecycleEdit.names_input(edit: EngineInputLifecycleEdit, input: freemix.types.InputId) -> bool {
+    match edit {
+        .SetCategory { input: target, .. }
+        | .SetColor { input: target, .. }
+        | .SetPaused { input: target, .. }
+        | .SetClosed { input: target, .. } => target == input,
+        .SetCategories { .. } => false,
+    }
+}
+
+/// Target of a grading edit.
+@derive(Copy, Eq, Show, std.Json)
+pub enum GradeTarget {
+    Program
+    Input(freemix.types.InputId)
+    Layer { scene: freemix.types.SceneId, layer: freemix.types.LayerId }
+}
+
+/// How an accepted grading edit resolves a value.
+@derive(Eq, Show, std.Json)
+pub enum GradeEdit {
+    Assign { source: Option<freemix.model.GradeSource> }
+    ApplyPreset { preset: str }
+    SetLibrary { grade: freemix.model.ProjectGrade }
+    RemoveLibrary { id: u64 }
+    AddLut { lut: freemix.model.ProjectLut }
+    RemoveLut { id: u64 }
+}
+
+/// Playlist transport operations.
+@derive(Copy, Eq, Show, std.Json)
+pub enum PlaylistOperation {
+    Start
+    Stop
+    Pause
+    Resume
+    Next
+    Previous
+    Jump { entry: u64 }
+    Seek { entry: u64 }
+}
+
+/// Media transport operations (IN-003).
+@derive(Copy, Eq, Show, std.Json)
+pub enum MediaTransportOperation {
+    Play
+    Pause
+    Stop
+    Restart
+    Seek { frame: u64 }
+    SetRate { numerator: u64, denominator: u64 }
+}
+
+/// Replay deck operations.
+@derive(Eq, Show, std.Json)
+pub enum ReplayOperation {
+    Play
+    Pause
+    Stop
+    Seek { position_ms: u64 }
+    SetSpeed { permille: i64 }
+    SetMode { mode: ReplayMode }
+    Mark { id: u64 }
+    ClearMarks
+    GoLive
+}
+
+/// Production clock operations (SW-013).
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClockOperation {
+    Start
+    Pause
+    Reset
+    Set { value_ms: i64 }
+    Adjust { delta_ms: i64 }
+}
+
+/// Cue list operations (RC-017).
+@derive(Copy, Eq, Show, std.Json)
+pub enum CueOperation {
+    Go { cue: Option<u64> }
+    Standby { cue: u64 }
+    Back
+    Skip
+    Stop
+    Reset
+    Arm { cue: Option<u64>, due_frame: u64 }
+    Advance
+}
+
+/// One pure engine command. Every durable state transition is a function of
+/// ShowState + one of these values; no command reads clocks, files or sockets.
+@derive(Eq, Show)
+pub enum EngineCommand {
+    // --- switcher ---
+    SelectPreview { input: freemix.types.InputId }
+    Cut
+    Fade { duration_frames: u32 }
+    Transition { kind: freemix.switcher.TransitionKind, duration_frames: u32 }
+    TakeInput { input: freemix.types.InputId }
+    TakeWithTransition { input: freemix.types.InputId, kind: freemix.switcher.TransitionKind, duration_frames: u32 }
+    SetTransitionStyle { kind: freemix.switcher.TransitionKind }
+    SetTransitionDuration { duration_frames: u32 }
+    StartManualTransition { kind: freemix.switcher.TransitionKind }
+    MoveManualTransition { basis_points: u64 }
+    CommitManualTransition
+    CancelManualTransition
+    SetFadeToBlack { active: bool, duration_frames: u32 }
+    SetFadeToBlackCurve { curve: freemix.types.FadeToBlackCurve }
+    TakeOverlay { channel: u8, source: freemix.types.InputId }
+    UpdateOverlay { channel: u8, source: freemix.types.InputId }
+    OverlayOff { channel: u8 }
+    QueueOverlay { channel: u8, source: freemix.types.InputId }
+    TakeNextOverlay { channel: u8 }
+    ConfigureOverlayTransition {
+        channel: u8
+        transition: freemix.switcher.OverlayTransitionKind
+        duration_frames: u32
+    }
+    ConfigureOverlayAppearance {
+        channel: u8
+        position: freemix.switcher.OverlayPositionPreset
+        border: freemix.switcher.OverlayBorderPreset
+    }
+    ConfigureStinger { slot: u8, descriptor: freemix.switcher.StingerDescriptor }
+    RemoveStinger { slot: u8 }
+    PreloadStinger { slot: u8, media_available: bool }
+    FireStinger { slot: u8, duration_frames: u32 }
+    AddStream { target: u64, name: str }
+    RemoveStream { target: u64 }
+    SetStreamArmed { target: u64, armed: bool }
+    StreamStart { target: u64 }
+    StreamStop { target: u64 }
+    StreamRestart { target: u64 }
+    ArmRecorder { slot: u8, armed: bool }
+    RecordStart { recorder: u8 }
+    RecordStop { recorder: u8 }
+    SetLogicalOutput { slot: u8, config: freemix.switcher.LogicalOutputConfig }
+    DisableLogicalOutput { slot: u8 }
+    SetLogicalOutputSource { slot: u8, source: freemix.switcher.OutputSource }
+    SetLogicalOutputOverlays { slot: u8, overlays: freemix.switcher.OverlayPolicy }
+    SetLogicalOutputAudio { slot: u8, audio: freemix.switcher.AudioMap }
+
+    // --- input catalogue and strips ---
+    AddInput { input: freemix.types.InputId, name: str, source: EngineInputSource }
+    RemoveInput { input: freemix.types.InputId }
+    RenameInput { input: freemix.types.InputId, name: str }
+    ReorderInputs { inputs: Vec<freemix.types.InputId> }
+    SetEditLock { scope: EditLockScope, locked: bool }
+    SetInputLifecycle { edit: EngineInputLifecycleEdit }
+    SetInputVideoDelay { input: freemix.types.InputId, frames: u32 }
+    FreezeInput { input: freemix.types.InputId, frozen: bool }
+    SetInputAudioStrip { input: freemix.types.InputId, strip: EngineStrip }
+    SetStripGain { input: freemix.types.InputId, gain_millidb: i64 }
+    SetStripBalance { input: freemix.types.InputId, balance_bp: i64 }
+    SetStripPan { input: freemix.types.InputId, pan_bp: i64 }
+    SetStripMute { input: freemix.types.InputId, muted: bool }
+    SetStripSolo { input: freemix.types.InputId, soloed: bool }
+    SetStripFollowVideo { input: freemix.types.InputId, follow_video: bool }
+    SetStripDelay { input: freemix.types.InputId, delay_samples: u32 }
+    SetStripMasterSend { input: freemix.types.InputId, enabled: bool }
+    SetStripSend { input: freemix.types.InputId, aux: u8, send: EngineStripSend }
+    ConfigureStripDsp { input: freemix.types.InputId, dsp: EngineStripDsp }
+    SetBusGain { bus: freemix.types.BusId, gain_millidb: i64 }
+    SetBusMute { bus: freemix.types.BusId, muted: bool }
+    SetMasterGain { gain_millidb: i64 }
+    SetMasterMute { muted: bool }
+
+    // --- scenes and grading ---
+    AddSceneLayer { scene: freemix.types.SceneId, index: u64, layer: freemix.model.Layer }
+    UpdateSceneLayer { scene: freemix.types.SceneId, layer: freemix.model.Layer }
+    RemoveSceneLayer { scene: freemix.types.SceneId, layer: freemix.types.LayerId }
+    ActivateScene { scene: freemix.types.SceneId, to_program: bool }
+    SetSceneFlatten { scene: freemix.types.SceneId, mode: freemix.model.SceneFlattenMode }
+    Grade { target: GradeTarget, edit: GradeEdit }
+
+    // --- titles ---
+    AddTitle { input: freemix.types.InputId, name: str, template: freemix.titles.TitleTemplate }
+    SetTitleFields {
+        input: freemix.types.InputId
+        expected_revision: u64
+        fields: Vec<freemix.titles.FieldUpdate>
+    }
+    SetTitleField {
+        input: freemix.types.InputId
+        field: freemix.titles.FieldId
+        value: freemix.titles.FieldValue
+    }
+    TitleAdjustNumber {
+        input: freemix.types.InputId
+        field: freemix.titles.FieldId
+        add: bool
+        value: i64
+    }
+    TitleTake { input: freemix.types.InputId, channel: u8 }
+    TitleOffAir { input: freemix.types.InputId }
+    TitlePlay { input: freemix.types.InputId }
+    TitlePause { input: freemix.types.InputId }
+    TitleSeek { input: freemix.types.InputId, time_ms: u64 }
+    TitleSetSpeed { input: freemix.types.InputId, speed_permille: u64 }
+    TitleSetMode { input: freemix.types.InputId, mode: freemix.titles.PlaybackMode }
+
+    // --- playlist, media, replay, clocks ---
+    SetPlaylist { entries: Vec<freemix.model.PlaylistEntry>, loop_mode: freemix.model.PlaylistLoop }
+    PlaylistControl { operation: PlaylistOperation, frame: u64 }
+    MediaConfigure { input: freemix.types.InputId, config: freemix.playback.MediaSourceConfig }
+    MediaControl { input: freemix.types.InputId, operation: MediaTransportOperation }
+    ReplayControl { operation: ReplayOperation }
+    ControlClock { name: str, operation: ClockOperation }
+
+    // --- cues, shortcuts, scripts ---
+    SetCueList { list: u64, cues: Vec<freemix.automation.StackCue> }
+    CueControl { list: u64, operation: CueOperation, frame: u64 }
+    SetShortcut { shortcut: freemix.model.Shortcut }
+    RemoveShortcut { shortcut: u64 }
+    FireShortcut { shortcut: u64, frame: u64 }
+    SetScript { script: u64, name: str, source: str }
+    RemoveScript { script: u64 }
+    RunScript { script: u64, frame: u64 }
+    RunScriptActions { run: u64, actions: Vec<freemix.script.ScriptAction>, frame: u64 }
+    StopScript { runs: Vec<u64> }
+
+    // --- history and project ---
+    Undo { expected_edit: Option<u64> }
+    Redo { expected_edit: Option<u64> }
+    ReplaceProject { project: freemix.model.Project }
+    SetShowName { name: str }
+}
+
+/// Durable events emitted by accepted commands and ticks.
+@derive(Eq, Show, std.Json)
+pub enum EngineEvent {
+    Switcher(freemix.switcher.SwitcherEvent)
+    InputAdded { input: freemix.types.InputId }
+    InputRemoved { input: freemix.types.InputId }
+    InputRenamed { input: freemix.types.InputId, name: str }
+    InputsReordered
+    InputLifecycleChanged { input: freemix.types.InputId, paused: bool, closed: bool }
+    InputVideoDelayChanged { input: freemix.types.InputId, frames: u32 }
+    InputFrozenChanged { input: freemix.types.InputId, frozen: bool }
+    LockChanged { scope: EditLockScope, locked: bool }
+    StripChanged { input: freemix.types.InputId }
+    BusChanged { bus: freemix.types.BusId }
+    MasterChanged
+    SceneLayerChanged { scene: freemix.types.SceneId, layer: freemix.types.LayerId }
+    SceneFlattenChanged { scene: freemix.types.SceneId }
+    GradeChanged { target: GradeTarget }
+    TitleAdded { input: freemix.types.InputId }
+    TitleFieldsUpdated { input: freemix.types.InputId, revision: u64 }
+    TitleTaken { input: freemix.types.InputId, channel: u8 }
+    TitleOffAir { input: freemix.types.InputId }
+    TitlePlaybackChanged { input: freemix.types.InputId, state: str }
+    PlaylistChanged
+    PlaylistEntryChanged { entry: u64 }
+    MediaConfigured { input: freemix.types.InputId }
+    MediaStateChanged { input: freemix.types.InputId, state: str }
+    ReplayChanged
+    ClockChanged { name: str }
+    CueListSet { list: u64 }
+    CueFired { list: u64, cue: u64 }
+    CueBudgetExhausted { list: u64 }
+    CueStateChanged { list: u64 }
+    ShortcutSet { shortcut: u64 }
+    ShortcutFired { shortcut: u64 }
+    ScriptSet { script: u64 }
+    ScriptStarted { script: u64, frame: u64 }
+    ScriptFault { run: u64, detail: str }
+    ScriptBudgetExhausted { run: u64 }
+    ScriptStopped { run: u64 }
+    Undo { edit: u64 }
+    Redo { edit: u64 }
+    ProjectReplaced { name: str }
+    ShowRenamed { name: str }
+}
+
+/// Accepted command summary stored in durable receipts.
+@derive(Eq, Show, std.Json)
+pub struct EngineOutcome {
+    pub class: EngineCommandClass
+    pub events: u64
+    pub undo_depth: u64
+    pub redo_depth: u64
+    pub scheduled_frame: Option<u64>
+}
+
+/// Tick diagnostics emitted when a budget stops cascading work.
+@derive(Eq, Show, std.Json)
+pub enum EngineDiagnostic {
+    RunawayBudget { frame: u64, used: u64, budget: u64 }
+    RefusedWork { frame: u64, detail: str }
+}
+
+/// Runtime realization observer events; never bump the durable revision.
+@derive(Eq, Show, std.Json)
+pub enum EngineRuntimeEvent {
+    LifecycleChanged { revision: u64, phase: freemix.command.LifecyclePhase }
+    DomainRealized { revision: u64, domain: EngineDomain, generation: u64 }
+    DomainFailed { revision: u64, detail: str }
+    Superseded { revision: u64, by_revision: u64 }
+    Snapshot {
+        revision: u64
+        phase: freemix.command.LifecyclePhase
+        scheduled: Vec<EngineDomain>
+        realized: Vec<EngineDomain>
+    }
+}
+
+/// Build error for loading a project into the engine.
+@derive(Eq, Show, std.Json)
+pub enum EngineLoadError {
+    InvalidProject { errors: u64 }
+    TooFewInputs
+    TooManyInputs
+    SwitcherRefused { token: str }
+}
+
+// ---------------------------------------------------------------------------
+// ShowState: the single-writer durable production state.
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub struct ShowState {
+    pub name: str
+    pub frame_rate: freemix.types.FrameRate
+    pub inputs: Vec<ShowInput>
+    pub categories: Vec<freemix.model.InputCategory>
+    pub switcher: freemix.switcher.SwitcherState
+    pub buses: Vec<ShowBus>
+    pub master_gain_millidb: i64
+    pub master_muted: bool
+    pub scenes: Vec<freemix.model.Scene>
+    pub scene_flatten: Vec<freemix.model.SceneFlattenEntry>
+    pub grading: freemix.model.ProjectGrading
+    pub titles: Vec<ShowTitle>
+    pub media: Vec<ShowMedia>
+    pub playlist: freemix.model.Playlist
+    pub cues: Vec<ShowCueList>
+    pub scripts: Vec<ShowScript>
+    pub script_runs: Vec<ShowScriptRun>
+    pub shortcuts: Vec<freemix.model.Shortcut>
+    pub replay: ShowReplay
+    pub clocks: Vec<ShowClock>
+    pub recording_desired: Vec<bool>
+    pub project_locked: bool
+    pub history: ShowHistory
+    pub current_frame: u64
+    pub next_run: u64
+    pub next_title_id: u64
+    pub next_grade_id: u64
+    pub next_lut_id: u64
+    pub next_edit: u64
+    pub action_budget_used: u64
+}
+
+/// One audio bus fader/mute pair.
+@derive(Eq, Show, std.Json)
+pub struct ShowBus {
+    pub bus: freemix.types.BusId
+    pub name: str
+    pub gain_millidb: i64 = 0
+    pub muted: bool = false
+}
+
+pub fn default_recording_desired() -> Vec<bool> {
+    [false, false].to_vec()
+}
+
+/// A ready-to-use demo show: four inputs, Input 1 on Program, Input 2 on
+/// Preview, one bus, two streams? No streams until added; a clean show.
+pub fn ShowState.demo() -> ShowState {
+    let s = freemix.switcher.SwitcherState.initial()
+    ShowState {
+        name: "Demo ShowState"
+        frame_rate: freemix.types.FPS_30
+        inputs: [
+            ShowInput.initial(freemix.switcher.input(1), "Camera 1", EngineInputSource.Bars),
+            ShowInput.initial(freemix.switcher.input(2), "Camera 2", EngineInputSource.Color { r: 200, g: 40, b: 40, a: 255 }),
+            ShowInput.initial(freemix.switcher.input(3), "Camera 3", EngineInputSource.Color { r: 40, g: 200, b: 40, a: 255 }),
+            ShowInput.initial(freemix.switcher.input(4), "Camera 4", EngineInputSource.Color { r: 40, g: 40, b: 200, a: 255 }),
+        ].to_vec()
+        categories: []
+        switcher: s
+        buses: [
+            ShowBus { bus: freemix.switcher.bus(1), name: "Master", gain_millidb: 0, muted: false },
+        ].to_vec()
+        master_gain_millidb: 0
+        master_muted: false
+        scenes: []
+        scene_flatten: []
+        grading: freemix.model.ProjectGrading {}
+        titles: []
+        media: []
+        playlist: freemix.model.Playlist {}
+        cues: []
+        scripts: []
+        script_runs: []
+        shortcuts: []
+        replay: ShowReplay.default()
+        clocks: []
+        recording_desired: default_recording_desired()
+        project_locked: false
+        history: ShowHistory.empty()
+        current_frame: 0
+        next_run: 1
+        next_title_id: 1
+        next_grade_id: 1
+        next_lut_id: 1
+        next_edit: 1
+        action_budget_used: 0
+    }
+}
+
+/// Recorded command returned by pure refusal helpers (kept for control).
+@derive(Eq, Show, std.Json)
+pub struct EngineRejectionSummary {
+    pub code: freemix.command.RejectionCode
+    pub message: str
+}

@@ -1,0 +1,225 @@
+namespace freemix.preset
+
+priv fn t_json_rejects(text: str) -> bool {
+    try {
+        let _ = parse_json_document(text)?
+        false
+    } catch {
+        _ => true
+    }
+}
+
+priv fn t_json_malformed(text: str) -> Option<PresetError> {
+    try {
+        let _ = parse_json_document(text)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+}
+
+test "json: strict parser accepts the integer-only subset and typed fields" {
+    let value = parse_json_document("{\"a\": 1, \"b\": -2, \"c\": [true, false, null, \"x\\n\\u00e9\"], \"d\": {}}")?
+    let obj = JsonObject.new(move value, "root")?
+    assert obj.u16("a")? == 1
+    assert obj.i16("b")? == -2
+    let array_value = obj.take("c")?
+    let array = expect_json_array(move array_value, "c")?
+    assert array.len() == 4
+    assert array[0] is .Bool(true)
+    assert array[1] is .Bool(false)
+    assert array[2] is .Null
+    match array[3].clone() {
+        .String(text) => assert text == "x\né"
+        _ => assert false
+    }
+    let nested_value = obj.take("d")?
+    let nested = JsonObject.new(move nested_value, "d")?
+    nested.finish()?
+    obj.finish()?
+    match parse_json_document("\"\\ud83d\\ude00\"")? {
+        .String(text) => assert text == std.text.from_scalar(0x1f600)
+        _ => assert false
+    }
+    match parse_json_document("\"\\uD83D\\uDE00\"")? {
+        .String(text) => assert text == std.text.from_scalar(0x1f600)
+        _ => assert false
+    }
+    match parse_json_document(" \t\r\n[] \n")? {
+        .Array(items) => assert items.len() == 0
+        _ => assert false
+    }
+}
+
+test "json: malformed documents carry typed errors with offsets" {
+    assert t_json_rejects("")
+    assert t_json_rejects("{")
+    assert t_json_rejects("{\"a\": 1,}")
+    assert t_json_rejects("[1,]")
+    assert t_json_rejects("{\"a\": 1, \"a\": 2}")
+    assert t_json_rejects("{\"a\": 1.5}")
+    assert t_json_rejects("{\"a\": 1e3}")
+    assert t_json_rejects("{\"a\": 01}")
+    assert t_json_rejects("{} trailing")
+    assert t_json_rejects("[1 2]")
+    assert t_json_rejects("\"unterminated")
+    assert t_json_rejects(r#""bad\x""#)
+    assert t_json_rejects(r#""\u12""#)
+    assert t_json_rejects(r#""\ud800""#)
+    assert t_json_rejects(r#""\udc00""#)
+    assert t_json_rejects(r#""\ud800\u0041""#)
+    let ctrl = std.text.from_scalar(1)
+    let unescaped = "\"a${ctrl}b\""
+    let err = t_json_malformed(unescaped)
+    match err {
+        .Some(PresetError.Malformed { offset, message }) => {
+            assert offset == 2 && message.contains("control")
+        }
+        _ => assert false
+    }
+    // Leading zero and duplicate field offsets are reported.
+    let duplicate = t_json_malformed("{\"a\":1,\"a\":2}")
+    match duplicate {
+        .Some(PresetError.Malformed { message, .. }) => assert message.contains("duplicate")
+        _ => assert false
+    }
+    // Nesting deeper than MAX_JSON_DEPTH is refused.
+    let deep = std.text.Builder.new()
+    for _ in 0..70 {
+        deep.push_byte(91)
+    }
+    deep.push_byte(48)
+    for _ in 0..70 {
+        deep.push_byte(93)
+    }
+    assert t_json_rejects(deep.to_str())
+}
+
+test "json: object field access refuses unknown, missing, and mistyped fields" {
+    let value = parse_json_document("{\"a\": 1, \"s\": \"hi\", \"neg\": -3, \"big\": 65536}")?
+    let obj = JsonObject.new(move value, "thing")?
+    assert obj.has("a")
+    assert !obj.has("missing")
+    assert obj.string("s")? == "hi"
+    assert obj.i64("neg")? == -3
+    let unknown = try {
+        obj.finish()?
+        false
+    } catch {
+        PresetError.Malformed { offset, message } => offset == 0 && message.contains("unknown field")
+        _ => false
+    }
+    assert unknown
+    let value2 = parse_json_document("{\"a\": 1}")?
+    let obj2 = JsonObject.new(move value2, "thing")?
+    let missing = try {
+        let _ = obj2.take("nope")?
+        false
+    } catch {
+        PresetError.Malformed { message, .. } => message.contains("missing field")
+        _ => false
+    }
+    assert missing
+    let value3 = parse_json_document("{\"a\": \"x\"}")?
+    let obj3 = JsonObject.new(move value3, "thing")?
+    assert (try { let _ = obj3.u16("a")?; false } catch { _ => true })
+    let value4 = parse_json_document("{\"big\": 65536}")?
+    let obj4 = JsonObject.new(move value4, "thing")?
+    let overflow = try {
+        let _ = obj4.u16("big")?
+        false
+    } catch {
+        PresetError.Malformed { message, .. } => message.contains("exceeds u16")
+        _ => false
+    }
+    assert overflow
+    let value5 = parse_json_document("{\"n\": 9223372036854775808}")?
+    let obj5 = JsonObject.new(move value5, "thing")?
+    assert (try { let _ = obj5.i64("n")?; false } catch { _ => true })
+    let value6 = parse_json_document("{\"n\": -9223372036854775808}")?
+    let obj6 = JsonObject.new(move value6, "thing")?
+    assert obj6.i64("n")? == -9_223_372_036_854_775_807 - 1
+}
+
+test "json: quotes, escapes, hex colors, and canonical pretty output" {
+    let ctrl_one = std.text.from_scalar(1)
+    let raw = "line\n\"quote\"\\\t${ctrl_one}é😀"
+    let quoted = json_quote(raw)
+    let parsed = parse_json_document(quoted)?
+    match parsed {
+        .String(text) => assert text == raw
+        _ => assert false
+    }
+    let rgba = parse_hex_rgba("#ff0010ff")?
+    assert rgba[0] == 255 && rgba[1] == 0 && rgba[2] == 16 && rgba[3] == 255
+    assert write_hex_rgba([255, 0, 16, 255]) == "#ff0010ff"
+    let mixed = parse_hex_rgba("#FFaA00ff")?
+    assert mixed[1] == 170
+    assert (try { let _ = parse_hex_rgba("ff0010ff")?; false } catch { _ => true })
+    assert (try { let _ = parse_hex_rgba("#ff0010f")?; false } catch { _ => true })
+    assert (try { let _ = parse_hex_rgba("#gg0010ff")?; false } catch { _ => true })
+    let pretty = canonical_pretty("{\"a\":1,\"b\":[true,null]}")?
+    assert pretty == "{\n  \"a\": 1,\n  \"b\": [\n    true,\n    null\n  ]\n}\n"
+    // The pretty output is valid input to the strict parser.
+    let reparsed = parse_json_document(pretty)?
+    let obj = JsonObject.new(move reparsed, "pretty")?
+    assert obj.u16("a")? == 1
+    let b_value = obj.take("b")?
+    assert expect_json_array(move b_value, "b")?.len() == 2
+    obj.finish()?
+}
+
+test "property: json quote and parse round-trip arbitrary unicode strings" (seed: u64, mut t: std.Tape) {
+    for _ in 0..32 {
+        let builder = std.text.Builder.new()
+        let length = t.uint_span(0, 24)
+        for _ in 0..length {
+            match t.uint_span(0, 8) {
+                0 => builder.push_byte(34)
+                1 => builder.push_byte(92)
+                2 => builder.push_byte(10)
+                3 => builder.push_byte(9)
+                4 => {
+                    let _ = builder.push_scalar(1 + t.uint_span(0, 30).to_u32())
+                }
+                5 => {
+                    let _ = builder.push_scalar(0xe9u32)
+                }
+                6 => {
+                    let _ = builder.push_scalar(0x1f600u32)
+                }
+                _ => builder.push_byte((33 + t.uint_span(0, 90)).to_u8())
+            }
+        }
+        let raw = builder.to_str()
+        let quoted = json_quote(raw)
+        let parsed = parse_json_document(quoted)?
+        match parsed {
+            .String(text) => assert text == raw
+            _ => assert false
+        }
+        match parse_json_document(quoted)? {
+            .String(_) => ()
+            _ => assert false
+        }
+    }
+}
+
+test "property: malformed json never traps the parser" {
+    verify.property(.{ seed: 494, trials: 100 }) { mut t =>
+        let builder = std.text.Builder.new()
+        let length = t.uint_span(0, 20)
+        for _ in 0..length {
+            let b = t.uint_span(0, 96).to_u8()
+            let _ = builder.push_scalar(b.to_u32())
+        }
+        let text = builder.to_str()
+        let ok = try {
+            let _ = parse_json_document(text)?
+            true
+        } catch {
+            _ => false
+        }
+        ok || !ok
+    }
+}

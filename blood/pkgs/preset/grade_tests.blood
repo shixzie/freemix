@@ -1,0 +1,529 @@
+namespace freemix.preset
+
+const T_INVERT_CUBE: str = "TITLE \"Invert\"\nLUT_3D_SIZE 2\n1 1 1\n0 1 1\n1 0 1\n0 0 1\n1 1 0\n0 1 0\n1 0 0\n0 0 0\n"
+
+priv fn t_grade_warm() -> Grade {
+    let grade = Grade.identity()
+    grade.saturation_permille = 1300
+    grade
+}
+
+priv fn t_grade_valid(grade: Grade) -> bool {
+    try {
+        grade.validate()?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn t_cube_rejects(source: str) -> bool {
+    try {
+        let _ = parse_cube_info(source)?
+        false
+    } catch {
+        _ => true
+    }
+}
+
+priv fn t_grade_fixture() -> str {
+    """
+    {"schema_version": 118, "kind": "grade", "name": "Warm",
+     "grade": {"enabled": true, "white_balance": {"temperature": 0, "tint": 0},
+      "exposure_millistops": 0, "contrast": {"amount": 0, "pivot_bp": 5000},
+      "saturation_permille": 1300,
+      "wheels": {"lift": {"x": 0, "y": 0, "master": 0}, "gamma": {"x": 0, "y": 0, "master": 0},
+                 "gain": {"x": 0, "y": 0, "master": 0}, "offset": {"x": 0, "y": 0, "master": 0}},
+      "curves": {"master": [{"x": 0, "y": 0}, {"x": 10000, "y": 10000}],
+                 "red": [{"x": 0, "y": 0}, {"x": 10000, "y": 10000}],
+                 "green": [{"x": 0, "y": 0}, {"x": 10000, "y": 10000}],
+                 "blue": [{"x": 0, "y": 0}, {"x": 10000, "y": 10000}]},
+      "hue_curves": {"hue_vs_hue": [], "hue_vs_saturation": [], "luma_vs_saturation": []},
+      "lut": null},
+     "lut": null}
+    """
+}
+
+test "grade: fixture matching source schema keys decodes and round-trips" {
+    let preset = decode_grade_preset_file(t_grade_fixture())?
+    assert preset.name == "Warm"
+    assert preset.lut is .None
+    assert preset.grade == t_grade_warm()
+    preset.grade.validate()?
+    let encoded = encode_grade_preset_file(preset.clone())?
+    assert encoded.starts_with("{\n  \"schema_version\": 118,")
+    assert encoded.contains("\"kind\": \"grade\"")
+    assert encoded.contains("\"saturation_permille\": 1300")
+    assert encoded.ends_with("\n")
+    let again = decode_grade_preset_file(encoded)?
+    assert again == preset
+    // Encoding is deterministic and idempotent.
+    assert encode_grade_preset_file(again)? == encoded
+}
+
+test "grade: validation enforces every documented bound" {
+    assert t_grade_valid(Grade.identity())
+    let custom = Grade.identity()
+    custom.white_balance = GradeWhiteBalance { temperature: 1000, tint: -1000 }
+    custom.exposure_millistops = -4000
+    custom.contrast = GradeContrast { amount: 1000, pivot_bp: 10_000 }
+    custom.saturation_permille = 3000
+    custom.wheels.lift = GradeWheel { x: 600, y: 800, master: -1000 }
+    custom.wheels.offset = GradeWheel { x: 0, y: -1000, master: 1000 }
+    custom.lut = .Some(GradeLutRef { asset_uri: "asset://luts/7.cube", strength_permille: 1000 })
+    assert t_grade_valid(custom)
+
+    let bad = Grade.identity()
+    bad.white_balance.temperature = 1001
+    assert !t_grade_valid(bad)
+    let bad_tint = Grade.identity()
+    bad_tint.white_balance.tint = -1001
+    assert !t_grade_valid(bad_tint)
+    let bad_exp = Grade.identity()
+    bad_exp.exposure_millistops = 4001
+    assert !t_grade_valid(bad_exp)
+    let bad_contrast = Grade.identity()
+    bad_contrast.contrast.amount = -1001
+    assert !t_grade_valid(bad_contrast)
+    let bad_pivot = Grade.identity()
+    bad_pivot.contrast.pivot_bp = 10_001
+    assert !t_grade_valid(bad_pivot)
+    let bad_sat = Grade.identity()
+    bad_sat.saturation_permille = 3001
+    assert !t_grade_valid(bad_sat)
+    let bad_radius = Grade.identity()
+    bad_radius.wheels.gain = GradeWheel { x: 600, y: 801, master: 0 }
+    assert !t_grade_valid(bad_radius)
+    let bad_master = Grade.identity()
+    bad_master.wheels.gamma = GradeWheel { x: 0, y: 0, master: 1001 }
+    assert !t_grade_valid(bad_master)
+
+    let one_point: Vec<GradeCurvePoint> = Vec.new()
+    one_point.push(GradeCurvePoint { x: 0, y: 0 })
+    let bad_curve = Grade.identity()
+    bad_curve.curves.master = GradeCurve { points: one_point }
+    assert !t_grade_valid(bad_curve)
+
+    let bad_start_pts: Vec<GradeCurvePoint> = Vec.new()
+    bad_start_pts.push(GradeCurvePoint { x: 100, y: 0 })
+    bad_start_pts.push(GradeCurvePoint { x: 10_000, y: 10_000 })
+    let bad_start = Grade.identity()
+    bad_start.curves.red = GradeCurve { points: bad_start_pts }
+    assert !t_grade_valid(bad_start)
+
+    let bad_end_pts: Vec<GradeCurvePoint> = Vec.new()
+    bad_end_pts.push(GradeCurvePoint { x: 0, y: 0 })
+    bad_end_pts.push(GradeCurvePoint { x: 9_999, y: 10_000 })
+    let bad_end = Grade.identity()
+    bad_end.curves.green = GradeCurve { points: bad_end_pts }
+    assert !t_grade_valid(bad_end)
+
+    let bad_order_pts: Vec<GradeCurvePoint> = Vec.new()
+    bad_order_pts.push(GradeCurvePoint { x: 0, y: 0 })
+    bad_order_pts.push(GradeCurvePoint { x: 5_000, y: 100 })
+    bad_order_pts.push(GradeCurvePoint { x: 5_000, y: 200 })
+    bad_order_pts.push(GradeCurvePoint { x: 10_000, y: 10_000 })
+    let bad_order = Grade.identity()
+    bad_order.curves.blue = GradeCurve { points: bad_order_pts }
+    assert !t_grade_valid(bad_order)
+
+    let bad_coord_pts: Vec<GradeCurvePoint> = Vec.new()
+    bad_coord_pts.push(GradeCurvePoint { x: 0, y: 10_001 })
+    bad_coord_pts.push(GradeCurvePoint { x: 10_000, y: 10_000 })
+    let bad_coord = Grade.identity()
+    bad_coord.curves.master = GradeCurve { points: bad_coord_pts }
+    assert !t_grade_valid(bad_coord)
+
+    let bad_hue_pts: Vec<GradeHuePoint> = Vec.new()
+    bad_hue_pts.push(GradeHuePoint { position: 3600, value: 0 })
+    let bad_hue = Grade.identity()
+    bad_hue.hue_curves.hue_vs_hue = GradeHueCurve { points: bad_hue_pts }
+    assert !t_grade_valid(bad_hue)
+
+    let bad_luma_pts: Vec<GradeHuePoint> = Vec.new()
+    bad_luma_pts.push(GradeHuePoint { position: 10_001, value: 0 })
+    let bad_luma = Grade.identity()
+    bad_luma.hue_curves.luma_vs_saturation = GradeHueCurve { points: bad_luma_pts }
+    assert !t_grade_valid(bad_luma)
+
+    let bad_hue_value_pts: Vec<GradeHuePoint> = Vec.new()
+    bad_hue_value_pts.push(GradeHuePoint { position: 0, value: 1001 })
+    let bad_hue_value = Grade.identity()
+    bad_hue_value.hue_curves.hue_vs_saturation = GradeHueCurve { points: bad_hue_value_pts }
+    assert !t_grade_valid(bad_hue_value)
+
+    let bad_hue_order_pts: Vec<GradeHuePoint> = Vec.new()
+    bad_hue_order_pts.push(GradeHuePoint { position: 10, value: 0 })
+    bad_hue_order_pts.push(GradeHuePoint { position: 10, value: 1 })
+    let bad_hue_order = Grade.identity()
+    bad_hue_order.hue_curves.hue_vs_hue = GradeHueCurve { points: bad_hue_order_pts }
+    assert !t_grade_valid(bad_hue_order)
+
+    for uri in [
+        "file:///x.cube",
+        "asset://luts/",
+        "asset://luts/../escape.cube",
+        "asset://luts/a/../b.cube",
+        "asset://luts//x.cube",
+        "asset://luts/a/./b.cube",
+        "asset://luts/a\\b.cube",
+        "asset://luts/a:b.cube",
+    ] {
+        let bad_uri = Grade.identity()
+        bad_uri.lut = .Some(GradeLutRef { asset_uri: uri.clone(), strength_permille: 500 })
+        assert !t_grade_valid(bad_uri)
+    }
+    let long_path = std.text.repeat("a", 1012)
+    let long_uri = "asset://luts/${long_path}"
+    let bad_long = Grade.identity()
+    bad_long.lut = .Some(GradeLutRef { asset_uri: long_uri, strength_permille: 500 })
+    assert !t_grade_valid(bad_long)
+    let bad_strength = Grade.identity()
+    bad_strength.lut = .Some(GradeLutRef { asset_uri: "asset://luts/1.cube", strength_permille: 1001 })
+    assert !t_grade_valid(bad_strength)
+    let disabled = Grade.identity()
+    disabled.enabled = false
+    assert disabled.is_identity()
+    let zero_lut_strength = Grade.identity()
+    zero_lut_strength.lut = .Some(GradeLutRef { asset_uri: "asset://luts/1.cube", strength_permille: 0 })
+    assert zero_lut_strength.is_identity()
+}
+
+test "grade: LUT filename and relative path safety" {
+    assert is_sibling_lut_name("Warm.cube")
+    assert is_sibling_lut_name("big look.cube")
+    assert !is_sibling_lut_name("../escape.cube")
+    assert !is_sibling_lut_name("dir/x.cube")
+    assert !is_sibling_lut_name("dir\\x.cube")
+    assert !is_sibling_lut_name(".cube")
+    assert !is_sibling_lut_name("x.CUBE")
+    assert !is_sibling_lut_name("x.txt")
+    assert !is_sibling_lut_name("x:y.cube")
+    assert !is_sibling_lut_name(std.text.repeat("a", 251).clone())
+    let ctrl = std.text.from_scalar(1)
+    assert !is_sibling_lut_name("a${ctrl}b.cube")
+    assert is_safe_relative_lut_path("luts/Warm.cube")
+    assert is_safe_relative_lut_path("Warm.cube")
+    for path in ["/abs.x", "a//b", "a/../b", "a/./b", "../b", "./b", "a\\b", "C:/b", "", "a/", "/"] {
+        assert !is_safe_relative_lut_path(path)
+    }
+    assert !is_safe_relative_lut_path("a${ctrl}b")
+}
+
+test "property: LUT path safety rejects traversal and absolute paths" (seed: u64, mut t: std.Tape) {
+    let alphabet = "/\\..:abc123"
+    for _ in 0..64 {
+        let builder = std.text.Builder.new()
+        let length = t.uint_span(0, 14)
+        for _ in 0..length {
+            let index = t.uint_span(0, alphabet.len() - 1)
+            builder.push_byte(alphabet.byte(index))
+        }
+        let path = builder.to_str()
+        let safe = is_safe_relative_lut_path(path)
+        if safe {
+            assert !path.is_empty()
+            assert !path.starts_with("/") && !path.starts_with("\\")
+            assert !path.contains("\\") && !path.contains(":")
+            for segment in path.split("/") {
+                assert !segment.is_empty() && segment != "." && segment != ".."
+            }
+            let uri = "asset://luts/${path}"
+            validate_lut_uri(uri)?
+        } else {
+            let uri = "asset://luts/${path}"
+            let refused = try {
+                validate_lut_uri(uri)?
+                false
+            } catch {
+                _ => true
+            }
+            assert refused || path.len() > 1011
+        }
+    }
+}
+
+test "property: sibling LUT names have no directory or control bytes" (seed: u64, mut t: std.Tape) {
+    let alphabet = "/\\.:abcube "
+    for _ in 0..64 {
+        let builder = std.text.Builder.new()
+        let length = t.uint_span(0, 18)
+        for _ in 0..length {
+            let index = t.uint_span(0, alphabet.len() - 1)
+            builder.push_byte(alphabet.byte(index))
+        }
+        let name = builder.to_str()
+        if is_sibling_lut_name(name) {
+            assert name.len() <= 255 && name.len() > 5
+            assert name.ends_with(".cube") && !name.starts_with(".")
+            assert !name.contains("/") && !name.contains("\\") && !name.contains(":")
+        }
+    }
+}
+
+test "grade: .cube parser validates headers, sizes, domains, and finite rows" {
+    let invert = parse_cube_info(T_INVERT_CUBE)?
+    assert invert.kind == CubeLutKind.ThreeD
+    assert invert.size == 2 && invert.entries == 8
+    match invert.title {
+        .Some(title) => assert title == "Invert"
+        .None => assert false
+    }
+    assert invert.warnings.len() == 0
+    assert invert.domain_min[0] == 0.0 && invert.domain_max[0] == 1.0
+
+    let bom = std.text.from_utf8_slice([239u8, 187u8, 191u8])?
+    let one_d = parse_cube_info("${bom}# header\r\nTITLE \"Film 2\"\nDOMAIN_MIN -1 0 -2\r\nLUT_1D_SIZE\t3\nDOMAIN_MAX 1 4 2\nUNKNOWN_WORD yes\n-1 0 2\n0 2 0 # middle\n1 4 -2")?
+    assert one_d.kind == CubeLutKind.OneD && one_d.size == 3 && one_d.entries == 3
+    assert one_d.warnings.len() == 1
+    match one_d.title {
+        .Some(title) => assert title == "Film 2"
+        .None => assert false
+    }
+    assert one_d.domain_min[1] == 0.0 && one_d.domain_max[1] == 4.0
+
+    let ranged = parse_cube_info("LUT_3D_SIZE 2\nLUT_3D_INPUT_RANGE 0 2\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1")?
+    assert ranged.domain_max[0] == 2.0 && ranged.entries == 8
+
+    assert t_cube_rejects("")
+    assert t_cube_rejects("# only\n0 0 0")
+    assert t_cube_rejects("0 0 0")
+    assert t_cube_rejects("LUT_1D_SIZE 2\n0 0 0")
+    assert t_cube_rejects("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n2 2 2")
+    assert t_cube_rejects("LUT_1D_SIZE 2\n0 1")
+    assert t_cube_rejects("LUT_1D_SIZE 2\n0 nope 1")
+    assert t_cube_rejects("LUT_1D_SIZE 2\n0 NaN 0\n1 1 1")
+    assert t_cube_rejects("FOO 2")
+    assert t_cube_rejects("LUT_1D_SIZE 1")
+    assert t_cube_rejects("LUT_1D_SIZE 65537")
+    assert t_cube_rejects("LUT_3D_SIZE 66")
+    assert t_cube_rejects("LUT_3D_SIZE 2\nLUT_1D_SIZE 4")
+    assert t_cube_rejects("LUT_1D_SIZE 2\nLUT_1D_SIZE 2\n0 0 0\n1 1 1")
+    assert t_cube_rejects("LUT_1D_SIZE 2\n0 0 0\n1 1 1\nTITLE \"late\"")
+    assert t_cube_rejects("LUT_1D_SIZE 2\n0 0 0\nDOMAIN_MIN 0 0 0")
+    assert t_cube_rejects("TITLE not quoted")
+    assert t_cube_rejects("TITLE \"open")
+    assert t_cube_rejects("TITLE \"a\" extra")
+    assert t_cube_rejects("TITLE \"a\"\nTITLE \"b\"")
+    assert t_cube_rejects("DOMAIN_MIN 0 0 0\nDOMAIN_MIN 0 0 0")
+    assert t_cube_rejects("LUT_1D_SIZE 2\nDOMAIN_MIN 1 0 0\n0 0 0\n1 1 1")
+    let reordered_domain = parse_cube_info("LUT_1D_SIZE 2\nDOMAIN_MAX 1 1 1\nDOMAIN_MIN 0 0 0\n0 0 0\n1 1 1")?
+    assert reordered_domain.entries == 2
+    assert t_cube_rejects("LUT_3D_SIZE 2")
+    assert t_cube_rejects("LUT_1D_SIZE 2 extra\n0 0 0\n1 1 1")
+}
+
+test "grade: builtin preset library matches fm-grade presets" {
+    let presets = builtin_grade_presets()
+    assert presets.len() == 6
+    let expected_ids = ["neutral", "warm", "cool", "punchy", "faded", "bw"]
+    let expected_names = ["Neutral", "Warm", "Cool", "Punchy", "Faded", "B&W"]
+    for i in 0..6 {
+        assert presets[i].id == expected_ids[i]
+        assert presets[i].name == expected_names[i]
+        presets[i].grade.validate()?
+        let looked_up = builtin_grade(expected_ids[i])
+        match looked_up {
+            .Some(found) => assert found.id == expected_ids[i] && found.grade == presets[i].grade
+            .None => assert false
+        }
+    }
+    assert builtin_grade("missing") is .None
+    assert presets[0].grade.is_identity()
+    assert !presets[1].grade.is_identity()
+    assert presets[1].grade.white_balance.temperature == 250 && presets[1].grade.white_balance.tint == -50
+    assert presets[1].grade.saturation_permille == 1050
+    assert presets[2].grade.white_balance.temperature == -250 && presets[2].grade.white_balance.tint == 50
+    assert presets[3].grade.contrast.amount == 250 && presets[3].grade.saturation_permille == 1300
+    assert presets[4].grade.contrast.amount == -150 && presets[4].grade.saturation_permille == 750
+    assert presets[4].grade.wheels.lift.master == 100
+    assert presets[4].grade.curves.master.points.len() == 2
+    assert presets[4].grade.curves.master.points[0].y == 600
+    assert presets[4].grade.curves.master.points[1].y == 9400
+    assert presets[5].grade.saturation_permille == 0 && presets[5].grade.contrast.amount == 100
+}
+
+test "grade: preset files validate names, LUT shapes, and strict envelope" {
+    let with_ref_grade = t_grade_warm()
+    with_ref_grade.lut = .Some(GradeLutRef { asset_uri: "asset://luts/7.cube", strength_permille: 600 })
+    let with_ref = GradePresetFile { name: "Warm", grade: with_ref_grade, lut: .None }
+    let refused_ref = try {
+        let _ = encode_grade_preset_file(with_ref)?
+        false
+    } catch {
+        _ => true
+    }
+    assert refused_ref
+
+    let embedded = GradePresetFile {
+        name: "Warm"
+        grade: t_grade_warm()
+        lut: .Some(GradeFileLut { name: "Invert", strength_permille: 600, source: GradeLutSource.Embedded(T_INVERT_CUBE) })
+    }
+    let text = encode_grade_preset_file(embedded)?
+    assert text.contains("\"cube\": \"TITLE \\\"Invert\\\"\\nLUT_3D_SIZE 2")
+    let decoded = decode_grade_preset_file(text)?
+    assert decoded == embedded
+    match decoded.lut {
+        .Some(_) => ()
+        .None => assert false
+    }
+
+    let sibling = GradePresetFile {
+        name: "Big Look"
+        grade: t_grade_warm()
+        lut: .Some(GradeFileLut { name: "Invert", strength_permille: 600, source: GradeLutSource.Sibling("Big Look.cube") })
+    }
+    let sibling_text = encode_grade_preset_file(sibling)?
+    assert sibling_text.contains("\"file\": \"Big Look.cube\"")
+    assert decode_grade_preset_file(sibling_text)? == sibling
+
+    // Strict envelope refusals.
+    let schema_bad = text.replace("\"schema_version\": 118", "\"schema_version\": 117")
+    let schema_refused = try {
+        let _ = decode_grade_preset_file(schema_bad)?
+        false
+    } catch {
+        PresetError.UnsupportedSchema { found, supported } => found == 117 && supported == 118
+        _ => false
+    }
+    assert schema_refused
+    let kind_bad = text.replace("\"kind\": \"grade\"", "\"kind\": \"animation_preset\"")
+    let kind_refused = try {
+        let _ = decode_grade_preset_file(kind_bad)?
+        false
+    } catch {
+        PresetError.WrongKind { found, expected } => found == "animation_preset" && expected == "grade"
+        _ => false
+    }
+    assert kind_refused
+    let extra = text.replace("\"kind\": \"grade\"", "\"kind\": \"grade\", \"id\": 1")
+    assert (try { let _ = decode_grade_preset_file(extra)?; false } catch { _ => true })
+    let blank_name = text.replace("\"name\": \"Warm\"", "\"name\": \" \"")
+    assert (try { let _ = decode_grade_preset_file(blank_name)?; false } catch { _ => true })
+    let control_name = text.replace("\"name\": \"Warm\"", "\"name\": \"Wa\\u0001rm\"")
+    assert (try { let _ = decode_grade_preset_file(control_name)?; false } catch { _ => true })
+    let long_name = std.text.repeat("a", 129)
+    let long_preset = GradePresetFile { name: long_name, grade: t_grade_warm(), lut: .None }
+    assert (try { let _ = encode_grade_preset_file(long_preset)?; false } catch { _ => true })
+
+    // Use a direct compact document instead of fragile pretty replacement.
+    let lut_both = "{\"schema_version\": 118, \"kind\": \"grade\", \"name\": \"Warm\", \"grade\": ${grade_to_compact_json(t_grade_warm())}, \"lut\": {\"name\": \"Invert\", \"strength_permille\": 600, \"cube\": \"TITLE \\\"I\\\"\\nLUT_1D_SIZE 2\\n0 0 0\\n1 1 1\", \"file\": \"x.cube\"}}"
+    assert (try { let _ = decode_grade_preset_file(lut_both)?; false } catch { _ => true })
+    let lut_neither = "{\"schema_version\": 118, \"kind\": \"grade\", \"name\": \"Warm\", \"grade\": ${grade_to_compact_json(t_grade_warm())}, \"lut\": {\"name\": \"Invert\", \"strength_permille\": 600}}"
+    assert (try { let _ = decode_grade_preset_file(lut_neither)?; false } catch { _ => true })
+    let lut_escape = "{\"schema_version\": 118, \"kind\": \"grade\", \"name\": \"Warm\", \"grade\": ${grade_to_compact_json(t_grade_warm())}, \"lut\": {\"name\": \"Invert\", \"strength_permille\": 600, \"file\": \"../escape.cube\"}}"
+    assert (try { let _ = decode_grade_preset_file(lut_escape)?; false } catch { _ => true })
+    let lut_bad_cube = "{\"schema_version\": 118, \"kind\": \"grade\", \"name\": \"Warm\", \"grade\": ${grade_to_compact_json(t_grade_warm())}, \"lut\": {\"name\": \"Invert\", \"strength_permille\": 600, \"cube\": \"LUT_3D_SIZE 9\"}}"
+    assert (try { let _ = decode_grade_preset_file(lut_bad_cube)?; false } catch { _ => true })
+
+    // Large embedded LUT is refused.
+    let large_builder = std.text.Builder.new()
+    while large_builder.to_str().len() <= MAX_EMBEDDED_LUT_BYTES {
+        large_builder.push_str("# padding comment line to exceed the embed limit\n")
+    }
+    large_builder.push_str(T_INVERT_CUBE)
+    let large_lut = GradePresetFile {
+        name: "Big"
+        grade: t_grade_warm()
+        lut: .Some(GradeFileLut { name: "Invert", strength_permille: 600, source: GradeLutSource.Embedded(large_builder.to_str()) })
+    }
+    assert (try { let _ = encode_grade_preset_file(large_lut)?; false } catch { _ => true })
+
+    assert sibling_lut_name("big look.fmgrade") == "big look.cube"
+    assert sibling_lut_name("look.fmgrade") == "look.cube"
+    assert sibling_lut_name("a.b.fmgrade") == "a.b.cube"
+    assert sibling_lut_name(".fmgrade") == "lut.cube"
+    assert sibling_lut_name("dir/.fmgrade") == "lut.cube"
+    assert sibling_lut_name("") == "lut.cube"
+}
+
+test "grade: write and read presets with embedded and sibling LUTs under MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/show")?
+        let embedded = GradePresetFile {
+            name: "Warm"
+            grade: t_grade_warm()
+            lut: .Some(GradeFileLut { name: "Invert", strength_permille: 600, source: GradeLutSource.Embedded(T_INVERT_CUBE) })
+        }
+        let embedded_path = "/show/warm.fmgrade"
+        write_grade_preset_file(embedded_path, "Warm", t_grade_warm(), .Some(GradeExportLut { name: "Invert", strength_permille: 600, text: .Some(T_INVERT_CUBE.clone()) }), false)?
+        let loaded = read_grade_preset_file(embedded_path)?
+        assert loaded.name == "Warm" && loaded.grade == t_grade_warm()
+        match loaded.lut {
+            .Some(lut) => assert lut.text == T_INVERT_CUBE && lut.name == "Invert" && lut.strength_permille == 600
+            .None => assert false
+        }
+        let written_text = std.sys.Fs.read_text(embedded_path)?
+        assert decode_grade_preset_file(written_text)? == embedded
+
+        // Large LUT goes to the sibling .cube.
+        let large_builder = std.text.Builder.new()
+        while large_builder.to_str().len() <= MAX_EMBEDDED_LUT_BYTES {
+            large_builder.push_str("# padding comment line to exceed the embed limit\n")
+        }
+        large_builder.push_str(T_INVERT_CUBE)
+        let large_text = large_builder.to_str()
+        let big_path = "/show/big look.fmgrade"
+        let exported = write_grade_preset_file(big_path, "Big", t_grade_warm(), .Some(GradeExportLut { name: "Invert", strength_permille: 600, text: .Some(large_text.clone()) }), false)?
+        match exported {
+            .Some(ExportedGradeLut.Sibling { path, written }) => {
+                assert path == "/show/big look.cube" && written
+            }
+            _ => assert false
+        }
+        assert sibling_lut_name(big_path) == "big look.cube"
+        assert std.sys.Fs.exists("/show/big look.cube")?
+        let big_doc = std.sys.Fs.read_text(big_path)?
+        assert big_doc.contains("\"file\": \"big look.cube\"")
+        let big_loaded = read_grade_preset_file(big_path)?
+        match big_loaded.lut {
+            .Some(lut) => assert lut.text == large_text
+            .None => assert false
+        }
+
+        // Missing source names a sibling without writing it; reading fails.
+        let missing = "/show/missing.fmgrade"
+        let exported_missing = write_grade_preset_file(missing, "Missing", t_grade_warm(), .Some(GradeExportLut { name: "Gone", strength_permille: 1000, text: .None }), false)?
+        match exported_missing {
+            .Some(ExportedGradeLut.Sibling { path, written }) => assert path == "/show/missing.cube" && !written
+            _ => assert false
+        }
+        assert !std.sys.Fs.exists("/show/missing.cube")?
+        assert (try { let _ = read_grade_preset_file(missing)?; false } catch { _ => true })
+        std.sys.Fs.write_atomic("/show/missing.cube", std.bytes.of_str(T_INVERT_CUBE))?
+        let recovered = read_grade_preset_file(missing)?
+        match recovered.lut {
+            .Some(_) => ()
+            .None => assert false
+        }
+
+        // An existing sibling LUT is not replaced unless confirmed.
+        std.sys.Fs.write_atomic("/show/clash.cube", std.bytes.of_str("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n"))?
+        let clash_refused = try {
+            let _ = write_grade_preset_file("/show/clash.fmgrade", "Clash", t_grade_warm(), .Some(GradeExportLut { name: "Invert", strength_permille: 1000, text: .Some(large_text.clone()) }), false)?
+            false
+        } catch {
+            PresetError.LutFileExists { path } => path == "/show/clash.cube"
+            _ => false
+        }
+        assert clash_refused
+        assert !std.sys.Fs.exists("/show/clash.fmgrade")?
+        let sentinel = std.sys.Fs.read_text("/show/clash.cube")?
+        assert sentinel == "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n"
+        write_grade_preset_file("/show/clash.fmgrade", "Clash", t_grade_warm(), .Some(GradeExportLut { name: "Invert", strength_permille: 1000, text: .Some(large_text.clone()) }), true)?
+        match read_grade_preset_file("/show/clash.fmgrade")?.lut {
+            .Some(_) => ()
+            .None => assert false
+        }
+
+        // Atomic replacement leaves no temp files, and a missing directory fails cleanly.
+        std.sys.Fs.make_dir_all("/atomic")?
+        write_grade_preset_file("/atomic/x.fmgrade", "First", t_grade_warm(), .None, false)?
+        write_grade_preset_file("/atomic/x.fmgrade", "Second", t_grade_warm(), .None, false)?
+        assert read_grade_preset_file("/atomic/x.fmgrade")?.name == "Second"
+        let entries = std.sys.Fs.list("/atomic")?
+        assert entries.len() == 1 && entries[0].name == "x.fmgrade"
+        assert (try { let _ = write_grade_preset_file("/missing/x.fmgrade", "X", t_grade_warm(), .None, false)?; false } catch { PresetError.Io { .. } => true, _ => false })
+    }
+}

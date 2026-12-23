@@ -1,0 +1,268 @@
+namespace freemix.control
+
+// ---------------------------------------------------------------------------
+// Persistence recovery and maintenance helpers over ProjectPersistence.
+// All of these are service helpers (`needs { ProjectPersistence }`) so the
+// authority layer and tests share one exact code path with real journal
+// appends, checkpoints, autosave and crash recovery.
+// ---------------------------------------------------------------------------
+
+pub fn authority_error_from_persistence(
+    error: freemix.persistence.PersistenceError,
+) -> freemix.ingress.AuthorityError {
+    freemix.ingress.AuthorityError.Unavailable {
+        detail: error.message()
+    }
+}
+
+pub fn load_error_authority() -> freemix.ingress.AuthorityError {
+    freemix.ingress.AuthorityError.Internal {
+        detail: "persisted project cannot be loaded into the engine".clone()
+    }
+}
+
+pub fn persistence_error_detail(error: freemix.persistence.PersistenceError) -> str {
+    error.message()
+}
+
+fn rejection_code_from_text(code: str) -> freemix.command.RejectionCode {
+    match code {
+        "permission_denied" => freemix.command.RejectionCode.PermissionDenied
+        "deadline_exceeded" => freemix.command.RejectionCode.DeadlineExceeded
+        "revision_conflict" => freemix.command.RejectionCode.RevisionConflict
+        "invalid_command" => freemix.command.RejectionCode.InvalidCommand
+        "not_found" => freemix.command.RejectionCode.NotFound
+        "conflict" => freemix.command.RejectionCode.Conflict
+        "unavailable" => freemix.command.RejectionCode.Unavailable
+        "resource_exhausted" => freemix.command.RejectionCode.ResourceExhausted
+        _ => freemix.command.RejectionCode.Internal
+    }
+}
+
+/// Converts persisted journal receipts into engine command receipts so a
+/// recovered authority replays duplicate idempotency keys without re-applying
+/// state or advancing the revision. The synthesized `EngineOutcome` keeps the
+/// original target frame (zero encodes `None`; see submit persistence).
+pub fn restore_receipts_from_persisted(
+    receipts: Vec<freemix.persistence.PersistedReceipt>,
+) -> Vec<(freemix.command.IdempotencyKey, freemix.command.CommandReceipt<Vec<freemix.engine.EngineOutcome>>)> {
+    let out: Vec<(freemix.command.IdempotencyKey, freemix.command.CommandReceipt<Vec<freemix.engine.EngineOutcome>>)> = Vec.new()
+    for receipt in receipts {
+        let key = freemix.command.IdempotencyKey.new(receipt.idempotency_key.clone())
+        let command_id = freemix.command.CommandId.new(receipt.command_id.clone())
+        let restored: freemix.command.CommandReceipt<Vec<freemix.engine.EngineOutcome>> = match receipt.outcome.clone() {
+            .Accepted { revision, target_frame } => {
+                let scheduled: Option<u64> = if target_frame == 0 {
+                    Option.None
+                } else {
+                    Option.Some(target_frame)
+                }
+                let outcomes: Vec<freemix.engine.EngineOutcome> = [freemix.engine.EngineOutcome {
+                    class: freemix.engine.EngineCommandClass.LiveOperation
+                    events: 0
+                    undo_depth: 0
+                    redo_depth: 0
+                    scheduled_frame: scheduled
+                }].to_vec()
+                freemix.command.CommandReceipt.Accepted {
+                    command_id
+                    acceptance: freemix.command.AcceptedReceipt {
+                        revision: freemix.command.Revision.new(revision)
+                        result: outcomes
+                    }
+                }
+            }
+            .Rejected { current_revision, code, message, retryable } => {
+                let rejection = freemix.command.Rejection.new(
+                    rejection_code_from_text(code.clone()),
+                    message.clone(),
+                ).retryable(retryable)
+                freemix.command.CommandReceipt.Rejected {
+                    command_id
+                    rejection: freemix.command.RejectedReceipt {
+                        rejection
+                        current_revision: freemix.command.Revision.new(current_revision)
+                    }
+                }
+            }
+        }
+        out.push((key, restored))
+    }
+    out
+}
+
+pub fn config_from_core(core: ControlCore) -> ControlConfig {
+    ControlConfig {
+        server: core.server.clone()
+        project_template: core.project_template.clone()
+        initial_show: Option.None
+        bundle_root: core.bundle_root.clone()
+        retained_batches: core.retained_limit
+        checkpoint_interval_commits: core.checkpoint_interval_commits
+        checkpoint_interval_ms: core.checkpoint_interval_ms
+        autosave_retain: core.autosave_retain
+        now_ms: core.now_ms
+    }
+}
+
+/// Recovers a bundle into a fresh ControlCore: manifest project -> ShowState,
+/// journal revision + receipts -> restore_authority. `config.server` supplies
+/// the identity (bump it with `ControlCore.next_server_identity` on open/new).
+pub fn recover_control_core(
+    config: ControlConfig,
+    root: str,
+) -> ControlCore needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError } {
+    let recovered = try {
+        freemix.persistence.ProjectPersistence.recover(root.clone())?
+    } catch {
+        error => fail authority_error_from_persistence(error)
+    }
+    let show = try {
+        freemix.engine.from_project(recovered.project.clone())?
+    } catch {
+        _ => fail load_error_authority()
+    }
+    let receipts = restore_receipts_from_persisted(recovered.receipts.clone())
+    let revision = freemix.command.Revision.new(recovered.last_revision)
+    let event_sequence = freemix.command.EventSequence.new(recovered.last_revision)
+    let epoch = freemix.command.StateEpoch.new(config.server.state_epoch)
+    let engine = freemix.engine.restore_authority(
+        show
+        epoch
+        revision
+        event_sequence
+        receipts,
+    )
+    let limit = if config.retained_batches >= 1 {
+        config.retained_batches
+    } else {
+        CONTROL_RETAINED_BATCHES
+    }
+    ControlCore {
+        engine
+        runtime: freemix.engine.EngineRuntime.new()
+        server: config.server.clone()
+        project_template: recovered.project.clone()
+        batches: Vec.new()
+        runtime_events: Vec.new()
+        bundle_root: Option.Some(root.clone())
+        journal_sequence: recovered.head_sequence
+        commits_since_checkpoint: 0
+        last_checkpoint_ms: config.now_ms
+        now_frame: 0
+        now_ms: config.now_ms
+        retained_limit: limit
+        checkpoint_interval_commits: config.checkpoint_interval_commits
+        checkpoint_interval_ms: config.checkpoint_interval_ms
+        autosave_retain: config.autosave_retain
+    }
+}
+
+/// Opens a project bundle into a new authority with a bumped state epoch and
+/// log id, so previously connected clients receive an IdentityChanged
+/// snapshot on their next handshake.
+pub fn open_control_project(
+    core: ControlCore,
+    root: str,
+) -> ControlCore needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError } {
+    let config = config_from_core(core)
+    config.server = ControlCore.next_server_identity(config.server.clone())
+    config.bundle_root = Option.Some(root.clone())
+    recover_control_core(config, root)?
+}
+
+/// Creates a fresh project authority with a bumped epoch/log id, persists the
+/// manifest to the attached bundle root (if any), and restores journal
+/// revision alignment from that bundle so subsequent appends stay consistent.
+pub fn new_control_project(
+    core: ControlCore,
+    project: freemix.model.Project,
+) -> ControlCore needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError } {
+    let _show = try {
+        freemix.engine.from_project(project.clone())?
+    } catch {
+        _ => fail load_error_authority()
+    }
+    let config = config_from_core(core)
+    config.server = ControlCore.next_server_identity(config.server.clone())
+    config.project_template = project.clone()
+    match config.bundle_root.clone() {
+        .Some(root) => {
+            let _ = try {
+                freemix.persistence.ProjectPersistence.save_project(root.clone(), project.clone())?
+            } catch {
+                error => fail authority_error_from_persistence(error)
+            }
+            recover_control_core(config, root)?
+        }
+        .None => {
+            let show = try {
+                freemix.engine.from_project(project.clone())?
+            } catch {
+                _ => fail load_error_authority()
+            }
+            ControlCore.new(show, project.clone(), config)
+        }
+    }
+}
+
+/// Persists the current show state into the bundle: `checkpoint` (manifest +
+/// journal compaction) when accepted journal records exist, otherwise a plain
+/// manifest save.
+pub fn save_control_project(
+    mut core: ControlCore,
+) -> u64 needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError } {
+    let root = match core.bundle_root.clone() {
+        .Some(value) => value,
+        .None => fail freemix.ingress.AuthorityError.Unavailable {
+            detail: "no bundle root is attached to this authority".clone()
+        },
+    }
+    let project = project_from_show(core.project_template.clone(), core.show())
+    if core.journal_sequence > 0 {
+        let _ = try {
+            freemix.persistence.ProjectPersistence.checkpoint(
+                root.clone(),
+                project.clone(),
+                core.journal_sequence,
+            )?
+        } catch {
+            error => fail authority_error_from_persistence(error)
+        }
+    } else {
+        let _ = try {
+            freemix.persistence.ProjectPersistence.save_project(root.clone(), project.clone())?
+        } catch {
+            error => fail authority_error_from_persistence(error)
+        }
+    }
+    core.project_template = project
+    core.commits_since_checkpoint = 0
+    core.last_checkpoint_ms = core.now_ms
+    core.revision()
+}
+
+pub fn checkpoint_control(
+    mut core: ControlCore,
+) -> u64 needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError } {
+    save_control_project(mut core)?
+}
+
+pub fn autosave_control(
+    core: ControlCore,
+) -> freemix.persistence.AutosaveWrite needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError } {
+    let root = match core.bundle_root.clone() {
+        .Some(value) => value,
+        .None => fail freemix.ingress.AuthorityError.Unavailable {
+            detail: "no bundle root is attached to this authority".clone()
+        },
+    }
+    let project = project_from_show(core.project_template.clone(), core.show())
+    let retain = if core.autosave_retain < 1 { 1 } else { core.autosave_retain }
+    let written = try {
+        freemix.persistence.ProjectPersistence.write_autosave(root.clone(), project, retain)?
+    } catch {
+        error => fail authority_error_from_persistence(error)
+    }
+    written
+}

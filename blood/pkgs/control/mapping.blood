@@ -1,0 +1,562 @@
+namespace freemix.control
+
+// ---------------------------------------------------------------------------
+// Pure protocol <-> engine/auth mapping. No services, no clocks, no I/O.
+// ---------------------------------------------------------------------------
+
+pub fn wire_input(id: freemix.protocol.WireInputId) -> Result<freemix.types.InputId, ControlRefusal> {
+    if id.value == 0 {
+        return .Err(ControlRefusal.invalid("input", "invalid_input_id", "input id must be nonzero"))
+    }
+    .Ok(freemix.types.InputId { value: id.value })
+}
+
+pub fn wire_inputs(ids: Vec<freemix.protocol.WireInputId>) -> Result<Vec<freemix.types.InputId>, ControlRefusal> {
+    let out: Vec<freemix.types.InputId> = Vec.new()
+    for id in ids {
+        match wire_input(id) {
+            .Ok(value) => out.push(value),
+            .Err(error) => return .Err(error),
+        }
+    }
+    .Ok(out)
+}
+
+/// Converts milliseconds to whole output frames at the show frame rate.
+pub fn ms_to_frames(show: freemix.engine.ShowState, ms: u64) -> u32 {
+    show.frames_for_ms(ms)
+}
+
+/// Converts whole output frames to milliseconds at the show frame rate.
+pub fn frames_to_ms(show: freemix.engine.ShowState, frames: u64) -> u64 {
+    frames.saturating_mul(show.frame_ms())
+}
+
+pub fn auto_transition_kind(kind: freemix.protocol.AutoTransitionKind) -> freemix.switcher.TransitionKind {
+    match kind {
+        .Fade => .Fade
+        .AlphaFade => .AlphaFade
+        .Wipe => .Wipe
+        .VerticalWipe => .VerticalWipe
+        .Slide => .Slide
+        .VerticalSlide => .VerticalSlide
+        .Zoom => .Zoom
+        .Fly => .Fly
+        .FlyRotate => .FlyRotate
+        .Cube => .Cube
+        .CubeZoom => .CubeZoom
+        .CrossZoom => .CrossZoom
+        .Merge => .Merge
+    }
+}
+
+pub fn engine_source_from_live(
+    source: freemix.protocol.LiveInputSource,
+) -> Result<freemix.engine.EngineInputSource, ControlRefusal> {
+    match source {
+        .Solid { red, green, blue, alpha } => .Ok(freemix.engine.EngineInputSource.Color {
+            r: red,
+            g: green,
+            b: blue,
+            a: alpha,
+        }),
+        .Bars => .Ok(freemix.engine.EngineInputSource.Bars),
+        .NetworkStream { url } => .Ok(freemix.engine.EngineInputSource.Network { url: url.clone() }),
+        .Capture { device } => .Ok(freemix.engine.EngineInputSource.Device { stable_key: device.clone() }),
+        .SystemAudio { device } => .Ok(freemix.engine.EngineInputSource.Device {
+            stable_key: "system-audio:${device}",
+        }),
+        .Image { uri } => .Ok(freemix.engine.EngineInputSource.Media { asset_uri: uri.clone() }),
+        .Replay => .Ok(freemix.engine.EngineInputSource.Replay),
+        .ProgramFeed => .Err(ControlRefusal.unsupported(
+            "source",
+            "program_feed_unsupported",
+            "program feed is not an engine input source",
+        )),
+        .PreviewFeed => .Err(ControlRefusal.unsupported(
+            "source",
+            "preview_feed_unsupported",
+            "preview feed is not an engine input source",
+        )),
+    }
+}
+
+fn playlist_operation_to_engine(
+    operation: freemix.protocol.PlaylistOperation,
+    now_frame: u64,
+) -> Result<freemix.engine.PlaylistOperation, ControlRefusal> {
+    match operation {
+        .Start { at, from } => match at {
+            .Now => match from {
+                .None => .Ok(freemix.engine.PlaylistOperation.Start),
+                .Some(entry) => .Ok(freemix.engine.PlaylistOperation.Jump { entry }),
+            },
+            .After { .. } | .At { .. } => .Err(ControlRefusal.unsupported(
+                "operation",
+                "scheduled_playlist_start_unsupported",
+                "scheduled playlist start (after/at) is not supported by the engine playlist reducer",
+            )),
+        },
+        .Stop => .Ok(freemix.engine.PlaylistOperation.Stop),
+        .Pause => .Ok(freemix.engine.PlaylistOperation.Pause),
+        .Resume => .Ok(freemix.engine.PlaylistOperation.Resume),
+        .Next => .Ok(freemix.engine.PlaylistOperation.Next),
+        .Previous => .Ok(freemix.engine.PlaylistOperation.Previous),
+        .Jump { entry } => .Ok(freemix.engine.PlaylistOperation.Jump { entry }),
+    }
+}
+
+fn replay_operation_to_engine(
+    operation: freemix.protocol.ReplayOperation,
+    show: freemix.engine.ShowState,
+) -> Result<freemix.engine.ReplayOperation, ControlRefusal> {
+    match operation {
+        .Configure { .. } => .Err(ControlRefusal.unsupported(
+            "operation",
+            "replay_configure_unsupported",
+            "replay settings are not persisted in the engine ShowReplay model",
+        )),
+        .Play { input, speed } => {
+            match wire_input(input) {
+                .Err(error) => return .Err(error),
+                .Ok(_) => (),
+            }
+            match speed {
+                .Full => .Ok(freemix.engine.ReplayOperation.Play),
+                _ => .Err(ControlRefusal.unsupported(
+                    "operation",
+                    "replay_speed_unsupported",
+                    "atomic play-at-nonfull-speed is not representable as one engine replay command",
+                )),
+            }
+        }
+        .Pause { input } => {
+            match wire_input(input) {
+                .Err(error) => return .Err(error),
+                .Ok(_) => (),
+            }
+            .Ok(freemix.engine.ReplayOperation.Pause)
+        }
+        .Step { input, frames } => {
+            match wire_input(input) {
+                .Err(error) => return .Err(error),
+                .Ok(_) => (),
+            }
+            if frames == 0 {
+                return .Err(ControlRefusal.invalid("operation", "invalid_step", "replay step must be nonzero"))
+            }
+            let frame_ms = show.frame_ms().to_i64()
+            let delta = frames.to_i64() * frame_ms
+            let current = show.replay.position_ms.to_i64()
+            let raw = current + delta
+            let target: u64 = if raw <= 0 {
+                0
+            } else if raw >= show.replay.duration_ms.to_i64() {
+                show.replay.duration_ms
+            } else {
+                raw.to_u64()
+            }
+            .Ok(freemix.engine.ReplayOperation.Seek { position_ms: target })
+        }
+        .Live { input, live } => {
+            match wire_input(input) {
+                .Err(error) => return .Err(error),
+                .Ok(_) => (),
+            }
+            if live {
+                .Ok(freemix.engine.ReplayOperation.GoLive)
+            } else {
+                .Ok(freemix.engine.ReplayOperation.SetMode { mode: .ReplayOutput })
+            }
+        }
+        .MarkIn | .MarkOut | .CaptureMarks { .. } | .CaptureLast { .. }
+        | .RenameEvent { .. } | .DeleteEvent { .. } | .Cue { .. } | .Angle { .. }
+        | .Link { .. } | .PlaylistSet { .. } | .PlaylistFromList { .. }
+        | .PlaylistNext { .. } | .PlaylistPrev { .. } | .Return { .. } => {
+            .Err(ControlRefusal.unsupported(
+                "operation",
+                "replay_event_operation_unsupported",
+                "this replay event/playlist operation is not supported by the engine ShowReplay model",
+            ))
+        }
+    }
+}
+
+fn set_overlay_plan(
+    channel_wire: freemix.protocol.WireOverlayChannelId,
+    source: Option<freemix.protocol.WireInputId>,
+    active: bool,
+    duration_frames: u32,
+    show: freemix.engine.ShowState,
+) -> Result<ControlCommandPlan, ControlRefusal> {
+    let channel = channel_wire.number
+    if channel < 1 || channel > 8 {
+        return .Err(ControlRefusal.invalid("channel", "invalid_overlay_channel", "overlay channel must be 1 through 8"))
+    }
+    if duration_frames > 3_600 {
+        return .Err(ControlRefusal.invalid("duration_frames", "out_of_range", "overlay duration must be at most 3600 frames"))
+    }
+    let commands: Vec<freemix.engine.EngineCommand> = Vec.new()
+    if !active {
+        commands.push(freemix.engine.EngineCommand.OverlayOff { channel })
+        return .Ok(ControlCommandPlan { commands })
+    }
+    let source_id = match source {
+        .Some(id) => match wire_input(id) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error),
+        },
+        .None => return .Err(ControlRefusal.invalid(
+            "source",
+            "missing_overlay_source",
+            "an active overlay requires a source input",
+        )),
+    }
+    if duration_frames < 1 {
+        return .Err(ControlRefusal.invalid("duration_frames", "out_of_range", "fade duration must be at least 1 frame"))
+    }
+    let already_showing = match show.switcher.overlay_channel(channel) {
+        .Some(current) => current.active && current.source == .Some(source_id),
+        .None => false,
+    }
+    if duration_frames > 1 {
+        commands.push(freemix.engine.EngineCommand.ConfigureOverlayTransition {
+            channel
+            transition: .Fade
+            duration_frames
+        })
+    }
+    if already_showing {
+        commands.push(freemix.engine.EngineCommand.UpdateOverlay { channel, source: source_id })
+    } else {
+        commands.push(freemix.engine.EngineCommand.TakeOverlay { channel, source: source_id })
+    }
+    .Ok(ControlCommandPlan { commands })
+}
+
+/// Translates every wire command into one or more atomic engine commands.
+/// Unsupported thin protocol features return a structured refusal instead of
+/// ever pretending to have applied something.
+pub fn command_payload_to_engine_plan(
+    payload: freemix.protocol.CommandPayload,
+    show: freemix.engine.ShowState,
+    now_frame: u64,
+) -> Result<ControlCommandPlan, ControlRefusal> {
+    match payload.clone() {
+        .ReorderInputs { inputs } => {
+            match wire_inputs(inputs.clone()) {
+                .Ok(ids) => .Ok(ControlCommandPlan {
+                    commands: [freemix.engine.EngineCommand.ReorderInputs { inputs: ids }].to_vec(),
+                }),
+                .Err(error) => .Err(error),
+            }
+        }
+        .RenameInput { input, name } => match wire_input(input.clone()) {
+            .Ok(id) => .Ok(ControlCommandPlan {
+                commands: [freemix.engine.EngineCommand.RenameInput { input: id, name: name.clone() }].to_vec(),
+            }),
+            .Err(error) => .Err(error),
+        },
+        .AddInput { input, name, source } => {
+            let id = match wire_input(input.clone()) {
+                .Ok(value) => value,
+                .Err(error) => return .Err(error),
+            }
+            let engine_source = match engine_source_from_live(source.clone()) {
+                .Ok(value) => value,
+                .Err(error) => return .Err(error),
+            }
+            .Ok(ControlCommandPlan {
+                commands: [freemix.engine.EngineCommand.AddInput {
+                    input: id
+                    name: name.clone()
+                    source: engine_source
+                }].to_vec(),
+            })
+        }
+        .RemoveInput { input } => match wire_input(input.clone()) {
+            .Ok(id) => .Ok(ControlCommandPlan {
+                commands: [freemix.engine.EngineCommand.RemoveInput { input: id }].to_vec(),
+            }),
+            .Err(error) => .Err(error),
+        },
+        .SelectPreview { input } => match wire_input(input.clone()) {
+            .Ok(id) => .Ok(ControlCommandPlan {
+                commands: [freemix.engine.EngineCommand.SelectPreview { input: id }].to_vec(),
+            }),
+            .Err(error) => .Err(error),
+        },
+        .Cut => .Ok(ControlCommandPlan {
+            commands: [freemix.engine.EngineCommand.Cut].to_vec(),
+        }),
+        .Fade { duration_frames } => .Ok(ControlCommandPlan {
+            commands: [freemix.engine.EngineCommand.Fade { duration_frames: duration_frames.clone() }].to_vec(),
+        }),
+        .Transition { kind, duration_frames } => .Ok(ControlCommandPlan {
+            commands: [freemix.engine.EngineCommand.Transition {
+                kind: auto_transition_kind(kind.clone())
+                duration_frames: duration_frames.clone()
+            }].to_vec(),
+        }),
+        .SetFadeToBlack { active, duration_frames } => .Ok(ControlCommandPlan {
+            commands: [freemix.engine.EngineCommand.SetFadeToBlack {
+                active: active.clone()
+                duration_frames: duration_frames.clone()
+            }].to_vec(),
+        }),
+        .SetOverlay { channel, source, active, duration_frames } => {
+            set_overlay_plan(channel.clone(), source.clone(), active.clone(), duration_frames.clone(), show)
+        }
+        .RecordStart { recorder } => {
+            let slot = recorder.value
+            if slot < 1 || slot > 2 {
+                return .Err(ControlRefusal.invalid("recorder", "invalid_recorder_slot", "recorder slot must be 1 or 2"))
+            }
+            .Ok(ControlCommandPlan {
+                commands: [freemix.engine.EngineCommand.RecordStart { recorder: slot }].to_vec(),
+            })
+        }
+        .RecordStop { recorder } => {
+            let slot = recorder.value
+            if slot < 1 || slot > 2 {
+                return .Err(ControlRefusal.invalid("recorder", "invalid_recorder_slot", "recorder slot must be 1 or 2"))
+            }
+            .Ok(ControlCommandPlan {
+                commands: [freemix.engine.EngineCommand.RecordStop { recorder: slot }].to_vec(),
+            })
+        }
+        .StreamStart { target } => {
+            if target.value == 0 {
+                return .Err(ControlRefusal.invalid("target", "invalid_stream_target", "stream target id must be nonzero"))
+            }
+            .Ok(ControlCommandPlan {
+                commands: [freemix.engine.EngineCommand.StreamStart { target: target.value }].to_vec(),
+            })
+        }
+        .StreamStop { target } => {
+            if target.value == 0 {
+                return .Err(ControlRefusal.invalid("target", "invalid_stream_target", "stream target id must be nonzero"))
+            }
+            .Ok(ControlCommandPlan {
+                commands: [freemix.engine.EngineCommand.StreamStop { target: target.value }].to_vec(),
+            })
+        }
+        .PageNavigate { .. } => .Err(ControlRefusal.unsupported(
+            "operation",
+            "paged_unsupported",
+            "paged input navigation is not supported by this engine",
+        )),
+        .Playlist { operation } => {
+            match playlist_operation_to_engine(operation.clone(), now_frame) {
+                .Err(error) => return .Err(error),
+                .Ok(engine_op) => .Ok(ControlCommandPlan {
+                    commands: [freemix.engine.EngineCommand.PlaylistControl {
+                        operation: engine_op
+                        frame: now_frame
+                    }].to_vec(),
+                }),
+            }
+        }
+        .Replay { operation } => match replay_operation_to_engine(operation.clone(), show.clone()) {
+            .Err(error) => .Err(error),
+            .Ok(engine_op) => .Ok(ControlCommandPlan {
+                commands: [freemix.engine.EngineCommand.ReplayControl { operation: engine_op }].to_vec(),
+            }),
+        },
+        .Reel { .. } => .Err(ControlRefusal.unsupported(
+            "operation",
+            "reel_unsupported",
+            "highlight reel commands have no engine command equivalent yet",
+        )),
+        .SetScript { script, spec, position } => {
+            match position {
+                .Some(_) => .Err(ControlRefusal.unsupported(
+                    "position",
+                    "script_position_unsupported",
+                    "script insertion position is not representable by the engine script store",
+                )),
+                .None => .Ok(ControlCommandPlan {
+                    commands: [freemix.engine.EngineCommand.SetScript {
+                        script: script.clone()
+                        name: spec.name.clone()
+                        source: spec.source.clone()
+                    }].to_vec(),
+                }),
+            }
+        }
+        .RemoveScript { script } => .Ok(ControlCommandPlan {
+            commands: [freemix.engine.EngineCommand.RemoveScript { script: script.clone() }].to_vec(),
+        }),
+        .RunScript { script } => .Ok(ControlCommandPlan {
+            commands: [freemix.engine.EngineCommand.RunScript { script: script.clone(), frame: now_frame }].to_vec(),
+        }),
+        .StopScript { runs } => .Ok(ControlCommandPlan {
+            commands: [freemix.engine.EngineCommand.StopScript { runs: runs.clone() }].to_vec(),
+        }),
+    }
+}
+
+/// Single-command façade over `command_payload_to_engine_plan`. For the one
+/// multi-step payload (`SetOverlay` with fade duration) this returns the
+/// primary take/update command; submission uses the plan so no step is lost.
+pub fn command_payload_to_engine(
+    payload: freemix.protocol.CommandPayload,
+    show: freemix.engine.ShowState,
+    now_frame: u64,
+) -> Result<freemix.engine.EngineCommand, ControlRefusal> {
+    match command_payload_to_engine_plan(payload, show, now_frame) {
+        .Err(error) => .Err(error),
+        .Ok(plan) => {
+            if plan.commands.len() == 0 {
+                return .Err(ControlRefusal.invalid("payload", "empty_plan", "command translated to no engine command"))
+            }
+            .Ok(plan.commands[plan.commands.len() - 1].clone())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Role and authorization mapping. `freemix.protocol.Role` has `Replay` while
+// `freemix.auth.Role` has no Replay role (the source fm-server also denies
+// that role at handshake), so Replay maps to None and is refused explicitly.
+// ---------------------------------------------------------------------------
+
+pub fn protocol_role_to_auth_role(
+    role: freemix.protocol.Role,
+) -> Option<freemix.auth.Role> {
+    match role {
+        .Viewer => .Some(freemix.auth.Role.Viewer),
+        .Graphics => .Some(freemix.auth.Role.Graphics),
+        .Audio => .Some(freemix.auth.Role.Audio),
+        .Replay => .None,
+        .Operator => .Some(freemix.auth.Role.Operator),
+        .Admin => .Some(freemix.auth.Role.Admin),
+    }
+}
+
+pub fn auth_role_to_protocol_role(role: freemix.auth.Role) -> freemix.protocol.Role {
+    match role {
+        .Viewer => .Viewer,
+        .Graphics => .Graphics,
+        .Audio => .Audio,
+        .Operator => .Operator,
+        .Admin => .Admin,
+    }
+}
+
+pub fn protocol_role_permission_set(
+    role: freemix.protocol.Role,
+) -> Option<freemix.auth.PermissionSet> {
+    let auth_role = match protocol_role_to_auth_role(role.clone()) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    .Some(freemix.auth.Policy.production().permissions_for(auth_role))
+}
+
+pub fn role_permission_tokens(role: freemix.protocol.Role) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match protocol_role_permission_set(role.clone()) {
+        .None => out,
+        .Some(set) => {
+            for permission in set.permissions() {
+                out.push(permission.token())
+            }
+            out
+        }
+    }
+}
+
+/// Least-privilege meet of the requested role and authenticated caller
+/// ceiling: grants the largest protocol role whose permission set fits inside
+/// `permissions(desired) ∩ permissions(caller)`. Returns None when either
+/// role has no `freemix.auth` mapping (protocol `Replay`).
+pub fn clamped_handshake_role(
+    caller_role: freemix.protocol.Role,
+    desired_role: freemix.protocol.Role,
+) -> Option<freemix.protocol.Role> {
+    let caller_auth = match protocol_role_to_auth_role(caller_role) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let desired_auth = match protocol_role_to_auth_role(desired_role) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let policy = freemix.auth.Policy.production()
+    let effective = freemix.auth.PermissionSet.intersect(
+        policy.permissions_for(caller_auth),
+        policy.permissions_for(desired_auth),
+    )
+    for candidate in [
+        freemix.protocol.Role.Admin,
+        freemix.protocol.Role.Operator,
+        freemix.protocol.Role.Graphics,
+        freemix.protocol.Role.Audio,
+        freemix.protocol.Role.Viewer,
+    ] {
+        let candidate_auth = match protocol_role_to_auth_role(candidate.clone()) {
+            .Some(value) => value,
+            .None => continue,
+        }
+        let perms = policy.permissions_for(candidate_auth)
+        if perms.is_subset_of(effective) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// Source-faithful command class/action mapping (`fm-control/src/lib.rs` and
+/// `action_authority.rs`).
+pub fn payload_required_action(
+    payload: freemix.protocol.CommandPayload,
+) -> freemix.auth.Action {
+    match payload.clone() {
+        .ReorderInputs { .. } | .RenameInput { .. } | .AddInput { .. } | .RemoveInput { .. } => {
+            freemix.auth.Action.EditProject
+        }
+        .SelectPreview { .. } => freemix.auth.Action.SelectPreview,
+        .Cut => freemix.auth.Action.Cut,
+        .Fade { .. } => freemix.auth.Action.Fade,
+        .Transition { .. } => freemix.auth.Action.AutoTransition,
+        .SetFadeToBlack { .. } => freemix.auth.Action.FadeToBlack,
+        .SetOverlay { active, .. } => {
+            if active {
+                freemix.auth.Action.TakeOverlay
+            } else {
+                freemix.auth.Action.OverlayOff
+            }
+        }
+        .RecordStart { .. } | .RecordStop { .. } => freemix.auth.Action.Record,
+        .StreamStart { .. } | .StreamStop { .. } => freemix.auth.Action.Stream,
+        .PageNavigate { .. } => freemix.auth.Action.MediaTransport,
+        .Playlist { .. } => freemix.auth.Action.PlaylistControl,
+        .Replay { operation } => match operation {
+            .Configure { .. } => freemix.auth.Action.ReplayConfigure,
+            _ => freemix.auth.Action.ReplayLive,
+        },
+        .Reel { operation } => match operation {
+            .Set { .. } | .Delete { .. } => freemix.auth.Action.EditProject,
+            .Export { .. } | .CancelExport { .. } | .ForgetExport { .. } => freemix.auth.Action.Transition,
+        },
+        .SetScript { .. } | .RemoveScript { .. } => freemix.auth.Action.EditProject,
+        .RunScript { .. } | .StopScript { .. } => freemix.auth.Action.RunScript,
+    }
+}
+
+pub fn payload_permitted_for_role(
+    role: freemix.protocol.Role,
+    payload: freemix.protocol.CommandPayload,
+) -> bool {
+    let auth_role = match protocol_role_to_auth_role(role) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let action = payload_required_action(payload)
+    freemix.auth.Policy.production().can_role(
+        auth_role,
+        action,
+        freemix.auth.AccessContext.local(),
+    )
+}

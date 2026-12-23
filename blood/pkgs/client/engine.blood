@@ -1,0 +1,207 @@
+namespace freemix.client
+
+/// Result of draining all currently available transport lines.
+pub struct DrainOutcome {
+    pub frames: Vec<InboundFrame>
+    pub intakes: Vec<Intake>
+}
+
+pub fn DrainOutcome.frame_count(outcome: DrainOutcome) -> u64 {
+    outcome.frames.len()
+}
+
+pub fn DrainOutcome.received_results(outcome: DrainOutcome) -> Vec<freemix.protocol.CommandResult> {
+    let results: Vec<freemix.protocol.CommandResult> = Vec.new()
+    for i in 0..outcome.frames.len() {
+        match outcome.frames.get_cloned(i) {
+            .Some(frame) => match frame {
+                .CommandResult(result) => results.push(result),
+                .Server(_) => (),
+            },
+            .None => (),
+        }
+    }
+    results
+}
+
+/// Scripts one encoded `ServerMessage` line into the provided transport.
+pub fn enqueue_server_message(
+    message: freemix.protocol.ServerMessage,
+) -> () needs { ClientTransport } fails { ClientError } {
+    let line = match (try freemix.protocol.encode_server_line(message)) {
+        .Ok(value) => value,
+        .Err(error) => fail ClientError.Wire { error },
+    }
+    match (try ClientTransport.inject_inbound(line)) {
+        .Ok(()) => (),
+        .Err(error) => fail ClientError.Transport {
+            detail: error.detail.clone(),
+            retryable: error.retryable,
+        },
+    }
+}
+
+/// Scripts one encoded `CommandResult` envelope line into the provided transport.
+pub fn enqueue_command_result(
+    result: freemix.protocol.CommandResult,
+) -> () needs { ClientTransport } fails { ClientError } {
+    let line = match (try encode_command_result_line(result)) {
+        .Ok(value) => value,
+        .Err(error) => fail ClientError.Wire { error },
+    }
+    match (try ClientTransport.inject_inbound(line)) {
+        .Ok(()) => (),
+        .Err(error) => fail ClientError.Transport {
+            detail: error.detail.clone(),
+            retryable: error.retryable,
+        },
+    }
+}
+
+/// Scripts one raw newline-terminated line into the provided transport.
+pub fn enqueue_inbound_line(line: str) -> () needs { ClientTransport } fails { ClientError } {
+    match (try ClientTransport.inject_inbound(line.clone())) {
+        .Ok(()) => (),
+        .Err(error) => fail ClientError.Transport {
+            detail: error.detail.clone(),
+            retryable: error.retryable,
+        },
+    }
+}
+
+/// Removes and returns the oldest recorded outbound transport line.
+pub fn take_outbound_line() -> Option<str> needs { ClientTransport } {
+    ClientTransport.outbound_take()
+}
+
+pub fn outbound_line_count() -> u64 needs { ClientTransport } {
+    ClientTransport.outbound_len()
+}
+
+pub fn transport_connected() -> bool needs { ClientTransport } {
+    ClientTransport.is_connected()
+}
+
+pub fn reset_transport() needs { ClientTransport } {
+    ClientTransport.reset()
+}
+
+/// Starts a connection attempt, connects the transport, and sends handshake.
+pub fn client_connect(
+    mut session: ClientSession,
+    url: str,
+    now_ms: u64,
+) -> () needs { ClientTransport } fails { ClientError } {
+    match (try session.start_connect(now_ms)) {
+        .Ok(()) => (),
+        .Err(error) => fail error,
+    }
+    match (try ClientTransport.connect(url)) {
+        .Ok(()) => (),
+        .Err(error) => {
+            let _ = session.transport_disconnected(now_ms)
+            fail ClientError.Transport { detail: error.detail.clone(), retryable: error.retryable }
+        }
+    }
+    let request = match (try session.transport_connected(now_ms)) {
+        .Ok(value) => value,
+        .Err(error) => {
+            let _ = session.transport_disconnected(now_ms)
+            fail error
+        }
+    }
+    let line = match (try freemix.protocol.encode_client_line(
+        freemix.protocol.ClientMessage.Handshake(request),
+    )) {
+        .Ok(value) => value,
+        .Err(error) => {
+            let _ = session.transport_disconnected(now_ms)
+            fail ClientError.Wire { error }
+        }
+    }
+    match (try ClientTransport.send_line(line)) {
+        .Ok(()) => (),
+        .Err(error) => {
+            let _ = session.transport_disconnected(now_ms)
+            fail ClientError.Transport { detail: error.detail.clone(), retryable: error.retryable }
+        }
+    }
+}
+
+/// Flushes all outbound commands and heartbeat acknowledgements to the transport.
+pub fn client_flush(
+    mut session: ClientSession,
+    now_ms: u64,
+) -> u64 needs { ClientTransport } fails { ClientError } {
+    let sent: u64 = 0
+    loop {
+        match session.pop_outbound(now_ms) {
+            .None => break,
+            .Some(item) => {
+                let message: freemix.protocol.ClientMessage = match item {
+                    .Command(command) => freemix.protocol.ClientMessage.Command(command),
+                    .HeartbeatAcknowledgement(ack) => freemix.protocol.ClientMessage.HeartbeatAcknowledgement(ack),
+                }
+                let line = match (try freemix.protocol.encode_client_line(message)) {
+                    .Ok(value) => value,
+                    .Err(error) => fail ClientError.Wire { error },
+                }
+                match (try ClientTransport.send_line(line)) {
+                    .Ok(()) => sent += 1,
+                    .Err(error) => {
+                        let _ = session.transport_disconnected(now_ms)
+                        fail ClientError.Transport {
+                            detail: error.detail.clone(),
+                            retryable: error.retryable,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    sent
+}
+
+/// Polls all currently available transport lines, decodes each frame, and
+/// feeds it into the deterministic session state machine.
+pub fn client_drain(
+    mut session: ClientSession,
+    now_ms: u64,
+) -> DrainOutcome needs { ClientTransport } fails { ClientError } {
+    let frames: Vec<InboundFrame> = Vec.new()
+    let intakes: Vec<Intake> = Vec.new()
+    loop {
+        let line_opt = match (try ClientTransport.poll()) {
+            .Ok(value) => value,
+            .Err(error) => fail ClientError.Transport {
+                detail: error.detail.clone(),
+                retryable: error.retryable,
+            },
+        }
+        match line_opt {
+            .None => break,
+            .Some(line) => {
+                let frame = match (try decode_inbound_line(line)) {
+                    .Ok(value) => value,
+                    .Err(error) => fail error,
+                }
+                let intake = match (try session.intake_frame(frame.clone(), now_ms)) {
+                    .Ok(value) => value,
+                    .Err(error) => fail error,
+                }
+                frames.push(frame)
+                intakes.push(intake)
+            }
+        }
+    }
+    DrainOutcome { frames, intakes }
+}
+
+/// Closes the transport and enters deterministic reconnect backoff.
+pub fn client_disconnect(
+    mut session: ClientSession,
+    now_ms: u64,
+) -> ReconnectBackoff needs { ClientTransport } {
+    ClientTransport.close()
+    session.transport_disconnected(now_ms)
+}

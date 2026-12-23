@@ -1,0 +1,229 @@
+namespace freemix.playback
+
+priv fn expect_sequence_name(text: str) -> SequenceName {
+    match parse_sequence_name(text) {
+        .Some(value) => value,
+        .None => SequenceName { prefix: "", digits: "", infix: "", extension: "", number: 0 },
+    }
+}
+
+priv fn expect_frame_pattern(text: str) -> FramePattern {
+    match parse_frame_pattern(text) {
+        .Some(value) => value,
+        .None => FramePattern { style: .Printf, prefix: "", suffix: "", width: 1, zero_pad: false },
+    }
+}
+
+priv fn expect_sequence_file(file: Option<SequenceFile>) -> SequenceFile {
+    match file {
+        .Some(value) => value.clone(),
+        .None => SequenceFile { name: "", number: 0 },
+    }
+}
+
+test "natural comparator orders numbers numerically" {
+    assert natural_cmp("2.png", "10.png") == .Less
+    assert natural_cmp("10.png", "2.png") == .Greater
+    assert natural_cmp("img2.png", "img10.png") == .Less
+    assert natural_cmp("img010.png", "img10.png") == .Greater
+    assert natural_cmp("img1.png", "img01.png") == .Less
+    assert natural_cmp("A.png", "a.png") == .Less
+    assert natural_cmp("a2.png", "a.png") == .Less
+    assert natural_cmp("a02.png", "a2.png") == .Greater
+    assert natural_cmp("a2.png", "a02.png") == .Less
+    assert natural_cmp("a2.png", "a2.png") == .Equal
+    assert natural_less("slide9", "slide10")
+}
+
+test "folder listing filters sorts and reports skipped" {
+    let names: Vec<str> = ["b10.png", "a2.png", "a10.png", "readme.txt", "a02.png", "a1.png"]
+    let listing = ImageFolderListing.from_names(names)?
+    let images = listing.images()
+    assert images.len() == 5
+    assert listing.skipped() == 1
+    assert images[0] == "a1.png"
+    assert images[1] == "a2.png"
+    assert images[2] == "a02.png"
+    assert images[3] == "a10.png"
+    assert images[4] == "b10.png"
+    assert is_supported_image("PHOTO.JPEG")
+    assert !is_supported_image("photo.raw")
+    assert !is_supported_image("noextension")
+    assert (try ImageFolderListing.from_names(["a.png", "a.png"])).is_err()
+    assert (try ImageFolderListing.from_names(["bad/name.png"])).is_err()
+    assert (try ImageFolderListing.from_names([""])).is_err()
+}
+
+test "natural order is antisymmetric property" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let a = random_name(mut t)?
+        let b = random_name(mut t)?
+        let ab = natural_cmp(a, b)
+        let ba = natural_cmp(b, a)
+        assert ab == std.Ordering.reverse(ba)
+        let c = random_name(mut t)?
+        if natural_cmp(a, b) == .Less && natural_cmp(b, c) == .Less {
+            assert natural_cmp(a, c) == .Less
+        }
+    }
+}
+
+priv fn random_name(mut t: std.Tape) -> str fails { std.Malformed } {
+    let parts: str = ""
+    let letters = "abcXYZ_"
+    let count = t.uint_span(1, 4)
+    for _ in 0..count {
+        let choice = t.uint_span(0, 4)
+        if choice == 4 {
+            let digits = t.uint_span(0, 999)
+            parts = if t.pick(2) == 0 { "${parts}0${digits}" } else { "${parts}${digits}" }
+        } else {
+            let index = t.uint_span(0, 6)
+            parts = "${parts}${letters[index..index + 1]}"
+        }
+    }
+    parts = "${parts}.png"
+    parts
+}
+
+test "sequence name parsing splits prefix digits infix extension" {
+    let name = expect_sequence_name("shot_v2_0042.matte.png")
+    assert name.prefix == "shot_v2_"
+    assert name.digits == "0042"
+    assert name.infix == ".matte"
+    assert name.extension == "png"
+    assert name.number == 42
+    assert parse_sequence_name("plain.png") == Option.None
+    assert parse_sequence_name("shot.png") == Option.None
+    assert parse_sequence_name("shot_1.txt") == Option.None
+    let simple = expect_sequence_name("frame-0007.jpg")
+    assert simple.prefix == "frame-"
+    assert simple.infix == ""
+    assert simple.number == 7
+    assert simple.extension == "jpg"
+}
+
+test "sequence discovery gap policies padding and clock" {
+    let names: Vec<str> = ["shot_0001.png", "shot_0002.png", "shot_0004.png", "other.png", "shot_0003.jpg"]
+    let hold = ImageSequence.discover(names, "shot_0002.png", .HoldPrevious)?
+    assert hold.files().len() == 3
+    assert hold.frame_count() == 4
+    assert hold.missing_numbers() == 1
+    assert hold.unrelated_images() == 2
+    assert hold.padding() == SequencePadding.Fixed { digits: 4 }
+    assert (hold.file_index(0) ?? 9) == 0
+    assert (hold.file_index(2) ?? 9) == 1
+    assert (hold.file_index(3) ?? 9) == 2
+    assert hold.file_index(4) == Option.None
+    let skip = ImageSequence.discover(names, "shot_0002.png", .Skip)?
+    assert skip.frame_count() == 3
+    assert (skip.file_index(2) ?? 9) == 2
+    assert expect_sequence_file(skip.file(0)).number == 1
+    assert (try ImageSequence.discover(names, "shot_0002.png", .Reject)).is_err()
+    assert (try ImageSequence.discover(names, "missing.png", .Skip)).is_err()
+    assert (try ImageSequence.discover(["cover.png"], "cover.png", .Skip)).is_err()
+    let dup: Vec<str> = ["a_1.png", "a_01.png"]
+    assert (try ImageSequence.discover(dup, "a_1.png", .Skip)).is_err()
+    let mixed: Vec<str> = ["a_9.png", "a_010.png"]
+    let mixed_seq = ImageSequence.discover(mixed, "a_9.png", .Skip)?
+    assert mixed_seq.padding() == SequencePadding.Mixed
+    let unpadded: Vec<str> = ["a9.png", "a10.png"]
+    let unpadded_seq = ImageSequence.discover(unpadded, "a9.png", .Skip)?
+    assert unpadded_seq.padding() == SequencePadding.Unpadded
+    let order = prefetch_order(hold, [0, 2, 2, 3])
+    assert order.len() == 3
+    assert order[0] == 0
+    assert order[1] == 1
+    assert order[2] == 2
+    let clock = SequenceClock.new(freemix.types.FPS_30, 100, .Once)?
+    assert clock.frame_count() == 100
+    assert clock.position_at_time(0, TimeBase { numerator: 1, denominator: 1 }) is .Frame(0)
+    assert clock.position_at_time(1, TimeBase { numerator: 1, denominator: 1 }) is .Frame(30)
+    assert clock.position_at_time(-1, TimeBase { numerator: 1, denominator: 1 }) is .BeforeStart
+    assert clock.position_at_time(100, TimeBase { numerator: 1, denominator: 1 }) is .Ended
+    assert clock.position_at_output_frame(99, freemix.types.FPS_30) is .Frame(99)
+    assert clock.position_at_output_frame(100, freemix.types.FPS_30) is .Ended
+    assert clock.output_frames_per_pass(freemix.types.FPS_30) == 100
+    let loop_clock = SequenceClock.new(freemix.types.FPS_30, 10, .Loop)?
+    assert loop_clock.position_at_time(11, TimeBase { numerator: 1, denominator: 1 }) is .Frame(0)
+    let hold_clock = SequenceClock.new(freemix.types.FPS_30, 10, .Hold)?
+    assert hold_clock.position_at_time(11, TimeBase { numerator: 1, denominator: 1 }) is .Frame(9)
+    let upcoming = loop_clock.upcoming_frames(8, 4)
+    assert upcoming.len() == 5
+    assert upcoming[0] == 8 && upcoming[1] == 9 && upcoming[2] == 0
+    let hold_upcoming = hold_clock.upcoming_frames(8, 4)
+    assert hold_upcoming.len() == 2
+    let ntsc = SequenceClock.new(freemix.types.FPS_2997, 100, .Once)?
+    assert ntsc.output_frames_per_pass(freemix.types.FPS_30) == 101
+    let exact = ntsc.position_at_time(1, TimeBase { numerator: 1001, denominator: 30000 })
+    assert exact is .Frame(1)
+}
+
+test "frame patterns parse and format printf and brace styles" {
+    let printf = expect_frame_pattern("shot_%04d.png")
+    assert printf.style == .Printf
+    assert printf.prefix == "shot_"
+    assert printf.suffix == ".png"
+    assert printf.width == 4
+    assert printf.zero_pad
+    assert printf.format(42) == "shot_0042.png"
+    assert printf.matches("shot_0042.png") == Option.Some(42)
+    assert printf.matches("shot_999.png") == Option.Some(999)
+    assert printf.matches("take_0042.png") == Option.None
+    let bare = expect_frame_pattern("%d.png")
+    assert bare.width == 1 && bare.zero_pad == false
+    assert bare.format(7) == "7.png"
+    let brace = expect_frame_pattern("{frame:05d}.jpg")
+    assert brace.style == .Brace
+    assert brace.format(7) == "00007.jpg"
+    assert brace.matches("00007.jpg") == Option.Some(7)
+    let plain_brace = expect_frame_pattern("img_{n}.png")
+    assert plain_brace.format(12) == "img_12.png"
+    let colon = expect_frame_pattern("img_{:03d}.png")
+    assert colon.format(3) == "img_003.png"
+    assert parse_frame_pattern("no-pattern.png") == Option.None
+    assert parse_frame_pattern("bad_%q.png") == Option.None
+    assert parse_frame_pattern("bad_{x:03d}.png") == Option.None
+    assert parse_frame_pattern("bad_{n:03q}.png") == Option.None
+}
+
+test "prefetch cache budgets and window" {
+    let budget = PrefetchBudget { max_bytes: 10, max_entries: 2 }
+    let cache = PrefetchCache.new(budget)?
+    assert cache.insert(0, 100, 4)
+    assert cache.insert(1, 101, 4)
+    assert cache.insert(2, 102, 4)
+    assert cache.contains(0)
+    assert !cache.contains(1)
+    assert cache.contains(2)
+    assert cache.get(0) == Option.Some(100)
+    assert cache.get(1) == Option.None
+    assert cache.stats.hits == 1
+    assert cache.stats.misses == 1
+    assert cache.insert(3, 103, 11) == false
+    assert cache.stats.rejections == 1
+    let evicted = cache.set_window([0])
+    assert evicted == 1
+    assert cache.contains(0)
+    assert !cache.contains(2)
+    assert cache.missing().len() == 0
+    cache.clear()
+    assert cache.len() == 0
+    assert cache.resident_bytes() == 0
+    assert (try PrefetchCache.new(PrefetchBudget { max_bytes: 0, max_entries: 1 })).is_err()
+    assert (try PrefetchCache.new(PrefetchBudget { max_bytes: 1, max_entries: 0 })).is_err()
+}
+
+test "image sequence exact clock property" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let count = t.uint_span(1, 1_000)
+        let clock = SequenceClock.new(freemix.types.FPS_30, count, .Once)?
+        let frame = t.uint_span(0, 5_000)
+        let position = clock.position_at_output_frame(frame, freemix.types.FPS_30)
+        match position {
+            .Frame(value) => assert value < count,
+            .Ended => assert frame >= count,
+            .BeforeStart => assert false,
+        }
+    }
+}

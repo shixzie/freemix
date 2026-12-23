@@ -1,0 +1,1046 @@
+namespace freemix.model
+
+/// What happens when a media input reaches its out point.
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum MediaEndAction {
+    Stop
+    @std.Default(default) Hold
+    Loop
+}
+
+/// Audio behaviour while a media input plays at non-normal speed.
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum MediaAudioSpeedPolicy {
+    @std.Default(default) Mute
+    Resample
+}
+
+pub fn MediaEndAction.token(action: MediaEndAction) -> str {
+    match action {
+        .Stop => "stop",
+        .Hold => "hold",
+        .Loop => "loop",
+    }
+}
+
+pub fn MediaAudioSpeedPolicy.token(policy: MediaAudioSpeedPolicy) -> str {
+    match policy {
+        .Mute => "mute",
+        .Resample => "resample",
+    }
+}
+
+/// Persisted playback settings of one media-file input (schema 36).
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub struct MediaPlaybackSettings {
+    pub trim_in: u64 = 0
+    pub trim_out: Option<u64> = Option.None
+    pub end_action: MediaEndAction = MediaEndAction.Hold
+    pub end_trigger_lead_frames: u32 = 0
+    pub speed_basis_points: u32 = 10_000
+    pub audio_speed_policy: MediaAudioSpeedPolicy = MediaAudioSpeedPolicy.Mute
+    pub audio_stream: Option<u32> = Option.None
+    pub start_frame: u64 = 0
+    pub live_edge_offset_frames: Option<u32> = Option.None
+    pub idle_completion_refreshes: u32 = 0
+}
+
+pub fn MediaPlaybackSettings.validate(settings: MediaPlaybackSettings) -> () fails { ModelError } {
+    if settings.trim_out is .Some(out) {
+        if out <= settings.trim_in || out > 4_294_967_295u64 {
+            fail ModelError.OutOfRange { field: "kind.media.trim" }
+        }
+    }
+    if settings.trim_in > 4_294_967_295u64 {
+        fail ModelError.OutOfRange { field: "kind.media.trim" }
+    }
+    if settings.start_frame > 4_294_967_295u64 {
+        fail ModelError.OutOfRange { field: "kind.media.start_frame" }
+    }
+    if settings.speed_basis_points < 2_500 || settings.speed_basis_points > 40_000 {
+        fail ModelError.OutOfRange { field: "kind.media.speed_basis_points" }
+    }
+    if settings.end_trigger_lead_frames > 3_600 {
+        fail ModelError.OutOfRange { field: "kind.media.end_trigger_lead" }
+    }
+    if settings.live_edge_offset_frames is .Some(offset) {
+        if offset < 1 || offset > 600 {
+            fail ModelError.OutOfRange { field: "kind.media.live_edge_offset_frames" }
+        }
+    }
+    if settings.idle_completion_refreshes > 100_000 {
+        fail ModelError.OutOfRange { field: "kind.media.idle_completion_refreshes" }
+    }
+}
+
+pub fn MediaPlaybackSettings.effective_trim_out(settings: MediaPlaybackSettings) -> u64 {
+    settings.trim_out ?? 4_294_967_295u64
+}
+
+pub fn MediaPlaybackSettings.is_growing(settings: MediaPlaybackSettings) -> bool {
+    settings.live_edge_offset_frames is .Some(_)
+}
+
+/// Capture-card settings of a device input (IN-001).
+@derive(Eq, Show, std.Default, std.Json)
+pub struct CaptureConfig {
+    pub width: u64 = 1920
+    pub height: u64 = 1080
+    pub frame_rate: freemix.types.FrameRate = freemix.types.FPS_60
+    pub pixel_format: freemix.types.PixelFormat = freemix.types.PixelFormat.Rgba8
+    pub scan: freemix.types.ScanMode = freemix.types.ScanMode.Progressive
+    pub audio_device: Option<str> = Option.None
+    pub loss_slate: bool = true
+}
+
+pub fn validate_alsa_device_name(device: str) -> bool {
+    if device.len() == 0 || device.len() > 128 {
+        return false
+    }
+    if device[0..1] == "-" { return false }
+    let i = 0
+    while i < device.len() {
+        let byte = std.text.byte(device, i)
+        if byte <= 32 || byte > 126 { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn CaptureConfig.validate(capture: CaptureConfig) -> () fails { ModelError } {
+    if capture.width < 1 || capture.width > MAX_VIDEO_WIDTH || capture.height < 1 || capture.height > MAX_VIDEO_HEIGHT {
+        fail ModelError.OutOfRange { field: "kind.device.capture.format" }
+    }
+    if capture.frame_rate.num == 0 || capture.frame_rate.den == 0 {
+        fail ModelError.OutOfRange { field: "kind.device.capture.format" }
+    }
+    let fps = capture.frame_rate.fps()
+    if fps < 1.0 || fps > 240.0 {
+        fail ModelError.OutOfRange { field: "kind.device.capture.format" }
+    }
+    if capture.audio_device is .Some(device) {
+        if !validate_alsa_device_name(device) {
+            fail ModelError.OutOfRange { field: "kind.device.capture.audio" }
+        }
+    }
+    if pixel_format_subsampled(capture.pixel_format) {
+        match capture.pixel_format {
+            .Nv12 | .I420 | .P010 => {
+                if capture.width % 2 != 0 || capture.height % 2 != 0 {
+                    fail ModelError.FormatMismatch { field: "kind.device.capture.format" }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// How a network stream input receives (IN-015).
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum NetworkTransport {
+    @std.Default(default) Auto
+    Tcp
+    Udp
+    RtspTcp
+    RtspUdp
+}
+
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum StreamMode {
+    @std.Default(default) Caller
+    Listener
+    Rendezvous
+}
+
+pub fn StreamMode.waits_for_peer(mode: StreamMode) -> bool {
+    match mode {
+        .Caller => false,
+        .Listener | .Rendezvous => true,
+    }
+}
+
+/// Network stream receive configuration.
+@derive(Eq, Show, std.Default, std.Json)
+pub struct NetworkStreamConfig {
+    pub url: str = ""
+    pub transport: NetworkTransport = NetworkTransport.Auto
+    pub mode: StreamMode = StreamMode.Caller
+    pub jitter_ms: u32 = 0
+    pub reconnect_attempts: u32 = 0
+    pub reconnect_delay_ms: u32 = 100
+    pub timeout_ms: u32 = 0
+    pub stream_id: Option<str> = Option.None
+    pub stream_key: Option<str> = Option.None
+    pub passphrase: Option<str> = Option.None
+    pub loss_slate: bool = true
+}
+
+pub fn url_scheme(url: str) -> str {
+    match find_substring(url, "://") {
+        .Some(i) => url[0..i],
+        .None => "",
+    }
+}
+
+pub fn find_substring(haystack: str, needle: str) -> Option<u64> {
+    if needle.len() == 0 { return Option.Some(0) }
+    if haystack.len() < needle.len() { return Option.None }
+    let limit = haystack.len() - needle.len()
+    let i = 0
+    while i <= limit {
+        if haystack[i..i + needle.len()] == needle {
+            return Option.Some(i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn NetworkStreamConfig.validate(config: NetworkStreamConfig) -> () fails { ModelError } {
+    if config.url.is_empty() || config.url.len() > MAX_INPUT_SOURCE_BYTES {
+        fail ModelError.OutOfRange { field: "kind.network_stream.url" }
+    }
+    let scheme = url_scheme(config.url)
+    let supported = match scheme {
+        "rtsp" | "rtmp" | "rtmps" | "srt" | "udp" | "rtp" | "tcp" | "http" | "https" => true,
+        _ => false,
+    }
+    if !supported {
+        fail ModelError.FormatMismatch { field: "kind.network_stream.url" }
+    }
+    if scheme != "rtsp" && config.transport != .Auto {
+        fail ModelError.OutOfRange { field: "kind.network_stream.transport" }
+    }
+    if config.jitter_ms > 5_000 {
+        fail ModelError.OutOfRange { field: "kind.network_stream.jitter_ms" }
+    }
+    if config.reconnect_attempts > 10_000 {
+        fail ModelError.OutOfRange { field: "kind.network_stream.backoff" }
+    }
+    if config.reconnect_delay_ms < 100 || config.reconnect_delay_ms > 300_000 {
+        fail ModelError.OutOfRange { field: "kind.network_stream.backoff" }
+    }
+    if config.mode.waits_for_peer() && (scheme == "rtmp" || scheme == "rtmps") {
+        if config.url.len() <= scheme.len() + 3 {
+            fail ModelError.OutOfRange { field: "kind.network_stream.url" }
+        }
+    }
+    if config.stream_key is .Some(key) {
+        if scheme != "rtmp" && scheme != "rtmps" {
+            fail ModelError.OutOfRange { field: "kind.network_stream.stream_key" }
+        }
+        if key.is_empty() || key.len() > 512 {
+            fail ModelError.OutOfRange { field: "kind.network_stream.stream_key" }
+        }
+    }
+    if config.passphrase is .Some(passphrase) {
+        if scheme != "srt" || passphrase.len() < 10 || passphrase.len() > 80 {
+            fail ModelError.OutOfRange { field: "kind.network_stream.passphrase" }
+        }
+    }
+    if config.stream_id is .Some(stream_id) {
+        if scheme != "srt" || stream_id.is_empty() || stream_id.len() > 512 {
+            fail ModelError.OutOfRange { field: "kind.network_stream.stream_id" }
+        }
+    }
+    if config.timeout_ms > 600_000 {
+        fail ModelError.OutOfRange { field: "kind.network_stream.timeout_ms" }
+    }
+}
+
+/// System audio capture source (AU-011).
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum SystemAudioBackend {
+    @std.Default(default) Auto
+    PulseAudio
+    PipeWire
+    Alsa
+}
+
+@derive(Eq, Show, std.Default, std.Json)
+pub struct SystemAudioConfig {
+    pub device: str = ""
+    pub backend: SystemAudioBackend = SystemAudioBackend.Auto
+    pub monitor: bool = false
+}
+
+pub fn SystemAudioConfig.validate(config: SystemAudioConfig) -> () fails { ModelError } {
+    if config.device.is_empty() || config.device.len() > MAX_INPUT_SOURCE_BYTES {
+        fail ModelError.OutOfRange { field: "kind.system_audio.device" }
+    }
+    for ch in config.device.chars() {
+        if ch < 32 || ch == 127 {
+            fail ModelError.OutOfRange { field: "kind.system_audio.device" }
+        }
+    }
+}
+
+/// Still-image input placement (IN-008).
+@derive(Eq, Show, std.Json)
+pub struct ImageInputConfig {
+    pub asset_uri: str = "asset://image.png"
+    pub fit: freemix.types.OutputScaling = freemix.types.OutputScaling.Fit
+}
+
+impl std.Default for ImageInputConfig {
+    fn default() -> Self {
+        ImageInputConfig { asset_uri: "asset://image.png", fit: freemix.types.OutputScaling.Fit }
+    }
+}
+
+/// Whether a filename ends in a supported media extension.
+pub fn is_media_file_name(path: str) -> bool {
+    is_audio_file_name(path) || is_video_file_name(path) || is_image_file_name(path)
+}
+
+pub fn is_image_file_name(path: str) -> bool {
+    has_extension_in(path, ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "svg"])
+}
+
+pub fn is_audio_file_name(path: str) -> bool {
+    has_extension_in(path, ["wav", "mp3", "aac", "m4a", "flac", "ogg", "opus"])
+}
+
+pub fn is_video_file_name(path: str) -> bool {
+    has_extension_in(path, ["mp4", "m4v", "mov", "mkv", "mxf", "ts", "m2ts", "mts", "webm", "avi", "nut", "mpg", "mpeg"])
+}
+
+pub fn extension_of(path: str) -> str {
+    let slash = find_last_char(path, 47)
+    let backslash = find_last_char(path, 92)
+    let start = match (slash, backslash) {
+        (.Some(a), .Some(b)) => if a > b { a + 1 } else { b + 1 },
+        (.Some(a), .None) => a + 1,
+        (.None, .Some(b)) => b + 1,
+        (.None, .None) => 0,
+    }
+    let tail = path[start..path.len()]
+    match find_last_char(tail, 46) {
+        .Some(i) if i > 0 => tail[i + 1..tail.len()].clone(),
+        _ => "".clone(),
+    }
+}
+
+pub fn find_last_char(text: str, needle: u8) -> Option<u64> {
+    let found: Option<u64> = Option.None
+    let i = 0
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        if b == needle { found = Option.Some(i) }
+        i += 1
+    }
+    found
+}
+
+pub fn ascii_lowercase(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i = 0
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        let c: u8 = if b >= 65 && b <= 90 { b + 32 } else { b }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn has_extension_in(path: str, allowed: [str]) -> bool {
+    let ext = ascii_lowercase(extension_of(path))
+    for candidate in allowed {
+        if candidate == ext { return true }
+    }
+    false
+}
+
+/// Check strict `asset://<relative-key>` syntax (IN-026).
+pub fn validate_asset_uri(uri: str, maximum: u64) -> bool {
+    if uri.len() > maximum { return false }
+    let prefix = "asset://"
+    if uri.len() <= prefix.len() || uri[0..prefix.len()] != prefix { return false }
+    let key = uri[prefix.len()..uri.len()].clone()
+    if key.len() == 0 || key[0..1] == "/" { return false }
+    for ch in key.chars() {
+        if ch == 92 || ch == 63 || ch == 35 || ch == 37 || ch == 58 || ch < 32 || ch == 127 {
+            return false
+        }
+    }
+    for segment in std.text.split(key, "/") {
+        if segment.is_empty() || segment == "." || segment == ".." { return false }
+    }
+    true
+}
+
+pub fn media_input_name(path: str) -> str {
+    let slash = find_last_char(path, 47)
+    let backslash = find_last_char(path, 92)
+    let start = match (slash, backslash) {
+        (.Some(a), .Some(b)) => if a > b { a + 1 } else { b + 1 },
+        (.Some(a), .None) => a + 1,
+        (.None, .Some(b)) => b + 1,
+        (.None, .None) => 0,
+    }
+    let base = path[start..path.len()]
+    match find_last_char(base, 46) {
+        .Some(i) if i > 0 => base[0..i].clone(),
+        _ => base.clone(),
+    }
+}
+
+/// The name a newly imported media input takes: `base`, or `base 2`, `base 3`...
+pub fn unique_input_name(base: str, taken: [str]) -> str {
+    if !input_name_taken(base, taken) { return base.clone() }
+    let n: u64 = 2
+    while n < 10_000 {
+        let candidate = "${base} ${n}"
+        if !input_name_taken(candidate, taken) { return candidate }
+        n += 1
+    }
+    "${base} ${n}"
+}
+
+priv fn input_name_taken(name: str, taken: [str]) -> bool {
+    for candidate in taken {
+        if candidate == name { return true }
+    }
+    false
+}
+
+/// A slideshow item (IN-009).
+@derive(Eq, Show, Default, std.Json)
+pub struct SlideshowItem {
+    pub asset_uri: str = ""
+    pub caption: str = ""
+}
+
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum SlideTransitionStyle {
+    Cut
+    @std.Default(default) Fade
+    Wipe
+    Slide
+}
+
+@derive(Eq, Show, std.Json)
+pub enum SlideshowSource {
+    Folder { folder: str = "" }
+    List { items: Vec<SlideshowItem> = [] }
+}
+
+impl std.Default for SlideshowSource {
+    fn default() -> Self { SlideshowSource.Folder { folder: "" } }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SlideshowConfig {
+    pub source: SlideshowSource = SlideshowSource.Folder { folder: "" }
+    pub slide_frames: u32 = 150
+    pub transition_frames: u32 = 30
+    pub transition: SlideTransitionStyle = SlideTransitionStyle.Fade
+    pub fit: freemix.types.OutputScaling = freemix.types.OutputScaling.Fit
+    pub random_order: bool = false
+    pub loop_list: bool = true
+    pub seed: Option<u64> = Option.None
+}
+
+impl std.Default for SlideshowConfig {
+    fn default() -> Self {
+        SlideshowConfig {
+            source: SlideshowSource.Folder { folder: "" },
+            slide_frames: 150,
+            transition_frames: 30,
+            transition: SlideTransitionStyle.Fade,
+            fit: freemix.types.OutputScaling.Fit,
+            random_order: false,
+            loop_list: true,
+            seed: Option.None,
+        }
+    }
+}
+
+pub fn SlideshowConfig.validate(config: SlideshowConfig) -> () fails { ModelError } {
+    if config.slide_frames < 1 || config.slide_frames > 1_000_000 {
+        fail ModelError.OutOfRange { field: "kind.slideshow.slide_frames" }
+    }
+    if config.transition_frames > 3_600 {
+        fail ModelError.OutOfRange { field: "kind.slideshow.transition_frames" }
+    }
+    match config.source {
+        .Folder { folder } => {
+            if folder.is_empty() || folder.len() > 256 {
+                fail ModelError.OutOfRange { field: "kind.slideshow.folder" }
+            }
+        },
+        .List { items } => {
+            if items.is_empty() || items.len() > 64 {
+                fail ModelError.OutOfRange { field: "kind.slideshow.items" }
+            }
+            let total: u64 = 0
+            for item in items {
+                if !validate_asset_uri(item.asset_uri, 1024) || !is_image_file_name(item.asset_uri) {
+                    fail ModelError.OutOfRange { field: "kind.slideshow.items" }
+                }
+                if item.caption.len() > 256 {
+                    fail ModelError.OutOfRange { field: "kind.slideshow.items" }
+                }
+                total += item.asset_uri.len() + item.caption.len()
+            }
+            if total > 4096 {
+                fail ModelError.OutOfRange { field: "kind.slideshow.items" }
+            }
+        },
+    }
+}
+
+/// A browser-source input rendered by the server (extension kind).
+@derive(Eq, Show, std.Json)
+pub struct BrowserInput {
+    pub url: str = "about:blank"
+    pub width: u64 = 1280
+    pub height: u64 = 720
+    pub fit: freemix.types.OutputScaling = freemix.types.OutputScaling.Fit
+    pub audio: bool = false
+    pub transparent: bool = false
+}
+
+impl std.Default for BrowserInput {
+    fn default() -> Self {
+        BrowserInput {
+            url: "about:blank",
+            width: 1280,
+            height: 720,
+            fit: freemix.types.OutputScaling.Fit,
+            audio: false,
+            transparent: false,
+        }
+    }
+}
+
+pub fn BrowserInput.validate(browser: BrowserInput) -> () fails { ModelError } {
+    if browser.url.is_empty() || browser.url.len() > MAX_INPUT_SOURCE_BYTES {
+        fail ModelError.OutOfRange { field: "kind.browser.url" }
+    }
+    if browser.width < 1 || browser.width > MAX_VIDEO_WIDTH || browser.height < 1 || browser.height > MAX_VIDEO_HEIGHT {
+        fail ModelError.OutOfRange { field: "kind.browser.size" }
+    }
+    let scheme = url_scheme(browser.url)
+    if !(scheme == "http" || scheme == "https" || browser.url == "about:blank") {
+        fail ModelError.FormatMismatch { field: "kind.browser.url" }
+    }
+}
+
+/// Which switcher bus a mix-feed input re-enters.
+@derive(Copy, Eq, Ord, Show, std.Default, std.Json)
+pub enum MixFeed {
+    @std.Default(default) Program
+    Preview
+}
+
+/// Simulated generator picture.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SimulatedVideo {
+    Solid { red: u8 = 0, green: u8 = 0, blue: u8 = 0, alpha: u8 = 255 }
+    Bars
+}
+
+impl std.Default for SimulatedVideo {
+    fn default() -> Self { SimulatedVideo.Bars }
+}
+
+/// Simulated generator audio.
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum SimulatedAudio {
+    @std.Default(default) Silence
+    Sine { frequency_hz: u32 = 440 }
+}
+
+pub fn SimulatedAudio.validate(audio: SimulatedAudio, sample_rate_hz: u64) -> () fails { ModelError } {
+    match audio {
+        .Silence => {},
+        .Sine { frequency_hz } => {
+            let nyquist = sample_rate_hz / 2
+            let top = if nyquist < 20_000 { nyquist } else { 20_000 }
+            if frequency_hz < 1 || frequency_hz.to_u64() > top {
+                fail ModelError.OutOfRange { field: "kind.simulated.audio.frequency_hz" }
+            }
+        },
+    }
+}
+
+/// Title field ids are nonzero and sorted ascending in canonical projects.
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub struct TitleFieldId { pub value: u64 }
+
+impl std.Default for TitleFieldId {
+    fn default() -> Self { TitleFieldId { value: 1 } }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum TitleFieldValue {
+    Text { text: str = "" }
+    Number { value: i64 = 0 }
+    Color { red: u8 = 0, green: u8 = 0, blue: u8 = 0, alpha: u8 = 255 }
+    Image { asset_uri: str = "" }
+}
+
+impl std.Default for TitleFieldValue {
+    fn default() -> Self { TitleFieldValue.Text { text: "" } }
+}
+
+pub fn TitleFieldValue.content_bytes(value: TitleFieldValue) -> u64 {
+    match value {
+        .Text { text } => text.len(),
+        .Image { asset_uri } => asset_uri.len(),
+        .Number { .. } | .Color { .. } => 0,
+    }
+}
+
+@derive(Eq, Show, Default, std.Json)
+pub struct TitleFieldEntry {
+    pub id: TitleFieldId = TitleFieldId { value: 1 }
+    pub value: TitleFieldValue = TitleFieldValue.Text { text: "" }
+    pub revision: u64 = 0
+}
+
+@derive(Eq, Show, Default, std.Json)
+pub struct TitleInput {
+    pub template_uri: str = ""
+    pub field_revision: u64 = 0
+    pub fields: Vec<TitleFieldEntry> = []
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TitleShownOn {
+    Program
+    Preview
+    Overlay { channel: OverlayChannel }
+    Input
+}
+
+impl std.Default for TitleShownOn {
+    fn default() -> Self { TitleShownOn.Program }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TitleTimeline {
+    pub input: freemix.types.InputId = freemix.types.InputId { value: 1 }
+    pub on: TitleShownOn = TitleShownOn.Program
+    pub since_frame: u64 = 0
+}
+
+pub fn validate_title_fields(field_revision: u64, fields: [TitleFieldEntry]) -> () fails { ModelError } {
+    if fields.len() > MAX_TITLE_FIELDS {
+        fail ModelError.TooMany { what: "title.fields", count: fields.len(), maximum: MAX_TITLE_FIELDS }
+    }
+    let bytes: u64 = 0
+    let i = 0
+    while i < fields.len() {
+        let field = fields[i]
+        if field.id.value == 0 {
+            fail ModelError.Invalid { field: "kind.title.fields.id", detail: "zero field id" }
+        }
+        if i > 0 {
+            let prev = fields[i - 1]
+            if prev.id == field.id {
+                fail ModelError.DuplicateId { what: "title.fields.id", id: field.id.value }
+            }
+            if prev.id.value > field.id.value {
+                fail ModelError.OutOfRange { field: "kind.title.fields.id" }
+            }
+        }
+        if field.revision > field_revision {
+            fail ModelError.OutOfRange { field: "kind.title.fields.revision" }
+        }
+        match field.value {
+            .Text { text } => {
+                let chars: u64 = 0
+                for _ in text.chars() { chars += 1 }
+                if chars > MAX_TITLE_TEXT_CHARS {
+                    fail ModelError.OutOfRange { field: "kind.title.fields.value" }
+                }
+            },
+            .Image { asset_uri } => {
+                if asset_uri.trim().is_empty() {
+                    fail ModelError.EmptyName { what: "kind.title.fields.asset_uri" }
+                }
+            },
+            .Number { .. } | .Color { .. } => {},
+        }
+        bytes += field.value.content_bytes()
+        i += 1
+    }
+    if bytes > 12_288 {
+        fail ModelError.OutOfRange { field: "kind.title.fields" }
+    }
+}
+
+/// A document input's file and current page (IN-014).
+@derive(Eq, Show, Default, std.Json)
+pub struct DocumentInput {
+    pub asset_uri: str = ""
+    pub page: u32 = 0
+}
+
+/// Screen or window capture settings (IN-011).
+@derive(Eq, Show, Default, std.Json)
+pub struct ScreenCaptureConfig {
+    pub screen: u64 = 0
+    pub window: str = ""
+    pub crop: Option<RectMask> = Option.None
+    pub fps: u32 = 30
+    pub cursor: bool = true
+    pub audio: bool = false
+}
+
+pub fn ScreenCaptureConfig.validate(config: ScreenCaptureConfig) -> () fails { ModelError } {
+    if config.screen == 0 && config.window.trim().is_empty() {
+        fail ModelError.OutOfRange { field: "kind.screen_capture.screen" }
+    }
+    if config.window.len() > 1024 {
+        fail ModelError.OutOfRange { field: "kind.screen_capture.window" }
+    }
+    if config.fps < 1 || config.fps > 240 {
+        fail ModelError.OutOfRange { field: "kind.screen_capture.fps" }
+    }
+    if config.crop is .Some(crop) {
+        if crop.width == 0 || crop.height == 0 {
+            fail ModelError.OutOfRange { field: "kind.screen_capture.crop" }
+        }
+    }
+}
+
+/// Describes the mutable picture configuration of one input.
+@derive(Eq, Show, std.Json)
+pub enum InputKind {
+    Color
+    Media {
+        asset_uri: str = ""
+        @std.Json(default: true) playback: MediaPlaybackSettings
+    }
+    Device {
+        stable_key: str = ""
+        @std.Json(default: true) capture: CaptureConfig
+    }
+    NetworkStream {
+        @std.Json(default: true) config: NetworkStreamConfig
+    }
+    SystemAudio {
+        @std.Json(default: true) config: SystemAudioConfig
+    }
+    Image {
+        @std.Json(default: true) config: ImageInputConfig
+    }
+    Slideshow {
+        @std.Json(default: true) config: SlideshowConfig
+    }
+    Document {
+        @std.Json(default: true) document: DocumentInput
+    }
+    ScreenCapture {
+        @std.Json(default: true) config: ScreenCaptureConfig
+    }
+    Scene {
+        scene_id: freemix.types.SceneId = freemix.types.SceneId { value: 1 }
+        audio_source: Option<freemix.types.InputId> = Option.None
+    }
+    Simulated {
+        video: SimulatedVideo = SimulatedVideo.Bars
+        audio: SimulatedAudio = SimulatedAudio.Silence
+        @std.Json(default: true) video_format: SimulatedVideoFormat
+    }
+    Alias {
+        target: freemix.types.InputId = freemix.types.InputId { value: 1 }
+        crop: Option<CropRect> = Option.None
+        effects: Vec<LayerEffect> = []
+        opacity: u8 = 255
+        mask: Option<RectMask> = Option.None
+    }
+    MixFeed(MixFeed)
+    Title {
+        @std.Json(default: true) title: TitleInput
+    }
+    Replay
+    Browser {
+        @std.Json(default: true) browser: BrowserInput
+    }
+}
+
+/// Format metadata attached to a simulated input.
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub struct SimulatedVideoFormat {
+    pub width: u64 = 1920
+    pub height: u64 = 1080
+    pub frame_rate: freemix.types.FrameRate = freemix.types.FPS_60
+    pub pixel_format: freemix.types.PixelFormat = freemix.types.PixelFormat.Rgba8
+}
+
+impl std.Default for InputKind {
+    fn default() -> Self { InputKind.Color }
+}
+
+/// One project input row.
+@derive(Eq, Show, std.Json)
+pub struct Input {
+    pub id: freemix.types.InputId = freemix.types.InputId { value: 1 }
+    pub name: str = "Input"
+    pub kind: InputKind = InputKind.Color
+    pub required_capabilities: Vec<str> = []
+}
+
+impl std.Default for Input {
+    fn default() -> Self {
+        Input {
+            id: freemix.types.InputId { value: 1 },
+            name: "Input",
+            kind: InputKind.Color,
+            required_capabilities: [],
+        }
+    }
+}
+
+/// Validate one input name: non-blank, at most 128 bytes, no control chars.
+pub fn validate_input_name(name: str) -> () fails { ModelError } {
+    if name.trim().is_empty() {
+        fail ModelError.EmptyName { what: "input.name" }
+    }
+    if name.len() > MAX_INPUT_NAME_BYTES {
+        fail ModelError.NameTooLong { what: "input.name", bytes: name.len(), maximum: MAX_INPUT_NAME_BYTES }
+    }
+    for ch in name.chars() {
+        if ch < 32 || ch == 127 {
+            fail ModelError.Invalid { field: "name", detail: "control character" }
+        }
+    }
+}
+
+/// Input colour labels (IN-026).
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub enum InputColorLabel {
+    Red
+    Orange
+    Yellow
+    Green
+    Teal
+    Blue
+    Purple
+    Pink
+}
+
+impl std.Default for InputColorLabel {
+    fn default() -> Self { InputColorLabel.Red }
+}
+
+pub fn InputColorLabel.token(label: InputColorLabel) -> str {
+    match label {
+        .Red => "red",
+        .Orange => "orange",
+        .Yellow => "yellow",
+        .Green => "green",
+        .Teal => "teal",
+        .Blue => "blue",
+        .Purple => "purple",
+        .Pink => "pink",
+    }
+}
+
+pub fn InputColorLabel.from_token(token: str) -> Option<InputColorLabel> {
+    match token {
+        "red" => Option.Some(.Red),
+        "orange" => Option.Some(.Orange),
+        "yellow" => Option.Some(.Yellow),
+        "green" => Option.Some(.Green),
+        "teal" => Option.Some(.Teal),
+        "blue" => Option.Some(.Blue),
+        "purple" => Option.Some(.Purple),
+        "pink" => Option.Some(.Pink),
+        _ => Option.None,
+    }
+}
+
+pub fn InputColorLabel.rgb(label: InputColorLabel) -> (u8, u8, u8) {
+    match label {
+        .Red => (0xE5, 0x48, 0x4D),
+        .Orange => (0xF7, 0x6B, 0x15),
+        .Yellow => (0xF5, 0xD9, 0x0A),
+        .Green => (0x30, 0xA4, 0x6C),
+        .Teal => (0x12, 0xA5, 0x94),
+        .Blue => (0x00, 0x90, 0xFF),
+        .Purple => (0x8E, 0x4E, 0xC6),
+        .Pink => (0xD6, 0x40, 0x9F),
+    }
+}
+
+/// One entry of the project's input category list.
+@derive(Eq, Show, std.Json)
+pub struct InputCategory {
+    pub id: InputCategoryId
+    pub name: str = ""
+}
+
+impl std.Default for InputCategory {
+    fn default() -> Self { InputCategory { id: InputCategoryId(1), name: "" } }
+}
+
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub struct InputLifecycle {
+    pub category: Option<u64> = Option.None
+    pub color: Option<InputColorLabel> = Option.None
+    pub paused: bool = false
+    pub closed: bool = false
+}
+
+pub fn InputLifecycle.is_default(lifecycle: InputLifecycle) -> bool {
+    lifecycle.category is Option.None && lifecycle.color is Option.None && !lifecycle.paused && !lifecycle.closed
+}
+
+/// Lifecycle entry paired with its input id.
+@derive(Copy, Eq, Show, std.Json)
+pub struct InputLifecycleEntry {
+    pub input: freemix.types.InputId = freemix.types.InputId { value: 1 }
+    pub lifecycle: InputLifecycle = InputLifecycle {}
+}
+
+impl std.Default for InputLifecycleEntry {
+    fn default() -> Self {
+        InputLifecycleEntry {
+            input: freemix.types.InputId { value: 1 },
+            lifecycle: InputLifecycle {},
+        }
+    }
+}
+
+pub fn validate_input_category_name(name: str) -> () fails { ModelError } {
+    if name.trim().is_empty() {
+        fail ModelError.EmptyName { what: "input_categories.name" }
+    }
+    if name.len() > MAX_INPUT_CATEGORY_NAME_BYTES {
+        fail ModelError.OutOfRange { field: "input_categories.name" }
+    }
+    for ch in name.chars() {
+        if ch < 32 || ch == 127 {
+            fail ModelError.Invalid { field: "input_categories.name", detail: "control character" }
+        }
+    }
+}
+
+pub fn validate_input_categories(categories: [InputCategory]) -> () fails { ModelError } {
+    if categories.len() > MAX_INPUT_CATEGORIES {
+        fail ModelError.TooMany { what: "input_categories", count: categories.len(), maximum: MAX_INPUT_CATEGORIES }
+    }
+    let i = 0
+    while i < categories.len() {
+        let category = categories[i]
+        validate_input_category_name(category.name)?
+        let j = 0
+        while j < i {
+            let prior = categories[j]
+            if prior.id == category.id {
+                fail ModelError.DuplicateId { what: "input_categories.id", id: category.id }
+            }
+            if ascii_lowercase(prior.name) == ascii_lowercase(category.name) {
+                fail ModelError.DuplicateName { what: "input_categories.name", name: category.name.clone() }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+/// One source spec that can replace an input's source live (IN-026).
+@derive(Eq, Show, std.Json)
+pub enum InputSourceSpec {
+    Generator {
+        video: SimulatedVideo = SimulatedVideo.Bars
+        tone_hz: Option<u32> = Option.None
+    }
+    Media { asset_uri: str = "" }
+    Device { stable_key: str = "" }
+    Network { @std.Json(default: true) config: NetworkStreamConfig }
+    SystemAudio { @std.Json(default: true) config: SystemAudioConfig }
+    Image { @std.Json(default: true) config: ImageInputConfig }
+    Slideshow { @std.Json(default: true) config: SlideshowConfig }
+    Document { asset_uri: str = "" }
+    ScreenCapture { @std.Json(default: true) config: ScreenCaptureConfig }
+    Replay
+}
+
+impl std.Default for InputSourceSpec {
+    fn default() -> Self { InputSourceSpec.Replay }
+}
+
+pub fn InputSourceSpec.validate(spec: InputSourceSpec) -> () fails { ModelError } {
+    match spec {
+        .Generator { video, tone_hz } => {
+            if tone_hz is .Some(hz) {
+                if hz < 1 || hz > 20_000 {
+                    fail ModelError.OutOfRange { field: "source.tone_hz" }
+                }
+            }
+            match video {
+                .Solid { .. } | .Bars => {},
+            }
+        },
+        .Media { asset_uri } => {
+            if !validate_asset_uri(asset_uri, MAX_INPUT_SOURCE_BYTES) {
+                fail ModelError.FormatMismatch { field: "source.asset_uri" }
+            }
+            if !is_media_file_name(asset_uri) {
+                fail ModelError.FormatMismatch { field: "source.asset_uri" }
+            }
+        },
+        .Device { stable_key } => {
+            if stable_key.trim().is_empty() || stable_key.len() > MAX_INPUT_SOURCE_BYTES {
+                fail ModelError.OutOfRange { field: "source.stable_key" }
+            }
+        },
+        .Network { config } => { config.validate()? },
+        .SystemAudio { config } => { config.validate()? },
+        .Image { config } => {
+            if !validate_asset_uri(config.asset_uri, MAX_INPUT_SOURCE_BYTES) || !is_image_file_name(config.asset_uri) {
+                fail ModelError.FormatMismatch { field: "source.asset_uri" }
+            }
+        },
+        .Slideshow { config } => { config.validate()? },
+        .Document { asset_uri } => {
+            if !validate_asset_uri(asset_uri, MAX_INPUT_SOURCE_BYTES) {
+                fail ModelError.FormatMismatch { field: "source.asset_uri" }
+            }
+        },
+        .ScreenCapture { config } => { config.validate()? },
+        .Replay => {},
+    }
+}
+
+/// One item of a batch media import request.
+@derive(Eq, Show, Default, std.Json)
+pub struct BatchImportItem {
+    pub path: str = ""
+    pub name: str = ""
+}
+
+/// The result of planning a batch import against existing input names.
+@derive(Eq, Show, Default, std.Json)
+pub struct BatchImportPlan {
+    pub names: Vec<str> = []
+    pub refused: Vec<str> = []
+}
+
+pub fn plan_batch_import(items: [BatchImportItem], taken: [str]) -> BatchImportPlan fails { ModelError } {
+    if items.len() > MAX_BATCH_IMPORT_ITEMS {
+        fail ModelError.TooMany { what: "batch_import", count: items.len(), maximum: MAX_BATCH_IMPORT_ITEMS }
+    }
+    let names: Vec<str> = []
+    let refused: Vec<str> = []
+    let all_taken: Vec<str> = taken.to_vec()
+    for item in items {
+        if !is_media_file_name(item.path) || !validate_asset_uri(item.path, MAX_INPUT_SOURCE_BYTES) {
+            refused.push(item.path.clone())
+        } else {
+            let base = if item.name.trim().is_empty() { media_input_name(item.path) } else { item.name }
+            let candidate = unique_input_name(base, all_taken)
+            validate_input_name(candidate)?
+            names.push(candidate.clone())
+            all_taken.push(candidate)
+        }
+    }
+    BatchImportPlan { names, refused }
+}

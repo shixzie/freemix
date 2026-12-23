@@ -1,0 +1,563 @@
+namespace freemix.guest
+
+// Transport-neutral guest domain types.
+//
+// Ported from `crates/features/fm-guest/src/lib.rs`: invitations, lobby,
+// preflight health, return routing, guest sessions, mix-minus matrix,
+// scoped manager permissions, chat, and typed errors.
+
+pub const MAX_GUEST_SESSIONS: u64 = 8
+pub const MAX_DISPLAY_NAME_BYTES: u64 = 128
+pub const MAX_CHAT_BODY_BYTES: u64 = 2_000
+pub const MAX_CHAT_MESSAGES: u64 = 256
+pub const MAX_CHAT_GROUPS: u64 = 64
+pub const MAX_CHAT_GROUP_MEMBERS: u64 = MAX_GUEST_SESSIONS
+pub const MAX_REASON_BYTES: u64 = 512
+pub const PROGRAM_CHANNEL: u64 = 0
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct InvitationId { pub value: u64 }
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct GuestId { pub value: u64 }
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct GuestSessionId { pub value: u64 }
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ChatMessageId { pub value: u64 }
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ChatGroupId { pub value: u64 }
+
+pub fn InvitationId.new(value: u64) -> InvitationId fails { GuestError } {
+    if value == 0 { fail GuestError.InvalidId { value } }
+    return InvitationId { value }
+}
+pub fn GuestId.new(value: u64) -> GuestId fails { GuestError } {
+    if value == 0 { fail GuestError.InvalidId { value } }
+    return GuestId { value }
+}
+pub fn GuestSessionId.new(value: u64) -> GuestSessionId fails { GuestError } {
+    if value == 0 { fail GuestError.InvalidId { value } }
+    return GuestSessionId { value }
+}
+pub fn ChatMessageId.new(value: u64) -> ChatMessageId fails { GuestError } {
+    if value == 0 { fail GuestError.InvalidId { value } }
+    return ChatMessageId { value }
+}
+pub fn ChatGroupId.new(value: u64) -> ChatGroupId fails { GuestError } {
+    if value == 0 { fail GuestError.InvalidId { value } }
+    return ChatGroupId { value }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct GuestSlot { pub number: u8 }
+
+pub fn GuestSlot.new(number: u8) -> GuestSlot fails { GuestError } {
+    if number == 0 || number.to_u64() > MAX_GUEST_SESSIONS {
+        fail GuestError.InvalidSlot { number }
+    }
+    return GuestSlot { number }
+}
+
+pub fn GuestSlot.value(slot: GuestSlot) -> u8 { slot.number }
+
+// Rejects empty, whitespace-only, oversized, or control-character names.
+pub fn validate_display_name(name: str) -> str fails { GuestError } {
+    if name.len() > MAX_DISPLAY_NAME_BYTES { fail GuestError.InvalidDisplayName }
+    let trimmed = name.trim()
+    if trimmed.len() == 0 { fail GuestError.InvalidDisplayName }
+    for c in name.chars() {
+        if c < 32 || c == 127 || (c >= 128 && c <= 159) {
+            fail GuestError.DisplayNameControlChar
+        }
+    }
+    return trimmed.clone()
+}
+
+@derive(Eq, Show)
+pub struct GuestIdentity {
+    pub id: GuestId
+    display_name: str
+}
+
+pub fn GuestIdentity.new(id: GuestId, display_name: str) -> GuestIdentity fails { GuestError } {
+    if id.value == 0 { fail GuestError.InvalidId { value: 0 } }
+    let clean = validate_display_name(display_name)?
+    return GuestIdentity { id, display_name: clean }
+}
+
+pub fn GuestIdentity.display_name(identity: GuestIdentity) -> str {
+    return identity.display_name.clone()
+}
+
+@derive(Copy, Eq, Show)
+pub enum DeviceHealth {
+    Unknown
+    Ready
+    Disabled
+    PermissionDenied
+    Unavailable
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum HealthSeverity {
+    Unknown
+    Healthy
+    Degraded
+    Unhealthy
+}
+
+@derive(Copy, Show)
+pub struct LatencyEchoHealth {
+    pub round_trip_ms: Option<u32>
+    pub echo_return_loss_db: Option<f32>
+}
+
+pub fn LatencyEchoHealth.new(
+    round_trip_ms: Option<u32>,
+    echo_return_loss_db: Option<f32>,
+) -> LatencyEchoHealth fails { GuestError } {
+    match echo_return_loss_db {
+        .Some(value) => {
+            if !value.is_finite() || value < 0.0 { fail GuestError.InvalidEchoReturnLoss }
+        }
+        .None => {}
+    }
+    return LatencyEchoHealth { round_trip_ms, echo_return_loss_db }
+}
+
+pub fn LatencyEchoHealth.default() -> LatencyEchoHealth {
+    return LatencyEchoHealth { round_trip_ms: .None, echo_return_loss_db: .None }
+}
+
+pub fn LatencyEchoHealth.latency_severity(h: LatencyEchoHealth) -> HealthSeverity {
+    match h.round_trip_ms {
+        .None => return .Unknown
+        .Some(ms) => {
+            if ms <= 150 { return .Healthy }
+            if ms <= 300 { return .Degraded }
+            return .Unhealthy
+        }
+    }
+}
+
+pub fn LatencyEchoHealth.echo_severity(h: LatencyEchoHealth) -> HealthSeverity {
+    match h.echo_return_loss_db {
+        .None => return .Unknown
+        .Some(value) => {
+            if value >= 35.0 { return .Healthy }
+            if value >= 20.0 { return .Degraded }
+            return .Unhealthy
+        }
+    }
+}
+
+pub fn combine_health(left: HealthSeverity, right: HealthSeverity) -> HealthSeverity {
+    if left == .Unhealthy || right == .Unhealthy { return .Unhealthy }
+    if left == .Degraded || right == .Degraded { return .Degraded }
+    if left == .Healthy || right == .Healthy { return .Healthy }
+    return .Unknown
+}
+
+pub fn LatencyEchoHealth.severity(h: LatencyEchoHealth) -> HealthSeverity {
+    return combine_health(h.latency_severity(), h.echo_severity())
+}
+
+@derive(Copy, Show)
+pub struct LobbyPreflight {
+    pub camera: DeviceHealth
+    pub microphone: DeviceHealth
+    pub speaker: DeviceHealth
+    pub signal: LatencyEchoHealth
+}
+
+pub fn LobbyPreflight.is_ready(p: LobbyPreflight) -> bool {
+    let camera_ok = p.camera == .Ready || p.camera == .Disabled
+    return camera_ok
+        && p.microphone == .Ready
+        && p.speaker == .Ready
+        && p.signal.severity() != .Unhealthy
+}
+
+@derive(Copy, Eq, Show)
+pub enum InvitationState {
+    Available
+    Consumed { guest_id: GuestId }
+    Revoked
+}
+
+@derive(Copy, Eq, Show)
+pub enum InvitationStatus {
+    Available
+    Expired
+    Consumed { guest_id: GuestId }
+    Revoked
+}
+
+@derive(Eq, Show)
+pub struct Invitation {
+    pub id: InvitationId
+    pub expires_at_ms: u64
+    pub reserved_slot: Option<GuestSlot>
+    pub state: InvitationState
+}
+
+pub fn Invitation.status_at(invitation: Invitation, now_ms: u64) -> InvitationStatus {
+    match invitation.state {
+        .Available => {
+            if now_ms >= invitation.expires_at_ms { return .Expired }
+            return .Available
+        }
+        .Consumed { guest_id } => return .Consumed { guest_id }
+        .Revoked => return .Revoked
+    }
+}
+
+@derive(Eq, Show)
+pub enum LobbyState {
+    Waiting
+    Rejected { reason: str }
+}
+
+@derive(Show)
+pub struct LobbyEntry {
+    pub identity: GuestIdentity
+    pub invitation_id: InvitationId
+    pub reserved_slot: Option<GuestSlot>
+    pub preflight: LobbyPreflight
+    pub state: LobbyState
+    pub entered_at_ms: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ReturnVideoSelection {
+    None
+    Program
+    Preview
+    Input { input: freemix.types.InputId }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ReturnOutput { pub number: u8 }
+
+pub fn ReturnOutput.new(number: u8) -> ReturnOutput fails { GuestError } {
+    if number == 0 || number > 4 { fail GuestError.InvalidReturnOutput { number } }
+    return ReturnOutput { number }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct AuxBus { pub letter: u8 }
+
+pub fn AuxBus.new(letter: u8) -> AuxBus fails { GuestError } {
+    let upper = if letter >= 'a' && letter <= 'z' { letter - 32 } else { letter }
+    if upper < 'A' || upper > 'G' { fail GuestError.InvalidAuxBus { letter } }
+    return AuxBus { letter: upper }
+}
+
+pub fn AuxBus.letter_text(bus: AuxBus) -> str {
+    return std.text.from_scalar(bus.letter.to_u32())
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ReturnAudioSource {
+    Master
+    Headphones
+    Output { output: ReturnOutput }
+    Aux { bus: AuxBus }
+}
+
+pub fn ReturnAudioSource.default() -> ReturnAudioSource { return .Master }
+
+@derive(Copy, Eq, Show)
+pub struct GuestAudioControl {
+    pub microphone_muted: bool
+    pub microphone_gain_millidb: i64
+}
+
+pub fn GuestAudioControl.default() -> GuestAudioControl {
+    return GuestAudioControl { microphone_muted: false, microphone_gain_millidb: 0 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TalkbackState {
+    Off
+    On
+}
+
+@derive(Copy, Eq, Show)
+pub enum SessionConnection {
+    Connected
+    Disconnected { reconnect_until_ms: u64 }
+}
+
+@derive(Show)
+pub struct GuestSession {
+    pub id: GuestSessionId
+    pub identity: GuestIdentity
+    pub slot: GuestSlot
+    pub connection: SessionConnection
+    pub return_video: ReturnVideoSelection
+    pub return_audio: ReturnAudioSource
+    pub audio: GuestAudioControl
+    pub talkback: TalkbackState
+    pub health: LatencyEchoHealth
+    pub admitted_at_ms: u64
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MixSource {
+    CleanReturnBed { source: ReturnAudioSource }
+    GuestMicrophone { guest_id: GuestId }
+    ManagerTalkback
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MixDestination {
+    Program
+    GuestReturn { guest_id: GuestId }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MixRoute {
+    pub source: MixSource
+    pub destination: MixDestination
+    pub gain_millidb: i64
+}
+
+@derive(Eq, Show)
+pub struct MixMinusMatrix {
+    pub routes: Vec<MixRoute>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GuestScope {
+    All
+    Guest { guest_id: GuestId }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ChatScope {
+    All
+    PrivateWith { guest_id: GuestId }
+    Group { group_id: ChatGroupId }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GuestManagerPermission {
+    ManageInvitations
+    ManageLobby
+    ManageSession { scope: GuestScope }
+    SelectReturnVideo { scope: GuestScope }
+    UseTalkback { scope: GuestScope }
+    ModerateChat { scope: ChatScope }
+    ViewHealth { scope: GuestScope }
+}
+
+pub fn guest_scope_allows(granted: GuestScope, required: GuestScope) -> bool {
+    if granted == .All { return true }
+    return granted == required
+}
+
+pub fn chat_scope_allows(granted: ChatScope, required: ChatScope) -> bool {
+    if granted == .All { return true }
+    return granted == required
+}
+
+pub fn GuestManagerPermission.allows(granted: GuestManagerPermission, required: GuestManagerPermission) -> bool {
+    match (granted, required) {
+        (.ManageInvitations, .ManageInvitations) => return true
+        (.ManageLobby, .ManageLobby) => return true
+        (.ManageSession { scope: g }, .ManageSession { scope: r }) => return guest_scope_allows(g, r)
+        (.SelectReturnVideo { scope: g }, .SelectReturnVideo { scope: r }) => return guest_scope_allows(g, r)
+        (.UseTalkback { scope: g }, .UseTalkback { scope: r }) => return guest_scope_allows(g, r)
+        (.ViewHealth { scope: g }, .ViewHealth { scope: r }) => return guest_scope_allows(g, r)
+        (.ModerateChat { scope: g }, .ModerateChat { scope: r }) => return chat_scope_allows(g, r)
+        _ => return false
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ChatAudience {
+    Private { first: GuestId, second: GuestId }
+    Group { group_id: ChatGroupId }
+}
+
+pub fn ChatAudience.private(left: GuestId, right: GuestId) -> ChatAudience fails { GuestError } {
+    if left == right { fail GuestError.InvalidPrivateAudience }
+    if left < right { return .Private { first: left, second: right } }
+    return .Private { first: right, second: left }
+}
+
+pub fn ChatAudience.contains_private_guest(audience: ChatAudience, guest_id: GuestId) -> bool {
+    match audience {
+        .Private { first, second } => return first == guest_id || second == guest_id
+        .Group { .. } => return false
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RedactionFlag {
+    Sender
+    Moderator
+}
+
+@derive(Eq, Show)
+pub struct ChatMessage {
+    pub id: ChatMessageId
+    pub sender: GuestId
+    pub audience: ChatAudience
+    pub sent_at_ms: u64
+    body: Option<str>
+    redaction_flags: Vec<RedactionFlag>
+}
+
+pub fn ChatMessage.body(message: ChatMessage) -> Option<str> {
+    match message.body { .Some(v) => return .Some(v.clone()), .None => return .None }
+}
+
+pub fn ChatMessage.redaction_flags(message: ChatMessage) -> Vec<RedactionFlag> {
+    return message.redaction_flags.clone()
+}
+
+pub fn ChatMessage.is_redacted(message: ChatMessage) -> bool {
+    return message.redaction_flags.len() > 0
+}
+
+pub fn ChatMessage.new(
+    id: ChatMessageId,
+    sender: GuestId,
+    audience: ChatAudience,
+    sent_at_ms: u64,
+    body: str,
+) -> ChatMessage {
+    return ChatMessage {
+        id,
+        sender,
+        audience,
+        sent_at_ms,
+        body: .Some(body.clone()),
+        redaction_flags: [],
+    }
+}
+
+pub fn ChatMessage.redact(mut message: ChatMessage, flag: RedactionFlag) {
+    message.body = .None
+    if !message.redaction_flags.contains(flag) {
+        message.redaction_flags.push(flag)
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GuestError {
+    InvalidId { value: u64 }
+    InvalidSlot { number: u8 }
+    InvalidReturnOutput { number: u8 }
+    InvalidAuxBus { letter: u8 }
+    InvalidDisplayName
+    DisplayNameControlChar
+    InvalidEchoReturnLoss
+    InvalidExpiry
+    InvalidReconnectWindow
+    InvitationExists
+    InvitationNotFound
+    InvitationExpired
+    InvitationConsumed
+    InvitationRevoked
+    GuestExists
+    GuestNotFound
+    LobbyEntryNotFound
+    LobbyEntryNotWaiting
+    PreflightNotReady
+    InvalidReason
+    SlotUnavailable { slot: GuestSlot }
+    SessionLimitReached
+    SessionExists
+    SessionNotFound
+    SessionAlreadyConnected
+    ReconnectExpired
+    InvalidPrivateAudience
+    ChatGroupExists
+    ChatGroupNotFound
+    ChatGroupLimitReached
+    ChatGroupEmpty
+    ChatGroupTooLarge
+    ChatParticipantNotFound
+    ChatAccessDenied
+    InvalidChatBody
+    ChatMessageExists
+    ChatMessageNotFound
+    PermissionDenied { permission: GuestManagerPermission }
+    RolePermissionLimitReached
+    InvalidGrant
+    SessionKicked
+    SessionDisconnected
+    SessionExpired
+    RateLimited
+    InputNotGranted { input: u64 }
+    ChannelNotGranted { channel: u64 }
+    ProgramDirectNotAllowed
+    ChannelBusy { channel: u64 }
+    NotOverlayOwner { channel: u64 }
+    InvalidRequestId
+    RequestExists
+    RequestNotFound
+    RequestNotPending
+    RequestLimitReached
+}
+
+pub fn GuestError.message(e: GuestError) -> str {
+    match e {
+        .InvalidId { value } => "guest domain IDs must be non-zero (got ${value})"
+        .InvalidSlot { number } => "guest slot ${number} is outside 1..=8"
+        .InvalidReturnOutput { number } => "return output ${number} is outside 1..=4"
+        .InvalidAuxBus { letter } => "aux bus ${letter} is outside A..=G"
+        .InvalidDisplayName => "display name is empty or too long"
+        .DisplayNameControlChar => "display name contains a control character"
+        .InvalidEchoReturnLoss => "invalid echo return loss"
+        .InvalidExpiry => "invitation expiry must be in the future"
+        .InvalidReconnectWindow => "reconnect window must end in the future"
+        .InvitationExists => "invitation ID already exists"
+        .InvitationNotFound => "invitation was not found"
+        .InvitationExpired => "invitation has expired"
+        .InvitationConsumed => "invitation has already been consumed"
+        .InvitationRevoked => "invitation has been revoked"
+        .GuestExists => "guest ID already exists"
+        .GuestNotFound => "guest was not found"
+        .LobbyEntryNotFound => "lobby entry was not found"
+        .LobbyEntryNotWaiting => "guest is not waiting in the lobby"
+        .PreflightNotReady => "lobby preflight is not ready"
+        .InvalidReason => "reason is empty or too long"
+        .SlotUnavailable { slot } => "guest slot ${slot.number} is unavailable"
+        .SessionLimitReached => "guest session limit reached"
+        .SessionExists => "session ID already exists"
+        .SessionNotFound => "guest session was not found"
+        .SessionAlreadyConnected => "guest session is already connected"
+        .ReconnectExpired => "guest reconnect window has expired"
+        .InvalidPrivateAudience => "private chat requires two different guests"
+        .ChatGroupExists => "chat group ID already exists"
+        .ChatGroupNotFound => "chat group was not found"
+        .ChatGroupLimitReached => "chat group limit reached"
+        .ChatGroupEmpty => "chat group must have a member"
+        .ChatGroupTooLarge => "chat group has too many members"
+        .ChatParticipantNotFound => "chat participant was not found"
+        .ChatAccessDenied => "chat audience is private"
+        .InvalidChatBody => "chat body is empty or too long"
+        .ChatMessageExists => "chat message ID already exists"
+        .ChatMessageNotFound => "chat message was not found"
+        .PermissionDenied { permission } => "manager role lacks permission"
+        .RolePermissionLimitReached => "manager role has too many permissions"
+        .InvalidGrant => "guest grant is invalid or exceeds capacity"
+        .SessionKicked => "guest session was kicked by the host"
+        .SessionDisconnected => "guest session was disconnected"
+        .SessionExpired => "guest session expired without a heartbeat"
+        .RateLimited => "guest action rate limit exceeded"
+        .InputNotGranted { input } => "guest is not granted input ${input}"
+        .ChannelNotGranted { channel } => "guest is not granted overlay channel ${channel}"
+        .ProgramDirectNotAllowed => "guests may not target the program channel directly"
+        .ChannelBusy { channel } => "overlay channel ${channel} is owned by another guest"
+        .NotOverlayOwner { channel } => "guest does not own the overlay on channel ${channel}"
+        .InvalidRequestId => "contribution request IDs must be non-zero"
+        .RequestExists => "contribution request ID already exists"
+        .RequestNotFound => "contribution request was not found"
+        .RequestNotPending => "contribution request is not pending"
+        .RequestLimitReached => "contribution request limit reached"
+    }
+}

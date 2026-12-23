@@ -1,0 +1,160 @@
+namespace freemix_dsp_host_main
+
+/// Deterministic built-in DSP session summary printed by `--self-test`/`--demo`.
+@derive(Eq, Show, std.Json)
+pub struct DspSelfTestSummary {
+    pub mode: str
+    pub blocks: u64
+    pub frames_in: u64
+    pub frames_out: u64
+    pub peak_in: f64
+    pub peak_out: f64
+    pub reference_peak: f64
+    pub bypass_events: u64
+    pub latency_samples: u64
+    pub latency_frames: u64
+    pub substitutions: u64
+    pub deadline_misses: u64
+    pub wet_gain_millionths: i64
+}
+
+@derive(Eq, Show)
+pub struct DspSelfTestError {
+    pub detail: str
+}
+
+@overflow(wrap)
+priv fn selftest_lcg_next(state: u64) -> u64 {
+    state * 6_364_136_223_846_793_005u64 + 1_442_695_040_888_963_407u64
+}
+
+priv fn selftest_abs(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+/// Runs a deterministic 16-block stereo sine-plus-noise DSP session through
+/// the host chain with a -6 dB trim, checking one-block latency alignment and
+/// cross-checking the level through the reference plugin processor.
+pub fn run_self_test() -> DspSelfTestSummary fails { DspSelfTestError } {
+    let config = DspHostConfig {
+        sample_rate_hz: 48_000,
+        channels: 2,
+        block_frames: 128,
+        deadline_micros: 2_000,
+        misses_before_bypass: 1,
+        bypass_ramp_frames: 64,
+    }
+    let session = try {
+        DspHostSession.new_configured(config)?
+    } catch {
+        _ => fail DspSelfTestError { detail: "could not create self-test DSP session".clone() },
+    }
+
+    let slot_reply = DspHostSession.handle_message(
+        mut session,
+        DspHostMessage.SetSlot {
+            id: 1,
+            kind: .GainTrim { gain_millidb: -6_000 },
+            latency_frames: 0,
+            cost_micros: 10,
+        },
+    )
+    match slot_reply {
+        .SlotSet { .. } => (),
+        _ => fail DspSelfTestError { detail: "self-test slot configuration rejected".clone() },
+    }
+
+    let blocks: u64 = 16
+    let block_frames = config.block_frames
+    let channels = config.channels
+    let expected = block_frames * channels
+    let phase_step: f32 = 2.0 * std.f32.PI * 440.0 / config.sample_rate_hz.to_f32()
+    let peak_in: f32 = 0.0
+    let peak_out: f32 = 0.0
+    let reference_peak: f32 = 0.0
+    let noise_state: u64 = 0x1234_5678_9ABC_DEF0u64
+
+    let block_index: u64 = 0
+    while block_index < blocks {
+        let samples: Vec<f32> = Vec.with_capacity(expected)
+        let i: u64 = 0
+        while i < expected {
+            let frame = block_index * block_frames + i / channels
+            let channel = i % channels
+            let phase = frame.to_f32() * phase_step
+            let sine = std.f32.sin(phase) * 0.5
+            noise_state = selftest_lcg_next(noise_state)
+            let noise_unit = (noise_state >> 40u64).to_f32() / 8_388_607.5 - 1.0
+            let stereo_sign: f32 = if channel == 0 { 1.0 } else { -1.0 }
+            let sample = sine + noise_unit * 0.04 * stereo_sign
+            let magnitude = selftest_abs(sample)
+            if magnitude > peak_in {
+                peak_in = magnitude
+            }
+            samples.push(sample)
+            i += 1
+        }
+
+        // The last input block stays in the one-block latency pipeline, so the
+        // emitted blocks correspond to input blocks 0..blocks-2.  Cross-check
+        // those blocks through the reference plugin-api trim processor.
+        if block_index + 1 < blocks {
+            let ref_samples = samples.clone()
+            let stages: Vec<freemix.plugin_api.ReferenceStage> = Vec.with_capacity(1)
+            stages.push(freemix.plugin_api.ReferenceStage {
+                plugin: freemix.plugin_api.PluginId.new(freemix.plugin_api.REFERENCE_TRIM.clone()),
+                bypassed: false,
+                processor: .Trim { gain_millidb: -6_000 },
+            })
+            freemix.plugin_api.process_rack(stages, mut ref_samples)
+            let j: u64 = 0
+            while j < ref_samples.len() {
+                let magnitude = selftest_abs(ref_samples[j])
+                if magnitude > reference_peak {
+                    reference_peak = magnitude
+                }
+                j += 1
+            }
+        }
+
+        let reply = DspHostSession.handle_message(mut session, DspHostMessage.Process { samples })
+        match reply {
+            .Block { samples: out, report } => {
+                if report.has_output {
+                    let j: u64 = 0
+                    while j < out.len() {
+                        let magnitude = selftest_abs(out[j])
+                        if magnitude > peak_out {
+                            peak_out = magnitude
+                        }
+                        j += 1
+                    }
+                }
+            },
+            .Error { code, detail } => {
+                fail DspSelfTestError {
+                    detail: "self-test block rejected (code ${code}): ${detail}",
+                }
+            },
+            _ => fail DspSelfTestError { detail: "self-test received unexpected reply".clone() },
+        }
+        block_index += 1
+    }
+
+    let status = DspHostSession.status(session)
+    DspSelfTestSummary {
+        mode: "self-test".clone(),
+        blocks,
+        frames_in: status.frames_in,
+        frames_out: status.frames_out,
+        peak_in: peak_in.to_f64(),
+        peak_out: peak_out.to_f64(),
+        reference_peak: reference_peak.to_f64(),
+        bypass_events: status.bypass_events,
+        latency_samples: status.latency_samples,
+        latency_frames: status.latency_frames,
+        substitutions: status.substitutions,
+        deadline_misses: status.missed_deadline_count,
+        wet_gain_millionths: status.wet_gain_millionths,
+    }
+}

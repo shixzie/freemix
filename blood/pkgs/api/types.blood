@@ -1,0 +1,389 @@
+namespace freemix.api
+
+/// One structured API/command failure, mapped to an HTTP status by `http.Status`.
+@derive(Eq, Show)
+pub enum ApiError {
+    Unauthorized { detail: str }
+    Forbidden { detail: str }
+    BadRequest { detail: str }
+    NotFound { detail: str }
+    Conflict { detail: str }
+    Unprocessable { detail: str }
+    TooManyRequests { detail: str }
+    Unsupported { detail: str }
+    Unavailable { detail: str }
+    Internal { detail: str }
+    CommandRejected { code: str, message: str, current_revision: u64, retryable: bool }
+}
+
+pub fn ApiError.message(error: ApiError) -> str {
+    match error {
+        .Unauthorized { detail } => detail.clone()
+        .Forbidden { detail } => detail.clone()
+        .BadRequest { detail } => detail.clone()
+        .NotFound { detail } => detail.clone()
+        .Conflict { detail } => detail.clone()
+        .Unprocessable { detail } => detail.clone()
+        .TooManyRequests { detail } => detail.clone()
+        .Unsupported { detail } => detail.clone()
+        .Unavailable { detail } => detail.clone()
+        .Internal { detail } => detail.clone()
+        .CommandRejected { code, message, .. } => "${code}: ${message}"
+    }
+}
+
+pub fn refusal_status(code: str) -> u16 {
+    match code {
+        "permission_denied" => 403u16,
+        "forbidden" => 403u16,
+        "deadline_exceeded" => 504u16,
+        "revision_conflict" => 409u16,
+        "invalid_command" => 422u16,
+        "not_found" => 404u16,
+        "conflict" => 409u16,
+        "unavailable" => 503u16,
+        "resource_exhausted" => 429u16,
+        "internal" => 500u16,
+        "unsupported_protocol_version" => 400u16,
+        _ => 422u16,
+    }
+}
+
+impl http.Status for ApiError {
+    fn status(error: Self) -> u16 {
+        match error {
+            .Unauthorized { .. } => 401u16
+            .Forbidden { .. } => 403u16
+            .BadRequest { .. } => 400u16
+            .NotFound { .. } => 404u16
+            .Conflict { .. } => 409u16
+            .Unprocessable { .. } => 422u16
+            .TooManyRequests { .. } => 429u16
+            .Unsupported { .. } => 501u16
+            .Unavailable { .. } => 503u16
+            .Internal { .. } => 500u16
+            .CommandRejected { code, .. } => refusal_status(code)
+        }
+    }
+}
+
+pub fn api_error_from_authority(error: freemix.ingress.AuthorityError) -> ApiError {
+    match error {
+        .Unavailable { detail } => ApiError.Unavailable { detail: detail.clone() }
+        .Internal { detail } => ApiError.Internal { detail: detail.clone() }
+        .SessionInvalid { reason } => ApiError.Unauthorized { detail: reason.clone() }
+    }
+}
+
+/// One successful command acknowledgement.
+@derive(Eq, Show, std.Json)
+pub struct ApiCommandAck {
+    pub accepted: bool
+    pub id: str
+    pub revision: u64
+    pub scheduled_frame: Option<u64>
+}
+
+/// One input in API status and list answers.
+@derive(Eq, Show, std.Json)
+pub struct ApiInputView {
+    pub id: u64
+    pub name: str
+    pub category: str
+    pub color_label: str
+    pub paused: bool
+    pub closed: bool
+    pub offline: Option<str>
+}
+
+/// One overlay channel in API answers.
+@derive(Eq, Show, std.Json)
+pub struct ApiOverlayView {
+    pub channel: u8
+    pub source: Option<u64>
+    pub active: bool
+    pub opacity: u8
+    pub transition: str
+    pub duration_frames: u32
+    pub queued_sources: Vec<u64>
+}
+
+/// Snapshot summary served by `/api/status`.
+@derive(Eq, Show, std.Json)
+pub struct ApiStatusView {
+    pub revision: u64
+    pub show_name: str
+    pub desired_program: u64
+    pub desired_preview: u64
+    pub realized_program: u64
+    pub realized_preview: u64
+    pub fade_to_black_active: bool
+    pub fade_to_black_numerator: u16
+    pub recording_active: bool
+    pub streaming_active: bool
+    pub undo_depth: u16
+    pub redo_depth: u16
+    pub frame_rate_num: u64
+    pub frame_rate_den: u64
+    pub inputs: Vec<ApiInputView>
+    pub overlays: Vec<ApiOverlayView>
+}
+
+/// Input list served by `/api/inputs`.
+@derive(Eq, Show, std.Json)
+pub struct ApiInputsView {
+    pub revision: u64
+    pub inputs: Vec<ApiInputView>
+}
+
+/// Overlay list served by `/api/overlays`.
+@derive(Eq, Show, std.Json)
+pub struct ApiOverlaysView {
+    pub revision: u64
+    pub overlays: Vec<ApiOverlayView>
+}
+
+/// Request body for `/api/switch/preview`.
+@derive(Eq, Show, std.Json)
+pub struct ApiPreviewRequest {
+    pub input: u64
+}
+
+/// Request body for `/api/switch/cut`.
+@derive(Eq, Show, std.Json)
+pub struct ApiCutRequest {
+    pub expected_revision: Option<u64> = .None
+}
+
+/// Request body for `/api/switch/transition`.
+@derive(Eq, Show, std.Json)
+pub struct ApiTransitionRequest {
+    pub kind: str = "fade"
+    pub duration_ms: Option<u32> = .None
+    pub input: Option<u64> = .None
+}
+
+/// Request body for setting an overlay channel.
+@derive(Eq, Show, std.Json)
+pub struct ApiOverlaySetRequest {
+    pub channel: u8
+    pub source: Option<u64> = .None
+    pub active: bool = true
+    pub duration_ms: Option<u32> = .None
+}
+
+/// Request body for recorder start/stop routes.
+@derive(Eq, Show, std.Json)
+pub struct ApiRecorderRequest {
+    pub recorder: u8 = 1
+}
+
+/// Request body for stream start/stop routes.
+@derive(Eq, Show, std.Json)
+pub struct ApiStreamRequest {
+    pub target: u8 = 1
+}
+
+/// Answer of `/v1/whoami` for a bearer-authenticated caller.
+@derive(Eq, Show, std.Json)
+pub struct ApiWhoAmI {
+    pub kind: str
+    pub role: str
+    pub principal_id: u64
+    pub session_id: u64
+}
+
+pub fn api_input_view(status: freemix.protocol.InputStatus) -> ApiInputView {
+    ApiInputView {
+        id: status.input.value,
+        name: status.name.clone(),
+        category: status.lifecycle.category.clone(),
+        color_label: status.lifecycle.color_label.clone(),
+        paused: status.lifecycle.paused,
+        closed: status.lifecycle.closed,
+        offline: status.lifecycle.offline.clone(),
+    }
+}
+
+pub fn api_overlay_view(status: freemix.protocol.OverlayStatus) -> ApiOverlayView {
+    let source: Option<u64> = match status.source {
+        .Some(input) => .Some(input.value),
+        .None => .None,
+    }
+    let queued: Vec<u64> = []
+    for input in status.queued_sources {
+        queued.push(input.value)
+    }
+    ApiOverlayView {
+        channel: status.channel.number,
+        source,
+        active: status.active,
+        opacity: status.opacity,
+        transition: freemix.protocol.OverlayTransitionKind.token(status.transition),
+        duration_frames: status.duration_frames,
+        queued_sources: queued,
+    }
+}
+
+pub fn api_empty_overlay_views() -> Vec<ApiOverlayView> {
+    let out: Vec<ApiOverlayView> = []
+    for status in freemix.protocol.OverlayStatus.empty_channels() {
+        out.push(api_overlay_view(status))
+    }
+    out
+}
+
+pub fn api_status_view(snapshot: freemix.protocol.SnapshotMessage) -> ApiStatusView {
+    let inputs: Vec<ApiInputView> = []
+    for status in snapshot.inputs {
+        inputs.push(api_input_view(status.clone()))
+    }
+    let recording_active = false
+    for recording in snapshot.recordings {
+        if recording.desired_active {
+            recording_active = true
+        }
+    }
+    let streaming_active = false
+    for stream in snapshot.streams {
+        if stream.desired_running {
+            streaming_active = true
+        }
+    }
+    ApiStatusView {
+        revision: snapshot.revision,
+        show_name: snapshot.show_name.clone(),
+        desired_program: snapshot.desired_program.value,
+        desired_preview: snapshot.desired_preview.value,
+        realized_program: snapshot.realized_program.value,
+        realized_preview: snapshot.realized_preview.value,
+        fade_to_black_active: snapshot.desired_fade_to_black.target_active,
+        fade_to_black_numerator: snapshot.desired_fade_to_black.position.numerator,
+        recording_active,
+        streaming_active,
+        undo_depth: snapshot.edit_history.undo_depth,
+        redo_depth: snapshot.edit_history.redo_depth,
+        frame_rate_num: snapshot.frame_rate.num,
+        frame_rate_den: snapshot.frame_rate.den,
+        inputs,
+        overlays: api_empty_overlay_views(),
+    }
+}
+
+/// Converts a vMix millisecond transition duration to frames at `rate`,
+/// rejecting non-positive or over-limit durations and invalid frame rates.
+pub fn api_ms_to_frames(ms: u32, rate: freemix.types.FrameRate) -> u32 fails { ApiError } {
+    if ms == 0u32 || ms > MAX_TRANSITION_MILLIS {
+        fail ApiError.BadRequest { detail: "duration_ms must be 1..=86400000" }
+    }
+    if rate.num == 0u64 || rate.den == 0u64 {
+        fail ApiError.BadRequest { detail: "snapshot frame rate is invalid" }
+    }
+    let denominator = rate.den * 1_000u64
+    let numerator = ms.to_u64() * rate.num
+    let rounded = (numerator + denominator / 2u64) / denominator
+    let frames = if rounded == 0u64 { 1u64 } else { rounded }
+    if frames > 3_600u64 {
+        fail ApiError.BadRequest { detail: "duration exceeds 3600 frames" }
+    }
+    frames.to_u32()
+}
+
+pub fn api_inputs_view(snapshot: freemix.protocol.SnapshotMessage) -> ApiInputsView {
+    let inputs: Vec<ApiInputView> = []
+    for status in snapshot.inputs {
+        inputs.push(api_input_view(status.clone()))
+    }
+    ApiInputsView { revision: snapshot.revision, inputs }
+}
+
+pub fn api_overlays_view(snapshot: freemix.protocol.SnapshotMessage) -> ApiOverlaysView {
+    ApiOverlaysView {
+        revision: snapshot.revision,
+        overlays: api_empty_overlay_views(),
+    }
+}
+
+pub fn require_input_id(id: u64) -> freemix.protocol.WireInputId fails { ApiError } {
+    match freemix.protocol.WireInputId.new(id) {
+        .Some(input) => input,
+        .None => fail ApiError.BadRequest { detail: "input id must be nonzero" },
+    }
+}
+
+pub fn require_overlay_channel(channel: u8) -> freemix.protocol.WireOverlayChannelId fails { ApiError } {
+    match freemix.protocol.WireOverlayChannelId.new(channel) {
+        .Some(id) => id,
+        .None => fail ApiError.BadRequest { detail: "overlay channel must be 1..=8" },
+    }
+}
+
+pub fn require_recorder(recorder: u8) -> freemix.protocol.WireRecorderSlot fails { ApiError } {
+    match freemix.protocol.WireRecorderSlot.new(recorder) {
+        .Some(slot) => slot,
+        .None => fail ApiError.BadRequest { detail: "recorder slot must be 1 or 2" },
+    }
+}
+
+pub fn require_stream_target(target: u8) -> freemix.protocol.WireStreamTargetId fails { ApiError } {
+    match freemix.protocol.WireStreamTargetId.new(target.to_u64()) {
+        .Some(id) => id,
+        .None => fail ApiError.BadRequest { detail: "stream target must be nonzero" },
+    }
+}
+
+pub fn authority_snapshot() -> freemix.protocol.SnapshotMessage needs { freemix.ingress.Authority } fails { ApiError } {
+    try {
+        freemix.ingress.Authority.snapshot()?
+    } catch {
+        error => fail api_error_from_authority(error)
+    }
+}
+
+pub fn handle_vmix_http_route(
+    auth: Option<str>,
+    req: http.Request,
+    cmd_id: str,
+) -> http.Response needs { TokenAuthenticator, freemix.ingress.Authority } {
+    let caller = try {
+        require_caller(auth)?
+    } catch {
+        error => {
+            let status = http.status_of(error.clone())
+            return http.Response.text(status, ApiError.message(error)).with_content_type("text/plain; charset=utf-8")
+        }
+    }
+    let snapshot = try {
+        authority_snapshot()?
+    } catch {
+        error => {
+            let status = http.status_of(error.clone())
+            return http.Response.text(status, ApiError.message(error)).with_content_type("text/plain; charset=utf-8")
+        }
+    }
+    let state = snapshot_compat_state(snapshot)
+    let path = std.bytes.to_str(req.path()) ?? "/"
+    let query = std.bytes.to_str(req.query()) ?? ""
+    let target = if query.len() > 0 { "${path}?${query}" } else { path.clone() }
+    let method = match req.method() {
+        http.Method.Get => "GET"
+        _ => "OTHER",
+    }
+    let decision = route_vmix_http(method, target, state)
+    match decision {
+        .Reply { response } => response.to_http(),
+        .XmlState => vmix_http_xml(state).to_http(),
+        .Execute(translation) => {
+            let failure: Option<str> = try {
+                let _ = execute_vmix_translation(caller, snapshot, state, translation, cmd_id)?
+                Option<str>.None
+            } catch {
+                error => .Some(ApiError.message(error))
+            }
+            match failure {
+                .Some(message) => vmix_http_error(message).to_http(),
+                .None => vmix_http_ok().to_http(),
+            }
+        }
+    }
+}

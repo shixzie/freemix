@@ -1,0 +1,133 @@
+namespace freemix_dsp_host_main
+
+pub const VERSION: str = "0.1.0"
+
+pub const HELP: str = "freemix-dsp-host - dedicated FreeMix DSP child process over a binary wire protocol\n\nUsage: freemix-dsp-host [OPTIONS]\n\nOptions:\n  --block-frames <FRAMES>  Audio block size (16..=8192) [default: 256]\n  --channels <CHANNELS>    Audio channel count (1..=64) [default: 2]\n  --deadline-us <MICROS>   Block deadline in microseconds (100..=1000000) [default: 5000]\n  --self-test, --demo      Run a deterministic built-in DSP session and print JSON summary\n  -h, --help               Print help\n  -V, --version            Print version\n\nWire protocol (stdin/stdout): 17-byte little-endian header \"FMDH\", version 1,\nu64 message id, u32 payload length, then payload tag plus little-endian fields.\nSample blocks are interleaved f32 IEEE-754 little-endian values.\nRequests: Configure, SetSlot, SetParam, Process, Bypass, SetSlotBypass,\nSetSlotEnabled, Reset, Recover, Ping, Status, Quit.\n"
+
+@derive(Copy, Eq, Show)
+pub enum DspCliAction {
+    Run { config: DspHostConfig }
+    Help
+    Version
+    SelfTest
+}
+
+@derive(Eq, Show)
+pub enum DspArgsError {
+    MissingValue { option: str }
+    InvalidNumber { field: str, value: str }
+    DuplicateOption { option: str }
+    UnknownArgument { argument: str }
+    UnexpectedArgument { argument: str }
+    InvalidConfig { problem: DspHostConfigError }
+}
+
+pub fn DspArgsError.message(error: DspArgsError) -> str {
+    match error {
+        .MissingValue { option } => "missing value for ${option}",
+        .InvalidNumber { field, value } => "invalid ${field} value `${value}`",
+        .DuplicateOption { option } => "duplicate option `${option}`",
+        .UnknownArgument { argument } => "unknown argument `${argument}`",
+        .UnexpectedArgument { argument } => "unexpected argument `${argument}`",
+        .InvalidConfig { problem } => problem.message(),
+    }
+}
+
+priv fn cli_option_value(
+    args: Vec<str>,
+    index: u64,
+    option: str,
+) -> (str, u64) fails { DspArgsError } {
+    if index + 1 >= args.len() {
+        fail DspArgsError.MissingValue { option: option.clone() }
+    }
+    (args[index + 1].clone(), index + 1)
+}
+
+priv fn cli_parse_u64(field: str, value: str) -> u64 fails { DspArgsError } {
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(value)?)
+    } catch {
+        _ => .None
+    }
+    match parsed {
+        .Some(number) => number,
+        .None => fail DspArgsError.InvalidNumber { field: field.clone(), value: value.clone() },
+    }
+}
+
+/// Parses CLI arguments without reading process-global state (mirrors the
+/// reference `apps/freemix-dsp-host` parser plus `--self-test`/`--demo`).
+pub fn parse_dsp_host_args(args: Vec<str>) -> DspCliAction fails { DspArgsError } {
+    let block_frames: Option<u64> = .None
+    let channels: Option<u64> = .None
+    let deadline_us: Option<u64> = .None
+    let self_test: bool = false
+    let index: u64 = 0
+    while index < args.len() {
+        let option = args[index].clone()
+        if option == "-h" || option == "--help" {
+            if args.len() > index + 1 {
+                fail DspArgsError.UnexpectedArgument { argument: args[index + 1].clone() }
+            }
+            return .Help
+        }
+        if option == "-V" || option == "--version" {
+            if args.len() > index + 1 {
+                fail DspArgsError.UnexpectedArgument { argument: args[index + 1].clone() }
+            }
+            return .Version
+        }
+        if option == "--self-test" || option == "--demo" {
+            self_test = true
+        } else if option == "--block-frames" {
+            if block_frames is .Some(_) {
+                fail DspArgsError.DuplicateOption { option }
+            }
+            let pair = cli_option_value(args.clone(), index, option.clone())?
+            block_frames = .Some(cli_parse_u64("block frames", pair.0)?)
+            index = pair.1
+        } else if option == "--channels" {
+            if channels is .Some(_) {
+                fail DspArgsError.DuplicateOption { option }
+            }
+            let pair = cli_option_value(args.clone(), index, option.clone())?
+            channels = .Some(cli_parse_u64("channels", pair.0)?)
+            index = pair.1
+        } else if option == "--deadline-us" {
+            if deadline_us is .Some(_) {
+                fail DspArgsError.DuplicateOption { option }
+            }
+            let pair = cli_option_value(args.clone(), index, option.clone())?
+            deadline_us = .Some(cli_parse_u64("deadline", pair.0)?)
+            index = pair.1
+        } else if option.starts_with("-") {
+            fail DspArgsError.UnknownArgument { argument: option.clone() }
+        } else {
+            fail DspArgsError.UnexpectedArgument { argument: option.clone() }
+        }
+        index += 1
+    }
+    if self_test {
+        return .SelfTest
+    }
+    let defaults = DspHostConfig.default_config()
+    let config = DspHostConfig {
+        sample_rate_hz: defaults.sample_rate_hz,
+        channels: channels ?? defaults.channels,
+        block_frames: block_frames ?? defaults.block_frames,
+        deadline_micros: deadline_us ?? defaults.deadline_micros,
+        misses_before_bypass: defaults.misses_before_bypass,
+        bypass_ramp_frames: defaults.bypass_ramp_frames,
+    }
+    let validation: Option<DspHostConfigError> = try {
+        validate_dsp_host_config(config)?
+        .None
+    } catch {
+        problem => .Some(problem)
+    }
+    if validation is .Some(problem) {
+        fail DspArgsError.InvalidConfig { problem }
+    }
+    .Run { config }
+}

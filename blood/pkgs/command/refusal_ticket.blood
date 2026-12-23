@@ -1,0 +1,128 @@
+namespace freemix.command
+
+/// What a single-use refusal token is scoped to.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Draw)
+pub enum RefusalScope {
+    Command { id: u64 },
+    Lifecycle { revision: Revision },
+    Script { script: u64 },
+    Cue { cue: u64 },
+}
+
+/// Lifecycle of a scoped refusal token.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Draw)
+pub enum RefusalTokenState {
+    Active,
+    Redeemed,
+    Revoked,
+}
+
+pub fn RefusalTokenState.is_terminal(state: RefusalTokenState) -> bool {
+    match state {
+        .Active => false,
+        .Redeemed | .Revoked => true,
+    }
+}
+
+/// Why a scoped refusal token was rejected or could not be issued.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Draw)
+pub enum RefusalTokenError {
+    InvalidReason,
+    MismatchedScope,
+    Expired,
+    AlreadyUsed,
+    Revoked,
+}
+
+pub fn RefusalTokenError.message(error: RefusalTokenError) -> str {
+    match error {
+        .InvalidReason => "the refusal reason has no canonical token"
+        .MismatchedScope => "the refusal token is scoped to another target"
+        .Expired => "the refusal token has expired"
+        .AlreadyUsed => "the refusal token was already redeemed"
+        .Revoked => "the refusal token was revoked"
+    }
+}
+
+/// A single-use, scoped refusal token carrying a tokenizable `RefusalReason`
+/// and an absolute redemption deadline. A token is redeemable only while
+/// `Active`, only for its exact scope, and only at or before its deadline.
+@derive(Eq, Show, std.Json)
+pub struct ScopedRefusalToken {
+    pub reason: RefusalReason,
+    pub scope: RefusalScope,
+    pub expires_at: Deadline,
+    pub state: RefusalTokenState,
+}
+
+/// Issues an active token; fails with `InvalidReason` if `reason` has no
+/// canonical wire token (a zero slot/channel/script/position or bad field).
+pub fn ScopedRefusalToken.issue(
+    move reason: RefusalReason,
+    scope: RefusalScope,
+    deadline: Deadline,
+) -> ScopedRefusalToken fails { RefusalTokenError } {
+    match RefusalReason.token(reason) {
+        .None => fail RefusalTokenError.InvalidReason,
+        .Some(_) => (),
+    }
+    ScopedRefusalToken {
+        reason,
+        scope,
+        expires_at: deadline,
+        state: .Active,
+    }
+}
+
+/// The token's canonical wire token, if its reason still tokenizes.
+pub fn ScopedRefusalToken.token_text(ticket: ScopedRefusalToken) -> Option<str> {
+    RefusalReason.token(ticket.reason)
+}
+
+/// Checks whether this token may be redeemed now for `scope`, without
+/// consuming it. Expired, revoked, already-used, and wrong-scope tokens fail.
+pub fn ScopedRefusalToken.validate(
+    ticket: ScopedRefusalToken,
+    scope: RefusalScope,
+    now_millis: u64,
+) -> () fails { RefusalTokenError } {
+    match ticket.state {
+        .Revoked => fail RefusalTokenError.Revoked,
+        .Redeemed => fail RefusalTokenError.AlreadyUsed,
+        .Active => (),
+    }
+    if ticket.scope != scope {
+        fail RefusalTokenError.MismatchedScope
+    }
+    if Deadline.is_exceeded_at(ticket.expires_at, now_millis) {
+        fail RefusalTokenError.Expired
+    }
+    match RefusalReason.token(ticket.reason) {
+        .None => fail RefusalTokenError.InvalidReason,
+        .Some(_) => (),
+    }
+}
+
+/// Redeems the token for `scope` at `now_millis`: on success the token becomes
+/// `Redeemed` (single use) and its typed refusal reason is returned.
+pub fn ScopedRefusalToken.redeem(
+    mut ticket: ScopedRefusalToken,
+    scope: RefusalScope,
+    now_millis: u64,
+) -> RefusalReason fails { RefusalTokenError } {
+    ticket.validate(scope, now_millis)?
+    ticket.state = .Redeemed
+    ticket.reason.clone()
+}
+
+/// Permanently revokes an active token.
+pub fn ScopedRefusalToken.revoke(
+    mut ticket: ScopedRefusalToken,
+) -> () fails { RefusalTokenError } {
+    match ticket.state {
+        .Revoked => fail RefusalTokenError.Revoked,
+        .Redeemed => fail RefusalTokenError.AlreadyUsed,
+        .Active => (),
+    }
+    ticket.state = .Revoked
+}

@@ -1,0 +1,373 @@
+namespace freemix.ui
+
+priv fn t_ready_gate() -> ControlGate {
+    ControlGate.new(UiConnectionStatus.Ready, true, SessionPermissions.all())
+}
+
+priv fn t_switch_inputs() -> Vec<freemix.types.InputId> {
+    let inputs: Vec<freemix.types.InputId> = [input_from_u64(1), input_from_u64(2), input_from_u64(3)]
+    inputs
+}
+
+test "switching: connection states map to typed refusals and labels" {
+    assert UiConnectionStatus.Ready.controls_enabled()
+    assert !UiConnectionStatus.Connecting.controls_enabled()
+    assert UiConnectionStatus.Ready.operator_label() == "CONTROL READY"
+    assert UiConnectionStatus.ProtocolMismatch.operator_label() == "PROTOCOL MISMATCH"
+    let mismatch = ControlGate.new(UiConnectionStatus.ProtocolMismatch, true, SessionPermissions.all())
+    assert mismatch.control_refusal(.Transition) == .Some(SwitchingRefusal.ProtocolMismatch)
+    let failed = ControlGate.new(UiConnectionStatus.Failed, true, SessionPermissions.all())
+    assert failed.control_refusal(.Transition) == .Some(SwitchingRefusal.ConnectionFailed)
+    let disconnected = ControlGate.new(UiConnectionStatus.Disconnected, true, SessionPermissions.all())
+    assert disconnected.control_refusal(.Transition) == .Some(SwitchingRefusal.NoConnection)
+    let connecting = ControlGate.new(UiConnectionStatus.Connecting, true, SessionPermissions.all())
+    assert connecting.control_refusal(.SelectPreview) == .Some(SwitchingRefusal.NotReady)
+    assert switching_refusal_text(SwitchingRefusal.PermissionDenied(.SelectPreview)) == "this session lacks the select_preview permission"
+    assert switching_refusal_text(SwitchingRefusal.ManualTransitionInFlight) == "a manual T-bar transition is in progress"
+}
+
+test "switching: gate order is connection, view, permission, then in-flight" {
+    let no_view = ControlGate.new(UiConnectionStatus.Ready, false, SessionPermissions.none())
+    assert no_view.control_refusal(.SelectPreview) == .Some(SwitchingRefusal.NotSynchronized)
+    let denied = ControlGate.new(UiConnectionStatus.Ready, true, SessionPermissions.none())
+    assert denied.control_refusal(.SelectPreview) == .Some(SwitchingRefusal.PermissionDenied(.SelectPreview))
+    assert denied.control_refusal(.Transition) == .Some(SwitchingRefusal.PermissionDenied(.Transition))
+    assert denied.control_refusal(.EditProject) == .Some(SwitchingRefusal.PermissionDenied(.EditProject))
+    let manual = t_ready_gate().with_manual_transition_in_flight(true)
+    assert manual.control_refusal(.SelectPreview) == .Some(SwitchingRefusal.ManualTransitionInFlight)
+    assert manual.control_refusal(.Transition) == .Some(SwitchingRefusal.ManualTransitionInFlight)
+    assert manual.control_refusal(.EditProject) == .None
+    let timed = t_ready_gate().with_transition_in_flight(true)
+    assert timed.control_refusal(.Transition) == .Some(SwitchingRefusal.TransitionInFlight)
+    assert !timed.preview_available()
+    assert !timed.transition_available()
+    let avail = switching_availability(t_ready_gate(), false)
+    assert avail.preview && avail.cut && avail.fade && avail.manual_start && !avail.manual_active
+}
+
+test "switching: Preview select cannot target Program and unknown inputs are refused" {
+    let gate = t_ready_gate()
+    let inputs = t_switch_inputs()
+    assert gate.resolve_switching(inputs.clone(), input_from_u64(1), .SelectPreview(input_from_u64(2)))
+        is .Ok(.SelectPreview(_))
+    let on_program = gate.resolve_switching(inputs.clone(), input_from_u64(1), .SelectPreview(input_from_u64(1)))
+    assert on_program is .Err(.PreviewOnProgram)
+    let unknown = gate.resolve_switching(inputs.clone(), input_from_u64(1), .SelectPreview(input_from_u64(9)))
+    assert unknown is .Err(.UnknownInput(_))
+    assert gate.resolve_switching(inputs.clone(), input_from_u64(1), .Cut) is .Ok(.Cut)
+    let denied = ControlGate.new(UiConnectionStatus.Ready, true, SessionPermissions {
+        select_preview: false,
+        transition: true,
+        control_audio: false,
+        edit_project: false,
+    })
+    let refused = denied.resolve_switching(inputs.clone(), input_from_u64(1), .SelectPreview(input_from_u64(2)))
+    assert refused is .Err(.PermissionDenied(.SelectPreview))
+    assert denied.resolve_switching(inputs, input_from_u64(1), .Cut) is .Ok(.Cut)
+}
+
+test "switching: intents map to wire payloads and reject invalid durations" {
+    let cases: Vec<SwitchingIntent> = [
+        .SelectPreview(input_from_u64(3)),
+        .Cut,
+        .Fade { duration_frames: 17 },
+        .Transition { kind: .Wipe, duration_frames: 30 },
+        .SetFadeToBlack { active: true, duration_frames: 25 },
+        .SetOverlay { channel: 2, source: .Some(input_from_u64(3)), active: true, duration_frames: 10 },
+    ]
+    let i: u64 = 0
+    while i < cases.len() {
+        let payload = switching_intent_payload(cases[i].clone())
+        assert payload is .Some(_)
+        i += 1
+    }
+    assert switching_intent_payload(.Fade { duration_frames: 0 }) is .None
+    assert switching_intent_payload(.Fade { duration_frames: 3_601 }) is .None
+    assert switching_intent_payload(.SetFadeToBlack { active: true, duration_frames: 3_600 }) is .Some(_)
+    assert switching_intent_payload(.SetOverlay { channel: 0, source: .None, active: false, duration_frames: 1 }) is .None
+    assert switching_intent_payload(.SetOverlay { channel: 9, source: .None, active: false, duration_frames: 1 }) is .None
+    let (tail, merged) = coalesce_switching_intents(.Cut, .Cut)
+    assert !merged
+    assert tail is .Cut
+}
+
+test "t-bar: fraction and basis point maps stay in range and round trip" {
+    assert t_bar_basis_points(0.0) == 0
+    assert t_bar_basis_points(0.5) == 5_000
+    assert t_bar_basis_points(1.0) == 10_000
+    assert t_bar_basis_points(1.7) == 10_000
+    assert t_bar_basis_points(-0.4) == 0
+    let bp = t_bar_basis_points(0.375)
+    assert (t_bar_fraction(bp) - 0.375).abs() < 0.001
+    let (drag, moved) = t_bar_drag_update(TBarDragState.idle(), 4_000)
+    assert moved is .None
+    let (drag, _) = t_bar_drag_fraction_update(TBarDragState.begin(drag, .Fade), 1.5)
+    assert moved is .None
+    let (drag, moved) = t_bar_drag_update(TBarDragState.begin(TBarDragState.idle(), .Fade), 20_000)
+    assert moved == .Some(10_000)
+    match drag.phase {
+        .Dragging { position_basis_points, .. } => assert position_basis_points == 10_000,
+        _ => assert false,
+    }
+}
+
+test "t-bar: drag release commits or cancels and clear pending flag" {
+    let (started, _) = t_bar_drag_fraction_update(
+        TBarDragState.begin(TBarDragState.idle(), .Wipe),
+        0.5,
+    )
+    let (released, intents) = t_bar_drag_release(started.clone(), true)
+    assert intents.len() == 2
+    assert !released.pending_commit
+    assert released.phase is .Released
+    let (released_cancel, cancel_intents) = t_bar_drag_release(started, false)
+    assert cancel_intents.len() == 1
+    match cancel_intents[0] {
+        .Cancel => {}
+        _ => assert false,
+    }
+    assert !released_cancel.pending_commit
+    assert canceled_pending_cleared(released_cancel)
+}
+
+priv fn canceled_pending_cleared(drag: TBarDragState) -> bool {
+    !drag.pending_commit && (drag.phase is .Released)
+}
+
+test "t-bar intents start, move, step clamp and coalesce only positions" {
+    let inactive = freemix.protocol.ManualTransitionStatus.Inactive
+    let gate = ManualTransitionGate.from_control(t_ready_gate())
+    let avail = gate.availability(true)
+    assert avail.start && avail.active_controls
+    let start = t_bar_intents(inactive.clone(), avail, .Start(.Fade))
+    assert start.len() == 1
+    let moved = t_bar_intents(
+        inactive.clone(),
+        avail,
+        .MoveTo { kind: .Fade, position: freemix.protocol.ManualTransitionPosition { basis_points: 2_000 } },
+    )
+    assert moved.len() == 1
+    let step = t_bar_intents(inactive.clone(), avail, .Step(12_000))
+    assert step.len() == 1
+    let pos = freemix.protocol.ManualTransitionPosition { basis_points: 9_500 }
+    let active = freemix.protocol.ManualTransitionStatus.Active {
+        state: freemix.protocol.ManualTransitionState {
+            kind: .Fade,
+            from: wire_input(input_from_u64(1)),
+            to: wire_input(input_from_u64(2)),
+            interval_start: freemix.protocol.ManualTransitionPosition { basis_points: 0 },
+            position: pos,
+        }
+    }
+    let stepped = t_bar_intents(active.clone(), avail, .Step(-12_000))
+    assert stepped.len() == 1
+    match stepped[0] {
+        .SetPosition { position } => assert position.basis_points == 0,
+        _ => assert false,
+    }
+    let (tail, replaced) = coalesce_manual_intents(.SetPosition { position: pos }, .SetPosition { position: freemix.protocol.ManualTransitionPosition { basis_points: 1_000 } })
+    assert replaced
+    match tail {
+        .SetPosition { position } => assert position.basis_points == 1_000,
+        _ => assert false,
+    }
+    let disabled = ManualTransitionAvailability { start: false, alpha_fade_start_exposed: true, active_controls: false }
+    assert t_bar_intents(inactive, disabled, .Commit).len() == 0
+}
+
+test "transition panel: presets, custom duration validation and clamping" {
+    let panel = TransitionPanelState.new()
+    assert panel.kind is .Fade
+    assert panel.duration_frames == 30
+    let wiped = panel.select_kind(.Wipe)
+    assert wiped.kind is .Wipe
+    let preset = wiped.select_preset(45)
+    assert preset.duration_frames == 45
+    assert preset.custom_error is .None
+    let bad_preset = preset.select_preset(0)
+    assert bad_preset.custom_error is .Some(_)
+    assert bad_preset.duration_frames == 45
+    let typed = preset.set_custom_text(" 75 ")
+    assert typed.duration_frames == 75
+    assert typed.transition_intent() is .Some(.Transition { kind: .Wipe, duration_frames: 75 })
+    let clamped = preset.set_custom_text("99999")
+    assert clamped.duration_frames == 3_600
+    assert clamped.custom_error is .Some(_)
+    let invalid = preset.set_custom_text("abc")
+    assert invalid.custom_error is .Some(_)
+    assert invalid.transition_intent() is .None
+}
+
+test "fade to black: availability and toggle rules plus pending projection" {
+    let live = freemix.protocol.FadeToBlackState {
+        target_active: false,
+        position: freemix.protocol.FadeToBlackPosition { numerator: 0 },
+    }
+    let black = freemix.protocol.FadeToBlackState {
+        target_active: true,
+        position: freemix.protocol.FadeToBlackPosition { numerator: 65_535 },
+    }
+    let gate = FadeToBlackGate.from_control(t_ready_gate())
+    let avail_live = gate.availability(.Some(live.clone()))
+    assert avail_live.to_black && !avail_live.to_live && avail_live.duration
+    let avail_black = gate.availability(.Some(black.clone()))
+    assert !avail_black.to_black && avail_black.to_live
+    let disabled = gate.availability(.None)
+    assert !disabled.to_black && !disabled.duration
+    let set_same = FadeToBlackIntent.resolve(gate, .Some(live.clone()), .Set { active: false, duration_frames: 25 })
+    assert set_same is .Err(.StateDisallows)
+    let toggle = FadeToBlackIntent.resolve(gate, .Some(live.clone()), .Toggle { duration_frames: 25 })
+    match toggle {
+        .Ok(.Set { active, duration_frames }) => {
+            assert active
+            assert duration_frames == 25
+        }
+        _ => assert false,
+    }
+    let manual = FadeToBlackGate.from_control(t_ready_gate().with_manual_transition_in_flight(true))
+    assert FadeToBlackIntent.resolve(manual, .Some(live.clone()), .Set { active: true, duration_frames: 25 })
+        == .Err(.ManualTransitionInFlight)
+    let payload = fade_to_black_payload(.Toggle { duration_frames: 25 }, .Some(live.clone()))
+    assert payload is .Some(_)
+    // Desired target black while realized is still live: pending.
+    let desired_black = freemix.protocol.FadeToBlackState {
+        target_active: true,
+        position: freemix.protocol.FadeToBlackPosition { numerator: 0 },
+    }
+    let phase_pending = fade_to_black_phase(.Some(desired_black), .Some(live.clone()))
+    assert phase_pending.pending
+    assert !phase_pending.settled
+    assert phase_pending.tone is .Pending
+    let phase_settled = fade_to_black_phase(.Some(black.clone()), .Some(black))
+    assert !phase_settled.pending
+    assert phase_settled.settled
+    assert phase_settled.black_percent == .Some(100)
+    assert phase_settled.text == "PROGRAM BLACK"
+    let live_phase = fade_to_black_phase(.Some(live.clone()), .Some(live))
+    assert live_phase.text == "PROGRAM LIVE"
+    assert live_phase.tone is .Quiet
+}
+
+test "stinger: readiness labels, card click policy and descriptor bounds" {
+    assert default_stinger_cut_point_frames(30) == 15
+    let ready = stinger_slot_presentation(stinger_slot_state(true, .Some(1)))
+    assert ready.ready && ready.tone is .Ready && ready.label == "READY"
+    let missing = stinger_slot_presentation(stinger_slot_state(true, .Some(2)))
+    assert !missing.ready && missing.tone is .Fault && missing.label == "MISSING"
+    let unconfigured = stinger_slot_presentation(stinger_slot_state(false, .None))
+    assert unconfigured.label == "UNCONFIGURED"
+    assert stinger_card_click(true, true) is .Fire
+    assert stinger_card_click(true, false) is .Configure
+    assert stinger_card_click(false, true) is .Configure
+    assert stinger_descriptor_valid(1, 15, 30)
+    assert !stinger_descriptor_valid(0, 15, 30)
+    assert !stinger_descriptor_valid(9, 15, 30)
+    assert !stinger_descriptor_valid(1, 31, 30)
+}
+
+test "multiview: plain click previews, cut modifier cuts, program/preview no-op" {
+    let gate = t_ready_gate()
+    let inputs = t_switch_inputs()
+    let config = MultiviewClickConfig.default()
+    let plain = multiview_tile_click(
+        gate,
+        inputs.clone(),
+        input_from_u64(1),
+        input_from_u64(2),
+        .Input(input_from_u64(3)),
+        MultiviewClickModifiers.none(),
+        config,
+    )
+    assert plain.refusal is .None
+    assert plain.actions.len() == 1
+    assert plain.actions[0] is .SelectPreview(_)
+    let ctrl = MultiviewClickModifiers { shift: false, ctrl: true, alt: false }
+    let cut = multiview_tile_click(
+        gate,
+        inputs.clone(),
+        input_from_u64(1),
+        input_from_u64(2),
+        .Input(input_from_u64(3)),
+        ctrl,
+        config,
+    )
+    assert cut.actions.len() == 2
+    assert cut.actions[0] is .SelectPreview(_)
+    assert cut.actions[1] is .Cut
+    // Cutting to the current preview emits only Cut.
+    let cut_same = multiview_tile_click(
+        gate,
+        inputs.clone(),
+        input_from_u64(1),
+        input_from_u64(2),
+        .Input(input_from_u64(2)),
+        ctrl,
+        config,
+    )
+    assert cut_same.actions.len() == 1
+    assert cut_same.actions[0] is .Cut
+    let program = multiview_tile_click(
+        gate,
+        inputs.clone(),
+        input_from_u64(1),
+        input_from_u64(2),
+        .Input(input_from_u64(1)),
+        ctrl,
+        config,
+    )
+    assert program.actions.len() == 0
+    let empty = multiview_tile_click(
+        gate,
+        inputs.clone(),
+        input_from_u64(1),
+        input_from_u64(2),
+        .Empty,
+        ctrl,
+        config,
+    )
+    assert empty.actions.len() == 0
+    let timed = t_ready_gate().with_transition_in_flight(true)
+    let refused = multiview_tile_click(
+        timed,
+        inputs,
+        input_from_u64(1),
+        input_from_u64(2),
+        .Input(input_from_u64(3)),
+        ctrl,
+        config,
+    )
+    assert refused.refusal == .Some(SwitchingRefusal.TransitionInFlight)
+    assert refused.actions.len() == 0
+}
+
+test "manual summary and confirmation compare desired vs realized" {
+    let desired = freemix.protocol.ManualTransitionStatus.Inactive
+    let realized = freemix.protocol.ManualTransitionStatus.Inactive
+    let summary = manual_transition_summary(desired, realized)
+    assert !summary.active
+    assert summary.confirmed
+    assert summary.label == "INACTIVE"
+    let desired_active = freemix.protocol.ManualTransitionStatus.Active {
+        state: freemix.protocol.ManualTransitionState {
+            kind: .Slide,
+            from: wire_input(input_from_u64(1)),
+            to: wire_input(input_from_u64(2)),
+            interval_start: freemix.protocol.ManualTransitionPosition { basis_points: 0 },
+            position: freemix.protocol.ManualTransitionPosition { basis_points: 5_000 },
+        }
+    }
+    let real_match = freemix.protocol.ManualTransitionStatus.Active {
+        state: freemix.protocol.ManualTransitionState {
+            kind: .Slide,
+            from: wire_input(input_from_u64(1)),
+            to: wire_input(input_from_u64(2)),
+            interval_start: freemix.protocol.ManualTransitionPosition { basis_points: 2_000 },
+            position: freemix.protocol.ManualTransitionPosition { basis_points: 5_000 },
+        }
+    }
+    let active_summary = manual_transition_summary(desired_active, real_match)
+    assert active_summary.active
+    assert active_summary.confirmed
+    assert active_summary.percent == 50
+    assert active_summary.kind is .Some(.Slide)
+}

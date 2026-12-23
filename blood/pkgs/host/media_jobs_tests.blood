@@ -1,0 +1,628 @@
+namespace freemix.host
+
+// Scripted `std.sys.Process` layer for hermetic batch job tests: records the
+// exact `std.sys.Command` (program, argv slots, timeout) and answers queued
+// stdout/stderr/exit/timeout replies without spawning any real process.
+pub struct HostProcTapeState {
+    pub queued: Vec<BatchRunOutput>
+    pub calls: Vec<BatchRecordedCall>
+    pub fail_next_spawn: bool
+}
+
+pub shareable service HostProcTape {
+    fn push_reply(reply: BatchRunOutput) -> ()
+    fn fail_next_spawn() -> ()
+    fn reset() -> ()
+    fn record(program: str, args: Vec<str>, timeout_ns: u64) -> ()
+    fn take() -> BatchRunOutput
+    fn take_spawn_failure() -> bool
+    fn call_count() -> u64
+    fn last_call() -> Option<BatchRecordedCall>
+}
+
+priv fn host_proc_push_reply(
+    state: std.sync.Mutex<HostProcTapeState>,
+    reply: BatchRunOutput,
+) {
+    state.with { mut s => {
+        s.queued.push(reply.clone())
+    } }
+}
+
+priv fn host_proc_fail_next(state: std.sync.Mutex<HostProcTapeState>) {
+    state.with { mut s => {
+        s.fail_next_spawn = true
+    } }
+}
+
+priv fn host_proc_reset(state: std.sync.Mutex<HostProcTapeState>) {
+    state.with { mut s => {
+        s.queued.clear()
+        s.calls.clear()
+        s.fail_next_spawn = false
+    } }
+}
+
+priv fn host_proc_record(
+    state: std.sync.Mutex<HostProcTapeState>,
+    program: str,
+    args: Vec<str>,
+    timeout_ns: u64,
+) {
+    state.with { mut s => {
+        s.calls.push(BatchRecordedCall {
+            program: program.clone()
+            args: args.clone()
+            timeout_ns: timeout_ns
+        })
+    } }
+}
+
+priv fn host_proc_take(state: std.sync.Mutex<HostProcTapeState>) -> BatchRunOutput {
+    state.with { mut s => {
+        if s.queued.len() == 0u64 {
+            BatchRunOutput {
+                exit: HostExit.Code { code: 0u8 }
+                stdout: ""
+                stderr: ""
+                timed_out: false
+                elapsed_ms: 0u64
+            }
+        } else {
+            let reply = s.queued[0].clone()
+            s.queued.drop_front(1u64)
+            reply
+        }
+    } }
+}
+
+priv fn host_proc_take_failure(state: std.sync.Mutex<HostProcTapeState>) -> bool {
+    state.with { mut s => {
+        if s.fail_next_spawn {
+            s.fail_next_spawn = false
+            true
+        } else {
+            false
+        }
+    } }
+}
+
+pub layer HostProcTapeMem: HostProcTape {
+    let state: std.sync.Mutex<HostProcTapeState> = std.sync.Mutex.new(HostProcTapeState {
+        queued: []
+        calls: []
+        fail_next_spawn: false
+    })
+
+    fn push_reply(reply: BatchRunOutput) {
+        host_proc_push_reply(state, reply)
+    }
+
+    fn fail_next_spawn() {
+        host_proc_fail_next(state)
+    }
+
+    fn reset() {
+        host_proc_reset(state)
+    }
+
+    fn record(program: str, args: Vec<str>, timeout_ns: u64) {
+        host_proc_record(state, program, args, timeout_ns)
+    }
+
+    fn take() -> BatchRunOutput {
+        host_proc_take(state)
+    }
+
+    fn take_spawn_failure() -> bool {
+        host_proc_take_failure(state)
+    }
+
+    fn call_count() -> u64 {
+        state.with { mut s => s.calls.len() }
+    }
+
+    fn last_call() -> Option<BatchRecordedCall> {
+        state.with { mut s => {
+            if s.calls.len() == 0u64 {
+                Option.None
+            } else {
+                Option.Some(s.calls[s.calls.len() - 1u64].clone())
+            }
+        } }
+    }
+}
+
+pub layer HostTapeProcess: std.sys.Process needs { HostProcTape } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        HostProcTape.record(cmd.program.clone(), cmd.args.clone(), cmd.timeout_ns)
+        if HostProcTape.take_spawn_failure() {
+            fail std.sys.io(std.sys.IoKind.NotFound, cmd.program.clone())
+        }
+        let reply = HostProcTape.take()
+        let status: std.sys.Exit = match reply.exit {
+            .Code { code } => std.sys.Exit.Code { code: code },
+            .Signal { number } => std.sys.Exit.Signal { number: number },
+            .Unknown => std.sys.Exit.Unknown,
+        }
+        std.sys.Output {
+            status: status
+            stdout: reply.stdout.clone()
+            stderr: reply.stderr.clone()
+            timed_out: reply.timed_out
+            elapsed_ms: reply.elapsed_ms
+        }
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 {
+        1u32
+    }
+
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() {
+        ()
+    }
+
+    fn exit(_code: u8) {
+        ()
+    }
+}
+
+priv fn probe_sample_json() -> str {
+    r#"{
+      "streams": [
+        {"index":4,"codec_name":"h264","codec_type":"video","width":1920,"height":1080,
+         "pix_fmt":"yuv420p","sample_aspect_ratio":"1:1","time_base":"1/90000",
+         "r_frame_rate":"30000/1001","avg_frame_rate":"30000/1001","start_pts":-100,
+         "color_primaries":"bt709","color_transfer":"bt709","color_space":"bt709",
+         "color_range":"tv","bit_rate":"6000000","tags":{"language":"eng","title":"Main"},
+         "disposition":{"default":0,"attached_pic":0}},
+        {"index":2,"codec_name":"aac","codec_type":"audio","sample_rate":"48000",
+         "channels":2,"channel_layout":"stereo","time_base":"1/48000",
+         "bit_rate":"128000","disposition":{"default":1,"attached_pic":0}},
+        {"index":3,"codec_name":"subrip","codec_type":"subtitle",
+         "disposition":{"default":0,"attached_pic":0}}
+      ],
+      "format":{"format_name":"matroska,webm","format_long_name":"Matroska",
+        "start_time":"0.000000","duration":"123.456000","bit_rate":"5120000"}
+    }"#
+}
+
+priv fn repeated_text(piece: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(piece.len() * count)
+    let i: u64 = 0
+    while i < count {
+        out.push_str(piece)
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn expect_recorded(recorded: Option<BatchRecordedCall>) -> BatchRecordedCall {
+    match recorded {
+        .Some(call) => call.clone(),
+        .None => {
+            assert false
+            BatchRecordedCall { program: "", args: [], timeout_ns: 0u64 }
+        }
+    }
+}
+
+test "plan_ffprobe reuses codec probe builder and validates input" {
+    let opts = FfprobeOptions.default_options()
+    let plan = plan_ffprobe("/media/clip one.mp4", opts)?
+    assert plan.program == "ffprobe"
+    assert plan.args == freemix.codec.build_probe_args("/media/clip one.mp4")
+    assert plan.args[plan.args.len() - 1u64] == "/media/clip one.mp4"
+    assert plan.timeout_ns == 10_000_000_000u64
+    let bad_empty = try {
+        let _ = plan_ffprobe("", opts.clone())?
+        false
+    } catch {
+        HostMediaError.InvalidPlan { .. } => true,
+        _ => false,
+    }
+    assert bad_empty
+    let bad_control = try {
+        let _ = plan_ffprobe("bad\npath", opts.clone())?
+        false
+    } catch {
+        HostMediaError.InvalidPlan { detail } => detail.contains("control"),
+        _ => false,
+    }
+    assert bad_control
+    let bad_streams = try {
+        let _ = plan_ffprobe("/media/clip.mp4", FfprobeOptions { program: "ffprobe", max_streams: 0u64, timeout_ms: 1000u64 })?
+        false
+    } catch {
+        HostMediaError.InvalidPlan { .. } => true,
+        _ => false,
+    }
+    assert bad_streams
+}
+
+test "run_ffprobe parses probe JSON through memory runner and records argv" {
+    provide { BatchMediaRunner.Memory } {
+        BatchMediaTape.push_reply(batch_run_success(probe_sample_json()))
+        let opts = FfprobeOptions.default_options()
+        let probe = run_ffprobe("/media/clip.mp4", opts.clone())?
+        assert probe.format.name == "matroska,webm"
+        assert probe.format.bit_rate is .Some(5_120_000u64)
+        assert probe.streams.len() == 3u64
+        let video = probe.select_video(freemix.codec.StreamSelector.Best)?
+        assert video.index == 4u64
+        assert video.width is .Some(1920u64)
+        assert video.height is .Some(1080u64)
+        let audio = probe.select_audio(freemix.codec.StreamSelector.Index(2u64))?
+        assert audio.codec_name is .Some("aac")
+        assert BatchMediaTape.call_count() == 1u64
+        let call = expect_recorded(BatchMediaTape.last_call())
+        assert call.program == "ffprobe"
+        assert call.args == freemix.codec.build_probe_args("/media/clip.mp4")
+        assert call.timeout_ns == 10_000_000_000u64
+    }
+}
+
+test "run_ffprobe maps nonzero exit timeout and signal to typed errors" {
+    provide { BatchMediaRunner.Memory } {
+        let opts = FfprobeOptions.default_options()
+        BatchMediaTape.push_reply(batch_run_exit(1u8, "", "${repeated_text("e", 3000u64)}TAILMARK"))
+        let failed = try {
+            let _ = run_ffprobe("/media/clip.mp4", opts.clone())?
+            false
+        } catch {
+            HostMediaError.ProcessFailed { program, code, stderr_tail } => {
+                assert program == "ffprobe"
+                assert code == 1i64
+                assert stderr_tail.len() <= HOST_STDERR_TAIL_MAX_BYTES
+                assert stderr_tail.ends_with("TAILMARK")
+                assert stderr_tail.len() == HOST_STDERR_TAIL_MAX_BYTES
+                true
+            }
+            _ => false,
+        }
+        assert failed
+
+        BatchMediaTape.push_reply(BatchRunOutput {
+            exit: HostExit.Signal { number: 9u8 }
+            stdout: ""
+            stderr: "killed"
+            timed_out: true
+            elapsed_ms: 42u64
+        })
+        let timed_out = try {
+            let _ = run_ffprobe("/media/clip.mp4", opts.clone())?
+            false
+        } catch {
+            HostMediaError.ProcessTimedOut { program, stderr_tail } => {
+                assert program == "ffprobe"
+                assert stderr_tail == "killed"
+                true
+            }
+            _ => false,
+        }
+        assert timed_out
+
+        BatchMediaTape.push_reply(BatchRunOutput {
+            exit: HostExit.Signal { number: 11u8 }
+            stdout: ""
+            stderr: "segv"
+            timed_out: false
+            elapsed_ms: 5u64
+        })
+        let signalled = try {
+            let _ = run_ffprobe("/media/clip.mp4", opts)?
+            false
+        } catch {
+            HostMediaError.ProcessFailed { code, stderr_tail, .. } => {
+                assert code == -11i64
+                assert stderr_tail == "segv"
+                true
+            }
+            _ => false,
+        }
+        assert signalled
+    }
+}
+
+test "run_ffprobe garbage stdout fails ProbeParse without trapping" {
+    provide { BatchMediaRunner.Memory } {
+        let opts = FfprobeOptions.default_options()
+        BatchMediaTape.push_reply(batch_run_success("not json at all"))
+        let first = try {
+            let _ = run_ffprobe("/media/clip.mp4", opts.clone())?
+            false
+        } catch {
+            HostMediaError.ProbeParse { detail } => {
+                assert detail == "malformed_probe"
+                true
+            }
+            _ => false,
+        }
+        assert first
+        BatchMediaTape.push_reply(batch_run_success("{}"))
+        let second = try {
+            let _ = run_ffprobe("/media/clip.mp4", opts)?
+            false
+        } catch {
+            HostMediaError.ProbeParse { .. } => true,
+            _ => false,
+        }
+        assert second
+    }
+}
+
+test "BatchMediaRunner.Live drives std.sys.Process argv without a shell" {
+    provide { HostProcTapeMem, HostTapeProcess, BatchMediaRunner.Live } {
+        HostProcTape.push_reply(batch_run_success(probe_sample_json()))
+        let input = "/media/clip; rm -rf /tmp/evil $(echo hi).mp4"
+        let opts = FfprobeOptions.default_options()
+        let probe = run_ffprobe(input, opts)?
+        assert probe.streams.len() == 3u64
+        let recorded = expect_recorded(HostProcTape.last_call())
+        assert recorded.program == "ffprobe"
+        assert recorded.args == freemix.codec.build_probe_args(input)
+        assert recorded.args[recorded.args.len() - 1u64] == input
+        assert recorded.timeout_ns == 10_000_000_000u64
+        HostProcTape.fail_next_spawn()
+        let spawn_failed = try {
+            let _ = BatchMediaRunner.run("ffprobe", freemix.codec.build_probe_args("/x.mp4"), 0u64)?
+            false
+        } catch {
+            HostMediaError.SpawnFailed { program, detail } => {
+                assert program == "ffprobe"
+                assert detail.contains("No such file")
+                true
+            }
+            _ => false,
+        }
+        assert spawn_failed
+    }
+}
+
+test "BatchMediaRunner.Live works over built-in std.sys.Process.Test" {
+    provide { std.sys.Process.Test, BatchMediaRunner.Live } {
+        let argv: Vec<str> = []
+        argv.push("/media/clip.mp4")
+        let out = BatchMediaRunner.run("ffprobe", argv, 0u64)?
+        assert out.exit is HostExit.Code { code: 0u8 }
+        assert out.stdout == "" && out.stderr == ""
+        assert !out.timed_out
+        let version = run_tool_version("ffmpeg", 1_000u64)?
+        assert version.program == "ffmpeg"
+        assert version.version_line == ""
+        assert version.exit is HostExit.Code { code: 0u8 }
+        let parse_fail = try {
+            let _ = run_ffprobe("/media/clip.mp4", FfprobeOptions.default_options())?
+            false
+        } catch {
+            HostMediaError.ProbeParse { .. } => true,
+            _ => false,
+        }
+        assert parse_fail
+        let empty_program = try {
+            let _ = BatchMediaRunner.run("", [], 0u64)?
+            false
+        } catch {
+            HostMediaError.InvalidPlan { .. } => true,
+            _ => false,
+        }
+        assert empty_program
+    }
+}
+
+test "BatchMediaRunner.Memory records calls and defaults to success" {
+    provide { BatchMediaRunner.Memory } {
+        let argv: Vec<str> = []
+        argv.push("-version")
+        let out = BatchMediaRunner.run("ffmpeg", argv, 123u64)?
+        assert out.exit is HostExit.Code { code: 0u8 }
+        assert out.stdout == "" && out.stderr == ""
+        assert BatchMediaTape.call_count() == 1u64
+        BatchMediaTape.reset()
+        assert BatchMediaTape.call_count() == 0u64
+        assert BatchMediaTape.last_call() is .None
+    }
+}
+
+test "plan_ffmpeg_job remux matches codec builder and enforces output path safety" {
+    let spec = ffmpeg_remux_job("/in/clip.mov", "/recordings/out.mp4", .Some("/recordings"))
+    let plan = plan_ffmpeg_job(spec)?
+    assert plan.program == "ffmpeg"
+    assert plan.args == freemix.codec.build_remux_faststart_args("/in/clip.mov", "/recordings/out.mp4")
+    assert plan.timeout_ns == 60_000_000_000u64
+    let explicit = ffmpeg_remux_job("/in/clip.mov", "/var/tmp/out.mp4", .None)
+    assert plan_ffmpeg_job(explicit)?.args[plan.args.len() - 1u64] == "/var/tmp/out.mp4"
+    let trailing_root = ffmpeg_remux_job("/in/clip.mov", "/recordings/out.mp4", .Some("/recordings/"))
+    assert plan_ffmpeg_job(trailing_root)?.program == "ffmpeg"
+
+    let outside = try {
+        let _ = plan_ffmpeg_job(ffmpeg_remux_job("/in.mp4", "/recordings2/out.mp4", .Some("/recordings")))?;
+        false
+    } catch {
+        HostMediaError.OutputOutsideRoot { path, root } => {
+            assert path == "/recordings2/out.mp4"
+            assert root == "/recordings"
+            true
+        }
+        _ => false,
+    }
+    assert outside
+    let equal_root = try {
+        let _ = plan_ffmpeg_job(ffmpeg_remux_job("/in.mp4", "/recordings", .Some("/recordings")))?;
+        false
+    } catch {
+        HostMediaError.OutputOutsideRoot { .. } => true,
+        _ => false,
+    }
+    assert equal_root
+    let dotdot = try {
+        let _ = plan_ffmpeg_job(ffmpeg_remux_job("/in.mp4", "/recordings/../etc/out.mp4", .Some("/recordings")))?;
+        false
+    } catch {
+        HostMediaError.InvalidOutputPath { .. } => true,
+        _ => false,
+    }
+    assert dotdot
+    let relative = try {
+        let _ = plan_ffmpeg_job(ffmpeg_remux_job("/in.mp4", "out.mp4", .None))?;
+        false
+    } catch {
+        HostMediaError.InvalidOutputPath { .. } => true,
+        _ => false,
+    }
+    assert relative
+    assert host_path_within_root("/tmp/out/a.mp4", "/tmp/out")
+    assert !host_path_within_root("/tmp/out2/a.mp4", "/tmp/out")
+    assert !host_path_within_root("/tmp/out", "/tmp/out")
+    assert !host_path_is_normalized("/tmp/../out.mp4")
+    assert !host_path_is_normalized("/tmp//out.mp4")
+    assert host_path_is_normalized("/tmp/out.mp4")
+}
+
+priv fn sample_encode_config() -> freemix.codec.EncodeConfig {
+    let dims = freemix.types.VideoDimensions { width: 1280u64, height: 720u64 }
+    let format = freemix.codec.AvFormatSpec.new(dims, freemix.types.FPS_30, 48000u64, 2u64, "stereo")
+    let config = freemix.codec.EncodeConfig.new(format)
+    config.crf = .Some(23u64)
+    config.preset = .Some(freemix.codec.X264Preset.Veryfast)
+    config.video_input = "http://127.0.0.1:9/video"
+    config.audio_input = "http://127.0.0.1:9/audio"
+    config
+}
+
+test "plan_ffmpeg_job Encode reuses encode builder and redirects pipe slot to file" {
+    let config = sample_encode_config()
+    let spec = ffmpeg_encode_job(config.clone(), "/out/render final.mp4", .Some("/out"))
+    let plan = plan_ffmpeg_job(spec)?
+    let expected = freemix.codec.build_encode_args(config)?
+    assert plan.program == "ffmpeg"
+    assert plan.args.len() == expected.len()
+    let last = expected.len() - 1u64
+    assert expected[last] == "pipe:1"
+    assert plan.args[last] == "/out/render final.mp4"
+    let i: u64 = 0
+    while i < last {
+        assert plan.args[i] == expected[i]
+        i += 1u64
+    }
+    let bad_config = sample_encode_config()
+    bad_config.pixel_format = "bogus"
+    let rejected = try {
+        let _ = plan_ffmpeg_job(ffmpeg_encode_job(bad_config, "/out/render.mp4", .Some("/out")))?;
+        false
+    } catch {
+        HostMediaError.InvalidPlan { detail } => detail.contains("invalid_config"),
+        _ => false,
+    }
+    assert rejected
+}
+
+test "run_ffmpeg_render_job reports success and maps exit and timeout failures" {
+    provide { BatchMediaRunner.Memory } {
+        BatchMediaTape.push_reply(BatchRunOutput {
+            exit: HostExit.Code { code: 0u8 }
+            stdout: "muxed-bytes"
+            stderr: "frame= 10\n"
+            timed_out: false
+            elapsed_ms: 250u64
+        })
+        let spec = ffmpeg_remux_job("/in/clip.mov", "/recordings/out.mp4", .Some("/recordings"))
+        let report = run_ffmpeg_render_job(spec)?
+        assert report.kind is FfmpegJobKind.RemuxFaststart
+        assert report.program == "ffmpeg"
+        assert report.exit is HostExit.Code { code: 0u8 }
+        assert report.exit_code == 0i64
+        assert report.stdout_bytes == 11u64
+        assert report.stderr_tail == "frame= 10"
+        assert report.elapsed_ms == 250u64
+        assert report.output is .Some("/recordings/out.mp4")
+        assert report.args == freemix.codec.build_remux_faststart_args("/in/clip.mov", "/recordings/out.mp4")
+        let recorded = expect_recorded(BatchMediaTape.last_call())
+        assert recorded.program == "ffmpeg" && recorded.args == report.args
+
+        BatchMediaTape.push_reply(batch_run_exit(255u8, "", "boom\n"))
+        let failed = try {
+            let _ = run_ffmpeg_render_job(spec.clone())?
+            false
+        } catch {
+            HostMediaError.ProcessFailed { program, code, stderr_tail } => {
+                assert program == "ffmpeg"
+                assert code == 255i64
+                assert stderr_tail == "boom"
+                true
+            }
+            _ => false,
+        }
+        assert failed
+
+        BatchMediaTape.push_reply(BatchRunOutput {
+            exit: HostExit.Signal { number: 9u8 }
+            stdout: ""
+            stderr: "timeout tail"
+            timed_out: true
+            elapsed_ms: 60000u64
+        })
+        let timed_out = try {
+            let _ = run_ffmpeg_render_job(spec)?
+            false
+        } catch {
+            HostMediaError.ProcessTimedOut { stderr_tail, .. } => {
+                assert stderr_tail == "timeout tail"
+                true
+            }
+            _ => false,
+        }
+        assert timed_out
+    }
+}
+
+test "run_tool_version extracts first non-empty stdout line" {
+    provide { BatchMediaRunner.Memory } {
+        BatchMediaTape.push_reply(batch_run_success("\nffmpeg version 7.1 Copyright (c) 2000-2024\nbuilt with clang\n"))
+        let version = run_tool_version("ffmpeg", 5_000u64)?
+        assert version.program == "ffmpeg"
+        assert version.version_line == "ffmpeg version 7.1 Copyright (c) 2000-2024"
+        assert version.exit is HostExit.Code { code: 0u8 }
+        let recorded = expect_recorded(BatchMediaTape.last_call())
+        assert recorded.program == "ffmpeg"
+        assert recorded.args.len() == 1u64 && recorded.args[0] == "-version"
+        assert recorded.timeout_ns == 5_000_000_000u64
+        assert parse_version_line("   \n  \n") == ""
+        assert parse_version_line("first\nsecond") == "first"
+    }
+}
+
+test "bounded_stderr_tail caps sanitizes and respects UTF-8 boundaries" {
+    assert bounded_stderr_tail("", 10u64) == ""
+    assert bounded_stderr_tail("abc", 0u64) == ""
+    assert bounded_stderr_tail("abc", 10u64) == "abc"
+    let long = repeated_text("a", 3000u64)
+    let tail = bounded_stderr_tail(long, HOST_STDERR_TAIL_MAX_BYTES)
+    assert tail.len() == HOST_STDERR_TAIL_MAX_BYTES
+    let control = std.bytes.Bytes.new()
+    control.push_str("ok")
+    control.push_byte(27u8)
+    control.push_str("[31mred")
+    control.push_byte(7u8)
+    let raw = control.to_str() ?? ""
+    let cleaned = bounded_stderr_tail(raw, 2048u64)
+    assert cleaned.starts_with("ok [31mred")
+    let bytes: [u8] = cleaned
+    let i: u64 = 0
+    while i < bytes.len() {
+        assert bytes[i] >= 32u8
+        i += 1u64
+    }
+    let accented = repeated_text("é", 10u64)
+    let cut = bounded_stderr_tail(accented, 5u64)
+    assert cut == "éé"
+    assert cut.len() == 4u64
+}

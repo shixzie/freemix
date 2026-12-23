@@ -1,0 +1,524 @@
+namespace freemix.codec
+
+/// Path-free process backend failure.
+@derive(Eq, Show, std.Json)
+pub struct ProcessFault {
+    pub fault: IoFault
+}
+
+/// One scripted or observed process event.
+@derive(Eq, Show, std.Json)
+pub enum ProcessEvent {
+    Stdout { bytes: Vec<u8> }
+    Stderr { bytes: Vec<u8> }
+    Exited { code: i64 }
+    SpawnFailed { fault: IoFault }
+}
+
+/// Result of requesting a process stop.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ProcessStop {
+    Stopped
+    AlreadyExited
+    Unknown
+}
+
+/// Process backend contract. Production wires a real OS process layer; tests
+/// use `ProcessBackend.Sim`, and no test ever spawns a real process.
+pub service ProcessBackend default ProcessBackend.Sim {
+    fn queue_script(events: Vec<ProcessEvent>) -> ()
+    fn reset_scripts() -> ()
+    fn spawn(program: str, args: Vec<str>) -> u64 fails { ProcessFault }
+    fn poll_output(pid: u64) -> ProcessEvent
+    fn stop(pid: u64) -> ProcessStop
+}
+
+pub struct SimState {
+    pub scripts: Vec<Vec<ProcessEvent>>
+    pub events: Map<u64, Vec<ProcessEvent>>
+    pub cursors: Map<u64, u64>
+    pub stopped: Map<u64, bool>
+    pub next_pid: u64
+}
+
+/// Deterministic scripted backend: each `spawn` consumes one queued event
+/// list; `poll_output` yields its events in order.
+pub layer ProcessBackend.Sim: ProcessBackend {
+    let state: std.sync.Mutex<SimState> = std.sync.Mutex.new(SimState {
+        scripts: []
+        events: Map.new()
+        cursors: Map.new()
+        stopped: Map.new()
+        next_pid: 1u64
+    })
+
+    fn queue_script(events: Vec<ProcessEvent>) {
+        state.with { mut s =>
+            s.scripts.push(events.clone())
+        }
+    }
+
+    fn reset_scripts() {
+        state.with { mut s =>
+            s.scripts.clear()
+            s.events = Map.new()
+            s.cursors = Map.new()
+            s.stopped = Map.new()
+            s.next_pid = 1u64
+        }
+    }
+
+    fn spawn(program: str, args: Vec<str>) -> u64 fails { ProcessFault } {
+        let outcome: u64 = 0u64
+        let fault: Option<IoFault> = .None
+        state.with { mut s =>
+            let script: Vec<ProcessEvent> = if s.scripts.len() == 0 {
+                [ProcessEvent.Exited { code: 0i64 }].to_vec()
+            } else {
+                let first = s.scripts[0].clone()
+                s.scripts.drop_front(1u64)
+                first
+            }
+            let spawn_failed: Option<IoFault> = if script.len() == 0 {
+                .None
+            } else {
+                match script[0] {
+                    .SpawnFailed { fault: fault_value } => .Some(fault_value)
+                    _ => .None
+                }
+            }
+            match spawn_failed {
+                .Some(fault_value) => {
+                    // A script that begins with SpawnFailed consumes that
+                    // event as the spawn failure (the rest is discarded).
+                    fault = .Some(fault_value)
+                }
+                .None => {
+                    let pid = s.next_pid
+                    s.next_pid += 1u64
+                    s.events.insert(pid, script)
+                    s.cursors.insert(pid, 0u64)
+                    s.stopped.insert(pid, false)
+                    outcome = pid
+                }
+            }
+        }
+        // `program` and `args` are intentionally not rendered into errors.
+        let _ = program.len() + args.len()
+        match fault {
+            .Some(f) => fail ProcessFault { fault: f }
+            .None => outcome
+        }
+    }
+
+    fn poll_output(pid: u64) -> ProcessEvent {
+        let event: ProcessEvent = ProcessEvent.Exited { code: 0i64 }
+        state.with { mut s =>
+            let events_opt = s.events.lookup(pid)
+            match events_opt {
+                .None => {
+                    event = ProcessEvent.Exited { code: 1i64 }
+                }
+                .Some(events) => {
+                    let cursor = s.cursors.lookup(pid) ?? 0u64
+                    if cursor >= events.len() {
+                        event = ProcessEvent.Exited { code: 0i64 }
+                    } else {
+                        let current = events[cursor].clone()
+                        s.cursors.insert(pid, cursor + 1u64)
+                        event = current
+                    }
+                }
+            }
+        }
+        event
+    }
+
+    fn stop(pid: u64) -> ProcessStop {
+        let result: ProcessStop = .Unknown
+        state.with { mut s =>
+            match s.events.lookup(pid) {
+                .None => result = .Unknown
+                .Some(events) => {
+                    let cursor = s.cursors.lookup(pid) ?? 0u64
+                    let was_stopped = s.stopped.lookup(pid) ?? false
+                    if was_stopped || cursor >= events.len() {
+                        result = .AlreadyExited
+                    } else {
+                        s.stopped.insert(pid, true)
+                        result = .Stopped
+                    }
+                }
+            }
+        }
+        result
+    }
+}
+
+/// Failure classification attached to a failed process state.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ProcessFailure {
+    SpawnFailed { fault: IoFault }
+    ChildExited { code: i64 }
+    StopTimedOut
+    OutputLimit { limit: u64 }
+}
+
+/// Pure process supervision phase.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ProcessPhase {
+    Idle
+    Spawning
+    Running { pid: u64 }
+    Stopping { pid: u64, since_ms: u64 }
+    Exited { code: i64 }
+    Failed { failure: ProcessFailure }
+}
+
+/// Actions that can be refused by the supervision state machine.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ProcessAction {
+    BeginSpawn
+    Spawned
+    Stop
+    Exit
+    Fault
+    Restart
+    StopTimeout
+}
+
+/// A refused state transition.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ProcessTransitionError {
+    pub phase: ProcessPhase
+    pub action: ProcessAction
+}
+
+/// Restart backoff and quarantine policy.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct RestartPolicy {
+    pub max_restarts: u64
+    pub window_ms: u64
+    pub base_backoff_ms: u64
+    pub max_backoff_ms: u64
+    pub quarantine_ms: u64
+    pub stop_timeout_ms: u64
+}
+
+pub const DEFAULT_RESTART_POLICY: RestartPolicy = RestartPolicy {
+    max_restarts: 3
+    window_ms: 60_000
+    base_backoff_ms: 500
+    max_backoff_ms: 30_000
+    quarantine_ms: 300_000
+    stop_timeout_ms: 2_000
+}
+
+pub fn default_restart_policy() -> RestartPolicy {
+    DEFAULT_RESTART_POLICY
+}
+
+/// Outcome of asking whether a failed process may restart.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum RestartDecision {
+    Allowed { at_ms: u64 }
+    Exhausted { until_ms: u64 }
+    NotFailed
+}
+
+/// Pure process supervision state machine with a bounded stderr tail.
+@derive(Eq, Show, std.Json)
+pub struct ProcessSupervisor {
+    pub phase: ProcessPhase
+    pub stderr_tail: Vec<u8>
+    pub max_stderr_bytes: u64
+    pub stderr_truncated: bool
+    pub restart_attempts: u64
+    pub first_failure_ms: Option<u64>
+    pub last_failure_ms: Option<u64>
+    pub policy: RestartPolicy
+}
+
+pub fn ProcessSupervisor.new(max_stderr_bytes: u64, policy: RestartPolicy) -> ProcessSupervisor fails { FfmpegError } {
+    if max_stderr_bytes == 0 || max_stderr_bytes > MAX_STDERR_BYTES { fail FfmpegError.InvalidConfig }
+    if policy.window_ms == 0 || policy.base_backoff_ms == 0 || policy.stop_timeout_ms == 0 {
+        fail FfmpegError.InvalidConfig
+    }
+    if policy.base_backoff_ms > policy.max_backoff_ms { fail FfmpegError.InvalidConfig }
+    ProcessSupervisor {
+        phase: .Idle
+        stderr_tail: []
+        max_stderr_bytes: max_stderr_bytes
+        stderr_truncated: false
+        restart_attempts: 0u64
+        first_failure_ms: .None
+        last_failure_ms: .None
+        policy: policy
+    }
+}
+
+priv fn refuse(phase: ProcessPhase, action: ProcessAction) -> () fails { ProcessTransitionError } {
+    fail ProcessTransitionError { phase: phase, action: action }
+}
+
+pub fn ProcessSupervisor.begin_spawn(mut supervisor: ProcessSupervisor, now_ms: u64) -> () fails { ProcessTransitionError } {
+    let allowed = supervisor.phase is .Idle || supervisor.phase is .Exited { .. }
+    if !allowed { refuse(supervisor.phase, .BeginSpawn)? }
+    let _ = now_ms
+    supervisor.phase = .Spawning
+}
+
+pub fn ProcessSupervisor.spawned(mut supervisor: ProcessSupervisor, pid: u64, now_ms: u64) -> () fails { ProcessTransitionError } {
+    if !(supervisor.phase is .Spawning) || pid == 0u64 {
+        refuse(supervisor.phase, .Spawned)?
+    }
+    let _ = now_ms
+    supervisor.phase = .Running { pid: pid }
+}
+
+pub fn ProcessSupervisor.append_stderr(mut supervisor: ProcessSupervisor, bytes: [u8]) -> u64 {
+    let max = supervisor.max_stderr_bytes
+    let incoming = bytes.len()
+    if incoming == 0u64 { return supervisor.stderr_tail.len() }
+    let tail = supervisor.stderr_tail.clone()
+    let i: u64 = 0
+    while i < incoming {
+        tail.push(bytes[i])
+        if tail.len() > max {
+            tail.drop_front(tail.len() - max)
+            supervisor.stderr_truncated = true
+        }
+        i += 1u64
+    }
+    supervisor.stderr_tail = tail
+    supervisor.stderr_tail.len()
+}
+
+pub fn ProcessSupervisor.record_failure(mut supervisor: ProcessSupervisor, now_ms: u64) {
+    match supervisor.first_failure_ms {
+        .Some(first) => {
+            if now_ms < first || now_ms - first > supervisor.policy.window_ms {
+                supervisor.first_failure_ms = .Some(now_ms)
+                supervisor.restart_attempts = 0u64
+            }
+        }
+        .None => {
+            supervisor.first_failure_ms = .Some(now_ms)
+            supervisor.restart_attempts = 0u64
+        }
+    }
+    supervisor.last_failure_ms = .Some(now_ms)
+}
+
+pub fn ProcessSupervisor.fail(mut supervisor: ProcessSupervisor, failure: ProcessFailure, now_ms: u64) -> () fails { ProcessTransitionError } {
+    match supervisor.phase {
+        .Spawning | .Running { .. } | .Stopping { .. } => {
+            supervisor.phase = .Failed { failure: failure }
+            supervisor.record_failure(now_ms)
+        }
+        _ => { refuse(supervisor.phase, .Fault)?; () }
+    }
+}
+
+pub fn ProcessSupervisor.on_exit(mut supervisor: ProcessSupervisor, code: i64, now_ms: u64) -> () fails { ProcessTransitionError } {
+    match supervisor.phase {
+        .Stopping { .. } => {
+            supervisor.phase = .Exited { code: code }
+        }
+        .Spawning | .Running { .. } => {
+            supervisor.phase = .Failed { failure: .ChildExited { code: code } }
+            supervisor.record_failure(now_ms)
+        }
+        _ => { refuse(supervisor.phase, .Exit)?; () }
+    }
+}
+
+pub fn ProcessSupervisor.request_stop(mut supervisor: ProcessSupervisor, now_ms: u64) -> () fails { ProcessTransitionError } {
+    match supervisor.phase {
+        .Running { pid } => {
+            supervisor.phase = .Stopping { pid: pid, since_ms: now_ms }
+        }
+        .Stopping { .. } => {}
+        _ => { refuse(supervisor.phase, .Stop)?; () }
+    }
+}
+
+pub fn ProcessSupervisor.check_stop_timeout(mut supervisor: ProcessSupervisor, now_ms: u64) -> () fails { ProcessTransitionError } {
+    match supervisor.phase {
+        .Stopping { pid, since_ms } => {
+            let _ = pid
+            if now_ms >= since_ms && now_ms - since_ms >= supervisor.policy.stop_timeout_ms {
+                supervisor.phase = .Failed { failure: .StopTimedOut }
+                supervisor.record_failure(now_ms)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Computes the exponential restart backoff (already reduced by modulo for
+/// the failure window) and whether restart is exhausted.
+pub fn ProcessSupervisor.restart_decision(supervisor: ProcessSupervisor, now_ms: u64) -> RestartDecision {
+    if !(supervisor.phase is .Failed { .. }) { return .NotFailed }
+    let first = supervisor.first_failure_ms ?? now_ms
+    let last = supervisor.last_failure_ms ?? now_ms
+    if supervisor.restart_attempts >= supervisor.policy.max_restarts {
+        let until = saturating_add_u64_process(first, supervisor.policy.quarantine_ms)
+        if now_ms < until {
+            return .Exhausted { until_ms: until }
+        }
+        return .Allowed { at_ms: now_ms }
+    }
+    let shift = std.num.min<u64>(supervisor.restart_attempts, 16u64)
+    let factor = 1u64 << shift
+    let raw = try {
+        std.u64.checked_mul(supervisor.policy.base_backoff_ms, factor)?
+    } catch { _ => std.u64.MAX }
+    let delay = std.num.min<u64>(raw, supervisor.policy.max_backoff_ms)
+    let at = saturating_add_u64_process(last, delay)
+    .Allowed { at_ms: at }
+}
+
+pub fn ProcessSupervisor.begin_restart(mut supervisor: ProcessSupervisor, now_ms: u64) -> () fails { ProcessTransitionError } {
+    match supervisor.restart_decision(now_ms) {
+        .Allowed { at_ms } => {
+            if now_ms < at_ms { refuse(supervisor.phase, .Restart)? }
+            let first = supervisor.first_failure_ms ?? now_ms
+            if supervisor.restart_attempts >= supervisor.policy.max_restarts {
+                supervisor.restart_attempts = 0u64
+                supervisor.first_failure_ms = .Some(now_ms)
+                let _ = first
+            }
+            supervisor.restart_attempts += 1u64
+            supervisor.phase = .Spawning
+        }
+        .Exhausted { until_ms } => {
+            let _ = until_ms
+            refuse(supervisor.phase, .Restart)?
+        }
+        .NotFailed => { refuse(supervisor.phase, .Restart)?; () }
+    }
+}
+
+/// Clean the bounded stderr tail for diagnostics: drop control characters
+/// except newline/tab and trim surrounding whitespace.
+pub fn ProcessSupervisor.stderr_text(supervisor: ProcessSupervisor) -> str {
+    let cleaned = std.bytes.Bytes.with_capacity(supervisor.stderr_tail.len())
+    let bytes: [u8] = supervisor.stderr_tail.view_of()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let keep = b == 10u8 || b == 9u8 || b >= 32u8
+        if keep { cleaned.push_byte(b) }
+        i += 1u64
+    }
+    let text = std.bytes.Bytes.into_str_lossy(move cleaned)
+    text.trim()
+}
+
+priv fn saturating_add_u64_process(a: u64, b: u64) -> u64 {
+    try { std.u64.checked_add(a, b)? } catch { _ => std.u64.MAX }
+}
+
+/// Redacts one secret from text before it is logged.
+pub fn redact_text(text: str, secret: str) -> str {
+    if secret.len() == 0 { return text.clone() }
+    text.replace(secret, "<input-token>")
+}
+
+pub fn redact_stderr(text: str, secret: str, maximum: u64) -> str {
+    let cleaned = redact_text(text, secret)
+    let trimmed = cleaned.trim()
+    let bytes: [u8] = trimmed
+    if bytes.len() <= maximum { return trimmed.clone() }
+    let out = std.bytes.Bytes.with_capacity(maximum)
+    let i: u64 = 0
+    while i < maximum {
+        out.push_byte(bytes[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Spawns a process through the backend and returns a running supervisor.
+pub fn supervised_start(
+    program: str,
+    args: Vec<str>,
+    max_stderr_bytes: u64,
+    policy: RestartPolicy,
+    now_ms: u64,
+) -> ProcessSupervisor needs { ProcessBackend } fails { FfmpegError, ProcessTransitionError, ProcessFault } {
+    let supervisor = ProcessSupervisor.new(max_stderr_bytes, policy)?
+    supervisor.begin_spawn(now_ms)?
+    let pid = ProcessBackend.spawn(program, args)?
+    supervisor.spawned(pid, now_ms)?
+    supervisor
+}
+
+/// Polls one event from the backend into the supervisor. Returns `None`
+/// when no process is running.
+pub fn poll_supervisor(mut supervisor: ProcessSupervisor, now_ms: u64) -> Option<ProcessEvent> needs { ProcessBackend } {
+    let pid = match supervisor.phase {
+        .Running { pid } => pid
+        .Stopping { pid, .. } => pid
+        _ => return .None
+    }
+    let event = ProcessBackend.poll_output(pid)
+    let copy = event.clone()
+    match event {
+        .Stdout { .. } => {}
+        .Stderr { bytes } => {
+            let _ = supervisor.append_stderr(bytes)
+        }
+        .Exited { code } => {
+            let _: Result<(), ProcessTransitionError> = try { .Ok(supervisor.on_exit(code, now_ms)?) } catch { e => .Err(e) }
+        }
+        .SpawnFailed { fault } => {
+            let _: Result<(), ProcessTransitionError> = try { .Ok(supervisor.fail(.SpawnFailed { fault: fault }, now_ms)?) } catch { e => .Err(e) }
+        }
+    }
+    .Some(copy)
+}
+
+pub fn drain_supervisor(
+    move supervisor: ProcessSupervisor,
+    now_ms: u64,
+    max_events: u64,
+) -> ProcessSupervisor needs { ProcessBackend } {
+    let sup = supervisor
+    let count: u64 = 0
+    while count < max_events {
+        match poll_supervisor(mut sup, now_ms) {
+            .None => break
+            .Some(event) => {
+                count += 1u64
+                if event is .Exited { .. } { break }
+            }
+        }
+    }
+    sup
+}
+
+/// Result of a supervised stop request.
+@derive(Eq, Show, std.Json)
+pub struct SupervisedStop {
+    pub supervisor: ProcessSupervisor
+    pub stop: ProcessStop
+}
+
+pub fn stop_supervisor(move supervisor: ProcessSupervisor, now_ms: u64) -> SupervisedStop needs { ProcessBackend } {
+    let sup = supervisor
+    let outcome: ProcessStop = .Unknown
+    match sup.phase {
+        .Running { pid } => {
+            let _: Result<(), ProcessTransitionError> = try { .Ok(sup.request_stop(now_ms)?) } catch { e => .Err(e) }
+            outcome = ProcessBackend.stop(pid)
+        }
+        .Stopping { pid, .. } => {
+            outcome = ProcessBackend.stop(pid)
+        }
+        .Exited { .. } => outcome = .AlreadyExited
+        _ => outcome = .Unknown
+    }
+    SupervisedStop { supervisor: sup, stop: outcome }
+}

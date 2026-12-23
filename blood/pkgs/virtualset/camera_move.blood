@@ -1,0 +1,259 @@
+namespace freemix.virtualset
+
+// Exact virtual-camera preset moves with rational easing. Ported from
+// crates/features/fm-virtual-set/src/camera_move.rs.
+
+/// Minimum camera zoom (1.000x, the full set is visible).
+pub const MIN_ZOOM_PERMILLE: u64 = 1_000
+/// Maximum camera zoom (8.000x).
+pub const MAX_ZOOM_PERMILLE: u64 = 8_000
+/// Maximum easing control points per curve, including both endpoints.
+pub const MAX_EASING_POINTS: u64 = 16
+/// Maximum camera-move length in frames (ten minutes at 60 fps).
+pub const MAX_MOVE_FRAMES: u64 = 36_000
+/// Grid onto which an interrupted move's start pose is snapped (1/1,000,000).
+pub const CAMERA_STATE_QUANTUM: i64 = 1_000_000
+
+/// A camera preset pose expressed in integer control units.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct CameraPose {
+    priv pan_x: u64
+    priv pan_y: u64
+    priv zoom: u64
+}
+
+pub fn CameraPose.new(x: u64, y: u64, zoom: u64) -> CameraPose fails { PlanError } {
+    if x > 1000 {
+        fail PlanError.PanOutOfRange(x)
+    }
+    if y > 1000 {
+        fail PlanError.PanOutOfRange(y)
+    }
+    if zoom < MIN_ZOOM_PERMILLE || zoom > MAX_ZOOM_PERMILLE {
+        fail PlanError.ZoomOutOfRange {
+            value_permille: zoom
+            minimum: MIN_ZOOM_PERMILLE
+            maximum: MAX_ZOOM_PERMILLE
+        }
+    }
+    CameraPose { pan_x: x, pan_y: y, zoom }
+}
+
+/// The full set, centred, at 1x.
+pub fn CameraPose.wide() -> CameraPose {
+    CameraPose { pan_x: 500, pan_y: 500, zoom: 1000 }
+}
+
+pub fn CameraPose.pan_x_permille(p: CameraPose) -> u64 { p.pan_x }
+pub fn CameraPose.pan_y_permille(p: CameraPose) -> u64 { p.pan_y }
+pub fn CameraPose.zoom_permille(p: CameraPose) -> u64 { p.zoom }
+
+pub fn CameraPose.state(p: CameraPose) -> CameraState {
+    CameraState {
+        pan_x: Rational.permille(p.pan_x.to_i64())
+        pan_y: Rational.permille(p.pan_y.to_i64())
+        zoom: Rational.permille(p.zoom.to_i64())
+    }
+}
+
+/// An exact camera state: requested window centre and zoom in set space.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct CameraState {
+    priv pan_x: Rational
+    priv pan_y: Rational
+    priv zoom: Rational
+}
+
+pub fn CameraState.pan_x(s: CameraState) -> Rational { s.pan_x }
+pub fn CameraState.pan_y(s: CameraState) -> Rational { s.pan_y }
+pub fn CameraState.zoom(s: CameraState) -> Rational { s.zoom }
+
+/// Returns the state with its window centre clamped so the visible window
+/// `[centre - 1/(2 zoom), centre + 1/(2 zoom)]` stays inside the set.
+pub fn CameraState.clamped(s: CameraState) -> CameraState fails { PlanError } {
+    let two = Rational.integer(2)
+    let half = Rational.ONE.checked_div(s.zoom.checked_mul(two)?)?
+    let max = Rational.ONE.checked_sub(half)?
+    CameraState {
+        pan_x: s.pan_x.clamp_to(half, max)
+        pan_y: s.pan_y.clamp_to(half, max)
+        zoom: s.zoom
+    }
+}
+
+/// Snaps every component to the `CAMERA_STATE_QUANTUM` grid.
+pub fn CameraState.quantized(s: CameraState) -> CameraState fails { PlanError } {
+    CameraState {
+        pan_x: s.pan_x.quantize(CAMERA_STATE_QUANTUM)?
+        pan_y: s.pan_y.quantize(CAMERA_STATE_QUANTUM)?
+        zoom: s.zoom.quantize(CAMERA_STATE_QUANTUM)?
+    }
+}
+
+priv fn lerp_component(a: Rational, b: Rational, amount: Rational) -> Rational fails { PlanError } {
+    a.checked_add(b.checked_sub(a)?.checked_mul(amount)?)?
+}
+
+priv fn state_lerp(from: CameraState, to: CameraState, amount: Rational) -> CameraState fails { PlanError } {
+    CameraState {
+        pan_x: lerp_component(from.pan_x, to.pan_x, amount)?
+        pan_y: lerp_component(from.pan_y, to.pan_y, amount)?
+        zoom: lerp_component(from.zoom, to.zoom, amount)?
+    }
+}
+
+/// One easing control point; both axes are in permille of the move.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct EasingPoint {
+    pub t_permille: u64
+    pub value_permille: u64
+}
+
+pub fn EasingPoint.new(t_permille: u64, value_permille: u64) -> EasingPoint {
+    EasingPoint { t_permille, value_permille }
+}
+
+/// A piecewise-linear easing curve through integer control points.
+@derive(Eq, Show)
+pub struct EasingCurve {
+    priv points: Vec<EasingPoint>
+}
+
+pub fn EasingCurve.new(points: Vec<EasingPoint>) -> EasingCurve fails { PlanError } {
+    if points.len() < 2 {
+        fail PlanError.TooFewEasingPoints(points.len())
+    }
+    if points.len() > MAX_EASING_POINTS {
+        fail PlanError.TooManyEasingPoints {
+            actual: points.len()
+            maximum: MAX_EASING_POINTS
+        }
+    }
+    let first = points[0]
+    let last = points[points.len() - 1]
+    if first.t_permille != 0 || first.value_permille != 0
+        || last.t_permille != 1000 || last.value_permille != 1000
+    {
+        fail PlanError.EasingEndpoints
+    }
+    let i: u64 = 0
+    while i < points.len() {
+        let point = points[i]
+        if point.value_permille > 1000 {
+            fail PlanError.EasingValueOutOfRange(i)
+        }
+        if i > 0 && point.t_permille <= points[i - 1].t_permille {
+            fail PlanError.EasingNotIncreasing(i)
+        }
+        i += 1
+    }
+    EasingCurve { points: points.clone() }
+}
+
+pub fn EasingCurve.linear() -> EasingCurve {
+    let pts: Vec<EasingPoint> = [EasingPoint.new(0, 0), EasingPoint.new(1000, 1000)]
+    EasingCurve { points: pts }
+}
+
+/// Slow-in/slow-out: `(0,0) (250,100) (500,500) (750,900) (1000,1000)`.
+pub fn EasingCurve.ease_in_out() -> EasingCurve {
+    let pts: Vec<EasingPoint> = [
+        EasingPoint.new(0, 0),
+        EasingPoint.new(250, 100),
+        EasingPoint.new(500, 500),
+        EasingPoint.new(750, 900),
+        EasingPoint.new(1000, 1000),
+    ]
+    EasingCurve { points: pts }
+}
+
+pub fn EasingCurve.points(c: EasingCurve) -> [EasingPoint] {
+    c.points.view_of()
+}
+
+/// Evaluates the curve at `progress` (clamped to `0..=1`).
+pub fn EasingCurve.ease(c: EasingCurve, progress: Rational) -> Rational fails { PlanError } {
+    let p = progress.clamp_to(Rational.ZERO, Rational.ONE)
+    let t = p.checked_mul(Rational.integer(1000))?
+    let i: u64 = 1
+    while i < c.points.len() {
+        let start = c.points[i - 1]
+        let end = c.points[i]
+        let end_t = Rational.integer(end.t_permille.to_i64())
+        if t <= end_t {
+            let start_t = Rational.integer(start.t_permille.to_i64())
+            let start_v = Rational.integer(start.value_permille.to_i64())
+            let end_v = Rational.integer(end.value_permille.to_i64())
+            let fraction = t.checked_sub(start_t)?.checked_div(end_t.checked_sub(start_t)?)?
+            let value = start_v.checked_add(end_v.checked_sub(start_v)?.checked_mul(fraction)?)?
+            return value.checked_div(Rational.integer(1000))?
+        }
+        i += 1
+    }
+    Rational.ONE
+}
+
+/// A preset-to-preset virtual camera move on the output frame timeline.
+@derive(Eq, Show)
+pub struct CameraMove {
+    priv from: CameraState
+    priv to: CameraState
+    priv start_frame: u64
+    priv duration_frames: u64
+    priv easing: EasingCurve
+}
+
+pub fn CameraMove.new(
+    from: CameraState,
+    to: CameraState,
+    start_frame: u64,
+    duration_frames: u64,
+    easing: EasingCurve,
+) -> CameraMove fails { PlanError } {
+    if duration_frames > MAX_MOVE_FRAMES {
+        fail PlanError.MoveTooLong { frames: duration_frames, maximum: MAX_MOVE_FRAMES }
+    }
+    CameraMove {
+        from
+        to
+        start_frame
+        duration_frames
+        easing: easing.clone()
+    }
+}
+
+/// A move that holds `state` forever.
+pub fn CameraMove.hold(state: CameraState, start_frame: u64) -> CameraMove {
+    CameraMove {
+        from: state
+        to: state
+        start_frame
+        duration_frames: 0
+        easing: EasingCurve.linear()
+    }
+}
+
+pub fn CameraMove.from(m: CameraMove) -> CameraState { m.from }
+pub fn CameraMove.to(m: CameraMove) -> CameraState { m.to }
+pub fn CameraMove.start_frame(m: CameraMove) -> u64 { m.start_frame }
+pub fn CameraMove.duration_frames(m: CameraMove) -> u64 { m.duration_frames }
+pub fn CameraMove.end_frame(m: CameraMove) -> u64 {
+    m.start_frame.saturating_add(m.duration_frames)
+}
+pub fn CameraMove.is_complete_at(m: CameraMove, frame: u64) -> bool {
+    frame >= m.end_frame()
+}
+
+/// The exact camera state at `frame`.
+pub fn CameraMove.state_at(m: CameraMove, frame: u64) -> CameraState fails { PlanError } {
+    if m.is_complete_at(frame) {
+        return m.to
+    }
+    if frame <= m.start_frame {
+        return m.from
+    }
+    let elapsed = (frame - m.start_frame).to_i64()
+    let progress = Rational.new(elapsed, m.duration_frames.to_i64())?
+    let eased = m.easing.ease(progress)?
+    state_lerp(m.from, m.to, eased)?
+}

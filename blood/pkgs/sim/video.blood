@@ -1,0 +1,539 @@
+/// Deterministic timed video source: 75 % BT.709 colour bars, a moving
+/// marker box, and the frame index + source id encoded as black/white pixel
+/// stripes so tests can assert exact ordering, drops and timestamps.
+namespace freemix.sim
+
+pub const SIM_VIDEO_WIDTH: u64 = 64
+pub const SIM_VIDEO_HEIGHT: u64 = 36
+pub const SIM_VIDEO_MIN_WIDTH: u64 = 32
+pub const SIM_VIDEO_MIN_HEIGHT: u64 = 8
+pub const SIM_MARKER_WIDTH: u64 = 6
+pub const SIM_MARKER_HEIGHT: u64 = 4
+
+/// FNV-1a basis and prime are the standard 64-bit values.
+pub const SIM_FNV_OFFSET: u64 = 14_695_981_039_346_656_037u64
+pub const SIM_FNV_PRIME: u64 = 1_099_511_628_211u64
+
+pub fn sim_fnv_bytes(hash: u64, bytes: [u8]) -> u64 {
+    let h = hash
+    let i: u64 = 0
+    while i < bytes.len() {
+        h = (h ^ bytes[i].to_u64()).wrapping_mul(SIM_FNV_PRIME)
+        i += 1
+    }
+    h
+}
+
+pub fn sim_fnv_mix_u64(hash: u64, value: u64) -> u64 {
+    let h = hash
+    let i: u64 = 0
+    while i < 8u64 {
+        let byte = ((value >> (i * 8u64)) & 0xffu64).to_u8()
+        h = (h ^ byte.to_u64()).wrapping_mul(SIM_FNV_PRIME)
+        i += 1
+    }
+    h
+}
+
+/// Combines two digests without collapsing to zero or commutativity issues.
+pub fn sim_digest_combine(a: u64, b: u64) -> u64 {
+    sim_fnv_mix_u64(a ^ 0x9e37_79b9_7f4a_7c15u64, b)
+}
+
+/// Exact presentation timestamp for a rational frame index (nanoseconds).
+pub fn sim_frame_pts_ns(rate: freemix.types.FrameRate, frame_index: u64) -> i64 {
+    rate.pts_ns(frame_index)
+}
+
+/// Exact duration of frame `frame_index`, equal to the next frame's PTS minus
+/// this frame's PTS (so 29.97fps alternates 33_366_666 / 33_366_667 ns).
+pub fn sim_frame_duration_ns(rate: freemix.types.FrameRate, frame_index: u64) -> u64 {
+    let cur = rate.pts_ns(frame_index)
+    let next = rate.pts_ns(frame_index + 1u64)
+    (next - cur).to_u64()
+}
+
+pub fn sim_video_format(width: u64, height: u64, rate: freemix.types.FrameRate) -> freemix.types.VideoFormat {
+    freemix.types.VideoFormat {
+        dims: freemix.types.VideoDimensions { width, height },
+        rate,
+        pixel: .Rgba8,
+        scan: .Progressive,
+        color: freemix.types.BT709_LIMITED,
+    }
+}
+
+pub fn validate_sim_video_dimensions(width: u64, height: u64) -> () fails { SimError } {
+    if width == 0u64 || height == 0u64 {
+        fail SimError.ZeroDimension
+    }
+    if width < SIM_VIDEO_MIN_WIDTH || height < SIM_VIDEO_MIN_HEIGHT {
+        fail SimError.DimensionTooSmall { width, height }
+    }
+    let bytes = width * height * 4u64
+    if width > 16_384u64 || height > 16_384u64 || bytes > 1_073_741_824u64 {
+        fail SimError.DimensionTooSmall { width, height }
+    }
+    ()
+}
+
+/// One counter bit row per 32 pixels; widths >= 32 need exactly one row.
+pub fn sim_counter_rows(width: u64) -> u64 {
+    (32u64 + width - 1u64) / width
+}
+
+fn sim_write_pixel(mut data: Vec<u8>, width: u64, x: u64, y: u64, r: u8, g: u8, b: u8) {
+    let i = (y * width + x) * 4u64
+    if i + 3u64 < data.len() {
+        data[i] = r
+        data[i + 1u64] = g
+        data[i + 2u64] = b
+        data[i + 3u64] = 255u8
+    }
+}
+
+fn sim_write_counter(
+    mut data: Vec<u8>,
+    width: u64,
+    row_base: u64,
+    low_value: u64,
+    high_value: u64,
+) {
+    let bit: u64 = 0
+    while bit < 32u64 {
+        let x = bit % width
+        let y = row_base + bit / width
+        let r: u8 = if ((low_value >> bit) & 1u64) != 0u64 { 255u8 } else { 8u8 }
+        let g: u8 = if ((high_value >> bit) & 1u64) != 0u64 { 255u8 } else { 8u8 }
+        sim_write_pixel(mut data, width, x, y, r, g, 0u8)
+        bit += 1u64
+    }
+}
+
+pub fn sim_marker_origin(frame_index: u64, width: u64, height: u64) -> (u64, u64) {
+    if width < SIM_MARKER_WIDTH || height < SIM_MARKER_HEIGHT {
+        return (0u64, 0u64)
+    }
+    let max_x = width - SIM_MARKER_WIDTH
+    let max_y = height - SIM_MARKER_HEIGHT - 2u64
+    let span_x = max_x + 1u64
+    let span_y = max_y + 1u64
+    let x = ((frame_index % span_x) * 3u64) % span_x
+    let y = 2u64 + ((frame_index / 8u64) % span_y)
+    (x, y)
+}
+
+fn bar_color(bar: u64) -> (u8, u8, u8) {
+    match bar {
+        0u64 => (191u8, 191u8, 191u8)
+        1u64 => (191u8, 191u8, 0u8)
+        2u64 => (0u8, 191u8, 191u8)
+        3u64 => (0u8, 191u8, 0u8)
+        4u64 => (191u8, 0u8, 191u8)
+        5u64 => (191u8, 0u8, 0u8)
+        6u64 => (0u8, 0u8, 191u8)
+        _ => (0u8, 0u8, 0u8)
+    }
+}
+
+fn sim_render_video_core(
+    frame_index: u64,
+    rate: freemix.types.FrameRate,
+    width: u64,
+    height: u64,
+    source_id: u64,
+) -> freemix.types.RawVideo {
+    let data: Vec<u8> = Vec.with_capacity(width * height * 4u64)
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            let bar = (x * 8u64) / width
+            let (r, g, b) = bar_color(bar)
+            data.push(r)
+            data.push(g)
+            data.push(b)
+            data.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let rows = sim_counter_rows(width)
+    sim_write_counter(mut data, width, 0u64, frame_index & 0xffff_ffffu64, frame_index >> 32u64)
+    sim_write_counter(mut data, width, rows, source_id & 0xffff_ffffu64, source_id >> 32u64)
+    let (mx, my) = sim_marker_origin(frame_index, width, height)
+    let dy: u64 = 0
+    while dy < SIM_MARKER_HEIGHT {
+        let dx: u64 = 0
+        while dx < SIM_MARKER_WIDTH {
+            sim_write_pixel(mut data, width, mx + dx, my + dy, 255u8, 255u8, 255u8)
+            dx += 1u64
+        }
+        dy += 1u64
+    }
+    let pts = sim_frame_pts_ns(rate, frame_index)
+    let dur = sim_frame_duration_ns(rate, frame_index)
+    freemix.types.RawVideo {
+        data: move data,
+        format: sim_video_format(width, height, rate),
+        pts_ns: pts,
+        duration_ns: dur,
+        keyframe: true,
+    }
+}
+
+/// Default-size deterministic frame for `(frame_index, rate)`.
+pub fn sim_render_video(frame_index: u64, rate: freemix.types.FrameRate) -> freemix.types.RawVideo {
+    sim_render_video_core(frame_index, rate, SIM_VIDEO_WIDTH, SIM_VIDEO_HEIGHT, 1u64)
+}
+
+pub fn sim_render_video_sized(
+    frame_index: u64,
+    rate: freemix.types.FrameRate,
+    width: u64,
+    height: u64,
+    source_id: u64,
+) -> freemix.types.RawVideo fails { SimError } {
+    validate_sim_video_dimensions(width, height)?
+    if rate.num == 0u64 || rate.den == 0u64 {
+        fail SimError.InvalidRate { num: rate.num, den: rate.den }
+    }
+    sim_render_video_core(frame_index, rate, width, height, source_id)
+}
+
+fn sim_decode_counter(frame: freemix.types.RawVideo, row_base: u64) -> Option<u64> {
+    let width = frame.format.dims.width
+    let height = frame.format.dims.height
+    if width < SIM_VIDEO_MIN_WIDTH || height < SIM_VIDEO_MIN_HEIGHT {
+        return .None
+    }
+    let rows = sim_counter_rows(width)
+    if row_base + rows > height {
+        return .None
+    }
+    if frame.data.len() < width * height * 4u64 {
+        return .None
+    }
+    let low: u64 = 0u64
+    let high: u64 = 0u64
+    let bit: u64 = 0
+    while bit < 32u64 {
+        let x = bit % width
+        let y = row_base + bit / width
+        let i = (y * width + x) * 4u64
+        if frame.data[i] >= 64u8 {
+            low = low | (1u64 << bit)
+        }
+        if frame.data[i + 1u64] >= 64u8 {
+            high = high | (1u64 << bit)
+        }
+        bit += 1u64
+    }
+    .Some(low | (high << 32u64))
+}
+
+/// Decodes the frame index encoded in the top stripe rows; `None` when the
+/// frame is not a valid simulated RGBA frame.
+pub fn sim_decode_frame_index(frame: freemix.types.RawVideo) -> Option<u64> {
+    sim_decode_counter(frame, 0u64)
+}
+
+pub fn sim_decode_source_id(frame: freemix.types.RawVideo) -> Option<u64> {
+    let rows = sim_counter_rows(frame.format.dims.width)
+    sim_decode_counter(frame, rows)
+}
+
+/// Stable FNV-1a digest over pixel bytes, PTS, duration, dimensions and rate.
+pub fn sim_video_digest(frame: freemix.types.RawVideo) -> u64 {
+    let h = sim_fnv_bytes(SIM_FNV_OFFSET, frame.data.view_of())
+    let h = sim_fnv_mix_u64(h, frame.pts_ns.to_u64())
+    let h = sim_fnv_mix_u64(h, frame.duration_ns)
+    let h = sim_fnv_mix_u64(h, frame.format.dims.width)
+    let h = sim_fnv_mix_u64(h, frame.format.dims.height)
+    let h = sim_fnv_mix_u64(h, frame.format.rate.num)
+    sim_fnv_mix_u64(h, frame.format.rate.den)
+}
+
+/// A frame produced by a simulated source together with its fault flags.
+@derive(Eq, Show)
+pub struct SimVideoPacket {
+    pub frame: freemix.types.RawVideo
+    pub flags: SimMediaFlags
+    pub source_id: u64
+    pub frame_index: u64
+}
+
+pub fn SimVideoPacket.digest(p: SimVideoPacket) -> u64 {
+    let h = sim_video_digest(p.frame)
+    let h = sim_fnv_mix_u64(h, p.flags.bits.to_u64())
+    let h = sim_fnv_mix_u64(h, p.source_id)
+    sim_fnv_mix_u64(h, p.frame_index)
+}
+
+@derive(Eq, Show)
+pub enum SimVideoEvent {
+    Frame(SimVideoPacket)
+    Dropped { source_id: u64, frame_index: u64, pts_ns: i64 }
+    Disconnected { source_id: u64, frame_index: u64, pts_ns: i64 }
+}
+
+pub fn SimVideoEvent.is_frame(e: SimVideoEvent) -> bool {
+    match e {
+        .Frame(_) => true,
+        _ => false,
+    }
+}
+
+pub fn SimVideoEvent.frame_index(e: SimVideoEvent) -> u64 {
+    match e {
+        .Frame(p) => p.frame_index,
+        .Dropped { frame_index, .. } => frame_index,
+        .Disconnected { frame_index, .. } => frame_index,
+    }
+}
+
+pub fn SimVideoEvent.pts_ns(e: SimVideoEvent) -> i64 {
+    match e {
+        .Frame(p) => p.frame.pts_ns,
+        .Dropped { pts_ns, .. } => pts_ns,
+        .Disconnected { pts_ns, .. } => pts_ns,
+    }
+}
+
+/// Stateful deterministic timed video source. Faults are keyed by the
+/// source's own frame sequence, which advances for dropped and disconnected
+/// frames too, so recovery never rewinds PTS.
+pub struct SimVideoSource {
+    priv source_id: u64
+    priv width: u64
+    priv height: u64
+    priv rate: freemix.types.FrameRate
+    priv sequence: u64
+    priv last: Option<freemix.types.RawVideo>
+    priv faults: FaultSchedule
+    priv recovering: bool
+}
+
+pub fn SimVideoSource.new(
+    source_id: u64,
+    rate: freemix.types.FrameRate,
+    width: u64,
+    height: u64,
+) -> SimVideoSource fails { SimError } {
+    if source_id == 0u64 {
+        fail SimError.InvalidSource { source: 0u64 }
+    }
+    if rate.num == 0u64 || rate.den == 0u64 {
+        fail SimError.InvalidRate { num: rate.num, den: rate.den }
+    }
+    validate_sim_video_dimensions(width, height)?
+    SimVideoSource {
+        source_id,
+        width,
+        height,
+        rate,
+        sequence: 0u64,
+        last: .None,
+        faults: FaultSchedule.empty(),
+        recovering: false,
+    }
+}
+
+pub fn SimVideoSource.with_faults(s: SimVideoSource, faults: FaultSchedule) -> SimVideoSource {
+    let out = s.clone()
+    out.faults = faults.clone()
+    out
+}
+
+pub fn SimVideoSource.source_id(s: SimVideoSource) -> u64 { s.source_id }
+pub fn SimVideoSource.width(s: SimVideoSource) -> u64 { s.width }
+pub fn SimVideoSource.height(s: SimVideoSource) -> u64 { s.height }
+pub fn SimVideoSource.rate(s: SimVideoSource) -> freemix.types.FrameRate { s.rate }
+pub fn SimVideoSource.sequence(s: SimVideoSource) -> u64 { s.sequence }
+pub fn SimVideoSource.faults(s: SimVideoSource) -> FaultSchedule { s.faults.clone() }
+pub fn SimVideoSource.is_recovering(s: SimVideoSource) -> bool { s.recovering }
+
+pub fn SimVideoSource.set_faults(mut s: SimVideoSource, faults: FaultSchedule) {
+    s.faults = faults.clone()
+}
+
+pub fn SimVideoSource.reset(mut s: SimVideoSource) {
+    s.sequence = 0u64
+    s.last = .None
+    s.recovering = false
+}
+
+fn sim_fatal_flags(recovering: bool) -> SimMediaFlags {
+    if recovering { SimMediaFlags.DISCONTINUITY } else { SimMediaFlags.NONE }
+}
+
+pub fn SimVideoSource.next_event(mut s: SimVideoSource) -> SimVideoEvent fails { SimError } {
+    let frame_index = s.sequence
+    if frame_index == std.u64.MAX {
+        fail SimError.TimelineOverflow
+    }
+    let next_sequence = frame_index + 1u64
+    let pts = sim_frame_pts_ns(s.rate, frame_index)
+    let active = s.faults.active(s.source_id, frame_index)
+    if active.disconnected() {
+        s.sequence = next_sequence
+        s.recovering = true
+        return SimVideoEvent.Disconnected { source_id: s.source_id, frame_index, pts_ns: pts }
+    }
+    if active.drop_video() {
+        s.sequence = next_sequence
+        s.recovering = true
+        return SimVideoEvent.Dropped { source_id: s.source_id, frame_index, pts_ns: pts }
+    }
+    let base_flags = sim_fatal_flags(s.recovering)
+    if active.stall() {
+        let dur = sim_frame_duration_ns(s.rate, frame_index)
+        let prev_opt = s.last.clone()
+        let held: freemix.types.RawVideo = match prev_opt {
+            .Some(prev) => freemix.types.RawVideo {
+                data: prev.data.clone(),
+                format: prev.format,
+                pts_ns: pts,
+                duration_ns: dur,
+                keyframe: true,
+            },
+            .None => sim_render_video_core(frame_index, s.rate, s.width, s.height, s.source_id),
+        }
+        let flags = base_flags.with(SimMediaFlags.FROZEN)
+        s.last = .Some(freemix.types.RawVideo {
+            data: held.data.clone(),
+            format: held.format,
+            pts_ns: held.pts_ns,
+            duration_ns: held.duration_ns,
+            keyframe: true,
+        })
+        s.sequence = next_sequence
+        s.recovering = true
+        return SimVideoEvent.Frame(SimVideoPacket {
+            frame: held,
+            flags,
+            source_id: s.source_id,
+            frame_index,
+        })
+    }
+    let frame = sim_render_video_core(frame_index, s.rate, s.width, s.height, s.source_id)
+    if active.corrupt_video() {
+        let flags = base_flags.with(SimMediaFlags.CORRUPTED)
+        s.last = .Some(freemix.types.RawVideo {
+            data: frame.data.clone(),
+            format: frame.format,
+            pts_ns: frame.pts_ns,
+            duration_ns: frame.duration_ns,
+            keyframe: true,
+        })
+        s.sequence = next_sequence
+        s.recovering = true
+        return SimVideoEvent.Frame(SimVideoPacket {
+            frame,
+            flags,
+            source_id: s.source_id,
+            frame_index,
+        })
+    }
+    let flags = base_flags
+    s.last = .Some(freemix.types.RawVideo {
+        data: frame.data.clone(),
+        format: frame.format,
+        pts_ns: frame.pts_ns,
+        duration_ns: frame.duration_ns,
+        keyframe: true,
+    })
+    s.sequence = next_sequence
+    s.recovering = false
+    SimVideoEvent.Frame(SimVideoPacket { frame, flags, source_id: s.source_id, frame_index })
+}
+
+/// Reference compositor: identity for a single source, exact integer
+/// crossfade of two RGBA8 frames when both are present.
+pub fn sim_composite_video(
+    primary: freemix.types.RawVideo,
+    secondary: Option<freemix.types.RawVideo>,
+    mix_numerator: u64,
+    mix_denominator: u64,
+) -> freemix.types.RawVideo fails { SimError } {
+    let Some(second) = secondary else {
+        return primary.clone()
+    }
+    if mix_denominator == 0u64 || mix_numerator > mix_denominator {
+        fail SimError.InvalidMix { numerator: mix_numerator, denominator: mix_denominator }
+    }
+    if primary.format.dims.width != second.format.dims.width || primary.format.dims.height != second.format.dims.height {
+        fail SimError.InvalidFrameDimensions {
+            expected: primary.format.dims.width,
+            actual: second.format.dims.width,
+        }
+    }
+    if primary.data.len() != second.data.len() {
+        fail SimError.SampleCountMismatch {
+            expected: primary.data.len(),
+            actual: second.data.len(),
+        }
+    }
+    if mix_numerator == 0u64 {
+        return primary.clone()
+    }
+    if mix_numerator == mix_denominator {
+        return freemix.types.RawVideo {
+            data: second.data.clone(),
+            format: primary.format,
+            pts_ns: primary.pts_ns,
+            duration_ns: primary.duration_ns,
+            keyframe: true,
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(primary.data.len())
+    let a_weight = mix_denominator - mix_numerator
+    let i: u64 = 0
+    while i < primary.data.len() {
+        let a = primary.data[i].to_u64()
+        let b = second.data[i].to_u64()
+        let mixed = (a * a_weight + b * mix_numerator) / mix_denominator
+        out.push(mixed.to_u8())
+        i += 1u64
+    }
+    freemix.types.RawVideo {
+        data: move out,
+        format: primary.format,
+        pts_ns: primary.pts_ns,
+        duration_ns: primary.duration_ns,
+        keyframe: true,
+    }
+}
+
+/// Converts an RGBA8 frame to a horizontal flip; handy for reference tests of
+/// crossfades without exposing raw pixel arithmetic to callers.
+pub fn sim_flip_video_horizontal(frame: freemix.types.RawVideo) -> freemix.types.RawVideo {
+    let width = frame.format.dims.width
+    let height = frame.format.dims.height
+    let out: Vec<u8> = Vec.with_capacity(frame.data.len())
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            let src_x = width - 1u64 - x
+            let si = (y * width + src_x) * 4u64
+            let r = frame.data[si]
+            let g = frame.data[si + 1u64]
+            let b = frame.data[si + 2u64]
+            let a = frame.data[si + 3u64]
+            out.push(r)
+            out.push(g)
+            out.push(b)
+            out.push(a)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    freemix.types.RawVideo {
+        data: move out,
+        format: frame.format,
+        pts_ns: frame.pts_ns,
+        duration_ns: frame.duration_ns,
+        keyframe: true,
+    }
+}

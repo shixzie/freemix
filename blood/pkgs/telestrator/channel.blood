@@ -1,0 +1,125 @@
+namespace freemix.telestrator
+
+// Telestrator layer enable/live toggles and channel-to-board/author assignment.
+
+/// Render enable and live (on-air) switches for one telestrator layer.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LayerToggle {
+    pub enabled: bool
+    pub live: bool
+}
+
+pub fn LayerToggle.new(enabled: bool, live: bool) -> LayerToggle {
+    LayerToggle { enabled, live }
+}
+
+pub fn LayerToggle.default_on() -> LayerToggle {
+    LayerToggle { enabled: true, live: true }
+}
+
+pub fn LayerToggle.set_enabled(t: LayerToggle, enabled: bool) -> LayerToggle {
+    LayerToggle { enabled, ..t }
+}
+
+pub fn LayerToggle.set_live(t: LayerToggle, live: bool) -> LayerToggle {
+    LayerToggle { live, ..t }
+}
+
+pub fn LayerToggle.toggle_enabled(t: LayerToggle) -> LayerToggle {
+    LayerToggle { enabled: !t.enabled, ..t }
+}
+
+pub fn LayerToggle.toggle_live(t: LayerToggle) -> LayerToggle {
+    LayerToggle { live: !t.live, ..t }
+}
+
+/// Whether the layer should be composited on air right now.
+pub fn LayerToggle.is_visible(t: LayerToggle) -> bool {
+    t.enabled && t.live
+}
+
+/// One telestrator channel bound to a board and the author driving it.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ChannelAssignment {
+    pub channel: ChannelId
+    pub board_id: BoardId
+    pub author: AuthorId
+}
+
+pub fn ChannelAssignment.new(channel: ChannelId, board_id: BoardId, author: AuthorId) -> ChannelAssignment {
+    ChannelAssignment { channel, board_id, author }
+}
+
+/// A deterministic channel assignment table keyed by channel id.
+pub struct ChannelRouter {
+    priv assignments: Vec<ChannelAssignment>
+}
+
+pub fn ChannelRouter.new() -> ChannelRouter {
+    ChannelRouter { assignments: Vec.new<ChannelAssignment>() }
+}
+
+/// Assigns `assignment.channel`, replacing and returning any previous binding.
+pub fn ChannelRouter.assign(
+    mut r: ChannelRouter,
+    assignment: ChannelAssignment,
+) -> Option<ChannelAssignment> {
+    let i: u64 = 0
+    while i < r.assignments.len() {
+        if r.assignments[i].channel.value == assignment.channel.value {
+            let previous = r.assignments[i]
+            r.assignments[i] = assignment
+            return .Some(previous)
+        }
+        i += 1
+    }
+    r.assignments.push(assignment)
+    .None
+}
+
+pub fn ChannelRouter.unassign(mut r: ChannelRouter, channel: ChannelId) -> Option<ChannelAssignment> {
+    let i: u64 = 0
+    while i < r.assignments.len() {
+        if r.assignments[i].channel.value == channel.value {
+            return r.assignments.try_remove(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn ChannelRouter.lookup(r: ChannelRouter, channel: ChannelId) -> Option<ChannelAssignment> {
+    for a in r.assignments {
+        if a.channel.value == channel.value {
+            return .Some(a)
+        }
+    }
+    .None
+}
+
+pub fn ChannelRouter.channel_for_board(r: ChannelRouter, board_id: BoardId) -> Option<ChannelId> {
+    for a in r.assignments {
+        if a.board_id.value == board_id.value {
+            return .Some(a.channel)
+        }
+    }
+    .None
+}
+
+pub fn ChannelRouter.assignments(r: ChannelRouter) -> [ChannelAssignment] {
+    r.assignments.view_of()
+}
+
+/// Renders a board's overlay only when its layer toggle is enabled and live.
+pub fn render_toggled_layer(
+    board: Board,
+    toggle: LayerToggle,
+    width: u64,
+    height: u64,
+) -> Option<RenderLayer> fails { RenderError } {
+    if !toggle.is_visible() {
+        return .None
+    }
+    let layer = board.render(width, height)?
+    .Some(layer)
+}

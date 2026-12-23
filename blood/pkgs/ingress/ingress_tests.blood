@@ -1,0 +1,70 @@
+namespace freemix.ingress
+
+priv layer Authority.TestEcho: Authority {
+    fn handshake(caller: CallerContext, req: freemix.protocol.HandshakeRequest) -> HandshakeReply fails { AuthorityError } {
+        let outcome = freemix.protocol.negotiate_handshake(
+            req,
+            freemix.protocol.ServerIdentity { engine_id: "eng", project_id: "proj", state_epoch: 1, log_id: "log1" },
+            3,
+            1,
+        )
+        HandshakeReply {
+            response: freemix.protocol.HandshakeResponse {
+                protocol: req.protocol,
+                granted_role: caller.role,
+                permissions: [],
+                capabilities: freemix.protocol.CapabilityReportSummary { digest: "d", total: 0, available: 0, degraded: 0, unavailable: 0 },
+                server: freemix.protocol.ServerIdentity { engine_id: "eng", project_id: "proj", state_epoch: 1, log_id: "log1" },
+                current_revision: 3,
+                outcome,
+            },
+            initial: .None,
+        }
+    }
+    fn submit(caller: CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult fails { AuthorityError } {
+        freemix.protocol.CommandResult.Accepted { id: cmd.id.clone(), revision: 4, scheduled_frame: .None }
+    }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { AuthorityError } {
+        fail AuthorityError.Internal { detail: "unused in test" }
+    }
+    fn events_page(after_revision: u64, max_batches: u64) -> EventPage fails { AuthorityError } {
+        EventPage { batches: [], latest_revision: 3, available_from_revision: 1, caught_up: true }
+    }
+}
+
+test "unavailable default refuses explicitly" {
+    let cmd = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        id: "req-1",
+        idempotency_key: "idem-1",
+        expected_revision: .None,
+        deadline_ms: .None,
+        payload: freemix.protocol.CommandPayload.Cut,
+    }
+    provide { Authority.Unavailable } {
+        let caller = CallerContext { principal_id: 1, session_id: 1, role: .Operator }
+        let refused = try { let _ = Authority.submit(caller, cmd)?; false } catch { AuthorityError.Unavailable { .. } => true, _ => false }
+        assert refused
+    }
+}
+
+test "service contract dispatches through provided layer" {
+    provide { Authority.TestEcho } {
+        let cmd = freemix.protocol.CommandMessage {
+            protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+            id: "req-1",
+            idempotency_key: "idem-1",
+            expected_revision: .None,
+            deadline_ms: .None,
+            payload: freemix.protocol.CommandPayload.Cut,
+        }
+        let caller = CallerContext { principal_id: 7, session_id: 2, role: .Operator }
+        let res = Authority.submit(caller, cmd)?
+        match res {
+            .Accepted { id, revision, .. } => assert id == "req-1" && revision == 4,
+            .Rejected { .. } => assert false,
+        }
+        let page = Authority.events_page(2, 10)?
+        assert page.caught_up
+    }
+}

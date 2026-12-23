@@ -1,0 +1,374 @@
+namespace freemix.playback
+
+/// Typed failure of the ambient playback service.
+@derive(Eq, Show, std.Json)
+pub enum TransportFault {
+    NoClip
+    NoPlaylist
+    Clip { error: ClipError }
+    Playback { error: PlaybackError }
+    Control { error: MediaControlError }
+    Playlist { error: PlaylistItemError }
+}
+
+/// Ambient playback transport service for embedding in an engine.
+/// The `.Memory` layer keeps all state in a mutex, keyed by `ClipId`.
+pub service TransportService default TransportService.Memory {
+    fn open(clip_id: ClipId, duration_ns: u64) -> () fails { TransportFault }
+    fn close(clip_id: ClipId) -> bool
+    fn play(clip_id: ClipId) -> bool
+    fn pause(clip_id: ClipId) -> bool
+    fn stop(clip_id: ClipId) -> bool
+    fn seek(clip_id: ClipId, position_ns: u64, mode: SeekMode) -> u64 fails { TransportFault }
+    fn scrub(clip_id: ClipId, delta_ns: i64, mode: SeekMode) -> u64 fails { TransportFault }
+    fn set_rate(clip_id: ClipId, numerator: u64, denominator: u64) -> () fails { TransportFault }
+    fn set_reverse(clip_id: ClipId, reverse: bool) -> () fails { TransportFault }
+    fn set_trim(clip_id: ClipId, trim_in_ns: u64, trim_out_ns: u64) -> () fails { TransportFault }
+    fn set_end_behavior(clip_id: ClipId, behavior: ClipEndBehavior) -> () fails { TransportFault }
+    fn tick(clip_id: ClipId, elapsed_ns: u64) -> ClipTick fails { TransportFault }
+    fn position_ns(clip_id: ClipId) -> u64 fails { TransportFault }
+    fn state(clip_id: ClipId) -> TransportState fails { TransportFault }
+    fn has(clip_id: ClipId) -> bool
+    fn count() -> u64
+    fn load_playlist(items: Vec<PlaylistItem>, mode: PlaylistMode) -> u64 fails { TransportFault }
+    fn playlist_state() -> Option<PlaylistRuntimeState>
+    fn playlist_tick(elapsed_ns: u64) -> PlaylistTick fails { TransportFault }
+    fn playlist_next() -> bool
+    fn playlist_previous() -> bool
+    fn playlist_skip(item: ListItemId) -> () fails { TransportFault }
+    fn playlist_start() -> bool
+    fn playlist_pause() -> bool
+    fn clear_playlist() -> bool
+}
+
+pub struct TransportServiceState {
+    pub clips: Map<u64, ClipTransport>,
+    pub playlist: Option<PlaylistController>,
+}
+
+pub layer TransportService.Memory: TransportService {
+    let store: std.sync.Mutex<TransportServiceState> = std.sync.Mutex.new(TransportServiceState {
+        clips: Map.new(),
+        playlist: Option.None,
+    })
+
+    fn open(clip_id: ClipId, duration_ns: u64) -> () fails { TransportFault } {
+        let transport = try { ClipTransport.new(clip_id, duration_ns)? } catch {
+            error => fail TransportFault.Clip { error }
+        }
+        store.with { mut s => s.clips.insert(clip_id.value, transport.clone()) }
+        ()
+    }
+
+    fn close(clip_id: ClipId) -> bool {
+        store.with { mut s =>
+            match s.clips.remove(clip_id.value) {
+                .Some(_) => true,
+                .None => false,
+            }
+        }
+    }
+
+    fn play(clip_id: ClipId) -> bool {
+        let fetched: Option<ClipTransport> = store.with { mut s => s.clips.lookup(clip_id.value) }
+        match fetched {
+            .Some(transport) => {
+                let next = transport.clone()
+                next.play()
+                store.with { mut s => s.clips.insert(clip_id.value, next.clone()) }
+                true
+            },
+            .None => false,
+        }
+    }
+
+    fn pause(clip_id: ClipId) -> bool {
+        let fetched: Option<ClipTransport> = store.with { mut s => s.clips.lookup(clip_id.value) }
+        match fetched {
+            .Some(transport) => {
+                let next = transport.clone()
+                next.pause()
+                store.with { mut s => s.clips.insert(clip_id.value, next.clone()) }
+                true
+            },
+            .None => false,
+        }
+    }
+
+    fn stop(clip_id: ClipId) -> bool {
+        let fetched: Option<ClipTransport> = store.with { mut s => s.clips.lookup(clip_id.value) }
+        match fetched {
+            .Some(transport) => {
+                let next = transport.clone()
+                next.stop()
+                store.with { mut s => s.clips.insert(clip_id.value, next.clone()) }
+                true
+            },
+            .None => false,
+        }
+    }
+
+    fn seek(clip_id: ClipId, position_ns: u64, mode: SeekMode) -> u64 fails { TransportFault } {
+        let fetched: Option<ClipTransport> = store.with { mut s => s.clips.lookup(clip_id.value) }
+        let transport = match fetched {
+            .Some(value) => value,
+            .None => fail TransportFault.NoClip,
+        }
+        let next = transport.clone()
+        let failed: Option<PlaybackError> = try {
+            next.seek_mode(position_ns, mode)?
+            Option.None
+        } catch {
+            error => Option.Some(error)
+        }
+        match failed {
+            .Some(error) => fail TransportFault.Playback { error },
+            .None => {},
+        }
+        let position = next.position_ns
+        store.with { mut s => s.clips.insert(clip_id.value, next.clone()) }
+        position
+    }
+
+    fn scrub(clip_id: ClipId, delta_ns: i64, mode: SeekMode) -> u64 fails { TransportFault } {
+        let fetched: Option<ClipTransport> = store.with { mut s => s.clips.lookup(clip_id.value) }
+        let transport = match fetched {
+            .Some(value) => value,
+            .None => fail TransportFault.NoClip,
+        }
+        let next = transport.clone()
+        let failed: Option<PlaybackError> = try {
+            next.scrub(delta_ns, mode)?
+            Option.None
+        } catch {
+            error => Option.Some(error)
+        }
+        match failed {
+            .Some(error) => fail TransportFault.Playback { error },
+            .None => {},
+        }
+        let position = next.position_ns
+        store.with { mut s => s.clips.insert(clip_id.value, next.clone()) }
+        position
+    }
+
+    fn set_rate(clip_id: ClipId, numerator: u64, denominator: u64) -> () fails { TransportFault } {
+        let rate = try { PlaybackRate.new(numerator, denominator)? } catch {
+            error => fail TransportFault.Control { error }
+        }
+        let fetched: Option<ClipTransport> = store.with { mut s => s.clips.lookup(clip_id.value) }
+        let transport = match fetched {
+            .Some(value) => value,
+            .None => fail TransportFault.NoClip,
+        }
+        let next = transport.clone()
+        next.set_rate(rate)
+        store.with { mut s => s.clips.insert(clip_id.value, next.clone()) }
+        ()
+    }
+
+    fn set_reverse(clip_id: ClipId, reverse: bool) -> () fails { TransportFault } {
+        let fetched: Option<ClipTransport> = store.with { mut s => s.clips.lookup(clip_id.value) }
+        match fetched {
+            .Some(transport) => {
+                let next = transport.clone()
+                next.set_reverse(reverse)
+                store.with { mut s => s.clips.insert(clip_id.value, next.clone()) }
+                ()
+            },
+            .None => fail TransportFault.NoClip,
+        }
+    }
+
+    fn set_trim(clip_id: ClipId, trim_in_ns: u64, trim_out_ns: u64) -> () fails { TransportFault } {
+        let fetched: Option<ClipTransport> = store.with { mut s => s.clips.lookup(clip_id.value) }
+        let transport = match fetched {
+            .Some(value) => value,
+            .None => fail TransportFault.NoClip,
+        }
+        let next = transport.clone()
+        let failed: Option<PlaybackError> = try {
+            next.set_trim(trim_in_ns, trim_out_ns)?
+            Option.None
+        } catch {
+            error => Option.Some(error)
+        }
+        match failed {
+            .Some(error) => fail TransportFault.Playback { error },
+            .None => {},
+        }
+        store.with { mut s => s.clips.insert(clip_id.value, next.clone()) }
+        ()
+    }
+
+    fn set_end_behavior(clip_id: ClipId, behavior: ClipEndBehavior) -> () fails { TransportFault } {
+        let fetched: Option<ClipTransport> = store.with { mut s => s.clips.lookup(clip_id.value) }
+        match fetched {
+            .Some(transport) => {
+                let next = transport.clone()
+                next.set_end_behavior(behavior)
+                store.with { mut s => s.clips.insert(clip_id.value, next.clone()) }
+                ()
+            },
+            .None => fail TransportFault.NoClip,
+        }
+    }
+
+    fn tick(clip_id: ClipId, elapsed_ns: u64) -> ClipTick fails { TransportFault } {
+        let fetched: Option<ClipTransport> = store.with { mut s => s.clips.lookup(clip_id.value) }
+        let transport = match fetched {
+            .Some(value) => value,
+            .None => fail TransportFault.NoClip,
+        }
+        let next = transport.clone()
+        let rate = next.rate
+        let tick = next.tick(elapsed_ns, rate)
+        store.with { mut s => s.clips.insert(clip_id.value, next.clone()) }
+        tick
+    }
+
+    fn position_ns(clip_id: ClipId) -> u64 fails { TransportFault } {
+        let fetched: Option<ClipTransport> = store.with { mut s => s.clips.lookup(clip_id.value) }
+        match fetched {
+            .Some(transport) => transport.position_ns,
+            .None => fail TransportFault.NoClip,
+        }
+    }
+
+    fn state(clip_id: ClipId) -> TransportState fails { TransportFault } {
+        let fetched: Option<ClipTransport> = store.with { mut s => s.clips.lookup(clip_id.value) }
+        match fetched {
+            .Some(transport) => transport.state,
+            .None => fail TransportFault.NoClip,
+        }
+    }
+
+    fn has(clip_id: ClipId) -> bool {
+        store.with { mut s => s.clips.contains(clip_id.value) }
+    }
+
+    fn count() -> u64 {
+        store.with { mut s => s.clips.len() }
+    }
+
+    fn load_playlist(items: Vec<PlaylistItem>, mode: PlaylistMode) -> u64 fails { TransportFault } {
+        let controller = try { PlaylistController.new(items, mode)? } catch {
+            error => fail TransportFault.Playlist { error }
+        }
+        let count = controller.items().len()
+        store.with { mut s => s.playlist = Option.Some(controller.clone()) }
+        count
+    }
+
+    fn playlist_state() -> Option<PlaylistRuntimeState> {
+        store.with { mut s =>
+            match s.playlist {
+                .Some(controller) => Option.Some(controller.state),
+                .None => Option.None,
+            }
+        }
+    }
+
+    fn playlist_tick(elapsed_ns: u64) -> PlaylistTick fails { TransportFault } {
+        let fetched: Option<PlaylistController> = store.with { mut s => s.playlist.clone() }
+        let controller = match fetched {
+            .Some(value) => value,
+            .None => fail TransportFault.NoPlaylist,
+        }
+        let next = controller.clone()
+        let tick = next.tick(elapsed_ns)
+        store.with { mut s => s.playlist = Option.Some(next.clone()) }
+        tick
+    }
+
+    fn playlist_next() -> bool {
+        let fetched: Option<PlaylistController> = store.with { mut s => s.playlist.clone() }
+        match fetched {
+            .Some(controller) => {
+                let next = controller.clone()
+                let moved = next.next()
+                store.with { mut s => s.playlist = Option.Some(next.clone()) }
+                moved
+            },
+            .None => false,
+        }
+    }
+
+    fn playlist_previous() -> bool {
+        let fetched: Option<PlaylistController> = store.with { mut s => s.playlist.clone() }
+        match fetched {
+            .Some(controller) => {
+                let next = controller.clone()
+                let moved = next.previous()
+                store.with { mut s => s.playlist = Option.Some(next.clone()) }
+                moved
+            },
+            .None => false,
+        }
+    }
+
+    fn playlist_skip(item: ListItemId) -> () fails { TransportFault } {
+        let fetched: Option<PlaylistController> = store.with { mut s => s.playlist.clone() }
+        let controller = match fetched {
+            .Some(value) => value,
+            .None => fail TransportFault.NoPlaylist,
+        }
+        let next = controller.clone()
+        let failed: Option<PlaylistItemError> = try {
+            next.skip_to(item)?
+            Option.None
+        } catch {
+            error => Option.Some(error)
+        }
+        match failed {
+            .Some(error) => fail TransportFault.Playlist { error },
+            .None => {},
+        }
+        store.with { mut s => s.playlist = Option.Some(next.clone()) }
+        ()
+    }
+
+    fn playlist_start() -> bool {
+        let fetched: Option<PlaylistController> = store.with { mut s => s.playlist.clone() }
+        match fetched {
+            .Some(controller) => {
+                let next = controller.clone()
+                let _ = next.play()
+                store.with { mut s => s.playlist = Option.Some(next.clone()) }
+                true
+            },
+            .None => false,
+        }
+    }
+
+    fn playlist_pause() -> bool {
+        let fetched: Option<PlaylistController> = store.with { mut s => s.playlist.clone() }
+        match fetched {
+            .Some(controller) => {
+                let next = controller.clone()
+                let _ = next.pause()
+                store.with { mut s => s.playlist = Option.Some(next.clone()) }
+                true
+            },
+            .None => false,
+        }
+    }
+
+    fn clear_playlist() -> bool {
+        store.with { mut s =>
+            let existed = match s.playlist {
+                .Some(_) => true,
+                .None => false,
+            }
+            s.playlist = Option.None
+            existed
+        }
+    }
+}
+
+pub bundle PlaybackRig = { TransportService.Memory }
+
+/// Convenience helper demonstrating `needs { TransportService }`.
+pub fn playback_position(clip_id: ClipId) -> u64 needs { TransportService } fails { TransportFault } {
+    TransportService.position_ns(clip_id)?
+}

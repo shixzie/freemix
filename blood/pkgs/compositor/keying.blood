@@ -1,0 +1,176 @@
+namespace freemix.compositor
+
+// ---------------------------------------------------------------------------
+// Keying: exact fixed-point chroma/luma key stages ported from keying.rs and
+// cpu.rs, plus garbage-matte coverage from fm-types.
+// ---------------------------------------------------------------------------
+
+/// Fixed-point BT.709 Cb and Cr bytes of a pixel.
+@budget(max_heap_allocs: 0)
+pub fn chroma_cb_cr(pixel: Rgba8) -> (u8, u8) {
+    let r = pixel.r.to_i64()
+    let g = pixel.g.to_i64()
+    let b = pixel.b.to_i64()
+    let cb = (32_896i64 - 29i64 * r - 99i64 * g + 128i64 * b) / 256i64
+    let cr = (32_896i64 + 128i64 * r - 116i64 * g - 12i64 * b) / 256i64
+    (clamp_u8_i64(cb), clamp_u8_i64(cr))
+}
+
+fn clamp_u8_i64(v: i64) -> u8 {
+    if v < 0i64 { 0u8 } else if v > 255i64 { 255u8 } else { v.to_u8() }
+}
+
+fn abs_i64(v: i64) -> i64 {
+    if v < 0i64 { 0i64 - v } else { v }
+}
+
+/// The chroma key distance: `max(|cb - key_cb|, |cr - key_cr|)`.
+@budget(max_heap_allocs: 0)
+pub fn chroma_distance(pixel: Rgba8, key: Rgba8) -> u8 {
+    let a = chroma_cb_cr(pixel)
+    let b = chroma_cb_cr(key)
+    let dcb = abs_i64(a.0.to_i64() - b.0.to_i64())
+    let dcr = abs_i64(a.1.to_i64() - b.1.to_i64())
+    let d = if dcb > dcr { dcb } else { dcr }
+    clamp_u8_i64(d)
+}
+
+/// Lower ramp: 0 at or below `threshold`, rising linearly over `softness`
+/// codes to 255, rounded half up.
+pub fn ramp_u8(value: u8, threshold: u8, softness: u8) -> u8 {
+    if value <= threshold { return 0u8 }
+    if softness == 0 { return 255u8 }
+    let distance = value - threshold
+    if distance >= softness { return 255u8 }
+    let numer = distance.to_u16() * 255u16 + softness.to_u16() / 2u16
+    (numer / softness.to_u16()).to_u8()
+}
+
+/// Mirrored upper ramp for a luma key's `high` bound.
+pub fn upper_ramp_u8(value: u8, high: u8, softness: u8) -> u8 {
+    if value >= high { return 0u8 }
+    if softness == 0 { return 255u8 }
+    let distance = high - value
+    if distance >= softness { return 255u8 }
+    let numer = distance.to_u16() * 255u16 + softness.to_u16() / 2u16
+    (numer / softness.to_u16()).to_u8()
+}
+
+/// Key alpha factor for one pixel. A pixel with no key yields 255.
+pub fn key_factor(pixel: Rgba8, key: Option<KeySpec>) -> u8 {
+    match key {
+        .None => 255u8
+        .Some(.Chroma(params)) => {
+            let distance = chroma_distance(pixel, params.color)
+            ramp_u8(distance, params.tolerance, params.softness)
+        }
+        .Some(.Luma(params)) => {
+            let luma = luma_byte(pixel.r, pixel.g, pixel.b)
+            let factor = ramp_u8(luma, params.threshold, params.softness)
+            if params.high < 255u8 {
+                let upper = upper_ramp_u8(luma, params.high, params.softness)
+                if upper < factor { factor = upper }
+            }
+            if params.invert { 255u8 - factor } else { factor }
+        }
+    }
+}
+
+/// The straight colour a key decision is made on: premultiplied pixels are
+/// un-premultiplied first.
+pub fn straight_key_color(pixel: Rgba8, alpha_mode: freemix.types.AlphaMode) -> Rgba8 {
+    if alpha_mode == .Straight {
+        pixel
+    } else {
+        Rgba8.new(
+            unpremultiply_channel(pixel.r, pixel.a),
+            unpremultiply_channel(pixel.g, pixel.a),
+            unpremultiply_channel(pixel.b, pixel.a),
+            pixel.a,
+        )
+    }
+}
+
+/// Spill suppression on stored bytes for a chroma key.
+pub fn apply_spill(pixel: Rgba8, key: Option<KeySpec>, key_alpha: u8) -> Rgba8 {
+    match key {
+        .Some(.Chroma(params)) => {
+            if params.spill == 0u8 || key_alpha == 255u8 { return pixel }
+            let amount = multiply_u8(params.spill, 255u8 - key_alpha)
+            let output = pixel
+            if params.color.g >= params.color.r && params.color.g >= params.color.b {
+                let neutral = if output.r > output.b { output.r } else { output.b }
+                output.g = lerp_u8(output.g, neutral, amount)
+            } else if params.color.b >= params.color.r {
+                let neutral = if output.r > output.g { output.r } else { output.g }
+                output.b = lerp_u8(output.b, neutral, amount)
+            } else {
+                let neutral = if output.g > output.b { output.g } else { output.b }
+                output.r = lerp_u8(output.r, neutral, amount)
+            }
+            output
+        }
+        _ => pixel,
+    }
+}
+
+/// Rectangular mask factor in post-crop source coordinates.
+pub fn mask_factor(x: u64, y: u64, mask: Option<RectMask>) -> u8 {
+    match mask {
+        .None => 255u8
+        .Some(m) => {
+            let inside = x >= m.x
+                && y >= m.y
+                && x < m.x + m.width
+                && y < m.y + m.height
+            if inside == m.invert { 0u8 } else { 255u8 }
+        }
+    }
+}
+
+/// Full per-pixel key + garbage matte + mask stage. Returns a premultiplied
+/// pixel ready to be transformed (alpha scaling follows the layer alpha mode).
+pub fn prepare_source_pixel(
+    pixel: Rgba8,
+    key: Option<KeySpec>,
+    mask: Option<RectMask>,
+    matte_coverage: u8,
+    alpha_mode: freemix.types.AlphaMode,
+    local_x: u64,
+    local_y: u64,
+) -> Rgba8 {
+    let straight = straight_key_color(pixel, alpha_mode)
+    let key_alpha = key_factor(straight, key)
+    let mask_alpha = mask_factor(local_x, local_y, mask)
+    let factor = multiply_u8(key_alpha, matte_coverage)
+    factor = multiply_u8(factor, mask_alpha)
+    let adjusted = apply_spill(pixel, key, key_alpha)
+    if alpha_mode == .Straight {
+        let a = multiply_u8(adjusted.a, factor)
+        Rgba8.new(
+            multiply_u8(adjusted.r, a),
+            multiply_u8(adjusted.g, a),
+            multiply_u8(adjusted.b, a),
+            a,
+        )
+    } else {
+        Rgba8.new(
+            multiply_u8(adjusted.r, factor),
+            multiply_u8(adjusted.g, factor),
+            multiply_u8(adjusted.b, factor),
+            multiply_u8(adjusted.a, factor),
+        )
+    }
+}
+
+/// Convenience wrapper without matte coverage.
+pub fn keyed_pixel(
+    pixel: Rgba8,
+    key: Option<KeySpec>,
+    mask: Option<RectMask>,
+    alpha_mode: freemix.types.AlphaMode,
+    local_x: u64,
+    local_y: u64,
+) -> Rgba8 {
+    prepare_source_pixel(pixel, key, mask, 255u8, alpha_mode, local_x, local_y)
+}

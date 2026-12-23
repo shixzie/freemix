@@ -1,0 +1,373 @@
+namespace freemix.virtualset
+
+// 3D virtual-set camera geometry: look-at orthonormal basis, focal/FOV
+// conversion, projective point projection, view rays, plane/triangle/quad
+// intersections, and keyframed camera tracks with rational easing.
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CameraError {
+    DegenerateViewDirection
+    InvalidFov
+    InvalidAspect
+    InvalidSensor
+    InvalidFocalLength
+    NonFinitePose
+}
+
+pub const PI_F32: f32 = 3.141_592_7
+
+/// A full 3D camera pose: position, target, up hint, and vertical FOV (radians).
+@derive(Copy, Eq)
+pub struct CameraPose3D {
+    pub position: math.Vec3
+    pub target: math.Vec3
+    pub up: math.Vec3
+    pub fov_y_rad: f32
+}
+
+pub fn CameraPose3D.new(
+    position: math.Vec3,
+    target: math.Vec3,
+    up: math.Vec3,
+    fov_y_rad: f32,
+) -> CameraPose3D fails { CameraError } {
+    if !position.is_finite() || !target.is_finite() || !up.is_finite() {
+        fail CameraError.NonFinitePose
+    }
+    if !std.f32.is_finite(fov_y_rad) || fov_y_rad <= 0.0 || fov_y_rad >= PI_F32 {
+        fail CameraError.InvalidFov
+    }
+    let dir = target.sub(position)
+    if dir.try_normalize() is .None {
+        fail CameraError.DegenerateViewDirection
+    }
+    CameraPose3D { position, target, up, fov_y_rad }
+}
+
+pub fn CameraPose3D.is_valid(p: CameraPose3D) -> bool {
+    p.position.is_finite() && p.target.is_finite() && p.up.is_finite()
+        && std.f32.is_finite(p.fov_y_rad) && p.fov_y_rad > 0.0 && p.fov_y_rad < PI_F32
+        && p.target.sub(p.position).try_normalize() is .Some(_)
+}
+
+pub fn CameraPose3D.interpolate(a: CameraPose3D, b: CameraPose3D, t: f32) -> CameraPose3D {
+    CameraPose3D {
+        position: a.position.lerp(b.position, t)
+        target: a.target.lerp(b.target, t)
+        up: a.up.lerp(b.up, t)
+        fov_y_rad: a.fov_y_rad + (b.fov_y_rad - a.fov_y_rad) * t
+    }
+}
+
+/// Converts a focal length in pixels (with a sensor height in pixels) to a vertical FOV.
+pub fn fov_y_from_focal(focal_px: f32, sensor_height_px: f32) -> f32 fails { CameraError } {
+    if !std.f32.is_finite(focal_px) || focal_px <= 0.0 {
+        fail CameraError.InvalidFocalLength
+    }
+    if !std.f32.is_finite(sensor_height_px) || sensor_height_px <= 0.0 {
+        fail CameraError.InvalidSensor
+    }
+    2.0 * std.f32.atan(sensor_height_px / (2.0 * focal_px))
+}
+
+/// Converts a vertical FOV (radians) and sensor height (pixels) to focal length in pixels.
+pub fn focal_from_fov_y(fov_y_rad: f32, sensor_height_px: f32) -> f32 fails { CameraError } {
+    if !std.f32.is_finite(fov_y_rad) || fov_y_rad <= 0.0 || fov_y_rad >= PI_F32 {
+        fail CameraError.InvalidFov
+    }
+    if !std.f32.is_finite(sensor_height_px) || sensor_height_px <= 0.0 {
+        fail CameraError.InvalidSensor
+    }
+    sensor_height_px / (2.0 * std.f32.tan(fov_y_rad * 0.5))
+}
+
+/// An orthonormal right-handed camera basis.
+@derive(Copy, Eq)
+pub struct CameraBasis {
+    pub eye: math.Vec3
+    pub right: math.Vec3
+    pub up: math.Vec3
+    pub forward: math.Vec3
+}
+
+/// Builds an orthonormal look-at basis. When `up` is zero or parallel to the
+/// view direction, the basis falls back to a stable perpendicular reference
+/// axis instead of producing a degenerate cross product.
+pub fn look_at(eye: math.Vec3, target: math.Vec3, up: math.Vec3) -> CameraBasis fails { CameraError } {
+    if !eye.is_finite() || !target.is_finite() || !up.is_finite() {
+        fail CameraError.NonFinitePose
+    }
+    let forward = match target.sub(eye).try_normalize() {
+        .Some(v) => v
+        .None => fail CameraError.DegenerateViewDirection,
+    }
+    let raw_right = forward.cross(up)
+    let right = if raw_right.length_sq() < 1.0e-12 {
+        let ref_axis = if std.f32.abs(forward.x) < 0.9 { math.Vec3.X } else { math.Vec3.Z }
+        let candidate = ref_axis.sub(forward.scale(ref_axis.dot(forward)))
+        match candidate.try_normalize() {
+            .Some(v) => v
+            .None => fail CameraError.DegenerateViewDirection,
+        }
+    } else {
+        match raw_right.try_normalize() {
+            .Some(v) => v
+            .None => fail CameraError.DegenerateViewDirection,
+        }
+    }
+    let cam_up = right.cross(forward)
+    let norm_up = match cam_up.try_normalize() {
+        .Some(v) => v
+        .None => fail CameraError.DegenerateViewDirection,
+    }
+    CameraBasis { eye, right, up: norm_up, forward }
+}
+
+/// A perspective camera with a 3D pose and output aspect ratio.
+@derive(Copy, Eq)
+pub struct PerspectiveCamera {
+    pub pose: CameraPose3D
+    pub aspect: f32
+}
+
+pub fn PerspectiveCamera.new(pose: CameraPose3D, aspect: f32) -> PerspectiveCamera fails { CameraError } {
+    if !pose.is_valid() {
+        fail CameraError.NonFinitePose
+    }
+    if !std.f32.is_finite(aspect) || aspect <= 0.0 {
+        fail CameraError.InvalidAspect
+    }
+    PerspectiveCamera { pose, aspect }
+}
+
+pub fn PerspectiveCamera.basis(cam: PerspectiveCamera) -> CameraBasis fails { CameraError } {
+    look_at(cam.pose.position, cam.pose.target, cam.pose.up)?
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Projected3D {
+    pub uv: NormalizedPoint
+    pub depth: f32
+}
+
+/// Projects a 3D point into normalized screen UV (`(0,0)` top-left). Returns
+/// `None` for points behind the camera or with non-finite coordinates.
+pub fn PerspectiveCamera.project(cam: PerspectiveCamera, point: math.Vec3) -> Option<Projected3D> fails { CameraError } {
+    let basis = cam.basis()?
+    let rel = point.sub(basis.eye)
+    let depth = rel.dot(basis.forward)
+    if depth <= 0.000_1 {
+        return .None
+    }
+    let x = rel.dot(basis.right)
+    let y = rel.dot(basis.up)
+    let tan_half = std.f32.tan(cam.pose.fov_y_rad * 0.5)
+    if tan_half <= 0.0 {
+        return .None
+    }
+    let ndc_x = x / (depth * tan_half * cam.aspect)
+    let ndc_y = y / (depth * tan_half)
+    let u = 0.5 + 0.5 * ndc_x
+    let v = 0.5 - 0.5 * ndc_y
+    if !std.f32.is_finite(u) || !std.f32.is_finite(v) {
+        return .None
+    }
+    .Some(Projected3D { uv: NormalizedPoint.new(u, v), depth })
+}
+
+@derive(Copy, Eq)
+pub struct CameraRay {
+    pub origin: math.Vec3
+    pub direction: math.Vec3
+}
+
+/// Builds a world-space ray through normalized screen UV.
+pub fn PerspectiveCamera.ray(cam: PerspectiveCamera, uv: NormalizedPoint) -> CameraRay fails { CameraError } {
+    let basis = cam.basis()?
+    let tan_half = std.f32.tan(cam.pose.fov_y_rad * 0.5)
+    let ndc_x = (uv.x * 2.0 - 1.0) * tan_half * cam.aspect
+    let ndc_y = (1.0 - uv.y * 2.0) * tan_half
+    let dir = basis.forward.add(basis.right.scale(ndc_x)).add(basis.up.scale(ndc_y))
+    let direction = match dir.try_normalize() {
+        .Some(v) => v
+        .None => basis.forward,
+    }
+    CameraRay { origin: basis.eye, direction }
+}
+
+@derive(Copy, Eq)
+pub struct PlaneHit {
+    pub t: f32
+    pub point: math.Vec3
+}
+
+/// Intersects a ray with an infinite plane. Only hits at or in front of the
+/// ray origin (`t >= 0`) are returned.
+pub fn intersect_plane(ray: CameraRay, point: math.Vec3, normal: math.Vec3) -> Option<PlaneHit> {
+    let denom = ray.direction.dot(normal)
+    let abs_denom = if denom < 0.0 { -denom } else { denom }
+    if abs_denom < 1.0e-8 {
+        return .None
+    }
+    let t = point.sub(ray.origin).dot(normal) / denom
+    if !std.f32.is_finite(t) || t < 0.0 {
+        return .None
+    }
+    .Some(PlaneHit { t, point: ray.origin.add(ray.direction.scale(t)) })
+}
+
+@derive(Copy, Eq)
+pub struct QuadHit {
+    pub t: f32
+    pub point: math.Vec3
+    pub u: f32
+    pub v: f32
+}
+
+priv fn intersect_triangle(
+    ray: CameraRay,
+    a: math.Vec3,
+    b: math.Vec3,
+    c: math.Vec3,
+) -> Option<(f32, f32, f32)> {
+    let e1 = b.sub(a)
+    let e2 = c.sub(a)
+    let pvec = ray.direction.cross(e2)
+    let det = e1.dot(pvec)
+    let abs_det = if det < 0.0 { -det } else { det }
+    if abs_det < 1.0e-8 {
+        return .None
+    }
+    let inv = 1.0 / det
+    let tvec = ray.origin.sub(a)
+    let u = tvec.dot(pvec) * inv
+    if u < 0.0 || u > 1.0 {
+        return .None
+    }
+    let qvec = tvec.cross(e1)
+    let v = ray.direction.dot(qvec) * inv
+    if v < 0.0 || u + v > 1.0 {
+        return .None
+    }
+    let t = e2.dot(qvec) * inv
+    if t < 0.0 || !std.f32.is_finite(t) {
+        return .None
+    }
+    .Some((t, u, v))
+}
+
+/// Intersects a ray with a quad (`top_left`, `top_right`, `bottom_right`,
+/// `bottom_left`) by testing its two triangles; returns the hit point, `t`,
+/// and UV coordinates in `[0, 1]^2`.
+pub fn intersect_quad(ray: CameraRay, corners: [math.Vec3; 4]) -> Option<QuadHit> {
+    let a = corners[0]
+    let b = corners[1]
+    let c = corners[2]
+    let d = corners[3]
+    match intersect_triangle(ray, a, b, c) {
+        .Some((t, w1, w2)) => {
+            let point = ray.origin.add(ray.direction.scale(t))
+            return .Some(QuadHit { t, point, u: w1 + w2, v: w2 })
+        }
+        .None => ()
+    }
+    match intersect_triangle(ray, a, c, d) {
+        .Some((t, w1, w2)) => {
+            let point = ray.origin.add(ray.direction.scale(t))
+            return .Some(QuadHit { t, point, u: w1, v: w1 + w2 })
+        }
+        .None => .None
+    }
+}
+
+/// One 3D camera keyframe on the output frame timeline.
+@derive(Copy, Eq)
+pub struct CameraKeyframe {
+    pub frame: u64
+    pub pose: CameraPose3D
+}
+
+pub fn CameraKeyframe.new(frame: u64, pose: CameraPose3D) -> CameraKeyframe {
+    CameraKeyframe { frame, pose }
+}
+
+/// A keyframed 3D camera track interpolating poses with an exact rational
+/// easing curve. Keyframe frames are strictly increasing.
+@derive(Eq)
+pub struct CameraTrack {
+    priv keyframes: Vec<CameraKeyframe>
+    priv easing: EasingCurve
+}
+
+pub fn CameraTrack.new(pose: CameraPose3D, start_frame: u64, easing: EasingCurve) -> CameraTrack {
+    let frames: Vec<CameraKeyframe> = [CameraKeyframe.new(start_frame, pose)]
+    CameraTrack { keyframes: frames, easing: easing.clone() }
+}
+
+pub fn CameraTrack.from_keyframes(
+    keyframes: Vec<CameraKeyframe>,
+    easing: EasingCurve,
+) -> CameraTrack fails { PlanError } {
+    if keyframes.is_empty() {
+        fail PlanError.EmptyStack
+    }
+    let i: u64 = 1
+    while i < keyframes.len() {
+        if keyframes[i].frame <= keyframes[i - 1].frame {
+            fail PlanError.NonMonotonicFrame {
+                requested: keyframes[i].frame
+                last: keyframes[i - 1].frame
+            }
+        }
+        if !keyframes[i - 1].pose.is_valid() || !keyframes[i].pose.is_valid() {
+            fail PlanError.ArithmeticOverflow
+        }
+        i += 1
+    }
+    if !keyframes[0].pose.is_valid() {
+        fail PlanError.ArithmeticOverflow
+    }
+    CameraTrack { keyframes: keyframes.clone(), easing: easing.clone() }
+}
+
+pub fn CameraTrack.add_keyframe(mut track: CameraTrack, keyframe: CameraKeyframe) -> () fails { PlanError } {
+    let last = track.keyframes[track.keyframes.len() - 1]
+    if keyframe.frame <= last.frame {
+        fail PlanError.NonMonotonicFrame { requested: keyframe.frame, last: last.frame }
+    }
+    if !keyframe.pose.is_valid() {
+        fail PlanError.ArithmeticOverflow
+    }
+    track.keyframes.push(keyframe)
+}
+
+pub fn CameraTrack.keyframes(track: CameraTrack) -> [CameraKeyframe] {
+    track.keyframes.view_of()
+}
+
+pub fn CameraTrack.sample(track: CameraTrack, frame: u64) -> CameraPose3D fails { PlanError } {
+    let n = track.keyframes.len()
+    let first = track.keyframes[0]
+    if frame <= first.frame {
+        return first.pose
+    }
+    let last = track.keyframes[n - 1]
+    if frame >= last.frame {
+        return last.pose
+    }
+    let i: u64 = 1
+    while i < n {
+        let k0 = track.keyframes[i - 1]
+        let k1 = track.keyframes[i]
+        if frame <= k1.frame {
+            let elapsed = (frame - k0.frame).to_i64()
+            let duration = (k1.frame - k0.frame).to_i64()
+            let progress = Rational.new(elapsed, duration)?
+            let eased = track.easing.ease(progress)?
+            let t = (eased.numer().to_f64() / eased.denom().to_f64()).to_f32()
+            return CameraPose3D.interpolate(k0.pose, k1.pose, t)
+        }
+        i += 1
+    }
+    last.pose
+}

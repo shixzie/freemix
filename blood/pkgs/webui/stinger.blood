@@ -1,0 +1,85 @@
+namespace freemix.webui
+
+// Port of apps/freemix-web/src/stinger.rs: eight Stinger slots, bounded
+// duration, readiness gating, and exact fire payloads.
+
+/// One of the eight semantic Stinger fire controls.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct StingerControl {
+    pub slot: u8
+}
+
+pub fn StingerControl.new(slot: u8) -> Option<StingerControl> {
+    if slot >= 1 && slot <= 8 {
+        .Some(StingerControl { slot })
+    } else {
+        .None
+    }
+}
+
+pub fn StingerControl.slot(control: StingerControl) -> u8 {
+    control.slot
+}
+
+pub fn StingerControl.accessibility_label(control: StingerControl) -> str {
+    "Fire Stinger slot ${control.slot}"
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StingerControls {
+    pub duration_frames: u32
+}
+
+pub const MIN_STINGER_DURATION_FRAMES: u32 = 1
+pub const MAX_STINGER_DURATION_FRAMES: u32 = 3_600
+pub const DEFAULT_STINGER_DURATION_FRAMES: u32 = 30
+
+pub fn StingerControls.default() -> StingerControls {
+    StingerControls { duration_frames: DEFAULT_STINGER_DURATION_FRAMES }
+}
+
+pub fn StingerControls.duration_frames(controls: StingerControls) -> u32 {
+    controls.duration_frames
+}
+
+pub fn StingerControls.set_duration_frames(
+    mut controls: StingerControls,
+    duration_frames: u32,
+) {
+    let bounded = duration_frames
+    if bounded < MIN_STINGER_DURATION_FRAMES { bounded = MIN_STINGER_DURATION_FRAMES }
+    if bounded > MAX_STINGER_DURATION_FRAMES { bounded = MAX_STINGER_DURATION_FRAMES }
+    controls.duration_frames = bounded
+}
+
+pub fn StingerControls.control_state(
+    controls: StingerControls,
+    control: StingerControl,
+    connection: ConnectionState,
+    session: Option<Session>,
+    stingers: [StingerStatus],
+) -> TransitionControlState {
+    if !session_can_transition(connection, session) { return .Disabled }
+    for status in stingers {
+        if status.slot == control.slot && status.readiness == .Ready {
+            return .Enabled
+        }
+    }
+    .Disabled
+}
+
+pub fn StingerControls.command_payload(
+    controls: StingerControls,
+    control: StingerControl,
+    connection: ConnectionState,
+    session: Option<Session>,
+    stingers: [StingerStatus],
+) -> Option<DaemonCommand> {
+    if !controls.control_state(control, connection, session, stingers).is_enabled() {
+        return .None
+    }
+    .Some(.Stinger {
+        slot: control.slot,
+        duration_frames: controls.duration_frames,
+    })
+}

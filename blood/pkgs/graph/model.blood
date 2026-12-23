@@ -1,0 +1,311 @@
+/// Editable media graph model: media kinds, typed ports, nodes, edges and cycle policy.
+namespace freemix.graph
+
+/// The payload class flowing through a port.
+@derive(Eq, Hash, Ord, Show, std.Json)
+pub enum MediaKind {
+    Video
+    Audio
+    TimedData
+    ControlData
+    Health
+    Custom(StableId)
+}
+
+/// The number of connections accepted by an input port.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct InputCardinality {
+    pub minimum: u64
+    pub maximum: Option<u64>
+}
+
+pub const InputCardinality.REQUIRED: InputCardinality = InputCardinality { minimum: 1u64, maximum: .Some(1u64) }
+pub const InputCardinality.OPTIONAL: InputCardinality = InputCardinality { minimum: 0u64, maximum: .Some(1u64) }
+pub const InputCardinality.MANY: InputCardinality = InputCardinality { minimum: 0u64, maximum: .None }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct InvalidCardinality {
+    pub minimum: u64
+    pub maximum: Option<u64>
+}
+
+pub fn InputCardinality.new(minimum: u64, maximum: Option<u64>) -> InputCardinality fails { InvalidCardinality } {
+    match maximum {
+        .Some(max) if max < minimum => fail InvalidCardinality { minimum, maximum },
+        _ => {},
+    }
+    InputCardinality { minimum, maximum }
+}
+
+pub fn InputCardinality.accepts(card: InputCardinality, actual: u64) -> bool {
+    if actual < card.minimum { return false }
+    match card.maximum {
+        .Some(max) => actual <= max,
+        .None => true,
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub struct InputPort {
+    pub id: PortId
+    pub media_kind: MediaKind
+    pub cardinality: InputCardinality
+}
+
+pub fn InputPort.new(id: PortId, media_kind: MediaKind, cardinality: InputCardinality) -> InputPort {
+    InputPort { id: id.clone(), media_kind: media_kind.clone(), cardinality }
+}
+
+@derive(Eq, Hash, Show)
+pub struct OutputPort {
+    pub id: PortId
+    pub media_kind: MediaKind
+}
+
+pub fn OutputPort.new(id: PortId, media_kind: MediaKind) -> OutputPort {
+    OutputPort { id: id.clone(), media_kind: media_kind.clone() }
+}
+
+/// Whether a node introduces a temporal boundary that permits feedback.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CyclePolicy {
+    Reject
+    BreaksCycle
+}
+
+/// Per-node bounded execution resources.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ResourceCost {
+    pub cpu_units: u64 = 0
+    pub gpu_bytes: u64 = 0
+    pub queue_frames: u64 = 0
+}
+
+pub fn ResourceCost.new(cpu_units: u64, gpu_bytes: u64, queue_frames: u64) -> ResourceCost {
+    ResourceCost { cpu_units, gpu_bytes, queue_frames }
+}
+
+/// An editable processing node with typed ports and deferred validation.
+@derive(Eq)
+pub struct Node {
+    pub id: NodeId
+    pub kind: StableId
+    pub inputs: Map<PortId, InputPort>
+    pub outputs: Map<PortId, OutputPort>
+    pub capabilities: Vec<CapabilityRequirement>
+    pub resources: ResourceCost
+    pub cycle_policy: CyclePolicy
+}
+
+pub fn Node.new(id: NodeId, kind: StableId) -> Node {
+    Node {
+        id: id.clone(),
+        kind: kind.clone(),
+        inputs: Map.new(),
+        outputs: Map.new(),
+        capabilities: [],
+        resources: ResourceCost { cpu_units: 0u64, gpu_bytes: 0u64, queue_frames: 0u64 },
+        cycle_policy: .Reject,
+    }
+}
+
+@derive(Eq, Show)
+pub struct DuplicatePort {
+    pub node: NodeId
+    pub port: PortId
+}
+
+priv fn Node.ensure_new_port(node: Node, port: PortId) -> () fails { DuplicatePort } {
+    if node.inputs.contains(port) || node.outputs.contains(port) {
+        fail DuplicatePort { node: node.id.clone(), port: port.clone() }
+    }
+}
+
+pub fn Node.add_input(mut node: Node, port: InputPort) -> () fails { DuplicatePort } {
+    node.ensure_new_port(port.id)?
+    let key: PortId = port.id.clone()
+    node.inputs.insert(move key, port.clone())
+}
+
+pub fn Node.add_output(mut node: Node, port: OutputPort) -> () fails { DuplicatePort } {
+    node.ensure_new_port(port.id)?
+    let key: PortId = port.id.clone()
+    node.outputs.insert(move key, port.clone())
+}
+
+pub fn Node.input_port(node: Node, id: PortId) -> Option<InputPort> {
+    node.inputs.lookup(id)
+}
+
+pub fn Node.output_port(node: Node, id: PortId) -> Option<OutputPort> {
+    node.outputs.lookup(id)
+}
+
+pub fn Node.with_capabilities(node: Node, capabilities: Vec<CapabilityRequirement>) -> Node {
+    Node { capabilities: capabilities.clone(), ..node.clone() }
+}
+
+pub fn Node.with_resources(node: Node, resources: ResourceCost) -> Node {
+    Node { resources, ..node.clone() }
+}
+
+pub fn Node.with_cycle_policy(node: Node, policy: CyclePolicy) -> Node {
+    Node { cycle_policy: policy, ..node.clone() }
+}
+
+/// One side of a directed graph edge.
+@derive(Eq, Ord, Hash, Show)
+pub struct Endpoint {
+    pub node: NodeId
+    pub port: PortId
+}
+
+pub fn Endpoint.new(node: NodeId, port: PortId) -> Endpoint {
+    Endpoint { node: node.clone(), port: port.clone() }
+}
+
+/// Maximum number of media items retained by an edge queue.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum QueueDepth {
+    Bounded(u64)
+    Unbounded
+}
+
+pub fn QueueDepth.is_bounded(depth: QueueDepth) -> bool { depth is .Bounded(_) }
+
+/// Behavior when a bounded edge queue reaches its declared depth.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum OverflowPolicy {
+    Block
+    DropNewest
+    DropOldest
+}
+
+pub const EDGE_DEFAULT_MEMORY_BUDGET_BYTES: u64 = 1_048_576u64
+
+/// A directed output-to-input connection.
+@derive(Eq, Ord, Hash, Show)
+pub struct Edge {
+    pub from: Endpoint
+    pub to: Endpoint
+    pub queue_depth: QueueDepth
+    pub overflow_policy: OverflowPolicy
+    pub memory_budget_bytes: u64
+}
+
+pub fn Edge.new(from: Endpoint, to: Endpoint) -> Edge {
+    Edge {
+        from: from.clone(),
+        to: to.clone(),
+        queue_depth: .Bounded(1u64),
+        overflow_policy: .Block,
+        memory_budget_bytes: EDGE_DEFAULT_MEMORY_BUDGET_BYTES,
+    }
+}
+
+pub fn Edge.with_queue(
+    edge: Edge,
+    queue_depth: QueueDepth,
+    overflow_policy: OverflowPolicy,
+    memory_budget_bytes: u64,
+) -> Edge {
+    Edge { queue_depth, overflow_policy, memory_budget_bytes, ..edge.clone() }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum PortDirection {
+    Input
+    Output
+}
+
+/// Mutable graph definition. Validation is deliberately deferred to compilation.
+@derive(Eq)
+pub struct EditableGraph {
+    priv nodes: Vec<Node>
+    priv edges: Vec<Edge>
+}
+
+pub fn EditableGraph.new() -> EditableGraph {
+    EditableGraph { nodes: std.Vec.with_capacity<Node>(0u64), edges: std.Vec.with_capacity<Edge>(0u64) }
+}
+
+@derive(Eq, Show)
+pub struct DuplicateNode {
+    pub node: NodeId
+}
+
+/// Adds a node without replacing an existing stable ID.
+pub fn EditableGraph.add_node(mut graph: EditableGraph, node: Node) -> () fails { DuplicateNode } {
+    for i in 0..graph.nodes.len() {
+        if graph.nodes[i].id == node.id {
+            fail DuplicateNode { node: node.id.clone() }
+        }
+    }
+    graph.nodes.push(node.clone())
+}
+
+/// Adds a raw edge. Endpoint and duplicate checks occur during validation.
+pub fn EditableGraph.connect(mut graph: EditableGraph, edge: Edge) {
+    graph.edges.push(edge.clone())
+}
+
+/// Removes a node and every edge incident to it, returning the removed node.
+pub fn EditableGraph.remove_node(mut graph: EditableGraph, id: NodeId) -> Option<Node> {
+    let index: u64 = std.u64.MAX
+    for i in 0..graph.nodes.len() {
+        if graph.nodes[i].id == id {
+            index = i
+            break
+        }
+    }
+    if index == std.u64.MAX { return .None }
+    let removed: Node = graph.nodes[index].clone()
+    let kept_nodes: Vec<Node> = std.Vec.with_capacity<Node>(graph.nodes.len() - 1u64)
+    for i in 0..graph.nodes.len() {
+        if i != index { kept_nodes.push(graph.nodes[i].clone()) }
+    }
+    let kept_edges: Vec<Edge> = std.Vec.with_capacity<Edge>(graph.edges.len())
+    for i in 0..graph.edges.len() {
+        let edge: Edge = graph.edges[i].clone()
+        if edge.from.node != id && edge.to.node != id { kept_edges.push(edge) }
+    }
+    graph.nodes = kept_nodes
+    graph.edges = kept_edges
+    .Some(removed)
+}
+
+/// Removes the first raw edge matching the endpoint pair, returning it.
+pub fn EditableGraph.disconnect(mut graph: EditableGraph, from: Endpoint, to: Endpoint) -> Option<Edge> {
+    let index: u64 = std.u64.MAX
+    for i in 0..graph.edges.len() {
+        if graph.edges[i].from == from && graph.edges[i].to == to {
+            index = i
+            break
+        }
+    }
+    if index == std.u64.MAX { return .None }
+    let removed: Edge = graph.edges[index].clone()
+    let kept: Vec<Edge> = std.Vec.with_capacity<Edge>(graph.edges.len() - 1u64)
+    for i in 0..graph.edges.len() {
+        if i != index { kept.push(graph.edges[i].clone()) }
+    }
+    graph.edges = kept
+    .Some(removed)
+}
+
+pub fn EditableGraph.node_count(graph: EditableGraph) -> u64 { graph.nodes.len() }
+pub fn EditableGraph.edge_count(graph: EditableGraph) -> u64 { graph.edges.len() }
+
+pub fn EditableGraph.nodes(graph: EditableGraph) -> [Node] from { graph } { graph.nodes.view_of() }
+pub fn EditableGraph.edges(graph: EditableGraph) -> [Edge] from { graph } { graph.edges.view_of() }
+
+pub fn EditableGraph.node(graph: EditableGraph, id: NodeId) -> Option<Node> {
+    for i in 0..graph.nodes.len() {
+        if graph.nodes[i].id == id { return .Some(graph.nodes[i].clone()) }
+    }
+    .None
+}
+
+pub fn EditableGraph.node_at(graph: EditableGraph, index: u64) -> Option<view Node> {
+    graph.nodes.get_view(index)
+}

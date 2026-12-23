@@ -1,0 +1,15 @@
+Package {
+    name: "freemix-cli"
+    src: "."
+    entry: "freemix_cli_main.main"
+    deps: [
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.model" }
+        Dep { name: "freemix.command" }
+        Dep { name: "freemix.engine" }
+        Dep { name: "freemix.persistence" }
+        Dep { name: "freemix.render" }
+        Dep { name: "freemix.sim" }
+        Dep { name: "freemix.video" }
+    ]
+}

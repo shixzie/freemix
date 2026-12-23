@@ -1,0 +1,550 @@
+namespace freemix.script
+
+/// Longest script source, in UTF-8 bytes.
+pub const MAX_SOURCE_BYTES: u64 = 4_096
+/// Most lines one script holds.
+pub const MAX_SOURCE_LINES: u64 = 256
+/// Deepest nesting of `if`, `repeat`, and `while` blocks.
+pub const MAX_BLOCK_DEPTH: u64 = 16
+/// Deepest nesting of one expression (parentheses and operators).
+pub const MAX_EXPRESSION_DEPTH: u64 = 32
+/// Default instruction budget of one run.
+pub const DEFAULT_INSTRUCTIONS: u32 = 10_000
+/// Default action budget of one run.
+pub const DEFAULT_ACTIONS: u32 = 64
+/// Default variable budget of one run.
+pub const DEFAULT_VARIABLES: u32 = 32
+/// Default longest string value, in UTF-8 bytes.
+pub const DEFAULT_STRING_BYTES: u32 = 256
+/// Default count of `wait`s one run may pass.
+pub const DEFAULT_WAITS: u32 = 32
+/// Default total frames one run's `wait`s may add up to.
+pub const DEFAULT_WAIT_FRAMES: u32 = 15_000
+
+/// Longest clock name a script action may name, in bytes.
+pub const MAX_CLOCK_NAME_BYTES: u64 = 64
+/// Largest magnitude a clock action sets, adjusts, or presets, in nanoseconds.
+pub const MAX_CLOCK_VALUE_NS: i64 = 360_000_000_000_000_000
+
+/// A position in the source: 1-based line and column (in characters).
+@derive(Copy, Eq, Ord, Hash, Show, Default)
+pub struct Span {
+    pub line: u32,
+    pub column: u32,
+}
+
+pub fn Span.new(line: u32, column: u32) -> Span {
+    Span { line, column }
+}
+
+/// Which budget a run exhausted.
+@derive(Copy, Eq, Hash, Show)
+pub enum Budget {
+    Instructions,
+    Actions,
+    Variables,
+    StringBytes,
+    Waits,
+    WaitFrames,
+}
+
+pub fn Budget.token(b: Budget) -> str {
+    match b {
+        .Instructions => "instructions",
+        .Actions => "actions",
+        .Variables => "variables",
+        .StringBytes => "string_bytes",
+        .Waits => "waits",
+        .WaitFrames => "wait_frames",
+    }
+}
+
+/// Why a script failed.
+@derive(Copy, Eq, Hash, Show)
+pub enum FailureKind {
+    Syntax,
+    Runtime,
+    Budget(Budget),
+    Refused,
+}
+
+/// A failed parse or run: what, where, and an English explanation.
+@derive(Eq, Show)
+pub struct ScriptFailure {
+    pub kind: FailureKind,
+    pub at: Span,
+    pub message: str,
+}
+
+pub fn ScriptFailure.new(kind: FailureKind, at: Span, message: str) -> ScriptFailure {
+    ScriptFailure { kind, at, message: message.clone() }
+}
+
+pub fn ScriptFailure.describe(failure: ScriptFailure) -> str {
+    let kind = match failure.kind {
+        .Syntax => "syntax error",
+        .Runtime => "runtime error",
+        .Budget(_) => "budget exceeded",
+        .Refused => "action refused",
+    }
+    "line ${failure.at.line}:${failure.at.column}: ${kind}: ${failure.message}"
+}
+
+/// The budgets of one run.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub instructions: u32,
+    pub actions: u32,
+    pub variables: u32,
+    pub string_bytes: u32,
+    pub waits: u32,
+    pub wait_frames: u32,
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {
+        instructions: DEFAULT_INSTRUCTIONS,
+        actions: DEFAULT_ACTIONS,
+        variables: DEFAULT_VARIABLES,
+        string_bytes: DEFAULT_STRING_BYTES,
+        waits: DEFAULT_WAITS,
+        wait_frames: DEFAULT_WAIT_FRAMES,
+    }
+}
+
+/// A variable's value.
+@derive(Eq, Show)
+pub enum ScriptValue {
+    Int(i64),
+    Bool(bool),
+    Str(str),
+}
+
+pub fn ScriptValue.type_name(v: ScriptValue) -> str {
+    match v {
+        .Int(_) => "a number",
+        .Bool(_) => "true or false",
+        .Str(_) => "a string",
+    }
+}
+
+/// An input an action names: its 1-based position in the project or its exact name.
+@derive(Eq, Hash, Show)
+pub enum InputRef {
+    Number(u32),
+    Name(str),
+}
+
+pub fn InputRef.describe(input: InputRef) -> str {
+    match input {
+        .Number(number) => "input ${number}",
+        .Name(name) => "input \"${name}\"",
+    }
+}
+
+/// A timed transition effect `transition` names.
+@derive(Copy, Eq, Hash, Show)
+pub enum Effect {
+    Fade,
+    AlphaFade,
+    Wipe,
+    VerticalWipe,
+    Slide,
+    VerticalSlide,
+    Zoom,
+    Fly,
+    FlyRotate,
+    Cube,
+    CubeZoom,
+    CrossZoom,
+    Merge,
+}
+
+pub fn Effect.all() -> [Effect; 13] {
+    [
+        Effect.Fade,
+        Effect.AlphaFade,
+        Effect.Wipe,
+        Effect.VerticalWipe,
+        Effect.Slide,
+        Effect.VerticalSlide,
+        Effect.Zoom,
+        Effect.Fly,
+        Effect.FlyRotate,
+        Effect.Cube,
+        Effect.CubeZoom,
+        Effect.CrossZoom,
+        Effect.Merge,
+    ]
+}
+
+/// The word a script writes.
+pub fn Effect.word(e: Effect) -> str {
+    match e {
+        .Fade => "fade",
+        .AlphaFade => "alpha_fade",
+        .Wipe => "wipe",
+        .VerticalWipe => "vertical_wipe",
+        .Slide => "slide",
+        .VerticalSlide => "vertical_slide",
+        .Zoom => "zoom",
+        .Fly => "fly",
+        .FlyRotate => "fly_rotate",
+        .Cube => "cube",
+        .CubeZoom => "cube_zoom",
+        .CrossZoom => "cross_zoom",
+        .Merge => "merge",
+    }
+}
+
+pub fn Effect.from_word(word: str) -> Option<Effect> {
+    for effect in Effect.all() {
+        if effect.word() == word { return .Some(effect) }
+    }
+    .None
+}
+
+/// How a take reaches Program.
+@derive(Copy, Eq, Hash, Show)
+pub enum TakeEffect {
+    Cut,
+    Transition(Effect),
+    Stinger(u8),
+}
+
+/// A media transport operation.
+@derive(Copy, Eq, Hash, Show)
+pub enum MediaOperation {
+    Play,
+    Pause,
+    Seek(u64),
+    Restart,
+}
+
+/// A paged-input (slideshow or document) step.
+@derive(Copy, Eq, Hash, Show)
+pub enum PageOperation {
+    Next,
+    Previous,
+    First,
+    Last,
+    Goto(u32),
+}
+
+/// How a script operates a production clock (SW-013).
+@derive(Copy, Eq, Hash, Show)
+pub enum ClockOperation {
+    Start,
+    Pause,
+    Reset,
+    Set(i64),
+    Adjust(i64),
+    SetPreset(i64),
+}
+
+pub fn ClockOperation.word(op: ClockOperation) -> str {
+    match op {
+        .Start => "start",
+        .Pause => "pause",
+        .Reset => "reset",
+        .Set(_) => "set",
+        .Adjust(_) => "adjust",
+        .SetPreset(_) => "preset",
+    }
+}
+
+pub fn ClockOperation.value(op: ClockOperation) -> Option<i64> {
+    match op {
+        .Start | .Pause | .Reset => .None,
+        .Set(value) | .Adjust(value) | .SetPreset(value) => .Some(value),
+    }
+}
+
+pub fn ClockOperation.is_valid(op: ClockOperation) -> bool {
+    match op.value() {
+        .None => true,
+        .Some(value) => value <= MAX_CLOCK_VALUE_NS && value >= -MAX_CLOCK_VALUE_NS,
+    }
+}
+
+/// Whether `name` is a valid production clock name.
+pub fn clock_name_is_valid(name: str) -> bool {
+    let n = name.len()
+    if n == 0 || n > MAX_CLOCK_NAME_BYTES { return false }
+    let i: u64 = 0
+    while i < n {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_' || b == '-'
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+/// One show action a script asks the host to perform.
+@derive(Eq, Hash, Show)
+pub enum ScriptAction {
+    Preview(InputRef),
+    Take {
+        input: Option<InputRef>,
+        effect: TakeEffect,
+        frames: u32,
+    },
+    OverlayOn {
+        channel: u8,
+        input: InputRef,
+    },
+    OverlayOff {
+        channel: u8,
+    },
+    TitleOn {
+        input: InputRef,
+        channel: u8,
+    },
+    TitleText {
+        input: InputRef,
+        field: u64,
+        text: str,
+    },
+    TitleNumber {
+        input: InputRef,
+        field: u64,
+        add: bool,
+        value: i64,
+    },
+    TitleOff(InputRef),
+    FadeToBlack {
+        active: bool,
+        frames: u32,
+    },
+    PlaylistStart,
+    PlaylistStop,
+    Gain {
+        input: InputRef,
+        millidb: i32,
+    },
+    Mute {
+        input: InputRef,
+        muted: bool,
+    },
+    Record {
+        recorder: u8,
+        start: bool,
+    },
+    Stream {
+        target: u64,
+        start: bool,
+    },
+    Media {
+        input: InputRef,
+        operation: MediaOperation,
+    },
+    Page {
+        input: InputRef,
+        operation: PageOperation,
+    },
+    Clock {
+        name: str,
+        operation: ClockOperation,
+    },
+}
+
+/// The action verbs, one per statement kind that acts on the show.
+@derive(Copy, Eq, Hash, Show)
+pub enum Verb {
+    Preview,
+    Cut,
+    Transition,
+    Stinger,
+    Overlay,
+    OverlayOff,
+    TitleOn,
+    TitleText,
+    TitleNumber,
+    TitleAdd,
+    TitleOff,
+    Ftb,
+    FtbOff,
+    PlaylistStart,
+    PlaylistStop,
+    Gain,
+    Mute,
+    Unmute,
+    RecordStart,
+    RecordStop,
+    StreamStart,
+    StreamStop,
+    Play,
+    Pause,
+    Seek,
+    Restart,
+    PageNext,
+    PagePrevious,
+    PageFirst,
+    PageLast,
+    PageGoto,
+    Clock,
+}
+
+pub fn Verb.all() -> [Verb; 32] {
+    [
+        Verb.Preview,
+        Verb.Cut,
+        Verb.Transition,
+        Verb.Stinger,
+        Verb.Overlay,
+        Verb.OverlayOff,
+        Verb.TitleOn,
+        Verb.TitleText,
+        Verb.TitleNumber,
+        Verb.TitleAdd,
+        Verb.TitleOff,
+        Verb.Ftb,
+        Verb.FtbOff,
+        Verb.PlaylistStart,
+        Verb.PlaylistStop,
+        Verb.Gain,
+        Verb.Mute,
+        Verb.Unmute,
+        Verb.RecordStart,
+        Verb.RecordStop,
+        Verb.StreamStart,
+        Verb.StreamStop,
+        Verb.Play,
+        Verb.Pause,
+        Verb.Seek,
+        Verb.Restart,
+        Verb.PageNext,
+        Verb.PagePrevious,
+        Verb.PageFirst,
+        Verb.PageLast,
+        Verb.PageGoto,
+        Verb.Clock,
+    ]
+}
+
+/// The word a script writes.
+pub fn Verb.word(v: Verb) -> str {
+    match v {
+        .Preview => "preview",
+        .Cut => "cut",
+        .Transition => "transition",
+        .Stinger => "stinger",
+        .Overlay => "overlay",
+        .OverlayOff => "overlay_off",
+        .TitleOn => "title_on",
+        .TitleText => "title_text",
+        .TitleNumber => "title_number",
+        .TitleAdd => "title_add",
+        .TitleOff => "title_off",
+        .Ftb => "ftb",
+        .FtbOff => "ftb_off",
+        .PlaylistStart => "playlist_start",
+        .PlaylistStop => "playlist_stop",
+        .Gain => "gain",
+        .Mute => "mute",
+        .Unmute => "unmute",
+        .RecordStart => "record_start",
+        .RecordStop => "record_stop",
+        .StreamStart => "stream_start",
+        .StreamStop => "stream_stop",
+        .Play => "play",
+        .Pause => "pause",
+        .Seek => "seek",
+        .Restart => "restart",
+        .PageNext => "page_next",
+        .PagePrevious => "page_previous",
+        .PageFirst => "page_first",
+        .PageLast => "page_last",
+        .PageGoto => "page_goto",
+        .Clock => "clock",
+    }
+}
+
+pub fn Verb.from_word(word: str) -> Option<Verb> {
+    for verb in Verb.all() {
+        if verb.word() == word { return .Some(verb) }
+    }
+    .None
+}
+
+/// The fewest and most expression arguments the verb takes (for `transition`, after its effect word).
+pub fn Verb.arity(v: Verb) -> (u64, u64) {
+    match v {
+        .PlaylistStart | .PlaylistStop => (0, 0),
+        .Cut => (0, 1),
+        .Transition => (1, 2),
+        .Stinger | .Clock => (2, 3),
+        .Overlay | .TitleOn | .Gain | .Seek | .PageGoto => (2, 2),
+        .TitleText | .TitleNumber | .TitleAdd => (3, 3),
+        .Preview
+        | .OverlayOff
+        | .TitleOff
+        | .Ftb
+        | .FtbOff
+        | .Mute
+        | .Unmute
+        | .RecordStart
+        | .RecordStop
+        | .StreamStart
+        | .StreamStop
+        | .Play
+        | .Pause
+        | .Restart
+        | .PageNext
+        | .PagePrevious
+        | .PageFirst
+        | .PageLast => (1, 1),
+    }
+}
+
+/// Words a variable may not be named.
+pub fn is_keyword(word: str) -> bool {
+    match word {
+        "let" | "if" | "elif" | "else" | "end" | "repeat" | "while" | "stop"
+        | "wait" | "and" | "or" | "not" | "true" | "false" | "program"
+        | "preview" => true,
+        _ => false,
+    }
+}
+
+pub fn is_reserved(word: str) -> bool {
+    is_keyword(word) || Verb.from_word(word).is_some()
+}
+
+/// What one run (or one resumed part of a run) did.
+@derive(Eq, Show)
+pub struct ScriptReport {
+    pub actions: u32,
+    pub instructions: u32,
+    pub failure: Option<ScriptFailure>,
+    pub suspension: Option<Suspension>,
+}
+
+/// A run stopped at a `wait`: how long to wait and what to resume.
+@derive(Eq, Show)
+pub struct Suspension {
+    pub frames: u32,
+    pub state: Suspended,
+}
+
+/// One step of the path from the program's top level to a `wait`.
+@derive(Copy, Eq, Hash, Show, Default)
+pub struct ResumePoint {
+    pub statement: u32,
+    pub branch: u64,
+}
+
+/// The saved state of a run stopped at a `wait`.
+@derive(Eq, Show, Default)
+pub struct Suspended {
+    pub path: Vec<ResumePoint>,
+    pub variables: Vec<(str, ScriptValue)>,
+    pub instructions: u32,
+    pub actions: u32,
+    pub waits: u32,
+    pub wait_frames: u32,
+}

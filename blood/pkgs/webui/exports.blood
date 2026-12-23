@@ -1,0 +1,78 @@
+namespace freemix.webui
+
+// Host-import-free Wasm C-ABI exports. See wasm.blood for the pure helpers
+// and return-code conventions; this file is only the exported surface.
+
+@export("fm_web_version")
+pub fn fm_web_version() -> u64 {
+    WEBUI_SCHEMA_VERSION
+}
+
+@export("fm_web_initial_state")
+pub fn fm_web_initial_state(mut out: [u8]) -> i64 {
+    let text = wasm_initial_state_json()
+    wasm_write_text(text, mut out)
+}
+
+@export("fm_web_reduce_json")
+pub fn fm_web_reduce_json(state_json: [u8], msg_json: [u8], mut out: [u8]) -> i64 {
+    let state_text = match wasm_text(state_json) {
+        .Some(text) => text,
+        .None => return -1,
+    }
+    let msg_text = match wasm_text(msg_json) {
+        .Some(text) => text,
+        .None => return -1,
+    }
+    let text = match wasm_reduce_json_impl(state_text, msg_text) {
+        .Ok(text) => text,
+        .Err(error) => return error.code(),
+    }
+    wasm_write_text(text, mut out)
+}
+
+@export("fm_web_encode_command")
+pub fn fm_web_encode_command(
+    cmd_kind: u64,
+    target: u64,
+    value: i64,
+    mut out: [u8],
+) -> i64 {
+    let text = match wasm_encode_command_parts(cmd_kind, target, value) {
+        .Ok(text) => text,
+        .Err(error) => return error.code(),
+    }
+    wasm_write_text(text, mut out)
+}
+
+@export("fm_web_tally_light")
+pub fn fm_web_tally_light(
+    input: u64,
+    program: u64,
+    preview: u64,
+    manual_active: u64,
+    manual_from: u64,
+    manual_to: u64,
+) -> u64 {
+    fm_web_tally_light_impl(input, program, preview, manual_active, manual_from, manual_to)
+}
+
+@export("fm_web_fade_phase")
+pub fn fm_web_fade_phase(target_black: u64, position: u64) -> u64 {
+    fm_web_fade_phase_impl(target_black, position)
+}
+
+@export("fm_web_duration_frames")
+pub fn fm_web_duration_frames(milliseconds: u64, numerator: u64, denominator: u64) -> u64 {
+    fm_web_duration_frames_impl(milliseconds, numerator, denominator)
+}
+
+@export("fm_web_mix_gain")
+pub fn fm_web_mix_gain(
+    gain_millidb: i64,
+    muted: u64,
+    soloed: u64,
+    any_soloed: u64,
+) -> i64 {
+    fm_web_mix_gain_impl(gain_millidb, muted, soloed, any_soloed)
+}

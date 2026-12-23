@@ -1,0 +1,286 @@
+/// Bounded, generation-checked frame pool and lease lifecycle.
+///
+/// Pool operations never fail: exhaustion is an explicit return variant and a
+/// rejected release returns the frame to the caller, so no frame or lease is
+/// lost and a stale lease can never free a slot that has been re-acquired.
+namespace freemix.frame
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FramePoolError {
+    InvalidPoolId
+    ZeroCapacity
+    CapacityAboveHardMaximum { actual: u64, maximum: u64 }
+}
+
+pub const FRAME_POOL_HARD_MAXIMUM: u64 = 64
+
+/// Checkout identity for one bounded frame-pool slot epoch.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct FrameLease {
+    pub pool_id: u64
+    pub slot: u64
+    pub generation: u64
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum LeaseReject {
+    PoolMismatch { expected: u64, actual: u64 }
+    SlotOutOfRange { slot: u64, slot_count: u64 }
+    StaleGeneration { expected: u64, actual: u64 }
+    NotLeased
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct FramePoolStats {
+    pub capacity: u64
+    pub slots: u64
+    pub live: u64
+    pub idle_frames: u64
+    pub hits: u64
+    pub misses: u64
+    pub rejected_exhausted: u64
+    pub releases_accepted: u64
+    pub releases_rejected: u64
+    pub discards: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct FramePoolSlot {
+    pub generation: u64
+    pub leased: bool
+}
+
+/// Result of acquiring a bounded frame slot.
+pub enum FrameAcquire {
+    Reused { frame: CpuVideoFrame, lease: FrameLease }
+    Create { lease: FrameLease }
+    Exhausted
+}
+
+/// Result of returning a frame under a lease. Rejected release preserves frame ownership.
+pub enum ReleaseFrameOutcome {
+    Returned { slot: u64, generation: u64 }
+    Rejected { frame: CpuVideoFrame, reason: LeaseReject }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiscardOutcome {
+    Discarded
+    Rejected { reason: LeaseReject }
+}
+
+/// Bounded pool state; slots carry monotonically increasing acquisition epochs.
+pub struct FramePool {
+    priv pool_id: u64
+    priv capacity: u64
+    priv slots: Vec<FramePoolSlot>
+    priv idle: Vec<CpuVideoFrame>
+    priv hits: u64
+    priv misses: u64
+    priv rejected_exhausted: u64
+    priv releases_accepted: u64
+    priv releases_rejected: u64
+    priv discards: u64
+}
+
+pub fn FramePool.new(pool_id: u64, capacity: u64) -> FramePool fails { FramePoolError } {
+    if pool_id == 0u64 { fail FramePoolError.InvalidPoolId }
+    if capacity == 0u64 { fail FramePoolError.ZeroCapacity }
+    if capacity > FRAME_POOL_HARD_MAXIMUM {
+        fail FramePoolError.CapacityAboveHardMaximum { actual: capacity, maximum: FRAME_POOL_HARD_MAXIMUM }
+    }
+    FramePool {
+        pool_id,
+        capacity,
+        slots: [],
+        idle: [],
+        hits: 0u64,
+        misses: 0u64,
+        rejected_exhausted: 0u64,
+        releases_accepted: 0u64,
+        releases_rejected: 0u64,
+        discards: 0u64,
+    }
+}
+
+/// Constructs the fixed-capacity pool used by the memory service layer.
+pub fn FramePool.empty_memory(capacity: u64) -> FramePool {
+    FramePool {
+        pool_id: 1u64,
+        capacity,
+        slots: [],
+        idle: [],
+        hits: 0u64,
+        misses: 0u64,
+        rejected_exhausted: 0u64,
+        releases_accepted: 0u64,
+        releases_rejected: 0u64,
+        discards: 0u64,
+    }
+}
+
+pub fn FramePool.pool_id(p: FramePool) -> u64 { p.pool_id }
+pub fn FramePool.capacity(p: FramePool) -> u64 { p.capacity }
+pub fn FramePool.total_slots(p: FramePool) -> u64 { p.slots.len() }
+pub fn FramePool.idle_frame_count(p: FramePool) -> u64 { p.idle.len() }
+
+pub fn FramePool.live_count(p: FramePool) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..p.slots.len() {
+        if p.slots[i].leased { n += 1u64 }
+    }
+    n
+}
+
+pub fn FramePool.available(p: FramePool) -> u64 {
+    let live: u64 = p.live_count()
+    if live >= p.capacity { 0u64 } else { p.capacity - live }
+}
+
+pub fn FramePool.stats(p: FramePool) -> FramePoolStats {
+    FramePoolStats {
+        capacity: p.capacity,
+        slots: p.slots.len(),
+        live: p.live_count(),
+        idle_frames: p.idle.len(),
+        hits: p.hits,
+        misses: p.misses,
+        rejected_exhausted: p.rejected_exhausted,
+        releases_accepted: p.releases_accepted,
+        releases_rejected: p.releases_rejected,
+        discards: p.discards,
+    }
+}
+
+pub fn FramePool.slot_state(p: FramePool, slot: u64) -> Option<FramePoolSlot> {
+    if slot >= p.slots.len() { .None } else { .Some(p.slots[slot]) }
+}
+
+/// Acquires a slot lease, reusing an idle frame when one is available.
+pub fn FramePool.acquire(mut p: FramePool) -> FrameAcquire {
+    let slot: u64 = p.pick_slot()
+    if slot == std.u64.MAX {
+        p.rejected_exhausted += 1u64
+        return .Exhausted
+    }
+    let next_gen: u64 = p.slots[slot].generation + 1u64
+    p.slots[slot].generation = next_gen
+    p.slots[slot].leased = true
+    let lease: FrameLease = FrameLease { pool_id: p.pool_id, slot, generation: next_gen }
+    match std.Vec.try_pop(mut p.idle) {
+        .Some(frame) => {
+            p.hits += 1u64
+            .Reused { frame, lease }
+        },
+        .None => {
+            p.misses += 1u64
+            .Create { lease }
+        },
+    }
+}
+
+/// Returns the first free slot, allocating one below capacity, or `u64.MAX`
+/// when every bounded slot is currently leased.
+priv fn FramePool.pick_slot(mut p: FramePool) -> u64 {
+    let n: u64 = p.slots.len()
+    for i in 0..n {
+        if !p.slots[i].leased { return i }
+    }
+    if n >= p.capacity { return std.u64.MAX }
+    p.slots.push(FramePoolSlot { generation: 0u64, leased: false })
+    n
+}
+
+/// Shared slot-epoch predicate: a release is accepted only when the lease
+/// names the slot's current generation and that slot is still leased.
+pub fn slot_lease_reject(slot_generation: u64, slot_leased: bool, lease_generation: u64) -> Option<LeaseReject> {
+    if slot_generation != lease_generation {
+        return .Some(LeaseReject.StaleGeneration { expected: slot_generation, actual: lease_generation })
+    }
+    if !slot_leased {
+        return .Some(LeaseReject.NotLeased)
+    }
+    .None
+}
+
+priv fn lease_reject_for(p: FramePool, lease: FrameLease) -> Option<LeaseReject> {
+    if lease.pool_id != p.pool_id {
+        return .Some(LeaseReject.PoolMismatch { expected: p.pool_id, actual: lease.pool_id })
+    }
+    if lease.slot >= p.slots.len() {
+        return .Some(LeaseReject.SlotOutOfRange { slot: lease.slot, slot_count: p.slots.len() })
+    }
+    let slot: FramePoolSlot = p.slots[lease.slot]
+    slot_lease_reject(slot.generation, slot.leased, lease.generation)
+}
+
+/// Returns a frame into the pool under its lease.
+///
+/// The frame is consumed only on success; every rejection returns it intact.
+pub fn FramePool.release_frame(mut p: FramePool, lease: FrameLease, move frame: CpuVideoFrame) -> ReleaseFrameOutcome {
+    match lease_reject_for(p, lease) {
+        .Some(reason) => {
+            p.releases_rejected += 1u64
+            .Rejected { frame, reason }
+        },
+        .None => {
+            p.slots[lease.slot].leased = false
+            p.idle.push(move frame)
+            p.releases_accepted += 1u64
+            .Returned { slot: lease.slot, generation: lease.generation }
+        },
+    }
+}
+
+/// Releases a reserved slot without returning a frame (failed creation path).
+pub fn FramePool.discard_lease(mut p: FramePool, lease: FrameLease) -> DiscardOutcome {
+    match lease_reject_for(p, lease) {
+        .Some(reason) => {
+            p.releases_rejected += 1u64
+            .Rejected { reason }
+        },
+        .None => {
+            p.slots[lease.slot].leased = false
+            p.discards += 1u64
+            .Discarded
+        },
+    }
+}
+
+/// Removes every idle frame from the pool, preserving their ownership for the caller.
+pub fn FramePool.evict_idle(mut p: FramePool) -> Vec<CpuVideoFrame> {
+    let out: Vec<CpuVideoFrame> = []
+    while true {
+        match std.Vec.try_pop(mut p.idle) {
+            .Some(frame) => out.push(move frame),
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Service contract for a shared, mutex-guarded memory frame pool.
+pub service FramePoolService default FramePoolService.Memory {
+    fn acquire() -> FrameAcquire
+    fn release(move lease: FrameLease, move frame: CpuVideoFrame) -> ReleaseFrameOutcome
+    fn discard(lease: FrameLease) -> DiscardOutcome
+    fn stats() -> FramePoolStats
+}
+
+pub layer FramePoolService.Memory: FramePoolService {
+    let state: std.sync.Mutex<FramePool> = std.sync.Mutex.new(FramePool.empty_memory(8u64))
+    fn acquire() -> FrameAcquire {
+        state.with { mut p => FramePool.acquire(mut p) }
+    }
+    fn release(move lease: FrameLease, move frame: CpuVideoFrame) -> ReleaseFrameOutcome {
+        state.with { mut p => FramePool.release_frame(mut p, lease, move frame) }
+    }
+    fn discard(lease: FrameLease) -> DiscardOutcome {
+        state.with { mut p => FramePool.discard_lease(mut p, lease) }
+    }
+    fn stats() -> FramePoolStats {
+        state.with { mut p => FramePool.stats(p) }
+    }
+}
+
+pub bundle FramePoolMemory = { FramePoolService.Memory }

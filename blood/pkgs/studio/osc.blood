@@ -1,0 +1,535 @@
+namespace freemix.studio
+
+/// Largest cue arm delay accepted by the OSC route, in milliseconds.
+pub const STUDIO_MAX_CUE_ARM_MS: u32 = 86_400_000
+/// Largest page index accepted by `/freemix/page` goto routes.
+pub const STUDIO_MAX_PAGED_PAGES: u32 = 10_000
+
+/// Why an OSC datagram did not decode into a Studio action.
+@derive(Copy, Eq, Show)
+pub enum StudioOscDecodeError {
+    /// OSC framing, padding, UTF-8, or length is malformed.
+    Malformed
+    /// The address or path names no supported route.
+    UnsupportedRoute
+    /// The route's type tags or argument values are outside its contract.
+    InvalidArgument
+}
+
+pub fn StudioOscDecodeError.message(error: StudioOscDecodeError) -> str {
+    match error {
+        .Malformed => "malformed OSC datagram"
+        .UnsupportedRoute => "unsupported OSC route"
+        .InvalidArgument => "invalid OSC argument",
+    }
+}
+
+/// A cue control addressed by an OSC message.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StudioOscCueKey {
+    Go
+    Previous
+    Next
+    Stop
+    Reset
+    Arm
+    ArmIn { in_ms: u32 }
+    Disarm
+}
+
+/// One decoded OSC ingress action, mirroring `device_workflow::OscAction`.
+@derive(Eq, Show)
+pub enum StudioOscAction {
+    SelectPreview { number: u8 }
+    Cut
+    Fade
+    AlphaFade
+    Slide
+    Zoom
+    Wipe
+    FadeToBlack { active: bool }
+    StartManualTransition { effect: freemix.protocol.TransitionFavoriteEffect }
+    SetManualTransitionPosition { basis_points: u16 }
+    CommitManualTransition
+    CancelManualTransition
+    Cue { key: StudioOscCueKey, selected: Option<u32> }
+    CueList { key: StudioOscCueKey, list: u32, selected: Option<u32> }
+    CueAt { key: StudioOscCueKey, list: u32, cue: u32, selected: Option<u32> }
+    User { name: str, selected: Option<u32>, value_permille: Option<u16> }
+    Page { input: u32, navigation: freemix.protocol.PagedNavigation }
+}
+
+pub fn StudioOscAction.is_switcher_action(action: StudioOscAction) -> bool {
+    match action {
+        .SelectPreview { .. } | .Cut | .Fade | .AlphaFade | .Slide | .Zoom | .Wipe
+        | .FadeToBlack { .. } | .StartManualTransition { .. }
+        | .SetManualTransitionPosition { .. } | .CommitManualTransition
+        | .CancelManualTransition => true,
+        _ => false,
+    }
+}
+
+priv fn studio_osc_parse_u32(text: str) -> Option<u32> {
+    if text.len() == 0 || text.len() > 10 { return Option.None }
+    for i in 0..text.len() {
+        let b = std.text.byte(text.clone(), i)
+        if b < '0' || b > '9' { return Option.None }
+    }
+    let parsed: Option<u32> = try {
+        .Some(std.num.parse_u32(text.clone())?)
+    } catch {
+        _ => .None
+    }
+    parsed
+}
+
+priv fn studio_osc_positive_u32(text: str) -> Option<u32> {
+    match studio_osc_parse_u32(text.clone()) {
+        .Some(value) if value > 0 => Option.Some(value)
+        _ => Option.None,
+    }
+}
+
+priv fn studio_osc_arg_int(args: Vec<freemix.automation.OscArg>, index: u64) -> Option<i32> {
+    match args.get_cloned(index) {
+        .Some(.Int(value)) => Option.Some(value)
+        _ => Option.None,
+    }
+}
+
+priv fn studio_osc_arg_float(args: Vec<freemix.automation.OscArg>, index: u64) -> Option<f32> {
+    match args.get_cloned(index) {
+        .Some(.Float(value)) => Option.Some(value)
+        _ => Option.None,
+    }
+}
+
+priv fn studio_osc_selected(args: Vec<freemix.automation.OscArg>, index: u64) -> Option<u32> {
+    match studio_osc_arg_int(args, index) {
+        .Some(value) if value > 0 => Option.Some(value.to_u32())
+        _ => Option.None,
+    }
+}
+
+/// Rounds an OSC unit float `0.0..=1.0` to per-mille, refusing non-finite or
+/// out-of-range values.
+pub fn studio_osc_unit_permille(position: f32) -> Option<u16> {
+    if !position.is_finite() || position < 0.0 || position > 1.0 {
+        return Option.None
+    }
+    let rounded = (position * 1000.0 + 0.5).to_u64()
+    if rounded > 1000 { Option.Some(1000) } else { Option.Some(rounded.to_u16()) }
+}
+
+priv fn studio_osc_cue_key(token: str) -> Option<StudioOscCueKey> {
+    match token {
+        "go" => Option.Some(StudioOscCueKey.Go)
+        "previous" => Option.Some(StudioOscCueKey.Previous)
+        "next" => Option.Some(StudioOscCueKey.Next)
+        "stop" => Option.Some(StudioOscCueKey.Stop)
+        "reset" => Option.Some(StudioOscCueKey.Reset)
+        "arm" => Option.Some(StudioOscCueKey.Arm)
+        "disarm" => Option.Some(StudioOscCueKey.Disarm)
+        _ => Option.None,
+    }
+}
+
+priv fn studio_osc_prefix_rest(address: str, prefix: str) -> Option<str> {
+    if std.text.starts_with(address.clone(), prefix.clone()) {
+        Option.Some(address[prefix.len()..address.len()].clone())
+    } else {
+        Option.None
+    }
+}
+
+priv fn studio_osc_decode_arm_args(args: Vec<freemix.automation.OscArg>) -> StudioOscCueKey fails { StudioOscDecodeError } {
+    if args.len() == 0 {
+        return StudioOscCueKey.Arm
+    }
+    let delay: u32 = match studio_osc_arg_int(args.clone(), 0) {
+        .Some(value) => if value >= 1 && value.to_u64() <= STUDIO_MAX_CUE_ARM_MS.to_u64() { value.to_u32() } else { fail StudioOscDecodeError.InvalidArgument },
+        .None => fail StudioOscDecodeError.InvalidArgument,
+    }
+    if args.len() == 1 {
+        return StudioOscCueKey.ArmIn { in_ms: delay }
+    }
+    if args.len() == 2 {
+        let selected = studio_osc_selected(args, 1)
+        match selected {
+            .Some(_) => (),
+            .None => fail StudioOscDecodeError.InvalidArgument,
+        }
+        return StudioOscCueKey.ArmIn { in_ms: delay }
+    }
+    fail StudioOscDecodeError.InvalidArgument
+}
+
+priv fn studio_osc_decode_cue_list(
+    address: str,
+    args: Vec<freemix.automation.OscArg>,
+) -> StudioOscAction fails { StudioOscDecodeError } {
+    let path = match studio_osc_prefix_rest(address, "/freemix/cue/list/") {
+        .Some(value) => value,
+        .None => fail StudioOscDecodeError.UnsupportedRoute,
+    }
+    let parts = std.text.split(path.clone(), "/")
+    let list: u32 = match studio_osc_positive_u32(match parts.get_cloned(0) {
+        .Some(v) => v,
+        .None => fail StudioOscDecodeError.UnsupportedRoute,
+    }) {
+        .Some(v) => v,
+        .None => fail StudioOscDecodeError.UnsupportedRoute,
+    }
+    let cue: Option<u32> = Option.None
+    let key_token: str = ""
+    if parts.len() == 2 {
+        key_token = match parts.get_cloned(1) { .Some(v) => v, .None => "" }
+    } else if parts.len() == 4 {
+        let middle = match parts.get_cloned(1) { .Some(v) => v, .None => "" }
+        if middle != "cue" { fail StudioOscDecodeError.UnsupportedRoute }
+        let cue_number = match studio_osc_positive_u32(match parts.get_cloned(2) {
+            .Some(v) => v,
+            .None => fail StudioOscDecodeError.UnsupportedRoute,
+        }) {
+            .Some(v) => v,
+            .None => fail StudioOscDecodeError.UnsupportedRoute,
+        }
+        cue = Option.Some(cue_number)
+        key_token = match parts.get_cloned(3) { .Some(v) => v, .None => "" }
+    } else {
+        fail StudioOscDecodeError.UnsupportedRoute
+    }
+    let key = match studio_osc_cue_key(key_token) {
+        .Some(value) => value,
+        .None => fail StudioOscDecodeError.UnsupportedRoute,
+    }
+    if key == StudioOscCueKey.Go {
+        if args.len() == 0 {
+            return studio_osc_make_cue(key, list, cue, Option.None)
+        }
+        if args.len() == 1 {
+            let selected = match studio_osc_selected(args, 0) {
+                .Some(v) => v,
+                .None => fail StudioOscDecodeError.InvalidArgument,
+            }
+            return studio_osc_make_cue(key, list, cue, Option.Some(selected))
+        }
+        fail StudioOscDecodeError.InvalidArgument
+    }
+    if key == StudioOscCueKey.Arm {
+        let first = studio_osc_arg_int(args.clone(), 0)
+        let delay: Option<u32> = match first {
+            .None => if args.len() == 0 { Option.None } else { fail StudioOscDecodeError.InvalidArgument }
+            .Some(value) => if value >= 1 && value.to_u64() <= STUDIO_MAX_CUE_ARM_MS.to_u64() { Option.Some(value.to_u32()) } else { fail StudioOscDecodeError.InvalidArgument },
+        }
+        let selected: Option<u32> = Option.None
+        if args.len() == 2 {
+            // A second `i` names the selected input, which requires a delay too.
+            match delay {
+                .Some(_) => (),
+                .None => fail StudioOscDecodeError.InvalidArgument,
+            }
+            selected = Option.Some(match studio_osc_selected(args, 1) {
+                .Some(v) => v,
+                .None => fail StudioOscDecodeError.InvalidArgument,
+            })
+        } else if args.len() > 2 {
+            fail StudioOscDecodeError.InvalidArgument
+        }
+        match delay {
+            .Some(in_ms) => return studio_osc_make_cue(StudioOscCueKey.ArmIn { in_ms }, list, cue, selected),
+            .None => return studio_osc_make_cue(StudioOscCueKey.Arm, list, cue, selected),
+        }
+    }
+    if cue is .Some(_) {
+        fail StudioOscDecodeError.UnsupportedRoute
+    }
+    if args.len() != 0 {
+        fail StudioOscDecodeError.InvalidArgument
+    }
+    studio_osc_make_cue(key, list, Option.None, Option.None)
+}
+
+priv fn studio_osc_make_cue(
+    key: StudioOscCueKey,
+    list: u32,
+    cue: Option<u32>,
+    selected: Option<u32>,
+) -> StudioOscAction {
+    match cue {
+        .Some(value) => StudioOscAction.CueAt { key, list, cue: value, selected }
+        .None => StudioOscAction.CueList { key, list, selected }
+    }
+}
+
+priv fn studio_osc_decode_page(address: str, args: Vec<freemix.automation.OscArg>) -> StudioOscAction fails { StudioOscDecodeError } {
+    if args.len() != 0 {
+        fail StudioOscDecodeError.InvalidArgument
+    }
+    let rest = match studio_osc_prefix_rest(address, "/freemix/page/") {
+        .Some(value) => value,
+        .None => fail StudioOscDecodeError.UnsupportedRoute,
+    }
+    let parts = std.text.split(rest.clone(), "/")
+    if parts.len() < 2 { fail StudioOscDecodeError.UnsupportedRoute }
+    let input = match studio_osc_positive_u32(match parts.get_cloned(0) {
+        .Some(v) => v,
+        .None => fail StudioOscDecodeError.UnsupportedRoute,
+    }) {
+        .Some(value) => value,
+        .None => fail StudioOscDecodeError.UnsupportedRoute,
+    }
+    let step = match parts.get_cloned(1) {
+        .Some(v) => v,
+        .None => fail StudioOscDecodeError.UnsupportedRoute,
+    }
+    let navigation: freemix.protocol.PagedNavigation = match step.clone() {
+        "next" => {
+            if parts.len() != 2 { fail StudioOscDecodeError.UnsupportedRoute }
+            freemix.protocol.PagedNavigation.Next
+        }
+        "previous" => {
+            if parts.len() != 2 { fail StudioOscDecodeError.UnsupportedRoute }
+            freemix.protocol.PagedNavigation.Previous
+        }
+        "first" => {
+            if parts.len() != 2 { fail StudioOscDecodeError.UnsupportedRoute }
+            freemix.protocol.PagedNavigation.First
+        }
+        "last" => {
+            if parts.len() != 2 { fail StudioOscDecodeError.UnsupportedRoute }
+            freemix.protocol.PagedNavigation.Last
+        }
+        "goto" => {
+            if parts.len() != 3 { fail StudioOscDecodeError.InvalidArgument }
+            let page_text = match parts.get_cloned(2) {
+                .Some(v) => v,
+                .None => fail StudioOscDecodeError.InvalidArgument,
+            }
+            let page = match studio_osc_parse_u32(page_text) {
+                .Some(value) if value < STUDIO_MAX_PAGED_PAGES => value,
+                _ => fail StudioOscDecodeError.InvalidArgument,
+            }
+            freemix.protocol.PagedNavigation.Goto(page)
+        }
+        _ => fail StudioOscDecodeError.InvalidArgument,
+    }
+    StudioOscAction.Page { input, navigation }
+}
+
+/// Decodes one OSC datagram through the automation OSC framing codec and
+/// the Studio route grammar (switcher, cue, manual transition, user shortcut,
+/// and paged navigation addresses).
+pub fn studio_decode_osc(bytes: [u8]) -> StudioOscAction fails { StudioOscDecodeError } {
+    let packet = try {
+        freemix.automation.decode_osc_packet(bytes, freemix.automation.OscLimits.standard())?
+    } catch {
+        _ => fail StudioOscDecodeError.Malformed,
+    }
+    let message = match packet {
+        .Message(value) => value,
+        .Bundle(_) => fail StudioOscDecodeError.UnsupportedRoute,
+    }
+    studio_decode_osc_message(message.address.clone(), message.args.clone())?
+}
+
+priv fn studio_decode_osc_message(
+    address: str,
+    args: Vec<freemix.automation.OscArg>,
+) -> StudioOscAction fails { StudioOscDecodeError } {
+    if address == "/freemix/switcher/manual/position" {
+        if args.len() != 1 { fail StudioOscDecodeError.InvalidArgument }
+        let raw = match studio_osc_arg_int(args, 0) {
+            .Some(value) => value,
+            .None => fail StudioOscDecodeError.InvalidArgument,
+        }
+        if raw < 0 || raw > 10_000 { fail StudioOscDecodeError.InvalidArgument }
+        return StudioOscAction.SetManualTransitionPosition { basis_points: raw.to_u16() }
+    }
+    if address == "/freemix/cue/arm" && (args.len() == 1 || args.len() == 2) {
+        let key = studio_osc_decode_arm_args(args.clone())?
+        let selected: Option<u32> = Option.None
+        if args.len() == 2 {
+            selected = Option.Some(match studio_osc_selected(args, 1) {
+                .Some(value) => value,
+                .None => fail StudioOscDecodeError.InvalidArgument,
+            })
+        }
+        return StudioOscAction.Cue { key, selected }
+    }
+    if std.text.starts_with(address.clone(), freemix.protocol.SHORTCUT_OSC_PREFIX) {
+        let name = address[freemix.protocol.SHORTCUT_OSC_PREFIX.len()..address.len()].clone()
+        if !freemix.protocol.shortcut_osc_is_valid(name.clone()) {
+            fail StudioOscDecodeError.UnsupportedRoute
+        }
+        let selected: Option<u32> = Option.None
+        let value_permille: Option<u16> = Option.None
+        if args.len() == 0 {
+            return StudioOscAction.User { name, selected, value_permille }
+        }
+        if args.len() == 1 {
+            match args.get_cloned(0) {
+                .Some(.Int(_)) => {
+                    selected = Option.Some(match studio_osc_selected(args.clone(), 0) {
+                        .Some(value) => value,
+                        .None => fail StudioOscDecodeError.InvalidArgument,
+                    })
+                }
+                .Some(.Float(position)) => {
+                    match studio_osc_unit_permille(position) {
+                        .Some(permille) => value_permille = Option.Some(permille)
+                        .None => fail StudioOscDecodeError.InvalidArgument,
+                    }
+                }
+                _ => fail StudioOscDecodeError.InvalidArgument,
+            }
+            return StudioOscAction.User { name, selected, value_permille }
+        }
+        if args.len() == 2 {
+            selected = Option.Some(match studio_osc_selected(args.clone(), 0) {
+                .Some(value) => value
+                .None => fail StudioOscDecodeError.InvalidArgument,
+            })
+            let position = match studio_osc_arg_float(args, 1) {
+                .Some(value) => value
+                .None => fail StudioOscDecodeError.InvalidArgument,
+            }
+            match studio_osc_unit_permille(position) {
+                .Some(permille) => value_permille = Option.Some(permille)
+                .None => fail StudioOscDecodeError.InvalidArgument,
+            }
+            return StudioOscAction.User { name, selected, value_permille }
+        }
+        fail StudioOscDecodeError.InvalidArgument
+    }
+    if std.text.starts_with(address.clone(), "/freemix/cue/list/") {
+        return studio_osc_decode_cue_list(address.clone(), args.clone())?
+    }
+    let selected: Option<u32> = Option.None
+    if address == "/freemix/cue/go" && args.len() == 1 {
+        selected = Option.Some(match studio_osc_selected(args.clone(), 0) {
+            .Some(value) => value
+            .None => fail StudioOscDecodeError.InvalidArgument,
+        })
+    } else if args.len() != 0 {
+        fail StudioOscDecodeError.InvalidArgument
+    }
+    if studio_osc_prefix_rest(address.clone(), "/freemix/switcher/manual/start/") is .Some(kind) {
+        let effect = match freemix.protocol.TransitionFavoriteEffect.from_token(kind.clone()) {
+            .Some(freemix.protocol.TransitionFavoriteEffect.Cut) => fail StudioOscDecodeError.UnsupportedRoute,
+            .None => fail StudioOscDecodeError.UnsupportedRoute,
+            .Some(value) => value,
+        }
+        return StudioOscAction.StartManualTransition { effect }
+    }
+    if studio_osc_prefix_rest(address.clone(), "/freemix/switcher/preview/") is .Some(input) {
+        if input.len() != 1 { fail StudioOscDecodeError.UnsupportedRoute }
+        let byte = std.text.byte(input.clone(), 0)
+        if byte < '1' || byte > '8' { fail StudioOscDecodeError.UnsupportedRoute }
+        return StudioOscAction.SelectPreview { number: byte - '0' }
+    }
+    if std.text.starts_with(address.clone(), "/freemix/page/") {
+        return studio_osc_decode_page(address.clone(), args.clone())?
+    }
+    match address {
+        "/freemix/switcher/cut" => StudioOscAction.Cut
+        "/freemix/switcher/fade" => StudioOscAction.Fade
+        "/freemix/switcher/alpha-fade" => StudioOscAction.AlphaFade
+        "/freemix/switcher/slide" => StudioOscAction.Slide
+        "/freemix/switcher/zoom" => StudioOscAction.Zoom
+        "/freemix/switcher/wipe" => StudioOscAction.Wipe
+        "/freemix/switcher/ftb/live" => StudioOscAction.FadeToBlack { active: false }
+        "/freemix/switcher/ftb/black" => StudioOscAction.FadeToBlack { active: true }
+        "/freemix/switcher/manual/commit" => StudioOscAction.CommitManualTransition
+        "/freemix/switcher/manual/cancel" => StudioOscAction.CancelManualTransition
+        "/freemix/cue/go" => StudioOscAction.Cue { key: StudioOscCueKey.Go, selected }
+        "/freemix/cue/previous" => StudioOscAction.Cue { key: StudioOscCueKey.Previous, selected: Option.None }
+        "/freemix/cue/next" => StudioOscAction.Cue { key: StudioOscCueKey.Next, selected: Option.None }
+        "/freemix/cue/stop" => StudioOscAction.Cue { key: StudioOscCueKey.Stop, selected: Option.None }
+        "/freemix/cue/reset" => StudioOscAction.Cue { key: StudioOscCueKey.Reset, selected: Option.None }
+        "/freemix/cue/arm" => StudioOscAction.Cue { key: StudioOscCueKey.Arm, selected: Option.None }
+        "/freemix/cue/disarm" => StudioOscAction.Cue { key: StudioOscCueKey.Disarm, selected: Option.None }
+        _ => fail StudioOscDecodeError.UnsupportedRoute,
+    }
+}
+
+/// Wraps a packet as the automation OSC trigger input.
+pub fn studio_osc_trigger_input(packet: freemix.automation.OscPacket, at_ms: u64) -> freemix.automation.TriggerInput {
+    freemix.automation.TriggerInput.Osc { packet: packet.clone(), at_ms }
+}
+
+/// Parses raw OSC bytes and wraps them as an automation `Osc` trigger input.
+pub fn studio_osc_trigger_input_from_bytes(bytes: [u8], at_ms: u64) -> freemix.automation.TriggerInput fails { StudioOscDecodeError } {
+    let packet = try {
+        freemix.automation.decode_osc_packet(bytes, freemix.automation.OscLimits.standard())?
+    } catch {
+        _ => fail StudioOscDecodeError.Malformed,
+    }
+    freemix.automation.TriggerInput.Osc { packet, at_ms }
+}
+
+/// Decoded control value of one OSC message for hardware input displays.
+@derive(Show)
+pub enum StudioOscValue {
+    Trigger { pressed: bool }
+    Int { value: i32 }
+    Float { value: f32 }
+    Steps { steps: i32 }
+}
+
+@derive(Show)
+pub struct StudioOscControl {
+    pub address: str
+    pub value: StudioOscValue
+}
+
+priv fn studio_osc_value_of(value: freemix.automation.ControlValue) -> Option<StudioOscValue> {
+    match value {
+        .Button { pressed, .. } => Option.Some(StudioOscValue.Trigger { pressed })
+        .Integer { value } => Option.Some(StudioOscValue.Int { value })
+        .Float { value } => Option.Some(StudioOscValue.Float { value })
+        .Delta { steps } => Option.Some(StudioOscValue.Steps { steps })
+        .Absolute { raw, .. } => Option.Some(StudioOscValue.Int { value: raw.to_i32() })
+    }
+}
+
+/// Flattens an OSC packet into bounded hardware control events using
+/// `freemix.automation.osc_control_events`.
+pub fn studio_osc_control_events(
+    packet: freemix.automation.OscPacket,
+    max_events: u64,
+) -> Vec<StudioOscControl> fails { StudioOscDecodeError } {
+    let events = try {
+        freemix.automation.osc_control_events(packet.clone())?
+    } catch {
+        _ => fail StudioOscDecodeError.InvalidArgument,
+    }
+    let out: Vec<StudioOscControl> = Vec.new()
+    if max_events == 0 { return out }
+    for i in 0..events.len() {
+        if out.len() >= max_events { break }
+        let event = match events.get_cloned(i) {
+            .Some(value) => value,
+            .None => break,
+        }
+        let address = match event.control.clone() {
+            .Osc { address } => address.clone(),
+            _ => continue,
+        }
+        match studio_osc_value_of(event.value.clone()) {
+            .Some(value) => out.push(StudioOscControl { address, value }),
+            .None => (),
+        }
+    }
+    out
+}
+
+/// Parses raw OSC bytes and flattens them into bounded hardware controls.
+pub fn studio_osc_controls_from_bytes(bytes: [u8], max_events: u64) -> Vec<StudioOscControl> fails { StudioOscDecodeError } {
+    let packet = try {
+        freemix.automation.decode_osc_packet(bytes, freemix.automation.OscLimits.standard())?
+    } catch {
+        _ => fail StudioOscDecodeError.Malformed,
+    }
+    studio_osc_control_events(packet, max_events)?
+}

@@ -1,0 +1,262 @@
+namespace freemix.studio
+
+/// Unified hardware input event produced by the Studio MIDI, OSC, and HID
+/// adapters without any operating-system device access.
+@derive(Show)
+pub enum StudioHardwareEvent {
+    Midi(StudioMidiHardwareEvent)
+    Osc { address: str, value: StudioOscValue }
+    HidButton { device: str, code: u16, pressed: bool }
+    HidJog { device: str, axis: u16, delta: i32 }
+    Shortcut { key: str, modifiers: freemix.automation.Modifiers, scope: str }
+}
+
+pub fn studio_hardware_events_from_midi(
+    mut reader: StudioMidiHardwareReader,
+    bytes: [u8],
+) -> Vec<StudioHardwareEvent> {
+    let out: Vec<StudioHardwareEvent> = Vec.new()
+    let decoded = reader.feed(bytes)
+    for item in move decoded {
+        out.push(StudioHardwareEvent.Midi(item))
+    }
+    out
+}
+
+pub fn studio_hardware_events_from_osc_controls(controls: Vec<StudioOscControl>) -> Vec<StudioHardwareEvent> {
+    let out: Vec<StudioHardwareEvent> = Vec.new()
+    let list = controls.clone()
+    for i in 0..list.len() {
+        match list.get_cloned(i) {
+            .Some(item) => out.push(StudioHardwareEvent.Osc { address: item.address.clone(), value: item.value.clone() }),
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn studio_hardware_events_from_osc_bytes(
+    bytes: [u8],
+    max_events: u64,
+) -> Vec<StudioHardwareEvent> fails { StudioOscDecodeError } {
+    let controls = studio_osc_controls_from_bytes(bytes, max_events)?
+    studio_hardware_events_from_osc_controls(controls)
+}
+
+pub fn studio_hardware_events_from_hid_buttons(inputs: Vec<StudioHidInput>) -> Vec<StudioHardwareEvent> {
+    let out: Vec<StudioHardwareEvent> = Vec.new()
+    let list = inputs.clone()
+    for i in 0..list.len() {
+        match list.get_cloned(i) {
+            .Some(input) => out.push(StudioHardwareEvent.HidButton {
+                device: input.trigger.device.clone()
+                code: input.trigger.code
+                pressed: input.pressed
+            }),
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn studio_hardware_event_from_hid_virtual(event: StudioHidVirtualEvent) -> Option<StudioHardwareEvent> {
+    match event {
+        .ShortcutChord { key, modifiers, scope } => Option.Some(StudioHardwareEvent.Shortcut { key: key.clone(), modifiers, scope: scope.clone() })
+        .JogDelta { device, axis, delta } => Option.Some(StudioHardwareEvent.HidJog { device: device.clone(), axis, delta })
+        .Button { input } => Option.Some(StudioHardwareEvent.HidButton {
+            device: input.trigger.device.clone()
+            code: input.trigger.code
+            pressed: input.pressed
+        }),
+    }
+}
+
+priv fn studio_midi_channel(channel: u8) -> Option<freemix.automation.MidiChannel> {
+    if channel < 1 || channel > 16 { return Option.None }
+    Option.Some(freemix.automation.MidiChannel { index: channel - 1 })
+}
+
+/// Maps one decoded Studio MIDI hardware event into an automation `Midi`
+/// trigger input.
+pub fn studio_midi_hardware_event_to_trigger(
+    event: StudioMidiHardwareEvent,
+    at_ms: u64,
+) -> Option<freemix.automation.TriggerInput> {
+    match event {
+        .Note { channel, note, velocity, pressed, .. } => {
+            let midi_channel = studio_midi_channel(channel)?
+            let message = if pressed {
+                freemix.automation.MidiMessage.NoteOn { channel: midi_channel, note, velocity }
+            } else {
+                freemix.automation.MidiMessage.NoteOff { channel: midi_channel, note, velocity }
+            }
+            Option.Some(freemix.automation.TriggerInput.Midi { message, at_ms })
+        }
+        .Control { channel, controller, value, .. } => {
+            let midi_channel = studio_midi_channel(channel)?
+            Option.Some(freemix.automation.TriggerInput.Midi {
+                message: freemix.automation.MidiMessage.ControlChange {
+                    channel: midi_channel
+                    controller
+                    value
+                }
+                at_ms
+            })
+        }
+        .Control14 { channel, controller, value, .. } => {
+            let midi_channel = studio_midi_channel(channel)?
+            let msb = (value >> 7).to_u8()
+            Option.Some(freemix.automation.TriggerInput.Midi {
+                message: freemix.automation.MidiMessage.ControlChange {
+                    channel: midi_channel
+                    controller
+                    value: msb
+                }
+                at_ms
+            })
+        }
+        .Program { channel, program, .. } => {
+            let midi_channel = studio_midi_channel(channel)?
+            Option.Some(freemix.automation.TriggerInput.Midi {
+                message: freemix.automation.MidiMessage.ProgramChange { channel: midi_channel, program }
+                at_ms
+            })
+        }
+        .PitchBend { channel, value, .. } => {
+            let midi_channel = studio_midi_channel(channel)?
+            Option.Some(freemix.automation.TriggerInput.Midi {
+                message: freemix.automation.MidiMessage.PitchBend { channel: midi_channel, value }
+                at_ms
+            })
+        }
+        .Pressure { channel, value, .. } => {
+            let midi_channel = studio_midi_channel(channel)?
+            Option.Some(freemix.automation.TriggerInput.Midi {
+                message: freemix.automation.MidiMessage.ChannelPressure { channel: midi_channel, pressure: value }
+                at_ms
+            })
+        }
+    }
+}
+
+pub fn studio_shortcut_trigger_input(
+    key: str,
+    modifiers: freemix.automation.Modifiers,
+    scope: str,
+    at_ms: u64,
+) -> freemix.automation.TriggerInput {
+    freemix.automation.TriggerInput.Shortcut { key: key.clone(), modifiers, scope: scope.clone(), at_ms }
+}
+
+/// Maps a unified hardware event into an automation trigger input when the
+/// event kind has one (MIDI messages and virtual shortcut chords).
+pub fn studio_hardware_event_to_trigger_input(
+    event: StudioHardwareEvent,
+    at_ms: u64,
+) -> Option<freemix.automation.TriggerInput> {
+    match event {
+        .Midi(midi) => studio_midi_hardware_event_to_trigger(midi, at_ms)
+        .Shortcut { key, modifiers, scope } => Option.Some(studio_shortcut_trigger_input(key, modifiers, scope, at_ms))
+        .Osc { .. } | .HidButton { .. } | .HidJog { .. } => Option.None,
+    }
+}
+
+/// Maps an event list to automation trigger inputs, dropping non-trigger
+/// hardware kinds.
+pub fn studio_hardware_trigger_inputs(
+    events: Vec<StudioHardwareEvent>,
+    at_ms: u64,
+) -> Vec<freemix.automation.TriggerInput> {
+    let out: Vec<freemix.automation.TriggerInput> = Vec.new()
+    let list = events.clone()
+    for i in 0..list.len() {
+        let event = match list.get_cloned(i) {
+            .Some(value) => value,
+            .None => break,
+        }
+        match studio_hardware_event_to_trigger_input(event, at_ms) {
+            .Some(input) => out.push(input),
+            .None => (),
+        }
+    }
+    out
+}
+
+/// Maps one hardware event into the raw `ControlEvent` shape consumed by
+/// `freemix.automation.ControlMap`.
+pub fn studio_hardware_event_to_control_event(
+    event: StudioHardwareEvent,
+) -> Option<freemix.automation.ControlEvent> {
+    match event.clone() {
+        .Midi(.Note { channel, note, velocity, pressed, .. }) => {
+            let midi_channel = studio_midi_channel(channel)?
+            Option.Some(freemix.automation.ControlEvent {
+                control: freemix.automation.ControlId.MidiNote { channel: midi_channel, note }
+                value: freemix.automation.ControlValue.Button { pressed, velocity }
+            })
+        }
+        .Midi(.Control { channel, controller, value, .. }) => {
+            let midi_channel = studio_midi_channel(channel)?
+            Option.Some(freemix.automation.ControlEvent {
+                control: freemix.automation.ControlId.MidiCc { channel: midi_channel, controller }
+                value: freemix.automation.ControlValue.Absolute { raw: value.to_u16(), max: 127 }
+            })
+        }
+        .Midi(.Control14 { channel, controller, value, .. }) => {
+            let midi_channel = studio_midi_channel(channel)?
+            Option.Some(freemix.automation.ControlEvent {
+                control: freemix.automation.ControlId.MidiCc14 { channel: midi_channel, controller }
+                value: freemix.automation.ControlValue.Absolute { raw: value, max: 16_383 }
+            })
+        }
+        .Midi(.Program { channel, program, .. }) => {
+            let midi_channel = studio_midi_channel(channel)?
+            Option.Some(freemix.automation.ControlEvent {
+                control: freemix.automation.ControlId.MidiProgram { channel: midi_channel, program }
+                value: freemix.automation.ControlValue.Button { pressed: true, velocity: 127 }
+            })
+        }
+        .Midi(.PitchBend { channel, value, .. }) => {
+            let midi_channel = studio_midi_channel(channel)?
+            Option.Some(freemix.automation.ControlEvent {
+                control: freemix.automation.ControlId.MidiPitchBend { channel: midi_channel }
+                value: freemix.automation.ControlValue.Absolute { raw: value, max: freemix.automation.MIDI_14BIT_MAX }
+            })
+        }
+        .Midi(.Pressure { channel, value, .. }) => {
+            let midi_channel = studio_midi_channel(channel)?
+            Option.Some(freemix.automation.ControlEvent {
+                control: freemix.automation.ControlId.MidiChannelPressure { channel: midi_channel }
+                value: freemix.automation.ControlValue.Absolute { raw: value.to_u16(), max: 127 }
+            })
+        }
+        .Osc { address, value } => {
+            let control_value: freemix.automation.ControlValue = match value {
+                .Trigger { pressed } => freemix.automation.ControlValue.Button {
+                    pressed
+                    velocity: if pressed { 127 } else { 0 }
+                }
+                .Int { value } => freemix.automation.ControlValue.Integer { value }
+                .Float { value } => freemix.automation.ControlValue.Float { value }
+                .Steps { steps } => freemix.automation.ControlValue.Delta { steps }
+            }
+            Option.Some(freemix.automation.ControlEvent {
+                control: freemix.automation.ControlId.Osc { address }
+                value: control_value
+            })
+        }
+        .HidButton { device: _, code, pressed } => {
+            Option.Some(freemix.automation.ControlEvent {
+                control: freemix.automation.ControlId.Hid { usage_page: 7, usage: code }
+                value: freemix.automation.ControlValue.Button { pressed, velocity: if pressed { 127 } else { 0 } }
+            })
+        }
+        .HidJog { device: _, axis, delta } => {
+            Option.Some(freemix.automation.ControlEvent {
+                control: freemix.automation.ControlId.Hid { usage_page: 1, usage: axis }
+                value: freemix.automation.ControlValue.Delta { steps: delta }
+            })
+        }
+        .Shortcut { .. } => Option.None,
+    }
+}

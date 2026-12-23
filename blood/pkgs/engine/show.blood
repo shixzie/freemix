@@ -1,0 +1,388 @@
+namespace freemix.engine
+
+// ---------------------------------------------------------------------------
+// ShowState lookup helpers. All pure; inputs are ordered vectors, never maps.
+// ---------------------------------------------------------------------------
+
+pub fn ShowState.input_index(show: ShowState, input: freemix.types.InputId) -> Option<u64> {
+    let i = 0
+    while i < show.inputs.len() {
+        if show.inputs[i].id == input { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn ShowState.has_input(show: ShowState, input: freemix.types.InputId) -> bool {
+    show.input_index(input) is .Some(_)
+}
+
+pub fn ShowState.input_by_id(show: ShowState, input: freemix.types.InputId) -> Option<ShowInput> {
+    match show.input_index(input) {
+        .Some(i) => .Some(show.inputs[i].clone()),
+        .None => .None,
+    }
+}
+
+pub fn ShowState.input_number(show: ShowState, input: freemix.types.InputId) -> u32 {
+    match show.input_index(input) {
+        .Some(i) => (i + 1).to_u32(),
+        .None => 0u32,
+    }
+}
+
+pub fn ShowState.input_by_number(show: ShowState, number: u32) -> Option<freemix.types.InputId> {
+    if number == 0 { return .None }
+    let index = (number - 1).to_u64()
+    if index < show.inputs.len() { .Some(show.inputs[index].id) } else { .None }
+}
+
+pub fn ShowState.input_by_name(show: ShowState, name: str) -> Option<freemix.types.InputId> {
+    for input in show.inputs {
+        if input.name == name { return .Some(input.id) }
+    }
+    .None
+}
+
+pub fn ShowState.title_index(show: ShowState, input: freemix.types.InputId) -> Option<u64> {
+    let i = 0
+    while i < show.titles.len() {
+        if show.titles[i].input == input { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn ShowState.title_by_input(show: ShowState, input: freemix.types.InputId) -> Option<ShowTitle> {
+    match show.title_index(input) {
+        .Some(i) => .Some(show.titles[i].clone()),
+        .None => .None,
+    }
+}
+
+pub fn ShowState.media_index(show: ShowState, input: freemix.types.InputId) -> Option<u64> {
+    let i = 0
+    while i < show.media.len() {
+        if show.media[i].input == input { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn ShowState.media_by_input(show: ShowState, input: freemix.types.InputId) -> Option<ShowMedia> {
+    match show.media_index(input) {
+        .Some(i) => .Some(show.media[i].clone()),
+        .None => .None,
+    }
+}
+
+pub fn ShowState.bus_index(show: ShowState, bus: freemix.types.BusId) -> Option<u64> {
+    let i = 0
+    while i < show.buses.len() {
+        if show.buses[i].bus == bus { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn ShowState.scene_index(show: ShowState, scene: freemix.types.SceneId) -> Option<u64> {
+    let i = 0
+    while i < show.scenes.len() {
+        if show.scenes[i].id == scene { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn ShowState.scene_by_id(show: ShowState, scene: freemix.types.SceneId) -> Option<freemix.model.Scene> {
+    match show.scene_index(scene) {
+        .Some(i) => .Some(show.scenes[i].clone()),
+        .None => .None,
+    }
+}
+
+pub fn ShowState.scene_input(show: ShowState, scene: freemix.types.SceneId) -> Option<freemix.types.InputId> {
+    for input in show.inputs {
+        match input.source {
+            .Scene { scene: target } => if target == scene { return .Some(input.id) },
+            _ => {}
+        }
+    }
+    .None
+}
+
+pub fn ShowState.cue_list_index(show: ShowState, list: u64) -> Option<u64> {
+    let i = 0
+    while i < show.cues.len() {
+        if show.cues[i].list == list { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn ShowState.script_index(show: ShowState, script: u64) -> Option<u64> {
+    let i = 0
+    while i < show.scripts.len() {
+        if show.scripts[i].script == script { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn ShowState.shortcut_index(show: ShowState, shortcut: u64) -> Option<u64> {
+    let i = 0
+    while i < show.shortcuts.len() {
+        if show.shortcuts[i].id == shortcut { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn ShowState.script_run_index(show: ShowState, run: u64) -> Option<u64> {
+    let i = 0
+    while i < show.script_runs.len() {
+        if show.script_runs[i].run == run { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn ShowState.clock_index(show: ShowState, name: str) -> Option<u64> {
+    let i = 0
+    while i < show.clocks.len() {
+        if show.clocks[i].name == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn ShowState.current_program(show: ShowState) -> Option<freemix.types.InputId> {
+    match show.switcher.mix(1) {
+        .Some(mix) => match mix.program {
+            .Input(id) => .Some(id),
+            .Mix(_) => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn ShowState.current_preview(show: ShowState) -> Option<freemix.types.InputId> {
+    match show.switcher.mix(1) {
+        .Some(mix) => match mix.preview {
+            .Some(.Input(id)) => .Some(id),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Finds the overlay channel currently showing `input`, if any.
+pub fn ShowState.overlay_channel_of(show: ShowState, input: freemix.types.InputId) -> Option<u8> {
+    let i = 0
+    while i < show.switcher.overlays.len() {
+        let ch = show.switcher.overlays[i].clone()
+        if ch.active {
+            match ch.source {
+                .Some(source) => if source == input { return .Some((i + 1).to_u8()) },
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// First overlay channel (1..=8) not showing anything, or channel 1.
+pub fn ShowState.free_overlay_channel(show: ShowState) -> u8 {
+    let i = 0
+    while i < show.switcher.overlays.len() {
+        if !show.switcher.overlays[i].active {
+            return (i + 1).to_u8()
+        }
+        i += 1
+    }
+    1u8
+}
+
+pub fn ShowState.frame_ms(show: ShowState) -> u64 {
+    let num = show.frame_rate.num
+    let den = show.frame_rate.den
+    if num == 0 { return 33 }
+    let ms = den * 1_000 / num
+    if ms == 0 { 1 } else { ms }
+}
+
+/// Converts milliseconds to whole output frames, rounded up, at least one.
+pub fn ShowState.frames_for_ms(show: ShowState, ms: u64) -> u32 {
+    let frame_ms = show.frame_ms()
+    let frames = (ms + frame_ms - 1) / frame_ms
+    if frames < 1 { 1u32 } else if frames > MAX_TRANSITION_FRAMES.to_u64() { MAX_TRANSITION_FRAMES } else { frames.to_u32() }
+}
+
+// ---------------------------------------------------------------------------
+// Project bridge (schema 118). Validation happens before any state change.
+// ---------------------------------------------------------------------------
+
+fn engine_strip_from_model(state: freemix.model.InputAudioStripState) -> EngineStrip {
+    let sends: Vec<EngineStripSend> = []
+    for send in state.sends.aux {
+        sends.push(EngineStripSend {
+            enabled: send.enabled
+            level_millidb: send.level_millidb
+            pre_fader: match send.tap {
+                .PreFader => true
+                .PostFader => false
+            }
+        })
+    }
+    EngineStrip {
+        gain_millidb: state.gain
+        balance_bp: state.balance
+        pan_bp: state.pan
+        delay_samples: state.delay_samples
+        muted: state.muted
+        soloed: state.soloed
+        follow_video: state.follow_video
+        master_send: state.sends.master
+        aux_sends: sends
+        dsp: EngineStripDsp.default()
+    }
+}
+
+fn source_from_kind(kind: freemix.model.InputKind) -> EngineInputSource {
+    match kind {
+        .Media { asset_uri, .. } => EngineInputSource.Media { asset_uri: asset_uri.clone() }
+        .Device { stable_key, .. } => EngineInputSource.Device { stable_key: stable_key.clone() }
+        .NetworkStream { config } => EngineInputSource.Network { url: config.url.clone() }
+        .Scene { scene_id, .. } => EngineInputSource.Scene { scene: scene_id }
+        .Title { .. } => EngineInputSource.Title
+        .Replay => EngineInputSource.Replay
+        .Simulated { .. } => EngineInputSource.Bars
+        .Color => EngineInputSource.Color { r: 128, g: 128, b: 128, a: 255 }
+        _ => EngineInputSource.Bars
+    }
+}
+
+/// Builds a ShowState from a persisted project. History starts empty; runtime
+/// collections start clean.
+pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineLoadError } {
+    let report = freemix.model.validate_project(project.clone())
+    if report.errors.len() > 0 {
+        fail EngineLoadError.InvalidProject { errors: report.errors.len() }
+    }
+    if project.inputs.len() > MAX_SHOW_INPUTS {
+        fail EngineLoadError.TooManyInputs
+    }
+    if project.inputs.len() < 2 {
+        fail EngineLoadError.TooFewInputs
+    }
+    let ids: Vec<freemix.types.InputId> = []
+    let inputs: Vec<ShowInput> = []
+    for model_input in project.inputs {
+        ids.push(model_input.id)
+        let strip: EngineStrip = EngineStrip.default()
+        for candidate in project.input_audio_strips {
+            if candidate.input == model_input.id {
+                strip = engine_strip_from_model(candidate.state.clone())
+            }
+        }
+        let lifecycle: freemix.model.InputLifecycle = freemix.model.InputLifecycle {}
+        for entry in project.input_lifecycle {
+            if entry.input == model_input.id {
+                lifecycle = entry.lifecycle.clone()
+            }
+        }
+        let locked = false
+        for locked_id in project.locked_inputs {
+            if locked_id == model_input.id { locked = true }
+        }
+        let delay: u32 = 0
+        for entry in project.input_video_delays {
+            if entry.input == model_input.id { delay = entry.frames }
+        }
+        inputs.push(ShowInput {
+            id: model_input.id
+            name: model_input.name.clone()
+            source: source_from_kind(model_input.kind.clone())
+            lifecycle
+            strip
+            video_delay_frames: delay
+            frozen: false
+            locked
+        })
+    }
+    let program = match project.main_mix {
+        .Some(mix) => if mix.desired_program != mix.desired_preview && project_has_input(project, mix.desired_program) && project_has_input(project, mix.desired_preview) {
+            mix.desired_program
+        } else {
+            ids[0]
+        },
+        .None => ids[0],
+    }
+    let preview = match project.main_mix {
+        .Some(mix) => if mix.desired_program != mix.desired_preview && project_has_input(project, mix.desired_program) && project_has_input(project, mix.desired_preview) {
+            mix.desired_preview
+        } else if ids[1] == program { ids[2 % ids.len()] } else { ids[1] },
+        .None => if ids[1] == program { ids[2 % ids.len()] } else { ids[1] },
+    }
+    let switcher = try {
+        freemix.switcher.SwitcherState.new(ids.clone(), program, preview)?
+    } catch {
+        _ => fail EngineLoadError.SwitcherRefused { token: "refusal" }
+    }
+    let buses: Vec<ShowBus> = []
+    let bus_ids = project.bus_ids()
+    for bus in bus_ids {
+        buses.push(ShowBus { bus, name: "Bus ${bus.value}", gain_millidb: 0, muted: false })
+    }
+    if buses.len() == 0 {
+        buses.push(ShowBus { bus: freemix.switcher.bus(1), name: "Master", gain_millidb: 0, muted: false })
+    }
+    let scripts: Vec<ShowScript> = []
+    for script in project.scripts {
+        scripts.push(ShowScript { script: script.id, name: script.name.clone(), source: script.source.clone() })
+    }
+    let scene_flatten: Vec<freemix.model.SceneFlattenEntry> = []
+    for entry in project.scene_flatten {
+        scene_flatten.push(entry)
+    }
+    ShowState {
+        name: project.name.clone()
+        frame_rate: project.settings.frame_rate
+        inputs
+        categories: project.input_categories.clone()
+        switcher
+        buses
+        master_gain_millidb: 0
+        master_muted: false
+        scenes: project.scenes.clone()
+        scene_flatten
+        grading: project.grading.clone()
+        titles: []
+        media: []
+        playlist: project.playlist.clone()
+        cues: []
+        scripts
+        script_runs: []
+        shortcuts: project.shortcuts.clone()
+        replay: ShowReplay.default()
+        clocks: []
+        recording_desired: project.recording_desired.clone()
+        project_locked: project.locked
+        history: ShowHistory.empty()
+        current_frame: 0
+        next_run: 1
+        next_title_id: 1
+        next_grade_id: 1
+        next_lut_id: 1
+        next_edit: 1
+        action_budget_used: 0
+    }
+}
+
+fn project_has_input(project: freemix.model.Project, id: freemix.types.InputId) -> bool {
+    for input in project.inputs {
+        if input.id == id { return true }
+    }
+    false
+}

@@ -1,0 +1,779 @@
+namespace freemix.integration
+
+priv fn ci_operator_entry() -> freemix.server.RoleTokenEntry {
+    freemix.server.RoleTokenEntry.new(
+        "operator-token".clone(),
+        7,
+        freemix.protocol.Role.Operator,
+    )
+}
+
+priv fn ci_journal_line_count(root: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(freemix.persistence.journal_path(root))?
+    let lines: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            lines += 1
+        }
+    }
+    lines
+}
+
+test "control stack: full bootstrap reaches ClientSession Ready with matching authority snapshot" {
+    provide {
+        std.sys.MemFs,
+        freemix.persistence.ProjectPersistence.Disk,
+        freemix.auth.AuthGate.Memory,
+        freemix.client.ClientTransport.Memory,
+    } {
+        freemix.client.reset_transport()
+        let root = "ci-ready.freemix".clone()
+        let config = freemix.control.ControlConfig.demo().with_bundle(root.clone())
+        let seed = freemix.control.ControlCore.demo(config.clone())
+        let saved = freemix.control.save_control_project(mut seed)?
+        assert saved == 0
+        let core = integration_ready_core(integration_server_config())?
+        provide {
+            freemix.ingress.Authority.ControlLive(config.clone()),
+            freemix.server.RolePolicy.Fixed(ci_operator_entry()),
+            freemix.server.SessionServer.MemoryWith(core),
+        } {
+            let admission = freemix.server.SessionServer.connect("operator-token".clone(), 0)?
+            assert admission.state == freemix.server.SessionState.Handshaking
+            let session = freemix.client.ClientSession.new(
+                ci_client_config(freemix.protocol.Role.Operator, "ci-ready-client".clone()),
+            )?
+            freemix.client.client_connect(mut session, "wire://control", 0)?
+            let reports = pump_client_lines_to_service(admission.session_id, 0)
+            assert reports.len() == 1
+            match reports.get_cloned(0) {
+                .Some(report) => {
+                    assert report.outcome == freemix.server.SubmitOutcome.Handled
+                    assert report.authority_invoked
+                    assert report.state == freemix.server.SessionState.Active
+                }
+                .None => assert false,
+            }
+            let drained = pump_server_to_client_service(mut session, admission.session_id, 1)?
+            assert drained.frame_count() == 2
+            assert drained.intakes.len() == 2
+            match drained.intakes.get_cloned(0) {
+                .Some(value) => assert value == freemix.client.Intake.Handshake,
+                .None => assert false,
+            }
+            match drained.intakes.get_cloned(1) {
+                .Some(value) => assert value == freemix.client.Intake.SnapshotApplied,
+                .None => assert false,
+            }
+            assert session.state == freemix.client.ConnectionState.Ready
+            let server_snapshot = freemix.ingress.Authority.snapshot()?
+            assert ci_snapshot_valid(server_snapshot.clone())
+            assert server_snapshot.revision == 0
+            assert session.replica.revision == server_snapshot.revision
+            match session.replica.snapshot.clone() {
+                .Some(snap) => {
+                    assert snap.revision == server_snapshot.revision
+                    assert snap.show_name == server_snapshot.show_name
+                    assert snap.desired_program == server_snapshot.desired_program
+                    assert snap.desired_preview == server_snapshot.desired_preview
+                    assert snap.inputs.len() == server_snapshot.inputs.len()
+                }
+                .None => assert false,
+            }
+            match session.session.clone() {
+                .Some(active) => {
+                    assert active.granted_role == freemix.protocol.Role.Operator
+                    assert active.server.engine_id == server_snapshot.engine.engine_id
+                    assert active.server.state_epoch == server_snapshot.engine.state_epoch
+                    assert active.server.log_id == server_snapshot.engine.log_id
+                }
+                .None => assert false,
+            }
+            match freemix.server.SessionServer.session_info(admission.session_id) {
+                .Some(info) => {
+                    assert info.state == freemix.server.SessionState.Active
+                    assert info.principal_id == 7
+                    assert info.role == Option.Some(freemix.protocol.Role.Operator)
+                    assert info.current_revision == server_snapshot.revision
+                }
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "control stack: switching persists journal records and reconciles both receipts" {
+    provide {
+        std.sys.MemFs,
+        freemix.persistence.ProjectPersistence.Disk,
+        freemix.auth.AuthGate.Memory,
+        freemix.client.ClientTransport.Memory,
+    } {
+        freemix.client.reset_transport()
+        let root = "ci-switch.freemix".clone()
+        let config = freemix.control.ControlConfig.demo().with_bundle(root.clone())
+        let seed = freemix.control.ControlCore.demo(config.clone())
+        let saved = freemix.control.save_control_project(mut seed)?
+        assert saved == 0
+        let core = integration_ready_core(integration_server_config())?
+        provide {
+            freemix.ingress.Authority.ControlLive(config.clone()),
+            freemix.server.RolePolicy.Fixed(ci_operator_entry()),
+            freemix.server.SessionServer.MemoryWith(core),
+        } {
+            let admission = freemix.server.SessionServer.connect("operator-token".clone(), 0)?
+            let session = freemix.client.ClientSession.new(
+                ci_client_config(freemix.protocol.Role.Operator, "ci-switch-client".clone()),
+            )?
+            freemix.client.client_connect(mut session, "wire://control", 0)?
+            let reports = pump_client_lines_to_service(admission.session_id, 0)
+            assert reports.len() == 1
+            let drained = pump_server_to_client_service(mut session, admission.session_id, 1)?
+            assert drained.frame_count() == 2
+            assert session.state == freemix.client.ConnectionState.Ready
+            assert session.replica.revision == 0
+            assert freemix.ingress.Authority.snapshot()?.revision == 0
+
+            let preview_command = session.queue_command(
+                freemix.protocol.CommandPayload.SelectPreview { input: ci_input(4) },
+                Option.None,
+                Option.None,
+                10,
+            )?
+            let cut_command = session.queue_command(
+                freemix.protocol.CommandPayload.Cut,
+                Option.None,
+                Option.None,
+                10,
+            )?
+            assert session.pending_count() == 2
+            assert session.replica.effective_desired_preview() == Option.Some(ci_input(4))
+            assert freemix.client.client_flush(mut session, 10)? == 2
+            let command_reports = pump_client_lines_to_service(admission.session_id, 10)
+            assert command_reports.len() == 2
+            for i in 0..command_reports.len() {
+                match command_reports.get_cloned(i) {
+                    .Some(report) => {
+                        assert report.outcome == freemix.server.SubmitOutcome.Handled
+                        assert report.authority_invoked
+                        assert report.state == freemix.server.SessionState.Active
+                    }
+                    .None => assert false,
+                }
+            }
+            let switch_drain = pump_server_to_client_service(mut session, admission.session_id, 11)?
+            assert switch_drain.frame_count() == 2
+            assert switch_drain.received_results().len() == 2
+            assert session.pending_count() == 0
+            assert session.command_record(preview_command.id.clone()) is .Some(_)
+            assert session.command_record(cut_command.id.clone()) is .Some(_)
+            match ci_completed_result(session, preview_command.id.clone()) {
+                .Some(result) => match result {
+                    .Accepted { id, revision, .. } => {
+                        assert id == preview_command.id
+                        assert revision == 1
+                    }
+                    _ => assert false,
+                },
+                .None => assert false,
+            }
+            match ci_completed_result(session, cut_command.id.clone()) {
+                .Some(result) => match result {
+                    .Accepted { id, revision, .. } => {
+                        assert id == cut_command.id
+                        assert revision == 2
+                    }
+                    _ => assert false,
+                },
+                .None => assert false,
+            }
+
+            let snapshot = freemix.ingress.Authority.snapshot()?
+            assert ci_snapshot_valid(snapshot.clone())
+            assert snapshot.revision == 2
+            assert snapshot.desired_program == ci_input(4)
+            assert snapshot.desired_preview != snapshot.desired_program
+
+            let queued = ci_broadcast_durable_batches(admission.session_id, 0, 8, 12)?
+            assert queued == 2
+            let batch_drain = pump_server_to_client_service(mut session, admission.session_id, 12)?
+            assert batch_drain.frame_count() == 2
+            assert batch_drain.intakes.len() == 2
+            match batch_drain.intakes.get_cloned(0) {
+                .Some(value) => assert value == freemix.client.Intake.BatchApplied,
+                .None => assert false,
+            }
+            match batch_drain.intakes.get_cloned(1) {
+                .Some(value) => assert value == freemix.client.Intake.BatchApplied,
+                .None => assert false,
+            }
+            assert session.replica.revision == 2
+            assert session.replica.durable_batches_applied == 2
+
+            let scan = freemix.persistence.scan_journal(root.clone())?
+            assert scan.records.len() == 2
+            assert scan.head_sequence == 2
+            assert scan.head_revision == 2
+            assert scan.receipts.len() == 2
+            match scan.records.get_cloned(0) {
+                .Some(record) => {
+                    assert record.command_id == preview_command.id
+                    assert record.idempotency_key == preview_command.idempotency_key
+                    assert record.revision == 1
+                }
+                .None => assert false,
+            }
+            match scan.records.get_cloned(1) {
+                .Some(record) => {
+                    assert record.command_id == cut_command.id
+                    assert record.idempotency_key == cut_command.idempotency_key
+                    assert record.revision == 2
+                }
+                .None => assert false,
+            }
+            assert ci_journal_line_count(root.clone())? == 3
+        }
+    }
+}
+
+test "control stack: viewer Cut is rejected forbidden while operator Cut is accepted" {
+    provide {
+        std.sys.MemFs,
+        freemix.persistence.ProjectPersistence.Disk,
+        freemix.auth.AuthGate.Memory,
+        freemix.client.ClientTransport.Memory,
+    } {
+        freemix.client.reset_transport()
+        let config = freemix.control.ControlConfig.demo()
+        let core = integration_ready_core(integration_server_config())?
+        provide {
+            freemix.ingress.Authority.ControlLive(config),
+            freemix.server.RolePolicy.Table(ci_role_table()),
+            freemix.server.SessionServer.MemoryWith(core),
+        } {
+            let viewer_admission = freemix.server.SessionServer.connect("viewer-token".clone(), 0)?
+            let viewer = freemix.client.ClientSession.new(
+                ci_client_config(freemix.protocol.Role.Viewer, "ci-viewer".clone()),
+            )?
+            freemix.client.client_connect(mut viewer, "wire://control", 0)?
+            let viewer_reports = pump_client_lines_to_service(viewer_admission.session_id, 0)
+            assert viewer_reports.len() == 1
+            let viewer_ready = pump_server_to_client_service(mut viewer, viewer_admission.session_id, 1)?
+            assert viewer_ready.frame_count() == 2
+            assert viewer.state == freemix.client.ConnectionState.Ready
+            match viewer.session.clone() {
+                .Some(active) => assert active.granted_role == freemix.protocol.Role.Viewer,
+                .None => assert false,
+            }
+            match freemix.server.SessionServer.session_info(viewer_admission.session_id) {
+                .Some(info) => {
+                    assert info.principal_id == 11
+                    assert info.role == Option.Some(freemix.protocol.Role.Viewer)
+                    assert info.current_revision == 0
+                }
+                .None => assert false,
+            }
+
+            let viewer_cut = viewer.queue_command(
+                freemix.protocol.CommandPayload.Cut,
+                Option.None,
+                Option.None,
+                5,
+            )?
+            assert freemix.client.client_flush(mut viewer, 5)? == 1
+            let forbidden_reports = pump_client_lines_to_service(viewer_admission.session_id, 5)
+            assert forbidden_reports.len() == 1
+            match forbidden_reports.get_cloned(0) {
+                .Some(report) => {
+                    assert report.outcome == freemix.server.SubmitOutcome.Handled
+                    assert report.authority_invoked
+                    assert report.state == freemix.server.SessionState.Active
+                }
+                .None => assert false,
+            }
+            let forbidden_drain = pump_server_to_client_service(mut viewer, viewer_admission.session_id, 6)?
+            assert forbidden_drain.frame_count() == 1
+            assert forbidden_drain.received_results().len() == 1
+            match ci_completed_result(viewer, viewer_cut.id.clone()) {
+                .Some(result) => match result.clone() {
+                    .Rejected { id, code, fields, current_revision, retryable, reason, .. } => {
+                        assert id == viewer_cut.id
+                        assert code == "forbidden"
+                        assert fields.len() == 1
+                        assert current_revision == 0
+                        assert !retryable
+                        assert reason == Option.Some(freemix.protocol.RefusalCode.PermissionDenied)
+                    }
+                    _ => assert false,
+                },
+                .None => assert false,
+            }
+            assert viewer.pending_count() == 0
+            assert viewer.state == freemix.client.ConnectionState.Ready
+            assert viewer.replica.revision == 0
+            assert freemix.ingress.Authority.snapshot()?.revision == 0
+            assert freemix.server.SessionServer.session_info(viewer_admission.session_id).is_some()
+
+            let operator_admission = freemix.server.SessionServer.connect("operator-token".clone(), 10)?
+            let operator = freemix.client.ClientSession.new(
+                ci_client_config(freemix.protocol.Role.Operator, "ci-operator".clone()),
+            )?
+            freemix.client.client_connect(mut operator, "wire://control", 10)?
+            let operator_reports = pump_client_lines_to_service(operator_admission.session_id, 10)
+            assert operator_reports.len() == 1
+            let operator_ready = pump_server_to_client_service(mut operator, operator_admission.session_id, 11)?
+            assert operator_ready.frame_count() == 2
+            assert operator.state == freemix.client.ConnectionState.Ready
+            match operator.session.clone() {
+                .Some(active) => assert active.granted_role == freemix.protocol.Role.Operator,
+                .None => assert false,
+            }
+            let operator_cut = operator.queue_command(
+                freemix.protocol.CommandPayload.Cut,
+                Option.None,
+                Option.None,
+                15,
+            )?
+            assert freemix.client.client_flush(mut operator, 15)? == 1
+            let accepted_reports = pump_client_lines_to_service(operator_admission.session_id, 15)
+            assert accepted_reports.len() == 1
+            let accepted_drain = pump_server_to_client_service(mut operator, operator_admission.session_id, 16)?
+            assert accepted_drain.frame_count() == 1
+            assert accepted_drain.received_results().len() == 1
+            match ci_completed_result(operator, operator_cut.id.clone()) {
+                .Some(result) => match result {
+                    .Accepted { id, revision, .. } => {
+                        assert id == operator_cut.id
+                        assert revision == 1
+                    }
+                    _ => assert false,
+                },
+                .None => assert false,
+            }
+            assert operator.pending_count() == 0
+            assert freemix.ingress.Authority.snapshot()?.revision == 1
+            match freemix.server.SessionServer.session_info(viewer_admission.session_id) {
+                .Some(info) => {
+                    assert info.state == freemix.server.SessionState.Active
+                    assert info.current_revision == 0
+                }
+                .None => assert false,
+            }
+            match freemix.server.SessionServer.session_info(operator_admission.session_id) {
+                .Some(info) => {
+                    assert info.state == freemix.server.SessionState.Active
+                    assert info.current_revision == 1
+                }
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "control stack: restart recovers state, replay keeps idempotency, epoch bump resyncs old cursor" {
+    provide {
+        std.sys.MemFs,
+        freemix.persistence.ProjectPersistence.Disk,
+        freemix.auth.AuthGate.Memory,
+        freemix.client.ClientTransport.Memory,
+    } {
+        freemix.client.reset_transport()
+        let root = "ci-restart.freemix".clone()
+        let config = freemix.control.ControlConfig.demo()
+            .with_bundle(root.clone())
+            .with_checkpoint_cadence(1, 0)
+        let client1 = freemix.client.ClientSession.new(
+            ci_client_config(freemix.protocol.Role.Operator, "ci-restart-1".clone()),
+        )?
+        let pre_revision: u64 = 0
+        let pre_program = ci_input(0)
+        let pre_preview = ci_input(0)
+        let pre_k1_id = "".clone()
+        let pre_k1_revision: u64 = 0
+
+        let core1 = integration_ready_core(integration_server_config())?
+        provide {
+            freemix.ingress.Authority.ControlLive(config.clone()),
+            freemix.server.RolePolicy.Fixed(ci_operator_entry()),
+            freemix.server.SessionServer.MemoryWith(core1),
+        } {
+            let admission = freemix.server.SessionServer.connect("operator-token".clone(), 0)?
+            freemix.client.client_connect(mut client1, "wire://control", 0)?
+            let reports = pump_client_lines_to_service(admission.session_id, 0)
+            assert reports.len() == 1
+            let ready = pump_server_to_client_service(mut client1, admission.session_id, 1)?
+            assert ready.frame_count() == 2
+            assert client1.state == freemix.client.ConnectionState.Ready
+            assert client1.replica.revision == 0
+
+            let c1 = client1.queue_command_with_key(
+                freemix.protocol.CommandPayload.SelectPreview { input: ci_input(4) },
+                "ci-restart-k1".clone(),
+                Option.None,
+                Option.None,
+                5,
+            )?
+            assert freemix.client.client_flush(mut client1, 5)? == 1
+            let first_reports = pump_client_lines_to_service(admission.session_id, 5)
+            assert first_reports.len() == 1
+            let first_result = pump_server_to_client_service(mut client1, admission.session_id, 6)?
+            assert first_result.frame_count() == 1
+            assert first_result.received_results().len() == 1
+
+            let c2 = client1.queue_command_with_key(
+                freemix.protocol.CommandPayload.Cut,
+                "ci-restart-k2".clone(),
+                Option.None,
+                Option.None,
+                10,
+            )?
+            assert freemix.client.client_flush(mut client1, 10)? == 1
+            let second_reports = pump_client_lines_to_service(admission.session_id, 10)
+            assert second_reports.len() == 1
+            let second_result = pump_server_to_client_service(mut client1, admission.session_id, 11)?
+            assert second_result.frame_count() == 1
+            assert second_result.received_results().len() == 1
+            assert client1.pending_count() == 0
+            match ci_completed_result(client1, c1.id.clone()) {
+                .Some(result) => match result {
+                    .Accepted { id, revision, .. } => {
+                        assert id == c1.id
+                        assert revision == 1
+                    }
+                    _ => assert false,
+                },
+                .None => assert false,
+            }
+            match ci_completed_result(client1, c2.id.clone()) {
+                .Some(result) => match result {
+                    .Accepted { id, revision, .. } => {
+                        assert id == c2.id
+                        assert revision == 2
+                    }
+                    _ => assert false,
+                },
+                .None => assert false,
+            }
+
+            let queued = ci_broadcast_durable_batches(admission.session_id, 0, 8, 12)?
+            assert queued == 2
+            let batch_drain = pump_server_to_client_service(mut client1, admission.session_id, 12)?
+            assert batch_drain.frame_count() == 2
+            assert client1.replica.revision == 2
+            assert client1.replica.durable_batches_applied == 2
+
+            let snapshot = freemix.ingress.Authority.snapshot()?
+            assert ci_snapshot_valid(snapshot.clone())
+            assert snapshot.revision == 2
+            assert snapshot.desired_program == ci_input(4)
+            assert snapshot.desired_preview != snapshot.desired_program
+            pre_revision = snapshot.revision
+            pre_program = snapshot.desired_program
+            pre_preview = snapshot.desired_preview
+            pre_k1_id = c1.id.clone()
+            pre_k1_revision = 1
+
+            // Same-server cursor resume through the full line stack at head.
+            let _ = freemix.client.client_disconnect(mut client1, 50)
+            let closed = freemix.server.SessionServer.disconnect(
+                admission.session_id,
+                freemix.server.CloseReason.ClientDisconnect,
+            )
+            assert closed.closed
+            let resumed_admission = freemix.server.SessionServer.connect("operator-token".clone(), 60)?
+            freemix.client.client_connect(mut client1, "wire://control", 60)?
+            let resume_reports = pump_client_lines_to_service(resumed_admission.session_id, 60)
+            assert resume_reports.len() == 1
+            let resumed = pump_server_to_client_service(mut client1, resumed_admission.session_id, 61)?
+            assert resumed.frame_count() == 1
+            assert resumed.intakes.len() == 1
+            match resumed.intakes.get_cloned(0) {
+                .Some(value) => assert value == freemix.client.Intake.Handshake,
+                .None => assert false,
+            }
+            assert client1.state == freemix.client.ConnectionState.Ready
+            assert client1.replica.revision == pre_revision
+            match client1.last_applied_cursor() {
+                .Some(cursor) => {
+                    assert cursor.revision == pre_revision
+                    assert cursor.server.state_epoch == 1
+                    assert cursor.server.log_id == "log-1"
+                }
+                .None => assert false,
+            }
+            let _ = freemix.client.client_disconnect(mut client1, 70)
+            let _ = freemix.server.SessionServer.disconnect(
+                resumed_admission.session_id,
+                freemix.server.CloseReason.ClientDisconnect,
+            )
+        }
+
+        // Process restart: authority and server state dropped; recover from bundle.
+        let recovered = freemix.control.recover_control_core(config.clone(), root.clone())?
+        assert freemix.control.ControlCore.revision(recovered) == pre_revision
+        let recovered_snapshot = freemix.control.ControlCore.snapshot(recovered.clone())
+        assert ci_snapshot_valid(recovered_snapshot.clone())
+        assert recovered_snapshot.revision == pre_revision
+        assert recovered_snapshot.desired_program == pre_program
+        assert recovered_snapshot.desired_preview == pre_preview
+
+        freemix.client.reset_transport()
+        let core2 = integration_ready_core(integration_server_config())?
+        provide {
+            freemix.ingress.Authority.ControlWith(recovered.clone()),
+            freemix.server.RolePolicy.Fixed(ci_operator_entry()),
+            freemix.server.SessionServer.MemoryWith(core2),
+        } {
+            let admission2 = freemix.server.SessionServer.connect("operator-token".clone(), 100)?
+            let fresh = freemix.client.ClientSession.new(
+                ci_client_config(freemix.protocol.Role.Operator, "ci-restart-fresh".clone()),
+            )?
+            freemix.client.client_connect(mut fresh, "wire://control", 100)?
+            let reports2 = pump_client_lines_to_service(admission2.session_id, 100)
+            assert reports2.len() == 1
+            let ready2 = pump_server_to_client_service(mut fresh, admission2.session_id, 101)?
+            assert ready2.frame_count() == 2
+            assert fresh.state == freemix.client.ConnectionState.Ready
+            assert fresh.replica.revision == pre_revision
+            assert fresh.last_snapshot_reason == Option.Some(freemix.protocol.SnapshotReason.NoCursor)
+            match fresh.replica.snapshot.clone() {
+                .Some(snap) => {
+                    assert snap.revision == pre_revision
+                    assert snap.desired_program == pre_program
+                    assert snap.desired_preview == pre_preview
+                }
+                .None => assert false,
+            }
+
+            // Resubmit the original idempotency key directly to the recovered
+            // authority: original receipt returned, revision does not move.
+            let replay = freemix.ingress.Authority.submit(
+                ci_caller(7, 999, freemix.protocol.Role.Operator),
+                ci_command(
+                    "ci-restart-replay-1".clone(),
+                    "ci-restart-k1".clone(),
+                    freemix.protocol.CommandPayload.SelectPreview { input: ci_input(2) },
+                ),
+            )?
+            match replay {
+                .Accepted { id, revision, .. } => {
+                    assert id == pre_k1_id
+                    assert revision == pre_k1_revision
+                }
+                _ => assert false,
+            }
+            let after_replay = freemix.ingress.Authority.snapshot()?
+            assert after_replay.revision == pre_revision
+            assert after_replay.desired_program == pre_program
+            assert after_replay.desired_preview == pre_preview
+            let page = freemix.ingress.Authority.events_page(0, 8)?
+            assert page.batches.len() == 0
+        }
+
+        // Project open bumps state epoch + log id; the old client reconnects
+        // with its stale cursor and is forced onto an IdentityChanged snapshot.
+        let recovered2 = freemix.control.recover_control_core(config.clone(), root.clone())?
+        let opened = freemix.control.open_control_project(recovered2, root.clone())?
+        assert opened.server.state_epoch == 2
+        assert opened.server.log_id == "log-2"
+        assert freemix.control.ControlCore.revision(opened) == pre_revision
+        let opened_snapshot = freemix.control.ControlCore.snapshot(opened.clone())
+        assert opened_snapshot.revision == pre_revision
+        assert opened_snapshot.desired_program == pre_program
+        assert opened_snapshot.desired_preview == pre_preview
+
+        freemix.client.reset_transport()
+        let core3 = integration_ready_core(integration_server_config())?
+        provide {
+            freemix.ingress.Authority.ControlWith(opened.clone()),
+            freemix.server.RolePolicy.Fixed(ci_operator_entry()),
+            freemix.server.SessionServer.MemoryWith(core3),
+        } {
+            let admission3 = freemix.server.SessionServer.connect("operator-token".clone(), 200)?
+            freemix.client.client_connect(mut client1, "wire://control", 200)?
+            let reports3 = pump_client_lines_to_service(admission3.session_id, 200)
+            assert reports3.len() == 1
+            let resynced = pump_server_to_client_service(mut client1, admission3.session_id, 201)?
+            assert resynced.frame_count() == 2
+            assert resynced.intakes.len() == 2
+            match resynced.intakes.get_cloned(0) {
+                .Some(value) => assert value == freemix.client.Intake.Handshake,
+                .None => assert false,
+            }
+            match resynced.intakes.get_cloned(1) {
+                .Some(value) => assert value == freemix.client.Intake.SnapshotApplied,
+                .None => assert false,
+            }
+            assert client1.state == freemix.client.ConnectionState.Ready
+            assert client1.last_snapshot_reason == Option.Some(
+                freemix.protocol.SnapshotReason.IdentityChanged,
+            )
+            assert client1.replica.revision == pre_revision
+            assert client1.replica.durable_batches_applied == 0
+            match client1.replica.snapshot.clone() {
+                .Some(snap) => {
+                    assert snap.revision == pre_revision
+                    assert snap.desired_program == pre_program
+                    assert snap.desired_preview == pre_preview
+                }
+                .None => assert false,
+            }
+            match client1.session.clone() {
+                .Some(active) => {
+                    assert active.granted_role == freemix.protocol.Role.Operator
+                    assert active.server.state_epoch == 2
+                    assert active.server.log_id == "log-2"
+                }
+                .None => assert false,
+            }
+            assert freemix.ingress.Authority.snapshot()?.revision == pre_revision
+        }
+    }
+}
+
+test "control stack property: random commands keep revision monotonic and receipts well-formed" {
+    provide {
+        std.sys.MemFs,
+        freemix.persistence.ProjectPersistence.Disk,
+        freemix.auth.AuthGate.Memory,
+    } {
+        let config = freemix.control.ControlConfig.demo()
+        provide { freemix.ingress.Authority.ControlLive(config) } {
+            let tape = std.tape.fresh(0x4349_5052_4f50_0001u64)
+            let accepted_keys: Vec<str> = Vec.new()
+            let accepted_revs: Map<str, u64> = Map.new()
+            let accepted_ids: Map<str, str> = Map.new()
+            let key_counter: u64 = 0
+            let command_counter: u64 = 0
+            let observed_revision: u64 = 0
+            for _ in 0..30 {
+                let count = tape.uint_span(2, 5)
+                for _ in 0..count {
+                    let use_dup = tape.pick(5) == 0 && accepted_keys.len() > 0
+                    let role = if use_dup {
+                        freemix.protocol.Role.Operator
+                    } else if tape.pick(2) == 0 {
+                        freemix.protocol.Role.Viewer
+                    } else {
+                        freemix.protocol.Role.Operator
+                    }
+                    let key = if use_dup {
+                        let idx = tape.uint_span(0, accepted_keys.len() - 1)
+                        match accepted_keys.get_cloned(idx) {
+                            .Some(value) => value,
+                            .None => "ci-prop-missing".clone(),
+                        }
+                    } else {
+                        let value = "ci-prop-key-${key_counter}".clone()
+                        key_counter += 1
+                        value
+                    }
+                    let payload: freemix.protocol.CommandPayload = if use_dup {
+                        if tape.pick(2) == 0 {
+                            freemix.protocol.CommandPayload.SelectPreview {
+                                input: ci_input(tape.uint_span(1, 4))
+                            }
+                        } else {
+                            freemix.protocol.CommandPayload.Cut
+                        }
+                    } else {
+                        match tape.pick(6) {
+                            0 => freemix.protocol.CommandPayload.SelectPreview {
+                                input: ci_input(tape.uint_span(0, 12))
+                            },
+                            1 => freemix.protocol.CommandPayload.Cut,
+                            2 => freemix.protocol.CommandPayload.Fade {
+                                duration_frames: tape.uint_span(0, 40).to_u32()
+                            },
+                            3 => freemix.protocol.CommandPayload.Transition {
+                                kind: match tape.pick(3) {
+                                    0 => freemix.protocol.AutoTransitionKind.Fade,
+                                    1 => freemix.protocol.AutoTransitionKind.Wipe,
+                                    _ => freemix.protocol.AutoTransitionKind.Slide,
+                                }
+                                duration_frames: tape.uint_span(1, 30).to_u32()
+                            },
+                            4 => freemix.protocol.CommandPayload.SetOverlay {
+                                channel: freemix.protocol.WireOverlayChannelId {
+                                    number: tape.uint_span(0, 9).to_u8()
+                                },
+                                source: if tape.pick(2) == 0 {
+                                    Option.None
+                                } else {
+                                    Option.Some(ci_input(tape.uint_span(0, 6)))
+                                },
+                                active: tape.pick(2) == 0,
+                                duration_frames: tape.uint_span(0, 12).to_u32(),
+                            },
+                            _ => freemix.protocol.CommandPayload.RenameInput {
+                                input: ci_input(tape.uint_span(1, 6)),
+                                name: "Prop ${key_counter}".clone(),
+                            },
+                        }
+                    }
+                    let cmd = ci_command(
+                        "ci-prop-cmd-${command_counter}".clone(),
+                        key.clone(),
+                        payload,
+                    )
+                    command_counter += 1
+                    let before_snapshot = freemix.ingress.Authority.snapshot()?
+                    assert ci_snapshot_valid(before_snapshot.clone())
+                    let before_rev = before_snapshot.revision
+                    assert before_rev >= observed_revision
+                    let result = freemix.ingress.Authority.submit(
+                        ci_caller(21, command_counter + 100, role),
+                        cmd,
+                    )?
+                    let after_snapshot = freemix.ingress.Authority.snapshot()?
+                    assert ci_snapshot_valid(after_snapshot.clone())
+                    let after_rev = after_snapshot.revision
+                    assert after_rev >= before_rev
+                    if after_rev > before_rev {
+                        assert after_rev == before_rev + 1
+                    }
+                    observed_revision = after_rev
+                    match result.clone() {
+                        .Accepted { id, revision, .. } => {
+                            if use_dup {
+                                assert after_rev == before_rev
+                                match accepted_revs.lookup(key.clone()) {
+                                    .Some(expected_rev) => assert revision == expected_rev,
+                                    .None => assert false,
+                                }
+                                match accepted_ids.lookup(key.clone()) {
+                                    .Some(expected_id) => assert id == expected_id,
+                                    .None => assert false,
+                                }
+                            } else {
+                                assert after_rev == before_rev + 1
+                                assert revision == after_rev
+                                assert id == "ci-prop-cmd-${command_counter - 1}"
+                                accepted_keys.push(key.clone())
+                                accepted_revs.insert(key.clone(), revision)
+                                accepted_ids.insert(key.clone(), id.clone())
+                            }
+                        }
+                        .Rejected { current_revision, .. } => {
+                            assert after_rev == before_rev
+                            assert current_revision == before_rev
+                            assert !use_dup
+                        }
+                    }
+                    if role == freemix.protocol.Role.Viewer {
+                        // Wire validation may refuse malformed payloads first;
+                        // anything that reaches authorization is forbidden.
+                        match result.clone() {
+                            .Rejected { code, message, .. } => {
+                                assert code.len() > 0
+                                assert message.len() > 0
+                            }
+                            .Accepted { .. } => assert false,
+                        }
+                    }
+                }
+            }
+            assert freemix.ingress.Authority.snapshot()?.revision == observed_revision
+        }
+    }
+}

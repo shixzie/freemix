@@ -1,0 +1,525 @@
+namespace freemix.webui
+
+priv fn m_input(value: u64) -> freemix.types.InputId {
+    freemix.types.InputId { value }
+}
+
+priv fn m_session(role: Role, perms: Vec<str>) -> Session {
+    Session.new(role, perms)
+}
+
+priv fn m_gate(got: Result<(), OperatorBlock>, want: OperatorBlock) -> bool {
+    match got {
+        .Err(block) => block == want,
+        .Ok(_) => false,
+    }
+}
+
+priv fn m_gate_ok(got: Result<(), OperatorBlock>) -> bool {
+    match got {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn m_pos(bp: u64) -> ManualTransitionPosition {
+    ManualTransitionPosition { basis_points: bp.to_u16() }
+}
+
+test "routes are scoped to semantic roles and round trip" {
+    let route = Route.parse("/operator/transition")?
+    assert route.role == .Operator
+    assert route.panel == .Transition
+    assert route.path() == "/operator/transition"
+    assert (try { let _ = Route.new(.Viewer, .Transition)?; false } catch { _ => true })
+    assert (try { let _ = Route.new(.Graphics, .Program)?; true } catch { _ => false })
+    assert (try { let _ = Route.new(.Admin, .Audio)?; true } catch { _ => false })
+    let unavailable = try {
+        let _ = Route.parse("/operator/audio")?
+        false
+    } catch { RouteError.PanelUnavailable => true, _ => false }
+    assert unavailable
+    let bad_shape = try {
+        let _ = Route.parse("operator/transition")?
+        false
+    } catch { RouteError.InvalidShape => true, _ => false }
+    assert bad_shape
+    let unknown_role = try {
+        let _ = Route.parse("/wat/program")?
+        false
+    } catch { RouteError.UnknownRole => true, _ => false }
+    assert unknown_role
+    let unknown_panel = try {
+        let _ = Route.parse("/operator/wat")?
+        false
+    } catch { RouteError.UnknownPanel => true, _ => false }
+    assert unknown_panel
+    let extra = try {
+        let _ = Route.parse("/operator/program/x")?
+        false
+    } catch { RouteError.InvalidShape => true, _ => false }
+    assert extra
+    assert RouteError.message(.PanelUnavailable) == "panel is unavailable to this role"
+    assert Panel.Transition.accessibility_label() == "Transition controls"
+    assert Panel.Administration.is_available_to(.Admin)
+    assert !Panel.Administration.is_available_to(.Operator)
+}
+
+test "connection urls accept only well formed websocket strings" {
+    for url in [
+        "ws://localhost:9000/control",
+        "wss://control.example.test/events?token=opaque",
+        "ws://[::1]:8080",
+        "ws://[2001:db8::1]/ws",
+        "ws://[::ffff:192.0.2.1]:443",
+    ] {
+        let parsed = ConnectionUrl.parse(url)?
+        assert parsed.as_str() == url
+    }
+    for url in [
+        "http://example.test",
+        "WSS://example.test",
+        "ws://",
+        "ws://user@example.test",
+        "ws://example.test:99999",
+        "ws://example.test:0",
+        "ws://example.test/control#fragment",
+        "ws://example.test/a path",
+        "ws://example.test\\evil",
+        "ws://exa mple.test",
+        "ws://.example.test",
+        "ws://example.test..",
+        "ws://example.test:-1",
+        "ws://[::1",
+        "ws://[1::2::3]",
+        "ws://[::1]x",
+        "ws://[::1]:",
+        "ws://[::1]:99999",
+    ] {
+        let refused = try {
+            let _ = ConnectionUrl.parse(url)?
+            false
+        } catch { _ => true }
+        assert refused
+    }
+    assert ConnectionUrlError.message(.Credentials) == "connection URL must not include credentials"
+    assert valid_ipv6("::")
+    assert valid_ipv6("fe80::1")
+    assert !valid_ipv6("1:2:3:4:5:6:7:8:9")
+    assert !valid_ipv6("gggg::1")
+    assert !valid_ipv6("1.2.3.4")
+    assert !valid_ipv6("::1%eth0")
+    assert valid_ipv6("::ffff:192.0.2.1")
+    assert !valid_ipv6("::ffff:999.0.2.1")
+}
+
+test "web client config carries the web client identity" {
+    let config = WebClientConfig.new("wss://control.example.test/ws", .Operator, "web-console-1", 7)?
+    assert config.connection_url.as_str() == "wss://control.example.test/ws"
+    assert config.client_type == "web"
+    assert config.desired_role == .Operator
+    assert config.client_id == "web-console-1"
+    assert config.project_id == 7
+    assert config.build == "freemix-web 0.1.0"
+    let default = WebClientConfig.default()
+    assert default.client_id == "web-console-1"
+    assert default.connection_url.as_str() == "ws://localhost:9000/ws"
+}
+
+test "transition controls clamp duration and gate on permission and readiness" {
+    let session = m_session(.Operator, ["transition"])
+    let viewer = m_session(.Viewer, ["view_status"])
+    let mut_controls = TransitionControls.default()
+    assert mut_controls.duration_frames == 30
+    assert TransitionControls.control_state(mut_controls, .Ready, .Some(session.clone())) == .Enabled
+    assert TransitionControls.control_state(mut_controls, .Connecting, .Some(session.clone())) == .Disabled
+    assert TransitionControls.control_state(mut_controls, .Ready, .Some(viewer.clone())) == .Disabled
+    assert TransitionControls.control_state(mut_controls, .Ready, .None) == .Disabled
+    TransitionControls.set_duration_frames(mut mut_controls, 0)
+    assert mut_controls.duration_frames == 1
+    TransitionControls.set_duration_frames(mut mut_controls, 99_999)
+    assert mut_controls.duration_frames == 3_600
+    TransitionControls.set_duration_frames(mut mut_controls, 45)
+    assert TransitionControls.command_payload(mut_controls, .Cut, .Ready, .Some(session.clone())) == .Some(.Cut)
+    assert TransitionControls.command_payload(mut_controls, .Auto, .Ready, .Some(session.clone())) == .Some(.Fade { duration_frames: 45 })
+    assert TransitionControls.command_payload(mut_controls, .AlphaFade, .Ready, .Some(session.clone())) == .Some(.AlphaFade { duration_frames: 45 })
+    assert TransitionControls.command_payload(mut_controls, .Slide, .Ready, .Some(session.clone())) == .Some(.Slide { duration_frames: 45 })
+    assert TransitionControls.command_payload(mut_controls, .Zoom, .Ready, .Some(session.clone())) == .Some(.Zoom { duration_frames: 45 })
+    assert TransitionControls.command_payload(mut_controls, .Wipe, .Ready, .Some(session.clone())) == .Some(.Wipe { duration_frames: 45 })
+    assert TransitionControls.command_payload(mut_controls, .Duration, .Ready, .Some(session.clone())) == .None
+    assert TransitionControls.command_payload(mut_controls, .Cut, .Ready, .Some(viewer)) == .None
+    assert TransitionControl.Cut.accessibility_label() == "Cut Preview to Program"
+    assert TransitionControl.Duration.accessibility_label() == "Transition duration"
+    assert TransitionControlState.Enabled.is_enabled()
+    assert TransitionControlState.Disabled.is_exposed()
+    assert !TransitionControlState.Hidden.is_exposed()
+}
+
+test "cue action permissions match the authority classification" {
+    let preview = CueAction { kind: .Preview, target_selected: false, gain_fired: false }
+    let title = CueAction { kind: .TitleText, target_selected: true, gain_fired: false }
+    let gain = CueAction { kind: .AudioGain, target_selected: true, gain_fired: false }
+    let mute = CueAction { kind: .AudioMute, target_selected: false, gain_fired: false }
+    let wait = CueAction { kind: .Wait, target_selected: false, gain_fired: false }
+    let delay = CueAction { kind: .Delay, target_selected: false, gain_fired: false }
+    let script = CueAction { kind: .RunScript, target_selected: false, gain_fired: false }
+    let take = CueAction { kind: .Take, target_selected: false, gain_fired: false }
+    let clock = CueAction { kind: .Clock, target_selected: false, gain_fired: false }
+    assert preview.permission() == .Some("select_preview")
+    assert title.permission() == .Some("edit_project")
+    assert gain.permission() == .Some("control_audio")
+    assert mute.permission() == .Some("control_audio")
+    assert wait.permission() == .None
+    assert delay.permission() == .None
+    assert script.permission() == .None
+    assert take.permission() == .Some("transition")
+    assert clock.permission() == .Some("transition")
+}
+
+test "operator gate orders not-live, permission, then replicated state" {
+    let view = ClientView.empty()
+    view.inputs = [m_input(1), m_input(2)]
+    view.input_names = ["A".clone(), "B".clone()]
+    let operator = m_session(.Operator, ["select_preview", "transition", "control_audio"])
+    let viewer = m_session(.Viewer, ["view_status"])
+    let one = m_input(1)
+    let two = m_input(2)
+    let gate = operator_gate(false, view.clone(), .Some(operator.clone()), .None, .Cut)
+    assert m_gate(gate, .NotLive)
+    assert OperatorBlock.reason(.NotLive) == "Not connected to the show"
+    assert m_gate(
+        operator_gate(true, view.clone(), .None, .None, .Cut),
+        .MissingPermission { permission: "transition" },
+    )
+    assert OperatorBlock.reason(.MissingPermission { permission: "transition" }) == "This session lacks the transition permission"
+    assert m_gate(
+        operator_gate(true, view.clone(), .Some(viewer), .None, .Cut),
+        .MissingPermission { permission: "transition" },
+    )
+    assert m_gate(
+        operator_gate(true, view.clone(), .Some(operator.clone()), .None, .Preview { input: one }),
+        .AlreadyOnPreview,
+    )
+    assert OperatorBlock.reason(.AlreadyOnPreview) == "Already on Preview"
+    assert m_gate_ok(
+        operator_gate(true, view.clone(), .Some(operator.clone()), .None, .Preview { input: two }),
+    )
+    assert m_gate(
+        operator_gate(true, view.clone(), .Some(operator.clone()), .None, .Preview { input: m_input(99) }),
+        .NotInShow,
+    )
+    assert OperatorBlock.reason(.NotInShow) == "No longer in the show"
+    assert m_gate(
+        operator_gate(true, view.clone(), .Some(operator.clone()), .None, .Overlay { channel: 1 }),
+        .OverlayNoSource,
+    )
+    assert OperatorBlock.reason(.OverlayNoSource) == "This overlay has no source"
+    assert m_gate(
+        operator_gate(true, view.clone(), .Some(operator.clone()), .None, .Stinger { slot: 1 }),
+        .NotInShow,
+    )
+    assert m_gate(
+        operator_gate(true, view.clone(), .Some(operator.clone()), .None, .Recorder { recorder: 1 }),
+        .NotInShow,
+    )
+    assert m_gate(
+        operator_gate(true, view.clone(), .Some(operator.clone()), .None, .Stream { target: StreamTargetId { value: 9 } }),
+        .NotInShow,
+    )
+}
+
+test "operator commands toggle opposite desired state" {
+    let operator = m_session(.Operator, ["select_preview", "transition", "control_audio"])
+    let mut_view = ClientView.empty()
+    let one = m_input(1)
+    let two = m_input(2)
+    mut_view.inputs = [one, two]
+    mut_view.input_names = ["A".clone(), "B".clone()]
+    assert operator_command(true, mut_view.clone(), .Some(operator.clone()), .None, .Preview { input: two }, 30)
+        == .Some(.SelectPreview { input: two })
+    assert operator_command(true, mut_view.clone(), .Some(operator.clone()), .None, .Cut, 30) == .Some(.Cut)
+    assert operator_command(true, mut_view.clone(), .Some(operator.clone()), .None, .Auto { transition: .Wipe }, 42)
+        == .Some(.Wipe { duration_frames: 42 })
+    assert operator_command(true, mut_view.clone(), .Some(operator.clone()), .None, .FadeToBlack, 30)
+        == .Some(.FadeToBlack { active: true, duration_frames: 30 })
+    mut_view.switcher.desired_fade_to_black.target_active = true
+    assert operator_command(true, mut_view.clone(), .Some(operator.clone()), .None, .FadeToBlack, 30)
+        == .Some(.FadeToBlack { active: false, duration_frames: 30 })
+    let strip = mut_view.input_audio_strips[0].clone()
+    assert operator_command(true, mut_view.clone(), .Some(operator.clone()), .None, .Mute { input: one }, 30)
+        == .Some(.SetInputAudioStrip {
+            input: one,
+            gain_millidb: strip.gain_millidb,
+            balance_basis_points: strip.balance_basis_points,
+            pan_basis_points: strip.pan_basis_points,
+            muted: true,
+            soloed: strip.soloed,
+            follow_video: strip.follow_video,
+            delay_samples: strip.delay_samples,
+            sends: strip.sends.clone(),
+        })
+    assert operator_command(true, mut_view.clone(), .Some(operator.clone()), .None, .Overlay { channel: 1 }, 30) == .None
+    mut_view.desired_overlays[0].source = .Some(one)
+    assert operator_command(true, mut_view.clone(), .Some(operator.clone()), .None, .Overlay { channel: 1 }, 30)
+        == .Some(.TakeOverlay { channel: 1, source: one })
+    mut_view.desired_overlays[0].active = true
+    assert operator_command(true, mut_view.clone(), .Some(operator.clone()), .None, .Overlay { channel: 1 }, 30)
+        == .Some(.OverlayOff { channel: 1 })
+}
+
+test "shortcut gate enforces permission, selection, and dynamic gain value" {
+    let operator = m_session(.Operator, ["transition", "select_preview", "control_audio"])
+    let viewer = m_session(.Viewer, ["view_status"])
+    let view = ClientView.empty()
+    let shortcut = ShortcutStatus {
+        id: 7,
+        spec: ShortcutSpec {
+            enabled: true,
+            action: .Actions {
+                actions: [
+                    CueAction { kind: .Take, target_selected: false, gain_fired: false },
+                ]
+            },
+        },
+    }
+    assert m_gate(
+        shortcut_gate(false, view.clone(), .Some(operator.clone()), .None, shortcut.clone()),
+        .NotLive,
+    )
+    assert m_gate(
+        shortcut_gate(true, view.clone(), .Some(viewer), .None, shortcut.clone()),
+        .MissingPermission { permission: "transition" },
+    )
+    let disabled = ShortcutStatus {
+        id: 8,
+        spec: ShortcutSpec { enabled: false, action: .Go },
+    }
+    assert m_gate(
+        shortcut_gate(true, view.clone(), .Some(operator.clone()), .None, disabled),
+        .ShortcutDisabled,
+    )
+    assert OperatorBlock.reason(.ShortcutDisabled) == "This shortcut is disabled"
+    let selected_action = ShortcutStatus {
+        id: 9,
+        spec: ShortcutSpec {
+            enabled: true,
+            action: .Actions {
+                actions: [
+                    CueAction { kind: .Preview, target_selected: true, gain_fired: false },
+                ]
+            },
+        },
+    }
+    assert m_gate(
+        shortcut_gate(true, view.clone(), .Some(operator.clone()), .None, selected_action.clone()),
+        .NoSelection,
+    )
+    assert OperatorBlock.reason(.NoSelection) == "This shortcut acts on the selected input: select an input first"
+    assert m_gate_ok(
+        shortcut_gate(true, view.clone(), .Some(operator.clone()), .Some(m_input(1)), selected_action.clone()),
+    )
+    assert shortcut_command(true, view.clone(), .Some(operator.clone()), .Some(m_input(1)), selected_action.clone())
+        == .Some(.FireShortcut { shortcut: 9, selected: .Some(m_input(1)), value: .None })
+    let gain_action = ShortcutStatus {
+        id: 10,
+        spec: ShortcutSpec {
+            enabled: true,
+            action: .Actions {
+                actions: [
+                    CueAction { kind: .AudioGain, target_selected: false, gain_fired: true },
+                ]
+            },
+        },
+    }
+    assert m_gate(
+        shortcut_gate(true, view.clone(), .Some(operator.clone()), .None, gain_action),
+        .NeedsValue,
+    )
+    assert OperatorBlock.reason(.NeedsValue) == "This shortcut takes its gain from the control that fires it: fire it from OSC or a fader"
+    let missing = ShortcutStatus {
+        id: 11,
+        spec: ShortcutSpec {
+            enabled: true,
+            action: .Actions {
+                actions: [
+                    CueAction { kind: .TitleNumber, target_selected: false, gain_fired: false },
+                ]
+            },
+        },
+    }
+    assert m_gate(
+        shortcut_gate(true, view.clone(), .Some(operator.clone()), .None, missing),
+        .MissingPermission { permission: "edit_project" },
+    )
+    let mut_selected = operator_selection(true, view.clone(), .Some(m_input(99)))
+    assert mut_selected == .None
+    assert operator_selection(true, view.clone(), .Some(m_input(1))) == .Some(m_input(1))
+    assert operator_selection(false, view.clone(), .Some(m_input(1))) == .None
+}
+
+test "operator duration conversion and stream labels" {
+    assert duration_frames(1_000, 30, 1) == 30
+    assert duration_frames(0, 30, 1) == 1
+    assert duration_frames(1_000, 30_000, 1001) == 30
+    assert duration_frames(33, 30_000, 1001) == 1
+    assert duration_frames(1_000, 0, 1) == 1
+    assert duration_frames(4_294_967_295, 2_000, 1) == 4_294_967_295
+    assert stream_state_label(.Stopped) == "Stopped"
+    assert stream_state_label(.Starting) == "Starting"
+    assert stream_state_label(.Live) == "LIVE"
+    assert stream_state_label(.WaitingToReconnect) == "Reconnecting"
+    assert stream_state_label(.Congested) == "Congested"
+    assert stream_state_label(.Failed) == "Failed"
+    assert stream_state_label(.Unavailable) == "Unavailable"
+    assert operator_fade_to_black_phase(false, ClientView.empty()) == .None
+    let phase = operator_fade_to_black_phase(true, ClientView.empty())
+    assert phase == .Some(.Live)
+}
+
+test "manual transition projection, motion, gating, and commands" {
+    let session = m_session(.Operator, ["transition"])
+    let idle = ManualTransitionModel.new(.Some(.Inactive), .Some(.Inactive))
+    assert ManualTransitionModel.control_state(idle, .StartFade, .Ready, .Some(session.clone())) == .Enabled
+    assert ManualTransitionModel.control_state(idle, .Commit, .Ready, .Some(session.clone())) == .Disabled
+    assert ManualTransitionModel.control_state(idle, .StartFade, .Ready, .None) == .Hidden
+    assert ManualTransitionModel.control_state(idle, .StartFade, .Connecting, .Some(session.clone())) == .Disabled
+    assert ManualTransitionModel.control_state(idle, .StartFade, .Ready, .Some(m_session(.Viewer, []))) == .Disabled
+    assert ManualTransitionModel.command_payload(idle, .StartFade, .Ready, .Some(session.clone())) == .Some(.StartManualTransition { kind: .Fade })
+    assert ManualTransitionModel.command_payload(idle, .StartWipe, .Ready, .Some(session.clone())) == .Some(.StartManualTransition { kind: .Wipe })
+    assert ManualTransitionModel.command_payload(idle, .StartAlphaFade, .Ready, .Some(session.clone())) == .Some(.StartManualTransition { kind: .AlphaFade })
+    assert ManualTransitionModel.command_payload(idle, .StartSlide, .Ready, .Some(session.clone())) == .Some(.StartManualTransition { kind: .Slide })
+    assert ManualTransitionModel.command_payload(idle, .Commit, .Ready, .Some(session.clone())) == .None
+    let active_status = ManualTransitionStatus.Active {
+        state: ManualTransitionState {
+            kind: .Fade,
+            from: m_input(1),
+            to: m_input(2),
+            interval_start: m_pos(4_000),
+            position: m_pos(6_500),
+        }
+    }
+    let active = ManualTransitionModel.new(.Some(active_status), .Some(active_status))
+    assert ManualTransitionModel.control_state(active, .StartFade, .Ready, .Some(session.clone())) == .Disabled
+    assert ManualTransitionModel.control_state(active, .Commit, .Ready, .Some(session.clone())) == .Enabled
+    assert ManualTransitionModel.control_state(active, .Cancel, .Ready, .Some(session.clone())) == .Enabled
+    let pos = m_pos(7_000)
+    assert ManualTransitionModel.command_payload(active, .Position { position: pos }, .Ready, .Some(session.clone()))
+        == .Some(.SetManualTransitionPosition { position: pos })
+    assert ManualTransitionModel.command_payload(active, .Commit, .Ready, .Some(session.clone())) == .Some(.CommitManualTransition)
+    assert ManualTransitionModel.command_payload(active, .Cancel, .Ready, .Some(session.clone())) == .Some(.CancelManualTransition)
+    let projection = ManualTransitionProjection.from_status(.Some(active_status))
+    let presentation = match projection {
+        .Active { presentation } => presentation,
+        _ => ManualTransitionPresentation {
+            kind: .Fade,
+            from: m_input(1),
+            to: m_input(1),
+            interval_start: ManualTransitionPosition.start(),
+            position: ManualTransitionPosition.start(),
+        },
+    }
+    assert presentation.motion() == .Forward
+    let held = ManualTransitionPresentation { position: presentation.interval_start, ..presentation }
+    assert held.motion() == .Held
+    let reverse = ManualTransitionPresentation {
+        interval_start: m_pos(8_000),
+        position: m_pos(5_000),
+        ..presentation
+    }
+    assert reverse.motion() == .Reverse
+    assert ManualTransitionProjection.from_status(.None) == .Missing
+    assert ManualTransitionControl.Position { position: pos }.accessibility_label() == "Manual transition position in basis points"
+    assert ManualTransitionControl.Commit.accessibility_label() == "Commit manual transition"
+    assert clamp_manual_position(-50) == ManualTransitionPosition.start()
+    assert clamp_manual_position(99_999) == ManualTransitionPosition.end()
+    assert ManualTransitionPosition.new(10_001) == .None
+}
+
+test "fade to black model and stinger controls gate and clamp" {
+    let session = m_session(.Operator, ["transition"])
+    let desired = FadeToBlackState { target_active: true, position: FadeToBlackPosition.new(40_000) }
+    let realized = FadeToBlackState { target_active: true, position: FadeToBlackPosition.new(20_000) }
+    let model = FadeToBlackModel.new(.Some(desired), .Some(realized))
+    assert FadeToBlackModel.control_state(model, .ToBlack, .Ready, .Some(session.clone())) == .Disabled
+    assert FadeToBlackModel.control_state(model, .ToLive, .Ready, .Some(session.clone())) == .Enabled
+    assert FadeToBlackModel.command_payload(model, .ToLive, .Ready, .Some(session.clone()))
+        == .Some(.FadeToBlack { active: false, duration_frames: 30 })
+    assert FadeToBlackModel.command_payload(model, .Duration, .Ready, .Some(session.clone())) == .None
+    let mut_default = FadeToBlackModel.default()
+    assert FadeToBlackModel.control_state(mut_default, .ToBlack, .Ready, .Some(session.clone())) == .Disabled
+    let mut_m = FadeToBlackModel.new(.Some(FadeToBlackState.live()), .Some(FadeToBlackState.live()))
+    FadeToBlackModel.set_duration_frames(mut mut_m, 0)
+    assert mut_m.duration_frames == 1
+    FadeToBlackModel.set_duration_frames(mut mut_m, 9_999)
+    assert mut_m.duration_frames == 3_600
+    assert FadeToBlackPhase.from_state(true, FadeToBlackPosition.new(65_535)) == .Black
+    assert FadeToBlackPhase.from_state(true, FadeToBlackPosition.new(0)) == .FadingToBlack
+    assert FadeToBlackPhase.from_state(false, FadeToBlackPosition.new(0)) == .Live
+    assert FadeToBlackPhase.from_state(false, FadeToBlackPosition.new(1)) == .FadingUp
+    assert FadeToBlackPhase.Black.label() == "BLACK"
+    assert FadeToBlackControl.ToBlack.accessibility_label() == "Fade Program to black"
+    let ready = StingerStatus {
+        slot: 8,
+        media_input: m_input(2),
+        preload: true,
+        cut_point_frames: 1,
+        audio_policy: .Muted,
+        missing_media_fallback: .Cut,
+        readiness: .Ready,
+    }
+    let missing = StingerStatus { readiness: .Missing, ..ready }
+    assert StingerControl.new(0) == .None
+    assert StingerControl.new(9) == .None
+    let control = match StingerControl.new(8) { .Some(c) => c, .None => StingerControl { slot: 8 } }
+    assert control.accessibility_label() == "Fire Stinger slot 8"
+    let mut_stingers = StingerControls.default()
+    StingerControls.set_duration_frames(mut mut_stingers, 91)
+    assert StingerControls.command_payload(mut_stingers, control, .Ready, .Some(session.clone()), [ready.clone()])
+        == .Some(.Stinger { slot: 8, duration_frames: 91 })
+    assert StingerControls.command_payload(mut_stingers, control, .Ready, .Some(session.clone()), [missing.clone()]) == .None
+    assert StingerControls.command_payload(mut_stingers, control, .Ready, .None, [ready.clone()]) == .None
+    assert StingerControls.command_payload(mut_stingers, control, .Connecting, .Some(session), [ready]) == .None
+    StingerControls.set_duration_frames(mut mut_stingers, 0)
+    assert mut_stingers.duration_frames == 1
+    StingerControls.set_duration_frames(mut mut_stingers, 99_999)
+    assert mut_stingers.duration_frames == 3_600
+}
+
+test "overlay controls validate channels and gate commands" {
+    let session = m_session(.Operator, ["transition"])
+    assert OverlayControl.new(0) == .None
+    assert OverlayControl.new(9) == .None
+    let control = match OverlayControl.new(8) { .Some(c) => c, .None => OverlayControl { channel: 8 } }
+    assert control.channel() == 8
+    assert control.accessibility_label() == "Overlay channel 8"
+    let controls = OverlayControls.default()
+    let source = m_input(2)
+    let output = freemix.types.OutputId { value: 1 }
+    assert OverlayControls.configure_appearance(controls, control, .BottomLeft, .ThinWhite, .Ready, .Some(session.clone()))
+        == .Some(.ConfigureOverlayAppearance { channel: 8, position: .BottomLeft, border: .ThinWhite })
+    assert OverlayControls.configure_appearance(controls, control, .BottomLeft, .ThinWhite, .Connecting, .Some(session.clone())) == .None
+    assert OverlayControls.take(controls, control, source, .Ready, .Some(session.clone()))
+        == .Some(.TakeOverlay { channel: 8, source })
+    assert OverlayControls.update(controls, control, source, .Ready, .Some(session.clone()))
+        == .Some(.UpdateOverlay { channel: 8, source })
+    assert OverlayControls.off(controls, control, .Ready, .Some(session.clone()))
+        == .Some(.OverlayOff { channel: 8 })
+    assert OverlayControls.queue(controls, control, source, .Ready, .Some(session.clone()))
+        == .Some(.QueueOverlay { channel: 8, source })
+    assert OverlayControls.take_next(controls, control, .Ready, .Some(session.clone()))
+        == .Some(.TakeNextOverlay { channel: 8 })
+    assert OverlayControls.set_output_inclusion(controls, control, output, true, .Ready, .Some(session.clone()))
+        == .Some(.SetOverlayOutputInclusion { channel: 8, output, included: true })
+    assert OverlayControls.configure_transition(controls, control, .Fade, 45, .Ready, .Some(session.clone()))
+        == .Some(.ConfigureOverlayTransition { channel: 8, transition: .Fade, duration_frames: 45 })
+    let statuses = empty_overlays()
+    let found = OverlayControls.status(controls, control, statuses)
+    let overlay = match found { .Some(o) => o, .None => OverlayStatus.empty_channel(8) }
+    assert found.is_some()
+    assert overlay.channel == 8
+    assert OverlayTransitionKind.Cut.token() == "cut"
+    assert OverlayTransitionKind.from_token("vertical_slide") == .Some(.VerticalSlide)
+    assert OverlayTransitionKind.from_token("nope") == .None
+    assert OverlayPositionPreset.BottomRight.token() == "bottom_right"
+    assert OverlayBorderPreset.ThickWhite.token() == "thick_white"
+}

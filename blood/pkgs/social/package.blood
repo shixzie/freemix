@@ -1,0 +1,6 @@
+Package {
+    name: "freemix.social"
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

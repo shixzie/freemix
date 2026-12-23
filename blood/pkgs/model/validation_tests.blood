@@ -1,0 +1,178 @@
+namespace freemix.model
+
+
+priv fn report_has_kind(report: ValidationReport, kind: ValidationErrorKind) -> bool {
+    for error in report.errors {
+        if error.kind == kind { return true }
+    }
+    false
+}
+
+priv fn report_has_field_kind(report: ValidationReport, field: str, kind: ValidationErrorKind) -> bool {
+    for error in report.errors {
+        if error.field == field && error.kind == kind { return true }
+    }
+    false
+}
+
+priv fn report_has_kind_code(report: ValidationReport, code: str) -> bool {
+    for error in report.errors {
+        if error.kind.code() == code { return true }
+    }
+    false
+}
+
+priv fn pick_issue(report: ValidationReport, field: str) -> bool {
+    for error in report.errors {
+        if error.field == field { return true }
+    }
+    false
+}
+
+test "sample project has no validation issues and report JSON round-trips" {
+    let project = sample_project()?
+    let report = project.validate()
+    assert report.errors.len() == 0
+    let json = std.json.encode(report)
+    let back = std.json.decode<ValidationReport>(json)?
+    assert back == report
+    assert ValidationReport.count(back) == 0
+}
+
+test "duplicate input ids and names are reported" {
+    let p = sample_project()?
+    p.inputs.push(Input { id: iid(1), name: "Another".clone(), kind: InputKind.Color, required_capabilities: [] })
+    let report = p.validate()
+    assert report_has_field_kind(report, "id", ValidationErrorKind.DuplicateId)
+    let p2 = sample_project()?
+    p2.inputs.push(Input { id: iid(99), name: "Media Clip".clone(), kind: InputKind.Color, required_capabilities: [] })
+    let report2 = p2.validate()
+    assert report_has_field_kind(report2, "name", ValidationErrorKind.DuplicateName)
+}
+
+test "missing references across inputs, scenes, buses, outputs, cues and grading" {
+    let p = sample_project()?
+    // Scene input naming a missing scene.
+    p.inputs[4].kind = InputKind.Scene { scene_id: sid(99), audio_source: Option.None }
+    // Alias naming a missing input.
+    p.inputs[5].kind = InputKind.Alias { target: iid(99), crop: Option.None, effects: [], opacity: 255, mask: Option.None }
+    // Output naming a missing scene and bus.
+    p.outputs[1].video_source = sid(98)
+    p.outputs[1].audio_source = bid(98)
+    // Secondary mix naming a missing input.
+    p.secondary_mixes[0].program = SecondaryMixSource.Input { input: iid(97) }
+    // Stream target naming a missing output.
+    p.stream_targets[0].output = oid(96)
+    // Cue title action naming a missing input and stream target.
+    p.cue_lists[0].cues[0].actions.push(CueAction.TitleOn { input: InputTarget.Fixed { input: iid(95) } })
+    p.cue_lists[0].cues[0].actions.push(CueAction.Stream { target: 94, on: true })
+    // Grading library grade reference missing.
+    p.grading.program = Option.Some(GradeSource.Library { id: 93 })
+    let report = p.validate()
+    assert report_has_kind_code(report, "missing_reference")
+    assert pick_issue(report, "kind.scene.scene_id")
+    assert pick_issue(report, "kind.alias.target")
+    assert pick_issue(report, "video_source")
+    assert pick_issue(report, "audio_source")
+    assert pick_issue(report, "output")
+    assert pick_issue(report, "cue_lists.cues.actions.script") || pick_issue(report, "cue_lists.cues.actions.target")
+    assert pick_issue(report, "grading") || pick_issue(report, "grades")
+}
+
+test "bus routing cycles are rejected" {
+    let p = sample_project()?
+    p.audio_buses.push(AudioBus { id: bid(10), name: "Loop A".clone(), sends: [BusSend { destination: bid(11) }] })
+    p.audio_buses.push(AudioBus { id: bid(11), name: "Loop B".clone(), sends: [BusSend { destination: bid(10) }] })
+    let report = p.validate()
+    assert report_has_field_kind(report, "sends.destination", ValidationErrorKind.Cycle)
+    let count: u64 = 0
+    for error in report.errors {
+        if error.field == "sends.destination" && error.kind is .Cycle { count += 1 }
+    }
+    assert count == 2
+}
+
+test "scene, alias, secondary mix, logical output and audio input cycles are rejected" {
+    // Scene cycle: scene 3 <-> scene 4.
+    let p = sample_project()?
+    p.scenes.push(Scene { id: sid(3), name: "A".clone(), layers: [Layer { id: lid(1), name: "To B".clone(), source: SourceRef.Scene { id: sid(4) }, ..Layer {} }], ..Scene {} })
+    p.scenes.push(Scene { id: sid(4), name: "B".clone(), layers: [Layer { id: lid(1), name: "To A".clone(), source: SourceRef.Scene { id: sid(3) }, ..Layer {} }], ..Scene {} })
+    let report = p.validate()
+    assert report_has_field_kind(report, "layers.source", ValidationErrorKind.Cycle)
+
+    // Alias cycle: input 20 <-> input 21.
+    let pa = sample_project()?
+    pa.add_input(Input { id: iid(20), name: "Alias A".clone(), kind: InputKind.Alias { target: iid(21), crop: Option.None, effects: [], opacity: 255, mask: Option.None }, required_capabilities: [] })?
+    pa.add_input(Input { id: iid(21), name: "Alias B".clone(), kind: InputKind.Alias { target: iid(20), crop: Option.None, effects: [], opacity: 255, mask: Option.None }, required_capabilities: [] })?
+    let ra = pa.validate()
+    assert report_has_field_kind(ra, "kind.alias.target", ValidationErrorKind.Cycle)
+
+    // Secondary mix cycle: mix 3 -> 4 -> 3.
+    let pm = sample_project()?
+    pm.secondary_mixes.push(SecondaryMixConfig { number: MixBankIndex(3), name: "M3".clone(), mode: SecondaryMixMode.OutputOnly, program: SecondaryMixSource.Mix { number: MixBankIndex(4) }, preview: Option.None })
+    pm.secondary_mixes.push(SecondaryMixConfig { number: MixBankIndex(4), name: "M4".clone(), mode: SecondaryMixMode.OutputOnly, program: SecondaryMixSource.Mix { number: MixBankIndex(3) }, preview: Option.None })
+    let rm = pm.validate()
+    assert report_has_kind_code(rm, "cycle")
+
+    // Logical output multiview cycle: slot 2 <-> slot 3.
+    let pl = sample_project()?
+    pl.outputs.push(Output { id: oid(3), name: "Out 3".clone(), video_source: sid(1), audio_source: bid(1), startup: StartupPolicy.Stopped, required_capabilities: [] })
+    pl.outputs.push(Output { id: oid(4), name: "Out 4".clone(), video_source: sid(1), audio_source: bid(1), startup: StartupPolicy.Stopped, required_capabilities: [] })
+    pl.logical_outputs.push(LogicalOutputConfig { slot: LogicalOutputSlot(2), output: oid(3), source: LogicalOutputSource.MultiView { cells: [LogicalMultiViewCell.Output { slot: LogicalOutputSlot(3) }] }, overlays: LogicalOverlayPolicy.All, audio: LogicalAudioMap.Master })
+    pl.logical_outputs.push(LogicalOutputConfig { slot: LogicalOutputSlot(3), output: oid(4), source: LogicalOutputSource.MultiView { cells: [LogicalMultiViewCell.Output { slot: LogicalOutputSlot(2) }] }, overlays: LogicalOverlayPolicy.All, audio: LogicalAudioMap.Master })
+    let rl = pl.validate()
+    assert report_has_kind_code(rl, "cycle")
+
+    // Audio input cycle: scene input's audio_source points at itself.
+    let pc = sample_project()?
+    pc.inputs[0].kind = InputKind.Scene { scene_id: sid(1), audio_source: Option.Some(iid(1)) }
+    let rc = pc.validate()
+    assert report_has_field_kind(rc, "kind.scene.audio_source", ValidationErrorKind.Cycle)
+}
+
+test "self references, type mismatches and malformed capability keys are reported" {
+    let p = sample_project()?
+    p.inputs[6].kind = InputKind.Scene { scene_id: sid(2), audio_source: Option.Some(iid(7)) }
+    p.scenes[0].layers.push(Layer { id: lid(50), name: "Self".clone(), source: SourceRef.Scene { id: sid(1) }, ..Layer {} })
+    p.cue_lists[0].cues[0].actions.push(CueAction.TitleText { input: InputTarget.Fixed { input: iid(2) }, field: 1, text: "bad".clone() })
+    p.outputs[0].required_capabilities.push("Bad.Cap".clone())
+    p.inputs[0].required_capabilities.push("one".clone())
+    let report = p.validate()
+    assert report_has_kind_code(report, "self_reference")
+    assert report_has_field_kind(report, "layers.source", ValidationErrorKind.SelfReference)
+    assert report_has_kind_code(report, "format_mismatch")
+    assert report_has_kind_code(report, "malformed_capability_key")
+}
+
+test "layer, effect and ownership bounds are reported" {
+    let p = sample_project()?
+    p.inputs[0].name = "".clone()
+    p.scenes[0].layers[0].geometry.width = 0
+    p.scenes[0].layers[0].effects.push(LayerEffect { name: "warp".clone(), parameters: [1] })
+    p.scenes[0].layers[0].crop = Option.Some(CropRect { x: 1900, y: 0, width: 100, height: 100 })
+    p.audio_groups.groups[0].parent = Option.Some(1)
+    p.display_outputs[0].slot = DisplayOutputSlot(1)
+    p.display_outputs.push(DisplayOutputEntry { slot: DisplayOutputSlot(1), config: DisplayOutputConfig { display: DisplaySelector.Id { id: 42 }, ..DisplayOutputConfig {} } })
+    p.input_video_delays[0].frames = 601
+    p.scope_monitor.cadence_frames = 0
+    p.grading.luts[0].size = 1
+    let report = p.validate()
+    assert report_has_field_kind(report, "name", ValidationErrorKind.Empty)
+    assert report_has_field_kind(report, "layers.geometry", ValidationErrorKind.OutOfRange)
+    assert report_has_field_kind(report, "layers.effects", ValidationErrorKind.OutOfRange)
+    assert report_has_field_kind(report, "layers.crop", ValidationErrorKind.OutOfRange)
+    assert report_has_field_kind(report, "audio_groups.parent", ValidationErrorKind.Cycle)
+    assert report_has_field_kind(report, "display_outputs.slot", ValidationErrorKind.DuplicateId)
+    assert report_has_field_kind(report, "input_video_delays.frames", ValidationErrorKind.OutOfRange)
+    assert report_has_field_kind(report, "scope_monitor.cadence_frames", ValidationErrorKind.OutOfRange)
+    assert report_has_field_kind(report, "luts.size", ValidationErrorKind.OutOfRange)
+}
+
+test "unknown layer key input and title/media mismatch are reported" {
+    let p = sample_project()?
+    p.scenes[0].layers[0].key = Option.Some(LayerKey.Fill(FillLayerKey { key_input: iid(88), ..FillLayerKey {} }))
+    p.cue_lists[0].cues[0].actions.push(CueAction.Media { input: InputTarget.Fixed { input: iid(1) }, operation: CueMediaOperation.Play })
+    let report = p.validate()
+    assert report_has_field_kind(report, "layers.key.key_input", ValidationErrorKind.MissingReference { target: EntityRef.Input { id: 88 } })
+    assert report_has_field_kind(report, "cue_lists.cues.actions.input", ValidationErrorKind.FormatMismatch)
+}

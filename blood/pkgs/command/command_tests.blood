@@ -1,0 +1,1072 @@
+namespace freemix.command
+
+// ---------------------------------------------------------------------------
+// Shared test domain: a tiny value state, two event kinds, and mutations.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TestState {
+    pub value: i32,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TestEvent {
+    Changed(i32),
+    Audited,
+}
+
+@derive(Copy, Eq, Show)
+priv struct SetValue {
+    pub value: i32,
+}
+
+impl Mutation<TestState, TestEvent, i32> for SetValue {
+    fn apply(move mutation: SetValue, mut state: TestState, mut events: Vec<TestEvent>) -> Result<i32, Rejection> {
+        state.value = mutation.value
+        events.push(TestEvent.Changed(mutation.value))
+        events.push(TestEvent.Audited)
+        .Ok(mutation.value)
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum BatchCommand {
+    Set(i32),
+    FailAfterSetting(i32),
+    QuietSet(i32),
+}
+
+@derive(Copy, Eq, Show)
+priv struct BatchMutation {
+    pub command: BatchCommand,
+}
+
+impl Mutation<TestState, TestEvent, i32> for BatchMutation {
+    fn apply(move mutation: BatchMutation, mut state: TestState, mut events: Vec<TestEvent>) -> Result<i32, Rejection> {
+        match mutation.command {
+            .Set(value) => {
+                state.value = value
+                events.push(TestEvent.Changed(value))
+                events.push(TestEvent.Audited)
+                .Ok(value)
+            }
+            .FailAfterSetting(value) => {
+                state.value = value
+                events.push(TestEvent.Changed(value))
+                .Err(Rejection.new(RejectionCode.Conflict, "transaction command failed"))
+            }
+            .QuietSet(value) => {
+                state.value = value
+                .Ok(value)
+            }
+        }
+    }
+}
+
+priv fn set_value(state: TestState, value: i32) -> Result<SetValue, Rejection> {
+    if state.value == value {
+        .Err(Rejection.new(RejectionCode.Conflict, "value is already current"))
+    } else {
+        .Ok(SetValue { value })
+    }
+}
+
+priv fn prepare_batch(state: TestState, command: BatchCommand) -> Result<BatchMutation, Rejection> {
+    if state.value == -1000 {
+        .Err(Rejection.new(RejectionCode.InvalidCommand, "minimum value cannot be changed"))
+    } else {
+        .Ok(BatchMutation { command: command.clone() })
+    }
+}
+
+priv fn rejecting_set(_state: TestState, _value: i32) -> Result<SetValue, Rejection> {
+    Result<SetValue, Rejection>.Err(Rejection.new(RejectionCode.Conflict, "rejected"))
+}
+
+priv fn envelope(key: str, value: i32) -> CommandEnvelope<i32> {
+    CommandEnvelope.new(
+        CommandId.new("command-$key"),
+        IdempotencyKey.new(key.clone()),
+        value,
+    )
+}
+
+priv fn tx_envelope(key: str, move commands: Vec<BatchCommand>) -> CommandEnvelope<Transaction<BatchCommand>> fails { TransactionError } {
+    let tx = Transaction.new(commands)?
+    CommandEnvelope.new(
+        CommandId.new("transaction-$key"),
+        IdempotencyKey.new(key.clone()),
+        move tx,
+    )
+}
+
+priv fn empty_test_state() -> TestState { TestState { value: 0 } }
+
+// ---------------------------------------------------------------------------
+// Counters, envelope, receipts, JSON.
+// ---------------------------------------------------------------------------
+
+test "counters are typed and checked" {
+    assert Revision.new(4).checked_next()? == Revision.new(5)
+    assert EventSequence.new(9).checked_next()? == EventSequence.new(10)
+    assert StateEpoch.new(0).checked_next()? == StateEpoch.new(1)
+    assert RuntimeGeneration.new(3).checked_next()? == RuntimeGeneration.new(4)
+    assert RuntimeSequence.new(1).checked_next()? == RuntimeSequence.new(2)
+    let overflow = try Revision.new(std.u64.MAX).checked_next()
+    assert overflow.is_err()
+    assert Revision.new(7).get() == 7
+    assert ReceiptLimit.check(0).is_none()
+    assert ReceiptLimit.check(1).is_some()
+}
+
+test "rejection codes are stable snake_case values" {
+    assert RejectionCode.RevisionConflict.as_str() == "revision_conflict"
+    assert RejectionCode.DeadlineExceeded.as_str() == "deadline_exceeded"
+    assert RejectionCode.PermissionDenied.as_str() == "permission_denied"
+    assert RejectionCode.InvalidCommand.as_str() == "invalid_command"
+    assert RejectionCode.NotFound.as_str() == "not_found"
+    assert RejectionCode.Unavailable.as_str() == "unavailable"
+    assert RejectionCode.ResourceExhausted.as_str() == "resource_exhausted"
+    assert RejectionCode.Internal.as_str() == "internal"
+    assert RejectionCode.Conflict.as_str() == "conflict"
+}
+
+test "deadline allows work at the exact boundary" {
+    let deadline = Deadline.from_millis(100)
+    assert deadline.as_millis() == 100
+    assert !deadline.is_exceeded_at(100)
+    assert deadline.is_exceeded_at(101)
+    assert !deadline.is_exceeded_at(0)
+}
+
+test "envelope builders set expectations and deadline" {
+    let base: CommandEnvelope<i32> = CommandEnvelope.new(
+        CommandId.new("c1"),
+        IdempotencyKey.new("k1"),
+        42,
+    )
+    assert base.expected_revision.is_none()
+    assert base.deadline.is_none()
+    let guarded = base.expecting(Revision.new(5)).with_deadline(Deadline.from_millis(90))
+    assert guarded.expected_revision == .Some(Revision.new(5))
+    assert guarded.deadline == .Some(Deadline.from_millis(90))
+    assert guarded.id.as_str() == "c1"
+    assert guarded.idempotency_key.as_str() == "k1"
+    assert guarded.command == 42
+}
+
+test "receipt json round trips accepted and refused shapes" {
+    let accepted: CommandReceipt<i32> = CommandReceipt.Accepted {
+        command_id: CommandId.new("cmd-1"),
+        acceptance: AcceptedReceipt {
+            revision: Revision.new(4),
+            result: 17,
+        },
+    }
+    let accepted_wire = std.json.encode(accepted.clone())
+    let accepted_back = std.json.decode<CommandReceipt<i32>>(accepted_wire)?
+    assert accepted_back == accepted
+    assert accepted.command_id() == CommandId.new("cmd-1")
+    assert accepted.is_accepted()
+    assert accepted.accepted().get()?.revision == Revision.new(4)
+    assert accepted.rejected().is_none()
+
+    let rejection = Rejection.new(RejectionCode.InvalidCommand, "value exceeds its limit of 8")
+        .with_field(FieldIssue.new("value", "out_of_range", "must be at most 8"))
+        .retryable(true)
+        .with_reason(RefusalReason.bounds("value", 8))
+    let refused: CommandReceipt<i32> = CommandReceipt.Rejected {
+        command_id: CommandId.new("cmd-2"),
+        rejection: RejectedReceipt {
+            rejection: rejection.clone(),
+            current_revision: Revision.new(3),
+        },
+    }
+    let refused_wire = std.json.encode(refused.clone())
+    let refused_back = std.json.decode<CommandReceipt<i32>>(refused_wire)?
+    assert refused_back == refused
+    assert !refused.is_accepted()
+    assert refused.accepted().is_none()
+    let rejected = refused.rejected().get()?
+    assert rejected.current_revision == Revision.new(3)
+    assert rejected.rejection.code == RejectionCode.InvalidCommand
+    assert rejected.rejection.retryable
+    assert rejected.rejection.fields.len() == 1
+    assert rejected.rejection.fields[0].field == "value"
+    assert rejected.rejection.reason == .Some(RefusalReason.bounds("value", 8))
+}
+
+test "envelope json round trips" {
+    let env: CommandEnvelope<i32> = CommandEnvelope.new(
+        CommandId.new("cmd-json"),
+        IdempotencyKey.new("key-json"),
+        99i32,
+    ).expecting(Revision.new(12)).with_deadline(Deadline.from_millis(555))
+    let wire = std.json.encode(env.clone())
+    let back = std.json.decode<CommandEnvelope<i32>>(wire)?
+    assert back == env
+}
+
+// ---------------------------------------------------------------------------
+// Refusal reasons and wire tokens.
+// ---------------------------------------------------------------------------
+
+test "wide id decimal formatting and parsing cover the 128-bit range" {
+    assert WideId.zero().is_zero()
+    assert WideId.zero().to_decimal() == "0"
+    let one = WideId.from_u64(1)
+    assert one.to_decimal() == "1"
+    let max = WideId { hi: std.u64.MAX, lo: std.u64.MAX }
+    let max_text = max.to_decimal()
+    assert max_text == "340282366920938463463374607431768211455"
+    let parsed = WideId.from_decimal(max_text)
+    assert parsed is .Some(v) && v == max
+    let too_big = WideId.from_decimal("340282366920938463463374607431768211456")
+    assert too_big.is_none()
+    let two64 = WideId { hi: 1, lo: 0 }
+    assert two64.to_decimal() == "18446744073709551616"
+    assert WideId.from_decimal("18446744073709551616") is .Some(v) && v == two64
+    assert WideId.from_decimal("").is_none()
+    assert WideId.from_decimal("01").is_some()
+    assert WideId.from_decimal("-1").is_none()
+    assert WideId.from_decimal("12a").is_none()
+}
+
+test "refusal tokens round trip every structured reason shape" {
+    let reasons: Vec<RefusalReason> = []
+    reasons.push(RefusalReason.PermissionDenied)
+    reasons.push(RefusalReason.DeadlineExceeded)
+    reasons.push(RefusalReason.RevisionConflict { current: 7 })
+    reasons.push(RefusalReason.UnknownId { kind: .Input, id: WideId { hi: 1, lo: 2 } })
+    reasons.push(RefusalReason.DuplicateId { kind: .CueList, id: WideId.from_u64(99) })
+    reasons.push(RefusalReason.DuplicateName)
+    reasons.push(RefusalReason.InvalidName { max_bytes: 128 })
+    reasons.push(RefusalReason.ProjectLocked)
+    reasons.push(RefusalReason.InputLocked { input: WideId { hi: 0, lo: 42 } })
+    reasons.push(RefusalReason.InputInUse {
+        input: WideId.from_u64(5),
+        usage: InputUse.Program,
+    })
+    reasons.push(RefusalReason.InputInUse {
+        input: WideId.from_u64(5),
+        usage: InputUse.Overlay { channel: 3 },
+    })
+    reasons.push(RefusalReason.InputInUse {
+        input: WideId.from_u64(5),
+        usage: InputUse.CueAction { list: 2, cue: 9 },
+    })
+    reasons.push(RefusalReason.InputInUse {
+        input: WideId.from_u64(5),
+        usage: InputUse.SceneLayer { scene: WideId { hi: 3, lo: 4 } },
+    })
+    reasons.push(RefusalReason.DisplayInUse { slot: 2 })
+    reasons.push(RefusalReason.bounds("frame_count", 60))
+    reasons.push(RefusalReason.NothingToUndo)
+    reasons.push(RefusalReason.NothingToRedo)
+    reasons.push(RefusalReason.HistoryConflict)
+    reasons.push(RefusalReason.HistoryDrift)
+    reasons.push(RefusalReason.StingerRealizing { slot: 4 })
+    reasons.push(RefusalReason.PlaylistTakeScheduled { frame: 900 })
+    reasons.push(RefusalReason.CueScheduled { frame: 12 })
+    reasons.push(RefusalReason.NoCueOnStandby)
+    reasons.push(RefusalReason.CueRunning { cue: 44 })
+    reasons.push(RefusalReason.ScriptFailed {
+        failure: .InstructionBudget,
+        line: 3,
+        column: 17,
+    })
+    reasons.push(RefusalReason.ScriptRunning { script: 8 })
+    reasons.push(RefusalReason.NotDurable)
+    reasons.push(RefusalReason.RateLimited)
+    reasons.push(RefusalReason.RuntimeUnsupported)
+    for reason in reasons {
+        let tok = reason.token()
+        let text = tok ?? ""
+        assert text.len() > 0
+        assert text.starts_with(reason.kind())
+        let parsed = RefusalReason.from_token(text)
+        if parsed is .Some(back) {
+            assert back == reason
+            assert (back.token() ?? "") == text
+        } else {
+            assert false
+        }
+    }
+}
+
+test "refusal token rejects malformed and noncanonical input" {
+    assert RefusalReason.from_token("").is_none()
+    assert RefusalReason.from_token("bogus").is_none()
+    assert RefusalReason.from_token("revision_conflict:01").is_none()
+    assert RefusalReason.from_token("revision_conflict:-1").is_none()
+    assert RefusalReason.from_token("revision_conflict").is_none()
+    assert RefusalReason.from_token("revision_conflict:1:extra").is_none()
+    assert RefusalReason.from_token("unknown_id:nope:1").is_none()
+    assert RefusalReason.from_token("unknown_id:input:01").is_none()
+    assert RefusalReason.from_token("display_in_use:0").is_none()
+    assert RefusalReason.from_token("stinger_realizing:0").is_none()
+    assert RefusalReason.from_token("script_running:0").is_none()
+    assert RefusalReason.from_token("script_failed:syntax:0:1").is_none()
+    assert RefusalReason.from_token("script_failed:nope:1:1").is_none()
+    assert RefusalReason.from_token("script_failed:syntax:1:2:extra").is_none()
+    assert RefusalReason.from_token("bounds_exceeded:Bad:2").is_none()
+    assert RefusalReason.from_token("bounds_exceeded:bad-token:2").is_none()
+    assert RefusalReason.from_token("input_in_use:1:overlay:0").is_none()
+    assert RefusalReason.from_token("input_in_use:1:cue_action:2").is_none()
+    assert RefusalReason.from_token("input_in_use:1:cue_action:2:3:extra").is_none()
+    assert RefusalReason.from_token("input_in_use:01:program").is_none()
+}
+
+test "non-tokenizable reasons have no token" {
+    assert RefusalReason.DisplayInUse { slot: 0 }.token().is_none()
+    assert RefusalReason.StingerRealizing { slot: 0 }.token().is_none()
+    assert RefusalReason.ScriptRunning { script: 0 }.token().is_none()
+    assert RefusalReason.ScriptFailed { failure: .Syntax, line: 0, column: 1 }.token().is_none()
+    assert RefusalReason.ScriptFailed { failure: .Syntax, line: 1, column: 0 }.token().is_none()
+    assert RefusalReason.InputInUse { input: WideId.from_u64(1), usage: .Overlay { channel: 0 } }.token().is_none()
+    assert RefusalReason.InputInUse { input: WideId.from_u64(1), usage: .Stinger { slot: 0 } }.token().is_none()
+    assert RefusalReason.BoundsExceeded { field: "", max: 3 }.token().is_none()
+    assert RefusalReason.BoundsExceeded { field: "Upper", max: 3 }.token().is_none()
+    assert RefusalReason.BoundsExceeded { field: std.text.repeat("a", MAX_REFUSAL_FIELD_BYTES + 1), max: 3 }.token().is_none()
+    assert RefusalReason.field_is_valid("input_name")
+    assert !RefusalReason.field_is_valid("")
+    assert !RefusalReason.field_is_valid("bad-name")
+    assert !RefusalReason.field_is_valid("UPPER")
+    assert !RefusalReason.field_is_valid(std.text.repeat("a", MAX_REFUSAL_FIELD_BYTES + 1))
+}
+
+test "refusal reasons imply coarse rejection codes" {
+    assert RefusalReason.implied_by(RejectionCode.PermissionDenied, 4) == .Some(RefusalReason.PermissionDenied)
+    assert RefusalReason.implied_by(RejectionCode.DeadlineExceeded, 4) == .Some(RefusalReason.DeadlineExceeded)
+    assert RefusalReason.implied_by(RejectionCode.RevisionConflict, 4) == .Some(RefusalReason.RevisionConflict { current: 4 })
+    assert RefusalReason.implied_by(RejectionCode.Conflict, 4).is_none()
+    assert RefusalReason.ProjectLocked.kind() == "project_locked"
+    assert RefusalReason.ProjectLocked.message() == "the project padlock is engaged"
+    assert RefusalReason.InputLocked { input: WideId.from_u64(3) }.message() == "input 3's padlock is engaged"
+    assert RefusalReason.bounds("frame_count", 60).message() == "frame_count exceeds its limit of 60"
+    assert ScriptFailureKind.InstructionBudget.is_budget()
+    assert !ScriptFailureKind.Syntax.is_budget()
+    assert ScriptFailureKind.from_token("wait_frames") == .Some(ScriptFailureKind.WaitFramesBudget)
+    assert ScriptFailureKind.from_token("nope").is_none()
+    assert IdKind.from_token("playlist_entry") == .Some(IdKind.PlaylistEntry)
+    assert IdKind.from_token("Input").is_none()
+    assert IdKind.Input.noun() == "input"
+    assert InputUse.Program.message() == "on Program"
+    assert InputUse.Overlay { channel: 2 }.message() == "the source of overlay 2"
+    assert InputUse.CueAction { list: 1, cue: 2 }.token() == "cue_action:1:2"
+    assert RefusalReason.bounds("a", 1) == RefusalReason.BoundsExceeded { field: "a", max: 1 }
+}
+
+test "refusal reason json round trips structured details" {
+    let reason = RefusalReason.InputInUse {
+        input: WideId { hi: 2, lo: 3 },
+        usage: InputUse.SceneAudioSource { scene_input: WideId.from_u64(9) },
+    }
+    let wire = std.json.encode(reason.clone())
+    let back = std.json.decode<RefusalReason>(wire)?
+    assert back == reason
+    let bounds = RefusalReason.bounds("items", 256)
+    assert std.json.decode<RefusalReason>(std.json.encode(bounds.clone()))? == bounds
+}
+
+// ---------------------------------------------------------------------------
+// FaultDetail.
+// ---------------------------------------------------------------------------
+
+test "fault messages are bounded single lines" {
+    assert bound_fault_message("  a\nb\tc\u{7}  ") == "a b c"
+    let long = std.text.repeat("é", MAX_FAULT_MESSAGE_BYTES)
+    let bounded = bound_fault_message(long)
+    assert bounded.len() <= MAX_FAULT_MESSAGE_BYTES
+    assert bounded.len() >= MAX_FAULT_MESSAGE_BYTES - 1
+    assert FaultDetail.message_is_valid(bounded)
+    let spaced = "${std.text.repeat("a", MAX_FAULT_MESSAGE_BYTES - 1)} b"
+    assert bound_fault_message(spaced) == std.text.repeat("a", MAX_FAULT_MESSAGE_BYTES - 1)
+    assert !FaultDetail.message_is_valid("")
+    assert !FaultDetail.message_is_valid(" a")
+    assert !FaultDetail.message_is_valid("a ")
+    assert !FaultDetail.message_is_valid("a\nb")
+    assert !FaultDetail.message_is_valid(std.text.repeat("a", MAX_FAULT_MESSAGE_BYTES + 1))
+    assert FaultDetail.message_is_valid("a b")
+}
+
+test "a fault detail keeps the refusal reason and never goes blank" {
+    let rejection = Rejection.new(RejectionCode.Conflict, "input 3 is on Program\n")
+        .with_reason(RefusalReason.ProjectLocked)
+    let detail = FaultDetail.of(rejection)
+    assert detail.message == "input 3 is on Program"
+    assert detail.reason == .Some(RefusalReason.ProjectLocked)
+    assert detail.is_valid()
+    assert FaultDetail.new(.Some(RefusalReason.ProjectLocked), " \n ").message == "the project padlock is engaged"
+    assert FaultDetail.new(.None, "").message == "the action was refused"
+    assert FaultDetail.new(.None, "x").is_valid()
+    let invalid_reason = FaultDetail {
+        reason: .Some(RefusalReason.ScriptRunning { script: 0 }),
+        message: "x".clone(),
+    }
+    assert !invalid_reason.is_valid()
+    let wire = std.json.encode(detail.clone())
+    assert std.json.decode<FaultDetail>(wire)? == detail
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Draw)
+priv enum TestDomain { Video, Audio }
+
+test "lifecycle tracks each domain until aggregate realization" {
+    let lifecycle: Lifecycle<TestDomain, str> = Lifecycle.new(Revision.new(12))
+    assert lifecycle.revision() == Revision.new(12)
+    assert lifecycle.phase() == LifecyclePhase.Accepted
+    assert lifecycle.phase().is_active()
+    assert lifecycle.record_count() == 1
+    lifecycle.begin_preparing()?
+    assert lifecycle.phase() == LifecyclePhase.Preparing
+    let domains: Vec<ScheduledDomain<TestDomain>> = []
+    domains.push(ScheduledDomain.new(TestDomain.Video, 1_000))
+    domains.push(ScheduledDomain.new(TestDomain.Audio, 48_000))
+    lifecycle.schedule(move domains)?
+    assert lifecycle.phase() == LifecyclePhase.Scheduled
+    assert lifecycle.generation(TestDomain.Video).is_none()
+    lifecycle.realize(TestDomain.Video, RuntimeGeneration.new(4))?
+    assert lifecycle.phase() == LifecyclePhase.Scheduled
+    assert lifecycle.generation(TestDomain.Video) == .Some(RuntimeGeneration.new(4))
+    lifecycle.realize(TestDomain.Audio, RuntimeGeneration.new(9))?
+    assert lifecycle.phase() == LifecyclePhase.Realized
+    assert lifecycle.phase().is_terminal()
+    assert lifecycle.generation(TestDomain.Audio) == .Some(RuntimeGeneration.new(9))
+    let records = lifecycle.records()
+    assert records.len() == 5
+    let seqs: Vec<u64> = []
+    for record in records {
+        seqs.push(record.sequence.get())
+        assert record.revision == Revision.new(12)
+    }
+    let expected_seqs: Vec<u64> = [1u64, 2, 3, 4, 5].to_vec()
+    assert seqs == expected_seqs
+}
+
+test "failed and superseded are terminal" {
+    let failed: Lifecycle<TestDomain, str> = Lifecycle.new(Revision.new(2))
+    failed.begin_preparing()?
+    failed.fail("device lost", FailureDisposition.RetainedForRetry)?
+    assert failed.phase() == LifecyclePhase.Failed
+    assert failed.phase().is_terminal()
+    let again = try failed.begin_preparing()
+    assert again.is_err()
+    match again {
+        .Ok(_) => assert false,
+        .Err(err) => match err {
+            .InvalidTransition { from, to } => {
+                assert from == LifecyclePhase.Failed
+                assert to == LifecyclePhase.Preparing
+            }
+            _ => assert false,
+        },
+    }
+
+    let superseded: Lifecycle<TestDomain, str> = Lifecycle.new(Revision.new(3))
+    superseded.supersede(Revision.new(4))?
+    assert superseded.phase() == LifecyclePhase.Superseded
+    let records = superseded.records()
+    assert records.len() == 2
+    match records[1].event {
+        .Superseded { by_revision } => assert by_revision == Revision.new(4),
+        _ => assert false,
+    }
+}
+
+test "invalid domain transitions do not append events" {
+    let lifecycle: Lifecycle<TestDomain, str> = Lifecycle.new(Revision.new(1))
+    lifecycle.begin_preparing()?
+    let domains: Vec<ScheduledDomain<TestDomain>> = [ScheduledDomain.new(TestDomain.Video, 20)].to_vec()
+    lifecycle.schedule(move domains)?
+    let count = lifecycle.record_count()
+    let unknown = try lifecycle.realize(TestDomain.Audio, RuntimeGeneration.new(2))
+    assert unknown.is_err()
+    match unknown {
+        .Err(.UnknownDomain) => (),
+        _ => assert false,
+    }
+    assert lifecycle.record_count() == count
+    lifecycle.realize(TestDomain.Video, RuntimeGeneration.new(2))?
+    assert lifecycle.phase() == LifecyclePhase.Realized
+    let count_after = lifecycle.record_count()
+    let again = try lifecycle.realize(TestDomain.Video, RuntimeGeneration.new(3))
+    assert again.is_err()
+    match again {
+        .Err(.InvalidTransition { from, to }) => {
+            assert from == LifecyclePhase.Realized
+            assert to == LifecyclePhase.Realized
+        }
+        _ => assert false,
+    }
+    assert lifecycle.record_count() == count_after
+}
+
+test "schedule rejects empty and duplicate domains without transitioning" {
+    let lifecycle: Lifecycle<TestDomain, str> = Lifecycle.new(Revision.new(1))
+    lifecycle.begin_preparing()?
+    let empty: Vec<ScheduledDomain<TestDomain>> = []
+    let res = try lifecycle.schedule(move empty)
+    assert res.is_err()
+    match res {
+        .Err(.EmptySchedule) => (),
+        _ => assert false,
+    }
+    let dup: Vec<ScheduledDomain<TestDomain>> = [
+        ScheduledDomain.new(TestDomain.Video, 1),
+        ScheduledDomain.new(TestDomain.Video, 2),
+    ].to_vec()
+    let dup_res = try lifecycle.schedule(move dup)
+    assert dup_res.is_err()
+    match dup_res {
+        .Err(.DuplicateDomain) => (),
+        _ => assert false,
+    }
+    assert lifecycle.phase() == LifecyclePhase.Preparing
+    assert lifecycle.record_count() == 2
+}
+
+test "supersede requires a strictly newer revision and realizes reject duplicates" {
+    let lifecycle: Lifecycle<TestDomain, str> = Lifecycle.new(Revision.new(5))
+    let same = try lifecycle.supersede(Revision.new(5))
+    assert same.is_err()
+    match same {
+        .Err(.InvalidSupersedingRevision) => (),
+        _ => assert false,
+    }
+    assert lifecycle.phase() == LifecyclePhase.Accepted
+    let older = try lifecycle.supersede(Revision.new(4))
+    assert older.is_err()
+    lifecycle.begin_preparing()?
+    let domains: Vec<ScheduledDomain<TestDomain>> = [
+        ScheduledDomain.new(TestDomain.Video, 10),
+        ScheduledDomain.new(TestDomain.Audio, 20),
+    ].to_vec()
+    lifecycle.schedule(move domains)?
+    lifecycle.realize(TestDomain.Video, RuntimeGeneration.new(1))?
+    let dup = try lifecycle.realize(TestDomain.Video, RuntimeGeneration.new(2))
+    assert dup.is_err()
+    match dup {
+        .Err(.DomainAlreadyRealized) => (),
+        _ => assert false,
+    }
+    assert lifecycle.phase() == LifecyclePhase.Scheduled
+}
+
+test "lifecycle record json round trips" {
+    let record: LifecycleRecord<TestDomain, str> = LifecycleRecord {
+        revision: Revision.new(3),
+        sequence: RuntimeSequence.new(2),
+        event: LifecycleEvent.Realized {
+            domain: TestDomain.Video,
+            generation: RuntimeGeneration.new(7),
+        },
+    }
+    let wire = std.json.encode(record.clone())
+    assert std.json.decode<LifecycleRecord<TestDomain, str>>(wire)? == record
+}
+
+// ---------------------------------------------------------------------------
+// Transaction bounds.
+// ---------------------------------------------------------------------------
+
+test "transactions are nonempty and bounded" {
+    let empty: Vec<BatchCommand> = []
+    let empty_res = try Transaction.new(empty)
+    assert empty_res.is_err()
+    match empty_res {
+        .Err(.Empty) => (),
+        _ => assert false,
+    }
+    let max_cmds = Vec.filled(MAX_TRANSACTION_COMMANDS, BatchCommand.QuietSet(1))
+    let maximum = Transaction.new(max_cmds)?
+    assert maximum.len() == MAX_TRANSACTION_COMMANDS
+    assert !maximum.is_empty()
+    assert maximum.validated_len() == MAX_TRANSACTION_COMMANDS
+    let over_cmds = Vec.filled(MAX_TRANSACTION_COMMANDS + 1, BatchCommand.QuietSet(1))
+    let over_res = try Transaction.new(over_cmds)
+    assert over_res.is_err()
+    match over_res {
+        .Err(.TooManyCommands { maximum }) => assert maximum == MAX_TRANSACTION_COMMANDS,
+        _ => assert false,
+    }
+    let three: Vec<BatchCommand> = [BatchCommand.Set(1), BatchCommand.Set(2), BatchCommand.Set(3)].to_vec()
+    let tx = Transaction.new(three)?
+    assert tx.len() == 3
+    let copied = tx.commands()
+    assert copied.len() == 3
+    let moved = tx.into_commands()
+    assert moved.len() == 3
+    assert TransactionError.Empty.message() == "a transaction must contain at least one command"
+}
+
+// ---------------------------------------------------------------------------
+// Scoped single-use refusal tokens.
+// ---------------------------------------------------------------------------
+
+test "scoped refusal token is single-use and deadline-bounded" {
+    let scope = RefusalScope.Command { id: 7 }
+    let deadline = Deadline.from_millis(100)
+    let ticket = ScopedRefusalToken.issue(RefusalReason.ProjectLocked, scope, deadline)?
+    assert ticket.state == RefusalTokenState.Active
+    assert !ticket.state.is_terminal()
+    assert ticket.token_text() == .Some("project_locked")
+    ticket.validate(scope, 100)?
+    assert ticket.state == RefusalTokenState.Active
+    let wrong_scope = try ticket.validate(RefusalScope.Command { id: 8 }, 100)
+    assert wrong_scope.is_err()
+    match wrong_scope {
+        .Err(.MismatchedScope) => (),
+        _ => assert false,
+    }
+    let expired = try ticket.validate(scope, 101)
+    assert expired.is_err()
+    match expired {
+        .Err(.Expired) => (),
+        _ => assert false,
+    }
+    assert ticket.state == RefusalTokenState.Active
+    let reason = ticket.redeem(scope, 50)?
+    assert reason == RefusalReason.ProjectLocked
+    assert ticket.state == RefusalTokenState.Redeemed
+    assert ticket.state.is_terminal()
+    let reused = try ticket.redeem(scope, 50)
+    assert reused.is_err()
+    match reused {
+        .Err(.AlreadyUsed) => (),
+        _ => assert false,
+    }
+}
+
+test "invalid or revoked refusal tokens cannot be redeemed" {
+    let scope = RefusalScope.Script { script: 2 }
+    let bad = try ScopedRefusalToken.issue(RefusalReason.ScriptRunning { script: 0 }, scope, Deadline.from_millis(10))
+    assert bad.is_err()
+    match bad {
+        .Err(.InvalidReason) => (),
+        _ => assert false,
+    }
+    let revoked = ScopedRefusalToken.issue(RefusalReason.RevisionConflict { current: 4 }, scope, Deadline.from_millis(10))?
+    revoked.revoke()?
+    assert revoked.state == RefusalTokenState.Revoked
+    let redeemed = try revoked.redeem(scope, 0)
+    assert redeemed.is_err()
+    match redeemed {
+        .Err(.Revoked) => (),
+        _ => assert false,
+    }
+    let revoked_again = try revoked.revoke()
+    assert revoked_again.is_err()
+    assert RefusalTokenError.Expired.message() == "the refusal token has expired"
+    let wire = std.json.encode(revoked.clone())
+    assert std.json.decode<ScopedRefusalToken>(wire)? == revoked
+}
+
+// ---------------------------------------------------------------------------
+// Command machine.
+// ---------------------------------------------------------------------------
+
+test "accepted commands advance revision and order events" {
+    let commands: CommandState<TestState, i32> =
+        CommandState.new(TestState { value: 0 }, StateEpoch.new(7))
+    let first: ApplyOutcome<i32, TestEvent> = commands.apply(envelope("one", 10), 0, { state, value => set_value(state, value) })
+    let second: ApplyOutcome<i32, TestEvent> = commands.apply(envelope("two", 20), 0, { state, value => set_value(state, value) })
+    assert commands.state().value == 20
+    assert commands.revision() == Revision.new(2)
+    assert first.receipt.accepted().get()?.revision == Revision.new(1)
+    assert second.receipt.accepted().get()?.revision == Revision.new(2)
+    assert first.events.len() == 2
+    assert first.events[0].sequence == EventSequence.new(1)
+    assert first.events[0].revision == Revision.new(1)
+    assert first.events[1].sequence == EventSequence.new(2)
+    assert first.events[1].revision == Revision.new(1)
+    assert second.events[0].sequence == EventSequence.new(3)
+    assert second.events[1].sequence == EventSequence.new(4)
+    assert second.events[1].revision == Revision.new(2)
+    for event in second.events {
+        assert event.state_epoch == StateEpoch.new(7)
+    }
+    assert !first.replayed && !second.replayed
+}
+
+test "duplicate key replays original receipt without running mutation" {
+    let commands: CommandState<TestState, i32> =
+        CommandState.new(TestState { value: 0 }, StateEpoch.new(1))
+    let original: ApplyOutcome<i32, TestEvent> = commands.apply(envelope("same", 10), 0, { state, value => set_value(state, value) })
+    let duplicate: ApplyOutcome<i32, TestEvent> = commands.apply(envelope("same", 99), 0, { state, value => set_value(state, value) })
+    assert duplicate.replayed
+    assert duplicate.receipt == original.receipt
+    assert duplicate.events.len() == 0
+    assert commands.state().value == 10
+    assert commands.revision() == Revision.new(1)
+}
+
+test "rejected result is also replayed by idempotency key" {
+    let commands: CommandState<TestState, i32> =
+        CommandState.new(TestState { value: 0 }, StateEpoch.new(1))
+    let invalid = Rejection.new(RejectionCode.InvalidCommand, "bad value")
+        .with_field(FieldIssue.new("value", "out_of_range", "must be positive"))
+    let guard = invalid.clone()
+    let first: ApplyOutcome<i32, TestEvent> = commands.apply(envelope("invalid", -1), 0, { _state, _value => Result<SetValue, Rejection>.Err(guard.clone()) })
+    let replay: ApplyOutcome<i32, TestEvent> = commands.apply(envelope("invalid", 1), 0, { state, value => set_value(state, value) })
+    assert replay.replayed
+    assert replay.receipt == first.receipt
+    assert replay.events.len() == 0
+    assert commands.revision() == Revision.new(0)
+    assert commands.state().value == 0
+    assert first.receipt.rejected().get()?.rejection.code == RejectionCode.InvalidCommand
+    assert first.receipt.rejected().get()?.rejection.fields.len() == 1
+}
+
+test "optimistic revision conflict does not run or advance" {
+    let commands: CommandState<TestState, i32> =
+        CommandState.new(TestState { value: 2 }, StateEpoch.new(1))
+    let stale = envelope("stale", 3).expecting(Revision.new(9))
+    let outcome: ApplyOutcome<i32, TestEvent> = commands.apply(stale, 0, { state, value => set_value(state, value) })
+    let rejection = outcome.receipt.rejected().get()?
+    assert rejection.rejection.code == RejectionCode.RevisionConflict
+    assert rejection.rejection.retryable
+    assert rejection.rejection.reason == .Some(RefusalReason.RevisionConflict { current: 0 })
+    assert rejection.current_revision == Revision.new(0)
+    assert commands.state().value == 2
+    assert outcome.events.len() == 0
+}
+
+test "failed mutation rolls back state events and revision" {
+    let commands: CommandState<TestState, i32> =
+        CommandState.new(TestState { value: 5 }, StateEpoch.new(1))
+    let failure = Rejection.new(RejectionCode.Conflict, "second operation failed")
+    let outcome: ApplyOutcome<i32, TestEvent> = commands.apply(envelope("atomic", 8), 0, { _state, _value => Result<SetValue, Rejection>.Err(failure.clone()) })
+    assert commands.state().value == 5
+    assert commands.revision() == Revision.new(0)
+    assert commands.event_sequence() == EventSequence.new(0)
+    assert outcome.events.len() == 0
+    assert outcome.receipt.rejected().get()?.rejection.code == RejectionCode.Conflict
+}
+
+test "expired deadline is rejected before preparation and exact boundary passes" {
+    let commands: CommandState<TestState, i32> =
+        CommandState.new(TestState { value: 0 }, StateEpoch.new(1))
+    let expired = envelope("late", 1).with_deadline(Deadline.from_millis(10))
+    let late: ApplyOutcome<i32, TestEvent> = commands.apply(expired, 11, { state, value => set_value(state, value) })
+    assert late.receipt.rejected().get()?.rejection.code == RejectionCode.DeadlineExceeded
+    assert late.receipt.rejected().get()?.rejection.reason == .Some(RefusalReason.DeadlineExceeded)
+    assert commands.state().value == 0
+    assert commands.revision() == Revision.new(0)
+    let boundary = envelope("boundary", 4).with_deadline(Deadline.from_millis(10))
+    let ok: ApplyOutcome<i32, TestEvent> = commands.apply(boundary, 10, { state, value => set_value(state, value) })
+    assert ok.receipt.is_accepted()
+    assert commands.state().value == 4
+}
+
+test "duplicate receipt keeps original command id" {
+    let commands: CommandState<TestState, i32> =
+        CommandState.new(TestState { value: 0 }, StateEpoch.new(1))
+    let original: ApplyOutcome<i32, TestEvent> = commands.apply(envelope("key", 1), 0, { state, value => set_value(state, value) })
+    let duplicate_env = CommandEnvelope.new(
+        CommandId.new("different-id"),
+        IdempotencyKey.new("key"),
+        2,
+    )
+    let duplicate: ApplyOutcome<i32, TestEvent> = commands.apply(duplicate_env, 0, { state, value => set_value(state, value) })
+    assert original.receipt.command_id() == CommandId.new("command-key")
+    assert duplicate.receipt.command_id() == original.receipt.command_id()
+    assert duplicate.replayed
+}
+
+test "restored receipt prevents reapplying an action after restart" {
+    let receipt: CommandReceipt<i32> = CommandReceipt.Accepted {
+        command_id: CommandId.new("before-restart"),
+        acceptance: AcceptedReceipt {
+            revision: Revision.new(8),
+            result: 17,
+        },
+    }
+    let receipts: Vec<(IdempotencyKey, CommandReceipt<i32>)> = []
+    receipts.push((IdempotencyKey.new("durable-key"), receipt.clone()))
+    let commands: CommandState<TestState, i32> = CommandState.restore_with_receipts(
+        TestState { value: 17 },
+        StateEpoch.new(2),
+        Revision.new(8),
+        EventSequence.new(14),
+        move receipts,
+    )
+    let replay: ApplyOutcome<i32, TestEvent> = commands.apply(
+        CommandEnvelope.new(CommandId.new("retry"), IdempotencyKey.new("durable-key"), 99i32),
+        0,
+        { state, value => set_value(state, value) },
+    )
+    assert replay.replayed
+    assert replay.receipt == receipt
+    assert commands.state().value == 17
+    assert commands.revision() == Revision.new(8)
+}
+
+test "later transaction failure rolls back every mutation" {
+    let commands: CommandState<TestState, Vec<i32>> =
+        CommandState.new(TestState { value: 5 }, StateEpoch.new(1))
+    let cmds: Vec<BatchCommand> = [
+        BatchCommand.Set(8),
+        BatchCommand.FailAfterSetting(13),
+    ].to_vec()
+    let env = tx_envelope("rollback", move cmds)?
+    let outcome: PrepareOutcome<TestState, Vec<i32>, TestEvent> = commands.prepare_transaction(env, 0, { state, command => prepare_batch(state, command) })
+    let prepared = outcome.prepared().get()?
+    assert prepared.draft().value == 5
+    assert prepared.event_count() == 0
+    assert prepared.receipt().rejected().get()?.rejection.code == RejectionCode.Conflict
+    let applied: ApplyOutcome<Vec<i32>, TestEvent> = commands.commit(prepared)?
+    assert applied.events.len() == 0
+    assert commands.state().value == 5
+    assert commands.revision() == Revision.new(0)
+    assert commands.event_sequence() == EventSequence.new(0)
+}
+
+test "aborting prepared work leaves authority and receipts untouched" {
+    let commands: CommandState<TestState, i32> =
+        CommandState.new(TestState { value: 1 }, StateEpoch.new(4))
+    let key = IdempotencyKey.new("abort")
+    let outcome: PrepareOutcome<TestState, i32, TestEvent> = commands.prepare(envelope("abort", 9), 0, { state, value => set_value(state, value) })
+    let prepared = outcome.prepared().get()?
+    assert prepared.draft().value == 9
+    assert prepared.event_count() == 2
+    assert prepared.base_revision() == Revision.new(0)
+    assert prepared.base_event_sequence() == EventSequence.new(0)
+    assert prepared.state_epoch() == StateEpoch.new(4)
+    assert commands.state().value == 1
+    assert commands.revision() == Revision.new(0)
+    assert commands.event_sequence() == EventSequence.new(0)
+    assert commands.receipt(key.clone()).is_none()
+    prepared.abort()
+    assert commands.state().value == 1
+    assert commands.revision() == Revision.new(0)
+    assert commands.event_sequence() == EventSequence.new(0)
+    assert commands.receipt(key).is_none()
+}
+
+test "prepared work only becomes authoritative at commit" {
+    let commands: CommandState<TestState, i32> =
+        CommandState.new(TestState { value: 0 }, StateEpoch.new(3))
+    let key = IdempotencyKey.new("commit")
+    let outcome: PrepareOutcome<TestState, i32, TestEvent> = commands.prepare(envelope("commit", 7), 0, { state, value => set_value(state, value) })
+    let prepared = outcome.prepared().get()?
+    assert prepared.base_revision() == Revision.new(0)
+    assert prepared.base_event_sequence() == EventSequence.new(0)
+    assert prepared.receipt().accepted().get()?.revision == Revision.new(1)
+    assert prepared.idempotency_key() == key
+    assert commands.state().value == 0
+    assert commands.receipt(key.clone()).is_none()
+    let applied: ApplyOutcome<i32, TestEvent> = commands.commit(prepared)?
+    assert !applied.replayed
+    assert commands.state().value == 7
+    assert commands.revision() == Revision.new(1)
+    assert commands.event_sequence() == EventSequence.new(2)
+    let stored = commands.receipt(key).get()?
+    assert stored == applied.receipt
+}
+
+test "concurrent prepared work rejects the stale commit" {
+    let commands: CommandState<TestState, i32> =
+        CommandState.new(TestState { value: 0 }, StateEpoch.new(1))
+    let first_outcome: PrepareOutcome<TestState, i32, TestEvent> = commands.prepare(envelope("first", 1), 0, { state, value => set_value(state, value) })
+    let first = first_outcome.prepared().get()?
+    let stale_outcome: PrepareOutcome<TestState, i32, TestEvent> = commands.prepare(envelope("stale-prepare", 2), 0, { state, value => set_value(state, value) })
+    let stale = stale_outcome.prepared().get()?
+    let applied: ApplyOutcome<i32, TestEvent> = commands.commit(first)?
+    assert applied.receipt.is_accepted()
+    let stale_result = try commands.commit(stale)
+    assert stale_result.is_err()
+    match stale_result {
+        .Ok(_) => assert false,
+        .Err(err) => match err {
+            .StaleAuthority { prepared_revision, current_revision, .. } => {
+                assert prepared_revision == Revision.new(0)
+                assert current_revision == Revision.new(1)
+            }
+            _ => assert false,
+        },
+    }
+    assert commands.state().value == 1
+    assert commands.event_sequence() == EventSequence.new(2)
+    assert commands.receipt(IdempotencyKey.new("stale-prepare")).is_none()
+}
+
+test "transaction events keep command order under one revision" {
+    let commands: CommandState<TestState, Vec<i32>> =
+        CommandState.new(TestState { value: 0 }, StateEpoch.new(9))
+    let cmds: Vec<BatchCommand> = [BatchCommand.Set(3), BatchCommand.Set(6)].to_vec()
+    let env = tx_envelope("ordered", move cmds)?
+    let outcome: PrepareOutcome<TestState, Vec<i32>, TestEvent> = commands.prepare_transaction(env, 0, { state, command => prepare_batch(state, command) })
+    let prepared = outcome.prepared().get()?
+    assert prepared.draft().value == 6
+    let events = prepared.events()
+    assert events.len() == 4
+    assert events[0].sequence == EventSequence.new(1)
+    assert events[0].revision == Revision.new(1)
+    assert events[0].payload == TestEvent.Changed(3)
+    assert events[1].sequence == EventSequence.new(2)
+    assert events[1].payload == TestEvent.Audited
+    assert events[2].sequence == EventSequence.new(3)
+    assert events[2].payload == TestEvent.Changed(6)
+    assert events[3].sequence == EventSequence.new(4)
+    assert events[3].payload == TestEvent.Audited
+    let accepted = prepared.receipt().accepted().get()?
+    let expected_results: Vec<i32> = [3i32, 6].to_vec()
+    assert accepted.result == expected_results
+    let applied: ApplyOutcome<Vec<i32>, TestEvent> = commands.commit(prepared)?
+    assert applied.events.len() == 4
+    assert commands.revision() == Revision.new(1)
+    assert commands.event_sequence() == EventSequence.new(4)
+}
+
+test "transaction can accept with no events" {
+    let commands: CommandState<TestState, Vec<i32>> =
+        CommandState.new(TestState { value: 0 }, StateEpoch.new(1))
+    let cmds: Vec<BatchCommand> = [BatchCommand.QuietSet(11)].to_vec()
+    let env = tx_envelope("quiet", move cmds)?
+    let outcome: PrepareOutcome<TestState, Vec<i32>, TestEvent> = commands.prepare_transaction(env, 0, { state, command => prepare_batch(state, command) })
+    let prepared = outcome.prepared().get()?
+    assert prepared.event_count() == 0
+    let _applied: ApplyOutcome<Vec<i32>, TestEvent> = commands.commit(prepared)?
+    assert commands.state().value == 11
+    assert commands.revision() == Revision.new(1)
+    assert commands.event_sequence() == EventSequence.new(0)
+}
+
+test "duplicate transaction replays one receipt without preparing items" {
+    let commands: CommandState<TestState, Vec<i32>> =
+        CommandState.new(TestState { value: 0 }, StateEpoch.new(1))
+    let cmds1: Vec<BatchCommand> = [BatchCommand.QuietSet(4)].to_vec()
+    let env1 = tx_envelope("duplicate-batch", move cmds1)?
+    let prepared_outcome: PrepareOutcome<TestState, Vec<i32>, TestEvent> = commands.prepare_transaction(env1, 0, { state, command => prepare_batch(state, command) })
+    let prepared = prepared_outcome.prepared().get()?
+    let original: ApplyOutcome<Vec<i32>, TestEvent> = commands.commit(prepared)?
+    let cmds2: Vec<BatchCommand> = [BatchCommand.QuietSet(99)].to_vec()
+    let env2 = tx_envelope("duplicate-batch", move cmds2)?
+    let duplicate: PrepareOutcome<TestState, Vec<i32>, TestEvent> = commands.prepare_transaction(env2, 0, { state, command => prepare_batch(state, command) })
+    let replay = duplicate.replayed().get()?
+    assert replay.replayed
+    assert replay.receipt == original.receipt
+    assert replay.events.len() == 0
+    assert commands.state().value == 4
+    assert commands.revision() == Revision.new(1)
+}
+
+test "exhausted counters prepare rejected receipts without mutation" {
+    let revision_exhausted: CommandState<TestState, i32> = CommandState.restore(
+        TestState { value: 1 },
+        StateEpoch.new(1),
+        Revision.new(std.u64.MAX),
+        EventSequence.new(0),
+    )
+    let outcome1: PrepareOutcome<TestState, i32, TestEvent> = revision_exhausted.prepare(envelope("revision-full", 2), 0, { state, value => set_value(state, value) })
+    let prepared1 = outcome1.prepared().get()?
+    assert prepared1.receipt().rejected().get()?.rejection.code == RejectionCode.ResourceExhausted
+    let _committed1: ApplyOutcome<i32, TestEvent> = revision_exhausted.commit(prepared1)?
+    assert revision_exhausted.state().value == 1
+    assert revision_exhausted.revision() == Revision.new(std.u64.MAX)
+
+    let sequence_exhausted: CommandState<TestState, i32> = CommandState.restore(
+        TestState { value: 1 },
+        StateEpoch.new(1),
+        Revision.new(0),
+        EventSequence.new(std.u64.MAX),
+    )
+    let outcome2: PrepareOutcome<TestState, i32, TestEvent> = sequence_exhausted.prepare(envelope("sequence-full", 2), 0, { state, value => set_value(state, value) })
+    let prepared2 = outcome2.prepared().get()?
+    assert prepared2.receipt().rejected().get()?.rejection.code == RejectionCode.ResourceExhausted
+    let _committed2: ApplyOutcome<i32, TestEvent> = sequence_exhausted.commit(prepared2)?
+    assert sequence_exhausted.state().value == 1
+    assert sequence_exhausted.revision() == Revision.new(0)
+    assert sequence_exhausted.event_sequence() == EventSequence.new(std.u64.MAX)
+}
+
+priv fn retained_keys(commands: CommandState<TestState, i32>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for pair in commands.receipts() {
+        keys.push(pair.0.value.clone())
+    }
+    keys.sort()
+    keys
+}
+
+test "bounded receipts evict the oldest and reexecute evicted keys" {
+    let limit: ReceiptLimit = 3
+    let commands: CommandState<TestState, i32> =
+        CommandState.new<TestState, i32>(TestState { value: 0 }, StateEpoch.new(1)).with_receipt_limit(limit)
+    for value in 1..=5 {
+        let key = "k$value"
+        let outcome: ApplyOutcome<i32, TestEvent> = commands.apply(envelope(key, value.to_i32()), 0, { state, v => set_value(state, v) })
+        assert outcome.receipt.is_accepted()
+    }
+    assert commands.receipt_limit() == .Some(3)
+    assert commands.receipt_count() == 3
+    assert retained_keys(commands) == ["k3", "k4", "k5"].to_vec()
+    let replay: ApplyOutcome<i32, TestEvent> = commands.apply(envelope("k5", 99), 0, { state, v => set_value(state, v) })
+    assert replay.replayed
+    assert commands.revision() == Revision.new(5)
+    let reexecuted: ApplyOutcome<i32, TestEvent> = commands.apply(envelope("k1", 1), 0, { state, v => set_value(state, v) })
+    assert !reexecuted.replayed
+    assert reexecuted.receipt.accepted().get()?.revision == Revision.new(6)
+    assert retained_keys(commands) == ["k1", "k4", "k5"].to_vec()
+}
+
+test "bounded receipts rank rejections after the same revision then by key" {
+    let limit: ReceiptLimit = 3
+    let commands: CommandState<TestState, i32> =
+        CommandState.new<TestState, i32>(TestState { value: 0 }, StateEpoch.new(1)).with_receipt_limit(limit)
+    let _op_a: ApplyOutcome<i32, TestEvent> = commands.apply(envelope("a-accepted", 1), 0, { state, v => set_value(state, v) })
+    let _op_z: ApplyOutcome<i32, TestEvent> = commands.apply(envelope("z-rejected", 0), 0, { _state, _value => rejecting_set(_state, _value) })
+    let _op_m: ApplyOutcome<i32, TestEvent> = commands.apply(envelope("m-rejected", 0), 0, { _state, _value => rejecting_set(_state, _value) })
+    assert retained_keys(commands) == ["a-accepted", "m-rejected", "z-rejected"].to_vec()
+    let _op_b: ApplyOutcome<i32, TestEvent> = commands.apply(envelope("b-accepted", 2), 0, { state, v => set_value(state, v) })
+    assert retained_keys(commands) == ["b-accepted", "m-rejected", "z-rejected"].to_vec()
+    let _op_c: ApplyOutcome<i32, TestEvent> = commands.apply(envelope("c-rejected", 0), 0, { _state, _value => rejecting_set(_state, _value) })
+    assert retained_keys(commands) == ["b-accepted", "c-rejected", "z-rejected"].to_vec()
+}
+
+test "bounded receipts never evict the receipt just recorded" {
+    let limit: ReceiptLimit = 1
+    let commands: CommandState<TestState, i32> =
+        CommandState.new<TestState, i32>(TestState { value: 0 }, StateEpoch.new(1)).with_receipt_limit(limit)
+    let _op_b: ApplyOutcome<i32, TestEvent> = commands.apply(envelope("b", 0), 0, { _state, _value => rejecting_set(_state, _value) })
+    let _op_a: ApplyOutcome<i32, TestEvent> = commands.apply(envelope("a", 0), 0, { _state, _value => rejecting_set(_state, _value) })
+    assert retained_keys(commands) == ["a"].to_vec()
+}
+
+test "receipt limit trims restored receipts to the newest suffix" {
+    let source: CommandState<TestState, i32> =
+        CommandState.new(TestState { value: 0 }, StateEpoch.new(1))
+    for value in 1..=4 {
+        let key = "k$value"
+        let _op: ApplyOutcome<i32, TestEvent> = source.apply(envelope(key, value.to_i32()), 0, { state, v => set_value(state, v) })
+    }
+    let limit: ReceiptLimit = 2
+    let restored_receipts: Vec<(IdempotencyKey, CommandReceipt<i32>)> = []
+    for pair in source.receipts() {
+        let key = pair.0.clone()
+        let receipt = pair.1.clone()
+        restored_receipts.push((key, receipt))
+    }
+    let restored: CommandState<TestState, i32> = CommandState.restore_with_receipts(
+        source.state(),
+        source.state_epoch(),
+        source.revision(),
+        source.event_sequence(),
+        move restored_receipts,
+    ).with_receipt_limit(limit)
+    assert retained_keys(restored) == ["k3", "k4"].to_vec()
+}
+
+test "runtime update changes state without advancing durable counters" {
+    let commands: CommandState<TestState, i32> =
+        CommandState.new(TestState { value: 3 }, StateEpoch.new(1))
+    commands.runtime_update { mut state => state.value = 12 }
+    assert commands.state().value == 12
+    assert commands.revision() == Revision.new(0)
+    assert commands.event_sequence() == EventSequence.new(0)
+}

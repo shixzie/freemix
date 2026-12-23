@@ -1,0 +1,1462 @@
+namespace freemix.io
+
+// Blood service contracts for capture, capture-input supervision, display
+// outputs, and audio output, with deterministic in-memory .Memory and
+// scripted .Fake layers. Handle-based open/close lifecycle: closed handles
+// refuse a second close with InvalidState and stale generations with
+// StaleHandle.
+
+// ---------------------------------------------------------------------------
+// Capture service state and helpers
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum CaptureEndpoint {
+    Source { source: FakeSource }
+    Sink { sink: FakeSink }
+}
+
+@derive(Eq, Show)
+pub struct CaptureEndpointSlot {
+    pub handle: IoHandle
+    pub endpoint: CaptureEndpoint
+}
+
+pub struct CaptureServiceState {
+    pub discovery: FakeDiscovery
+    pub handles: Map<u64, CaptureEndpointSlot>
+    pub next_handle: u64
+    pub next_generation: u64
+    pub scripting: bool
+    pub faults: Vec<FakeFault>
+    pub connected_overrides: Map<u64, bool>
+    pub discover_failure: Option<IoError>
+}
+
+pub fn capture_state_new(scripting: bool) -> CaptureServiceState {
+    CaptureServiceState {
+        discovery: FakeDiscovery.new(),
+        handles: Map.new(),
+        next_handle: 1,
+        next_generation: 1,
+        scripting,
+        faults: [],
+        connected_overrides: Map.new(),
+        discover_failure: .None,
+    }
+}
+
+pub fn CaptureServiceState.alloc_handle(mut s: CaptureServiceState) -> IoHandle fails { IoError } {
+    if s.next_generation == std.u64.MAX || s.next_handle == std.u64.MAX {
+        fail IoError.AdapterFailure { detail: "handle generation exhausted", remediation: .None }
+    }
+    let handle = IoHandle.new(s.next_handle, s.next_generation)
+    s.next_handle += 1
+    s.next_generation += 1
+    handle
+}
+
+pub fn CaptureServiceState.find_source(s: CaptureServiceState, id: u64) -> Option<IoSourceDescriptor> {
+    for source in s.discovery.sources {
+        if source.id == id { return .Some(source.clone()) }
+    }
+    .None
+}
+
+pub fn CaptureServiceState.find_sink(s: CaptureServiceState, id: u64) -> Option<IoSinkDescriptor> {
+    for sink in s.discovery.sinks {
+        if sink.id == id { return .Some(sink.clone()) }
+    }
+    .None
+}
+
+pub fn CaptureServiceState.register_source(mut s: CaptureServiceState, descriptor: IoSourceDescriptor) -> () {
+    s.discovery.add_source(descriptor)
+}
+
+pub fn CaptureServiceState.remove_source(mut s: CaptureServiceState, id: u64) -> bool {
+    s.discovery.remove_source(id)
+}
+
+pub fn CaptureServiceState.register_sink(mut s: CaptureServiceState, descriptor: IoSinkDescriptor) -> () {
+    s.discovery.add_sink(descriptor)
+}
+
+pub fn CaptureServiceState.remove_sink(mut s: CaptureServiceState, id: u64) -> bool {
+    s.discovery.remove_sink(id)
+}
+
+pub fn CaptureServiceState.discover(mut s: CaptureServiceState) -> IoDiscoverySnapshot fails { IoError } {
+    if s.scripting {
+        match s.discover_failure {
+            .Some(err) => fail err.clone(),
+            .None => (),
+        }
+        let result = fake_consume_fault(s.faults.clone(), .Discover)
+        s.faults = result.0
+        match result.1 {
+            .Some(err) => fail err.clone(),
+            .None => (),
+        }
+    }
+    s.discovery.snapshot()
+}
+
+pub fn CaptureServiceState.script_fault(
+    mut s: CaptureServiceState,
+    operation: FakeOperation,
+    error: IoError,
+    remaining: u64,
+) -> () {
+    if !s.scripting { return }
+    s.faults.push(FakeFault { operation, error: error.clone(), remaining })
+}
+
+pub fn CaptureServiceState.script_permission(
+    mut s: CaptureServiceState,
+    source_id: u64,
+    permission: IoPermissionState,
+) -> () {
+    if !s.scripting { return }
+    let i: u64 = 0
+    while i < s.discovery.sources.len() {
+        if s.discovery.sources[i].id == source_id {
+            s.discovery.sources[i].permission = permission.clone()
+        }
+        i += 1
+    }
+}
+
+pub fn CaptureServiceState.script_driver(
+    mut s: CaptureServiceState,
+    source_id: u64,
+    driver: IoDriverState,
+) -> () {
+    if !s.scripting { return }
+    let i: u64 = 0
+    while i < s.discovery.sources.len() {
+        if s.discovery.sources[i].id == source_id {
+            s.discovery.sources[i].driver = driver.clone()
+        }
+        i += 1
+    }
+}
+
+pub fn CaptureServiceState.script_sink_permission(
+    mut s: CaptureServiceState,
+    sink_id: u64,
+    permission: IoPermissionState,
+) -> () {
+    if !s.scripting { return }
+    let i: u64 = 0
+    while i < s.discovery.sinks.len() {
+        if s.discovery.sinks[i].id == sink_id {
+            s.discovery.sinks[i].permission = permission.clone()
+        }
+        i += 1
+    }
+}
+
+pub fn CaptureServiceState.script_sink_driver(
+    mut s: CaptureServiceState,
+    sink_id: u64,
+    driver: IoDriverState,
+) -> () {
+    if !s.scripting { return }
+    let i: u64 = 0
+    while i < s.discovery.sinks.len() {
+        if s.discovery.sinks[i].id == sink_id {
+            s.discovery.sinks[i].driver = driver.clone()
+        }
+        i += 1
+    }
+}
+
+pub fn CaptureServiceState.script_connected(
+    mut s: CaptureServiceState,
+    endpoint_id: u64,
+    connected: bool,
+) -> () {
+    if !s.scripting { return }
+    s.connected_overrides.insert(endpoint_id, connected)
+}
+
+pub fn CaptureServiceState.script_discover_failure(
+    mut s: CaptureServiceState,
+    error: Option<IoError>,
+) -> () {
+    if !s.scripting { return }
+    s.discover_failure = error.clone()
+}
+
+pub fn CaptureServiceState.open_source(
+    mut s: CaptureServiceState,
+    source_id: u64,
+    discovery_generation: u64,
+    options: IoOpenOptions,
+) -> IoHandle fails { IoError } {
+    let current = s.discovery.generation
+    if discovery_generation != current {
+        fail IoError.StaleGeneration { expected: current, actual: discovery_generation }
+    }
+    let descriptor = match s.find_source(source_id) {
+        .Some(d) => d,
+        .None => fail IoError.UnknownEndpoint { id: source_id },
+    }
+    let connected = match s.connected_overrides.lookup(source_id) {
+        .Some(v) => v,
+        .None => true,
+    }
+    let pending_faults = s.faults.clone()
+    s.faults = []
+    let scenario = FakeDeviceScenario {
+        connected,
+        permission: descriptor.permission.clone(),
+        driver: descriptor.driver.clone(),
+        health: IoEndpointHealth.healthy(),
+        slate: .None,
+        faults: pending_faults,
+    }
+    let source = FakeSource.new(descriptor, scenario)
+    source.open(options)?
+    let handle = s.alloc_handle()?
+    s.handles.insert(handle.id, CaptureEndpointSlot {
+        handle,
+        endpoint: .Source { source },
+    })
+    handle
+}
+
+pub fn CaptureServiceState.open_sink(
+    mut s: CaptureServiceState,
+    sink_id: u64,
+    discovery_generation: u64,
+    options: IoOpenOptions,
+) -> IoHandle fails { IoError } {
+    let current = s.discovery.generation
+    if discovery_generation != current {
+        fail IoError.StaleGeneration { expected: current, actual: discovery_generation }
+    }
+    let descriptor = match s.find_sink(sink_id) {
+        .Some(d) => d,
+        .None => fail IoError.UnknownEndpoint { id: sink_id },
+    }
+    let connected = match s.connected_overrides.lookup(sink_id) {
+        .Some(v) => v,
+        .None => true,
+    }
+    let pending_faults = s.faults.clone()
+    s.faults = []
+    let scenario = FakeDeviceScenario {
+        connected,
+        permission: descriptor.permission.clone(),
+        driver: descriptor.driver.clone(),
+        health: IoEndpointHealth.healthy(),
+        slate: .None,
+        faults: pending_faults,
+    }
+    let sink = FakeSink.new(descriptor, scenario)
+    sink.open(options)?
+    let handle = s.alloc_handle()?
+    s.handles.insert(handle.id, CaptureEndpointSlot {
+        handle,
+        endpoint: .Sink { sink },
+    })
+    handle
+}
+
+pub fn CaptureServiceState.lookup_handle(
+    s: CaptureServiceState,
+    handle: IoHandle,
+) -> CaptureEndpointSlot fails { IoError } {
+    match s.handles.lookup(handle.id) {
+        .Some(slot) => {
+            if slot.handle.generation != handle.generation {
+                fail IoError.StaleHandle { handle: handle.id, generation: handle.generation }
+            }
+            slot
+        }
+        .None => fail IoError.StaleHandle { handle: handle.id, generation: handle.generation },
+    }
+}
+
+pub fn CaptureServiceState.store_slot(
+    mut s: CaptureServiceState,
+    slot: CaptureEndpointSlot,
+) -> () {
+    s.handles.insert(slot.handle.id, slot.clone())
+}
+
+pub fn CaptureServiceState.start(mut s: CaptureServiceState, handle: IoHandle) -> () fails { IoError } {
+    let slot = s.lookup_handle(handle)?
+    let updated: CaptureEndpoint = match slot.endpoint.clone() {
+        .Source { source } => {
+            let src = source.clone()
+            src.start()?
+            .Source { source: src }
+        }
+        .Sink { sink } => {
+            let sk = sink.clone()
+            sk.start()?
+            .Sink { sink: sk }
+        }
+    }
+    s.store_slot(CaptureEndpointSlot { handle: slot.handle, endpoint: updated })
+}
+
+pub fn CaptureServiceState.stop(mut s: CaptureServiceState, handle: IoHandle) -> () fails { IoError } {
+    let slot = s.lookup_handle(handle)?
+    let updated: CaptureEndpoint = match slot.endpoint.clone() {
+        .Source { source } => {
+            let src = source.clone()
+            src.stop()?
+            .Source { source: src }
+        }
+        .Sink { sink } => {
+            let sk = sink.clone()
+            sk.stop()?
+            .Sink { sink: sk }
+        }
+    }
+    s.store_slot(CaptureEndpointSlot { handle: slot.handle, endpoint: updated })
+}
+
+pub fn CaptureServiceState.close(mut s: CaptureServiceState, handle: IoHandle) -> () fails { IoError } {
+    let slot = s.lookup_handle(handle)?
+    let updated: CaptureEndpoint = match slot.endpoint.clone() {
+        .Source { source } => {
+            let src = source.clone()
+            src.close()?
+            .Source { source: src }
+        }
+        .Sink { sink } => {
+            let sk = sink.clone()
+            sk.close()?
+            .Sink { sink: sk }
+        }
+    }
+    s.store_slot(CaptureEndpointSlot { handle: slot.handle, endpoint: updated })
+}
+
+pub fn CaptureServiceState.begin_recovery(
+    mut s: CaptureServiceState,
+    handle: IoHandle,
+) -> () fails { IoError } {
+    let slot = s.lookup_handle(handle)?
+    let updated: CaptureEndpoint = match slot.endpoint.clone() {
+        .Source { source } => {
+            let src = source.clone()
+            src.begin_recovery()?
+            .Source { source: src }
+        }
+        .Sink { sink } => {
+            let sk = sink.clone()
+            sk.begin_recovery()?
+            .Sink { sink: sk }
+        }
+    }
+    s.store_slot(CaptureEndpointSlot { handle: slot.handle, endpoint: updated })
+}
+
+pub fn CaptureServiceState.finish_recovery(
+    mut s: CaptureServiceState,
+    handle: IoHandle,
+) -> () fails { IoError } {
+    let slot = s.lookup_handle(handle)?
+    let updated: CaptureEndpoint = match slot.endpoint.clone() {
+        .Source { source } => {
+            let src = source.clone()
+            src.finish_recovery()?
+            .Source { source: src }
+        }
+        .Sink { sink } => {
+            let sk = sink.clone()
+            sk.finish_recovery()?
+            .Sink { sink: sk }
+        }
+    }
+    s.store_slot(CaptureEndpointSlot { handle: slot.handle, endpoint: updated })
+}
+
+pub fn CaptureServiceState.receive(
+    mut s: CaptureServiceState,
+    handle: IoHandle,
+) -> Option<IoMediaTransfer> fails { IoError } {
+    let slot = s.lookup_handle(handle)?
+    match slot.endpoint.clone() {
+        .Source { source } => {
+            let src = source.clone()
+            let got = src.try_receive()?
+            s.store_slot(CaptureEndpointSlot { handle: slot.handle, endpoint: .Source { source: src } })
+            got
+        }
+        .Sink { sink: _ } => fail IoError.NotSupported { what: "receive on sink" },
+    }
+}
+
+pub fn CaptureServiceState.inject(
+    mut s: CaptureServiceState,
+    handle: IoHandle,
+    media: IoMedia,
+) -> () fails { IoError } {
+    let slot = s.lookup_handle(handle)?
+    match slot.endpoint.clone() {
+        .Source { source } => {
+            let src = source.clone()
+            src.inject(media)?
+            s.store_slot(CaptureEndpointSlot { handle: slot.handle, endpoint: .Source { source: src } })
+        }
+        .Sink { sink: _ } => fail IoError.NotSupported { what: "inject on sink" },
+    }
+}
+
+pub fn CaptureServiceState.send(
+    mut s: CaptureServiceState,
+    handle: IoHandle,
+    media: IoMedia,
+) -> () fails { IoError } {
+    let slot = s.lookup_handle(handle)?
+    match slot.endpoint.clone() {
+        .Sink { sink } => {
+            let sk = sink.clone()
+            sk.try_send(media)?
+            s.store_slot(CaptureEndpointSlot { handle: slot.handle, endpoint: .Sink { sink: sk } })
+        }
+        .Source { source: _ } => fail IoError.NotSupported { what: "send on source" },
+    }
+}
+
+pub fn CaptureServiceState.consume_sent(
+    mut s: CaptureServiceState,
+    handle: IoHandle,
+) -> Option<IoMedia> fails { IoError } {
+    let slot = s.lookup_handle(handle)?
+    match slot.endpoint.clone() {
+        .Sink { sink } => {
+            let sk = sink.clone()
+            let got = sk.consume_one()
+            s.store_slot(CaptureEndpointSlot { handle: slot.handle, endpoint: .Sink { sink: sk } })
+            got
+        }
+        .Source { source: _ } => fail IoError.NotSupported { what: "consume_sent on source" },
+    }
+}
+
+pub fn CaptureServiceState.lifecycle(s: CaptureServiceState, handle: IoHandle) -> IoLifecycleState {
+    match s.handles.lookup(handle.id) {
+        .Some(slot) => {
+            if slot.handle.generation != handle.generation { return .Closed }
+            match slot.endpoint {
+                .Source { source } => source.lifecycle,
+                .Sink { sink } => sink.lifecycle,
+            }
+        }
+        .None => .Closed,
+    }
+}
+
+pub fn CaptureServiceState.health(s: CaptureServiceState, handle: IoHandle) -> IoEndpointHealth {
+    match s.handles.lookup(handle.id) {
+        .Some(slot) => {
+            if slot.handle.generation != handle.generation {
+                return IoEndpointHealth {
+                    state: .Failed,
+                    detail: .Some("stale handle"),
+                    remediation: .None,
+                }
+            }
+            match slot.endpoint {
+                .Source { source } => source.health.clone(),
+                .Sink { sink } => sink.health.clone(),
+            }
+        }
+        .None => IoEndpointHealth {
+            state: .Failed,
+            detail: .Some("unknown handle"),
+            remediation: .None,
+        },
+    }
+}
+
+pub fn CaptureServiceState.simulate_signal_loss(
+    mut s: CaptureServiceState,
+    handle: IoHandle,
+) -> () fails { IoError } {
+    let slot = s.lookup_handle(handle)?
+    match slot.endpoint.clone() {
+        .Source { source } => {
+            let src = source.clone()
+            src.lose_signal()
+            s.store_slot(CaptureEndpointSlot { handle: slot.handle, endpoint: .Source { source: src } })
+        }
+        .Sink { sink: _ } => fail IoError.NotSupported { what: "signal loss on sink" },
+    }
+}
+
+pub fn CaptureServiceState.simulate_unplug(
+    mut s: CaptureServiceState,
+    handle: IoHandle,
+) -> () fails { IoError } {
+    let slot = s.lookup_handle(handle)?
+    match slot.endpoint.clone() {
+        .Source { source } => {
+            let src = source.clone()
+            src.unplug()
+            s.store_slot(CaptureEndpointSlot { handle: slot.handle, endpoint: .Source { source: src } })
+        }
+        .Sink { sink } => {
+            let sk = sink.clone()
+            sk.unplug()
+            s.store_slot(CaptureEndpointSlot { handle: slot.handle, endpoint: .Sink { sink: sk } })
+        }
+    }
+}
+
+pub fn CaptureServiceState.simulate_plug_in(
+    mut s: CaptureServiceState,
+    handle: IoHandle,
+) -> () fails { IoError } {
+    let slot = s.lookup_handle(handle)?
+    match slot.endpoint.clone() {
+        .Source { source } => {
+            let src = source.clone()
+            src.plug_in()
+            s.store_slot(CaptureEndpointSlot { handle: slot.handle, endpoint: .Source { source: src } })
+        }
+        .Sink { sink } => {
+            let sk = sink.clone()
+            sk.plug_in()
+            s.store_slot(CaptureEndpointSlot { handle: slot.handle, endpoint: .Sink { sink: sk } })
+        }
+    }
+}
+
+pub service IoCapture default IoCapture.Memory {
+    fn discover() -> IoDiscoverySnapshot fails { IoError }
+    fn register_source(descriptor: IoSourceDescriptor) -> ()
+    fn remove_source(id: u64) -> bool
+    fn register_sink(descriptor: IoSinkDescriptor) -> ()
+    fn remove_sink(id: u64) -> bool
+    fn open_source(source_id: u64, discovery_generation: u64, options: IoOpenOptions) -> IoHandle fails { IoError }
+    fn open_sink(sink_id: u64, discovery_generation: u64, options: IoOpenOptions) -> IoHandle fails { IoError }
+    fn start(handle: IoHandle) -> () fails { IoError }
+    fn stop(handle: IoHandle) -> () fails { IoError }
+    fn close(handle: IoHandle) -> () fails { IoError }
+    fn begin_recovery(handle: IoHandle) -> () fails { IoError }
+    fn finish_recovery(handle: IoHandle) -> () fails { IoError }
+    fn receive(handle: IoHandle) -> Option<IoMediaTransfer> fails { IoError }
+    fn inject(handle: IoHandle, media: IoMedia) -> () fails { IoError }
+    fn send(handle: IoHandle, media: IoMedia) -> () fails { IoError }
+    fn consume_sent(handle: IoHandle) -> Option<IoMedia> fails { IoError }
+    fn lifecycle(handle: IoHandle) -> IoLifecycleState
+    fn health(handle: IoHandle) -> IoEndpointHealth
+    fn script_fault(operation: FakeOperation, error: IoError, remaining: u64) -> ()
+    fn script_permission(source_id: u64, permission: IoPermissionState) -> ()
+    fn script_driver(source_id: u64, driver: IoDriverState) -> ()
+    fn script_sink_permission(sink_id: u64, permission: IoPermissionState) -> ()
+    fn script_sink_driver(sink_id: u64, driver: IoDriverState) -> ()
+    fn script_connected(endpoint_id: u64, connected: bool) -> ()
+    fn script_discover_failure(error: Option<IoError>) -> ()
+    fn simulate_signal_loss(handle: IoHandle) -> () fails { IoError }
+    fn simulate_unplug(handle: IoHandle) -> () fails { IoError }
+    fn simulate_plug_in(handle: IoHandle) -> () fails { IoError }
+}
+
+pub layer IoCapture.Memory: IoCapture {
+    let state: std.sync.Mutex<CaptureServiceState> = std.sync.Mutex.new(capture_state_new(false))
+    fn discover() -> IoDiscoverySnapshot fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> IoDiscoverySnapshot { s.discover()? })
+    }
+    fn register_source(descriptor: IoSourceDescriptor) -> () {
+        state.with { mut s => s.register_source(descriptor) }
+    }
+    fn remove_source(id: u64) -> bool {
+        state.with { mut s => s.remove_source(id) }
+    }
+    fn register_sink(descriptor: IoSinkDescriptor) -> () {
+        state.with { mut s => s.register_sink(descriptor) }
+    }
+    fn remove_sink(id: u64) -> bool {
+        state.with { mut s => s.remove_sink(id) }
+    }
+    fn open_source(source_id: u64, discovery_generation: u64, options: IoOpenOptions) -> IoHandle fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> IoHandle { s.open_source(source_id, discovery_generation, options)? })
+    }
+    fn open_sink(sink_id: u64, discovery_generation: u64, options: IoOpenOptions) -> IoHandle fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> IoHandle { s.open_sink(sink_id, discovery_generation, options)? })
+    }
+    fn start(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.start(handle)? })
+    }
+    fn stop(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.stop(handle)? })
+    }
+    fn close(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.close(handle)? })
+    }
+    fn begin_recovery(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.begin_recovery(handle)? })
+    }
+    fn finish_recovery(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.finish_recovery(handle)? })
+    }
+    fn receive(handle: IoHandle) -> Option<IoMediaTransfer> fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> Option<IoMediaTransfer> { s.receive(handle)? })
+    }
+    fn inject(handle: IoHandle, media: IoMedia) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.inject(handle, media)? })
+    }
+    fn send(handle: IoHandle, media: IoMedia) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.send(handle, media)? })
+    }
+    fn consume_sent(handle: IoHandle) -> Option<IoMedia> fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> Option<IoMedia> { s.consume_sent(handle)? })
+    }
+    fn lifecycle(handle: IoHandle) -> IoLifecycleState {
+        state.with { s => s.lifecycle(handle) }
+    }
+    fn health(handle: IoHandle) -> IoEndpointHealth {
+        state.with { s => s.health(handle) }
+    }
+    fn script_fault(operation: FakeOperation, error: IoError, remaining: u64) -> () {
+        state.with { mut s => s.script_fault(operation, error, remaining) }
+    }
+    fn script_permission(source_id: u64, permission: IoPermissionState) -> () {
+        state.with { mut s => s.script_permission(source_id, permission) }
+    }
+    fn script_driver(source_id: u64, driver: IoDriverState) -> () {
+        state.with { mut s => s.script_driver(source_id, driver) }
+    }
+    fn script_sink_permission(sink_id: u64, permission: IoPermissionState) -> () {
+        state.with { mut s => s.script_sink_permission(sink_id, permission) }
+    }
+    fn script_sink_driver(sink_id: u64, driver: IoDriverState) -> () {
+        state.with { mut s => s.script_sink_driver(sink_id, driver) }
+    }
+    fn script_connected(endpoint_id: u64, connected: bool) -> () {
+        state.with { mut s => s.script_connected(endpoint_id, connected) }
+    }
+    fn script_discover_failure(error: Option<IoError>) -> () {
+        state.with { mut s => s.script_discover_failure(error) }
+    }
+    fn simulate_signal_loss(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.simulate_signal_loss(handle)? })
+    }
+    fn simulate_unplug(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.simulate_unplug(handle)? })
+    }
+    fn simulate_plug_in(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.simulate_plug_in(handle)? })
+    }
+}
+
+pub layer IoCapture.Fake: IoCapture {
+    let state: std.sync.Mutex<CaptureServiceState> = std.sync.Mutex.new(capture_state_new(true))
+    fn discover() -> IoDiscoverySnapshot fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> IoDiscoverySnapshot { s.discover()? })
+    }
+    fn register_source(descriptor: IoSourceDescriptor) -> () {
+        state.with { mut s => s.register_source(descriptor) }
+    }
+    fn remove_source(id: u64) -> bool {
+        state.with { mut s => s.remove_source(id) }
+    }
+    fn register_sink(descriptor: IoSinkDescriptor) -> () {
+        state.with { mut s => s.register_sink(descriptor) }
+    }
+    fn remove_sink(id: u64) -> bool {
+        state.with { mut s => s.remove_sink(id) }
+    }
+    fn open_source(source_id: u64, discovery_generation: u64, options: IoOpenOptions) -> IoHandle fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> IoHandle { s.open_source(source_id, discovery_generation, options)? })
+    }
+    fn open_sink(sink_id: u64, discovery_generation: u64, options: IoOpenOptions) -> IoHandle fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> IoHandle { s.open_sink(sink_id, discovery_generation, options)? })
+    }
+    fn start(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.start(handle)? })
+    }
+    fn stop(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.stop(handle)? })
+    }
+    fn close(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.close(handle)? })
+    }
+    fn begin_recovery(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.begin_recovery(handle)? })
+    }
+    fn finish_recovery(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.finish_recovery(handle)? })
+    }
+    fn receive(handle: IoHandle) -> Option<IoMediaTransfer> fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> Option<IoMediaTransfer> { s.receive(handle)? })
+    }
+    fn inject(handle: IoHandle, media: IoMedia) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.inject(handle, media)? })
+    }
+    fn send(handle: IoHandle, media: IoMedia) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.send(handle, media)? })
+    }
+    fn consume_sent(handle: IoHandle) -> Option<IoMedia> fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> Option<IoMedia> { s.consume_sent(handle)? })
+    }
+    fn lifecycle(handle: IoHandle) -> IoLifecycleState {
+        state.with { s => s.lifecycle(handle) }
+    }
+    fn health(handle: IoHandle) -> IoEndpointHealth {
+        state.with { s => s.health(handle) }
+    }
+    fn script_fault(operation: FakeOperation, error: IoError, remaining: u64) -> () {
+        state.with { mut s => s.script_fault(operation, error, remaining) }
+    }
+    fn script_permission(source_id: u64, permission: IoPermissionState) -> () {
+        state.with { mut s => s.script_permission(source_id, permission) }
+    }
+    fn script_driver(source_id: u64, driver: IoDriverState) -> () {
+        state.with { mut s => s.script_driver(source_id, driver) }
+    }
+    fn script_sink_permission(sink_id: u64, permission: IoPermissionState) -> () {
+        state.with { mut s => s.script_sink_permission(sink_id, permission) }
+    }
+    fn script_sink_driver(sink_id: u64, driver: IoDriverState) -> () {
+        state.with { mut s => s.script_sink_driver(sink_id, driver) }
+    }
+    fn script_connected(endpoint_id: u64, connected: bool) -> () {
+        state.with { mut s => s.script_connected(endpoint_id, connected) }
+    }
+    fn script_discover_failure(error: Option<IoError>) -> () {
+        state.with { mut s => s.script_discover_failure(error) }
+    }
+    fn simulate_signal_loss(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.simulate_signal_loss(handle)? })
+    }
+    fn simulate_unplug(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.simulate_unplug(handle)? })
+    }
+    fn simulate_plug_in(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: CaptureServiceState| -> () { s.simulate_plug_in(handle)? })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Capture input supervisor service
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct IoInputSlot {
+    pub handle: IoHandle
+    pub supervisor: CaptureSupervisor
+}
+
+pub struct InputServiceState {
+    pub handles: Map<u64, IoInputSlot>
+    pub next_handle: u64,
+    pub next_generation: u64
+}
+
+pub fn input_state_new() -> InputServiceState {
+    InputServiceState {
+        handles: Map.new(),
+        next_handle: 1,
+        next_generation: 1,
+    }
+}
+
+pub fn InputServiceState.lookup(s: InputServiceState, handle: IoHandle) -> IoInputSlot fails { IoError } {
+    match s.handles.lookup(handle.id) {
+        .Some(slot) => {
+            if slot.handle.generation != handle.generation {
+                fail IoError.StaleHandle { handle: handle.id, generation: handle.generation }
+            }
+            slot
+        }
+        .None => fail IoError.StaleHandle { handle: handle.id, generation: handle.generation },
+    }
+}
+
+pub fn InputServiceState.create(
+    mut s: InputServiceState,
+    key: str,
+    settings: CaptureSettings,
+    target: CaptureTarget,
+) -> IoHandle fails { IoError } {
+    if s.next_generation == std.u64.MAX || s.next_handle == std.u64.MAX {
+        fail IoError.AdapterFailure { detail: "input handle exhausted", remediation: .None }
+    }
+    let handle = IoHandle.new(s.next_handle, s.next_generation)
+    s.next_handle += 1
+    s.next_generation += 1
+    let supervisor = CaptureSupervisor.new(
+        key,
+        settings,
+        target,
+        supervisor_timing_default(),
+        backoff_policy_default(),
+    )
+    s.handles.insert(handle.id, IoInputSlot { handle, supervisor })
+    handle
+}
+
+pub fn InputServiceState.destroy(mut s: InputServiceState, handle: IoHandle) -> () fails { IoError } {
+    let slot = s.lookup(handle)?
+    let sup = slot.supervisor.clone()
+    sup.set_closed(true)
+    s.handles.remove(handle.id)
+    ()
+}
+
+pub fn InputServiceState.update(
+    mut s: InputServiceState,
+    handle: IoHandle,
+    devices: Vec<V4l2ProbedDevice>,
+    outcome: SupervisorOutcome,
+    now_ms: u64,
+) -> SupervisorStep fails { IoError } {
+    let slot = s.lookup(handle)?
+    let sup = slot.supervisor.clone()
+    let step = sup.update(devices, outcome, now_ms)
+    s.handles.insert(handle.id, IoInputSlot { handle: slot.handle, supervisor: sup })
+    step
+}
+
+pub fn InputServiceState.pull(
+    mut s: InputServiceState,
+    handle: IoHandle,
+    now_ms: u64,
+    picture: Option<Vec<u8>>,
+    audio: Option<Vec<Vec<f32>>>,
+) -> CapturePull fails { IoError } {
+    let slot = s.lookup(handle)?
+    let sup = slot.supervisor.clone()
+    let pull = sup.pull(now_ms, picture, audio)
+    s.handles.insert(handle.id, IoInputSlot { handle: slot.handle, supervisor: sup })
+    pull
+}
+
+pub fn InputServiceState.status(s: InputServiceState, handle: IoHandle) -> CaptureStatus fails { IoError } {
+    let slot = s.lookup(handle)?
+    slot.supervisor.status()
+}
+
+pub fn InputServiceState.phase(s: InputServiceState, handle: IoHandle) -> CapturePhase fails { IoError } {
+    let slot = s.lookup(handle)?
+    slot.supervisor.phase()
+}
+
+pub fn InputServiceState.set_settings(
+    mut s: InputServiceState,
+    handle: IoHandle,
+    settings: CaptureSettings,
+) -> () fails { IoError } {
+    let slot = s.lookup(handle)?
+    let sup = slot.supervisor.clone()
+    sup.set_settings(settings)
+    s.handles.insert(handle.id, IoInputSlot { handle: slot.handle, supervisor: sup })
+}
+
+pub fn InputServiceState.set_closed(
+    mut s: InputServiceState,
+    handle: IoHandle,
+    closed: bool,
+) -> () fails { IoError } {
+    let slot = s.lookup(handle)?
+    let sup = slot.supervisor.clone()
+    sup.set_closed(closed)
+    s.handles.insert(handle.id, IoInputSlot { handle: slot.handle, supervisor: sup })
+}
+
+pub fn InputServiceState.refuse_permission(
+    mut s: InputServiceState,
+    handle: IoHandle,
+    reason: str,
+) -> () fails { IoError } {
+    let slot = s.lookup(handle)?
+    let sup = slot.supervisor.clone()
+    sup.refuse_permission(reason)
+    s.handles.insert(handle.id, IoInputSlot { handle: slot.handle, supervisor: sup })
+}
+
+pub service IoInput default IoInput.Memory {
+    fn create(key: str, settings: CaptureSettings, target: CaptureTarget) -> IoHandle fails { IoError }
+    fn destroy(handle: IoHandle) -> () fails { IoError }
+    fn update(handle: IoHandle, devices: Vec<V4l2ProbedDevice>, outcome: SupervisorOutcome, now_ms: u64) -> SupervisorStep fails { IoError }
+    fn pull(handle: IoHandle, now_ms: u64, picture: Option<Vec<u8>>, audio: Option<Vec<Vec<f32>>>) -> CapturePull fails { IoError }
+    fn status(handle: IoHandle) -> CaptureStatus fails { IoError }
+    fn phase(handle: IoHandle) -> CapturePhase fails { IoError }
+    fn set_settings(handle: IoHandle, settings: CaptureSettings) -> () fails { IoError }
+    fn set_closed(handle: IoHandle, closed: bool) -> () fails { IoError }
+    fn refuse_permission(handle: IoHandle, reason: str) -> () fails { IoError }
+}
+
+pub layer IoInput.Memory: IoInput {
+    let state: std.sync.Mutex<InputServiceState> = std.sync.Mutex.new(input_state_new())
+    fn create(key: str, settings: CaptureSettings, target: CaptureTarget) -> IoHandle fails { IoError } {
+        state.with_try(|mut s: InputServiceState| -> IoHandle { s.create(key, settings, target)? })
+    }
+    fn destroy(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: InputServiceState| -> () { s.destroy(handle)? })
+    }
+    fn update(handle: IoHandle, devices: Vec<V4l2ProbedDevice>, outcome: SupervisorOutcome, now_ms: u64) -> SupervisorStep fails { IoError } {
+        state.with_try(|mut s: InputServiceState| -> SupervisorStep { s.update(handle, devices, outcome, now_ms)? })
+    }
+    fn pull(handle: IoHandle, now_ms: u64, picture: Option<Vec<u8>>, audio: Option<Vec<Vec<f32>>>) -> CapturePull fails { IoError } {
+        state.with_try(|mut s: InputServiceState| -> CapturePull { s.pull(handle, now_ms, picture, audio)? })
+    }
+    fn status(handle: IoHandle) -> CaptureStatus fails { IoError } {
+        state.with_try(|mut s: InputServiceState| -> CaptureStatus { s.status(handle)? })
+    }
+    fn phase(handle: IoHandle) -> CapturePhase fails { IoError } {
+        state.with_try(|mut s: InputServiceState| -> CapturePhase { s.phase(handle)? })
+    }
+    fn set_settings(handle: IoHandle, settings: CaptureSettings) -> () fails { IoError } {
+        state.with_try(|mut s: InputServiceState| -> () { s.set_settings(handle, settings)? })
+    }
+    fn set_closed(handle: IoHandle, closed: bool) -> () fails { IoError } {
+        state.with_try(|mut s: InputServiceState| -> () { s.set_closed(handle, closed)? })
+    }
+    fn refuse_permission(handle: IoHandle, reason: str) -> () fails { IoError } {
+        state.with_try(|mut s: InputServiceState| -> () { s.refuse_permission(handle, reason)? })
+    }
+}
+
+pub layer IoInput.Fake: IoInput {
+    let state: std.sync.Mutex<InputServiceState> = std.sync.Mutex.new(input_state_new())
+    fn create(key: str, settings: CaptureSettings, target: CaptureTarget) -> IoHandle fails { IoError } {
+        state.with_try(|mut s: InputServiceState| -> IoHandle { s.create(key, settings, target)? })
+    }
+    fn destroy(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: InputServiceState| -> () { s.destroy(handle)? })
+    }
+    fn update(handle: IoHandle, devices: Vec<V4l2ProbedDevice>, outcome: SupervisorOutcome, now_ms: u64) -> SupervisorStep fails { IoError } {
+        state.with_try(|mut s: InputServiceState| -> SupervisorStep { s.update(handle, devices, outcome, now_ms)? })
+    }
+    fn pull(handle: IoHandle, now_ms: u64, picture: Option<Vec<u8>>, audio: Option<Vec<Vec<f32>>>) -> CapturePull fails { IoError } {
+        state.with_try(|mut s: InputServiceState| -> CapturePull { s.pull(handle, now_ms, picture, audio)? })
+    }
+    fn status(handle: IoHandle) -> CaptureStatus fails { IoError } {
+        state.with_try(|mut s: InputServiceState| -> CaptureStatus { s.status(handle)? })
+    }
+    fn phase(handle: IoHandle) -> CapturePhase fails { IoError } {
+        state.with_try(|mut s: InputServiceState| -> CapturePhase { s.phase(handle)? })
+    }
+    fn set_settings(handle: IoHandle, settings: CaptureSettings) -> () fails { IoError } {
+        state.with_try(|mut s: InputServiceState| -> () { s.set_settings(handle, settings)? })
+    }
+    fn set_closed(handle: IoHandle, closed: bool) -> () fails { IoError } {
+        state.with_try(|mut s: InputServiceState| -> () { s.set_closed(handle, closed)? })
+    }
+    fn refuse_permission(handle: IoHandle, reason: str) -> () fails { IoError } {
+        state.with_try(|mut s: InputServiceState| -> () { s.refuse_permission(handle, reason)? })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Display output service
+// ---------------------------------------------------------------------------
+
+pub struct DisplayServiceState {
+    pub inventory: FakeDisplayInventory,
+    pub tracker: DisplayOutputTracker,
+    pub presenter_hdr: bool,
+}
+
+pub fn display_state_new(simulated: bool) -> DisplayServiceState {
+    let displays: Vec<DisplayInfo> = []
+    if simulated {
+        let d1 = DisplayInfo {
+            id: DisplayId { value: "display-1" },
+            name: "Display 1",
+            x: 0,
+            y: 0,
+            current_mode: DisplayMode.new(1920, 1080, 60_000),
+            modes: [DisplayMode.new(1920, 1080, 60_000), DisplayMode.new(1280, 720, 60_000)],
+            hdr: .Sdr,
+        }
+        let d2 = DisplayInfo {
+            id: DisplayId { value: "display-2" },
+            name: "Display 2",
+            x: 1920,
+            y: 0,
+            current_mode: DisplayMode.new(1280, 720, 60_000),
+            modes: [DisplayMode.new(1280, 720, 60_000)],
+            hdr: .Unknown,
+        }
+        displays.push(d1)
+        displays.push(d2)
+    }
+    DisplayServiceState {
+        inventory: fake_display_inventory_new(displays),
+        tracker: DisplayOutputTracker.empty(false),
+        presenter_hdr: false,
+    }
+}
+
+pub fn DisplayServiceState.enumerate(s: DisplayServiceState) -> Vec<DisplayInfo> fails { DisplayEnumerationError } {
+    s.inventory.enumerate()?
+}
+
+pub fn DisplayServiceState.register(mut s: DisplayServiceState, display: DisplayInfo) -> () {
+    s.inventory.connect(display)
+}
+
+pub fn DisplayServiceState.remove(mut s: DisplayServiceState, id: DisplayId) -> bool {
+    match s.inventory.disconnect(id) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn DisplayServiceState.set_failure(mut s: DisplayServiceState, reason: Option<str>) -> () {
+    s.inventory.fail_with(reason)
+}
+
+pub fn DisplayServiceState.configure(
+    mut s: DisplayServiceState,
+    output: u64,
+    config: Option<DisplayOutputConfig>,
+) -> DisplayOutputReconfiguration {
+    let updated = s.tracker.clone()
+    let reconfig = updated.configure(output, config)
+    s.tracker = updated
+    reconfig
+}
+
+pub fn DisplayServiceState.reconcile(
+    mut s: DisplayServiceState,
+) -> Vec<DisplayOutputChange> fails { DisplayEnumerationError } {
+    let displays = s.inventory.enumerate()?
+    let tracker = s.tracker.clone()
+    let changes = tracker.reconcile(displays)
+    s.tracker = tracker
+    changes
+}
+
+pub fn DisplayServiceState.enumeration_failed(
+    mut s: DisplayServiceState,
+) -> Vec<DisplayOutputChange> {
+    let tracker = s.tracker.clone()
+    let changes = tracker.enumeration_failed()
+    s.tracker = tracker
+    changes
+}
+
+pub fn DisplayServiceState.state(s: DisplayServiceState, output: u64) -> Option<DisplayOutputState> {
+    s.tracker.state(output)
+}
+
+pub fn DisplayServiceState.config(s: DisplayServiceState, output: u64) -> Option<DisplayOutputConfig> {
+    s.tracker.config(output)
+}
+
+pub fn DisplayServiceState.set_source(
+    mut s: DisplayServiceState,
+    output: u64,
+    source: DisplayOutputSource,
+) -> bool {
+    let tracker = s.tracker.clone()
+    let ok = tracker.set_source(output, source)
+    s.tracker = tracker
+    ok
+}
+
+pub fn DisplayServiceState.reset_tracker(
+    mut s: DisplayServiceState,
+    configs: Vec<DisplayOutputConfig>,
+    presenter_hdr: bool,
+) -> () fails { DisplayConfigError } {
+    let set = DisplayOutputSet.make(configs)?
+    s.tracker = DisplayOutputTracker.new(set, presenter_hdr)
+    s.presenter_hdr = presenter_hdr
+}
+
+pub fn DisplayServiceState.tracker_len(s: DisplayServiceState) -> u64 {
+    s.tracker.len()
+}
+
+pub fn DisplayServiceState.tracker_empty(s: DisplayServiceState) -> bool {
+    s.tracker.is_empty()
+}
+
+pub service IoDisplay default IoDisplay.Memory {
+    fn enumerate() -> Vec<DisplayInfo> fails { DisplayEnumerationError }
+    fn register(display: DisplayInfo) -> ()
+    fn remove(id: DisplayId) -> bool
+    fn set_failure(reason: Option<str>) -> ()
+    fn configure(output: u64, config: Option<DisplayOutputConfig>) -> DisplayOutputReconfiguration
+    fn reconcile() -> Vec<DisplayOutputChange> fails { DisplayEnumerationError }
+    fn enumeration_failed() -> Vec<DisplayOutputChange>
+    fn state(output: u64) -> Option<DisplayOutputState>
+    fn config(output: u64) -> Option<DisplayOutputConfig>
+    fn set_source(output: u64, source: DisplayOutputSource) -> bool
+    fn reset_tracker(configs: Vec<DisplayOutputConfig>, presenter_hdr: bool) -> () fails { DisplayConfigError }
+    fn tracker_len() -> u64
+    fn tracker_empty() -> bool
+}
+
+pub layer IoDisplay.Memory: IoDisplay {
+    let display_state: std.sync.Mutex<DisplayServiceState> = std.sync.Mutex.new(display_state_new(false))
+    fn enumerate() -> Vec<DisplayInfo> fails { DisplayEnumerationError } {
+        display_state.with_try(|mut s: DisplayServiceState| -> Vec<DisplayInfo> { s.enumerate()? })
+    }
+    fn register(display: DisplayInfo) -> () { display_state.with { mut s => s.register(display) } }
+    fn remove(id: DisplayId) -> bool { display_state.with { mut s => s.remove(id) } }
+    fn set_failure(reason: Option<str>) -> () { display_state.with { mut s => s.set_failure(reason) } }
+    fn configure(output: u64, config: Option<DisplayOutputConfig>) -> DisplayOutputReconfiguration {
+        display_state.with { mut s => s.configure(output, config) }
+    }
+    fn reconcile() -> Vec<DisplayOutputChange> fails { DisplayEnumerationError } {
+        display_state.with_try(|mut s: DisplayServiceState| -> Vec<DisplayOutputChange> { s.reconcile()? })
+    }
+    fn enumeration_failed() -> Vec<DisplayOutputChange> {
+        display_state.with { mut s => s.enumeration_failed() }
+    }
+    fn state(output: u64) -> Option<DisplayOutputState> { display_state.with { s => s.state(output) } }
+    fn config(output: u64) -> Option<DisplayOutputConfig> { display_state.with { s => s.config(output) } }
+    fn set_source(output: u64, source: DisplayOutputSource) -> bool {
+        display_state.with { mut s => s.set_source(output, source) }
+    }
+    fn reset_tracker(configs: Vec<DisplayOutputConfig>, presenter_hdr: bool) -> () fails { DisplayConfigError } {
+        display_state.with_try(|mut s: DisplayServiceState| -> () { s.reset_tracker(configs, presenter_hdr)? })
+    }
+    fn tracker_len() -> u64 { display_state.with { s => s.tracker_len() } }
+    fn tracker_empty() -> bool { display_state.with { s => s.tracker_empty() } }
+}
+
+pub layer IoDisplay.Fake: IoDisplay {
+    let display_state: std.sync.Mutex<DisplayServiceState> = std.sync.Mutex.new(display_state_new(true))
+    fn enumerate() -> Vec<DisplayInfo> fails { DisplayEnumerationError } {
+        display_state.with_try(|mut s: DisplayServiceState| -> Vec<DisplayInfo> { s.enumerate()? })
+    }
+    fn register(display: DisplayInfo) -> () { display_state.with { mut s => s.register(display) } }
+    fn remove(id: DisplayId) -> bool { display_state.with { mut s => s.remove(id) } }
+    fn set_failure(reason: Option<str>) -> () { display_state.with { mut s => s.set_failure(reason) } }
+    fn configure(output: u64, config: Option<DisplayOutputConfig>) -> DisplayOutputReconfiguration {
+        display_state.with { mut s => s.configure(output, config) }
+    }
+    fn reconcile() -> Vec<DisplayOutputChange> fails { DisplayEnumerationError } {
+        display_state.with_try(|mut s: DisplayServiceState| -> Vec<DisplayOutputChange> { s.reconcile()? })
+    }
+    fn enumeration_failed() -> Vec<DisplayOutputChange> {
+        display_state.with { mut s => s.enumeration_failed() }
+    }
+    fn state(output: u64) -> Option<DisplayOutputState> { display_state.with { s => s.state(output) } }
+    fn config(output: u64) -> Option<DisplayOutputConfig> { display_state.with { s => s.config(output) } }
+    fn set_source(output: u64, source: DisplayOutputSource) -> bool {
+        display_state.with { mut s => s.set_source(output, source) }
+    }
+    fn reset_tracker(configs: Vec<DisplayOutputConfig>, presenter_hdr: bool) -> () fails { DisplayConfigError } {
+        display_state.with_try(|mut s: DisplayServiceState| -> () { s.reset_tracker(configs, presenter_hdr)? })
+    }
+    fn tracker_len() -> u64 { display_state.with { s => s.tracker_len() } }
+    fn tracker_empty() -> bool { display_state.with { s => s.tracker_empty() } }
+}
+
+// ---------------------------------------------------------------------------
+// Audio output service
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct AudioOutputSlot {
+    pub handle: IoHandle
+    pub device: str
+    pub sample_rate: u64
+    pub channels: u64
+    pub lifecycle: IoLifecycleState
+    pub buffer: Vec<f32>
+}
+
+pub struct AudioOutputState {
+    pub inventory: AudioOutputInventory
+    pub cards_text: Option<str>
+    pub pcm_text: str
+    pub has_alsa: bool
+    pub handles: Map<u64, AudioOutputSlot>
+    pub next_handle: u64
+    pub next_generation: u64
+    pub faults: Vec<FakeFault>
+    pub scripting: bool
+}
+
+pub fn audio_state_new(scripting: bool) -> AudioOutputState {
+    AudioOutputState {
+        inventory: AudioOutputInventory.simulated(),
+        cards_text: .None,
+        pcm_text: "",
+        has_alsa: false,
+        handles: Map.new(),
+        next_handle: 1,
+        next_generation: 1,
+        faults: [],
+        scripting,
+    }
+}
+
+pub fn AudioOutputState.list(s: AudioOutputState) -> AudioOutputInventory {
+    s.inventory.clone()
+}
+
+pub fn AudioOutputState.set_inventory(mut s: AudioOutputState, inv: AudioOutputInventory) -> () {
+    s.inventory = inv.fitted()
+}
+
+pub fn AudioOutputState.set_simulated(mut s: AudioOutputState) -> () {
+    s.inventory = AudioOutputInventory.simulated()
+    s.has_alsa = false
+    s.cards_text = .None
+    s.pcm_text = ""
+}
+
+pub fn AudioOutputState.set_alsa(
+    mut s: AudioOutputState,
+    cards_text: Option<str>,
+    pcm_text: str,
+) -> () {
+    s.cards_text = cards_text.clone()
+    s.pcm_text = pcm_text.clone()
+    s.has_alsa = true
+    s.inventory = alsa_list_outputs(cards_text, pcm_text, [])
+}
+
+pub fn AudioOutputState.present(s: AudioOutputState, device: str) -> Option<bool> {
+    if s.has_alsa {
+        return alsa_output_present(device, s.cards_text.clone(), s.pcm_text.clone())
+    }
+    match parse_alsa_card_device(device) {
+        .Some(_) => {
+            match s.inventory.device(device) {
+                .Some(_) => .Some(true),
+                .None => .Some(false),
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn AudioOutputState.take_fault(
+    mut s: AudioOutputState,
+    operation: FakeOperation,
+) -> Option<IoError> {
+    if !s.scripting { return .None }
+    let result = fake_consume_fault(s.faults.clone(), operation)
+    s.faults = result.0
+    result.1
+}
+
+pub fn AudioOutputState.script_fault(
+    mut s: AudioOutputState,
+    operation: FakeOperation,
+    error: IoError,
+    remaining: u64,
+) -> () {
+    if !s.scripting { return }
+    s.faults.push(FakeFault { operation, error: error.clone(), remaining })
+}
+
+pub fn AudioOutputState.open(
+    mut s: AudioOutputState,
+    device: str,
+    sample_rate: u64,
+    channels: u64,
+) -> IoHandle fails { IoError } {
+    if !audio_output_device_is_valid(device) {
+        fail IoError.AdapterFailure { detail: "invalid audio output device name", remediation: .None }
+    }
+    match s.present(device) {
+        .Some(false) => fail IoError.EndpointUnavailable { remediation: .ReconnectDevice },
+        _ => (),
+    }
+    if sample_rate == 0 || sample_rate > 192_000 || channels == 0 || channels > 64 {
+        fail IoError.AdapterFailure { detail: "unsupported audio output format", remediation: .None }
+    }
+    match s.take_fault(.Open) {
+        .Some(err) => fail err.clone(),
+        .None => (),
+    }
+    if s.next_generation == std.u64.MAX || s.next_handle == std.u64.MAX {
+        fail IoError.AdapterFailure { detail: "audio handle exhausted", remediation: .None }
+    }
+    let handle = IoHandle.new(s.next_handle, s.next_generation)
+    s.next_handle += 1
+    s.next_generation += 1
+    s.handles.insert(handle.id, AudioOutputSlot {
+        handle,
+        device: device.clone(),
+        sample_rate,
+        channels,
+        lifecycle: .Running,
+        buffer: [],
+    })
+    handle
+}
+
+pub fn AudioOutputState.lookup(s: AudioOutputState, handle: IoHandle) -> AudioOutputSlot fails { IoError } {
+    match s.handles.lookup(handle.id) {
+        .Some(slot) => {
+            if slot.handle.generation != handle.generation {
+                fail IoError.StaleHandle { handle: handle.id, generation: handle.generation }
+            }
+            slot
+        }
+        .None => fail IoError.StaleHandle { handle: handle.id, generation: handle.generation },
+    }
+}
+
+pub fn AudioOutputState.write(
+    mut s: AudioOutputState,
+    handle: IoHandle,
+    samples: Vec<f32>,
+) -> () fails { IoError } {
+    let slot = s.lookup(handle)?
+    if slot.lifecycle != .Running {
+        fail io_invalid_state("write", slot.lifecycle)
+    }
+    match s.take_fault(.Send) {
+        .Some(err) => fail err.clone(),
+        .None => (),
+    }
+    let i: u64 = 0
+    while i < samples.len() {
+        if !samples[i].is_finite() {
+            fail IoError.AdapterFailure { detail: "audio sample is not finite", remediation: .None }
+        }
+        i += 1
+    }
+    let buffer = slot.buffer.clone()
+    if buffer.len() + samples.len() > 1_000_000 {
+        fail IoError.QueueFull
+    }
+    let si: u64 = 0
+    while si < samples.len() {
+        buffer.push(samples[si])
+        si += 1
+    }
+    let updated = slot.clone()
+    updated.buffer = buffer
+    s.handles.insert(handle.id, updated)
+}
+
+pub fn AudioOutputState.close(mut s: AudioOutputState, handle: IoHandle) -> () fails { IoError } {
+    let slot = s.lookup(handle)?
+    if slot.lifecycle == .Closed {
+        fail io_invalid_state("close", .Closed)
+    }
+    match s.take_fault(.Close) {
+        .Some(err) => fail err.clone(),
+        .None => (),
+    }
+    let updated = slot.clone()
+    updated.lifecycle = .Closed
+    updated.buffer = []
+    s.handles.insert(handle.id, updated)
+}
+
+pub fn AudioOutputState.buffered(s: AudioOutputState, handle: IoHandle) -> u64 {
+    match (try s.lookup(handle)) {
+        .Ok(slot) => slot.buffer.len(),
+        .Err(_) => 0,
+    }
+}
+
+pub fn AudioOutputState.lifecycle(s: AudioOutputState, handle: IoHandle) -> IoLifecycleState {
+    match (try s.lookup(handle)) {
+        .Ok(slot) => slot.lifecycle,
+        .Err(_) => .Closed,
+    }
+}
+
+pub fn AudioOutputState.drain(mut s: AudioOutputState, handle: IoHandle) -> Vec<f32> fails { IoError } {
+    let slot = s.lookup(handle)?
+    if slot.lifecycle != .Running {
+        fail io_invalid_state("drain", slot.lifecycle)
+    }
+    let updated = slot.clone()
+    let out = slot.buffer.clone()
+    updated.buffer = []
+    s.handles.insert(handle.id, updated)
+    out
+}
+
+pub service IoAudioOutput default IoAudioOutput.Memory {
+    fn list() -> AudioOutputInventory
+    fn set_inventory(inv: AudioOutputInventory) -> ()
+    fn set_simulated() -> ()
+    fn set_alsa(cards_text: Option<str>, pcm_text: str) -> ()
+    fn present(device: str) -> Option<bool>
+    fn open(device: str, sample_rate: u64, channels: u64) -> IoHandle fails { IoError }
+    fn write(handle: IoHandle, samples: Vec<f32>) -> () fails { IoError }
+    fn close(handle: IoHandle) -> () fails { IoError }
+    fn buffered(handle: IoHandle) -> u64
+    fn lifecycle(handle: IoHandle) -> IoLifecycleState
+    fn drain(handle: IoHandle) -> Vec<f32> fails { IoError }
+    fn script_fault(operation: FakeOperation, error: IoError, remaining: u64) -> ()
+}
+
+pub layer IoAudioOutput.Memory: IoAudioOutput {
+    let state: std.sync.Mutex<AudioOutputState> = std.sync.Mutex.new(audio_state_new(false))
+    fn list() -> AudioOutputInventory { state.with { s => s.list() } }
+    fn set_inventory(inv: AudioOutputInventory) -> () { state.with { mut s => s.set_inventory(inv) } }
+    fn set_simulated() -> () { state.with { mut s => s.set_simulated() } }
+    fn set_alsa(cards_text: Option<str>, pcm_text: str) -> () {
+        state.with { mut s => s.set_alsa(cards_text, pcm_text) }
+    }
+    fn present(device: str) -> Option<bool> { state.with { s => s.present(device) } }
+    fn open(device: str, sample_rate: u64, channels: u64) -> IoHandle fails { IoError } {
+        state.with_try(|mut s: AudioOutputState| -> IoHandle { s.open(device, sample_rate, channels)? })
+    }
+    fn write(handle: IoHandle, samples: Vec<f32>) -> () fails { IoError } {
+        state.with_try(|mut s: AudioOutputState| -> () { s.write(handle, samples)? })
+    }
+    fn close(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: AudioOutputState| -> () { s.close(handle)? })
+    }
+    fn buffered(handle: IoHandle) -> u64 { state.with { s => s.buffered(handle) } }
+    fn lifecycle(handle: IoHandle) -> IoLifecycleState { state.with { s => s.lifecycle(handle) } }
+    fn drain(handle: IoHandle) -> Vec<f32> fails { IoError } {
+        state.with_try(|mut s: AudioOutputState| -> Vec<f32> { s.drain(handle)? })
+    }
+    fn script_fault(operation: FakeOperation, error: IoError, remaining: u64) -> () {
+        state.with { mut s => s.script_fault(operation, error, remaining) }
+    }
+}
+
+pub layer IoAudioOutput.Fake: IoAudioOutput {
+    let state: std.sync.Mutex<AudioOutputState> = std.sync.Mutex.new(audio_state_new(true))
+    fn list() -> AudioOutputInventory { state.with { s => s.list() } }
+    fn set_inventory(inv: AudioOutputInventory) -> () { state.with { mut s => s.set_inventory(inv) } }
+    fn set_simulated() -> () { state.with { mut s => s.set_simulated() } }
+    fn set_alsa(cards_text: Option<str>, pcm_text: str) -> () {
+        state.with { mut s => s.set_alsa(cards_text, pcm_text) }
+    }
+    fn present(device: str) -> Option<bool> { state.with { s => s.present(device) } }
+    fn open(device: str, sample_rate: u64, channels: u64) -> IoHandle fails { IoError } {
+        state.with_try(|mut s: AudioOutputState| -> IoHandle { s.open(device, sample_rate, channels)? })
+    }
+    fn write(handle: IoHandle, samples: Vec<f32>) -> () fails { IoError } {
+        state.with_try(|mut s: AudioOutputState| -> () { s.write(handle, samples)? })
+    }
+    fn close(handle: IoHandle) -> () fails { IoError } {
+        state.with_try(|mut s: AudioOutputState| -> () { s.close(handle)? })
+    }
+    fn buffered(handle: IoHandle) -> u64 { state.with { s => s.buffered(handle) } }
+    fn lifecycle(handle: IoHandle) -> IoLifecycleState { state.with { s => s.lifecycle(handle) } }
+    fn drain(handle: IoHandle) -> Vec<f32> fails { IoError } {
+        state.with_try(|mut s: AudioOutputState| -> Vec<f32> { s.drain(handle)? })
+    }
+    fn script_fault(operation: FakeOperation, error: IoError, remaining: u64) -> () {
+        state.with { mut s => s.script_fault(operation, error, remaining) }
+    }
+}
+
+pub bundle IoRig = {
+    IoCapture.Fake,
+    IoInput.Fake,
+    IoDisplay.Fake,
+    IoAudioOutput.Fake
+}
+
+pub bundle IoMemoryRig = {
+    IoCapture.Memory,
+    IoInput.Memory,
+    IoDisplay.Memory,
+    IoAudioOutput.Memory
+}

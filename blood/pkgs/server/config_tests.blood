@@ -1,0 +1,207 @@
+namespace freemix.server
+
+test "default config validates and carries source-shaped bounds" {
+    let config = ServerConfig.default()
+    config.validate()?
+    assert config.mode is .Production
+    assert config.authentication is .Required
+    assert config.control_port == 0
+    assert config.max_sessions == 24
+    assert config.max_pending_handshakes == 8
+    assert config.heartbeat_interval_ms == 5_000
+    assert config.idle_timeout_ms == 15_000
+    assert config.handshake_timeout_ms == 5_000
+    assert config.max_line_bytes == freemix.protocol.MAX_LINE_BYTES
+    assert config.command_rate.per_second == 100 && config.command_rate.burst == 100
+    assert config.admission_rate.burst == 32
+    assert config.max_outbound_messages == 256
+    assert config.max_outbound_bytes == 4 * 1024 * 1024
+    assert config.max_consecutive_protocol_errors == 3
+    assert is_loopback_host("127.0.0.1")
+    assert is_loopback_host("::1")
+    assert is_loopback_host("LocalHost")
+    assert !is_loopback_host("192.168.1.20")
+    assert bind_host_is_valid("[::1]") && bind_host_is_valid("studio.local")
+    assert !bind_host_is_valid("bad host") && !bind_host_is_valid("")
+}
+
+test "configuration enforces development auth safety and nonzero limits" {
+    let prod_dev_auth = ServerConfig { authentication: .Development, ..ServerConfig.default() }
+    let rejected = try { prod_dev_auth.validate()?; false } catch {
+        ConfigError.DevelopmentAuthInProduction => true,
+        _ => false,
+    }
+    assert rejected
+
+    let lan_dev = ServerConfig {
+        mode: .Development,
+        authentication: .Development,
+        bind_host: "0.0.0.0",
+        ..ServerConfig.default()
+    }
+    let rejected_lan = try { lan_dev.validate()?; false } catch {
+        ConfigError.DevelopmentAuthRequiresLoopback => true,
+        _ => false,
+    }
+    assert rejected_lan
+
+    let dev_loopback = ServerConfig {
+        mode: .Development,
+        authentication: .Development,
+        bind_host: "localhost",
+        ..ServerConfig.default()
+    }
+    dev_loopback.validate()?
+
+    let negative_cases: u64 = 0
+    for bad in [
+        ServerConfig { max_sessions: 0, ..ServerConfig.default() },
+        ServerConfig { max_pending_handshakes: 0, ..ServerConfig.default() },
+        ServerConfig { heartbeat_interval_ms: 0, ..ServerConfig.default() },
+        ServerConfig { idle_timeout_ms: 0, ..ServerConfig.default() },
+        ServerConfig { handshake_timeout_ms: 0, ..ServerConfig.default() },
+        ServerConfig { max_line_bytes: 0, ..ServerConfig.default() },
+        ServerConfig { command_rate: RateLimit { per_second: 0, burst: 1 }, ..ServerConfig.default() },
+        ServerConfig { command_rate: RateLimit { per_second: 1, burst: 0 }, ..ServerConfig.default() },
+        ServerConfig { admission_rate: RateLimit { per_second: 0, burst: 1 }, ..ServerConfig.default() },
+        ServerConfig { admission_rate: RateLimit { per_second: 1, burst: 0 }, ..ServerConfig.default() },
+        ServerConfig { max_outbound_messages: 0, ..ServerConfig.default() },
+        ServerConfig { max_outbound_bytes: 0, ..ServerConfig.default() },
+        ServerConfig { max_consecutive_protocol_errors: 0, ..ServerConfig.default() },
+    ] {
+        let zero = try { bad.validate()?; false } catch {
+            ConfigError.ZeroLimit { .. } => true,
+            _ => false,
+        }
+        if zero {
+            negative_cases += 1
+        }
+    }
+    assert negative_cases == 13
+
+    let too_big = ServerConfig {
+        max_line_bytes: freemix.protocol.MAX_LINE_BYTES + 1,
+        ..ServerConfig.default()
+    }
+    let rejected_big = try { too_big.validate()?; false } catch {
+        ConfigError.LineLimitTooLarge { bytes, maximum } => {
+            bytes == freemix.protocol.MAX_LINE_BYTES + 1 && maximum == freemix.protocol.MAX_LINE_BYTES
+        }
+        _ => false,
+    }
+    assert rejected_big
+
+    let bad_host = ServerConfig { bind_host: "bad host", ..ServerConfig.default() }
+    let rejected_host = try { bad_host.validate()?; false } catch {
+        ConfigError.InvalidBindHost { .. } => true,
+        _ => false,
+    }
+    assert rejected_host
+}
+
+test "control port parsing allows ephemeral zero and enforces u16 range" {
+    assert parse_control_port("0") == Option.Some(0u16)
+    assert parse_control_port("8443") == Option.Some(8443u16)
+    assert parse_control_port("65535") == Option.Some(65535u16)
+    assert parse_control_port("65536").is_none()
+    assert parse_control_port("").is_none()
+    assert parse_control_port("-1").is_none()
+    assert parse_control_port("12x").is_none()
+    let base = ServerConfig.default()
+    let config = base.with_control_port(9000)?
+    assert config.control_port == 9000
+    let base2 = ServerConfig.default()
+    let refused = try {
+        let _ = base2.with_control_port(65_536)?
+        false
+    } catch {
+        ConfigError.ControlPortOutOfRange { port } => port == 65_536
+        _ => false,
+    }
+    assert refused
+    assert ConfigError.code(.ControlPortOutOfRange { port: 70_000 }) == "control_port_out_of_range"
+    assert ConfigError.message(.ZeroLimit { field: "max_sessions" }) == "server limit `max_sessions` must be nonzero"
+}
+
+test "ns_from_ms saturates instead of overflowing" {
+    assert ns_from_ms(0) == 0
+    assert ns_from_ms(1) == 1_000_000
+    assert ns_from_ms(1_500) == 1_500_000_000
+    assert ns_from_ms(std.u64.MAX) == std.u64.MAX
+    assert ns_from_ms(std.u64.MAX / 1_000_000) == (std.u64.MAX / 1_000_000) * 1_000_000
+}
+
+test "rate limit converts to a ratelimit limiter with the configured burst" {
+    let limit = RateLimit.new(10, 3)
+    let lim = ratelimit.Limiter.new(limit.to_limiter_config())
+    assert lim.allow(0)
+    assert lim.allow(0)
+    assert lim.allow(0)
+    assert !lim.allow(0)
+    assert lim.allow(100_000_000)
+    assert !lim.allow(100_000_000)
+}
+
+test "rate limiter property: at a fixed timestamp no more than burst are admitted" {
+    verify.property(.{ seed: 771, trials: 80 }) { mut t =>
+        let burst = t.uint_span(1, 48)
+        let per_second = t.uint_span(1, 240)
+        let limit = RateLimit { per_second, burst }
+        let lim = ratelimit.Limiter.new(limit.to_limiter_config())
+        let allowed: u64 = 0
+        let attempts = t.uint_span(1, 96)
+        for _ in 0..attempts {
+            if lim.allow(0) {
+                allowed += 1
+            }
+        }
+        allowed <= burst && allowed == (if attempts < burst { attempts } else { burst })
+    }
+}
+
+test "rate limiter property: admitted tokens never exceed burst plus elapsed rate" {
+    verify.property(.{ seed: 991, trials: 80 }) { mut t =>
+        let burst = t.uint_span(1, 32)
+        let per_second = t.uint_span(1, 120)
+        let limit = RateLimit { per_second, burst }
+        let lim = ratelimit.Limiter.new(limit.to_limiter_config())
+        let now_ms: u64 = 0
+        let allowed: u64 = 0
+        for _ in 0..48 {
+            now_ms += t.uint_span(0, 50)
+            if lim.allow(ns_from_ms(now_ms)) {
+                allowed += 1
+            }
+        }
+        let replenished = (ns_from_ms(now_ms) * per_second) / 1_000_000_000 + 1
+        allowed <= burst + replenished
+    }
+}
+
+test "server status follows starting, ready, draining, unhealthy transitions" {
+    let status = ServiceStatus.new()
+    assert status.health is .Healthy && status.readiness is .Starting
+    status.mark_ready()?
+    assert status.readiness is .Ready
+    let rejected_ready = try {
+        status.mark_ready()?
+        false
+    } catch {
+        StatusTransitionError { from, requested } => from is .Ready && requested is .Ready
+    }
+    assert rejected_ready
+    status.begin_draining()?
+    assert status.readiness is .Draining
+    let rejected_drain = try {
+        status.begin_draining()?
+        false
+    } catch {
+        StatusTransitionError { from, requested } => from is .Draining && requested is .Draining
+    }
+    assert rejected_drain
+    let ready_again = ServiceStatus.new()
+    ready_again.mark_ready()?
+    ready_again.mark_unhealthy()
+    assert ready_again.health is .Unhealthy && ready_again.readiness is .Unhealthy
+    assert ready_again.readiness.as_str() == "unhealthy"
+}

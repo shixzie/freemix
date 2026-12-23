@@ -1,0 +1,281 @@
+namespace freemix.daemon_journal
+
+/// Contract identifier written into every daemon journal document.
+pub const JOURNAL_CONTRACT: str = "freemix.daemon-journal"
+/// The only journal document version this build reads or writes. There is no
+/// migration path: an older or newer document is refused with its version.
+pub const CURRENT_JOURNAL_VERSION: u64 = 1
+
+/// Entries kept in the recent-projects list when the operator does not choose.
+pub const DEFAULT_RECENT_CAPACITY: u64 = 10
+/// Upper bound on remembered recent projects.
+pub const MAX_RECENT_DOCUMENTS: u64 = 100
+/// Longest project name kept in a document record.
+pub const MAX_DOCUMENT_NAME_BYTES: u64 = 256
+/// Most journal events retained in memory and on disk.
+pub const DEFAULT_MAX_EVENTS: u64 = 1_024
+/// Upper bound on the retained event window.
+pub const MAX_JOURNAL_EVENTS: u64 = 65_536
+/// Longest event detail text retained.
+pub const MAX_EVENT_DETAIL_BYTES: u64 = 512
+/// Upper bound on a serialized journal document accepted by the loader.
+pub const MAX_JOURNAL_DOCUMENT_BYTES: u64 = 4 * 1024 * 1024
+
+/// A stable nonzero document identifier assigned by the registry.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct DocumentId {
+    pub value: u64
+}
+
+pub fn DocumentId.new(value: u64) -> DocumentId fails { JournalError } {
+    if value == 0 {
+        fail JournalError.InvalidDocument { detail: "document id must be nonzero" }
+    }
+    DocumentId { value }
+}
+
+/// Where a remembered document stands in the daemon's registry.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Default)
+pub enum DocumentStatus {
+    @std.Default(default)
+    Open
+    Recent
+    Registered
+}
+
+pub fn DocumentStatus.token(status: DocumentStatus) -> str {
+    match status {
+        .Open => "open",
+        .Recent => "recent",
+        .Registered => "registered",
+    }
+}
+
+pub fn DocumentStatus.from_token(token: str) -> Option<DocumentStatus> {
+    match token {
+        "open" => .Some(.Open),
+        "recent" => .Some(.Recent),
+        "registered" => .Some(.Registered),
+        _ => .None,
+    }
+}
+
+/// One project document known to the daemon. Optional fields carry JSON
+/// defaults so a document written by a newer build still decodes here.
+@derive(Eq, Show, std.Json)
+pub struct DocumentRecord {
+    pub id: DocumentId
+    pub path: str
+    pub name: str
+    pub opened_at_unix_ms: u64
+    @std.Json(default: true) pub last_seen_unix_ms: u64
+    @std.Json(default: true) pub dirty: bool
+    @std.Json(default: true) pub status: DocumentStatus
+}
+
+pub fn DocumentRecord.is_open(record: DocumentRecord) -> bool {
+    record.status is DocumentStatus.Open
+}
+
+/// The daemon's registry of open, recent, and registered project documents.
+/// The registry keeps documents in most-recently-touched order (newest first)
+/// and bounds its recent list while never evicting an open or registered entry.
+@derive(Eq, Show, std.Json)
+pub struct DocumentRegistry {
+    pub capacity: u64 = 10
+    pub next_id: u64 = 0
+    @std.Json(default: true) pub documents: Vec<DocumentRecord>
+}
+
+/// What happened to one journaled daemon event.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum JournalEventKind {
+    OpenDocument
+    RestoreDocument
+    RegisterDocument
+    CloseDocument
+    MarkDirty
+    ClearDirty
+    Command
+    Progress
+    Checkpoint
+}
+
+pub fn JournalEventKind.token(kind: JournalEventKind) -> str {
+    match kind {
+        .OpenDocument => "open_document",
+        .RestoreDocument => "restore_document",
+        .RegisterDocument => "register_document",
+        .CloseDocument => "close_document",
+        .MarkDirty => "mark_dirty",
+        .ClearDirty => "clear_dirty",
+        .Command => "command",
+        .Progress => "progress",
+        .Checkpoint => "checkpoint",
+    }
+}
+
+pub fn JournalEventKind.from_token(token: str) -> Option<JournalEventKind> {
+    match token {
+        "open_document" => .Some(.OpenDocument),
+        "restore_document" => .Some(.RestoreDocument),
+        "register_document" => .Some(.RegisterDocument),
+        "close_document" => .Some(.CloseDocument),
+        "mark_dirty" => .Some(.MarkDirty),
+        "clear_dirty" => .Some(.ClearDirty),
+        "command" => .Some(.Command),
+        "progress" => .Some(.Progress),
+        "checkpoint" => .Some(.Checkpoint),
+        _ => .None,
+    }
+}
+
+/// One durable journal event. The sequence is assigned by the log, never by
+/// the caller; optional payload fields default on decode for forward
+/// compatibility.
+@derive(Eq, Show, std.Json)
+pub struct JournalEvent {
+    pub sequence: u64
+    pub at_unix_ms: u64
+    pub kind: JournalEventKind
+    @std.Json(default: true, omit_empty: true) pub document_id: Option<DocumentId>
+    @std.Json(default: true, omit_empty: true) pub path: str
+    @std.Json(default: true, omit_empty: true) pub detail: str
+    @std.Json(default: true) pub revision: u64
+    @std.Json(default: true) pub dirty: bool
+}
+
+/// A proposed event before the log assigns its sequence.
+@derive(Eq, Show)
+pub struct JournalEventDraft {
+    pub at_unix_ms: u64
+    pub kind: JournalEventKind
+    pub document_id: Option<DocumentId>
+    pub path: str
+    pub detail: str
+    pub revision: u64
+    pub dirty: bool
+}
+
+pub fn JournalEventDraft.empty(kind: JournalEventKind, at_unix_ms: u64) -> JournalEventDraft {
+    JournalEventDraft {
+        at_unix_ms: at_unix_ms,
+        kind: kind,
+        document_id: .None,
+        path: "",
+        detail: "",
+        revision: 0,
+        dirty: false,
+    }
+}
+
+/// What the log did with one appended draft.
+@derive(Copy, Eq, Show)
+pub enum AppendOutcome {
+    Appended
+    Deduplicated
+}
+
+/// The outcome of appending one draft: whether the event was applied or
+/// deduplicated against the latest event for the same document, the event
+/// itself, the newest sequence in the log, and how many old events the append
+/// evicted to stay within the bounded window.
+@derive(Eq, Show)
+pub struct AppendResult {
+    pub outcome: AppendOutcome
+    pub event: JournalEvent
+    pub last_sequence: u64
+    pub evicted: u64
+}
+
+/// The bounded, append-only daemon journal event log.
+@derive(Eq, Show, std.Json)
+pub struct JournalLog {
+    pub max_events: u64 = 1_024
+    pub last_sequence: u64 = 0
+    pub compacted_events: u64 = 0
+    @std.Json(default: true) pub events: Vec<JournalEvent>
+}
+
+/// Replayed document state derived from the retained journal events.
+@derive(Eq, Show, std.Json)
+pub struct DocumentProjection {
+    pub document_id: u64
+    pub path: str
+    pub open: bool
+    pub dirty: bool
+    pub registered: bool
+    pub last_sequence: u64
+}
+
+/// The full replay projection of a journal log.
+@derive(Eq, Show, std.Json)
+pub struct JournalReplay {
+    pub last_sequence: u64
+    pub retained_events: u64
+    pub compacted_events: u64
+    pub documents: Vec<DocumentProjection>
+    pub command_events: u64
+    pub revision: u64
+    pub open_documents: u64
+    pub dirty_documents: u64
+    pub registered_documents: u64
+    pub last_checkpoint_sequence: Option<u64>
+}
+
+/// A compact summary of a journal log, suitable for status endpoints.
+@derive(Eq, Show, std.Json)
+pub struct JournalSummary {
+    pub last_sequence: u64
+    pub retained_events: u64
+    pub compacted_events: u64
+    pub open_documents: u64
+    pub dirty_documents: u64
+    pub registered_documents: u64
+    pub command_events: u64
+    pub revision: u64
+    pub last_checkpoint_sequence: Option<u64>
+}
+
+/// The on-disk journal document: contract, version, registry, and log.
+/// Fields with defaults are forward-compatible optional additions; the
+/// contract and version are checked strictly with no migration path.
+@derive(Eq, Show, std.Json)
+pub struct JournalFile {
+    pub contract: str
+    pub version: u64 = 1
+    pub registry: DocumentRegistry
+    pub log: JournalLog
+}
+
+/// A journal or registry refusal with stable, operator-facing meaning.
+@derive(Eq, Show)
+pub enum JournalError {
+    EmptyPath
+    InvalidCapacity { requested: u64, max: u64 }
+    InvalidDocument { detail: str }
+    InvalidEvent { detail: str }
+    InvalidSequence { expected: u64, got: u64 }
+    SequenceOverflow
+    ContractMismatch { expected: str, found: str }
+    UnsupportedVersion { expected: u64, found: u64 }
+    TooLarge { bytes: u64, max: u64 }
+    UnknownDocument { id: u64 }
+    DocumentLimitReached
+}
+
+pub fn JournalError.message(error: JournalError) -> str {
+    match error {
+        .EmptyPath => "document path is empty",
+        .InvalidCapacity { requested, max } => "capacity ${requested} is outside 1..=${max}",
+        .InvalidDocument { detail } => "invalid document: ${detail}",
+        .InvalidEvent { detail } => "invalid journal event: ${detail}",
+        .InvalidSequence { expected, got } => "event sequence ${got} breaks monotonicity (expected ${expected})",
+        .SequenceOverflow => "journal sequence overflow",
+        .ContractMismatch { expected, found } => "journal contract is `${found}`, expected `${expected}`",
+        .UnsupportedVersion { expected, found } => "journal version ${found} is not supported (expected ${expected})",
+        .TooLarge { bytes, max } => "journal document is ${bytes} bytes, exceeding ${max}",
+        .UnknownDocument { id } => "unknown document ${id}",
+        .DocumentLimitReached => "document registry cannot assign another id",
+    }
+}

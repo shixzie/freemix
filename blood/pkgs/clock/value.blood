@@ -1,0 +1,190 @@
+/// Signed production-clock values and strict text parsing.
+namespace freemix.clock
+
+priv const NANOS_PER_SECOND_I64: i64 = 1_000_000_000
+priv const NANOS_PER_MILLI_I64: i64 = 1_000_000
+
+/// Largest supported clock value: 99999:59:59.999999999.
+pub const MAX_CLOCK_VALUE_NANOS: i64 = 359_999_999_999_999_999
+
+/// A signed production-clock value in nanoseconds, bounded to ±(100_000 h - 1 ns).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ClockValue {
+    priv nanos: i64,
+}
+
+@derive(Eq, Show)
+pub enum ClockValueError {
+    OutOfRange
+    Syntax { reason: str }
+}
+
+pub const ClockValue.ZERO: ClockValue = ClockValue { nanos: 0 }
+
+pub const ClockValue.MAX: ClockValue = ClockValue { nanos: MAX_CLOCK_VALUE_NANOS }
+
+pub const ClockValue.MIN: ClockValue = ClockValue { nanos: -MAX_CLOCK_VALUE_NANOS }
+
+/// Creates a value from signed nanoseconds.
+pub fn ClockValue.from_nanos(nanos: i64) -> ClockValue fails { ClockValueError } {
+    if nanos < -MAX_CLOCK_VALUE_NANOS || nanos > MAX_CLOCK_VALUE_NANOS {
+        fail ClockValueError.OutOfRange
+    }
+    ClockValue { nanos }
+}
+
+/// Creates a value from signed milliseconds.
+pub fn ClockValue.from_millis(millis: i64) -> ClockValue fails { ClockValueError } {
+    if millis > MAX_CLOCK_VALUE_NANOS / NANOS_PER_MILLI_I64
+        || millis < -MAX_CLOCK_VALUE_NANOS / NANOS_PER_MILLI_I64
+    {
+        fail ClockValueError.OutOfRange
+    }
+    ClockValue.from_nanos(millis * NANOS_PER_MILLI_I64)?
+}
+
+/// Creates a value from signed whole seconds.
+pub fn ClockValue.from_secs(seconds: i64) -> ClockValue fails { ClockValueError } {
+    if seconds > MAX_CLOCK_VALUE_NANOS / NANOS_PER_SECOND_I64
+        || seconds < -MAX_CLOCK_VALUE_NANOS / NANOS_PER_SECOND_I64
+    {
+        fail ClockValueError.OutOfRange
+    }
+    ClockValue.from_nanos(seconds * NANOS_PER_SECOND_I64)?
+}
+
+/// Creates a non-negative value from a monotonic duration.
+pub fn ClockValue.from_duration(duration: ClockDuration) -> ClockValue fails { ClockValueError } {
+    if duration.nanos > MAX_CLOCK_VALUE_NANOS.to_u64() {
+        fail ClockValueError.OutOfRange
+    }
+    ClockValue { nanos: duration.nanos.to_i64() }
+}
+
+pub fn ClockValue.as_nanos(v: ClockValue) -> i64 { v.nanos }
+
+/// Whole milliseconds, truncated toward zero.
+pub fn ClockValue.as_millis(v: ClockValue) -> i64 { v.nanos / NANOS_PER_MILLI_I64 }
+
+pub fn ClockValue.is_negative(v: ClockValue) -> bool { v.nanos < 0 }
+
+/// Adds two values, saturating at the supported range.
+pub fn ClockValue.saturating_add(v: ClockValue, other: ClockValue) -> ClockValue {
+    ClockValue.clamp_raw(v.nanos + other.nanos)
+}
+
+/// Subtracts two values, saturating at the supported range.
+pub fn ClockValue.saturating_sub(v: ClockValue, other: ClockValue) -> ClockValue {
+    ClockValue.clamp_raw(v.nanos - other.nanos)
+}
+
+pub fn ClockValue.clamp_raw(nanos: i64) -> ClockValue {
+    if nanos > MAX_CLOCK_VALUE_NANOS {
+        ClockValue.MAX
+    } else if nanos < -MAX_CLOCK_VALUE_NANOS {
+        ClockValue.MIN
+    } else {
+        ClockValue { nanos }
+    }
+}
+
+/// Converts a monotonic duration, saturating at `ClockValue.MAX`.
+pub fn ClockValue.saturating_from_duration(duration: ClockDuration) -> ClockValue {
+    if duration.nanos > MAX_CLOCK_VALUE_NANOS.to_u64() {
+        ClockValue.MAX
+    } else {
+        ClockValue { nanos: duration.nanos.to_i64() }
+    }
+}
+
+pub fn ClockValue.clamp(v: ClockValue, low: ClockValue, high: ClockValue) -> ClockValue {
+    if v.nanos < low.nanos {
+        low
+    } else if v.nanos > high.nanos {
+        high
+    } else {
+        v
+    }
+}
+
+priv fn is_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+/// Parses the strict text form of a clock value: `S`, `M:SS`, `H:MM:SS`, with an
+/// optional leading `-` and an optional 1-to-9 digit fraction on the last part.
+pub fn parse_clock_value(text: str) -> ClockValue fails { ClockValueError } {
+    let negative: bool = text.starts_with("-")
+    let body: str = if negative { let rest: view str = text[1..]; rest.to_owned() } else { text.clone() }
+    if body.is_empty() {
+        fail ClockValueError.Syntax { reason: "empty value" }
+    }
+    let dot_parts = body.split(".")
+    if dot_parts.len() > 2 {
+        fail ClockValueError.Syntax { reason: "too many decimal points" }
+    }
+    let whole: str = dot_parts[0].clone()
+    let fraction: Option<str> = if dot_parts.len() == 2 { Option.Some(dot_parts[1].clone()) } else { Option.None }
+    let parts = whole.split(":")
+    if parts.len() > 3 {
+        fail ClockValueError.Syntax { reason: "too many components" }
+    }
+    let seconds: i64 = 0
+    for index in 0..parts.len() {
+        let part = parts[index]
+        if part.is_empty() {
+            fail ClockValueError.Syntax { reason: "empty component" }
+        }
+        if !is_digits(part) {
+            fail ClockValueError.Syntax { reason: "components must be decimal digits" }
+        }
+        let leading = index == 0
+        if !leading && part.len() != 2 {
+            fail ClockValueError.Syntax { reason: "minutes and seconds after a colon must have two digits" }
+        }
+        if leading && part.len() > 12 {
+            fail ClockValueError.OutOfRange
+        }
+        let value = try { std.num.parse_i64(part)? } catch {
+            std.Malformed { .. } => fail ClockValueError.Syntax { reason: "components must be decimal digits" }
+            std.Overflow { .. } => fail ClockValueError.OutOfRange
+        }
+        if !leading && value >= 60 {
+            fail ClockValueError.Syntax { reason: "minutes and seconds after a colon must be below 60" }
+        }
+        if seconds > 999_999_999_999 {
+            fail ClockValueError.OutOfRange
+        }
+        seconds = seconds * 60 + value
+    }
+    if seconds > MAX_CLOCK_VALUE_NANOS / NANOS_PER_SECOND_I64 {
+        fail ClockValueError.OutOfRange
+    }
+    let nanos = seconds * NANOS_PER_SECOND_I64
+    if fraction is .Some(f) {
+        if f.is_empty() || f.len() > 9 {
+            fail ClockValueError.Syntax { reason: "a fraction must have between one and nine digits" }
+        }
+        if !is_digits(f) {
+            fail ClockValueError.Syntax { reason: "fraction must be decimal digits" }
+        }
+        let fraction_nanos: i64 = 0
+        for index in 0..9u64 {
+            let digit: i64 = if index < f.len() { (f.byte(index) - '0').to_i64() } else { 0 }
+            fraction_nanos = fraction_nanos * 10 + digit
+        }
+        nanos = nanos + fraction_nanos
+    }
+    if nanos > MAX_CLOCK_VALUE_NANOS {
+        fail ClockValueError.OutOfRange
+    }
+    let signed = if negative { -nanos } else { nanos }
+    ClockValue { nanos: signed }
+}

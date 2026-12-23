@@ -1,0 +1,299 @@
+namespace freemix.server
+
+priv fn test_server_identity() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity {
+        engine_id: "engine-1",
+        project_id: "project-1",
+        state_epoch: 3,
+        log_id: "log-1",
+    }
+}
+
+priv fn test_engine_identity() -> freemix.protocol.EngineIdentity {
+    freemix.protocol.EngineIdentity {
+        engine_id: "engine-1",
+        state_epoch: 3,
+        log_id: "log-1",
+    }
+}
+
+priv fn test_caps() -> freemix.protocol.CapabilityReportSummary {
+    freemix.protocol.CapabilityReportSummary {
+        digest: "caps-digest",
+        total: 1,
+        available: 1,
+        degraded: 0,
+        unavailable: 0,
+    }
+}
+
+priv fn test_snapshot() -> freemix.protocol.SnapshotMessage {
+    freemix.protocol.SnapshotMessage {
+        engine: test_engine_identity(),
+        revision: 7,
+        show_name: "Demo",
+        inputs: [],
+        outputs: [],
+        desired_program: freemix.protocol.WireInputId { value: 1 },
+        desired_preview: freemix.protocol.WireInputId { value: 2 },
+        realized_program: freemix.protocol.WireInputId { value: 1 },
+        realized_preview: freemix.protocol.WireInputId { value: 2 },
+        desired_manual_transition: .Inactive,
+        realized_manual_transition: .Inactive,
+        desired_fade_to_black: freemix.protocol.FadeToBlackState {
+            target_active: false,
+            position: freemix.protocol.FadeToBlackPosition.live(),
+        },
+        realized_fade_to_black: freemix.protocol.FadeToBlackState {
+            target_active: false,
+            position: freemix.protocol.FadeToBlackPosition.live(),
+        },
+        streams: [],
+        recordings: [],
+        edit_locks: freemix.protocol.EditLockStatus { project: false, inputs: [] },
+        edit_history: freemix.protocol.EditHistoryStatus.empty(),
+        input_video_delays: [],
+        frame_rate: freemix.types.FPS_25,
+        playlist_follows: false,
+        media_states: 0,
+        paged_states: 0,
+        frozen_inputs: [],
+    }
+}
+
+priv fn test_config() -> ServerConfig {
+    ServerConfig {
+        max_sessions: 4,
+        max_pending_handshakes: 4,
+        handshake_timeout_ms: 1_000,
+        heartbeat_interval_ms: 1_000,
+        idle_timeout_ms: 3_000,
+        admission_rate: RateLimit { per_second: 1_000, burst: 1_000 },
+        command_rate: RateLimit { per_second: 1_000, burst: 100 },
+        ..ServerConfig.default()
+    }
+}
+
+priv fn ready_core(config: ServerConfig) -> ServerCore fails { ConfigError, StatusTransitionError } {
+    let core = ServerCore.new(config)?
+    let _ = core.mark_ready()?
+    core
+}
+
+priv fn test_handshake_request(
+    desired_role: freemix.protocol.Role,
+) -> freemix.protocol.HandshakeRequest {
+    freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        build: "0.1.0-test",
+        client_type: .Studio,
+        desired_role,
+        resume_cursor: Option.None,
+    }
+}
+
+priv fn test_command(id: str) -> freemix.protocol.CommandMessage {
+    freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        id: id.clone(),
+        idempotency_key: "idem-${id}",
+        expected_revision: Option.None,
+        deadline_ms: Option.None,
+        payload: freemix.protocol.CommandPayload.Cut,
+    }
+}
+
+priv fn test_command_line(id: str) -> str {
+    let line: Result<str, freemix.protocol.WireError> =
+        try freemix.protocol.encode_client_line(
+            freemix.protocol.ClientMessage.Command(test_command(id)),
+        )
+    match line {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            "\n"
+        }
+    }
+}
+
+priv fn test_handshake_line(
+    desired_role: freemix.protocol.Role,
+) -> str {
+    let line: Result<str, freemix.protocol.WireError> =
+        try freemix.protocol.encode_client_line(
+            freemix.protocol.ClientMessage.Handshake(test_handshake_request(desired_role)),
+        )
+    match line {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            "\n"
+        }
+    }
+}
+
+priv fn admit_and_activate(
+    mut core: ServerCore,
+    max_role: freemix.protocol.Role,
+    desired: freemix.protocol.Role,
+    now_ms: u64,
+) -> u64 fails { AdmissionError } {
+    let admission = admit_session(
+        mut core,
+        Option.Some(RoleGrant { principal_id: 7, max_role }),
+        now_ms,
+    )?
+    let index = find_session_index(core, admission.session_id) ?? 0
+    let request = freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        build: "0.1.0-test",
+        client_type: .Studio,
+        desired_role: desired,
+        resume_cursor: Option.None,
+    }
+    let _ = prepare_handshake(mut core, index, request, now_ms)
+    let response = freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        granted_role: desired,
+        permissions: [],
+        capabilities: test_caps(),
+        server: test_server_identity(),
+        current_revision: 7,
+        outcome: freemix.protocol.HandshakeOutcome.Snapshot { reason: .NoCursor },
+    }
+    let _ = complete_handshake(
+        mut core,
+        index,
+        freemix.ingress.HandshakeReply { response, initial: Option.None },
+        now_ms,
+    )
+    admission.session_id
+}
+
+priv fn decode_command_result_line(line: str) -> freemix.protocol.CommandResult {
+    let prefix = "{\"kind\":\"command_result\",\"result\":"
+    assert std.text.starts_with(line, prefix)
+    assert std.text.byte(line, line.len() - 1) == '\n'
+    assert std.text.byte(line, line.len() - 2) == '}'
+    let inner: str = line[prefix.len()..(line.len() - 2)].clone()
+    let decoded: Result<freemix.protocol.CommandResult, std.json.Bad> =
+        try std.json.decode<freemix.protocol.CommandResult>(inner)
+    match decoded {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            freemix.protocol.CommandResult.Accepted {
+                id: "",
+                revision: 0,
+                scheduled_frame: Option.None,
+            }
+        }
+    }
+}
+
+priv fn decode_server_message_line(
+    line: str,
+) -> freemix.protocol.ServerMessage {
+    let decoded: Result<freemix.protocol.ServerMessage, freemix.protocol.WireError> =
+        try freemix.protocol.decode_server_line(line)
+    match decoded {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            freemix.protocol.ServerMessage.Error(freemix.protocol.ErrorMessage {
+                request_id: Option.None,
+                current_revision: Option.None,
+                error: freemix.protocol.StructuredError.new("bad_line", "test line did not decode", false),
+            })
+        }
+    }
+}
+
+
+priv fn test_monitor_frame(
+    sequence: u64,
+    tap: freemix.protocol.MonitorTap,
+) -> freemix.protocol.ServerMessage {
+    freemix.protocol.ServerMessage.MonitorFrame(freemix.protocol.MonitorFrameMessage {
+        server: test_server_identity(),
+        tap,
+        sequence,
+        frame: sequence,
+        input: freemix.protocol.WireInputId { value: 1 },
+        origin: .Simulated,
+        width: 2,
+        height: 2,
+        part: 0,
+        parts: 1,
+        data: [1u8, 2, 3].to_vec(),
+    })
+}
+
+priv fn test_audio_meters(sequence: u64) -> freemix.protocol.ServerMessage {
+    freemix.protocol.ServerMessage.AudioMeters(freemix.protocol.AudioMetersMessage {
+        server: test_server_identity(),
+        sequence,
+        frame: sequence,
+        start_sample: 0,
+        end_sample: 1,
+        master: [],
+        inputs: [],
+        monitor: Option.None,
+    })
+}
+
+priv fn test_heartbeat_ack(sequence: u64) -> freemix.protocol.HeartbeatAcknowledgementMessage {
+    freemix.protocol.HeartbeatAcknowledgementMessage {
+        server: test_server_identity(),
+        heartbeat_sequence: sequence,
+        received_at_ms: 0,
+    }
+}
+
+priv fn count_outbound_kind(queue: OutboundQueue, kind: OutboundKind) -> u64 {
+    let count: u64 = 0
+    for record in queue.records {
+        if record.kind == kind {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn count_outbound_telemetry(queue: OutboundQueue, slot: TelemetryKind) -> u64 {
+    count_outbound_kind(queue, OutboundKind.Telemetry(slot))
+}
+
+priv fn encode_client_or_fail(message: freemix.protocol.ClientMessage) -> str {
+    let encoded: Result<str, freemix.protocol.WireError> =
+        try freemix.protocol.encode_client_line(message)
+    match encoded {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            "\n"
+        }
+    }
+}
+
+priv fn test_heartbeat_ack_line(sequence: u64) -> str {
+    encode_client_or_fail(freemix.protocol.ClientMessage.HeartbeatAcknowledgement(
+        test_heartbeat_ack(sequence),
+    ))
+}
+
+priv fn diagnostics_line(request_id: str) -> str {
+    encode_client_or_fail(freemix.protocol.ClientMessage.DiagnosticsRequest(
+        freemix.protocol.DiagnosticsRequest {
+            protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+            request_id: request_id.clone(),
+        },
+    ))
+}
+
+priv fn thumbnail_subscription_line() -> str {
+    encode_client_or_fail(freemix.protocol.ClientMessage.InputThumbnailSubscription(
+        freemix.protocol.InputThumbnailSubscription { enabled: true },
+    ))
+}

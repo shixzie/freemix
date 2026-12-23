@@ -1,0 +1,266 @@
+namespace freemixd_main
+
+// CLI resolution for the headless FreeMix daemon composition root: reuse the
+// shared `freemix.daemon_arguments` parser for standard serve flags, extract
+// the daemon-specific bearer token flags around it, and resolve the concrete
+// listener/bundle/runtime policy for this pure-Blood build.
+
+/// Default deterministic operator bearer token (switching commands allowed).
+pub const DEFAULT_OPERATOR_TOKEN: str = "dev-token"
+/// Default deterministic read-only viewer bearer token (mutations denied).
+pub const DEFAULT_VIEWER_TOKEN: str = "dev-viewer-token"
+/// Bounded serve window for `--once`; the daemon stops cleanly after this many
+/// milliseconds so smoke/diagnostic runs terminate without a signal.
+pub const ONCE_SERVE_MS: u64 = 1_000
+/// Reactor tick cadence used by the HTTP server loop.
+pub const DEFAULT_TICK_MS: u64 = 50
+/// Graceful drain window when the bounded stop condition triggers.
+pub const DEFAULT_DRAIN_MS: u64 = 200
+
+/// Authenticated operator principal/session id (maps to protocol `Operator`).
+pub const OPERATOR_PRINCIPAL_ID: u64 = 1
+/// Authenticated viewer principal/session id (maps to protocol `Viewer`).
+pub const VIEWER_PRINCIPAL_ID: u64 = 2
+
+/// Resolved runtime configuration for one daemon serve invocation.
+@derive(Eq, Show)
+pub struct DaemonRuntimeOptions {
+    pub bundle: str
+    pub listen_text: str
+    /// IPv4 address in host byte order (matches `http.ServeOptions.addr`).
+    pub bind_addr: u32
+    pub port: u16
+    pub token: str
+    pub viewer_token: str
+    pub sim_mode: bool
+    pub headless: bool
+    pub once: bool
+    /// Bounded graceful stop after this many milliseconds (`0` = run until
+    /// the process receives a signal).
+    pub stop_after_ms: u64
+}
+
+/// Top-level resolved daemon command.
+@derive(Eq, Show)
+pub enum DaemonCliCommand {
+    Help
+    Version
+    Serve { options: DaemonRuntimeOptions }
+}
+
+/// Whether `token` is a plausible HTTP bearer token: 1..=256 visible ASCII
+/// characters with no spaces or control bytes.
+pub fn valid_bearer_token(token: str) -> bool {
+    if token.len == 0u64 || token.len > 256u64 {
+        return false
+    }
+    let bytes: [u8] = token
+    for b in bytes {
+        if b < 0x21u8 || b > 0x7eu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn extract_extra_tokens(
+    args: Vec<str>,
+) -> (Vec<str>, Option<str>, Option<str>) fails { freemix.daemon_arguments.ArgError } {
+    let filtered: Vec<str> = Vec.new()
+    let token_out: Option<str> = Option.None
+    let viewer_out: Option<str> = Option.None
+    let at: u64 = 0u64
+    while at < args.len() {
+        let raw: str = args[at].clone()
+        let token_eq = raw.starts_with("--token=")
+        let viewer_eq = raw.starts_with("--viewer-token=")
+        let token_exact = raw == "--token"
+        let viewer_exact = raw == "--viewer-token"
+        if token_eq || viewer_eq || token_exact || viewer_exact {
+            let is_operator = token_eq || token_exact
+            let option_name: str = if is_operator { "--token" } else { "--viewer-token" }
+            let value: str = if token_eq || viewer_eq {
+                let prefix_len = option_name.len + 1u64
+                raw[prefix_len..raw.len()].clone()
+            } else {
+                if at + 1u64 >= args.len() {
+                    fail freemix.daemon_arguments.ArgError { message: "missing value for ${option_name}" }
+                }
+                let candidate: str = args[at + 1u64].clone()
+                if candidate.len == 0u64 || candidate.starts_with("--") {
+                    fail freemix.daemon_arguments.ArgError { message: "missing value for ${option_name}" }
+                }
+                candidate
+            }
+            if value.len == 0u64 {
+                fail freemix.daemon_arguments.ArgError { message: "missing value for ${option_name}" }
+            }
+            if is_operator {
+                if token_out is .Some(_) {
+                    fail freemix.daemon_arguments.ArgError { message: "duplicate option `--token`" }
+                }
+                token_out = Option.Some(value.clone())
+            } else {
+                if viewer_out is .Some(_) {
+                    fail freemix.daemon_arguments.ArgError { message: "duplicate option `--viewer-token`" }
+                }
+                viewer_out = Option.Some(value.clone())
+            }
+            let consumed: u64 = if token_exact || viewer_exact { 2u64 } else { 1u64 }
+            at += consumed
+        } else {
+            filtered.push(raw.clone())
+            at += 1u64
+        }
+    }
+    (filtered, token_out, viewer_out)
+}
+
+pub fn daemon_help_text() -> str {
+    let out: str = freemix.daemon_arguments.help_text()
+    out.push("\nPure-Blood daemon additions:\n")
+    out.push("  --token TOKEN                  operator bearer token (default: ${DEFAULT_OPERATOR_TOKEN})\n")
+    out.push("  --viewer-token TOKEN           read-only viewer bearer token (default: ${DEFAULT_VIEWER_TOKEN})\n")
+    out.push("\nThe HTTP control API (typed ControlApi routes plus vMix compatibility at /api and\n")
+    out.push("/vmix) is served on --listen/--port, or on --web-listen when --listen/--port has\n")
+    out.push("no nonzero port. Deterministic simulated engine operation is the only mode in\n")
+    out.push("this pure-Blood build; --native-media is refused honestly.\n")
+    out
+}
+
+priv fn resolve_serve(
+    config: freemix.daemon_arguments.DaemonConfig,
+    token_opt: Option<str>,
+    viewer_opt: Option<str>,
+) -> DaemonRuntimeOptions fails { freemix.daemon_arguments.ArgError } {
+    if !freemix.persistence.is_bundle_root(config.project) {
+        fail freemix.daemon_arguments.ArgError {
+            message: "project path must name a .freemix directory bundle (got `${config.project}`)"
+        }
+    }
+    if config.native_media {
+        fail freemix.daemon_arguments.ArgError {
+            message: "native media requires native providers not enabled in this pure-Blood build"
+        }
+    }
+    if config.status_listen is .Some(_) {
+        fail freemix.daemon_arguments.ArgError {
+            message: "--status-listen is not mounted by the pure-Blood HTTP control daemon"
+        }
+    }
+    if config.vmix_listen is .Some(_) {
+        fail freemix.daemon_arguments.ArgError {
+            message: "--vmix-listen/--vmix-port TCP API is not mounted; vMix HTTP compatibility is served at /api and /vmix on the control listener"
+        }
+    }
+    if config.vmix_http_listen is .Some(_) {
+        fail freemix.daemon_arguments.ArgError {
+            message: "--vmix-http-listen is not mounted; vMix HTTP compatibility is served at /api and /vmix on the control listener"
+        }
+    }
+    if config.recover_to_checkpoint {
+        fail freemix.daemon_arguments.ArgError {
+            message: "--recover-to-checkpoint is not supported by the pure-Blood control daemon; recovery replays the committed journal prefix"
+        }
+    }
+    if config.web != freemix.daemon_arguments.WebSettings.default_settings() {
+        fail freemix.daemon_arguments.ArgError {
+            message: "web gateway options (--web-tls/--web-host/--web-state-dir/--web-mdns-name/--no-web-mdns) are not mounted by the pure-Blood HTTP control daemon"
+        }
+    }
+    let listen_port = std.sys.SocketAddr.port(config.listen.clone())
+    let web_port: u16 = match config.web_listen.clone() {
+        .Some(web) => std.sys.SocketAddr.port(web),
+        .None => 0u16,
+    }
+    let listener_addr: std.sys.SocketAddr = if listen_port != 0u16 && web_port != 0u16 {
+        fail freemix.daemon_arguments.ArgError {
+            message: "choose one HTTP listener: use --listen/--port or --web-listen (not both)"
+        }
+    } else if listen_port != 0u16 {
+        config.listen.clone()
+    } else if web_port != 0u16 {
+        match config.web_listen.clone() {
+            .Some(web) => web,
+            .None => config.listen.clone(),
+        }
+    } else {
+        fail freemix.daemon_arguments.ArgError {
+            message: "control listener port must be nonzero; pass --port N or --listen ADDR:PORT"
+        }
+    }
+    let port = std.sys.SocketAddr.port(listener_addr.clone())
+    let bind_addr: u32 = match std.sys.SocketAddr.ip(listener_addr.clone()) {
+        .V4(v4) => {
+            let octets = v4.octets()
+            (octets[0].to_u32() << 24u32)
+                | (octets[1].to_u32() << 16u32)
+                | (octets[2].to_u32() << 8u32)
+                | octets[3].to_u32()
+        },
+        .V6(_) => fail freemix.daemon_arguments.ArgError {
+            message: "IPv6 control listeners are not supported by the pure-Blood daemon; use an IPv4 --listen/--bind"
+        },
+    }
+    let token: str = match token_opt {
+        .Some(value) => value.clone(),
+        .None => DEFAULT_OPERATOR_TOKEN.clone(),
+    }
+    let viewer_token: str = match viewer_opt {
+        .Some(value) => value.clone(),
+        .None => DEFAULT_VIEWER_TOKEN.clone(),
+    }
+    if !valid_bearer_token(token) {
+        fail freemix.daemon_arguments.ArgError {
+            message: "--token must be 1..=256 visible ASCII characters with no spaces"
+        }
+    }
+    if !valid_bearer_token(viewer_token) {
+        fail freemix.daemon_arguments.ArgError {
+            message: "--viewer-token must be 1..=256 visible ASCII characters with no spaces"
+        }
+    }
+    if token == viewer_token {
+        fail freemix.daemon_arguments.ArgError {
+            message: "--token and --viewer-token must differ"
+        }
+    }
+    let stop_after_ms: u64 = match config.diagnostic_stop_after_ms {
+        .Some(ms) => ms,
+        .None => if config.once { ONCE_SERVE_MS } else { 0u64 },
+    }
+    DaemonRuntimeOptions {
+        bundle: config.project.clone()
+        listen_text: std.sys.SocketAddr.text(listener_addr)
+        bind_addr
+        port
+        token
+        viewer_token
+        sim_mode: true
+        headless: config.headless
+        once: config.once
+        stop_after_ms
+    }
+}
+
+/// Resolves process arguments (without the program name) into help/version or
+/// a validated serve configuration.
+pub fn resolve_options(
+    args: Vec<str>,
+) -> DaemonCliCommand fails { freemix.daemon_arguments.ArgError } {
+    let (filtered, token_opt, viewer_opt) = extract_extra_tokens(args)?
+    let command = freemix.daemon_arguments.parse_args(filtered)?
+    match command {
+        .Help => DaemonCliCommand.Help,
+        .Version => DaemonCliCommand.Version,
+        .Serve { config } => {
+            let options = resolve_serve(config, token_opt, viewer_opt)?
+            DaemonCliCommand.Serve { options }
+        },
+    }
+}
+
+/// Human-readable summary of the resolved options (never includes secrets).
+pub fn describe_runtime_options(options: DaemonRuntimeOptions) -> str {
+    "bundle=${options.bundle} listen=${options.listen_text} port=${options.port} sim=${options.sim_mode} headless=${options.headless} once=${options.once} stop_after_ms=${options.stop_after_ms}"
+}

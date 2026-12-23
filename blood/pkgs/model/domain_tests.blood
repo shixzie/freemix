@@ -1,0 +1,227 @@
+namespace freemix.model
+
+test "audio sends, groups, monitor and DSP bounds" {
+    let sends = AudioSends.master_only()
+    assert sends.aux.len() == 7
+    assert sends.mask_token() == "M"
+    let with_aux = sends.with_aux_send(AuxBusNumber(2), BusSendState { enabled: true, level_millidb: SendLevelMilliDb(0), tap: SendTap.PreFader })
+    assert with_aux.mask_token() == "MB"
+    assert with_aux.aux_send(AuxBusNumber(2)).enabled
+    with_aux.validate()?
+    let bad_sends = AudioSends { master: true, aux: [BusSendState { enabled: false, level_millidb: SendLevelMilliDb(0), tap: SendTap.PostFader }] }
+    assert (try { bad_sends.validate()?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    let strip = default_input_audio_strip_state()
+    assert strip.follow_video && strip.gain == gain_unity()
+    strip.validate()?
+    assert (try { InputAudioStripState { gain: gain_unity(), balance: gain_balance(), pan: gain_balance(), delay_samples: 48_001, muted: false, soloed: false, follow_video: true, sends: AudioSends.master_only() }.validate()?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    let groups = default_audio_groups_wrapper()
+    assert groups.groups.len() == 4
+    assert groups.is_acyclic()
+    assert groups.get(AudioGroupNumber(1)).name == "Group 1"
+    groups.groups[0].parent = Option.Some(1)
+    assert !groups.is_acyclic()
+    try { validate_audio_group_name("A".clone())? } catch { _ => assert false }
+    try { validate_audio_strip_label("Main Mic".clone())? } catch { _ => assert false }
+    assert (try { validate_audio_strip_label(std.text.repeat("x", 33))?; false } catch { _ => true })
+    assert validate_audio_monitor_device("hw:0".clone())
+    assert !validate_audio_monitor_device("-bad".clone())
+    assert !validate_audio_monitor_device("".clone())
+    assert aux_omt_port(AuxBusNumber(1)) == 9300
+    assert aux_omt_port(AuxBusNumber(7)) == 9306
+    let dsp = default_strip_dsp()
+    dsp.validate()?
+    let bad_dsp = default_strip_dsp()
+    bad_dsp.eq.bands = []
+    assert (try { bad_dsp.validate()?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    let bad_delay = default_strip_dsp()
+    bad_delay.delay.delay_us = 1_000_001
+    assert (try { bad_delay.validate()?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+}
+
+priv fn gain_balance() -> BalanceBasisPoints { BalanceBasisPoints(0) }
+
+test "secondary mix validation covers structural and cycle errors" {
+    let inputs = [iid(1), iid(2)]
+    let good = [
+        SecondaryMixConfig { number: MixBankIndex(2), name: "Clean".clone(), mode: SecondaryMixMode.PreviewProgram, program: SecondaryMixSource.Input { input: iid(1) }, preview: Option.Some(SecondaryMixSource.Input { input: iid(2) }) },
+        SecondaryMixConfig { number: MixBankIndex(3), name: "Feed".clone(), mode: SecondaryMixMode.OutputOnly, program: SecondaryMixSource.Mix { number: MixBankIndex(2) }, preview: Option.None },
+    ]
+    validate_secondary_mixes(good, inputs)?
+    let missing_preview = [SecondaryMixConfig { number: MixBankIndex(2), name: "No Preview".clone(), mode: SecondaryMixMode.PreviewProgram, program: SecondaryMixSource.Input { input: iid(1) }, preview: Option.None }]
+    assert (try { validate_secondary_mixes(missing_preview, inputs)?; false } catch { ModelError.Invalid { .. } => true, _ => false })
+    let preview_forbidden = [SecondaryMixConfig { number: MixBankIndex(2), name: "Out Only".clone(), mode: SecondaryMixMode.OutputOnly, program: SecondaryMixSource.Input { input: iid(1) }, preview: Option.Some(SecondaryMixSource.Input { input: iid(2) }) }]
+    assert (try { validate_secondary_mixes(preview_forbidden, inputs)?; false } catch { ModelError.Invalid { .. } => true, _ => false })
+    let same = [SecondaryMixConfig { number: MixBankIndex(2), name: "Same".clone(), mode: SecondaryMixMode.PreviewProgram, program: SecondaryMixSource.Input { input: iid(1) }, preview: Option.Some(SecondaryMixSource.Input { input: iid(1) }) }]
+    assert (try { validate_secondary_mixes(same, inputs)?; false } catch { ModelError.Invalid { .. } => true, _ => false })
+    let main_list = [SecondaryMixConfig { number: MixBankIndex(1), name: "Main".clone(), mode: SecondaryMixMode.OutputOnly, program: SecondaryMixSource.Input { input: iid(1) }, preview: Option.None }]
+    assert (try { validate_secondary_mixes(main_list, inputs)?; false } catch { ModelError.Invalid { .. } => true, _ => false })
+    let duplicate = [
+        SecondaryMixConfig { number: MixBankIndex(2), name: "A".clone(), mode: SecondaryMixMode.OutputOnly, program: SecondaryMixSource.Input { input: iid(1) }, preview: Option.None },
+        SecondaryMixConfig { number: MixBankIndex(2), name: "B".clone(), mode: SecondaryMixMode.OutputOnly, program: SecondaryMixSource.Input { input: iid(1) }, preview: Option.None },
+    ]
+    assert (try { validate_secondary_mixes(duplicate, inputs)?; false } catch { ModelError.DuplicateId { .. } => true, _ => false })
+    let order = [
+        SecondaryMixConfig { number: MixBankIndex(4), name: "A".clone(), mode: SecondaryMixMode.OutputOnly, program: SecondaryMixSource.Input { input: iid(1) }, preview: Option.None },
+        SecondaryMixConfig { number: MixBankIndex(2), name: "B".clone(), mode: SecondaryMixMode.OutputOnly, program: SecondaryMixSource.Input { input: iid(1) }, preview: Option.None },
+    ]
+    assert (try { validate_secondary_mixes(order, inputs)?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    let unknown = [SecondaryMixConfig { number: MixBankIndex(2), name: "A".clone(), mode: SecondaryMixMode.OutputOnly, program: SecondaryMixSource.Input { input: iid(99) }, preview: Option.None }]
+    assert (try { validate_secondary_mixes(unknown, inputs)?; false } catch { ModelError.UnknownInput { .. } => true, _ => false })
+    let unknown_mix = [SecondaryMixConfig { number: MixBankIndex(2), name: "A".clone(), mode: SecondaryMixMode.OutputOnly, program: SecondaryMixSource.Mix { number: MixBankIndex(9) }, preview: Option.None }]
+    assert (try { validate_secondary_mixes(unknown_mix, inputs)?; false } catch { ModelError.UnknownMix { .. } => true, _ => false })
+    let self_ref = [SecondaryMixConfig { number: MixBankIndex(2), name: "A".clone(), mode: SecondaryMixMode.OutputOnly, program: SecondaryMixSource.Mix { number: MixBankIndex(2) }, preview: Option.None }]
+    assert (try { validate_secondary_mixes(self_ref, inputs)?; false } catch { ModelError.SelfReference { .. } => true, _ => false })
+    let cycle = [
+        SecondaryMixConfig { number: MixBankIndex(2), name: "A".clone(), mode: SecondaryMixMode.OutputOnly, program: SecondaryMixSource.Mix { number: MixBankIndex(3) }, preview: Option.None },
+        SecondaryMixConfig { number: MixBankIndex(3), name: "B".clone(), mode: SecondaryMixMode.OutputOnly, program: SecondaryMixSource.Mix { number: MixBankIndex(2) }, preview: Option.None },
+    ]
+    assert (try { validate_secondary_mixes(cycle, inputs)?; false } catch { ModelError.Cycle { .. } => true, _ => false })
+}
+
+test "playlist and media list structural validation" {
+    let cut = PlaylistEntry { id: 1, input: iid(1), duration_frames: 100, follow_media: false, transition: PlaylistTransition { kind: PlaylistTransitionKind.Cut, duration_frames: 0, stinger_slot: Option.None }, enabled: true }
+    validate_playlist_entries([cut])?
+    let bad_cut = PlaylistEntry { transition: PlaylistTransition { kind: PlaylistTransitionKind.Cut, duration_frames: 5, stinger_slot: Option.None }, ..PlaylistEntry {} }
+    assert (try { validate_playlist_entries([bad_cut])?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    let fade = PlaylistEntry { id: 2, input: iid(1), duration_frames: 60, follow_media: false, transition: PlaylistTransition { kind: PlaylistTransitionKind.Fade, duration_frames: 30, stinger_slot: Option.None }, enabled: true }
+    validate_playlist_entries([fade])?
+    let too_long = PlaylistEntry { transition: PlaylistTransition { kind: PlaylistTransitionKind.Fade, duration_frames: 61, stinger_slot: Option.None }, ..PlaylistEntry {} }
+    assert (try { validate_playlist_entries([too_long])?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    let stinger = PlaylistEntry { transition: PlaylistTransition { kind: PlaylistTransitionKind.Stinger, duration_frames: 10, stinger_slot: Option.Some(1) }, ..PlaylistEntry {} }
+    validate_playlist_entries([stinger])?
+    let no_slot = PlaylistEntry { transition: PlaylistTransition { kind: PlaylistTransitionKind.Stinger, duration_frames: 10, stinger_slot: Option.None }, ..PlaylistEntry {} }
+    assert (try { validate_playlist_entries([no_slot])?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    let duplicate = [fade, fade]
+    assert (try { validate_playlist_entries(duplicate)?; false } catch { ModelError.DuplicateId { .. } => true, _ => false })
+    let zero_take = Playlist { next_take: 0, ..Playlist {} }
+    assert (try { zero_take.validate()?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+
+    let item = MediaListItem { id: 1, asset_uri: "asset://media/a.mp4".clone(), title: Option.Some("A".clone()), mark_in: 0, mark_out: Option.Some(100) }
+    let list = MediaList { items: [item.clone()], options: MediaListOptions {}, active: 1, cycle: 0 }
+    list.validate()?
+    assert list.active_item() is .Some(_)
+    let bad_options = MediaList { options: MediaListOptions { transition: MediaListTransition { kind: MediaListTransitionKind.Fade, duration_frames: 601 } }, ..list.clone() }
+    assert (try { bad_options.validate()?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    let empty = MediaList { items: [], ..list.clone() }
+    assert (try { empty.validate()?; false } catch { ModelError.EmptyName { .. } => true, _ => false })
+    let bad_marks = MediaList { items: [MediaListItem { mark_in: 100, mark_out: Option.Some(100), ..item.clone() }], ..list.clone() }
+    assert (try { bad_marks.validate()?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    let transition = MediaListTransition { kind: MediaListTransitionKind.Fade, duration_frames: 4 }
+    assert transition.mix_basis_points(1) == 2000
+    assert transition.mix_basis_points(5) == 10_000
+}
+
+test "script, shortcut and cue validation" {
+    validate_scripts([Script { id: 1, name: "Start".clone(), source: "log \"ok\"".clone() }])?
+    assert (try { validate_scripts([Script { id: 0, name: "Zero".clone(), source: "".clone() }])?; false } catch { ModelError.InvalidId { .. } => true, _ => false })
+    assert (try { validate_scripts([Script { id: 1, name: " ".clone(), source: "".clone() }])?; false } catch { ModelError.EmptyName { .. } => true, _ => false })
+    let shortcut = Shortcut {
+        id: 1,
+        name: "Take".clone(),
+        enabled: true,
+        key: Option.Some(ShortcutKey { key: "F1".clone(), command: false, shift: false, alt: false, scope: Option.None }),
+        osc: Option.Some("take".clone()),
+        action: ShortcutAction.Script { script: 1 },
+    }
+    validate_shortcuts([shortcut.clone()])?
+    let clash = Shortcut { id: 2, ..shortcut.clone() }
+    assert (try { validate_shortcuts([shortcut.clone(), clash])?; false } catch { ModelError.DuplicateReference { .. } => true, _ => false })
+    let wait_action = Shortcut { id: 2, action: ShortcutAction.Actions { actions: [CueAction.Wait { frames: 5 }] }, ..shortcut.clone() }
+    assert (try { validate_shortcuts([wait_action])?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    let bad_scope = Shortcut { key: Option.Some(ShortcutKey { key: "F2".clone(), command: false, shift: false, alt: false, scope: Option.Some("nowhere".clone()) }), ..shortcut.clone() }
+    assert (try { validate_shortcuts([bad_scope])?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    validate_cue_lists([CueList { id: 1, name: "Main".clone(), cues: [Cue { id: 1, name: "Go".clone(), actions: [CueAction.Cut], auto_follow: false }] }])?
+    let bad_wait = CueAction.Wait { frames: 0 }
+    assert !cue_action_is_valid(bad_wait)
+    let bad_fade = CueAction.Fade { input: InputTarget.Fixed { input: iid(1) }, duration_frames: 0 }
+    assert !cue_action_is_valid(bad_fade)
+    assert cue_action_is_valid(CueAction.AudioGain { input: InputTarget.Fixed { input: iid(1) }, gain_millidb: -12_000 })
+    assert !cue_action_is_valid(CueAction.AudioGain { input: InputTarget.Fixed { input: iid(1) }, gain_millidb: 12_001 })
+    assert (try { validate_cue_lists([CueList { id: 1, name: "Main".clone(), cues: [Cue { id: 1, name: "Go".clone(), actions: [CueAction.Wait { frames: 0 }], auto_follow: false }] }])?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+}
+
+test "stream targets, display outputs and grading validation" {
+    let ok = StreamTarget { id: 1, name: "Stream".clone(), protocol: StreamProtocol.Rtmp, endpoint: "live.example.com/app".clone(), key: Option.Some("secret-key".clone()), output: oid(1), ..StreamTarget {} }
+    ok.validate()?
+    let missing_key = StreamTarget { key: Option.None, ..ok.clone() }
+    assert (try { missing_key.validate()?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    let hls_key = StreamTarget { protocol: StreamProtocol.Hls, endpoint: "/tmp/hls".clone(), key: Option.Some("secret-key".clone()), ..ok.clone() }
+    assert (try { hls_key.validate()?; false } catch { ModelError.FormatMismatch { .. } => true, _ => false })
+    let too_fast = StreamTarget { video_bitrate_kbps: 999, ..ok.clone() }
+    assert (try { too_fast.validate()?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    let srt = StreamTarget { protocol: StreamProtocol.Srt, endpoint: "ingest.example.com:9000".clone(), key: Option.Some("stream-id".clone()), srt_latency_ms: Option.Some(120), ..ok.clone() }
+    srt.validate()?
+    let srt_bad_latency = StreamTarget { srt_latency_ms: Option.Some(5), ..srt.clone() }
+    assert (try { srt_bad_latency.validate()?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    let srt_on_rtmp = StreamTarget { srt_latency_ms: Option.Some(120), ..ok.clone() }
+    assert (try { srt_on_rtmp.validate()?; false } catch { ModelError.FormatMismatch { .. } => true, _ => false })
+
+    let display = DisplayOutputEntry { slot: DisplayOutputSlot(1), config: DisplayOutputConfig { display: DisplaySelector.Id { id: 7 }, source: DisplayOutputSource.Output { output: oid(1) }, ..DisplayOutputConfig {} } }
+    validate_display_outputs([display.clone()], [oid(1)])?
+    let dup_display = DisplayOutputEntry { slot: DisplayOutputSlot(2), config: DisplayOutputConfig { display: DisplaySelector.Id { id: 7 }, ..DisplayOutputConfig {} } }
+    assert (try { validate_display_outputs([display.clone(), dup_display], [oid(1)])?; false } catch { ModelError.DuplicateReference { .. } => true, _ => false })
+    let bad_source = DisplayOutputEntry { config: DisplayOutputConfig { display: DisplaySelector.Id { id: 7 }, source: DisplayOutputSource.Output { output: oid(9) }, ..DisplayOutputConfig {} }, ..display.clone() }
+    assert (try { validate_display_outputs([bad_source], [oid(1)])?; false } catch { ModelError.UnknownOutput { .. } => true, _ => false })
+
+    let grading = ProjectGrading {
+        luts: [ProjectLut { id: 1, name: "Neutral".clone(), kind: CubeKind.ThreeD, size: 17 }],
+        grades: [ProjectGrade { id: 1, name: "Warm".clone(), grade: GradeValues { exposure_millistops: 500, contrast_milli: 1200, saturation_milli: 900, temperature_kelvin: 7000, tint_milli: 0 } }],
+        inputs: [],
+        layers: [],
+        program: Option.Some(GradeSource.Library { id: 1 }),
+    }
+    grading.validate()?
+    let bad_lut = ProjectGrading { luts: [ProjectLut { size: 1, ..grading.luts[0].clone() }], ..grading.clone() }
+    assert (try { bad_lut.validate()?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    let bad_grade = ProjectGrading { grades: [ProjectGrade { grade: GradeValues { contrast_milli: 9999, ..GradeValues {} }, ..grading.grades[0].clone() }], ..grading.clone() }
+    assert (try { bad_grade.validate()?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    let missing_grade = ProjectGrading { program: Option.Some(GradeSource.Library { id: 77 }), ..grading.clone() }
+    assert (try { missing_grade.validate()?; false } catch { ModelError.UnknownInput { .. } => true, _ => false })
+}
+
+test "input config validation and batch import planning" {
+    let playback = MediaPlaybackSettings { trim_in: 10, trim_out: Option.Some(100), speed_basis_points: 15_000 }
+    playback.validate()?
+    assert playback.effective_trim_out() == 100
+    let bad_speed = MediaPlaybackSettings { speed_basis_points: 1, ..playback }
+    assert (try { bad_speed.validate()?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    let bad_trim = MediaPlaybackSettings { trim_in: 100, trim_out: Option.Some(100), ..playback }
+    assert (try { bad_trim.validate()?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    let capture = CaptureConfig {}
+    capture.validate()?
+    assert (try { CaptureConfig { width: 1921, pixel_format: freemix.types.PixelFormat.Nv12, ..capture.clone() }.validate()?; false } catch { ModelError.FormatMismatch { .. } => true, _ => false })
+    assert (try { CaptureConfig { audio_device: Option.Some("-bad".clone()), ..capture.clone() }.validate()?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    let stream = NetworkStreamConfig { url: "srt://ingest.example.com:9000".clone(), passphrase: Option.Some("short".clone()), ..NetworkStreamConfig {} }
+    assert (try { stream.validate()?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    assert (try { NetworkStreamConfig { url: "ftp://example.com/a".clone(), ..NetworkStreamConfig {} }.validate()?; false } catch { ModelError.FormatMismatch { .. } => true, _ => false })
+    assert validate_asset_uri("asset://clips/a.mp4".clone(), 1024)
+    assert !validate_asset_uri("asset://clips/../a.mp4".clone(), 1024)
+    assert !validate_asset_uri("file:///a.mp4".clone(), 1024)
+    assert is_media_file_name("a/b/c.MP4".clone())
+    assert !is_media_file_name("a/b/c.txt".clone())
+    assert media_input_name("dir/My Clip.mp4".clone()) == "My Clip"
+    assert unique_input_name("Cam".clone(), ["Cam".clone(), "Cam 2".clone()]) == "Cam 3"
+    let plan = plan_batch_import(
+        [
+            BatchImportItem { path: "asset://clips/a.mp4".clone(), name: "".clone() },
+            BatchImportItem { path: "asset://clips/a.mp4".clone(), name: "".clone() },
+            BatchImportItem { path: "bad.txt".clone(), name: "".clone() },
+        ],
+        ["a".clone()],
+    )?
+    assert plan.names.len() == 2
+    assert plan.names[0] == "a 2" && plan.names[1] == "a 3"
+    assert plan.refused.len() == 1
+    let fields = [
+        TitleFieldEntry { id: TitleFieldId { value: 1 }, value: TitleFieldValue.Text { text: "Hello".clone() }, revision: 0 },
+        TitleFieldEntry { id: TitleFieldId { value: 2 }, value: TitleFieldValue.Number { value: 42 }, revision: 1 },
+    ]
+    validate_title_fields(2, fields)?
+    let out_of_order = [
+        TitleFieldEntry { id: TitleFieldId { value: 2 }, value: TitleFieldValue.Text { text: "B".clone() }, revision: 0 },
+        TitleFieldEntry { id: TitleFieldId { value: 1 }, value: TitleFieldValue.Text { text: "A".clone() }, revision: 0 },
+    ]
+    assert (try { validate_title_fields(1, out_of_order)?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    let ahead = [TitleFieldEntry { id: TitleFieldId { value: 1 }, value: TitleFieldValue.Text { text: "A".clone() }, revision: 5 }]
+    assert (try { validate_title_fields(1, ahead)?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+}

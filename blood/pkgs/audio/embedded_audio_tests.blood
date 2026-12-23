@@ -1,0 +1,461 @@
+namespace freemix.audio
+
+priv fn emb_test_slot_index_roundtrip() -> bool {
+    let ok = true
+    for i in 0..16 {
+        match EmbeddedAudioSlot.from_index(i) {
+            .None => ok = false,
+            .Some(s) => if EmbeddedAudioSlot.index(s) != i { ok = false },
+        }
+    }
+    ok
+}
+
+priv fn emb_test_ramp_planar(channels: u64, frames: u64, scale: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(channels * frames)
+    for c in 0..channels {
+        for f in 0..frames {
+            let v = ((c * 17 + f * 5) % 23).to_f32() / 23.0 * scale + 1.0
+            out.push(v)
+        }
+    }
+    out
+}
+
+priv fn emb_test_bits_equal(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if std.f32.to_bits(a[i]) != std.f32.to_bits(b[i]) { return false }
+    }
+    true
+}
+
+test "embedded slots, pairs and groups cover 4 groups of 4 channels" {
+    assert EMBEDDED_AUDIO_GROUPS == 4
+    assert EMBEDDED_AUDIO_CHANNELS_PER_GROUP == 4
+    assert EMBEDDED_AUDIO_CHANNELS == 16
+    assert emb_test_slot_index_roundtrip()
+    let s = EmbeddedAudioSlot.new(2, 3)?
+    assert s.group == 2 && s.channel == 3
+    assert EmbeddedAudioSlot.index(s) == 6
+    let p = EmbeddedAudioSlot.pair(s)
+    assert p.group == 2 && p.pair == 2
+    assert EmbeddedAudioSlot.index(EmbeddedAudioPair.left(p)) == 6
+    assert EmbeddedAudioSlot.index(EmbeddedAudioPair.right(p)) == 7
+    assert EmbeddedAudioPair.left_index(p) == 6
+    assert EmbeddedAudioPair.right_index(p) == 7
+    let p2 = EmbeddedAudioPair.new(4, 1)?
+    assert EmbeddedAudioPair.left_index(p2) == 12
+    assert EmbeddedAudioPair.right_index(p2) == 13
+
+    let bad_group = try {
+        let _ = EmbeddedAudioSlot.new(5, 1)?
+        false
+    } catch { EmbeddedAudioError.InvalidGroup { .. } => true, _ => false }
+    assert bad_group
+    let bad_channel = try {
+        let _ = EmbeddedAudioSlot.new(1, 5)?
+        false
+    } catch { EmbeddedAudioError.InvalidChannel { .. } => true, _ => false }
+    assert bad_channel
+    let bad_pair = try {
+        let _ = EmbeddedAudioPair.new(1, 3)?
+        false
+    } catch { EmbeddedAudioError.InvalidPair { .. } => true, _ => false }
+    assert bad_pair
+    assert EmbeddedAudioSlot.from_index(16) is .None
+}
+
+test "deembed and embed slot, pair and group are bit-exact" {
+    let frames: u64 = 8
+    let embedded: Vec<f32> = []
+    let src = emb_test_ramp_planar(16, frames, 0.5)
+    for i in 0..(16 * frames) { embedded.push(src[i]) }
+    let slot = EmbeddedAudioSlot.new(3, 2)?
+    let mono: Vec<f32> = Vec.filled(frames, 0.0f32)
+    embedded_audio_deembed_slot(embedded, frames, slot, mut mono)?
+    for f in 0..frames {
+        assert mono[f] == embedded[EmbeddedAudioSlot.index(slot) * frames + f]
+    }
+    let pair = EmbeddedAudioPair.new(2, 3 - 2)?
+    let stereo: Vec<f32> = Vec.filled(2 * frames, 0.0f32)
+    embedded_audio_deembed_pair(embedded, frames, pair, mut stereo)?
+    assert embedded_audio_deembed_pair_checked(embedded, frames, pair, stereo)
+
+    let group: Vec<f32> = Vec.filled(4 * frames, 0.0f32)
+    embedded_audio_deembed_group(embedded, frames, 4, mut group)?
+    for c in 0..4 {
+        for f in 0..frames {
+            assert group[c * frames + f] == embedded[(12 + c) * frames + f]
+        }
+    }
+
+    let target: Vec<f32> = Vec.filled(16 * frames, 0.0f32)
+    let mono_src = emb_test_ramp_planar(1, frames, 0.25)
+    embedded_audio_embed_slot(mono_src, frames, slot, mut target)?
+    for f in 0..frames {
+        assert target[EmbeddedAudioSlot.index(slot) * frames + f] == mono_src[f]
+    }
+    for f in 0..frames { assert target[f] == 0.0f32 }
+    let group_src = emb_test_ramp_planar(4, frames, 0.6)
+    embedded_audio_embed_group(group_src, frames, 1, mut target)?
+    for c in 0..4 {
+        for f in 0..frames {
+            assert target[c * frames + f] == group_src[c * frames + f]
+        }
+    }
+    let stereo_src = emb_test_ramp_planar(2, frames, 0.3)
+    let pair_target: Vec<f32> = Vec.filled(16 * frames, 0.0f32)
+    embedded_audio_embed_pair(stereo_src, frames, pair, mut pair_target)?
+    let back: Vec<f32> = Vec.filled(2 * frames, 0.0f32)
+    embedded_audio_deembed_pair(pair_target, frames, pair, mut back)?
+    assert emb_test_bits_equal(stereo_src, back)
+
+    // Validation failures leave output untouched.
+    let guard: Vec<f32> = Vec.filled(2 * frames, 7.0f32)
+    let bad_frames = try {
+        let _ = embedded_audio_deembed_pair(embedded, EMBEDDED_AUDIO_MAX_FRAMES + 1, pair, mut guard)?
+        false
+    } catch { EmbeddedAudioError.FramesOutOfRange { .. } => true, _ => false }
+    assert bad_frames
+    for i in 0..guard.len() { assert guard[i] == 7.0 }
+}
+
+priv fn emb_test_embedded_equal_pair(embedded: [f32], frames: u64, pair: EmbeddedAudioPair, stereo: [f32]) -> bool {
+    let left_base = EmbeddedAudioPair.left_index(pair) * frames
+    let right_base = EmbeddedAudioPair.right_index(pair) * frames
+    for f in 0..frames {
+        if embedded[left_base + f] != stereo[f] { return false }
+        if embedded[right_base + f] != stereo[frames + f] { return false }
+    }
+    true
+}
+
+priv fn embedded_audio_deembed_pair_checked(embedded: [f32], frames: u64, pair: EmbeddedAudioPair, stereo: [f32]) -> bool {
+    emb_test_embedded_equal_pair(embedded, frames, pair, stereo)
+}
+
+test "channel mapping supports permutation, fan-out, summing and zeroes unmapped destinations" {
+    let identity = EmbeddedChannelMapping.identity(4)?
+    assert EmbeddedChannelMapping.source_channels(identity) == 4
+    assert EmbeddedChannelMapping.destination_channels(identity) == 4
+    assert EmbeddedChannelMapping.route_count(identity) == 4
+    let input = emb_test_ramp_planar(4, 6, 0.4)
+    let out = EmbeddedChannelMapping.map(identity, input, 6)?
+    assert emb_test_bits_equal(input, out)
+
+    // Swap left/right channels 1:1.
+    let swap = EmbeddedChannelMapping.permutation(2, 2, [1u64, 0u64])?
+    let stereo = emb_test_ramp_planar(2, 4, 0.7)
+    let swapped = EmbeddedChannelMapping.map(swap, stereo, 4)?
+    for f in 0..4 {
+        assert swapped[f] == stereo[4 + f]
+        assert swapped[4 + f] == stereo[f]
+    }
+    // Duplicate source in a permutation is rejected.
+    let dup_perm = try {
+        let _ = EmbeddedChannelMapping.permutation(2, 2, [0u64, 0u64])?
+        false
+    } catch { EmbeddedAudioError.PermutationDuplicateSource { .. } => true, _ => false }
+    assert dup_perm
+    let bad_perm_len = try {
+        let _ = EmbeddedChannelMapping.permutation(2, 2, [0u64])?
+        false
+    } catch { EmbeddedAudioError.PermutationLengthMismatch { .. } => true, _ => false }
+    assert bad_perm_len
+    let bad_perm_src = try {
+        let _ = EmbeddedChannelMapping.permutation(2, 2, [2u64, 1u64])?
+        false
+    } catch { EmbeddedAudioError.PermutationSourceOutOfRange { .. } => true, _ => false }
+    assert bad_perm_src
+
+    // Fan-out one mono source to stereo with coefficient; unmapped channels
+    // remain silent.
+    let routes: Vec<EmbeddedChannelRoute> = Vec.with_capacity(2)
+    routes.push(EmbeddedChannelRoute { source: 0, destination: 0, coefficient: 1.0 })
+    routes.push(EmbeddedChannelRoute { source: 0, destination: 2, coefficient: -0.5 })
+    let fan = EmbeddedChannelMapping.new(1, 4, routes)?
+    let mono = emb_test_ramp_planar(1, 5, 0.8)
+    let spread = EmbeddedChannelMapping.map(fan, mono, 5)?
+    for f in 0..5 {
+        assert spread[f] == mono[f]
+        assert spread[5 + f] == 0.0
+        assert spread[10 + f] == -mono[f] * 0.5
+        assert spread[15 + f] == 0.0
+    }
+    // Routes are sorted by destination then source: dest 0 before dest 2.
+    let r0 = EmbeddedChannelMapping.route(fan, 0) ?? EmbeddedChannelRoute { source: 0, destination: 0, coefficient: 0.0 }
+    assert r0.destination == 0
+
+    // Summing two sources into one destination.
+    let mix_routes: Vec<EmbeddedChannelRoute> = Vec.with_capacity(2)
+    mix_routes.push(EmbeddedChannelRoute { source: 1, destination: 0, coefficient: 0.25 })
+    mix_routes.push(EmbeddedChannelRoute { source: 0, destination: 0, coefficient: 0.75 })
+    let summer = EmbeddedChannelMapping.new(2, 2, mix_routes)?
+    let two = emb_test_ramp_planar(2, 3, 0.5)
+    let mixed = EmbeddedChannelMapping.map(summer, two, 3)?
+    for f in 0..3 {
+        let want = two[f] * 0.75 + two[3 + f] * 0.25
+        assert std.f32.abs(mixed[f] - want) < 1.0e-6
+        assert mixed[3 + f] == 0.0
+    }
+    // Duplicate source->destination route is rejected.
+    let dup_routes: Vec<EmbeddedChannelRoute> = Vec.with_capacity(2)
+    dup_routes.push(EmbeddedChannelRoute { source: 0, destination: 0, coefficient: 1.0 })
+    dup_routes.push(EmbeddedChannelRoute { source: 0, destination: 0, coefficient: 2.0 })
+    let dup = try {
+        let _ = EmbeddedChannelMapping.new(2, 2, dup_routes)?
+        false
+    } catch { EmbeddedAudioError.DuplicateRoute { .. } => true, _ => false }
+    assert dup
+    // Non-finite input is rejected and output untouched.
+    let bad_input: Vec<f32> = [0.5f32, std.f32.from_bits(0x7FC0_0000), 0.0, 0.0].to_vec()
+    let untouched: Vec<f32> = [9.0f32, 10.0, 11.0, 12.0].to_vec()
+    let nonfinite = try {
+        let _ = EmbeddedChannelMapping.map_into(swap, bad_input, 2, mut untouched)?
+        false
+    } catch { EmbeddedAudioError.NonFiniteInput { .. } => true, _ => false }
+    assert nonfinite
+    assert untouched[0] == 9.0 && untouched[1] == 10.0 && untouched[2] == 11.0 && untouched[3] == 12.0
+    // Channel count validation.
+    let bad_src = try {
+        let _ = EmbeddedChannelMapping.new(17, 2, Vec.new<EmbeddedChannelRoute>())?
+        false
+    } catch { EmbeddedAudioError.SourceChannelsOutOfRange { .. } => true, _ => false }
+    assert bad_src
+    let bad_dst = try {
+        let _ = EmbeddedChannelMapping.new(2, 0, Vec.new<EmbeddedChannelRoute>())?
+        false
+    } catch { EmbeddedAudioError.DestinationChannelsOutOfRange { .. } => true, _ => false }
+    assert bad_dst
+}
+
+test "embedded audio map assigns layouts on pair boundaries and preserves roundtrip" {
+    let mut_map = EmbeddedAudioMap.new()
+    let stereo_slot = EmbeddedAudioSlot.new(1, 1)?
+    let i0 = EmbeddedAudioMap.assign(mut mut_map, .Stereo, 0, stereo_slot)?
+    assert i0 == 0
+    let five_slot = EmbeddedAudioSlot.new(2, 1)?
+    let i1 = EmbeddedAudioMap.assign(mut mut_map, .FiveOne, 0, five_slot)?
+    assert i1 == 1
+    let mono_slot = EmbeddedAudioSlot.new(1, 3)?
+    let i2 = EmbeddedAudioMap.assign(mut mut_map, .Mono, 0, mono_slot)?
+    assert i2 == 2
+    assert EmbeddedAudioMap.assignment_count(mut_map) == 3
+    assert EmbeddedAudioMap.slot_assigned(mut_map, 0)
+    assert EmbeddedAudioMap.slot_assigned(mut_map, 4)
+    assert EmbeddedAudioMap.slot_assigned(mut_map, 2)
+    assert !EmbeddedAudioMap.slot_assigned(mut_map, 10)
+    let a1 = EmbeddedAudioMap.assignment(mut_map, 1) ?? EmbeddedAudioAssignment { layout: .Mono, channels: 1, first: stereo_slot }
+    assert a1.channels == 6 && a1.layout is .FiveOne
+
+    // Overlap, misalignment and overflow are rejected.
+    let overlap_slot = EmbeddedAudioSlot.new(1, 2)?
+    let overlap = try {
+        let _ = EmbeddedAudioMap.assign(mut mut_map, .Mono, 0, overlap_slot)?
+        false
+    } catch { EmbeddedAudioError.AssignmentOverlap { slot } => slot == 1, _ => false }
+    assert overlap
+    let mis_slot = EmbeddedAudioSlot.new(2, 2)? // zero-based slot 13? group2 ch2 = 5, odd
+    let misaligned = try {
+        let _ = EmbeddedAudioMap.assign(mut mut_map, .Stereo, 0, mis_slot)?
+        false
+    } catch { EmbeddedAudioError.AssignmentMisaligned { first_slot } => first_slot == 5, _ => false }
+    assert misaligned
+    let overflow_slot = EmbeddedAudioSlot.new(4, 4)? // zero-based slot 15
+    let overflow = try {
+        let _ = EmbeddedAudioMap.assign(mut mut_map, .Stereo, 0, overflow_slot)?
+        false
+    } catch { EmbeddedAudioError.AssignmentOverflow { first_slot, channels } => first_slot == 15 && channels == 2, _ => false }
+    assert overflow
+    let custom_bad = try {
+        let _ = EmbeddedAudioMap.assign(mut mut_map, .Custom, 0, EmbeddedAudioSlot.new(4, 1)?)?
+        false
+    } catch { EmbeddedAudioError.ChannelCountOutOfRange { .. } => true, _ => false }
+    assert custom_bad
+    let layout_bad = try {
+        let _ = EmbeddedAudioMap.assign(mut mut_map, .Stereo, 5, EmbeddedAudioSlot.new(4, 1)?)?
+        false
+    } catch { EmbeddedAudioError.LayoutChannelsMismatch { .. } => true, _ => false }
+    assert layout_bad
+
+    // Embed Stereo + FiveOne assignments and de-embed roundtrip.
+    let frames: u64 = 6
+    let stereo_src = emb_test_ramp_planar(2, frames, 0.9)
+    let five_src = emb_test_ramp_planar(6, frames, 0.4)
+    let embedded: Vec<f32> = Vec.with_capacity(16 * frames)
+    for _ in 0..(16 * frames) { embedded.push(0.0f32) }
+    EmbeddedAudioMap.embed(mut_map, 0, stereo_src, frames, mut embedded)?
+    EmbeddedAudioMap.embed(mut_map, 1, five_src, frames, mut embedded)?
+    let stereo_out: Vec<f32> = Vec.filled(2 * frames, 0.0f32)
+    let l0 = EmbeddedAudioMap.deembed(mut_map, 0, embedded, frames, mut stereo_out)?
+    assert l0 is .Stereo
+    assert emb_test_bits_equal(stereo_src, stereo_out)
+    let five_out: Vec<f32> = Vec.filled(6 * frames, 0.0f32)
+    let l1 = EmbeddedAudioMap.deembed(mut_map, 1, embedded, frames, mut five_out)?
+    assert l1 is .FiveOne
+    assert emb_test_bits_equal(five_src, five_out)
+
+    // Unassigned slots are exactly zeroed, assigned slots untouched.
+    let before = embedded.clone()
+    EmbeddedAudioMap.silence_unassigned(mut_map, mut embedded, frames)?
+    for slot in 0..16 {
+        for f in 0..frames {
+            let idx = slot * frames + f
+            if EmbeddedAudioMap.slot_assigned(mut_map, slot) {
+                assert embedded[idx] == before[idx]
+            } else {
+                assert embedded[idx] == 0.0
+            }
+        }
+    }
+    // Unknown assignment rejected.
+    let unknown = try {
+        let _ = EmbeddedAudioMap.deembed(mut_map, 9, embedded, frames, mut five_out)?
+        false
+    } catch { EmbeddedAudioError.UnknownAssignment { index } => index == 9, _ => false }
+    assert unknown
+}
+
+test "bridge routes 16 embedded channels to strips and back with group enable and trims" {
+    let frames: u64 = 10
+    let channel_data = emb_test_ramp_planar(16, frames, 0.8)
+    let bridge = EmbeddedAudioBridge.new(16, [true, true, true, true])?
+    let strip: Vec<f32> = Vec.filled(16 * frames, 0.0f32)
+    let rep = EmbeddedAudioBridge.deembed_to_strip(bridge, channel_data, frames, mut strip)?
+    assert rep.frames == frames
+    assert rep.active_embedded_channels == 16
+    assert rep.muted_slots == 0
+    assert emb_test_bits_equal(channel_data, strip)
+    let embedded: Vec<f32> = Vec.filled(16 * frames, 0.0f32)
+    let rep2 = EmbeddedAudioBridge.embed_from_strip(bridge, strip, frames, mut embedded)?
+    assert rep2.active_embedded_channels == 16
+    assert emb_test_bits_equal(channel_data, embedded)
+
+    // Disable group 2: slots 4..7 are muted to zero in both directions.
+    EmbeddedAudioBridge.set_group_enabled(mut bridge, 2, false)?
+    assert !EmbeddedAudioBridge.group_enabled(bridge, 2)
+    let strip2: Vec<f32> = Vec.filled(16 * frames, 0.0f32)
+    let rep3 = EmbeddedAudioBridge.deembed_to_strip(bridge, channel_data, frames, mut strip2)?
+    assert rep3.active_embedded_channels == 12
+    assert rep3.muted_slots == 4
+    for c in 4..8 {
+        for f in 0..frames {
+            assert strip2[c * frames + f] == 0.0
+            assert strip2[(0) * frames + f] == channel_data[(0) * frames + f]
+        }
+    }
+    let embedded2: Vec<f32> = Vec.filled(16 * frames, 0.0f32)
+    let _ = EmbeddedAudioBridge.embed_from_strip(bridge, strip2, frames, mut embedded2)?
+    for c in 4..8 {
+        for f in 0..frames { assert embedded2[c * frames + f] == 0.0 }
+    }
+    // Re-enable group 2 and trim channel 2 by -6 dB, mute channel 3.
+    EmbeddedAudioBridge.set_group_enabled(mut bridge, 2, true)?
+    let trim_slot = EmbeddedAudioSlot.new(1, 2)?
+    EmbeddedAudioBridge.set_channel_trim(mut bridge, trim_slot, -6_000, false)?
+    let mute_slot = EmbeddedAudioSlot.new(1, 3)?
+    EmbeddedAudioBridge.set_channel_trim(mut bridge, mute_slot, 0, true)?
+    let trim = EmbeddedAudioBridge.channel_trim(bridge, trim_slot)
+    assert trim.gain_millidb == -6_000 && !trim.muted
+    let strip3: Vec<f32> = Vec.filled(16 * frames, 0.0f32)
+    let rep4 = EmbeddedAudioBridge.deembed_to_strip(bridge, channel_data, frames, mut strip3)?
+    assert rep4.muted_slots == 1
+    let g = db_to_linear(-6_000)
+    for f in 0..frames {
+        assert std.f32.abs(strip3[1 * frames + f] - channel_data[1 * frames + f] * g) < 1.0e-5
+        assert strip3[2 * frames + f] == 0.0
+    }
+    // Invalid trim gain and invalid group.
+    let bad_gain = try {
+        let _ = EmbeddedAudioBridge.set_channel_trim(mut bridge, trim_slot, 13_000, false)?
+        false
+    } catch { EmbeddedAudioError.InvalidGain { .. } => true, _ => false }
+    assert bad_gain
+    let bad_group = try {
+        let _ = EmbeddedAudioBridge.set_group_enabled(mut bridge, 0, false)?
+        false
+    } catch { EmbeddedAudioError.InvalidGroup { .. } => true, _ => false }
+    assert bad_group
+
+    // 8-channel strip bridge leaves embedded slots 8..15 unmapped -> zeroed.
+    let narrow = EmbeddedAudioBridge.new(8, [true, true, true, true])?
+    let narrow_strip: Vec<f32> = Vec.filled(8 * frames, 0.0f32)
+    let rep5 = EmbeddedAudioBridge.deembed_to_strip(narrow, channel_data, frames, mut narrow_strip)?
+    assert rep5.frames == frames
+    for c in 0..8 {
+        for f in 0..frames { assert narrow_strip[c * frames + f] == channel_data[c * frames + f] }
+    }
+    let back_narrow: Vec<f32> = Vec.filled(16 * frames, 0.0f32)
+    let _ = EmbeddedAudioBridge.embed_from_strip(narrow, narrow_strip, frames, mut back_narrow)?
+    for c in 0..8 {
+        for f in 0..frames { assert back_narrow[c * frames + f] == channel_data[c * frames + f] }
+    }
+    for c in 8..16 {
+        for f in 0..frames { assert back_narrow[c * frames + f] == 0.0 }
+    }
+
+    // Reset the earlier trims before testing a pure channel swap.
+    let slot1 = EmbeddedAudioSlot.new(1, 1)?
+    EmbeddedAudioBridge.set_channel_trim(mut bridge, trim_slot, 0, false)?
+    EmbeddedAudioBridge.set_channel_trim(mut bridge, mute_slot, 0, false)?
+    EmbeddedAudioBridge.set_channel_trim(mut bridge, slot1, 0, false)?
+    // Custom mapping validation and permutation swap.
+    let swap = EmbeddedChannelMapping.permutation(16, 16, [
+        1u64, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    ])?
+    EmbeddedAudioBridge.set_to_strip(mut bridge, swap)?
+    let inverse = EmbeddedChannelMapping.permutation(16, 16, [
+        1u64, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    ])?
+    EmbeddedAudioBridge.set_to_embedded(mut bridge, inverse)?
+    let swap_strip: Vec<f32> = Vec.filled(16 * frames, 0.0f32)
+    let _ = EmbeddedAudioBridge.deembed_to_strip(narrow, channel_data, frames, mut narrow_strip)?
+    let _ = EmbeddedAudioBridge.deembed_to_strip(bridge, channel_data, frames, mut swap_strip)?
+    for f in 0..frames {
+        assert swap_strip[0 * frames + f] == channel_data[1 * frames + f]
+        assert swap_strip[1 * frames + f] == channel_data[0 * frames + f]
+    }
+    let wrong = EmbeddedChannelMapping.identity(8)?
+    let mismatch = try {
+        let _ = EmbeddedAudioBridge.set_to_strip(mut narrow, wrong)?
+        false
+    } catch { EmbeddedAudioError.MappingChannelMismatch { .. } => true, _ => false }
+    assert mismatch
+}
+
+test "16-channel embedded roundtrip property: deembed then remix/embed is identity" (seed: u64, mut t: std.Tape) {
+    for _ in 0..12 {
+        let frames = t.uint_span(1, 32)
+        let scale = t.uint_span(1, 1000).to_f32() / 1000.0
+        let src = emb_test_ramp_planar(16, frames, scale)
+        let bridge = EmbeddedAudioBridge.new(16, [true, true, true, true])?
+        let strip: Vec<f32> = Vec.filled(16 * frames, 0.0f32)
+        let r1 = EmbeddedAudioBridge.deembed_to_strip(bridge, src, frames, mut strip)?
+        assert r1.frames == frames
+        assert emb_test_bits_equal(src, strip)
+        // Remix strip 5 by muting it, then embed: only channel 5 must change.
+        let remixed = strip.clone()
+        for f in 0..frames { remixed[5 * frames + f] = 0.0 }
+        let embedded: Vec<f32> = Vec.filled(16 * frames, 0.0f32)
+        let _ = EmbeddedAudioBridge.embed_from_strip(bridge, remixed, frames, mut embedded)?
+        for c in 0..16 {
+            for f in 0..frames {
+                if c == 5 {
+                    assert embedded[c * frames + f] == 0.0
+                } else {
+                    assert embedded[c * frames + f] == src[c * frames + f]
+                }
+            }
+        }
+        // Narrow 8-channel bridge: unmapped embedded channels 8..15 are zero.
+        let narrow = EmbeddedAudioBridge.new(8, [true, true, true, true])?
+        let half: Vec<f32> = Vec.filled(8 * frames, 0.0f32)
+        let _ = EmbeddedAudioBridge.deembed_to_strip(narrow, src, frames, mut half)?
+        assert emb_test_bits_equal(half, src[0..8 * frames])
+        let back: Vec<f32> = Vec.filled(16 * frames, 0.0f32)
+        let _ = EmbeddedAudioBridge.embed_from_strip(narrow, half, frames, mut back)?
+        assert emb_test_bits_equal(back[0..8 * frames], src[0..8 * frames])
+        for i in 8 * frames..16 * frames { assert back[i] == 0.0 }
+    }
+}

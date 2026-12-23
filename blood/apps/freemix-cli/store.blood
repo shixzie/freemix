@@ -1,0 +1,405 @@
+namespace freemix_cli_main
+
+// Durable CLI session storage over `freemix.persistence`.
+//
+// A `.freemix` bundle is the single source of truth across separate CLI
+// processes:
+//   * `<bundle>/project.json` is the exact schema-118 `ProjectDocument`
+//     written atomically by `save_project_bundle`. Its `main_mix` field is
+//     synced from the engine's committed Program/Preview after every accepted
+//     command, exactly like the Rust CLI's `save_engine`.
+//   * `<bundle>/journal/journal.log` is the append-only mutation journal from
+//     `freemix.persistence`. Every accepted command appends one declarative
+//     record (`append_accepted`) which advances the durable revision by one
+//     and stores an idempotency receipt; every refused command appends a
+//     rejected receipt (`append_refusal`) that leaves the revision unchanged.
+//     `recover_bundle` therefore returns the project, the monotonic revision
+//     (`last_revision`), the next journal sequence (`head_sequence`) and the
+//     bounded receipt table on the next invocation.
+//   * `ShowState` itself is rebuilt from the persisted `Project` with
+//     `freemix.engine.from_project` and mutations are applied through the
+//     engine authority (`restore_authority` -> `prepare` -> `commit`), so
+//     invalid commands (unknown inputs, previewing Program, zero-frame fade)
+//     are refused by the real reducer and never overwrite persisted state.
+
+/// State loaded from a bundle for one CLI invocation.
+pub struct CliSession {
+    pub project: freemix.model.Project
+    pub show: freemix.engine.ShowState
+    pub revision: u64
+    pub head_sequence: u64
+}
+
+pub fn input_id(value: u64) -> freemix.types.InputId {
+    freemix.types.InputId { value }
+}
+
+pub fn input_kind_token(kind: freemix.model.InputKind) -> str {
+    match kind {
+        .Simulated { video, .. } => match video {
+            .Bars => "simulated-bars",
+            .Solid { .. } => "simulated-solid",
+        },
+        .Color => "color",
+        .Media { .. } => "media",
+        .Device { .. } => "device",
+        .NetworkStream { .. } => "network-stream",
+        .Scene { .. } => "scene",
+        .Title { .. } => "title",
+        .MixFeed(.Program) => "program-feed",
+        .MixFeed(.Preview) => "preview-feed",
+        .Replay => "replay",
+        _ => "input",
+    }
+}
+
+pub fn show_input_name(show: freemix.engine.ShowState, id: freemix.types.InputId) -> str {
+    match show.input_by_id(id) {
+        .Some(row) => row.name.clone(),
+        .None => "",
+    }
+}
+
+pub fn project_input_name(project: freemix.model.Project, id: freemix.types.InputId) -> str {
+    match project.input(id) {
+        .Some(row) => row.name.clone(),
+        .None => "",
+    }
+}
+
+pub fn program_value(show: freemix.engine.ShowState) -> u64 {
+    match show.current_program() {
+        .Some(id) => id.value,
+        .None => 0u64,
+    }
+}
+
+pub fn preview_value(show: freemix.engine.ShowState) -> u64 {
+    match show.current_preview() {
+        .Some(id) => id.value,
+        .None => 0u64,
+    }
+}
+
+/// Creates the default four-input simulated show:
+/// Input 1..4 all generate deterministic BT.709 bars/marker/counter frames.
+/// Main Program starts on Input 1 and Preview on Input 3, so the canonical
+/// `preview 2` -> `cut` (Program 2) -> `preview 3` -> `fade 4` sequence has
+/// explicit distinct targets. Project schema is 118.
+pub fn default_project(name: str) -> freemix.model.Project fails { CliFailure } {
+    let project = try {
+        freemix.model.Project.new(freemix.types.ProjectId { value: 1u64 }, name.clone())?
+    } catch {
+        e => fail CliFailure.domain("default project is invalid: ${std.text.show(e)}")
+    }
+    let i: u64 = 1u64
+    while i <= 4u64 {
+        let input = freemix.model.Input {
+            id: freemix.types.InputId { value: i }
+            name: "Input ${i}"
+            kind: freemix.model.InputKind.Simulated {
+                video: freemix.model.SimulatedVideo.Bars
+                audio: freemix.model.SimulatedAudio.Silence
+                video_format: freemix.model.SimulatedVideoFormat {}
+            }
+            required_capabilities: []
+        }
+        try {
+            project.add_input(input)?
+        } catch {
+            e => fail CliFailure.domain("default project is invalid: ${std.text.show(e)}")
+        }
+        i += 1u64
+    }
+    project.main_mix = Option.Some(freemix.model.MainMix {
+        desired_program: freemix.types.InputId { value: DEFAULT_PROGRAM_INPUT }
+        desired_preview: freemix.types.InputId { value: DEFAULT_PREVIEW_INPUT }
+    })
+    let report = freemix.model.validate_project(project)
+    if !report.is_valid() {
+        fail CliFailure.domain("default project is invalid: ${report.errors.len()} issue(s)")
+    }
+    project
+}
+
+pub fn save_session_manifest(path: str, project: freemix.model.Project) needs { std.sys.Fs } fails { CliFailure } {
+    try {
+        freemix.persistence.save_project_bundle(path, project.clone())?
+    } catch {
+        e => fail CliFailure.domain(freemix.persistence.PersistenceError.message(e))
+    }
+}
+
+/// Loads the project + journal head, heals a torn journal tail, and restores
+/// the engine ShowState via `freemix.engine.from_project`. Each CLI command
+/// calls this fresh from disk, so no in-memory state survives between
+/// invocations.
+pub fn load_session(path: str) -> CliSession needs { std.sys.Fs } fails { CliFailure } {
+    let recovered = try {
+        freemix.persistence.recover_bundle(path)?
+    } catch {
+        e => fail CliFailure.domain(freemix.persistence.PersistenceError.message(e))
+    }
+    let show = try {
+        freemix.engine.from_project(recovered.project.clone())?
+    } catch {
+        e => fail CliFailure.domain("cannot load show from project: ${std.text.show(e)}")
+    }
+    CliSession {
+        project: recovered.project.clone()
+        show
+        revision: recovered.last_revision
+        head_sequence: recovered.head_sequence
+    }
+}
+
+pub fn project_with_switcher(
+    project: freemix.model.Project,
+    show: freemix.engine.ShowState,
+) -> freemix.model.Project fails { CliFailure } {
+    let program = match show.current_program() {
+        .Some(id) => id
+        .None => freemix.types.InputId { value: 0u64 }
+    }
+    let preview = match show.current_preview() {
+        .Some(id) => id
+        .None => freemix.types.InputId { value: 0u64 }
+    }
+    if program.value == 0u64 || preview.value == 0u64 {
+        fail CliFailure.domain("engine show has no Program/Preview input")
+    }
+    let updated = project.clone()
+    updated.main_mix = Option.Some(freemix.model.MainMix {
+        desired_program: program
+        desired_preview: preview
+    })
+    updated
+}
+
+/// Resolves a CLI input token: a nonzero numeric input id (exact id/number)
+/// or an exact input name.
+pub fn resolve_input(show: freemix.engine.ShowState, spec: str) -> Option<freemix.types.InputId> {
+    let numeric: Option<u64> = try {
+        .Some(std.num.parse_u64(spec)?)
+    } catch {
+        _ => .None
+    }
+    match numeric {
+        .Some(value) => {
+            if value != 0u64 {
+                let id = freemix.types.InputId { value }
+                if show.has_input(id) {
+                    return .Some(id)
+                }
+            }
+            .None
+        },
+        .None => show.input_by_name(spec),
+    }
+}
+
+fn clip_receipt_message(message: str) -> str {
+    let limit: u64 = 200u64
+    if message.len() <= limit {
+        return message.clone()
+    }
+    let cut = message.floor_char_boundary(limit)
+    message[0..cut].clone()
+}
+
+/// Pure tick advancement used to stage a transition to completion before
+/// persistence (Fade N starts an N-frame transition; N Tick frames swap
+/// Program/Preview and clear the transition, matching the Rust CLI which
+/// executes `ticks = frames` engine ticks after accepting the command).
+pub fn apply_ticks(show: freemix.engine.ShowState, ticks: u32) -> freemix.engine.ShowState {
+    let current = show.clone()
+    let runtime = freemix.engine.EngineRuntime.new()
+    let frame = 0u64
+    let total = ticks.to_u64()
+    while frame < total {
+        frame += 1u64
+        let result = freemix.engine.tick_frame(current.clone(), runtime.clone(), frame, frame * 33u64)
+        current = result.show
+        runtime = result.runtime
+    }
+    current
+}
+
+priv fn tick_authority_show(
+    mut authority: freemix.command.CommandState<freemix.engine.ShowState, Vec<freemix.engine.EngineOutcome>>,
+    ticks: u32,
+) -> freemix.engine.ShowState {
+    let runtime = freemix.engine.EngineRuntime.new()
+    let frame = 0u64
+    let total = ticks.to_u64()
+    while frame < total {
+        frame += 1u64
+        let tick = freemix.engine.tick_authority(mut authority, runtime.clone(), frame, frame * 33u64)
+        runtime = tick.runtime
+    }
+    freemix.engine.authority_show(authority)
+}
+
+/// Applies one engine command through the single-writer authority:
+///   1. restore CommandState at the persisted journal revision;
+///   2. `prepare` validates against an isolated draft;
+///   3. accepted: stage fade ticks, sync `project.json` main_mix from the
+///      committed switcher, append an accepted journal mutation (revision +1,
+///      receipt), then `commit` and advance runtime ticks through
+///      `tick_authority`;
+///   4. refused: append a rejected receipt (revision unchanged), abort the
+///      prepared draft and surface the typed engine refusal as exit code 1.
+pub fn apply_engine_command(
+    path: str,
+    session: CliSession,
+    command: freemix.engine.EngineCommand,
+    ticks: u32,
+    payload: str,
+) -> CliSession needs { std.sys.Fs } fails { CliFailure } {
+    let base_revision = session.revision
+    let key = "cli-r${base_revision}-s${session.head_sequence + 1u64}"
+    let command_id = "command-${key}"
+    let receipt_log: Vec<(freemix.command.IdempotencyKey, freemix.command.CommandReceipt<Vec<freemix.engine.EngineOutcome>>)> = []
+    let authority = freemix.engine.restore_authority(
+        session.show.clone(),
+        freemix.command.StateEpoch.new(1u64),
+        freemix.command.Revision.new(base_revision),
+        freemix.command.EventSequence.new(base_revision),
+        receipt_log,
+    )
+    let envelope = freemix.command.CommandEnvelope.new(
+        freemix.command.CommandId.new(command_id.clone()),
+        freemix.command.IdempotencyKey.new(key.clone()),
+        command.clone(),
+    )
+    let prepared_outcome = freemix.engine.prepare(authority, envelope, 0u64)
+    match prepared_outcome {
+        .Replayed { .. } => CliSession {
+            project: session.project.clone()
+            show: session.show.clone()
+            revision: base_revision
+            head_sequence: session.head_sequence
+        },
+        .Prepared { prepared } => {
+            let receipt = prepared.receipt()
+            match receipt {
+                .Accepted { acceptance, .. } => {
+                    let new_revision = acceptance.revision.value
+                    let draft_show = prepared.draft()
+                    let staged_show = apply_ticks(draft_show, ticks)
+                    let updated_project = project_with_switcher(session.project.clone(), staged_show.clone())?
+                    save_session_manifest(path, updated_project.clone())?
+                    try {
+                        let _ = freemix.persistence.append_accepted(
+                            path,
+                            base_revision,
+                            key.clone(),
+                            command_id.clone(),
+                            payload.clone(),
+                            ticks.to_u64(),
+                        )?
+                    } catch {
+                        e => fail CliFailure.domain(freemix.persistence.PersistenceError.message(e))
+                    }
+                    try {
+                        let _ = freemix.engine.commit(mut authority, prepared)?
+                    } catch {
+                        e => fail CliFailure.domain("commit failed: ${freemix.command.CommitError.message(e)}")
+                    }
+                    let committed_show = tick_authority_show(mut authority, ticks)
+                    CliSession {
+                        project: updated_project
+                        show: committed_show
+                        revision: new_revision
+                        head_sequence: session.head_sequence + 1u64
+                    }
+                },
+                .Rejected { rejection, .. } => {
+                    let rejected = rejection.rejection
+                    let code = freemix.command.RejectionCode.as_str(rejected.code)
+                    let message = rejected.message.clone()
+                    let receipt_message = clip_receipt_message(message.clone())
+                    try {
+                        let _ = freemix.persistence.append_refusal(
+                            path,
+                            base_revision,
+                            key.clone(),
+                            command_id.clone(),
+                            payload.clone(),
+                            code.clone(),
+                            receipt_message,
+                            rejected.retryable,
+                        )?
+                    } catch {
+                        e => fail CliFailure.domain(freemix.persistence.PersistenceError.message(e))
+                    }
+                    prepared.abort()
+                    fail CliFailure.domain("${code}: ${message}")
+                }
+            }
+        }
+    }
+}
+
+/// Builds the status record from a session's project/show/revision.
+pub fn build_status(
+    project: freemix.model.Project,
+    show: freemix.engine.ShowState,
+    revision: u64,
+) -> CliStatus {
+    let program_id = match show.current_program() {
+        .Some(id) => id
+        .None => freemix.types.InputId { value: 0u64 }
+    }
+    let preview_id = match show.current_preview() {
+        .Some(id) => id
+        .None => freemix.types.InputId { value: 0u64 }
+    }
+    let rows: Vec<CliInputRow> = []
+    for input in project.inputs {
+        rows.push(CliInputRow {
+            id: input.id.value
+            name: input.name.clone()
+            kind: input_kind_token(input.kind.clone())
+        })
+    }
+    CliStatus {
+        name: project.name.clone()
+        project_id: project.id.value
+        schema_version: project.schema_version
+        revision
+        frame: show.current_frame
+        program: program_id.value
+        program_name: project_input_name(project.clone(), program_id)
+        preview: preview_id.value
+        preview_name: project_input_name(project.clone(), preview_id)
+        inputs: rows
+        recording_desired: show.recording_desired.clone()
+    }
+}
+
+fn bool_text(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+/// Human-readable status table (default `status` output and command results).
+pub fn status_human(status: CliStatus) -> str {
+    let out: str = ""
+    out.push("project_id=${status.project_id} show=\"${status.name}\" schema_version=${status.schema_version} revision=${status.revision} frame=${status.frame}\n")
+    out.push("program=${status.program} name=\"${status.program_name}\" preview=${status.preview} name=\"${status.preview_name}\"\n")
+    let recording: str = "["
+    let i = 0u64
+    while i < status.recording_desired.len() {
+        if i > 0u64 {
+            recording.push(",")
+        }
+        recording.push(bool_text(status.recording_desired[i]))
+        i += 1u64
+    }
+    recording.push("]")
+    out.push("inputs=${status.inputs.len()} recording=${recording} overlays=0\n")
+    for row in status.inputs {
+        out.push("input id=${row.id} name=\"${row.name}\" kind=${row.kind}\n")
+    }
+    out
+}

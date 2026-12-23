@@ -1,0 +1,178 @@
+namespace freemixd_main
+
+priv fn daemon_options(bundle: str) -> DaemonRuntimeOptions fails { freemix.daemon_arguments.ArgError } {
+    let command = resolve_options([
+        "serve".clone(),
+        bundle.clone(),
+        "--sim".clone(),
+        "--port".clone(),
+        "8123".clone(),
+    ].to_vec())?
+    match command {
+        .Serve { options } => options,
+        _ => fail freemix.daemon_arguments.ArgError { message: "expected serve command".clone() },
+    }
+}
+
+priv fn daemon_client_status(error: http.ClientError) -> u16 {
+    match error {
+        .Response { status, .. } => status,
+        _ => 0u16,
+    }
+}
+
+priv fn daemon_client_body(error: http.ClientError) -> str {
+    match error {
+        .Response { body, .. } => std.bytes.to_str(body.view_of()) ?? "",
+        _ => "",
+    }
+}
+
+test "daemon: loopback HTTP ControlApi mutates real authority and persists on maintenance checkpoint" {
+    provide { std.sys.MemFs } {
+        let ready = ensure_daemon_bundle("show.freemix")?
+        let opts = daemon_options("show.freemix")?
+        let config = control_config_for(opts.clone(), ready.project.clone())
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config.clone(), "show.freemix")?
+            provide {
+                DaemonControlLayer(core),
+                freemix.api.TokenAuthenticator.Memory(auth_bindings(opts.clone())),
+                freemix.api.ControlApiLive,
+                freemix.api.ControlApi.App,
+            } {
+                provide { http.Call.Loopback } {
+                    let client = freemix.api.ControlApi.Client { base: "http://local" }
+                    let operator_header = Option<str>.Some("Bearer dev-token".clone())
+                    let viewer_header = Option<str>.Some("Bearer dev-viewer-token".clone())
+                    let status = client.status(operator_header.clone())?
+                    assert status.revision == 0u64
+                    assert status.show_name == "Demo ShowState"
+                    assert status.inputs.len() == 4u64
+                    assert status.desired_program == 1u64
+                    assert status.desired_preview == 2u64
+                    assert status.frame_rate_num == 30u64 && status.frame_rate_den == 1u64
+
+                    // Missing or wrong bearer tokens are rejected with 401.
+                    let missing = try {
+                        let _ = client.status(Option<str>.None)?
+                        false
+                    } catch {
+                        error => daemon_client_status(error) == 401u16,
+                    }
+                    assert missing
+                    let wrong = try {
+                        let _ = client.status(Option<str>.Some("Bearer not-a-token".clone()))?
+                        false
+                    } catch {
+                        error => daemon_client_status(error) == 401u16,
+                    }
+                    assert wrong
+
+                    // Tokens map to distinct authenticated roles.
+                    let who_operator = client.whoami(operator_header.clone())?
+                    assert who_operator.role == "operator"
+                    assert who_operator.principal_id == OPERATOR_PRINCIPAL_ID
+                    let who_viewer = client.whoami(viewer_header.clone())?
+                    assert who_viewer.role == "viewer"
+                    assert who_viewer.principal_id == VIEWER_PRINCIPAL_ID
+
+                    // Operator preview selection + cut flow through Authority -> engine.
+                    let preview_ack = client.switch_preview(
+                        freemix.api.ApiPreviewRequest { input: 3u64 },
+                        operator_header.clone(),
+                    )?
+                    assert preview_ack.accepted
+                    assert preview_ack.id == "api-1"
+                    assert preview_ack.revision == 1u64
+                    let snap1 = freemix.ingress.Authority.snapshot()?
+                    assert snap1.revision == 1u64
+                    assert snap1.desired_preview == freemix.protocol.WireInputId { value: 3u64 }
+                    assert snap1.desired_program == freemix.protocol.WireInputId { value: 1u64 }
+
+                    let cut_ack = client.switch_cut(
+                        freemix.api.ApiCutRequest { expected_revision: Option.None },
+                        operator_header.clone(),
+                    )?
+                    assert cut_ack.accepted
+                    assert cut_ack.id == "api-2"
+                    assert cut_ack.revision == 2u64
+                    let snap2 = freemix.ingress.Authority.snapshot()?
+                    assert snap2.revision == 2u64
+                    assert snap2.desired_program == freemix.protocol.WireInputId { value: 3u64 }
+                    assert snap2.desired_preview != snap2.desired_program
+
+                    // Viewer token is authenticated but the inner AuthGate policy
+                    // rejects the Cut mutation; state and revision do not move.
+                    let viewer_cut_code: Option<u16> = try {
+                        let ack = client.switch_cut(
+                            freemix.api.ApiCutRequest { expected_revision: Option.None },
+                            viewer_header.clone(),
+                        )?
+                        assert !ack.accepted
+                        Option.None
+                    } catch {
+                        error => Option.Some(daemon_client_status(error)),
+                    }
+                    match viewer_cut_code {
+                        .Some(status_code) => {
+                            assert status_code == 403u16
+                        },
+                        .None => assert false,
+                    }
+                    let viewer_transition = try {
+                        let _ = client.switch_transition(
+                            freemix.api.ApiTransitionRequest {
+                                kind: "fade".clone()
+                                duration_ms: Option.Some(100u32)
+                                input: Option.None
+                            },
+                            viewer_header.clone(),
+                        )?
+                        false
+                    } catch {
+                        error => std.text.contains(daemon_client_body(error), "status") || daemon_client_status(error) == 403u16,
+                    }
+                    assert viewer_transition
+                    let unchanged = freemix.ingress.Authority.snapshot()?
+                    assert unchanged.revision == 2u64
+                    assert unchanged.desired_program == snap2.desired_program
+
+                    // Maintenance tick does not bump the durable revision;
+                    // autosave writes and checkpoint compacts the journal.
+                    let ticked = DaemonMaintenance.tick(5u64, 166u64)
+                    assert ticked.frame == 5u64
+                    assert ticked.revision == 2u64
+                    let autosave = DaemonMaintenance.autosave()?
+                    assert autosave.generation >= 1u64
+                    assert std.sys.Fs.exists(autosave.path)?
+                    let saved = DaemonMaintenance.checkpoint()?
+                    assert saved == 2u64
+                    assert std.sys.Fs.exists("show.freemix/journal/journal.log")?
+                }
+            }
+            // Fresh authority recovery from the bundle sees the persisted state.
+            let recovered = freemix.control.recover_control_core(config.clone(), "show.freemix")?
+            assert freemix.control.ControlCore.revision(recovered) == 2u64
+            let show = freemix.control.ControlCore.show(recovered)
+            match show.current_program() {
+                .Some(id) => assert id.value == 3u64,
+                .None => assert false,
+            }
+            match show.current_preview() {
+                .Some(id) => assert id.value != 3u64,
+                .None => assert false,
+            }
+            let manifest_text = std.sys.Fs.read_text("show.freemix/project.json")?
+            let doc = std.json.decode<freemix.model.ProjectDocument>(manifest_text)?
+            assert doc.schema_version == 118u64
+            match doc.project.main_mix.clone() {
+                .Some(mix) => {
+                    assert mix.desired_program.value == 3u64
+                    assert mix.desired_preview != mix.desired_program
+                },
+                .None => assert false,
+            }
+        }
+    }
+}

@@ -1,0 +1,436 @@
+namespace freemix.automation
+
+pub const MAX_TEMPLATES: u64 = 512
+pub const MAX_TEMPLATE_NAME_BYTES: u64 = 128
+pub const MAX_STREAM_NAME_BYTES: u64 = 128
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TemplateParamKind {
+    Number
+    Text
+    Bool
+    Input
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TemplateParam {
+    pub name: str
+    pub kind: TemplateParamKind
+    pub required: bool = true
+    pub range_low: i64 = 0
+    pub range_high: i64 = 0
+}
+
+pub fn TemplateParam.required_param(name: str, kind: TemplateParamKind) -> TemplateParam {
+    TemplateParam { name: name.clone(), kind, required: true, range_low: 0, range_high: 0 }
+}
+
+pub fn TemplateParam.number_param(name: str, low: i64, high: i64) -> TemplateParam {
+    TemplateParam { name: name.clone(), kind: .Number, required: true, range_low: low, range_high: high }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum TemplateArg {
+    Number(i64)
+    Text(str)
+    Bool(bool)
+    Input(freemix.types.InputId)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TemplateArgBinding {
+    pub name: str
+    pub value: TemplateArg
+}
+
+@derive(Eq, Show, std.Json)
+pub enum TemplateAction {
+    Fixed(Action)
+    ProgramFrom { param: str }
+    PreviewFrom { param: str }
+    OverlayFrom { param: str, active: bool }
+    GainFrom { param: str, bus: freemix.types.BusId }
+    CustomFrom { id: u64, param: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ShortcutTemplate {
+    pub id: str
+    pub name: str
+    pub scope: ShortcutScope
+    pub chord: Chord
+    pub action: TemplateAction
+    pub class: IntentClass
+    pub params: Vec<TemplateParam>
+    pub delay_ms: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub enum TemplateError {
+    EmptyId
+    IdTooLong { maximum: u64 }
+    EmptyName
+    NameTooLong { maximum: u64 }
+    EmptyScope
+    ScopeTooLong { maximum: u64 }
+    InvalidText { field: str }
+    InvalidParam { name: str }
+    DuplicateParam { name: str }
+    UnknownParam { name: str }
+    MissingParam { name: str }
+    ParamKindMismatch { name: str }
+    ValueOutOfRange { value: i64, low: i64, high: i64 }
+    UnknownTemplate { id: str }
+    InactiveTemplate { id: str }
+    UnknownChord
+    DuplicateTemplate { id: str }
+    TooManyTemplates { maximum: u64 }
+    Conflict { existing_id: str, incoming_id: str, kind: ConflictKind }
+}
+
+priv fn template_has_line_break(text: str) -> bool {
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 9 || b == 10 || b == 13 { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn template_action_param(action: TemplateAction) -> Option<str> {
+    match action {
+        .Fixed(_) => .None
+        .ProgramFrom { param } => .Some(param.clone())
+        .PreviewFrom { param } => .Some(param.clone())
+        .OverlayFrom { param, .. } => .Some(param.clone())
+        .GainFrom { param, .. } => .Some(param.clone())
+        .CustomFrom { param, .. } => .Some(param.clone())
+    }
+}
+
+priv fn template_action_expected_kind(action: TemplateAction) -> TemplateParamKind {
+    match action {
+        .ProgramFrom { .. } | .PreviewFrom { .. } | .OverlayFrom { .. } => .Input
+        .GainFrom { .. } | .CustomFrom { .. } => .Number
+        .Fixed(_) => .Bool
+    }
+}
+
+pub fn ShortcutTemplate.validate(t: ShortcutTemplate) -> () fails { TemplateError } {
+    if t.id.len() == 0 { fail TemplateError.EmptyId }
+    if t.id.len() > MAX_TEMPLATE_NAME_BYTES { fail TemplateError.IdTooLong { maximum: MAX_TEMPLATE_NAME_BYTES } }
+    if template_has_line_break(t.id) { fail TemplateError.InvalidText { field: "id" } }
+    if t.name.len() == 0 { fail TemplateError.EmptyName }
+    if t.name.len() > MAX_TEMPLATE_NAME_BYTES { fail TemplateError.NameTooLong { maximum: MAX_TEMPLATE_NAME_BYTES } }
+    if template_has_line_break(t.name) { fail TemplateError.InvalidText { field: "name" } }
+    match t.scope {
+        .Local { name } => {
+            if name.len() == 0 { fail TemplateError.EmptyScope }
+            if name.len() > MAX_TEMPLATE_NAME_BYTES { fail TemplateError.ScopeTooLong { maximum: MAX_TEMPLATE_NAME_BYTES } }
+            if template_has_line_break(name) { fail TemplateError.InvalidText { field: "scope" } }
+        }
+        .Global => {}
+    }
+    // Parameter names are unique and nonempty.
+    let i: u64 = 0
+    while i < t.params.len() {
+        let p = t.params[i].clone()
+        if p.name.len() == 0 || p.name.len() > MAX_TEMPLATE_NAME_BYTES {
+            fail TemplateError.InvalidParam { name: p.name.clone() }
+        }
+        match p.kind {
+            .Number => if p.range_low > p.range_high { fail TemplateError.InvalidParam { name: p.name.clone() } }
+            .Text | .Bool | .Input => {}
+        }
+        let j: u64 = 0
+        while j < i {
+            if t.params[j].name == p.name { fail TemplateError.DuplicateParam { name: p.name.clone() } }
+            j += 1
+        }
+        i += 1
+    }
+    match template_action_param(t.action) {
+        .Some(name) => {
+            let found = find_template_param(t.params, name)
+            match found {
+                .None => fail TemplateError.UnknownParam { name: name.clone() }
+                .Some(param) => {
+                    if param.kind != template_action_expected_kind(t.action) {
+                        fail TemplateError.ParamKindMismatch { name: name.clone() }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn find_template_param(params: Vec<TemplateParam>, name: str) -> Option<TemplateParam> {
+    let i: u64 = 0
+    while i < params.len() {
+        if params[i].name == name { return .Some(params[i].clone()) }
+        i += 1
+    }
+    .None
+}
+
+pub fn ShortcutTemplate.new(
+    id: str,
+    name: str,
+    scope: ShortcutScope,
+    chord: Chord,
+    action: TemplateAction,
+    class: IntentClass,
+    params: Vec<TemplateParam>,
+    delay_ms: u64
+) -> ShortcutTemplate fails { TemplateError } {
+    let t = ShortcutTemplate {
+        id: id.clone()
+        name: name.clone()
+        scope: scope.clone()
+        chord: chord.clone()
+        action: action.clone()
+        class: class.clone()
+        params: params.clone()
+        delay_ms
+    }
+    t.validate()?
+    t
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ResolvedTemplate {
+    pub template_id: str
+    pub name: str
+    pub scope: ShortcutScope
+    pub chord: Chord
+    pub action: Action
+    pub class: IntentClass
+    pub delay_ms: u64
+}
+
+priv fn find_template_arg(args: Vec<TemplateArgBinding>, name: str) -> Option<TemplateArg> {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i].name == name { return .Some(args[i].value.clone()) }
+        i += 1
+    }
+    .None
+}
+
+/// Expands a template with typed press-time parameters.
+pub fn ShortcutTemplate.press(t: ShortcutTemplate, args: Vec<TemplateArgBinding>) -> ResolvedTemplate fails { TemplateError } {
+    t.validate()?
+    // Reject unknown arguments.
+    let ai: u64 = 0
+    while ai < args.len() {
+        let binding = args[ai].clone()
+        if find_template_param(t.params, binding.name) is .None {
+            fail TemplateError.UnknownParam { name: binding.name.clone() }
+        }
+        ai += 1
+    }
+    // Validate every provided parameter and required presence.
+    let i: u64 = 0
+    while i < t.params.len() {
+        let p = t.params[i].clone()
+        match find_template_arg(args, p.name) {
+            .None => if p.required { fail TemplateError.MissingParam { name: p.name.clone() } }
+            .Some(value) => validate_template_arg(p, value)?
+        }
+        i += 1
+    }
+    let referenced = match template_action_param(t.action) {
+        .Some(name) => name,
+        .None => ""
+    }
+    if referenced.len() > 0 && find_template_arg(args, referenced) is .None {
+        fail TemplateError.MissingParam { name: referenced }
+    }
+    let action = match t.action {
+        .Fixed(a) => a
+        .ProgramFrom { param } => match find_template_arg(args, param) {
+            .Some(.Input(input)) => Action.Program { input }
+            _ => fail TemplateError.MissingParam { name: referenced }
+        }
+        .PreviewFrom { param } => match find_template_arg(args, param) {
+            .Some(.Input(input)) => Action.Preview { input }
+            _ => fail TemplateError.MissingParam { name: referenced }
+        }
+        .OverlayFrom { param, active } => match find_template_arg(args, param) {
+            .Some(.Input(input)) => Action.Overlay { input, active }
+            _ => fail TemplateError.MissingParam { name: referenced }
+        }
+        .GainFrom { param, bus } => match find_template_arg(args, param) {
+            .Some(.Number(v)) => Action.AudioGain { bus, gain_millidb: v }
+            _ => fail TemplateError.MissingParam { name: referenced }
+        }
+        .CustomFrom { id, param } => match find_template_arg(args, param) {
+            .Some(.Number(v)) => Action.Custom { id, value: v }
+            _ => fail TemplateError.MissingParam { name: referenced }
+        }
+    }
+    ResolvedTemplate {
+        template_id: t.id.clone()
+        name: t.name.clone()
+        scope: t.scope.clone()
+        chord: t.chord.clone()
+        action
+        class: t.class.clone()
+        delay_ms: t.delay_ms
+    }
+}
+
+priv fn validate_template_arg(p: TemplateParam, value: TemplateArg) -> () fails { TemplateError } {
+    match p.kind {
+        .Number => match value {
+            .Number(v) => {
+                if p.range_low < p.range_high && (v < p.range_low || v > p.range_high) {
+                    fail TemplateError.ValueOutOfRange { value: v, low: p.range_low, high: p.range_high }
+                }
+            }
+            _ => fail TemplateError.ParamKindMismatch { name: p.name.clone() }
+        }
+        .Text => match value {
+            .Text(_) => {}
+            _ => fail TemplateError.ParamKindMismatch { name: p.name.clone() }
+        }
+        .Bool => match value {
+            .Bool(_) => {}
+            _ => fail TemplateError.ParamKindMismatch { name: p.name.clone() }
+        }
+        .Input => match value {
+            .Input(_) => {}
+            _ => fail TemplateError.ParamKindMismatch { name: p.name.clone() }
+        }
+    }
+}
+
+pub struct ShortcutTemplateRegistry {
+    templates: Vec<ShortcutTemplate>
+}
+
+pub fn ShortcutTemplateRegistry.new() -> ShortcutTemplateRegistry {
+    ShortcutTemplateRegistry { templates: [] }
+}
+
+pub fn ShortcutTemplateRegistry.len(r: ShortcutTemplateRegistry) -> u64 {
+    r.templates.len()
+}
+
+pub fn ShortcutTemplateRegistry.templates(r: ShortcutTemplateRegistry) -> Vec<ShortcutTemplate> {
+    r.templates.clone()
+}
+
+pub fn ShortcutTemplateRegistry.get(r: ShortcutTemplateRegistry, id: str) -> Option<ShortcutTemplate> {
+    let i: u64 = 0
+    while i < r.templates.len() {
+        if r.templates[i].id == id { return .Some(r.templates[i].clone()) }
+        i += 1
+    }
+    .None
+}
+
+pub fn ShortcutTemplateRegistry.insert(mut r: ShortcutTemplateRegistry, template: ShortcutTemplate) -> () fails { TemplateError } {
+    template.validate()?
+    let i: u64 = 0
+    while i < r.templates.len() {
+        if r.templates[i].id == template.id {
+            fail TemplateError.DuplicateTemplate { id: template.id.clone() }
+        }
+        i += 1
+    }
+    if r.templates.len() >= MAX_TEMPLATES {
+        fail TemplateError.TooManyTemplates { maximum: MAX_TEMPLATES }
+    }
+    let j: u64 = 0
+    while j < r.templates.len() {
+        let existing = r.templates[j].clone()
+        if existing.scope.overlaps(template.scope) {
+            match existing.chord.conflict(template.chord) {
+                .Some(kind) => fail TemplateError.Conflict {
+                    existing_id: existing.id.clone()
+                    incoming_id: template.id.clone()
+                    kind
+                }
+                .None => {}
+            }
+        }
+        j += 1
+    }
+    r.templates.push(template.clone())
+}
+
+pub fn ShortcutTemplateRegistry.remove(mut r: ShortcutTemplateRegistry, id: str) -> Option<ShortcutTemplate> {
+    let i: u64 = 0
+    while i < r.templates.len() {
+        if r.templates[i].id == id {
+            return try { .Some(std.Vec.remove(mut r.templates, i)?) } catch { _ => .None }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn ShortcutTemplateRegistry.resolve(r: ShortcutTemplateRegistry, scope: Option<str>, chord: Chord) -> Option<ShortcutTemplate> {
+    match scope {
+        .Some(active) => {
+            let i: u64 = 0
+            while i < r.templates.len() {
+                let entry = r.templates[i].clone()
+                if entry.chord == chord {
+                    match entry.scope {
+                        .Local { name } => if name == active { return .Some(entry) }
+                        .Global => {}
+                    }
+                }
+                i += 1
+            }
+        }
+        .None => {}
+    }
+    let j: u64 = 0
+    while j < r.templates.len() {
+        let entry = r.templates[j].clone()
+        if entry.chord == chord && entry.scope is .Global { return .Some(entry) }
+        j += 1
+    }
+    .None
+}
+
+pub fn ShortcutTemplateRegistry.press_by_id(
+    r: ShortcutTemplateRegistry,
+    id: str,
+    scope: Option<str>,
+    args: Vec<TemplateArgBinding>
+) -> ResolvedTemplate fails { TemplateError } {
+    let template = match r.get(id) {
+        .Some(t) => t,
+        .None => fail TemplateError.UnknownTemplate { id: id.clone() }
+    }
+    match scope {
+        .Some(active) => {
+            if !template.scope.active_in(active) {
+                fail TemplateError.InactiveTemplate { id: id.clone() }
+            }
+        }
+        .None => {}
+    }
+    template.press(args)?
+}
+
+pub fn ShortcutTemplateRegistry.press_chord(
+    r: ShortcutTemplateRegistry,
+    scope: Option<str>,
+    chord: Chord,
+    args: Vec<TemplateArgBinding>
+) -> ResolvedTemplate fails { TemplateError } {
+    let template = match r.resolve(scope, chord) {
+        .Some(t) => t,
+        .None => fail TemplateError.UnknownChord
+    }
+    let id = template.id.clone()
+    r.press_by_id(id, scope, args)?
+}

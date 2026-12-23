@@ -1,0 +1,254 @@
+namespace freemix.protocol
+
+/// One field-level issue in a structured refusal.
+@derive(Eq, Show, std.Json)
+pub struct FieldIssue {
+    pub field: str,
+    pub code: str,
+    pub message: str,
+}
+
+pub fn FieldIssue.new(field: str, code: str, message: str) -> FieldIssue {
+    FieldIssue {
+        field: field.clone(),
+        code: code.clone(),
+        message: message.clone(),
+    }
+}
+
+/// A typed, client-wordable error carried on the wire or returned by the
+/// bounded codec.
+@derive(Eq, Show, std.Json)
+pub struct StructuredError {
+    pub code: str,
+    pub message: str,
+    pub fields: Vec<FieldIssue>,
+    pub retryable: bool,
+}
+
+pub fn StructuredError.new(code: str, message: str, retryable: bool) -> StructuredError {
+    StructuredError {
+        code: code.clone(),
+        message: message.clone(),
+        fields: Vec.new(),
+        retryable,
+    }
+}
+
+pub fn StructuredError.with_field(e: StructuredError, issue: FieldIssue) -> StructuredError {
+    let fields = e.fields.clone()
+    fields.push(issue.clone())
+    StructuredError {
+        code: e.code.clone(),
+        message: e.message.clone(),
+        fields,
+        retryable: e.retryable,
+    }
+}
+
+/// A protocol framing, version, bounds, or validation failure. Every codec
+/// entry point fails with this type, never with an untyped string.
+@derive(Eq, Show)
+pub enum WireError {
+    LineTooLong { bytes: u64, maximum: u64 }
+    MissingNewline
+    MultipleLines
+    MalformedJson { detail: str }
+    UnsupportedVersion { requested: ProtocolVersion, expected: ProtocolVersion }
+    FieldTooLong { field: str, bytes: u64, maximum: u64 }
+    FieldValueTooLong { field: str, bytes: u64, maximum: u64 }
+    TooManyItems { field: str, count: u64, maximum: u64 }
+    TooManyFields { count: u64, maximum: u64 }
+    InvalidRequestId { bytes: u64, maximum: u64 }
+    OutOfBounds { field: str, value: u64, maximum: u64 }
+    InvalidField { field: str, value: str }
+    InvalidStructure { detail: str }
+}
+
+pub fn WireError.code(e: WireError) -> str {
+    match e {
+        .LineTooLong { .. } => "line_too_long",
+        .MissingNewline => "missing_newline",
+        .MultipleLines => "multiple_lines",
+        .MalformedJson { .. } => "malformed_json",
+        .UnsupportedVersion { .. } => "unsupported_protocol_version",
+        .FieldTooLong { .. } => "field_too_long",
+        .FieldValueTooLong { .. } => "field_value_too_long",
+        .TooManyItems { .. } => "too_many_items",
+        .TooManyFields { .. } => "too_many_fields",
+        .InvalidRequestId { .. } => "invalid_request_id",
+        .OutOfBounds { .. } => "out_of_bounds",
+        .InvalidField { .. } => "invalid_field",
+        .InvalidStructure { .. } => "invalid_structure",
+    }
+}
+
+pub fn WireError.is_retryable(e: WireError) -> bool {
+    match e {
+        .MalformedJson { .. } | .InvalidStructure { .. } => false,
+        _ => false,
+    }
+}
+
+/// Converts any wire error into the structured error carried by refusals.
+pub fn WireError.to_structured(e: WireError) -> StructuredError {
+    let code = e.code()
+    let message = match e {
+        .LineTooLong { bytes, maximum } => "protocol line is ${bytes} bytes; maximum is ${maximum}",
+        .MissingNewline => "protocol record must end with newline",
+        .MultipleLines => "decode_line accepts exactly one record",
+        .MalformedJson { detail } => "protocol record is malformed JSON: ${detail}",
+        .UnsupportedVersion { requested, expected } => "protocol version ${requested.text()} is not supported; expected ${expected.text()}",
+        .FieldTooLong { field, bytes, maximum } => "field ${field} name is ${bytes} bytes; maximum is ${maximum}",
+        .FieldValueTooLong { field, bytes, maximum } => "field ${field} value is ${bytes} bytes; maximum is ${maximum}",
+        .TooManyItems { field, count, maximum } => "field ${field} has ${count} items; maximum is ${maximum}",
+        .TooManyFields { count, maximum } => "record has ${count} fields; maximum is ${maximum}",
+        .InvalidRequestId { bytes, maximum } => "request_id is ${bytes} bytes; maximum is ${maximum}",
+        .OutOfBounds { field, value, maximum } => "field ${field} value ${value} exceeds ${maximum}",
+        .InvalidField { field, value } => "field ${field} has invalid value ${value}",
+        .InvalidStructure { detail } => "record structure is invalid: ${detail}",
+    }
+    let error = StructuredError.new(code, message, false)
+    if e is .UnsupportedVersion { .. } {
+        error = error.with_field(FieldIssue.new(
+            "protocol",
+            "unsupported_version",
+            "exact current protocol version is required",
+        ))
+    }
+    error
+}
+
+/// Finds `needle` at or after `from` in `s`.
+pub fn find_byte_from(s: str, needle: u8, from: u64) -> Option<u64> {
+    if from >= s.len() {
+        return .None
+    }
+    for i in from..s.len() {
+        if std.text.byte(s, i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Finds the first `needle` byte in `s`.
+pub fn find_byte(s: str, needle: u8) -> Option<u64> {
+    find_byte_from(s, needle, 0)
+}
+
+/// True when `text` is non-empty and every byte is in `start..=end`.
+pub fn bytes_in_range(text: str, start: u8, end: u8) -> bool {
+    for i in 0..text.len() {
+        let byte = std.text.byte(text, i)
+        if byte < start || byte > end {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `text` contains no ASCII control byte.
+pub fn no_control_bytes(text: str) -> bool {
+    for i in 0..text.len() {
+        let byte = std.text.byte(text, i)
+        if byte < 0x20 || byte == 0x7f {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `text` is printable ASCII without spaces or control bytes.
+pub fn ascii_graphic(text: str) -> bool {
+    if text.len() == 0 {
+        return false
+    }
+    bytes_in_range(text, 0x21, 0x7e)
+}
+
+/// Strict canonical unsigned decimal parser: `0` or nonzero digits without
+/// leading zeros.
+pub fn parse_canonical_u64(text: str) -> Option<u64> {
+    if text.len() == 0 || text.len() > 20 {
+        return .None
+    }
+    if text.len() > 1 && std.text.byte(text, 0) == '0' {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let byte = std.text.byte(text, i)
+        if byte < '0' || byte > '9' {
+            return .None
+        }
+        let digit = (byte - '0').to_u64()
+        if value > 1_844_674_407_370_955_161 {
+            return .None
+        }
+        let scaled = value * 10
+        if scaled > 18_446_744_073_709_551_615 - digit {
+            return .None
+        }
+        value = scaled + digit
+    }
+    .Some(value)
+}
+
+/// Strict canonical signed decimal parser (rejects `-0` and leading zeros).
+pub fn parse_canonical_i64(text: str) -> Option<i64> {
+    if text.len() == 0 {
+        return .None
+    }
+    let negative = std.text.byte(text, 0) == '-'
+    let start: u64 = if negative { 1 } else { 0 }
+    if start >= text.len() {
+        return .None
+    }
+    if std.text.byte(text, start) == '0' && (negative || text.len() > start + 1) {
+        return .None
+    }
+    if !negative && text.len() > 1 && std.text.byte(text, 0) == '0' {
+        return .None
+    }
+    let magnitude: u64 = 0
+    for i in start..text.len() {
+        let byte = std.text.byte(text, i)
+        if byte < '0' || byte > '9' {
+            return .None
+        }
+        let digit = (byte - '0').to_u64()
+        if magnitude > 922_337_203_685_477_580 {
+            return .None
+        }
+        let scaled = magnitude * 10
+        if scaled > 9_223_372_036_854_775_808 - digit {
+            return .None
+        }
+        magnitude = scaled + digit
+    }
+    if negative {
+        if magnitude == 9_223_372_036_854_775_808 {
+            return .Some(-9_223_372_036_854_775_807 - 1)
+        }
+        if magnitude > 9_223_372_036_854_775_807 {
+            return .None
+        }
+        return .Some(-(magnitude.to_i64()))
+    }
+    if magnitude > 9_223_372_036_854_775_807 {
+        return .None
+    }
+    .Some(magnitude.to_i64())
+}
+
+/// Clamps `value` into `min..=max` (requires min <= max).
+pub fn clamp_u64(value: u64, minimum: u64, maximum: u64) -> u64 requires minimum <= maximum {
+    if value < minimum {
+        minimum
+    } else if value > maximum {
+        maximum
+    } else {
+        value
+    }
+}

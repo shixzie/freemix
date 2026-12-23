@@ -1,0 +1,146 @@
+namespace freemix.transport
+
+priv fn tcp_test_endpoint_err(text: str) -> Option<TcpEndpointError> {
+    try {
+        let _ = parse_tcp_endpoint(text.clone())?
+        Option.None
+    } catch {
+        error => Option.Some(error),
+    }
+}
+
+priv fn tcp_test_connect_endpoint_err(text: str) -> Option<TcpEndpointError> {
+    try {
+        let _ = parse_tcp_connect_endpoint(text.clone())?
+        Option.None
+    } catch {
+        error => Option.Some(error),
+    }
+}
+
+test "tcp endpoint parser accepts host:port tcp urls and bracketed ipv6" {
+    let plain = parse_tcp_endpoint("127.0.0.1:8080")?
+    assert plain.0 == "127.0.0.1" && plain.1 == 8080u16
+    let local = parse_tcp_endpoint("localhost:9000")?
+    assert local.0 == "localhost" && local.1 == 9000u16
+    let url = parse_tcp_endpoint("tcp://10.0.0.5:443")?
+    assert url.0 == "10.0.0.5" && url.1 == 443u16
+    let upper = parse_tcp_endpoint("TCP://example-host:80")?
+    assert upper.0 == "example-host" && upper.1 == 80u16
+    let v6 = parse_tcp_endpoint("[::1]:9000")?
+    assert v6.0 == "::1" && v6.1 == 9000u16
+    let v6_url = parse_tcp_endpoint("tcp://[2001:4860:4860::8888]:0")?
+    assert v6_url.0 == "2001:4860:4860::8888" && v6_url.1 == 0u16
+    let ephemeral = parse_tcp_endpoint("127.0.0.1:0")?
+    assert ephemeral.0 == "127.0.0.1" && ephemeral.1 == 0u16
+    let connect = parse_tcp_connect_endpoint("tcp://127.0.0.1:1")?
+    assert connect.0 == "127.0.0.1" && connect.1 == 1u16
+}
+
+test "tcp endpoint parser reports typed failures" {
+    assert match tcp_test_endpoint_err("") {
+        .Some(TcpEndpointError.Empty) => true,
+        _ => false,
+    }
+    assert match tcp_test_endpoint_err("http://127.0.0.1:80") {
+        .Some(TcpEndpointError.UnsupportedScheme { scheme }) => scheme == "http",
+        _ => false,
+    }
+    assert match tcp_test_endpoint_err("127.0.0.1") {
+        .Some(TcpEndpointError.MissingPort) => true,
+        _ => false,
+    }
+    assert match tcp_test_endpoint_err("[::1]") {
+        .Some(TcpEndpointError.MissingPort) => true,
+        _ => false,
+    }
+    assert match tcp_test_endpoint_err(":80") {
+        .Some(TcpEndpointError.EmptyHost) => true,
+        _ => false,
+    }
+    assert match tcp_test_endpoint_err("[]:80") {
+        .Some(TcpEndpointError.EmptyHost) => true,
+        _ => false,
+    }
+    assert match tcp_test_endpoint_err("::1:80") {
+        .Some(TcpEndpointError.InvalidHost { .. }) => true,
+        _ => false,
+    }
+    assert match tcp_test_endpoint_err("[nope]:80") {
+        .Some(TcpEndpointError.InvalidHost { .. }) => true,
+        _ => false,
+    }
+    assert match tcp_test_endpoint_err("127.0.0.1:") {
+        .Some(TcpEndpointError.InvalidPort { .. }) => true,
+        _ => false,
+    }
+    assert match tcp_test_endpoint_err("127.0.0.1:70000") {
+        .Some(TcpEndpointError.InvalidPort { .. }) => true,
+        _ => false,
+    }
+    assert match tcp_test_endpoint_err("127.0.0.1:080") {
+        .Some(TcpEndpointError.InvalidPort { .. }) => true,
+        _ => false,
+    }
+    assert match tcp_test_endpoint_err("127.0.0.1:8a") {
+        .Some(TcpEndpointError.InvalidPort { .. }) => true,
+        _ => false,
+    }
+    assert match tcp_test_connect_endpoint_err("127.0.0.1:0") {
+        .Some(TcpEndpointError.EphemeralPortNotAllowed) => true,
+        _ => false,
+    }
+    assert match (try tcp_socket_addr("not-an-ip".clone(), 80u16)) {
+        .Err(TcpEndpointError.UnresolvedHost { .. }) => true,
+        _ => false,
+    }
+}
+
+test "tcp endpoint error codes and messages are stable" {
+    let errors: [TcpEndpointError; 5] = [
+        TcpEndpointError.Empty,
+        TcpEndpointError.MissingPort,
+        TcpEndpointError.EphemeralPortNotAllowed,
+        TcpEndpointError.InvalidHost { host: "h".clone() },
+        TcpEndpointError.UnresolvedHost { host: "h".clone() },
+    ]
+    let codes: [str; 5] = [
+        "empty_endpoint",
+        "missing_port",
+        "ephemeral_port_not_allowed",
+        "invalid_host",
+        "unresolved_host",
+    ]
+    for i in 0..5 {
+        assert errors[i].code() == codes[i]
+        assert errors[i].message().len() > 0
+    }
+}
+
+test "tcp endpoint round-trips formatted hosts and ports" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0..128 {
+        let port_u64 = t.uint_span(0, 65_535)
+        let port = port_u64.to_u16()
+        let v4_text = format_tcp_endpoint("127.0.0.1".clone(), port)
+        let (h4, p4) = parse_tcp_endpoint(v4_text)?
+        assert h4 == "127.0.0.1" && p4 == port
+        let v6_text = format_tcp_endpoint("::1".clone(), port)
+        assert v6_text == "[::1]:${port}"
+        let (h6, p6) = parse_tcp_endpoint(v6_text)?
+        assert h6 == "::1" && p6 == port
+        let addr = tcp_socket_addr("127.0.0.1".clone(), port)?
+        assert addr.port() == port && addr.is_v4()
+        let v6_addr = tcp_socket_addr("::1".clone(), port)?
+        assert v6_addr.port() == port && v6_addr.is_v6()
+        if port == 0u16 {
+            assert match tcp_test_connect_endpoint_err("127.0.0.1:0") {
+                .Some(TcpEndpointError.EphemeralPortNotAllowed) => true,
+                _ => false,
+            }
+        } else {
+            let (_, connect_port) = parse_tcp_connect_endpoint("tcp://127.0.0.1:${port}")?
+            assert connect_port == port
+        }
+    }
+}

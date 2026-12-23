@@ -1,0 +1,249 @@
+namespace freemix.network
+
+test "srt url options parse render and redact" {
+    let url = "srt://example.com:9000?mode=caller&latency=200&pbkeylen=32&passphrase=0123456789&streamid=live-stream"
+    let opts = SrtUrlOptions.parse(url)?
+    assert opts.host == "example.com"
+    assert opts.port == 9000
+    assert opts.mode == .Caller
+    assert opts.latency_ms == 200
+    assert opts.pbkeylen == Option.Some(32)
+    assert opts.passphrase is .Some(_)
+    assert opts.streamid == Option.Some("live-stream")
+    let wire = opts.render_wire()
+    assert wire.contains("passphrase=0123456789")
+    assert SrtUrlOptions.parse(wire)? == opts
+    let redacted = opts.render_redacted()
+    assert !redacted.contains("0123456789")
+    assert redacted.contains("passphrase=****")
+    let shown = std.text.show(opts)
+    assert !shown.contains("0123456789")
+    assert shown == redacted
+    let pass = opts.passphrase ?? SrtPassphrase.new("0123456789")?
+    assert pass.expose() == "0123456789"
+    assert std.text.show(pass) == "[REDACTED]"
+    assert !std.text.show(pass).contains("0123456789")
+    assert pass.len() == 10
+
+    let defaults = SrtUrlOptions.parse("srt://host:9000")?
+    assert defaults.mode == .Caller && defaults.latency_ms == 120
+    assert defaults.pbkeylen == Option.None
+
+    let listener = SrtUrlOptions.parse("srt://host?mode=listener&latency=20")?
+    assert listener.port == 0 && listener.mode == .Listener
+    let ren = SrtUrlOptions.parse("srt://h:1?mode=rendezvous&latency=8000")?
+    assert ren.latency_ms == 8000 && ren.mode == .Rendezvous
+}
+
+test "srt url validation errors" {
+    assert (try { let _ = SrtUrlOptions.parse("srt://host:9000?latency=19")?; false } catch { _ => true })
+    assert (try { let _ = SrtUrlOptions.parse("srt://host:9000?latency=8001")?; false } catch { _ => true })
+    assert (try { let _ = SrtUrlOptions.parse("srt://host:9000?mode=bogus")?; false } catch { _ => true })
+    assert (try { let _ = SrtUrlOptions.parse("srt://host:9000?pbkeylen=20&passphrase=0123456789")?; false } catch { _ => true })
+    assert (try { let _ = SrtUrlOptions.parse("srt://host:9000?pbkeylen=16")?; false } catch { _ => true })
+    assert (try { let _ = SrtUrlOptions.parse("srt://host:9000?passphrase=short")?; false } catch { _ => true })
+    let too_long = std.text.repeat("a", 80)
+    assert (try { let _ = SrtUrlOptions.parse("srt://host:9000?passphrase=${too_long}")?; false } catch { _ => true })
+    assert (try { let _ = SrtUrlOptions.parse("srt://host:9000?passphrase=has space")?; false } catch { _ => true })
+    assert (try { let _ = SrtUrlOptions.parse("srt://host:9000?unknown=1")?; false } catch { _ => true })
+    assert (try { let _ = SrtUrlOptions.parse("srt://host:9000?latency=20&latency=30")?; false } catch { _ => true })
+    assert (try { let _ = SrtUrlOptions.parse("srt://host:9000?streamid=a&b")?; false } catch { _ => true })
+    assert (try { let _ = SrtUrlOptions.parse("srt://host:9000?streamid=a?b")?; false } catch { _ => true })
+    assert (try { let _ = SrtUrlOptions.parse("srt://host:0")?; false } catch { _ => true })
+    assert (try { let _ = SrtUrlOptions.parse("srt://user@host:9000")?; false } catch { _ => true })
+    assert (try { let _ = SrtUrlOptions.parse("http://host:9000")?; false } catch { _ => true })
+    assert (try { let _ = SrtUrlOptions.parse("")?; false } catch { _ => true })
+    assert (try { let _ = SrtPassphrase.new("123456789")?; false } catch { _ => true })
+}
+
+test "srt session transitions and retries" {
+    let remote = SrtEndpoint.new("peer:9000")?
+    let config = SrtConfig {
+        mode: .Caller { remote: remote.clone() },
+        latency: SrtLatencyConfig.default_config(),
+        encryption: SrtEncryptionConfig.default_config(),
+        stream_id: .None,
+        reconnect: SrtReconnectPolicy { max_attempts: 3, initial_delay_ms: 250, max_delay_ms: 4_000 },
+        send_queue_capacity: 8,
+        receive_queue_capacity: 4,
+    }
+    let s = SrtSession.new(config)?
+    s.apply(.Start, 0)?
+    assert s.state == .Connecting { peer: remote.clone(), attempt: 0 }
+    let wrong = try { let _ = s.apply(.ConnectionEstablished { peer: SrtEndpoint.new("other:1")? }, 10)?; false } catch { _ => true }
+    assert wrong
+    s.apply(.ConnectionEstablished { peer: remote.clone() }, 100)?
+    assert s.state == .Connected { peer: remote.clone(), connected_at_ms: 100 }
+    s.apply(.Disconnected { detail: "reset".clone() }, 200)?
+    assert s.state == .Reconnecting { peer: remote.clone(), attempt: 1, retry_at_ms: 450 }
+    s.apply(.AdvanceTime, 449)?
+    assert s.state is .Reconnecting { .. }
+    s.apply(.AdvanceTime, 450)?
+    assert s.state == .Connecting { peer: remote.clone(), attempt: 1 }
+    s.apply(.ConnectionFailed { detail: "x".clone() }, 500)?
+    assert s.state == .Reconnecting { peer: remote.clone(), attempt: 2, retry_at_ms: 1_000 }
+    s.apply(.AdvanceTime, 1_000)?
+    assert s.state == .Connecting { peer: remote.clone(), attempt: 2 }
+    s.apply(.ConnectionFailed { detail: "x".clone() }, 2_000)?
+    assert s.state == .Reconnecting { peer: remote.clone(), attempt: 3, retry_at_ms: 3_000 }
+    s.apply(.AdvanceTime, 3_000)?
+    assert s.state == .Connecting { peer: remote.clone(), attempt: 3 }
+    s.apply(.ConnectionFailed { detail: "x".clone() }, 3_000)?
+    assert s.state == .Failed { reason: .ReconnectExhausted { detail: "x" } }
+    s.apply(.Stop, 4_000)?
+    assert s.state == .Stopped
+}
+
+test "srt listener caller selection and offer handling" {
+    let a = SrtEndpoint.new("a:1")?
+    let b = SrtEndpoint.new("b:1")?
+    let c = SrtEndpoint.new("c:1")?
+    let d = SrtEndpoint.new("d:1")?
+    let allowed: Vec<SrtCallerPeer> = [
+        SrtCallerPeer { endpoint: a.clone(), priority: 5 },
+        SrtCallerPeer { endpoint: b.clone(), priority: 5 },
+        SrtCallerPeer { endpoint: c.clone(), priority: 1 },
+    ]
+    let required = SrtSecretRef.new("streamid")?
+    let offers: Vec<SrtCallerOffer> = [
+        SrtCallerOffer { endpoint: a.clone(), stream_id: .Some(required.clone()) },
+        SrtCallerOffer { endpoint: b.clone(), stream_id: .Some(required.clone()) },
+        SrtCallerOffer { endpoint: c.clone(), stream_id: .Some(required.clone()) },
+        SrtCallerOffer { endpoint: d.clone(), stream_id: .Some(required.clone()) },
+        SrtCallerOffer { endpoint: a.clone(), stream_id: .None },
+    ]
+    let selected = match srt_select_caller_peer(allowed.clone(), .Some(required.clone()), offers) {
+        .Some(v) => v,
+        .None => { assert false; a.clone() }
+    }
+    assert selected == a
+    let lexical = srt_select_caller_peer([], .None, [
+        SrtCallerOffer { endpoint: b.clone(), stream_id: .None },
+        SrtCallerOffer { endpoint: a.clone(), stream_id: .None },
+    ]) ?? b.clone()
+    assert lexical == a
+
+    let config = SrtConfig {
+        mode: .Listener { local: SrtEndpoint.new("local:9000")?, allowed_callers: allowed.clone() },
+        latency: SrtLatencyConfig.default_config(),
+        encryption: SrtEncryptionConfig.default_config(),
+        stream_id: .Some(required.clone()),
+        reconnect: SrtReconnectPolicy.default_policy(),
+        send_queue_capacity: 4,
+        receive_queue_capacity: 4,
+    }
+    let s = SrtSession.new(config)?
+    s.apply(.Start, 0)?
+    assert s.state == .Listening { local: SrtEndpoint.new("local:9000")? }
+    let no_match = try {
+        let _ = s.apply(.CallerOffers { offers: [SrtCallerOffer { endpoint: d.clone(), stream_id: .Some(required.clone()) }] }, 10)?
+        false
+    } catch { _ => true }
+    assert no_match
+    s.apply(.CallerOffers { offers: offers }, 20)?
+    assert s.state == .Connected { peer: a.clone(), connected_at_ms: 20 }
+    s.apply(.Disconnected { detail: "bye".clone() }, 30)?
+    assert s.state == .Listening { local: SrtEndpoint.new("local:9000")? }
+}
+
+test "srt packet queue statistics and impairment" {
+    let send_q = SrtPacketQueue.new(2, .RejectNewest)?
+    assert send_q.push(SrtPacket { sequence: 1, payload: [1, 2], enqueued_at_ms: 10 }) == .Enqueued
+    assert send_q.push(SrtPacket { sequence: 2, payload: [3], enqueued_at_ms: 11 }) == .Enqueued
+    let rejected = send_q.push(SrtPacket { sequence: 3, payload: [4], enqueued_at_ms: 12 })
+    assert rejected is .Rejected { .. }
+    assert send_q.len() == 2
+    let recv_q = SrtPacketQueue.new(2, .DropOldest)?
+    assert recv_q.push(SrtPacket { sequence: 1, payload: [1], enqueued_at_ms: 1 }) == .Enqueued
+    assert recv_q.push(SrtPacket { sequence: 2, payload: [2], enqueued_at_ms: 2 }) == .Enqueued
+    let dropped = recv_q.push(SrtPacket { sequence: 3, payload: [3], enqueued_at_ms: 3 })
+    assert dropped is .DroppedOldest { .. }
+    assert recv_q.len() == 2
+
+    let config = SrtConfig {
+        mode: .Caller { remote: SrtEndpoint.new("peer:1")? },
+        latency: SrtLatencyConfig.default_config(),
+        encryption: SrtEncryptionConfig.default_config(),
+        stream_id: .None,
+        reconnect: SrtReconnectPolicy.default_policy(),
+        send_queue_capacity: 2,
+        receive_queue_capacity: 2,
+    }
+    let s = SrtSession.new(config)?
+    let p1 = SrtPacket { sequence: 1, payload: std.Vec.zeroed_u8(100), enqueued_at_ms: 0 }
+    let _ = s.enqueue_send(p1)
+    let sent = s.dequeue_send(2_000) ?? SrtPacket { sequence: 0, payload: [], enqueued_at_ms: 0 }
+    assert sent.sequence == 1
+    assert s.statistics.packets_sent == 1
+    assert s.statistics.bytes_sent == 100
+    let r = SrtPacket { sequence: 1, payload: std.Vec.zeroed_u8(50), enqueued_at_ms: 1_000 }
+    let _ = s.enqueue_receive(r, 1_000)
+    let snap = s.statistics.snapshot(3_000)
+    assert snap.packets_sent == 1
+    assert snap.packets_received == 1
+    assert snap.tx_bandwidth_bps == 800
+    assert snap.rx_bandwidth_bps == 400
+    s.statistics.record_loss(1)
+    s.statistics.record_retransmit(2)
+    s.statistics.record_rtt(35)
+    let snap2 = s.statistics.snapshot(3_000)
+    assert snap2.packets_lost == 1
+    assert snap2.packets_retransmitted == 2
+    assert snap2.rtt_ms == Option.Some(35)
+    assert snap2.loss_basis_points == 5_000
+
+    let imp = SrtImpairment { additional_rtt_ms: 40, loss_basis_points: 100, bandwidth_limit_bps: .Some(1_000_000) }
+    assert s.update_impairment(imp)? == 1
+    assert s.update_impairment(imp)? == 2
+    assert s.impairment.revision == 2 && s.impairment.profile == imp
+    let bad_imp = SrtImpairment { additional_rtt_ms: 0, loss_basis_points: 10_001, bandwidth_limit_bps: .None }
+    assert (try { let _ = s.update_impairment(bad_imp)?; false } catch { _ => true })
+}
+
+test "srt config validation" {
+    let remote = SrtEndpoint.new("peer:1")?
+    let base = SrtConfig {
+        mode: .Caller { remote: remote.clone() },
+        latency: SrtLatencyConfig { receive_ms: 120, peer_ms: 120 },
+        encryption: SrtEncryptionConfig.default_config(),
+        stream_id: .None,
+        reconnect: SrtReconnectPolicy.default_policy(),
+        send_queue_capacity: 8,
+        receive_queue_capacity: 8,
+    }
+    base.validate()?
+    let bad_latency = SrtConfig {
+        latency: SrtLatencyConfig { receive_ms: 10, peer_ms: 120 },
+        ..base.clone()
+    }
+    assert (try { let _ = SrtSession.new(bad_latency)?; false } catch { _ => true })
+    let missing_pass = SrtConfig {
+        encryption: SrtEncryptionConfig { cipher: .Aes128, passphrase: .None },
+        ..base.clone()
+    }
+    assert (try { let _ = SrtSession.new(missing_pass)?; false } catch { _ => true })
+    let extra_pass = SrtConfig {
+        encryption: SrtEncryptionConfig { cipher: .None, passphrase: .Some(SrtSecretRef.new("ref")?) },
+        ..base.clone()
+    }
+    assert (try { let _ = SrtSession.new(extra_pass)?; false } catch { _ => true })
+    let bad_queue = SrtConfig { send_queue_capacity: 0, ..base.clone() }
+    assert (try { let _ = SrtSession.new(bad_queue)?; false } catch { _ => true })
+    let bad_reconnect = SrtConfig {
+        reconnect: SrtReconnectPolicy { max_attempts: 2, initial_delay_ms: 0, max_delay_ms: 100 },
+        ..base.clone()
+    }
+    assert (try { let _ = SrtSession.new(bad_reconnect)?; false } catch { _ => true })
+    let e1 = SrtEndpoint.new("a:1")?
+    let dup_listener = SrtConfig {
+        mode: .Listener {
+            local: SrtEndpoint.new("l:1")?,
+            allowed_callers: [
+                SrtCallerPeer { endpoint: e1.clone(), priority: 1 },
+                SrtCallerPeer { endpoint: e1.clone(), priority: 2 },
+            ],
+        },
+        ..base.clone()
+    }
+    assert (try { let _ = SrtSession.new(dup_listener)?; false } catch { _ => true })
+}

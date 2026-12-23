@@ -1,0 +1,810 @@
+/// Deterministic audio plane: rational per-frame sample allocation, phase
+/// continuous sine tones, planar/interleaved conversion, per-channel gain and
+/// clipping, FNV digests and audio clock drift tracking.
+namespace freemix.sim
+
+pub const SIM_MAX_SAMPLE_RATE_HZ: u64 = 768_000u64
+pub const SIM_MAX_CHANNELS: u64 = 8u64
+pub const SIM_MAX_SAMPLES_PER_FRAME: u64 = 1_048_576u64
+
+/// Exact rational sample allocator. After `n` calls, `allocated_samples()`
+/// equals `floor(n * sample_rate * rate.den / rate.num)` with zero drift.
+@derive(Copy, Eq, Show)
+pub struct SimSampleAllocator {
+    priv sample_rate: u64
+    priv rate: freemix.types.FrameRate
+    priv samples_per_frame_numerator: u64
+    priv frame_rate_numerator: u64
+    priv remainder: u64
+    priv allocated_samples: u64
+    priv allocated_frames: u64
+}
+
+pub fn SimSampleAllocator.new(
+    sample_rate: u64,
+    rate: freemix.types.FrameRate,
+) -> SimSampleAllocator fails { SimError } {
+    if sample_rate == 0u64 || sample_rate > SIM_MAX_SAMPLE_RATE_HZ {
+        fail SimError.InvalidSampleRate { rate: sample_rate }
+    }
+    if rate.num == 0u64 || rate.den == 0u64 {
+        fail SimError.InvalidRate { num: rate.num, den: rate.den }
+    }
+    if sample_rate > std.u64.MAX / rate.den {
+        fail SimError.TimelineOverflow
+    }
+    let numerator = sample_rate * rate.den
+    let max_samples = (numerator + rate.num - 1u64) / rate.num
+    if max_samples > SIM_MAX_SAMPLES_PER_FRAME {
+        fail SimError.CadenceTooLarge { samples: max_samples }
+    }
+    SimSampleAllocator {
+        sample_rate,
+        rate,
+        samples_per_frame_numerator: numerator,
+        frame_rate_numerator: rate.num,
+        remainder: 0u64,
+        allocated_samples: 0u64,
+        allocated_frames: 0u64,
+    }
+}
+
+pub fn SimSampleAllocator.next_samples(mut a: SimSampleAllocator) -> u64 {
+    let total = a.remainder + a.samples_per_frame_numerator
+    let samples = total / a.frame_rate_numerator
+    a.remainder = total % a.frame_rate_numerator
+    a.allocated_samples += samples
+    a.allocated_frames += 1u64
+    samples
+}
+
+pub fn SimSampleAllocator.sample_rate(a: SimSampleAllocator) -> u64 { a.sample_rate }
+pub fn SimSampleAllocator.rate(a: SimSampleAllocator) -> freemix.types.FrameRate { a.rate }
+pub fn SimSampleAllocator.remainder(a: SimSampleAllocator) -> u64 { a.remainder }
+pub fn SimSampleAllocator.allocated_samples(a: SimSampleAllocator) -> u64 { a.allocated_samples }
+pub fn SimSampleAllocator.allocated_frames(a: SimSampleAllocator) -> u64 { a.allocated_frames }
+
+pub fn SimSampleAllocator.reset(mut a: SimSampleAllocator) {
+    a.remainder = 0u64
+    a.allocated_samples = 0u64
+    a.allocated_frames = 0u64
+}
+
+/// Closed form of the cumulative allocation after `frames` intervals.
+pub fn sim_samples_after(frames: u64, sample_rate: u64, rate: freemix.types.FrameRate) -> u64 {
+    if rate.num == 0u64 {
+        return 0u64
+    }
+    let total = frames * sample_rate * rate.den
+    total / rate.num
+}
+
+/// Presentation timestamp of an absolute sample index (nanoseconds).
+pub fn sim_audio_pts_ns(sample_rate: u64, sample_index: u64) -> i64 {
+    if sample_rate == 0u64 {
+        return 0i64
+    }
+    let secs = sample_index / sample_rate
+    let rem = sample_index % sample_rate
+    let ns = secs * 1_000_000_000u64 + (rem * 1_000_000_000u64) / sample_rate
+    ns.to_i64()
+}
+
+@derive(Copy, Eq, Show)
+pub struct SimTone {
+    pub frequency_hz: f32
+    pub amplitude: f32
+    pub phase_offset_radians: f32
+}
+
+pub fn SimTone.new(frequency_hz: f32, amplitude: f32) -> SimTone {
+    SimTone { frequency_hz, amplitude, phase_offset_radians: 0.0f32 }
+}
+
+pub fn SimTone.with_phase(t: SimTone, phase_offset_radians: f32) -> SimTone {
+    SimTone { frequency_hz: t.frequency_hz, amplitude: t.amplitude, phase_offset_radians }
+}
+
+pub fn sim_tone_valid(tone: SimTone, sample_rate: u64) -> bool {
+    if !std.f32.is_finite(tone.frequency_hz) || !std.f32.is_finite(tone.amplitude) || !std.f32.is_finite(tone.phase_offset_radians) {
+        return false
+    }
+    let nyquist = (sample_rate / 2u64).to_f32()
+    tone.frequency_hz >= 0.0f32 && tone.frequency_hz <= nyquist && tone.amplitude >= 0.0f32 && tone.amplitude <= 1.0f32
+}
+
+/// One deterministic tone per channel: source-dependent base frequency and
+/// 110 Hz channel spacing, all at -14 dBFS-ish amplitude 0.2.
+pub fn sim_default_tones(channels: u64, source_id: u64) -> Vec<SimTone> {
+    let out: Vec<SimTone> = Vec.with_capacity(channels)
+    let base = 220.0f32 + ((source_id % 7u64).to_f32() * 110.0f32)
+    let ch: u64 = 0
+    while ch < channels {
+        out.push(SimTone.new(base + (ch.to_f32() * 110.0f32), 0.2f32))
+        ch += 1u64
+    }
+    out
+}
+
+/// Planar floating-point audio block with explicit sample span, timing and
+/// fault flags. `RawAudio` interleaving is available through `to_raw`.
+@derive(Eq, Show)
+pub struct SimAudioBlock {
+    pub planes: Vec<Vec<f32>>
+    pub sample_rate: u64
+    pub start_sample: u64
+    pub end_sample: u64
+    pub pts_ns: i64
+    pub flags: SimMediaFlags
+    pub source_id: u64
+    pub frame_index: u64
+}
+
+pub fn SimAudioBlock.new(
+    move planes: Vec<Vec<f32>>,
+    sample_rate: u64,
+    start_sample: u64,
+    end_sample: u64,
+    pts_ns: i64,
+    flags: SimMediaFlags,
+    source_id: u64,
+    frame_index: u64,
+) -> SimAudioBlock fails { SimError } {
+    if sample_rate == 0u64 || sample_rate > SIM_MAX_SAMPLE_RATE_HZ {
+        fail SimError.InvalidSampleRate { rate: sample_rate }
+    }
+    if end_sample < start_sample {
+        fail SimError.SampleCountMismatch { expected: start_sample, actual: end_sample }
+    }
+    let samples = end_sample - start_sample
+    let channels = planes.len()
+    if channels == 0u64 || channels > SIM_MAX_CHANNELS {
+        fail SimError.InvalidChannels { channels }
+    }
+    for ch in 0..channels {
+        let len = planes[ch].len()
+        if len != samples {
+            fail SimError.PlaneLengthMismatch { plane: ch, expected: samples, actual: len }
+        }
+    }
+    SimAudioBlock { planes, sample_rate, start_sample, end_sample, pts_ns, flags, source_id, frame_index }
+}
+
+pub fn SimAudioBlock.silence(
+    channels: u64,
+    samples: u64,
+    sample_rate: u64,
+    start_sample: u64,
+    end_sample: u64,
+    pts_ns: i64,
+    flags: SimMediaFlags,
+    source_id: u64,
+    frame_index: u64,
+) -> SimAudioBlock fails { SimError } {
+    if channels == 0u64 || channels > SIM_MAX_CHANNELS {
+        fail SimError.InvalidChannels { channels }
+    }
+    let planes: Vec<Vec<f32>> = Vec.with_capacity(channels)
+    let ch: u64 = 0
+    while ch < channels {
+        planes.push(std.Vec.filled<f32>(samples, 0.0f32))
+        ch += 1u64
+    }
+    SimAudioBlock.new(move planes, sample_rate, start_sample, end_sample, pts_ns, flags, source_id, frame_index)?
+}
+
+pub fn SimAudioBlock.channels(b: SimAudioBlock) -> u64 { b.planes.len() }
+
+pub fn SimAudioBlock.sample_count(b: SimAudioBlock) -> u64 {
+    if b.planes.len() == 0u64 { 0u64 } else { b.planes[0].len() }
+}
+
+pub fn SimAudioBlock.plane(b: SimAudioBlock, channel: u64) -> Option<Vec<f32>> {
+    b.planes.get_cloned(channel)
+}
+
+pub fn SimAudioBlock.digest(b: SimAudioBlock) -> u64 {
+    let h = SIM_FNV_OFFSET
+    let h = sim_fnv_mix_u64(h, b.planes.len())
+    let h = sim_fnv_mix_u64(h, b.sample_rate)
+    let h = sim_fnv_mix_u64(h, b.start_sample)
+    let h = sim_fnv_mix_u64(h, b.end_sample)
+    let h = sim_fnv_mix_u64(h, b.pts_ns.to_u64())
+    let h = sim_fnv_mix_u64(h, b.flags.bits.to_u64())
+    let h = sim_fnv_mix_u64(h, b.source_id)
+    let h = sim_fnv_mix_u64(h, b.frame_index)
+    let hh = h
+    let ch: u64 = 0
+    while ch < b.planes.len() {
+        let i: u64 = 0
+        while i < b.planes[ch].len() {
+            let bits = b.planes[ch][i].to_bits().to_u64()
+            hh = sim_fnv_mix_u64(hh, bits)
+            i += 1u64
+        }
+        ch += 1u64
+    }
+    hh
+}
+
+pub fn sim_audio_digest(b: SimAudioBlock) -> u64 {
+    SimAudioBlock.digest(b)
+}
+
+/// Interleaves planar floats into channel-major-per-sample order.
+pub fn sim_interleave_planes(planes: [Vec<f32>]) -> Vec<f32> fails { SimError } {
+    let channels = planes.len()
+    if channels == 0u64 {
+        fail SimError.EmptyPlanes
+    }
+    let samples = planes[0].len()
+    for ch in 1..channels {
+        let len = planes[ch].len()
+        if len != samples {
+            fail SimError.PlaneLengthMismatch { plane: ch, expected: samples, actual: len }
+        }
+    }
+    let out: Vec<f32> = Vec.with_capacity(samples * channels)
+    let i: u64 = 0
+    while i < samples {
+        let ch: u64 = 0
+        while ch < channels {
+            out.push(planes[ch][i])
+            ch += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Splits interleaved floats into planar channel vectors.
+pub fn sim_deinterleave(samples: [f32], channels: u64) -> Vec<Vec<f32>> fails { SimError } {
+    if channels == 0u64 || channels > SIM_MAX_CHANNELS {
+        fail SimError.InvalidChannels { channels }
+    }
+    if samples.len() % channels != 0u64 {
+        fail SimError.SampleCountMismatch { expected: channels, actual: samples.len() }
+    }
+    let count = samples.len() / channels
+    let planes: Vec<Vec<f32>> = Vec.with_capacity(channels)
+    let ch: u64 = 0
+    while ch < channels {
+        let plane: Vec<f32> = Vec.with_capacity(count)
+        let i: u64 = 0
+        while i < count {
+            plane.push(samples[i * channels + ch])
+            i += 1u64
+        }
+        planes.push(move plane)
+        ch += 1u64
+    }
+    planes
+}
+
+/// Converts a planar block into the `freemix.types.RawAudio` interleaved form.
+pub fn SimAudioBlock.to_raw(b: SimAudioBlock) -> freemix.types.RawAudio {
+    let channels = b.planes.len()
+    let samples = SimAudioBlock.sample_count(b)
+    let out: Vec<f32> = Vec.with_capacity(samples * channels)
+    let i: u64 = 0
+    while i < samples {
+        let ch: u64 = 0
+        while ch < channels {
+            out.push(b.planes[ch][i])
+            ch += 1u64
+        }
+        i += 1u64
+    }
+    freemix.types.RawAudio { samples: move out, channels, sample_rate: b.sample_rate, pts_ns: b.pts_ns }
+}
+
+/// Builds a planar block from a `RawAudio` plus timing metadata, validating
+/// finite samples and interleaved length.
+pub fn sim_audio_block_from_raw(
+    raw: freemix.types.RawAudio,
+    start_sample: u64,
+    end_sample: u64,
+    flags: SimMediaFlags,
+    source_id: u64,
+    frame_index: u64,
+) -> SimAudioBlock fails { SimError } {
+    if raw.channels == 0u64 || raw.channels > SIM_MAX_CHANNELS {
+        fail SimError.InvalidChannels { channels: raw.channels }
+    }
+    if raw.sample_rate == 0u64 || raw.sample_rate > SIM_MAX_SAMPLE_RATE_HZ {
+        fail SimError.InvalidSampleRate { rate: raw.sample_rate }
+    }
+    if raw.samples.len() % raw.channels != 0u64 {
+        fail SimError.SampleCountMismatch { expected: raw.channels, actual: raw.samples.len() }
+    }
+    let count = raw.samples.len() / raw.channels
+    let i: u64 = 0
+    while i < raw.samples.len() {
+        if !std.f32.is_finite(raw.samples[i]) {
+            fail SimError.NonFiniteSample { channel: i % raw.channels, index: i / raw.channels }
+        }
+        i += 1u64
+    }
+    let planes = sim_deinterleave(raw.samples.view_of(), raw.channels)?
+    SimAudioBlock.new(move planes, raw.sample_rate, start_sample, end_sample, raw.pts_ns, flags, source_id, frame_index)?
+}
+
+pub fn sim_raw_audio_digest(raw: freemix.types.RawAudio) -> u64 {
+    let h = sim_fnv_mix_u64(SIM_FNV_OFFSET, raw.channels)
+    let h = sim_fnv_mix_u64(h, raw.sample_rate)
+    let h = sim_fnv_mix_u64(h, raw.pts_ns.to_u64())
+    let hh = h
+    let i: u64 = 0
+    while i < raw.samples.len() {
+        hh = sim_fnv_mix_u64(hh, raw.samples[i].to_bits().to_u64())
+        i += 1u64
+    }
+    hh
+}
+
+/// Multi-channel mixing counters. `clipped_samples` counts samples whose
+/// pre-clip sum left [-1, 1]; `peak_abs` is the largest absolute pre-clip
+/// magnitude encountered.
+@derive(Copy, Show)
+pub struct SimMixStats {
+    pub samples_mixed: u64
+    pub clipped_samples: u64
+    pub peak_abs: f32
+}
+
+fn clip_sample(value: f32) -> (f32, bool) {
+    if value > 1.0f32 {
+        (1.0f32, true)
+    } else if value < -1.0f32 {
+        (-1.0f32, true)
+    } else {
+        (value, false)
+    }
+}
+
+fn f32_abs(v: f32) -> f32 {
+    if v < 0.0f32 { -v } else { v }
+}
+
+/// Adds `source * gain` into `target` sample by sample, clipping the sum to
+/// [-1, 1]. Iterates the shorter of the two slices.
+pub fn sim_mix_plane_into_clipped(mut target: [f32], source: [f32], gain: f32) -> SimMixStats {
+    let count = std.num.min<u64>(target.len(), source.len())
+    let clipped: u64 = 0u64
+    let peak: f32 = 0.0f32
+    let i: u64 = 0
+    while i < count {
+        let raw = target[i] + source[i] * gain
+        let abs = f32_abs(raw)
+        if abs > peak { peak = abs }
+        let (clamped, did_clip) = clip_sample(raw)
+        if did_clip { clipped += 1u64 }
+        target[i] = clamped
+        i += 1u64
+    }
+    SimMixStats { samples_mixed: count, clipped_samples: clipped, peak_abs: peak }
+}
+
+/// Scales one plane by `gain` in place and clips the result.
+pub fn sim_scale_plane_clipped(mut plane: [f32], gain: f32) -> SimMixStats {
+    let clipped: u64 = 0u64
+    let peak: f32 = 0.0f32
+    let i: u64 = 0
+    while i < plane.len() {
+        let raw = plane[i] * gain
+        let abs = f32_abs(raw)
+        if abs > peak { peak = abs }
+        let (clamped, did_clip) = clip_sample(raw)
+        if did_clip { clipped += 1u64 }
+        plane[i] = clamped
+        i += 1u64
+    }
+    SimMixStats { samples_mixed: plane.len(), clipped_samples: clipped, peak_abs: peak }
+}
+
+/// Mixes two planar blocks with a rational crossfade and per-channel gains,
+/// clipping each channel output to [-1, 1]. The result inherits the primary
+/// block's timing, sample span and metadata.
+pub fn sim_mix_audio_blocks(
+    primary: SimAudioBlock,
+    secondary: Option<SimAudioBlock>,
+    mix_numerator: u64,
+    mix_denominator: u64,
+    channel_gains: [f32],
+) -> SimAudioBlock fails { SimError } {
+    if mix_denominator == 0u64 || mix_numerator > mix_denominator {
+        fail SimError.InvalidMix { numerator: mix_numerator, denominator: mix_denominator }
+    }
+    let channels = primary.planes.len()
+    if channel_gains.len() != channels {
+        fail SimError.LayoutMismatch { expected: channels, actual: channel_gains.len() }
+    }
+    if secondary.is_none() && mix_numerator == 0u64 && mix_denominator == 1u64 {
+        let unity = true
+        for ch in 0..channels {
+            if channel_gains[ch] != 1.0f32 {
+                unity = false
+            }
+        }
+        if unity {
+            return primary.clone()
+        }
+    }
+    let samples = SimAudioBlock.sample_count(primary)
+    let out_planes: Vec<Vec<f32>> = Vec.with_capacity(channels)
+    let primary_weight = (mix_denominator - mix_numerator).to_f32() / mix_denominator.to_f32()
+    let secondary_weight = mix_numerator.to_f32() / mix_denominator.to_f32()
+    let ch: u64 = 0
+    while ch < channels {
+        let target: Vec<f32> = std.Vec.filled<f32>(samples, 0.0f32)
+        let gain = channel_gains[ch]
+        let tslice: [f32] = target.slice_mut(0u64, samples)
+        let _a = sim_mix_plane_into_clipped(mut tslice, primary.planes[ch].view_of(), primary_weight * gain)
+        let _b = match secondary {
+            .Some(sec) => {
+                if sec.planes.len() != channels {
+                    fail SimError.PlaneCountMismatch { expected: channels, actual: sec.planes.len() }
+                }
+                let sec_samples = SimAudioBlock.sample_count(sec)
+                if sec_samples != samples {
+                    fail SimError.SampleCountMismatch { expected: samples, actual: sec_samples }
+                }
+                sim_mix_plane_into_clipped(mut tslice, sec.planes[ch].view_of(), secondary_weight * gain)
+            }
+            .None => SimMixStats { samples_mixed: 0u64, clipped_samples: 0u64, peak_abs: 0.0f32 },
+        }
+        out_planes.push(move target)
+        ch += 1u64
+    }
+    SimAudioBlock.new(
+        move out_planes,
+        primary.sample_rate,
+        primary.start_sample,
+        primary.end_sample,
+        primary.pts_ns,
+        primary.flags,
+        primary.source_id,
+        primary.frame_index,
+    )?
+}
+
+/// Deterministic phase-continuous audio source: one sine tone per channel,
+/// sample allocation per frame interval, and the same fault schedule model as
+/// the video source. The generator always advances, including during faults,
+/// so recovered blocks stay sample-continuous.
+@derive(Eq, Show)
+pub enum SimAudioEvent {
+    Block(SimAudioBlock)
+    Underrun { source_id: u64, frame_index: u64, start_sample: u64, end_sample: u64, pts_ns: i64 }
+    Disconnected { source_id: u64, frame_index: u64, start_sample: u64, end_sample: u64, pts_ns: i64 }
+}
+
+pub fn SimAudioEvent.frame_index(e: SimAudioEvent) -> u64 {
+    match e {
+        .Block(b) => b.frame_index,
+        .Underrun { frame_index, .. } => frame_index,
+        .Disconnected { frame_index, .. } => frame_index,
+    }
+}
+
+pub fn SimAudioEvent.start_sample(e: SimAudioEvent) -> u64 {
+    match e {
+        .Block(b) => b.start_sample,
+        .Underrun { start_sample, .. } => start_sample,
+        .Disconnected { start_sample, .. } => start_sample,
+    }
+}
+
+pub fn SimAudioEvent.end_sample(e: SimAudioEvent) -> u64 {
+    match e {
+        .Block(b) => b.end_sample,
+        .Underrun { end_sample, .. } => end_sample,
+        .Disconnected { end_sample, .. } => end_sample,
+    }
+}
+
+pub struct SimAudioSource {
+    priv source_id: u64
+    priv rate: freemix.types.FrameRate
+    priv sample_rate: u64
+    priv tones: Vec<SimTone>
+    priv phases: Vec<f32>
+    priv allocator: SimSampleAllocator
+    priv faults: FaultSchedule
+    priv sequence: u64
+    priv sample_cursor: u64
+    priv recovering: bool
+}
+
+pub fn SimAudioSource.new(
+    source_id: u64,
+    rate: freemix.types.FrameRate,
+    sample_rate: u64,
+    tones: Vec<SimTone>,
+) -> SimAudioSource fails { SimError } {
+    if source_id == 0u64 {
+        fail SimError.InvalidSource { source: 0u64 }
+    }
+    let channels = tones.len()
+    if channels == 0u64 || channels > SIM_MAX_CHANNELS {
+        fail SimError.InvalidChannels { channels }
+    }
+    let allocator = SimSampleAllocator.new(sample_rate, rate)?
+    let phases: Vec<f32> = Vec.with_capacity(channels)
+    for ch in 0..channels {
+        if !sim_tone_valid(tones[ch], sample_rate) {
+            fail SimError.InvalidTone { channel: ch }
+        }
+        phases.push(tones[ch].phase_offset_radians)
+    }
+    SimAudioSource {
+        source_id,
+        rate,
+        sample_rate,
+        tones: tones.clone(),
+        phases,
+        allocator,
+        faults: FaultSchedule.empty(),
+        sequence: 0u64,
+        sample_cursor: 0u64,
+        recovering: false,
+    }
+}
+
+pub fn SimAudioSource.default(
+    source_id: u64,
+    rate: freemix.types.FrameRate,
+    sample_rate: u64,
+    channels: u64,
+) -> SimAudioSource fails { SimError } {
+    let tones = sim_default_tones(channels, source_id)
+    SimAudioSource.new(source_id, rate, sample_rate, tones)?
+}
+
+pub fn SimAudioSource.with_amplitude(
+    source_id: u64,
+    rate: freemix.types.FrameRate,
+    sample_rate: u64,
+    channels: u64,
+    amplitude: f32,
+) -> SimAudioSource fails { SimError } {
+    let tones: Vec<SimTone> = Vec.with_capacity(channels)
+    let base = sim_default_tones(channels, source_id)
+    for ch in 0..channels {
+        let t = base[ch]
+        tones.push(SimTone { frequency_hz: t.frequency_hz, amplitude, phase_offset_radians: t.phase_offset_radians })
+    }
+    SimAudioSource.new(source_id, rate, sample_rate, tones)?
+}
+
+pub fn SimAudioSource.with_faults(s: SimAudioSource, faults: FaultSchedule) -> SimAudioSource {
+    let out = s.clone()
+    out.faults = faults.clone()
+    out
+}
+
+pub fn SimAudioSource.source_id(s: SimAudioSource) -> u64 { s.source_id }
+pub fn SimAudioSource.rate(s: SimAudioSource) -> freemix.types.FrameRate { s.rate }
+pub fn SimAudioSource.sample_rate(s: SimAudioSource) -> u64 { s.sample_rate }
+pub fn SimAudioSource.channels(s: SimAudioSource) -> u64 { s.tones.len() }
+pub fn SimAudioSource.sequence(s: SimAudioSource) -> u64 { s.sequence }
+pub fn SimAudioSource.cumulative_samples(s: SimAudioSource) -> u64 { s.sample_cursor }
+pub fn SimAudioSource.faults(s: SimAudioSource) -> FaultSchedule { s.faults.clone() }
+pub fn SimAudioSource.is_recovering(s: SimAudioSource) -> bool { s.recovering }
+
+pub fn SimAudioSource.set_faults(mut s: SimAudioSource, faults: FaultSchedule) {
+    s.faults = faults.clone()
+}
+
+pub fn SimAudioSource.reset(mut s: SimAudioSource) {
+    s.sequence = 0u64
+    s.sample_cursor = 0u64
+    s.recovering = false
+    s.allocator.reset()
+    let ch: u64 = 0
+    while ch < s.phases.len() {
+        s.phases[ch] = s.tones[ch].phase_offset_radians
+        ch += 1u64
+    }
+}
+
+pub fn SimAudioSource.next_event(mut s: SimAudioSource) -> SimAudioEvent fails { SimError } {
+    let frame_index = s.sequence
+    if frame_index == std.u64.MAX {
+        fail SimError.TimelineOverflow
+    }
+    let samples = s.allocator.next_samples()
+    let start_sample = s.sample_cursor
+    if start_sample > std.u64.MAX - samples {
+        fail SimError.TimelineOverflow
+    }
+    let end_sample = start_sample + samples
+    let pts = sim_audio_pts_ns(s.sample_rate, start_sample)
+    let active = s.faults.active(s.source_id, frame_index)
+    let channels = s.tones.len()
+    let planes: Vec<Vec<f32>> = Vec.with_capacity(channels)
+    let ch: u64 = 0
+    while ch < channels {
+        let tone = s.tones[ch]
+        let phase = s.phases[ch]
+        let increment = std.f32.TAU * tone.frequency_hz / s.sample_rate.to_f32()
+        if tone.amplitude == 0.0f32 {
+            // Silent diagnostic tone: skip the per-sample sine kernel entirely.
+            let plane: Vec<f32> = std.Vec.filled<f32>(samples, 0.0f32)
+            let advanced = phase + increment * samples.to_f32()
+            s.phases[ch] = std.f32.rem_euclid(advanced, std.f32.TAU)
+            planes.push(move plane)
+        } else {
+            let plane: Vec<f32> = Vec.with_capacity(samples)
+            let i: u64 = 0
+            let current = phase
+            while i < samples {
+                let value = std.f32.sin(current) * tone.amplitude
+                plane.push(value)
+                current = std.f32.rem_euclid(current + increment, std.f32.TAU)
+                i += 1u64
+            }
+            s.phases[ch] = current
+            planes.push(move plane)
+        }
+        ch += 1u64
+    }
+    let base_flags = if s.recovering { SimMediaFlags.DISCONTINUITY } else { SimMediaFlags.NONE }
+    s.sequence = frame_index + 1u64
+    s.sample_cursor = end_sample
+    if active.disconnected() {
+        s.recovering = true
+        return SimAudioEvent.Disconnected { source_id: s.source_id, frame_index, start_sample, end_sample, pts_ns: pts }
+    }
+    if active.audio_underrun() {
+        s.recovering = true
+        return SimAudioEvent.Underrun { source_id: s.source_id, frame_index, start_sample, end_sample, pts_ns: pts }
+    }
+    let block = SimAudioBlock.new(
+        move planes,
+        s.sample_rate,
+        start_sample,
+        end_sample,
+        pts,
+        base_flags,
+        s.source_id,
+        frame_index,
+    )?
+    s.recovering = false
+    SimAudioEvent.Block(block)
+}
+
+/// Simulated audio device clock tracking nominal vs actual sample rates.
+/// Each video interval requests `nominal` samples and the hardware clock
+/// produces `actual`; the difference accumulates in a signed buffer. When
+/// `|buffer| >= resync_threshold_samples`, the buffer is recalibrated (dropping
+/// surplus or inserting silence) and a resync is counted.
+@derive(Copy, Eq, Show)
+pub struct SimClockStats {
+    pub frames: u64
+    pub nominal_samples: u64
+    pub actual_samples: u64
+    pub drift_samples: i64
+    pub drift_ppm: i64
+    pub resyncs: u64
+    pub dropped_samples: u64
+    pub inserted_samples: u64
+    pub buffer_samples: i64
+    pub min_buffer_samples: i64
+    pub max_buffer_samples: i64
+    pub max_abs_buffer: i64
+}
+
+pub struct SimAudioClock {
+    priv nominal_hz: u64
+    priv actual_hz: u64
+    priv threshold: u64
+    priv nominal_alloc: SimSampleAllocator
+    priv actual_alloc: SimSampleAllocator
+    priv nominal_total: u64
+    priv actual_total: u64
+    priv buffer: i64
+    priv resyncs: u64
+    priv dropped: u64
+    priv inserted: u64
+    priv min_buffer: i64
+    priv max_buffer: i64
+    priv max_abs: i64
+}
+
+pub fn SimAudioClock.new(
+    nominal_hz: u64,
+    actual_hz: u64,
+    rate: freemix.types.FrameRate,
+    resync_threshold_samples: u64,
+) -> SimAudioClock fails { SimError } {
+    let actual = if actual_hz == 0u64 { nominal_hz } else { actual_hz }
+    let nominal_alloc = SimSampleAllocator.new(nominal_hz, rate)?
+    let actual_alloc = SimSampleAllocator.new(actual, rate)?
+    SimAudioClock {
+        nominal_hz,
+        actual_hz: actual,
+        threshold: resync_threshold_samples,
+        nominal_alloc,
+        actual_alloc,
+        nominal_total: 0u64,
+        actual_total: 0u64,
+        buffer: 0i64,
+        resyncs: 0u64,
+        dropped: 0u64,
+        inserted: 0u64,
+        min_buffer: 0i64,
+        max_buffer: 0i64,
+        max_abs: 0i64,
+    }
+}
+
+pub fn SimAudioClock.nominal_hz(c: SimAudioClock) -> u64 { c.nominal_hz }
+pub fn SimAudioClock.actual_hz(c: SimAudioClock) -> u64 { c.actual_hz }
+pub fn SimAudioClock.threshold(c: SimAudioClock) -> u64 { c.threshold }
+
+fn abs_i64(v: i64) -> i64 {
+    if v < 0i64 { 0i64 - v } else { v }
+}
+
+pub fn SimAudioClock.stats(c: SimAudioClock) -> SimClockStats {
+    let drift = c.actual_total.to_i64() - c.nominal_total.to_i64()
+    let ppm = if c.nominal_total == 0u64 {
+        0i64
+    } else {
+        (drift * 1_000_000i64) / c.nominal_total.to_i64()
+    }
+    SimClockStats {
+        frames: c.nominal_alloc.allocated_frames(),
+        nominal_samples: c.nominal_total,
+        actual_samples: c.actual_total,
+        drift_samples: drift,
+        drift_ppm: ppm,
+        resyncs: c.resyncs,
+        dropped_samples: c.dropped,
+        inserted_samples: c.inserted,
+        buffer_samples: c.buffer,
+        min_buffer_samples: c.min_buffer,
+        max_buffer_samples: c.max_buffer,
+        max_abs_buffer: c.max_abs,
+    }
+}
+
+pub fn SimAudioClock.step(mut c: SimAudioClock) -> SimClockStats {
+    let nominal = c.nominal_alloc.next_samples()
+    let actual = c.actual_alloc.next_samples()
+    c.nominal_total += nominal
+    c.actual_total += actual
+    let delta = actual.to_i64() - nominal.to_i64()
+    let next = c.buffer + delta
+    if next < c.min_buffer { c.min_buffer = next }
+    if next > c.max_buffer { c.max_buffer = next }
+    let mag = abs_i64(next)
+    if mag > c.max_abs { c.max_abs = mag }
+    if c.threshold > 0u64 && mag >= c.threshold.to_i64() {
+        if next > 0i64 {
+            c.dropped += next.to_u64()
+        } else if next < 0i64 {
+            c.inserted += (0i64 - next).to_u64()
+        }
+        c.resyncs += 1u64
+        c.buffer = 0i64
+    } else {
+        c.buffer = next
+    }
+    SimAudioClock.stats(c)
+}
+
+pub fn SimAudioClock.reset(mut c: SimAudioClock) {
+    c.nominal_alloc.reset()
+    c.actual_alloc.reset()
+    c.nominal_total = 0u64
+    c.actual_total = 0u64
+    c.buffer = 0i64
+    c.resyncs = 0u64
+    c.dropped = 0u64
+    c.inserted = 0u64
+    c.min_buffer = 0i64
+    c.max_buffer = 0i64
+    c.max_abs = 0i64
+}

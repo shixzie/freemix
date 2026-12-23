@@ -1,0 +1,347 @@
+namespace freemix.api
+
+priv fn gw_empty_request() -> GatewayRequest {
+    GatewayRequest { method: "MISSING".clone(), path: "".clone(), query: .None, headers: [] }
+}
+
+priv fn gw(head: str) -> GatewayRequest {
+    match parse_gateway_request(head) {
+        .Some(request) => request,
+        .None => gw_empty_request(),
+    }
+}
+
+priv fn gw_origin(origin: str) -> GatewayRequest {
+    gw("POST /v1/pair HTTP/1.1\r\nHost: 192.168.1.20:8443\r\nOrigin: ${origin}\r\n\r\n")
+}
+
+priv fn gw_header_is(request: GatewayRequest, name: str, expected: str) -> bool {
+    gateway_header(request, name) == Option<str>.Some(expected.clone())
+}
+
+test "gateway request heads parse strictly" {
+    let parsed = gw("GET /tally?input=1 HTTP/1.1\r\nHost: 10.0.0.2:4000\r\nX: y\r\n\r\n")
+    assert parsed.method == "GET"
+    assert parsed.path == "/tally"
+    assert gw_header_is(parsed, "host", "10.0.0.2:4000")
+    assert gateway_header(parsed, "x") == Option<str>.Some("y")
+    assert gateway_has_header(parsed, "host") && !gateway_has_header(parsed, "missing")
+    assert parsed.query == .Some("input=1")
+    for head in [
+        "GET /tally HTTP/2\r\n\r\n",
+        "GET tally HTTP/1.1\r\n\r\n",
+        "get /tally HTTP/1.1\r\n\r\n",
+        "GET /tally HTTP/1.1 x\r\n\r\n",
+        "GET /tally HTTP/1.1\r\nBad Header: x\r\n\r\n",
+    ] {
+        assert parse_gateway_request(head) is .None
+    }
+    let query = gw("GET /v1/assets/image?uri=asset%3A%2F%2Fa%20b.png&x=1&x=2 HTTP/1.1\r\nHost: a\r\n\r\n")
+    assert query.path == "/v1/assets/image"
+    assert gateway_query_param(query, "uri") == .Some("asset://a b.png")
+    assert gateway_query_param(query, "x") == .None
+    assert gateway_query_param(query, "missing") == .None
+    let twice = gw("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
+    assert gateway_header(twice, "host") == .None
+    let upgrade = gw("GET /v1/control HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+    assert gateway_is_upgrade(upgrade)
+    assert gateway_content_length(gw("POST /v1/pair HTTP/1.1\r\nHost: a\r\nContent-Length: 12\r\n\r\n")) == .Some(12)
+    assert gateway_content_length(gw("POST /v1/pair HTTP/1.1\r\nHost: a\r\n\r\n")) is .None
+}
+
+test "gateway serves only addresses localhost and configured names" {
+    let extra = ["studio.local"].to_vec()
+    for host in [
+        "127.0.0.1:4000",
+        "192.168.1.20:8443",
+        "[::1]:4000",
+        "[fe80::1]",
+        "localhost:4000",
+        "LOCALHOST",
+        "studio.local:8443",
+        "Studio.Local.",
+    ] {
+        assert allowed_host(host, extra)
+    }
+    for host in [
+        "evil.example",
+        "evil.example:4000",
+        "127.0.0.1.nip.io:4000",
+        "localhost.evil.example",
+        "studio.local.evil.example",
+        "a b",
+        "",
+        "::1",
+        "[::1]x",
+        "127.0.0.1:port",
+    ] {
+        assert !allowed_host(host, extra)
+    }
+    assert sanitized_host("evil; script-src *") is .None
+    let evil = gw("GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+    match gateway_host_refusal(evil, extra.clone()) {
+        .Some((status, reason)) => assert status == 421u16 && reason == "Misdirected Request",
+        .None => assert false,
+    }
+    let local = gw("GET / HTTP/1.1\r\nHost: localhost:4000\r\n\r\n")
+    assert gateway_host_refusal(local, extra) is .None
+}
+
+test "gateway origins must match the scheme and host" {
+    assert same_origin(gw_origin("https://192.168.1.20:8443"), true, true)
+    assert !same_origin(gw_origin("http://192.168.1.20:8443"), true, true)
+    assert !same_origin(gw_origin("https://evil.example"), true, true)
+    assert !same_origin(gw_origin("null"), true, true)
+    let bare = gw("POST /v1/pair HTTP/1.1\r\nHost: 192.168.1.20:8443\r\n\r\n")
+    assert !same_origin(bare, true, true)
+    assert same_origin(bare, true, false)
+}
+
+test "gateway forms and JSON values are escaped" {
+    assert form_field("code=042137&name=Cam%C3%A1ra+2", "name") == .Some("Camára 2")
+    assert form_field("code=1", "name") is .None
+    assert form_field("name=%zz", "name") is .None
+    assert gateway_json_string("a\"<b>\n") == "\"a\\\"\\u003cb>\\u000a\""
+    let json = gateway_json_response("200 OK", "{\"error\":\"bad\"}", "")
+    assert std.text.starts_with(json, "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n")
+    assert std.text.contains(json, "Content-Length: 15\r\n")
+    assert std.text.contains(json, "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n")
+    assert std.text.contains(json, "Cross-Origin-Resource-Policy: same-origin\r\nConnection: close\r\n\r\n")
+    assert std.text.ends_with(json, "{\"error\":\"bad\"}")
+    let empty = gateway_empty_response("404 Not Found", "Allow: GET\r\n")
+    assert std.text.starts_with(empty, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n")
+    assert std.text.ends_with(empty, "Allow: GET\r\nConnection: close\r\n\r\n")
+}
+
+test "gateway HSTS pins only DNS names other than localhost" {
+    for (host, name) in [
+        ("freemix-studio.local:8443", "freemix-studio.local"),
+        ("Studio.Example.Lan.", "studio.example.lan"),
+    ] {
+        assert strict_transport_host(host) == Option<str>.Some(name.clone())
+    }
+    for host in [
+        "192.168.1.20:8443",
+        "[fd00::20]:8443",
+        "127.0.0.1",
+        "localhost:8443",
+        "app.localhost",
+        "a b",
+        "",
+    ] {
+        assert strict_transport_host(host) is .None
+    }
+    assert !std.text.contains(STRICT_TRANSPORT, "includeSubDomains")
+    assert !std.text.contains(STRICT_TRANSPORT, "preload")
+    let headed = gateway_with_header(gateway_empty_response("404 Not Found", ""), STRICT_TRANSPORT)
+    assert std.text.starts_with(headed, "HTTP/1.1 404 Not Found\r\n${STRICT_TRANSPORT}")
+    assert std.text.ends_with(headed, "Connection: close\r\n\r\n")
+}
+
+test "gateway pages keep exact paths links and security headers" {
+    let plain = gateway_index_page(false)
+    for path in ["/operator", "/tally", "/titles"] {
+        assert std.text.contains(plain, "href=\"${path}\"")
+    }
+    assert !std.text.contains(plain, "freemix-ca.crt")
+    let with_ca = gateway_index_page(true)
+    assert std.text.contains(with_ca, "href=\"/freemix-ca.crt\" download")
+    assert !std.text.contains(with_ca, "<script")
+    let ca = gateway_ca_response("DER", true)
+    assert std.text.starts_with(ca, "HTTP/1.1 200 OK\r\n")
+    assert std.text.contains(ca, "Content-Type: application/x-x509-ca-cert\r\n")
+    assert std.text.contains(ca, "Content-Length: 3\r\n")
+    assert std.text.ends_with(ca, "\r\n\r\nDER")
+    assert std.text.ends_with(gateway_ca_response("DER", false), "\r\n\r\n")
+    assert gateway_page_for("/tally") == Option<GatewayPageKind>.Some(GatewayPageKind.Tally)
+    assert gateway_page_for("/operator") == Option<GatewayPageKind>.Some(GatewayPageKind.Operator)
+    assert gateway_page_for("/titles") == Option<GatewayPageKind>.Some(GatewayPageKind.Titles)
+    for path in [
+        "/titles/",
+        "/titles/1",
+        "/v1/control",
+        "/tally/",
+        "/tallyx",
+        "/operator/",
+        "/operator/transition",
+        "/",
+    ] {
+        assert gateway_page_for(path) is .None
+    }
+    let tally = gateway_page_body(GatewayPageKind.Tally)
+    let response = gateway_page_response(Option<str>.Some("127.0.0.1:4000"), false, tally, false)
+    assert std.text.ends_with(response, "\r\n\r\n")
+    assert std.text.contains(response, "Content-Length: ${tally.len()}\r\n")
+    assert std.text.contains(response, "connect-src 'self' ws://127.0.0.1:4000;")
+    assert std.text.contains(response, "X-Frame-Options: DENY\r\n")
+    assert std.text.contains(response, "Referrer-Policy: no-referrer\r\n")
+    let operator = gateway_page_body(GatewayPageKind.Operator)
+    let tls = gateway_page_response(Option<str>.Some("192.168.1.20:8443"), true, operator, true)
+    assert std.text.contains(tls, "connect-src 'self' wss://192.168.1.20:8443;")
+    assert std.text.ends_with(tls, operator)
+    let hostile = gateway_page_response(Option<str>.Some("a b"), false, operator, true)
+    assert std.text.contains(hostile, "connect-src 'self'; base-uri")
+}
+
+test "gateway endpoint table matches methods and pairing preflight" {
+    assert gateway_endpoint_for("/", false) == Option<GatewayEndpoint>.Some(GatewayEndpoint.Index)
+    assert gateway_endpoint_for("/freemix-ca.crt", false) == Option<GatewayEndpoint>.Some(GatewayEndpoint.CaCert)
+    assert gateway_endpoint_for("/tally", false) == Option<GatewayEndpoint>.Some(GatewayEndpoint.Page(GatewayPageKind.Tally))
+    assert gateway_endpoint_for("/v1/pair", false) == Option<GatewayEndpoint>.Some(GatewayEndpoint.Pair)
+    assert gateway_endpoint_for("/v1/whoami", false) == Option<GatewayEndpoint>.Some(GatewayEndpoint.WhoAmI)
+    assert gateway_endpoint_for("/v1/assets/images", false) == Option<GatewayEndpoint>.Some(GatewayEndpoint.AssetsImages)
+    assert gateway_endpoint_for("/v1/assets/image", false) == Option<GatewayEndpoint>.Some(GatewayEndpoint.AssetImage)
+    assert gateway_endpoint_for("/v1/control", false) == Option<GatewayEndpoint>.Some(GatewayEndpoint.ControlUpgrade)
+    assert gateway_endpoint_for("/missing", false) is .None
+    assert gateway_endpoint_allows(GatewayEndpoint.Pair, "POST")
+    assert !gateway_endpoint_allows(GatewayEndpoint.Pair, "GET")
+    assert gateway_endpoint_allows(GatewayEndpoint.AssetsImages, "POST")
+    assert gateway_endpoint_allows(GatewayEndpoint.AssetImage, "HEAD")
+    assert !gateway_endpoint_allows(GatewayEndpoint.WhoAmI, "POST")
+    assert gateway_pair_refusal(gw("POST /v1/pair HTTP/1.1\r\nHost: 192.168.1.20:8443\r\nOrigin: https://192.168.1.20:8443\r\nContent-Length: 10\r\n\r\n"), true) is .None
+    assert gateway_pair_refusal(gw("POST /v1/pair HTTP/1.1\r\nHost: 192.168.1.20:8443\r\nContent-Length: 10\r\n\r\n"), true) == Option<u16>.Some(403u16)
+    assert gateway_pair_refusal(gw("GET /v1/pair HTTP/1.1\r\nHost: 192.168.1.20:8443\r\nContent-Length: 0\r\n\r\n"), true) == Option<u16>.Some(405u16)
+    assert gateway_pair_refusal(gw("POST /v1/pair HTTP/1.1\r\nHost: 192.168.1.20:8443\r\nOrigin: https://192.168.1.20:8443\r\n\r\n"), true) == Option<u16>.Some(400u16)
+    assert gateway_pair_refusal(gw("POST /v1/pair HTTP/1.1\r\nHost: 192.168.1.20:8443\r\nOrigin: https://192.168.1.20:8443\r\nContent-Length: 1025\r\n\r\n"), true) == Option<u16>.Some(413u16)
+    assert gateway_pair_refusal(gw("POST /v1/pair HTTP/1.1\r\nHost: 192.168.1.20:8443\r\nOrigin: https://evil.example\r\nContent-Length: 10\r\n\r\n"), true) == Option<u16>.Some(403u16)
+    assert gateway_pair_code_valid("042137")
+    assert gateway_pair_code_valid("abc-DEF_123")
+    assert !gateway_pair_code_valid("")
+    assert !gateway_pair_code_valid("abc def")
+    assert gateway_presented_token(
+        gw("GET /v1/control HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer secret\r\n\r\n"),
+        [],
+    ) == Option<str>.Some("secret")
+    assert gateway_presented_token(
+        gw("GET /v1/control HTTP/1.1\r\nHost: a\r\n\r\n"),
+        ["freemix.control.v1".clone(), "freemix.bearer.abc".clone()].to_vec(),
+    ) == Option<str>.Some("abc")
+    assert gateway_presented_token(
+        gw("GET /v1/control HTTP/1.1\r\nHost: a\r\n\r\n"),
+        ["freemix.bearer.a".clone(), "freemix.bearer.b".clone()].to_vec(),
+    ) is .None
+}
+
+priv fn cert_fixture() -> CertLeafNames {
+    CertLeafNames {
+        dns_names: ["studio.lan".clone(), "*.show.lan".clone()].to_vec(),
+        addresses: ["192.168.1.20".clone()].to_vec(),
+        not_before_ms: 1_000u64,
+        not_after_ms: 10_000u64,
+    }
+}
+
+test "certificate metadata helpers match host window and problem rules" {
+    let leaf = cert_fixture()
+    assert cert_host_covers(leaf, "studio.lan")
+    assert cert_host_covers(leaf, "STUDIO.lan.")
+    assert cert_host_covers(leaf, "cam.show.lan")
+    assert !cert_host_covers(leaf, "a.cam.show.lan")
+    assert !cert_host_covers(leaf, "show.lan")
+    assert cert_host_covers(leaf, "192.168.1.20")
+    assert cert_host_covers(leaf, "[192.168.1.20]")
+    assert !cert_host_covers(leaf, "192.168.1.21")
+    assert cert_window_status(leaf, 5_000u64) == CertWindowStatus.Valid
+    assert cert_window_status(leaf, 500u64) == CertWindowStatus.NotYetValid
+    assert cert_window_status(leaf, 10_000u64) == CertWindowStatus.Expired
+    assert cert_expiring(leaf, 9_000u64, 2_000u64)
+    assert !cert_expiring(leaf, 9_000u64, 500u64)
+    assert cert_problem_for(leaf, Option<str>.Some("studio.lan"), 5_000u64, 1_000u64) is .None
+    assert cert_problem_for(leaf, Option<str>.Some("other.lan"), 5_000u64, 1_000u64) == Option<freemix.protocol.WebCertProblem>.Some(freemix.protocol.WebCertProblem.HostMismatch)
+    assert cert_problem_for(leaf, .None, 12_000u64, 1_000u64) == Option<freemix.protocol.WebCertProblem>.Some(freemix.protocol.WebCertProblem.ReloadFailed)
+    assert cert_problem_for(leaf, .None, 9_500u64, 1_000u64) == Option<freemix.protocol.WebCertProblem>.Some(freemix.protocol.WebCertProblem.Expiring)
+    let pairs = "AB:".repeat(31)
+    let fingerprint = "${pairs}AB"
+    assert cert_fingerprint_valid(fingerprint)
+    assert !cert_fingerprint_valid("ab:${"AB:".repeat(30)}AB")
+    assert !cert_fingerprint_valid("short")
+    let metadata = cert_metadata_for(
+        leaf,
+        freemix.protocol.WebTrust.LocalCa,
+        Option<str>.Some(fingerprint.clone()),
+        Option<str>.Some(fingerprint.clone()),
+        Option<str>.Some("studio.lan"),
+        5_000u64,
+    )
+    assert metadata.tls && !metadata.simulated
+    assert metadata.cert_not_after_ms == Option<u64>.Some(10_000u64)
+    assert metadata.hosts.len() == 3u64
+    assert metadata.cert_problem == Option<freemix.protocol.WebCertProblem>.Some(freemix.protocol.WebCertProblem.Expiring)
+}
+
+test "TLS metadata simulated layer exposes placeholders only" {
+    provide { TlsMetadata.Sim } {
+        let status = TlsMetadata.status()
+        assert status.simulated
+        assert !status.tls
+        assert status.trust == freemix.protocol.WebTrust.Plain
+        assert status.fingerprint is .None && status.ca_fingerprint is .None
+        assert status.cert_not_after_ms is .None && status.cert_problem is .None
+        assert status.hosts.len() == 0u64
+    }
+}
+
+test "vMix raw HTTP head router handles methods limits and exact responses" {
+    let state = VmixCompatState.new(
+        "29.0.0.1",
+        [VmixCompatInput.new(api_id(1), "One", "Input")].to_vec(),
+        api_id(1),
+        api_id(1),
+    )?
+    let cut = route_vmix_http_head("GET /?Function=Cut HTTP/1.1\r\nHost: x\r\n\r\n", state)
+    match cut {
+        .Execute(translation) => assert translation == VmixTranslation.Protocol(freemix.protocol.CommandPayload.Cut),
+        _ => assert false,
+    }
+    let post = route_vmix_http_head("POST / HTTP/1.1\r\nHost: x\r\n\r\n", state)
+    match post {
+        .Reply { response } => {
+            assert response.status == 405u16
+            assert response.body == "Error: only GET is supported"
+            assert std.text.starts_with(response.raw(), "HTTP/1.1 405 Method Not Allowed\r\n")
+            assert std.text.ends_with(response.raw(), "Connection: close\r\n\r\nError: only GET is supported")
+        }
+        _ => assert false,
+    }
+    let xml_decision = route_vmix_http_head("GET / HTTP/1.1\r\n\r\n", state)
+    match xml_decision {
+        .XmlState => {
+            let response = render_vmix_http_decision(xml_decision, state, .None)
+            assert response.status == 200u16
+            assert response.content_type == "text/xml; charset=utf-8"
+            assert std.text.contains(response.body, "<vmix><version>29.0.0.1</version>")
+        }
+        _ => assert false,
+    }
+    match route_vmix_http_head("GET / HTTP/1.1 extra\r\n\r\n", state) {
+        .Reply { response } => assert response.status == 400u16 && response.body == "Error: malformed request",
+        _ => assert false,
+    }
+    let huge = "GET / HTTP/1.1\r\nX: ${"a".repeat(MAX_HTTP_REQUEST_BYTES)}\r\n\r\n"
+    match route_vmix_http_head(huge, state) {
+        .Reply { response } => assert response.status == 413u16 && response.body == "Error: request too large",
+        _ => assert false,
+    }
+    match route_vmix_http_head("GET /?Function=PreviewInput&Input=%GG HTTP/1.1\r\n\r\n", state) {
+        .Reply { response } => {
+            assert response.status == 200u16
+            assert response.body == "Error: invalid percent encoding"
+        }
+        _ => assert false,
+    }
+    match route_vmix_http_head("GET /?Function=Cut HTTP/1.1\r\n\r\n", state) {
+        .Execute(translation) => {
+            let response = render_vmix_http_decision(VmixHttpDecision.Execute(translation), state, .None)
+            assert response.status == 200u16 && response.body == "OK"
+            assert response.content_type == "text/plain; charset=utf-8"
+        }
+        _ => assert false,
+    }
+    let err = render_vmix_http_decision(
+        VmixHttpDecision.Execute(VmixTranslation.Protocol(freemix.protocol.CommandPayload.Cut)),
+        state,
+        Option<str>.Some("line\r\nbreak".clone()),
+    )
+    assert err.body == "Error: line  break"
+    assert route_vmix_http("POST", "/api", state) is .Reply { .. }
+}

@@ -1,0 +1,154 @@
+/// Built-in In/Out animation presets.
+namespace freemix.animation
+
+/// A built-in entrance/exit animation.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum AnimationPreset {
+    Fade
+    SlideFromLeft
+    SlideFromRight
+    SlideFromTop
+    SlideFromBottom
+    Pop
+    Wipe
+    Drop
+}
+
+/// The target's static placement and the canvas, used to compute off-canvas distances.
+@derive(Copy, Eq, Show)
+pub struct PresetGeometry {
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    pub canvas_width: u32
+    pub canvas_height: u32
+}
+
+pub const AnimationPreset.ALL: [AnimationPreset; 8] = [
+    AnimationPreset.Fade,
+    AnimationPreset.SlideFromLeft,
+    AnimationPreset.SlideFromRight,
+    AnimationPreset.SlideFromTop,
+    AnimationPreset.SlideFromBottom,
+    AnimationPreset.Pop,
+    AnimationPreset.Wipe,
+    AnimationPreset.Drop,
+]
+
+pub fn AnimationPreset.id(p: AnimationPreset) -> str {
+    match p {
+        .Fade => "fade"
+        .SlideFromLeft => "slide-from-left"
+        .SlideFromRight => "slide-from-right"
+        .SlideFromTop => "slide-from-top"
+        .SlideFromBottom => "slide-from-bottom"
+        .Pop => "pop"
+        .Wipe => "wipe"
+        .Drop => "drop"
+    }
+}
+
+pub fn AnimationPreset.from_id(id: str) -> Option<AnimationPreset> {
+    for i in 0..8u64 {
+        let p = AnimationPreset.ALL[i]
+        if p.id() == id { return Option.Some(p) }
+    }
+    Option.None
+}
+
+/// The tracks this preset animates for `phase` over `duration` frames.
+pub fn AnimationPreset.keys(
+    p: AnimationPreset,
+    phase: Phase,
+    duration: u32,
+    geometry: PresetGeometry,
+) -> Vec<(Property, Vec<Keyframe<Value>>)> {
+    let x = geometry.x.to_i64()
+    let y = geometry.y.to_i64()
+    let width = geometry.width.to_i64()
+    let height = geometry.height.to_i64()
+    let off_left = -(x + width)
+    let off_right = geometry.canvas_width.to_i64() - x
+    let off_top = -(y + height)
+    let off_bottom = geometry.canvas_height.to_i64() - y
+    let property_values: Vec<(Property, i64, i64)> = Vec.new()
+    let in_easing: Easing = match p {
+        .Fade => Easing.Linear
+        .SlideFromLeft | .SlideFromRight | .SlideFromTop | .SlideFromBottom => Easing.CubicOut
+        .Pop => Easing.BackOut
+        .Wipe => Easing.CubicInOut
+        .Drop => Easing.BounceOut
+    }
+    let out_easing: Easing = match p {
+        .Fade => Easing.Linear
+        .SlideFromLeft | .SlideFromRight | .SlideFromTop | .SlideFromBottom => Easing.CubicIn
+        .Pop => Easing.BackIn
+        .Wipe => Easing.CubicInOut
+        .Drop => Easing.QuadIn
+    }
+    match p {
+        .Fade => property_values.push((Property.Opacity, 0, OPACITY_IDENTITY))
+        .SlideFromLeft => property_values.push((Property.PositionX, off_left, 0))
+        .SlideFromRight => property_values.push((Property.PositionX, off_right, 0))
+        .SlideFromTop => property_values.push((Property.PositionY, off_top, 0))
+        .SlideFromBottom => property_values.push((Property.PositionY, off_bottom, 0))
+        .Pop => {
+            property_values.push((Property.ScaleX, 0, SCALE_IDENTITY_BP))
+            property_values.push((Property.ScaleY, 0, SCALE_IDENTITY_BP))
+        }
+        .Wipe => property_values.push((Property.CropRight, width, 0))
+        .Drop => property_values.push((Property.PositionY, off_top, 0))
+    }
+    let out: Vec<(Property, Vec<Keyframe<Value>>)> = []
+    for i in 0..property_values.len() {
+        let (property, effect, identity) = property_values[i]
+        let exit = if p is .Drop { off_bottom } else { effect }
+        let triple = match phase {
+            .In => (effect, identity, in_easing)
+            .Out => (identity, exit, out_easing)
+        }
+        let keys: Vec<Keyframe<Value>> = []
+        let end = Keyframe.new(duration, Value.Scalar(clamp_prop(property, triple.1)), Easing.Linear)
+        if duration == 0 {
+            keys.push(end)
+        } else {
+            keys.push(Keyframe.new(0, Value.Scalar(clamp_prop(property, triple.0)), triple.2))
+            keys.push(end)
+        }
+        out.push((property, keys))
+    }
+    out
+}
+
+priv fn clamp_prop(property: Property, value: i64) -> i64 {
+    match property.range() {
+        .Some(range) => {
+            if value < range.0 { range.0 }
+            else if value > range.1 { range.1 }
+            else { value }
+        }
+        .None => value
+    }
+}
+
+/// Replaces `target`'s tracks for the preset's properties in `phase`, atomically.
+pub fn Clip.apply_preset<T: Copy + Ord>(
+    mut c: Clip<T>,
+    target: T,
+    phase: Phase,
+    preset: AnimationPreset,
+    duration: u32,
+    geometry: PresetGeometry,
+) -> () fails { ClipError } {
+    let tracks = preset.keys(phase, duration, geometry)
+    let next = clip_copy(c)
+    for i in 0..tracks.len() {
+        let property = tracks[i].0
+        let key = TrackKey.new(target, phase, property)
+        next.put_track(Track.new(key, copy_keys_value(tracks[i].1)))
+    }
+    next.validate()?
+    clip_commit(mut c, move next)
+    ()
+}

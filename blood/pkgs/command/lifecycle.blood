@@ -1,0 +1,278 @@
+namespace freemix.command
+
+/// What happened to work that could not be realized.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Draw)
+pub enum FailureDisposition {
+    RolledBack,
+    RetainedForRetry,
+    FallbackRealized,
+}
+
+/// Phase of one accepted revision's runtime realization.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Draw)
+pub enum LifecyclePhase {
+    Accepted,
+    Preparing,
+    Scheduled,
+    Realized,
+    Failed,
+    Superseded,
+}
+
+/// Terminal phases never transition again.
+pub fn LifecyclePhase.is_terminal(phase: LifecyclePhase) -> bool {
+    match phase {
+        .Realized | .Failed | .Superseded => true,
+        _ => false,
+    }
+}
+
+/// Whether a phase can still make progress.
+pub fn LifecyclePhase.is_active(phase: LifecyclePhase) -> bool {
+    !phase.is_terminal()
+}
+
+/// One clock domain scheduled for realization at a domain-local boundary.
+@derive(Eq, Hash, Show, std.Json)
+pub struct ScheduledDomain<D> {
+    pub domain: D,
+    pub boundary: u64,
+}
+
+pub fn ScheduledDomain.new<D>(move domain: D, boundary: u64) -> ScheduledDomain<D> {
+    ScheduledDomain { domain, boundary }
+}
+
+/// An event recorded in a revision's realization history.
+@derive(Eq, Show, std.Json)
+pub enum LifecycleEvent<D, F> {
+    Accepted,
+    Preparing,
+    Scheduled { domains: Vec<ScheduledDomain<D>> },
+    Realized { domain: D, generation: RuntimeGeneration },
+    Failed { failure: F, disposition: FailureDisposition },
+    Superseded { by_revision: Revision },
+}
+
+/// One sequenced lifecycle event belonging to a revision.
+@derive(Eq, Show, std.Json)
+pub struct LifecycleRecord<D, F> {
+    pub revision: Revision,
+    pub sequence: RuntimeSequence,
+    pub event: LifecycleEvent<D, F>,
+}
+
+/// Why a lifecycle transition was refused.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum LifecycleError {
+    InvalidTransition { from: LifecyclePhase, to: LifecyclePhase },
+    EmptySchedule,
+    DuplicateDomain,
+    UnknownDomain,
+    DomainAlreadyRealized,
+    InvalidSupersedingRevision,
+    SequenceExhausted,
+}
+
+pub fn LifecycleError.message(error: LifecycleError) -> str {
+    match error {
+        .InvalidTransition { from, to } => "invalid lifecycle transition from ${phase_name(from)} to ${phase_name(to)}"
+        .EmptySchedule => "a schedule must contain a clock domain"
+        .DuplicateDomain => "clock domain appears more than once"
+        .UnknownDomain => "clock domain is not scheduled"
+        .DomainAlreadyRealized => "clock domain was already realized"
+        .InvalidSupersedingRevision => "superseding revision must be newer"
+        .SequenceExhausted => "runtime event sequence exhausted"
+    }
+}
+
+/// Stable spelling of a lifecycle phase.
+pub fn phase_name(phase: LifecyclePhase) -> str {
+    match phase {
+        .Accepted => "Accepted"
+        .Preparing => "Preparing"
+        .Scheduled => "Scheduled"
+        .Realized => "Realized"
+        .Failed => "Failed"
+        .Superseded => "Superseded"
+    }
+}
+
+/// Tracks what happens to one accepted revision after durability: preparing
+/// resources, scheduling clock domains, realizing each domain under a
+/// generation, and terminating by failure or newer revision.
+pub struct Lifecycle<D, F> {
+    pub revision: Revision,
+    pub phase: LifecyclePhase,
+    pub sequence: RuntimeSequence,
+    pub scheduled: Vec<D>,
+    pub realized: Map<D, RuntimeGeneration>,
+    pub records: Vec<LifecycleRecord<D, F>>,
+}
+
+pub fn Lifecycle.new<D: Eq + Hash, F>(revision: Revision) -> Lifecycle<D, F> {
+    let records: Vec<LifecycleRecord<D, F>> = []
+    records.push(LifecycleRecord {
+        revision,
+        sequence: RuntimeSequence.new(1),
+        event: LifecycleEvent.Accepted,
+    })
+    Lifecycle {
+        revision,
+        phase: .Accepted,
+        sequence: RuntimeSequence.new(1),
+        scheduled: [],
+        realized: Map.new<D, RuntimeGeneration>(),
+        records,
+    }
+}
+
+pub fn Lifecycle.revision<D, F>(lifecycle: Lifecycle<D, F>) -> Revision {
+    lifecycle.revision
+}
+
+pub fn Lifecycle.phase<D, F>(lifecycle: Lifecycle<D, F>) -> LifecyclePhase {
+    lifecycle.phase
+}
+
+/// All lifecycle records in sequence order (sequence 1 is the initial Accepted record).
+pub fn Lifecycle.records<D: Clone, F: Clone>(lifecycle: Lifecycle<D, F>) -> Vec<LifecycleRecord<D, F>> {
+    lifecycle.records.clone()
+}
+
+/// Recorded runtime generation for a realized domain, if any.
+pub fn Lifecycle.generation<D: Eq + Hash, F>(
+    lifecycle: Lifecycle<D, F>,
+    domain: D,
+) -> Option<RuntimeGeneration> {
+    lifecycle.realized.lookup(domain)
+}
+
+pub fn Lifecycle.record_count<D, F>(lifecycle: Lifecycle<D, F>) -> u64 {
+    lifecycle.records.len()
+}
+
+pub fn Lifecycle.sequence<D, F>(lifecycle: Lifecycle<D, F>) -> RuntimeSequence {
+    lifecycle.sequence
+}
+
+/// Pushes the next lifecycle event with the next runtime sequence number.
+priv fn Lifecycle.push_event<D, F>(
+    mut lifecycle: Lifecycle<D, F>,
+    move event: LifecycleEvent<D, F>,
+) -> () fails { LifecycleError } {
+    if lifecycle.sequence.value == std.u64.MAX {
+        fail LifecycleError.SequenceExhausted
+    }
+    let next = RuntimeSequence.new(lifecycle.sequence.value + 1)
+    lifecycle.sequence = next
+    lifecycle.records.push(LifecycleRecord {
+        revision: lifecycle.revision,
+        sequence: next,
+        event,
+    })
+}
+
+priv fn Lifecycle.require<D, F>(
+    lifecycle: Lifecycle<D, F>,
+    to: LifecyclePhase,
+    allowed: [LifecyclePhase],
+) -> () fails { LifecycleError } {
+    for phase in allowed {
+        if lifecycle.phase == phase {
+            return ()
+        }
+    }
+    fail LifecycleError.InvalidTransition { from: lifecycle.phase, to }
+}
+
+priv fn domain_in<D: Eq>(domains: [D], needle: D) -> bool {
+    for domain in domains {
+        if domain == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Starts preparing resources for the accepted revision.
+pub fn Lifecycle.begin_preparing<D: Eq + Hash, F>(
+    mut lifecycle: Lifecycle<D, F>,
+) -> () fails { LifecycleError } {
+    lifecycle.require(.Preparing, [.Accepted])?
+    lifecycle.push_event(LifecycleEvent.Preparing)?
+    lifecycle.phase = .Preparing
+}
+
+/// Schedules all required clock domains; empty or duplicate schedules leave
+/// the phase and records untouched.
+pub fn Lifecycle.schedule<D: Eq + Hash + Clone, F>(
+    mut lifecycle: Lifecycle<D, F>,
+    move domains: Vec<ScheduledDomain<D>>,
+) -> () fails { LifecycleError } {
+    lifecycle.require(.Scheduled, [.Preparing])?
+    if domains.len() == 0 {
+        fail LifecycleError.EmptySchedule
+    }
+    for i in 0..domains.len() {
+        for j in 0..i {
+            if domains[i].domain == domains[j].domain {
+                fail LifecycleError.DuplicateDomain
+            }
+        }
+    }
+    let next_scheduled: Vec<D> = []
+    for entry in domains {
+        next_scheduled.push(entry.domain.clone())
+    }
+    let event_domains = domains.clone()
+    lifecycle.push_event(LifecycleEvent.Scheduled { domains: event_domains })?
+    lifecycle.scheduled = next_scheduled
+    lifecycle.phase = .Scheduled
+}
+
+/// Marks one scheduled clock domain as realized; the lifecycle becomes
+/// `Realized` only when every scheduled domain has a generation.
+pub fn Lifecycle.realize<D: Eq + Hash + Clone, F>(
+    mut lifecycle: Lifecycle<D, F>,
+    move domain: D,
+    generation: RuntimeGeneration,
+) -> () fails { LifecycleError } {
+    lifecycle.require(.Realized, [.Scheduled])?
+    if !domain_in(lifecycle.scheduled.view_of(), domain) {
+        fail LifecycleError.UnknownDomain
+    }
+    if lifecycle.realized.contains(domain) {
+        fail LifecycleError.DomainAlreadyRealized
+    }
+    let event_domain = domain.clone()
+    lifecycle.push_event(LifecycleEvent.Realized { domain: event_domain, generation })?
+    lifecycle.realized.insert(move domain, generation)
+    if lifecycle.realized.len() == lifecycle.scheduled.len() {
+        lifecycle.phase = .Realized
+    }
+}
+
+/// Terminates this lifecycle with a realization failure.
+pub fn Lifecycle.fail<D: Eq + Hash, F>(
+    mut lifecycle: Lifecycle<D, F>,
+    move failure: F,
+    disposition: FailureDisposition,
+) -> () fails { LifecycleError } {
+    lifecycle.require(.Failed, [.Accepted, .Preparing, .Scheduled])?
+    lifecycle.push_event(LifecycleEvent.Failed { failure: move failure, disposition })?
+    lifecycle.phase = .Failed
+}
+
+/// Terminates this lifecycle because a newer revision replaced it.
+pub fn Lifecycle.supersede<D: Eq + Hash, F>(
+    mut lifecycle: Lifecycle<D, F>,
+    by_revision: Revision,
+) -> () fails { LifecycleError } {
+    lifecycle.require(.Superseded, [.Accepted, .Preparing, .Scheduled])?
+    if by_revision <= lifecycle.revision {
+        fail LifecycleError.InvalidSupersedingRevision
+    }
+    lifecycle.push_event(LifecycleEvent.Superseded { by_revision })?
+    lifecycle.phase = .Superseded
+}

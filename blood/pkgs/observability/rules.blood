@@ -1,0 +1,1020 @@
+/// Deterministic alert rule engine over a `MetricRegistry`.
+///
+/// Rules are evaluated only when the caller invokes `AlertEngine.evaluate`
+/// with a caller-supplied monotonic nanosecond time; nothing reads a system
+/// clock. Supports sustained `for_ns`, hysteresis, optional clear duration,
+/// per-rule cooldown re-notification, silences, acknowledgements, and
+/// monotonic alert events (fired / updated / resolved).
+namespace freemix.observability
+
+/// Errors from the alert rule engine and health alert rule settings.
+@derive(Copy, Eq, Show, std.Json)
+pub enum AlertRuleError {
+    InvalidRuleId
+    InvalidLimits
+    DuplicateRule
+    RuleLimit
+    UnknownRule
+    UnknownMetric
+    ReadingMismatch
+    InvalidPercentile
+    InvalidAbsence
+    NotFiring
+    InvalidExpiry
+    SilenceLimit
+    UnknownSilence
+    OutOfOrder
+    OutOfRange
+    Hysteresis
+    Hold
+    Default
+    Order
+}
+
+pub fn AlertRuleError.as_str(e: AlertRuleError) -> str {
+    match e {
+        AlertRuleError.InvalidRuleId => "rule id must match [a-z][a-z0-9_.]*",
+        AlertRuleError.InvalidLimits => "alert engine limits must be non-zero",
+        AlertRuleError.DuplicateRule => "rule id is already registered",
+        AlertRuleError.RuleLimit => "alert rule limit reached",
+        AlertRuleError.UnknownRule => "rule is not registered",
+        AlertRuleError.UnknownMetric => "rule targets an unregistered metric",
+        AlertRuleError.ReadingMismatch => "rule reading does not fit the metric kind",
+        AlertRuleError.InvalidPercentile => "rule percentile must be within 1..=100",
+        AlertRuleError.InvalidAbsence => "absence age must be non-zero",
+        AlertRuleError.NotFiring => "only a firing rule can be acknowledged",
+        AlertRuleError.InvalidExpiry => "expiry must be later than now",
+        AlertRuleError.SilenceLimit => "silence limit reached",
+        AlertRuleError.UnknownSilence => "silence is not active",
+        AlertRuleError.OutOfOrder => "evaluation time is older than the previous evaluation",
+        AlertRuleError.OutOfRange => "an alert rule threshold is outside the rule's range",
+        AlertRuleError.Hysteresis => "an alert rule clear threshold must lie past its trigger",
+        AlertRuleError.Hold => "an alert rule hold must be at most one hour",
+        AlertRuleError.Default => "rule setting equals the rule default",
+        AlertRuleError.Order => "alert rule settings must name each rule once, in order",
+    }
+}
+
+/// Stable alert rule identifier, using the metric ID grammar.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct RuleId {
+    pub value: str
+}
+
+pub fn RuleId.new(value: str) -> RuleId fails { AlertRuleError } {
+    if !valid_identifier(value) { fail AlertRuleError.InvalidRuleId }
+    RuleId { value: value.clone() }
+}
+
+pub fn RuleId.as_str(id: RuleId) -> str { id.value.clone() }
+
+/// Scalar a rule reads from its series.
+@derive(Copy, Eq, Show, std.Json)
+pub enum RuleReading {
+    Value
+    Count
+    Percentile(u8)
+}
+
+pub fn RuleReading.accepts(r: RuleReading, kind: SeriesKind) -> bool {
+    match r {
+        RuleReading.Value => kind == SeriesKind.Counter || kind == SeriesKind.FloatCounter || kind == SeriesKind.Gauge,
+        RuleReading.Count => kind == SeriesKind.Histogram,
+        RuleReading.Percentile(_) => kind == SeriesKind.Histogram,
+    }
+}
+
+/// What a rule tests.
+@derive(Copy, Show)
+pub enum RuleCondition {
+    /// Reading crosses `policy.trigger`, clears past `policy.clear`.
+    Threshold(AlertPolicy)
+    /// Per-second rate between consecutive distinct series updates crosses
+    /// `policy.trigger`, clears past `policy.clear`.
+    RateOfChange(AlertPolicy)
+    /// Series missing, or `now - updated_ns > max_age_ns`.
+    Absence { max_age_ns: u64 }
+}
+
+pub fn RuleCondition.clear_for_ns(c: RuleCondition) -> u64 {
+    match c {
+        RuleCondition.Threshold(p) => p.clear_for_ns,
+        RuleCondition.RateOfChange(p) => p.clear_for_ns,
+        RuleCondition.Absence { .. } => 0,
+    }
+}
+
+/// One alert rule.
+@derive(Show)
+pub struct AlertRule {
+    pub id: RuleId,
+    pub severity: AlertSeverity,
+    pub source: str,
+    pub series: SeriesKey,
+    pub reading: RuleReading,
+    pub condition: RuleCondition,
+    /// Time the trigger condition must hold continuously before firing.
+    pub for_ns: u64,
+    /// Minimum interval between active-condition Updated notifications/events.
+    pub cooldown_ns: u64,
+}
+
+pub fn AlertRule.new(
+    id: RuleId,
+    severity: AlertSeverity,
+    series: SeriesKey,
+    reading: RuleReading,
+    condition: RuleCondition,
+) -> AlertRule {
+    AlertRule {
+        id: id.clone(),
+        severity: severity,
+        source: "".clone(),
+        series: series.clone(),
+        reading: reading,
+        condition: condition,
+        for_ns: 0,
+        cooldown_ns: 0,
+    }
+}
+
+pub fn AlertRule.for_duration(rule: AlertRule, for_ns: u64) -> AlertRule {
+    AlertRule {
+        id: rule.id.clone(),
+        severity: rule.severity,
+        source: rule.source.clone(),
+        series: rule.series.clone(),
+        reading: rule.reading,
+        condition: rule.condition,
+        for_ns: for_ns,
+        cooldown_ns: rule.cooldown_ns,
+    }
+}
+
+pub fn AlertRule.with_cooldown(rule: AlertRule, cooldown_ns: u64) -> AlertRule {
+    AlertRule {
+        id: rule.id.clone(),
+        severity: rule.severity,
+        source: rule.source.clone(),
+        series: rule.series.clone(),
+        reading: rule.reading,
+        condition: rule.condition,
+        for_ns: rule.for_ns,
+        cooldown_ns: cooldown_ns,
+    }
+}
+
+pub fn AlertRule.with_source(rule: AlertRule, source: str) -> AlertRule {
+    AlertRule {
+        id: rule.id.clone(),
+        severity: rule.severity,
+        source: source.clone(),
+        series: rule.series.clone(),
+        reading: rule.reading,
+        condition: rule.condition,
+        for_ns: rule.for_ns,
+        cooldown_ns: rule.cooldown_ns,
+    }
+}
+
+/// Lifecycle state of a rule.
+@derive(Copy, Eq, Show, std.Json)
+pub enum RuleState {
+    Inactive
+    Pending { since_ns: u64 }
+    Firing { since_ns: u64 }
+    Resolved { at_ns: u64 }
+}
+
+pub fn RuleState.as_str(s: RuleState) -> str {
+    match s {
+        RuleState.Inactive => "inactive",
+        RuleState.Pending { .. } => "pending",
+        RuleState.Firing { .. } => "firing",
+        RuleState.Resolved { .. } => "resolved",
+    }
+}
+
+pub fn RuleState.since_ns(s: RuleState) -> Option<u64> {
+    match s {
+        RuleState.Inactive => Option.None,
+        RuleState.Pending { since_ns } => Option.Some(since_ns),
+        RuleState.Firing { since_ns } => Option.Some(since_ns),
+        RuleState.Resolved { at_ns } => Option.Some(at_ns),
+    }
+}
+
+/// Kind of a queued notification.
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub enum NotificationKind {
+    Firing
+    Updated
+    Resolved
+    Reminder
+}
+
+pub fn NotificationKind.as_str(k: NotificationKind) -> str {
+    match k {
+        NotificationKind.Firing => "firing",
+        NotificationKind.Updated => "updated",
+        NotificationKind.Resolved => "resolved",
+        NotificationKind.Reminder => "reminder",
+    }
+}
+
+/// Kind of a recorded alert event.
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub enum AlertEventKind {
+    Fired
+    Updated
+    Resolved
+}
+
+pub fn AlertEventKind.as_str(k: AlertEventKind) -> str {
+    match k {
+        AlertEventKind.Fired => "fired",
+        AlertEventKind.Updated => "updated",
+        AlertEventKind.Resolved => "resolved",
+    }
+}
+
+/// One alert state-machine event with a monotonic identifier and timestamp.
+pub struct AlertEvent {
+    pub id: u64,
+    pub rule: RuleId,
+    pub source: str,
+    pub severity: AlertSeverity,
+    pub kind: AlertEventKind,
+    pub at_ns: u64,
+    pub value: Option<f64>,
+}
+
+pub fn AlertEvent.kind(e: AlertEvent) -> AlertEventKind { e.kind }
+
+/// One deduplicated operator notification.
+pub struct AlertNotification {
+    /// Assigned when first queued; coalescing keeps the original sequence.
+    pub sequence: u64,
+    pub rule: RuleId,
+    pub source: str,
+    pub severity: AlertSeverity,
+    pub kind: NotificationKind,
+    /// Time of the latest coalesced occurrence.
+    pub at_ns: u64,
+    pub value: Option<f64>,
+    /// Number of coalesced occurrences, at least one.
+    pub occurrences: u32,
+}
+
+/// Bounded FIFO of notifications with severity-aware eviction and coalescing.
+pub struct NotificationQueue {
+    pub capacity: u64,
+    pub entries: Vec<AlertNotification>,
+    pub next_sequence: u64,
+    pub dropped: u64,
+    pub coalesced: u64,
+}
+
+pub fn NotificationQueue.new(capacity: u64) -> NotificationQueue {
+    NotificationQueue {
+        capacity: capacity,
+        entries: Vec.new(),
+        next_sequence: 0,
+        dropped: 0,
+        coalesced: 0,
+    }
+}
+
+pub fn NotificationQueue.push(
+    mut q: NotificationQueue,
+    rule: RuleId,
+    source: str,
+    severity: AlertSeverity,
+    kind: NotificationKind,
+    at_ns: u64,
+    value: Option<f64>,
+) {
+    let i: u64 = 0
+    while i < q.entries.len() {
+        if q.entries[i].rule == rule && q.entries[i].kind == kind {
+            let e = q.entries[i].clone()
+            q.entries[i] = AlertNotification {
+                sequence: e.sequence,
+                rule: e.rule,
+                source: e.source,
+                severity: e.severity,
+                kind: e.kind,
+                at_ns: at_ns,
+                value: value,
+                occurrences: e.occurrences.saturating_add(1),
+            }
+            q.coalesced += 1
+            return ()
+        }
+        i += 1
+    }
+    if q.entries.len() == q.capacity {
+        let victim_index: Option<u64> = Option.None
+        let victim_severity: AlertSeverity = AlertSeverity.Critical
+        let j: u64 = 0
+        while j < q.entries.len() {
+            let s = q.entries[j].severity
+            let better = match victim_index {
+                Option.None => true,
+                Option.Some(_) => s < victim_severity,
+            }
+            if better {
+                victim_index = Option.Some(j)
+                victim_severity = s
+            }
+            j += 1
+        }
+        q.dropped += 1
+        match victim_index {
+            Option.Some(idx) => {
+                if victim_severity <= severity {
+                    try { let _ = q.entries.remove(idx)? } catch { std.NotFound { .. } => () }
+                } else {
+                    return ()
+                }
+            },
+            Option.None => return (),
+        }
+    }
+    let sequence = q.next_sequence
+    q.next_sequence = q.next_sequence.saturating_add(1)
+    q.entries.push(AlertNotification {
+        sequence: sequence,
+        rule: rule.clone(),
+        source: source.clone(),
+        severity: severity,
+        kind: kind,
+        at_ns: at_ns,
+        value: value,
+        occurrences: 1,
+    })
+}
+
+pub fn NotificationQueue.len(q: NotificationQueue) -> u64 { q.entries.len() }
+
+pub fn NotificationQueue.is_empty(q: NotificationQueue) -> bool { q.entries.len() == 0 }
+
+pub fn NotificationQueue.capacity(q: NotificationQueue) -> u64 { q.capacity }
+
+pub fn NotificationQueue.dropped(q: NotificationQueue) -> u64 { q.dropped }
+
+pub fn NotificationQueue.coalesced(q: NotificationQueue) -> u64 { q.coalesced }
+
+pub fn NotificationQueue.notifications(q: NotificationQueue) -> Vec<AlertNotification> {
+    q.entries.clone()
+}
+
+/// Engine bounds; every field must be non-zero.
+@derive(Copy, Eq, Show)
+pub struct AlertEngineLimits {
+    pub max_rules: u64,
+    pub max_silences: u64,
+    pub notification_capacity: u64,
+    pub max_events: u64 = 256,
+}
+
+pub fn AlertEngineLimits.default() -> AlertEngineLimits {
+    AlertEngineLimits {
+        max_rules: 128,
+        max_silences: 32,
+        notification_capacity: 64,
+        max_events: 256,
+    }
+}
+
+/// Handle returned by `AlertEngine.silence`.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct SilenceId {
+    pub value: u64,
+}
+
+/// Active silence for one rule.
+@derive(Eq, Show, std.Json)
+pub struct Silence {
+    pub rule: RuleId,
+    /// Exclusive expiry: the silence is inactive at `now_ns >= until_ns`.
+    pub until_ns: u64,
+}
+
+/// Observable status of one rule.
+pub struct RuleStatus {
+    pub rule: AlertRule,
+    pub state: RuleState,
+    /// Latest reading (rate for rate-of-change, age for absence).
+    pub last_value: Option<f64>,
+    /// Exclusive acknowledgement expiry while firing.
+    pub acknowledged_until_ns: Option<u64>,
+    /// Number of times this rule has entered `Firing`.
+    pub episodes: u64,
+}
+
+/// One state change reported by `AlertEngine.evaluate`.
+@derive(Eq, Show, std.Json)
+pub struct RuleTransition {
+    pub rule: RuleId,
+    pub from: RuleState,
+    pub to: RuleState,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Condition {
+    Trigger
+    Clear
+    Hold
+    Unknown
+}
+
+/// Last sample a rate-of-change rule measured from.
+@derive(Copy, Show)
+priv struct RateBaseline {
+    pub time: u64,
+    pub value: f64,
+    pub updates: u64,
+    pub generation: u64,
+    pub epoch: u64,
+}
+
+priv struct RuleRuntime {
+    pub status: RuleStatus,
+    pub rate_baseline: Option<RateBaseline>,
+    pub notified_firing: bool,
+    pub last_event_ns: Option<u64>,
+    pub last_emitted_value: Option<f64>,
+    pub clear_pending_since_ns: Option<u64>,
+}
+
+priv struct SilenceEntry {
+    pub id: SilenceId,
+    pub silence: Silence,
+}
+
+/// Caller-owned, bounded alert rule engine.
+pub struct AlertEngine {
+    pub limits: AlertEngineLimits,
+    priv rules: Vec<RuleRuntime>,
+    priv silences: Vec<SilenceEntry>,
+    priv next_silence: u64,
+    pub queue: NotificationQueue,
+    priv events: Vec<AlertEvent>,
+    priv next_event_id: u64,
+    pub dropped_events: u64,
+    pub suppressed: u64,
+    pub last_evaluation: Option<u64>,
+}
+
+pub fn AlertEngine.new(limits: AlertEngineLimits) -> AlertEngine fails { AlertRuleError } {
+    if limits.max_rules == 0 || limits.max_silences == 0 || limits.notification_capacity == 0
+        || limits.max_events == 0
+    {
+        fail AlertRuleError.InvalidLimits
+    }
+    AlertEngine {
+        limits: limits,
+        rules: Vec.new(),
+        silences: Vec.new(),
+        next_silence: 0,
+        queue: NotificationQueue.new(limits.notification_capacity),
+        events: Vec.new(),
+        next_event_id: 1,
+        dropped_events: 0,
+        suppressed: 0,
+        last_evaluation: Option.None,
+    }
+}
+
+pub fn AlertEngine.with_default_limits() -> AlertEngine {
+    AlertEngine {
+        limits: AlertEngineLimits.default(),
+        rules: Vec.new(),
+        silences: Vec.new(),
+        next_silence: 0,
+        queue: NotificationQueue.new(64),
+        events: Vec.new(),
+        next_event_id: 1,
+        dropped_events: 0,
+        suppressed: 0,
+        last_evaluation: Option.None,
+    }
+}
+
+priv fn rule_index(e: AlertEngine, id: RuleId) -> Option<u64> {
+    let i: u64 = 0
+    while i < e.rules.len() {
+        if e.rules[i].status.rule.id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+/// Adds a rule after validating it against the registry descriptor.
+pub fn AlertEngine.add_rule(
+    mut e: AlertEngine,
+    rule: AlertRule,
+    registry: MetricRegistry,
+) -> () fails { AlertRuleError } {
+    match rule_index(e, rule.id.clone()) {
+        Option.Some(_) => fail AlertRuleError.DuplicateRule,
+        Option.None => (),
+    }
+    if e.rules.len() >= e.limits.max_rules { fail AlertRuleError.RuleLimit }
+    let descriptor = match registry.descriptor(rule.series.id.clone()) {
+        Option.Some(d) => d,
+        Option.None => fail AlertRuleError.UnknownMetric,
+    }
+    if !RuleReading.accepts(rule.reading, MetricDescriptor.kind(descriptor)) {
+        fail AlertRuleError.ReadingMismatch
+    }
+    match rule.reading {
+        RuleReading.Percentile(p) => if p == 0 || p > 100 { fail AlertRuleError.InvalidPercentile },
+        _ => (),
+    }
+    match rule.condition {
+        RuleCondition.Absence { max_age_ns } => if max_age_ns == 0 { fail AlertRuleError.InvalidAbsence },
+        _ => (),
+    }
+    let runtime = RuleRuntime {
+        status: RuleStatus {
+            rule: rule.clone(),
+            state: RuleState.Inactive,
+            last_value: Option.None,
+            acknowledged_until_ns: Option.None,
+            episodes: 0,
+        },
+        rate_baseline: Option.None,
+        notified_firing: false,
+        last_event_ns: Option.None,
+        last_emitted_value: Option.None,
+        clear_pending_since_ns: Option.None,
+    }
+    let inserted = false
+    let i: u64 = 0
+    while i < e.rules.len() {
+        if rule.id < e.rules[i].status.rule.id {
+            try { e.rules.insert(i, runtime.clone())? } catch { std.NotFound { .. } => () }
+            inserted = true
+            break
+        }
+        i += 1
+    }
+    if !inserted { e.rules.push(runtime) }
+}
+
+/// Removes a rule and its silences.
+pub fn AlertEngine.remove_rule(mut e: AlertEngine, id: RuleId) -> AlertRule fails { AlertRuleError } {
+    let idx = match rule_index(e, id.clone()) {
+        Option.Some(i) => i,
+        Option.None => fail AlertRuleError.UnknownRule,
+    }
+    let removed = e.rules[idx].status.rule.clone()
+    try { let _ = e.rules.remove(idx)? } catch { std.NotFound { .. } => () }
+    let kept_silences: Vec<SilenceEntry> = Vec.new()
+    let i: u64 = 0
+    while i < e.silences.len() {
+        if e.silences[i].silence.rule != id { kept_silences.push(e.silences[i].clone()) }
+        i += 1
+    }
+    e.silences = kept_silences
+    removed
+}
+
+priv fn emit_event(
+    mut e: AlertEngine,
+    rule: RuleId,
+    source: str,
+    severity: AlertSeverity,
+    kind: AlertEventKind,
+    at_ns: u64,
+    value: Option<f64>,
+) {
+    if e.events.len() >= e.limits.max_events {
+        try { let _ = e.events.remove(0)? } catch { std.NotFound { .. } => () }
+        e.dropped_events += 1
+    }
+    let id = e.next_event_id
+    e.next_event_id = e.next_event_id.saturating_add(1)
+    e.events.push(AlertEvent {
+        id: id,
+        rule: rule.clone(),
+        source: source.clone(),
+        severity: severity,
+        kind: kind,
+        at_ns: at_ns,
+        value: value,
+    })
+}
+
+priv fn option_f64_equal(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (Option.Some(x), Option.Some(y)) => x == y,
+        (Option.None, Option.None) => true,
+        _ => false,
+    }
+}
+
+/// Evaluates every rule in ID order at `now_ns`.
+pub fn AlertEngine.evaluate(
+    mut e: AlertEngine,
+    registry: MetricRegistry,
+    now_ns: u64,
+) -> Vec<RuleTransition> fails { AlertRuleError } {
+    match e.last_evaluation {
+        Option.Some(last) => if now_ns < last { fail AlertRuleError.OutOfOrder },
+        Option.None => (),
+    }
+    e.last_evaluation = Option.Some(now_ns)
+    let live_silences: Vec<SilenceEntry> = Vec.new()
+    let si: u64 = 0
+    while si < e.silences.len() {
+        if e.silences[si].silence.until_ns > now_ns { live_silences.push(e.silences[si].clone()) }
+        si += 1
+    }
+    e.silences = live_silences
+    let transitions: Vec<RuleTransition> = Vec.new()
+    let rule_count = e.rules.len()
+    let i: u64 = 0
+    while i < rule_count {
+        let rt = e.rules[i].clone()
+        let rule_id = rt.status.rule.id.clone()
+        let silenced = {
+            let found = false
+            let k: u64 = 0
+            while k < e.silences.len() {
+                if e.silences[k].silence.rule == rule_id { found = true }
+                k += 1
+            }
+            found
+        }
+        let severity = rt.status.rule.severity
+        let source = rt.status.rule.source.clone()
+        // Acknowledgement expiry can produce a reminder while firing.
+        match rt.status.acknowledged_until_ns {
+            Option.Some(until) => {
+                if until <= now_ns {
+                    rt.status.acknowledged_until_ns = Option.None
+                    match rt.status.state {
+                        RuleState.Firing { .. } => {
+                            if rt.notified_firing {
+                                if silenced {
+                                    e.suppressed += 1
+                                } else {
+                                    let value = rt.status.last_value
+                                    e.queue.push(rule_id.clone(), source.clone(), severity, NotificationKind.Reminder, now_ns, value)
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            Option.None => (),
+        }
+        let condition = rt.condition(registry, now_ns)
+        let from = rt.status.state
+        if condition != Condition.Clear { rt.clear_pending_since_ns = Option.None }
+        let for_ns = rt.status.rule.for_ns
+        let clear_for_ns = RuleCondition.clear_for_ns(rt.status.rule.condition)
+        let to = match (from, condition) {
+            (RuleState.Inactive | RuleState.Resolved { .. }, Condition.Trigger) => {
+                if for_ns == 0 { RuleState.Firing { since_ns: now_ns } } else { RuleState.Pending { since_ns: now_ns } }
+            },
+            (RuleState.Pending { since_ns }, Condition.Trigger) => {
+                if now_ns >= since_ns && now_ns - since_ns >= for_ns {
+                    RuleState.Firing { since_ns: now_ns }
+                } else { from }
+            },
+            (RuleState.Pending { .. }, Condition.Hold | Condition.Clear) => RuleState.Inactive,
+            (RuleState.Firing { .. }, Condition.Clear) => {
+                if clear_for_ns == 0 {
+                    RuleState.Resolved { at_ns: now_ns }
+                } else {
+                    match rt.clear_pending_since_ns {
+                        Option.None => {
+                            rt.clear_pending_since_ns = Option.Some(now_ns)
+                            from
+                        },
+                        Option.Some(since) => {
+                            if now_ns >= since && now_ns - since >= clear_for_ns {
+                                rt.clear_pending_since_ns = Option.None
+                                RuleState.Resolved { at_ns: now_ns }
+                            } else { from }
+                        },
+                    }
+                }
+            },
+            _ => from,
+        }
+        if to != from {
+            rt.status.state = to
+            transitions.push(RuleTransition {
+                rule: rule_id.clone(),
+                from: from,
+                to: to,
+            })
+            match to {
+                RuleState.Firing { .. } => {
+                    rt.status.episodes = rt.status.episodes.saturating_add(1)
+                    rt.notified_firing = false
+                    rt.last_event_ns = Option.None
+                    rt.last_emitted_value = Option.None
+                    if silenced { e.suppressed += 1 }
+                },
+                RuleState.Resolved { .. } => {
+                    rt.status.acknowledged_until_ns = Option.None
+                    if rt.notified_firing {
+                        let value = rt.status.last_value
+                        e.queue.push(rule_id.clone(), source.clone(), severity, NotificationKind.Resolved, now_ns, value)
+                        emit_event(mut e, rule_id.clone(), source.clone(), severity, AlertEventKind.Resolved, now_ns, value)
+                    } else {
+                        e.suppressed += 1
+                    }
+                    rt.notified_firing = false
+                    rt.last_event_ns = Option.None
+                    rt.last_emitted_value = Option.None
+                },
+                RuleState.Inactive | RuleState.Pending { .. } => (),
+            }
+        }
+        match rt.status.state {
+            RuleState.Firing { .. } => {
+                if !rt.notified_firing && !silenced {
+                    rt.notified_firing = true
+                    let value = rt.status.last_value
+                    e.queue.push(rule_id.clone(), source.clone(), severity, NotificationKind.Firing, now_ns, value)
+                    emit_event(mut e, rule_id.clone(), source.clone(), severity, AlertEventKind.Fired, now_ns, value)
+                    rt.last_event_ns = Option.Some(now_ns)
+                    rt.last_emitted_value = value
+                } else if rt.notified_firing && !silenced {
+                    let value = rt.status.last_value
+                    let changed = !option_f64_equal(value, rt.last_emitted_value)
+                    let due = match rt.last_event_ns {
+                        Option.Some(last) => now_ns >= last && now_ns - last >= rt.status.rule.cooldown_ns,
+                        Option.None => true,
+                    }
+                    if changed && due {
+                        e.queue.push(rule_id.clone(), source.clone(), severity, NotificationKind.Updated, now_ns, value)
+                        emit_event(mut e, rule_id.clone(), source.clone(), severity, AlertEventKind.Updated, now_ns, value)
+                        rt.last_event_ns = Option.Some(now_ns)
+                        rt.last_emitted_value = value
+                    }
+                }
+            },
+            _ => (),
+        }
+        e.rules[i] = rt
+        i += 1
+    }
+    transitions
+}
+
+/// Acknowledges a firing rule until `until_ns` (exclusive).
+pub fn AlertEngine.acknowledge(
+    mut e: AlertEngine,
+    id: RuleId,
+    now_ns: u64,
+    until_ns: u64,
+) -> () fails { AlertRuleError } {
+    let idx = match rule_index(e, id) {
+        Option.Some(i) => i,
+        Option.None => fail AlertRuleError.UnknownRule,
+    }
+    let rt = e.rules[idx].clone()
+    match rt.status.state {
+        RuleState.Firing { .. } => (),
+        _ => fail AlertRuleError.NotFiring,
+    }
+    if until_ns <= now_ns { fail AlertRuleError.InvalidExpiry }
+    let updated = rt
+    updated.status.acknowledged_until_ns = Option.Some(until_ns)
+    e.rules[idx] = updated
+}
+
+/// Silences notifications for one rule until `until_ns` (exclusive).
+pub fn AlertEngine.silence(
+    mut e: AlertEngine,
+    id: RuleId,
+    now_ns: u64,
+    until_ns: u64,
+) -> SilenceId fails { AlertRuleError } {
+    match rule_index(e, id.clone()) {
+        Option.Some(_) => (),
+        Option.None => fail AlertRuleError.UnknownRule,
+    }
+    if until_ns <= now_ns { fail AlertRuleError.InvalidExpiry }
+    let kept: Vec<SilenceEntry> = Vec.new()
+    let i: u64 = 0
+    while i < e.silences.len() {
+        if e.silences[i].silence.until_ns > now_ns { kept.push(e.silences[i].clone()) }
+        i += 1
+    }
+    e.silences = kept
+    if e.silences.len() >= e.limits.max_silences { fail AlertRuleError.SilenceLimit }
+    if e.next_silence == std.u64.MAX { fail AlertRuleError.SilenceLimit }
+    let silence_id = SilenceId { value: e.next_silence }
+    e.next_silence += 1
+    e.silences.push(SilenceEntry {
+        id: silence_id,
+        silence: Silence { rule: id.clone(), until_ns: until_ns },
+    })
+    e.silences.sort_by(|a: SilenceEntry, b: SilenceEntry| -> std.Ordering {
+        if a.id.value < b.id.value { .Less } else if a.id.value > b.id.value { .Greater } else { .Equal }
+    })
+    silence_id
+}
+
+/// Removes a silence early.
+pub fn AlertEngine.unsilence(mut e: AlertEngine, id: SilenceId) -> Silence fails { AlertRuleError } {
+    let i: u64 = 0
+    while i < e.silences.len() {
+        if e.silences[i].id == id {
+            let silence = e.silences[i].silence.clone()
+            try { let _ = e.silences.remove(i)? } catch { std.NotFound { .. } => () }
+            return silence
+        }
+        i += 1
+    }
+    fail AlertRuleError.UnknownSilence
+}
+
+pub fn AlertEngine.status(e: AlertEngine, id: RuleId) -> Option<RuleStatus> {
+    match rule_index(e, id) {
+        Option.Some(i) => Option.Some(e.rules[i].status.clone()),
+        Option.None => Option.None,
+    }
+}
+
+/// Rule statuses in ID order.
+pub fn AlertEngine.statuses(e: AlertEngine) -> Vec<RuleStatus> {
+    let out: Vec<RuleStatus> = Vec.with_capacity(e.rules.len())
+    let i: u64 = 0
+    while i < e.rules.len() {
+        out.push(e.rules[i].status.clone())
+        i += 1
+    }
+    out
+}
+
+pub fn AlertEngine.silences(e: AlertEngine) -> Vec<(SilenceId, Silence)> {
+    let out: Vec<(SilenceId, Silence)> = Vec.with_capacity(e.silences.len())
+    let i: u64 = 0
+    while i < e.silences.len() {
+        out.push((e.silences[i].id, e.silences[i].silence.clone()))
+        i += 1
+    }
+    out
+}
+
+pub fn AlertEngine.notifications(e: AlertEngine) -> NotificationQueue { e.queue.clone() }
+
+/// Removes and returns all queued notifications, oldest first.
+pub fn AlertEngine.drain_notifications(mut e: AlertEngine) -> Vec<AlertNotification> {
+    let out = e.queue.entries.clone()
+    e.queue.entries.clear()
+    out
+}
+
+/// Recent alert events in emission order (oldest first, bounded).
+pub fn AlertEngine.events(e: AlertEngine) -> Vec<AlertEvent> {
+    let out: Vec<AlertEvent> = Vec.with_capacity(e.events.len())
+    let i: u64 = 0
+    while i < e.events.len() {
+        out.push(e.events[i].clone())
+        i += 1
+    }
+    out
+}
+
+pub fn AlertEngine.event_count(e: AlertEngine) -> u64 { e.events.len() }
+
+pub fn AlertEngine.suppressed(e: AlertEngine) -> u64 { e.suppressed }
+
+pub fn AlertEngine.last_evaluation(e: AlertEngine) -> Option<u64> { e.last_evaluation }
+
+priv fn classify(policy: AlertPolicy, value: f64) -> Condition {
+    if AlertPolicy.triggered(policy, value) { return Condition.Trigger }
+    if AlertPolicy.cleared(policy, value) { return Condition.Clear }
+    Condition.Hold
+}
+
+priv fn monotonic_reading(value: SeriesValue, reading: RuleReading) -> bool {
+    match (value, reading) {
+        (SeriesValue.Counter(_), RuleReading.Value) => true,
+        (SeriesValue.FloatCounter(_), RuleReading.Value) => true,
+        (SeriesValue.Histogram(_), RuleReading.Count) => true,
+        _ => false,
+    }
+}
+
+priv fn read_series(value: SeriesValue, reading: RuleReading) -> Option<f64> {
+    match (value, reading) {
+        (SeriesValue.Counter(total), RuleReading.Value) => Option.Some(total.to_f64()),
+        (SeriesValue.FloatCounter(total), RuleReading.Value) => Option.Some(total),
+        (SeriesValue.Gauge(v), RuleReading.Value) => Option.Some(v),
+        (SeriesValue.Histogram(h), RuleReading.Count) => Option.Some(h.count.to_f64()),
+        (SeriesValue.Histogram(h), RuleReading.Percentile(p)) => h.percentile(p),
+        _ => Option.None,
+    }
+}
+
+priv fn RuleRuntime.condition(mut rt: RuleRuntime, registry: MetricRegistry, now_ns: u64) -> Condition {
+    let rule = rt.status.rule.clone()
+    let entry = registry.get(rule.series.clone())
+    match rule.condition {
+        RuleCondition.Absence { max_age_ns } => match entry {
+            Option.None => {
+                rt.status.last_value = Option.None
+                Condition.Trigger
+            },
+            Option.Some(e) => {
+                let age = if now_ns >= e.updated_ns { now_ns - e.updated_ns } else { 0 }
+                rt.status.last_value = Option.Some(age.to_f64())
+                if age > max_age_ns { Condition.Trigger } else { Condition.Clear }
+            },
+        },
+        RuleCondition.Threshold(policy) => match entry {
+            Option.None => {
+                rt.status.last_value = Option.None
+                Condition.Unknown
+            },
+            Option.Some(e) => match read_series(e.value, rule.reading) {
+                Option.None => {
+                    rt.status.last_value = Option.None
+                    Condition.Unknown
+                },
+                Option.Some(reading) => {
+                    rt.status.last_value = Option.Some(reading)
+                    classify(policy, reading)
+                },
+            },
+        },
+        RuleCondition.RateOfChange(policy) => {
+            let pair: Option<(SeriesEntry, f64)> = match entry {
+                Option.None => Option.None,
+                Option.Some(e) => match read_series(e.value.clone(), rule.reading) {
+                    Option.Some(v) => Option.Some((e, v)),
+                    Option.None => Option.None,
+                },
+            }
+            match pair {
+                Option.None => {
+                    rt.rate_baseline = Option.None
+                    rt.status.last_value = Option.None
+                    Condition.Unknown
+                },
+                Option.Some(p) => {
+                    let e = p.0
+                    let reading = p.1
+                    let current = RateBaseline {
+                        time: e.updated_ns,
+                        value: reading,
+                        updates: e.updates,
+                        generation: e.generation,
+                        epoch: e.epoch,
+                    }
+                    let restart = match rt.rate_baseline {
+                        Option.Some(base) => base.generation != current.generation
+                            || base.epoch != current.epoch
+                            || (monotonic_reading(e.value.clone(), rule.reading) && current.value < base.value),
+                        Option.None => false,
+                    }
+                    if restart {
+                        rt.rate_baseline = Option.Some(current)
+                        rt.status.last_value = Option.None
+                    } else {
+                        match rt.rate_baseline {
+                            Option.Some(base) => {
+                                if base.updates != current.updates {
+                                    if current.time > base.time {
+                                        let rate = (current.value - base.value) * 1_000_000_000.0
+                                            / (current.time - base.time).to_f64()
+                                        rt.status.last_value = Option.Some(rate)
+                                        rt.rate_baseline = Option.Some(current)
+                                    } else {
+                                        rt.rate_baseline = Option.Some(RateBaseline {
+                                            time: base.time,
+                                            value: current.value,
+                                            updates: current.updates,
+                                            generation: current.generation,
+                                            epoch: current.epoch,
+                                        })
+                                    }
+                                }
+                            },
+                            Option.None => rt.rate_baseline = Option.Some(current),
+                        }
+                    }
+                    match rt.status.last_value {
+                        Option.Some(rate) => {
+                            if std.f64.is_finite(rate) { classify(policy, rate) } else { Condition.Unknown }
+                        },
+                        Option.None => Condition.Unknown,
+                    }
+                },
+            }
+        },
+    }
+}

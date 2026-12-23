@@ -1,0 +1,1252 @@
+namespace freemix.plugins
+
+// Child-side plugin host protocol, ported from `apps/freemix-plugin-host`:
+//   * argument parsing (--mode, explicit capability grants, resource limits),
+//   * lifecycle state machine (starting/ready/shutting-down/stopped/failed),
+//   * newline control protocol (ping/status/shutdown),
+// plus a pure framed message loop over `freemix.plugin_api.PluginHost` and the
+// built-in reference DSP rack (`plugin_api.process_rack`). A child process is
+// therefore testable as message-in -> message-out with no OS process at all.
+
+pub const HOST_MAX_CONTROL_LINE_BYTES: u64 = 4 * 1024
+pub const HOST_MAX_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024
+pub const HOST_MAX_FUEL: u64 = 1_000_000_000_000
+pub const HOST_MAX_DEADLINE_MS: u64 = 60_000
+
+/// Frame payload tags, host -> child.
+pub const HOST_MSG_HELLO: u8 = 1
+pub const HOST_MSG_SHUTDOWN: u8 = 2
+pub const HOST_MSG_CONTROL: u8 = 3
+pub const HOST_MSG_PLUGIN_LINE: u8 = 4
+pub const HOST_MSG_RACK: u8 = 5
+
+/// Frame payload tags, child -> host.
+pub const CHILD_SIGNAL_READY: u8 = 16
+pub const CHILD_SIGNAL_HEARTBEAT: u8 = 17
+pub const CHILD_SIGNAL_REPLY: u8 = 18
+pub const CHILD_SIGNAL_RACK: u8 = 19
+pub const CHILD_SIGNAL_FATAL: u8 = 20
+
+/// Rack stage tags.
+pub const RACK_STAGE_TRIM: u8 = 1
+pub const RACK_STAGE_POLARITY: u8 = 2
+pub const RACK_STAGE_SOFTCLIP: u8 = 3
+
+@derive(Eq, Show)
+pub enum HostProtocolError {
+    EmptyPayload
+    UnknownRequest { tag: u32 }
+    MalformedPayload { detail: str }
+    BadCommand { detail: str }
+    BadNumber { field: str }
+}
+
+// ---------------------------------------------------------------------------
+// Host CLI configuration (freemix-plugin-host arguments)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum HostMode { Native, Wasm }
+
+pub fn HostMode.label(mode: HostMode) -> str {
+    match mode { .Native => "native", .Wasm => "wasm" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostFilesystemAccess { Read, Write }
+
+@derive(Copy, Eq, Show)
+pub enum HostClockAccess { Monotonic, Wall }
+
+@derive(Eq, Show)
+pub enum HostCapability {
+    Filesystem { access: HostFilesystemAccess, path: str }
+    Network { endpoint: str }
+    Clock { access: HostClockAccess }
+    Command { name: str }
+}
+
+@derive(Eq, Show)
+pub struct HostCapabilityManifest {
+    grants: Vec<HostCapability>,
+}
+
+pub fn HostCapabilityManifest.deny_all() -> HostCapabilityManifest {
+    HostCapabilityManifest { grants: Vec.new() }
+}
+
+pub fn HostCapabilityManifest.grant(mut manifest: HostCapabilityManifest, capability: HostCapability) {
+    for existing in manifest.grants {
+        if existing == capability { return () }
+    }
+    manifest.grants.push(capability.clone())
+}
+
+pub fn HostCapabilityManifest.allows(manifest: HostCapabilityManifest, capability: HostCapability) -> bool {
+    for existing in manifest.grants {
+        if existing == capability { return true }
+    }
+    false
+}
+
+pub fn HostCapabilityManifest.require(
+    manifest: HostCapabilityManifest,
+    capability: HostCapability,
+) -> () fails { HostCapabilityDenied } {
+    if !HostCapabilityManifest.allows(manifest.clone(), capability.clone()) {
+        fail HostCapabilityDenied { capability: capability.clone() }
+    }
+}
+
+pub fn HostCapabilityManifest.grants(manifest: HostCapabilityManifest) -> Vec<HostCapability> {
+    manifest.grants.clone()
+}
+
+@derive(Eq, Show)
+pub struct HostCapabilityDenied { pub capability: HostCapability }
+
+@derive(Copy, Eq, Show)
+pub struct HostResourceLimits {
+    pub max_memory_bytes: u64
+    pub max_fuel: u64
+    pub deadline_ms: u64
+}
+
+pub fn HostResourceLimits.default_limits() -> HostResourceLimits {
+    HostResourceLimits {
+        max_memory_bytes: 256 * 1024 * 1024,
+        max_fuel: 10_000_000,
+        deadline_ms: 1_000,
+    }
+}
+
+@derive(Eq, Show)
+pub enum HostLimitsError {
+    Zero { field: str }
+    AboveMaximum { field: str, value: u64, maximum: u64 }
+}
+
+pub fn HostResourceLimits.validate(limits: HostResourceLimits) -> () fails { HostLimitsError } {
+    if limits.max_memory_bytes == 0 {
+        fail HostLimitsError.Zero { field: "max-memory-bytes".clone() }
+    }
+    if limits.max_memory_bytes > HOST_MAX_MEMORY_BYTES {
+        fail HostLimitsError.AboveMaximum {
+            field: "max-memory-bytes".clone(),
+            value: limits.max_memory_bytes,
+            maximum: HOST_MAX_MEMORY_BYTES,
+        }
+    }
+    if limits.max_fuel == 0 { fail HostLimitsError.Zero { field: "max-fuel".clone() } }
+    if limits.max_fuel > HOST_MAX_FUEL {
+        fail HostLimitsError.AboveMaximum {
+            field: "max-fuel".clone(),
+            value: limits.max_fuel,
+            maximum: HOST_MAX_FUEL,
+        }
+    }
+    if limits.deadline_ms == 0 { fail HostLimitsError.Zero { field: "deadline-ms".clone() } }
+    if limits.deadline_ms > HOST_MAX_DEADLINE_MS {
+        fail HostLimitsError.AboveMaximum {
+            field: "deadline-ms".clone(),
+            value: limits.deadline_ms,
+            maximum: HOST_MAX_DEADLINE_MS,
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct HostConfig {
+    pub mode: HostMode
+    pub capabilities: HostCapabilityManifest
+    pub limits: HostResourceLimits
+}
+
+@derive(Eq, Show)
+pub enum HostAction {
+    Help
+    Version
+    Run(HostConfig)
+}
+
+@derive(Eq, Show)
+pub enum HostArgsError {
+    MissingMode
+    MissingValue { option: str }
+    InvalidValue { option: str, value: str, reason: str }
+    UnknownOption { option: str }
+    UnexpectedArgument { argument: str }
+    DuplicateOption { option: str }
+    InvalidLimits { problem: HostLimitsError }
+}
+
+priv fn parse_host_mode(value: str) -> HostMode fails { HostArgsError } {
+    if value == "native" { return .Native }
+    if value == "wasm" { return .Wasm }
+    fail HostArgsError.InvalidValue {
+        option: "--mode".clone(),
+        value: value.clone(),
+        reason: "expected native or wasm".clone(),
+    }
+}
+
+priv fn host_option_value(args: Vec<str>, index: u64, option: str) -> (str, u64) fails { HostArgsError } {
+    if index + 1 >= args.len() {
+        fail HostArgsError.MissingValue { option: option.clone() }
+    }
+    (args[index + 1].clone(), index + 1)
+}
+
+priv fn parse_host_u64(option: str, value: str) -> u64 fails { HostArgsError } {
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(value)?)
+    } catch {
+        _ => .None
+    }
+    match parsed {
+        .Some(number) => number,
+        .None => fail HostArgsError.InvalidValue {
+            option: option.clone(),
+            value: value.clone(),
+            reason: "expected unsigned integer".clone(),
+        },
+    }
+}
+
+/// Parses freemix-plugin-host CLI options without reading process-global state.
+pub fn parse_host_args(args: Vec<str>) -> HostAction fails { HostArgsError } {
+    if args.len() > 0 && (args[0] == "-h" || args[0] == "--help") {
+        if args.len() > 1 {
+            fail HostArgsError.UnexpectedArgument { argument: args[1].clone() }
+        }
+        return HostAction.Help
+    }
+    if args.len() > 0 && (args[0] == "-V" || args[0] == "--version") {
+        if args.len() > 1 {
+            fail HostArgsError.UnexpectedArgument { argument: args[1].clone() }
+        }
+        return HostAction.Version
+    }
+    let mode: Option<HostMode> = .None
+    let capabilities = HostCapabilityManifest.deny_all()
+    let limits = HostResourceLimits.default_limits()
+    let memory_set = false
+    let fuel_set = false
+    let deadline_set = false
+    let index: u64 = 0
+    while index < args.len() {
+        let option = args[index].clone()
+        if option == "--mode" {
+            if mode is .Some(_) { fail HostArgsError.DuplicateOption { option } }
+            let pair = host_option_value(args.clone(), index, option.clone())?
+            mode = .Some(parse_host_mode(pair.0)?)
+            index = pair.1
+        } else if option == "--allow-fs-read" || option == "--allow-fs-write" {
+            let pair = host_option_value(args.clone(), index, option.clone())?
+            if pair.0.is_empty() {
+                fail HostArgsError.InvalidValue {
+                    option: option.clone(),
+                    value: pair.0.clone(),
+                    reason: "value must not be empty".clone(),
+                }
+            }
+            let access = if option == "--allow-fs-read" { HostFilesystemAccess.Read } else { HostFilesystemAccess.Write }
+            HostCapabilityManifest.grant(mut capabilities, HostCapability.Filesystem { access, path: pair.0.clone() })
+            index = pair.1
+        } else if option == "--allow-network" {
+            let pair = host_option_value(args.clone(), index, option.clone())?
+            if pair.0.is_empty() {
+                fail HostArgsError.InvalidValue {
+                    option: option.clone(),
+                    value: pair.0.clone(),
+                    reason: "value must not be empty".clone(),
+                }
+            }
+            HostCapabilityManifest.grant(mut capabilities, HostCapability.Network { endpoint: pair.0.clone() })
+            index = pair.1
+        } else if option == "--allow-clock" {
+            let pair = host_option_value(args.clone(), index, option.clone())?
+            let access = if pair.0 == "monotonic" {
+                HostClockAccess.Monotonic
+            } else if pair.0 == "wall" {
+                HostClockAccess.Wall
+            } else {
+                fail HostArgsError.InvalidValue {
+                    option: option.clone(),
+                    value: pair.0.clone(),
+                    reason: "expected monotonic or wall".clone(),
+                }
+            }
+            HostCapabilityManifest.grant(mut capabilities, HostCapability.Clock { access })
+            index = pair.1
+        } else if option == "--allow-command" {
+            let pair = host_option_value(args.clone(), index, option.clone())?
+            if pair.0.is_empty() {
+                fail HostArgsError.InvalidValue {
+                    option: option.clone(),
+                    value: pair.0.clone(),
+                    reason: "value must not be empty".clone(),
+                }
+            }
+            HostCapabilityManifest.grant(mut capabilities, HostCapability.Command { name: pair.0.clone() })
+            index = pair.1
+        } else if option == "--max-memory-bytes" {
+            if memory_set { fail HostArgsError.DuplicateOption { option } }
+            let pair = host_option_value(args.clone(), index, option.clone())?
+            limits.max_memory_bytes = parse_host_u64(option.clone(), pair.0)?
+            memory_set = true
+            index = pair.1
+        } else if option == "--max-fuel" {
+            if fuel_set { fail HostArgsError.DuplicateOption { option } }
+            let pair = host_option_value(args.clone(), index, option.clone())?
+            limits.max_fuel = parse_host_u64(option.clone(), pair.0)?
+            fuel_set = true
+            index = pair.1
+        } else if option == "--deadline-ms" {
+            if deadline_set { fail HostArgsError.DuplicateOption { option } }
+            let pair = host_option_value(args.clone(), index, option.clone())?
+            limits.deadline_ms = parse_host_u64(option.clone(), pair.0)?
+            deadline_set = true
+            index = pair.1
+        } else if option == "-h" || option == "--help" || option == "-V" || option == "--version" {
+            fail HostArgsError.UnexpectedArgument { argument: option.clone() }
+        } else if option.starts_with("-") {
+            fail HostArgsError.UnknownOption { option: option.clone() }
+        } else {
+            fail HostArgsError.UnexpectedArgument { argument: option.clone() }
+        }
+        index += 1
+    }
+    match mode {
+        .None => fail HostArgsError.MissingMode,
+        .Some(value) => {
+            let invalid: Option<HostLimitsError> = try {
+                HostResourceLimits.validate(limits.clone())?
+                .None
+            } catch {
+                problem => .Some(problem)
+            }
+            if invalid is .Some(problem) {
+                fail HostArgsError.InvalidLimits { problem: problem.clone() }
+            }
+            HostAction.Run(HostConfig {
+                mode: value,
+                capabilities,
+                limits,
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle and newline control protocol
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum HostLifecycleState { Starting, Ready, ShuttingDown, Stopped, Failed }
+
+pub fn HostLifecycleState.label(state: HostLifecycleState) -> str {
+    match state {
+        .Starting => "starting"
+        .Ready => "ready"
+        .ShuttingDown => "shutting-down"
+        .Stopped => "stopped"
+        .Failed => "failed"
+    }
+}
+
+@derive(Eq, Show)
+pub struct HostLifecycle { pub state: HostLifecycleState }
+
+@derive(Eq, Show)
+pub struct HostLifecycleError { pub from: HostLifecycleState, pub to: HostLifecycleState }
+
+pub fn HostLifecycle.new() -> HostLifecycle { HostLifecycle { state: .Starting } }
+
+pub fn HostLifecycle.transition(
+    mut lifecycle: HostLifecycle,
+    next: HostLifecycleState,
+) -> () fails { HostLifecycleError } {
+    let valid = match lifecycle.state {
+        .Starting => next is .Ready || next is .Failed,
+        .Ready => next is .ShuttingDown || next is .Failed,
+        .ShuttingDown => next is .Stopped || next is .Failed,
+        .Stopped => false,
+        .Failed => false,
+    }
+    if !valid {
+        fail HostLifecycleError { from: lifecycle.state, to: next }
+    }
+    lifecycle.state = next
+}
+
+/// Strips trailing CR/LF bytes from a control line (the Rust loop trims them).
+pub fn trim_control_line(text: str) -> str {
+    let end = text.len()
+    while end > 0 {
+        let b = std.text.byte(text, end - 1)
+        if b == 10 || b == 13 {
+            let slice: view str = text[0..end - 1]
+            return slice.to_owned()
+        }
+        let full: view str = text[0..end]
+        return full.to_owned()
+    }
+    text.clone()
+}
+
+/// Applies one newline-delimited control line, returning the reply line (no
+/// trailing newline) exactly as freemix-plugin-host's control loop writes it.
+pub fn handle_control_line(lifecycle: HostLifecycle, raw_line: str) -> str {
+    let lc = lifecycle.clone()
+    let line = trim_control_line(raw_line)
+    if line.len() > HOST_MAX_CONTROL_LINE_BYTES - 1 {
+        return "error control line exceeds 4096 bytes"
+    }
+    if line.is_empty() { return "error empty control command" }
+    if line == "ping" {
+        return "pong"
+    }
+    if line == "status" {
+        return "status ${HostLifecycleState.label(lc.state)}"
+    }
+    if line == "shutdown" {
+        let transitioned = try {
+            lc.transition(.ShuttingDown)?
+            true
+        } catch {
+            _ => false
+        }
+        if !transitioned { return "error invalid lifecycle transition" }
+        let stopped = try {
+            lc.transition(.Stopped)?
+            true
+        } catch {
+            _ => false
+        }
+        let _ = stopped
+        return "shutting-down"
+    }
+    "error unknown control command `${line}`"
+}
+
+// ---------------------------------------------------------------------------
+// Framed host/child message payloads
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum RackStageSpec {
+    Trim { gain_millidb: i32, bypassed: bool }
+    Polarity { bypassed: bool }
+    SoftClip { threshold_millidb: i32, bypassed: bool }
+}
+
+@derive(Eq, Show)
+pub enum HostRequest {
+    Hello { api_major: u16, api_minor: u16 }
+    Shutdown
+    ControlLine { line: str }
+    InvalidControlUtf8
+    PluginLine { line: str }
+    InvalidPluginLineUtf8
+    ProcessRack { stages: Vec<RackStageSpec>, samples_bits: Vec<u32> }
+    Malformed { detail: str }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChildUsage {
+    pub memory_bytes: u64
+    pub fuel: u64
+    pub operation_ms: u64
+}
+
+pub fn ChildUsage.none() -> ChildUsage {
+    ChildUsage { memory_bytes: 0, fuel: 0, operation_ms: 0 }
+}
+
+@derive(Eq, Show)
+pub enum ChildSignal {
+    Ready
+    Heartbeat { usage: ChildUsage }
+    Reply { request_tag: u32, ok: bool, text: str }
+    RackSamples { samples: Vec<f32> }
+    Fatal { detail: str }
+    Malformed { detail: str }
+}
+
+@derive(Eq, Show)
+pub struct HostReply {
+    pub message_id: u64
+    pub payload: Vec<u8>,
+}
+
+pub fn encode_host_hello(api_major: u16, api_minor: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(HOST_MSG_HELLO)
+    out.push_u16_le(api_major)
+    out.push_u16_le(api_minor)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_host_shutdown() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(HOST_MSG_SHUTDOWN)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_host_control(line: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(HOST_MSG_CONTROL)
+    out.push_str(line)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_host_plugin_line(line: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(HOST_MSG_PLUGIN_LINE)
+    out.push_str(line)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_host_process_rack(stages: Vec<RackStageSpec>, samples: Vec<f32>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(HOST_MSG_RACK)
+    out.push_u16_le(stages.len().to_u16())
+    for stage in stages {
+        match stage {
+            .Trim { gain_millidb, bypassed } => {
+                out.push_byte(RACK_STAGE_TRIM)
+                out.push_u32_le(gain_millidb.to_u32())
+                out.push_byte(if bypassed { 1u8 } else { 0u8 })
+            }
+            .Polarity { bypassed } => {
+                out.push_byte(RACK_STAGE_POLARITY)
+                out.push_u32_le(0u32)
+                out.push_byte(if bypassed { 1u8 } else { 0u8 })
+            }
+            .SoftClip { threshold_millidb, bypassed } => {
+                out.push_byte(RACK_STAGE_SOFTCLIP)
+                out.push_u32_le(threshold_millidb.to_u32())
+                out.push_byte(if bypassed { 1u8 } else { 0u8 })
+            }
+        }
+    }
+    out.push_u32_le(samples.len().to_u32())
+    for sample in samples {
+        out.push_u32_le(std.f32.to_bits(sample))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_child_ready() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(CHILD_SIGNAL_READY)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_child_heartbeat(usage: ChildUsage) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(CHILD_SIGNAL_HEARTBEAT)
+    out.push_u64_le(usage.memory_bytes)
+    out.push_u64_le(usage.fuel)
+    out.push_u64_le(usage.operation_ms)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_child_reply(request_tag: u8, ok: bool, text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(CHILD_SIGNAL_REPLY)
+    out.push_byte(request_tag)
+    out.push_byte(if ok { 1u8 } else { 0u8 })
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_child_rack(samples: Vec<f32>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(CHILD_SIGNAL_RACK)
+    out.push_u32_le(samples.len().to_u32())
+    for sample in samples {
+        out.push_u32_le(std.f32.to_bits(sample))
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_child_fatal(detail: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(CHILD_SIGNAL_FATAL)
+    out.push_str(detail)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_u32_le_bytes(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1].to_u32() << 8)
+        | (bytes[at + 2].to_u32() << 16)
+        | (bytes[at + 3].to_u32() << 24)
+}
+
+/// Decodes a host -> child request payload.
+pub fn decode_host_request(payload: Vec<u8>) -> HostRequest {
+    if payload.is_empty() { return .Malformed { detail: "empty payload".clone() } }
+    let tag = payload[0]
+    if tag == HOST_MSG_HELLO {
+        if payload.len() != 5 {
+            return .Malformed { detail: "hello payload must be 5 bytes".clone() }
+        }
+        let major = payload[1].to_u16() | (payload[2].to_u16() << 8)
+        let minor = payload[3].to_u16() | (payload[4].to_u16() << 8)
+        return .Hello { api_major: major, api_minor: minor }
+    }
+    if tag == HOST_MSG_SHUTDOWN {
+        if payload.len() != 1 {
+            return .Malformed { detail: "shutdown payload must be 1 byte".clone() }
+        }
+        return .Shutdown
+    }
+    if tag == HOST_MSG_CONTROL || tag == HOST_MSG_PLUGIN_LINE {
+        let body = payload[1..payload.len()].to_vec()
+        let bytes = std.bytes.Bytes.from_vec(body)
+        let text: Option<str> = try {
+            .Some(std.bytes.Bytes.into_str(move bytes)?)
+        } catch {
+            _ => .None
+        }
+        match text {
+            .None => {
+                if tag == HOST_MSG_CONTROL { return .InvalidControlUtf8 }
+                return .InvalidPluginLineUtf8
+            }
+            .Some(line) => {
+                if tag == HOST_MSG_CONTROL { return .ControlLine { line: line.clone() } }
+                return .PluginLine { line: line.clone() }
+            }
+        }
+    }
+    if tag == HOST_MSG_RACK {
+        if payload.len() < 3 {
+            return .Malformed { detail: "rack payload truncated".clone() }
+        }
+        let stage_count = payload[1].to_u16() | (payload[2].to_u16() << 8)
+        let cursor: u64 = 3
+        let stages: Vec<RackStageSpec> = Vec.new()
+        let mut_stage: u64 = 0
+        while mut_stage < stage_count.to_u64() {
+            if cursor + 6 > payload.len() {
+                return .Malformed { detail: "rack stage truncated".clone() }
+            }
+            let stage_tag = payload[cursor]
+            let param = read_u32_le_bytes(payload.view_of(), cursor + 1).to_i32()
+            let bypassed = payload[cursor + 5] != 0
+            if stage_tag == RACK_STAGE_TRIM {
+                stages.push(RackStageSpec.Trim { gain_millidb: param, bypassed })
+            } else if stage_tag == RACK_STAGE_POLARITY {
+                stages.push(RackStageSpec.Polarity { bypassed })
+            } else if stage_tag == RACK_STAGE_SOFTCLIP {
+                stages.push(RackStageSpec.SoftClip { threshold_millidb: param, bypassed })
+            } else {
+                return .Malformed { detail: "unknown rack stage tag".clone() }
+            }
+            cursor += 6
+            mut_stage += 1
+        }
+        if cursor + 4 > payload.len() {
+            return .Malformed { detail: "rack sample count truncated".clone() }
+        }
+        let sample_count = read_u32_le_bytes(payload.view_of(), cursor).to_u64()
+        cursor += 4
+        if cursor + sample_count * 4 != payload.len() {
+            return .Malformed { detail: "rack samples length mismatch".clone() }
+        }
+        let samples_bits: Vec<u32> = Vec.new()
+        let i: u64 = 0
+        while i < sample_count {
+            samples_bits.push(read_u32_le_bytes(payload.view_of(), cursor + i * 4))
+            i += 1
+        }
+        return .ProcessRack { stages, samples_bits }
+    }
+    .Malformed { detail: "unknown host request tag" }
+}
+
+/// Decodes a child -> host signal payload.
+pub fn decode_child_signal(payload: Vec<u8>) -> ChildSignal {
+    if payload.is_empty() { return .Malformed { detail: "empty payload".clone() } }
+    let tag = payload[0]
+    if tag == CHILD_SIGNAL_READY {
+        if payload.len() != 1 { return .Malformed { detail: "ready payload must be 1 byte".clone() } }
+        return .Ready
+    }
+    if tag == CHILD_SIGNAL_HEARTBEAT {
+        if payload.len() != 25 { return .Malformed { detail: "heartbeat payload must be 25 bytes".clone() } }
+        let mem = read_u64_le_bytes(payload.view_of(), 1)
+        let fuel = read_u64_le_bytes(payload.view_of(), 9)
+        let op = read_u64_le_bytes(payload.view_of(), 17)
+        return .Heartbeat { usage: ChildUsage { memory_bytes: mem, fuel, operation_ms: op } }
+    }
+    if tag == CHILD_SIGNAL_REPLY {
+        if payload.len() < 7 { return .Malformed { detail: "reply payload truncated".clone() } }
+        let request_tag = payload[1].to_u32()
+        let ok = payload[2] != 0
+        let text_len = read_u32_le_bytes(payload.view_of(), 3).to_u64()
+        if 7 + text_len != payload.len() {
+            return .Malformed { detail: "reply text length mismatch".clone() }
+        }
+        let body = payload[7..payload.len()].to_vec()
+        let bytes = std.bytes.Bytes.from_vec(body)
+        let text: Option<str> = try {
+            .Some(std.bytes.Bytes.into_str(move bytes)?)
+        } catch {
+            _ => .None
+        }
+        match text {
+            .Some(value) => return .Reply { request_tag, ok, text: value.clone() },
+            .None => return .Malformed { detail: "reply text is not UTF-8".clone() },
+        }
+    }
+    if tag == CHILD_SIGNAL_RACK {
+        if payload.len() < 5 { return .Malformed { detail: "rack reply truncated".clone() } }
+        let count = read_u32_le_bytes(payload.view_of(), 1).to_u64()
+        if 5 + count * 4 != payload.len() {
+            return .Malformed { detail: "rack reply length mismatch".clone() }
+        }
+        let samples: Vec<f32> = Vec.new()
+        let i: u64 = 0
+        while i < count {
+            samples.push(std.f32.from_bits(read_u32_le_bytes(payload.view_of(), 5 + i * 4)))
+            i += 1
+        }
+        return .RackSamples { samples }
+    }
+    if tag == CHILD_SIGNAL_FATAL {
+        let body = payload[1..payload.len()].to_vec()
+        let bytes = std.bytes.Bytes.from_vec(body)
+        let detail: Option<str> = try {
+            .Some(std.bytes.Bytes.into_str(move bytes)?)
+        } catch {
+            _ => .None
+        }
+        match detail {
+            .Some(value) => return .Fatal { detail: value.clone() },
+            .None => return .Malformed { detail: "fatal detail is not UTF-8".clone() },
+        }
+    }
+    .Malformed { detail: "unknown child signal tag" }
+}
+
+priv fn read_u64_le_bytes(bytes: [u8], at: u64) -> u64 {
+    read_u32_le_bytes(bytes, at).to_u64() | (read_u32_le_bytes(bytes, at + 4).to_u64() << 32)
+}
+
+// ---------------------------------------------------------------------------
+// Plugin command line surface over freemix.plugin_api.PluginHost
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub enum HostPluginCommandLine {
+    Discover { plugin: str, api_major: u16, api_minor: u16, state_version: u32 }
+    Validate { plugin: str }
+    Load { plugin: str }
+    Start { plugin: str }
+    Stop { plugin: str }
+    RequestCapability { plugin: str, capability: str }
+    DecideCapability { plugin: str, capability: str, decision: freemix.plugin_api.CapabilityDecision }
+    Heartbeat { plugin: str, sequence: u64, sent_at_millis: u64, deadline_millis: u64 }
+    Quarantine { plugin: str, kind: str, detail: str }
+}
+
+priv fn parse_required_u64(value: str, field: str) -> u64 fails { HostProtocolError } {
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(value)?)
+    } catch {
+        _ => .None
+    }
+    match parsed {
+        .Some(v) => v,
+        .None => fail HostProtocolError.BadNumber { field: field.clone() },
+    }
+}
+
+priv fn split_words(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for part in line.split(" ") {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    out
+}
+
+/// Parses one textual plugin-host command line.
+pub fn parse_plugin_command_line(line: str) -> HostPluginCommandLine fails { HostProtocolError } {
+    let words = split_words(line)
+    if words.is_empty() { fail HostProtocolError.BadCommand { detail: "empty command".clone() } }
+    let command = words[0].clone()
+    if command == "discover" {
+        if words.len() != 5 {
+            fail HostProtocolError.BadCommand { detail: "discover needs id api_major api_minor state_version".clone() }
+        }
+        let major = parse_required_u64(words[2].clone(), "api_major")?
+        let minor = parse_required_u64(words[3].clone(), "api_minor")?
+        let version = parse_required_u64(words[4].clone(), "state_version")?
+        if major > 65535 || minor > 65535 || version > 4294967295 {
+            fail HostProtocolError.BadNumber { field: "manifest version".clone() }
+        }
+        return .Discover {
+            plugin: words[1].clone(),
+            api_major: major.to_u16(),
+            api_minor: minor.to_u16(),
+            state_version: version.to_u32(),
+        }
+    }
+    if command == "validate" || command == "load" || command == "start" || command == "stop" {
+        if words.len() != 2 {
+            fail HostProtocolError.BadCommand { detail: "command needs one plugin id".clone() }
+        }
+        if command == "validate" { return .Validate { plugin: words[1].clone() } }
+        if command == "load" { return .Load { plugin: words[1].clone() } }
+        if command == "start" { return .Start { plugin: words[1].clone() } }
+        return .Stop { plugin: words[1].clone() }
+    }
+    if command == "request" {
+        if words.len() != 3 {
+            fail HostProtocolError.BadCommand { detail: "request needs plugin id and capability".clone() }
+        }
+        return .RequestCapability { plugin: words[1].clone(), capability: words[2].clone() }
+    }
+    if command == "decide" {
+        if words.len() != 4 {
+            fail HostProtocolError.BadCommand { detail: "decide needs plugin id capability grant|deny".clone() }
+        }
+        let decision = if words[3] == "grant" {
+            freemix.plugin_api.CapabilityDecision.Granted
+        } else if words[3] == "deny" {
+            freemix.plugin_api.CapabilityDecision.Denied
+        } else {
+            fail HostProtocolError.BadCommand { detail: "decision must be grant or deny".clone() }
+        }
+        return .DecideCapability {
+            plugin: words[1].clone(),
+            capability: words[2].clone(),
+            decision,
+        }
+    }
+    if command == "heartbeat" {
+        if words.len() != 5 {
+            fail HostProtocolError.BadCommand { detail: "heartbeat needs plugin id sequence sent_at deadline".clone() }
+        }
+        return .Heartbeat {
+            plugin: words[1].clone(),
+            sequence: parse_required_u64(words[2].clone(), "sequence")?,
+            sent_at_millis: parse_required_u64(words[3].clone(), "sent_at")?,
+            deadline_millis: parse_required_u64(words[4].clone(), "deadline")?,
+        }
+    }
+    if command == "quarantine" {
+        if words.len() < 3 {
+            fail HostProtocolError.BadCommand { detail: "quarantine needs plugin id and reason".clone() }
+        }
+        if words[2] == "crash" {
+            return .Quarantine { plugin: words[1].clone(), kind: "crash".clone(), detail: "".clone() }
+        }
+        if words[2] == "deadline" {
+            if words.len() != 4 {
+                fail HostProtocolError.BadCommand { detail: "deadline quarantine needs a millisecond value".clone() }
+            }
+            let _ = parse_required_u64(words[3].clone(), "deadline_millis")?
+            return .Quarantine { plugin: words[1].clone(), kind: "deadline".clone(), detail: words[3].clone() }
+        }
+        if words[2] == "policy" {
+            let detail = if words.len() > 3 { words[3].clone() } else { "policy".clone() }
+            return .Quarantine { plugin: words[1].clone(), kind: "policy".clone(), detail }
+        }
+        fail HostProtocolError.BadCommand { detail: "unknown quarantine reason".clone() }
+    }
+    fail HostProtocolError.BadCommand { detail: "unknown plugin command `${command}`".clone() }
+}
+
+priv fn host_rejection_label(code: freemix.plugin_api.HostRejectionCode) -> str {
+    match code {
+        .NotFound => "not-found"
+        .Conflict => "conflict"
+        .InvalidCommand => "invalid-command"
+        .Unavailable => "unavailable"
+        .ResourceExhausted => "resource-exhausted"
+        .DeadlineExceeded => "deadline-exceeded"
+    }
+}
+
+priv fn command_result_label(result: freemix.plugin_api.PluginCommandResult) -> str {
+    match result {
+        .Discovered => "discovered"
+        .Validated => "validated"
+        .Loaded => "loaded"
+        .Started => "started"
+        .Stopped => "stopped"
+        .CapabilityRequested => "capability-requested"
+        .CapabilityDecided(_) => "capability-decided"
+        .SnapshotStored => "snapshot-stored"
+        .HeartbeatRecorded => "heartbeat-recorded"
+        .Quarantined => "quarantined"
+    }
+}
+
+/// Executes one parsed plugin command line against a PluginHost, returning a
+/// deterministic textual reply (`ok ...` or `rejected <code> <message>`).
+pub fn execute_plugin_command_line(
+    mut host: freemix.plugin_api.PluginHost,
+    line: HostPluginCommandLine,
+    now_millis: u64,
+) -> str {
+    let plugin_id = match line {
+        .Discover { plugin, .. } => freemix.plugin_api.PluginId.new(plugin.clone()),
+        .Validate { plugin } => freemix.plugin_api.PluginId.new(plugin.clone()),
+        .Load { plugin } => freemix.plugin_api.PluginId.new(plugin.clone()),
+        .Start { plugin } => freemix.plugin_api.PluginId.new(plugin.clone()),
+        .Stop { plugin } => freemix.plugin_api.PluginId.new(plugin.clone()),
+        .RequestCapability { plugin, .. } => freemix.plugin_api.PluginId.new(plugin.clone()),
+        .DecideCapability { plugin, .. } => freemix.plugin_api.PluginId.new(plugin.clone()),
+        .Heartbeat { plugin, .. } => freemix.plugin_api.PluginId.new(plugin.clone()),
+        .Quarantine { plugin, .. } => freemix.plugin_api.PluginId.new(plugin.clone()),
+    }
+    let command = match line {
+        .Discover { plugin, api_major, api_minor, state_version } => {
+            let manifest = freemix.plugin_api.PluginManifest.new(
+                freemix.plugin_api.PluginId.new(plugin.clone()),
+                freemix.plugin_api.ApiVersion.new(api_major, api_minor),
+                freemix.plugin_api.StateVersion.new(state_version),
+            )
+            freemix.plugin_api.PluginCommand.Discover(manifest)
+        }
+        .Validate { plugin } => freemix.plugin_api.PluginCommand.Validate {
+            plugin_id: freemix.plugin_api.PluginId.new(plugin.clone()),
+        },
+        .Load { plugin } => freemix.plugin_api.PluginCommand.Load {
+            plugin_id: freemix.plugin_api.PluginId.new(plugin.clone()),
+            snapshot: .None,
+        },
+        .Start { plugin } => freemix.plugin_api.PluginCommand.Start {
+            plugin_id: freemix.plugin_api.PluginId.new(plugin.clone()),
+        },
+        .Stop { plugin } => freemix.plugin_api.PluginCommand.Stop {
+            plugin_id: freemix.plugin_api.PluginId.new(plugin.clone()),
+        },
+        .RequestCapability { plugin, capability } => freemix.plugin_api.PluginCommand.RequestCapability {
+            plugin_id: freemix.plugin_api.PluginId.new(plugin.clone()),
+            capability: freemix.plugin_api.CapabilityId.new(capability.clone()),
+        },
+        .DecideCapability { plugin, capability, decision } => freemix.plugin_api.PluginCommand.DecideCapability {
+            plugin_id: freemix.plugin_api.PluginId.new(plugin.clone()),
+            capability: freemix.plugin_api.CapabilityId.new(capability.clone()),
+            decision,
+        },
+        .Heartbeat { plugin, sequence, sent_at_millis, deadline_millis } => freemix.plugin_api.PluginCommand.Heartbeat {
+            plugin_id: freemix.plugin_api.PluginId.new(plugin.clone()),
+            heartbeat: freemix.plugin_api.HeartbeatMessage.new(
+                sequence,
+                sent_at_millis,
+                freemix.plugin_api.Deadline.from_millis(deadline_millis),
+            ),
+        },
+        .Quarantine { plugin, kind, detail } => {
+            let reason = if kind == "crash" {
+                freemix.plugin_api.QuarantineReason.Crashed
+            } else if kind == "deadline" {
+                let numeric = try {
+                    std.num.parse_u64(detail.clone())?
+                } catch {
+                    _ => 0
+                }
+                freemix.plugin_api.QuarantineReason.DeadlineMissed { deadline_millis: numeric }
+            } else {
+                freemix.plugin_api.QuarantineReason.Policy(detail.clone())
+            }
+            freemix.plugin_api.PluginCommand.Quarantine {
+                plugin_id: freemix.plugin_api.PluginId.new(plugin.clone()),
+                reason,
+            }
+        }
+    }
+    let _ = plugin_id
+    let outcome = host.execute(command, now_millis)
+    if outcome.applied {
+        let result_text = match outcome.result {
+            .Some(result) => command_result_label(result),
+            .None => "ok".clone(),
+        }
+        return "ok ${result_text}"
+    }
+    match outcome.rejection {
+        .Some(rejection) => {
+            let code = host_rejection_label(rejection.code)
+            "rejected ${code} ${rejection.message}"
+        }
+        .None => "rejected invalid-command unknown rejection".clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure child host state loop
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct ChildHostState {
+    pub api_version: freemix.plugin_api.ApiVersion
+    pub lifecycle: HostLifecycle
+    pub host: freemix.plugin_api.PluginHost
+    pub limits: IpcLimits
+    pub decoder: IpcStream
+    pub now_ms: u64
+    pub shutdown: bool
+    pub rack_stages: Vec<freemix.plugin_api.ReferenceStage>
+}
+
+pub fn ChildHostState.new(
+    api_version: freemix.plugin_api.ApiVersion,
+    host: freemix.plugin_api.PluginHost,
+    limits: IpcLimits,
+) -> ChildHostState fails { IpcError } {
+    ChildHostState {
+        api_version,
+        lifecycle: HostLifecycle.new(),
+        host: host.clone(),
+        limits,
+        decoder: IpcStream.new(limits)?,
+        now_ms: 0,
+        shutdown: false,
+        rack_stages: Vec.new(),
+    }
+}
+
+fn reference_stage_from_spec(spec: RackStageSpec) -> freemix.plugin_api.ReferenceStage {
+    match spec {
+        .Trim { gain_millidb, bypassed } => freemix.plugin_api.ReferenceStage {
+            plugin: freemix.plugin_api.PluginId.new(freemix.plugin_api.REFERENCE_TRIM),
+            bypassed,
+            processor: freemix.plugin_api.ReferenceProcessor.Trim { gain_millidb },
+        },
+        .Polarity { bypassed } => freemix.plugin_api.ReferenceStage {
+            plugin: freemix.plugin_api.PluginId.new(freemix.plugin_api.REFERENCE_POLARITY),
+            bypassed,
+            processor: freemix.plugin_api.ReferenceProcessor.Polarity,
+        },
+        .SoftClip { threshold_millidb, bypassed } => freemix.plugin_api.ReferenceStage {
+            plugin: freemix.plugin_api.PluginId.new(freemix.plugin_api.REFERENCE_SOFTCLIP),
+            bypassed,
+            processor: freemix.plugin_api.ReferenceProcessor.SoftClip { threshold_millidb },
+        },
+    }
+}
+
+priv fn transition_copy(
+    mut lifecycle: HostLifecycle,
+    next: HostLifecycleState,
+) -> HostLifecycle {
+    let _ = try {
+        lifecycle.transition(next)?
+        true
+    } catch {
+        _ => false
+    }
+    lifecycle
+}
+
+fn handle_request(
+    mut state: ChildHostState,
+    message_id: u64,
+    payload: Vec<u8>,
+) -> HostReply {
+    let request = decode_host_request(payload)
+    match request {
+        .Hello { api_major, api_minor } => {
+            if state.lifecycle.state != .Starting {
+                let reply = HostReply {
+                    message_id,
+                    payload: encode_child_fatal("host already handshaked"),
+                }
+                return reply
+            }
+            if api_major != state.api_version.major || api_minor != state.api_version.minor {
+                let old_lc = state.lifecycle.clone()
+                state.lifecycle = transition_copy(mut old_lc, .Failed)
+                let reply = HostReply {
+                    message_id,
+                    payload: encode_child_fatal("unsupported plugin API version"),
+                }
+                return reply
+            }
+            let old_lc = state.lifecycle.clone()
+            state.lifecycle = transition_copy(mut old_lc, .Ready)
+            if state.lifecycle.state != .Ready {
+                let reply = HostReply {
+                    message_id,
+                    payload: encode_child_fatal("host cannot become ready"),
+                }
+                return reply
+            }
+            let reply = HostReply { message_id, payload: encode_child_ready() }
+            reply
+        }
+        .Shutdown => {
+            if state.lifecycle.state != .Ready {
+                let reply = HostReply {
+                    message_id,
+                    payload: encode_child_reply(HOST_MSG_SHUTDOWN, false, "host is not ready"),
+                }
+                return reply
+            }
+            let old_lc = state.lifecycle.clone()
+            state.lifecycle = transition_copy(mut old_lc, .ShuttingDown)
+            let old_lc = state.lifecycle.clone()
+            state.lifecycle = transition_copy(mut old_lc, .Stopped)
+            state.shutdown = true
+            let reply = HostReply {
+                message_id,
+                payload: encode_child_reply(HOST_MSG_SHUTDOWN, true, "shutting-down"),
+            }
+            reply
+        }
+        .ControlLine { line } => {
+            if state.lifecycle.state != .Ready {
+                let reply = HostReply {
+                    message_id,
+                    payload: encode_child_reply(HOST_MSG_CONTROL, false, "host is not ready"),
+                }
+                return reply
+            }
+            let reply_text = handle_control_line(state.lifecycle.clone(), line.clone())
+            if trim_control_line(line.clone()) == "shutdown" {
+                let old_lc = state.lifecycle.clone()
+                state.lifecycle = transition_copy(mut old_lc, .ShuttingDown)
+                let old_lc = state.lifecycle.clone()
+                state.lifecycle = transition_copy(mut old_lc, .Stopped)
+                state.shutdown = true
+            }
+            let reply = HostReply {
+                message_id,
+                payload: encode_child_reply(HOST_MSG_CONTROL, true, reply_text),
+            }
+            reply
+        }
+        .InvalidControlUtf8 => {
+            let reply = HostReply {
+                message_id,
+                payload: encode_child_reply(
+                    HOST_MSG_CONTROL,
+                    true,
+                    "error control command is not valid UTF-8",
+                ),
+            }
+            reply
+        }
+        .PluginLine { line } => {
+            if state.lifecycle.state != .Ready {
+                let reply = HostReply {
+                    message_id,
+                    payload: encode_child_reply(HOST_MSG_PLUGIN_LINE, false, "host is not ready"),
+                }
+                return reply
+            }
+            let parsed: Option<HostPluginCommandLine> = try {
+                .Some(parse_plugin_command_line(line.clone())?)
+            } catch {
+                _ => .None
+            }
+            match parsed {
+                .Some(command) => {
+                    let reply_text = execute_plugin_command_line(mut state.host, command, state.now_ms)
+                    let reply = HostReply {
+                        message_id,
+                        payload: encode_child_reply(HOST_MSG_PLUGIN_LINE, true, reply_text),
+                    }
+                    reply
+                }
+                .None => {
+                    let reply = HostReply {
+                        message_id,
+                        payload: encode_child_reply(HOST_MSG_PLUGIN_LINE, false, "error malformed command line"),
+                    }
+                    reply
+                }
+            }
+        }
+        .InvalidPluginLineUtf8 => {
+            let reply = HostReply {
+                message_id,
+                payload: encode_child_reply(
+                    HOST_MSG_PLUGIN_LINE,
+                    false,
+                    "error command is not valid UTF-8",
+                ),
+            }
+            reply
+        }
+        .ProcessRack { stages, samples_bits } => {
+            let stages_vec: Vec<freemix.plugin_api.ReferenceStage> = Vec.new()
+            for spec in stages {
+                stages_vec.push(reference_stage_from_spec(spec))
+            }
+            state.rack_stages = stages_vec.clone()
+            let samples: Vec<f32> = Vec.new()
+            for bits in samples_bits {
+                samples.push(std.f32.from_bits(bits))
+            }
+            freemix.plugin_api.process_rack(stages_vec, mut samples)
+            let reply = HostReply {
+                message_id,
+                payload: encode_child_rack(samples.clone()),
+            }
+            reply
+        }
+        .Malformed { detail } => {
+            let reply = HostReply {
+                message_id,
+                payload: encode_child_fatal("malformed host message: ${detail}"),
+            }
+            reply
+        }
+    }
+}
+
+/// Pure framed message loop: pushes bytes into the incremental decoder and
+/// returns one framed reply per complete request. Partial frames yield no
+/// reply until the remaining bytes arrive; malformed frames yield a fatal
+/// child signal without trapping.
+pub fn handle_host_message(mut state: ChildHostState, bytes: [u8]) -> Vec<HostReply> {
+    let replies: Vec<HostReply> = Vec.new()
+    IpcStream.push(mut state.decoder, bytes)
+    loop {
+        let broken: Option<IpcError> = .None
+        let next: Option<IpcMessage> = try {
+            state.decoder.next_frame()?
+        } catch {
+            error => {
+                broken = .Some(error)
+                .None
+            }
+        }
+        if broken is .Some(error) {
+            let _ = error
+            replies.push(HostReply {
+                message_id: 0,
+                payload: encode_child_fatal("ipc decode failed"),
+            })
+            let old_lc = state.lifecycle.clone()
+            state.lifecycle = transition_copy(mut old_lc, .Failed)
+            break
+        }
+        match next {
+            .None => break,
+            .Some(message) => {
+                let reply = handle_request(mut state, message.id, message.payload.clone())
+                replies.push(reply)
+            }
+        }
+    }
+    replies
+}
+
+/// Encodes one child HostReply into a complete framed unit using IPC limits.
+pub fn encode_host_reply(reply: HostReply, limits: IpcLimits) -> Vec<u8> fails { IpcError } {
+    let frame = encode_frame(IpcMessage { id: reply.message_id, payload: reply.payload.clone() }, limits)?
+    frame
+}

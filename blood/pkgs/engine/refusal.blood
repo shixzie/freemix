@@ -1,0 +1,124 @@
+namespace freemix.engine
+
+// ---------------------------------------------------------------------------
+// Rejection helpers: every refusal carries a structured FieldIssue, like the
+// Rust engine's `rejection()` helpers.
+// ---------------------------------------------------------------------------
+
+pub fn rejection_with(
+    code: freemix.command.RejectionCode,
+    field: str,
+    issue: str,
+    message: str,
+) -> freemix.command.Rejection {
+    freemix.command.Rejection.new(code, message.clone())
+        .with_field(freemix.command.FieldIssue.new(field.clone(), issue.clone(), message.clone()))
+}
+
+pub fn reject_invalid(field: str, issue: str, message: str) -> freemix.command.Rejection {
+    rejection_with(freemix.command.RejectionCode.InvalidCommand, field, issue, message)
+}
+
+pub fn reject_not_found(field: str, issue: str, message: str) -> freemix.command.Rejection {
+    rejection_with(freemix.command.RejectionCode.NotFound, field, issue, message)
+}
+
+pub fn reject_conflict(field: str, issue: str, message: str) -> freemix.command.Rejection {
+    rejection_with(freemix.command.RejectionCode.Conflict, field, issue, message)
+}
+
+pub fn reject_unavailable(field: str, issue: str, message: str) -> freemix.command.Rejection {
+    rejection_with(freemix.command.RejectionCode.Unavailable, field, issue, message)
+}
+
+pub fn reject_project_locked() -> freemix.command.Rejection {
+    freemix.command.Rejection.new(
+        freemix.command.RejectionCode.Conflict,
+        "the project padlock is engaged",
+    )
+        .with_field(freemix.command.FieldIssue.new("lock", "project_locked", "the project padlock is engaged"))
+        .with_reason(freemix.command.RefusalReason.ProjectLocked)
+}
+
+pub fn reject_input_locked(input: freemix.types.InputId) -> freemix.command.Rejection {
+    let message = "input ${input.value}'s padlock is engaged"
+    freemix.command.Rejection.new(freemix.command.RejectionCode.Conflict, message.clone())
+        .with_field(freemix.command.FieldIssue.new("input", "input_locked", message))
+        .with_reason(freemix.command.RefusalReason.InputLocked {
+            input: freemix.command.WideId.from_u64(input.value),
+        })
+}
+
+pub fn reject_nothing_to_undo() -> freemix.command.Rejection {
+    freemix.command.Rejection.new(freemix.command.RejectionCode.NotFound, "nothing to undo")
+        .with_field(freemix.command.FieldIssue.new("history", "nothing_to_undo", "nothing to undo"))
+        .with_reason(freemix.command.RefusalReason.NothingToUndo)
+}
+
+pub fn reject_nothing_to_redo() -> freemix.command.Rejection {
+    freemix.command.Rejection.new(freemix.command.RejectionCode.NotFound, "nothing to redo")
+        .with_field(freemix.command.FieldIssue.new("history", "nothing_to_redo", "nothing to redo"))
+        .with_reason(freemix.command.RefusalReason.NothingToRedo)
+}
+
+pub fn reject_history_conflict(expected: u64, actual: u64) -> freemix.command.Rejection {
+    freemix.command.Rejection.new(
+        freemix.command.RejectionCode.Conflict,
+        "history expectation does not match the top edit",
+    )
+        .with_field(freemix.command.FieldIssue.new(
+            "expected_edit",
+            "history_conflict",
+            "expected edit ${expected} but the top entry is edit ${actual}",
+        ))
+        .with_reason(freemix.command.RefusalReason.HistoryConflict)
+}
+
+pub fn reject_unknown_input(input: freemix.types.InputId) -> freemix.command.Rejection {
+    let message = "input ${input.value} is not part of this show"
+    freemix.command.Rejection.new(freemix.command.RejectionCode.NotFound, message.clone())
+        .with_field(freemix.command.FieldIssue.new("input", "unknown_input", message))
+        .with_reason(freemix.command.RefusalReason.UnknownId {
+            kind: freemix.command.IdKind.Input,
+            id: freemix.command.WideId.from_u64(input.value),
+        })
+}
+
+pub fn reject_switcher_refusal(reason: freemix.switcher.Refusal) -> freemix.command.Rejection {
+    let token = switcher_refusal_token(reason)
+    let message = "switcher refused: ${token}"
+    freemix.command.Rejection.new(freemix.command.RejectionCode.Conflict, message.clone())
+        .with_field(freemix.command.FieldIssue.new("switcher", token, message))
+}
+
+pub fn switcher_refusal_token(reason: freemix.switcher.Refusal) -> str {
+    match reason {
+        .UnknownInput { .. } => "unknown_input"
+        .InvalidInputId { .. } => "invalid_input_id"
+        .DuplicateInput { .. } => "duplicate_input"
+        .TooManyInputs { .. } => "too_many_inputs"
+        .InputInUse { .. } => "input_in_use"
+        .UnknownMix { .. } => "unknown_mix"
+        .TransitionInProgress { .. } => "transition_in_progress"
+        .NoTBar { .. } => "no_tbar"
+        .ZeroDuration => "zero_duration"
+        .DurationOutOfRange { .. } => "duration_out_of_range"
+        .PreviewEqualsProgram { .. } => "preview_equals_program"
+        .PreviewAlreadySelected { .. } => "preview_already_selected"
+        .SourceAlreadyProgram { .. } => "source_already_program"
+        .InvalidChannel { .. } => "invalid_channel"
+        .OverlayQueueFull { .. } => "overlay_queue_full"
+        .OverlayQueueEmpty { .. } => "overlay_queue_empty"
+        .InvalidStingerSlot { .. } => "invalid_stinger_slot"
+        .UnconfiguredStinger { .. } => "unconfigured_stinger"
+        .StingerMediaUnavailable { .. } => "stinger_media_unavailable"
+        .StingerInFlight { .. } => "stinger_in_flight"
+        .UnknownStreamTarget { .. } => "unknown_stream_target"
+        .StreamNotArmed { .. } => "stream_not_armed"
+        .InvalidRecorderSlot { .. } => "invalid_recorder_slot"
+        .RecorderNotArmed { .. } => "recorder_not_armed"
+        .InvalidOutputSlot { .. } => "invalid_output_slot"
+        .OutputDisabled { .. } => "output_disabled"
+        _ => "refused"
+    }
+}

@@ -1,0 +1,160 @@
+namespace freemix.script
+
+/// Why the host refused one script action.
+@derive(Eq, Show)
+pub struct ScriptRefusal {
+    pub message: str,
+}
+
+/// The host a script acts through: the only capabilities a script has.
+///
+/// The interpreter only ever calls these three operations: the read-only
+/// Program and Preview input numbers, and `act`, which the engine implements
+/// by running an ordinary engine command. A script therefore cannot read
+/// files, clocks, environment, or sockets: its entire authority is this
+/// service, and the interpreter's `needs { ScriptHost }` row is the boundary.
+pub service ScriptHost default ScriptHost.Memory {
+    /// The Program input's 1-based number, `0` when none.
+    fn program() -> u32
+    /// The Preview input's 1-based number, `0` when none.
+    fn preview() -> u32
+    /// Performs one action.
+    fn act(action: ScriptAction) fails { ScriptRefusal }
+}
+
+/// Test/inspection controls for `ScriptHost.Memory`. Scripts never reach
+/// this service; only tests and the host driver call it.
+pub service ScriptHostControl {
+    /// Sets the Program and Preview input numbers at once.
+    fn configure(program: u32, preview: u32)
+    fn set_program(program: u32)
+    fn set_preview(preview: u32)
+    /// Queues a refusal message for the next `act`; queued refusals apply in
+    /// order and an accepted action leaves them untouched.
+    fn refuse_next(message: str)
+    /// Drops queued refusals; recorded actions stay.
+    fn clear_refusals()
+    /// How many queued refusals are left.
+    fn refusals_left() -> u64
+    /// Every action `act` received, in call order, accepted or refused, as a
+    /// fresh independent list.
+    fn actions() -> Vec<ScriptAction>
+    /// Forgets every recorded action.
+    fn clear_actions()
+    /// Forgets actions and refusals.
+    fn reset()
+}
+
+/// The in-memory host state: Program/Preview readings, attempted actions,
+/// and queued refusal messages.
+pub struct ScriptHostMemoryState {
+    pub program: u32,
+    pub preview: u32,
+    pub actions: Vec<ScriptAction>,
+    pub refusals: Vec<str>,
+    pub refusal_at: u64,
+}
+
+/// Deterministic, sandboxed `ScriptHost`: answers from test-configured
+/// readings, records every attempted action, and refuses when the test queued
+/// a refusal. No filesystem, clock, network, or process authority exists in
+/// this layer.
+pub layer ScriptHost.Memory: ScriptHost, ScriptHostControl {
+    let state: std.sync.Mutex<ScriptHostMemoryState> = std.sync.Mutex.new(ScriptHostMemoryState {
+        program: 0u32,
+        preview: 0u32,
+        actions: [],
+        refusals: [],
+        refusal_at: 0u64,
+    })
+
+    fn program() -> u32 {
+        state.with { mut s => s.program }
+    }
+
+    fn preview() -> u32 {
+        state.with { mut s => s.preview }
+    }
+
+    fn act(action: ScriptAction) fails { ScriptRefusal } {
+        let refusal: Option<str> = state.with { mut s =>
+            s.actions.push(action.clone())
+            if s.refusal_at < s.refusals.len() {
+                let message = s.refusals[s.refusal_at].clone()
+                s.refusal_at += 1
+                Option.Some(message)
+            } else {
+                Option.None
+            }
+        }
+        match refusal {
+            .Some(message) => fail ScriptRefusal { message },
+            .None => (),
+        }
+    }
+
+    fn configure(program: u32, preview: u32) {
+        state.with { mut s =>
+            s.program = program
+            s.preview = preview
+        }
+    }
+
+    fn set_program(program: u32) {
+        state.with { mut s => s.program = program }
+    }
+
+    fn set_preview(preview: u32) {
+        state.with { mut s => s.preview = preview }
+    }
+
+    fn refuse_next(message: str) {
+        state.with { mut s => s.refusals.push(message.clone()) }
+    }
+
+    fn clear_refusals() {
+        state.with { mut s =>
+            s.refusals.clear()
+            s.refusal_at = 0u64
+        }
+    }
+
+    fn refusals_left() -> u64 {
+        state.with { mut s =>
+            if s.refusal_at >= s.refusals.len() {
+                0u64
+            } else {
+                s.refusals.len() - s.refusal_at
+            }
+        }
+    }
+
+    fn actions() -> Vec<ScriptAction> {
+        state.with { mut s => s.actions.clone() }
+    }
+
+    fn clear_actions() {
+        state.with { mut s => s.actions.clear() }
+    }
+
+    fn reset() {
+        state.with { mut s =>
+            s.program = 0u32
+            s.preview = 0u32
+            s.actions.clear()
+            s.refusals.clear()
+            s.refusal_at = 0u64
+        }
+    }
+}
+
+/// Runs one action against the active host and turns a host refusal into its
+/// message, leaving the failure policy to the machine.
+priv fn try_host_act(action: ScriptAction) -> Option<str> needs { ScriptHost } {
+    try {
+        ScriptHost.act(action)?
+        Option.None
+    } catch {
+        ScriptRefusal { message } => Option.Some(message),
+    }
+}

@@ -1,0 +1,197 @@
+namespace freemix_cli_main
+
+priv fn parse_usage_fails(args: Vec<str>) -> bool {
+    try {
+        let _ = parse_cli(args)?
+        false
+    } catch {
+        CliUsageError { .. } => true
+    }
+}
+
+test "args: help aliases parse and reject extra arguments" {
+    assert parse_cli(["help"].to_vec())? == CliInvocation.Help
+    assert parse_cli(["--help"].to_vec())? == CliInvocation.Help
+    assert parse_cli(["-h"].to_vec())? == CliInvocation.Help
+    assert parse_usage_fails(["help", "extra"].to_vec())
+}
+
+test "args: new parses path and optional name" {
+    match parse_cli(["new", "studio.freemix"].to_vec())? {
+        .New { path, name } => {
+            assert path == "studio.freemix"
+            assert name == "FreeMix Show"
+        },
+        _ => assert false,
+    }
+    match parse_cli(["new", "studio.freemix", "--name", "Studio Show"].to_vec())? {
+        .New { path, name } => {
+            assert path == "studio.freemix"
+            assert name == "Studio Show"
+        },
+        _ => assert false,
+    }
+    assert parse_usage_fails(["new"].to_vec())
+    assert parse_usage_fails(["new", "a.freemix", "--name"].to_vec())
+    assert parse_usage_fails(["new", "a.freemix", "--bogus"].to_vec())
+    assert parse_usage_fails(["new", "a.freemix", "--name", "  "].to_vec())
+}
+
+test "args: status parses optional --json" {
+    match parse_cli(["status", "show.freemix"].to_vec())? {
+        .Status { path, json } => {
+            assert path == "show.freemix"
+            assert !json
+        },
+        _ => assert false,
+    }
+    match parse_cli(["status", "show.freemix", "--json"].to_vec())? {
+        .Status { path, json } => {
+            assert path == "show.freemix"
+            assert json
+        },
+        _ => assert false,
+    }
+    assert parse_usage_fails(["status"].to_vec())
+    assert parse_usage_fails(["status", "show.freemix", "--nope"].to_vec())
+}
+
+test "args: preview and cut parse positional arguments" {
+    match parse_cli(["preview", "show.freemix", "2"].to_vec())? {
+        .Preview { path, input } => {
+            assert path == "show.freemix"
+            assert input == "2"
+        },
+        _ => assert false,
+    }
+    match parse_cli(["preview", "show.freemix", "Input 2"].to_vec())? {
+        .Preview { path, input } => {
+            assert path == "show.freemix"
+            assert input == "Input 2"
+        },
+        _ => assert false,
+    }
+    match parse_cli(["cut", "show.freemix"].to_vec())? {
+        .Cut { path } => assert path == "show.freemix",
+        _ => assert false,
+    }
+    assert parse_usage_fails(["preview", "show.freemix"].to_vec())
+    assert parse_usage_fails(["preview", "show.freemix", "2", "extra"].to_vec())
+    assert parse_usage_fails(["cut"].to_vec())
+    assert parse_usage_fails(["cut", "show.freemix", "extra"].to_vec())
+}
+
+test "args: fade defaults to 30 frames and parses explicit frames" {
+    match parse_cli(["fade", "show.freemix"].to_vec())? {
+        .Fade { path, frames } => {
+            assert path == "show.freemix"
+            assert frames == 30u32
+        },
+        _ => assert false,
+    }
+    match parse_cli(["fade", "show.freemix", "12"].to_vec())? {
+        .Fade { path, frames } => {
+            assert path == "show.freemix"
+            assert frames == 12u32
+        },
+        _ => assert false,
+    }
+    assert parse_usage_fails(["fade"].to_vec())
+    assert parse_usage_fails(["fade", "show.freemix", "abc"].to_vec())
+    assert parse_usage_fails(["fade", "show.freemix", "-1"].to_vec())
+    assert parse_usage_fails(["fade", "show.freemix", "4", "extra"].to_vec())
+    assert parse_usage_fails(["fade", "show.freemix", "999999999999999999999"].to_vec())
+}
+
+test "args: render parses defaults and options" {
+    match parse_cli(["render", "show.freemix", "out.ppm"].to_vec())? {
+        .Render { path, output, width, height, preview } => {
+            assert path == "show.freemix"
+            assert output == "out.ppm"
+            assert width == 640u64
+            assert height == 360u64
+            assert !preview
+        },
+        _ => assert false,
+    }
+    match parse_cli(["render", "show.freemix", "out.png", "--width", "1280", "--height", "720", "--target", "preview"].to_vec())? {
+        .Render { path, output, width, height, preview } => {
+            assert path == "show.freemix"
+            assert output == "out.png"
+            assert width == 1280u64
+            assert height == 720u64
+            assert preview
+        },
+        _ => assert false,
+    }
+    match parse_cli(["render", "show.freemix", "out.ppm", "--target", "program"].to_vec())? {
+        .Render { preview, .. } => assert !preview,
+        _ => assert false,
+    }
+    assert parse_usage_fails(["render", "show.freemix"].to_vec())
+    assert parse_usage_fails(["render", "show.freemix", "out.ppm", "--width"].to_vec())
+    assert parse_usage_fails(["render", "show.freemix", "out.ppm", "--height", "big"].to_vec())
+    assert parse_usage_fails(["render", "show.freemix", "out.ppm", "--target", "multiview"].to_vec())
+    assert parse_usage_fails(["render", "show.freemix", "out.ppm", "--bogus"].to_vec())
+}
+
+test "args: demo parses optional output" {
+    match parse_cli(["demo", "demo.freemix"].to_vec())? {
+        .Demo { path, output } => {
+            assert path == "demo.freemix"
+            assert output is .None
+        },
+        _ => assert false,
+    }
+    match parse_cli(["demo", "demo.freemix", "program.ppm"].to_vec())? {
+        .Demo { path, output } => {
+            assert path == "demo.freemix"
+            match output {
+                .Some(value) => assert value == "program.ppm",
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    assert parse_usage_fails(["demo"].to_vec())
+    assert parse_usage_fails(["demo", "demo.freemix", "a.ppm", "extra"].to_vec())
+}
+
+test "args: missing commands and unknown commands are usage errors" {
+    let empty: Vec<str> = []
+    assert parse_usage_fails(empty)
+    assert parse_usage_fails(["bogus"].to_vec())
+    assert parse_usage_fails(["remote-status", "127.0.0.1:9000"].to_vec())
+}
+
+test "args: help text lists every subcommand and canonical demo example" {
+    let text = help_text()
+    assert text.contains("new <show.freemix>")
+    assert text.contains("status <show.freemix> [--json]")
+    assert text.contains("preview <show.freemix>")
+    assert text.contains("cut <show.freemix>")
+    assert text.contains("fade <show.freemix> [frames]")
+    assert text.contains("render <show.freemix>")
+    assert text.contains("demo <show.freemix>")
+    assert text.contains("freemix-cli demo demo.freemix program.ppm")
+    assert text.contains("help")
+}
+
+test "args: run_cli maps usage errors to exit code 2 with help hint" {
+    provide { std.sys.MemFs } {
+        let empty: Vec<str> = []
+        let missing = run_cli(empty)
+        assert missing.exit_code == 2u8
+        assert missing.stdout == ""
+        assert missing.stderr.contains("missing command")
+        assert missing.stderr.contains("freemix-cli help")
+        let unknown = run_cli(["explode", "show.freemix"].to_vec())
+        assert unknown.exit_code == 2u8
+        assert unknown.stderr.contains("unknown command `explode`")
+        let help = run_cli(["help"].to_vec())
+        assert help.exit_code == 0u8
+        assert help.stderr == ""
+        assert help.stdout.contains("FreeMix deterministic CLI")
+        assert help.stdout.contains("freemix-cli demo demo.freemix program.ppm")
+    }
+}

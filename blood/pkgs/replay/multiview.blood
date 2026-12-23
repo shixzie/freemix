@@ -1,0 +1,215 @@
+namespace freemix.replay
+
+/// Synchronized Quad View and Replay Multi-View tile planning. Ported from
+/// `multiview.rs`; the planner reuses `ReplayDecks.resolve_frame`.
+pub const QUAD_VIEW_ANGLES: u64 = 4
+
+@derive(Copy, Eq, Show)
+pub enum TileMode {
+    Live
+    Recorded { event_id: EventId }
+}
+
+pub fn TileMode.from_channel_mode(mode: ChannelMode) -> TileMode {
+    match mode {
+        ChannelMode.Live => TileMode.Live,
+        ChannelMode.Recorded { event_id, .. } => TileMode.Recorded { event_id },
+    }
+}
+
+pub fn TileMode.label(mode: TileMode) -> str {
+    match mode {
+        TileMode.Live => "LIVE",
+        TileMode.Recorded { .. } => "REPLAY",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TileSource {
+    Angle(CameraId)
+    Channel(ReplayChannelId)
+}
+
+@derive(Copy, Eq, Show)
+pub struct MultiviewTile {
+    pub index: u64,
+    pub row: u64,
+    pub column: u64,
+    pub source: TileSource,
+    pub mode: TileMode,
+    pub frame: ChannelFrame,
+}
+
+@derive(Eq, Show)
+pub struct MultiviewPlan {
+    pub driver: ReplayChannelId,
+    pub driver_mode: TileMode,
+    pub target_ns: i64,
+    pub rows: u64,
+    pub columns: u64,
+    pub tiles: Vec<MultiviewTile>,
+    pub skew_nanos: u64,
+    pub tolerance_nanos: u64,
+    pub in_sync: bool,
+}
+
+pub fn MultiviewPlan.angle_tiles(plan: MultiviewPlan) -> Vec<MultiviewTile> {
+    let out: Vec<MultiviewTile> = Vec.new()
+    for tile in plan.tiles {
+        match tile.source {
+            TileSource.Angle(_) => out.push(tile),
+            TileSource.Channel(_) => {},
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct MultiviewLayout {
+    pub channels: Vec<ReplayChannelId>,
+    pub angles: Vec<CameraId>,
+}
+
+pub fn MultiviewLayout.new(
+    channels: Vec<ReplayChannelId>,
+    angles: Vec<CameraId>,
+) -> MultiviewLayout fails { ReplayError } {
+    if angles.len() == 0 { fail ReplayError.TooManyAngles(0) }
+    if angles.len() > MAX_MULTIVIEW_ANGLES { fail ReplayError.TooManyAngles(angles.len()) }
+    let a: u64 = 0
+    while a < angles.len() {
+        let b: u64 = a + 1
+        while b < angles.len() {
+            if angles[a] == angles[b] { fail ReplayError.DuplicateCamera(angles[a]) }
+            b += 1
+        }
+        a += 1
+    }
+    let c: u64 = 0
+    while c < channels.len() {
+        let d: u64 = c + 1
+        while d < channels.len() {
+            if channels[c] == channels[d] { fail ReplayError.InvalidRange }
+            d += 1
+        }
+        c += 1
+    }
+    MultiviewLayout { channels: channels.clone(), angles: angles.clone() }
+}
+
+pub fn MultiviewLayout.quad(angles: Vec<CameraId>) -> MultiviewLayout fails { ReplayError } {
+    if angles.len() != QUAD_VIEW_ANGLES { fail ReplayError.TooManyAngles(angles.len()) }
+    MultiviewLayout.new(Vec.new(), angles)?
+}
+
+pub fn MultiviewLayout.tile_count(layout: MultiviewLayout) -> u64 {
+    layout.channels.len() + layout.angles.len()
+}
+
+pub fn MultiviewLayout.grid(layout: MultiviewLayout) -> (u64, u64) {
+    let count = layout.tile_count()
+    let columns = 1u64
+    while columns * columns < count { columns += 1 }
+    ((count + columns - 1) / columns, columns)
+}
+
+pub fn MultiviewLayout.tile_sources(layout: MultiviewLayout) -> Vec<TileSource> {
+    let sources: Vec<TileSource> = Vec.new()
+    for channel in layout.channels { sources.push(TileSource.Channel(channel)) }
+    for angle in layout.angles { sources.push(TileSource.Angle(angle)) }
+    sources
+}
+
+priv fn resolve_tile_frame(
+    decks: ReplayDecks,
+    probe: ReplayDecks,
+    driver: ReplayChannelId,
+    source: TileSource,
+    live_edge_ns: i64,
+    timeline: SourceTimeline,
+    catalog: RollingSegmentCatalog,
+) -> ChannelFrame fails { ReplayError } {
+    match source {
+        TileSource.Channel(channel) => {
+            ReplayDecks.resolve_frame(decks, channel, live_edge_ns, timeline, catalog)?
+        },
+        TileSource.Angle(camera_id) => {
+            let selected = probe
+            ReplayDecks.select_angle(mut selected, driver, camera_id)
+            ReplayDecks.resolve_frame(selected, driver, live_edge_ns, timeline, catalog)?
+        },
+    }
+}
+
+pub fn MultiviewLayout.plan(
+    layout: MultiviewLayout,
+    decks: ReplayDecks,
+    driver: ReplayChannelId,
+    live_edge_ns: i64,
+    timeline: SourceTimeline,
+    catalog: RollingSegmentCatalog,
+    tolerance_nanos: u64,
+) -> MultiviewPlan fails { ReplayError } {
+    let (rows, columns) = MultiviewLayout.grid(layout)
+    let driver_channel = ReplayDecks.channel(decks, driver)
+    let driver_mode = TileMode.from_channel_mode(driver_channel.mode)
+    let tiles: Vec<MultiviewTile> = Vec.new()
+    let sources = MultiviewLayout.tile_sources(layout)
+    let index: u64 = 0
+    while index < sources.len() {
+        let source = sources[index]
+        let frame_result = try resolve_tile_frame(decks, decks, driver, source, live_edge_ns, timeline, catalog)
+        let frame = match frame_result {
+            Result.Ok(frame) => frame,
+            Result.Err(error) => fail error,
+        }
+        let mode = match source {
+            TileSource.Channel(channel) => TileMode.from_channel_mode(ReplayDecks.channel(decks, channel).mode),
+            TileSource.Angle(_) => driver_mode,
+        }
+        tiles.push(MultiviewTile {
+            index,
+            row: index / columns,
+            column: index % columns,
+            source,
+            mode,
+            frame,
+        })
+        index += 1
+    }
+    let started = false
+    let minimum: i64 = 0
+    let maximum: i64 = 0
+    for tile in tiles {
+        match tile.source {
+            TileSource.Angle(_) => {
+                let time = tile.frame.observation.synchronized_at_ns
+                if !started {
+                    minimum = time
+                    maximum = time
+                    started = true
+                } else {
+                    if time < minimum { minimum = time }
+                    if time > maximum { maximum = time }
+                }
+            },
+            TileSource.Channel(_) => {},
+        }
+    }
+    let skew = if started && maximum >= minimum { (maximum - minimum).to_u64() } else { 0 }
+    let target = match driver_mode {
+        TileMode.Live => live_edge_ns,
+        TileMode.Recorded { .. } => driver_channel.cursor_ns,
+    }
+    MultiviewPlan {
+        driver,
+        driver_mode,
+        target_ns: target,
+        rows,
+        columns,
+        tiles,
+        skew_nanos: skew,
+        tolerance_nanos,
+        in_sync: skew <= tolerance_nanos,
+    }
+}

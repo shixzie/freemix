@@ -1,0 +1,199 @@
+namespace freemix_cli_main
+
+// Command dispatch and CLI result assembly. Every handler returns a
+// `CliOutcome` (or fails `CliFailure`, converting to exit code 1) and uses
+// only `std.sys.Fs` for local file effects; parsing and rendering are pure.
+
+pub fn run_cli(args: Vec<str>) -> CliOutcome needs { std.sys.Fs } {
+    let parsed = try parse_cli(args)
+    match parsed {
+        .Err(error) => CliOutcome {
+            exit_code: 2u8
+            stdout: ""
+            stderr: "error: ${error.message}\nrun `freemix-cli help` for usage"
+        },
+        .Ok(invocation) => try {
+            dispatch(invocation)?
+        } catch {
+            e => CliOutcome {
+                exit_code: e.code
+                stdout: ""
+                stderr: "error: ${e.message}"
+            }
+        },
+    }
+}
+
+fn dispatch(invocation: CliInvocation) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    match invocation {
+        .Help => CliOutcome.success(help_text())
+        .New { path, name } => cmd_new(path, name)?
+        .Status { path, json } => cmd_status(path, json)?
+        .Preview { path, input } => cmd_preview(path, input)?
+        .Cut { path } => cmd_cut(path)?
+        .Fade { path, frames } => cmd_fade(path, frames)?
+        .Render { path, output, width, height, preview } => cmd_render(path, output, width, height, preview)?
+        .Demo { path, output } => cmd_demo(path, output)?
+    }
+}
+
+fn path_exists_fs(path: str) -> bool needs { std.sys.Fs } fails { CliFailure } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail CliFailure.domain("cannot check `${path}`: ${std.text.show(e)}")
+    }
+}
+
+pub fn cmd_new(path: str, name: str) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    if path_exists_fs(path)? {
+        fail CliFailure.domain("destination bundle already exists: ${path}")
+    }
+    let project = default_project(name)?
+    save_session_manifest(path, project.clone())?
+    let show = try {
+        freemix.engine.from_project(project.clone())?
+    } catch {
+        e => fail CliFailure.domain("cannot load default show: ${std.text.show(e)}")
+    }
+    let status = build_status(project.clone(), show, 0u64)
+    let summary = status_human(status)
+    let out: str = "created bundle ${path} inputs=${status.inputs.len()} schema_version=${status.schema_version}\n"
+    out.push(summary)
+    CliOutcome.success(out)
+}
+
+pub fn cmd_status(path: str, json: bool) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    let session = load_session(path)?
+    let status = build_status(session.project.clone(), session.show.clone(), session.revision)
+    if json {
+        let encoded = std.json.encode(status)
+        CliOutcome.success("${encoded}\n")
+    } else {
+        CliOutcome.success(status_human(status))
+    }
+}
+
+pub fn cmd_preview(path: str, input: str) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    let session = load_session(path)?
+    let id = match resolve_input(session.show.clone(), input.clone()) {
+        .Some(found) => found
+        .None => fail CliFailure.domain("unknown input `${input}`")
+    }
+    let payload = "preview input ${id.value}"
+    let next = apply_engine_command(
+        path,
+        session,
+        freemix.engine.EngineCommand.SelectPreview { input: id },
+        0u32,
+        payload,
+    )?
+    let preview_id = preview_value(next.show.clone())
+    let preview_name = show_input_name(next.show.clone(), input_id(preview_id))
+    let program = program_value(next.show.clone())
+    CliOutcome.success("preview=${preview_id} name=\"${preview_name}\" program=${program} revision=${next.revision}\n")
+}
+
+pub fn cmd_cut(path: str) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    let session = load_session(path)?
+    let next = apply_engine_command(path, session, freemix.engine.EngineCommand.Cut, 0u32, "cut")?
+    let program = program_value(next.show.clone())
+    let name = show_input_name(next.show.clone(), input_id(program))
+    let preview = preview_value(next.show.clone())
+    CliOutcome.success("program=${program} name=\"${name}\" preview=${preview} revision=${next.revision}\n")
+}
+
+pub fn cmd_fade(path: str, frames: u32) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    let session = load_session(path)?
+    let payload = "fade frames=${frames}"
+    let next = apply_engine_command(
+        path,
+        session,
+        freemix.engine.EngineCommand.Fade { duration_frames: frames },
+        frames,
+        payload,
+    )?
+    let program = program_value(next.show.clone())
+    let name = show_input_name(next.show.clone(), input_id(program))
+    let preview = preview_value(next.show.clone())
+    CliOutcome.success("program=${program} name=\"${name}\" preview=${preview} frames=${frames} transition=completed revision=${next.revision}\n")
+}
+
+pub fn cmd_render(
+    path: str,
+    output: str,
+    width: u64,
+    height: u64,
+    preview: bool,
+) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    let session = load_session(path)?
+    let report = render_and_write(session, output.clone(), width, height, preview)?
+    let label = if preview { "Preview" } else { "Program" }
+    CliOutcome.success("rendered ${report.width}x${report.height} ${label} input ${report.input} to ${output} (${report.format}, ${report.bytes} bytes)\n")
+}
+
+pub fn cmd_demo(path: str, output: Option<str>) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    if path_exists_fs(path)? {
+        fail CliFailure.domain("destination bundle already exists: ${path}")
+    }
+    let project = default_project(DEMO_SHOW_NAME)?
+    save_session_manifest(path, project.clone())?
+    let session = load_session(path)?
+    let initial_status = build_status(session.project.clone(), session.show.clone(), session.revision)
+    let out: str = "created deterministic four-input simulated show\n"
+    out.push(status_human(initial_status))
+    out.push("reloaded persisted show\n")
+
+    // Preview 2 (initial Preview is Input 3, so this changes Preview).
+    let next = apply_engine_command(
+        path,
+        session,
+        freemix.engine.EngineCommand.SelectPreview { input: input_id(2u64) },
+        0u32,
+        "preview input 2",
+    )?
+    out.push("preview=2 revision=${next.revision}\n")
+
+    // Cut Preview to Program: Program becomes Input 2, Preview becomes Input 1.
+    let next = apply_engine_command(path, next, freemix.engine.EngineCommand.Cut, 0u32, "cut")?
+    out.push("cut program=${program_value(next.show.clone())} revision=${next.revision}\n")
+
+    // Select Input 3 on Preview then run a four-frame Fade to completion.
+    let next = apply_engine_command(
+        path,
+        next,
+        freemix.engine.EngineCommand.SelectPreview { input: input_id(3u64) },
+        0u32,
+        "preview input 3",
+    )?
+    out.push("preview=3 revision=${next.revision}\n")
+    let next = apply_engine_command(
+        path,
+        next,
+        freemix.engine.EngineCommand.Fade { duration_frames: 4u32 },
+        4u32,
+        "fade frames=4",
+    )?
+    out.push("fade=4 program=${program_value(next.show.clone())} revision=${next.revision}\n")
+
+    // Reload from the persisted bundle (fresh recover_bundle) to prove the
+    // switcher state and revision survived the round-trip.
+    let reloaded = load_session(path)?
+    let final_status = build_status(reloaded.project.clone(), reloaded.show.clone(), reloaded.revision)
+    out.push("reloaded persisted show\n")
+    out.push(status_human(final_status))
+    match output {
+        .Some(out_path) => {
+            let report = render_and_write(
+                reloaded.clone(),
+                out_path.clone(),
+                DEFAULT_RENDER_WIDTH,
+                DEFAULT_RENDER_HEIGHT,
+                false,
+            )?
+            out.push("rendered ${report.width}x${report.height} Program input ${report.input} to ${out_path} (${report.format}, ${report.bytes} bytes)\n")
+        },
+        .None => {},
+    }
+    CliOutcome.success(out)
+}

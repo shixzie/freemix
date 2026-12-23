@@ -1,0 +1,297 @@
+namespace freemix.server
+
+priv fn session_connect(
+    state: std.sync.Mutex<ServerCore>,
+    token: str,
+    now_ms: u64,
+) -> SessionAdmission needs { RolePolicy } fails { AdmissionError } {
+    let grant = RolePolicy.resolve(token)
+    state.with_try { mut core => admit_session(mut core, grant, now_ms)? }
+}
+
+priv fn session_submit_line(
+    state: std.sync.Mutex<ServerCore>,
+    session_id: u64,
+    line: str,
+    now_ms: u64,
+) -> SubmitReport needs { freemix.ingress.Authority } {
+    state.with { mut core => dispatch_line(mut core, session_id, line, now_ms) }
+}
+
+priv fn session_tick(state: std.sync.Mutex<ServerCore>, now_ms: u64) -> TickReport {
+    state.with { mut core => tick(mut core, now_ms) }
+}
+
+priv fn session_count_of(state: std.sync.Mutex<ServerCore>) -> u64 {
+    state.with { core => ServerCore.session_count(core) }
+}
+
+priv fn session_active_count_of(state: std.sync.Mutex<ServerCore>) -> u64 {
+    state.with { core => ServerCore.active_session_count(core) }
+}
+
+priv fn session_info_of(
+    state: std.sync.Mutex<ServerCore>,
+    session_id: u64,
+) -> Option<SessionInfo> {
+    state.with { core => ServerCore.session_info(core, session_id) }
+}
+
+priv fn session_take_outbound(
+    state: std.sync.Mutex<ServerCore>,
+    session_id: u64,
+) -> OutboundBatch {
+    state.with { mut core => take_outbound(mut core, session_id) }
+}
+
+priv fn session_enqueue_message(
+    state: std.sync.Mutex<ServerCore>,
+    session_id: u64,
+    message: freemix.protocol.ServerMessage,
+    now_ms: u64,
+) -> EnqueueReport {
+    state.with { mut core => enqueue_message(mut core, session_id, message, now_ms) }
+}
+
+priv fn session_enqueue_result(
+    state: std.sync.Mutex<ServerCore>,
+    session_id: u64,
+    result: freemix.protocol.CommandResult,
+    now_ms: u64,
+) -> EnqueueReport {
+    state.with { mut core => enqueue_command_result(mut core, session_id, result, now_ms) }
+}
+
+priv fn session_disconnect(
+    state: std.sync.Mutex<ServerCore>,
+    session_id: u64,
+    reason: CloseReason,
+) -> DisconnectReport {
+    state.with { mut core => disconnect_session(mut core, session_id, reason) }
+}
+
+priv fn session_metrics_of(state: std.sync.Mutex<ServerCore>) -> ServerMetrics {
+    state.with { core => core.metrics }
+}
+
+priv fn session_status_of(state: std.sync.Mutex<ServerCore>) -> ServiceStatus {
+    state.with { core => core.status }
+}
+
+priv fn session_mark_ready(
+    state: std.sync.Mutex<ServerCore>,
+) -> ServiceStatus fails { StatusTransitionError } {
+    state.with_try { mut core => ServerCore.mark_ready(mut core)? }
+}
+
+priv fn session_begin_draining(
+    state: std.sync.Mutex<ServerCore>,
+) -> ServiceStatus fails { StatusTransitionError } {
+    state.with_try { mut core => ServerCore.begin_draining(mut core)? }
+}
+
+priv fn session_mark_unhealthy(state: std.sync.Mutex<ServerCore>) -> ServiceStatus {
+    state.with { mut core => ServerCore.mark_unhealthy(mut core) }
+}
+
+priv fn session_config_of(state: std.sync.Mutex<ServerCore>) -> ServerConfig {
+    state.with { core => core.config.clone() }
+}
+
+priv fn core_mutex_from(core: ServerCore) -> std.sync.Mutex<ServerCore> {
+    std.sync.Mutex.new(core.clone())
+}
+
+/// Session server facade for external HTTP/WebSocket/TCP transport loops.
+/// Pure `ServerCore` functions carry the logic; `.Memory` and `.MemoryWith`
+/// serialize access with a mutex and call `Authority`/`RolePolicy`.
+pub service SessionServer default SessionServer.Memory {
+    fn connect(token: str, now_ms: u64) -> SessionAdmission fails { AdmissionError }
+    fn submit_client_line(session_id: u64, line: str, now_ms: u64) -> SubmitReport
+    fn tick(now_ms: u64) -> TickReport
+    fn session_count() -> u64
+    fn active_session_count() -> u64
+    fn session_info(session_id: u64) -> Option<SessionInfo>
+    fn take_outbound(session_id: u64) -> OutboundBatch
+    fn enqueue_message(
+        session_id: u64,
+        message: freemix.protocol.ServerMessage,
+        now_ms: u64,
+    ) -> EnqueueReport
+    fn enqueue_command_result(
+        session_id: u64,
+        result: freemix.protocol.CommandResult,
+        now_ms: u64,
+    ) -> EnqueueReport
+    fn disconnect(session_id: u64, reason: CloseReason) -> DisconnectReport
+    fn metrics() -> ServerMetrics
+    fn status() -> ServiceStatus
+    fn mark_ready() -> ServiceStatus fails { StatusTransitionError }
+    fn begin_draining() -> ServiceStatus fails { StatusTransitionError }
+    fn mark_unhealthy() -> ServiceStatus
+    fn config() -> ServerConfig
+}
+
+/// Default in-memory session server with default configuration. Mount with
+/// `provide { Authority..., RolePolicy..., SessionServer.Memory }`.
+pub layer SessionServer.Memory: SessionServer needs { freemix.ingress.Authority, RolePolicy } {
+    let state: std.sync.Mutex<ServerCore> = std.sync.Mutex.new(ServerCore.default())
+
+    fn connect(token: str, now_ms: u64) -> SessionAdmission fails { AdmissionError } {
+        session_connect(state, token, now_ms)?
+    }
+
+    fn submit_client_line(session_id: u64, line: str, now_ms: u64) -> SubmitReport {
+        session_submit_line(state, session_id, line, now_ms)
+    }
+
+    fn tick(now_ms: u64) -> TickReport {
+        session_tick(state, now_ms)
+    }
+
+    fn session_count() -> u64 {
+        session_count_of(state)
+    }
+
+    fn active_session_count() -> u64 {
+        session_active_count_of(state)
+    }
+
+    fn session_info(session_id: u64) -> Option<SessionInfo> {
+        session_info_of(state, session_id)
+    }
+
+    fn take_outbound(session_id: u64) -> OutboundBatch {
+        session_take_outbound(state, session_id)
+    }
+
+    fn enqueue_message(
+        session_id: u64,
+        message: freemix.protocol.ServerMessage,
+        now_ms: u64,
+    ) -> EnqueueReport {
+        session_enqueue_message(state, session_id, message, now_ms)
+    }
+
+    fn enqueue_command_result(
+        session_id: u64,
+        result: freemix.protocol.CommandResult,
+        now_ms: u64,
+    ) -> EnqueueReport {
+        session_enqueue_result(state, session_id, result, now_ms)
+    }
+
+    fn disconnect(session_id: u64, reason: CloseReason) -> DisconnectReport {
+        session_disconnect(state, session_id, reason)
+    }
+
+    fn metrics() -> ServerMetrics {
+        session_metrics_of(state)
+    }
+
+    fn status() -> ServiceStatus {
+        session_status_of(state)
+    }
+
+    fn mark_ready() -> ServiceStatus fails { StatusTransitionError } {
+        session_mark_ready(state)?
+    }
+
+    fn begin_draining() -> ServiceStatus fails { StatusTransitionError } {
+        session_begin_draining(state)?
+    }
+
+    fn mark_unhealthy() -> ServiceStatus {
+        session_mark_unhealthy(state)
+    }
+
+    fn config() -> ServerConfig {
+        session_config_of(state)
+    }
+}
+
+/// In-memory session server seeded with a validated `ServerCore` (custom
+/// configuration, pre-set status, or pre-created sessions).
+pub layer SessionServer.MemoryWith(core: ServerCore): SessionServer needs { freemix.ingress.Authority, RolePolicy } {
+    let state: std.sync.Mutex<ServerCore> = core_mutex_from(core)
+
+    fn connect(token: str, now_ms: u64) -> SessionAdmission fails { AdmissionError } {
+        session_connect(state, token, now_ms)?
+    }
+
+    fn submit_client_line(session_id: u64, line: str, now_ms: u64) -> SubmitReport {
+        session_submit_line(state, session_id, line, now_ms)
+    }
+
+    fn tick(now_ms: u64) -> TickReport {
+        session_tick(state, now_ms)
+    }
+
+    fn session_count() -> u64 {
+        session_count_of(state)
+    }
+
+    fn active_session_count() -> u64 {
+        session_active_count_of(state)
+    }
+
+    fn session_info(session_id: u64) -> Option<SessionInfo> {
+        session_info_of(state, session_id)
+    }
+
+    fn take_outbound(session_id: u64) -> OutboundBatch {
+        session_take_outbound(state, session_id)
+    }
+
+    fn enqueue_message(
+        session_id: u64,
+        message: freemix.protocol.ServerMessage,
+        now_ms: u64,
+    ) -> EnqueueReport {
+        session_enqueue_message(state, session_id, message, now_ms)
+    }
+
+    fn enqueue_command_result(
+        session_id: u64,
+        result: freemix.protocol.CommandResult,
+        now_ms: u64,
+    ) -> EnqueueReport {
+        session_enqueue_result(state, session_id, result, now_ms)
+    }
+
+    fn disconnect(session_id: u64, reason: CloseReason) -> DisconnectReport {
+        session_disconnect(state, session_id, reason)
+    }
+
+    fn metrics() -> ServerMetrics {
+        session_metrics_of(state)
+    }
+
+    fn status() -> ServiceStatus {
+        session_status_of(state)
+    }
+
+    fn mark_ready() -> ServiceStatus fails { StatusTransitionError } {
+        session_mark_ready(state)?
+    }
+
+    fn begin_draining() -> ServiceStatus fails { StatusTransitionError } {
+        session_begin_draining(state)?
+    }
+
+    fn mark_unhealthy() -> ServiceStatus {
+        session_mark_unhealthy(state)
+    }
+
+    fn config() -> ServerConfig {
+        session_config_of(state)
+    }
+}
+
+/// Fully denied default rig: no token resolves and no engine authority is
+/// attached, so every admission and every command is explicitly refused.
+pub bundle ServerDenyRig = {
+    RolePolicy.DenyAll,
+    freemix.ingress.Authority.Unavailable,
+    SessionServer.Memory,
+}

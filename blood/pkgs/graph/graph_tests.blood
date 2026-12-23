@@ -1,0 +1,651 @@
+namespace freemix.graph
+
+priv fn proc_node(name: str, card: InputCardinality) -> Node fails { InvalidGraphId, DuplicatePort } {
+    let id: NodeId = NodeId.new(name)?
+    let kind: StableId = StableId.new("proc")?
+    let node: Node = Node.new(id, kind)
+    node.add_input(InputPort.new(PortId.new("in")?, .Video, card))?
+    node.add_output(OutputPort.new(PortId.new("out")?, .Video))?
+    node
+}
+
+priv fn connect_video(mut graph: EditableGraph, from_node: str, to_node: str) -> () fails { InvalidGraphId } {
+    let from: Endpoint = Endpoint.new(NodeId.new(from_node)?, PortId.new("out")?)
+    let to: Endpoint = Endpoint.new(NodeId.new(to_node)?, PortId.new("in")?)
+    graph.connect(Edge.new(from, to))
+}
+
+priv fn try_compile_with(graph: EditableGraph, cr: CapabilityRegistry, budget: ResourceBudget) -> Option<ExecutionPlan> {
+    try {
+        let plan: ExecutionPlan = ExecutionPlan.compile(graph, cr, budget)?
+        .Some(plan)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn compile_ok(graph: EditableGraph) -> Option<ExecutionPlan> {
+    try_compile_with(graph, CapabilityRegistry.new(), ResourceBudget.unbounded())
+}
+
+priv fn must_plan(opt: Option<ExecutionPlan>) -> ExecutionPlan fails { InvalidGraphId } {
+    match opt {
+        .Some(plan) => plan.clone(),
+        .None => fail InvalidGraphId.Empty,
+    }
+}
+
+test "graph identifiers validate lowercase segments and hierarchy" {
+    let node: NodeId = NodeId.new("mixer_1-a")?
+    assert node.as_str() == "mixer_1-a"
+    let port: PortId = PortId.new("in")?
+    assert port.as_str() == "in"
+    let bad_empty: bool = try {
+        let _ = NodeId.new("")?
+        false
+    } catch {
+        InvalidGraphId.Empty => true,
+        _ => false,
+    }
+    assert bad_empty
+    let bad_start: bool = try {
+        let _ = NodeId.new("Upper")?
+        false
+    } catch {
+        InvalidGraphId.InvalidStart(b) => b == 85u8,
+        _ => false,
+    }
+    assert bad_start
+    let bad_char: bool = try {
+        let _ = NodeId.new("a b")?
+        false
+    } catch {
+        InvalidGraphId.InvalidCharacter(b) => b == 32u8,
+        _ => false,
+    }
+    assert bad_char
+    let stable: StableId = StableId.new("video.raw")?
+    assert stable.as_str() == "video.raw"
+    let cap: CapabilityKey = CapabilityKey.new("codec.h264")?
+    assert cap.as_str() == "codec.h264"
+    let flat: bool = try {
+        let _ = CapabilityKey.new("video")?
+        false
+    } catch {
+        InvalidGraphId.MissingHierarchy => true,
+        _ => false,
+    }
+    assert flat
+    let dot_fail: bool = try {
+        let _ = StableId.new("video..raw")?
+        false
+    } catch {
+        InvalidGraphId.EmptySegment => true,
+        _ => false,
+    }
+    assert dot_fail
+    let version: ProviderVersion = ProviderVersion.new("1.2.3")?
+    assert version.as_str() == "1.2.3"
+    let blank: bool = try {
+        let _ = ProviderVersion.new("   ")?
+        false
+    } catch {
+        InvalidGraphId.Empty => true,
+        _ => false,
+    }
+    assert blank
+}
+
+test "editable graph add remove connect and compile dense indices" {
+    let graph: EditableGraph = EditableGraph.new()
+    let a: Node = proc_node("a", InputCardinality.OPTIONAL)?
+    let b: Node = proc_node("b", InputCardinality.REQUIRED)?
+    let c: Node = proc_node("c", InputCardinality.REQUIRED)?
+    graph.add_node(a)?
+    graph.add_node(b)?
+    graph.add_node(c)?
+    assert graph.node_count() == 3u64
+    let dup_node: bool = try {
+        graph.add_node(proc_node("a", InputCardinality.REQUIRED)?)?
+        false
+    } catch {
+        DuplicateNode { node } => node.as_str() == "a",
+        _ => false,
+    }
+    assert dup_node
+    let dup_port: bool = try {
+        let node: Node = proc_node("d", InputCardinality.REQUIRED)?
+        node.add_output(OutputPort.new(PortId.new("in")?, .Video))?
+        false
+    } catch {
+        DuplicatePort { .. } => true,
+        _ => false,
+    }
+    assert dup_port
+
+    connect_video(mut graph, "a", "b")?
+    connect_video(mut graph, "b", "c")?
+    let plan: ExecutionPlan = must_plan(compile_ok(graph))?
+    assert plan.node_count() == 3u64
+    assert plan.edge_count() == 2u64
+    assert plan.index_of(NodeId.new("a")?) == .Some(0u64)
+    assert plan.index_of(NodeId.new("b")?) == .Some(1u64)
+    assert plan.index_of(NodeId.new("c")?) == .Some(2u64)
+    assert plan.index_of(NodeId.new("zz")?) is .None
+    match plan.node_by_index(0u64) {
+        .Some(node) => assert node.id.as_str() == "a",
+        .None => assert false,
+    }
+    assert plan.usage().nodes == 3u64
+    assert plan.usage().edges == 2u64
+    assert plan.usage().memory_bytes == 2u64 * EDGE_DEFAULT_MEMORY_BUDGET_BYTES
+    assert plan.usage().queue_frames == 2u64
+    let report: PlanReport = plan.report()
+    assert report.node_order().len() == 3u64
+    assert report.node_order()[0].as_str() == "a"
+    let text: view str = report.as_str()
+    assert std.text.contains(text, "Execution plan report")
+    assert std.text.contains(text, "Node order (3):")
+    assert std.text.contains(text, "Edges (2):")
+    assert std.text.contains(text, "Aggregate usage:")
+    assert report.validation_failures().len() == 0u64
+    assert plan.edges()[0].from.node.as_str() == "a"
+    assert plan.edges()[1].from.node.as_str() == "b"
+
+    let removed_edge: Option<Edge> = graph.disconnect(
+        Endpoint.new(NodeId.new("a")?, PortId.new("out")?),
+        Endpoint.new(NodeId.new("b")?, PortId.new("in")?),
+    )
+    assert removed_edge is .Some(_)
+    assert graph.edge_count() == 1u64
+    let removed_node: Option<Node> = graph.remove_node(NodeId.new("c")?)
+    assert removed_node is .Some(_)
+    assert graph.node_count() == 2u64
+    assert graph.edge_count() == 0u64
+    let missing_plan: Option<ExecutionPlan> = compile_ok(graph)
+    assert missing_plan is .None
+}
+
+test "graph validation reports duplicate direction queue and missing port issues" {
+    let graph: EditableGraph = EditableGraph.new()
+    graph.add_node(proc_node("a", InputCardinality.REQUIRED)?)?
+    graph.add_node(proc_node("b", InputCardinality.REQUIRED)?)?
+    connect_video(mut graph, "a", "b")?
+    connect_video(mut graph, "a", "b")?
+    let unbounded: Edge = Edge.new(
+        Endpoint.new(NodeId.new("a")?, PortId.new("missing")?),
+        Endpoint.new(NodeId.new("b")?, PortId.new("out")?),
+    ).with_queue(.Unbounded, .DropOldest, 0u64)
+    graph.connect(unbounded)
+    let zero_depth: Edge = Edge.new(
+        Endpoint.new(NodeId.new("b")?, PortId.new("out")?),
+        Endpoint.new(NodeId.new("a")?, PortId.new("out")?),
+    ).with_queue(.Bounded(0u64), .Block, 1024u64)
+    graph.connect(zero_depth)
+    let cr: CapabilityRegistry = CapabilityRegistry.new()
+    let validation: GraphValidation = GraphValidation.evaluate(graph, cr)
+    assert !validation.is_valid()
+    let issues: Vec<ValidationIssue> = validation.issues.clone()
+    let saw_duplicate: bool = false
+    let saw_unbounded: bool = false
+    let saw_zero_depth: bool = false
+    let saw_zero_memory: bool = false
+    let saw_direction: bool = false
+    let saw_missing_port: bool = false
+    for i in 0..issues.len() {
+        match issues[i] {
+            .DuplicateConnection { .. } => saw_duplicate = true,
+            .UnboundedQueue { .. } => saw_unbounded = true,
+            .ZeroQueueDepth { .. } => saw_zero_depth = true,
+            .ZeroMemoryBudget { .. } => saw_zero_memory = true,
+            .DirectionMismatch { expected: .Input, .. } => saw_direction = true,
+            .MissingPort { .. } => saw_missing_port = true,
+            _ => {},
+        }
+    }
+    assert saw_duplicate
+    assert saw_unbounded
+    assert saw_zero_depth
+    assert saw_zero_memory
+    assert saw_direction
+    assert saw_missing_port
+    let compiled: Option<ExecutionPlan> = compile_ok(graph)
+    assert compiled is .None
+}
+
+test "graph no-input cardinality cycle detection and cycle-breaking policy" {
+    let cardinality_graph: EditableGraph = EditableGraph.new()
+    cardinality_graph.add_node(proc_node("sink", InputCardinality.REQUIRED)?)?
+    let validation: GraphValidation = GraphValidation.evaluate(cardinality_graph, CapabilityRegistry.new())
+    let saw_cardinality: bool = false
+    for i in 0..validation.issues.len() {
+        match validation.issues[i] {
+            .InputCardinality { node, port, minimum, actual, .. } => {
+                assert node.as_str() == "sink"
+                assert port.as_str() == "in"
+                assert minimum == 1u64
+                assert actual == 0u64
+                saw_cardinality = true
+            },
+            _ => {},
+        }
+    }
+    assert saw_cardinality
+
+    let graph: EditableGraph = EditableGraph.new()
+    graph.add_node(proc_node("a", InputCardinality.REQUIRED)?)?
+    graph.add_node(proc_node("b", InputCardinality.REQUIRED)?)?
+    connect_video(mut graph, "a", "b")?
+    connect_video(mut graph, "b", "a")?
+    let validation2: GraphValidation = GraphValidation.evaluate(graph, CapabilityRegistry.new())
+    let saw_cycle: bool = false
+    for i in 0..validation2.issues.len() {
+        match validation2.issues[i] {
+            .Cycle { nodes } => {
+                assert nodes.len() >= 3u64
+                saw_cycle = true
+            },
+            _ => {},
+        }
+    }
+    assert saw_cycle
+    assert compile_ok(graph) is .None
+
+    let fixed: EditableGraph = EditableGraph.new()
+    fixed.add_node(Node.with_cycle_policy(proc_node("a", InputCardinality.REQUIRED)?, .BreaksCycle))?
+    fixed.add_node(proc_node("b", InputCardinality.REQUIRED)?)?
+    connect_video(mut fixed, "a", "b")?
+    connect_video(mut fixed, "b", "a")?
+    let plan: ExecutionPlan = must_plan(compile_ok(fixed))?
+    assert plan.index_of(NodeId.new("b")?) == .Some(0u64)
+    assert plan.index_of(NodeId.new("a")?) == .Some(1u64)
+
+    let media_graph: EditableGraph = EditableGraph.new()
+    media_graph.add_node(proc_node("src", InputCardinality.OPTIONAL)?)?
+    let sink_id: NodeId = NodeId.new("sink")?
+    let sink: Node = Node.new(sink_id, StableId.new("proc")?)
+    sink.add_input(InputPort.new(PortId.new("in")?, .Audio, InputCardinality.REQUIRED))?
+    media_graph.add_node(sink)?
+    connect_video(mut media_graph, "src", "sink")?
+    let media_validation: GraphValidation = GraphValidation.evaluate(media_graph, CapabilityRegistry.new())
+    let saw_media: bool = false
+    for i in 0..media_validation.issues.len() {
+        if media_validation.issues[i] is .MediaMismatch { saw_media = true }
+    }
+    assert saw_media
+}
+
+test "capability compatibility and budgets" {
+    let graph: EditableGraph = EditableGraph.new()
+    let req: CapabilityRequirement = CapabilityRequirement.new(CapabilityKey.new("codec.h264")?)
+        .with_provider(StableId.new("ffmpeg")?)
+    let enc: Node = Node.with_capabilities(proc_node("enc", InputCardinality.OPTIONAL)?, [req])
+    graph.add_node(enc)?
+    graph.add_node(proc_node("out", InputCardinality.OPTIONAL)?)?
+    connect_video(mut graph, "enc", "out")?
+    let denied: Option<ExecutionPlan> = compile_ok(graph)
+    assert denied is .None
+    let validation: GraphValidation = GraphValidation.evaluate(graph, CapabilityRegistry.new())
+    let saw_cap: bool = false
+    for i in 0..validation.issues.len() {
+        if validation.issues[i] is .CapabilityMismatch { saw_cap = true }
+    }
+    assert saw_cap
+
+    let reg: CapabilityRegistry = CapabilityRegistry.new()
+    let cap: Capability = Capability.new(
+        CapabilityKey.new("codec.h264")?,
+        StableId.new("ffmpeg")?,
+        ProviderVersion.new("1.0")?,
+    )
+    reg.register(cap)?
+    let dup_cap: bool = try {
+        reg.register(Capability.new(
+            CapabilityKey.new("codec.h264")?,
+            StableId.new("other")?,
+            ProviderVersion.new("2.0")?,
+        ))?
+        false
+    } catch {
+        DuplicateCapability { registered_provider, rejected_provider, .. } =>
+            registered_provider.as_str() == "ffmpeg" && rejected_provider.as_str() == "other",
+        _ => false,
+    }
+    assert dup_cap
+    let plan: ExecutionPlan = must_plan(try_compile_with(graph, reg, ResourceBudget.unbounded()))?
+    let choices: Vec<CapabilityChoice> = plan.report().capability_choices()
+    assert choices.len() == 1u64
+    assert choices[0].provider.as_str() == "ffmpeg"
+    assert choices[0].provider_version.as_str() == "1.0"
+    assert std.text.contains(plan.report().as_str(), "codec.h264 -> ffmpeg@1.0")
+
+    let tight: ResourceBudget = ResourceBudget {
+        nodes: 1u64,
+        edges: 0u64,
+        cpu_units: 0u64,
+        gpu_bytes: 0u64,
+        memory_bytes: 0u64,
+        queue_frames: 0u64,
+    }
+    let over: bool = try {
+        let _ = ExecutionPlan.compile(graph, reg, tight)?
+        false
+    } catch {
+        CompileError.BudgetExceeded(exceeded) => {
+            assert exceeded.len() >= 4u64
+            true
+        },
+        _ => false,
+    }
+    assert over
+}
+
+test "capability key validation and registry lookup" {
+    let key: CapabilityKey = CapabilityKey.new("video.decode")?
+    let reg: CapabilityRegistry = CapabilityRegistry.new()
+    assert reg.get(key) is .None
+    let cap: Capability = Capability.new(key, StableId.new("sw")?, ProviderVersion.new("0.1")?)
+    reg.register(cap)?
+    assert reg.len() == 1u64
+    assert reg.get(key) is .Some(_)
+    let req: CapabilityRequirement = CapabilityRequirement.new(key)
+    let report: CompatibilityReport = evaluate_compatibility(reg, [req])
+    assert report.is_compatible()
+    let wrong: CapabilityRequirement = CapabilityRequirement.new(key).with_provider(StableId.new("gpu")?)
+    let bad_report: CompatibilityReport = evaluate_compatibility(reg, [wrong])
+    assert !bad_report.is_compatible()
+}
+
+test "compiled random graph plan is topologically valid" (seed: u64, mut t: std.Tape) {
+    for _ in 0..32u64 {
+        let graph: EditableGraph = EditableGraph.new()
+        for i in 0..4u64 {
+            let name: str = "n${i}"
+            graph.add_node(proc_node(name, InputCardinality.MANY)?)?
+        }
+        let k: u64 = t.uint_span(0u64, 5u64)
+        for _ in 0..k {
+            let from: u64 = t.uint_span(0u64, 3u64)
+            let to: u64 = t.uint_span(0u64, 3u64)
+            let from_name: str = "n${from}"
+            let to_name: str = "n${to}"
+            connect_video(mut graph, from_name, to_name)?
+        }
+        let compiled: Option<ExecutionPlan> = try_compile_with(graph, CapabilityRegistry.new(), ResourceBudget.unbounded())
+        match compiled {
+            .Some(plan) => {
+                let edges: Vec<Edge> = plan.edges()
+                for e in 0..edges.len() {
+                    let from_idx: u64 = match plan.index_of(edges[e].from.node.clone()) {
+                        .Some(idx) => idx,
+                        .None => fail InvalidGraphId.Empty,
+                    }
+                    let to_idx: u64 = match plan.index_of(edges[e].to.node.clone()) {
+                        .Some(idx) => idx,
+                        .None => fail InvalidGraphId.Empty,
+                    }
+                    assert from_idx < to_idx
+                }
+                let nodes: Vec<Node> = plan.nodes()
+                for idx in 0..nodes.len() {
+                    let mapped: u64 = match plan.index_of(nodes[idx].id.clone()) {
+                        .Some(i) => i,
+                        .None => fail InvalidGraphId.Empty,
+                    }
+                    assert mapped == idx
+                }
+                let again: ExecutionPlan = must_plan(try_compile_with(graph, CapabilityRegistry.new(), ResourceBudget.unbounded()))?
+                assert again.node_count() == plan.node_count()
+                for idx in 0..plan.node_count() {
+                    let pn: Node = match plan.node_by_index(idx) {
+                        .Some(node) => node,
+                        .None => fail InvalidGraphId.Empty,
+                    }
+                    let an: Node = match again.node_by_index(idx) {
+                        .Some(node) => node,
+                        .None => fail InvalidGraphId.Empty,
+                    }
+                    assert pn.id == an.id
+                }
+            },
+            .None => assert graph.edge_count() > 0u64,
+        }
+    }
+}
+
+test "generated DAG always compiles in topological order" (seed: u64, mut t: std.Tape) {
+    for _ in 0..32u64 {
+        let graph: EditableGraph = EditableGraph.new()
+        for i in 0..5u64 {
+            let name: str = "n${i}"
+            graph.add_node(proc_node(name, InputCardinality.MANY)?)?
+        }
+        for i in 0..5u64 {
+            for j in i + 1..5u64 {
+                if t.pick(2u64) == 0u64 {
+                    let a: str = "n${i}"
+                    let b: str = "n${j}"
+                    connect_video(mut graph, a, b)?
+                }
+            }
+        }
+        let plan: ExecutionPlan = must_plan(try_compile_with(graph, CapabilityRegistry.new(), ResourceBudget.unbounded()))?
+        assert plan.node_count() == 5u64
+        for e in 0..plan.edge_count() {
+            let edge: Edge = plan.edges()[e].clone()
+            let fi: u64 = match plan.index_of(edge.from.node) {
+                .Some(i) => i,
+                .None => fail InvalidGraphId.Empty,
+            }
+            let ti: u64 = match plan.index_of(edge.to.node) {
+                .Some(i) => i,
+                .None => fail InvalidGraphId.Empty,
+            }
+            assert fi < ti
+        }
+        let seen: Vec<u64> = []
+        for idx in 0..plan.node_count() {
+            let node: Node = match plan.node_by_index(idx) {
+                .Some(n) => n,
+                .None => fail InvalidGraphId.Empty,
+            }
+            let mapped: u64 = match plan.index_of(node.id) {
+                .Some(i) => i,
+                .None => fail InvalidGraphId.Empty,
+            }
+            assert mapped == idx
+            assert !seen.contains(mapped)
+            seen.push(mapped)
+        }
+        assert seen.len() == 5u64
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum GraphAct {
+    Add01
+    Add10
+    Add02
+    Add20
+    Add12
+    Add21
+    Compile
+}
+
+@derive(Copy, Eq, Hash)
+priv struct GraphModelState {
+    mask: u64
+    attempted: bool
+    compiled: bool
+    order_len: u64
+    o0: u64
+    o1: u64
+    o2: u64
+}
+
+@derive(Copy, Eq, Hash)
+priv struct GraphCompileModel {}
+
+priv fn graph_mask_edge(bit: u64) -> (u64, u64) {
+    match bit {
+        0u64 => (0u64, 1u64),
+        1u64 => (1u64, 0u64),
+        2u64 => (0u64, 2u64),
+        3u64 => (2u64, 0u64),
+        4u64 => (1u64, 2u64),
+        _ => (2u64, 1u64),
+    }
+}
+
+priv fn model_node(name: str) -> Node fails { InvalidGraphId, DuplicatePort } {
+    let id: NodeId = NodeId.new(name)?
+    let node: Node = Node.new(id, StableId.new("proc")?)
+    node.add_input(InputPort.new(PortId.new("in")?, .Video, InputCardinality.MANY))?
+    node.add_output(OutputPort.new(PortId.new("out")?, .Video))?
+    node
+}
+
+priv fn model_name(idx: u64) -> str {
+    match idx {
+        0u64 => "a",
+        1u64 => "b",
+        _ => "c",
+    }
+}
+
+priv fn compile_mask(mask: u64) -> Option<ExecutionPlan> {
+    try {
+        let graph: EditableGraph = EditableGraph.new()
+        graph.add_node(model_node("a")?)?
+        graph.add_node(model_node("b")?)?
+        graph.add_node(model_node("c")?)?
+        for bit in 0..6u64 {
+            if (mask >> bit) & 1u64 != 0u64 {
+                let (from_idx, to_idx): (u64, u64) = graph_mask_edge(bit)
+                let edge: Edge = Edge.new(
+                    Endpoint.new(NodeId.new(model_name(from_idx))?, PortId.new("out")?),
+                    Endpoint.new(NodeId.new(model_name(to_idx))?, PortId.new("in")?),
+                )
+                graph.connect(edge)
+            }
+        }
+        let plan: ExecutionPlan = ExecutionPlan.compile(graph, CapabilityRegistry.new(), ResourceBudget.unbounded())?
+        .Some(plan)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn node_index_by_name(id: NodeId) -> Option<u64> {
+    if id.as_str() == "a" { return .Some(0u64) }
+    if id.as_str() == "b" { return .Some(1u64) }
+    if id.as_str() == "c" { return .Some(2u64) }
+    .None
+}
+
+priv fn state_pos(s: GraphModelState, node_idx: u64) -> u64 {
+    if s.o0 == node_idx { return 0u64 }
+    if s.o1 == node_idx { return 1u64 }
+    if s.o2 == node_idx { return 2u64 }
+    std.u64.MAX
+}
+
+impl verify.Model<GraphModelState, GraphAct> for GraphCompileModel {
+    fn init(m: Self, mut out: Vec<GraphModelState>) {
+        out.push(GraphModelState {
+            mask: 0u64,
+            attempted: false,
+            compiled: false,
+            order_len: 0u64,
+            o0: 0u64,
+            o1: 0u64,
+            o2: 0u64,
+        })
+    }
+    fn actions(m: Self, s: GraphModelState, mut out: Vec<GraphAct>) {
+        if s.attempted { return }
+        if (s.mask & 1u64) == 0u64 { out.push(GraphAct.Add01) }
+        if (s.mask & 2u64) == 0u64 { out.push(GraphAct.Add10) }
+        if (s.mask & 4u64) == 0u64 { out.push(GraphAct.Add02) }
+        if (s.mask & 8u64) == 0u64 { out.push(GraphAct.Add20) }
+        if (s.mask & 16u64) == 0u64 { out.push(GraphAct.Add12) }
+        if (s.mask & 32u64) == 0u64 { out.push(GraphAct.Add21) }
+        out.push(GraphAct.Compile)
+    }
+    fn step(m: Self, s: GraphModelState, a: GraphAct) -> Option<GraphModelState> {
+        match a {
+            .Add01 => if s.attempted || (s.mask & 1u64) != 0u64 { .None } else { .Some(GraphModelState { mask: s.mask | 1u64, ..s }) },
+            .Add10 => if s.attempted || (s.mask & 2u64) != 0u64 { .None } else { .Some(GraphModelState { mask: s.mask | 2u64, ..s }) },
+            .Add02 => if s.attempted || (s.mask & 4u64) != 0u64 { .None } else { .Some(GraphModelState { mask: s.mask | 4u64, ..s }) },
+            .Add20 => if s.attempted || (s.mask & 8u64) != 0u64 { .None } else { .Some(GraphModelState { mask: s.mask | 8u64, ..s }) },
+            .Add12 => if s.attempted || (s.mask & 16u64) != 0u64 { .None } else { .Some(GraphModelState { mask: s.mask | 16u64, ..s }) },
+            .Add21 => if s.attempted || (s.mask & 32u64) != 0u64 { .None } else { .Some(GraphModelState { mask: s.mask | 32u64, ..s }) },
+            .Compile => {
+                if s.attempted { return .None }
+                match compile_mask(s.mask) {
+                    .Some(plan) => {
+                        let nodes: Vec<Node> = plan.nodes()
+                        let o0: u64 = match node_index_by_name(nodes[0].id.clone()) {
+                            .Some(v) => v,
+                            .None => 9u64,
+                        }
+                        let o1: u64 = if nodes.len() > 1u64 {
+                            match node_index_by_name(nodes[1].id.clone()) { .Some(v) => v, .None => 9u64 }
+                        } else { 9u64 }
+                        let o2: u64 = if nodes.len() > 2u64 {
+                            match node_index_by_name(nodes[2].id.clone()) { .Some(v) => v, .None => 9u64 }
+                        } else { 9u64 }
+                        .Some(GraphModelState {
+                            attempted: true,
+                            compiled: true,
+                            order_len: nodes.len(),
+                            o0,
+                            o1,
+                            o2,
+                            ..s
+                        })
+                    },
+                    .None => .Some(GraphModelState { attempted: true, compiled: false, order_len: 0u64, ..s }),
+                }
+            },
+        }
+    }
+    fn check(m: Self, s: GraphModelState, mut broken: Vec<verify.FailureId>) {
+        if !s.compiled { return }
+        if s.order_len != 3u64 {
+            broken.push(verify.FailureId.invariant("compile", .Custom("order-length")))
+        }
+        if s.o0 > 2u64 || s.o1 > 2u64 || s.o2 > 2u64 {
+            broken.push(verify.FailureId.invariant("compile", .Custom("node-slot")))
+        }
+        for bit in 0..6u64 {
+            if (s.mask >> bit) & 1u64 == 0u64 { continue }
+            let (from_idx, to_idx): (u64, u64) = graph_mask_edge(bit)
+            let fp: u64 = state_pos(s, from_idx)
+            let tp: u64 = state_pos(s, to_idx)
+            if fp == std.u64.MAX || tp == std.u64.MAX || fp >= tp {
+                broken.push(verify.FailureId.invariant("topo", .Custom("edge-order")))
+            }
+        }
+    }
+}
+
+impl verify.Named<GraphAct> for GraphCompileModel {
+    fn action_name(m: Self, a: GraphAct) -> str {
+        match a {
+            .Add01 => "add-a-b",
+            .Add10 => "add-b-a",
+            .Add02 => "add-a-c",
+            .Add20 => "add-c-a",
+            .Add12 => "add-b-c",
+            .Add21 => "add-c-b",
+            .Compile => "compile",
+        }
+    }
+}
+
+test "graph compile model always produces topological plan" {
+    let sp = verify.spec<GraphCompileModel, GraphModelState, GraphAct>(GraphCompileModel {})
+    let report = sp.try_explore(.{ name: "graph_compile", max_states: .Some(20_000u64) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}

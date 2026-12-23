@@ -1,0 +1,147 @@
+namespace freemix.compositor
+
+// ---------------------------------------------------------------------------
+// Stinger frame planning and composition (port of stinger.rs).
+// ---------------------------------------------------------------------------
+
+/// The Program/Preview source drawn below a stinger media frame.
+@derive(Copy, Eq, Show, std.Json)
+pub enum StingerBase { Program, Preview }
+
+/// Validated zero-based playback position for one stinger media frame.
+@derive(Copy, Eq, Show, std.Json)
+pub struct StingerFramePlan {
+    pub frame_index: u32
+    pub frame_count: u32
+    pub cut_point_frame: u32
+}
+
+pub fn StingerFramePlan.compile(
+    frame_index: u32,
+    frame_count: u32,
+    cut_point_frame: u32,
+) -> StingerFramePlan fails { StingerPlanError } {
+    if frame_count == 0u32 { fail StingerPlanError.EmptyMedia }
+    if frame_index >= frame_count {
+        fail StingerPlanError.FrameOutOfRange { frame_index, frame_count }
+    }
+    if cut_point_frame > frame_count {
+        fail StingerPlanError.CutPointOutOfRange { cut_point_frame, frame_count }
+    }
+    StingerFramePlan { frame_index, frame_count, cut_point_frame }
+}
+
+/// Program remains the base before the cut point; Preview becomes the base at
+/// the cut point and remains selected through the final media frame.
+pub fn StingerFramePlan.base(plan: StingerFramePlan) -> StingerBase {
+    if plan.frame_index < plan.cut_point_frame { .Program } else { .Preview }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum StingerPlanError {
+    EmptyMedia
+    FrameOutOfRange { frame_index: u32, frame_count: u32 }
+    CutPointOutOfRange { cut_point_frame: u32, frame_count: u32 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum StingerFrameRole { Program, Preview, Media }
+
+@derive(Eq, Show)
+pub enum StingerRenderError {
+    DimensionMismatch {
+        role: StingerFrameRole,
+        expected_width: u64,
+        expected_height: u64,
+        actual_width: u64,
+        actual_height: u64,
+    }
+    UnsupportedPixelFormat { detail: str }
+    BufferLayout { expected: u64, actual: u64 }
+    StingerPlan
+}
+
+fn stinger_validate(
+    program: freemix.types.RawVideo,
+    other: freemix.types.RawVideo,
+    role: StingerFrameRole,
+) -> () fails { StingerRenderError } {
+    if program.format.pixel != .Rgba8 || other.format.pixel != .Rgba8 {
+        fail StingerRenderError.UnsupportedPixelFormat { detail: "stinger frames must be Rgba8" }
+    }
+    let pw = program.format.dims.width
+    let ph = program.format.dims.height
+    let ow = other.format.dims.width
+    let oh = other.format.dims.height
+    if pw != ow || ph != oh {
+        fail StingerRenderError.DimensionMismatch {
+            role,
+            expected_width: pw,
+            expected_height: ph,
+            actual_width: ow,
+            actual_height: oh,
+        }
+    }
+    let expected = pw * ph * 4u64
+    if program.data.len() != expected {
+        fail StingerRenderError.BufferLayout { expected, actual: program.data.len() }
+    }
+    if other.data.len() != expected {
+        fail StingerRenderError.BufferLayout { expected, actual: other.data.len() }
+    }
+}
+
+/// Composes one premultiplied RGBA8 stinger media frame over Program or
+/// Preview (source-over). All three frames must have identical dimensions.
+pub fn execute_stinger_frame(
+    plan: StingerFramePlan,
+    program: freemix.types.RawVideo,
+    preview: freemix.types.RawVideo,
+    media: freemix.types.RawVideo,
+) -> freemix.types.RawVideo fails { StingerRenderError } {
+    stinger_validate(program, preview, .Preview)?
+    stinger_validate(program, media, .Media)?
+    let width = program.format.dims.width
+    let height = program.format.dims.height
+    let total = width * height * 4u64
+    let data: Vec<u8> = Vec.with_capacity<u8>(total)
+    let i: u64 = 0
+    while i < total {
+        let base = match plan.base() {
+            .Program => pixel_at(program.data, i)
+            .Preview => pixel_at(preview.data, i)
+        }
+        let media_pixel = pixel_at(media.data, i)
+        let out = source_over(media_pixel, base)
+        data.push(out.r)
+        data.push(out.g)
+        data.push(out.b)
+        data.push(out.a)
+        i += 4u64
+    }
+    freemix.types.RawVideo {
+        data,
+        format: program.format,
+        pts_ns: program.pts_ns,
+        duration_ns: program.duration_ns,
+        keyframe: program.keyframe,
+    }
+}
+
+/// Convenience: selects the media frame at `frame_index` from a sequence and
+/// renders it. `cut_point_frame` is checked against the sequence length.
+pub fn execute_stinger_sequence(
+    frame_index: u64,
+    cut_point_frame: u64,
+    program: freemix.types.RawVideo,
+    preview: freemix.types.RawVideo,
+    sequence: Vec<freemix.types.RawVideo>,
+) -> freemix.types.RawVideo fails { StingerRenderError } {
+    let count = sequence.len()
+    let plan = try {
+        StingerFramePlan.compile(frame_index.to_u32(), count.to_u32(), cut_point_frame.to_u32())?
+    } catch {
+        _ => { fail StingerRenderError.StingerPlan }
+    }
+    execute_stinger_frame(plan, program, preview, sequence[frame_index])?
+}

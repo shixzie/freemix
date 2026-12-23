@@ -1,0 +1,408 @@
+namespace freemix.daemon_journal
+
+pub fn JournalLog.new(max_events: u64) -> JournalLog fails { JournalError } {
+    if max_events < 1 || max_events > MAX_JOURNAL_EVENTS {
+        fail JournalError.InvalidCapacity { requested: max_events, max: MAX_JOURNAL_EVENTS }
+    }
+    JournalLog {
+        max_events: max_events,
+        last_sequence: 0,
+        compacted_events: 0,
+        events: Vec.new(),
+    }
+}
+
+pub fn JournalLog.default_log() -> JournalLog {
+    JournalLog {
+        max_events: DEFAULT_MAX_EVENTS,
+        last_sequence: 0,
+        compacted_events: 0,
+        events: Vec.new(),
+    }
+}
+
+pub fn JournalLog.validate(log: JournalLog) -> () fails { JournalError } {
+    if log.max_events < 1 || log.max_events > MAX_JOURNAL_EVENTS {
+        fail JournalError.InvalidCapacity { requested: log.max_events, max: MAX_JOURNAL_EVENTS }
+    }
+    if log.events.len() > log.max_events {
+        fail JournalError.InvalidEvent { detail: "more events than max_events" }
+    }
+    if log.compacted_events > log.last_sequence {
+        fail JournalError.InvalidSequence { expected: log.compacted_events, got: log.last_sequence }
+    }
+    let previous: u64 = 0
+    for i in 0..log.events.len() {
+        let event = log.events[i].clone()
+        if event.sequence == 0 {
+            fail JournalError.InvalidSequence { expected: 1, got: 0 }
+        }
+        if i == 0 {
+            let expected = log.compacted_events + 1
+            if event.sequence != expected {
+                fail JournalError.InvalidSequence { expected: expected, got: event.sequence }
+            }
+        } else {
+            let expected = previous + 1
+            if event.sequence != expected {
+                fail JournalError.InvalidSequence { expected: expected, got: event.sequence }
+            }
+        }
+        if event.sequence > log.last_sequence {
+            fail JournalError.InvalidSequence { expected: log.last_sequence, got: event.sequence }
+        }
+        if event.detail.len > MAX_EVENT_DETAIL_BYTES {
+            fail JournalError.InvalidEvent { detail: "event detail is too long" }
+        }
+        previous = event.sequence
+    }
+    if log.events.len() > 0 {
+        let newest = log.events[log.events.len() - 1].clone()
+        if newest.sequence != log.last_sequence {
+            fail JournalError.InvalidSequence { expected: log.last_sequence, got: newest.sequence }
+        }
+    }
+}
+
+priv fn bounded_detail(detail: str) -> str {
+    if detail.len <= MAX_EVENT_DETAIL_BYTES {
+        return detail.clone()
+    }
+    let cut = std.text.floor_char_boundary(detail, MAX_EVENT_DETAIL_BYTES)
+    detail[0..cut].clone()
+}
+
+priv fn same_document(event: JournalEvent, draft: JournalEventDraft) -> bool {
+    match (event.document_id, draft.document_id) {
+        (.Some(a), .Some(b)) => a == b,
+        _ => event.path.len > 0 && event.path == draft.path,
+    }
+}
+
+/// Appends one draft event under the next monotonic sequence number.
+///
+/// Repeated document open/restore records are deduplicated against the latest
+/// event for the same document: when that latest event has the same kind and
+/// path, no sequence is consumed and the existing event is returned. When the
+/// bounded window is full, the oldest retained event is evicted and counted in
+/// `compacted_events`; sequences never repeat or move backwards.
+pub fn JournalLog.append(
+    mut log: JournalLog,
+    draft: JournalEventDraft,
+) -> AppendResult fails { JournalError } {
+    if log.max_events < 1 || log.max_events > MAX_JOURNAL_EVENTS {
+        fail JournalError.InvalidCapacity { requested: log.max_events, max: MAX_JOURNAL_EVENTS }
+    }
+    if draft.kind == JournalEventKind.OpenDocument || draft.kind == JournalEventKind.RestoreDocument {
+        let i = log.events.len()
+        while i > 0 {
+            i -= 1
+            let previous = log.events[i].clone()
+            if same_document(previous, draft) {
+                if previous.kind == draft.kind && previous.path == draft.path {
+                    return AppendResult {
+                        outcome: AppendOutcome.Deduplicated,
+                        event: previous,
+                        last_sequence: log.last_sequence,
+                        evicted: 0,
+                    }
+                }
+                break
+            }
+        }
+    }
+    if log.last_sequence == std.u64.MAX {
+        fail JournalError.SequenceOverflow
+    }
+    let sequence = log.last_sequence + 1
+    let event = JournalEvent {
+        sequence: sequence,
+        at_unix_ms: draft.at_unix_ms,
+        kind: draft.kind,
+        document_id: draft.document_id,
+        path: draft.path.clone(),
+        detail: bounded_detail(draft.detail),
+        revision: draft.revision,
+        dirty: draft.dirty,
+    }
+    let evicted: u64 = 0
+    if log.events.len() >= log.max_events {
+        let drop_count = log.events.len() - log.max_events + 1
+        let kept: Vec<JournalEvent> = Vec.new()
+        for i in drop_count..log.events.len() {
+            kept.push(log.events[i].clone())
+        }
+        log.events = kept
+        log.compacted_events = log.compacted_events.saturating_add(drop_count)
+        evicted = drop_count
+    }
+    log.events.push(event.clone())
+    log.last_sequence = sequence
+    AppendResult {
+        outcome: AppendOutcome.Appended,
+        event: event,
+        last_sequence: sequence,
+        evicted: evicted,
+    }
+}
+
+pub fn JournalLog.record_open(
+    mut log: JournalLog,
+    at_ms: u64,
+    document_id: DocumentId,
+    path: str,
+) -> AppendResult fails { JournalError } {
+    let draft = JournalEventDraft {
+        at_unix_ms: at_ms,
+        kind: JournalEventKind.OpenDocument,
+        document_id: .Some(document_id),
+        path: path.clone(),
+        detail: "",
+        revision: 0,
+        dirty: false,
+    }
+    log.append(draft)?
+}
+
+pub fn JournalLog.record_restore(
+    mut log: JournalLog,
+    at_ms: u64,
+    document_id: DocumentId,
+    path: str,
+) -> AppendResult fails { JournalError } {
+    let draft = JournalEventDraft {
+        at_unix_ms: at_ms,
+        kind: JournalEventKind.RestoreDocument,
+        document_id: .Some(document_id),
+        path: path.clone(),
+        detail: "",
+        revision: 0,
+        dirty: false,
+    }
+    log.append(draft)?
+}
+
+pub fn JournalLog.record_register(
+    mut log: JournalLog,
+    at_ms: u64,
+    document_id: DocumentId,
+    path: str,
+) -> AppendResult fails { JournalError } {
+    let draft = JournalEventDraft {
+        at_unix_ms: at_ms,
+        kind: JournalEventKind.RegisterDocument,
+        document_id: .Some(document_id),
+        path: path.clone(),
+        detail: "",
+        revision: 0,
+        dirty: false,
+    }
+    log.append(draft)?
+}
+
+pub fn JournalLog.record_close(
+    mut log: JournalLog,
+    at_ms: u64,
+    document_id: DocumentId,
+) -> AppendResult fails { JournalError } {
+    let draft = JournalEventDraft {
+        at_unix_ms: at_ms,
+        kind: JournalEventKind.CloseDocument,
+        document_id: .Some(document_id),
+        path: "",
+        detail: "",
+        revision: 0,
+        dirty: false,
+    }
+    log.append(draft)?
+}
+
+pub fn JournalLog.record_dirty(
+    mut log: JournalLog,
+    at_ms: u64,
+    document_id: DocumentId,
+    dirty: bool,
+) -> AppendResult fails { JournalError } {
+    let kind: JournalEventKind = if dirty { .MarkDirty } else { .ClearDirty }
+    let draft = JournalEventDraft {
+        at_unix_ms: at_ms,
+        kind: kind,
+        document_id: .Some(document_id),
+        path: "",
+        detail: "",
+        revision: 0,
+        dirty: dirty,
+    }
+    log.append(draft)?
+}
+
+pub fn JournalLog.record_command(
+    mut log: JournalLog,
+    at_ms: u64,
+    revision: u64,
+    detail: str,
+) -> AppendResult fails { JournalError } {
+    let draft = JournalEventDraft {
+        at_unix_ms: at_ms,
+        kind: JournalEventKind.Command,
+        document_id: .None,
+        path: "",
+        detail: detail.clone(),
+        revision: revision,
+        dirty: false,
+    }
+    log.append(draft)?
+}
+
+pub fn JournalLog.record_progress(
+    mut log: JournalLog,
+    at_ms: u64,
+    revision: u64,
+) -> AppendResult fails { JournalError } {
+    let draft = JournalEventDraft {
+        at_unix_ms: at_ms,
+        kind: JournalEventKind.Progress,
+        document_id: .None,
+        path: "",
+        detail: "",
+        revision: revision,
+        dirty: false,
+    }
+    log.append(draft)?
+}
+
+pub fn JournalLog.record_checkpoint(
+    mut log: JournalLog,
+    at_ms: u64,
+    revision: u64,
+) -> AppendResult fails { JournalError } {
+    let draft = JournalEventDraft {
+        at_unix_ms: at_ms,
+        kind: JournalEventKind.Checkpoint,
+        document_id: .None,
+        path: "",
+        detail: "",
+        revision: revision,
+        dirty: false,
+    }
+    log.append(draft)?
+}
+
+/// Drops all but the newest `keep_last` events, counting them as compacted.
+/// Returns how many events were dropped.
+pub fn JournalLog.compact(mut log: JournalLog, keep_last: u64) -> u64 {
+    let total = log.events.len()
+    if keep_last >= total {
+        return 0
+    }
+    let drop_count = total - keep_last
+    let kept: Vec<JournalEvent> = Vec.new()
+    for i in drop_count..total {
+        kept.push(log.events[i].clone())
+    }
+    log.events = kept
+    log.compacted_events = log.compacted_events.saturating_add(drop_count)
+    drop_count
+}
+
+priv fn empty_projection(document_id: u64) -> DocumentProjection {
+    DocumentProjection {
+        document_id: document_id,
+        path: "",
+        open: false,
+        dirty: false,
+        registered: false,
+        last_sequence: 0,
+    }
+}
+
+/// Projects the retained events into per-document state, the newest revision,
+/// command count, and checkpoint position. Compaction only forgets old events;
+/// the projection reflects exactly the retained window.
+pub fn replay(log: JournalLog) -> JournalReplay {
+    let projects: Map<u64, DocumentProjection> = Map.new()
+    let command_events: u64 = 0
+    let revision: u64 = 0
+    let last_checkpoint: Option<u64> = .None
+    for i in 0..log.events.len() {
+        let event = log.events[i].clone()
+        if event.revision > revision {
+            revision = event.revision
+        }
+        if event.kind == JournalEventKind.Command {
+            command_events += 1
+        }
+        if event.kind == JournalEventKind.Checkpoint {
+            last_checkpoint = .Some(event.sequence)
+        }
+        match event.document_id {
+            .Some(document_id) => {
+                let old = projects.lookup(document_id.value)
+                let projection = match old {
+                    .Some(existing) => existing,
+                    .None => empty_projection(document_id.value),
+                }
+                if event.path.len > 0 {
+                    projection.path = event.path.clone()
+                }
+                projection.last_sequence = event.sequence
+                if event.kind == JournalEventKind.OpenDocument || event.kind == JournalEventKind.RestoreDocument {
+                    projection.open = true
+                } else if event.kind == JournalEventKind.CloseDocument {
+                    projection.open = false
+                } else if event.kind == JournalEventKind.RegisterDocument {
+                    projection.registered = true
+                } else if event.kind == JournalEventKind.MarkDirty {
+                    projection.dirty = true
+                } else if event.kind == JournalEventKind.ClearDirty {
+                    projection.dirty = false
+                }
+                projects.insert(document_id.value, projection)
+            },
+            .None => (),
+        }
+    }
+    let documents = projects.values()
+    let open_documents: u64 = 0
+    let dirty_documents: u64 = 0
+    let registered_documents: u64 = 0
+    for i in 0..documents.len() {
+        let projection = documents[i].clone()
+        if projection.open {
+            open_documents += 1
+        }
+        if projection.dirty {
+            dirty_documents += 1
+        }
+        if projection.registered {
+            registered_documents += 1
+        }
+    }
+    JournalReplay {
+        last_sequence: log.last_sequence,
+        retained_events: log.events.len(),
+        compacted_events: log.compacted_events,
+        documents: documents,
+        command_events: command_events,
+        revision: revision,
+        open_documents: open_documents,
+        dirty_documents: dirty_documents,
+        registered_documents: registered_documents,
+        last_checkpoint_sequence: last_checkpoint,
+    }
+}
+
+pub fn summary(log: JournalLog) -> JournalSummary {
+    let replayed = replay(log)
+    JournalSummary {
+        last_sequence: replayed.last_sequence,
+        retained_events: replayed.retained_events,
+        compacted_events: replayed.compacted_events,
+        open_documents: replayed.open_documents,
+        dirty_documents: replayed.dirty_documents,
+        registered_documents: replayed.registered_documents,
+        command_events: replayed.command_events,
+        revision: replayed.revision,
+        last_checkpoint_sequence: replayed.last_checkpoint_sequence,
+    }
+}

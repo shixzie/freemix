@@ -1,0 +1,410 @@
+namespace freemix.replay
+
+priv fn ev_cam(v: u64) -> CameraId { CameraId { value: v } }
+priv fn ev_event_id(v: u64) -> EventId { EventId { value: v } }
+priv fn ev_highlight_id(v: u64) -> HighlightId { HighlightId { value: v } }
+priv fn ev_seg_id(v: u64) -> SegmentId { SegmentId { value: v } }
+priv fn ev_root_id(v: u64) -> StorageRootId { StorageRootId { value: v } }
+priv fn ev_folder_id(v: u64) -> FolderId { FolderId { value: v } }
+
+priv fn ev_segment(id: u64, camera: u64, start_ns: i64, end_ns: i64, bytes: u64) -> SegmentMetadata {
+    SegmentMetadata {
+        id: ev_seg_id(id),
+        camera_id: ev_cam(camera),
+        storage_root_id: ev_root_id(1),
+        source_index: camera - 1,
+        track_index: 0,
+        recorder_segment_index: id,
+        start_pts_ns: start_ns,
+        end_pts_ns: end_ns,
+        file_key: "cam${camera}/seg-${id}.mp4",
+        bytes,
+        state: SegmentState.Closed,
+        protections: Vec.new(),
+    }
+}
+
+priv fn ev_catalog() -> RollingSegmentCatalog fails { ReplayError } {
+    let catalog = RollingSegmentCatalog.with_cache_duration_ns(60_000_000_000, 10_000_000)
+    RollingSegmentCatalog.add_root(mut catalog, StorageRoot {
+        id: ev_root_id(1),
+        key: "root",
+        capacity_bytes: 10_000_000,
+    })?
+    RollingSegmentCatalog.assign_camera(mut catalog, ev_cam(1), ev_root_id(1))?
+    RollingSegmentCatalog.assign_camera(mut catalog, ev_cam(2), ev_root_id(1))?
+    RollingSegmentCatalog.insert_segment(mut catalog, ev_segment(1, 1, 0, 1_000_000_000, 100))?
+    RollingSegmentCatalog.insert_segment(mut catalog, ev_segment(2, 1, 1_000_000_000, 2_000_000_000, 100))?
+    RollingSegmentCatalog.insert_segment(mut catalog, ev_segment(3, 1, 2_000_000_000, 3_000_000_000, 100))?
+    RollingSegmentCatalog.insert_segment(mut catalog, ev_segment(4, 2, 0, 1_000_000_000, 100))?
+    RollingSegmentCatalog.insert_segment(mut catalog, ev_segment(5, 2, 1_000_000_000, 2_000_000_000, 100))?
+    RollingSegmentCatalog.insert_segment(mut catalog, ev_segment(6, 2, 2_000_000_000, 3_000_000_000, 100))?
+    catalog
+}
+
+priv fn ev_timeline() -> SourceTimeline fails { ReplayError } {
+    let sources: Vec<CameraSource> = Vec.new()
+    sources.push(CameraSource {
+        id: ev_cam(1),
+        name: "cam1",
+        storage_root_id: ev_root_id(1),
+        recorder_id: 1,
+        clock_domain: 1,
+        audio_channels: 2,
+    })
+    sources.push(CameraSource {
+        id: ev_cam(2),
+        name: "cam2",
+        storage_root_id: ev_root_id(1),
+        recorder_id: 2,
+        clock_domain: 1,
+        audio_channels: 2,
+    })
+    let catalog = SourceCatalog.new(sources)?
+    let timeline = SourceTimeline.new(catalog, 1000)
+    let step: i64 = 0
+    while step < 6 {
+        let at = step * 500_000_000
+        let _ = SourceTimeline.observe(mut timeline, ev_cam(1), at, (step + 1).to_u64(), step.to_u64())?
+        let _ = SourceTimeline.observe(mut timeline, ev_cam(2), at, (step + 1).to_u64(), step.to_u64())?
+        step += 1
+    }
+    timeline
+}
+
+priv fn ev_event(
+    id: u64,
+    start_ns: i64,
+    end_ns: i64,
+    cameras: Vec<u64>,
+    preferred: u64,
+) -> ReplayEvent {
+    let angles: Vec<CameraId> = Vec.new()
+    for camera in cameras {
+        angles.push(ev_cam(camera))
+    }
+    ReplayEvent {
+        id: ev_event_id(id),
+        name: "event-${id}",
+        timeline: TimelineRange { start_ns, end_ns },
+        angles,
+        preferred_angle: ev_cam(preferred),
+        tags: Vec.new(),
+        note: "",
+        folders: Vec.new(),
+    }
+}
+
+priv fn ev_two_cameras() -> Vec<u64> {
+    let cameras: Vec<u64> = Vec.new()
+    cameras.push(1)
+    cameras.push(2)
+    cameras
+}
+
+priv fn ev_item(
+    id: u64,
+    event_id: u64,
+    start_ns: i64,
+    end_ns: i64,
+    speed_permille: i64,
+) -> HighlightItem fails { ReplayError } {
+    HighlightItem.new(
+        ev_highlight_id(id),
+        ev_event_id(event_id),
+        TimelineRange { start_ns, end_ns },
+        ev_cam(1),
+        speed_permille,
+        ReelTransition.Cut,
+        false,
+    )?
+}
+
+test "replay marks and last-N ranges validate" {
+    let marks = ReplayMarks.new()
+    let incomplete = try { let _ = ReplayMarks.range(marks)?; false } catch { ReplayError.MarkIncomplete => true, _ => false }
+    assert incomplete
+    ReplayMarks.set_in(mut marks, 1_000_000_000)
+    ReplayMarks.set_out(mut marks, 2_000_000_000)
+    let range = ReplayMarks.range(marks)?
+    assert range.start_ns == 1_000_000_000 && range.end_ns == 2_000_000_000
+    assert range.duration_ns() == 1_000_000_000
+    let last = ReplayMarks.last_n(5_000_000_000, 2)?
+    assert last.start_ns == 3_000_000_000 && last.end_ns == 5_000_000_000
+    let bad = try { let _ = ReplayMarks.last_n(5_000_000_000, 0)?; false } catch { ReplayError.InvalidLastN => true, _ => false }
+    assert bad
+    let reversed = try { let _ = TimelineRange.new(2_000, 1_000)?; false } catch { ReplayError.InvalidRange => true, _ => false }
+    assert reversed
+}
+
+test "capture event validates coverage frames and protects every angle" {
+    let catalog = ev_catalog()?
+    let timeline = ev_timeline()?
+    let db = EventDatabase.new()
+    let event = ev_event(1, 500_000_000, 1_500_000_000, ev_two_cameras(), 1)
+    let captured = EventDatabase.capture_event(mut db, event, mut catalog, timeline)?
+    assert captured.event_id.value == 1
+    assert captured.angles.len() == 2
+    assert captured.angles[0].segments.len() == 2
+    assert captured.angles[0].frames.frame_count == 2
+    assert EventDatabase.event_count(db) == 1
+    assert RollingSegmentCatalog.segment_is_protected(catalog, ev_seg_id(1))
+    assert RollingSegmentCatalog.segment_is_protected(catalog, ev_seg_id(2))
+    assert RollingSegmentCatalog.segment_is_protected(catalog, ev_seg_id(4))
+    assert RollingSegmentCatalog.segment_is_protected(catalog, ev_seg_id(5))
+    assert !RollingSegmentCatalog.segment_is_protected(catalog, ev_seg_id(3))
+
+    let seg1 = RollingSegmentCatalog.segment(catalog, ev_seg_id(1)) ?? ev_segment(99, 1, 0, 1, 0)
+    assert seg1.protections.len() == 1 && seg1.protects(ProtectionRef.Event(ev_event_id(1)))
+
+    let duplicate = try { EventDatabase.capture_event(mut db, ev_event(1, 500_000_000, 1_500_000_000, ev_two_cameras(), 1), mut catalog, timeline)?; false } catch { ReplayError.DuplicateEvent { .. } => true, _ => false }
+    assert duplicate
+    let bad_preferred = try { EventDatabase.capture_event(mut db, ev_event(2, 500_000_000, 1_500_000_000, ev_two_cameras(), 3), mut catalog, timeline)?; false } catch { ReplayError.PreferredAngleUnavailable { .. } => true, _ => false }
+    assert bad_preferred
+    let gap_event = ev_event(3, 3_500_000_000, 4_000_000_000, ev_two_cameras(), 1)
+    let gap_ok = try { let _ = EventDatabase.capture_event(mut db, gap_event, mut catalog, timeline)?; false } catch { ReplayError.CoverageGap { .. } => true, _ => false }
+    assert gap_ok
+    assert EventDatabase.event_count(db) == 1
+    assert !RollingSegmentCatalog.segment_is_protected(catalog, ev_seg_id(3))
+
+    EventDatabase.add_tag(mut db, ev_event_id(1), "goal")?
+    EventDatabase.add_tag(mut db, ev_event_id(1), "goal")?
+    assert EventDatabase.events_with_tag(db, "goal").len() == 1
+    EventDatabase.set_note(mut db, ev_event_id(1), "great save")?
+    EventDatabase.add_folder(mut db, EventFolder { id: ev_folder_id(1), name: "favorites" })?
+    EventDatabase.place_in_folder(mut db, ev_event_id(1), ev_folder_id(1))?
+    assert EventDatabase.events_in_folder(db, ev_folder_id(1)).len() == 1
+    let empty_name = try { EventDatabase.add_folder(mut db, EventFolder { id: ev_folder_id(2), name: "   " })?; false } catch { ReplayError.EmptyName => true, _ => false }
+    assert empty_name
+}
+
+test "event deletion releases protection only when no references remain" {
+    let catalog = ev_catalog()?
+    let timeline = ev_timeline()?
+    let db = EventDatabase.new()
+    let event1 = ev_event(1, 500_000_000, 1_500_000_000, ev_two_cameras(), 1)
+    let event2 = ev_event(2, 500_000_000, 1_500_000_000, ev_two_cameras(), 1)
+    let _ = EventDatabase.capture_event(mut db, event1, mut catalog, timeline)?
+    let _ = EventDatabase.capture_event(mut db, event2, mut catalog, timeline)?
+    let seg = RollingSegmentCatalog.segment(catalog, ev_seg_id(1)) ?? ev_segment(99, 1, 0, 1, 0)
+    assert seg.protections.len() == 2
+    assert seg.protects(ProtectionRef.Event(ev_event_id(1)))
+    assert seg.protects(ProtectionRef.Event(ev_event_id(2)))
+
+    let removed = EventDatabase.remove_event(mut db, ev_event_id(1), mut catalog)?
+    assert removed.id.value == 1
+    let after_one = RollingSegmentCatalog.segment(catalog, ev_seg_id(1)) ?? ev_segment(99, 1, 0, 1, 0)
+    assert after_one.protections.len() == 1
+    assert after_one.protects(ProtectionRef.Event(ev_event_id(2)))
+    let still_blocked = RollingSegmentCatalog.reclaim(mut catalog, ev_root_id(1), 10_000)?
+    assert still_blocked.deleted.len() == 2
+    assert still_blocked.protected_segments.len() == 4
+
+    let _ = EventDatabase.remove_event(mut db, ev_event_id(2), mut catalog)?
+    let after_both = RollingSegmentCatalog.segment(catalog, ev_seg_id(1)) ?? ev_segment(99, 1, 0, 1, 0)
+    assert after_both.protections.len() == 0
+    let reclaimed = RollingSegmentCatalog.reclaim(mut catalog, ev_root_id(1), 10_000)?
+    assert reclaimed.deleted.len() == 4
+    assert RollingSegmentCatalog.segment_count(catalog) == 0
+    let unknown = try { let _ = EventDatabase.remove_event(mut db, ev_event_id(9), mut catalog)?; false } catch { ReplayError.UnknownEvent { .. } => true, _ => false }
+    assert unknown
+}
+
+test "highlight duration math follows source span and speed" {
+    let span_two_seconds = TimelineRange { start_ns: 0, end_ns: 2_000_000_000 }
+    let at_1x = HighlightItem.new(ev_highlight_id(1), ev_event_id(1), span_two_seconds, ev_cam(1), 1_000, ReelTransition.Cut, false)?
+    assert HighlightItem.source_duration_ns(at_1x) == 2_000_000_000
+    assert HighlightItem.output_duration_ns(at_1x) == 2_000_000_000
+    let at_2x = HighlightItem.new(ev_highlight_id(2), ev_event_id(1), span_two_seconds, ev_cam(1), 2_000, ReelTransition.Cut, false)?
+    assert HighlightItem.output_duration_ns(at_2x) == 1_000_000_000
+    let at_half = HighlightItem.new(ev_highlight_id(3), ev_event_id(1), span_two_seconds, ev_cam(1), 500, ReelTransition.Cut, false)?
+    assert HighlightItem.output_duration_ns(at_half) == 4_000_000_000
+    let at_quarter = HighlightItem.new(ev_highlight_id(4), ev_event_id(1), span_two_seconds, ev_cam(1), 250, ReelTransition.Cut, false)?
+    assert HighlightItem.output_duration_ns(at_quarter) == 8_000_000_000
+    let reverse = HighlightItem.new(ev_highlight_id(5), ev_event_id(1), span_two_seconds, ev_cam(1), -1_000, ReelTransition.Cut, false)?
+    assert HighlightItem.output_duration_ns(reverse) == 2_000_000_000
+    let odd = HighlightItem.new(ev_highlight_id(6), ev_event_id(1), TimelineRange { start_ns: 0, end_ns: 1_000_000_001 }, ev_cam(1), 2_000, ReelTransition.Cut, false)?
+    assert HighlightItem.output_duration_ns(odd) == 500_000_001
+    let zero_speed = try { HighlightItem.new(ev_highlight_id(7), ev_event_id(1), span_two_seconds, ev_cam(1), 0, ReelTransition.Cut, false)?; false } catch { ReplayError.InvalidSpeed { .. } => true, _ => false }
+    assert zero_speed
+    let zero_dissolve = try { HighlightItem.new(ev_highlight_id(8), ev_event_id(1), span_two_seconds, ev_cam(1), 1_000, ReelTransition.Dissolve { duration_ns: 0 }, false)?; false } catch { ReplayError.InvalidRange => true, _ => false }
+    assert zero_dissolve
+}
+
+test "instant highlight captures from live edge with duration and speed" {
+    let catalog = ev_catalog()?
+    let timeline = ev_timeline()?
+    let db = EventDatabase.new()
+    let reel = HighlightReel.new()
+    let event = ev_event(1, 0, 2_000_000_000, ev_two_cameras(), 1)
+    let _ = EventDatabase.capture_event(mut db, event, mut catalog, timeline)?
+    let item = EventDatabase.instant_highlight(
+        mut db,
+        mut reel,
+        mut catalog,
+        ev_highlight_id(10),
+        ev_event_id(1),
+        ev_cam(1),
+        1_500_000_000,
+        500_000_000,
+        500,
+        ReelTransition.Cut,
+    )?
+    assert item.timeline.start_ns == 1_000_000_000 && item.timeline.end_ns == 1_500_000_000
+    assert HighlightItem.output_duration_ns(item) == 1_000_000_000
+    assert HighlightReel.len(reel) == 1
+    let seg2 = RollingSegmentCatalog.segment(catalog, ev_seg_id(2)) ?? ev_segment(99, 1, 0, 1, 0)
+    assert seg2.protects(ProtectionRef.Highlight(ev_highlight_id(10)))
+    assert seg2.protects(ProtectionRef.Event(ev_event_id(1)))
+
+    // Duration is clamped to the parent event start.
+    let clamped = EventDatabase.instant_highlight(
+        mut db,
+        mut reel,
+        mut catalog,
+        ev_highlight_id(11),
+        ev_event_id(1),
+        ev_cam(1),
+        600_000_000,
+        1_000_000_000,
+        1_000,
+        ReelTransition.Dissolve { duration_ns: 100_000_000 },
+    )?
+    assert clamped.timeline.start_ns == 0 && clamped.timeline.end_ns == 600_000_000
+
+    let outside = try {
+        let _ = EventDatabase.capture_highlight(
+            mut db,
+            mut reel,
+            mut catalog,
+            ev_highlight_id(12),
+            ev_event_id(1),
+            ev_cam(1),
+            2_500_000_000,
+            3_000_000_000,
+            1_000,
+            ReelTransition.Cut,
+        )?
+        false
+    } catch { ReplayError.InvalidRange => true, _ => false }
+    assert outside
+
+    let duplicate = try {
+        let _ = EventDatabase.capture_highlight(
+            mut db,
+            mut reel,
+            mut catalog,
+            ev_highlight_id(10),
+            ev_event_id(1),
+            ev_cam(1),
+            0,
+            500_000_000,
+            1_000,
+            ReelTransition.Cut,
+        )?
+        false
+    } catch { ReplayError.DuplicateHighlight { .. } => true, _ => false }
+    assert duplicate
+
+    let removed = remove_highlight(mut reel, mut catalog, ev_highlight_id(10))?
+    assert removed.id.value == 10
+    assert HighlightReel.len(reel) == 1
+    let seg2_after = RollingSegmentCatalog.segment(catalog, ev_seg_id(2)) ?? ev_segment(99, 1, 0, 1, 0)
+    assert !seg2_after.protects(ProtectionRef.Highlight(ev_highlight_id(10)))
+    assert seg2_after.protects(ProtectionRef.Event(ev_event_id(1)))
+}
+
+test "reel autoplay shuffle and manual reorder preserve current item" {
+    let reel = HighlightReel.new()
+    let item1 = ev_item(1, 1, 0, 1_000_000_000, 1_000)?
+    let item2 = ev_item(2, 1, 0, 2_000_000_000, 500)?
+    let item3 = ev_item(3, 1, 0, 2_000_000_000, 2_000)?
+    HighlightReel.push(mut reel, item1)?
+    HighlightReel.push(mut reel, item2)?
+    HighlightReel.push(mut reel, item3)?
+    let duplicate = try { HighlightReel.push(mut reel, item1)?; false } catch { ReplayError.DuplicateHighlight { .. } => true, _ => false }
+    assert duplicate
+    assert HighlightReel.len(reel) == 3
+    assert HighlightReel.total_duration_ns(reel) == 1_000_000_000 + 4_000_000_000 + 1_000_000_000
+    assert HighlightReel.total_source_duration_ns(reel) == 5_000_000_000
+
+    HighlightReel.start(mut reel)
+    assert (HighlightReel.current_item(reel) ?? item1).id.value == 1
+    assert (HighlightReel.on_item_finished(mut reel) ?? item1).id.value == 2
+    assert (HighlightReel.on_item_finished(mut reel) ?? item1).id.value == 3
+    assert HighlightReel.on_item_finished(mut reel) is Option.None
+    assert HighlightReel.current_item(reel) is Option.None
+
+    HighlightReel.set_auto_play_next(mut reel, false)
+    HighlightReel.start(mut reel)
+    assert HighlightReel.on_item_finished(mut reel) is Option.None
+    assert (HighlightReel.current_item(reel) ?? item2).id.value == 1
+    assert (HighlightReel.advance(mut reel) ?? item1).id.value == 2
+
+    // Reorder moves the current item with its identity.
+    HighlightReel.move_item(mut reel, ev_highlight_id(3), 0)?
+    assert reel.items[0].id.value == 3
+    assert reel.items[1].id.value == 1
+    assert reel.items[2].id.value == 2
+    assert (HighlightReel.current_item(reel) ?? item3).id.value == 2
+    HighlightReel.move_item(mut reel, ev_highlight_id(1), 99)?
+    assert reel.items[2].id.value == 1
+    let unknown_move = try { HighlightReel.move_item(mut reel, ev_highlight_id(77), 0)?; false } catch { ReplayError.UnknownHighlight { .. } => true, _ => false }
+    assert unknown_move
+
+    // Shuffle is deterministic for the same seed and keeps every item.
+    let reel_a = HighlightReel.new()
+    HighlightReel.push(mut reel_a, item1)?
+    HighlightReel.push(mut reel_a, item2)?
+    HighlightReel.push(mut reel_a, item3)?
+    let reel_b = HighlightReel.new()
+    HighlightReel.push(mut reel_b, item1)?
+    HighlightReel.push(mut reel_b, item2)?
+    HighlightReel.push(mut reel_b, item3)?
+    HighlightReel.shuffle(mut reel_a, 12345)
+    HighlightReel.shuffle(mut reel_b, 12345)
+    assert reel_a.items[0].id == reel_b.items[0].id
+    assert reel_a.items[1].id == reel_b.items[1].id
+    assert reel_a.items[2].id == reel_b.items[2].id
+    assert HighlightReel.total_duration_ns(reel_a) == HighlightReel.total_duration_ns(reel_b)
+    assert HighlightReel.find(reel_a, ev_highlight_id(1)) is .Some(_)
+    assert HighlightReel.find(reel_a, ev_highlight_id(2)) is .Some(_)
+    assert HighlightReel.find(reel_a, ev_highlight_id(3)) is .Some(_)
+    let removed = HighlightReel.remove(mut reel_a, ev_highlight_id(2))?
+    assert removed.id.value == 2 && HighlightReel.len(reel_a) == 2
+    assert try { let _ = HighlightReel.remove(mut reel_a, ev_highlight_id(2))?; false } catch { ReplayError.UnknownHighlight { .. } => true, _ => false }
+}
+
+test "reel highlight duration property matches exact ceil division" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let span = t.uint_span(1, 10_000_000_000)
+        let speed = match t.pick(8) {
+            0 => 250i64,
+            1 => -250i64,
+            2 => 500i64,
+            3 => -500i64,
+            4 => 1000i64,
+            5 => -1000i64,
+            6 => 2000i64,
+            _ => -2000i64,
+        }
+        let item = HighlightItem.new(
+            ev_highlight_id(1),
+            ev_event_id(1),
+            TimelineRange { start_ns: 0, end_ns: span.to_i64() },
+            ev_cam(1),
+            speed,
+            ReelTransition.Cut,
+            false,
+        )?
+        let duration = HighlightItem.output_duration_ns(item)
+        let rate = abs_i64(speed).to_u64()
+        let scaled = saturating_mul_u64(span, 1_000)
+        assert duration == ceil_div_u64(scaled, rate)
+        assert HighlightItem.source_duration_ns(item) == span
+        assert saturating_mul_u64(duration, rate) >= scaled
+        if duration > 0 {
+            assert saturating_mul_u64(duration - 1, rate) < scaled
+        }
+    }
+}

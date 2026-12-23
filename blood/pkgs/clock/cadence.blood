@@ -1,0 +1,81 @@
+/// Drift-free rational frame cadence over a monotonic clock timeline.
+namespace freemix.clock
+
+@derive(Eq, Show, std.Json)
+pub enum CadenceError {
+    ArithmeticOverflow
+    BeforeOrigin
+}
+
+/// Exact rational frame cadence: frame `f` begins at
+/// `origin + floor(f * den * 1_000_000_000 / num)` nanoseconds.
+@derive(Copy, Eq, Show)
+pub struct FrameCadence {
+    pub rate: freemix.types.FrameRate
+    pub origin: ClockTime
+}
+
+pub fn FrameCadence.new(rate: freemix.types.FrameRate, origin: ClockTime) -> FrameCadence {
+    FrameCadence { rate, origin }
+}
+
+pub fn FrameCadence.rate(c: FrameCadence) -> freemix.types.FrameRate { c.rate }
+
+pub fn FrameCadence.origin(c: FrameCadence) -> ClockTime { c.origin }
+
+priv fn cadence_timebase(c: FrameCadence) -> timeline.Timebase fails { CadenceError } {
+    if c.rate.num == 0 || c.rate.den == 0 {
+        fail CadenceError.ArithmeticOverflow
+    }
+    try { timeline.Timebase.new(c.rate.num, c.rate.den)? } catch {
+        timeline.Error.Timeline { .. } => fail CadenceError.ArithmeticOverflow
+    }
+}
+
+priv fn offset_of_frame(c: FrameCadence, frame: u64) -> u64 fails { CadenceError } {
+    let tb = cadence_timebase(c)?
+    try { tb.frame_to_ns_checked(frame)? } catch {
+        timeline.Error.Timeline { .. } => fail CadenceError.ArithmeticOverflow
+    }
+}
+
+/// The clock time at which `frame` begins. Fails with `ArithmeticOverflow` when the
+/// position or the origin sum leaves the representable timeline.
+pub fn FrameCadence.time_of_frame(c: FrameCadence, frame: u64) -> ClockTime fails { CadenceError } {
+    let offset = offset_of_frame(c, frame)?
+    if c.origin.nanos > std.u64.MAX - offset {
+        fail CadenceError.ArithmeticOverflow
+    }
+    ClockTime { nanos: c.origin.nanos + offset }
+}
+
+/// The exact integer-nanosecond duration assigned to `frame`; adjacent durations can differ
+/// by one nanosecond for fractional rates.
+pub fn FrameCadence.duration_of_frame(c: FrameCadence, frame: u64) -> ClockDuration fails { CadenceError } {
+    if frame == std.u64.MAX {
+        fail CadenceError.ArithmeticOverflow
+    }
+    let start = offset_of_frame(c, frame)?
+    let end = offset_of_frame(c, frame + 1)?
+    ClockDuration { nanos: end - start }
+}
+
+/// The latest frame whose start is not later than `time`.
+pub fn FrameCadence.frame_at_or_before(c: FrameCadence, time: ClockTime) -> u64 fails { CadenceError } {
+    if time.nanos < c.origin.nanos {
+        fail CadenceError.BeforeOrigin
+    }
+    let elapsed = time.nanos - c.origin.nanos
+    let tb = cadence_timebase(c)?
+    try { tb.ns_to_frame_checked(elapsed)? } catch {
+        timeline.Error.Timeline { .. } => fail CadenceError.ArithmeticOverflow
+    }
+}
+
+/// The frame containing `time`, or `.None` before the origin.
+pub fn FrameCadence.frame_containing(c: FrameCadence, time: ClockTime) -> Option<u64> {
+    try { Option.Some(c.frame_at_or_before(time)?) } catch {
+        CadenceError.BeforeOrigin => Option.None
+        CadenceError.ArithmeticOverflow => Option.None
+    }
+}

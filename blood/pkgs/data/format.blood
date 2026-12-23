@@ -1,0 +1,979 @@
+namespace freemix.data
+
+@derive(Copy, Eq, Show)
+pub enum DecimalRounding {
+    HalfAwayFromZero
+    HalfEven
+    Truncate
+}
+
+@derive(Copy, Eq, Show)
+pub enum SignStyle {
+    NegativeOnly
+    Always
+    Parentheses
+}
+
+@derive(Eq, Show)
+pub enum FormatError {
+    DecimalsOutOfRange { limit: u32, actual: u32 }
+    InvalidSeparator(u8)
+    SeparatorConflict(u8)
+    AffixTooLong { limit: u64, actual: u64 }
+    AffixControlCharacter
+    PatternTooLong { limit: u64, actual: u64 }
+    TooManyDirectives { limit: u64 }
+    UnknownDirective(u8)
+    DanglingPercent
+    OffsetOutOfRange { minutes: i32 }
+    NotANumber(str)
+    UnsupportedValue { actual: ValueType }
+    NumberOutOfRange
+    InvalidDateTime(str)
+    MissingOffset(str)
+    DateOutOfRange
+}
+
+pub fn FormatError.message(e: FormatError) -> str {
+    match e {
+        .DecimalsOutOfRange { limit, actual } => "${actual} decimals exceed the limit of ${limit}"
+        .InvalidSeparator(sep) => "separator byte ${sep} is not allowed"
+        .SeparatorConflict(sep) => "separator byte ${sep} is both thousands and decimal"
+        .AffixTooLong { limit, actual } => "affix is ${actual} bytes; limit is ${limit}"
+        .AffixControlCharacter => "affix contains a control character"
+        .PatternTooLong { limit, actual } => "pattern is ${actual} bytes; limit is ${limit}"
+        .TooManyDirectives { limit } => "pattern exceeds ${limit} directives"
+        .UnknownDirective(d) => "directive `${d}` is not supported"
+        .DanglingPercent => "pattern ends with a lone `%`"
+        .OffsetOutOfRange { minutes } => "UTC offset of ${minutes} minutes is out of range"
+        .NotANumber(text) => "`${text}` is not a number"
+        .UnsupportedValue { actual } => "cannot format a ${ValueType.name(actual)} value"
+        .NumberOutOfRange => "number is out of range"
+        .InvalidDateTime(text) => "`${text}` is not a supported ISO-8601 date/time"
+        .MissingOffset(text) => "`${text}` has no UTC offset and none is configured"
+        .DateOutOfRange => "date is outside years 0000-9999"
+    }
+}
+
+// ---------------------------------------------------------------- numbers
+
+@derive(Eq, Show)
+pub struct NumberFormat {
+    pub decimals: u32
+    pub rounding: DecimalRounding
+    pub thousands_separator: Option<u8>
+    pub decimal_separator: u8
+    pub sign: SignStyle
+    pub prefix: str
+    pub suffix: str
+}
+
+pub const NUMBER_MAX_DECIMALS: u32 = 18
+pub const NUMBER_MAX_AFFIX_BYTES: u64 = 64
+
+pub fn NumberFormat.default() -> NumberFormat {
+    NumberFormat {
+        decimals: 0u32
+        rounding: .HalfAwayFromZero
+        thousands_separator: .None
+        decimal_separator: '.'
+        sign: .NegativeOnly
+        prefix: ""
+        suffix: ""
+    }
+}
+
+pub fn NumberFormat.fixed(decimals: u32) -> NumberFormat {
+    NumberFormat {
+        decimals
+        rounding: .HalfAwayFromZero
+        thousands_separator: .None
+        decimal_separator: '.'
+        sign: .NegativeOnly
+        prefix: ""
+        suffix: ""
+    }
+}
+
+fn bad_separator(sep: u8) -> bool {
+    (sep >= '0' && sep <= '9') || sep < 32u8 || sep == 127u8 || sep == '-' || sep == '+' || sep == '(' || sep == ')'
+}
+
+fn affix_has_control(text: str) -> bool {
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        if b < 32u8 || b == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn NumberFormat.validate(f: NumberFormat) -> () fails { FormatError } {
+    if f.decimals > NUMBER_MAX_DECIMALS {
+        fail FormatError.DecimalsOutOfRange { limit: NUMBER_MAX_DECIMALS, actual: f.decimals }
+    }
+    if bad_separator(f.decimal_separator) {
+        fail FormatError.InvalidSeparator(f.decimal_separator)
+    }
+    match f.thousands_separator {
+        .Some(sep) => {
+            if bad_separator(sep) { fail FormatError.InvalidSeparator(sep) }
+            if sep == f.decimal_separator { fail FormatError.SeparatorConflict(sep) }
+        }
+        .None => {}
+    }
+    if f.prefix.len() > NUMBER_MAX_AFFIX_BYTES {
+        fail FormatError.AffixTooLong { limit: NUMBER_MAX_AFFIX_BYTES, actual: f.prefix.len() }
+    }
+    if f.suffix.len() > NUMBER_MAX_AFFIX_BYTES {
+        fail FormatError.AffixTooLong { limit: NUMBER_MAX_AFFIX_BYTES, actual: f.suffix.len() }
+    }
+    if affix_has_control(f.prefix) || affix_has_control(f.suffix) {
+        fail FormatError.AffixControlCharacter
+    }
+}
+
+fn zeros(n: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < n {
+        out.push("0")
+        i += 1u64
+    }
+    out
+}
+
+fn increment_digits(digits: str) -> str {
+    let out: str = ""
+    let i = digits.len()
+    let carry: bool = true
+    // Build reversed increment, then reverse by prepending.
+    let rev: str = ""
+    while i > 0u64 {
+        i -= 1u64
+        let b = std.text.byte(digits, i)
+        if carry {
+            if b == '9' {
+                rev.push("0")
+            } else {
+                let next = b + 1u8
+                if next <= '9' { rev.push(std.text.from_scalar(next.to_u32())) }
+                carry = false
+            }
+        } else {
+            rev.push(std.text.from_scalar(b.to_u32()))
+        }
+    }
+    if carry { rev.push("1") }
+    i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(std.text.from_scalar(std.text.byte(rev, i).to_u32()))
+    }
+    out
+}
+
+fn all_zero_digits(text: str) -> bool {
+    let i: u64 = 0u64
+    while i < text.len() {
+        if std.text.byte(text, i) != '0' { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Renders an integer scaled by 10^decimals to the requested fractional width.
+fn format_scaled_decimal(value: DataDecimal, decimals: u32, rounding: DecimalRounding) -> (bool, str, str) {
+    let magnitude = decimal_magnitude(value)
+    let mag: str = ""
+    mag.push_u64(magnitude)
+    let scale = value.scale
+    let scaled: str = ""
+    if decimals >= scale {
+        scaled.push(mag.clone())
+        scaled.push(zeros((decimals - scale).to_u64()))
+    } else {
+        let drop = (scale - decimals).to_u64()
+        while mag.len() <= drop {
+            let prefixed: str = "0"
+            prefixed.push(mag.clone())
+            mag = prefixed
+        }
+        let keep_len = mag.len() - drop
+        let kept = mag[0..keep_len].clone()
+        let removed = mag[keep_len..mag.len()].clone()
+        let first = std.text.byte(removed, 0u64)
+        let increment: bool = false
+        match rounding {
+            .Truncate => {}
+            .HalfAwayFromZero => {
+                if first >= '5' { increment = true }
+            }
+            .HalfEven => {
+                if first > '5' {
+                    increment = true
+                } else if first == '5' {
+                    let any_tail = false
+                    let i: u64 = 1u64
+                    while i < removed.len() {
+                        if std.text.byte(removed, i) != '0' { any_tail = true }
+                        i += 1u64
+                    }
+                    if any_tail {
+                        increment = true
+                    } else {
+                        let last = std.text.byte(kept, kept.len() - 1u64)
+                        let odd = last == '1' || last == '3' || last == '5' || last == '7' || last == '9'
+                        if odd { increment = true }
+                    }
+                }
+            }
+        }
+        scaled = if increment { increment_digits(kept) } else { kept }
+    }
+    let negative = decimal_negative(value) && !all_zero_digits(scaled)
+    let width = decimals.to_u64() + 1u64
+    while scaled.len() < width {
+        let padded: str = "0"
+        padded.push(scaled.clone())
+        scaled = padded
+    }
+    let split = scaled.len() - decimals.to_u64()
+    let whole = scaled[0..split].clone()
+    let fraction = scaled[split..scaled.len()].clone()
+    (negative, whole, fraction)
+}
+
+/// Formats an exact decimal with grouping, rounding, signs, and affixes.
+pub fn NumberFormat.format_decimal(f: NumberFormat, value: DataDecimal) -> str fails { FormatError } {
+    f.validate()?
+    let (negative, whole, fraction) = format_scaled_decimal(value, f.decimals, f.rounding)
+    let body: str = ""
+    body.push(f.prefix.clone())
+    let whole_len = whole.len()
+    let i: u64 = 0u64
+    while i < whole_len {
+        if i > 0u64 && (whole_len - i) % 3u64 == 0u64 {
+            match f.thousands_separator {
+                .Some(sep) => body.push(std.text.from_scalar(sep.to_u32()))
+                .None => {}
+            }
+        }
+        body.push(std.text.from_scalar(std.text.byte(whole, i).to_u32()))
+        i += 1u64
+    }
+    if fraction.len() > 0u64 {
+        body.push(std.text.from_scalar(f.decimal_separator.to_u32()))
+        body.push(fraction.clone())
+    }
+    body.push(f.suffix.clone())
+    if negative {
+        match f.sign {
+            .Parentheses => {
+                let out: str = "("
+                out.push(body)
+                out.push(")")
+                return out
+            }
+            _ => {
+                let out: str = "-"
+                out.push(body)
+                return out
+            }
+        }
+    }
+    let nonzero = !(all_zero_digits(whole) && all_zero_digits(fraction))
+    match f.sign {
+        .Always => {
+            if nonzero {
+                let out: str = "+"
+                out.push(body)
+                return out
+            }
+            return body
+        }
+        _ => body
+    }
+}
+
+pub fn numeric_value(value: DataValue) -> DataDecimal fails { FormatError } {
+    match value {
+        .Integer(i) => DataDecimal.from_integer(i)
+        .Decimal(d) => d
+        .Float(fl) => {
+            if fl.is_nan() { fail FormatError.NotANumber("${fl}") }
+            let text = "${fl}"
+            try {
+                DataDecimal.parse(text)?
+            } catch {
+                _ => { fail FormatError.NotANumber("${fl}") }
+            }
+        }
+        .String(text) => {
+            let trimmed = std.text.trim(text.clone())
+            if trimmed.len() == 0u64 { fail FormatError.NotANumber(text.clone()) }
+            let decoded: str = ""
+            if std.text.byte(trimmed, 0u64) == '+' {
+                if trimmed.len() == 1u64 || std.text.byte(trimmed, 1u64) == '-' {
+                    fail FormatError.NotANumber(text.clone())
+                }
+                decoded.push(trimmed[1u64..trimmed.len()].clone())
+            } else {
+                decoded.push(trimmed.clone())
+            }
+            try {
+                DataDecimal.parse(decoded)?
+            } catch {
+                _ => { fail FormatError.NotANumber(text.clone()) }
+            }
+        }
+        other => fail FormatError.UnsupportedValue { actual: other.value_type() }
+    }
+}
+
+pub fn NumberFormat.format_value(f: NumberFormat, value: DataValue) -> str fails { FormatError } {
+    let decimal = numeric_value(value)?
+    NumberFormat.format_decimal(f, decimal)?
+}
+
+// ---------------------------------------------------------------- dates
+
+@derive(Copy, Eq, Hash, Show)
+pub struct UtcOffset {
+    pub minutes: i32
+}
+
+pub const UTC_OFFSET_MAX_MINUTES: i32 = 1080
+
+pub fn UtcOffset.utc() -> UtcOffset {
+    UtcOffset { minutes: 0i32 }
+}
+
+pub fn UtcOffset.from_minutes(minutes: i32) -> UtcOffset fails { FormatError } {
+    if minutes < -UTC_OFFSET_MAX_MINUTES || minutes > UTC_OFFSET_MAX_MINUTES {
+        fail FormatError.OffsetOutOfRange { minutes }
+    }
+    UtcOffset { minutes }
+}
+
+pub fn UtcOffset.from_hours_minutes(hours: i32, minutes: u32) -> UtcOffset fails { FormatError } {
+    if minutes >= 60u32 { fail FormatError.OffsetOutOfRange { minutes: 2_147_483_647i32 } }
+    let total = hours.to_i64() * 60i64 + minutes.to_i64()
+    if total < -1080i64 || total > 1080i64 {
+        fail FormatError.OffsetOutOfRange { minutes: if total < 0i64 { -2_147_483_648i32 } else { 2_147_483_647i32 } }
+    }
+    UtcOffset { minutes: total.to_i32() }
+}
+
+pub fn UtcOffset.text(offset: UtcOffset) -> str {
+    let sign = if offset.minutes < 0i32 { "-" } else { "+" }
+    let abs_minutes: u64 = if offset.minutes < 0i32 {
+        let plus = offset.minutes + 1i32
+        (0i32 - plus).to_u64() + 1u64
+    } else {
+        offset.minutes.to_u64()
+    }
+    let hh = abs_minutes / 60u64
+    let mm = abs_minutes % 60u64
+    "${sign}${pad_u64(hh, 2u64)}:${pad_u64(mm, 2u64)}"
+}
+
+fn pad_u64(value: u64, width: u64) -> str {
+    let digits: str = ""
+    digits.push_u64(value)
+    while digits.len() < width {
+        let padded: str = "0"
+        padded.push(digits.clone())
+        digits = padded
+    }
+    digits
+}
+
+fn pad_i64(value: i64, width: u64) -> str {
+    let s: str = ""
+    if value < 0i64 { s.push("-") }
+    let mag: u64 = if value < 0i64 {
+        let plus = value + 1i64
+        (0i64 - plus).to_u64() + 1u64
+    } else {
+        value.to_u64()
+    }
+    s.push(pad_u64(mag, width))
+    s
+}
+
+pub fn euclid_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0i64 {
+        if b > 0i64 { q - 1i64 } else { q + 1i64 }
+    } else {
+        q
+    }
+}
+
+pub fn euclid_mod(a: i64, b: i64) -> i64 {
+    a - euclid_div(a, b) * b
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4i64 == 0i64 && year % 100i64 != 0i64) || year % 400i64 == 0i64
+}
+
+pub fn days_in_month(year: i64, month: u32) -> u32 {
+    if month == 2u32 { return if is_leap_year(year) { 29u32 } else { 28u32 } }
+    if month == 4u32 || month == 6u32 || month == 9u32 || month == 11u32 { return 30u32 }
+    31u32
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (H. Hinnant).
+pub fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let m = month.to_i64()
+    let d = day.to_i64()
+    let y = if m <= 2i64 { year - 1i64 } else { year }
+    let era = euclid_div(y, 400i64)
+    let yoe = euclid_mod(y, 400i64)
+    let mp = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146_097i64 + doe - 719_468i64
+}
+
+/// Proleptic Gregorian `(year, month, day)` for days since 1970-01-01.
+pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468i64
+    let era = euclid_div(z, 146_097i64)
+    let doe = euclid_mod(z, 146_097i64)
+    let yoe = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let day = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = yoe + era * 400i64 + if month <= 2i64 { 1i64 } else { 0i64 }
+    (year, month.to_u32(), day.to_u32())
+}
+
+fn parse_digits(text: str, start: u64, count: u64) -> Option<u32> {
+    if start + count > text.len() { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let b = std.text.byte(text, start + i)
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        i += 1u64
+    }
+    .Some(acc.to_u32())
+}
+
+/// Converts Unix seconds (fraction kept to nanoseconds, floor-truncated).
+pub fn timestamp_from_unix(value: DataDecimal) -> DataTimestamp fails { FormatError } {
+    let negative = decimal_negative(value)
+    let (integer, fraction) = decimal_parts(value)
+    let sec_abs: u64 = try {
+        std.num.parse_u64(integer)?
+    } catch {
+        _ => { fail FormatError.DateOutOfRange }
+    }
+    // Read at most 9 fractional digits, padding on the right.
+    let frac_nanos: u64 = 0u64
+    let take = if fraction.len() > 9u64 { 9u64 } else { fraction.len() }
+    let i: u64 = 0u64
+    while i < take {
+        let b = std.text.byte(fraction, i)
+        frac_nanos = frac_nanos * 10u64 + (b - '0').to_u64()
+        i += 1u64
+    }
+    while i < 9u64 {
+        frac_nanos = frac_nanos * 10u64
+        i += 1u64
+    }
+    let frac_nonzero = frac_nanos > 0u64
+    let seconds: i64 = 0i64
+    let nanos: u32 = 0u32
+    if negative {
+        if frac_nonzero {
+            if sec_abs >= 253_402_300_800u64 { fail FormatError.DateOutOfRange }
+            seconds = -(sec_abs.to_i64()) - 1i64
+            nanos = (1_000_000_000u64 - frac_nanos).to_u32()
+            if nanos == 1_000_000_000u32 { nanos = 0u32 }
+        } else {
+            if sec_abs > 9_223_372_036_854_775_807u64 { fail FormatError.DateOutOfRange }
+            seconds = -(sec_abs.to_i64())
+            nanos = 0u32
+        }
+    } else {
+        if sec_abs > 253_402_300_799u64 { fail FormatError.DateOutOfRange }
+        seconds = sec_abs.to_i64()
+        nanos = frac_nanos.to_u32()
+    }
+    if seconds < TIMESTAMP_MIN_SECONDS || seconds > TIMESTAMP_MAX_SECONDS {
+        fail FormatError.DateOutOfRange
+    }
+    DataTimestamp { seconds, nanos }
+}
+
+/// Parses `YYYY-MM-DD` or `YYYY-MM-DD[T| ]HH:MM[:SS[.fraction]]` with an
+/// optional `Z`, `±HH`, `±HHMM`, or `±HH:MM` offset.
+pub fn parse_iso8601(text: str, naive_offset: Option<UtcOffset>) -> DataTimestamp fails { FormatError } {
+    let invalid = FormatError.InvalidDateTime(text.clone())
+    let trimmed = std.text.trim(text.clone())
+    let bytes_n = trimmed.len()
+    if bytes_n < 10u64 { fail invalid }
+    if std.text.byte(trimmed, 4u64) != '-' || std.text.byte(trimmed, 7u64) != '-' { fail invalid }
+    let year: u32 = match parse_digits(trimmed, 0u64, 4u64) { .Some(v) => v, .None => fail invalid }
+    let month: u32 = match parse_digits(trimmed, 5u64, 2u64) { .Some(v) => v, .None => fail invalid }
+    let day: u32 = match parse_digits(trimmed, 8u64, 2u64) { .Some(v) => v, .None => fail invalid }
+    if month < 1u32 || month > 12u32 || day == 0u32 || day > days_in_month(year.to_i64(), month) { fail invalid }
+    let hour: u32 = 0u32
+    let minute: u32 = 0u32
+    let second: u32 = 0u32
+    let nanos: u32 = 0u32
+    let cursor: u64 = 10u64
+    if cursor < bytes_n {
+        let sep = std.text.byte(trimmed, cursor)
+        if sep == 'T' || sep == 't' || sep == ' ' {
+            hour = match parse_digits(trimmed, cursor + 1u64, 2u64) { .Some(v) => v, .None => fail invalid }
+            if cursor + 3u64 >= bytes_n || std.text.byte(trimmed, cursor + 3u64) != ':' { fail invalid }
+            minute = match parse_digits(trimmed, cursor + 4u64, 2u64) { .Some(v) => v, .None => fail invalid }
+            if cursor + 6u64 > bytes_n { fail invalid }
+            cursor += 6u64
+            if cursor < bytes_n && std.text.byte(trimmed, cursor) == ':' {
+                second = match parse_digits(trimmed, cursor + 1u64, 2u64) { .Some(v) => v, .None => fail invalid }
+                cursor += 3u64
+                if cursor < bytes_n && std.text.byte(trimmed, cursor) == '.' {
+                    let start = cursor + 1u64
+                    let end = start
+                    while end < bytes_n && std.text.byte(trimmed, end) >= '0' && std.text.byte(trimmed, end) <= '9' {
+                        end += 1u64
+                    }
+                    let digits = end - start
+                    if digits == 0u64 || digits > 9u64 { fail invalid }
+                    let value: u32 = 0u32
+                    let i: u64 = 0u64
+                    while i < digits {
+                        value = value * 10u32 + (std.text.byte(trimmed, start + i) - '0').to_u32()
+                        i += 1u64
+                    }
+                    while i < 9u64 {
+                        value = value * 10u32
+                        i += 1u64
+                    }
+                    nanos = value
+                    cursor = end
+                }
+            }
+            if hour > 23u32 || minute > 59u32 || second > 59u32 { fail invalid }
+        }
+    }
+    let offset: UtcOffset = UtcOffset.utc()
+    if cursor == bytes_n {
+        match naive_offset {
+            .Some(value) => { offset = value }
+            .None => { fail FormatError.MissingOffset(text.clone()) }
+        }
+    } else {
+        let marker = std.text.byte(trimmed, cursor)
+        if (marker == 'Z' || marker == 'z') && cursor + 1u64 == bytes_n && cursor > 10u64 {
+            offset = UtcOffset.utc()
+        } else if (marker == '+' || marker == '-') && cursor > 10u64 {
+            let hh = match parse_digits(trimmed, cursor + 1u64, 2u64) { .Some(v) => v, .None => fail invalid }
+            let rest_len = bytes_n - (cursor + 1u64)
+            let mm: u32 = 0u32
+            if rest_len == 2u64 {
+                mm = 0u32
+            } else if rest_len == 4u64 {
+                mm = match parse_digits(trimmed, cursor + 3u64, 2u64) { .Some(v) => v, .None => fail invalid }
+            } else if rest_len == 5u64 && std.text.byte(trimmed, cursor + 3u64) == ':' {
+                mm = match parse_digits(trimmed, cursor + 4u64, 2u64) { .Some(v) => v, .None => fail invalid }
+            } else {
+                fail invalid
+            }
+            if mm > 59u32 { fail invalid }
+            let total = hh.to_i64() * 60i64 + mm.to_i64()
+            let signed = if marker == '-' { -total } else { total }
+            offset = try {
+                UtcOffset.from_minutes(signed.to_i32())?
+            } catch {
+                _ => { fail invalid }
+            }
+        } else {
+            fail invalid
+        }
+    }
+    let days = days_from_civil(year.to_i64(), month, day)
+    let local = days * 86_400i64 + hour.to_i64() * 3_600i64 + minute.to_i64() * 60i64 + second.to_i64()
+    let seconds = local - offset.minutes.to_i64() * 60i64
+    if seconds < TIMESTAMP_MIN_SECONDS || seconds > TIMESTAMP_MAX_SECONDS { fail FormatError.DateOutOfRange }
+    DataTimestamp { seconds, nanos }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DateLocale {
+    English
+    Spanish
+}
+
+fn month_name(locale: DateLocale, index: u64) -> str {
+    let names: [str; 12] = match locale {
+        .English => ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+        .Spanish => ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+    }
+    names[index].clone()
+}
+
+fn short_month_name(locale: DateLocale, index: u64) -> str {
+    let names: [str; 12] = match locale {
+        .English => ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        .Spanish => ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
+    }
+    names[index].clone()
+}
+
+fn weekday_name(locale: DateLocale, index: u64) -> str {
+    let names: [str; 7] = match locale {
+        .English => ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+        .Spanish => ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"]
+    }
+    names[index].clone()
+}
+
+fn short_weekday_name(locale: DateLocale, index: u64) -> str {
+    let names: [str; 7] = match locale {
+        .English => ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+        .Spanish => ["dom", "lun", "mar", "mié", "jue", "vie", "sáb"]
+    }
+    names[index].clone()
+}
+
+fn am_pm_name(locale: DateLocale, hour: i64) -> str {
+    match (locale, hour < 12i64) {
+        (.English, true) => "AM"
+        (.English, false) => "PM"
+        (.Spanish, true) => "a. m."
+        (.Spanish, false) => "p. m."
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DateInput {
+    Auto
+    Iso8601
+    UnixSeconds
+}
+
+@derive(Eq, Show)
+pub enum DatePatternToken {
+    Literal(str)
+    Directive(u8)
+}
+
+@derive(Eq, Show)
+pub struct DatePattern {
+    pub source: str
+    tokens: Vec<DatePatternToken>
+}
+
+pub const DATE_PATTERN_MAX_BYTES: u64 = 128
+pub const DATE_PATTERN_MAX_DIRECTIVES: u64 = 32
+const DATE_DIRECTIVES: str = "YymdejHIMSLpbBaAzZ"
+
+fn directive_supported(d: u8) -> bool {
+    let i: u64 = 0u64
+    while i < DATE_DIRECTIVES.len() {
+        if std.text.byte(DATE_DIRECTIVES, i) == d { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn DatePattern.parse(source: str) -> DatePattern fails { FormatError } {
+    if source.len() > DATE_PATTERN_MAX_BYTES {
+        fail FormatError.PatternTooLong { limit: DATE_PATTERN_MAX_BYTES, actual: source.len() }
+    }
+    let tokens: Vec<DatePatternToken> = []
+    let literal: str = ""
+    let directives: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < source.len() {
+        let b = std.text.byte(source, pos)
+        if b != '%' {
+            let start = pos
+            while pos < source.len() && std.text.byte(source, pos) != '%' { pos += 1u64 }
+            literal.push(source[start..pos].clone())
+            continue
+        }
+        pos += 1u64
+        if pos >= source.len() { fail FormatError.DanglingPercent }
+        let next = std.text.byte(source, pos)
+        pos += 1u64
+        if next == '%' {
+            literal.push("%")
+        } else {
+            if !directive_supported(next) { fail FormatError.UnknownDirective(next) }
+            directives += 1u64
+            if directives > DATE_PATTERN_MAX_DIRECTIVES {
+                fail FormatError.TooManyDirectives { limit: DATE_PATTERN_MAX_DIRECTIVES }
+            }
+            if literal.len() > 0u64 {
+                tokens.push(.Literal(literal.clone()))
+                literal = ""
+            }
+            tokens.push(.Directive(next))
+        }
+    }
+    if literal.len() > 0u64 { tokens.push(.Literal(literal.clone())) }
+    DatePattern { source: source.clone(), tokens }
+}
+
+pub fn DatePattern.as_str(p: DatePattern) -> str {
+    p.source.clone()
+}
+
+fn render_offset(total_seconds: i64, colon: bool) -> str {
+    let sign = if total_seconds < 0i64 { "-" } else { "+" }
+    let abs_seconds: u64 = if total_seconds < 0i64 {
+        let plus = total_seconds + 1i64
+        (0i64 - plus).to_u64() + 1u64
+    } else {
+        total_seconds.to_u64()
+    }
+    let minutes = abs_seconds / 60u64
+    let seconds = abs_seconds % 60u64
+    let hours = minutes / 60u64
+    let mins = minutes % 60u64
+    if seconds == 0u64 {
+        if colon { "${sign}${pad_u64(hours, 2u64)}:${pad_u64(mins, 2u64)}" } else { "${sign}${pad_u64(hours, 2u64)}${pad_u64(mins, 2u64)}" }
+    } else if colon {
+        "${sign}${pad_u64(hours, 2u64)}:${pad_u64(mins, 2u64)}:${pad_u64(seconds, 2u64)}"
+    } else {
+        "${sign}${pad_u64(hours, 2u64)}${pad_u64(mins, 2u64)}${pad_u64(seconds, 2u64)}"
+    }
+}
+
+pub fn DatePattern.render(pattern: DatePattern, instant: DataTimestamp, offset: UtcOffset) -> str fails { FormatError } {
+    DatePattern.render_with(pattern, instant, offset.minutes.to_i64() * 60i64, .None, .English)?
+}
+
+pub fn DatePattern.render_with(pattern: DatePattern, instant: DataTimestamp, offset_seconds: i64, abbreviation: Option<str>, locale: DateLocale) -> str fails { FormatError } {
+    let local = instant.seconds + offset_seconds
+    let days = euclid_div(local, 86_400i64)
+    let second_of_day = euclid_mod(local, 86_400i64)
+    let (year, month, day) = civil_from_days(days)
+    if year < 0i64 || year > 9999i64 { fail FormatError.DateOutOfRange }
+    let hour = second_of_day / 3_600i64
+    let minute = second_of_day % 3_600i64 / 60i64
+    let second = second_of_day % 60i64
+    let weekday = euclid_mod(days + 4i64, 7i64).to_u64()
+    let month_index = (month - 1u32).to_u64()
+    let day_of_year = days - days_from_civil(year, 1u32, 1u32) + 1i64
+    let out: str = ""
+    for token in pattern.tokens {
+        match token {
+            .Literal(text) => out.push(text.clone())
+            .Directive(d) => {
+                match d {
+                    'Y' => out.push(pad_u64(year.to_u64(), 4u64))
+                    'y' => out.push(pad_u64((year % 100i64).to_u64(), 2u64))
+                    'm' => out.push(pad_u64(month.to_u64(), 2u64))
+                    'd' => out.push(pad_u64(day.to_u64(), 2u64))
+                    'e' => {
+                        if day < 10u32 {
+                            out.push(" ")
+                            out.push(pad_u64(day.to_u64(), 1u64))
+                        } else {
+                            out.push(pad_u64(day.to_u64(), 2u64))
+                        }
+                    }
+                    'j' => out.push(pad_u64(day_of_year.to_u64(), 3u64))
+                    'H' => out.push(pad_u64(hour.to_u64(), 2u64))
+                    'I' => out.push(pad_u64(((hour + 11i64) % 12i64 + 1i64).to_u64(), 2u64))
+                    'M' => out.push(pad_u64(minute.to_u64(), 2u64))
+                    'S' => out.push(pad_u64(second.to_u64(), 2u64))
+                    'L' => out.push(pad_u64((instant.nanos / 1_000_000u32).to_u64(), 3u64))
+                    'p' => out.push(am_pm_name(locale, hour))
+                    'b' => out.push(short_month_name(locale, month_index))
+                    'B' => out.push(month_name(locale, month_index))
+                    'a' => out.push(short_weekday_name(locale, weekday))
+                    'A' => out.push(weekday_name(locale, weekday))
+                    'z' => out.push(render_offset(offset_seconds, false))
+                    'Z' => {
+                        match abbreviation {
+                            .Some(abbr) => out.push(abbr.clone())
+                            .None => out.push(render_offset(offset_seconds, true))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct DateTimeFormat {
+    pub pattern: DatePattern
+    pub input: DateInput
+    pub naive_offset: Option<UtcOffset>
+    pub output_offset: UtcOffset
+    pub locale: DateLocale
+}
+
+pub fn DateTimeFormat.new(move pattern: DatePattern) -> DateTimeFormat {
+    DateTimeFormat {
+        pattern
+        input: .Auto
+        naive_offset: .None
+        output_offset: UtcOffset.utc()
+        locale: .English
+    }
+}
+
+pub fn DateTimeFormat.with_input(f: DateTimeFormat, input: DateInput) -> DateTimeFormat {
+    let out = f.clone()
+    out.input = input
+    out
+}
+
+pub fn DateTimeFormat.with_naive_offset(f: DateTimeFormat, offset: UtcOffset) -> DateTimeFormat {
+    let out = f.clone()
+    out.naive_offset = .Some(offset)
+    out
+}
+
+pub fn DateTimeFormat.with_output_offset(f: DateTimeFormat, offset: UtcOffset) -> DateTimeFormat {
+    let out = f.clone()
+    out.output_offset = offset
+    out
+}
+
+pub fn DateTimeFormat.with_locale(f: DateTimeFormat, locale: DateLocale) -> DateTimeFormat {
+    let out = f.clone()
+    out.locale = locale
+    out
+}
+
+pub fn DateTimeFormat.instant(f: DateTimeFormat, value: DataValue) -> DataTimestamp fails { FormatError } {
+    match (f.input, value) {
+        (.Auto, .String(text)) => parse_iso8601(text, f.naive_offset)?
+        (.Iso8601, .String(text)) => parse_iso8601(text, f.naive_offset)?
+        (.Auto, .Integer(i)) => timestamp_from_unix(DataDecimal.from_integer(i))?
+        (.Auto, .Decimal(d)) => timestamp_from_unix(d)?
+        (.Auto, .Float(fl)) => {
+            let decimal = numeric_value(.Float(fl))?
+            timestamp_from_unix(decimal)?
+        }
+        (.UnixSeconds, .Integer(i)) => timestamp_from_unix(DataDecimal.from_integer(i))?
+        (.UnixSeconds, .Decimal(d)) => timestamp_from_unix(d)?
+        (.UnixSeconds, .Float(fl)) => {
+            let decimal = numeric_value(.Float(fl))?
+            timestamp_from_unix(decimal)?
+        }
+        (.UnixSeconds, .String(text)) => {
+            let decimal = numeric_value(.String(text.clone()))?
+            timestamp_from_unix(decimal)?
+        }
+        (_, other) => fail FormatError.UnsupportedValue { actual: other.value_type() }
+    }
+}
+
+pub fn DateTimeFormat.format_value(f: DateTimeFormat, value: DataValue) -> str fails { FormatError } {
+    let instant = DateTimeFormat.instant(f.clone(), value)?
+    DatePattern.render_with(f.pattern, instant, f.output_offset.minutes.to_i64() * 60i64, .None, f.locale)?
+}
+
+// ---------------------------------------------------------------- CSV serialization
+
+pub fn csv_quote_needed(field: str, delimiter: u8) -> bool {
+    let n = field.len()
+    if n == 0u64 { return false }
+    let first = std.text.byte(field, 0u64)
+    let last = std.text.byte(field, n - 1u64)
+    if first == ' ' || first == '\t' || last == ' ' || last == '\t' { return true }
+    let i: u64 = 0u64
+    while i < n {
+        let b = std.text.byte(field, i)
+        if b == delimiter || b == '"' || b == '\n' || b == '\r' { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn csv_escape_field(field: str, delimiter: u8) -> str {
+    if !csv_quote_needed(field.clone(), delimiter) { return field.clone() }
+    let out: str = "\""
+    let n = field.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let b = std.text.byte(field, pos)
+        if b == '"' {
+            out.push("\"\"")
+            pos += 1u64
+        } else {
+            let start = pos
+            while pos < n && std.text.byte(field, pos) != '"' { pos += 1u64 }
+            out.push(field[start..pos].clone())
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn serialize_csv_raw(raw: RawCsv, delimiter: u8, include_header: bool) -> str {
+    let out: str = ""
+    let delim_text = std.text.from_scalar(delimiter.to_u32())
+    if include_header {
+        let i: u64 = 0u64
+        while i < raw.headers.len() {
+            if i > 0u64 { out.push(delim_text.clone()) }
+            out.push(csv_escape_field(raw.headers[i].clone(), delimiter))
+            i += 1u64
+        }
+        out.push("\n")
+    }
+    for row in raw.rows {
+        let i: u64 = 0u64
+        while i < row.len() {
+            if i > 0u64 { out.push(delim_text.clone()) }
+            out.push(csv_escape_field(row[i].clone(), delimiter))
+            i += 1u64
+        }
+        out.push("\n")
+    }
+    out
+}
+
+fn table_cell_text(value: DataValue) -> str {
+    match value {
+        .Null => "".clone()
+        .String(text) => text.clone()
+        other => DataValue.scalar_text(other.clone()) ?? "".clone()
+    }
+}
+
+pub fn serialize_csv_table(table: DataTable, delimiter: u8, include_header: bool) -> str {
+    let out: str = ""
+    let delim_text = std.text.from_scalar(delimiter.to_u32())
+    if include_header {
+        let i: u64 = 0u64
+        while i < table.headers.len() {
+            if i > 0u64 { out.push(delim_text.clone()) }
+            out.push(csv_escape_field(table.headers[i].clone(), delimiter))
+            i += 1u64
+        }
+        out.push("\n")
+    }
+    for row in table.rows {
+        let i: u64 = 0u64
+        while i < table.headers.len() {
+            if i > 0u64 { out.push(delim_text.clone()) }
+            let text = if i < row.len() { table_cell_text(row[i].clone()) } else { "".clone() }
+            out.push(csv_escape_field(text, delimiter))
+            i += 1u64
+        }
+        out.push("\n")
+    }
+    out
+}

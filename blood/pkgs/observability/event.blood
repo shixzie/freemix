@@ -1,0 +1,207 @@
+/// Bounded, redacted structured operational events.
+namespace freemix.observability
+
+/// Event importance, ordered from least to most severe.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum Severity {
+    Trace
+    Debug
+    Info
+    Warning
+    Error
+    Critical
+}
+
+pub fn Severity.as_str(s: Severity) -> str {
+    match s {
+        Severity.Trace => "trace",
+        Severity.Debug => "debug",
+        Severity.Info => "info",
+        Severity.Warning => "warning",
+        Severity.Error => "error",
+        Severity.Critical => "critical",
+    }
+}
+
+pub fn Severity.from_str(value: str) -> Option<Severity> {
+    if value == "trace" { Option.Some(Severity.Trace) }
+    else if value == "debug" { Option.Some(Severity.Debug) }
+    else if value == "info" { Option.Some(Severity.Info) }
+    else if value == "warning" { Option.Some(Severity.Warning) }
+    else if value == "error" { Option.Some(Severity.Error) }
+    else if value == "critical" { Option.Some(Severity.Critical) }
+    else { Option.None }
+}
+
+/// Stable operational event categories.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum Category {
+    Runtime
+    Media
+    Control
+    Hardware
+    Storage
+    Network
+    Security
+}
+
+pub fn Category.as_str(c: Category) -> str {
+    match c {
+        Category.Runtime => "runtime",
+        Category.Media => "media",
+        Category.Control => "control",
+        Category.Hardware => "hardware",
+        Category.Storage => "storage",
+        Category.Network => "network",
+        Category.Security => "security",
+    }
+}
+
+/// A dependency-free structured event value.
+pub enum EventValue {
+    Boolean { value: bool }
+    Integer { value: i64 }
+    Unsigned { value: u64 }
+    Float { value: f64 }
+    Text { value: str }
+}
+
+pub fn EventValue.bool(value: bool) -> EventValue { EventValue.Boolean { value: value } }
+
+pub fn EventValue.i64(value: i64) -> EventValue { EventValue.Integer { value: value } }
+
+pub fn EventValue.u64(value: u64) -> EventValue { EventValue.Unsigned { value: value } }
+
+pub fn EventValue.f64(value: f64) -> EventValue { EventValue.Float { value: value } }
+
+pub fn EventValue.text(value: str) -> EventValue { EventValue.Text { value: value.clone() } }
+
+/// One named field on an event.
+pub struct EventField {
+    pub name: str,
+    pub value: EventValue,
+}
+
+pub fn EventField.new(name: str, value: EventValue) -> EventField {
+    EventField { name: name.clone(), value: value.clone() }
+}
+
+pub fn EventField.text(name: str, value: str) -> EventField {
+    EventField { name: name.clone(), value: EventValue.Text { value: value.clone() } }
+}
+
+pub fn EventField.unsigned(name: str, value: u64) -> EventField {
+    EventField { name: name.clone(), value: EventValue.Unsigned { value: value } }
+}
+
+pub fn EventField.integer(name: str, value: i64) -> EventField {
+    EventField { name: name.clone(), value: EventValue.Integer { value: value } }
+}
+
+/// A structured event retained by `EventLog`.
+pub struct EventRecord {
+    pub sequence: u64,
+    /// Caller-supplied monotonic process time in nanoseconds.
+    pub monotonic_ns: u64,
+    pub severity: Severity,
+    pub category: Category,
+    pub message: str,
+    pub fields: Vec<EventField>,
+}
+
+/// Event sequence space has been consumed.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SequenceExhausted {}
+
+pub fn SequenceExhausted.as_str(s: SequenceExhausted) -> str {
+    let _ = s
+    "event sequence exhausted"
+}
+
+/// A bounded, insertion-ordered event ring with redaction on ingest.
+pub struct EventLog {
+    pub capacity: u64,
+    pub records: Vec<EventRecord>,
+    pub next_sequence: Option<u64>,
+    pub dropped: u64,
+}
+
+pub fn EventLog.new(capacity: u64) -> EventLog {
+    EventLog {
+        capacity: capacity,
+        records: Vec.new(),
+        next_sequence: Option.Some(1),
+        dropped: 0,
+    }
+}
+
+pub fn EventLog.with_redactor(capacity: u64, redactor: Redactor) -> EventLog {
+    let _ = redactor
+    EventLog.new(capacity)
+}
+
+/// Records a redacted event and returns its process-local sequence.
+pub fn EventLog.record(
+    mut log: EventLog,
+    monotonic_ns: u64,
+    severity: Severity,
+    category: Category,
+    message: str,
+    fields: Vec<EventField>,
+) -> u64 fails { SequenceExhausted } {
+    let sequence = match log.next_sequence {
+        Option.Some(seq) => seq,
+        Option.None => fail SequenceExhausted {},
+    }
+    if sequence == std.u64.MAX {
+        log.next_sequence = Option.None
+    } else {
+        log.next_sequence = Option.Some(sequence + 1)
+    }
+    let redactor = Redactor.new()
+    let cleaned: Vec<EventField> = Vec.with_capacity(fields.len())
+    let i: u64 = 0
+    while i < fields.len() {
+        let field = fields[i].clone()
+        let masked = match field.value.clone() {
+            EventValue.Text { value } => EventValue.Text { value: redactor.redact_field(field.name.clone(), value) },
+            _ => {
+                if redactor.is_secret_name(field.name.clone()) {
+                    EventValue.Text { value: SECRET_MARKER.clone() }
+                } else {
+                    field.value
+                }
+            },
+        }
+        cleaned.push(EventField { name: field.name, value: masked })
+        i += 1
+    }
+    let record = EventRecord {
+        sequence: sequence,
+        monotonic_ns: monotonic_ns,
+        severity: severity,
+        category: category,
+        message: redactor.redact(message),
+        fields: cleaned,
+    }
+    if log.capacity == 0 {
+        log.dropped += 1
+    } else {
+        if log.records.len() == log.capacity {
+            try { let _ = log.records.remove(0)? } catch { std.NotFound { .. } => () }
+            log.dropped += 1
+        }
+        log.records.push(record)
+    }
+    sequence
+}
+
+pub fn EventLog.capacity(log: EventLog) -> u64 { log.capacity }
+
+pub fn EventLog.len(log: EventLog) -> u64 { log.records.len() }
+
+pub fn EventLog.is_empty(log: EventLog) -> bool { log.records.len() == 0 }
+
+pub fn EventLog.dropped(log: EventLog) -> u64 { log.dropped }
+
+pub fn EventLog.events(log: EventLog) -> Vec<EventRecord> { log.records.clone() }

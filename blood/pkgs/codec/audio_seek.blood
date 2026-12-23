@@ -1,0 +1,185 @@
+namespace freemix.codec
+
+/// Source `audio_seek::parse_input_start_microseconds`: parses a decimal
+/// seconds string (`"5.000000"`, `"-0.125000"`) into exact microseconds.
+/// Missing values mean zero. More than six fractional digits is accepted only
+/// when the remainder is all zeros; malformed input fails `MalformedProbe`.
+pub fn parse_input_start_microseconds(value: Option<str>) -> i64 fails { FfmpegError } {
+    let raw = match value {
+        .Some(text) => text
+        .None => return 0
+    }
+    if raw.len() == 0 { fail FfmpegError.MalformedProbe }
+    let bytes: [u8] = raw
+    let negative = bytes[0] == 45u8
+    let start: u64 = if negative { 1u64 } else { 0u64 }
+    let dot = find_byte_from(raw, 46u8, start)
+    let whole_end = match dot {
+        .Some(index) => index
+        .None => raw.len()
+    }
+    if whole_end <= start { fail FfmpegError.MalformedProbe }
+    let whole_text = slice_owned(raw, start, whole_end)
+    if !ascii_digits(whole_text) { fail FfmpegError.MalformedProbe }
+    let fraction_start = match dot {
+        .Some(index) => index + 1u64
+        .None => raw.len()
+    }
+    let fraction_text = slice_owned(raw, fraction_start, raw.len())
+    if fraction_text.len() > 0 && !ascii_digits(fraction_text) {
+        fail FfmpegError.MalformedProbe
+    }
+    let frac_bytes: [u8] = fraction_text
+    let take = if frac_bytes.len() < 6u64 { frac_bytes.len() } else { 6u64 }
+    let idx: u64 = take
+    while idx < frac_bytes.len() {
+        if frac_bytes[idx] != 48u8 { fail FfmpegError.MalformedProbe }
+        idx += 1
+    }
+    let padded = std.bytes.Bytes.with_capacity(6u64)
+    let j: u64 = 0
+    while j < take {
+        padded.push_byte(frac_bytes[j])
+        j += 1
+    }
+    while j < 6u64 {
+        padded.push_byte(48u8)
+        j += 1
+    }
+    let frac_string = padded.to_str() ?? ""
+    let .Some(whole) = parse_u64_opt(whole_text) else { fail FfmpegError.MalformedProbe }
+    let .Some(fraction) = parse_u64_opt(frac_string) else { fail FfmpegError.MalformedProbe }
+    let .Some(base) = mul_u64_checked(whole, 1_000_000u64) else { fail FfmpegError.MalformedProbe }
+    let .Some(total) = add_u64_checked(base, fraction) else { fail FfmpegError.MalformedProbe }
+    if total > 9223372036854775808u64 { fail FfmpegError.MalformedProbe }
+    if negative {
+        if total == 9223372036854775808u64 { return std.i64.MIN }
+        0i64 - total.to_i64()
+    } else {
+        if total > 9223372036854775807u64 { fail FfmpegError.MalformedProbe }
+        total.to_i64()
+    }
+}
+
+priv fn mul_u64_checked(a: u64, b: u64) -> Option<u64> {
+    try { .Some(std.u64.checked_mul(a, b)?) } catch { _ => .None }
+}
+
+priv fn add_u64_checked(a: u64, b: u64) -> Option<u64> {
+    try { .Some(std.u64.checked_add(a, b)?) } catch { _ => .None }
+}
+
+/// Parses a duration/start_time string from ffprobe. `"N/A"` yields `.None`
+/// while numeric values use `parse_input_start_microseconds`.
+pub fn parse_optional_microseconds(value: Option<str>) -> Option<i64> {
+    let text = match value {
+        .Some(v) => v.clone()
+        .None => return .None
+    }
+    if text == "N/A" || text.len() == 0 { return .None }
+    let parsed: Option<i64> = try { .Some(parse_input_start_microseconds(.Some(text))?) } catch { _ => .None }
+    parsed
+}
+
+/// Finds one whitespace-delimited token beginning with `prefix` in a line.
+priv fn diagnostic_value(line: str, prefix: str) -> Option<str> {
+    let parts = split_whitespace(line)
+    for part in parts {
+        if part.starts_with(prefix) {
+            return .Some(slice_owned(part, prefix.len(), part.len()))
+        }
+    }
+    .None
+}
+
+/// Source `audio_seek::validate_diagnostic`: the first `ashowinfo` line must
+/// report exactly the expected first PTS and sample rate.
+pub fn validate_diagnostic(
+    stderr: str,
+    expected_first_pts: i64,
+    expected_sample_rate: u64,
+) -> () fails { FfmpegError } {
+    let lines: Vec<str> = stderr.split("\n")
+    let found_line: Option<str> = .None
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if !line.contains("ashowinfo") { continue }
+        let parts = split_whitespace(line)
+        let has_n0: bool = false
+        for part in parts {
+            if part == "n:0" { has_n0 = true }
+        }
+        if has_n0 {
+            found_line = .Some(line)
+            break
+        }
+    }
+    let .Some(line) = found_line else { fail FfmpegError.InvalidTimeline }
+    let pts_text = match diagnostic_value(line, "pts:") {
+        .Some(v) => v
+        .None => fail FfmpegError.InvalidTimeline
+    }
+    let rate_text = match diagnostic_value(line, "rate:") {
+        .Some(v) => v
+        .None => fail FfmpegError.InvalidTimeline
+    }
+    let .Some(pts) = parse_i64_opt(pts_text) else { fail FfmpegError.InvalidTimeline }
+    let .Some(rate) = parse_u64_opt(rate_text) else { fail FfmpegError.InvalidTimeline }
+    if pts == expected_first_pts && rate == expected_sample_rate {
+        ()
+    } else {
+        fail FfmpegError.InvalidTimeline
+    }
+}
+
+/// Source `playback::showinfo_pts`: timestamps of every frame line printed by
+/// one `showinfo` or `ashowinfo` filter instance.
+pub fn showinfo_pts(stderr: str, filter: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let marker = "Parsed_${filter}_"
+    let lines: Vec<str> = stderr.split("\n")
+    for line in lines {
+        if !line.contains(marker) || !line.contains(" n:") { continue }
+        let at_marker = match find_sub_from(line, " pts:", 0u64) {
+            .Some(index) => index
+            .None => continue
+        }
+        let rest_start = at_marker + 5u64
+        let bytes: [u8] = line
+        let i = rest_start
+        while i < bytes.len() && is_ascii_space(bytes[i]) { i += 1 }
+        let number_start = i
+        if i < bytes.len() && bytes[i] == 45u8 { i += 1 }
+        while i < bytes.len() && is_ascii_digit(bytes[i]) { i += 1 }
+        if i == number_start { continue }
+        let text = slice_owned(line, number_start, i)
+        let .Some(value) = parse_i64_opt(text) else { continue }
+        out.push(value)
+    }
+    out
+}
+
+/// One parsed audio seek candidate.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct AudioSeek {
+    pub input_microseconds: Option<u64>
+    pub expected_first_pts: Option<i64>
+    pub correction_samples: u64
+}
+
+pub fn AudioSeek.new(
+    input_microseconds: Option<u64>,
+    expected_first_pts: Option<i64>,
+    correction_samples: u64,
+) -> AudioSeek {
+    AudioSeek {
+        input_microseconds: input_microseconds,
+        expected_first_pts: expected_first_pts,
+        correction_samples: correction_samples,
+    }
+}
+
+/// Source `playback::parse_rate`: parses `num/den` into a reduced frame rate.
+pub fn parse_rate(value: str) -> Option<freemix.types.FrameRate> {
+    parse_frame_rate(value)
+}

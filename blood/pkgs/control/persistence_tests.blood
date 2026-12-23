@@ -1,0 +1,300 @@
+namespace freemix.control
+
+priv fn pc_id(value: u64) -> freemix.protocol.WireInputId {
+    freemix.protocol.WireInputId { value }
+}
+
+priv fn pc_server() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity {
+        engine_id: "eng-pc".clone()
+        project_id: "42".clone()
+        state_epoch: 1
+        log_id: "log-1".clone()
+    }
+}
+
+priv fn pc_config(root: str) -> ControlConfig {
+    ControlConfig.demo().with_server(pc_server()).with_bundle(root.clone())
+}
+
+priv fn pc_caller(role: freemix.protocol.Role) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 3, session_id: 4, role }
+}
+
+priv fn pc_cmd(
+    id: str,
+    key: str,
+    payload: freemix.protocol.CommandPayload,
+) -> freemix.protocol.CommandMessage {
+    freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION
+        id: id.clone()
+        idempotency_key: key.clone()
+        expected_revision: Option.None
+        deadline_ms: Option.None
+        payload: payload.clone()
+    }
+}
+
+priv fn pc_accepted_revision(result: freemix.protocol.CommandResult) -> u64 {
+    match result {
+        .Accepted { revision, .. } => revision
+        _ => 0
+    }
+}
+
+priv fn pc_new_project() -> freemix.model.Project fails { freemix.model.ModelError } {
+    let base = project_from_show(
+        freemix.model.Project.new(freemix.types.ProjectId { value: 9 }, "Fresh")?,
+        freemix.engine.ShowState.demo(),
+    )
+    base.name = "Fresh".clone()
+    base
+}
+
+test "persistence: restart preserves state revision and finished idempotency keys" {
+    provide { std.sys.MemFs } {
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let root = "show.freemix"
+            let config = pc_config(root)
+            let core = ControlCore.demo(config.clone())
+            let r1 = control_submit_at(
+                mut core,
+                pc_caller(.Operator),
+                pc_cmd("c1", "k1", freemix.protocol.CommandPayload.SelectPreview { input: pc_id(4) }),
+                0,
+            )?
+            assert pc_accepted_revision(r1) == 1
+            let r2 = control_submit_at(
+                mut core,
+                pc_caller(.Operator),
+                pc_cmd("c2", "k2", freemix.protocol.CommandPayload.Cut),
+                0,
+            )?
+            assert pc_accepted_revision(r2) == 2
+            let r3 = control_submit_at(
+                mut core,
+                pc_caller(.Admin),
+                pc_cmd("c3", "k3", freemix.protocol.CommandPayload.RenameInput {
+                    input: pc_id(4)
+                    name: "Wide".clone()
+                }),
+                0,
+            )?
+            assert pc_accepted_revision(r3) == 3
+            let saved_revision = save_control_project(mut core)?
+            assert saved_revision == 3
+
+            // Drop the in-memory authority and recover from the bundle.
+            let recovered = recover_control_core(config.clone(), root)?
+            assert ControlCore.revision(recovered) == 3
+            let show = ControlCore.show(recovered)
+            assert show.current_program() == Option.Some(freemix.types.InputId { value: 4 })
+            assert show.current_preview() != show.current_program()
+            match show.input_by_id(freemix.types.InputId { value: 4 }) {
+                .Some(input) => assert input.name == "Wide",
+                .None => assert false,
+            }
+            // Resubmitting k1 after restart returns the ORIGINAL receipt without
+            // advancing revision, appending a batch, or re-applying the command.
+            let replay = control_submit_at(
+                mut recovered,
+                pc_caller(.Operator),
+                pc_cmd("retry-id", "k1", freemix.protocol.CommandPayload.SelectPreview { input: pc_id(2) }),
+                0,
+            )?
+            match replay.clone() {
+                .Accepted { id, revision, .. } => assert id == "c1" && revision == 1,
+                _ => assert false,
+            }
+            assert ControlCore.revision(recovered) == 3
+            let after_replay_show = ControlCore.show(recovered)
+            assert after_replay_show.current_program() == Option.Some(freemix.types.InputId { value: 4 })
+            assert after_replay_show.input_by_id(freemix.types.InputId { value: 4 }).is_some()
+            // Duplicate k2 (cut) also replays with no revision movement.
+            let replay_cut = control_submit_at(
+                mut recovered,
+                pc_caller(.Operator),
+                pc_cmd("retry-cut", "k2", freemix.protocol.CommandPayload.Cut),
+                0,
+            )?
+            match replay_cut.clone() {
+                .Accepted { id, revision, .. } => assert id == "c2" && revision == 2,
+                _ => assert false,
+            }
+            assert ControlCore.revision(recovered) == 3
+
+            // A new key after restart appends on the recovered journal head (base rev 3).
+            let r4 = control_submit_at(
+                mut recovered,
+                pc_caller(.Operator),
+                pc_cmd("c4", "k4", freemix.protocol.CommandPayload.SelectPreview { input: pc_id(3) }),
+                0,
+            )?
+            assert pc_accepted_revision(r4) == 4
+            let page = ControlCore.events_page(recovered, 3, 64)
+            assert page.latest_revision == 4
+            assert page.batches.len() == 1 && page.batches[0].cursor.revision == 4
+            assert page.batches[0].cursor.server == pc_server()
+            // Checkpoint again and recover once more; revision 4 and preview survive.
+            let saved_again = save_control_project(mut recovered)?
+            assert saved_again == 4
+            let recovered2 = recover_control_core(config.clone(), root)?
+            assert ControlCore.revision(recovered2) == 4
+            let show2 = ControlCore.show(recovered2)
+            assert show2.current_program() == Option.Some(freemix.types.InputId { value: 4 })
+            assert show2.current_preview() == Option.Some(freemix.types.InputId { value: 3 })
+            let replay4 = control_submit_at(
+                mut recovered2,
+                pc_caller(.Operator),
+                pc_cmd("retry4", "k4", freemix.protocol.CommandPayload.Cut),
+                0,
+            )?
+            assert pc_accepted_revision(replay4) == 4
+            assert ControlCore.revision(recovered2) == 4
+        }
+    }
+}
+
+test "persistence: layer with auto-checkpoint survives restart and replays idempotently" {
+    provide { std.sys.MemFs } {
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let root = "auto.freemix"
+            let config = pc_config(root).with_checkpoint_cadence(1, 0)
+            provide { freemix.ingress.Authority.ControlLive(config.clone()) } {
+                let r1 = freemix.ingress.Authority.submit(
+                    pc_caller(.Operator),
+                    pc_cmd("c1", "k1", freemix.protocol.CommandPayload.SelectPreview { input: pc_id(4) }),
+                )?
+                assert pc_accepted_revision(r1) == 1
+                let r2 = freemix.ingress.Authority.submit(
+                    pc_caller(.Operator),
+                    pc_cmd("c2", "k2", freemix.protocol.CommandPayload.Cut),
+                )?
+                assert pc_accepted_revision(r2) == 2
+                let snap = freemix.ingress.Authority.snapshot()?
+                assert snap.revision == 2
+                assert snap.desired_program == pc_id(4)
+            }
+            let recovered = recover_control_core(config.clone(), root)?
+            assert ControlCore.revision(recovered) == 2
+            let show = ControlCore.show(recovered)
+            assert show.current_program() == Option.Some(freemix.types.InputId { value: 4 })
+            provide { freemix.ingress.Authority.ControlWith(recovered) } {
+                let before = freemix.ingress.Authority.snapshot()?
+                assert before.revision == 2
+                assert before.desired_program == pc_id(4)
+                let preview_before = before.desired_preview
+                let replay = freemix.ingress.Authority.submit(
+                    pc_caller(.Operator),
+                    pc_cmd("retry", "k1", freemix.protocol.CommandPayload.SelectPreview { input: pc_id(2) }),
+                )?
+                match replay.clone() {
+                    .Accepted { id, revision, .. } => assert id == "c1" && revision == 1,
+                    _ => assert false,
+                }
+                let unchanged = freemix.ingress.Authority.snapshot()?
+                assert unchanged.revision == 2
+                assert unchanged.desired_preview == preview_before
+                let next = freemix.ingress.Authority.submit(
+                    pc_caller(.Operator),
+                    pc_cmd("c3", "k3", freemix.protocol.CommandPayload.SelectPreview { input: pc_id(3) }),
+                )?
+                assert pc_accepted_revision(next) == 3
+                let after = freemix.ingress.Authority.snapshot()?
+                assert after.revision == 3
+                assert after.desired_preview == pc_id(3)
+                let page = freemix.ingress.Authority.events_page(2, 64)?
+                assert page.latest_revision == 3
+                assert page.batches.len() == 1 && page.batches[0].cursor.revision == 3
+            }
+        }
+    }
+}
+
+test "persistence: open and new project bump state epoch and log id for resync" {
+    provide { std.sys.MemFs } {
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let root = "open.freemix"
+            let config = pc_config(root)
+            let core = ControlCore.demo(config.clone())
+            let r1 = control_submit_at(
+                mut core,
+                pc_caller(.Operator),
+                pc_cmd("c1", "k1", freemix.protocol.CommandPayload.SelectPreview { input: pc_id(4) }),
+                0,
+            )?
+            assert pc_accepted_revision(r1) == 1
+            let _ = save_control_project(mut core)?
+
+            let opened = open_control_project(core, root)?
+            assert ControlCore.revision(opened) == 1
+            assert opened.server.state_epoch == 2
+            assert opened.server.log_id == "log-2"
+            let opened_show = ControlCore.show(opened)
+            assert opened_show.current_preview() == Option.Some(freemix.types.InputId { value: 4 })
+
+            // Old server identity cursor gets IdentityChanged snapshot from the layer.
+            provide { freemix.ingress.Authority.ControlWith(opened.clone()) } {
+                let old_cursor_req = freemix.protocol.HandshakeRequest {
+                    protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION
+                    build: "0.1.0".clone()
+                    client_type: freemix.protocol.ClientType.Studio
+                    desired_role: freemix.protocol.Role.Operator
+                    resume_cursor: Option.Some(freemix.protocol.ResumeCursor {
+                        server: pc_server()
+                        revision: 1
+                    })
+                }
+                let reply = freemix.ingress.Authority.handshake(pc_caller(.Operator), old_cursor_req)?
+                match reply.response.outcome.clone() {
+                    .Snapshot { reason: freemix.protocol.SnapshotReason.IdentityChanged } => ()
+                    _ => assert false,
+                }
+                match reply.initial.clone() {
+                    .Some(freemix.ingress.InitialSync.SnapshotData(snapshot)) => {
+                        assert snapshot.revision == 1
+                        assert snapshot.desired_preview == pc_id(4)
+                    }
+                    _ => assert false,
+                }
+            }
+
+            // New project: bumped epoch/log, new show state, journal head aligned.
+            let project = pc_new_project()?
+            let fresh = new_control_project(opened, project)?
+            assert fresh.server.state_epoch == 3
+            assert fresh.server.log_id == "log-3"
+            let fresh_show = ControlCore.show(fresh)
+            assert fresh_show.name == "Fresh"
+            assert ControlCore.revision(fresh) == 1
+            let fresh_rev = control_submit_at(
+                mut fresh,
+                pc_caller(.Operator),
+                pc_cmd("fresh-c1", "fresh-k1", freemix.protocol.CommandPayload.SelectPreview { input: pc_id(3) }),
+                0,
+            )?
+            assert pc_accepted_revision(fresh_rev) == 2
+            let _ = save_control_project(mut fresh)?
+            let fresh_config = config_from_core(fresh)
+            let recovered = recover_control_core(fresh_config, root)?
+            assert ControlCore.revision(recovered) == 2
+            let recovered_show = ControlCore.show(recovered)
+            assert recovered_show.name == "Fresh"
+            assert recovered_show.current_preview() == Option.Some(freemix.types.InputId { value: 3 })
+        }
+    }
+}
+
+test "persistence: autosave writes generations through ProjectPersistence" {
+    provide { std.sys.MemFs } {
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let core = ControlCore.demo(pc_config("auto-save.freemix"))
+            let _ = save_control_project(mut core)?
+            let written = autosave_control(core)?
+            assert written.generation == 1
+            let recovery = freemix.persistence.ProjectPersistence.recover_autosave("auto-save.freemix")?
+            assert recovery.recovered_generation == Option.Some(written.generation)
+        }
+    }
+}

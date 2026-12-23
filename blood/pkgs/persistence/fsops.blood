@@ -1,0 +1,150 @@
+namespace freemix.persistence
+
+/// Map a `std.sys.IoError` into the persistence error taxonomy, keeping
+/// `NotFound` distinguishable from other I/O failures.
+pub fn fs_io_error(path: str, e: std.sys.IoError) -> PersistenceError {
+    match e.kind {
+        std.sys.IoKind.NotFound => PersistenceError.NotFound { path: path.clone() }
+        std.sys.IoKind.NotDir => PersistenceError.NotFound { path: path.clone() }
+        _ => PersistenceError.Io { path: path.clone(), detail: std.text.show(e) }
+    }
+}
+
+pub fn fs_io_detail(path: str, e: std.sys.IoError) -> PersistenceError {
+    PersistenceError.Io { path: path.clone(), detail: std.text.show(e) }
+}
+
+/// Existence check that maps `NotFound` and `NotDir` to `false`.
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } fails { PersistenceError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail fs_io_error(path, e)
+    }
+}
+
+/// Reads a regular file into bytes, refusing anything over `maximum`
+/// before reading the whole file. Directories and non-regular entries fail
+/// with `NotABundle`/`Io` style errors chosen by the caller through `what`.
+pub fn read_bytes_bounded(path: str, maximum: u64, what: str) -> Vec<u8> needs { std.sys.Fs } fails { PersistenceError } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail fs_io_error(path, e)
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail PersistenceError.NotABundle { path: path.clone() }
+    }
+    if st.len > maximum {
+        fail PersistenceError.TooLarge { what: what.clone(), bytes: st.len, maximum }
+    }
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail fs_io_error(path, e)
+    }
+    if bytes.len() > maximum {
+        fail PersistenceError.TooLarge { what: what.clone(), bytes: bytes.len(), maximum }
+    }
+    bytes
+}
+
+pub fn read_text_bounded(path: str, maximum: u64, what: str) -> str needs { std.sys.Fs } fails { PersistenceError } {
+    let bytes = read_bytes_bounded(path, maximum, what)?
+    if bytes.len() > maximum {
+        fail PersistenceError.TooLarge { what: what.clone(), bytes: bytes.len(), maximum }
+    }
+    try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        _ => fail PersistenceError.MalformedManifest { detail: "file is not valid UTF-8" }
+    }
+}
+
+pub fn write_bytes_atomic(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { PersistenceError } {
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        e => fail fs_io_detail(path, e)
+    }
+}
+
+pub fn write_text_atomic(path: str, text: str) -> () needs { std.sys.Fs } fails { PersistenceError } {
+    write_bytes_atomic(path, std.bytes.of_str(text))?
+}
+
+pub fn ensure_dir(path: str) -> () needs { std.sys.Fs } fails { PersistenceError } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        e => fail fs_io_error(path, e)
+    }
+}
+
+/// Appends bytes with `OpenHow.Append`, flushes with `SyncMode.Stable`, and
+/// closes the linear descriptor on every path. A torn write is therefore
+/// possible on crash (and detected by the journal checksum), never silently
+/// acknowledged.
+pub fn append_bytes_durable(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { PersistenceError } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    } catch {
+        e => fail fs_io_error(path, e)
+    }
+    let outcome: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        Result<(), std.sys.IoError>.Ok(())
+    } catch {
+        e => Result<(), std.sys.IoError>.Err(e)
+    }
+    let closed: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+        Result<(), std.sys.IoError>.Ok(())
+    } catch {
+        e => Result<(), std.sys.IoError>.Err(e)
+    }
+    match outcome {
+        .Ok(()) => {}
+        .Err(e) => fail fs_io_detail(path, e)
+    }
+    match closed {
+        .Ok(()) => {}
+        .Err(e) => fail fs_io_detail(path, e)
+    }
+}
+
+/// Availability of a remembered bundle path (`recent.rs::RecentProjectStatus`).
+@derive(Copy, Eq, Show)
+pub enum BundleAvailability {
+    Available
+    Missing
+    NotABundle
+}
+
+pub fn bundle_availability(path: str) -> BundleAvailability needs { std.sys.Fs } {
+    let root_ok = try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is std.sys.FileKind.Dir && is_bundle_root(path)
+    } catch {
+        _ => false
+    }
+    if !root_ok {
+        let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+        if exists {
+            return .NotABundle
+        }
+        return .Missing
+    }
+    let manifest = manifest_path(path)
+    try {
+        let mst = std.sys.Fs.stat(manifest)?
+        if mst.kind is std.sys.FileKind.File {
+            .Available
+        } else {
+            .NotABundle
+        }
+    } catch {
+        _ => .NotABundle
+    }
+}

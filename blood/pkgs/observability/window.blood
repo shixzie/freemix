@@ -1,0 +1,500 @@
+/// Windowed statistics over caller-supplied monotonic timestamps.
+///
+/// Every window covers the half-open interval `(now - window_ns, now]`.
+/// Storage is a fixed-capacity circular buffer with a head index; expiry only
+/// advances the logical length, so no element is ever shifted. Inputs must be
+/// non-decreasing in time; queries never subtract across a clock rollback and
+/// therefore never underflow or trap.
+namespace freemix.observability
+
+/// One timestamped scalar sample.
+@derive(Copy, Show)
+pub struct WindowSample {
+    pub at_ns: u64,
+    pub value: f64,
+}
+
+/// Result of one sliding-window query.
+@derive(Copy, Show)
+pub struct WindowStats {
+    /// Samples inside `(now - window_ns, now]`.
+    pub samples: u64,
+    pub sum: f64,
+    pub mean: Option<f64>,
+    pub minimum: Option<f64>,
+    pub maximum: Option<f64>,
+    pub p50: Option<f64>,
+    pub p95: Option<f64>,
+    pub p99: Option<f64>,
+    pub oldest_value: Option<f64>,
+    pub newest_value: Option<f64>,
+    pub first_ns: Option<u64>,
+    pub last_ns: Option<u64>,
+    /// Sample count per second of the configured window duration.
+    pub event_rate_per_sec: f64,
+    /// `(last_value - first_value) / span` in seconds, when at least two
+    /// distinct timestamps are in the window.
+    pub value_rate_per_sec: Option<f64>,
+    /// Capacity eviction removed an entry that would still fall in the window.
+    pub saturated: bool,
+}
+
+fn time_in_window(time: u64, now: u64, window_ns: u64) -> bool {
+    time <= now && now - time < window_ns
+}
+
+/// Bounded circular buffer of timestamped f64 samples.
+pub struct SlidingWindow {
+    pub window_ns: u64,
+    pub capacity: u64,
+    priv slots: Vec<WindowSample>,
+    priv head: u64,
+    priv len: u64,
+    priv latest_ns: Option<u64>,
+    priv last_evicted_ns: Option<u64>,
+    pub dropped_samples: u64,
+}
+
+pub fn SlidingWindow.new(window_ns: u64, capacity: u64) -> SlidingWindow fails { StatisticsError } {
+    if window_ns == 0 || capacity == 0 { fail StatisticsError.InvalidWindow }
+    let slots: Vec<WindowSample> = Vec.with_capacity(capacity)
+    let i: u64 = 0
+    while i < capacity {
+        slots.push(WindowSample { at_ns: 0, value: 0.0 })
+        i += 1
+    }
+    SlidingWindow {
+        window_ns: window_ns,
+        capacity: capacity,
+        slots: move slots,
+        head: 0,
+        len: 0,
+        latest_ns: Option.None,
+        last_evicted_ns: Option.None,
+        dropped_samples: 0,
+    }
+}
+
+pub fn SlidingWindow.window_ns(w: SlidingWindow) -> u64 { w.window_ns }
+
+pub fn SlidingWindow.capacity(w: SlidingWindow) -> u64 { w.capacity }
+
+pub fn SlidingWindow.len(w: SlidingWindow) -> u64 { w.len }
+
+pub fn SlidingWindow.is_empty(w: SlidingWindow) -> bool { w.len == 0 }
+
+pub fn SlidingWindow.latest_ns(w: SlidingWindow) -> Option<u64> { w.latest_ns }
+
+pub fn SlidingWindow.dropped_samples(w: SlidingWindow) -> u64 { w.dropped_samples }
+
+priv fn oldest_index(w: SlidingWindow) -> u64 {
+    if w.head >= w.len { w.head - w.len } else { w.capacity - (w.len - w.head) }
+}
+
+priv fn logical_index(w: SlidingWindow, logical: u64) -> u64 {
+    let oldest = oldest_index(w)
+    let sum = oldest + logical
+    if sum >= w.capacity { sum - w.capacity } else { sum }
+}
+
+/// Borrows the logical sample at `logical` (0 is oldest).
+pub fn SlidingWindow.sample_at(w: SlidingWindow, logical: u64) -> Option<WindowSample> {
+    if logical >= w.len { return Option.None }
+    let idx = logical_index(w, logical)
+    Option.Some(w.slots[idx])
+}
+
+/// Drops samples older than `window_ns` relative to `now_ns`. Safe when
+/// `now_ns` is before stored samples (clock rollback): nothing is expired.
+pub fn SlidingWindow.expire(mut w: SlidingWindow, now_ns: u64) -> u64 {
+    let expired: u64 = 0
+    while w.len > 0 {
+        let idx = oldest_index(w)
+        let t = w.slots[idx].at_ns
+        if t <= now_ns && now_ns - t >= w.window_ns {
+            w.len -= 1
+            expired += 1
+        } else {
+            break
+        }
+    }
+    expired
+}
+
+/// Appends one sample, expiring old samples and evicting the oldest when the
+/// ring is full. Rejects non-finite values and timestamps older than latest.
+pub fn SlidingWindow.push(mut w: SlidingWindow, at_ns: u64, value: f64) -> () fails { StatisticsError } {
+    if !std.f64.is_finite(value) { fail StatisticsError.NonFinite }
+    match w.latest_ns {
+        Option.Some(last) => if at_ns < last { fail StatisticsError.OutOfOrder },
+        Option.None => (),
+    }
+    let _ = w.expire(at_ns)
+    if w.len == w.capacity {
+        let idx = w.head
+        w.last_evicted_ns = Option.Some(w.slots[idx].at_ns)
+        w.dropped_samples += 1
+        w.slots[idx] = WindowSample { at_ns: at_ns, value: value }
+        w.head = if w.head + 1 >= w.capacity { 0 } else { w.head + 1 }
+    } else {
+        let idx = w.head
+        w.slots[idx] = WindowSample { at_ns: at_ns, value: value }
+        w.head = if w.head + 1 >= w.capacity { 0 } else { w.head + 1 }
+        w.len += 1
+    }
+    w.latest_ns = Option.Some(at_ns)
+}
+
+pub fn SlidingWindow.record(mut w: SlidingWindow, at_ns: u64, value: f64) -> () fails { StatisticsError } {
+    w.push(at_ns, value)?
+}
+
+priv fn compare_f64(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn sorted_percentile(values: Vec<f64>, percentile: u8) -> Option<f64> {
+    let n = values.len()
+    if n == 0 || percentile > 100 { return Option.None }
+    let sorted = values.clone()
+    sorted.sort_by(|a: f64, b: f64| -> std.Ordering { compare_f64(a, b) })
+    let rank = if percentile == 0 { 0 } else { (n * percentile.to_u64() + 99) / 100 - 1 }
+    let clamped = if rank >= n { n - 1 } else { rank }
+    Option.Some(sorted[clamped])
+}
+
+pub fn SlidingWindow.saturated(w: SlidingWindow, now_ns: u64) -> bool {
+    match w.last_evicted_ns {
+        Option.Some(t) => time_in_window(t, now_ns, w.window_ns),
+        Option.None => false,
+    }
+}
+
+/// Summarizes `(now - window_ns, now]` without trapping on clock rollback.
+pub fn SlidingWindow.stats(w: SlidingWindow, now_ns: u64) -> WindowStats {
+    let values: Vec<f64> = Vec.with_capacity(w.len)
+    let total: u64 = 0
+    let sum: f64 = 0.0
+    let first_ns: Option<u64> = Option.None
+    let last_ns: Option<u64> = Option.None
+    let first_value: Option<f64> = Option.None
+    let newest_value: Option<f64> = Option.None
+    let minimum: Option<f64> = Option.None
+    let maximum: Option<f64> = Option.None
+    let i: u64 = 0
+    while i < w.len {
+        let idx = logical_index(w, i)
+        let sample = w.slots[idx]
+        if time_in_window(sample.at_ns, now_ns, w.window_ns) {
+            total += 1
+            sum += sample.value
+            values.push(sample.value)
+            if first_ns is Option.None {
+                first_ns = Option.Some(sample.at_ns)
+                first_value = Option.Some(sample.value)
+            }
+            last_ns = Option.Some(sample.at_ns)
+            newest_value = Option.Some(sample.value)
+            match minimum {
+                Option.Some(lo) => if sample.value < lo { minimum = Option.Some(sample.value) },
+                Option.None => minimum = Option.Some(sample.value),
+            }
+            match maximum {
+                Option.Some(hi) => if sample.value > hi { maximum = Option.Some(sample.value) },
+                Option.None => maximum = Option.Some(sample.value),
+            }
+        }
+        i += 1
+    }
+    let mean: Option<f64> = if total == 0 { Option.None } else { Option.Some(sum / total.to_f64()) }
+    let event_rate = if total == 0 {
+        0.0
+    } else {
+        total.to_f64() * 1_000_000_000.0 / w.window_ns.to_f64()
+    }
+    let value_rate: Option<f64> = match (first_ns, last_ns, first_value, newest_value) {
+        (Option.Some(f), Option.Some(l), Option.Some(fv), Option.Some(lv)) => {
+            if total >= 2 && l > f {
+                let rate = (lv - fv) * 1_000_000_000.0 / (l - f).to_f64()
+                if std.f64.is_finite(rate) { Option.Some(rate) } else { Option.None }
+            } else { Option.None }
+        },
+        _ => Option.None,
+    }
+    let p50 = sorted_percentile(values.clone(), 50)
+    let p95 = sorted_percentile(values.clone(), 95)
+    let p99 = sorted_percentile(values, 99)
+    WindowStats {
+        samples: total,
+        sum: sum,
+        mean: mean,
+        minimum: minimum,
+        maximum: maximum,
+        p50: p50,
+        p95: p95,
+        p99: p99,
+        oldest_value: first_value,
+        newest_value: newest_value,
+        first_ns: first_ns,
+        last_ns: last_ns,
+        event_rate_per_sec: event_rate,
+        value_rate_per_sec: value_rate,
+        saturated: w.saturated(now_ns),
+    }
+}
+
+/// Checked query that rejects `now_ns` earlier than the latest recorded sample.
+pub fn SlidingWindow.stats_checked(w: SlidingWindow, now_ns: u64) -> WindowStats fails { StatisticsError } {
+    match w.latest_ns {
+        Option.Some(last) => if now_ns < last { fail StatisticsError.OutOfOrder },
+        Option.None => (),
+    }
+    w.stats(now_ns)
+}
+
+pub fn SlidingWindow.rate_per_sec(w: SlidingWindow, now_ns: u64) -> Option<f64> {
+    w.stats(now_ns).value_rate_per_sec
+}
+
+pub fn SlidingWindow.event_rate_per_sec(w: SlidingWindow, now_ns: u64) -> f64 {
+    w.stats(now_ns).event_rate_per_sec
+}
+
+pub fn SlidingWindow.quantile(w: SlidingWindow, now_ns: u64, percentile: u8) -> Option<f64> {
+    let values: Vec<f64> = Vec.with_capacity(w.len)
+    let i: u64 = 0
+    while i < w.len {
+        let idx = logical_index(w, i)
+        let sample = w.slots[idx]
+        if time_in_window(sample.at_ns, now_ns, w.window_ns) { values.push(sample.value) }
+        i += 1
+    }
+    sorted_percentile(values, percentile)
+}
+
+/// Rolling queue-depth summary built on the circular window.
+pub struct QueueDepthWindow {
+    pub window: SlidingWindow,
+}
+
+pub fn QueueDepthWindow.new(window_ns: u64, capacity: u64) -> QueueDepthWindow fails { StatisticsError } {
+    QueueDepthWindow { window: SlidingWindow.new(window_ns, capacity)? }
+}
+
+pub fn QueueDepthWindow.record(mut q: QueueDepthWindow, at_ns: u64, depth: u64) -> () fails { StatisticsError } {
+    q.window.push(at_ns, depth.to_f64())?
+}
+
+@derive(Copy, Show)
+pub struct DepthWindowStats {
+    pub samples: u64,
+    pub current: Option<u64>,
+    pub maximum: Option<u64>,
+    pub saturated: bool,
+}
+
+pub fn QueueDepthWindow.stats(q: QueueDepthWindow, now_ns: u64) -> DepthWindowStats {
+    let s = q.window.stats(now_ns)
+    let current: Option<u64> = match s.newest_value {
+        Option.Some(v) => Option.Some(v.to_u64()),
+        Option.None => Option.None,
+    }
+    let maximum: Option<u64> = match s.maximum {
+        Option.Some(v) => Option.Some(v.to_u64()),
+        Option.None => Option.None,
+    }
+    DepthWindowStats {
+        samples: s.samples,
+        current: current,
+        maximum: maximum,
+        saturated: s.saturated,
+    }
+}
+
+/// Rolling frame rate and drop rate from frame-completion timestamps.
+pub struct FrameWindow {
+    pub window_ns: u64,
+    pub capacity: u64,
+    priv frames: SlidingWindow,
+    priv drops: SlidingWindow,
+}
+
+@derive(Copy, Show)
+pub struct FrameWindowStats {
+    pub frames: u64,
+    pub dropped: u64,
+    pub fps: Option<f64>,
+    pub drop_rate: Option<f64>,
+    pub saturated: bool,
+}
+
+pub fn FrameWindow.new(window_ns: u64, capacity: u64) -> FrameWindow fails { StatisticsError } {
+    if window_ns == 0 || capacity == 0 { fail StatisticsError.InvalidWindow }
+    FrameWindow {
+        window_ns: window_ns,
+        capacity: capacity,
+        frames: SlidingWindow.new(window_ns, capacity)?,
+        drops: SlidingWindow.new(window_ns, capacity)?,
+    }
+}
+
+pub fn FrameWindow.record_frame(mut f: FrameWindow, at_ns: u64) -> () fails { StatisticsError } {
+    f.frames.push(at_ns, 1.0)?
+}
+
+pub fn FrameWindow.record_drops(mut f: FrameWindow, at_ns: u64, count: u64) -> () fails { StatisticsError } {
+    if count == 0 {
+        match f.frames.latest_ns {
+            Option.Some(last) => if at_ns < last { fail StatisticsError.OutOfOrder },
+            Option.None => (),
+        }
+        ()
+    } else {
+        f.drops.push(at_ns, count.to_f64())?
+    }
+}
+
+pub fn FrameWindow.stats(f: FrameWindow, now_ns: u64) -> FrameWindowStats {
+    let fs = f.frames.stats(now_ns)
+    let ds = f.drops.stats(now_ns)
+    let frames = fs.samples
+    let dropped = ds.sum.to_u64()
+    let fps: Option<f64> = match (fs.first_ns, fs.last_ns, frames) {
+        (Option.Some(first), Option.Some(last), n) => {
+            if n >= 2 && last > first {
+                Option.Some((n - 1).to_f64() * 1_000_000_000.0 / (last - first).to_f64())
+            } else { Option.None }
+        },
+        _ => Option.None,
+    }
+    let total = frames + dropped
+    let drop_rate: Option<f64> = if total == 0 { Option.None } else { Option.Some(dropped.to_f64() / total.to_f64()) }
+    FrameWindowStats {
+        frames: frames,
+        dropped: dropped,
+        fps: fps,
+        drop_rate: drop_rate,
+        saturated: fs.saturated || ds.saturated,
+    }
+}
+
+/// Fixed-bucket histogram over a sliding window of time slices.
+///
+/// Time is divided into slices `[k * slice_ns, (k + 1) * slice_ns)`. A query
+/// at `now` merges the slice containing `now` and the preceding
+/// `slice_count - 1` slices. At most `slice_count` slices are retained in a
+/// circular buffer.
+pub struct WindowedHistogram {
+    pub buckets: HistogramBuckets,
+    pub slice_ns: u64,
+    pub slice_count: u64,
+    priv slices: Vec<WindowSlice>,
+    priv head: u64,
+    priv len: u64,
+    priv latest_ns: Option<u64>,
+}
+
+priv struct WindowSlice {
+    pub index: u64,
+    pub hist: BucketHistogram,
+}
+
+pub fn WindowedHistogram.new(
+    buckets: HistogramBuckets,
+    slice_ns: u64,
+    slice_count: u64,
+) -> WindowedHistogram fails { StatisticsError } {
+    if slice_ns == 0 || slice_count == 0 { fail StatisticsError.InvalidWindow }
+    let slices: Vec<WindowSlice> = Vec.with_capacity(slice_count)
+    let i: u64 = 0
+    while i < slice_count {
+        slices.push(WindowSlice {
+            index: 0,
+            hist: BucketHistogram.new(buckets.clone()),
+        })
+        i += 1
+    }
+    WindowedHistogram {
+        buckets: buckets.clone(),
+        slice_ns: slice_ns,
+        slice_count: slice_count,
+        slices: move slices,
+        head: 0,
+        len: 0,
+        latest_ns: Option.None,
+    }
+}
+
+priv fn wh_oldest_index(w: WindowedHistogram) -> u64 {
+    if w.head >= w.len { w.head - w.len } else { w.slice_count - (w.len - w.head) }
+}
+
+priv fn wh_logical_index(w: WindowedHistogram, logical: u64) -> u64 {
+    let oldest = wh_oldest_index(w)
+    let sum = oldest + logical
+    if sum >= w.slice_count { sum - w.slice_count } else { sum }
+}
+
+pub fn WindowedHistogram.observe(
+    mut w: WindowedHistogram,
+    at_ns: u64,
+    value: f64,
+) -> () fails { StatisticsError } {
+    match w.latest_ns {
+        Option.Some(last) => if at_ns < last { fail StatisticsError.OutOfOrder },
+        Option.None => (),
+    }
+    if !std.f64.is_finite(value) { fail StatisticsError.NonFinite }
+    let slice_index = at_ns / w.slice_ns
+    let merged_into_existing = false
+    if w.len > 0 {
+        let newest_idx = wh_logical_index(w, w.len - 1)
+        if w.slices[newest_idx].index == slice_index {
+            let hist = w.slices[newest_idx].hist.clone()
+            hist.observe(value)?
+            w.slices[newest_idx].hist = hist
+            merged_into_existing = true
+        }
+    }
+    if !merged_into_existing {
+        let fresh = BucketHistogram.new(w.buckets.clone())
+        fresh.observe(value)?
+        let idx = w.head
+        w.slices[idx] = WindowSlice { index: slice_index, hist: fresh }
+        w.head = if w.head + 1 >= w.slice_count { 0 } else { w.head + 1 }
+        if w.len < w.slice_count { w.len += 1 }
+    }
+    w.latest_ns = Option.Some(at_ns)
+}
+
+pub fn WindowedHistogram.snapshot(
+    w: WindowedHistogram,
+    now_ns: u64,
+) -> BucketHistogram fails { StatisticsError } {
+    match w.latest_ns {
+        Option.Some(last) => if now_ns < last { fail StatisticsError.OutOfOrder },
+        Option.None => (),
+    }
+    let current = now_ns / w.slice_ns
+    let oldest = current.saturating_sub(w.slice_count - 1)
+    let merged = BucketHistogram.new(w.buckets.clone())
+    let i: u64 = 0
+    while i < w.len {
+        let idx = wh_logical_index(w, i)
+        let slice = w.slices[idx]
+        if slice.index >= oldest {
+            merged.merge(slice.hist.clone())?
+        }
+        i += 1
+    }
+    merged
+}
+
+pub fn WindowedHistogram.percentile(
+    w: WindowedHistogram,
+    now_ns: u64,
+    percentile: u8,
+) -> Option<f64> fails { StatisticsError } {
+    let snap = w.snapshot(now_ns)?
+    snap.percentile(percentile)
+}

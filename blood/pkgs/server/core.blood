@@ -1,0 +1,1119 @@
+namespace freemix.server
+
+/// Result of the pure handshake preparation step before the authority is
+/// consulted.
+@derive(Eq, Show)
+pub enum HandshakePrep {
+    CallAuthority {
+        caller: freemix.ingress.CallerContext,
+        request: freemix.protocol.HandshakeRequest,
+    }
+    Rejected { code: str, state: SessionState }
+    NotHandshaking { state: SessionState }
+}
+
+/// Pure command admission decision: protocol, deadline, and per-session
+/// token-bucket checks happen before `Authority.submit` is called.
+@derive(Eq, Show)
+pub enum CommandAdmission {
+    Allowed { caller: freemix.ingress.CallerContext }
+    RateLimited { result: freemix.protocol.CommandResult }
+    Rejected { result: freemix.protocol.CommandResult }
+    NotActive { state: SessionState }
+}
+
+/// Value-owned server state: configured limits, status, session registry,
+/// metrics, and bounded close history. The service layer wraps this in a
+/// mutex for multi-threaded transports; model tests manipulate it directly.
+@derive(Eq, Show)
+pub struct ServerCore {
+    pub config: ServerConfig,
+    pub status: ServiceStatus,
+    pub next_session_id: u64,
+    pub sessions: Vec<ServerSession>,
+    pub admission_limiter: ratelimit.Limiter,
+    pub metrics: ServerMetrics,
+    pub recent_closes: Vec<CloseEvent>,
+    pub last_server_identity: Option<freemix.protocol.ServerIdentity>,
+    pub last_current_revision: u64,
+}
+
+pub fn ServerCore.new(config: ServerConfig) -> ServerCore fails { ConfigError } {
+    config.validate()?
+    ServerCore.from_valid_config(config)
+}
+
+pub fn ServerCore.default() -> ServerCore {
+    ServerCore.from_valid_config(ServerConfig.default())
+}
+
+priv fn ServerCore.from_valid_config(config: ServerConfig) -> ServerCore {
+    let limiter = ratelimit.Limiter.new(config.admission_rate.to_limiter_config())
+    ServerCore {
+        config: config.clone(),
+        status: ServiceStatus.new(),
+        next_session_id: 1,
+        sessions: [],
+        admission_limiter: limiter,
+        metrics: ServerMetrics.new(),
+        recent_closes: [],
+        last_server_identity: Option.None,
+        last_current_revision: 0,
+    }
+}
+
+pub fn ServerCore.config(core: ServerCore) -> ServerConfig {
+    core.config.clone()
+}
+
+pub fn ServerCore.metrics(core: ServerCore) -> ServerMetrics {
+    core.metrics
+}
+
+pub fn ServerCore.status(core: ServerCore) -> ServiceStatus {
+    core.status
+}
+
+pub fn ServerCore.mark_ready(mut core: ServerCore) -> ServiceStatus fails { StatusTransitionError } {
+    core.status.mark_ready()?
+    core.status
+}
+
+pub fn ServerCore.begin_draining(mut core: ServerCore) -> ServiceStatus fails { StatusTransitionError } {
+    core.status.begin_draining()?
+    core.status
+}
+
+pub fn ServerCore.mark_unhealthy(mut core: ServerCore) -> ServiceStatus {
+    core.status.mark_unhealthy()
+    core.status
+}
+
+/// Number of live (non-Closed) sessions in the registry.
+pub fn ServerCore.session_count(core: ServerCore) -> u64 {
+    let count: u64 = 0
+    for session in core.sessions {
+        if session.state != .Closed {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn ServerCore.pending_handshake_count(core: ServerCore) -> u64 {
+    let count: u64 = 0
+    for session in core.sessions {
+        if session.state is .Handshaking {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn ServerCore.active_session_count(core: ServerCore) -> u64 {
+    let count: u64 = 0
+    for session in core.sessions {
+        if session.state is .Active {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn find_session_index(core: ServerCore, session_id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < core.sessions.len() {
+        if core.sessions[i].id == session_id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn ServerCore.session_info(core: ServerCore, session_id: u64) -> Option<SessionInfo> {
+    match find_session_index(core, session_id) {
+        .Some(index) => .Some(core.sessions[index].info()),
+        .None => .None,
+    }
+}
+
+pub fn ServerCore.session_infos(core: ServerCore) -> Vec<SessionInfo> {
+    let out: Vec<SessionInfo> = Vec.with_capacity(core.sessions.len())
+    for session in core.sessions {
+        out.push(session.info())
+    }
+    out
+}
+
+pub fn ServerCore.last_close(core: ServerCore) -> Option<CloseEvent> {
+    if core.recent_closes.len() == 0 {
+        return .None
+    }
+    .Some(core.recent_closes[core.recent_closes.len() - 1])
+}
+
+priv fn record_close(mut core: ServerCore, event: CloseEvent) {
+    core.metrics.sessions_closed_total = core.metrics.sessions_closed_total.saturating_add(1)
+    core.recent_closes.push(event)
+    if core.recent_closes.len() > 64 {
+        let _ = core.recent_closes.try_remove(0)
+    }
+}
+
+/// Immediately closes and removes the session at `index`, clearing its
+/// queued records.
+pub fn close_session_at(
+    mut core: ServerCore,
+    index: u64,
+    reason: CloseReason,
+    now_ms: u64,
+) -> SessionState {
+    if index >= core.sessions.len() {
+        return .Closed
+    }
+    if core.sessions[index].state is .Closed {
+        let _ = core.sessions.try_remove(index)
+        return .Closed
+    }
+    let session_id = core.sessions[index].id
+    core.sessions[index].state = .Closed
+    core.sessions[index].close_reason = .Some(reason)
+    core.sessions[index].outbound.records.clear()
+    core.sessions[index].outbound.count = 0
+    core.sessions[index].outbound.bytes = 0
+    record_close(mut core, CloseEvent {
+        session_id,
+        state: .Closed,
+        reason,
+        at_ms: now_ms,
+    })
+    let _ = core.sessions.try_remove(index)
+    .Closed
+}
+
+/// Moves a live session to Draining with `reason`. Draining sessions still
+/// deliver already-queued records, then close on drain or tick.
+pub fn drain_session_at(mut core: ServerCore, index: u64, reason: CloseReason) -> SessionState {
+    if index >= core.sessions.len() {
+        return .Closed
+    }
+    let state = core.sessions[index].state
+    if state is .Handshaking || state is .Active {
+        core.sessions[index].state = .Draining
+        core.sessions[index].close_reason = .Some(reason)
+    }
+    core.sessions[index].state
+}
+
+/// Admits a session if the token grant is present, global admission rate
+/// allows it, and both the session and pending-handshake caps have room.
+pub fn admit_session(
+    mut core: ServerCore,
+    grant: Option<RoleGrant>,
+    now_ms: u64,
+) -> SessionAdmission fails { AdmissionError } {
+    let resolved = match grant {
+        .Some(value) => value,
+        .None => {
+            core.metrics.sessions_refused_total = core.metrics.sessions_refused_total.saturating_add(1)
+            fail AdmissionError.Unauthorized { detail: "unknown or missing bearer token" }
+        }
+    }
+    match core.admission_limiter.check(ns_from_ms(now_ms)) {
+        .Allowed => ()
+        .Denied { retry_after_ns } => {
+            core.metrics.sessions_refused_total = core.metrics.sessions_refused_total.saturating_add(1)
+            fail AdmissionError.RateLimited { retry_after_ns }
+        }
+        .ExceedsBurst => {
+            core.metrics.sessions_refused_total = core.metrics.sessions_refused_total.saturating_add(1)
+            fail AdmissionError.RateLimited { retry_after_ns: 0 }
+        }
+    }
+    if ServerCore.session_count(core) >= core.config.max_sessions {
+        core.metrics.sessions_refused_total = core.metrics.sessions_refused_total.saturating_add(1)
+        fail AdmissionError.Busy {
+            detail: "server session capacity reached",
+            retryable: true,
+        }
+    }
+    if ServerCore.pending_handshake_count(core) >= core.config.max_pending_handshakes {
+        core.metrics.sessions_refused_total = core.metrics.sessions_refused_total.saturating_add(1)
+        fail AdmissionError.Busy {
+            detail: "too many pending handshakes",
+            retryable: true,
+        }
+    }
+    let session_id = core.next_session_id
+    core.next_session_id = core.next_session_id.saturating_add(1)
+    let limiter = ratelimit.Limiter.new(core.config.command_rate.to_limiter_config())
+    let session = ServerSession {
+        id: session_id,
+        state: .Handshaking,
+        principal_id: resolved.principal_id,
+        max_role: resolved.max_role,
+        client_type: Option.None,
+        role: Option.None,
+        caller: Option.None,
+        protocol: Option.None,
+        connected_at_ms: now_ms,
+        handshake_deadline_ms: now_ms.saturating_add(core.config.handshake_timeout_ms),
+        activated_at_ms: Option.None,
+        last_activity_ms: now_ms,
+        last_heartbeat_ms: now_ms,
+        last_heartbeat_sent_ms: now_ms,
+        heartbeat_sequence: 0,
+        last_acknowledged_sequence: 0,
+        consecutive_protocol_errors: 0,
+        server: Option.None,
+        current_revision: 0,
+        close_reason: Option.None,
+        overflowed_durable: false,
+        outbound: OutboundQueue.new(),
+        command_limiter: limiter,
+    }
+    core.sessions.push(session)
+    core.metrics.sessions_admitted_total = core.metrics.sessions_admitted_total.saturating_add(1)
+    SessionAdmission {
+        session_id,
+        state: .Handshaking,
+        principal_id: resolved.principal_id,
+        max_role: resolved.max_role,
+    }
+}
+
+pub fn disconnect_session(
+    mut core: ServerCore,
+    session_id: u64,
+    reason: CloseReason,
+) -> DisconnectReport {
+    match find_session_index(core, session_id) {
+        .None => DisconnectReport {
+            session_id,
+            closed: false,
+            state: .Closed,
+            reason,
+        },
+        .Some(index) => {
+            let at_ms = core.sessions[index].last_activity_ms
+            let _ = close_session_at(mut core, index, reason, at_ms)
+            DisconnectReport {
+                session_id,
+                closed: true,
+                state: .Closed,
+                reason,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outbound encoding and slow-consumer policy
+// ---------------------------------------------------------------------------
+
+priv fn enqueue_encoded_at(
+    mut core: ServerCore,
+    index: u64,
+    kind: OutboundKind,
+    line: str,
+) -> EnqueueStatus {
+    if index >= core.sessions.len() {
+        return .UnknownSession
+    }
+    if core.sessions[index].state is .Closed {
+        return .Closed
+    }
+    let max_messages = core.config.max_outbound_messages
+    let max_bytes = core.config.max_outbound_bytes
+    match kind {
+        .Durable => match core.sessions[index].outbound.enqueue_durable(line, max_messages, max_bytes) {
+            .Queued => {
+                core.metrics.durable_queued_total = core.metrics.durable_queued_total.saturating_add(1)
+                .Queued
+            }
+            .DurableOverflow => {
+                core.metrics.durable_overflow_total = core.metrics.durable_overflow_total.saturating_add(1)
+                core.sessions[index].overflowed_durable = true
+                let state = core.sessions[index].state
+                if state is .Active || state is .Handshaking {
+                    core.sessions[index].state = .Draining
+                    core.sessions[index].close_reason = .Some(.DurableOverflow)
+                }
+                .DurableOverflow
+            }
+            _ => .InvalidMessage,
+        },
+        .Telemetry(slot) => match core.sessions[index].outbound.enqueue_telemetry(slot, line, max_messages, max_bytes) {
+            .Queued => {
+                core.metrics.telemetry_queued_total = core.metrics.telemetry_queued_total.saturating_add(1)
+                .Queued
+            }
+            .Replaced => {
+                core.metrics.telemetry_coalesced_total = core.metrics.telemetry_coalesced_total.saturating_add(1)
+                .Coalesced
+            }
+            .Dropped => {
+                core.metrics.telemetry_dropped_total = core.metrics.telemetry_dropped_total.saturating_add(1)
+                .TelemetryDropped
+            }
+            .DurableOverflow => .TelemetryDropped,
+        },
+    }
+}
+
+pub fn enqueue_server_message_at(
+    mut core: ServerCore,
+    index: u64,
+    message: freemix.protocol.ServerMessage,
+    now_ms: u64,
+) -> EnqueueStatus {
+    let _ = now_ms
+    let kind = classify_server_message(message.clone())
+    let encoded: Result<str, freemix.protocol.WireError> = try freemix.protocol.encode_server_line(message)
+    match encoded {
+        .Err(_) => .InvalidMessage,
+        .Ok(line) => enqueue_encoded_at(mut core, index, kind, line),
+    }
+}
+
+pub fn enqueue_message(
+    mut core: ServerCore,
+    session_id: u64,
+    message: freemix.protocol.ServerMessage,
+    now_ms: u64,
+) -> EnqueueReport {
+    match find_session_index(core, session_id) {
+        .None => EnqueueReport {
+            session_id,
+            status: .UnknownSession,
+            state: .Closed,
+            queued_messages: 0,
+            queued_bytes: 0,
+        },
+        .Some(index) => {
+            let state = core.sessions[index].state
+            if state is .Draining || state is .Closed {
+                return EnqueueReport {
+                    session_id,
+                    status: .Closed,
+                    state,
+                    queued_messages: core.sessions[index].outbound.count,
+                    queued_bytes: core.sessions[index].outbound.bytes,
+                }
+            }
+            let status = enqueue_server_message_at(mut core, index, message, now_ms)
+            EnqueueReport {
+                session_id,
+                status,
+                state: core.sessions[index].state,
+                queued_messages: core.sessions[index].outbound.count,
+                queued_bytes: core.sessions[index].outbound.bytes,
+            }
+        }
+    }
+}
+
+priv fn enqueue_command_result_at(
+    mut core: ServerCore,
+    index: u64,
+    result: freemix.protocol.CommandResult,
+    now_ms: u64,
+) -> EnqueueStatus {
+    let _ = now_ms
+    if index >= core.sessions.len() {
+        return .UnknownSession
+    }
+    if core.sessions[index].state is .Closed {
+        return .Closed
+    }
+    let encoded: Result<str, freemix.protocol.WireError> = try encode_command_result_line(result)
+    match encoded {
+        .Err(_) => .InvalidMessage,
+        .Ok(line) => enqueue_encoded_at(mut core, index, .Durable, line),
+    }
+}
+
+pub fn enqueue_command_result(
+    mut core: ServerCore,
+    session_id: u64,
+    result: freemix.protocol.CommandResult,
+    now_ms: u64,
+) -> EnqueueReport {
+    match find_session_index(core, session_id) {
+        .None => EnqueueReport {
+            session_id,
+            status: .UnknownSession,
+            state: .Closed,
+            queued_messages: 0,
+            queued_bytes: 0,
+        },
+        .Some(index) => {
+            let state = core.sessions[index].state
+            if state is .Draining || state is .Closed {
+                return EnqueueReport {
+                    session_id,
+                    status: .Closed,
+                    state,
+                    queued_messages: core.sessions[index].outbound.count,
+                    queued_bytes: core.sessions[index].outbound.bytes,
+                }
+            }
+            let status = enqueue_command_result_at(mut core, index, result, now_ms)
+            EnqueueReport {
+                session_id,
+                status,
+                state: core.sessions[index].state,
+                queued_messages: core.sessions[index].outbound.count,
+                queued_bytes: core.sessions[index].outbound.bytes,
+            }
+        }
+    }
+}
+
+pub fn take_outbound(mut core: ServerCore, session_id: u64) -> OutboundBatch {
+    match find_session_index(core, session_id) {
+        .None => OutboundBatch {
+            session_id,
+            state: .Closed,
+            lines: [],
+            closed: true,
+            close_reason: Option.None,
+        },
+        .Some(index) => {
+            let lines = core.sessions[index].outbound.drain()
+            let state = core.sessions[index].state
+            let prior_reason = core.sessions[index].close_reason
+            if state is .Draining && core.sessions[index].outbound.is_empty() {
+                let reason = match prior_reason {
+                    .Some(value) => value,
+                    .None => CloseReason.SlowClient,
+                }
+                let at_ms = core.sessions[index].last_activity_ms
+                let _ = close_session_at(mut core, index, reason, at_ms)
+                return OutboundBatch {
+                    session_id,
+                    state: .Closed,
+                    lines,
+                    closed: true,
+                    close_reason: .Some(reason),
+                }
+            }
+            OutboundBatch {
+                session_id,
+                state,
+                lines,
+                closed: false,
+                close_reason: prior_reason,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tick: handshake deadlines, idle heartbeats, draining, periodic heartbeats
+// ---------------------------------------------------------------------------
+
+pub fn tick(mut core: ServerCore, now_ms: u64) -> TickReport {
+    let handshake_timeouts: u64 = 0
+    let idle_expired: u64 = 0
+    let drained_closed: u64 = 0
+    let heartbeats_sent: u64 = 0
+    let i: u64 = 0
+    while i < core.sessions.len() {
+        let state = core.sessions[i].state
+        if state is .Handshaking {
+            if now_ms >= core.sessions[i].handshake_deadline_ms {
+                let _ = close_session_at(mut core, i, .HandshakeTimeout, now_ms)
+                handshake_timeouts += 1
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if state is .Active {
+            let elapsed = now_ms.saturating_sub(core.sessions[i].last_heartbeat_ms)
+            if elapsed >= core.config.idle_timeout_ms {
+                core.sessions[i].state = .Draining
+                core.sessions[i].close_reason = .Some(.HeartbeatTimeout)
+                idle_expired += 1
+                if core.sessions[i].outbound.is_empty() {
+                    let _ = close_session_at(mut core, i, .HeartbeatTimeout, now_ms)
+                } else {
+                    i += 1
+                }
+                continue
+            }
+            let since_heartbeat = now_ms.saturating_sub(core.sessions[i].last_heartbeat_sent_ms)
+            if since_heartbeat >= core.config.heartbeat_interval_ms {
+                let server = core.sessions[i].server.clone()
+                match server {
+                    .Some(identity) => {
+                        let next_sequence = core.sessions[i].heartbeat_sequence.saturating_add(1)
+                        let message = freemix.protocol.ServerMessage.Heartbeat(freemix.protocol.HeartbeatMessage {
+                            server: identity,
+                            sequence: next_sequence,
+                            sent_at_ms: now_ms,
+                            last_applied: Option.None,
+                        })
+                        let status = enqueue_server_message_at(mut core, i, message, now_ms)
+                        if status is .Queued {
+                            core.sessions[i].heartbeat_sequence = next_sequence
+                            core.sessions[i].last_heartbeat_sent_ms = now_ms
+                            core.metrics.heartbeats_sent_total = core.metrics.heartbeats_sent_total.saturating_add(1)
+                            heartbeats_sent += 1
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            i += 1
+            continue
+        }
+        if state is .Draining {
+            if core.sessions[i].outbound.is_empty() {
+                let reason = match core.sessions[i].close_reason {
+                    .Some(value) => value,
+                    .None => CloseReason.SlowClient,
+                }
+                let _ = close_session_at(mut core, i, reason, now_ms)
+                drained_closed += 1
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if state is .Closed {
+            let _ = core.sessions.try_remove(i)
+            continue
+        }
+        i += 1
+    }
+    TickReport {
+        now_ms,
+        handshake_timeouts,
+        idle_expired,
+        drained_closed,
+        heartbeats_sent,
+        remaining: ServerCore.session_count(core),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handshake preparation and completion (pure; dispatch calls Authority)
+// ---------------------------------------------------------------------------
+
+priv fn fallback_server_identity(core: ServerCore) -> freemix.protocol.ServerIdentity {
+    match core.last_server_identity {
+        .Some(identity) => identity.clone(),
+        .None => freemix.protocol.ServerIdentity {
+            engine_id: "pending",
+            project_id: "pending",
+            state_epoch: 0,
+            log_id: "pending",
+        },
+    }
+}
+
+pub fn rejected_handshake_response(
+    core: ServerCore,
+    requested_role: freemix.protocol.Role,
+    error: freemix.protocol.StructuredError,
+) -> freemix.protocol.HandshakeResponse {
+    let server = fallback_server_identity(core)
+    freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        granted_role: requested_role,
+        permissions: [],
+        capabilities: freemix.protocol.CapabilityReportSummary {
+            digest: core.config.capabilities_digest.clone(),
+            total: 0,
+            available: 0,
+            degraded: 0,
+            unavailable: 0,
+        },
+        server,
+        current_revision: core.last_current_revision,
+        outcome: freemix.protocol.HandshakeOutcome.Rejected { error: error.clone() },
+    }
+}
+
+priv fn reject_handshake_at(
+    mut core: ServerCore,
+    index: u64,
+    requested_role: freemix.protocol.Role,
+    error: freemix.protocol.StructuredError,
+    now_ms: u64,
+) -> SessionState {
+    if index >= core.sessions.len() {
+        return .Closed
+    }
+    let response = rejected_handshake_response(core, requested_role, error)
+    let status = enqueue_server_message_at(
+        mut core,
+        index,
+        freemix.protocol.ServerMessage.HandshakeResponse(response),
+        now_ms,
+    )
+    core.metrics.handshakes_rejected_total = core.metrics.handshakes_rejected_total.saturating_add(1)
+    if status is .InvalidMessage {
+        let _ = close_session_at(mut core, index, .AuthorityProtocolError, now_ms)
+        return .Closed
+    }
+    let _ = drain_session_at(mut core, index, .HandshakeRejected)
+    core.sessions[index].state
+}
+
+pub fn prepare_handshake(
+    mut core: ServerCore,
+    index: u64,
+    request: freemix.protocol.HandshakeRequest,
+    now_ms: u64,
+) -> HandshakePrep {
+    if index >= core.sessions.len() {
+        return HandshakePrep.NotHandshaking { state: .Closed }
+    }
+    let state = core.sessions[index].state
+    if state != .Handshaking {
+        return HandshakePrep.NotHandshaking { state }
+    }
+    let desired = clamp_role(request.desired_role, core.sessions[index].max_role)
+    let session_id = core.sessions[index].id
+    let principal_id = core.sessions[index].principal_id
+    core.sessions[index].client_type = Option.Some(request.client_type)
+    if core.status.readiness != .Ready {
+        let reason = core.status.readiness.as_str()
+        let error = freemix.protocol.StructuredError.new(
+            "not_ready",
+            "server is not ready: ${reason}",
+            false,
+        )
+        let new_state = reject_handshake_at(mut core, index, desired, error, now_ms)
+        return HandshakePrep.Rejected { code: "not_ready", state: new_state }
+    }
+    if !request.protocol.is_current() {
+        let wire = freemix.protocol.WireError.UnsupportedVersion {
+            requested: request.protocol,
+            expected: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        }
+        let error = freemix.protocol.WireError.to_structured(wire)
+        let new_state = reject_handshake_at(mut core, index, desired, error, now_ms)
+        return HandshakePrep.Rejected {
+            code: "unsupported_protocol_version",
+            state: new_state,
+        }
+    }
+    let clamped_request = freemix.protocol.HandshakeRequest {
+        protocol: request.protocol,
+        build: request.build.clone(),
+        client_type: request.client_type,
+        desired_role: desired,
+        resume_cursor: request.resume_cursor.clone(),
+    }
+    let caller = freemix.ingress.CallerContext {
+        principal_id,
+        session_id,
+        role: desired,
+    }
+    HandshakePrep.CallAuthority { caller, request: clamped_request }
+}
+
+pub fn fail_handshake(
+    mut core: ServerCore,
+    index: u64,
+    request: freemix.protocol.HandshakeRequest,
+    error: freemix.ingress.AuthorityError,
+    now_ms: u64,
+) -> SessionState {
+    if index >= core.sessions.len() {
+        return .Closed
+    }
+    let desired = clamp_role(request.desired_role, core.sessions[index].max_role)
+    let structured = match error {
+        .Unavailable { detail } => freemix.protocol.StructuredError.new("unavailable", detail, true),
+        .Internal { detail } => freemix.protocol.StructuredError.new("internal", detail, false),
+        .SessionInvalid { reason } => freemix.protocol.StructuredError.new("session_invalid", reason, false),
+    }
+    reject_handshake_at(mut core, index, desired, structured, now_ms)
+}
+
+priv fn initial_sync_is_valid(
+    initial: freemix.ingress.InitialSync,
+    response: freemix.protocol.HandshakeResponse,
+) -> bool {
+    match initial {
+        .SnapshotData(snapshot) => {
+            if !snapshot.engine.matches_server(response.server) {
+                return false
+            }
+            if snapshot.revision != response.current_revision {
+                return false
+            }
+            let valid: bool = try {
+                freemix.protocol.SnapshotMessage.validate(snapshot)?
+                true
+            } catch {
+                _ => false
+            }
+            valid
+        }
+        .ResumeBatches(batches) => {
+            for batch in batches {
+                if batch.cursor.revision > response.current_revision {
+                    return false
+                }
+                if batch.cursor.server != response.server {
+                    return false
+                }
+                let valid: bool = try {
+                    freemix.protocol.DurableEventBatch.validate(batch)?
+                    true
+                } catch {
+                    _ => false
+                }
+                if !valid {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}
+
+pub fn complete_handshake(
+    mut core: ServerCore,
+    index: u64,
+    reply: freemix.ingress.HandshakeReply,
+    now_ms: u64,
+) -> SessionState {
+    if index >= core.sessions.len() {
+        return .Closed
+    }
+    if core.sessions[index].state != .Handshaking {
+        return core.sessions[index].state
+    }
+    let effective = clamp_role(reply.response.granted_role, core.sessions[index].max_role)
+    if !reply.response.protocol.is_current() {
+        let error = freemix.protocol.StructuredError.new(
+            "invalid_authority_reply",
+            "authority handshake reply does not carry the current protocol version",
+            false,
+        )
+        return reject_handshake_at(mut core, index, effective, error, now_ms)
+    }
+    let outcome = reply.response.outcome.clone()
+    match outcome {
+        .Rejected { error } => {
+            return reject_handshake_at(mut core, index, effective, error, now_ms)
+        }
+        .Snapshot { .. } | .Resume { .. } => {
+            match reply.initial.clone() {
+                .Some(initial) => {
+                    if !initial_sync_is_valid(initial, reply.response.clone()) {
+                        let error = freemix.protocol.StructuredError.new(
+                            "invalid_authority_reply",
+                            "authority returned an inconsistent initial sync",
+                            false,
+                        )
+                        return reject_handshake_at(mut core, index, effective, error, now_ms)
+                    }
+                }
+                .None => ()
+            }
+            let response = freemix.protocol.HandshakeResponse {
+                protocol: reply.response.protocol,
+                granted_role: effective,
+                permissions: reply.response.permissions.clone(),
+                capabilities: reply.response.capabilities.clone(),
+                server: reply.response.server.clone(),
+                current_revision: reply.response.current_revision,
+                outcome: reply.response.outcome.clone(),
+            }
+            let status = enqueue_server_message_at(
+                mut core,
+                index,
+                freemix.protocol.ServerMessage.HandshakeResponse(response.clone()),
+                now_ms,
+            )
+            if status is .InvalidMessage {
+                let _ = close_session_at(mut core, index, .AuthorityProtocolError, now_ms)
+                return .Closed
+            }
+            let session_id = core.sessions[index].id
+            let principal_id = core.sessions[index].principal_id
+            core.sessions[index].state = .Active
+            core.sessions[index].role = Option.Some(effective)
+            core.sessions[index].caller = Option.Some(freemix.ingress.CallerContext {
+                principal_id,
+                session_id,
+                role: effective,
+            })
+            core.sessions[index].protocol = Option.Some(freemix.protocol.CURRENT_PROTOCOL_VERSION)
+            core.sessions[index].server = Option.Some(response.server.clone())
+            core.sessions[index].current_revision = response.current_revision
+            core.sessions[index].activated_at_ms = Option.Some(now_ms)
+            core.sessions[index].last_activity_ms = now_ms
+            core.sessions[index].last_heartbeat_ms = now_ms
+            core.sessions[index].last_heartbeat_sent_ms = now_ms
+            core.sessions[index].heartbeat_sequence = 0
+            core.sessions[index].last_acknowledged_sequence = 0
+            core.sessions[index].consecutive_protocol_errors = 0
+            core.sessions[index].close_reason = Option.None
+            core.last_server_identity = Option.Some(response.server.clone())
+            core.last_current_revision = response.current_revision
+            core.metrics.handshakes_total = core.metrics.handshakes_total.saturating_add(1)
+            match reply.initial {
+                .None => ()
+                .Some(.SnapshotData(snapshot)) => {
+                    let _ = enqueue_server_message_at(
+                        mut core,
+                        index,
+                        freemix.protocol.ServerMessage.Snapshot(snapshot.clone()),
+                        now_ms,
+                    )
+                }
+                .Some(.ResumeBatches(batches)) => {
+                    for batch in batches {
+                        if core.sessions[index].state is .Draining {
+                            break
+                        }
+                        let _ = enqueue_server_message_at(
+                            mut core,
+                            index,
+                            freemix.protocol.ServerMessage.DurableEventBatch(batch.clone()),
+                            now_ms,
+                        )
+                    }
+                }
+            }
+            core.sessions[index].state
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command admission (pure before Authority.submit)
+// ---------------------------------------------------------------------------
+
+pub fn rejected_command_result(
+    id: str,
+    code: str,
+    message: str,
+    current_revision: u64,
+    retryable: bool,
+    reason: Option<freemix.protocol.RefusalCode>,
+) -> freemix.protocol.CommandResult {
+    freemix.protocol.CommandResult.Rejected {
+        id: id.clone(),
+        code: code.clone(),
+        message: message.clone(),
+        fields: [],
+        current_revision,
+        retryable,
+        reason,
+    }
+}
+
+pub fn admit_client_command(
+    mut core: ServerCore,
+    index: u64,
+    command: freemix.protocol.CommandMessage,
+    encoded_bytes: u64,
+    now_ms: u64,
+) -> CommandAdmission {
+    if index >= core.sessions.len() {
+        return CommandAdmission.NotActive { state: .Closed }
+    }
+    let state = core.sessions[index].state
+    if !state.accepts_commands() {
+        return CommandAdmission.NotActive { state }
+    }
+    let session_id = core.sessions[index].id
+    let principal_id = core.sessions[index].principal_id
+    let current_revision = core.sessions[index].current_revision
+    match core.sessions[index].protocol {
+        .Some(expected) => {
+            if command.protocol != expected {
+                let result = rejected_command_result(
+                    command.id.clone(),
+                    "protocol_mismatch",
+                    "command protocol does not match the session protocol",
+                    current_revision,
+                    false,
+                    Option.None,
+                )
+                let _ = enqueue_command_result_at(mut core, index, result.clone(), now_ms)
+                return CommandAdmission.Rejected { result }
+            }
+        }
+        .None => ()
+    }
+    if encoded_bytes > core.config.max_line_bytes {
+        let result = rejected_command_result(
+            command.id.clone(),
+            "resource_exhausted",
+            "command exceeds the server line limit",
+            current_revision,
+            true,
+            Option.Some(freemix.protocol.RefusalCode.ResourceExhausted),
+        )
+        let _ = enqueue_command_result_at(mut core, index, result.clone(), now_ms)
+        return CommandAdmission.RateLimited { result }
+    }
+    if command.deadline_exceeded(now_ms) {
+        let result = rejected_command_result(
+            command.id.clone(),
+            "deadline_exceeded",
+            "command deadline has passed",
+            current_revision,
+            false,
+            Option.Some(freemix.protocol.RefusalCode.DeadlineExceeded),
+        )
+        let _ = enqueue_command_result_at(mut core, index, result.clone(), now_ms)
+        return CommandAdmission.Rejected { result }
+    }
+    let now_ns = ns_from_ms(now_ms)
+    match core.sessions[index].command_limiter.check(now_ns) {
+        .Allowed => {
+            core.metrics.commands_admitted_total = core.metrics.commands_admitted_total.saturating_add(1)
+            let role = match core.sessions[index].role {
+                .Some(value) => value,
+                .None => core.sessions[index].max_role,
+            }
+            CommandAdmission.Allowed {
+                caller: freemix.ingress.CallerContext {
+                    principal_id,
+                    session_id,
+                    role,
+                },
+            }
+        }
+        .Denied { retry_after_ns } => {
+            core.metrics.commands_rate_limited_total = core.metrics.commands_rate_limited_total.saturating_add(1)
+            let result = rejected_command_result(
+                command.id.clone(),
+                "resource_exhausted",
+                "inbound command rate limit exceeded; retry after ${retry_after_ns} ns",
+                current_revision,
+                true,
+                Option.Some(freemix.protocol.RefusalCode.ResourceExhausted),
+            )
+            let _ = enqueue_command_result_at(mut core, index, result.clone(), now_ms)
+            CommandAdmission.RateLimited { result }
+        }
+        .ExceedsBurst => {
+            core.metrics.commands_rate_limited_total = core.metrics.commands_rate_limited_total.saturating_add(1)
+            let result = rejected_command_result(
+                command.id.clone(),
+                "resource_exhausted",
+                "command exceeds the rate limit burst",
+                current_revision,
+                true,
+                Option.Some(freemix.protocol.RefusalCode.ResourceExhausted),
+            )
+            let _ = enqueue_command_result_at(mut core, index, result.clone(), now_ms)
+            CommandAdmission.RateLimited { result }
+        }
+    }
+}
+
+/// Records a command result's revision when it advances the session.
+pub fn note_result_revision(
+    mut core: ServerCore,
+    index: u64,
+    result: freemix.protocol.CommandResult,
+) {
+    if index >= core.sessions.len() {
+        return
+    }
+    match result {
+        .Accepted { revision, .. } => {
+            if revision > core.sessions[index].current_revision {
+                core.sessions[index].current_revision = revision
+            }
+            if revision > core.last_current_revision {
+                core.last_current_revision = revision
+            }
+        }
+        .Rejected { current_revision, .. } => {
+            if current_revision > core.sessions[index].current_revision {
+                core.sessions[index].current_revision = current_revision
+            }
+            if current_revision > core.last_current_revision {
+                core.last_current_revision = current_revision
+            }
+        }
+    }
+}
+
+/// Records one heartbeat acknowledgement, validating the server identity
+/// when the session has one.
+pub fn record_heartbeat_ack(
+    mut core: ServerCore,
+    index: u64,
+    ack: freemix.protocol.HeartbeatAcknowledgementMessage,
+    now_ms: u64,
+) -> bool {
+    if index >= core.sessions.len() {
+        return false
+    }
+    if core.sessions[index].state != .Active {
+        return false
+    }
+    match core.sessions[index].server {
+        .Some(identity) => {
+            if ack.server != identity {
+                return false
+            }
+        }
+        .None => ()
+    }
+    core.sessions[index].last_activity_ms = now_ms
+    core.sessions[index].last_heartbeat_ms = now_ms
+    if ack.heartbeat_sequence > core.sessions[index].last_acknowledged_sequence {
+        core.sessions[index].last_acknowledged_sequence = ack.heartbeat_sequence
+    }
+    core.metrics.heartbeats_acknowledged_total = core.metrics.heartbeats_acknowledged_total.saturating_add(1)
+    true
+}
+
+/// Handles a protocol decode error: counts consecutive malformed records,
+/// enqueues a structured `ErrorMessage`, and closes the session once the
+/// configured consecutive-error threshold is reached.
+pub fn handle_protocol_failure(
+    mut core: ServerCore,
+    index: u64,
+    error: freemix.protocol.WireError,
+    now_ms: u64,
+) -> SubmitOutcome {
+    if index >= core.sessions.len() {
+        return SubmitOutcome.UnknownSession
+    }
+    core.metrics.protocol_errors_total = core.metrics.protocol_errors_total.saturating_add(1)
+    core.sessions[index].consecutive_protocol_errors = core.sessions[index].consecutive_protocol_errors.saturating_add(1)
+    let consecutive = core.sessions[index].consecutive_protocol_errors
+    let structured = freemix.protocol.WireError.to_structured(error)
+    let request_id: Option<str> = Option.None
+    let current_revision: Option<u64> = if core.sessions[index].state is .Active {
+        Option.Some(core.sessions[index].current_revision)
+    } else {
+        Option.None
+    }
+    let message = freemix.protocol.ServerMessage.Error(freemix.protocol.ErrorMessage {
+        request_id,
+        current_revision,
+        error: structured,
+    })
+    let _ = enqueue_server_message_at(mut core, index, message, now_ms)
+    let max_errors = core.config.max_consecutive_protocol_errors
+    if consecutive >= max_errors {
+        let _ = drain_session_at(mut core, index, .ProtocolErrors)
+        let state = core.sessions[index].state
+        if state is .Draining && core.sessions[index].outbound.is_empty() {
+            let _ = close_session_at(mut core, index, .ProtocolErrors, now_ms)
+            return SubmitOutcome.ProtocolError { consecutive, closed: true }
+        }
+        return SubmitOutcome.ProtocolError { consecutive, closed: true }
+    }
+    SubmitOutcome.ProtocolError { consecutive, closed: false }
+}

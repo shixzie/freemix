@@ -1,0 +1,212 @@
+namespace freemix.playback
+
+/// Maximum number of names accepted by `ImageFolderListing.from_names`.
+pub const MAX_FOLDER_ENTRIES: u64 = 262_144
+/// Maximum length of one supplied name in bytes.
+pub const MAX_FOLDER_NAME_BYTES: u64 = 1_024
+/// Supported lowercase image extensions.
+pub const IMAGE_EXTENSIONS: [str; 8] = ["jpg", "jpeg", "png", "bmp", "gif", "tif", "tiff", "webp"]
+
+@derive(Eq, Show, std.Json)
+pub enum FolderListingError {
+    TooManyEntries { count: u64, max: u64 }
+    EmptyName { index: u64 }
+    NameTooLong { index: u64, bytes: u64 }
+    InvalidName { index: u64 }
+    DuplicateName { name: str }
+}
+
+priv fn text_len(s: str) -> u64 { s.len }
+
+priv fn text_byte(s: str, i: u64) -> u8 { s.byte(i) }
+
+priv fn text_contains_byte(s: str, needle: u8) -> bool {
+    let i: u64 = 0
+    while i < text_len(s) {
+        if text_byte(s, i) == needle { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn last_dot(s: str) -> Option<u64> {
+    let n = text_len(s)
+    if n == 0 { return .None }
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        if text_byte(s, i) == '.' { return .Some(i) }
+    }
+    .None
+}
+
+pub fn is_supported_image(name: str) -> bool {
+    let dot = match last_dot(name) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    if dot == 0 { return false }
+    let ext: str = name[dot + 1..text_len(name)]
+    for supported in IMAGE_EXTENSIONS {
+        if std.text.eq_ignore_ascii_case(ext, supported) { return true }
+    }
+    false
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn run_end(s: str, start: u64) -> u64 {
+    let digit = is_digit_byte(text_byte(s, start))
+    let i: u64 = start
+    let n = text_len(s)
+    while i < n {
+        if is_digit_byte(text_byte(s, i)) != digit { break }
+        i += 1
+    }
+    i
+}
+
+priv fn digit_run_cmp(a: str, a_start: u64, a_end: u64, b: str, b_start: u64, b_end: u64) -> Ordering {
+    let az = a_start
+    while az < a_end && text_byte(a, az) == '0' { az += 1 }
+    let bz = b_start
+    while bz < b_end && text_byte(b, bz) == '0' { bz += 1 }
+    let alen = a_end - az
+    let blen = b_end - bz
+    if alen != blen {
+        return std.Ord.cmp(alen, blen)
+    }
+    let k: u64 = 0
+    while k < alen {
+        let ac = text_byte(a, az + k)
+        let bc = text_byte(b, bz + k)
+        if ac != bc { return std.Ord.cmp(ac, bc) }
+        k += 1
+    }
+    .Equal
+}
+
+priv fn text_run_cmp(a: str, a_start: u64, a_end: u64, b: str, b_start: u64, b_end: u64) -> Ordering {
+    let alen = a_end - a_start
+    let blen = b_end - b_start
+    let common = std.num.min<u64>(alen, blen)
+    let k: u64 = 0
+    while k < common {
+        let ac = ascii_lower_byte(text_byte(a, a_start + k))
+        let bc = ascii_lower_byte(text_byte(b, b_start + k))
+        if ac != bc { return std.Ord.cmp(ac, bc) }
+        k += 1
+    }
+    std.Ord.cmp(alen, blen)
+}
+
+/// Deterministic total natural order.
+///
+/// Names are split into digit and non-digit runs. Digit runs compare by
+/// numeric value (leading zeros ignored), non-digit runs by ASCII-case-insensitive
+/// characters, and a digit run sorts before a non-digit run. Ties are broken
+/// by fewer leading zeros (shorter digit run), then by plain byte order.
+pub fn natural_cmp(a: str, b: str) -> Ordering {
+    let ai: u64 = 0
+    let bi: u64 = 0
+    let alen = text_len(a)
+    let blen = text_len(b)
+    let mut_tiebreak: Ordering = .Equal
+    while ai < alen || bi < blen {
+        if ai >= alen { return .Less }
+        if bi >= blen { return .Greater }
+        let a_end = run_end(a, ai)
+        let b_end = run_end(b, bi)
+        let a_digit = is_digit_byte(text_byte(a, ai))
+        let b_digit = is_digit_byte(text_byte(b, bi))
+        let ordering = if a_digit && b_digit {
+            if mut_tiebreak == .Equal {
+                mut_tiebreak = std.Ord.cmp(a_end - ai, b_end - bi)
+            }
+            digit_run_cmp(a, ai, a_end, b, bi, b_end)
+        } else if a_digit {
+            return .Less
+        } else if b_digit {
+            return .Greater
+        } else {
+            text_run_cmp(a, ai, a_end, b, bi, b_end)
+        }
+        if ordering != .Equal { return ordering }
+        ai = a_end
+        bi = b_end
+    }
+    if mut_tiebreak != .Equal { mut_tiebreak } else { std.Ord.cmp(a, b) }
+}
+
+pub fn natural_less(a: str, b: str) -> bool {
+    natural_cmp(a, b) == .Less
+}
+
+/// Filtered, naturally sorted image names from one folder.
+pub struct ImageFolderListing {
+    images: Vec<str>,
+    skipped: u64,
+}
+
+pub fn ImageFolderListing.from_names(names: Vec<str>) -> ImageFolderListing fails { FolderListingError } {
+    if names.len() > MAX_FOLDER_ENTRIES {
+        fail FolderListingError.TooManyEntries { count: names.len(), max: MAX_FOLDER_ENTRIES }
+    }
+    let seen: Vec<str> = []
+    let images: Vec<str> = []
+    let skipped: u64 = 0
+    let index: u64 = 0
+    for name in names {
+        let nlen = text_len(name)
+        if nlen == 0 {
+            fail FolderListingError.EmptyName { index }
+        }
+        if nlen > MAX_FOLDER_NAME_BYTES {
+            fail FolderListingError.NameTooLong { index, bytes: nlen }
+        }
+        if text_contains_byte(name, '/') || text_contains_byte(name, '\\') || text_contains_byte(name, 0) {
+            fail FolderListingError.InvalidName { index }
+        }
+        for previous in seen {
+            if previous == name {
+                fail FolderListingError.DuplicateName { name: name.clone() }
+            }
+        }
+        seen.push(name.clone())
+        if is_supported_image(name) {
+            images.push(name.clone())
+        } else {
+            skipped += 1
+        }
+        index += 1
+    }
+    let sorted = images
+    sorted.sort_by(|a: str, b: str| -> Ordering { natural_cmp(a, b) })
+    ImageFolderListing { images: sorted, skipped }
+}
+
+pub fn ImageFolderListing.images(listing: ImageFolderListing) -> Vec<str> {
+    listing.images.clone()
+}
+
+pub fn ImageFolderListing.into_images(move listing: ImageFolderListing) -> Vec<str> {
+    listing.images
+}
+
+pub fn ImageFolderListing.skipped(listing: ImageFolderListing) -> u64 {
+    listing.skipped
+}
+
+pub fn ImageFolderListing.len(listing: ImageFolderListing) -> u64 {
+    listing.images.len()
+}
+
+pub fn ImageFolderListing.is_empty(listing: ImageFolderListing) -> bool {
+    listing.images.len() == 0
+}

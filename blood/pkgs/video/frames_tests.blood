@@ -1,0 +1,262 @@
+namespace freemix.video
+
+priv fn colour_frame(v: u8) -> FrameBuffer fails { VideoError } {
+    FrameBuffer.from_packed(1, 1, move [v, 0, 0, 255].to_vec())?
+}
+
+priv fn expect_frame(opt: Option<FrameBuffer>) -> FrameBuffer fails { VideoError } {
+    match opt {
+        .Some(frame) => frame.clone(),
+        .None => fail VideoError.LayoutOverflow,
+    }
+}
+
+priv fn expect_output(opt: Option<FreezeOutputFrame>) -> FreezeOutputFrame fails { VideoError } {
+    match opt {
+        .Some(frame) => frame.clone(),
+        .None => fail VideoError.LayoutOverflow,
+    }
+}
+
+test "bars patterns and nominal levels" {
+    let spec = TestSignalSpec { pattern: .Bars75, colorimetry: .Bt709 }
+    let frame = render_test_signal_rgba8(spec, 8, 2)?
+    assert frame.width == 8 && frame.height == 2
+    assert frame.pixel(0, 0) == .Some(Rgba8.new(191, 191, 191, 255))
+    assert frame.pixel(1, 0) == .Some(Rgba8.new(191, 191, 0, 255))
+    assert frame.pixel(2, 0) == .Some(Rgba8.new(0, 191, 191, 255))
+    assert frame.pixel(3, 0) == .Some(Rgba8.new(0, 191, 0, 255))
+    assert frame.pixel(4, 0) == .Some(Rgba8.new(191, 0, 191, 255))
+    assert frame.pixel(5, 0) == .Some(Rgba8.new(191, 0, 0, 255))
+    assert frame.pixel(6, 0) == .Some(Rgba8.new(0, 0, 191, 255))
+    assert frame.pixel(7, 1) == .Some(Rgba8.new(0, 0, 0, 255))
+    let full = render_test_signal_rgba8(TestSignalSpec { pattern: .Bars100, colorimetry: .Bt709 }, 8, 1)?
+    assert full.pixel(0, 0) == .Some(Rgba8.new(255, 255, 255, 255))
+    assert full.pixel(1, 0) == .Some(Rgba8.new(255, 255, 0, 255))
+    let ebu = render_test_signal_rgba8(TestSignalSpec { pattern: .Ebu100_75, colorimetry: .Bt709 }, 8, 1)?
+    assert ebu.pixel(0, 0) == .Some(Rgba8.new(255, 255, 255, 255))
+    assert ebu.pixel(1, 0) == .Some(Rgba8.new(191, 191, 0, 255))
+    let level = test_signal_level(.Bars75, 8, 2, 0, 0) ?? NominalRgb.percent(0, 0, 0)
+    assert level.components() == (75, 75, 75, 100)
+    assert test_signal_level(.Bars75, 8, 2, 8, 0) is .None
+    assert test_signal_level(.Bars75, 0, 2, 0, 0) is .None
+}
+
+test "pluge ramp geometry and levels" {
+    let ramp = render_test_signal_rgba8(TestSignalSpec { pattern: .BarsPlugeRamp, colorimetry: .Bt709 }, 9, 12)?
+    assert ramp.pixel(0, 0) == .Some(Rgba8.new(191, 191, 191, 255))
+    let top_bars = test_signal_level(.BarsPlugeRamp, 9, 12, 0, 0) ?? NominalRgb.percent(0, 0, 0)
+    assert top_bars.components() == (75, 75, 75, 100)
+    // row 8 is the grey ramp x/(w-1): x=4 gives 4/8 = 50%.
+    let grey = test_signal_level(.BarsPlugeRamp, 9, 12, 4, 8) ?? NominalRgb.percent(0, 0, 0)
+    assert grey.components() == (4, 4, 4, 8)
+    assert ramp.pixel(4, 8) == .Some(Rgba8.new(128, 128, 128, 255))
+    // bottom row is nine PLUGE columns [0,100,0,-2,0,2,0,4,0].
+    let hundred = test_signal_level(.BarsPlugeRamp, 9, 12, 1, 9) ?? NominalRgb.percent(0, 0, 0)
+    assert hundred.components() == (100, 100, 100, 100)
+    let sub_black = test_signal_level(.BarsPlugeRamp, 9, 12, 3, 9) ?? NominalRgb.percent(0, 0, 0)
+    assert sub_black.components() == (-2, -2, -2, 100)
+    assert ramp.pixel(3, 9) == .Some(Rgba8.new(0, 0, 0, 255))
+    assert ramp.pixel(1, 9) == .Some(Rgba8.new(255, 255, 255, 255))
+    assert ramp.pixel(5, 9) == .Some(Rgba8.new(5, 5, 5, 255))
+    assert ramp.pixel(7, 9) == .Some(Rgba8.new(10, 10, 10, 255))
+    let one_wide = render_test_signal_rgba8(TestSignalSpec { pattern: .BarsPlugeRamp, colorimetry: .Bt709 }, 1, 4)?
+    assert one_wide.pixel(0, 2) == .Some(Rgba8.new(0, 0, 0, 255))
+}
+
+test "ycbcr quantization and planar render" {
+    let white = quantize_ycbcr(NominalRgb.percent(100, 100, 100), .Bt709, .Eight)
+    assert white.y == 235 && white.cb == 128 && white.cr == 128
+    let white10 = quantize_ycbcr(NominalRgb.percent(100, 100, 100), .Bt709, .Ten)
+    assert white10.y == 940 && white10.cb == 512 && white10.cr == 512
+    let red = quantize_ycbcr(NominalRgb.percent(100, 0, 0), .Bt709, .Eight)
+    assert red.y == 63 && red.cb == 102 && red.cr == 240
+    let red601 = quantize_ycbcr(NominalRgb.percent(100, 0, 0), .Bt601, .Eight)
+    assert red601.y == 81 && red601.cb == 90 && red601.cr == 240
+    let spec = TestSignalSpec { pattern: .Bars75, colorimetry: .Bt709 }
+    let planes = render_test_signal_ycbcr444(spec, 8, 2, .Eight)?
+    assert planes.width == 8 && planes.height == 2 && planes.y.len() == 16
+    let sample = planes.sample(0, 0) ?? YcbcrCode.new(0, 0, 0)
+    assert sample.y == 180 && sample.cb == 128 && sample.cr == 128
+    assert planes.sample(8, 0) is .None
+    assert planes.metadata.matrix == freemix.types.MatrixCoefficients.Bt709
+    let rgb_meta = BarsColorimetry.Bt709.rgb_metadata()
+    assert rgb_meta.range == freemix.types.SignalRange.Full
+    let six01 = BarsColorimetry.Bt601.ycbcr_metadata()
+    assert six01.matrix == freemix.types.MatrixCoefficients.Bt470Bg
+    let empty_err = try { render_test_signal_ycbcr444(spec, 0, 2, .Eight)?; false } catch { _ => true }
+    assert empty_err
+}
+
+test "grayscale ramp and motion patterns are deterministic" {
+    let ramp = render_test_pattern(.GrayscaleRamp, 5, 2, 0)?
+    assert ramp.pixel(0, 0) == .Some(Rgba8.new(0, 0, 0, 255))
+    assert ramp.pixel(1, 0) == .Some(Rgba8.new(63, 63, 63, 255))
+    assert ramp.pixel(2, 1) == .Some(Rgba8.new(127, 127, 127, 255))
+    assert ramp.pixel(3, 1) == .Some(Rgba8.new(191, 191, 191, 255))
+    assert ramp.pixel(4, 1) == .Some(Rgba8.new(255, 255, 255, 255))
+    let one = render_test_pattern(.GrayscaleRamp, 1, 1, 0)?
+    assert one.pixel(0, 0) == .Some(Rgba8.new(0, 0, 0, 255))
+
+    let box0 = render_test_pattern(.MovingBox, 16, 16, 0)?
+    let box0b = render_test_pattern(.MovingBox, 16, 16, 0)?
+    assert box0 == box0b
+    assert box0.pixel(0, 0) == .Some(Rgba8.new(255, 80, 20, 255))
+    assert box0.pixel(2, 0) == .Some(Rgba8.new(24, 24, 32, 255))
+    let box4 = render_test_pattern(.MovingBox, 16, 16, 4)?
+    assert box4.pixel(12, 12) == .Some(Rgba8.new(255, 80, 20, 255))
+    assert box4 != box0
+
+    let clock0 = render_test_pattern(.Clock, 33, 33, 0)?
+    let clock0b = render_test_pattern(.Clock, 33, 33, 0)?
+    assert clock0 == clock0b
+    assert clock0.pixel(0, 0) == .Some(Rgba8.new(16, 16, 20, 255))
+    let clock15 = render_test_pattern(.Clock, 33, 33, 15)?
+    assert clock15 != clock0
+    let tiny = render_test_pattern(.Clock, 1, 1, 0)?
+    assert tiny.pixel(0, 0) is .Some(_)
+}
+
+test "static generator counts renders only on specification change" {
+    let gen = StaticGenerator.new()
+    let spec = TestSignalSpec { pattern: .Bars75, colorimetry: .Bt709 }
+    let first = StaticGenerator.frame(mut gen, spec, 4, 2)?
+    assert gen.renders == 1
+    let second = StaticGenerator.frame(mut gen, spec, 4, 2)?
+    assert gen.renders == 1 && second == first
+    let changed = StaticGenerator.frame(mut gen, TestSignalSpec { pattern: .Bars100, colorimetry: .Bt709 }, 4, 2)?
+    assert gen.renders == 2 && changed != first
+    let resized = StaticGenerator.frame(mut gen, TestSignalSpec { pattern: .Bars100, colorimetry: .Bt709 }, 5, 2)?
+    assert gen.renders == 3 && resized.width == 5
+}
+
+test "delay line fills, delays and preserves order" {
+    let line = FrameDelayLine.new(2)?
+    assert line.is_filling() && line.buffered() == 0
+    assert FrameDelayLine.tick(mut line, move colour_frame(10)?) is .None
+    assert line.buffered() == 1 && line.is_filling()
+    assert FrameDelayLine.tick(mut line, move colour_frame(11)?) is .None
+    assert line.buffered() == 2 && !line.is_filling()
+    let first = expect_frame(FrameDelayLine.tick(mut line, move colour_frame(12)?))?
+    assert first.pixel(0, 0) == .Some(Rgba8.new(10, 0, 0, 255))
+    let second = expect_frame(FrameDelayLine.tick(mut line, move colour_frame(13)?))?
+    assert second.pixel(0, 0) == .Some(Rgba8.new(11, 0, 0, 255))
+    FrameDelayLine.reset(mut line)
+    assert line.buffered() == 0 && line.is_filling()
+    let passthrough = FrameDelayLine.new(0)?
+    let direct = expect_frame(FrameDelayLine.tick(mut passthrough, move colour_frame(77)?))?
+    assert direct.pixel(0, 0) == .Some(Rgba8.new(77, 0, 0, 255))
+    assert passthrough.is_filling() == false
+}
+
+test "delay line resizing keeps newest buffered frames" {
+    let line = FrameDelayLine.new(2)?
+    let _ = FrameDelayLine.tick(mut line, move colour_frame(10)?)
+    let _ = FrameDelayLine.tick(mut line, move colour_frame(11)?)
+    FrameDelayLine.set_delay(mut line, 3)?
+    assert line.delay_frames() == 3 && line.buffered() == 2 && line.is_filling()
+    assert FrameDelayLine.tick(mut line, move colour_frame(12)?) is .None
+    let oldest = expect_frame(FrameDelayLine.tick(mut line, move colour_frame(13)?))?
+    assert oldest.pixel(0, 0) == .Some(Rgba8.new(10, 0, 0, 255))
+    FrameDelayLine.set_delay(mut line, 1)?
+    assert line.delay_frames() == 1 && line.buffered() == 1
+    let only = expect_frame(FrameDelayLine.tick(mut line, move colour_frame(14)?))?
+    assert only.pixel(0, 0) == .Some(Rgba8.new(13, 0, 0, 255))
+    let too_large = try { FrameDelayLine.new(MAX_DELAY_FRAMES + 1)?; false } catch { _ => true }
+    assert too_large
+    let bad_resize = try { FrameDelayLine.set_delay(mut line, MAX_DELAY_FRAMES + 1)?; false } catch { _ => true }
+    assert bad_resize
+}
+
+test "freeze latch snapshots and clears" {
+    let latch = FreezeFrame.new()
+    assert !latch.is_frozen()
+    let live = FreezeFrame.process(mut latch, move colour_frame(10)?)
+    assert live.pixel(0, 0) == .Some(Rgba8.new(10, 0, 0, 255))
+    FreezeFrame.freeze(mut latch, move colour_frame(20)?)
+    assert latch.is_frozen()
+    let held = FreezeFrame.process(mut latch, move colour_frame(30)?)
+    assert held.pixel(0, 0) == .Some(Rgba8.new(20, 0, 0, 255))
+    let snap = FreezeFrame.snapshot(latch) ?? colour_frame(0)?
+    assert snap.pixel(0, 0) == .Some(Rgba8.new(20, 0, 0, 255))
+    FreezeFrame.freeze(mut latch, move colour_frame(25)?)
+    let held2 = FreezeFrame.process(mut latch, move colour_frame(31)?)
+    assert held2.pixel(0, 0) == .Some(Rgba8.new(25, 0, 0, 255))
+    FreezeFrame.clear(mut latch)
+    assert !latch.is_frozen() && FreezeFrame.snapshot(latch) is .None
+    let resumed = FreezeFrame.process(mut latch, move colour_frame(40)?)
+    assert resumed.pixel(0, 0) == .Some(Rgba8.new(40, 0, 0, 255))
+}
+
+test "freeze controller latches, drops and resumes with monotonic pts" {
+    let controller = FreezeController.new(40_000_000)?
+    assert controller.state() == FreezeState.Live
+    FreezeController.push_source(mut controller, move FreezeSourceFrame.new(0, 0, move colour_frame(1)?))?
+    let out0 = expect_output(FreezeController.emit(mut controller)?)?
+    assert out0.origin == .Live && out0.pts_ns == 0 && out0.source_index == 0
+    assert controller.last_output_pts() == .Some(0)
+    FreezeController.push_source(mut controller, move FreezeSourceFrame.new(1, 40_000_000, move colour_frame(2)?))?
+    FreezeController.request_freeze(mut controller, 2)?
+    assert controller.state() is .FreezePending { .. }
+    FreezeController.push_source(mut controller, move FreezeSourceFrame.new(2, 80_000_000, move colour_frame(3)?))?
+    assert controller.state() is .Frozen { .. }
+    let frozen0 = expect_output(FreezeController.emit(mut controller)?)?
+    assert frozen0.origin == .Frozen && frozen0.pts_ns == 80_000_000 && frozen0.source_index == 2
+    assert frozen0.payload.pixel(0, 0) == .Some(Rgba8.new(3, 0, 0, 255))
+    FreezeController.push_source(mut controller, move FreezeSourceFrame.new(3, 120_000_000, move colour_frame(4)?))?
+    FreezeController.push_source(mut controller, move FreezeSourceFrame.new(4, 160_000_000, move colour_frame(5)?))?
+    assert controller.dropped_source_frames() == 2
+    let frozen1 = expect_output(FreezeController.emit(mut controller)?)?
+    assert frozen1.origin == .Frozen && frozen1.pts_ns == 120_000_000 && frozen1.source_index == 2
+    FreezeController.resume(mut controller)?
+    assert controller.state() == FreezeState.Live
+    let live1 = expect_output(FreezeController.emit(mut controller)?)?
+    assert live1.origin == .Live && live1.source_index == 4 && live1.pts_ns == 160_000_000
+    assert live1.payload.pixel(0, 0) == .Some(Rgba8.new(5, 0, 0, 255))
+    assert FreezeController.emit(mut controller)? is .None
+}
+
+test "freeze controller errors leave state unchanged" {
+    let controller = FreezeController.new(40_000_000)?
+    let cancel_err = try { FreezeController.cancel_freeze(mut controller)?; false } catch { _ => true }
+    assert cancel_err
+    let resume_err = try { FreezeController.resume(mut controller)?; false } catch { _ => true }
+    assert resume_err
+    FreezeController.push_source(mut controller, move FreezeSourceFrame.new(0, 0, move colour_frame(1)?))?
+    let dup_index = try { FreezeController.push_source(mut controller, move FreezeSourceFrame.new(0, 10, move colour_frame(2)?))?; false } catch { _ => true }
+    assert dup_index
+    let bad_pts = try { FreezeController.push_source(mut controller, move FreezeSourceFrame.new(1, 0, move colour_frame(2)?))?; false } catch { _ => true }
+    assert bad_pts
+    let boundary = try { FreezeController.request_freeze(mut controller, 0)?; false } catch { _ => true }
+    assert boundary
+    FreezeController.request_freeze(mut controller, 1)?
+    let pending = try { FreezeController.request_freeze(mut controller, 2)?; false } catch { _ => true }
+    assert pending
+    FreezeController.cancel_freeze(mut controller)?
+    FreezeController.push_source(mut controller, move FreezeSourceFrame.new(1, 40_000_000, move colour_frame(2)?))?
+    let _ = FreezeController.emit(mut controller)?
+    FreezeController.request_freeze(mut controller, 2)?
+    FreezeController.push_source(mut controller, move FreezeSourceFrame.new(2, 80_000_000, move colour_frame(3)?))?
+    let frozen_again = try { FreezeController.request_freeze(mut controller, 3)?; false } catch { _ => true }
+    assert frozen_again
+    let bad_duration = try { FreezeController.new(0)?; false } catch { _ => true }
+    assert bad_duration
+}
+
+test "freeze controller live pts never regress or bunch" {
+    let controller = FreezeController.new(33_000_000)?
+    let last_pts: i64 = -1
+    let pts: [i64; 8] = [0, 30_000_000, 70_000_000, 100_000_000, 150_000_000, 180_000_000, 220_000_000, 260_000_000]
+    let i: u64 = 0
+    while i < 8 {
+        FreezeController.push_source(mut controller, move FreezeSourceFrame.new(i, pts[i], move colour_frame(i.to_u8())?))?
+        if FreezeController.emit(mut controller)? is .Some(out) {
+            if last_pts >= 0 {
+                assert out.pts_ns >= last_pts + 33_000_000
+            }
+            last_pts = out.pts_ns
+        }
+        i += 1
+    }
+    assert last_pts > 0
+}

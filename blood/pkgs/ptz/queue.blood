@@ -1,0 +1,508 @@
+namespace freemix.ptz
+
+// Coalescing intent queue for high-rate joystick/mouse input, and the
+// bounded VISCA-over-IP command queue with sequence-matched acknowledgements,
+// bounded retransmission, and bounded sequence-number recovery.
+
+/// A camera-targeted intent waiting for an adapter.
+@derive(Eq, Show)
+pub struct QueuedIntent {
+    pub camera_id: CameraId,
+    pub intent: PtzIntent,
+}
+
+pub fn QueuedIntent.new(camera_id: CameraId, intent: PtzIntent) -> QueuedIntent {
+    QueuedIntent { camera_id: camera_id.clone(), intent: intent.clone() }
+}
+
+priv fn same_continuous_key(a: QueuedIntent, b: QueuedIntent) -> bool {
+    if a.camera_id.value != b.camera_id.value {
+        return false
+    }
+    match a.intent.clone() {
+        .MoveContinuous(ma) => match b.intent.clone() {
+            .MoveContinuous(mb) => ma.source == mb.source
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Result of adding an intent to a coalescing queue.
+@derive(Copy, Eq, Show)
+pub enum PushOutcome {
+    Enqueued
+    Coalesced
+    /// An older continuous move was discarded for fresher input.
+    ReplacedContinuous
+    /// All queue slots held discrete commands, so continuous input was dropped.
+    DroppedContinuous
+}
+
+/// Error returned when a discrete intent cannot be retained.
+@derive(Copy, Eq, Show)
+pub enum QueueError {
+    ZeroCapacity
+    FullOfDiscreteIntents
+}
+
+/// Bounded queue optimized for high-rate joystick and mouse movement.
+///
+/// Adjacent continuous moves from the same camera and source coalesce. When
+/// full, the oldest continuous move may be evicted, but accepted discrete
+/// preset, stop, and home commands are never evicted or reordered.
+@derive(Eq, Show)
+pub struct CoalescingQueue {
+    priv capacity: u64,
+    priv items: Vec<QueuedIntent>,
+}
+
+pub fn CoalescingQueue.new(capacity: u64) -> CoalescingQueue fails { QueueError } {
+    if capacity == 0 { fail QueueError.ZeroCapacity }
+    CoalescingQueue { capacity, items: Vec.new() }
+}
+
+pub fn CoalescingQueue.capacity(queue: CoalescingQueue) -> u64 {
+    queue.capacity
+}
+
+pub fn CoalescingQueue.len(queue: CoalescingQueue) -> u64 {
+    queue.items.len()
+}
+
+pub fn CoalescingQueue.is_empty(queue: CoalescingQueue) -> bool {
+    queue.items.is_empty()
+}
+
+pub fn CoalescingQueue.items(queue: CoalescingQueue) -> Vec<QueuedIntent> {
+    queue.items.clone()
+}
+
+pub fn CoalescingQueue.push(
+    mut queue: CoalescingQueue,
+    queued: QueuedIntent,
+) -> PushOutcome fails { QueueError } {
+    let len = queue.items.len()
+    if len > 0 {
+        let last_index = len - 1
+        let last = queue.items[last_index].clone()
+        if same_continuous_key(last, queued) {
+            queue.items[last_index] = queued.clone()
+            return PushOutcome.Coalesced
+        }
+    }
+    if len < queue.capacity {
+        queue.items.push(queued.clone())
+        return PushOutcome.Enqueued
+    }
+    let continuous_index: Option<u64> = .None
+    let i: u64 = 0
+    while i < queue.items.len() {
+        if queue.items[i].intent.is_continuous() {
+            continuous_index = .Some(i)
+            break
+        }
+        i += 1
+    }
+    match continuous_index {
+        .Some(index) => {
+            let _ = std.Vec.try_remove(mut queue.items, index)
+            queue.items.push(queued.clone())
+            PushOutcome.ReplacedContinuous
+        }
+        .None => {
+            if queued.intent.is_continuous() {
+                PushOutcome.DroppedContinuous
+            } else {
+                fail QueueError.FullOfDiscreteIntents
+            }
+        }
+    }
+}
+
+pub fn CoalescingQueue.pop(mut queue: CoalescingQueue) -> Option<QueuedIntent> {
+    std.Vec.try_remove(mut queue.items, 0)
+}
+
+/// Why the wire queue refused its configuration or a payload.
+@derive(Copy, Eq, Show)
+pub enum ViscaQueueError {
+    ZeroCapacity
+    ZeroAttempts
+    Full { capacity: u64 }
+    InvalidPayload(u64)
+}
+
+/// One framed VISCA payload waiting to be sent.
+@derive(Eq, Show)
+pub struct QueuedWire {
+    pub payload_type: ViscaIpPayloadType,
+    pub payload: Vec<u8>,
+}
+
+/// The single command currently awaiting a camera reply.
+@derive(Eq, Show)
+pub struct InFlightCommand {
+    pub payload_type: ViscaIpPayloadType,
+    pub payload: Vec<u8>,
+    pub sequence: u32,
+    pub attempts: u32,
+    pub resets: u32,
+}
+
+/// Why a command exhausted its retries or was rejected by the camera.
+@derive(Copy, Eq, Show)
+pub enum FailedReason {
+    Timeout
+    DeviceError(ViscaErrorCode)
+    SequenceUnresolved
+    MessageType
+}
+
+/// A command reported permanently failed; it is no longer in flight.
+@derive(Eq, Show)
+pub struct FailedCommand {
+    pub payload_type: ViscaIpPayloadType,
+    pub payload: Vec<u8>,
+    pub sequence: u32,
+    pub attempts: u32,
+    pub reason: FailedReason,
+}
+
+/// Result of feeding a timeout to the wire queue.
+@derive(Eq, Show)
+pub enum TimeoutOutcome {
+    Idle
+    Retransmit { packet: ViscaIpPacket, attempts: u32 }
+    Failed { sequence: u32, attempts: u32 }
+}
+
+/// Result of feeding one received datagram to the wire queue.
+@derive(Eq, Show)
+pub enum ReplyOutcome {
+    Idle
+    Unmatched { expected: Option<u32>, got: u32 }
+    Malformed { sequence: u32 }
+    Ack { sequence: u32, socket: u8 }
+    Completed { sequence: u32, data: Vec<u8> }
+    DeviceError { sequence: u32, code: ViscaErrorCode }
+    UnexpectedReply { sequence: u32 }
+    SequenceReset { old_sequence: u32, new_sequence: u32, reset_packet: ViscaIpPacket, packet: ViscaIpPacket }
+    SequenceUnresolved { sequence: u32 }
+    MessageTypeError { sequence: u32 }
+}
+
+/// Counters an operator or camera status can show.
+@derive(Copy, Eq, Show)
+pub struct ViscaQueueCounters {
+    pub sent: u64
+    pub retransmitted: u64
+    pub completed: u64
+    pub unmatched: u64
+    pub malformed: u64
+    pub timeouts: u64
+    pub sequence_resets: u64
+}
+
+/// Bounded per-camera VISCA-over-IP command queue.
+///
+/// Pending commands plus the one in-flight command never exceed `capacity`.
+/// Only the oldest command is ever in flight, and only a reply carrying its
+/// exact sequence number can acknowledge, complete, or reject it. Retries reuse
+/// the same datagram; after `max_attempts` timeouts the command is reported
+/// failed and the in-flight slot is freed rather than staying stuck forever.
+@derive(Eq, Show)
+pub struct ViscaCommandQueue {
+    priv capacity: u64,
+    priv max_attempts: u32,
+    priv max_sequence_resets: u32,
+    priv sequencer: ViscaIpSequencer,
+    priv pending: Vec<QueuedWire>,
+    priv in_flight: Option<InFlightCommand>,
+    priv failed: Vec<FailedCommand>,
+    priv sent: u64,
+    priv retransmitted: u64,
+    priv completed: u64,
+    priv unmatched: u64,
+    priv malformed: u64,
+    priv timeouts: u64,
+    priv sequence_resets: u64,
+}
+
+pub fn ViscaCommandQueue.new(
+    capacity: u64,
+    max_attempts: u32,
+    max_sequence_resets: u32,
+) -> ViscaCommandQueue fails { ViscaQueueError } {
+    if capacity == 0 { fail ViscaQueueError.ZeroCapacity }
+    if max_attempts == 0 { fail ViscaQueueError.ZeroAttempts }
+    ViscaCommandQueue {
+        capacity,
+        max_attempts,
+        max_sequence_resets,
+        sequencer: ViscaIpSequencer.new(),
+        pending: Vec.new(),
+        in_flight: .None,
+        failed: Vec.new(),
+        sent: 0,
+        retransmitted: 0,
+        completed: 0,
+        unmatched: 0,
+        malformed: 0,
+        timeouts: 0,
+        sequence_resets: 0,
+    }
+}
+
+pub fn ViscaCommandQueue.capacity(queue: ViscaCommandQueue) -> u64 {
+    queue.capacity
+}
+
+pub fn ViscaCommandQueue.max_attempts(queue: ViscaCommandQueue) -> u32 {
+    queue.max_attempts
+}
+
+pub fn ViscaCommandQueue.max_sequence_resets(queue: ViscaCommandQueue) -> u32 {
+    queue.max_sequence_resets
+}
+
+pub fn ViscaCommandQueue.pending_len(queue: ViscaCommandQueue) -> u64 {
+    queue.pending.len()
+}
+
+pub fn ViscaCommandQueue.active_len(queue: ViscaCommandQueue) -> u64 {
+    let in_flight: u64 = if queue.in_flight is .Some(_) { 1 } else { 0 }
+    queue.pending.len() + in_flight
+}
+
+pub fn ViscaCommandQueue.in_flight_sequence(queue: ViscaCommandQueue) -> Option<u32> {
+    match queue.in_flight {
+        .None => .None
+        .Some(command) => .Some(command.sequence)
+    }
+}
+
+pub fn ViscaCommandQueue.in_flight_attempts(queue: ViscaCommandQueue) -> Option<u32> {
+    match queue.in_flight {
+        .None => .None
+        .Some(command) => .Some(command.attempts)
+    }
+}
+
+pub fn ViscaCommandQueue.in_flight_command(queue: ViscaCommandQueue) -> Option<InFlightCommand> {
+    queue.in_flight.clone()
+}
+
+pub fn ViscaCommandQueue.in_flight_packet(queue: ViscaCommandQueue) -> Option<ViscaIpPacket> {
+    match queue.in_flight.clone() {
+        .None => .None
+        .Some(command) => .Some(ViscaIpPacket {
+            payload_type: command.payload_type,
+            sequence: command.sequence,
+            payload: command.payload,
+        })
+    }
+}
+
+pub fn ViscaCommandQueue.failed(queue: ViscaCommandQueue) -> Vec<FailedCommand> {
+    queue.failed.clone()
+}
+
+pub fn ViscaCommandQueue.failed_count(queue: ViscaCommandQueue) -> u64 {
+    queue.failed.len()
+}
+
+pub fn ViscaCommandQueue.counters(queue: ViscaCommandQueue) -> ViscaQueueCounters {
+    ViscaQueueCounters {
+        sent: queue.sent,
+        retransmitted: queue.retransmitted,
+        completed: queue.completed,
+        unmatched: queue.unmatched,
+        malformed: queue.malformed,
+        timeouts: queue.timeouts,
+        sequence_resets: queue.sequence_resets,
+    }
+}
+
+/// Adds one payload to the bounded queue.
+pub fn ViscaCommandQueue.enqueue(
+    mut queue: ViscaCommandQueue,
+    payload_type: ViscaIpPayloadType,
+    payload: [u8],
+) -> () fails { ViscaQueueError } {
+    let len = payload.len()
+    if len == 0 || len > VISCA_MAX_MESSAGE_LEN {
+        fail ViscaQueueError.InvalidPayload(len)
+    }
+    let occupied: u64 = queue.active_len()
+    if occupied >= queue.capacity {
+        fail ViscaQueueError.Full { capacity: queue.capacity }
+    }
+    let copy: Vec<u8> = Vec.new()
+    for byte in payload { copy.push(byte) }
+    queue.pending.push(QueuedWire { payload_type, payload: copy })
+}
+
+/// Moves the oldest pending payload into the single in-flight slot and returns
+/// the datagram to send. Returns None when a command is already in flight or
+/// nothing is pending.
+pub fn ViscaCommandQueue.schedule(mut queue: ViscaCommandQueue) -> Option<ViscaIpPacket> {
+    if queue.in_flight is .Some(_) {
+        return .None
+    }
+    let next = std.Vec.try_remove(mut queue.pending, 0)
+    match next {
+        .None => .None
+        .Some(queued) => {
+            let packet = queue.sequencer.wrap(queued.payload_type, queued.payload.clone())
+            queue.in_flight = .Some(InFlightCommand {
+                payload_type: queued.payload_type,
+                payload: queued.payload,
+                sequence: packet.sequence,
+                attempts: 1,
+                resets: 0,
+            })
+            queue.sent += 1
+            .Some(packet)
+        }
+    }
+}
+
+/// Records a read timeout. Retransmits the same packet while attempts remain,
+/// otherwise reports the command failed and frees the in-flight slot.
+pub fn ViscaCommandQueue.on_timeout(mut queue: ViscaCommandQueue) -> TimeoutOutcome {
+    match queue.in_flight.clone() {
+        .None => TimeoutOutcome.Idle
+        .Some(command) => {
+            queue.timeouts += 1
+            if command.attempts < queue.max_attempts {
+                command.attempts += 1
+                queue.retransmitted += 1
+                let attempts = command.attempts
+                let packet = ViscaIpPacket {
+                    payload_type: command.payload_type,
+                    sequence: command.sequence,
+                    payload: command.payload.clone(),
+                }
+                queue.in_flight = .Some(command)
+                TimeoutOutcome.Retransmit { packet, attempts }
+            } else {
+                let sequence = command.sequence
+                let attempts = command.attempts
+                queue.in_flight = .None
+                queue.failed.push(FailedCommand {
+                    payload_type: command.payload_type,
+                    payload: command.payload,
+                    sequence,
+                    attempts,
+                    reason: .Timeout,
+                })
+                TimeoutOutcome.Failed { sequence, attempts }
+            }
+        }
+    }
+}
+
+/// Feeds one received datagram to the queue and correlates it with the single
+/// in-flight command. Replies with another sequence number are ignored.
+pub fn ViscaCommandQueue.on_reply(
+    mut queue: ViscaCommandQueue,
+    packet: ViscaIpPacket,
+) -> ReplyOutcome {
+    let current = match queue.in_flight.clone() {
+        .None => return ReplyOutcome.Idle
+        .Some(command) => command
+    }
+    if packet.sequence != current.sequence {
+        queue.unmatched += 1
+        return ReplyOutcome.Unmatched { expected: .Some(current.sequence), got: packet.sequence }
+    }
+    if packet.payload_type == .ControlReply {
+        let control = ViscaIpControl.decode(packet.payload_type, packet.payload)
+        match control {
+            .Some(.SequenceNumberError) => {
+                if current.resets >= queue.max_sequence_resets {
+                    queue.sequence_resets += 1
+                    queue.in_flight = .None
+                    queue.failed.push(FailedCommand {
+                        payload_type: current.payload_type,
+                        payload: current.payload.clone(),
+                        sequence: current.sequence,
+                        attempts: current.attempts,
+                        reason: .SequenceUnresolved,
+                    })
+                    return ReplyOutcome.SequenceUnresolved { sequence: current.sequence }
+                }
+                let old_sequence = current.sequence
+                queue.sequence_resets += 1
+                let reset_packet = queue.sequencer.reset()
+                let new_packet = queue.sequencer.wrap(current.payload_type, current.payload.clone())
+                let updated = InFlightCommand {
+                    payload_type: current.payload_type,
+                    payload: current.payload.clone(),
+                    sequence: new_packet.sequence,
+                    attempts: 1,
+                    resets: current.resets + 1,
+                }
+                let new_sequence = new_packet.sequence
+                queue.in_flight = .Some(updated)
+                queue.sent += 1
+                ReplyOutcome.SequenceReset {
+                    old_sequence,
+                    new_sequence,
+                    reset_packet,
+                    packet: new_packet,
+                }
+            }
+            .Some(.MessageTypeError) => {
+                queue.in_flight = .None
+                queue.failed.push(FailedCommand {
+                    payload_type: current.payload_type,
+                    payload: current.payload.clone(),
+                    sequence: current.sequence,
+                    attempts: current.attempts,
+                    reason: .MessageType,
+                })
+                ReplyOutcome.MessageTypeError { sequence: current.sequence }
+            }
+            _ => {
+                queue.unmatched += 1
+                ReplyOutcome.Unmatched { expected: .Some(current.sequence), got: packet.sequence }
+            }
+        }
+    } else if packet.payload_type != .Reply {
+        queue.unmatched += 1
+        ReplyOutcome.Unmatched { expected: .Some(current.sequence), got: packet.sequence }
+    } else {
+        let parsed: Result<ViscaReply, ViscaParseError> = try ViscaReply.parse(packet.payload)
+        match parsed {
+            .Err(_) => {
+                queue.malformed += 1
+                ReplyOutcome.Malformed { sequence: current.sequence }
+            }
+            .Ok(reply) => match reply {
+                .Ack { socket, .. } => ReplyOutcome.Ack { sequence: current.sequence, socket }
+                .Completion { data, .. } => {
+                    queue.in_flight = .None
+                    queue.completed += 1
+                    ReplyOutcome.Completed { sequence: current.sequence, data }
+                }
+                .Error { code, .. } => {
+                    queue.in_flight = .None
+                    queue.failed.push(FailedCommand {
+                        payload_type: current.payload_type,
+                        payload: current.payload.clone(),
+                        sequence: current.sequence,
+                        attempts: current.attempts,
+                        reason: .DeviceError(code),
+                    })
+                    ReplyOutcome.DeviceError { sequence: current.sequence, code }
+                }
+                _ => {
+                    queue.unmatched += 1
+                    ReplyOutcome.UnexpectedReply { sequence: current.sequence }
+                }
+            }
+        }
+    }
+}

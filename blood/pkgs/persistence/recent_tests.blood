@@ -1,0 +1,71 @@
+namespace freemix.persistence
+
+priv fn t_bundle_at(path: str, name: str) needs { std.sys.Fs } fails { PersistenceError } {
+    save_project_bundle(path, freemix.model.Project { id: freemix.types.ProjectId { value: 1 }, name: name.clone(), ..freemix.model.Project {} })?
+}
+
+test "recent: recording dedupes, moves to front, evicts beyond capacity, and persists contract document" {
+    provide { std.sys.MemFs } {
+        let file = "/user/recent-projects.json"
+        let list = new_recent_projects(2)?
+        let a = record_recent(list, "/shows/a.freemix", "A", 100)?
+        let b = record_recent(a, "/shows/b.freemix", "B", 200)?
+        assert b.entries.len() == 2
+        assert b.entries[0].path == "/shows/b.freemix"
+        let a_again = record_recent(b.clone(), "/shows/a.freemix", "A2", 300)?
+        assert a_again.entries.len() == 2
+        assert a_again.entries[0].path == "/shows/a.freemix"
+        assert a_again.entries[0].name == "A2"
+        assert a_again.entries[1].path == "/shows/b.freemix"
+        let c = record_recent(a_again, "/shows/c.freemix", "C", 400)?
+        assert c.entries.len() == 2
+        assert c.entries[0].path == "/shows/c.freemix"
+        assert c.entries[1].path == "/shows/a.freemix"
+        let doc = encode_recent_projects(c.clone())?
+        assert doc.contains("\"contract\":\"freemix.recent-projects\"")
+        assert decode_recent_projects(doc, 2)? == c
+        let one = decode_recent_projects(doc, 1)?
+        assert one.entries.len() == 1 && one.entries[0].path == "/shows/c.freemix"
+        // Name bounds and duplicate/malformed documents are refused.
+        let long_name = std.text.repeat("n", 300)
+        let bounded = record_recent(new_recent_projects(2)?, "/shows/a.freemix", long_name, 1)?
+        assert bounded.entries[0].name.len() == MAX_RECENT_NAME_BYTES
+        assert (try { record_recent(list.clone(), "relative.freemix", "x", 1)?; false } catch { PersistenceError.InvalidRecentDocument { .. } => true, _ => false })
+        assert (try { decode_recent_projects(doc.replace("freemix.recent-projects", "other"), 2)?; false } catch { PersistenceError.RecentContract { .. } => true, _ => false })
+        assert (try { decode_recent_projects(doc.replace("\"entries\"", "\"extra\":1,\"entries\""), 2)?; false } catch { PersistenceError.InvalidRecentDocument { .. } => true, _ => false })
+        assert (try { decode_recent_projects("{\"contract\":\"freemix.recent-projects\",\"entries\":[{\"path\":\"/x\",\"name\":\"x\",\"opened_at_unix_ms\":1},{\"path\":\"/x\",\"name\":\"x\",\"opened_at_unix_ms\":2}]}", 2)?; false } catch { PersistenceError.RecentDuplicate { .. } => true, _ => false })
+        assert (try { new_recent_projects(0)?; false } catch { PersistenceError.RecentCapacity { .. } => true, _ => false })
+        assert (try { new_recent_projects(MAX_RECENT_PROJECTS + 1)?; false } catch { PersistenceError.RecentCapacity { .. } => true, _ => false })
+        let _ = file
+    }
+}
+
+test "recent: file record resolves bundles, prunes missing paths, and marks availability" {
+    provide { std.sys.MemFs } {
+        let file = "/user/recent-projects.json"
+        t_bundle_at("/shows/a.freemix", "A")?
+        t_bundle_at("/shows/b.freemix", "B")?
+        std.sys.Fs.make_dir_all("/shows/plain.freemix")?
+        let list = record_recent_project_file(file, 10, "/shows/a.freemix", "A", 100)?
+        assert list.entries.len() == 1
+        assert list.entries[0].path == "/shows/a.freemix"
+        let list2 = record_recent_project_file(file, 10, "/shows/b.freemix", "B", 200)?
+        assert list2.entries.len() == 2 && list2.entries[0].path == "/shows/b.freemix"
+        let loaded = load_recent_projects(file, 10)?
+        assert loaded.entries.len() == 2
+        let statuses = recent_statuses(loaded.clone())
+        assert statuses[0].status is BundleAvailability.Available
+        // Remove bundle A from disk; pruning drops it and persists.
+        std.sys.Fs.remove_tree("/shows/a.freemix")?
+        let pruned = load_recent_projects_pruned(file, 10)?
+        assert pruned.entries.len() == 1 && pruned.entries[0].path == "/shows/b.freemix"
+        assert load_recent_projects(file, 10)?.entries.len() == 1
+        // A plain directory is NotABundle and record refuses it.
+        assert (try { record_recent_project_file(file, 10, "/shows/plain.freemix", "Plain", 300)?; false } catch { PersistenceError.NotABundle { .. } => true, _ => false })
+        assert (try { record_recent_project_file(file, 10, "/shows/missing.freemix", "Missing", 300)?; false } catch { PersistenceError.NotFound { .. } => true, _ => false })
+        let pruned_all = prune_unavailable(loaded)
+        assert pruned_all.removed.len() == 1 && pruned_all.removed[0].path == "/shows/a.freemix"
+        // Missing file loads as an empty list.
+        assert load_recent_projects("/user/none.json", 5)?.entries.len() == 0
+    }
+}

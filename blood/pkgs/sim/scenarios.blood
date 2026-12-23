@@ -1,0 +1,131 @@
+/// Prebuilt deterministic scenarios covering clean 60 fps, 29.97 NTSC sample
+/// drift, intermittent dropouts, audio clock recalibration and backpressure.
+namespace freemix.sim
+
+@derive(Eq, Show)
+pub struct SimScenario {
+    pub name: str
+    pub config: PipelineConfig
+    pub faults: FaultSchedule
+    pub frames: u64
+}
+
+pub fn SimScenario.new(
+    name: str,
+    config: PipelineConfig,
+    faults: FaultSchedule,
+    frames: u64,
+) -> SimScenario {
+    SimScenario { name: name.clone(), config: config.clone(), faults: faults.clone(), frames }
+}
+
+/// Clean two-source 60 fps show: no faults, bounded sinks keep the last 8
+/// frames, and the primary source is the program.
+pub fn SimScenario.clean_60fps() -> SimScenario fails { SimError } {
+    let sources: Vec<u64> = [1u64, 2u64].to_vec()
+    let base = PipelineConfig.new(
+        sources,
+        freemix.types.FPS_60,
+        48_000u64,
+        2u64,
+        8u64,
+        .DropOldest,
+    )?
+    let quiet = base.quiet_small()
+    SimScenario.new("clean_60fps", quiet, FaultSchedule.empty(), 180u64)
+}
+
+/// 29.97 fps NTSC cadence for 1,100 frames: 48 kHz audio allocates
+/// floor(n * 1601.6) samples with zero cumulative drift.
+pub fn SimScenario.ntsc_2997() -> SimScenario fails { SimError } {
+    let sources: Vec<u64> = [1u64].to_vec()
+    let base = PipelineConfig.new(
+        sources,
+        freemix.types.FPS_2997,
+        48_000u64,
+        2u64,
+        16u64,
+        .DropOldest,
+    )?
+    let quiet = base.quiet_small()
+    SimScenario.new("ntsc_2997", quiet, FaultSchedule.empty(), 1_100u64)
+}
+
+/// Intermittent source dropouts: stalls, video drops, corruption flags, audio
+/// underruns, secondary dropouts and an open-ended disconnect recovered later.
+pub fn SimScenario.intermittent_dropouts() -> SimScenario fails { SimError } {
+    let sources: Vec<u64> = [1u64, 2u64].to_vec()
+    let base = PipelineConfig.new(
+        sources,
+        freemix.types.FPS_60,
+        48_000u64,
+        2u64,
+        12u64,
+        .DropOldest,
+    )?
+    let quiet = base.quiet_small()
+    let events: Vec<FaultEvent> = [
+        FaultEvent.drop_video(12u64, 1u64, 3u64),
+        FaultEvent.stall(20u64, 1u64, 4u64),
+        FaultEvent.corrupt_video(30u64, 1u64, 2u64),
+        FaultEvent.audio_underrun(40u64, 1u64, 2u64),
+        FaultEvent.disconnect(60u64, 1u64, 0u64),
+        FaultEvent.recover(72u64, 1u64),
+        FaultEvent.drop_video(25u64, 2u64, 2u64),
+        FaultEvent.audio_underrun(45u64, 2u64, 2u64),
+        FaultEvent.stall(90u64, 2u64, 2u64),
+    ].to_vec()
+    let faults = FaultSchedule.from_events(events)?
+    SimScenario.new("intermittent_dropouts", quiet, faults, 120u64)
+}
+
+/// Audio clock drift: 48 kHz nominal sink against a 47.9 kHz actual device
+/// clock, with a 256-sample recalibration threshold.
+pub fn SimScenario.audio_clock_drift() -> SimScenario fails { SimError } {
+    let sources: Vec<u64> = [1u64].to_vec()
+    let base = PipelineConfig.new(
+        sources,
+        freemix.types.FPS_60,
+        48_000u64,
+        2u64,
+        8u64,
+        .DropOldest,
+    )?
+    let quiet = base.quiet_small()
+    let config = quiet.with_audio_clock(47_900u64, 256u64)
+    SimScenario.new("audio_clock_drift", config, FaultSchedule.empty(), 1_000u64)
+}
+
+/// Backpressure: a slow consumer drains one item every 5 frames while the
+/// producer emits one per frame, filling the bounded sink and evicting oldest.
+pub fn SimScenario.backpressure() -> SimScenario fails { SimError } {
+    let sources: Vec<u64> = [1u64].to_vec()
+    let base = PipelineConfig.new(
+        sources,
+        freemix.types.FPS_60,
+        48_000u64,
+        2u64,
+        4u64,
+        .DropOldest,
+    )?
+    let quiet = base.quiet_small()
+    let config = quiet.with_drain(5u64)
+    SimScenario.new("backpressure", config, FaultSchedule.empty(), 200u64)
+}
+
+pub fn scenario_names() -> Vec<str> {
+    [
+        "clean_60fps",
+        "ntsc_2997",
+        "intermittent_dropouts",
+        "audio_clock_drift",
+        "backpressure",
+    ].to_vec()
+}
+
+/// Runs a scenario to completion and returns the pipeline's final statistics.
+pub fn sim_run_scenario(scenario: SimScenario) -> SimPipelineStats fails { SimError } {
+    let pipe = SimPipeline.new(scenario.config, scenario.faults)?
+    pipe.start()?
+    pipe.run_frames(scenario.frames)?
+}

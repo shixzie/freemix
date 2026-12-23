@@ -1,0 +1,205 @@
+namespace freemix.audio
+
+/// Multiply every sample by `gain` in place with f32x4 SIMD and scalar tail.
+@budget(max_heap_allocs: 0)
+pub fn apply_gain_simd(mut samples: [f32], gain: f32) {
+    let g = std.simd.f32x4.splat(gain)
+    let n = samples.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let v = std.simd.f32x4.load_slice(samples, i)
+        std.simd.f32x4.store_slice(v * g, mut samples, i)
+        i += 4
+    }
+    while i < n {
+        samples[i] = samples[i] * gain
+        i += 1
+    }
+}
+
+/// Scalar reference for [[apply_gain_simd]].
+pub fn apply_gain_scalar(mut samples: [f32], gain: f32) {
+    let n = samples.len()
+    let i: u64 = 0
+    while i < n {
+        samples[i] = samples[i] * gain
+        i += 1
+    }
+}
+
+/// Accumulate `dest[i] += source[i] * gain` with f32x4 FMA and scalar tail.
+@budget(max_heap_allocs: 0)
+pub fn mix_accumulate_simd(source: [f32], gain: f32, mut dest: [f32]) {
+    let n = min_len(source.len(), dest.len())
+    let g = std.simd.f32x4.splat(gain)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let s = std.simd.f32x4.load_slice(source, i)
+        let d = std.simd.f32x4.load_slice(dest, i)
+        let out = std.simd.f32x4.fma(s, g, d)
+        std.simd.f32x4.store_slice(out, mut dest, i)
+        i += 4
+    }
+    while i < n {
+        dest[i] = dest[i] + source[i] * gain
+        i += 1
+    }
+}
+
+/// Scalar reference for [[mix_accumulate_simd]].
+pub fn mix_accumulate_scalar(source: [f32], gain: f32, mut dest: [f32]) {
+    let n = min_len(source.len(), dest.len())
+    let i: u64 = 0
+    while i < n {
+        dest[i] = dest[i] + source[i] * gain
+        i += 1
+    }
+}
+
+/// Accumulate two interleaved stereo streams with per-channel gains.
+/// Layout is `[L0, R0, L1, R1, ...]`.
+@budget(max_heap_allocs: 0)
+pub fn mix_accumulate_stereo_simd(source: [f32], gain_l: f32, gain_r: f32, mut dest: [f32]) {
+    let n = min_len(source.len(), dest.len())
+    let gl = std.simd.f32x4.splat(gain_l)
+    let gr = std.simd.f32x4.splat(gain_r)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let s = std.simd.f32x4.load_slice(source, i)
+        let d = std.simd.f32x4.load_slice(dest, i)
+        // Lane pattern for consecutive stereo frames: L, R, L, R.
+        let out = std.simd.f32x4.fma(s, pick_lr(gl, gr), d)
+        std.simd.f32x4.store_slice(out, mut dest, i)
+        i += 4
+    }
+    while i < n {
+        let g = if i % 2 == 0 { gain_l } else { gain_r }
+        dest[i] = dest[i] + source[i] * g
+        i += 1
+    }
+}
+
+/// Accumulate interleaved stereo `source` into `dest` at `dest_offset` with
+/// per-channel gains (f32x4 lanes alternate L,R,L,R) and scalar tail.
+@budget(max_heap_allocs: 0)
+pub fn mix_accumulate_stereo_at(
+    source: [f32],
+    gain_l: f32,
+    gain_r: f32,
+    mut dest: [f32],
+    dest_offset: u64,
+) {
+    if dest_offset >= dest.len() { return }
+    let n = min_len(source.len(), dest.len() - dest_offset)
+    let gl = std.simd.f32x4.splat(gain_l)
+    let gr = std.simd.f32x4.splat(gain_r)
+    let gvec = pick_lr(gl, gr)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let s = std.simd.f32x4.load_slice(source, i)
+        let d = std.simd.f32x4.load_slice(dest, dest_offset + i)
+        let out = std.simd.f32x4.fma(s, gvec, d)
+        std.simd.f32x4.store_slice(out, mut dest, dest_offset + i)
+        i += 4
+    }
+    while i < n {
+        let g = if i % 2 == 0 { gain_l } else { gain_r }
+        dest[dest_offset + i] = dest[dest_offset + i] + source[i] * g
+        i += 1
+    }
+}
+
+/// Select `(gl0, gr1, gl2, gr3)` by blending two splats with a lane mask.
+priv fn pick_lr(gl: simd<f32, 4>, gr: simd<f32, 4>) -> simd<f32, 4> {
+    let mask = std.simd.boolx4.from_array([true, false, true, false])
+    std.simd.f32x4.select(mask, gl, gr)
+}
+
+/// Peak absolute sample value using f32x4 abs/max and scalar tail.
+@budget(max_heap_allocs: 0)
+pub fn peak_abs_simd(samples: [f32]) -> f32 {
+    let n = samples.len()
+    let acc = std.simd.f32x4.splat(0.0)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let v = std.simd.f32x4.load_slice(samples, i)
+        acc = std.simd.f32x4.max(acc, std.simd.f32x4.abs(v))
+        i += 4
+    }
+    let peak = std.simd.f32x4.reduce_max(acc)
+    while i < n {
+        let a = std.f32.abs(samples[i])
+        if a > peak { peak = a }
+        i += 1
+    }
+    peak
+}
+
+/// Scalar reference for [[peak_abs_simd]].
+pub fn peak_abs_scalar(samples: [f32]) -> f32 {
+    let n = samples.len()
+    let peak: f32 = 0.0
+    let i: u64 = 0
+    while i < n {
+        let a = std.f32.abs(samples[i])
+        if a > peak { peak = a }
+        i += 1
+    }
+    peak
+}
+
+/// Sum of squares with f32x4 FMA and scalar tail (for RMS metering).
+@budget(max_heap_allocs: 0)
+pub fn sum_squares_simd(samples: [f32]) -> f32 {
+    let n = samples.len()
+    let acc = std.simd.f32x4.splat(0.0)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let v = std.simd.f32x4.load_slice(samples, i)
+        acc = std.simd.f32x4.fma(v, v, acc)
+        i += 4
+    }
+    let sum = std.simd.f32x4.reduce_add(acc)
+    while i < n {
+        sum = sum + samples[i] * samples[i]
+        i += 1
+    }
+    sum
+}
+
+/// Scalar reference for [[sum_squares_simd]].
+pub fn sum_squares_scalar(samples: [f32]) -> f32 {
+    let n = samples.len()
+    let sum: f32 = 0.0
+    let i: u64 = 0
+    while i < n {
+        sum = sum + samples[i] * samples[i]
+        i += 1
+    }
+    sum
+}
+
+/// Clamp samples to `[lo, hi]` with f32x4 min/max and scalar tail.
+@budget(max_heap_allocs: 0)
+pub fn clamp_samples_simd(mut samples: [f32], lo: f32, hi: f32) {
+    let n = samples.len()
+    let vlo = std.simd.f32x4.splat(lo)
+    let vhi = std.simd.f32x4.splat(hi)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let v = std.simd.f32x4.load_slice(samples, i)
+        let c = std.simd.f32x4.min(std.simd.f32x4.max(v, vlo), vhi)
+        std.simd.f32x4.store_slice(c, mut samples, i)
+        i += 4
+    }
+    while i < n {
+        let v = samples[i]
+        samples[i] = if v < lo { lo } else if v > hi { hi } else { v }
+        i += 1
+    }
+}
+
+/// Smallest of two lengths without allocation.
+pub fn min_len(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}

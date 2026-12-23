@@ -1,0 +1,281 @@
+namespace freemix.client
+
+priv fn ts_project_id() -> freemix.types.ProjectId {
+    freemix.types.ProjectId { value: 1 }
+}
+
+priv fn ts_server() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity {
+        engine_id: "engine-1".clone(),
+        project_id: "1".clone(),
+        state_epoch: 4,
+        log_id: "log-1".clone(),
+    }
+}
+
+priv fn ts_other_server() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity {
+        engine_id: "engine-2".clone(),
+        project_id: "1".clone(),
+        state_epoch: 9,
+        log_id: "log-2".clone(),
+    }
+}
+
+priv fn ts_engine() -> freemix.protocol.EngineIdentity {
+    freemix.protocol.EngineIdentity {
+        engine_id: "engine-1".clone(),
+        state_epoch: 4,
+        log_id: "log-1".clone(),
+    }
+}
+
+priv fn ts_other_engine() -> freemix.protocol.EngineIdentity {
+    freemix.protocol.EngineIdentity {
+        engine_id: "engine-2".clone(),
+        state_epoch: 9,
+        log_id: "log-2".clone(),
+    }
+}
+
+priv fn ts_caps() -> freemix.protocol.CapabilityReportSummary {
+    freemix.protocol.CapabilityReportSummary {
+        digest: "caps-digest".clone(),
+        total: 3,
+        available: 2,
+        degraded: 1,
+        unavailable: 0,
+    }
+}
+
+priv fn ts_id(value: u64) -> freemix.protocol.WireInputId {
+    freemix.protocol.WireInputId { value }
+}
+
+priv fn ts_input_status(value: u64, name: str) -> freemix.protocol.InputStatus {
+    freemix.protocol.InputStatus {
+        input: ts_id(value),
+        name: name.clone(),
+        lifecycle: freemix.protocol.InputLifecycleStatus {
+            category: "camera".clone(),
+            color_label: "blue".clone(),
+            paused: false,
+            closed: false,
+            offline: Option.None,
+        },
+    }
+}
+
+priv fn ts_snapshot(revision: u64) -> freemix.protocol.SnapshotMessage {
+    freemix.protocol.SnapshotMessage {
+        engine: ts_engine(),
+        revision,
+        show_name: "Demo Show".clone(),
+        inputs: [ts_input_status(1, "CAM 1"), ts_input_status(2, "CAM 2")],
+        outputs: [freemix.protocol.OutputStatus {
+            output: freemix.protocol.WireOutputId { value: 1 },
+            name: "Program".clone(),
+            aux_bus: Option.None,
+            mix_minus: Option.None,
+        }],
+        desired_program: ts_id(1),
+        desired_preview: ts_id(2),
+        realized_program: ts_id(1),
+        realized_preview: ts_id(2),
+        desired_manual_transition: freemix.protocol.ManualTransitionStatus.Inactive,
+        realized_manual_transition: freemix.protocol.ManualTransitionStatus.Inactive,
+        desired_fade_to_black: freemix.protocol.FadeToBlackState {
+            target_active: false,
+            position: freemix.protocol.FadeToBlackPosition.live(),
+        },
+        realized_fade_to_black: freemix.protocol.FadeToBlackState {
+            target_active: false,
+            position: freemix.protocol.FadeToBlackPosition.live(),
+        },
+        streams: [],
+        recordings: [],
+        edit_locks: freemix.protocol.EditLockStatus { project: false, inputs: [] },
+        edit_history: freemix.protocol.EditHistoryStatus.empty(),
+        input_video_delays: [],
+        frame_rate: freemix.types.FPS_25,
+        playlist_follows: false,
+        media_states: 0,
+        paged_states: 0,
+        frozen_inputs: [],
+    }
+}
+
+priv fn ts_config() -> ClientConfig {
+    let config = ClientConfig.new(
+        "0.1.0".clone(),
+        freemix.protocol.ClientType.Studio,
+        freemix.protocol.Role.Operator,
+        "client".clone(),
+        ts_project_id(),
+    )
+    config.outbound_capacity = 16
+    config.pending_capacity = 8
+    config.completed_capacity = 4
+    config.initial_backoff_ms = 100
+    config.max_backoff_ms = 1_000
+    config.command_timeout_ms = 5_000
+    config.liveness_timeout_ms = 1_000
+    config
+}
+
+priv fn ts_handshake_snapshot(
+    revision: u64,
+    reason: freemix.protocol.SnapshotReason,
+) -> freemix.protocol.HandshakeResponse {
+    freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        granted_role: freemix.protocol.Role.Operator,
+        permissions: ["view".clone(), "operate".clone()],
+        capabilities: ts_caps(),
+        server: ts_server(),
+        current_revision: revision,
+        outcome: freemix.protocol.HandshakeOutcome.Snapshot { reason },
+    }
+}
+
+priv fn ts_handshake_resume(
+    current_revision: u64,
+    cursor: freemix.protocol.ResumeCursor,
+) -> freemix.protocol.HandshakeResponse {
+    freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        granted_role: freemix.protocol.Role.Operator,
+        permissions: ["view".clone(), "operate".clone()],
+        capabilities: ts_caps(),
+        server: ts_server(),
+        current_revision,
+        outcome: freemix.protocol.HandshakeOutcome.Resume { cursor: cursor.clone() },
+    }
+}
+
+priv fn ts_ready_session(revision: u64) -> ClientSession fails { ClientError } {
+    let session = ClientSession.new(ts_config())?
+    session.start_connect(0)?
+    let _ = session.transport_connected(0)?
+    session.accept_handshake(ts_handshake_snapshot(revision, freemix.protocol.SnapshotReason.NoCursor), 0)?
+    session.apply_snapshot(ts_snapshot(revision), 0)?
+    session
+}
+
+priv fn ts_event(
+    revision: u64,
+    payload: freemix.protocol.EventPayload,
+) -> freemix.protocol.EventMessage {
+    freemix.protocol.EventMessage {
+        cursor: freemix.protocol.EventCursor { engine: ts_engine(), revision },
+        payload: payload.clone(),
+        edit_history: freemix.protocol.EditHistoryStatus.empty(),
+    }
+}
+
+priv fn ts_batch(revision: u64, event_type: str) -> freemix.protocol.DurableEventBatch {
+    freemix.protocol.DurableEventBatch {
+        cursor: freemix.protocol.ResumeCursor { server: ts_server(), revision },
+        events: [freemix.protocol.DurableEvent {
+            sequence: 0,
+            event_type: event_type.clone(),
+            payload: "{}".clone(),
+        }],
+    }
+}
+
+priv fn ts_delta(from_revision: u64, to_revision: u64) -> freemix.protocol.RevisionDelta {
+    let events: Vec<freemix.protocol.EventMessage> = Vec.new()
+    let revision = from_revision + 1
+    while revision <= to_revision {
+        events.push(ts_event(revision, freemix.protocol.EventPayload.InputRenamed {
+            input: ts_id(1),
+            name: "Renamed ${revision}",
+        }))
+        revision += 1
+    }
+    freemix.protocol.RevisionDelta {
+        server: ts_server(),
+        from_revision,
+        to_revision,
+        events,
+    }
+}
+
+priv fn ts_accepted(id: str, revision: u64) -> freemix.protocol.CommandResult {
+    freemix.protocol.CommandResult.Accepted {
+        id: id.clone(),
+        revision,
+        scheduled_frame: Option.None,
+    }
+}
+
+priv fn ts_rejected(id: str, code: str, revision: u64) -> freemix.protocol.CommandResult {
+    freemix.protocol.CommandResult.Rejected {
+        id: id.clone(),
+        code: code.clone(),
+        message: "command refused".clone(),
+        fields: [],
+        current_revision: revision,
+        retryable: false,
+        reason: Option.None,
+    }
+}
+
+priv fn ts_cursor(revision: u64) -> freemix.protocol.ResumeCursor {
+    freemix.protocol.ResumeCursor { server: ts_server(), revision }
+}
+
+priv fn ts_heartbeat(sequence: u64, sent_at_ms: u64) -> freemix.protocol.HeartbeatMessage {
+    freemix.protocol.HeartbeatMessage {
+        server: ts_server(),
+        sequence,
+        sent_at_ms,
+        last_applied: Option.None,
+    }
+}
+
+priv fn ts_gap(
+    requested_after: u64,
+    available_from: u64,
+    current_revision: u64,
+) -> freemix.protocol.DurableGap {
+    freemix.protocol.DurableGap {
+        server: ts_server(),
+        requested_after_revision: requested_after,
+        available_from_revision: available_from,
+        current_revision,
+    }
+}
+
+priv fn ts_runtime_event(
+    revision: u64,
+    generation: u64,
+    sequence: u64,
+    event: freemix.protocol.RuntimeLifecycleEvent,
+) -> freemix.protocol.RuntimeEventMessage {
+    freemix.protocol.RuntimeEventMessage {
+        server: ts_server(),
+        revision,
+        generation,
+        sequence,
+        event: event.clone(),
+    }
+}
+
+priv fn ts_desired_switcher(
+    revision: u64,
+    program: u64,
+    preview: u64,
+) -> freemix.protocol.EventMessage {
+    ts_event(revision, freemix.protocol.EventPayload.DesiredSwitcher {
+        program: ts_id(program),
+        preview: ts_id(preview),
+        manual_transition: freemix.protocol.ManualTransitionStatus.Inactive,
+        fade_to_black: freemix.protocol.FadeToBlackState {
+            target_active: false,
+            position: freemix.protocol.FadeToBlackPosition.live(),
+        },
+        overlays: [],
+    })
+}

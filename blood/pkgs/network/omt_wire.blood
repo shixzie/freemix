@@ -1,0 +1,647 @@
+namespace freemix.network
+
+/// The only OMT protocol version this implementation speaks.
+pub const OMT_VERSION: u8 = 1
+/// Bytes of every OMT frame header.
+pub const OMT_FRAME_HEADER_BYTES: u64 = 16
+/// Bytes of the video extended header.
+pub const OMT_VIDEO_EXTENDED_HEADER_BYTES: u64 = 32
+/// Bytes of the audio extended header.
+pub const OMT_AUDIO_EXTENDED_HEADER_BYTES: u64 = 24
+/// Most per-frame metadata bytes the header can count.
+pub const OMT_MAX_METADATA_BYTES: u64 = 65_535
+/// Largest accepted frame payload (16 MiB).
+pub const OMT_MAX_FRAME_BYTES: u64 = 16 * 1024 * 1024
+/// Most audio channels OMT allows.
+pub const OMT_MAX_AUDIO_CHANNELS: u64 = 32
+/// The only audio codec OMT defines: 32-bit float planar.
+pub const OMT_FPA1: u32 = 0x3141_5046
+/// Packed fourcc for VMX compressed video.
+pub const OMT_CODEC_VMX1: u32 = 0x3158_4D56
+pub const OMT_CODEC_UYVY: u32 = 0x5956_5955
+pub const OMT_CODEC_YUY2: u32 = 0x3259_5559
+pub const OMT_CODEC_BGRA: u32 = 0x4152_4742
+pub const OMT_CODEC_NV12: u32 = 0x3231_564E
+pub const OMT_CODEC_YV12: u32 = 0x3231_5659
+pub const OMT_CODEC_UYVA: u32 = 0x4156_5955
+pub const OMT_CODEC_P216: u32 = 0x3631_3250
+pub const OMT_CODEC_PA16: u32 = 0x3631_4150
+
+@derive(Eq, Show, std.Json)
+pub enum OmtError {
+    Version { version: u8 }
+    FrameKind { token: u8 }
+    Length
+    Codec { token: u32 }
+    Video { reason: str }
+    Audio { reason: str }
+    Metadata { reason: str }
+    Utf8
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OmtFrameKind { Metadata, Video, Audio }
+
+pub fn OmtFrameKind.token(k: OmtFrameKind) -> u8 {
+    match k {
+        .Metadata => 1,
+        .Video => 2,
+        .Audio => 4,
+    }
+}
+
+pub fn OmtFrameKind.from_token(token: u8) -> Option<OmtFrameKind> {
+    match token {
+        1 => .Some(.Metadata),
+        2 => .Some(.Video),
+        4 => .Some(.Audio),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OmtVideoCodec { Vmx1, Uyvy, Yuy2, Bgra, Nv12, Yv12, Uyva, P216, Pa16 }
+
+pub fn OmtVideoCodec.token(c: OmtVideoCodec) -> u32 {
+    match c {
+        .Vmx1 => OMT_CODEC_VMX1,
+        .Uyvy => OMT_CODEC_UYVY,
+        .Yuy2 => OMT_CODEC_YUY2,
+        .Bgra => OMT_CODEC_BGRA,
+        .Nv12 => OMT_CODEC_NV12,
+        .Yv12 => OMT_CODEC_YV12,
+        .Uyva => OMT_CODEC_UYVA,
+        .P216 => OMT_CODEC_P216,
+        .Pa16 => OMT_CODEC_PA16,
+    }
+}
+
+pub fn OmtVideoCodec.from_token(token: u32) -> Option<OmtVideoCodec> {
+    match token {
+        OMT_CODEC_VMX1 => .Some(.Vmx1),
+        OMT_CODEC_UYVY => .Some(.Uyvy),
+        OMT_CODEC_YUY2 => .Some(.Yuy2),
+        OMT_CODEC_BGRA => .Some(.Bgra),
+        OMT_CODEC_NV12 => .Some(.Nv12),
+        OMT_CODEC_YV12 => .Some(.Yv12),
+        OMT_CODEC_UYVA => .Some(.Uyva),
+        OMT_CODEC_P216 => .Some(.P216),
+        OMT_CODEC_PA16 => .Some(.Pa16),
+        _ => .None,
+    }
+}
+
+pub fn OmtVideoCodec.is_compressed(c: OmtVideoCodec) -> bool { c is .Vmx1 }
+
+pub fn OmtVideoCodec.has_alpha(c: OmtVideoCodec) -> bool {
+    c is .Bgra || c is .Uyva || c is .Pa16
+}
+
+pub fn OmtVideoCodec.data_len(c: OmtVideoCodec, width: u32, height: u32) -> Option<u64> {
+    if width == 0 || height == 0 { return .None }
+    let pixels = width.to_u64().saturating_mul(height.to_u64())
+    match c {
+        .Vmx1 => .None,
+        .Uyvy | .Yuy2 => .Some(pixels.saturating_mul(2)),
+        .Bgra | .P216 => .Some(pixels.saturating_mul(4)),
+        .Nv12 | .Yv12 => {
+            if width % 2 != 0 || height % 2 != 0 { return .None }
+            .Some(pixels.saturating_mul(3) / 2)
+        }
+        .Uyva => .Some(pixels.saturating_mul(3)),
+        .Pa16 => .Some(pixels.saturating_mul(6)),
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct OmtVideoFlags { pub bits: u32 }
+
+pub fn OmtVideoFlags.none() -> OmtVideoFlags { OmtVideoFlags { bits: 0 } }
+pub fn OmtVideoFlags.interlaced() -> OmtVideoFlags { OmtVideoFlags { bits: 1 } }
+pub fn OmtVideoFlags.alpha() -> OmtVideoFlags { OmtVideoFlags { bits: 2 } }
+pub fn OmtVideoFlags.pre_multiplied() -> OmtVideoFlags { OmtVideoFlags { bits: 4 } }
+pub fn OmtVideoFlags.preview() -> OmtVideoFlags { OmtVideoFlags { bits: 8 } }
+pub fn OmtVideoFlags.high_bit_depth() -> OmtVideoFlags { OmtVideoFlags { bits: 16 } }
+
+pub fn OmtVideoFlags.contains(self_flags: OmtVideoFlags, other: OmtVideoFlags) -> bool {
+    self_flags.bits & other.bits == other.bits
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OmtColorSpace { Undefined, Bt601, Bt709 }
+
+pub fn OmtColorSpace.token(c: OmtColorSpace) -> u32 {
+    match c {
+        .Undefined => 0,
+        .Bt601 => 601,
+        .Bt709 => 709,
+    }
+}
+
+pub fn OmtColorSpace.from_token(token: u32) -> Option<OmtColorSpace> {
+    match token {
+        0 => .Some(.Undefined),
+        601 => .Some(.Bt601),
+        709 => .Some(.Bt709),
+        _ => .None,
+    }
+}
+
+pub fn OmtColorSpace.for_height(height: u32) -> OmtColorSpace {
+    if height < 720 { .Bt601 } else { .Bt709 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OmtVideoFrame {
+    pub timestamp: i64
+    pub codec: OmtVideoCodec
+    pub width: u32
+    pub height: u32
+    pub frame_rate_num: u32
+    pub frame_rate_den: u32
+    pub aspect_ratio: f32
+    pub flags: OmtVideoFlags
+    pub color_space: OmtColorSpace
+    pub data: Vec<u8>
+    pub metadata: Vec<u8>
+}
+
+pub fn OmtVideoFrame.validate(v: OmtVideoFrame) -> () fails { OmtError } {
+    if v.width == 0 || v.height == 0 { fail OmtError.Video { reason: "dimensions must be nonzero" } }
+    if v.width > 2_147_483_647u32 || v.height > 2_147_483_647u32 {
+        fail OmtError.Video { reason: "dimensions do not fit the header" }
+    }
+    if v.frame_rate_num == 0 || v.frame_rate_den == 0
+        || v.frame_rate_num > 2_147_483_647u32 || v.frame_rate_den > 2_147_483_647u32
+    {
+        fail OmtError.Video { reason: "the frame rate must fit the header" }
+    }
+    if !(v.aspect_ratio > 0.0) || !(v.aspect_ratio <= 1_000_000.0) {
+        fail OmtError.Video { reason: "the aspect ratio must be positive" }
+    }
+    if v.codec.is_compressed() {
+        if v.data.is_empty() { fail OmtError.Video { reason: "a compressed frame needs data" } }
+    } else {
+        let .Some(expected) = v.codec.data_len(v.width, v.height) else {
+            fail OmtError.Video { reason: "the codec cannot hold these dimensions" }
+        }
+        if v.data.len() != expected {
+            fail OmtError.Video { reason: "the pixel data length is wrong" }
+        }
+    }
+    if v.flags.contains(OmtVideoFlags.alpha()) && !v.codec.has_alpha() {
+        fail OmtError.Video { reason: "the codec has no alpha channel" }
+    }
+    if v.flags.contains(OmtVideoFlags.pre_multiplied()) && !v.flags.contains(OmtVideoFlags.alpha()) {
+        fail OmtError.Video { reason: "premultiplied alpha needs the alpha flag" }
+    }
+    if v.flags.contains(OmtVideoFlags.high_bit_depth())
+        && !(v.codec is .P216 || v.codec is .Pa16 || v.codec is .Vmx1)
+    {
+        fail OmtError.Video { reason: "the codec is not high bit depth" }
+    }
+    omt_check_metadata(v.metadata)?
+    let length = OMT_VIDEO_EXTENDED_HEADER_BYTES + v.data.len() + v.metadata.len()
+    if length > OMT_MAX_FRAME_BYTES { fail OmtError.Length }
+}
+
+pub fn OmtVideoFrame.new(
+    codec: OmtVideoCodec,
+    width: u32,
+    height: u32,
+    frame_rate_num: u32,
+    frame_rate_den: u32,
+    data: Vec<u8>,
+) -> OmtVideoFrame fails { OmtError } {
+    let aspect = width.to_f32() / height.to_f32()
+    let frame = OmtVideoFrame {
+        timestamp: 0,
+        codec,
+        width,
+        height,
+        frame_rate_num,
+        frame_rate_den,
+        aspect_ratio: aspect,
+        flags: OmtVideoFlags.none(),
+        color_space: OmtColorSpace.for_height(height),
+        data: data.clone(),
+        metadata: [],
+    }
+    frame.validate()?
+    frame
+}
+
+pub fn OmtVideoFrame.at(f: OmtVideoFrame, timestamp: i64) -> OmtVideoFrame {
+    OmtVideoFrame {
+        timestamp,
+        codec: f.codec,
+        width: f.width,
+        height: f.height,
+        frame_rate_num: f.frame_rate_num,
+        frame_rate_den: f.frame_rate_den,
+        aspect_ratio: f.aspect_ratio,
+        flags: f.flags,
+        color_space: f.color_space,
+        data: f.data.clone(),
+        metadata: f.metadata.clone(),
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OmtAudioFrame {
+    pub timestamp: i64
+    pub sample_rate: u32
+    pub channels: Vec<Vec<f32>>
+    pub metadata: Vec<u8>
+}
+
+pub fn OmtAudioFrame.samples_per_channel(a: OmtAudioFrame) -> u64 {
+    if a.channels.is_empty() { 0 } else { a.channels[0].len() }
+}
+
+pub fn OmtAudioFrame.active_channels(a: OmtAudioFrame) -> u32 {
+    let mask: u32 = 0
+    let index: u64 = 0
+    while index < a.channels.len() {
+        let plane = a.channels[index]
+        let active = false
+        let i: u64 = 0
+        while i < plane.len() {
+            if plane[i] != 0.0 { active = true }
+            i += 1
+        }
+        if active && index < 32 { mask |= (1u32 << index.to_u32()) }
+        index += 1
+    }
+    mask
+}
+
+pub fn OmtAudioFrame.validate(a: OmtAudioFrame) -> () fails { OmtError } {
+    let channels = a.channels.len()
+    if channels == 0 || channels > OMT_MAX_AUDIO_CHANNELS {
+        fail OmtError.Audio { reason: "there must be 1 to 32 channels" }
+    }
+    if a.sample_rate == 0 { fail OmtError.Audio { reason: "the sample rate must be nonzero" } }
+    let samples = a.samples_per_channel()
+    if samples == 0 { fail OmtError.Audio { reason: "every channel must hold the same samples" } }
+    for plane in a.channels {
+        if plane.len() != samples {
+            fail OmtError.Audio { reason: "every channel must hold the same samples" }
+        }
+    }
+    let bytes = samples.saturating_mul(channels).saturating_mul(4)
+    let total = OMT_AUDIO_EXTENDED_HEADER_BYTES.saturating_add(bytes).saturating_add(a.metadata.len())
+    if total > OMT_MAX_FRAME_BYTES { fail OmtError.Length }
+    omt_check_metadata(a.metadata)?
+}
+
+pub fn OmtAudioFrame.new(sample_rate: u32, channels: Vec<Vec<f32>>) -> OmtAudioFrame fails { OmtError } {
+    let frame = OmtAudioFrame {
+        timestamp: 0,
+        sample_rate,
+        channels: channels.clone(),
+        metadata: [],
+    }
+    frame.validate()?
+    frame
+}
+
+pub fn OmtAudioFrame.at(a: OmtAudioFrame, timestamp: i64) -> OmtAudioFrame {
+    OmtAudioFrame {
+        timestamp,
+        sample_rate: a.sample_rate,
+        channels: a.channels.clone(),
+        metadata: a.metadata.clone(),
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OmtMetadataFrame {
+    pub timestamp: i64
+    pub xml: str
+}
+
+pub fn OmtMetadataFrame.validate(m: OmtMetadataFrame) -> () fails { OmtError } {
+    if m.xml.is_empty() { fail OmtError.Metadata { reason: "the text is empty" } }
+    if m.xml.len() >= OMT_MAX_METADATA_BYTES { fail OmtError.Metadata { reason: "the text is too long" } }
+    if m.xml.contains("\0") { fail OmtError.Metadata { reason: "the text holds a null" } }
+}
+
+pub fn OmtMetadataFrame.new(xml: str) -> OmtMetadataFrame fails { OmtError } {
+    let frame = OmtMetadataFrame { timestamp: 0, xml: xml.clone() }
+    frame.validate()?
+    frame
+}
+
+pub fn OmtMetadataFrame.at(m: OmtMetadataFrame, timestamp: i64) -> OmtMetadataFrame {
+    OmtMetadataFrame { timestamp, xml: m.xml.clone() }
+}
+
+@derive(Eq, Show)
+pub enum OmtFrame { Metadata(OmtMetadataFrame), Video(OmtVideoFrame), Audio(OmtAudioFrame) }
+
+pub fn OmtFrame.kind(f: OmtFrame) -> OmtFrameKind {
+    match f {
+        .Metadata(_) => .Metadata,
+        .Video(_) => .Video,
+        .Audio(_) => .Audio,
+    }
+}
+
+pub fn OmtFrame.timestamp(f: OmtFrame) -> i64 {
+    match f {
+        .Metadata(m) => m.timestamp,
+        .Video(v) => v.timestamp,
+        .Audio(a) => a.timestamp,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OmtHeader {
+    pub kind: OmtFrameKind
+    pub timestamp: i64
+    pub metadata_length: u16
+    pub data_length: i32
+}
+
+pub fn OmtHeader.encode(h: OmtHeader) -> Vec<u8> fails { OmtError } {
+    if h.data_length < 0 { fail OmtError.Length }
+    if h.data_length.to_u64() > OMT_MAX_FRAME_BYTES { fail OmtError.Length }
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_byte(OMT_VERSION)
+    out.push_byte(h.kind.token())
+    out.push_u64_le(h.timestamp.to_u64())
+    out.push_u16_le(h.metadata_length)
+    out.push_u32_le(h.data_length.to_u32())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn OmtHeader.decode(bytes: [u8]) -> OmtHeader fails { OmtError } {
+    if bytes.len() < OMT_FRAME_HEADER_BYTES { fail OmtError.Length }
+    if bytes[0] != OMT_VERSION { fail OmtError.Version { version: bytes[0] } }
+    let .Some(kind) = OmtFrameKind.from_token(bytes[1]) else {
+        fail OmtError.FrameKind { token: bytes[1] }
+    }
+    let timestamp = omt_read_u64_le(bytes, 2).to_i64()
+    let metadata_length = omt_read_u16_le(bytes, 10)
+    let data_length = omt_read_u32_le(bytes, 12).to_i32()
+    if data_length < 0 || data_length.to_u64() > OMT_MAX_FRAME_BYTES {
+        fail OmtError.Length
+    }
+    OmtHeader { kind, timestamp, metadata_length, data_length }
+}
+
+pub fn OmtHeader.frame_len(h: OmtHeader) -> u64 fails { OmtError } {
+    if h.data_length < 0 { fail OmtError.Length }
+    let length = h.data_length.to_u64()
+    if length > OMT_MAX_FRAME_BYTES { fail OmtError.Length }
+    OMT_FRAME_HEADER_BYTES.saturating_add(length)
+}
+
+pub fn OmtFrame.frame_len(header: [u8]) -> u64 fails { OmtError } {
+    let h = OmtHeader.decode(header)?
+    h.frame_len()?
+}
+
+pub fn OmtFrame.encode(f: OmtFrame) -> Vec<u8> fails { OmtError } {
+    match f {
+        .Metadata(m) => {
+            m.validate()?
+            let payload = std.bytes.Bytes.with_capacity(m.xml.len()
+                + 1)
+            payload.push_str(m.xml)
+            payload.push_byte(0)
+            omt_encode_frame(OmtHeader {
+                kind: .Metadata,
+                timestamp: m.timestamp,
+                metadata_length: 0,
+                data_length: payload.len().to_i32(),
+            }, payload)?
+        }
+        .Video(v) => {
+            v.validate()?
+            let payload = std.bytes.Bytes.with_capacity(64 + v.data.len() + v.metadata.len())
+            payload.push_u32_le(v.codec.token())
+            payload.push_u32_le(v.width)
+            payload.push_u32_le(v.height)
+            payload.push_u32_le(v.frame_rate_num)
+            payload.push_u32_le(v.frame_rate_den)
+            payload.push_u32_le(std.f32.to_bits(v.aspect_ratio))
+            payload.push_u32_le(v.flags.bits)
+            payload.push_u32_le(v.color_space.token())
+            payload.push_bytes(v.data)
+            payload.push_bytes(v.metadata)
+            let data_length = OMT_VIDEO_EXTENDED_HEADER_BYTES + v.data.len() + v.metadata.len()
+            omt_encode_frame(OmtHeader {
+                kind: .Video,
+                timestamp: v.timestamp,
+                metadata_length: v.metadata.len().to_u16(),
+                data_length: data_length.to_i32(),
+            }, payload)?
+        }
+        .Audio(a) => {
+            a.validate()?
+            let payload = std.bytes.Bytes.with_capacity(64 + a.samples_per_channel() * a.channels.len() * 4 + a.metadata.len())
+            payload.push_u32_le(OMT_FPA1)
+            payload.push_u32_le(a.sample_rate)
+            payload.push_u32_le(a.samples_per_channel().to_u32())
+            payload.push_u32_le(a.channels.len().to_u32())
+            payload.push_u32_le(a.active_channels())
+            payload.push_u32_le(0)
+            for plane in a.channels {
+                for sample in plane {
+                    payload.push_u32_le(std.f32.to_bits(sample))
+                }
+            }
+            payload.push_bytes(a.metadata)
+            let data_length = OMT_AUDIO_EXTENDED_HEADER_BYTES + a.samples_per_channel() * a.channels.len() * 4 + a.metadata.len()
+            omt_encode_frame(OmtHeader {
+                kind: .Audio,
+                timestamp: a.timestamp,
+                metadata_length: a.metadata.len().to_u16(),
+                data_length: data_length.to_i32(),
+            }, payload)?
+        }
+    }
+}
+
+priv fn omt_encode_frame(header: OmtHeader, payload: std.bytes.Bytes) -> Vec<u8> fails { OmtError } {
+    if payload.len() != header.data_length.to_u64() { fail OmtError.Length }
+    let header_bytes = header.encode()?
+    let out = std.bytes.Bytes.with_capacity(header_bytes.len() + payload.len())
+    out.push_bytes(header_bytes)
+    out.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn OmtFrame.decode(bytes: [u8]) -> OmtFrame fails { OmtError } {
+    if bytes.len() < OMT_FRAME_HEADER_BYTES { fail OmtError.Length }
+    let header = OmtHeader.decode(bytes)?
+    let data_length = header.data_length.to_u64()
+    if data_length > OMT_MAX_FRAME_BYTES { fail OmtError.Length }
+    if bytes.len() != OMT_FRAME_HEADER_BYTES + data_length { fail OmtError.Length }
+    let payload = bytes[OMT_FRAME_HEADER_BYTES..bytes.len()]
+    match header.kind {
+        .Metadata => omt_decode_metadata(header, payload)?,
+        .Video => omt_decode_video(header, payload)?,
+        .Audio => omt_decode_audio(header, payload)?,
+    }
+}
+
+priv fn omt_decode_metadata(header: OmtHeader, payload: [u8]) -> OmtFrame fails { OmtError } {
+    if header.metadata_length != 0 {
+        fail OmtError.Metadata { reason: "a metadata frame carries no metadata length" }
+    }
+    if payload.is_empty() || payload[payload.len() - 1] != 0 {
+        fail OmtError.Metadata { reason: "a metadata frame must end with one null" }
+    }
+    let text = payload[..payload.len() - 1]
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == 0 { fail OmtError.Metadata { reason: "a metadata frame must end with one null" } }
+        i += 1
+    }
+    let xml = try { std.text.from_utf8_slice(text)? } catch { std.Malformed { .. } => fail OmtError.Metadata { reason: "the metadata is not UTF-8" } }
+    let frame = OmtMetadataFrame { timestamp: header.timestamp, xml }
+    frame.validate()?
+    OmtFrame.Metadata(frame)
+}
+
+priv fn omt_decode_video(header: OmtHeader, payload: [u8]) -> OmtFrame fails { OmtError } {
+    if payload.len() < OMT_VIDEO_EXTENDED_HEADER_BYTES {
+        fail OmtError.Video { reason: "the extended header is short" }
+    }
+    let codec_token = omt_read_u32_le(payload, 0)
+    let .Some(codec) = OmtVideoCodec.from_token(codec_token) else {
+        fail OmtError.Codec { token: codec_token }
+    }
+    let width_signed = omt_read_u32_le(payload, 4).to_i32()
+    let height_signed = omt_read_u32_le(payload, 8).to_i32()
+    let rate_num_signed = omt_read_u32_le(payload, 12).to_i32()
+    let rate_den_signed = omt_read_u32_le(payload, 16).to_i32()
+    if width_signed <= 0 || height_signed <= 0 {
+        fail OmtError.Video { reason: "dimensions must be nonzero" }
+    }
+    if rate_num_signed <= 0 || rate_den_signed <= 0 {
+        fail OmtError.Video { reason: "the frame rate must fit the header" }
+    }
+    let aspect_ratio = std.f32.from_bits(omt_read_u32_le(payload, 20))
+    let flags = OmtVideoFlags { bits: omt_read_u32_le(payload, 24) }
+    let color_token = omt_read_u32_le(payload, 28)
+    let .Some(color_space) = OmtColorSpace.from_token(color_token) else {
+        fail OmtError.Video { reason: "unknown colour space" }
+    }
+    let metadata_length = header.metadata_length.to_u64()
+    let body = payload[OMT_VIDEO_EXTENDED_HEADER_BYTES..payload.len()]
+    if body.len() < metadata_length { fail OmtError.Length }
+    let data_length = body.len() - metadata_length
+    let data = body[..data_length]
+    let metadata = body[data_length..body.len()]
+    let frame = OmtVideoFrame {
+        timestamp: header.timestamp,
+        codec,
+        width: width_signed.to_u32(),
+        height: height_signed.to_u32(),
+        frame_rate_num: rate_num_signed.to_u32(),
+        frame_rate_den: rate_den_signed.to_u32(),
+        aspect_ratio,
+        flags,
+        color_space,
+        data: data.to_vec(),
+        metadata: metadata.to_vec(),
+    }
+    frame.validate()?
+    OmtFrame.Video(frame)
+}
+
+priv fn omt_decode_audio(header: OmtHeader, payload: [u8]) -> OmtFrame fails { OmtError } {
+    if payload.len() < OMT_AUDIO_EXTENDED_HEADER_BYTES {
+        fail OmtError.Audio { reason: "the extended header is short" }
+    }
+    let codec = omt_read_u32_le(payload, 0)
+    if codec != OMT_FPA1 { fail OmtError.Codec { token: codec } }
+    let rate_signed = omt_read_u32_le(payload, 4).to_i32()
+    let samples_signed = omt_read_u32_le(payload, 8).to_i32()
+    let channels_signed = omt_read_u32_le(payload, 12).to_i32()
+    if rate_signed < 0 { fail OmtError.Audio { reason: "negative rate" } }
+    if samples_signed < 0 { fail OmtError.Audio { reason: "negative samples" } }
+    if channels_signed <= 0 { fail OmtError.Audio { reason: "negative channels" } }
+    let active = omt_read_u32_le(payload, 16)
+    let metadata_length = header.metadata_length.to_u64()
+    let body = payload[OMT_AUDIO_EXTENDED_HEADER_BYTES..payload.len()]
+    if body.len() < metadata_length { fail OmtError.Length }
+    let data_length = body.len() - metadata_length
+    let channels = channels_signed.to_u32().to_u64()
+    if channels == 0 || channels > OMT_MAX_AUDIO_CHANNELS {
+        fail OmtError.Audio { reason: "there must be 1 to 32 channels" }
+    }
+    let samples = samples_signed.to_u32().to_u64()
+    if active & (0xFFFF_FFFFu32 ^ omt_channel_mask(channels)) != 0 {
+        fail OmtError.Audio { reason: "the active channel mask is out of range" }
+    }
+    let expected = channels.saturating_mul(samples).saturating_mul(4)
+    if data_length != expected {
+        fail OmtError.Audio { reason: "the sample data length is wrong" }
+    }
+    let data = body[..data_length]
+    let metadata = body[data_length..body.len()]
+    let planes: Vec<Vec<f32>> = []
+    let plane: u64 = 0
+    while plane < channels {
+        let start = plane * samples * 4
+        let plane_values: Vec<f32> = []
+        let sample: u64 = 0
+        while sample < samples {
+            let at = start + sample * 4
+            plane_values.push(std.f32.from_bits(omt_read_u32_le(data, at)))
+            sample += 1
+        }
+        planes.push(plane_values)
+        plane += 1
+    }
+    let frame = OmtAudioFrame {
+        timestamp: header.timestamp,
+        sample_rate: rate_signed.to_u32(),
+        channels: planes,
+        metadata: metadata.to_vec(),
+    }
+    frame.validate()?
+    OmtFrame.Audio(frame)
+}
+
+priv fn omt_channel_mask(channels: u64) -> u32 {
+    if channels >= 32 { 0xFFFF_FFFFu32 } else { (1u32 << channels.to_u32()) - 1 }
+}
+
+priv fn omt_check_metadata(metadata: [u8]) -> () fails { OmtError } {
+    if metadata.is_empty() { return }
+    if metadata.len() > OMT_MAX_METADATA_BYTES || metadata[metadata.len() - 1] != 0 {
+        fail OmtError.Metadata { reason: "the metadata must be null-terminated" }
+    }
+    let text = metadata[..metadata.len() - 1]
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == 0 { fail OmtError.Metadata { reason: "the metadata is not one UTF-8 string" } }
+        i += 1
+    }
+    let _ = try { std.text.from_utf8_slice(text)? } catch {
+        std.Malformed { .. } => fail OmtError.Metadata { reason: "the metadata is not one UTF-8 string" },
+    }
+}
+
+pub fn omt_read_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+pub fn omt_read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1].to_u32() << 8)
+        | (bytes[at + 2].to_u32() << 16)
+        | (bytes[at + 3].to_u32() << 24)
+}
+
+pub fn omt_read_u64_le(bytes: [u8], at: u64) -> u64 {
+    let lo = omt_read_u32_le(bytes, at).to_u64()
+    let hi = omt_read_u32_le(bytes, at + 4).to_u64()
+    lo | (hi << 32)
+}

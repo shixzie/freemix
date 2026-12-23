@@ -1,0 +1,335 @@
+namespace freemix.api
+
+pub const VMIX_COMPAT_VERSION: str = "29.0.0.1"
+
+/// Builds the stateless vMix compatibility view of one authority snapshot.
+pub fn snapshot_compat_state(snapshot: freemix.protocol.SnapshotMessage) -> VmixCompatState {
+    let inputs: Vec<VmixCompatInput> = []
+    for status in snapshot.inputs {
+        let kind = if status.lifecycle.category.len() > 0 {
+            status.lifecycle.category.clone()
+        } else {
+            "Input".clone()
+        }
+        inputs.push(VmixCompatInput.new(status.input, status.name.clone(), kind))
+    }
+    let recording = snapshot_any_recording(snapshot)
+    let streaming = snapshot_any_streaming(snapshot)
+    VmixCompatState {
+        version: VMIX_COMPAT_VERSION.clone(),
+        inputs,
+        active: snapshot.realized_program,
+        preview: snapshot.realized_preview,
+        overlays: VmixCompatState.empty_channels(),
+        previous_overlays: VmixCompatState.empty_channels(),
+        outputs: VmixCompatState.empty_outputs(),
+        recording,
+        streaming,
+        transition_millis: DEFAULT_TRANSITION_MILLIS,
+        transition_effect: freemix.protocol.TransitionFavoriteEffect.Mix(freemix.protocol.AutoTransitionKind.Fade),
+    }
+}
+
+priv fn snapshot_any_recording(snapshot: freemix.protocol.SnapshotMessage) -> bool {
+    for recording in snapshot.recordings {
+        if recording.desired_active {
+            return true
+        }
+    }
+    false
+}
+
+priv fn snapshot_any_streaming(snapshot: freemix.protocol.SnapshotMessage) -> bool {
+    for stream in snapshot.streams {
+        if stream.desired_running {
+            return true
+        }
+    }
+    false
+}
+
+priv fn snapshot_recorder_active(
+    snapshot: freemix.protocol.SnapshotMessage,
+    slot: freemix.protocol.WireRecorderSlot,
+) -> bool {
+    for recording in snapshot.recordings {
+        if recording.recorder.value == slot.value && recording.desired_active {
+            return true
+        }
+    }
+    false
+}
+
+priv fn snapshot_stream_running(
+    snapshot: freemix.protocol.SnapshotMessage,
+    target: freemix.protocol.WireStreamTargetId,
+) -> bool {
+    for stream in snapshot.streams {
+        if stream.target.value == target.value && stream.desired_running {
+            return true
+        }
+    }
+    false
+}
+
+pub fn vmix_main_recorder() -> freemix.protocol.WireRecorderSlot {
+    freemix.protocol.WireRecorderSlot { value: 1 }
+}
+
+pub fn submit_api_command(
+    caller: freemix.ingress.CallerContext,
+    payload: freemix.protocol.CommandPayload,
+    cmd_id: str,
+    expected_revision: Option<u64>,
+) -> ApiCommandAck needs { freemix.ingress.Authority } fails { ApiError } {
+    let command = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        id: cmd_id.clone(),
+        idempotency_key: cmd_id.clone(),
+        expected_revision,
+        deadline_ms: .None,
+        payload: payload.clone(),
+    }
+    let result = try {
+        freemix.ingress.Authority.submit(caller, command)?
+    } catch {
+        error => fail api_error_from_authority(error)
+    }
+    match result {
+        .Accepted { id, revision, scheduled_frame } => ApiCommandAck {
+            accepted: true,
+            id,
+            revision,
+            scheduled_frame,
+        },
+        .Rejected { code, message, current_revision, retryable, .. } => fail ApiError.CommandRejected {
+            code,
+            message,
+            current_revision,
+            retryable,
+        },
+    }
+}
+
+pub fn submit_api_payloads(
+    caller: freemix.ingress.CallerContext,
+    payloads: Vec<freemix.protocol.CommandPayload>,
+    id_prefix: str,
+    expected_revision: Option<u64>,
+) -> Vec<ApiCommandAck> needs { freemix.ingress.Authority } fails { ApiError } {
+    let acks: Vec<ApiCommandAck> = []
+    for i in 0..payloads.len() {
+        let command_id = if payloads.len() == 1u64 {
+            id_prefix.clone()
+        } else {
+            "${id_prefix}-${i + 1}"
+        }
+        acks.push(submit_api_command(caller, payloads[i].clone(), command_id, expected_revision)?)
+    }
+    acks
+}
+
+pub fn execute_vmix_translation(
+    caller: freemix.ingress.CallerContext,
+    snapshot: freemix.protocol.SnapshotMessage,
+    state: VmixCompatState,
+    translation: VmixTranslation,
+    cmd_id: str,
+) -> Vec<ApiCommandAck> needs { freemix.ingress.Authority } fails { ApiError } {
+    match translation {
+        .Protocol(payload) => {
+            let acks: Vec<ApiCommandAck> = []
+            acks.push(submit_api_command(caller, payload, cmd_id, .None)?)
+            acks
+        }
+        .Unsupported(report) => {
+            let detail = if report.reason.len() > 0 {
+                report.reason.clone()
+            } else {
+                report.function.clone()
+            }
+            fail ApiError.Unsupported { detail }
+        }
+        .Compat(intent) => execute_vmix_intent(caller, snapshot, state, intent, cmd_id)?,
+    }
+}
+
+pub fn execute_vmix_intent(
+    caller: freemix.ingress.CallerContext,
+    snapshot: freemix.protocol.SnapshotMessage,
+    state: VmixCompatState,
+    intent: VmixIntent,
+    cmd_id: str,
+) -> Vec<ApiCommandAck> needs { freemix.ingress.Authority } fails { ApiError } {
+    match intent {
+        .CutTo { input } => {
+            let payloads: Vec<freemix.protocol.CommandPayload> = [
+                freemix.protocol.CommandPayload.SelectPreview { input },
+                freemix.protocol.CommandPayload.Cut,
+            ].to_vec()
+            submit_api_payloads(caller, payloads, cmd_id, .None)?
+        }
+        .Fade { input, effect, duration_millis } => {
+            let duration_frames = api_ms_to_frames(duration_millis, snapshot.frame_rate)?
+            let transition_payload = match effect {
+                .Cut => freemix.protocol.CommandPayload.Cut,
+                .Mix(kind) => match kind {
+                    .Fade => freemix.protocol.CommandPayload.Fade { duration_frames },
+                    other => freemix.protocol.CommandPayload.Transition {
+                        kind: other.clone(),
+                        duration_frames,
+                    },
+                },
+                .Stinger { .. } => fail ApiError.BadRequest { detail: "stinger transitions are not supported" },
+            }
+            let payloads: Vec<freemix.protocol.CommandPayload> = []
+            match input {
+                .Some(target) => payloads.push(freemix.protocol.CommandPayload.SelectPreview { input: target }),
+                .None => (),
+            }
+            payloads.push(transition_payload)
+            submit_api_payloads(caller, payloads, cmd_id, .None)?
+        }
+        .SetTransitionDuration { millis } => {
+            let _ = millis
+            fail ApiError.Unsupported { detail: "transition durations are not persisted by the stateless compatibility adapter" }
+        }
+        .SetTransitionEffect { effect } => {
+            let _ = effect
+            fail ApiError.Unsupported { detail: "transition effects are not persisted by the stateless compatibility adapter" }
+        }
+        .ToggleOverlay { channel, input } => {
+            let payload = freemix.protocol.CommandPayload.SetOverlay {
+                channel: freemix.protocol.WireOverlayChannelId { number: channel },
+                source: .Some(input),
+                active: true,
+                duration_frames: 1,
+            }
+            let acks: Vec<ApiCommandAck> = []
+            acks.push(submit_api_command(caller, payload, cmd_id, .None)?)
+            acks
+        }
+        .RestoreOverlay { channel } => {
+            let _ = channel
+            fail ApiError.Unsupported { detail: "overlay last-input history is unavailable in the stateless compatibility adapter" }
+        }
+        .ToggleRecording => {
+            let slot = vmix_main_recorder()
+            let active = snapshot_recorder_active(snapshot, slot)
+            let payload = if active {
+                freemix.protocol.CommandPayload.RecordStop { recorder: slot }
+            } else {
+                freemix.protocol.CommandPayload.RecordStart { recorder: slot }
+            }
+            let acks: Vec<ApiCommandAck> = []
+            acks.push(submit_api_command(caller, payload, cmd_id, .None)?)
+            acks
+        }
+        .ToggleStreaming { stream } => {
+            let targets: Vec<freemix.protocol.WireStreamTargetId> = []
+            match stream {
+                .Some(index) => targets.push(freemix.protocol.WireStreamTargetId { value: index.to_u64() + 1u64 }),
+                .None => {
+                    for item in snapshot.streams {
+                        targets.push(item.target)
+                    }
+                    if targets.len() == 0 {
+                        targets.push(freemix.protocol.WireStreamTargetId { value: 1 })
+                    }
+                }
+            }
+            let any_running = snapshot_any_streaming(snapshot)
+            let enabled = !any_running
+            let payloads: Vec<freemix.protocol.CommandPayload> = []
+            for target in targets {
+                if enabled {
+                    payloads.push(freemix.protocol.CommandPayload.StreamStart { target })
+                } else {
+                    payloads.push(freemix.protocol.CommandPayload.StreamStop { target })
+                }
+            }
+            submit_api_payloads(caller, payloads, cmd_id, .None)?
+        }
+        .ToggleFadeToBlack => {
+            let active = !snapshot.desired_fade_to_black.target_active
+            let duration_frames = api_ms_to_frames(state.transition_millis, snapshot.frame_rate)?
+            let payload = freemix.protocol.CommandPayload.SetFadeToBlack { active, duration_frames }
+            let acks: Vec<ApiCommandAck> = []
+            acks.push(submit_api_command(caller, payload, cmd_id, .None)?)
+            acks
+        }
+        .AllOverlaysOff => {
+            let payloads: Vec<freemix.protocol.CommandPayload> = []
+            for channel in 1u8..=8u8 {
+                payloads.push(freemix.protocol.CommandPayload.SetOverlay {
+                    channel: freemix.protocol.WireOverlayChannelId { number: channel },
+                    source: .None,
+                    active: false,
+                    duration_frames: 1,
+                })
+            }
+            submit_api_payloads(caller, payloads, cmd_id, .None)?
+        }
+        .SetRecording { enabled } => {
+            let slot = vmix_main_recorder()
+            let payload = if enabled {
+                freemix.protocol.CommandPayload.RecordStart { recorder: slot }
+            } else {
+                freemix.protocol.CommandPayload.RecordStop { recorder: slot }
+            }
+            let acks: Vec<ApiCommandAck> = []
+            acks.push(submit_api_command(caller, payload, cmd_id, .None)?)
+            acks
+        }
+        .SetStreaming { enabled, stream } => {
+            let targets: Vec<freemix.protocol.WireStreamTargetId> = []
+            match stream {
+                .Some(index) => targets.push(freemix.protocol.WireStreamTargetId { value: index.to_u64() + 1u64 }),
+                .None => {
+                    for item in snapshot.streams {
+                        targets.push(item.target)
+                    }
+                    if targets.len() == 0 {
+                        targets.push(freemix.protocol.WireStreamTargetId { value: 1 })
+                    }
+                }
+            }
+            let payloads: Vec<freemix.protocol.CommandPayload> = []
+            for target in targets {
+                if enabled {
+                    payloads.push(freemix.protocol.CommandPayload.StreamStart { target })
+                } else {
+                    payloads.push(freemix.protocol.CommandPayload.StreamStop { target })
+                }
+            }
+            submit_api_payloads(caller, payloads, cmd_id, .None)?
+        }
+        .AddNetworkStream { url, name } => {
+            if url.len() > 2_048u64 {
+                fail ApiError.BadRequest { detail: "network stream URL exceeds 2048 bytes" }
+            }
+            let max_id: u64 = 0
+            for input in snapshot.inputs {
+                if input.input.value > max_id {
+                    max_id = input.input.value
+                }
+            }
+            if max_id == 18_446_744_073_709_551_615u64 {
+                fail ApiError.Unavailable { detail: "no input identifier is available" }
+            }
+            let input_id = freemix.protocol.WireInputId { value: max_id + 1u64 }
+            let input_name = match name {
+                .Some(value) => if value.len() > 0 { value.clone() } else { "Network Stream".clone() },
+                .None => "Network Stream".clone(),
+            }
+            let payload = freemix.protocol.CommandPayload.AddInput {
+                input: input_id,
+                name: input_name,
+                source: freemix.protocol.LiveInputSource.NetworkStream { url: url.clone() },
+            }
+            let acks: Vec<ApiCommandAck> = []
+            acks.push(submit_api_command(caller, payload, cmd_id, .None)?)
+            acks
+        }
+    }
+}

@@ -1,0 +1,1877 @@
+namespace freemix.network
+
+/// Maximum accepted SDP text size in bytes.
+pub const WEBRTC_MAX_SDP_BYTES: u64 = 16 * 1024
+/// Maximum number of SDP lines.
+pub const WEBRTC_MAX_SDP_LINES: u64 = 512
+/// Maximum bytes per SDP line, excluding the CRLF terminator.
+pub const WEBRTC_MAX_LINE_BYTES: u64 = 1024
+/// Maximum number of media sections per description.
+pub const WEBRTC_MAX_MEDIA_SECTIONS: u64 = 4
+/// Maximum payload types listed on one `m=` line.
+pub const WEBRTC_MAX_PAYLOAD_TYPES: u64 = 64
+/// Maximum supported codecs retained per media section.
+pub const WEBRTC_MAX_CODECS_PER_SECTION: u64 = 16
+/// Maximum `fmtp` parameters per codec.
+pub const WEBRTC_MAX_FMTP_PARAMS: u64 = 12
+/// Maximum RTCP feedback entries per codec.
+pub const WEBRTC_MAX_FEEDBACK_PER_CODEC: u64 = 8
+/// Maximum candidates embedded in one media section.
+pub const WEBRTC_MAX_CANDIDATES_PER_SECTION: u64 = 16
+pub const WEBRTC_MAX_MID_BYTES: u64 = 64
+pub const WEBRTC_MAX_FOUNDATION_BYTES: u64 = 32
+pub const WEBRTC_MAX_HOSTNAME_BYTES: u64 = 253
+pub const WEBRTC_MAX_CANDIDATE_TOKENS: u64 = 24
+pub const WEBRTC_MAX_CANDIDATE_PRIORITY: u32 = 2_147_483_647
+pub const WEBRTC_FIRST_DYNAMIC_PAYLOAD_TYPE: u8 = 96
+pub const WEBRTC_LAST_PAYLOAD_TYPE: u8 = 127
+
+@derive(Eq, Show)
+pub enum WebrtcSdpError {
+    TooLarge { actual: u64, maximum: u64 }
+    TooManyLines { maximum: u64 }
+    LineTooLong { line: u64, maximum: u64 }
+    MissingFinalCrlf
+    BareLineEnding { line: u64 }
+    MalformedLine { line: u64 }
+    UnexpectedLine { line: u64, kind: str }
+    UnsupportedLine { line: u64, kind: str }
+    UnsupportedVersion
+    InvalidOrigin
+    InvalidSessionName
+    InvalidTiming
+    InvalidConnection
+    InvalidBandwidth
+    InvalidMediaLine
+    UnsupportedMediaKind { kind: str }
+    InsecureProfile { profile: str }
+    RejectedMediaSection { mid: Option<str> }
+    TooManyMediaSections { maximum: u64 }
+    NoMediaSections
+    TooManyPayloadTypes { maximum: u64 }
+    InvalidPayloadType
+    DuplicatePayloadType { pt: u8 }
+    UnlistedPayloadType { pt: u8 }
+    DuplicateAttribute { name: str }
+    UnsupportedAttribute { name: str }
+    UnsupportedGroup { semantics: str }
+    SimulcastUnsupported
+    InvalidMid
+    MissingMid
+    DuplicateMid { mid: str }
+    MissingIceCredentials { mid: str }
+    InvalidIceUfrag
+    InvalidIcePwd
+    MissingFingerprint { mid: str }
+    UnsupportedFingerprintAlgorithm { algorithm: str }
+    InvalidFingerprint
+    MissingSetup { mid: str }
+    InvalidSetup
+    RtcpMuxRequired { mid: str }
+    InvalidRtpmap
+    CodecKindMismatch { payload_type: u8 }
+    PreferenceKindMismatch { codec: str }
+    InvalidFmtp
+    UnsupportedFmtpParameter { key: str }
+    TooManyFmtpParameters { maximum: u64 }
+    InvalidRtcpFeedback
+    UnsupportedRtcpFeedback { value: str }
+    TooManyFeedback { maximum: u64 }
+    TooManyCodecs { maximum: u64 }
+    NoSupportedCodec { mid: str }
+    InvalidCandidate
+    UnsupportedCandidateComponent
+    UnsupportedCandidateTransport { transport: str }
+    UnsupportedCandidateType { kind: str }
+    UnsupportedCandidateExtension { key: str }
+    TooManyCandidates { maximum: u64 }
+    UnbundledMedia { mid: str }
+    UnknownBundleMid { mid: str }
+    InconsistentBundleTransport
+    NoCommonCodec { mid: str }
+    EmptyCodecPreferences
+    InvalidAnswerSetup
+    BitrateCapExceeded { requested: u64, maximum: u64 }
+    PayloadTypesExhausted
+    AnswerMismatch { reason: str }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WebrtcSdpMediaKind { Audio, Video }
+
+pub fn WebrtcSdpMediaKind.as_str(k: WebrtcSdpMediaKind) -> str {
+    match k {
+        .Audio => "audio",
+        .Video => "video",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WebrtcSdpDirection { SendRecv, SendOnly, RecvOnly, Inactive }
+
+pub fn WebrtcSdpDirection.as_str(d: WebrtcSdpDirection) -> str {
+    match d {
+        .SendRecv => "sendrecv",
+        .SendOnly => "sendonly",
+        .RecvOnly => "recvonly",
+        .Inactive => "inactive",
+    }
+}
+
+pub fn WebrtcSdpDirection.sends(d: WebrtcSdpDirection) -> bool {
+    d is .SendRecv || d is .SendOnly
+}
+
+pub fn WebrtcSdpDirection.receives(d: WebrtcSdpDirection) -> bool {
+    d is .SendRecv || d is .RecvOnly
+}
+
+pub fn WebrtcSdpDirection.from_flags(sends: bool, receives: bool) -> WebrtcSdpDirection {
+    if sends && receives { .SendRecv }
+    else if sends { .SendOnly }
+    else if receives { .RecvOnly }
+    else { .Inactive }
+}
+
+pub fn WebrtcSdpDirection.reversed(d: WebrtcSdpDirection) -> WebrtcSdpDirection {
+    WebrtcSdpDirection.from_flags(d.receives(), d.sends())
+}
+
+pub fn WebrtcSdpDirection.intersect(a: WebrtcSdpDirection, b: WebrtcSdpDirection) -> WebrtcSdpDirection {
+    WebrtcSdpDirection.from_flags(a.sends() && b.sends(), a.receives() && b.receives())
+}
+
+priv fn webrtc_direction_parse(name: str) -> Option<WebrtcSdpDirection> {
+    if name == "sendrecv" { return .Some(.SendRecv) }
+    if name == "sendonly" { return .Some(.SendOnly) }
+    if name == "recvonly" { return .Some(.RecvOnly) }
+    if name == "inactive" { return .Some(.Inactive) }
+    .None
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WebrtcSetupRole { ActPass, Active, Passive }
+
+pub fn WebrtcSetupRole.as_str(r: WebrtcSetupRole) -> str {
+    match r {
+        .ActPass => "actpass",
+        .Active => "active",
+        .Passive => "passive",
+    }
+}
+
+priv fn webrtc_setup_parse(value: str) -> Option<WebrtcSetupRole> {
+    if value == "actpass" { .Some(.ActPass) }
+    else if value == "active" { .Some(.Active) }
+    else if value == "passive" { .Some(.Passive) }
+    else { .None }
+}
+
+priv fn webrtc_ice_chars(text: str, minimum: u64, maximum: u64) -> bool {
+    if text.len() < minimum || text.len() > maximum { return false }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '+' || b == '/'
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+@derive(Eq, Hash)
+pub struct WebrtcIceCredentials {
+    pub ufrag: str
+    pub pwd: str
+}
+
+pub fn WebrtcIceCredentials.new(ufrag: str, pwd: str) -> WebrtcIceCredentials fails { WebrtcSdpError } {
+    if !webrtc_ice_chars(ufrag, 4, 256) { fail WebrtcSdpError.InvalidIceUfrag }
+    if !webrtc_ice_chars(pwd, 22, 256) { fail WebrtcSdpError.InvalidIcePwd }
+    WebrtcIceCredentials { ufrag: ufrag.clone(), pwd: pwd.clone() }
+}
+
+pub fn WebrtcIceCredentials.ufrag(c: WebrtcIceCredentials) -> str { c.ufrag.clone() }
+pub fn WebrtcIceCredentials.pwd(c: WebrtcIceCredentials) -> str { c.pwd.clone() }
+
+impl std.Show for WebrtcIceCredentials {
+    fn show(c: Self, mut out: str) {
+        let u = c.ufrag.clone()
+        out.push("WebrtcIceCredentials(ufrag=")
+        out.push(u)
+        out.push(", pwd=[REDACTED])")
+    }
+}
+
+@derive(Eq, Hash)
+pub struct WebrtcFingerprint {
+    pub digest: Vec<u8>
+}
+
+pub fn WebrtcFingerprint.new(digest: Vec<u8>) -> WebrtcFingerprint fails { WebrtcSdpError } {
+    if digest.len() != 32 { fail WebrtcSdpError.InvalidFingerprint }
+    WebrtcFingerprint { digest: digest.clone() }
+}
+
+pub fn WebrtcFingerprint.format(f: WebrtcFingerprint) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("sha-256 ")
+    let i: u64 = 0
+    while i < f.digest.len() {
+        if i > 0 { out.push_byte(':') }
+        let b = f.digest[i]
+        out.push_byte(std.enc.hex_digit_upper((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_upper((b & 0x0F).to_u64()))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+impl std.Show for WebrtcFingerprint {
+    fn show(f: Self, mut out: str) {
+        out.push(f.format())
+    }
+}
+
+pub fn WebrtcFingerprint.parse(value: str) -> WebrtcFingerprint fails { WebrtcSdpError } {
+    let .Some((algorithm, hex)) = hls_split_once_char(value, ' ') else {
+        fail WebrtcSdpError.InvalidFingerprint
+    }
+    if OmtDnsName.lower_ascii(algorithm) != "sha-256" {
+        fail WebrtcSdpError.UnsupportedFingerprintAlgorithm { algorithm: OmtDnsName.lower_ascii(algorithm) }
+    }
+    let digest: Vec<u8> = []
+    let octets = hex.split(":")
+    for octet in octets {
+        if octet.len() != 2 { fail WebrtcSdpError.InvalidFingerprint }
+        let hi = std.enc.hex_nibble(std.text.byte(octet, 0)) ?? {
+            fail WebrtcSdpError.InvalidFingerprint
+        }
+        let lo = std.enc.hex_nibble(std.text.byte(octet, 1)) ?? {
+            fail WebrtcSdpError.InvalidFingerprint
+        }
+        digest.push((hi << 4) | lo)
+    }
+    if digest.len() != 32 { fail WebrtcSdpError.InvalidFingerprint }
+    WebrtcFingerprint { digest }
+}
+
+pub fn WebrtcFingerprint.eq_bytes(f: WebrtcFingerprint, other: WebrtcFingerprint) -> bool {
+    if f.digest.len() != other.digest.len() { return false }
+    let i: u64 = 0
+    while i < f.digest.len() {
+        if f.digest[i] != other.digest[i] { return false }
+        i += 1
+    }
+    true
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WebrtcCodecName { Opus, H264, Vp8 }
+
+pub fn WebrtcCodecName.kind(c: WebrtcCodecName) -> WebrtcSdpMediaKind {
+    if c == .Opus { .Audio } else { .Video }
+}
+
+pub fn WebrtcCodecName.rtpmap(c: WebrtcCodecName) -> str {
+    match c {
+        .Opus => "opus/48000/2",
+        .H264 => "H264/90000",
+        .Vp8 => "VP8/90000",
+    }
+}
+
+pub fn WebrtcCodecName.clock_rate(c: WebrtcCodecName) -> u32 {
+    if c == .Opus { 48_000 } else { 90_000 }
+}
+
+pub fn WebrtcCodecName.label(c: WebrtcCodecName) -> str {
+    match c {
+        .Opus => "Opus",
+        .H264 => "H264",
+        .Vp8 => "Vp8",
+    }
+}
+
+priv fn webrtc_parse_rtpmap(encoding: str) -> CodecParse fails { WebrtcSdpError } {
+    let parts = encoding.split("/")
+    if parts.len() < 2 || parts.len() > 3 {
+        fail WebrtcSdpError.InvalidRtpmap
+    }
+    let name = parts[0]
+    let clock = parts[1]
+    let channels: Option<str> = if parts.len() == 3 { Option.Some(parts[2].clone()) } else { Option.None }
+    if name.is_empty() {
+        fail WebrtcSdpError.InvalidRtpmap
+    }
+    let .Some(clock_value) = hls_parse_digits(clock) else {
+        fail WebrtcSdpError.InvalidRtpmap
+    }
+    if clock_value > 4_294_967_295u64 { fail WebrtcSdpError.InvalidRtpmap }
+    let lower = OmtDnsName.lower_ascii(name)
+    let codec: Option<WebrtcCodecName> = .None
+    if lower == "opus" { codec = .Some(.Opus) }
+    else if lower == "h264" { codec = .Some(.H264) }
+    else if lower == "vp8" { codec = .Some(.Vp8) }
+    let .Some(found) = codec else { return CodecParse { codec: .None } }
+    let expected_channels: Option<str> = if found == .Opus { .Some("2") } else { .None }
+    if clock != std.text.show(found.clock_rate()) || channels != expected_channels {
+        fail WebrtcSdpError.InvalidRtpmap
+    }
+    CodecParse { codec: .Some(found) }
+}
+
+priv struct CodecParse { pub codec: Option<WebrtcCodecName> }
+
+pub fn WebrtcCodecName.to_string(c: WebrtcCodecName) -> str {
+    match c {
+        .Opus => "opus",
+        .H264 => "h264",
+        .Vp8 => "vp8",
+    }
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct WebrtcFmtpParam {
+    pub key: str
+    pub value: str
+}
+
+pub fn WebrtcFmtpParam.new(key: str, value: str) -> WebrtcFmtpParam {
+    WebrtcFmtpParam { key: key.clone(), value: value.clone() }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WebrtcRtcpFeedback { Nack, NackPli, CcmFir, GoogRemb, TransportCc }
+
+pub fn WebrtcRtcpFeedback.as_str(f: WebrtcRtcpFeedback) -> str {
+    match f {
+        .Nack => "nack",
+        .NackPli => "nack pli",
+        .CcmFir => "ccm fir",
+        .GoogRemb => "goog-remb",
+        .TransportCc => "transport-cc",
+    }
+}
+
+priv fn webrtc_feedback_parse(value: str) -> Option<WebrtcRtcpFeedback> {
+    if value == "nack" { .Some(.Nack) }
+    else if value == "nack pli" { .Some(.NackPli) }
+    else if value == "ccm fir" { .Some(.CcmFir) }
+    else if value == "goog-remb" { .Some(.GoogRemb) }
+    else if value == "transport-cc" { .Some(.TransportCc) }
+    else { .None }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WebrtcSdpCodec {
+    pub payload_type: u8
+    pub name: WebrtcCodecName
+    pub fmtp: Vec<WebrtcFmtpParam>
+    pub feedback: Vec<WebrtcRtcpFeedback>
+}
+
+pub fn WebrtcSdpCodec.fmtp_value(c: WebrtcSdpCodec, key: str) -> Option<str> {
+    for param in c.fmtp {
+        if param.key == key { return .Some(param.value.clone()) }
+    }
+    .None
+}
+
+pub fn WebrtcSdpCodec.h264_profile_idc(c: WebrtcSdpCodec) -> Option<u8> {
+    if c.name == .H264 { .Some(webrtc_h264_profile_idc(c.fmtp)) } else { .None }
+}
+
+pub fn WebrtcSdpCodec.h264_packetization_mode(c: WebrtcSdpCodec) -> Option<u8> {
+    if c.name == .H264 { .Some(webrtc_h264_packetization_mode(c.fmtp)) } else { .None }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WebrtcCodecPreference {
+    pub name: WebrtcCodecName
+    pub fmtp: Vec<WebrtcFmtpParam>
+    pub feedback: Vec<WebrtcRtcpFeedback>
+}
+
+pub fn WebrtcCodecPreference.opus() -> WebrtcCodecPreference {
+    WebrtcCodecPreference {
+        name: .Opus,
+        fmtp: [WebrtcFmtpParam.new("minptime", "10"), WebrtcFmtpParam.new("useinbandfec", "1")],
+        feedback: [.TransportCc],
+    }
+}
+
+fn webrtc_video_feedback() -> Vec<WebrtcRtcpFeedback> {
+    [.GoogRemb, .TransportCc, .CcmFir, .Nack, .NackPli]
+}
+
+pub fn WebrtcCodecPreference.vp8() -> WebrtcCodecPreference {
+    WebrtcCodecPreference { name: .Vp8, fmtp: [], feedback: webrtc_video_feedback() }
+}
+
+pub fn WebrtcCodecPreference.h264_constrained_baseline() -> WebrtcCodecPreference {
+    WebrtcCodecPreference {
+        name: .H264,
+        fmtp: [
+            WebrtcFmtpParam.new("level-asymmetry-allowed", "1"),
+            WebrtcFmtpParam.new("packetization-mode", "1"),
+            WebrtcFmtpParam.new("profile-level-id", "42e01f"),
+        ],
+        feedback: webrtc_video_feedback(),
+    }
+}
+
+pub fn WebrtcCodecPreference.accepts(p: WebrtcCodecPreference, offered: WebrtcSdpCodec) -> bool {
+    if p.name != offered.name { return false }
+    if p.name == .H264 {
+        webrtc_h264_profile_idc(p.fmtp) == webrtc_h264_profile_idc(offered.fmtp)
+            && webrtc_h264_packetization_mode(p.fmtp) == webrtc_h264_packetization_mode(offered.fmtp)
+    } else {
+        true
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WebrtcCandidateType { Host, ServerReflexive, Relay }
+
+pub fn WebrtcCandidateType.as_str(k: WebrtcCandidateType) -> str {
+    match k {
+        .Host => "host",
+        .ServerReflexive => "srflx",
+        .Relay => "relay",
+    }
+}
+
+@derive(Eq, Hash, std.Json)
+pub struct WebrtcSdpCandidate {
+    pub foundation: str
+    pub priority: u32
+    pub address: str
+    pub port: u16
+    pub kind: WebrtcCandidateType
+    pub related_address: Option<str>
+    pub related_port: Option<u16>
+    pub ufrag: Option<str>
+}
+
+pub fn WebrtcSdpCandidate.parse(text: str) -> WebrtcSdpCandidate fails { WebrtcSdpError } {
+    if !text.starts_with("candidate:") { fail WebrtcSdpError.InvalidCandidate }
+    WebrtcSdpCandidate.parse_value(text[10..])?
+}
+
+pub fn WebrtcSdpCandidate.parse_value(value: str) -> WebrtcSdpCandidate fails { WebrtcSdpError } {
+    if value.len() > WEBRTC_MAX_LINE_BYTES { fail WebrtcSdpError.InvalidCandidate }
+    let tokens = webrtc_split_spaces(value)
+    if tokens.len() > WEBRTC_MAX_CANDIDATE_TOKENS || tokens.len() < 8 {
+        fail WebrtcSdpError.InvalidCandidate
+    }
+    for token in tokens {
+        if token.is_empty() { fail WebrtcSdpError.InvalidCandidate }
+    }
+    let foundation = tokens[0]
+    let component = tokens[1]
+    let transport = tokens[2]
+    let priority_text = tokens[3]
+    let address = tokens[4]
+    let port_text = tokens[5]
+    let typ = tokens[6]
+    let kind_text = tokens[7]
+    if !webrtc_ice_chars(foundation, 1, WEBRTC_MAX_FOUNDATION_BYTES) || typ != "typ" {
+        fail WebrtcSdpError.InvalidCandidate
+    }
+    if component != "1" { fail WebrtcSdpError.UnsupportedCandidateComponent }
+    if OmtDnsName.lower_ascii(transport) != "udp" {
+        fail WebrtcSdpError.UnsupportedCandidateTransport { transport: OmtDnsName.lower_ascii(transport) }
+    }
+    let .Some(priority_value) = hls_parse_digits(priority_text) else {
+        fail WebrtcSdpError.InvalidCandidate
+    }
+    if priority_value == 0 || priority_value > WEBRTC_MAX_CANDIDATE_PRIORITY.to_u64() {
+        fail WebrtcSdpError.InvalidCandidate
+    }
+    webrtc_validate_address(address)?
+    let .Some(port_value) = hls_parse_digits(port_text) else {
+        fail WebrtcSdpError.InvalidCandidate
+    }
+    if port_value == 0 || port_value > 65_535 { fail WebrtcSdpError.InvalidCandidate }
+    let kind: WebrtcCandidateType = if kind_text == "host" { .Host }
+        else if kind_text == "srflx" { .ServerReflexive }
+        else if kind_text == "relay" { .Relay }
+        else { fail WebrtcSdpError.UnsupportedCandidateType { kind: kind_text.clone() } }
+    if (tokens.len() - 8) % 2 != 0 { fail WebrtcSdpError.InvalidCandidate }
+    let raddr: Option<str> = .None
+    let rport: Option<u16> = .None
+    let ufrag: Option<str> = .None
+    let seen: Vec<str> = []
+    let index: u64 = 8
+    while index < tokens.len() {
+        let key = tokens[index]
+        let value = tokens[index + 1]
+        for existing in seen {
+            if existing == key { fail WebrtcSdpError.InvalidCandidate }
+        }
+        seen.push(key.clone())
+        if key == "raddr" {
+            webrtc_validate_address(value)?
+            raddr = .Some(value.clone())
+        } else if key == "rport" {
+            let .Some(v) = hls_parse_digits(value) else { fail WebrtcSdpError.InvalidCandidate }
+            if v > 65_535 { fail WebrtcSdpError.InvalidCandidate }
+            rport = .Some(v.to_u16())
+        } else if key == "ufrag" {
+            if !webrtc_ice_chars(value, 4, 256) { fail WebrtcSdpError.InvalidCandidate }
+            ufrag = .Some(value.clone())
+        } else if key == "generation" || key == "network-id" || key == "network-cost" {
+            let .Some(v) = hls_parse_digits(value) else { fail WebrtcSdpError.InvalidCandidate }
+            if v > 4_294_967_295u64 { fail WebrtcSdpError.InvalidCandidate }
+        } else {
+            fail WebrtcSdpError.UnsupportedCandidateExtension { key: key.clone() }
+        }
+        index += 2
+    }
+    let has_raddr = raddr is .Some(_)
+    let has_rport = rport is .Some(_)
+    if has_raddr != has_rport { fail WebrtcSdpError.InvalidCandidate }
+    if kind == .Host && has_raddr { fail WebrtcSdpError.InvalidCandidate }
+    WebrtcSdpCandidate {
+        foundation: foundation.clone(),
+        priority: priority_value.to_u32(),
+        address: address.clone(),
+        port: port_value.to_u16(),
+        kind,
+        related_address: raddr,
+        related_port: rport,
+        ufrag,
+    }
+}
+
+pub fn WebrtcSdpCandidate.format(c: WebrtcSdpCandidate) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("candidate:")
+    out.push_str(c.foundation)
+    out.push_str(" 1 udp ")
+    out.push_str(std.text.show(c.priority))
+    out.push_byte(' ')
+    out.push_str(c.address)
+    out.push_byte(' ')
+    out.push_str(std.text.show(c.port))
+    out.push_str(" typ ")
+    out.push_str(c.kind.as_str())
+    if c.related_address is .Some(address) && c.related_port is .Some(port) {
+        out.push_str(" raddr ")
+        out.push_str(address)
+        out.push_str(" rport ")
+        out.push_str(std.text.show(port))
+    }
+    if c.ufrag is .Some(ufrag) {
+        out.push_str(" ufrag ")
+        out.push_str(ufrag)
+    }
+    out.to_str() ?? ""
+}
+
+impl std.Show for WebrtcSdpCandidate {
+    fn show(c: Self, mut out: str) {
+        out.push(c.format())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Origin, media section, and description
+
+@derive(Eq, Show, std.Json)
+pub struct WebrtcOrigin {
+    pub username: str
+    pub session_id: u64
+    pub session_version: u64
+    pub address: str
+}
+
+priv fn webrtc_validate_origin(value: str) -> WebrtcOrigin fails { WebrtcSdpError } {
+    let tokens = webrtc_split_spaces(value)
+    if tokens.len() != 6 { fail WebrtcSdpError.InvalidOrigin }
+    if tokens[3] != "IN" { fail WebrtcSdpError.InvalidOrigin }
+    let username = tokens[0]
+    if username.is_empty() { fail WebrtcSdpError.InvalidOrigin }
+    let i: u64 = 0
+    while i < username.len() {
+        let b = std.text.byte(username, i)
+        if b < 0x21 || b > 0x7e { fail WebrtcSdpError.InvalidOrigin }
+        i += 1
+    }
+    let address = tokens[5]
+    let .Some(family) = webrtc_ip_family(address) else { fail WebrtcSdpError.InvalidOrigin }
+    if family != tokens[4] { fail WebrtcSdpError.InvalidOrigin }
+    let .Some(session_id) = hls_parse_digits(tokens[1]) else { fail WebrtcSdpError.InvalidOrigin }
+    let .Some(session_version) = hls_parse_digits(tokens[2]) else { fail WebrtcSdpError.InvalidOrigin }
+    WebrtcOrigin {
+        username: username.clone(),
+        session_id,
+        session_version,
+        address: address.clone(),
+    }
+}
+
+@derive(Eq, Show)
+pub struct WebrtcMediaSection {
+    pub kind: WebrtcSdpMediaKind
+    pub port: u16
+    pub mid: str
+    pub direction: WebrtcSdpDirection
+    pub ice: WebrtcIceCredentials
+    pub fingerprint: WebrtcFingerprint
+    pub setup: WebrtcSetupRole
+    pub codecs: Vec<WebrtcSdpCodec>
+    pub max_bitrate_bps: Option<u64>
+    pub candidates: Vec<WebrtcSdpCandidate>
+    pub end_of_candidates: bool
+}
+
+@derive(Eq, Show)
+pub struct WebrtcSdp {
+    pub origin: WebrtcOrigin
+    pub bundle: Vec<str>
+    pub media: Vec<WebrtcMediaSection>
+}
+
+@derive(Eq, Show)
+pub struct WebrtcLocalEndpoint {
+    pub ice: WebrtcIceCredentials
+    pub fingerprint: WebrtcFingerprint
+    pub setup_when_actpass: WebrtcSetupRole
+    pub audio: Vec<WebrtcCodecPreference>
+    pub video: Vec<WebrtcCodecPreference>
+    pub audio_direction: WebrtcSdpDirection
+    pub video_direction: WebrtcSdpDirection
+    pub max_video_bitrate_bps: u64
+}
+
+priv fn webrtc_is_mid(text: str) -> bool {
+    if text.is_empty() || text.len() > WEBRTC_MAX_MID_BYTES { return false }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn WebrtcLocalEndpoint.validate(e: WebrtcLocalEndpoint) -> () fails { WebrtcSdpError } {
+    if e.setup_when_actpass == .ActPass { fail WebrtcSdpError.InvalidAnswerSetup }
+    if e.audio.is_empty() && e.video.is_empty() { fail WebrtcSdpError.EmptyCodecPreferences }
+    if e.max_video_bitrate_bps == 0 || e.max_video_bitrate_bps > WEBRTC_MAX_VIDEO_BITRATE_BPS {
+        fail WebrtcSdpError.BitrateCapExceeded {
+            requested: e.max_video_bitrate_bps,
+            maximum: WEBRTC_MAX_VIDEO_BITRATE_BPS,
+        }
+    }
+    if e.audio.len() > WEBRTC_MAX_CODECS_PER_SECTION {
+        fail WebrtcSdpError.TooManyCodecs { maximum: WEBRTC_MAX_CODECS_PER_SECTION }
+    }
+    if e.video.len() > WEBRTC_MAX_CODECS_PER_SECTION {
+        fail WebrtcSdpError.TooManyCodecs { maximum: WEBRTC_MAX_CODECS_PER_SECTION }
+    }
+    for pref in e.audio {
+        if pref.name.kind() != .Audio {
+            fail WebrtcSdpError.PreferenceKindMismatch { codec: pref.name.label() }
+        }
+        webrtc_validate_fmtp(pref.name, pref.fmtp)?
+        webrtc_validate_feedback_list(pref.feedback)?
+    }
+    for pref in e.video {
+        if pref.name.kind() != .Video {
+            fail WebrtcSdpError.PreferenceKindMismatch { codec: pref.name.label() }
+        }
+        webrtc_validate_fmtp(pref.name, pref.fmtp)?
+        webrtc_validate_feedback_list(pref.feedback)?
+    }
+}
+
+pub fn WebrtcSdp.parse(text: str) -> WebrtcSdp fails { WebrtcSdpError } {
+    WebrtcSdpParser.parse_root(text)?
+}
+
+pub fn WebrtcSdp.validate(s: WebrtcSdp) -> () fails { WebrtcSdpError } {
+    if s.media.is_empty() { fail WebrtcSdpError.NoMediaSections }
+    if s.media.len() > WEBRTC_MAX_MEDIA_SECTIONS {
+        fail WebrtcSdpError.TooManyMediaSections { maximum: WEBRTC_MAX_MEDIA_SECTIONS }
+    }
+    let index: u64 = 0
+    while index < s.media.len() {
+        let section = s.media[index]
+        if !webrtc_is_mid(section.mid) { fail WebrtcSdpError.InvalidMid }
+        let j: u64 = 0
+        while j < index {
+            if s.media[j].mid == section.mid {
+                fail WebrtcSdpError.DuplicateMid { mid: section.mid.clone() }
+            }
+            j += 1
+        }
+        if section.port == 0 {
+            fail WebrtcSdpError.RejectedMediaSection { mid: .Some(section.mid.clone()) }
+        }
+        if section.codecs.is_empty() {
+            fail WebrtcSdpError.NoSupportedCodec { mid: section.mid.clone() }
+        }
+        if section.candidates.len() > WEBRTC_MAX_CANDIDATES_PER_SECTION {
+            fail WebrtcSdpError.TooManyCandidates { maximum: WEBRTC_MAX_CANDIDATES_PER_SECTION }
+        }
+        index += 1
+    }
+    let bi: u64 = 0
+    while bi < s.bundle.len() {
+        let mid = s.bundle[bi]
+        let bj: u64 = 0
+        while bj < bi {
+            if s.bundle[bj] == mid { fail WebrtcSdpError.DuplicateMid { mid: mid.clone() } }
+            bj += 1
+        }
+        let found = false
+        for section in s.media {
+            if section.mid == mid { found = true }
+        }
+        if !found { fail WebrtcSdpError.UnknownBundleMid { mid: mid.clone() } }
+        bi += 1
+    }
+    if s.media.len() > 1 || !s.bundle.is_empty() {
+        for section in s.media {
+            let bundled = false
+            for mid in s.bundle {
+                if mid == section.mid { bundled = true }
+            }
+            if !bundled { fail WebrtcSdpError.UnbundledMedia { mid: section.mid.clone() } }
+        }
+    }
+    let first = s.media[0]
+    for section in s.media {
+        if section.ice != first.ice
+            || !section.fingerprint.eq_bytes(first.fingerprint)
+            || section.setup != first.setup
+        {
+            fail WebrtcSdpError.InconsistentBundleTransport
+        }
+    }
+}
+
+pub fn WebrtcSdp.ice(s: WebrtcSdp) -> WebrtcIceCredentials { s.media[0].ice.clone() }
+pub fn WebrtcSdp.fingerprint(s: WebrtcSdp) -> WebrtcFingerprint { s.media[0].fingerprint.clone() }
+
+pub fn WebrtcSdp.section(s: WebrtcSdp, mid: str) -> Option<WebrtcMediaSection> {
+    for section in s.media {
+        if section.mid == mid { return .Some(section.clone()) }
+    }
+    .None
+}
+
+pub fn WebrtcSdp.render(s: WebrtcSdp) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("v=0\r\n")
+    out.push_str("o=")
+    out.push_str(s.origin.username)
+    out.push_byte(' ')
+    out.push_str(std.text.show(s.origin.session_id))
+    out.push_byte(' ')
+    out.push_str(std.text.show(s.origin.session_version))
+    out.push_str(" IN ")
+    out.push_str(webrtc_ip_family(s.origin.address) ?? "IP4")
+    out.push_byte(' ')
+    out.push_str(s.origin.address)
+    out.push_str("\r\ns=-\r\nt=0 0\r\n")
+    if !s.bundle.is_empty() {
+        out.push_str("a=group:BUNDLE ")
+        let i: u64 = 0
+        while i < s.bundle.len() {
+            if i > 0 { out.push_byte(' ') }
+            out.push_str(s.bundle[i])
+            i += 1
+        }
+        out.push_str("\r\n")
+    }
+    out.push_str("a=ice-options:trickle\r\n")
+    for section in s.media {
+        webrtc_render_section(mut out, section)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn webrtc_render_section(mut out: std.bytes.Bytes, section: WebrtcMediaSection) {
+    out.push_str("m=")
+    out.push_str(section.kind.as_str())
+    out.push_byte(' ')
+    out.push_str(std.text.show(section.port))
+    out.push_str(" UDP/TLS/RTP/SAVPF")
+    for codec in section.codecs {
+        out.push_byte(' ')
+        out.push_str(std.text.show(codec.payload_type))
+    }
+    out.push_str("\r\nc=IN IP4 0.0.0.0\r\n")
+    if section.max_bitrate_bps is .Some(bitrate) {
+        out.push_str("b=TIAS:")
+        out.push_str(std.text.show(bitrate))
+        out.push_str("\r\n")
+    }
+    out.push_str("a=mid:")
+    out.push_str(section.mid)
+    out.push_str("\r\na=ice-ufrag:")
+    out.push_str(section.ice.ufrag)
+    out.push_str("\r\na=ice-pwd:")
+    out.push_str(section.ice.pwd)
+    out.push_str("\r\na=fingerprint:")
+    out.push_str(section.fingerprint.format())
+    out.push_str("\r\na=setup:")
+    out.push_str(section.setup.as_str())
+    out.push_str("\r\na=")
+    out.push_str(section.direction.as_str())
+    out.push_str("\r\na=rtcp-mux\r\n")
+    for codec in section.codecs {
+        let pt = codec.payload_type
+        out.push_str("a=rtpmap:")
+        out.push_str(std.text.show(pt))
+        out.push_byte(' ')
+        out.push_str(codec.name.rtpmap())
+        out.push_str("\r\n")
+        for feedback in codec.feedback {
+            out.push_str("a=rtcp-fb:")
+            out.push_str(std.text.show(pt))
+            out.push_byte(' ')
+            out.push_str(feedback.as_str())
+            out.push_str("\r\n")
+        }
+        if !codec.fmtp.is_empty() {
+            out.push_str("a=fmtp:")
+            out.push_str(std.text.show(pt))
+            out.push_byte(' ')
+            let i: u64 = 0
+            while i < codec.fmtp.len() {
+                if i > 0 { out.push_byte(';') }
+                out.push_str(codec.fmtp[i].key)
+                out.push_byte('=')
+                out.push_str(codec.fmtp[i].value)
+                i += 1
+            }
+            out.push_str("\r\n")
+        }
+    }
+    for candidate in section.candidates {
+        out.push_str("a=")
+        out.push_str(candidate.format())
+        out.push_str("\r\n")
+    }
+    if section.end_of_candidates {
+        out.push_str("a=end-of-candidates\r\n")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Offer / answer
+
+priv fn webrtc_local_origin(session_id: u64, session_version: u64) -> WebrtcOrigin {
+    WebrtcOrigin { username: "-", session_id, session_version, address: "127.0.0.1" }
+}
+
+priv fn webrtc_local_section(
+    local: WebrtcLocalEndpoint,
+    kind: WebrtcSdpMediaKind,
+    mid: str,
+    direction: WebrtcSdpDirection,
+    setup: WebrtcSetupRole,
+    codecs: Vec<WebrtcSdpCodec>,
+) -> WebrtcMediaSection {
+    WebrtcMediaSection {
+        kind,
+        port: 9,
+        mid: mid.clone(),
+        direction,
+        ice: local.ice.clone(),
+        fingerprint: local.fingerprint.clone(),
+        setup,
+        codecs: codecs.clone(),
+        max_bitrate_bps: if kind == .Video { .Some(local.max_video_bitrate_bps) } else { .None },
+        candidates: [],
+        end_of_candidates: false,
+    }
+}
+
+pub fn WebrtcSdp.offer(
+    local: WebrtcLocalEndpoint,
+    session_id: u64,
+    session_version: u64,
+) -> WebrtcSdp fails { WebrtcSdpError } {
+    local.validate()?
+    let next_pt: u8 = WEBRTC_FIRST_DYNAMIC_PAYLOAD_TYPE
+    let media: Vec<WebrtcMediaSection> = []
+    let kinds: Vec<(str, WebrtcSdpMediaKind)> = [("0", WebrtcSdpMediaKind.Audio), ("1", WebrtcSdpMediaKind.Video)]
+    for pair in kinds {
+        let mid = pair.0
+        let kind = pair.1
+        let prefs = if kind == .Audio { local.audio.clone() } else { local.video.clone() }
+        let direction = if kind == .Audio { local.audio_direction } else { local.video_direction }
+        if prefs.is_empty() { continue }
+        let codecs: Vec<WebrtcSdpCodec> = []
+        for pref in prefs {
+            if next_pt > WEBRTC_LAST_PAYLOAD_TYPE { fail WebrtcSdpError.PayloadTypesExhausted }
+            codecs.push(WebrtcSdpCodec {
+                payload_type: next_pt,
+                name: pref.name,
+                fmtp: pref.fmtp.clone(),
+                feedback: pref.feedback.clone(),
+            })
+            next_pt += 1
+        }
+        media.push(webrtc_local_section(local, kind, mid, direction, .ActPass, codecs))
+    }
+    let bundle: Vec<str> = []
+    for section in media {
+        bundle.push(section.mid.clone())
+    }
+    let sdp = WebrtcSdp {
+        origin: webrtc_local_origin(session_id, session_version),
+        bundle,
+        media,
+    }
+    sdp.validate()?
+    sdp
+}
+
+pub fn WebrtcSdp.answer(
+    offer: WebrtcSdp,
+    local: WebrtcLocalEndpoint,
+    session_id: u64,
+    session_version: u64,
+) -> WebrtcSdp fails { WebrtcSdpError } {
+    local.validate()?
+    offer.validate()?
+    let media: Vec<WebrtcMediaSection> = []
+    for offered in offer.media {
+        let prefs = if offered.kind == .Audio { local.audio.clone() } else { local.video.clone() }
+        let local_direction = if offered.kind == .Audio { local.audio_direction } else { local.video_direction }
+        let codecs: Vec<WebrtcSdpCodec> = []
+        for pref in prefs {
+            let matched_idx = webrtc_find_matching_codec(offered.codecs, pref, codecs)
+            let .Some(matched_index) = matched_idx else { continue }
+            let matched = offered.codecs[matched_index]
+            let feedback: Vec<WebrtcRtcpFeedback> = []
+            for fb in pref.feedback {
+                let present = false
+                for offered_fb in matched.feedback {
+                    if offered_fb == fb { present = true }
+                }
+                if present { feedback.push(fb) }
+            }
+            codecs.push(WebrtcSdpCodec {
+                payload_type: matched.payload_type,
+                name: pref.name,
+                fmtp: pref.fmtp.clone(),
+                feedback,
+            })
+        }
+        if codecs.is_empty() { fail WebrtcSdpError.NoCommonCodec { mid: offered.mid.clone() } }
+        let setup: WebrtcSetupRole = match offered.setup {
+            .ActPass => local.setup_when_actpass,
+            .Active => WebrtcSetupRole.Passive,
+            .Passive => WebrtcSetupRole.Active,
+        }
+        media.push(webrtc_local_section(
+            local,
+            offered.kind,
+            offered.mid,
+            offered.direction.reversed().intersect(local_direction),
+            setup,
+            codecs,
+        ))
+    }
+    let answer = WebrtcSdp {
+        origin: webrtc_local_origin(session_id, session_version),
+        bundle: offer.bundle.clone(),
+        media,
+    }
+    answer.validate()?
+    answer.validate_answer_for(offer)?
+    answer
+}
+
+priv fn webrtc_find_matching_codec(
+    offered: Vec<WebrtcSdpCodec>,
+    pref: WebrtcCodecPreference,
+    chosen: Vec<WebrtcSdpCodec>,
+) -> Option<u64> {
+    let i: u64 = 0
+    while i < offered.len() {
+        let codec = offered[i]
+        if pref.accepts(codec) {
+            let duplicate = false
+            for existing in chosen {
+                if existing.payload_type == codec.payload_type { duplicate = true }
+            }
+            if !duplicate { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn WebrtcSdp.validate_answer_for(answer: WebrtcSdp, offer: WebrtcSdp) -> () fails { WebrtcSdpError } {
+    if answer.media.len() != offer.media.len() {
+        fail WebrtcSdpError.AnswerMismatch { reason: "media section count differs" }
+    }
+    for mid in answer.bundle {
+        let found = false
+        for offered_mid in offer.bundle {
+            if offered_mid == mid { found = true }
+        }
+        if !found { fail WebrtcSdpError.AnswerMismatch { reason: "BUNDLE names a mid not offered" } }
+    }
+    let index: u64 = 0
+    while index < answer.media.len() {
+        let answered = answer.media[index]
+        let offered = offer.media[index]
+        if answered.kind != offered.kind || answered.mid != offered.mid {
+            fail WebrtcSdpError.AnswerMismatch { reason: "media sections are reordered" }
+        }
+        let setup_ok = match (offered.setup, answered.setup) {
+            (_, .ActPass) => false,
+            (.ActPass, _) => true,
+            (offered_role, answered_role) => offered_role != answered_role,
+        }
+        if !setup_ok { fail WebrtcSdpError.InvalidAnswerSetup }
+        if offered.direction.reversed().intersect(answered.direction) != answered.direction {
+            fail WebrtcSdpError.AnswerMismatch { reason: "direction exceeds the offer" }
+        }
+        for codec in answered.codecs {
+            let offered_codec = false
+            for candidate in offered.codecs {
+                if candidate.payload_type == codec.payload_type && candidate.name == codec.name {
+                    offered_codec = true
+                }
+            }
+            if !offered_codec {
+                fail WebrtcSdpError.AnswerMismatch { reason: "codec was not offered" }
+            }
+        }
+        index += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Validation helpers
+
+priv fn webrtc_validate_fmtp(codec: WebrtcCodecName, params: Vec<WebrtcFmtpParam>) -> () fails { WebrtcSdpError } {
+    if params.len() > WEBRTC_MAX_FMTP_PARAMS {
+        fail WebrtcSdpError.TooManyFmtpParameters { maximum: WEBRTC_MAX_FMTP_PARAMS }
+    }
+    let index: u64 = 0
+    while index < params.len() {
+        let param = params[index]
+        if param.key.is_empty() || param.key.len() > 32 {
+            fail WebrtcSdpError.InvalidFmtp
+        }
+        let k: u64 = 0
+        while k < param.key.len() {
+            let b = std.text.byte(param.key, k)
+            let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+            if !ok { fail WebrtcSdpError.InvalidFmtp }
+            k += 1
+        }
+        let j: u64 = 0
+        while j < index {
+            if params[j].key == param.key { fail WebrtcSdpError.InvalidFmtp }
+            j += 1
+        }
+        let valid = webrtc_fmtp_param_valid(codec, param.key, param.value)?
+        if !valid { fail WebrtcSdpError.InvalidFmtp }
+        index += 1
+    }
+}
+
+priv fn webrtc_flag(value: str) -> bool { value == "0" || value == "1" }
+
+priv fn webrtc_ranged(value: str, low: u32, high: u32) -> Option<bool> {
+    let .Some(parsed) = hls_parse_digits(value) else { return .None }
+    if parsed > 4_294_967_295u64 { return .None }
+    let p = parsed.to_u32()
+    .Some(p >= low && p <= high)
+}
+
+priv fn webrtc_fmtp_param_valid(codec: WebrtcCodecName, key: str, value: str) -> bool fails { WebrtcSdpError } {
+    if codec == .Opus {
+        if key == "minptime" || key == "ptime" || key == "maxptime" {
+            return webrtc_ranged(value, 3, 120) ?? false
+        }
+        if key == "useinbandfec" || key == "stereo" || key == "sprop-stereo" || key == "usedtx" || key == "cbr" {
+            return webrtc_flag(value)
+        }
+        if key == "maxplaybackrate" || key == "sprop-maxcapturerate" {
+            return webrtc_ranged(value, 8_000, 48_000) ?? false
+        }
+        if key == "maxaveragebitrate" {
+            return webrtc_ranged(value, 6_000, 510_000) ?? false
+        }
+    }
+    if codec == .H264 {
+        if key == "profile-level-id" {
+            if value.len() != 6 { return false }
+            let i: u64 = 0
+            while i < 6 {
+                let b = std.text.byte(value, i)
+                let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+                if !ok { return false }
+                i += 1
+            }
+            return true
+        }
+        if key == "packetization-mode" || key == "level-asymmetry-allowed" {
+            return webrtc_flag(value)
+        }
+        if key == "max-mbps" || key == "max-fs" || key == "max-cpb" || key == "max-dpb" || key == "max-br" {
+            return webrtc_ranged(value, 1, 4_294_967_295u32) ?? false
+        }
+    }
+    if codec == .Vp8 && (key == "max-fs" || key == "max-fr") {
+        return webrtc_ranged(value, 1, 4_294_967_295u32) ?? false
+    }
+    fail WebrtcSdpError.UnsupportedFmtpParameter { key: key.clone() }
+}
+
+priv fn webrtc_validate_feedback_list(feedback: Vec<WebrtcRtcpFeedback>) -> () fails { WebrtcSdpError } {
+    if feedback.len() > WEBRTC_MAX_FEEDBACK_PER_CODEC {
+        fail WebrtcSdpError.TooManyFeedback { maximum: WEBRTC_MAX_FEEDBACK_PER_CODEC }
+    }
+    let index: u64 = 0
+    while index < feedback.len() {
+        let j: u64 = 0
+        while j < index {
+            if feedback[j] == feedback[index] {
+                fail WebrtcSdpError.DuplicateAttribute { name: "rtcp-fb" }
+            }
+            j += 1
+        }
+        index += 1
+    }
+}
+
+priv fn webrtc_fmtp_value(params: Vec<WebrtcFmtpParam>, key: str) -> Option<str> {
+    for param in params {
+        if param.key == key { return .Some(param.value.clone()) }
+    }
+    .None
+}
+
+priv fn webrtc_h264_profile_idc(params: Vec<WebrtcFmtpParam>) -> u8 {
+    let .Some(value) = webrtc_fmtp_value(params, "profile-level-id") else { return 0x42 }
+    if value.len() < 2 { return 0x42 }
+    let hi = std.enc.hex_nibble(std.text.byte(value, 0)) ?? {
+        return 0x42
+    }
+    let lo = std.enc.hex_nibble(std.text.byte(value, 1)) ?? {
+        return 0x42
+    }
+    (hi << 4) | lo
+}
+
+priv fn webrtc_h264_packetization_mode(params: Vec<WebrtcFmtpParam>) -> u8 {
+    match webrtc_fmtp_value(params, "packetization-mode") {
+        .Some("1") => 1,
+        _ => 0,
+    }
+}
+
+priv fn webrtc_split_spaces(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if std.text.byte(text, i) == ' ' {
+            out.push(text[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(text[start..text.len()].clone())
+    out
+}
+
+priv fn webrtc_ipv4_valid(text: str) -> bool {
+    let parts = text.split(".")
+    if parts.len() != 4 { return false }
+    for part in parts {
+        if part.is_empty() || part.len() > 3 { return false }
+        let .Some(v) = hls_parse_digits(part) else { return false }
+        if v > 255 { return false }
+    }
+    true
+}
+
+priv fn webrtc_ipv6_valid(text: str) -> bool {
+    if text.len() < 2 || !text.contains(":") { return false }
+    let colons: u64 = 0
+    let double_colons: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        if b == ':' {
+            colons += 1
+            if i + 1 < text.len() && std.text.byte(text, i + 1) == ':' {
+                double_colons += 1
+                i += 1
+            }
+        } else if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == '.') {
+            return false
+        }
+        i += 1
+    }
+    if double_colons > 1 { return false }
+    if double_colons == 0 && colons > 7 { return false }
+    true
+}
+
+pub fn webrtc_validate_address(address: str) -> () fails { WebrtcSdpError } {
+    if webrtc_ipv4_valid(address) || webrtc_ipv6_valid(address) { return }
+    if address.ends_with(".local") && address.len() <= WEBRTC_MAX_HOSTNAME_BYTES {
+        let label = address[..address.len() - 6]
+        if !label.is_empty() {
+            let ok = true
+            let i: u64 = 0
+            while i < label.len() {
+                let b = std.text.byte(label, i)
+                let good = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+                    || (b >= '0' && b <= '9') || b == '-' || b == '.'
+                if !good { ok = false }
+                i += 1
+            }
+            if ok { return }
+        }
+    }
+    fail WebrtcSdpError.InvalidCandidate
+}
+
+priv fn webrtc_ip_family(address: str) -> Option<str> {
+    if webrtc_ipv4_valid(address) { return .Some("IP4") }
+    if webrtc_ipv6_valid(address) { return .Some("IP6") }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Parser
+
+@derive(Copy, Eq, Show)
+priv enum WebrtcSdpStage {
+    Version
+    Origin
+    SessionName
+    SessionConnection
+    Timing
+    SessionAttributes
+    MediaConnection
+    MediaBandwidth
+    MediaAttributes
+}
+
+@derive(Eq, Show)
+priv struct WebrtcSessionDraft {
+    origin: Option<WebrtcOrigin>
+    bundle: Option<Vec<str>>
+    ufrag: Option<str>
+    pwd: Option<str>
+    fingerprint: Option<WebrtcFingerprint>
+    setup: Option<WebrtcSetupRole>
+}
+
+@derive(Eq, Show)
+priv struct WebrtcMediaDraft {
+    kind: WebrtcSdpMediaKind
+    port: u16
+    payload_types: Vec<u8>
+    mid: Option<str>
+    direction: Option<WebrtcSdpDirection>
+    ufrag: Option<str>
+    pwd: Option<str>
+    fingerprint: Option<WebrtcFingerprint>
+    setup: Option<WebrtcSetupRole>
+    rtcp_mux: bool
+    rtpmaps: Vec<WebrtcRtpmapEntry>
+    fmtps: Vec<WebrtcPayloadText>
+    feedback: Vec<WebrtcPayloadText>
+    max_bitrate_bps: Option<u64>
+    candidates: Vec<WebrtcSdpCandidate>
+    end_of_candidates: bool
+}
+
+@derive(Eq, Show)
+priv struct WebrtcRtpmapEntry { payload_type: u8, codec: Option<WebrtcCodecName> }
+
+@derive(Eq, Show)
+priv struct WebrtcPayloadText { payload_type: u8, text: str }
+
+@derive(Eq, Show)
+priv struct WebrtcSdpParser {
+    session: WebrtcSessionDraft
+    media: Vec<WebrtcMediaDraft>
+}
+
+pub fn WebrtcSdpParser.parse_root(text: str) -> WebrtcSdp fails { WebrtcSdpError } {
+    if text.len() > WEBRTC_MAX_SDP_BYTES {
+        fail WebrtcSdpError.TooLarge { actual: text.len(), maximum: WEBRTC_MAX_SDP_BYTES }
+    }
+    if !text.ends_with("\r\n") { fail WebrtcSdpError.MissingFinalCrlf }
+    let body = text[..text.len() - 2].clone()
+    let lines = body.split("\r\n")
+    if lines.len() > WEBRTC_MAX_SDP_LINES {
+        fail WebrtcSdpError.TooManyLines { maximum: WEBRTC_MAX_SDP_LINES }
+    }
+    let parser = WebrtcSdpParser {
+        session: WebrtcSessionDraft {
+            origin: .None,
+            bundle: .None,
+            ufrag: .None,
+            pwd: .None,
+            fingerprint: .None,
+            setup: .None,
+        },
+        media: [],
+    }
+    let stage = WebrtcSdpStage.Version
+    let number: u64 = 0
+    for line in lines {
+        number += 1
+        if line.len() > WEBRTC_MAX_LINE_BYTES {
+            fail WebrtcSdpError.LineTooLong { line: number, maximum: WEBRTC_MAX_LINE_BYTES }
+        }
+        if line.contains("\r") || line.contains("\n") {
+            fail WebrtcSdpError.BareLineEnding { line: number }
+        }
+        let bytes = std.bytes.of_str(line)
+        if bytes.len() < 2 || bytes[1] != '=' || bytes[0] < 'a' || bytes[0] > 'z' {
+            fail WebrtcSdpError.MalformedLine { line: number }
+        }
+        let k: u64 = 0
+        let bad = false
+        while k < bytes.len() {
+            let b = bytes[k]
+            if b < 0x20 || b > 0x7e { bad = true }
+            k += 1
+        }
+        if bad { fail WebrtcSdpError.MalformedLine { line: number } }
+        let kind = bytes[0].to_u32()
+        let kind_str = std.text.from_scalar(kind)
+        let value = line[2..].clone()
+        stage = parser.line(stage, number, kind_str, value)?
+    }
+    if !(stage is .MediaConnection || stage is .MediaBandwidth || stage is .MediaAttributes) {
+        fail WebrtcSdpError.NoMediaSections
+    }
+    parser.finish()?
+}
+
+priv fn WebrtcSdpParser.line(
+    mut p: WebrtcSdpParser,
+    stage: WebrtcSdpStage,
+    number: u64,
+    kind: str,
+    value: str,
+) -> WebrtcSdpStage fails { WebrtcSdpError } {
+    if stage == .Version && kind == "v" {
+        if value != "0" { fail WebrtcSdpError.UnsupportedVersion }
+        return .Origin
+    }
+        if stage == .Origin && kind == "o" {
+            p.session.origin = .Some(webrtc_validate_origin(value)?)
+            return .SessionName
+        }
+        if stage == .SessionName && kind == "s" {
+            if value.is_empty() { fail WebrtcSdpError.InvalidSessionName }
+            return .SessionConnection
+        }
+        if stage == .SessionConnection && kind == "c" {
+            webrtc_parse_connection(value)?
+            return .Timing
+        }
+        if (stage == .SessionConnection || stage == .Timing) && kind == "t" {
+            if value != "0 0" { fail WebrtcSdpError.InvalidTiming }
+            return .SessionAttributes
+        }
+        if stage == .SessionAttributes && kind == "a" {
+            p.session_attribute(value)?
+            return .SessionAttributes
+        }
+        if (stage == .SessionAttributes || stage == .MediaConnection
+            || stage == .MediaBandwidth || stage == .MediaAttributes)
+            && kind == "m"
+        {
+            if p.media.len() == WEBRTC_MAX_MEDIA_SECTIONS {
+                fail WebrtcSdpError.TooManyMediaSections { maximum: WEBRTC_MAX_MEDIA_SECTIONS }
+            }
+            p.media.push(webrtc_parse_media_line(value)?)
+            return .MediaConnection
+        }
+        if stage == .MediaConnection && kind == "c" {
+            webrtc_parse_connection(value)?
+            return .MediaBandwidth
+        }
+        if (stage == .MediaConnection || stage == .MediaBandwidth) && kind == "b" {
+            let bitrate = webrtc_parse_bandwidth(value)?
+            if p.media.is_empty() { fail WebrtcSdpError.NoMediaSections }
+            let idx = p.media.len() - 1
+            if p.media[idx].max_bitrate_bps is .Some(_) {
+                fail WebrtcSdpError.DuplicateAttribute { name: "b" }
+            }
+            p.media[idx].max_bitrate_bps = .Some(bitrate)
+            return .MediaBandwidth
+        }
+        if (stage == .MediaConnection || stage == .MediaBandwidth || stage == .MediaAttributes)
+            && kind == "a"
+        {
+            p.media_attribute(value)?
+            return .MediaAttributes
+        }
+        if kind == "v" || kind == "o" || kind == "s" || kind == "c"
+            || kind == "t" || kind == "m" || kind == "a" || kind == "b"
+        {
+            fail WebrtcSdpError.UnexpectedLine { line: number, kind: kind.clone() }
+        }
+        fail WebrtcSdpError.UnsupportedLine { line: number, kind: kind.clone() }
+    }
+
+priv fn WebrtcSdpParser.session_attribute(mut p: WebrtcSdpParser, attribute: str) -> () fails { WebrtcSdpError } {
+        let .Some((name, value_opt)) = webrtc_split_attribute(attribute) else {
+            fail WebrtcSdpError.UnsupportedAttribute { name: attribute.clone() }
+        }
+        if name == "group" {
+            let .Some(value) = value_opt else { fail WebrtcSdpError.UnsupportedAttribute { name: name.clone() } }
+            let tokens = webrtc_split_spaces(value)
+            if tokens.is_empty() || tokens[0] != "BUNDLE" {
+                let sem = if tokens.is_empty() { "" } else { tokens[0] }
+                fail WebrtcSdpError.UnsupportedGroup { semantics: sem.clone() }
+            }
+            if p.session.bundle is .Some(_) {
+                fail WebrtcSdpError.DuplicateAttribute { name: "group" }
+            }
+            if tokens.len() < 2 || tokens.len() - 1 > WEBRTC_MAX_MEDIA_SECTIONS {
+                fail WebrtcSdpError.InvalidMid
+            }
+            let mids: Vec<str> = []
+            let i: u64 = 1
+            while i < tokens.len() {
+                if !webrtc_is_mid(tokens[i]) { fail WebrtcSdpError.InvalidMid }
+                mids.push(tokens[i].clone())
+                i += 1
+            }
+            p.session.bundle = .Some(mids)
+            return
+        }
+        if name == "ice-ufrag" {
+            let .Some(value) = value_opt else { fail WebrtcSdpError.InvalidIceUfrag }
+            if !webrtc_ice_chars(value, 4, 256) { fail WebrtcSdpError.InvalidIceUfrag }
+            if p.session.ufrag is .Some(_) {
+                fail WebrtcSdpError.DuplicateAttribute { name: "ice-ufrag" }
+            }
+            p.session.ufrag = .Some(value.clone())
+            return
+        }
+        if name == "ice-pwd" {
+            let .Some(value) = value_opt else { fail WebrtcSdpError.InvalidIcePwd }
+            if !webrtc_ice_chars(value, 22, 256) { fail WebrtcSdpError.InvalidIcePwd }
+            if p.session.pwd is .Some(_) {
+                fail WebrtcSdpError.DuplicateAttribute { name: "ice-pwd" }
+            }
+            p.session.pwd = .Some(value.clone())
+            return
+        }
+        if name == "fingerprint" {
+            let .Some(value) = value_opt else { fail WebrtcSdpError.InvalidFingerprint }
+            if p.session.fingerprint is .Some(_) {
+                fail WebrtcSdpError.DuplicateAttribute { name: "fingerprint" }
+            }
+            p.session.fingerprint = .Some(WebrtcFingerprint.parse(value)?)
+            return
+        }
+        if name == "setup" {
+            let .Some(value) = value_opt else { fail WebrtcSdpError.InvalidSetup }
+            let .Some(role) = webrtc_setup_parse(value) else { fail WebrtcSdpError.InvalidSetup }
+            if p.session.setup is .Some(_) {
+                fail WebrtcSdpError.DuplicateAttribute { name: "setup" }
+            }
+            p.session.setup = .Some(role)
+            return
+        }
+        if name == "simulcast" || name == "rid" {
+            fail WebrtcSdpError.SimulcastUnsupported
+        }
+        if webrtc_ignored_attribute(name) { return }
+        fail WebrtcSdpError.UnsupportedAttribute { name: name.clone() }
+    }
+
+priv fn WebrtcSdpParser.media_attribute(mut p: WebrtcSdpParser, attribute: str) -> () fails { WebrtcSdpError } {
+        if p.media.is_empty() { fail WebrtcSdpError.NoMediaSections }
+        let idx = p.media.len() - 1
+        let .Some((name, value_opt)) = webrtc_split_attribute(attribute) else {
+            fail WebrtcSdpError.UnsupportedAttribute { name: attribute.clone() }
+        }
+        if webrtc_direction_parse(name) is .Some(direction) {
+            if value_opt is .Some(_) {
+                fail WebrtcSdpError.UnsupportedAttribute { name: name.clone() }
+            }
+            if p.media[idx].direction is .Some(_) {
+                fail WebrtcSdpError.DuplicateAttribute { name: "direction" }
+            }
+            p.media[idx].direction = .Some(direction)
+            return
+        }
+        if name == "mid" {
+            let .Some(value) = value_opt else { fail WebrtcSdpError.InvalidMid }
+            if !webrtc_is_mid(value) { fail WebrtcSdpError.InvalidMid }
+            if p.media[idx].mid is .Some(_) {
+                fail WebrtcSdpError.DuplicateAttribute { name: "mid" }
+            }
+            p.media[idx].mid = .Some(value.clone())
+            return
+        }
+        if name == "ice-ufrag" {
+            let .Some(value) = value_opt else { fail WebrtcSdpError.DuplicateAttribute { name: "ice-ufrag" } }
+            if p.media[idx].ufrag is .Some(_) {
+                fail WebrtcSdpError.DuplicateAttribute { name: "ice-ufrag" }
+            }
+            p.media[idx].ufrag = .Some(value.clone())
+            return
+        }
+        if name == "ice-pwd" {
+            let .Some(value) = value_opt else { fail WebrtcSdpError.DuplicateAttribute { name: "ice-pwd" } }
+            if p.media[idx].pwd is .Some(_) {
+                fail WebrtcSdpError.DuplicateAttribute { name: "ice-pwd" }
+            }
+            p.media[idx].pwd = .Some(value.clone())
+            return
+        }
+        if name == "fingerprint" {
+            let .Some(value) = value_opt else { fail WebrtcSdpError.InvalidFingerprint }
+            if p.media[idx].fingerprint is .Some(_) {
+                fail WebrtcSdpError.DuplicateAttribute { name: "fingerprint" }
+            }
+            p.media[idx].fingerprint = .Some(WebrtcFingerprint.parse(value)?)
+            return
+        }
+        if name == "setup" {
+            let .Some(value) = value_opt else { fail WebrtcSdpError.InvalidSetup }
+            let .Some(role) = webrtc_setup_parse(value) else { fail WebrtcSdpError.InvalidSetup }
+            if p.media[idx].setup is .Some(_) {
+                fail WebrtcSdpError.DuplicateAttribute { name: "setup" }
+            }
+            p.media[idx].setup = .Some(role)
+            return
+        }
+        if name == "rtcp-mux" {
+            if value_opt is .Some(_) { fail WebrtcSdpError.UnsupportedAttribute { name: name.clone() } }
+            if p.media[idx].rtcp_mux { fail WebrtcSdpError.DuplicateAttribute { name: "rtcp-mux" } }
+            p.media[idx].rtcp_mux = true
+            return
+        }
+        if name == "rtpmap" {
+            let .Some(value) = value_opt else { fail WebrtcSdpError.InvalidRtpmap }
+            let .Some((pt, encoding)) = webrtc_split_payload(value) else {
+                fail WebrtcSdpError.InvalidRtpmap
+            }
+            webrtc_require_listed(p.media[idx], pt)?
+            for entry in p.media[idx].rtpmaps {
+                if entry.payload_type == pt { fail WebrtcSdpError.DuplicateAttribute { name: "rtpmap" } }
+            }
+            let parsed = webrtc_parse_rtpmap(encoding)?
+            if parsed.codec is .Some(codec) && codec.kind() != p.media[idx].kind {
+                fail WebrtcSdpError.CodecKindMismatch { payload_type: pt }
+            }
+            p.media[idx].rtpmaps.push(WebrtcRtpmapEntry { payload_type: pt, codec: parsed.codec })
+            return
+        }
+        if name == "fmtp" {
+            let .Some(value) = value_opt else { fail WebrtcSdpError.InvalidFmtp }
+            let .Some((pt, params)) = webrtc_split_payload(value) else {
+                fail WebrtcSdpError.InvalidFmtp
+            }
+            webrtc_require_listed(p.media[idx], pt)?
+            for entry in p.media[idx].fmtps {
+                if entry.payload_type == pt { fail WebrtcSdpError.DuplicateAttribute { name: "fmtp" } }
+            }
+            p.media[idx].fmtps.push(WebrtcPayloadText { payload_type: pt, text: params.clone() })
+            return
+        }
+        if name == "rtcp-fb" {
+            let .Some(value) = value_opt else { fail WebrtcSdpError.InvalidRtcpFeedback }
+            let .Some((pt, fb)) = webrtc_split_payload(value) else {
+                fail WebrtcSdpError.InvalidRtcpFeedback
+            }
+            webrtc_require_listed(p.media[idx], pt)?
+            if p.media[idx].feedback.len() >= WEBRTC_MAX_PAYLOAD_TYPES * WEBRTC_MAX_FEEDBACK_PER_CODEC {
+                fail WebrtcSdpError.TooManyFeedback { maximum: WEBRTC_MAX_FEEDBACK_PER_CODEC }
+            }
+            p.media[idx].feedback.push(WebrtcPayloadText { payload_type: pt, text: fb.clone() })
+            return
+        }
+        if name == "candidate" {
+            let .Some(value) = value_opt else { fail WebrtcSdpError.InvalidCandidate }
+            if p.media[idx].end_of_candidates { fail WebrtcSdpError.InvalidCandidate }
+            if p.media[idx].candidates.len() == WEBRTC_MAX_CANDIDATES_PER_SECTION {
+                fail WebrtcSdpError.TooManyCandidates { maximum: WEBRTC_MAX_CANDIDATES_PER_SECTION }
+            }
+            p.media[idx].candidates.push(WebrtcSdpCandidate.parse_value(value)?)
+            return
+        }
+        if name == "end-of-candidates" {
+            if value_opt is .Some(_) { fail WebrtcSdpError.UnsupportedAttribute { name: name.clone() } }
+            if p.media[idx].end_of_candidates {
+                fail WebrtcSdpError.DuplicateAttribute { name: "end-of-candidates" }
+            }
+            p.media[idx].end_of_candidates = true
+            return
+        }
+        if name == "simulcast" || name == "rid" {
+            fail WebrtcSdpError.SimulcastUnsupported
+        }
+        if name == "ssrc-group" && value_opt is .Some(v) && v.starts_with("SIM ") {
+            fail WebrtcSdpError.SimulcastUnsupported
+        }
+        if webrtc_ignored_attribute(name) { return }
+        fail WebrtcSdpError.UnsupportedAttribute { name: name.clone() }
+    }
+
+priv fn WebrtcSdpParser.finish(p: WebrtcSdpParser) -> WebrtcSdp fails { WebrtcSdpError } {
+        let origin_view = p.session.origin.clone()
+    let .Some(origin) = origin_view else { fail WebrtcSdpError.InvalidOrigin }
+        let media: Vec<WebrtcMediaSection> = []
+        for draft in p.media {
+            media.push(webrtc_finish_media(draft, p.session)?)
+        }
+        let sdp = WebrtcSdp {
+            origin,
+            bundle: match p.session.bundle.clone() { .Some(b) => b, .None => [] },
+            media,
+        }
+        sdp.validate()?
+        sdp
+    }
+
+priv fn webrtc_ignored_attribute(name: str) -> bool {
+    name == "extmap" || name == "extmap-allow-mixed" || name == "msid"
+        || name == "msid-semantic" || name == "ssrc" || name == "rtcp"
+        || name == "rtcp-rsize" || name == "rtcp-mux-only" || name == "ice-options"
+        || name == "ptime" || name == "maxptime"
+}
+
+priv fn webrtc_split_attribute(attribute: str) -> Option<(str, Option<str>)> {
+    match hls_split_once_char(attribute, ':') {
+        .Some((name, value)) => .Some((name, .Some(value))),
+        .None => .Some((attribute.clone(), .None)),
+    }
+}
+
+priv fn webrtc_parse_payload_type(text: str) -> Option<u8> {
+    if text.is_empty() || text.len() > 3 { return .None }
+    let .Some(v) = hls_parse_digits(text) else { return .None }
+    if v > WEBRTC_LAST_PAYLOAD_TYPE.to_u64() { return .None }
+    .Some(v.to_u8())
+}
+
+priv fn webrtc_split_payload(value: str) -> Option<(u8, str)> {
+    let .Some((pt_text, rest)) = hls_split_once_char(value, ' ') else { return .None }
+    let .Some(pt) = webrtc_parse_payload_type(pt_text) else { return .None }
+    if rest.is_empty() { return .None }
+    .Some((pt, rest))
+}
+
+priv fn webrtc_require_listed(draft: WebrtcMediaDraft, pt: u8) -> () fails { WebrtcSdpError } {
+    for listed in draft.payload_types {
+        if listed == pt { return }
+    }
+    fail WebrtcSdpError.UnlistedPayloadType { pt }
+}
+
+priv fn webrtc_parse_media_line(value: str) -> WebrtcMediaDraft fails { WebrtcSdpError } {
+    let tokens = webrtc_split_spaces(value)
+    if tokens.len() < 4 { fail WebrtcSdpError.InvalidMediaLine }
+    let kind: WebrtcSdpMediaKind = if tokens[0] == "audio" { .Audio }
+        else if tokens[0] == "video" { .Video }
+        else { fail WebrtcSdpError.UnsupportedMediaKind { kind: tokens[0].clone() } }
+    let port_text = tokens[1]
+    if port_text.is_empty() { fail WebrtcSdpError.InvalidMediaLine }
+    let .Some(port_value) = hls_parse_digits(port_text) else {
+        fail WebrtcSdpError.InvalidMediaLine
+    }
+    if port_value > 65_535 { fail WebrtcSdpError.InvalidMediaLine }
+    if tokens[2] != "UDP/TLS/RTP/SAVPF" {
+        fail WebrtcSdpError.InsecureProfile { profile: tokens[2].clone() }
+    }
+    let format_count = tokens.len() - 3
+    if format_count > WEBRTC_MAX_PAYLOAD_TYPES {
+        fail WebrtcSdpError.TooManyPayloadTypes { maximum: WEBRTC_MAX_PAYLOAD_TYPES }
+    }
+    let payload_types: Vec<u8> = []
+    let i: u64 = 3
+    while i < tokens.len() {
+        let .Some(pt) = webrtc_parse_payload_type(tokens[i]) else {
+            fail WebrtcSdpError.InvalidPayloadType
+        }
+        for existing in payload_types {
+            if existing == pt { fail WebrtcSdpError.DuplicatePayloadType { pt } }
+        }
+        payload_types.push(pt)
+        i += 1
+    }
+    WebrtcMediaDraft {
+        kind,
+        port: port_value.to_u16(),
+        payload_types,
+        mid: .None,
+        direction: .None,
+        ufrag: .None,
+        pwd: .None,
+        fingerprint: .None,
+        setup: .None,
+        rtcp_mux: false,
+        rtpmaps: [],
+        fmtps: [],
+        feedback: [],
+        max_bitrate_bps: .None,
+        candidates: [],
+        end_of_candidates: false,
+    }
+}
+
+priv fn webrtc_parse_connection(value: str) -> () fails { WebrtcSdpError } {
+    let tokens = webrtc_split_spaces(value)
+    if tokens.len() != 3 || tokens[0] != "IN" { fail WebrtcSdpError.InvalidConnection }
+    let .Some(family) = webrtc_ip_family(tokens[2]) else { fail WebrtcSdpError.InvalidConnection }
+    if family != tokens[1] { fail WebrtcSdpError.InvalidConnection }
+}
+
+priv fn webrtc_parse_bandwidth(value: str) -> u64 fails { WebrtcSdpError } {
+    let .Some((kind, amount)) = hls_split_once_char(value, ':') else {
+        fail WebrtcSdpError.InvalidBandwidth
+    }
+    if amount.is_empty() || amount.len() > 10 { fail WebrtcSdpError.InvalidBandwidth }
+    let .Some(n) = hls_parse_digits(amount) else { fail WebrtcSdpError.InvalidBandwidth }
+    let bps = if kind == "TIAS" { n }
+        else if kind == "AS" {
+            if n > 18_446_744_073_709_551u64 { fail WebrtcSdpError.InvalidBandwidth }
+            n * 1000
+        }
+        else { fail WebrtcSdpError.InvalidBandwidth }
+    if bps == 0 { fail WebrtcSdpError.InvalidBandwidth }
+    bps
+}
+
+priv fn webrtc_trim_leading_spaces(text: str) -> str {
+    let i: u64 = 0
+    while i < text.len() && std.text.byte(text, i) == ' ' { i += 1 }
+    text[i..text.len()].clone()
+}
+
+priv fn webrtc_parse_fmtp(params: str) -> Vec<WebrtcFmtpParam> fails { WebrtcSdpError } {
+    let parsed: Vec<WebrtcFmtpParam> = []
+    let parts = params.split(";")
+    for part in parts {
+        let trimmed = webrtc_trim_leading_spaces(part)
+        let .Some((key, value)) = hls_split_once_char(trimmed, '=') else {
+            fail WebrtcSdpError.InvalidFmtp
+        }
+        let lower_key = OmtDnsName.lower_ascii(key)
+        if parsed.len() == WEBRTC_MAX_FMTP_PARAMS {
+            fail WebrtcSdpError.TooManyFmtpParameters { maximum: WEBRTC_MAX_FMTP_PARAMS }
+        }
+        for existing in parsed {
+            if existing.key == lower_key {
+                fail WebrtcSdpError.DuplicateAttribute { name: "fmtp parameter" }
+            }
+        }
+        parsed.push(WebrtcFmtpParam { key: lower_key, value: value.clone() })
+    }
+    parsed
+}
+
+priv fn webrtc_finish_media(
+    draft: WebrtcMediaDraft,
+    session: WebrtcSessionDraft,
+) -> WebrtcMediaSection fails { WebrtcSdpError } {
+    let .Some(mid_view) = draft.mid.clone() else { fail WebrtcSdpError.MissingMid }
+    let mid = mid_view.clone()
+    if draft.port == 0 {
+        fail WebrtcSdpError.RejectedMediaSection { mid: .Some(mid.clone()) }
+    }
+    let ufrag_opt: Option<str> = match draft.ufrag { .Some(v) => Option.Some(v.clone()), .None => session.ufrag.clone() }
+    let pwd_opt: Option<str> = match draft.pwd { .Some(v) => Option.Some(v.clone()), .None => session.pwd.clone() }
+    let .Some(ufrag) = ufrag_opt else {
+        fail WebrtcSdpError.MissingIceCredentials { mid: mid.clone() }
+    }
+    let .Some(pwd) = pwd_opt else {
+        fail WebrtcSdpError.MissingIceCredentials { mid: mid.clone() }
+    }
+    let ice = WebrtcIceCredentials.new(ufrag, pwd)?
+    let fingerprint = match draft.fingerprint {
+        .Some(f) => f.clone(),
+        .None => match session.fingerprint {
+            .Some(f) => f.clone(),
+            .None => fail WebrtcSdpError.MissingFingerprint { mid: mid.clone() },
+        },
+    }
+    let setup = match draft.setup {
+        .Some(s) => s,
+        .None => match session.setup {
+            .Some(s) => s,
+            .None => fail WebrtcSdpError.MissingSetup { mid: mid.clone() },
+        },
+    }
+    if !draft.rtcp_mux { fail WebrtcSdpError.RtcpMuxRequired { mid: mid.clone() } }
+    let codecs: Vec<WebrtcSdpCodec> = []
+    for pt in draft.payload_types {
+        let found: Option<WebrtcCodecName> = .None
+        for entry in draft.rtpmaps {
+            if entry.payload_type == pt && entry.codec is .Some(_) {
+                found = entry.codec
+            }
+        }
+        let .Some(name) = found else { continue }
+        if codecs.len() == WEBRTC_MAX_CODECS_PER_SECTION {
+            fail WebrtcSdpError.TooManyCodecs { maximum: WEBRTC_MAX_CODECS_PER_SECTION }
+        }
+        let fmtp: Vec<WebrtcFmtpParam> = []
+        for entry in draft.fmtps {
+            if entry.payload_type == pt {
+                fmtp = webrtc_parse_fmtp(entry.text)?
+            }
+        }
+        webrtc_validate_fmtp(name, fmtp)?
+        let feedback: Vec<WebrtcRtcpFeedback> = []
+        for entry in draft.feedback {
+            if entry.payload_type == pt {
+                let .Some(fb) = webrtc_feedback_parse(entry.text) else {
+                    fail WebrtcSdpError.UnsupportedRtcpFeedback { value: entry.text.clone() }
+                }
+                for existing in feedback {
+                    if existing == fb { fail WebrtcSdpError.DuplicateAttribute { name: "rtcp-fb" } }
+                }
+                feedback.push(fb)
+            }
+        }
+        webrtc_validate_feedback_list(feedback)?
+        codecs.push(WebrtcSdpCodec {
+            payload_type: pt,
+            name,
+            fmtp,
+            feedback,
+        })
+    }
+    if codecs.is_empty() { fail WebrtcSdpError.NoSupportedCodec { mid: mid.clone() } }
+    WebrtcMediaSection {
+        kind: draft.kind,
+        port: draft.port,
+        mid,
+        direction: draft.direction ?? .SendRecv,
+        ice,
+        fingerprint,
+        setup,
+        codecs,
+        max_bitrate_bps: draft.max_bitrate_bps,
+        candidates: draft.candidates.clone(),
+        end_of_candidates: draft.end_of_candidates,
+    }
+}

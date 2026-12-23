@@ -1,0 +1,649 @@
+namespace freemix.api
+
+priv fn api_id(value: u64) -> freemix.protocol.WireInputId {
+    freemix.protocol.WireInputId { value }
+}
+
+priv fn api_input_status(id: u64, name: str, category: str, color: str) -> freemix.protocol.InputStatus {
+    freemix.protocol.InputStatus {
+        input: api_id(id),
+        name: name.clone(),
+        lifecycle: freemix.protocol.InputLifecycleStatus {
+            category: category.clone(),
+            color_label: color.clone(),
+            paused: false,
+            closed: false,
+            offline: .None,
+        },
+    }
+}
+
+priv fn api_snapshot(revision: u64) -> freemix.protocol.SnapshotMessage {
+    freemix.protocol.SnapshotMessage {
+        engine: freemix.protocol.EngineIdentity { engine_id: "eng", state_epoch: 1, log_id: "log" },
+        revision,
+        show_name: "Test Show".clone(),
+        inputs: [
+            api_input_status(1, "Camera 1", "Camera", "red"),
+            api_input_status(2, "Lower Third", "GT", "green"),
+            api_input_status(3, "Logo", "Image", "blue"),
+        ].to_vec(),
+        outputs: [],
+        desired_program: api_id(1),
+        desired_preview: api_id(2),
+        realized_program: api_id(1),
+        realized_preview: api_id(2),
+        desired_manual_transition: freemix.protocol.ManualTransitionStatus.Inactive,
+        realized_manual_transition: freemix.protocol.ManualTransitionStatus.Inactive,
+        desired_fade_to_black: freemix.protocol.FadeToBlackState {
+            target_active: false,
+            position: freemix.protocol.FadeToBlackPosition.live(),
+        },
+        realized_fade_to_black: freemix.protocol.FadeToBlackState {
+            target_active: false,
+            position: freemix.protocol.FadeToBlackPosition.live(),
+        },
+        streams: [
+            freemix.protocol.StreamStatus {
+                target: freemix.protocol.WireStreamTargetId { value: 1 },
+                name: "Main".clone(),
+                desired_running: false,
+                realized: freemix.protocol.StreamRealizedState.Stopped,
+                detail: .None,
+            },
+        ].to_vec(),
+        recordings: [
+            freemix.protocol.RecordingStatus {
+                recorder: freemix.protocol.WireRecorderSlot { value: 1 },
+                desired_active: false,
+            },
+        ].to_vec(),
+        edit_locks: freemix.protocol.EditLockStatus { project: false, inputs: [] },
+        edit_history: freemix.protocol.EditHistoryStatus.empty(),
+        input_video_delays: [],
+        frame_rate: freemix.types.FrameRate { num: 30, den: 1 },
+        playlist_follows: false,
+        media_states: 0,
+        paged_states: 0,
+        frozen_inputs: [],
+    }
+}
+
+priv fn api_snapshot_at(revision: u64, num: u64, den: u64) -> freemix.protocol.SnapshotMessage {
+    let snapshot = api_snapshot(revision)
+    snapshot.frame_rate = freemix.types.FrameRate { num, den }
+    snapshot
+}
+
+@derive(Eq, Show)
+priv struct AuthorityProbeState {
+    snapshot: freemix.protocol.SnapshotMessage
+    commands: Vec<freemix.protocol.CommandMessage>
+    callers: Vec<freemix.ingress.CallerContext>
+    reject: Option<str>
+    unavailable: bool
+}
+
+priv service AuthorityProbe {
+    fn commands() -> Vec<freemix.protocol.CommandMessage>
+    fn callers() -> Vec<freemix.ingress.CallerContext>
+    fn clear()
+    fn set_reject(code: Option<str>)
+    fn set_unavailable(value: bool)
+    fn set_snapshot(snapshot: freemix.protocol.SnapshotMessage)
+}
+
+priv layer RecordingAuthority: freemix.ingress.Authority, AuthorityProbe {
+    let state: std.sync.Shared<std.sync.Mutex<AuthorityProbeState>> =
+        std.sync.Shared.new_mutex<AuthorityProbeState>(AuthorityProbeState {
+            snapshot: api_snapshot(7),
+            commands: [],
+            callers: [],
+            reject: .None,
+            unavailable: false,
+        })
+
+    fn handshake(
+        caller: freemix.ingress.CallerContext,
+        req: freemix.protocol.HandshakeRequest,
+    ) -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } {
+        let _ = caller
+        let _ = req
+        fail freemix.ingress.AuthorityError.Unavailable { detail: "handshake not used in tests" }
+    }
+
+    fn submit(
+        caller: freemix.ingress.CallerContext,
+        cmd: freemix.protocol.CommandMessage,
+    ) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        let result = std.sync.Shared.with_mutex<AuthorityProbeState, Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>>(
+            state,
+            |mut st: AuthorityProbeState| -> Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError> {
+                if st.unavailable {
+                    return .Err(freemix.ingress.AuthorityError.Unavailable { detail: "authority down".clone() })
+                }
+                st.commands.push(cmd.clone())
+                st.callers.push(caller)
+                match st.reject {
+                    .Some(code) => .Ok(freemix.protocol.CommandResult.Rejected {
+                        id: cmd.id.clone(),
+                        code: code.clone(),
+                        message: "rejected".clone(),
+                        fields: [],
+                        current_revision: st.snapshot.revision,
+                        retryable: false,
+                        reason: .None,
+                    }),
+                    .None => .Ok(freemix.protocol.CommandResult.Accepted {
+                        id: cmd.id.clone(),
+                        revision: st.snapshot.revision + 1u64,
+                        scheduled_frame: .None,
+                    }),
+                }
+            },
+        )
+        match result {
+            .Ok(value) => value,
+            .Err(error) => fail error,
+        }
+    }
+
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
+        let result = std.sync.Shared.with_mutex<AuthorityProbeState, Result<freemix.protocol.SnapshotMessage, freemix.ingress.AuthorityError>>(
+            state,
+            |mut st: AuthorityProbeState| -> Result<freemix.protocol.SnapshotMessage, freemix.ingress.AuthorityError> {
+                if st.unavailable {
+                    return .Err(freemix.ingress.AuthorityError.Unavailable { detail: "authority down".clone() })
+                }
+                .Ok(st.snapshot.clone())
+            },
+        )
+        match result {
+            .Ok(value) => value,
+            .Err(error) => fail error,
+        }
+    }
+
+    fn events_page(
+        after_revision: u64,
+        max_batches: u64,
+    ) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        let _ = (after_revision, max_batches)
+        freemix.ingress.EventPage {
+            batches: [],
+            latest_revision: 7,
+            available_from_revision: 1,
+            caught_up: true,
+        }
+    }
+
+    fn commands() -> Vec<freemix.protocol.CommandMessage> {
+        std.sync.Shared.with_mutex<AuthorityProbeState, Vec<freemix.protocol.CommandMessage>>(
+            state,
+            |mut st: AuthorityProbeState| -> Vec<freemix.protocol.CommandMessage> { st.commands.clone() },
+        )
+    }
+
+    fn callers() -> Vec<freemix.ingress.CallerContext> {
+        std.sync.Shared.with_mutex<AuthorityProbeState, Vec<freemix.ingress.CallerContext>>(
+            state,
+            |mut st: AuthorityProbeState| -> Vec<freemix.ingress.CallerContext> { st.callers.clone() },
+        )
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex<AuthorityProbeState, ()>(
+            state,
+            |mut st: AuthorityProbeState| { st.commands = []; st.callers = [] },
+        )
+    }
+
+    fn set_reject(code: Option<str>) {
+        std.sync.Shared.with_mutex<AuthorityProbeState, ()>(
+            state,
+            |mut st: AuthorityProbeState| { st.reject = code.clone() },
+        )
+    }
+
+    fn set_unavailable(value: bool) {
+        std.sync.Shared.with_mutex<AuthorityProbeState, ()>(
+            state,
+            |mut st: AuthorityProbeState| { st.unavailable = value },
+        )
+    }
+
+    fn set_snapshot(snapshot: freemix.protocol.SnapshotMessage) {
+        std.sync.Shared.with_mutex<AuthorityProbeState, ()>(
+            state,
+            |mut st: AuthorityProbeState| { st.snapshot = snapshot.clone() },
+        )
+    }
+}
+
+priv fn test_caller() -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext {
+        principal_id: 42,
+        session_id: 9,
+        role: freemix.protocol.Role.Operator,
+    }
+}
+
+priv fn response_body(resp: http.Response) -> str {
+    match resp.body {
+        .Text(text) => text.clone(),
+        .Bytes(bytes) => std.bytes.to_str(bytes.view_of()) ?? "",
+        .Empty => "",
+    }
+}
+
+priv fn client_status(error: http.ClientError) -> u16 {
+    match error {
+        .Response { status, .. } => status,
+        _ => 0u16,
+    }
+}
+
+priv fn api_unauthorized(auth: Option<str>) -> bool needs { TokenAuthenticator } {
+    try {
+        let _ = require_caller(auth)?
+        false
+    } catch {
+        error => match error {
+            .Unauthorized { .. } => true,
+            _ => false,
+        },
+    }
+}
+
+test "TokenAuthenticator fixed and memory layers authenticate callers" {
+    let caller = test_caller()
+    provide { TokenAuthenticator.Fixed("test-token", caller) } {
+        let found = require_caller(Option<str>.Some("Bearer test-token"))?
+        assert found.principal_id == 42 && found.role == freemix.protocol.Role.Operator
+        assert api_unauthorized(Option<str>.Some("Bearer wrong"))
+        assert api_unauthorized(Option<str>.None)
+        assert api_unauthorized(Option<str>.Some("test-token"))
+    }
+    provide { TokenAuthenticator.DenyAll } {
+        assert api_unauthorized(Option<str>.Some("Bearer test-token"))
+    }
+    provide { TokenAuthenticator.Memory([
+        TokenBinding { token: "alpha".clone(), caller: test_caller() },
+        TokenBinding { token: "viewer".clone(), caller: freemix.ingress.CallerContext { principal_id: 7, session_id: 3, role: freemix.protocol.Role.Viewer } },
+    ].to_vec()) } {
+        let alpha = require_caller(Option<str>.Some("Bearer alpha"))?
+        assert alpha.principal_id == 42
+        let viewer = require_caller(Option<str>.Some("Bearer viewer"))?
+        assert viewer.role == freemix.protocol.Role.Viewer && viewer.principal_id == 7
+    }
+}
+
+test "ControlApi typed Client round-trips status inputs overlays and whoami" {
+    let caller = test_caller()
+    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+        provide { http.Call.Loopback } {
+            let client = ControlApi.Client { base: "http://local" }
+            let status: ApiStatusView = client.status(Option<str>.Some("Bearer test-token"))?
+            assert status.revision == 7u64
+            assert status.show_name == "Test Show"
+            assert status.desired_program == 1u64 && status.desired_preview == 2u64
+            assert status.frame_rate_num == 30u64 && status.frame_rate_den == 1u64
+            assert status.inputs.len() == 3u64
+            assert status.inputs[0].name == "Camera 1" && status.inputs[0].category == "Camera"
+            assert status.inputs[2].id == 3u64
+            assert status.overlays.len() == 8u64
+            assert status.recording_active == false && status.streaming_active == false
+            let inputs: ApiInputsView = client.inputs(Option<str>.Some("Bearer test-token"))?
+            assert inputs.revision == 7u64 && inputs.inputs.len() == 3u64
+            let overlays: ApiOverlaysView = client.overlays(Option<str>.Some("Bearer test-token"))?
+            assert overlays.overlays.len() == 8u64 && overlays.overlays[7].channel == 8u8
+            let who: ApiWhoAmI = client.whoami(Option<str>.Some("Bearer test-token"))?
+            assert who.kind == "token" && who.role == "operator" && who.principal_id == 42u64 && who.session_id == 9u64
+        }
+    }
+}
+
+test "ControlApi auth failures return 401" {
+    let caller = test_caller()
+    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+        provide { http.Call.Loopback } {
+            let client = ControlApi.Client { base: "http://local" }
+            let missing = try { let _ = client.status(Option<str>.None)?; false } catch { error => client_status(error) == 401u16 }
+            assert missing
+            let wrong = try { let _ = client.status(Option<str>.Some("Bearer wrong"))?; false } catch { error => client_status(error) == 401u16 }
+            assert wrong
+        }
+    }
+}
+
+test "ControlApi switch preview and cut submit exact wire commands" {
+    let caller = test_caller()
+    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+        provide { http.Call.Loopback } {
+            let client = ControlApi.Client { base: "http://local" }
+            let ack: ApiCommandAck = client.switch_preview(
+                ApiPreviewRequest { input: 2 },
+                Option<str>.Some("Bearer test-token"),
+            )?
+            assert ack.accepted && ack.revision == 8u64
+            let commands = AuthorityProbe.commands()
+            assert commands.len() == 1u64
+            assert commands[0].payload == freemix.protocol.CommandPayload.SelectPreview { input: api_id(2) }
+            assert commands[0].id == "api-1"
+            let callers = AuthorityProbe.callers()
+            assert callers.len() == 1u64 && callers[0].principal_id == 42u64
+            AuthorityProbe.clear()
+            let cut: ApiCommandAck = client.switch_cut(
+                ApiCutRequest { expected_revision: .Some(9) },
+                Option<str>.Some("Bearer test-token"),
+            )?
+            assert cut.accepted
+            let cut_commands = AuthorityProbe.commands()
+            assert cut_commands.len() == 1u64
+            assert cut_commands[0].payload == freemix.protocol.CommandPayload.Cut
+            assert cut_commands[0].expected_revision == Option<u64>.Some(9)
+            assert cut_commands[0].id == "api-2"
+        }
+    }
+}
+
+test "ControlApi transition converts milliseconds using snapshot frame rate" {
+    let caller = test_caller()
+    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+        provide { http.Call.Loopback } {
+            let client = ControlApi.Client { base: "http://local" }
+            let _: ApiCommandAck = client.switch_transition(
+                ApiTransitionRequest { kind: "fade", duration_ms: .None, input: .None },
+                Option<str>.Some("Bearer test-token"),
+            )?
+            let commands = AuthorityProbe.commands()
+            assert commands.len() == 1u64
+            assert commands[0].payload == freemix.protocol.CommandPayload.Fade { duration_frames: 15u32 }
+            AuthorityProbe.clear()
+            let _: ApiCommandAck = client.switch_transition(
+                ApiTransitionRequest { kind: "fade", duration_ms: .Some(1000), input: .Some(3) },
+                Option<str>.Some("Bearer test-token"),
+            )?
+            let with_input = AuthorityProbe.commands()
+            assert with_input.len() == 2u64
+            assert with_input[0].payload == freemix.protocol.CommandPayload.SelectPreview { input: api_id(3) }
+            assert with_input[1].payload == freemix.protocol.CommandPayload.Fade { duration_frames: 30u32 }
+            AuthorityProbe.clear()
+            AuthorityProbe.set_snapshot(api_snapshot_at(12, 30000, 1001))
+            let _: ApiCommandAck = client.switch_transition(
+                ApiTransitionRequest { kind: "zoom", duration_ms: .Some(1000), input: .None },
+                Option<str>.Some("Bearer test-token"),
+            )?
+            let ntsc = AuthorityProbe.commands()
+            assert ntsc.len() == 1u64
+            assert ntsc[0].payload == freemix.protocol.CommandPayload.Transition {
+                kind: freemix.protocol.AutoTransitionKind.Zoom,
+                duration_frames: 30u32,
+            }
+            AuthorityProbe.clear()
+            AuthorityProbe.set_snapshot(api_snapshot_at(12, 30, 1))
+            let _: ApiCommandAck = client.switch_transition(
+                ApiTransitionRequest { kind: "zoom", duration_ms: .Some(250), input: .None },
+                Option<str>.Some("Bearer test-token"),
+            )?
+            let quarter = AuthorityProbe.commands()
+            assert quarter[0].payload == freemix.protocol.CommandPayload.Transition {
+                kind: freemix.protocol.AutoTransitionKind.Zoom,
+                duration_frames: 8u32,
+            }
+        }
+    }
+}
+
+test "ControlApi transition rejects unknown kind zero and oversize durations" {
+    let caller = test_caller()
+    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+        provide { http.Call.Loopback } {
+            let client = ControlApi.Client { base: "http://local" }
+            let unknown = try {
+                let _ = client.switch_transition(ApiTransitionRequest { kind: "wobble", duration_ms: .None, input: .None }, Option<str>.Some("Bearer test-token"))?
+                false
+            } catch { error => client_status(error) == 400u16 }
+            assert unknown
+            let zero = try {
+                let _ = client.switch_transition(ApiTransitionRequest { kind: "fade", duration_ms: .Some(0), input: .None }, Option<str>.Some("Bearer test-token"))?
+                false
+            } catch { error => client_status(error) == 400u16 }
+            assert zero
+            let oversize = try {
+                let _ = client.switch_transition(ApiTransitionRequest { kind: "fade", duration_ms: .Some(86_400_001), input: .None }, Option<str>.Some("Bearer test-token"))?
+                false
+            } catch { error => client_status(error) == 400u16 }
+            assert oversize
+            let too_many_frames = try {
+                let _ = client.switch_transition(ApiTransitionRequest { kind: "fade", duration_ms: .Some(180_000), input: .None }, Option<str>.Some("Bearer test-token"))?
+                false
+            } catch { error => client_status(error) == 400u16 }
+            assert too_many_frames
+            let cut_kind = try {
+                let _ = client.switch_transition(ApiTransitionRequest { kind: "cut", duration_ms: .None, input: .None }, Option<str>.Some("Bearer test-token"))?
+                false
+            } catch { error => client_status(error) == 400u16 }
+            assert cut_kind
+            assert AuthorityProbe.commands().len() == 0u64
+        }
+    }
+}
+
+test "ControlApi overlay recorder and stream routes validate and submit" {
+    let caller = test_caller()
+    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+        provide { http.Call.Loopback } {
+            let client = ControlApi.Client { base: "http://local" }
+            let _: ApiCommandAck = client.overlays_set(
+                ApiOverlaySetRequest { channel: 2, source: .Some(3), active: true, duration_ms: .Some(500) },
+                Option<str>.Some("Bearer test-token"),
+            )?
+            let overlay_commands = AuthorityProbe.commands()
+            assert overlay_commands.len() == 1u64
+            assert overlay_commands[0].payload == freemix.protocol.CommandPayload.SetOverlay {
+                channel: freemix.protocol.WireOverlayChannelId { number: 2 },
+                source: .Some(api_id(3)),
+                active: true,
+                duration_frames: 15u32,
+            }
+            AuthorityProbe.clear()
+            let _: ApiCommandAck = client.overlays_set(
+                ApiOverlaySetRequest { channel: 1, source: .None, active: false, duration_ms: .None },
+                Option<str>.Some("Bearer test-token"),
+            )?
+            let off_commands = AuthorityProbe.commands()
+            assert off_commands.len() == 1u64
+            assert off_commands[0].payload == freemix.protocol.CommandPayload.SetOverlay {
+                channel: freemix.protocol.WireOverlayChannelId { number: 1 },
+                source: .None,
+                active: false,
+                duration_frames: 1u32,
+            }
+            let bad_channel = try {
+                let _ = client.overlays_set(ApiOverlaySetRequest { channel: 9, source: .None, active: true, duration_ms: .None }, Option<str>.Some("Bearer test-token"))?
+                false
+            } catch { error => client_status(error) == 400u16 }
+            assert bad_channel
+            let bad_source = try {
+                let _ = client.overlays_set(ApiOverlaySetRequest { channel: 2, source: .Some(0), active: true, duration_ms: .None }, Option<str>.Some("Bearer test-token"))?
+                false
+            } catch { error => client_status(error) == 400u16 }
+            assert bad_source
+            AuthorityProbe.clear()
+            let _: ApiCommandAck = client.record_start(ApiRecorderRequest { recorder: 1 }, Option<str>.Some("Bearer test-token"))?
+            let _: ApiCommandAck = client.record_stop(ApiRecorderRequest { recorder: 2 }, Option<str>.Some("Bearer test-token"))?
+            let recording_commands = AuthorityProbe.commands()
+            assert recording_commands.len() == 2u64
+            assert recording_commands[0].payload == freemix.protocol.CommandPayload.RecordStart { recorder: freemix.protocol.WireRecorderSlot { value: 1 } }
+            assert recording_commands[1].payload == freemix.protocol.CommandPayload.RecordStop { recorder: freemix.protocol.WireRecorderSlot { value: 2 } }
+            let bad_recorder = try {
+                let _ = client.record_start(ApiRecorderRequest { recorder: 3 }, Option<str>.Some("Bearer test-token"))?
+                false
+            } catch { error => client_status(error) == 400u16 }
+            assert bad_recorder
+            AuthorityProbe.clear()
+            let _: ApiCommandAck = client.stream_start(ApiStreamRequest { target: 2 }, Option<str>.Some("Bearer test-token"))?
+            let _: ApiCommandAck = client.stream_stop(ApiStreamRequest { target: 1 }, Option<str>.Some("Bearer test-token"))?
+            let stream_commands = AuthorityProbe.commands()
+            assert stream_commands.len() == 2u64
+            assert stream_commands[0].payload == freemix.protocol.CommandPayload.StreamStart { target: freemix.protocol.WireStreamTargetId { value: 2 } }
+            assert stream_commands[1].payload == freemix.protocol.CommandPayload.StreamStop { target: freemix.protocol.WireStreamTargetId { value: 1 } }
+            let bad_target = try {
+                let _ = client.stream_start(ApiStreamRequest { target: 0 }, Option<str>.Some("Bearer test-token"))?
+                false
+            } catch { error => client_status(error) == 400u16 }
+            assert bad_target
+        }
+    }
+}
+
+test "ControlApi maps command rejections and authority outages to HTTP statuses" {
+    let caller = test_caller()
+    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+        provide { http.Call.Loopback } {
+            let client = ControlApi.Client { base: "http://local" }
+            for (code, expected) in [
+                ("revision_conflict", 409u16),
+                ("permission_denied", 403u16),
+                ("invalid_command", 422u16),
+                ("not_found", 404u16),
+                ("conflict", 409u16),
+                ("unavailable", 503u16),
+                ("resource_exhausted", 429u16),
+                ("internal", 500u16),
+                ("unsupported_protocol_version", 400u16),
+            ] {
+                AuthorityProbe.set_reject(Option<str>.Some(code.clone()))
+                let got = try {
+                    let _ = client.switch_cut(ApiCutRequest { expected_revision: .None }, Option<str>.Some("Bearer test-token"))?
+                    200u16
+                } catch { error => client_status(error) }
+                assert got == expected
+            }
+            AuthorityProbe.set_reject(.None)
+            AuthorityProbe.set_unavailable(true)
+            let down = try {
+                let _ = client.status(Option<str>.Some("Bearer test-token"))?
+                200u16
+            } catch { error => client_status(error) }
+            assert down == 503u16
+            let submit_down = try {
+                let _ = client.switch_cut(ApiCutRequest { expected_revision: .None }, Option<str>.Some("Bearer test-token"))?
+                200u16
+            } catch { error => client_status(error) }
+            assert submit_down == 503u16
+            AuthorityProbe.set_unavailable(false)
+        }
+    }
+}
+
+test "ControlApi raw vMix HTTP route serves XML and executes translated commands" {
+    let caller = test_caller()
+    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+        let xml_resp = http.call(http.Method.Get, "/api", "Authorization: Bearer test-token")
+        assert xml_resp.status == 200u16
+        assert xml_resp.content_type == "text/xml; charset=utf-8"
+        let xml_body = response_body(xml_resp)
+        assert std.text.contains(xml_body, "<vmix><version>29.0.0.1</version>")
+        assert std.text.contains(xml_body, "<input key=\"00000000-0000-0000-0000-000000000001\" number=\"1\" type=\"Camera\" title=\"Camera 1\">Camera 1</input>")
+        assert std.text.contains(xml_body, "<preview>2</preview><active>1</active><recording>False</recording><streaming>False</streaming></vmix>")
+
+        let preview = http.call(http.Method.Get, "/api?Function=PreviewInput&Input=Logo", "Authorization: Bearer test-token")
+        assert preview.status == 200u16 && response_body(preview) == "OK"
+        let preview_commands = AuthorityProbe.commands()
+        assert preview_commands.len() == 1u64
+        assert preview_commands[0].payload == freemix.protocol.CommandPayload.SelectPreview { input: api_id(3) }
+        AuthorityProbe.clear()
+
+        let cut = http.call(http.Method.Get, "/api?Function=Cut&Input=3", "Authorization: Bearer test-token")
+        assert response_body(cut) == "OK"
+        let cut_commands = AuthorityProbe.commands()
+        assert cut_commands.len() == 2u64
+        assert cut_commands[0].payload == freemix.protocol.CommandPayload.SelectPreview { input: api_id(3) }
+        assert cut_commands[1].payload == freemix.protocol.CommandPayload.Cut
+        AuthorityProbe.clear()
+
+        let fade = http.call(http.Method.Get, "/api?Function=Fade&Duration=1000", "Authorization: Bearer test-token")
+        assert response_body(fade) == "OK"
+        let fade_commands = AuthorityProbe.commands()
+        assert fade_commands.len() == 1u64
+        assert fade_commands[0].payload == freemix.protocol.CommandPayload.Fade { duration_frames: 30u32 }
+        AuthorityProbe.clear()
+
+        let overlay = http.call(http.Method.Get, "/api?Function=OverlayInput2In&Input=Logo", "Authorization: Bearer test-token")
+        assert response_body(overlay) == "OK"
+        let overlay_commands = AuthorityProbe.commands()
+        assert overlay_commands.len() == 1u64
+        assert overlay_commands[0].payload == freemix.protocol.CommandPayload.SetOverlay {
+            channel: freemix.protocol.WireOverlayChannelId { number: 2 },
+            source: .Some(api_id(3)),
+            active: true,
+            duration_frames: 1u32,
+        }
+        AuthorityProbe.clear()
+
+        let record = http.call(http.Method.Get, "/vmix?Function=StartRecording", "Authorization: Bearer test-token")
+        assert response_body(record) == "OK"
+        let record_commands = AuthorityProbe.commands()
+        assert record_commands[0].payload == freemix.protocol.CommandPayload.RecordStart { recorder: freemix.protocol.WireRecorderSlot { value: 1 } }
+        AuthorityProbe.clear()
+
+        let stream = http.call(http.Method.Get, "/api?Function=StartStreaming&Value=1", "Authorization: Bearer test-token")
+        assert response_body(stream) == "OK"
+        let stream_commands = AuthorityProbe.commands()
+        assert stream_commands[0].payload == freemix.protocol.CommandPayload.StreamStart { target: freemix.protocol.WireStreamTargetId { value: 2 } }
+        AuthorityProbe.clear()
+
+        let all_off = http.call(http.Method.Get, "/api?Function=OverlayInputAllOff", "Authorization: Bearer test-token")
+        assert response_body(all_off) == "OK"
+        assert AuthorityProbe.commands().len() == 8u64
+        AuthorityProbe.clear()
+
+        let unknown = http.call(http.Method.Get, "/api?Function=Nope", "Authorization: Bearer test-token")
+        assert unknown.status == 200u16
+        assert response_body(unknown) == "Error: unknown function: Nope"
+        let play = http.call(http.Method.Get, "/api?Function=Play&Input=2", "Authorization: Bearer test-token")
+        assert response_body(play) == "Error: media transport is not a current wire command"
+        let preset = http.call(http.Method.Get, "/api?Function=SetTransitionDuration&Value=1000", "Authorization: Bearer test-token")
+        assert std.text.starts_with(response_body(preset), "Error: transition durations are not persisted")
+        let missing_auth = http.call(http.Method.Get, "/api?Function=Cut", "")
+        assert missing_auth.status == 401u16
+        let post = http.call(http.Method.Post, "/api", "Authorization: Bearer test-token")
+        assert post.status == 405u16
+    }
+}
+
+test "ControlApi raw vMix route reports authority outage honestly" {
+    let caller = test_caller()
+    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+        AuthorityProbe.set_unavailable(true)
+        let resp = http.call(http.Method.Get, "/api?Function=Cut", "Authorization: Bearer test-token")
+        assert resp.status == 503u16
+        assert std.text.contains(response_body(resp), "authority down")
+        AuthorityProbe.set_unavailable(false)
+    }
+}
+
+test "ControlApi rejects invalid input ids and malformed JSON bodies" {
+    let caller = test_caller()
+    provide { RecordingAuthority, ControlApiLive, ControlApi.App, TokenAuthenticator.Fixed("test-token", caller) } {
+        provide { http.Call.Loopback } {
+            let client = ControlApi.Client { base: "http://local" }
+            let zero_input = try {
+                let _ = client.switch_preview(ApiPreviewRequest { input: 0 }, Option<str>.Some("Bearer test-token"))?
+                false
+            } catch { error => client_status(error) == 400u16 }
+            assert zero_input
+            assert AuthorityProbe.commands().len() == 0u64
+        }
+        let headers = "Authorization: Bearer test-token\r\nContent-Type: application/json"
+        let malformed = http.call(http.Method.Post, "/api/switch/cut", headers, "{bad")
+        assert malformed.status == 422u16
+        let negative = http.call(http.Method.Post, "/api/switch/transition", headers, "{\"kind\":\"fade\",\"duration_ms\":-1}")
+        assert negative.status == 422u16
+        let negative_overlay = http.call(http.Method.Post, "/api/overlays", headers, "{\"channel\":1,\"duration_ms\":-5}")
+        assert negative_overlay.status == 422u16
+        assert AuthorityProbe.commands().len() == 0u64
+    }
+}

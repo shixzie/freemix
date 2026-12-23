@@ -1,0 +1,307 @@
+namespace freemix.plugin_api
+
+pub const HARD_MAX_PAYLOAD_BYTES: u64 = 16 * 1024 * 1024
+pub const HARD_MAX_BATCH_ITEMS: u64 = 4096
+pub const HARD_MAX_CAPABILITIES: u64 = 4096
+pub const HARD_MAX_IDENTIFIER_BYTES: u64 = 1024
+
+/// A deterministic deadline in milliseconds. Work is allowed at the exact
+/// boundary and refused strictly after it.
+@derive(Copy, Eq, Show)
+pub struct Deadline { pub millis: u64 }
+
+pub fn Deadline.from_millis(millis: u64) -> Deadline { Deadline { millis } }
+pub fn Deadline.as_millis(deadline: Deadline) -> u64 { deadline.millis }
+pub fn Deadline.is_exceeded_at(deadline: Deadline, now_millis: u64) -> bool {
+    now_millis > deadline.millis
+}
+
+/// Configurable protocol bounds; every bound is finite, nonzero, and clamped
+/// to the hard protocol maximums.
+@derive(Copy, Eq, Show)
+pub struct ProtocolLimits {
+    pub max_event_bytes: u64,
+    pub max_data_bytes: u64,
+    pub max_events_per_batch: u64,
+    pub max_data_per_batch: u64,
+    pub max_snapshot_bytes: u64,
+    pub max_crash_report_bytes: u64,
+    pub max_identifier_bytes: u64,
+    pub max_capabilities: u64,
+}
+
+pub fn ProtocolLimits.default_limits() -> ProtocolLimits {
+    ProtocolLimits {
+        max_event_bytes: 64 * 1024,
+        max_data_bytes: 1024 * 1024,
+        max_events_per_batch: 256,
+        max_data_per_batch: 64,
+        max_snapshot_bytes: 4 * 1024 * 1024,
+        max_crash_report_bytes: 256 * 1024,
+        max_identifier_bytes: 256,
+        max_capabilities: 256,
+    }
+}
+
+pub fn ProtocolLimits.validate(limits: ProtocolLimits) -> () fails { ExchangeError } {
+    if limits.max_event_bytes == 0 || limits.max_event_bytes > HARD_MAX_PAYLOAD_BYTES
+        || limits.max_data_bytes == 0 || limits.max_data_bytes > HARD_MAX_PAYLOAD_BYTES
+        || limits.max_snapshot_bytes == 0 || limits.max_snapshot_bytes > HARD_MAX_PAYLOAD_BYTES
+        || limits.max_crash_report_bytes == 0 || limits.max_crash_report_bytes > HARD_MAX_PAYLOAD_BYTES
+        || limits.max_events_per_batch == 0 || limits.max_events_per_batch > HARD_MAX_BATCH_ITEMS
+        || limits.max_data_per_batch == 0 || limits.max_data_per_batch > HARD_MAX_BATCH_ITEMS
+        || limits.max_identifier_bytes == 0 || limits.max_identifier_bytes > HARD_MAX_IDENTIFIER_BYTES
+        || limits.max_capabilities == 0 || limits.max_capabilities > HARD_MAX_CAPABILITIES
+    {
+        fail ExchangeError.InvalidLimits
+    }
+}
+
+pub fn ProtocolLimits.validate_identifier(
+    limits: ProtocolLimits,
+    field: str,
+    value: str,
+) -> () fails { ExchangeError } {
+    if value.is_empty() { fail ExchangeError.EmptyIdentifier { field: field.clone() } }
+    let maximum = std.num.min(limits.max_identifier_bytes, HARD_MAX_IDENTIFIER_BYTES)
+    if value.len() > maximum {
+        fail ExchangeError.PayloadTooLarge {
+            kind: field.clone(),
+            actual: value.len(),
+            maximum,
+        }
+    }
+}
+
+pub fn ProtocolLimits.validate_payload(
+    kind: str,
+    actual: u64,
+    maximum: u64,
+) -> () fails { ExchangeError } {
+    let bounded = std.num.min(maximum, HARD_MAX_PAYLOAD_BYTES)
+    if actual > bounded {
+        fail ExchangeError.PayloadTooLarge { kind: kind.clone(), actual, maximum: bounded }
+    }
+}
+
+@derive(Eq, Show)
+pub enum ExchangeError {
+    InvalidLimits
+    EmptyIdentifier { field: str }
+    PayloadTooLarge { kind: str, actual: u64, maximum: u64 }
+    BatchTooLarge { kind: str, actual: u64, maximum: u64 }
+    DuplicateCapability
+}
+
+/// One bounded event message from a plugin to its host.
+@derive(Eq, Show)
+pub struct EventMessage {
+    pub plugin_id: PluginId,
+    pub channel: str,
+    pub payload: Vec<u8>,
+}
+
+pub fn EventMessage.new(
+    plugin_id: PluginId,
+    channel: str,
+    payload: Vec<u8>,
+    limits: ProtocolLimits,
+) -> EventMessage fails { ExchangeError } {
+    limits.validate()?
+    ProtocolLimits.validate_identifier(limits, "plugin_id", plugin_id.text)?
+    ProtocolLimits.validate_identifier(limits, "channel", channel)?
+    ProtocolLimits.validate_payload("event", payload.len(), limits.max_event_bytes)?
+    EventMessage { plugin_id: plugin_id.clone(), channel: channel.clone(), payload: payload.clone() }
+}
+
+pub fn EventMessage.channel(message: EventMessage) -> view str { message.channel }
+pub fn EventMessage.payload_len(message: EventMessage) -> u64 { message.payload.len() }
+
+/// One bounded data message from a plugin to its host.
+@derive(Eq, Show)
+pub struct DataMessage {
+    pub plugin_id: PluginId,
+    pub channel: str,
+    pub payload: Vec<u8>,
+}
+
+pub fn DataMessage.new(
+    plugin_id: PluginId,
+    channel: str,
+    payload: Vec<u8>,
+    limits: ProtocolLimits,
+) -> DataMessage fails { ExchangeError } {
+    limits.validate()?
+    ProtocolLimits.validate_identifier(limits, "plugin_id", plugin_id.text)?
+    ProtocolLimits.validate_identifier(limits, "channel", channel)?
+    ProtocolLimits.validate_payload("data", payload.len(), limits.max_data_bytes)?
+    DataMessage { plugin_id: plugin_id.clone(), channel: channel.clone(), payload: payload.clone() }
+}
+
+pub fn DataMessage.channel(message: DataMessage) -> view str { message.channel }
+pub fn DataMessage.payload_len(message: DataMessage) -> u64 { message.payload.len() }
+
+/// A bounded batch of event messages.
+@derive(Eq, Show)
+pub struct EventBatch { pub items: Vec<EventMessage> }
+
+pub fn EventBatch.new(
+    items: Vec<EventMessage>,
+    limits: ProtocolLimits,
+) -> EventBatch fails { ExchangeError } {
+    limits.validate()?
+    if items.len() > limits.max_events_per_batch {
+        fail ExchangeError.BatchTooLarge {
+            kind: "event batch".clone(),
+            actual: items.len(),
+            maximum: limits.max_events_per_batch,
+        }
+    }
+    for item in items {
+        ProtocolLimits.validate_identifier(limits, "plugin_id", item.plugin_id.text)?
+        ProtocolLimits.validate_identifier(limits, "channel", item.channel)?
+        ProtocolLimits.validate_payload("event", item.payload.len(), limits.max_event_bytes)?
+    }
+    EventBatch { items: items.clone() }
+}
+
+pub fn EventBatch.len(batch: EventBatch) -> u64 { batch.items.len() }
+pub fn EventBatch.is_empty(batch: EventBatch) -> bool { batch.items.is_empty() }
+
+/// A bounded batch of data messages.
+@derive(Eq, Show)
+pub struct DataBatch { pub items: Vec<DataMessage> }
+
+pub fn DataBatch.new(
+    items: Vec<DataMessage>,
+    limits: ProtocolLimits,
+) -> DataBatch fails { ExchangeError } {
+    limits.validate()?
+    if items.len() > limits.max_data_per_batch {
+        fail ExchangeError.BatchTooLarge {
+            kind: "data batch".clone(),
+            actual: items.len(),
+            maximum: limits.max_data_per_batch,
+        }
+    }
+    for item in items {
+        ProtocolLimits.validate_identifier(limits, "plugin_id", item.plugin_id.text)?
+        ProtocolLimits.validate_identifier(limits, "channel", item.channel)?
+        ProtocolLimits.validate_payload("data", item.payload.len(), limits.max_data_bytes)?
+    }
+    DataBatch { items: items.clone() }
+}
+
+pub fn DataBatch.len(batch: DataBatch) -> u64 { batch.items.len() }
+pub fn DataBatch.is_empty(batch: DataBatch) -> bool { batch.items.is_empty() }
+
+/// A plugin heartbeat with a reply deadline.
+@derive(Copy, Eq, Show)
+pub struct HeartbeatMessage {
+    pub sequence: u64,
+    pub sent_at_millis: u64,
+    pub reply_deadline: Deadline,
+}
+
+pub fn HeartbeatMessage.new(
+    sequence: u64,
+    sent_at_millis: u64,
+    reply_deadline: Deadline,
+) -> HeartbeatMessage {
+    HeartbeatMessage { sequence, sent_at_millis, reply_deadline }
+}
+
+pub fn HeartbeatMessage.deadline_exceeded_at(
+    message: HeartbeatMessage,
+    now_millis: u64,
+) -> bool {
+    Deadline.is_exceeded_at(message.reply_deadline, now_millis)
+}
+
+/// A plugin-originated engine mutation request, carried as an opaque bounded
+/// payload so the permission and host layers stay independent of command types.
+@derive(Eq, Show)
+pub struct MutationRequest {
+    pub command_id: u64,
+    pub correlation_id: u64,
+    pub payload: Vec<u8>,
+}
+
+pub fn MutationRequest.new(
+    command_id: u64,
+    correlation_id: u64,
+    payload: Vec<u8>,
+    limits: ProtocolLimits,
+) -> MutationRequest fails { ExchangeError } {
+    limits.validate()?
+    ProtocolLimits.validate_payload("mutation", payload.len(), limits.max_event_bytes)?
+    MutationRequest { command_id, correlation_id, payload: payload.clone() }
+}
+
+/// The plugin-to-host message surface.
+@derive(Eq, Show)
+pub enum PluginToEngine {
+    Events(EventBatch)
+    Data(DataBatch)
+    CapabilityRequest { plugin_id: PluginId, capability: CapabilityId }
+    StateSnapshot(StateSnapshot)
+    Heartbeat { plugin_id: PluginId, heartbeat: HeartbeatMessage }
+    Crash(CrashReport)
+    Mutation(MutationRequest)
+}
+
+/// Direction of an exchange envelope.
+@derive(Copy, Eq, Show)
+pub enum EnvelopeDirection { PluginToHost, HostToPlugin }
+
+/// A bounded, typed exchange envelope between host and plugin.
+@derive(Eq, Show)
+pub struct ExchangeEnvelope {
+    pub direction: EnvelopeDirection,
+    pub sequence: u64,
+    pub kind: str,
+    pub payload: Vec<u8>,
+}
+
+pub fn ExchangeEnvelope.new(
+    direction: EnvelopeDirection,
+    sequence: u64,
+    kind: str,
+    payload: Vec<u8>,
+    limits: ProtocolLimits,
+) -> ExchangeEnvelope fails { ExchangeError } {
+    limits.validate()?
+    ProtocolLimits.validate_identifier(limits, "kind", kind)?
+    ProtocolLimits.validate_payload("envelope", payload.len(), limits.max_event_bytes)?
+    ExchangeEnvelope { direction, sequence, kind: kind.clone(), payload: payload.clone() }
+}
+
+pub fn ExchangeEnvelope.payload_len(envelope: ExchangeEnvelope) -> u64 {
+    envelope.payload.len()
+}
+
+/// Validates one capability request list: bounded count, valid unique ids.
+pub fn validate_capabilities(
+    capabilities: Vec<CapabilityId>,
+    limits: ProtocolLimits,
+) -> () fails { ExchangeError } {
+    let maximum = std.num.min(limits.max_capabilities, HARD_MAX_CAPABILITIES)
+    if capabilities.len() > maximum {
+        fail ExchangeError.BatchTooLarge {
+            kind: "capabilities".clone(),
+            actual: capabilities.len(),
+            maximum,
+        }
+    }
+    let i: u64 = 0
+    while i < capabilities.len() {
+        let capability = capabilities[i]
+        ProtocolLimits.validate_identifier(limits, "capability", capability.text)?
+        let j: u64 = 0
+        while j < i {
+            if capabilities[j] == capability { fail ExchangeError.DuplicateCapability }
+            j += 1
+        }
+        i += 1
+    }
+}

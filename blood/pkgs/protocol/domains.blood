@@ -1,0 +1,2315 @@
+namespace freemix.protocol
+
+// ---------------------------------------------------------------------------
+// Stream targets (OR-006, OR-009; Protocols 2.52, 2.54, 2.122, 2.195)
+// ---------------------------------------------------------------------------
+
+pub const MAX_STREAM_TARGETS: u64 = 5
+pub const MAX_STREAM_TARGET_NAME_BYTES: u64 = 128
+pub const MAX_STREAM_TARGET_ENDPOINT_BYTES: u64 = 1_024
+pub const MAX_STREAM_TARGET_KEY_BYTES: u64 = 512
+pub const MIN_STREAM_TARGET_BITRATE_KBPS: u32 = 1_000
+pub const MAX_STREAM_TARGET_BITRATE_KBPS: u32 = 100_000
+pub const MIN_STREAM_RECONNECT_DELAY_MS: u32 = 100
+pub const MAX_STREAM_RECONNECT_DELAY_MS: u32 = 300_000
+pub const MAX_STREAM_RECONNECT_ATTEMPTS: u32 = 10_000
+pub const MAX_STREAM_TARGET_LADDER_RUNGS: u8 = 8
+pub const MIN_STREAM_TARGET_SRT_LATENCY_MS: u32 = 20
+pub const MAX_STREAM_TARGET_SRT_LATENCY_MS: u32 = 8_000
+pub const DEFAULT_STREAM_TARGET_SRT_LATENCY_MS: u32 = 120
+pub const MIN_STREAM_TARGET_PASSPHRASE_BYTES: u64 = 10
+pub const MAX_STREAM_TARGET_PASSPHRASE_BYTES: u64 = 79
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StreamTargetProtocol {
+    Rtmp,
+    Rtmps,
+    Srt,
+    Hls,
+    Omt,
+}
+
+pub fn StreamTargetProtocol.token(protocol: StreamTargetProtocol) -> str {
+    match protocol {
+        .Rtmp => "rtmp",
+        .Rtmps => "rtmps",
+        .Srt => "srt",
+        .Hls => "hls",
+        .Omt => "omt",
+    }
+}
+
+pub fn StreamTargetProtocol.from_token(token: str) -> Option<StreamTargetProtocol> {
+    match token {
+        "rtmp" => .Some(.Rtmp),
+        "rtmps" => .Some(.Rtmps),
+        "srt" => .Some(.Srt),
+        "hls" => .Some(.Hls),
+        "omt" => .Some(.Omt),
+        _ => .None,
+    }
+}
+
+pub fn StreamTargetProtocol.carries_key(protocol: StreamTargetProtocol) -> bool {
+    protocol is .Rtmp | .Rtmps | .Srt
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SrtMode {
+    Caller,
+    Listener,
+    Rendezvous,
+}
+
+pub fn SrtMode.token(mode: SrtMode) -> str {
+    match mode {
+        .Caller => "caller",
+        .Listener => "listener",
+        .Rendezvous => "rendezvous",
+    }
+}
+
+pub fn SrtMode.from_token(token: str) -> Option<SrtMode> {
+    match token {
+        "caller" => .Some(.Caller),
+        "listener" => .Some(.Listener),
+        "rendezvous" => .Some(.Rendezvous),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct StreamReconnect {
+    pub initial_delay_ms: u32,
+    pub max_delay_ms: u32,
+    pub max_attempts: Option<u32>,
+}
+
+pub fn StreamReconnect.default() -> StreamReconnect {
+    StreamReconnect { initial_delay_ms: 250, max_delay_ms: 2_000, max_attempts: Option.Some(40) }
+}
+
+pub fn StreamReconnect.is_valid(reconnect: StreamReconnect) -> bool {
+    let delay = connect_delay_valid(reconnect.initial_delay_ms)
+        && connect_delay_valid(reconnect.max_delay_ms)
+        && reconnect.max_delay_ms >= reconnect.initial_delay_ms
+    let attempts = match reconnect.max_attempts {
+        .None => true,
+        .Some(value) => value >= 1 && value <= MAX_STREAM_RECONNECT_ATTEMPTS,
+    }
+    delay && attempts
+}
+
+priv fn connect_delay_valid(ms: u32) -> bool {
+    ms >= MIN_STREAM_RECONNECT_DELAY_MS && ms <= MAX_STREAM_RECONNECT_DELAY_MS
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct StreamTargetConfig {
+    pub name: str,
+    pub protocol: StreamTargetProtocol,
+    pub endpoint: str,
+    pub backup_endpoint: Option<str>,
+    pub output: WireOutputId,
+    pub reconcile_on_startup: bool,
+    pub video_bitrate_kbps: u32,
+    pub reconnect: StreamReconnect,
+    pub srt_latency_ms: Option<u32>,
+    pub srt_mode: Option<SrtMode>,
+}
+
+pub fn StreamTargetConfig.is_valid(config: StreamTargetConfig) -> bool {
+    let endpoint_ok = endpoint_valid(config.endpoint)
+    let backup_ok = match config.backup_endpoint {
+        .None => true,
+        .Some(endpoint) => endpoint_valid(endpoint),
+    }
+    let srt_ok = match (config.srt_latency_ms, config.srt_mode) {
+        (.Some(latency), .Some(_)) => {
+            config.protocol is .Srt
+                && latency >= MIN_STREAM_TARGET_SRT_LATENCY_MS
+                && latency <= MAX_STREAM_TARGET_SRT_LATENCY_MS
+        }
+        (.None, .None) => !(config.protocol is .Srt),
+        _ => false,
+    }
+    !blank(config.name)
+        && config.name.len() <= MAX_STREAM_TARGET_NAME_BYTES
+        && endpoint_ok
+        && backup_ok
+        && config.video_bitrate_kbps >= MIN_STREAM_TARGET_BITRATE_KBPS
+        && config.video_bitrate_kbps <= MAX_STREAM_TARGET_BITRATE_KBPS
+        && StreamReconnect.is_valid(config.reconnect)
+        && srt_ok
+}
+
+priv fn endpoint_valid(endpoint: str) -> bool {
+    endpoint.len() > 0 && endpoint.len() <= MAX_STREAM_TARGET_ENDPOINT_BYTES && ascii_graphic(endpoint)
+}
+
+pub fn StreamTargetConfig.display_url(config: StreamTargetConfig) -> str {
+    "${StreamTargetProtocol.token(config.protocol)}://${config.endpoint}"
+}
+
+pub fn stream_key_is_valid(key: str) -> bool {
+    key.len() > 0 && key.len() <= MAX_STREAM_TARGET_KEY_BYTES && ascii_graphic(key)
+}
+
+pub fn srt_passphrase_is_valid(passphrase: str) -> bool {
+    passphrase.len() >= MIN_STREAM_TARGET_PASSPHRASE_BYTES
+        && passphrase.len() <= MAX_STREAM_TARGET_PASSPHRASE_BYTES
+        && ascii_graphic(passphrase)
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct StreamTargetEntry {
+    pub target: WireStreamTargetId,
+    pub config: StreamTargetConfig,
+    pub has_key: bool,
+    pub ladder_rungs: u8,
+    pub has_passphrase: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Network stream inputs (IN-015..IN-019)
+// ---------------------------------------------------------------------------
+
+pub const MAX_NETWORK_STREAM_INPUTS: u64 = 32
+pub const MAX_STREAM_AUDIO_CHANNELS: u16 = 8
+pub const MIN_JITTER_BUFFER_MS: u32 = 20
+pub const MAX_JITTER_BUFFER_MS: u32 = 5_000
+pub const MIN_RECONNECT_BACKOFF_MS: u32 = 50
+pub const MAX_RECONNECT_BACKOFF_MS: u32 = 60_000
+pub const MAX_STREAM_ERROR_BYTES: u64 = 160
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StreamProtocol {
+    Rtsp,
+    Rtp,
+    Udp,
+    Tcp,
+    Http,
+    Hls,
+    Rtmp,
+    Srt,
+    Omt,
+}
+
+pub fn StreamProtocol.token(protocol: StreamProtocol) -> str {
+    match protocol {
+        .Rtsp => "rtsp",
+        .Rtp => "rtp",
+        .Udp => "udp",
+        .Tcp => "tcp",
+        .Http => "http",
+        .Hls => "hls",
+        .Rtmp => "rtmp",
+        .Srt => "srt",
+        .Omt => "omt",
+    }
+}
+
+pub fn StreamProtocol.from_token(token: str) -> Option<StreamProtocol> {
+    match token {
+        "rtsp" => .Some(.Rtsp),
+        "rtp" => .Some(.Rtp),
+        "udp" => .Some(.Udp),
+        "tcp" => .Some(.Tcp),
+        "http" => .Some(.Http),
+        "hls" => .Some(.Hls),
+        "rtmp" => .Some(.Rtmp),
+        "srt" => .Some(.Srt),
+        "omt" => .Some(.Omt),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum RtspTransport {
+    Auto,
+    Tcp,
+    Udp,
+}
+
+pub fn RtspTransport.token(transport: RtspTransport) -> str {
+    match transport {
+        .Auto => "auto",
+        .Tcp => "tcp",
+        .Udp => "udp",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SrtKeyLength {
+    Aes128,
+    Aes192,
+    Aes256,
+}
+
+pub fn SrtKeyLength.bytes(length: SrtKeyLength) -> u8 {
+    match length {
+        .Aes128 => 16,
+        .Aes192 => 24,
+        .Aes256 => 32,
+    }
+}
+
+pub fn SrtKeyLength.token(length: SrtKeyLength) -> str {
+    match length {
+        .Aes128 => "16",
+        .Aes192 => "24",
+        .Aes256 => "32",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum AudioChannels {
+    Mix,
+    Pair12,
+    Pair34,
+    Pair56,
+    Pair78,
+}
+
+pub fn AudioChannels.token(channels: AudioChannels) -> str {
+    match channels {
+        .Mix => "mix",
+        .Pair12 => "1-2",
+        .Pair34 => "3-4",
+        .Pair56 => "5-6",
+        .Pair78 => "7-8",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StallSlate {
+    Freeze,
+    Black,
+}
+
+pub fn StallSlate.token(slate: StallSlate) -> str {
+    match slate {
+        .Freeze => "freeze",
+        .Black => "black",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StreamMode {
+    Caller,
+    Listener,
+    Rendezvous,
+}
+
+pub fn StreamMode.token(mode: StreamMode) -> str {
+    match mode {
+        .Caller => "caller",
+        .Listener => "listener",
+        .Rendezvous => "rendezvous",
+    }
+}
+
+pub fn StreamMode.supported_by(mode: StreamMode, protocol: StreamProtocol) -> bool {
+    match mode {
+        .Caller => true,
+        .Listener => protocol is .Rtmp | .Srt,
+        .Rendezvous => protocol is .Srt,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum GiveUp {
+    Never,
+    After(u32),
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ReconnectPolicy {
+    pub backoff_min_ms: u32,
+    pub backoff_max_ms: u32,
+    pub give_up: GiveUp,
+}
+
+pub fn ReconnectPolicy.is_valid(policy: ReconnectPolicy) -> bool {
+    let bounds = policy.backoff_min_ms >= MIN_RECONNECT_BACKOFF_MS
+        && policy.backoff_min_ms <= MAX_RECONNECT_BACKOFF_MS
+        && policy.backoff_max_ms >= MIN_RECONNECT_BACKOFF_MS
+        && policy.backoff_max_ms <= MAX_RECONNECT_BACKOFF_MS
+        && policy.backoff_min_ms <= policy.backoff_max_ms
+    let give_up = match policy.give_up {
+        .Never => true,
+        .After(attempts) => attempts >= 1 && attempts <= MAX_STREAM_RECONNECT_ATTEMPTS,
+    }
+    bounds && give_up
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct NetworkStreamStatus {
+    pub state: NetworkStreamState,
+    pub bitrate_bps: u64,
+    pub buffer_ms: u32,
+    pub dropped_frames: u64,
+    pub late_frames: u64,
+    pub reconnects: u32,
+    pub source_channels: u16,
+    pub last_error: Option<str>,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum NetworkStreamState {
+    Idle,
+    Connecting,
+    Listening,
+    Buffering,
+    Live,
+    Stalled,
+    Reconnecting { attempt: u32, next_in_ms: u32 },
+    Failed,
+}
+
+pub fn NetworkStreamState.token(state: NetworkStreamState) -> str {
+    match state {
+        .Idle => "idle",
+        .Connecting => "connecting",
+        .Listening => "listening",
+        .Buffering => "buffering",
+        .Live => "live",
+        .Stalled => "stalled",
+        .Reconnecting { .. } => "reconnecting",
+        .Failed => "failed",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clip / capture transport enums reused by stills, captures, screens
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CapturePixelFormat {
+    Yuyv,
+    Nv12,
+    Mjpeg,
+}
+
+pub fn CapturePixelFormat.token(format: CapturePixelFormat) -> str {
+    match format {
+        .Yuyv => "yuyv",
+        .Nv12 => "nv12",
+        .Mjpeg => "mjpeg",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CaptureScan {
+    Progressive,
+    InterlacedTff,
+    InterlacedBff,
+}
+
+pub fn CaptureScan.token(scan: CaptureScan) -> str {
+    match scan {
+        .Progressive => "p",
+        .InterlacedTff => "tff",
+        .InterlacedBff => "bff",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CaptureLossSlate {
+    Hold,
+    Black,
+}
+
+pub fn CaptureLossSlate.token(slate: CaptureLossSlate) -> str {
+    match slate {
+        .Hold => "hold",
+        .Black => "black",
+    }
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub enum CaptureAudio {
+    None,
+    Paired,
+    Alsa { device: str },
+}
+
+pub fn CaptureAudio.token(audio: CaptureAudio) -> str {
+    match audio {
+        .None => "none",
+        .Paired => "paired",
+        .Alsa { device } => "alsa:${device}",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct CaptureFormat {
+    pub width: u32,
+    pub height: u32,
+    pub rate_num: u32,
+    pub rate_den: u32,
+    pub pixel_format: CapturePixelFormat,
+    pub scan: CaptureScan,
+}
+
+pub fn CaptureFormat.is_valid(format: CaptureFormat) -> bool {
+    format.width >= 1
+        && format.width <= 16_384
+        && format.height >= 1
+        && format.height <= 16_384
+        && format.rate_num >= 1
+        && format.rate_den >= 1
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct CaptureSettings {
+    pub format: Option<CaptureFormat>,
+    pub audio: CaptureAudio,
+    pub loss: CaptureLossSlate,
+}
+
+pub fn capture_stable_key_is_valid(key: str) -> bool {
+    key.len() >= 1 && key.len() <= 256 && !blank(key) && no_control_bytes(key)
+}
+
+pub fn CaptureSettings.is_valid(settings: CaptureSettings) -> bool {
+    let format_ok = match settings.format {
+        .None => true,
+        .Some(format) => CaptureFormat.is_valid(format),
+    }
+    let audio_ok = match settings.audio {
+        .None | .Paired => true,
+        .Alsa { device } => device.len() > 0 && device.len() <= 256 && no_control_bytes(device),
+    }
+    format_ok && audio_ok
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CaptureInputConfig {
+    pub stable_key: str,
+    pub settings: CaptureSettings,
+}
+
+pub fn CaptureInputConfig.is_valid(config: CaptureInputConfig) -> bool {
+    capture_stable_key_is_valid(config.stable_key) && CaptureSettings.is_valid(config.settings)
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CaptureSignalState {
+    Idle,
+    Starting,
+    Live,
+    SignalLost,
+    Failed,
+}
+
+pub fn CaptureSignalState.token(state: CaptureSignalState) -> str {
+    match state {
+        .Idle => "idle",
+        .Starting => "starting",
+        .Live => "live",
+        .SignalLost => "signal_lost",
+        .Failed => "failed",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CaptureLossReason {
+    Unplugged,
+    Stalled,
+    NoSignal,
+    Error,
+}
+
+pub fn CaptureLossReason.token(reason: CaptureLossReason) -> str {
+    match reason {
+        .Unplugged => "unplugged",
+        .Stalled => "stalled",
+        .NoSignal => "no_signal",
+        .Error => "error",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CaptureStatus {
+    pub state: CaptureSignalState,
+    pub reason: Option<CaptureLossReason>,
+    pub device: Option<str>,
+    pub format: Option<str>,
+    pub audio: bool,
+    pub frames: u64,
+    pub losses: u64,
+    pub recoveries: u64,
+    pub renegotiations: u64,
+    pub last_error: Option<str>,
+}
+
+// ---------------------------------------------------------------------------
+// System audio inputs (AU-011) and audio outputs (AU-001)
+// ---------------------------------------------------------------------------
+
+pub const MAX_SYSTEM_AUDIO_INPUTS: u64 = 16
+pub const MAX_SYSTEM_AUDIO_DEVICE_BYTES: u64 = 256
+pub const MAX_SYSTEM_AUDIO_DESCRIPTION_BYTES: u64 = 256
+pub const MAX_SYSTEM_AUDIO_ERROR_BYTES: u64 = 160
+pub const MAX_SYSTEM_AUDIO_DEVICES: u64 = 32
+pub const MAX_SYSTEM_AUDIO_DEVICE_CHANNELS: u16 = 32
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SystemAudioBackend {
+    Pulse,
+    Alsa,
+}
+
+pub fn SystemAudioBackend.token(backend: SystemAudioBackend) -> str {
+    match backend {
+        .Pulse => "pulse",
+        .Alsa => "alsa",
+    }
+}
+
+pub fn SystemAudioBackend.from_token(token: str) -> Option<SystemAudioBackend> {
+    match token {
+        "pulse" => .Some(.Pulse),
+        "alsa" => .Some(.Alsa),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SystemAudioConfig {
+    pub backend: SystemAudioBackend,
+    pub device: str,
+}
+
+pub fn validate_system_audio_device(device: str) -> bool {
+    device.len() > 0
+        && device.len() <= MAX_SYSTEM_AUDIO_DEVICE_BYTES
+        && !std.text.starts_with(device, "-")
+        && !std.text.starts_with(device, " ")
+        && ascii_graphic(device)
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SystemAudioState {
+    Idle,
+    Opening,
+    Live,
+    Reopening { attempt: u32, next_in_ms: u32 },
+    Failed,
+}
+
+pub fn SystemAudioState.token(state: SystemAudioState) -> str {
+    match state {
+        .Idle => "idle",
+        .Opening => "opening",
+        .Live => "live",
+        .Reopening { .. } => "reopening",
+        .Failed => "failed",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SystemAudioStatus {
+    pub state: SystemAudioState,
+    pub reopens: u32,
+    pub last_error: Option<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SystemAudioDevicesRequest {
+    pub request_id: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SystemAudioDevicesMessage {
+    pub request_id: str,
+    pub supported: bool,
+    pub devices: Vec<SystemAudioDevice>,
+    pub errors: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SystemAudioDevice {
+    pub backend: SystemAudioBackend,
+    pub device: str,
+    pub description: str,
+    pub channels: Option<u16>,
+    pub is_default: bool,
+    pub is_monitor: bool,
+}
+
+pub const MAX_AUDIO_OUTPUT_DEVICES: u64 = 32
+pub const MAX_AUDIO_OUTPUT_CHANNELS: u16 = 32
+pub const MAX_AUDIO_OUTPUT_DEVICE_BYTES: u64 = 256
+pub const MAX_AUDIO_OUTPUT_DESCRIPTION_BYTES: u64 = 256
+pub const MAX_AUDIO_OUTPUT_ERROR_BYTES: u64 = 160
+
+@derive(Eq, Show, std.Json)
+pub struct AudioOutputDevice {
+    pub name: str,
+    pub description: str,
+    pub channels: Option<u16>,
+    pub is_default: bool,
+}
+
+pub fn audio_output_device_is_valid(device: AudioOutputDevice) -> bool {
+    device.name.len() > 0
+        && device.name.len() <= MAX_AUDIO_OUTPUT_DEVICE_BYTES
+        && ascii_graphic(device.name)
+        && device.description.len() <= MAX_AUDIO_OUTPUT_DESCRIPTION_BYTES
+        && no_control_bytes(device.description)
+        && match device.channels {
+            .None => true,
+            .Some(channels) => channels >= 1 && channels <= MAX_AUDIO_OUTPUT_CHANNELS,
+        }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AudioOutputInventory {
+    pub devices: Vec<AudioOutputDevice>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AudioOutputDevicesRequest {
+    pub request_id: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AudioOutputDevicesMessage {
+    pub request_id: str,
+    pub inventory: AudioOutputInventory,
+}
+
+// ---------------------------------------------------------------------------
+// Display outputs (OR-011)
+// ---------------------------------------------------------------------------
+
+pub const MAX_DISPLAY_OUTPUTS: u64 = 2
+pub const MAX_DISPLAY_MODE_SIDE: u32 = 16_384
+pub const MAX_DISPLAY_REFRESH_MILLIHERTZ: u32 = 1_000_000
+pub const MAX_DISPLAY_INDEX: u64 = 63
+pub const MAX_INVENTORY_DISPLAYS: u64 = 16
+pub const MAX_INVENTORY_DISPLAY_MODES: u64 = 128
+pub const MAX_DISPLAY_INVENTORY_ERROR_BYTES: u64 = 256
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum DisplayOutputSlot {
+    Primary,
+    Secondary,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct DisplayMode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_millihertz: u32,
+}
+
+pub fn DisplayMode.is_valid(mode: DisplayMode) -> bool {
+    mode.width >= 1
+        && mode.width <= MAX_DISPLAY_MODE_SIDE
+        && mode.height >= 1
+        && mode.height <= MAX_DISPLAY_MODE_SIDE
+        && mode.refresh_millihertz <= MAX_DISPLAY_REFRESH_MILLIHERTZ
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub enum DisplaySelector {
+    Id(str)
+    Name(str)
+    Index(u64)
+    IdOrName { id: str, name: str }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum DisplayOutputSource {
+    Program,
+    Preview,
+    Output(WireOutputId),
+    Multiview(u8),
+    Confidence(u8),
+}
+
+pub fn DisplayOutputSource.token(source: DisplayOutputSource) -> str {
+    match source {
+        .Program => "program",
+        .Preview => "preview",
+        .Output(output) => "output:${output.value}",
+        .Multiview(slot) => "multiview:${slot}",
+        .Confidence(slot) => "confidence:${slot}",
+    }
+}
+
+pub fn display_source_is_known(source: DisplayOutputSource, outputs: Vec<WireOutputId>) -> bool {
+    match source {
+        .Program | .Preview => true,
+        .Multiview(slot) | .Confidence(slot) => slot >= 1 && slot <= 2,
+        .Output(output) => {
+            for known in outputs {
+                if known == output {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ModeRequest {
+    Current,
+    Exact(DisplayMode),
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum HdrRequest {
+    Off,
+    Auto,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum HdrState {
+    Sdr,
+    SdrDisplayNotCapable,
+    SdrCapabilityUnknown,
+    SdrPresenterLimited,
+    Hdr,
+}
+
+pub fn HdrState.token(state: HdrState) -> str {
+    match state {
+        .Sdr => "sdr",
+        .SdrDisplayNotCapable => "sdr-display-not-capable",
+        .SdrCapabilityUnknown => "sdr-capability-unknown",
+        .SdrPresenterLimited => "sdr-presenter-limited",
+        .Hdr => "hdr",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WaitReason {
+    DisplayAbsent,
+    DisplayInUse,
+    AmbiguousName,
+    EnumerationFailed,
+    NoPresenter,
+}
+
+pub fn WaitReason.token(reason: WaitReason) -> str {
+    match reason {
+        .DisplayAbsent => "display-absent",
+        .DisplayInUse => "display-in-use",
+        .AmbiguousName => "ambiguous-name",
+        .EnumerationFailed => "enumeration-failed",
+        .NoPresenter => "no-presenter",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DisplayOutputConfig {
+    pub display: DisplaySelector,
+    pub source: DisplayOutputSource,
+    pub mode: ModeRequest,
+    pub scaling: freemix.types.OutputScaling,
+    pub hdr: HdrRequest,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WireActiveDisplay {
+    pub id: str,
+    pub name: str,
+    pub mode: DisplayMode,
+    pub mode_fallback: bool,
+    pub hdr: HdrState,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum WireDisplayOutputState {
+    Waiting(WaitReason)
+    Active(WireActiveDisplay)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DisplayOutputStatus {
+    pub slot: DisplayOutputSlot,
+    pub state: WireDisplayOutputState,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DisplayInventoryEntry {
+    pub id: str,
+    pub name: str,
+    pub x: i32,
+    pub y: i32,
+    pub current_mode: DisplayMode,
+    pub modes: Vec<DisplayMode>,
+    pub hdr_capability: HdrState,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DisplayInventory {
+    pub presenter: bool,
+    pub error: Option<str>,
+    pub displays: Vec<DisplayInventoryEntry>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DisplayInventoryRequest {
+    pub request_id: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DisplayInventoryMessage {
+    pub request_id: str,
+    pub inventory: DisplayInventory,
+}
+
+// ---------------------------------------------------------------------------
+// Web access management (RC-007, RC-014)
+// ---------------------------------------------------------------------------
+
+pub const MAX_WEB_DEVICES: u64 = 32
+pub const MAX_WEB_DEVICE_NAME_BYTES: u64 = 48
+pub const MAX_WEB_DEVICE_ID_BYTES: u64 = 32
+pub const MAX_WEB_URL_BYTES: u64 = 256
+pub const WEB_PAIRING_CODE_DIGITS: u64 = 6
+pub const MIN_WEB_LINK_CODE_BYTES: u64 = 16
+pub const MAX_WEB_LINK_CODE_BYTES: u64 = 64
+pub const WEB_PAIRING_LIFETIME_MS: u32 = 120_000
+pub const MAX_WEB_URLS: u64 = 8
+pub const WEB_CA_PATH: str = "/freemix-ca.crt"
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WebTrust {
+    Plain,
+    LocalCa,
+    Operator,
+}
+
+pub fn WebTrust.token(trust: WebTrust) -> str {
+    match trust {
+        .Plain => "plain",
+        .LocalCa => "local_ca",
+        .Operator => "operator",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WebCertProblem {
+    ReloadFailed,
+    HostMismatch,
+    Expiring,
+}
+
+pub fn WebCertProblem.token(problem: WebCertProblem) -> str {
+    match problem {
+        .ReloadFailed => "reload_failed",
+        .HostMismatch => "host_mismatch",
+        .Expiring => "expiring",
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum WebDeviceRole {
+    Viewer,
+    Audio,
+    Operator,
+    Graphics,
+}
+
+pub fn WebDeviceRole.token(role: WebDeviceRole) -> str {
+    match role {
+        .Viewer => "viewer",
+        .Audio => "audio",
+        .Operator => "operator",
+        .Graphics => "graphics",
+    }
+}
+
+pub fn WebDeviceRole.page_path(role: WebDeviceRole) -> str {
+    match role {
+        .Viewer => "/tally",
+        .Audio | .Operator => "/operator",
+        .Graphics => "/titles",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum WebAccessAction {
+    Status
+    Pair { role: WebDeviceRole }
+    CancelPairing
+    Revoke { device: str }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WebAccessRefusal {
+    PermissionDenied,
+    WebSession,
+    Unavailable,
+    UnknownDevice,
+    TooManyDevices,
+    StorageFailed,
+}
+
+pub fn WebAccessRefusal.token(refusal: WebAccessRefusal) -> str {
+    match refusal {
+        .PermissionDenied => "permission_denied",
+        .WebSession => "web_session",
+        .Unavailable => "unavailable",
+        .UnknownDevice => "unknown_device",
+        .TooManyDevices => "too_many_devices",
+        .StorageFailed => "storage_failed",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WebPairing {
+    pub code: str,
+    pub link_code: str,
+    pub role: WebDeviceRole,
+    pub expires_in_ms: u32,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WebDeviceEntry {
+    pub id: str,
+    pub name: str,
+    pub role: WebDeviceRole,
+    pub paired_at_ms: u64,
+    pub last_seen_ms: Option<u64>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WebGatewayStatus {
+    pub url: str,
+    pub tls: bool,
+    pub fingerprint: Option<str>,
+    pub trust: WebTrust,
+    pub ca_fingerprint: Option<str>,
+    pub cert_not_after_ms: Option<u64>,
+    pub cert_problem: Option<WebCertProblem>,
+    pub urls: Vec<str>,
+    pub mdns: Option<str>,
+    pub pairing: Option<WebPairing>,
+    pub devices: Vec<WebDeviceEntry>,
+}
+
+pub fn WebGatewayStatus.pairing_link(status: WebGatewayStatus) -> Option<str> {
+    match status.pairing {
+        .None => .None,
+        .Some(pairing) => {
+            let path = WebDeviceRole.page_path(pairing.role)
+            let base = "${status.url}${path}#pair=${pairing.link_code}"
+            match status.fingerprint {
+                .None => .Some(base),
+                .Some(fingerprint) => .Some("${base}&fp=${strip_colons(fingerprint)}"),
+            }
+        }
+    }
+}
+
+priv fn strip_colons(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let byte = std.text.byte(text, i)
+        if byte != ':' {
+            out.push_byte(byte)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn WebGatewayStatus.ca_link(status: WebGatewayStatus) -> Option<str> {
+    if status.trust is .LocalCa {
+        .Some("${status.url}${WEB_CA_PATH}")
+    } else {
+        .None
+    }
+}
+
+pub fn valid_web_device_id(id: str) -> bool {
+    id.len() > 0 && id.len() <= MAX_WEB_DEVICE_ID_BYTES && ascii_graphic(id)
+}
+
+pub fn valid_web_device_name(name: str) -> bool {
+    name.len() > 0 && name.len() <= MAX_WEB_DEVICE_NAME_BYTES && no_control_bytes(name) && !blank(name)
+}
+
+pub fn valid_web_fingerprint(fingerprint: str) -> bool {
+    fingerprint.len() == 95 && uppercase_pairs(fingerprint)
+}
+
+priv fn uppercase_pairs(text: str) -> bool {
+    for i in 0..text.len() {
+        let byte = std.text.byte(text, i)
+        let pair = (i + 1) % 3 == 0
+        if pair {
+            if byte != ':' {
+                return false
+            }
+        } else {
+            let upper = byte >= 'A' && byte <= 'F'
+            let digit = byte >= '0' && byte <= '9'
+            if !upper && !digit {
+                return false
+            }
+        }
+    }
+    true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WebAccessRequest {
+    pub request_id: str,
+    pub action: WebAccessAction,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WebAccessMessage {
+    pub request_id: str,
+    pub refusal: Option<WebAccessRefusal>,
+    pub gateway: Option<WebGatewayStatus>,
+}
+
+// ---------------------------------------------------------------------------
+// Multiview definitions (SW-011)
+// ---------------------------------------------------------------------------
+
+pub const MAX_WIRE_MULTIVIEWS: u64 = 2
+pub const MAX_WIRE_MULTIVIEW_CELLS: u64 = 16
+pub const MAX_WIRE_MULTIVIEW_COLUMNS: u8 = 4
+pub const MAX_WIRE_MULTIVIEW_ROWS: u8 = 4
+pub const MAX_WIRE_MULTIVIEW_NAME_BYTES: u64 = 128
+pub const MAX_WIRE_MULTIVIEW_MIX: u8 = 16
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WireMultiviewSource {
+    Program,
+    Preview,
+    Input(WireInputId),
+    Mix(u8),
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WireMultiviewConfidence {
+    None,
+    InputsOnly,
+    SingleInput(WireInputId),
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WireMultiviewConfidenceDisplay {
+    Inline,
+    Separate,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WireMultiviewView {
+    Multiview,
+    Confidence,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct WireMultiviewOverlays {
+    pub labels: bool,
+    pub tally: bool,
+    pub clocks: bool,
+    pub meters: bool,
+}
+
+pub fn WireMultiviewOverlays.none() -> WireMultiviewOverlays {
+    WireMultiviewOverlays { labels: false, tally: false, clocks: false, meters: false }
+}
+
+pub fn WireMultiviewOverlays.bits(overlays: WireMultiviewOverlays) -> u8 {
+    let value: u8 = 0
+    if overlays.labels { value += 1 }
+    if overlays.tally { value += 2 }
+    if overlays.clocks { value += 4 }
+    if overlays.meters { value += 8 }
+    value
+}
+
+pub fn WireMultiviewOverlays.from_bits(bits: u8) -> Option<WireMultiviewOverlays> {
+    if bits > 15 {
+        return .None
+    }
+    .Some(WireMultiviewOverlays {
+        labels: bits & 1 != 0,
+        tally: bits & 2 != 0,
+        clocks: bits & 4 != 0,
+        meters: bits & 8 != 0,
+    })
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WireMultiviewDefinition {
+    pub name: str,
+    pub columns: u8,
+    pub rows: u8,
+    pub sources: Vec<WireMultiviewSource>,
+    pub confidence: WireMultiviewConfidence,
+    pub confidence_display: WireMultiviewConfidenceDisplay,
+    pub overlays: WireMultiviewOverlays,
+    pub audio_meters: Vec<WireMultiviewSource>,
+}
+
+pub fn WireMultiviewDefinition.is_valid(definition: WireMultiviewDefinition) -> bool {
+    let grid_ok = definition.columns >= 1
+        && definition.columns <= MAX_WIRE_MULTIVIEW_COLUMNS
+        && definition.rows >= 1
+        && definition.rows <= MAX_WIRE_MULTIVIEW_ROWS
+        && definition.sources.len()
+            == definition.columns.to_u64() * definition.rows.to_u64()
+        && definition.sources.len() <= MAX_WIRE_MULTIVIEW_CELLS
+    let name_ok = definition.name.len() > 0
+        && definition.name.len() <= MAX_WIRE_MULTIVIEW_NAME_BYTES
+        && no_control_bytes(definition.name)
+    let sources_ok = sources_valid(definition.sources.clone())
+        && sources_valid(definition.audio_meters.clone())
+    grid_ok && name_ok && sources_ok
+}
+
+priv fn sources_valid(sources: Vec<WireMultiviewSource>) -> bool {
+    if sources.len() > MAX_WIRE_MULTIVIEW_CELLS {
+        return false
+    }
+    for source in sources {
+        if source is .Mix(slot) && (slot < 1 || slot > MAX_WIRE_MULTIVIEW_MIX) {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WireMultiviewSlot {
+    pub slot: u8,
+    pub definition: WireMultiviewDefinition,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum MultiviewOperation {
+    Status
+    Set { slot: u8, definition: WireMultiviewDefinition }
+    Clear { slot: u8 }
+    Preview { slot: u8, view: WireMultiviewView, x: u16, y: u16, width: u16, height: u16 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MultiviewRequest {
+    pub protocol: ProtocolVersion,
+    pub request_id: str,
+    pub operation: MultiviewOperation,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MultiviewResponse {
+    pub protocol: ProtocolVersion,
+    pub request_id: str,
+    pub slots: Vec<WireMultiviewSlot>,
+    pub selected: Option<WireInputId>,
+    pub error: Option<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MultiviewFrameRequest {
+    pub protocol: ProtocolVersion,
+    pub request_id: str,
+    pub slot: u8,
+    pub view: WireMultiviewView,
+    pub width: u16,
+    pub height: u16,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MultiviewFrameMessage {
+    pub server: ServerIdentity,
+    pub request_id: str,
+    pub slot: u8,
+    pub view: WireMultiviewView,
+    pub frame: u64,
+    pub width: u16,
+    pub height: u16,
+    pub part: u16,
+    pub parts: u16,
+    pub data: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------
+// Cue actions and shortcuts (RC-004, RC-017)
+// ---------------------------------------------------------------------------
+
+pub const MAX_CUE_LISTS: u64 = 8
+pub const MAX_CUES: u64 = 64
+pub const MAX_CUE_ACTIONS: u64 = 16
+pub const MAX_CUE_NAME_BYTES: u64 = 64
+pub const MAX_CUE_WAIT_FRAMES: u32 = 216_000
+pub const MAX_CUE_DELAY_MS: u32 = 3_600_000
+pub const HIDDEN_TITLE_VALUE: str = "hidden"
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WireInputTarget {
+    Input(WireInputId)
+    Preview
+    Program
+    Selected
+}
+
+pub fn WireInputTarget.token(target: WireInputTarget) -> str {
+    match target {
+        .Input(input) => "${input.value}",
+        .Preview => "preview",
+        .Program => "program",
+        .Selected => "selected",
+    }
+}
+
+pub fn WireInputTarget.from_token(token: str) -> Option<WireInputTarget> {
+    match token {
+        "preview" => .Some(.Preview),
+        "program" => .Some(.Program),
+        "selected" => .Some(.Selected),
+        _ => match parse_canonical_u64(token) {
+            .Some(value) if value > 0 => .Some(.Input(WireInputId { value })),
+            _ => .None,
+        },
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum TransitionFavoriteEffect {
+    Cut
+    Mix(AutoTransitionKind)
+    Stinger(WireStingerSlotId)
+}
+
+pub fn TransitionFavoriteEffect.token(effect: TransitionFavoriteEffect) -> str {
+    match effect {
+        .Cut => "cut",
+        .Mix(kind) => AutoTransitionKind.token(kind),
+        .Stinger(slot) => "stinger_${slot.number}",
+    }
+}
+
+pub fn TransitionFavoriteEffect.from_token(token: str) -> Option<TransitionFavoriteEffect> {
+    if token == "cut" {
+        return .Some(.Cut)
+    }
+    if std.text.starts_with(token, "stinger_") {
+        let slot_text: str = token[8..token.len()].clone()
+        if slot_text.len() != 1 {
+            return .None
+        }
+        return match parse_canonical_u64(slot_text) {
+            .Some(value) if value <= 255 => match WireStingerSlotId.new(value.to_u8()) {
+                .Some(slot) => .Some(.Stinger(slot)),
+                .None => .None,
+            },
+            _ => .None,
+        }
+    }
+    match AutoTransitionKind.from_token(token) {
+        .Some(kind) => .Some(.Mix(kind)),
+        .None => .None,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct TransitionFavoriteStatus {
+    pub effect: TransitionFavoriteEffect,
+    pub duration_frames: u32,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WireCueMediaOperation {
+    Play
+    Pause
+    Seek { frame: u64 }
+    Restart
+}
+
+@derive(Eq, Show, std.Json)
+pub enum WireCueAction {
+    Preview { input: WireInputTarget }
+    Take {
+        input: Option<WireInputTarget>,
+        effect: TransitionFavoriteEffect,
+        duration_frames: u32,
+    }
+    OverlayOn { channel: WireOverlayChannelId, input: WireInputTarget }
+    OverlayOff { channel: WireOverlayChannelId }
+    TitleText { input: WireInputTarget, field: WireTitleFieldId, text: str }
+    FadeToBlack { active: bool, duration_frames: u32 }
+    Media { input: WireInputTarget, operation: WireCueMediaOperation }
+    Page { input: WireInputTarget, navigation: PagedNavigation }
+    Wait { frames: u32 }
+    Delay { millis: u32 }
+    RunScript { script: u64 }
+}
+
+pub const MAX_SHORTCUTS: u64 = 64
+pub const MAX_SHORTCUT_NAME_BYTES: u64 = 64
+pub const MAX_SHORTCUT_ACTIONS: u64 = 16
+pub const MAX_SHORTCUT_TEXT_BYTES: u64 = 512
+pub const MAX_SHORTCUT_KEY_BYTES: u64 = 16
+pub const MAX_SHORTCUT_OSC_BYTES: u64 = 32
+pub const SHORTCUT_OSC_PREFIX: str = "/freemix/user/"
+pub const SHORTCUT_WINDOW_SUFFIX: str = "-window"
+
+pub fn shortcut_name_is_valid(name: str) -> bool {
+    name.len() > 0 && name.len() <= MAX_SHORTCUT_NAME_BYTES && no_control_bytes(name) && !blank(name)
+}
+
+pub fn shortcut_key_is_valid(key: str) -> bool {
+    if key.len() == 0 || key.len() > MAX_SHORTCUT_KEY_BYTES {
+        return false
+    }
+    for i in 0..key.len() {
+        let byte = std.text.byte(key, i)
+        let alpha = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+        let digit = byte >= '0' && byte <= '9'
+        if !alpha && !digit {
+            return false
+        }
+    }
+    true
+}
+
+pub fn shortcut_scope_panel(scope: str) -> str {
+    if std.text.ends_with(scope, SHORTCUT_WINDOW_SUFFIX) {
+        scope[0..scope.len() - SHORTCUT_WINDOW_SUFFIX.len()].clone()
+    } else {
+        scope.clone()
+    }
+}
+
+pub fn shortcut_scope_is_valid(scope: str) -> bool {
+    let panel = shortcut_scope_panel(scope)
+    panel == "preview"
+        || panel == "transitions"
+        || panel == "program"
+        || panel == "inputs"
+        || panel == "mixer"
+        || panel == "outputs"
+        || panel == "overlays"
+        || panel == "stingers"
+        || panel == "titles"
+        || panel == "playlist"
+        || panel == "media"
+        || panel == "cues"
+        || panel == "replay"
+        || panel == "color"
+        || panel == "animation"
+        || panel == "designer"
+        || panel == "scopes"
+}
+
+pub fn shortcut_scopes_overlap(first: Option<str>, second: Option<str>) -> bool {
+    match (first, second) {
+        (.Some(a), .Some(b)) => shortcut_scope_panel(a) == shortcut_scope_panel(b),
+        _ => true,
+    }
+}
+
+pub fn shortcut_osc_is_valid(osc: str) -> bool {
+    if osc.len() == 0 || osc.len() > MAX_SHORTCUT_OSC_BYTES || osc == "-" {
+        return false
+    }
+    for i in 0..osc.len() {
+        let byte = std.text.byte(osc, i)
+        let lower = byte >= 'a' && byte <= 'z'
+        let digit = byte >= '0' && byte <= '9'
+        if !lower && !digit && byte != '-' && byte != '_' {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WireShortcutKey {
+    pub key: str,
+    pub command: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub scope: Option<str>,
+}
+
+pub fn WireShortcutKey.is_mouse(key: WireShortcutKey) -> bool {
+    key.key == "MouseMiddle" || key.key == "MouseBack" || key.key == "MouseForward"
+}
+
+pub fn WireShortcutKey.same_stroke(a: WireShortcutKey, b: WireShortcutKey) -> bool {
+    a.key == b.key && a.command == b.command && a.shift == b.shift && a.alt == b.alt
+}
+
+pub fn WireShortcutKey.clashes(a: WireShortcutKey, b: WireShortcutKey) -> bool {
+    WireShortcutKey.same_stroke(a, b)
+        && shortcut_scopes_overlap(a.scope.clone(), b.scope.clone())
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WireShortcutCueOperation {
+    Go { cue: Option<u64> }
+    Stop
+    Back
+    Skip
+    Reset
+}
+
+@derive(Eq, Show, std.Json)
+pub enum WireShortcutAction {
+    Actions(Vec<WireCueAction>)
+    Cue { list: u64, operation: WireShortcutCueOperation }
+    Script { script: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ShortcutSpec {
+    pub name: str,
+    pub enabled: bool,
+    pub key: Option<WireShortcutKey>,
+    pub osc: Option<str>,
+    pub action: WireShortcutAction,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ShortcutStatus {
+    pub id: u64,
+    pub spec: ShortcutSpec,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ShortcutStateMessage {
+    pub revision: u64,
+    pub shortcut: ShortcutStatus,
+}
+
+// ---------------------------------------------------------------------------
+// Stills, media lists, live LAN
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct ImageInputConfig {
+    pub uri: str,
+    pub fit: freemix.types.OutputScaling,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SlideOrder {
+    Forward,
+    Reverse,
+    Random,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SlideTransitionStyle {
+    Cut,
+    Fade,
+    Dip,
+    Wipe,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct SlideshowConfig {
+    pub source: str,
+    pub order: SlideOrder,
+    pub loop_slides: bool,
+    pub transition: SlideTransitionStyle,
+    pub transition_frames: u32,
+    pub slide_frames: u32,
+    pub captions: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum WireStillSource {
+    Image(ImageInputConfig)
+    Slideshow(SlideshowConfig)
+}
+
+pub const MAX_MEDIA_LIST_ITEMS: u64 = 256
+pub const MAX_MEDIA_LIST_STATES: u16 = 64
+pub const MAX_MEDIA_LIST_TITLE_BYTES: u64 = 128
+pub const MAX_MEDIA_LIST_TEXT_BYTES: u64 = 16 * 1024
+pub const MAX_MEDIA_LIST_TRANSITION_FRAMES: u32 = 600
+pub const DEFAULT_MEDIA_LIST_TRANSITION_FRAMES: u32 = 15
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct MediaListItemSpec {
+    pub id: u32,
+    pub uri: str,
+    pub title: Option<str>,
+    pub mark_in: u64,
+    pub mark_out: Option<u64>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaListItemLength {
+    pub frames: u64,
+    pub rate: freemix.types.FrameRate,
+}
+
+pub fn MediaListItemLength.is_valid(length: MediaListItemLength) -> bool {
+    length.frames > 0 && length.frames <= 4_294_967_295
+}
+
+pub fn MediaListItemLength.played_end(length: MediaListItemLength, mark_out: Option<u64>) -> u64 {
+    match mark_out {
+        .None => length.frames,
+        .Some(out) => if out < length.frames { out } else { length.frames },
+    }
+}
+
+pub fn MediaListItemLength.played_micros(
+    length: MediaListItemLength,
+    mark_in: u64,
+    mark_out: Option<u64>,
+) -> u64 {
+    let end = MediaListItemLength.played_end(length, mark_out)
+    let frames = if end > mark_in { end - mark_in } else { 0 }
+    frames * 1_000_000 * length.rate.den / length.rate.num
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MediaListTransitionKind {
+    Cut,
+    Fade,
+    Dip,
+    Wipe,
+}
+
+pub fn MediaListTransitionKind.token(kind: MediaListTransitionKind) -> str {
+    match kind {
+        .Cut => "cut",
+        .Fade => "fade",
+        .Dip => "dip",
+        .Wipe => "wipe",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct MediaListTransitionSpec {
+    pub kind: MediaListTransitionKind,
+    pub duration_frames: u32,
+}
+
+pub fn MediaListTransitionSpec.is_valid(spec: MediaListTransitionSpec) -> bool {
+    spec.duration_frames >= 1 && spec.duration_frames <= MAX_MEDIA_LIST_TRANSITION_FRAMES
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct MediaListOptionsSpec {
+    pub auto_next: bool,
+    pub auto_first: bool,
+    pub loop_list: bool,
+    pub shuffle_seed: Option<u64>,
+    pub transition: MediaListTransitionSpec,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MediaListNavigation {
+    Next,
+    Previous,
+    First,
+    Last,
+    Goto(u32),
+    Item(u32),
+}
+
+pub fn MediaListNavigation.token(nav: MediaListNavigation) -> str {
+    match nav {
+        .Next => "next",
+        .Previous => "previous",
+        .First => "first",
+        .Last => "last",
+        .Goto(_) => "goto",
+        .Item(_) => "item",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MediaListStatus {
+    pub input: WireInputId,
+    pub items: Vec<MediaListItemSpec>,
+    pub options: MediaListOptionsSpec,
+    pub active: u32,
+    pub cycle: u64,
+    pub order: Vec<u32>,
+    pub position: u32,
+    pub lengths: Vec<Option<MediaListItemLength>>,
+}
+
+pub fn MediaListStatus.is_valid(status: MediaListStatus) -> bool {
+    let count = status.items.len()
+    if count == 0 || count > MAX_MEDIA_LIST_ITEMS {
+        return false
+    }
+    if status.order.len() != count || status.lengths.len() != count {
+        return false
+    }
+    if status.position >= count {
+        return false
+    }
+    if !MediaListTransitionSpec.is_valid(status.options.transition) {
+        return false
+    }
+    let active_found = loop (i: u64 = 0, found: bool = false) {
+        if i >= status.items.len() {
+            break found
+        }
+        continue(i + 1, found || status.items[i].id == status.active)
+    }
+    active_found
+}
+
+pub const DEFAULT_LIVE_LAN_VIEWERS: u8 = 4
+pub const MIN_LIVE_LAN_VIEWERS: u8 = 1
+pub const MAX_LIVE_LAN_VIEWERS: u8 = 32
+pub const MIN_LIVE_LAN_PIN_DIGITS: u8 = 4
+pub const MAX_LIVE_LAN_PIN_DIGITS: u8 = 12
+pub const MAX_LIVE_LAN_URL_BYTES: u64 = 128
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum LiveLanSource {
+    Program
+    Output(WireOutputId)
+}
+
+pub fn LiveLanSource.token(source: LiveLanSource) -> str {
+    match source {
+        .Program => "program",
+        .Output(output) => "output:${output.value}",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum LiveLanState {
+    Off,
+    Unavailable,
+    Starting,
+    Live,
+    Failed,
+}
+
+pub fn LiveLanState.token(state: LiveLanState) -> str {
+    match state {
+        .Off => "off",
+        .Unavailable => "unavailable",
+        .Starting => "starting",
+        .Live => "live",
+        .Failed => "failed",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LiveLanStatus {
+    pub state: LiveLanState,
+    pub url: str,
+    pub viewers: u8,
+    pub egress_kbps: u32,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct LiveLanEntry {
+    pub enabled: bool,
+    pub source: LiveLanSource,
+    pub max_viewers: u8,
+    pub has_pin: bool,
+}
+
+pub fn live_lan_pin_is_valid(pin: str) -> bool {
+    let len = pin.len().to_u8()
+    len >= MIN_LIVE_LAN_PIN_DIGITS && len <= MAX_LIVE_LAN_PIN_DIGITS && bytes_in_range(pin, '0', '9')
+}
+
+pub fn live_lan_url_is_valid(url: str) -> bool {
+    url.len() > 0 && url.len() <= MAX_LIVE_LAN_URL_BYTES && ascii_graphic(url)
+}
+
+// ---------------------------------------------------------------------------
+// Screen capture (IN-011)
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_SCREEN_CAPTURE_FPS: u8 = 15
+pub const MIN_SCREEN_CAPTURE_FPS: u8 = 1
+pub const MAX_SCREEN_CAPTURE_FPS: u8 = 60
+pub const MAX_SCREEN_CAPTURE_INPUTS: u64 = 16
+pub const MAX_SCREEN_CAPTURE_SCREENS: u64 = 16
+pub const MAX_SCREEN_CAPTURE_WINDOWS: u64 = 64
+pub const MAX_SCREEN_CAPTURE_APP_BYTES: u64 = 128
+pub const MAX_SCREEN_CAPTURE_TITLE_BYTES: u64 = 256
+pub const MAX_SCREEN_CAPTURE_ERROR_BYTES: u64 = 160
+pub const MAX_SCREEN_CAPTURE_SCREEN_NAME_BYTES: u64 = 64
+pub const MAX_SCREEN_CAPTURE_SCREEN_INDEX: u16 = 255
+pub const MAX_SCREEN_CAPTURE_CROP: u16 = 4_096
+pub const PORTAL_BACKEND: str = "portal"
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum TitleMatch {
+    Exact,
+    Contains,
+    Any,
+}
+
+pub fn TitleMatch.token(match_mode: TitleMatch) -> str {
+    match match_mode {
+        .Exact => "exact",
+        .Contains => "contains",
+        .Any => "any",
+    }
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub enum ScreenCaptureTarget {
+    Screen { index: u16 }
+    Window { app: str, title: str, title_match: TitleMatch, window_id: Option<u64> }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ScreenCaptureCrop {
+    pub left: u16,
+    pub top: u16,
+    pub right: u16,
+    pub bottom: u16,
+}
+
+pub fn ScreenCaptureCrop.none() -> ScreenCaptureCrop {
+    ScreenCaptureCrop { left: 0, top: 0, right: 0, bottom: 0 }
+}
+
+pub fn ScreenCaptureCrop.is_valid(crop: ScreenCaptureCrop) -> bool {
+    crop.left <= MAX_SCREEN_CAPTURE_CROP
+        && crop.top <= MAX_SCREEN_CAPTURE_CROP
+        && crop.right <= MAX_SCREEN_CAPTURE_CROP
+        && crop.bottom <= MAX_SCREEN_CAPTURE_CROP
+}
+
+pub fn ScreenCaptureCrop.region(crop: ScreenCaptureCrop, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+    if width <= crop.left.to_u32() + crop.right.to_u32()
+        || height <= crop.top.to_u32() + crop.bottom.to_u32()
+    {
+        return .None
+    }
+    let kept_width = width - crop.left.to_u32() - crop.right.to_u32()
+    let kept_height = height - crop.top.to_u32() - crop.bottom.to_u32()
+    let even_width = kept_width - kept_width % 2
+    let even_height = kept_height - kept_height % 2
+    if even_width < 2 || even_height < 2 {
+        return .None
+    }
+    .Some((crop.left.to_u32(), crop.top.to_u32(), even_width, even_height))
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ScreenCaptureAudio {
+    None,
+    System,
+    Application,
+}
+
+pub fn ScreenCaptureAudio.token(audio: ScreenCaptureAudio) -> str {
+    match audio {
+        .None => "none",
+        .System => "system",
+        .Application => "app",
+    }
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct ScreenCaptureConfig {
+    pub target: ScreenCaptureTarget,
+    pub crop: ScreenCaptureCrop,
+    pub cursor: bool,
+    pub fps: u8,
+    pub slate: StallSlate,
+    pub audio: ScreenCaptureAudio,
+}
+
+pub fn ScreenCaptureConfig.is_valid(config: ScreenCaptureConfig) -> bool {
+    let fps_ok = config.fps >= MIN_SCREEN_CAPTURE_FPS && config.fps <= MAX_SCREEN_CAPTURE_FPS
+    let crop_ok = ScreenCaptureCrop.is_valid(config.crop)
+    let target_ok = match config.target {
+        .Screen { index } => index <= MAX_SCREEN_CAPTURE_SCREEN_INDEX,
+        .Window { app, title, .. } => {
+            app.len() <= MAX_SCREEN_CAPTURE_APP_BYTES
+                && title.len() <= MAX_SCREEN_CAPTURE_TITLE_BYTES
+                && no_control_bytes(app)
+                && no_control_bytes(title)
+        }
+    }
+    let audio_ok = match config.audio {
+        .Application => config.target is .Window { .. },
+        _ => true,
+    }
+    fps_ok && crop_ok && target_ok && audio_ok
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ScreenCaptureState {
+    Idle,
+    Opening,
+    AwaitingSelection,
+    Live,
+    TargetGone,
+    Reopening { attempt: u32, next_in_ms: u32 },
+    Denied,
+    Unsupported,
+    Failed,
+}
+
+pub fn ScreenCaptureState.token(state: ScreenCaptureState) -> str {
+    match state {
+        .Idle => "idle",
+        .Opening => "opening",
+        .AwaitingSelection => "awaiting_selection",
+        .Live => "live",
+        .TargetGone => "target_gone",
+        .Reopening { .. } => "reopening",
+        .Denied => "denied",
+        .Unsupported => "unsupported",
+        .Failed => "failed",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ScreenCaptureAudioState {
+    Off,
+    Opening,
+    Live,
+    NoStream,
+    Unsupported,
+    Failed,
+}
+
+pub fn ScreenCaptureAudioState.token(state: ScreenCaptureAudioState) -> str {
+    match state {
+        .Off => "off",
+        .Opening => "opening",
+        .Live => "live",
+        .NoStream => "no_stream",
+        .Unsupported => "unsupported",
+        .Failed => "failed",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScreenCaptureStatus {
+    pub state: ScreenCaptureState,
+    pub reopens: u32,
+    pub width: u32,
+    pub height: u32,
+    pub window_id: Option<u64>,
+    pub last_error: Option<str>,
+    pub audio: ScreenCaptureAudioState,
+    pub audio_error: Option<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScreenCaptureTargetsRequest {
+    pub request_id: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScreenCaptureTargetsMessage {
+    pub request_id: str,
+    pub inventory: ScreenCaptureInventory,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScreenCaptureInventory {
+    pub supported: bool,
+    pub backend: Option<str>,
+    pub error: Option<str>,
+    pub screens: Vec<ScreenInfo>,
+    pub windows: Vec<WindowInfo>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScreenInfo {
+    pub index: u16,
+    pub name: str,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WindowInfo {
+    pub id: u64,
+    pub pid: Option<u32>,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub app: str,
+    pub title: str,
+}
+
+// ---------------------------------------------------------------------------
+// Secondary mixes, logical outputs, scene layers, safe areas, PTZ
+// ---------------------------------------------------------------------------
+
+pub const MAX_WIRE_SECONDARY_MIXES: u64 = 15
+pub const MAX_WIRE_MIX_NUMBER: u8 = 16
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct WireMixNumber {
+    pub number: u8,
+}
+
+pub fn WireMixNumber.new(number: u8) -> Option<WireMixNumber> {
+    if number >= 1 && number <= MAX_WIRE_MIX_NUMBER {
+        .Some(WireMixNumber { number })
+    } else {
+        .None
+    }
+}
+
+pub fn WireMixNumber.main() -> WireMixNumber {
+    WireMixNumber { number: 1 }
+}
+
+pub fn WireMixNumber.is_main(mix: WireMixNumber) -> bool {
+    mix.number == 1
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WireSecondaryMixSource {
+    Input(WireInputId)
+    Mix(WireMixNumber)
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WireSecondaryMixMode {
+    PreviewProgram,
+    OutputOnly,
+}
+
+pub fn WireSecondaryMixMode.token(mode: WireSecondaryMixMode) -> str {
+    match mode {
+        .PreviewProgram => "preview_program",
+        .OutputOnly => "output_only",
+    }
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct WireSecondaryMixConfig {
+    pub number: WireMixNumber,
+    pub name: str,
+    pub mode: WireSecondaryMixMode,
+    pub program: WireSecondaryMixSource,
+    pub preview: Option<WireSecondaryMixSource>,
+}
+
+pub fn WireSecondaryMixConfig.is_consistent(config: WireSecondaryMixConfig) -> bool {
+    match config.mode {
+        .PreviewProgram => match config.preview {
+            .None => false,
+            .Some(preview) => preview != config.program,
+        },
+        .OutputOnly => config.preview is .None,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct WireSecondaryMixState {
+    pub number: WireMixNumber,
+    pub program: Option<WireSecondaryMixSource>,
+    pub preview: Option<WireSecondaryMixSource>,
+    pub numerator: u32,
+    pub denominator: u32,
+}
+
+pub const MAX_WIRE_LOGICAL_OUTPUTS: u64 = 4
+pub const MAX_WIRE_LOGICAL_MULTIVIEW_CELLS: u64 = 16
+pub const MAX_WIRE_LOGICAL_MIX: u8 = 16
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct WireLogicalOutputSlot {
+    pub number: u8,
+}
+
+pub fn WireLogicalOutputSlot.new(number: u8) -> Option<WireLogicalOutputSlot> {
+    if number >= 1 && number <= MAX_WIRE_LOGICAL_OUTPUTS {
+        .Some(WireLogicalOutputSlot { number })
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WireLogicalOutputCell {
+    Program
+    Preview
+    Input(WireInputId)
+    Mix(u8)
+    Output(WireLogicalOutputSlot)
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub enum WireLogicalOutputSource {
+    Program
+    Preview
+    Input(WireInputId)
+    Mix(u8)
+    MultiView(Vec<WireLogicalOutputCell>)
+}
+
+@derive(Eq, Show, std.Json)
+pub enum WireLogicalOutputOverlays {
+    All
+    Clean
+    Channels(Vec<WireOverlayChannelId>)
+    Routed
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireLogicalAudioMap {
+    Master
+    FollowVideo
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WireLogicalOutputConfig {
+    pub slot: WireLogicalOutputSlot,
+    pub output: WireOutputId,
+    pub source: WireLogicalOutputSource,
+    pub overlays: WireLogicalOutputOverlays,
+    pub audio: WireLogicalAudioMap,
+}
+
+pub const MAX_KEY_CHOKE: u8 = 8
+pub const MAX_KEY_EDGE_SOFTNESS: u8 = 8
+pub const MAX_KEY_LIGHT_WRAP_WIDTH: u8 = 8
+pub const SCENE_LAYER_ANCHOR_MAX: u16 = 10_000
+pub const SCENE_LAYER_ANCHOR_CENTER: u16 = 5_000
+pub const MIN_SCENE_LAYER_TILT_MILLIDEGREES: i32 = -45_000
+pub const MAX_SCENE_LAYER_TILT_MILLIDEGREES: i32 = 45_000
+pub const MAX_SCENE_LAYER_EFFECTS: u64 = 8
+pub const MAX_SOURCE_CROP_SIDE: u32 = 16_384
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct WireLayerCrop {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub fn WireLayerCrop.fits_source(crop: WireLayerCrop) -> bool {
+    crop.width != 0
+        && crop.height != 0
+        && crop.x + crop.width <= MAX_SOURCE_CROP_SIDE
+        && crop.y + crop.height <= MAX_SOURCE_CROP_SIDE
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct WireLayerMask {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub invert: bool,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct WireLayerGeometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub quarter_turns: u8,
+    pub tilt_millidegrees: i32,
+    pub anchor_x: u16,
+    pub anchor_y: u16,
+}
+
+pub fn WireLayerGeometry.is_valid(geometry: WireLayerGeometry) -> bool {
+    geometry.width != 0
+        && geometry.height != 0
+        && geometry.quarter_turns <= 3
+        && geometry.tilt_millidegrees >= MIN_SCENE_LAYER_TILT_MILLIDEGREES
+        && geometry.tilt_millidegrees < MAX_SCENE_LAYER_TILT_MILLIDEGREES
+        && geometry.anchor_x <= SCENE_LAYER_ANCHOR_MAX
+        && geometry.anchor_y <= SCENE_LAYER_ANCHOR_MAX
+}
+
+pub fn WireLayerGeometry.rotation_millidegrees(geometry: WireLayerGeometry) -> i32 {
+    let raw = geometry.quarter_turns.to_i32() * 90_000 + geometry.tilt_millidegrees
+    let wrapped = raw % 360_000
+    if wrapped < 0 { wrapped + 360_000 } else { wrapped }
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct WireLayerEffect {
+    pub name: str,
+    pub parameters: Vec<i32>,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SafeAreaGuide {
+    Action
+    Title
+    Ratio43
+    Ratio169
+    Ratio916
+    Outputs
+    CustomRect { x: u16, y: u16, width: u16, height: u16 }
+}
+
+pub fn SafeAreaGuide.token(guide: SafeAreaGuide) -> str {
+    match guide {
+        .Action => "action",
+        .Title => "title",
+        .Ratio43 => "4:3",
+        .Ratio169 => "16:9",
+        .Ratio916 => "9:16",
+        .Outputs => "outputs",
+        .CustomRect { .. } => "rect",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WireSafeAreaGuides {
+    pub guides: Vec<SafeAreaGuide>,
+}
+
+pub fn WireSafeAreaGuides.is_valid(selection: WireSafeAreaGuides) -> bool {
+    let rects: u64 = 0
+    let seen_ratios: u64 = 0
+    for guide in selection.guides {
+        if guide is .CustomRect { .. } {
+            rects += 1
+        }
+        if guide is .Ratio43 | .Ratio169 | .Ratio916 {
+            seen_ratios += 1
+        }
+    }
+    rects <= 8 && seen_ratios <= 3
+}
+
+pub const MAX_PTZ_PRESETS: u64 = 256
+
+@derive(Eq, Show, std.Json)
+pub struct PtzPresetStatus {
+    pub camera: str,
+    pub preset: u16,
+    pub name: str,
+    pub thumbnail: Option<str>,
+    pub enabled: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PtzPresetsRequest {
+    pub protocol: ProtocolVersion,
+    pub request_id: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PtzPresetsResponse {
+    pub protocol: ProtocolVersion,
+    pub request_id: str,
+    pub presets: Vec<PtzPresetStatus>,
+}
+
+pub fn PtzPresetsResponse.is_valid(response: PtzPresetsResponse) -> bool {
+    if response.presets.len() > MAX_PTZ_PRESETS {
+        return false
+    }
+    for preset in response.presets {
+        if preset.camera.len() == 0
+            || preset.camera.len() > 128
+            || preset.name.len() == 0
+            || preset.name.len() > 256
+            || !no_control_bytes(preset.name)
+        {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Input lifecycle helpers
+// ---------------------------------------------------------------------------
+
+pub const MAX_INPUT_CATEGORIES: u64 = 32
+pub const MAX_INPUT_CATEGORY_NAME_BYTES: u64 = 48
+pub const MAX_BATCH_IMPORT_ITEMS: u64 = 64
+pub const MAX_INPUT_SOURCE_BYTES: u64 = 1_024
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum InputColorLabel {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Teal,
+    Blue,
+    Purple,
+    Pink,
+}
+
+pub fn InputColorLabel.token(label: InputColorLabel) -> str {
+    match label {
+        .Red => "red",
+        .Orange => "orange",
+        .Yellow => "yellow",
+        .Green => "green",
+        .Teal => "teal",
+        .Blue => "blue",
+        .Purple => "purple",
+        .Pink => "pink",
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum InputOfflineReason {
+    SourceMissing,
+    SourceChanged,
+    Unsupported,
+    DecodeFailed,
+    ToolUnavailable,
+    DeviceUnavailable,
+    NetworkUnavailable,
+}
+
+pub fn InputOfflineReason.token(reason: InputOfflineReason) -> str {
+    match reason {
+        .SourceMissing => "source_missing",
+        .SourceChanged => "source_changed",
+        .Unsupported => "unsupported",
+        .DecodeFailed => "decode_failed",
+        .ToolUnavailable => "tool_unavailable",
+        .DeviceUnavailable => "device_unavailable",
+        .NetworkUnavailable => "network_unavailable",
+    }
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct InputCategoryStatus {
+    pub id: u32,
+    pub name: str,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum WireGeneratorVideo {
+    Solid { red: u8, green: u8, blue: u8, alpha: u8 }
+    Bars
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub enum WireInputSource {
+    Generator { video: WireGeneratorVideo, tone_hz: Option<u32> }
+    Media { uri: str }
+    Device { stable_key: str }
+    Network { endpoint: str }
+    Replay
+}

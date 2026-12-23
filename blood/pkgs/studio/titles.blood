@@ -1,0 +1,349 @@
+namespace freemix.studio
+
+/// Title air badge derived from desired and confirmed routing.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum StudioTitleAirBadge {
+    OnAir
+    Clearing
+    Off
+}
+
+pub fn StudioTitleAirBadge.label(badge: StudioTitleAirBadge) -> str {
+    match badge {
+        .OnAir => "On Air"
+        .Clearing => "Clearing"
+        .Off => "Off"
+    }
+}
+
+/// Where a title is on air (for the row's second line).
+@derive(Copy, Eq, Show, std.Json)
+pub enum StudioTitleLocation {
+    Program
+    Overlay { channel: u8 }
+    Preview
+}
+
+pub fn StudioTitleLocation.text(location: StudioTitleLocation) -> str {
+    match location {
+        .Program => "Program"
+        .Overlay { channel } => "Overlay O${channel}"
+        .Preview => "Preview"
+    }
+}
+
+pub fn studio_title_air_badge(desired_on_air: bool, confirmed_on_air: bool) -> StudioTitleAirBadge {
+    if desired_on_air {
+        StudioTitleAirBadge.OnAir
+    } else if confirmed_on_air {
+        StudioTitleAirBadge.Clearing
+    } else {
+        StudioTitleAirBadge.Off
+    }
+}
+
+/// One title list row's facts, analogous to `TitleListEntry` in the console.
+@derive(Eq, Show)
+pub struct StudioTitleRowEntry {
+    /// Internal template/name, e.g. "lower_third".
+    pub name: str
+    pub display_name: Option<str>
+    pub desired_on_air: bool
+    pub confirmed_on_air: bool
+    pub location: Option<StudioTitleLocation>
+    pub stale: bool
+    pub dirty: bool
+}
+
+/// The formatted row fields: name label, second-line detail, air status,
+/// edit marker, and badge.
+@derive(Eq, Show)
+pub struct StudioTitleRowView {
+    pub label: str
+    pub subtitle: Option<str>
+    pub status: str
+    pub marker: Option<str>
+    pub badge: StudioTitleAirBadge
+}
+
+pub fn studio_title_display_name(entry: StudioTitleRowEntry) -> str {
+    match entry.display_name {
+        .Some(name) if name.trim().len() > 0 => name.clone()
+        .Some(_) => entry.name.clone()
+        .None => entry.name.clone()
+    }
+}
+
+pub fn studio_title_row_view(entry: StudioTitleRowEntry) -> StudioTitleRowView {
+    let badge = studio_title_air_badge(entry.desired_on_air, entry.confirmed_on_air)
+    let label = studio_title_display_name(entry.clone())
+    let subtitle: Option<str> = Option.None
+    if badge == StudioTitleAirBadge.OnAir {
+        match entry.location {
+            .Some(location) => subtitle = Option.Some(location.text())
+            .None => (),
+        }
+    }
+    if subtitle is .None && entry.name != label {
+        subtitle = Option.Some(entry.name.clone())
+    }
+    let marker: Option<str> = if entry.stale {
+        Option.Some("Conflict")
+    } else if entry.dirty {
+        Option.Some("Edited")
+    } else {
+        Option.None
+    }
+    StudioTitleRowView {
+        label
+        subtitle
+        status: badge.label()
+        marker
+        badge
+    }
+}
+
+/// Compact single-line summary for a title row.
+pub fn studio_title_row_summary(entry: StudioTitleRowEntry) -> str {
+    let view = studio_title_row_view(entry)
+    match view.marker {
+        .Some(marker) => "${view.label} · ${view.status} · ${marker}"
+        .None => "${view.label} · ${view.status}"
+    }
+}
+
+// -------------------------------------------------------------- title relay
+
+/// One title protocol command tracked under its command ID and editor request.
+@derive(Eq, Show)
+pub struct StudioTitleTracked {
+    pub command_id: str
+    pub request: u64
+}
+
+/// Updates produced by the relay for the next published UI state.
+@derive(Copy, Eq, Show)
+pub enum StudioTitleUpdate {
+    Reply { request: u64 }
+    Abandoned { request: u64 }
+}
+
+/// Bridge intake for one completed title command result.
+@derive(Copy, Eq, Show)
+pub enum StudioTitleIntake {
+    Reply { request: u64 }
+    Held
+    NotTitle
+}
+
+/// Client-side status of a tracked title command.
+@derive(Copy, Eq, Show)
+pub enum StudioTitleCommandStatus {
+    Completed { intake: StudioTitleIntake }
+    Uncertain
+    Missing
+    Queued
+    Sent
+}
+
+@derive(Eq, Show)
+pub struct StudioTitleStatusEntry {
+    pub command_id: str
+    pub status: StudioTitleCommandStatus
+}
+
+/// Worker-side title command relay (port of `apps/freemix-studio/src/titles.rs`):
+/// tracks queued title commands, maps completed results, releases held replies
+/// as the model advances, and abandons commands that can no longer be trusted.
+@derive(Eq, Show)
+pub struct StudioTitleRelay {
+    pub in_flight: Vec<StudioTitleTracked>
+    pub held: Vec<u64>
+    pub orphaned: Vec<u64>
+    pub outbox: Vec<StudioTitleUpdate>
+}
+
+pub fn StudioTitleRelay.new() -> StudioTitleRelay {
+    StudioTitleRelay {
+        in_flight: Vec.new()
+        held: Vec.new()
+        orphaned: Vec.new()
+        outbox: Vec.new()
+    }
+}
+
+pub fn studio_title_relay_track(mut relay: StudioTitleRelay, command_id: str, request: u64) {
+    relay.in_flight.push(StudioTitleTracked { command_id: command_id.clone(), request })
+}
+
+pub fn studio_title_relay_unsent(mut relay: StudioTitleRelay, request: u64) {
+    relay.outbox.push(StudioTitleUpdate.Abandoned { request })
+}
+
+pub fn studio_title_relay_untrack(mut relay: StudioTitleRelay, command_id: str) -> Option<u64> {
+    let index: Option<u64> = Option.None
+    for i in 0..relay.in_flight.len() {
+        match relay.in_flight.get_cloned(i) {
+            .Some(tracked) => {
+                if tracked.command_id == command_id {
+                    index = Option.Some(i)
+                    break
+                }
+            }
+            .None => (),
+        }
+    }
+    let at = match index {
+        .Some(value) => value,
+        .None => return Option.None,
+    }
+    let found: Option<u64> = Option.None
+    let kept: Vec<StudioTitleTracked> = Vec.new()
+    for i in 0..relay.in_flight.len() {
+        match relay.in_flight.get_cloned(i) {
+            .Some(tracked) => {
+                if i == at {
+                    found = Option.Some(tracked.request)
+                } else {
+                    kept.push(tracked)
+                }
+            }
+            .None => (),
+        }
+    }
+    relay.in_flight = kept
+    found
+}
+
+pub fn studio_title_relay_take_outbox(mut relay: StudioTitleRelay) -> Vec<StudioTitleUpdate> {
+    let out = relay.outbox.clone()
+    relay.outbox.clear()
+    out
+}
+
+priv fn studio_title_relay_push_intake(
+    mut relay: StudioTitleRelay,
+    command_id: str,
+    intake: StudioTitleIntake,
+) {
+    let request = studio_title_relay_untrack(mut relay, command_id.clone())
+    match intake {
+        .Reply { request: reply_request } => {
+            relay.outbox.push(StudioTitleUpdate.Reply { request: reply_request })
+        }
+        .Held => {
+            match request {
+                .Some(value) => relay.held.push(value),
+                .None => (),
+            }
+        }
+        .NotTitle => (),
+    }
+}
+
+pub fn studio_title_relay_apply_result(
+    mut relay: StudioTitleRelay,
+    command_id: str,
+    intake: StudioTitleIntake,
+) {
+    studio_title_relay_push_intake(mut relay, command_id, intake)
+}
+
+pub fn studio_title_relay_abandon(mut relay: StudioTitleRelay, command_id: str) -> bool {
+    match studio_title_relay_untrack(mut relay, command_id) {
+        .Some(request) => {
+            relay.outbox.push(StudioTitleUpdate.Abandoned { request })
+            true
+        }
+        .None => false,
+    }
+}
+
+priv fn studio_title_relay_release(mut relay: StudioTitleRelay, request: u64) {
+    let new_held: Vec<u64> = Vec.new()
+    for item in relay.held.clone() {
+        if item != request { new_held.push(item) }
+    }
+    relay.held = new_held
+    let orphan_index: Option<u64> = Option.None
+    for i in 0..relay.orphaned.len() {
+        match relay.orphaned.get_cloned(i) {
+            .Some(value) => {
+                if value == request {
+                    orphan_index = Option.Some(i)
+                    break
+                }
+            }
+            .None => (),
+        }
+    }
+    match orphan_index {
+        .Some(at) => {
+            let new_orphaned: Vec<u64> = Vec.new()
+            for i in 0..relay.orphaned.len() {
+                if i != at {
+                    match relay.orphaned.get_cloned(i) {
+                        .Some(value) => new_orphaned.push(value),
+                        .None => (),
+                    }
+                }
+            }
+            relay.orphaned = new_orphaned
+        }
+        .None => relay.outbox.push(StudioTitleUpdate.Reply { request }),
+    }
+}
+
+/// Resolves every tracked command except `keep`: completed statuses map their
+/// intake and everything else is abandoned.
+pub fn studio_title_relay_settle(
+    mut relay: StudioTitleRelay,
+    statuses: Vec<StudioTitleStatusEntry>,
+    keep: Option<str>,
+) -> Vec<StudioTitleUpdate> {
+    for entry in statuses {
+        if keep is .Some(value) && value == entry.command_id { continue }
+        match entry.status {
+            .Completed { intake } => studio_title_relay_push_intake(mut relay, entry.command_id.clone(), intake),
+            _ => {
+                let _ = studio_title_relay_abandon(mut relay, entry.command_id.clone())
+            }
+        }
+    }
+    studio_title_relay_take_outbox(mut relay)
+}
+
+/// Maps every completed result, abandons uncertain/forgotten/not-ready
+/// commands, releases held replies the model reached, and drains the outbox
+/// in order.
+pub fn studio_title_relay_observe(
+    mut relay: StudioTitleRelay,
+    statuses: Vec<StudioTitleStatusEntry>,
+    released_replies: Vec<u64>,
+    ready: bool,
+) -> Vec<StudioTitleUpdate> {
+    for entry in statuses {
+        match entry.status {
+            .Completed { intake } => studio_title_relay_push_intake(mut relay, entry.command_id.clone(), intake),
+            .Uncertain | .Missing => {
+                let _ = studio_title_relay_abandon(mut relay, entry.command_id.clone())
+            }
+            .Queued | .Sent => {
+                if !ready {
+                    let _ = studio_title_relay_abandon(mut relay, entry.command_id.clone())
+                }
+            }
+        }
+    }
+    if !ready {
+        for request in relay.held.clone() {
+            relay.orphaned.push(request)
+            relay.outbox.push(StudioTitleUpdate.Abandoned { request })
+        }
+        relay.held.clear()
+    }
+    for request in released_replies {
+        studio_title_relay_release(mut relay, request)
+    }
+    studio_title_relay_take_outbox(mut relay)
+}

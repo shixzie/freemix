@@ -1,0 +1,92 @@
+namespace freemix.titles
+
+fn pad2(n: u64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+fn pad1(n: u64) -> str {
+    "${n}"
+}
+
+/// Formats a millisecond clock value as `MM:SS`, `MM:SS.t`, or `M:SS`.
+///
+/// A countdown rounds up to the next display grid so `00:00` appears only
+/// once the clock has reached zero; a count-up rounds down.
+pub fn format_clock_ms(value_ms: u64, format: ClockFormat, direction: ClockDirection) -> str {
+    match format {
+        .MinutesSeconds => {
+            let total_seconds = if direction == .CountDown {
+                (value_ms.saturating_add(999)) / 1000
+            } else {
+                value_ms / 1000
+            }
+            let minutes = total_seconds / 60
+            let seconds = total_seconds % 60
+            "${pad2(minutes)}:${pad2(seconds)}"
+        }
+        .MinutesSecondsTenths => {
+            let tenths = if direction == .CountDown {
+                (value_ms.saturating_add(99)) / 100
+            } else {
+                value_ms / 100
+            }
+            let total_seconds = tenths / 10
+            let sub = tenths % 10
+            let minutes = total_seconds / 60
+            let seconds = total_seconds % 60
+            "${pad2(minutes)}:${pad2(seconds)}.${pad1(sub)}"
+        }
+        .MinutesSecondsCompact => {
+            let total_seconds = if direction == .CountDown {
+                (value_ms.saturating_add(999)) / 1000
+            } else {
+                value_ms / 1000
+            }
+            let minutes = total_seconds / 60
+            let seconds = total_seconds % 60
+            "${minutes}:${pad2(seconds)}"
+        }
+    }
+}
+
+/// Clock value at title-local `scene_time_ms` for a scene clock.
+pub fn clock_value_ms(spec: ClockSpec, scene_time_ms: u64) -> u64 {
+    let elapsed = scene_time_ms.saturating_sub(spec.starts_at_ms)
+    match spec.direction {
+        .CountUp => spec.start_value_ms.saturating_add(elapsed)
+        .CountDown => spec.start_value_ms.saturating_sub(elapsed)
+    }
+}
+
+/// Formats a scene-time clock element at `scene_time_ms`.
+pub fn evaluate_clock(spec: ClockSpec, scene_time_ms: u64) -> str {
+    format_clock_ms(clock_value_ms(spec, scene_time_ms), spec.format, spec.direction)
+}
+
+/// Clock value at title-local `scene_time_ms` for a named production clock.
+pub fn production_clock_value_ms(spec: ProductionClockSpec, scene_time_ms: u64) -> u64 {
+    let elapsed = scene_time_ms.saturating_sub(spec.starts_at_ms)
+    match spec.direction {
+        .CountUp => spec.start_value_ms.saturating_add(elapsed)
+        .CountDown => spec.start_value_ms.saturating_sub(elapsed)
+    }
+}
+
+/// Formats a production-clock element at title-local `scene_time_ms`.
+pub fn evaluate_production_clock(spec: ProductionClockSpec, scene_time_ms: u64) -> str {
+    format_clock_ms(
+        production_clock_value_ms(spec, scene_time_ms),
+        spec.format,
+        spec.direction,
+    )
+}
+
+/// Reads a clock format from its external token.
+pub fn parse_clock_format_token(value: str) -> Option<ClockFormat> {
+    match value {
+        "minutes_seconds" => .Some(.MinutesSeconds)
+        "minutes_seconds_tenths" => .Some(.MinutesSecondsTenths)
+        "minutes_seconds_compact" => .Some(.MinutesSecondsCompact)
+        _ => .None
+    }
+}

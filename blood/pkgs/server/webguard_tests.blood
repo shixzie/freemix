@@ -1,0 +1,144 @@
+namespace freemix.server
+
+test "web host allowlist admits IP literals, localhost, and configured names only" {
+    let extra: Vec<str> = ["studio.local".clone()]
+    for host in [
+        "127.0.0.1:4000".clone(),
+        "192.168.1.20:8443".clone(),
+        "[::1]:4000".clone(),
+        "[fe80::1]".clone(),
+        "localhost:4000".clone(),
+        "LOCALHOST".clone(),
+        "studio.local:8443".clone(),
+        "Studio.Local.".clone(),
+    ] {
+        assert web_host_allowed(host, extra.clone())
+    }
+    for host in [
+        "evil.example".clone(),
+        "evil.example:4000".clone(),
+        "127.0.0.1.nip.io:4000".clone(),
+        "localhost.evil.example".clone(),
+        "studio.local.evil.example".clone(),
+        "a b".clone(),
+        "".clone(),
+        "::1".clone(),
+        "[::1]x".clone(),
+        "127.0.0.1:port".clone(),
+    ] {
+        assert !web_host_allowed(host, extra.clone())
+    }
+    assert sanitized_web_host("evil; script-src *").is_none()
+}
+
+test "web same-origin rule checks scheme, host, and required origin" {
+    let host = Option.Some("192.168.1.20:8443".clone())
+    assert web_same_origin(host.clone(), Option.Some("https://192.168.1.20:8443".clone()), true, true)
+    assert !web_same_origin(host.clone(), Option.Some("http://192.168.1.20:8443".clone()), true, true)
+    assert !web_same_origin(host.clone(), Option.Some("https://evil.example".clone()), true, true)
+    assert !web_same_origin(host.clone(), Option.Some("null".clone()), true, true)
+    assert !web_same_origin(host.clone(), Option.None, true, true)
+    assert web_same_origin(host.clone(), Option.None, true, false)
+    assert !web_same_origin(Option.None, Option.Some("https://192.168.1.20:8443".clone()), true, true)
+    let policy = WebHostPolicy.new(["studio.local".clone()])
+    assert policy.allows_host("studio.local:8443")
+    assert !policy.allows_host("evil.example")
+    assert policy.same_origin(host.clone(), Option.Some("https://192.168.1.20:8443".clone()), true, false)
+}
+
+test "web HSTS pins only DNS names other than localhost" {
+    assert web_strict_transport_host("freemix-studio.local:8443") == Option.Some("freemix-studio.local")
+    assert web_strict_transport_host("Studio.Example.Lan.") == Option.Some("studio.example.lan")
+    for host in [
+        "192.168.1.20:8443".clone(),
+        "[fd00::20]:8443".clone(),
+        "127.0.0.1".clone(),
+        "localhost:8443".clone(),
+        "app.localhost".clone(),
+        "a b".clone(),
+        "".clone(),
+    ] {
+        assert web_strict_transport_host(host).is_none()
+    }
+}
+
+test "web base64url is unpadded canonical RFC 4648" {
+    assert web_base64url_encode([]) == ""
+    assert web_base64url_encode([102u8]) == "Zg"
+    assert web_base64url_encode([102u8, 111]) == "Zm8"
+    assert web_base64url_encode([102u8, 111, 111]) == "Zm9v"
+    assert web_base64url_encode([102u8, 111, 111, 98]) == "Zm9vYg"
+    assert web_base64url_encode([102u8, 111, 111, 98, 97]) == "Zm9vYmE"
+    assert web_base64url_encode([102u8, 111, 111, 98, 97, 114]) == "Zm9vYmFy"
+    assert web_base64url_encode([0x3fu8, 0x3f, 0x3e]) == "Pz8-"
+    assert web_base64url_encode([0x3fu8, 0x3f, 0x2f]) == "Pz8v"
+    assert web_base64url_encode([0x7eu8, 0x7e, 0x7f]) == "fn5_"
+    let decoded = web_base64url_decode("Zm9vYmFy")
+    match decoded {
+        .Some(bytes) => assert bytes == [102u8, 111, 111, 98, 97, 114].to_vec(),
+        .None => assert false,
+    }
+    for invalid in ["Z".clone(), "Zh".clone(), "Zm9=".clone(), "Zm9v+".clone(), "Zm 9".clone()] {
+        assert web_base64url_decode(invalid).is_none()
+    }
+}
+
+test "web token presentation prefers the authorization header and rejects ambiguities" {
+    let token = "worker-test-token-0123456789abcdef"
+    let bearer = "Bearer worker-test-token-0123456789abcdef"
+    let token_bytes: Vec<u8> = std.bytes.of_str(token)
+    let encoded = web_base64url_encode(token_bytes.view_of())
+    let credential = "freemix.bearer.${encoded}"
+    let offered: Vec<str> = ["freemix.control.v1".clone(), credential.clone()]
+    match presented_web_token(Option.Some(bearer.clone()), offered.clone()) {
+        .Header { token: found } => assert found == token,
+        _ => assert false,
+    }
+    match presented_web_token(Option.Some("Bearer wrong-token".clone()), offered.clone()) {
+        .Header { token: found } => assert found == "wrong-token",
+        _ => assert false,
+    }
+    match presented_web_token(Option.None, offered.clone()) {
+        .Subprotocol { token: found } => assert found == token,
+        _ => assert false,
+    }
+    match presented_web_token(Option.None, ["freemix.control.v1".clone()].to_vec()) {
+        .Missing => ()
+        _ => assert false,
+    }
+    match presented_web_token(Option.None, ["freemix.control.v1".clone(), "freemix.bearer.d3Jvbmc".clone()].to_vec()) {
+        .Subprotocol { token: found } => assert found == "wrong",
+        _ => assert false,
+    }
+    match presented_web_token(Option.None, ["freemix.control.v1".clone(), "freemix.bearer.Z".clone()].to_vec()) {
+        .Malformed => ()
+        _ => assert false,
+    }
+    match presented_web_token(Option.None, [credential.clone(), credential.clone()].to_vec()) {
+        .Malformed => ()
+        _ => assert false,
+    }
+    assert web_bearer_header_token("Basic abc").is_none()
+    assert web_bearer_header_token("Bearer ").is_none()
+    assert web_bearer_subprotocol_token("freemix.bearer.Zm9=").is_none()
+}
+
+test "web device roles map to protocol roles and management refusals follow source" {
+    assert web_device_role_to_protocol_role(.Viewer) is .Viewer
+    assert web_device_role_to_protocol_role(.Audio) is .Audio
+    assert web_device_role_to_protocol_role(.Operator) is .Operator
+    assert web_device_role_to_protocol_role(.Graphics) is .Graphics
+    let grant = web_device_role_grant(.Operator, 77)
+    assert grant.principal_id == 77 && grant.max_role is .Operator
+    let web_refused = web_access_refusal(true, true)
+    match web_refused {
+        .Some(refusal) => assert refusal is .WebSession,
+        .None => assert false,
+    }
+    let denied = web_access_refusal(false, false)
+    match denied {
+        .Some(refusal) => assert refusal is .PermissionDenied,
+        .None => assert false,
+    }
+    assert web_access_refusal(false, true).is_none()
+}

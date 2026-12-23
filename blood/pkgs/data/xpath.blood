@@ -1,0 +1,409 @@
+namespace freemix.data
+
+pub const MAX_XPATH_BYTES: u64 = 512
+pub const MAX_XPATH_STEPS: u64 = 32
+pub const MAX_XPATH_INDEX: u64 = 10_000
+pub const MAX_XPATH_MATCHES: u64 = 4_096
+
+@derive(Copy, Eq, Show)
+pub enum XPathError {
+    Empty
+    TooLong
+    TooManySteps
+    InvalidStep
+    InvalidPredicate
+    TooManyMatches
+}
+
+pub fn XPathError.message(e: XPathError) -> str {
+    match e {
+        .Empty => "XPath expression is empty"
+        .TooLong => "XPath expression is longer than ${MAX_XPATH_BYTES} bytes"
+        .TooManySteps => "XPath expression has more than ${MAX_XPATH_STEPS} steps"
+        .InvalidStep => "XPath step is not supported"
+        .InvalidPredicate => "XPath predicate is not supported"
+        .TooManyMatches => "XPath expression selects more than ${MAX_XPATH_MATCHES} nodes"
+    }
+}
+
+@derive(Eq, Show)
+pub enum XmlSelected {
+    Element(XmlNode)
+    Attribute(str)
+    Text(str)
+}
+
+pub fn XmlSelected.text(sel: XmlSelected) -> str {
+    match sel {
+        .Element(node) => XmlNode.text_content(node)
+        .Attribute(value) => value.clone()
+        .Text(value) => value.clone()
+    }
+}
+
+pub fn XmlSelected.is_element(sel: XmlSelected) -> bool {
+    sel is .Element(_)
+}
+
+// ---------------------------------------------------------------- parser
+
+@derive(Copy, Eq, Show)
+priv enum XAxis {
+    Child
+    Descendant
+}
+
+@derive(Eq, Show)
+priv enum XTest {
+    Name(str)
+    Wildcard
+    Attribute(Option<str>)
+    Text
+}
+
+@derive(Eq, Show)
+priv enum XPredicate {
+    Index(u64)
+    HasAttribute(str)
+    AttributeEquals(str, str)
+}
+
+@derive(Eq, Show)
+priv struct XStep {
+    axis: XAxis
+    probe: XTest
+    predicate: Option<XPredicate>
+}
+
+priv fn is_xml_name_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '_' || b == '-' || b == '.' || b == ':'
+}
+
+priv fn valid_xpath_name(name: str) -> bool {
+    if name.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < name.len() {
+        if !is_xml_name_char(std.text.byte(name, i)) { return false }
+        i += 1u64
+    }
+    // Axes (`child::item`) are not supported.
+    if name.len() >= 2u64 {
+        let j: u64 = 0u64
+        while j + 1u64 < name.len() {
+            if std.text.byte(name, j) == ':' && std.text.byte(name, j + 1u64) == ':' { return false }
+            j += 1u64
+        }
+    }
+    true
+}
+
+priv fn xpath_has_whitespace(expression: str) -> bool {
+    let i: u64 = 0u64
+    while i < expression.len() {
+        let b = std.text.byte(expression, i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn parse_step_head(segment: str) -> str {
+    let i: u64 = 0u64
+    while i < segment.len() {
+        if std.text.byte(segment, i) == '[' { return segment[0..i].clone() }
+        i += 1u64
+    }
+    segment.clone()
+}
+
+priv fn parse_test(segment: str) -> XTest fails { XPathError } {
+    let head = parse_step_head(segment)
+    if head == "text()" { return .Text }
+    if head.len() > 0u64 && std.text.byte(head, 0u64) == '@' {
+        let rest = head[1u64..head.len()].clone()
+        if rest == "*" { return .Attribute(.None) }
+        if valid_xpath_name(rest.clone()) { return .Attribute(.Some(rest)) }
+        fail XPathError.InvalidStep
+    }
+    if head == "*" { return .Wildcard }
+    if valid_xpath_name(head.clone()) { return .Name(head) }
+    fail XPathError.InvalidStep
+}
+
+priv fn find_char_from(text: str, ch: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < text.len() {
+        if std.text.byte(text, i) == ch { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_predicate(segment: str) -> Option<XPredicate> fails { XPathError } {
+    let open = find_char_from(segment, '[', 0u64)
+    match open {
+        .None => .None
+        .Some(start) => {
+            if segment.len() == 0u64 || std.text.byte(segment, segment.len() - 1u64) != ']' {
+                fail XPathError.InvalidPredicate
+            }
+            let body = segment[start + 1u64..segment.len() - 1u64].clone()
+            if body.len() == 0u64 { fail XPathError.InvalidPredicate }
+            if find_char_from(body, '[', 0u64).is_some() || find_char_from(body, ']', 0u64).is_some() {
+                fail XPathError.InvalidPredicate
+            }
+            if std.text.byte(body, 0u64) == '@' {
+                let attr = body[1u64..body.len()].clone()
+                match find_char_from(attr, '=', 0u64) {
+                    .Some(eq) => {
+                        let name = attr[0..eq].clone()
+                        let raw_value = attr[eq + 1u64..attr.len()].clone()
+                        if raw_value.len() < 2u64 { fail XPathError.InvalidPredicate }
+                        let q = std.text.byte(raw_value, 0u64)
+                        if q != '\'' && q != '"' { fail XPathError.InvalidPredicate }
+                        if std.text.byte(raw_value, raw_value.len() - 1u64) != q { fail XPathError.InvalidPredicate }
+                        let value = raw_value[1u64..raw_value.len() - 1u64].clone()
+                        if !valid_xpath_name(name.clone()) { fail XPathError.InvalidPredicate }
+                        return .Some(.AttributeEquals(name, value))
+                    }
+                    .None => {
+                        if !valid_xpath_name(attr.clone()) { fail XPathError.InvalidPredicate }
+                        return .Some(.HasAttribute(attr))
+                    }
+                }
+            }
+            let parsed: u64 = try {
+                std.num.parse_u64(body)?
+            } catch {
+                _ => { fail XPathError.InvalidPredicate }
+            }
+            if parsed < 1u64 || parsed > MAX_XPATH_INDEX { fail XPathError.InvalidPredicate }
+            .Some(.Index(parsed))
+        }
+    }
+}
+
+priv fn parse_xpath(expression: str) -> (bool, Vec<XStep>) fails { XPathError } {
+    if expression.len() == 0u64 { fail XPathError.Empty }
+    if expression.len() > MAX_XPATH_BYTES { fail XPathError.TooLong }
+    if xpath_has_whitespace(expression) { fail XPathError.InvalidStep }
+    let absolute: bool = false
+    let axis: XAxis = .Child
+    let rest: str = ""
+    if expression.len() >= 2u64 && std.text.byte(expression, 0u64) == '/' && std.text.byte(expression, 1u64) == '/' {
+        absolute = false
+        axis = .Descendant
+        rest = expression[2u64..expression.len()].clone()
+    } else if std.text.byte(expression, 0u64) == '/' {
+        absolute = true
+        axis = .Child
+        rest = expression[1u64..expression.len()].clone()
+    } else {
+        absolute = false
+        axis = .Child
+        rest = expression.clone()
+    }
+    if rest.len() == 0u64 { fail XPathError.Empty }
+    let steps: Vec<XStep> = []
+    let running = true
+    while running {
+        let slash = find_char_from(rest, '/', 0u64)
+        let end = match slash {
+            .Some(i) => i
+            .None => rest.len()
+        }
+        let segment = rest[0..end].clone()
+        if segment.len() == 0u64 { fail XPathError.Empty }
+        let chosen_probe = parse_test(segment.clone())?
+        match chosen_probe {
+            .Attribute(_) | .Text => {
+                if steps.len() == 0u64 { fail XPathError.InvalidStep }
+                if axis is .Descendant { fail XPathError.InvalidStep }
+            }
+            _ => {}
+        }
+        let predicate = parse_predicate(segment.clone())?
+        steps.push(XStep { axis, probe: chosen_probe, predicate })
+        if steps.len() > MAX_XPATH_STEPS { fail XPathError.TooManySteps }
+        if end >= rest.len() { break }
+        let tail = rest[end..rest.len()].clone()
+        if tail.len() >= 2u64 && std.text.byte(tail, 0u64) == '/' && std.text.byte(tail, 1u64) == '/' {
+            axis = .Descendant
+            rest = tail[2u64..tail.len()].clone()
+        } else if std.text.byte(tail, 0u64) == '/' {
+            axis = .Child
+            rest = tail[1u64..tail.len()].clone()
+        } else {
+            fail XPathError.InvalidStep
+        }
+        if rest.len() == 0u64 { fail XPathError.Empty }
+    }
+    (absolute, steps)
+}
+
+// ---------------------------------------------------------------- evaluator
+
+priv fn matches_element_test(node: XmlNode, probe: XTest) -> bool {
+    match probe {
+        .Name(name) => node.name == name,
+        .Wildcard => true,
+        .Attribute(_) | .Text => false
+    }
+}
+
+priv fn apply_xpath_predicate(selected: Vec<XmlSelected>, predicate: Option<XPredicate>) -> Vec<XmlSelected> {
+    match predicate {
+        .None => selected
+        .Some(.Index(index)) => {
+            if index >= 1u64 && index <= selected.len() {
+                match selected.get_cloned(index - 1u64) {
+                    .Some(item) => [item]
+                    .None => []
+                }
+            } else {
+                []
+            }
+        }
+        .Some(.HasAttribute(name)) => {
+            let items = selected.clone()
+            let out: Vec<XmlSelected> = []
+            for item in move items {
+                match item {
+                    .Element(node) => {
+                        if XmlNode.has_attribute(node.clone(), name.clone()) { out.push(.Element(node)) }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+        .Some(.AttributeEquals(name, value)) => {
+            let items = selected.clone()
+            let out: Vec<XmlSelected> = []
+            for item in move items {
+                match item {
+                    .Element(node) => {
+                        match XmlNode.attribute(node.clone(), name.clone()) {
+                            .Some(found) => {
+                                if found == value { out.push(.Element(node)) }
+                            }
+                            .None => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+    }
+}
+
+priv fn collect_xpath_descendants(node: XmlNode, probe: XTest, mut out: Vec<XmlSelected>) {
+    for child in node.children {
+        if matches_element_test(child.clone(), probe.clone()) {
+            out.push(.Element(child.clone()))
+        }
+        collect_xpath_descendants(child.clone(), probe.clone(), mut out)
+    }
+}
+
+pub fn select_xml(document: XmlNode, expression: str) -> Vec<XmlSelected> fails { XPathError } {
+    let (absolute, steps) = parse_xpath(expression)?
+    let current: Vec<XmlSelected> = [.Element(document.clone())]
+    let step_index: u64 = 0u64
+    while step_index < steps.len() {
+        let step = steps[step_index].clone()
+        let first = step_index == 0u64
+        let matches: Vec<XmlSelected> = []
+        match step.axis {
+            .Child => {
+                for item in current {
+                    match item {
+                        .Element(el) => {
+                            let selected: Vec<XmlSelected> = []
+                            match step.probe.clone() {
+                                .Name(name) => {
+                                    if first && absolute {
+                                        if el.name == name { selected.push(.Element(el.clone())) }
+                                    } else if first {
+                                        if el.name == name { selected.push(.Element(el.clone())) }
+                                        for child in el.children {
+                                            if child.name == name { selected.push(.Element(child.clone())) }
+                                        }
+                                    } else {
+                                        for child in el.children {
+                                            if child.name == name { selected.push(.Element(child.clone())) }
+                                        }
+                                    }
+                                }
+                                .Wildcard => {
+                                    if first && absolute {
+                                        selected.push(.Element(el.clone()))
+                                    } else {
+                                        for child in el.children { selected.push(.Element(child.clone())) }
+                                    }
+                                }
+                                .Attribute(name_opt) => {
+                                    for attr in el.attributes {
+                                        let keep = match name_opt {
+                                            .Some(name) => attr.name == name,
+                                            .None => true
+                                        }
+                                        if keep { selected.push(.Attribute(attr.value.clone())) }
+                                    }
+                                }
+                                .Text => selected.push(.Text(XmlNode.text_content(el.clone())))
+                            }
+                            let filtered = apply_xpath_predicate(selected, step.predicate.clone())
+                            for chosen in filtered {
+                                matches.push(chosen.clone())
+                                if matches.len() > MAX_XPATH_MATCHES { fail XPathError.TooManyMatches }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .Descendant => {
+                for item in current {
+                    match item {
+                        .Element(el) => {
+                            if first && matches_element_test(el.clone(), step.probe.clone()) {
+                                matches.push(.Element(el.clone()))
+                            }
+                            collect_xpath_descendants(el.clone(), step.probe.clone(), mut matches)
+                            if matches.len() > MAX_XPATH_MATCHES { fail XPathError.TooManyMatches }
+                        }
+                        _ => {}
+                    }
+                }
+                let filtered = apply_xpath_predicate(matches.clone(), step.predicate.clone())
+                matches.clear()
+                for item in filtered { matches.push(item.clone()) }
+            }
+        }
+        current.clear()
+        for item in matches { current.push(item.clone()) }
+        if current.len() == 0u64 { break }
+        step_index += 1u64
+    }
+    current
+}
+
+pub fn select_xml_text(document: XmlNode, expression: str) -> Vec<str> fails { XPathError } {
+    let selected = select_xml(document, expression)?
+    let out: Vec<str> = []
+    for item in selected {
+        out.push(XmlSelected.text(item))
+    }
+    out
+}
+
+pub fn select_xml_first_text(document: XmlNode, expression: str) -> Option<str> fails { XPathError } {
+    let selected = select_xml(document, expression)?
+    match selected.get_view(0) {
+        .Some(item) => .Some(XmlSelected.text(item.clone()))
+        .None => .None
+    }
+}

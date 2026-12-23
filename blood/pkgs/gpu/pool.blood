@@ -1,0 +1,587 @@
+/// Descriptor-keyed GPU resource pool with fence-gated reuse, LRU idle eviction, and checked
+/// live/pooled byte accounting. Ported from `crates/gpu/fm-gpu/src/pool.rs` and extended with the
+/// cache-budget and stale-lease return contract.
+namespace freemix.gpu
+
+@derive(Copy, Eq, Show)
+pub struct GpuPoolBudget {
+    pub max_resources: u64
+    pub max_bytes: u64
+    pub max_pooled_bytes: u64
+}
+
+pub fn GpuPoolBudget.new(max_resources: u64, max_bytes: u64) -> GpuPoolBudget {
+    GpuPoolBudget { max_resources, max_bytes, max_pooled_bytes: max_bytes }
+}
+
+pub fn GpuPoolBudget.with_pooled_cap(max_resources: u64, max_bytes: u64, max_pooled_bytes: u64) -> GpuPoolBudget {
+    GpuPoolBudget { max_resources, max_bytes, max_pooled_bytes }
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuPoolTelemetry {
+    pub allocated_resources: u64
+    pub active_leases: u64
+    pub live_bytes: u64
+    pub pooled_bytes: u64
+    pub peak_allocated_bytes: u64
+    pub allocations: u64
+    pub reuses: u64
+    pub releases: u64
+    pub evictions: u64
+    pub denied_acquisitions: u64
+}
+
+pub fn GpuPoolTelemetry.allocated_bytes(t: GpuPoolTelemetry) -> u64 {
+    t.live_bytes + t.pooled_bytes
+}
+
+@derive(Eq, Show)
+pub enum GpuPoolDescriptor {
+    Buffer(GpuBufferDescriptor)
+    Texture(GpuTextureDescriptor)
+}
+
+pub fn GpuPoolDescriptor.kind(d: GpuPoolDescriptor) -> GpuResourceKind {
+    match d {
+        .Buffer(_) => .Buffer,
+        .Texture(_) => .Texture,
+    }
+}
+
+pub fn GpuPoolDescriptor.validate(d: GpuPoolDescriptor, profile: GpuDeviceProfile) -> () fails { GpuDescriptorError } {
+    match d {
+        .Buffer(desc) => desc.validate(profile)?,
+        .Texture(desc) => desc.validate(profile)?,
+    }
+}
+
+pub fn GpuPoolDescriptor.byte_size(d: GpuPoolDescriptor) -> u64 fails { GpuDescriptorError } {
+    match d {
+        .Buffer(desc) => desc.byte_size()?,
+        .Texture(desc) => desc.byte_size()?,
+    }
+}
+
+pub fn GpuPoolDescriptor.size_class(d: GpuPoolDescriptor) -> u64 fails { GpuDescriptorError } {
+    let bytes = d.byte_size()?
+    gpu_size_class_bytes(bytes)
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuPoolError {
+    InvalidBudget,
+    InvalidGeneration,
+    InvalidDescriptor { error: GpuDescriptorError },
+    BudgetExceeded { requested_bytes: u64, available_bytes: u64 },
+    UnknownLease { lease: u64 },
+    StaleGeneration { expected: u64, actual: u64 },
+    IdentifierExhausted,
+}
+
+pub fn GpuPoolError.text(e: GpuPoolError) -> str {
+    match e {
+        .InvalidBudget => "pool budget bounds must be non-zero",
+        .InvalidGeneration => "pool generation must strictly increase and be non-zero",
+        .InvalidDescriptor { .. } => "pool descriptor is invalid",
+        .BudgetExceeded { .. } => "pool cannot fit the requested allocation",
+        .UnknownLease { lease } => "lease ${lease} is unknown",
+        .StaleGeneration { .. } => "lease belongs to a stale pool generation",
+        .IdentifierExhausted => "pool identifier space is exhausted",
+    }
+}
+
+@derive(Eq, Show)
+pub struct GpuPooledLease {
+    pub lease_id: u64
+    pub resource_id: u64
+    pub generation: u64
+    pub kind: GpuResourceKind
+    pub byte_size: u64
+    pub size_class: u64
+    pub descriptor: GpuPoolDescriptor
+}
+
+@derive(Eq, Show)
+pub enum GpuPoolOutcome {
+    Acquired { resource: GpuPooledLease, reused: bool }
+    Denied { reason: GpuPoolError }
+}
+
+@derive(Eq, Show)
+pub enum GpuPoolReleaseOutcome {
+    Released { resource_id: u64, pooled_bytes: u64 }
+    Rejected { reason: GpuPoolError }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuPoolEntryState {
+    Leased { lease_id: u64 }
+    Available { retirement_fence: u64 }
+}
+
+@derive(Eq, Show)
+pub struct GpuPoolEntry {
+    pub descriptor: GpuPoolDescriptor
+    pub bytes: u64
+    pub size_class: u64
+    pub state: GpuPoolEntryState
+}
+
+pub struct GpuResourcePool {
+    priv profile: GpuDeviceProfile
+    priv budget: GpuPoolBudget
+    priv generation: u64
+    priv next_lease_id: u64
+    priv next_resource_id: u64
+    priv entries: Map<u64, GpuPoolEntry>
+    priv leases: Map<u64, u64>
+    priv idle_order: Vec<u64>
+    priv telemetry: GpuPoolTelemetry
+}
+
+pub fn GpuResourcePool.new(profile: GpuDeviceProfile, budget: GpuPoolBudget) -> GpuResourcePool fails { GpuPoolError } {
+    GpuResourcePool.with_generation(profile, budget, 1u64)?
+}
+
+pub fn GpuResourcePool.with_generation(
+    profile: GpuDeviceProfile,
+    budget: GpuPoolBudget,
+    generation: u64,
+) -> GpuResourcePool fails { GpuPoolError } {
+    if budget.max_resources == 0u64 || budget.max_bytes == 0u64 || budget.max_pooled_bytes == 0u64 || budget.max_pooled_bytes > budget.max_bytes {
+        fail GpuPoolError.InvalidBudget
+    }
+    if generation == 0u64 {
+        fail GpuPoolError.InvalidGeneration
+    }
+    GpuResourcePool {
+        profile: profile.clone(),
+        budget,
+        generation,
+        next_lease_id: 1u64,
+        next_resource_id: 1u64,
+        entries: Map.new(),
+        leases: Map.new(),
+        idle_order: [],
+        telemetry: GpuPoolTelemetry {
+            allocated_resources: 0u64,
+            active_leases: 0u64,
+            live_bytes: 0u64,
+            pooled_bytes: 0u64,
+            peak_allocated_bytes: 0u64,
+            allocations: 0u64,
+            reuses: 0u64,
+            releases: 0u64,
+            evictions: 0u64,
+            denied_acquisitions: 0u64,
+        },
+    }
+}
+
+pub fn GpuResourcePool.generation(p: GpuResourcePool) -> u64 { p.generation }
+pub fn GpuResourcePool.budget(p: GpuResourcePool) -> GpuPoolBudget { p.budget }
+pub fn GpuResourcePool.telemetry(p: GpuResourcePool) -> GpuPoolTelemetry { p.telemetry }
+pub fn GpuResourcePool.live_bytes(p: GpuResourcePool) -> u64 { p.telemetry.live_bytes }
+pub fn GpuResourcePool.pooled_bytes(p: GpuResourcePool) -> u64 { p.telemetry.pooled_bytes }
+pub fn GpuResourcePool.allocated_bytes(p: GpuResourcePool) -> u64 { p.telemetry.live_bytes + p.telemetry.pooled_bytes }
+pub fn GpuResourcePool.resource_count(p: GpuResourcePool) -> u64 { p.entries.len() }
+pub fn GpuResourcePool.leased_count(p: GpuResourcePool) -> u64 { p.leases.len() }
+pub fn GpuResourcePool.available_count(p: GpuResourcePool) -> u64 { p.entries.len() - p.leases.len() }
+pub fn GpuResourcePool.idle_order(p: GpuResourcePool) -> Vec<u64> { p.idle_order.clone() }
+
+pub fn GpuResourcePool.entry(p: GpuResourcePool, resource_id: u64) -> Option<GpuPoolEntry> {
+    p.entries.lookup(resource_id)
+}
+
+pub fn GpuResourcePool.acquire_buffer(
+    mut p: GpuResourcePool,
+    desc: GpuBufferDescriptor,
+    completed_fence: u64,
+) -> GpuPoolOutcome {
+    p.acquire(.Buffer(desc.clone()), completed_fence)
+}
+
+pub fn GpuResourcePool.acquire_texture(
+    mut p: GpuResourcePool,
+    desc: GpuTextureDescriptor,
+    completed_fence: u64,
+) -> GpuPoolOutcome {
+    p.acquire(.Texture(desc.clone()), completed_fence)
+}
+
+pub fn GpuResourcePool.acquire(
+    mut p: GpuResourcePool,
+    descriptor: GpuPoolDescriptor,
+    completed_fence: u64,
+) -> GpuPoolOutcome {
+    let validation: Option<GpuDescriptorError> = try {
+        descriptor.validate(p.profile)?
+        .None
+    } catch {
+        error => .Some(error)
+    }
+    match validation {
+        .Some(error) => {
+            p.telemetry.denied_acquisitions += 1u64
+            return .Denied { reason: GpuPoolError.InvalidDescriptor { error } }
+        },
+        .None => (),
+    }
+    let size_error: Option<GpuDescriptorError> = try {
+        let _ = descriptor.byte_size()?
+        .None
+    } catch {
+        error => .Some(error)
+    }
+    match size_error {
+        .Some(error) => {
+            p.telemetry.denied_acquisitions += 1u64
+            return .Denied { reason: GpuPoolError.InvalidDescriptor { error } }
+        },
+        .None => (),
+    }
+    let bytes: u64 = try { descriptor.byte_size()? } catch { _ => 0u64 }
+    let size_class = gpu_size_class_bytes(bytes)
+
+    match p.find_reusable(descriptor, completed_fence) {
+        .Some(resource_id) => {
+            return p.lease_existing(resource_id, descriptor, bytes, size_class)
+        },
+        .None => (),
+    }
+
+    p.evict_until_fits(bytes, completed_fence)
+    let allocated = p.allocated_bytes()
+    if p.entries.len() >= p.budget.max_resources || !gpu_budget_fits(allocated, bytes, p.budget.max_bytes) {
+        p.telemetry.denied_acquisitions += 1u64
+        return .Denied {
+            reason: GpuPoolError.BudgetExceeded {
+                requested_bytes: bytes,
+                available_bytes: p.budget.max_bytes.saturating_sub(allocated),
+            },
+        }
+    }
+    if p.next_resource_id == 0u64 || p.next_resource_id == std.u64.MAX {
+        return .Denied { reason: GpuPoolError.IdentifierExhausted }
+    }
+    let resource_id = p.next_resource_id
+    p.next_resource_id += 1u64
+    let .Some(lease_id) = p.alloc_lease_id() else {
+        return .Denied { reason: GpuPoolError.IdentifierExhausted }
+    }
+    let entry = GpuPoolEntry {
+        descriptor: descriptor.clone(),
+        bytes,
+        size_class,
+        state: .Leased { lease_id },
+    }
+    p.entries.insert(resource_id, entry)
+    p.leases.insert(lease_id, resource_id)
+    p.telemetry.allocated_resources += 1u64
+    p.telemetry.active_leases += 1u64
+    p.telemetry.live_bytes += bytes
+    p.telemetry.allocations += 1u64
+    let total = p.allocated_bytes()
+    if total > p.telemetry.peak_allocated_bytes {
+        p.telemetry.peak_allocated_bytes = total
+    }
+    .Acquired {
+        resource: GpuPooledLease {
+            lease_id,
+            resource_id,
+            generation: p.generation,
+            kind: descriptor.kind(),
+            byte_size: bytes,
+            size_class,
+            descriptor: descriptor.clone(),
+        },
+        reused: false,
+    }
+}
+
+pub fn GpuResourcePool.release(
+    mut p: GpuResourcePool,
+    lease: GpuPooledLease,
+    retirement_fence: u64,
+    completed_fence: u64,
+) -> GpuPoolReleaseOutcome {
+    if lease.generation != p.generation {
+        return .Rejected {
+            reason: GpuPoolError.StaleGeneration { expected: p.generation, actual: lease.generation },
+        }
+    }
+    match p.leases.remove(lease.lease_id) {
+        .None => {
+            return .Rejected { reason: GpuPoolError.UnknownLease { lease: lease.lease_id } }
+        },
+        .Some(resource_id) => {
+            if resource_id != lease.resource_id {
+                return .Rejected { reason: GpuPoolError.UnknownLease { lease: lease.lease_id } }
+            }
+        },
+    }
+    let entry = match p.entries.lookup(lease.resource_id) {
+        .Some(e) => e,
+        .None => {
+            return .Rejected { reason: GpuPoolError.UnknownLease { lease: lease.lease_id } }
+        },
+    }
+    match entry.state {
+        .Leased { lease_id } if lease_id == lease.lease_id => (),
+        _ => {
+            return .Rejected { reason: GpuPoolError.UnknownLease { lease: lease.lease_id } }
+        },
+    }
+    let updated = GpuPoolEntry {
+        descriptor: entry.descriptor.clone(),
+        bytes: entry.bytes,
+        size_class: entry.size_class,
+        state: .Available { retirement_fence },
+    }
+    p.entries.insert(lease.resource_id, updated)
+    p.telemetry.active_leases -= 1u64
+    p.telemetry.releases += 1u64
+    p.telemetry.live_bytes -= entry.bytes
+    p.telemetry.pooled_bytes += entry.bytes
+    p.idle_order.push(lease.resource_id)
+    p.evict_pooled_over_budget(completed_fence)
+    .Released { resource_id: lease.resource_id, pooled_bytes: p.telemetry.pooled_bytes }
+}
+
+/// Drops every idle resource whose retirement fence has completed.
+pub fn GpuResourcePool.trim(mut p: GpuResourcePool, completed_fence: u64) -> u64 {
+    let dropped: u64 = 0u64
+    while true {
+        match p.oldest_available_completed(completed_fence) {
+            .Some(id) => {
+                p.evict_resource(id)
+                dropped += 1u64
+            },
+            .None => break,
+        }
+    }
+    dropped
+}
+
+pub fn GpuResourcePool.reset_generation(mut p: GpuResourcePool, generation: u64) -> () fails { GpuPoolError } {
+    if generation == 0u64 || generation <= p.generation {
+        fail GpuPoolError.InvalidGeneration
+    }
+    p.entries.clear()
+    p.leases.clear()
+    p.idle_order.truncate(0u64)
+    p.generation = generation
+    p.telemetry.allocated_resources = 0u64
+    p.telemetry.active_leases = 0u64
+    p.telemetry.live_bytes = 0u64
+    p.telemetry.pooled_bytes = 0u64
+    ()
+}
+
+/// Verifies that live/pooled accounting, resource counts, and lease counts never drift.
+pub fn GpuResourcePool.verify_accounting(p: GpuResourcePool) -> bool {
+    let live: u64 = 0u64
+    let pooled: u64 = 0u64
+    let resources: u64 = 0u64
+    let leased: u64 = 0u64
+    let available: u64 = 0u64
+    let id: u64 = 1u64
+    while id < p.next_resource_id {
+        match p.entries.lookup(id) {
+            .Some(entry) => {
+                resources += 1u64
+                match entry.state {
+                    .Leased { lease_id } => {
+                        leased += 1u64
+                        live += entry.bytes
+                        match p.leases.lookup(lease_id) {
+                            .Some(mapped) => if mapped != id { return false },
+                            .None => return false,
+                        }
+                    },
+                    .Available { .. } => {
+                        available += 1u64
+                        pooled += entry.bytes
+                    },
+                }
+            },
+            .None => (),
+        }
+        id += 1u64
+    }
+    let t = p.telemetry
+    if live != t.live_bytes || pooled != t.pooled_bytes {
+        return false
+    }
+    if t.live_bytes + t.pooled_bytes > p.budget.max_bytes {
+        return false
+    }
+    if resources != t.allocated_resources || resources != p.entries.len() {
+        return false
+    }
+    if leased != t.active_leases || leased != p.leases.len() {
+        return false
+    }
+    if t.pooled_bytes > p.budget.max_pooled_bytes {
+        return false
+    }
+    if available != p.idle_order.len() {
+        return false
+    }
+    // Every idle-order entry is an available resource and appears exactly once.
+    let index: u64 = 0u64
+    while index < p.idle_order.len() {
+        let entry_id = p.idle_order[index]
+        let occurrences: u64 = 0u64
+        let other: u64 = 0u64
+        while other < p.idle_order.len() {
+            if p.idle_order[other] == entry_id { occurrences += 1u64 }
+            other += 1u64
+        }
+        if occurrences != 1u64 { return false }
+        match p.entries.lookup(entry_id) {
+            .Some(entry) => match entry.state {
+                .Available { .. } => (),
+                .Leased { .. } => return false,
+            },
+            .None => return false,
+        }
+        index += 1u64
+    }
+    true
+}
+
+priv fn GpuResourcePool.find_reusable(
+    p: GpuResourcePool,
+    descriptor: GpuPoolDescriptor,
+    completed_fence: u64,
+) -> Option<u64> {
+    let id: u64 = 1u64
+    while id < p.next_resource_id {
+        match p.entries.lookup(id) {
+            .Some(entry) => {
+                if entry.descriptor == descriptor {
+                    match entry.state {
+                        .Available { retirement_fence } if retirement_fence <= completed_fence => {
+                            return .Some(id)
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        id += 1u64
+    }
+    .None
+}
+
+priv fn GpuResourcePool.alloc_lease_id(mut p: GpuResourcePool) -> Option<u64> {
+    if p.next_lease_id == 0u64 || p.next_lease_id == std.u64.MAX {
+        return .None
+    }
+    let id = p.next_lease_id
+    p.next_lease_id += 1u64
+    .Some(id)
+}
+
+priv fn GpuResourcePool.lease_existing(
+    mut p: GpuResourcePool,
+    resource_id: u64,
+    descriptor: GpuPoolDescriptor,
+    bytes: u64,
+    size_class: u64,
+) -> GpuPoolOutcome {
+    let .Some(lease_id) = p.alloc_lease_id() else {
+        return .Denied { reason: GpuPoolError.IdentifierExhausted }
+    }
+    let entry = GpuPoolEntry {
+        descriptor: descriptor.clone(),
+        bytes,
+        size_class,
+        state: .Leased { lease_id },
+    }
+    p.entries.insert(resource_id, entry)
+    p.leases.insert(lease_id, resource_id)
+    p.remove_from_idle_order(resource_id)
+    p.telemetry.active_leases += 1u64
+    p.telemetry.reuses += 1u64
+    p.telemetry.pooled_bytes -= bytes
+    p.telemetry.live_bytes += bytes
+    .Acquired {
+        resource: GpuPooledLease {
+            lease_id,
+            resource_id,
+            generation: p.generation,
+            kind: descriptor.kind(),
+            byte_size: bytes,
+            size_class,
+            descriptor: descriptor.clone(),
+        },
+        reused: true,
+    }
+}
+
+priv fn GpuResourcePool.remove_from_idle_order(mut p: GpuResourcePool, resource_id: u64) {
+    let kept: Vec<u64> = []
+    for id in p.idle_order {
+        if id != resource_id {
+            kept.push(id)
+        }
+    }
+    p.idle_order = kept
+}
+
+priv fn GpuResourcePool.oldest_available_completed(p: GpuResourcePool, completed_fence: u64) -> Option<u64> {
+    for id in p.idle_order {
+        match p.entries.lookup(id) {
+            .Some(entry) => match entry.state {
+                .Available { retirement_fence } if retirement_fence <= completed_fence => {
+                    return .Some(id)
+                },
+                _ => (),
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn GpuResourcePool.evict_until_fits(mut p: GpuResourcePool, requested_bytes: u64, completed_fence: u64) {
+    while p.entries.len() >= p.budget.max_resources
+        || !gpu_budget_fits(p.allocated_bytes(), requested_bytes, p.budget.max_bytes) {
+        match p.oldest_available_completed(completed_fence) {
+            .Some(id) => p.evict_resource(id),
+            .None => break,
+        }
+    }
+}
+
+priv fn GpuResourcePool.evict_pooled_over_budget(mut p: GpuResourcePool, completed_fence: u64) {
+    while p.telemetry.pooled_bytes > p.budget.max_pooled_bytes {
+        match p.oldest_available_completed(completed_fence) {
+            .Some(id) => p.evict_resource(id),
+            .None => break,
+        }
+    }
+}
+
+priv fn GpuResourcePool.evict_resource(mut p: GpuResourcePool, resource_id: u64) {
+    match p.entries.remove(resource_id) {
+        .Some(entry) => {
+            p.remove_from_idle_order(resource_id)
+            p.telemetry.allocated_resources -= 1u64
+            match entry.state {
+                .Available { .. } => p.telemetry.pooled_bytes -= entry.bytes,
+                .Leased { lease_id } => {
+                    let _ = p.leases.remove(lease_id)
+                    p.telemetry.active_leases -= 1u64
+                    p.telemetry.live_bytes -= entry.bytes
+                },
+            }
+            p.telemetry.evictions += 1u64
+        },
+        .None => (),
+    }
+}

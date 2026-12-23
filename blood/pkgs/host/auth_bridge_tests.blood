@@ -1,0 +1,267 @@
+namespace freemix.host
+
+priv fn test_auth_seed() -> freemix.auth.AuthSeed fails { freemix.auth.InvalidIdentity, freemix.auth.DeviceError } {
+    let seed = freemix.auth.AuthSeed.new()
+    let viewer_user = freemix.auth.UserId.new("viewer-user")?
+    let viewer_session = freemix.auth.SessionId.new("viewer-session")?
+    let viewer_roles: Vec<freemix.auth.Role> = []
+    viewer_roles.push(.Viewer)
+    seed.add_role_token("viewer-token", viewer_user, viewer_session, viewer_roles)
+
+    let graphics_user = freemix.auth.UserId.new("graphics-user")?
+    let graphics_session = freemix.auth.SessionId.new("graphics-session")?
+    let graphics_roles: Vec<freemix.auth.Role> = []
+    graphics_roles.push(.Graphics)
+    seed.add_role_token("graphics-token", graphics_user, graphics_session, graphics_roles)
+
+    let audio_user = freemix.auth.UserId.new("audio-user")?
+    let audio_session = freemix.auth.SessionId.new("audio-session")?
+    let audio_roles: Vec<freemix.auth.Role> = []
+    audio_roles.push(.Audio)
+    seed.add_role_token("audio-token", audio_user, audio_session, audio_roles)
+
+    let operator_user = freemix.auth.UserId.new("operator-user")?
+    let operator_session = freemix.auth.SessionId.new("operator-session")?
+    let operator_roles: Vec<freemix.auth.Role> = []
+    operator_roles.push(.Operator)
+    seed.add_role_token("operator-token", operator_user, operator_session, operator_roles)
+
+    let admin_user = freemix.auth.UserId.new("admin-user")?
+    let admin_session = freemix.auth.SessionId.new("admin-session")?
+    let admin_roles: Vec<freemix.auth.Role> = []
+    admin_roles.push(.Admin)
+    seed.add_role_token("admin-token", admin_user, admin_session, admin_roles)
+
+    let multi_user = freemix.auth.UserId.new("multi-user")?
+    let multi_session = freemix.auth.SessionId.new("multi-session")?
+    let multi_roles: Vec<freemix.auth.Role> = []
+    multi_roles.push(.Viewer)
+    multi_roles.push(.Audio)
+    multi_roles.push(.Operator)
+    seed.add_role_token("multi-token", multi_user, multi_session, multi_roles)
+
+    seed.add_device(freemix.auth.PairedDevice {
+        id: "cam-phone"
+        name: "Phone"
+        role: .Operator
+        paired_at_ms: 0u64
+        last_seen_ms: .None
+        digest: freemix.auth.TokenDigest.sim_from_token("device-token")
+        state: .Active
+    })?
+    seed.add_device(freemix.auth.PairedDevice {
+        id: "old-tablet"
+        name: "Tablet"
+        role: .Viewer
+        paired_at_ms: 0u64
+        last_seen_ms: .None
+        digest: freemix.auth.TokenDigest.sim_from_token("disabled-token")
+        state: .Disabled
+    })?
+    seed.add_device(freemix.auth.PairedDevice {
+        id: "revoked-link"
+        name: "Old Link"
+        role: .Graphics
+        paired_at_ms: 0u64
+        last_seen_ms: .None
+        digest: freemix.auth.TokenDigest.sim_from_token("revoked-token")
+        state: .Revoked
+    })?
+    seed
+}
+
+test "protocol role mapping covers every auth role and precedence" {
+    assert protocol_role_for_auth_role(.Viewer) is .Viewer
+    assert protocol_role_for_auth_role(.Graphics) is .Graphics
+    assert protocol_role_for_auth_role(.Audio) is .Audio
+    assert protocol_role_for_auth_role(.Operator) is .Operator
+    assert protocol_role_for_auth_role(.Admin) is .Admin
+    let empty_roles: Vec<freemix.auth.Role> = []
+    assert protocol_role_for_roles(empty_roles) is .Viewer
+    let viewer_roles: Vec<freemix.auth.Role> = []
+    viewer_roles.push(.Viewer)
+    assert protocol_role_for_roles(viewer_roles) is .Viewer
+    let audio_roles: Vec<freemix.auth.Role> = []
+    audio_roles.push(.Audio)
+    audio_roles.push(.Viewer)
+    assert protocol_role_for_roles(audio_roles) is .Audio
+    let operator_roles: Vec<freemix.auth.Role> = []
+    operator_roles.push(.Viewer)
+    operator_roles.push(.Audio)
+    operator_roles.push(.Operator)
+    assert protocol_role_for_roles(operator_roles) is .Operator
+    let graphics_audio: Vec<freemix.auth.Role> = []
+    graphics_audio.push(.Graphics)
+    graphics_audio.push(.Audio)
+    assert protocol_role_for_roles(graphics_audio) is .Audio
+    let admin_roles: Vec<freemix.auth.Role> = []
+    admin_roles.push(.Operator)
+    admin_roles.push(.Admin)
+    assert protocol_role_for_roles(admin_roles) is .Admin
+    assert auth_role_for_protocol_role(freemix.protocol.Role.Admin) is .Some(freemix.auth.Role.Admin)
+    assert auth_role_for_protocol_role(.Replay) is .None
+    assert stable_id64("alice") != 0u64
+    assert stable_id64("alice") == stable_id64("alice")
+    assert stable_id64("alice") != stable_id64("bob")
+    assert stable_id64("") != 0u64
+}
+
+test "FromAuth layer authenticates role tokens with deterministic caller ids" {
+    let seed = test_auth_seed()?
+    provide { freemix.auth.AuthGate.MemoryWith(seed.clone()), AuthBridgeRig } {
+        let operator = freemix.api.TokenAuthenticator.authenticate("operator-token")
+        match operator {
+            .Some(caller) => {
+                assert caller.role is .Operator
+                assert caller.principal_id == stable_id64("user:operator-user")
+                assert caller.session_id == stable_id64("session:operator-session")
+                assert caller.principal_id != 0u64 && caller.session_id != 0u64
+            }
+            .None => assert false,
+        }
+        let viewer = freemix.api.TokenAuthenticator.authenticate("viewer-token") ?? freemix.ingress.CallerContext { principal_id: 0u64, session_id: 0u64, role: .Admin }
+        assert viewer.role is .Viewer
+        let graphics = freemix.api.TokenAuthenticator.authenticate("graphics-token") ?? viewer
+        assert graphics.role is .Graphics
+        let audio = freemix.api.TokenAuthenticator.authenticate("audio-token") ?? viewer
+        assert audio.role is .Audio
+        let admin = freemix.api.TokenAuthenticator.authenticate("admin-token") ?? viewer
+        assert admin.role is .Admin
+        let multi = freemix.api.TokenAuthenticator.authenticate("multi-token") ?? viewer
+        assert multi.role is .Operator
+        assert freemix.api.TokenAuthenticator.authenticate("bad-token") is .None
+        assert freemix.api.TokenAuthenticator.authenticate("") is .None
+
+        let via_bearer = freemix.api.require_caller(Option<str>.Some("Bearer operator-token"))?
+        assert via_bearer.role is .Operator
+        let denied = try {
+            let _ = freemix.api.require_caller(Option<str>.Some("Bearer bad-token"))?
+            false
+        } catch {
+            freemix.api.ApiError.Unauthorized { .. } => true,
+            _ => false,
+        }
+        assert denied
+    }
+}
+
+test "device tokens authenticate only while active and revocation is immediate" {
+    let seed = test_auth_seed()?
+    provide { freemix.auth.AuthGate.MemoryWith(seed.clone()), AuthBridgeRig } {
+        let device = freemix.api.TokenAuthenticator.authenticate("device-token")
+        match device {
+            .Some(caller) => {
+                assert caller.role is .Operator
+                assert caller.principal_id == stable_id64("user:device-cam-phone")
+                assert caller.session_id == stable_id64("session:device-session-cam-phone")
+            }
+            .None => assert false,
+        }
+        assert freemix.api.TokenAuthenticator.authenticate("disabled-token") is .None
+        assert freemix.api.TokenAuthenticator.authenticate("revoked-token") is .None
+    }
+    let registry = seed.registry.clone()
+    let revoked = registry.revoke("cam-phone")?
+    assert revoked.id == "cam-phone"
+    let revoked_seed = seed.clone()
+    revoked_seed.set_registry(registry)
+    assert revoked_seed.registry.revoked_count() == 2u64
+    provide { freemix.auth.AuthGate.MemoryWith(revoked_seed), AuthBridgeRig } {
+        assert freemix.api.TokenAuthenticator.authenticate("device-token") is .None
+        assert freemix.api.TokenAuthenticator.authenticate("operator-token") is .Some(_)
+    }
+}
+
+test "command payload authorization maps actions and enforces policy" {
+    assert command_required_action(freemix.protocol.CommandPayload.Cut) is freemix.auth.Action.Cut
+    assert command_required_action(freemix.protocol.CommandPayload.Fade { duration_frames: 15u32 }) is freemix.auth.Action.Fade
+    assert command_required_action(freemix.protocol.CommandPayload.Transition { kind: freemix.protocol.AutoTransitionKind.Fade, duration_frames: 20u32 }) is freemix.auth.Action.AutoTransition
+    let rename_payload = freemix.protocol.CommandPayload.RenameInput {
+        input: freemix.protocol.WireInputId { value: 3u64 }
+        name: "Camera 1"
+    }
+    assert command_required_action(rename_payload.clone()) is freemix.auth.Action.EditProject
+    assert command_required_class(rename_payload.clone()) is freemix.auth.CommandClass.EditProject
+    assert command_required_class(freemix.protocol.CommandPayload.Cut) is freemix.auth.CommandClass.Transition
+    let overlay_channel = freemix.protocol.WireOverlayChannelId { number: 1u8 }
+    let overlay_on = freemix.protocol.CommandPayload.SetOverlay {
+        channel: overlay_channel
+        source: .None
+        active: true
+        duration_frames: 10u32
+    }
+    let overlay_off = freemix.protocol.CommandPayload.SetOverlay {
+        channel: overlay_channel
+        source: .None
+        active: false
+        duration_frames: 10u32
+    }
+    assert command_required_action(overlay_on) is freemix.auth.Action.TakeOverlay
+    assert command_required_action(overlay_off) is freemix.auth.Action.OverlayOff
+
+    let seed = test_auth_seed()?
+    provide { freemix.auth.AuthGate.MemoryWith(seed), AuthBridgeRig } {
+        let viewer = freemix.auth.AuthGate.authenticate("viewer-token")?
+        let graphics = freemix.auth.AuthGate.authenticate("graphics-token")?
+        let audio = freemix.auth.AuthGate.authenticate("audio-token")?
+        let operator = freemix.auth.AuthGate.authenticate("operator-token")?
+        let admin = freemix.auth.AuthGate.authenticate("admin-token")?
+
+        let cut = freemix.protocol.CommandPayload.Cut
+        let fade = freemix.protocol.CommandPayload.Fade { duration_frames: 15u32 }
+        assert authorize_payload(operator.clone(), cut.clone())
+        assert !authorize_payload(viewer.clone(), cut.clone())
+        assert !authorize_payload(audio.clone(), cut.clone())
+        assert !authorize_payload(graphics.clone(), cut.clone())
+        assert authorize_payload(admin.clone(), cut.clone())
+        assert authorize_payload(operator.clone(), fade.clone())
+        assert !authorize_payload(audio.clone(), fade.clone())
+
+        assert authorize_payload(graphics.clone(), rename_payload.clone())
+        assert authorize_payload(admin.clone(), rename_payload.clone())
+        assert !authorize_payload(operator.clone(), rename_payload.clone())
+        assert !authorize_payload(viewer.clone(), rename_payload.clone())
+        assert !authorize_payload(audio.clone(), rename_payload.clone())
+
+        let payload_action = command_required_action(fade.clone())
+        assert payload_action is freemix.auth.Action.Fade
+        assert authorize_command_class(operator.clone(), freemix.auth.CommandClass.Transition)
+        assert !authorize_command_class(viewer.clone(), freemix.auth.CommandClass.Transition)
+        assert authorize_command_class(graphics.clone(), freemix.auth.CommandClass.EditProject)
+        assert !authorize_command_class(operator.clone(), freemix.auth.CommandClass.EditProject)
+        assert authorize_command_class(admin.clone(), freemix.auth.CommandClass.ManageUsers)
+        assert !authorize_command_class(graphics.clone(), freemix.auth.CommandClass.ManageUsers)
+
+        let direct_allowed = try {
+            freemix.auth.authorize_command(operator.clone(), freemix.auth.CommandClass.Transition)?
+            true
+        } catch {
+            _ => false,
+        }
+        assert direct_allowed
+        let direct_denied = try {
+            freemix.auth.authorize_command(viewer.clone(), freemix.auth.CommandClass.Transition)?
+            false
+        } catch {
+            freemix.auth.AuthError.Unauthorized { action, .. } => action is freemix.auth.Action.Transition,
+            _ => false,
+        }
+        assert direct_denied
+    }
+}
+
+test "caller_context_from_principal projects principal ids and roles" {
+    let user = freemix.auth.UserId.new("alice")?
+    let session = freemix.auth.SessionId.new("session-7")?
+    let roles: Vec<freemix.auth.Role> = []
+    roles.push(.Graphics)
+    roles.push(.Operator)
+    let principal = freemix.auth.Principal.authenticated(user, session, roles)
+    let caller = caller_context_from_principal(principal.clone())
+    assert caller.role is .Operator
+    assert caller.principal_id == stable_id64("user:alice")
+    assert caller.session_id == stable_id64("session:session-7")
+    let again = caller_context_from_principal(principal)
+    assert again.principal_id == caller.principal_id
+    assert again.session_id == caller.session_id
+}

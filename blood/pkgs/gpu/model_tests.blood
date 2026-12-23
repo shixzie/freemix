@@ -1,0 +1,359 @@
+namespace freemix.gpu
+
+// ---------------------------------------------------------------------------
+// Model 1: generational resource handles and the resource state transition table.
+// Stale handles must always be rejected; dead slots cannot transition; live transitions
+// must obey the production table `GpuResourceState.can_transition`.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv struct GpuResourceModelState {
+    live: bool,
+    generation: u64,
+    state: GpuResourceState,
+    stale_attempts: u64,
+    stale_accepted: u64,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum GpuResourceModelAct {
+    Create,
+    Destroy,
+    Transition { to: GpuResourceState }
+    StaleTransition { to: GpuResourceState }
+    WriteAfterDestroy { to: GpuResourceState }
+}
+
+@derive(Copy)
+priv struct GpuResourceModel {}
+
+priv fn resource_model_states() -> Vec<GpuResourceState> {
+    [.Undefined, .ShaderRead, .RenderTarget, .CopySrc, .CopyDst, .Present]
+}
+
+impl verify.Model<GpuResourceModelState, GpuResourceModelAct> for GpuResourceModel {
+    fn init(m: Self, mut out: Vec<GpuResourceModelState>) {
+        out.push(GpuResourceModelState {
+            live: false,
+            generation: 0u64,
+            state: .Undefined,
+            stale_attempts: 0u64,
+            stale_accepted: 0u64,
+        })
+    }
+    fn actions(m: Self, s: GpuResourceModelState, mut out: Vec<GpuResourceModelAct>) {
+        if !s.live && s.generation < 8u64 {
+            out.push(.Create)
+        }
+        if s.live {
+            out.push(.Destroy)
+            for to in resource_model_states() {
+                out.push(.Transition { to })
+            }
+        } else {
+            for to in resource_model_states() {
+                out.push(.WriteAfterDestroy { to })
+            }
+        }
+        if s.stale_attempts < 2u64 {
+            for to in resource_model_states() {
+                out.push(.StaleTransition { to })
+            }
+        }
+    }
+    fn step(m: Self, s: GpuResourceModelState, a: GpuResourceModelAct) -> Option<GpuResourceModelState> {
+        match a {
+            .Create => if !s.live && s.generation < 8u64 {
+                .Some(GpuResourceModelState {
+                    live: true,
+                    generation: s.generation + 1u64,
+                    state: .Undefined,
+                    stale_attempts: s.stale_attempts,
+                    stale_accepted: s.stale_accepted,
+                })
+            } else { .None },
+            .Destroy => if s.live {
+                .Some(GpuResourceModelState {
+                    live: false,
+                    generation: s.generation,
+                    state: .Undefined,
+                    stale_attempts: s.stale_attempts,
+                    stale_accepted: s.stale_accepted,
+                })
+            } else { .None },
+            .Transition { to } => if s.live && s.state.can_transition(to) {
+                .Some(GpuResourceModelState {
+                    live: s.live,
+                    generation: s.generation,
+                    state: to,
+                    stale_attempts: s.stale_attempts,
+                    stale_accepted: s.stale_accepted,
+                })
+            } else { .None },
+            .StaleTransition { to } => {
+                let stale_generation = if s.generation == 0u64 { 0u64 } else { s.generation - 1u64 }
+                let accepted = gpu_handle_matches(s.generation, stale_generation, s.live)
+                if accepted {
+                    .Some(GpuResourceModelState {
+                        live: s.live,
+                        generation: s.generation,
+                        state: to,
+                        stale_attempts: s.stale_attempts + 1u64,
+                        stale_accepted: s.stale_accepted + 1u64,
+                    })
+                } else {
+                    .Some(GpuResourceModelState {
+                        live: s.live,
+                        generation: s.generation,
+                        state: s.state,
+                        stale_attempts: s.stale_attempts + 1u64,
+                        stale_accepted: s.stale_accepted,
+                    })
+                }
+            },
+            .WriteAfterDestroy { to } => {
+                let accepted = gpu_handle_matches(s.generation, s.generation, s.live)
+                if accepted {
+                    .Some(GpuResourceModelState {
+                        live: s.live,
+                        generation: s.generation,
+                        state: to,
+                        stale_attempts: s.stale_attempts,
+                        stale_accepted: s.stale_accepted,
+                    })
+                } else if s.live {
+                    .Some(GpuResourceModelState {
+                        live: s.live,
+                        generation: s.generation,
+                        state: s.state,
+                        stale_attempts: s.stale_attempts,
+                        stale_accepted: s.stale_accepted + 1u64,
+                    })
+                } else {
+                    .Some(s)
+                }
+            },
+        }
+    }
+    fn check(m: Self, s: GpuResourceModelState, mut broken: Vec<verify.FailureId>) {
+        if s.stale_accepted != 0u64 {
+            broken.push(verify.FailureId.invariant("stale_handle", .Custom("stale handle op accepted")))
+        }
+        if s.generation > 8u64 {
+            broken.push(verify.FailureId.invariant("generation_bound", .Custom("generation exceeded model bound")))
+        }
+        if !s.live && !(s.state is .Undefined) {
+            broken.push(verify.FailureId.invariant("dead_slot_state", .Custom("destroyed resource changed state")))
+        }
+        if s.stale_attempts > 2u64 {
+            broken.push(verify.FailureId.invariant("stale_bound", .Custom("stale attempt bound exceeded")))
+        }
+    }
+}
+
+impl verify.Named<GpuResourceModelAct> for GpuResourceModel {
+    fn action_name(m: Self, a: GpuResourceModelAct) -> str {
+        match a {
+            .Create => "create",
+            .Destroy => "destroy",
+            .Transition { .. } => "transition",
+            .StaleTransition { .. } => "stale_transition",
+            .WriteAfterDestroy { .. } => "write_after_destroy",
+        }
+    }
+}
+
+test "model: stale resource handles are always rejected and transitions obey policy" {
+    let sp = verify.spec<GpuResourceModel, GpuResourceModelState, GpuResourceModelAct>(GpuResourceModel {})
+    let report = sp.try_explore(.{ name: "gpu_resource_handles", max_states: .Some(50_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+// ---------------------------------------------------------------------------
+// Model 2: swapchain lifecycle. In-flight frames never exceed max frames in flight across
+// acquire/submit/present/out-of-order fence ticks and reconfigure epochs; stale epoch
+// presents are always rejected; reconfigure clears in-flight frames and bumps the epoch.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash)
+priv struct GpuSwapchainModelState {
+    epoch: u64,
+    next_serial: u64,
+    acquired: u64,
+    submitted: u64,
+    presented: u64,
+    in_flight: u64,
+    stale_attempts: u64,
+    stale_accepted: u64,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum GpuSwapchainModelAct {
+    Acquire,
+    Submit,
+    Present,
+    CompleteFence,
+    Reconfigure,
+    StalePresent,
+}
+
+@derive(Copy)
+priv struct GpuSwapchainModel {}
+
+impl verify.Model<GpuSwapchainModelState, GpuSwapchainModelAct> for GpuSwapchainModel {
+    fn init(m: Self, mut out: Vec<GpuSwapchainModelState>) {
+        out.push(GpuSwapchainModelState {
+            epoch: 1u64,
+            next_serial: 1u64,
+            acquired: 0u64,
+            submitted: 0u64,
+            presented: 0u64,
+            in_flight: 0u64,
+            stale_attempts: 0u64,
+            stale_accepted: 0u64,
+        })
+    }
+    fn actions(m: Self, s: GpuSwapchainModelState, mut out: Vec<GpuSwapchainModelAct>) {
+        out.push(.Acquire)
+        out.push(.Submit)
+        out.push(.Present)
+        out.push(.CompleteFence)
+        if s.epoch < 3u64 {
+            out.push(.Reconfigure)
+        }
+        if s.stale_attempts < 2u64 {
+            out.push(.StalePresent)
+        }
+    }
+    fn step(m: Self, s: GpuSwapchainModelState, a: GpuSwapchainModelAct) -> Option<GpuSwapchainModelState> {
+        match a {
+            .Acquire => {
+                if s.in_flight >= GPU_DEFAULT_MAX_FRAMES_IN_FLIGHT || s.next_serial >= 6u64 {
+                    .Some(s)
+                } else {
+                    .Some(GpuSwapchainModelState {
+                        epoch: s.epoch,
+                        next_serial: s.next_serial + 1u64,
+                        acquired: s.acquired + 1u64,
+                        submitted: s.submitted,
+                        presented: s.presented,
+                        in_flight: s.in_flight + 1u64,
+                        stale_attempts: s.stale_attempts,
+                        stale_accepted: s.stale_accepted,
+                    })
+                }
+            },
+            .Submit => if s.acquired > 0u64 {
+                .Some(GpuSwapchainModelState {
+                    epoch: s.epoch,
+                    next_serial: s.next_serial,
+                    acquired: s.acquired - 1u64,
+                    submitted: s.submitted + 1u64,
+                    presented: s.presented,
+                    in_flight: s.in_flight,
+                    stale_attempts: s.stale_attempts,
+                    stale_accepted: s.stale_accepted,
+                })
+            } else { .Some(s) },
+            .Present => if s.submitted > 0u64 {
+                .Some(GpuSwapchainModelState {
+                    epoch: s.epoch,
+                    next_serial: s.next_serial,
+                    acquired: s.acquired,
+                    submitted: s.submitted - 1u64,
+                    presented: s.presented + 1u64,
+                    in_flight: s.in_flight,
+                    stale_attempts: s.stale_attempts,
+                    stale_accepted: s.stale_accepted,
+                })
+            } else { .Some(s) },
+            .CompleteFence => if s.presented > 0u64 {
+                .Some(GpuSwapchainModelState {
+                    epoch: s.epoch,
+                    next_serial: s.next_serial,
+                    acquired: s.acquired,
+                    submitted: s.submitted,
+                    presented: s.presented - 1u64,
+                    in_flight: s.in_flight - 1u64,
+                    stale_attempts: s.stale_attempts,
+                    stale_accepted: s.stale_accepted,
+                })
+            } else { .Some(s) },
+            .Reconfigure => if s.epoch < 3u64 {
+                .Some(GpuSwapchainModelState {
+                    epoch: s.epoch + 1u64,
+                    next_serial: s.next_serial,
+                    acquired: 0u64,
+                    submitted: 0u64,
+                    presented: 0u64,
+                    in_flight: 0u64,
+                    stale_attempts: s.stale_attempts,
+                    stale_accepted: s.stale_accepted,
+                })
+            } else { .Some(s) },
+            .StalePresent => {
+                let stale_epoch = if s.epoch > 1u64 { s.epoch - 1u64 } else { 0u64 }
+                let accepted = gpu_swapchain_epoch_matches(s.epoch, stale_epoch)
+                if accepted {
+                    .Some(GpuSwapchainModelState {
+                        epoch: s.epoch,
+                        next_serial: s.next_serial,
+                        acquired: s.acquired,
+                        submitted: s.submitted,
+                        presented: s.presented,
+                        in_flight: s.in_flight,
+                        stale_attempts: s.stale_attempts + 1u64,
+                        stale_accepted: s.stale_accepted + 1u64,
+                    })
+                } else {
+                    .Some(GpuSwapchainModelState {
+                        epoch: s.epoch,
+                        next_serial: s.next_serial,
+                        acquired: s.acquired,
+                        submitted: s.submitted,
+                        presented: s.presented,
+                        in_flight: s.in_flight,
+                        stale_attempts: s.stale_attempts + 1u64,
+                        stale_accepted: s.stale_accepted,
+                    })
+                }
+            },
+        }
+    }
+    fn check(m: Self, s: GpuSwapchainModelState, mut broken: Vec<verify.FailureId>) {
+        if s.in_flight > GPU_DEFAULT_MAX_FRAMES_IN_FLIGHT {
+            broken.push(verify.FailureId.invariant("in_flight_cap", .Custom("in-flight frames exceeded max")))
+        }
+        if s.acquired + s.submitted + s.presented != s.in_flight {
+            broken.push(verify.FailureId.invariant("stage_sum", .Custom("stage counts drifted from in-flight")))
+        }
+        if s.stale_accepted != 0u64 {
+            broken.push(verify.FailureId.invariant("stale_epoch", .Custom("stale epoch present accepted")))
+        }
+        if s.epoch < 1u64 || s.epoch > 3u64 {
+            broken.push(verify.FailureId.invariant("epoch_bound", .Custom("epoch outside model bounds")))
+        }
+        if s.stale_attempts > 2u64 {
+            broken.push(verify.FailureId.invariant("stale_bound", .Custom("stale attempt bound exceeded")))
+        }
+    }
+}
+
+impl verify.Named<GpuSwapchainModelAct> for GpuSwapchainModel {
+    fn action_name(m: Self, a: GpuSwapchainModelAct) -> str {
+        match a {
+            .Acquire => "acquire",
+            .Submit => "submit",
+            .Present => "present",
+            .CompleteFence => "complete_fence",
+            .Reconfigure => "reconfigure",
+            .StalePresent => "stale_present",
+        }
+    }
+}
+
+test "model: swapchain in-flight cap, out-of-order fences and epoch reconfiguration" {
+    let sp = verify.spec<GpuSwapchainModel, GpuSwapchainModelState, GpuSwapchainModelAct>(GpuSwapchainModel {})
+    let report = sp.try_explore(.{ name: "gpu_swapchain_lifecycle", max_states: .Some(50_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}

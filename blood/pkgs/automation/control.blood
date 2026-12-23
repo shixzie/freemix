@@ -1,0 +1,65 @@
+namespace freemix.automation
+
+/// Identity of one physical or logical control on a transport.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub enum ControlId {
+    MidiNote { channel: MidiChannel, note: u8 }
+    MidiCc { channel: MidiChannel, controller: u8 }
+    MidiCc14 { channel: MidiChannel, controller: u8 }
+    MidiPitchBend { channel: MidiChannel }
+    MidiChannelPressure { channel: MidiChannel }
+    MidiPolyPressure { channel: MidiChannel, note: u8 }
+    MidiProgram { channel: MidiChannel, program: u8 }
+    Osc { address: str }
+    Hid { usage_page: u16, usage: u16 }
+}
+
+/// A typed control value as decoded from a transport.
+@derive(Copy, Show)
+pub enum ControlValue {
+    Button { pressed: bool, velocity: u8 }
+    Absolute { raw: u16, max: u16 }
+    Integer { value: i32 }
+    Float { value: f32 }
+    Delta { steps: i32 }
+}
+
+/// One decoded control event before device association or mapping.
+@derive(Show)
+pub struct ControlEvent {
+    pub control: ControlId,
+    pub value: ControlValue,
+}
+
+pub fn ControlEvent.new(control: ControlId, value: ControlValue) -> ControlEvent {
+    ControlEvent { control: control.clone(), value }
+}
+
+pub fn ControlValue.same(a: ControlValue, b: ControlValue) -> bool {
+    match a {
+        .Button { pressed, velocity } => match b {
+            .Button { pressed: p2, velocity: v2 } => pressed == p2 && velocity == v2
+            _ => false,
+        }
+        .Absolute { raw, max } => match b {
+            .Absolute { raw: r2, max: m2 } => raw == r2 && max == m2
+            _ => false,
+        }
+        .Integer { value } => match b {
+            .Integer { value: v2 } => value == v2
+            _ => false,
+        }
+        .Float { value } => match b {
+            .Float { value: v2 } => value == v2
+            _ => false,
+        }
+        .Delta { steps } => match b {
+            .Delta { steps: s2 } => steps == s2
+            _ => false,
+        }
+    }
+}
+
+pub fn ControlEvent.same(a: ControlEvent, b: ControlEvent) -> bool {
+    a.control == b.control && ControlValue.same(a.value, b.value)
+}

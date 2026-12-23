@@ -1,0 +1,557 @@
+namespace freemix.social
+
+// Role-gated moderation desk, title mapping, and strict document tests.
+
+test "desk roles gate commands and audit allowed denied and failed attempts" {
+    let social = aggregator(10)
+    let desk = ModerationDesk.new(social, DeskConfig.default(), oid("alice"))?
+    assert desk.config().audit_capacity == 1_024
+    assert desk.role(oid("alice")) == .Some(.Admin)
+    assert desk.role(oid("bob")) is .None
+    assert desk.operators().len() == 1
+    desk.execute(oid("alice"), DeskCommand.SetRole { operator: oid("bob"), role: .Moderator }, ts(10))?
+    desk.execute(oid("alice"), DeskCommand.SetRole { operator: oid("carol"), role: .Producer }, ts(11))?
+    desk.execute(oid("alice"), DeskCommand.SetRole { operator: oid("dave"), role: .Viewer }, ts(12))?
+    assert desk.role(oid("bob")) == .Some(.Moderator)
+    assert desk.role(oid("carol")) == .Some(.Producer)
+    assert desk.role(oid("dave")) == .Some(.Viewer)
+
+    let message = incoming("fake", "channel", "one", "a", "first", 20)
+    let key = message.key()
+    desk.ingest(message, ts(20))?
+    desk.execute(oid("bob"), DeskCommand.Approve(key.clone()), ts(21))?
+    match desk.social().message(key.clone()) {
+        .Some(stored) => assert stored.moderation == ModerationState.Approved
+        .None => assert false
+    }
+    desk.execute(oid("bob"), DeskCommand.Hide(key.clone()), ts(22))?
+    assert desk.is_hidden(key.clone())
+    desk.execute(oid("bob"), DeskCommand.Unhide(key.clone()), ts(23))?
+    assert !desk.is_hidden(key.clone())
+
+    let denied: Result<(), DeskError> = try desk.execute(oid("bob"), DeskCommand.Feature(key.clone()), ts(24))
+    match denied {
+        .Err(.PermissionDenied { operator, role, required }) => {
+            assert operator == oid("bob")
+            assert role == .Moderator
+            assert required == .Producer
+        }
+        _ => assert false
+    }
+    let viewer_denied: Result<(), DeskError> = try desk.execute(oid("dave"), DeskCommand.Approve(key.clone()), ts(25))
+    match viewer_denied {
+        .Err(.PermissionDenied { role, required, .. }) => {
+            assert role == .Viewer
+            assert required == .Moderator
+        }
+        _ => assert false
+    }
+    let unknown: Result<(), DeskError> = try desk.execute(oid("mallory"), DeskCommand.ClearOnAir, ts(26))
+    match unknown {
+        .Err(.UnknownOperator(id)) => assert id == oid("mallory")
+        _ => assert false
+    }
+    desk.execute(oid("carol"), DeskCommand.Feature(key.clone()), ts(27))?
+    match desk.on_air() {
+        .Some(on_air) => {
+            assert on_air.key == key
+            assert on_air.since == ts(27)
+            assert on_air.source == .Manual
+        }
+        .None => assert false
+    }
+    desk.execute(oid("carol"), DeskCommand.ClearOnAir, ts(28))?
+    assert desk.on_air() is .None
+    assert desk.on_air_generation() == 2
+
+    let audit = desk.audit()
+    let applied_count = 8
+    assert audit.len() == applied_count + 3
+    assert audit[0].sequence == 1
+    assert audit[0].actor == Actor.Operator(oid("alice"))
+    assert audit[0].action == AuditAction.Command(DeskCommand.SetRole { operator: oid("bob"), role: .Moderator })
+    assert audit[0].result == .Applied
+    let denied_entry = audit[audit.len() - 5]
+    assert denied_entry.result is .Denied(DeskError.PermissionDenied { .. })
+    let viewer_entry = audit[audit.len() - 4]
+    assert viewer_entry.result is .Denied(DeskError.PermissionDenied { .. })
+    let unknown_entry = audit[audit.len() - 3]
+    assert unknown_entry.result == .Denied(DeskError.UnknownOperator(oid("mallory")))
+
+    let missing_failed: Result<(), DeskError> = try desk.execute(oid("bob"), DeskCommand.Approve(mkey("fake", "channel", "missing")), ts(29))
+    match missing_failed {
+        .Err(.Social(.MessageNotFound(_))) => {}
+        _ => assert false
+    }
+    let last_entry = desk.audit()[desk.audit().len() - 1]
+    assert last_entry.result is .Failed(DeskError.Social(SocialError.MessageNotFound(_)))
+}
+
+test "desk hide feature and rotation transitions refuse invalid states" {
+    let desk = ModerationDesk.new(aggregator(10), DeskConfig.default(), oid("admin"))?
+    let m1 = incoming("fake", "channel", "m1", "a", "one", 1)
+    let m2 = incoming("fake", "channel", "m2", "b", "two", 2)
+    let m3 = incoming("fake", "channel", "m3", "c", "three", 3)
+    let m4 = incoming("fake", "channel", "m4", "d", "four", 4)
+    let k1 = m1.key()
+    let k2 = m2.key()
+    let k3 = m3.key()
+    let k4 = m4.key()
+    desk.ingest(m1, ts(5))?
+    desk.ingest(m2, ts(6))?
+    desk.ingest(m3, ts(7))?
+    desk.ingest(m4, ts(8))?
+    desk.execute(oid("admin"), DeskCommand.Approve(k1.clone()), ts(10))?
+    desk.execute(oid("admin"), DeskCommand.Approve(k2.clone()), ts(11))?
+    desk.execute(oid("admin"), DeskCommand.Approve(k3.clone()), ts(12))?
+
+    let pending_feature: Result<(), DeskError> = try desk.execute(oid("admin"), DeskCommand.Feature(k4.clone()), ts(13))
+    match pending_feature {
+        .Err(.NotApproved(key)) => assert key == k4
+        _ => assert false
+    }
+    let pending_hide: Result<(), DeskError> = try desk.execute(oid("admin"), DeskCommand.Hide(k4.clone()), ts(14))
+    match pending_hide {
+        .Err(.NotApproved(key)) => assert key == k4
+        _ => assert false
+    }
+    desk.execute(oid("admin"), DeskCommand.Feature(k1.clone()), ts(15))?
+    assert desk.on_air_generation() == 1
+    desk.execute(oid("admin"), DeskCommand.Feature(k1.clone()), ts(16))?
+    assert desk.on_air_generation() == 1
+    desk.execute(oid("admin"), DeskCommand.Feature(k2.clone()), ts(17))?
+    assert desk.on_air_generation() == 2
+
+    desk.execute(oid("admin"), DeskCommand.AddToRotation(k1.clone()), ts(18))?
+    desk.execute(oid("admin"), DeskCommand.AddToRotation(k2.clone()), ts(19))?
+    let duplicate_rotation: Result<(), DeskError> = try desk.execute(oid("admin"), DeskCommand.AddToRotation(k1.clone()), ts(20))
+    match duplicate_rotation {
+        .Err(.AlreadyInRotation(key)) => assert key == k1
+        _ => assert false
+    }
+    let not_in_rotation: Result<(), DeskError> = try desk.execute(oid("admin"), DeskCommand.RemoveFromRotation(k3.clone()), ts(21))
+    match not_in_rotation {
+        .Err(.NotInRotation(key)) => assert key == k3
+        _ => assert false
+    }
+    desk.execute(oid("admin"), DeskCommand.RemoveFromRotation(k1.clone()), ts(22))?
+    assert desk.rotation() == [k2.clone()]
+
+    desk.execute(oid("admin"), DeskCommand.Hide(k1.clone()), ts(23))?
+    assert desk.is_hidden(k1.clone())
+    assert desk.hidden().len() == 1
+    let hidden_feature: Result<(), DeskError> = try desk.execute(oid("admin"), DeskCommand.Feature(k1.clone()), ts(24))
+    match hidden_feature {
+        .Err(.Hidden(key)) => assert key == k1
+        _ => assert false
+    }
+    let hidden_again: Result<(), DeskError> = try desk.execute(oid("admin"), DeskCommand.Hide(k1.clone()), ts(25))
+    match hidden_again {
+        .Err(.Hidden(key)) => assert key == k1
+        _ => assert false
+    }
+    let hide_rotation: Result<(), DeskError> = try desk.execute(oid("admin"), DeskCommand.AddToRotation(k1.clone()), ts(26))
+    match hide_rotation {
+        .Err(.Hidden(key)) => assert key == k1
+        _ => assert false
+    }
+    desk.execute(oid("admin"), DeskCommand.Unhide(k1.clone()), ts(27))?
+    let unhide_again: Result<(), DeskError> = try desk.execute(oid("admin"), DeskCommand.Unhide(k1.clone()), ts(28))
+    match unhide_again {
+        .Err(.NotHidden(key)) => assert key == k1
+        _ => assert false
+    }
+    desk.execute(oid("admin"), DeskCommand.AddToRotation(k1.clone()), ts(29))?
+    assert desk.rotation() == [k2.clone(), k1.clone()]
+
+    desk.execute(oid("admin"), DeskCommand.Feature(k1.clone()), ts(30))?
+    assert desk.on_air_generation() == 3
+    desk.execute(oid("admin"), DeskCommand.Hide(k1.clone()), ts(31))?
+    assert desk.on_air() is .None
+    assert desk.on_air_generation() == 4
+    assert desk.rotation() == [k2.clone()]
+}
+
+test "desk rotation ticks respect dwell and manual on-air pinning" {
+    let desk = ModerationDesk.new(aggregator(10), DeskConfig.default(), oid("admin"))?
+    let m1 = incoming("fake", "channel", "m1", "a", "one", 1)
+    let m2 = incoming("fake", "channel", "m2", "b", "two", 2)
+    let k1 = m1.key()
+    let k2 = m2.key()
+    desk.ingest(m1, ts(5))?
+    desk.ingest(m2, ts(6))?
+    desk.execute(oid("admin"), DeskCommand.Approve(k1.clone()), ts(10))?
+    desk.execute(oid("admin"), DeskCommand.Approve(k2.clone()), ts(11))?
+    assert desk.tick(ts(12))? is .None
+    desk.execute(oid("admin"), DeskCommand.AddToRotation(k1.clone()), ts(13))?
+    desk.execute(oid("admin"), DeskCommand.AddToRotation(k2.clone()), ts(14))?
+    assert desk.rotation() == [k1.clone(), k2.clone()]
+
+    match desk.tick(ts(100))? {
+        .Some(key) => assert key == k1
+        .None => assert false
+    }
+    assert desk.on_air_generation() == 1
+    match desk.on_air() {
+        .Some(on_air) => {
+            assert on_air.key == k1
+            assert on_air.since == ts(100)
+            assert on_air.source == .Rotation
+        }
+        .None => assert false
+    }
+    assert desk.tick(ts(8_099))? is .None
+    match desk.tick(ts(8_100))? {
+        .Some(key) => assert key == k2
+        .None => assert false
+    }
+    assert desk.on_air_generation() == 2
+    match desk.tick(ts(16_100))? {
+        .Some(key) => assert key == k1
+        .None => assert false
+    }
+    desk.execute(oid("admin"), DeskCommand.Feature(k2.clone()), ts(16_101))?
+    assert desk.on_air_generation() == 4
+    assert desk.tick(ts(50_000))? is .None
+    match desk.on_air() {
+        .Some(on_air) => {
+            assert on_air.key == k2
+            assert on_air.source == .Manual
+        }
+        .None => assert false
+    }
+    desk.execute(oid("admin"), DeskCommand.ClearOnAir, ts(50_001))?
+    match desk.tick(ts(50_002))? {
+        .Some(_) => {}
+        .None => assert false
+    }
+    let audit = desk.audit()
+    let advanced: u64 = 0
+    for entry in audit {
+        match entry.action {
+            .RotationAdvanced(_) => if entry.actor == Actor.System { advanced += 1 }
+            _ => {}
+        }
+    }
+    assert advanced == 4
+}
+
+test "desk limits rotation operators and protects the last admin" {
+    let config = DeskConfig { audit_capacity: 64, rotation_capacity: 2, max_operators: 2, rotation_dwell: 4_000 }
+    let desk = ModerationDesk.new(aggregator(10), config, oid("alice"))?
+    desk.execute(oid("alice"), DeskCommand.SetRole { operator: oid("bob"), role: .Moderator }, ts(1))?
+    let limit: Result<(), DeskError> = try desk.execute(oid("alice"),
+        DeskCommand.SetRole { operator: oid("carol"), role: .Producer }, ts(2))
+    match limit {
+        .Err(.OperatorLimit { capacity }) => assert capacity == 2
+        _ => assert false
+    }
+    desk.execute(oid("alice"), DeskCommand.RemoveOperator(oid("bob")), ts(3))?
+    desk.execute(oid("alice"), DeskCommand.SetRole { operator: oid("carol"), role: .Producer }, ts(4))?
+
+    let last_admin: Result<(), DeskError> = try desk.execute(oid("alice"), DeskCommand.RemoveOperator(oid("alice")), ts(5))
+    match last_admin {
+        .Err(.LastAdmin(id)) => assert id == oid("alice")
+        _ => assert false
+    }
+    let demote: Result<(), DeskError> = try desk.execute(oid("alice"),
+        DeskCommand.SetRole { operator: oid("alice"), role: .Viewer }, ts(6))
+    match demote {
+        .Err(.LastAdmin(id)) => assert id == oid("alice")
+        _ => assert false
+    }
+    desk.execute(oid("alice"), DeskCommand.RemoveOperator(oid("carol")), ts(7))?
+    desk.execute(oid("alice"), DeskCommand.SetRole { operator: oid("bob"), role: .Admin }, ts(8))?
+    desk.execute(oid("alice"), DeskCommand.RemoveOperator(oid("alice")), ts(9))?
+    assert desk.role(oid("bob")) == .Some(.Admin)
+    assert desk.role(oid("alice")) is .None
+    let unknown_remove: Result<(), DeskError> = try desk.execute(oid("bob"), DeskCommand.RemoveOperator(oid("alice")), ts(10))
+    match unknown_remove {
+        .Err(.UnknownOperator(id)) => assert id == oid("alice")
+        _ => assert false
+    }
+
+    let m1 = incoming("fake", "channel", "m1", "a", "one", 1)
+    let m2 = incoming("fake", "channel", "m2", "b", "two", 2)
+    let m3 = incoming("fake", "channel", "m3", "c", "three", 3)
+    let k1 = m1.key()
+    let k2 = m2.key()
+    let k3 = m3.key()
+    desk.ingest(m1, ts(11))?
+    desk.ingest(m2, ts(12))?
+    desk.ingest(m3, ts(13))?
+    desk.execute(oid("bob"), DeskCommand.Approve(k1.clone()), ts(14))?
+    desk.execute(oid("bob"), DeskCommand.Approve(k2.clone()), ts(15))?
+    desk.execute(oid("bob"), DeskCommand.Approve(k3.clone()), ts(16))?
+    desk.execute(oid("bob"), DeskCommand.AddToRotation(k1.clone()), ts(17))?
+    desk.execute(oid("bob"), DeskCommand.AddToRotation(k2.clone()), ts(18))?
+    let full: Result<(), DeskError> = try desk.execute(oid("bob"), DeskCommand.AddToRotation(k3.clone()), ts(19))
+    match full {
+        .Err(.RotationFull { capacity }) => assert capacity == 2
+        _ => assert false
+    }
+    desk.execute(oid("bob"), DeskCommand.RemoveFromRotation(k1.clone()), ts(20))?
+    desk.execute(oid("bob"), DeskCommand.AddToRotation(k3.clone()), ts(21))?
+    assert desk.rotation().len() == 2
+}
+
+test "desk clock regression is refused before auditing and expire due works" {
+    let social = aggregator(5)
+    let desk = ModerationDesk.new(social, DeskConfig.default(), oid("alice"))?
+    desk.execute(oid("alice"), DeskCommand.ClearOnAir, ts(100))?
+    assert desk.audit().len() == 1
+    let regressed: Result<(), DeskError> = try desk.execute(oid("alice"), DeskCommand.ClearOnAir, ts(99))
+    match regressed {
+        .Err(.ClockRegression { last, now }) => {
+            assert last == ts(100)
+            assert now == ts(99)
+        }
+        _ => assert false
+    }
+    assert desk.audit().len() == 1
+    let tick_regressed: Result<Option<MessageKey>, DeskError> = try desk.tick(ts(98))
+    assert tick_regressed.is_err()
+    let mut_message = incoming("fake", "channel", "m1", "a", "temp", 1)
+    mut_message.expires_at = .Some(ts(200))
+    let key = mut_message.key()
+    desk.ingest(mut_message, ts(101))?
+    assert desk.expire_due(ts(150))? == 0
+    assert desk.expire_due(ts(200))? == 1
+    match desk.social().message(key) {
+        .Some(message) => assert message.moderation == ModerationState.Expired
+        .None => assert false
+    }
+    let ingest_regressed: Result<IngestOutcome, DeskError> = try desk.ingest(
+        incoming("fake", "channel", "m2", "b", "late", 2), ts(199))
+    assert ingest_regressed.is_err()
+}
+
+test "desk audit evicts oldest entries and keeps sequences monotonic" {
+    let config = DeskConfig { audit_capacity: 2, rotation_capacity: 8, max_operators: 8, rotation_dwell: 1_000 }
+    let desk = ModerationDesk.new(aggregator(4), config, oid("alice"))?
+    desk.execute(oid("alice"), DeskCommand.ClearOnAir, ts(1))?
+    desk.execute(oid("alice"), DeskCommand.SetRole { operator: oid("bob"), role: .Moderator }, ts(2))?
+    desk.execute(oid("alice"), DeskCommand.RemoveOperator(oid("bob")), ts(3))?
+    let audit = desk.audit()
+    assert audit.len() == 2
+    assert audit[0].sequence == 2
+    assert audit[1].sequence == 3
+    assert desk.evicted_audit_entries() == 1
+    let after = desk.audit_after(2)
+    assert after.len() == 1
+    assert after[0].sequence == 3
+    assert desk.audit_after(3).len() == 0
+    let evicted_doc = ModerationDesk.from_document(desk.to_document(), SocialAggregator.empty())?
+    assert evicted_doc.to_document() == desk.to_document()
+    assert evicted_doc.evicted_audit_entries() == 1
+}
+
+test "desk config refuses zero capacities" {
+    let social = aggregator(4)
+    let base = DeskConfig.default()
+    let bad_audit: Result<ModerationDesk, DeskConfigError> = try ModerationDesk.new(social.clone(), DeskConfig { audit_capacity: 0, ..base }, oid("a"))
+    assert bad_audit.is_err()
+    let bad_rotation: Result<ModerationDesk, DeskConfigError> = try ModerationDesk.new(social.clone(), DeskConfig { rotation_capacity: 0, ..base }, oid("a"))
+    assert bad_rotation.is_err()
+    let bad_operators: Result<ModerationDesk, DeskConfigError> = try ModerationDesk.new(social, DeskConfig { max_operators: 0, ..base }, oid("a"))
+    assert bad_operators.is_err()
+}
+
+test "desk typed title mapping truncates and syncs a title scene" {
+    let desk = ModerationDesk.new(aggregator(5), DeskConfig.default(), oid("admin"))?
+    let message = incoming("fake", "channel", "m1", "alice", "Launch update", 7)
+    let key = message.key()
+    desk.ingest(message, ts(10))?
+    desk.execute(oid("admin"), DeskCommand.Approve(key.clone()), ts(11))?
+
+    let mapping = TypedTitleMapping.new()
+    mapping.bindings.push(TypedTitleBinding { field: "headline", source: .Body, max_chars: .Some(5) })
+    mapping.bindings.push(TypedTitleBinding { field: "name", source: .AuthorName, max_chars: .None })
+    mapping.bindings.push(TypedTitleBinding { field: "when", source: .CreatedAt, max_chars: .None })
+    mapping.bindings.push(TypedTitleBinding { field: "handle", source: .AuthorHandle, max_chars: .None })
+
+    let cleared = desk.on_air_fields(mapping.clone())?
+    assert cleared.len() == 4
+    assert cleared[0] == ("headline", TitleFieldValue.Text(""))
+    assert cleared[2] == ("when", TitleFieldValue.Number(0))
+
+    let scene = TitleScene.new()
+    assert scene.revision() == 0
+    let revision1 = desk.apply_on_air_to_scene(mapping.clone(), mut scene)?
+    assert revision1 == 1
+    assert scene.revision() == 1
+    assert scene.field("headline") == .Some(TitleFieldValue.Text(""))
+    assert scene.field("when") == .Some(TitleFieldValue.Number(0))
+
+    desk.execute(oid("admin"), DeskCommand.Feature(key.clone()), ts(12))?
+    let values = desk.on_air_fields(mapping.clone())?
+    assert values[0] == ("headline", TitleFieldValue.Text("Launc"))
+    assert values[1] == ("name", TitleFieldValue.Text("Author alice"))
+    assert values[2] == ("when", TitleFieldValue.Number(7))
+    let revision2 = desk.apply_on_air_to_scene(mapping.clone(), mut scene)?
+    assert revision2 == 2
+    assert scene.field("headline") == .Some(TitleFieldValue.Text("Launc"))
+    assert scene.field("when") == .Some(TitleFieldValue.Number(7))
+
+    let updates = values.clone()
+    let stale: Result<u64, TitleUpdateError> = try scene.update_fields(999, updates)
+    match stale {
+        .Err(.RevisionMismatch { expected, actual }) => {
+            assert expected == 999
+            assert actual == 2
+        }
+        _ => assert false
+    }
+    assert scene.revision() == 2
+
+    let huge = incoming("fake", "channel", "m2", "bob", "huge", 9_223_372_036_854_775_808)
+    let huge_key = huge.key()
+    desk.ingest(huge, ts(13))?
+    desk.execute(oid("admin"), DeskCommand.Approve(huge_key.clone()), ts(14))?
+    desk.execute(oid("admin"), DeskCommand.Feature(huge_key), ts(15))?
+    let overflow: Result<Vec<(str, TitleFieldValue)>, TitleMappingError> = try desk.on_air_fields(mapping.clone())
+    match overflow {
+        .Err(.TimestampOutOfRange { field, value }) => {
+            assert field == "when"
+            assert value == ts(9_223_372_036_854_775_808)
+        }
+        _ => assert false
+    }
+    let sync: Result<u64, TitleSyncError> = try desk.apply_on_air_to_scene(mapping, mut scene)
+    assert sync.is_err()
+    assert scene.revision() == 2
+}
+
+test "desk document parses and re-encodes the canonical compatibility document" {
+    let document = "freemix-social-desk 4\nconfig 512 16 4 4000\noperator 616c696365 admin\noperator 626f62 moderator\nsequence 12\nrotation-cursor 1\nevicted 3\nlast 9000\nhidden 70726f76 61636374 6d31\nrotation 70726f76 61636374 6d32\nrotation 70726f76 61636374 6d33\non-air 70726f76 61636374 6d32 8000 rotation 5\naudit 6 7000 operator 616c696365 command feature 70726f76 61636374 6d32 applied\naudit 7 8000 system rotation-advanced 70726f76 61636374 6d32 applied\naudit 8 8500 operator 626f62 command approve 70726f76 61636374 6d34 denied permission-denied 626f62 moderator producer\naudit 9 8700 operator 616c696365 command hide 70726f76 61636374 6d33 failed hidden 70726f76 61636374 6d33\naudit 10 8900 operator 616c696365 command unblock 70726f76 61636374 617574686f72 failed author-not-blocked\naudit 11 9000 operator 616c696365 command reject 70726f76 61636374 6d34 7370616d applied\nmessage 70726f76 61636374 6d31 616c696365 416c696365 none 68656c6c6f 1000 2000 none approved 0\nmessage 70726f76 61636374 6d32 626f62 426f62 40626f62 74776f 1500 2500 none approved 0\nmessage 70726f76 61636374 6d33 6361726f6c 4361726f6c none 7468726565 1600 2600 12000 approved 0\nmessage 70726f76 61636374 6d34 64617665 44617665 none 666f7572 1700 2700 none rejected 7370616d 1 profanity 7370616d\nblocked-author 70726f76 61636374 626f62\n"
+    let desk = ModerationDesk.from_document(document, aggregator(8))?
+    assert desk.config().audit_capacity == 512
+    assert desk.config().rotation_capacity == 16
+    assert desk.config().max_operators == 4
+    assert desk.config().rotation_dwell == 4_000
+    assert desk.role(oid("alice")) == .Some(.Admin)
+    assert desk.role(oid("bob")) == .Some(.Moderator)
+    assert desk.social().message_count() == 4
+    assert desk.social().pending_len() == 0
+    assert desk.social().blocked_author_count() == 1
+    match desk.social().message(mkey("prov", "acct", "m2")) {
+        .Some(message) => {
+            assert message.author_handle == .Some("@bob")
+            assert message.moderation == ModerationState.Approved
+        }
+        .None => assert false
+    }
+    match desk.social().message(mkey("prov", "acct", "m4")) {
+        .Some(message) => {
+            assert message.moderation == ModerationState.Rejected { reason: "spam" }
+            assert message.flags.len() == 1
+            assert message.flags[0] == ModerationFlag.Profanity("spam")
+        }
+        .None => assert false
+    }
+    assert desk.is_hidden(mkey("prov", "acct", "m1"))
+    assert desk.rotation() == [mkey("prov", "acct", "m2"), mkey("prov", "acct", "m3")]
+    match desk.on_air() {
+        .Some(on_air) => {
+            assert on_air.key == mkey("prov", "acct", "m2")
+            assert on_air.since == ts(8000)
+            assert on_air.source == .Rotation
+        }
+        .None => assert false
+    }
+    assert desk.on_air_generation() == 5
+    assert desk.evicted_audit_entries() == 3
+    let audit = desk.audit()
+    assert audit.len() == 6
+    assert audit[0].sequence == 6
+    assert audit[0].at == ts(7000)
+    assert audit[0].actor == Actor.Operator(oid("alice"))
+    assert audit[0].action == AuditAction.Command(DeskCommand.Feature(mkey("prov", "acct", "m2")))
+    assert audit[0].result == .Applied
+    assert audit[1].actor == Actor.System
+    assert audit[1].action == AuditAction.RotationAdvanced(mkey("prov", "acct", "m2"))
+    assert audit[2].result == AuditResult.Denied(DeskError.PermissionDenied {
+        operator: oid("bob"), role: .Moderator, required: .Producer,
+    })
+    assert audit[3].result == AuditResult.Failed(DeskError.Hidden(mkey("prov", "acct", "m3")))
+    assert audit[4].result == AuditResult.Failed(DeskError.AuthorNotBlocked)
+    assert audit[5].action == AuditAction.Command(DeskCommand.Reject {
+        key: mkey("prov", "acct", "m4"), reason: "spam",
+    })
+    assert desk.to_document() == document
+}
+
+test "desk document round trips empty state and refuses malformed documents" {
+    let empty_document = "freemix-social-desk 4\nconfig 512 16 4 4000\noperator 616c696365 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n"
+    let desk = ModerationDesk.from_document(empty_document, aggregator(8))?
+    assert !desk.is_hidden(mkey("prov", "acct", "m1"))
+    assert desk.rotation().len() == 0
+    assert desk.on_air() is .None
+    assert desk.on_air_generation() == 0
+    assert desk.audit().len() == 0
+    assert desk.to_document() == empty_document
+
+    let base = "freemix-social-desk 4\nconfig 512 16 4 4000\noperator 616c696365 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 9000\n"
+    let rotation_doc = "freemix-social-desk 4\nconfig 512 1 4 4000\noperator 616c696365 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 9000\nrotation 70726f76 61636374 6d32\n"
+    let auditable = "freemix-social-desk 4\nconfig 512 16 4 4000\noperator 616c696365 admin\nsequence 3\nrotation-cursor 0\nevicted 0\nlast 9000\n"
+    let bad_documents: Vec<str> = Vec.new()
+    bad_documents.push("".clone())
+    bad_documents.push("freemix-social-desk 4\n".clone())
+    bad_documents.push("freemix-social-desk 2\nconfig 1 1 1 1\noperator 61 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
+    bad_documents.push("freemix-social-desk 4\nconfig 0 16 4 4000\noperator 616c696365 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
+    bad_documents.push("freemix-social-desk 4\nconfig 512 16 4 0\noperator 616c696365 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
+    bad_documents.push("freemix-social-desk 4\nconfig 512 16 4 4000\noperator 616c696365 viewer\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
+    bad_documents.push("freemix-social-desk 4\nconfig 512 16 4 4000\noperator 616c696365 admin\noperator 616c696365 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
+    bad_documents.push("freemix-social-desk 4\nconfig 512 16 4 4000\noperator 62 admin\noperator 61 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
+    bad_documents.push(base.replace("sequence 1", "sequence 0"))
+    bad_documents.push(base.replace("rotation-cursor 0", "rotation-cursor 1"))
+    bad_documents.push(base.replace("last 9000", "last nine"))
+    bad_documents.push(base.replace("evicted 0", "evicted"))
+    bad_documents.push(base.replace("sequence 1\n", ""))
+    bad_documents.push("${base}operator 616c696365 admin\n".clone())
+    bad_documents.push("${base}hidden 70726f76 61636374 6d32\nhidden 70726f76 61636374 6d32\n".clone())
+    bad_documents.push("${base}hidden 70726f76 61636374 6d33\nhidden 70726f76 61636374 6d32\n".clone())
+    bad_documents.push("${base}hidden 70726f76 61636374 zz\n".clone())
+    bad_documents.push("${base}hidden 70726f76 61636374 6d32\nrotation 70726f76 61636374 6d32\n".clone())
+    bad_documents.push(rotation_doc.replace("rotation 70726f76 61636374 6d32", "rotation 70726f76 61636374 6d32\nrotation 70726f76 61636374 6d32"))
+    bad_documents.push(format_doc("${rotation_doc}rotation 70726f76 61636374 6d33\n"))
+    bad_documents.push("${rotation_doc}rotation-cursor 1\n".clone())
+    bad_documents.push("${base}on-air 70726f76 61636374 6d32 8000 rotation 0\n".clone())
+    bad_documents.push("${base}on-air 70726f76 61636374 6d32 9001 manual 1\n".clone())
+    bad_documents.push("${base}on-air 70726f76 61636374 6d32 8000 remote 1\n".clone())
+    bad_documents.push("${rotation_doc}on-air 70726f76 61636374 6d33 8000 rotation 1\n".clone())
+    bad_documents.push("${auditable}audit 0 1000 system rotation-advanced 70726f76 61636374 6d32 applied\n".clone())
+    bad_documents.push("${auditable}audit 3 1000 system rotation-advanced 70726f76 61636374 6d32 applied\n".clone())
+    bad_documents.push("${auditable}audit 1 1000 system rotation-advanced 70726f76 61636374 6d32 unknown\n".clone())
+    bad_documents.push("${auditable}audit 1 1000 operator 616c696365 command approve 70726f76 61636374 6d32\n".clone())
+    bad_documents.push("${auditable}audit 1 1000 operator 616c696365 command approve 70726f76 61636374 6d32 applied extra\n".clone())
+    bad_documents.push("${auditable}audit 1 1000 operator 616c696365 command set-role 616c696365 superuser applied\n".clone())
+    bad_documents.push("freemix-social-desk 4\nconfig 512 16 4 4000\noperator 61 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\nextra\n".clone())
+    bad_documents.push("freemix-social-desk 4\nconfig 512 16 4 4000 \noperator 61 admin\nsequence 1\nrotation-cursor 0\nevicted 0\nlast 0\n".clone())
+    for bad in bad_documents {
+        let parsed: Result<ModerationDesk, DeskDocumentError> = try ModerationDesk.from_document(bad.clone(), aggregator(8))
+        assert parsed.is_err()
+    }
+}
+
+priv fn format_doc(document: str) -> str {
+    document.clone()
+}
+
+test "desk audit documents carry every command and error round trip" {
+    let desk = ModerationDesk.new(aggregator(4), DeskConfig.default(), oid("alice"))?
+    desk.execute(oid("alice"), DeskCommand.ClearOnAir, ts(10))?
+    desk.execute(oid("alice"), DeskCommand.SetRole { operator: oid("bob"), role: .Moderator }, ts(20))?
+    let denied: Result<(), DeskError> = try desk.execute(oid("bob"), DeskCommand.RemoveOperator(oid("alice")), ts(30))
+    assert denied.is_err()
+    let document = desk.to_document()
+    let restored = ModerationDesk.from_document(document.clone(), SocialAggregator.empty())?
+    assert restored.to_document() == document
+    let audit = restored.audit()
+    assert audit.len() == 3
+    assert audit[0].result == .Applied
+    assert audit[1].action == AuditAction.Command(DeskCommand.SetRole { operator: oid("bob"), role: .Moderator })
+    assert audit[2].result == AuditResult.Denied(DeskError.PermissionDenied {
+        operator: oid("bob"), role: .Moderator, required: .Admin,
+    })
+}

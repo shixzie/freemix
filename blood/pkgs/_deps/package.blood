@@ -1,0 +1,24 @@
+Package {
+    name: "freemix.deps"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "color", source: .Blood }
+        Dep { name: "image", source: .Blood, allow_ffi: true }
+        Dep { name: "audio", source: .Blood, caps: [.Fs] }
+        Dep { name: "gpu", source: .Blood }
+        Dep { name: "timeline", source: .Blood }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "math", source: .Blood }
+        Dep { name: "rational", source: .Blood }
+        Dep { name: "graph", source: .Blood }
+        Dep { name: "cache", source: .Blood }
+        Dep { name: "pool", source: .Blood }
+        Dep { name: "ratelimit", source: .Blood }
+        Dep { name: "metrics", source: .Blood }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "toml", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

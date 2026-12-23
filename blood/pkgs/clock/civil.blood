@@ -1,0 +1,233 @@
+/// Proleptic Gregorian UTC instants, local civil time, and wall-clock readings.
+namespace freemix.clock
+
+pub const SECONDS_PER_DAY: i64 = 86_400
+priv const NANOS_PER_SECOND: i64 = 1_000_000_000
+
+/// 0001-01-01T00:00:00Z.
+pub const MIN_UNIX_SECONDS: i64 = -62_135_596_800
+/// 9999-12-31T23:59:59Z.
+pub const MAX_UNIX_SECONDS: i64 = 253_402_300_799
+
+@derive(Copy, Eq, Show)
+pub enum CivilError {
+    OutOfRange
+    InvalidNanos
+}
+
+/// A UTC instant on the proleptic Gregorian calendar without leap seconds, restricted
+/// to years 0001 through 9999.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct UtcInstant {
+    priv seconds: i64
+    priv nanos: u32
+}
+
+pub const UtcInstant.UNIX_EPOCH: UtcInstant = UtcInstant { seconds: 0, nanos: 0 }
+
+pub fn UtcInstant.new(unix_seconds: i64, nanos: u32) -> UtcInstant fails { CivilError } {
+    if nanos >= 1_000_000_000u32 {
+        fail CivilError.InvalidNanos
+    }
+    if unix_seconds < MIN_UNIX_SECONDS || unix_seconds > MAX_UNIX_SECONDS {
+        fail CivilError.OutOfRange
+    }
+    UtcInstant { seconds: unix_seconds, nanos }
+}
+
+pub fn UtcInstant.from_unix_seconds(unix_seconds: i64) -> UtcInstant fails { CivilError } {
+    UtcInstant.new(unix_seconds, 0u32)?
+}
+
+/// Creates an instant from signed Unix nanoseconds; negative values floor.
+pub fn UtcInstant.from_unix_nanos(unix_nanos: std.bigint.BigInt) -> UtcInstant fails { CivilError } {
+    let den = bi_i64(NANOS_PER_SECOND)
+    let q = try { unix_nanos.div(den)? } catch { std.DivByZero {} => fail CivilError.OutOfRange }
+    let r = try { unix_nanos.rem(den)? } catch { std.DivByZero {} => fail CivilError.OutOfRange }
+    let seconds_big = if r.is_neg() { q.sub(bi_one()) } else { q.clone() }
+    let nanos_big = if r.is_neg() { r.add(den) } else { r }
+    let seconds: i64 = try { seconds_big.to_i64_checked()? } catch { std.Overflow {} => fail CivilError.OutOfRange }
+    let nanos_u64: u64 = try { nanos_big.to_u64_checked()? } catch { std.Overflow {} => fail CivilError.InvalidNanos }
+    UtcInstant.new(seconds, nanos_u64.to_u32())?
+}
+
+/// Creates an instant from a civil UTC date and time.
+pub fn UtcInstant.from_utc_civil(
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    nanos: u32,
+) -> UtcInstant fails { CivilError } {
+    if year < 1 || year > 9_999
+        || month < 1 || month > 12
+        || day == 0 || day > days_in_month(year, month)
+        || hour >= 24 || minute >= 60 || second >= 60
+    {
+        fail CivilError.OutOfRange
+    }
+    let seconds = days_from_civil(year, month, day) * SECONDS_PER_DAY
+        + hour.to_i64() * 3_600
+        + minute.to_i64() * 60
+        + second.to_i64()
+    UtcInstant.new(seconds, nanos)?
+}
+
+pub fn UtcInstant.unix_seconds(t: UtcInstant) -> i64 { t.seconds }
+
+pub fn UtcInstant.subsec_nanos(t: UtcInstant) -> u32 { t.nanos }
+
+/// Converts to a civil date-time at a fixed offset east of UTC.
+pub fn UtcInstant.to_civil(t: UtcInstant, utc_offset_seconds: i32) -> LocalDateTime {
+    let local = t.seconds + utc_offset_seconds.to_i64()
+    let days = std.i64.div_floor(local, SECONDS_PER_DAY)
+    let second_of_day = std.i64.rem_floor(local, SECONDS_PER_DAY)
+    let (year, month, day) = civil_from_days(days)
+    LocalDateTime {
+        year,
+        month,
+        day,
+        hour: (second_of_day / 3_600).to_u8(),
+        minute: (second_of_day / 60 % 60).to_u8(),
+        second: (second_of_day % 60).to_u8(),
+        nanosecond: t.nanos,
+        weekday: weekday_from_days(days),
+        utc_offset_seconds,
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Weekday {
+    Sunday
+    Monday
+    Tuesday
+    Wednesday
+    Thursday
+    Friday
+    Saturday
+}
+
+/// Zero-based index with Sunday = 0, as used by POSIX TZ rules.
+pub fn Weekday.index_from_sunday(w: Weekday) -> u8 {
+    match w {
+        .Sunday => 0u8
+        .Monday => 1u8
+        .Tuesday => 2u8
+        .Wednesday => 3u8
+        .Thursday => 4u8
+        .Friday => 5u8
+        .Saturday => 6u8
+    }
+}
+
+pub fn Weekday.short_name(w: Weekday) -> str {
+    match w {
+        .Sunday => "Sun"
+        .Monday => "Mon"
+        .Tuesday => "Tue"
+        .Wednesday => "Wed"
+        .Thursday => "Thu"
+        .Friday => "Fri"
+        .Saturday => "Sat"
+    }
+}
+
+/// A civil date-time at a known UTC offset.
+@derive(Copy, Eq, Hash, Show)
+pub struct LocalDateTime {
+    pub year: i32
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+    pub nanosecond: u32
+    pub weekday: Weekday
+    pub utc_offset_seconds: i32
+}
+
+/// A source of UTC wall time, implemented in tests by `ManualWallClock`.
+pub trait WallClock {
+    fn utc_now(w: Self) -> UtcInstant
+}
+
+/// A settable wall clock; unlike monotonic clocks it may step backward.
+@derive(Copy, Eq, Show)
+pub struct ManualWallClock {
+    pub now: UtcInstant
+}
+
+pub fn ManualWallClock.new(now: UtcInstant) -> ManualWallClock { ManualWallClock { now } }
+
+pub fn ManualWallClock.set(mut w: ManualWallClock, now: UtcInstant) { w.now = now }
+
+impl WallClock for ManualWallClock {
+    fn utc_now(w: ManualWallClock) -> UtcInstant { w.now }
+}
+
+/// One sample of both time inputs, taken together by the caller.
+@derive(Copy, Eq, Show)
+pub struct TimeReading {
+    pub monotonic: ClockTime
+    pub utc: UtcInstant
+}
+
+pub fn TimeReading.new(monotonic: ClockTime, utc: UtcInstant) -> TimeReading {
+    TimeReading { monotonic, utc }
+}
+
+pub fn TimeReading.from_clock(monotonic: ManualClock, wall: ManualWallClock) -> TimeReading {
+    TimeReading.new(monotonic.now(), wall.utc_now())
+}
+
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+pub fn days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        2 => if is_leap_year(year) { 29u8 } else { 28u8 }
+        4 | 6 | 9 | 11 => 30u8
+        _ => 31u8
+    }
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (H. Hinnant).
+pub fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let y0 = year.to_i64() - if month <= 2 { 1 } else { 0 }
+    let era = std.i64.div_floor(y0, 400)
+    let year_of_era = y0 - era * 400
+    let m = month.to_i64()
+    let day_of_year = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day.to_i64() - 1
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// Inverse of `days_from_civil`.
+pub fn civil_from_days(days: i64) -> (i32, u8, u8) {
+    let shifted = days + 719_468
+    let era = std.i64.div_floor(shifted, 146_097)
+    let day_of_era = shifted - era * 146_097
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let month_index = (5 * day_of_year + 2) / 153
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1
+    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 }
+    let year = year_of_era + era * 400 + if month <= 2 { 1 } else { 0 }
+    (year.to_i32(), month.to_u8(), day.to_u8())
+}
+
+pub fn weekday_from_days(days: i64) -> Weekday {
+    match std.i64.rem_floor(days + 4, 7) {
+        0 => Weekday.Sunday
+        1 => Weekday.Monday
+        2 => Weekday.Tuesday
+        3 => Weekday.Wednesday
+        4 => Weekday.Thursday
+        5 => Weekday.Friday
+        _ => Weekday.Saturday
+    }
+}

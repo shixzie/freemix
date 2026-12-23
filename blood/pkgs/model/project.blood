@@ -1,0 +1,665 @@
+namespace freemix.model
+
+/// LiveLAN viewer stream configuration (OR-017 simplified).
+@derive(Copy, Eq, Show, std.Json)
+pub struct LiveLanConfig {
+    pub enabled: bool = false
+    pub source: Option<freemix.types.OutputId> = Option.None
+    pub max_viewers: u32 = 16
+}
+
+impl std.Default for LiveLanConfig {
+    fn default() -> Self { LiveLanConfig { enabled: false, source: Option.None, max_viewers: 16 } }
+}
+
+pub fn default_live_lan() -> LiveLanConfig {
+    LiveLanConfig { enabled: false, source: Option.None, max_viewers: 16 }
+}
+
+pub fn default_settings() -> ProjectSettings {
+    ProjectSettings {
+        frame_rate: freemix.types.FPS_30,
+        video: default_video_format(),
+        audio: default_audio_format(),
+    }
+}
+
+pub fn default_playlist() -> Playlist {
+    Playlist { loop_mode: PlaylistLoop.Off, entries: [], state: PlaylistRunState.Stopped, next_take: 1, observed_frame: 0 }
+}
+
+pub fn default_script_run_state() -> ScriptRunState {
+    ScriptRunState { last_run: 0, runs: [], queued: [], faults: [] }
+}
+
+pub fn default_grading() -> ProjectGrading {
+    ProjectGrading { grades: [], luts: [], inputs: [], layers: [], program: Option.None }
+}
+
+pub fn default_animation_presets() -> AnimationPresetLibrary {
+    AnimationPresetLibrary { presets: [] }
+}
+
+pub fn default_transition_favorites_wrapper() -> TransitionFavorites {
+    TransitionFavorites { slots: default_transition_favorites() }
+}
+
+pub fn default_audio_groups_wrapper2() -> AudioGroups {
+    default_audio_groups_wrapper()
+}
+
+pub fn default_aux_buses_wrapper() -> AuxBuses {
+    AuxBuses { buses: default_aux_buses() }
+}
+
+pub fn default_audio_monitor_output() -> AudioMonitorOutput {
+    AudioMonitorOutput { device: Option.None, gain: gain_unity(), muted: false }
+}
+
+pub fn default_strip_dsp() -> StripDsp {
+    StripDsp {
+        bypass: false,
+        delay: StripDelay { enabled: false, delay_us: 0 },
+        invert_polarity: false,
+        high_pass: StripHighPass { enabled: false, frequency_hz: 80 },
+        eq: StripEq { enabled: false, bands: default_eq_bands() },
+        gate: StripGate {
+            enabled: false,
+            threshold_millidb: -50_000,
+            range_millidb: 40_000,
+            attack_us: 1000,
+            hold_us: 50_000,
+            release_us: 200_000,
+        },
+        expander: StripExpander {
+            enabled: false,
+            threshold_millidb: -50_000,
+            ratio_milli: 2000,
+            attack_us: 5000,
+            release_us: 100_000,
+            range_millidb: 40_000,
+        },
+        compressor: StripCompressor {
+            enabled: false,
+            threshold_millidb: -18_000,
+            ratio_milli: 3000,
+            attack_us: 10_000,
+            release_us: 150_000,
+            knee_millidb: 6000,
+            makeup_millidb: 0,
+        },
+        limiter: StripLimiter { enabled: false, ceiling_millidb: -1000, release_us: 50_000 },
+    }
+}
+
+pub fn default_plugin_chain() -> PluginChain {
+    PluginChain { slots: [] }
+}
+
+pub fn default_safe_area_guides() -> SafeAreaGuideSelection {
+    SafeAreaGuideSelection {
+        action: false,
+        title: true,
+        center_4_3: false,
+        center_16_9: false,
+        center_9_16: false,
+        custom: [],
+        outputs: false,
+    }
+}
+
+pub fn default_replay_settings() -> ReplaySettings {
+    ReplaySettings {
+        sources: [],
+        retention_seconds: 600,
+        storage_root: Option.None,
+        auto_return_frames: Option.None,
+        transition_kind: ReplayTransitionKind.Cut,
+        transition_frames: 0,
+    }
+}
+
+pub fn default_scope_monitor() -> ScopeMonitorSettings {
+    ScopeMonitorSettings { point: ScopeMonitorPoint.Program, cadence_frames: 30 }
+}
+
+pub fn default_automix() -> AutomixConfig {
+    AutomixConfig { enabled: false, afv_on_take: true, duck_others: false, master_afv: true }
+}
+
+pub fn default_recording_desired() -> Vec<bool> {
+    [false, false].to_vec()
+}
+
+/// Persisted project document (schema 118).
+@derive(Eq, Show, std.Default, std.Json)
+pub struct Project {
+    pub schema_version: u64 = CURRENT_SCHEMA_VERSION
+    pub id: freemix.types.ProjectId = freemix.types.ProjectId { value: 1 }
+    pub name: str = "Untitled Show"
+    pub settings: ProjectSettings = default_settings()
+    pub inputs: Vec<Input> = []
+    pub input_audio_strips: Vec<InputAudioStrip> = []
+    pub scenes: Vec<Scene> = []
+    pub audio_buses: Vec<AudioBus> = []
+    pub outputs: Vec<Output> = []
+    pub logical_outputs: Vec<LogicalOutputConfig> = []
+    pub secondary_mixes: Vec<SecondaryMixConfig> = []
+    pub stream_targets: Vec<StreamTarget> = []
+    pub main_mix: Option<MainMix> = Option.None
+    pub recording_desired: Vec<bool> = default_recording_desired()
+    pub stingers: Vec<StingerConfig> = []
+    pub restart_policy: RestartPolicy = RestartPolicy.Never
+    pub locked: bool = false
+    pub locked_inputs: Vec<freemix.types.InputId> = []
+    pub playlist: Playlist = default_playlist()
+    pub cue_lists: Vec<CueList> = []
+    pub scripts: Vec<Script> = []
+    pub script_run: ScriptRunState = default_script_run_state()
+    pub shortcuts: Vec<Shortcut> = []
+    pub media_lists: Vec<MediaListEntry> = []
+    pub title_timelines: Vec<TitleTimelineEntry> = []
+    pub grading: ProjectGrading = default_grading()
+    pub animation_presets: AnimationPresetLibrary = default_animation_presets()
+    pub transition_favorites: TransitionFavorites = default_transition_favorites_wrapper()
+    pub input_categories: Vec<InputCategory> = []
+    pub input_lifecycle: Vec<InputLifecycleEntry> = []
+    pub audio_groups: AudioGroups = default_audio_groups_wrapper()
+    pub aux_buses: AuxBuses = default_aux_buses_wrapper()
+    pub output_aux_buses: Vec<OutputAuxAssignment> = []
+    pub output_mix_minus: Vec<OutputMixMinus> = []
+    pub audio_solo_mode: AudioSoloMode = AudioSoloMode.InPlace
+    pub audio_monitor_output: AudioMonitorOutput = default_audio_monitor_output()
+    pub master_audio_dsp: StripDsp = default_strip_dsp()
+    pub master_audio_plugins: PluginChain = default_plugin_chain()
+    pub fade_to_black_excluded_outputs: Vec<freemix.types.OutputId> = []
+    pub fade_to_black_output_durations: Vec<FadeToBlackDuration> = []
+    pub fade_to_black_curve: freemix.types.FadeToBlackCurve = freemix.types.FadeToBlackCurve.Linear
+    pub safe_area_guides: SafeAreaGuideSelection = default_safe_area_guides()
+    pub display_outputs: Vec<DisplayOutputEntry> = []
+    pub live_lan: LiveLanConfig = default_live_lan()
+    pub screen_capture_restore_tokens: Vec<RestoreTokenEntry> = []
+    pub replay: ReplaySettings = default_replay_settings()
+    pub reels: Vec<ReelSpec> = []
+    pub alert_rules: Vec<AlertRuleSetting> = []
+    pub scoreboards: Vec<TitleDocument> = []
+    pub production_clocks: Vec<ProductionClock> = []
+    pub previews: Vec<TitleDocument> = []
+    pub input_video_delays: Vec<InputVideoDelay> = []
+    pub crawls: Vec<TitleDocument> = []
+    pub ptz_presets: Option<str> = Option.None
+    pub scope_monitor: ScopeMonitorSettings = default_scope_monitor()
+    pub scene_flatten: Vec<SceneFlattenEntry> = []
+    pub automix: AutomixConfig = default_automix()
+}
+
+/// The top-level `project.json` manifest wrapper (`schema_version` + `project`).
+@derive(Eq, Show, std.Json)
+pub struct ProjectDocument {
+    pub schema_version: u64 = CURRENT_SCHEMA_VERSION
+    pub project: Project = Project {}
+}
+
+impl std.Default for ProjectDocument {
+    fn default() -> Self { ProjectDocument { schema_version: CURRENT_SCHEMA_VERSION, project: Project {} } }
+}
+
+pub fn Project.new(id: freemix.types.ProjectId, name: str) -> Project fails { ModelError } {
+    validate_project_name(name)?
+    Project { id, name: name.clone(), ..Project {} }
+}
+
+pub fn validate_project_name(name: str) -> () fails { ModelError } {
+    if name.trim().is_empty() {
+        fail ModelError.EmptyName { what: "project.name" }
+    }
+    if name.len() > MAX_INPUT_NAME_BYTES {
+        fail ModelError.NameTooLong { what: "project.name", bytes: name.len(), maximum: MAX_INPUT_NAME_BYTES }
+    }
+}
+
+pub fn Project.schema_version(project: Project) -> u64 {
+    project.schema_version
+}
+
+pub fn Project.input(project: Project, id: freemix.types.InputId) -> Option<Input> {
+    for input in project.inputs {
+        if input.id == id { return Option.Some(input.clone()) }
+    }
+    Option.None
+}
+
+pub fn Project.input_position(project: Project, id: freemix.types.InputId) -> Option<u64> {
+    let i = 0
+    while i < project.inputs.len() {
+        if project.inputs[i].id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn Project.input_by_name(project: Project, name: str) -> Option<Input> {
+    for input in project.inputs {
+        if input.name == name { return Option.Some(input.clone()) }
+    }
+    Option.None
+}
+
+pub fn Project.input_ids(project: Project) -> Vec<freemix.types.InputId> {
+    let ids: Vec<freemix.types.InputId> = []
+    for input in project.inputs { ids.push(input.id) }
+    ids
+}
+
+pub fn Project.scene_ids(project: Project) -> Vec<freemix.types.SceneId> {
+    let ids: Vec<freemix.types.SceneId> = []
+    for scene in project.scenes { ids.push(scene.id) }
+    ids
+}
+
+pub fn Project.bus_ids(project: Project) -> Vec<freemix.types.BusId> {
+    let ids: Vec<freemix.types.BusId> = []
+    for bus in project.audio_buses { ids.push(bus.id) }
+    ids
+}
+
+pub fn Project.output_ids(project: Project) -> Vec<freemix.types.OutputId> {
+    let ids: Vec<freemix.types.OutputId> = []
+    for output in project.outputs { ids.push(output.id) }
+    ids
+}
+
+pub fn Project.is_input_locked(project: Project, id: freemix.types.InputId) -> bool {
+    for locked in project.locked_inputs {
+        if locked == id { return true }
+    }
+    false
+}
+
+pub fn Project.rename_project(mut project: Project, name: str) -> () fails { ModelError } {
+    validate_project_name(name)?
+    project.name = name.clone()
+}
+
+pub fn Project.rename_input(mut project: Project, id: freemix.types.InputId, name: str) -> () fails { ModelError } {
+    if project.is_input_locked(id) {
+        fail ModelError.Locked { what: "input" }
+    }
+    validate_input_name(name)?
+    let index = project.input_position(id) ?? fail ModelError.UnknownInput { id: id.value }
+    let i = 0
+    while i < project.inputs.len() {
+        if i != index && project.inputs[i].name == name {
+            fail ModelError.DuplicateInputName { name: name.clone() }
+        }
+        i += 1
+    }
+    let input = project.inputs[index].clone()
+    input.name = name.clone()
+    project.inputs[index] = input
+}
+
+pub fn Project.add_input(mut project: Project, input: Input) -> () fails { ModelError } {
+    if project.locked {
+        fail ModelError.Locked { what: "project" }
+    }
+    if input.id.value == 0 {
+        fail ModelError.InvalidId { value: 0 }
+    }
+    validate_input_name(input.name)?
+    let i = 0
+    while i < project.inputs.len() {
+        let existing = project.inputs[i]
+        if existing.id == input.id {
+            fail ModelError.DuplicateId { what: "inputs.id", id: input.id.value }
+        }
+        if existing.name == input.name {
+            fail ModelError.DuplicateInputName { name: input.name.clone() }
+        }
+        i += 1
+    }
+    let id = input.id
+    project.inputs.push(input.clone())
+    let has_strip = false
+    for strip in project.input_audio_strips {
+        if strip.input == id { has_strip = true }
+    }
+    if !has_strip {
+        project.input_audio_strips.push(InputAudioStrip {
+            input: id,
+            state: default_input_audio_strip_state(),
+            label: "",
+            group: Option.None,
+            dsp: default_strip_dsp(),
+            plugins: default_plugin_chain(),
+        })
+    }
+}
+
+/// Whether any project collection references `id` (used to refuse remove).
+pub fn Project.input_is_referenced(project: Project, id: freemix.types.InputId) -> bool {
+    if project.main_mix is .Some(mix) {
+        if mix.desired_program == id || mix.desired_preview == id { return true }
+    }
+    for scene in project.scenes {
+        for layer in scene.layers {
+            match layer.source {
+                .Input { id: source } => if source == id { return true },
+                _ => {},
+            }
+            if layer.key is .Some(key) {
+                if key.key_input() is .Some(source) {
+                    if source == id { return true }
+                }
+            }
+        }
+    }
+    for entry in project.playlist.entries {
+        if entry.input == id { return true }
+    }
+    for stub in project.stingers {
+        if stub.media_input == id { return true }
+    }
+    for input in project.inputs {
+        match input.kind {
+            .Scene { audio_source, .. } => if audio_source is .Some(source) {
+                if source == id { return true }
+            },
+            .Alias { target, .. } => if target == id { return true },
+            _ => {},
+        }
+    }
+    for geodesic in project.output_mix_minus {
+        if geodesic.input == id { return true }
+    }
+    for grading in project.grading.inputs {
+        if grading.input == id { return true }
+    }
+    false
+}
+
+pub fn Project.remove_input(mut project: Project, id: freemix.types.InputId) -> () fails { ModelError } {
+    if project.locked {
+        fail ModelError.Locked { what: "project" }
+    }
+    if project.is_input_locked(id) {
+        fail ModelError.Locked { what: "input" }
+    }
+    let index = project.input_position(id) ?? fail ModelError.UnknownInput { id: id.value }
+    if project.input_is_referenced(id) {
+        fail ModelError.Locked { what: "input_referenced" }
+    }
+    try { let _ = project.inputs.remove(index)? } catch { std.NotFound { .. } => {} }
+    let s = 0
+    while s < project.input_audio_strips.len() {
+        if project.input_audio_strips[s].input == id {
+            try { let _ = project.input_audio_strips.remove(s)? } catch { std.NotFound { .. } => {} }
+        } else {
+            s += 1
+        }
+    }
+    let l = 0
+    while l < project.input_lifecycle.len() {
+        if project.input_lifecycle[l].input == id {
+            try { let _ = project.input_lifecycle.remove(l)? } catch { std.NotFound { .. } => {} }
+        } else {
+            l += 1
+        }
+    }
+}
+
+pub fn Project.set_input_locked(mut project: Project, id: freemix.types.InputId, locked: bool) -> () fails { ModelError } {
+    if project.input_position(id) is .None {
+        fail ModelError.UnknownInput { id: id.value }
+    }
+    let i = 0
+    while i < project.locked_inputs.len() {
+        if project.locked_inputs[i] == id {
+            if !locked {
+                try { let _ = project.locked_inputs.remove(i)? } catch { std.NotFound { .. } => {} }
+                return
+            }
+            return
+        }
+        i += 1
+    }
+    if locked { project.locked_inputs.push(id) }
+}
+
+/// Validates and applies a full input reorder. Every current input id must
+/// appear exactly once: no unknown, duplicate, missing, or wrong-length list.
+pub fn Project.reorder_inputs(mut project: Project, requested: [freemix.types.InputId]) -> () fails { ModelError } {
+    if project.locked {
+        fail ModelError.Locked { what: "project" }
+    }
+    let current = project.input_ids()
+    if requested.len() != current.len() {
+        fail ModelError.WrongOrderLength { expected: current.len(), got: requested.len() }
+    }
+    if requested.len() == 0 {
+        fail ModelError.EmptyName { what: "inputs.order" }
+    }
+    let seen: Vec<freemix.types.InputId> = []
+    for wanted in requested {
+        let found = false
+        for candidate in current {
+            if candidate == wanted { found = true }
+        }
+        if !found {
+            fail ModelError.UnknownInOrder { id: wanted.value }
+        }
+        for prior in seen {
+            if prior == wanted {
+                fail ModelError.DuplicateInOrder { id: wanted.value }
+            }
+        }
+        seen.push(wanted)
+    }
+    let reordered: Vec<Input> = []
+    for wanted in requested {
+        let index = project.input_position(wanted) ?? fail ModelError.UnknownInput { id: wanted.value }
+        reordered.push(project.inputs[index].clone())
+    }
+    project.inputs = reordered
+    // Keep strips aligned to the new input order for deterministic exports.
+    let strips: Vec<InputAudioStrip> = []
+    for input in project.inputs {
+        let found = false
+        for strip in project.input_audio_strips {
+            if strip.input == input.id {
+                strips.push(strip.clone())
+                found = true
+            }
+        }
+        if !found {
+            strips.push(InputAudioStrip {
+                input: input.id,
+                state: default_input_audio_strip_state(),
+                label: "",
+                group: Option.None,
+                dsp: default_strip_dsp(),
+                plugins: default_plugin_chain(),
+            })
+        }
+    }
+    project.input_audio_strips = strips
+}
+
+pub fn Project.set_audio_solo_mode(mut project: Project, mode: AudioSoloMode) {
+    project.audio_solo_mode = mode
+}
+
+pub fn Project.set_input_audio_label(mut project: Project, id: freemix.types.InputId, label: str) -> () fails { ModelError } {
+    validate_audio_strip_label(label)?
+    let i = 0
+    while i < project.input_audio_strips.len() {
+        if project.input_audio_strips[i].input == id {
+            let strip = project.input_audio_strips[i].clone()
+            strip.label = label.clone()
+            project.input_audio_strips[i] = strip
+            return
+        }
+        i += 1
+    }
+    fail ModelError.UnknownInput { id: id.value }
+}
+
+pub fn Project.set_input_audio_group(mut project: Project, id: freemix.types.InputId, group: Option<AudioGroupNumber>) -> () fails { ModelError } {
+    let i = 0
+    while i < project.input_audio_strips.len() {
+        if project.input_audio_strips[i].input == id {
+            let strip = project.input_audio_strips[i].clone()
+            strip.group = match group { .Some(g) => { let gv: u64 = g; Option.Some(gv) }, .None => Option.None }
+            project.input_audio_strips[i] = strip
+            return
+        }
+        i += 1
+    }
+    fail ModelError.UnknownInput { id: id.value }
+}
+
+pub fn Project.set_audio_monitor_output(mut project: Project, output: AudioMonitorOutput) -> () fails { ModelError } {
+    if output.device is .Some(device) {
+        if !validate_audio_monitor_device(device) {
+            fail ModelError.OutOfRange { field: "audio_monitor_output.device" }
+        }
+    }
+    project.audio_monitor_output = output.clone()
+}
+
+pub fn Project.set_scene_layers(mut project: Project, scene_id: freemix.types.SceneId, layers: [Layer]) -> () fails { ModelError } {
+    let index = project.scene_position(scene_id) ?? fail ModelError.UnknownScene { id: scene_id.value }
+    let canvas_w = project.settings.video.dims.width.to_u32()
+    let canvas_h = project.settings.video.dims.height.to_u32()
+    let candidate = project.scenes[index].clone()
+    let scene = candidate
+    let seen: Vec<freemix.types.LayerId> = []
+    let enabled: u64 = 0
+    for layer in layers {
+        if layer.id.value == 0 {
+            fail ModelError.InvalidId { value: 0 }
+        }
+        for prior in seen {
+            if prior == layer.id {
+                fail ModelError.DuplicateId { what: "layers.id", id: layer.id.value }
+            }
+        }
+        seen.push(layer.id)
+        check_scene_layer(layer.clone(), canvas_w, canvas_h)?
+        if layer.enabled { enabled += 1 }
+    }
+    if enabled > MAX_RENDERED_LAYERS {
+        fail ModelError.Locked { what: "too_many_enabled_layers" }
+    }
+    scene.layers = layers.to_vec()
+    scene.check_animation()?
+    project.scenes[index] = scene
+}
+
+pub fn Project.scene_position(project: Project, id: freemix.types.SceneId) -> Option<u64> {
+    let i = 0
+    while i < project.scenes.len() {
+        if project.scenes[i].id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn Project.scene(project: Project, id: freemix.types.SceneId) -> Option<Scene> {
+    match project.scene_position(id) {
+        .Some(i) => Option.Some(project.scenes[i].clone()),
+        .None => Option.None,
+    }
+}
+
+pub fn Project.add_scene_layer(
+    mut project: Project,
+    scene_id: freemix.types.SceneId,
+    layer: Layer,
+) -> () fails { ModelError } {
+    let index = project.scene_position(scene_id) ?? fail ModelError.UnknownScene { id: scene_id.value }
+    let canvas_w = project.settings.video.dims.width.to_u32()
+    let canvas_h = project.settings.video.dims.height.to_u32()
+    let candidate = project.scenes[index].clone()
+    if candidate.layer_index(layer.id) is .Some(_) {
+        fail ModelError.DuplicateId { what: "layers.id", id: layer.id.value }
+    }
+    check_scene_layer(layer.clone(), canvas_w, canvas_h)?
+    if layer.enabled && !candidate.can_enable_another_layer() {
+        fail ModelError.Locked { what: "too_many_enabled_layers" }
+    }
+    let scene = candidate
+    scene.layers.push(layer.clone())
+    project.scenes[index] = scene
+}
+
+pub fn Project.apply_scene_layer_change(
+    mut project: Project,
+    scene_id: freemix.types.SceneId,
+    layer_id: freemix.types.LayerId,
+    change: SceneLayerChange,
+) -> () fails { ModelError } {
+    let index = project.scene_position(scene_id) ?? fail ModelError.UnknownScene { id: scene_id.value }
+    let canvas_w = project.settings.video.dims.width.to_u32()
+    let canvas_h = project.settings.video.dims.height.to_u32()
+    let scene = project.scenes[index].clone()
+    scene.apply_layer_change(layer_id, change, canvas_w, canvas_h)?
+    project.scenes[index] = scene
+}
+
+pub fn Project.set_scene_background(mut project: Project, scene_id: freemix.types.SceneId, background: Rgba8) -> () fails { ModelError } {
+    if !background.is_premultiplied() {
+        fail ModelError.OutOfRange { field: "scenes.background" }
+    }
+    let index = project.scene_position(scene_id) ?? fail ModelError.UnknownScene { id: scene_id.value }
+    project.scenes[index].background = background
+}
+
+pub fn Project.set_scene_flatten(mut project: Project, scene_id: freemix.types.SceneId, mode: SceneFlattenMode) -> () fails { ModelError } {
+    if project.scene_position(scene_id) is .None {
+        fail ModelError.UnknownScene { id: scene_id.value }
+    }
+    let i = 0
+    while i < project.scene_flatten.len() {
+        if project.scene_flatten[i].scene == scene_id {
+            if mode == .Auto {
+                try { let _ = project.scene_flatten.remove(i)? } catch { std.NotFound { .. } => {} }
+            } else {
+                project.scene_flatten[i].mode = mode
+            }
+            return
+        }
+        i += 1
+    }
+    if mode != .Auto {
+        project.scene_flatten.push(SceneFlattenEntry { scene: scene_id, mode })
+    }
+}
+
+pub fn Project.set_input_video_delay(mut project: Project, id: freemix.types.InputId, frames: u32) -> () fails { ModelError } {
+    if project.input_position(id) is .None {
+        fail ModelError.UnknownInput { id: id.value }
+    }
+    if frames > MAX_INPUT_VIDEO_DELAY_FRAMES {
+        fail ModelError.OutOfRange { field: "input_video_delays.frames" }
+    }
+    let i = 0
+    while i < project.input_video_delays.len() {
+        if project.input_video_delays[i].input == id {
+            if frames == 0 {
+                try { let _ = project.input_video_delays.remove(i)? } catch { std.NotFound { .. } => {} }
+            } else {
+                project.input_video_delays[i].frames = frames
+            }
+            return
+        }
+        i += 1
+    }
+    if frames > 0 {
+        project.input_video_delays.push(InputVideoDelay { input: id, frames })
+    }
+}
+
+pub fn Project.validate(project: Project) -> ValidationReport {
+    validate_project(project)
+}

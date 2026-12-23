@@ -1,0 +1,287 @@
+namespace freemix.server
+
+/// Latest-wins telemetry slots, mirroring fm-server / freemixd's lossy
+/// side-channel slots. Each slot holds at most one queued record; a newer
+/// record of the same kind replaces the older one in place.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum TelemetryKind {
+    PreviewFrame,
+    ProgramFrame,
+    InputThumbnail,
+    ScopeReport,
+    AudioMeters,
+    StreamStatus,
+    RecorderStatus,
+    SourceSyncStatus,
+    HealthStatus,
+    ReplayStatus,
+    ReelStatus,
+    MultiviewFrame,
+}
+
+/// Whether a server record is durable/control-critical (never silently
+/// dropped) or lossy telemetry with a latest-wins slot.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OutboundKind {
+    Durable
+    Telemetry(TelemetryKind)
+}
+
+/// One encoded outbound record with its byte accounting.
+@derive(Eq, Hash, Show)
+pub struct OutboundRecord {
+    pub kind: OutboundKind,
+    pub line: str,
+    pub bytes: u64,
+}
+
+/// Bounded per-session outbound queue. Count and byte totals are kept in
+/// sync with `records`; both caps are enforced by enqueue functions.
+@derive(Eq, Hash, Show)
+pub struct OutboundQueue {
+    pub records: Vec<OutboundRecord>,
+    pub count: u64,
+    pub bytes: u64,
+}
+
+pub fn OutboundQueue.new() -> OutboundQueue {
+    OutboundQueue { records: [], count: 0, bytes: 0 }
+}
+
+pub fn OutboundQueue.is_empty(q: OutboundQueue) -> bool {
+    q.count == 0
+}
+
+/// Removes every queued record and returns its encoded lines in order.
+pub fn OutboundQueue.drain(mut q: OutboundQueue) -> Vec<str> {
+    let lines: Vec<str> = Vec.with_capacity(q.count)
+    for record in q.records {
+        lines.push(record.line.clone())
+    }
+    q.records.clear()
+    q.count = 0
+    q.bytes = 0
+    lines
+}
+
+pub fn OutboundQueue.bytes_match(q: OutboundQueue) -> bool {
+    let total: u64 = 0
+    for record in q.records {
+        total += record.bytes
+    }
+    total == q.bytes && q.records.len() == q.count
+}
+
+/// Outcome of appending one record to an `OutboundQueue`.
+@derive(Copy, Eq, Hash, Show)
+pub enum OutboundEnqueue {
+    Queued
+    Replaced
+    Dropped
+    DurableOverflow
+}
+
+priv fn first_telemetry_index(q: OutboundQueue) -> Option<u64> {
+    let i: u64 = 0
+    while i < q.records.len() {
+        if q.records[i].kind is .Telemetry(_) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn telemetry_index_of(q: OutboundQueue, kind: TelemetryKind) -> Option<u64> {
+    let i: u64 = 0
+    while i < q.records.len() {
+        if q.records[i].kind is .Telemetry(entry) && entry == kind {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn remove_record(mut q: OutboundQueue, index: u64) {
+    match q.records.try_remove(index) {
+        .Some(record) => {
+            q.count -= 1
+            q.bytes -= record.bytes
+        }
+        .None => ()
+    }
+}
+
+/// Enqueues one telemetry record. Same-kind records coalesce latest-wins;
+/// when the queue is at its message or byte cap, oldest telemetry is
+/// dropped to make room. If only durable records remain, the incoming
+/// telemetry is dropped instead, and the session stays connected.
+pub fn OutboundQueue.enqueue_telemetry(
+    mut q: OutboundQueue,
+    kind: TelemetryKind,
+    line: str,
+    max_messages: u64,
+    max_bytes: u64,
+) -> OutboundEnqueue {
+    let bytes = line.len()
+    if bytes > max_bytes {
+        return .Dropped
+    }
+    match telemetry_index_of(q, kind) {
+        .Some(index) => {
+            let old_bytes = q.records[index].bytes
+            if q.bytes - old_bytes + bytes <= max_bytes {
+                q.records[index] = OutboundRecord {
+                    kind: .Telemetry(kind),
+                    line: line.clone(),
+                    bytes,
+                }
+                q.bytes = q.bytes - old_bytes + bytes
+                return .Replaced
+            }
+            // The replacement would exceed the byte cap: retire the older
+            // copy and fall through to make room for the newer one.
+            remove_record(mut q, index)
+        }
+        .None => ()
+    }
+    while q.count >= max_messages || q.bytes + bytes > max_bytes {
+        match first_telemetry_index(q) {
+            .Some(index) => remove_record(mut q, index),
+            .None => return .Dropped,
+        }
+    }
+    q.records.push(OutboundRecord {
+        kind: .Telemetry(kind),
+        line: line.clone(),
+        bytes,
+    })
+    q.count += 1
+    q.bytes += bytes
+    .Queued
+}
+
+/// Enqueues one durable/control-critical record. Telemetry may be evicted
+/// to make room for durable data; if the durable records alone still do not
+/// fit, the queue reports `DurableOverflow` so the caller can mark the
+/// session draining and disconnect it cleanly instead of dropping durable
+/// data silently.
+pub fn OutboundQueue.enqueue_durable(
+    mut q: OutboundQueue,
+    line: str,
+    max_messages: u64,
+    max_bytes: u64,
+) -> OutboundEnqueue {
+    let bytes = line.len()
+    if bytes > max_bytes {
+        return .DurableOverflow
+    }
+    while q.count >= max_messages || q.bytes + bytes > max_bytes {
+        match first_telemetry_index(q) {
+            .Some(index) => remove_record(mut q, index),
+            .None => return .DurableOverflow,
+        }
+    }
+    q.records.push(OutboundRecord {
+        kind: .Durable,
+        line: line.clone(),
+        bytes,
+    })
+    q.count += 1
+    q.bytes += bytes
+    .Queued
+}
+
+/// A server-to-client record. `CommandResult` is carried separately
+/// because the current Blood protocol `ServerMessage` enum does not yet
+/// include a `CommandResult` variant. Its encoded line uses the shared
+/// `{"kind":"command_result","result":...}` envelope consumed by
+/// `freemix.client.decode_inbound_line` (and emitted by the client's
+/// `CommandResultEnvelope` / `encode_command_result_line`).
+@derive(Eq, Show)
+pub enum ServerOutbound {
+    Message(freemix.protocol.ServerMessage)
+    CommandResult(freemix.protocol.CommandResult)
+}
+
+/// Classifies a server message for the slow-consumer policy.
+pub fn classify_server_message(message: freemix.protocol.ServerMessage) -> OutboundKind {
+    match message {
+        .MonitorFrame(frame) => {
+            if frame.tap is .Preview {
+                .Telemetry(.PreviewFrame)
+            } else {
+                .Telemetry(.ProgramFrame)
+            }
+        }
+        .InputThumbnail(_) => .Telemetry(.InputThumbnail)
+        .ScopeReport(_) => .Telemetry(.ScopeReport)
+        .AudioMeters(_) => .Telemetry(.AudioMeters)
+        .StreamStatus(_) => .Telemetry(.StreamStatus)
+        .RecorderStatus(_) => .Telemetry(.RecorderStatus)
+        .SourceSyncStatus(_) => .Telemetry(.SourceSyncStatus)
+        .HealthStatus(_) => .Telemetry(.HealthStatus)
+        .ReplayStatus(_) => .Telemetry(.ReplayStatus)
+        .ReelStatus(_) => .Telemetry(.ReelStatus)
+        .MultiviewFrame(_) => .Telemetry(.MultiviewFrame)
+        .HandshakeResponse(_)
+        | .Snapshot(_)
+        | .Event(_)
+        | .RevisionDelta(_)
+        | .DurableEventBatch(_)
+        | .DurableGap(_)
+        | .RuntimeEvent(_)
+        | .Heartbeat(_)
+        | .PagedState(_)
+        | .PagedPage(_)
+        | .SlideshowSlides(_)
+        | .DiagnosticsResponse(_)
+        | .TitleRowSourceResponse(_)
+        | .SystemAudioDevices(_)
+        | .AudioOutputDevices(_)
+        | .DisplayInventory(_)
+        | .ScreenCaptureTargets(_)
+        | .WebAccess(_)
+        | .MultiviewResponse(_)
+        | .LiveLanStatus(_)
+        | .PtzPresetsResponse(_)
+        | .Error(_) => .Durable,
+    }
+}
+
+pub fn classify_server_outbound(message: ServerOutbound) -> OutboundKind {
+    match message {
+        .Message(inner) => classify_server_message(inner),
+        .CommandResult(_) => .Durable,
+    }
+}
+
+/// Encodes a `CommandResult` into a newline-terminated record using the
+/// cross-package canonical envelope `{"kind":"command_result","result":...}`.
+/// This matches `freemix.client.encode_command_result_line` and is accepted
+/// by `freemix.client.decode_inbound_line`.
+pub fn encode_command_result_line(
+    result: freemix.protocol.CommandResult,
+) -> str fails { freemix.protocol.WireError } {
+    let json = std.json.encode<freemix.protocol.CommandResult>(result)
+    let body = "{\"kind\":\"command_result\",\"result\":${json}}"
+    let total = body.len() + 1
+    if total > freemix.protocol.MAX_LINE_BYTES {
+        fail freemix.protocol.WireError.LineTooLong {
+            bytes: total,
+            maximum: freemix.protocol.MAX_LINE_BYTES,
+        }
+    }
+    "${body}\n"
+}
+
+/// Encodes one server outbound record as a bounded wire line.
+pub fn encode_outbound_line(
+    message: ServerOutbound,
+) -> str fails { freemix.protocol.WireError } {
+    match message {
+        .Message(inner) => freemix.protocol.encode_server_line(inner)?,
+        .CommandResult(result) => encode_command_result_line(result)?,
+    }
+}

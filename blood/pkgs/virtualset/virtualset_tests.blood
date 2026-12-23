@@ -1,0 +1,758 @@
+namespace freemix.virtualset
+
+// Unit, property, and verify model tests for the virtual-set package.
+
+fn has_error(errors: [ValidationError], needle: ValidationError) -> bool {
+    for item in errors {
+        if item == needle { return true }
+    }
+    false
+}
+
+fn input(n: u64) -> freemix.types.InputId {
+    freemix.types.InputId { value: n }
+}
+
+fn full_plane() -> NormalizedPlane {
+    NormalizedPlane.rectangle(0.0, 0.0, 1.0, 1.0)
+}
+
+fn make_layer(id: u64, z: i64, kind: LayerKind) -> Layer {
+    Layer.new(LayerId.new(id), z, full_plane(), kind)
+}
+
+fn make_scene() -> VirtualSetScene {
+    let talents: Vec<TalentId> = [TalentId.new(1)]
+    let layers: Vec<Layer> = [
+        make_layer(1, 0, .Background),
+        make_layer(2, 1, .Talent { talent_id: TalentId.new(1), key: .Required }),
+        make_layer(3, 2, .Foreground),
+    ]
+    let cameras: Vec<CameraPreset> = [
+        CameraPreset.new(CameraId.new(1), NormalizedPoint.new(0.5, 0.5), 1.0),
+    ]
+    VirtualSetScene.new(SetId.new(1), talents, layers, cameras)
+}
+
+fn make_shot() -> Shot {
+    let backgrounds: Vec<BackgroundBinding> = [BackgroundBinding.new(LayerId.new(1), input(1))]
+    let foregrounds: Vec<ForegroundBinding> = [ForegroundBinding.new(LayerId.new(3), input(3))]
+    let talents: Vec<TalentBinding> = [TalentBinding.new(LayerId.new(2), TalentId.new(1), input(2))]
+    let keys: Vec<KeyBinding> = [KeyBinding.new(TalentId.new(1), input(4))]
+    Shot.new(
+        ShotId.new(1),
+        SetId.new(1),
+        CameraId.new(1),
+        ShotBindings.new(backgrounds, foregrounds, talents, keys),
+        TransitionIntent.cut(),
+    )
+}
+
+test "rational reduction sign and arithmetic" {
+    let half = Rational.new(2, 4)?
+    assert half == Rational.new(1, 2)?
+    assert Rational.new(-1, -2)? == half
+    assert Rational.new(-2, 4)? == Rational.new(1, -2)?
+    assert half.numer() == 1 && half.denom() == 2
+    assert half.checked_add(half)? == Rational.ONE
+    assert Rational.ONE.checked_sub(half)? == half
+    assert half.checked_mul(Rational.permille(500))? == Rational.new(1, 4)?
+    assert half.checked_div(Rational.permille(500))? == Rational.ONE
+    assert half.checked_neg()? == Rational.new(-1, 2)?
+    assert Rational.permille(250) == Rational.new(1, 4)?
+    assert Rational.permille(-1500) == Rational.new(-3, 2)?
+    assert (try { Rational.new(1, 0)?; false } catch { e => e == PlanError.ZeroDenominator })
+    assert (try { Rational.new(std.i64.MAX, 1)?.checked_add(Rational.ONE)?; false } catch { e => e == PlanError.ArithmeticOverflow })
+}
+
+test "rational rounding clamping and ordering" {
+    assert Rational.new(1, 2)?.floor() == 0
+    assert Rational.new(-1, 2)?.floor() == -1
+    assert Rational.new(3, 2)?.floor() == 1
+    assert Rational.new(1, 2)?.round_half_up() == 1
+    assert Rational.new(3, 2)?.round_half_up() == 2
+    assert Rational.new(-1, 2)?.round_half_up() == 0
+    assert Rational.new(-3, 2)?.round_half_up() == -1
+    assert Rational.new(1, 3)?.round_half_up() == 0
+    assert Rational.new(2, 3)?.round_half_up() == 1
+    assert Rational.new(1, 3)?.quantize(1_000_000)? == Rational.new(333_333, 1_000_000)?
+    assert Rational.new(1, 3)?.clamp_to(Rational.ONE, Rational.integer(2)) == Rational.ONE
+    assert Rational.new(1, 2)? < Rational.ONE
+    assert Rational.new(-2, 3)? < Rational.new(-1, 2)?
+    assert Rational.new(7, 3)? > Rational.new(9, 4)?
+    let max_int = Rational.integer(std.i64.MAX)
+    assert max_int > Rational.new(1, 2)?
+    let min_int = Rational.integer(std.i64.MIN)
+    assert min_int < Rational.new(-1, 2)?
+    // Continued-fraction comparison stays exact near 1 without cross-multiplication overflow.
+    let near_one = Rational.new(std.i64.MAX - 1, std.i64.MAX)?
+    assert near_one < Rational.ONE
+    assert near_one > Rational.integer(0)
+    assert Rational.new(std.i64.MAX, std.i64.MAX - 1)? > Rational.ONE
+}
+
+test "camera poses states and easing validation" {
+    let wide = CameraPose.wide()
+    assert wide.pan_x_permille() == 500 && wide.pan_y_permille() == 500 && wide.zoom_permille() == 1000
+    assert wide.state().pan_x() == Rational.new(1, 2)?
+    assert (try { CameraPose.new(1001, 500, 1000)?; false } catch { e => e == PlanError.PanOutOfRange(1001) })
+    assert (try { CameraPose.new(500, 500, 999)?; false } catch { e => e == PlanError.ZoomOutOfRange { value_permille: 999, minimum: 1000, maximum: 8000 } })
+    assert (try { CameraPose.new(500, 500, 8001)?; false } catch { e => e == PlanError.ZoomOutOfRange { value_permille: 8001, minimum: 1000, maximum: 8000 } })
+    let zoomed = CameraPose.new(0, 1000, 2000)?
+    let clamped = zoomed.state().clamped()?
+    assert clamped.pan_x() == Rational.new(1, 4)?
+    assert clamped.pan_y() == Rational.new(3, 4)?
+    assert clamped.zoom() == Rational.integer(2)
+    let quant = Rational.new(1, 3)?.quantize(CAMERA_STATE_QUANTUM)?
+    assert quant == Rational.new(333_333, 1_000_000)?
+}
+
+test "easing curves and moves" {
+    let linear = EasingCurve.linear()
+    assert linear.ease(Rational.ZERO)? == Rational.ZERO
+    assert linear.ease(Rational.new(1, 4)?)? == Rational.new(1, 4)?
+    assert linear.ease(Rational.ONE)? == Rational.ONE
+    assert linear.ease(Rational.integer(2))? == Rational.ONE
+    let ease = EasingCurve.ease_in_out()
+    assert ease.ease(Rational.new(1, 4)?)? == Rational.permille(100)
+    assert ease.ease(Rational.new(1, 2)?)? == Rational.new(1, 2)?
+    assert ease.points().len() == 5
+    assert (try { EasingCurve.new([EasingPoint.new(0, 0)])?; false } catch { e => e == PlanError.TooFewEasingPoints(1) })
+    assert (try { EasingCurve.new([EasingPoint.new(0, 0), EasingPoint.new(1000, 999)])?; false } catch { e => e == PlanError.EasingEndpoints })
+    assert (try { EasingCurve.new([EasingPoint.new(0, 0), EasingPoint.new(500, 100), EasingPoint.new(500, 500), EasingPoint.new(1000, 1000)])?; false } catch { e => e == PlanError.EasingNotIncreasing(2) })
+    assert (try { EasingCurve.new([EasingPoint.new(0, 0), EasingPoint.new(1000, 1001), EasingPoint.new(1000, 1000)])?; false } catch { e => e == PlanError.EasingValueOutOfRange(1) || e == PlanError.EasingEndpoints })
+
+    let from = CameraPose.wide().state()
+    let to = CameraPose.new(250, 500, 2000)?.state()
+    let m = CameraMove.new(from, to, 100, 50, ease)?
+    assert m.start_frame() == 100 && m.duration_frames() == 50 && m.end_frame() == 150
+    assert m.state_at(99)? == from
+    assert m.state_at(100)? == from
+    assert m.state_at(150)? == to
+    assert m.state_at(175)? == to
+    let mid = m.state_at(125)?
+    assert mid.pan_x() == from.pan_x().checked_add(to.pan_x().checked_sub(from.pan_x())?.checked_mul(Rational.new(1, 2)?)?)?
+    assert m.is_complete_at(150) && m.is_complete_at(200) == true && m.is_complete_at(149) == false
+    let cut = CameraMove.new(from, to, 10, 0, linear)?
+    assert cut.state_at(9)? == from && cut.state_at(10)? == to
+    assert (try { CameraMove.new(from, to, 0, MAX_MOVE_FRAMES + 1, linear)?; false } catch { e => e == PlanError.MoveTooLong { frames: MAX_MOVE_FRAMES + 1, maximum: MAX_MOVE_FRAMES } })
+    let hold = CameraMove.hold(from, 5)
+    assert hold.state_at(999)? == from
+}
+
+test "preset store validation and document roundtrip" {
+    let p1 = VirtualSetPreset.new(PresetId.new(1), "Wide", CameraPose.wide(), 0, EasingCurve.linear())?
+    assert (try { VirtualSetPreset.new(PresetId.new(2), "   ", CameraPose.wide(), 0, EasingCurve.linear())?; false } catch { e => e == PlanError.EmptyPresetName })
+    let long_name = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijkl"
+    assert long_name.len() == 64
+    assert (try { VirtualSetPreset.new(PresetId.new(2), "${long_name}x", CameraPose.wide(), 0, EasingCurve.linear())?; false } catch { e => e == PlanError.PresetNameTooLong { bytes: 65, maximum: MAX_PRESET_NAME_BYTES } })
+    assert (try { VirtualSetPreset.new(PresetId.new(2), "x", CameraPose.wide(), MAX_MOVE_FRAMES + 1, EasingCurve.linear())?; false } catch { e => e == PlanError.MoveTooLong { frames: MAX_MOVE_FRAMES + 1, maximum: MAX_MOVE_FRAMES } })
+
+    let store = PresetStore.new()
+    store.insert(p1.clone())?
+    assert (try { store.insert(p1.clone())?; false } catch { e => e == PlanError.DuplicatePreset(PresetId.new(1)) })
+    let p2 = VirtualSetPreset.new(PresetId.new(2), "Close up", CameraPose.new(250, 500, 2000)?, 60, EasingCurve.ease_in_out())?
+    store.insert(p2)?
+    assert store.len() == 2
+    assert store.items()[0].id().value == 1 && store.items()[1].id().value == 2
+    let doc = store.to_document()
+    assert doc == "freemix-virtual-set-presets 1\npreset 1 57696465 500 500 1000 0 2 0 0 1000 1000\npreset 2 436c6f7365207570 250 500 2000 60 5 0 0 250 100 500 500 750 900 1000 1000\n"
+    let restored = PresetStore.from_document(doc)?
+    assert restored == store
+    assert restored.to_document() == doc
+    let replaced = store.replace(VirtualSetPreset.new(PresetId.new(2), "Tight", CameraPose.new(300, 500, 3000)?, 10, EasingCurve.linear())?)?
+    assert replaced.name() == "Close up"
+    assert (try { store.replace(VirtualSetPreset.new(PresetId.new(9), "Nope", CameraPose.wide(), 0, EasingCurve.linear())?)?; false } catch { e => e == PlanError.UnknownPreset(PresetId.new(9)) })
+}
+
+test "preset document is strict" {
+    let bad: Vec<str> = [
+        ""
+        "freemix-virtual-set-presets 2\n"
+        "freemix-virtual-set-presets 1\n"
+        "freemix-virtual-set-presets 1\npreset 0 57 500 500 1000 0 2 0 0 1000 1000\n"
+        "freemix-virtual-set-presets 1\npreset 1 zz 500 500 1000 0 2 0 0 1000 1000\n"
+        "freemix-virtual-set-presets 1\npreset 1 57 1001 500 1000 0 2 0 0 1000 1000\n"
+        "freemix-virtual-set-presets 1\npreset 1 57 500 500 999 0 2 0 0 1000 1000\n"
+        "freemix-virtual-set-presets 1\npreset 1 57 500 500 1000 0 3 0 0 1000 1000\n"
+        "freemix-virtual-set-presets 1\npreset 1 57 500 500 1000 0 2 0 0 1000\n"
+        "freemix-virtual-set-presets 1\npreset 1 57 500 500 1000 0 2 0 0 1000 1000 extra\n"
+        "freemix-virtual-set-presets 1\npreset 1 57 500 500 1000 0 2 0 0 1000 1000\npreset 1 57 500 500 1000 0 2 0 0 1000 1000\n"
+        "freemix-virtual-set-presets 1\npreset 2 57 500 500 1000 0 2 0 0 1000 1000\npreset 1 57 500 500 1000 0 2 0 0 1000 1000\n"
+        "freemix-virtual-set-presets 1\npreset 1 57 500 500 1000 0 2 0 1000 1000 1000\n"
+        "freemix-virtual-set-presets 1\npreset 1 57 500 500 1000 0 2 0 0 500 400\n"
+        "freemix-virtual-set-presets 1\nextra\n"
+    ]
+    for d in bad {
+        assert (try { PresetStore.from_document(d)?; false } catch { e => e is .Header || e is .Preset || e is .Order || e is .Plan(_) })
+    }
+    // Non-ASCII UTF-8 name survives hex decoding and re-encoding.
+    let store = PresetStore.new()
+    store.insert(VirtualSetPreset.new(PresetId.new(3), "Café", CameraPose.wide(), 0, EasingCurve.linear())?)?
+    let doc = store.to_document()
+    let back = PresetStore.from_document(doc)?
+    assert back.get(PresetId.new(3)) is .Some(_)
+}
+
+test "camera director schedule recall and monotonic frames" {
+    let store = PresetStore.new()
+    store.insert(VirtualSetPreset.new(PresetId.new(1), "Wide", CameraPose.wide(), 0, EasingCurve.linear())?)?
+    store.insert(VirtualSetPreset.new(PresetId.new(2), "Close", CameraPose.new(250, 500, 2000)?, 60, EasingCurve.ease_in_out())?)?
+    let director = CameraDirector.new(CameraPose.wide(), 0)
+    assert director.active_move().state_at(0)? == CameraPose.wide().state()
+    assert (try { director.request_recall(store, PresetId.new(99), 10)?; false } catch { e => e == PlanError.UnknownPreset(PresetId.new(99)) })
+    assert director.request_recall(store, PresetId.new(2), 10)? is .None
+    assert director.pending() is .Some(_)
+    // Evaluating before the pending frame leaves it queued.
+    let before = director.state_at(5)?
+    assert before == CameraPose.wide().state()
+    assert director.pending() is .Some(_)
+    assert (try { director.state_at(4)?; false } catch { e => e == PlanError.NonMonotonicFrame { requested: 4, last: 5 } })
+    assert (try { director.request_recall(store, PresetId.new(1), 5)?; false } catch { e => e == PlanError.RecallInPast { requested: 5, earliest: 6 } })
+    // Recall is applied atomically at its frame boundary.
+    let at_start = director.state_at(10)?
+    assert at_start == CameraPose.wide().state()
+    assert director.pending() is .None
+    assert director.active_preset() == .Some(PresetId.new(2))
+    let mid = director.state_at(40)?
+    assert mid.zoom() > Rational.ONE
+    let finish = director.state_at(70)?
+    assert finish == CameraPose.new(250, 500, 2000)?.state()
+    // Cancel a pending recall before evaluation.
+    let replacement = director.request_recall(store, PresetId.new(1), 100)?
+    assert replacement is .None
+    assert director.cancel_recall() is .Some(_)
+    assert director.pending() is .None
+}
+
+test "scene validation and compile resolve bindings in order" {
+    let scene = make_scene()
+    let shot = make_shot()
+    validate_scene(scene)?
+    validate_shot(scene, shot)?
+    let desc = compile(scene, shot)?
+    assert desc.set_id.value == 1 && desc.shot_id.value == 1
+    assert desc.camera.preset_id.value == 1 && desc.camera.zoom == 1.0
+    assert desc.layers.len() == 3
+    assert desc.layers[0].id.value == 1
+    assert desc.layers[1].id.value == 2
+    assert desc.layers[2].id.value == 3
+    match desc.layers[0].binding {
+        .Background { source } => assert source.value == 1,
+        _ => assert false
+    }
+    match desc.layers[1].binding {
+        .Talent { talent_id, source, key_source } => {
+            assert talent_id.value == 1 && source.value == 2
+            match key_source {
+                .Some(k) => assert k.value == 4,
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+    match desc.layers[2].binding {
+        .Foreground { source } => assert source.value == 3,
+        _ => assert false
+    }
+}
+
+test "validation error catalogue" {
+    // Duplicate layer id and duplicate z order.
+    let bad_layers: Vec<Layer> = [
+        make_layer(1, 0, .Background),
+        make_layer(1, 0, .Foreground),
+    ]
+    let scene = VirtualSetScene.new(SetId.new(1), Vec.new<TalentId>(), bad_layers, Vec.new<CameraPreset>())
+    assert (try { validate_scene(scene)?; false } catch { e =>
+        e.errors().len() >= 2
+        && e.errors()[0] == .DuplicateLayerId(LayerId.new(1))
+        && e.errors()[1] == .DuplicateZOrder { z_order: 0, first: LayerId.new(1), second: LayerId.new(1) }
+    })
+    // Non-normalized and degenerate geometry.
+    let layers: Vec<Layer> = [
+        Layer.new(LayerId.new(1), 0, NormalizedPlane.rectangle(-0.1, 0.0, 1.0, 1.0), .Background),
+        Layer.new(LayerId.new(2), 1, NormalizedPlane.rectangle(0.5, 0.5, 0.5, 0.5), .Foreground),
+    ]
+    let scene2 = VirtualSetScene.new(SetId.new(1), Vec.new<TalentId>(), layers, Vec.new<CameraPreset>())
+    assert (try { validate_scene(scene2)?; false } catch { e =>
+        e.errors()[0] == .NonNormalizedGeometry(LayerId.new(1))
+        && e.errors()[1] == .DegenerateGeometry(LayerId.new(2))
+    })
+    // Invalid camera position and zoom, duplicate camera id.
+    let cam_layers: Vec<Layer> = [make_layer(1, 0, .Background)]
+    let cameras: Vec<CameraPreset> = [
+        CameraPreset.new(CameraId.new(1), NormalizedPoint.new(1.5, 0.5), 0.0),
+        CameraPreset.new(CameraId.new(1), NormalizedPoint.new(0.5, 0.5), 1.0),
+    ]
+    let scene3 = VirtualSetScene.new(SetId.new(1), Vec.new<TalentId>(), cam_layers, cameras)
+    assert (try { validate_scene(scene3)?; false } catch { e =>
+        has_error(e.errors(), .InvalidCameraPosition(CameraId.new(1)))
+        && has_error(e.errors(), .InvalidCameraZoom(CameraId.new(1)))
+        && has_error(e.errors(), .DuplicateCameraId(CameraId.new(1)))
+    })
+    // Shot set mismatch, missing camera, missing key and binding mismatch.
+    let scene = make_scene()
+    let empty_bindings = ShotBindings.empty()
+    let bad_shot = Shot.new(
+        ShotId.new(2),
+        SetId.new(9),
+        CameraId.new(7),
+        empty_bindings,
+        TransitionIntent.cut(),
+    )
+    assert (try { validate_shot(scene, bad_shot)?; false } catch { e =>
+        has_error(e.errors(), .ShotSetMismatch { expected: SetId.new(1), actual: SetId.new(9) })
+        && has_error(e.errors(), .MissingCamera(CameraId.new(7)))
+        && has_error(e.errors(), .MissingBinding { layer_id: LayerId.new(1), kind: .Background })
+        && has_error(e.errors(), .MissingBinding { layer_id: LayerId.new(2), kind: .Talent })
+        && has_error(e.errors(), .MissingBinding { layer_id: LayerId.new(3), kind: .Foreground })
+        && has_error(e.errors(), .MissingKeyBinding(TalentId.new(1)))
+    })
+    // Binding talent mismatch and unexpected key binding.
+    let backgrounds: Vec<BackgroundBinding> = [BackgroundBinding.new(LayerId.new(1), input(1))]
+    let foregrounds: Vec<ForegroundBinding> = [ForegroundBinding.new(LayerId.new(3), input(3))]
+    let talents: Vec<TalentBinding> = [TalentBinding.new(LayerId.new(2), TalentId.new(2), input(2))]
+    let keys: Vec<KeyBinding> = [KeyBinding.new(TalentId.new(2), input(4))]
+    let mismatched = Shot.new(
+        ShotId.new(1),
+        SetId.new(1),
+        CameraId.new(1),
+        ShotBindings.new(backgrounds, foregrounds, talents, keys),
+        TransitionIntent.cut(),
+    )
+    assert (try { validate_shot(scene, mismatched)?; false } catch { e =>
+        has_error(e.errors(), .BindingTalentMismatch { layer_id: LayerId.new(2), expected: TalentId.new(1), actual: TalentId.new(2) })
+        && has_error(e.errors(), .MissingKeyBinding(TalentId.new(1)))
+        && has_error(e.errors(), .UnexpectedKeyBinding(TalentId.new(2)))
+    })
+}
+
+test "stack validation error catalogue" {
+    let bg = StackLayer.new(LayerId.new(1), .Background, input(1), 0, SetRect.full())
+    let layer = StackLayer.new(LayerId.new(2), .Foreground, input(2), 0, SetRect.new(100, 100, 400, 400))
+    let stack = LayerStack.new([layer, bg])?
+    assert stack.layers()[0].id.value == 1 && stack.layers()[1].id.value == 2
+    assert (try { LayerStack.new(Vec.new<StackLayer>())?; false } catch { e => e == PlanError.EmptyStack })
+    let too_many: Vec<StackLayer> = Vec.new<StackLayer>()
+    let i: u64 = 0
+    while i < MAX_STACK_LAYERS + 1 {
+        too_many.push(StackLayer.new(LayerId.new(i + 1), .Background, input(1), i.to_i64(), SetRect.full()))
+        i += 1
+    }
+    assert (try { LayerStack.new(too_many)?; false } catch { e =>
+        match e {
+            .TooManyStackLayers { actual, maximum } => actual == MAX_STACK_LAYERS + 1 && maximum == MAX_STACK_LAYERS,
+            _ => false
+        }
+    })
+    let no_bg: Vec<StackLayer> = [StackLayer.new(LayerId.new(1), .Foreground, input(1), 0, SetRect.full())]
+    assert (try { LayerStack.new(no_bg)?; false } catch { e => e == PlanError.MissingBackground })
+    let bad_rect = StackLayer.new(LayerId.new(1), .Background, input(1), 0, SetRect.new(10, 0, 10, 100))
+    assert (try { LayerStack.new([bad_rect])?; false } catch { e => e == PlanError.InvalidSetRect(LayerId.new(1)) })
+    let bad_parallax = StackLayer.new(LayerId.new(1), .Background, input(1), 0, SetRect.full()).with_parallax(1001)
+    assert (try { LayerStack.new([bad_parallax])?; false } catch { e => e == PlanError.ParallaxOutOfRange(LayerId.new(1)) })
+    let bad_opacity = bg.with_opacity(1001)
+    assert (try { LayerStack.new([bad_opacity])?; false } catch { e => e == PlanError.OpacityOutOfRange(LayerId.new(1)) })
+    let hook_bg = bg.with_shadow(ShadowHook { offset_x_permille: 0, offset_y_permille: 0, blur_radius_px: 0, opacity_permille: 500 })
+    assert (try { LayerStack.new([hook_bg])?; false } catch { e => e == PlanError.HookOnBackground(LayerId.new(1)) })
+    let bad_reflection = layer.with_reflection(ReflectionHook { axis_y_permille: 300, opacity_permille: 500, fade_permille: 500 })
+    assert (try { LayerStack.new([bg, bad_reflection])?; false } catch { e => e == PlanError.ReflectionAxisInsideLayer(LayerId.new(2)) })
+    let bad_fade = layer.with_reflection(ReflectionHook { axis_y_permille: 500, opacity_permille: 500, fade_permille: 0 })
+    assert (try { LayerStack.new([bg, bad_fade])?; false } catch { e => e == PlanError.InvalidReflectionFade(LayerId.new(2)) })
+    let bad_shadow = layer.with_shadow(ShadowHook { offset_x_permille: -251, offset_y_permille: 0, blur_radius_px: 0, opacity_permille: 500 })
+    assert (try { LayerStack.new([bg, bad_shadow])?; false } catch { e => e == PlanError.ShadowOffsetOutOfRange(LayerId.new(2)) })
+    let bad_blur = layer.with_shadow(ShadowHook { offset_x_permille: 0, offset_y_permille: 0, blur_radius_px: 65, opacity_permille: 500 })
+    assert (try { LayerStack.new([bg, bad_blur])?; false } catch { e => e == PlanError.ShadowBlurTooLarge { layer_id: LayerId.new(2), radius_px: 65, maximum: MAX_SHADOW_BLUR_PX } })
+    let dup_z: Vec<StackLayer> = [
+        bg
+        StackLayer.new(LayerId.new(2), .Background, input(2), 0, SetRect.full())
+    ]
+    assert (try { LayerStack.new(dup_z)?; false } catch { e => e == PlanError.DuplicateBandZOrder { z_order: 0, first: LayerId.new(1), second: LayerId.new(2) } })
+    let dup_id: Vec<StackLayer> = [
+        bg
+        StackLayer.new(LayerId.new(1), .Foreground, input(2), 0, SetRect.full())
+    ]
+    assert (try { LayerStack.new(dup_id)?; false } catch { e => e == PlanError.DuplicateStackLayer(LayerId.new(1)) })
+    let dup_talent: Vec<StackLayer> = [
+        bg
+        StackLayer.new(LayerId.new(2), .Talent { talent_id: TalentId.new(1), key: .FillAlpha }, input(2), 0, SetRect.full())
+        StackLayer.new(LayerId.new(3), .Talent { talent_id: TalentId.new(1), key: .FillAlpha }, input(3), 1, SetRect.full())
+    ]
+    assert (try { LayerStack.new(dup_talent)?; false } catch { e => e == PlanError.DuplicateTalentSlot(TalentId.new(1)) })
+    assert (try { OutputSize.new(0, 10)?; false } catch { e => e == PlanError.InvalidOutputSize { width: 0, height: 10 } })
+    assert (try { OutputSize.new(MAX_OUTPUT_DIMENSION + 1, 10)?; false } catch { e => e == PlanError.InvalidOutputSize { width: MAX_OUTPUT_DIMENSION + 1, height: 10 } })
+}
+
+test "plan frame projects shadows reflections and parallax" {
+    let bg = StackLayer.new(LayerId.new(1), .Background, input(1), 0, SetRect.full())
+    let talent = StackLayer.new(
+        LayerId.new(2),
+        .Talent { talent_id: TalentId.new(1), key: .FillAlpha },
+        input(2),
+        0,
+        SetRect.new(100, 200, 300, 400),
+    ).with_shadow(ShadowHook { offset_x_permille: 10, offset_y_permille: 10, blur_radius_px: 4, opacity_permille: 500 })
+     .with_reflection(ReflectionHook { axis_y_permille: 600, opacity_permille: 500, fade_permille: 500 })
+    let foreground = StackLayer.new(LayerId.new(3), .Foreground, input(3), 0, SetRect.full()).with_parallax(0)
+    let stack = LayerStack.new([foreground, talent, bg])?
+    let output = OutputSize.new(100, 50)?
+    let wide = CameraPose.wide().state()
+    let plan = plan_frame(stack, wide, output, 42)?
+    assert plan.frame == 42
+    // bg, then talent shadow/reflection/self, then foreground.
+    assert plan.layers.len() == 5
+    assert plan.layers[0].layer_id.value == 1
+    assert plan.layers[1].layer_id.value == 2
+    assert plan.layers[1].element is .Shadow { .. }
+    assert plan.layers[1].opacity == Rational.new(1, 2)?
+    assert plan.layers[1].rect.left == Rational.integer(11)
+    assert plan.layers[1].rect.top == Rational.new(21, 2)?
+    match plan.layers[1].element {
+        .Shadow { blur_radius_px, .. } => assert blur_radius_px == Rational.integer(4),
+        _ => assert false
+    }
+    assert plan.layers[2].element is .Reflection { .. }
+    assert plan.layers[2].flip_vertical
+    assert plan.layers[2].opacity == Rational.new(1, 2)?
+    assert plan.layers[2].rect.top == Rational.integer(40)
+    assert plan.layers[2].rect.bottom == Rational.integer(50)
+    match plan.layers[2].element {
+        .Reflection { fade_start_y, fade_end_y, .. } => {
+            assert fade_start_y == Rational.integer(40)
+            assert fade_end_y == Rational.integer(45)
+        }
+        _ => assert false
+    }
+    assert plan.layers[3].layer_id.value == 2
+    assert plan.layers[3].rect.left == Rational.integer(10)
+    assert plan.layers[3].rect.right == Rational.integer(30)
+    assert plan.layers[3].rect.top == Rational.integer(10)
+    assert plan.layers[3].rect.bottom == Rational.integer(20)
+    assert plan.layers[4].layer_id.value == 3
+    assert plan.layers[4].rect.left == Rational.ZERO
+    assert plan.layers[4].rect.right == Rational.integer(100)
+    // Parallax 0 locks a full-screen layer to the output even at 2x zoom.
+    let zoomed = CameraPose.new(0, 0, 2000)?.state()
+    let locked = plan_frame(stack, zoomed, output, 0)?
+    assert locked.camera.pan_x() == Rational.new(1, 4)?
+    assert locked.layers[4].rect.left == Rational.ZERO
+    assert locked.layers[4].rect.right == Rational.integer(100)
+}
+
+test "normalized geometry and projective quad mapping" {
+    assert NormalizedPoint.new(0.0, 1.0).is_normalized()
+    assert NormalizedPoint.new(-0.1, 0.5).is_normalized() == false
+    let rect = NormalizedPlane.rectangle(0.25, 0.25, 0.75, 0.75)
+    assert rect.is_valid()
+    assert NormalizedPlane.rectangle(0.5, 0.5, 0.5, 0.5).is_degenerate()
+    let bowtie = NormalizedPlane.new(NormalizedCorners.new(
+        NormalizedPoint.new(0.0, 0.0),
+        NormalizedPoint.new(1.0, 1.0),
+        NormalizedPoint.new(1.0, 0.0),
+        NormalizedPoint.new(0.0, 1.0),
+    ))
+    assert bowtie.is_degenerate()
+    let h = rect.homography()
+    assert h.map_uv(0.0, 0.0) == NormalizedPoint.new(0.25, 0.25)
+    assert h.map_uv(1.0, 0.0) == NormalizedPoint.new(0.75, 0.25)
+    assert h.map_uv(0.0, 1.0) == NormalizedPoint.new(0.25, 0.75)
+    assert h.map_uv(1.0, 1.0) == NormalizedPoint.new(0.75, 0.75)
+    let center = h.map_uv(0.5, 0.5)
+    assert center.x > 0.499 && center.x < 0.501 && center.y > 0.499 && center.y < 0.501
+    let uv = h.unmap_uv(center)
+    match uv {
+        .Some(pair) => assert pair.0 > 0.499 && pair.0 < 0.501 && pair.1 > 0.499 && pair.1 < 0.501,
+        .None => assert false
+    }
+    assert h.unmap_uv(NormalizedPoint.new(0.1, 0.1)) is .None
+    // Trapezoid video-wall plane round-trips through the projective map.
+    let wall = NormalizedPlane.new(NormalizedCorners.new(
+        NormalizedPoint.new(0.2, 0.1),
+        NormalizedPoint.new(0.8, 0.15),
+        NormalizedPoint.new(0.9, 0.9),
+        NormalizedPoint.new(0.1, 0.85),
+    ))
+    let p = wall.map_uv(0.3, 0.7)
+    assert p.x > 0.0 && p.x < 1.0 && p.y > 0.0 && p.y < 1.0
+    assert wall.contains(p)
+    match wall.unmap(p) {
+        .Some(pair) => assert pair.0 > 0.298 && pair.0 < 0.302 && pair.1 > 0.698 && pair.1 < 0.702,
+        .None => assert false
+    }
+    assert wall.contains(NormalizedPoint.new(0.0, 0.0)) == false
+}
+
+test "camera basis projection rays and quad intersection" {
+    let eye = math.Vec3.new(0.0, 0.0, 5.0)
+    let target = math.Vec3.ZERO
+    let up = math.Vec3.Y
+    let basis = look_at(eye, target, up)?
+    assert basis.forward.x == 0.0 && basis.forward.y == 0.0 && basis.forward.z < -0.99
+    assert basis.right.x > 0.99 && basis.up.y > 0.99
+    assert basis.right.dot(basis.up).abs() < 1.0e-5
+    assert basis.right.dot(basis.forward).abs() < 1.0e-5
+    assert basis.up.dot(basis.forward).abs() < 1.0e-5
+    // Parallel up fallback still produces a finite orthonormal basis.
+    let fallback = look_at(eye, target, math.Vec3.new(0.0, 0.0, 1.0))?
+    assert fallback.right.length() > 0.99 && fallback.up.length() > 0.99
+    assert fallback.right.dot(fallback.forward).abs() < 1.0e-5
+    assert (try { look_at(math.Vec3.new(1.0, 1.0, 1.0), math.Vec3.new(1.0, 1.0, 1.0), up)?; false } catch { e => e == CameraError.DegenerateViewDirection })
+
+    let fov = fov_y_from_focal(50.0, 36.0)?
+    assert fov > 0.5 && fov < 0.7
+    let focal = focal_from_fov_y(fov, 36.0)?
+    assert focal > 49.9 && focal < 50.1
+    assert (try { fov_y_from_focal(0.0, 36.0)?; false } catch { e => e == CameraError.InvalidFocalLength })
+    assert (try { focal_from_fov_y(PI_F32, 36.0)?; false } catch { e => e == CameraError.InvalidFov })
+
+    let pose = CameraPose3D.new(eye, target, up, fov)?
+    let cam = PerspectiveCamera.new(pose, 16.0 / 9.0)?
+    let center = match cam.project(math.Vec3.ZERO)? {
+        .Some(v) => v
+        .None => { assert false; Projected3D { uv: NormalizedPoint.new(0.5, 0.5), depth: 0.0 } }
+    }
+    assert center.uv.x > 0.499 && center.uv.x < 0.501 && center.uv.y > 0.499 && center.uv.y < 0.501
+    assert center.depth > 4.9 && center.depth < 5.1
+    let off = match cam.project(math.Vec3.new(0.5, 0.25, 0.0))? {
+        .Some(v) => v
+        .None => { assert false; Projected3D { uv: NormalizedPoint.new(0.5, 0.5), depth: 0.0 } }
+    }
+    assert off.uv.x > 0.5 && off.uv.y < 0.5
+    assert (cam.project(math.Vec3.new(0.0, 0.0, 10.0))?) is .None
+    let ray = cam.ray(center.uv)?
+    assert ray.direction.z < -0.99 && ray.direction.x.abs() < 1.0e-4
+    let hit = match intersect_plane(ray, math.Vec3.ZERO, math.Vec3.Z) {
+        .Some(h) => h
+        .None => { assert false; PlaneHit { t: 0.0, point: math.Vec3.ZERO } }
+    }
+    assert hit.t > 4.9 && hit.t < 5.1
+    assert intersect_plane(ray, math.Vec3.ZERO, math.Vec3.Z) is .Some(_)
+    let parallel = CameraRay { origin: eye, direction: math.Vec3.X }
+    assert intersect_plane(parallel, math.Vec3.ZERO, math.Vec3.Z) is .None
+
+    let corners: [math.Vec3; 4] = [
+        math.Vec3.new(-1.0, 1.0, 0.0),
+        math.Vec3.new(1.0, 1.0, 0.0),
+        math.Vec3.new(1.0, -1.0, 0.0),
+        math.Vec3.new(-1.0, -1.0, 0.0),
+    ]
+    let qhit = match intersect_quad(ray, corners) {
+        .Some(h) => h
+        .None => { assert false; QuadHit { t: 0.0, point: math.Vec3.ZERO, u: 0.0, v: 0.0 } }
+    }
+    assert qhit.u > 0.499 && qhit.u < 0.501 && qhit.v > 0.499 && qhit.v < 0.501
+    let miss_ray = CameraRay { origin: math.Vec3.new(0.0, 0.0, 5.0), direction: math.Vec3.new(1.0, 0.0, 0.0) }
+    assert intersect_quad(miss_ray, corners) is .None
+}
+
+test "camera track keyframes and rational easing" {
+    let a = CameraPose3D.new(math.Vec3.new(0.0, 0.0, 5.0), math.Vec3.ZERO, math.Vec3.Y, 0.8)?
+    let b = CameraPose3D.new(math.Vec3.new(0.0, 0.0, 3.0), math.Vec3.new(0.0, 0.0, -1.0), math.Vec3.Y, 0.6)?
+    let track = CameraTrack.new(a, 0, EasingCurve.linear())
+    track.add_keyframe(CameraKeyframe.new(10, b))?
+    assert track.keyframes().len() == 2
+    assert track.sample(0)? == a
+    assert track.sample(10)? == b
+    let mid = track.sample(5)?
+    assert mid.position.z > 3.9 && mid.position.z < 4.1
+    assert mid.fov_y_rad > 0.69 && mid.fov_y_rad < 0.71
+    assert (try { track.add_keyframe(CameraKeyframe.new(10, b))?; false } catch { e => e == PlanError.NonMonotonicFrame { requested: 10, last: 10 } })
+    assert (try { CameraTrack.from_keyframes(Vec.new<CameraKeyframe>(), EasingCurve.linear())?; false } catch { e => e == PlanError.EmptyStack })
+    assert (try { CameraPose3D.new(math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.Y, 0.8)?; false } catch { e => e == CameraError.DegenerateViewDirection })
+}
+
+test "property: rational arithmetic and ordering" (seed: u64, mut t: std.Tape) {
+    for trial in 0..64 {
+        let _ = trial
+        let n1 = t.int_span(-500, 500)
+        let d1 = t.int_span(1, 200)
+        let n2 = t.int_span(-500, 500)
+        let d2 = t.int_span(1, 200)
+        let a = Rational.new(n1, d1)?
+        let b = Rational.new(n2, d2)?
+        assert Rational.new(n1 * 2, d1 * 2)? == a
+        assert Rational.new(-n1, -d1)? == a
+        assert a.checked_add(b)?.checked_sub(b)? == a
+        assert (a < b) == (n1 * d2 < n2 * d1)
+        assert (a == b) == (n1 * d2 == n2 * d1)
+        let prod = a.checked_mul(b)?
+        let back = prod.checked_div(b)?
+        assert back == a
+    }
+}
+
+test "property: video wall projective mapping roundtrip" (seed: u64, mut t: std.Tape) {
+    for trial in 0..48 {
+        let _ = trial
+        let left = t.uint_span(0, 300).to_f32() / 1000.0
+        let top = t.uint_span(0, 300).to_f32() / 1000.0
+        let right = t.uint_span(700, 1000).to_f32() / 1000.0
+        let bottom = t.uint_span(700, 1000).to_f32() / 1000.0
+        let plane = NormalizedPlane.rectangle(left, top, right, bottom)
+        let u = t.uint_span(0, 1000).to_f32() / 1000.0
+        let v = t.uint_span(0, 1000).to_f32() / 1000.0
+        let p = plane.map_uv(u, v)
+        assert p.x >= -1.0e-4 && p.x <= 1.000_1 && p.y >= -1.0e-4 && p.y <= 1.000_1
+        assert plane.contains(p)
+        match plane.unmap(p) {
+            .Some(pair) => {
+                let du = pair.0 - u
+                let dv = pair.1 - v
+                assert (if du < 0.0 { -du } else { du }) < 1.0e-3
+                assert (if dv < 0.0 { -dv } else { dv }) < 1.0e-3
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "property: camera projection ray roundtrip stays in screen bounds" (seed: u64, mut t: std.Tape) {
+    let pose = CameraPose3D.new(math.Vec3.new(0.0, 1.5, 6.0), math.Vec3.ZERO, math.Vec3.Y, 0.8)?
+    let cam = PerspectiveCamera.new(pose, 16.0 / 9.0)?
+    for trial in 0..48 {
+        let _ = trial
+        let u = t.uint_span(100, 900).to_f32() / 1000.0
+        let v = t.uint_span(100, 900).to_f32() / 1000.0
+        let uv = NormalizedPoint.new(u, v)
+        let ray = cam.ray(uv)?
+        let hit = match intersect_plane(ray, math.Vec3.ZERO, math.Vec3.Z) {
+            .Some(h) => h
+            .None => { assert false; PlaneHit { t: 0.0, point: math.Vec3.ZERO } }
+        }
+        let projected = match cam.project(hit.point)? {
+            .Some(v) => v
+            .None => { assert false; Projected3D { uv: NormalizedPoint.new(0.0, 0.0), depth: 0.0 } }
+        }
+        assert projected.uv.x >= 0.0 && projected.uv.x <= 1.0
+        assert projected.uv.y >= 0.0 && projected.uv.y <= 1.0
+        let du = projected.uv.x - u
+        let dv = projected.uv.y - v
+        assert (if du < 0.0 { -du } else { du }) < 1.0e-3
+        assert (if dv < 0.0 { -dv } else { dv }) < 1.0e-3
+        // A point sampled along the ray projects back to the same screen UV.
+        let p = math.Vec3.new(
+            ray.origin.x + ray.direction.x * 2.0,
+            ray.origin.y + ray.direction.y * 2.0,
+            ray.origin.z + ray.direction.z * 2.0,
+        )
+        let p2 = match cam.project(p)? {
+            .Some(v) => v
+            .None => { assert false; Projected3D { uv: NormalizedPoint.new(0.0, 0.0), depth: 0.0 } }
+        }
+        assert p2.uv.x >= 0.0 && p2.uv.x <= 1.0 && p2.uv.y >= 0.0 && p2.uv.y <= 1.0
+    }
+}
+
+// verify model: camera director recall transitions stay valid and monotonic.
+@derive(Copy, std.Eq, std.Ord, std.Hash)
+priv enum DirectorAct {
+    Request { at: u64 }
+    Cancel
+    Eval { frame: u64 }
+}
+
+@derive(Copy, std.Eq, std.Ord, std.Hash)
+priv struct DirectorState {
+    pub has_last: bool
+    pub last: u64
+    pub pending: bool
+    pub pending_at: u64
+    pub moving: bool
+}
+
+@derive(Copy)
+priv struct DirectorModel {}
+
+impl verify.Named<DirectorAct> for DirectorModel {
+    fn action_name(m: Self, a: DirectorAct) -> str {
+        let _ = m
+        match a {
+            .Request { at } => "request ${at}"
+            .Cancel => "cancel"
+            .Eval { frame } => "eval ${frame}"
+        }
+    }
+}
+
+impl verify.Model<DirectorState, DirectorAct> for DirectorModel {
+    fn init(m: Self, mut out: Vec<DirectorState>) {
+        let _ = m
+        out.push(DirectorState {
+            has_last: false
+            last: 0
+            pending: false
+            pending_at: 0
+            moving: false
+        })
+    }
+
+    fn actions(m: Self, s: DirectorState, mut out: Vec<DirectorAct>) {
+        let _ = m
+        for at in 0..=5 {
+            if !s.has_last || at > s.last {
+                out.push(.Request { at })
+            }
+        }
+        out.push(.Cancel)
+        for frame in 0..=5 {
+            if !s.has_last || frame >= s.last {
+                out.push(.Eval { frame })
+            }
+        }
+    }
+
+    fn step(m: Self, s: DirectorState, a: DirectorAct) -> Option<DirectorState> {
+        let _ = m
+        match a {
+            .Request { at } => {
+                if s.has_last && at <= s.last {
+                    return .None
+                }
+                .Some(DirectorState { pending: true, pending_at: at, ..s })
+            }
+            .Cancel => .Some(DirectorState { pending: false, ..s }),
+            .Eval { frame } => {
+                if s.has_last && frame < s.last {
+                    return .None
+                }
+                if s.pending && s.pending_at <= frame {
+                    .Some(DirectorState {
+                        has_last: true
+                        last: frame
+                        pending: false
+                        pending_at: s.pending_at
+                        moving: true
+                    })
+                } else {
+                    .Some(DirectorState {
+                        has_last: true
+                        last: frame
+                        pending: s.pending
+                        pending_at: s.pending_at
+                        moving: s.moving
+                    })
+                }
+            }
+        }
+    }
+
+    fn check(m: Self, s: DirectorState, mut broken: Vec<verify.FailureId>) {
+        let _ = m
+        if s.last > 5 || s.pending_at > 5 {
+            broken.push(verify.FailureId.in_suite("virtualset", "range", verify.FailureKind.Custom("frame out of model range")))
+        }
+        if s.pending && s.has_last && s.pending_at <= s.last {
+            broken.push(verify.FailureId.in_suite("virtualset", "pending", verify.FailureKind.Custom("pending recall in past")))
+        }
+        if s.moving && !s.has_last {
+            broken.push(verify.FailureId.in_suite("virtualset", "moving", verify.FailureKind.Custom("moving before evaluation")))
+        }
+    }
+}
+
+test "verify model: camera director recall transitions are monotonic" {
+    let sp = verify.spec<DirectorModel, DirectorState, DirectorAct>(DirectorModel {})
+    let report = sp.try_explore(verify.ExploreOptions { name: "virtualset-director", max_states: .Some(100_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}

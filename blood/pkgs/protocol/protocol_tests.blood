@@ -1,0 +1,1624 @@
+namespace freemix.protocol
+
+priv fn id1() -> WireInputId {
+    WireInputId { value: 1 }
+}
+
+priv fn id2() -> WireInputId {
+    WireInputId { value: 2 }
+}
+
+priv fn out1() -> WireOutputId {
+    WireOutputId { value: 1 }
+}
+
+priv fn target1() -> WireStreamTargetId {
+    WireStreamTargetId { value: 1 }
+}
+
+priv fn test_server() -> ServerIdentity {
+    ServerIdentity {
+        engine_id: "engine-1",
+        project_id: "project-1",
+        state_epoch: 4,
+        log_id: "log-1",
+    }
+}
+
+priv fn test_engine() -> EngineIdentity {
+    EngineIdentity {
+        engine_id: "engine-1",
+        state_epoch: 4,
+        log_id: "log-1",
+    }
+}
+
+priv fn test_caps() -> CapabilityReportSummary {
+    CapabilityReportSummary {
+        digest: "abc123",
+        total: 3,
+        available: 2,
+        degraded: 1,
+        unavailable: 0,
+    }
+}
+
+priv fn zero_grid(cells: u64) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new()
+    for _ in 0..cells {
+        out.push(0u16)
+    }
+    out
+}
+
+priv fn byte_vec(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < n {
+        out.push((i % 251).to_u8())
+        i += 1
+    }
+    out
+}
+
+priv fn test_health() -> DaemonHealth {
+    DaemonHealth {
+        uptime_ms: 100_000,
+        cpu_permille: Option.Some(250),
+        gpu_permille: Option.Some(125),
+        alerts: [
+            HealthAlert {
+                rule: .CpuSaturated,
+                severity: .Warning,
+                since_ms: 50_000,
+                value_milli: Option.Some(750_000),
+                acknowledged_until_ms: Option.None,
+            },
+        ],
+        notifications: [
+            HealthNotification {
+                sequence: 1,
+                rule: .CpuSaturated,
+                severity: .Warning,
+                kind: .Firing,
+                at_ms: 50_000,
+                value_milli: Option.Some(750_000),
+            },
+        ],
+        silences: [
+            HealthSilence { rule: .DiskLow, until_ms: 200_000 },
+        ],
+    }
+}
+
+priv fn test_snapshot() -> SnapshotMessage {
+    SnapshotMessage {
+        engine: test_engine(),
+        revision: 7,
+        show_name: "Demo",
+        inputs: [
+            InputStatus {
+                input: id1(),
+                name: "CAM 1",
+                lifecycle: InputLifecycleStatus {
+                    category: "camera",
+                    color_label: "blue",
+                    paused: false,
+                    closed: false,
+                    offline: Option.None,
+                },
+            },
+        ],
+        outputs: [
+            OutputStatus {
+                output: out1(),
+                name: "Program",
+                aux_bus: Option.None,
+                mix_minus: Option.None,
+            },
+        ],
+        desired_program: id1(),
+        desired_preview: id2(),
+        realized_program: id1(),
+        realized_preview: id2(),
+        desired_manual_transition: .Inactive,
+        realized_manual_transition: .Inactive,
+        desired_fade_to_black: FadeToBlackState {
+            target_active: false,
+            position: FadeToBlackPosition.live(),
+        },
+        realized_fade_to_black: FadeToBlackState {
+            target_active: false,
+            position: FadeToBlackPosition.live(),
+        },
+        streams: [],
+        recordings: [],
+        edit_locks: EditLockStatus { project: false, inputs: [] },
+        edit_history: EditHistoryStatus.empty(),
+        input_video_delays: [WireInputVideoDelay { input: id1(), frames: 2 }],
+        frame_rate: freemix.types.FPS_25,
+        playlist_follows: false,
+        media_states: 0,
+        paged_states: 0,
+        frozen_inputs: [id1()],
+    }
+}
+
+priv fn test_scope_report() -> ScopeReportMessage {
+    ScopeReportMessage {
+        server: test_server(),
+        sequence: 6,
+        frame: 8,
+        settings: ScopeMonitorSettings {
+            point: .Program,
+            waveform: true,
+            parade: false,
+            vectorscope: false,
+            histogram: true,
+            split: .None,
+            cadence_frames: 4,
+        },
+        origin: .Simulated,
+        waveform: Option.Some(zero_grid(SCOPE_REPORT_WAVEFORM_CELLS)),
+        parade: Option.None,
+        vectorscope: Option.None,
+        histogram: Option.Some(zero_grid(SCOPE_REPORT_HISTOGRAM_CELLS)),
+    }
+}
+
+priv fn test_replay_status() -> ReplayStatusMessage {
+    ReplayStatusMessage {
+        server: test_server(),
+        sequence: 7,
+        request_id: Option.Some("req-3"),
+        feed: .Synthetic,
+        settings: ReplaySettings.default(),
+        root: "/tmp/replay",
+        live_frame: Option.Some(100),
+        mark_in: Option.Some(90),
+        mark_out: Option.None,
+        recorded: [
+            ReplaySourceStatus {
+                input: id1(),
+                segments: 2,
+                bytes: 2048,
+                first_frame: Option.Some(1),
+                last_frame: Option.Some(100),
+            },
+        ],
+        events: [
+            ReplayEventStatus {
+                id: 1,
+                name: "Goal",
+                in_frame: 50,
+                out_frame: 80,
+                angles: [id1()],
+                complete: true,
+            },
+        ],
+        lists: [
+            ReplayListStatus {
+                id: 1,
+                name: "Top",
+                entries: [
+                    ReplayListEntry {
+                        event: 1,
+                        angle: Option.None,
+                        marks: Option.None,
+                        speed: Option.Some(.Half),
+                    },
+                ],
+            },
+        ],
+        players: [
+            ReplayPlayerStatus {
+                input: id2(),
+                event: Option.Some(1),
+                angle: Option.Some(id1()),
+                speed: .Full,
+                rate_milli: 0,
+                shuttling: false,
+                playing: false,
+                frame: Option.Some(50),
+                playlist: [ReplayPlaylistEntry { event: 1, angle: Option.None, speed: .Full }],
+                playlist_index: Option.Some(0),
+                linked: Option.None,
+                live: false,
+            },
+        ],
+        storage: Option.Some(ReplayStorageStatus {
+            free_bytes: 1_000_000,
+            bytes_per_second: 5_000,
+            remaining_seconds: Option.Some(100),
+            level: .Ok,
+            smart: Option.Some(ReplaySmartStatus {
+                health: .Passed,
+                temperature_celsius: Option.Some(35),
+                percentage_used: Option.Some(12),
+            }),
+        }),
+    }
+}
+
+priv fn test_reel_status() -> ReelStatusMessage {
+    ReelStatusMessage {
+        server: test_server(),
+        sequence: 8,
+        request_id: Option.Some("req-4"),
+        reels: [
+            ReelStatus {
+                id: 1,
+                spec: ReelSpec {
+                    id: 1,
+                    name: "Best",
+                    clips: [
+                        ReelClip {
+                            event: 1,
+                            angle: id1(),
+                            trim_in_frames: 10,
+                            trim_out_frames: 20,
+                            speed_percent: 50,
+                            reverse: false,
+                            dissolve_frames: 0,
+                        },
+                    ],
+                    music: Option.None,
+                },
+                total_frames: Option.Some(120),
+                error: Option.None,
+            },
+        ],
+        exports: [
+            ReelExportStatus {
+                job: 1,
+                reel: 1,
+                destination: "/tmp/out.mp4",
+                state: .Running,
+                completed_frames: 30,
+                total_frames: Option.Some(120),
+                bytes: Option.Some(1_024),
+                failure: Option.None,
+            },
+        ],
+    }
+}
+
+priv fn test_audio_meters() -> AudioMetersMessage {
+    AudioMetersMessage {
+        server: test_server(),
+        sequence: 1,
+        frame: 10,
+        start_sample: 0,
+        end_sample: 1_024,
+        master: [AudioMeterChannel { peak_millionths: 500_000, rms_millionths: 200_000 }],
+        inputs: [
+            InputAudioMeters {
+                input: id1(),
+                channels: [AudioMeterChannel { peak_millionths: 100_000, rms_millionths: 50_000 }],
+            },
+        ],
+        monitor: Option.Some(AudioMonitorMeters {
+            solo: false,
+            output: .Playing,
+            channels: [AudioMeterChannel { peak_millionths: 300_000, rms_millionths: 100_000 }],
+        }),
+    }
+}
+
+priv fn test_stream_status() -> StreamStatusMessage {
+    StreamStatusMessage {
+        server: test_server(),
+        sequence: 2,
+        samples: [
+            StreamStatusSample {
+                target: target1(),
+                realized: .Live,
+                connected: true,
+                muxed_bytes: 1_000,
+                enqueued_pairs: 10,
+                dropped_pairs: 0,
+                reconnects: 1,
+                uptime_ms: 500,
+                bitrate_kbps: 4_500,
+                failure: Option.None,
+                local: Option.Some(StreamLocalStatus {
+                    segments: 3,
+                    target_duration_ms: 2_000,
+                    free_bytes: 1_000_000,
+                }),
+            },
+        ],
+    }
+}
+
+priv fn test_recorder_status() -> RecorderStatusMessage {
+    RecorderStatusMessage {
+        server: test_server(),
+        sequence: 3,
+        samples: [
+            RecorderStatusSample {
+                recorder: WireRecorderSlot { value: 1 },
+                realized: .Recording,
+                elapsed_ms: 5_000,
+                failure: Option.None,
+                free_bytes: Option.Some(1_000_000),
+                remaining_seconds: Option.Some(3_600),
+            },
+        ],
+    }
+}
+
+priv fn test_source_sync() -> SourceSyncStatusMessage {
+    SourceSyncStatusMessage {
+        server: test_server(),
+        sequence: 4,
+        sources: [
+            SourceSyncSample {
+                input: id1(),
+                kind: .Capture,
+                state: .Running,
+                input_rate_hz: 48_000,
+                output_rate_hz: 48_000,
+                drift_mppm: 12_000,
+                correction_mppm: -12_000,
+                buffer_us: 20_000,
+                target_us: 20_000,
+                resyncs: 0,
+                underruns: 1,
+                overruns: 0,
+                picture_drops: 0,
+                picture_repeats: 0,
+                restarts: 1,
+            },
+        ],
+    }
+}
+
+priv fn test_diagnostics() -> DiagnosticsResponse {
+    DiagnosticsResponse {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        request_id: "req-5",
+        engine: test_engine(),
+        current_revision: 7,
+        oldest_retained_revision: Option.Some(1),
+        newest_retained_revision: Option.Some(7),
+        subscriber_count: 1,
+        retained_events_limit: 1_024,
+        subscriber_limit: 8,
+        subscriber_queue_limit: 256,
+        source_sync: [
+            SourceSyncSample {
+                input: id1(),
+                kind: .Stream,
+                state: .Priming,
+                input_rate_hz: 48_000,
+                output_rate_hz: 48_000,
+                drift_mppm: -500,
+                correction_mppm: 500,
+                buffer_us: 10_000,
+                target_us: 10_000,
+                resyncs: 0,
+                underruns: 0,
+                overruns: 0,
+                picture_drops: 0,
+                picture_repeats: 0,
+                restarts: 0,
+            },
+        ],
+        health: test_health(),
+        production_clocks: [
+            ProductionClockStatus {
+                name: "clock-1",
+                kind: .Timer,
+                state: .Running,
+                text: "00:01:00",
+                value_ms: Option.Some(60_000),
+                expired: false,
+                zone: Option.None,
+            },
+        ],
+    }
+}
+
+priv fn sample_messages() -> Vec<WireMessage> {
+    let engine = test_engine()
+    let server = test_server()
+    let out: Vec<WireMessage> = Vec.new()
+
+    out.push(WireMessage.Client(ClientMessage.Handshake(HandshakeRequest {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        build: "0.1.0",
+        client_type: .Studio,
+        desired_role: .Operator,
+        resume_cursor: Option.None,
+    })))
+    out.push(WireMessage.Client(ClientMessage.Command(CommandMessage {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        id: "req-8",
+        idempotency_key: "idem-1",
+        expected_revision: Option.Some(7),
+        deadline_ms: Option.Some(1_000),
+        payload: .Transition { kind: .Fade, duration_frames: 30 },
+    })))
+    out.push(WireMessage.Client(ClientMessage.Command(CommandMessage {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        id: "req-8b",
+        idempotency_key: "idem-2",
+        expected_revision: Option.None,
+        deadline_ms: Option.None,
+        payload: .PageNavigate { input: id1(), navigation: .Next },
+    })))
+    out.push(WireMessage.Client(ClientMessage.Command(CommandMessage {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        id: "req-8c",
+        idempotency_key: "idem-3",
+        expected_revision: Option.None,
+        deadline_ms: Option.None,
+        payload: .Replay { operation: .Play { input: id2(), speed: .Half } },
+    })))
+    out.push(WireMessage.Client(ClientMessage.Command(CommandMessage {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        id: "req-8d",
+        idempotency_key: "idem-4",
+        expected_revision: Option.None,
+        deadline_ms: Option.None,
+        payload: .Reel { operation: .Delete { reel: 1 } },
+    })))
+    out.push(WireMessage.Client(ClientMessage.Command(CommandMessage {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        id: "req-8e",
+        idempotency_key: "idem-5",
+        expected_revision: Option.None,
+        deadline_ms: Option.None,
+        payload: .SetScript {
+            script: 1,
+            spec: ScriptSpec { name: "intro", source: "cut" },
+            position: Option.None,
+        },
+    })))
+    out.push(WireMessage.Client(ClientMessage.HeartbeatAcknowledgement(
+        HeartbeatAcknowledgementMessage {
+            server: server.clone(),
+            heartbeat_sequence: 3,
+            received_at_ms: 150,
+        },
+    )))
+    out.push(WireMessage.Client(ClientMessage.InputThumbnailSubscription(
+        InputThumbnailSubscription { enabled: true },
+    )))
+    out.push(WireMessage.Client(ClientMessage.PagedPageRequest(PagedPageRequest {
+        request_id: "req-9",
+        input: id1(),
+        page: 1,
+        thumbnail: false,
+    })))
+    out.push(WireMessage.Client(ClientMessage.SlideshowSlidesRequest(
+        SlideshowSlidesRequest {
+            request_id: "req-10",
+            input: id1(),
+            offset: 0,
+            limit: 10,
+        },
+    )))
+    out.push(WireMessage.Client(ClientMessage.ReplayStatusRequest(
+        ReplayStatusRequest { request_id: "req-11" },
+    )))
+    out.push(WireMessage.Client(ClientMessage.ReelStatusRequest(
+        ReelStatusRequest { request_id: "req-12" },
+    )))
+    out.push(WireMessage.Client(ClientMessage.DiagnosticsRequest(DiagnosticsRequest {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        request_id: "req-13",
+    })))
+    out.push(WireMessage.Client(ClientMessage.HealthAlertRequest(HealthAlertRequest {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        request_id: "req-14",
+        rule: .DiskLow,
+        action: .Acknowledge { duration_ms: 1_000 },
+    })))
+    out.push(WireMessage.Client(ClientMessage.TitleRowSourceRequest(
+        TitleRowSourceRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "req-15",
+            input: id1(),
+            operation: .Start { path: "rows.csv", interval_ms: 1_000, keep_live: true },
+        },
+    )))
+
+    out.push(WireMessage.Server(ServerMessage.HandshakeResponse(HandshakeResponse {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        granted_role: .Operator,
+        permissions: ["view", "operate"],
+        capabilities: test_caps(),
+        server: server.clone(),
+        current_revision: 7,
+        outcome: .Snapshot { reason: .NoCursor },
+    })))
+    out.push(WireMessage.Server(ServerMessage.Snapshot(test_snapshot())))
+    out.push(WireMessage.Server(ServerMessage.Event(EventMessage {
+        cursor: EventCursor { engine: engine.clone(), revision: 5 },
+        payload: .InputAdded { input: id1(), name: "Cam" },
+        edit_history: EditHistoryStatus.empty(),
+    })))
+    out.push(WireMessage.Server(ServerMessage.RevisionDelta(RevisionDelta {
+        server: server.clone(),
+        from_revision: 4,
+        to_revision: 6,
+        events: [
+            EventMessage {
+                cursor: EventCursor { engine: engine.clone(), revision: 5 },
+                payload: .InputAdded { input: id1(), name: "Cam" },
+                edit_history: EditHistoryStatus.empty(),
+            },
+            EventMessage {
+                cursor: EventCursor { engine: engine.clone(), revision: 6 },
+                payload: .InputRenamed { input: id1(), name: "Cam 1" },
+                edit_history: EditHistoryStatus.empty(),
+            },
+        ],
+    })))
+    out.push(WireMessage.Server(ServerMessage.DurableEventBatch(DurableEventBatch {
+        cursor: ResumeCursor { server: server.clone(), revision: 5 },
+        events: [
+            DurableEvent { sequence: 0, event_type: "input_added", payload: "{}" },
+            DurableEvent { sequence: 1, event_type: "input_renamed", payload: "{}" },
+        ],
+    })))
+    out.push(WireMessage.Server(ServerMessage.DurableGap(DurableGap {
+        server: server.clone(),
+        requested_after_revision: 2,
+        available_from_revision: 4,
+        current_revision: 5,
+    })))
+    out.push(WireMessage.Server(ServerMessage.RuntimeEvent(RuntimeEventMessage {
+        server: server.clone(),
+        revision: 7,
+        generation: 1,
+        sequence: 9,
+        event: .Realized {
+            domain: "switcher",
+            manual_transition: .Inactive,
+            fade_to_black: FadeToBlackState {
+                target_active: false,
+                position: FadeToBlackPosition.live(),
+            },
+        },
+    })))
+    out.push(WireMessage.Server(ServerMessage.Heartbeat(HeartbeatMessage {
+        server: server.clone(),
+        sequence: 3,
+        sent_at_ms: 100,
+        last_applied: Option.None,
+    })))
+    out.push(WireMessage.Server(ServerMessage.MonitorFrame(MonitorFrameMessage {
+        server: server.clone(),
+        tap: .Program,
+        sequence: 11,
+        frame: 22,
+        input: id1(),
+        origin: .Simulated,
+        width: 640,
+        height: 360,
+        part: 0,
+        parts: 1,
+        data: byte_vec(4),
+    })))
+    out.push(WireMessage.Server(ServerMessage.InputThumbnail(InputThumbnailMessage {
+        server: server.clone(),
+        input: id1(),
+        item: Option.Some(3),
+        sequence: 4,
+        origin: .Native,
+        age_ms: 120,
+        width: 160,
+        height: 90,
+        data: byte_vec(3),
+    })))
+    out.push(WireMessage.Server(ServerMessage.ScopeReport(test_scope_report())))
+    out.push(WireMessage.Server(ServerMessage.AudioMeters(test_audio_meters())))
+    out.push(WireMessage.Server(ServerMessage.StreamStatus(test_stream_status())))
+    out.push(WireMessage.Server(ServerMessage.RecorderStatus(test_recorder_status())))
+    out.push(WireMessage.Server(ServerMessage.SourceSyncStatus(test_source_sync())))
+    out.push(WireMessage.Server(ServerMessage.HealthStatus(HealthStatusMessage {
+        server: server.clone(),
+        sequence: 5,
+        request_id: Option.None,
+        health: test_health(),
+    })))
+    out.push(WireMessage.Server(ServerMessage.PagedState(PagedStateMessage {
+        revision: 7,
+        status: PagedStatus {
+            input: id1(),
+            kind: .Document,
+            page: 1,
+            count: 3,
+            state: .Ready,
+            title: Option.Some("Deck"),
+            message: Option.None,
+        },
+    })))
+    out.push(WireMessage.Server(ServerMessage.PagedPage(PagedPageMessage {
+        request_id: "req-16",
+        input: id1(),
+        page: 1,
+        content: .Notes("hello"),
+    })))
+    out.push(WireMessage.Server(ServerMessage.PagedPage(PagedPageMessage {
+        request_id: "req-17",
+        input: id1(),
+        page: 1,
+        content: .Thumbnail { width: 128, height: 72, data: byte_vec(5) },
+    })))
+    out.push(WireMessage.Server(ServerMessage.PagedPage(PagedPageMessage {
+        request_id: "req-18",
+        input: id1(),
+        page: 2,
+        content: .Unavailable,
+    })))
+    out.push(WireMessage.Server(ServerMessage.SlideshowSlides(SlideshowSlidesMessage {
+        request_id: "req-19",
+        input: id1(),
+        generation: 5,
+        offset: 0,
+        total: 2,
+        slides: [
+            SlideshowSlide { asset_uri: "asset://a", caption: Option.Some("One") },
+            SlideshowSlide { asset_uri: "asset://b", caption: Option.None },
+        ],
+    })))
+    out.push(WireMessage.Server(ServerMessage.ReplayStatus(test_replay_status())))
+    out.push(WireMessage.Server(ServerMessage.ReelStatus(test_reel_status())))
+    out.push(WireMessage.Server(ServerMessage.DiagnosticsResponse(test_diagnostics())))
+    out.push(WireMessage.Server(ServerMessage.TitleRowSourceResponse(
+        TitleRowSourceResponse {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "req-6",
+            input: id1(),
+            active: true,
+            path: Option.Some("rows.csv"),
+            interval_ms: Option.Some(1_000),
+            keep_live: true,
+            applied_rows: 4,
+            error: Option.None,
+        },
+    )))
+    out.push(WireMessage.Server(ServerMessage.Error(ErrorMessage {
+        request_id: Option.Some("req-7"),
+        current_revision: Option.Some(7),
+        error: StructuredError {
+            code: "invalid_command",
+            message: "bad command",
+            fields: [FieldIssue.new("input", "required", "missing")],
+            retryable: false,
+        },
+    })))
+    out
+}
+
+test "protocol version constants and parse are exact" {
+    assert PROTOCOL_MAJOR == 2
+    assert PROTOCOL_MINOR == 197
+    assert CURRENT_PROTOCOL_VERSION.major == 2 && CURRENT_PROTOCOL_VERSION.minor == 197
+    assert CURRENT_PROTOCOL_VERSION.text() == "2.197"
+    assert CURRENT_PROTOCOL_VERSION.is_current()
+    assert ProtocolVersion.new(2, 196).is_current() == false
+    assert ProtocolVersion.parse("2.197") is .Some(v) && v.major == 2 && v.minor == 197
+    assert ProtocolVersion.parse("2.196") is .Some(v) && v.minor == 196
+    assert ProtocolVersion.parse("02.197") is .None
+    assert ProtocolVersion.parse("2.197.1") is .None
+    assert ProtocolVersion.parse("2.") is .None
+    assert ProtocolVersion.parse("nope") is .None
+}
+
+test "handshake accepts exact current version and refuses mismatches" {
+    let ok = try { let _ = check_protocol_version(CURRENT_PROTOCOL_VERSION)?; true } catch { _ => false }
+    assert ok
+    let refusal_ok = try { let _ = check_protocol_version(ProtocolVersion.new(2, 196))?; false } catch {
+        WireError.UnsupportedVersion { requested, expected } => requested.minor == 196 && expected == CURRENT_PROTOCOL_VERSION,
+        _ => false,
+    }
+    assert refusal_ok
+    let stale_request = HandshakeRequest {
+        protocol: ProtocolVersion.new(2, 196),
+        build: "test",
+        client_type: .Studio,
+        desired_role: .Operator,
+        resume_cursor: Option.None,
+    }
+    let outcome = negotiate_handshake(stale_request, test_server(), 7, 1)
+    match outcome {
+        HandshakeOutcome.Rejected { error } => {
+            assert error.code == "unsupported_protocol_version"
+            assert error.retryable == false
+            assert error.fields.len() == 1
+        }
+        _ => assert false,
+    }
+    let major_request = HandshakeRequest {
+        protocol: ProtocolVersion.new(3, 197),
+        build: "test",
+        client_type: .Web,
+        desired_role: .Viewer,
+        resume_cursor: Option.None,
+    }
+    let rejected_major = negotiate_handshake(major_request, test_server(), 7, 1)
+    assert rejected_major is HandshakeOutcome.Rejected { .. }
+    let current_request = HandshakeRequest {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        build: "test",
+        client_type: .Studio,
+        desired_role: .Operator,
+        resume_cursor: Option.None,
+    }
+    let accepted = negotiate_handshake(current_request, test_server(), 7, 1)
+    match accepted {
+        HandshakeOutcome.Snapshot { reason } => assert reason is SnapshotReason.NoCursor,
+        _ => assert false,
+    }
+}
+
+test "handshake outcome follows cursor and history range" {
+    let server = test_server()
+    let same_server = test_server()
+    let resume_cursor = ResumeCursor { server: same_server.clone(), revision: 4 }
+    match choose_handshake_outcome(server.clone(), 7, 1, Option.Some(resume_cursor.clone())) {
+        HandshakeOutcome.Resume { cursor } => assert cursor.revision == 4,
+        _ => assert false,
+    }
+    let ahead = ResumeCursor { server: same_server.clone(), revision: 8 }
+    match choose_handshake_outcome(server.clone(), 7, 1, Option.Some(ahead)) {
+        HandshakeOutcome.Snapshot { reason } => assert reason is SnapshotReason.CursorAhead,
+        _ => assert false,
+    }
+    let old = ResumeCursor { server: same_server.clone(), revision: 1 }
+    match choose_handshake_outcome(server.clone(), 7, 4, Option.Some(old)) {
+        HandshakeOutcome.Snapshot { reason } => assert reason is SnapshotReason.HistoryUnavailable,
+        _ => assert false,
+    }
+    let other_server = same_server.clone()
+    other_server.project_id = "other-project"
+    let from_other = ResumeCursor { server: other_server, revision: 4 }
+    match choose_handshake_outcome(server, 7, 1, Option.Some(from_other)) {
+        HandshakeOutcome.Snapshot { reason } => assert reason is SnapshotReason.IdentityChanged,
+        _ => assert false,
+    }
+}
+
+test "handshake outcome property tracks revision relations" (seed: u64, mut t: std.Tape) {
+    for _ in 0..96 {
+        let current = t.uint_span(0, 10_000)
+        let available = t.uint_span(0, current + 10)
+        let requested = t.uint_span(0, 10_100)
+        let cursor = ResumeCursor { server: test_server(), revision: requested }
+        let outcome = choose_handshake_outcome(
+            test_server(),
+            current,
+            available,
+            Option.Some(cursor),
+        )
+        match outcome {
+            .Resume { cursor } => {
+                assert requested <= current
+                assert requested.saturating_add(1) >= available
+                assert cursor.revision == requested
+            }
+            .Snapshot { reason } => match reason {
+                .CursorAhead => assert requested > current,
+                .HistoryUnavailable => assert requested <= current && requested.saturating_add(1) < available,
+                .NoCursor => assert false,
+                .IdentityChanged => assert false,
+            },
+            .Rejected { .. } => assert false,
+        }
+    }
+}
+
+test "all wire message families round trip through std.json" {
+    for message in sample_messages() {
+        let json = std.json.encode<WireMessage>(message.clone())
+        let decoded = std.json.decode<WireMessage>(json)?
+        assert decoded == message
+    }
+}
+
+test "all wire message families round trip through bounded lines" {
+    let messages = sample_messages()
+    assert messages.len() >= 40
+    for message in messages {
+        let line = encode_line(message.clone())?
+        assert line.len() <= MAX_LINE_BYTES
+        assert std.text.byte(line, line.len() - 1) == '\n'
+        let decoded = decode_line(line)?
+        assert decoded == message
+        match message {
+            .Client(client) => {
+                let client_line = encode_client_line(client)?
+                let client_back = decode_client_line(client_line)?
+                assert WireMessage.Client(client_back) == message
+            }
+            .Server(server) => {
+                let server_line = encode_server_line(server)?
+                let server_back = decode_server_line(server_line)?
+                assert WireMessage.Server(server_back) == message
+            }
+        }
+    }
+}
+
+test "cursor page window covers a listing without overlap" (seed: u64, mut t: std.Tape) {
+    for _ in 0..120 {
+        let total = t.uint_span(0, 5_000)
+        let max_limit = t.uint_span(1, 64).to_u32()
+        let limit = t.uint_span(1, max_limit.to_u64()).to_u32()
+        let offset = t.uint_span(0, total + 50)
+        let window = page_window(Option.Some(PageCursor.new(offset)), limit, total, max_limit)?
+        let expected_offset = if offset > total { total } else { offset }
+        assert window.offset == expected_offset
+        assert window.limit == limit
+        assert window.end_offset <= total
+        assert window.end_offset >= window.offset
+        assert window.end_offset - window.offset <= limit.to_u64()
+        assert window.has_more == (window.end_offset < total)
+        match window.next {
+            .None => assert !window.has_more,
+            .Some(cursor) => {
+                assert window.has_more
+                assert cursor.offset == window.end_offset
+            }
+        }
+        let seen = loop (
+            cursor: Option<PageCursor> = Option.None,
+            seen: u64 = 0,
+        ) {
+            let page = page_window(cursor, limit, total, max_limit)?
+            let next_seen = seen + (page.end_offset - page.offset)
+            if !page.has_more {
+                break next_seen
+            }
+            continue(page.next, next_seen)
+        }
+        assert seen == total
+    }
+}
+
+test "page window refuses zero or oversize limits" {
+    let zero = try { let _ = page_window(Option.None, 0, 10, 64)?; false } catch {
+        WireError.OutOfBounds { field, .. } => field == "limit",
+        _ => false,
+    }
+    assert zero
+    let over = try { let _ = page_window(Option.None, 65, 10, 64)?; false } catch {
+        WireError.OutOfBounds { .. } => true,
+        _ => false,
+    }
+    assert over
+}
+
+test "slideshow listing cursor and bounds" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let total = t.uint_span(0, 500).to_u32()
+        let offset = t.uint_span(0, total.to_u64()).to_u32()
+        let remaining = total - offset
+        let limit = t.uint_span(1, 64).to_u32()
+        let count = if remaining.to_u64() > limit.to_u64() { limit.to_u64() } else { remaining.to_u64() }
+        let slides: Vec<SlideshowSlide> = Vec.new()
+        for _ in 0..count {
+            slides.push(SlideshowSlide { asset_uri: "asset://slide", caption: Option.None })
+        }
+        let msg = SlideshowSlidesMessage {
+            request_id: "req-slides",
+            input: id1(),
+            generation: 1,
+            offset,
+            total,
+            slides,
+        }
+        SlideshowSlidesMessage.validate(msg.clone())?
+        match SlideshowSlidesMessage.next_cursor(msg.clone()) {
+            .None => assert offset.to_u64() + count == total.to_u64(),
+            .Some(cursor) => {
+                assert offset.to_u64() + count < total.to_u64()
+                assert cursor.offset == offset.to_u64() + count
+            }
+        }
+    }
+}
+
+test "title row cursor stays in range" (seed: u64, mut t: std.Tape) {
+    for _ in 0..128 {
+        let rows = t.uint_span(1, 20).to_u32()
+        let edge = if t.bool() { TitleRowCursorEdge.Wrap } else { TitleRowCursorEdge.Stop }
+        let current: Option<u32> = if t.bool() {
+            Option.Some(t.uint_span(0, rows.to_u64() - 1).to_u32())
+        } else {
+            Option.None
+        }
+        let operation = match t.pick(5) {
+            0 => TitleRowCursorNavigation.First,
+            1 => TitleRowCursorNavigation.Last,
+            2 => TitleRowCursorNavigation.Next,
+            3 => TitleRowCursorNavigation.Previous,
+            _ => TitleRowCursorNavigation.Index { index: t.uint_span(0, 100).to_u32() },
+        }
+        let result: u32 = match title_row_cursor_navigate(current, operation, rows, edge) {
+            .Some(index) => index,
+            .None => {
+                assert false
+                0u32
+            }
+        }
+        assert result < rows
+        match operation {
+            .First => assert result == 0,
+            .Last => assert result == rows - 1,
+            _ => (),
+        }
+        if operation is .Next && current is .Some(last) && last == rows - 1 {
+            if edge is .Wrap {
+                assert result == 0
+            } else {
+                assert result == rows - 1
+            }
+        }
+        if operation is .Previous && current is .Some(first) && first == 0 {
+            if edge is .Wrap {
+                assert result == rows - 1
+            } else {
+                assert result == 0
+            }
+        }
+    }
+    assert title_row_cursor_navigate(Option.Some(0), .Next, 0, .Wrap) is .None
+}
+
+test "paged navigation target clamps to page range" (seed: u64, mut t: std.Tape) {
+    for _ in 0..128 {
+        let count = t.uint_span(0, 100).to_u32()
+        let current = t.uint_span(0, 120).to_u32()
+        let nav = match t.pick(5) {
+            0 => PagedNavigation.Next,
+            1 => PagedNavigation.Previous,
+            2 => PagedNavigation.First,
+            3 => PagedNavigation.Last,
+            _ => PagedNavigation.Goto(t.uint_span(0, 200).to_u32()),
+        }
+        let target = PagedNavigation.target(nav, current, count)
+        if count == 0 {
+            assert target == 0
+        } else {
+            assert target < count
+        }
+        if nav is .First {
+            assert target == 0
+        }
+        if nav is .Last && count > 0 {
+            assert target == count - 1
+        }
+        if nav is .Next && count > 0 {
+            let clamped = if current >= count - 1 { count - 1 } else { current }
+            assert target == (if clamped + 1 >= count { count - 1 } else { clamped + 1 })
+        }
+    }
+}
+
+test "output failure tokens round trip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..128 {
+        let codes = OutputFailureCode.all()
+        let code = codes[t.pick(22)]
+        let exit_status: Option<i32> = if t.bool() {
+            Option.Some((t.uint_span(0, 500).to_i32()) - 100)
+        } else {
+            Option.None
+        }
+        let failure = OutputFailure { code, exit_status }
+        let token = OutputFailure.token(failure)
+        let parsed = match OutputFailure.parse(token) {
+            .Some(value) => value,
+            .None => {
+                assert false
+                failure
+            }
+        }
+        assert parsed == failure
+    }
+}
+
+test "bounded codec lines round trip random monitor frames" (seed: u64, mut t: std.Tape) {
+    for _ in 0..48 {
+        let width = t.uint_span(1, MAX_MONITOR_FRAME_WIDTH.to_u64()).to_u16()
+        let height = t.uint_span(1, MAX_MONITOR_FRAME_HEIGHT.to_u64()).to_u16()
+        let parts = t.uint_span(1, MAX_MONITOR_FRAME_PARTS.to_u64()).to_u16()
+        let part = t.uint_span(0, parts.to_u64() - 1).to_u16()
+        let data_len = t.uint_span(1, 128)
+        let tap = if t.bool() { MonitorTap.Preview } else { MonitorTap.Program }
+        let origin = if t.bool() { MonitorFrameOrigin.Simulated } else { MonitorFrameOrigin.Native }
+        let frame = MonitorFrameMessage {
+            server: test_server(),
+            tap,
+            sequence: t.uint_span(0, 1_000_000),
+            frame: t.uint_span(0, 1_000_000),
+            input: id1(),
+            origin,
+            width,
+            height,
+            part,
+            parts,
+            data: byte_vec(data_len),
+        }
+        let line = encode_server_line(ServerMessage.MonitorFrame(frame.clone()))?
+        assert line.len() <= MAX_LINE_BYTES
+        let decoded = decode_server_line(line)?
+        match decoded {
+            .MonitorFrame(other) => assert other == frame,
+            _ => assert false,
+        }
+    }
+}
+
+test "bounded codec lines round trip random commands" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let number = t.uint_span(1, 9_999_999)
+        let command = CommandMessage {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            id: "req-${number}",
+            idempotency_key: "idem-${number}",
+            expected_revision: if t.bool() { Option.Some(t.uint_span(0, 1_000_000)) } else { Option.None },
+            deadline_ms: if t.bool() { Option.Some(t.uint_span(0, 1_000_000)) } else { Option.None },
+            payload: .Fade { duration_frames: t.uint_span(1, 3_600).to_u32() },
+        }
+        let message = ClientMessage.Command(command)
+        let line = encode_client_line(message.clone())?
+        assert line.len() <= MAX_LINE_BYTES
+        let decoded = decode_client_line(line)?
+        assert decoded == message
+    }
+}
+
+test "verify protocol version parse is total on canonical versions" {
+    verify.property(.{ seed: 494, trials: 200 }) { mut t =>
+        let major = t.uint_span(0, 65_535).to_u16()
+        let minor = t.uint_span(0, 65_535).to_u16()
+        let text = "${major}.${minor}"
+        match ProtocolVersion.parse(text) {
+            .Some(value) => value.major == major && value.minor == minor && value.text() == text,
+            .None => {
+                // Canonical pairs with a leading zero (never produced by u16 toString) parse.
+                false
+            }
+        }
+    }
+}
+
+test "malformed, unterminated, multi-line, and oversize lines fail typed" {
+    let bad_json = try { let _ = decode_line("not json\n")?; false } catch {
+        WireError.MalformedJson { .. } => true,
+        _ => false,
+    }
+    assert bad_json
+    let missing_newline = try { let _ = decode_line("{}")?; false } catch {
+        WireError.MissingNewline => true,
+        _ => false,
+    }
+    assert missing_newline
+    let empty_line = try { let _ = decode_line("")?; false } catch {
+        WireError.MissingNewline => true,
+        _ => false,
+    }
+    assert empty_line
+    let valid = encode_client_line(ClientMessage.InputThumbnailSubscription(
+        InputThumbnailSubscription { enabled: true },
+    ))?
+    let double = "${valid}\n"
+    let multiple = try { let _ = decode_line(double)?; false } catch {
+        WireError.MultipleLines => true,
+        _ => false,
+    }
+    assert multiple
+    let oversized = std.text.repeat("x", 70_000)
+    let too_long = try { let _ = decode_line(oversized)?; false } catch {
+        WireError.LineTooLong { .. } => true,
+        _ => false,
+    }
+    assert too_long
+    let huge_error = ErrorMessage {
+        request_id: Option.None,
+        current_revision: Option.None,
+        error: StructuredError {
+            code: "internal",
+            message: std.text.repeat("x", 66_000),
+            fields: [],
+            retryable: false,
+        },
+    }
+    let encode_too_long = try {
+        let _ = encode_server_line(ServerMessage.Error(huge_error))?;
+        false
+    } catch {
+        WireError.LineTooLong { .. } => true,
+        _ => false,
+    }
+    assert encode_too_long
+}
+
+test "monitor, thumbnail, scope, and paged payload bounds are enforced" {
+    let ok_frame = MonitorFrameMessage {
+        server: test_server(),
+        tap: .Program,
+        sequence: 1,
+        frame: 1,
+        input: id1(),
+        origin: .Simulated,
+        width: 640,
+        height: 360,
+        part: 31,
+        parts: 32,
+        data: byte_vec(32 * 1024),
+    }
+    MonitorFrameMessage.validate(ok_frame.clone())?
+    let bad_width = MonitorFrameMessage { width: 641, ..ok_frame.clone() }
+    let width_refused = try { MonitorFrameMessage.validate(bad_width)?; false } catch {
+        WireError.OutOfBounds { field, .. } => field == "width",
+        _ => false,
+    }
+    assert width_refused
+    let bad_part = MonitorFrameMessage { part: 32, ..ok_frame.clone() }
+    let part_refused = try { MonitorFrameMessage.validate(bad_part)?; false } catch {
+        WireError.InvalidField { field, .. } => field == "part",
+        _ => false,
+    }
+    assert part_refused
+    let bad_data = MonitorFrameMessage { data: byte_vec(32 * 1024 + 1), ..ok_frame.clone() }
+    let data_refused = try { MonitorFrameMessage.validate(bad_data)?; false } catch {
+        WireError.OutOfBounds { field, .. } => field == "data",
+        _ => false,
+    }
+    assert data_refused
+    let empty_data = MonitorFrameMessage { data: [], ..ok_frame }
+    assert try { MonitorFrameMessage.validate(empty_data)?; false } catch { WireError.OutOfBounds { .. } => true, _ => false }
+
+    let ok_thumb = InputThumbnailMessage {
+        server: test_server(),
+        input: id1(),
+        item: Option.None,
+        sequence: 1,
+        origin: .Simulated,
+        age_ms: 0,
+        width: 160,
+        height: 90,
+        data: byte_vec(40 * 1024),
+    }
+    InputThumbnailMessage.validate(ok_thumb.clone())?
+    let wide = InputThumbnailMessage { width: 161, ..ok_thumb.clone() }
+    let thumb_refused = try { InputThumbnailMessage.validate(wide)?; false } catch {
+        WireError.OutOfBounds { field, .. } => field == "width",
+        _ => false,
+    }
+    assert thumb_refused
+    let huge = InputThumbnailMessage { data: byte_vec(40 * 1024 + 1), ..ok_thumb.clone() }
+    assert try { InputThumbnailMessage.validate(huge)?; false } catch { WireError.OutOfBounds { field, .. } => field == "data", _ => false }
+
+    let report = test_scope_report()
+    ScopeReportMessage.validate(report.clone())?
+    let missing = ScopeReportMessage { histogram: Option.None, ..report.clone() }
+    assert try { ScopeReportMessage.validate(missing)?; false } catch {
+        ScopeReportError.MissingScope { scope } => scope is ScopeAxis.Histogram,
+        _ => false,
+    }
+    let wrong = ScopeReportMessage { histogram: Option.Some(zero_grid(10)), ..report.clone() }
+    assert try { ScopeReportMessage.validate(wrong)?; false } catch {
+        ScopeReportError.WrongCellCount { expected, actual, .. } => expected == SCOPE_REPORT_HISTOGRAM_CELLS && actual == 10,
+        _ => false,
+    }
+    let unexpected = ScopeReportMessage { parade: Option.Some(zero_grid(1)), ..report }
+    assert try { ScopeReportMessage.validate(unexpected)?; false } catch {
+        ScopeReportError.UnexpectedScope { scope } => scope is ScopeAxis.Parade,
+        _ => false,
+    }
+    let bad_settings = ScopeReportMessage {
+        settings: ScopeMonitorSettings { cadence_frames: 0, ..test_scope_report().settings },
+        ..test_scope_report()
+    }
+    assert try { ScopeReportMessage.validate(bad_settings)?; false } catch {
+        ScopeReportError.InvalidSettings => true,
+        _ => false,
+    }
+
+    let bad_thumb = PagedPageMessage {
+        request_id: "req-page",
+        input: id1(),
+        page: 0,
+        content: .Thumbnail { width: 129, height: 72, data: byte_vec(4) },
+    }
+    assert try { PagedPageMessage.validate(bad_thumb)?; false } catch {
+        WireError.OutOfBounds { .. } => true,
+        _ => false,
+    }
+    let bad_notes = PagedPageMessage {
+        request_id: "req-page",
+        input: id1(),
+        page: 0,
+        content: .Notes("line\twith tab"),
+    }
+    assert try { PagedPageMessage.validate(bad_notes)?; false } catch {
+        WireError.OutOfBounds { .. } => true,
+        _ => false,
+    }
+    let good_notes = PagedPageMessage {
+        request_id: "req-page",
+        input: id1(),
+        page: 0,
+        content: .Notes("line one\nline two"),
+    }
+    PagedPageMessage.validate(good_notes)?
+}
+
+test "svg style health invariants reject out of order and expired entries" {
+    let health = test_health()
+    assert DaemonHealth.is_valid(health.clone())
+    let bad_rule = health.clone()
+    bad_rule.cpu_permille = Option.Some(1_001)
+    assert !DaemonHealth.is_valid(bad_rule)
+    let expired_silence = health.clone()
+    expired_silence.silences[0].until_ms = 100_000
+    assert !DaemonHealth.is_valid(expired_silence)
+    let future_alert = health.clone()
+    future_alert.alerts[0].since_ms = 100_001
+    assert !DaemonHealth.is_valid(future_alert)
+    let duplicate_notifications = health.clone()
+    duplicate_notifications.notifications[0].sequence = 0
+    // A single notification at sequence 0 is still strictly increasing.
+    assert DaemonHealth.is_valid(duplicate_notifications)
+    let two = DaemonHealth {
+        notifications: [
+            HealthNotification {
+                sequence: 2,
+                rule: .CpuSaturated,
+                severity: .Warning,
+                kind: .Firing,
+                at_ms: 10,
+                value_milli: Option.None,
+            },
+            HealthNotification {
+                sequence: 2,
+                rule: .DiskLow,
+                severity: .Critical,
+                kind: .Resolved,
+                at_ms: 20,
+                value_milli: Option.None,
+            },
+        ],
+        ..health
+    }
+    assert !DaemonHealth.is_valid(two)
+}
+
+test "decode errors expose stable structured codes" {
+    let error = WireError.UnsupportedVersion {
+        requested: ProtocolVersion.new(2, 196),
+        expected: CURRENT_PROTOCOL_VERSION,
+    }
+    let structured = WireError.to_structured(error)
+    assert structured.code == "unsupported_protocol_version"
+    assert structured.retryable == false
+    assert structured.fields.len() == 1
+    assert structured.fields[0].field == "protocol"
+    let line_error = WireError.LineTooLong { bytes: 70_000, maximum: MAX_LINE_BYTES }
+    assert line_error.code() == "line_too_long"
+    assert WireError.MissingNewline.code() == "missing_newline"
+}
+
+test "generic cursor page derives JSON at concrete instantiations" {
+    let u: CursorPage<u64> = CursorPage {
+        items: [1, 2, 3],
+        next: Option.Some(PageCursor.new(3)),
+        total: 7,
+    }
+    let encoded = std.json.encode<CursorPage<u64>>(u.clone())
+    let decoded = std.json.decode<CursorPage<u64>>(encoded)?
+    assert decoded == u
+    let s: CursorPage<str> = CursorPage {
+        items: ["a", "b"],
+        next: Option.None,
+        total: 2,
+    }
+    let s_encoded = std.json.encode<CursorPage<str>>(s.clone())
+    let s_decoded = std.json.decode<CursorPage<str>>(s_encoded)?
+    assert s_decoded == s
+}
+
+test "domain token vocabularies and validators hold" {
+    assert StreamTargetProtocol.carries_key(.Srt)
+    assert StreamTargetProtocol.carries_key(.Rtmp) && StreamTargetProtocol.carries_key(.Rtmp) == true
+    assert StreamTargetProtocol.carries_key(.Hls) == false
+    assert StreamProtocol.token(.Srt) == "srt"
+    assert StreamMode.supported_by(.Rendezvous, .Srt)
+    assert StreamMode.supported_by(.Listener, .Rtmp)
+    assert StreamMode.supported_by(.Listener, .Rtsp) == false
+    assert SrtKeyLength.bytes(.Aes256) == 32
+    assert AudioChannels.token(.Pair34) == "3-4"
+
+    let target = StreamTargetConfig {
+        name: "main",
+        protocol: .Srt,
+        endpoint: "cam:9000",
+        backup_endpoint: Option.None,
+        output: out1(),
+        reconcile_on_startup: true,
+        video_bitrate_kbps: 6_000,
+        reconnect: StreamReconnect.default(),
+        srt_latency_ms: Option.Some(120),
+        srt_mode: Option.Some(.Caller),
+    }
+    assert target.is_valid()
+    assert target.display_url() == "srt://cam:9000"
+    assert stream_key_is_valid("abc123")
+    assert stream_key_is_valid("bad key") == false
+    assert srt_passphrase_is_valid("0123456789")
+    assert srt_passphrase_is_valid("short") == false
+    let bad_target = StreamTargetConfig { srt_latency_ms: Option.None, srt_mode: Option.None, ..target.clone() }
+    assert bad_target.is_valid() == false
+
+    assert live_lan_pin_is_valid("1234")
+    assert live_lan_pin_is_valid("123") == false
+    assert live_lan_pin_is_valid("12a4") == false
+    assert shortcut_scope_is_valid("mixer-window")
+    assert shortcut_scope_is_valid("scopes")
+    assert shortcut_scope_is_valid("unknown") == false
+    assert shortcut_scope_panel("mixer-window") == "mixer"
+    assert shortcut_scopes_overlap(Option.Some("mixer"), Option.Some("mixer-window"))
+    assert shortcut_scopes_overlap(Option.Some("mixer"), Option.Some("program")) == false
+    assert shortcut_osc_is_valid("go_live-1")
+    assert shortcut_osc_is_valid("-") == false
+
+    let crop = ScreenCaptureCrop { left: 1, top: 1, right: 1, bottom: 1 }
+    match crop.region(1920, 1080) {
+        .Some((x, y, width, height)) => {
+            assert x == 1 && y == 1 && width == 1918 && height == 1078
+        }
+        .None => assert false,
+    }
+    let capture = ScreenCaptureConfig {
+        target: .Window { app: "OBS", title: "OBS", title_match: .Exact, window_id: Option.None },
+        crop: ScreenCaptureCrop.none(),
+        cursor: true,
+        fps: 30,
+        slate: .Freeze,
+        audio: .Application,
+    }
+    assert capture.is_valid()
+    let bad_capture = ScreenCaptureConfig { audio: .Application, target: .Screen { index: 0 }, ..capture.clone() }
+    assert bad_capture.is_valid() == false
+
+    let overlays = match WireMultiviewOverlays.from_bits(5) {
+        .Some(value) => value,
+        .None => WireMultiviewOverlays.none(),
+    }
+    assert overlays.labels && !overlays.tally && overlays.clocks && !overlays.meters
+    assert WireMultiviewOverlays.bits(overlays) == 5
+    assert WireMultiviewOverlays.from_bits(16) is .None
+    let definition = WireMultiviewDefinition {
+        name: "Grid",
+        columns: 2,
+        rows: 2,
+        sources: [.Program, .Preview, .Input(id1()), .Mix(1)],
+        confidence: .None,
+        confidence_display: .Inline,
+        overlays: overlays,
+        audio_meters: [],
+    }
+    assert definition.is_valid()
+    let bad_grid = WireMultiviewDefinition { columns: 3, ..definition.clone() }
+    assert bad_grid.is_valid() == false
+
+    let mix = WireSecondaryMixConfig {
+        number: WireMixNumber.main(),
+        name: "Main",
+        mode: .PreviewProgram,
+        program: .Input(id1()),
+        preview: Option.Some(.Input(id2())),
+    }
+    assert mix.is_consistent()
+    let output_only = WireSecondaryMixConfig { mode: .OutputOnly, preview: Option.Some(.Input(id2())), ..mix.clone() }
+    assert output_only.is_consistent() == false
+
+    let geometry = WireLayerGeometry {
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+        quarter_turns: 1,
+        tilt_millidegrees: -1_000,
+        anchor_x: SCENE_LAYER_ANCHOR_CENTER,
+        anchor_y: SCENE_LAYER_ANCHOR_CENTER,
+    }
+    assert geometry.is_valid()
+    assert geometry.rotation_millidegrees() == 89_000
+    assert WireLayerCrop { x: 0, y: 0, width: 100, height: 100 }.fits_source()
+    assert WireLayerCrop { x: 16_000, y: 0, width: 1_000, height: 100 }.fits_source() == false
+
+    let guides = WireSafeAreaGuides {
+        guides: [.Action, .Title, .Ratio169, .CustomRect { x: 5, y: 5, width: 90, height: 90 }],
+    }
+    assert guides.is_valid()
+    assert TransitionFavoriteEffect.token(.Mix(.Fade)) == "fade"
+    assert TransitionFavoriteEffect.token(.Stinger(WireStingerSlotId { number: 2 })) == "stinger_2"
+    assert TransitionFavoriteEffect.from_token("stinger_2") is .Some(_)
+    assert TransitionFavoriteEffect.from_token("stinger_9") is .None
+    assert WireInputTarget.token(.Selected) == "selected"
+    assert WireInputTarget.from_token("program") is .Some(.Program)
+    assert WireInputTarget.from_token("42") is .Some(.Input(v)) && v.value == 42
+}
+
+test "domain status messages round trip through bounded lines" {
+    let server = test_server()
+    let messages: Vec<WireMessage> = [
+        WireMessage.Client(ClientMessage.SystemAudioDevicesRequest(SystemAudioDevicesRequest { request_id: "req-sa" })),
+        WireMessage.Client(ClientMessage.AudioOutputDevicesRequest(AudioOutputDevicesRequest { request_id: "req-ao" })),
+        WireMessage.Client(ClientMessage.DisplayInventoryRequest(DisplayInventoryRequest { request_id: "req-disp" })),
+        WireMessage.Client(ClientMessage.ScreenCaptureTargetsRequest(ScreenCaptureTargetsRequest { request_id: "req-sc" })),
+        WireMessage.Client(ClientMessage.WebAccessRequest(WebAccessRequest {
+            request_id: "req-wa",
+            action: .Status,
+        })),
+        WireMessage.Client(ClientMessage.MultiviewFrameRequest(MultiviewFrameRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "req-mv",
+            slot: 1,
+            view: .Multiview,
+            width: 640,
+            height: 360,
+        })),
+        WireMessage.Client(ClientMessage.PtzPresetsRequest(PtzPresetsRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "req-ptz",
+        })),
+        WireMessage.Server(ServerMessage.SystemAudioDevices(SystemAudioDevicesMessage {
+            request_id: "req-sa",
+            supported: true,
+            devices: [
+                SystemAudioDevice {
+                    backend: .Pulse,
+                    device: "alsa_output.pci.monitor",
+                    description: "Monitor",
+                    channels: Option.Some(2),
+                    is_default: true,
+                    is_monitor: true,
+                },
+            ],
+            errors: [],
+        })),
+        WireMessage.Server(ServerMessage.AudioOutputDevices(AudioOutputDevicesMessage {
+            request_id: "req-ao",
+            inventory: AudioOutputInventory {
+                devices: [
+                    AudioOutputDevice {
+                        name: "pulse:hdmi",
+                        description: "HDMI",
+                        channels: Option.Some(2),
+                        is_default: true,
+                    },
+                ],
+            },
+        })),
+        WireMessage.Server(ServerMessage.DisplayInventory(DisplayInventoryMessage {
+            request_id: "req-disp",
+            inventory: DisplayInventory {
+                presenter: true,
+                error: Option.None,
+                displays: [
+                    DisplayInventoryEntry {
+                        id: "DP-1",
+                        name: "Display 1",
+                        x: 0,
+                        y: 0,
+                        current_mode: DisplayMode { width: 1920, height: 1080, refresh_millihertz: 60_000 },
+                        modes: [DisplayMode { width: 1920, height: 1080, refresh_millihertz: 60_000 }],
+                        hdr_capability: .Sdr,
+                    },
+                ],
+            },
+        })),
+        WireMessage.Server(ServerMessage.ScreenCaptureTargets(ScreenCaptureTargetsMessage {
+            request_id: "req-sc",
+            inventory: ScreenCaptureInventory {
+                supported: true,
+                backend: Option.Some("portal"),
+                error: Option.None,
+                screens: [
+                    ScreenInfo {
+                        index: 0,
+                        name: "DP-1",
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                        primary: true,
+                    },
+                ],
+                windows: [],
+            },
+        })),
+        WireMessage.Server(ServerMessage.WebAccess(WebAccessMessage {
+            request_id: "req-wa",
+            refusal: Option.None,
+            gateway: Option.Some(WebGatewayStatus {
+                url: "https://192.168.1.20:8443",
+                tls: true,
+                fingerprint: Option.None,
+                trust: .Operator,
+                ca_fingerprint: Option.None,
+                cert_not_after_ms: Option.None,
+                cert_problem: Option.None,
+                urls: [],
+                mdns: Option.None,
+                pairing: Option.None,
+                devices: [
+                    WebDeviceEntry {
+                        id: "dev-1",
+                        name: "Phone",
+                        role: .Viewer,
+                        paired_at_ms: 1_000,
+                        last_seen_ms: Option.Some(2_000),
+                    },
+                ],
+            }),
+        })),
+        WireMessage.Server(ServerMessage.MultiviewResponse(MultiviewResponse {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "req-mv",
+            slots: [
+                WireMultiviewSlot {
+                    slot: 1,
+                    definition: WireMultiviewDefinition {
+                        name: "Grid",
+                        columns: 2,
+                        rows: 2,
+                        sources: [.Program, .Preview, .Input(id1()), .Mix(1)],
+                        confidence: .None,
+                        confidence_display: .Inline,
+                        overlays: WireMultiviewOverlays.none(),
+                        audio_meters: [],
+                    },
+                },
+            ],
+            selected: Option.None,
+            error: Option.None,
+        })),
+        WireMessage.Server(ServerMessage.MultiviewFrame(MultiviewFrameMessage {
+            server: server.clone(),
+            request_id: "req-mv",
+            slot: 1,
+            view: .Multiview,
+            frame: 10,
+            width: 640,
+            height: 360,
+            part: 0,
+            parts: 1,
+            data: byte_vec(4),
+        })),
+        WireMessage.Server(ServerMessage.LiveLanStatus(LiveLanStatus {
+            state: .Live,
+            url: "http://192.168.1.20:8080/",
+            viewers: 2,
+            egress_kbps: 2_500,
+        })),
+        WireMessage.Server(ServerMessage.PtzPresetsResponse(PtzPresetsResponse {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "req-ptz",
+            presets: [
+                PtzPresetStatus {
+                    camera: "cam-1",
+                    preset: 1,
+                    name: "Wide",
+                    thumbnail: Option.None,
+                    enabled: true,
+                },
+            ],
+        })),
+    ]
+    for message in messages {
+        let line = encode_line(message.clone())?
+        let decoded = decode_line(line)?
+        assert decoded == message
+    }
+}

@@ -1,0 +1,568 @@
+namespace freemix.studio
+
+priv fn t_sup_has_spawn(actions: Vec<StudioSuperviseAction>) -> bool {
+    for action in actions {
+        match action {
+            .SpawnDaemon { .. } => return true
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn t_sup_has_force_stop(actions: Vec<StudioSuperviseAction>, force: bool) -> bool {
+    for action in actions {
+        match action {
+            .StopDaemon { force: f, .. } => if f == force { return true }
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn t_sup_has_action(actions: Vec<StudioSuperviseAction>, tag: str) -> bool {
+    for action in actions {
+        let label = match action {
+            .SpawnDaemon { .. } => "spawn"
+            .StopDaemon { .. } => "stop"
+            .EmitReady { .. } => "ready"
+            .EmitFailed { .. } => "failed"
+            .EmitStopped => "stopped"
+            .IgnoreStaleChild { .. } => "stale"
+        }
+        if label == tag { return true }
+    }
+    false
+}
+
+priv fn t_sup_started(now_ms: u64, max_restarts: u8) -> StudioSupervisorState {
+    let started = studio_supervisor_start(max_restarts, now_ms)
+    let a = started.1
+    assert t_sup_has_spawn(a)
+    started.0
+}
+
+priv fn t_sup_running(now_ms: u64, max_restarts: u8, pid: u64) -> StudioSupervisorState {
+    let starting = t_sup_started(now_ms, max_restarts)
+    let spawned = supervise_step(starting, .Spawned { pid, generation: 1 }, now_ms)
+    let ready = supervise_step(spawned.0, .Ready { generation: 1, project_id: freemix.types.ProjectId { value: 7 } }, now_ms + 10)
+    assert t_sup_has_action(ready.1, "ready")
+    ready.0
+}
+
+test "supervisor: readiness record parses, renders, and rejects malformed lines" {
+    let line = "FREEMIXD_READY\tv=1\taddress=127.0.0.1:5123\tproject_id=42\r\n"
+    let record = studio_parse_readiness(line.clone())?
+    assert record.version == 1
+    assert record.address.host == "127.0.0.1"
+    assert record.address.port == 5123
+    assert record.project_id.value == 42
+    assert studio_parse_readiness("${studio_render_readiness(record.clone())}\n")? == record
+    let bad_lines = [
+        "NOT_READY\tv=1\taddress=127.0.0.1:1\tproject_id=1",
+        "FREEMIXD_READY\tv=2\taddress=127.0.0.1:1\tproject_id=1",
+        "FREEMIXD_READY\tv=1\taddress=127.0.0.1:1\tproject_id=0",
+        "FREEMIXD_READY\tv=1\taddress=bad\tproject_id=1",
+        "FREEMIXD_READY\tv=1\taddress=127.0.0.1:1\tproject_id=1\textra",
+        "FREEMIXD_READY\tv=1\taddress=127.0.0.1:1",
+        "FREEMIXD_READY\tx=1\taddress=127.0.0.1:1\tproject_id=1",
+    ]
+    for bad in bad_lines {
+        let failed = try {
+            let _ = studio_parse_readiness(bad.clone())?
+            false
+        } catch {
+            _ => true
+        }
+        assert failed
+    }
+    let long = "FREEMIXD_READY\tv=1\taddress=127.0.0.1:1\tproject_id=1${" ".repeat(5000)}"
+    let too_long = try {
+        let _ = studio_parse_readiness(long.clone())?
+        false
+    } catch {
+        _ => true
+    }
+    assert too_long
+    let non_loopback = studio_parse_readiness("FREEMIXD_READY\tv=1\taddress=0.0.0.0:1\tproject_id=1")?
+    assert !non_loopback.address.is_loopback()
+    let v6 = studio_parse_readiness("FREEMIXD_READY\tv=1\taddress=[::1]:7000\tproject_id=3")?
+    assert v6.address.is_loopback() && v6.address.to_text() == "[::1]:7000"
+}
+
+test "supervisor: start, spawn, ready, and stale exit ignores" {
+    let started = supervise_step(StudioSupervisorState.NotStarted, .Start, 1_000)
+    assert started.0 is .Starting { started_ms: 1_000, attempt: 1, generation: 1, pid: 0, .. }
+    assert t_sup_has_spawn(started.1)
+    let spawned = supervise_step(started.0, .Spawned { pid: 100, generation: 1 }, 1_010)
+    assert spawned.0 is .Starting { pid: 100, generation: 1, .. }
+    assert spawned.1.len() == 0
+    let dup = supervise_step(spawned.0, .Spawned { pid: 101, generation: 1 }, 1_020)
+    assert dup.0 == spawned.0
+    let stale_spawn = supervise_step(spawned.0, .Spawned { pid: 101, generation: 0 }, 1_020)
+    assert stale_spawn.0 == spawned.0
+    assert t_sup_has_action(stale_spawn.1, "stale")
+    let ready = supervise_step(spawned.0, .Ready { generation: 1, project_id: freemix.types.ProjectId { value: 7 } }, 1_100)
+    assert ready.0 is .Running { pid: 100, generation: 1, started_ms: 1_000, .. }
+    assert t_sup_has_action(ready.1, "ready")
+    // Duplicate ready and stale exits never disturb a running child.
+    assert supervise_step(ready.0, .Ready { generation: 1, project_id: freemix.types.ProjectId { value: 7 } }, 1_200).0 == ready.0
+    let stale_exit = supervise_step(ready.0, .Exited { pid: 99, generation: 0, code: 1 }, 1_300)
+    assert stale_exit.0 == ready.0
+    assert t_sup_has_action(stale_exit.1, "stale")
+    let wrong_pid = supervise_step(ready.0, .Exited { pid: 99, generation: 1, code: 1 }, 1_300)
+    assert wrong_pid.0 == ready.0
+    let wrong_gen = supervise_step(ready.0, .Exited { pid: 100, generation: 2, code: 1 }, 1_300)
+    assert wrong_gen.0 == ready.0
+    // A ready record for another generation is ignored.
+    let stale_ready = supervise_step(spawned.0, .Ready { generation: 2, project_id: freemix.types.ProjectId { value: 7 } }, 1_200)
+    assert stale_ready.0 == spawned.0
+}
+
+test "supervisor: project identity change fails the supervisor" {
+    let running = t_sup_running(0, 3, 100)
+    let crashed = supervise_step(running, .Exited { pid: 100, generation: 1, code: 1 }, 1_000)
+    let due = supervise_step(crashed.0, .Tick, 1_250)
+    let spawned = supervise_step(due.0, .Spawned { pid: 200, generation: 2 }, 1_260)
+    let changed = supervise_step(spawned.0, .Ready { generation: 2, project_id: freemix.types.ProjectId { value: 9 } }, 1_300)
+    assert changed.0 == StudioSupervisorState.Failed {
+        reason: .ProjectIdentityChanged
+        next_generation: 3
+        attempt: 2
+        restarts: 1
+        max_restarts: 3
+    }
+    assert t_sup_has_action(changed.1, "failed")
+    assert t_sup_has_force_stop(changed.1, true)
+    let starting = t_sup_started(0, 3)
+    let rejected = supervise_step(starting, .ReadyRejected { generation: 1, reason: .InvalidReadiness }, 5)
+    assert rejected.0 is .Failed { reason: .InvalidReadiness, .. }
+}
+
+test "supervisor: crash restarts with exponential backoff and generation increase" {
+    assert studio_supervisor_backoff_ms(0) == 250
+    assert studio_supervisor_backoff_ms(1) == 250
+    assert studio_supervisor_backoff_ms(2) == 500
+    assert studio_supervisor_backoff_ms(3) == 1_000
+    assert studio_supervisor_backoff_ms(4) == 2_000
+    assert studio_supervisor_backoff_ms(8) == 30_000
+    let running = t_sup_running(0, 3, 100)
+    let crashed = supervise_step(running, .Exited { pid: 100, generation: 1, code: 1 }, 1_000)
+    assert crashed.0 is .BackingOff {
+        next_attempt_ms: 1_250,
+        attempt: 2,
+        generation: 2,
+        restarts: 1,
+        window_start_ms: 0,
+        ..
+    }
+    let early = supervise_step(crashed.0, .Tick, 1_249)
+    assert early.0 == crashed.0
+    assert early.1.len() == 0
+    let due = supervise_step(crashed.0, .Tick, 1_250)
+    assert due.0 is .Starting { started_ms: 1_250, attempt: 2, generation: 2, pid: 0, restarts: 1, .. }
+    assert t_sup_has_action(due.1, "spawn")
+    let spawned = supervise_step(due.0, .Spawned { pid: 200, generation: 2 }, 1_260)
+    assert spawned.0 is .Starting { pid: 200, generation: 2, .. }
+    let ready = supervise_step(spawned.0, .Ready { generation: 2, project_id: freemix.types.ProjectId { value: 7 } }, 1_300)
+    assert ready.0 is .Running { pid: 200, generation: 2, restarts: 1, .. }
+}
+
+test "supervisor: restart budget reaches Failed and requires manual start or reset" {
+    let running = t_sup_running(0, 2, 100)
+    let r1 = supervise_step(running, .Exited { pid: 100, generation: 1, code: 1 }, 1_000)
+    assert r1.0 is .BackingOff { restarts: 1, generation: 2, .. }
+    let s1 = supervise_step(r1.0, .Tick, 1_250)
+    assert t_sup_has_action(s1.1, "spawn")
+    let sp1 = supervise_step(s1.0, .Spawned { pid: 200, generation: 2 }, 1_260)
+    let rd1 = supervise_step(sp1.0, .Ready { generation: 2, project_id: freemix.types.ProjectId { value: 7 } }, 1_300)
+    let r2 = supervise_step(rd1.0, .Exited { pid: 200, generation: 2, code: 1 }, 2_000)
+    assert r2.0 is .BackingOff { restarts: 2, generation: 3, next_attempt_ms: 2_500, .. }
+    let s2 = supervise_step(r2.0, .Tick, 2_500)
+    assert t_sup_has_action(s2.1, "spawn")
+    let sp2 = supervise_step(s2.0, .Spawned { pid: 300, generation: 3 }, 2_510)
+    let rd2 = supervise_step(sp2.0, .Ready { generation: 3, project_id: freemix.types.ProjectId { value: 7 } }, 2_600)
+    let r3 = supervise_step(rd2.0, .Exited { pid: 300, generation: 3, code: 1 }, 3_000)
+    assert r3.0 is .Failed { reason: .RestartLimitReached, next_generation: 4, restarts: 2, max_restarts: 2, .. }
+    assert t_sup_has_action(r3.1, "failed")
+    // Failed never spawns on ticks or stale exits.
+    let failed_tick = supervise_step(r3.0, .Tick, 100_000)
+    assert failed_tick.0 == r3.0
+    assert failed_tick.1.len() == 0
+    let stale = supervise_step(r3.0, .Exited { pid: 300, generation: 3, code: 1 }, 100_100)
+    assert stale.0 == r3.0
+    assert !t_sup_has_spawn(stale.1)
+    let manual = supervise_step(r3.0, .Start, 100_200)
+    assert manual.0 is .Starting { generation: 4, attempt: 1, restarts: 0, max_restarts: 2, .. }
+    assert t_sup_has_spawn(manual.1)
+    let reset = supervise_step(r3.0, .Reset, 100_200)
+    assert reset.0 == StudioSupervisorState.NotStarted
+}
+
+test "supervisor: rolling restart window resets the budget" {
+    let running = t_sup_running(0, 1, 100)
+    let r1 = supervise_step(running, .Exited { pid: 100, generation: 1, code: 1 }, 10_000)
+    assert r1.0 is .BackingOff { restarts: 1, generation: 2, .. }
+    let s1 = supervise_step(r1.0, .Tick, 10_250)
+    let sp1 = supervise_step(s1.0, .Spawned { pid: 200, generation: 2 }, 10_260)
+    let rd1 = supervise_step(sp1.0, .Ready { generation: 2, project_id: freemix.types.ProjectId { value: 7 } }, 10_300)
+    // Crash after the rolling window: budget resets to one restart.
+    let later = 10_000 + STUDIO_RESTART_WINDOW_MS + 1_000
+    let r2 = supervise_step(rd1.0, .Exited { pid: 200, generation: 2, code: 1 }, later)
+    match r2.0 {
+        .BackingOff { restarts, generation, window_start_ms, .. } => {
+            assert restarts == 1 && generation == 3 && window_start_ms == later
+        }
+        _ => assert false,
+    }
+}
+
+test "supervisor: spawn failures restart or fail and ignore stale generation events" {
+    let starting = t_sup_started(0, 1)
+    let stale = supervise_step(starting, .SpawnFailed { generation: 9 }, 10)
+    assert stale.0 == starting
+    assert stale.1.len() == 0
+    let failed_start = supervise_step(starting, .SpawnFailed { generation: 1 }, 10)
+    assert failed_start.0 is .BackingOff { next_attempt_ms: 260, attempt: 2, generation: 2, restarts: 1, .. }
+    let zero_budget = t_sup_started(0, 0)
+    let failed = supervise_step(zero_budget, .SpawnFailed { generation: 1 }, 10)
+    assert failed.0 is .Failed { reason: .RestartLimitReached, next_generation: 2, max_restarts: 0, .. }
+}
+
+test "supervisor: startup timeout kills child and backs off" {
+    let starting = t_sup_started(0, 2)
+    let spawned = supervise_step(starting, .Spawned { pid: 100, generation: 1 }, 10)
+    let not_yet = supervise_step(spawned.0, .Tick, 9_999)
+    assert not_yet.0 == spawned.0
+    assert not_yet.1.len() == 0
+    let timeout = supervise_step(spawned.0, .Tick, 10_000)
+    assert timeout.0 is .BackingOff { next_attempt_ms: 10_250, generation: 2, attempt: 2, restarts: 1, .. }
+    assert t_sup_has_force_stop(timeout.1, true)
+    let zero = t_sup_started(0, 0)
+    let zero_spawned = supervise_step(zero, .Spawned { pid: 101, generation: 1 }, 10)
+    let zero_timeout = supervise_step(zero_spawned.0, .Tick, 10_000)
+    assert zero_timeout.0 is .Failed { reason: .RestartLimitReached, .. }
+    assert t_sup_has_force_stop(zero_timeout.1, true)
+}
+
+test "supervisor: graceful stop escalates to force kill then cleanup timeout" {
+    let running = t_sup_running(0, 3, 100)
+    let stop = supervise_step(running, .Stop, 1_000)
+    assert stop.0 is .Stopping { pid: 100, generation: 1, stop_requested_ms: 1_000, force_sent: false, .. }
+    assert t_sup_has_force_stop(stop.1, false)
+    let wait = supervise_step(stop.0, .Tick, 5_999)
+    assert wait.0 == stop.0
+    assert wait.1.len() == 0
+    let escalate = supervise_step(stop.0, .Tick, 6_000)
+    assert escalate.0 is .Stopping { force_sent: true, escalated_ms: 6_000, .. }
+    assert t_sup_has_force_stop(escalate.1, true)
+    let still_waiting = supervise_step(escalate.0, .Tick, 7_999)
+    assert still_waiting.0 == escalate.0
+    let cleanup = supervise_step(escalate.0, .Tick, 8_000)
+    assert cleanup.0 is .Stopped { next_generation: 2, max_restarts: 3 }
+    assert t_sup_has_action(cleanup.1, "stopped")
+    // Cooperative exit during grace stops immediately.
+    let exit = supervise_step(stop.0, .Exited { pid: 100, generation: 1, code: 0 }, 2_000)
+    assert exit.0 is .Stopped { next_generation: 2, .. }
+    assert t_sup_has_action(exit.1, "stopped")
+    // Stale exit during stopping is ignored.
+    let stale = supervise_step(stop.0, .Exited { pid: 99, generation: 0, code: 1 }, 2_000)
+    assert stale.0 == stop.0
+    assert t_sup_has_action(stale.1, "stale")
+}
+
+test "supervisor: stop during startup before spawn returns and stopped never respawns" {
+    let starting = t_sup_started(0, 3)
+    let stopped = supervise_step(starting, .Stop, 10)
+    assert stopped.0 is .Stopped { next_generation: 2, max_restarts: 3 }
+    assert t_sup_has_action(stopped.1, "stopped")
+    let late_spawn = supervise_step(stopped.0, .Spawned { pid: 100, generation: 1 }, 20)
+    assert late_spawn.0 == stopped.0
+    assert late_spawn.1.len() == 0
+    let tick = supervise_step(stopped.0, .Tick, 99_999)
+    assert tick.0 == stopped.0
+    assert tick.1.len() == 0
+    let exit_stale = supervise_step(stopped.0, .Exited { pid: 100, generation: 1, code: 1 }, 99_999)
+    assert exit_stale.0 == stopped.0
+    assert !t_sup_has_spawn(exit_stale.1)
+    let restart = supervise_step(stopped.0, .Start, 100_000)
+    assert restart.0 is .Starting { generation: 2, attempt: 1, restarts: 0, max_restarts: 3, stable_project: 0, .. }
+    assert t_sup_has_spawn(restart.1)
+    let reset = supervise_step(stopped.0, .Reset, 100_000)
+    assert reset.0 == StudioSupervisorState.NotStarted
+}
+
+test "supervisor: backoff stop stops without a child and late exits are ignored" {
+    let running = t_sup_running(0, 3, 100)
+    let crashed = supervise_step(running, .Exited { pid: 100, generation: 1, code: 1 }, 1_000)
+    let late = supervise_step(crashed.0, .Exited { pid: 100, generation: 1, code: 2 }, 1_100)
+    assert late.0 == crashed.0
+    assert t_sup_has_action(late.1, "stale")
+    let stop = supervise_step(crashed.0, .Stop, 1_200)
+    assert stop.0 is .Stopped { next_generation: 2, max_restarts: 3 }
+    assert t_sup_has_action(stop.1, "stopped")
+}
+
+test "supervisor: child host memory layer scripts pids, failures, readiness, and zombies" {
+    provide { StudioChildHost.Memory } {
+        StudioChildHost.reset()
+        let config = StudioSupervisedConfig.new("show.freemix")
+        assert StudioChildHost.spawn_count() == 0
+        assert !StudioChildHost.daemon_ready("127.0.0.1:0".clone())
+        let pid = StudioChildHost.start_daemon(config.clone())?
+        assert pid == 1_000
+        assert StudioChildHost.is_alive(pid)
+        assert StudioChildHost.spawn_count() == 1
+        assert StudioChildHost.last_started_url() is .Some("127.0.0.1:0")
+        StudioChildHost.set_ready("127.0.0.1:0".clone(), true)
+        assert StudioChildHost.daemon_ready("127.0.0.1:0".clone())
+        StudioChildHost.set_next_pid(42)
+        let pid2 = StudioChildHost.start_daemon(config.clone())?
+        assert pid2 == 42
+        assert StudioChildHost.spawn_count() == 2
+        // Graceful stop ends a normal child.
+        StudioChildHost.stop_signal(pid, false)
+        assert !StudioChildHost.is_alive(pid)
+        // A zombie stays alive until force kill.
+        StudioChildHost.set_zombie(pid2)
+        assert StudioChildHost.is_alive(pid2)
+        StudioChildHost.stop_signal(pid2, false)
+        assert StudioChildHost.is_alive(pid2)
+        StudioChildHost.stop_signal(pid2, true)
+        assert !StudioChildHost.is_alive(pid2)
+        let calls = StudioChildHost.stop_calls()
+        assert calls.len() == 3
+        assert calls[0].pid == pid && !calls[0].force
+        assert calls[1].pid == pid2 && !calls[1].force
+        assert calls[2].pid == pid2 && calls[2].force
+        // Spontaneous exit and scripted start failure.
+        StudioChildHost.kill_child(pid)
+        assert !StudioChildHost.is_alive(pid)
+        StudioChildHost.fail_next_start("boom".clone())
+        let failed = try {
+            let _ = StudioChildHost.start_daemon(config.clone())?
+            false
+        } catch {
+            error => error.detail.contains("boom")
+        }
+        assert failed
+        let next = StudioChildHost.start_daemon(config.clone())?
+        assert next == 43
+        let bad_config = StudioSupervisedConfig.new("show.freemix")
+        bad_config.listen = StudioSocketAddr.parse("0.0.0.0:9000")?
+        let rejected = try {
+            let _ = StudioChildHost.start_daemon(bad_config)?
+            false
+        } catch {
+            _ => true,
+        }
+        assert rejected
+        StudioChildHost.reset()
+        assert StudioChildHost.spawn_count() == 0
+        assert StudioChildHost.stop_calls().len() == 0
+        assert StudioChildHost.last_started_url() is .None
+    }
+}
+
+// ------------------------------------------------------------ verify model
+
+@derive(Copy, Eq, Hash)
+priv struct SupModelState {
+    sup: StudioSupervisorState
+    clock_ms: u64
+    bad_spawn_without_start: bool
+    bad_stale_killed: bool
+    bad_budget: bool
+    bad_generation: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv enum SupModelAct {
+    Start
+    Reset
+    Spawned
+    SpawnFailed
+    Ready
+    ReadyRejected
+    ExitCurrent
+    ExitStale
+    Stop
+    Tick
+}
+
+@derive(Copy)
+priv struct SupModel {}
+
+priv fn t_model_pid(state: StudioSupervisorState) -> u64 {
+    match state {
+        .Starting { pid, .. } => pid
+        .Running { pid, .. } => pid
+        .Stopping { pid, .. } => pid
+        _ => 0
+    }
+}
+
+impl verify.Model<SupModelState, SupModelAct> for SupModel {
+    fn init(m: Self, mut out: Vec<SupModelState>) {
+        out.push(SupModelState {
+            sup: StudioSupervisorState.NotStarted
+            clock_ms: 0
+            bad_spawn_without_start: false
+            bad_stale_killed: false
+            bad_budget: false
+            bad_generation: false
+        })
+    }
+
+    fn actions(m: Self, s: SupModelState, mut out: Vec<SupModelAct>) {
+        if s.clock_ms < 30_000 { out.push(.Tick) }
+        let generation_bound = studio_supervisor_generation(s.sup) < 5
+        match s.sup {
+            .NotStarted => {
+                out.push(.Start)
+                out.push(.ExitStale)
+            }
+            .Starting { pid, .. } => {
+                if pid == 0 { out.push(.Spawned) }
+                out.push(.SpawnFailed)
+                out.push(.Ready)
+                out.push(.ReadyRejected)
+                out.push(.ExitCurrent)
+                out.push(.ExitStale)
+                out.push(.Stop)
+            }
+            .Running { .. } => {
+                out.push(.ExitCurrent)
+                out.push(.ExitStale)
+                out.push(.Stop)
+                out.push(.Ready)
+                out.push(.ReadyRejected)
+            }
+            .BackingOff { .. } => {
+                out.push(.ExitStale)
+                out.push(.Stop)
+            }
+            .Stopping { .. } => {
+                out.push(.ExitCurrent)
+                out.push(.ExitStale)
+                out.push(.Stop)
+            }
+            .Stopped { .. } | .Failed { .. } => {
+                if generation_bound { out.push(.Start) }
+                out.push(.Reset)
+                out.push(.ExitStale)
+            }
+        }
+    }
+
+    fn step(m: Self, s: SupModelState, act: SupModelAct) -> Option<SupModelState> {
+        let now_ms = if act == .Tick { s.clock_ms + 5_000 } else { s.clock_ms }
+        if act == .Tick && s.clock_ms >= 30_000 { return .None }
+        let generation = studio_supervisor_generation(s.sup)
+        let pid = t_model_pid(s.sup)
+        let event: StudioSuperviseEvent = match act {
+            .Start => .Start
+            .Reset => .Reset
+            .Spawned => .Spawned { pid: 1_000 + generation, generation }
+            .SpawnFailed => .SpawnFailed { generation }
+            .Ready => .Ready { generation, project_id: freemix.types.ProjectId { value: 7 } }
+            .ReadyRejected => .ReadyRejected { generation, reason: .InvalidReadiness }
+            .ExitCurrent => .Exited {
+                pid: if pid != 0 { pid } else { 1_000 + generation }
+                generation
+                code: 1
+            }
+            .ExitStale => .Exited {
+                pid: 999
+                generation: if generation > 0 { generation - 1 } else { 7 }
+                code: 1
+            }
+            .Stop => .Stop
+            .Tick => .Tick
+        }
+        let result = supervise_step(s.sup, event, now_ms)
+        let next_sup = result.0
+        let actions = result.1
+        let next = SupModelState {
+            sup: next_sup
+            clock_ms: now_ms
+            bad_spawn_without_start: s.bad_spawn_without_start
+            bad_stale_killed: s.bad_stale_killed
+            bad_budget: s.bad_budget
+            bad_generation: s.bad_generation
+        }
+        for action in actions {
+            match action {
+                .SpawnDaemon { generation: spawn_gen, .. } => {
+                    let illegal = match s.sup {
+                        .Stopped { .. } | .Failed { .. } | .NotStarted => act != .Start,
+                        _ => false,
+                    }
+                    if illegal { next.bad_spawn_without_start = true }
+                    if !(next_sup is .Starting { generation: current, .. }) || current != spawn_gen {
+                        next.bad_generation = true
+                    }
+                }
+                _ => (),
+            }
+        }
+        if act == .ExitStale && s.sup is .Running { .. } && next_sup != s.sup {
+            next.bad_stale_killed = true
+        }
+        if next_sup is .BackingOff { restarts, max_restarts, .. } {
+            if restarts > max_restarts.to_u64() { next.bad_budget = true }
+        }
+        if next_sup is .Running { pid: 0, .. } { next.bad_generation = true }
+        .Some(next)
+    }
+
+    fn check(m: Self, s: SupModelState, mut broken: Vec<verify.FailureId>) {
+        if s.bad_spawn_without_start {
+            broken.push(verify.FailureId.invariant(
+                "no_spawn_without_start",
+                verify.FailureKind.Custom("stopped or failed supervisor spawned without Start"),
+            ))
+        }
+        if s.bad_stale_killed {
+            broken.push(verify.FailureId.invariant(
+                "stale_exit_never_kills",
+                verify.FailureKind.Custom("stale generation exit changed running state"),
+            ))
+        }
+        if s.bad_budget {
+            broken.push(verify.FailureId.invariant(
+                "restart_budget_respected",
+                verify.FailureKind.Custom("restart count exceeded maximum"),
+            ))
+        }
+        if s.bad_generation {
+            broken.push(verify.FailureId.invariant(
+                "spawn_generation_matches",
+                verify.FailureKind.Custom("spawn action generation mismatched state"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<SupModelAct> for SupModel {
+    fn action_name(m: Self, a: SupModelAct) -> str {
+        match a {
+            .Start => "start"
+            .Reset => "reset"
+            .Spawned => "spawned"
+            .SpawnFailed => "spawn_failed"
+            .Ready => "ready"
+            .ReadyRejected => "ready_rejected"
+            .ExitCurrent => "exit_current"
+            .ExitStale => "exit_stale"
+            .Stop => "stop"
+            .Tick => "tick"
+        }
+    }
+}
+
+test "supervisor: model checking proves spawn, stale-exit, and budget invariants" {
+    let sp = verify.spec<SupModel, SupModelState, SupModelAct>(SupModel {})
+    let report = sp.try_explore(.{ name: "daemon_supervisor", max_states: .Some(50_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}

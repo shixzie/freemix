@@ -1,0 +1,510 @@
+namespace freemix.preset
+
+/// Deepest JSON nesting a preset document may use (fm-preset-file::json).
+pub const MAX_JSON_DEPTH: u64 = 64
+
+/// One parsed strict JSON value. Only integers are numbers; negative values
+/// carry their magnitude like the Rust source.
+@derive(Show)
+pub enum JsonValue {
+    Null
+    Bool(bool)
+    Number(u64)
+    NegativeNumber(u64)
+    String(str)
+    Array(Vec<JsonValue>)
+    Object(Map<str, JsonValue>)
+}
+
+pub fn json_shape(message: str) -> PresetError {
+    PresetError.Malformed { offset: 0, message: message.clone() }
+}
+
+pub fn json_syntax(offset: u64, message: str) -> PresetError {
+    PresetError.Malformed { offset, message: message.clone() }
+}
+
+priv struct JsonReader {
+    source: str
+    offset: u64
+}
+
+pub fn parse_json_document(source: str) -> JsonValue fails { PresetError } {
+    let reader = JsonReader { source: source.clone(), offset: 0 }
+    reader.document()?
+}
+
+priv fn JsonReader.document(mut r: JsonReader) -> JsonValue fails { PresetError } {
+    r.whitespace()
+    let value = r.value(0)?
+    r.whitespace()
+    if r.offset != r.source.len() {
+        fail json_syntax(r.offset, "trailing content")
+    }
+    value
+}
+
+priv fn JsonReader.whitespace(mut r: JsonReader) {
+    while r.offset < r.source.len() {
+        let b = r.source.byte(r.offset)
+        if b == 32 || b == 9 || b == 13 || b == 10 {
+            r.offset += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn JsonReader.peek_is(r: JsonReader, expected: u8) -> bool {
+    r.offset < r.source.len() && r.source.byte(r.offset) == expected
+}
+
+priv fn JsonReader.consume(mut r: JsonReader, expected: u8) -> bool {
+    if r.peek_is(expected) {
+        r.offset += 1
+        true
+    } else {
+        false
+    }
+}
+
+priv fn JsonReader.consume_literal(mut r: JsonReader, literal: str) -> bool {
+    let n = literal.len()
+    if r.offset + n > r.source.len() {
+        return false
+    }
+    let bytes = std.bytes.of_str(literal)
+    for i in 0..n {
+        if r.source.byte(r.offset + i) != bytes[i] {
+            return false
+        }
+    }
+    r.offset += n
+    true
+}
+
+priv fn JsonReader.value(mut r: JsonReader, depth: u64) -> JsonValue fails { PresetError } {
+    if depth > MAX_JSON_DEPTH {
+        fail json_syntax(r.offset, "JSON nesting limit exceeded")
+    }
+    if r.offset >= r.source.len() {
+        fail json_syntax(r.offset, "expected JSON value")
+    }
+    let b = r.source.byte(r.offset)
+    if b == 123 {
+        return r.object(depth + 1)?
+    }
+    if b == 91 {
+        return r.array(depth + 1)?
+    }
+    if b == 34 {
+        return .String(r.string()?)
+    }
+    if b == 116 && r.consume_literal("true") {
+        return .Bool(true)
+    }
+    if b == 102 && r.consume_literal("false") {
+        return .Bool(false)
+    }
+    if b == 110 && r.consume_literal("null") {
+        return .Null
+    }
+    if b >= 48 && b <= 57 {
+        return .Number(r.number()?)
+    }
+    if b == 45 {
+        r.offset += 1
+        return .NegativeNumber(r.number()?)
+    }
+    fail json_syntax(r.offset, "expected JSON value")
+}
+
+priv fn JsonReader.object(mut r: JsonReader, depth: u64) -> JsonValue fails { PresetError } {
+    r.offset += 1
+    let values: Map<str, JsonValue> = Map.new()
+    r.whitespace()
+    if r.consume(125) {
+        return .Object(values)
+    }
+    loop {
+        let key = r.string()?
+        r.whitespace()
+        if !r.consume(58) {
+            fail json_syntax(r.offset, "expected `:`")
+        }
+        r.whitespace()
+        let value = r.value(depth)?
+        if values.contains(key) {
+            fail json_syntax(r.offset, "duplicate field `${key}`")
+        }
+        values.insert(key, value)
+        r.whitespace()
+        if r.consume(125) {
+            break
+        }
+        if !r.consume(44) {
+            fail json_syntax(r.offset, "expected `,`")
+        }
+        r.whitespace()
+        if r.peek_is(125) {
+            fail json_syntax(r.offset, "trailing comma in object")
+        }
+    }
+    .Object(values)
+}
+
+priv fn JsonReader.array(mut r: JsonReader, depth: u64) -> JsonValue fails { PresetError } {
+    r.offset += 1
+    let values: Vec<JsonValue> = Vec.new()
+    r.whitespace()
+    if r.consume(93) {
+        return .Array(values)
+    }
+    loop {
+        values.push(r.value(depth)?)
+        r.whitespace()
+        if r.consume(93) {
+            break
+        }
+        if !r.consume(44) {
+            fail json_syntax(r.offset, "expected `,`")
+        }
+        r.whitespace()
+        if r.peek_is(93) {
+            fail json_syntax(r.offset, "trailing comma in array")
+        }
+    }
+    .Array(values)
+}
+
+priv fn JsonReader.number(mut r: JsonReader) -> u64 fails { PresetError } {
+    let start = r.offset
+    if r.offset >= r.source.len() {
+        fail json_syntax(r.offset, "expected unsigned integer")
+    }
+    let first = r.source.byte(r.offset)
+    if first < 48 || first > 57 {
+        fail json_syntax(r.offset, "expected unsigned integer")
+    }
+    if first == 48 {
+        r.offset += 1
+        if r.offset < r.source.len() {
+            let next = r.source.byte(r.offset)
+            if next >= 48 && next <= 57 {
+                fail json_syntax(r.offset, "leading zero in number")
+            }
+        }
+        return 0
+    }
+    while r.offset < r.source.len() {
+        let b = r.source.byte(r.offset)
+        if b >= 48 && b <= 57 {
+            r.offset += 1
+        } else {
+            break
+        }
+    }
+    let digits: view str = r.source[start..r.offset]
+    try {
+        std.text.parse_u64(digits)?
+    } catch {
+        _ => fail json_syntax(start, "unsigned integer overflow")
+    }
+}
+
+priv fn JsonReader.string(mut r: JsonReader) -> str fails { PresetError } {
+    if !r.consume(34) {
+        fail json_syntax(r.offset, "expected `\"`")
+    }
+    let out = std.text.Builder.new()
+    loop {
+        if r.offset >= r.source.len() {
+            fail json_syntax(r.offset, "unterminated string")
+        }
+        let b = r.source.byte(r.offset)
+        if b == 34 {
+            r.offset += 1
+            return out.to_str()
+        }
+        if b == 92 {
+            r.offset += 1
+            if r.offset >= r.source.len() {
+                fail json_syntax(r.offset, "unterminated escape")
+            }
+            let esc = r.source.byte(r.offset)
+            r.offset += 1
+            if esc == 34 {
+                out.push_byte(34)
+            } else if esc == 92 {
+                out.push_byte(92)
+            } else if esc == 47 {
+                out.push_byte(47)
+            } else if esc == 98 {
+                let _ = out.push_scalar(8)
+            } else if esc == 102 {
+                let _ = out.push_scalar(12)
+            } else if esc == 110 {
+                let _ = out.push_scalar(10)
+            } else if esc == 114 {
+                let _ = out.push_scalar(13)
+            } else if esc == 116 {
+                let _ = out.push_scalar(9)
+            } else if esc == 117 {
+                let first = r.hex_quad()?
+                let scalar: u32 = 0
+                if first >= 0xd800 && first <= 0xdbff {
+                    if r.offset + 2 > r.source.len() || r.source.byte(r.offset) != 92 || r.source.byte(r.offset + 1) != 117 {
+                        fail json_syntax(r.offset, "high surrogate without low surrogate")
+                    }
+                    r.offset += 2
+                    let second = r.hex_quad()?
+                    if second < 0xdc00 || second > 0xdfff {
+                        fail json_syntax(r.offset, "invalid low surrogate")
+                    }
+                    scalar = (0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)).to_u32()
+                } else if first >= 0xdc00 && first <= 0xdfff {
+                    fail json_syntax(r.offset, "unexpected low surrogate")
+                } else {
+                    scalar = first.to_u32()
+                }
+                if scalar > 0x10ffff {
+                    fail json_syntax(r.offset, "invalid Unicode scalar")
+                }
+                let _ = out.push_scalar(scalar)
+            } else {
+                fail json_syntax(r.offset, "invalid string escape")
+            }
+        } else if b < 0x20 {
+            fail json_syntax(r.offset, "unescaped control character")
+        } else if b < 0x80 {
+            out.push_byte(b)
+            r.offset += 1
+        } else {
+            let n: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else if b >= 0xc0 { 2 } else { 1 }
+            if r.offset + n > r.source.len() {
+                fail json_syntax(r.offset, "unterminated string")
+            }
+            out.push_str(r.source[r.offset..r.offset + n])
+            r.offset += n
+        }
+    }
+    out.to_str()
+}
+
+priv fn JsonReader.hex_quad(mut r: JsonReader) -> u64 fails { PresetError } {
+    if r.offset + 4 > r.source.len() {
+        fail json_syntax(r.offset, "truncated Unicode escape")
+    }
+    let value: u64 = 0
+    for i in 0..4 {
+        let b = r.source.byte(r.offset + i)
+        let digit: u64 = if b >= 48 && b <= 57 {
+            (b - 48).to_u64()
+        } else if b >= 65 && b <= 70 {
+            (b - 55).to_u64()
+        } else if b >= 97 && b <= 102 {
+            (b - 87).to_u64()
+        } else {
+            fail json_syntax(r.offset, "invalid Unicode escape")
+        }
+        value = value * 16 + digit
+    }
+    r.offset += 4
+    value
+}
+
+/// An object whose fields are taken one by one; `finish` refuses leftovers.
+pub struct JsonObject {
+    pub context: str
+    pub values: Map<str, JsonValue>
+}
+
+pub fn JsonObject.new(move value: JsonValue, context: str) -> JsonObject fails { PresetError } {
+    match value {
+        .Object(values) => JsonObject { context: context.clone(), values }
+        _ => fail json_shape("${context} must be an object")
+    }
+}
+
+pub fn JsonObject.take(mut obj: JsonObject, field: str) -> JsonValue fails { PresetError } {
+    match obj.values.remove(field) {
+        .Some(value) => value
+        .None => fail json_shape("missing field `${field}` in ${obj.context}")
+    }
+}
+
+pub fn JsonObject.opt(mut obj: JsonObject, field: str) -> Option<JsonValue> {
+    obj.values.remove(field)
+}
+
+pub fn JsonObject.has(obj: JsonObject, field: str) -> bool {
+    obj.values.contains(field)
+}
+
+pub fn JsonObject.string(mut obj: JsonObject, field: str) -> str fails { PresetError } {
+    match obj.take(field)? {
+        .String(value) => value
+        _ => fail json_shape("field `${field}` must be a string")
+    }
+}
+
+pub fn JsonObject.boolean(mut obj: JsonObject, field: str) -> bool fails { PresetError } {
+    match obj.take(field)? {
+        .Bool(value) => value
+        _ => fail json_shape("field `${field}` must be a boolean")
+    }
+}
+
+priv fn JsonObject.unsigned(mut obj: JsonObject, field: str) -> u64 fails { PresetError } {
+    match obj.take(field)? {
+        .Number(value) => value
+        _ => fail json_shape("field `${field}` must be an unsigned integer")
+    }
+}
+
+pub fn JsonObject.u16(mut obj: JsonObject, field: str) -> u64 fails { PresetError } {
+    let value = obj.unsigned(field)?
+    if value > 65535 {
+        fail json_shape("field `${field}` exceeds u16")
+    }
+    value
+}
+
+pub fn JsonObject.u32(mut obj: JsonObject, field: str) -> u64 fails { PresetError } {
+    let value = obj.unsigned(field)?
+    if value > 4_294_967_295 {
+        fail json_shape("field `${field}` exceeds u32")
+    }
+    value
+}
+
+pub fn JsonObject.i64(mut obj: JsonObject, field: str) -> i64 fails { PresetError } {
+    match obj.take(field)? {
+        .Number(value) => {
+            if value > 9_223_372_036_854_775_807 {
+                fail json_shape("field `${field}` exceeds i64")
+            }
+            value.to_i64()
+        }
+        .NegativeNumber(magnitude) => {
+            if magnitude > 9_223_372_036_854_775_808 {
+                fail json_shape("field `${field}` exceeds i64")
+            }
+            if magnitude == 9_223_372_036_854_775_808 {
+                -9_223_372_036_854_775_807 - 1
+            } else {
+                0 - magnitude.to_i64()
+            }
+        }
+        _ => fail json_shape("field `${field}` must be an integer")
+    }
+}
+
+pub fn JsonObject.i16(mut obj: JsonObject, field: str) -> i64 fails { PresetError } {
+    let value = obj.i64(field)?
+    if value < -32768 || value > 32767 {
+        fail json_shape("field `${field}` exceeds i16")
+    }
+    value
+}
+
+pub fn JsonObject.finish(move obj: JsonObject) fails { PresetError } {
+    let keys = obj.values.keys_view()
+    if keys.len() > 0 {
+        let field = keys[0].clone()
+        fail json_shape("unknown field `${field}` in ${obj.context}")
+    }
+}
+
+pub fn expect_json_array(move value: JsonValue, context: str) -> Vec<JsonValue> fails { PresetError } {
+    match value {
+        .Array(values) => values
+        _ => fail json_shape("${context} must be an array")
+    }
+}
+
+/// Appends `value` JSON-escaped (with quotes) as an owned string.
+pub fn json_quote(value: str) -> str {
+    let out = std.text.Builder.new()
+    out.push_byte(34)
+    for c in value.chars() {
+        if c == 34 {
+            out.push_str("\\\"")
+        } else if c == 92 {
+            out.push_str("\\\\")
+        } else if c == 8 {
+            out.push_str("\\b")
+        } else if c == 12 {
+            out.push_str("\\f")
+        } else if c == 10 {
+            out.push_str("\\n")
+        } else if c == 13 {
+            out.push_str("\\r")
+        } else if c == 9 {
+            out.push_str("\\t")
+        } else if c < 0x20 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit((c >> 4) & 0xf))
+            out.push_byte(hex_digit(c & 0xf))
+        } else {
+            let _ = out.push_scalar(c)
+        }
+    }
+    out.push_byte(34)
+    out.to_str()
+}
+
+pub fn hex_digit(n: u32) -> u8 {
+    if n < 10 { (48 + n).to_u8() } else { (87 + n).to_u8() }
+}
+
+/// Canonical pretty JSON document (2-space indentation, trailing newline).
+pub fn canonical_pretty(compact: str) -> str fails { PresetError } {
+    let pretty = try {
+        std.json.format_pretty(compact)?
+    } catch {
+        _ => fail PresetError.Invalid { message: "canonical JSON formatting failed" }
+    }
+    "${pretty}\n"
+}
+
+/// Parses `#rrggbbaa` (hex digits in either case) into four channels.
+pub fn parse_hex_rgba(value: str) -> [u8; 4] fails { PresetError } {
+    if value.len() != 9 || value.byte(0) != 35 {
+        fail PresetError.Malformed { offset: 0, message: "color `${value}` must be #rrggbbaa" }
+    }
+    let channels: [u8; 4] = [0, 0, 0, 0]
+    let bytes = std.bytes.of_str(value)
+    for i in 0..4 {
+        let hi = hex_value(bytes[1 + i * 2])
+        let lo = hex_value(bytes[2 + i * 2])
+        match (hi, lo) {
+            (.Some(h), .Some(l)) => channels[i] = h * 16 + l
+            _ => fail PresetError.Malformed { offset: 0, message: "color `${value}` must be #rrggbbaa" }
+        }
+    }
+    channels
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 {
+        .Some(b - 48)
+    } else if b >= 65 && b <= 70 {
+        .Some(b - 55)
+    } else if b >= 97 && b <= 102 {
+        .Some(b - 87)
+    } else {
+        .None
+    }
+}
+
+pub fn write_hex_rgba(rgba: [u8; 4]) -> str {
+    let out = std.text.Builder.new()
+    out.push_byte(35)
+    for i in 0..4 {
+        let value = rgba[i]
+        out.push_byte(hex_digit(((value >> 4) & 0xf).to_u32()))
+        out.push_byte(hex_digit((value & 0xf).to_u32()))
+    }
+    out.to_str()
+}

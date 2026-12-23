@@ -1,0 +1,204 @@
+namespace freemix.command
+
+/// Client-assigned identity of one submitted command.
+@derive(Eq, Hash, Show, std.Json)
+pub struct CommandId { pub value: str }
+
+pub fn CommandId.new(move value: str) -> CommandId { CommandId { value } }
+pub fn CommandId.as_str(id: CommandId) -> str { id.value.clone() }
+
+/// Key under which a command's receipt is retained for replay.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct IdempotencyKey { pub value: str }
+
+pub fn IdempotencyKey.new(move value: str) -> IdempotencyKey { IdempotencyKey { value } }
+pub fn IdempotencyKey.as_str(key: IdempotencyKey) -> str { key.value.clone() }
+
+/// An absolute deadline in a caller-defined millisecond clock domain.
+/// Work at exactly the deadline is allowed; one millisecond past it is expired.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct Deadline { pub value: u64 }
+
+pub fn Deadline.from_millis(value: u64) -> Deadline { Deadline { value } }
+pub fn Deadline.as_millis(deadline: Deadline) -> u64 { deadline.value }
+pub fn Deadline.is_exceeded_at(deadline: Deadline, now_millis: u64) -> bool {
+    now_millis > deadline.value
+}
+
+/// One enveloped command: identity, idempotency, optimistic concurrency
+/// expectation, optional deadline, and the command payload.
+@derive(Eq, Show, std.Json)
+pub struct CommandEnvelope<C> {
+    pub id: CommandId,
+    pub idempotency_key: IdempotencyKey,
+    pub expected_revision: Option<Revision>,
+    pub deadline: Option<Deadline>,
+    pub command: C,
+}
+
+pub fn CommandEnvelope.new<C>(
+    move id: CommandId,
+    move idempotency_key: IdempotencyKey,
+    move command: C,
+) -> CommandEnvelope<C> {
+    CommandEnvelope {
+        id,
+        idempotency_key,
+        expected_revision: .None,
+        deadline: .None,
+        command,
+    }
+}
+
+/// Returns this envelope requiring `revision` as the current durable revision.
+pub fn CommandEnvelope.expecting<C>(
+    move envelope: CommandEnvelope<C>,
+    revision: Revision,
+) -> CommandEnvelope<C> {
+    CommandEnvelope { expected_revision: .Some(revision), ..envelope }
+}
+
+/// Returns this envelope carrying an absolute deadline.
+pub fn CommandEnvelope.with_deadline<C>(
+    move envelope: CommandEnvelope<C>,
+    deadline: Deadline,
+) -> CommandEnvelope<C> {
+    CommandEnvelope { deadline: .Some(deadline), ..envelope }
+}
+
+/// Coarse, stable wire code of a rejection.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Draw)
+pub enum RejectionCode {
+    PermissionDenied,
+    DeadlineExceeded,
+    RevisionConflict,
+    InvalidCommand,
+    NotFound,
+    Conflict,
+    Unavailable,
+    ResourceExhausted,
+    Internal,
+}
+
+/// The stable snake_case wire spelling of a rejection code.
+pub fn RejectionCode.as_str(code: RejectionCode) -> str {
+    match code {
+        .PermissionDenied => "permission_denied"
+        .DeadlineExceeded => "deadline_exceeded"
+        .RevisionConflict => "revision_conflict"
+        .InvalidCommand => "invalid_command"
+        .NotFound => "not_found"
+        .Conflict => "conflict"
+        .Unavailable => "unavailable"
+        .ResourceExhausted => "resource_exhausted"
+        .Internal => "internal"
+    }
+}
+
+/// A structured problem with one field of an invalid command.
+@derive(Eq, Hash, Show, std.Json)
+pub struct FieldIssue {
+    pub field: str,
+    pub code: str,
+    pub message: str,
+}
+
+pub fn FieldIssue.new(
+    move field: str,
+    move code: str,
+    move message: str,
+) -> FieldIssue {
+    FieldIssue { field, code, message }
+}
+
+/// A structured refusal: coarse code, English fallback message, field issues,
+/// retryability, and the optional typed `RefusalReason` clients localize.
+@derive(Eq, Show, std.Json)
+pub struct Rejection {
+    pub code: RejectionCode,
+    pub message: str,
+    pub fields: Vec<FieldIssue>,
+    pub retryable: bool,
+    pub reason: Option<RefusalReason>,
+}
+
+pub fn Rejection.new(code: RejectionCode, move message: str) -> Rejection {
+    Rejection {
+        code,
+        message,
+        fields: [],
+        retryable: false,
+        reason: .None,
+    }
+}
+
+pub fn Rejection.with_field(move rejection: Rejection, issue: FieldIssue) -> Rejection {
+    let fields = rejection.fields
+    fields.push(issue.clone())
+    Rejection { fields, ..rejection }
+}
+
+/// Attaches the typed refusal reason.
+pub fn Rejection.with_reason(move rejection: Rejection, reason: RefusalReason) -> Rejection {
+    Rejection { reason: .Some(reason.clone()), ..rejection }
+}
+
+pub fn Rejection.retryable(move rejection: Rejection, value: bool) -> Rejection {
+    Rejection { retryable: value, ..rejection }
+}
+
+/// The accepted result of applying a command at `revision`.
+@derive(Eq, Show, std.Json)
+pub struct AcceptedReceipt<R> {
+    pub revision: Revision,
+    pub result: R,
+}
+
+/// The refusal returned at `current_revision`; the revision did not move.
+@derive(Eq, Show, std.Json)
+pub struct RejectedReceipt {
+    pub rejection: Rejection,
+    pub current_revision: Revision,
+}
+
+/// Durable receipt of one command: accepted or rejected, keyed by idempotency key.
+@derive(Eq, Show, std.Json)
+pub enum CommandReceipt<R> {
+    Accepted {
+        command_id: CommandId,
+        acceptance: AcceptedReceipt<R>,
+    },
+    Rejected {
+        command_id: CommandId,
+        rejection: RejectedReceipt,
+    },
+}
+
+pub fn CommandReceipt.command_id<R>(receipt: CommandReceipt<R>) -> CommandId {
+    match receipt {
+        .Accepted { command_id, .. } => command_id.clone(),
+        .Rejected { command_id, .. } => command_id.clone(),
+    }
+}
+
+pub fn CommandReceipt.accepted<R: Clone>(receipt: CommandReceipt<R>) -> Option<AcceptedReceipt<R>> {
+    match receipt {
+        .Accepted { acceptance, .. } => .Some(acceptance.clone()),
+        .Rejected { .. } => .None,
+    }
+}
+
+pub fn CommandReceipt.rejected<R>(receipt: CommandReceipt<R>) -> Option<RejectedReceipt> {
+    match receipt {
+        .Accepted { .. } => .None,
+        .Rejected { rejection, .. } => .Some(rejection.clone()),
+    }
+}
+
+/// Whether a receipt was accepted.
+pub fn CommandReceipt.is_accepted<R>(receipt: CommandReceipt<R>) -> bool {
+    match receipt {
+        .Accepted { .. } => true,
+        .Rejected { .. } => false,
+    }
+}

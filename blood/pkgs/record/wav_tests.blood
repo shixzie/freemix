@@ -1,0 +1,337 @@
+namespace freemix.record
+
+test "wav canonical pcm16 header layout and parse" {
+    let f = WavFormat.new(2, 48_000, .Pcm16)?
+    let header = build_wav_header(f, 8)?
+    assert header.len() == 44
+    assert std.bytes.eq(header[0..4], b"RIFF")
+    assert std.bytes.load_u32_le(header, 4) == 44
+    assert std.bytes.eq(header[8..12], b"WAVE")
+    assert std.bytes.eq(header[12..16], b"fmt ")
+    assert std.bytes.load_u32_le(header, 16) == 16
+    assert std.bytes.load_u16_le(header, 20) == 1
+    assert std.bytes.load_u16_le(header, 22) == 2
+    assert std.bytes.load_u32_le(header, 24) == 48_000
+    assert std.bytes.load_u32_le(header, 28) == 192_000
+    assert std.bytes.load_u16_le(header, 32) == 4
+    assert std.bytes.load_u16_le(header, 34) == 16
+    assert std.bytes.eq(header[36..40], b"data")
+    assert std.bytes.load_u32_le(header, 40) == 8
+    assert f.block_align() == 4 && f.byte_rate() == 192_000
+    assert f.header_len() == 44
+
+    let full = std.bytes.Bytes.with_capacity(52)
+    full.push_bytes(header)
+    let samples: [f32] = [0.25, -0.25, 0.5, -0.5]
+    append_wav_samples(mut full, f, samples)?
+    let info = parse_wav_header(full.view_of())?
+    assert info.format == f
+    assert info.format_tag == 1
+    assert info.data_offset == 44
+    assert info.data_size == 8
+    assert info.frames == 2
+    assert info.riff_size == 44
+    assert info.declared_file_len == 52
+    assert !info.extensible && !info.has_fact
+    let payload = wav_payload_bytes(full.view_of(), info)
+    let expected: [u8] = [0x00, 0x20, 0x00, 0xE0, 0x00, 0x40, 0x00, 0xC0]
+    assert std.bytes.eq(payload, expected)
+}
+
+test "wav float32 header includes fact chunk and parses back" {
+    let f = WavFormat.new(1, 44_100, .Float32)?
+    assert f.header_len() == 58
+    let header = build_wav_header(f, 4)?
+    assert header.len() == 58
+    assert std.bytes.load_u32_le(header, 4) == 54
+    assert std.bytes.eq(header[38..42], b"fact")
+    assert std.bytes.load_u32_le(header, 42) == 4
+    assert std.bytes.load_u32_le(header, 46) == 1
+    assert std.bytes.eq(header[50..54], b"data")
+    assert std.bytes.load_u32_le(header, 54) == 4
+    let payload: [u8] = [0x00, 0x00, 0x00, 0x3F]
+    let full = std.bytes.Bytes.with_capacity(62)
+    full.push_bytes(header)
+    full.push_bytes(payload)
+    let info = parse_wav_header(full.view_of())?
+    assert info.format == f
+    assert info.format_tag == 3
+    assert info.data_offset == 58
+    assert info.data_size == 4
+    assert info.frames == 1
+    assert info.has_fact
+    assert std.bytes.eq(wav_payload_bytes(full.view_of(), info), payload)
+}
+
+test "wav extensible header for multichannel pcm and align math" {
+    let fmt = WavFormat.new(6, 48_000, .Pcm16)?
+    fmt.channel_mask = 0x3F
+    assert fmt.uses_extensible()
+    assert fmt.header_len() == 68
+    assert fmt.block_align() == 12
+    let header = build_wav_header(fmt, 12)?
+    assert std.bytes.load_u16_le(header, 20) == 0xFFFE
+    assert std.bytes.load_u32_le(header, 16) == 40
+    assert std.bytes.load_u16_le(header, 22) == 6
+    assert std.bytes.load_u16_le(header, 32) == 12
+    assert std.bytes.load_u32_le(header, 40) == 0x3F
+    let full = std.bytes.Bytes.with_capacity(80)
+    full.push_bytes(header)
+    let silence: [f32] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    append_wav_samples(mut full, fmt, silence)?
+    let info = parse_wav_header(full.view_of())?
+    assert info.format == fmt
+    assert info.extensible
+    assert info.frames == 1
+    assert info.data_offset == 68
+    assert info.format.channel_mask == 0x3F
+}
+
+test "wav sample quantization matches integer and float encoding rules" {
+    let zero16 = encode_wav_sample_bytes(.Pcm16, 0.0)
+    assert zero16[0] == 0 && zero16[1] == 0
+    let half16 = encode_wav_sample_bytes(.Pcm16, 0.5)
+    assert half16[0] == 0x00 && half16[1] == 0x40
+    let neg16 = encode_wav_sample_bytes(.Pcm16, -0.5)
+    assert neg16[0] == 0x00 && neg16[1] == 0xC0
+    let max16 = encode_wav_sample_bytes(.Pcm16, 1.0)
+    assert max16[0] == 0xFF && max16[1] == 0x7F
+    let min16 = encode_wav_sample_bytes(.Pcm16, -1.0)
+    assert min16[0] == 0x00 && min16[1] == 0x80
+    let over16 = encode_wav_sample_bytes(.Pcm16, 12.0)
+    assert over16[0] == 0xFF && over16[1] == 0x7F
+    let under16 = encode_wav_sample_bytes(.Pcm16, -12.0)
+    assert under16[0] == 0x00 && under16[1] == 0x80
+    let nan16 = encode_wav_sample_bytes(.Pcm16, std.f32.from_bits(0x7FC0_0000))
+    assert nan16[0] == 0 && nan16[1] == 0
+
+    let half24 = encode_wav_sample_bytes(.Pcm24, 0.5)
+    assert half24[0] == 0x00 && half24[1] == 0x00 && half24[2] == 0x40
+    let neg24 = encode_wav_sample_bytes(.Pcm24, -0.5)
+    assert neg24[0] == 0x00 && neg24[1] == 0x00 && neg24[2] == 0xC0
+    let min24 = encode_wav_sample_bytes(.Pcm24, -1.0)
+    assert min24[0] == 0x00 && min24[1] == 0x00 && min24[2] == 0x80
+    let max24 = encode_wav_sample_bytes(.Pcm24, 1.0)
+    assert max24[0] == 0xFF && max24[1] == 0xFF && max24[2] == 0x7F
+
+    let pcm32 = encode_wav_sample_bytes(.Pcm32, -1.0)
+    assert pcm32[0] == 0x00 && pcm32[1] == 0x00 && pcm32[2] == 0x00 && pcm32[3] == 0x80
+    let pcm32half = encode_wav_sample_bytes(.Pcm32, 0.5)
+    assert pcm32half[0] == 0x00 && pcm32half[1] == 0x00 && pcm32half[2] == 0x00 && pcm32half[3] == 0x40
+
+    let fhalf = encode_wav_sample_bytes(.Float32, 0.5)
+    assert fhalf[0] == 0x00 && fhalf[1] == 0x00 && fhalf[2] == 0x00 && fhalf[3] == 0x3F
+    let fpos = encode_wav_sample_bytes(.Float32, std.f32.from_bits(0x7F80_0000))
+    assert fpos[0] == 0x00 && fpos[1] == 0x00 && fpos[2] == 0x80 && fpos[3] == 0x3F
+    let fneg = encode_wav_sample_bytes(.Float32, std.f32.from_bits(0xFF80_0000))
+    assert fneg[0] == 0x00 && fneg[1] == 0x00 && fneg[2] == 0x80 && fneg[3] == 0xBF
+    let fnan = encode_wav_sample_bytes(.Float32, std.f32.from_bits(0x7FC0_0000))
+    assert fnan[0] == 0 && fnan[1] == 0 && fnan[2] == 0 && fnan[3] == 0
+}
+
+test "wav audio format mapping and unsupported sample formats" {
+    let s16 = WavFormat.from_audio(freemix.types.AudioFormat { sample_rate: 48_000, channels: 2, layout: .Stereo, sample: .S16 })?
+    assert s16.kind == .Pcm16
+    let s24 = WavFormat.from_audio(freemix.types.AudioFormat { sample_rate: 96_000, channels: 1, layout: .Mono, sample: .S24 })?
+    assert s24.kind == .Pcm24
+    let f32fmt = WavFormat.from_audio(freemix.types.AudioFormat { sample_rate: 44_100, channels: 2, layout: .Stereo, sample: .F32 })?
+    assert f32fmt.kind == .Float32
+    let s32 = WavFormat.from_audio(freemix.types.AudioFormat { sample_rate: 48_000, channels: 4, layout: .Quad, sample: .S32 })?
+    assert s32.kind == .Pcm32 && s32.channels == 4
+    let bad_u8 = try {
+        let _ = WavFormat.from_audio(freemix.types.AudioFormat { sample_rate: 48_000, channels: 1, layout: .Mono, sample: .U8 })?
+        false
+    } catch { _ => true }
+    assert bad_u8
+    let bad_f64 = try {
+        let _ = WavFormat.from_audio(freemix.types.AudioFormat { sample_rate: 48_000, channels: 1, layout: .Mono, sample: .F64 })?
+        false
+    } catch { _ => true }
+    assert bad_f64
+}
+
+test "wav writer streams, patches sizes on finalize, handles odd pad byte" {
+    let f = WavFormat.new(2, 48_000, .Pcm16)?
+    let w = WavWriter.new(f)?
+    assert !w.is_finalized()
+    assert w.buffered_len() == 44
+    w.write_samples([0.25, -0.25])?
+    w.write_samples([0.5, -0.5])?
+    assert w.data_bytes == 8 && w.frames == 2
+    let snap = w.snapshot()
+    assert snap.len() == 52
+    assert std.bytes.load_u32_le(snap, 4) == 36
+    assert std.bytes.load_u32_le(snap, 40) == 0
+    let file = w.finalize()?
+    assert file.len() == 52
+    assert std.bytes.load_u32_le(file, 4) == 44
+    assert std.bytes.load_u32_le(file, 40) == 8
+    let info = parse_wav_header(file)?
+    assert info.frames == 2
+    assert info.declared_file_len == 52
+
+    // 24-bit mono single frame: 3 data bytes need one pad byte in the RIFF size.
+    let odd_fmt = WavFormat.new(1, 8_000, .Pcm24)?
+    let ow = WavWriter.new(odd_fmt)?
+    ow.write_samples([0.5])?
+    let odd_file = ow.finalize()?
+    assert odd_file.len() == 48
+    assert odd_file[47] == 0
+    let odd_info = parse_wav_header(odd_file)?
+    assert odd_info.data_offset == 44
+    assert odd_info.data_size == 3
+    assert odd_info.frames == 1
+    assert odd_info.riff_size == 40
+    assert odd_info.declared_file_len == 48
+}
+
+test "wav alignment refuses partial frames in header and append" {
+    let f = WavFormat.new(2, 48_000, .Pcm16)?
+    let bad_header = try {
+        let _ = build_wav_header(f, 5)?
+        false
+    } catch { _ => true }
+    assert bad_header
+    let out = std.bytes.Bytes.new()
+    let bad_bytes = try {
+        append_wav_bytes(mut out, f, b"\x01\x02\x03")?
+        false
+    } catch { _ => true }
+    assert bad_bytes
+    let bad_samples = try {
+        append_wav_samples(mut out, f, [0.1, 0.2, 0.3])?
+        false
+    } catch { _ => true }
+    assert bad_samples
+    let w = WavWriter.new(f)?
+    let bad_write = try {
+        w.write_samples([1.0, 2.0, 3.0])?
+        false
+    } catch { _ => true }
+    assert bad_write
+}
+
+test "wav header parser rejects corrupt and misaligned headers" {
+    let f = WavFormat.new(2, 48_000, .Pcm16)?
+    let header = build_wav_header(f, 8)?
+    let short = try { let _ = parse_wav_header(header[0..26])?; false } catch { _ => true }
+    assert short
+    let bad_magic = header.clone()
+    bad_magic[0] = 88
+    let magic_err = try { let _ = parse_wav_header(bad_magic)?; false } catch { _ => true }
+    assert magic_err
+    let bad_size = header.clone()
+    std.bytes.store_u32_le_slice(mut bad_size, 40, 3)
+    let align_err = try { let _ = parse_wav_header(bad_size)?; false } catch { _ => true }
+    assert align_err
+    let bad_riff = header.clone()
+    std.bytes.store_u32_le_slice(mut bad_riff, 4, 20)
+    let riff_err = try { let _ = parse_wav_header(bad_riff)?; false } catch { _ => true }
+    assert riff_err
+}
+
+test "wav repair truncates torn trailing partial frame and rewrites sizes" {
+    let f = WavFormat.new(2, 48_000, .Pcm16)?
+    let w = WavWriter.new(f)?
+    w.write_samples([0.25, -0.25, 0.5, -0.5])?
+    let file = w.finalize()?
+    assert file.len() == 52
+    let cut = file[0..49].to_vec()
+    let rep = repair_wav_bytes(cut)?
+    assert rep.original_len == 49
+    assert rep.data_size == 4
+    assert rep.frames == 1
+    assert rep.truncated_bytes == 1
+    assert rep.format == f
+    assert rep.repaired.len() == 48
+    let info = parse_wav_header(rep.repaired)?
+    assert info.frames == 1
+    assert info.data_size == 4
+    assert info.declared_file_len == 48
+    let payload = wav_payload_bytes(rep.repaired, info)
+    let original_payload = wav_payload_bytes(file, parse_wav_header(file)?)
+    assert std.bytes.eq(payload, original_payload[0..4])
+
+    // Unfinalized streaming header (data size 0) plus odd raw tail reconstructs sizes.
+    let header = build_wav_header(f, 0)?
+    let unfinalized = std.bytes.Bytes.with_capacity(60)
+    unfinalized.push_bytes(header)
+    unfinalized.push_bytes(b"\x11\x22\x33\x44\x55")
+    let rep2 = repair_wav_bytes(unfinalized.view_of())?
+    assert rep2.data_size == 4 && rep2.frames == 1 && rep2.truncated_bytes == 1
+    let info2 = parse_wav_header(rep2.repaired)?
+    assert info2.riff_size == 40 && info2.data_offset == 44
+    assert info2.declared_file_len == 48
+}
+
+test "wav writer roundtrips across formats, rates, channels and sample counts" (seed: u64, mut t: std.Tape) {
+    for _ in 0..40 {
+        let kind = match t.pick(4) {
+            0 => WavSampleKind.Pcm16
+            1 => WavSampleKind.Pcm24
+            2 => WavSampleKind.Pcm32
+            _ => WavSampleKind.Float32
+        }
+        let channels = t.uint_span(1, 5)
+        let rate = match t.pick(3) {
+            0 => 8_000
+            1 => 48_000
+            _ => 96_000
+        }
+        let frames = t.uint_span(1, 20)
+        let f = WavFormat.new(channels, rate, kind)?
+        let w = WavWriter.new(f)?
+        let count = frames * channels
+        let samples: Vec<f32> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let raw = t.uint_span(0, 2000)
+            samples.push((raw.to_f32() / 1000.0) - 1.0)
+        }
+        w.write_samples(samples)?
+        let file = w.finalize()?
+        let info = parse_wav_header(file)?
+        assert info.format == f
+        assert info.frames == frames
+        assert info.data_size == frames * f.block_align()
+        assert info.declared_file_len == file.len()
+        assert info.riff_size + 8 == file.len()
+        let expected_len = f.header_len() + info.data_size + (info.data_size & 1)
+        assert file.len() == expected_len
+        let reference = std.bytes.Bytes.with_capacity(expected_len)
+        append_wav_header(mut reference, f, info.data_size)?
+        append_wav_samples(mut reference, f, samples)?
+        if (info.data_size & 1) == 1 {
+            reference.push_byte(0)
+        }
+        assert std.bytes.eq(file, reference.view_of())
+        let payload = wav_payload_bytes(file, info)
+        let ref_view = reference.view_of()
+        let ref_payload = ref_view[info.data_offset..info.data_offset + info.data_size]
+        assert std.bytes.eq(payload, ref_payload)
+    }
+}
+
+test "wav header byte rules from file prefix property" (seed: u64, mut t: std.Tape) {
+    for _ in 0..32 {
+        let channels = t.uint_span(1, 4)
+        let rate = t.uint_span(1, 192_000)
+        let kind = match t.pick(4) {
+            0 => WavSampleKind.Pcm16
+            1 => WavSampleKind.Pcm24
+            2 => WavSampleKind.Pcm32
+            _ => WavSampleKind.Float32
+        }
+        let frames = t.uint_span(0, 12)
+        let f = WavFormat.new(channels, rate, kind)?
+        let data_bytes = frames * f.block_align()
+        let header = build_wav_header(f, data_bytes)?
+        assert header.len() == f.header_len()
+        assert std.bytes.load_u32_le(header, 4) == header.len() + data_bytes + (data_bytes & 1) - 8
+        let info = parse_wav_header(header)?
+        assert info.data_offset == header.len()
+        assert info.data_size == data_bytes
+        assert info.frames == frames
+        assert info.format == f
+        assert info.declared_file_len == header.len() + data_bytes + (data_bytes & 1)
+    }
+}

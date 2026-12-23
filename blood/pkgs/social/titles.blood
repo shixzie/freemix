@@ -1,0 +1,48 @@
+namespace freemix.social
+
+// Minimal typed title scene used by the moderation desk for on-air fields.
+
+@derive(Eq, Show)
+pub enum TitleFieldValue {
+    Text(str)
+    Number(i64)
+}
+
+@derive(Eq, Show)
+pub enum TitleUpdateError {
+    RevisionMismatch { expected: u64, actual: u64 }
+}
+
+@derive(Eq, Show)
+pub struct TitleScene {
+    priv fields: Map<str, TitleFieldValue>
+    priv revision: u64
+}
+
+pub fn TitleScene.new() -> TitleScene {
+    TitleScene { fields: Map.new(), revision: 0 }
+}
+
+pub fn TitleScene.revision(scene: TitleScene) -> u64 {
+    scene.revision
+}
+
+pub fn TitleScene.field(scene: TitleScene, name: str) -> Option<TitleFieldValue> {
+    scene.fields.lookup(name)
+}
+
+/// Writes typed updates at the expected revision. On error the scene is unchanged.
+pub fn TitleScene.update_fields(
+    mut scene: TitleScene,
+    expected_revision: u64,
+    updates: Vec<(str, TitleFieldValue)>,
+) -> u64 fails { TitleUpdateError } {
+    if expected_revision != scene.revision {
+        fail TitleUpdateError.RevisionMismatch { expected: expected_revision, actual: scene.revision }
+    }
+    for update in updates {
+        scene.fields.insert(update.0.clone(), update.1.clone())
+    }
+    scene.revision = scene.revision + 1
+    scene.revision
+}

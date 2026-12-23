@@ -1,0 +1,508 @@
+namespace freemix.compositor
+
+// Helpers for advanced (multiview + flatten) tests (unique a_ prefix).
+fn a_format(w: u64, h: u64) -> freemix.types.VideoFormat {
+    freemix.types.VideoFormat {
+        dims: freemix.types.VideoDimensions { width: w, height: h },
+        rate: freemix.types.FPS_25,
+        pixel: .Rgba8,
+        scan: .Progressive,
+        color: freemix.types.BT709_LIMITED,
+    }
+}
+
+fn a_frame(w: u64, h: u64, color: Rgba8) -> freemix.types.RawVideo {
+    let fmt = a_format(w, h)
+    let data: Vec<u8> = Vec.with_capacity<u8>(w * h * 4u64)
+    let i: u64 = 0u64
+    while i < w * h {
+        data.push(color.r)
+        data.push(color.g)
+        data.push(color.b)
+        data.push(color.a)
+        i += 1u64
+    }
+    freemix.types.RawVideo {
+        data,
+        format: fmt,
+        pts_ns: 0,
+        duration_ns: 1_000u64,
+        keyframe: true,
+    }
+}
+
+fn a_scene(w: u64, h: u64, bg: Rgba8) -> SceneSpec fails { CompositorError } {
+    SceneSpec.new(w, h, bg)?
+}
+
+fn a_plan(w: u64, h: u64, bg: Rgba8, layers: Vec<LayerSpec>) -> RenderPlan {
+    RenderPlan {
+        width: w,
+        height: h,
+        background: bg,
+        target: .Program,
+        layers: layers.clone(),
+        safe_areas: [],
+        center_cross: CenterCross {
+            enabled: false,
+            thickness: 1u64,
+            color: Rgba8.new(255, 255, 255, 255),
+        },
+    }
+}
+
+fn a_full(slot: u64, w: u64, h: u64) -> LayerSpec {
+    LayerSpec.source(slot, 0i64, Transform2D.new(0i64, 0i64, w, h, .Deg0))
+}
+
+test "multiview grid shapes and exact integer cell planning" {
+    assert GridLayout.for_cells(1u64)? == GridLayout.one_by_one()
+    let two = GridLayout.for_cells(2u64)?
+    assert two.columns == 2u8 && two.rows == 1u8
+    let three = GridLayout.for_cells(3u64)?
+    assert three.columns == 2u8 && three.rows == 2u8
+    let five = GridLayout.for_cells(5u64)?
+    assert five.columns == 3u8 && five.rows == 2u8
+    let nine = GridLayout.for_cells(9u64)?
+    assert nine.columns == 3u8 && nine.rows == 3u8
+    let ten = GridLayout.for_cells(10u64)?
+    assert ten.columns == 4u8 && ten.rows == 3u8
+    assert GridLayout.for_cells(16u64)? == GridLayout.four_by_four()
+    let empty = try { let _ = GridLayout.for_cells(0u64)?; false } catch { MultiviewError.EmptyPlan => true, _ => false }
+    assert empty
+    let too_many = try { let _ = GridLayout.for_cells(17u64)?; false } catch { MultiviewError.TooManyCells { .. } => true, _ => false }
+    assert too_many
+    let grid = plan_grid(100u64, 60u64, GridLayout { columns: 3, rows: 2 }, 5u64)?
+    assert grid.len() == 5u64
+    assert grid.cells[0] == GridCell { row: 0, column: 0, x: 0u64, y: 0u64, width: 34u64, height: 30u64 }
+    assert grid.cells[1] == GridCell { row: 0, column: 1, x: 34u64, y: 0u64, width: 33u64, height: 30u64 }
+    assert grid.cells[2] == GridCell { row: 0, column: 2, x: 67u64, y: 0u64, width: 33u64, height: 30u64 }
+    assert grid.cells[3] == GridCell { row: 1, column: 0, x: 0u64, y: 30u64, width: 34u64, height: 30u64 }
+    assert grid.hit_test(35u64, 5u64) == .Some(1u64)
+    assert grid.hit_test(99u64, 59u64) == .None
+    assert grid.hit_test(40u64, 40u64) == .Some(4u64)
+    let small = try {
+        let _ = plan_grid(2u64, 2u64, GridLayout.four_by_four(), 4u64)?
+        false
+    } catch {
+        MultiviewError.CanvasSmallerThanGrid { .. } => true,
+        _ => false,
+    }
+    assert small
+    // A fully populated 4x4 grid tiles 64x64 exactly.
+    let full = plan_grid(64u64, 64u64, GridLayout.four_by_four(), 16u64)?
+    assert full.cells.len() == 16u64
+    assert full.cells[0].width == 16u64 && full.cells[0].height == 16u64
+    assert full.cells[15].x == 48u64 && full.cells[15].y == 48u64
+}
+
+test "multiview definition validation and cell planning" {
+    let sources: Vec<MultiviewSource> = [
+        .Program,
+        .Preview,
+        .Input { id: 1u64 },
+        .Input { id: 2u64 },
+    ]
+    let definition = MultiviewDefinition.new(
+        "DIRECTOR",
+        GridLayout.two_by_two(),
+        sources,
+        MULTIVIEW_OVERLAYS_ALL,
+    )?
+    assert definition.audio_meters.len() == 4u64
+    let plan = plan_multiview(64u64, 64u64, definition)?
+    assert plan.cells.len() == 4u64
+    assert plan.cells[0].cell == GridCell { row: 0, column: 0, x: 0u64, y: 0u64, width: 32u64, height: 32u64 }
+    assert plan.cells[3].source == .Input { id: 2u64 }
+    assert plan.hit_test(40u64, 40u64) == .Some(3u64)
+    assert MultiviewSource.Program.default_label() == "PROGRAM"
+    assert MultiviewSource.Input { id: 7u64 }.default_label() == "INPUT 7"
+    assert MultiviewSource.Mix { number: 2u8 }.default_label() == "MIX 2"
+    let dup: Vec<MultiviewSource> = [.Program, .Program]
+    let dup_err = try {
+        let _ = MultiviewDefinition.new("X", GridLayout.two_by_two(), dup, MULTIVIEW_OVERLAYS_NONE)?
+        false
+    } catch {
+        MultiviewError.DuplicateSource { .. } => true,
+        _ => false,
+    }
+    assert dup_err
+    let empty_name = try {
+        let src: Vec<MultiviewSource> = [.Program]
+        let _ = MultiviewDefinition.new("", GridLayout.one_by_one(), src, MULTIVIEW_OVERLAYS_NONE)?
+        false
+    } catch {
+        MultiviewError.EmptyName => true,
+        _ => false,
+    }
+    assert empty_name
+    let control_name = try {
+        let src: Vec<MultiviewSource> = [.Program]
+        let _ = MultiviewDefinition.new("A\u{1}B", GridLayout.one_by_one(), src, MULTIVIEW_OVERLAYS_NONE)?
+        false
+    } catch {
+        MultiviewError.NameHasControlCharacter => true,
+        _ => false,
+    }
+    assert control_name
+}
+
+test "multiview render fits cells and draws tally, labels, meters, clock, UMD" {
+    let sources: Vec<MultiviewSource> = [
+        .Input { id: 1u64 },
+        .Input { id: 2u64 },
+        .Preview,
+        .Program,
+    ]
+    let definition = MultiviewDefinition.new(
+        "MV",
+        GridLayout.two_by_two(),
+        sources,
+        MULTIVIEW_OVERLAYS_ALL,
+    )?
+    let plan = plan_multiview(64u64, 64u64, definition)?
+    let frames: Vec<freemix.types.RawVideo> = [
+        a_frame(32u64, 32u64, Rgba8.new(200, 0, 0, 255)),
+        a_frame(32u64, 32u64, Rgba8.new(0, 200, 0, 255)),
+        a_frame(32u64, 32u64, Rgba8.new(0, 0, 200, 255)),
+        a_frame(32u64, 32u64, Rgba8.new(200, 200, 0, 255)),
+    ]
+    let state = MultiviewOverlayState.new()
+        .with_label(.Input { id: 2u64 }, "CAM 2")
+        .with_tally(.Input { id: 1u64 }, .Program)
+        .with_tally(.Input { id: 2u64 }, .Preview)
+        .with_meter(
+            .Input { id: 1u64 },
+            MultiviewAudioMeter.with_peaks(MultiviewAudioMeter.new(200u8, 100u8), 240u8, 120u8),
+        )
+    let out = render_multiview_frame(plan, frames, state)?
+    // Cell centres show the input pictures.
+    assert pixel_at(out.data, (16u64 * 64u64 + 16u64) * 4u64) == Rgba8.new(200, 0, 0, 255)
+    assert pixel_at(out.data, (16u64 * 64u64 + 48u64) * 4u64) == Rgba8.new(0, 200, 0, 255)
+    assert pixel_at(out.data, (48u64 * 64u64 + 16u64) * 4u64) == Rgba8.new(0, 0, 200, 255)
+    assert pixel_at(out.data, (48u64 * 64u64 + 48u64) * 4u64) == Rgba8.new(200, 200, 0, 255)
+    // Tally borders: Program red, Preview green; no tally leaves the picture.
+    assert pixel_at(out.data, 0u64) == TALLY_PROGRAM_COLOR
+    assert pixel_at(out.data, 32u64 * 4u64) == TALLY_PREVIEW_COLOR
+    assert pixel_at(out.data, (32u64 * 64u64 + 0u64) * 4u64) == Rgba8.new(0, 0, 200, 255)
+    // UMD colour boxes sit at cell origin + (4, 4).
+    assert pixel_at(out.data, (4u64 * 64u64 + 4u64) * 4u64) == TALLY_PROGRAM_COLOR
+    assert pixel_at(out.data, (4u64 * 64u64 + 36u64) * 4u64) == TALLY_PREVIEW_COLOR
+    assert pixel_at(out.data, (36u64 * 64u64 + 4u64) * 4u64) == UMD_INPUT_COLOR
+    // Peak-hold marker on the left meter bar of cell 0 is white at y = 5.
+    assert pixel_at(out.data, (5u64 * 64u64 + 21u64) * 4u64) == OVERLAY_WHITE
+    // The "CAM 2" label has white pixels in cell 1.
+    let label_white = false
+    let ly: u64 = 4u64
+    while ly < 12u64 {
+        let lx: u64 = 36u64
+        while lx < 64u64 {
+            if pixel_at(out.data, (ly * 64u64 + lx) * 4u64) == OVERLAY_WHITE { label_white = true }
+            lx += 1u64
+        }
+        ly += 1u64
+    }
+    assert label_white
+}
+
+test "multiview without overlays and missing frame error" {
+    let sources: Vec<MultiviewSource> = [.Program]
+    let definition = MultiviewDefinition.new(
+        "SINGLE",
+        GridLayout.one_by_one(),
+        sources,
+        MULTIVIEW_OVERLAYS_NONE,
+    )?
+    let plan = plan_multiview(16u64, 16u64, definition)?
+    let frame = a_frame(8u64, 4u64, Rgba8.new(0, 0, 255, 255))
+    let frames: Vec<freemix.types.RawVideo> = [frame]
+    let state = MultiviewOverlayState.new()
+    let out = render_multiview_frame(plan, frames, state)?
+    // 8x4 fitted into 16x16 letterboxes with black bars; center row has blue.
+    assert pixel_at(out.data, 0u64) == Rgba8.new(0, 0, 0, 255)
+    assert pixel_at(out.data, (8u64 * 16u64 + 8u64) * 4u64) == Rgba8.new(0, 0, 255, 255)
+    let empty: Vec<freemix.types.RawVideo> = []
+    let missing = try { let _ = render_multiview_frame(plan, empty, state)?; false } catch { MultiviewError.MissingFrame { .. } => true, _ => false }
+    assert missing
+}
+
+test "multiview clock-only overlay renders top-right text" {
+    let sources: Vec<MultiviewSource> = [.Program]
+    let overlays = MULTIVIEW_OVERLAYS_NONE.with_clocks(true)
+    let definition = MultiviewDefinition.new("CLOCK", GridLayout.one_by_one(), sources, overlays)?
+    let plan = plan_multiview(64u64, 48u64, definition)?
+    let frames: Vec<freemix.types.RawVideo> = [a_frame(64u64, 48u64, Rgba8.new(10, 20, 30, 255))]
+    let state = MultiviewOverlayState.new().with_clock("12:00:00")
+    let out = render_multiview_frame(plan, frames, state)?
+    let found = false
+    let y: u64 = 2u64
+    while y < 14u64 {
+        let x: u64 = 10u64
+        while x < 62u64 {
+            if pixel_at(out.data, (y * 64u64 + x) * 4u64) == OVERLAY_WHITE { found = true }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    assert found
+    assert pixel_at(out.data, (40u64 * 64u64 + 2u64) * 4u64) == Rgba8.new(10, 20, 30, 255)
+}
+
+test "flatten hoists exact single-layer nested scene and executes identically" {
+    let inner = a_scene(8u64, 8u64, Rgba8.transparent())?
+    let inner_layer = LayerSpec.with_alpha_mode(
+        LayerSpec.source(0u64, 0i64, Transform2D.new(2i64, 1i64, 4u64, 4u64, .Deg0)),
+        .Premultiplied,
+    )
+    inner.push_layer(inner_layer)
+    let root = a_scene(8u64, 8u64, Rgba8.transparent())?
+    let consumer = LayerSpec.with_alpha_mode(
+        LayerSpec.source(20u64, 5i64, Transform2D.new(0i64, 0i64, 8u64, 8u64, .Deg0)),
+        .Premultiplied,
+    )
+    root.push_layer(consumer)
+    let graph = SceneGraph.new()
+    SceneGraph.insert(mut graph, 20u64, inner)?
+    SceneGraph.insert(mut graph, 10u64, root)?
+    let plan = plan_flatten(graph, 10u64, .Program, FlattenLimits.defaults())?
+    assert plan.hoisted.len() == 1u64
+    assert plan.hoisted[0].consumer == 10u64 && plan.hoisted[0].bypassed == 20u64
+    assert plan.intermediates.len() == 0u64
+    assert plan.steps.len() == 1u64 && plan.steps[0] == FlattenStep.RenderRoot
+    assert plan.scene_ids.len() == 2u64
+    let root_plan = plan.scene_plan(10u64) ?? a_plan(1u64, 1u64, Rgba8.transparent(), [])
+    assert root_plan.layers.len() == 1u64
+    assert root_plan.layers[0].source_slot == 0u64
+    assert root_plan.layers[0].translation_x == 2i64 && root_plan.layers[0].translation_y == 1i64
+    assert root_plan.layers[0].scale_width == 4u64
+    assert plan.output_bytes == 8u64 * 8u64 * 4u64
+    let leaf: Vec<u8> = []
+    for i in 0..(8u64 * 8u64) {
+        leaf.push(((i * 13u64 + 5u64) % 256u64).to_u8())
+        leaf.push(((i * 29u64 + 7u64) % 256u64).to_u8())
+        leaf.push(((i * 53u64 + 11u64) % 256u64).to_u8())
+        leaf.push(255u8)
+    }
+    let leaf_frame = freemix.types.RawVideo {
+        data: leaf,
+        format: a_format(8u64, 8u64),
+        pts_ns: 0,
+        duration_ns: 1_000u64,
+        keyframe: true,
+    }
+    let inputs: Vec<freemix.types.RawVideo> = [leaf_frame]
+    let flattened = compose_flattened(plan, inputs)?
+    let direct = compose_cpu(root_plan, inputs)?
+    assert flattened.data == direct.data
+}
+
+test "flatten precomposes multi-layer scene, shares intermediates, and releases slots" {
+    let inner = a_scene(8u64, 8u64, Rgba8.transparent())?
+    let base = LayerSpec.with_alpha_mode(a_full(0u64, 8u64, 8u64), .Premultiplied)
+    let top = LayerSpec.with_opacity(
+        LayerSpec.with_alpha_mode(
+            LayerSpec.source(0u64, 1i64, Transform2D.new(2i64, 2i64, 4u64, 4u64, .Deg0)),
+            .Premultiplied,
+        ),
+        5_000u64,
+    )
+    inner.push_layer(base)
+    inner.push_layer(top)
+    let root = a_scene(8u64, 8u64, Rgba8.new(0, 0, 0, 255))?
+    let c1 = LayerSpec.with_alpha_mode(
+        LayerSpec.source(20u64, 0i64, Transform2D.new(0i64, 0i64, 8u64, 8u64, .Deg0)),
+        .Premultiplied,
+    )
+    let c2 = LayerSpec.with_alpha_mode(
+        LayerSpec.source(20u64, 1i64, Transform2D.new(0i64, 0i64, 8u64, 8u64, .Deg0)),
+        .Premultiplied,
+    )
+    root.push_layer(c1)
+    root.push_layer(c2)
+    let graph = SceneGraph.new()
+    SceneGraph.insert(mut graph, 20u64, inner)?
+    SceneGraph.insert(mut graph, 10u64, root)?
+    let plan = plan_flatten(graph, 10u64, .Program, FlattenLimits.defaults())?
+    assert plan.hoisted.len() == 0u64
+    assert plan.intermediates.len() == 1u64
+    assert plan.intermediates[0].scene == 20u64
+    assert plan.intermediates[0].consumer_layers == 2u64
+    assert plan.intermediates[0].consumer_scenes == 1u64
+    assert plan.intermediates[0].slot == 0u64
+    let renders = 0u64
+    let releases = 0u64
+    for i in 0..plan.steps.len() {
+        match plan.steps[i] {
+            .Render { scene, slot } => {
+                if scene == 20u64 { renders += 1u64 }
+                assert slot == 0u64
+            }
+            .Release { scene, slot } => {
+                if scene == 20u64 { releases += 1u64 }
+                assert slot == 0u64
+            }
+            .RenderRoot => ()
+        }
+    }
+    assert renders == 1u64 && releases == 1u64
+    assert plan.peak_live_intermediates == 1u64
+    assert plan.peak_live_bytes == 8u64 * 8u64 * 4u64
+    // Execute the schedule and compare to one explicit precomposition.
+    let leaf = a_frame(8u64, 8u64, Rgba8.new(100, 150, 200, 255))
+    let inputs: Vec<freemix.types.RawVideo> = [leaf.clone()]
+    let flattened = compose_flattened(plan, inputs)?
+    let inner_plan = match plan.scene_plan(20u64) {
+        .Some(p) => p,
+        .None => a_plan(1u64, 1u64, Rgba8.transparent(), [])
+    }
+    let inner_inputs: Vec<freemix.types.RawVideo> = [leaf]
+    let inner_frame = compose_cpu(inner_plan, inner_inputs)?
+    let expected_plan = a_plan(8u64, 8u64, Rgba8.new(0, 0, 0, 255), [LayerSpec.with_alpha_mode(a_full(0u64, 8u64, 8u64), .Premultiplied)])
+    let expected_inputs: Vec<freemix.types.RawVideo> = [inner_frame]
+    let expected = compose_cpu(expected_plan, expected_inputs)?
+    assert flattened.data == expected.data
+}
+
+test "flatten rejects cycles, depth overruns, and plans a Precompose boundary" {
+    // Cycle: scene 1 draws scene 2, scene 2 draws scene 1.
+    let s1 = a_scene(4u64, 4u64, Rgba8.transparent())?
+    s1.push_layer(LayerSpec.source(2u64, 0i64, Transform2D.new(0i64, 0i64, 4u64, 4u64, .Deg0)))
+    let s2 = a_scene(4u64, 4u64, Rgba8.transparent())?
+    s2.push_layer(LayerSpec.source(1u64, 0i64, Transform2D.new(0i64, 0i64, 4u64, 4u64, .Deg0)))
+    let graph = SceneGraph.new()
+    SceneGraph.insert(mut graph, 1u64, s1)?
+    SceneGraph.insert(mut graph, 2u64, s2)?
+    let cycle = try {
+        let _ = plan_flatten(graph, 1u64, .Program, FlattenLimits.defaults())?
+        false
+    } catch {
+        FlattenError.SceneCycle { scene } => scene == 1u64 || scene == 2u64,
+        _ => false,
+    }
+    assert cycle
+    // Depth chain 1 -> 2 -> 3 -> leaf 0; limit depth=1 fails at scene 3.
+    let chain1 = a_scene(4u64, 4u64, Rgba8.transparent())?
+    chain1.push_layer(LayerSpec.source(2u64, 0i64, Transform2D.new(0i64, 0i64, 4u64, 4u64, .Deg0)))
+    let chain2 = a_scene(4u64, 4u64, Rgba8.transparent())?
+    chain2.push_layer(LayerSpec.source(3u64, 0i64, Transform2D.new(0i64, 0i64, 4u64, 4u64, .Deg0)))
+    let chain3 = a_scene(4u64, 4u64, Rgba8.transparent())?
+    chain3.push_layer(LayerSpec.with_alpha_mode(a_full(0u64, 4u64, 4u64), .Premultiplied))
+    let g2 = SceneGraph.new()
+    SceneGraph.insert(mut g2, 1u64, chain1)?
+    SceneGraph.insert(mut g2, 2u64, chain2)?
+    SceneGraph.insert(mut g2, 3u64, chain3)?
+    let limits = FlattenLimits { max_depth: 1u64, max_scenes: 64u64, max_live_intermediates: 32u64, max_intermediate_bytes: 536_870_912u64 }
+    let depth = try {
+        let _ = plan_flatten(g2, 1u64, .Program, limits)?
+        false
+    } catch {
+        FlattenError.DepthExceeded { .. } => true,
+        _ => false,
+    }
+    assert depth
+    // Precompose boundary: even a single-layer nested scene is an intermediate.
+    let inner = a_scene(4u64, 4u64, Rgba8.transparent())?
+    inner.push_layer(LayerSpec.with_alpha_mode(a_full(0u64, 4u64, 4u64), .Premultiplied))
+    let root = a_scene(4u64, 4u64, Rgba8.transparent())?
+    root.push_layer(LayerSpec.with_alpha_mode(
+        LayerSpec.source(20u64, 0i64, Transform2D.new(0i64, 0i64, 4u64, 4u64, .Deg0)),
+        .Premultiplied,
+    ))
+    let g3 = SceneGraph.new()
+    SceneGraph.insert_with_mode(mut g3, 20u64, inner, .Precompose)?
+    SceneGraph.insert(mut g3, 10u64, root)?
+    let plan = plan_flatten(g3, 10u64, .Program, FlattenLimits.defaults())?
+    assert plan.hoisted.len() == 0u64 && plan.intermediates.len() == 1u64
+    let unknown = try {
+        let _ = plan_flatten(g3, 99u64, .Program, FlattenLimits.defaults())?
+        false
+    } catch {
+        FlattenError.UnknownScene { scene } => scene == 99u64,
+        _ => false,
+    }
+    assert unknown
+    // Limits: zero intermediate bytes rejects the Precompose schedule.
+    let tight = FlattenLimits { max_depth: 16u64, max_scenes: 64u64, max_live_intermediates: 32u64, max_intermediate_bytes: 16u64 }
+    let bytes = try {
+        let _ = plan_flatten(g3, 10u64, .Program, tight)?
+        false
+    } catch {
+        FlattenError.IntermediateBytesExceeded { .. } => true,
+        _ => false,
+    }
+    assert bytes
+}
+
+test "scene compile filters disabled and overlay-routed layers stably" {
+    let scene = a_scene(8u64, 8u64, Rgba8.new(0, 0, 0, 255))?
+    let disabled = LayerSpec.with_enabled(a_full(0u64, 8u64, 8u64), false)
+    let overlay = LayerSpec.as_overlay(
+        LayerSpec.source(0u64, 0i64, Transform2D.new(0i64, 0i64, 8u64, 8u64, .Deg0)),
+        INCLUSION_PREVIEW,
+    )?
+    let a = LayerSpec.source(0u64, 2i64, Transform2D.new(0i64, 0i64, 4u64, 4u64, .Deg0))
+    let b = LayerSpec.source(0u64, 0i64, Transform2D.new(0i64, 0i64, 8u64, 8u64, .Deg0))
+    let c = LayerSpec.source(0u64, 2i64, Transform2D.new(1i64, 1i64, 4u64, 4u64, .Deg0))
+    scene.push_layer(disabled)
+    scene.push_layer(overlay)
+    scene.push_layer(a)
+    scene.push_layer(b)
+    scene.push_layer(c)
+    let compiled = compile_scene(scene, .Program, .OperatorOnly)?
+    let plan = compiled.0
+    assert plan.layers.len() == 3u64
+    // Sorted by z then scene index: b (z=0), a (z=2, scene_index 2), c (z=2, scene_index 4).
+    assert plan.layers[0].z == 0i64
+    assert plan.layers[1].translation_x == 0i64 && plan.layers[2].translation_x == 1i64
+    assert compiled.1.scene_layers == 5u64 && compiled.1.planned_layers == 3u64
+    // Preview target keeps the preview-only overlay and drops nothing else.
+    let preview = compile_scene(scene, .Preview, .OperatorOnly)?
+    assert preview.0.layers.len() == 4u64
+    let disabled_entries = 0u64
+    for i in 0..compiled.1.entries.len() {
+        match compiled.1.entries[i] {
+            .DisabledLayer { .. } => disabled_entries += 1u64
+            .OverlayExcluded { .. } => disabled_entries += 1u64
+            _ => ()
+        }
+    }
+    assert disabled_entries == 2u64
+    // Invalid layer validation errors.
+    let bad = a_plan(4u64, 4u64, Rgba8.new(0, 0, 0, 255), [
+        LayerSpec.source(0u64, 0i64, Transform2D.new(0i64, 0i64, 0u64, 4u64, .Deg0)),
+    ])
+    let bad_err = try { validate_plan(bad)?; false } catch { CompositorError.InvalidLayer { .. } => true, _ => false }
+    assert bad_err
+}
+
+test "compositor tape property: alpha and bounds invariants" (seed: u64, mut t: std.Tape) {
+    let w = t.uint_span(1u64, 12u64)
+    let h = t.uint_span(1u64, 12u64)
+    let bg_a = t.uint_span(0u64, 255u64).to_u8()
+    let bg = Rgba8.new(t.uint_span(0u64, bg_a.to_u64()).to_u8(), t.uint_span(0u64, bg_a.to_u64()).to_u8(), t.uint_span(0u64, bg_a.to_u64()).to_u8(), bg_a)
+    let layer = LayerSpec.source(
+        0u64,
+        0i64,
+        Transform2D.new(
+            t.uint_span(0u64, 20u64).to_i64() - 4i64,
+            t.uint_span(0u64, 20u64).to_i64() - 4i64,
+            t.uint_span(1u64, 20u64),
+            t.uint_span(1u64, 20u64),
+            .Deg0,
+        ),
+    )
+    let layer = LayerSpec.with_rotation_millidegrees(layer, t.uint_span(0u64, 360_000u64).to_i64())
+    let layer = LayerSpec.with_opacity(layer, OpacityBp(t.uint_span(0u64, 10_000u64)))
+    let plan = a_plan(w, h, bg, [layer])
+    let src_color = Rgba8.new(t.uint_span(0u64, 255u64).to_u8(), t.uint_span(0u64, 255u64).to_u8(), t.uint_span(0u64, 255u64).to_u8(), 255u8)
+    let src = a_frame(4u64, 4u64, src_color)
+    let inputs: Vec<freemix.types.RawVideo> = [src]
+    let out = compose_cpu(plan, inputs)?
+    assert out.data.len() == w * h * 4u64
+    let i: u64 = 0u64
+    while i < w * h {
+        let px = pixel_at(out.data, i * 4u64)
+        assert px.r <= px.a && px.g <= px.a && px.b <= px.a
+        i += 1u64
+    }
+}

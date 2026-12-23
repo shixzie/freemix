@@ -1,0 +1,560 @@
+namespace freemix.record
+
+/// Bytes 2..16 of the KSDATAFORMAT_SUBTYPE_* GUIDs shared by PCM and float.
+priv const SUBFORMAT_GUID_TAIL: [u8; 14] = [0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]
+const WAVE_FORMAT_PCM: u64 = 1
+const WAVE_FORMAT_IEEE_FLOAT: u64 = 3
+const WAVE_FORMAT_EXTENSIBLE: u64 = 0xFFFE
+
+/// Complete description of one WAV stream (canonical RIFF/WAVE header).
+@derive(Copy, Eq, Show, std.Json)
+pub struct WavFormat {
+    pub channels: u64
+    pub sample_rate: u64
+    pub kind: WavSampleKind
+    pub channel_mask: u64 = 0
+}
+
+pub fn WavFormat.new(channels: u64, sample_rate: u64, kind: WavSampleKind) -> WavFormat fails { RecError } {
+    let f = WavFormat { channels, sample_rate, kind, channel_mask: 0 }
+    f.validate()?
+    f
+}
+
+/// Builds a WAV format from a FreeMix `AudioFormat` (sample format -> PCM16/PCM24/PCM32/Float32).
+pub fn WavFormat.from_audio(audio: freemix.types.AudioFormat) -> WavFormat fails { RecError } {
+    let kind = WavSampleKind.from_sample_format(audio.sample)?
+    let f = WavFormat { channels: audio.channels, sample_rate: audio.sample_rate, kind, channel_mask: 0 }
+    f.validate()?
+    f
+}
+
+pub fn WavFormat.block_align(f: WavFormat) -> u64 {
+    f.channels * f.kind.bytes_per_sample()
+}
+
+pub fn WavFormat.byte_rate(f: WavFormat) -> u64 {
+    f.sample_rate * f.block_align()
+}
+
+pub fn WavFormat.uses_extensible(f: WavFormat) -> bool {
+    f.channels > 2 || f.channel_mask != 0
+}
+
+pub fn WavFormat.validate(f: WavFormat) -> () fails { RecError } {
+    if f.channels == 0 || f.channels > MAX_WAV_CHANNELS {
+        fail RecError.InvalidConfig { detail: "WAV channel count must be 1..=64" }
+    }
+    if f.sample_rate == 0 || f.sample_rate > 0xFFFF_FFFF {
+        fail RecError.InvalidConfig { detail: "WAV sample rate must be 1..=4294967295" }
+    }
+    let ba = f.block_align()
+    if ba > 65_535 {
+        fail RecError.InvalidConfig { detail: "WAV block alignment exceeds u16" }
+    }
+    let br = f.byte_rate()
+    if br > 0xFFFF_FFFF {
+        fail RecError.InvalidConfig { detail: "WAV byte rate exceeds u32" }
+    }
+    if f.channel_mask > 0xFFFF_FFFF {
+        fail RecError.InvalidConfig { detail: "WAV channel mask exceeds u32" }
+    }
+    let bits = popcount64(f.channel_mask)
+    if bits > f.channels {
+        fail RecError.InvalidConfig { detail: "WAV channel mask names more speakers than channels" }
+    }
+}
+
+/// Header length; sample data always begins at this offset.
+pub fn WavFormat.header_len(f: WavFormat) -> u64 {
+    let fmt_payload: u64 = if f.uses_extensible() {
+        40
+    } else if f.kind is .Float32 {
+        18
+    } else {
+        16
+    }
+    let len: u64 = 12 + 8 + fmt_payload
+    if f.kind is .Float32 {
+        len += 12
+    }
+    len + 8
+}
+
+pub fn WavFormat.max_data_bytes(f: WavFormat) -> u64 {
+    let limit = MAX_RIFF_SIZE - (f.header_len() - 8)
+    if (limit & 1) == 1 { limit - 1 } else { limit }
+}
+
+/// Appends the canonical RIFF/WAVE header for `f` describing `data_bytes` of sample data.
+pub fn append_wav_header(mut out: std.bytes.Bytes, f: WavFormat, data_bytes: u64) -> () fails { RecError } {
+    f.validate()?
+    let ba = f.block_align()
+    if data_bytes % ba != 0 {
+        fail RecError.PartialFrame { len: data_bytes, frame: ba }
+    }
+    let limit = f.max_data_bytes()
+    if data_bytes > limit {
+        fail RecError.SizeLimit { requested: data_bytes, limit }
+    }
+    let header_len = f.header_len()
+    let riff_size = header_len - 8 + data_bytes + (data_bytes & 1)
+    if riff_size > MAX_RIFF_SIZE {
+        fail RecError.SizeLimit { requested: riff_size, limit: MAX_RIFF_SIZE }
+    }
+    let bits = f.kind.bits_per_sample()
+    let byte_rate = f.byte_rate()
+    let frames = data_bytes / ba
+    let extensible = f.uses_extensible()
+    let tag: u64 = if extensible { WAVE_FORMAT_EXTENSIBLE } else { f.kind.format_tag() }
+
+    out.push_bytes(b"RIFF")
+    out.push_u32_le(riff_size.to_u32())
+    out.push_bytes(b"WAVE")
+
+    out.push_bytes(b"fmt ")
+    let fmt_payload: u64 = if extensible { 40 } else if f.kind is .Float32 { 18 } else { 16 }
+    out.push_u32_le(fmt_payload.to_u32())
+    out.push_u16_le(tag.to_u16())
+    out.push_u16_le(f.channels.to_u16())
+    out.push_u32_le(f.sample_rate.to_u32())
+    out.push_u32_le(byte_rate.to_u32())
+    out.push_u16_le(ba.to_u16())
+    out.push_u16_le(bits.to_u16())
+    if extensible {
+        out.push_u16_le(22)
+        out.push_u16_le(bits.to_u16())
+        out.push_u32_le(f.channel_mask.to_u32())
+        out.push_u16_le(f.kind.format_tag().to_u16())
+        out.push_bytes(SUBFORMAT_GUID_TAIL)
+    } else if f.kind is .Float32 {
+        out.push_u16_le(0)
+    }
+
+    if f.kind is .Float32 {
+        out.push_bytes(b"fact")
+        out.push_u32_le(4)
+        out.push_u32_le(frames.to_u32())
+    }
+
+    out.push_bytes(b"data")
+    out.push_u32_le(data_bytes.to_u32())
+}
+
+/// Builds the complete canonical header for `data_bytes` of samples.
+pub fn build_wav_header(f: WavFormat, data_bytes: u64) -> Vec<u8> fails { RecError } {
+    let out = std.bytes.Bytes.with_capacity(f.header_len())
+    append_wav_header(mut out, f, data_bytes)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes one normalized f32 sample to its little-endian WAV bytes (in a 4-byte array).
+pub fn encode_wav_sample_bytes(kind: WavSampleKind, sample: f32) -> [u8; 4] {
+    let arr: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    let value: f32 = if sample.is_nan() { 0.0 } else { sample }
+    match kind {
+        .Pcm16 => {
+            let q = quantize(value, 32_768.0, -32_768, 32_767)
+            arr[0] = (q & 0xFF).to_u8()
+            arr[1] = ((q >> 8) & 0xFF).to_u8()
+        }
+        .Pcm24 => {
+            let q = quantize(value, 8_388_608.0, -8_388_608, 8_388_607)
+            arr[0] = (q & 0xFF).to_u8()
+            arr[1] = ((q >> 8) & 0xFF).to_u8()
+            arr[2] = ((q >> 16) & 0xFF).to_u8()
+        }
+        .Pcm32 => {
+            let q = quantize(value, 2_147_483_648.0, -2_147_483_648, 2_147_483_647)
+            arr[0] = (q & 0xFF).to_u8()
+            arr[1] = ((q >> 8) & 0xFF).to_u8()
+            arr[2] = ((q >> 16) & 0xFF).to_u8()
+            arr[3] = ((q >> 24) & 0xFF).to_u8()
+        }
+        .Float32 => {
+            let finite: f32 = if value.is_infinite() {
+                if value > 0.0 { 1.0 } else { -1.0 }
+            } else {
+                value
+            }
+            let bits: u32 = finite.to_bits()
+            arr[0] = (bits & 0xFF).to_u8()
+            arr[1] = ((bits >> 8) & 0xFF).to_u8()
+            arr[2] = ((bits >> 16) & 0xFF).to_u8()
+            arr[3] = ((bits >> 24) & 0xFF).to_u8()
+        }
+    }
+    arr
+}
+
+/// Converts one normalized sample and appends its little-endian bytes to `out`.
+pub fn encode_wav_sample(kind: WavSampleKind, sample: f32, mut out: std.bytes.Bytes) {
+    let arr = encode_wav_sample_bytes(kind, sample)
+    let width = kind.bytes_per_sample()
+    let i: u64 = 0
+    while i < width {
+        out.push_byte(arr[i])
+        i += 1
+    }
+}
+
+priv fn quantize(sample: f32, scale: f64, lo: i64, hi: i64) -> i64 {
+    let v: f64 = std.f64.round(sample.to_f64() * scale)
+    if v < lo.to_f64() { return lo }
+    if v > hi.to_f64() { return hi }
+    v.to_i64()
+}
+
+/// Appends interleaved little-endian sample bytes; refuses partial frames.
+pub fn append_wav_bytes(mut out: std.bytes.Bytes, f: WavFormat, bytes: [u8]) -> () fails { RecError } {
+    f.validate()?
+    let ba = f.block_align()
+    if bytes.len() % ba != 0 {
+        fail RecError.PartialFrame { len: bytes.len(), frame: ba }
+    }
+    out.push_bytes(bytes)
+}
+
+/// Appends normalized interleaved f32 samples, validating whole-frame alignment.
+pub fn append_wav_samples(mut out: std.bytes.Bytes, f: WavFormat, samples: [f32]) -> () fails { RecError } {
+    f.validate()?
+    if samples.len() % f.channels != 0 {
+        fail RecError.PartialFrame { len: samples.len(), frame: f.channels }
+    }
+    for s in samples {
+        encode_wav_sample(f.kind, s, mut out)
+    }
+}
+
+/// Parsed canonical WAV header with chunk offsets and sizes.
+@derive(Copy, Eq, Show, std.Json)
+pub struct WavInfo {
+    pub format: WavFormat
+    pub format_tag: u64
+    pub data_offset: u64
+    pub data_size: u64
+    pub frames: u64
+    pub riff_size: u64
+    pub declared_file_len: u64
+    pub extensible: bool
+    pub has_fact: bool
+}
+
+priv struct WavFmtParsed {
+    pub format: WavFormat
+    pub tag: u64
+    pub extensible: bool
+}
+
+priv fn parse_fmt_chunk(payload: [u8], size: u64) -> WavFmtParsed fails { RecError } {
+    if size < 16 {
+        fail RecError.Malformed { detail: "WAV fmt chunk shorter than 16 bytes" }
+    }
+    let tag = std.bytes.load_u16_le(payload, 0).to_u64()
+    let channels = std.bytes.load_u16_le(payload, 2).to_u64()
+    let rate = std.bytes.load_u32_le(payload, 4).to_u64()
+    let byte_rate = std.bytes.load_u32_le(payload, 8).to_u64()
+    let block_align = std.bytes.load_u16_le(payload, 12).to_u64()
+    let bits = std.bytes.load_u16_le(payload, 14).to_u64()
+    let effective_tag = tag
+    let extensible: bool = false
+    let channel_mask: u64 = 0
+    let effective_bits = bits
+    if tag == WAVE_FORMAT_EXTENSIBLE {
+        if size < 40 {
+            fail RecError.Malformed { detail: "WAV extensible fmt chunk shorter than 40 bytes" }
+        }
+        extensible = true
+        let valid_bits = std.bytes.load_u16_le(payload, 18).to_u64()
+        if valid_bits != 0 && valid_bits != bits {
+            fail RecError.Malformed { detail: "WAV valid bits disagree with container bits" }
+        }
+        channel_mask = std.bytes.load_u32_le(payload, 20).to_u64()
+        effective_tag = std.bytes.load_u16_le(payload, 24).to_u64()
+        effective_bits = bits
+    }
+    let kind: WavSampleKind = match (effective_tag, effective_bits) {
+        (1, 16) => .Pcm16
+        (1, 24) => .Pcm24
+        (1, 32) => .Pcm32
+        (3, 32) => .Float32
+        _ => fail RecError.UnsupportedFormat { detail: "unsupported WAV tag/bit depth" }
+    }
+    if channels == 0 || channels > MAX_WAV_CHANNELS {
+        fail RecError.Malformed { detail: "WAV channel count out of range" }
+    }
+    if rate == 0 || rate > 0xFFFF_FFFF {
+        fail RecError.Malformed { detail: "WAV sample rate out of range" }
+    }
+    let format = WavFormat { channels, sample_rate: rate, kind, channel_mask }
+    if block_align != format.block_align() {
+        fail RecError.Malformed { detail: "WAV block alignment disagrees with format" }
+    }
+    if byte_rate != format.byte_rate() {
+        fail RecError.Malformed { detail: "WAV byte rate disagrees with format" }
+    }
+    if bits != kind.bits_per_sample() {
+        fail RecError.Malformed { detail: "WAV container bits disagree with format kind" }
+    }
+    WavFmtParsed { format, tag: effective_tag, extensible }
+}
+
+/// Parses a RIFF/WAVE header (full file or header prefix) and validates RIFF sizes.
+pub fn parse_wav_header(bytes: [u8]) -> WavInfo fails { RecError } {
+    if bytes.len() < 12 {
+        fail RecError.Malformed { detail: "WAV file shorter than RIFF header" }
+    }
+    if !std.bytes.eq(bytes[0..4], b"RIFF") {
+        fail RecError.Malformed { detail: "WAV file does not start with RIFF" }
+    }
+    if !std.bytes.eq(bytes[8..12], b"WAVE") {
+        fail RecError.Malformed { detail: "RIFF form is not WAVE" }
+    }
+    let riff_size = std.bytes.load_u32_le(bytes, 4).to_u64()
+    if riff_size < 4 {
+        fail RecError.Malformed { detail: "WAV RIFF size is too small" }
+    }
+    let pos: u64 = 12
+    let fmt: Option<WavFmtParsed> = .None
+    let has_data = false
+    let has_fact = false
+    let data_offset: u64 = 0
+    let data_size: u64 = 0
+    while pos + 8 <= bytes.len() {
+        let kind = bytes[pos..pos + 4]
+        let size = std.bytes.load_u32_le(bytes, pos + 4).to_u64()
+        let payload_at = pos + 8
+        if payload_at + size > bytes.len() {
+            // The data payload may legitimately be absent when parsing only a header prefix.
+            if !std.bytes.eq(kind, b"data") {
+                fail RecError.Malformed { detail: "WAV chunk payload is truncated" }
+            }
+        }
+        if std.bytes.eq(kind, b"fmt ") {
+            if payload_at + size > bytes.len() {
+                fail RecError.Malformed { detail: "WAV fmt chunk is truncated" }
+            }
+            let parsed = parse_fmt_chunk(bytes[payload_at..payload_at + size], size)?
+            if fmt is .Some(_) {
+                fail RecError.Malformed { detail: "WAV has more than one fmt chunk" }
+            }
+            fmt = .Some(parsed)
+            pos = payload_at + size + (size & 1)
+        } else if std.bytes.eq(kind, b"fact") {
+            if size < 4 || payload_at + size > bytes.len() {
+                fail RecError.Malformed { detail: "WAV fact chunk is malformed" }
+            }
+            has_fact = true
+            pos = payload_at + size + (size & 1)
+        } else if std.bytes.eq(kind, b"data") {
+            data_offset = payload_at
+            data_size = size
+            has_data = true
+            break
+        } else {
+            pos = payload_at + size + (size & 1)
+        }
+    }
+    let fmt_parsed = match fmt {
+        .Some(v) => v,
+        .None => fail RecError.Malformed { detail: "WAV has no fmt chunk" },
+    }
+    if !has_data {
+        fail RecError.Malformed { detail: "WAV has no data chunk" }
+    }
+    let ba = fmt_parsed.format.block_align()
+    if data_size % ba != 0 {
+        fail RecError.PartialFrame { len: data_size, frame: ba }
+    }
+    let needed = data_offset + data_size + (data_size & 1)
+    if riff_size + 8 < needed {
+        fail RecError.Malformed { detail: "WAV RIFF size does not cover its data chunk" }
+    }
+    WavInfo {
+        format: fmt_parsed.format,
+        format_tag: fmt_parsed.tag,
+        data_offset,
+        data_size,
+        frames: data_size / ba,
+        riff_size,
+        declared_file_len: riff_size + 8,
+        extensible: fmt_parsed.extensible,
+        has_fact,
+    }
+}
+
+/// Result of repairing a torn or unfinalized WAV byte stream.
+@derive(Eq, Show)
+pub struct WavRepair {
+    pub repaired: Vec<u8>
+    pub original_len: u64
+    pub truncated_bytes: u64
+    pub data_size: u64
+    pub frames: u64
+    pub format: WavFormat
+}
+
+/// Repairs a torn/unfinalized WAV stream: aligns data to whole frames and rewrites sizes.
+pub fn repair_wav_bytes(bytes: [u8]) -> WavRepair fails { RecError } {
+    if bytes.len() < 12 {
+        fail RecError.Malformed { detail: "WAV stream shorter than RIFF header" }
+    }
+    if !std.bytes.eq(bytes[0..4], b"RIFF") || !std.bytes.eq(bytes[8..12], b"WAVE") {
+        fail RecError.Malformed { detail: "WAV stream does not start with RIFF/WAVE" }
+    }
+    let pos: u64 = 12
+    let fmt: Option<WavFmtParsed> = .None
+    let data_offset: u64 = 0
+    let declared_size: u64 = 0
+    let found_data = false
+    while pos + 8 <= bytes.len() {
+        if found_data { break }
+        let kind = bytes[pos..pos + 4]
+        let size = std.bytes.load_u32_le(bytes, pos + 4).to_u64()
+        let payload_at = pos + 8
+        if std.bytes.eq(kind, b"fmt ") {
+            if payload_at + size > bytes.len() {
+                fail RecError.Malformed { detail: "WAV fmt chunk is truncated" }
+            }
+            fmt = .Some(parse_fmt_chunk(bytes[payload_at..payload_at + size], size)?)
+            pos = payload_at + size + (size & 1)
+        } else if std.bytes.eq(kind, b"data") {
+            data_offset = payload_at
+            declared_size = size
+            found_data = true
+        } else {
+            if payload_at + size > bytes.len() {
+                fail RecError.Malformed { detail: "WAV chunk payload is truncated before data" }
+            }
+            pos = payload_at + size + (size & 1)
+        }
+    }
+    let fmt_parsed = match fmt {
+        .Some(v) => v,
+        .None => fail RecError.Malformed { detail: "WAV has no fmt chunk" },
+    }
+    if !found_data {
+        fail RecError.Malformed { detail: "WAV has no data chunk" }
+    }
+    let available = bytes.len() - data_offset
+    let payload_len: u64 = if declared_size > 0 && declared_size <= available { declared_size } else { available }
+    let ba = fmt_parsed.format.block_align()
+    let aligned = align_down(payload_len, ba)
+    let frames = aligned / ba
+    let header = build_wav_header(fmt_parsed.format, aligned)?
+    let pad: u64 = aligned & 1
+    let out = std.bytes.Bytes.with_capacity(header.len() + aligned + pad)
+    out.push_bytes(header)
+    out.push_bytes(bytes[data_offset..data_offset + aligned])
+    if pad == 1 { out.push_byte(0) }
+    let new_len = header.len() + aligned + pad
+    let truncated_bytes = bytes.len().saturating_sub(new_len)
+    WavRepair {
+        repaired: std.bytes.Bytes.into_vec(move out),
+        original_len: bytes.len(),
+        truncated_bytes,
+        data_size: aligned,
+        frames,
+        format: fmt_parsed.format,
+    }
+}
+
+/// Streaming WAV writer: writes a placeholder header, appends samples, patches sizes on finalize.
+pub struct WavWriter {
+    pub format: WavFormat
+    priv buffer: std.bytes.Bytes
+    pub header_len: u64
+    pub data_bytes: u64
+    pub frames: u64
+    finalized: bool
+}
+
+pub fn WavWriter.new(f: WavFormat) -> WavWriter fails { RecError } {
+    f.validate()?
+    let header = build_wav_header(f, 0)?
+    let header_len = header.len()
+    let buffer = std.bytes.Bytes.with_capacity(header_len + 1024)
+    buffer.push_bytes(header)
+    WavWriter { format: f, buffer, header_len, data_bytes: 0, frames: 0, finalized: false }
+}
+
+pub fn WavWriter.is_finalized(w: WavWriter) -> bool { w.finalized }
+
+pub fn WavWriter.buffered_len(w: WavWriter) -> u64 { w.buffer.len() }
+
+pub fn WavWriter.write_samples(mut w: WavWriter, samples: [f32]) -> () fails { RecError } {
+    if w.finalized {
+        fail RecError.InvalidState { operation: "append to finalized WAV" }
+    }
+    if samples.len() % w.format.channels != 0 {
+        fail RecError.PartialFrame { len: samples.len(), frame: w.format.channels }
+    }
+    let width = w.format.kind.bytes_per_sample()
+    for s in samples {
+        let arr = encode_wav_sample_bytes(w.format.kind, s)
+        let i: u64 = 0
+        while i < width {
+            w.buffer.push_byte(arr[i])
+            i += 1
+        }
+    }
+    w.data_bytes += samples.len() * width
+    w.frames += samples.len() / w.format.channels
+}
+
+pub fn WavWriter.write_bytes(mut w: WavWriter, bytes: [u8]) -> () fails { RecError } {
+    if w.finalized {
+        fail RecError.InvalidState { operation: "append to finalized WAV" }
+    }
+    let ba = w.format.block_align()
+    if bytes.len() % ba != 0 {
+        fail RecError.PartialFrame { len: bytes.len(), frame: ba }
+    }
+    w.buffer.push_bytes(bytes)
+    w.data_bytes += bytes.len()
+    w.frames += bytes.len() / ba
+}
+
+/// Patches the header sizes and returns the complete file bytes.
+pub fn WavWriter.finalize(move w: WavWriter) -> Vec<u8> fails { RecError } {
+    if w.finalized {
+        fail RecError.InvalidState { operation: "finalize WAV twice" }
+    }
+    if w.buffer.len() != w.header_len + w.data_bytes {
+        fail RecError.Malformed { detail: "WAV writer buffer length drifted from header/data sizes" }
+    }
+    let header = build_wav_header(w.format, w.data_bytes)?
+    let hlen = header.len()
+    if hlen != w.header_len {
+        fail RecError.Malformed { detail: "WAV header length changed during finalize" }
+    }
+    w.buffer.copy_from_slice(0, header, 0, hlen)
+    if (w.data_bytes & 1) == 1 {
+        w.buffer.push_byte(0)
+    }
+    w.finalized = true
+    std.bytes.Bytes.into_vec(move w.buffer)
+}
+
+/// Returns the bytes written so far, without finalizing (header sizes still zero).
+pub fn WavWriter.snapshot(w: WavWriter) -> Vec<u8> {
+    w.buffer.view_of().to_vec()
+}
+
+/// Reads the payload slice described by `info` from complete file bytes.
+pub fn wav_payload_bytes(bytes: [u8], info: WavInfo) -> [u8] {
+    let start = info.data_offset
+    let end = info.data_offset + info.data_size
+    bytes[start..end]
+}
+
+priv fn popcount64(x: u64) -> u64 {
+    let v = x
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < 64 {
+        if (v & (1u64 << i.to_u32())) != 0 { count += 1 }
+        i += 1
+    }
+    count
+}

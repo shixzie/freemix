@@ -1,0 +1,294 @@
+namespace freemix_studio_main
+
+/// Why a Studio HTTP exchange could not produce an HTTP response.
+@derive(Eq, Show)
+pub enum StudioHttpError {
+    Transport { detail: str }
+    InvalidToken { detail: str }
+}
+
+pub fn StudioHttpError.message(err: StudioHttpError) -> str {
+    match err {
+        .Transport { detail } => detail.clone(),
+        .InvalidToken { detail } => detail.clone(),
+    }
+}
+
+/// One buffered HTTP response from `freemixd`.
+@derive(Eq, Show)
+pub struct StudioHttpResponse {
+    pub status: u16
+    pub body: str
+}
+
+/// One recorded request seen by the in-memory HTTP layer.
+@derive(Eq, Show)
+pub struct StudioHttpCall {
+    pub method: str
+    pub path: str
+    pub body: str
+    pub token: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct StudioHttpMemoryRoute {
+    pub method: str
+    pub path: str
+    pub status: u16
+    pub body: str
+    pub once: bool
+}
+
+@derive(Eq, Show)
+pub struct StudioHttpMemoryFailure {
+    pub method: str
+    pub path: str
+    pub detail: str
+}
+
+@derive(Eq, Show)
+pub struct StudioHttpMemoryState {
+    pub routes: Vec<StudioHttpMemoryRoute>
+    pub calls: Vec<StudioHttpCall>
+    pub failures: Vec<StudioHttpMemoryFailure>
+}
+
+/// Narrow HTTP seam over the freemixd control API. Production wires
+/// [[StudioHttp.Live]] over `http.ClientFetch`; tests and `--demo` use the
+/// deterministic [[StudioHttp.Memory]] scripted router.
+pub service StudioHttp {
+    fn get(path: str, token: Option<str>) -> StudioHttpResponse fails { StudioHttpError }
+    fn post(path: str, body_json: str, token: Option<str>) -> StudioHttpResponse fails { StudioHttpError }
+}
+
+/// Control/inspection service paired with [[StudioHttp.Memory]].
+pub service StudioHttpMemoryCtrl {
+    fn route(method: str, path: str, status: u16, body: str)
+    fn route_once(method: str, path: str, status: u16, body: str)
+    fn replace(method: str, path: str, status: u16, body: str)
+    fn fail_next(method: str, path: str, detail: str)
+    fn calls() -> Vec<StudioHttpCall>
+    fn clear_calls()
+    fn clear_routes()
+}
+
+pub fn studio_join_url(base: str, path: str) -> str {
+    if path.starts_with("/") {
+        if base.len > 0u64 && std.text.byte(base, base.len - 1u64) == '/' {
+            let head: str = base[0u64..base.len - 1u64].clone()
+            return "${head}${path}"
+        }
+        return "${base}${path}"
+    }
+    "${base}/${path}"
+}
+
+priv fn studio_live_send(
+    base: str,
+    method: str,
+    path: str,
+    body_json: str,
+    token: Option<str>,
+) -> StudioHttpResponse needs { http.Client } fails { StudioHttpError } {
+    let url: str = studio_join_url(base.clone(), path.clone())
+    let req0: http.ClientRequest = if method == "GET" {
+        http.ClientRequest.get(url.clone())
+    } else {
+        http.ClientRequest.post(url.clone())
+    }
+    let req1: http.ClientRequest = if method == "POST" && body_json.len > 0u64 {
+        req0.with_json_body(body_json.clone())
+    } else {
+        req0
+    }
+    let req2: http.ClientRequest = match token {
+        .None => req1,
+        .Some(value) => if value.len == 0u64 {
+            req1
+        } else {
+            try {
+                req1.with_bearer(value.clone())?
+            } catch {
+                err => fail StudioHttpError.InvalidToken { detail: std.text.show(err) },
+            }
+        },
+    }
+    let response = try {
+        http.Client.execute(req2)?
+    } catch {
+        err => fail StudioHttpError.Transport { detail: err.describe() },
+    }
+    let status: u16 = response.status
+    let text: str = try {
+        response.text()?
+    } catch {
+        err => fail StudioHttpError.Transport { detail: err.describe() },
+    }
+    StudioHttpResponse { status, body: text }
+}
+
+/// Production HTTP layer backed by Blood's `http.Client` (+ `http.ClientFetch`).
+pub layer StudioHttp.Live(move base: str): StudioHttp needs { http.Client } {
+    fn get(path: str, token: Option<str>) -> StudioHttpResponse fails { StudioHttpError } {
+        studio_live_send(base, "GET", path.clone(), "".clone(), token)?
+    }
+
+    fn post(path: str, body_json: str, token: Option<str>) -> StudioHttpResponse fails { StudioHttpError } {
+        studio_live_send(base, "POST", path.clone(), body_json.clone(), token)?
+    }
+}
+
+priv fn studio_memory_handle(
+    mut state: StudioHttpMemoryState,
+    method: str,
+    path: str,
+    body_json: str,
+    token: Option<str>,
+) -> StudioHttpResponse fails { StudioHttpError } {
+    state.calls.push(StudioHttpCall {
+        method: method.clone(),
+        path: path.clone(),
+        body: body_json.clone(),
+        token: token.clone(),
+    })
+    let fail_at: Option<u64> = .None
+    let fi: u64 = 0u64
+    while fi < state.failures.len() {
+        if fail_at is .None {
+            if state.failures[fi].method == method && state.failures[fi].path == path {
+                fail_at = .Some(fi)
+            }
+        }
+        fi += 1u64
+    }
+    match fail_at {
+        .Some(index) => {
+            let detail: str = state.failures[index].detail.clone()
+            try {
+                let _ = std.Vec.remove(mut state.failures, index)?
+            } catch {
+                _ => (),
+            }
+            fail StudioHttpError.Transport { detail }
+        },
+        .None => (),
+    }
+    let route_at: Option<u64> = .None
+    let ri: u64 = 0u64
+    while ri < state.routes.len() {
+        if route_at is .None {
+            if state.routes[ri].method == method && state.routes[ri].path == path {
+                route_at = .Some(ri)
+            }
+        }
+        ri += 1u64
+    }
+    match route_at {
+        .None => StudioHttpResponse {
+            status: 404u16,
+            body: "{\"title\":\"Not Found\",\"status\":404,\"detail\":\"memory http has no scripted route\"}".clone(),
+        },
+        .Some(index) => {
+            let matched = state.routes[index].clone()
+            if matched.once {
+                try {
+                    let _ = std.Vec.remove(mut state.routes, index)?
+                } catch {
+                    _ => (),
+                }
+            }
+            StudioHttpResponse { status: matched.status, body: matched.body.clone() }
+        },
+    }
+}
+
+/// Deterministic in-memory scripted router for tests and `--demo`.
+pub layer StudioHttp.Memory: StudioHttp, StudioHttpMemoryCtrl {
+    let state: std.sync.Mutex<StudioHttpMemoryState> = std.sync.Mutex.new(StudioHttpMemoryState {
+        routes: [],
+        calls: [],
+        failures: [],
+    })
+
+    fn get(path: str, token: Option<str>) -> StudioHttpResponse fails { StudioHttpError } {
+        let attempted = state.with { mut st =>
+            try studio_memory_handle(mut st, "GET", path.clone(), "".clone(), token)
+        }
+        attempted?
+    }
+
+    fn post(path: str, body_json: str, token: Option<str>) -> StudioHttpResponse fails { StudioHttpError } {
+        let attempted = state.with { mut st =>
+            try studio_memory_handle(mut st, "POST", path.clone(), body_json.clone(), token)
+        }
+        attempted?
+    }
+
+    fn route(method: str, path: str, status: u16, body: str) {
+        state.with { mut st =>
+            st.routes.push(StudioHttpMemoryRoute {
+                method: method.clone(),
+                path: path.clone(),
+                status,
+                body: body.clone(),
+                once: false,
+            })
+        }
+    }
+
+    fn route_once(method: str, path: str, status: u16, body: str) {
+        state.with { mut st =>
+            st.routes.push(StudioHttpMemoryRoute {
+                method: method.clone(),
+                path: path.clone(),
+                status,
+                body: body.clone(),
+                once: true,
+            })
+        }
+    }
+
+    fn replace(method: str, path: str, status: u16, body: str) {
+        state.with { mut st =>
+            let kept: Vec<StudioHttpMemoryRoute> = Vec.with_capacity(st.routes.len() + 1u64)
+            for existing in st.routes.clone() {
+                if existing.method != method || existing.path != path {
+                    kept.push(existing.clone())
+                }
+            }
+            kept.push(StudioHttpMemoryRoute {
+                method: method.clone(),
+                path: path.clone(),
+                status,
+                body: body.clone(),
+                once: false,
+            })
+            st.routes = kept
+        }
+    }
+
+    fn fail_next(method: str, path: str, detail: str) {
+        state.with { mut st =>
+            st.failures.push(StudioHttpMemoryFailure {
+                method: method.clone(),
+                path: path.clone(),
+                detail: detail.clone(),
+            })
+        }
+    }
+
+    fn calls() -> Vec<StudioHttpCall> {
+        state.with { mut st => st.calls.clone() }
+    }
+
+    fn clear_calls() {
+        state.with { mut st => st.calls.clear() }
+    }
+
+    fn clear_routes() {
+        state.with { mut st =>
+            st.routes.clear()
+            st.failures.clear()
+        }
+    }
+}

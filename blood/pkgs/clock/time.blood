@@ -1,0 +1,344 @@
+/// Deterministic nanosecond clock types, deadlines, and clock services.
+namespace freemix.clock
+
+/// A non-negative position on a monotonic clock timeline, in nanoseconds.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ClockTime {
+    pub nanos: u64,
+}
+
+pub const ClockTime.ZERO: ClockTime = ClockTime { nanos: 0 }
+
+pub fn ClockTime.from_nanos(nanos: u64) -> ClockTime { ClockTime { nanos } }
+
+pub fn ClockTime.as_nanos(t: ClockTime) -> u64 { t.nanos }
+
+/// Adds a duration without wrapping the timeline.
+/// Fails `ClockError.Overflow` when the result exceeds `u64` nanoseconds.
+pub fn ClockTime.checked_add(t: ClockTime, duration: ClockDuration) -> ClockTime fails { ClockError } {
+    if t.nanos > std.u64.MAX - duration.nanos {
+        fail ClockError.Overflow
+    }
+    ClockTime { nanos: t.nanos + duration.nanos }
+}
+
+pub fn ClockTime.duration_since(t: ClockTime, earlier: ClockTime) -> Option<ClockDuration> {
+    if t.nanos < earlier.nanos {
+        Option.None
+    } else {
+        Option.Some(ClockDuration { nanos: t.nanos - earlier.nanos })
+    }
+}
+
+/// A non-negative duration in nanoseconds.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ClockDuration {
+    pub nanos: u64,
+}
+
+pub const ClockDuration.ZERO: ClockDuration = ClockDuration { nanos: 0 }
+
+pub fn ClockDuration.from_nanos(nanos: u64) -> ClockDuration { ClockDuration { nanos } }
+
+pub fn ClockDuration.as_nanos(d: ClockDuration) -> u64 { d.nanos }
+
+/// Identifies one clock domain; domain `0` is not valid.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct ClockDomainId {
+    pub value: u64,
+}
+
+pub const ClockDomainId.ONE: ClockDomainId = ClockDomainId { value: 1 }
+
+/// Builds a domain id. Fails `ClockError.Overflow` for `0`.
+pub fn ClockDomainId.from_u64(value: u64) -> ClockDomainId fails { ClockError } {
+    if value == 0 {
+        fail ClockError.Overflow
+    }
+    ClockDomainId { value }
+}
+
+pub fn ClockDomainId.get(d: ClockDomainId) -> u64 { d.value }
+
+/// A time on a specific clock domain.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClockSnapshot {
+    pub domain: ClockDomainId,
+    pub time: ClockTime,
+}
+
+pub fn ClockSnapshot.new(domain: ClockDomainId, time: ClockTime) -> ClockSnapshot {
+    ClockSnapshot { domain, time }
+}
+
+pub fn ClockSnapshot.domain(s: ClockSnapshot) -> ClockDomainId { s.domain }
+
+pub fn ClockSnapshot.time(s: ClockSnapshot) -> ClockTime { s.time }
+
+/// Why a clock time operation failed.
+@derive(Copy, Eq, Show)
+pub enum ClockError {
+    Overflow
+    TimeRegression { current: ClockTime, attempted: ClockTime }
+}
+
+/// A monotonic time source.
+pub trait Clock {
+    fn snapshot(c: Self) -> ClockSnapshot
+    fn domain(c: Self) -> ClockDomainId
+    fn now(c: Self) -> ClockTime
+}
+
+/// A manually advanced monotonic clock.
+@derive(Copy, Eq, Show)
+pub struct ManualClock {
+    pub state: ClockSnapshot,
+}
+
+pub fn ManualClock.new(domain: ClockDomainId, initial_time: ClockTime) -> ManualClock {
+    ManualClock { state: ClockSnapshot.new(domain, initial_time) }
+}
+
+/// Advances the clock by an exact duration without mutating on failure.
+pub fn ManualClock.advance(mut c: ManualClock, duration: ClockDuration) -> ClockSnapshot fails { ClockError } {
+    let next = c.state.time.checked_add(duration)?
+    c.state = ClockSnapshot.new(c.state.domain, next)
+    c.state
+}
+
+/// Sets the current time while preserving monotonicity.
+pub fn ManualClock.set(mut c: ManualClock, time: ClockTime) -> ClockSnapshot fails { ClockError } {
+    if time.nanos < c.state.time.nanos {
+        fail ClockError.TimeRegression { current: c.state.time, attempted: time }
+    }
+    c.state = ClockSnapshot.new(c.state.domain, time)
+    c.state
+}
+
+impl Clock for ManualClock {
+    fn snapshot(c: ManualClock) -> ClockSnapshot { c.state }
+    fn domain(c: ManualClock) -> ClockDomainId { c.state.domain }
+    fn now(c: ManualClock) -> ClockTime { c.state.time }
+}
+
+/// An absolute point on a clock timeline.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Deadline {
+    pub nanos: u64,
+}
+
+pub fn Deadline.at(time: ClockTime) -> Deadline { Deadline { nanos: time.nanos } }
+
+/// Creates a deadline relative to `now`.
+pub fn Deadline.after(now: ClockTime, duration: ClockDuration) -> Deadline fails { ClockError } {
+    let t = now.checked_add(duration)?
+    Deadline { nanos: t.nanos }
+}
+
+pub fn Deadline.time(d: Deadline) -> ClockTime { ClockTime { nanos: d.nanos } }
+
+pub fn Deadline.status(d: Deadline, now: ClockTime) -> DeadlineStatus {
+    if now.nanos < d.nanos {
+        DeadlineStatus.Pending(ClockDuration { nanos: d.nanos - now.nanos })
+    } else if now.nanos == d.nanos {
+        DeadlineStatus.Due
+    } else {
+        DeadlineStatus.Missed(ClockDuration { nanos: now.nanos - d.nanos })
+    }
+}
+
+pub fn Deadline.is_due(d: Deadline, now: ClockTime) -> bool { now.nanos >= d.nanos }
+
+/// The state of a deadline at a given instant.
+@derive(Copy, Eq, Show)
+pub enum DeadlineStatus {
+    Pending(ClockDuration)
+    Due
+    Missed(ClockDuration)
+}
+
+/// A monotonic clock provider service. Consumers test through deterministic layers.
+pub service ClockSource default ClockSource.Manual {
+    fn snapshot() -> ClockSnapshot
+    fn now() -> ClockTime
+    fn domain() -> ClockDomainId
+    fn advance(nanos: u64) -> ClockSnapshot fails { ClockError }
+    fn set(nanos: u64) -> ClockSnapshot fails { ClockError }
+}
+
+/// Plain state stored behind a mutex in the clock layers.
+@derive(Copy, Eq, Show)
+pub struct ClockSourceState {
+    pub domain: u64
+    pub nanos: u64
+}
+
+priv fn snapshot_raw(state: ClockSourceState) -> ClockSnapshot {
+    ClockSnapshot.new(ClockDomainId { value: state.domain }, ClockTime { nanos: state.nanos })
+}
+
+/// A manually controlled clock layer: nothing advances unless the caller advances it.
+pub layer ClockSource.Manual: ClockSource {
+    let state: std.sync.Mutex<ClockSourceState> = std.sync.Mutex.new(ClockSourceState { domain: 1, nanos: 0 })
+
+    fn snapshot() -> ClockSnapshot {
+        let s = state.with { mut st => ClockSourceState { domain: st.domain, nanos: st.nanos } }
+        snapshot_raw(s)
+    }
+
+    fn now() -> ClockTime {
+        let n = state.with { mut st => st.nanos }
+        ClockTime { nanos: n }
+    }
+
+    fn domain() -> ClockDomainId {
+        let d = state.with { mut st => st.domain }
+        ClockDomainId { value: d }
+    }
+
+    fn advance(nanos: u64) -> ClockSnapshot fails { ClockError } {
+        state.with_try { mut st => {
+            if st.nanos > std.u64.MAX - nanos {
+                fail ClockError.Overflow
+            }
+            st.nanos = st.nanos + nanos
+            snapshot_raw(ClockSourceState { domain: st.domain, nanos: st.nanos })
+        } }
+    }
+
+    fn set(nanos: u64) -> ClockSnapshot fails { ClockError } {
+        state.with_try { mut st => {
+            if nanos < st.nanos {
+                fail ClockError.TimeRegression {
+                    current: ClockTime { nanos: st.nanos },
+                    attempted: ClockTime { nanos },
+                }
+            }
+            st.nanos = nanos
+            snapshot_raw(ClockSourceState { domain: st.domain, nanos: st.nanos })
+        } }
+    }
+}
+
+/// A deterministic simulation clock layer, resetting to zero per `provide`.
+pub layer ClockSource.Sim: ClockSource {
+    let state: std.sync.Mutex<ClockSourceState> = std.sync.Mutex.new(ClockSourceState { domain: 1, nanos: 0 })
+
+    fn snapshot() -> ClockSnapshot {
+        let s = state.with { mut st => ClockSourceState { domain: st.domain, nanos: st.nanos } }
+        snapshot_raw(s)
+    }
+
+    fn now() -> ClockTime {
+        let n = state.with { mut st => st.nanos }
+        ClockTime { nanos: n }
+    }
+
+    fn domain() -> ClockDomainId {
+        let d = state.with { mut st => st.domain }
+        ClockDomainId { value: d }
+    }
+
+    fn advance(nanos: u64) -> ClockSnapshot fails { ClockError } {
+        state.with_try { mut st => {
+            if st.nanos > std.u64.MAX - nanos {
+                fail ClockError.Overflow
+            }
+            st.nanos = st.nanos + nanos
+            snapshot_raw(ClockSourceState { domain: st.domain, nanos: st.nanos })
+        } }
+    }
+
+    fn set(nanos: u64) -> ClockSnapshot fails { ClockError } {
+        state.with_try { mut st => {
+            if nanos < st.nanos {
+                fail ClockError.TimeRegression {
+                    current: ClockTime { nanos: st.nanos },
+                    attempted: ClockTime { nanos },
+                }
+            }
+            st.nanos = nanos
+            snapshot_raw(ClockSourceState { domain: st.domain, nanos: st.nanos })
+        } }
+    }
+}
+
+/// Waits for or inspects deadlines against the active `ClockSource`.
+pub service DeadlineProvider default DeadlineProvider.Sim {
+    fn wait_until(deadline_ns: u64) -> DeadlineStatus
+    fn wait_for(duration_ns: u64) -> ClockTime fails { ClockError }
+    fn polls() -> u64
+}
+
+/// Deterministic deadline provider: `wait_until` advances an attached simulation clock to the
+/// deadline without ever sleeping a real thread.
+pub layer DeadlineProvider.Sim: DeadlineProvider needs { ClockSource } {
+    let poll_count: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+
+    fn wait_until(deadline_ns: u64) -> DeadlineStatus {
+        let now = ClockSource.now().as_nanos()
+        if now < deadline_ns {
+            let delta = deadline_ns - now
+            try { let _ = ClockSource.advance(delta)? } catch { _ => () }
+        }
+        poll_count.with { mut p => p += 1 }
+        let d = Deadline { nanos: deadline_ns }
+        d.status(ClockSource.now())
+    }
+
+    fn wait_for(duration_ns: u64) -> ClockTime fails { ClockError } {
+        let now = ClockSource.now()
+        let deadline = Deadline.after(now, ClockDuration { nanos: duration_ns })?
+        let current = ClockSource.now().as_nanos()
+        if current < deadline.nanos {
+            let delta = deadline.nanos - current
+            let _ = ClockSource.advance(delta)?
+        }
+        poll_count.with { mut p => p += 1 }
+        ClockSource.now()
+    }
+
+    fn polls() -> u64 {
+        poll_count.with { mut p => p }
+    }
+}
+
+/// Manual deadline provider: reports status against the caller-driven clock and never advances it.
+pub layer DeadlineProvider.Manual: DeadlineProvider needs { ClockSource } {
+    let poll_count: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+
+    fn wait_until(deadline_ns: u64) -> DeadlineStatus {
+        poll_count.with { mut p => p += 1 }
+        let d = Deadline { nanos: deadline_ns }
+        d.status(ClockSource.now())
+    }
+
+    fn wait_for(duration_ns: u64) -> ClockTime fails { ClockError } {
+        let now = ClockSource.now()
+        let deadline = Deadline.after(now, ClockDuration { nanos: duration_ns })?
+        let _ = deadline
+        poll_count.with { mut p => p += 1 }
+        ClockSource.now()
+    }
+
+    fn polls() -> u64 {
+        poll_count.with { mut p => p }
+    }
+}
+
+pub bundle ManualClockRig = { ClockSource.Manual, DeadlineProvider.Manual }
+
+pub bundle SimClockRig = { ClockSource.Sim, DeadlineProvider.Sim }
+
+/// Adds a signed nanosecond delta to a `ClockTime` without wrapping.
+pub fn add_signed_nanos(t: ClockTime, delta: i64) -> ClockTime fails { ClockError } {
+    if delta >= 0 {
+        let d = delta.to_u64()
+        if t.nanos > std.u64.MAX - d { fail ClockError.Overflow }
+        ClockTime { nanos: t.nanos + d }
+    } else {
+        let mag = std.i64.unsigned_abs(delta)
+        if mag > t.nanos { fail ClockError.Overflow }
+        ClockTime { nanos: t.nanos - mag }
+    }
+}

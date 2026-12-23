@@ -1,0 +1,331 @@
+namespace freemix.replay
+
+/// Background music bed planning in the exact sample domain. Ported from
+/// `music.rs`: Q16 fixed-point gains, integer ramps, track placement with
+/// crossfades, ducking envelopes, and final fade.
+pub const MAX_MUSIC_TRACKS: u64 = 64
+pub const MAX_BED_ENTRIES: u64 = 4_096
+pub const MAX_DUCK_INTERVALS: u64 = 1_024
+pub const MIN_BED_SAMPLE_RATE: u64 = 8_000
+pub const MAX_BED_SAMPLE_RATE: u64 = 192_000
+
+/// Unsigned Q16 linear gain no louder than unity (65 536 = 1.0).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct BedGain { pub q16: u32 }
+
+pub const BED_GAIN_UNITY: BedGain = BedGain { q16: 65_536 }
+pub const BED_GAIN_SILENCE: BedGain = BedGain { q16: 0 }
+
+pub fn BedGain.from_q16(value: u64) -> BedGain fails { ReplayError } {
+    if value > 65_536u64 { fail ReplayError.InvalidGain(value) }
+    BedGain { q16: value.to_u32() }
+}
+
+pub fn BedGain.scale(gain: BedGain, other: BedGain) -> BedGain {
+    let product: u64 = (gain.q16.to_u64() * other.q16.to_u64()) >> 16u64
+    if product > 65_536u64 { BED_GAIN_UNITY } else { BedGain { q16: product.to_u32() } }
+}
+
+/// Exact floor((a * b) / denominator) with signed product.
+priv fn mul_div_floor_i64(a: i64, b: u64, denominator: u64) -> i64 {
+    if denominator == 0 || a == 0 || b == 0 { return 0 }
+    let negative = a < 0
+    let abs_a = abs_i64(a).to_u64()
+    let product = saturating_mul_u64(abs_a, b)
+    let q = product / denominator
+    let r = product % denominator
+    let adjusted = if negative && r != 0 { q + 1 } else { q }
+    if adjusted > 9_223_372_036_854_775_807u64 {
+        if negative { 0 - 9_223_372_036_854_775_807i64 } else { 9_223_372_036_854_775_807i64 }
+    } else if negative {
+        0 - adjusted.to_i64()
+    } else {
+        adjusted.to_i64()
+    }
+}
+
+/// Linear ramp from `from` at `start` to `to` at `start + length`, holding outside.
+pub fn bed_ramp(from: BedGain, to: BedGain, start: u64, length: u64, sample: u64) -> BedGain {
+    if sample < start { return from }
+    let elapsed = sample - start
+    if elapsed >= length || length == 0 { return to }
+    let delta = to.q16.to_i64() - from.q16.to_i64()
+    let value = from.q16.to_i64() + mul_div_floor_i64(delta, elapsed, length)
+    if value < 0 { BED_GAIN_SILENCE }
+    else if value > 65_536 { BED_GAIN_UNITY }
+    else { BedGain { q16: value.to_u32() } }
+}
+
+@derive(Copy, Eq, Show)
+pub struct MusicTrack {
+    pub id: MusicTrackId,
+    pub duration_samples: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum BedRepeat {
+    Once
+    Loop
+}
+
+@derive(Copy, Eq, Show)
+pub struct DuckingSpec {
+    pub ducked_gain: BedGain,
+    pub attack_samples: u64,
+    pub release_samples: u64,
+}
+
+@derive(Eq, Show)
+pub struct MusicBedSpec {
+    pub sample_rate: u32,
+    pub tracks: Vec<MusicTrack>,
+    pub repeat: BedRepeat,
+    pub crossfade_samples: u64,
+    pub bed_gain: BedGain,
+    pub ducking: Option<DuckingSpec>,
+    pub end_fade_samples: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SampleRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub fn SampleRange.is_empty(r: SampleRange) -> bool { r.end <= r.start }
+
+@derive(Copy, Eq, Show)
+pub struct BedEntry {
+    pub track: MusicTrackId,
+    pub playlist_index: u64,
+    pub iteration: u64,
+    pub output_start: u64,
+    pub length_samples: u64,
+    pub duration_samples: u64,
+    pub fade_in_samples: u64,
+    pub fade_out_samples: u64,
+}
+
+pub fn BedEntry.output_end(entry: BedEntry) -> u64 {
+    entry.output_start + entry.length_samples
+}
+
+pub fn BedEntry.fade_gain(entry: BedEntry, sample: u64) -> BedGain {
+    if sample < entry.output_start || sample >= BedEntry.output_end(entry) {
+        return BED_GAIN_SILENCE
+    }
+    let fade_in = bed_ramp(
+        BED_GAIN_SILENCE,
+        BED_GAIN_UNITY,
+        entry.output_start,
+        entry.fade_in_samples,
+        sample,
+    )
+    let fade_start = entry.output_start + entry.duration_samples - entry.fade_out_samples
+    let fade_out = bed_ramp(
+        BED_GAIN_UNITY,
+        BED_GAIN_SILENCE,
+        fade_start,
+        entry.fade_out_samples,
+        sample,
+    )
+    BedGain.scale(fade_in, fade_out)
+}
+
+@derive(Copy, Eq, Show)
+pub struct GainPoint {
+    pub sample: u64,
+    pub gain: BedGain,
+}
+
+@derive(Copy, Eq, Show)
+pub struct BedVoice {
+    pub entry_index: u64,
+    pub track: MusicTrackId,
+    pub source_sample: u64,
+    pub gain: BedGain,
+}
+
+@derive(Eq, Show)
+pub struct MusicBedPlan {
+    pub sample_rate: u32,
+    pub program_samples: u64,
+    pub entries: Vec<BedEntry>,
+    pub envelope: Vec<GainPoint>,
+    pub end_fade_samples: u64,
+}
+
+priv fn place_entries(spec: MusicBedSpec, program_samples: u64) -> Vec<BedEntry> fails { ReplayError } {
+    let entries: Vec<BedEntry> = Vec.new()
+    let start: u64 = 0
+    let position: u64 = 0
+    let iteration: u64 = 0
+    while start < program_samples {
+        if position >= spec.tracks.len() {
+            if spec.repeat == BedRepeat.Once { break }
+            position = 0
+            iteration += 1
+        }
+        if entries.len() >= MAX_BED_ENTRIES { fail ReplayError.TooManyBedEntries }
+        let track = spec.tracks[position]
+        let last = entries.len()
+        if last > 0 {
+            entries[last - 1].fade_out_samples = spec.crossfade_samples
+        }
+        let remaining = program_samples - start
+        let length = if track.duration_samples < remaining { track.duration_samples } else { remaining }
+        entries.push(BedEntry {
+            track: track.id,
+            playlist_index: position,
+            iteration,
+            output_start: start,
+            length_samples: length,
+            duration_samples: track.duration_samples,
+            fade_in_samples: if last == 0 { 0 } else { spec.crossfade_samples },
+            fade_out_samples: 0,
+        })
+        let step = track.duration_samples - spec.crossfade_samples
+        start = saturating_add_u64(start, step)
+        position += 1
+    }
+    entries
+}
+
+pub fn MusicBedSpec.plan_samples(
+    spec: MusicBedSpec,
+    program_samples: u64,
+    ducks: Vec<SampleRange>,
+) -> MusicBedPlan fails { ReplayError } {
+    let rate = spec.sample_rate.to_u64()
+    if rate < MIN_BED_SAMPLE_RATE || rate > MAX_BED_SAMPLE_RATE {
+        fail ReplayError.InvalidSampleRate(rate)
+    }
+    if program_samples == 0 { fail ReplayError.EmptyMusicProgram }
+    if spec.tracks.len() == 0 { fail ReplayError.NoMusicTracks }
+    if spec.tracks.len() > MAX_MUSIC_TRACKS { fail ReplayError.NoMusicTracks }
+    for track in spec.tracks {
+        if track.duration_samples == 0 { fail ReplayError.EmptyMusicTrack(track.id) }
+        if spec.crossfade_samples > track.duration_samples / 2 {
+            fail ReplayError.CrossfadeTooLong {
+                track: track.id,
+                crossfade_samples: spec.crossfade_samples,
+                duration_samples: track.duration_samples,
+            }
+        }
+    }
+    if spec.end_fade_samples > program_samples {
+        fail ReplayError.EndFadeTooLong {
+            end_fade_samples: spec.end_fade_samples,
+            program_samples,
+        }
+    }
+    if ducks.len() > MAX_DUCK_INTERVALS { fail ReplayError.TooManyDuckIntervals }
+    let previous_end = 0u64
+    let di: u64 = 0
+    while di < ducks.len() {
+        let duck = ducks[di]
+        if duck.end <= duck.start || duck.end > program_samples || (di > 0 && duck.start < previous_end) {
+            fail ReplayError.InvalidDuckInterval { start: duck.start, end: duck.end }
+        }
+        previous_end = duck.end
+        di += 1
+    }
+    let entries = place_entries(spec, program_samples)?
+    // Envelope points: baseline bed gain, then ducking ramps (merged collisions).
+    let points: Vec<GainPoint> = Vec.new()
+    points.push(GainPoint { sample: 0, gain: spec.bed_gain })
+    match spec.ducking {
+        Option.None => {},
+        Option.Some(ducking) => {
+            let ducked = BedGain.scale(ducking.ducked_gain, spec.bed_gain)
+            let merged: Vec<SampleRange> = Vec.new()
+            for duck in ducks {
+                if merged.len() > 0 {
+                    let last = merged[merged.len() - 1]
+                    let attack_start = if duck.start > ducking.attack_samples { duck.start - ducking.attack_samples } else { 0 }
+                    let release_end = saturating_add_u64(last.end, ducking.release_samples)
+                    if attack_start <= release_end {
+                        merged[merged.len() - 1].end = duck.end
+                    } else {
+                        merged.push(duck)
+                    }
+                } else {
+                    merged.push(duck)
+                }
+            }
+            for duck in merged {
+                let attack_start = if duck.start > ducking.attack_samples { duck.start - ducking.attack_samples } else { 0 }
+                if attack_start > 0 {
+                    points.push(GainPoint { sample: attack_start, gain: spec.bed_gain })
+                }
+                points.push(GainPoint { sample: duck.start, gain: ducked })
+                points.push(GainPoint { sample: duck.end, gain: ducked })
+                points.push(GainPoint { sample: saturating_add_u64(duck.end, ducking.release_samples), gain: spec.bed_gain })
+            }
+        },
+    }
+    MusicBedPlan {
+        sample_rate: spec.sample_rate,
+        program_samples,
+        entries,
+        envelope: points,
+        end_fade_samples: spec.end_fade_samples,
+    }
+}
+
+pub fn MusicBedPlan.envelope_gain(plan: MusicBedPlan, sample: u64) -> BedGain {
+    let after: u64 = 0
+    let i: u64 = 0
+    while i < plan.envelope.len() {
+        if plan.envelope[i].sample <= sample { after = i + 1 }
+        else { break }
+        i += 1
+    }
+    if after == 0 { return plan.envelope[0].gain }
+    let previous = plan.envelope[after - 1]
+    if after >= plan.envelope.len() { return previous.gain }
+    let next = plan.envelope[after]
+    bed_ramp(previous.gain, next.gain, previous.sample, next.sample - previous.sample, sample)
+}
+
+pub fn MusicBedPlan.end_fade_gain(plan: MusicBedPlan, sample: u64) -> BedGain {
+    let fade_start = plan.program_samples - plan.end_fade_samples
+    bed_ramp(BED_GAIN_UNITY, BED_GAIN_SILENCE, fade_start, plan.end_fade_samples, sample)
+}
+
+pub fn MusicBedPlan.bed_end(plan: MusicBedPlan) -> u64 {
+    if plan.entries.len() == 0 { return 0 }
+    BedEntry.output_end(plan.entries[plan.entries.len() - 1])
+}
+
+pub fn MusicBedPlan.voices_at(plan: MusicBedPlan, sample: u64) -> Vec<BedVoice> {
+    let voices: Vec<BedVoice> = Vec.new()
+    if sample >= plan.program_samples { return voices }
+    let level = BedGain.scale(
+        MusicBedPlan.envelope_gain(plan, sample),
+        MusicBedPlan.end_fade_gain(plan, sample),
+    )
+    let first: u64 = 0
+    let after: u64 = 0
+    let i: u64 = 0
+    while i < plan.entries.len() {
+        if plan.entries[i].output_start <= sample { after = i + 1 }
+        else { break }
+        i += 1
+    }
+    if after > 2 { first = after - 2 }
+    let j = first
+    while j < after {
+        let entry = plan.entries[j]
+        if sample < BedEntry.output_end(entry) {
+            voices.push(BedVoice {
+                entry_index: j,
+                track: entry.track,
+                source_sample: sample - entry.output_start,
+                gain: BedGain.scale(BedEntry.fade_gain(entry, sample), level),
+            })
+        }
+        j += 1
+    }
+    voices
+}

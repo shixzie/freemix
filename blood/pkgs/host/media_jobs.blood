@@ -1,0 +1,701 @@
+namespace freemix.host
+
+// Batch media jobs over `std.sys.Process`.
+//
+// `std.sys.Process` is a run-to-completion contract: `run_status(cmd)` spawns
+// the child with captured stdout/stderr, waits, and answers `std.sys.Output`
+// (exit code/signal, stdout, stderr, timed_out, elapsed_ms), with an optional
+// `std.sys.timeout(cmd, ns)` kill budget. That fits ffprobe/FFmpeg batch jobs
+// exactly.
+//
+// `freemix.codec.ProcessBackend` is deliberately NOT adapted here: its
+// contract is event streaming (`spawn`, `poll_output` returning incremental
+// Stdout/Stderr/Exited events, and a separate `stop(pid)`), with no
+// run-to-completion wait or captured whole-output boundary. A non-streaming
+// adapter would have to buffer the entire child before the first poll, which
+// breaks the producer/consumer backpressure and timeout semantics that
+// contract exists for. Streaming interactive children (live encoder pipes with
+// incremental stdin/stdout) therefore remain an explicit host gap; batch
+// probing, faststart remux, file render and tool version checks go through the
+// `BatchMediaRunner` contract below.
+//
+// Every child is built as an argv `std.sys.Command` (`std.sys.command` +
+// `std.sys.arg`); no shell string is ever formed, so paths and inputs cannot
+// inject shell metacharacters.
+
+pub const HOST_FFPROBE_PROGRAM: str = "ffprobe"
+pub const HOST_FFMPEG_PROGRAM: str = "ffmpeg"
+pub const HOST_STDERR_TAIL_MAX_BYTES: u64 = 2048
+pub const HOST_PROBE_DEFAULT_MAX_STREAMS: u64 = 32
+pub const HOST_PROBE_MAX_STREAMS: u64 = 4_096
+pub const HOST_PROBE_DEFAULT_TIMEOUT_MS: u64 = 10_000
+pub const HOST_FFMPEG_DEFAULT_TIMEOUT_MS: u64 = 60_000
+pub const HOST_PROCESS_ARG_MAX_BYTES: u64 = 4_096
+pub const HOST_PROCESS_MAX_ARGS: u64 = 256
+
+/// Typed failure of a batch media job or its plan.
+@derive(Eq, Show, std.Json)
+pub enum HostMediaError {
+    InvalidPlan { detail: str }
+    SpawnFailed { program: str, detail: str }
+    ProcessFailed { program: str, code: i64, stderr_tail: str }
+    ProcessTimedOut { program: str, stderr_tail: str }
+    ProbeParse { detail: str }
+    InvalidOutputPath { detail: str }
+    OutputOutsideRoot { path: str, root: str }
+}
+
+/// Child termination shape, decoupled from `std.sys.Exit` so results stay
+/// pure data for `std.Json` and `std.sys.Process.Test`/Memory tests.
+@derive(Copy, Eq, Show, std.Json)
+pub enum HostExit {
+    Code { code: u8 }
+    Signal { number: u8 }
+    Unknown
+}
+
+pub fn HostExit.exit_code(exit: HostExit) -> i64 {
+    match exit {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => -(number.to_i64()),
+        .Unknown => -1i64,
+    }
+}
+
+pub fn HostExit.is_success(exit: HostExit) -> bool {
+    match exit {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+/// One completed batch run as data (stdout/stderr already decoded like
+/// `std.sys.Output`).
+@derive(Eq, Show, std.Json)
+pub struct BatchRunOutput {
+    pub exit: HostExit
+    pub stdout: str
+    pub stderr: str
+    pub timed_out: bool
+    pub elapsed_ms: u64
+}
+
+pub fn batch_run_success(stdout: str) -> BatchRunOutput {
+    BatchRunOutput {
+        exit: HostExit.Code { code: 0u8 }
+        stdout: stdout.clone()
+        stderr: ""
+        timed_out: false
+        elapsed_ms: 0u64
+    }
+}
+
+pub fn batch_run_exit(code: u8, stdout: str, stderr: str) -> BatchRunOutput {
+    BatchRunOutput {
+        exit: HostExit.Code { code: code }
+        stdout: stdout.clone()
+        stderr: stderr.clone()
+        timed_out: false
+        elapsed_ms: 0u64
+    }
+}
+
+/// Batch media process contract: run `program` with argv `args` to
+/// completion under an optional timeout budget (`0` = no budget).
+pub service BatchMediaRunner default BatchMediaRunner.Live {
+    fn run(program: str, args: Vec<str>, timeout_ns: u64) -> BatchRunOutput fails { HostMediaError }
+}
+
+/// Real layer over `std.sys.Process` (`std.sys.command` + `std.sys.arg` +
+/// `std.sys.timeout` + `std.sys.Process.run_status`). No shell is invoked.
+pub layer BatchMediaRunner.Live: BatchMediaRunner needs { std.sys.Process } {
+    fn run(program: str, args: Vec<str>, timeout_ns: u64) -> BatchRunOutput fails { HostMediaError } {
+        if program.len() == 0 || program.len() > HOST_PROCESS_ARG_MAX_BYTES {
+            fail HostMediaError.InvalidPlan { detail: "program must be a non-empty bounded name" }
+        }
+        if args.len() > HOST_PROCESS_MAX_ARGS {
+            fail HostMediaError.InvalidPlan { detail: "too many process arguments" }
+        }
+        let cmd = std.sys.command(program.clone())
+        for arg in args {
+            std.sys.arg(mut cmd, arg.clone())
+        }
+        if timeout_ns > 0u64 {
+            std.sys.timeout(mut cmd, timeout_ns)
+        }
+        let output: Option<std.sys.Output> = try {
+            .Some(std.sys.Process.run_status(cmd)?)
+        } catch {
+            std.sys.IoError { kind, path } => {
+                let detail = if path.len() > 0u64 {
+                    "${kind.message()}: ${path}"
+                } else {
+                    kind.message()
+                }
+                fail HostMediaError.SpawnFailed { program: program.clone(), detail: detail }
+            }
+        }
+        let completed = match output {
+            .Some(value) => value,
+            .None => fail HostMediaError.SpawnFailed { program: program.clone(), detail: "process layer returned no output" },
+        }
+        let exit: HostExit = match completed.status {
+            std.sys.Exit.Code { code } => HostExit.Code { code: code },
+            std.sys.Exit.Signal { number } => HostExit.Signal { number: number },
+            std.sys.Exit.Unknown => HostExit.Unknown,
+        }
+        BatchRunOutput {
+            exit: exit
+            stdout: completed.stdout.clone()
+            stderr: completed.stderr.clone()
+            timed_out: completed.timed_out
+            elapsed_ms: completed.elapsed_ms
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BatchRecordedCall {
+    pub program: str
+    pub args: Vec<str>
+    pub timeout_ns: u64
+}
+
+/// Steering contract of `BatchMediaRunner.Memory`: queue scripted replies and
+/// inspect exactly what reached the runner.
+pub service BatchMediaTape {
+    fn push_reply(reply: BatchRunOutput) -> ()
+    fn reset() -> ()
+    fn call_count() -> u64
+    fn last_call() -> Option<BatchRecordedCall>
+}
+
+pub struct BatchMediaMemoryState {
+    pub queued: Vec<BatchRunOutput>
+    pub calls: Vec<BatchRecordedCall>
+}
+
+priv fn batch_memory_run(
+    state: std.sync.Mutex<BatchMediaMemoryState>,
+    program: str,
+    args: Vec<str>,
+    timeout_ns: u64,
+) -> BatchRunOutput {
+    state.with { mut s => {
+        s.calls.push(BatchRecordedCall {
+            program: program.clone()
+            args: args.clone()
+            timeout_ns: timeout_ns
+        })
+        if s.queued.len() == 0u64 {
+            BatchRunOutput {
+                exit: HostExit.Code { code: 0u8 }
+                stdout: ""
+                stderr: ""
+                timed_out: false
+                elapsed_ms: 0u64
+            }
+        } else {
+            let reply = s.queued[0].clone()
+            s.queued.drop_front(1u64)
+            reply
+        }
+    } }
+}
+
+/// Deterministic in-memory batch runner for tests: records every call and
+/// answers queued scripted replies in order (default: exit 0, empty streams).
+pub layer BatchMediaRunner.Memory: BatchMediaRunner, BatchMediaTape {
+    let state: std.sync.Mutex<BatchMediaMemoryState> = std.sync.Mutex.new(BatchMediaMemoryState {
+        queued: []
+        calls: []
+    })
+
+    fn run(program: str, args: Vec<str>, timeout_ns: u64) -> BatchRunOutput fails { HostMediaError } {
+        batch_memory_run(state, program, args, timeout_ns)
+    }
+
+    fn push_reply(reply: BatchRunOutput) {
+        state.with { mut s => {
+            s.queued.push(reply.clone())
+        } }
+    }
+
+    fn reset() {
+        state.with { mut s => {
+            s.queued.clear()
+            s.calls.clear()
+        } }
+    }
+
+    fn call_count() -> u64 {
+        state.with { mut s => s.calls.len() }
+    }
+
+    fn last_call() -> Option<BatchRecordedCall> {
+        state.with { mut s => {
+            if s.calls.len() == 0u64 { Option.None } else { Option.Some(s.calls[s.calls.len() - 1u64].clone()) }
+        } }
+    }
+}
+
+/// One fully validated process invocation. `args` excludes the program name
+/// and is passed verbatim to `std.sys.Command` (never a shell).
+@derive(Eq, Show, std.Json)
+pub struct HostProcessPlan {
+    pub program: str
+    pub args: Vec<str>
+    pub timeout_ns: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FfprobeOptions {
+    pub program: str
+    pub max_streams: u64
+    pub timeout_ms: u64
+}
+
+pub fn FfprobeOptions.default_options() -> FfprobeOptions {
+    FfprobeOptions {
+        program: HOST_FFPROBE_PROGRAM
+        max_streams: HOST_PROBE_DEFAULT_MAX_STREAMS
+        timeout_ms: HOST_PROBE_DEFAULT_TIMEOUT_MS
+    }
+}
+
+/// Sanitized, bounded tail of a child's stderr: keeps at most `max_bytes`
+/// trailing bytes on a UTF-8 boundary and replaces control bytes other than
+/// tab/newline with spaces. `HOST_STDERR_TAIL_MAX_BYTES` is the default cap.
+pub fn bounded_stderr_tail(text: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 || text.len() == 0u64 { return "" }
+    let bytes: [u8] = text
+    let start: u64 = if bytes.len() > max_bytes { bytes.len() - max_bytes } else { 0u64 }
+    let safe_start: u64 = start
+    while safe_start < bytes.len() && (bytes[safe_start] & 0xC0u8) == 0x80u8 {
+        safe_start += 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() - safe_start)
+    let i = safe_start
+    while i < bytes.len() {
+        let b = bytes[i]
+        let printable = b == 9u8 || b == 10u8 || (b >= 32u8 && b != 127u8)
+        if printable { out.push_byte(b) } else { out.push_byte(32u8) }
+        i += 1u64
+    }
+    let rendered = std.text.from_utf8_lossy(out.view_of())
+    rendered.trim()
+}
+
+pub fn validate_argv_text(text: str, label: str) -> () fails { HostMediaError } {
+    if text.len() == 0u64 {
+        fail HostMediaError.InvalidPlan { detail: "${label} must not be empty" }
+    }
+    if text.len() > HOST_PROCESS_ARG_MAX_BYTES {
+        fail HostMediaError.InvalidPlan { detail: "${label} exceeds ${HOST_PROCESS_ARG_MAX_BYTES} bytes" }
+    }
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 32u8 || b == 127u8 {
+            fail HostMediaError.InvalidPlan { detail: "${label} contains control bytes" }
+        }
+        i += 1u64
+    }
+}
+
+priv fn host_timeout_ns(timeout_ms: u64, label: str) -> u64 fails { HostMediaError } {
+    if timeout_ms > freemix.codec.MAX_TIMEOUT_MS {
+        fail HostMediaError.InvalidPlan { detail: "${label} timeout exceeds the maximum" }
+    }
+    timeout_ms * 1_000_000u64
+}
+
+/// Pure planner for an ffprobe invocation reusing
+/// `freemix.codec.build_probe_args`. The input path is validated (non-empty,
+/// bounded, no control bytes) and appended verbatim as an argv slot.
+pub fn plan_ffprobe(input: str, opts: FfprobeOptions) -> HostProcessPlan fails { HostMediaError } {
+    validate_argv_text(opts.program.clone(), "ffprobe program")?
+    validate_argv_text(input.clone(), "probe input")?
+    if opts.max_streams == 0u64 || opts.max_streams > HOST_PROBE_MAX_STREAMS {
+        fail HostMediaError.InvalidPlan { detail: "max_streams must be 1..${HOST_PROBE_MAX_STREAMS}" }
+    }
+    if opts.timeout_ms == 0u64 {
+        fail HostMediaError.InvalidPlan { detail: "probe timeout_ms must be non-zero" }
+    }
+    let timeout_ns = host_timeout_ns(opts.timeout_ms, "probe")?
+    HostProcessPlan {
+        program: opts.program.clone()
+        args: freemix.codec.build_probe_args(input)
+        timeout_ns: timeout_ns
+    }
+}
+
+pub fn probe_error_token(error: freemix.codec.ProbeError) -> str {
+    match error {
+        .MalformedProbe => "malformed_probe",
+        .StreamLimit { .. } => "stream_limit",
+        .InvalidSelector => "invalid_selector",
+        .MissingStream => "missing_stream",
+        .Unsupported { .. } => "unsupported",
+        .LimitExceeded { .. } => "limit_exceeded",
+        .MalformedFrameMetadata => "malformed_frame_metadata",
+        .InvalidTimeline => "invalid_timeline",
+    }
+}
+
+priv fn ffmpeg_error_token(error: freemix.codec.FfmpegError) -> str {
+    match error {
+        .InvalidConfig => "invalid_config",
+        .ToolUnavailable { .. } => "tool_unavailable",
+        .InputNotFound => "input_not_found",
+        .InputAccessDenied => "input_access_denied",
+        .InputNotRegularFile => "input_not_regular_file",
+        .InputOutsideAllowedRoot => "input_outside_allowed_root",
+        .LimitExceeded { .. } => "limit_exceeded",
+        .SourceChanged => "source_changed",
+        .ProcessTimedOut { .. } => "process_timed_out",
+        .ProcessOutputOverflow { .. } => "process_output_overflow",
+        .ProcessFailed { .. } => "process_failed",
+        .ProcessIo { .. } => "process_io",
+        .MalformedProbe => "malformed_probe",
+        .InvalidSelector => "invalid_selector",
+        .MissingStream => "missing_stream",
+        .Unsupported { .. } => "unsupported",
+        .MissingFrames => "missing_frames",
+        .IncompleteFrameMetadata => "incomplete_frame_metadata",
+        .InvalidTimeline => "invalid_timeline",
+        .OutputMismatch { .. } => "output_mismatch",
+        .NonFiniteAudio => "non_finite_audio",
+        .FrameConstruction => "frame_construction",
+    }
+}
+
+priv fn ensure_batch_success(
+    program: str,
+    exit: HostExit,
+    timed_out: bool,
+    stderr: str,
+) -> () fails { HostMediaError } {
+    let tail = bounded_stderr_tail(stderr.clone(), HOST_STDERR_TAIL_MAX_BYTES)
+    if timed_out {
+        fail HostMediaError.ProcessTimedOut { program: program.clone(), stderr_tail: tail }
+    }
+    match exit {
+        .Code { code } => {
+            if code != 0u8 {
+                fail HostMediaError.ProcessFailed {
+                    program: program.clone()
+                    code: code.to_i64()
+                    stderr_tail: tail
+                }
+            }
+        }
+        .Signal { number } => {
+            fail HostMediaError.ProcessFailed {
+                program: program.clone()
+                code: -(number.to_i64())
+                stderr_tail: tail
+            }
+        }
+        .Unknown => {
+            fail HostMediaError.ProcessFailed {
+                program: program.clone()
+                code: -1i64
+                stderr_tail: tail
+            }
+        }
+    }
+}
+
+/// Runs ffprobe through `BatchMediaRunner` and parses its JSON stdout with
+/// `freemix.codec.parse_probe`. Non-zero exit and timeouts map to
+/// `HostMediaError.ProcessFailed` / `.ProcessTimedOut` with a bounded stderr
+/// tail; malformed or garbage stdout maps to `.ProbeParse`.
+pub fn run_ffprobe(
+    input: str,
+    opts: FfprobeOptions,
+) -> freemix.codec.MediaProbe needs { BatchMediaRunner } fails { HostMediaError } {
+    let plan = plan_ffprobe(input, opts.clone())?
+    let out = BatchMediaRunner.run(plan.program.clone(), plan.args.clone(), plan.timeout_ns)?
+    ensure_batch_success(plan.program.clone(), out.exit, out.timed_out, out.stderr.clone())?
+    let parsed: Option<freemix.codec.MediaProbe> = try {
+        .Some(freemix.codec.parse_probe(out.stdout.clone(), opts.max_streams)?)
+    } catch {
+        error => fail HostMediaError.ProbeParse { detail: probe_error_token(error) }
+    }
+    match parsed {
+        .Some(probe) => probe,
+        .None => fail HostMediaError.ProbeParse { detail: "missing_probe" },
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FfmpegJobKind {
+    RemuxFaststart
+    Encode
+}
+
+pub fn FfmpegJobKind.token(kind: FfmpegJobKind) -> str {
+    match kind {
+        .RemuxFaststart => "remux_faststart",
+        .Encode => "encode",
+    }
+}
+
+/// Batch FFmpeg job specification. `Encode` reuses
+/// `freemix.codec.build_encode_args` (the recorder pipe builder) and redirects
+/// its final `pipe:1` muxer output slot to `output` for a file render job.
+@derive(Eq, Show, std.Json)
+pub enum FfmpegJobSpec {
+    RemuxFaststart {
+        input: str,
+        output: str,
+        allowed_root: Option<str>,
+        timeout_ms: u64,
+    }
+    Encode {
+        config: freemix.codec.EncodeConfig,
+        output: str,
+        allowed_root: Option<str>,
+        timeout_ms: u64,
+    }
+}
+
+pub fn ffmpeg_remux_job(
+    input: str,
+    output: str,
+    allowed_root: Option<str>,
+) -> FfmpegJobSpec {
+    FfmpegJobSpec.RemuxFaststart {
+        input: input.clone()
+        output: output.clone()
+        allowed_root: allowed_root.clone()
+        timeout_ms: HOST_FFMPEG_DEFAULT_TIMEOUT_MS
+    }
+}
+
+pub fn ffmpeg_encode_job(
+    config: freemix.codec.EncodeConfig,
+    output: str,
+    allowed_root: Option<str>,
+) -> FfmpegJobSpec {
+    FfmpegJobSpec.Encode {
+        config: config.clone()
+        output: output.clone()
+        allowed_root: allowed_root.clone()
+        timeout_ms: HOST_FFMPEG_DEFAULT_TIMEOUT_MS
+    }
+}
+
+pub fn FfmpegJobSpec.kind(spec: FfmpegJobSpec) -> FfmpegJobKind {
+    match spec {
+        .RemuxFaststart { .. } => .RemuxFaststart,
+        .Encode { .. } => .Encode,
+    }
+}
+
+pub fn FfmpegJobSpec.output_path(spec: FfmpegJobSpec) -> str {
+    match spec {
+        .RemuxFaststart { output, .. } => output.clone(),
+        .Encode { output, .. } => output.clone(),
+    }
+}
+
+priv fn host_path_has_unclean_segment(path: str) -> bool {
+    let segments = path.split("/")
+    let i: u64 = 0
+    while i < segments.len() {
+        let segment = segments[i].clone()
+        if i == 0u64 {
+            if segment.len() != 0u64 { return true }
+        } else if segment.len() == 0u64 || segment == "." || segment == ".." {
+            // The final empty segment is a trailing slash (or duplicate slash).
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn host_path_is_normalized(path: str) -> bool {
+    if path.len() == 0u64 || path.byte(0u64) != '/' { return false }
+    if path.byte(path.len() - 1u64) == '/' { return false }
+    let bytes: [u8] = path
+    let j: u64 = 0
+    while j < bytes.len() {
+        let b = bytes[j]
+        if b < 32u8 || b == 127u8 { return false }
+        j += 1u64
+    }
+    !host_path_has_unclean_segment(path)
+}
+
+priv fn host_clean_root_dir(root: str) -> str {
+    if root.len() == 0u64 { return "" }
+    if root == "/" { return "/" }
+    let end: u64 = root.len()
+    while end > 1u64 && root.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    "${root[0..end]}"
+}
+
+/// Lexical containment: `path` is strictly inside `root` (no prefix confusion
+/// such as `/tmp/out2` inside `/tmp/out`). Both inputs must be normalized.
+pub fn host_path_within_root(path: str, root: str) -> bool {
+    if root == "/" { return host_path_is_normalized(path) }
+    if !host_path_is_normalized(path) || !host_path_is_normalized(root) { return false }
+    if !std.text.starts_with(path, root) { return false }
+    if path.len() <= root.len() { return false }
+    path.byte(root.len()) == '/'
+}
+
+/// Validates an FFmpeg output path: absolute, normalized (no `.`/`..`/empty
+/// segments), printable, and when `allowed_root` is provided strictly inside
+/// that directory.
+pub fn validate_output_path(path: str, allowed_root: Option<str>) -> () fails { HostMediaError } {
+    if !host_path_is_normalized(path) {
+        fail HostMediaError.InvalidOutputPath {
+            detail: "output path must be an absolute normalized file path"
+        }
+    }
+    match allowed_root {
+        .Some(raw_root) => {
+            let root = host_clean_root_dir(raw_root.trim())
+            if !host_path_is_normalized(root) {
+                fail HostMediaError.InvalidOutputPath {
+                    detail: "allowed root must be an absolute normalized directory"
+                }
+            }
+            if !host_path_within_root(path, root) {
+                fail HostMediaError.OutputOutsideRoot { path: path.clone(), root: root }
+            }
+        }
+        .None => (),
+    }
+}
+
+/// Pure planner for a batch FFmpeg job. Output path safety is enforced before
+/// any process is spawned; arguments are argv slots only.
+pub fn plan_ffmpeg_job(spec: FfmpegJobSpec) -> HostProcessPlan fails { HostMediaError } {
+    match spec {
+        .RemuxFaststart { input, output, allowed_root, timeout_ms } => {
+            validate_argv_text(input.clone(), "remux input")?
+            validate_output_path(output.clone(), allowed_root)?
+            let timeout_ns = host_timeout_ns(timeout_ms, "ffmpeg")?
+            HostProcessPlan {
+                program: HOST_FFMPEG_PROGRAM
+                args: freemix.codec.build_remux_faststart_args(input, output)
+                timeout_ns: timeout_ns
+            }
+        }
+        .Encode { config, output, allowed_root, timeout_ms } => {
+            validate_output_path(output.clone(), allowed_root)?
+            let timeout_ns = host_timeout_ns(timeout_ms, "ffmpeg")?
+            let built: Vec<str> = try {
+                freemix.codec.build_encode_args(config)?
+            } catch {
+                error => fail HostMediaError.InvalidPlan {
+                    detail: "encode config rejected: ${ffmpeg_error_token(error)}"
+                }
+            }
+            if built.len() == 0u64 {
+                fail HostMediaError.InvalidPlan { detail: "encode builder produced no arguments" }
+            }
+            let last_index = built.len() - 1u64
+            if built[last_index] != "pipe:1" {
+                fail HostMediaError.InvalidPlan { detail: "encode builder did not end with pipe:1" }
+            }
+            let file_args: Vec<str> = []
+            let i: u64 = 0
+            while i < last_index {
+                file_args.push(built[i].clone())
+                i += 1u64
+            }
+            file_args.push(output.clone())
+            HostProcessPlan {
+                program: HOST_FFMPEG_PROGRAM
+                args: file_args
+                timeout_ns: timeout_ns
+            }
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FfmpegJobReport {
+    pub kind: FfmpegJobKind
+    pub program: str
+    pub args: Vec<str>
+    pub exit: HostExit
+    pub exit_code: i64
+    pub stdout_bytes: u64
+    pub stderr_tail: str
+    pub elapsed_ms: u64
+    pub output: Option<str>
+}
+
+/// Runs a planned FFmpeg batch job through `BatchMediaRunner`, returning a
+/// typed report on success and `HostMediaError` on spawn/exit/timeout failure.
+pub fn run_ffmpeg_render_job(
+    spec: FfmpegJobSpec,
+) -> FfmpegJobReport needs { BatchMediaRunner } fails { HostMediaError } {
+    let kind = spec.kind()
+    let output = spec.output_path()
+    let plan = plan_ffmpeg_job(spec)?
+    let out = BatchMediaRunner.run(plan.program.clone(), plan.args.clone(), plan.timeout_ns)?
+    ensure_batch_success(plan.program.clone(), out.exit, out.timed_out, out.stderr.clone())?
+    FfmpegJobReport {
+        kind: kind
+        program: plan.program.clone()
+        args: plan.args.clone()
+        exit: out.exit
+        exit_code: out.exit.exit_code()
+        stdout_bytes: out.stdout.len()
+        stderr_tail: bounded_stderr_tail(out.stderr.clone(), HOST_STDERR_TAIL_MAX_BYTES)
+        elapsed_ms: out.elapsed_ms
+        output: .Some(output)
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HostToolVersion {
+    pub program: str
+    pub version_line: str
+    pub exit: HostExit
+}
+
+pub fn parse_version_line(stdout: str) -> str {
+    for raw in stdout.split("\n") {
+        let line = raw.trim()
+        if line.len() > 0u64 {
+            return freemix.io.capture_bounded_text(line, 160u64)
+        }
+    }
+    ""
+}
+
+pub fn plan_version_probe(program: str, timeout_ms: u64) -> HostProcessPlan fails { HostMediaError } {
+    validate_argv_text(program.clone(), "version probe program")?
+    let timeout_ns = host_timeout_ns(timeout_ms, "version probe")?
+    let args: Vec<str> = []
+    args.push("-version")
+    HostProcessPlan { program: program.clone(), args: args, timeout_ns: timeout_ns }
+}
+
+/// Runs `<program> -version` as a batch job and extracts the first non-empty
+/// stdout line (for example the ffmpeg version banner).
+pub fn run_tool_version(
+    program: str,
+    timeout_ms: u64,
+) -> HostToolVersion needs { BatchMediaRunner } fails { HostMediaError } {
+    let plan = plan_version_probe(program.clone(), timeout_ms)?
+    let out = BatchMediaRunner.run(plan.program.clone(), plan.args.clone(), plan.timeout_ns)?
+    ensure_batch_success(plan.program.clone(), out.exit, out.timed_out, out.stderr.clone())?
+    HostToolVersion {
+        program: program.clone()
+        version_line: parse_version_line(out.stdout.clone())
+        exit: out.exit
+    }
+}

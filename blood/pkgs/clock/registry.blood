@@ -1,0 +1,548 @@
+/// A bounded, name-keyed set of production clocks with typed commands and flat readings.
+namespace freemix.clock
+
+pub const MAX_PRODUCTION_CLOCKS: u64 = 256
+pub const MAX_CLOCK_NAME_LEN: u64 = 64
+
+/// A clock name: 1 to 64 ASCII letters, digits, `_` or `-`.
+@derive(Eq, Ord, Hash, Show)
+pub struct ClockName {
+    priv text: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClockNameError {
+    Empty
+    TooLong
+    InvalidCharacter
+}
+
+pub fn ClockName.new(name: str) -> ClockName fails { ClockNameError } {
+    if name.is_empty() {
+        fail ClockNameError.Empty
+    }
+    if name.len() > MAX_CLOCK_NAME_LEN {
+        fail ClockNameError.TooLong
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok {
+            fail ClockNameError.InvalidCharacter
+        }
+        i += 1
+    }
+    ClockName { text: name.clone() }
+}
+
+pub fn ClockName.as_str(n: ClockName) -> str { n.text.clone() }
+
+/// The output a session clock follows.
+@derive(Copy, Eq, Hash, Show)
+pub enum SessionKind {
+    Stream
+    Recording
+    Replay
+    MultiCorder
+    External
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ClockKind {
+    Timer
+    TimeOfDay
+    MediaRemaining
+    Session(SessionKind)
+}
+
+pub fn ClockKind.as_str(k: ClockKind) -> str {
+    match k {
+        .Timer => "timer"
+        .TimeOfDay => "time_of_day"
+        .MediaRemaining => "media_remaining"
+        .Session(.Stream) => "stream"
+        .Session(.Recording) => "recording"
+        .Session(.Replay) => "replay"
+        .Session(.MultiCorder) => "multicorder"
+        .Session(.External) => "external"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DisplayFormat {
+    Duration(DurationFormat)
+    TimeOfDay(TimeOfDayFormat)
+}
+
+/// One configured clock.
+@derive(Eq, Show)
+pub enum ProductionClock {
+    Timer { timer: Timer, format: DurationFormat }
+    TimeOfDay { zone: TimeZone, format: TimeOfDayFormat }
+    MediaRemaining { progress: Option<MediaProgress>, format: DurationFormat }
+    Session { kind: SessionKind, timer: SessionTimer, format: DurationFormat }
+}
+
+/// An idle count-up or countdown timer.
+pub fn ProductionClock.timer(config: TimerConfig, format: DurationFormat) -> ProductionClock fails { TimerError } {
+    ProductionClock.Timer { timer: Timer.new(config)?, format }
+}
+
+pub fn ProductionClock.time_of_day(zone: TimeZone, format: TimeOfDayFormat) -> ProductionClock {
+    ProductionClock.TimeOfDay { zone: zone.clone(), format }
+}
+
+pub fn ProductionClock.media_remaining(format: DurationFormat) -> ProductionClock {
+    ProductionClock.MediaRemaining { progress: Option.None, format }
+}
+
+pub fn ProductionClock.session(kind: SessionKind, format: DurationFormat) -> ProductionClock {
+    ProductionClock.Session { kind, timer: SessionTimer.new(), format }
+}
+
+pub fn ProductionClock.kind(c: ProductionClock) -> ClockKind {
+    match c {
+        .Timer { .. } => ClockKind.Timer
+        .TimeOfDay { .. } => ClockKind.TimeOfDay
+        .MediaRemaining { .. } => ClockKind.MediaRemaining
+        .Session { kind, .. } => ClockKind.Session(kind)
+    }
+}
+
+pub fn ProductionClock.display_format(c: ProductionClock) -> DisplayFormat {
+    match c {
+        .Timer { format, .. } | .MediaRemaining { format, .. } | .Session { format, .. } => {
+            DisplayFormat.Duration(format)
+        }
+        .TimeOfDay { format, .. } => DisplayFormat.TimeOfDay(format)
+    }
+}
+
+pub fn ProductionClock.accepts_format(c: ProductionClock, format: DisplayFormat) -> bool {
+    match (c, format) {
+        (.Timer { .. }, .Duration(_)) | (.MediaRemaining { .. }, .Duration(_))
+        | (.Session { .. }, .Duration(_)) | (.TimeOfDay { .. }, .TimeOfDay(_)) => true
+        _ => false
+    }
+}
+
+/// Operator or API commands.
+@derive(Eq, Show)
+pub enum ClockCommand {
+    Start
+    Pause
+    Reset
+    SetValue(ClockValue)
+    Adjust(ClockValue)
+    SetPreset(ClockValue)
+    SessionStarted
+    SessionPaused
+    SessionResumed
+    SessionStopped
+    UpdateMedia(Option<MediaProgress>)
+    SetTimeZone(TimeZone)
+    SetFormat(DisplayFormat)
+}
+
+priv fn clock_command_name(command: ClockCommand) -> str {
+    match command {
+        .Start => "start"
+        .Pause => "pause"
+        .Reset => "reset"
+        .SetValue(_) => "set_value"
+        .Adjust(_) => "adjust"
+        .SetPreset(_) => "set_preset"
+        .SessionStarted => "session_started"
+        .SessionPaused => "session_paused"
+        .SessionResumed => "session_resumed"
+        .SessionStopped => "session_stopped"
+        .UpdateMedia(_) => "update_media"
+        .SetTimeZone(_) => "set_time_zone"
+        .SetFormat(_) => "set_format"
+    }
+}
+
+@derive(Eq, Show)
+pub enum ProductionClockError {
+    UnknownClock(ClockName)
+    DuplicateClock(ClockName)
+    CapacityExceeded
+    UnsupportedCommand { kind: ClockKind, command: str }
+    FormatMismatch
+    TimeRegression { last: ClockTime, attempted: ClockTime }
+    Timer(TimerError)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum ReadingState {
+    Idle
+    Running
+    Paused
+    Expired
+    Stopped
+    Live
+    Unavailable
+}
+
+pub fn ReadingState.as_str(s: ReadingState) -> str {
+    match s {
+        .Idle => "idle"
+        .Running => "running"
+        .Paused => "paused"
+        .Expired => "expired"
+        .Stopped => "stopped"
+        .Live => "live"
+        .Unavailable => "unavailable"
+    }
+}
+
+/// A clock's state at one `TimeReading`, ready for an API response or title binding.
+@derive(Eq, Show)
+pub struct ClockReading {
+    pub name: ClockName
+    pub kind: ClockKind
+    pub state: ReadingState
+    pub text: str
+    pub value: Option<ClockValue>
+    pub expired: bool
+    pub local: Option<LocalDateTime>
+    pub zone: Option<str>
+    pub total: Option<ClockValue>
+}
+
+/// Flat `key = value` strings in a fixed order.
+pub fn ClockReading.binding_values(r: ClockReading) -> Vec<(str, str)> {
+    let name = r.name.as_str()
+    let values: Vec<(str, str)> = []
+    values.push((name.clone(), r.text.clone()))
+    values.push(("${name}.kind", r.kind.as_str()))
+    values.push(("${name}.state", r.state.as_str()))
+    let ms = match r.value {
+        .Some(value) => "${value.as_millis()}",
+        .None => ""
+    }
+    values.push(("${name}.ms", ms))
+    values.push(("${name}.expired", if r.expired { "true" } else { "false" }))
+    let zone_opt = r.zone.clone()
+    if zone_opt is .Some(zone) {
+        values.push(("${name}.zone", zone.clone()))
+    }
+    if r.local is .Some(local) {
+        let offset = local.utc_offset_seconds
+        let sign = if offset < 0 { "-" } else { "+" }
+        let magnitude: i64 = if offset < 0 { -offset.to_i64() } else { offset.to_i64() }
+        let utc_offset = "${sign}${pad2((magnitude / 3_600).to_u64())}:${pad2((magnitude / 60 % 60).to_u64())}"
+        values.push(("${name}.utc_offset", utc_offset))
+    }
+    if r.total is .Some(total) {
+        values.push(("${name}.total_ms", "${total.as_millis()}"))
+    }
+    values
+}
+
+/// The registry. All mutating operations share one monotonic order.
+pub struct ProductionClocks {
+    clocks: Map<ClockName, ProductionClock>
+    last_operation: Option<ClockTime>
+}
+
+pub fn ProductionClocks.new() -> ProductionClocks {
+    ProductionClocks { clocks: Map.new(), last_operation: Option.None }
+}
+
+pub fn ProductionClocks.len(p: ProductionClocks) -> u64 { p.clocks.len() }
+
+pub fn ProductionClocks.is_empty(p: ProductionClocks) -> bool { p.clocks.len() == 0 }
+
+pub fn ProductionClocks.get(p: ProductionClocks, name: ClockName) -> Option<ProductionClock> {
+    p.clocks.lookup(name)
+}
+
+/// Clock names in deterministic byte-wise order.
+pub fn ProductionClocks.names(p: ProductionClocks) -> Vec<ClockName> {
+    let out: Vec<ClockName> = []
+    for key in p.clocks.keys_view() {
+        out.push(key.clone())
+    }
+    out.sort()
+    out
+}
+
+/// Adds a clock.
+pub fn ProductionClocks.insert(mut p: ProductionClocks, name: ClockName, clock: ProductionClock) -> () fails { ProductionClockError } {
+    if p.clocks.contains(name.clone()) {
+        fail ProductionClockError.DuplicateClock(name.clone())
+    }
+    if p.clocks.len() == MAX_PRODUCTION_CLOCKS {
+        fail ProductionClockError.CapacityExceeded
+    }
+    p.clocks.insert(name.clone(), clock.clone())
+    ()
+}
+
+/// Removes a clock, returning it.
+pub fn ProductionClocks.remove(mut p: ProductionClocks, name: ClockName) -> ProductionClock fails { ProductionClockError } {
+    let .Some(clock) = p.clocks.remove(name.clone()) else {
+        fail ProductionClockError.UnknownClock(name.clone())
+    }
+    clock
+}
+
+priv fn clock_check_time(p: ProductionClocks, now: ClockTime) -> () fails { ProductionClockError } {
+    if p.last_operation is .Some(last) {
+        if now.nanos < last.nanos {
+            fail ProductionClockError.TimeRegression { last, attempted: now }
+        }
+    }
+    ()
+}
+
+/// Applies one command at monotonic time `now`. The registry is unchanged on error.
+pub fn ProductionClocks.apply(
+    mut p: ProductionClocks,
+    name: ClockName,
+    command: ClockCommand,
+    now: ClockTime,
+) -> () fails { ProductionClockError } {
+    p.check_time(now)?
+    let .Some(existing) = p.clocks.lookup(name.clone()) else {
+        fail ProductionClockError.UnknownClock(name.clone())
+    }
+    let updated = apply_to(move existing.clone(), move command.clone(), now)?
+    p.clocks.insert(name.clone(), move updated)
+    p.last_operation = Option.Some(now)
+    ()
+}
+
+/// Settles every timer at `now` and drains their events in name order.
+pub fn ProductionClocks.poll(
+    mut p: ProductionClocks,
+    now: ClockTime,
+) -> Vec<(ClockName, TimerEvent)> fails { ProductionClockError } {
+    p.check_time(now)?
+    let names = p.names()
+    let next: Map<ClockName, ProductionClock> = Map.new()
+    let events: Vec<(ClockName, TimerEvent)> = []
+    for name in names {
+        let .Some(clock) = p.clocks.lookup(name.clone()) else {
+            continue
+        }
+        match clock {
+            .Timer { timer, format } => {
+                let t = timer.clone()
+                let t_events = try { t.poll(now)? } catch { e => fail ProductionClockError.Timer(e) }
+                for event in t_events {
+                    events.push((name.clone(), event))
+                }
+                next.insert(name.clone(), ProductionClock.Timer { timer: t, format })
+            }
+            other => {
+                next.insert(name.clone(), other)
+            }
+        }
+    }
+    p.clocks = next
+    p.last_operation = Option.Some(now)
+    events
+}
+
+/// Reads one clock.
+pub fn ProductionClocks.reading(p: ProductionClocks, name: ClockName, at: TimeReading) -> Option<ClockReading> {
+    let .Some(clock) = p.clocks.lookup(name.clone()) else {
+        return Option.None
+    }
+    let display = clock.display_format()
+    Option.Some(read_clock(name, clock, at, display))
+}
+
+/// Reads one clock with its text in `format` instead of its configured format.
+pub fn ProductionClocks.reading_with_format(
+    p: ProductionClocks,
+    name: ClockName,
+    at: TimeReading,
+    format: DisplayFormat,
+) -> ClockReading fails { ProductionClockError } {
+    let .Some(clock) = p.clocks.lookup(name.clone()) else {
+        fail ProductionClockError.UnknownClock(name.clone())
+    }
+    if !clock.accepts_format(format) {
+        fail ProductionClockError.FormatMismatch
+    }
+    read_clock(name, clock, at, format)
+}
+
+/// Reads every clock in name order.
+pub fn ProductionClocks.readings(p: ProductionClocks, at: TimeReading) -> Vec<ClockReading> {
+    let out: Vec<ClockReading> = []
+    for name in p.names() {
+        let .Some(clock) = p.clocks.lookup(name.clone()) else {
+            continue
+        }
+        let display = clock.display_format()
+        out.push(read_clock(name, clock, at, display))
+    }
+    out
+}
+
+priv fn timer_phase_state(phase: TimerPhase) -> ReadingState {
+    match phase {
+        .Idle => ReadingState.Idle
+        .Running => ReadingState.Running
+        .Paused => ReadingState.Paused
+        .Expired => ReadingState.Expired
+    }
+}
+
+priv fn clock_placeholder(format: DurationFormat) -> str {
+    let text = format_duration(ClockValue.ZERO, format, Rounding.Floor)
+    let buf = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= '0' && b <= '9' {
+            buf.push_byte('-')
+        } else {
+            buf.push_byte(b)
+        }
+        i += 1
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn read_clock(name: ClockName, clock: ProductionClock, at: TimeReading, display: DisplayFormat) -> ClockReading {
+    let reading = ClockReading {
+        name: name.clone(),
+        kind: clock.kind(),
+        state: ReadingState.Live,
+        text: "",
+        value: Option.None,
+        expired: false,
+        local: Option.None,
+        zone: Option.None,
+        total: Option.None,
+    }
+    match clock {
+        .Timer { timer, format } => {
+            let snapshot = timer.snapshot(at.monotonic)
+            reading.state = timer_phase_state(snapshot.phase)
+            let use_format = match display {
+                .Duration(f) => f,
+                .TimeOfDay(_) => format
+            }
+            reading.text = format_duration(snapshot.value, use_format, snapshot.config.direction.rounding())
+            reading.value = Option.Some(snapshot.value)
+            reading.expired = snapshot.expired
+        }
+        .TimeOfDay { zone, format } => {
+            let resolution = zone.resolve(at.utc)
+            let local = at.utc.to_civil(resolution.utc_offset_seconds)
+            let use_format = match display {
+                .TimeOfDay(f) => f,
+                .Duration(_) => format
+            }
+            reading.text = format_time_of_day(local, use_format)
+            reading.local = Option.Some(local)
+            reading.zone = Option.Some(resolution.abbreviation)
+        }
+        .MediaRemaining { progress, format } => {
+            let use_format = match display {
+                .Duration(f) => f,
+                .TimeOfDay(_) => format
+            }
+            if progress is .Some(p) {
+                let remaining = p.remaining()
+                reading.text = format_duration(remaining, use_format, Rounding.Ceil)
+                reading.value = Option.Some(remaining)
+                reading.expired = p.is_finished()
+            } else {
+                reading.state = ReadingState.Unavailable
+                reading.text = clock_placeholder(use_format)
+            }
+        }
+        .Session { kind: _, timer, format } => {
+            let snapshot = timer.snapshot(at.monotonic)
+            reading.state = if snapshot.paused {
+                ReadingState.Paused
+            } else if snapshot.active {
+                ReadingState.Running
+            } else {
+                ReadingState.Stopped
+            }
+            let use_format = match display {
+                .Duration(f) => f,
+                .TimeOfDay(_) => format
+            }
+            reading.text = format_duration(snapshot.session, use_format, Rounding.Floor)
+            reading.value = Option.Some(snapshot.session)
+            reading.total = Option.Some(snapshot.total)
+        }
+    }
+    reading
+}
+
+priv fn apply_to(move clock: ProductionClock, move command: ClockCommand, now: ClockTime) -> ProductionClock fails { ProductionClockError } {
+    match command {
+        .SetFormat(new_format) => {
+            match (clock, new_format) {
+                (.Timer { timer, .. }, .Duration(f)) => ProductionClock.Timer { timer, format: f }
+                (.MediaRemaining { progress, .. }, .Duration(f)) => ProductionClock.MediaRemaining { progress, format: f }
+                (.Session { kind, timer, .. }, .Duration(f)) => ProductionClock.Session { kind, timer, format: f }
+                (.TimeOfDay { zone, .. }, .TimeOfDay(f)) => ProductionClock.TimeOfDay { zone, format: f }
+                _ => fail ProductionClockError.FormatMismatch
+            }
+        }
+        other => {
+            let cmd_name = clock_command_name(other.clone())
+            let error_kind = clock.kind()
+            match clock {
+                .Timer { timer, format } => {
+                    match other {
+                        .Start => try { timer.start(now)? } catch { e => fail ProductionClockError.Timer(e) }
+                        .Pause => try { timer.pause(now)? } catch { e => fail ProductionClockError.Timer(e) }
+                        .Reset => try { timer.reset(now)? } catch { e => fail ProductionClockError.Timer(e) }
+                        .SetValue(value) => try { timer.set_value(now, value)? } catch { e => fail ProductionClockError.Timer(e) }
+                        .Adjust(delta) => try { timer.adjust(now, delta)? } catch { e => fail ProductionClockError.Timer(e) }
+                        .SetPreset(preset) => try { timer.set_preset(now, preset)? } catch { e => fail ProductionClockError.Timer(e) }
+                        _ => fail ProductionClockError.UnsupportedCommand { kind: error_kind, command: cmd_name }
+                    }
+                    ProductionClock.Timer { timer, format }
+                }
+                .Session { kind, timer, format } => {
+                    match other {
+                        .SessionStarted => try { timer.start(now)? } catch { e => fail session_error(e) }
+                        .SessionPaused => try { timer.pause(now)? } catch { e => fail session_error(e) }
+                        .SessionResumed => try { timer.resume(now)? } catch { e => fail session_error(e) }
+                        .SessionStopped => try { timer.stop(now)? } catch { e => fail session_error(e) }
+                        .Reset => try { timer.clear(now)? } catch { e => fail session_error(e) }
+                        _ => fail ProductionClockError.UnsupportedCommand { kind: error_kind, command: cmd_name }
+                    }
+                    ProductionClock.Session { kind, timer, format }
+                }
+                .MediaRemaining { format, .. } => {
+                    match other {
+                        .UpdateMedia(update) => ProductionClock.MediaRemaining { progress: update, format }
+                        _ => fail ProductionClockError.UnsupportedCommand { kind: error_kind, command: cmd_name }
+                    }
+                }
+                .TimeOfDay { format, .. } => {
+                    match other {
+                        .SetTimeZone(new_zone) => ProductionClock.TimeOfDay { zone: new_zone, format }
+                        _ => fail ProductionClockError.UnsupportedCommand { kind: error_kind, command: cmd_name }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn session_error(e: SessionError) -> ProductionClockError {
+    match e {
+        .TimeRegression { last, attempted } => ProductionClockError.TimeRegression { last, attempted }
+    }
+}
+
+pub fn ProductionClocks.check_time(p: ProductionClocks, now: ClockTime) -> () fails { ProductionClockError } {
+    clock_check_time(p, now)?
+}

@@ -1,0 +1,203 @@
+namespace freemix_plugin_host_main
+
+// Thin executable adapter: argv parsing, stdin/stdout framing, and exit code
+// mapping around the pure `SessionProcessor` / `run_session_bytes` logic.
+// `--demo` and `--once <command-line>` expose deterministic smoke runs that
+// print real reply text without a supervisor attached.
+
+priv fn write_all_text(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+priv fn write_line(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    write_all_text("${text}\n")?
+}
+
+priv fn report_protocol_failure(error: Option<SessionError>) -> () needs { std.sys.Stdio } {
+    let detail = match error {
+        .Some(value) => session_error_message(value),
+        .None => "protocol failure".clone(),
+    }
+    std.sys.Stdio.eprintln("freemix-plugin-host: ${detail}")
+}
+
+priv fn run_demo_command() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let frames_opt: Option<Vec<u8>> = try {
+        .Some(demo_input_frames()?)
+    } catch {
+        error => {
+            std.sys.Stdio.eprintln("freemix-plugin-host: ${std.text.show(error)}")
+            .None
+        }
+    }
+    let frames = match frames_opt {
+        .Some(value) => value,
+        .None => return EXIT_PROTOCOL,
+    }
+    let args = demo_host_args()
+    let result = run_session_bytes(args.view_of(), frames.view_of())
+    let lines_opt: Option<Vec<str>> = try {
+        .Some(render_reply_frames(result.output.view_of(), freemix.plugins.IpcLimits.default_limits())?)
+    } catch {
+        error => {
+            std.sys.Stdio.eprintln("freemix-plugin-host: ${std.text.show(error)}")
+            .None
+        }
+    }
+    let lines = match lines_opt {
+        .Some(value) => value,
+        .None => return EXIT_PROTOCOL,
+    }
+    for line in lines {
+        write_line(line)?
+    }
+    if result.exit_code != EXIT_OK {
+        report_protocol_failure(result.error)
+    }
+    result.exit_code
+}
+
+priv fn run_once_command(command_line: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if command_line.trim().is_empty() {
+        std.sys.Stdio.eprintln("freemix-plugin-host: --once requires a non-empty command line")
+        return EXIT_USAGE
+    }
+    let frames_opt: Option<Vec<u8>> = try {
+        .Some(once_input_frames(command_line.clone())?)
+    } catch {
+        error => {
+            std.sys.Stdio.eprintln("freemix-plugin-host: ${std.text.show(error)}")
+            .None
+        }
+    }
+    let frames = match frames_opt {
+        .Some(value) => value,
+        .None => return EXIT_PROTOCOL,
+    }
+    let args = once_host_args()
+    let result = run_session_bytes(args.view_of(), frames.view_of())
+    let lines_opt: Option<Vec<str>> = try {
+        .Some(render_reply_frames(result.output.view_of(), freemix.plugins.IpcLimits.default_limits())?)
+    } catch {
+        error => {
+            std.sys.Stdio.eprintln("freemix-plugin-host: ${std.text.show(error)}")
+            .None
+        }
+    }
+    let lines = match lines_opt {
+        .Some(value) => value,
+        .None => return EXIT_PROTOCOL,
+    }
+    for line in lines {
+        write_line(line)?
+    }
+    if result.exit_code != EXIT_OK {
+        report_protocol_failure(result.error)
+    }
+    result.exit_code
+}
+
+priv fn run_stdin_loop(
+    config: freemix.plugins.HostConfig,
+) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let init_error: Option<SessionError> = .None
+    let processor_opt: Option<SessionProcessor> = try {
+        .Some(SessionProcessor.new(config, freemix.plugins.IpcLimits.default_limits())?)
+    } catch {
+        error => {
+            init_error = .Some(error)
+            .None
+        }
+    }
+    let processor = match processor_opt {
+        .Some(value) => value,
+        .None => {
+            report_protocol_failure(init_error)
+            return EXIT_PROTOCOL
+        }
+    }
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let read = std.sys.Stdio.read_in(mut chunk)?
+        if read == 0 { break }
+        let replies = SessionProcessor.push_bytes(mut processor, chunk.view_of())
+        if !replies.is_empty() {
+            std.sys.Stdio.write_out(replies.view_of())?
+        }
+        if SessionProcessor.is_halted(processor) { break }
+    }
+    let stop = SessionProcessor.finish(mut processor)
+    if stop is .ProtocolError {
+        report_protocol_failure(SessionProcessor.error(processor))
+        return EXIT_PROTOCOL
+    }
+    EXIT_OK
+}
+
+priv fn run_program() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let raw = std.os.args()
+    if raw.len() > 0 && raw[0] == "--demo" {
+        if raw.len() != 1 {
+            std.sys.Stdio.eprintln("freemix-plugin-host: --demo takes no arguments")
+            return EXIT_USAGE
+        }
+        return run_demo_command()?
+    }
+    if raw.len() > 0 && raw[0] == "--once" {
+        if raw.len() < 2 {
+            std.sys.Stdio.eprintln("freemix-plugin-host: --once requires a plugin command line")
+            return EXIT_USAGE
+        }
+        let words: Vec<str> = Vec.new()
+        let index: u64 = 1
+        while index < raw.len() {
+            words.push(raw[index].clone())
+            index += 1
+        }
+        let line = std.text.join(words, " ")
+        return run_once_command(line)?
+    }
+    let parse_error: Option<freemix.plugins.HostArgsError> = .None
+    let action_opt: Option<freemix.plugins.HostAction> = try {
+        .Some(freemix.plugins.parse_host_args(raw.clone())?)
+    } catch {
+        error => {
+            parse_error = .Some(error)
+            .None
+        }
+    }
+    match parse_error {
+        .Some(error) => {
+            std.sys.Stdio.eprintln("freemix-plugin-host: ${host_args_error_message(error)}")
+            return EXIT_USAGE
+        }
+        .None => {}
+    }
+    let action = match action_opt {
+        .Some(value) => value,
+        .None => return EXIT_USAGE,
+    }
+    match action {
+        .Help => {
+            write_all_text("${HELP_TEXT}\n")?
+            EXIT_OK
+        }
+        .Version => {
+            write_line("freemix-plugin-host ${PLUGIN_HOST_VERSION}")?
+            EXIT_OK
+        }
+        .Run(config) => run_stdin_loop(config)?,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    try {
+        run_program()?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("freemix-plugin-host: standard stream I/O failed")
+            EXIT_IO
+        },
+    }
+}

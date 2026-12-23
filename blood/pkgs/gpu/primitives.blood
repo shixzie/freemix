@@ -1,0 +1,236 @@
+/// Thin FreeMix wrappers over the external `gpu` package's pure Blood primitives:
+/// exact-fence generational leases, per-frame upload rings, and byte-budgeted LRU index.
+namespace freemix.gpu
+
+@derive(Copy, Eq, Show)
+pub struct GpuLeaseToken {
+    priv inner: gpu.ResourceId
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuLeaseFence {
+    priv inner: gpu.Fence
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuLeaseError {
+    StaleResource,
+    Capacity,
+}
+
+pub struct GpuLeaseTracker {
+    priv inner: gpu.LeaseTracker
+}
+
+pub fn GpuLeaseTracker.new(epoch: u64, resources: u64, flights: u64, uses: u64) -> GpuLeaseTracker {
+    GpuLeaseTracker { inner: gpu.LeaseTracker.new(epoch, resources, flights, uses) }
+}
+
+pub fn GpuLeaseTracker.epoch(t: GpuLeaseTracker) -> u64 {
+    gpu.LeaseTracker.epoch(t.inner)
+}
+
+pub fn GpuLeaseTracker.bind(
+    mut t: GpuLeaseTracker,
+    slot: u32,
+    device_generation: u64,
+) -> Option<GpuLeaseToken> {
+    match gpu.LeaseTracker.bind(mut t.inner, slot, device_generation) {
+        .Some(id) => .Some(GpuLeaseToken { inner: id }),
+        .None => .None,
+    }
+}
+
+pub fn GpuLeaseTracker.is_live(t: GpuLeaseTracker, token: GpuLeaseToken) -> bool {
+    gpu.LeaseTracker.is_live(t.inner, token.inner)
+}
+
+pub fn GpuLeaseTracker.retire(mut t: GpuLeaseTracker, token: GpuLeaseToken) -> bool {
+    gpu.LeaseTracker.retire(mut t.inner, token.inner)
+}
+
+pub fn GpuLeaseTracker.retire_device(mut t: GpuLeaseTracker, device_generation: u64) -> u64 {
+    gpu.LeaseTracker.retire_device(mut t.inner, device_generation)
+}
+
+pub fn GpuLeaseTracker.reclaim(mut t: GpuLeaseTracker) -> Option<GpuLeaseToken> {
+    match gpu.LeaseTracker.reclaim(mut t.inner) {
+        .Some(id) => .Some(GpuLeaseToken { inner: id }),
+        .None => .None,
+    }
+}
+
+pub fn GpuLeaseTracker.submit(
+    mut t: GpuLeaseTracker,
+    device_generation: u64,
+    used: Vec<GpuLeaseToken>,
+) -> GpuLeaseFence fails { GpuLeaseError } {
+    let ids: Vec<gpu.ResourceId> = []
+    for token in used {
+        ids.push(token.inner)
+    }
+    let result: Result<gpu.Fence, gpu.LeaseError> = try {
+        .Ok(gpu.LeaseTracker.submit(mut t.inner, device_generation, ids)?)
+    } catch {
+        e => .Err(e)
+    }
+    match result {
+        .Ok(fence) => GpuLeaseFence { inner: fence },
+        .Err(error) => match error {
+            .StaleResource => fail GpuLeaseError.StaleResource,
+            .Capacity => fail GpuLeaseError.Capacity,
+        },
+    }
+}
+
+pub fn GpuLeaseTracker.complete(mut t: GpuLeaseTracker, fence: GpuLeaseFence) -> bool {
+    gpu.LeaseTracker.complete(mut t.inner, fence.inner)
+}
+
+pub fn GpuLeaseTracker.in_flight(t: GpuLeaseTracker) -> u64 {
+    gpu.LeaseTracker.in_flight(t.inner)
+}
+
+pub fn GpuLeaseTracker.live_count(t: GpuLeaseTracker) -> u64 {
+    gpu.LeaseTracker.live_count(t.inner)
+}
+
+pub fn GpuLeaseTracker.retired_count(t: GpuLeaseTracker) -> u64 {
+    gpu.LeaseTracker.retired_count(t.inner)
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuUploadSpan {
+    pub slot: u32,
+    pub offset: u64,
+    pub size: u64,
+}
+
+/// N-slot per-frame upload ring backed by `gpu.FrameRing`.
+pub struct GpuUploadRing {
+    priv inner: gpu.FrameRing
+}
+
+pub fn GpuUploadRing.new(slot_count: u32, initial_cap: u64) -> Option<GpuUploadRing> {
+    match gpu.FrameRing.new(slot_count, initial_cap) {
+        .Some(inner) => .Some(GpuUploadRing { inner }),
+        .None => .None,
+    }
+}
+
+pub fn GpuUploadRing.slot_count(r: GpuUploadRing) -> u32 {
+    gpu.FrameRing.slot_count(r.inner)
+}
+
+pub fn GpuUploadRing.active_slot(r: GpuUploadRing) -> u32 {
+    gpu.FrameRing.active_slot(r.inner)
+}
+
+pub fn GpuUploadRing.slot_cap(r: GpuUploadRing, slot: u32) -> u64 {
+    gpu.FrameRing.slot_cap(r.inner, slot)
+}
+
+pub fn GpuUploadRing.used(r: GpuUploadRing) -> u64 {
+    gpu.FrameRing.used(r.inner)
+}
+
+pub fn GpuUploadRing.remaining(r: GpuUploadRing) -> u64 {
+    gpu.FrameRing.remaining(r.inner)
+}
+
+pub fn GpuUploadRing.is_active_busy(r: GpuUploadRing) -> bool {
+    gpu.FrameRing.is_active_busy(r.inner)
+}
+
+pub fn GpuUploadRing.active_fence(r: GpuUploadRing) -> Option<GpuLeaseFence> {
+    match gpu.FrameRing.active_fence(r.inner) {
+        .Some(fence) => .Some(GpuLeaseFence { inner: fence }),
+        .None => .None,
+    }
+}
+
+pub fn GpuUploadRing.alloc(mut r: GpuUploadRing, size: u64, align: u64) -> Option<GpuUploadSpan> {
+    match gpu.FrameRing.alloc(mut r.inner, size, align) {
+        .Some(slice) => .Some(GpuUploadSpan { slot: slice.slot, offset: slice.offset, size: slice.size }),
+        .None => .None,
+    }
+}
+
+pub fn GpuUploadRing.grow_active(
+    mut r: GpuUploadRing,
+    needed: u64,
+    initial: u64,
+    limit: u64,
+) -> Option<u64> {
+    gpu.FrameRing.grow_active(mut r.inner, needed, initial, limit)
+}
+
+pub fn GpuUploadRing.finish_frame(mut r: GpuUploadRing, fence: GpuLeaseFence) -> bool {
+    gpu.FrameRing.finish_frame(mut r.inner, fence.inner)
+}
+
+pub fn GpuUploadRing.complete(mut r: GpuUploadRing, fence: GpuLeaseFence) -> bool {
+    gpu.FrameRing.complete(mut r.inner, fence.inner)
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct GpuDigest {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+/// Bounded LRU slot index backed by `gpu.LruIndex`.
+pub struct GpuCacheLru {
+    priv inner: gpu.LruIndex
+}
+
+pub fn GpuCacheLru.new(entry_cap: u32, byte_budget: u64) -> GpuCacheLru {
+    GpuCacheLru { inner: gpu.LruIndex.new(entry_cap, byte_budget) }
+}
+
+pub fn GpuCacheLru.len(c: GpuCacheLru) -> u32 {
+    gpu.LruIndex.len(c.inner)
+}
+
+pub fn GpuCacheLru.capacity(c: GpuCacheLru) -> u32 {
+    gpu.LruIndex.capacity(c.inner)
+}
+
+pub fn GpuCacheLru.used_bytes(c: GpuCacheLru) -> u64 {
+    gpu.LruIndex.used_bytes(c.inner)
+}
+
+pub fn GpuCacheLru.byte_budget(c: GpuCacheLru) -> u64 {
+    gpu.LruIndex.byte_budget(c.inner)
+}
+
+priv fn gpu_cache_key(d: GpuDigest) -> gpu.CacheKey {
+    gpu.CacheKey { lo: d.lo, hi: d.hi }
+}
+
+pub fn GpuCacheLru.peek(c: GpuCacheLru, key: GpuDigest) -> Option<u32> {
+    gpu.LruIndex.peek(c.inner, gpu_cache_key(key))
+}
+
+pub fn GpuCacheLru.touch(mut c: GpuCacheLru, key: GpuDigest) -> Option<u32> {
+    gpu.LruIndex.touch(mut c.inner, gpu_cache_key(key))
+}
+
+pub fn GpuCacheLru.next_evict(c: GpuCacheLru, needed_bytes: u64) -> Option<u32> {
+    gpu.LruIndex.next_evict(c.inner, needed_bytes)
+}
+
+pub fn GpuCacheLru.remove(mut c: GpuCacheLru, slot: u32) -> Option<GpuDigest> {
+    match gpu.LruIndex.remove(mut c.inner, slot) {
+        .Some(key) => .Some(GpuDigest { lo: key.lo, hi: key.hi }),
+        .None => .None,
+    }
+}
+
+pub fn GpuCacheLru.insert(mut c: GpuCacheLru, key: GpuDigest, bytes: u64) -> Option<u32> {
+    gpu.LruIndex.insert(mut c.inner, gpu_cache_key(key), bytes)
+}
+
+pub fn GpuCacheLru.clear(mut c: GpuCacheLru) {
+    gpu.LruIndex.clear(mut c.inner)
+}

@@ -1,0 +1,271 @@
+namespace freemixd_main
+
+priv fn opt_serve(items: Vec<str>) -> DaemonRuntimeOptions fails { freemix.daemon_arguments.ArgError } {
+    let command = resolve_options(items)?
+    match command {
+        .Serve { options } => options,
+        _ => fail freemix.daemon_arguments.ArgError { message: "expected serve command".clone() },
+    }
+}
+
+priv fn opt_error(items: Vec<str>) -> str {
+    try {
+        let _ = resolve_options(items)?
+        "".clone()
+    } catch {
+        error => error.message.clone(),
+    }
+}
+
+priv fn opt_strings(parts: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for part in parts {
+        out.push(part.clone())
+    }
+    out
+}
+
+test "options: serve resolves default loopback listener and deterministic tokens" {
+    let opts = opt_serve(opt_strings(["serve", "show.freemix", "--port", "8123"]))?
+    assert opts.bundle == "show.freemix"
+    assert opts.port == 8123u16
+    assert opts.bind_addr == http.LOOPBACK
+    assert opts.listen_text == "127.0.0.1:8123"
+    assert opts.token == DEFAULT_OPERATOR_TOKEN
+    assert opts.viewer_token == DEFAULT_VIEWER_TOKEN
+    assert opts.sim_mode
+    assert !opts.headless && !opts.once
+    assert opts.stop_after_ms == 0u64
+    assert std.text.contains(describe_runtime_options(opts), "port=8123")
+}
+
+test "options: sim bind tokens and diagnostic stop flags resolve" {
+    let opts = opt_serve(opt_strings([
+        "serve",
+        "show.freemix",
+        "--port",
+        "8123",
+        "--bind",
+        "0.0.0.0",
+        "--sim",
+        "--headless",
+        "--token",
+        "ops-secret",
+        "--viewer-token=ro-secret",
+        "--diagnostic-stop-after",
+        "250ms",
+    ]))?
+    assert opts.bind_addr == 0u32
+    assert opts.listen_text == "0.0.0.0:8123"
+    assert opts.port == 8123u16
+    assert opts.token == "ops-secret"
+    assert opts.viewer_token == "ro-secret"
+    assert opts.sim_mode && opts.headless
+    assert !opts.once
+    assert opts.stop_after_ms == 250u64
+}
+
+test "options: once and diagnostic durations map to bounded graceful shutdown" {
+    let once = opt_serve(opt_strings(["serve", "show.freemix", "--port", "8124", "--once"]))?
+    assert once.once
+    assert once.stop_after_ms == ONCE_SERVE_MS
+    let seconds = opt_serve(opt_strings([
+        "serve",
+        "show.freemix",
+        "--port",
+        "8124",
+        "--diagnostic-stop-after",
+        "2s",
+    ]))?
+    assert seconds.stop_after_ms == 2_000u64
+    let minute = opt_serve(opt_strings([
+        "serve",
+        "show.freemix",
+        "--port=8124",
+        "--diagnostic-stop-after=1m",
+    ]))?
+    assert minute.stop_after_ms == 60_000u64
+    assert minute.port == 8124u16
+}
+
+test "options: web-listen supplies the HTTP listener when no --port is given" {
+    let opts = opt_serve(opt_strings([
+        "serve",
+        "show.freemix",
+        "--web-listen",
+        "127.0.0.1:8099",
+    ]))?
+    assert opts.port == 8099u16
+    assert opts.listen_text == "127.0.0.1:8099"
+    let both = opt_error(opt_strings([
+        "serve",
+        "show.freemix",
+        "--port",
+        "8098",
+        "--web-listen",
+        "127.0.0.1:8099",
+    ]))
+    assert std.text.contains(both, "choose one HTTP listener")
+    let gateway = opt_error(opt_strings([
+        "serve",
+        "show.freemix",
+        "--web-listen",
+        "127.0.0.1:8099",
+        "--no-web-mdns",
+    ]))
+    assert std.text.contains(gateway, "web gateway options")
+}
+
+test "options: help and version resolve without a serve command" {
+    let help = resolve_options(opt_strings(["help"]))?
+    assert help == DaemonCliCommand.Help
+    let flag_help = resolve_options(opt_strings(["--help"]))?
+    assert flag_help == DaemonCliCommand.Help
+    let version = resolve_options(opt_strings(["version"]))?
+    assert version == DaemonCliCommand.Version
+    let flag_version = resolve_options(opt_strings(["--version"]))?
+    assert flag_version == DaemonCliCommand.Version
+    assert std.text.contains(daemon_help_text(), "--token TOKEN")
+    assert std.text.contains(daemon_help_text(), "--viewer-token TOKEN")
+}
+
+test "options: missing bundle and missing command are refused" {
+    assert opt_error(opt_strings(["serve"])) == "missing project path"
+    assert opt_error(opt_strings([])) == "a command is required"
+    assert std.text.contains(opt_error(opt_strings(["serve", "show", "--port", "8123"])), ".freemix directory bundle")
+}
+
+test "options: zero or invalid listener ports are refused" {
+    let zero = opt_error(opt_strings(["serve", "show.freemix", "--port", "0"]))
+    assert std.text.contains(zero, "port must be nonzero")
+    let missing = opt_error(opt_strings(["serve", "show.freemix"]))
+    assert std.text.contains(missing, "port must be nonzero")
+    let invalid = opt_error(opt_strings(["serve", "show.freemix", "--port", "70000"]))
+    assert std.text.contains(invalid, "invalid value for --port")
+    let garbage = opt_error(opt_strings(["serve", "show.freemix", "--port", "http"]))
+    assert std.text.contains(garbage, "invalid value for --port")
+}
+
+test "options: native media is refused honestly and unsupported listeners are reported" {
+    let native = opt_error(opt_strings([
+        "serve",
+        "show.freemix",
+        "--port",
+        "8123",
+        "--native-media",
+    ]))
+    assert native == "native media requires native providers not enabled in this pure-Blood build"
+    let sim_conflict = opt_error(opt_strings([
+        "serve",
+        "show.freemix",
+        "--port",
+        "8123",
+        "--native-media",
+        "--sim",
+    ]))
+    assert std.text.contains(sim_conflict, "--sim cannot be combined with --native-media")
+    let vmix = opt_error(opt_strings([
+        "serve",
+        "show.freemix",
+        "--port",
+        "8123",
+        "--vmix-port",
+        "9990",
+    ]))
+    assert std.text.contains(vmix, "vMix HTTP compatibility")
+    let status = opt_error(opt_strings([
+        "serve",
+        "show.freemix",
+        "--port",
+        "8123",
+        "--status-listen",
+        "127.0.0.1:9991",
+    ]))
+    assert std.text.contains(status, "--status-listen")
+}
+
+test "options: token flags validate duplicates differences and grammar" {
+    let duplicate = opt_error(opt_strings([
+        "serve",
+        "show.freemix",
+        "--port",
+        "8123",
+        "--token",
+        "one",
+        "--token",
+        "two",
+    ]))
+    assert std.text.contains(duplicate, "duplicate option `--token`")
+    let equal = opt_error(opt_strings([
+        "serve",
+        "show.freemix",
+        "--port",
+        "8123",
+        "--token",
+        "same-token",
+        "--viewer-token",
+        "same-token",
+    ]))
+    assert std.text.contains(equal, "must differ")
+    let blank = opt_error(opt_strings([
+        "serve",
+        "show.freemix",
+        "--port",
+        "8123",
+        "--token",
+        "has space",
+    ]))
+    assert std.text.contains(blank, "visible ASCII")
+    let missing = opt_error(opt_strings([
+        "serve",
+        "show.freemix",
+        "--port",
+        "8123",
+        "--token",
+    ]))
+    assert std.text.contains(missing, "missing value for --token")
+    assert valid_bearer_token("dev-token") && !valid_bearer_token("") && !valid_bearer_token("a\tb")
+}
+
+test "runtime: auth bindings map operator and viewer tokens to caller roles" {
+    let opts = opt_serve(opt_strings([
+        "serve",
+        "show.freemix",
+        "--port",
+        "8123",
+        "--token",
+        "ops",
+        "--viewer-token",
+        "ro",
+    ]))?
+    let bindings = auth_bindings(opts)
+    assert bindings.len() == 2u64
+    assert bindings[0].token == "ops"
+    assert bindings[0].caller.role == freemix.protocol.Role.Operator
+    assert bindings[0].caller.principal_id == OPERATOR_PRINCIPAL_ID
+    assert bindings[1].token == "ro"
+    assert bindings[1].caller.role == freemix.protocol.Role.Viewer
+    assert bindings[1].caller.principal_id == VIEWER_PRINCIPAL_ID
+}
+
+test "runtime: serve options and bounded tick stop helper" {
+    let opts = opt_serve(opt_strings([
+        "serve",
+        "show.freemix",
+        "--port",
+        "8123",
+        "--bind",
+        "127.0.0.1",
+    ]))?
+    let serve_options = serve_options_for(opts)
+    assert serve_options.addr == http.LOOPBACK
+    assert serve_options.drain_ms == DEFAULT_DRAIN_MS
+    match serve_options.tick_ms {
+        .Some(value) => assert value == DEFAULT_TICK_MS,
+        .None => assert false,
+    }
+    assert !tick_should_stop(10_000u64, 0u64)
+    assert !tick_should_stop(99u64, 100u64)
+    assert tick_should_stop(100u64, 100u64)
+    assert tick_should_stop(101u64, 100u64)
+}

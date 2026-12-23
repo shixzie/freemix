@@ -1,0 +1,277 @@
+namespace freemix.persistence
+
+/// One remembered project bundle (`recent.rs::RecentProject`).
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RecentProject {
+    pub path: str
+    pub name: str
+    pub opened_at_unix_ms: u64
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RecentDocument {
+    contract: str = ""
+    entries: Vec<RecentProject> = []
+}
+
+/// Most-recently-opened bundles, newest first, bounded to `capacity`.
+@derive(Eq, Show)
+pub struct RecentProjects {
+    pub capacity: u64
+    pub entries: Vec<RecentProject>
+}
+
+@derive(Eq, Show)
+pub struct RecentStatus {
+    pub project: RecentProject
+    pub status: BundleAvailability
+}
+
+@derive(Eq, Show)
+pub struct RecentPrune {
+    pub kept: RecentProjects
+    pub removed: Vec<RecentProject>
+}
+
+pub fn is_absolute_project_path(path: str) -> bool {
+    if path.starts_with("/") || path.starts_with("\\\\") {
+        return true
+    }
+    // Windows drive prefix `X:/` or `X:\`.
+    if path.len() >= 3 && path.byte(1) == ':' && (path.byte(2) == '/' || path.byte(2) == '\\') {
+        let b = path.byte(0)
+        return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+    }
+    false
+}
+
+pub fn new_recent_projects(capacity: u64) -> RecentProjects fails { PersistenceError } {
+    if capacity < 1 || capacity > MAX_RECENT_PROJECTS {
+        fail PersistenceError.RecentCapacity { requested: capacity, maximum: MAX_RECENT_PROJECTS }
+    }
+    RecentProjects { capacity, entries: Vec.new() }
+}
+
+pub fn bound_recent_name(name: str) -> str {
+    if name.len() <= MAX_RECENT_NAME_BYTES {
+        return name.clone()
+    }
+    let out = std.text.Builder.new()
+    let used: u64 = 0
+    for c in name.chars() {
+        let ch = std.text.from_scalar(c)
+        if used + ch.len() > MAX_RECENT_NAME_BYTES {
+            break
+        }
+        out.push_str(ch)
+        used += ch.len()
+    }
+    out.to_str()
+}
+
+/// Records that the bundle at `path` was opened. An existing entry for the
+/// same path moves to the front instead of duplicating; the tail is evicted
+/// beyond capacity. `path` must be absolute and normalized.
+pub fn record_recent(list: RecentProjects, path: str, name: str, opened_at_unix_ms: u64) -> RecentProjects fails { PersistenceError } {
+    if !is_absolute_project_path(path) {
+        fail PersistenceError.InvalidRecentDocument { detail: "recent path must be absolute" }
+    }
+    let kept: Vec<RecentProject> = Vec.new()
+    kept.push(RecentProject { path: path.clone(), name: bound_recent_name(name), opened_at_unix_ms })
+    for entry in list.entries {
+        if entry.path != path && kept.len() < list.capacity {
+            kept.push(entry.clone())
+        }
+    }
+    RecentProjects { capacity: list.capacity, entries: kept }
+}
+
+/// Removes the entry for `path`. Returns whether anything was removed.
+pub fn remove_recent(list: RecentProjects, path: str) -> RecentProjects {
+    let kept: Vec<RecentProject> = Vec.new()
+    for entry in list.entries {
+        if entry.path != path {
+            kept.push(entry.clone())
+        }
+    }
+    RecentProjects { capacity: list.capacity, entries: kept }
+}
+
+pub fn recent_statuses(list: RecentProjects) -> Vec<RecentStatus> needs { std.sys.Fs } {
+    let out: Vec<RecentStatus> = Vec.new()
+    for entry in list.entries {
+        let status = bundle_availability(entry.path.clone())
+        out.push(RecentStatus { project: entry.clone(), status })
+    }
+    out
+}
+
+/// Removes entries whose bundle is Missing or NotABundle.
+pub fn prune_unavailable(list: RecentProjects) -> RecentPrune needs { std.sys.Fs } {
+    let kept: Vec<RecentProject> = Vec.new()
+    let removed: Vec<RecentProject> = Vec.new()
+    for entry in list.entries {
+        if bundle_availability(entry.path.clone()) is BundleAvailability.Available {
+            kept.push(entry.clone())
+        } else {
+            removed.push(entry.clone())
+        }
+    }
+    RecentPrune {
+        kept: RecentProjects { capacity: list.capacity, entries: kept },
+        removed,
+    }
+}
+
+pub fn encode_recent_projects(list: RecentProjects) -> str fails { PersistenceError } {
+    if list.capacity < 1 || list.capacity > MAX_RECENT_PROJECTS {
+        fail PersistenceError.RecentCapacity { requested: list.capacity, maximum: MAX_RECENT_PROJECTS }
+    }
+    if list.entries.len() > list.capacity || list.entries.len() > MAX_RECENT_PROJECTS {
+        fail PersistenceError.InvalidRecentDocument { detail: "too many recent entries" }
+    }
+    for i in 0..list.entries.len() {
+        let entry = list.entries[i]
+        if !is_absolute_project_path(entry.path) {
+            fail PersistenceError.InvalidRecentDocument { detail: "entry path must be absolute" }
+        }
+        if entry.name.len() > MAX_RECENT_NAME_BYTES {
+            fail PersistenceError.InvalidRecentDocument { detail: "entry name is too long" }
+        }
+        for j in 0..i {
+            if list.entries[j].path == entry.path {
+                fail PersistenceError.RecentDuplicate { path: entry.path.clone() }
+            }
+        }
+    }
+    let doc = RecentDocument { contract: RECENT_PROJECTS_CONTRACT, entries: list.entries.clone() }
+    let text = "${std.json.encode(doc)}\n"
+    if text.len() > MAX_RECENT_PROJECTS_BYTES {
+        fail PersistenceError.RecentTooLarge { bytes: text.len(), maximum: MAX_RECENT_PROJECTS_BYTES }
+    }
+    text
+}
+
+pub fn decode_recent_projects(source: str, capacity: u64) -> RecentProjects fails { PersistenceError } {
+    if capacity < 1 || capacity > MAX_RECENT_PROJECTS {
+        fail PersistenceError.RecentCapacity { requested: capacity, maximum: MAX_RECENT_PROJECTS }
+    }
+    if source.len() > MAX_RECENT_PROJECTS_BYTES {
+        fail PersistenceError.RecentTooLarge { bytes: source.len(), maximum: MAX_RECENT_PROJECTS_BYTES }
+    }
+    let doc = try {
+        std.json.decode<RecentDocument>(source)?
+    } catch {
+        e => fail PersistenceError.InvalidRecentDocument { detail: std.text.show(e) }
+    }
+    if doc.contract != RECENT_PROJECTS_CONTRACT {
+        fail PersistenceError.RecentContract { found: doc.contract }
+    }
+    if doc.entries.len() > MAX_RECENT_PROJECTS {
+        fail PersistenceError.InvalidRecentDocument { detail: "too many recent entries" }
+    }
+    for i in 0..doc.entries.len() {
+        let entry = doc.entries[i]
+        if !is_absolute_project_path(entry.path) {
+            fail PersistenceError.InvalidRecentDocument { detail: "entry path must be absolute" }
+        }
+        if entry.name.len() > MAX_RECENT_NAME_BYTES {
+            fail PersistenceError.InvalidRecentDocument { detail: "entry name is too long" }
+        }
+        for j in 0..i {
+            if doc.entries[j].path == entry.path {
+                fail PersistenceError.RecentDuplicate { path: entry.path.clone() }
+            }
+        }
+    }
+    let entries: Vec<RecentProject> = Vec.new()
+    for i in 0..doc.entries.len() {
+        if entries.len() >= capacity {
+            break
+        }
+        entries.push(doc.entries[i].clone())
+    }
+    RecentProjects { capacity, entries }
+}
+
+/// Path of the sibling lock file used by the recent-projects document.
+pub fn recent_lock_path(path: str) -> str {
+    let parent = path_parent(path)
+    let name = path_leaf(path)
+    join_path(parent, ".${name}.lock")
+}
+
+/// Loads a recent-projects document; a missing file yields an empty list.
+pub fn load_recent_projects(path: str, capacity: u64) -> RecentProjects needs { std.sys.Fs } fails { PersistenceError } {
+    let list = new_recent_projects(capacity)?
+    if !path_exists(path)? {
+        return list
+    }
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        e => fail fs_io_error(path, e)
+    }
+    if st.kind is std.sys.FileKind.File && st.len > MAX_RECENT_PROJECTS_BYTES {
+        fail PersistenceError.RecentTooLarge { bytes: st.len, maximum: MAX_RECENT_PROJECTS_BYTES }
+    }
+    let text = try {
+        read_text_bounded(path, MAX_RECENT_PROJECTS_BYTES, "recent-projects document")?
+    } catch {
+        e => match e {
+            PersistenceError.TooLarge { bytes, .. } => fail PersistenceError.RecentTooLarge { bytes, maximum: MAX_RECENT_PROJECTS_BYTES },
+            _ => fail e,
+        }
+    }
+    decode_recent_projects(text, capacity)?
+}
+
+/// Atomically replaces the recent-projects document at `path`.
+pub fn save_recent_projects(path: str, list: RecentProjects) needs { std.sys.Fs } fails { PersistenceError } {
+    let text = encode_recent_projects(list)?
+    let parent = path_parent(path)
+    if parent != "." {
+        ensure_dir(parent)?
+    }
+    write_text_atomic(path, text)?
+}
+
+/// Resolves the bundle path (failing if it is not an available bundle),
+/// records it in the document and persists. Deduplication uses the resolved
+/// path, so opening the same bundle via a relative or symlinked alias moves
+/// its one entry to the front.
+pub fn record_recent_project_file(
+    file_path: str,
+    capacity: u64,
+    bundle_path: str,
+    name: str,
+    opened_at_unix_ms: u64,
+) -> RecentProjects needs { std.sys.Fs } fails { PersistenceError } {
+    match bundle_availability(bundle_path) {
+        BundleAvailability.Available => {}
+        BundleAvailability.Missing => fail PersistenceError.NotFound { path: bundle_path.clone() },
+        BundleAvailability.NotABundle => fail PersistenceError.NotABundle { path: bundle_path.clone() },
+    }
+    let resolved = try {
+        std.sys.Fs.resolve(bundle_path)?
+    } catch {
+        e => fail fs_io_error(bundle_path, e)
+    }
+    let list = load_recent_projects(file_path, capacity)?
+    let updated = record_recent(list, resolved, name, opened_at_unix_ms)?
+    save_recent_projects(file_path, updated.clone())?
+    updated
+}
+
+/// Loads the list, removes unavailable bundles, and saves the pruned list
+/// when anything changed.
+pub fn load_recent_projects_pruned(file_path: str, capacity: u64) -> RecentProjects needs { std.sys.Fs } fails { PersistenceError } {
+    let list = load_recent_projects(file_path, capacity)?
+    let pruned = prune_unavailable(list.clone())
+    if pruned.removed.len() > 0 {
+        save_recent_projects(file_path, pruned.kept.clone())?
+    }
+    pruned.kept
+}

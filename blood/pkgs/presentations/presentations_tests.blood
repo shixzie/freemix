@@ -1,0 +1,707 @@
+namespace freemix.presentations
+
+// ---------------------------------------------------------------- helpers
+
+priv fn make_deck(slides: Vec<Slide>, looping: bool) -> Document {
+    let decks: Vec<Deck> = []
+    decks.push(Deck {
+        id: DeckId.one(),
+        title: "Deck",
+        slides: slides.clone(),
+        looping,
+        dimensions: SlideDimensions.widescreen(),
+        theme: "default",
+    })
+    return Document { id: DocumentId.one(), title: "Doc", decks }
+}
+
+priv fn simple_doc(count: u64) -> Document {
+    let slides: Vec<Slide> = []
+    for i in 0..count {
+        slides.push(Slide.titled(SlideId { value: i + 1 }, "Slide ${i + 1}", "Body ${i + 1}"))
+    }
+    return make_deck(slides, false)
+}
+
+priv fn validates(d: Document) -> bool {
+    let ok = try { Document.validate(d)?; true } catch { _ => false }
+    return ok
+}
+
+// ---------------------------------------------------------------- model
+
+test "document model validates structural invariants" {
+    let slides: Vec<Slide> = []
+    let first = Slide.titled(SlideId.one(), "Intro", "hello")
+    first.links.push(SlideLink {
+        label: "go",
+        target: .Slide { slide: SlideId { value: 2 } },
+        available_after_build: 0,
+    })
+    slides.push(first)
+    let second = Slide.titled(SlideId { value: 2 }, "Second", "world")
+    second.background = .Some(.ThemeToken { token: "accent" })
+    second.media = .Some(MediaPlaceholder { kind: .Image, media_type: "image/png", alternative_text: "diagram" })
+    second.blocks.push(TextBlock.bullet_list(.Body, "", [Bullet { text: "point", level: 1 }]))
+    slides.push(second)
+    let doc = make_deck(slides.clone(), true)
+    assert validates(doc.clone())
+
+    let empty_doc = Document { id: DocumentId.one(), title: "Empty", decks: [] }
+    let no_decks = try { Document.validate(empty_doc)?; false } catch { ModelError.NoDecks => true, _ => false }
+    assert no_decks
+
+    let duplicate_slides: Vec<Slide> = []
+    duplicate_slides.push(Slide.blank(SlideId.one()))
+    duplicate_slides.push(Slide.blank(SlideId.one()))
+    let dup = try { Document.validate(make_deck(duplicate_slides, false))?; false } catch {
+        ModelError.DuplicateSlideId { .. } => true,
+        _ => false,
+    }
+    assert dup
+
+    let empty_deck_doc = make_deck([], false)
+    let empty_deck = try { Document.validate(empty_deck_doc)?; false } catch { ModelError.EmptyDeck { .. } => true, _ => false }
+    assert empty_deck
+
+    let zero_slide = Slide.titled(SlideId.one(), "Zero", "x")
+    zero_slide.auto_advance_ms = .Some(0)
+    let zero_ok = try { Document.validate(make_deck([zero_slide], false))?; false } catch {
+        ModelError.ZeroAutoAdvance { .. } => true,
+        _ => false,
+    }
+    assert zero_ok
+
+    let bad_link_slide = Slide.titled(SlideId.one(), "Link", "x")
+    bad_link_slide.links.push(SlideLink {
+        label: "broken",
+        target: .Uri { uri: "https://example.invalid" },
+        available_after_build: 3,
+    })
+    let bad_link = try { Document.validate(make_deck([bad_link_slide], false))?; false } catch {
+        ModelError.InvalidLinkBuild { .. } => true,
+        _ => false,
+    }
+    assert bad_link
+
+    let missing_target = Slide.titled(SlideId.one(), "Missing", "x")
+    missing_target.links.push(SlideLink {
+        label: "missing",
+        target: .Slide { slide: SlideId { value: 99 } },
+        available_after_build: 0,
+    })
+    let missing = try { Document.validate(make_deck([missing_target], false))?; false } catch {
+        ModelError.MissingLinkedSlide { .. } => true,
+        _ => false,
+    }
+    assert missing
+
+    let bad_slide = Slide.titled(SlideId.one(), "Dims", "x")
+    let bad_decks: Vec<Deck> = []
+    bad_decks.push(Deck {
+        id: DeckId.one(),
+        title: "Bad",
+        slides: [bad_slide],
+        looping: false,
+        dimensions: SlideDimensions { width_emu: 0, height_emu: 100 },
+        theme: "default",
+    })
+    let bad_dims = try { Document.validate(Document { id: DocumentId.one(), title: "Bad", decks: bad_decks })?; false } catch {
+        ModelError.InvalidDimensions { .. } => true,
+        _ => false,
+    }
+    assert bad_dims
+}
+
+test "slide geometry, text bounding, and paged navigation clamps" {
+    let wide = SlideDimensions.widescreen()
+    assert SlideDimensions.aspect_milli(wide) == 1777
+    assert SlideDimensions.aspect_milli(SlideDimensions.standard_4_3()) == 1333
+    let dims_bad: Result<SlideDimensions, ModelError> = try SlideDimensions.new(0, 10)
+    assert dims_bad.is_err()
+    let dims_ok: Result<SlideDimensions, ModelError> = try SlideDimensions.new(10, 20)
+    assert dims_ok.is_ok()
+
+    assert bounded_paged_text("a\u{7}b\nc", 10, true) == "ab\nc"
+    assert bounded_paged_text("a\nb", 10, false) == "ab"
+    assert bounded_paged_text("ñññ", 3, false) == "ñ"
+    assert trim_end("notes   \n") == "notes"
+
+    assert PagedNavigation.Next.target(0, 3) == 1
+    assert PagedNavigation.Next.target(2, 3) == 2
+    assert PagedNavigation.Previous.target(0, 3) == 0
+    assert PagedNavigation.Previous.target(7, 3) == 1
+    assert PagedNavigation.Last.target(0, 3) == 2
+    assert PagedNavigation.Goto { page: 9 }.target(0, 3) == 2
+    assert PagedNavigation.Next.target(7, 0) == 0
+    assert PagedNavigation.from_token("goto", .Some(4)) == .Some(.Goto { page: 4 })
+    assert PagedNavigation.from_token("goto", .None) is .None
+    assert PagedNavigation.token(.Last) == "last"
+    assert clamp_slide_index(9, 3) == 2
+    assert clamp_slide_index(0, 0) == 0
+}
+
+// ---------------------------------------------------------------- navigation
+
+test "navigation follows builds slides looping and sections" {
+    let slides: Vec<Slide> = []
+    let s1 = Slide.titled(SlideId { value: 1 }, "Intro", "one")
+    s1.build_steps.push(BuildStep { description: "a" })
+    s1.build_steps.push(BuildStep { description: "b" })
+    s1.section = .Some("opening")
+    slides.push(s1)
+    let s2 = Slide.titled(SlideId { value: 2 }, "Middle", "two")
+    s2.section = .Some("main")
+    s2.auto_advance_ms = .Some(100)
+    s2.links.push(SlideLink {
+        label: "later",
+        target: .Uri { uri: "https://example.invalid" },
+        available_after_build: 0,
+    })
+    slides.push(s2)
+    let s3 = Slide.titled(SlideId { value: 3 }, "End", "three")
+    s3.section = .Some("end")
+    slides.push(s3)
+    let doc = make_deck(slides, false)
+    let nav = PresentationNavigator.new(doc.clone(), DeckId.one())?
+
+    assert nav.current_slide().title == "Intro"
+    assert nav.next() == .BuildAdvanced { slide: SlideId { value: 1 }, revealed: 1 }
+    assert nav.visible_build_steps().len() == 1
+    assert nav.next() == .BuildAdvanced { slide: SlideId { value: 1 }, revealed: 2 }
+    assert nav.visible_links().len() == 0
+    assert nav.next() == .SlideChanged { slide: SlideId { value: 2 } }
+    assert nav.next() == .SlideChanged { slide: SlideId { value: 3 } }
+    assert nav.next() == .Ended
+    assert nav.is_ended()
+    assert nav.previous() == .EndLeft { slide: SlideId { value: 3 } }
+    assert nav.previous() == .SlideChanged { slide: SlideId { value: 2 } }
+    assert nav.visible_links().len() == 1
+
+    assert nav.first() == .First
+    assert nav.slide_index() == 0
+    assert nav.last() == .Last
+    assert nav.slide_index() == 2
+    assert nav.jump_number(2)? == .SlideChanged { slide: SlideId { value: 2 } }
+    assert (try nav.jump_number(0)).is_err()
+    assert (try nav.jump_number(4)).is_err()
+    assert nav.go_to_title("End")? == .SlideChanged { slide: SlideId { value: 3 } }
+    assert (try nav.go_to_title("Nope")).is_err()
+    assert nav.go_to(SlideId { value: 1 })? == .SlideChanged { slide: SlideId { value: 1 } }
+    assert (try nav.go_to(SlideId { value: 99 })).is_err()
+
+    assert nav.next_section()? == .SlideChanged { slide: SlideId { value: 2 } }
+    assert nav.next_section()? == .SlideChanged { slide: SlideId { value: 3 } }
+    assert (try nav.next_section()).is_err()
+    assert nav.previous_section()? == .SlideChanged { slide: SlideId { value: 2 } }
+    assert nav.current_section() == .Some("main")
+
+    let deck = nav.deck()
+    let sections = Deck.sections(deck)
+    assert sections.len() == 3
+    assert sections[1].name == "main"
+    assert sections[1].start_index == 1
+    assert sections[2].count == 1
+}
+
+test "navigation loops and auto advance" {
+    let slides: Vec<Slide> = []
+    let s1 = Slide.titled(SlideId { value: 1 }, "One", "a")
+    s1.auto_advance_ms = .Some(100)
+    slides.push(s1)
+    let s2 = Slide.titled(SlideId { value: 2 }, "Two", "b")
+    s2.auto_advance_ms = .Some(200)
+    slides.push(s2)
+    let doc = make_deck(slides, true)
+    let nav = PresentationNavigator.new(doc.clone(), DeckId.one())?
+
+    let events = nav.advance_time(50)
+    assert events.len() == 0
+    let events = nav.advance_time(60)
+    assert events.len() == 1
+    assert events[0] == .SlideChanged { slide: SlideId { value: 2 } }
+    let events = nav.advance_time(200)
+    assert events.len() == 1
+    assert events[0] == .Looped { slide: SlideId { value: 1 } }
+    assert !nav.is_ended()
+
+    let last_nav = PresentationNavigator.new(doc.clone(), DeckId.one())?
+    assert last_nav.last() == .Last
+    assert last_nav.next() == .Looped { slide: SlideId { value: 1 } }
+    assert last_nav.previous() == .Looped { slide: SlideId { value: 2 } }
+
+    let deck2: Vec<Deck> = []
+    deck2.push(Deck {
+        id: DeckId { value: 2 },
+        title: "Other",
+        slides: [Slide.titled(SlideId { value: 10 }, "X", "x")],
+        looping: false,
+        dimensions: SlideDimensions.standard_4_3(),
+        theme: "dark",
+    })
+    let decks: Vec<Deck> = []
+    decks.push(doc.decks[0].clone())
+    decks.push(deck2[0].clone())
+    let multi = Document { id: DocumentId.one(), title: "Multi", decks }
+    let nav2 = PresentationNavigator.new(multi, DeckId.one())?
+    assert nav2.select_deck(DeckId { value: 2 })? == .SlideChanged { slide: SlideId { value: 10 } }
+    assert (try nav2.select_deck(DeckId { value: 99 })).is_err()
+}
+
+test "navigation clamps indices across random operations" (seed: u64, mut t: std.Tape) {
+    for _ in 0..24 {
+        let n = t.uint_span(1, 8)
+        let slides: Vec<Slide> = []
+        for i in 0..n {
+            let slide = Slide.titled(SlideId { value: i + 1 }, "S${i}", "body")
+            let builds = t.uint_span(0, 3)
+            for _ in 0..builds {
+                slide.build_steps.push(BuildStep { description: "step" })
+            }
+            if t.pick(4) == 0 { slide.auto_advance_ms = .Some(t.uint_span(1, 50)) }
+            slides.push(slide)
+        }
+        let doc = make_deck(slides, t.pick(2) == 1)
+        let nav = PresentationNavigator.new(doc, DeckId.one())?
+        for _ in 0..32 {
+            let op = t.pick(7)
+            if op == 0 {
+                let _ = nav.next()
+            } else if op == 1 {
+                let _ = nav.previous()
+            } else if op == 2 {
+                let _ = nav.first()
+            } else if op == 3 {
+                let _ = nav.last()
+            } else if op == 4 {
+                let target = t.uint_span(0, n + 2)
+                let r: Result<NavigationEvent, NavigationError> = try nav.jump_number(target)
+                if target == 0 || target > n {
+                    assert r.is_err()
+                } else {
+                    assert r.is_ok()
+                }
+            } else if op == 5 {
+                let _ = nav.advance_time(t.uint_span(0, 200))
+            } else {
+                let wanted = t.pick(n)
+                let r: Result<NavigationEvent, NavigationError> = try nav.go_to_title("S${wanted}")
+                assert r.is_ok()
+            }
+            assert nav.slide_index() < nav.slide_count()
+            assert nav.revealed_build_count() <= nav.current_slide().build_steps.len()
+        }
+    }
+}
+
+test "paged navigation targets stay in bounds" (seed: u64, mut t: std.Tape) {
+    for _ in 0..128 {
+        let count = t.uint_span(0, 20)
+        let current = t.uint_span(0, 30)
+        let page = t.uint_span(0, 30)
+        let ops: Vec<PagedNavigation> = []
+        ops.push(.Next)
+        ops.push(.Previous)
+        ops.push(.First)
+        ops.push(.Last)
+        ops.push(.Goto { page })
+        for step in ops {
+            let target = PagedNavigation.target(step, current, count)
+            if count == 0 {
+                assert target == 0
+            } else {
+                assert target < count
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- XML
+
+test "xml entities nested tags paragraphs and hidden slides" {
+    assert xml_unescape("a &amp; b &lt;c&gt; &quot;q&quot; &apos;x&apos; &#65;&#x42;")? == "a & b <c> \"q\" 'x' AB"
+    assert (try xml_unescape("unknown &bogus; entity")).is_err()
+    assert (try xml_unescape("bare & amp")).is_err()
+    assert local_name("a:t") == "t"
+    assert local_name("t") == "t"
+
+    let tokens = tokenize("<a><b x=\"1&lt;2\">hi<c/></b></a>")?
+    assert tokens.len() == 6
+    assert tokens[0].local == "a"
+    assert tokens[1].kind == .Start
+    assert attr_local(tokens[1], "x") == .Some("1<2")
+    assert tokens[2].kind == .Text
+    assert tokens[2].text == "hi"
+    assert tokens[3].kind == .Empty
+    assert (try tokenize("<a><b></a></b>")).is_err()
+    assert (try tokenize("<a><b>")).is_err()
+    assert (try tokenize("</a>")).is_err()
+    assert tokenize("<!-- c --><a><![CDATA[x < y]]></a>")?.len() == 4
+
+    assert slide_hidden("<p:sld show=\"0\"/>")?
+    assert slide_hidden("<p:sld show=\"false\">")?
+    assert !slide_hidden("<p:sld show=\"1\">")?
+    assert !slide_hidden("<p:sld>")?
+
+    let notes = "<p:notes xmlns:p=\"p\" xmlns:a=\"a\"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type=\"sldImg\"/></p:nvPr></p:nvSpPr></p:sp><p:sp><p:nvSpPr><p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>Welcome &amp; thanks</a:t></a:r></a:p><a:p><a:r><a:t>Second</a:t></a:r><a:br/><a:r><a:t>line</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:nvSpPr><p:nvPr><p:ph type=\"sldNum\"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>7</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"
+    assert pptx_body_text(notes)? == "Welcome & thanks\nSecond\nline"
+
+    let slide_xml = "<p:sld xmlns:a=\"a\"><p:txBody><a:p><a:r><a:t>Title</a:t></a:r></a:p><a:p><a:r><a:t>One</a:t></a:r><a:br/><a:r><a:t>Two</a:t></a:r></a:p></p:txBody></p:sld>"
+    let paragraphs = pptx_slide_paragraphs(slide_xml)?
+    assert paragraphs.len() == 2
+    assert paragraphs[0] == "Title"
+    assert paragraphs[1] == "One\nTwo"
+
+    assert dc_title("<cp:coreProperties><dc:title> Core &amp; Title </dc:title></cp:coreProperties>") == .Some("Core & Title")
+    assert dc_title("<x></x>") is .None
+
+    assert resolve_part("ppt", "slides/slide1.xml") == "ppt/slides/slide1.xml"
+    assert resolve_part("ppt/slides", "../notesSlides/notesSlide1.xml") == "ppt/notesSlides/notesSlide1.xml"
+    assert resolve_part("ppt", "/ppt/x.xml") == "ppt/x.xml"
+    assert rels_path("ppt/slides/slide1.xml") == "ppt/slides/_rels/slide1.xml.rels"
+    assert directory_of("ppt/slides/slide1.xml") == "ppt/slides"
+}
+
+test "xml tokenizer and unescape never trap on arbitrary text" (seed: u64, mut t: std.Tape) {
+    let alphabet: str = "<>/&;=\"'!?-[]_#abcdefgh xyz0123456789\n\t"
+    let n = alphabet.len()
+    for _ in 0..32 {
+        let len = t.uint_span(0, 40)
+        let s: str = ""
+        for _ in 0..len {
+            let idx = t.pick(n)
+            s.push(alphabet[idx..idx + 1])
+        }
+        let tokens_result: Result<Vec<XmlToken>, XmlError> = try tokenize(s)
+        match tokens_result {
+            .Ok(tokens) => {
+                for tok in tokens {
+                    let _ = tok.local.len() + tok.name.len() + tok.text.len() + tok.attrs.len()
+                }
+            }
+            .Err(_) => {}
+        }
+        let unescaped: Result<str, XmlError> = try xml_unescape(s)
+        match unescaped {
+            .Ok(text) => assert text.len() <= s.len() + 4,
+            .Err(_) => {}
+        }
+        let first = first_element(s)
+        match first {
+            .Some(tok) => assert tok.local.len() >= 0,
+            .None => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------- zip and office
+
+test "sample pptx and odp probe notes and hidden slides" {
+    let slides: Vec<SampleSlide> = []
+    slides.push(SampleSlide { notes: .Some("First & note\nLine two"), hidden: false })
+    slides.push(SampleSlide { notes: .Some("Hidden"), hidden: true })
+    slides.push(SampleSlide { notes: .Some("Third"), hidden: false })
+    let bytes = pptx(.Some("My <Deck> & Title"), slides.clone())
+    let info = probe(.Pptx, bytes.view_of())?
+    assert info.format == .Pptx
+    assert info.page_count == 2
+    assert info.title == .Some("My <Deck> & Title")
+    assert info.notes(0) == .Some("First & note\nLine two")
+    assert info.notes(1) == .Some("Third")
+    assert info.notes(2) is .None
+
+    let odp_bytes = odp(.Some("Open Deck"), slides)
+    let odp_info = probe(.Odp, odp_bytes.view_of())?
+    assert odp_info.format == .Odp
+    assert odp_info.page_count == 3
+    assert odp_info.title == .Some("Open Deck")
+    assert odp_info.notes(0) == .Some("First & note\nLine two")
+    assert odp_info.notes(2) == .Some("Third")
+
+    let imported = import_document("talk.pptx", bytes.view_of())?
+    assert imported.document.decks[0].slides.len() == 2
+    assert imported.document.title == "My <Deck> & Title"
+    assert imported.report.supports(.PresenterNotes)
+    assert imported.report.losses_for(.BuildSteps).len() == 1
+    assert imported.report.unsupported_surfaces.len() == 3
+    assert !imported.report.legal_scope.proprietary_parser_included
+}
+
+test "zip reader handles stored and deflated entries and rejects unsupported methods" {
+    let parts: Vec<(str, str)> = []
+    parts.push(("a.txt", "hello world"))
+    parts.push(("dir/b.xml", "<x>body &amp; text with enough repetition repetition repetition</x>"))
+    let stored = write_stored_zip(parts.clone())
+    let archive = open_zip(stored.view_of())?
+    assert archive.entries.len() == 2
+    assert ZipArchive.has_entry(archive, "a.txt")
+    assert !ZipArchive.has_entry(archive, "missing")
+    assert ZipArchive.read_entry(archive.clone(), "a.txt", 100)? == .Some(std.bytes.of_str("hello world"))
+    assert ZipArchive.read_entry(archive.clone(), "a.txt", 5)? == .Some(std.bytes.of_str("hello"))
+    assert ZipArchive.read_entry(archive, "missing", 100)? is .None
+
+    let deflated = write_deflated_zip(parts)
+    let archive2 = open_zip(deflated.view_of())?
+    assert ZipArchive.read_entry(archive2.clone(), "a.txt", 100)? == .Some(std.bytes.of_str("hello world"))
+    let xml_back = ZipArchive.read_entry(archive2, "dir/b.xml", 4096)?
+    assert xml_back is .Some(_)
+
+    let patched = patch_zip_method(defalted_copy(deflated.clone()), 99)
+    let archive3 = open_zip(patched.view_of())?
+    let result: Result<Option<Vec<u8>>, ZipError> = try ZipArchive.read_entry(archive3, "a.txt", 100)
+    let rejected = match result {
+        .Ok(_) => false
+        .Err(err) => err == .UnsupportedCompression { method: 99 },
+    }
+    assert rejected
+    assert crc32(std.bytes.of_str("123456789").view_of()) == 0xCBF4_3926
+}
+
+priv fn defalted_copy(bytes: Vec<u8>) -> Vec<u8> {
+    return bytes.clone()
+}
+
+priv fn patch_zip_method(bytes: Vec<u8>, method: u16) -> Vec<u8> {
+    let out = bytes.clone()
+    let lo = (method & 255).to_u8()
+    let hi = (method >> 8).to_u8()
+    let i: u64 = 0
+    while i + 4 <= out.len() {
+        let sig = out[i].to_u32() | (out[i + 1].to_u32() << 8) | (out[i + 2].to_u32() << 16) | (out[i + 3].to_u32() << 24)
+        if sig == ZIP_LOCAL_SIGNATURE {
+            if i + 10 <= out.len() {
+                out[i + 8] = lo
+                out[i + 9] = hi
+            }
+        }
+        if sig == ZIP_CENTRAL_SIGNATURE {
+            if i + 12 <= out.len() {
+                out[i + 10] = lo
+                out[i + 11] = hi
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+test "presentation package budget is enforced" {
+    let slides: Vec<SampleSlide> = []
+    slides.push(SampleSlide { notes: .Some("Some fairly long notes text for the budget test"), hidden: false })
+    slides.push(SampleSlide { notes: .Some("More notes text repeated repeated repeated"), hidden: false })
+    let bytes = pptx(.Some("Budget"), slides)
+    let ok = try { probe_presentation_within(.Pptx, bytes.view_of(), 100_000)?; true } catch { _ => false }
+    assert ok
+    let rejected = try { probe_presentation_within(.Pptx, bytes.view_of(), 8)?; false } catch {
+        DocumentError.Malformed { .. } => true,
+        _ => false,
+    }
+    assert rejected
+}
+
+test "malformed zip and presentation bytes never trap" (seed: u64, mut t: std.Tape) {
+    for _ in 0..96 {
+        let len = t.uint_span(0, 64)
+        let buf: Vec<u8> = []
+        for _ in 0..len { buf.push(t.uint_span(0, 255).to_u8()) }
+        let z: Result<ZipArchive, ZipError> = try open_zip(buf.view_of())
+        match z {
+            .Ok(archive) => {
+                for e in archive.entries {
+                    let name = e.name.clone()
+                    let r: Result<Option<Vec<u8>>, ZipError> = try ZipArchive.read_entry(archive.clone(), name, 128)
+                    let _ = r.is_ok()
+                }
+            }
+            .Err(_) => {}
+        }
+        let p: Result<DocumentInfo, DocumentError> = try probe_presentation(.Pptx, buf.view_of())
+        let _ = p.is_ok()
+        let o: Result<DocumentInfo, DocumentError> = try probe_presentation(.Odp, buf.view_of())
+        let _ = o.is_ok()
+    }
+}
+
+test "odp hidden drawing-page styles are skipped" {
+    let xml = "<office:document-content xmlns:office=\"o\" xmlns:style=\"s\" xmlns:draw=\"d\" xmlns:text=\"t\" xmlns:presentation=\"p\"><office:automatic-styles><style:style style:name=\"dp1\" style:family=\"drawing-page\"><style:drawing-page-properties presentation:visibility=\"visible\"/></style:style><style:style style:name=\"dp2\" style:family=\"drawing-page\"><style:drawing-page-properties presentation:display-footer=\"true\" presentation:visibility=\"hidden\"/></style:style><style:style style:name=\"gr1\" style:family=\"graphic\"><style:graphic-properties presentation:visibility=\"hidden\"/></style:style></office:automatic-styles><office:body><office:presentation><draw:page draw:name=\"one\" draw:style-name=\"dp1\"><presentation:notes><text:p>First</text:p></presentation:notes></draw:page><draw:page draw:name=\"backup\" draw:style-name=\"dp2\"><presentation:notes><text:p>Backup</text:p></presentation:notes></draw:page><draw:page draw:name=\"empty-hidden\" draw:style-name=\"dp2\"/><draw:page draw:name=\"three\" draw:style-name=\"gr1\"><presentation:notes><text:p>Third</text:p></presentation:notes></draw:page></office:presentation></office:body></office:document-content>"
+    let notes = odp_notes(xml)?
+    assert notes.len() == 2
+    assert notes[0] == "First"
+    assert notes[1] == "Third"
+}
+
+// ---------------------------------------------------------------- document and PDF
+
+test "pdf probing, fitting, text decoding, and pixel math" {
+    let pages: Vec<SolidPage> = []
+    pages.push(SolidPage { width: 400, height: 300, rgb: [255, 0, 0] })
+    pages.push(SolidPage { width: 400, height: 300, rgb: [0, 0, 255] })
+    let bytes = solid_pages_pdf(.Some("Talk (draft)"), pages)
+    let info = probe(.Pdf, bytes.view_of())?
+    assert info.format == .Pdf
+    assert info.page_count == 2
+    assert info.title == .Some("Talk (draft)")
+    assert info.notes.len() == 0
+    let pdf = PdfDocument.open(bytes.clone())?
+    assert pdf.page_count() == 2
+    assert pdf.title() == .Some("Talk (draft)")
+
+    let enc_result: Result<PdfDocument, DocumentError> = try PdfDocument.open(std.bytes.of_str("%PDF-1.4\n/Encrypt 5 0 R\n"))
+    let encrypted = match enc_result {
+        .Err(DocumentError.Encrypted) => true
+        _ => false
+    }
+    assert encrypted
+    let not_pdf = try { PdfDocument.open(std.bytes.of_str("not a pdf"))?; false } catch { DocumentError.Malformed { .. } => true, _ => false }
+    assert not_pdf
+    let no_pages = try { PdfDocument.open(std.bytes.of_str("%PDF-1.4\n"))?; false } catch { DocumentError.Malformed { .. } => true, _ => false }
+    assert no_pages
+
+    assert fit_page(400.0, 300.0, 1920, 1080)? == (1440, 1080)
+    assert fit_page(1600.0, 900.0, 1920, 1080)? == (1920, 1080)
+    assert fit_page(100.0, 1000.0, 160, 90)? == (9, 90)
+    let bad_fit = try { fit_page(0.0, 10.0, 10, 10)?; false } catch { DocumentError.Malformed { .. } => true, _ => false }
+    assert bad_fit
+    let bad_render = try { fit_render(100, 100, 0, 10)?; false } catch { DocumentError.InvalidSize => true, _ => false }
+    assert bad_render
+    assert fit_render(100, 50, 200, 200)? == (200, 100)
+
+    assert decode_pdf_text(std.bytes.of_str("Plain").view_of()) == "Plain"
+    let utf16: Vec<u8> = [0xFE, 0xFF, 0, 'O', 0, 'K']
+    assert decode_pdf_text(utf16.view_of()) == "OK"
+    let latin: Vec<u8> = [0xE9]
+    assert decode_pdf_text(latin.view_of()) == "é"
+
+    let pixels: Vec<u8> = [128, 64, 32, 128]
+    let pixel_view: [u8] = pixels.view_of_mut()
+    unpremultiply(mut pixel_view)
+    assert pixels[0] == 255
+    assert pixels[1] == 128
+    assert pixels[2] == 64
+    assert pixels[3] == 128
+    let page = RenderedPage { width: 1, height: 1, pixels: std.bytes.of_str("\x01\x02\x03\x04") }
+    assert RenderedPage.pixel(page.clone(), 0, 0) == .Some([1, 2, 3, 4])
+    assert RenderedPage.pixel(page, 1, 0) is .None
+}
+
+test "keynote is unavailable and tells the operator to export PDF" {
+    let result: Result<DocumentInfo, DocumentError> = try probe(.Keynote, std.bytes.of_str("PK"))
+    let err = match result {
+        .Err(e) => e
+        .Ok(_) => {
+            assert false
+            return
+        }
+    }
+    assert DocumentError.state(err) == .Unavailable
+    assert DocumentError.message(err).contains("PDF")
+    assert DocumentError.state(.ConverterUnavailable) == .Unavailable
+    assert DocumentError.state(.Encrypted) == .Failed
+}
+
+// ---------------------------------------------------------------- structured importers and convert
+
+test "markdown json and html importers build real slides" {
+    let md = "# Hello\n- one\n- two\nBody text with **weight**\nNotes: speaker cue\n---\n# Second\nParagraph\n"
+    let md_out = import_markdown(std.bytes.of_str(md))?
+    assert md_out.document.decks[0].slides.len() == 2
+    let slide0 = md_out.document.decks[0].slides[0]
+    assert slide0.title == "Hello"
+    assert slide0.blocks.len() == 2
+    assert slide0.blocks[1].bullets.len() == 2
+    assert slide0.blocks[1].bullets[0].text == "one"
+    assert slide0.presenter_notes is .Some(_)
+    assert md_out.document.decks[0].slides[1].title == "Second"
+
+    let json = "{\"title\":\"JSON Deck\",\"theme\":\"dark\",\"slides\":[{\"title\":\"One\",\"body\":[\"p1\"],\"bullets\":[\"b1\",\"b2\"],\"notes\":\"n1\",\"section\":\"s\",\"background_theme\":\"accent\"},{\"title\":\"Two\"}]}"
+    let json_out = import_json_outline(std.bytes.of_str(json))?
+    assert json_out.document.title == "JSON Deck"
+    assert json_out.document.decks[0].theme == "dark"
+    let js0 = json_out.document.decks[0].slides[0]
+    assert js0.title == "One"
+    assert js0.blocks.len() == 2
+    assert js0.section == .Some("s")
+    assert js0.background is .Some(_)
+    assert json_out.document.decks[0].slides[1].title == "Two"
+    let bad_json = try { import_json_outline(std.bytes.of_str("{not json"))?; false } catch { ImportError.Malformed { .. } => true, _ => false }
+    assert bad_json
+
+    let html = "<section class=\"slide\"><h1>HTML One</h1><p>Text &amp; more</p><ul><li>a</li><li>b</li></ul><aside class=\"notes\">note here</aside><img src=\"pic.png\" alt=\"pic\"/></section><div class=\"slide\"><h1>Second</h1></div>"
+    let html_out = import_html(std.bytes.of_str(html))?
+    assert html_out.document.decks[0].slides.len() == 2
+    let hs = html_out.document.decks[0].slides[0]
+    assert hs.title == "HTML One"
+    assert hs.blocks.len() == 2
+    assert hs.blocks[0].text == "Text & more"
+    assert hs.blocks[1].bullets.len() == 2
+    assert hs.presenter_notes is .Some(_)
+    assert hs.media is .Some(_)
+    match hs.media {
+        .Some(m) => {
+            assert m.kind == .Image
+            assert m.media_type == "image/png"
+            assert m.alternative_text == "pic"
+        }
+        .None => assert false,
+    }
+
+    let unsupported = try { import_document("clip.mp4", std.bytes.of_str("x"))?; false } catch {
+        ImportError.UnsupportedFormat { format } => format == "mp4",
+        _ => false,
+    }
+    assert unsupported
+    let keynote = try { import_document("talk.key", std.bytes.of_str("PK"))?; false } catch {
+        ImportError.UnsupportedFormat { format } => format == "key",
+        _ => false,
+    }
+    assert keynote
+}
+
+test "converter discovery urls args watch and overlay mapping" {
+    assert file_url("/tmp/a b") == "file:///tmp/a%20b"
+    assert file_url("C:\\Users\\x") == "file:///C:/Users/x"
+    assert OfficeConverter.locate_in(.Some(""), .Some("/usr/bin"), |p: str| -> bool { p.len() > 0 }).is_none()
+    let found = OfficeConverter.locate_in(.Some("/opt/soffice"), .Some("/usr/bin"), |p: str| -> bool { p == "/opt/soffice" })
+    match found {
+        .Some(c) => assert c.program() == "/opt/soffice",
+        .None => assert false,
+    }
+    let path_found = OfficeConverter.locate_in(.None, .Some("/usr/bin:/opt/bin"), |p: str| -> bool { p == "/opt/bin/libreoffice" })
+    match path_found {
+        .Some(c) => assert c.program() == "/opt/bin/libreoffice",
+        .None => assert false,
+    }
+    let default_found = OfficeConverter.locate_in(.None, .Some(""), |p: str| -> bool { p == "/Applications/LibreOffice.app/Contents/MacOS/soffice" })
+    assert default_found is .Some(_)
+
+    let args = conversion_args("/tmp/prof", "/tmp/out", "/tmp/src.pptx")
+    assert args.len() == 12
+    assert args[6] == "-env:UserInstallation=file:///tmp/prof"
+    assert args[8] == "pdf"
+    assert args[11] == "/tmp/src.pptx"
+    let sandbox = ConversionSandbox.new("/tmp/root", .Pptx)
+    assert sandbox.source == "/tmp/root/presentation.pptx"
+    assert sandbox.pdf == "/tmp/root/out/presentation.pdf"
+
+    assert poll_conversion(0, 50, 100, false, false, false) == .Running
+    assert poll_conversion(0, 100, 100, false, false, false) == .TimedOut
+    assert poll_conversion(0, 100, 100, true, false, false) == .Cancelled
+    assert poll_conversion(0, 10, 100, false, true, true) == .Succeeded
+    assert poll_conversion(0, 10, 100, false, true, false) == .Failed
+    assert finalize_converted_pdf(.Succeeded, 100, true) == .Succeeded
+    assert finalize_converted_pdf(.Succeeded, 100, false) == .Failed
+    assert first_diagnostic_line("\n  first line  \nsecond") == "first line"
+
+    let slide = Slide.titled(SlideId.one(), "Hello", "Subtitle")
+    slide.blocks.push(TextBlock.bullet_list(.Body, "", [Bullet { text: "lower third", level: 0 }]))
+    slide.presenter_notes = .Some(PresenterNotes { text: "first cue\nsecond" })
+    let overlay = overlay_for_slide(slide.clone())
+    assert overlay.title == "Hello"
+    assert overlay.subtitle == "Subtitle"
+    assert overlay.lower_third == "lower third"
+    assert overlay.notes_cue == "first cue"
+    let doc = make_deck([slide], false)
+    let found_overlay = overlay_for_document(doc.clone(), SlideId.one())
+    assert found_overlay is .Some(_)
+    assert overlay_for_document(doc, SlideId { value: 99 }) is .None
+}

@@ -1,0 +1,501 @@
+namespace freemix.client
+
+/// Replicated audio strip state learned from events (snapshots do not carry it).
+@derive(Copy, Eq, Show)
+pub struct InputAudioState {
+    pub gain_millidb: i32
+    pub muted: bool
+    pub soloed: bool
+}
+
+/// Last replicated page position for a paged input.
+@derive(Copy, Eq, Show)
+pub struct PagedReplica {
+    pub page: u32
+    pub count: u32
+}
+
+/// Last replicated media frame position for a media input.
+@derive(Eq, Show)
+pub struct MediaFrameReplica {
+    pub operation: str
+    pub frame: u64
+}
+
+/// Replicated script metadata.
+@derive(Eq, Show)
+pub struct ScriptReplica {
+    pub name: str
+    pub source: str
+}
+
+/// Authoritative replica view assembled from one snapshot and contiguous
+/// durable events. Rejected events leave every field untouched.
+pub struct Replica {
+    pub project_id: freemix.types.ProjectId
+    pub snapshot: Option<freemix.protocol.SnapshotMessage>
+    pub server: Option<freemix.protocol.ServerIdentity>
+    pub engine: Option<freemix.protocol.EngineIdentity>
+    pub revision: u64
+    pub optimistic_preview: Option<freemix.protocol.WireInputId>
+    pub optimistic_command_id: Option<str>
+    pub overlays: Vec<freemix.protocol.OverlayStatus>
+    pub input_audio: Map<u64, InputAudioState>
+    pub paged_pages: Map<u64, PagedReplica>
+    pub media_frames: Map<u64, MediaFrameReplica>
+    pub scripts: Map<u64, ScriptReplica>
+    pub script_runs: Map<u64, freemix.protocol.ScriptRunStatus>
+    pub reels: Map<u64, str>
+    pub last_replay_operation: Option<str>
+    pub last_replay_frame: u64
+    pub applied_event_count: u64
+    pub last_event_kind: Option<str>
+    pub last_edit_history: Option<freemix.protocol.EditHistoryStatus>
+    pub durable_batches_applied: u64
+}
+
+pub fn Replica.new(project_id: freemix.types.ProjectId) -> Replica {
+    Replica {
+        project_id,
+        snapshot: Option.None,
+        server: Option.None,
+        engine: Option.None,
+        revision: 0,
+        optimistic_preview: Option.None,
+        optimistic_command_id: Option.None,
+        overlays: Vec.new(),
+        input_audio: Map.new(),
+        paged_pages: Map.new(),
+        media_frames: Map.new(),
+        scripts: Map.new(),
+        script_runs: Map.new(),
+        reels: Map.new(),
+        last_replay_operation: Option.None,
+        last_replay_frame: 0,
+        applied_event_count: 0,
+        last_event_kind: Option.None,
+        last_edit_history: Option.None,
+        durable_batches_applied: 0,
+    }
+}
+
+pub fn Replica.is_installed(replica: Replica) -> bool {
+    match replica.snapshot.clone() {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn Replica.cursor(replica: Replica) -> Option<freemix.protocol.ResumeCursor> {
+    match replica.server {
+        .Some(server) => {
+            if replica.snapshot is .None {
+                return Option.None
+            }
+            Option.Some(freemix.protocol.ResumeCursor {
+                server: server.clone(),
+                revision: replica.revision,
+            })
+        }
+        .None => Option.None,
+    }
+}
+
+pub fn Replica.effective_desired_preview(replica: Replica) -> Option<freemix.protocol.WireInputId> {
+    match replica.optimistic_preview {
+        .Some(input) => Option.Some(input),
+        .None => match replica.snapshot.clone() {
+            .Some(snapshot) => Option.Some(snapshot.desired_preview),
+            .None => Option.None,
+        },
+    }
+}
+
+pub fn Replica.install_snapshot(
+    mut replica: Replica,
+    snapshot: freemix.protocol.SnapshotMessage,
+) -> () {
+    let engine = snapshot.engine.clone()
+    let server = freemix.protocol.ServerIdentity {
+        engine_id: snapshot.engine.engine_id.clone(),
+        project_id: project_id_text(replica.project_id),
+        state_epoch: snapshot.engine.state_epoch,
+        log_id: snapshot.engine.log_id.clone(),
+    }
+    replica.revision = snapshot.revision
+    replica.last_edit_history = Option.Some(snapshot.edit_history.clone())
+    replica.engine = Option.Some(engine)
+    replica.server = Option.Some(server)
+    replica.snapshot = Option.Some(snapshot.clone())
+    replica.optimistic_preview = Option.None
+    replica.optimistic_command_id = Option.None
+    replica.overlays = Vec.new()
+    replica.input_audio.clear()
+    replica.paged_pages.clear()
+    replica.media_frames.clear()
+    replica.scripts.clear()
+    replica.script_runs.clear()
+    replica.reels.clear()
+    replica.last_replay_operation = Option.None
+    replica.last_replay_frame = 0
+    replica.applied_event_count = 0
+    replica.last_event_kind = Option.None
+    replica.durable_batches_applied = 0
+}
+
+/// Tracks the optimistic local intent of a newly queued command.
+pub fn Replica.track_command(
+    mut replica: Replica,
+    command_id: str,
+    payload: freemix.protocol.CommandPayload,
+) -> () {
+    match payload.clone() {
+        .SelectPreview { input } => {
+            replica.optimistic_preview = Option.Some(input)
+            replica.optimistic_command_id = Option.Some(command_id.clone())
+        }
+        _ => (),
+    }
+}
+
+/// Clears the optimistic overlay when the server rejects its command.
+pub fn Replica.reconcile_command_result(
+    mut replica: Replica,
+    command_id: str,
+    result: freemix.protocol.CommandResult,
+) -> () {
+    match result.clone() {
+        .Rejected { .. } => {
+            let matched = match replica.optimistic_command_id {
+                .Some(id) => id == command_id,
+                .None => false,
+            }
+            if matched {
+                replica.optimistic_preview = Option.None
+                replica.optimistic_command_id = Option.None
+            }
+        }
+        .Accepted { .. } => (),
+    }
+}
+
+pub fn Replica.apply_runtime_realization(
+    mut replica: Replica,
+    manual_transition: freemix.protocol.ManualTransitionStatus,
+    fade_to_black: freemix.protocol.FadeToBlackState,
+) -> () {
+    match replica.snapshot.clone() {
+        .Some(current) => {
+            let snapshot = current
+            snapshot.realized_manual_transition = manual_transition
+            snapshot.realized_fade_to_black = fade_to_black
+            replica.snapshot = Option.Some(snapshot.clone())
+        }
+        .None => (),
+    }
+}
+
+/// Applies exactly the next contiguous durable event. Stale events, engine
+/// mismatches, forward gaps, and invalid payload mutations fail without
+/// changing the replica.
+pub fn Replica.apply_event(
+    mut replica: Replica,
+    event: freemix.protocol.EventMessage,
+) -> () fails { ClientError } {
+    let expected_engine = match replica.engine {
+        .Some(engine) => engine,
+        .None => fail ClientError.InvalidSnapshot { reason: "event has no base snapshot" },
+    }
+    if event.cursor.engine != expected_engine {
+        fail ClientError.EngineMismatch {
+            expected: expected_engine.clone(),
+            received: event.cursor.engine.clone(),
+        }
+    }
+    let snapshot = match replica.snapshot.clone() {
+        .Some(current) => current,
+        .None => fail ClientError.InvalidSnapshot { reason: "event has no base snapshot" },
+    }
+    let expected_revision = replica.revision + 1
+    let received_revision = event.cursor.revision
+    if received_revision < expected_revision {
+        fail ClientError.StaleEvent { expected_revision, received_revision }
+    }
+    if received_revision > expected_revision {
+        fail ClientError.ResyncRequired { expected_revision, received_revision }
+    }
+    let kind = freemix.protocol.EventPayload.kind(event.payload.clone())
+    match event.payload.clone() {
+        .InputOrderChanged { inputs } => {
+            if inputs.len() != snapshot.inputs.len() {
+                fail ClientError.InvalidEvent { reason: "input order length does not match inputs" }
+            }
+            for status in snapshot.inputs {
+                if !inputs.contains(status.input) {
+                    fail ClientError.InvalidEvent { reason: "input order omits an existing input" }
+                }
+            }
+            let ordered: Vec<freemix.protocol.InputStatus> = Vec.new()
+            for input in inputs {
+                let found = false
+                for status in snapshot.inputs {
+                    if status.input == input {
+                        ordered.push(status.clone())
+                        found = true
+                    }
+                }
+                if !found {
+                    fail ClientError.InvalidEvent { reason: "input order names an unknown input" }
+                }
+            }
+            snapshot.inputs = ordered
+        }
+        .InputRenamed { input, name } => {
+            let found = false
+            let n = snapshot.inputs.len()
+            let i: u64 = 0
+            while i < n {
+                if snapshot.inputs[i].input == input {
+                    let status = snapshot.inputs[i].clone()
+                    status.name = name.clone()
+                    snapshot.inputs[i] = status
+                    found = true
+                }
+                i += 1
+            }
+            if !found {
+                fail ClientError.InvalidEvent { reason: "rename names an unknown input" }
+            }
+        }
+        .InputAdded { input, name } => {
+            for status in snapshot.inputs {
+                if status.input == input {
+                    fail ClientError.InvalidEvent { reason: "input_add duplicates an existing input" }
+                }
+            }
+            if snapshot.inputs.len() >= freemix.protocol.MAX_LIST_ITEMS {
+                fail ClientError.InvalidEvent { reason: "input_add exceeds the input limit" }
+            }
+            snapshot.inputs.push(freemix.protocol.InputStatus {
+                input,
+                name: name.clone(),
+                lifecycle: freemix.protocol.InputLifecycleStatus {
+                    category: "unknown".clone(),
+                    color_label: "gray".clone(),
+                    paused: false,
+                    closed: false,
+                    offline: Option.None,
+                },
+            })
+        }
+        .InputRemoved { input } => {
+            let found = false
+            let remaining: Vec<freemix.protocol.InputStatus> = Vec.new()
+            for status in snapshot.inputs {
+                if status.input == input {
+                    found = true
+                } else {
+                    remaining.push(status.clone())
+                }
+            }
+            if !found {
+                fail ClientError.InvalidEvent { reason: "remove names an unknown input" }
+            }
+            snapshot.inputs = remaining
+            let frozen: Vec<freemix.protocol.WireInputId> = Vec.new()
+            for item in snapshot.frozen_inputs {
+                if item != input {
+                    frozen.push(item)
+                }
+            }
+            snapshot.frozen_inputs = frozen
+            let locked: Vec<freemix.protocol.WireInputId> = Vec.new()
+            for item in snapshot.edit_locks.inputs {
+                if item != input {
+                    locked.push(item)
+                }
+            }
+            snapshot.edit_locks.inputs = locked
+            let delays: Vec<freemix.protocol.WireInputVideoDelay> = Vec.new()
+            for item in snapshot.input_video_delays {
+                if item.input != input {
+                    delays.push(item)
+                }
+            }
+            snapshot.input_video_delays = delays
+            let _ = replica.input_audio.remove(input.value)
+        }
+        .DesiredSwitcher { program, preview, manual_transition, fade_to_black, overlays } => {
+            snapshot.desired_program = program
+            snapshot.desired_preview = preview
+            snapshot.desired_manual_transition = manual_transition
+            snapshot.desired_fade_to_black = fade_to_black
+            replica.overlays = overlays
+            match replica.optimistic_preview {
+                .Some(optimistic) => {
+                    if optimistic == preview {
+                        replica.optimistic_preview = Option.None
+                        replica.optimistic_command_id = Option.None
+                    }
+                }
+                .None => (),
+            }
+        }
+        .OverlayChanged { channel, source, active } => {
+            let n = replica.overlays.len()
+            let i: u64 = 0
+            while i < n {
+                match replica.overlays.get_cloned(i) {
+                    .Some(overlay) => {
+                        if overlay.channel == channel {
+                            let updated = overlay
+                            updated.source = source
+                            updated.active = active
+                            replica.overlays[i] = updated
+                        }
+                    }
+                    .None => (),
+                }
+                i += 1
+            }
+        }
+        .InputAudioChanged { input, gain_millidb, muted, soloed } => {
+            replica.input_audio.insert(input.value, InputAudioState {
+                gain_millidb,
+                muted,
+                soloed,
+            })
+        }
+        .OutputRenamed { output, name } => {
+            let found = false
+            let n = snapshot.outputs.len()
+            let i: u64 = 0
+            while i < n {
+                if snapshot.outputs[i].output == output {
+                    let status = snapshot.outputs[i].clone()
+                    status.name = name.clone()
+                    snapshot.outputs[i] = status
+                    found = true
+                }
+                i += 1
+            }
+            if !found {
+                fail ClientError.InvalidEvent { reason: "rename names an unknown output" }
+            }
+        }
+        .RecordingChanged { recorder, desired_active } => {
+            let found = false
+            let n = snapshot.recordings.len()
+            let i: u64 = 0
+            while i < n {
+                if snapshot.recordings[i].recorder == recorder {
+                    snapshot.recordings[i].desired_active = desired_active
+                    found = true
+                }
+                i += 1
+            }
+            if !found {
+                snapshot.recordings.push(freemix.protocol.RecordingStatus {
+                    recorder,
+                    desired_active,
+                })
+            }
+        }
+        .StreamChanged { target, desired_running } => {
+            let found = false
+            let n = snapshot.streams.len()
+            let i: u64 = 0
+            while i < n {
+                if snapshot.streams[i].target == target {
+                    snapshot.streams[i].desired_running = desired_running
+                    found = true
+                }
+                i += 1
+            }
+            if !found {
+                snapshot.streams.push(freemix.protocol.StreamStatus {
+                    target,
+                    name: "stream".clone(),
+                    desired_running,
+                    realized: freemix.protocol.StreamRealizedState.Stopped,
+                    detail: Option.None,
+                })
+            }
+        }
+        .ReplayChanged { input, operation, frame } => {
+            replica.last_replay_operation = Option.Some(operation)
+            replica.last_replay_frame = frame
+        }
+        .ReelChanged { reel, name, .. } => {
+            replica.reels.insert(reel, name)
+        }
+        .ReelRemoved { reel } => {
+            let _ = replica.reels.remove(reel)
+        }
+        .PagedChanged { input, page, count, .. } => {
+            replica.paged_pages.insert(input.value, PagedReplica { page, count })
+        }
+        .MediaChanged { input, operation, frame } => {
+            replica.media_frames.insert(input.value, MediaFrameReplica {
+                operation,
+                frame,
+            })
+        }
+        .ScriptChanged { script, script_name, source } => {
+            replica.scripts.insert(script, ScriptReplica {
+                name: script_name,
+                source,
+            })
+        }
+        .ScriptRemoved { script } => {
+            let _ = replica.scripts.remove(script)
+            let _ = replica.script_runs.remove(script)
+        }
+        .ScriptRunChanged { script, run, .. } => {
+            replica.script_runs.insert(script, run)
+        }
+    }
+    replica.revision = received_revision
+    replica.applied_event_count += 1
+    replica.last_event_kind = Option.Some(kind)
+    replica.last_edit_history = Option.Some(event.edit_history.clone())
+    replica.snapshot = Option.Some(snapshot.clone())
+}
+
+/// Applies one validated durable event batch advancing exactly one revision.
+pub fn Replica.apply_durable_batch(
+    mut replica: Replica,
+    batch: freemix.protocol.DurableEventBatch,
+) -> () fails { ClientError } {
+    match (try freemix.protocol.DurableEventBatch.validate(batch.clone())) {
+        .Ok(()) => (),
+        .Err(_) => fail ClientError.InvalidBatch { reason: "durable event batch failed validation" },
+    }
+    let expected_server = match replica.server {
+        .Some(server) => server,
+        .None => fail ClientError.InvalidSnapshot { reason: "durable batch has no base snapshot" },
+    }
+    if batch.cursor.server != expected_server {
+        fail ClientError.IdentityMismatch {
+            expected: expected_server.clone(),
+            received: batch.cursor.server.clone(),
+        }
+    }
+    let expected_revision = replica.revision + 1
+    let received_revision = batch.cursor.revision
+    if received_revision < expected_revision {
+        fail ClientError.StaleBatch { expected_revision, received_revision }
+    }
+    if received_revision > expected_revision {
+        fail ClientError.ResyncRequired { expected_revision, received_revision }
+    }
+    let event_count = batch.events.len()
+    let last_kind: Option<str> = match batch.events.get_cloned(event_count - 1) {
+        .Some(event) => Option.Some(event.event_type),
+        .None => Option.None,
+    }
+    replica.revision = received_revision
+    replica.durable_batches_applied += 1
+    replica.applied_event_count += event_count
+    replica.last_event_kind = last_kind
+}

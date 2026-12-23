@@ -1,0 +1,225 @@
+/// Deterministic dependency ordering, Kahn topological sort and cycle witnesses.
+namespace freemix.graph
+
+pub fn node_id_cmp(a: NodeId, b: NodeId) -> std.Ordering {
+    std.text.cmp(a.as_str(), b.as_str())
+}
+
+pub fn push_sorted_node(mut ids: Vec<NodeId>, id: NodeId) {
+    let n: u64 = ids.len()
+    let pos: u64 = n
+    for i in 0..n {
+        if node_id_cmp(id, ids[i]) is .Less {
+            pos = i
+            break
+        }
+    }
+    if pos == n {
+        ids.push(id.clone())
+        return
+    }
+    ids.push(id.clone())
+    let j: u64 = n
+    while j > pos {
+        std.Vec.swap(mut ids, j, j - 1u64)
+        j -= 1u64
+    }
+}
+
+pub fn sorted_node_ids(graph: EditableGraph) -> Vec<NodeId> {
+    let ids: Vec<NodeId> = std.Vec.with_capacity<NodeId>(graph.node_count())
+    for i in 0..graph.node_count() {
+        let node: view Node = graph.nodes()[i]
+        ids.push(node.id.clone())
+    }
+    let sorted: Vec<NodeId> = std.Vec.with_capacity<NodeId>(ids.len())
+    for i in 0..ids.len() {
+        push_sorted_node(mut sorted, ids[i].clone())
+    }
+    sorted
+}
+
+pub fn waypoint_id_cmp(a: PortId, b: PortId) -> std.Ordering {
+    std.text.cmp(a.as_str(), b.as_str())
+}
+
+pub fn push_sorted_port(mut ids: Vec<PortId>, id: PortId) {
+    let n: u64 = ids.len()
+    let pos: u64 = n
+    for i in 0..n {
+        if waypoint_id_cmp(id, ids[i]) is .Less {
+            pos = i
+            break
+        }
+    }
+    if pos == n {
+        ids.push(id.clone())
+        return
+    }
+    ids.push(id.clone())
+    let j: u64 = n
+    while j > pos {
+        std.Vec.swap(mut ids, j, j - 1u64)
+        j -= 1u64
+    }
+}
+
+/// Sorted port ids of a node's inputs.
+pub fn sorted_input_ids(node: Node) -> Vec<PortId> {
+    let out: Vec<PortId> = std.Vec.with_capacity<PortId>(node.inputs.len())
+    for key in node.inputs.keys_view() {
+        push_sorted_port(mut out, key.clone())
+    }
+    out
+}
+
+/// Sorted port ids of a node's outputs.
+pub fn sorted_output_ids(node: Node) -> Vec<PortId> {
+    let out: Vec<PortId> = std.Vec.with_capacity<PortId>(node.outputs.len())
+    for key in node.outputs.keys_view() {
+        push_sorted_port(mut out, key.clone())
+    }
+    out
+}
+
+priv fn graph_node(graph: EditableGraph, id: NodeId) -> Option<Node> {
+    graph.node(id)
+}
+
+/// Dependency targets of `source`: edges leaving a non-cycle-breaking source.
+pub fn dependency_neighbors(graph: EditableGraph, source: NodeId) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    for i in 0..graph.edge_count() {
+        let edge: Edge = graph.edges()[i].clone()
+        if edge.from.node != source { continue }
+        match graph_node(graph, source) {
+            .Some(node) => if node.cycle_policy is .BreaksCycle { return out },
+            .None => {},
+        }
+        match graph_node(graph, edge.to.node) {
+            .Some(_) => if !out.contains(edge.to.node.clone()) {
+                push_sorted_node(mut out, edge.to.node.clone())
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+/// Runs Kahn's algorithm over dependency edges. Returns the deterministic
+/// topological order of every emitted node plus the leftover nodes (leftover
+/// is nonempty exactly when the dependency graph contains a cycle).
+pub fn kahn(graph: EditableGraph) -> (Vec<NodeId>, Vec<NodeId>) {
+    let all: Vec<NodeId> = sorted_node_ids(graph)
+    let indegree: Map<NodeId, u64> = Map.new()
+    for i in 0..all.len() {
+        indegree.insert(all[i].clone(), 0u64)
+    }
+    let adjacency: Map<NodeId, Vec<NodeId>> = Map.new()
+    for i in 0..all.len() {
+        let src: NodeId = all[i].clone()
+        let neighbors: Vec<NodeId> = dependency_neighbors(graph, src.clone())
+        let degree: u64 = 0u64
+        for j in 0..neighbors.len() {
+            let t: NodeId = neighbors[j].clone()
+            degree = (indegree.lookup(t.clone()) ?? 0u64) + 1u64
+            indegree.insert(t, degree)
+        }
+        adjacency.insert(src, neighbors)
+    }
+    let ready: Vec<NodeId> = []
+    for i in 0..all.len() {
+        if (indegree.lookup(all[i].clone()) ?? 0u64) == 0u64 {
+            push_sorted_node(mut ready, all[i].clone())
+        }
+    }
+    let order: Vec<NodeId> = std.Vec.with_capacity<NodeId>(all.len())
+    while ready.len() > 0u64 {
+        let node: NodeId = match std.Vec.try_remove(mut ready, 0u64) {
+            .Some(v) => v,
+            .None => break,
+        }
+        order.push(node.clone())
+        let neighbors: Vec<NodeId> = adjacency.lookup(node.clone()) ?? []
+        for j in 0..neighbors.len() {
+            let target: NodeId = neighbors[j].clone()
+            let cur: u64 = indegree.lookup(target.clone()) ?? 0u64
+            if cur == 0u64 { continue }
+            let next: u64 = cur - 1u64
+            indegree.insert(target.clone(), next)
+            if next == 0u64 {
+                push_sorted_node(mut ready, target)
+            }
+        }
+    }
+    let leftover: Vec<NodeId> = []
+    for i in 0..all.len() {
+        if !order.contains(all[i].clone()) {
+            leftover.push(all[i].clone())
+        }
+    }
+    (order, leftover)
+}
+
+/// Topological order of a validated acyclic graph.
+pub fn topological_order(graph: EditableGraph) -> Vec<NodeId> {
+    let (order, _leftover): (Vec<NodeId>, Vec<NodeId>) = kahn(graph)
+    order
+}
+
+@derive(Eq, Show)
+priv struct CycleFrame {
+    node: NodeId
+    next_idx: u64
+}
+
+priv fn path_position(path: Vec<NodeId>, id: NodeId) -> u64 {
+    for i in 0..path.len() {
+        if path[i] == id { return i }
+    }
+    std.u64.MAX
+}
+
+/// Finds one concrete dependency cycle as a witness path, if any exists.
+pub fn find_cycle_witness(graph: EditableGraph) -> Option<Vec<NodeId>> {
+    let all: Vec<NodeId> = sorted_node_ids(graph)
+    let done: Vec<NodeId> = []
+    for i in 0..all.len() {
+        let start: NodeId = all[i].clone()
+        if done.contains(start.clone()) { continue }
+        let path: Vec<NodeId> = []
+        let frames: Vec<CycleFrame> = []
+        path.push(start.clone())
+        frames.push(CycleFrame { node: start.clone(), next_idx: 0u64 })
+        while frames.len() > 0u64 {
+            let top: u64 = frames.len() - 1u64
+            let current: NodeId = frames[top].node.clone()
+            let neighbors: Vec<NodeId> = dependency_neighbors(graph, current.clone())
+            let next_idx: u64 = frames[top].next_idx
+            if next_idx >= neighbors.len() {
+                let _ = std.Vec.try_pop(mut frames)
+                let finished: NodeId = match std.Vec.try_pop(mut path) {
+                    .Some(v) => v,
+                    .None => current,
+                }
+                if !done.contains(finished.clone()) { done.push(finished) }
+                continue
+            }
+            frames[top].next_idx = next_idx + 1u64
+            let next: NodeId = neighbors[next_idx].clone()
+            let pos: u64 = path_position(path, next.clone())
+            if pos != std.u64.MAX {
+                let cycle: Vec<NodeId> = []
+                for j in pos..path.len() {
+                    cycle.push(path[j].clone())
+                }
+                cycle.push(next)
+                return .Some(cycle)
+            }
+            if done.contains(next.clone()) { continue }
+            path.push(next.clone())
+            frames.push(CycleFrame { node: next, next_idx: 0u64 })
+        }
+    }
+    .None
+}

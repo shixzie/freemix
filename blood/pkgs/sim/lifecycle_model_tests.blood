@@ -1,0 +1,98 @@
+namespace freemix.sim
+
+@derive(Copy, Eq, Hash)
+priv enum LifecycleAct {
+    Start
+    Pause
+    Resume
+    Stop
+    FinishStop
+    Tick
+}
+
+@derive(Copy, Eq, Hash)
+priv struct LifecycleModelState {
+    life: PipelineLifecycle
+    started: bool
+    stop_requested: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv struct LifecycleModel {}
+
+priv fn lifecycle_act_to_action(a: LifecycleAct) -> PipelineAction {
+    match a {
+        .Start => .Start
+        .Pause => .Pause
+        .Resume => .Resume
+        .Stop => .Stop
+        .FinishStop => .FinishStop
+        .Tick => .Tick
+    }
+}
+
+impl verify.Model<LifecycleModelState, LifecycleAct> for LifecycleModel {
+    fn init(m: Self, mut out: Vec<LifecycleModelState>) {
+        out.push(LifecycleModelState {
+            life: .Created,
+            started: false,
+            stop_requested: false,
+        })
+    }
+
+    fn actions(m: Self, s: LifecycleModelState, mut out: Vec<LifecycleAct>) {
+        out.push(LifecycleAct.Start)
+        out.push(LifecycleAct.Pause)
+        out.push(LifecycleAct.Resume)
+        out.push(LifecycleAct.Stop)
+        out.push(LifecycleAct.FinishStop)
+        out.push(LifecycleAct.Tick)
+    }
+
+    fn step(m: Self, s: LifecycleModelState, a: LifecycleAct) -> Option<LifecycleModelState> {
+        let action = lifecycle_act_to_action(a)
+        let next_opt: Option<PipelineLifecycle> = try {
+            .Some(lifecycle_transition(s.life, action)?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(next) = next_opt else { return .None }
+        let started = s.started || action == .Start
+        let stop_requested = s.stop_requested || action == .Stop
+        .Some(LifecycleModelState { life: next, started, stop_requested })
+    }
+
+    fn check(m: Self, s: LifecycleModelState, mut broken: Vec<verify.FailureId>) {
+        if s.life == .Created && (s.started || s.stop_requested) {
+            broken.push(verify.FailureId.invariant("lifecycle", .Custom("created-must-be-pristine")))
+        }
+        if s.life != .Created && !s.started {
+            broken.push(verify.FailureId.invariant("lifecycle", .Custom("advanced-before-start")))
+        }
+        if (s.life == .Stopping || s.life == .Stopped) && !s.stop_requested {
+            broken.push(verify.FailureId.invariant("lifecycle", .Custom("stopped-without-request")))
+        }
+        if s.life == .Stopped && (!s.started || !s.stop_requested) {
+            broken.push(verify.FailureId.invariant("lifecycle", .Custom("illegal-stopped")))
+        }
+    }
+}
+
+impl verify.Named<LifecycleAct> for LifecycleModel {
+    fn action_name(m: Self, a: LifecycleAct) -> str {
+        match a {
+            .Start => "start"
+            .Pause => "pause"
+            .Resume => "resume"
+            .Stop => "stop"
+            .FinishStop => "finish-stop"
+            .Tick => "tick"
+        }
+    }
+}
+
+test "pipeline lifecycle model check proves reachable-state invariants" {
+    let sp = verify.spec<LifecycleModel, LifecycleModelState, LifecycleAct>(LifecycleModel {})
+    let report = sp.try_explore(.{ name: "pipeline_lifecycle", max_states: .Some(10_000u64) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}

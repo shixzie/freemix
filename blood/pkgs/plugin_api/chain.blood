@@ -1,0 +1,323 @@
+namespace freemix.plugin_api
+
+/// Most plugins one ordered chain holds.
+pub const MAX_PLUGIN_CHAIN_SLOTS: u64 = 8
+/// Most frames of latency one slot may report.
+pub const MAX_PLUGIN_LATENCY_FRAMES: u32 = 60_000
+/// Most parameters one slot may hold.
+pub const MAX_PLUGIN_PARAMETERS: u64 = 64
+/// Longest parameter name, in bytes.
+pub const MAX_PLUGIN_PARAMETER_NAME_BYTES: u64 = 64
+
+/// One named plugin parameter stored as an `f32` bit pattern so a slot stays
+/// exactly comparable and serializable.
+@derive(Eq, Show)
+pub struct PluginParameter {
+    pub name: str,
+    pub bits: u32,
+}
+
+/// One plugin's place in an ordered chain.
+@derive(Eq, Show)
+pub struct PluginSlot {
+    pub plugin: PluginId,
+    pub bypassed: bool,
+    pub latency_frames: u32,
+    pub snapshot: Option<StateSnapshot>,
+    pub parameters: Vec<PluginParameter>,
+}
+
+pub fn PluginSlot.new(plugin: PluginId) -> PluginSlot {
+    PluginSlot {
+        plugin: plugin.clone(),
+        bypassed: false,
+        latency_frames: 0,
+        snapshot: .None,
+        parameters: Vec.new(),
+    }
+}
+
+pub fn PluginSlot.plugin(slot: PluginSlot) -> PluginId { slot.plugin.clone() }
+pub fn PluginSlot.is_bypassed(slot: PluginSlot) -> bool { slot.bypassed }
+pub fn PluginSlot.latency_frames(slot: PluginSlot) -> u32 { slot.latency_frames }
+pub fn PluginSlot.snapshot(slot: PluginSlot) -> Option<StateSnapshot> { slot.snapshot.clone() }
+
+pub fn PluginSlot.set_bypassed(mut slot: PluginSlot, bypassed: bool) {
+    slot.bypassed = bypassed
+}
+
+pub fn PluginSlot.set_latency(mut slot: PluginSlot, frames: u32) -> () fails { PluginChainError } {
+    if frames > MAX_PLUGIN_LATENCY_FRAMES {
+        fail PluginChainError.LatencyTooLarge { frames, maximum: MAX_PLUGIN_LATENCY_FRAMES }
+    }
+    slot.latency_frames = frames
+}
+
+pub fn PluginSlot.store_snapshot(
+    mut slot: PluginSlot,
+    snapshot: StateSnapshot,
+) -> () fails { PluginChainError } {
+    if snapshot.plugin_id != slot.plugin {
+        fail PluginChainError.SnapshotPluginMismatch {
+            expected: slot.plugin.clone(),
+            found: snapshot.plugin_id.clone(),
+        }
+    }
+    slot.snapshot = .Some(snapshot.clone())
+}
+
+pub fn PluginSlot.clear_snapshot(mut slot: PluginSlot) {
+    slot.snapshot = .None
+}
+
+pub fn PluginSlot.parameter(slot: PluginSlot, name: str) -> Option<f32> {
+    for entry in slot.parameters {
+        if entry.name == name { return .Some(std.f32.from_bits(entry.bits)) }
+    }
+    .None
+}
+
+pub fn PluginSlot.parameter_count(slot: PluginSlot) -> u64 { slot.parameters.len() }
+
+pub fn PluginSlot.set_parameter(
+    mut slot: PluginSlot,
+    name: str,
+    value: f32,
+) -> () fails { PluginChainError } {
+    if name.is_empty() || name.len() > MAX_PLUGIN_PARAMETER_NAME_BYTES {
+        fail PluginChainError.ParameterNameTooLong { maximum: MAX_PLUGIN_PARAMETER_NAME_BYTES }
+    }
+    if !std.f32.is_finite(value) { fail PluginChainError.InvalidParameterValue }
+    let bits = std.f32.to_bits(value)
+    let i: u64 = 0
+    while i < slot.parameters.len() {
+        let entry = slot.parameters[i]
+        if entry.name == name {
+            slot.parameters[i] = PluginParameter { name: name.clone(), bits }
+            return ()
+        }
+        i += 1
+    }
+    if slot.parameters.len() >= MAX_PLUGIN_PARAMETERS {
+        fail PluginChainError.TooManyParameters { maximum: MAX_PLUGIN_PARAMETERS }
+    }
+    slot.parameters.push(PluginParameter { name: name.clone(), bits })
+}
+
+pub fn PluginSlot.clear_parameter(mut slot: PluginSlot, name: str) -> Option<f32> {
+    let i: u64 = 0
+    while i < slot.parameters.len() {
+        if slot.parameters[i].name == name {
+            let old = slot.parameters[i].bits
+            let _ = try { slot.parameters.remove(i)?; true } catch { std.NotFound { .. } => false }
+            return .Some(std.f32.from_bits(old))
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The ordered plugins of one audio or video path.
+@derive(Eq, Show)
+pub struct PluginChain {
+    slots: Vec<PluginSlot>,
+}
+
+pub fn PluginChain.new() -> PluginChain { PluginChain { slots: Vec.new() } }
+
+pub fn PluginChain.slots(chain: PluginChain) -> Vec<PluginSlot> { chain.slots.clone() }
+pub fn PluginChain.len(chain: PluginChain) -> u64 { chain.slots.len() }
+pub fn PluginChain.is_empty(chain: PluginChain) -> bool { chain.slots.is_empty() }
+pub fn PluginChain.slot_at(chain: PluginChain, index: u64) -> Option<PluginSlot> {
+    if index >= chain.slots.len() { return .None }
+    .Some(chain.slots[index].clone())
+}
+
+pub fn PluginChain.contains(chain: PluginChain, plugin: PluginId) -> bool {
+    for slot in chain.slots {
+        if slot.plugin == plugin { return true }
+    }
+    false
+}
+
+pub fn PluginChain.slot(chain: PluginChain, plugin: PluginId) -> Option<PluginSlot> {
+    for slot in chain.slots {
+        if slot.plugin == plugin { return .Some(slot.clone()) }
+    }
+    .None
+}
+
+pub fn PluginChain.require_slot(
+    chain: PluginChain,
+    plugin: PluginId,
+) -> PluginSlot fails { PluginChainError } {
+    let found = PluginChain.slot(chain, plugin)
+    if found is .None { fail PluginChainError.UnknownPlugin(plugin.clone()) }
+    found ?? PluginSlot.new(PluginId.new(""))
+}
+
+priv fn slot_plugin_id(chain: PluginChain, plugin: PluginId) -> Option<u64> {
+    let i: u64 = 0
+    while i < chain.slots.len() {
+        if chain.slots[i].plugin == plugin { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn PluginChain.insert(
+    mut chain: PluginChain,
+    index: u64,
+    slot: PluginSlot,
+) -> () fails { PluginChainError } {
+    let len = chain.slots.len()
+    if index > len { fail PluginChainError.OutOfRange { index, len } }
+    if PluginChain.contains(chain, slot.plugin) {
+        fail PluginChainError.DuplicatePlugin(slot.plugin.clone())
+    }
+    if len >= MAX_PLUGIN_CHAIN_SLOTS {
+        fail PluginChainError.TooManySlots { maximum: MAX_PLUGIN_CHAIN_SLOTS }
+    }
+    insert_slot_unchecked(mut chain.slots, index, slot)
+}
+
+priv fn insert_slot_unchecked(mut slots: Vec<PluginSlot>, at: u64, slot: PluginSlot) {
+    slots.push(slot.clone())
+    let j = slots.len() - 1
+    while j > at {
+        slots[j] = slots[j - 1].clone()
+        j -= 1
+    }
+    slots[at] = slot.clone()
+}
+
+pub fn PluginChain.push(mut chain: PluginChain, slot: PluginSlot) -> () fails { PluginChainError } {
+    let len = chain.slots.len()
+    PluginChain.insert(mut chain, len, slot)?
+}
+
+pub fn PluginChain.remove(mut chain: PluginChain, index: u64) -> Option<PluginSlot> {
+    if index >= chain.slots.len() { return .None }
+    let removed = try {
+        chain.slots.remove(index)?
+    } catch {
+        std.NotFound { .. } => PluginSlot.new(PluginId.new(""))
+    }
+    .Some(removed)
+}
+
+pub fn PluginChain.move_to(
+    mut chain: PluginChain,
+    from: u64,
+    to: u64,
+) -> () fails { PluginChainError } {
+    let len = chain.slots.len()
+    if from >= len { fail PluginChainError.OutOfRange { index: from, len } }
+    if to >= len { fail PluginChainError.OutOfRange { index: to, len } }
+    if from != to {
+        let slot = try {
+            chain.slots.remove(from)?
+        } catch {
+            std.NotFound { .. } => PluginSlot.new(PluginId.new(""))
+        }
+        insert_slot_unchecked(mut chain.slots, to, slot)
+    }
+}
+
+pub fn PluginChain.set_bypassed(
+    mut chain: PluginChain,
+    index: u64,
+    bypassed: bool,
+) -> () fails { PluginChainError } {
+    let len = chain.slots.len()
+    if index >= len { fail PluginChainError.OutOfRange { index, len } }
+    chain.slots[index].bypassed = bypassed
+}
+
+pub fn PluginChain.set_latency(
+    mut chain: PluginChain,
+    index: u64,
+    frames: u32,
+) -> () fails { PluginChainError } {
+    let len = chain.slots.len()
+    if index >= len { fail PluginChainError.OutOfRange { index, len } }
+    if frames > MAX_PLUGIN_LATENCY_FRAMES {
+        fail PluginChainError.LatencyTooLarge { frames, maximum: MAX_PLUGIN_LATENCY_FRAMES }
+    }
+    chain.slots[index].latency_frames = frames
+}
+
+pub fn PluginChain.set_parameter(
+    mut chain: PluginChain,
+    index: u64,
+    name: str,
+    value: f32,
+) -> () fails { PluginChainError } {
+    let len = chain.slots.len()
+    if index >= len { fail PluginChainError.OutOfRange { index, len } }
+    let slot = chain.slots[index].clone()
+    PluginSlot.set_parameter(mut slot, name, value)?
+    chain.slots[index] = slot
+}
+
+pub fn PluginChain.store_snapshot(
+    mut chain: PluginChain,
+    index: u64,
+    snapshot: StateSnapshot,
+) -> () fails { PluginChainError } {
+    let len = chain.slots.len()
+    if index >= len { fail PluginChainError.OutOfRange { index, len } }
+    let slot = chain.slots[index].clone()
+    PluginSlot.store_snapshot(mut slot, snapshot)?
+    chain.slots[index] = slot
+}
+
+pub fn PluginChain.set_plugin_bypassed(
+    mut chain: PluginChain,
+    plugin: PluginId,
+    bypassed: bool,
+) -> () fails { PluginChainError } {
+    let found = slot_plugin_id(chain, plugin)
+    if found is .None { fail PluginChainError.UnknownPlugin(plugin.clone()) }
+    let index = found ?? 0
+    let len = chain.slots.len()
+    if index >= len { fail PluginChainError.OutOfRange { index, len } }
+    chain.slots[index].bypassed = bypassed
+}
+
+/// The latency every parallel path must be delayed by: the sum of the active
+/// slots' latencies. Bounded by 8 slots x 60,000 frames, so it cannot overflow.
+pub fn PluginChain.effective_latency_frames(chain: PluginChain) -> u32 {
+    let total: u32 = 0
+    for slot in chain.slots {
+        if !slot.bypassed {
+            total = total + slot.latency_frames
+        }
+    }
+    total
+}
+
+/// The plugins that process media, in order.
+pub fn PluginChain.active_plugins(chain: PluginChain) -> Vec<PluginId> {
+    let out: Vec<PluginId> = Vec.new()
+    for slot in chain.slots {
+        if !slot.bypassed {
+            out.push(slot.plugin.clone())
+        }
+    }
+    out
+}
+
+/// Why a chain edit was refused.
+@derive(Eq, Show)
+pub enum PluginChainError {
+    TooManySlots { maximum: u64 }
+    DuplicatePlugin(PluginId)
+    OutOfRange { index: u64, len: u64 }
+    LatencyTooLarge { frames: u32, maximum: u32 }
+    SnapshotPluginMismatch { expected: PluginId, found: PluginId }
+    ParameterNameTooLong { maximum: u64 }
+    InvalidParameterValue
+    TooManyParameters { maximum: u64 }
+    UnknownPlugin(PluginId)
+}

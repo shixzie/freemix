@@ -1,0 +1,864 @@
+namespace freemix.io
+
+// PipeWire SPA pod binary wire format (little-endian): safe encoder and
+// bounds-checked parser for the pod types a raw video/audio stream
+// negotiates, ported from fm-io-pipewire::pod and sys constants.
+
+pub const PIPEWIRE_LIBRARY: str = "libpipewire-0.3.so.0"
+pub const PIPEWIRE_STREAM_EVENTS_VERSION: u64 = 2
+pub const PIPEWIRE_PROXY_EVENTS_VERSION: u64 = 1
+pub const PIPEWIRE_STATE_ERROR: i64 = -1
+pub const PIPEWIRE_STATE_UNCONNECTED: i64 = 0
+pub const PIPEWIRE_STATE_PAUSED: i64 = 2
+pub const PIPEWIRE_STATE_STREAMING: i64 = 3
+pub const PIPEWIRE_DIRECTION_INPUT: i64 = 0
+pub const PIPEWIRE_FLAGS_AUTOCONNECT_MAP_BUFFERS_DONT_RECONNECT: i64 = 37
+pub const PIPEWIRE_CHUNK_CORRUPTED: i64 = 1
+pub const PIPEWIRE_MAX_OBJECT_DEPTH: u64 = 8
+pub const PIPEWIRE_MAX_U32: u64 = 4_294_967_295
+
+pub const PW_TYPE_NONE: u64 = 1
+pub const PW_TYPE_ID: u64 = 3
+pub const PW_TYPE_INT: u64 = 4
+pub const PW_TYPE_RECTANGLE: u64 = 10
+pub const PW_TYPE_FRACTION: u64 = 11
+pub const PW_TYPE_OBJECT: u64 = 15
+pub const PW_TYPE_CHOICE: u64 = 19
+pub const PW_TYPE_OBJECT_FORMAT: u64 = 0x4_0003
+pub const PW_TYPE_OBJECT_PARAM_BUFFERS: u64 = 0x4_0004
+
+pub const PW_PARAM_ENUM_FORMAT: u64 = 3
+pub const PW_PARAM_FORMAT: u64 = 4
+pub const PW_PARAM_BUFFERS: u64 = 5
+pub const PW_PARAM_BUFFERS_DATA_TYPE: u64 = 6
+
+pub const PW_FORMAT_MEDIA_TYPE: u64 = 1
+pub const PW_FORMAT_MEDIA_SUBTYPE: u64 = 2
+pub const PW_FORMAT_VIDEO_FORMAT: u64 = 0x2_0001
+pub const PW_FORMAT_VIDEO_SIZE: u64 = 0x2_0003
+pub const PW_FORMAT_VIDEO_FRAMERATE: u64 = 0x2_0004
+pub const PW_FORMAT_AUDIO_FORMAT: u64 = 0x1_0001
+pub const PW_FORMAT_AUDIO_RATE: u64 = 0x1_0003
+pub const PW_FORMAT_AUDIO_CHANNELS: u64 = 0x1_0004
+
+pub const PW_MEDIA_TYPE_AUDIO: u64 = 1
+pub const PW_MEDIA_TYPE_VIDEO: u64 = 2
+pub const PW_MEDIA_SUBTYPE_RAW: u64 = 1
+
+pub const PW_VIDEO_RGBX: u64 = 7
+pub const PW_VIDEO_BGRX: u64 = 8
+pub const PW_VIDEO_XRGB: u64 = 9
+pub const PW_VIDEO_XBGR: u64 = 10
+pub const PW_VIDEO_RGBA: u64 = 11
+pub const PW_VIDEO_BGRA: u64 = 12
+pub const PW_VIDEO_ARGB: u64 = 13
+pub const PW_VIDEO_ABGR: u64 = 14
+
+pub const PW_DATA_MEM_PTR: u64 = 1
+pub const PW_DATA_MEM_FD: u64 = 2
+
+@derive(Eq, Show)
+pub enum PipewirePodError {
+    Truncated { need: u64, have: u64 }
+    Malformed { detail: str }
+    TooDeep { maximum: u64 }
+    Unencodable { detail: str }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PipewireChoiceKind {
+    None
+    Range
+    Step
+    Enum
+    Flags
+}
+
+pub fn PipewireChoiceKind.raw(k: PipewireChoiceKind) -> u64 {
+    match k {
+        .None => 0
+        .Range => 1
+        .Step => 2
+        .Enum => 3
+        .Flags => 4
+    }
+}
+
+pub fn pipewire_choice_kind_from_raw(raw: u64) -> Option<PipewireChoiceKind> {
+    match raw {
+        0 => .Some(.None)
+        1 => .Some(.Range)
+        2 => .Some(.Step)
+        3 => .Some(.Enum)
+        4 => .Some(.Flags)
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct PipewireProperty {
+    pub key: u64
+    pub value: PipewirePodValue
+}
+
+@derive(Eq, Show)
+pub struct PipewirePodObject {
+    pub type_id: u64
+    pub id: u64
+    pub properties: Vec<PipewireProperty>
+}
+
+pub fn PipewirePodObject.get(o: PipewirePodObject, key: u64) -> Option<PipewirePodValue> {
+    for p in o.properties {
+        if p.key == key { return .Some(p.value.clone()) }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub enum PipewirePodValue {
+    Id { value: u64 }
+    Int { value: i64 }
+    Rectangle { width: u64, height: u64 }
+    Fraction { num: u64, denom: u64 }
+    Choice { kind: PipewireChoiceKind, values: Vec<PipewirePodValue> }
+    Object { object: PipewirePodObject }
+    Other { type_id: u64 }
+}
+
+pub fn PipewirePodValue.current(v: PipewirePodValue) -> Option<PipewirePodValue> {
+    match v {
+        .Choice { kind: _, values } => {
+            if values.len() == 0 { .None } else { .Some(values[0].clone()) }
+        }
+        other => .Some(other.clone()),
+    }
+}
+
+@derive(Eq, Show)
+priv struct PwEncodedBody {
+    type_id: u64
+    body: Vec<u8>
+}
+
+priv fn pw_pad8(size: u64) -> u64 {
+    (size + 7) / 8 * 8
+}
+
+priv fn pw_u32(value: u64, what: str) -> u32 fails { PipewirePodError } {
+    if value > PIPEWIRE_MAX_U32 {
+        fail PipewirePodError.Unencodable { detail: "${what} exceeds u32" }
+    }
+    value.to_u32()
+}
+
+priv fn pw_word(bytes: [u8], at: u64, what: str) -> u64 fails { PipewirePodError } {
+    match io_u32_le(bytes, at) {
+        .Some(v) => v.to_u64(),
+        .None => fail PipewirePodError.Truncated { need: at + 4, have: bytes.len() },
+    }
+}
+
+priv fn pw_encode_body(v: PipewirePodValue) -> PwEncodedBody fails { PipewirePodError } {
+    let body: Vec<u8> = []
+    match v.clone() {
+        .Id { value } => {
+            body.push_u32_le(pw_u32(value, "id")?)
+            PwEncodedBody { type_id: PW_TYPE_ID, body }
+        }
+        .Int { value } => {
+            if value < -2_147_483_648 || value > 2_147_483_647 {
+                fail PipewirePodError.Unencodable { detail: "int exceeds i32" }
+            }
+            body.push_u32_le(value.to_u32())
+            PwEncodedBody { type_id: PW_TYPE_INT, body }
+        }
+        .Rectangle { width, height } => {
+            body.push_u32_le(pw_u32(width, "rectangle width")?)
+            body.push_u32_le(pw_u32(height, "rectangle height")?)
+            PwEncodedBody { type_id: PW_TYPE_RECTANGLE, body }
+        }
+        .Fraction { num, denom } => {
+            body.push_u32_le(pw_u32(num, "fraction numerator")?)
+            body.push_u32_le(pw_u32(denom, "fraction denominator")?)
+            PwEncodedBody { type_id: PW_TYPE_FRACTION, body }
+        }
+        .Choice { kind, values } => {
+            if values.len() == 0 {
+                fail PipewirePodError.Unencodable { detail: "empty choice" }
+            }
+            let elements: Vec<PwEncodedBody> = []
+            let ei: u64 = 0
+            while ei < values.len() {
+                let element = values[ei].clone()
+                match element.clone() {
+                    .Choice { .. } | .Object { .. } => {
+                        fail PipewirePodError.Unencodable { detail: "nested choice or object element" }
+                    }
+                    _ => (),
+                }
+                elements.push(pw_encode_body(element)?)
+                ei += 1
+            }
+            let first = match elements.get_cloned(0) {
+                .Some(e) => e,
+                .None => fail PipewirePodError.Unencodable { detail: "empty choice" },
+            }
+            let child_type = first.type_id
+            let child_size = first.body.len()
+            for e in elements.clone() {
+                if e.type_id != child_type || e.body.len() != child_size {
+                    fail PipewirePodError.Unencodable { detail: "mixed choice elements" }
+                }
+            }
+            body.push_u32_le(kind.raw().to_u32())
+            body.push_u32_le(0)
+            body.push_u32_le(pw_u32(child_size, "choice child size")?)
+            body.push_u32_le(pw_u32(child_type, "choice child type")?)
+            for e in move elements {
+                body.push_bytes(e.body)
+            }
+            PwEncodedBody { type_id: PW_TYPE_CHOICE, body }
+        }
+        .Object { object } => {
+            body.push_u32_le(pw_u32(object.type_id, "object type")?)
+            body.push_u32_le(pw_u32(object.id, "object id")?)
+            for p in move object.properties {
+                body.push_u32_le(pw_u32(p.key, "property key")?)
+                body.push_u32_le(0)
+                let encoded = pw_encode_pod(p.value)?
+                body.push_bytes(encoded)
+            }
+            PwEncodedBody { type_id: PW_TYPE_OBJECT, body }
+        }
+        .Other { type_id: _ } => {
+            fail PipewirePodError.Unencodable { detail: "cannot encode Other pod" }
+        }
+    }
+}
+
+priv fn pw_encode_pod(v: PipewirePodValue) -> Vec<u8> fails { PipewirePodError } {
+    let encoded = pw_encode_body(v)?
+    let size = encoded.body.len()
+    if size > PIPEWIRE_MAX_U32 {
+        fail PipewirePodError.Unencodable { detail: "pod body exceeds u32" }
+    }
+    let type_word = pw_u32(encoded.type_id, "pod type")?
+    let padded = pw_pad8(size)
+    let out: Vec<u8> = []
+    out.push_u32_le(size.to_u32())
+    out.push_u32_le(type_word)
+    out.push_bytes(encoded.body)
+    let i: u64 = 0
+    while i < padded - size {
+        out.push_byte(0)
+        i += 1
+    }
+    out
+}
+
+pub fn PipewirePodValue.encode(v: PipewirePodValue) -> Vec<u8> fails { PipewirePodError } {
+    pw_encode_pod(v)?
+}
+
+pub fn pipewire_pod_encode(v: PipewirePodValue) -> Vec<u8> fails { PipewirePodError } {
+    pw_encode_pod(v)?
+}
+
+priv fn pw_decode_nested(bytes: [u8], depth: u64) -> PipewirePodValue fails { PipewirePodError } {
+    if bytes.len() < 8 {
+        fail PipewirePodError.Truncated { need: 8, have: bytes.len() }
+    }
+    let size = pw_word(bytes, 0, "pod size")?
+    if size > bytes.len() - 8 {
+        fail PipewirePodError.Truncated { need: 8 + size, have: bytes.len() }
+    }
+    let type_id = pw_word(bytes, 4, "pod type")?
+    let body = bytes[8..8 + size]
+    pw_decode_body(type_id, body, depth)?
+}
+
+priv fn pw_decode_body(type_id: u64, body: [u8], depth: u64) -> PipewirePodValue fails { PipewirePodError } {
+    match type_id {
+        PW_TYPE_ID => {
+            let value = pw_word(body, 0, "id body")?
+            .Id { value }
+        }
+        PW_TYPE_INT => {
+            let raw = pw_word(body, 0, "int body")?
+            .Int { value: raw.to_u32().to_i32().to_i64() }
+        }
+        PW_TYPE_RECTANGLE => {
+            if body.len() < 8 {
+                fail PipewirePodError.Truncated { need: 8, have: body.len() }
+            }
+            let width = pw_word(body, 0, "rectangle width")?
+            let height = pw_word(body, 4, "rectangle height")?
+            .Rectangle { width, height }
+        }
+        PW_TYPE_FRACTION => {
+            if body.len() < 8 {
+                fail PipewirePodError.Truncated { need: 8, have: body.len() }
+            }
+            let num = pw_word(body, 0, "fraction numerator")?
+            let denom = pw_word(body, 4, "fraction denominator")?
+            .Fraction { num, denom }
+        }
+        PW_TYPE_CHOICE => {
+            if body.len() < 16 {
+                fail PipewirePodError.Truncated { need: 16, have: body.len() }
+            }
+            let kind_raw = pw_word(body, 0, "choice kind")?
+            let kind = match pipewire_choice_kind_from_raw(kind_raw) {
+                .Some(k) => k,
+                .None => fail PipewirePodError.Malformed { detail: "unknown choice kind" },
+            }
+            let child_size = pw_word(body, 8, "choice child size")?
+            let child_type = pw_word(body, 12, "choice child type")?
+            if child_size == 0 {
+                fail PipewirePodError.Malformed { detail: "choice element size is zero" }
+            }
+            if child_type == PW_TYPE_CHOICE || child_type == PW_TYPE_OBJECT {
+                fail PipewirePodError.Malformed { detail: "nested choice or object child type" }
+            }
+            if body.len() < 16 {
+                fail PipewirePodError.Truncated { need: 16, have: body.len() }
+            }
+            let elements = body[16..body.len()]
+            if elements.len() == 0 {
+                fail PipewirePodError.Malformed { detail: "choice has no elements" }
+            }
+            if elements.len() % child_size != 0 {
+                fail PipewirePodError.Malformed { detail: "choice elements misaligned" }
+            }
+            let count = elements.len() / child_size
+            let values: Vec<PipewirePodValue> = []
+            let i: u64 = 0
+            while i < count {
+                let start = i * child_size
+                if start > elements.len() || elements.len() - start < child_size {
+                    fail PipewirePodError.Truncated { need: start + child_size, have: elements.len() }
+                }
+                let elem = elements[start..start + child_size]
+                values.push(pw_decode_body(child_type, elem, depth)?)
+                i += 1
+            }
+            .Choice { kind, values }
+        }
+        PW_TYPE_OBJECT => {
+            if depth >= PIPEWIRE_MAX_OBJECT_DEPTH {
+                fail PipewirePodError.TooDeep { maximum: PIPEWIRE_MAX_OBJECT_DEPTH }
+            }
+            if body.len() < 8 {
+                fail PipewirePodError.Truncated { need: 8, have: body.len() }
+            }
+            let object_type = pw_word(body, 0, "object type")?
+            let object_id = pw_word(body, 4, "object id")?
+            let child_depth = depth + 1
+            let properties: Vec<PipewireProperty> = []
+            let at: u64 = 8
+            while at < body.len() {
+                if body.len() - at < 16 {
+                    fail PipewirePodError.Malformed { detail: "truncated object property" }
+                }
+                let key = pw_word(body, at, "property key")?
+                let value_size = pw_word(body, at + 8, "property pod size")?
+                let value = pw_decode_nested(body[at + 8..body.len()], child_depth)?
+                properties.push(PipewireProperty { key, value })
+                let pad = pw_pad8(value_size)
+                let advance = 16 + pad
+                let next = at + advance
+                if next >= body.len() {
+                    at = body.len()
+                } else {
+                    at = next
+                }
+            }
+            .Object { object: PipewirePodObject { type_id: object_type, id: object_id, properties } }
+        }
+        other => .Other { type_id: other },
+    }
+}
+
+pub fn PipewirePodValue.decode(bytes: [u8]) -> PipewirePodValue fails { PipewirePodError } {
+    pw_decode_nested(bytes, 0)?
+}
+
+pub fn pipewire_pod_decode(bytes: [u8]) -> PipewirePodValue fails { PipewirePodError } {
+    pw_decode_nested(bytes, 0)?
+}
+
+pub fn pipewire_video_offer(formats: Vec<u64>) -> Vec<u8> {
+    let list: Vec<u64> = if formats.len() == 0 {
+        [PW_VIDEO_BGRX]
+    } else {
+        formats.clone()
+    }
+    let default_format = list[0]
+    let choices: Vec<PipewirePodValue> = []
+    choices.push(.Id { value: default_format })
+    let i: u64 = 0
+    while i < list.len() {
+        choices.push(.Id { value: list[i] })
+        i += 1
+    }
+    let value = PipewirePodValue.Object {
+        object: PipewirePodObject {
+            type_id: PW_TYPE_OBJECT_FORMAT,
+            id: PW_PARAM_ENUM_FORMAT,
+            properties: [
+                PipewireProperty { key: PW_FORMAT_MEDIA_TYPE, value: .Id { value: PW_MEDIA_TYPE_VIDEO } },
+                PipewireProperty { key: PW_FORMAT_MEDIA_SUBTYPE, value: .Id { value: PW_MEDIA_SUBTYPE_RAW } },
+                PipewireProperty {
+                    key: PW_FORMAT_VIDEO_FORMAT,
+                    value: .Choice { kind: .Enum, values: choices },
+                },
+                PipewireProperty {
+                    key: PW_FORMAT_VIDEO_SIZE,
+                    value: .Choice {
+                        kind: .Range,
+                        values: [
+                            .Rectangle { width: 1920, height: 1080 },
+                            .Rectangle { width: 1, height: 1 },
+                            .Rectangle { width: 16_384, height: 16_384 },
+                        ],
+                    },
+                },
+                PipewireProperty {
+                    key: PW_FORMAT_VIDEO_FRAMERATE,
+                    value: .Choice {
+                        kind: .Range,
+                        values: [
+                            .Fraction { num: 30, denom: 1 },
+                            .Fraction { num: 0, denom: 1 },
+                            .Fraction { num: 1000, denom: 1 },
+                        ],
+                    },
+                },
+            ],
+        },
+    }
+    try { value.encode()? } catch { _ => [] }
+}
+
+pub fn pipewire_shared_memory_buffers() -> Vec<u8> {
+    let mask = (1u64 << PW_DATA_MEM_PTR) | (1u64 << PW_DATA_MEM_FD)
+    let value = PipewirePodValue.Object {
+        object: PipewirePodObject {
+            type_id: PW_TYPE_OBJECT_PARAM_BUFFERS,
+            id: PW_PARAM_BUFFERS,
+            properties: [
+                PipewireProperty {
+                    key: PW_PARAM_BUFFERS_DATA_TYPE,
+                    value: .Choice { kind: .Flags, values: [.Int { value: mask.to_i64() }] },
+                },
+            ],
+        },
+    }
+    try { value.encode()? } catch { _ => [] }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PipewireRawVideo {
+    pub format: u64
+    pub width: u64
+    pub height: u64
+}
+
+priv fn pw_current_id(v: Option<PipewirePodValue>) -> Option<u64> {
+    let value = v?
+    let current = value.current()?
+    match current {
+        .Id { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+pub fn pipewire_raw_video(bytes: [u8]) -> Option<PipewireRawVideo> {
+    let decoded = try { PipewirePodValue.decode(bytes)? } catch { _ => return .None }
+    match decoded {
+        .Object { object } => {
+            if object.type_id != PW_TYPE_OBJECT_FORMAT || object.id != PW_PARAM_FORMAT {
+                return .None
+            }
+            let media = pw_current_id(object.get(PW_FORMAT_MEDIA_TYPE))?
+            let subtype = pw_current_id(object.get(PW_FORMAT_MEDIA_SUBTYPE))?
+            if media != PW_MEDIA_TYPE_VIDEO || subtype != PW_MEDIA_SUBTYPE_RAW {
+                return .None
+            }
+            let format = pw_current_id(object.get(PW_FORMAT_VIDEO_FORMAT))?
+            let size_value = object.get(PW_FORMAT_VIDEO_SIZE)?
+            let size_current = size_value.current()?
+            match size_current {
+                .Rectangle { width, height } => .Some(PipewireRawVideo { format, width, height }),
+                _ => .None,
+            }
+        }
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show)
+priv struct PwIdList {
+    default: u64
+    values: Vec<u64>
+}
+
+priv fn pw_id_list(v: Option<PipewirePodValue>) -> Option<PwIdList> {
+    let value = v?
+    match value {
+        .Id { value } => .Some(PwIdList { default: value, values: [value] })
+        .Choice { kind: _, values } => {
+            let ids: Vec<u64> = []
+            if values.len() == 0 { return .None }
+            let i: u64 = 0
+            while i < values.len() {
+                match values[i].clone() {
+                    .Id { value } => ids.push(value),
+                    _ => return .None,
+                }
+                i += 1
+            }
+            .Some(PwIdList { default: ids[0], values: ids })
+        }
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct PwSizeRange {
+    default_w: u64
+    default_h: u64
+    min_w: u64
+    min_h: u64
+    max_w: u64
+    max_h: u64
+}
+
+priv fn pw_size_range(v: Option<PipewirePodValue>) -> Option<PwSizeRange> {
+    let value = v?
+    match value {
+        .Rectangle { width, height } => .Some(PwSizeRange {
+            default_w: width,
+            default_h: height,
+            min_w: width,
+            min_h: height,
+            max_w: width,
+            max_h: height,
+        }),
+        .Choice { kind: _, values } => {
+            if values.len() == 0 { return .None }
+            let rows: Vec<PwSizeRange> = []
+            let i: u64 = 0
+            while i < values.len() {
+                match values[i].clone() {
+                    .Rectangle { width, height } => {
+                        rows.push(PwSizeRange {
+                            default_w: width,
+                            default_h: height,
+                            min_w: width,
+                            min_h: height,
+                            max_w: width,
+                            max_h: height,
+                        })
+                    }
+                    _ => return .None,
+                }
+                i += 1
+            }
+            let d = rows[0]
+            if rows.len() >= 3 {
+                .Some(PwSizeRange {
+                    default_w: d.default_w,
+                    default_h: d.default_h,
+                    min_w: rows[1].default_w,
+                    min_h: rows[1].default_h,
+                    max_w: rows[2].default_w,
+                    max_h: rows[2].default_h,
+                })
+            } else {
+                .Some(d)
+            }
+        }
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct PwFractionRange {
+    default_num: u64
+    default_den: u64
+    min_num: u64
+    min_den: u64
+    max_num: u64
+    max_den: u64
+}
+
+priv fn pw_fraction_range(v: Option<PipewirePodValue>) -> Option<PwFractionRange> {
+    let value = v?
+    match value {
+        .Fraction { num, denom } => .Some(PwFractionRange {
+            default_num: num,
+            default_den: denom,
+            min_num: num,
+            min_den: denom,
+            max_num: num,
+            max_den: denom,
+        }),
+        .Choice { kind: _, values } => {
+            if values.len() == 0 { return .None }
+            let rows: Vec<PwFractionRange> = []
+            let i: u64 = 0
+            while i < values.len() {
+                match values[i].clone() {
+                    .Fraction { num, denom } => rows.push(PwFractionRange {
+                        default_num: num,
+                        default_den: denom,
+                        min_num: num,
+                        min_den: denom,
+                        max_num: num,
+                        max_den: denom,
+                    }),
+                    _ => return .None,
+                }
+                i += 1
+            }
+            if rows.len() >= 3 {
+                .Some(PwFractionRange {
+                    default_num: rows[0].default_num,
+                    default_den: rows[0].default_den,
+                    min_num: rows[1].default_num,
+                    min_den: rows[1].default_den,
+                    max_num: rows[2].default_num,
+                    max_den: rows[2].default_den,
+                })
+            } else {
+                .Some(rows[0])
+            }
+        }
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct PwIntRange {
+    default: u64
+    min: u64
+    max: u64
+}
+
+priv fn pw_int_range(v: Option<PipewirePodValue>) -> Option<PwIntRange> {
+    let value = v?
+    match value {
+        .Int { value } => {
+            if value < 0 {
+                .None
+            } else {
+                let u = value.to_u64()
+                .Some(PwIntRange { default: u, min: u, max: u })
+            }
+        }
+        .Choice { kind: _, values } => {
+            if values.len() == 0 { return .None }
+            let rows: Vec<u64> = []
+            let i: u64 = 0
+            while i < values.len() {
+                match values[i].clone() {
+                    .Int { value } => {
+                        if value < 0 { return .None }
+                        rows.push(value.to_u64())
+                    }
+                    _ => return .None,
+                }
+                i += 1
+            }
+            if rows.len() >= 3 {
+                .Some(PwIntRange { default: rows[0], min: rows[1], max: rows[2] })
+            } else {
+                .Some(PwIntRange { default: rows[0], min: rows[0], max: rows[0] })
+            }
+        }
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PipewireVideoRequest {
+    pub format: Option<u64>
+    pub width: Option<u64>
+    pub height: Option<u64>
+    pub rate_num: Option<u64>
+    pub rate_den: Option<u64>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PipewireNegotiatedVideo {
+    pub format: u64
+    pub width: u64
+    pub height: u64
+    pub rate_num: u64
+    pub rate_den: u64
+}
+
+priv fn pw_clamp(value: u64, lo: u64, hi: u64) -> u64 {
+    let v = if value < lo { lo } else { value }
+    if v > hi { hi } else { v }
+}
+
+priv fn pw_fraction_ge(a_num: u64, a_den: u64, b_num: u64, b_den: u64) -> bool {
+    if a_den == 0 || b_den == 0 { return false }
+    std.u64.saturating_mul(a_num, b_den) >= std.u64.saturating_mul(b_num, a_den)
+}
+
+pub fn pipewire_negotiate_video(
+    pod: [u8],
+    request: PipewireVideoRequest,
+) -> PipewireNegotiatedVideo fails { PipewirePodError } {
+    let decoded = PipewirePodValue.decode(pod)?
+    let object = match decoded {
+        .Object { object } => object,
+        _ => fail PipewirePodError.Malformed { detail: "format pod is not an object" },
+    }
+    if object.type_id != PW_TYPE_OBJECT_FORMAT {
+        fail PipewirePodError.Malformed { detail: "not a format object pod" }
+    }
+    if object.id != PW_PARAM_FORMAT && object.id != PW_PARAM_ENUM_FORMAT {
+        fail PipewirePodError.Malformed { detail: "not a Format or EnumFormat pod" }
+    }
+    let media = match pw_current_id(object.get(PW_FORMAT_MEDIA_TYPE)) {
+        .Some(v) => v,
+        .None => fail PipewirePodError.Malformed { detail: "missing media type" },
+    }
+    let subtype = match pw_current_id(object.get(PW_FORMAT_MEDIA_SUBTYPE)) {
+        .Some(v) => v,
+        .None => fail PipewirePodError.Malformed { detail: "missing media subtype" },
+    }
+    if media != PW_MEDIA_TYPE_VIDEO || subtype != PW_MEDIA_SUBTYPE_RAW {
+        fail PipewirePodError.Malformed { detail: "not raw video" }
+    }
+    let formats = match pw_id_list(object.get(PW_FORMAT_VIDEO_FORMAT)) {
+        .Some(f) => f,
+        .None => fail PipewirePodError.Malformed { detail: "missing video format choice" },
+    }
+    let format = match request.format {
+        .Some(wanted) => {
+            if formats.values.contains(wanted) { wanted } else { formats.default }
+        }
+        .None => formats.default,
+    }
+    let sizes = match pw_size_range(object.get(PW_FORMAT_VIDEO_SIZE)) {
+        .Some(s) => s,
+        .None => fail PipewirePodError.Malformed { detail: "missing video size choice" },
+    }
+    if sizes.min_w == 0 || sizes.min_h == 0 || sizes.max_w < sizes.min_w || sizes.max_h < sizes.min_h {
+        fail PipewirePodError.Malformed { detail: "invalid video size range" }
+    }
+    let width = match request.width {
+        .Some(w) => pw_clamp(w, sizes.min_w, sizes.max_w),
+        .None => sizes.default_w,
+    }
+    let height = match request.height {
+        .Some(h) => pw_clamp(h, sizes.min_h, sizes.max_h),
+        .None => sizes.default_h,
+    }
+    let rate_pair: (u64, u64) = match pw_fraction_range(object.get(PW_FORMAT_VIDEO_FRAMERATE)) {
+        .Some(r) => {
+            if r.default_den == 0 {
+                fail PipewirePodError.Malformed { detail: "zero default frame rate denominator" }
+            }
+            match (request.rate_num, request.rate_den) {
+                (.Some(rn), .Some(rd)) => {
+                    if rd > 0
+                        && pw_fraction_ge(rn, rd, r.min_num, r.min_den)
+                        && pw_fraction_ge(r.max_num, r.max_den, rn, rd)
+                    {
+                        (rn, rd)
+                    } else {
+                        (r.default_num, r.default_den)
+                    }
+                }
+                _ => (r.default_num, r.default_den),
+            }
+        }
+        .None => (0, 1),
+    }
+    let rate_num = rate_pair.0
+    let rate_den = rate_pair.1
+    if width == 0 || height == 0 || rate_den == 0 {
+        fail PipewirePodError.Malformed { detail: "negotiated video format is empty" }
+    }
+    PipewireNegotiatedVideo { format, width, height, rate_num, rate_den }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PipewireAudioRequest {
+    pub format: Option<u64>
+    pub sample_rate: Option<u64>
+    pub channels: Option<u64>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PipewireNegotiatedAudio {
+    pub format: u64
+    pub sample_rate: u64
+    pub channels: u64
+}
+
+pub fn pipewire_negotiate_audio(
+    pod: [u8],
+    request: PipewireAudioRequest,
+) -> PipewireNegotiatedAudio fails { PipewirePodError } {
+    let decoded = PipewirePodValue.decode(pod)?
+    let object = match decoded {
+        .Object { object } => object,
+        _ => fail PipewirePodError.Malformed { detail: "audio format pod is not an object" },
+    }
+    if object.type_id != PW_TYPE_OBJECT_FORMAT {
+        fail PipewirePodError.Malformed { detail: "not a format object pod" }
+    }
+    if object.id != PW_PARAM_FORMAT && object.id != PW_PARAM_ENUM_FORMAT {
+        fail PipewirePodError.Malformed { detail: "not a Format or EnumFormat pod" }
+    }
+    let media = match pw_current_id(object.get(PW_FORMAT_MEDIA_TYPE)) {
+        .Some(v) => v,
+        .None => fail PipewirePodError.Malformed { detail: "missing media type" },
+    }
+    let subtype = match pw_current_id(object.get(PW_FORMAT_MEDIA_SUBTYPE)) {
+        .Some(v) => v,
+        .None => fail PipewirePodError.Malformed { detail: "missing media subtype" },
+    }
+    if media != PW_MEDIA_TYPE_AUDIO || subtype != PW_MEDIA_SUBTYPE_RAW {
+        fail PipewirePodError.Malformed { detail: "not raw audio" }
+    }
+    let formats = match pw_id_list(object.get(PW_FORMAT_AUDIO_FORMAT)) {
+        .Some(f) => f,
+        .None => fail PipewirePodError.Malformed { detail: "missing audio format choice" },
+    }
+    let format = match request.format {
+        .Some(wanted) => if formats.values.contains(wanted) { wanted } else { formats.default },
+        .None => formats.default,
+    }
+    let rates = match pw_int_range(object.get(PW_FORMAT_AUDIO_RATE)) {
+        .Some(r) => r,
+        .None => fail PipewirePodError.Malformed { detail: "missing audio rate choice" },
+    }
+    let channels = match pw_int_range(object.get(PW_FORMAT_AUDIO_CHANNELS)) {
+        .Some(c) => c,
+        .None => fail PipewirePodError.Malformed { detail: "missing audio channels choice" },
+    }
+    if rates.max < rates.min || channels.max < channels.min {
+        fail PipewirePodError.Malformed { detail: "invalid audio range" }
+    }
+    let sample_rate = match request.sample_rate {
+        .Some(v) => pw_clamp(v, rates.min, rates.max),
+        .None => rates.default,
+    }
+    let chosen_channels = match request.channels {
+        .Some(v) => pw_clamp(v, channels.min, channels.max),
+        .None => channels.default,
+    }
+    if sample_rate == 0 || chosen_channels == 0 {
+        fail PipewirePodError.Malformed { detail: "negotiated audio format is empty" }
+    }
+    PipewireNegotiatedAudio { format, sample_rate, channels: chosen_channels }
+}

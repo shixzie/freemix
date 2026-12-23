@@ -1,0 +1,345 @@
+/// Declarative fault timeline: validation, canonical ordering, overlap
+/// priority resolution and pure per-frame queries. Nothing here mutates or
+/// depends on wall time; a schedule produces the same active faults for the
+/// same `(source, frame)` regardless of the order events were listed in.
+namespace freemix.sim
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum FaultKind {
+    DropVideo
+    StallSource
+    CorruptVideo
+    AudioUnderrun
+    Disconnect
+    Recover
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum FaultLane {
+    Video
+    Audio
+    Link
+    Control
+}
+
+pub fn fault_lane(kind: FaultKind) -> FaultLane {
+    match kind {
+        .DropVideo | .StallSource | .CorruptVideo => .Video
+        .AudioUnderrun => .Audio
+        .Disconnect => .Link
+        .Recover => .Control
+    }
+}
+
+/// One scheduled injection keyed by simulated source id and frame index.
+///
+/// Non-`Recover` events with `duration_frames == 0` stay active until the next
+/// `Recover` event for the same source. `Recover` must have duration zero and
+/// must close at least one open-ended fault.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct FaultEvent {
+    pub at_frame: u64
+    pub source: u64
+    pub kind: FaultKind
+    pub duration_frames: u64
+    pub priority: u64
+}
+
+pub const FAULT_DEFAULT_PRIORITY: u64 = 10
+pub const FAULT_RECOVER_PRIORITY: u64 = 100
+
+pub fn FaultEvent.new(
+    at_frame: u64,
+    source: u64,
+    kind: FaultKind,
+    duration_frames: u64,
+    priority: u64,
+) -> FaultEvent {
+    FaultEvent { at_frame, source, kind, duration_frames, priority }
+}
+
+pub fn FaultEvent.drop_video(at_frame: u64, source: u64, frames: u64) -> FaultEvent {
+    FaultEvent.new(at_frame, source, .DropVideo, frames, FAULT_DEFAULT_PRIORITY)
+}
+
+pub fn FaultEvent.stall(at_frame: u64, source: u64, frames: u64) -> FaultEvent {
+    FaultEvent.new(at_frame, source, .StallSource, frames, FAULT_DEFAULT_PRIORITY)
+}
+
+pub fn FaultEvent.corrupt_video(at_frame: u64, source: u64, frames: u64) -> FaultEvent {
+    FaultEvent.new(at_frame, source, .CorruptVideo, frames, FAULT_DEFAULT_PRIORITY)
+}
+
+pub fn FaultEvent.audio_underrun(at_frame: u64, source: u64, frames: u64) -> FaultEvent {
+    FaultEvent.new(at_frame, source, .AudioUnderrun, frames, FAULT_DEFAULT_PRIORITY)
+}
+
+pub fn FaultEvent.disconnect(at_frame: u64, source: u64, frames: u64) -> FaultEvent {
+    FaultEvent.new(at_frame, source, .Disconnect, frames, FAULT_DEFAULT_PRIORITY)
+}
+
+pub fn FaultEvent.recover(at_frame: u64, source: u64) -> FaultEvent {
+    FaultEvent.new(at_frame, source, .Recover, 0u64, FAULT_RECOVER_PRIORITY)
+}
+
+pub fn FaultEvent.with_priority(e: FaultEvent, priority: u64) -> FaultEvent {
+    FaultEvent { at_frame: e.at_frame, source: e.source, kind: e.kind, duration_frames: e.duration_frames, priority }
+}
+
+/// Resolved active half-open interval `[start_frame, end_frame)` for one event.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct FaultSpan {
+    pub start_frame: u64
+    pub end_frame: u64
+    pub source: u64
+    pub kind: FaultKind
+    pub priority: u64
+}
+
+fn validate_fault_event(e: FaultEvent) -> () fails { SimError } {
+    if e.source == 0u64 {
+        fail SimError.InvalidSource { source: 0u64 }
+    }
+    if e.kind == .Recover && e.duration_frames != 0u64 {
+        fail SimError.InvalidFaultDuration { source: e.source, at_frame: e.at_frame }
+    }
+}
+
+fn checked_fault_end(start: u64, duration: u64) -> u64 fails { SimError } {
+    let limit = std.u64.MAX - duration
+    if start > limit {
+        fail SimError.TimelineOverflow
+    }
+    start + duration
+}
+
+/// Resolved and queryable fault timeline. Construction is the only validation
+/// point; later queries never fail and never panic on odd frame numbers.
+@derive(Eq, Show)
+pub struct FaultSchedule {
+    priv events: Vec<FaultEvent>
+    priv spans: Vec<FaultSpan>
+}
+
+pub fn FaultSchedule.empty() -> FaultSchedule {
+    FaultSchedule { events: [], spans: [] }
+}
+
+pub fn FaultSchedule.from_events(events: [FaultEvent]) -> FaultSchedule fails { SimError } {
+    let sorted: Vec<FaultEvent> = Vec.with_capacity(events.len())
+    for i in 0..events.len() {
+        let e = events[i]
+        validate_fault_event(e)?
+        sorted.push(e)
+    }
+    sorted.sort()
+    let spans: Vec<FaultSpan> = Vec.with_capacity(sorted.len())
+    for i in 0..sorted.len() {
+        let e = sorted[i]
+        if e.kind == .Recover {
+            continue
+        }
+        let end = if e.duration_frames > 0u64 {
+            checked_fault_end(e.at_frame, e.duration_frames)?
+        } else {
+            earliest_recover(sorted, e)?
+        }
+        spans.push(FaultSpan { start_frame: e.at_frame, end_frame: end, source: e.source, kind: e.kind, priority: e.priority })
+    }
+    validate_recover_matching(sorted)?
+    validate_span_overlaps(spans)?
+    FaultSchedule { events: sorted, spans }
+}
+
+fn earliest_recover(sorted: Vec<FaultEvent>, fault: FaultEvent) -> u64 fails { SimError } {
+    for i in 0..sorted.len() {
+        let r = sorted[i]
+        if r.kind == .Recover && r.source == fault.source && r.at_frame > fault.at_frame {
+            return r.at_frame
+        }
+    }
+    fail SimError.UnclosedFault { source: fault.source, at_frame: fault.at_frame }
+}
+
+fn validate_recover_matching(sorted: Vec<FaultEvent>) -> () fails { SimError } {
+    let open: Map<u64, u64> = Map.new()
+    let i: u64 = 0
+    while i < sorted.len() {
+        let frame = sorted[i].at_frame
+        // Recover events at `frame` close faults that started strictly earlier.
+        let j = i
+        while j < sorted.len() && sorted[j].at_frame == frame {
+            if sorted[j].kind == .Recover {
+                let source = sorted[j].source
+                let count = open.lookup(source) ?? 0u64
+                if count == 0u64 {
+                    fail SimError.OrphanRecover { source, at_frame: frame }
+                }
+                open.insert(source, 0u64)
+            }
+            j += 1
+        }
+        // Faults starting at this frame are open for later frames.
+        let k = i
+        while k < sorted.len() && sorted[k].at_frame == frame {
+            let e = sorted[k]
+            if e.kind != .Recover && e.duration_frames == 0u64 {
+                let count = open.lookup(e.source) ?? 0u64
+                open.insert(e.source, count + 1u64)
+            }
+            k += 1
+        }
+        i = j
+    }
+    ()
+}
+
+fn validate_span_overlaps(spans: Vec<FaultSpan>) -> () fails { SimError } {
+    let i: u64 = 0
+    while i < spans.len() {
+        let a = spans[i]
+        let j = i + 1u64
+        while j < spans.len() {
+            let b = spans[j]
+            if a.source == b.source && fault_lane(a.kind) == fault_lane(b.kind) {
+                if a.start_frame < b.end_frame && b.start_frame < a.end_frame {
+                    if a.priority == b.priority {
+                        let at = if a.start_frame > b.start_frame { a.start_frame } else { b.start_frame }
+                        fail SimError.FaultOverlap { source: a.source, at_frame: at }
+                    }
+                }
+            }
+            j += 1
+        }
+        i += 1
+    }
+    ()
+}
+
+pub fn FaultSchedule.is_empty(s: FaultSchedule) -> bool {
+    s.events.len() == 0u64
+}
+
+pub fn FaultSchedule.len(s: FaultSchedule) -> u64 {
+    s.events.len()
+}
+
+pub fn FaultSchedule.events(s: FaultSchedule) -> Vec<FaultEvent> {
+    let out: Vec<FaultEvent> = Vec.with_capacity(s.events.len())
+    for i in 0..s.events.len() {
+        out.push(s.events[i])
+    }
+    out
+}
+
+pub fn FaultSchedule.spans(s: FaultSchedule) -> Vec<FaultSpan> {
+    let out: Vec<FaultSpan> = Vec.with_capacity(s.spans.len())
+    for i in 0..s.spans.len() {
+        out.push(s.spans[i])
+    }
+    out
+}
+
+pub fn FaultSchedule.mentions_source(s: FaultSchedule, source: u64) -> bool {
+    for i in 0..s.events.len() {
+        if s.events[i].source == source {
+            return true
+        }
+    }
+    false
+}
+
+pub fn FaultSchedule.sources(s: FaultSchedule) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(8u64)
+    for i in 0..s.events.len() {
+        let src = s.events[i].source
+        if !out.contains(src) {
+            out.push(src)
+        }
+    }
+    out.sort()
+    out
+}
+
+/// The active fault of each independent lane at one `(source, frame)`.
+/// Overlapping same-lane events with different priorities resolve to the
+/// highest priority; equal-priority overlaps are rejected at construction.
+@derive(Copy, Eq, Show)
+pub struct SimActiveFaults {
+    pub source: u64
+    pub frame: u64
+    pub video: Option<FaultKind>
+    pub audio: Option<FaultKind>
+    pub link: Option<FaultKind>
+}
+
+pub fn SimActiveFaults.any(a: SimActiveFaults) -> bool {
+    a.video.is_some() || a.audio.is_some() || a.link.is_some()
+}
+
+pub fn SimActiveFaults.drop_video(a: SimActiveFaults) -> bool {
+    match a.video {
+        .Some(FaultKind.DropVideo) => true,
+        _ => false,
+    }
+}
+
+pub fn SimActiveFaults.stall(a: SimActiveFaults) -> bool {
+    match a.video {
+        .Some(FaultKind.StallSource) => true,
+        _ => false,
+    }
+}
+
+pub fn SimActiveFaults.corrupt_video(a: SimActiveFaults) -> bool {
+    match a.video {
+        .Some(FaultKind.CorruptVideo) => true,
+        _ => false,
+    }
+}
+
+pub fn SimActiveFaults.audio_underrun(a: SimActiveFaults) -> bool {
+    a.audio.is_some()
+}
+
+pub fn SimActiveFaults.disconnected(a: SimActiveFaults) -> bool {
+    a.link.is_some()
+}
+
+pub fn FaultSchedule.active(s: FaultSchedule, source: u64, frame: u64) -> SimActiveFaults {
+    let video: Option<FaultKind> = .None
+    let video_prio: u64 = 0u64
+    let audio: Option<FaultKind> = .None
+    let audio_prio: u64 = 0u64
+    let link: Option<FaultKind> = .None
+    let link_prio: u64 = 0u64
+    let i: u64 = 0
+    while i < s.spans.len() {
+        let sp = s.spans[i]
+        if sp.source == source && sp.start_frame <= frame && frame < sp.end_frame {
+            match fault_lane(sp.kind) {
+                .Video => {
+                    if video.is_none() || sp.priority > video_prio {
+                        video = .Some(sp.kind)
+                        video_prio = sp.priority
+                    }
+                }
+                .Audio => {
+                    if audio.is_none() || sp.priority > audio_prio {
+                        audio = .Some(sp.kind)
+                        audio_prio = sp.priority
+                    }
+                }
+                .Link => {
+                    if link.is_none() || sp.priority > link_prio {
+                        link = .Some(sp.kind)
+                        link_prio = sp.priority
+                    }
+                }
+                .Control => {}
+            }
+        }
+        i += 1
+    }
+    SimActiveFaults { source, frame, video, audio, link }
+}

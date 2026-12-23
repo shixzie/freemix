@@ -1,0 +1,453 @@
+namespace freemix.io
+
+// ALSA output device inventory and procfs parsers ported from
+// fm-io-linux::audio_output and fm-types::audio_output.
+
+pub const ALSA_DEFAULT_DEVICE: str = "default"
+pub const MAX_AUDIO_OUTPUT_DEVICES: u64 = 48
+pub const MAX_AUDIO_OUTPUT_DEVICE_BYTES: u64 = 64
+pub const MAX_AUDIO_OUTPUT_DESCRIPTION_BYTES: u64 = 160
+pub const MAX_AUDIO_OUTPUT_CHANNELS: u64 = 64
+pub const MAX_AUDIO_OUTPUT_ERROR_BYTES: u64 = 160
+
+pub fn audio_bound_description(text: str) -> str {
+    capture_bounded_text(text, MAX_AUDIO_OUTPUT_DESCRIPTION_BYTES)
+}
+
+pub fn audio_bound_error(text: str) -> str {
+    capture_bounded_text(text, MAX_AUDIO_OUTPUT_ERROR_BYTES)
+}
+
+pub fn audio_output_device_is_valid(device: str) -> bool {
+    device.len() > 0
+        && device.len() <= MAX_AUDIO_OUTPUT_DEVICE_BYTES
+        && device.byte(0) != '-'
+        && io_ascii_graphic(device)
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct AudioOutputDevice {
+    pub device: str
+    pub description: str
+    pub channels: Option<u64>
+    pub default: bool
+}
+
+pub fn AudioOutputDevice.is_valid(d: AudioOutputDevice) -> bool {
+    let channels_ok = match d.channels {
+        .Some(c) => c >= 1 && c <= MAX_AUDIO_OUTPUT_CHANNELS,
+        .None => true,
+    }
+    audio_output_device_is_valid(d.device)
+        && audio_bound_description(d.description) == d.description
+        && channels_ok
+}
+
+@derive(Eq, Hash, Show, std.Json)
+pub struct AudioOutputInventory {
+    pub supported: bool
+    pub devices: Vec<AudioOutputDevice>
+    pub error: Option<str>
+}
+
+pub fn AudioOutputInventory.unsupported() -> AudioOutputInventory {
+    AudioOutputInventory { supported: false, devices: [], error: .None }
+}
+
+pub fn AudioOutputInventory.fitted(inv: AudioOutputInventory) -> AudioOutputInventory {
+    if !inv.supported { return AudioOutputInventory.unsupported() }
+    let devices: Vec<AudioOutputDevice> = []
+    let di: u64 = 0
+    while di < inv.devices.len() {
+        let d = inv.devices[di].clone()
+        let channels: Option<u64> = match d.channels {
+            .Some(c) => if c >= 1 && c <= MAX_AUDIO_OUTPUT_CHANNELS { Option.Some(c) } else { Option.None },
+            .None => Option.None,
+        }
+        let candidate = AudioOutputDevice {
+            device: d.device,
+            description: audio_bound_description(d.description),
+            channels,
+            default: d.default,
+        }
+        if candidate.is_valid() { devices.push(candidate) }
+        di += 1
+    }
+    devices.sort_by(|a: AudioOutputDevice, b: AudioOutputDevice| -> std.Ordering {
+        a.device.cmp(b.device)
+    })
+    let unique: Vec<AudioOutputDevice> = []
+    let ui: u64 = 0
+    while ui < devices.len() {
+        let d = devices[ui].clone()
+        let seen = false
+        for u in unique.clone() {
+            if u.device == d.device { seen = true }
+        }
+        if !seen { unique.push(d) }
+        ui += 1
+    }
+    if unique.len() > MAX_AUDIO_OUTPUT_DEVICES {
+        unique.truncate(MAX_AUDIO_OUTPUT_DEVICES)
+    }
+    let seen_default = false
+    for i in 0..unique.len() {
+        if unique[i].default {
+            if seen_default {
+                unique[i].default = false
+            } else {
+                seen_default = true
+            }
+        }
+    }
+    let error: Option<str> = match inv.error {
+        .Some(e) => {
+            let b = audio_bound_error(e)
+            if b.len() == 0 { Option.None } else { Option.Some(b) }
+        }
+        .None => Option.None,
+    }
+    AudioOutputInventory { supported: true, devices: unique, error }
+}
+
+pub fn AudioOutputInventory.device(inv: AudioOutputInventory, device: str) -> Option<AudioOutputDevice> {
+    for d in inv.devices {
+        if d.device == device { return .Some(d.clone()) }
+    }
+    .None
+}
+
+pub fn AudioOutputInventory.simulated() -> AudioOutputInventory {
+    let inv = AudioOutputInventory {
+        supported: true,
+        devices: [
+            AudioOutputDevice { device: "default", description: "Default output", channels: .None, default: true },
+            AudioOutputDevice {
+                device: "plughw:CARD=Headset,DEV=0",
+                description: "USB Headset: USB Audio",
+                channels: .Some(2),
+                default: false,
+            },
+            AudioOutputDevice {
+                device: "plughw:CARD=Interface,DEV=0",
+                description: "Studio Interface: Monitor Out",
+                channels: .Some(8),
+                default: false,
+            },
+        ],
+        error: .None,
+    }
+    inv.fitted()
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AlsaCard {
+    pub number: u64
+    pub id: str
+    pub name: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AlsaPlayback {
+    pub card: u64
+    pub device: u64
+    pub name: str
+}
+
+pub fn parse_alsa_cards(cards: str) -> Vec<AlsaCard> {
+    let parsed: Vec<AlsaCard> = []
+    for raw in cards.split("\n") {
+        let line = raw.trim_start()
+        let bracket = io_split_once(line, " [")
+        let first = match bracket {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let number = match io_parse_u64(first.before) {
+            .Some(n) => n,
+            .None => continue,
+        }
+        let close = io_split_once(first.after, "]")
+        let rest_pair = match close {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let id_text = rest_pair.before.trim()
+        let rest = rest_pair.after.trim_start()
+        if io_starts_with(rest, ":") {
+            rest = io_own(rest[1..]).trim_start()
+        }
+        let name = match io_split_once(rest, " - ") {
+            .Some(p) => p.after.trim(),
+            .None => rest.trim(),
+        }
+        parsed.push(AlsaCard { number, id: id_text, name })
+    }
+    parsed.sort_by(|a: AlsaCard, b: AlsaCard| -> std.Ordering {
+        a.number.cmp(b.number)
+    })
+    parsed
+}
+
+pub fn parse_alsa_playback(pcm: str) -> Vec<AlsaPlayback> {
+    let playback: Vec<AlsaPlayback> = []
+    for raw in pcm.split("\n") {
+        let raw_parts = raw.split(" : ")
+        let parts: Vec<str> = []
+        for part in raw_parts {
+            parts.push(part.trim())
+        }
+        let is_playback = false
+        for part in parts.clone() {
+            if io_starts_with(part, "playback ") { is_playback = true }
+        }
+        if !is_playback { continue }
+        let first = match parts.get_cloned(0) {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let address_pair = io_split_once(first, ":")
+        let address = match address_pair {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let addr = address.before
+        let name = address.after.trim()
+        let card_device = io_split_once(addr, "-")
+        let ca = match card_device {
+            .Some(p) => p,
+            .None => continue,
+        }
+        let card = match io_parse_u64(ca.before) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let device = match io_parse_u64(ca.after) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        playback.push(AlsaPlayback { card, device, name })
+    }
+    playback
+}
+
+pub fn parse_stream_playback_channels(stream: str) -> Option<u64> {
+    let in_playback = false
+    let widest: Option<u64> = .None
+    for raw in stream.split("\n") {
+        let trimmed = raw.trim()
+        let starts_ws = raw.len() > 0 && (raw.byte(0) == ' ' || raw.byte(0) == '\t')
+        if !starts_ws && io_ends_with(trimmed, ":") {
+            in_playback = trimmed == "Playback:"
+            continue
+        }
+        if in_playback && io_starts_with(trimmed, "Channels:") {
+            let after = trimmed[9..].trim()
+            match io_parse_u64(after) {
+                .Some(channels) => {
+                    widest = match widest {
+                        .Some(current) => if channels > current { .Some(channels) } else { .Some(current) },
+                        .None => .Some(channels),
+                    }
+                }
+                .None => (),
+            }
+        }
+    }
+    widest
+}
+
+pub fn playback_device_name(card: str, device: u64) -> str {
+    "plughw:CARD=${card},DEV=${device}"
+}
+
+@derive(Eq, Show, std.Json)
+pub enum AlsaCardRef {
+    Number { value: u64 }
+    Id { value: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AlsaCardDevice {
+    pub card: AlsaCardRef
+    pub device: Option<u64>
+}
+
+pub fn parse_alsa_card_device(device: str) -> Option<AlsaCardDevice> {
+    let colon = io_split_once(device, ":")?
+    let arguments = colon.after
+    let card: Option<AlsaCardRef> = .None
+    let pcm: Option<u64> = .None
+    let args = arguments.split(",")
+    let index: u64 = 0
+    for argument in args {
+        let kv = io_split_once(argument, "=")
+        let key = ""
+        let value = ""
+        let has_key = false
+        match kv {
+            .Some(p) => {
+                has_key = true
+                key = p.before.clone()
+                value = p.after.clone()
+            }
+            .None => {
+                value = argument.clone()
+            }
+        }
+        let is_card = if has_key { key == "CARD" } else { index == 0 }
+        let is_dev = if has_key { key == "DEV" } else { index == 1 }
+        if is_card {
+            match io_parse_u64(value) {
+                .Some(number) => card = .Some(AlsaCardRef.Number { value: number }),
+                .None => card = .Some(AlsaCardRef.Id { value: value.clone() }),
+            }
+        }
+        if is_dev {
+            match io_parse_u64(value) {
+                .Some(n) => pcm = .Some(n),
+                .None => return .None,
+            }
+        }
+        index += 1
+    }
+    match card {
+        .Some(c) => {
+            match c {
+                .Id { value } => {
+                    if value.len() == 0 { return .None }
+                    .Some(AlsaCardDevice { card: .Id { value }, device: pcm })
+                }
+                .Number { value } => .Some(AlsaCardDevice { card: .Number { value }, device: pcm }),
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn alsa_card_device_present(
+    device: AlsaCardDevice,
+    cards: Vec<AlsaCard>,
+    playback: Vec<AlsaPlayback>,
+) -> bool {
+    let number: Option<u64> = match device.card.clone() {
+        .Number { value } => {
+            let present = false
+            for c in cards.clone() {
+                if c.number == value { present = true }
+            }
+            if present { .Some(value) } else { .None }
+        }
+        .Id { value } => {
+            let found: Option<u64> = .None
+            for c in cards {
+                if c.id == value { found = .Some(c.number) }
+            }
+            found
+        }
+    }
+    match number {
+        .None => false,
+        .Some(card_number) => match device.device {
+            .None => true,
+            .Some(wanted) => {
+                let found = false
+                for p in playback {
+                    if p.card == card_number && p.device == wanted { found = true }
+                }
+                found
+            }
+        }
+    }
+}
+
+pub fn alsa_device_present(device: str, cards: Vec<AlsaCard>, playback: Vec<AlsaPlayback>) -> Option<bool> {
+    match parse_alsa_card_device(device) {
+        .Some(target) => {
+            match alsa_card_device_present(target, cards, playback) {
+                true => .Some(true),
+                false => .Some(false),
+            }
+        }
+        .None => .None,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct AlsaStreamFile {
+    pub card: u64
+    pub device: u64
+    pub text: str
+}
+
+priv fn alsa_stream_text(streams: Vec<AlsaStreamFile>, card: u64, device: u64) -> str {
+    for s in streams {
+        if s.card == card && s.device == device { return s.text.clone() } else { () }
+    }
+    "".clone()
+}
+
+pub fn alsa_list_outputs(
+    cards_text: Option<str>,
+    pcm_text: str,
+    streams: Vec<AlsaStreamFile>,
+) -> AudioOutputInventory {
+    let cards_raw = match cards_text {
+        .Some(c) => c,
+        .None => {
+            return AudioOutputInventory {
+                supported: true,
+                devices: [],
+                error: .Some("no ALSA driver is loaded (no /proc/asound)".clone()),
+            }
+        }
+    }
+    let cards = parse_alsa_cards(cards_raw)
+    let pcms = parse_alsa_playback(pcm_text)
+    let devices: Vec<AudioOutputDevice> = []
+    devices.push(AudioOutputDevice {
+        device: ALSA_DEFAULT_DEVICE.clone(),
+        description: "System default output".clone(),
+        channels: .None,
+        default: true,
+    })
+    for playback in pcms {
+        let card: Option<AlsaCard> = .None
+        for c in cards.clone() {
+            if c.number == playback.card { card = .Some(c.clone()) }
+        }
+        let card_value = match card {
+            .Some(c) => c,
+            .None => continue,
+        }
+        let stream = alsa_stream_text(streams.clone(), playback.card, playback.device)
+        let channels = parse_stream_playback_channels(stream)
+        let description = if playback.name.len() == 0 {
+            card_value.name.clone()
+        } else {
+            "${card_value.name}: ${playback.name}"
+        }
+        devices.push(AudioOutputDevice {
+            device: playback_device_name(card_value.id, playback.device),
+            description,
+            channels,
+            default: false,
+        })
+    }
+    AudioOutputInventory { supported: true, devices, error: .None }.fitted()
+}
+
+pub fn alsa_output_present(
+    device: str,
+    cards_text: Option<str>,
+    pcm_text: str,
+) -> Option<bool> {
+    let target = parse_alsa_card_device(device)?
+    let cards_raw = cards_text?
+    let cards = parse_alsa_cards(cards_raw)
+    let pcms = parse_alsa_playback(pcm_text)
+    match alsa_card_device_present(target, cards, pcms) {
+        true => .Some(true),
+        false => .Some(false),
+    }
+}

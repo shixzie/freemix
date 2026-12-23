@@ -1,0 +1,563 @@
+namespace freemix.gpu
+
+priv fn sim_buffer_desc(size: u64, usage: GpuBufferUsage) -> GpuBufferDescriptor {
+    GpuBufferDescriptor.new(size, usage)
+}
+
+test "pure simulated device state machine and recovery policy" {
+    let backend = GpuSimulatedBackend.deterministic()
+    let adapter = backend.adapter_profile()
+    assert adapter.backend is .Simulated
+    assert adapter.name == "Deterministic simulated GPU"
+    let dev = backend.request_default_device()?
+    assert dev.generation() == 1u64
+    assert dev.state() is .Active
+    assert dev.state().is_active()
+    assert dev.recovery_policy() is .OneAttempt
+    dev.check_generation(1u64)?
+    let stale_gen = try {
+        let _ = dev.check_generation(0u64)?
+        false
+    } catch { GpuError.StaleDeviceGeneration { .. } => true, _ => false }
+    assert stale_gen
+
+    dev.mark_lost("fabric reset")?
+    assert dev.state() is .Lost { .. }
+    assert dev.state().label() == "lost"
+    assert dev.state().reason() == .Some("fabric reset".clone())
+    let lost_op = try {
+        let _ = dev.require_active()?
+        false
+    } catch { GpuError.DeviceLost { .. } => true, _ => false }
+    assert lost_op
+    let not_active_lost = try {
+        let _ = dev.mark_lost("twice")?
+        false
+    } catch { GpuError.NotActive => true, _ => false }
+    assert not_active_lost
+
+    dev.begin_recovery()?
+    assert dev.state() is .Recovering { .. }
+    assert dev.recovery_attempted()
+    let reused_attempt = try {
+        let _ = dev.begin_recovery()?
+        false
+    } catch { GpuRecoveryError.AttemptAlreadyUsed => true, _ => false }
+    assert reused_attempt
+    dev.finish_recovery(true)?
+    assert dev.state() is .Active
+    assert dev.generation() == 2u64
+    assert dev.recovery_attempted()
+    let already_used = try {
+        let _ = dev.begin_recovery()?
+        false
+    } catch { GpuRecoveryError.AttemptAlreadyUsed => true, _ => false }
+    assert already_used
+    let fresh = backend.request_default_device()?
+    let not_lost = try {
+        let _ = fresh.begin_recovery()?
+        false
+    } catch { GpuRecoveryError.NotLost => true, _ => false }
+    assert not_lost
+    let not_recovering = try {
+        let _ = dev.finish_recovery(true)?
+        false
+    } catch { GpuRecoveryError.NotRecovering => true, _ => false }
+    assert not_recovering
+
+    dev.mark_lost("second")?
+    dev.begin_recovery()?
+    dev.finish_recovery(false)?
+    assert dev.state() is .Failed { .. }
+    assert dev.state().label() == "failed"
+    let failed_active = try {
+        let _ = dev.require_active()?
+        false
+    } catch { GpuError.DeviceLost { .. } => true, _ => false }
+    assert failed_active
+    let mark_failed = try {
+        let _ = dev.mark_lost("no")?
+        false
+    } catch { GpuError.NotActive => true, _ => false }
+    assert mark_failed
+}
+
+test "service buffers support upload, readback, validation and stale handles" {
+    provide { SimGpu } {
+        assert GpuDevice.device_generation() == 1u64
+        assert GpuDevice.device_state() is .Active
+        assert !GpuDevice.device_lost()
+        assert GpuDevice.profile().backend() is .Simulated
+
+        let desc = sim_buffer_desc(64u64, GPU_BUF_USAGE_COPY_DESTINATION.with(GPU_BUF_USAGE_COPY_SOURCE))
+        let buf = GpuDevice.create_buffer(desc)?
+        assert buf.kind is .Buffer
+        let bytes: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8].to_vec()
+        GpuDevice.upload_buffer(buf, 0u64, bytes)?
+        let got = GpuDevice.read_buffer(buf, 0u64, 8u64)?
+        assert got == bytes
+
+        let unaligned = try {
+            let _ = GpuDevice.upload_buffer(buf, 1u64, bytes)?
+            false
+        } catch { GpuError.Unaligned { .. } => true, _ => false }
+        assert unaligned
+
+        let oob = try {
+            let _ = GpuDevice.upload_buffer(buf, 60u64, bytes)?
+            false
+        } catch { GpuError.OutOfBounds { .. } => true, _ => false }
+        assert oob
+
+        let wrong_kind = try {
+            let _ = GpuDevice.upload_texture(buf, 0u32, bytes)?
+            false
+        } catch { GpuError.WrongResourceKind { .. } => true, _ => false }
+        assert wrong_kind
+
+        let zero_desc = sim_buffer_desc(0u64, GPU_BUF_USAGE_COPY_SOURCE)
+        let bad_desc = try {
+            let _ = GpuDevice.create_buffer(zero_desc)?
+            false
+        } catch { GpuError.InvalidDescriptor { .. } => true, _ => false }
+        assert bad_desc
+
+        let too_big = sim_buffer_desc(300_000_000u64, GPU_BUF_USAGE_COPY_SOURCE)
+        let limit = try {
+            let _ = GpuDevice.create_buffer(too_big)?
+            false
+        } catch { GpuError.InvalidDescriptor { .. } => true, _ => false }
+        assert limit
+
+        GpuDevice.destroy_resource(buf)?
+        let stale_upload = try {
+            let _ = GpuDevice.upload_buffer(buf, 0u64, bytes)?
+            false
+        } catch { GpuError.StaleHandle { .. } => true, _ => false }
+        assert stale_upload
+        let double_destroy = try {
+            let _ = GpuDevice.destroy_resource(buf)?
+            false
+        } catch { GpuError.StaleHandle { .. } => true, _ => false }
+        assert double_destroy
+
+        let stats = GpuDevice.stats()
+        assert stats.buffers_created == 1u64
+        assert stats.live_buffers == 0u64
+        assert stats.live_bytes == 0u64
+        assert stats.uploads == 1u64
+        assert stats.readbacks == 1u64
+    }
+}
+
+test "service textures upload, read mips and track backing bytes" {
+    provide { SimGpu } {
+        let usage = GPU_TEX_USAGE_COPY_DESTINATION.with(GPU_TEX_USAGE_COPY_SOURCE)
+        let desc = GpuTextureDescriptor.two_dimensional(4u32, 2u32, .Rgba8Unorm, usage)
+        let tex = GpuDevice.create_texture(desc)?
+        assert tex.kind is .Texture
+        let bytes: Vec<u8> = []
+        let i: u64 = 0u64
+        while i < 32u64 {
+            bytes.push((i * 3u64 + 1u64).to_u8())
+            i += 1u64
+        }
+        GpuDevice.upload_texture(tex, 0u32, bytes)?
+        let got = GpuDevice.read_texture(tex, 0u32)?
+        assert got == bytes
+
+        let bad_len = try {
+            let _ = GpuDevice.upload_texture(tex, 0u32, [1u8, 2u8])?
+            false
+        } catch { GpuError.InvalidCommand { .. } => true, _ => false }
+        assert bad_len
+        let bad_mip = try {
+            let _ = GpuDevice.read_texture(tex, 1u32)?
+            false
+        } catch { GpuError.InvalidCommand { .. } => true, _ => false }
+        assert bad_mip
+
+        let zero_desc = GpuTextureDescriptor.two_dimensional(0u32, 2u32, .Rgba8Unorm, usage)
+        let bad_desc = try {
+            let _ = GpuDevice.create_texture(zero_desc)?
+            false
+        } catch { GpuError.InvalidDescriptor { .. } => true, _ => false }
+        assert bad_desc
+
+        let mip_desc = GpuTextureDescriptor.two_dimensional(8u32, 8u32, .Rgba8Unorm, usage).with_mips(2u32)
+        let mip_tex = GpuDevice.create_texture(mip_desc)?
+        let mip0: Vec<u8> = []
+        let j: u64 = 0u64
+        while j < 256u64 {
+            mip0.push(j.to_u8())
+            j += 1u64
+        }
+        let mip1: Vec<u8> = []
+        let k: u64 = 0u64
+        while k < 64u64 {
+            mip1.push((255u64 - k).to_u8())
+            k += 1u64
+        }
+        GpuDevice.upload_texture(mip_tex, 0u32, mip0)?
+        GpuDevice.upload_texture(mip_tex, 1u32, mip1)?
+        assert GpuDevice.read_texture(mip_tex, 0u32)? == mip0
+        assert GpuDevice.read_texture(mip_tex, 1u32)? == mip1
+
+        let render_only = GpuTextureDescriptor.two_dimensional(4u32, 4u32, .Rgba8Unorm, GPU_TEX_USAGE_RENDER_ATTACHMENT)
+        let rt = GpuDevice.create_texture(render_only)?
+        GpuDevice.transition_resource(rt, .RenderTarget)?
+        let upload_rt = try {
+            let _ = GpuDevice.upload_texture(rt, 0u32, [0u8].to_vec())?
+            false
+        } catch { GpuError.UsageIncompatible { .. } => true, _ => false }
+        assert upload_rt
+        GpuDevice.transition_resource(rt, .Present)?
+        let illegal = try {
+            let _ = GpuDevice.transition_resource(rt, .ShaderRead)?
+            false
+        } catch { GpuError.InvalidTransition { .. } => true, _ => false }
+        assert illegal
+
+        let sampler = GpuDevice.create_sampler(GpuSamplerDescriptor.default())?
+        assert sampler.kind is .Sampler
+        let sampler_state = try {
+            let _ = GpuDevice.transition_resource(sampler, .ShaderRead)?
+            false
+        } catch { GpuError.InvalidCommand { .. } => true, _ => false }
+        assert sampler_state
+        assert GpuDevice.stats().live_samplers == 1u64
+
+        let stats = GpuDevice.stats()
+        assert stats.textures_created == 3u64
+        assert stats.live_textures == 3u64
+        assert stats.live_samplers == 1u64
+        assert stats.texture_uploads == 3u64
+    }
+}
+
+test "service submit plan copies rows between buffers and textures" {
+    provide { SimGpu } {
+        let buf_usage = GPU_BUF_USAGE_COPY_SOURCE.with(GPU_BUF_USAGE_COPY_DESTINATION)
+        let src_buf = GpuDevice.create_buffer(sim_buffer_desc(512u64, buf_usage))?
+        let dst_buf = GpuDevice.create_buffer(sim_buffer_desc(512u64, buf_usage))?
+        let tex_usage = GPU_TEX_USAGE_COPY_DESTINATION.with(GPU_TEX_USAGE_COPY_SOURCE)
+        let tex_desc = GpuTextureDescriptor.two_dimensional(4u32, 2u32, .Rgba8Unorm, tex_usage)
+        let tex = GpuDevice.create_texture(tex_desc)?
+
+        // Two 16-byte rows in a 256-byte-pitch buffer.
+        let rows: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+        let i: u64 = 0u64
+        while i < 16u64 {
+            rows[i] = (10u64 + i).to_u8()
+            rows[256u64 + i] = (100u64 + i).to_u8()
+            i += 1u64
+        }
+        GpuDevice.upload_buffer(src_buf, 0u64, rows)?
+
+        let plan = GpuSubmitPlan.new([
+            .CopyBufferToTexture { src: src_buf, src_offset: 0u64, dst: tex, mip_level: 0u32 },
+            .CopyTextureToBuffer { src: tex, mip_level: 0u32, dst: dst_buf, dst_offset: 0u64 },
+        ])
+        let fence = GpuDevice.submit_passes(plan)?
+        assert GpuDevice.fence_state(fence) is .Pending
+        assert !GpuDevice.poll_fence(fence)
+        assert GpuDevice.advance_fences(1u64) == 1u64
+        assert GpuDevice.poll_fence(fence)
+        assert GpuDevice.fence_state(fence) is .Completed
+        assert GpuDevice.poll_fences().len() == 1u64
+
+        let tight = GpuDevice.read_texture(tex, 0u32)?
+        assert tight.len() == 32u64
+        let j: u64 = 0u64
+        while j < 16u64 {
+            assert tight[j] == rows[j]
+            assert tight[16u64 + j] == rows[256u64 + j]
+            j += 1u64
+        }
+        let copied_back = GpuDevice.read_buffer(dst_buf, 0u64, 512u64)?
+        assert copied_back[0u64] == rows[0u64]
+        assert copied_back[15u64] == rows[15u64]
+        assert copied_back[16u64] == 0u8
+        assert copied_back[256u64] == rows[256u64]
+        assert copied_back[271u64] == rows[271u64]
+        assert GpuDevice.stats().copies == 2u64
+    }
+}
+
+test "service submit fills buffers and rejects failing plans atomically" {
+    provide { SimGpu } {
+        let usage = GPU_BUF_USAGE_COPY_SOURCE.with(GPU_BUF_USAGE_COPY_DESTINATION)
+        let src = GpuDevice.create_buffer(sim_buffer_desc(16u64, usage))?
+        let dst = GpuDevice.create_buffer(sim_buffer_desc(16u64, usage))?
+        let initial: Vec<u8> = [9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8].to_vec()
+        GpuDevice.upload_buffer(src, 0u64, initial)?
+        GpuDevice.upload_buffer(dst, 0u64, initial)?
+
+        let fill = GpuSubmitPlan.new([
+            .FillBuffer { dst, offset: 0u64, value: 170u8, length: 8u64 },
+        ])
+        let f1 = GpuDevice.submit_passes(fill)?
+        assert GpuDevice.complete_fence(f1)
+        assert !GpuDevice.complete_fence(f1)
+        let got = GpuDevice.read_buffer(dst, 0u64, 8u64)?
+        assert got[0u64] == 170u8
+        assert got[7u64] == 170u8
+
+        // A later failing command rolls back the earlier valid command in the same plan.
+        let bad_plan = GpuSubmitPlan.new([
+            .FillBuffer { dst, offset: 0u64, value: 1u8, length: 8u64 },
+            .CopyBuffer { src, src_offset: 12u64, dst, dst_offset: 0u64, length: 16u64 },
+        ])
+        let failed = try {
+            let _ = GpuDevice.submit_passes(bad_plan)?
+            false
+        } catch { GpuError.OutOfBounds { .. } => true, _ => false }
+        assert failed
+        let still = GpuDevice.read_buffer(dst, 0u64, 8u64)?
+        assert still[0u64] == 170u8
+        assert GpuDevice.stats().submits == 1u64
+
+        let copy_plan = GpuSubmitPlan.new([
+            .CopyBuffer { src, src_offset: 0u64, dst, dst_offset: 8u64, length: 8u64 },
+        ])
+        let f2 = GpuDevice.submit_passes(copy_plan)?
+        assert f2.serial == 2u64
+        assert GpuDevice.complete_fence(f2)
+        let tail = GpuDevice.read_buffer(dst, 8u64, 8u64)?
+        assert tail == initial
+
+        let self_copy = GpuSubmitPlan.new([
+            .CopyBuffer { src, src_offset: 0u64, dst: src, dst_offset: 0u64, length: 4u64 },
+        ])
+        let rejected = try {
+            let _ = GpuDevice.submit_passes(self_copy)?
+            false
+        } catch { GpuError.InvalidCommand { .. } => true, _ => false }
+        assert rejected
+    }
+}
+
+test "service fences support auto completion and fault scripts" {
+    provide { SimGpu } {
+        let empty = GpuSubmitPlan.empty()
+        let f1 = GpuDevice.submit_passes(empty)?
+        let f2 = GpuDevice.submit_passes(empty)?
+        assert f1.serial == 1u64
+        assert f2.serial == 2u64
+        assert f1.device_generation == 1u64
+        assert GpuDevice.fence_state(f1) is .Pending
+
+        // Out-of-order completion of the newer fence.
+        assert GpuDevice.complete_fence(f2)
+        assert GpuDevice.poll_fence(f2)
+        assert !GpuDevice.poll_fence(f1)
+        let polled = GpuDevice.poll_fences()
+        assert polled.len() == 1u64
+        assert polled[0] == f2
+        assert GpuDevice.advance_fences(5u64) == 1u64
+        assert GpuDevice.poll_fence(f1)
+        assert GpuDevice.fence_state(GpuFence { serial: 99u64, device_generation: 1u64 }) is .Unknown
+
+        GpuDevice.set_auto_complete(true)
+        let f3 = GpuDevice.submit_passes(empty)?
+        assert GpuDevice.poll_fence(f3)
+        GpuDevice.set_auto_complete(false)
+
+        GpuDevice.inject_submit_failures(2u64)
+        let fail1 = try {
+            let _ = GpuDevice.submit_passes(empty)?
+            false
+        } catch { GpuError.SubmitFailed { .. } => true, _ => false }
+        assert fail1
+        let fail2 = try {
+            let _ = GpuDevice.submit_passes(empty)?
+            false
+        } catch { GpuError.SubmitFailed { .. } => true, _ => false }
+        assert fail2
+        let f4 = GpuDevice.submit_passes(empty)?
+        assert f4.serial == 4u64
+        assert GpuDevice.stats().submits_failed == 2u64
+
+        GpuDevice.inject_upload_failures(1u64)
+        let buf = GpuDevice.create_buffer(sim_buffer_desc(16u64, GPU_BUF_USAGE_COPY_DESTINATION))?
+        let up_fail = try {
+            let _ = GpuDevice.upload_buffer(buf, 0u64, [1u8, 2u8, 3u8, 4u8].to_vec())?
+            false
+        } catch { GpuError.UploadFailed { .. } => true, _ => false }
+        assert up_fail
+        GpuDevice.upload_buffer(buf, 0u64, [1u8, 2u8, 3u8, 4u8].to_vec())?
+        GpuDevice.clear_faults()
+        GpuDevice.inject_submit_failures(1u64)
+        GpuDevice.clear_faults()
+        let f5 = GpuDevice.submit_passes(empty)?
+        assert f5.serial == 5u64
+    }
+}
+
+test "service device loss invalidates handles and recovery bumps generation" {
+    provide { SimGpu } {
+        let usage = GPU_BUF_USAGE_COPY_SOURCE.with(GPU_BUF_USAGE_COPY_DESTINATION)
+        let buf = GpuDevice.create_buffer(sim_buffer_desc(32u64, usage))?
+        GpuDevice.upload_buffer(buf, 0u64, [5u8, 6u8, 7u8, 8u8].to_vec())?
+        let pending = GpuDevice.submit_passes(GpuSubmitPlan.empty())?
+        assert GpuDevice.fence_state(pending) is .Pending
+
+        GpuDevice.inject_device_loss("driver reset")?
+        assert GpuDevice.device_state() is .Lost { .. }
+        assert GpuDevice.device_lost()
+        assert GpuDevice.fence_state(pending) is .Lost
+        let lost_create = try {
+            let _ = GpuDevice.create_buffer(sim_buffer_desc(16u64, usage))?
+            false
+        } catch { GpuError.DeviceLost { .. } => true, _ => false }
+        assert lost_create
+        let lost_submit = try {
+            let _ = GpuDevice.submit_passes(GpuSubmitPlan.empty())?
+            false
+        } catch { GpuError.DeviceLost { .. } => true, _ => false }
+        assert lost_submit
+        let lost_second = try {
+            let _ = GpuDevice.inject_device_loss("twice")?
+            false
+        } catch { GpuError.NotActive => true, _ => false }
+        assert lost_second
+
+        GpuDevice.begin_device_recovery()?
+        assert GpuDevice.device_state() is .Recovering { .. }
+        let second_attempt = try {
+            let _ = GpuDevice.begin_device_recovery()?
+            false
+        } catch { GpuError.Recovery { .. } => true, _ => false }
+        assert second_attempt
+        GpuDevice.finish_device_recovery(true)?
+        assert GpuDevice.device_state() is .Active
+        assert !GpuDevice.device_lost()
+        assert GpuDevice.device_generation() == 2u64
+        assert GpuDevice.stats().live_bytes == 0u64
+        assert GpuDevice.stats().live_buffers == 0u64
+        assert GpuDevice.fence_state(pending) is .Unknown
+        let stale = try {
+            let _ = GpuDevice.upload_buffer(buf, 0u64, [1u8, 2u8, 3u8, 4u8].to_vec())?
+            false
+        } catch { GpuError.StaleHandle { .. } => true, _ => false }
+        assert stale
+        let stale_destroy = try {
+            let _ = GpuDevice.destroy_resource(buf)?
+            false
+        } catch { GpuError.StaleHandle { .. } => true, _ => false }
+        assert stale_destroy
+
+        assert !GpuDevice.recover_device(true)
+        let new_buf = GpuDevice.create_buffer(sim_buffer_desc(16u64, usage))?
+        assert new_buf.generation > buf.generation
+        let fence = GpuDevice.submit_passes(GpuSubmitPlan.empty())?
+        assert fence.device_generation == 2u64
+        assert fence.serial == 1u64
+
+        GpuDevice.inject_device_loss("again")?
+        assert !GpuDevice.recover_device(false)
+        assert GpuDevice.device_state() is .Failed { .. }
+        let failed_op = try {
+            let _ = GpuDevice.create_buffer(sim_buffer_desc(16u64, usage))?
+            false
+        } catch { GpuError.DeviceLost { .. } => true, _ => false }
+        assert failed_op
+        assert GpuDevice.stats().device_losses == 2u64
+        assert GpuDevice.stats().recoveries == 1u64
+    }
+}
+
+test "service surface pacing reconfigure and stale epoch rejection" {
+    provide { SimGpu } {
+        let epoch2 = GpuDevice.configure_surface(1_280u32, 720u32)?
+        assert epoch2 == 2u64
+        let a1 = GpuDevice.acquire_surface()?
+        let image1 = match a1 {
+            .Acquired { image, .. } => image,
+            _ => { assert false; return },
+        }
+        let a2 = GpuDevice.acquire_surface()?
+        let image2 = match a2 {
+            .Acquired { image, .. } => image,
+            _ => { assert false; return },
+        }
+        let blocked = GpuDevice.acquire_surface()?
+        match blocked {
+            .WouldBlock { in_flight, max_frames_in_flight } => {
+                assert in_flight == 2u64
+                assert max_frames_in_flight == GPU_DEFAULT_MAX_FRAMES_IN_FLIGHT
+            },
+            _ => assert false,
+        }
+        match GpuDevice.submit_surface(image1)? {
+            .Submitted { .. } => (),
+            .Rejected { .. } => assert false,
+        }
+        match GpuDevice.present(image1)? {
+            .Presented { fence } => match GpuDevice.complete_surface_fence(fence) {
+                .Completed { in_flight, .. } => assert in_flight == 1u64,
+                .Rejected { .. } => assert false,
+            },
+            .Rejected { .. } => assert false,
+        }
+
+        let epoch3 = GpuDevice.configure_surface(640u32, 480u32)?
+        assert epoch3 == 3u64
+        match GpuDevice.present(image2)? {
+            .Presented { .. } => assert false,
+            .Rejected { reason } => match reason {
+                .StaleEpoch { expected, actual } => {
+                    assert expected == 3u64
+                    assert actual == 2u64
+                },
+                _ => assert false,
+            },
+        }
+        match GpuDevice.submit_surface(image2)? {
+            .Submitted { .. } => assert false,
+            .Rejected { reason } => match reason {
+                .StaleEpoch { .. } => (),
+                _ => assert false,
+            },
+        }
+        let a3 = GpuDevice.acquire_surface()?
+        let image3 = match a3 {
+            .Acquired { image, .. } => {
+                assert image.epoch == 3u64
+                image
+            },
+            _ => { assert false; return },
+        }
+        assert GpuDevice.stats().surface_acquires >= 3u64
+        GpuDevice.mark_surface_outdated(.Outdated)
+        match GpuDevice.acquire_surface()? {
+            .ReconfigureRequired { reason } => assert reason is .Outdated,
+            _ => assert false,
+        }
+        let _ = image3
+        GpuDevice.mark_surface_outdated(.Suboptimal)
+        let epoch4 = GpuDevice.reconfigure_surface(800u32, 600u32)?
+        assert epoch4 == 4u64
+        match GpuDevice.acquire_surface()? {
+            .Acquired { image, .. } => assert image.epoch == 4u64,
+            _ => assert false,
+        }
+        // Device loss bumps surface epoch on recovery so old images stay stale.
+        GpuDevice.inject_device_loss("surface reset")?
+        assert GpuDevice.recover_device(true)
+        let epoch5 = GpuDevice.configure_surface(800u32, 600u32)?
+        assert epoch5 == 6u64
+        assert GpuDevice.stats().surface_presents == 1u64
+    }
+}
+
+test "service smoke helper drives GpuDevice via needs" {
+    provide { SimGpu } {
+        let desc = sim_buffer_desc(16u64, GPU_BUF_USAGE_COPY_DESTINATION.with(GPU_BUF_USAGE_COPY_SOURCE))
+        let fence = gpu_smoke_submit(desc, [1u8, 2u8, 3u8, 4u8].to_vec())?
+        assert fence.device_generation == 1u64
+        assert fence.serial == 1u64
+        assert GpuDevice.stats().buffers_created == 1u64
+        assert GpuDevice.stats().uploads == 1u64
+    }
+}

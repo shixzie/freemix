@@ -1,0 +1,393 @@
+namespace freemix.presentations
+
+// Deterministic presentation navigation, ported from
+// `crates/features/fm-presentations/src/navigation.rs` and extended with
+// first/last, checked 1-based slide-number jumps, title lookup, and section
+// traversal. The current slide index is always within the active deck.
+
+@derive(Copy, Eq, Show)
+pub enum NavigationEvent {
+    BuildAdvanced { slide: SlideId, revealed: u64 }
+    BuildReversed { slide: SlideId, revealed: u64 }
+    SlideChanged { slide: SlideId }
+    Looped { slide: SlideId }
+    Ended
+    EndLeft { slide: SlideId }
+    AtStart
+    First
+    Last
+}
+
+@derive(Eq, Show)
+pub enum NavigationError {
+    InvalidDocument { error: ModelError }
+    UnknownDeck { deck: DeckId }
+    SlideNotInDeck { deck: DeckId, slide: SlideId }
+    SlideNumberOutOfRange { deck: DeckId, number: u64, count: u64 }
+    SlideTitleNotFound { deck: DeckId, title: str }
+}
+
+pub fn NavigationError.message(e: NavigationError) -> str {
+    match e {
+        .InvalidDocument { error } => "invalid presentation: ${ModelError.message(error)}"
+        .UnknownDeck { deck } => "unknown deck ${deck.value}"
+        .SlideNotInDeck { deck, slide } => "slide ${slide.value} is not in deck ${deck.value}"
+        .SlideNumberOutOfRange { deck, number, count } => {
+            "slide number ${number} is out of range 1..=${count} in deck ${deck.value}"
+        }
+        .SlideTitleNotFound { deck, title } => "no slide titled \"${title}\" in deck ${deck.value}"
+    }
+}
+
+@derive(Eq, Show)
+pub struct SlideSection {
+    pub name: str
+    pub start_index: u64,
+    pub count: u64,
+}
+
+pub fn Deck.sections(deck: Deck) -> Vec<SlideSection> {
+    let out: Vec<SlideSection> = []
+    let i: u64 = 0
+    while i < deck.slides.len() {
+        let slide = deck.slides[i]
+        let name = match slide.section {
+            .Some(s) => s.clone()
+            .None => ""
+        }
+        let start = i
+        let count: u64 = 0
+        while i < deck.slides.len() {
+            let cur = deck.slides[i]
+            let cur_name = match cur.section {
+                .Some(s) => s.clone()
+                .None => ""
+            }
+            if cur_name != name { break }
+            i += 1
+            count += 1
+        }
+        out.push(SlideSection { name, start_index: start, count })
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct PresentationNavigator {
+    document: Document,
+    deck_index: u64,
+    slide_index: u64,
+    revealed_builds: u64,
+    ended: bool,
+    elapsed_ms: u64,
+}
+
+// Starts navigation at the first slide of `deck`.
+pub fn PresentationNavigator.new(document: Document, deck: DeckId) -> PresentationNavigator fails { NavigationError } {
+    let validated: Result<(), ModelError> = try Document.validate(document)
+    if validated is .Err(err) {
+        let error = err
+        fail NavigationError.InvalidDocument { error }
+    }
+    let deck_index: u64 = 0
+    let found = false
+    for i in 0..document.decks.len() {
+        if document.decks[i].id == deck { deck_index = i; found = true }
+    }
+    if !found { fail NavigationError.UnknownDeck { deck } }
+    PresentationNavigator {
+        document: document.clone(),
+        deck_index,
+        slide_index: 0,
+        revealed_builds: 0,
+        ended: false,
+        elapsed_ms: 0,
+    }
+}
+
+pub fn PresentationNavigator.deck_index(n: PresentationNavigator) -> u64 {
+    n.deck_index
+}
+
+pub fn PresentationNavigator.deck(n: PresentationNavigator) -> Deck {
+    n.document.decks[n.deck_index].clone()
+}
+
+pub fn PresentationNavigator.slide_index(n: PresentationNavigator) -> u64 {
+    n.slide_index
+}
+
+pub fn PresentationNavigator.slide_count(n: PresentationNavigator) -> u64 {
+    n.document.decks[n.deck_index].slides.len()
+}
+
+pub fn PresentationNavigator.current_slide(n: PresentationNavigator) -> Slide {
+    n.document.decks[n.deck_index].slides[n.slide_index].clone()
+}
+
+pub fn PresentationNavigator.current_slide_id(n: PresentationNavigator) -> SlideId {
+    n.document.decks[n.deck_index].slides[n.slide_index].id
+}
+
+pub fn PresentationNavigator.revealed_build_count(n: PresentationNavigator) -> u64 {
+    n.revealed_builds
+}
+
+pub fn PresentationNavigator.visible_build_steps(n: PresentationNavigator) -> Vec<BuildStep> {
+    let slide = n.document.decks[n.deck_index].slides[n.slide_index]
+    let out: Vec<BuildStep> = []
+    for i in 0..n.revealed_builds {
+        if i < slide.build_steps.len() { out.push(slide.build_steps[i].clone()) }
+    }
+    out
+}
+
+pub fn PresentationNavigator.visible_links(n: PresentationNavigator) -> Vec<SlideLink> {
+    let slide = n.document.decks[n.deck_index].slides[n.slide_index]
+    let out: Vec<SlideLink> = []
+    for link in slide.links {
+        if link.available_after_build <= n.revealed_builds { out.push(link.clone()) }
+    }
+    out
+}
+
+pub fn PresentationNavigator.presenter_notes(n: PresentationNavigator) -> Option<PresenterNotes> {
+    let slide = n.document.decks[n.deck_index].slides[n.slide_index]
+    match slide.presenter_notes {
+        .Some(notes) => .Some(notes.clone())
+        .None => .None
+    }
+}
+
+pub fn PresentationNavigator.is_ended(n: PresentationNavigator) -> bool { n.ended }
+
+pub fn PresentationNavigator.is_at_start(n: PresentationNavigator) -> bool {
+    n.slide_index == 0 && n.revealed_builds == 0 && !n.ended
+}
+
+pub fn PresentationNavigator.current_section(n: PresentationNavigator) -> Option<str> {
+    let slide = n.document.decks[n.deck_index].slides[n.slide_index]
+    match slide.section { .Some(s) => .Some(s.clone()), .None => .None }
+}
+
+fn advance_slide(mut n: PresentationNavigator) -> NavigationEvent {
+    n.revealed_builds = 0
+    let count = n.document.decks[n.deck_index].slides.len()
+    if n.slide_index + 1 < count {
+        n.slide_index += 1
+        return NavigationEvent.SlideChanged { slide: n.current_slide_id() }
+    }
+    if n.document.decks[n.deck_index].looping {
+        n.slide_index = 0
+        return NavigationEvent.Looped { slide: n.current_slide_id() }
+    }
+    n.ended = true
+    NavigationEvent.Ended
+}
+
+// Reveals the next build before moving to the next slide.
+pub fn PresentationNavigator.next(mut n: PresentationNavigator) -> NavigationEvent {
+    n.elapsed_ms = 0
+    if n.ended { return NavigationEvent.Ended }
+    let slide = n.document.decks[n.deck_index].slides[n.slide_index]
+    if n.revealed_builds < slide.build_steps.len() {
+        n.revealed_builds += 1
+        return NavigationEvent.BuildAdvanced { slide: slide.id, revealed: n.revealed_builds }
+    }
+    advance_slide(mut n)
+}
+
+// Reverses one build, then moves to the previous fully-built slide.
+pub fn PresentationNavigator.previous(mut n: PresentationNavigator) -> NavigationEvent {
+    n.elapsed_ms = 0
+    if n.ended {
+        n.ended = false
+        let slide = n.document.decks[n.deck_index].slides[n.slide_index]
+        n.revealed_builds = slide.build_steps.len()
+        return NavigationEvent.EndLeft { slide: slide.id }
+    }
+    let slide = n.document.decks[n.deck_index].slides[n.slide_index]
+    if n.revealed_builds > 0 {
+        n.revealed_builds -= 1
+        return NavigationEvent.BuildReversed { slide: slide.id, revealed: n.revealed_builds }
+    }
+    if n.slide_index > 0 {
+        n.slide_index -= 1
+        let prev = n.document.decks[n.deck_index].slides[n.slide_index]
+        n.revealed_builds = prev.build_steps.len()
+        return NavigationEvent.SlideChanged { slide: prev.id }
+    }
+    if n.document.decks[n.deck_index].looping {
+        let count = n.document.decks[n.deck_index].slides.len()
+        n.slide_index = count - 1
+        let last = n.document.decks[n.deck_index].slides[n.slide_index]
+        n.revealed_builds = last.build_steps.len()
+        return NavigationEvent.Looped { slide: last.id }
+    }
+    NavigationEvent.AtStart
+}
+
+// Jumps to a slide in the active deck with no builds revealed.
+pub fn PresentationNavigator.go_to(mut n: PresentationNavigator, slide: SlideId) -> NavigationEvent fails { NavigationError } {
+    let deck = n.document.decks[n.deck_index].clone()
+    let index: u64 = 0
+    let found = false
+    for i in 0..deck.slides.len() {
+        if deck.slides[i].id == slide { index = i; found = true }
+    }
+    if !found { fail NavigationError.SlideNotInDeck { deck: deck.id, slide } }
+    n.slide_index = index
+    n.revealed_builds = 0
+    n.ended = false
+    n.elapsed_ms = 0
+    NavigationEvent.SlideChanged { slide }
+}
+
+// Selects a deck and starts at its first slide.
+pub fn PresentationNavigator.select_deck(mut n: PresentationNavigator, deck: DeckId) -> NavigationEvent fails { NavigationError } {
+    let index: u64 = 0
+    let found = false
+    for i in 0..n.document.decks.len() {
+        if n.document.decks[i].id == deck { index = i; found = true }
+    }
+    if !found { fail NavigationError.UnknownDeck { deck } }
+    n.deck_index = index
+    n.slide_index = 0
+    n.revealed_builds = 0
+    n.ended = false
+    n.elapsed_ms = 0
+    NavigationEvent.SlideChanged { slide: n.current_slide_id() }
+}
+
+// Jumps to the first slide of the active deck.
+pub fn PresentationNavigator.first(mut n: PresentationNavigator) -> NavigationEvent {
+    n.slide_index = 0
+    n.revealed_builds = 0
+    n.ended = false
+    n.elapsed_ms = 0
+    NavigationEvent.First
+}
+
+// Jumps to the last slide of the active deck.
+pub fn PresentationNavigator.last(mut n: PresentationNavigator) -> NavigationEvent {
+    let count = n.document.decks[n.deck_index].slides.len()
+    n.slide_index = if count == 0 { 0 } else { count - 1 }
+    n.revealed_builds = 0
+    n.ended = false
+    n.elapsed_ms = 0
+    NavigationEvent.Last
+}
+
+// Jumps to one-based slide `number` in the active deck, checked against
+// the deck's slide count (0 and past-the-end are typed errors).
+pub fn PresentationNavigator.jump_number(mut n: PresentationNavigator, number: u64) -> NavigationEvent fails { NavigationError } {
+    let deck = n.document.decks[n.deck_index].clone()
+    let count = deck.slides.len()
+    if number == 0 || number > count {
+        fail NavigationError.SlideNumberOutOfRange { deck: deck.id, number, count }
+    }
+    n.slide_index = number - 1
+    n.revealed_builds = 0
+    n.ended = false
+    n.elapsed_ms = 0
+    NavigationEvent.SlideChanged { slide: n.current_slide_id() }
+}
+
+// Jumps to the first slide in the active deck with exactly `title`.
+pub fn PresentationNavigator.go_to_title(mut n: PresentationNavigator, title: str) -> NavigationEvent fails { NavigationError } {
+    let deck = n.document.decks[n.deck_index].clone()
+    let index: u64 = 0
+    let found = false
+    for i in 0..deck.slides.len() {
+        if deck.slides[i].title == title { index = i; found = true }
+    }
+    if !found { fail NavigationError.SlideTitleNotFound { deck: deck.id, title: title.clone() } }
+    n.slide_index = index
+    n.revealed_builds = 0
+    n.ended = false
+    n.elapsed_ms = 0
+    NavigationEvent.SlideChanged { slide: n.current_slide_id() }
+}
+
+// Jumps forward to the first slide of the next named section, if any.
+pub fn PresentationNavigator.next_section(mut n: PresentationNavigator) -> NavigationEvent fails { NavigationError } {
+    let deck = n.document.decks[n.deck_index].clone()
+    let sections = Deck.sections(deck.clone())
+    let target: Option<u64> = .None
+    for s in sections {
+        if s.start_index > n.slide_index {
+            match target {
+                .None => target = .Some(s.start_index)
+                .Some(_) => {}
+            }
+        }
+    }
+    let .Some(index) = target else {
+        fail NavigationError.SlideNumberOutOfRange {
+            deck: deck.id,
+            number: deck.slides.len() + 1,
+            count: deck.slides.len(),
+        }
+    }
+    n.slide_index = index
+    n.revealed_builds = 0
+    n.ended = false
+    n.elapsed_ms = 0
+    NavigationEvent.SlideChanged { slide: n.current_slide_id() }
+}
+
+// Jumps back to the first slide of the current or previous non-empty section.
+pub fn PresentationNavigator.previous_section(mut n: PresentationNavigator) -> NavigationEvent fails { NavigationError } {
+    let deck = n.document.decks[n.deck_index].clone()
+    let sections = Deck.sections(deck.clone())
+    let target: u64 = 0
+    let found = false
+    for s in sections {
+        if s.start_index < n.slide_index {
+            target = s.start_index
+            found = true
+        }
+    }
+    if !found && n.slide_index == 0 {
+        fail NavigationError.SlideNumberOutOfRange {
+            deck: deck.id,
+            number: 0,
+            count: deck.slides.len(),
+        }
+    }
+    n.slide_index = target
+    n.revealed_builds = 0
+    n.ended = false
+    n.elapsed_ms = 0
+    NavigationEvent.SlideChanged { slide: n.current_slide_id() }
+}
+
+// Applies elapsed time and returns every resulting slide boundary in order.
+pub fn PresentationNavigator.advance_time(mut n: PresentationNavigator, elapsed_ms: u64) -> Vec<NavigationEvent> {
+    let remaining_input = elapsed_ms
+    let events: Vec<NavigationEvent> = []
+    while !n.ended {
+        let slide = n.document.decks[n.deck_index].slides[n.slide_index]
+        let .Some(after) = slide.auto_advance_ms else {
+            n.elapsed_ms = 0
+            break
+        }
+        let remaining = if after > n.elapsed_ms { after - n.elapsed_ms } else { 0 }
+        if remaining_input < remaining {
+            n.elapsed_ms += remaining_input
+            break
+        }
+        remaining_input -= remaining
+        n.elapsed_ms = 0
+        events.push(advance_slide(mut n))
+        if remaining_input == 0 { break }
+    }
+    events
+}
+
+// Clamped zero-based slide index for a deck with `count` slides. Any
+// out-of-range index folds onto the last slide (or zero on an empty deck).
+pub fn clamp_slide_index(index: u64, count: u64) -> u64 {
+    if count == 0 { return 0 }
+    if index >= count { count - 1 } else { index }
+}

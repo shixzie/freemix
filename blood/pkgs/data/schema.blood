@@ -1,0 +1,920 @@
+namespace freemix.data
+
+/// One step in a nested data path.
+@derive(Eq, Show)
+pub enum PathSegment {
+    Field(str)
+    Index(u64)
+}
+
+@derive(Eq, Show)
+pub struct DataPath {
+    pub segments: Vec<PathSegment>
+}
+
+@derive(Eq, Show)
+pub enum DataPathError {
+    Invalid(str)
+    MissingField { path: DataPath, field: str }
+    MissingIndex { path: DataPath, index: u64 }
+    ExpectedObject { path: DataPath, actual: ValueType }
+    ExpectedList { path: DataPath, actual: ValueType }
+}
+
+pub fn DataPathError.message(e: DataPathError) -> str {
+    match e {
+        .Invalid(text) => "invalid data path: ${text}"
+        .MissingField { path, field } => "field `${field}` is missing at `${DataPath.text(path)}`"
+        .MissingIndex { path, index } => "index ${index} is missing at `${DataPath.text(path)}`"
+        .ExpectedObject { path, actual } => "expected object at `${DataPath.text(path)}`, found ${ValueType.name(actual)}"
+        .ExpectedList { path, actual } => "expected list at `${DataPath.text(path)}`, found ${ValueType.name(actual)}"
+    }
+}
+
+pub fn DataPath.root() -> DataPath {
+    DataPath { segments: [] }
+}
+
+pub fn DataPath.new(move segments: Vec<PathSegment>) -> DataPath {
+    DataPath { segments }
+}
+
+pub fn DataPath.is_root(p: DataPath) -> bool {
+    p.segments.len() == 0u64
+}
+
+pub fn DataPath.field(p: DataPath, name: str) -> DataPath {
+    let out = DataPath { segments: p.segments.clone() }
+    out.segments.push(PathSegment.Field(name.clone()))
+    out
+}
+
+pub fn DataPath.index(p: DataPath, index: u64) -> DataPath {
+    let out = DataPath { segments: p.segments.clone() }
+    out.segments.push(PathSegment.Index(index))
+    out
+}
+
+pub fn DataPath.text(p: DataPath) -> str {
+    if p.segments.len() == 0u64 { return "$".clone() }
+    let out: str = ""
+    let wrote: bool = false
+    for segment in p.segments {
+        match segment {
+            .Field(name) => {
+                if wrote { out.push(".") }
+                out.push(name.clone())
+            }
+            .Index(index) => {
+                out.push("[")
+                out.push_u64(index)
+                out.push("]")
+            }
+        }
+        wrote = true
+    }
+    out
+}
+
+pub fn DataPath.parse(text: str) -> DataPath fails { DataPathError } {
+    if text.len() == 0u64 { return DataPath.root() }
+    let bytes_n = text.len()
+    let segments: Vec<PathSegment> = []
+    let cursor: u64 = 0
+    while cursor < bytes_n {
+        if std.text.byte(text, cursor) == '.' {
+            fail DataPathError.Invalid(text.clone())
+        }
+        if std.text.byte(text, cursor) == '[' {
+            let start = cursor + 1u64
+            let p = start
+            while p < bytes_n && std.text.byte(text, p) >= '0' && std.text.byte(text, p) <= '9' {
+                p += 1u64
+            }
+            if p == start || p >= bytes_n || std.text.byte(text, p) != ']' {
+                fail DataPathError.Invalid(text.clone())
+            }
+            let digits = text[start..p].clone()
+            let index: u64 = try {
+                std.num.parse_u64(digits)?
+            } catch {
+                _ => { fail DataPathError.Invalid(text.clone()) }
+            }
+            segments.push(.Index(index))
+            cursor = p + 1u64
+        } else {
+            let start = cursor
+            while cursor < bytes_n && std.text.byte(text, cursor) != '.' && std.text.byte(text, cursor) != '[' {
+                cursor += 1u64
+            }
+            if cursor == start { fail DataPathError.Invalid(text.clone()) }
+            segments.push(.Field(text[start..cursor].clone()))
+        }
+        if cursor < bytes_n {
+            if std.text.byte(text, cursor) == '[' { continue }
+            if std.text.byte(text, cursor) != '.' || cursor + 1u64 == bytes_n || std.text.byte(text, cursor + 1u64) == '[' {
+                fail DataPathError.Invalid(text.clone())
+            }
+            cursor += 1u64
+        }
+    }
+    DataPath { segments }
+}
+
+pub fn DataPath.extract(p: DataPath, root: DataValue) -> DataValue fails { DataPathError } {
+    let value = root.clone()
+    let traversed = DataPath.root()
+    for segment in p.segments {
+        match segment {
+            .Field(field) => {
+                match value {
+                    .Object(fields) => {
+                        match fields.lookup_str(field) {
+                            .Some(found) => { value = found }
+                            .None => { fail DataPathError.MissingField { path: traversed.clone(), field: field.clone() } }
+                        }
+                    }
+                    other => { fail DataPathError.ExpectedObject { path: traversed.clone(), actual: other.value_type() } }
+                }
+            }
+            .Index(index) => {
+                match value {
+                    .List(items) => {
+                        if index >= items.len() {
+                            fail DataPathError.MissingIndex { path: traversed.clone(), index }
+                        }
+                        value = items[index].clone()
+                    }
+                    other => { fail DataPathError.ExpectedList { path: traversed.clone(), actual: other.value_type() } }
+                }
+            }
+        }
+        traversed.segments.push(segment.clone())
+    }
+    value
+}
+
+// ---------------------------------------------------------------- value schema
+
+@derive(Eq, Show)
+pub struct SchemaField {
+    pub name: str,
+    pub schema: DataSchemaType
+}
+
+@derive(Eq, Show)
+pub enum DataSchemaType {
+    Any
+    Null
+    Bool
+    Integer
+    Float
+    Decimal
+    String
+    Timestamp
+    List(Vec<DataSchemaType>)
+    Object(Vec<SchemaField>)
+}
+
+pub fn DataSchemaType.expected_type(t: DataSchemaType) -> Option<ValueType> {
+    match t {
+        .Any => .None
+        .Null => .Some(.Null)
+        .Bool => .Some(.Bool)
+        .Integer => .Some(.Integer)
+        .Float => .Some(.Float)
+        .Decimal => .Some(.Decimal)
+        .String => .Some(.String)
+        .Timestamp => .Some(.Timestamp)
+        .List(_) => .Some(.List)
+        .Object(_) => .Some(.Object)
+    }
+}
+
+@derive(Eq, Show)
+pub struct DataSchema {
+    pub root: DataSchemaType
+}
+
+@derive(Eq, Show)
+pub struct DataTypeError {
+    pub path: DataPath,
+    pub expected: ValueType,
+    pub actual: ValueType
+}
+
+@derive(Eq, Show)
+pub enum SchemaExtractError {
+    Path(DataPathError)
+    Type(DataTypeError)
+}
+
+priv struct ValidationTask {
+    schema: DataSchemaType
+    value: DataValue
+    path: DataPath
+}
+
+pub fn DataSchema.validate(schema: DataSchema, value: DataValue) -> () fails { DataTypeError } {
+    validate_worklist(schema.root, value, DataPath.root())?
+}
+
+pub fn validate_worklist(root_schema: DataSchemaType, value: DataValue, root_path: DataPath) -> () fails { DataTypeError } {
+    let work: Vec<ValidationTask> = [ValidationTask {
+        schema: root_schema.clone()
+        value: value.clone()
+        path: root_path.clone()
+    }]
+    while work.len() > 0u64 {
+        let task: ValidationTask = try {
+            work.pop()?
+        } catch {
+            _ => break
+        }
+        match DataSchemaType.expected_type(task.schema.clone()) {
+            .Some(expected) => {
+                if task.value.value_type() != expected {
+                    fail DataTypeError { path: task.path.clone(), expected, actual: task.value.value_type() }
+                }
+            }
+            .None => {}
+        }
+        match task.schema.clone() {
+            .List(items) => {
+                if items.len() > 0u64 {
+                    match task.value.clone() {
+                        .List(values) => {
+                            let item_schema = match items.get_cloned(0) {
+                                .Some(s) => s
+                                .None => items[0].clone()
+                            }
+                            let i = values.len()
+                            while i > 0u64 {
+                                i -= 1u64
+                                let entry = match values.get_cloned(i) {
+                                    .Some(v) => v
+                                    .None => continue
+                                }
+                                work.push(ValidationTask {
+                                    schema: item_schema.clone()
+                                    value: entry
+                                    path: DataPath.index(task.path.clone(), i)
+                                })
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .Object(fields) => {
+                match task.value.clone() {
+                    .Object(values) => {
+                        let i: u64 = 0u64
+                        while i < fields.len() {
+                            let field = fields[i].clone()
+                            let field_path = DataPath.field(task.path.clone(), field.name.clone())
+                            match values.get_cloned_str(field.name.clone()) {
+                                .Some(found) => {
+                                    work.push(ValidationTask {
+                                        schema: field.schema.clone()
+                                        value: found
+                                        path: field_path
+                                    })
+                                }
+                                .None => {
+                                    let expected: ValueType = match DataSchemaType.expected_type(field.schema.clone()) {
+                                        .Some(t) => t
+                                        .None => ValueType.Null
+                                    }
+                                    fail DataTypeError { path: field_path, expected, actual: ValueType.Null }
+                                }
+                            }
+                            i += 1u64
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn schema_at(root: DataSchemaType, path: DataPath) -> DataSchemaType fails { DataPathError } {
+    let node = root.clone()
+    let traversed = DataPath.root()
+    for segment in path.segments {
+        match segment {
+            .Field(field) => {
+                match node {
+                    .Object(fields) => {
+                        let found: Option<DataSchemaType> = .None
+                        for item in fields {
+                            if item.name == field { found = .Some(item.schema.clone()) }
+                        }
+                        match found {
+                            .Some(next) => { node = next }
+                            .None => { fail DataPathError.MissingField { path: traversed.clone(), field: field.clone() } }
+                        }
+                    }
+                    other => {
+                        let actual: ValueType = match DataSchemaType.expected_type(other) {
+                            .Some(t) => t
+                            .None => ValueType.Null
+                        }
+                        fail DataPathError.ExpectedObject { path: traversed.clone(), actual }
+                    }
+                }
+            }
+            .Index(_) => {
+                match node {
+                    .List(items) => {
+                        if items.len() == 0u64 {
+                            let actual: ValueType = .List
+                            fail DataPathError.ExpectedList { path: traversed.clone(), actual }
+                        }
+                        node = items[0].clone()
+                    }
+                    other => {
+                        let actual: ValueType = match DataSchemaType.expected_type(other) {
+                            .Some(t) => t
+                            .None => ValueType.Null
+                        }
+                        fail DataPathError.ExpectedList { path: traversed.clone(), actual }
+                    }
+                }
+            }
+        }
+        traversed.segments.push(segment.clone())
+    }
+    node
+}
+
+pub fn DataSchema.extract(schema: DataSchema, value: DataValue, path: DataPath) -> DataValue fails { SchemaExtractError } {
+    let node = try {
+        schema_at(schema.root, path.clone())?
+    } catch {
+        e => { fail SchemaExtractError.Path(e) }
+    }
+    let extracted = try {
+        DataPath.extract(path.clone(), value)?
+    } catch {
+        e => { fail SchemaExtractError.Path(e) }
+    }
+    try {
+        validate_worklist(node, extracted.clone(), path)?
+    } catch {
+        e => { fail SchemaExtractError.Type(e) }
+    }
+    extracted
+}
+
+// ---------------------------------------------------------------- table schema
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ColumnType {
+    Bool
+    Integer
+    Float
+    Decimal
+    String
+    Timestamp
+}
+
+pub fn ColumnType.name(t: ColumnType) -> str {
+    match t {
+        .Bool => "bool"
+        .Integer => "integer"
+        .Float => "float"
+        .Decimal => "decimal"
+        .String => "string"
+        .Timestamp => "timestamp"
+    }
+}
+
+pub fn ColumnType.value_type(t: ColumnType) -> ValueType {
+    match t {
+        .Bool => .Bool
+        .Integer => .Integer
+        .Float => .Float
+        .Decimal => .Decimal
+        .String => .String
+        .Timestamp => .Timestamp
+    }
+}
+
+pub fn ColumnType.parse_name(text: str) -> Option<ColumnType> {
+    let lower = std.text.ascii_lower_str(std.text.trim(text))
+    if lower == "bool" || lower == "boolean" { return .Some(.Bool) }
+    if lower == "int" || lower == "integer" || lower == "i64" { return .Some(.Integer) }
+    if lower == "float" || lower == "f64" { return .Some(.Float) }
+    if lower == "decimal" { return .Some(.Decimal) }
+    if lower == "string" || lower == "str" || lower == "text" { return .Some(.String) }
+    if lower == "timestamp" || lower == "date" || lower == "datetime" { return .Some(.Timestamp) }
+    .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CoercionMode {
+    Strict
+    Lenient
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ColumnSchema {
+    pub name: str,
+    pub column_type: ColumnType,
+    pub required: bool = true,
+    pub nullable: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TableSchema {
+    pub columns: Vec<ColumnSchema>,
+    pub mode: CoercionMode = .Strict,
+    pub allow_extra_columns: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub enum CellCoercionError {
+    InvalidBool
+    InvalidNumber
+    InvalidFloat
+    InvalidTimestamp
+}
+
+@derive(Eq, Show)
+pub enum TableSchemaError {
+    MissingRequiredColumn { name: str }
+    DuplicateColumn { name: str }
+    ExtraColumn { name: str }
+    RowWidth { row: u64, expected: u64, actual: u64 }
+    MissingValue { row: u64, column: str }
+    TypeMismatch { row: u64, column: str, expected: ValueType, actual: ValueType }
+    InvalidBool { row: u64, column: str, text: str }
+    InvalidNumber { row: u64, column: str, text: str }
+    InvalidTimestamp { row: u64, column: str, text: str }
+}
+
+pub fn TableSchemaError.message(e: TableSchemaError) -> str {
+    match e {
+        .MissingRequiredColumn { name } => "missing required column `${name}`"
+        .DuplicateColumn { name } => "duplicate column `${name}`"
+        .ExtraColumn { name } => "unexpected column `${name}`"
+        .RowWidth { row, expected, actual } => "row ${row} has ${actual} cells; expected ${expected}"
+        .MissingValue { row, column } => "row ${row} column `${column}` is required"
+        .TypeMismatch { row, column, expected, actual } => "row ${row} column `${column}` expected ${ValueType.name(expected)}, found ${ValueType.name(actual)}"
+        .InvalidBool { row, column, text } => "row ${row} column `${column}`: `${text}` is not a boolean"
+        .InvalidNumber { row, column, text } => "row ${row} column `${column}`: `${text}` is not a number"
+        .InvalidTimestamp { row, column, text } => "row ${row} column `${column}`: `${text}` is not a timestamp"
+    }
+}
+
+fn parse_bool_cell(raw: str, mode: CoercionMode) -> Option<bool> {
+    let lower = std.text.ascii_lower_str(std.text.trim(raw))
+    if lower == "true" { return .Some(true) }
+    if lower == "false" { return .Some(false) }
+    match mode {
+        .Strict => .None
+        .Lenient => {
+            if lower == "1" || lower == "yes" || lower == "y" || lower == "t" || lower == "on" { return .Some(true) }
+            if lower == "0" || lower == "no" || lower == "n" || lower == "f" || lower == "off" { return .Some(false) }
+            .None
+        }
+    }
+}
+
+fn strict_int_text(trimmed: str) -> bool {
+    if trimmed.len() == 0u64 { return false }
+    let n = trimmed.len()
+    let i: u64 = 0u64
+    if std.text.byte(trimmed, 0u64) == '-' {
+        i = 1u64
+        if n == 1u64 { return false }
+    }
+    if i == 0u64 && std.text.byte(trimmed, 0u64) == '+' { return false }
+    while i < n {
+        let b = std.text.byte(trimmed, i)
+        if b < '0' || b > '9' { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn parse_decimal_cell(trimmed: str, mode: CoercionMode) -> Option<DataDecimal> {
+    if trimmed.len() == 0u64 { return .None }
+    let text = trimmed.clone()
+    if mode == .Lenient && text.len() > 0u64 && std.text.byte(text, 0u64) == '+' {
+        text = text[1u64..text.len()].clone()
+    }
+    let parsed: Option<DataDecimal> = try {
+        .Some(DataDecimal.parse(text)?)
+    } catch {
+        _ => .None
+    }
+    match parsed {
+        .Some(d) => {
+            if mode == .Strict {
+                return .Some(d)
+            }
+            .Some(d)
+        }
+        .None => {
+            if mode == .Strict { return .None }
+            // Lenient: accept integer-valued floats such as `5.0` produced by
+            // spreadsheet exports where the strict decimal path already failed.
+            let f: Option<f64> = try {
+                .Some(std.num.parse_f64(trimmed)?)
+            } catch {
+                _ => .None
+            }
+            match f {
+                .Some(v) => {
+                    if v.is_nan() {
+                        .None
+                    } else if v == 0.0 || (v > -9_007_199_254_740_992.0 && v < 9_007_199_254_740_992.0 && v == v) {
+                        let text = "${v}"
+                        try { .Some(DataDecimal.parse(text)?) } catch { _ => .None }
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+        }
+    }
+}
+
+fn parse_integer_cell(trimmed: str, mode: CoercionMode) -> Option<i64> {
+    if trimmed.len() == 0u64 { return .None }
+    if strict_int_text(trimmed) {
+        return try { .Some(std.num.parse_i64(trimmed)?) } catch { _ => .None }
+    }
+    match mode {
+        .Strict => .None
+        .Lenient => {
+            // Accept a decimal with a zero fraction (`7.0`) and a leading `+`.
+            let parsed_decimal = parse_decimal_cell(trimmed, .Lenient)
+            let d = match parsed_decimal {
+                .Some(value) => value
+                .None => return .None
+            }
+            if d.scale == 0u32 {
+                return .Some(d.coefficient)
+            }
+            // Scale <= 18 and all-zero fraction normalizes to scale 0 already;
+            // a remaining fraction means the value is not integral.
+            .None
+        }
+    }
+}
+
+fn parse_timestamp_cell(trimmed: str, mode: CoercionMode) -> Option<DataTimestamp> {
+    if trimmed.len() == 0u64 { return .None }
+    let iso: Option<DataTimestamp> = try {
+        .Some(parse_iso8601(trimmed.clone(), .Some(UtcOffset.utc()))?)
+    } catch {
+        _ => .None
+    }
+    match iso {
+        .Some(ts) => .Some(ts)
+        .None => {
+            match mode {
+                .Strict => .None
+                .Lenient => {
+                    let d: Option<DataTimestamp> = try {
+                        let dec = DataDecimal.parse(trimmed.clone())?
+                        .Some(timestamp_from_unix(dec)?)
+                    } catch {
+                        _ => .None
+                    }
+                    d
+                }
+            }
+        }
+    }
+}
+
+/// Coerces one raw cell string to a typed value. Empty or whitespace-only
+/// cells become `Null` for every non-string type; string cells stay verbatim.
+pub fn coerce_cell(raw: str, column_type: ColumnType, mode: CoercionMode) -> DataValue fails { CellCoercionError } {
+    match column_type {
+        .String => return .String(raw.clone())
+        _ => {}
+    }
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 { return .Null }
+    match column_type {
+        .Bool => {
+            match parse_bool_cell(trimmed, mode) {
+                .Some(v) => .Bool(v)
+                .None => fail CellCoercionError.InvalidBool
+            }
+        }
+        .Integer => {
+            match parse_integer_cell(trimmed, mode) {
+                .Some(v) => .Integer(v)
+                .None => fail CellCoercionError.InvalidNumber
+            }
+        }
+        .Float => {
+            let parsed: f64 = try {
+                std.num.parse_f64(trimmed)?
+            } catch {
+                _ => { fail CellCoercionError.InvalidFloat }
+            }
+            if parsed.is_nan() { fail CellCoercionError.InvalidFloat }
+            .Float(parsed)
+        }
+        .Decimal => {
+            match parse_decimal_cell(trimmed, mode) {
+                .Some(v) => .Decimal(v)
+                .None => fail CellCoercionError.InvalidNumber
+            }
+        }
+        .Timestamp => {
+            match parse_timestamp_cell(trimmed, mode) {
+                .Some(v) => .Timestamp(v)
+                .None => fail CellCoercionError.InvalidTimestamp
+            }
+        }
+        .String => .String(raw.clone())
+    }
+}
+
+/// Infers the narrowest column type for one raw value.
+pub fn infer_text_type(raw: str) -> Option<ColumnType> {
+    let trimmed = std.text.trim(raw)
+    if trimmed.len() == 0u64 { return .None }
+    if parse_bool_cell(trimmed, .Strict).is_some() { return .Some(.Bool) }
+    if strict_int_text(trimmed) {
+        let ok = try { let _ = std.num.parse_i64(trimmed.clone())?; true } catch { _ => false }
+        if ok { return .Some(.Integer) }
+    }
+    let dec = try { let _ = DataDecimal.parse(trimmed.clone())?; true } catch { _ => false }
+    if dec { return .Some(.Decimal) }
+    let fl = try { let _ = std.num.parse_f64(trimmed.clone())?; true } catch { _ => false }
+    if fl { return .Some(.Float) }
+    // Dates and timestamps are recognizable by their ISO shape.
+    if trimmed.len() >= 10u64 && std.text.byte(trimmed, 4u64) == '-' && std.text.byte(trimmed, 7u64) == '-' {
+        let ts = try { let _ = parse_iso8601(trimmed.clone(), .Some(UtcOffset.utc()))?; true } catch { _ => false }
+        if ts { return .Some(.Timestamp) }
+    }
+    .Some(.String)
+}
+
+pub fn infer_column_type(raw_values: Vec<str>) -> ColumnType {
+    let all_bool: bool = true
+    let all_int: bool = true
+    let all_decimal: bool = true
+    let all_float: bool = true
+    let all_timestamp: bool = true
+    let nonempty: u64 = 0u64
+    for raw in raw_values {
+        let trimmed = std.text.trim(raw)
+        if trimmed.len() == 0u64 { continue }
+        nonempty += 1u64
+        if parse_bool_cell(trimmed, .Strict).is_none() { all_bool = false }
+        if parse_integer_cell(trimmed, .Strict).is_none() { all_int = false }
+        if parse_decimal_cell(trimmed, .Strict).is_none() { all_decimal = false }
+        let fl = try { let _ = std.num.parse_f64(trimmed.clone())?; true } catch { _ => false }
+        if !fl { all_float = false }
+        if parse_timestamp_cell(trimmed, .Strict).is_none() { all_timestamp = false }
+    }
+    if nonempty == 0u64 { return .String }
+    if all_bool { return .Bool }
+    if all_int { return .Integer }
+    if all_decimal { return .Decimal }
+    if all_float { return .Float }
+    if all_timestamp { return .Timestamp }
+    .String
+}
+
+pub fn infer_table_schema(headers: Vec<str>, raw_rows: Vec<Vec<str>>) -> TableSchema {
+    let columns: Vec<ColumnSchema> = []
+    let col_count = headers.len()
+    let col: u64 = 0u64
+    while col < col_count {
+        let values: Vec<str> = []
+        for row in raw_rows {
+            if col < row.len() { values.push(row[col].clone()) }
+        }
+        let inferred = infer_column_type(values)
+        columns.push(ColumnSchema {
+            name: headers[col].clone(),
+            column_type: inferred,
+            required: true,
+            nullable: true
+        })
+        col += 1u64
+    }
+    TableSchema { columns, mode: .Lenient, allow_extra_columns: true }
+}
+
+pub fn raw_column_index(headers: Vec<str>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < headers.len() {
+        if headers[i] == name { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn map_cell_error(error: CellCoercionError, row: u64, column: str, text: str) -> TableSchemaError {
+    match error {
+        .InvalidBool => TableSchemaError.InvalidBool { row, column: column.clone(), text: text.clone() }
+        .InvalidNumber => TableSchemaError.InvalidNumber { row, column: column.clone(), text: text.clone() }
+        .InvalidFloat => TableSchemaError.InvalidNumber { row, column: column.clone(), text: text.clone() }
+        .InvalidTimestamp => TableSchemaError.InvalidTimestamp { row, column: column.clone(), text: text.clone() }
+    }
+}
+
+/// Converts parsed raw text rows into a typed `DataTable` using `schema`
+/// (or inferred column types when `schema` is `None`).
+pub fn table_from_raw(raw: RawCsv, schema: Option<TableSchema>) -> DataTable fails { TableSchemaError } {
+    let chosen = match schema {
+        .Some(s) => s
+        .None => infer_table_schema(raw.headers.clone(), raw.rows.clone())
+    }
+    return table_from_raw_with_schema(raw, chosen)?
+}
+
+pub fn table_from_raw_with_schema(raw: RawCsv, schema: TableSchema) -> DataTable fails { TableSchemaError } {
+    // Duplicate headers are refused before mapping.
+    let seen: Map<str, bool> = Map.new()
+    for header in raw.headers {
+        if seen.contains_str(header) {
+            fail TableSchemaError.DuplicateColumn { name: header.clone() }
+        }
+        seen.insert(header.clone(), true)
+    }
+    // Map every schema column to its source column.
+    let col_count = schema.columns.len()
+    let source_indices: Vec<Option<u64>> = []
+    let output_headers: Vec<str> = []
+    for column in schema.columns {
+        output_headers.push(column.name.clone())
+        let index = raw_column_index(raw.headers.clone(), column.name.clone())
+        match index {
+            .Some(_) => { source_indices.push(index) }
+            .None => {
+                if column.required {
+                    fail TableSchemaError.MissingRequiredColumn { name: column.name.clone() }
+                }
+                source_indices.push(.None)
+            }
+        }
+    }
+    // Extra source columns are kept as strings when allowed.
+    let extra_indices: Vec<u64> = []
+    let extra_names: Vec<str> = []
+    let total_source = raw.headers.len()
+    let s: u64 = 0u64
+    while s < total_source {
+        let header = raw.headers[s].clone()
+        let known = raw_column_index(schema_column_names(schema.clone()), header.clone()).is_some()
+        if !known {
+            if !schema.allow_extra_columns {
+                fail TableSchemaError.ExtraColumn { name: header.clone() }
+            }
+            extra_indices.push(s)
+            extra_names.push(header.clone())
+            output_headers.push(header.clone())
+        }
+        s += 1u64
+    }
+    let rows: Vec<Vec<DataValue>> = []
+    let row_index: u64 = 0u64
+    for row in raw.rows {
+        if row.len() != total_source {
+            fail TableSchemaError.RowWidth { row: row_index, expected: total_source, actual: row.len() }
+        }
+        let cells: Vec<DataValue> = []
+        let ci: u64 = 0u64
+        while ci < col_count {
+            let column = schema.columns[ci].clone()
+            match source_indices[ci] {
+                .Some(source_index) => {
+                    let text = row[source_index].clone()
+                    let value: DataValue = try {
+                        coerce_cell(text.clone(), column.column_type, schema.mode)?
+                    } catch {
+                        e => { fail map_cell_error(e, row_index, column.name.clone(), text.clone()) }
+                    }
+                    match value {
+                        .Null => {
+                            if column.nullable { cells.push(.Null) } else {
+                                fail TableSchemaError.MissingValue { row: row_index, column: column.name.clone() }
+                            }
+                        }
+                        other => cells.push(other)
+                    }
+                }
+                .None => {
+                    if column.nullable { cells.push(.Null) } else {
+                        fail TableSchemaError.MissingValue { row: row_index, column: column.name.clone() }
+                    }
+                }
+            }
+            ci += 1u64
+        }
+        for extra in extra_indices {
+            cells.push(.String(row[extra].clone()))
+        }
+        rows.push(cells)
+        row_index += 1u64
+    }
+    DataTable { headers: output_headers, rows }
+}
+
+pub fn schema_column_names(schema: TableSchema) -> Vec<str> {
+    let names: Vec<str> = []
+    for column in schema.columns { names.push(column.name.clone()) }
+    names
+}
+
+/// Validates an already-typed table against `schema`.
+pub fn validate_table(schema: TableSchema, table: DataTable) -> () fails { TableSchemaError } {
+    let seen: Map<str, bool> = Map.new()
+    for header in table.headers {
+        if seen.contains_str(header) {
+            fail TableSchemaError.DuplicateColumn { name: header.clone() }
+        }
+        seen.insert(header.clone(), true)
+    }
+    let schema_seen: Map<str, bool> = Map.new()
+    for column in schema.columns {
+        if schema_seen.contains_str(column.name) {
+            fail TableSchemaError.DuplicateColumn { name: column.name.clone() }
+        }
+        schema_seen.insert(column.name.clone(), true)
+        let index = raw_column_index(table.headers.clone(), column.name.clone())
+        match index {
+            .Some(_) => {}
+            .None => {
+                if column.required {
+                    fail TableSchemaError.MissingRequiredColumn { name: column.name.clone() }
+                }
+            }
+        }
+    }
+    if !schema.allow_extra_columns {
+        for header in table.headers {
+            if !schema_seen.contains_str(header) {
+                fail TableSchemaError.ExtraColumn { name: header.clone() }
+            }
+        }
+    }
+    let expected_width = table.headers.len()
+    let row_index: u64 = 0u64
+    for row in table.rows {
+        if row.len() != expected_width {
+            fail TableSchemaError.RowWidth { row: row_index, expected: expected_width, actual: row.len() }
+        }
+        for column in schema.columns {
+            let index = match raw_column_index(table.headers.clone(), column.name.clone()) {
+                .Some(i) => i
+                .None => continue
+            }
+            let cell = row[index].clone()
+            match cell {
+                .Null => {
+                    if !column.nullable {
+                        fail TableSchemaError.MissingValue { row: row_index, column: column.name.clone() }
+                    }
+                }
+                other => {
+                    if !value_matches_column(other.clone(), column.column_type, schema.mode) {
+                        fail TableSchemaError.TypeMismatch {
+                            row: row_index,
+                            column: column.name.clone(),
+                            expected: ColumnType.value_type(column.column_type),
+                            actual: other.value_type()
+                        }
+                    }
+                }
+            }
+        }
+        row_index += 1u64
+    }
+}
+
+pub fn value_matches_column(value: DataValue, column_type: ColumnType, mode: CoercionMode) -> bool {
+    match column_type {
+        .Bool => value is .Bool
+        .Integer => value is .Integer
+        .Float => match value {
+            .Float(_) => true
+            .Integer(_) => true
+            .Decimal(_) => mode == .Lenient
+            _ => false
+        }
+        .Decimal => match value {
+            .Decimal(_) => true
+            .Integer(_) => mode == .Lenient
+            _ => false
+        }
+        .String => value is .String
+        .Timestamp => value is .Timestamp
+    }
+}

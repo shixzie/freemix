@@ -1,0 +1,320 @@
+namespace freemix.replay
+
+priv fn clk_cam(v: u64) -> CameraId { CameraId { value: v } }
+priv fn clk_event_id(v: u64) -> EventId { EventId { value: v } }
+priv fn clk_root_id(v: u64) -> StorageRootId { StorageRootId { value: v } }
+priv fn clk_seg_id(v: u64) -> SegmentId { SegmentId { value: v } }
+
+priv fn clk_event(id: u64, start_ns: i64, end_ns: i64) -> ReplayEvent {
+    let angles: Vec<CameraId> = Vec.new()
+    angles.push(clk_cam(1))
+    angles.push(clk_cam(2))
+    ReplayEvent {
+        id: clk_event_id(id),
+        name: "clip",
+        timeline: TimelineRange { start_ns, end_ns },
+        angles,
+        preferred_angle: clk_cam(1),
+        tags: Vec.new(),
+        note: "",
+        folders: Vec.new(),
+    }
+}
+
+priv fn clk_segment(id: u64, camera: u64, root: u64, start_ns: i64, end_ns: i64) -> SegmentMetadata {
+    SegmentMetadata {
+        id: clk_seg_id(id),
+        camera_id: clk_cam(camera),
+        storage_root_id: clk_root_id(root),
+        source_index: camera - 1,
+        track_index: 0,
+        recorder_segment_index: id,
+        start_pts_ns: start_ns,
+        end_pts_ns: end_ns,
+        file_key: "seg-${id}.mp4",
+        bytes: 100,
+        state: SegmentState.Closed,
+        protections: Vec.new(),
+    }
+}
+
+test "playback clock loops forward and reverse with exact speed" {
+    let clock = PlaybackClock.new(1000, 10)
+    PlaybackClock.set_loop_range(mut clock, TimelineRange { start_ns: 1000, end_ns: 2000 })
+    PlaybackClock.play(mut clock, 1000)?
+    let moved = PlaybackClock.advance(mut clock, 1500)
+    assert moved == 500
+    assert clock.position_ns == 1500
+    assert clock.loops_completed == 1
+    PlaybackClock.set_speed(mut clock, 500)?
+    let _ = PlaybackClock.advance(mut clock, 100)
+    assert clock.position_ns == 1550
+    PlaybackClock.set_speed(mut clock, -1000)?
+    let _ = PlaybackClock.advance(mut clock, 600)
+    assert clock.position_ns == 1950
+    assert clock.loops_completed == 2
+    PlaybackClock.pause(mut clock)
+    let held = PlaybackClock.advance(mut clock, 1_000_000_000)
+    assert held == 0 && clock.position_ns == 1950
+    assert try { PlaybackClock.set_speed(mut clock, 20_000)?; false } catch { ReplayError.InvalidPlaybackRate { .. } => true, _ => false }
+}
+
+test "play-once stops at end and seek clamps to bounds" {
+    let clock = PlaybackClock.new(1_000, 10)
+    PlaybackClock.set_bounds(mut clock, .Some(TimelineRange { start_ns: 2_000, end_ns: 3_000 }))
+    assert PlaybackClock.seek(mut clock, 1_500) == 2_000
+    assert PlaybackClock.seek(mut clock, 5_000) == 2_999
+    assert PlaybackClock.seek(mut clock, 2_500) == 2_500
+    PlaybackClock.play(mut clock, 1_000)?
+    let _ = PlaybackClock.advance(mut clock, 1_000)
+    assert clock.position_ns == 2_999
+    assert clock.reached_end && !clock.playing && clock.speed_permille == 0
+    assert PlaybackClock.seek(mut clock, 2_200) == 2_200
+    assert !clock.reached_end
+    PlaybackClock.play(mut clock, -1_000)?
+    let _ = PlaybackClock.advance(mut clock, 1_000)
+    assert clock.position_ns == 2_000
+    assert clock.reached_end && !clock.playing
+    // Speed extremes validate.
+    assert try { PlaybackClock.play(mut clock, -16_001)?; false } catch { ReplayError.InvalidPlaybackRate { .. } => true, _ => false }
+}
+
+test "playback clock binds coverage bounds from catalog" {
+    let catalog = RollingSegmentCatalog.with_cache_duration_ns(60_000_000_000, 1_000_000)
+    RollingSegmentCatalog.add_root(mut catalog, StorageRoot { id: clk_root_id(1), key: "r", capacity_bytes: 1000 })?
+    RollingSegmentCatalog.assign_camera(mut catalog, clk_cam(1), clk_root_id(1))?
+    RollingSegmentCatalog.insert_segment(mut catalog, clk_segment(1, 1, 1, 1_000, 2_000))?
+    RollingSegmentCatalog.insert_segment(mut catalog, clk_segment(2, 1, 1, 3_000, 4_000))?
+    let clock = PlaybackClock.new(0, 10)
+    assert PlaybackClock.bind_coverage(mut clock, catalog, clk_cam(1))
+    assert clock.position_ns == 1_000
+    assert PlaybackClock.seek(mut clock, 9_999) == 3_999
+    assert PlaybackClock.seek(mut clock, -50) == 1_000
+    let no_clock = PlaybackClock.new(0, 10)
+    assert !PlaybackClock.bind_coverage(mut no_clock, catalog, clk_cam(2))
+}
+
+test "frame accurate sampling and monotonic ticks" {
+    let clock = PlaybackClock.new(0, 40)
+    PlaybackClock.play(mut clock, 1_000)?
+    let _ = PlaybackClock.advance(mut clock, 100)
+    assert clock.position_ns == 100
+    assert PlaybackClock.frame_index(clock) == 2
+    assert PlaybackClock.frame_start_ns(clock, 2) == 80
+    assert PlaybackClock.snap_to_frame(mut clock) == 80
+    assert clock.position_ns == 80
+
+    let ticked = PlaybackClock.new(1_000, 10)
+    PlaybackClock.set_bounds(mut ticked, .Some(TimelineRange { start_ns: 0, end_ns: 1_000_000_000_000 }))
+    PlaybackClock.play(mut ticked, 1_000)?
+    assert PlaybackClock.tick(mut ticked, 10_000) == 0
+    assert ticked.position_ns == 1_000
+    assert PlaybackClock.tick(mut ticked, 10_000 + 500_000_000) == 500_000_000
+    assert ticked.position_ns == 1_000 + 500_000_000
+    assert PlaybackClock.tick(mut ticked, 10_000) == 0
+    assert ticked.position_ns == 1_000 + 500_000_000
+    assert PlaybackClock.tick(mut ticked, 10_000 + 250_000_000) == 250_000_000
+    assert ticked.position_ns == 1_000 + 750_000_000
+}
+
+test "decks playback clock advances linked and unlinked decks and reanchors" {
+    let live_ns: i64 = 5_000_000_000
+    let event = clk_event(1, 1_000_000_000, 2_000_000_000)
+    let decks = ReplayDecks.new(clk_cam(1), clk_cam(2), live_ns)
+    ReplayDecks.cue_event(mut decks, ReplayChannelId.A, event)
+    ReplayDecks.cue_event(mut decks, ReplayChannelId.B, event)
+    ReplayDecks.play(mut decks, ReplayChannelId.A, RATE_FORWARD_1X)
+    ReplayDecks.play(mut decks, ReplayChannelId.B, RATE_FORWARD_1X)
+    let clock = ReplayPlaybackClock.new()
+    assert ReplayPlaybackClock.tick(mut clock, 1_000, mut decks, live_ns) == 0
+    assert ReplayPlaybackClock.tick(mut clock, 1_000 + 250_000_000, mut decks, live_ns) == 250_000_000
+    let a = ReplayDecks.channel(decks, ReplayChannelId.A)
+    let b = ReplayDecks.channel(decks, ReplayChannelId.B)
+    assert a.cursor_ns == 1_250_000_000 && b.cursor_ns == 1_250_000_000
+    assert ReplayPlaybackClock.tick(mut clock, 1_000, mut decks, live_ns) == 0
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).cursor_ns == 1_250_000_000
+    assert ReplayPlaybackClock.tick(mut clock, 1_000 + 500_000_000, mut decks, live_ns) == 500_000_000
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).cursor_ns == 1_750_000_000
+
+    // Linked decks advance once through channel A.
+    let linked = ReplayDecks.new(clk_cam(1), clk_cam(2), live_ns)
+    ReplayDecks.cue_event(mut linked, ReplayChannelId.A, event)
+    ReplayDecks.cue_event(mut linked, ReplayChannelId.B, event)
+    ReplayDecks.set_linked(mut linked, true)
+    ReplayDecks.play(mut linked, ReplayChannelId.A, RATE_FORWARD_1X)
+    let linked_clock = ReplayPlaybackClock.new()
+    assert ReplayPlaybackClock.tick(mut linked_clock, 0, mut linked, live_ns) == 0
+    assert ReplayPlaybackClock.tick(mut linked_clock, 500_000_000, mut linked, live_ns) == 500_000_000
+    assert ReplayDecks.channel(linked, ReplayChannelId.A).cursor_ns == 1_500_000_000
+    assert ReplayDecks.channel(linked, ReplayChannelId.B).cursor_ns == 1_500_000_000
+    ReplayDecks.pause(mut linked, ReplayChannelId.A)
+    ReplayPlaybackClock.reset(mut linked_clock)
+    assert ReplayPlaybackClock.tick(mut linked_clock, 0, mut linked, live_ns) == 0
+    assert ReplayPlaybackClock.tick(mut linked_clock, 1_000_000_000, mut linked, live_ns) == 1_000_000_000
+    assert ReplayDecks.channel(linked, ReplayChannelId.A).cursor_ns == 1_500_000_000
+    assert ReplayPlaybackClock.last_nanos(linked_clock) is .Some(1_000_000_000)
+}
+
+test "crossing the event end auto returns to live and angle switch preserves position" {
+    let live_ns: i64 = 5_000_000_000
+    let event = clk_event(1, 1_000_000_000, 2_000_000_000)
+    let events = EventDatabase.new()
+    EventDatabase.insert_event(mut events, event)?
+    let decks = ReplayDecks.new(clk_cam(1), clk_cam(2), live_ns)
+    ReplayDecks.cue_event(mut decks, ReplayChannelId.A, event)
+    ReplayDecks.set_auto_return(mut decks, ReplayChannelId.A, true)
+    ReplayDecks.select_event_angle(mut decks, ReplayChannelId.A, clk_cam(2), events)?
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).angle == clk_cam(2)
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).cursor_ns == 1_000_000_000
+    assert try { ReplayDecks.select_event_angle(mut decks, ReplayChannelId.A, clk_cam(3), events)?; false } catch { ReplayError.AngleNotInEvent { .. } => true, _ => false }
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).angle == clk_cam(2)
+    ReplayDecks.play(mut decks, ReplayChannelId.A, RATE_FORWARD_1X)
+    let clock = ReplayPlaybackClock.new()
+    assert ReplayPlaybackClock.tick(mut clock, 0, mut decks, live_ns) == 0
+    assert ReplayPlaybackClock.tick(mut clock, 500_000_000, mut decks, live_ns) == 500_000_000
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).mode is ChannelMode.Recorded { .. }
+    assert ReplayPlaybackClock.tick(mut clock, 2_000_000_000, mut decks, live_ns) == 1_500_000_000
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).mode is ChannelMode.Live
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).cursor_ns == live_ns
+    assert ReplayDecks.channel(decks, ReplayChannelId.A).transport == ChannelTransport.Stopped
+
+    // Jog and frame seek are exact and reject zero frame duration.
+    let other = ReplayDecks.new(clk_cam(1), clk_cam(2), live_ns)
+    ReplayDecks.cue_event(mut other, ReplayChannelId.A, event)
+    ReplayDecks.jog(mut other, ReplayChannelId.A, 2, 10)?
+    assert ReplayDecks.channel(other, ReplayChannelId.A).cursor_ns == 1_000_000_020
+    ReplayDecks.seek_frame(mut other, ReplayChannelId.A, 5, 10)?
+    assert ReplayDecks.channel(other, ReplayChannelId.A).cursor_ns == 1_000_000_050
+    assert try { ReplayDecks.jog(mut other, ReplayChannelId.A, 1, 0)?; false } catch { ReplayError.FrameDurationZero => true, _ => false }
+    assert try { ReplayDecks.seek_frame(mut other, ReplayChannelId.A, 1, 0)?; false } catch { ReplayError.FrameDurationZero => true, _ => false }
+}
+
+test "deck resolves exact frame and segment from source timeline" {
+    let live_ns: i64 = 2_000_000_000
+    let catalog = RollingSegmentCatalog.with_cache_duration_ns(60_000_000_000, 1_000_000)
+    RollingSegmentCatalog.add_root(mut catalog, StorageRoot { id: clk_root_id(1), key: "r", capacity_bytes: 1000 })?
+    RollingSegmentCatalog.assign_camera(mut catalog, clk_cam(1), clk_root_id(1))?
+    RollingSegmentCatalog.insert_segment(mut catalog, clk_segment(1, 1, 1, 0, 3_000_000_000))?
+    let source_list: Vec<CameraSource> = Vec.new()
+    source_list.push(CameraSource {
+        id: clk_cam(1),
+        name: "cam1",
+        storage_root_id: clk_root_id(1),
+        recorder_id: 1,
+        clock_domain: 1,
+        audio_channels: 2,
+    })
+    let source_catalog = SourceCatalog.new(source_list)?
+    let timeline = SourceTimeline.new(source_catalog, 100)
+    let _ = SourceTimeline.observe(mut timeline, clk_cam(1), 0, 1, 0)?
+    let _ = SourceTimeline.observe(mut timeline, clk_cam(1), 1_000_000_000, 2, 30)?
+    let _ = SourceTimeline.observe(mut timeline, clk_cam(1), 2_000_000_000, 3, 60)?
+    let decks = ReplayDecks.new(clk_cam(1), clk_cam(2), live_ns)
+    let live_frame = ReplayDecks.resolve_frame(decks, ReplayChannelId.A, live_ns, timeline, catalog)?
+    assert live_frame.live
+    assert live_frame.segment_id.value == 1
+    assert live_frame.observation.source_frame == 60
+    assert live_frame.offset_nanos == 0
+    let event = clk_event(1, 500_000_000, 1_500_000_000)
+    ReplayDecks.cue_event(mut decks, ReplayChannelId.A, event)
+    ReplayDecks.seek_frame(mut decks, ReplayChannelId.A, 50, 10_000_000)?
+    let frame = ReplayDecks.resolve_frame(decks, ReplayChannelId.A, live_ns, timeline, catalog)?
+    assert !frame.live
+    assert frame.target_ns == 1_000_000_000
+    assert frame.observation.synchronized_at_ns == 1_000_000_000
+    assert frame.segment_id.value == 1
+}
+
+test "source timeline resolves frames and prunes keeping cutoff anchor" {
+    let source_list: Vec<CameraSource> = Vec.new()
+    source_list.push(CameraSource {
+        id: clk_cam(1),
+        name: "cam1",
+        storage_root_id: clk_root_id(1),
+        recorder_id: 1,
+        clock_domain: 1,
+        audio_channels: 1,
+    })
+    let source_catalog = SourceCatalog.new(source_list)?
+    let timeline = SourceTimeline.new(source_catalog, 100)
+    let _ = SourceTimeline.observe(mut timeline, clk_cam(1), 0, 1, 0)?
+    let _ = SourceTimeline.observe(mut timeline, clk_cam(1), 1_000, 2, 1)?
+    let _ = SourceTimeline.observe(mut timeline, clk_cam(1), 2_000, 3, 2)?
+    assert SourceTimeline.observation_count(timeline, clk_cam(1)) == 3
+    let resolved = SourceTimeline.resolve(timeline, clk_cam(1), 1_500)?
+    assert resolved.source_frame == 1
+    let missing_ok = try { let _ = SourceTimeline.resolve(timeline, clk_cam(1), -1)?; false } catch { ReplayError.ObservationUnavailable { .. } => true, _ => false }
+    assert missing_ok
+    assert try { let _ = SourceTimeline.observe(mut timeline, clk_cam(1), 1_500, 4, 3)?; false } catch { ReplayError.TimelineRegression { .. } => true, _ => false }
+    let span = SourceTimeline.frames_in(timeline, clk_cam(1), TimelineRange { start_ns: 1_000, end_ns: 2_001 })?
+    assert span.frame_count == 2 && span.first.source_frame == 1 && span.last.source_frame == 2
+    let marker = SourceTimeline.record_discontinuity(mut timeline, clk_cam(1), 2_000, "source reset")?
+    assert marker.epoch == 1
+    let next = SourceTimeline.observe(mut timeline, clk_cam(1), 3_000, 1, 0)?
+    assert next.discontinuity_epoch == 1
+    let dropped = SourceTimeline.prune_before(mut timeline, 1_500)
+    assert dropped == 1
+    assert SourceTimeline.observation_count(timeline, clk_cam(1)) == 3
+    let anchor = SourceTimeline.resolve(timeline, clk_cam(1), 1_500)?
+    assert anchor.source_frame == 1
+}
+
+test "playback clock loop property stays inside loop range" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let start = t.uint_span(0, 10_000).to_i64()
+        let span_len = t.uint_span(1, 5_000).to_i64()
+        let end = start + span_len
+        let initial = start + t.uint_span(0, (span_len - 1).to_u64()).to_i64()
+        let speed = match t.pick(6) {
+            0 => -1000i64,
+            1 => -500i64,
+            2 => 250i64,
+            3 => 500i64,
+            4 => 1000i64,
+            _ => 2000i64,
+        }
+        let elapsed = t.uint_span(1, 1_000_000_000)
+        let clock = PlaybackClock.new(initial, 10)
+        PlaybackClock.set_loop_range(mut clock, TimelineRange { start_ns: start, end_ns: end })
+        PlaybackClock.play(mut clock, speed)?
+        let _ = PlaybackClock.advance(mut clock, elapsed)
+        assert clock.position_ns >= start && clock.position_ns < end
+        let before = clock.position_ns
+        PlaybackClock.pause(mut clock)
+        let _ = PlaybackClock.advance(mut clock, elapsed)
+        assert clock.position_ns == before
+    }
+}
+
+test "playback clock tick monotonic property stays within coverage bounds" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let speed = match t.pick(4) {
+            0 => 250i64,
+            1 => 500i64,
+            2 => 1000i64,
+            _ => 2000i64,
+        }
+        let clock = PlaybackClock.new(0, 10)
+        PlaybackClock.set_bounds(mut clock, .Some(TimelineRange { start_ns: 0, end_ns: 1_000_000_000 }))
+        PlaybackClock.play(mut clock, speed)?
+        let now = t.uint_span(0, 1_000_000)
+        let _ = PlaybackClock.tick(mut clock, now)
+        for _ in 0..6 {
+            let before = clock.position_ns
+            let step = t.uint_span(0, 100_000_000)
+            if t.bool() {
+                now += step
+                let elapsed = PlaybackClock.tick(mut clock, now)
+                if elapsed > 0 && clock.playing { assert clock.position_ns >= before }
+                else { assert clock.position_ns >= before }
+            } else {
+                let past = if now > step { now - step } else { 0u64 }
+                let elapsed = PlaybackClock.tick(mut clock, past)
+                assert elapsed == 0
+                assert clock.position_ns == before
+                now = past
+            }
+            assert clock.position_ns >= 0 && clock.position_ns < 1_000_000_000
+        }
+    }
+}

@@ -1,0 +1,204 @@
+namespace freemix.capture_node
+
+// Typed broker wire protocol for the capture node. Lines are newline-terminated
+// JSON values with the standard externally-tagged `std.Json` shape.
+
+pub const BROKER_PROTOCOL_VERSION: u32 = 1
+pub const MAX_BROKER_LINE_BYTES: u64 = 65_536
+pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 1_000
+pub const DEFAULT_HEARTBEAT_TIMEOUT_MS: u64 = 3_000
+pub const DEFAULT_MAX_SUBSCRIBERS_PER_CAMERA: u64 = 8
+pub const DEFAULT_SUBSCRIBER_QUEUE_LIMIT: u64 = 4
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SessionToken {
+    pub session: u64
+    pub generation: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CameraAdvertisement {
+    pub camera_id: u64
+    pub stable_key: str
+    pub name: str
+    pub format: str
+    pub width: u64
+    pub height: u64
+    pub rate_num: u64
+    pub rate_den: u64
+    pub audio: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PublicationAdvertisement {
+    pub id: u64
+    pub source: CaptureSource
+    pub media_kind: MediaKind
+    pub sequence: u64
+    pub presentation_ns: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub enum NodeToBroker {
+    Register {
+        protocol: u32
+        node_id: str
+        node_name: str
+        session_id: str
+        engine: EngineIdentity
+        cameras: Vec<CameraAdvertisement>
+        publications: Vec<PublicationAdvertisement>
+    }
+    Heartbeat {
+        session: u64
+        generation: u64
+        sequence: u64
+        sent_at_ms: u64
+    }
+    SubscriptionAck {
+        session: u64
+        generation: u64
+        camera_id: u64
+        subscription_id: u64
+    }
+    UnsubscribeAck {
+        session: u64
+        generation: u64
+        camera_id: u64
+        subscription_id: u64
+    }
+    FrameReady {
+        session: u64
+        generation: u64
+        camera_id: u64
+        media: MediaKind
+        sequence: u64
+        presentation_ns: i64
+        byte_len: u64
+        keyframe: bool
+    }
+    Logout {
+        session: u64
+        generation: u64
+    }
+    Error {
+        session: u64
+        code: str
+        message: str
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum BrokerToNode {
+    Registered {
+        session: u64
+        generation: u64
+        heartbeat_interval_ms: u64
+        heartbeat_timeout_ms: u64
+    }
+    RegisterRejected {
+        code: str
+        message: str
+    }
+    Subscribe {
+        session: u64
+        generation: u64
+        subscriber_id: u64
+        camera_id: u64
+        media: MediaKind
+    }
+    Unsubscribe {
+        session: u64
+        generation: u64
+        subscriber_id: u64
+        camera_id: u64
+        media: MediaKind
+    }
+    HeartbeatAck {
+        session: u64
+        generation: u64
+        sequence: u64
+        received_at_ms: u64
+    }
+    SetPermission {
+        session: u64
+        generation: u64
+        permission: PermissionKind
+        state: PermissionState
+    }
+    Shutdown {
+        session: u64
+        generation: u64
+        reason: str
+    }
+}
+
+@derive(Eq, Show)
+pub enum BrokerWireError {
+    TooLong { bytes: u64, maximum: u64 }
+    Malformed { detail: str }
+}
+
+pub fn BrokerWireError.message(error: BrokerWireError) -> str {
+    match error {
+        .TooLong { bytes, maximum } => "broker line is ${bytes} bytes, exceeding the ${maximum}-byte limit",
+        .Malformed { detail } => "malformed broker line: ${detail}",
+    }
+}
+
+pub fn encode_node_message(message: NodeToBroker) -> str fails { BrokerWireError } {
+    let json = std.json.encode(message)
+    let total = json.len() + 1u64
+    if total > MAX_BROKER_LINE_BYTES {
+        fail BrokerWireError.TooLong { bytes: total, maximum: MAX_BROKER_LINE_BYTES }
+    }
+    "${json}\n"
+}
+
+pub fn encode_broker_message(message: BrokerToNode) -> str fails { BrokerWireError } {
+    let json = std.json.encode(message)
+    let total = json.len() + 1u64
+    if total > MAX_BROKER_LINE_BYTES {
+        fail BrokerWireError.TooLong { bytes: total, maximum: MAX_BROKER_LINE_BYTES }
+    }
+    "${json}\n"
+}
+
+pub fn decode_node_message(line: str) -> NodeToBroker fails { BrokerWireError } {
+    let trimmed = line.trim()
+    check_broker_line(trimmed)?
+    try {
+        let decoded = std.json.decode<NodeToBroker>(trimmed)?
+        decoded
+    } catch {
+        std.json.Bad { .. } => fail BrokerWireError.Malformed { detail: "invalid node-to-broker message" },
+    }
+}
+
+pub fn decode_broker_message(line: str) -> BrokerToNode fails { BrokerWireError } {
+    let trimmed = line.trim()
+    check_broker_line(trimmed)?
+    try {
+        let decoded = std.json.decode<BrokerToNode>(trimmed)?
+        decoded
+    } catch {
+        std.json.Bad { .. } => fail BrokerWireError.Malformed { detail: "invalid broker-to-node message" },
+    }
+}
+
+priv fn check_broker_line(trimmed: str) -> () fails { BrokerWireError } {
+    if trimmed.len() == 0u64 {
+        fail BrokerWireError.Malformed { detail: "empty line" }
+    }
+    if trimmed.len() > MAX_BROKER_LINE_BYTES {
+        fail BrokerWireError.TooLong { bytes: trimmed.len(), maximum: MAX_BROKER_LINE_BYTES }
+    }
+}
+
+pub fn session_token(session: u64, generation: u64) -> SessionToken {
+    SessionToken { session, generation }
+}
+
+pub fn SessionToken.matches(token: SessionToken, other: SessionToken) -> bool {
+    token.session == other.session && token.generation == other.generation
+}

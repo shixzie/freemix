@@ -1,0 +1,769 @@
+namespace freemix.compositor
+
+// Shared helpers for the compositor test files (unique t_ prefix).
+fn t_format(w: u64, h: u64) -> freemix.types.VideoFormat {
+    freemix.types.VideoFormat {
+        dims: freemix.types.VideoDimensions { width: w, height: h },
+        rate: freemix.types.FPS_25,
+        pixel: .Rgba8,
+        scan: .Progressive,
+        color: freemix.types.BT709_LIMITED,
+    }
+}
+
+fn t_frame(w: u64, h: u64, color: Rgba8) -> freemix.types.RawVideo {
+    let fmt = t_format(w, h)
+    let data: Vec<u8> = Vec.with_capacity<u8>(w * h * 4u64)
+    let i: u64 = 0u64
+    while i < w * h {
+        data.push(color.r)
+        data.push(color.g)
+        data.push(color.b)
+        data.push(color.a)
+        i += 1u64
+    }
+    freemix.types.RawVideo {
+        data,
+        format: fmt,
+        pts_ns: 0,
+        duration_ns: 1_000u64,
+        keyframe: true,
+    }
+}
+
+fn t_pattern(w: u64, h: u64) -> freemix.types.RawVideo {
+    let fmt = t_format(w, h)
+    let data: Vec<u8> = Vec.with_capacity<u8>(w * h * 4u64)
+    let y: u64 = 0u64
+    while y < h {
+        let x: u64 = 0u64
+        while x < w {
+            let r = ((x * 37u64 + y * 11u64 + 7u64) % 256u64).to_u8()
+            let g = ((x * 13u64 + y * 53u64 + 29u64) % 256u64).to_u8()
+            let b = ((x * 71u64 + y * 17u64 + 3u64) % 256u64).to_u8()
+            data.push(r)
+            data.push(g)
+            data.push(b)
+            data.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    freemix.types.RawVideo {
+        data,
+        format: fmt,
+        pts_ns: 0,
+        duration_ns: 1_000u64,
+        keyframe: true,
+    }
+}
+
+fn t_scene(w: u64, h: u64, bg: Rgba8) -> SceneSpec fails { CompositorError } {
+    SceneSpec.new(w, h, bg)?
+}
+
+fn t_full_layer(slot: u64, w: u64, h: u64) -> LayerSpec {
+    LayerSpec.source(slot, 0i64, Transform2D.new(0i64, 0i64, w, h, .Deg0))
+}
+
+fn t_direct_plan(w: u64, h: u64, bg: Rgba8, layers: Vec<LayerSpec>) -> RenderPlan {
+    RenderPlan {
+        width: w,
+        height: h,
+        background: bg,
+        target: .Program,
+        layers: layers.clone(),
+        safe_areas: [],
+        center_cross: CenterCross {
+            enabled: false,
+            thickness: 1u64,
+            color: Rgba8.new(255, 255, 255, 255),
+        },
+    }
+}
+
+test "opaque full-screen layer reproduces source pixels" {
+    let src = t_pattern(8u64, 6u64)
+    let scene = t_scene(8u64, 6u64, Rgba8.new(10, 20, 30, 255))?
+    scene.push_layer(t_full_layer(0u64, 8u64, 6u64))
+    let compiled = compile_scene(scene, .Program, .OperatorOnly)?
+    let inputs: Vec<freemix.types.RawVideo> = [src.clone()]
+    let out = compose_cpu(compiled.0, inputs)?
+    assert out.data == src.data
+    assert out.format.dims.width == 8u64 && out.format.dims.height == 6u64
+    assert out.format.pixel == .Rgba8
+}
+
+test "opacity=0 layer is identity and transparent source leaves background" {
+    let bg = Rgba8.new(12, 34, 56, 255)
+    let src = t_pattern(4u64, 4u64)
+    let layer = LayerSpec.with_opacity(t_full_layer(0u64, 4u64, 4u64), 0u64)
+    let plan = t_direct_plan(4u64, 4u64, bg, [layer])
+    let inputs: Vec<freemix.types.RawVideo> = [src]
+    let out = compose_cpu(plan, inputs)?
+    for i in 0..16u64 {
+        let px = pixel_at(out.data, i * 4u64)
+        assert px == bg
+    }
+    // A fully transparent source is also identity over the background.
+    let clear = Rgba8.transparent()
+    let transparent_frame = t_frame(4u64, 4u64, clear)
+    let plan2 = t_direct_plan(4u64, 4u64, bg, [t_full_layer(0u64, 4u64, 4u64)])
+    let inputs2: Vec<freemix.types.RawVideo> = [transparent_frame]
+    let out2 = compose_cpu(plan2, inputs2)?
+    for i in 0..16u64 {
+        assert pixel_at(out2.data, i * 4u64) == bg
+    }
+}
+
+test "compose is deterministic and composite matches manual source-over" {
+    let src = t_pattern(6u64, 5u64)
+    let layer = LayerSpec.source(0u64, 1i64, Transform2D.new(1i64, 1i64, 4u64, 3u64, .Deg0))
+    let layer = LayerSpec.with_opacity(
+        LayerSpec.with_alpha_mode(layer, .Premultiplied),
+        5_000u64,
+    )
+    let plan = t_direct_plan(6u64, 5u64, Rgba8.new(0, 0, 0, 255), [layer])
+    let inputs: Vec<freemix.types.RawVideo> = [src.clone()]
+    let a = compose_cpu(plan, inputs)?
+    let b = compose_cpu(plan, inputs)?
+    assert a.data == b.data
+    // Pixel inside the layer rect is a source-over blend of source pixel and background.
+    let src_px = pixel_at(src.data, ((1u64 * 6u64) + 1u64) * 4u64)
+    let expected = source_over(with_opacity_premultiplied(src_px, opacity_u8(5_000u64)), Rgba8.new(0, 0, 0, 255))
+    let got = pixel_at(a.data, ((2u64 * 6u64) + 2u64) * 4u64)
+    assert got == expected
+}
+
+test "extreme transforms clip safely without leaving the buffer" {
+    let src = t_pattern(3u64, 3u64)
+    let far_neg = LayerSpec.with_rotation_millidegrees(
+        LayerSpec.source(0u64, 0i64, Transform2D.new(-10_000i64, -10_000i64, 50u64, 50u64, .Deg90)),
+        111_000i64,
+    )
+    let far_pos = LayerSpec.source(
+        0u64,
+        1i64,
+        Transform2D.new(9_000i64, 9_000i64, 900_000u64, 900_000u64, .Deg270),
+    )
+    let rotated = LayerSpec.with_rotation_millidegrees(
+        LayerSpec.source(0u64, 2i64, Transform2D.new(-3i64, -2i64, 20u64, 14u64, .Deg180)),
+        123_456i64,
+    )
+    let plan = t_direct_plan(
+        7u64,
+        5u64,
+        Rgba8.new(1, 2, 3, 255),
+        [far_neg, far_pos, rotated],
+    )
+    let inputs: Vec<freemix.types.RawVideo> = [src]
+    let out = compose_cpu(plan, inputs)?
+    assert out.data.len() == 7u64 * 5u64 * 4u64
+    // Regular rotated layer covers the center with valid premultiplied pixels.
+    for i in 0..out.data.len() / 4u64 {
+        let px = pixel_at(out.data, i * 4u64)
+        assert px.r <= px.a && px.g <= px.a && px.b <= px.a
+    }
+}
+
+test "invalid plans and missing sources report typed errors" {
+    let zero_err = try { let _ = SceneSpec.new(0u64, 4u64, Rgba8.new(0, 0, 0, 255))?; false } catch { CompositorError.ZeroWidth => true, _ => false }
+    assert zero_err
+    let bg_err = try { let _ = SceneSpec.new(4u64, 4u64, Rgba8.new(255, 0, 0, 128))?; false } catch { CompositorError.BackgroundNotPremultiplied => true, _ => false }
+    assert bg_err
+    let plan = t_direct_plan(4u64, 4u64, Rgba8.new(0, 0, 0, 255), [t_full_layer(3u64, 4u64, 4u64)])
+    let inputs: Vec<freemix.types.RawVideo> = [t_frame(4u64, 4u64, Rgba8.new(1, 1, 1, 255))]
+    let missing = try { let _ = compose_cpu(plan, inputs)?; false } catch { CompositorError.MissingSource { slot } => slot == 3u64, _ => false }
+    assert missing
+    let rows_plan = t_direct_plan(4u64, 4u64, Rgba8.new(0, 0, 0, 255), [])
+    let dst = t_frame(4u64, 4u64, Rgba8.transparent())
+    let range = try { compose_rows_cpu(rows_plan, inputs, mut dst, 5u64, 6u64)?; false } catch { CompositorError.InvalidRowRange { .. } => true, _ => false }
+    assert range
+}
+
+test "blend math and SIMD luma match scalar formula" {
+    assert multiply_u8(255u8, 255u8) == 255u8
+    assert multiply_u8(128u8, 128u8) == 64u8
+    let a = Rgba8.new(200, 100, 50, 200)
+    let b = Rgba8.new(100, 150, 200, 255)
+    let over = source_over(a, b)
+    assert over == Rgba8.new(
+        sat_add_u8(200u8, multiply_u8(100u8, 55u8)),
+        sat_add_u8(100u8, multiply_u8(150u8, 55u8)),
+        sat_add_u8(50u8, multiply_u8(200u8, 55u8)),
+        sat_add_u8(200u8, multiply_u8(255u8, 55u8)),
+    )
+    let add = blend_pixel(Rgba8.new(10, 20, 30, 40), Rgba8.new(200, 210, 220, 230), .Add)
+    assert add == Rgba8.new(210, 230, 250, 255)
+    let mul = blend_pixel(Rgba8.new(255, 0, 0, 255), Rgba8.new(0, 255, 0, 255), .Multiply)
+    assert mul == Rgba8.new(0, 0, 0, 255)
+    let screen = blend_pixel(Rgba8.new(255, 0, 0, 255), Rgba8.new(0, 255, 0, 255), .Screen)
+    assert screen == Rgba8.new(255, 255, 0, 255)
+    // SIMD luma over 9 pixels (two full groups + tail) equals scalar luma_byte.
+    let src = t_pattern(3u64, 3u64).data
+    let dst: Vec<u8> = Vec.with_capacity<u8>(9u64)
+    for _ in 0..9u64 { dst.push(0u8) }
+    luma_row_simd(src.view_of(), mut dst.view_of_mut(), 9u64)
+    for i in 0..9u64 {
+        let off = i * 4u64
+        let want = luma_byte(src[off], src[off + 1u64], src[off + 2u64])
+        assert dst[i] == want
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn t_luma_kernel(src: [u8], mut dst: [u8], pixels: u64) {
+    luma_row_simd(src, mut dst, pixels)
+}
+
+test "luma SIMD kernel runs under zero-heap-allocation budget" {
+    let src = t_pattern(4u64, 4u64).data
+    let dst: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    for _ in 0..16u64 { dst.push(0u8) }
+    t_luma_kernel(src.view_of(), mut dst.view_of_mut(), 16u64)
+    for i in 0..16u64 {
+        let off = i * 4u64
+        assert dst[i] == luma_byte(src[off], src[off + 1u64], src[off + 2u64])
+    }
+}
+
+test "chroma and luma keying zero alpha and spill suppression" {
+    let green = Rgba8.new(0, 255, 0, 255)
+    let red = Rgba8.new(255, 0, 0, 255)
+    let (cb, cr) = chroma_cb_cr(green)
+    assert cb < 128u8 && cr < 128u8
+    assert chroma_distance(green, green) == 0u8
+    assert chroma_distance(red, green) > 0u8
+    let key = KeySpec.Chroma(ChromaKey.new(green, 40u8, 20u8, 0u8))
+    assert key_factor(green, .Some(key)) == 0u8
+    assert key_factor(red, .Some(key)) == 255u8
+    let lkey = KeySpec.Luma(LumaKey.new(16u8, 0u8, false))
+    assert key_factor(Rgba8.new(0, 0, 0, 255), .Some(lkey)) == 0u8
+    assert key_factor(Rgba8.new(255, 255, 255, 255), .Some(lkey)) == 255u8
+    let high_key = KeySpec.Luma(LumaKey.with_high(LumaKey.new(10u8, 0u8, false), 240u8))
+    assert key_factor(Rgba8.new(250, 250, 250, 255), .Some(high_key)) == 0u8
+    let inverted = KeySpec.Luma(LumaKey.new(16u8, 0u8, true))
+    assert key_factor(Rgba8.new(0, 0, 0, 255), .Some(inverted)) == 255u8
+    // Spill suppression pulls green toward the neutral max(r, b).
+    let spill_key = KeySpec.Chroma(ChromaKey.new(green, 0u8, 0u8, 255u8))
+    let spilled = apply_spill(Rgba8.new(100, 200, 50, 255), .Some(spill_key), 100u8)
+    assert spilled.r == 100u8 && spilled.b == 50u8
+    assert spilled.g < 200u8 && spilled.g >= 100u8
+    // Keyed green pixel over blue background shows the background.
+    let scene = t_scene(2u64, 1u64, Rgba8.new(0, 0, 255, 255))?
+    let k = KeySpec.Chroma(ChromaKey.new(green, 40u8, 0u8, 0u8))
+    let layer = LayerSpec.with_key(t_full_layer(0u64, 2u64, 1u64), k)
+    scene.push_layer(layer)
+    let compiled = compile_scene(scene, .Program, .OperatorOnly)?
+    let frame: Vec<u8> = [green.r, green.g, green.b, green.a, red.r, red.g, red.b, red.a]
+    let src = freemix.types.RawVideo {
+        data: frame,
+        format: t_format(2u64, 1u64),
+        pts_ns: 0,
+        duration_ns: 1_000u64,
+        keyframe: true,
+    }
+    let inputs: Vec<freemix.types.RawVideo> = [src]
+    let out = compose_cpu(compiled.0, inputs)?
+    assert pixel_at(out.data, 0u64) == Rgba8.new(0, 0, 255, 255)
+    assert pixel_at(out.data, 4u64) == red
+}
+
+test "garbage matte polygon coverage, feather, and validation" {
+    let matte = GarbageMatte.inset(100u64)
+    assert matte.keeps(5u64, 5u64, 10u64, 10u64)
+    assert !matte.keeps(0u64, 0u64, 10u64, 10u64)
+    assert matte.coverage(5u64, 5u64, 10u64, 10u64) == 255u8
+    assert matte.coverage(0u64, 0u64, 10u64, 10u64) == 0u8
+    let feathered = try { matte.with_feather(4u64)? } catch { _ => matte }
+    assert feathered.feather() == 4u64
+    let edge = feathered.coverage(1u64, 5u64, 10u64, 10u64)
+    assert edge > 0u8 && edge < 255u8
+    let too_hot = try { matte.with_feather(65u64)?; false } catch { MatteError.Feather { .. } => true, _ => false }
+    assert too_hot
+    let two: [MattePoint] = [MattePoint.new(0, 0), MattePoint.new(1000, 1000)]
+    let bad_count = try { let _ = GarbageMatte.new(two, false)?; false } catch { MatteError.PointCount { .. } => true, _ => false }
+    assert bad_count
+    let flat: [MattePoint] = [
+        MattePoint.new(0, 0),
+        MattePoint.new(500, 500),
+        MattePoint.new(1000, 1000),
+    ]
+    let flat_err = try { let _ = GarbageMatte.new(flat, false)?; false } catch { MatteError.Flat => true, _ => false }
+    assert flat_err
+    let inverted = matte.with_invert(true)
+    assert inverted.keeps(0u64, 0u64, 10u64, 10u64)
+    assert !inverted.keeps(5u64, 5u64, 10u64, 10u64)
+}
+
+test "matte applied to layer alpha clears outside the polygon" {
+    let bg = Rgba8.new(0, 0, 255, 255)
+    let src = t_frame(8u64, 8u64, Rgba8.new(255, 0, 0, 255))
+    let matte = GarbageMatte.inset(200u64)
+    let layer = LayerSpec.with_matte(t_full_layer(0u64, 8u64, 8u64), matte)
+    let plan = t_direct_plan(8u64, 8u64, bg, [layer])
+    let inputs: Vec<freemix.types.RawVideo> = [src]
+    let out = compose_cpu(plan, inputs)?
+    assert pixel_at(out.data, 0u64) == bg
+    assert pixel_at(out.data, (4u64 * 8u64 + 4u64) * 4u64) == Rgba8.new(255, 0, 0, 255)
+}
+
+test "fit center_cut and place_source are exact integer geometry" {
+    let cut = center_cut(1920u64, 1080u64, 9u64, 16u64)?
+    assert cut == CropRect.new(656u64, 0u64, 608u64, 1080u64)
+    let fit = place_source(
+        640u64,
+        360u64,
+        .None,
+        CanvasRect.full(100u64, 100u64),
+        .Deg0,
+        .Fit,
+    )?
+    assert fit.crop is .None
+    assert fit.transform.scale_width == 100u64
+    assert fit.transform.scale_height == 56u64
+    assert fit.transform.translation_x == 0i64
+    assert fit.transform.translation_y == 22i64
+    let fill = place_source(
+        640u64,
+        360u64,
+        .None,
+        CanvasRect.full(100u64, 100u64),
+        .Deg0,
+        .Fill,
+    )?
+    assert fill.crop == .Some(CropRect.new(140u64, 0u64, 360u64, 360u64))
+    assert fill.transform.scale_width == 100u64 && fill.transform.scale_height == 100u64
+    let stretch = place_source(
+        100u64,
+        50u64,
+        .None,
+        CanvasRect.full(40u64, 80u64),
+        .Deg0,
+        .Stretch,
+    )?
+    assert stretch.transform.scale_width == 40u64 && stretch.transform.scale_height == 80u64
+    // Quarter turn swaps the footprint.
+    let turned = place_source(
+        100u64,
+        50u64,
+        .None,
+        CanvasRect.full(40u64, 80u64),
+        .Deg90,
+        .Fill,
+    )?
+    assert turned.transform.rotation == .Deg90
+    assert turned.transform.scale_width == 80u64 && turned.transform.scale_height == 40u64
+    let too_big = try { let _ = center_cut(0u64, 10u64, 1u64, 1u64)?; false } catch { FitError.ZeroDimension => true, _ => false }
+    assert too_big
+    let bad_region = try {
+        let _ = place_source(10u64, 10u64, .Some(CropRect.new(5u64, 5u64, 10u64, 10u64)), CanvasRect.full(10u64, 10u64), .Deg0, .Fit)?
+        false
+    } catch {
+        FitError.RegionOutsideSource { .. } => true,
+        _ => false,
+    }
+    assert bad_region
+}
+
+test "fit letterbox and fill placements composite as expected" {
+    let src = t_pattern(16u64, 9u64)
+    let scene = t_scene(16u64, 16u64, Rgba8.new(0, 0, 0, 255))?
+    let placement = place_source(
+        16u64,
+        9u64,
+        .None,
+        CanvasRect.full(16u64, 16u64),
+        .Deg0,
+        .Fit,
+    )?
+    scene.push_layer(placement.layer(0u64, 0i64))
+    let compiled = compile_scene(scene, .Program, .OperatorOnly)?
+    let inputs: Vec<freemix.types.RawVideo> = [src]
+    let out = compose_cpu(compiled.0, inputs)?
+    // Top and bottom rows are letterbox bars (background black).
+    assert pixel_at(out.data, 0u64) == Rgba8.new(0, 0, 0, 255)
+    assert pixel_at(out.data, (15u64 * 16u64 + 0u64) * 4u64) == Rgba8.new(0, 0, 0, 255)
+    // Middle row carries source content.
+    assert pixel_at(out.data, (8u64 * 16u64 + 8u64) * 4u64) != Rgba8.new(0, 0, 0, 255)
+}
+
+test "arbitrary rotation and whole turns" {
+    let src = t_pattern(8u64, 8u64)
+    let base = LayerSpec.source(0u64, 0i64, Transform2D.new(4i64, 4i64, 8u64, 8u64, .Deg0))
+    let whole = LayerSpec.with_rotation_millidegrees(base, 360_000i64)
+    let tilted = LayerSpec.with_rotation_millidegrees(base, 45_000i64)
+    let plan_a = t_direct_plan(16u64, 16u64, Rgba8.new(0, 0, 0, 255), [base])
+    let plan_b = t_direct_plan(16u64, 16u64, Rgba8.new(0, 0, 0, 255), [whole])
+    let plan_c = t_direct_plan(16u64, 16u64, Rgba8.new(0, 0, 0, 255), [tilted])
+    let inputs: Vec<freemix.types.RawVideo> = [src]
+    let a = compose_cpu(plan_a, inputs)?
+    let b = compose_cpu(plan_b, inputs)?
+    let c = compose_cpu(plan_c, inputs)?
+    assert a.data == b.data
+    assert c.data.len() == a.data.len()
+    assert c.data != a.data
+    // Outside the rotated square is still background.
+    assert pixel_at(c.data, 0u64) == Rgba8.new(0, 0, 0, 255)
+    // Whole turn angles: 90/180/270 degrees are exact sin/cos.
+    let sc90 = sin_cos_q30(90_000i64)
+    assert sc90 == (TRIG_ONE, 0i64)
+    let sc180 = sin_cos_q30(180_000i64)
+    assert sc180.0 == 0i64 && sc180.1 == -TRIG_ONE
+    let sc45 = sin_cos_q30(45_000i64)
+    assert sc45.0 > 0i64 && sc45.1 > 0i64
+}
+
+test "transition endpoints, fade, wipe soft edge, dip, slide, zoom, merge" {
+    let red = t_frame(4u64, 2u64, Rgba8.new(255, 0, 0, 255))
+    let blue = t_frame(4u64, 2u64, Rgba8.new(0, 0, 255, 255))
+    let fade = TransitionPlan.compile(.Fade, 1u64, 2u64)?
+    let mid = execute_transition(fade, red, blue)?
+    assert pixel_at(mid.data, 0u64) == Rgba8.new(128, 0, 128, 255)
+    let zero = TransitionPlan.compile(.Fade, 0u64, 4u64)?
+    assert execute_transition(zero, red, blue)?.data == red.data
+    let full = TransitionPlan.compile(.Fade, 4u64, 4u64)?
+    assert execute_transition(full, red, blue)?.data == blue.data
+    let cut = TransitionPlan.compile(.Cut, 1u64, 2u64)?
+    assert execute_transition(cut, red, blue)?.data == blue.data
+    // Left-to-right hard wipe at half shows preview in the left two columns.
+    let wipe = TransitionPlan.compile(
+        .Wipe { direction: .LeftToRight, soft_edge: 0u64 },
+        1u64,
+        2u64,
+    )?
+    let wipe_out = execute_transition(wipe, red, blue)?
+    assert pixel_at(wipe_out.data, 0u64) == Rgba8.new(0, 0, 255, 255)
+    assert pixel_at(wipe_out.data, 2u64 * 4u64) == Rgba8.new(255, 0, 0, 255)
+    // Soft wipe ramps at the boundary and preserves endpoints.
+    let soft = TransitionPlan.compile(
+        .Wipe { direction: .LeftToRight, soft_edge: 2u64 },
+        1u64,
+        2u64,
+    )?
+    let soft_out = execute_transition(soft, red, blue)?
+    let boundary = pixel_at(soft_out.data, 1u64 * 4u64)
+    assert boundary.r > 0u8 && boundary.b > 0u8
+    assert execute_transition(TransitionPlan.compile(.Wipe { direction: .LeftToRight, soft_edge: 2u64 }, 0u64, 2u64)?, red, blue)?.data == red.data
+    // Right-to-left wipes from the right edge.
+    let rtl = TransitionPlan.compile(
+        .Wipe { direction: .RightToLeft, soft_edge: 0u64 },
+        1u64,
+        4u64,
+    )?
+    let rtl_out = execute_transition(rtl, red, blue)?
+    assert pixel_at(rtl_out.data, 3u64 * 4u64) == Rgba8.new(0, 0, 255, 255)
+    assert pixel_at(rtl_out.data, 0u64) == Rgba8.new(255, 0, 0, 255)
+    // Dip through black at half is opaque black.
+    let dip = TransitionPlan.compile(
+        .DipThroughColor { color: Rgba8.new(0, 0, 0, 255) },
+        1u64,
+        2u64,
+    )?
+    let dip_out = execute_transition(dip, red, blue)?
+    assert pixel_at(dip_out.data, 0u64) == Rgba8.new(0, 0, 0, 255)
+    let dip_quarter = TransitionPlan.compile(
+        .DipThroughColor { color: Rgba8.new(0, 0, 0, 255) },
+        1u64,
+        4u64,
+    )?
+    let dq = execute_transition(dip_quarter, red, blue)?
+    assert pixel_at(dq.data, 0u64) == Rgba8.new(128, 0, 0, 255)
+    // Slide left: program moves left, preview enters from the right.
+    let slide = TransitionPlan.compile(
+        .Slide { direction: .LeftToRight },
+        1u64,
+        2u64,
+    )?
+    let slide_out = execute_transition(slide, red, blue)?
+    assert pixel_at(slide_out.data, 0u64) == Rgba8.new(255, 0, 0, 255)
+    assert pixel_at(slide_out.data, 2u64 * 4u64) == Rgba8.new(0, 0, 255, 255)
+    // Zoom centered box of preview at half over program.
+    let zoom = TransitionPlan.compile(.Zoom, 1u64, 2u64)?
+    let zoom_out = execute_transition(zoom, red, blue)?
+    assert pixel_at(zoom_out.data, 0u64) == Rgba8.new(255, 0, 0, 255)
+    assert pixel_at(zoom_out.data, 1u64 * 4u64) == Rgba8.new(0, 0, 255, 255)
+    // Merge: preview halves meet in the centre.
+    let merge = TransitionPlan.compile(.Merge, 1u64, 2u64)?
+    let merge_out = execute_transition(merge, red, blue)?
+    assert pixel_at(merge_out.data, 0u64) == Rgba8.new(0, 0, 255, 255)
+    assert pixel_at(merge_out.data, 1u64 * 4u64) == Rgba8.new(255, 0, 0, 255)
+    assert pixel_at(merge_out.data, 3u64 * 4u64) == Rgba8.new(0, 0, 255, 255)
+    // Errors.
+    let bad_den = try { let _ = TransitionPlan.compile(.Fade, 1u64, 0u64)?; false } catch { TransitionError.ZeroDenominator => true, _ => false }
+    assert bad_den
+    let bad_num = try { let _ = TransitionPlan.compile(.Fade, 2u64, 1u64)?; false } catch { TransitionError.ProgressOutOfRange { .. } => true, _ => false }
+    assert bad_num
+    let bad_color = try {
+        let _ = TransitionPlan.compile(.DipThroughColor { color: Rgba8.new(255, 0, 0, 10) }, 1u64, 2u64)?
+        false
+    } catch {
+        TransitionError.ColorNotPremultiplied { .. } => true,
+        _ => false,
+    }
+    assert bad_color
+}
+
+test "stinger cut point switches base and composites media" {
+    let p0 = StingerFramePlan.compile(0u32, 5u32, 2u32)?
+    assert p0.base() == .Program
+    let p2 = StingerFramePlan.compile(2u32, 5u32, 2u32)?
+    assert p2.base() == .Preview
+    let p4 = StingerFramePlan.compile(4u32, 5u32, 5u32)?
+    assert p4.base() == .Program
+    let red = t_frame(2u64, 1u64, Rgba8.new(255, 0, 0, 255))
+    let green = t_frame(2u64, 1u64, Rgba8.new(0, 255, 0, 255))
+    let clear = t_frame(2u64, 1u64, Rgba8.transparent())
+    let before = execute_stinger_frame(p0, red, green, clear)?
+    assert pixel_at(before.data, 0u64) == Rgba8.new(255, 0, 0, 255)
+    let after = execute_stinger_frame(p2, red, green, clear)?
+    assert pixel_at(after.data, 0u64) == Rgba8.new(0, 255, 0, 255)
+    let blue = t_frame(2u64, 1u64, Rgba8.new(0, 0, 255, 255))
+    let covered = execute_stinger_frame(p0, red, green, blue)?
+    assert pixel_at(covered.data, 0u64) == Rgba8.new(0, 0, 255, 255)
+    let seq: Vec<freemix.types.RawVideo> = [clear.clone(), blue.clone()]
+    let from_seq = execute_stinger_sequence(1u64, 1u64, red, green, seq)?
+    assert pixel_at(from_seq.data, 0u64) == Rgba8.new(0, 0, 255, 255)
+    let bad = try { let _ = StingerFramePlan.compile(5u32, 5u32, 2u32)?; false } catch { StingerPlanError.FrameOutOfRange { .. } => true, _ => false }
+    assert bad
+    let bad_cut = try { let _ = StingerFramePlan.compile(0u32, 5u32, 6u32)?; false } catch { StingerPlanError.CutPointOutOfRange { .. } => true, _ => false }
+    assert bad_cut
+    let wrong_dims = try {
+        let small = t_frame(3u64, 1u64, Rgba8.new(1, 1, 1, 255))
+        let _ = execute_stinger_frame(p0, red, green, small)?;
+        false
+    } catch {
+        StingerRenderError.DimensionMismatch { .. } => true,
+        _ => false,
+    }
+    assert wrong_dims
+}
+
+test "fade to black curves, rational positions, and alpha preservation" {
+    let live = FadePosition.compile(0u64, 1u64)?
+    let black = FadePosition.compile(1u64, 1u64)?
+    let half = FadePosition.compile(1u64, 2u64)?
+    let plan = FadeToBlackPlan.new(live, black, half)
+    assert plan.resolved_position() == 0.5
+    assert evaluate_fade_curve(.Linear, 0.25) == 0.25
+    assert evaluate_fade_curve(.EaseInOut, 0.25) == 0.125
+    assert evaluate_fade_curve(.Smoothstep, 0.5) == 0.5
+    assert evaluate_fade_curve(.Linear, 0.0) == 0.0
+    assert evaluate_fade_curve(.Linear, 1.0) == 1.0
+    let eased = FadeToBlackPlan.with_curve(plan, .Smoothstep)
+    assert eased.factor() > 0.49 && eased.factor() < 0.51
+    let reverse = FadeToBlackPlan.new(FadePosition.compile(3u64, 4u64)?, FadePosition.compile(1u64, 4u64)?, half)
+    assert reverse.resolved_position() == 0.5
+    let hold = FadeToBlackPlan.new(FadePosition.compile(1u64, 4u64)?, FadePosition.compile(1u64, 4u64)?, FadePosition.compile(2u64, 3u64)?)
+    assert hold.resolved_position() == 0.25
+    let bad = try { let _ = FadePosition.compile(1u64, 0u64)?; false } catch { FadeError.ZeroDenominator => true, _ => false }
+    assert bad
+    let limit = try { let _ = FadePosition.compile(1u64, 70_000u64)?; false } catch { FadeError.DenominatorLimit { .. } => true, _ => false }
+    assert limit
+    let px = fade_to_black_pixel(Rgba8.new(200, 100, 50, 128), 128u8)
+    assert px.a == 128u8
+    assert px.r == multiply_u8(200u8, 127u8)
+    assert px.g == multiply_u8(100u8, 127u8)
+    assert px.b == multiply_u8(50u8, 127u8)
+    assert fade_to_black_pixel(Rgba8.new(200, 100, 50, 0), 128u8) == Rgba8.new(200, 100, 50, 0)
+    let data: Vec<u8> = [200u8, 100u8, 50u8, 128u8, 10u8, 20u8, 30u8, 255u8]
+    apply_fade_to_black(plan, mut data.view_of_mut(), 2u64)
+    assert data[3] == 128u8 && data[7] == 255u8
+    assert data[0] == multiply_u8(200u8, 127u8)
+    let linear = fade_to_black_linear_pixel(Rgba8.new(255, 128, 0, 200), 0.5)
+    assert linear.a == 200u8
+    assert linear.r < 255u8
+    let opaque: Vec<u8> = [200u8, 100u8, 50u8, 128u8]
+    let full_plan = FadeToBlackPlan.new(live, black, black)
+    apply_fade_to_black_opaque(full_plan, mut opaque.view_of_mut(), 1u64)
+    assert opaque[0] == 0u8 && opaque[1] == 0u8 && opaque[2] == 0u8 && opaque[3] == 255u8
+}
+
+test "safe area presets, routing, outlines and center cross" {
+    let yellow = Rgba8.new(255, 255, 0, 255)
+    let action = preset_guides(1920u64, 1080u64, .Action, yellow)?
+    assert action.len() == 1u64
+    assert action[0] == SafeAreaGuide.new(67u64, 38u64, 1785u64, 1004u64, yellow)
+    let title = preset_guides(1920u64, 1080u64, .Title, yellow)?
+    assert title[0] == SafeAreaGuide.new(96u64, 54u64, 1728u64, 972u64, yellow)
+    let smpte = preset_guides(1920u64, 1080u64, .Smpte, yellow)?
+    assert smpte.len() == 2u64
+    let cut = preset_guides(1920u64, 1080u64, .CenterCut { aspect_width: 9u64, aspect_height: 16u64 }, yellow)?
+    assert cut[0] == SafeAreaGuide.new(656u64, 0u64, 608u64, 1080u64, yellow)
+    let custom = preset_guides(100u64, 100u64, .Custom { x_bp: 1_000u64, y_bp: 1_000u64, width_bp: 5_000u64, height_bp: 5_000u64 }, yellow)?
+    assert custom[0] == SafeAreaGuide.new(10u64, 10u64, 50u64, 50u64, yellow)
+    let bad_guide = try { let _ = preset_guides(0u64, 10u64, .Action, yellow)?; false } catch { SafeAreaError.ZeroCanvasWidth => true, _ => false }
+    assert bad_guide
+    // Operator plan includes guides; Program omits them unless routed explicitly.
+    let scene = t_scene(40u64, 30u64, Rgba8.new(0, 0, 0, 255))?
+    scene.push_safe_area(SafeAreaGuide.new(5u64, 6u64, 20u64, 10u64, yellow))
+    let operator = compile_scene(scene, .Operator, .OperatorOnly)?
+    assert operator.0.safe_areas.len() == 1u64
+    let program = compile_scene(scene, .Program, .OperatorOnly)?
+    assert program.0.safe_areas.len() == 0u64
+    let routed = compile_scene(scene, .Program, .Explicit)?
+    assert routed.0.safe_areas.len() == 1u64
+    let inputs: Vec<freemix.types.RawVideo> = []
+    let out = compose_cpu(operator.0, inputs)?
+    assert pixel_at(out.data, (6u64 * 40u64 + 5u64) * 4u64) == yellow
+    assert pixel_at(out.data, (10u64 * 40u64 + 15u64) * 4u64) == Rgba8.new(0, 0, 0, 255)
+    // Center cross draws through the centre rows/columns.
+    let cross_plan = RenderPlan {
+        width: 10u64,
+        height: 10u64,
+        background: Rgba8.new(0, 0, 0, 255),
+        target: .Operator,
+        layers: [],
+        safe_areas: [],
+        center_cross: CenterCross { enabled: true, thickness: 1u64, color: Rgba8.new(255, 255, 255, 255) },
+    }
+    let cross = compose_cpu(cross_plan, inputs)?
+    assert pixel_at(cross.data, (5u64 * 10u64 + 0u64) * 4u64) == Rgba8.new(255, 255, 255, 255)
+    assert pixel_at(cross.data, (0u64 * 10u64 + 5u64) * 4u64) == Rgba8.new(255, 255, 255, 255)
+    assert pixel_at(cross.data, 0u64) == Rgba8.new(0, 0, 0, 255)
+}
+
+test "sample properties hold for transform, fade, and pixel math" {
+    verify.property(.{ seed: 707u64, trials: 80u64 }) { mut t =>
+        let a = t.uint_span(0u64, 255u64).to_u8()
+        let b = t.uint_span(0u64, 255u64).to_u8()
+        let amount = t.uint_span(0u64, 255u64).to_u8()
+        let mixed = lerp_u8(a, b, amount)
+        let lo = if a < b { a } else { b }
+        let hi = if a > b { a } else { b }
+        mixed >= lo && mixed <= hi && multiply_u8(a, 255u8) == a && lerp_u8(a, b, 0u8) == a && lerp_u8(a, b, 255u8) == b
+    }
+}
+
+test "fade curve monotonicity" (seed: u64, mut t: std.Tape) {
+    let curve = match t.uint_span(0u64, 2u64) {
+        0u64 => freemix.types.FadeToBlackCurve.Linear
+        1u64 => freemix.types.FadeToBlackCurve.EaseInOut
+        _ => freemix.types.FadeToBlackCurve.Smoothstep
+    }
+    let previous = evaluate_fade_curve(curve.clone(), 0.0)
+    assert previous == 0.0
+    for i in 1..=64u64 {
+        let p = i.to_f64() / 64.0
+        let next = evaluate_fade_curve(curve.clone(), p)
+        assert next >= previous - 1e-12
+        assert next <= 1.0
+        previous = next
+    }
+    assert previous == 1.0
+}
+
+test "row-band composition equals single-threaded reference under PoolTasks" {
+    let src = t_pattern(16u64, 9u64)
+    let src2 = t_frame(16u64, 9u64, Rgba8.new(40, 120, 200, 128))
+    let l1 = LayerSpec.with_alpha_mode(t_full_layer(0u64, 16u64, 9u64), .Premultiplied)
+    let l2 = LayerSpec.with_rotation_millidegrees(
+        LayerSpec.source(1u64, 2i64, Transform2D.new(2i64, 1i64, 10u64, 8u64, .Deg0)),
+        30_000i64,
+    )
+    let l3 = LayerSpec.with_opacity(
+        LayerSpec.source(1u64, 1i64, Transform2D.new(-1i64, 2i64, 8u64, 6u64, .Deg90)),
+        8_000u64,
+    )
+    let plan = t_direct_plan(
+        16u64,
+        9u64,
+        Rgba8.new(0, 0, 0, 255),
+        [l1, l3, l2],
+    )
+    let inputs: Vec<freemix.types.RawVideo> = [src, src2]
+    let reference = compose_cpu(plan, inputs)?
+    let out_fmt = t_format(16u64, 9u64)
+    let out_data: Vec<u8> = Vec.with_capacity<u8>(16u64 * 9u64 * 4u64)
+    for _ in 0..(16u64 * 9u64 * 4u64) { out_data.push(0u8) }
+    let out = freemix.types.RawVideo {
+        data: out_data,
+        format: out_fmt,
+        pts_ns: 0,
+        duration_ns: 1_000u64,
+        keyframe: true,
+    }
+    let row_bytes = 16u64 * 4u64
+    let rows_per_band = 2u64
+    let chunk_len = rows_per_band * row_bytes
+    let height = 9u64
+    let bad = std.sync.Atomic.new(0u64)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_for_chunks_mut<u8>(
+            mut out.data.view_of_mut(),
+            chunk_len,
+            |chunk_index: u64, mut chunk: [u8]| -> () {
+                let row_start = chunk_index * rows_per_band
+                if row_start < height {
+                    let row_end_raw = row_start + rows_per_band
+                    let row_end = if row_end_raw < height { row_end_raw } else { height }
+                    let failed = try {
+                        compose_band(plan, inputs.view_of(), mut chunk, row_start, row_end)?
+                        0u64
+                    } catch {
+                        _ => 1u64
+                    }
+                    if failed != 0u64 {
+                        let _ = bad.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                    }
+                }
+            },
+        )
+    }
+    assert std.sync.Atomic.into_inner(move bad) == 0u64
+    assert out.data == reference.data
+}
+
+test "compose_rows composes independently writable row ranges" {
+    let src = t_pattern(8u64, 6u64)
+    let plan = t_direct_plan(8u64, 6u64, Rgba8.new(3, 4, 5, 255), [t_full_layer(0u64, 8u64, 6u64)])
+    let inputs: Vec<freemix.types.RawVideo> = [src]
+    let reference = compose_cpu(plan, inputs)?
+    let dst = t_frame(8u64, 6u64, Rgba8.transparent())
+    compose_rows_cpu(plan, inputs, mut dst, 2u64, 4u64)?
+    // Rows 2..4 match; other rows stay zero.
+    for y in 0..6u64 {
+        for x in 0..8u64 {
+            let off = (y * 8u64 + x) * 4u64
+            if y >= 2u64 && y < 4u64 {
+                assert dst.data[off] == reference.data[off]
+                assert dst.data[off + 3u64] == reference.data[off + 3u64]
+            } else {
+                assert dst.data[off] == 0u8 && dst.data[off + 3u64] == 0u8
+            }
+        }
+    }
+    let empty_fail = try {
+        let dst2 = t_frame(8u64, 6u64, Rgba8.transparent())
+        compose_rows_cpu(plan, inputs, mut dst2, 4u64, 2u64)?
+        false
+    } catch {
+        CompositorError.InvalidRowRange { .. } => true,
+        _ => false,
+    }
+    assert empty_fail
+}
+
+test "Compositor service layers, bundle, and VideoOut integration" {
+    let src = t_frame(4u64, 4u64, Rgba8.new(10, 200, 30, 255))
+    let plan = t_direct_plan(4u64, 4u64, Rgba8.new(0, 0, 0, 255), [t_full_layer(0u64, 4u64, 4u64)])
+    let inputs: Vec<freemix.types.RawVideo> = [src]
+    provide { CompositorBundle } {
+        let out = Compositor.compose(plan, inputs)?
+        assert out.data.len() == 64u64
+        assert Compositor.frames_composed() == 0u64
+    }
+    provide { CompositorMemory } {
+        let first = Compositor.compose(plan, inputs)?
+        assert Compositor.frames_composed() == 1u64
+        let dst = t_frame(4u64, 4u64, Rgba8.transparent())
+        Compositor.compose_rows(plan, inputs, 1u64, 3u64, mut dst)?
+        assert Compositor.frames_composed() == 2u64
+        assert first.data.len() == 64u64
+    }
+    provide { CompositorBundle, freemix.caps.SimHardware } {
+        render_and_present(7u64, plan, inputs)?
+        assert freemix.caps.VideoOut.presented_count(7u64) == 1u64
+        assert freemix.caps.VideoOut.last_pts_ns(7u64) == 0i64
+    }
+}

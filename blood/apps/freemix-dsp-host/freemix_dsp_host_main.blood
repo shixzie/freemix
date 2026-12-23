@@ -1,0 +1,94 @@
+namespace freemix_dsp_host_main
+
+@derive(Eq, Show)
+pub struct DspRunError {
+    pub detail: str
+}
+
+priv fn write_stdout_all(bytes: [u8]) -> bool needs { std.sys.Stdio } fails { DspRunError } {
+    try {
+        std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+    } catch {
+        error => fail DspRunError { detail: "stdout write failed: ${std.text.show(error)}" },
+    }
+}
+
+priv fn run_wire_loop(config: DspHostConfig) -> u8 needs { std.sys.Stdio } fails { DspRunError } {
+    let session = try {
+        DspHostSession.new_configured(config)?
+    } catch {
+        _ => fail DspRunError { detail: "could not initialize DSP host session".clone() },
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        buf.clear()
+        let n = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            error => fail DspRunError { detail: "stdin read failed: ${std.text.show(error)}" },
+        }
+        if n == 0 {
+            DspHostSession.shutdown_on_eof(mut session)
+            break
+        }
+        let output = process_wire_input(mut session, buf.view_of())
+        if output.replies.len() > 0 {
+            let wrote = write_stdout_all(output.replies)?
+            if !wrote {
+                break
+            }
+        }
+        if output.should_quit {
+            break
+        }
+    }
+    0u8
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { DspRunError } {
+    let action: DspCliAction = try {
+        parse_dsp_host_args(args)?
+    } catch {
+        error => {
+            std.sys.Stdio.eprintln("freemix-dsp-host: ${error.message()}")
+            std.sys.Stdio.eprintln("run `freemix-dsp-host --help` for usage")
+            return 2u8
+        },
+    }
+    match action {
+        .Help => {
+            let wrote = write_stdout_all(std.bytes.of_str(HELP))?
+            let _ = wrote
+            0u8
+        },
+        .Version => {
+            let wrote = write_stdout_all(std.bytes.of_str("freemix-dsp-host ${VERSION}\n"))?
+            let _ = wrote
+            0u8
+        },
+        .SelfTest => {
+            let summary = try {
+                run_self_test()?
+            } catch {
+                error => fail DspRunError { detail: "self-test failed: ${error.detail}" },
+            }
+            let json = std.json.encode(summary)
+            let wrote = write_stdout_all(std.bytes.of_str("${json}\n"))?
+            let _ = wrote
+            0u8
+        },
+        .Run { config } => run_wire_loop(config)?,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    try {
+        run_cli(args)?
+    } catch {
+        error => {
+            std.sys.Stdio.eprintln("freemix-dsp-host: error: ${error.detail}")
+            1u8
+        },
+    }
+}

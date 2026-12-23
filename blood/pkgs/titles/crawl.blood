@@ -1,0 +1,102 @@
+namespace freemix.titles
+
+/// One seamless-tape cycle length for a horizontal ticker.
+pub fn crawl_cycle_px(canvas_width: u64, text_width_px: u64, gap_px: u64) -> u64 {
+    let cycle = canvas_width.saturating_add(text_width_px).saturating_add(gap_px)
+    if cycle == 0 { 1 } else { cycle }
+}
+
+/// One seamless-tape cycle length for a vertical credit roll.
+pub fn roll_cycle_px(canvas_height: u64, content_height_px: u64, gap_px: u64) -> u64 {
+    let cycle = canvas_height.saturating_add(content_height_px).saturating_add(gap_px)
+    if cycle == 0 { 1 } else { cycle }
+}
+
+/// Whole-pixel distance travelled after `elapsed_ms` at `speed_px_per_second`.
+pub fn crawl_distance_px(elapsed_ms: u64, speed_px_per_second: u64) -> u64 {
+    elapsed_ms.saturating_mul(speed_px_per_second) / 1000
+}
+
+/// Horizontal ticker X at `elapsed_ms`.
+///
+/// The text's leading edge sits at `canvas_width` (offscreen right) at `t=0`,
+/// moves left at `speed_px_per_second`, clears the left edge at
+/// `x = -text_width_px`, then traverses `gap_px` before wrapping seamlessly to
+/// `canvas_width`. Motion is computed from whole pixels modulo the cycle, so
+/// it is a pure deterministic function of elapsed time.
+pub fn crawl_x_at(
+    elapsed_ms: u64,
+    canvas_width: u64,
+    text_width_px: u64,
+    speed_px_per_second: u64,
+    gap_px: u64,
+) -> i64 {
+    if speed_px_per_second == 0 {
+        return canvas_width.to_i64()
+    }
+    let cycle = crawl_cycle_px(canvas_width, text_width_px, gap_px)
+    let distance = crawl_distance_px(elapsed_ms, speed_px_per_second) % cycle
+    canvas_width.to_i64() - distance.to_i64()
+}
+
+/// Vertical credit-roll Y at `elapsed_ms`.
+///
+/// Content starts below the bottom edge at `y = canvas_height`, moves up, and
+/// wraps seamlessly after its height plus the gap have cleared the viewport.
+pub fn roll_y_at(
+    elapsed_ms: u64,
+    canvas_height: u64,
+    content_height_px: u64,
+    speed_px_per_second: u64,
+    gap_px: u64,
+) -> i64 {
+    if speed_px_per_second == 0 {
+        return canvas_height.to_i64()
+    }
+    let cycle = roll_cycle_px(canvas_height, content_height_px, gap_px)
+    let distance = crawl_distance_px(elapsed_ms, speed_px_per_second) % cycle
+    canvas_height.to_i64() - distance.to_i64()
+}
+
+/// Exact cycle period when the distance over `period_ms` is exactly `cycle`,
+/// rounded up to the next whole millisecond otherwise.
+pub fn crawl_cycle_ms(cycle_px: u64, speed_px_per_second: u64) -> u64 {
+    if speed_px_per_second == 0 { return 0 }
+    let numerator = cycle_px.saturating_mul(1000)
+    (numerator + speed_px_per_second - 1) / speed_px_per_second
+}
+
+/// Position of a template ticker field relative to its viewport, mirroring
+/// the reference `evaluate_ticker_position`.
+///
+/// A left-moving ticker starts at the right edge (`viewport_width`) at its
+/// start time and wraps after clearing the left edge plus `gap_px`; a
+/// right-moving ticker is the mirror image starting at `-content_width`.
+pub fn evaluate_ticker_position(
+    spec: TickerSpec,
+    scene_time_ms: u64,
+    viewport_width: u32,
+    content_width: u32,
+) -> i64 {
+    let cycle = viewport_width.to_u64()
+        .saturating_add(content_width.to_u64())
+        .saturating_add(spec.gap_px.to_u64())
+    let cycle = if cycle == 0 { 1 } else { cycle }
+    let elapsed = scene_time_ms.saturating_sub(spec.starts_at_ms)
+    let distance = crawl_distance_px(elapsed, spec.pixels_per_second.to_u64()) % cycle
+    match spec.direction {
+        .Left => viewport_width.to_i64() - distance.to_i64()
+        .Right => 0 - content_width.to_i64() + distance.to_i64()
+    }
+}
+
+/// Lays out credit-roll lines (joined with explicit newlines) wrapped to the
+/// viewport width; the resulting `height_px` is the roll content height.
+pub fn layout_credit_roll(
+    lines: Vec<str>,
+    metrics: TextMetrics,
+    wrap_width_px: u64,
+) -> LaidText {
+    let joined = std.text.join(lines, "\n")
+    layout_text(joined, metrics, wrap_width_px, 0)
+}

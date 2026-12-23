@@ -1,0 +1,258 @@
+namespace freemix.api
+
+priv fn api_next_command_id(seq: std.sync.Atomic<u64>) -> str {
+    let value = std.sync.Atomic.fetch_add<u64>(seq, 1u64, std.sync.Ordering.Relaxed)
+    "api-${value + 1u64}"
+}
+
+/// Typed HTTP control API over the narrow authority contract.
+@derive(http.Api)
+@http.api(summary: "FreeMix daemon HTTP control API")
+pub service ControlApi {
+    @http.get(path: "/api/status")
+    @http.headers(auth: "Authorization")
+    fn status(auth: Option<str>) -> ApiStatusView fails { ApiError }
+
+    @http.get(path: "/api/inputs")
+    @http.headers(auth: "Authorization")
+    fn inputs(auth: Option<str>) -> ApiInputsView fails { ApiError }
+
+    @http.get(path: "/api/overlays")
+    @http.headers(auth: "Authorization")
+    fn overlays(auth: Option<str>) -> ApiOverlaysView fails { ApiError }
+
+    @http.post(path: "/api/switch/preview")
+    @http.body(body)
+    @http.headers(auth: "Authorization")
+    fn switch_preview(body: ApiPreviewRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError }
+
+    @http.post(path: "/api/switch/cut")
+    @http.body(body)
+    @http.headers(auth: "Authorization")
+    fn switch_cut(body: ApiCutRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError }
+
+    @http.post(path: "/api/switch/transition")
+    @http.body(body)
+    @http.headers(auth: "Authorization")
+    fn switch_transition(body: ApiTransitionRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError }
+
+    @http.post(path: "/api/overlays")
+    @http.body(body)
+    @http.headers(auth: "Authorization")
+    fn overlays_set(body: ApiOverlaySetRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError }
+
+    @http.post(path: "/api/record/start")
+    @http.body(body)
+    @http.headers(auth: "Authorization")
+    fn record_start(body: ApiRecorderRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError }
+
+    @http.post(path: "/api/record/stop")
+    @http.body(body)
+    @http.headers(auth: "Authorization")
+    fn record_stop(body: ApiRecorderRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError }
+
+    @http.post(path: "/api/stream/start")
+    @http.body(body)
+    @http.headers(auth: "Authorization")
+    fn stream_start(body: ApiStreamRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError }
+
+    @http.post(path: "/api/stream/stop")
+    @http.body(body)
+    @http.headers(auth: "Authorization")
+    fn stream_stop(body: ApiStreamRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError }
+
+    @http.get(path: "/api", kind: .Reply)
+    @http.headers(auth: "Authorization")
+    @http.request(req)
+    fn vmix_api(auth: Option<str>, req: http.Request) -> http.Response
+
+    @http.get(path: "/vmix", kind: .Reply)
+    @http.headers(auth: "Authorization")
+    @http.request(req)
+    fn vmix_compat(auth: Option<str>, req: http.Request) -> http.Response
+
+    @http.get(path: "/v1/whoami")
+    @http.headers(auth: "Authorization")
+    fn whoami(auth: Option<str>) -> ApiWhoAmI fails { ApiError }
+}
+
+pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAuthenticator } {
+    let seq: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn status(auth: Option<str>) -> ApiStatusView fails { ApiError } {
+        let caller = require_caller(auth)?
+        let _ = caller
+        let snapshot = authority_snapshot()?
+        api_status_view(snapshot)
+    }
+
+    fn inputs(auth: Option<str>) -> ApiInputsView fails { ApiError } {
+        let caller = require_caller(auth)?
+        let _ = caller
+        let snapshot = authority_snapshot()?
+        api_inputs_view(snapshot)
+    }
+
+    fn overlays(auth: Option<str>) -> ApiOverlaysView fails { ApiError } {
+        let caller = require_caller(auth)?
+        let _ = caller
+        let snapshot = authority_snapshot()?
+        api_overlays_view(snapshot)
+    }
+
+    fn switch_preview(body: ApiPreviewRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
+        let caller = require_caller(auth)?
+        let input = require_input_id(body.input)?
+        let cmd_id = api_next_command_id(seq)
+        submit_api_command(
+            caller,
+            freemix.protocol.CommandPayload.SelectPreview { input },
+            cmd_id,
+            .None,
+        )?
+    }
+
+    fn switch_cut(body: ApiCutRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
+        let caller = require_caller(auth)?
+        let cmd_id = api_next_command_id(seq)
+        submit_api_command(
+            caller,
+            freemix.protocol.CommandPayload.Cut,
+            cmd_id,
+            body.expected_revision,
+        )?
+    }
+
+    fn switch_transition(body: ApiTransitionRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
+        let caller = require_caller(auth)?
+        let snapshot = authority_snapshot()?
+        let effect = match vmix_parse_transition_effect(body.kind) {
+            .Some(effect) => effect,
+            .None => fail ApiError.BadRequest { detail: "unknown transition kind" },
+        }
+        let duration_ms = match body.duration_ms {
+            .Some(value) => value,
+            .None => DEFAULT_TRANSITION_MILLIS,
+        }
+        let duration_frames = api_ms_to_frames(duration_ms, snapshot.frame_rate)?
+        let payload = match effect {
+            .Cut => fail ApiError.BadRequest { detail: "use /api/switch/cut for an instant cut" },
+            .Mix(kind) => match kind {
+                .Fade => freemix.protocol.CommandPayload.Fade { duration_frames },
+                other => freemix.protocol.CommandPayload.Transition {
+                    kind: other.clone(),
+                    duration_frames,
+                },
+            },
+            .Stinger { .. } => fail ApiError.BadRequest { detail: "stinger transitions are not supported" },
+        }
+        let payloads: Vec<freemix.protocol.CommandPayload> = []
+        match body.input {
+            .Some(raw) => payloads.push(freemix.protocol.CommandPayload.SelectPreview {
+                input: require_input_id(raw)?,
+            }),
+            .None => (),
+        }
+        payloads.push(payload)
+        let cmd_id = api_next_command_id(seq)
+        let acks = submit_api_payloads(caller, payloads, cmd_id, .None)?
+        if acks.len() == 0 {
+            fail ApiError.Internal { detail: "no command was submitted" }
+        }
+        acks[acks.len() - 1].clone()
+    }
+
+    fn overlays_set(body: ApiOverlaySetRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
+        let caller = require_caller(auth)?
+        let channel = require_overlay_channel(body.channel)?
+        let source: Option<freemix.protocol.WireInputId> = match body.source {
+            .Some(raw) => .Some(require_input_id(raw)?),
+            .None => .None,
+        }
+        let snapshot = authority_snapshot()?
+        let duration_frames = match body.duration_ms {
+            .Some(ms) => api_ms_to_frames(ms, snapshot.frame_rate)?,
+            .None => 1u32,
+        }
+        let cmd_id = api_next_command_id(seq)
+        submit_api_command(
+            caller,
+            freemix.protocol.CommandPayload.SetOverlay {
+                channel,
+                source,
+                active: body.active,
+                duration_frames,
+            },
+            cmd_id,
+            .None,
+        )?
+    }
+
+    fn record_start(body: ApiRecorderRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
+        let caller = require_caller(auth)?
+        let recorder = require_recorder(body.recorder)?
+        let cmd_id = api_next_command_id(seq)
+        submit_api_command(
+            caller,
+            freemix.protocol.CommandPayload.RecordStart { recorder },
+            cmd_id,
+            .None,
+        )?
+    }
+
+    fn record_stop(body: ApiRecorderRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
+        let caller = require_caller(auth)?
+        let recorder = require_recorder(body.recorder)?
+        let cmd_id = api_next_command_id(seq)
+        submit_api_command(
+            caller,
+            freemix.protocol.CommandPayload.RecordStop { recorder },
+            cmd_id,
+            .None,
+        )?
+    }
+
+    fn stream_start(body: ApiStreamRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
+        let caller = require_caller(auth)?
+        let target = require_stream_target(body.target)?
+        let cmd_id = api_next_command_id(seq)
+        submit_api_command(
+            caller,
+            freemix.protocol.CommandPayload.StreamStart { target },
+            cmd_id,
+            .None,
+        )?
+    }
+
+    fn stream_stop(body: ApiStreamRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
+        let caller = require_caller(auth)?
+        let target = require_stream_target(body.target)?
+        let cmd_id = api_next_command_id(seq)
+        submit_api_command(
+            caller,
+            freemix.protocol.CommandPayload.StreamStop { target },
+            cmd_id,
+            .None,
+        )?
+    }
+
+    fn vmix_api(auth: Option<str>, req: http.Request) -> http.Response {
+        let cmd_id = api_next_command_id(seq)
+        handle_vmix_http_route(auth, req, cmd_id)
+    }
+
+    fn vmix_compat(auth: Option<str>, req: http.Request) -> http.Response {
+        let cmd_id = api_next_command_id(seq)
+        handle_vmix_http_route(auth, req, cmd_id)
+    }
+
+    fn whoami(auth: Option<str>) -> ApiWhoAmI fails { ApiError } {
+        let caller = require_caller(auth)?
+        ApiWhoAmI {
+            kind: "token".clone(),
+            role: freemix.protocol.Role.token(caller.role),
+            principal_id: caller.principal_id,
+            session_id: caller.session_id,
+        }
+    }
+}

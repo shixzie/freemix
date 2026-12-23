@@ -1,0 +1,397 @@
+namespace freemix.plugin_api
+
+/// Maximum UTF-8 bytes in a diagnostic message.
+pub const MAX_MESSAGE_BYTES: u64 = 1024
+/// Maximum bytes in a string or byte value.
+pub const MAX_VALUE_BYTES: u64 = 1024
+/// Maximum values in one command record.
+pub const MAX_COMMAND_ARGUMENTS: u64 = 8
+/// Maximum UTF-8 bytes in a plugin name.
+pub const MAX_PLUGIN_NAME_BYTES: u64 = 128
+
+/// A stable numeric status code transported across an ABI boundary.
+///
+/// Numeric values match `fm-plugin-api::StatusCode` exactly.
+@derive(Copy, Eq, Show)
+pub enum ApiStatus {
+    Ok
+    InvalidArgument
+    AbiIncompatible
+    ManifestInvalid
+    LimitExceeded
+    PermissionDenied
+    InvalidHandle
+    HandleBorrowed
+    HandleReleased
+    NotSupported
+    Internal
+}
+
+pub fn ApiStatus.as_u32(status: ApiStatus) -> u32 {
+    match status {
+        .Ok => 0
+        .InvalidArgument => 1
+        .AbiIncompatible => 2
+        .ManifestInvalid => 3
+        .LimitExceeded => 4
+        .PermissionDenied => 5
+        .InvalidHandle => 6
+        .HandleBorrowed => 7
+        .HandleReleased => 8
+        .NotSupported => 9
+        .Internal => 10
+    }
+}
+
+pub fn ApiStatus.from_u32(raw: u32) -> Option<ApiStatus> {
+    match raw {
+        0 => .Some(.Ok)
+        1 => .Some(.InvalidArgument)
+        2 => .Some(.AbiIncompatible)
+        3 => .Some(.ManifestInvalid)
+        4 => .Some(.LimitExceeded)
+        5 => .Some(.PermissionDenied)
+        6 => .Some(.InvalidHandle)
+        7 => .Some(.HandleBorrowed)
+        8 => .Some(.HandleReleased)
+        9 => .Some(.NotSupported)
+        10 => .Some(.Internal)
+        _ => .None,
+    }
+}
+
+pub fn ApiStatus.is_ok(status: ApiStatus) -> bool {
+    status is .Ok
+}
+
+/// A bounded diagnostic message.
+@derive(Eq, Show)
+pub struct ApiMessage { pub text: str }
+
+pub fn ApiMessage.new(text: str) -> ApiMessage fails { ApiStatus } {
+    if text.len() > MAX_MESSAGE_BYTES { fail ApiStatus.LimitExceeded }
+    ApiMessage { text: text.clone() }
+}
+
+pub fn ApiMessage.as_str(message: ApiMessage) -> view str { message.text }
+
+/// A status and bounded human-readable diagnostic.
+@derive(Eq, Show)
+pub struct ApiErrorRecord {
+    pub code: ApiStatus,
+    pub message: ApiMessage,
+}
+
+pub fn ApiErrorRecord.new(code: ApiStatus, message: str) -> ApiErrorRecord fails { ApiStatus } {
+    ApiErrorRecord { code, message: ApiMessage.new(message)? }
+}
+
+/// A semantic ABI version.
+@derive(Copy, Eq, Show)
+pub struct AbiVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+pub fn AbiVersion.new(major: u32, minor: u32, patch: u32) -> AbiVersion {
+    AbiVersion { major, minor, patch }
+}
+
+/// A stable 128-bit plugin identifier represented without platform UUID types.
+@derive(Copy, Eq, Show)
+pub struct PluginId128 {
+    pub high: u64,
+    pub low: u64,
+}
+
+pub fn PluginId128.invalid() -> PluginId128 { PluginId128 { high: 0, low: 0 } }
+
+pub fn PluginId128.new(high: u64, low: u64) -> PluginId128 {
+    PluginId128 { high, low }
+}
+
+pub fn PluginId128.is_valid(id: PluginId128) -> bool {
+    id.high != 0 || id.low != 0
+}
+
+/// A stable host-resource handle identifier.
+@derive(Copy, Eq, Show)
+pub struct HandleId { pub raw: u64 }
+
+pub fn HandleId.invalid() -> HandleId { HandleId { raw: 0 } }
+pub fn HandleId.new(raw: u64) -> HandleId { HandleId { raw } }
+pub fn HandleId.as_u64(id: HandleId) -> u64 { id.raw }
+pub fn HandleId.is_valid(id: HandleId) -> bool { id.raw != 0 }
+
+/// A stable command identifier.
+@derive(Copy, Eq, Show)
+pub struct CommandId { pub raw: u64 }
+
+pub fn CommandId.invalid() -> CommandId { CommandId { raw: 0 } }
+pub fn CommandId.new(raw: u64) -> CommandId { CommandId { raw } }
+pub fn CommandId.as_u64(id: CommandId) -> u64 { id.raw }
+pub fn CommandId.is_valid(id: CommandId) -> bool { id.raw != 0 }
+
+/// Ownership mode of a handle record.
+@derive(Copy, Eq, Show)
+pub enum HandleOwnership { Owned, Borrowed }
+
+/// Lifecycle state of a handle record.
+@derive(Copy, Eq, Show)
+pub enum HandleState { Live, Released }
+
+/// A host-resource handle and the metadata required to enforce its lifecycle.
+///
+/// The original owner remains in `owner` when a temporary borrowed record is
+/// issued to another plugin. Borrowed records cannot be released or reborrowed.
+@derive(Eq, Show)
+pub struct HandleRecord {
+    pub id: HandleId,
+    pub resource_type: u64,
+    pub owner: PluginId128,
+    pub holder: PluginId128,
+    pub ownership: HandleOwnership,
+    pub state: HandleState,
+}
+
+pub fn HandleRecord.owned(
+    id: HandleId,
+    resource_type: u64,
+    owner: PluginId128,
+) -> HandleRecord fails { ApiStatus } {
+    if !HandleId.is_valid(id) || resource_type == 0 || !PluginId128.is_valid(owner) {
+        fail ApiStatus.InvalidHandle
+    }
+    HandleRecord {
+        id,
+        resource_type,
+        owner,
+        holder: owner,
+        ownership: .Owned,
+        state: .Live,
+    }
+}
+
+pub fn HandleRecord.borrow_to(
+    record: HandleRecord,
+    caller: PluginId128,
+    borrower: PluginId128,
+) -> HandleRecord fails { ApiStatus } {
+    HandleRecord.validate_use(record, caller)?
+    if record.ownership is .Borrowed { fail ApiStatus.HandleBorrowed }
+    if !PluginId128.is_valid(borrower) { fail ApiStatus.InvalidHandle }
+    HandleRecord {
+        id: record.id,
+        resource_type: record.resource_type,
+        owner: record.owner,
+        holder: borrower,
+        ownership: .Borrowed,
+        state: .Live,
+    }
+}
+
+pub fn HandleRecord.validate_use(
+    record: HandleRecord,
+    caller: PluginId128,
+) -> () fails { ApiStatus } {
+    if record.state is .Released { fail ApiStatus.HandleReleased }
+    if !HandleId.is_valid(record.id)
+        || record.resource_type == 0
+        || !PluginId128.is_valid(record.owner)
+        || caller != record.holder
+    {
+        fail ApiStatus.InvalidHandle
+    }
+}
+
+/// Releases an owned handle exactly once.
+pub fn HandleRecord.release(
+    mut record: HandleRecord,
+    caller: PluginId128,
+) -> () fails { ApiStatus } {
+    if record.state is .Released { fail ApiStatus.HandleReleased }
+    if record.ownership is .Borrowed { fail ApiStatus.HandleBorrowed }
+    HandleRecord.validate_use(record, caller)?
+    if caller != record.owner { fail ApiStatus.InvalidHandle }
+    record.state = .Released
+}
+
+/// Stable value discriminants.
+@derive(Copy, Eq, Show)
+pub enum ApiValueKind {
+    Null
+    Bool
+    I64
+    U64
+    F64
+    String
+    Bytes
+    Handle
+}
+
+pub fn ApiValueKind.as_u32(kind: ApiValueKind) -> u32 {
+    match kind {
+        .Null => 0
+        .Bool => 1
+        .I64 => 2
+        .U64 => 3
+        .F64 => 4
+        .String => 5
+        .Bytes => 6
+        .Handle => 7
+    }
+}
+
+pub fn ApiValueKind.from_u32(raw: u32) -> Option<ApiValueKind> {
+    match raw {
+        0 => .Some(.Null)
+        1 => .Some(.Bool)
+        2 => .Some(.I64)
+        3 => .Some(.U64)
+        4 => .Some(.F64)
+        5 => .Some(.String)
+        6 => .Some(.Bytes)
+        7 => .Some(.Handle)
+        _ => .None,
+    }
+}
+
+/// A bounded value suitable for command arguments and results.
+@derive(Eq, Show)
+pub struct ApiValue {
+    pub kind: ApiValueKind,
+    pub flags: u32,
+    pub scalar: u64,
+    pub data: Vec<u8>,
+}
+
+pub fn ApiValue.null() -> ApiValue {
+    ApiValue { kind: .Null, flags: 0, scalar: 0, data: Vec.new() }
+}
+
+pub fn ApiValue.boolean(value: bool) -> ApiValue {
+    ApiValue {
+        kind: .Bool,
+        flags: 0,
+        scalar: if value { 1 } else { 0 },
+        data: Vec.new(),
+    }
+}
+
+pub fn ApiValue.signed(value: i64) -> ApiValue {
+    ApiValue {
+        kind: .I64,
+        flags: 0,
+        scalar: value.to_u64(),
+        data: Vec.new(),
+    }
+}
+
+pub fn ApiValue.unsigned(value: u64) -> ApiValue {
+    ApiValue { kind: .U64, flags: 0, scalar: value, data: Vec.new() }
+}
+
+pub fn ApiValue.float(value: f64) -> ApiValue {
+    ApiValue {
+        kind: .F64,
+        flags: 0,
+        scalar: std.f64.to_bits(value),
+        data: Vec.new(),
+    }
+}
+
+pub fn ApiValue.text_value(value: str) -> ApiValue fails { ApiStatus } {
+    if value.len() > MAX_VALUE_BYTES { fail ApiStatus.LimitExceeded }
+    let bytes: Vec<u8> = Vec.new()
+    bytes.push_str(value)
+    ApiValue { kind: .String, flags: 0, scalar: 0, data: bytes }
+}
+
+pub fn ApiValue.byte_value(value: [u8]) -> ApiValue fails { ApiStatus } {
+    if value.len() > MAX_VALUE_BYTES { fail ApiStatus.LimitExceeded }
+    let bytes: Vec<u8> = Vec.new()
+    bytes.push_bytes(value)
+    ApiValue { kind: .Bytes, flags: 0, scalar: 0, data: bytes }
+}
+
+pub fn ApiValue.handle_value(value: HandleId) -> ApiValue fails { ApiStatus } {
+    if !HandleId.is_valid(value) { fail ApiStatus.InvalidHandle }
+    ApiValue { kind: .Handle, flags: 0, scalar: value.raw, data: Vec.new() }
+}
+
+pub fn ApiValue.validate(value: ApiValue) -> () fails { ApiStatus } {
+    if value.flags != 0 { fail ApiStatus.InvalidArgument }
+    match value.kind {
+        .Null => {
+            if value.scalar != 0 || !value.data.is_empty() { fail ApiStatus.InvalidArgument }
+        }
+        .Bool => {
+            if value.scalar > 1 || !value.data.is_empty() { fail ApiStatus.InvalidArgument }
+        }
+        .I64 | .U64 | .F64 => {
+            if !value.data.is_empty() { fail ApiStatus.InvalidArgument }
+        }
+        .String => {
+            if value.scalar != 0
+                || value.data.len() > MAX_VALUE_BYTES
+                || (try std.text.from_utf8_slice(value.data.view_of())).is_err()
+            {
+                fail ApiStatus.InvalidArgument
+            }
+        }
+        .Bytes => {
+            if value.scalar != 0 || value.data.len() > MAX_VALUE_BYTES {
+                fail ApiStatus.InvalidArgument
+            }
+        }
+        .Handle => {
+            if value.scalar == 0 || !value.data.is_empty() { fail ApiStatus.InvalidHandle }
+        }
+    }
+}
+
+pub fn ApiValue.as_text(value: ApiValue) -> str fails { ApiStatus } {
+    value.validate()?
+    if !(value.kind is .String) { fail ApiStatus.InvalidArgument }
+    try {
+        std.text.from_utf8_slice(value.data.view_of())?
+    } catch {
+        _ => fail ApiStatus.InvalidArgument
+    }
+}
+
+/// A bounded command invocation record.
+@derive(Eq, Show)
+pub struct ApiCommandRecord {
+    pub command: CommandId,
+    pub correlation_id: u64,
+    pub flags: u32,
+    pub arguments: Vec<ApiValue>,
+}
+
+pub fn ApiCommandRecord.new(command: CommandId, correlation_id: u64) -> ApiCommandRecord fails { ApiStatus } {
+    if !CommandId.is_valid(command) { fail ApiStatus.InvalidArgument }
+    ApiCommandRecord { command, correlation_id, flags: 0, arguments: Vec.new() }
+}
+
+pub fn ApiCommandRecord.push_argument(
+    mut record: ApiCommandRecord,
+    argument: ApiValue,
+) -> () fails { ApiStatus } {
+    ApiValue.validate(argument)?
+    if record.arguments.len() >= MAX_COMMAND_ARGUMENTS { fail ApiStatus.LimitExceeded }
+    record.arguments.push(argument.clone())
+}
+
+pub fn ApiCommandRecord.validate(record: ApiCommandRecord) -> () fails { ApiStatus } {
+    if !CommandId.is_valid(record.command)
+        || record.flags != 0
+        || record.arguments.len() > MAX_COMMAND_ARGUMENTS
+    {
+        fail ApiStatus.InvalidArgument
+    }
+    for argument in record.arguments {
+        ApiValue.validate(argument)?
+    }
+}

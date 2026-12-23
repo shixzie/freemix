@@ -1,0 +1,311 @@
+namespace freemix.engine
+
+priv fn a_input1() -> freemix.types.InputId { freemix.switcher.input(1) }
+priv fn a_input4() -> freemix.types.InputId { freemix.switcher.input(4) }
+priv fn a_input3() -> freemix.types.InputId { freemix.switcher.input(3) }
+
+priv fn a_envelope(key: str, command: EngineCommand) -> freemix.command.CommandEnvelope<EngineCommand> {
+    freemix.command.CommandEnvelope.new(
+        freemix.command.CommandId.new("cmd-${key}"),
+        freemix.command.IdempotencyKey.new(key.clone()),
+        command.clone(),
+    )
+}
+
+priv fn a_receipt_revision(
+    receipt: freemix.command.CommandReceipt<Vec<EngineOutcome>>,
+) -> u64 {
+    match receipt {
+        .Accepted { acceptance, .. } => acceptance.revision.value
+        .Rejected { .. } => 0
+    }
+}
+
+priv fn a_accepted_revision(outcome: freemix.command.ApplyOutcome<Vec<EngineOutcome>, EngineEvent>) -> u64 {
+    a_receipt_revision(outcome.receipt)
+}
+
+priv fn a_is_accepted(outcome: freemix.command.ApplyOutcome<Vec<EngineOutcome>, EngineEvent>) -> bool {
+    match outcome.receipt {
+        .Accepted { .. } => true
+        .Rejected { .. } => false
+    }
+}
+
+test "authority apply advances revision, emits durable events and stores receipt" {
+    let authority = new_authority(ShowState.demo(), freemix.command.StateEpoch.new(5))
+    assert authority_revision(authority) == 0
+    assert authority_event_sequence(authority) == 0
+    let outcome = apply(mut authority, a_envelope("one", .SelectPreview { input: a_input4() }), 0)
+    assert outcome.replayed == false
+    assert a_is_accepted(outcome)
+    assert outcome.events.len() == 1
+    assert outcome.events[0].revision.value == 1
+    assert outcome.events[0].sequence.value == 1
+    assert outcome.events[0].state_epoch.value == 5
+    assert outcome.events[0].payload is .Switcher(_)
+    assert a_accepted_revision(outcome) == 1
+    assert authority_revision(authority) == 1
+    assert authority_event_sequence(authority) == 1
+    assert authority_show(authority).current_preview() == .Some(a_input4())
+}
+
+test "duplicate idempotency key replays original receipt with zero change" {
+    let authority = new_authority(ShowState.demo(), freemix.command.StateEpoch.new(1))
+    let first = apply(mut authority, a_envelope("same", .RenameInput { input: a_input4(), name: "X".clone() }), 0)
+    assert a_accepted_revision(first.clone()) == 1
+    let before_show = authority_show(authority)
+    let before_rev = authority_revision(authority)
+    let before_seq = authority_event_sequence(authority)
+    // Same key, completely different command: replay wins and nothing executes.
+    let duplicate = apply(mut authority, a_envelope("same", .SelectPreview { input: a_input1() }), 0)
+    assert duplicate.replayed
+    assert duplicate.receipt == first.receipt
+    assert duplicate.events.len() == 0
+    assert authority_revision(authority) == before_rev
+    assert authority_event_sequence(authority) == before_seq
+    let after_show = authority_show(authority)
+    assert after_show == before_show
+    let name4 = match after_show.input_by_id(a_input4()) {
+        .Some(value) => value.name.clone()
+        .None => ""
+    }
+    assert name4 == "X"
+    assert after_show.current_preview() == .Some(freemix.switcher.input(2))
+}
+
+test "deadline expiry rejects before applying and leaves state untouched" {
+    let authority = new_authority(ShowState.demo(), freemix.command.StateEpoch.new(2))
+    let before = authority_show(authority)
+    let env = a_envelope("late", .Cut).with_deadline(freemix.command.Deadline.from_millis(100))
+    let outcome = apply(mut authority, env, 101)
+    assert !a_is_accepted(outcome.clone())
+    assert outcome.replayed == false
+    assert outcome.events.len() == 0
+    match outcome.receipt {
+        .Rejected { rejection, .. } => {
+            assert rejection.rejection.code == freemix.command.RejectionCode.DeadlineExceeded
+            assert rejection.current_revision.value == 0
+        }
+        .Accepted { .. } => assert false
+    }
+    assert authority_revision(authority) == 0
+    assert authority_show(authority) == before
+    // Exactly at the deadline is allowed.
+    let boundary = a_envelope("edge", .Cut).with_deadline(freemix.command.Deadline.from_millis(100))
+    let ok_outcome = apply(mut authority, boundary, 100)
+    assert a_is_accepted(ok_outcome)
+}
+
+test "expected revision conflict is rejected and retryable" {
+    let authority = new_authority(ShowState.demo(), freemix.command.StateEpoch.new(1))
+    let _ = apply(mut authority, a_envelope("r1", .SelectPreview { input: a_input4() }), 0)
+    let stale = a_envelope("r2", .Cut).expecting(freemix.command.Revision.new(0))
+    let outcome = apply(mut authority, stale, 0)
+    assert !a_is_accepted(outcome.clone())
+    match outcome.receipt {
+        .Rejected { rejection, .. } => {
+            assert rejection.rejection.code == freemix.command.RejectionCode.RevisionConflict
+            assert rejection.rejection.retryable
+            assert rejection.current_revision.value == 1
+        }
+        .Accepted { .. } => assert false
+    }
+    assert authority_revision(authority) == 1
+    let ok_env = a_envelope("r3", .Cut).expecting(freemix.command.Revision.new(1))
+    let ok_outcome = apply(mut authority, ok_env, 0)
+    assert a_is_accepted(ok_outcome)
+    assert authority_revision(authority) == 2
+}
+
+test "prepare stages a draft without mutating committed state, commit publishes it" {
+    let authority = new_authority(ShowState.demo(), freemix.command.StateEpoch.new(3))
+    let before = authority_show(authority)
+    let outcome = prepare(authority, a_envelope("p1", .RenameInput { input: a_input4(), name: "Staged".clone() }), 0)
+    match outcome {
+        .Replayed { .. } => assert false
+        .Prepared { prepared } => {
+            assert prepared.base_revision().value == 0
+            assert prepared.state_epoch().value == 3
+            assert prepared.event_count() == 1
+            let draft = prepared.draft()
+            assert match draft.input_by_id(a_input4()) {
+                .Some(value) => value.name == "Staged"
+                .None => false
+            }
+            // committed state is still untouched while prepared is pending
+            assert authority_revision(authority) == 0
+            assert authority_show(authority) == before
+            let committed = commit(mut authority, prepared)?
+            assert a_is_accepted(committed.clone())
+            assert committed.events.len() == 1
+            assert a_accepted_revision(committed) == 1
+        }
+    }
+    assert authority_revision(authority) == 1
+    assert match authority_show(authority).input_by_id(a_input4()) {
+        .Some(value) => value.name == "Staged"
+        .None => false
+    }
+}
+
+test "stale prepared commit fails with StaleAuthority after another commit" {
+    let authority = new_authority(ShowState.demo(), freemix.command.StateEpoch.new(1))
+    let prepared_a = match prepare(authority, a_envelope("a", .RenameInput { input: a_input4(), name: "A".clone() }), 0) {
+        .Prepared { prepared } => prepared
+        _ => { assert false; a_abort_prepared() }
+    }
+    let prepared_b = match prepare(authority, a_envelope("b", .SelectPreview { input: a_input4() }), 0) {
+        .Prepared { prepared } => prepared
+        _ => { assert false; a_abort_prepared() }
+    }
+    let first = commit(mut authority, prepared_a)?
+    assert a_is_accepted(first)
+    assert authority_revision(authority) == 1
+    let stale = try {
+        let _ = commit(mut authority, prepared_b)?
+        false
+    } catch {
+        freemix.command.CommitError.StaleAuthority { .. } => true
+        _ => false
+    }
+    assert stale
+    assert authority_revision(authority) == 1
+}
+
+priv fn a_abort_prepared() -> freemix.command.PreparedCommit<ShowState, Vec<EngineOutcome>, EngineEvent> {
+    assert false
+    let authority = new_authority(ShowState.demo(), freemix.command.StateEpoch.new(1))
+    match prepare(authority, a_envelope("abort", .Cut), 0) {
+        .Prepared { prepared } => prepared
+        _ => a_abort_prepared()
+    }
+}
+
+test "transaction applies every command under one revision and rolls back on refusal" {
+    let authority = new_authority(ShowState.demo(), freemix.command.StateEpoch.new(1))
+    let bad_commands = [
+        EngineCommand.RenameInput { input: a_input4(), name: "Renamed".clone() },
+        EngineCommand.RenameInput { input: freemix.switcher.input(3), name: "Camera 1".clone() },
+    ].to_vec()
+    let bad_tx = freemix.command.Transaction.new(bad_commands)?
+    let bad_env = freemix.command.CommandEnvelope.new(
+        freemix.command.CommandId.new("tx-bad"),
+        freemix.command.IdempotencyKey.new("tx-bad"),
+        bad_tx,
+    )
+    let before = authority_show(authority)
+    let bad = apply_batch(mut authority, bad_env, 0)?
+    assert !a_is_accepted(bad.clone())
+    assert bad.events.len() == 0
+    assert authority_revision(authority) == 0
+    assert authority_show(authority) == before
+    // All-or-nothing: first rename did not leak into committed state.
+    assert match authority_show(authority).input_by_id(a_input4()) {
+        .Some(value) => value.name == "Camera 4"
+        .None => false
+    }
+
+    let good_commands = [
+        EngineCommand.RenameInput { input: a_input4(), name: "Wide".clone() },
+        EngineCommand.SetInputVideoDelay { input: a_input4(), frames: 4 },
+    ].to_vec()
+    let good_tx = freemix.command.Transaction.new(good_commands)?
+    let good_env = freemix.command.CommandEnvelope.new(
+        freemix.command.CommandId.new("tx-good"),
+        freemix.command.IdempotencyKey.new("tx-good"),
+        good_tx,
+    )
+    let good = apply_batch(mut authority, good_env, 0)?
+    assert a_is_accepted(good.clone())
+    assert a_accepted_revision(good.clone()) == 1
+    assert good.events.len() == 2
+    assert good.events[0].revision.value == 1
+    assert good.events[1].revision.value == 1
+    assert good.events[0].sequence.value == 1
+    assert good.events[1].sequence.value == 2
+    match good.receipt {
+        .Accepted { acceptance, .. } => {
+            assert acceptance.result.len() == 2
+            assert acceptance.result[0].events == 1
+            assert acceptance.result[1].events == 1
+        }
+        .Rejected { .. } => assert false
+    }
+    assert authority_revision(authority) == 1
+    assert authority_event_sequence(authority) == 2
+    assert authority_show(authority).history.undo.len() == 2
+}
+
+test "receipts export and restore replay idempotently after recovery" {
+    let authority = new_authority(ShowState.demo(), freemix.command.StateEpoch.new(9))
+    let first = apply(mut authority, a_envelope("k1", .SelectPreview { input: a_input4() }), 0)
+    let second = apply(mut authority, a_envelope("k2", .Cut), 0)
+    assert a_accepted_revision(first) == 1
+    assert a_accepted_revision(second) == 2
+    let show = authority_show(authority)
+    let receipts = export_receipts(authority)
+    assert receipts.len() == 2
+    let restored = restore_authority(
+        show.clone(),
+        freemix.command.StateEpoch.new(9),
+        freemix.command.Revision.new(2),
+        freemix.command.EventSequence.new(2),
+        receipts,
+    )
+    assert authority_revision(restored) == 2
+    assert authority_event_sequence(restored) == 2
+    assert authority_show(restored) == show
+    let replay = apply(mut restored, a_envelope("k1", .Cut), 0)
+    assert replay.replayed
+    assert replay.events.len() == 0
+    assert authority_revision(restored) == 2
+    assert authority_show(restored) == show
+    // A fresh key still applies after restore.
+    let fresh = apply(mut restored, a_envelope("k3", .SelectPreview { input: a_input3() }), 0)
+    assert !fresh.replayed
+    assert a_accepted_revision(fresh) == 3
+}
+
+test "new authority bounds receipt retention to 1024" {
+    let authority = new_authority(ShowState.demo(), freemix.command.StateEpoch.new(1))
+    let mut_limit = authority.receipt_limit()
+    assert mut_limit == .Some(MAX_RECEIPTS)
+    assert authority.receipt_count() == 0
+    let _ = apply(mut authority, a_envelope("a", .SelectPreview { input: a_input4() }), 0)
+    assert authority.receipt_count() == 1
+}
+
+test "refused command stores rejected receipt without moving revision or events" {
+    let authority = new_authority(ShowState.demo(), freemix.command.StateEpoch.new(4))
+    let before = authority_show(authority)
+    let outcome = apply(mut authority, a_envelope("refuse", .RemoveInput { input: a_input1() }), 0)
+    assert !a_is_accepted(outcome.clone())
+    assert outcome.replayed == false
+    assert outcome.events.len() == 0
+    assert authority_revision(authority) == 0
+    assert authority_event_sequence(authority) == 0
+    assert authority_show(authority) == before
+    assert authority_receipt(authority, freemix.command.IdempotencyKey.new("refuse")) is .Some(_)
+    // Replaying the refused key returns the same rejection without re-running.
+    let replay = apply(mut authority, a_envelope("refuse", .Cut), 0)
+    assert replay.replayed
+    assert replay.receipt == outcome.receipt
+    assert authority_revision(authority) == 0
+}
+
+test "tick authority advances runtime frames without moving durable revision" {
+    let authority = new_authority(ShowState.demo(), freemix.command.StateEpoch.new(1))
+    let out = apply(mut authority, a_envelope("preview", .SelectPreview { input: a_input4() }), 0)
+    assert a_is_accepted(out)
+    let fade = apply(mut authority, a_envelope("fade", .Fade { duration_frames: 2 }), 0)
+    assert a_is_accepted(fade)
+    assert authority_revision(authority) == 2
+    let runtime = EngineRuntime.new()
+    let seq_before = authority_event_sequence(authority)
+    let ticked = tick_authority(mut authority, runtime, 1, 33)
+    assert ticked.show.current_frame == 1
+    assert authority_revision(authority) == 2
+    assert authority_event_sequence(authority) == seq_before
+    assert authority_show(authority).current_frame == 1
+}

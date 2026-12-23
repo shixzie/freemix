@@ -1,0 +1,332 @@
+namespace freemix.control
+
+// ---------------------------------------------------------------------------
+// Abstract verify model of the idempotency receipt table + bounded retained
+// durable ring. Proves duplicate receipts never advance revisions or ring
+// state, and the retained window is contiguous and never overclaims history.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, std.Eq, std.Hash)
+priv enum RingAct {
+    Fresh
+    Duplicate
+}
+
+@derive(Copy, std.Eq, std.Hash)
+priv struct RingState {
+    revision: u64
+    batches: u64
+    available: u64
+    receipts: u64
+    has_key: bool
+}
+
+@derive(Copy)
+priv struct RingModel {}
+
+const RING_CAP: u64 = 2
+
+impl verify.Model<RingState, RingAct> for RingModel {
+    fn init(m: Self, mut out: Vec<RingState>) {
+        out.push(RingState {
+            revision: 0
+            batches: 0
+            available: 1
+            receipts: 0
+            has_key: false
+        })
+    }
+
+    fn actions(m: Self, s: RingState, mut out: Vec<RingAct>) {
+        if s.revision < 5 && s.receipts < 4 {
+            out.push(RingAct.Fresh)
+        }
+        if s.has_key {
+            out.push(RingAct.Duplicate)
+        }
+    }
+
+    fn step(m: Self, s: RingState, a: RingAct) -> Option<RingState> {
+        match a {
+            .Fresh => {
+                if s.revision >= 5 || s.receipts >= 4 {
+                    return .None
+                }
+                let next_rev = s.revision + 1
+                let next_batches = if s.batches < RING_CAP { s.batches + 1 } else { RING_CAP }
+                let next_available = next_rev - next_batches + 1
+                .Some(RingState {
+                    revision: next_rev
+                    batches: next_batches
+                    available: next_available
+                    receipts: s.receipts + 1
+                    has_key: true
+                })
+            }
+            .Duplicate => if !s.has_key {
+                .None
+            } else {
+                .Some(s)
+            },
+        }
+    }
+
+    fn check(m: Self, s: RingState, mut broken: Vec<verify.FailureId>) {
+        if s.available > s.revision.saturating_add(1) {
+            broken.push(verify.FailureId.in_suite(
+                "control_authority_ring",
+                "available_never_ahead",
+                verify.FailureKind.Custom("available-ahead"),
+            ))
+        }
+        if s.batches > RING_CAP {
+            broken.push(verify.FailureId.in_suite(
+                "control_authority_ring",
+                "retained_batches_bounded",
+                verify.FailureKind.Custom("ring-over-cap"),
+            ))
+        }
+        if s.batches == 0 {
+            if s.revision != 0 || s.available != s.revision + 1 {
+                broken.push(verify.FailureId.in_suite(
+                    "control_authority_ring",
+                    "empty_ring_available_is_next",
+                    verify.FailureKind.Custom("empty-ring-mismatch"),
+                ))
+            }
+        } else if s.available + s.batches - 1 != s.revision {
+            broken.push(verify.FailureId.in_suite(
+                "control_authority_ring",
+                "retained_window_contiguous",
+                verify.FailureKind.Custom("ring-gap"),
+            ))
+        }
+        if s.batches == RING_CAP && s.revision >= RING_CAP && s.available != s.revision - RING_CAP + 1 {
+            broken.push(verify.FailureId.in_suite(
+                "control_authority_ring",
+                "evicted_oldest_advances_available",
+                verify.FailureKind.Custom("evicted-available-stale"),
+            ))
+        }
+        if s.has_key && s.receipts == 0 {
+            broken.push(verify.FailureId.in_suite(
+                "control_authority_ring",
+                "receipt_survives_ring_eviction",
+                verify.FailureKind.Custom("receipt-lost"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<RingAct> for RingModel {
+    fn action_name(m: Self, a: RingAct) -> str {
+        match a {
+            .Fresh => "fresh".clone()
+            .Duplicate => "duplicate".clone()
+        }
+    }
+}
+
+test "verify: authority idempotency and retained ring invariants are proved" {
+    let sp = verify.spec<RingModel, RingState, RingAct>(RingModel {})
+    let report = sp.try_explore(.{ name: "control_authority_ring", max_states: .Some(100_000u64) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+// ---------------------------------------------------------------------------
+// Random CommandPayload sequences through mapping + real engine authority.
+// ---------------------------------------------------------------------------
+
+priv fn rand_transition_kind(mut t: std.Tape) -> freemix.protocol.AutoTransitionKind {
+    match t.uint_span(0, 12) {
+        0 => .Fade
+        1 => .AlphaFade
+        2 => .Wipe
+        3 => .VerticalWipe
+        4 => .Slide
+        5 => .VerticalSlide
+        6 => .Zoom
+        7 => .Fly
+        8 => .FlyRotate
+        9 => .Cube
+        10 => .CubeZoom
+        11 => .CrossZoom
+        _ => .Merge
+    }
+}
+
+priv fn random_payload(mut t: std.Tape, index: u64) -> freemix.protocol.CommandPayload {
+    let n = t.uint_span(0, 14)
+    match n {
+        0 => .SelectPreview { input: freemix.protocol.WireInputId { value: t.uint_span(1, 4) } }
+        1 => .Cut
+        2 => .Fade { duration_frames: t.uint_span(1, 6).to_u32() }
+        3 => .Transition {
+            kind: rand_transition_kind(mut t)
+            duration_frames: t.uint_span(1, 6).to_u32()
+        }
+        4 => .SetFadeToBlack {
+            active: t.uint_span(0, 1) == 1
+            duration_frames: t.uint_span(1, 8).to_u32()
+        }
+        5 => {
+            let active = t.uint_span(0, 1) == 1
+            if active {
+                .SetOverlay {
+                    channel: freemix.protocol.WireOverlayChannelId { number: t.uint_span(1, 2).to_u8() }
+                    source: Option.Some(freemix.protocol.WireInputId { value: t.uint_span(1, 4) })
+                    active: true
+                    duration_frames: t.uint_span(1, 4).to_u32()
+                }
+            } else {
+                .SetOverlay {
+                    channel: freemix.protocol.WireOverlayChannelId { number: t.uint_span(1, 2).to_u8() }
+                    source: Option.None
+                    active: false
+                    duration_frames: 1u32
+                }
+            }
+        }
+        6 => .RecordStart { recorder: freemix.protocol.WireRecorderSlot { value: t.uint_span(1, 2).to_u8() } }
+        7 => .RecordStop { recorder: freemix.protocol.WireRecorderSlot { value: t.uint_span(1, 2).to_u8() } }
+        8 => .StreamStart { target: freemix.protocol.WireStreamTargetId { value: t.uint_span(1, 2) } }
+        9 => .StreamStop { target: freemix.protocol.WireStreamTargetId { value: t.uint_span(1, 2) } }
+        10 => .Playlist {
+            operation: match t.uint_span(0, 5) {
+                0 => freemix.protocol.PlaylistOperation.Stop
+                1 => freemix.protocol.PlaylistOperation.Pause
+                2 => freemix.protocol.PlaylistOperation.Resume
+                3 => freemix.protocol.PlaylistOperation.Next
+                4 => freemix.protocol.PlaylistOperation.Previous
+                _ => freemix.protocol.PlaylistOperation.Jump { entry: t.uint_span(1, 4) }
+            }
+        }
+        11 => .Replay {
+            operation: match t.uint_span(0, 4) {
+                0 => freemix.protocol.ReplayOperation.Play {
+                    input: freemix.protocol.WireInputId { value: 1 }
+                    speed: freemix.protocol.ReplaySpeed.Full
+                }
+                1 => freemix.protocol.ReplayOperation.Pause {
+                    input: freemix.protocol.WireInputId { value: 1 }
+                }
+                2 => freemix.protocol.ReplayOperation.Step {
+                    input: freemix.protocol.WireInputId { value: 1 }
+                    frames: t.uint_span(0, 4).to_i32() - 2
+                }
+                3 => freemix.protocol.ReplayOperation.Live {
+                    input: freemix.protocol.WireInputId { value: 1 }
+                    live: t.uint_span(0, 1) == 1
+                }
+                _ => freemix.protocol.ReplayOperation.MarkIn
+            }
+        }
+        12 => .RenameInput {
+            input: freemix.protocol.WireInputId { value: t.uint_span(1, 4) }
+            name: "Name-${index}-${t.uint_span(0, 20)}".clone()
+        }
+        13 => .ReorderInputs {
+            inputs: [
+                freemix.protocol.WireInputId { value: 4 }
+                freemix.protocol.WireInputId { value: 3 }
+                freemix.protocol.WireInputId { value: 2 }
+                freemix.protocol.WireInputId { value: 1 }
+            ].to_vec()
+        }
+        _ => .StopScript { runs: Vec.new() }
+    }
+}
+
+priv fn rand_snapshot_valid(snapshot: freemix.protocol.SnapshotMessage) -> bool {
+    match (try freemix.protocol.SnapshotMessage.validate(snapshot.clone())) {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+}
+
+test "random protocol command payloads preserve engine invariants and revision rules" (seed: u64, mut t: std.Tape) {
+    for _trial in 0..4u64 {
+        let authority = freemix.engine.new_authority(
+            freemix.engine.ShowState.demo(),
+            freemix.command.StateEpoch.new(2),
+        )
+        for i in 0..60u64 {
+            let payload = random_payload(mut t, i)
+            let before_show = freemix.engine.authority_show(authority)
+            let before_rev = freemix.engine.authority_revision(authority)
+            let key_text = if i > 0 && i % 11 == 10 {
+                "key-${i - 1}".clone()
+            } else {
+                "key-${i}".clone()
+            }
+            let existing = freemix.engine.authority_receipt(
+                authority,
+                freemix.command.IdempotencyKey.new(key_text.clone()),
+            )
+            match existing {
+                .Some(_) => {
+                    // Our submit path replays before mapping/deadline/apply.
+                    let after_show = freemix.engine.authority_show(authority)
+                    let after_rev = freemix.engine.authority_revision(authority)
+                    assert after_rev == before_rev
+                    assert after_show == before_show
+                }
+                .None => {
+                    let plan = command_payload_to_engine_plan(payload.clone(), before_show.clone(), i)
+                    match plan {
+                        .Err(_) => {
+                            assert freemix.engine.authority_revision(authority) == before_rev
+                            assert freemix.engine.authority_show(authority) == before_show
+                        }
+                        .Ok(ready) => {
+                            let outcome = if ready.commands.len() == 1 {
+                                let env = freemix.command.CommandEnvelope.new(
+                                    freemix.command.CommandId.new("c-${i}"),
+                                    freemix.command.IdempotencyKey.new(key_text.clone()),
+                                    ready.commands[0].clone(),
+                                )
+                                freemix.engine.apply(mut authority, env, i)
+                            } else {
+                                let tx = freemix.command.Transaction.new(ready.commands.clone())?
+                                let env = freemix.command.CommandEnvelope.new(
+                                    freemix.command.CommandId.new("c-${i}"),
+                                    freemix.command.IdempotencyKey.new(key_text.clone()),
+                                    tx,
+                                )
+                                freemix.engine.apply_batch(mut authority, env, i)?
+                            }
+                            let after_rev = freemix.engine.authority_revision(authority)
+                            let accepted = match outcome.receipt.clone() {
+                                .Accepted { .. } => true
+                                .Rejected { .. } => false
+                            }
+                            if outcome.replayed {
+                                assert after_rev == before_rev
+                            } else if accepted {
+                                assert after_rev == before_rev + 1
+                            } else {
+                                assert after_rev == before_rev
+                                assert freemix.engine.authority_show(authority) == before_show
+                                assert outcome.events.len() == 0
+                            }
+                        }
+                    }
+                }
+            }
+            let show = freemix.engine.authority_show(authority)
+            assert freemix.switcher.invariant_violations(show.switcher.clone()).len() == 0
+            assert show.history.undo.len() <= freemix.engine.MAX_EDIT_HISTORY
+            assert show.history.redo.len() <= freemix.engine.MAX_EDIT_HISTORY
+            let snapshot = snapshot_from_show(
+                show
+                freemix.engine.authority_revision(authority)
+                freemix.protocol.EngineIdentity {
+                    engine_id: "eng-1".clone()
+                    state_epoch: 2
+                    log_id: "log-1".clone()
+                },
+            )
+            assert rand_snapshot_valid(snapshot)
+        }
+    }
+}

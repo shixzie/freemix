@@ -1,0 +1,130 @@
+namespace freemix.plugin_api
+
+/// Upper bound on generation-tagged reference slots in one table.
+pub const MAX_REF_SLOTS: u64 = 64
+
+/// A generation-tagged reference to one live table slot. A reference is valid
+/// only while the slot is live and its generation still matches; releasing a
+/// slot advances its generation so stale references are rejected.
+@derive(Copy, Eq, Show)
+pub struct PluginRef {
+    pub slot: u64,
+    pub generation: u32,
+}
+
+/// One generation-tagged slot.
+@derive(Eq, Show)
+pub struct RefEntry {
+    pub generation: u32,
+    pub live: bool,
+    pub plugin: PluginId,
+}
+
+/// Why a reference operation was refused.
+@derive(Copy, Eq, Show)
+pub enum RefError { OutOfRange, StaleReference, TableFull }
+
+/// Generation-tagged slot table for plugin references.
+@derive(Eq, Show)
+pub struct PluginRefTable {
+    slots: Vec<RefEntry>,
+}
+
+pub fn PluginRefTable.new() -> PluginRefTable { PluginRefTable { slots: Vec.new() } }
+
+/// Allocates a slot, reusing the first released slot with its advanced
+/// generation or appending a new slot when below [`MAX_REF_SLOTS`].
+pub fn PluginRefTable.allocate(
+    mut table: PluginRefTable,
+    plugin: PluginId,
+) -> PluginRef fails { RefError } {
+    let i: u64 = 0
+    while i < table.slots.len() {
+        if !table.slots[i].live {
+            let generation = table.slots[i].generation
+            table.slots[i] = RefEntry {
+                generation,
+                live: true,
+                plugin: plugin.clone(),
+            }
+            return PluginRef { slot: i, generation }
+        }
+        i += 1
+    }
+    if table.slots.len() >= MAX_REF_SLOTS { fail RefError.TableFull }
+    let slot = table.slots.len()
+    table.slots.push(RefEntry { generation: 1, live: true, plugin: plugin.clone() })
+    PluginRef { slot, generation: 1 }
+}
+
+pub fn PluginRefTable.resolve(table: PluginRefTable, handle: PluginRef) -> Option<PluginId> {
+    if handle.slot >= table.slots.len() { return .None }
+    let entry = table.slots[handle.slot]
+    if !entry.live || entry.generation != handle.generation { return .None }
+    .Some(entry.plugin.clone())
+}
+
+pub fn PluginRefTable.require(
+    table: PluginRefTable,
+    handle: PluginRef,
+) -> PluginId fails { RefError } {
+    if handle.slot >= table.slots.len() { fail RefError.OutOfRange }
+    let entry = table.slots[handle.slot]
+    if !entry.live || entry.generation != handle.generation { fail RefError.StaleReference }
+    entry.plugin.clone()
+}
+
+pub fn PluginRefTable.is_live(table: PluginRefTable, handle: PluginRef) -> bool {
+    if handle.slot >= table.slots.len() { return false }
+    let entry = table.slots[handle.slot]
+    entry.live && entry.generation == handle.generation
+}
+
+/// Releases the slot behind a live reference and advances its generation.
+pub fn PluginRefTable.release(
+    mut table: PluginRefTable,
+    handle: PluginRef,
+) -> () fails { RefError } {
+    if handle.slot >= table.slots.len() { fail RefError.OutOfRange }
+    let entry = table.slots[handle.slot].clone()
+    if !entry.live || entry.generation != handle.generation {
+        fail RefError.StaleReference
+    }
+    table.slots[handle.slot] = RefEntry {
+        generation: entry.generation.wrapping_add(1),
+        live: false,
+        plugin: entry.plugin.clone(),
+    }
+}
+
+pub fn PluginRefTable.live_count(table: PluginRefTable) -> u64 {
+    let count: u64 = 0
+    for entry in table.slots {
+        if entry.live { count += 1 }
+    }
+    count
+}
+
+pub fn PluginRefTable.slot_count(table: PluginRefTable) -> u64 {
+    table.slots.len()
+}
+
+/// Releases every live slot (advancing each generation) and returns how many
+/// live slots were closed.
+pub fn PluginRefTable.release_all(mut table: PluginRefTable) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < table.slots.len() {
+        let entry = table.slots[i].clone()
+        if entry.live {
+            table.slots[i] = RefEntry {
+                generation: entry.generation.wrapping_add(1),
+                live: false,
+                plugin: entry.plugin.clone(),
+            }
+            count += 1
+        }
+        i += 1
+    }
+    count
+}

@@ -1,0 +1,353 @@
+namespace freemix.capture_node
+
+priv fn cam_format(
+    width: u64,
+    height: u64,
+    num: u64,
+    den: u64,
+    pixel: freemix.io.CapturePixelFormat,
+    scan: freemix.io.CaptureScan,
+) -> freemix.io.CaptureFormat {
+    freemix.io.CaptureFormat { width, height, rate: freemix.types.FrameRate { num, den }, pixel_format: pixel, scan }
+}
+
+priv fn cam_io_format(format: freemix.io.CaptureFormat) -> freemix.io.IoFormat {
+    io_format_for_capture(format)
+}
+
+priv fn cam_source(
+    id: u64,
+    device_id: u64,
+    stable_key: str,
+    name: str,
+    formats: Vec<freemix.io.IoFormat>,
+    permission: freemix.io.IoPermissionState,
+    with_clock: bool,
+) -> freemix.io.IoSourceDescriptor {
+    let clocks: Vec<freemix.io.IoClockCapability> = []
+    if with_clock {
+        clocks.push(simulated_clock())
+    }
+    freemix.io.IoSourceDescriptor {
+        id,
+        device_id,
+        stable_key: stable_key.clone(),
+        name: name.clone(),
+        capabilities: freemix.io.IoEndpointCapabilities {
+            formats: formats.clone(),
+            clocks,
+            memory_domains: [1u64],
+            transfer: freemix.io.IoTransferLimits.new(4u64, 1024u64 * 1024u64),
+        },
+        permission: permission.clone(),
+        driver: .Ready,
+    }
+}
+
+priv fn cam_snapshot(sources: Vec<freemix.io.IoSourceDescriptor>) -> freemix.io.IoDiscoverySnapshot {
+    freemix.io.IoDiscoverySnapshot { generation: 1u64, sources: sources.clone(), sinks: [] }
+}
+
+priv fn cam_target(width: u64, height: u64, num: u64, den: u64) -> freemix.io.CaptureTarget {
+    freemix.io.CaptureTarget { width, height, rate: freemix.types.FrameRate { num, den } }
+}
+
+priv fn cam_test_snapshot() -> freemix.io.IoDiscoverySnapshot {
+    let f0 = cam_format(1920u64, 1080u64, 30u64, 1u64, .Yuyv, .Progressive)
+    let f1 = cam_format(1280u64, 720u64, 60u64, 1u64, .Yuyv, .Progressive)
+    let f2 = cam_format(1920u64, 1080u64, 30u64, 1u64, .Nv12, .Progressive)
+    let g0 = cam_format(1280u64, 720u64, 30u64, 1u64, .Yuyv, .Progressive)
+    let source0 = cam_source(
+        1u64,
+        11u64,
+        "fake:cam0".clone(),
+        "Studio Cam".clone(),
+        [cam_io_format(f0), cam_io_format(f1), cam_io_format(f2)].to_vec(),
+        .Granted,
+        true,
+    )
+    let source1 = cam_source(
+        2u64,
+        12u64,
+        "fake:cam1".clone(),
+        "Lobby Cam".clone(),
+        [cam_io_format(g0)].to_vec(),
+        .Granted,
+        true,
+    )
+    cam_snapshot([source0, source1].to_vec())
+}
+
+test "IO formats roundtrip every capture pixel format and scan" {
+    let pixels = [freemix.io.CapturePixelFormat.Yuyv, .Nv12, .Mjpeg].to_vec()
+    let scans = [freemix.io.CaptureScan.Progressive, .InterlacedTff, .InterlacedBff].to_vec()
+    for pixel in pixels {
+        for scan in scans {
+            let format = cam_format(1280u64, 720u64, 30_000u64, 1_001u64, pixel, scan)
+            let io = io_format_for_capture(format)
+            assert io.kind == CAMERA_FORMAT_KIND
+            let back = capture_format_from_io(io)
+            assert back is .Some(_)
+            assert back.unwrap_or(format) == format
+        }
+    }
+    let wrong_kind = freemix.io.IoFormat { kind: 2u64, width: 1280u64, height: 720u64, rate_num: 30u64, rate_den: 1u64, pixel: 1u64, scan: 0u64 }
+    assert capture_format_from_io(wrong_kind) is .None
+    let bad_pixel = freemix.io.IoFormat { pixel: 99u64, ..io_format_for_capture(cam_format(1280u64, 720u64, 30u64, 1u64, .Yuyv, .Progressive)) }
+    assert capture_format_from_io(bad_pixel) is .None
+    let bad_scan = freemix.io.IoFormat { scan: 99u64, ..io_format_for_capture(cam_format(1280u64, 720u64, 30u64, 1u64, .Yuyv, .Progressive)) }
+    assert capture_format_from_io(bad_scan) is .None
+    let bad_rate = freemix.io.IoFormat { rate_num: 0u64, ..io_format_for_capture(cam_format(1280u64, 720u64, 30u64, 1u64, .Yuyv, .Progressive)) }
+    assert capture_format_from_io(bad_rate) is .None
+    let bad_dims = freemix.io.IoFormat { width: 4u64, ..io_format_for_capture(cam_format(1280u64, 720u64, 30u64, 1u64, .Yuyv, .Progressive)) }
+    assert capture_format_from_io(bad_dims) is .None
+}
+
+test "camera inventory maps discovery descriptors into fitted capture devices" {
+    let snapshot = cam_test_snapshot()
+    let inventory = camera_inventory(snapshot.clone(), "macos")
+    assert inventory.devices.len() == 2u64
+    assert inventory.backend == Option.Some("io:macos".clone())
+    assert inventory.error is .None
+    assert inventory.devices[0u64].stable_key == "fake:cam0"
+    assert inventory.devices[0u64].formats.len() == 3u64
+    assert inventory.devices[0u64].driver == "ready"
+    assert inventory.devices[1u64].name == "Lobby Cam"
+    assert inventory.devices[1u64].formats.len() == 1u64
+}
+
+test "camera report is versioned ordered and one line per source" {
+    let source = cam_source(
+        2u64,
+        1u64,
+        "macos.avfoundation.camera.v1.2".clone(),
+        "Camera\tA/日本".clone(),
+        [cam_io_format(cam_format(1920u64, 1080u64, 30u64, 1u64, .Yuyv, .Progressive))].to_vec(),
+        .Denied { remediation: .OpenSystemSettings },
+        true,
+    )
+    let snapshot = cam_snapshot([source].to_vec())
+    let report = format_camera_report(.Denied { remediation: .OpenSystemSettings }, snapshot.clone(), "macos")
+    assert report.lines().len() == 2u64
+    assert report.starts_with("FREEMIX_CAPTURE_CAMERAS\tv=2\tplatform=macos")
+    assert report.contains("\tpermission=denied\tsources=1\n")
+    assert report.contains("\tstable_key=macos.avfoundation.camera.v1.2\t")
+    assert report.contains("\tname=Camera%09A%2F%E6%97%A5%E6%9C%AC\n")
+    assert format_camera_report(freemix.io.IoPermissionState.Granted, snapshot, "linux").contains("permission=granted")
+}
+
+test "camera selector resolves by index device id name and stable key" {
+    let snapshot = cam_test_snapshot()
+    let by_index = resolve_camera(.Index { index: 0u64 }, snapshot.clone())?
+    assert by_index.index == 0u64
+    assert by_index.source.id == 1u64
+    assert by_index.device.name == "Studio Cam"
+    let by_id = resolve_camera(.DeviceId { id: 12u64 }, snapshot.clone())?
+    assert by_id.index == 1u64
+    assert by_id.source.stable_key == "fake:cam1"
+    let by_name = resolve_camera(.Name { name: "Lobby Cam".clone() }, snapshot.clone())?
+    assert by_name.source.device_id == 12u64
+    let by_key = resolve_camera(.StableKey { key: "fake:cam0".clone() }, snapshot.clone())?
+    assert by_key.source.id == 1u64
+
+    let index_err = try { let _ = resolve_camera(.Index { index: 5u64 }, snapshot.clone())?; "".clone() } catch { error => error.message }
+    assert index_err == "camera source index 5 is unavailable; discovery returned 2 sources"
+    let id_err = try { let _ = resolve_camera(.DeviceId { id: 99u64 }, snapshot.clone())?; "".clone() } catch { error => error.message }
+    assert id_err == "camera device id 99 is unavailable"
+    let name_err = try { let _ = resolve_camera(.Name { name: "Missing".clone() }, snapshot.clone())?; "".clone() } catch { error => error.message }
+    assert name_err == "camera `Missing` is unavailable"
+    let key_err = try { let _ = resolve_camera(.StableKey { key: "missing".clone() }, snapshot.clone())?; "".clone() } catch { error => error.message }
+    assert key_err == "camera stable key `missing` is unavailable"
+
+    let empty = cam_snapshot(Vec.new<freemix.io.IoSourceDescriptor>())
+    assert try { let _ = resolve_camera(.Index { index: 0u64 }, empty)?; false } catch { error => error.message.contains("discovery returned 0 sources") }
+}
+
+test "multi-camera assignment negotiates formats and rejects duplicates" {
+    let snapshot = cam_test_snapshot()
+    let selectors = [
+        CameraSelector.Index { index: 0u64 },
+        CameraSelector.Name { name: "Lobby Cam".clone() },
+    ].to_vec()
+    let assignments = assign_cameras(snapshot.clone(), selectors, .None, cam_target(1920u64, 1080u64, 30u64, 1u64))?
+    assert assignments.len() == 2u64
+    assert assignments[0u64].slot == 0u64
+    assert assignments[1u64].slot == 1u64
+    assert assignments[0u64].source_id == 1u64
+    assert assignments[1u64].source_id == 2u64
+    assert assignments[0u64].format.width == 1920u64
+    assert assignments[0u64].format.pixel_format == .Yuyv
+    assert assignments[1u64].format.width == 1280u64
+    assert assignments[0u64].open_options.queue_capacity == 4u64
+    assert assignments[0u64].open_options.clock_domain == 1u64
+    assert assignments[0u64].open_options.signal_loss == .Stop
+
+    let requested = cam_format(1280u64, 720u64, 60u64, 1u64, .Yuyv, .Progressive)
+    let exact = assign_camera(0u64, .Index { index: 0u64 }, snapshot.clone(), .Some(requested), cam_target(1920u64, 1080u64, 30u64, 1u64))?
+    assert exact.format == requested
+    assert exact.requested_format is .Some(_)
+
+    let studio_no_alt = cam_snapshot([cam_source(
+        1u64,
+        11u64,
+        "fake:cam0".clone(),
+        "Studio Cam".clone(),
+        [cam_io_format(cam_format(1920u64, 1080u64, 30u64, 1u64, .Yuyv, .Progressive))].to_vec(),
+        .Granted,
+        true,
+    )].to_vec())
+    let off_target = assign_camera(0u64, .Index { index: 0u64 }, studio_no_alt.clone(), .None, cam_target(3840u64, 2160u64, 60u64, 1u64))?
+    assert off_target.format.width == 1920u64
+
+    let duplicate = try { let _ = assign_cameras(snapshot.clone(), [CameraSelector.Index { index: 0u64 }, CameraSelector.DeviceId { id: 11u64 }].to_vec(), .None, cam_target(1920u64, 1080u64, 30u64, 1u64))?; "".clone() } catch { error => error.message }
+    assert duplicate == "camera source 1 is assigned more than once"
+
+    let no_formats = cam_snapshot([cam_source(
+        1u64,
+        11u64,
+        "fake:cam0".clone(),
+        "Empty Cam".clone(),
+        Vec.new<freemix.io.IoFormat>(),
+        .Granted,
+        true,
+    )].to_vec())
+    let nod_fmt = try { let _ = assign_camera(0u64, .Index { index: 0u64 }, no_formats, .None, cam_target(1920u64, 1080u64, 30u64, 1u64))?; "".clone() } catch { error => error.message }
+    assert nod_fmt.contains("offers no usable format")
+
+    let no_clock = cam_snapshot([cam_source(
+        1u64,
+        11u64,
+        "fake:cam0".clone(),
+        "No Clock".clone(),
+        [cam_io_format(cam_format(1280u64, 720u64, 30u64, 1u64, .Yuyv, .Progressive))].to_vec(),
+        .Granted,
+        false,
+    )].to_vec())
+    let clock_error = try { let _ = assign_camera(0u64, .Index { index: 0u64 }, no_clock, .None, cam_target(1280u64, 720u64, 30u64, 1u64))?; "".clone() } catch { error => error.message }
+    assert clock_error == "camera has no advertised clock"
+
+    let empty_selectors = assign_cameras(snapshot, Vec.new<CameraSelector>(), .None, cam_target(1920u64, 1080u64, 30u64, 1u64))?
+    assert empty_selectors.len() == 0u64
+}
+
+test "camera smoke plan validates bounds permission index format and clock" {
+    let snapshot = cam_test_snapshot()
+    let good = CameraSmokeConfig { source_index: 0u64, format_index: 1u64, frames: 2u64, timeout_ms: 1_500u64, helper: .None }
+    let plan = plan_camera_smoke(good.clone(), snapshot.clone())?
+    assert plan.source_index == 0u64
+    assert plan.source_id == 1u64
+    assert plan.device_id == 11u64
+    assert plan.source_name == "Studio Cam"
+    assert plan.format_index == 1u64
+    assert plan.format.width == 1280u64
+    assert plan.format.rate.num == 60u64
+    assert plan.open_options.queue_capacity == 4u64
+
+    let frames_low = try { let _ = plan_camera_smoke(CameraSmokeConfig { frames: 0u64, ..good.clone() }, snapshot.clone())?; "".clone() } catch { error => error.message }
+    assert frames_low == "camera frame count 0 must be between 1 and 300"
+    let frames_high = try { let _ = plan_camera_smoke(CameraSmokeConfig { frames: 301u64, ..good.clone() }, snapshot.clone())?; "".clone() } catch { error => error.message }
+    assert frames_high == "camera frame count 301 must be between 1 and 300"
+    let timeout_low = try { let _ = plan_camera_smoke(CameraSmokeConfig { timeout_ms: 999u64, ..good.clone() }, snapshot.clone())?; "".clone() } catch { error => error.message }
+    assert timeout_low == "camera acquisition timeout 999 must be between 1000 and 60000 ms"
+    let missing_source = try { let _ = plan_camera_smoke(CameraSmokeConfig { source_index: 5u64, ..good.clone() }, snapshot.clone())?; "".clone() } catch { error => error.message }
+    assert missing_source == "camera source index 5 is unavailable; discovery returned 2 sources"
+    let missing_format = try { let _ = plan_camera_smoke(CameraSmokeConfig { format_index: 9u64, ..good.clone() }, snapshot.clone())?; "".clone() } catch { error => error.message }
+    assert missing_format == "camera format index 9 is unavailable for source 1; discovery returned 3 formats"
+    let denied_snapshot = cam_snapshot([cam_source(
+        1u64,
+        11u64,
+        "fake:cam0".clone(),
+        "Denied Cam".clone(),
+        [cam_io_format(cam_format(1280u64, 720u64, 30u64, 1u64, .Yuyv, .Progressive))].to_vec(),
+        .Denied { remediation: .OpenSystemSettings },
+        true,
+    )].to_vec())
+    let denied = try { let _ = plan_camera_smoke(good.clone(), denied_snapshot)?; "".clone() } catch { error => error.message }
+    assert denied.contains("camera permission is not granted")
+}
+
+test "camera smoke report formats fields and escapes the camera name" {
+    let snapshot = cam_test_snapshot()
+    let plan = plan_camera_smoke(CameraSmokeConfig { source_index: 0u64, format_index: 0u64, frames: 2u64, timeout_ms: 2_000u64, helper: .None }, snapshot)?
+    let metrics = CameraSmokeMetrics {
+        requested_frames: 2u64,
+        received_frames: 2u64,
+        acquisition_elapsed_ms: 33u64,
+        first_sequence: 0u64,
+        last_sequence: 1u64,
+        first_pts_ns: 0i64,
+        last_pts_ns: 33_333_333i64,
+        native_dropped: 1u64,
+        queue_dropped: 0u64,
+        queue_peak: 3u64,
+    }
+    let report = format_camera_smoke_report(plan, "macos", metrics)
+    assert report.starts_with("FREEMIX_CAPTURE_CAMERA_SMOKE\tv=1\tclassification=diagnostic-not-certification\tplatform=macos\tsource_index=0\tsource_id=1\tformat_index=0\trequested_frames=2\treceived_frames=2\t")
+    assert report.contains("\tfirst_sequence=0\tlast_sequence=1\tfirst_pts_ns=0\tlast_pts_ns=33333333\t")
+    assert report.contains("\tnative_dropped=1\tqueue_dropped=0\tqueue_peak=3\t")
+    assert report.contains("\tname=Studio Cam")
+}
+
+test "camera service diagnostics and smoke frames consume injected frames" {
+    provide { freemix.io.IoRig } {
+        let format = cam_format(1280u64, 720u64, 30u64, 1u64, .Yuyv, .Progressive)
+        let source = cam_source(
+            1u64,
+            11u64,
+            "fake:cam0".clone(),
+            "Fake Cam".clone(),
+            [cam_io_format(format)].to_vec(),
+            .Granted,
+            true,
+        )
+        freemix.io.IoCapture.register_source(source)
+        let config = CameraConfig { request_permission: false, helper: .None }
+        let report = camera_diagnostics(config, "macos")?
+        assert report.contains("FREEMIX_CAPTURE_CAMERAS\tv=2")
+        assert report.contains("sources=1")
+        assert report.contains("stable_key=fake%3Acam0")
+
+        let snapshot = freemix.io.IoCapture.discover()?
+        let plan = plan_camera_smoke(CameraSmokeConfig { source_index: 0u64, format_index: 0u64, frames: 2u64, timeout_ms: 1_000u64, helper: .None }, snapshot.clone())?
+        let handle = freemix.io.IoCapture.open_source(plan.source_id, snapshot.generation, plan.open_options.clone())?
+        freemix.io.IoCapture.start(handle)?
+        freemix.io.IoCapture.inject(handle, freemix.io.fake_media(0u64, 0i64, [1u8, 2u8].to_vec()))?
+        freemix.io.IoCapture.inject(handle, freemix.io.fake_media(1u64, 33_333_333i64, [3u8, 4u8].to_vec()))?
+        let metrics = camera_smoke_frames(plan.clone(), handle, 8u64)?
+        assert metrics.requested_frames == 2u64
+        assert metrics.received_frames == 2u64
+        assert metrics.first_sequence == 0u64 && metrics.last_sequence == 1u64
+        assert metrics.first_pts_ns == 0i64 && metrics.last_pts_ns == 33_333_333i64
+        assert metrics.acquisition_elapsed_ms == 33u64
+        let smoke_report = format_camera_smoke_report(plan, "macos", metrics)
+        assert smoke_report.contains("\trequested_frames=2\treceived_frames=2\t")
+        freemix.io.IoCapture.stop(handle)?
+        freemix.io.IoCapture.close(handle)?
+        assert freemix.io.IoCapture.lifecycle(handle) == .Closed
+    }
+}
+
+test "camera smoke times out cleanly without frames" {
+    provide { freemix.io.IoRig } {
+        let format = cam_format(1280u64, 720u64, 30u64, 1u64, .Yuyv, .Progressive)
+        let source = cam_source(
+            1u64,
+            11u64,
+            "fake:cam0".clone(),
+            "Fake Cam".clone(),
+            [cam_io_format(format)].to_vec(),
+            .Granted,
+            true,
+        )
+        freemix.io.IoCapture.register_source(source)
+        let config = CameraSmokeConfig { source_index: 0u64, format_index: 0u64, frames: 1u64, timeout_ms: 1_000u64, helper: .None }
+        let error = try {
+            let _ = camera_smoke(config, "macos", 2u64)?
+            "unexpected success".clone()
+        } catch {
+            error => error.message.clone()
+        }
+        assert error.contains("camera acquisition timed out after 1000 ms with 0/1 frames")
+        assert !error.contains("cleanup failed")
+    }
+}

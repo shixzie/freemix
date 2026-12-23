@@ -1,0 +1,655 @@
+namespace freemix.ui
+
+priv fn t_title_field(id: u64, name: str, field_type: freemix.titles.FieldType, value: freemix.titles.FieldValue, revision: u64) -> TitleLiveField {
+    TitleLiveField { id, name: name.clone(), field_type, value: value.clone(), revision }
+}
+
+priv fn t_title_snapshot(revision: u64, headline: str, headline_rev: u64, other: str) -> TitleSnapshot {
+    let fields: Vec<TitleLiveField> = [
+        t_title_field(1, "Headline", .Text, freemix.titles.FieldValue.Text(headline.clone()), headline_rev),
+        t_title_field(2, "Score", .Number, freemix.titles.FieldValue.Number(3), revision),
+        t_title_field(3, "Color", .Color, freemix.titles.FieldValue.Color(freemix.titles.COLOR_WHITE), revision),
+        t_title_field(4, "Logo", .Image, freemix.titles.FieldValue.Image("asset://logo.png"), revision),
+    ]
+    let _ = other;
+    TitleSnapshot {
+        title: input_from_u64(11),
+        revision,
+        name: "Lower Third",
+        on_air: false,
+        fields,
+        layout: TitleLayout.default(),
+    }
+}
+
+priv fn t_title_state() -> TitleDraftState {
+    TitleDraftState.new(t_title_snapshot(3, "Hello", 1, "match"))
+}
+
+test "title draft: edit, dirty tracking, equal-to-base clears and invalid drafts" {
+    let state = t_title_state()
+    assert !title_draft_dirty(state.clone())
+    assert !title_draft_stale(state.clone())
+    let edited = match title_draft_set_input(state.clone(), 1, "World") {
+        .Ok(s) => s,
+        .Err(_) => state.clone(),
+    }
+    assert title_draft_dirty(edited.clone())
+    assert edited.generation == 1
+    assert !title_draft_invalid(edited.clone())
+    let edited_back = match title_draft_set_input(edited, 1, "Hello") {
+        .Ok(s) => s,
+        .Err(_) => state.clone(),
+    }
+    assert !title_draft_dirty(edited_back.clone())
+    let bad_number = match title_draft_set_input(edited_back.clone(), 2, "two") {
+        .Ok(s) => s,
+        .Err(_) => edited_back.clone(),
+    }
+    assert title_draft_invalid(bad_number.clone())
+    let discarded = title_draft_discard_field(bad_number, 2)
+    assert !title_draft_invalid(discarded.clone())
+    assert !title_draft_dirty(discarded)
+    let bad_color = match title_draft_set_input(state.clone(), 3, "#zzzzzz") {
+        .Ok(s) => s,
+        .Err(_) => state.clone(),
+    }
+    assert title_draft_invalid(bad_color.clone())
+    let good_color = match title_draft_set_input(bad_color, 3, "#ff8844") {
+        .Ok(s) => s,
+        .Err(_) => state.clone(),
+    }
+    assert !title_draft_invalid(good_color.clone())
+    let preview = title_draft_preview_fields(good_color)
+    let color_field = preview[2].clone()
+    assert format_title_field_value(color_field.value) == "#FF8844"
+    let typed_mismatch = match title_draft_set_value(state.clone(), 2, freemix.titles.FieldValue.Text("oops")) {
+        .Ok(s) => s,
+        .Err(_) => state.clone(),
+    }
+    assert title_draft_invalid(typed_mismatch)
+}
+
+test "title draft: unrelated server change catches up, field change conflicts" {
+    let state = t_title_state()
+    let edited = match title_draft_set_input(state.clone(), 1, "Mine") {
+        .Ok(s) => s,
+        .Err(_) => state.clone(),
+    }
+    // Unrelated fields changed at revision 6; headline field revision stays 1.
+    let other = t_title_snapshot(6, "Hello", 1, "updated")
+    let fields = other.fields.clone()
+    fields[1] = t_title_field(2, "Score", .Number, freemix.titles.FieldValue.Number(7), 6)
+    other.fields = fields
+    let observed = title_draft_observe(edited, other.clone())
+    assert observed.base.revision == 6
+    assert !title_draft_stale(observed.clone())
+    assert title_draft_dirty(observed.clone())
+    // Now another editor edits the drafted headline field at revision 8.
+    let concurrent = t_title_snapshot(8, "Server", 8, "updated")
+    let fields2 = concurrent.fields.clone()
+    fields2[1] = t_title_field(2, "Score", .Number, freemix.titles.FieldValue.Number(7), 6)
+    concurrent.fields = fields2
+    let conflicted = title_draft_observe(observed, concurrent)
+    assert title_draft_stale(conflicted.clone())
+    assert title_draft_has_conflict(conflicted.clone())
+    let conflicts = title_draft_conflict_fields(conflicted.clone())
+    assert conflicts.len() == 1
+    assert conflicts[0].field == 1
+    assert conflicts[0].base == .Some(freemix.titles.FieldValue.Text("Hello"))
+    assert conflicts[0].theirs == .Some(freemix.titles.FieldValue.Text("Server"))
+    let kept = match title_draft_resolve_conflict(conflicted.clone(), .KeepMine) {
+        .Ok(s) => s,
+        .Err(_) => conflicted.clone(),
+    }
+    assert !title_draft_stale(kept.clone())
+    assert title_draft_dirty(kept.clone())
+    assert kept.base.revision == 8
+    let reloaded = match title_draft_resolve_conflict(conflicted, .ReloadTheirs) {
+        .Ok(s) => s,
+        .Err(_) => state.clone(),
+    }
+    assert !title_draft_dirty(reloaded.clone())
+    assert reloaded.drafts.len() == 0
+}
+
+test "title draft: expected-revision CAS request, pending guard and applied reply" {
+    let state = t_title_state()
+    let clean_request = title_draft_request_update(state.clone(), .UpdateFields)
+    assert clean_request is .Err(.NothingToSubmit)
+    let edited = match title_draft_set_input(state.clone(), 1, "World") {
+        .Ok(s) => s,
+        .Err(_) => state.clone(),
+    }
+    let (pending, command) = match title_draft_request_update(edited.clone(), .UpdateFields) {
+        .Ok(pair) => pair,
+        .Err(_) => (edited.clone(), TitleDraftCommand {
+            request_id: 0,
+            title: input_from_u64(11),
+            operation: .UpdateFields,
+            expected_revision: 0,
+            fields: [],
+            layout: .None,
+        }),
+    }
+    assert command.expected_revision == 3
+    assert command.request_id == 1
+    assert command.fields.len() == 1
+    assert pending.pending is .Some(_)
+    assert title_draft_request_update(pending.clone(), .UpdateFields) is .Err(.Pending)
+    assert title_draft_keep_mine(pending.clone()) is .Err(.Pending)
+    let snapshot = t_title_snapshot(4, "World", 4, "match")
+    let fields = snapshot.fields.clone()
+    fields[1] = t_title_field(2, "Score", .Number, freemix.titles.FieldValue.Number(3), 3)
+    fields[2] = t_title_field(3, "Color", .Color, freemix.titles.FieldValue.Color(freemix.titles.COLOR_WHITE), 3)
+    fields[3] = t_title_field(4, "Logo", .Image, freemix.titles.FieldValue.Image("asset://logo.png"), 3)
+    snapshot.fields = fields
+    let (applied, outcome) = match title_draft_apply_reply(pending, .Applied { snapshot }) {
+        .Ok(pair) => pair,
+        .Err(_) => (state.clone(), TitleReplyOutcome.Rejected),
+    }
+    assert outcome is .Applied
+    assert applied.pending is .None
+    assert applied.base.revision == 4
+    assert !title_draft_dirty(applied.clone())
+    assert applied.drafts.len() == 0
+}
+
+test "title draft: edited-after drafts stay, conflict and rejection keep drafts with notice" {
+    let state = t_title_state()
+    let edited = match title_draft_set_input(state.clone(), 1, "First") {
+        .Ok(s) => s,
+        .Err(_) => state.clone(),
+    }
+    let (pending, _) = match title_draft_request_update(edited, .UpdateFields) {
+        .Ok(pair) => pair,
+        .Err(_) => (state.clone(), t_zero_command()),
+    }
+    // Operator edits same field again while command is pending.
+    let edited_again = match title_draft_set_input(pending, 1, "Second") {
+        .Ok(s) => s,
+        .Err(_) => pending.clone(),
+    }
+    let snapshot = t_title_snapshot(4, "First", 4, "match")
+    let fields = snapshot.fields.clone()
+    fields[1] = t_title_field(2, "Score", .Number, freemix.titles.FieldValue.Number(3), 3)
+    fields[2] = t_title_field(3, "Color", .Color, freemix.titles.FieldValue.Color(freemix.titles.COLOR_WHITE), 3)
+    fields[3] = t_title_field(4, "Logo", .Image, freemix.titles.FieldValue.Image("asset://logo.png"), 3)
+    snapshot.fields = fields
+    let (applied, _) = match title_draft_apply_reply(edited_again.clone(), .Applied { snapshot }) {
+        .Ok(pair) => pair,
+        .Err(_) => (state.clone(), TitleReplyOutcome.Applied),
+    }
+    assert title_draft_dirty(applied.clone())
+    assert applied.drafts.len() == 1
+    // Conflict reply keeps drafts and marks conflict notice.
+    let (pending2, _) = match title_draft_request_update(applied.clone(), .UpdateFields) {
+        .Ok(pair) => pair,
+        .Err(_) => (applied.clone(), t_zero_command()),
+    };
+    let conflicted = match title_draft_apply_reply(pending2, .Conflict { current: t_title_snapshot(5, "Theirs", 5, "match") }) {
+        .Ok(pair) => pair.0,
+        .Err(_) => applied.clone(),
+    }
+    assert conflicted.notice == .Some(.Conflict)
+    assert title_draft_dirty(conflicted.clone())
+    assert title_draft_stale(conflicted.clone())
+    // Rejection keeps drafts and records a rejected notice.
+    let kept = match title_draft_keep_mine(conflicted.clone()) {
+        .Ok(s) => s,
+        .Err(_) => conflicted.clone(),
+    }
+    let (pending3, _) = match title_draft_request_update(kept, .UpdateFields) {
+        .Ok(pair) => pair,
+        .Err(_) => (conflicted.clone(), t_zero_command()),
+    }
+    let rejected = match title_draft_apply_reply(pending3, .Rejected { current: .None, type_mismatch_field: .None }) {
+        .Ok(pair) => pair.0,
+        .Err(_) => conflicted.clone(),
+    }
+    assert rejected.notice == .Some(.Rejected)
+    assert rejected.pending is .None
+}
+
+priv fn t_zero_command() -> TitleDraftCommand {
+    TitleDraftCommand {
+        request_id: 0,
+        title: input_from_u64(11),
+        operation: .UpdateFields,
+        expected_revision: 0,
+        fields: [],
+        layout: .None,
+    }
+}
+
+test "title draft: layout bounds, dirty flag and layout CAS field" {
+    let state = t_title_state()
+    let layout = TitleLayout.default()
+    layout.x = 120
+    layout.y = -40
+    layout.width = 640
+    layout.height = 360
+    layout.color = freemix.titles.COLOR_WHITE
+    let edited = match title_draft_set_layout(state.clone(), layout) {
+        .Ok(s) => s,
+        .Err(_) => state.clone(),
+    }
+    assert title_draft_dirty(edited.clone())
+    let bad = TitleLayout { width: 0, ..layout }
+    assert title_draft_set_layout(edited.clone(), bad) is .Err(.InvalidLayout)
+    let (pending, command) = match title_draft_request_update(edited, .UpdateFields) {
+        .Ok(pair) => pair,
+        .Err(_) => (state.clone(), t_zero_command()),
+    }
+    assert command.layout is .Some(_)
+    assert pending.pending is .Some(_)
+    let take_channel = match title_draft_set_take_channel(state.clone(), 3) {
+        .Ok(s) => s,
+        .Err(_) => state.clone(),
+    }
+    assert take_channel.take_channel == 3
+    assert title_draft_set_take_channel(state, 0) is .Err(.InvalidTakeChannel)
+    assert title_draft_set_take_channel(state, 9) is .Err(.InvalidTakeChannel)
+}
+
+test "title workflow: observe, select and dispatch reply by request id" {
+    let workflow = TitleWorkflow.new()
+    let workflow = title_workflow_observe(workflow, t_title_snapshot(3, "Hello", 1, "match"))
+    assert workflow.drafts.len() == 1
+    let workflow = match title_workflow_select(workflow, input_from_u64(11)) {
+        .Some(w) => w,
+        .None => TitleWorkflow.new(),
+    }
+    let selected = match title_workflow_selected(workflow.clone()) {
+        .Some(s) => s,
+        .None => t_title_state(),
+    }
+    let edited = match title_draft_set_input(selected, 1, "Workflow") {
+        .Ok(s) => s,
+        .Err(_) => t_title_state(),
+    };
+    // Apply direct edit into workflow list then request.
+    let drafts = workflow.drafts.clone()
+    drafts[0] = edited
+    let workflow = TitleWorkflow { drafts, ..workflow }
+    let (pending, command) = match title_draft_request_update(workflow.drafts[0].clone(), .Save) {
+        .Ok(pair) => pair,
+        .Err(_) => (workflow.drafts[0].clone(), t_zero_command()),
+    }
+    let drafts2 = workflow.drafts.clone()
+    drafts2[0] = pending
+    let workflow = TitleWorkflow { drafts: drafts2, ..workflow }
+    let snapshot = t_title_snapshot(4, "Workflow", 4, "match")
+    let (updated, outcome) = match title_workflow_apply_reply(workflow, command.request_id, .Applied { snapshot }) {
+        .Ok(pair) => pair,
+        .Err(_) => (workflow.clone(), TitleReplyOutcome.Rejected),
+    }
+    assert outcome is .Applied
+    assert !title_draft_dirty(updated.drafts[0].clone())
+    assert title_workflow_select(TitleWorkflow.new(), input_from_u64(99)) is .None
+}
+
+test "title template editor bridge applies, undoes and redoes atomic edits" {
+    let template = freemix.titles.TitleTemplate.new(
+        freemix.titles.TemplateId.new(1),
+        "Demo",
+        1_920,
+        1_080,
+        freemix.titles.COLOR_BLACK,
+    )
+    let view = title_template_create(template)?
+    assert view.revision == 0
+    assert !view.can_undo
+    let edited = title_template_apply(view, freemix.titles.TitleEdit.SetCanvas { width: 1_280, height: 720 })?
+    assert edited.revision == 1
+    assert edited.editor.document.width == 1_280
+    assert edited.can_undo
+    let undone = title_template_undo(edited)?
+    assert undone.editor.document.width == 1_920
+    assert undone.can_redo
+    let redone = title_template_redo(undone)?
+    assert redone.editor.document.width == 1_280
+}
+
+test "replay speeds, jog acceleration and shuttle mapping" {
+    assert REPLAY_SPEED_PERMILLE == [250, 500, 750, 1_000]
+    assert replay_speed_permille(.Quarter) == 250
+    assert replay_speed_permille(.Full) == 1_000
+    assert replay_speed_from_permille(500) == .Some(.Half)
+    assert replay_speed_from_permille(600) is .None
+    assert replay_speed_label(750) == "75%"
+    assert cycle_replay_speed(.Full, true) is .Quarter
+    assert cycle_replay_speed(.Quarter, false) is .Full
+    assert replay_deck_toggle(.A) is .B
+    let jog = JogAcceleration.new()
+    let (jog, frames) = jog_acceleration_step(jog, .Forward, 1_000)
+    assert frames == 1
+    let (jog, frames) = jog_acceleration_step(jog, .Forward, 1_100)
+    assert frames == 2
+    let (jog, frames) = jog_acceleration_step(jog, .Forward, 1_200)
+    assert frames == 4
+    let (jog, frames) = jog_acceleration_step(jog, .Forward, 1_350)
+    assert frames == 8
+    let (jog, frames) = jog_acceleration_step(jog, .Back, 1_400)
+    assert frames == 1
+    let (jog, frames) = jog_acceleration_step(jog, .Back, 3_000)
+    assert frames == 1
+    let (jog, frames) = jog_acceleration_step(jog, .Back, 3_100)
+    assert frames == 2
+    let acc = jog
+    let i: u64 = 0
+    while i < 10 {
+        let pair = jog_acceleration_step(acc, .Back, 3_200 + i * 100)
+        acc = pair.0
+        if pair.1 > JOG_MAX_FRAMES {
+            assert false
+        }
+        i += 1
+    }
+    assert acc.frames == JOG_MAX_FRAMES
+    assert shuttle_rate_milli(0) == 0
+    assert shuttle_rate_milli(40) == 0
+    assert shuttle_rate_milli(-40) == 0
+    assert shuttle_rate_milli(1_000) == SHUTTLE_MAX_RATE_MILLI
+    assert shuttle_rate_milli(-1_000) == -SHUTTLE_MAX_RATE_MILLI
+    assert shuttle_rate_milli(500) == 8_000
+    assert shuttle_rate_milli(9_000) == SHUTTLE_MAX_RATE_MILLI
+    assert shuttle_slider_permille(8_000) == 500
+    assert shuttle_slider_permille(0) == 0
+    assert jog_frame_delta(4, .Back) == -4
+}
+
+test "replay marks require in < out inside coverage and a valid event name" {
+    let state = ReplayMarkState.new()
+    let coverage = ReplayCoverage { first_frame: 100, last_frame: 500 }
+    let state = state.observe(.Some(250), .Some(coverage))
+    let unnamed = replay_mark_in(state.clone(), 120)
+    let unnamed = replay_mark_out(unnamed, 300)
+    assert replay_marks_valid(unnamed.clone())
+    assert !replay_can_create_event(unnamed.clone())
+    let named = ReplayMarkState { event_name: "Goal".clone(), ..unnamed }
+    assert replay_can_create_event(named.clone())
+    match replay_capture_marks_operation(named) {
+        .Some(.CaptureMarks { name }) => assert name == .Some("Goal"),
+        _ => assert false,
+    }
+    let inverted = replay_mark_out(replay_mark_in(state.clone(), 400), 300)
+    assert !replay_marks_valid(inverted)
+    let out_of_coverage = replay_mark_in(state.clone(), 50)
+    let out_of_coverage = replay_mark_out(out_of_coverage, 300)
+    assert !replay_marks_valid(out_of_coverage)
+    let end_out = replay_mark_out(replay_mark_in(state.clone(), 120), 501)
+    assert !replay_marks_valid(end_out)
+    let rewritten = replay_mark_out(replay_mark_in(state.clone(), 200), 150)
+    let cleared_out = replay_mark_in(rewritten, 180)
+    assert cleared_out.mark_out is .None
+    assert replay_event_name_valid("Goal")
+    assert !replay_event_name_valid("   ")
+    assert !replay_event_name_valid("line\nbreak")
+    assert !replay_can_create_event(replay_clear_marks(ReplayMarkState { event_name: "Goal".clone(), ..named.clone() }))
+    assert !replay_marks_valid(state)
+}
+
+test "reels: new from event, clip edits, rename, music and export planning" {
+    let event1 = ReplayEventBrief {
+        id: 1,
+        name: "Event 1".clone(),
+        in_frame: 100,
+        out_frame: 200,
+        angles: [input_from_u64(1)],
+        complete: true,
+    }
+    let events_reels: Vec<freemix.protocol.ReelStatus> = []
+    let (reel, operation) = match reel_new_from_event(events_reels, event1.clone()) {
+        .Some(pair) => pair,
+        .None => return
+    }
+    assert reel.id == 1
+    assert reel.spec.name == "Reel 1"
+    assert reel.spec.clips.len() == 1
+    assert reel.spec.clips[0].speed_percent == 100
+    assert operation is .Set { .. }
+    let event2 = ReplayEventBrief {
+        id: 2,
+        name: "Event 2".clone(),
+        in_frame: 300,
+        out_frame: 400,
+        angles: [input_from_u64(2)],
+        complete: true,
+    }
+    let with_clip = match reel_add_event_clip(reel.clone(), event2.clone()) {
+        .Some(.Set { spec }) => spec,
+        _ => reel.spec.clone(),
+    }
+    assert with_clip.clips.len() == 2
+    let two = freemix.protocol.ReelStatus {
+        spec: with_clip.clone(),
+        ..reel.clone()
+    }
+    let renamed = match reel_rename(two.clone(), "Highlights") {
+        .Some(.Set { spec }) => spec,
+        _ => two.spec.clone(),
+    }
+    assert renamed.name == "Highlights"
+    let named_two = freemix.protocol.ReelStatus { spec: renamed.clone(), ..two.clone() }
+    assert reel_rename(named_two, "Highlights") is .None
+    assert reel_rename(two.clone(), "  ") is .None
+    let removed = match reel_remove_clip(two.clone(), 1) {
+        .Some(.Set { spec }) => spec,
+        _ => two.spec.clone(),
+    }
+    assert removed.clips.len() == 1
+    let first_only = freemix.protocol.ReelStatus { spec: removed, ..two.clone() }
+    assert reel_remove_clip(first_only.clone(), 0) is .None
+    let moved = match reel_move_clip(two.clone(), 1, true) {
+        .Some(.Set { spec }) => spec,
+        _ => two.spec.clone(),
+    }
+    assert moved.clips[0].event == 2
+    assert moved.clips[0].dissolve_frames == 0
+    assert reel_move_clip(two.clone(), 0, true) is .None
+    assert reel_move_clip(two.clone(), 1, false) is .None
+    let music = reel_music_with_path(two.clone(), "/srv/music/bed.mp3")
+    assert music.level_percent == REEL_MUSIC_DEFAULT_LEVEL
+    assert music.duck_percent == REEL_MUSIC_DEFAULT_DUCK
+    let music_op = reel_set_music(two.clone(), .Some(music.clone()))
+    assert music_op is .Some(.Set { .. })
+    assert reel_set_music(two.clone(), .None) is .None
+    assert reel_export(two.clone(), 1, "/srv/exports/reel.mp4") is .Some(.Export { .. })
+    assert reel_export(two.clone(), 0, "/srv/exports/reel.mp4") is .None
+    assert reel_export(two.clone(), 1, "relative.mp4") is .None
+    let exports: Vec<freemix.protocol.ReelExportStatus> = []
+    assert next_export_job(exports) == .Some(1)
+    // An event with no recorded angle cannot seed a reel.
+    let empty_angles = ReplayEventBrief { angles: [], ..event1 }
+    assert reel_new_from_event([], empty_angles) is .None
+}
+
+test "media transport: drag previews position and emits a seek only on release" {
+    let panel = MediaTransportPanel.new()
+    assert media_speed_label(2_500) == "0.25×"
+    assert media_speed_label(10_000) == "1×"
+    assert media_speed_label(40_000) == "4×"
+    assert media_speed_label(10_500) == "1.05×"
+    assert media_speed_valid(10_000) && !media_speed_valid(10) && !media_speed_valid(50_000)
+    assert media_speed_next(10_000, true) == 12_500
+    assert media_speed_next(10_000, false) == 7_500
+    assert media_state_chip(.Playing) == ("PLAYING", .OnAir)
+    assert media_state_chip(.Stopped) == ("STOPPED", .Idle)
+    let panel = panel.observe(.Playing, 10_000, 100_000)
+    let dragging = panel.begin_seek_drag()
+    assert dragging.dragging
+    let mid = dragging.drag_to_permille(250)
+    assert mid.display_position_ms() == 25_000
+    let mid2 = mid.drag_to_permille(500)
+    assert mid2.display_position_ms() == 50_000
+    assert mid2.position_ms == 10_000
+    let same = dragging.drag_to_permille(100)
+    assert same.display_position_ms() == 10_000
+    let (_, no_seek) = same.release_seek_drag()
+    assert no_seek is .None
+    let (released, seek) = mid2.release_seek_drag()
+    assert released.dragging == false
+    assert released.position_ms == 50_000
+    match seek {
+        .Some(intent) => assert intent.position_ms == 50_000,
+        .None => assert false,
+    }
+    let cancelled = mid.cancel_seek_drag()
+    assert !cancelled.dragging
+    assert cancelled.position_ms == 10_000
+    assert panel.set_speed(12_500) is .Some(_)
+    assert panel.set_speed(123) is .None
+}
+
+test "playlist rows, loop cycling, roles, countdowns and intents" {
+    assert playlist_loop_cycle(.Off) is .All
+    assert playlist_loop_cycle(.All) is .One
+    assert playlist_loop_cycle(.One) is .Off
+    assert playlist_loop_label(.All) == "All"
+    let panel = PlaylistPanelState {
+        phase: .Playing,
+        on_air: .Some(1),
+        started_frame: 100,
+        rows: [
+            PlaylistRow.new(1, "One".clone(), 50),
+            PlaylistRow.new(2, "Two".clone(), 70),
+            PlaylistRow.new(3, "Three".clone(), 90),
+        ],
+        ..PlaylistPanelState.new()
+    }
+    assert playlist_next_entry(panel.clone()) == .Some(2)
+    let all_loop = PlaylistPanelState { loop_mode: .All, ..panel.clone() }
+    assert playlist_next_entry(all_loop) == .Some(2)
+    let last_panel = PlaylistPanelState {
+        on_air: .Some(3),
+        rows: panel.rows.clone(),
+        loop_mode: .All,
+        phase: .Playing,
+        ..PlaylistPanelState.new()
+    }
+    assert playlist_next_entry(last_panel) == .Some(1)
+    let one_loop = PlaylistPanelState { loop_mode: .One, ..panel.clone() }
+    assert playlist_next_entry(one_loop) == .Some(1)
+    let off_end = PlaylistPanelState {
+        on_air: .Some(3),
+        rows: panel.rows.clone(),
+        loop_mode: .Off,
+        phase: .Playing,
+        ..PlaylistPanelState.new()
+    }
+    assert playlist_next_entry(off_end) is .None
+    assert playlist_row_role(panel.clone(), 1) is .OnAir
+    assert playlist_row_role(panel.clone(), 2) is .Next
+    assert playlist_row_role(panel.clone(), 3) is .Idle
+    let refreshed = playlist_refresh_statuses(panel.clone())
+    assert refreshed.rows[0].status is .Playing
+    assert refreshed.rows[1].status is .Queued
+    assert refreshed.rows[2].status is .Ready
+    let paused = playlist_refresh_statuses(PlaylistPanelState {
+        phase: .Paused,
+        paused_elapsed_frames: 20,
+        ..panel.clone()
+    })
+    assert paused.rows[0].status is .Paused
+    assert playlist_countdown(panel.clone(), 120) is .Some(.Remaining { frames: 30, duration: 50 })
+    assert playlist_countdown(PlaylistPanelState { phase: .Armed, starts_at_frame: 500, ..panel.clone() }, 450)
+        == .Some(.StartsIn(50))
+    assert playlist_countdown(PlaylistPanelState { phase: .Stopped, ..panel.clone() }, 120) is .None
+    let take = playlist_row_take(PlaylistPanelState { phase: .Stopped, ..panel.clone() }, 2, .None)
+    match take {
+        .Ok(.Start { from }) => assert from == .Some(2),
+        _ => assert false,
+    }
+    let take_active = playlist_row_take(panel.clone(), 2, .None)
+    match take_active {
+        .Ok(.Jump { entry }) => assert entry == 2,
+        _ => assert false,
+    }
+    assert playlist_row_take(panel.clone(), 9, .None) is .Err(_)
+    assert playlist_row_take(panel.clone(), 2, .Some("blocked".clone())) is .Err(_)
+    let moved = match playlist_move_row(panel.clone(), 3, true) {
+        .Some(p) => p,
+        .None => panel.clone(),
+    }
+    assert moved.rows[1].id == 3
+    let removed = match playlist_remove_row(PlaylistPanelState { phase: .Stopped, ..panel.clone() }, 2) {
+        .Some(p) => p,
+        .None => panel.clone(),
+    }
+    assert removed.rows.len() == 2
+    assert playlist_remove_row(panel, 2) is .None
+    let payload = playlist_intent_payload(.Jump { entry: 7 })
+    assert payload is .Playlist { .. }
+    let payload_pause = playlist_intent_payload(.Pause)
+    assert payload_pause is .Playlist { .. }
+    let resumed = playlist_transport_pause_intent(PlaylistPanelState { phase: .Paused, ..panel.clone() })
+    assert resumed is .Resume
+}
+
+test "cue panel: GO advances, selection forces GO-to and rows show role states" {
+    let panel = CueListPanel.new()
+    let panel = cue_panel_add_row(panel, 1, "Open".clone(), 30)
+    let panel = cue_panel_add_row(panel, 2, "Spot".clone(), 60)
+    let panel = cue_panel_add_row(panel, 3, "Close".clone(), 30)
+    assert panel.rows.len() == 3
+    assert panel.next == .Some(1)
+    assert panel.rows[0].state is .Next
+    let (go1, action1) = cue_panel_go(panel.clone())
+    match action1 {
+        .Some(result) => {
+            assert result.cue == 1
+            assert result.kind is .Go
+        }
+        .None => assert false,
+    }
+    assert go1.active == .Some(1)
+    assert go1.next == .Some(2)
+    assert go1.rows[0].state is .Active
+    assert go1.rows[1].state is .Next
+    let (go2, action2) = cue_panel_go(go1.clone())
+    match action2 {
+        .Some(result) => {
+            assert result.cue == 2
+            assert result.kind is .Go
+        }
+        .None => assert false,
+    }
+    assert go2.rows[0].state is .Done
+    assert go2.rows[1].state is .Active
+    assert go2.rows[2].state is .Next
+    // Selecting another row arms standby and GO turns into GO-to.
+    let selected = match cue_panel_select(go2.clone(), 3) {
+        .Ok(p) => p,
+        .Err(_) => go2.clone(),
+    }
+    assert selected.standby == .Some(3)
+    assert selected.rows[2].state is .Standby
+    let (goto_panel, action3) = cue_panel_go(selected)
+    match action3 {
+        .Some(result) => {
+            assert result.cue == 3
+            assert result.kind is .GoTo
+        }
+        .None => assert false,
+    }
+    assert goto_panel.active == .Some(3)
+    assert goto_panel.next is .None
+    let (direct, direct_action) = cue_panel_go_to(go2.clone(), 3)
+    assert direct.active == .Some(3)
+    match direct_action {
+        .Some(result) => assert result.kind is .GoTo,
+        .None => assert false,
+    }
+    assert cue_panel_select(go2.clone(), 99) is .Err(_)
+    let (same_panel, missing_action) = cue_panel_go_to(go2.clone(), 99)
+    assert missing_action is .None
+    assert same_panel == go2
+    let armed = cue_panel_arm_toggle(go2.clone())
+    assert armed.armed
+    let reset = cue_panel_reset(armed)
+    assert reset.active is .None
+    assert reset.played.len() == 0
+    assert reset.next == .Some(1)
+    assert reset.armed == false
+}

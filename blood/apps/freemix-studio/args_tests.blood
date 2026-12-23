@@ -1,0 +1,123 @@
+namespace freemix_studio_main
+
+priv fn t_parse(args: Vec<str>) -> Option<StudioCliCommand> {
+    let attempted = try parse_args(args)
+    match attempted {
+        .Ok(command) => Option.Some(command),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn t_parse_fails(args: Vec<str>) -> bool {
+    let attempted = try parse_args(args)
+    match attempted {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+test "args: empty argv defaults to interactive operator console on default URL" {
+    match parse_args(Vec.new())? {
+        .Run(opts) => {
+            assert opts.url == "http://127.0.0.1:9000"
+            assert opts.token is .None
+            assert !opts.demo
+            assert opts.once is .None
+            assert opts.role is .Operator
+        },
+        _ => assert false,
+    }
+}
+
+test "args: parses url token role demo aliases and --once command words" {
+    match parse_args([
+        "--url", "http://127.0.0.1:9123/",
+        "--token", "secret-token",
+        "--role", "viewer",
+        "--once", "preview", "2",
+    ].to_vec())? {
+        .Run(opts) => {
+            assert opts.url == "http://127.0.0.1:9123"
+            assert opts.role is .Viewer
+            assert !opts.demo
+            match opts.token {
+                .Some(value) => assert value == "secret-token",
+                .None => assert false,
+            }
+            match opts.once {
+                .Some(line) => assert line == "preview 2",
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    match parse_args(["--demo"].to_vec())? {
+        .Run(opts) => assert opts.demo && opts.once is .None,
+        _ => assert false,
+    }
+    match parse_args(["--sim", "--url", "https://studio.example:443"].to_vec())? {
+        .Run(opts) => {
+            assert opts.demo
+            assert opts.url == "https://studio.example:443"
+        },
+        _ => assert false,
+    }
+    match parse_args(["--help"].to_vec())? {
+        .Help => (),
+        _ => assert false,
+    }
+    match parse_args(["--version"].to_vec())? {
+        .Version => (),
+        _ => assert false,
+    }
+}
+
+test "args: invalid ports schemes paths flag combos and values fail" {
+    assert t_parse_fails(["--url", "http://127.0.0.1:99999"].to_vec())
+    assert t_parse_fails(["--url", "http://127.0.0.1:0"].to_vec())
+    assert t_parse_fails(["--url", "http://127.0.0.1:abc"].to_vec())
+    assert t_parse_fails(["--url", "http://127.0.0.1:"].to_vec())
+    assert t_parse_fails(["--url", "http://"].to_vec())
+    assert t_parse_fails(["--url", "ftp://127.0.0.1:9000"].to_vec())
+    assert t_parse_fails(["--url", "http://127.0.0.1:9000/api"].to_vec())
+    assert t_parse_fails(["--url", "http://user@127.0.0.1:9000"].to_vec())
+    assert t_parse_fails(["--demo", "--once", "cut"].to_vec())
+    assert t_parse_fails(["--sim", "--once", "preview 2"].to_vec())
+    assert t_parse_fails(["--bogus"].to_vec())
+    assert t_parse_fails(["--url"].to_vec())
+    assert t_parse_fails(["--token", "   "].to_vec())
+    assert t_parse_fails(["--role", "director"].to_vec())
+    assert t_parse_fails(["--once"].to_vec())
+    assert t_parse_fails(["preview", "2"].to_vec())
+    assert t_parse_fails(["--help", "extra"].to_vec()) == false
+}
+
+test "args: help and version text document flags commands and HTTP routes" {
+    let help = help_text()
+    assert help.contains("--url <base>")
+    assert help.contains("--token <token>")
+    assert help.contains("--demo, --sim")
+    assert help.contains("--once")
+    assert help.contains("preview <input>")
+    assert help.contains("overlay <ch> <input|off>")
+    assert help.contains("POST /api/switch/preview")
+    assert version_text().contains("freemix-studio 0.1.0")
+}
+
+test "args: base URL validation accepts origins and rejects malformed URLs" {
+    let ok = validate_base_url("http://localhost:9000///".clone())
+    match ok {
+        .Ok(url) => assert url == "http://localhost:9000",
+        .Err(_) => assert false,
+    }
+    let ok_ipv6 = validate_base_url("http://[::1]:9000".clone())
+    match ok_ipv6 {
+        .Ok(url) => assert url == "http://[::1]:9000",
+        .Err(_) => assert false,
+    }
+    let bad = validate_base_url("http://localhost:70000".clone())
+    match bad {
+        .Ok(_) => assert false,
+        .Err(message) => assert message.contains("65535"),
+    }
+}

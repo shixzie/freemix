@@ -1,0 +1,923 @@
+namespace freemix.frame
+
+priv fn make_timing(pts_ns: i64, dur_ns: u64) -> MediaTiming fails { TimingError } {
+    let tb: TimeBase = TimeBase { numerator: 1u64, denominator: 1u64 }
+    let orig: OriginalTimestamp = OriginalTimestamp {
+        timestamp: freemix.types.MediaTimestamp { ns: pts_ns },
+        time_base: tb,
+    }
+    let dur: NormalizedDuration = NormalizedDuration.from_nanos(dur_ns)?
+    MediaTiming.new(
+        orig,
+        NormalizedTimestamp.from_nanos(pts_ns),
+        dur,
+        ClockDomainId { value: 1u64 },
+        SequenceNumber { value: 0u64 },
+    )?
+}
+
+priv fn make_video_frame(pts_ns: i64) -> CpuVideoFrame fails { TimingError, VideoPayloadError } {
+    let timing: MediaTiming = make_timing(pts_ns, 33_333_333u64)?
+    let dims: freemix.types.VideoDimensions = freemix.types.VideoDimensions { width: 4u64, height: 2u64 }
+    let payload: CpuVideoPayload = CpuVideoPayload.allocate(.Rgba8, dims)?
+    CpuVideoFrame.new(timing, move payload)
+}
+
+priv fn make_rgb_metadata() -> VideoFrameMetadata {
+    VideoFrameMetadata {
+        color: freemix.types.BT709_LIMITED,
+        alpha_mode: .Some(.Premultiplied),
+    }
+}
+
+priv fn make_shared_stream() -> PreviewStreamDescriptor {
+    PreviewStreamDescriptor {
+        stream_id: PreviewStreamId { value: 10u64 },
+        target: .Program,
+        transport: .SharedImage,
+        engine_instance_id: EngineInstanceId { value: 20u64 },
+        runtime_generation: 3u64,
+        adapter_token: .Some(PhysicalAdapterToken { value: 30u64 }),
+    }
+}
+
+priv fn make_preview_image() -> PreviewImageDescriptor {
+    PreviewImageDescriptor {
+        dimensions: freemix.types.VideoDimensions { width: 64u64, height: 36u64 },
+        pixel_format: .Rgba8,
+        metadata: make_rgb_metadata(),
+    }
+}
+
+priv fn make_preview_lease(
+    lease_id: u64,
+    handle_id: u64,
+    resource_id: u64,
+    frame_sequence: u64,
+    resize_generation: u64,
+) -> LocalPreviewLease fails { PreviewStreamDescriptorError, FrameIdError, LeaseError, LocalPreviewLeaseError, VideoFrameMetadataError, PreviewImageDescriptorError } {
+    let stream: PreviewStreamDescriptor = make_shared_stream()
+    let resource: ResourceLease = ResourceLease.new(
+        BridgeId.from_u64(1u64)?,
+        ResourceId.from_u64(resource_id)?,
+        .Metal,
+        .Some(SynchronizationToken.new(SynchronizationId.from_u64(1u64)?, 10u64)),
+        .Some(SynchronizationToken.new(SynchronizationId.from_u64(1u64)?, 20u64)),
+        ReleaseOwner.new(ReleaseOwnerId.from_u64(2u64)?, .LeaseHolderSignals),
+    )?
+    let image: PreviewImageDescriptor = PreviewImageDescriptor.new(
+        freemix.types.VideoDimensions { width: 64u64, height: 36u64 },
+        .Rgba8,
+        make_rgb_metadata(),
+    )?
+    LocalPreviewLease.new(
+        stream,
+        PreviewLeaseId { value: lease_id },
+        PhysicalAdapterToken { value: 30u64 },
+        OsHandleReferenceId { value: handle_id },
+        resource,
+        frame_sequence,
+        resize_generation,
+        image,
+    )?
+}
+
+test "timing normalization exact values and boundaries" {
+    let tb3: TimeBase = TimeBase.make(1u64, 3u64)?
+    let one: NormalizedTimestamp = OriginalTimestamp.new(freemix.types.MediaTimestamp { ns: 1i64 }, tb3).normalize()?
+    assert one.as_nanos() == 333_333_333i64
+    let neg: NormalizedTimestamp = OriginalTimestamp.new(freemix.types.MediaTimestamp { ns: -1i64 }, tb3).normalize()?
+    assert neg.as_nanos() == -333_333_333i64
+    let three: NormalizedTimestamp = OriginalTimestamp.new(freemix.types.MediaTimestamp { ns: 3i64 }, tb3).normalize()?
+    assert three.as_nanos() == 1_000_000_000i64
+
+    let tb_ntsc: TimeBase = TimeBase.make(1001u64, 30_000u64)?
+    let sec: NormalizedTimestamp = OriginalTimestamp.new(freemix.types.MediaTimestamp { ns: 30_000i64 }, tb_ntsc).normalize()?
+    assert sec.as_nanos() == 1_001_000_000_000i64
+
+    let tb_nano: TimeBase = TimeBase.make(1u64, 1_000_000_000u64)?
+    let lo: NormalizedTimestamp = OriginalTimestamp.new(freemix.types.MediaTimestamp { ns: std.i64.MIN }, tb_nano).normalize()?
+    assert lo.as_nanos() == std.i64.MIN
+    let hi: NormalizedTimestamp = OriginalTimestamp.new(freemix.types.MediaTimestamp { ns: std.i64.MAX }, tb_nano).normalize()?
+    assert hi.as_nanos() == std.i64.MAX
+
+    let huge_tb: TimeBase = TimeBase.make(std.u64.MAX, 1u64)?
+    let overflowed: bool = try {
+        let _ = OriginalTimestamp.new(freemix.types.MediaTimestamp { ns: std.i64.MAX }, huge_tb).normalize()?
+        false
+    } catch {
+        TimingError.NormalizationOverflow => true,
+        _ => false,
+    }
+    assert overflowed
+
+    let bad_tb: bool = try {
+        let _ = TimeBase.make(0u64, 1u64)?
+        false
+    } catch {
+        TimingError.InvalidTimeBase => true,
+        _ => false,
+    }
+    assert bad_tb
+}
+
+test "timing normalization preserves sign and monotonicity" (seed: u64, mut t: std.Tape) {
+    for _ in 0..96u64 {
+        let num: u64 = t.uint_span(1u64, 1_000u64)
+        let den: u64 = t.uint_span(1u64, 1_000u64)
+        let tb: TimeBase = TimeBase { numerator: num, denominator: den }
+        let a: i64 = t.int_span(-100_000i64, 100_000i64)
+        let b: i64 = t.int_span(-100_000i64, 100_000i64)
+        let na: i64 = OriginalTimestamp.new(freemix.types.MediaTimestamp { ns: a }, tb).normalize()?.as_nanos()
+        let nb: i64 = OriginalTimestamp.new(freemix.types.MediaTimestamp { ns: b }, tb).normalize()?.as_nanos()
+        let nna: i64 = OriginalTimestamp.new(freemix.types.MediaTimestamp { ns: 0i64 - a }, tb).normalize()?.as_nanos()
+        if a == 0i64 { assert na == 0i64 }
+        if a > 0i64 { assert na >= 0i64 }
+        if a < 0i64 { assert na <= 0i64 }
+        assert nna == 0i64 - na
+        if a <= b { assert na <= nb }
+        let dur: NormalizedDuration = NormalizedDuration.from_nanos(t.uint_span(1u64, 1_000_000_000u64))?
+        let pts: NormalizedTimestamp = NormalizedTimestamp.from_nanos(t.int_span(-1_000_000_000i64, 1_000_000_000i64))
+        let timing: MediaTiming = MediaTiming.new(
+            OriginalTimestamp.new(freemix.types.MediaTimestamp { ns: a }, tb),
+            pts,
+            dur,
+            ClockDomainId { value: 1u64 },
+            SequenceNumber.new(7u64),
+        )?
+        assert timing.end_nanos() == pts.as_nanos() + dur.as_nanos().to_i64()
+        assert timing.sequence().get() == 7u64
+        let flags: MediaFlags = timing.flags()
+        assert flags.is_empty()
+    }
+}
+
+test "media flags and timing interval validation" {
+    let bits: u8 = 0u8
+    while bits <= 3u8 {
+        let f: MediaFlags = MediaFlags.from_bits(bits)?
+        assert f.bits() == bits
+        assert MediaFlags.from_bits(bits)?.bits() == bits
+        bits += 1u8
+    }
+    let unknown: bool = try {
+        let _ = MediaFlags.from_bits(4u8)?
+        false
+    } catch {
+        MediaFlagError { bits: b } => b == 4u8,
+    }
+    assert unknown
+    let both: MediaFlags = MediaFlags.NONE.with(MediaFlags.DISCONTINUITY).with(MediaFlags.CORRUPTED)
+    assert both.bits() == 3u8
+    assert both.contains(MediaFlags.DISCONTINUITY)
+    assert both.has_corruption()
+    assert MediaFlags.NONE.is_empty()
+
+    let zero: bool = try {
+        let _ = NormalizedDuration.from_nanos(0u64)?
+        false
+    } catch {
+        TimingError.ZeroDuration => true,
+        _ => false,
+    }
+    assert zero
+
+    let timing: MediaTiming = make_timing(1_000_000_000i64, 500_000_000u64)?
+    assert timing.end_nanos() == 1_500_000_000i64
+    assert timing.is_valid_timebase()
+    let flagged: MediaTiming = timing.with_flags(both)
+    assert flagged.is_discontinuity()
+    let tc: freemix.types.Timecode = freemix.types.Timecode { hours: 1u8, minutes: 2u8, seconds: 3u8, frames: 4u8, drop_frame: false }
+    let with_tc: MediaTiming = flagged.with_timecode(tc).with_capture_timestamp(timing.original_timestamp())
+    assert with_tc.timecode() == .Some(tc)
+    assert with_tc.capture_timestamp() == .Some(timing.original_timestamp())
+
+    let overflowed: bool = try {
+        let d: NormalizedDuration = NormalizedDuration.from_nanos(std.i64.MAX.to_u64())?
+        let _ = MediaTiming.new(
+            timing.original_timestamp(),
+            NormalizedTimestamp.from_nanos(1i64),
+            d,
+            ClockDomainId { value: 1u64 },
+            SequenceNumber.new(0u64),
+        )?
+        false
+    } catch {
+        TimingError.PresentationEndOverflow => true,
+        _ => false,
+    }
+    assert overflowed
+}
+
+test "audio block validation, silence and raw interleave" {
+    let timing: MediaTiming = make_timing(0i64, 1_000_000_000u64)?
+    let left: Vec<f32> = [0.5f32, -0.5f32, 0.25f32]
+    let right: Vec<f32> = [0.0f32, 0.75f32, -0.25f32]
+    let planes: Vec<Vec<f32>> = [left, right]
+    let block: AudioBlock = AudioBlock.new(timing, 48_000u64, .Stereo, move planes)?
+    assert block.sample_count() == 3u64
+    assert block.channel_count() == 2u64
+    assert block.plane_count() == 2u64
+    assert block.sample_rate() == 48_000u64
+    assert block.sample(0u64, 0u64) == .Some(0.5f32)
+    assert block.sample(1u64, 2u64) == .Some(-0.25f32)
+    assert block.sample(2u64, 0u64) == .None
+    let raw: freemix.types.RawAudio = block.to_raw()
+    assert raw.channels == 2u64
+    assert raw.samples.len() == 6u64
+    let back: AudioBlock = AudioBlock.from_raw(raw, timing, .Stereo)?
+    assert back.sample(0u64, 1u64) == .Some(-0.5f32)
+    assert back.sample(1u64, 1u64) == .Some(0.75f32)
+
+    let silent: AudioBlock = AudioBlock.silence(timing, 48_000u64, .Mono, 4u64)?
+    assert silent.sample_count() == 4u64
+    assert silent.sample(0u64, 3u64) == .Some(0.0f32)
+    assert silent.planes().len() == 1u64
+
+    let dup: bool = try {
+        validate_channel_ids([1u64, 2u64, 1u64])?
+        false
+    } catch {
+        AudioBlockError.DuplicateChannel => true,
+        _ => false,
+    }
+    assert dup
+    validate_channel_ids([1u64, 2u64, 3u64])?
+    let too_many: bool = try {
+        validate_channel_ids([
+            1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64,
+            11u64, 12u64, 13u64, 14u64, 15u64, 16u64, 17u64, 18u64, 19u64, 20u64,
+            21u64, 22u64, 23u64, 24u64, 25u64, 26u64, 27u64, 28u64, 29u64, 30u64,
+            31u64, 32u64, 33u64, 34u64, 35u64, 36u64, 37u64, 38u64, 39u64, 40u64,
+            41u64, 42u64, 43u64, 44u64, 45u64, 46u64, 47u64, 48u64, 49u64, 50u64,
+            51u64, 52u64, 53u64, 54u64, 55u64, 56u64, 57u64, 58u64, 59u64, 60u64,
+            61u64, 62u64, 63u64, 64u64, 65u64,
+        ])?
+        false
+    } catch {
+        AudioBlockError.TooManyChannels { .. } => true,
+        _ => false,
+    }
+    assert too_many
+
+    let mismatch: bool = try {
+        let a: Vec<f32> = [1.0f32, 2.0f32]
+        let b: Vec<f32> = [1.0f32]
+        let bad: Vec<Vec<f32>> = [a, b]
+        let _ = AudioBlock.new(timing, 48_000u64, .Stereo, move bad)?
+        false
+    } catch {
+        AudioBlockError.PlaneLengthMismatch { plane: 1u64, expected: 2u64, actual: 1u64 } => true,
+        _ => false,
+    }
+    assert mismatch
+}
+
+test "video payload layout, metadata and raw bridge" {
+    let timing: MediaTiming = make_timing(0i64, 33_333_333u64)?
+    let dims: freemix.types.VideoDimensions = freemix.types.VideoDimensions { width: 4u64, height: 2u64 }
+    let rgba: CpuVideoPayload = CpuVideoPayload.allocate(.Rgba8, dims)?
+    assert rgba.format() is .Rgba8
+    assert rgba.byte_len() == 32u64
+    assert rgba.plane_count() == 1u64
+    match rgba.plane(0u64) {
+        .Some(plane) => assert plane.stride() == 16u64,
+        .None => assert false,
+    }
+    let nv12: CpuVideoPayload = CpuVideoPayload.allocate(.Nv12, dims)?
+    assert nv12.plane_count() == 2u64
+    assert nv12.byte_len() == 12u64
+    let i420: CpuVideoPayload = CpuVideoPayload.allocate(.I420, dims)?
+    assert i420.plane_count() == 3u64
+    assert i420.byte_len() == 12u64
+
+    let odd: freemix.types.VideoDimensions = freemix.types.VideoDimensions { width: 3u64, height: 2u64 }
+    let odd_fail: bool = try {
+        let _ = CpuVideoPayload.allocate(.Nv12, odd)?
+        false
+    } catch {
+        VideoPayloadError.SubsampledDimensionsMustBeEven => true,
+        _ => false,
+    }
+    assert odd_fail
+
+    let huge: freemix.types.VideoDimensions = freemix.types.VideoDimensions { width: 20_000u64, height: 2u64 }
+    let huge_fail: bool = try {
+        let _ = CpuVideoPayload.allocate(.Rgba8, huge)?
+        false
+    } catch {
+        VideoPayloadError.DimensionsTooLarge { .. } => true,
+        _ => false,
+    }
+    assert huge_fail
+
+    let meta: VideoFrameMetadata = make_rgb_metadata()
+    meta.validate_for(.Rgba8)?
+    let yuv_fail: bool = try {
+        meta.validate_for(.Nv12)?
+        false
+    } catch {
+        VideoFrameMetadataError.YuvAlphaModeNotAllowed { .. } => true,
+        _ => false,
+    }
+    assert yuv_fail
+    let no_alpha: VideoFrameMetadata = VideoFrameMetadata { color: freemix.types.BT709_LIMITED, alpha_mode: .None }
+    let alpha_fail: bool = try {
+        no_alpha.validate_for(.Rgba8)?
+        false
+    } catch {
+        VideoFrameMetadataError.RgbAlphaModeRequired { .. } => true,
+        _ => false,
+    }
+    assert alpha_fail
+    no_alpha.validate_for(.Nv12)?
+    no_alpha.validate_for(.Gray8)?
+
+    let frame: CpuVideoFrame = CpuVideoFrame.new(timing, move rgba)
+    assert frame.timing() == timing
+    assert frame.metadata() is .None
+    let frame: CpuVideoFrame = frame.with_metadata(meta)?
+    assert frame.metadata() == .Some(meta)
+    assert frame.payload().format() is .Rgba8
+    let raw: freemix.types.RawVideo = frame.to_raw(freemix.types.FPS_30, .Progressive)
+    assert raw.data.len() == 32u64
+    assert raw.pts_ns == 0i64
+    let restored: CpuVideoFrame = CpuVideoFrame.from_raw(raw, timing)?
+    assert restored.payload().byte_len() == 32u64
+    assert restored.payload().format() is .Rgba8
+
+    let bad_meta: bool = try {
+        let yuv_meta: VideoFrameMetadata = VideoFrameMetadata { color: freemix.types.BT709_LIMITED, alpha_mode: .Some(.Straight) }
+        let _ = CpuVideoFrame.new(timing, CpuVideoPayload.allocate(.Nv12, dims)?).with_metadata(yuv_meta)?
+        false
+    } catch {
+        VideoFrameMetadataError.YuvAlphaModeNotAllowed { .. } => true,
+        _ => false,
+    }
+    assert bad_meta
+}
+
+test "encoded packet validation and flags" {
+    let codec: CodecId = CodecId.new("video/h264")?
+    assert codec.as_str() == "video/h264"
+    let empty: bool = try {
+        let _ = CodecId.new("")?
+        false
+    } catch {
+        EncodedPacketError.EmptyCodecId => true,
+        _ => false,
+    }
+    assert empty
+    let invalid: bool = try {
+        let _ = CodecId.new("video h264")?
+        false
+    } catch {
+        EncodedPacketError.InvalidCodecId => true,
+        _ => false,
+    }
+    assert invalid
+    let long_id: str = "a"
+    for _ in 0..64u64 { long_id.push("a") }
+    let too_long: bool = try {
+        let _ = CodecId.new(long_id)?
+        false
+    } catch {
+        EncodedPacketError.CodecIdTooLong { actual: 65u64, maximum: 64u64 } => true,
+        _ => false,
+    }
+    assert too_long
+
+    let flags: PacketFlags = PacketFlags.NONE
+    flags = flags.with(PacketFlags.RANDOM_ACCESS).with(PacketFlags.DEPENDS_ON_OTHERS)
+    assert flags.bits() == 3u8
+    assert flags.is_random_access()
+    assert !flags.is_disposable()
+    let bad_flag: bool = try {
+        let _ = PacketFlags.from_bits(8u8)?
+        false
+    } catch {
+        PacketFlagError { bits: 8u8 } => true,
+        _ => false,
+    }
+    assert bad_flag
+
+    let timing: MediaTiming = make_timing(1_000i64, 33_333_333u64)?
+    let tb_alt: TimeBase = TimeBase { numerator: 1u64, denominator: 25u64 }
+    let dts: OriginalTimestamp = OriginalTimestamp { timestamp: freemix.types.MediaTimestamp { ns: 0i64 }, time_base: tb_alt }
+    let mismatch: bool = try {
+        let _ = EncodedPacketMetadata.new(
+            codec,
+            CodecConfigGeneration.from_u64(1u64)?,
+            StreamId.from_u64(1u64)?,
+            .None,
+            timing,
+            dts,
+            flags,
+        )?
+        false
+    } catch {
+        EncodedPacketError.TimestampTimeBaseMismatch => true,
+        _ => false,
+    }
+    assert mismatch
+
+    let meta: EncodedPacketMetadata = EncodedPacketMetadata.new(
+        codec,
+        CodecConfigGeneration.from_u64(1u64)?,
+        StreamId.from_u64(2u64)?,
+        .Some(1u16),
+        timing,
+        OriginalTimestamp { timestamp: freemix.types.MediaTimestamp { ns: 0i64 }, time_base: TimeBase.UNITY },
+        flags,
+    )?
+    assert meta.stream_id().get() == 2u64
+    assert meta.channel_index() == .Some(1u16)
+    let payload: Vec<u8> = [1u8, 2u8, 3u8]
+    let packet: EncodedPacket = EncodedPacket.from_bytes(meta, move payload)?
+    assert packet.metadata().config_generation().get() == 1u64
+    match packet.clone().into_payload() {
+        .Bytes(bytes) => assert bytes.len() == 3u64,
+        .Resource(_) => assert false,
+    }
+    let empty_payload: bool = try {
+        let none: Vec<u8> = []
+        let _ = EncodedPacket.from_bytes(meta, move none)?
+        false
+    } catch {
+        EncodedPacketError.EmptyPayload => true,
+        _ => false,
+    }
+    assert empty_payload
+    let lease: ResourceLease = ResourceLease.new(
+        BridgeId.from_u64(1u64)?,
+        ResourceId.from_u64(2u64)?,
+        .DmaBuf,
+        .None,
+        .None,
+        ReleaseOwner.new(ReleaseOwnerId.from_u64(3u64)?, .OwnerReclaims),
+    )?
+    let resource_packet: EncodedPacket = EncodedPacket.from_resource(meta, lease)
+    match resource_packet.into_payload() {
+        .Resource(l) => assert l.resource_id().get() == 2u64,
+        .Bytes(_) => assert false,
+    }
+}
+
+test "resource lease validation rules" {
+    let ready: SynchronizationToken = SynchronizationToken.new(SynchronizationId { value: 1u64 }, 10u64)
+    let before: SynchronizationToken = SynchronizationToken.new(SynchronizationId { value: 1u64 }, 5u64)
+    let owner: ReleaseOwner = ReleaseOwner.new(ReleaseOwnerId { value: 2u64 }, .LeaseHolderSignals)
+    let missing: bool = try {
+        let _ = ResourceLease.new(
+            BridgeId { value: 1u64 },
+            ResourceId { value: 2u64 },
+            .Metal,
+            .Some(ready),
+            .None,
+            owner,
+        )?
+        false
+    } catch {
+        LeaseError.MissingReleaseToken => true,
+        _ => false,
+    }
+    assert missing
+    let backwards: bool = try {
+        let _ = ResourceLease.new(
+            BridgeId { value: 1u64 },
+            ResourceId { value: 2u64 },
+            .Metal,
+            .Some(ready),
+            .Some(before),
+            owner,
+        )?
+        false
+    } catch {
+        LeaseError.ReleaseBeforeReady { ready: 10u64, release: 5u64 } => true,
+        _ => false,
+    }
+    assert backwards
+    let good: ResourceLease = ResourceLease.new(
+        BridgeId { value: 1u64 },
+        ResourceId { value: 2u64 },
+        .DmaBuf,
+        .Some(ready),
+        .Some(SynchronizationToken.new(SynchronizationId { value: 1u64 }, 20u64)),
+        owner,
+    )?
+    assert good.memory_domain() is .DmaBuf
+    assert good.memory_domain().is_shareable()
+    assert !MemoryDomain.Cpu.is_shareable()
+    assert good.release_owner().id().get() == 2u64
+}
+
+test "preview lease registry issue, acknowledge, reclaim and rejection paths" {
+    let stream: PreviewStreamDescriptor = make_shared_stream()
+    let reg: PreviewLeaseRegistry = PreviewLeaseRegistry.new(stream, 2u64, 100u64)?
+    assert reg.capacity() == 2u64
+    assert reg.timeout_ms() == 100u64
+    let lease1: LocalPreviewLease = make_preview_lease(1u64, 100u64, 10u64, 0u64, 0u64)?
+    assert lease1.ready_token().value() == 10u64
+    assert lease1.release_token().value() == 20u64
+    reg.issue(lease1, 1_000u64)?
+    assert reg.outstanding_count() == 1u64
+
+    let duplicate_resource: bool = try {
+        let clash: LocalPreviewLease = make_preview_lease(2u64, 101u64, 10u64, 1u64, 0u64)?
+        reg.issue(clash, 1_000u64)?
+        false
+    } catch {
+        PreviewLeaseRegistryError.ResourceStillOutstanding { resource_id, outstanding_lease_id } =>
+            resource_id.get() == 10u64 && outstanding_lease_id.get() == 1u64,
+        _ => false,
+    }
+    assert duplicate_resource
+
+    let ack1: PreviewReleaseAck = PreviewReleaseAck.for_lease(lease1)
+    let wrong_token: bool = try {
+        let bad: PreviewReleaseAck = PreviewReleaseAck.new(
+            ack1.stream_id(),
+            ack1.lease_id(),
+            ack1.engine_instance_id(),
+            ack1.runtime_generation(),
+            SynchronizationToken.new(SynchronizationId { value: 1u64 }, 99u64),
+        )
+        let _ = reg.acknowledge_release(bad)?
+        false
+    } catch {
+        PreviewLeaseRegistryError.WrongReleaseToken { .. } => true,
+        _ => false,
+    }
+    assert wrong_token
+    assert reg.outstanding_count() == 1u64
+    let removed: PreviewLeaseId = reg.acknowledge_release(ack1)?
+    assert removed.get() == 1u64
+    assert reg.outstanding_count() == 0u64
+    let stale: bool = try {
+        let _ = reg.acknowledge_release(ack1)?
+        false
+    } catch {
+        PreviewLeaseRegistryError.UnknownOrStaleLease { lease_id } => lease_id.get() == 1u64,
+        _ => false,
+    }
+    assert stale
+
+    let lease2: LocalPreviewLease = make_preview_lease(3u64, 102u64, 11u64, 1u64, 1u64)?
+    let lease3: LocalPreviewLease = make_preview_lease(4u64, 103u64, 12u64, 2u64, 1u64)?
+    let lease4: LocalPreviewLease = make_preview_lease(5u64, 104u64, 13u64, 3u64, 1u64)?
+    reg.issue(lease2, 1_000u64)?
+    reg.issue(lease3, 1_000u64)?
+    let full: bool = try {
+        reg.issue(lease4, 1_000u64)?
+        false
+    } catch {
+        PreviewLeaseRegistryError.CapacityExhausted { maximum: 2u64 } => true,
+        _ => false,
+    }
+    assert full
+    assert reg.reclaim_expired(1_099u64).len() == 0u64
+    let expired: Vec<PreviewLeaseId> = reg.reclaim_expired(1_100u64)
+    assert expired.len() == 2u64
+    assert expired[0].get() == 3u64 && expired[1].get() == 4u64
+    assert reg.outstanding_count() == 0u64
+    reg.issue(lease4, 2_500u64)?
+    assert reg.reclaim_all_on_disconnect().len() == 1u64
+
+    let encoded_stream: PreviewStreamDescriptor = PreviewStreamDescriptor.new(
+        PreviewStreamId { value: 1u64 },
+        .Preview,
+        .EncodedLoopback,
+        EngineInstanceId { value: 2u64 },
+        0u64,
+        .None,
+    )?
+    assert encoded_stream.transport() is .EncodedLoopback
+    let bad_registry: bool = try {
+        let _ = PreviewLeaseRegistry.new(encoded_stream, 1u64, 10u64)?
+        false
+    } catch {
+        PreviewLeaseRegistryError.SharedImageTransportRequired => true,
+        _ => false,
+    }
+    assert bad_registry
+    let bad_image: bool = try {
+        let _ = PreviewImageDescriptor.new(
+            freemix.types.VideoDimensions { width: 2u64, height: 2u64 },
+            .I420,
+            make_rgb_metadata(),
+        )?
+        false
+    } catch {
+        PreviewImageDescriptorError.UnsupportedSharedImageFormat { .. } => true,
+        _ => false,
+    }
+    assert bad_image
+}
+
+test "frame pool generation reuse, stale rejection, double release and exhaustion" {
+    let f0: CpuVideoFrame = make_video_frame(0i64)?
+    let f1: CpuVideoFrame = make_video_frame(33_333_333i64)?
+    let f2: CpuVideoFrame = make_video_frame(66_666_666i64)?
+    let pool: FramePool = FramePool.new(7u64, 2u64)?
+    assert pool.capacity() == 2u64
+    assert pool.live_count() == 0u64
+    assert pool.available() == 2u64
+
+    let lease0: FrameLease = match pool.acquire() {
+        .Create { lease } => lease,
+        _ => fail FramePoolError.ZeroCapacity,
+    }
+    assert pool.live_count() == 1u64
+    assert lease0.generation == 1u64
+    match pool.release_frame(lease0, move f0) {
+        .Returned { slot, generation } => {
+            assert slot == 0u64
+            assert generation == 1u64
+        },
+        .Rejected { .. } => assert false,
+    }
+    assert pool.live_count() == 0u64
+    assert pool.idle_frame_count() == 1u64
+
+    let lease1: FrameLease = match pool.acquire() {
+        .Reused { frame, lease } => {
+            assert frame.payload().byte_len() == 32u64
+            lease
+        },
+        _ => { assert false; lease0 },
+    }
+    assert lease1.slot == 0u64
+    assert lease1.generation == 2u64
+    assert pool.live_count() == 1u64
+    assert pool.idle_frame_count() == 0u64
+
+    let stale: bool = match pool.release_frame(lease0, move f1.clone()) {
+        .Rejected { frame, reason } => {
+            assert frame.payload().byte_len() == 32u64
+            reason is .StaleGeneration { .. }
+        },
+        .Returned { .. } => false,
+    }
+    assert stale
+    assert pool.live_count() == 1u64
+
+    match pool.release_frame(lease1, move f1) {
+        .Returned { .. } => {},
+        .Rejected { .. } => assert false,
+    }
+    let double_release: bool = match pool.discard_lease(lease1) {
+        .Rejected { reason } => reason is .NotLeased,
+        .Discarded => false,
+    }
+    assert double_release
+    assert pool.live_count() == 0u64
+
+    let lease2: FrameLease = match pool.acquire() {
+        .Reused { frame, lease } => {
+            assert frame.payload().byte_len() == 32u64
+            lease
+        },
+        _ => { assert false; lease1 },
+    }
+    assert lease2.generation == 3u64
+    let lease3: FrameLease = match pool.acquire() {
+        .Create { lease } => lease,
+        _ => { assert false; lease2 },
+    }
+    assert lease3.slot == 1u64
+    assert lease3.generation == 1u64
+    assert pool.live_count() == 2u64
+    assert pool.available() == 0u64
+    match pool.acquire() {
+        .Exhausted => {},
+        _ => assert false,
+    }
+    let stats: FramePoolStats = pool.stats()
+    assert stats.rejected_exhausted == 1u64
+    assert stats.hits == 2u64
+    assert stats.misses == 2u64
+
+    let other_pool: FramePool = FramePool.new(8u64, 1u64)?
+    let cross: bool = match other_pool.release_frame(lease2, move f2) {
+        .Rejected { frame, reason } => {
+            assert frame.payload().byte_len() == 32u64
+            reason is .PoolMismatch { .. }
+        },
+        .Returned { .. } => false,
+    }
+    assert cross
+    assert other_pool.live_count() == 0u64
+
+    let slot_missing: bool = match pool.discard_lease(FrameLease { pool_id: 7u64, slot: 99u64, generation: 1u64 }) {
+        .Rejected { reason } => reason is .SlotOutOfRange { .. },
+        .Discarded => false,
+    }
+    assert slot_missing
+
+    match pool.discard_lease(lease2) {
+        .Discarded => {},
+        .Rejected { .. } => assert false,
+    }
+    assert pool.live_count() == 1u64
+    assert pool.evict_idle().len() == 0u64
+    match pool.discard_lease(lease3) {
+        .Discarded => {},
+        .Rejected { .. } => assert false,
+    }
+    assert pool.live_count() == 0u64
+}
+
+test "frame pool memory service acquires and returns ownership" {
+    provide { FramePoolMemory } {
+        let lease: FrameLease = match FramePoolService.acquire() {
+            .Create { lease: l } => l,
+            .Reused { lease: l, .. } => l,
+            .Exhausted => fail FramePoolError.ZeroCapacity,
+        }
+        assert FramePoolService.stats().live == 1u64
+        let frame: CpuVideoFrame = make_video_frame(0i64)?
+        match FramePoolService.release(lease, move frame) {
+            .Returned { .. } => {},
+            .Rejected { .. } => assert false,
+        }
+        assert FramePoolService.stats().live == 0u64
+        assert FramePoolService.stats().idle_frames == 1u64
+        let again: FrameLease = match FramePoolService.acquire() {
+            .Reused { frame, lease: l } => {
+                assert frame.payload().byte_len() == 32u64
+                l
+            },
+            _ => { assert false; lease },
+        }
+        assert again.generation == 2u64
+        match FramePoolService.discard(again) {
+            .Discarded => {},
+            .Rejected { .. } => assert false,
+        }
+        assert FramePoolService.stats().live == 0u64
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum LeaseAct {
+    Acquire
+    Release0
+    Release1
+    Stale0
+    Stale1
+    Discard0
+    Discard1
+}
+
+@derive(Copy, Eq, Hash)
+priv struct LeaseModelState {
+    allocated: u64
+    s0_gen: u64
+    s0_leased: bool
+    s1_gen: u64
+    s1_leased: bool
+}
+
+@derive(Copy, Eq, Hash)
+priv struct LeaseModel {
+    max_generation: u64
+}
+
+priv fn lease_live(s: LeaseModelState) -> u64 {
+    let n: u64 = 0u64
+    if s.s0_leased { n += 1u64 }
+    if s.s1_leased { n += 1u64 }
+    n
+}
+
+impl verify.Model<LeaseModelState, LeaseAct> for LeaseModel {
+    fn init(m: Self, mut out: Vec<LeaseModelState>) {
+        out.push(LeaseModelState {
+            allocated: 0u64,
+            s0_gen: 0u64,
+            s0_leased: false,
+            s1_gen: 0u64,
+            s1_leased: false,
+        })
+    }
+    fn actions(m: Self, s: LeaseModelState, mut out: Vec<LeaseAct>) {
+        out.push(LeaseAct.Release0)
+        out.push(LeaseAct.Release1)
+        out.push(LeaseAct.Discard0)
+        out.push(LeaseAct.Discard1)
+        if s.s0_gen > 1u64 { out.push(LeaseAct.Stale0) }
+        if s.s1_gen > 1u64 { out.push(LeaseAct.Stale1) }
+        if lease_live(s) < 2u64 && s.s0_gen < m.max_generation && s.s1_gen < m.max_generation {
+            out.push(LeaseAct.Acquire)
+        }
+    }
+    fn step(m: Self, s: LeaseModelState, a: LeaseAct) -> Option<LeaseModelState> {
+        match a {
+            .Acquire => {
+                if lease_live(s) >= 2u64 { return .None }
+                if s.allocated >= 1u64 && !s.s0_leased {
+                    if s.s0_gen >= m.max_generation { return .None }
+                    return .Some(LeaseModelState { s0_gen: s.s0_gen + 1u64, s0_leased: true, ..s })
+                }
+                if s.allocated >= 2u64 && !s.s1_leased {
+                    if s.s1_gen >= m.max_generation { return .None }
+                    return .Some(LeaseModelState { s1_gen: s.s1_gen + 1u64, s1_leased: true, ..s })
+                }
+                if s.allocated == 0u64 {
+                    return .Some(LeaseModelState { allocated: 1u64, s0_gen: 1u64, s0_leased: true, ..s })
+                }
+                if s.allocated == 1u64 {
+                    return .Some(LeaseModelState { allocated: 2u64, s1_gen: 1u64, s1_leased: true, ..s })
+                }
+                .None
+            },
+            .Release0 => {
+                if s.allocated < 1u64 { return .Some(s) }
+                match slot_lease_reject(s.s0_gen, s.s0_leased, s.s0_gen) {
+                    .Some(_) => .Some(s),
+                    .None => .Some(LeaseModelState { s0_leased: false, ..s }),
+                }
+            },
+            .Release1 => {
+                if s.allocated < 2u64 { return .Some(s) }
+                match slot_lease_reject(s.s1_gen, s.s1_leased, s.s1_gen) {
+                    .Some(_) => .Some(s),
+                    .None => .Some(LeaseModelState { s1_leased: false, ..s }),
+                }
+            },
+            .Discard0 => {
+                if s.allocated < 1u64 { return .Some(s) }
+                match slot_lease_reject(s.s0_gen, s.s0_leased, s.s0_gen) {
+                    .Some(_) => .Some(s),
+                    .None => .Some(LeaseModelState { s0_leased: false, ..s }),
+                }
+            },
+            .Discard1 => {
+                if s.allocated < 2u64 { return .Some(s) }
+                match slot_lease_reject(s.s1_gen, s.s1_leased, s.s1_gen) {
+                    .Some(_) => .Some(s),
+                    .None => .Some(LeaseModelState { s1_leased: false, ..s }),
+                }
+            },
+            .Stale0 => {
+                if s.allocated < 1u64 || s.s0_gen <= 1u64 { return .None }
+                let stale_gen: u64 = s.s0_gen - 1u64
+                match slot_lease_reject(s.s0_gen, s.s0_leased, stale_gen) {
+                    .Some(_) => .Some(s),
+                    .None => .Some(LeaseModelState { s0_leased: false, ..s }),
+                }
+            },
+            .Stale1 => {
+                if s.allocated < 2u64 || s.s1_gen <= 1u64 { return .None }
+                let stale_gen: u64 = s.s1_gen - 1u64
+                match slot_lease_reject(s.s1_gen, s.s1_leased, stale_gen) {
+                    .Some(_) => .Some(s),
+                    .None => .Some(LeaseModelState { s1_leased: false, ..s }),
+                }
+            },
+        }
+    }
+    fn check(m: Self, s: LeaseModelState, mut broken: Vec<verify.FailureId>) {
+        if lease_live(s) > 2u64 {
+            broken.push(verify.FailureId.invariant("live", .Custom("exceeds-capacity")))
+        }
+        if s.allocated > 2u64 {
+            broken.push(verify.FailureId.invariant("slots", .Custom("exceeds-capacity")))
+        }
+        if s.s0_leased && (s.allocated < 1u64 || s.s0_gen == 0u64) {
+            broken.push(verify.FailureId.invariant("slot0", .Custom("invalid-lease-state")))
+        }
+        if s.s1_leased && (s.allocated < 2u64 || s.s1_gen == 0u64) {
+            broken.push(verify.FailureId.invariant("slot1", .Custom("invalid-lease-state")))
+        }
+        if s.allocated >= 1u64 && s.s0_gen == 0u64 {
+            broken.push(verify.FailureId.invariant("slot0", .Custom("zero-generation")))
+        }
+        if s.allocated >= 2u64 && s.s1_gen == 0u64 {
+            broken.push(verify.FailureId.invariant("slot1", .Custom("zero-generation")))
+        }
+        if s.s0_gen > m.max_generation || s.s1_gen > m.max_generation {
+            broken.push(verify.FailureId.invariant("generation", .Custom("exceeded-bound")))
+        }
+    }
+}
+
+impl verify.Named<LeaseAct> for LeaseModel {
+    fn action_name(m: Self, a: LeaseAct) -> str {
+        match a {
+            .Acquire => "acquire",
+            .Release0 => "release0",
+            .Release1 => "release1",
+            .Stale0 => "stale0",
+            .Stale1 => "stale1",
+            .Discard0 => "discard0",
+            .Discard1 => "discard1",
+        }
+    }
+}
+
+test "lease pool model never exceeds capacity or reuses a stale generation" {
+    let sp = verify.spec<LeaseModel, LeaseModelState, LeaseAct>(LeaseModel { max_generation: 3u64 })
+    let report = sp.try_explore(.{ name: "frame_pool_lease", max_states: .Some(20_000u64) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}

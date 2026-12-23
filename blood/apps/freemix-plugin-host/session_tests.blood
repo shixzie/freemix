@@ -1,0 +1,395 @@
+namespace freemix_plugin_host_main
+
+priv fn test_limits() -> freemix.plugins.IpcLimits {
+    freemix.plugins.IpcLimits.default_limits()
+}
+
+priv fn base_args() -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    args.push("--mode".clone())
+    args.push("wasm".clone())
+    args
+}
+
+priv fn hello_frame(limits: freemix.plugins.IpcLimits) -> Vec<u8> fails { freemix.plugins.IpcError } {
+    freemix.plugins.encode_frame(
+        freemix.plugins.IpcMessage.new(1, freemix.plugins.encode_host_hello(HOST_API_MAJOR, HOST_API_MINOR)),
+        limits,
+    )?
+}
+
+test "session args map to help version and usage errors" {
+    let extra_help: Vec<str> = ["--help".clone(), "extra".clone()]
+    let empty: [u8] = []
+    let bad = run_session_bytes(extra_help.view_of(), empty)
+    assert bad.stop is .ArgsError
+    assert bad.exit_code == EXIT_USAGE
+    assert !bad.clean_shutdown
+    assert bad.metrics.frames_received == 0 && bad.metrics.replies_sent == 0
+    assert bad.output.is_empty()
+    match bad.error {
+        .Some(SessionError.Args { error }) => {
+            assert host_args_error_message(error).contains("unexpected argument")
+        }
+        _ => assert false,
+    }
+
+    let help_args: Vec<str> = ["--help".clone()]
+    let help = run_session_bytes(help_args.view_of(), empty)
+    assert help.stop is .Help && help.exit_code == EXIT_OK && help.clean_shutdown
+    assert std.bytes.to_str(help.output.view_of())? == "${HELP_TEXT}\n"
+
+    let version_args: Vec<str> = ["-V".clone()]
+    let version = run_session_bytes(version_args.view_of(), empty)
+    assert version.stop is .Version && version.exit_code == EXIT_OK && version.clean_shutdown
+    assert std.bytes.to_str(version.output.view_of())? == "freemix-plugin-host ${PLUGIN_HOST_VERSION}\n"
+
+    let missing: Vec<str> = Vec.new()
+    let refused = run_session_bytes(missing.view_of(), empty)
+    assert refused.exit_code == EXIT_USAGE
+    match refused.error {
+        .Some(SessionError.Args { error }) => assert host_args_error_message(error) == "--mode is required",
+        _ => assert false,
+    }
+}
+
+test "session demo transcript roundtrips handshake controls commands rack and shutdown" {
+    let limits = test_limits()
+    let input = demo_input_frames()?
+    let args = demo_host_args()
+    let result = run_session_bytes(args.view_of(), input.view_of())
+    assert result.exit_code == EXIT_OK
+    assert result.clean_shutdown
+    assert result.stop is .Shutdown
+    assert result.metrics.frames_received == 11
+    assert result.metrics.replies_sent == 11
+    assert result.metrics.malformed_frames == 0
+    assert result.metrics.fatal_replies == 0
+    assert result.metrics.shutdown_requested
+    let lines = render_reply_frames(result.output.view_of(), limits)?
+    assert lines.len() == 11
+    assert lines[0] == "ready"
+    assert lines[1] == "pong"
+    assert lines[2] == "status ready"
+    assert lines[3] == "ok discovered"
+    assert lines[4] == "ok validated"
+    assert lines[5] == "ok loaded"
+    assert lines[6] == "ok started"
+    assert lines[7] == "ok capability-requested"
+    assert lines[8] == "ok capability-decided"
+    assert lines[9].starts_with("rack 2 samples:")
+    assert lines[10] == "shutting-down"
+}
+
+test "session enforces explicit grant ceiling and configured limits" {
+    let limits = test_limits()
+    let args = demo_host_args()
+    let processor = SessionProcessor.from_args(args.view_of(), limits)?
+    assert SessionProcessor.mode(processor) is .Wasm
+    assert SessionProcessor.resource_limits(processor).max_memory_bytes == 4096
+    let monotonic = freemix.plugins.HostCapability.Clock { access: .Monotonic }
+    let wall = freemix.plugins.HostCapability.Clock { access: .Wall }
+    let preview = freemix.plugins.HostCapability.Command { name: "switch.preview".clone() }
+    let other = freemix.plugins.HostCapability.Command { name: "switch.cut".clone() }
+    assert SessionProcessor.allows(processor, monotonic.clone())
+    assert !SessionProcessor.allows(processor, wall.clone())
+    assert SessionProcessor.allows(processor, preview.clone())
+    assert !SessionProcessor.allows(processor, other.clone())
+    SessionProcessor.require_capability(processor, preview)?
+    let denied = try {
+        SessionProcessor.require_capability(processor, wall)?
+        false
+    } catch {
+        freemix.plugins.HostCapabilityDenied { .. } => true
+    }
+    assert denied
+}
+
+test "incremental processor matches whole session byte-for-byte" {
+    let limits = test_limits()
+    let input = demo_input_frames()?
+    let args = demo_host_args()
+    let whole = run_session_bytes(args.view_of(), input.view_of())
+    let processor = SessionProcessor.from_args(args.view_of(), limits)?
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < input.view_of().len() {
+        let replies = SessionProcessor.push_bytes(mut processor, input.view_of()[i..i + 1])
+        out.push_bytes(replies.view_of())
+        i += 1
+    }
+    let stop = SessionProcessor.finish(mut processor)
+    assert stop is .Shutdown
+    assert SessionProcessor.metrics(processor) == whole.metrics
+    assert SessionProcessor.lifecycle_state(processor) is .Stopped
+    assert SessionProcessor.pending_input(processor) == 0
+    assert std.bytes.eq(out.view_of(), whole.output.view_of())
+    let left = freemix.plugins.decode_all(out.view_of(), limits)?
+    let right = freemix.plugins.decode_all(whole.output.view_of(), limits)?
+    assert left.len() == right.len() && left.len() == 11
+    let idx: u64 = 0
+    while idx < left.len() {
+        assert left[idx].id == right[idx].id
+        assert std.bytes.eq(left[idx].payload.view_of(), right[idx].payload.view_of())
+        idx += 1
+    }
+}
+
+test "partial frames buffer without replies until complete" {
+    let limits = test_limits()
+    let args = base_args()
+    let hello = hello_frame(limits)?
+    let processor = SessionProcessor.from_args(args.view_of(), limits)?
+    let prefix = SessionProcessor.push_bytes(mut processor, hello.view_of()[0..7])
+    assert prefix.is_empty()
+    assert SessionProcessor.pending_input(processor) == 7
+    assert SessionProcessor.metrics(processor).frames_received == 0
+    let rest = SessionProcessor.push_bytes(mut processor, hello.view_of()[7..hello.view_of().len()])
+    assert !rest.is_empty()
+    assert SessionProcessor.pending_input(processor) == 0
+    assert SessionProcessor.metrics(processor).frames_received == 1
+    assert SessionProcessor.metrics(processor).replies_sent == 1
+    assert SessionProcessor.lifecycle_state(processor) is .Ready
+    let lines = render_reply_frames(rest.view_of(), limits)?
+    assert lines.len() == 1 && lines[0] == "ready"
+    let stop = SessionProcessor.finish(mut processor)
+    assert stop is .EndOfInput
+    assert SessionProcessor.lifecycle_state(processor) is .Stopped
+}
+
+test "malformed frames emit one fatal reply then poison the session" {
+    let limits = test_limits()
+    let args = base_args()
+    let garbage: Vec<u8> = std.bytes.of_str("not-a-frame-0123456789")
+    let result = run_session_bytes(args.view_of(), garbage.view_of())
+    assert result.stop is .ProtocolError
+    assert result.exit_code == EXIT_PROTOCOL
+    assert !result.clean_shutdown
+    assert result.metrics.malformed_frames == 1
+    assert result.metrics.frames_received == 0
+    assert result.metrics.replies_sent == 1
+    assert result.metrics.fatal_replies == 1
+    let lines = render_reply_frames(result.output.view_of(), limits)?
+    assert lines.len() == 1 && lines[0] == "fatal ipc decode failed"
+    match result.error {
+        .Some(SessionError.Protocol { detail }) => assert detail == "ipc decode failed",
+        _ => assert false,
+    }
+}
+
+test "truncated frame at end of input is a protocol error" {
+    let limits = test_limits()
+    let args = base_args()
+    let hello = hello_frame(limits)?
+    let truncated = hello.view_of()[0..5]
+    let result = run_session_bytes(args.view_of(), truncated)
+    assert result.stop is .ProtocolError
+    assert result.exit_code == EXIT_PROTOCOL
+    assert !result.clean_shutdown
+    assert result.metrics.frames_received == 0
+    assert result.metrics.malformed_frames == 0
+    assert result.metrics.replies_sent == 0
+    match result.error {
+        .Some(SessionError.Protocol { detail }) => assert detail == "truncated frame at end of input",
+        _ => assert false,
+    }
+}
+
+test "clean EOF closes lifecycle and empty input yields no replies" {
+    let limits = test_limits()
+    let args = base_args()
+    let empty: [u8] = []
+    let empty_result = run_session_bytes(args.view_of(), empty)
+    assert empty_result.stop is .EndOfInput
+    assert empty_result.exit_code == EXIT_OK
+    assert empty_result.clean_shutdown
+    assert empty_result.output.is_empty()
+    assert empty_result.metrics.frames_received == 0
+    assert empty_result.metrics.replies_sent == 0
+
+    let hello = hello_frame(limits)?
+    let hello_result = run_session_bytes(args.view_of(), hello.view_of())
+    assert hello_result.stop is .EndOfInput
+    assert hello_result.exit_code == EXIT_OK
+    assert hello_result.clean_shutdown
+    assert hello_result.metrics.frames_received == 1
+    assert hello_result.metrics.replies_sent == 1
+    let lines = render_reply_frames(hello_result.output.view_of(), limits)?
+    assert lines.len() == 1 && lines[0] == "ready"
+}
+
+test "malformed request payload yields fatal reply and session continues" {
+    let limits = test_limits()
+    let args = base_args()
+    let processor = SessionProcessor.from_args(args.view_of(), limits)?
+    let hello = hello_frame(limits)?
+    let hello_replies = SessionProcessor.push_bytes(mut processor, hello.view_of())
+    assert !hello_replies.is_empty()
+    let bad_payload = freemix.plugins.encode_frame(
+        freemix.plugins.IpcMessage.new(21, [99u8, 1u8].to_vec()),
+        limits,
+    )?
+    let fatal_replies = SessionProcessor.push_bytes(mut processor, bad_payload.view_of())
+    let fatal_lines = render_reply_frames(fatal_replies.view_of(), limits)?
+    assert fatal_lines.len() == 1
+    assert fatal_lines[0].starts_with("fatal malformed host message:")
+    assert SessionProcessor.metrics(processor).frames_received == 2
+    assert SessionProcessor.metrics(processor).replies_sent == 2
+    assert SessionProcessor.metrics(processor).fatal_replies == 1
+    assert SessionProcessor.metrics(processor).malformed_frames == 0
+    assert SessionProcessor.lifecycle_state(processor) is .Ready
+
+    let ping = freemix.plugins.encode_frame(
+        freemix.plugins.IpcMessage.new(22, freemix.plugins.encode_host_control("ping")),
+        limits,
+    )?
+    let pong_replies = SessionProcessor.push_bytes(mut processor, ping.view_of())
+    let pong_lines = render_reply_frames(pong_replies.view_of(), limits)?
+    assert pong_lines.len() == 1 && pong_lines[0] == "pong"
+    let stop = SessionProcessor.finish(mut processor)
+    assert stop is .EndOfInput
+}
+
+test "shutdown command halts processing and ignores trailing frames" {
+    let limits = test_limits()
+    let args = base_args()
+    let stream = std.bytes.Bytes.new()
+    let hello = hello_frame(limits)?
+    let shutdown = freemix.plugins.encode_frame(
+        freemix.plugins.IpcMessage.new(2, freemix.plugins.encode_host_shutdown()),
+        limits,
+    )?
+    let ping = freemix.plugins.encode_frame(
+        freemix.plugins.IpcMessage.new(3, freemix.plugins.encode_host_control("ping")),
+        limits,
+    )?
+    stream.push_bytes(hello.view_of())
+    stream.push_bytes(shutdown.view_of())
+    stream.push_bytes(ping.view_of())
+    let processor = SessionProcessor.from_args(args.view_of(), limits)?
+    let replies = SessionProcessor.push_bytes(mut processor, stream.view_of())
+    assert SessionProcessor.is_halted(processor)
+    assert SessionProcessor.shutdown_requested(processor)
+    assert SessionProcessor.metrics(processor).frames_received == 2
+    assert SessionProcessor.metrics(processor).replies_sent == 2
+    assert SessionProcessor.metrics(processor).shutdown_requested
+    assert SessionProcessor.pending_input(processor) > 0
+    let lines = render_reply_frames(replies.view_of(), limits)?
+    assert lines.len() == 2 && lines[0] == "ready" && lines[1] == "shutting-down"
+    let stop = SessionProcessor.finish(mut processor)
+    assert stop is .Shutdown
+}
+
+test "once command lines produce deterministic replies" {
+    let limits = test_limits()
+    let args = once_host_args()
+    let good_frames = once_input_frames("discover dev.mixer 1 2 3")?
+    let good = run_session_bytes(args.view_of(), good_frames.view_of())
+    assert good.exit_code == EXIT_OK && good.clean_shutdown && good.stop is .EndOfInput
+    let good_lines = render_reply_frames(good.output.view_of(), limits)?
+    assert good_lines.len() == 2
+    assert good_lines[0] == "ready" && good_lines[1] == "ok discovered"
+
+    let bad_frames = once_input_frames("nonsense")?
+    let bad = run_session_bytes(args.view_of(), bad_frames.view_of())
+    let bad_lines = render_reply_frames(bad.output.view_of(), limits)?
+    assert bad_lines.len() == 2
+    assert bad_lines[0] == "ready"
+    assert bad_lines[1] == "error malformed command line"
+}
+
+test "chunk partitions and command sequences are invariant" (seed: u64, mut t: std.Tape) {
+    let limits = test_limits()
+    let args = base_args()
+    let stream = std.bytes.Bytes.new()
+    let hello = hello_frame(limits)?
+    stream.push_bytes(hello.view_of())
+    let steps = t.uint_span(1, 6)
+    let id: u64 = 2
+    for _ in 0..steps {
+        let kind = t.pick(9)
+        if kind == 0 {
+            append_frame(mut stream, id, freemix.plugins.encode_host_control("ping"), limits)?
+        } else if kind == 1 {
+            append_frame(mut stream, id, freemix.plugins.encode_host_control("status"), limits)?
+        } else if kind == 2 {
+            append_frame(mut stream, id, freemix.plugins.encode_host_control("shutdown"), limits)?
+        } else if kind == 3 {
+            append_frame(
+                mut stream,
+                id,
+                freemix.plugins.encode_host_plugin_line("discover dev.m 1 2 3"),
+                limits,
+            )?
+        } else if kind == 4 {
+            append_frame(
+                mut stream,
+                id,
+                freemix.plugins.encode_host_plugin_line("validate dev.m"),
+                limits,
+            )?
+        } else if kind == 5 {
+            append_frame(
+                mut stream,
+                id,
+                freemix.plugins.encode_host_plugin_line("load dev.m"),
+                limits,
+            )?
+        } else if kind == 6 {
+            append_frame(
+                mut stream,
+                id,
+                freemix.plugins.encode_host_plugin_line("start dev.m"),
+                limits,
+            )?
+        } else if kind == 7 {
+            append_frame(
+                mut stream,
+                id,
+                freemix.plugins.encode_host_plugin_line("request dev.m audio.process"),
+                limits,
+            )?
+        } else {
+            let stages: Vec<freemix.plugins.RackStageSpec> = [
+                freemix.plugins.RackStageSpec.Trim { gain_millidb: -6000, bypassed: false },
+                freemix.plugins.RackStageSpec.Polarity { bypassed: false },
+            ]
+            let samples: Vec<f32> = [0.25, -0.5]
+            append_frame(
+                mut stream,
+                id,
+                freemix.plugins.encode_host_process_rack(stages, samples),
+                limits,
+            )?
+        }
+        id += 1
+    }
+    let bytes = std.bytes.Bytes.into_vec(move stream)
+    let whole = run_session_bytes(args.view_of(), bytes.view_of())
+
+    let processor = SessionProcessor.from_args(args.view_of(), limits)?
+    let partitioned = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        let remaining = bytes.len() - offset
+        let cap = std.num.min(remaining, 7)
+        let chunk_len = t.uint_span(1, cap)
+        let chunk = bytes.view_of()[offset..offset + chunk_len]
+        let replies = SessionProcessor.push_bytes(mut processor, chunk)
+        partitioned.push_bytes(replies.view_of())
+        offset += chunk_len
+    }
+    let stop = SessionProcessor.finish(mut processor)
+    assert std.bytes.eq(partitioned.view_of(), whole.output.view_of())
+    assert SessionProcessor.metrics(processor) == whole.metrics
+    assert stop == whole.stop
+    let left = freemix.plugins.decode_all(partitioned.view_of(), limits)?
+    let right = freemix.plugins.decode_all(whole.output.view_of(), limits)?
+    assert left.len() == right.len()
+    let index: u64 = 0
+    while index < left.len() {
+        assert left[index].id == right[index].id
+        assert std.bytes.eq(left[index].payload.view_of(), right[index].payload.view_of())
+        index += 1
+    }
+}

@@ -1,0 +1,366 @@
+namespace freemix.webui
+
+// Port of apps/freemix-web/src/transition.rs, manual_transition.rs, and
+// fade_to_black.rs: semantic control gating, bounded durations, T-bar
+// position motion, and FTB phase derivation.
+
+pub fn TransitionControls.duration_frames(controls: TransitionControls) -> u32 {
+    controls.duration_frames
+}
+
+/// Builds a command for an enabled transition control.
+pub fn TransitionControls.command_payload(
+    controls: TransitionControls,
+    control: TransitionControl,
+    connection: ConnectionState,
+    session: Option<Session>,
+) -> Option<DaemonCommand> {
+    if !controls.control_state(connection, session).is_enabled() {
+        return .None
+    }
+    match control {
+        .Cut => .Some(.Cut),
+        .Auto => .Some(.Fade { duration_frames: controls.duration_frames })
+        .AlphaFade => .Some(.AlphaFade { duration_frames: controls.duration_frames })
+        .Slide => .Some(.Slide { duration_frames: controls.duration_frames })
+        .Zoom => .Some(.Zoom { duration_frames: controls.duration_frames })
+        .Wipe => .Some(.Wipe { duration_frames: controls.duration_frames })
+        .Duration => .None
+    }
+}
+
+/// One semantic manual-transition input.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ManualTransitionControl {
+    StartFade
+    StartWipe
+    StartAlphaFade
+    StartSlide
+    Position { position: ManualTransitionPosition }
+    Commit
+    Cancel
+}
+
+pub fn ManualTransitionControl.accessibility_label(control: ManualTransitionControl) -> str {
+    match control {
+        .StartFade => "Start manual Fade transition"
+        .StartWipe => "Start manual Wipe transition"
+        .StartAlphaFade => "Start manual AlphaFade transition"
+        .StartSlide => "Start manual Slide transition"
+        .Position { .. } => "Manual transition position in basis points"
+        .Commit => "Commit manual transition"
+        .Cancel => "Cancel manual transition"
+    }
+}
+
+pub fn ManualTransitionControl.requires_active_transition(control: ManualTransitionControl) -> bool {
+    match control {
+        .Position { .. } | .Commit | .Cancel => true,
+        _ => false,
+    }
+}
+
+/// Direction represented by one authoritative interval.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ManualTransitionMotion {
+    Held
+    Forward
+    Reverse
+}
+
+/// Presentation fields for one active authoritative projection.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ManualTransitionPresentation {
+    pub kind: ManualTransitionKind
+    pub from: freemix.types.InputId
+    pub to: freemix.types.InputId
+    pub interval_start: ManualTransitionPosition
+    pub position: ManualTransitionPosition
+}
+
+pub fn ManualTransitionPresentation.motion(
+    presentation: ManualTransitionPresentation,
+) -> ManualTransitionMotion {
+    let start = presentation.interval_start.basis_points
+    let position = presentation.position.basis_points
+    if start < position {
+        .Forward
+    } else if start > position {
+        .Reverse
+    } else {
+        .Held
+    }
+}
+
+/// Presence and activity of one authoritative manual-transition projection.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ManualTransitionProjection {
+    Missing
+    Inactive
+    Active { presentation: ManualTransitionPresentation }
+}
+
+pub fn ManualTransitionProjection.from_status(
+    status: Option<ManualTransitionStatus>,
+) -> ManualTransitionProjection {
+    match status {
+        .None => .Missing
+        .Some(.Inactive) => .Inactive
+        .Some(.Active { state }) => .Active {
+            presentation: ManualTransitionPresentation {
+                kind: state.kind,
+                from: state.from,
+                to: state.to,
+                interval_start: state.interval_start,
+                position: state.position,
+            }
+        }
+    }
+}
+
+pub fn ManualTransitionProjection.presentation(
+    projection: ManualTransitionProjection,
+) -> Option<ManualTransitionPresentation> {
+    match projection {
+        .Active { presentation } => .Some(presentation),
+        _ => .None,
+    }
+}
+
+/// Transport-free semantic model for manual Fade/Wipe/AlphaFade/Slide controls.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ManualTransitionModel {
+    pub desired: ManualTransitionProjection
+    pub realized: ManualTransitionProjection
+}
+
+pub fn ManualTransitionModel.new(
+    desired: Option<ManualTransitionStatus>,
+    realized: Option<ManualTransitionStatus>,
+) -> ManualTransitionModel {
+    ManualTransitionModel {
+        desired: ManualTransitionProjection.from_status(desired),
+        realized: ManualTransitionProjection.from_status(realized),
+    }
+}
+
+pub fn ManualTransitionModel.from_switcher(view: ClientView) -> ManualTransitionModel {
+    ManualTransitionModel.new(
+        .Some(view.switcher.desired_manual_transition),
+        .Some(view.switcher.realized_manual_transition),
+    )
+}
+
+pub fn ManualTransitionModel.default() -> ManualTransitionModel {
+    ManualTransitionModel.new(.None, .None)
+}
+
+pub fn ManualTransitionModel.control_state(
+    model: ManualTransitionModel,
+    control: ManualTransitionControl,
+    connection: ConnectionState,
+    session: Option<Session>,
+) -> TransitionControlState {
+    if session.is_none() { return .Hidden }
+    if !session_can_transition(connection, session)
+        || model.desired == .Missing
+        || model.realized == .Missing
+    {
+        return .Disabled
+    }
+    let valid = if control.requires_active_transition() {
+        model.desired is .Active { .. }
+    } else {
+        model.desired == .Inactive && model.realized == .Inactive
+    }
+    if valid { .Enabled } else { .Disabled }
+}
+
+pub fn ManualTransitionModel.command_payload(
+    model: ManualTransitionModel,
+    control: ManualTransitionControl,
+    connection: ConnectionState,
+    session: Option<Session>,
+) -> Option<DaemonCommand> {
+    if !model.control_state(control, connection, session).is_enabled() {
+        return .None
+    }
+    match control {
+        .StartFade => .Some(.StartManualTransition { kind: .Fade })
+        .StartWipe => .Some(.StartManualTransition { kind: .Wipe })
+        .StartAlphaFade => .Some(.StartManualTransition { kind: .AlphaFade })
+        .StartSlide => .Some(.StartManualTransition { kind: .Slide })
+        .Position { position } => .Some(.SetManualTransitionPosition { position })
+        .Commit => .Some(.CommitManualTransition)
+        .Cancel => .Some(.CancelManualTransition)
+    }
+}
+
+/// One semantic Fade-to-Black input.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FadeToBlackControl {
+    ToBlack
+    ToLive
+    Duration
+}
+
+pub fn FadeToBlackControl.accessibility_label(control: FadeToBlackControl) -> str {
+    match control {
+        .ToBlack => "Fade Program to black"
+        .ToLive => "Fade Program from black"
+        .Duration => "Fade-to-Black duration"
+    }
+}
+
+pub fn FadeToBlackControl.target_active(control: FadeToBlackControl) -> Option<bool> {
+    match control {
+        .ToBlack => .Some(true)
+        .ToLive => .Some(false)
+        .Duration => .None
+    }
+}
+
+/// One authoritative desired or realized FTB projection.
+@derive(Copy, Eq, Show, std.Json)
+pub struct FadeToBlackPresentation {
+    pub target_active: bool
+    pub position: FadeToBlackPosition
+}
+
+/// Presence of one authoritative FTB projection.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FadeToBlackProjection {
+    Missing
+    Present { presentation: FadeToBlackPresentation }
+}
+
+pub fn FadeToBlackProjection.from_state(
+    state: Option<FadeToBlackState>,
+) -> FadeToBlackProjection {
+    match state {
+        .Some(state) => .Present {
+            presentation: FadeToBlackPresentation {
+                target_active: state.target_active,
+                position: state.position,
+            }
+        }
+        .None => .Missing
+    }
+}
+
+/// Transport-free semantic model for FTB controls and exact replicated state.
+@derive(Eq, Show, std.Json)
+pub struct FadeToBlackModel {
+    pub duration_frames: u32
+    pub desired: FadeToBlackProjection
+    pub realized: FadeToBlackProjection
+}
+
+pub const MIN_FTB_DURATION_FRAMES: u32 = 1
+pub const MAX_FTB_DURATION_FRAMES: u32 = 3_600
+pub const DEFAULT_FTB_DURATION_FRAMES: u32 = 30
+
+pub fn FadeToBlackModel.new(
+    desired: Option<FadeToBlackState>,
+    realized: Option<FadeToBlackState>,
+) -> FadeToBlackModel {
+    FadeToBlackModel {
+        duration_frames: DEFAULT_FTB_DURATION_FRAMES,
+        desired: FadeToBlackProjection.from_state(desired),
+        realized: FadeToBlackProjection.from_state(realized),
+    }
+}
+
+pub fn FadeToBlackModel.default() -> FadeToBlackModel {
+    FadeToBlackModel.new(.None, .None)
+}
+
+pub fn FadeToBlackModel.from_switcher(view: ClientView) -> FadeToBlackModel {
+    FadeToBlackModel.new(
+        .Some(view.switcher.desired_fade_to_black),
+        .Some(view.switcher.realized_fade_to_black),
+    )
+}
+
+pub fn FadeToBlackModel.set_duration_frames(
+    mut model: FadeToBlackModel,
+    duration_frames: u32,
+) {
+    let bounded = duration_frames
+    if bounded < MIN_FTB_DURATION_FRAMES { bounded = MIN_FTB_DURATION_FRAMES }
+    if bounded > MAX_FTB_DURATION_FRAMES { bounded = MAX_FTB_DURATION_FRAMES }
+    model.duration_frames = bounded
+}
+
+pub fn FadeToBlackModel.control_state(
+    model: FadeToBlackModel,
+    control: FadeToBlackControl,
+    connection: ConnectionState,
+    session: Option<Session>,
+) -> TransitionControlState {
+    if !session_can_transition(connection, session) {
+        return .Disabled
+    }
+    let desired = match model.desired {
+        .Present { presentation } => presentation,
+        .Missing => return .Disabled,
+    }
+    match model.realized {
+        .Present { .. } => {}
+        .Missing => return .Disabled,
+    }
+    match control.target_active() {
+        .Some(target) if target == desired.target_active => .Disabled,
+        .Some(_) | .None => .Enabled,
+    }
+}
+
+pub fn FadeToBlackModel.command_payload(
+    model: FadeToBlackModel,
+    control: FadeToBlackControl,
+    connection: ConnectionState,
+    session: Option<Session>,
+) -> Option<DaemonCommand> {
+    if !model.control_state(control, connection, session).is_enabled() {
+        return .None
+    }
+    match control.target_active() {
+        .Some(active) => .Some(.FadeToBlack {
+            active,
+            duration_frames: model.duration_frames,
+        })
+        .None => .None,
+    }
+}
+
+/// The Fade-to-Black phase the page badges.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FadeToBlackPhase {
+    Live
+    FadingToBlack
+    Black
+    FadingUp
+}
+
+pub fn FadeToBlackPhase.from_state(
+    target_black: bool,
+    realized: FadeToBlackPosition,
+) -> FadeToBlackPhase {
+    let numerator = realized.numerator
+    if target_black {
+        if numerator == 65_535 { .Black } else { .FadingToBlack }
+    } else if numerator == 0 {
+        .Live
+    } else {
+        .FadingUp
+    }
+}
+
+pub fn FadeToBlackPhase.label(phase: FadeToBlackPhase) -> str {
+    match phase {
+        .Live => "LIVE"
+        .FadingToBlack => "FADING TO BLACK"
+        .Black => "BLACK"
+        .FadingUp => "FADING UP"
+    }
+}

@@ -1,0 +1,139 @@
+namespace freemix.playback
+
+test "m3u parses header comments extinf negative durations and paths" {
+    let doc = "#EXTM3U\n# a comment\n\n#EXTINF:42,My Clip\nclips/a.mp4\n#EXTINF:-1 tvg-id=\"x\",Live Channel\nstreams/live.ts\n#EXTINF:7,Title, with comma\n/abs/file.mov\nrelative/b.mov\n"
+    let entries = parse_m3u(doc)?
+    assert entries.len() == 4
+    assert entries[0].path == "clips/a.mp4"
+    assert entries[0].title == Option.Some("My Clip")
+    assert entries[0].duration_seconds == Option.Some(42)
+    assert entries[1].path == "streams/live.ts"
+    assert entries[1].title == Option.Some("Live Channel")
+    assert entries[1].duration_seconds == Option.Some(-1)
+    assert entries[1].is_live()
+    assert !entries[0].is_live()
+    assert entries[2].title == Option.Some("Title, with comma")
+    assert entries[2].duration_seconds == Option.Some(7)
+    assert entries[3].path == "relative/b.mov"
+    assert entries[3].title == Option.None
+    assert entries[3].duration_seconds == Option.None
+    let paths = parse_m3u_paths(doc)?
+    assert paths.len() == 4 && paths[3] == "relative/b.mov"
+}
+
+test "m3u accepts bom, crlf and missing header" {
+    let bom = "\u{feff}#EXTM3U\r\none.mp4\r\n#EXTINF:3,Two\r\ntwo.mp4\r\n"
+    let entries = parse_m3u(bom)?
+    assert entries.len() == 2
+    assert entries[0].path == "one.mp4"
+    assert entries[1].title == Option.Some("Two")
+    let bare = parse_m3u("just/one.mov\n")?
+    assert bare.len() == 1 && bare[0].path == "just/one.mov"
+}
+
+test "m3u rejects malformed documents" {
+    assert (try parse_m3u("")).is_err()
+    assert (try parse_m3u("#EXTM3U\n# only comment\n")).is_err()
+    assert (try parse_m3u("http://example.com/a.mov\n")).is_err()
+    assert (try parse_m3u("#EXTM3U\n#EXTINF:1,Missing\n")).is_err()
+    assert (try parse_m3u("#EXTM3U\na\tb.mp4\n")).is_err()
+    let long_path = std.text.repeat("a", MAX_M3U_PATH_BYTES + 1)
+    assert (try parse_m3u("${long_path}\n")).is_err()
+    let long_title = std.text.repeat("t", MAX_M3U_TITLE_BYTES + 1)
+    assert (try parse_m3u("#EXTM3U\n#EXTINF:1,${long_title}\nfile.mp4\n")).is_err()
+    let big = std.text.repeat("#", MAX_M3U_BYTES + 1)
+    assert (try parse_m3u(big)).is_err()
+    let many = "#EXTM3U\n"
+    for _ in 0..257 {
+        many.push("clip.mp4\n")
+    }
+    assert (try parse_m3u(many)).is_err()
+}
+
+test "m3u escaping round trips punctuation control and edge spaces" {
+    let raw = "a,b\\c\nd\te  leading"
+    let escaped = escape_m3u_text(raw)
+    assert unescape_m3u_text(escaped) == raw
+    assert escaped.contains("\\,")
+    assert escaped.contains("\\\\")
+    assert escaped.contains("\\n")
+    assert escaped.contains("\\t")
+    let trailing = "  padded  "
+    let escaped2 = escape_m3u_text(trailing)
+    assert unescape_m3u_text(escaped2) == trailing
+    assert escaped2.starts_with("\\s")
+    let ctrl = "\u{1}control\u{7f}"
+    assert unescape_m3u_text(escape_m3u_text(ctrl)) == ctrl
+    let entry = M3uEntry.new("clips/a,b\\c.mp4").with_title("T, Title \\").with_duration(-1)
+    let text = serialize_m3u([entry])
+    assert text.starts_with("#EXTM3U\n")
+    let back = parse_m3u(text)?
+    assert back.len() == 1
+    assert back[0].path == "clips/a,b\\c.mp4"
+    assert back[0].title == Option.Some("T, Title \\")
+    assert back[0].duration_seconds == Option.Some(-1)
+    let again = serialize_m3u(back.clone())
+    assert again == text
+}
+
+test "m3u write function aliases serializer" {
+    let entry = M3uEntry.new("a.mp4").with_duration(10)
+    let text = write_m3u([entry])
+    assert text == "#EXTM3U\n#EXTINF:10,\na.mp4\n"
+}
+
+priv fn random_m3u_text(mut t: std.Tape, min_len: u64, allow_colon: bool) -> str {
+    let out: str = ""
+    let count = t.uint_span(min_len, min_len + 5)
+    for _ in 0..count {
+        let choice = t.uint_span(0, 11)
+        if choice == 0 {
+            out.push(",")
+        } else if choice == 1 {
+            out.push("\\")
+        } else if choice == 2 {
+            out.push(" ")
+        } else if choice == 3 {
+            out.push("é")
+        } else if choice == 4 {
+            out.push("/")
+        } else if choice == 5 {
+            out.push(".")
+        } else if choice == 6 {
+            out.push("_")
+        } else if choice == 7 {
+            out.push("-")
+        } else if choice == 8 {
+            if allow_colon { out.push(":") } else { out.push("A") }
+        } else if choice == 9 {
+            out.push("ab")
+        } else if choice == 10 {
+            out.push("X")
+        } else {
+            out.push("7")
+        }
+    }
+    out
+}
+
+test "m3u serialize parse roundtrip property" (seed: u64, mut t: std.Tape) {
+    for _ in 0..16 {
+        let entries: Vec<M3uEntry> = []
+        let count = t.uint_span(1, 5)
+        for _ in 0..count {
+            let entry = M3uEntry.new(random_m3u_text(mut t, 1, false))
+            if t.pick(2) == 0 {
+                entry.title = Option.Some(random_m3u_text(mut t, 1, true))
+            }
+            if t.pick(2) == 0 {
+                entry.duration_seconds = Option.Some(t.int_span(-5, 100))
+            }
+            entries.push(entry)
+        }
+        let text = serialize_m3u(entries.clone())
+        let parsed = parse_m3u(text)?
+        assert parsed == entries
+        let again = serialize_m3u(parsed.clone())
+        assert again == text
+    }
+}

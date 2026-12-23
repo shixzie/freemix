@@ -1,0 +1,187 @@
+namespace freemix.daemon_statistics
+
+/// How one observed frame interval classifies against the nominal interval.
+@derive(Copy, Eq, Show, std.Json)
+pub struct FrameClassification {
+    pub late: bool
+    pub dropped: bool
+}
+
+/// A frame interval is late at or above 1.5 nominal intervals (half a frame
+/// late, matching the native loop's lateness threshold) and dropped at or
+/// above 2 nominal intervals (at least one whole frame missed).
+pub fn classify_frame_interval(interval_ns: u64, target_interval_ns: u64) -> FrameClassification {
+    if target_interval_ns == 0 {
+        return FrameClassification { late: false, dropped: false }
+    }
+    let dropped_threshold = target_interval_ns.saturating_mul(2)
+    let late_threshold = target_interval_ns.saturating_mul(3) / 2
+    FrameClassification {
+        late: interval_ns >= late_threshold,
+        dropped: interval_ns >= dropped_threshold,
+    }
+}
+
+/// Bounded ring buffer of realized frame intervals plus late/dropped counts.
+@derive(Eq, Show)
+pub struct FramePacingTracker {
+    pub capacity: u64
+    pub target_interval_ns: u64
+    pub samples: Vec<u64>
+    pub next_index: u64
+    pub overwritten: u64
+    pub total_frames: u64
+    pub late_frames: u64
+    pub dropped_frames: u64
+}
+
+pub fn FramePacingTracker.new(
+    capacity: u64,
+    target_interval_ns: u64,
+) -> FramePacingTracker fails { StatsError } {
+    if capacity < 1 || capacity > MAX_FRAME_SAMPLES {
+        fail StatsError.InvalidCapacity { requested: capacity, max: MAX_FRAME_SAMPLES }
+    }
+    if target_interval_ns == 0 {
+        fail StatsError.InvalidInterval { interval_ns: target_interval_ns }
+    }
+    FramePacingTracker {
+        capacity: capacity,
+        target_interval_ns: target_interval_ns,
+        samples: Vec.new(),
+        next_index: 0,
+        overwritten: 0,
+        total_frames: 0,
+        late_frames: 0,
+        dropped_frames: 0,
+    }
+}
+
+/// Records one interval with explicit late/dropped flags. Oldest samples are
+/// overwritten once the ring buffer is full, and the overflow count grows.
+pub fn FramePacingTracker.record(
+    mut tracker: FramePacingTracker,
+    interval_ns: u64,
+    late: bool,
+    dropped: bool,
+) -> () {
+    if tracker.samples.len() < tracker.capacity {
+        tracker.samples.push(interval_ns)
+    } else {
+        tracker.samples[tracker.next_index] = interval_ns
+        tracker.next_index = (tracker.next_index + 1) % tracker.capacity
+        tracker.overwritten += 1
+    }
+    tracker.total_frames += 1
+    if late {
+        tracker.late_frames += 1
+    }
+    if dropped {
+        tracker.dropped_frames += 1
+    }
+}
+
+/// Observes one frame interval and classifies it against the target interval.
+pub fn FramePacingTracker.observe(mut tracker: FramePacingTracker, interval_ns: u64) -> () {
+    let class = classify_frame_interval(interval_ns, tracker.target_interval_ns)
+    tracker.record(interval_ns, class.late, class.dropped)
+}
+
+priv fn sort_u64_insertion(mut values: Vec<u64>) {
+    let n = values.len()
+    let i: u64 = 1
+    while i < n {
+        let key = values[i]
+        let j = i
+        while j > 0 && values[j - 1] > key {
+            values[j] = values[j - 1]
+            j -= 1
+        }
+        values[j] = key
+        i += 1
+    }
+}
+
+priv fn sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let guess: f64 = x
+    let i: u64 = 0
+    while i < 64 {
+        guess = 0.5 * (guess + x / guess)
+        i += 1
+    }
+    guess
+}
+
+priv fn percentile_sorted_ms(sorted: Vec<u64>, percentile: u8) -> f64 {
+    let len = sorted.len()
+    if len == 0 {
+        return 0.0
+    }
+    let rank: u64 = if percentile == 0 {
+        0
+    } else {
+        let numerator = len * percentile.to_u64()
+        let ceil_rank = (numerator + 99) / 100
+        if ceil_rank == 0 { 0 } else { ceil_rank - 1 }
+    }
+    let index = if rank >= len { len - 1 } else { rank }
+    sorted[index].to_f64() / 1_000_000.0
+}
+
+/// Nearest-rank percentile (0..=100) over a copy of `samples`, in milliseconds.
+pub fn frame_time_percentile_ms(samples: Vec<u64>, percentile: u8) -> f64 fails { StatsError } {
+    if percentile > 100 {
+        fail StatsError.InvalidPercentile { value: percentile.to_u64() }
+    }
+    let sorted: Vec<u64> = Vec.with_capacity(samples.len())
+    for i in 0..samples.len() {
+        sorted.push(samples[i])
+    }
+    sort_u64_insertion(mut sorted)
+    percentile_sorted_ms(sorted, percentile)
+}
+
+/// Builds the frame pacing summary over the retained window: fps from the
+/// window's total interval, nearest-rank p50/p95/p99 frame times, population
+/// jitter stddev, and late/dropped counts and permille shares over all frames.
+pub fn FramePacingTracker.summary(tracker: FramePacingTracker) -> FramePacingSummary {
+    let len = tracker.samples.len()
+    let sorted: Vec<u64> = Vec.with_capacity(len)
+    let sum_ns: u64 = 0
+    for i in 0..len {
+        let value = tracker.samples[i]
+        sorted.push(value)
+        sum_ns = sum_ns.saturating_add(value)
+    }
+    sort_u64_insertion(mut sorted)
+    let fps = if len == 0 || sum_ns == 0 {
+        0.0
+    } else {
+        (len.to_f64() * 1_000_000_000.0) / sum_ns.to_f64()
+    }
+    let mean_ns = if len == 0 { 0.0 } else { sum_ns.to_f64() / len.to_f64() }
+    let sum_sq: f64 = 0.0
+    for i in 0..len {
+        let diff = tracker.samples[i].to_f64() - mean_ns
+        sum_sq += diff * diff
+    }
+    let variance = if len == 0 { 0.0 } else { sum_sq / len.to_f64() }
+    let jitter_ms = sqrt_f64(variance) / 1_000_000.0
+    FramePacingSummary {
+        window_samples: len,
+        total_frames: tracker.total_frames,
+        overwritten_samples: tracker.overwritten,
+        fps_estimate: fps,
+        frame_time_p50_ms: percentile_sorted_ms(sorted.clone(), 50),
+        frame_time_p95_ms: percentile_sorted_ms(sorted.clone(), 95),
+        frame_time_p99_ms: percentile_sorted_ms(sorted, 99),
+        jitter_ms: jitter_ms,
+        late_frames: tracker.late_frames,
+        dropped_frames: tracker.dropped_frames,
+        late_permille: share_permille(tracker.late_frames, tracker.total_frames),
+        dropped_permille: share_permille(tracker.dropped_frames, tracker.total_frames),
+    }
+}

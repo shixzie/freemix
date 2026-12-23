@@ -1,0 +1,244 @@
+namespace freemix.video
+
+priv fn padded_picture(rgba: [u8; 4]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(40)
+    let row: u64 = 0
+    while row < 2 {
+        let x: u64 = 0
+        while x < 4 {
+            out.push(rgba[0])
+            out.push(rgba[1])
+            out.push(rgba[2])
+            out.push(rgba[3])
+            x += 1
+        }
+        out.push(9)
+        out.push(9)
+        out.push(9)
+        out.push(9)
+        row += 1
+    }
+    out
+}
+
+priv fn item_frame(rgba: [u8; 4]) -> FrameBuffer fails { VideoError } {
+    FrameBuffer.from_strided(4, 2, 20, move padded_picture(rgba))?
+}
+
+priv fn item_frame_out() -> FrameBuffer fails { VideoError } {
+    FrameBuffer.from_strided(4, 2, 20, move padded_picture([200, 100, 0, 255]))?
+}
+
+priv fn solid_trans(w: u32, h: u32, color: Rgba8) -> FrameBuffer fails { VideoError } {
+    FrameBuffer.solid(w, h, color)?
+}
+
+priv fn rendered(kind: ItemTransition, weight: u16) -> FrameBuffer fails { VideoError } {
+    let out = item_frame([200, 100, 0, 255])?
+    let inc = item_frame([0, 50, 250, 255])?
+    let out_pixels = padded_picture([1, 1, 1, 1])
+    {
+        let out_view: [u8] = out_pixels.view_of_mut()
+        blend_items(kind, out.pixels, inc.pixels, mut out_view, 4, 2, 20, weight)?
+    }
+    FrameBuffer.from_strided(4, 2, 20, move out_pixels)?
+}
+
+priv fn column_frame(width: u32, values: [u8; 4]) -> FrameBuffer fails { VideoError } {
+    let pixels: Vec<u8> = Vec.with_capacity(width.to_u64() * 4)
+    let x: u64 = 0
+    while x < width.to_u64() {
+        let v = values[x]
+        pixels.push(v)
+        pixels.push(v)
+        pixels.push(v)
+        pixels.push(255)
+        x += 1
+    }
+    FrameBuffer.from_packed(width, 1, move pixels)?
+}
+
+test "item transition endpoints, mix, dip and wipes" {
+    let mixed = rendered(.Mix, 2_500)?
+    assert mixed.pixel(2, 1) == .Some(Rgba8.new(150, 88, 63, 255))
+    assert mixed.pixels[16] == 9 && mixed.pixels[19] == 9
+    let start = rendered(.Mix, 0)?
+    assert start.pixel(1, 1) == .Some(Rgba8.new(200, 100, 0, 255))
+    let end = rendered(.Mix, 10_000)?
+    assert end.pixel(3, 0) == .Some(Rgba8.new(0, 50, 250, 255))
+    let dip_half = rendered(.Dip, 5_000)?
+    assert dip_half.pixel(0, 0) == .Some(Rgba8.new(0, 0, 0, 255))
+    let dip_quarter = rendered(.Dip, 2_500)?
+    assert dip_quarter.pixel(0, 0) == .Some(Rgba8.new(100, 50, 0, 255))
+    let dip_three = rendered(.Dip, 7_500)?
+    assert dip_three.pixel(0, 0) == .Some(Rgba8.new(0, 25, 125, 255))
+    let wipe = rendered(.Wipe, 5_000)?
+    assert wipe.pixel(1, 1) == .Some(Rgba8.new(0, 50, 250, 255))
+    assert wipe.pixel(2, 1) == .Some(Rgba8.new(200, 100, 0, 255))
+    let vwipe = rendered(.WipeVertical, 5_000)?
+    assert vwipe.pixel(3, 0) == .Some(Rgba8.new(0, 50, 250, 255))
+    assert vwipe.pixel(0, 1) == .Some(Rgba8.new(200, 100, 0, 255))
+    assert item_blend_channel(200, 0, 2_500) == 150
+    for kind in [ItemTransition.Cut, ItemTransition.Mix, ItemTransition.Dip, ItemTransition.Wipe, ItemTransition.WipeVertical, ItemTransition.WipeDiagonal] {
+        let first = rendered(kind, 0)?
+        assert first.pixel(1, 1) == .Some(Rgba8.new(200, 100, 0, 255))
+        let last = rendered(kind, 10_000)?
+        assert last.pixel(3, 0) == .Some(Rgba8.new(0, 50, 250, 255))
+    }
+}
+
+test "item transition cut, diagonal, dip colour and audio gains" {
+    let cut0 = rendered(.Cut, 0)?
+    let cut1 = rendered(.Cut, 1)?
+    assert cut0.pixel(0, 0) == .Some(Rgba8.new(200, 100, 0, 255))
+    assert cut1.pixel(0, 0) == .Some(Rgba8.new(0, 50, 250, 255))
+    let diag = rendered(.WipeDiagonal, 5_000)?
+    // width 4 + height 2 = 6; edge = extent(6, 5000, 10000) = 3.
+    assert diag.pixel(0, 0) == .Some(Rgba8.new(0, 50, 250, 255))
+    assert diag.pixel(2, 0) == .Some(Rgba8.new(0, 50, 250, 255))
+    assert diag.pixel(3, 0) == .Some(Rgba8.new(200, 100, 0, 255))
+    assert diag.pixel(0, 1) == .Some(Rgba8.new(0, 50, 250, 255))
+    assert diag.pixel(2, 1) == .Some(Rgba8.new(200, 100, 0, 255))
+
+    let out_f = item_frame([200, 100, 0, 255])?
+    let in_f = item_frame([0, 50, 250, 255])?
+    let white_dip = blend_items_frames(.Dip, out_f, in_f, 5_000, Rgba8.white_opaque())?
+    assert white_dip.pixel(0, 0) == .Some(Rgba8.new(255, 255, 255, 255))
+    assert white_dip.pixel(0, 1) == .Some(Rgba8.new(255, 255, 255, 255))
+
+    assert ItemTransition.Mix.audio_gains(2_500) == (0.75, 0.25)
+    assert ItemTransition.Wipe.audio_gains(10_000) == (0.0, 1.0)
+    assert ItemTransition.Dip.audio_gains(2_500).0 == 0.5
+    assert ItemTransition.Dip.audio_gains(2_500).1 == 0.0
+    assert ItemTransition.Dip.audio_gains(7_500).0 == 0.0
+    assert ItemTransition.Dip.audio_gains(7_500).1 == 0.5
+    assert ItemTransition.Cut.audio_gains(0) == (1.0, 0.0)
+    assert ItemTransition.Cut.audio_gains(1) == (0.0, 1.0)
+
+    let out_f2 = item_frame([1, 2, 3, 4])?
+    let in_f2 = item_frame([1, 2, 3, 4])?
+    let output_pixels = padded_picture([1, 1, 1, 1])
+    let small_err = try {
+        let out_view: [u8] = output_pixels.view_of_mut()
+        blend_items(.Mix, in_f2.pixels, out_f2.pixels, mut out_view, 4, 2, 20, 10_001)?
+        false
+    } catch { _ => true }
+    assert small_err
+    let stride_err = try {
+        let out_view: [u8] = output_pixels.view_of_mut()
+        blend_items(.Mix, out_f2.pixels, in_f2.pixels, mut out_view, 6, 2, 20, 1)?
+        false
+    } catch { _ => true }
+    assert stride_err
+}
+
+test "item transition state machine steps inclusive endpoints" {
+    let state = ItemTransitionState.new(.Mix, 4)
+    let out_f = item_frame([200, 100, 0, 255])?
+    let in_f = item_frame([0, 50, 250, 255])?
+    ItemTransitionState.begin(mut state, .Mix, move out_f, move in_f, Rgba8.black_opaque(), 4)?
+    assert ItemTransitionState.weight_bp(state) == 0
+    let f0 = unwrap_frame(ItemTransitionState.step(mut state)?)?
+    assert (f0.pixel(0, 0) ?? Rgba8.transparent()) == Rgba8.new(200, 100, 0, 255)
+    assert ItemTransitionState.weight_bp(state) == 2_500
+    let f1 = unwrap_frame(ItemTransitionState.step(mut state)?)?
+    assert (f1.pixel(0, 0) ?? Rgba8.transparent()).r >= 149 && (f1.pixel(0, 0) ?? Rgba8.transparent()).r <= 151
+    assert ItemTransitionState.weight_bp(state) == 5_000
+    let _ = unwrap_frame(ItemTransitionState.step(mut state)?)?
+    assert ItemTransitionState.weight_bp(state) == 7_500
+    let _ = unwrap_frame(ItemTransitionState.step(mut state)?)?
+    assert ItemTransitionState.weight_bp(state) == 10_000
+    let f4 = unwrap_frame(ItemTransitionState.step(mut state)?)?
+    assert (f4.pixel(0, 0) ?? Rgba8.transparent()) == Rgba8.new(0, 50, 250, 255)
+    assert ItemTransitionState.step(mut state)? is .None
+    ItemTransitionState.reset(mut state)
+    assert ItemTransitionState.weight_bp(state) == 0
+    let out_f2 = item_frame([200, 100, 0, 255])?
+    let in_f2 = item_frame([0, 50, 250, 255])?
+    ItemTransitionState.begin_current(mut state, move out_f2, move in_f2, Rgba8.black_opaque())?
+    assert (unwrap_frame(ItemTransitionState.step(mut state)?)?.pixel(0, 0) ?? Rgba8.transparent()) == Rgba8.new(200, 100, 0, 255)
+}
+
+priv fn unwrap_frame(opt: Option<FrameBuffer>) -> FrameBuffer fails { VideoError } {
+    match opt {
+        .Some(frame) => frame.clone(),
+        .None => fail VideoError.LayoutOverflow,
+    }
+}
+
+test "transition shape endpoints and validation" {
+    let from = solid_trans(9, 7, Rgba8.new(100, 40, 20, 255))?
+    let to = solid_trans(9, 7, Rgba8.new(20, 80, 200, 255))?
+    let shapes: [TransitionShape; 12] = [
+        .Wipe, .VerticalWipe, .DiagonalWipe, .Slide, .VerticalSlide, .Zoom, .Fly,
+        .FlyRotate, .Cube, .CubeZoom, .CrossZoom, .Merge,
+    ]
+    for shape in shapes {
+        let start = render_transition(shape, from, to, 0, 5)?
+        assert start == from
+        let end = render_transition(shape, from, to, 5, 5)?
+        assert end == to
+    }
+    let zero_den = try { render_transition(.Cube, from, from, 1, 0)?; false } catch { _ => true }
+    assert zero_den
+    let over = try { render_transition(.Fly, from, from, 3, 2)?; false } catch { _ => true }
+    assert over
+    let other = solid_trans(5, 3, Rgba8.white_opaque())?
+    let mismatch = try { render_transition(.Merge, from, other, 1, 2)?; false } catch { _ => true }
+    assert mismatch
+}
+
+test "transition geometry exact rationals and trig" {
+    let fly = TransitionGeometry.new(.FlyRotate, 10, 1, 2)
+    assert fly.scale == 0.75 && fly.offset_x == 5.0
+    assert fly.sin == 1.0 && fly.cos == 0.0
+    let cube = TransitionGeometry.new(.CubeZoom, 10, 1, 2)
+    assert cube.depth == 15.0 && cube.camera == 20.0
+    let cross = TransitionGeometry.new(.CrossZoom, 10, 1, 4)
+    assert cross.scale == 1.5 && cross.second_scale == 2.5
+    assert transition_extent(7, 2, 3) == 4
+    assert transition_extent(7, 1, 0) == 7
+    assert transition_extent(7, 9, 3) == 7
+    let tiny_from = solid_trans(9, 7, Rgba8.new(100, 40, 20, 255))?
+    let tiny_to = solid_trans(9, 7, Rgba8.new(20, 80, 200, 255))?
+    let tiny = render_transition(.Cube, tiny_from, tiny_to, 1, 100_000)?
+    assert tiny == tiny_from
+}
+
+test "integer transition shapes move expected pixels" {
+    let from = column_frame(4, [10, 20, 30, 40])?
+    let to = column_frame(4, [100, 110, 120, 130])?
+    let wipe = render_transition(.Wipe, from, to, 1, 2)?
+    assert (wipe.pixel(0, 0) ?? Rgba8.transparent()).r == 100
+    assert (wipe.pixel(1, 0) ?? Rgba8.transparent()).r == 110
+    assert (wipe.pixel(2, 0) ?? Rgba8.transparent()).r == 30
+    let slide = render_transition(.Slide, from, to, 1, 2)?
+    assert (slide.pixel(0, 0) ?? Rgba8.transparent()).r == 30
+    assert (slide.pixel(1, 0) ?? Rgba8.transparent()).r == 40
+    assert (slide.pixel(2, 0) ?? Rgba8.transparent()).r == 100
+    assert (slide.pixel(3, 0) ?? Rgba8.transparent()).r == 110
+    let merge = render_transition(.Merge, from, to, 1, 2)?
+    assert (merge.pixel(0, 0) ?? Rgba8.transparent()).r == 110
+    assert (merge.pixel(1, 0) ?? Rgba8.transparent()).r == 20
+    assert (merge.pixel(2, 0) ?? Rgba8.transparent()).r == 30
+    assert (merge.pixel(3, 0) ?? Rgba8.transparent()).r == 120
+    let diag = render_transition(.DiagonalWipe, from, to, 1, 2)?
+    // width 4 + height 1 = 5; edge = extent(5, 1, 2) = 2 => columns 0,1 incoming.
+    assert (diag.pixel(0, 0) ?? Rgba8.transparent()).r == 100
+    assert (diag.pixel(1, 0) ?? Rgba8.transparent()).r == 110
+    assert (diag.pixel(2, 0) ?? Rgba8.transparent()).r == 30
+}
+
+test "geometric shapes render bounded frames" {
+    let from = solid_trans(8, 6, Rgba8.new(100, 40, 20, 255))?
+    let to = solid_trans(8, 6, Rgba8.new(20, 80, 200, 255))?
+    for shape in [TransitionShape.Fly, TransitionShape.FlyRotate, TransitionShape.Cube, TransitionShape.CubeZoom, TransitionShape.CrossZoom, TransitionShape.Zoom] {
+        let mid = render_transition(shape, from, to, 1, 2)?
+        assert mid.width == 8 && mid.height == 6
+        assert mid.pixels.len() == 8 * 6 * 4
+    }
+    let sample = sample_transition_bilinear(from, 0.0, 0.0, .None)
+    assert sample.r == 100 && sample.a == 255
+    let outside = sample_transition_bilinear(from, -5.0, 0.0, .None)
+    assert outside == Rgba8.transparent()
+}

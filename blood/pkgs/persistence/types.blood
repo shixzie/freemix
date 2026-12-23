@@ -1,0 +1,407 @@
+namespace freemix.persistence
+
+/// The persisted project schema. Mirrors `fm-model::CURRENT_SCHEMA_VERSION` (schema 118).
+/// No legacy migration paths exist: any other version is refused with `UnsupportedSchema`.
+pub const PROJECT_SCHEMA_VERSION: u64 = freemix.model.CURRENT_SCHEMA_VERSION
+pub const PERSISTENCE_SCHEMA_VERSION: u64 = 118
+
+/// Bundle layout names, ported from `fm-persistence` (`store.rs`, `autosave.rs`,
+/// `lut.rs`, `title_template.rs`, `asset.rs`, `recent.rs`).
+pub const MANIFEST_FILE_NAME: str = "project.json"
+pub const JOURNAL_DIRECTORY: str = "journal"
+pub const JOURNAL_FILE_NAME: str = "journal.log"
+pub const AUTOSAVE_DIRECTORY: str = "autosave"
+pub const AUTOSAVE_PREFIX: str = "autosave-"
+pub const AUTOSAVE_SUFFIX: str = ".json"
+pub const AUTOSAVE_GENERATION_DIGITS: u64 = 20
+pub const ASSETS_DIRECTORY: str = "assets"
+pub const LUTS_DIRECTORY: str = "luts"
+pub const TITLES_DIRECTORY: str = "titles"
+pub const TITLE_DESIGN_DIRECTORY: str = "titles"
+pub const TITLE_TEMPLATE_DIRECTORY: str = "assets/titles"
+pub const TITLE_TEMPLATE_EXTENSION: str = "fmtitle"
+pub const TITLE_DESIGN_EXTENSION: str = "fmdesign"
+pub const JOURNAL_CONTRACT: str = "freemix.mutation-journal"
+pub const SETTINGS_EXPORT_CONTRACT: str = "freemix.settings-export"
+pub const RECENT_PROJECTS_CONTRACT: str = "freemix.recent-projects"
+pub const TITLE_DESIGN_CONTRACT: str = "freemix.title-design"
+
+/// Bundle and manifest limits (`store.rs`: 4 MiB manifest).
+pub const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024
+/// Maximum supported root/asset key length (`asset.rs`: 1024 bytes).
+pub const MAX_ASSET_URI_BYTES: u64 = 1024
+pub const ASSET_URI_PREFIX: str = "asset://"
+
+/// Journal limits (`journal.rs`): 1 MiB record, 65,536 unapplied batches,
+/// 128 MiB unapplied bytes, 4 KiB progress payload.
+pub const MAX_JOURNAL_RECORD_BYTES: u64 = 1024 * 1024
+pub const MAX_JOURNAL_CHECKPOINT_BYTES: u64 = 1024 * 1024
+pub const MAX_UNAPPLIED_JOURNAL_BATCHES: u64 = 65_536
+pub const MAX_UNAPPLIED_JOURNAL_BYTES: u64 = 128 * 1024 * 1024
+pub const MAX_JOURNAL_PROGRESS_BYTES: u64 = 4 * 1024
+/// Engine receipt retention (`fm-engine::MAX_RETAINED_RECEIPTS` = 1,024).
+pub const MAX_RETAINED_RECEIPTS: u64 = 1_024
+pub const MAX_IDEMPOTENCY_KEY_BYTES: u64 = 128
+pub const MAX_COMMAND_ID_BYTES: u64 = 128
+pub const MAX_RECEIPT_CODE_BYTES: u64 = 64
+pub const MAX_RECEIPT_MESSAGE_BYTES: u64 = 256
+/// Journal line checksum width: FNV-1a 32-bit lowercase hex, matching `journal.rs::checksum`.
+pub const JOURNAL_CHECKSUM_HEX_BYTES: u64 = 8
+
+/// Autosave limits (`autosave.rs`).
+pub const DEFAULT_AUTOSAVE_GENERATIONS: u64 = 5
+pub const MAX_AUTOSAVE_GENERATIONS: u64 = 64
+
+/// Recent-projects limits (`recent.rs`).
+pub const DEFAULT_RECENT_PROJECTS: u64 = 10
+pub const MAX_RECENT_PROJECTS: u64 = 100
+pub const MAX_RECENT_PROJECTS_BYTES: u64 = 512 * 1024
+pub const MAX_RECENT_NAME_BYTES: u64 = 256
+
+/// LUT, title, asset and settings caps (`lut.rs`, `title_design.rs`,
+/// `title_template.rs`, `settings_export.rs`, `fm-titles::MAX_FONT_BYTES`).
+pub const MAX_LUT_FILE_BYTES: u64 = 16 * 1024 * 1024
+pub const MAX_LUT_NAME_BYTES: u64 = 128
+pub const MAX_TITLE_TEMPLATE_BYTES: u64 = 1024 * 1024
+pub const MAX_TITLE_DESIGN_BYTES: u64 = 2 * 1024 * 1024
+pub const MAX_TITLE_NAME_BYTES: u64 = 128
+/// Content-addressed asset byte cap: the source caps fonts at 32 MiB; media
+/// blobs stay within the same bounded envelope.
+pub const MAX_ASSET_BYTES: u64 = 32 * 1024 * 1024
+pub const MAX_SETTINGS_EXPORT_BYTES: u64 = 1024 * 1024
+pub const MAX_SETTINGS_ENTRIES: u64 = 4_096
+pub const MAX_SETTING_KEY_BYTES: u64 = 256
+pub const MAX_SETTING_KEY_SEGMENT_BYTES: u64 = 64
+pub const MAX_SETTING_KEY_SEGMENTS: u64 = 4
+pub const MAX_SETTING_TEXT_BYTES: u64 = 4_096
+pub const MAX_SECRET_BYTES: u64 = 4_096
+
+/// Typed failures for every persistence operation. No legacy migrations:
+/// unsupported schema versions fail with `UnsupportedSchema`.
+@derive(Eq, Show)
+pub enum PersistenceError {
+    NotFound { path: str }
+    NotABundle { path: str }
+    InvalidRoot { root: str }
+    InvalidName { what: str, name: str, reason: str }
+    Io { path: str, detail: str }
+    ManifestTooLarge { bytes: u64, maximum: u64 }
+    TooLarge { what: str, bytes: u64, maximum: u64 }
+    MalformedManifest { detail: str }
+    UnsupportedSchema { found: u64, expected: u64 }
+    InvalidProject { issues: u64, detail: str }
+    JournalCorrupt { line: u64, detail: str }
+    JournalTornTail { bytes: u64 }
+    JournalSequenceGap { expected: u64, found: u64 }
+    JournalRevisionGap { sequence: u64, expected_base: u64, base: u64, revision: u64 }
+    JournalUnknownCheckpoint { sequence: u64 }
+    JournalTooLarge { bytes: u64, maximum: u64 }
+    RecordTooLarge { bytes: u64, maximum: u64 }
+    UnappliedLimit { count: u64, bytes: u64 }
+    InvalidRecord { detail: str }
+    InvalidReceipt { detail: str }
+    AssetTooLarge { bytes: u64, maximum: u64 }
+    AssetCorrupt { hash: str, expected: str, actual: str }
+    MissingAsset { hash: str }
+    InvalidAssetHash { hash: str }
+    AutosaveRetention { requested: u64, maximum: u64 }
+    GenerationExhausted
+    AutosaveUnreadable { generation: u64, detail: str }
+    ForeignAutosave { found_id: u64, expected_id: u64 }
+    InvalidRecentDocument { detail: str }
+    RecentTooLarge { bytes: u64, maximum: u64 }
+    RecentContract { found: str }
+    RecentDuplicate { path: str }
+    RecentCapacity { requested: u64, maximum: u64 }
+    LutTooLarge { bytes: u64, maximum: u64 }
+    LutNotUtf8
+    LutInvalid { detail: str }
+    LutAlreadyExists { path: str }
+    LutMismatch { detail: str }
+    TitleTooLarge { bytes: u64, maximum: u64 }
+    TitleInvalid { detail: str }
+    TitleSchema { found: u64, expected: u64 }
+    TitleContract { found: str }
+    TitleAlreadyExists { path: str }
+    SettingsInvalid { detail: str }
+    SettingsTooLarge { bytes: u64, maximum: u64 }
+    SettingsContract { found: str }
+    PathEscape { path: str }
+}
+
+pub fn PersistenceError.message(e: PersistenceError) -> str {
+    match e {
+        .NotFound { path } => "`${path}` does not exist"
+        .NotABundle { path } => "`${path}` is not a .freemix directory bundle containing ${MANIFEST_FILE_NAME}"
+        .InvalidRoot { root } => "project root `${root}` is not a .freemix directory"
+        .InvalidName { what, name, reason } => "invalid ${what} `${name}`: ${reason}"
+        .Io { path, detail } => "I/O failed at `${path}`: ${detail}"
+        .ManifestTooLarge { bytes, maximum } => "manifest is ${bytes} bytes, exceeding the ${maximum}-byte maximum"
+        .TooLarge { what, bytes, maximum } => "${what} is ${bytes} bytes, exceeding the ${maximum}-byte maximum"
+        .MalformedManifest { detail } => "malformed manifest: ${detail}"
+        .UnsupportedSchema { found, expected } => "project schema ${found} is unsupported; expected ${expected}"
+        .InvalidProject { issues, detail } => "project is invalid (${issues} issue(s)): ${detail}"
+        .JournalCorrupt { line, detail } => "journal is corrupt at line ${line}: ${detail}"
+        .JournalTornTail { bytes } => "journal has a torn tail of ${bytes} byte(s)"
+        .JournalSequenceGap { expected, found } => "journal sequence gap: expected ${expected}, found ${found}"
+        .JournalRevisionGap { sequence, expected_base, base, revision } => "journal revision gap at sequence ${sequence}: expected base ${expected_base}, found base ${base} revision ${revision}"
+        .JournalUnknownCheckpoint { sequence } => "journal has no checkpoint or record at sequence ${sequence}"
+        .JournalTooLarge { bytes, maximum } => "journal is ${bytes} bytes, exceeding the ${maximum}-byte maximum"
+        .RecordTooLarge { bytes, maximum } => "journal record is ${bytes} bytes, exceeding the ${maximum}-byte maximum"
+        .UnappliedLimit { count, bytes } => "journal holds ${count} unapplied record(s) / ${bytes} byte(s), exceeding its bounds"
+        .InvalidRecord { detail } => "invalid journal record: ${detail}"
+        .InvalidReceipt { detail } => "invalid idempotency receipt: ${detail}"
+        .AssetTooLarge { bytes, maximum } => "asset is ${bytes} bytes, exceeding the ${maximum}-byte maximum"
+        .AssetCorrupt { hash, expected, actual } => "asset ${hash} is corrupt: stored digest ${actual} does not match expected ${expected}"
+        .MissingAsset { hash } => "asset `${hash}` does not exist in the bundle"
+        .InvalidAssetHash { hash } => "`${hash}` is not a lowercase 64-character SHA-256 hex digest"
+        .AutosaveRetention { requested, maximum } => "autosave retention ${requested} is outside 1..=${maximum}"
+        .GenerationExhausted => "autosave generations exhausted"
+        .AutosaveUnreadable { generation, detail } => "autosave generation ${generation} is unusable: ${detail}"
+        .ForeignAutosave { found_id, expected_id } => "autosave belongs to project ${found_id}, not project ${expected_id}"
+        .InvalidRecentDocument { detail } => "invalid recent-projects document: ${detail}"
+        .RecentTooLarge { bytes, maximum } => "recent-projects document is ${bytes} bytes, exceeding ${maximum}"
+        .RecentContract { found } => "recent-projects contract `${found}` is not `${RECENT_PROJECTS_CONTRACT}`"
+        .RecentDuplicate { path } => "recent project `${path}` is listed twice"
+        .RecentCapacity { requested, maximum } => "recent-projects capacity ${requested} is outside 1..=${maximum}"
+        .LutTooLarge { bytes, maximum } => "LUT file is ${bytes} bytes, exceeding the ${maximum}-byte maximum"
+        .LutNotUtf8 => "LUT file is not UTF-8 text"
+        .LutInvalid { detail } => "invalid .cube LUT: ${detail}"
+        .LutAlreadyExists { path } => "LUT file `${path}` already exists with different content"
+        .LutMismatch { detail } => "bundled LUT does not match the project record: ${detail}"
+        .TitleTooLarge { bytes, maximum } => "title document is ${bytes} bytes, exceeding the ${maximum}-byte maximum"
+        .TitleInvalid { detail } => "invalid title document: ${detail}"
+        .TitleSchema { found, expected } => "title document schema ${found} is unsupported; expected ${expected}"
+        .TitleContract { found } => "title design contract `${found}` is not `${TITLE_DESIGN_CONTRACT}`"
+        .TitleAlreadyExists { path } => "title document `${path}` already exists"
+        .SettingsInvalid { detail } => "invalid settings snapshot: ${detail}"
+        .SettingsTooLarge { bytes, maximum } => "settings export is ${bytes} bytes, exceeding the ${maximum}-byte maximum"
+        .SettingsContract { found } => "settings export contract `${found}` is not `${SETTINGS_EXPORT_CONTRACT}`"
+        .PathEscape { path } => "path `${path}` escapes its bundle root"
+    }
+}
+
+/// Whether `path` names a `.freemix` bundle directory (leaf is `.freemix` or
+/// has the `.freemix` extension), matching `ProjectStore::new`.
+pub fn is_bundle_root(path: str) -> bool {
+    let leaf = path_leaf(path)
+    leaf == ".freemix" || leaf.ends_with(".freemix")
+}
+
+/// The portion after the last `/` or `\`.
+pub fn path_leaf(path: str) -> str {
+    let n = path.len()
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            return path[i + 1..n].clone()
+        }
+    }
+    path.clone()
+}
+
+/// Parent directory, or `.` when there is none (matching `parent_directory`).
+pub fn path_parent(path: str) -> str {
+    let n = path.len()
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            if i == 0 {
+                return "/"
+            }
+            return path[0..i].clone()
+        }
+    }
+    "."
+}
+
+/// Joins `a` and `b` with `/`, collapsing an empty or `.` base.
+pub fn join_path(a: str, b: str) -> str {
+    if a.len() == 0 || a == "." {
+        return b.clone()
+    }
+    if a.ends_with("/") {
+        return "${a}${b}"
+    }
+    "${a}/${b}"
+}
+
+/// Validates a single portable path component (no separators, `..`, `.`,
+/// control characters, drive prefixes). Returns the name unchanged.
+pub fn sanitize_bundle_name(what: str, name: str, maximum: u64) -> str fails { PersistenceError } {
+    if name.len() == 0 || name.trim() == "" {
+        fail PersistenceError.InvalidName { what: what.clone(), name: name.clone(), reason: "must not be blank" }
+    }
+    if name.len() > maximum {
+        fail PersistenceError.InvalidName { what: what.clone(), name: name.clone(), reason: "exceeds ${maximum} bytes" }
+    }
+    if name == "." || name.contains("..") {
+        fail PersistenceError.InvalidName { what: what.clone(), name: name.clone(), reason: "must not be `.` or contain `..`" }
+    }
+    let bytes = std.bytes.of_str(name)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '/' || b == '\\' || b == ':' || b == 0 || b < 0x20 || b == 0x7f {
+            fail PersistenceError.InvalidName { what: what.clone(), name: name.clone(), reason: "contains a path separator or control character" }
+        }
+    }
+    name.clone()
+}
+
+/// Joins `relative` beneath `root`, refusing absolute paths, `..`, empty
+/// segments, or backslashes so a hostile key can never escape the bundle.
+pub fn safe_bundle_path(root: str, relative: str) -> str fails { PersistenceError } {
+    if relative.len() == 0 || relative.starts_with("/") || relative.contains("\\") || relative.contains("\0") {
+        fail PersistenceError.PathEscape { path: relative.clone() }
+    }
+    let bytes = std.bytes.of_str(relative)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < 0x20 || b == 0x7f {
+            fail PersistenceError.PathEscape { path: relative.clone() }
+        }
+    }
+    let segments = relative.split("/")
+    for segment in segments {
+        if segment == "" || segment == "." || segment == ".." {
+            fail PersistenceError.PathEscape { path: relative.clone() }
+        }
+    }
+    join_path(root, relative)
+}
+
+/// Whether `relative` is accepted by `safe_bundle_path` without touching the
+/// filesystem.
+pub fn is_safe_relative(relative: str) -> bool {
+    try {
+        let _ = safe_bundle_path("root", relative)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+/// Validates an `asset://<key>` URI using the strict source rules and returns
+/// its key. Percent decoding, query/fragment, control characters, empty and
+/// `.`/`..` segments are all refused.
+pub fn asset_uri_key(uri: str) -> str fails { PersistenceError } {
+    if uri.len() > MAX_ASSET_URI_BYTES {
+        fail PersistenceError.InvalidAssetHash { hash: uri.clone() }
+    }
+    if !uri.starts_with(ASSET_URI_PREFIX) {
+        fail PersistenceError.InvalidRecord { detail: "asset URI must start with asset://" }
+    }
+    let key = uri[ASSET_URI_PREFIX.len()..uri.len()].clone()
+    if key.len() == 0 || key.starts_with("/") || key.contains("\\") || key.contains("?") || key.contains("#") || key.contains("%") || key.contains(":") {
+        fail PersistenceError.InvalidRecord { detail: "invalid asset key in URI" }
+    }
+    let bytes = std.bytes.of_str(key)
+    for i in 0..bytes.len() {
+        if bytes[i] < 0x20 || bytes[i] == 0x7f {
+            fail PersistenceError.InvalidRecord { detail: "asset key contains control characters" }
+        }
+    }
+    let segments = key.split("/")
+    for segment in segments {
+        if segment == "" || segment == "." || segment == ".." {
+            fail PersistenceError.InvalidRecord { detail: "asset key contains an empty or traversal segment" }
+        }
+    }
+    key
+}
+
+pub fn asset_uri(key: str) -> str {
+    "${ASSET_URI_PREFIX}${key}"
+}
+
+/// Manifest path inside a bundle root.
+pub fn manifest_path(root: str) -> str {
+    join_path(root, MANIFEST_FILE_NAME)
+}
+
+pub fn journal_directory(root: str) -> str {
+    join_path(root, JOURNAL_DIRECTORY)
+}
+
+pub fn journal_path(root: str) -> str {
+    join_path(journal_directory(root), JOURNAL_FILE_NAME)
+}
+
+pub fn autosave_directory(root: str) -> str {
+    join_path(root, AUTOSAVE_DIRECTORY)
+}
+
+pub fn assets_root(root: str) -> str {
+    join_path(root, ASSETS_DIRECTORY)
+}
+
+pub fn luts_root(root: str) -> str {
+    join_path(assets_root(root), LUTS_DIRECTORY)
+}
+
+pub fn lut_path(root: str, id: u64) -> str {
+    join_path(luts_root(root), "${id}.cube")
+}
+
+pub fn title_design_path(root: str, name: str) -> str fails { PersistenceError } {
+    let safe = sanitize_bundle_name("title design name", name, MAX_TITLE_NAME_BYTES)?
+    join_path(join_path(root, TITLE_DESIGN_DIRECTORY), "${safe}.${TITLE_DESIGN_EXTENSION}")
+}
+
+pub fn title_template_path(root: str, name: str) -> str fails { PersistenceError } {
+    let safe = sanitize_bundle_name("title template name", name, MAX_TITLE_NAME_BYTES)?
+    join_path(join_path(root, TITLE_TEMPLATE_DIRECTORY), "${safe}.${TITLE_TEMPLATE_EXTENSION}")
+}
+
+/// Autosave generation file name: `autosave-<20 digits>.json`.
+pub fn autosave_generation_name(generation: u64) -> str fails { PersistenceError } {
+    if generation == 0 {
+        fail PersistenceError.InvalidRecord { detail: "autosave generation 0 is reserved" }
+    }
+    let digits = "${generation}"
+    if digits.len() > AUTOSAVE_GENERATION_DIGITS {
+        fail PersistenceError.GenerationExhausted
+    }
+    let out = std.text.Builder.new()
+    out.push_str(AUTOSAVE_PREFIX)
+    for _ in 0..(AUTOSAVE_GENERATION_DIGITS - digits.len()) {
+        out.push_byte('0')
+    }
+    out.push_str(digits)
+    out.push_str(AUTOSAVE_SUFFIX)
+    out.to_str()
+}
+
+/// Parses a canonical autosave file name; lookalikes and generation 0 yield
+/// `None`, matching `autosave.rs::parse_generation`.
+pub fn parse_autosave_generation(name: str) -> Option<u64> {
+    if name.len() <= AUTOSAVE_PREFIX.len() + AUTOSAVE_SUFFIX.len() {
+        return .None
+    }
+    if !name.starts_with(AUTOSAVE_PREFIX) || !name.ends_with(AUTOSAVE_SUFFIX) {
+        return .None
+    }
+    let start = AUTOSAVE_PREFIX.len()
+    let end = name.len() - AUTOSAVE_SUFFIX.len()
+    let digits = name[start..end].clone()
+    if digits.len() != AUTOSAVE_GENERATION_DIGITS {
+        return .None
+    }
+    let bytes = std.bytes.of_str(digits)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    let parsed = try {
+        std.text.parse_u64(digits)?
+    } catch {
+        _ => return .None
+    }
+    if parsed == 0 { .None } else { .Some(parsed) }
+}

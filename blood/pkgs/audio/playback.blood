@@ -1,0 +1,68 @@
+namespace freemix.audio
+
+/// Validate a raw audio block before handing it to the caps AudioOut sink.
+pub fn validate_playback_block(block: freemix.types.RawAudio) -> () fails { freemix.caps.SinkError } {
+    if block.channels == 0 || block.channels > 8 {
+        fail freemix.caps.SinkError.InvalidFrame
+    }
+    if block.sample_rate < MIN_SAMPLE_RATE_HZ || block.sample_rate > MAX_SAMPLE_RATE_HZ {
+        fail freemix.caps.SinkError.InvalidFrame
+    }
+    if block.samples.len() == 0 || block.samples.len() % block.channels != 0 {
+        fail freemix.caps.SinkError.InvalidFrame
+    }
+    let i: u64 = 0
+    while i < block.samples.len() {
+        if !std.f32.is_finite(block.samples[i]) {
+            fail freemix.caps.SinkError.InvalidFrame
+        }
+        i += 1
+    }
+}
+
+/// Output sink service: validates and plays rendered audio blocks.
+pub service MixOutput default MixOutput.Caps {
+    fn emit(block: freemix.types.RawAudio) fails { freemix.caps.SinkError }
+    fn emitted_blocks() -> u64
+}
+
+/// Live layer forwarding validated blocks to the hardware capability layer.
+pub layer MixOutput.Caps: MixOutput needs { freemix.caps.AudioOut } {
+    fn emit(block: freemix.types.RawAudio) fails { freemix.caps.SinkError } {
+        validate_playback_block(block)?
+        freemix.caps.AudioOut.play(block)?
+    }
+    fn emitted_blocks() -> u64 {
+        freemix.caps.AudioOut.blocks_played()
+    }
+}
+
+/// Complete in-memory audio rig: caps AudioOut memory layer plus MixOutput.
+pub bundle AudioRig = { freemix.caps.AudioOut.Memory, MixOutput.Caps }
+
+/// Copy slice samples into a validated RawAudio and emit them.
+pub fn emit_rendered_block(
+    samples: [f32],
+    channels: u64,
+    sample_rate_hz: u64,
+    pts_ns: i64,
+) -> () needs { MixOutput } fails { freemix.caps.SinkError } {
+    let owned: Vec<f32> = Vec.with_capacity(samples.len())
+    let i: u64 = 0
+    while i < samples.len() {
+        owned.push(samples[i])
+        i += 1
+    }
+    let block = freemix.types.RawAudio {
+        samples: owned,
+        channels: channels,
+        sample_rate: sample_rate_hz,
+        pts_ns: pts_ns,
+    }
+    MixOutput.emit(block)?
+}
+
+/// Convenience: return the number of emitted blocks observed through the service.
+pub fn emitted_block_count() -> u64 needs { MixOutput } {
+    MixOutput.emitted_blocks()
+}

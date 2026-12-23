@@ -1,0 +1,183 @@
+namespace freemix.daemon_statistics
+
+/// Free bytes a configured local output must have available before startup:
+/// half a gibibyte.
+pub const RECORDING_MINIMUM_FREE_BYTES: u64 = 512 * 1024 * 1024
+/// Free bytes at or below which the running output alert fires: one gibibyte.
+pub const DISK_LOW_FREE_BYTES: u64 = 1024 * 1024 * 1024
+/// Free bytes at or above which a firing output alert clears: two gibibytes.
+pub const DISK_CLEAR_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024
+/// How many path components the existing-ancestor walk inspects.
+pub const EXISTING_ANCESTOR_DEPTH_LIMIT: u64 = 64
+
+/// The small set of I/O failure kinds the preflight distinguishes.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum DiskErrorKind {
+    NotFound
+    PermissionDenied
+    Other
+}
+
+/// Failure of a configured output's disk preflight.
+@derive(Copy, Eq, Show)
+pub enum DiskPreflightError {
+    Unavailable { kind: DiskErrorKind }
+    BelowMinimum { available: u64 }
+}
+
+pub fn DiskPreflightError.message(error: DiskPreflightError) -> str {
+    match error {
+        .Unavailable { .. } => "output free space is unavailable",
+        .BelowMinimum { available } => {
+            "an output requires at least ${RECORDING_MINIMUM_FREE_BYTES} free bytes, found ${available}"
+        },
+    }
+}
+
+/// Validates a free-space reading against the configured output floor.
+pub fn preflight_available(available: u64) -> u64 fails { DiskPreflightError } {
+    if available < RECORDING_MINIMUM_FREE_BYTES {
+        fail DiskPreflightError.BelowMinimum { available: available }
+    }
+    available
+}
+
+/// Builds a policy whose hysteresis band is non-empty and finite.
+pub fn AlertPolicy.new(
+    direction: ThresholdDirection,
+    trigger: f64,
+    clear: f64,
+) -> AlertPolicy fails { StatsError } {
+    if !std.f64.is_finite(trigger) || !std.f64.is_finite(clear) {
+        fail StatsError.InvalidPolicy { detail: "alert thresholds and samples must be finite" }
+    }
+    let valid = match direction {
+        .Above => clear < trigger,
+        .Below => clear > trigger,
+    }
+    if !valid {
+        fail StatsError.InvalidPolicy { detail: "alert clear threshold must define a hysteresis band" }
+    }
+    AlertPolicy { direction: direction, trigger: trigger, clear: clear }
+}
+
+/// An inert policy that never fires (trigger 0, clear 1, Below).
+pub fn AlertPolicy.inert() -> AlertPolicy {
+    AlertPolicy { direction: ThresholdDirection.Below, trigger: 0.0, clear: 1.0 }
+}
+
+pub fn ThresholdAlert.new(policy: AlertPolicy) -> ThresholdAlert {
+    ThresholdAlert { policy: policy, state: AlertState.Inactive }
+}
+
+/// Applies one sample and reports only edge transitions. A non-finite sample
+/// leaves the state unchanged and reports `None`.
+pub fn ThresholdAlert.evaluate(mut alert: ThresholdAlert, value: f64) -> AlertTransition {
+    if !std.f64.is_finite(value) {
+        return .None
+    }
+    let fire = match alert.policy.direction {
+        .Above => value >= alert.policy.trigger,
+        .Below => value <= alert.policy.trigger,
+    }
+    let clear = match alert.policy.direction {
+        .Above => value <= alert.policy.clear,
+        .Below => value >= alert.policy.clear,
+    }
+    match alert.state {
+        .Inactive => {
+            if fire {
+                alert.state = .Firing
+                .Fired
+            } else {
+                .None
+            }
+        },
+        .Firing => {
+            if clear {
+                alert.state = .Inactive
+                .Cleared
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// Hysteretic free-space alert for configured program outputs: fires at or
+/// below `DISK_LOW_FREE_BYTES` and clears at or above `DISK_CLEAR_FREE_BYTES`.
+@derive(Copy, Show)
+pub struct DiskSpaceAlert {
+    pub alert: ThresholdAlert
+}
+
+pub fn DiskSpaceAlert.new() -> DiskSpaceAlert {
+    let policy = AlertPolicy {
+        direction: ThresholdDirection.Below,
+        trigger: DISK_LOW_FREE_BYTES.to_f64(),
+        clear: DISK_CLEAR_FREE_BYTES.to_f64(),
+    }
+    DiskSpaceAlert { alert: ThresholdAlert.new(policy) }
+}
+
+pub fn DiskSpaceAlert.observe(mut space: DiskSpaceAlert, available_bytes: u64) -> AlertTransition {
+    let transition = space.alert.evaluate(available_bytes.to_f64())
+    transition
+}
+
+pub fn DiskSpaceAlert.state(space: DiskSpaceAlert) -> AlertState {
+    space.alert.state
+}
+
+/// Disk utilization in permille, guarding a zero or unavailable total.
+pub fn disk_utilization_permille(total_bytes: u64, available_bytes: u64) -> u16 {
+    let used = total_bytes.saturating_sub(available_bytes)
+    share_permille(used, total_bytes)
+}
+
+/// Builds a disk snapshot from capacity readings and the current alert state.
+pub fn disk_snapshot(
+    total_bytes: u64,
+    available_bytes: u64,
+    alert: DiskSpaceAlert,
+) -> DiskSnapshot {
+    let used = total_bytes.saturating_sub(available_bytes)
+    DiskSnapshot {
+        total_bytes: total_bytes,
+        available_bytes: available_bytes,
+        used_bytes: used,
+        utilization_permille: share_permille(used, total_bytes),
+        alert: alert.state(),
+    }
+}
+
+/// The first existing ancestor of `path`, starting with `path` itself, walking
+/// at most `EXISTING_ANCESTOR_DEPTH_LIMIT` components. Used to measure a local
+/// HLS output directory the sink will create later.
+pub fn existing_ancestor(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let candidate: str = path.clone()
+    let depth: u64 = 0
+    while depth < EXISTING_ANCESTOR_DEPTH_LIMIT {
+        if candidate.len == 0 {
+            return .None
+        }
+        if std.sys.Fs.exists(candidate)? {
+            return .Some(candidate.clone())
+        }
+        match std.path.parent_view(candidate) {
+            .Some(parent) => {
+                if parent.len == 0 {
+                    return .None
+                }
+                let next = parent.to_owned()
+                if next == candidate {
+                    return .None
+                }
+                candidate = next
+            },
+            .None => return .None,
+        }
+        depth += 1
+    }
+    .None
+}

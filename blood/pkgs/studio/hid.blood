@@ -1,0 +1,307 @@
+namespace freemix.studio
+
+/// Linux `EV_KEY` input event type.
+pub const STUDIO_HID_EV_KEY: u16 = 1
+/// Linux `EV_REL` relative axis input event type.
+pub const STUDIO_HID_EV_REL: u16 = 2
+/// Linux `input_event` record size on a 64-bit target (16-byte timeval + 8).
+pub const STUDIO_HID_EVENT_BYTES: u64 = 24
+/// Longest HID device name accepted in a Studio trigger.
+pub const STUDIO_HID_DEVICE_MAX_BYTES: u64 = 128
+pub const STUDIO_HID_JOG_DELTA_MIN: i32 = -32_768
+pub const STUDIO_HID_JOG_DELTA_MAX: i32 = 32_768
+
+/// One whole Linux `input_event` record's fields.
+@derive(Copy, Eq, Show, std.Json)
+pub struct StudioHidEvent {
+    pub kind: u16
+    pub code: u16
+    pub value: i64
+}
+
+/// Parses one whole Linux `input_event` record (little-endian layout, 24
+/// bytes on a 64-bit target).
+pub fn studio_parse_hid_event(record: [u8]) -> Option<StudioHidEvent> {
+    if record.len() < STUDIO_HID_EVENT_BYTES {
+        return Option.None
+    }
+    let offset: u64 = STUDIO_HID_EVENT_BYTES - 8
+    let kind = record[offset].to_u16() | (record[offset + 1].to_u16() << 8)
+    let code = record[offset + 2].to_u16() | (record[offset + 3].to_u16() << 8)
+    let raw = record[offset + 4].to_u64()
+        | (record[offset + 5].to_u64() << 8)
+        | (record[offset + 6].to_u64() << 16)
+        | (record[offset + 7].to_u64() << 24)
+    let value: i64 = if raw >= 2_147_483_648 {
+        raw.to_i64() - 4_294_967_296
+    } else {
+        raw.to_i64()
+    }
+    Option.Some(StudioHidEvent { kind, code, value })
+}
+
+/// Parses whole Linux `input_event` records, ignoring a trailing partial one.
+pub fn studio_parse_hid_events(bytes: [u8]) -> Vec<StudioHidEvent> {
+    let out: Vec<StudioHidEvent> = Vec.new()
+    let record_size: u64 = STUDIO_HID_EVENT_BYTES
+    let at: u64 = 0
+    while at + record_size <= bytes.len() {
+        let chunk: [u8; 24] = [0u8; 24]
+        for i in 0..24 { chunk[i] = bytes[at + i] }
+        match studio_parse_hid_event(chunk) {
+            .Some(event) => out.push(event),
+            .None => (),
+        }
+        at += record_size
+    }
+    out
+}
+
+/// One HID panel button: its device name and Linux input key code.
+@derive(Eq, Ord, Hash, Show, std.Json)
+pub struct StudioHidTrigger {
+    pub device: str
+    pub code: u16
+}
+
+pub fn StudioHidTrigger.new(device: str, code: u16) -> Option<StudioHidTrigger> {
+    if device.trim().len() == 0 || device.len() > STUDIO_HID_DEVICE_MAX_BYTES {
+        return Option.None
+    }
+    Option.Some(StudioHidTrigger { device: device.clone(), code })
+}
+
+pub fn StudioHidTrigger.token(trigger: StudioHidTrigger) -> str {
+    "${trigger.device.len()}:${trigger.device}.${trigger.code}"
+}
+
+pub fn StudioHidTrigger.from_token(token: str) -> Option<StudioHidTrigger> {
+    let split: Option<std.text.Pair> = try {
+        .Some(std.text.split_once(token.clone(), ":")?)
+    } catch {
+        _ => .None
+    }
+    let parts = match split {
+        .Some(pair) => pair,
+        .None => return Option.None,
+    }
+    let length: Option<u64> = try {
+        .Some(std.num.parse_u64(parts.before.clone())?)
+    } catch {
+        _ => .None
+    }
+    let count = match length {
+        .Some(value) if value > 0 && value <= STUDIO_HID_DEVICE_MAX_BYTES => value
+        _ => return Option.None,
+    }
+    let rest = parts.after.clone()
+    let rest_len = rest.len()
+    if rest_len < count + 1 { return Option.None }
+    let device = rest[0..count].clone()
+    let dot = std.text.byte(rest.clone(), count)
+    if dot != '.' { return Option.None }
+    let code_text = rest[count + 1..rest_len].clone()
+    let code: Option<u16> = try {
+        .Some(std.num.parse_u16(code_text.clone())?)
+    } catch {
+        _ => .None
+    }
+    match code {
+        .Some(value) => StudioHidTrigger.new(device, value)
+        .None => Option.None,
+    }
+}
+
+/// The trigger as the console shows it: `X-keys · 59`.
+pub fn StudioHidTrigger.text(trigger: StudioHidTrigger) -> str {
+    "${trigger.device} · ${trigger.code}"
+}
+
+/// One HID button press or release.
+@derive(Eq, Show, std.Json)
+pub struct StudioHidInput {
+    pub trigger: StudioHidTrigger
+    pub pressed: bool
+}
+
+/// One HID relative axis (jog wheel) movement.
+@derive(Eq, Show, std.Json)
+pub struct StudioHidRelative {
+    pub device: str
+    pub axis: u16
+    pub delta: i32
+}
+
+/// Decodes one Linux `input_event` record as a button press or release;
+/// non-key events, autorepeats (value 2), and unusable names yield `None`.
+pub fn studio_decode_hid_key(device: str, record: [u8]) -> Option<StudioHidInput> {
+    let event = match studio_parse_hid_event(record) {
+        .Some(value) => value,
+        .None => return Option.None,
+    }
+    if event.kind != STUDIO_HID_EV_KEY || (event.value != 0 && event.value != 1) {
+        return Option.None
+    }
+    let trigger = match StudioHidTrigger.new(device.clone(), event.code) {
+        .Some(value) => value,
+        .None => return Option.None,
+    }
+    Option.Some(StudioHidInput { trigger, pressed: event.value == 1 })
+}
+
+/// Decodes whole records into button inputs, bounded to `max_events`.
+pub fn studio_decode_hid_buttons(device: str, bytes: [u8], max_events: u64) -> Vec<StudioHidInput> {
+    let out: Vec<StudioHidInput> = Vec.new()
+    if max_events == 0 { return out }
+    let record_size: u64 = STUDIO_HID_EVENT_BYTES
+    let at: u64 = 0
+    while at + record_size <= bytes.len() && out.len() < max_events {
+        let chunk: [u8; 24] = [0u8; 24]
+        for i in 0..24 { chunk[i] = bytes[at + i] }
+        match studio_decode_hid_key(device.clone(), chunk) {
+            .Some(input) => out.push(input),
+            .None => (),
+        }
+        at += record_size
+    }
+    out
+}
+
+/// Decodes one relative-axis record into a bounded jog delta.
+pub fn studio_decode_hid_relative(device: str, record: [u8]) -> Option<StudioHidRelative> {
+    let event = match studio_parse_hid_event(record) {
+        .Some(value) => value,
+        .None => return Option.None,
+    }
+    if event.kind != STUDIO_HID_EV_REL || event.value == 0 {
+        return Option.None
+    }
+    if device.trim().len() == 0 || device.len() > STUDIO_HID_DEVICE_MAX_BYTES {
+        return Option.None
+    }
+    let min: i64 = -32_768
+    let max: i64 = 32_768
+    let clamped = if event.value < min { min } else if event.value > max { max } else { event.value }
+    Option.Some(StudioHidRelative { device: device.clone(), axis: event.code, delta: clamped.to_i32() })
+}
+
+priv fn studio_ascii_lower(s: str) -> str {
+    let out = s.clone()
+    let letter: u8 = 'A'
+    while letter <= 'Z' {
+        out = std.text.replace_ascii_byte(out.clone(), letter, letter + 32)
+        letter += 1
+    }
+    out
+}
+
+/// Whether a device name names an X-keys button panel (`X-keys`, `XK-`,
+/// or `xkeys`).
+pub fn studio_is_xkeys_panel(name: str) -> bool {
+    let lower = studio_ascii_lower(name.clone())
+    lower.contains("x-keys") || lower.contains("xkeys") || lower.contains("xk-")
+}
+
+/// How a HID panel control is bound in the console: a virtual keyboard
+/// shortcut chord, or a jog-wheel delta on an output axis.
+@derive(Eq, Show, std.Json)
+pub enum StudioHidVirtualTarget {
+    ShortcutChord { key: str, modifiers: freemix.automation.Modifiers, scope: str }
+    JogDelta { axis: u16 }
+}
+
+@derive(Eq, Show)
+pub struct StudioHidBindingRule {
+    pub trigger: StudioHidTrigger
+    pub target: StudioHidVirtualTarget
+}
+
+@derive(Eq, Show)
+pub enum StudioHidVirtualEvent {
+    ShortcutChord { key: str, modifiers: freemix.automation.Modifiers, scope: str }
+    JogDelta { device: str, axis: u16, delta: i32 }
+    Button { input: StudioHidInput }
+}
+
+pub fn studio_hid_shortcut_chord(
+    key: str,
+    modifiers: freemix.automation.Modifiers,
+    scope: str,
+) -> StudioHidVirtualEvent {
+    StudioHidVirtualEvent.ShortcutChord { key: key.clone(), modifiers, scope: scope.clone() }
+}
+
+pub fn studio_hid_jog_event(device: str, axis: u16, delta: i32) -> StudioHidVirtualEvent {
+    StudioHidVirtualEvent.JogDelta { device: device.clone(), axis, delta }
+}
+
+pub fn studio_hid_lookup_target(rules: Vec<StudioHidBindingRule>, trigger: StudioHidTrigger) -> Option<StudioHidVirtualTarget> {
+    for rule in rules {
+        if rule.trigger == trigger {
+            return Option.Some(rule.target.clone())
+        }
+    }
+    Option.None
+}
+
+/// Converts a HID button press through its binding: a bound chord becomes a
+/// virtual shortcut chord on press (releases are ignored), an unbound button
+/// becomes a raw button event, and a press bound to a jog target becomes one
+/// jog step.
+pub fn studio_hid_button_virtual_event(
+    input: StudioHidInput,
+    target: Option<StudioHidVirtualTarget>,
+) -> Option<StudioHidVirtualEvent> {
+    match target {
+        .Some(.ShortcutChord { key, modifiers, scope }) => {
+            if input.pressed {
+                Option.Some(StudioHidVirtualEvent.ShortcutChord { key: key.clone(), modifiers, scope: scope.clone() })
+            } else {
+                Option.None
+            }
+        }
+        .Some(.JogDelta { axis }) => {
+            if input.pressed {
+                Option.Some(StudioHidVirtualEvent.JogDelta {
+                    device: input.trigger.device.clone()
+                    axis
+                    delta: 1
+                })
+            } else {
+                Option.None
+            }
+        }
+        .None => Option.Some(StudioHidVirtualEvent.Button { input: input.clone() })
+    }
+}
+
+/// Converts a relative jog event through its binding into a bounded jog delta.
+pub fn studio_hid_relative_virtual_event(
+    relative: StudioHidRelative,
+    target: Option<StudioHidVirtualTarget>,
+) -> Option<StudioHidVirtualEvent> {
+    match target {
+        .Some(.JogDelta { axis }) => Option.Some(StudioHidVirtualEvent.JogDelta {
+            device: relative.device.clone()
+            axis
+            delta: relative.delta
+        }),
+        _ => Option.None,
+    }
+}
+
+/// Maps a virtual HID shortcut chord onto the automation shortcut trigger.
+pub fn studio_hid_virtual_to_trigger_input(
+    event: StudioHidVirtualEvent,
+    at_ms: u64,
+) -> Option<freemix.automation.TriggerInput> {
+    match event {
+        .ShortcutChord { key, modifiers, scope } => Option.Some(freemix.automation.TriggerInput.Shortcut {
+            key: key.clone()
+            modifiers
+            scope: scope.clone()
+            at_ms
+        }),
+        .JogDelta { .. } | .Button { .. } => Option.None,
+    }
+}

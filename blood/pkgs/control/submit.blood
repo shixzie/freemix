@@ -1,0 +1,476 @@
+namespace freemix.control
+
+// ---------------------------------------------------------------------------
+// Single-writer command submission: validate -> authorize -> idempotent
+// replay -> deadline -> protocol mapping -> engine prepare -> persist before
+// commit -> engine commit -> publish durable batch + runtime tracking.
+// ---------------------------------------------------------------------------
+
+pub fn protocol_fields_from_command(
+    fields: Vec<freemix.command.FieldIssue>,
+) -> Vec<freemix.protocol.FieldIssue> {
+    let out: Vec<freemix.protocol.FieldIssue> = Vec.new()
+    for issue in fields {
+        out.push(freemix.protocol.FieldIssue.new(
+            issue.field.clone(),
+            issue.code.clone(),
+            issue.message.clone(),
+        ))
+    }
+    out
+}
+
+pub fn refusal_code_from_rejection(code: freemix.command.RejectionCode) -> Option<freemix.protocol.RefusalCode> {
+    match code {
+        .PermissionDenied => .Some(freemix.protocol.RefusalCode.PermissionDenied)
+        .DeadlineExceeded => .Some(freemix.protocol.RefusalCode.DeadlineExceeded)
+        .RevisionConflict => .Some(freemix.protocol.RefusalCode.RevisionConflict)
+        .InvalidCommand => .Some(freemix.protocol.RefusalCode.InvalidCommand)
+        .NotFound => .Some(freemix.protocol.RefusalCode.NotFound)
+        .Conflict => .Some(freemix.protocol.RefusalCode.Conflict)
+        .Unavailable => .Some(freemix.protocol.RefusalCode.Unavailable)
+        .ResourceExhausted => .Some(freemix.protocol.RefusalCode.ResourceExhausted)
+        .Internal => .Some(freemix.protocol.RefusalCode.Internal)
+    }
+}
+
+pub fn command_result_from_receipt(
+    receipt: freemix.command.CommandReceipt<Vec<freemix.engine.EngineOutcome>>,
+) -> freemix.protocol.CommandResult {
+    match receipt.clone() {
+        .Accepted { command_id, acceptance } => {
+            let scheduled: Option<u64> = if acceptance.result.len() > 0 {
+                acceptance.result[0].scheduled_frame
+            } else {
+                Option.None
+            }
+            freemix.protocol.CommandResult.Accepted {
+                id: command_id.as_str()
+                revision: acceptance.revision.value
+                scheduled_frame: scheduled
+            }
+        }
+        .Rejected { command_id, rejection } => {
+            let inner = rejection.rejection.clone()
+            let fields = protocol_fields_from_command(inner.fields.clone())
+            freemix.protocol.CommandResult.Rejected {
+                id: command_id.as_str()
+                code: inner.code.as_str()
+                message: inner.message.clone()
+                fields
+                current_revision: rejection.current_revision.value
+                retryable: inner.retryable
+                reason: refusal_code_from_rejection(inner.code)
+            }
+        }
+    }
+}
+
+pub fn refused_result(
+    id: str,
+    refusal: ControlRefusal,
+    current_revision: u64,
+) -> freemix.protocol.CommandResult {
+    let fields: Vec<freemix.protocol.FieldIssue> = [
+        freemix.protocol.FieldIssue.new(
+            refusal.field.clone(),
+            refusal.issue.clone(),
+            refusal.message.clone(),
+        )
+    ].to_vec()
+    freemix.protocol.CommandResult.Rejected {
+        id: id.clone()
+        code: refusal.code.clone()
+        message: refusal.message.clone()
+        fields
+        current_revision
+        retryable: refusal.retryable
+        reason: refusal.reason
+    }
+}
+
+fn forbidden_result(id: str, current_revision: u64, detail: str) -> freemix.protocol.CommandResult {
+    let fields: Vec<freemix.protocol.FieldIssue> = [
+        freemix.protocol.FieldIssue.new(
+            "role".clone(),
+            "permission_denied".clone(),
+            detail.clone(),
+        )
+    ].to_vec()
+    freemix.protocol.CommandResult.Rejected {
+        id: id.clone()
+        code: "forbidden".clone()
+        message: "caller role is not authorized for this command".clone()
+        fields
+        current_revision
+        retryable: false
+        reason: Option.Some(freemix.protocol.RefusalCode.PermissionDenied)
+    }
+}
+
+fn simple_rejected(
+    id: str,
+    code: str,
+    message: str,
+    current_revision: u64,
+    retryable: bool,
+    reason: Option<freemix.protocol.RefusalCode>,
+) -> freemix.protocol.CommandResult {
+    freemix.protocol.CommandResult.Rejected {
+        id: id.clone()
+        code: code.clone()
+        message: message.clone()
+        fields: Vec.new()
+        current_revision
+        retryable
+        reason
+    }
+}
+
+/// Validates and authorizes one caller command through the `AuthGate` service.
+/// CallerContext roles map through `protocol_role_to_auth_role`; protocol
+/// `Replay` has no fm-auth role and is denied (matching fm-server).
+fn authorize_submit(
+    caller: freemix.ingress.CallerContext,
+    payload: freemix.protocol.CommandPayload,
+) -> Result<(), ControlRefusal> needs { freemix.auth.AuthGate } {
+    let auth_role = match protocol_role_to_auth_role(caller.role) {
+        .Some(value) => value,
+        .None => return .Err(ControlRefusal {
+            code: "forbidden".clone()
+            message: "protocol role replay has no authorization mapping".clone()
+            field: "role".clone()
+            issue: "role_denied".clone()
+            retryable: false
+            reason: Option.Some(freemix.protocol.RefusalCode.PermissionDenied)
+        }),
+    }
+    let user = try {
+        freemix.auth.UserId.new("user-${caller.principal_id}")?
+    } catch {
+        _ => return .Err(ControlRefusal {
+            code: "forbidden".clone()
+            message: "caller principal identity is invalid".clone()
+            field: "principal".clone()
+            issue: "invalid_principal".clone()
+            retryable: false
+            reason: Option.Some(freemix.protocol.RefusalCode.PermissionDenied)
+        }),
+    }
+    let session = try {
+        freemix.auth.SessionId.new("session-${caller.session_id}")?
+    } catch {
+        _ => return .Err(ControlRefusal {
+            code: "forbidden".clone()
+            message: "caller session identity is invalid".clone()
+            field: "session".clone()
+            issue: "invalid_session".clone()
+            retryable: false
+            reason: Option.Some(freemix.protocol.RefusalCode.PermissionDenied)
+        }),
+    }
+    let principal = freemix.auth.Principal.for_role(user, session, auth_role)
+    let action = payload_required_action(payload)
+    let denied = try {
+        freemix.auth.AuthGate.authorize(principal, action)?
+        false
+    } catch {
+        _ => true
+    }
+    if denied {
+        return .Err(ControlRefusal {
+            code: "forbidden".clone()
+            message: "caller role is not authorized for this command".clone()
+            field: "role".clone()
+            issue: "permission_denied".clone()
+            retryable: false
+            reason: Option.Some(freemix.protocol.RefusalCode.PermissionDenied)
+        })
+    }
+    .Ok(())
+}
+
+fn submission_envelope<C>(
+    id: str,
+    key: str,
+    move command: C,
+    expected_revision: Option<u64>,
+    deadline_ms: Option<u64>,
+) -> freemix.command.CommandEnvelope<C> {
+    freemix.command.CommandEnvelope {
+        id: freemix.command.CommandId.new(id.clone())
+        idempotency_key: freemix.command.IdempotencyKey.new(key.clone())
+        expected_revision: match expected_revision {
+            .Some(value) => Option.Some(freemix.command.Revision.new(value))
+            .None => Option.None
+        }
+        deadline: match deadline_ms {
+            .Some(value) => Option.Some(freemix.command.Deadline.from_millis(value))
+            .None => Option.None
+        }
+        command
+    }
+}
+
+fn scheduled_frame_of_outcomes(outcomes: Vec<freemix.engine.EngineOutcome>) -> Option<u64> {
+    if outcomes.len() == 0 {
+        return Option.None
+    }
+    outcomes[0].scheduled_frame
+}
+
+pub fn tick_control(
+    mut core: ControlCore,
+    frame: u64,
+    now_ms: u64,
+) -> freemix.engine.TickResult {
+    ControlCore.tick(mut core, frame, now_ms)
+}
+
+/// The single-writer submit transition. Callers hold the authority mutex.
+/// Persistence (`append_accepted` / checkpoint) always happens BEFORE
+/// `engine.commit`; on replay or rejection nothing is appended or committed.
+pub fn control_submit_at(
+    mut core: ControlCore,
+    caller: freemix.ingress.CallerContext,
+    cmd: freemix.protocol.CommandMessage,
+    now_ms: u64,
+) -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
+    // (a) Wire validation.
+    let validation: Result<(), freemix.protocol.WireError> = try {
+        freemix.protocol.CommandMessage.validate(cmd.clone())?
+        Result.Ok(())
+    } catch {
+        error => Result.Err(error)
+    }
+    match validation {
+        .Ok(()) => ()
+        .Err(error) => {
+            let structured = error.to_structured()
+            let reason: Option<freemix.protocol.RefusalCode> = if error is freemix.protocol.WireError.UnsupportedVersion { .. } {
+                Option.Some(freemix.protocol.RefusalCode.UnsupportedProtocolVersion)
+            } else {
+                Option.Some(freemix.protocol.RefusalCode.InvalidCommand)
+            }
+            return freemix.protocol.CommandResult.Rejected {
+                id: cmd.id.clone()
+                code: structured.code.clone()
+                message: structured.message.clone()
+                fields: structured.fields.clone()
+                current_revision: core.revision()
+                retryable: structured.retryable
+                reason
+            }
+        }
+    }
+
+    // (b) Authorization through the live AuthGate policy.
+    match authorize_submit(caller, cmd.payload.clone()) {
+        .Ok(()) => ()
+        .Err(refusal) => return refused_result(cmd.id.clone(), refusal, core.revision()),
+    }
+
+    // (c) Idempotent replay BEFORE deadline/revision checks.
+    let existing = freemix.engine.authority_receipt(
+        core.engine,
+        freemix.command.IdempotencyKey.new(cmd.idempotency_key.clone()),
+    )
+    match existing {
+        .Some(receipt) => return command_result_from_receipt(receipt),
+        .None => ()
+    }
+
+    // (d) Explicit deadline refusal before doing any work.
+    if cmd.deadline_exceeded(now_ms) {
+        return simple_rejected(
+            cmd.id.clone(),
+            "deadline_exceeded".clone(),
+            "command deadline exceeded".clone(),
+            core.revision(),
+            true,
+            Option.Some(freemix.protocol.RefusalCode.DeadlineExceeded),
+        )
+    }
+
+    // (e) Pure protocol -> engine mapping (never silently drops).
+    let plan = match command_payload_to_engine_plan(
+        cmd.payload.clone(),
+        core.show(),
+        core.now_frame,
+    ) {
+        .Ok(value) => value
+        .Err(refusal) => return refused_result(cmd.id.clone(), refusal, core.revision()),
+    }
+    if plan.commands.len() == 0 {
+        let refusal = ControlRefusal.invalid("payload", "empty_plan", "command produced no engine command")
+        return refused_result(cmd.id.clone(), refusal, core.revision())
+    }
+
+    // (f) Side-effect-free preparation against a draft ShowState.
+    let prepared_outcome: freemix.command.PrepareOutcome<freemix.engine.ShowState, Vec<freemix.engine.EngineOutcome>, freemix.engine.EngineEvent> = if plan.commands.len() == 1 {
+        let envelope = submission_envelope(
+            cmd.id.clone(),
+            cmd.idempotency_key.clone(),
+            plan.commands[0].clone(),
+            cmd.expected_revision,
+            cmd.deadline_ms,
+        )
+        freemix.engine.prepare(core.engine, envelope, now_ms)
+    } else {
+        let tx_result: Result<freemix.command.Transaction<freemix.engine.EngineCommand>, freemix.command.TransactionError> = try {
+            .Ok(freemix.command.Transaction.new(plan.commands.clone())?)
+        } catch {
+            error => .Err(error)
+        }
+        let transaction = match tx_result {
+            .Ok(value) => value,
+            .Err(_) => {
+                let refusal = ControlRefusal.invalid("payload", "invalid_transaction", "command plan is not a valid transaction")
+                return refused_result(cmd.id.clone(), refusal, core.revision())
+            }
+        }
+        let envelope = submission_envelope(
+            cmd.id.clone(),
+            cmd.idempotency_key.clone(),
+            move transaction,
+            cmd.expected_revision,
+            cmd.deadline_ms,
+        )
+        freemix.engine.prepare_batch(core.engine, envelope, now_ms)
+    }
+
+    match prepared_outcome {
+        .Replayed { outcome } => command_result_from_receipt(outcome.receipt),
+        .Prepared { prepared } => {
+            let receipt_snapshot = prepared.receipt()
+            match receipt_snapshot.clone() {
+                .Accepted { command_id, acceptance } => {
+                    // Persist BEFORE commit: journal accepted record + receipt.
+                    let draft_show = prepared.draft()
+                    let new_revision = acceptance.revision.value
+                    let scheduled_frame = scheduled_frame_of_outcomes(acceptance.result.clone())
+                    let target_frame: u64 = match scheduled_frame {
+                        .Some(value) => value
+                        .None => 0u64
+                    }
+                    match core.bundle_root.clone() {
+                        .Some(root) => {
+                            let payload_json = std.json.encode(cmd.payload.clone())
+                            let base_revision = new_revision - 1
+                            let mutation = try {
+                                freemix.persistence.ProjectPersistence.append_accepted(
+                                    root.clone()
+                                    base_revision
+                                    cmd.idempotency_key.clone()
+                                    cmd.id.clone()
+                                    payload_json
+                                    target_frame
+                                )?
+                            } catch {
+                                error => fail authority_error_from_persistence(error)
+                            }
+                            core.journal_sequence = mutation.sequence
+                            let next_commits = core.commits_since_checkpoint.saturating_add(1)
+                            let count_due = core.checkpoint_interval_commits > 0 && next_commits >= core.checkpoint_interval_commits
+                            let elapsed = now_ms.saturating_sub(core.last_checkpoint_ms)
+                            let time_due = core.checkpoint_interval_ms > 0 && elapsed >= core.checkpoint_interval_ms
+                            if count_due || time_due {
+                                let draft_project = project_from_show(core.project_template.clone(), draft_show.clone())
+                                let _ = try {
+                                    freemix.persistence.ProjectPersistence.checkpoint(
+                                        root.clone()
+                                        draft_project.clone()
+                                        mutation.sequence
+                                    )?
+                                } catch {
+                                    error => fail authority_error_from_persistence(error)
+                                }
+                                core.project_template = draft_project
+                                core.commits_since_checkpoint = 0
+                                core.last_checkpoint_ms = now_ms
+                            } else {
+                                core.commits_since_checkpoint = next_commits
+                            }
+                        }
+                        .None => {}
+                    }
+
+                    // Commit staged draft in memory.
+                    let committed = try {
+                        freemix.engine.commit(mut core.engine, prepared)?
+                    } catch {
+                        _ => {
+                            return simple_rejected(
+                                cmd.id.clone(),
+                                "revision_conflict".clone(),
+                                "commit authority became stale".clone(),
+                                core.revision(),
+                                true,
+                                Option.Some(freemix.protocol.RefusalCode.RevisionConflict),
+                            )
+                        }
+                    }
+                    let committed_receipt = committed.receipt.clone()
+                    let committed_events = committed.events.clone()
+                    let accepted_id = match committed_receipt.clone() {
+                        .Accepted { command_id: actual_id, .. } => actual_id.as_str(),
+                        .Rejected { .. } => command_id.as_str(),
+                    }
+
+                    // Publish durable batch (one per revision; >=1 event).
+                    let new_show = freemix.engine.authority_show(core.engine)
+                    let summary = "{\"revision\":${new_revision}}"
+                    let batch = durable_batch_from_engine(
+                        core.server.clone()
+                        new_revision
+                        new_show.clone()
+                        committed_events
+                        summary,
+                    )
+                    core.retain_batch(batch)
+
+                    // Schedule volatile realization tracking for the commit.
+                    let frame = core.now_frame
+                    let runtime_events: Vec<freemix.engine.EngineRuntimeEvent> = if plan.commands.len() == 1 {
+                        freemix.engine.track_commit(mut core.runtime, new_revision, plan.commands[0].clone(), frame)
+                    } else {
+                        let domains: Vec<freemix.engine.EngineDomain> = Vec.new()
+                        for command in plan.commands {
+                            for domain in freemix.engine.scheduled_domains(command) {
+                                if !domains.contains(domain.clone()) {
+                                    domains.push(domain)
+                                }
+                            }
+                        }
+                        freemix.engine.runtime_begin(mut core.runtime, new_revision, domains, frame)
+                    }
+                    core.retain_runtime_events(runtime_events)
+                    core.now_ms = now_ms
+                    freemix.protocol.CommandResult.Accepted {
+                        id: accepted_id
+                        revision: new_revision
+                        scheduled_frame
+                    }
+                }
+                .Rejected { .. } => {
+                    let committed = try {
+                        freemix.engine.commit(mut core.engine, prepared)?
+                    } catch {
+                        _ => {
+                            return simple_rejected(
+                                cmd.id.clone(),
+                                "revision_conflict".clone(),
+                                "commit authority became stale".clone(),
+                                core.revision(),
+                                true,
+                                Option.Some(freemix.protocol.RefusalCode.RevisionConflict),
+                            )
+                        }
+                    }
+                    core.now_ms = now_ms
+                    command_result_from_receipt(committed.receipt)
+                }
+            }
+        }
+    }
+}

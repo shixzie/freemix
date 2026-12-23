@@ -1,0 +1,1095 @@
+namespace freemix.api
+
+/// Maximum `XPath` expression length accepted by `xml_text`.
+pub const MAX_XPATH_BYTES: u64 = 1_024
+/// Maximum number of location steps in one `XPath` expression.
+pub const MAX_XPATH_STEPS: u64 = 16
+/// Maximum number of predicates on one location step.
+pub const MAX_XPATH_PREDICATES: u64 = 4
+/// Maximum number of union operands in one `XPath` expression.
+pub const MAX_XPATH_PATHS: u64 = 4
+/// Maximum nesting depth of a numeric predicate expression.
+pub const MAX_XPATH_EXPRESSION_DEPTH: u64 = 8
+
+/// Errors from evaluating an `XMLTEXT` `XPath` expression.
+@derive(Eq, Show)
+pub enum VmixXPathError {
+    Empty
+    TooLong
+    TooComplex
+    Syntax { reason: str }
+    NotFound
+}
+
+pub fn VmixXPathError.text(error: VmixXPathError) -> str {
+    match error {
+        .Empty => "empty XPath"
+        .TooLong => "XPath exceeds the byte limit"
+        .TooComplex => "XPath exceeds the step or predicate limit"
+        .Syntax { reason } => "unsupported XPath: ${reason}"
+        .NotFound => "XPath selected no node"
+    }
+}
+
+@derive(Eq, Show)
+priv struct XAttr {
+    name: str
+    value: str
+}
+
+@derive(Eq, Show)
+priv struct XNode {
+    name: str
+    attrs: Vec<XAttr>
+    text: str
+    children: Vec<u64>
+    parent: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+priv enum XAxis {
+    Child
+    Descendant
+    SelfAxis
+    Parent
+    Ancestor
+    FollowingSibling
+    PrecedingSibling
+}
+
+@derive(Copy, Eq, Show)
+priv enum XComparison {
+    Eq
+    NotEq
+    Less
+    LessOrEqual
+    Greater
+    GreaterOrEqual
+}
+
+@derive(Eq, Show)
+priv enum XNumExpr {
+    Integer(i64)
+    Attribute(str)
+    AttributeLength(str)
+    Position
+    Last
+    Count { name: Option<str>, descendant: bool }
+    Add(XNumExpr, XNumExpr)
+    Subtract(XNumExpr, XNumExpr)
+    Multiply(XNumExpr, XNumExpr)
+    Divide(XNumExpr, XNumExpr)
+    Modulo(XNumExpr, XNumExpr)
+}
+
+@derive(Eq, Show)
+priv enum XPredicate {
+    Position(u64)
+    Attribute { name: str, value: str }
+    AttributeContains { name: str, value: str }
+    AttributeStartsWith { name: str, value: str }
+    Numeric { left: XNumExpr, comparison: XComparison, right: XNumExpr }
+}
+
+@derive(Eq, Show)
+priv struct XStep {
+    name: Option<str>
+    axis: XAxis
+    predicates: Vec<XPredicate>
+}
+
+@derive(Eq, Show)
+priv struct XPathPath {
+    steps: Vec<XStep>
+    attribute: Option<str>
+}
+
+@derive(Eq, Show)
+priv struct XSelection {
+    node: u64
+    attribute: Option<str>
+}
+
+priv fn x_attr(doc: Vec<XNode>, node: u64, name: str) -> Option<str> {
+    for attr in doc[node].attrs {
+        if attr.name == name {
+            return .Some(attr.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn x_leaf(name: str, text: str) -> XNode {
+    XNode {
+        name: name.clone(),
+        attrs: [],
+        text: text.clone(),
+        children: [],
+        parent: .None,
+    }
+}
+
+priv fn x_node_with_attrs(name: str, attrs: Vec<XAttr>, text: str) -> XNode {
+    XNode {
+        name: name.clone(),
+        attrs: attrs.clone(),
+        text: text.clone(),
+        children: [],
+        parent: .None,
+    }
+}
+
+priv fn x_attr_pair(name: str, value: str) -> XAttr {
+    XAttr { name: name.clone(), value: value.clone() }
+}
+
+priv fn x_add_node(mut doc: Vec<XNode>, parent: u64, move node: XNode) -> u64 {
+    let index = doc.len()
+    node.parent = .Some(parent)
+    doc[parent].children.push(index)
+    doc.push(node)
+    index
+}
+
+priv fn x_add_leaf(mut doc: Vec<XNode>, parent: u64, name: str, text: str) -> u64 {
+    x_add_node(mut doc, parent, x_leaf(name, text))
+}
+
+priv fn x_add_child(mut doc: Vec<XNode>, parent: u64, move node: XNode) -> u64 {
+    x_add_node(mut doc, parent, node)
+}
+
+priv fn x_build_document(state: VmixCompatState) -> Vec<XNode> {
+    let doc: Vec<XNode> = []
+    let root = XNode { name: "vmix", attrs: [], text: "", children: [], parent: .None }
+    doc.push(root)
+    x_add_leaf(mut doc, 0, "version", state.version.clone())
+    let inputs_index = x_add_leaf(mut doc, 0, "inputs", "")
+    for index in 0..state.inputs.len() {
+        let input = state.inputs[index]
+        let attrs: Vec<XAttr> = [
+            x_attr_pair("key", vmix_uuid(input.id)),
+            x_attr_pair("number", "${index + 1}"),
+            x_attr_pair("type", input.kind.clone()),
+            x_attr_pair("title", input.title.clone()),
+        ]
+        let input_index = x_add_child(mut doc, inputs_index, x_node_with_attrs("input", attrs, input.title.clone()))
+        for field_index in 0..input.text_fields.len() {
+            let field = input.text_fields[field_index]
+            let field_attrs: Vec<XAttr> = [
+                x_attr_pair("index", "${field_index}"),
+                x_attr_pair("name", field.name.clone()),
+            ]
+            x_add_child(mut doc, input_index, x_node_with_attrs("text", field_attrs, field.value.clone()))
+        }
+        match input.state {
+            .Some(value) => { let _ = x_add_leaf(mut doc, input_index, "state", value.clone()) },
+            .None => (),
+        }
+        match input.position_ms {
+            .Some(position) => { let _ = x_add_leaf(mut doc, input_index, "position", "${position}") },
+            .None => (),
+        }
+        match input.duration_ms {
+            .Some(duration) => { let _ = x_add_leaf(mut doc, input_index, "duration", "${duration}") },
+            .None => (),
+        }
+        match input.muted {
+            .Some(muted) => { let _ = x_add_leaf(mut doc, input_index, "muted", if muted { "True" } else { "False" }) },
+            .None => (),
+        }
+        match input.volume_percent {
+            .Some(volume) => { let _ = x_add_leaf(mut doc, input_index, "volume", "${volume}") },
+            .None => (),
+        }
+    }
+    let overlays_index = x_add_leaf(mut doc, 0, "overlays", "")
+    for index in 0..state.overlays.len() {
+        let text = match state.overlays[index] {
+            .Some(input) => match state.ordinal(input) {
+                .Some(ordinal) => "${ordinal}",
+                .None => "",
+            },
+            .None => "",
+        }
+        let attrs: Vec<XAttr> = [x_attr_pair("number", "${index + 1}")]
+        let _ = x_add_child(mut doc, overlays_index, x_node_with_attrs("overlay", attrs, text))
+    }
+    let outputs_index = x_add_leaf(mut doc, 0, "outputs", "")
+    for index in 0..state.outputs.len() {
+        let text = match state.outputs[index] {
+            .Some(input) => match state.ordinal(input) {
+                .Some(ordinal) => "${ordinal}",
+                .None => "",
+            },
+            .None => "",
+        }
+        let attrs: Vec<XAttr> = [x_attr_pair("number", "${index + 1}")]
+        let _ = x_add_child(mut doc, outputs_index, x_node_with_attrs("output", attrs, text))
+    }
+    let transitions_index = x_add_leaf(mut doc, 0, "transitions", "")
+    let transition_attrs: Vec<XAttr> = [x_attr_pair("number", "1")]
+    let transition_index = x_add_child(mut doc, transitions_index, x_node_with_attrs("transition", transition_attrs, ""))
+    let _ = x_add_leaf(mut doc, transition_index, "effect", freemix.protocol.TransitionFavoriteEffect.token(state.transition_effect))
+    let _ = x_add_leaf(mut doc, transition_index, "duration_millis", "${state.transition_millis}")
+    let _ = x_add_leaf(mut doc, 0, "preview", "${state.ordinal(state.preview) ?? 0}")
+    let _ = x_add_leaf(mut doc, 0, "active", "${state.ordinal(state.active) ?? 0}")
+    let _ = x_add_leaf(mut doc, 0, "recording", if state.recording { "True" } else { "False" })
+    let _ = x_add_leaf(mut doc, 0, "streaming", if state.streaming { "True" } else { "False" })
+    doc
+}
+
+priv fn x_string_value(doc: Vec<XNode>, node: u64, mut out: str) {
+    out.push(doc[node].text)
+    for child in doc[node].children {
+        x_string_value(doc, child, mut out)
+    }
+}
+
+priv fn x_collect_descendants(doc: Vec<XNode>, node: u64, mut out: Vec<u64>) {
+    for child in doc[node].children {
+        out.push(child)
+        x_collect_descendants(doc, child, mut out)
+    }
+}
+
+priv fn x_sibling_candidates(doc: Vec<XNode>, node: u64, following: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let parent = match doc[node].parent {
+        .Some(parent) => parent,
+        .None => return out,
+    }
+    let siblings = doc[parent].children
+    let found = false
+    let index: u64 = 0
+    for i in 0..siblings.len() {
+        if siblings[i] == node {
+            found = true
+            index = i
+            break
+        }
+    }
+    if !found { return out }
+    if following {
+        for i in (index + 1)..siblings.len() {
+            out.push(siblings[i])
+        }
+    } else {
+        for i in 0..index {
+            out.push(siblings[i])
+        }
+    }
+    out
+}
+
+priv fn x_step_candidates(doc: Vec<XNode>, node: u64, axis: XAxis) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match axis {
+        .Child => {
+            for child in doc[node].children {
+                out.push(child)
+            }
+        }
+        .Descendant => x_collect_descendants(doc, node, mut out),
+        .SelfAxis => out.push(node),
+        .Parent => match doc[node].parent {
+            .Some(parent) => out.push(parent),
+            .None => (),
+        },
+        .Ancestor => {
+            let current = node
+            loop {
+                match doc[current].parent {
+                    .Some(parent) => {
+                        out.push(parent)
+                        current = parent
+                    }
+                    .None => break,
+                }
+            }
+        }
+        .FollowingSibling => return x_sibling_candidates(doc, node, true),
+        .PrecedingSibling => return x_sibling_candidates(doc, node, false),
+    }
+    out
+}
+
+priv fn x_i64_checked_add(a: i64, b: i64) -> Option<i64> {
+    if b > 0i64 && a > 9_223_372_036_854_775_807i64 - b { return .None }
+    if b < 0i64 && a < -9_223_372_036_854_775_808i64 - b { return .None }
+    .Some(a + b)
+}
+
+priv fn x_i64_checked_sub(a: i64, b: i64) -> Option<i64> {
+    if b < 0i64 && a > 9_223_372_036_854_775_807i64 + b { return .None }
+    if b > 0i64 && a < -9_223_372_036_854_775_808i64 + b { return .None }
+    .Some(a - b)
+}
+
+priv fn x_i64_checked_mul(a: i64, b: i64) -> Option<i64> {
+    if a == 0i64 || b == 0i64 { return .Some(0i64) }
+    if a == 1i64 { return .Some(b) }
+    if b == 1i64 { return .Some(a) }
+    if a == -1i64 {
+        if b == -9_223_372_036_854_775_808i64 { return .None }
+        return .Some(-b)
+    }
+    if b == -1i64 {
+        if a == -9_223_372_036_854_775_808i64 { return .None }
+        return .Some(-a)
+    }
+    let product = a * b
+    if product / b != a { return .None }
+    .Some(product)
+}
+
+priv fn x_parse_i64(text: str) -> Option<i64> {
+    if text.len() == 0 || text.len() > 20 {
+        return .None
+    }
+    let negative = std.text.byte(text, 0) == '-'
+    let start: u64 = if negative { 1 } else { 0 }
+    if start >= text.len() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in start..text.len() {
+        let byte = std.text.byte(text, i)
+        if byte < '0' || byte > '9' { return .None }
+        let digit = (byte - '0').to_u64()
+        if value > 1_844_674_407_370_955_161u64 { return .None }
+        value = value * 10u64 + digit
+        if !negative && value > 9_223_372_036_854_775_807u64 { return .None }
+        if negative && value > 9_223_372_036_854_775_808u64 { return .None }
+    }
+    if negative {
+        if value == 9_223_372_036_854_775_808u64 {
+            .Some(-9_223_372_036_854_775_807i64 - 1i64)
+        } else {
+            .Some(-(value.to_i64()))
+        }
+    } else {
+        .Some(value.to_i64())
+    }
+}
+
+priv fn x_num_eval(
+    expr: XNumExpr,
+    doc: Vec<XNode>,
+    node: u64,
+    position: i64,
+    last: i64,
+) -> Option<i64> {
+    match expr {
+        .Integer(value) => .Some(value),
+        .Attribute(name) => match x_attr(doc, node, name) {
+            .Some(value) => x_parse_i64(value),
+            .None => .None,
+        },
+        .AttributeLength(name) => match x_attr(doc, node, name) {
+            .Some(value) => {
+                let count: i64 = 0
+                for _c in value.chars() {
+                    count += 1i64
+                }
+                .Some(count)
+            }
+            .None => .None,
+        },
+        .Position => .Some(position),
+        .Last => .Some(last),
+        .Count { name, descendant } => {
+            let count: i64 = 0
+            if descendant {
+                let all: Vec<u64> = []
+                x_collect_descendants(doc, node, mut all)
+                for index in all {
+                    match name {
+                        .Some(expected) => if doc[index].name == expected { count += 1i64 },
+                        .None => count += 1i64,
+                    }
+                }
+            } else {
+                for child in doc[node].children {
+                    match name {
+                        .Some(expected) => if doc[child].name == expected { count += 1i64 },
+                        .None => count += 1i64,
+                    }
+                }
+            }
+            .Some(count)
+        }
+        .Add(left, right) => match (x_num_eval(left, doc, node, position, last), x_num_eval(right, doc, node, position, last)) {
+            (.Some(l), .Some(r)) => x_i64_checked_add(l, r),
+            _ => .None,
+        },
+        .Subtract(left, right) => match (x_num_eval(left, doc, node, position, last), x_num_eval(right, doc, node, position, last)) {
+            (.Some(l), .Some(r)) => x_i64_checked_sub(l, r),
+            _ => .None,
+        },
+        .Multiply(left, right) => match (x_num_eval(left, doc, node, position, last), x_num_eval(right, doc, node, position, last)) {
+            (.Some(l), .Some(r)) => x_i64_checked_mul(l, r),
+            _ => .None,
+        },
+        .Divide(left, right) => match (x_num_eval(left, doc, node, position, last), x_num_eval(right, doc, node, position, last)) {
+            (.Some(l), .Some(r)) => if r == 0i64 { .None } else if l == -9_223_372_036_854_775_808i64 && r == -1i64 { .None } else { .Some(l / r) },
+            _ => .None,
+        },
+        .Modulo(left, right) => match (x_num_eval(left, doc, node, position, last), x_num_eval(right, doc, node, position, last)) {
+            (.Some(l), .Some(r)) => if r == 0i64 { .None } else if l == -9_223_372_036_854_775_808i64 && r == -1i64 { .None } else { .Some(l % r) },
+            _ => .None,
+        },
+    }
+}
+
+priv fn x_comparison_holds(comparison: XComparison, left: i64, right: i64) -> bool {
+    match comparison {
+        .Eq => left == right,
+        .NotEq => left != right,
+        .Less => left < right,
+        .LessOrEqual => left <= right,
+        .Greater => left > right,
+        .GreaterOrEqual => left >= right,
+    }
+}
+
+priv fn x_select(doc: Vec<XNode>, candidates: Vec<u64>, step: XStep) -> Vec<u64> {
+    let selected: Vec<u64> = []
+    for node in candidates {
+        match step.name {
+            .None => selected.push(node),
+            .Some(name) => if doc[node].name == name { selected.push(node) },
+        }
+    }
+    let last: i64 = selected.len().to_i64()
+    for predicate in step.predicates {
+        match predicate {
+            .Position(position) => {
+                if position >= 1 && position <= selected.len() {
+                    let keep = selected[position - 1]
+                    let next: Vec<u64> = [keep]
+                    selected = next
+                } else {
+                    let empty: Vec<u64> = []
+                    selected = empty
+                }
+            }
+            .Attribute { name, value } => {
+                let next: Vec<u64> = []
+                for node in selected {
+                    match x_attr(doc, node, name) {
+                        .Some(attribute) => if attribute == value { next.push(node) },
+                        .None => (),
+                    }
+                }
+                selected = next
+            }
+            .AttributeContains { name, value } => {
+                let next: Vec<u64> = []
+                for node in selected {
+                    match x_attr(doc, node, name) {
+                        .Some(attribute) => if std.text.contains(attribute, value) { next.push(node) },
+                        .None => (),
+                    }
+                }
+                selected = next
+            }
+            .AttributeStartsWith { name, value } => {
+                let next: Vec<u64> = []
+                for node in selected {
+                    match x_attr(doc, node, name) {
+                        .Some(attribute) => if std.text.starts_with(attribute, value) { next.push(node) },
+                        .None => (),
+                    }
+                }
+                selected = next
+            }
+            .Numeric { left, comparison, right } => {
+                let next: Vec<u64> = []
+                for index in 0..selected.len() {
+                    let node = selected[index]
+                    let position: i64 = (index + 1).to_i64()
+                    match (x_num_eval(left, doc, node, position, last), x_num_eval(right, doc, node, position, last)) {
+                        (.Some(l), .Some(r)) => if x_comparison_holds(comparison, l, r) { next.push(node) },
+                        _ => (),
+                    }
+                }
+                selected = next
+            }
+        }
+    }
+    selected
+}
+
+priv fn x_select_path(doc: Vec<XNode>, path: XPathPath) -> Option<XSelection> {
+    if path.steps.len() == 0 { return .None }
+    let root_step = path.steps[0].clone()
+    let context: Vec<u64> = []
+    match root_step.axis {
+        .Child | .SelfAxis => {
+            let roots: Vec<u64> = [0]
+            context = x_select(doc, roots, root_step)
+        }
+        .Descendant => {
+            let all: Vec<u64> = []
+            x_collect_descendants(doc, 0, mut all)
+            context = x_select(doc, all, root_step)
+        }
+        _ => context = [],
+    }
+    for step_index in 1..path.steps.len() {
+        let step = path.steps[step_index].clone()
+        let candidates: Vec<u64> = []
+        for node in context {
+            let found = x_step_candidates(doc, node, step.axis)
+            for candidate in found {
+                candidates.push(candidate)
+            }
+        }
+        context = x_select(doc, candidates, step)
+    }
+    match path.attribute {
+        .Some(attribute) => {
+            for node in context {
+                match x_attr(doc, node, attribute) {
+                    .Some(value) => return .Some(XSelection { node, attribute: .Some(value) }),
+                    .None => (),
+                }
+            }
+            .None
+        }
+        .None => if context.len() > 0 { .Some(XSelection { node: context[0], attribute: .None }) } else { .None },
+    }
+}
+
+// ── Parser ──────────────────────────────────────────────────────────────────
+
+priv struct XParser {
+    source: str
+    pos: u64
+}
+
+priv fn x_at_end(p: XParser) -> bool {
+    p.pos >= p.source.len()
+}
+
+priv fn x_peek(p: XParser) -> Option<u8> {
+    if p.pos >= p.source.len() {
+        .None
+    } else {
+        .Some(std.text.byte(p.source, p.pos))
+    }
+}
+
+priv fn x_eat(mut p: XParser, byte: u8) -> bool {
+    match x_peek(p) {
+        .Some(found) => if found == byte {
+            p.pos += 1
+            true
+        } else {
+            false
+        },
+        .None => false,
+    }
+}
+
+priv fn x_is_name_start(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || byte == '_'
+}
+
+priv fn x_is_name_byte(byte: u8) -> bool {
+    x_is_name_start(byte) || (byte >= '0' && byte <= '9') || byte == '-' || byte == '.'
+}
+
+priv fn x_peek_name(p: XParser) -> Option<str> {
+    let at = p.pos
+    while at < p.source.len() {
+        let byte = std.text.byte(p.source, at)
+        if !x_is_name_byte(byte) { break }
+        at += 1
+    }
+    if at == p.pos {
+        return .None
+    }
+    if !x_is_name_start(std.text.byte(p.source, p.pos)) {
+        return .None
+    }
+    .Some(p.source[p.pos..at].clone())
+}
+
+priv fn x_name(mut p: XParser) -> str fails { VmixXPathError } {
+    let start = p.pos
+    while p.pos < p.source.len() {
+        let byte = std.text.byte(p.source, p.pos)
+        if !x_is_name_byte(byte) { break }
+        p.pos += 1
+    }
+    if p.pos == start || !x_is_name_start(std.text.byte(p.source, start)) {
+        fail VmixXPathError.Syntax { reason: "expected a name" }
+    }
+    p.source[start..p.pos].clone()
+}
+
+priv fn x_skip_whitespace(mut p: XParser) {
+    while p.pos < p.source.len() {
+        let byte = std.text.byte(p.source, p.pos)
+        if byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn x_parse_axis(mut p: XParser) -> Option<XAxis> {
+    let name = x_peek_name(p)?
+    let axis = match name {
+        "child" => XAxis.Child,
+        "descendant" => XAxis.Descendant,
+        "self" => XAxis.SelfAxis,
+        "parent" => XAxis.Parent,
+        "ancestor" => XAxis.Ancestor,
+        "following-sibling" => XAxis.FollowingSibling,
+        "preceding-sibling" => XAxis.PrecedingSibling,
+        _ => return .None,
+    }
+    let after = p.pos + name.len()
+    if after + 2 <= p.source.len() && std.text.matches_at(p.source, after, "::") {
+        p.pos = after + 2
+        .Some(axis)
+    } else {
+        .None
+    }
+}
+
+priv fn x_literal(mut p: XParser) -> str fails { VmixXPathError } {
+    let quote = match x_peek(p) {
+        .Some(byte) if byte == 39u8 || byte == 34u8 => byte,
+        _ => fail VmixXPathError.Syntax { reason: "expected a quoted literal" },
+    }
+    p.pos += 1
+    let start = p.pos
+    while p.pos < p.source.len() && std.text.byte(p.source, p.pos) != quote {
+        p.pos += 1
+    }
+    if x_at_end(p) {
+        fail VmixXPathError.Syntax { reason: "unterminated literal" }
+    }
+    let value = p.source[start..p.pos].clone()
+    p.pos += 1
+    value
+}
+
+priv fn x_comparison(mut p: XParser) -> XComparison fails { VmixXPathError } {
+    if x_eat(mut p, '=') {
+        return XComparison.Eq
+    }
+    if x_eat(mut p, '!') {
+        if x_eat(mut p, '=') {
+            return XComparison.NotEq
+        }
+        fail VmixXPathError.Syntax { reason: "expected '!=' in a predicate" }
+    }
+    if x_eat(mut p, '<') {
+        if x_eat(mut p, '=') {
+            return XComparison.LessOrEqual
+        }
+        return XComparison.Less
+    }
+    if x_eat(mut p, '>') {
+        if x_eat(mut p, '=') {
+            return XComparison.GreaterOrEqual
+        }
+        return XComparison.Greater
+    }
+    fail VmixXPathError.Syntax { reason: "expected a comparison operator" }
+}
+
+priv fn x_integer(mut p: XParser) -> i64 fails { VmixXPathError } {
+    let start = p.pos
+    let negative = x_eat(mut p, '-')
+    let digits_start = p.pos
+    while p.pos < p.source.len() {
+        let byte = std.text.byte(p.source, p.pos)
+        if byte < '0' || byte > '9' { break }
+        p.pos += 1
+    }
+    let digits = p.source[digits_start..p.pos]
+    if digits.len() == 0 || (digits.len() > 1 && std.text.byte(digits, 0) == '0')
+        || (negative && digits.len() == 1 && std.text.byte(digits, 0) == '0')
+    {
+        fail VmixXPathError.Syntax { reason: "expected a canonical integer" }
+    }
+    let text = p.source[start..p.pos]
+    match x_parse_i64(text) {
+        .Some(value) => value,
+        .None => fail VmixXPathError.Syntax { reason: "integer is out of range" },
+    }
+}
+
+priv fn x_string_equality_ahead(p: XParser) -> bool {
+    let position = p.pos
+    while position < p.source.len() {
+        let byte = std.text.byte(p.source, position)
+        if byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' { position += 1 } else { break }
+    }
+    if position >= p.source.len() || std.text.byte(p.source, position) != '=' {
+        return false
+    }
+    position += 1
+    while position < p.source.len() {
+        let byte = std.text.byte(p.source, position)
+        if byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' { position += 1 } else { break }
+    }
+    if position >= p.source.len() {
+        return false
+    }
+    let byte = std.text.byte(p.source, position)
+    byte == 39u8 || byte == 34u8
+}
+
+priv fn x_eat_word(mut p: XParser, word: str) -> bool {
+    let len = word.len()
+    if p.pos + len > p.source.len() || !std.text.matches_at(p.source, p.pos, word) {
+        return false
+    }
+    let end = p.pos + len
+    if end < p.source.len() && x_is_name_byte(std.text.byte(p.source, end)) {
+        return false
+    }
+    p.pos = end
+    true
+}
+
+priv fn x_numeric_expression(mut p: XParser) -> XNumExpr fails { VmixXPathError } {
+    x_numeric_sum(mut p, 0)?
+}
+
+priv fn x_numeric_sum(mut p: XParser, depth: u64) -> XNumExpr fails { VmixXPathError } {
+    let left = x_numeric_product(mut p, depth)?
+    loop {
+        x_skip_whitespace(mut p)
+        if x_eat(mut p, '+') {
+            let right = x_numeric_product(mut p, depth)?
+            left = XNumExpr.Add(left, right)
+        } else if x_eat(mut p, '-') {
+            let right = x_numeric_product(mut p, depth)?
+            left = XNumExpr.Subtract(left, right)
+        } else {
+            return left
+        }
+    }
+}
+
+priv fn x_numeric_product(mut p: XParser, depth: u64) -> XNumExpr fails { VmixXPathError } {
+    let left = x_numeric_primary(mut p, depth)?
+    loop {
+        x_skip_whitespace(mut p)
+        if x_eat(mut p, '*') {
+            let right = x_numeric_primary(mut p, depth)?
+            left = XNumExpr.Multiply(left, right)
+        } else if x_eat_word(mut p, "div") {
+            let right = x_numeric_primary(mut p, depth)?
+            left = XNumExpr.Divide(left, right)
+        } else if x_eat_word(mut p, "mod") {
+            let right = x_numeric_primary(mut p, depth)?
+            left = XNumExpr.Modulo(left, right)
+        } else {
+            return left
+        }
+    }
+}
+
+priv fn x_numeric_primary(mut p: XParser, depth: u64) -> XNumExpr fails { VmixXPathError } {
+    if depth >= MAX_XPATH_EXPRESSION_DEPTH {
+        fail VmixXPathError.TooComplex
+    }
+    x_skip_whitespace(mut p)
+    if x_eat(mut p, '(') {
+        let expression = x_numeric_sum(mut p, depth + 1)?
+        x_skip_whitespace(mut p)
+        if !x_eat(mut p, ')') {
+            fail VmixXPathError.Syntax { reason: "expected ')'" }
+        }
+        return expression
+    }
+    if x_eat(mut p, '@') {
+        return XNumExpr.Attribute(x_name(mut p)?)
+    }
+    if x_peek_name(p) is .Some("position") {
+        p.pos += "position".len()
+        if !x_eat(mut p, '(') {
+            fail VmixXPathError.Syntax { reason: "expected '(' after position" }
+        }
+        if !x_eat(mut p, ')') {
+            fail VmixXPathError.Syntax { reason: "expected ')' after position(" }
+        }
+        return XNumExpr.Position
+    }
+    if x_peek_name(p) is .Some("last") {
+        p.pos += "last".len()
+        if !x_eat(mut p, '(') {
+            fail VmixXPathError.Syntax { reason: "expected '(' after last" }
+        }
+        if !x_eat(mut p, ')') {
+            fail VmixXPathError.Syntax { reason: "expected ')' after last(" }
+        }
+        return XNumExpr.Last
+    }
+    if x_peek_name(p) is .Some("string-length") {
+        p.pos += "string-length".len()
+        if !x_eat(mut p, '(') {
+            fail VmixXPathError.Syntax { reason: "expected '(' after string-length" }
+        }
+        if !x_eat(mut p, '@') {
+            fail VmixXPathError.Syntax { reason: "expected an attribute in string-length" }
+        }
+        let name = x_name(mut p)?
+        if !x_eat(mut p, ')') {
+            fail VmixXPathError.Syntax { reason: "expected ')' after string-length(" }
+        }
+        return XNumExpr.AttributeLength(name)
+    }
+    if x_peek_name(p) is .Some("count") {
+        p.pos += "count".len()
+        if !x_eat(mut p, '(') {
+            fail VmixXPathError.Syntax { reason: "expected '(' after count" }
+        }
+        x_skip_whitespace(mut p)
+        let descendant = x_eat(mut p, '/')
+        if descendant { let _ = x_eat(mut p, '/') }
+        let name = if x_eat(mut p, '*') { Option<str>.None } else { Option<str>.Some(x_name(mut p)?) }
+        x_skip_whitespace(mut p)
+        if !x_eat(mut p, ')') {
+            fail VmixXPathError.Syntax { reason: "expected ')' after count(" }
+        }
+        return XNumExpr.Count { name, descendant }
+    }
+    XNumExpr.Integer(x_integer(mut p)?)
+}
+
+priv fn x_predicate(mut p: XParser) -> XPredicate fails { VmixXPathError } {
+    x_skip_whitespace(mut p)
+    let start = p.pos
+    if x_eat(mut p, '@') {
+        let name = x_name(mut p)?
+        if x_string_equality_ahead(p) {
+            x_skip_whitespace(mut p)
+            if !x_eat(mut p, '=') {
+                fail VmixXPathError.Syntax { reason: "expected '=' in attribute predicate" }
+            }
+            x_skip_whitespace(mut p)
+            let value = x_literal(mut p)?
+            x_skip_whitespace(mut p)
+            return XPredicate.Attribute { name, value }
+        }
+        p.pos = start
+    }
+    if x_peek_name(p) is .Some("contains") || x_peek_name(p) is .Some("starts-with") {
+        let name = x_peek_name(p) ?? ""
+        let contains = name == "contains"
+        p.pos += name.len()
+        if !x_eat(mut p, '(') {
+            fail VmixXPathError.Syntax { reason: "expected '(' after a function" }
+        }
+        if !x_eat(mut p, '@') {
+            fail VmixXPathError.Syntax { reason: "expected an attribute in a function predicate" }
+        }
+        let attribute = x_name(mut p)?
+        if !x_eat(mut p, ',') {
+            fail VmixXPathError.Syntax { reason: "expected ',' in a function predicate" }
+        }
+        let value = x_literal(mut p)?
+        if !x_eat(mut p, ')') {
+            fail VmixXPathError.Syntax { reason: "expected ')' after a function predicate" }
+        }
+        if contains {
+            return XPredicate.AttributeContains { name: attribute, value }
+        }
+        return XPredicate.AttributeStartsWith { name: attribute, value }
+    }
+    let left = x_numeric_expression(mut p)?
+    x_skip_whitespace(mut p)
+    if x_at_end(p) || x_peek(p) == .Some(']') {
+        return match left {
+            .Integer(value) => if value >= 1i64 {
+                XPredicate.Position(value.to_u64())
+            } else {
+                fail VmixXPathError.Syntax { reason: "a position is one-based" }
+            },
+            _ => fail VmixXPathError.Syntax { reason: "expected a comparison" },
+        }
+    }
+    let comparison = x_comparison(mut p)?
+    let right = x_numeric_expression(mut p)?
+    x_skip_whitespace(mut p)
+    XPredicate.Numeric { left, comparison, right }
+}
+
+priv fn x_parse_path(xpath: str) -> XPathPath fails { VmixXPathError } {
+    if xpath.len() > MAX_XPATH_BYTES {
+        fail VmixXPathError.TooLong
+    }
+    if xpath.len() == 0 {
+        fail VmixXPathError.Empty
+    }
+    let parser = XParser { source: xpath.clone(), pos: 0 }
+    let _ = x_eat(mut parser, '/')
+    let axis = if x_eat(mut parser, '/') { XAxis.Descendant } else { XAxis.Child }
+    let steps: Vec<XStep> = []
+    let attribute: Option<str> = .None
+    loop {
+        if x_eat(mut parser, '@') {
+            if axis is .Descendant {
+                fail VmixXPathError.Syntax { reason: "attribute after '//' is not supported" }
+            }
+            attribute = .Some(x_name(mut parser)?)
+            if !x_at_end(parser) {
+                fail VmixXPathError.Syntax { reason: "attribute must be the final step" }
+            }
+            break
+        }
+        if steps.len() == MAX_XPATH_STEPS {
+            fail VmixXPathError.TooComplex
+        }
+        if x_peek_name(parser) is .Some("text") {
+            let start = parser.pos
+            parser.pos += 4
+            if x_eat(mut parser, '(') {
+                if !x_eat(mut parser, ')') {
+                    fail VmixXPathError.Syntax { reason: "expected ')' after text(" }
+                }
+                if steps.len() == 0 || !x_at_end(parser) {
+                    fail VmixXPathError.Syntax { reason: "text() must be the final step after an element" }
+                }
+                break
+            }
+            parser.pos = start
+        }
+        if x_parse_axis(mut parser) is .Some(explicit) {
+            if axis is .Descendant {
+                fail VmixXPathError.Syntax { reason: "an explicit axis after '//' is not supported" }
+            }
+            axis = explicit
+        }
+        let name = if x_eat(mut parser, '*') {
+            Option<str>.None
+        } else {
+            Option<str>.Some(x_name(mut parser)?)
+        }
+        let predicates: Vec<XPredicate> = []
+        while x_eat(mut parser, '[') {
+            if predicates.len() == MAX_XPATH_PREDICATES {
+                fail VmixXPathError.TooComplex
+            }
+            predicates.push(x_predicate(mut parser)?)
+            if !x_eat(mut parser, ']') {
+                fail VmixXPathError.Syntax { reason: "expected ']'" }
+            }
+        }
+        steps.push(XStep { name, axis, predicates })
+        if x_at_end(parser) {
+            break
+        }
+        if !x_eat(mut parser, '/') {
+            fail VmixXPathError.Syntax { reason: "expected '/' between steps" }
+        }
+        if x_at_end(parser) {
+            fail VmixXPathError.Syntax { reason: "trailing '/'" }
+        }
+        axis = if x_eat(mut parser, '/') { XAxis.Descendant } else { XAxis.Child }
+    }
+    if steps.len() == 0 {
+        fail VmixXPathError.Syntax { reason: "expected an element step" }
+    }
+    XPathPath { steps, attribute }
+}
+
+priv fn x_parse_expression(xpath: str) -> Vec<XPathPath> fails { VmixXPathError } {
+    if xpath.len() > MAX_XPATH_BYTES {
+        fail VmixXPathError.TooLong
+    }
+    if xpath.len() == 0 {
+        fail VmixXPathError.Empty
+    }
+    let segments: Vec<str> = []
+    let start: u64 = 0
+    let quote: Option<u8> = .None
+    let depth: u64 = 0
+    for index in 0..xpath.len() {
+        let byte = std.text.byte(xpath, index)
+        match quote {
+            .Some(open) => if byte == open { quote = .None },
+            .None => {
+                if byte == 39u8 || byte == 34u8 {
+                    quote = .Some(byte)
+                } else if byte == '[' || byte == '(' {
+                    depth += 1
+                } else if byte == ']' || byte == ')' {
+                    if depth > 0 { depth -= 1 }
+                } else if byte == '|' && depth == 0 {
+                    segments.push(xpath[start..index].clone())
+                    start = index + 1
+                }
+            }
+        }
+    }
+    if quote is .Some(_) {
+        fail VmixXPathError.Syntax { reason: "unterminated literal" }
+    }
+    if depth != 0 {
+        fail VmixXPathError.Syntax { reason: "unbalanced bracket" }
+    }
+    segments.push(xpath[start..xpath.len()].clone())
+    if segments.len() > MAX_XPATH_PATHS {
+        fail VmixXPathError.TooComplex
+    }
+    let paths: Vec<XPathPath> = []
+    for segment in segments {
+        let trimmed = std.text.trim(segment)
+        if trimmed.len() == 0 {
+            fail VmixXPathError.Syntax { reason: "empty union operand" }
+        }
+        paths.push(x_parse_path(trimmed)?)
+    }
+    paths
+}
+
+/// Evaluates the supported `XPath` subset used by vMix `XMLTEXT` and returns
+/// the string value of the first selected node in document order.
+pub fn VmixCompatState.xml_text(this: VmixCompatState, xpath: str) -> str fails { VmixXPathError } {
+    let paths = x_parse_expression(xpath)?
+    let doc = x_build_document(this)
+    let best: Option<XSelection> = .None
+    let best_node: u64 = 0
+    let best_path: u64 = 0
+    for index in 0..paths.len() {
+        let path = paths[index].clone()
+        match x_select_path(doc, path) {
+            .Some(selection) => {
+                let better = match best {
+                    .None => true,
+                    .Some(current) => selection.node < current.node
+                        || (selection.node == current.node && index < best_path),
+                }
+                if better {
+                    best_node = selection.node
+                    best_path = index
+                    best = .Some(selection)
+                }
+            }
+            .None => (),
+        }
+    }
+    match best {
+        .None => fail VmixXPathError.NotFound,
+        .Some(selection) => match selection.attribute {
+            .Some(value) => value,
+            .None => {
+                let out = ""
+                x_string_value(doc, selection.node, mut out)
+                out
+            }
+        },
+    }
+}

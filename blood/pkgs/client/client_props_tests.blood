@@ -1,0 +1,184 @@
+namespace freemix.client
+
+test "framing property: arbitrary chunk partitions decode same server messages" (seed: u64, mut t: std.Tape) {
+    for _ in 0..16 {
+        let expected: Vec<freemix.protocol.ServerMessage> = Vec.new()
+        let count = t.uint_span(1, 6)
+        let i: u64 = 0
+        while i < count {
+            let kind = t.pick(8)
+            let revision = t.uint_span(0, 30)
+            let message = match kind {
+                0 => freemix.protocol.ServerMessage.HandshakeResponse(
+                    ts_handshake_snapshot(revision, freemix.protocol.SnapshotReason.NoCursor),
+                ),
+                1 => freemix.protocol.ServerMessage.Snapshot(ts_snapshot(revision)),
+                2 => freemix.protocol.ServerMessage.Event(ts_event(
+                    revision,
+                    freemix.protocol.EventPayload.InputRenamed {
+                        input: ts_id(1),
+                        name: "Name ${revision}",
+                    },
+                )),
+                3 => {
+                    let from = t.uint_span(0, 10)
+                    freemix.protocol.ServerMessage.RevisionDelta(ts_delta(from, from + t.uint_span(0, 2)))
+                }
+                4 => freemix.protocol.ServerMessage.DurableEventBatch(ts_batch(revision, "cut".clone())),
+                5 => {
+                    let base = t.uint_span(0, 5)
+                    let available = base + 2
+                    let current = available + t.uint_span(0, 3)
+                    freemix.protocol.ServerMessage.DurableGap(ts_gap(base, available, current))
+                }
+                6 => freemix.protocol.ServerMessage.Heartbeat(
+                    ts_heartbeat(t.uint_span(0, 10_000), t.uint_span(0, 10_000)),
+                ),
+                _ => freemix.protocol.ServerMessage.Error(freemix.protocol.ErrorMessage {
+                    request_id: Option.None,
+                    current_revision: Option.Some(revision),
+                    error: freemix.protocol.StructuredError.new(
+                        "test_error".clone(),
+                        "detail ${revision}".clone(),
+                        false,
+                    ),
+                }),
+            }
+            expected.push(message.clone())
+            i += 1
+        }
+        let mut_encoded = "".clone()
+        for index in 0..expected.len() {
+            let message = match expected.get_cloned(index) {
+                .Some(value) => value,
+                .None => {
+                    assert false
+                    freemix.protocol.ServerMessage.Heartbeat(ts_heartbeat(0, 0))
+                }
+            }
+            let line = freemix.protocol.encode_server_line(message)?
+            mut_encoded = "${mut_encoded}${line}"
+        }
+        let bytes = std.bytes.of_str(mut_encoded)
+        let decoder = LineFrameDecoder.new()
+        let decoded: Vec<freemix.protocol.ServerMessage> = Vec.new()
+        let position: u64 = 0
+        while position < bytes.len() {
+            let remaining = bytes.len() - position
+            let limit = if remaining < 19 { remaining } else { 19 }
+            let take = t.uint_span(1, limit)
+            let frames = decoder.push_chunk(bytes[position..position + take])?
+            for index in 0..frames.len() {
+                match frames.get_cloned(index) {
+                    .Some(frame) => match frame {
+                        .Server(message) => decoded.push(message),
+                        .CommandResult(_) => assert false,
+                    },
+                    .None => (),
+                }
+            }
+            position += take
+        }
+        decoder.finish()?
+        assert decoder.buffered_len() == 0
+        assert decoded.len() == expected.len()
+        for index in 0..expected.len() {
+            match (decoded.get_cloned(index), expected.get_cloned(index)) {
+                (.Some(got), .Some(want)) => assert got == want,
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "framing property: random byte streams keep buffer bounded and never trap" (seed: u64, mut t: std.Tape) {
+    let decoder = LineFrameDecoder.with_max(t.uint_span(8, 96))
+    let cap = decoder.max_line_bytes
+    for _ in 0..24 {
+        let len = t.uint_span(1, 48)
+        let chunk: Vec<u8> = Vec.new()
+        let i: u64 = 0
+        while i < len {
+            chunk.push_byte(t.uint_span(0, 255).to_u8())
+            i += 1
+        }
+        let recovered: Vec<InboundFrame> = match (try decoder.push_chunk(chunk.view_of())) {
+            .Ok(frames) => frames,
+            .Err(_) => Vec.new(),
+        }
+        assert recovered.len() <= 8
+        assert decoder.buffered_len() <= cap
+    }
+}
+
+test "backoff property: bounded monotonic and reaching max" (seed: u64, mut t: std.Tape) {
+    for _ in 0..128 {
+        let initial = t.uint_span(1, 10_000)
+        let maximum = initial + t.uint_span(0, 100_000)
+        let attempt = t.uint_span(1, 120).to_u32()
+        let config = ts_config()
+        config.initial_backoff_ms = initial
+        config.max_backoff_ms = maximum
+        let value = backoff_ms(attempt, config)
+        assert value >= initial
+        assert value <= maximum
+        if attempt > 1 {
+            assert value >= backoff_ms(attempt - 1, config)
+        }
+        assert backoff_ms(attempt + 100, config) == maximum
+    }
+}
+
+test "command retry property: id and idempotency key survive reconnect" (seed: u64, mut t: std.Tape) {
+    for _ in 0..16 {
+        let count = t.uint_span(1, 4)
+        let revision = t.uint_span(0, 2)
+        let session = ts_ready_session(revision)?
+        let originals: Vec<freemix.protocol.CommandMessage> = Vec.new()
+        let i: u64 = 0
+        while i < count {
+            let command = session.queue_command(
+                freemix.protocol.CommandPayload.Cut,
+                Option.None,
+                Option.None,
+                10,
+            )?
+            originals.push(command)
+            i += 1
+        }
+        let popped_before = t.uint_span(0, count)
+        let j: u64 = 0
+        while j < popped_before {
+            let _ = session.pop_outbound(11)
+            j += 1
+        }
+        let _ = session.transport_disconnected(20)
+        session.start_connect(30)?
+        let request = session.transport_connected(30)?
+        assert request.resume_cursor == Option.Some(ts_cursor(revision))
+        session.accept_handshake(ts_handshake_resume(revision, ts_cursor(revision)), 31)?
+        assert session.state == ConnectionState.Ready
+        let popped: Vec<freemix.protocol.CommandMessage> = Vec.new()
+        loop {
+            match session.pop_outbound(32) {
+                .None => break,
+                .Some(item) => match item {
+                    .Command(command) => popped.push(command),
+                    .HeartbeatAcknowledgement(_) => assert false,
+                },
+            }
+        }
+        assert popped.len() == originals.len()
+        for original in originals {
+            let found = false
+            for got in popped {
+                if got.id == original.id {
+                    assert got.idempotency_key == original.idempotency_key
+                    assert got.payload == original.payload
+                    found = true
+                }
+            }
+            assert found
+        }
+    }
+}

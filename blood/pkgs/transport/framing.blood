@@ -1,0 +1,233 @@
+namespace freemix.transport
+
+/// Typed line-framing failure for the TCP byte stream. Once a splitter fails it
+/// is poisoned (its buffer cleared) so the caller closes the connection
+/// instead of growing memory or resynchronizing on corrupt bytes.
+@derive(Eq, Show)
+pub enum TcpFramingError {
+    LineTooLarge { bytes: u64, maximum: u64 }
+    InvalidUtf8
+    Poisoned
+}
+
+pub fn TcpFramingError.code(error: TcpFramingError) -> str {
+    match error {
+        .LineTooLarge { .. } => "line_too_large".clone(),
+        .InvalidUtf8 => "invalid_utf8".clone(),
+        .Poisoned => "splitter_poisoned".clone(),
+    }
+}
+
+pub fn TcpFramingError.message(error: TcpFramingError) -> str {
+    match error {
+        .LineTooLarge { bytes, maximum } => "inbound line of ${bytes} bytes exceeds maximum ${maximum}".clone(),
+        .InvalidUtf8 => "inbound line is not valid UTF-8".clone(),
+        .Poisoned => "line splitter is poisoned after a framing error".clone(),
+    }
+}
+
+/// Incremental newline-delimited frame buffer. Complete lines are returned as
+/// `str` including their trailing `\n` (the exact contract `freemix.client`
+/// expects), with an upper bound of `max_line_bytes` on the full line
+/// including its newline.
+pub struct TcpLineSplitter {
+    pub buffer: std.bytes.Bytes
+    pub max_line_bytes: u64
+    pub poisoned: bool
+    pub lines_emitted: u64
+}
+
+pub fn TcpLineSplitter.new() -> TcpLineSplitter {
+    TcpLineSplitter.with_max(freemix.protocol.MAX_LINE_BYTES)
+}
+
+pub fn TcpLineSplitter.with_max(max_line_bytes: u64) -> TcpLineSplitter {
+    TcpLineSplitter {
+        buffer: std.bytes.Bytes.new(),
+        max_line_bytes,
+        poisoned: false,
+        lines_emitted: 0,
+    }
+}
+
+pub fn TcpLineSplitter.buffered_len(splitter: TcpLineSplitter) -> u64 {
+    splitter.buffer.len()
+}
+
+/// Bytes still safe to receive before the buffer would have to either contain
+/// a newline or fail `.LineTooLarge`. Callers pass this as the `recv_upto`
+/// cap so the socket path can never grow the buffer past `max_line_bytes`.
+pub fn TcpLineSplitter.remaining_room(splitter: TcpLineSplitter) -> u64 {
+    let len = splitter.buffer.len()
+    if len >= splitter.max_line_bytes {
+        0
+    } else {
+        splitter.max_line_bytes - len
+    }
+}
+
+pub fn TcpLineSplitter.clear(mut splitter: TcpLineSplitter) {
+    splitter.buffer.clear()
+}
+
+pub fn TcpLineSplitter.reset(mut splitter: TcpLineSplitter) {
+    splitter.buffer.clear()
+    splitter.poisoned = false
+    splitter.lines_emitted = 0
+}
+
+priv fn tcp_first_newline(buffer: std.bytes.Bytes) -> Option<u64> {
+    let view = buffer.view_of()
+    let i: u64 = 0
+    while i < view.len() {
+        if view[i] == '\n' {
+            return Option.Some(i)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+/// Feeds an arbitrary byte chunk and returns every complete line it finishes.
+/// A line split across any number of chunks is reassembled; exceeding
+/// `max_line_bytes` clears the buffer, poisons the splitter, and fails
+/// `.LineTooLarge` without unbounded growth.
+pub fn TcpLineSplitter.feed(
+    mut splitter: TcpLineSplitter,
+    chunk: [u8],
+) -> Vec<str> fails { TcpFramingError } {
+    let lines: Vec<str> = Vec.new()
+    if splitter.poisoned {
+        fail TcpFramingError.Poisoned
+    }
+    for i in 0..chunk.len() {
+        let b = chunk[i]
+        if b == '\n' {
+            splitter.buffer.push_byte('\n')
+            if splitter.buffer.len() > splitter.max_line_bytes {
+                let bytes = splitter.buffer.len()
+                splitter.buffer.clear()
+                splitter.poisoned = true
+                fail TcpFramingError.LineTooLarge { bytes, maximum: splitter.max_line_bytes }
+            }
+            let line: str = match (try splitter.buffer.to_str()) {
+                .Ok(value) => value,
+                .Err(_) => {
+                    splitter.buffer.clear()
+                    splitter.poisoned = true
+                    fail TcpFramingError.InvalidUtf8
+                }
+            }
+            splitter.buffer.clear()
+            splitter.lines_emitted += 1
+            lines.push(line)
+        } else {
+            if splitter.buffer.len() + 2 > splitter.max_line_bytes {
+                let bytes = splitter.buffer.len() + 2
+                splitter.buffer.clear()
+                splitter.poisoned = true
+                fail TcpFramingError.LineTooLarge { bytes, maximum: splitter.max_line_bytes }
+            }
+            splitter.buffer.push_byte(b)
+        }
+    }
+    lines
+}
+
+/// Scans bytes already appended to `buffer` (for example by `Net.recv_upto`)
+/// and extracts every complete newline-terminated line, leaving a partial
+/// trailing line buffered.
+pub fn TcpLineSplitter.extract_lines(
+    mut splitter: TcpLineSplitter,
+) -> Vec<str> fails { TcpFramingError } {
+    let lines: Vec<str> = Vec.new()
+    if splitter.poisoned {
+        fail TcpFramingError.Poisoned
+    }
+    loop {
+        match tcp_first_newline(splitter.buffer) {
+            .None => {
+                if splitter.buffer.len() >= splitter.max_line_bytes {
+                    let bytes = splitter.buffer.len() + 1
+                    splitter.buffer.clear()
+                    splitter.poisoned = true
+                    fail TcpFramingError.LineTooLarge { bytes, maximum: splitter.max_line_bytes }
+                }
+                break
+            }
+            .Some(index) => {
+                let line_len = index + 1
+                if line_len > splitter.max_line_bytes {
+                    splitter.buffer.clear()
+                    splitter.poisoned = true
+                    fail TcpFramingError.LineTooLarge { bytes: line_len, maximum: splitter.max_line_bytes }
+                }
+                let line: str = match (try splitter.buffer.to_str_range(0, line_len)) {
+                    .Ok(value) => value,
+                    .Err(_) => {
+                        splitter.buffer.clear()
+                        splitter.poisoned = true
+                        fail TcpFramingError.InvalidUtf8
+                    }
+                }
+                splitter.buffer.consume(line_len)
+                splitter.lines_emitted += 1
+                lines.push(line)
+            }
+        }
+    }
+    lines
+}
+
+/// Byte queue for nonblocking socket writes. Partial sends advance the
+/// pending bytes without dropping the tail; a later flush continues where the
+/// kernel stopped.
+pub struct TcpOutboundBuffer {
+    pub pending: std.bytes.Bytes
+    pub queued_lines: u64
+    pub queued_bytes_total: u64
+    pub sent_bytes_total: u64
+}
+
+pub fn TcpOutboundBuffer.new() -> TcpOutboundBuffer {
+    TcpOutboundBuffer {
+        pending: std.bytes.Bytes.new(),
+        queued_lines: 0,
+        queued_bytes_total: 0,
+        sent_bytes_total: 0,
+    }
+}
+
+pub fn TcpOutboundBuffer.push_line(mut buffer: TcpOutboundBuffer, line: str) {
+    buffer.pending.push_str(line)
+    buffer.queued_lines += 1
+    buffer.queued_bytes_total += line.len()
+}
+
+pub fn TcpOutboundBuffer.pending_len(buffer: TcpOutboundBuffer) -> u64 {
+    buffer.pending.len()
+}
+
+pub fn TcpOutboundBuffer.is_empty(buffer: TcpOutboundBuffer) -> bool {
+    buffer.pending.len() == 0
+}
+
+pub fn TcpOutboundBuffer.advance(mut buffer: TcpOutboundBuffer, sent: u64) {
+    let available = buffer.pending.len()
+    let take = if sent > available { available } else { sent }
+    if take == available {
+        buffer.pending.clear()
+    } else if take > 0 {
+        buffer.pending.consume(take)
+    }
+    buffer.sent_bytes_total += take
+}
+
+pub fn TcpOutboundBuffer.snapshot(buffer: TcpOutboundBuffer) -> Vec<u8> {
+    buffer.pending.view_of().to_vec()
+}
+
+pub fn TcpOutboundBuffer.clear(mut buffer: TcpOutboundBuffer) {
+    buffer.pending.clear()
+    buffer.queued_lines = 0
+}

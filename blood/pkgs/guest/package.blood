@@ -1,0 +1,9 @@
+Package {
+    name: "freemix.guest"
+    deps: [
+        Dep { name: "freemix.types" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

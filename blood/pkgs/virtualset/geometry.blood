@@ -1,0 +1,234 @@
+namespace freemix.virtualset
+
+// Normalized screen-space geometry plus projective mapping of a video-wall
+// quad. Ported from crates/features/fm-virtual-set/src/geometry.rs and
+// extended with the unit-square <-> quad homography used for wall placement.
+
+/// A point in normalized output coordinates, where `(0, 0)` is the top-left.
+@derive(Copy, Eq, Show, std.Json)
+pub struct NormalizedPoint {
+    pub x: f32
+    pub y: f32
+}
+
+pub fn NormalizedPoint.new(x: f32, y: f32) -> NormalizedPoint {
+    NormalizedPoint { x, y }
+}
+
+pub fn NormalizedPoint.is_normalized(p: NormalizedPoint) -> bool {
+    std.f32.is_finite(p.x)
+        && std.f32.is_finite(p.y)
+        && p.x >= 0.0 && p.x <= 1.0
+        && p.y >= 0.0 && p.y <= 1.0
+}
+
+/// Four corners in clockwise winding order.
+@derive(Copy, Eq, Show, std.Json)
+pub struct NormalizedCorners {
+    pub top_left: NormalizedPoint
+    pub top_right: NormalizedPoint
+    pub bottom_right: NormalizedPoint
+    pub bottom_left: NormalizedPoint
+}
+
+pub fn NormalizedCorners.new(
+    top_left: NormalizedPoint,
+    top_right: NormalizedPoint,
+    bottom_right: NormalizedPoint,
+    bottom_left: NormalizedPoint,
+) -> NormalizedCorners {
+    NormalizedCorners { top_left, top_right, bottom_right, bottom_left }
+}
+
+pub fn NormalizedCorners.rectangle(left: f32, top: f32, right: f32, bottom: f32) -> NormalizedCorners {
+    NormalizedCorners.new(
+        NormalizedPoint.new(left, top),
+        NormalizedPoint.new(right, top),
+        NormalizedPoint.new(right, bottom),
+        NormalizedPoint.new(left, bottom),
+    )
+}
+
+pub fn NormalizedCorners.points(c: NormalizedCorners) -> [NormalizedPoint; 4] {
+    [c.top_left, c.top_right, c.bottom_right, c.bottom_left]
+}
+
+/// A quadrilateral onto which a source is mapped.
+@derive(Copy, Eq, Show, std.Json)
+pub struct NormalizedPlane {
+    pub corners: NormalizedCorners
+}
+
+pub fn NormalizedPlane.new(corners: NormalizedCorners) -> NormalizedPlane {
+    NormalizedPlane { corners }
+}
+
+pub fn NormalizedPlane.rectangle(left: f32, top: f32, right: f32, bottom: f32) -> NormalizedPlane {
+    NormalizedPlane { corners: NormalizedCorners.rectangle(left, top, right, bottom) }
+}
+
+pub fn NormalizedPlane.is_normalized(plane: NormalizedPlane) -> bool {
+    for p in plane.corners.points() {
+        if !p.is_normalized() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn segment_side(p: NormalizedPoint, q: NormalizedPoint, point: NormalizedPoint) -> f32 {
+    (q.x - p.x) * (point.y - p.y) - (q.y - p.y) * (point.x - p.x)
+}
+
+priv fn segments_intersect(
+    a: NormalizedPoint,
+    b: NormalizedPoint,
+    c: NormalizedPoint,
+    d: NormalizedPoint,
+) -> bool {
+    let first_a = segment_side(a, b, c)
+    let first_b = segment_side(a, b, d)
+    let second_a = segment_side(c, d, a)
+    let second_b = segment_side(c, d, b)
+    first_a * first_b <= 0.0 && second_a * second_b <= 0.0
+}
+
+pub fn NormalizedPlane.is_degenerate(plane: NormalizedPlane) -> bool {
+    let pts = plane.corners.points()
+    let p0 = pts[0]
+    let p1 = pts[1]
+    let p2 = pts[2]
+    let p3 = pts[3]
+    let twice_area =
+        p0.x * p1.y - p1.x * p0.y
+        + p1.x * p2.y - p2.x * p1.y
+        + p2.x * p3.y - p3.x * p2.y
+        + p3.x * p0.y - p0.x * p3.y
+    let abs_area = if twice_area < 0.0 { -twice_area } else { twice_area }
+    abs_area <= 1.0e-6
+        || segments_intersect(p0, p1, p2, p3)
+        || segments_intersect(p1, p2, p3, p0)
+}
+
+pub fn NormalizedPlane.is_valid(plane: NormalizedPlane) -> bool {
+    plane.is_normalized() && !plane.is_degenerate()
+}
+
+/// A homography mapping the unit square `(u, v) in [0, 1]^2` onto a quad.
+/// `x = (a*u + b*v + c) / (g*u + h*v + 1)`, `y = (d*u + e*v + f) / (g*u + h*v + 1)`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct QuadHomography {
+    pub a: f32
+    pub b: f32
+    pub c: f32
+    pub d: f32
+    pub e: f32
+    pub f: f32
+    pub g: f32
+    pub h: f32
+}
+
+/// Builds the projective map from the unit square to `plane`'s corners
+/// (`top_left -> (0,0)`, `top_right -> (1,0)`, `bottom_right -> (1,1)`,
+/// `bottom_left -> (0,1)`).
+pub fn NormalizedPlane.homography(plane: NormalizedPlane) -> QuadHomography {
+    let p0 = plane.corners.top_left
+    let p1 = plane.corners.top_right
+    let p2 = plane.corners.bottom_right
+    let p3 = plane.corners.bottom_left
+    let dx1 = p1.x - p2.x
+    let dx2 = p3.x - p2.x
+    let sx = p0.x - p1.x + p2.x - p3.x
+    let dy1 = p1.y - p2.y
+    let dy2 = p3.y - p2.y
+    let sy = p0.y - p1.y + p2.y - p3.y
+    let denom = dx1 * dy2 - dx2 * dy1
+    let abs_denom = if denom < 0.0 { -denom } else { denom }
+    let need_projective = (sx != 0.0 || sy != 0.0) && abs_denom > 1.0e-12
+    if need_projective {
+        let g = (sx * dy2 - dx2 * sy) / denom
+        let h = (dx1 * sy - sx * dy1) / denom
+        QuadHomography {
+            a: p1.x - p0.x + g * p1.x
+            b: p3.x - p0.x + h * p3.x
+            c: p0.x
+            d: p1.y - p0.y + g * p1.y
+            e: p3.y - p0.y + h * p3.y
+            f: p0.y
+            g
+            h
+        }
+    } else {
+        QuadHomography {
+            a: p1.x - p0.x
+            b: p3.x - p0.x
+            c: p0.x
+            d: p1.y - p0.y
+            e: p3.y - p0.y
+            f: p0.y
+            g: 0.0
+            h: 0.0
+        }
+    }
+}
+
+pub fn QuadHomography.map_uv(h: QuadHomography, u: f32, v: f32) -> NormalizedPoint {
+    let w = h.g * u + h.h * v + 1.0
+    if w == 0.0 {
+        return NormalizedPoint.new(0.0, 0.0)
+    }
+    NormalizedPoint.new(
+        (h.a * u + h.b * v + h.c) / w,
+        (h.d * u + h.e * v + h.f) / w,
+    )
+}
+
+/// Inverse projective map: point -> `(u, v)` when the point lies inside the
+/// unit-square image (within a tiny epsilon) and the homography is invertible.
+pub fn QuadHomography.unmap_uv(h: QuadHomography, p: NormalizedPoint) -> Option<(f32, f32)> {
+    let det = h.a * (h.e - h.f * h.h)
+        - h.b * (h.d - h.f * h.g)
+        + h.c * (h.d * h.h - h.e * h.g)
+    let abs_det = if det < 0.0 { -det } else { det }
+    if abs_det < 1.0e-12 {
+        return .None
+    }
+    let ia = (h.e - h.f * h.h) / det
+    let ib = (h.c * h.h - h.b) / det
+    let ic = (h.b * h.f - h.c * h.e) / det
+    let id = (h.f * h.g - h.d) / det
+    let ie = (h.a - h.c * h.g) / det
+    let iff = (h.c * h.d - h.a * h.f) / det
+    let ig = (h.d * h.h - h.e * h.g) / det
+    let ih = (h.b * h.g - h.a * h.h) / det
+    let ii = (h.a * h.e - h.b * h.d) / det
+    let un = ia * p.x + ib * p.y + ic
+    let vn = id * p.x + ie * p.y + iff
+    let w = ig * p.x + ih * p.y + ii
+    let abs_w = if w < 0.0 { -w } else { w }
+    if abs_w < 1.0e-12 {
+        return .None
+    }
+    let u = un / w
+    let v = vn / w
+    if !std.f32.is_finite(u) || !std.f32.is_finite(v) {
+        return .None
+    }
+    if u < -1.0e-5 || u > 1.000_01 || v < -1.0e-5 || v > 1.000_01 {
+        return .None
+    }
+    .Some((u, v))
+}
+
+pub fn NormalizedPlane.map_uv(plane: NormalizedPlane, u: f32, v: f32) -> NormalizedPoint {
+    plane.homography().map_uv(u, v)
+}
+
+pub fn NormalizedPlane.unmap(plane: NormalizedPlane, p: NormalizedPoint) -> Option<(f32, f32)> {
+    plane.homography().unmap_uv(p)
+}
+
+/// Quick containment test in normalized space for a clockwise-wound convex quad.
+pub fn NormalizedPlane.contains(plane: NormalizedPlane, p: NormalizedPoint) -> bool {
+    plane.unmap(p) is .Some(_)
+}

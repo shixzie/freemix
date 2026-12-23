@@ -1,0 +1,119 @@
+namespace freemix.control
+
+priv fn pt_step(show: freemix.engine.ShowState, command: freemix.engine.EngineCommand) -> freemix.engine.ShowState {
+    let outcome = freemix.engine.step(show.clone(), command)
+    match outcome.outcome {
+        .Some(_) => outcome.show,
+        .None => {
+            assert false
+            show
+        }
+    }
+}
+
+test "project round-trip preserves names order program preview and audio strips" {
+    let show = freemix.engine.ShowState.demo()
+    let show = pt_step(show, freemix.engine.EngineCommand.RenameInput {
+        input: freemix.types.InputId { value: 4 }
+        name: "Wide".clone()
+    })
+    let show = pt_step(show, freemix.engine.EngineCommand.ReorderInputs {
+        inputs: [
+            freemix.types.InputId { value: 4 }
+            freemix.types.InputId { value: 3 }
+            freemix.types.InputId { value: 2 }
+            freemix.types.InputId { value: 1 }
+        ].to_vec()
+    })
+    let show = pt_step(show, freemix.engine.EngineCommand.SelectPreview {
+        input: freemix.types.InputId { value: 3 }
+    })
+    // Edit the durable strip of input 4 (index 0 after reorder).
+    show.inputs[0].strip.gain_millidb = -6000
+    show.inputs[0].strip.balance_bp = 500
+    show.inputs[0].strip.pan_bp = -250
+    show.inputs[0].strip.muted = true
+    show.inputs[0].strip.soloed = true
+    show.inputs[0].strip.follow_video = false
+    show.inputs[0].strip.delay_samples = 12
+    show.inputs[0].strip.aux_sends[1] = freemix.engine.EngineStripSend {
+        enabled: true
+        level_millidb: -3000
+        pre_fader: true
+    }
+
+    let template = freemix.model.Project.new(freemix.types.ProjectId { value: 7 }, "Template")?
+    let project = project_from_show(template.clone(), show.clone())
+    assert project.id == freemix.types.ProjectId { value: 7 }
+    assert project.name == "Demo ShowState"
+    assert project.schema_version == freemix.model.CURRENT_SCHEMA_VERSION
+    let report = freemix.model.validate_project(project.clone())
+    assert report.errors.len() == 0
+
+    let loaded = freemix.engine.from_project(project.clone())?
+    assert loaded.name == show.name
+    assert loaded.inputs.len() == 4
+    assert loaded.inputs[0].id == freemix.types.InputId { value: 4 }
+    assert loaded.inputs[0].name == "Wide"
+    assert loaded.inputs[1].id == freemix.types.InputId { value: 3 }
+    assert loaded.inputs[2].id == freemix.types.InputId { value: 2 }
+    assert loaded.inputs[3].id == freemix.types.InputId { value: 1 }
+    assert loaded.current_program() == show.current_program()
+    assert loaded.current_preview() == show.current_preview()
+    match loaded.input_by_id(freemix.types.InputId { value: 4 }) {
+        .Some(restored) => {
+            assert restored.strip.gain_millidb == -6000
+            assert restored.strip.balance_bp == 500
+            assert restored.strip.pan_bp == -250
+            assert restored.strip.muted
+            assert restored.strip.soloed
+            assert !restored.strip.follow_video
+            assert restored.strip.delay_samples == 12
+            assert restored.strip.aux_sends.len() >= 2
+            assert restored.strip.aux_sends[1].enabled
+            assert restored.strip.aux_sends[1].level_millidb == -3000
+            assert restored.strip.aux_sends[1].pre_fader
+        }
+        .None => assert false,
+    }
+}
+
+test "project round-trip preserves scenes playlist grading shortcuts scripts and lifecycle" {
+    let show = freemix.engine.ShowState.demo()
+    let show = pt_step(show, freemix.engine.EngineCommand.SetEditLock {
+        scope: .Input(freemix.types.InputId { value: 3 })
+        locked: true
+    })
+    let show = pt_step(show, freemix.engine.EngineCommand.SetInputLifecycle {
+        edit: .SetPaused { input: freemix.types.InputId { value: 2 }, paused: true }
+    })
+    let show = pt_step(show, freemix.engine.EngineCommand.SetInputVideoDelay {
+        input: freemix.types.InputId { value: 1 }
+        frames: 3
+    })
+    let show = pt_step(show, freemix.engine.EngineCommand.SetScript {
+        script: 5
+        name: "Go".clone()
+        source: "cut".clone()
+    })
+    let template = freemix.model.Project.new(freemix.types.ProjectId { value: 2 }, "Template")?
+    let project = project_from_show(template, show)
+    let report = freemix.model.validate_project(project.clone())
+    assert report.errors.len() == 0
+    let loaded = freemix.engine.from_project(project)?
+    assert loaded.inputs.len() == 4
+    match loaded.input_by_id(freemix.types.InputId { value: 3 }) {
+        .Some(input) => assert input.locked,
+        .None => assert false,
+    }
+    match loaded.input_by_id(freemix.types.InputId { value: 2 }) {
+        .Some(input) => assert input.lifecycle.paused,
+        .None => assert false,
+    }
+    match loaded.input_by_id(freemix.types.InputId { value: 1 }) {
+        .Some(input) => assert input.video_delay_frames == 3,
+        .None => assert false,
+    }
+    assert loaded.scripts.len() == 1
+    assert loaded.scripts[0].script == 5 && loaded.scripts[0].name == "Go" && loaded.scripts[0].source == "cut"
+}

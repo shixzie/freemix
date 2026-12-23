@@ -1,0 +1,411 @@
+namespace freemix.model
+
+priv fn iid(v: u64) -> freemix.types.InputId { freemix.types.InputId { value: v } }
+priv fn sid(v: u64) -> freemix.types.SceneId { freemix.types.SceneId { value: v } }
+priv fn bid(v: u64) -> freemix.types.BusId { freemix.types.BusId { value: v } }
+priv fn oid(v: u64) -> freemix.types.OutputId { freemix.types.OutputId { value: v } }
+priv fn lid(v: u64) -> freemix.types.LayerId { freemix.types.LayerId { value: v } }
+
+priv fn color_input(id: u64, name: str) -> Input {
+    Input { id: iid(id), name: name.clone(), kind: InputKind.Color, required_capabilities: [] }
+}
+
+/// A realistic, fully populated project exercising every major section.
+pub fn sample_project() -> Project fails { ModelError } {
+    let project = Project {
+        id: freemix.types.ProjectId { value: 7 },
+        name: "Studio Demo",
+        ..Project {}
+    }
+    project.add_input(Input {
+        id: iid(1),
+        name: "Camera 1",
+        kind: InputKind.Device { stable_key: "pci:0|usb:cam1".clone(), capture: CaptureConfig {} },
+        required_capabilities: ["video.capture".clone()],
+    })?
+    project.add_input(Input {
+        id: iid(2),
+        name: "Media Clip",
+        kind: InputKind.Media { asset_uri: "asset://media/clip.mp4".clone(), playback: MediaPlaybackSettings {} },
+        required_capabilities: [],
+    })?
+    project.add_input(Input {
+        id: iid(3),
+        name: "Bars",
+        kind: InputKind.Simulated { video: SimulatedVideo.Bars, audio: SimulatedAudio.Silence, video_format: SimulatedVideoFormat {} },
+        required_capabilities: [],
+    })?
+    project.add_input(Input {
+        id: iid(4),
+        name: "Lower Third",
+        kind: InputKind.Title { title: TitleInput { template_uri: "asset://titles/lower.fmtitle".clone(), field_revision: 2, fields: [] } },
+        required_capabilities: [],
+    })?
+    project.add_input(Input {
+        id: iid(5),
+        name: "Clean Scene Input",
+        kind: InputKind.Scene { scene_id: sid(2), audio_source: Option.Some(iid(2)) },
+        required_capabilities: [],
+    })?
+    project.add_input(Input {
+        id: iid(6),
+        name: "Camera Alias",
+        kind: InputKind.Alias { target: iid(1), crop: Option.None, effects: [], opacity: 200, mask: Option.None },
+        required_capabilities: [],
+    })?
+    project.add_input(Input {
+        id: iid(7),
+        name: "Program Feed",
+        kind: InputKind.MixFeed(MixFeed.Program),
+        required_capabilities: [],
+    })?
+    project.add_input(Input {
+        id: iid(8),
+        name: "Remote Stream",
+        kind: InputKind.NetworkStream { config: NetworkStreamConfig { url: "rtsp://example.local/live".clone(), ..NetworkStreamConfig {} } },
+        required_capabilities: [],
+    })?
+    project.add_input(Input {
+        id: iid(9),
+        name: "Logo",
+        kind: InputKind.Image { config: ImageInputConfig { asset_uri: "asset://images/logo.png".clone(), fit: freemix.types.OutputScaling.Fit } },
+        required_capabilities: [],
+    })?
+    project.add_input(Input {
+        id: iid(10),
+        name: "Slides",
+        kind: InputKind.Slideshow { config: SlideshowConfig { source: SlideshowSource.Folder { folder: "asset://images/slides/".clone() }, ..SlideshowConfig {} } },
+        required_capabilities: [],
+    })?
+    project.add_input(Input {
+        id: iid(11),
+        name: "Replay",
+        kind: InputKind.Replay,
+        required_capabilities: [],
+    })?
+    project.add_input(Input {
+        id: iid(12),
+        name: "Browser",
+        kind: InputKind.Browser { browser: BrowserInput {} },
+        required_capabilities: [],
+    })?
+    project.add_input(Input {
+        id: iid(13),
+        name: "System Audio",
+        kind: InputKind.SystemAudio { config: SystemAudioConfig { device: "default".clone(), ..SystemAudioConfig {} } },
+        required_capabilities: [],
+    })?
+    project.add_input(Input {
+        id: iid(14),
+        name: "Document",
+        kind: InputKind.Document { document: DocumentInput { asset_uri: "asset://docs/deck.pdf".clone(), page: 0 } },
+        required_capabilities: [],
+    })?
+    project.add_input(Input {
+        id: iid(15),
+        name: "Screen",
+        kind: InputKind.ScreenCapture { config: ScreenCaptureConfig { screen: 1, ..ScreenCaptureConfig {} } },
+        required_capabilities: [],
+    })?
+
+    let scene_one = Scene {
+        id: sid(1),
+        name: "Program".clone(),
+        background: Rgba8 { red: 0, green: 0, blue: 0, alpha: 255 },
+        layers: [
+            Layer {
+                id: lid(1),
+                name: "Main Camera".clone(),
+                source: SourceRef.Input { id: iid(1) },
+                enabled: true,
+                geometry: LayerGeometry {},
+                crop: Option.None,
+                mask: Option.None,
+                key: Option.None,
+                effects: [LayerEffect { name: "levels".clone(), parameters: [4, 235] }],
+                opacity: 255,
+                z_order: 0,
+            },
+            Layer {
+                id: lid(2),
+                name: "Lower Third".clone(),
+                source: SourceRef.Input { id: iid(4) },
+                enabled: true,
+                geometry: LayerGeometry { translation_x: 0, translation_y: 800, width: 1200, height: 200, rotation: Rotation.Deg0, tilt_millidegrees: 0, anchor: LayerAnchor { x: 5000, y: 5000 } },
+                crop: Option.None,
+                mask: Option.None,
+                key: Option.None,
+                effects: [],
+                opacity: 255,
+                z_order: 1,
+            },
+        ],
+        animation: SceneAnimation {},
+    }
+    let scene_two = Scene {
+        id: sid(2),
+        name: "Clean".clone(),
+        background: Rgba8 { red: 0, green: 0, blue: 0, alpha: 255 },
+        layers: [
+            Layer {
+                id: lid(1),
+                name: "Clip".clone(),
+                source: SourceRef.Input { id: iid(2) },
+                enabled: true,
+                geometry: LayerGeometry {},
+                crop: Option.None,
+                mask: Option.None,
+                key: Option.None,
+                effects: [],
+                opacity: 255,
+                z_order: 0,
+            },
+        ],
+        animation: SceneAnimation {},
+    }
+    project.scenes.push(scene_one)
+    project.scenes.push(scene_two)
+
+    project.audio_buses.push(AudioBus { id: bid(1), name: "Master".clone(), sends: [] })
+    project.audio_buses.push(AudioBus { id: bid(2), name: "Aux Clean".clone(), sends: [BusSend { destination: bid(1) }] })
+
+    project.outputs.push(Output { id: oid(1), name: "Program Out".clone(), video_source: sid(1), audio_source: bid(1), startup: StartupPolicy.Stopped, required_capabilities: [] })
+    project.outputs.push(Output { id: oid(2), name: "Clean Out".clone(), video_source: sid(2), audio_source: bid(2), startup: StartupPolicy.Stopped, required_capabilities: [] })
+
+    project.logical_outputs.push(LogicalOutputConfig {
+        slot: LogicalOutputSlot(1),
+        output: oid(1),
+        source: LogicalOutputSource.Program,
+        overlays: LogicalOverlayPolicy.All,
+        audio: LogicalAudioMap.Master,
+    })
+    project.secondary_mixes.push(SecondaryMixConfig {
+        number: MixBankIndex(2),
+        name: "Clean Mix".clone(),
+        mode: SecondaryMixMode.OutputOnly,
+        program: SecondaryMixSource.Input { input: iid(2) },
+        preview: Option.None,
+    })
+    project.stream_targets.push(StreamTarget {
+        id: 1,
+        name: "Primary RTMP".clone(),
+        protocol: StreamProtocol.Rtmp,
+        endpoint: "live.example.com/app".clone(),
+        key: Option.Some("secret-key-1234".clone()),
+        output: oid(1),
+        ..StreamTarget {}
+    })
+    project.main_mix = Option.Some(MainMix { desired_program: iid(2), desired_preview: iid(3) })
+    project.stingers.push(StingerConfig {
+        slot: StingerSlot(1),
+        media_input: iid(2),
+        preload: true,
+        cut_point_frames: 5,
+        audio_policy: StingerAudioPolicy.Muted,
+        missing_media_fallback: StingerMissingMediaFallback.Cut,
+    })
+    project.recording_desired = [true, false].to_vec()
+
+    project.cue_lists.push(CueList {
+        id: 1,
+        name: "Show".clone(),
+        cues: [
+            Cue {
+                id: 1,
+                name: "Take Clip".clone(),
+                actions: [
+                    CueAction.Take { input: InputTarget.Fixed { input: iid(2) } },
+                    CueAction.Wait { frames: 10 },
+                    CueAction.Overlay { channel: OverlayChannel(2), input: InputTarget.Fixed { input: iid(4) } },
+                ],
+                auto_follow: false,
+            },
+        ],
+    })
+    project.scripts.push(Script { id: 1, name: "Startup".clone(), source: "log \"ready\"".clone() })
+    project.shortcuts.push(Shortcut {
+        id: 1,
+        name: "Take Clip".clone(),
+        enabled: true,
+        key: Option.Some(ShortcutKey { key: "F5".clone(), command: false, shift: false, alt: false, scope: Option.Some("program".clone()) }),
+        osc: Option.Some("take-clip".clone()),
+        action: ShortcutAction.Script { script: 1 },
+    })
+    project.media_lists.push(MediaListEntry {
+        input: iid(2),
+        list: MediaList {
+            items: [MediaListItem { id: 1, asset_uri: "asset://media/clip.mp4".clone(), title: Option.Some("Clip".clone()), mark_in: 0, mark_out: Option.None }],
+            options: MediaListOptions {},
+            active: 1,
+            cycle: 0,
+        },
+    })
+    project.title_timelines.push(TitleTimelineEntry { input: iid(4), on: TitleShownOn.Program, since_frame: 0 })
+    project.grading.luts.push(ProjectLut { id: 1, name: "Neutral".clone(), kind: CubeKind.ThreeD, size: 17 })
+    project.grading.grades.push(ProjectGrade { id: 1, name: "Warm".clone(), grade: GradeValues { exposure_millistops: 100, contrast_milli: 1050, saturation_milli: 1100, temperature_kelvin: 6800, tint_milli: 10 } })
+    project.grading.inputs.push(InputGradeAssignment { input: iid(1), source: GradeSource.Library { id: 1 } })
+    project.grading.layers.push(LayerGradeAssignment { target: SceneLayerRef { scene: sid(1), layer: lid(1) }, source: GradeSource.Inline { values: GradeValues {} } })
+    project.grading.program = Option.Some(GradeSource.Library { id: 1 })
+
+    project.input_categories.push(InputCategory { id: InputCategoryId(1), name: "Cameras".clone() })
+    project.input_lifecycle.push(InputLifecycleEntry { input: iid(1), lifecycle: InputLifecycle { category: Option.Some(1), color: Option.Some(InputColorLabel.Blue), paused: false, closed: false } })
+    project.display_outputs.push(DisplayOutputEntry {
+        slot: DisplayOutputSlot(1),
+        config: DisplayOutputConfig {
+            display: DisplaySelector.Id { id: 42 },
+            source: DisplayOutputSource.Program,
+            mode: DisplayModeRequest.Current,
+            scaling: freemix.types.OutputScaling.Fit,
+            hdr: HdrRequest.Off,
+        },
+    })
+    project.input_video_delays.push(InputVideoDelay { input: iid(1), frames: 5 })
+    project.scene_flatten.push(SceneFlattenEntry { scene: sid(1), mode: SceneFlattenMode.Precompose })
+    project.production_clocks.push(ProductionClock { id: 1, name: "Show Clock".clone(), kind: ProductionClockKind.ShowElapsed })
+    project.replay.sources.push(iid(1))
+    project.alert_rules.push(AlertRuleSetting { rule: "cpu".clone(), enabled: true, threshold: 80, hysteresis: 5 })
+    project.audio_solo_mode = AudioSoloMode.Pfl
+    project.audio_monitor_output = AudioMonitorOutput { device: Option.Some("hw:CARD=Headset,DEV=0".clone()), gain: InputGainMilliDb(-6000), muted: false }
+    project.master_audio_dsp.delay.enabled = true
+    project.master_audio_dsp.delay.delay_us = 250
+    project.master_audio_plugins.slots.push(PluginSlot { plugin: "freemix.compressor".clone(), bypassed: false, latency_frames: 64, state_code: "".clone(), parameters: [] })
+    project.fade_to_black_curve = freemix.types.FadeToBlackCurve.EaseInOut
+    project
+}
+
+test "default project validates and minimal JSON decodes" {
+    let minimal = std.json.decode<Project>("{}")?
+    assert minimal.schema_version == CURRENT_SCHEMA_VERSION
+    assert CURRENT_SCHEMA_VERSION == 118
+    assert minimal.name == "Untitled Show"
+    let report = minimal.validate()
+    assert report.is_valid()
+    assert ValidationReport.count(report) == 0
+}
+
+test "rich project validates and JSON round-trips" {
+    let project = sample_project()?
+    let report = project.validate()
+    assert report.is_valid()
+    let json = std.json.encode(project)
+    let back = std.json.decode<Project>(json)?
+    assert back == project
+    assert back.schema_version == 118
+    let doc = ProjectDocument { schema_version: 118, project }
+    let doc_json = std.json.encode(doc)
+    let doc_back = std.json.decode<ProjectDocument>(doc_json)?
+    assert doc_back == doc
+}
+
+test "input rename validates emptiness, length, duplicates and locks" {
+    let p = sample_project()?
+    assert (try { p.rename_project("  ")?; false } catch { ModelError.EmptyName { .. } => true, _ => false })
+    assert (try { p.rename_input(iid(1), "")?; false } catch { ModelError.EmptyName { .. } => true, _ => false })
+    assert (try { p.rename_input(iid(1), "Media Clip")?; false } catch { ModelError.DuplicateInputName { .. } => true, _ => false })
+    assert (try { p.rename_input(iid(99), "Nobody")?; false } catch { ModelError.UnknownInput { .. } => true, _ => false })
+    let long_name = "x".repeat(129)
+    assert (try { p.rename_input(iid(1), long_name)?; false } catch { ModelError.NameTooLong { .. } => true, _ => false })
+    p.set_input_locked(iid(1), true)?
+    assert p.is_input_locked(iid(1))
+    assert (try { p.rename_input(iid(1), "Locked Rename")?; false } catch { ModelError.Locked { .. } => true, _ => false })
+    p.rename_input(iid(2), "Main Clip")?
+    if p.input(iid(2)) is .Some(found) { assert found.name == "Main Clip" } else { assert false }
+    p.rename_input(iid(3), "media clip")?
+    if p.input(iid(3)) is .Some(found3) { assert found3.name == "media clip" } else { assert false }
+}
+
+test "input reorder rejects wrong length, unknowns and duplicates; valid order applies" {
+    let p = sample_project()?
+    let current = p.input_ids()
+    assert (try { p.reorder_inputs([iid(1), iid(2)])?; false } catch { ModelError.WrongOrderLength { .. } => true, _ => false })
+    let unknown = current.clone()
+    unknown[0] = iid(999)
+    assert (try { p.reorder_inputs(unknown)?; false } catch { ModelError.UnknownInOrder { id } => id == 999, _ => false })
+    let duplicate = current.clone()
+    duplicate[1] = duplicate[0]
+    assert (try { p.reorder_inputs(duplicate)?; false } catch { ModelError.DuplicateInOrder { id } => id == 1, _ => false })
+    let reversed: Vec<freemix.types.InputId> = []
+    for i in 0..current.len() {
+        reversed.push(current[current.len() - 1 - i])
+    }
+    p.reorder_inputs(reversed)?
+    let after = p.input_ids()
+    assert after[0].value == 15 && after[after.len() - 1].value == 1
+    assert p.input_audio_strips[0].input == iid(15)
+    p.locked = true
+    assert (try { p.reorder_inputs(after)?; false } catch { ModelError.Locked { .. } => true, _ => false })
+}
+
+test "add and remove inputs preserve strip invariants and references" {
+    let p = Project {}
+    p.add_input(color_input(1, "One"))?
+    p.add_input(color_input(2, "Two"))?
+    assert p.inputs.len() == 2
+    assert p.input_audio_strips.len() == 2
+    assert (try { p.add_input(color_input(1, "Dup Id"))?; false } catch { ModelError.DuplicateId { .. } => true, _ => false })
+    assert (try { p.add_input(color_input(3, "Two"))?; false } catch { ModelError.DuplicateInputName { .. } => true, _ => false })
+    assert (try { p.remove_input(iid(9))?; false } catch { ModelError.UnknownInput { .. } => true, _ => false })
+    p.remove_input(iid(2))?
+    assert p.inputs.len() == 1 && p.input_audio_strips.len() == 1
+    assert p.input_audio_strips[0].input == iid(1)
+}
+
+test "input lifecycle transitions follow the state machine" {
+    let active = InputLifecycle {}
+    assert active.state() == LifecycleState.Active
+    let paused = active.apply(LifecycleAction.Pause)?
+    assert paused.state() == LifecycleState.Paused && paused.paused
+    assert (try { paused.apply(LifecycleAction.Pause)?; false } catch { ModelError.Invalid { .. } => true, _ => false })
+    let resumed = paused.apply(LifecycleAction.Resume)?
+    assert resumed.state() == LifecycleState.Active
+    let closed = resumed.apply(LifecycleAction.Close)?
+    assert closed.state() == LifecycleState.Closed && closed.closed && !closed.paused
+    assert (try { closed.apply(LifecycleAction.Pause)?; false } catch { ModelError.Invalid { .. } => true, _ => false })
+    let reopened = closed.apply(LifecycleAction.Reopen)?
+    assert reopened.state() == LifecycleState.Active && reopened.is_default()
+    let p = sample_project()?
+    p.apply_lifecycle_action(iid(2), LifecycleAction.Pause)?
+    assert p.lifecycle_state_of(iid(2)) == LifecycleState.Paused
+    assert (try { p.apply_lifecycle_action(iid(2), LifecycleAction.Reopen)?; false } catch { ModelError.Invalid { .. } => true, _ => false })
+    assert p.lifecycle_state_of(iid(2)) == LifecycleState.Paused
+}
+
+test "scene layer edit checks and applies inverse-safe changes" {
+    let p = sample_project()?
+    let scene = match p.scene(sid(1)) { .Some(found) => found, .None => Scene { id: sid(999), ..Scene {} } }
+    assert scene.id == sid(1)
+    if scene.layer_by_id(lid(1)) is .Some(removed_ok) { assert removed_ok.name == "Main Camera" } else { assert false }
+    let change = SceneLayerChange.Appearance { enabled: false, opacity: 128 }
+    scene.apply_layer_change(lid(1), change, 1920, 1080)?
+    assert scene.layers[0].enabled == false && scene.layers[0].opacity == 128
+    let invalid_geom = LayerGeometry { width: 0, ..LayerGeometry {} }
+    assert (try { scene.apply_layer_change(lid(1), SceneLayerChange.Geometry { geometry: invalid_geom }, 1920, 1080)?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    assert scene.layers[0].geometry.width == 1920
+    let added = Layer { id: lid(9), name: "Extra".clone(), source: SourceRef.Input { id: iid(2) }, ..Layer {} }
+    scene.apply_layer_change(lid(9), SceneLayerChange.Add { index: 1, layer: added }, 1920, 1080)?
+    assert scene.layer_index(lid(9)) is .Some(1)
+    scene.apply_layer_change(lid(9), SceneLayerChange.Remove, 1920, 1080)?
+    assert scene.layer_index(lid(9)) is .None
+    assert (try { scene.apply_layer_change(lid(77), SceneLayerChange.Remove, 1920, 1080)?; false } catch { ModelError.UnknownLayer { .. } => true, _ => false })
+}
+
+test "effects and refinements validate their tables" {
+    assert (try { LayerEffect { name: "levels".clone(), parameters: [0, 255] }.validate()?; true } catch { _ => false })
+    assert (try { LayerEffect { name: "levels".clone(), parameters: [200, 100] }.validate()?; false } catch { ModelError.Invalid { .. } => true, _ => false })
+    assert (try { LayerEffect { name: "blur".clone(), parameters: [17] }.validate()?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
+    assert (try { LayerEffect { name: "warp".clone(), parameters: [0] }.validate()?; false } catch { ModelError.Invalid { .. } => true, _ => false })
+    assert check_overlay_channel(8) is .Some(_)
+    assert check_overlay_channel(0) is .None
+    assert check_overlay_channel(9) is .None
+    assert check_mix_bank_index(16) is .Some(_)
+    assert check_mix_bank_index(17) is .None
+    assert check_mix_bank_index(0) is .None
+    assert check_audio_gain_ok(-96_000)
+    assert check_audio_gain_ok(24_000)
+    assert !check_audio_gain_ok(-96_001)
+    assert !check_audio_gain_ok(24_001)
+}
+
+priv fn check_audio_gain_ok(value: i64) -> bool {
+    check_input_gain_millidb(value) is .Some(_)
+}

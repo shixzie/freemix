@@ -1,0 +1,148 @@
+namespace freemix.codec
+
+/// Exact quotient and remainder of a completed wide division.
+priv struct DivRem {
+    q: u64
+    r: u64
+}
+
+/// Overflow-free `abs(i64)` as `u64` (including `i64.MIN`).
+priv fn abs_u64(value: i64) -> u64 {
+    if value < 0 {
+        let rest = -(value + 1)
+        rest.to_u64() + 1u64
+    } else {
+        value.to_u64()
+    }
+}
+
+/// Exact `(a * b) / d` as quotient and remainder using `u64` wide math,
+/// returning `.None` on zero divisor or overflow. This is the u128-free
+/// quotient/remainder primitive behind PTS rescaling.
+priv fn wide_mul_div(a: u64, b: u64, d: u64) -> Option<DivRem> {
+    if d == 0 { return .None }
+    let wide = std.u64.mul_wide(a, b)
+    let result: Option<DivRem> = try {
+        let (q, r) = std.u64.div_rem_wide(wide, d)?
+        .Some(DivRem { q: q, r: r })
+    } catch {
+        _ => .None
+    }
+    result
+}
+
+priv fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    try { .Some(std.u64.checked_mul(a, b)?) } catch { _ => .None }
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    try { .Some(std.u64.checked_add(a, b)?) } catch { _ => .None }
+}
+
+priv fn checked_sub_u64(a: u64, b: u64) -> Option<u64> {
+    try { .Some(std.u64.checked_sub(a, b)?) } catch { _ => .None }
+}
+
+priv fn checked_add_i64(a: i64, b: i64) -> Option<i64> {
+    try { .Some(std.i64.checked_add(a, b)?) } catch { _ => .None }
+}
+
+priv fn checked_sub_i64(a: i64, b: i64) -> Option<i64> {
+    try { .Some(std.i64.checked_sub(a, b)?) } catch { _ => .None }
+}
+
+priv fn checked_mul_i64(a: i64, b: i64) -> Option<i64> {
+    try { .Some(std.i64.checked_mul(a, b)?) } catch { _ => .None }
+}
+
+priv fn magnitude_to_i64(magnitude: u64, negative: bool) -> Option<i64> {
+    if negative {
+        if magnitude > 9223372036854775808u64 { return .None }
+        if magnitude == 9223372036854775808u64 { return .Some(std.i64.MIN) }
+        .Some(0i64 - magnitude.to_i64())
+    } else {
+        if magnitude > 9223372036854775807u64 { return .None }
+        .Some(magnitude.to_i64())
+    }
+}
+
+/// Exact `pts * a * b / d` with a zero-remainder requirement.
+priv fn scaled_exact(pts: i64, a: u64, b: u64, d: u64) -> Option<i64> {
+    if d == 0 { return .None }
+    let negative = pts < 0
+    let magnitude = abs_u64(pts)
+    let .Some(first) = wide_mul_div(magnitude, a, d) else { return .None }
+    let .Some(whole) = checked_mul_u64(first.q, b) else { return .None }
+    let .Some(second) = wide_mul_div(first.r, b, d) else { return .None }
+    if second.r != 0 { return .None }
+    let .Some(total) = checked_add_u64(whole, second.q) else { return .None }
+    magnitude_to_i64(total, negative)
+}
+
+/// Floor division of `pts * a * b / d` (toward negative infinity), the exact
+/// `div_euclid` semantics of the source adapter.
+priv fn scaled_floor(pts: i64, a: u64, b: u64, d: u64) -> Option<i64> {
+    if d == 0 { return .None }
+    let negative = pts < 0
+    let magnitude = abs_u64(pts)
+    let .Some(first) = wide_mul_div(magnitude, a, d) else { return .None }
+    let .Some(whole) = checked_mul_u64(first.q, b) else { return .None }
+    let .Some(second) = wide_mul_div(first.r, b, d) else { return .None }
+    let .Some(floored) = checked_add_u64(whole, second.q) else { return .None }
+    if negative {
+        let magnitude_floored = if second.r != 0 {
+            match checked_add_u64(floored, 1u64) {
+                .Some(value) => value
+                .None => return .None
+            }
+        } else {
+            floored
+        }
+        magnitude_to_i64(magnitude_floored, true)
+    } else {
+        magnitude_to_i64(floored, false)
+    }
+}
+
+/// Exact public entry used by tests: `value * a * b / d` with remainder check.
+pub fn mul_div_exact_signed(value: i64, a: u64, b: u64, d: u64) -> Option<i64> {
+    scaled_exact(value, a, b, d)
+}
+
+/// Floor public entry used by tests: floor(`value * a * b / d`).
+pub fn mul_div_floor_signed(value: i64, a: u64, b: u64, d: u64) -> Option<i64> {
+    scaled_floor(value, a, b, d)
+}
+
+/// Source `playback::rescale_floor`: `pts` in `time_base` rescaled to
+/// `1 / sample_rate`, rounded down.
+pub fn rescale_floor(pts: i64, time_base: TimeBase, sample_rate: u64) -> i64 fails { FfmpegError } {
+    match scaled_floor(pts, time_base.num, sample_rate, time_base.den) {
+        .Some(value) => value
+        .None => fail FfmpegError.InvalidTimeline
+    }
+}
+
+/// Source `audio_seek::sample_pts`: converts a PTS in `time_base` to an exact
+/// sample index at `sample_rate`. Fails `InvalidTimeline` on a fractional
+/// sample or overflow.
+pub fn sample_pts(pts: i64, sample_rate: u64, time_base: TimeBase) -> i64 fails { FfmpegError } {
+    match scaled_exact(pts, time_base.num, sample_rate, time_base.den) {
+        .Some(value) => value
+        .None => fail FfmpegError.InvalidTimeline
+    }
+}
+
+/// Source `audio_seek::timestamp_microseconds_floor`.
+pub fn timestamp_microseconds_floor(pts: i64, time_base: TimeBase) -> i64 fails { FfmpegError } {
+    match scaled_floor(pts, time_base.num, 1_000_000u64, time_base.den) {
+        .Some(value) => value
+        .None => fail FfmpegError.InvalidTimeline
+    }
+}
+
+/// Source `playback::pts_microseconds_floor` alias.
+pub fn pts_microseconds_floor(pts: i64, time_base: TimeBase) -> i64 fails { FfmpegError } {
+    let value = timestamp_microseconds_floor(pts, time_base)?
+    value
+}

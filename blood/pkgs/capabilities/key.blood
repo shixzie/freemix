@@ -1,0 +1,90 @@
+namespace freemix.capabilities
+
+/// A validated lowercase identifier used by provider-neutral descriptors.
+///
+/// Segments start with an ASCII lowercase letter and may subsequently contain
+/// lowercase letters, digits, `_`, or `-`.
+@derive(Eq, Show)
+pub struct StableId { pub text: str }
+
+/// A validated hierarchical capability key with at least two dot-separated segments.
+@derive(Eq, Show)
+pub struct CapabilityKey { pub text: str }
+
+/// Explains why a stable identifier was rejected.
+@derive(Eq, Show)
+pub enum InvalidKey {
+    Empty
+    NotHierarchical
+    EmptySegment { segment: u64 }
+    InvalidSegmentStart { segment: u64, found: u32 }
+    InvalidCharacter { segment: u64, found: u32 }
+}
+
+pub fn StableId.new(value: str) -> StableId fails { InvalidKey } {
+    validate_key_text(value, false)?
+    StableId { text: value.clone() }
+}
+
+pub fn CapabilityKey.new(value: str) -> CapabilityKey fails { InvalidKey } {
+    validate_key_text(value, true)?
+    CapabilityKey { text: value.clone() }
+}
+
+pub fn StableId.as_str(id: StableId) -> view str { id.text }
+pub fn CapabilityKey.as_str(key: CapabilityKey) -> view str { key.text }
+
+/// Lexical ordering used for deterministic map-like iteration.
+pub fn StableId.compare(a: StableId, b: StableId) -> std.Ordering {
+    std.text.cmp(a.text, b.text)
+}
+
+pub fn CapabilityKey.compare(a: CapabilityKey, b: CapabilityKey) -> std.Ordering {
+    std.text.cmp(a.text, b.text)
+}
+
+priv fn is_lower(b: u8) -> bool { b >= 97 && b <= 122 }
+priv fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+priv fn is_segment_body(b: u8) -> bool {
+    is_lower(b) || is_digit(b) || b == 95 || b == 45
+}
+
+/// Mirrors `fm-capabilities::key::validate` over UTF-8 bytes. Bytes above ASCII
+/// are reported through their byte value; valid identifiers are pure ASCII.
+pub fn validate_key_codepoints(value: str, hierarchical: bool) -> () fails { InvalidKey } {
+    validate_key_text(value, hierarchical)?
+}
+
+priv fn validate_key_text(value: str, hierarchical: bool) -> () fails { InvalidKey } {
+    let len = value.len()
+    if len == 0 { fail InvalidKey.Empty }
+    if hierarchical && !value.contains(".") { fail InvalidKey.NotHierarchical }
+    let i: u64 = 0
+    let segment: u64 = 0
+    let at_segment_start = true
+    while i < len {
+        let b = std.text.byte(value, i)
+        if b == 46 {
+            if at_segment_start {
+                fail InvalidKey.EmptySegment { segment }
+            }
+            segment += 1
+            at_segment_start = true
+            i += 1
+        } else if at_segment_start {
+            if !is_lower(b) {
+                fail InvalidKey.InvalidSegmentStart { segment, found: b.to_u32() }
+            }
+            at_segment_start = false
+            i += 1
+        } else {
+            if !is_segment_body(b) {
+                fail InvalidKey.InvalidCharacter { segment, found: b.to_u32() }
+            }
+            i += 1
+        }
+    }
+    if at_segment_start {
+        fail InvalidKey.EmptySegment { segment }
+    }
+}

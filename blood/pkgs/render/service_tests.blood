@@ -1,0 +1,160 @@
+namespace freemix.render
+
+priv fn svc_frame(w: u64, h: u64, r: u8, g: u8, b: u8) -> freemix.types.RawVideo {
+    let data: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    let i: u64 = 0u64
+    while i < w * h {
+        data.push(r)
+        data.push(g)
+        data.push(b)
+        data.push(255u8)
+        i += 1u64
+    }
+    freemix.types.RawVideo {
+        data,
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: w, height: h },
+            rate: freemix.types.FPS_25,
+            pixel: .Rgba8,
+            scan: .Progressive,
+            color: freemix.types.BT709_LIMITED,
+        },
+        pts_ns: 40_000_000i64,
+        duration_ns: 40_000_000u64,
+        keyframe: true,
+    }
+}
+
+priv fn svc_pixel(frame: freemix.types.RawVideo, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let w = frame.format.dims.width
+    let at = (y * w + x) * 4u64
+    (frame.data[at], frame.data[at + 1u64], frame.data[at + 2u64], frame.data[at + 3u64])
+}
+
+priv fn svc_title_scene() -> freemix.titles.TitleScene fails { freemix.titles.InstantiateError } {
+    let template = freemix.titles.TitleTemplate.new(
+        freemix.titles.TemplateId.new(41u64),
+        "Service title",
+        4u32,
+        4u32,
+        freemix.titles.COLOR_TRANSPARENT,
+    )
+    let shape = freemix.titles.Element.new_shape(
+        freemix.titles.ElementId.new(1u64),
+        "Box",
+        freemix.titles.Bounds.new(1i32, 1i32, 2u32, 2u32),
+        freemix.titles.ShapeStyle.rect(freemix.titles.COLOR_RED),
+    )
+    template.elements.push(shape)
+    template.instantiate(freemix.titles.TitleId.new(9u64))?
+}
+
+test "SceneRenderer.Cpu renders program target and reuses cached title frames" {
+    let title = svc_title_scene()?
+    let input = ShowRenderInput.new(1u64, 2u64, 0u64, 0i64, 4u64, 4u64)
+    input.overlays = [RenderOverlay.with_title(
+        RenderOverlay.new(1u64, 3u64),
+        title,
+        0u64,
+        .Hold,
+    )].to_vec()
+    let frames = [
+        SourceFrame.new(1u64, svc_frame(4u64, 4u64, 0u8, 0u8, 255u8)),
+        SourceFrame.new(2u64, svc_frame(4u64, 4u64, 0u8, 255u8, 0u8)),
+    ].to_vec()
+    let grades = GradeSet.new()
+    provide { SceneRenderer.Cpu } {
+        let first = SceneRenderer.render_target(input.clone(), .Program, frames.clone(), grades.clone())?
+        assert svc_pixel(first.frame.clone(), 0u64, 0u64) == (0u8, 0u8, 255u8, 255u8)
+        assert svc_pixel(first.frame.clone(), 1u64, 1u64) == (255u8, 0u8, 0u8, 255u8)
+        assert SceneRenderer.renders_completed() == 1u64
+        let second = SceneRenderer.render_target(input.clone(), .Program, frames.clone(), grades.clone())?
+        assert second.frame.data == first.frame.data
+        assert second.report.title_cache_hits == 1u64
+        assert SceneRenderer.renders_completed() == 2u64
+        let preview = SceneRenderer.render_target(input.clone(), .Preview, frames.clone(), grades.clone())?
+        assert svc_pixel(preview.frame.clone(), 0u64, 0u64) == (0u8, 255u8, 0u8, 255u8)
+        let clean = SceneRenderer.render_target(input.clone(), .CleanProgram, frames.clone(), grades.clone())?
+        assert svc_pixel(clean.frame.clone(), 1u64, 1u64) == (0u8, 0u8, 255u8, 255u8)
+        assert SceneRenderer.renders_completed() == 4u64
+    }
+}
+
+test "SceneRenderer.Titled routes title overlays through TitleRenderer" {
+    let title = svc_title_scene()?
+    let input = ShowRenderInput.new(1u64, 2u64, 0u64, 0i64, 4u64, 4u64)
+    input.overlays = [RenderOverlay.with_title(
+        RenderOverlay.new(1u64, 3u64),
+        title,
+        0u64,
+        .Hold,
+    )].to_vec()
+    let frames = [
+        SourceFrame.new(1u64, svc_frame(4u64, 4u64, 0u8, 0u8, 255u8)),
+        SourceFrame.new(2u64, svc_frame(4u64, 4u64, 0u8, 255u8, 0u8)),
+    ].to_vec()
+    let grades = GradeSet.new()
+    let grade_cache = CompiledGradeCache.new()
+    let title_cache = TitleRenderCache.new()
+    let expected = render_scene_plan(input.clone(), .Program, frames.clone(), grades.clone(), mut grade_cache, mut title_cache)?
+    provide { freemix.titles.TitleRenderer.Cpu, SceneRenderer.Titled } {
+        let out = SceneRenderer.render_target(input.clone(), .Program, frames.clone(), grades.clone())?
+        assert out.frame.data == expected.frame.data
+        assert out.report.output_checksum == expected.report.output_checksum
+        assert SceneRenderer.renders_completed() == 1u64
+        let again = SceneRenderer.render_target(input.clone(), .Program, frames.clone(), grades.clone())?
+        assert again.frame.data == expected.frame.data
+        assert SceneRenderer.renders_completed() == 2u64
+    }
+}
+
+test "render_and_present integrates Compositor and VideoOut authorities" {
+    let title = svc_title_scene()?
+    let input = ShowRenderInput.new(1u64, 2u64, 3u64, 120_000_000i64, 4u64, 4u64)
+    input.overlays = [RenderOverlay.with_title(
+        RenderOverlay.new(1u64, 3u64),
+        title,
+        0u64,
+        .Hold,
+    )].to_vec()
+    let frames = [
+        SourceFrame.new(1u64, svc_frame(4u64, 4u64, 0u8, 0u8, 255u8)),
+        SourceFrame.new(2u64, svc_frame(4u64, 4u64, 0u8, 255u8, 0u8)),
+    ].to_vec()
+    let grades = GradeSet.new()
+    provide { freemix.compositor.Compositor.Cpu, freemix.caps.VideoOut.Memory } {
+        let out = render_and_present(3u64, input.clone(), .Program, frames.clone(), grades.clone())?
+        assert svc_pixel(out.frame.clone(), 0u64, 0u64) == (0u8, 0u8, 255u8, 255u8)
+        assert svc_pixel(out.frame.clone(), 1u64, 1u64) == (255u8, 0u8, 0u8, 255u8)
+        assert out.frame.pts_ns == 120_000_000i64
+        assert freemix.caps.VideoOut.presented_count(3u64) == 1u64
+        assert freemix.caps.VideoOut.last_pts_ns(3u64) == 120_000_000i64
+        let clean = render_and_present(4u64, input.clone(), .CleanProgram, frames.clone(), grades.clone())?
+        assert svc_pixel(clean.frame.clone(), 1u64, 1u64) == (0u8, 0u8, 255u8, 255u8)
+        assert freemix.caps.VideoOut.presented_count(4u64) == 1u64
+        let preview = render_and_present(5u64, input.clone(), .Preview, frames.clone(), grades.clone())?
+        assert svc_pixel(preview.frame.clone(), 0u64, 0u64) == (0u8, 255u8, 0u8, 255u8)
+        assert freemix.caps.VideoOut.presented_count(3u64) == 1u64
+    }
+}
+
+test "provided rigs expose scene renderer and offline image fetch bundles" {
+    let input = ShowRenderInput.new(1u64, 2u64, 0u64, 0i64, 2u64, 2u64)
+    let frames = [SourceFrame.new(1u64, svc_frame(2u64, 2u64, 10u8, 20u8, 30u8))].to_vec()
+    provide { RenderRig } {
+        let out = SceneRenderer.render_target(input.clone(), .Program, frames.clone(), GradeSet.new())?
+        assert out.frame.data.len() == 16u64
+        let refused = try {
+            let _ = ImageFetcher.fetch("https://x.test/a.png".clone())?
+            false
+        } catch {
+            FetchError.Unavailable { .. } => true,
+            _ => false,
+        }
+        assert refused
+    }
+    provide { SceneRendererTitledBundle, freemix.titles.TitleRenderer.Cpu } {
+        let out = SceneRenderer.render_target(input.clone(), .Program, frames.clone(), GradeSet.new())?
+        assert out.frame.data.len() == 16u64
+    }
+}

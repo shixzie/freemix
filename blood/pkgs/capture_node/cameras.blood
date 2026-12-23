@@ -1,0 +1,624 @@
+namespace freemix.capture_node
+
+// Camera inventory discovery, selector resolution, multi-camera assignment,
+// format negotiation, and the camera/smoke diagnostic reports ported from
+// apps/freemix-capture-node/src/cameras.rs.
+
+pub const CAMERA_FORMAT_KIND: u64 = 1
+pub const CAMERA_IO_PIXEL_YUYV: u64 = 1
+pub const CAMERA_IO_PIXEL_NV12: u64 = 2
+pub const CAMERA_IO_PIXEL_MJPEG: u64 = 3
+pub const CAMERA_IO_SCAN_PROGRESSIVE: u64 = 0
+pub const CAMERA_IO_SCAN_TFF: u64 = 1
+pub const CAMERA_IO_SCAN_BFF: u64 = 2
+
+@derive(Eq, Show, std.Json)
+pub struct CameraSelectError {
+    pub message: str
+}
+
+pub fn CameraSelectError.message(error: CameraSelectError) -> str {
+    error.message.clone()
+}
+
+priv fn camera_select_error(message: str) -> CameraSelectError {
+    CameraSelectError { message: message.clone() }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CameraDiagnosticError {
+    pub message: str
+}
+
+pub fn CameraDiagnosticError.message(error: CameraDiagnosticError) -> str {
+    error.message.clone()
+}
+
+priv fn camera_diagnostic_error(message: str) -> CameraDiagnosticError {
+    CameraDiagnosticError { message: message.clone() }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum CameraSelector {
+    Index { index: u64 }
+    DeviceId { id: u64 }
+    Name { name: str }
+    StableKey { key: str }
+}
+
+pub fn CameraSelector.label(selector: CameraSelector) -> str {
+    match selector {
+        .Index { index } => "index:${index}",
+        .DeviceId { id } => "id:${id}",
+        .Name { name } => "name:${name}",
+        .StableKey { key } => "key:${key}",
+    }
+}
+
+pub fn CameraSelector.parse(text: str) -> CameraSelector fails { CameraSelectError } {
+    let trimmed = text.trim()
+    if trimmed.len() == 0u64 {
+        fail camera_select_error("camera selector must not be blank")
+    }
+    if trimmed.starts_with("index:") {
+        let body: str = trimmed[6u64..trimmed.len()].clone()
+        let .Some(index) = cn_parse_u64(body) else {
+            fail camera_select_error("camera selector index `${body}` is not an integer")
+        }
+        return CameraSelector.Index { index }
+    }
+    if trimmed.starts_with("id:") {
+        let body: str = trimmed[3u64..trimmed.len()].clone()
+        let .Some(id) = cn_parse_u64(body) else {
+            fail camera_select_error("camera selector device id `${body}` is not an integer")
+        }
+        return CameraSelector.DeviceId { id }
+    }
+    if trimmed.starts_with("name:") {
+        let body: str = trimmed[5u64..trimmed.len()].trim().clone()
+        if body.len() == 0u64 {
+            fail camera_select_error("camera selector name must not be blank")
+        }
+        return CameraSelector.Name { name: body.clone() }
+    }
+    if trimmed.starts_with("key:") {
+        let body: str = trimmed[4u64..trimmed.len()].trim().clone()
+        if body.len() == 0u64 {
+            fail camera_select_error("camera selector stable key must not be blank")
+        }
+        return CameraSelector.StableKey { key: body.clone() }
+    }
+    let first = trimmed.byte(0u64)
+    if first >= 48u8 && first <= 57u8 {
+        let .Some(index) = cn_parse_u64(trimmed) else {
+            fail camera_select_error("camera selector index `${trimmed}` is not an integer")
+        }
+        return CameraSelector.Index { index }
+    }
+    CameraSelector.Name { name: trimmed.clone() }
+}
+
+pub fn io_format_pixel_code(pixel: freemix.io.CapturePixelFormat) -> u64 {
+    match pixel {
+        .Yuyv => CAMERA_IO_PIXEL_YUYV
+        .Nv12 => CAMERA_IO_PIXEL_NV12
+        .Mjpeg => CAMERA_IO_PIXEL_MJPEG
+    }
+}
+
+pub fn capture_pixel_from_code(code: u64) -> Option<freemix.io.CapturePixelFormat> {
+    match code {
+        CAMERA_IO_PIXEL_YUYV => .Some(.Yuyv)
+        CAMERA_IO_PIXEL_NV12 => .Some(.Nv12)
+        CAMERA_IO_PIXEL_MJPEG => .Some(.Mjpeg)
+        _ => .None,
+    }
+}
+
+pub fn io_format_scan_code(scan: freemix.io.CaptureScan) -> u64 {
+    match scan {
+        .Progressive => CAMERA_IO_SCAN_PROGRESSIVE
+        .InterlacedTff => CAMERA_IO_SCAN_TFF
+        .InterlacedBff => CAMERA_IO_SCAN_BFF
+    }
+}
+
+pub fn capture_scan_from_code(code: u64) -> Option<freemix.io.CaptureScan> {
+    match code {
+        CAMERA_IO_SCAN_PROGRESSIVE => .Some(.Progressive)
+        CAMERA_IO_SCAN_TFF => .Some(.InterlacedTff)
+        CAMERA_IO_SCAN_BFF => .Some(.InterlacedBff)
+        _ => .None,
+    }
+}
+
+pub fn io_format_for_capture(format: freemix.io.CaptureFormat) -> freemix.io.IoFormat {
+    freemix.io.IoFormat.video(
+        CAMERA_FORMAT_KIND,
+        format.width,
+        format.height,
+        format.rate.num,
+        format.rate.den,
+        io_format_pixel_code(format.pixel_format),
+        io_format_scan_code(format.scan),
+    )
+}
+
+pub fn capture_format_from_io(format: freemix.io.IoFormat) -> Option<freemix.io.CaptureFormat> {
+    if format.kind != CAMERA_FORMAT_KIND {
+        return .None
+    }
+    let .Some(pixel_format) = capture_pixel_from_code(format.pixel) else {
+        return .None
+    }
+    let .Some(scan) = capture_scan_from_code(format.scan) else {
+        return .None
+    }
+    let rate = match (try freemix.types.FrameRate.make(format.rate_num, format.rate_den)) {
+        .Ok(value) => value
+        .Err(_) => return .None,
+    }
+    let candidate = freemix.io.CaptureFormat {
+        width: format.width,
+        height: format.height,
+        rate,
+        pixel_format,
+        scan,
+    }
+    match (try candidate.validate()) {
+        .Ok(()) => .Some(candidate)
+        .Err(_) => .None,
+    }
+}
+
+pub fn capture_format_spec_from_io(format: freemix.io.IoFormat) -> Option<str> {
+    match capture_format_from_io(format) {
+        .Some(value) => .Some(value.token()),
+        .None => .None,
+    }
+}
+
+pub fn camera_driver_label(driver: freemix.io.IoDriverState) -> str {
+    match driver {
+        .Ready => "ready",
+        .Missing { .. } => "missing",
+        .Outdated { .. } => "outdated",
+        .Failed { .. } => "failed",
+    }
+}
+
+/// Converts an IO discovery snapshot into a `CaptureInventory` of cameras.
+pub fn camera_inventory(
+    snapshot: freemix.io.IoDiscoverySnapshot,
+    platform: str,
+) -> freemix.io.CaptureInventory {
+    let devices: Vec<freemix.io.CaptureDevice> = []
+    for source in snapshot.sources {
+        let formats: Vec<freemix.io.CaptureFormat> = []
+        for candidate in source.capabilities.formats {
+            match capture_format_from_io(candidate) {
+                .Some(format) => formats.push(format)
+                .None => ()
+            }
+        }
+        devices.push(freemix.io.CaptureDevice {
+            stable_key: source.stable_key.clone(),
+            name: source.name.clone(),
+            path: "io:${platform}:source:${source.id}",
+            driver: camera_driver_label(source.driver),
+            bus: platform.clone(),
+            audio: .None,
+            formats,
+        })
+    }
+    let inventory = freemix.io.CaptureInventory {
+        backend: .Some("io:${platform}"),
+        error: .None,
+        devices,
+    }
+    inventory.fitted()
+}
+
+pub fn format_camera_report(
+    permission: freemix.io.IoPermissionState,
+    snapshot: freemix.io.IoDiscoverySnapshot,
+    platform: str,
+) -> str {
+    let report = "FREEMIX_CAPTURE_CAMERAS\tv=2\tplatform=${platform}\tpermission=${cn_permission_label(permission)}\tsources=${snapshot.sources.len()}\n"
+    let index: u64 = 0u64
+    for source in snapshot.sources {
+        report.push("FREEMIX_CAPTURE_CAMERA\tv=2\tindex=${index}\tsource_id=${source.id}\tdevice_id=${source.device_id}\tstable_key=${cn_encode_report_field(source.stable_key)}\tformats=${source.capabilities.formats.len()}\tname=${cn_encode_report_field(source.name)}\n")
+        index += 1u64
+    }
+    report
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ResolvedCamera {
+    pub index: u64
+    pub source: freemix.io.IoSourceDescriptor
+    pub device: freemix.io.CaptureDevice
+}
+
+pub fn resolve_camera(
+    selector: CameraSelector,
+    snapshot: freemix.io.IoDiscoverySnapshot,
+) -> ResolvedCamera fails { CameraSelectError } {
+    match selector {
+        .Index { index } => {
+            if index >= snapshot.sources.len() {
+                fail camera_select_error("camera source index ${index} is unavailable; discovery returned ${snapshot.sources.len()} sources")
+            }
+            let source = snapshot.sources[index].clone()
+            resolved_camera_from_source(index, source)
+        }
+        .DeviceId { id } => {
+            let index: u64 = 0u64
+            while index < snapshot.sources.len() {
+                if snapshot.sources[index].device_id == id {
+                    let source = snapshot.sources[index].clone()
+                    return resolved_camera_from_source(index, source)
+                }
+                index += 1u64
+            }
+            fail camera_select_error("camera device id ${id} is unavailable")
+        }
+        .Name { name } => {
+            let index: u64 = 0u64
+            while index < snapshot.sources.len() {
+                if snapshot.sources[index].name == name {
+                    let source = snapshot.sources[index].clone()
+                    return resolved_camera_from_source(index, source)
+                }
+                index += 1u64
+            }
+            fail camera_select_error("camera `${name}` is unavailable")
+        }
+        .StableKey { key } => {
+            let index: u64 = 0u64
+            while index < snapshot.sources.len() {
+                if snapshot.sources[index].stable_key == key {
+                    let source = snapshot.sources[index].clone()
+                    return resolved_camera_from_source(index, source)
+                }
+                index += 1u64
+            }
+            fail camera_select_error("camera stable key `${key}` is unavailable")
+        }
+    }
+}
+
+priv fn resolved_camera_from_source(
+    index: u64,
+    source: freemix.io.IoSourceDescriptor,
+) -> ResolvedCamera {
+    let formats: Vec<freemix.io.CaptureFormat> = []
+    for candidate in source.capabilities.formats {
+        match capture_format_from_io(candidate) {
+            .Some(format) => formats.push(format)
+            .None => ()
+        }
+    }
+    let device = freemix.io.CaptureDevice {
+        stable_key: source.stable_key.clone(),
+        name: source.name.clone(),
+        path: "source:${source.id}",
+        driver: camera_driver_label(source.driver),
+        bus: "io",
+        audio: .None,
+        formats,
+    }
+    ResolvedCamera { index, source: source.clone(), device }
+}
+
+pub fn open_options_for_camera(
+    source: freemix.io.IoSourceDescriptor,
+    format: freemix.io.CaptureFormat,
+    queue_capacity: u64,
+) -> freemix.io.IoOpenOptions fails { CameraSelectError } {
+    if source.capabilities.clocks.len() == 0u64 {
+        fail camera_select_error("camera has no advertised clock")
+    }
+    let clock_domain = source.capabilities.clocks[0u64].domain
+    let memory_domain = if source.capabilities.memory_domains.len() > 0u64 {
+        source.capabilities.memory_domains[0u64]
+    } else {
+        1u64
+    }
+    freemix.io.IoOpenOptions {
+        format: io_format_for_capture(format),
+        clock_domain,
+        memory_domain,
+        queue_capacity,
+        signal_loss: freemix.io.IoSignalLossPolicy.Stop,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CameraAssignment {
+    pub slot: u64
+    pub source_index: u64
+    pub source_id: u64
+    pub device_id: u64
+    pub stable_key: str
+    pub name: str
+    pub selector: CameraSelector
+    pub requested_format: Option<freemix.io.CaptureFormat>
+    pub format: freemix.io.CaptureFormat
+    pub open_options: freemix.io.IoOpenOptions
+}
+
+pub fn assign_camera(
+    slot: u64,
+    selector: CameraSelector,
+    snapshot: freemix.io.IoDiscoverySnapshot,
+    requested: Option<freemix.io.CaptureFormat>,
+    target: freemix.io.CaptureTarget,
+) -> CameraAssignment fails { CameraSelectError } {
+    let resolved = resolve_camera(selector.clone(), snapshot)?
+    let negotiated = freemix.io.capture_negotiate(
+        resolved.device.formats.clone(),
+        requested,
+        target,
+    )
+    let .Some(format) = negotiated else {
+        let request_label = match requested {
+            .Some(value) => value.label()
+            .None => "${target.width}x${target.height}@${target.rate.num}/${target.rate.den}",
+        }
+        fail camera_select_error("camera `${resolved.device.name}` (id ${resolved.source.device_id}) offers no usable format for ${request_label}")
+    }
+    let open_options = open_options_for_camera(resolved.source.clone(), format, 4u64)?
+    CameraAssignment {
+        slot,
+        source_index: resolved.index,
+        source_id: resolved.source.id,
+        device_id: resolved.source.device_id,
+        stable_key: resolved.source.stable_key.clone(),
+        name: resolved.source.name.clone(),
+        selector: selector.clone(),
+        requested_format: requested,
+        format,
+        open_options,
+    }
+}
+
+pub fn assign_cameras(
+    snapshot: freemix.io.IoDiscoverySnapshot,
+    selectors: Vec<CameraSelector>,
+    requested: Option<freemix.io.CaptureFormat>,
+    target: freemix.io.CaptureTarget,
+) -> Vec<CameraAssignment> fails { CameraSelectError } {
+    let assignments: Vec<CameraAssignment> = []
+    let used_sources = Set.new<u64>()
+    let slot: u64 = 0u64
+    for selector in selectors {
+        let assignment = assign_camera(slot, selector, snapshot.clone(), requested, target)?
+        if !used_sources.insert(assignment.source_id) {
+            fail camera_select_error("camera source ${assignment.source_id} is assigned more than once")
+        }
+        assignments.push(assignment)
+        slot += 1u64
+    }
+    assignments
+}
+
+// ---------------------------------------------------------------------------
+// Camera smoke diagnostics
+// ---------------------------------------------------------------------------
+
+pub fn validate_camera_smoke_bounds(frames: u64, timeout_ms: u64) -> () fails { CameraDiagnosticError } {
+    if frames < 1u64 || frames > MAX_CAMERA_SMOKE_FRAMES {
+        fail camera_diagnostic_error("camera frame count ${frames} must be between 1 and ${MAX_CAMERA_SMOKE_FRAMES}")
+    }
+    if timeout_ms < MIN_CAMERA_SMOKE_TIMEOUT_MS || timeout_ms > MAX_CAMERA_SMOKE_TIMEOUT_MS {
+        fail camera_diagnostic_error("camera acquisition timeout ${timeout_ms} must be between ${MIN_CAMERA_SMOKE_TIMEOUT_MS} and ${MAX_CAMERA_SMOKE_TIMEOUT_MS} ms")
+    }
+}
+
+@derive(Eq, Show)
+pub struct CameraSmokePlan {
+    pub source_index: u64
+    pub source_id: u64
+    pub device_id: u64
+    pub source_name: str
+    pub format_index: u64
+    pub format: freemix.io.CaptureFormat
+    pub open_options: freemix.io.IoOpenOptions
+    pub frames: u64
+    pub timeout_ms: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CameraSmokeMetrics {
+    pub requested_frames: u64
+    pub received_frames: u64
+    pub acquisition_elapsed_ms: u64
+    pub first_sequence: u64
+    pub last_sequence: u64
+    pub first_pts_ns: i64
+    pub last_pts_ns: i64
+    pub native_dropped: u64
+    pub queue_dropped: u64
+    pub queue_peak: u64
+}
+
+pub fn plan_camera_smoke(
+    config: CameraSmokeConfig,
+    snapshot: freemix.io.IoDiscoverySnapshot,
+) -> CameraSmokePlan fails { CameraDiagnosticError } {
+    validate_camera_smoke_bounds(config.frames, config.timeout_ms)?
+    if !cn_snapshot_permission(snapshot).is_granted() {
+        fail camera_diagnostic_error("camera permission is not granted; run `freemix-capture-node cameras --request-permission` from an interactive desktop session")
+    }
+    if config.source_index >= snapshot.sources.len() {
+        fail camera_diagnostic_error("camera source index ${config.source_index} is unavailable; discovery returned ${snapshot.sources.len()} sources")
+    }
+    let descriptor = snapshot.sources[config.source_index].clone()
+    if config.format_index >= descriptor.capabilities.formats.len() {
+        fail camera_diagnostic_error("camera format index ${config.format_index} is unavailable for source ${descriptor.id}; discovery returned ${descriptor.capabilities.formats.len()} formats")
+    }
+    let raw_format = descriptor.capabilities.formats[config.format_index].clone()
+    let .Some(format) = capture_format_from_io(raw_format) else {
+        fail camera_diagnostic_error("camera format index ${config.format_index} is unsupported for source ${descriptor.id}")
+    }
+    if descriptor.capabilities.clocks.len() == 0u64 {
+        fail camera_diagnostic_error("camera has no advertised clock")
+    }
+    let clock_domain = descriptor.capabilities.clocks[0u64].domain
+    let memory_domain = if descriptor.capabilities.memory_domains.len() > 0u64 {
+        descriptor.capabilities.memory_domains[0u64]
+    } else {
+        1u64
+    }
+    let open_options = freemix.io.IoOpenOptions {
+        format: io_format_for_capture(format),
+        clock_domain,
+        memory_domain,
+        queue_capacity: 4u64,
+        signal_loss: freemix.io.IoSignalLossPolicy.Stop,
+    }
+    CameraSmokePlan {
+        source_index: config.source_index,
+        source_id: descriptor.id,
+        device_id: descriptor.device_id,
+        source_name: descriptor.name.clone(),
+        format_index: config.format_index,
+        format,
+        open_options,
+        frames: config.frames,
+        timeout_ms: config.timeout_ms,
+    }
+}
+
+pub fn format_camera_smoke_report(
+    plan: CameraSmokePlan,
+    platform: str,
+    metrics: CameraSmokeMetrics,
+) -> str {
+    "FREEMIX_CAPTURE_CAMERA_SMOKE\tv=1\tclassification=diagnostic-not-certification\tplatform=${platform}\tsource_index=${plan.source_index}\tsource_id=${plan.source_id}\tformat_index=${plan.format_index}\trequested_frames=${plan.frames}\treceived_frames=${metrics.received_frames}\tacquisition_elapsed_ms=${metrics.acquisition_elapsed_ms}\tfirst_sequence=${metrics.first_sequence}\tlast_sequence=${metrics.last_sequence}\tfirst_pts_ns=${metrics.first_pts_ns}\tlast_pts_ns=${metrics.last_pts_ns}\tnative_dropped=${metrics.native_dropped}\tqueue_dropped=${metrics.queue_dropped}\tqueue_peak=${metrics.queue_peak}\tname=${cn_encode_report_field(plan.source_name)}"
+}
+
+pub fn camera_diagnostics(
+    config: CameraConfig,
+    platform: str,
+) -> str needs { freemix.io.IoCapture } fails { CameraDiagnosticError } {
+    let requested = config.request_permission
+    let snapshot = match (try freemix.io.IoCapture.discover()) {
+        .Ok(value) => value
+        .Err(error) => fail camera_diagnostic_error(cn_io_error_message(error)),
+    }
+    if requested {
+        ()
+    }
+    format_camera_report(cn_snapshot_permission(snapshot), snapshot, platform)
+}
+
+pub fn camera_smoke_frames(
+    plan: CameraSmokePlan,
+    handle: freemix.io.IoHandle,
+    max_polls: u64,
+) -> CameraSmokeMetrics needs { freemix.io.IoCapture } fails { CameraDiagnosticError } {
+    let metrics = CameraSmokeMetrics {
+        requested_frames: plan.frames,
+        received_frames: 0u64,
+        acquisition_elapsed_ms: 0u64,
+        first_sequence: 0u64,
+        last_sequence: 0u64,
+        first_pts_ns: 0i64,
+        last_pts_ns: 0i64,
+        native_dropped: 0u64,
+        queue_dropped: 0u64,
+        queue_peak: 0u64,
+    }
+    let polls: u64 = 0u64
+    while metrics.received_frames < plan.frames && polls < max_polls {
+        polls += 1u64
+        let attempt = try freemix.io.IoCapture.receive(handle)
+        match attempt {
+            .Ok(got) => match got {
+                .Some(.Live(media)) => {
+                    if metrics.received_frames == 0u64 {
+                        metrics.first_sequence = media.timing.sequence
+                        metrics.first_pts_ns = media.timing.presentation_ns
+                    }
+                    metrics.last_sequence = media.timing.sequence
+                    metrics.last_pts_ns = media.timing.presentation_ns
+                    metrics.received_frames += 1u64
+                }
+                .Some(.Fallback { .. }) => fail camera_diagnostic_error("camera smoke received fallback media"),
+                .None => (),
+            },
+            .Err(error) => fail camera_diagnostic_error(cn_io_error_message(error)),
+        }
+    }
+    if metrics.received_frames < plan.frames {
+        fail camera_diagnostic_error("camera acquisition timed out after ${plan.timeout_ms} ms with ${metrics.received_frames}/${plan.frames} frames")
+    }
+    if metrics.last_pts_ns >= metrics.first_pts_ns {
+        let delta = std.i64.saturating_sub(metrics.last_pts_ns, metrics.first_pts_ns)
+        metrics.acquisition_elapsed_ms = delta.to_u64() / 1_000_000u64
+    }
+    metrics
+}
+
+priv fn cleanup_camera_handle(handle: freemix.io.IoHandle) -> Option<str> needs { freemix.io.IoCapture } {
+    let detail: Option<str> = .None
+    if freemix.io.IoCapture.lifecycle(handle) == freemix.io.IoLifecycleState.Running {
+        match (try freemix.io.IoCapture.stop(handle)) {
+            .Ok(()) => ()
+            .Err(error) => detail = .Some(cn_io_error_message(error)),
+        }
+    }
+    let lifecycle = freemix.io.IoCapture.lifecycle(handle)
+    if lifecycle == freemix.io.IoLifecycleState.Open || lifecycle == freemix.io.IoLifecycleState.Lost {
+        match (try freemix.io.IoCapture.close(handle)) {
+            .Ok(()) => ()
+            .Err(error) => {
+                if detail is .None {
+                    detail = .Some(cn_io_error_message(error))
+                }
+            }
+        }
+    }
+    let final_state = freemix.io.IoCapture.lifecycle(handle)
+    if final_state != freemix.io.IoLifecycleState.Closed && detail is .None {
+        detail = .Some("camera source cleanup ended in ${std.text.show(final_state)}")
+    }
+    detail
+}
+
+pub fn camera_smoke(
+    config: CameraSmokeConfig,
+    platform: str,
+    max_polls: u64,
+) -> str needs { freemix.io.IoCapture } fails { CameraDiagnosticError } {
+    validate_camera_smoke_bounds(config.frames, config.timeout_ms)?
+    let snapshot = match (try freemix.io.IoCapture.discover()) {
+        .Ok(value) => value
+        .Err(error) => fail camera_diagnostic_error(cn_io_error_message(error)),
+    }
+    let plan = plan_camera_smoke(config, snapshot.clone())?
+    let handle = match (try freemix.io.IoCapture.open_source(plan.source_id, snapshot.generation, plan.open_options.clone())) {
+        .Ok(value) => value
+        .Err(error) => fail camera_diagnostic_error(cn_io_error_message(error)),
+    }
+    match (try freemix.io.IoCapture.start(handle)) {
+        .Ok(()) => ()
+        .Err(error) => {
+            let cleanup = cleanup_camera_handle(handle)
+            fail camera_diagnostic_error(cn_error_with_cleanup(cn_io_error_message(error), cleanup))
+        }
+    }
+    let outcome = try camera_smoke_frames(plan.clone(), handle, max_polls)
+    let cleanup = cleanup_camera_handle(handle)
+    match outcome {
+        .Ok(metrics) => {
+            if cleanup is .Some(problem) {
+                fail camera_diagnostic_error(problem)
+            }
+            format_camera_smoke_report(plan, platform, metrics)
+        }
+        .Err(error) => fail camera_diagnostic_error(cn_error_with_cleanup(error.message, cleanup)),
+    }
+}

@@ -1,0 +1,275 @@
+namespace freemix.network
+
+/// Smallest accepted SRT URL latency (codec SrtOptions).
+pub const SRT_MIN_LATENCY_MS: u32 = 20
+/// Largest accepted SRT URL latency (codec SrtOptions).
+pub const SRT_MAX_LATENCY_MS: u32 = 8_000
+/// Smallest accepted SRT session latency.
+pub const SRT_SESSION_MIN_LATENCY_MS: u32 = 20
+/// Largest accepted SRT session latency.
+pub const SRT_SESSION_MAX_LATENCY_MS: u32 = 120_000
+/// Shortest SRT passphrase in printable ASCII bytes.
+pub const SRT_MIN_PASSPHRASE_BYTES: u64 = 10
+/// Longest SRT passphrase in printable ASCII bytes.
+pub const SRT_MAX_PASSPHRASE_BYTES: u64 = 79
+/// Largest packet queue accepted by a session configuration.
+pub const SRT_MAX_QUEUE_CAPACITY: u64 = 65_536
+/// Maximum destination URL length.
+pub const SRT_MAX_URL_BYTES: u64 = 2_048
+
+@derive(Eq, Show)
+pub enum SrtUrlError {
+    Empty
+    TooLong
+    InvalidCharacter
+    UnsupportedScheme
+    MissingHost
+    EmbeddedCredentials
+    MalformedUrl
+    InvalidPort
+    UnknownParameter { key: str }
+    DuplicateParameter { key: str }
+    InvalidLatency
+    InvalidPassphrase
+    InvalidPbKeyLen
+    InvalidMode
+    InvalidStreamId
+    MissingPassphrase
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SrtModeToken { Caller, Listener, Rendezvous }
+
+pub fn SrtModeToken.as_str(m: SrtModeToken) -> str {
+    match m {
+        .Caller => "caller",
+        .Listener => "listener",
+        .Rendezvous => "rendezvous",
+    }
+}
+
+pub fn SrtModeToken.from_str(text: str) -> Option<SrtModeToken> {
+    if text == "caller" { .Some(.Caller) }
+    else if text == "listener" { .Some(.Listener) }
+    else if text == "rendezvous" { .Some(.Rendezvous) }
+    else { .None }
+}
+
+/// A validated SRT passphrase. `Show` never renders its bytes.
+@derive(Eq, Hash)
+pub struct SrtPassphrase {
+    priv value: str,
+}
+
+pub fn SrtPassphrase.new(value: str) -> SrtPassphrase fails { SrtUrlError } {
+    if value.len() < SRT_MIN_PASSPHRASE_BYTES || value.len() > SRT_MAX_PASSPHRASE_BYTES {
+        fail SrtUrlError.InvalidPassphrase
+    }
+    let i: u64 = 0
+    while i < value.len() {
+        let b = std.text.byte(value, i)
+        if b < 0x21 || b > 0x7e { fail SrtUrlError.InvalidPassphrase }
+        i += 1
+    }
+    SrtPassphrase { value: value.clone() }
+}
+
+pub fn SrtPassphrase.len(p: SrtPassphrase) -> u64 { p.value.len() }
+
+/// Explicit secret-resolution boundary.
+pub fn SrtPassphrase.expose(p: SrtPassphrase) -> str { p.value.clone() }
+
+impl std.Show for SrtPassphrase {
+    fn show(p: Self, mut out: str) {
+        out.push("[REDACTED]")
+    }
+}
+
+@derive(Eq)
+pub struct SrtUrlOptions {
+    pub host: str
+    pub port: u16
+    pub mode: SrtModeToken
+    pub latency_ms: u32
+    pub pbkeylen: Option<u8>
+    pub passphrase: Option<SrtPassphrase>
+    pub streamid: Option<str>
+}
+
+pub fn SrtUrlOptions.default_options(host: str, port: u16) -> SrtUrlOptions {
+    SrtUrlOptions {
+        host: host.clone(),
+        port,
+        mode: .Caller,
+        latency_ms: 120,
+        pbkeylen: .None,
+        passphrase: .None,
+        streamid: .None,
+    }
+}
+
+pub fn srt_str_printable(text: str) -> bool {
+    if text.is_empty() { return false }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        if b < 0x21 || b > 0x7e { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn SrtUrlOptions.parse(url: str) -> SrtUrlOptions fails { SrtUrlError } {
+    if url.is_empty() { fail SrtUrlError.Empty }
+    if url.len() > SRT_MAX_URL_BYTES { fail SrtUrlError.TooLong }
+    if !srt_str_printable(url) { fail SrtUrlError.InvalidCharacter }
+    if !url.starts_with("srt://") { fail SrtUrlError.UnsupportedScheme }
+    let rest = url[6..].clone()
+    let authority: str = rest.clone()
+    let query: Option<str> = .None
+    if rest.contains("?") {
+        let .Some((a, q)) = rtmp_split_once(rest, "?") else {
+            fail SrtUrlError.MalformedUrl
+        }
+        authority = a
+        query = .Some(q)
+    }
+    if authority.is_empty() { fail SrtUrlError.MissingHost }
+    if authority.contains("@") { fail SrtUrlError.EmbeddedCredentials }
+    if authority.contains("/") { fail SrtUrlError.MalformedUrl }
+    let host: str = authority.clone()
+    let port: u16 = 0
+    if authority.contains(":") {
+        let .Some((h, p)) = rtmp_split_once(authority, ":") else {
+            fail SrtUrlError.MissingHost
+        }
+        if h.is_empty() { fail SrtUrlError.MissingHost }
+        if p.contains(":") { fail SrtUrlError.InvalidPort }
+        let .Some(pv) = hls_parse_digits(p) else { fail SrtUrlError.InvalidPort }
+        if pv == 0 || pv > 65_535 { fail SrtUrlError.InvalidPort }
+        host = h
+        port = pv.to_u16()
+    }
+    if host.len() > 253 { fail SrtUrlError.MissingHost }
+    let mode = SrtModeToken.Caller
+    let latency_ms: u32 = 120
+    let pbkeylen: Option<u8> = .None
+    let passphrase: Option<SrtPassphrase> = .None
+    let streamid: Option<str> = .None
+    let seen_mode = false
+    let seen_latency = false
+    let seen_pbkey = false
+    let seen_pass = false
+    let seen_stream = false
+    if query is .Some(q) {
+        if q.is_empty() { fail SrtUrlError.MalformedUrl }
+        let params = q.split("&")
+        for param in params {
+            let .Some((key, value)) = rtmp_split_once(param.clone(), "=") else {
+                fail SrtUrlError.MalformedUrl
+            }
+            if key == "latency" {
+                if seen_latency { fail SrtUrlError.DuplicateParameter { key: key.clone() } }
+                seen_latency = true
+                let .Some(v) = hls_parse_digits(value) else { fail SrtUrlError.InvalidLatency }
+                if v < SRT_MIN_LATENCY_MS.to_u64() || v > SRT_MAX_LATENCY_MS.to_u64() {
+                    fail SrtUrlError.InvalidLatency
+                }
+                latency_ms = v.to_u32()
+            } else if key == "passphrase" {
+                if seen_pass { fail SrtUrlError.DuplicateParameter { key: key.clone() } }
+                seen_pass = true
+                passphrase = .Some(SrtPassphrase.new(value)?)
+            } else if key == "pbkeylen" {
+                if seen_pbkey { fail SrtUrlError.DuplicateParameter { key: key.clone() } }
+                seen_pbkey = true
+                if value == "16" { pbkeylen = .Some(16) }
+                else if value == "24" { pbkeylen = .Some(24) }
+                else if value == "32" { pbkeylen = .Some(32) }
+                else { fail SrtUrlError.InvalidPbKeyLen }
+            } else if key == "mode" {
+                if seen_mode { fail SrtUrlError.DuplicateParameter { key: key.clone() } }
+                seen_mode = true
+                let .Some(m) = SrtModeToken.from_str(value) else {
+                    fail SrtUrlError.InvalidMode
+                }
+                mode = m
+            } else if key == "streamid" {
+                if seen_stream { fail SrtUrlError.DuplicateParameter { key: key.clone() } }
+                seen_stream = true
+                if !srt_str_printable(value) || value.len() > 512
+                    || value.contains("&") || value.contains("?") || value.contains("/")
+                    || value.contains("#")
+                {
+                    fail SrtUrlError.InvalidStreamId
+                }
+                streamid = .Some(value)
+            } else {
+                fail SrtUrlError.UnknownParameter { key: key.clone() }
+            }
+        }
+    }
+    if pbkeylen is .Some(_) && passphrase is .None {
+        fail SrtUrlError.MissingPassphrase
+    }
+    SrtUrlOptions {
+        host,
+        port,
+        mode,
+        latency_ms,
+        pbkeylen,
+        passphrase,
+        streamid,
+    }
+}
+
+pub fn SrtUrlOptions.render_options(
+    o: SrtUrlOptions,
+    redacted: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("srt://")
+    out.push_str(o.host)
+    if o.port > 0 {
+        out.push_byte(':')
+        out.push_str(std.text.show(o.port))
+    }
+    out.push_str("?mode=")
+    out.push_str(o.mode.as_str())
+    out.push_str("&latency=")
+    out.push_str(std.text.show(o.latency_ms))
+    if o.pbkeylen is .Some(bits) {
+        out.push_str("&pbkeylen=")
+        out.push_str(std.text.show(bits))
+    }
+    if o.passphrase is .Some(p) {
+        out.push_str("&passphrase=")
+        if redacted {
+            out.push_str("****")
+        } else {
+            out.push_str(p.expose())
+        }
+    }
+    if o.streamid is .Some(stream) {
+        out.push_str("&streamid=")
+        out.push_str(stream)
+    }
+    out.to_str() ?? ""
+}
+
+/// Canonical serialization including any secret (for wire use only).
+pub fn SrtUrlOptions.render_wire(o: SrtUrlOptions) -> str {
+    SrtUrlOptions.render_options(o, false)
+}
+
+/// Canonical redacted serialization; never reveals the passphrase.
+pub fn SrtUrlOptions.render_redacted(o: SrtUrlOptions) -> str {
+    SrtUrlOptions.render_options(o, true)
+}
+
+impl std.Show for SrtUrlOptions {
+    fn show(o: Self, mut out: str) {
+        let text = SrtUrlOptions.render_redacted(o)
+        out.push(text)
+    }
+}

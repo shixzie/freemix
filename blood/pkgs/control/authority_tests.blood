@@ -1,0 +1,509 @@
+namespace freemix.control
+
+priv fn at_id(value: u64) -> freemix.protocol.WireInputId {
+    freemix.protocol.WireInputId { value }
+}
+
+priv fn at_server() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity {
+        engine_id: "eng-1".clone()
+        project_id: "42".clone()
+        state_epoch: 1
+        log_id: "log-1".clone()
+    }
+}
+
+priv fn at_config() -> ControlConfig {
+    ControlConfig.demo().with_server(at_server())
+}
+
+priv fn at_caller(role: freemix.protocol.Role) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext {
+        principal_id: 7
+        session_id: 9
+        role
+    }
+}
+
+priv fn at_cmd(
+    id: str,
+    key: str,
+    payload: freemix.protocol.CommandPayload,
+) -> freemix.protocol.CommandMessage {
+    freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION
+        id: id.clone()
+        idempotency_key: key.clone()
+        expected_revision: Option.None
+        deadline_ms: Option.None
+        payload: payload.clone()
+    }
+}
+
+priv fn at_request(role: freemix.protocol.Role) -> freemix.protocol.HandshakeRequest {
+    freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION
+        build: "0.1.0".clone()
+        client_type: freemix.protocol.ClientType.Studio
+        desired_role: role
+        resume_cursor: Option.None
+    }
+}
+
+priv fn at_accepted(result: freemix.protocol.CommandResult) -> Option<freemix.protocol.CommandResult> {
+    match result.clone() {
+        .Accepted { .. } => Option.Some(result.clone())
+        _ => Option.None,
+    }
+}
+
+priv fn at_result_revision(result: freemix.protocol.CommandResult) -> u64 {
+    match result {
+        .Accepted { revision, .. } => revision
+        _ => 0
+    }
+}
+
+priv fn at_rejected(result: freemix.protocol.CommandResult) -> Option<freemix.protocol.CommandResult> {
+    match result.clone() {
+        .Rejected { .. } => Option.Some(result.clone())
+        _ => Option.None,
+    }
+}
+
+priv fn at_snapshot_valid(snapshot: freemix.protocol.SnapshotMessage) -> bool {
+    match (try freemix.protocol.SnapshotMessage.validate(snapshot.clone())) {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+}
+
+priv fn at_batch_valid(batch: freemix.protocol.DurableEventBatch) -> bool {
+    match (try freemix.protocol.DurableEventBatch.validate(batch.clone())) {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+}
+
+priv fn at_authority_provide(config: ControlConfig) {
+    // Helper never called; wiring is inlined in each test so the provide
+    // effect stack stays explicit.
+    let _ = config
+}
+
+test "authority: handshake submit replay cut events page and resume over real engine" {
+    provide { std.sys.MemFs } {
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            provide { freemix.ingress.Authority.ControlLive(at_config()) } {
+                // Snapshot handshake with permission ceiling saturating at caller role.
+                let reply = freemix.ingress.Authority.handshake(at_caller(.Operator), at_request(.Operator))?
+                assert reply.response.granted_role == freemix.protocol.Role.Operator
+                assert reply.response.permissions.contains("transition".clone())
+                assert reply.response.permissions.contains("select_preview".clone())
+                assert reply.response.server == at_server()
+                assert reply.response.current_revision == 0
+                assert reply.response.capabilities.is_consistent()
+                match reply.response.outcome.clone() {
+                    .Snapshot { reason: freemix.protocol.SnapshotReason.NoCursor } => ()
+                    _ => assert false,
+                }
+                match reply.initial.clone() {
+                    .Some(freemix.ingress.InitialSync.SnapshotData(snapshot)) => {
+                        assert snapshot.revision == 0
+                        assert snapshot.desired_program == at_id(1)
+                        assert snapshot.desired_preview == at_id(2)
+                        assert at_snapshot_valid(snapshot)
+                    }
+                    _ => assert false,
+                }
+                // Admin request from Operator caller is clamped to Operator.
+                let clamped = freemix.ingress.Authority.handshake(at_caller(.Operator), at_request(.Admin))?
+                assert clamped.response.granted_role == freemix.protocol.Role.Operator
+                // Operator request from Viewer caller clamps to Viewer.
+                let viewer_reply = freemix.ingress.Authority.handshake(at_caller(.Viewer), at_request(.Operator))?
+                assert viewer_reply.response.granted_role == freemix.protocol.Role.Viewer
+                assert viewer_reply.response.permissions == ["view_status".clone()].to_vec()
+                // Protocol Replay has no fm-auth mapping -> explicit role_denied.
+                let replay_reply = freemix.ingress.Authority.handshake(at_caller(.Replay), at_request(.Replay))?
+                match replay_reply.response.outcome.clone() {
+                    .Rejected { error } => assert error.code == "role_denied",
+                    _ => assert false,
+                }
+                assert replay_reply.initial is .None
+
+                // Submit preview select -> accepted revision 1, snapshot reflects it.
+                let r1 = freemix.ingress.Authority.submit(
+                    at_caller(.Operator),
+                    at_cmd("c1", "k1", freemix.protocol.CommandPayload.SelectPreview { input: at_id(4) }),
+                )?
+                match r1.clone() {
+                    .Accepted { id, revision, scheduled_frame } => {
+                        assert id == "c1" && revision == 1 && scheduled_frame is .None
+                    }
+                    _ => assert false,
+                }
+                let snap1 = freemix.ingress.Authority.snapshot()?
+                assert snap1.revision == 1
+                assert snap1.desired_preview == at_id(4)
+                assert snap1.desired_program == at_id(1)
+                assert at_snapshot_valid(snap1)
+                // Duplicate idempotency key with a different command/id replays the
+                // original receipt with zero state or revision change.
+                let dup = freemix.ingress.Authority.submit(
+                    at_caller(.Operator),
+                    at_cmd("c2", "k1", freemix.protocol.CommandPayload.SelectPreview { input: at_id(3) }),
+                )?
+                match dup.clone() {
+                    .Accepted { id, revision, .. } => assert id == "c1" && revision == 1,
+                    _ => assert false,
+                }
+                let snap_dup = freemix.ingress.Authority.snapshot()?
+                assert snap_dup.revision == 1 && snap_dup.desired_preview == at_id(4)
+
+                // Cut -> revision 2, program swaps to 4.
+                let r2 = freemix.ingress.Authority.submit(
+                    at_caller(.Operator),
+                    at_cmd("c3", "k3", freemix.protocol.CommandPayload.Cut),
+                )?
+                assert at_result_revision(r2) == 2
+                let snap2 = freemix.ingress.Authority.snapshot()?
+                assert snap2.revision == 2
+                assert snap2.desired_program == at_id(4)
+                assert snap2.desired_preview != snap2.desired_program
+                assert at_snapshot_valid(snap2)
+
+                // Retained durable batches: one per revision, contiguous, validated.
+                let page = freemix.ingress.Authority.events_page(0, 64)?
+                assert page.latest_revision == 2
+                assert page.available_from_revision == 1
+                assert page.caught_up
+                assert page.batches.len() == 2
+                assert page.batches[0].cursor.revision == 1
+                assert page.batches[1].cursor.revision == 2
+                assert page.batches[0].cursor.server == at_server()
+                assert at_batch_valid(page.batches[0].clone())
+                assert at_batch_valid(page.batches[1].clone())
+                // Rejected/invalid commands never create batches.
+                let empty_page = freemix.ingress.Authority.events_page(2, 64)?
+                assert empty_page.batches.len() == 0 && empty_page.caught_up
+
+                // Resume handshake at revision 1 returns exactly revision 2's batch.
+                let resume_req = freemix.protocol.HandshakeRequest {
+                    protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION
+                    build: "0.1.0".clone()
+                    client_type: freemix.protocol.ClientType.Studio
+                    desired_role: freemix.protocol.Role.Operator
+                    resume_cursor: Option.Some(freemix.protocol.ResumeCursor {
+                        server: at_server()
+                        revision: 1
+                    })
+                }
+                let resumed = freemix.ingress.Authority.handshake(at_caller(.Operator), resume_req)?
+                match resumed.response.outcome.clone() {
+                    .Resume { cursor } => assert cursor.revision == 1,
+                    _ => assert false,
+                }
+                match resumed.initial.clone() {
+                    .Some(freemix.ingress.InitialSync.ResumeBatches(batches)) => {
+                        assert batches.len() == 1
+                        assert batches[0].cursor.revision == 2
+                    }
+                    _ => assert false,
+                }
+                // Identity change forces Snapshot IdentityChanged with fresh snapshot.
+                let old_server_req = freemix.protocol.HandshakeRequest {
+                    protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION
+                    build: "0.1.0".clone()
+                    client_type: freemix.protocol.ClientType.Studio
+                    desired_role: freemix.protocol.Role.Operator
+                    resume_cursor: Option.Some(freemix.protocol.ResumeCursor {
+                        server: freemix.protocol.ServerIdentity {
+                            engine_id: "eng-1".clone()
+                            project_id: "42".clone()
+                            state_epoch: 0
+                            log_id: "log-0".clone()
+                        }
+                        revision: 1
+                    })
+                }
+                let resync = freemix.ingress.Authority.handshake(at_caller(.Operator), old_server_req)?
+                match resync.response.outcome.clone() {
+                    .Snapshot { reason: freemix.protocol.SnapshotReason.IdentityChanged } => ()
+                    _ => assert false,
+                }
+                match resync.initial.clone() {
+                    .Some(freemix.ingress.InitialSync.SnapshotData(snapshot)) => assert snapshot.revision == 2,
+                    _ => assert false,
+                }
+                // Protocol mismatch is a structured Rejected outcome, not an AuthorityError.
+                let bad_req = freemix.protocol.HandshakeRequest {
+                    protocol: freemix.protocol.ProtocolVersion { major: 1, minor: 0 }
+                    build: "0.1.0".clone()
+                    client_type: freemix.protocol.ClientType.Studio
+                    desired_role: freemix.protocol.Role.Operator
+                    resume_cursor: Option.None
+                }
+                let mismatch = freemix.ingress.Authority.handshake(at_caller(.Operator), bad_req)?
+                match mismatch.response.outcome.clone() {
+                    .Rejected { error } => assert error.code == "unsupported_protocol_version",
+                    _ => assert false,
+                }
+                assert mismatch.initial is .None
+            }
+        }
+    }
+}
+
+test "authority: role permissions gate commands through AuthGate" {
+    provide { std.sys.MemFs } {
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            provide { freemix.ingress.Authority.ControlLive(at_config()) } {
+                // Viewer cannot Cut or SelectPreview.
+                let viewer_cut = freemix.ingress.Authority.submit(
+                    at_caller(.Viewer),
+                    at_cmd("v1", "vk1", freemix.protocol.CommandPayload.Cut),
+                )?
+                match viewer_cut.clone() {
+                    .Rejected { code, retryable, reason, .. } => {
+                        assert code == "forbidden" && !retryable
+                        assert reason == Option.Some(freemix.protocol.RefusalCode.PermissionDenied)
+                    }
+                    _ => assert false,
+                }
+                let audio_rename = freemix.ingress.Authority.submit(
+                    at_caller(.Audio),
+                    at_cmd("a1", "ak1", freemix.protocol.CommandPayload.RenameInput {
+                        input: at_id(2)
+                        name: "Mic".clone()
+                    }),
+                )?
+                match audio_rename.clone() {
+                    .Rejected { code, .. } => assert code == "forbidden",
+                    _ => assert false,
+                }
+                // Graphics can rename project data but cannot Cut.
+                let graphics_rename = freemix.ingress.Authority.submit(
+                    at_caller(.Graphics),
+                    at_cmd("g1", "gk1", freemix.protocol.CommandPayload.RenameInput {
+                        input: at_id(2)
+                        name: "Mic".clone()
+                    }),
+                )?
+                assert at_accepted(graphics_rename).is_some()
+                let graphics_cut = freemix.ingress.Authority.submit(
+                    at_caller(.Graphics),
+                    at_cmd("g2", "gk2", freemix.protocol.CommandPayload.Cut),
+                )?
+                match graphics_cut.clone() {
+                    .Rejected { code, .. } => assert code == "forbidden",
+                    _ => assert false,
+                }
+                // Operator can select preview/cut but cannot add inputs.
+                let op_preview = freemix.ingress.Authority.submit(
+                    at_caller(.Operator),
+                    at_cmd("o1", "ok1", freemix.protocol.CommandPayload.SelectPreview { input: at_id(4) }),
+                )?
+                assert at_result_revision(op_preview) == 2
+                let op_add = freemix.ingress.Authority.submit(
+                    at_caller(.Operator),
+                    at_cmd("o2", "ok2", freemix.protocol.CommandPayload.AddInput {
+                        input: at_id(5)
+                        name: "Five".clone()
+                        source: freemix.protocol.LiveInputSource.Bars
+                    }),
+                )?
+                match op_add.clone() {
+                    .Rejected { code, .. } => assert code == "forbidden",
+                    _ => assert false,
+                }
+                // Admin can add an input; snapshot shows it.
+                let admin_add = freemix.ingress.Authority.submit(
+                    at_caller(.Admin),
+                    at_cmd("ad1", "adk1", freemix.protocol.CommandPayload.AddInput {
+                        input: at_id(5)
+                        name: "Five".clone()
+                        source: freemix.protocol.LiveInputSource.Bars
+                    }),
+                )?
+                assert at_result_revision(admin_add) == 3
+                let snap = freemix.ingress.Authority.snapshot()?
+                assert snap.inputs.len() == 5
+                assert snap.inputs[4].name == "Five"
+                // Validation refusal is structured and does not move revision.
+                let invalid = freemix.ingress.Authority.submit(
+                    at_caller(.Admin),
+                    at_cmd("ad2", "adk2", freemix.protocol.CommandPayload.Fade { duration_frames: 0 }),
+                )?
+                match invalid.clone() {
+                    .Rejected { code, current_revision, retryable, .. } => {
+                        assert code == "out_of_bounds" && current_revision == 3 && !retryable
+                    }
+                    _ => assert false,
+                }
+                // Unsupported thin command is refused honestly.
+                let unsupported = freemix.ingress.Authority.submit(
+                    at_caller(.Operator),
+                    at_cmd("o3", "ok3", freemix.protocol.CommandPayload.PageNavigate {
+                        input: at_id(1)
+                        navigation: freemix.protocol.PagedNavigation.Next
+                    }),
+                )?
+                match unsupported.clone() {
+                    .Rejected { code, reason, .. } => {
+                        assert code == "unsupported_command"
+                        assert reason == Option.Some(freemix.protocol.RefusalCode.Unavailable)
+                    }
+                    _ => assert false,
+                }
+            }
+        }
+    }
+}
+
+test "authority: deadline expiry is rejected with deadline_exceeded and retryable" {
+    provide { std.sys.MemFs } {
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let config = at_config().with_now(100)
+            provide { freemix.ingress.Authority.ControlLive(config) } {
+                let late = freemix.protocol.CommandMessage {
+                    protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION
+                    id: "late".clone()
+                    idempotency_key: "late-k".clone()
+                    expected_revision: Option.None
+                    deadline_ms: Option.Some(10)
+                    payload: freemix.protocol.CommandPayload.Cut
+                }
+                let refused = freemix.ingress.Authority.submit(at_caller(.Operator), late)?
+                match refused.clone() {
+                    .Rejected { code, retryable, reason, current_revision, .. } => {
+                        assert code == "deadline_exceeded" && retryable && current_revision == 0
+                        assert reason == Option.Some(freemix.protocol.RefusalCode.DeadlineExceeded)
+                    }
+                    _ => assert false,
+                }
+                let snap = freemix.ingress.Authority.snapshot()?
+                assert snap.revision == 0
+                let timely = freemix.protocol.CommandMessage {
+                    protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION
+                    id: "ok".clone()
+                    idempotency_key: "ok-k".clone()
+                    expected_revision: Option.None
+                    deadline_ms: Option.Some(200)
+                    payload: freemix.protocol.CommandPayload.Cut
+                }
+                let accepted = freemix.ingress.Authority.submit(at_caller(.Operator), timely)?
+                assert at_result_revision(accepted) == 1
+            }
+        }
+    }
+}
+
+test "authority: retained ring evicts oldest and never claims evicted history" {
+    provide { std.sys.MemFs } {
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let config = at_config()
+            config.retained_batches = 2
+            provide { freemix.ingress.Authority.ControlLive(config) } {
+                let r1 = freemix.ingress.Authority.submit(
+                    at_caller(.Operator),
+                    at_cmd("c1", "k1", freemix.protocol.CommandPayload.SelectPreview { input: at_id(3) }),
+                )?
+                assert at_result_revision(r1) == 1
+                let r2 = freemix.ingress.Authority.submit(
+                    at_caller(.Operator),
+                    at_cmd("c2", "k2", freemix.protocol.CommandPayload.SelectPreview { input: at_id(4) }),
+                )?
+                assert at_result_revision(r2) == 2
+                let r3 = freemix.ingress.Authority.submit(
+                    at_caller(.Operator),
+                    at_cmd("c3", "k3", freemix.protocol.CommandPayload.SelectPreview { input: at_id(2) }),
+                )?
+                assert at_result_revision(r3) == 3
+                let r4 = freemix.ingress.Authority.submit(
+                    at_caller(.Operator),
+                    at_cmd("c4", "k4", freemix.protocol.CommandPayload.SelectPreview { input: at_id(3) }),
+                )?
+                assert at_result_revision(r4) == 4
+                let gap = freemix.ingress.Authority.events_page(0, 64)?
+                assert gap.latest_revision == 4
+                assert gap.available_from_revision == 3
+                assert !gap.caught_up
+                assert gap.batches.len() == 2
+                assert gap.batches[0].cursor.revision == 3 && gap.batches[1].cursor.revision == 4
+                let contiguous = freemix.ingress.Authority.events_page(2, 64)?
+                assert contiguous.available_from_revision == 3
+                assert contiguous.caught_up
+                assert contiguous.batches.len() == 2
+                let capped = freemix.ingress.Authority.events_page(2, 1)?
+                assert capped.batches.len() == 1 && capped.batches[0].cursor.revision == 3
+                assert !capped.caught_up
+                let current = freemix.ingress.Authority.events_page(4, 64)?
+                assert current.batches.len() == 0 && current.caught_up
+                // A cursor before retained history requires a snapshot.
+                let evicted_req = freemix.protocol.HandshakeRequest {
+                    protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION
+                    build: "0.1.0".clone()
+                    client_type: freemix.protocol.ClientType.Studio
+                    desired_role: freemix.protocol.Role.Operator
+                    resume_cursor: Option.Some(freemix.protocol.ResumeCursor {
+                        server: at_server()
+                        revision: 0
+                    })
+                }
+                let evicted = freemix.ingress.Authority.handshake(at_caller(.Operator), evicted_req)?
+                match evicted.response.outcome.clone() {
+                    .Snapshot { reason: freemix.protocol.SnapshotReason.HistoryUnavailable } => ()
+                    _ => assert false,
+                }
+                let retained_req = freemix.protocol.HandshakeRequest {
+                    protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION
+                    build: "0.1.0".clone()
+                    client_type: freemix.protocol.ClientType.Studio
+                    desired_role: freemix.protocol.Role.Operator
+                    resume_cursor: Option.Some(freemix.protocol.ResumeCursor {
+                        server: at_server()
+                        revision: 2
+                    })
+                }
+                let retained = freemix.ingress.Authority.handshake(at_caller(.Operator), retained_req)?
+                match retained.response.outcome.clone() {
+                    .Resume { cursor } => assert cursor.revision == 2,
+                    _ => assert false,
+                }
+                match retained.initial.clone() {
+                    .Some(freemix.ingress.InitialSync.ResumeBatches(batches)) => {
+                        assert batches.len() == 2
+                        assert batches[0].cursor.revision == 3 && batches[1].cursor.revision == 4
+                    }
+                    _ => assert false,
+                }
+            }
+        }
+    }
+}
+
+test "authority: ControlDefault and ControlMemoryRig wiring work without bundle" {
+    provide { std.sys.MemFs, ControlMemoryRig } {
+        let snap = freemix.ingress.Authority.snapshot()?
+        assert snap.revision == 0
+        assert at_snapshot_valid(snap)
+        let reply = freemix.ingress.Authority.handshake(at_caller(.Operator), at_request(.Operator))?
+        assert reply.response.granted_role == freemix.protocol.Role.Operator
+    }
+}
+
+test "runtime: tick advances frame without bumping durable revision" {
+    let core = ControlCore.demo(at_config())
+    let first = tick_control(mut core, 12, 500)
+    assert first.show.current_frame == 12
+    assert first.runtime.frame == 12
+    assert ControlCore.revision(core) == 0
+    assert ControlCore.event_sequence(core) == 0
+    assert core.now_frame == 12 && core.now_ms == 500
+    assert ms_to_frames(freemix.engine.ShowState.demo(), 100) == 4
+    assert frames_to_ms(freemix.engine.ShowState.demo(), 4) == 132
+    let second = tick_control(mut core, 13, 533)
+    assert second.show.current_frame == 13
+    assert ControlCore.revision(core) == 0
+    assert core.runtime_events.len() == 0
+}

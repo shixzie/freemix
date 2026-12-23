@@ -1,0 +1,95 @@
+namespace freemix.capabilities
+
+/// A stable unit for an integer quantity, such as `frames_per_second_milli`.
+@derive(Eq, Show)
+pub struct QuantityUnit { pub id: StableId }
+
+pub fn QuantityUnit.from_id(id: StableId) -> QuantityUnit { QuantityUnit { id: id.clone() } }
+pub fn QuantityUnit.id(unit: QuantityUnit) -> StableId { unit.id.clone() }
+
+/// A typed scalar advertised as a capability limit.
+@derive(Eq, Show)
+pub enum LimitValue {
+    Boolean(bool)
+    Signed(i64)
+    Unsigned(u64)
+    Quantity { value: i64, unit: QuantityUnit }
+}
+
+/// The scalar's data type, reported when a requirement cannot be compared.
+@derive(Copy, Eq, Show)
+pub enum ValueKind { Boolean, Signed, Unsigned, Quantity }
+
+/// How an advertised limit is compared with a project requirement.
+@derive(Copy, Eq, Show)
+pub enum LimitComparison { AtLeast, AtMost, Equal }
+
+/// One typed limit requirement.
+@derive(Eq, Show)
+pub struct LimitConstraint {
+    pub comparison: LimitComparison,
+    pub value: LimitValue,
+}
+
+pub fn LimitValue.kind(value: LimitValue) -> ValueKind {
+    match value {
+        .Boolean(_) => .Boolean,
+        .Signed(_) => .Signed,
+        .Unsigned(_) => .Unsigned,
+        .Quantity { .. } => .Quantity,
+    }
+}
+
+/// Typed comparison: values of different kinds (or quantities with different
+/// units) are incomparable and return `None`.
+pub fn LimitValue.typed_cmp(left: LimitValue, right: LimitValue) -> Option<std.Ordering> {
+    match left {
+        .Boolean(a) => match right {
+            .Boolean(b) => if a == b { .Some(.Equal) } else if !a { .Some(.Less) } else { .Some(.Greater) }
+            _ => .None,
+        },
+        .Signed(a) => match right {
+            .Signed(b) => if a < b { .Some(.Less) } else if a > b { .Some(.Greater) } else { .Some(.Equal) }
+            _ => .None,
+        },
+        .Unsigned(a) => match right {
+            .Unsigned(b) => if a < b { .Some(.Less) } else if a > b { .Some(.Greater) } else { .Some(.Equal) }
+            _ => .None,
+        },
+        .Quantity { value: a, unit: au } => match right {
+            .Quantity { value: b, unit: bu } => {
+                if au != bu {
+                    .None
+                } else if a < b {
+                    .Some(.Less)
+                } else if a > b {
+                    .Some(.Greater)
+                } else {
+                    .Some(.Equal)
+                }
+            }
+            _ => .None,
+        },
+    }
+}
+
+pub fn LimitConstraint.new(comparison: LimitComparison, value: LimitValue) -> LimitConstraint {
+    LimitConstraint { comparison, value: value.clone() }
+}
+
+/// Whether `actual` satisfies this constraint, or `None` when the two values
+/// cannot be compared (different kinds or quantity units).
+pub fn LimitConstraint.matches(constraint: LimitConstraint, actual: LimitValue) -> Option<bool> {
+    let ordering = LimitValue.typed_cmp(actual, constraint.value)
+    match ordering {
+        .None => .None,
+        .Some(ord) => {
+            let ok = match constraint.comparison {
+                .AtLeast => if ord is .Greater || ord is .Equal { true } else { false }
+                .AtMost => if ord is .Less || ord is .Equal { true } else { false }
+                .Equal => ord is .Equal
+            }
+            .Some(ok)
+        }
+    }
+}

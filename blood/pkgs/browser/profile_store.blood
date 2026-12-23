@@ -1,0 +1,376 @@
+namespace freemix.browser
+
+/// Cookie document header.
+pub const PROFILE_COOKIE_DOCUMENT: str = "freemix-browser-cookies 1"
+/// Cookie file name inside one profile directory.
+pub const PROFILE_COOKIE_FILE: str = "cookies"
+/// Named profile registry JSON file inside the store root.
+pub const PROFILE_REGISTRY_FILE: str = "profiles.json"
+/// Largest cookie document accepted when loading.
+pub const MAX_PROFILE_COOKIE_BYTES: u64 = 8 * 1024 * 1024
+/// Maximum profile name length.
+pub const MAX_PROFILE_NAME_BYTES: u64 = 64
+
+/// Why a profile cookie document could not be decoded.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ProfileDocumentError {
+    Header
+    Line
+    Hex
+    Utf8
+    Duplicate
+    TooLarge
+}
+
+/// Why a profile store operation failed.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ProfileStoreError {
+    Io
+    Document { error: ProfileDocumentError }
+    Cookie { error: CookieError }
+    Json
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } fails { ProfileStoreError } {
+    try { std.sys.Fs.exists(path)? } catch { _ => fail ProfileStoreError.Io }
+}
+
+priv fn fs_make_dir_all(path: str) -> () needs { std.sys.Fs } fails { ProfileStoreError } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { _ => fail ProfileStoreError.Io }
+    ()
+}
+
+priv fn fs_write_atomic(path: str, text: str) -> () needs { std.sys.Fs } fails { ProfileStoreError } {
+    let buffer = std.bytes.Bytes.with_capacity(text.len())
+    buffer.push_str(text)
+    try { std.sys.Fs.write_atomic(path, buffer.view_of())? } catch { _ => fail ProfileStoreError.Io }
+    ()
+}
+
+priv fn fs_read_text(path: str) -> str needs { std.sys.Fs } fails { ProfileStoreError } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ProfileStoreError.Io,
+        std.Malformed { .. } => fail ProfileStoreError.Document { error: ProfileDocumentError.Utf8 },
+    }
+    text
+}
+
+priv fn fs_remove(path: str) -> () needs { std.sys.Fs } fails { ProfileStoreError } {
+    try { std.sys.Fs.remove(path)? } catch { _ => fail ProfileStoreError.Io }
+    ()
+}
+
+fn join_path(base: str, name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(base.len() + name.len() + 1u64)
+    out.push_str(base)
+    let bytes: [u8] = base
+    if bytes.len() > 0 && bytes[bytes.len() - 1u64] != 47u8 {
+        out.push_byte(47u8)
+    }
+    out.push_str(name)
+    out.to_str() ?? ""
+}
+
+fn hex_encode(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2u64)
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let hi = b >> 4u8
+        let lo = b & 15u8
+        out.push_byte(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+        out.push_byte(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    if byte >= 48u8 && byte <= 57u8 { return .Some(byte - 48u8) }
+    if byte >= 97u8 && byte <= 102u8 { return .Some(byte - 97u8 + 10u8) }
+    if byte >= 65u8 && byte <= 70u8 { return .Some(byte - 65u8 + 10u8) }
+    .None
+}
+
+fn hex_decode(text: str) -> str fails { ProfileDocumentError } {
+    let bytes: [u8] = text
+    if bytes.len() % 2u64 != 0 { fail ProfileDocumentError.Hex }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() / 2u64)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let hi = match hex_nibble(bytes[i]) {
+            .Some(value) => value
+            .None => fail ProfileDocumentError.Hex
+        }
+        let lo = match hex_nibble(bytes[i + 1u64]) {
+            .Some(value) => value
+            .None => fail ProfileDocumentError.Hex
+        }
+        out.push_byte((hi << 4u8) | lo)
+        i += 2u64
+    }
+    let decoded: Result<str, std.Malformed> = try {
+        .Ok(std.bytes.Bytes.to_str(out)?)
+    } catch { error => .Err(error) }
+    match decoded {
+        .Ok(value) => value
+        .Err(_) => fail ProfileDocumentError.Utf8
+    }
+}
+
+/// A root directory holding one isolated cookie directory per browser profile.
+@derive(Eq, Show, std.Json)
+pub struct ProfileStore {
+    priv root: str
+}
+
+pub fn ProfileStore.open(root: str) -> ProfileStore needs { std.sys.Fs } fails { ProfileStoreError } {
+    if !fs_exists(root)? {
+        fs_make_dir_all(root)?
+    }
+    ProfileStore { root: root.clone() }
+}
+
+pub fn ProfileStore.root(store: ProfileStore) -> str {
+    store.root.clone()
+}
+
+pub fn ProfileStore.path(store: ProfileStore, profile_id: ProfileId) -> str {
+    join_path(store.root, "${profile_id.value()}")
+}
+
+/// Stores a profile's cookies atomically as the canonical document.
+pub fn ProfileStore.save(
+    store: ProfileStore,
+    profile_id: ProfileId,
+    jar: CookieJar,
+) -> () needs { std.sys.Fs } fails { ProfileStoreError } {
+    let directory = ProfileStore.path(store, profile_id)
+    if !fs_exists(directory)? { fs_make_dir_all(directory)? }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str(PROFILE_COOKIE_DOCUMENT)
+    out.push_byte(10u8)
+    for entry in jar.profile(profile_id) {
+        out.push_str("cookie ")
+        out.push_str(hex_encode(entry.host))
+        out.push_byte(32u8)
+        out.push_str(hex_encode(entry.name))
+        out.push_byte(32u8)
+        out.push_str(hex_encode(entry.value))
+        out.push_byte(10u8)
+    }
+    let document = out.to_str() ?? ""
+    if document.len() > MAX_PROFILE_COOKIE_BYTES {
+        fail ProfileStoreError.Document { error: ProfileDocumentError.TooLarge }
+    }
+    let path = join_path(directory, PROFILE_COOKIE_FILE)
+    fs_write_atomic(path, document)?
+}
+
+/// Loads a profile's cookies, or an empty jar when it has none.
+pub fn ProfileStore.load(
+    store: ProfileStore,
+    profile_id: ProfileId,
+    limits: BrowserLimits,
+) -> CookieJar needs { std.sys.Fs } fails { ProfileStoreError } {
+    let directory = ProfileStore.path(store, profile_id)
+    let path = join_path(directory, PROFILE_COOKIE_FILE)
+    if !fs_exists(path)? { return CookieJar.new() }
+    let text = fs_read_text(path)?
+    if text.len() > MAX_PROFILE_COOKIE_BYTES {
+        fail ProfileStoreError.Document { error: ProfileDocumentError.TooLarge }
+    }
+    let lines = split_char(text, 10u8)
+    if lines.len() == 0 { fail ProfileStoreError.Document { error: ProfileDocumentError.Header } }
+    if lines[0] != PROFILE_COOKIE_DOCUMENT {
+        fail ProfileStoreError.Document { error: ProfileDocumentError.Header }
+    }
+    let jar = CookieJar.new()
+    let seen: Vec<(str, str)> = []
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        let is_trailing = i + 1u64 == lines.len() && line.len() == 0
+        if is_trailing { break }
+        let fields = split_char(line, 32u8)
+        if fields.len() != 4u64 || fields[0] != "cookie" {
+            fail ProfileStoreError.Document { error: ProfileDocumentError.Line }
+        }
+        let host = try { hex_decode(fields[1])? } catch { error => fail ProfileStoreError.Document { error: error } }
+        let name = try { hex_decode(fields[2])? } catch { error => fail ProfileStoreError.Document { error: error } }
+        let value = try { hex_decode(fields[3])? } catch { error => fail ProfileStoreError.Document { error: error } }
+        let duplicate = false
+        let s: u64 = 0
+        while s < seen.len() {
+            if seen[s].0 == host && seen[s].1 == name { duplicate = true }
+            s += 1u64
+        }
+        if duplicate { fail ProfileStoreError.Document { error: ProfileDocumentError.Duplicate } }
+        seen.push((host.clone(), name.clone()))
+        try {
+            jar.set(profile_id, host, name, value, limits)?
+        } catch {
+            error => fail ProfileStoreError.Cookie { error: error },
+        }
+        i += 1u64
+    }
+    jar
+}
+
+/// Removes one profile's cookie file.
+pub fn ProfileStore.clear(store: ProfileStore, profile_id: ProfileId) -> () needs { std.sys.Fs } fails { ProfileStoreError } {
+    let directory = ProfileStore.path(store, profile_id)
+    let path = join_path(directory, PROFILE_COOKIE_FILE)
+    if !fs_exists(path)? { return () }
+    fs_remove(path)?
+}
+
+/// One named browser profile stored in the registry.
+@derive(Eq, Show, std.Json)
+pub struct NamedProfile {
+    pub id: ProfileId
+    pub name: str
+}
+
+/// Named profiles plus the active profile name.
+@derive(Eq, Show, std.Json)
+pub struct ProfileRegistry {
+    pub profiles: Vec<NamedProfile>
+    pub active: Option<str>
+}
+
+pub fn ProfileRegistry.new() -> ProfileRegistry {
+    ProfileRegistry { profiles: [], active: .None }
+}
+
+fn profile_name_valid(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.len() == 0 || bytes.len() > MAX_PROFILE_NAME_BYTES { return false }
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn profile_name_taken(registry: ProfileRegistry, name: str) -> bool {
+    let lower = ascii_lower(name)
+    for profile in registry.profiles {
+        if ascii_lower(profile.name) == lower { return true }
+    }
+    false
+}
+
+/// Adds a uniquely named profile to the registry.
+pub fn ProfileRegistry.add(mut registry: ProfileRegistry, id: ProfileId, name: str) -> () fails { BrowserError } {
+    if !profile_name_valid(name) { fail BrowserError.InvalidProfileName { name: name.clone() } }
+    if profile_name_taken(registry, name) { fail BrowserError.DuplicateProfile { name: name.clone() } }
+    registry.profiles.push(NamedProfile { id: id, name: name.clone() })
+    if registry.active.is_none() {
+        registry.active = .Some(name.clone())
+    }
+    ()
+}
+
+/// Switches the active profile by name.
+pub fn ProfileRegistry.switch_active(mut registry: ProfileRegistry, name: str) -> () fails { BrowserError } {
+    let lower = ascii_lower(name)
+    for profile in registry.profiles {
+        if ascii_lower(profile.name) == lower {
+            registry.active = .Some(profile.name.clone())
+            return ()
+        }
+    }
+    fail BrowserError.UnknownProfile { name: name.clone() }
+}
+
+pub fn ProfileRegistry.find(registry: ProfileRegistry, name: str) -> Option<NamedProfile> {
+    let lower = ascii_lower(name)
+    for profile in registry.profiles {
+        if ascii_lower(profile.name) == lower { return .Some(profile.clone()) }
+    }
+    .None
+}
+
+pub fn ProfileRegistry.active_profile(registry: ProfileRegistry) -> Option<NamedProfile> {
+    let active = match registry.active {
+        .Some(value) => value
+        .None => return .None
+    }
+    registry.find(active)
+}
+
+pub fn ProfileRegistry.remove(mut registry: ProfileRegistry, name: str) -> bool {
+    let lower = ascii_lower(name)
+    let i: u64 = 0
+    let removed = false
+    while i < registry.profiles.len() {
+        if ascii_lower(registry.profiles[i].name) == lower {
+            let _ = std.Vec.try_remove(mut registry.profiles, i)
+            removed = true
+            break
+        }
+        i += 1u64
+    }
+    if removed {
+        if registry.active is .Some(active_name) {
+            let current = registry.active ?? ""
+            if ascii_lower(current) == lower {
+                registry.active = if registry.profiles.len() > 0 { .Some(registry.profiles[0].name.clone()) } else { .None }
+            }
+        }
+    }
+    removed
+}
+
+/// Loads `profiles.json` from the store root (or returns an empty registry).
+pub fn ProfileStore.load_registry(store: ProfileStore) -> ProfileRegistry needs { std.sys.Fs } fails { ProfileStoreError } {
+    let path = join_path(store.root, PROFILE_REGISTRY_FILE)
+    if !fs_exists(path)? { return ProfileRegistry.new() }
+    let text = fs_read_text(path)?
+    let registry: ProfileRegistry = try {
+        std.json.decode<ProfileRegistry>(text)?
+    } catch {
+        std.json.Bad { .. } => fail ProfileStoreError.Json,
+    }
+    registry
+}
+
+/// Persists the registry atomically as JSON.
+pub fn ProfileStore.save_registry(store: ProfileStore, registry: ProfileRegistry) -> () needs { std.sys.Fs } fails { ProfileStoreError } {
+    let json = std.json.encode(registry)
+    let path = join_path(store.root, PROFILE_REGISTRY_FILE)
+    fs_write_atomic(path, json)?
+}
+
+/// Adds a named profile and persists the updated registry.
+pub fn ProfileStore.add_profile(
+    store: ProfileStore,
+    registry: ProfileRegistry,
+    id: ProfileId,
+    name: str,
+) -> ProfileRegistry needs { std.sys.Fs } fails { BrowserError, ProfileStoreError } {
+    let updated = registry.clone()
+    updated.add(id, name)?
+    ProfileStore.save_registry(store, updated)?
+    updated
+}
+
+/// Switches the active profile and persists the updated registry.
+pub fn ProfileStore.switch_active(
+    store: ProfileStore,
+    registry: ProfileRegistry,
+    name: str,
+) -> ProfileRegistry needs { std.sys.Fs } fails { BrowserError, ProfileStoreError } {
+    let updated = registry.clone()
+    updated.switch_active(name)?
+    ProfileStore.save_registry(store, updated)?
+    updated
+}

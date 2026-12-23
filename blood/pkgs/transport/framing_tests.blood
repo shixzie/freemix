@@ -1,0 +1,205 @@
+namespace freemix.transport
+
+test "line splitter reassembles arbitrary chunk splits" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0..16 {
+        let line_count = t.uint_span(1, 8)
+        let expected: Vec<str> = Vec.new()
+        let payload: Vec<u8> = Vec.new()
+        for _ in 0..line_count {
+            let length = t.uint_span(0, 40)
+            let line = "".clone()
+            for _ in 0..length {
+                let pick = t.uint_span(0, 25)
+                let byte = 'a' + pick.to_u8()
+                line.push_byte(byte)
+                payload.push_byte(byte)
+            }
+            line.push_byte('\n')
+            payload.push_byte('\n')
+            expected.push(line)
+        }
+        let splitter = TcpLineSplitter.new()
+        let collected: Vec<str> = Vec.new()
+        let index: u64 = 0
+        while index < payload.len() {
+            let span = t.uint_span(1, 7)
+            let remaining = payload.len() - index
+            let take = if span < remaining { span } else { remaining }
+            let chunk: Vec<u8> = Vec.with_capacity(take)
+            let j: u64 = 0
+            while j < take {
+                chunk.push_byte(payload[index + j])
+                j += 1
+            }
+            let produced = splitter.feed(chunk.view_of())?
+            for k in 0..produced.len() {
+                match produced.get_cloned(k) {
+                    .Some(line) => collected.push(line),
+                    .None => (),
+                }
+            }
+            index += take
+        }
+        assert collected.len() == expected.len()
+        for i in 0..expected.len() {
+            assert collected[i] == expected[i]
+        }
+        assert splitter.buffered_len() == 0
+        assert !splitter.poisoned
+        assert splitter.lines_emitted == expected.len()
+    }
+}
+
+test "line splitter accepts exact cap boundaries and rejects overflow and bad utf8" {
+    let exact = TcpLineSplitter.with_max(8u64)
+    let line = exact.feed(b"1234567\n")?
+    assert line.len() == 1 && line[0] == "1234567\n"
+    assert exact.buffered_len() == 0
+    let overflow = TcpLineSplitter.with_max(8u64)
+    let body = overflow.feed(b"1234567")?
+    assert body.len() == 0 && overflow.buffered_len() == 7
+    assert match (try overflow.feed(b"8")) {
+        .Err(TcpFramingError.LineTooLarge { bytes, maximum }) => bytes == 9u64 && maximum == 8u64,
+        _ => false,
+    }
+    assert overflow.poisoned
+    assert overflow.buffered_len() == 0
+    assert match (try overflow.feed(b"a\n")) {
+        .Err(TcpFramingError.Poisoned) => true,
+        _ => false,
+    }
+    let newline_overflow = TcpLineSplitter.with_max(4u64)
+    assert match (try newline_overflow.feed(b"abcd\n")) {
+        .Err(TcpFramingError.LineTooLarge { .. }) => true,
+        _ => false,
+    }
+    let bad_utf8 = TcpLineSplitter.new()
+    let raw = [255u8, 10u8]
+    assert match (try bad_utf8.feed(raw)) {
+        .Err(TcpFramingError.InvalidUtf8) => true,
+        _ => false,
+    }
+    assert bad_utf8.poisoned && bad_utf8.buffered_len() == 0
+}
+
+test "line splitter extract_lines consumes multiple records and guards buffered overflow" {
+    let splitter = TcpLineSplitter.with_max(16u64)
+    splitter.buffer.push_str("one\ntwo\npart")
+    let first = splitter.extract_lines()?
+    assert first.len() == 2
+    assert first[0] == "one\n" && first[1] == "two\n"
+    assert splitter.buffered_len() == 4
+    splitter.buffer.push_str("ial\n")
+    let second = splitter.extract_lines()?
+    assert second.len() == 1 && second[0] == "partial\n"
+    assert splitter.buffered_len() == 0
+    let full = TcpLineSplitter.with_max(8u64)
+    full.buffer.push_str("12345678")
+    assert match (try full.extract_lines()) {
+        .Err(TcpFramingError.LineTooLarge { bytes, maximum }) => bytes == 9u64 && maximum == 8u64,
+        _ => false,
+    }
+    assert full.poisoned && full.buffered_len() == 0
+    let bad = TcpLineSplitter.new()
+    bad.buffer.push_str("ok\n")
+    bad.buffer.push_byte(255u8)
+    bad.buffer.push_byte('\n')
+    assert match (try bad.extract_lines()) {
+        .Err(TcpFramingError.InvalidUtf8) => true,
+        _ => false,
+    }
+    assert bad.poisoned && bad.buffered_len() == 0
+}
+
+test "outbound buffer keeps tail bytes across partial writes" {
+    let buffer = TcpOutboundBuffer.new()
+    buffer.push_line("abc\n".clone())
+    buffer.push_line("def\n".clone())
+    assert buffer.queued_lines == 2
+    assert buffer.queued_bytes_total == 8
+    assert buffer.pending_len() == 8
+    buffer.advance(3)
+    let first = buffer.snapshot()
+    assert first.len() == 5
+    assert std.text.from_utf8(first)? == "\ndef\n"
+    assert buffer.sent_bytes_total == 3
+    buffer.advance(2)
+    assert buffer.pending_len() == 3
+    assert std.text.from_utf8(buffer.snapshot())? == "ef\n"
+    buffer.advance(100)
+    assert buffer.pending_len() == 0 && buffer.is_empty()
+    assert buffer.sent_bytes_total == 8
+    assert std.text.from_utf8(buffer.snapshot())? == ""
+}
+
+test "outbound buffer random partial advances never lose or reorder bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0..16 {
+        let buffer = TcpOutboundBuffer.new()
+        let expected: Vec<u8> = Vec.new()
+        let lines = t.uint_span(1, 12)
+        for _ in 0..lines {
+            let len = t.uint_span(0, 12)
+            let line = "".clone()
+            for _ in 0..len {
+                let pick = t.uint_span(0, 25)
+                let byte = 'a' + pick.to_u8()
+                line.push_byte(byte)
+                expected.push_byte(byte)
+            }
+            line.push_byte('\n')
+            expected.push_byte('\n')
+            buffer.push_line(line)
+        }
+        let received: Vec<u8> = Vec.new()
+        while buffer.pending_len() > 0 {
+            let step = t.uint_span(1, 9)
+            let take = if step > buffer.pending_len() { buffer.pending_len() } else { step }
+            let pending = buffer.snapshot()
+            for i in 0..take {
+                received.push_byte(pending[i])
+            }
+            buffer.advance(take)
+        }
+        assert received.len() == expected.len()
+        for i in 0..expected.len() {
+            assert received[i] == expected[i]
+        }
+        assert buffer.sent_bytes_total == expected.len()
+    }
+}
+
+test "server command result envelope passes through client inbound framing" {
+    let result = freemix.protocol.CommandResult.Accepted {
+        id: "req-7".clone(),
+        revision: 42,
+        scheduled_frame: Option.Some(9),
+    }
+    let server_line = freemix.server.encode_outbound_line(
+        freemix.server.ServerOutbound.CommandResult(result.clone()),
+    )?
+    let client_line = freemix.client.encode_command_result_line(result.clone())?
+    assert server_line == client_line
+    match (try freemix.client.decode_inbound_line(server_line)) {
+        .Ok(frame) => match frame {
+            .CommandResult(decoded) => assert decoded == result,
+            _ => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    let error_line = freemix.protocol.encode_server_line(
+        freemix.protocol.ServerMessage.Error(freemix.protocol.ErrorMessage {
+            request_id: Option.None,
+            current_revision: Option.Some(3),
+            error: freemix.protocol.StructuredError.new("bad", "bad request", true),
+        }),
+    )?
+    match (try freemix.client.decode_inbound_line(error_line)) {
+        .Ok(frame) => match frame {
+            .Server(freemix.protocol.ServerMessage.Error(_)) => (),
+            _ => assert false,
+        },
+        .Err(_) => assert false,
+    }
+}

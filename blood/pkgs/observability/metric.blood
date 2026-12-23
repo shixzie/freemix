@@ -1,0 +1,399 @@
+/// Built-in operational measurements with stable export names and bounded
+/// retained series (ported from `metric.rs`).
+namespace freemix.observability
+
+/// Built-in operational measurements with stable export names and types.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum Metric {
+    LatencyMilliseconds
+    GpuTimeMilliseconds
+    QueueDepth
+    DroppedItems
+    CpuUtilizationPercent
+    GpuUtilizationPercent
+    DiskBytesPerSecond
+    NetworkBytesPerSecond
+}
+
+pub const ALL_METRICS: [Metric; 8] = [
+    Metric.LatencyMilliseconds,
+    Metric.GpuTimeMilliseconds,
+    Metric.QueueDepth,
+    Metric.DroppedItems,
+    Metric.CpuUtilizationPercent,
+    Metric.GpuUtilizationPercent,
+    Metric.DiskBytesPerSecond,
+    Metric.NetworkBytesPerSecond,
+]
+
+pub fn Metric.index(m: Metric) -> u64 {
+    match m {
+        Metric.LatencyMilliseconds => 0,
+        Metric.GpuTimeMilliseconds => 1,
+        Metric.QueueDepth => 2,
+        Metric.DroppedItems => 3,
+        Metric.CpuUtilizationPercent => 4,
+        Metric.GpuUtilizationPercent => 5,
+        Metric.DiskBytesPerSecond => 6,
+        Metric.NetworkBytesPerSecond => 7,
+    }
+}
+
+pub fn Metric.as_str(m: Metric) -> str {
+    match m {
+        Metric.LatencyMilliseconds => "latency_ms",
+        Metric.GpuTimeMilliseconds => "gpu_time_ms",
+        Metric.QueueDepth => "queue_depth",
+        Metric.DroppedItems => "dropped_items",
+        Metric.CpuUtilizationPercent => "cpu_utilization_percent",
+        Metric.GpuUtilizationPercent => "gpu_utilization_percent",
+        Metric.DiskBytesPerSecond => "disk_bytes_per_second",
+        Metric.NetworkBytesPerSecond => "network_bytes_per_second",
+    }
+}
+
+pub fn Metric.kind(m: Metric) -> MetricKind {
+    match m {
+        Metric.DroppedItems => MetricKind.Counter,
+        Metric.LatencyMilliseconds => MetricKind.Histogram,
+        Metric.GpuTimeMilliseconds => MetricKind.Histogram,
+        Metric.QueueDepth => MetricKind.Gauge,
+        Metric.CpuUtilizationPercent => MetricKind.Gauge,
+        Metric.GpuUtilizationPercent => MetricKind.Gauge,
+        Metric.DiskBytesPerSecond => MetricKind.Gauge,
+        Metric.NetworkBytesPerSecond => MetricKind.Gauge,
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum MetricKind {
+    Counter
+    Gauge
+    Histogram
+}
+
+pub fn MetricKind.as_str(k: MetricKind) -> str {
+    match k {
+        MetricKind.Counter => "counter",
+        MetricKind.Gauge => "gauge",
+        MetricKind.Histogram => "histogram",
+    }
+}
+
+/// One point in a retained metric window.
+@derive(Copy, Show)
+pub struct MetricPoint {
+    pub monotonic_ns: u64,
+    pub value: f64,
+}
+
+@derive(Copy, Show)
+pub struct CounterSummary {
+    pub total: f64,
+    pub updates: u64,
+    pub retained_samples: u64,
+    pub dropped_samples: u64,
+}
+
+@derive(Copy, Show)
+pub struct GaugeSummary {
+    pub current: Option<f64>,
+    pub minimum: Option<f64>,
+    pub maximum: Option<f64>,
+    pub samples: u64,
+    pub retained_samples: u64,
+    pub dropped_samples: u64,
+}
+
+@derive(Copy, Show)
+pub struct HistogramSummary {
+    pub count: u64,
+    pub retained_samples: u64,
+    pub dropped_samples: u64,
+    pub minimum: Option<f64>,
+    pub maximum: Option<f64>,
+    pub mean: Option<f64>,
+    pub p50: Option<f64>,
+    pub p95: Option<f64>,
+    pub p99: Option<f64>,
+}
+
+/// Bounded retained points plus lifetime scalar aggregates.
+pub struct MetricSeries {
+    pub kind: MetricKind,
+    pub capacity: u64,
+    priv slots: Vec<MetricPoint>,
+    priv head: u64,
+    priv len: u64,
+    pub dropped: u64,
+    pub count: u64,
+    pub floating_count: f64,
+    pub mean_value: Option<f64>,
+    pub minimum_value: Option<f64>,
+    pub maximum_value: Option<f64>,
+    pub current_value: Option<f64>,
+    priv last_time: Option<u64>,
+}
+
+pub fn MetricSeries.new(kind: MetricKind, capacity: u64) -> MetricSeries {
+    let slots: Vec<MetricPoint> = Vec.with_capacity(capacity)
+    let i: u64 = 0
+    while i < capacity {
+        slots.push(MetricPoint { monotonic_ns: 0, value: 0.0 })
+        i += 1
+    }
+    MetricSeries {
+        kind: kind,
+        capacity: capacity,
+        slots: move slots,
+        head: 0,
+        len: 0,
+        dropped: 0,
+        count: 0,
+        floating_count: 0.0,
+        mean_value: Option.None,
+        minimum_value: Option.None,
+        maximum_value: Option.None,
+        current_value: Option.None,
+        last_time: Option.None,
+    }
+}
+
+pub fn MetricSeries.kind(s: MetricSeries) -> MetricKind { s.kind }
+
+pub fn MetricSeries.capacity(s: MetricSeries) -> u64 { s.capacity }
+
+pub fn MetricSeries.len(s: MetricSeries) -> u64 { s.len }
+
+pub fn MetricSeries.is_empty(s: MetricSeries) -> bool { s.len == 0 }
+
+pub fn MetricSeries.dropped(s: MetricSeries) -> u64 { s.dropped }
+
+priv fn series_oldest_index(s: MetricSeries) -> u64 {
+    if s.head >= s.len { s.head - s.len } else { s.capacity - (s.len - s.head) }
+}
+
+/// Retained points oldest first.
+pub fn MetricSeries.points(s: MetricSeries) -> Vec<MetricPoint> {
+    let out: Vec<MetricPoint> = Vec.with_capacity(s.len)
+    let oldest = series_oldest_index(s)
+    let i: u64 = 0
+    while i < s.len {
+        let idx = oldest + i
+        let wrapped = if idx >= s.capacity { idx - s.capacity } else { idx }
+        out.push(s.slots[wrapped])
+        i += 1
+    }
+    out
+}
+
+pub fn MetricSeries.push(mut s: MetricSeries, point: MetricPoint) {
+    s.count = s.count.saturating_add(1)
+    s.floating_count += 1.0
+    s.mean_value = match s.mean_value {
+        Option.Some(mean) => Option.Some(mean + (point.value - mean) / s.floating_count),
+        Option.None => Option.Some(point.value),
+    }
+    s.minimum_value = match s.minimum_value {
+        Option.Some(lo) => if point.value < lo { Option.Some(point.value) } else { Option.Some(lo) },
+        Option.None => Option.Some(point.value),
+    }
+    s.maximum_value = match s.maximum_value {
+        Option.Some(hi) => if point.value > hi { Option.Some(point.value) } else { Option.Some(hi) },
+        Option.None => Option.Some(point.value),
+    }
+    s.current_value = Option.Some(point.value)
+    s.last_time = Option.Some(point.monotonic_ns)
+    if s.capacity == 0 {
+        s.dropped = s.dropped.saturating_add(1)
+        return ()
+    }
+    if s.len == s.capacity {
+        s.slots[s.head] = point
+        s.head = if s.head + 1 >= s.capacity { 0 } else { s.head + 1 }
+        s.dropped = s.dropped.saturating_add(1)
+    } else {
+        s.slots[s.head] = point
+        s.head = if s.head + 1 >= s.capacity { 0 } else { s.head + 1 }
+        s.len += 1
+    }
+}
+
+pub fn MetricSeries.counter_summary(s: MetricSeries) -> Option<CounterSummary> {
+    if s.kind != MetricKind.Counter { return Option.None }
+    Option.Some(CounterSummary {
+        total: match s.current_value { Option.Some(v) => v, Option.None => 0.0 },
+        updates: s.count,
+        retained_samples: s.len,
+        dropped_samples: s.dropped,
+    })
+}
+
+pub fn MetricSeries.gauge_summary(s: MetricSeries) -> Option<GaugeSummary> {
+    if s.kind != MetricKind.Gauge { return Option.None }
+    Option.Some(GaugeSummary {
+        current: s.current_value,
+        minimum: s.minimum_value,
+        maximum: s.maximum_value,
+        samples: s.count,
+        retained_samples: s.len,
+        dropped_samples: s.dropped,
+    })
+}
+
+/// Summarizes lifetime extrema/mean and exact retained-window percentiles.
+pub fn MetricSeries.histogram_summary(s: MetricSeries) -> Option<HistogramSummary> {
+    if s.kind != MetricKind.Histogram { return Option.None }
+    Option.Some(HistogramSummary {
+        count: s.count,
+        retained_samples: s.len,
+        dropped_samples: s.dropped,
+        minimum: s.minimum_value,
+        maximum: s.maximum_value,
+        mean: s.mean_value,
+        p50: s.percentile(50),
+        p95: s.percentile(95),
+        p99: s.percentile(99),
+    })
+}
+
+/// Nearest-rank percentile over retained histogram samples.
+pub fn MetricSeries.percentile(s: MetricSeries, percentile: u8) -> Option<f64> {
+    if s.kind != MetricKind.Histogram || s.len == 0 || percentile > 100 { return Option.None }
+    let values: Vec<f64> = Vec.with_capacity(s.len)
+    let points = s.points()
+    let i: u64 = 0
+    while i < points.len() {
+        values.push(points[i].value)
+        i += 1
+    }
+    values.sort_by(|a: f64, b: f64| -> std.Ordering {
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+    let n = values.len()
+    let rank = if percentile == 0 { 0 } else { (n * percentile.to_u64() + 99) / 100 - 1 }
+    let clamped = if rank >= n { n - 1 } else { rank }
+    Option.Some(values[clamped])
+}
+
+/// Explicitly owned collection of bounded operational metric series.
+pub struct MetricStore {
+    pub capacity_per_series: u64,
+    priv series: Vec<MetricSeries>,
+}
+
+pub fn MetricStore.new(capacity_per_series: u64) -> MetricStore {
+    let series: Vec<MetricSeries> = Vec.with_capacity(8)
+    let i: u64 = 0
+    while i < 8 {
+        let metric = ALL_METRICS[i]
+        series.push(MetricSeries.new(Metric.kind(metric), capacity_per_series))
+        i += 1
+    }
+    MetricStore { capacity_per_series: capacity_per_series, series: move series }
+}
+
+/// Returns a copy of the always-present series for a built-in metric.
+pub fn MetricStore.series(store: MetricStore, metric: Metric) -> MetricSeries {
+    store.series[Metric.index(metric)].clone()
+}
+
+/// All built-in series in `ALL_METRICS` order.
+pub fn MetricStore.all_series(store: MetricStore) -> Vec<(Metric, MetricSeries)> {
+    let out: Vec<(Metric, MetricSeries)> = Vec.with_capacity(8)
+    let i: u64 = 0
+    while i < 8 {
+        out.push((ALL_METRICS[i], store.series[i].clone()))
+        i += 1
+    }
+    out
+}
+
+pub fn MetricStore.dropped_samples(store: MetricStore) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < store.series.len() {
+        total = total.saturating_add(store.series[i].dropped)
+        i += 1
+    }
+    total
+}
+
+pub fn MetricStore.increment_counter(
+    mut store: MetricStore,
+    metric: Metric,
+    monotonic_ns: u64,
+    amount: f64,
+) -> () fails { MetricError } {
+    if !std.f64.is_finite(amount) || amount < 0.0 { fail MetricError.InvalidValue }
+    let idx = Metric.index(metric)
+    let s = store.series[idx].clone()
+    if s.kind != MetricKind.Counter {
+        fail MetricError.WrongKind { metric: metric, expected: MetricKind.Counter, actual: s.kind }
+    }
+    match s.last_time {
+        Option.Some(last) => if monotonic_ns < last { fail MetricError.OutOfOrder },
+        Option.None => (),
+    }
+    let base = match s.current_value { Option.Some(v) => v, Option.None => 0.0 }
+    let value = base + amount
+    if !std.f64.is_finite(value) { fail MetricError.InvalidValue }
+    let updated = s
+    updated.push(MetricPoint { monotonic_ns: monotonic_ns, value: value })
+    store.series[idx] = updated
+}
+
+pub fn MetricStore.set_gauge(
+    mut store: MetricStore,
+    metric: Metric,
+    monotonic_ns: u64,
+    value: f64,
+) -> () fails { MetricError } {
+    store.record(metric, MetricKind.Gauge, monotonic_ns, value)?
+}
+
+pub fn MetricStore.observe_histogram(
+    mut store: MetricStore,
+    metric: Metric,
+    monotonic_ns: u64,
+    value: f64,
+) -> () fails { MetricError } {
+    store.record(metric, MetricKind.Histogram, monotonic_ns, value)?
+}
+
+priv fn MetricStore.record(
+    mut store: MetricStore,
+    metric: Metric,
+    expected: MetricKind,
+    monotonic_ns: u64,
+    value: f64,
+) -> () fails { MetricError } {
+    if !std.f64.is_finite(value) { fail MetricError.InvalidValue }
+    let idx = Metric.index(metric)
+    let s = store.series[idx].clone()
+    if s.kind != expected {
+        fail MetricError.WrongKind { metric: metric, expected: expected, actual: s.kind }
+    }
+    match s.last_time {
+        Option.Some(last) => if monotonic_ns < last { fail MetricError.OutOfOrder },
+        Option.None => (),
+    }
+    let updated = s
+    updated.push(MetricPoint { monotonic_ns: monotonic_ns, value: value })
+    store.series[idx] = updated
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MetricError {
+    WrongKind { metric: Metric, expected: MetricKind, actual: MetricKind }
+    InvalidValue
+    OutOfOrder
+}
+
+pub fn MetricError.as_str(e: MetricError) -> str {
+    match e {
+        MetricError.WrongKind { .. } => "metric kind mismatch",
+        MetricError.InvalidValue => "metric value must be finite and valid",
+        MetricError.OutOfOrder => "metric time is older than the last sample",
+    }
+}

@@ -1,0 +1,515 @@
+namespace freemix.preset
+
+priv fn t_motion_fixture() -> str {
+    """
+    {"schema_version": 118, "kind": "animation_preset", "name": "Swoosh",
+     "phase": "out", "timebase": "30/1", "frames": 15, "width": 400, "height": 100,
+     "tracks": [{"property": "position_x",
+                 "keys": [{"frame": 0, "value": -400, "easing": "cubic-out"},
+                          {"frame": 15, "value": 0, "easing": "linear"}]},
+                {"property": "color",
+                 "keys": [{"frame": 0, "value": "#ff0010ff", "easing": "step"}]}]}
+    """
+}
+
+priv fn t_motion_preset() -> AnimationPresetFile {
+    let position_keys: Vec<MotionKeyframe> = Vec.new()
+    position_keys.push(MotionKeyframe { frame: 0, value: MotionValue.Scalar { value: -400 }, easing: MotionEasing.Preset { preset: EasingPreset.CubicOut } })
+    position_keys.push(MotionKeyframe { frame: 15, value: MotionValue.Scalar { value: 0 }, easing: MotionEasing.Preset { preset: EasingPreset.Linear } })
+    let color_keys: Vec<MotionKeyframe> = Vec.new()
+    color_keys.push(MotionKeyframe { frame: 0, value: MotionValue.Color { r: 255, g: 0, b: 16, a: 255 }, easing: MotionEasing.Step })
+    let tracks: Vec<MotionTrack> = Vec.new()
+    tracks.push(MotionTrack { property: MotionProperty.PositionX, keys: position_keys })
+    tracks.push(MotionTrack { property: MotionProperty.Color, keys: color_keys })
+    AnimationPresetFile {
+        name: "Swoosh"
+        phase: MotionPhase.Out
+        motion: PhaseMotion {
+            timebase: MotionTimebase { numerator: 30, denominator: 1 }
+            frames: 15
+            width: 400
+            height: 100
+            tracks
+        }
+    }
+}
+
+priv fn t_motion_valid(preset: AnimationPresetFile) -> bool {
+    try {
+        validate_phase_motion(preset.motion)?
+        check_animation_preset_file(preset)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn t_motion_refused(preset: AnimationPresetFile) -> bool {
+    try {
+        let _ = encode_animation_preset_file(preset)?
+        false
+    } catch {
+        _ => true
+    }
+}
+
+priv fn t_single_track_motion(property: MotionProperty, keys: Vec<MotionKeyframe>, frames: u64) -> AnimationPresetFile {
+    let tracks: Vec<MotionTrack> = Vec.new()
+    tracks.push(MotionTrack { property, keys: keys.clone() })
+    AnimationPresetFile {
+        name: "Test"
+        phase: MotionPhase.In
+        motion: PhaseMotion {
+            timebase: MotionTimebase { numerator: 30, denominator: 1 }
+            frames
+            width: 400
+            height: 100
+            tracks
+        }
+    }
+}
+
+test "motion: fixture matching source schema keys decodes and round-trips" {
+    let preset = decode_animation_preset_file(t_motion_fixture())?
+    assert preset.name == "Swoosh"
+    assert preset.phase == MotionPhase.Out
+    assert preset.motion.timebase.numerator == 30 && preset.motion.timebase.denominator == 1
+    assert preset.motion.frames == 15 && preset.motion.width == 400 && preset.motion.height == 100
+    assert preset == t_motion_preset()
+    let encoded = encode_animation_preset_file(preset.clone())?
+    assert encoded.starts_with("{\n  \"schema_version\": 118,")
+    assert encoded.contains("\"kind\": \"animation_preset\"")
+    assert encoded.contains("\"phase\": \"out\"")
+    assert encoded.contains("\"timebase\": \"30/1\"")
+    assert encoded.contains("\"property\": \"position_x\"")
+    assert encoded.contains("\"value\": \"#ff0010ff\"")
+    assert encoded.contains("\"easing\": \"cubic-out\"")
+    let again = decode_animation_preset_file(encoded)?
+    assert again == preset
+    assert encode_animation_preset_file(again)? == encoded
+}
+
+test "motion: strict envelope and semantic refusals" {
+    let fixture = t_motion_fixture()
+    let text = encode_animation_preset_file(t_motion_preset())?
+    let schema_bad = text.replace("\"schema_version\": 118", "\"schema_version\": 91")
+    let schema_refused = try {
+        let _ = decode_animation_preset_file(schema_bad)?
+        false
+    } catch {
+        PresetError.UnsupportedSchema { found, supported } => found == 91 && supported == 118
+        _ => false
+    }
+    assert schema_refused
+    let newer = text.replace("\"schema_version\": 118", "\"schema_version\": 119")
+    let newer_refused = try {
+        let _ = decode_animation_preset_file(newer)?
+        false
+    } catch {
+        PresetError.UnsupportedSchema { found, .. } => found == 119
+        _ => false
+    }
+    assert newer_refused
+    let kind_bad = text.replace("\"kind\": \"animation_preset\"", "\"kind\": \"grade\"")
+    assert (try { let _ = decode_animation_preset_file(kind_bad)?; false } catch { PresetError.WrongKind { expected, .. } => expected == "animation_preset", _ => false })
+    let extra = text.replace("\"kind\": \"animation_preset\"", "\"kind\": \"animation_preset\", \"id\": 1")
+    assert (try { let _ = decode_animation_preset_file(extra)?; false } catch { _ => true })
+    let blank = text.replace("\"name\": \"Swoosh\"", "\"name\": \" \"")
+    assert (try { let _ = decode_animation_preset_file(blank)?; false } catch { _ => true })
+    let control = text.replace("\"name\": \"Swoosh\"", "\"name\": \"Swo\\u0001osh\"")
+    assert (try { let _ = decode_animation_preset_file(control)?; false } catch { _ => true })
+    let phase_bad = text.replace("\"phase\": \"out\"", "\"phase\": \"hold\"")
+    assert (try { let _ = decode_animation_preset_file(phase_bad)?; false } catch { _ => true })
+    let missing_width = fixture.replace("\"width\": 400, ", "")
+    assert (try { let _ = decode_animation_preset_file(missing_width)?; false } catch { _ => true })
+    for bad_timebase in ["2/4", "0/1", "30/0", "030/1", "30/01", "30", "a/b", "30/1/1"] {
+        let bad = text.replace("\"timebase\": \"30/1\"", "\"timebase\": \"${bad_timebase}\"")
+        assert (try { let _ = decode_animation_preset_file(bad)?; false } catch { _ => true })
+        assert (try { let _ = parse_timebase(bad_timebase)?; false } catch { _ => true })
+    }
+    assert parse_timebase("30000/1001")?.numerator == 30000
+    assert parse_timebase("25/1")?.denominator == 1
+    let bad_easing = text.replace("\"easing\": \"cubic-out\"", "\"easing\": \"wobble\"")
+    assert (try { let _ = decode_animation_preset_file(bad_easing)?; false } catch { _ => true })
+    let bad_bezier = text.replace("\"easing\": \"cubic-out\"", "\"easing\": {\"cubic_bezier\": [1, 2, 3]}")
+    assert (try { let _ = decode_animation_preset_file(bad_bezier)?; false } catch { _ => true })
+    let bad_bezier_x = text.replace("\"easing\": \"cubic-out\"", "\"easing\": {\"cubic_bezier\": [65537, 0, 0, 0]}")
+    assert (try { let _ = decode_animation_preset_file(bad_bezier_x)?; false } catch { _ => true })
+    let bad_bezier_y = text.replace("\"easing\": \"cubic-out\"", "\"easing\": {\"cubic_bezier\": [0, -65537, 0, 0]}")
+    assert (try { let _ = decode_animation_preset_file(bad_bezier_y)?; false } catch { _ => true })
+    let good_bezier = text.replace("\"easing\": \"cubic-out\"", "\"easing\": {\"cubic_bezier\": [0, 0, 65536, 131072]}")
+    assert (try { let _ = decode_animation_preset_file(good_bezier)?; true } catch { _ => false })
+    assert (try { let _ = MotionEasing.bezier(65537, 0, 0, 0)?; false } catch { _ => true })
+    assert (try { let _ = MotionEasing.bezier(0, 131073, 0, 0)?; false } catch { _ => true })
+    let bad_color = text.replace("\"#ff0010ff\"", "\"#ff0010fz\"")
+    assert (try { let _ = decode_animation_preset_file(bad_color)?; false } catch { _ => true })
+    let scalar_as_color = text.replace("\"#ff0010ff\"", "12")
+    assert (try { let _ = decode_animation_preset_file(scalar_as_color)?; false } catch { _ => true })
+    let scalar_string = text.replace("-400", "\"oops\"")
+    assert (try { let _ = decode_animation_preset_file(scalar_string)?; false } catch { _ => true })
+
+    // Structural validation through the typed API.
+    let empty_tracks = t_motion_preset()
+    empty_tracks.motion.tracks = Vec.new()
+    assert t_motion_refused(empty_tracks)
+    let unsorted = t_motion_preset()
+    let swapped: Vec<MotionTrack> = Vec.new()
+    swapped.push(unsorted.motion.tracks[1].clone())
+    swapped.push(unsorted.motion.tracks[0].clone())
+    unsorted.motion.tracks = swapped
+    assert t_motion_refused(unsorted)
+    let duplicate_property = t_motion_preset()
+    let duplicated: Vec<MotionTrack> = Vec.new()
+    duplicated.push(t_motion_preset().motion.tracks[1].clone())
+    duplicated.push(t_motion_preset().motion.tracks[1].clone())
+    duplicate_property.motion.tracks = duplicated
+    assert t_motion_refused(duplicate_property)
+    let empty_keys = t_single_track_motion(MotionProperty.PositionX, Vec.new(), 10)
+    assert t_motion_refused(empty_keys)
+    let outside = t_single_track_motion(MotionProperty.PositionX, {
+        let keys: Vec<MotionKeyframe> = Vec.new()
+        keys.push(MotionKeyframe { frame: 11, value: MotionValue.Scalar { value: 0 }, easing: MotionEasing.Step })
+        keys
+    }, 10)
+    assert t_motion_refused(outside)
+    let non_increasing = t_single_track_motion(MotionProperty.PositionX, {
+        let keys: Vec<MotionKeyframe> = Vec.new()
+        keys.push(MotionKeyframe { frame: 1, value: MotionValue.Scalar { value: 0 }, easing: MotionEasing.Step })
+        keys.push(MotionKeyframe { frame: 1, value: MotionValue.Scalar { value: 1 }, easing: MotionEasing.Step })
+        keys
+    }, 10)
+    assert t_motion_refused(non_increasing)
+    let bad_scale = t_single_track_motion(MotionProperty.ScaleX, {
+        let keys: Vec<MotionKeyframe> = Vec.new()
+        keys.push(MotionKeyframe { frame: 0, value: MotionValue.Scalar { value: 100_001 }, easing: MotionEasing.Step })
+        keys
+    }, 10)
+    assert t_motion_refused(bad_scale)
+    let bad_opacity = t_single_track_motion(MotionProperty.Opacity, {
+        let keys: Vec<MotionKeyframe> = Vec.new()
+        keys.push(MotionKeyframe { frame: 0, value: MotionValue.Scalar { value: 256 }, easing: MotionEasing.Step })
+        keys
+    }, 10)
+    assert t_motion_refused(bad_opacity)
+    let bad_color_kind = t_single_track_motion(MotionProperty.Color, {
+        let keys: Vec<MotionKeyframe> = Vec.new()
+        keys.push(MotionKeyframe { frame: 0, value: MotionValue.Scalar { value: 1 }, easing: MotionEasing.Step })
+        keys
+    }, 10)
+    assert t_motion_refused(bad_color_kind)
+    let too_many_track_keys = t_single_track_motion(MotionProperty.PositionX, {
+        let keys: Vec<MotionKeyframe> = Vec.new()
+        for frame in 0..257 {
+            keys.push(MotionKeyframe { frame, value: MotionValue.Scalar { value: 0 }, easing: MotionEasing.Step })
+        }
+        keys
+    }, 300)
+    assert t_motion_refused(too_many_track_keys)
+    let zero_box = t_single_track_motion(MotionProperty.PositionX, {
+        let keys: Vec<MotionKeyframe> = Vec.new()
+        keys.push(MotionKeyframe { frame: 0, value: MotionValue.Scalar { value: 0 }, easing: MotionEasing.Step })
+        keys
+    }, 10)
+    zero_box.motion.width = 0
+    assert t_motion_refused(zero_box)
+    let too_long = t_motion_preset()
+    too_long.motion.frames = MAX_PHASE_FRAMES + 1
+    assert t_motion_refused(too_long)
+}
+
+test "motion: easing presets hit endpoints and known curves" {
+    for preset in EASING_PRESETS {
+        let easing = EasingPreset.easing(preset)
+        let start = easing_apply(easing, 0)
+        let end = easing_apply(easing, EASE_ONE)
+        assert start == 0
+        assert end >= 65535 && end <= 65536
+        assert preset.id().len() > 0
+        assert EasingPreset.from_id(preset.id()).is_some()
+    }
+    assert easing_apply(EasingPreset.easing(EasingPreset.Linear), 32768) == 32768
+    assert easing_apply(EasingPreset.easing(EasingPreset.Hold), 0) == 0
+    assert easing_apply(EasingPreset.easing(EasingPreset.Hold), 65535) == 0
+    assert easing_apply(EasingPreset.easing(EasingPreset.Hold), 65536) == 65536
+    assert easing_apply(MotionEasing.Step, 65535) == 0
+    assert easing_apply(MotionEasing.Step, 65536) == 65536
+    assert easing_apply(EasingPreset.easing(EasingPreset.QuadIn), 32768) == 16384
+    assert easing_apply(EasingPreset.easing(EasingPreset.CubicOut), 32768) == 57344
+    assert easing_apply(EasingPreset.easing(EasingPreset.CubicInOut), 32768) == 32768
+    assert easing_apply(EasingPreset.easing(EasingPreset.BackIn), 19660) < 0
+    assert easing_apply(EasingPreset.easing(EasingPreset.BackOut), 45876) > 65536
+    assert easing_apply(EasingPreset.easing(EasingPreset.QuadOut), 16384) == 28672
+    let curve = MotionEasing.bezier(32768, 32768, 32768, 32768)?
+    let mid = easing_apply(curve, 32768)
+    assert mid >= 32760 && mid <= 32776
+    assert easing_apply(curve, 0) == 0 && easing_apply(curve, EASE_ONE) == 65536
+    // Cubic bezier validation boundaries.
+    assert MotionEasing.bezier(0, -65536, 65536, 131072)?.is_valid()
+    assert progress_q16(0, 10) == 0
+    assert progress_q16(7, 15) == 30583
+    assert progress_q16(15, 15) == 65536
+    assert progress_q16(20, 15) == 65536
+    assert progress_q16(5, 0) == 65536
+    assert ease_between(-400, 0, 0) == -400
+    assert ease_between(-400, 0, 65536) == 0
+    assert ease_between(0, 100, 32768) == 50
+    assert ease_between(100, 0, -65536) == 200
+}
+
+test "motion: sampling, evaluation, and 2D transform layering" {
+    let preset = t_motion_preset()
+    let at_zero = evaluate_motion(preset.motion, 0)
+    assert at_zero.len() == 2
+    assert at_zero[0].property == MotionProperty.PositionX
+    assert at_zero[0].value == MotionValue.Scalar { value: -400 }
+    assert at_zero[1].value == MotionValue.Color { r: 255, g: 0, b: 16, a: 255 }
+    let at_end = evaluate_motion(preset.motion, 15)
+    assert at_end[0].value == MotionValue.Scalar { value: 0 }
+    let at_mid = evaluate_motion(preset.motion, 7)
+    match at_mid[0].value {
+        .Scalar { value } => assert value < -50 && value > -100
+        _ => assert false
+    }
+    let past_end = evaluate_motion(preset.motion, 100)
+    assert past_end[0].value == MotionValue.Scalar { value: 0 }
+    match evaluation_for(evaluate_motion(preset.motion, 3), MotionProperty.Color) {
+        .Some(.Color { .. }) => ()
+        _ => assert false
+    }
+    match evaluation_for(evaluate_motion(preset.motion, 3), MotionProperty.Rotation) {
+        .None => ()
+        _ => assert false
+    }
+
+    // Linear color blend rounds half up and clamps.
+    let color_keys: Vec<MotionKeyframe> = Vec.new()
+    color_keys.push(MotionKeyframe { frame: 0, value: MotionValue.Color { r: 255, g: 0, b: 0, a: 255 }, easing: MotionEasing.Preset { preset: EasingPreset.Linear } })
+    color_keys.push(MotionKeyframe { frame: 10, value: MotionValue.Color { r: 0, g: 0, b: 255, a: 255 }, easing: MotionEasing.Preset { preset: EasingPreset.Linear } })
+    let color_track = MotionTrack { property: MotionProperty.Color, keys: color_keys }
+    let mid_color = sample_motion_track(color_track, 5)
+    match mid_color {
+        .Some(.Color { r, g, b, a }) => {
+            assert r == 128 && g == 0 && b == 128 && a == 255
+        }
+        _ => assert false
+    }
+    assert sample_motion_track(MotionTrack { property: MotionProperty.Color, keys: Vec.new() }, 0) is .None
+
+    // 2D transform application.
+    let scale_keys: Vec<MotionKeyframe> = Vec.new()
+    scale_keys.push(MotionKeyframe { frame: 0, value: MotionValue.Scalar { value: 10_000 }, easing: MotionEasing.Preset { preset: EasingPreset.Linear } })
+    scale_keys.push(MotionKeyframe { frame: 10, value: MotionValue.Scalar { value: 20_000 }, easing: MotionEasing.Preset { preset: EasingPreset.Linear } })
+    let opacity_keys: Vec<MotionKeyframe> = Vec.new()
+    opacity_keys.push(MotionKeyframe { frame: 0, value: MotionValue.Scalar { value: 255 }, easing: MotionEasing.Preset { preset: EasingPreset.Linear } })
+    opacity_keys.push(MotionKeyframe { frame: 10, value: MotionValue.Scalar { value: 0 }, easing: MotionEasing.Preset { preset: EasingPreset.Linear } })
+    let tracks: Vec<MotionTrack> = Vec.new()
+    tracks.push(MotionTrack { property: MotionProperty.PositionX, keys: {
+        let keys: Vec<MotionKeyframe> = Vec.new()
+        keys.push(MotionKeyframe { frame: 0, value: MotionValue.Scalar { value: 25 }, easing: MotionEasing.Preset { preset: EasingPreset.Linear } })
+        keys.push(MotionKeyframe { frame: 10, value: MotionValue.Scalar { value: 125 }, easing: MotionEasing.Preset { preset: EasingPreset.Linear } })
+        keys
+    } })
+    tracks.push(MotionTrack { property: MotionProperty.ScaleX, keys: scale_keys })
+    tracks.push(MotionTrack { property: MotionProperty.Opacity, keys: opacity_keys })
+    let motion = AnimationPresetFile {
+        name: "Move"
+        phase: MotionPhase.In
+        motion: PhaseMotion { timebase: MotionTimebase { numerator: 30, denominator: 1 }, frames: 10, width: 100, height: 100, tracks }
+    }
+    let base = MotionTransform2D { x: 10, y: 20, rotation_mdeg: 0, scale_x_bp: 8_000, scale_y_bp: 10_000, opacity: 255 }
+    let at0 = apply_motion_to_transform(motion.motion, 0, base)
+    assert at0.x == 35 && at0.y == 20
+    assert at0.scale_x_bp == 8_000
+    assert at0.opacity == 255
+    let at10 = apply_motion_to_transform(motion.motion, 10, base)
+    assert at10.x == 135
+    assert at10.scale_x_bp == 16_000
+    assert at10.opacity == 0
+    let at5 = apply_motion_to_transform(motion.motion, 5, base)
+    assert at5.x == 85
+    assert at5.scale_x_bp == 12_000
+    assert at5.opacity == 128
+    assert layer_motion_scalar(MotionProperty.Opacity, 200, MotionValue.Scalar { value: 128 }) == 100
+    assert layer_motion_scalar(MotionProperty.PositionY, 5, MotionValue.Scalar { value: -8 }) == -3
+    assert layer_motion_scalar(MotionProperty.Rotation, 5, MotionValue.Color { r: 1, g: 2, b: 3, a: 4 }) == 5
+    match MotionProperty.PositionX.identity() {
+        .Some(.Scalar { value }) => assert value == 0
+        _ => assert false
+    }
+    match MotionProperty.Color.identity() {
+        .None => ()
+        _ => assert false
+    }
+    assert MotionProperty.ScaleX.accepts(MotionValue.Scalar { value: 100_000 })
+    assert !MotionProperty.ScaleX.accepts(MotionValue.Scalar { value: -1 })
+    assert MotionProperty.Color.accepts(MotionValue.Color { r: 0, g: 0, b: 0, a: 0 })
+}
+
+test "motion: built-in keyframe presets follow source geometry" {
+    let expected = ["fade", "slide-from-left", "slide-from-right", "slide-from-top", "slide-from-bottom", "pop", "wipe", "drop"]
+    let geometry = PresetGeometry { x: 100, y: 50, width: 400, height: 200, canvas_width: 1920, canvas_height: 1080 }
+    for i in 0..8 {
+        assert ANIMATION_PRESETS[i].id() == expected[i]
+        match AnimationPreset.from_id(expected[i]) {
+            .Some(found) => assert found == ANIMATION_PRESETS[i]
+            .None => assert false
+        }
+    }
+    assert AnimationPreset.from_id("nope") is .None
+    let timebase = MotionTimebase { numerator: 30, denominator: 1 }
+    for preset in ANIMATION_PRESETS {
+        for phase in [MotionPhase.In, MotionPhase.Out] {
+            let file = preset.to_file(phase, 15, geometry, timebase)?
+            assert file.motion.tracks.len() >= 1
+        }
+    }
+    let fade_in = AnimationPreset.Fade.tracks(MotionPhase.In, 15, geometry)
+    assert fade_in.len() == 1 && fade_in[0].property == MotionProperty.Opacity
+    assert fade_in[0].keys[0].value == MotionValue.Scalar { value: 0 }
+    assert fade_in[0].keys[1].value == MotionValue.Scalar { value: 255 }
+    assert fade_in[0].keys[0].easing == EasingPreset.Linear.easing()
+    let fade_out = AnimationPreset.Fade.tracks(MotionPhase.Out, 15, geometry)
+    assert fade_out[0].keys[0].value == MotionValue.Scalar { value: 255 }
+    assert fade_out[0].keys[1].value == MotionValue.Scalar { value: 0 }
+
+    let left_in = AnimationPreset.SlideFromLeft.tracks(MotionPhase.In, 15, geometry)
+    assert left_in[0].keys[0].value == MotionValue.Scalar { value: -500 }
+    assert left_in[0].keys[0].easing == EasingPreset.CubicOut.easing()
+    assert left_in[0].keys[1].value == MotionValue.Scalar { value: 0 }
+    let right_in = AnimationPreset.SlideFromRight.tracks(MotionPhase.In, 15, geometry)
+    assert right_in[0].keys[0].value == MotionValue.Scalar { value: 1820 }
+    let top_in = AnimationPreset.SlideFromTop.tracks(MotionPhase.In, 15, geometry)
+    assert top_in[0].keys[0].value == MotionValue.Scalar { value: -250 }
+    let bottom_in = AnimationPreset.SlideFromBottom.tracks(MotionPhase.In, 15, geometry)
+    assert bottom_in[0].keys[0].value == MotionValue.Scalar { value: 1030 }
+
+    let pop_in = AnimationPreset.Pop.tracks(MotionPhase.In, 15, geometry)
+    assert pop_in.len() == 2 && pop_in[0].property == MotionProperty.ScaleX && pop_in[1].property == MotionProperty.ScaleY
+    assert pop_in[0].keys[0].value == MotionValue.Scalar { value: 0 }
+    assert pop_in[0].keys[1].value == MotionValue.Scalar { value: 10_000 }
+    assert pop_in[0].keys[0].easing == EasingPreset.BackOut.easing()
+
+    let wipe_out = AnimationPreset.Wipe.tracks(MotionPhase.Out, 15, geometry)
+    assert wipe_out[0].property == MotionProperty.CropRight
+    assert wipe_out[0].keys[0].value == MotionValue.Scalar { value: 0 }
+    assert wipe_out[0].keys[1].value == MotionValue.Scalar { value: 400 }
+    let drop_in = AnimationPreset.Drop.tracks(MotionPhase.In, 15, geometry)
+    assert drop_in[0].keys[0].value == MotionValue.Scalar { value: -250 }
+    assert drop_in[0].keys[0].easing == EasingPreset.BounceOut.easing()
+    let drop_out = AnimationPreset.Drop.tracks(MotionPhase.Out, 15, geometry)
+    assert drop_out[0].keys[0].value == MotionValue.Scalar { value: 0 }
+    assert drop_out[0].keys[1].value == MotionValue.Scalar { value: 1030 }
+
+    // Zero duration is a cut to the end state (one key at frame 0).
+    let cut = AnimationPreset.SlideFromLeft.tracks(MotionPhase.In, 0, geometry)
+    assert cut[0].keys.len() == 1 && cut[0].keys[0].frame == 0
+    assert cut[0].keys[0].value == MotionValue.Scalar { value: 0 }
+
+    // Applying replaces only the preset's properties and keeps others sorted.
+    let base_tracks: Vec<MotionTrack> = Vec.new()
+    let base_keys: Vec<MotionKeyframe> = Vec.new()
+    base_keys.push(MotionKeyframe { frame: 0, value: MotionValue.Scalar { value: 0 }, easing: MotionEasing.Step })
+    base_keys.push(MotionKeyframe { frame: 10, value: MotionValue.Scalar { value: 10 }, easing: EasingPreset.Linear.easing() })
+    base_tracks.push(MotionTrack { property: MotionProperty.Opacity, keys: base_keys })
+    let base = PhaseMotion { timebase, frames: 10, width: 400, height: 200, tracks: base_tracks }
+    let applied = apply_animation_preset(base, MotionPhase.In, AnimationPreset.SlideFromLeft, 10, geometry)?
+    assert applied.tracks.len() == 2
+    assert applied.tracks[0].property == MotionProperty.PositionX
+    assert applied.tracks[1].property == MotionProperty.Opacity
+    let replaced = apply_animation_preset(applied, MotionPhase.In, AnimationPreset.Fade, 10, geometry)?
+    assert replaced.tracks.len() == 2
+    assert replaced.tracks[1].property == MotionProperty.Opacity
+    let too_long = try {
+        let _ = apply_animation_preset(base, MotionPhase.In, AnimationPreset.Fade, 11, geometry)?
+        false
+    } catch {
+        _ => true
+    }
+    assert too_long
+}
+
+test "motion: fitting retimes keys, scales crop, and reports collisions" {
+    let crop_keys: Vec<MotionKeyframe> = Vec.new()
+    crop_keys.push(MotionKeyframe { frame: 0, value: MotionValue.Scalar { value: 100 }, easing: MotionEasing.Preset { preset: EasingPreset.Linear } })
+    crop_keys.push(MotionKeyframe { frame: 15, value: MotionValue.Scalar { value: 0 }, easing: MotionEasing.Preset { preset: EasingPreset.Linear } })
+    let position_keys: Vec<MotionKeyframe> = Vec.new()
+    position_keys.push(MotionKeyframe { frame: 0, value: MotionValue.Scalar { value: -400 }, easing: MotionEasing.Preset { preset: EasingPreset.CubicOut } })
+    position_keys.push(MotionKeyframe { frame: 15, value: MotionValue.Scalar { value: 0 }, easing: MotionEasing.Preset { preset: EasingPreset.Linear } })
+    let tracks: Vec<MotionTrack> = Vec.new()
+    tracks.push(MotionTrack { property: MotionProperty.PositionX, keys: position_keys })
+    tracks.push(MotionTrack { property: MotionProperty.CropLeft, keys: crop_keys })
+    let motion = AnimationPresetFile {
+        name: "Fit"
+        phase: MotionPhase.In
+        motion: PhaseMotion { timebase: MotionTimebase { numerator: 30, denominator: 1 }, frames: 15, width: 400, height: 100, tracks }
+    }
+    let fitted = fit_motion(motion.motion, 30, 800, 200)?
+    assert fitted.frames == 30 && fitted.width == 800 && fitted.height == 200
+    assert fitted.tracks[0].keys[1].frame == 30
+    match fitted.tracks[0].keys[0].value {
+        .Scalar { value } => assert value == -400
+        _ => assert false
+    }
+    match fitted.tracks[1].keys[0].value {
+        .Scalar { value } => assert value == 200
+        _ => assert false
+    }
+    assert motion_frames_at_timebase(motion.motion, MotionTimebase { numerator: 60, denominator: 1 }) == 30
+    assert motion_frames_at_timebase(motion.motion, MotionTimebase { numerator: 30, denominator: 1 }) == 15
+    assert motion_frames_at_timebase(motion.motion, MotionTimebase { numerator: 0, denominator: 1 }) == 0
+    assert motion_duration_seconds(motion.motion) == 0.5
+
+    // A fit that collides keys reports RetimeCollision-like detail.
+    let coll_keys: Vec<MotionKeyframe> = Vec.new()
+    coll_keys.push(MotionKeyframe { frame: 0, value: MotionValue.Scalar { value: 0 }, easing: MotionEasing.Step })
+    coll_keys.push(MotionKeyframe { frame: 1, value: MotionValue.Scalar { value: 1 }, easing: MotionEasing.Step })
+    let coll = t_single_track_motion(MotionProperty.PositionX, coll_keys, 10)
+    let collision = try {
+        let _ = fit_motion(coll.motion, 2, 100, 100)?
+        false
+    } catch {
+        PresetError.Invalid { message } => message.contains("collides") && message.contains("5")
+        _ => false
+    }
+    assert collision
+}
+
+test "property: linear and polynomial easings stay monotone in Q16" {
+    verify.property(.{ seed: 5150, trials: 100 }) { mut t =>
+        let p1 = t.uint_span(0, EASE_ONE)
+        let p2 = t.uint_span(0, EASE_ONE)
+        let lo = if p1 <= p2 { p1 } else { p2 }
+        let hi = if p1 <= p2 { p2 } else { p1 }
+        let choices = [EasingPreset.Linear, EasingPreset.QuadIn, EasingPreset.QuadOut, EasingPreset.QuadInOut, EasingPreset.CubicIn, EasingPreset.CubicOut, EasingPreset.CubicInOut, EasingPreset.SineIn, EasingPreset.SineOut, EasingPreset.SineInOut]
+        let preset = choices[t.uint_span(0, choices.len() - 1)]
+        let easing = EasingPreset.easing(preset)
+        let a = easing_apply(easing, lo)
+        let b = easing_apply(easing, hi)
+        a >= 0 && b <= 65536 && a <= b
+    }
+}
+
+test "motion: preset file read and write under MemFs enforces size caps" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m")?
+        write_animation_preset_file("/m/swoosh.fmpreset", t_motion_preset())?
+        assert read_animation_preset_file("/m/swoosh.fmpreset")? == t_motion_preset()
+        let large = std.text.repeat(" ", MAX_PRESET_FILE_BYTES + 1)
+        std.sys.Fs.write_atomic("/m/large.fmpreset", std.bytes.of_str(large))?
+        let refused = try {
+            let _ = read_animation_preset_file("/m/large.fmpreset")?
+            false
+        } catch {
+            PresetError.TooLarge { bytes, maximum } => bytes == MAX_PRESET_FILE_BYTES + 1 && maximum == MAX_PRESET_FILE_BYTES
+            _ => false
+        }
+        assert refused
+        let bad = try {
+            let _ = decode_animation_preset_file("{}")?
+            false
+        } catch {
+            _ => true
+        }
+        assert bad
+    }
+}

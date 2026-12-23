@@ -1,0 +1,646 @@
+namespace freemix.io
+
+// Local capture input value types, settings tokens, device inventory, and
+// format negotiation (ported from fm-types::capture).
+
+pub const MAX_CAPTURE_INPUTS: u64 = 16
+pub const MAX_CAPTURE_DEVICES: u64 = 16
+pub const MAX_CAPTURE_DEVICE_FORMATS: u64 = 128
+pub const MAX_CAPTURE_TEXT_BYTES: u64 = 128
+pub const MAX_CAPTURE_KEY_BYTES: u64 = 256
+pub const MAX_CAPTURE_ERROR_BYTES: u64 = 160
+pub const MAX_ALSA_DEVICE_BYTES: u64 = 64
+pub const MIN_CAPTURE_DIMENSION: u64 = 16
+pub const MAX_CAPTURE_DIMENSION: u64 = 8_192
+pub const MAX_CAPTURE_FPS: u64 = 240
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CaptureError {
+    Dimensions
+    Rate
+    FormatToken
+    AlsaDevice
+    Token
+    StableKey
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum CapturePixelFormat {
+    Yuyv
+    Nv12
+    Mjpeg
+}
+
+pub fn CapturePixelFormat.all() -> Vec<CapturePixelFormat> {
+    let out: Vec<CapturePixelFormat> = []
+    out.push(.Yuyv)
+    out.push(.Nv12)
+    out.push(.Mjpeg)
+    out
+}
+
+pub fn CapturePixelFormat.token(p: CapturePixelFormat) -> str {
+    match p {
+        .Yuyv => "yuyv"
+        .Nv12 => "nv12"
+        .Mjpeg => "mjpeg"
+    }
+}
+
+pub fn CapturePixelFormat.from_token(token: str) -> Option<CapturePixelFormat> {
+    match token {
+        "yuyv" => .Some(.Yuyv)
+        "nv12" => .Some(.Nv12)
+        "mjpeg" => .Some(.Mjpeg)
+        _ => .None
+    }
+}
+
+pub fn CapturePixelFormat.fourcc(p: CapturePixelFormat) -> str {
+    match p {
+        .Yuyv => "YUYV"
+        .Nv12 => "NV12"
+        .Mjpeg => "MJPG"
+    }
+}
+
+pub fn CapturePixelFormat.from_fourcc(code: str) -> Option<CapturePixelFormat> {
+    match code {
+        "YUYV" => .Some(.Yuyv)
+        "NV12" => .Some(.Nv12)
+        "MJPG" | "JPEG" => .Some(.Mjpeg)
+        _ => .None
+    }
+}
+
+pub fn CapturePixelFormat.is_compressed(p: CapturePixelFormat) -> bool {
+    p is .Mjpeg
+}
+
+pub fn CapturePixelFormat.label(p: CapturePixelFormat) -> str {
+    match p {
+        .Yuyv => "YUYV"
+        .Nv12 => "NV12"
+        .Mjpeg => "MJPEG"
+    }
+}
+
+pub fn CapturePixelFormat.rank(p: CapturePixelFormat) -> u64 {
+    match p {
+        .Yuyv => 0
+        .Nv12 => 1
+        .Mjpeg => 2
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum CaptureScan {
+    Progressive
+    InterlacedTff
+    InterlacedBff
+}
+
+pub fn CaptureScan.token(s: CaptureScan) -> str {
+    match s {
+        .Progressive => "p"
+        .InterlacedTff => "tff"
+        .InterlacedBff => "bff"
+    }
+}
+
+pub fn CaptureScan.from_token(token: str) -> Option<CaptureScan> {
+    match token {
+        "p" => .Some(.Progressive)
+        "tff" => .Some(.InterlacedTff)
+        "bff" => .Some(.InterlacedBff)
+        _ => .None
+    }
+}
+
+pub fn CaptureScan.is_interlaced(s: CaptureScan) -> bool {
+    !(s is .Progressive)
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ResolutionClass {
+    Sd
+    Hd
+    Uhd
+}
+
+pub fn ResolutionClass.of_height(height: u64) -> ResolutionClass {
+    if height < 720 { .Sd } else if height < 1_440 { .Hd } else { .Uhd }
+}
+
+pub fn ResolutionClass.label(c: ResolutionClass) -> str {
+    match c {
+        .Sd => "SD"
+        .Hd => "HD"
+        .Uhd => "UHD"
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CaptureFormat {
+    pub width: u64
+    pub height: u64
+    pub rate: freemix.types.FrameRate
+    pub pixel_format: CapturePixelFormat
+    pub scan: CaptureScan
+}
+
+pub fn CaptureFormat.validate(f: CaptureFormat) -> () fails { CaptureError } {
+    if f.width < MIN_CAPTURE_DIMENSION || f.width > MAX_CAPTURE_DIMENSION
+        || f.height < MIN_CAPTURE_DIMENSION || f.height > MAX_CAPTURE_DIMENSION
+    {
+        fail CaptureError.Dimensions
+    }
+    if f.rate.den == 0 || f.rate.num == 0 {
+        fail CaptureError.Rate
+    }
+    let limit = MAX_CAPTURE_FPS * f.rate.den
+    if f.rate.num > limit {
+        fail CaptureError.Rate
+    }
+}
+
+pub fn CaptureFormat.token(f: CaptureFormat) -> str {
+    "${f.width}x${f.height}@${f.rate.num}/${f.rate.den}:${f.pixel_format.token()}:${f.scan.token()}"
+}
+
+pub fn CaptureFormat.millihertz(f: CaptureFormat) -> u64 {
+    let den = if f.rate.den == 0 { 1 } else { f.rate.den }
+    f.rate.num * 1_000 / den
+}
+
+pub fn CaptureFormat.class(f: CaptureFormat) -> ResolutionClass {
+    ResolutionClass.of_height(f.height)
+}
+
+pub fn CaptureFormat.label(f: CaptureFormat) -> str {
+    let mh = f.millihertz()
+    if f.scan.is_interlaced() { mh = mh * 2 }
+    let rate = if mh % 1_000 == 0 {
+        "${mh / 1_000}"
+    } else {
+        let hundredths = (mh + 5) / 10
+        let frac = hundredths % 100
+        if frac < 10 {
+            "${hundredths / 100}.0${frac}"
+        } else {
+            "${hundredths / 100}.${frac}"
+        }
+    }
+    let scan_char = if f.scan.is_interlaced() { "i" } else { "p" }
+    "${f.width}x${f.height} ${rate}${scan_char} ${f.pixel_format.label()}"
+}
+
+pub fn CaptureFormat.from_token(token: str) -> CaptureFormat fails { CaptureError } {
+    let parts = token.split(":")
+    if parts.len() != 3 { fail CaptureError.FormatToken }
+    let mode = parts[0]
+    let pixel_text = parts[1]
+    let scan_text = parts[2]
+    let mode_parts = io_split_once(mode, "@")
+    let mode_pair = match mode_parts {
+        .Some(pair) => pair,
+        .None => fail CaptureError.FormatToken,
+    }
+    let size_pair = match io_split_once(mode_pair.before, "x") {
+        .Some(pair) => pair,
+        .None => fail CaptureError.FormatToken,
+    }
+    let rate_pair = match io_split_once(mode_pair.after, "/") {
+        .Some(pair) => pair,
+        .None => fail CaptureError.FormatToken,
+    }
+    let width = match io_parse_u64(size_pair.before) {
+        .Some(v) => v,
+        .None => fail CaptureError.FormatToken,
+    }
+    let height = match io_parse_u64(size_pair.after) {
+        .Some(v) => v,
+        .None => fail CaptureError.FormatToken,
+    }
+    let rate_num = match io_parse_u64(rate_pair.before) {
+        .Some(v) => v,
+        .None => fail CaptureError.FormatToken,
+    }
+    let rate_den = match io_parse_u64(rate_pair.after) {
+        .Some(v) => v,
+        .None => fail CaptureError.FormatToken,
+    }
+    if rate_num == 0 || rate_den == 0 { fail CaptureError.FormatToken }
+    let rate = try { freemix.types.FrameRate.make(rate_num, rate_den)? } catch { _ => fail CaptureError.FormatToken }
+    if rate.num != rate_num || rate.den != rate_den { fail CaptureError.FormatToken }
+    let pixel_format = match CapturePixelFormat.from_token(pixel_text) {
+        .Some(p) => p,
+        .None => fail CaptureError.FormatToken,
+    }
+    let scan = match CaptureScan.from_token(scan_text) {
+        .Some(s) => s,
+        .None => fail CaptureError.FormatToken,
+    }
+    let f = CaptureFormat { width, height, rate, pixel_format, scan }
+    f.validate()?
+    f
+}
+
+@derive(Eq, Show, std.Json)
+pub enum CaptureAudio {
+    None
+    Paired
+    Alsa { device: str }
+}
+
+pub fn capture_audio_none() -> CaptureAudio { .None }
+pub fn capture_audio_paired() -> CaptureAudio { .Paired }
+
+pub fn CaptureAudio.token(a: CaptureAudio) -> str {
+    match a {
+        .None => "none"
+        .Paired => "paired"
+        .Alsa { device } => "alsa:${device}"
+    }
+}
+
+pub fn CaptureAudio.validate(a: CaptureAudio) -> () fails { CaptureError } {
+    match a {
+        .None | .Paired => ()
+        .Alsa { device } => {
+            if device.len() == 0
+                || device.len() > MAX_ALSA_DEVICE_BYTES
+                || !io_ascii_graphic(device)
+            {
+                fail CaptureError.AlsaDevice
+            }
+        }
+    }
+}
+
+pub fn CaptureAudio.from_token(token: str) -> CaptureAudio fails { CaptureError } {
+    let audio = match token {
+        "none" => CaptureAudio.None
+        "paired" => CaptureAudio.Paired
+        _ => {
+            let device = match io_strip_prefix(token, "alsa:") {
+                .Some(d) => d,
+                .None => fail CaptureError.Token,
+            }
+            CaptureAudio.Alsa { device }
+        }
+    }
+    audio.validate()?
+    audio
+}
+
+pub fn capture_audio_default() -> CaptureAudio { .Paired }
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CaptureLossSlate {
+    Hold
+    Black
+}
+
+pub fn CaptureLossSlate.token(s: CaptureLossSlate) -> str {
+    match s {
+        .Hold => "hold"
+        .Black => "black"
+    }
+}
+
+pub fn CaptureLossSlate.from_token(token: str) -> Option<CaptureLossSlate> {
+    match token {
+        "hold" => .Some(.Hold)
+        "black" => .Some(.Black)
+        _ => .None
+    }
+}
+
+pub fn capture_loss_slate_default() -> CaptureLossSlate { .Hold }
+
+@derive(Eq, Show, std.Json)
+pub struct CaptureSettings {
+    pub format: Option<CaptureFormat>
+    pub audio: CaptureAudio
+    pub loss: CaptureLossSlate
+}
+
+pub fn capture_default_settings() -> CaptureSettings {
+    CaptureSettings { format: .None, audio: .Paired, loss: .Hold }
+}
+
+pub fn CaptureSettings.validate(s: CaptureSettings) -> () fails { CaptureError } {
+    match s.format {
+        .Some(f) => f.validate()?,
+        .None => (),
+    }
+    s.audio.validate()?
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CaptureInputConfig {
+    pub stable_key: str
+    pub settings: CaptureSettings
+}
+
+pub fn CaptureInputConfig.new(stable_key: str) -> CaptureInputConfig {
+    CaptureInputConfig { stable_key: stable_key.clone(), settings: capture_default_settings() }
+}
+
+pub fn CaptureInputConfig.validate(c: CaptureInputConfig) -> () fails { CaptureError } {
+    capture_validate_stable_key(c.stable_key)?
+    c.settings.validate()?
+}
+
+pub fn capture_validate_stable_key(key: str) -> () fails { CaptureError } {
+    if key.len() == 0 || key.len() > MAX_CAPTURE_KEY_BYTES || key.trim().len() == 0 {
+        fail CaptureError.StableKey
+    }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b < 32 || b == 127 { fail CaptureError.StableKey }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CaptureSignalState {
+    Idle
+    Starting
+    Live
+    SignalLost
+    Failed
+}
+
+pub fn CaptureSignalState.token(s: CaptureSignalState) -> str {
+    match s {
+        .Idle => "idle"
+        .Starting => "starting"
+        .Live => "live"
+        .SignalLost => "signal_lost"
+        .Failed => "failed"
+    }
+}
+
+pub fn CaptureSignalState.from_token(token: str) -> Option<CaptureSignalState> {
+    match token {
+        "idle" => .Some(.Idle)
+        "starting" => .Some(.Starting)
+        "live" => .Some(.Live)
+        "signal_lost" => .Some(.SignalLost)
+        "failed" => .Some(.Failed)
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CaptureLossReason {
+    Unplugged
+    Stalled
+    NoSignal
+    Error
+}
+
+pub fn CaptureLossReason.token(r: CaptureLossReason) -> str {
+    match r {
+        .Unplugged => "unplugged"
+        .Stalled => "stalled"
+        .NoSignal => "no_signal"
+        .Error => "error"
+    }
+}
+
+pub fn CaptureLossReason.from_token(token: str) -> Option<CaptureLossReason> {
+    match token {
+        "unplugged" => .Some(.Unplugged)
+        "stalled" => .Some(.Stalled)
+        "no_signal" => .Some(.NoSignal)
+        "error" => .Some(.Error)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CaptureStatus {
+    pub state: CaptureSignalState
+    pub reason: Option<CaptureLossReason>
+    pub device: Option<str>
+    pub format: Option<CaptureFormat>
+    pub audio: bool
+    pub frames: u64
+    pub losses: u64
+    pub recoveries: u64
+    pub renegotiations: u64
+    pub last_error: Option<str>
+}
+
+pub fn capture_default_status() -> CaptureStatus {
+    CaptureStatus {
+        state: .Idle,
+        reason: .None,
+        device: .None,
+        format: .None,
+        audio: false,
+        frames: 0,
+        losses: 0,
+        recoveries: 0,
+        renegotiations: 0,
+        last_error: .None,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CaptureDevice {
+    pub stable_key: str
+    pub name: str
+    pub path: str
+    pub driver: str
+    pub bus: str
+    pub audio: Option<str>
+    pub formats: Vec<CaptureFormat>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CaptureInventory {
+    pub backend: Option<str>
+    pub error: Option<str>
+    pub devices: Vec<CaptureDevice>
+}
+
+pub fn capture_bounded_text(text: str, max: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let s = std.text.from_utf8_lossy(out.view_of())
+    let trimmed = s.trim()
+    if trimmed.len() <= max { return trimmed }
+    let end = max
+    while end > 0 && (trimmed.byte(end) & 0xC0) == 0x80 {
+        end -= 1
+    }
+    io_own(trimmed[0..end])
+}
+
+pub fn CaptureInventory.fitted(inv: CaptureInventory) -> CaptureInventory {
+    let error: Option<str> = match inv.error {
+        .Some(e) => {
+            let b = capture_bounded_text(e, MAX_CAPTURE_ERROR_BYTES)
+            if b.len() == 0 { Option.None } else { Option.Some(b) }
+        }
+        .None => Option.None,
+    }
+    let devices: Vec<CaptureDevice> = []
+    for d in inv.devices {
+        if devices.len() >= MAX_CAPTURE_DEVICES { break }
+        let formats: Vec<CaptureFormat> = []
+        for f in d.formats {
+            if formats.len() >= MAX_CAPTURE_DEVICE_FORMATS { break }
+            if (try f.validate()).is_err() { continue }
+            formats.push(f)
+        }
+        devices.push(CaptureDevice {
+            stable_key: capture_bounded_text(d.stable_key, MAX_CAPTURE_KEY_BYTES),
+            name: capture_bounded_text(d.name, MAX_CAPTURE_TEXT_BYTES),
+            path: capture_bounded_text(d.path, MAX_CAPTURE_TEXT_BYTES),
+            driver: capture_bounded_text(d.driver, MAX_CAPTURE_TEXT_BYTES),
+            bus: capture_bounded_text(d.bus, MAX_CAPTURE_TEXT_BYTES),
+            audio: match d.audio {
+                .Some(a) => {
+                    let bound = capture_bounded_text(a, MAX_ALSA_DEVICE_BYTES)
+                    if bound.len() == 0 { .None } else { .Some(bound) }
+                }
+                .None => .None,
+            },
+            formats,
+        })
+    }
+    CaptureInventory {
+        backend: match inv.backend {
+            .Some(b) => { let s = capture_bounded_text(b, MAX_CAPTURE_TEXT_BYTES); if s.len() == 0 { .None } else { .Some(s) } }
+            .None => .None,
+        },
+        error,
+        devices,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CaptureTarget {
+    pub width: u64
+    pub height: u64
+    pub rate: freemix.types.FrameRate
+}
+
+pub fn capture_target(width: u64, height: u64, rate: freemix.types.FrameRate) -> CaptureTarget {
+    CaptureTarget { width, height, rate }
+}
+
+// Picks the device format to open from offered formats: exact request, else
+// nearest scan, size (smallest covering before largest below), rate (at
+// least target before below), pixel preference, then token.
+pub fn capture_negotiate(
+    offered: Vec<CaptureFormat>,
+    requested: Option<CaptureFormat>,
+    program: CaptureTarget,
+) -> Option<CaptureFormat> {
+    match requested {
+        .Some(req) => {
+            if offered.contains(req) { return .Some(req) }
+        }
+        .None => (),
+    }
+    let target = match requested {
+        .Some(f) => CaptureTarget { width: f.width, height: f.height, rate: f.rate },
+        .None => program,
+    }
+    let scan: CaptureScan = match requested {
+        .Some(f) => f.scan,
+        .None => CaptureScan.Progressive,
+    }
+    let pixel: Option<CapturePixelFormat> = match requested {
+        .Some(f) => .Some(f.pixel_format),
+        .None => .None,
+    }
+    let target_area = target.width.saturating_mul(target.height)
+    let target_rate = CaptureFormat {
+        width: target.width,
+        height: target.height,
+        rate: target.rate,
+        pixel_format: .Yuyv,
+        scan,
+    }.millihertz()
+    let best: Option<CaptureFormat> = .None
+    let best_key: Option<NegotiationKey> = .None
+    for f in offered {
+        let key = negotiation_key(f, target, target_area, target_rate, scan, pixel)
+        let better = match best_key {
+            .Some(prev) => negotiation_key_better(key, prev)
+            .None => true,
+        }
+        if better {
+            best = .Some(f)
+            best_key = .Some(key)
+        }
+    }
+    best
+}
+
+@derive(Copy, Eq, Show)
+priv struct NegotiationKey {
+    scan_bad: bool
+    size_group: u64
+    size_diff: u64
+    rate_group: u64
+    rate_diff: u64
+    pixel_rank: u64
+}
+
+priv fn negotiation_key(
+    f: CaptureFormat,
+    target: CaptureTarget,
+    target_area: u64,
+    target_rate: u64,
+    scan: CaptureScan,
+    pixel: Option<CapturePixelFormat>,
+) -> NegotiationKey {
+    let covers = f.width >= target.width && f.height >= target.height
+    let format_area = f.width.saturating_mul(f.height)
+    let size_group: u64 = if covers { 0 } else { 1 }
+    let size_diff: u64 = if covers {
+        let min_area = std.num.min<u64>(target_area, format_area)
+        format_area - min_area
+    } else {
+        target_area.saturating_sub(format_area)
+    }
+    let rate = f.millihertz()
+    let rate_group: u64 = if rate >= target_rate { 0 } else { 1 }
+    let rate_diff: u64 = if rate >= target_rate { rate - target_rate } else { target_rate - rate }
+    let pixel_rank: u64 = match pixel {
+        .Some(p) => { if f.pixel_format == p { 0 } else { 1 + f.pixel_format.rank() } }
+        .None => 1 + f.pixel_format.rank(),
+    }
+    NegotiationKey {
+        scan_bad: f.scan != scan,
+        size_group,
+        size_diff,
+        rate_group,
+        rate_diff,
+        pixel_rank,
+    }
+}
+
+priv fn negotiation_key_better(a: NegotiationKey, b: NegotiationKey) -> bool {
+    if a.scan_bad != b.scan_bad { return !a.scan_bad && b.scan_bad }
+    if a.size_group != b.size_group { return a.size_group < b.size_group }
+    if a.size_diff != b.size_diff { return a.size_diff < b.size_diff }
+    if a.rate_group != b.rate_group { return a.rate_group < b.rate_group }
+    if a.rate_diff != b.rate_diff { return a.rate_diff < b.rate_diff }
+    if a.pixel_rank != b.pixel_rank { return a.pixel_rank < b.pixel_rank }
+    false
+}

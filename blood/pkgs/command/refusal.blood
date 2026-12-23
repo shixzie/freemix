@@ -1,0 +1,715 @@
+namespace freemix.command
+
+/// Largest `BoundsExceeded` field token, in bytes.
+pub const MAX_REFUSAL_FIELD_BYTES: u64 = 64
+
+/// A 128-bit identifier carried as two 64-bit limbs (Blood has no native `u128`).
+/// Ordering matches unsigned 128-bit ordering: high limb first, then low limb.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Draw)
+pub struct WideId {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+pub fn WideId.from_u64(value: u64) -> WideId {
+    WideId { hi: 0, lo: value }
+}
+
+pub fn WideId.zero() -> WideId {
+    WideId { hi: 0, lo: 0 }
+}
+
+pub fn WideId.is_zero(id: WideId) -> bool {
+    id.hi == 0 && id.lo == 0
+}
+
+/// Canonical unsigned decimal of a 128-bit identifier (no leading zero).
+pub fn WideId.to_decimal(id: WideId) -> str {
+    if id.hi == 0 && id.lo == 0 {
+        return "0"
+    }
+    let digits: Vec<u8> = []
+    let hi = id.hi
+    let lo = id.lo
+    while hi != 0 || lo != 0 {
+        let q_hi = hi / 10
+        let rem_hi = hi % 10
+        // (rem_hi * 2^64 + lo) / 10 by restoring division, 64 bits at a time.
+        let q_lo: u64 = 0
+        let rem: u64 = rem_hi
+        for i in 0..64 {
+            let shift = 63 - i
+            let bit = (lo >> shift) & 1
+            rem = rem * 2 + bit
+            q_lo = q_lo << 1
+            if rem >= 10 {
+                rem -= 10
+                q_lo = q_lo | 1
+            }
+        }
+        let d: u8 = rem.to_u8()
+        digits.push(d + '0')
+        hi = q_hi
+        lo = q_lo
+    }
+    let out = ""
+    for i in 0..digits.len() {
+        out.push_byte(digits[digits.len() - 1 - i])
+    }
+    out
+}
+
+/// Parses a nonempty all-digit unsigned decimal into a 128-bit identifier.
+/// Returns `.None` for signs, whitespace, non-digits, or values above 2^128-1.
+pub fn WideId.from_decimal(value: str) -> Option<WideId> {
+    if value.len() == 0 {
+        return .None
+    }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d: u64 = (b - '0').to_u64()
+        let carry_lo = std.u64.mul_hi(lo, 10)
+        let wrapped_lo = std.u64.wrapping_mul(lo, 10)
+        if hi > (std.u64.MAX - carry_lo) / 10 {
+            return .None
+        }
+        let new_hi = hi * 10 + carry_lo
+        let (next_lo, carried) = std.u64.carrying_add(wrapped_lo, d, false)
+        let final_hi = new_hi
+        if carried {
+            if final_hi == std.u64.MAX {
+                return .None
+            }
+            final_hi += 1
+        }
+        hi = final_hi
+        lo = next_lo
+    }
+    .Some(WideId { hi, lo })
+}
+
+/// What an identifier in a refusal names.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Draw)
+pub enum IdKind {
+    Input,
+    Output,
+    Scene,
+    Layer,
+    Category,
+    Grade,
+    Lut,
+    Preset,
+    Title,
+    PlaylistEntry,
+    CueList,
+    Cue,
+    Script,
+    Shortcut,
+}
+
+pub fn IdKind.all() -> Vec<IdKind> {
+    [
+        IdKind.Input,
+        IdKind.Output,
+        IdKind.Scene,
+        IdKind.Layer,
+        IdKind.Category,
+        IdKind.Grade,
+        IdKind.Lut,
+        IdKind.Preset,
+        IdKind.Title,
+        IdKind.PlaylistEntry,
+        IdKind.CueList,
+        IdKind.Cue,
+        IdKind.Script,
+        IdKind.Shortcut,
+    ].to_vec()
+}
+
+/// The kind's English noun.
+pub fn IdKind.noun(kind: IdKind) -> str {
+    match kind {
+        .Input => "input",
+        .Output => "output",
+        .Scene => "scene",
+        .Layer => "layer",
+        .Category => "category",
+        .Grade => "grade",
+        .Lut => "LUT",
+        .Preset => "animation preset",
+        .Title => "title",
+        .PlaylistEntry => "playlist entry",
+        .CueList => "cue list",
+        .Cue => "cue",
+        .Script => "script",
+        .Shortcut => "shortcut",
+    }
+}
+
+/// The kind's stable refusal-token spelling.
+pub fn IdKind.token(kind: IdKind) -> str {
+    match kind {
+        .Input => "input",
+        .Output => "output",
+        .Scene => "scene",
+        .Layer => "layer",
+        .Category => "category",
+        .Grade => "grade",
+        .Lut => "lut",
+        .Preset => "preset",
+        .Title => "title",
+        .PlaylistEntry => "playlist_entry",
+        .CueList => "cue_list",
+        .Cue => "cue",
+        .Script => "script",
+        .Shortcut => "shortcut",
+    }
+}
+
+pub fn IdKind.from_token(token: str) -> Option<IdKind> {
+    for kind in IdKind.all() {
+        if kind.token() == token {
+            return .Some(kind)
+        }
+    }
+    .None
+}
+
+/// What keeps an input from being removed or closed.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Draw)
+pub enum InputUse {
+    Program,
+    Preview,
+    Transition,
+    ManualTransition,
+    Overlay { channel: u8 },
+    OverlayQueue { channel: u8 },
+    Stinger { slot: u8 },
+    SceneLayer { scene: WideId },
+    SceneAudioSource { scene_input: WideId },
+    AliasTarget { alias: WideId },
+    PlaylistEntry { entry: u64 },
+    CueAction { list: u64, cue: u64 },
+    SceneOnAir,
+    ReplaySource,
+    SecondaryMix { mix: u8 },
+}
+
+/// English wording of an input usage, matching the refusal message.
+pub fn InputUse.message(usage: InputUse) -> str {
+    match usage {
+        .Program => "on Program",
+        .Preview => "on Preview",
+        .Transition => "in a transition in flight",
+        .ManualTransition => "in the active manual transition",
+        .Overlay { channel } => "the source of overlay $channel",
+        .OverlayQueue { channel } => "queued on overlay $channel",
+        .Stinger { slot } => "the media of Stinger $slot",
+        .SceneLayer { scene } => "a layer source of scene ${scene.to_decimal()}",
+        .SceneAudioSource { scene_input } => "the audio source of Scene input ${scene_input.to_decimal()}",
+        .AliasTarget { alias } => "the target of alias input ${alias.to_decimal()}",
+        .PlaylistEntry { entry } => "played by playlist entry $entry",
+        .CueAction { list, cue } => "named by cue $cue of cue list $list",
+        .SceneOnAir => "shown by a scene on air",
+        .ReplaySource => "recorded for replay",
+        .SecondaryMix { mix } => "a Program or Preview source of mix $mix",
+    }
+}
+
+/// Stable token tail of an input usage.
+pub fn InputUse.token(usage: InputUse) -> str {
+    match usage {
+        .Program => "program"
+        .Preview => "preview"
+        .Transition => "transition"
+        .ManualTransition => "manual_transition"
+        .SceneOnAir => "scene_on_air"
+        .ReplaySource => "replay_source"
+        .SecondaryMix { mix } => "secondary_mix:$mix"
+        .Overlay { channel } => "overlay:$channel"
+        .OverlayQueue { channel } => "overlay_queue:$channel"
+        .Stinger { slot } => "stinger:$slot"
+        .SceneLayer { scene } => "scene_layer:${scene.to_decimal()}"
+        .SceneAudioSource { scene_input } => "scene_audio_source:${scene_input.to_decimal()}"
+        .AliasTarget { alias } => "alias_target:${alias.to_decimal()}"
+        .PlaylistEntry { entry } => "playlist_entry:$entry"
+        .CueAction { list, cue } => "cue_action:$list:$cue"
+    }
+}
+
+/// Why a script run stopped (RC-011).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Draw)
+pub enum ScriptFailureKind {
+    Syntax,
+    Runtime,
+    InstructionBudget,
+    ActionBudget,
+    VariableBudget,
+    StringBudget,
+    Refused,
+    WaitBudget,
+    WaitFramesBudget,
+}
+
+pub fn ScriptFailureKind.all() -> Vec<ScriptFailureKind> {
+    [
+        ScriptFailureKind.Syntax,
+        ScriptFailureKind.Runtime,
+        ScriptFailureKind.InstructionBudget,
+        ScriptFailureKind.ActionBudget,
+        ScriptFailureKind.VariableBudget,
+        ScriptFailureKind.StringBudget,
+        ScriptFailureKind.Refused,
+        ScriptFailureKind.WaitBudget,
+        ScriptFailureKind.WaitFramesBudget,
+    ].to_vec()
+}
+
+/// The stable wire token.
+pub fn ScriptFailureKind.token(kind: ScriptFailureKind) -> str {
+    match kind {
+        .Syntax => "syntax",
+        .Runtime => "runtime",
+        .InstructionBudget => "instructions",
+        .ActionBudget => "actions",
+        .VariableBudget => "variables",
+        .StringBudget => "string_bytes",
+        .Refused => "refused",
+        .WaitBudget => "waits",
+        .WaitFramesBudget => "wait_frames",
+    }
+}
+
+pub fn ScriptFailureKind.from_token(token: str) -> Option<ScriptFailureKind> {
+    for kind in ScriptFailureKind.all() {
+        if kind.token() == token {
+            return .Some(kind)
+        }
+    }
+    .None
+}
+
+/// Whether a budget ran out.
+pub fn ScriptFailureKind.is_budget(kind: ScriptFailureKind) -> bool {
+    match kind {
+        .InstructionBudget | .ActionBudget | .VariableBudget | .StringBudget | .WaitBudget | .WaitFramesBudget => true,
+        _ => false,
+    }
+}
+
+/// English wording of a script failure kind.
+pub fn ScriptFailureKind.message(kind: ScriptFailureKind) -> str {
+    match kind {
+        .Syntax => "syntax error",
+        .Runtime => "runtime error",
+        .InstructionBudget => "instruction budget exceeded",
+        .ActionBudget => "action budget exceeded",
+        .VariableBudget => "variable budget exceeded",
+        .StringBudget => "string budget exceeded",
+        .Refused => "action refused",
+        .WaitBudget => "wait budget exceeded",
+        .WaitFramesBudget => "wait frame budget exceeded",
+    }
+}
+
+/// Why a command was refused, with typed parameters.
+@derive(Eq, Hash, Show, std.Json, std.Draw)
+pub enum RefusalReason {
+    PermissionDenied,
+    DeadlineExceeded,
+    RevisionConflict { current: u64 },
+    UnknownId { kind: IdKind, id: WideId },
+    DuplicateId { kind: IdKind, id: WideId },
+    DuplicateName,
+    InvalidName { max_bytes: u32 },
+    ProjectLocked,
+    InputLocked { input: WideId },
+    InputInUse { input: WideId, usage: InputUse },
+    DisplayInUse { slot: u8 },
+    BoundsExceeded { field: str, max: u64 },
+    NothingToUndo,
+    NothingToRedo,
+    HistoryConflict,
+    HistoryDrift,
+    StingerRealizing { slot: u8 },
+    PlaylistTakeScheduled { frame: u64 },
+    CueScheduled { frame: u64 },
+    NoCueOnStandby,
+    CueRunning { cue: u64 },
+    ScriptFailed { failure: ScriptFailureKind, line: u32, column: u32 },
+    ScriptRunning { script: u64 },
+    NotDurable,
+    RateLimited,
+    RuntimeUnsupported,
+}
+
+/// Whether a `BoundsExceeded` field token is well formed: `[a-z0-9_]`, 1..=64 bytes.
+pub fn RefusalReason.field_is_valid(field: str) -> bool {
+    if field.len() == 0 || field.len() > MAX_REFUSAL_FIELD_BYTES {
+        return false
+    }
+    for i in 0..field.len() {
+        let b = field.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+/// A `BoundsExceeded` refinement: a field token that `field_is_valid` accepts.
+pub type RefusalField = str where RefusalReason.field_is_valid(self)
+
+/// Creates a `BoundsExceeded` refusal; traps if `field` is not a valid field token.
+pub fn RefusalReason.bounds(field: str, max: u64) -> RefusalReason requires RefusalReason.field_is_valid(field) {
+    RefusalReason.BoundsExceeded { field: field.clone(), max }
+}
+
+/// The reason a rejection code alone implies for a receipt restored without its reason.
+pub fn RefusalReason.implied_by(code: RejectionCode, current_revision: u64) -> Option<RefusalReason> {
+    match code {
+        .PermissionDenied => .Some(RefusalReason.PermissionDenied)
+        .DeadlineExceeded => .Some(RefusalReason.DeadlineExceeded)
+        .RevisionConflict => .Some(RefusalReason.RevisionConflict { current: current_revision })
+        _ => .None
+    }
+}
+
+/// The stable kind token, the first token of the wire `reason`.
+pub fn RefusalReason.kind(reason: RefusalReason) -> str {
+    match reason {
+        .PermissionDenied => "permission_denied"
+        .DeadlineExceeded => "deadline_exceeded"
+        .RevisionConflict { .. } => "revision_conflict"
+        .UnknownId { .. } => "unknown_id"
+        .DuplicateId { .. } => "duplicate_id"
+        .DuplicateName => "duplicate_name"
+        .InvalidName { .. } => "invalid_name"
+        .ProjectLocked => "project_locked"
+        .InputLocked { .. } => "input_locked"
+        .InputInUse { .. } => "input_in_use"
+        .DisplayInUse { .. } => "display_in_use"
+        .BoundsExceeded { .. } => "bounds_exceeded"
+        .NothingToUndo => "nothing_to_undo"
+        .NothingToRedo => "nothing_to_redo"
+        .HistoryConflict => "history_conflict"
+        .HistoryDrift => "history_drift"
+        .StingerRealizing { .. } => "stinger_realizing"
+        .PlaylistTakeScheduled { .. } => "playlist_take_scheduled"
+        .CueScheduled { .. } => "cue_scheduled"
+        .NoCueOnStandby => "no_cue_on_standby"
+        .CueRunning { .. } => "cue_running"
+        .ScriptFailed { .. } => "script_failed"
+        .ScriptRunning { .. } => "script_running"
+        .NotDurable => "not_durable"
+        .RateLimited => "rate_limited"
+        .RuntimeUnsupported => "runtime_unsupported"
+    }
+}
+
+/// The English fallback wording of a refusal reason.
+pub fn RefusalReason.message(reason: RefusalReason) -> str {
+    match reason {
+        .PermissionDenied => "permission denied"
+        .DeadlineExceeded => "the command deadline passed"
+        .RevisionConflict { current } => "the project is at revision $current"
+        .UnknownId { kind, id } => "${kind.noun()} ${id.to_decimal()} does not exist"
+        .DuplicateId { kind, id } => "${kind.noun()} ${id.to_decimal()} already exists"
+        .DuplicateName => "the name is already in use"
+        .InvalidName { max_bytes } => "the name must not be blank or exceed $max_bytes bytes"
+        .ProjectLocked => "the project padlock is engaged"
+        .InputLocked { input } => "input ${input.to_decimal()}'s padlock is engaged"
+        .InputInUse { input, usage } => "input ${input.to_decimal()} is ${usage.message()}"
+        .DisplayInUse { slot } => "the display is already used by display output $slot"
+        .BoundsExceeded { field, max } => "$field exceeds its limit of $max"
+        .NothingToUndo => "there is nothing to undo"
+        .NothingToRedo => "there is nothing to redo"
+        .HistoryConflict => "another edit is next in the history"
+        .HistoryDrift => "the edited state changed since"
+        .StingerRealizing { slot } => "Stinger slot $slot has not finished realizing"
+        .PlaylistTakeScheduled { frame } => "a playlist take is scheduled for frame $frame"
+        .CueScheduled { frame } => "cue actions are scheduled for frame $frame"
+        .NoCueOnStandby => "no cue is on standby"
+        .CueRunning { cue } => "cue $cue is still running"
+        .ScriptFailed { failure, line, column } => "the script stopped with a ${failure.message()} at line $line, column $column"
+        .ScriptRunning { script } => "script $script is running"
+        .NotDurable => "the command could not be made durable"
+        .RateLimited => "the session is rate limited"
+        .RuntimeUnsupported => "the running media runtime cannot do this"
+    }
+}
+
+/// The reason's stable token, or `.None` when a reason cannot be tokenized
+/// (zero slot/channel/script/position or malformed bounds field).
+pub fn RefusalReason.token(reason: RefusalReason) -> Option<str> {
+    match reason {
+        .PermissionDenied
+        | .DeadlineExceeded
+        | .DuplicateName
+        | .ProjectLocked
+        | .NothingToUndo
+        | .NothingToRedo
+        | .HistoryConflict
+        | .HistoryDrift
+        | .NotDurable
+        | .RateLimited
+        | .RuntimeUnsupported
+        | .NoCueOnStandby => .Some(reason.kind()),
+        .RevisionConflict { current } => .Some("revision_conflict:$current"),
+        .UnknownId { kind, id } => .Some("unknown_id:${kind.token()}:${id.to_decimal()}"),
+        .DuplicateId { kind, id } => .Some("duplicate_id:${kind.token()}:${id.to_decimal()}"),
+        .InvalidName { max_bytes } => .Some("invalid_name:$max_bytes"),
+        .InputLocked { input } => .Some("input_locked:${input.to_decimal()}"),
+        .InputInUse { input, usage } => {
+            match usage {
+                .Overlay { channel } => if channel == 0 { return .None },
+                .OverlayQueue { channel } => if channel == 0 { return .None },
+                .Stinger { slot } => if slot == 0 { return .None },
+                _ => ()
+            }
+            .Some("input_in_use:${input.to_decimal()}:${usage.token()}")
+        }
+        .DisplayInUse { slot } => if slot == 0 { .None } else { .Some("display_in_use:$slot") },
+        .BoundsExceeded { field, max } => {
+            if !RefusalReason.field_is_valid(field) {
+                return .None
+            }
+            .Some("bounds_exceeded:$field:$max")
+        }
+        .StingerRealizing { slot } => if slot == 0 { .None } else { .Some("stinger_realizing:$slot") },
+        .PlaylistTakeScheduled { frame } => .Some("playlist_take_scheduled:$frame"),
+        .CueScheduled { frame } => .Some("cue_scheduled:$frame"),
+        .CueRunning { cue } => .Some("cue_running:$cue"),
+        .ScriptRunning { script } => if script == 0 { .None } else { .Some("script_running:$script") },
+        .ScriptFailed { failure, line, column } => {
+            if line == 0 || column == 0 {
+                return .None
+            }
+            .Some("script_failed:${failure.token()}:$line:$column")
+        }
+    }
+}
+
+/// Parses a canonical unsigned decimal: digits only, no leading zero.
+priv fn parse_canonical_u64(value: str) -> Option<u64> {
+    if value.len() == 0 {
+        return .None
+    }
+    if value.len() > 1 && value.byte(0) == '0' {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d: u64 = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_canonical_u32(value: str) -> Option<u32> {
+    let n = parse_canonical_u64(value)?
+    if n > std.u32.MAX.to_u64() {
+        return .None
+    }
+    .Some(n.to_u32())
+}
+
+priv fn parse_nonzero_u8(value: str) -> Option<u8> {
+    let n = parse_canonical_u64(value)?
+    if n == 0 || n > std.u8.MAX.to_u64() {
+        return .None
+    }
+    .Some(n.to_u8())
+}
+
+priv fn parse_canonical_wide(value: str) -> Option<WideId> {
+    if value.len() == 0 {
+        return .None
+    }
+    if value.len() > 1 && value.byte(0) == '0' {
+        return .None
+    }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    WideId.from_decimal(value)
+}
+
+/// Parses the token tail of an `InputInUse` refusal.
+priv fn parse_usage(parts: [str]) -> Option<InputUse> {
+    if parts.len() == 1 {
+        return match parts[0] {
+            "program" => .Some(InputUse.Program),
+            "preview" => .Some(InputUse.Preview),
+            "transition" => .Some(InputUse.Transition),
+            "manual_transition" => .Some(InputUse.ManualTransition),
+            "scene_on_air" => .Some(InputUse.SceneOnAir),
+            "replay_source" => .Some(InputUse.ReplaySource),
+            _ => .None,
+        }
+    }
+    if parts.len() == 2 {
+        let tag = parts[0]
+        let rest = parts[1]
+        if tag == "secondary_mix" {
+            let mix = parse_nonzero_u8(rest)?
+            return .Some(InputUse.SecondaryMix { mix })
+        }
+        if tag == "overlay" {
+            let channel = parse_nonzero_u8(rest)?
+            return .Some(InputUse.Overlay { channel })
+        }
+        if tag == "overlay_queue" {
+            let channel = parse_nonzero_u8(rest)?
+            return .Some(InputUse.OverlayQueue { channel })
+        }
+        if tag == "stinger" {
+            let slot = parse_nonzero_u8(rest)?
+            return .Some(InputUse.Stinger { slot })
+        }
+        if tag == "scene_layer" {
+            let scene = parse_canonical_wide(rest)?
+            return .Some(InputUse.SceneLayer { scene })
+        }
+        if tag == "scene_audio_source" {
+            let scene_input = parse_canonical_wide(rest)?
+            return .Some(InputUse.SceneAudioSource { scene_input })
+        }
+        if tag == "alias_target" {
+            let alias = parse_canonical_wide(rest)?
+            return .Some(InputUse.AliasTarget { alias })
+        }
+        if tag == "playlist_entry" {
+            let entry = parse_canonical_u64(rest)?
+            return .Some(InputUse.PlaylistEntry { entry })
+        }
+        return .None
+    }
+    if parts.len() == 3 && parts[0] == "cue_action" {
+        let list = parse_canonical_u64(parts[1])?
+        let cue = parse_canonical_u64(parts[2])?
+        return .Some(InputUse.CueAction { list, cue })
+    }
+    .None
+}
+
+/// The reason a token names, the exact inverse of `token`: `.None` for an
+/// unknown kind or a missing, extra, or non-canonical parameter.
+pub fn RefusalReason.from_token(value: str) -> Option<RefusalReason> {
+    let parts = value.split(":")
+    if parts.len() == 0 || parts.len() > 5 {
+        return .None
+    }
+    if parts.len() == 1 {
+        return match parts[0] {
+            "permission_denied" => .Some(RefusalReason.PermissionDenied),
+            "deadline_exceeded" => .Some(RefusalReason.DeadlineExceeded),
+            "duplicate_name" => .Some(RefusalReason.DuplicateName),
+            "project_locked" => .Some(RefusalReason.ProjectLocked),
+            "nothing_to_undo" => .Some(RefusalReason.NothingToUndo),
+            "nothing_to_redo" => .Some(RefusalReason.NothingToRedo),
+            "history_conflict" => .Some(RefusalReason.HistoryConflict),
+            "history_drift" => .Some(RefusalReason.HistoryDrift),
+            "not_durable" => .Some(RefusalReason.NotDurable),
+            "rate_limited" => .Some(RefusalReason.RateLimited),
+            "runtime_unsupported" => .Some(RefusalReason.RuntimeUnsupported),
+            "no_cue_on_standby" => .Some(RefusalReason.NoCueOnStandby),
+            _ => .None,
+        }
+    }
+    let tag = parts[0]
+    if tag == "input_in_use" {
+        if parts.len() < 3 {
+            return .None
+        }
+        let input = parse_canonical_wide(parts[1])?
+        let usage = parse_usage(parts.view_of()[2..])?
+        return .Some(RefusalReason.InputInUse { input, usage })
+    }
+    if parts.len() == 2 {
+        if tag == "revision_conflict" {
+            let current = parse_canonical_u64(parts[1])?
+            return .Some(RefusalReason.RevisionConflict { current })
+        }
+        if tag == "invalid_name" {
+            let max_bytes = parse_canonical_u32(parts[1])?
+            return .Some(RefusalReason.InvalidName { max_bytes })
+        }
+        if tag == "input_locked" {
+            let input = parse_canonical_wide(parts[1])?
+            return .Some(RefusalReason.InputLocked { input })
+        }
+        if tag == "display_in_use" {
+            let slot = parse_nonzero_u8(parts[1])?
+            return .Some(RefusalReason.DisplayInUse { slot })
+        }
+        if tag == "stinger_realizing" {
+            let slot = parse_nonzero_u8(parts[1])?
+            return .Some(RefusalReason.StingerRealizing { slot })
+        }
+        if tag == "playlist_take_scheduled" {
+            let frame = parse_canonical_u64(parts[1])?
+            return .Some(RefusalReason.PlaylistTakeScheduled { frame })
+        }
+        if tag == "cue_scheduled" {
+            let frame = parse_canonical_u64(parts[1])?
+            return .Some(RefusalReason.CueScheduled { frame })
+        }
+        if tag == "cue_running" {
+            let cue = parse_canonical_u64(parts[1])?
+            return .Some(RefusalReason.CueRunning { cue })
+        }
+        if tag == "script_running" {
+            let script = parse_canonical_u64(parts[1])?
+            if script == 0 {
+                return .None
+            }
+            return .Some(RefusalReason.ScriptRunning { script })
+        }
+        return .None
+    }
+    if parts.len() == 3 {
+        if tag == "unknown_id" || tag == "duplicate_id" {
+            let kind = IdKind.from_token(parts[1])?
+            let id = parse_canonical_wide(parts[2])?
+            if tag == "unknown_id" {
+                return .Some(RefusalReason.UnknownId { kind, id })
+            }
+            return .Some(RefusalReason.DuplicateId { kind, id })
+        }
+        if tag == "bounds_exceeded" {
+            let field = parts[1]
+            if !RefusalReason.field_is_valid(field) {
+                return .None
+            }
+            let max = parse_canonical_u64(parts[2])?
+            return .Some(RefusalReason.BoundsExceeded { field: field.clone(), max })
+        }
+        return .None
+    }
+    if parts.len() == 4 && tag == "script_failed" {
+        let failure = ScriptFailureKind.from_token(parts[1])?
+        let line = parse_canonical_u32(parts[2])?
+        let column = parse_canonical_u32(parts[3])?
+        if line == 0 || column == 0 {
+            return .None
+        }
+        return .Some(RefusalReason.ScriptFailed { failure, line, column })
+    }
+    .None
+}

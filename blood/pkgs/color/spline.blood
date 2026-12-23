@@ -1,0 +1,281 @@
+/// Interpolating splines used by grade curves: Fritsch-Carlson monotone cubic
+/// Hermite and periodic Catmull-Rom, ported from `fm-grade/src/spline.rs`.
+namespace freemix.color
+
+/// Fritsch-Carlson monotone cubic Hermite interpolation.
+@derive(Eq)
+pub struct MonotoneCubic {
+    priv xs: Vec<f32>
+    priv ys: Vec<f32>
+    priv tangents: Vec<f32>
+}
+
+/// Periodic Catmull-Rom interpolation for cyclic hue curves.
+@derive(Eq)
+pub struct PeriodicCatmullRom {
+    priv period: f32
+    priv positions: Vec<f32>
+    priv values: Vec<f32>
+    priv tangents: Vec<f32>
+}
+
+@inline
+priv fn spline_hermite_basis(
+    t: f32,
+    width: f32,
+    start_value: f32,
+    end_value: f32,
+    start_tangent: f32,
+    end_tangent: f32,
+) -> f32 {
+    let t2 = t * t
+    let t3 = t2 * t
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+    let h10 = t3 - 2.0 * t2 + t
+    let h01 = -2.0 * t3 + 3.0 * t2
+    let h11 = t3 - t2
+    h00 * start_value + h10 * width * start_tangent + h01 * end_value + h11 * width * end_tangent
+}
+
+@inline
+priv fn spline_hermite(
+    x: f32,
+    start: f32,
+    end: f32,
+    start_value: f32,
+    end_value: f32,
+    start_tangent: f32,
+    end_tangent: f32,
+) -> f32 {
+    let width = end - start
+    let t = (x - start) / width
+    let value = spline_hermite_basis(t, width, start_value, end_value, start_tangent, end_tangent)
+    let lo = std.f32.min(start_value, end_value)
+    let hi = std.f32.max(start_value, end_value)
+    std.f32.clamp(value, lo, hi)
+}
+
+/// Compile knots into a monotone cubic. Returns `None` for no knots,
+/// non-finite values, non-increasing `x`, or overflowing slopes.
+pub fn MonotoneCubic.new(knots: [(f32, f32)]) -> Option<MonotoneCubic> {
+    let n = knots.len()
+    if n == 0 { return Option.None }
+    let xs: Vec<f32> = Vec.with_capacity(n)
+    let ys: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let k = knots[i]
+        if !std.f32.is_finite(k.0) || !std.f32.is_finite(k.1) { return Option.None }
+        if i > 0 && !(k.0 > xs[i - 1]) { return Option.None }
+        xs.push(k.0)
+        ys.push(k.1)
+        i += 1
+    }
+    let tangents: Vec<f32> = Vec.with_capacity(n)
+    let j: u64 = 0
+    while j < n { tangents.push(0.0); j += 1 }
+    if n == 1 { return Option.Some(MonotoneCubic { xs, ys, tangents }) }
+    let m = n - 1
+    let secants: Vec<f32> = Vec.with_capacity(m)
+    let s: u64 = 0
+    while s < m {
+        let slope = (ys[s + 1] - ys[s]) / (xs[s + 1] - xs[s])
+        if !std.f32.is_finite(slope) { return Option.None }
+        secants.push(slope)
+        s += 1
+    }
+    tangents[0] = secants[0]
+    tangents[n - 1] = secants[m - 1]
+    let k: u64 = 1
+    while k < m {
+        let a = secants[k - 1]
+        let b = secants[k]
+        tangents[k] = if a * b > 0.0 {
+            ((a.to_f64() + b.to_f64()) * 0.5).to_f32()
+        } else {
+            0.0
+        }
+        k += 1
+    }
+    let seg: u64 = 0
+    while seg < m {
+        let secant = secants[seg]
+        if secant == 0.0 {
+            tangents[seg] = 0.0
+            tangents[seg + 1] = 0.0
+            seg += 1
+            continue
+        }
+        let alpha = tangents[seg] / secant
+        let beta = tangents[seg + 1] / secant
+        let magnitude = alpha * alpha + beta * beta
+        if magnitude > 9.0 {
+            let tau = 3.0 / std.f32.sqrt(magnitude)
+            tangents[seg] = tau * alpha * secant
+            tangents[seg + 1] = tau * beta * secant
+        }
+        seg += 1
+    }
+    let q: u64 = 0
+    while q < n {
+        if !std.f32.is_finite(tangents[q]) { return Option.None }
+        q += 1
+    }
+    Option.Some(MonotoneCubic { xs, ys, tangents })
+}
+
+/// Evaluate the curve; NaN input evaluates as the first knot.
+@budget(max_heap_allocs: 0)
+pub fn MonotoneCubic.evaluate(curve: MonotoneCubic, x: f32) -> f32 {
+    let xs = curve.xs
+    let ys = curve.ys
+    let tangents = curve.tangents
+    let n = xs.len()
+    if n == 0 { return 0.0 }
+    if n == 1 || std.f32.is_nan(x) || x <= xs[0] { return ys[0] }
+    if x >= xs[n - 1] { return ys[n - 1] }
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if xs[mid] <= x { lo = mid } else { hi = mid }
+    }
+    spline_hermite(
+        x,
+        xs[lo],
+        xs[lo + 1],
+        ys[lo],
+        ys[lo + 1],
+        tangents[lo],
+        tangents[lo + 1],
+    )
+}
+
+/// Compile periodic knots into a Catmull-Rom curve. Positions must lie in
+/// `[0, period)` with strictly increasing order.
+pub fn PeriodicCatmullRom.new(knots: [(f32, f32)], period: f32) -> Option<PeriodicCatmullRom> {
+    let n = knots.len()
+    if n == 0 || !std.f32.is_finite(period) || !(period > 0.0) { return Option.None }
+    let positions: Vec<f32> = Vec.with_capacity(n)
+    let values: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let k = knots[i]
+        if !std.f32.is_finite(k.0) || !std.f32.is_finite(k.1) { return Option.None }
+        if k.0 < 0.0 || k.0 >= period { return Option.None }
+        if i > 0 && !(k.0 > positions[i - 1]) { return Option.None }
+        positions.push(k.0)
+        values.push(k.1)
+        i += 1
+    }
+    if !std.f32.is_finite(knots[0].0 + period) { return Option.None }
+    let tangents: Vec<f32> = Vec.with_capacity(n)
+    let j: u64 = 0
+    while j < n {
+        if n == 1 {
+            tangents.push(0.0)
+        } else {
+            let prev_pos = if j == 0 { positions[n - 1] - period } else { positions[j - 1] }
+            let prev_val = if j == 0 { values[n - 1] } else { values[j - 1] }
+            let next_pos = if j == n - 1 { positions[0] + period } else { positions[j + 1] }
+            let next_val = if j == n - 1 { values[0] } else { values[j + 1] }
+            let tangent = (next_val - prev_val) / (next_pos - prev_pos)
+            if !std.f32.is_finite(tangent) { return Option.None }
+            tangents.push(tangent)
+        }
+        j += 1
+    }
+    Option.Some(PeriodicCatmullRom { period, positions, values, tangents })
+}
+
+/// Evaluate a periodic curve at `x`, wrapping into its period.
+@budget(max_heap_allocs: 0)
+pub fn PeriodicCatmullRom.evaluate(curve: PeriodicCatmullRom, x: f32) -> f32 {
+    let positions = curve.positions
+    let values = curve.values
+    let tangents = curve.tangents
+    let n = positions.len()
+    if n == 0 { return 0.0 }
+    let first = positions[0]
+    let offset = x - first
+    if n == 1 || !std.f32.is_finite(offset) { return values[0] }
+    let wrapped = first + std.f32.rem_euclid(offset, curve.period)
+    if wrapped >= first + curve.period { wrapped = first }
+    let lo: u64 = 0
+    let hi: u64 = n - 1
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if positions[mid] <= wrapped { lo = mid } else { hi = mid }
+    }
+    let k = if positions[lo] <= wrapped { lo } else { 0 }
+    let (end_position, end_value) = if k == n - 1 {
+        (first + curve.period, values[0])
+    } else {
+        (positions[k + 1], values[k + 1])
+    }
+    let end_tangent = tangents[(k + 1) % n]
+    let width = end_position - positions[k]
+    let t = (wrapped - positions[k]) / width
+    spline_hermite_basis(
+        t,
+        width,
+        values[k],
+        end_value,
+        tangents[k],
+        end_tangent,
+    )
+}
+
+/// sRGB EOTF (encoded to linear).
+@inline @budget(max_heap_allocs: 0)
+pub fn srgb_eotf(encoded: f32) -> f32 {
+    if encoded <= 0.040_45 { encoded / 12.92 } else { std.f32.pow((encoded + 0.055) / 1.055, 2.4) }
+}
+
+/// sRGB inverse EOTF (linear to encoded); negative light encodes as zero and
+/// light above one extends the power law.
+@inline @budget(max_heap_allocs: 0)
+pub fn srgb_oetf(linear: f32) -> f32 {
+    if linear <= 0.0 {
+        0.0
+    } else if linear <= 0.003_130_8 {
+        12.92 * linear
+    } else {
+        1.055 * std.f32.pow(linear, 1.0 / 2.4) - 0.055
+    }
+}
+
+/// BT.709 luma weights.
+pub const LUMA_R: f32 = 0.2126
+pub const LUMA_G: f32 = 0.7152
+pub const LUMA_B: f32 = 0.0722
+
+/// BT.709 luma of a linear or gamma RGB triplet.
+@inline @budget(max_heap_allocs: 0)
+pub fn grade_luma(rgb: color.Rgb) -> f32 {
+    LUMA_R * rgb.r + LUMA_G * rgb.g + LUMA_B * rgb.b
+}
+
+/// Stage 1 normalization.
+@inline @budget(max_heap_allocs: 0)
+pub fn normalize_code(code: u8) -> f32 {
+    code.to_f32() / 255.0
+}
+
+@inline @budget(max_heap_allocs: 0)
+pub fn clamp01_rgb(rgb: color.Rgb) -> color.Rgb {
+    color.Rgb.new(
+        std.f32.clamp(rgb.r, 0.0, 1.0),
+        std.f32.clamp(rgb.g, 0.0, 1.0),
+        std.f32.clamp(rgb.b, 0.0, 1.0),
+    )
+}
+
+/// Stage 9 quantization: clamp to `[0, 1]`, round `v * 255` away from zero.
+@inline @budget(max_heap_allocs: 0)
+pub fn quantize_channel(value: f32) -> u8 {
+    let clamped = std.f32.clamp(value, 0.0, 1.0)
+    if std.f32.is_nan(clamped) { return 0u8 }
+    let scaled = (clamped * 255.0 + 0.5).to_i64()
+    if scaled >= 255 { 255u8 } else { if scaled <= 0 { 0u8 } else { scaled.to_u8() } }
+}

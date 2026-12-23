@@ -1,0 +1,376 @@
+namespace freemix.titles
+
+@derive(Eq, Show, std.Json)
+pub enum ValidationError {
+    ZeroCanvas
+    CanvasTooLarge { width: u32, height: u32 }
+    EmptyTemplateName
+    TooManyFields { count: u64 }
+    TooManyElements { count: u64 }
+    EmptyFieldName(FieldId)
+    DuplicateFieldId(FieldId)
+    EmptyImageAsset(FieldId)
+    TextTooLong { field: FieldId, chars: u64 }
+    RunsTextTooLong { element: ElementId, chars: u64 }
+    ContentTooLarge { bytes: u64 }
+    EmptyElementName(ElementId)
+    DuplicateElementId(ElementId)
+    ZeroElementBounds(ElementId)
+    GeometryOutOfRange { element: ElementId }
+    EmptyFontFamily(ElementId)
+    ZeroFontSize(ElementId)
+    FontSizeTooLarge { element: ElementId, size_px: u32 }
+    LetterSpacingOutOfRange { element: ElementId, spacing_px: i32 }
+    LineHeightOutOfRange { element: ElementId, line_height_px: u32 }
+    InvalidCharWidthFactor(ElementId)
+    AutoFitMinimum { element: ElementId, min_size_px: u32, maximum: u32 }
+    TextOutlineWidth { element: ElementId, width_px: u32 }
+    TextShadowOffset { element: ElementId, offset_x_px: i32, offset_y_px: i32 }
+    MissingTextSource(ElementId)
+    TooManyRuns { element: ElementId, count: u64 }
+    EmptyRunFontFamily { element: ElementId, index: u64 }
+    RunFontSizeOutOfRange { element: ElementId, index: u64 }
+    RunLetterSpacingOutOfRange { element: ElementId, index: u64 }
+    RunLineHeightOutOfRange { element: ElementId, index: u64 }
+    UnknownField { element: ElementId, field: FieldId }
+    IncompatibleField { element: ElementId, field: FieldId, actual: FieldType, required: str }
+    ShapeStrokeTooWide { element: ElementId, width_px: u32 }
+    CornerRadiusTooLarge { element: ElementId, radius_px: u32 }
+    InvalidClock { element: ElementId, reason: str }
+    InvalidTickerSpeed { element: ElementId, pixels_per_second: u32 }
+    TickerGapTooLarge { element: ElementId, gap_px: u32 }
+    AnimationDurationTooLong { duration_ms: u64 }
+    AnimationStaggerTooLong { stagger_ms: u64 }
+    AnimationTrackUnknownElement(ElementId)
+    AnimationKeyTooLate { element: ElementId, time_ms: u64 }
+    AnimationKeysOutOfOrder { element: ElementId }
+    DuplicateAnimationTrack { element: ElementId, property: AnimationProperty }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ValidationReport {
+    pub errors: Vec<ValidationError>
+}
+
+pub fn ValidationReport.is_valid(report: ValidationReport) -> bool {
+    report.errors.len() == 0
+}
+
+pub fn validate_template(template: TitleTemplate) -> ValidationReport {
+    ValidationReport { errors: validate_template_structure(template) }
+}
+
+fn validate_style(element: ElementId, style: TextStyle) -> Vec<ValidationError> {
+    let errors: Vec<ValidationError> = []
+    if style.font_family.trim().is_empty() {
+        errors.push(ValidationError.EmptyFontFamily(element))
+    }
+    if style.size_px == 0 {
+        errors.push(ValidationError.ZeroFontSize(element))
+    }
+    if style.size_px > MAX_FONT_SIZE_PX {
+        errors.push(ValidationError.FontSizeTooLarge { element, size_px: style.size_px })
+    }
+    if style.letter_spacing_px > MAX_LETTER_SPACING_PX || style.letter_spacing_px < -MAX_LETTER_SPACING_PX {
+        errors.push(ValidationError.LetterSpacingOutOfRange { element, spacing_px: style.letter_spacing_px })
+    }
+    if style.line_height_px > MAX_LINE_HEIGHT_PX {
+        errors.push(ValidationError.LineHeightOutOfRange { element, line_height_px: style.line_height_px })
+    }
+    if style.char_width_factor_permille == 0 || style.char_width_factor_permille > 4000 {
+        errors.push(ValidationError.InvalidCharWidthFactor(element))
+    }
+    if style.auto_fit_min_px > 0 && (style.auto_fit_min_px > style.size_px || style.size_px == 0) {
+        errors.push(ValidationError.AutoFitMinimum {
+            element,
+            min_size_px: style.auto_fit_min_px,
+            maximum: style.size_px,
+        })
+    }
+    match style.outline {
+        .Some(outline) => {
+            if outline.width_px == 0 || outline.width_px > MAX_TEXT_OUTLINE_PX {
+                errors.push(ValidationError.TextOutlineWidth { element, width_px: outline.width_px })
+            }
+        }
+        .None => {}
+    }
+    match style.shadow {
+        .Some(shadow) => {
+            let ax = if shadow.offset_x_px < 0 { -shadow.offset_x_px } else { shadow.offset_x_px }
+            let ay = if shadow.offset_y_px < 0 { -shadow.offset_y_px } else { shadow.offset_y_px }
+            if ax > MAX_TEXT_SHADOW_OFFSET_PX || ay > MAX_TEXT_SHADOW_OFFSET_PX {
+                errors.push(ValidationError.TextShadowOffset {
+                    element,
+                    offset_x_px: shadow.offset_x_px,
+                    offset_y_px: shadow.offset_y_px,
+                })
+            }
+        }
+        .None => {}
+    }
+    errors
+}
+
+fn type_accepted(accepted: [FieldType], actual: FieldType) -> bool {
+    for candidate in accepted {
+        if candidate == actual { return true }
+    }
+    false
+}
+
+fn require_field(
+    element: ElementId,
+    field: FieldId,
+    fields: [FieldDefinition],
+    accepted: [FieldType],
+    required: str,
+) -> Vec<ValidationError> {
+    let errors: Vec<ValidationError> = []
+    let found = false
+    for definition in fields {
+        if definition.id == field {
+            found = true
+            let actual = definition.field_type()
+            if !type_accepted(accepted, actual.clone()) {
+                errors.push(ValidationError.IncompatibleField {
+                    element,
+                    field,
+                    actual,
+                    required: required.clone(),
+                })
+            }
+        }
+    }
+    if !found {
+        errors.push(ValidationError.UnknownField { element, field })
+    }
+    errors
+}
+
+/// Validates the whole template structure: canvas, names, ids, field value
+/// bounds, typography ranges, geometry, element sources, and animation.
+pub fn validate_template_structure(template: TitleTemplate) -> Vec<ValidationError> {
+    let errors: Vec<ValidationError> = []
+    if template.width == 0 || template.height == 0 {
+        errors.push(ValidationError.ZeroCanvas)
+    }
+    if template.width.to_u64() > MAX_CANVAS_DIMENSION || template.height.to_u64() > MAX_CANVAS_DIMENSION {
+        errors.push(ValidationError.CanvasTooLarge { width: template.width, height: template.height })
+    }
+    if template.name.trim().is_empty() {
+        errors.push(ValidationError.EmptyTemplateName)
+    }
+    if template.fields.len() > MAX_TITLE_FIELDS {
+        errors.push(ValidationError.TooManyFields { count: template.fields.len() })
+    }
+    if template.elements.len() > MAX_TITLE_ELEMENTS {
+        errors.push(ValidationError.TooManyElements { count: template.elements.len() })
+    }
+
+    let field_ids: Vec<FieldId> = []
+    let content_bytes: u64 = 0
+    for field in template.fields {
+        if field.name.trim().is_empty() {
+            errors.push(ValidationError.EmptyFieldName(field.id))
+        }
+        if field_ids.contains(field.id) {
+            errors.push(ValidationError.DuplicateFieldId(field.id))
+        } else {
+            field_ids.push(field.id)
+        }
+        match field.default.clone() {
+            .Image(asset) => {
+                if asset.trim().is_empty() {
+                    errors.push(ValidationError.EmptyImageAsset(field.id))
+                }
+            }
+            .Text(text) => {
+                let chars = char_count(text)
+                if chars > MAX_TITLE_TEXT_CHARS {
+                    errors.push(ValidationError.TextTooLong { field: field.id, chars })
+                }
+            }
+            .Number(_) | .Color(_) => {}
+        }
+        content_bytes = content_bytes.saturating_add(field_content_bytes(field.default.clone()))
+    }
+    if content_bytes > MAX_TITLE_CONTENT_BYTES {
+        errors.push(ValidationError.ContentTooLarge { bytes: content_bytes })
+    }
+
+    let element_ids: Vec<ElementId> = []
+    for element in template.elements {
+        if element.name.trim().is_empty() {
+            errors.push(ValidationError.EmptyElementName(element.id))
+        }
+        if element_ids.contains(element.id) {
+            errors.push(ValidationError.DuplicateElementId(element.id))
+        } else {
+            element_ids.push(element.id)
+        }
+        if element.bounds.width == 0 || element.bounds.height == 0 {
+            errors.push(ValidationError.ZeroElementBounds(element.id))
+        }
+        let width_i = element.bounds.width.to_i64()
+        let height_i = element.bounds.height.to_i64()
+        let x_i = element.bounds.x.to_i64()
+        let y_i = element.bounds.y.to_i64()
+        if x_i < -MAX_GEOMETRY_EXTENT || x_i > MAX_GEOMETRY_EXTENT
+            || y_i < -MAX_GEOMETRY_EXTENT || y_i > MAX_GEOMETRY_EXTENT
+            || width_i > MAX_GEOMETRY_EXTENT || height_i > MAX_GEOMETRY_EXTENT {
+            errors.push(ValidationError.GeometryOutOfRange { element: element.id })
+        }
+        for error in validate_style(element.id, element.style.clone()) {
+            errors.push(error.clone())
+        }
+        if element.color_field is .Some(field) {
+            for error in require_field(element.id, field, template.fields.view_of(), [.Color], "color") {
+                errors.push(error.clone())
+            }
+        }
+        match element.kind.clone() {
+            .Text { field, runs } => {
+                match field {
+                    .Some(field) => {
+                        for error in require_field(
+                            element.id,
+                            field,
+                            template.fields.view_of(),
+                            [.Text, .Number],
+                            "text or number",
+                        ) {
+                            errors.push(error.clone())
+                        }
+                    }
+                    .None => {
+                        if runs.len() == 0 {
+                            errors.push(ValidationError.MissingTextSource(element.id))
+                        }
+                    }
+                }
+                if runs.len() > MAX_TEXT_RUNS {
+                    errors.push(ValidationError.TooManyRuns { element: element.id, count: runs.len() })
+                }
+                let total_chars: u64 = 0
+                let index: u64 = 0
+                for run in runs {
+                    if run.font_family.trim().is_empty() {
+                        errors.push(ValidationError.EmptyRunFontFamily { element: element.id, index })
+                    }
+                    if run.size_px == 0 || run.size_px > MAX_FONT_SIZE_PX {
+                        errors.push(ValidationError.RunFontSizeOutOfRange { element: element.id, index })
+                    }
+                    if run.letter_spacing_px > MAX_LETTER_SPACING_PX || run.letter_spacing_px < -MAX_LETTER_SPACING_PX {
+                        errors.push(ValidationError.RunLetterSpacingOutOfRange { element: element.id, index })
+                    }
+                    if run.line_height_px > MAX_LINE_HEIGHT_PX {
+                        errors.push(ValidationError.RunLineHeightOutOfRange { element: element.id, index })
+                    }
+                    total_chars = total_chars.saturating_add(char_count(run.text))
+                    index += 1
+                }
+                if total_chars > MAX_TITLE_TEXT_CHARS {
+                    errors.push(ValidationError.RunsTextTooLong { element: element.id, chars: total_chars })
+                }
+            }
+            .Image { field, .. } => {
+                for error in require_field(
+                    element.id,
+                    field,
+                    template.fields.view_of(),
+                    [.Image],
+                    "image",
+                ) {
+                    errors.push(error.clone())
+                }
+            }
+            .Shape { shape } => {
+                let longest = std.num.max(element.bounds.width, element.bounds.height)
+                if shape.stroke_width_px > longest {
+                    errors.push(ValidationError.ShapeStrokeTooWide {
+                        element: element.id,
+                        width_px: shape.stroke_width_px,
+                    })
+                }
+                let shortest = std.num.min(element.bounds.width, element.bounds.height)
+                if shape.kind == .Rectangle && shape.corner_radius_px > shortest / 2 {
+                    errors.push(ValidationError.CornerRadiusTooLarge {
+                        element: element.id,
+                        radius_px: shape.corner_radius_px,
+                    })
+                }
+            }
+            .Clock { spec } => {
+                if spec.start_value_ms > MAX_CLOCK_MS {
+                    errors.push(ValidationError.InvalidClock { element: element.id, reason: "clock start value out of range" })
+                }
+            }
+            .ProductionClock { spec } => {
+                if spec.clock.trim().is_empty() {
+                    errors.push(ValidationError.InvalidClock { element: element.id, reason: "empty production clock name" })
+                }
+                if spec.start_value_ms > MAX_CLOCK_MS {
+                    errors.push(ValidationError.InvalidClock { element: element.id, reason: "clock start value out of range" })
+                }
+            }
+            .Ticker { spec } => {
+                for error in require_field(
+                    element.id,
+                    spec.field,
+                    template.fields.view_of(),
+                    [.Text, .Number],
+                    "text or number",
+                ) {
+                    errors.push(error.clone())
+                }
+                if spec.pixels_per_second == 0 || spec.pixels_per_second > MAX_TICKER_SPEED {
+                    errors.push(ValidationError.InvalidTickerSpeed {
+                        element: element.id,
+                        pixels_per_second: spec.pixels_per_second,
+                    })
+                }
+                if spec.gap_px > MAX_TICKER_GAP_PX {
+                    errors.push(ValidationError.TickerGapTooLarge { element: element.id, gap_px: spec.gap_px })
+                }
+            }
+        }
+    }
+
+    let anim = template.animation.clone()
+    if anim.in_duration_ms > MAX_ANIMATION_MS {
+        errors.push(ValidationError.AnimationDurationTooLong { duration_ms: anim.in_duration_ms })
+    }
+    if anim.out_duration_ms > MAX_ANIMATION_MS {
+        errors.push(ValidationError.AnimationDurationTooLong { duration_ms: anim.out_duration_ms })
+    }
+    if anim.stagger_ms > MAX_ANIMATION_MS {
+        errors.push(ValidationError.AnimationStaggerTooLong { stagger_ms: anim.stagger_ms })
+    }
+    for i in 0..anim.tracks.len() {
+        let track = anim.tracks[i]
+        if !element_ids.contains(track.element) {
+            errors.push(ValidationError.AnimationTrackUnknownElement(track.element))
+        }
+        for j in 0..i {
+            let other = anim.tracks[j]
+            if other.element == track.element && other.property == track.property {
+                errors.push(ValidationError.DuplicateAnimationTrack {
+                    element: track.element,
+                    property: track.property,
+                })
+            }
+        }
+        let last_time: u64 = 0
+        for key in track.keyframes {
+            if key.time_ms > MAX_ANIMATION_MS {
+                errors.push(ValidationError.AnimationKeyTooLate { element: track.element, time_ms: key.time_ms })
+            }
+            if key.time_ms < last_time {
+                errors.push(ValidationError.AnimationKeysOutOfOrder { element: track.element })
+            }
+            last_time = key.time_ms
+        }
+    }
+    errors
+}

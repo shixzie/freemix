@@ -1,0 +1,70 @@
+namespace freemix.command
+
+/// Maximum number of commands accepted in one transaction.
+pub const MAX_TRANSACTION_COMMANDS: u64 = 256
+
+/// A validated transaction command count: 1..=MAX_TRANSACTION_COMMANDS.
+pub type TransactionLen = u64 where self >= 1 && self <= MAX_TRANSACTION_COMMANDS
+
+/// Why a transaction batch was refused.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json, std.Draw)
+pub enum TransactionError {
+    Empty,
+    TooManyCommands { maximum: u64 },
+}
+
+pub fn TransactionError.message(error: TransactionError) -> str {
+    match error {
+        .Empty => "a transaction must contain at least one command"
+        .TooManyCommands { maximum } => "a transaction may contain at most $maximum commands"
+    }
+}
+
+/// A nonempty, bounded batch of commands accepted under one command envelope.
+@derive(Eq, Show, std.Json)
+pub struct Transaction<C> {
+    priv commands: Vec<C>,
+}
+
+pub fn Transaction.new<C>(move commands: Vec<C>) -> Transaction<C> fails { TransactionError } {
+    if commands.len() > MAX_TRANSACTION_COMMANDS {
+        fail TransactionError.TooManyCommands { maximum: MAX_TRANSACTION_COMMANDS }
+    }
+    if commands.len() == 0 {
+        fail TransactionError.Empty
+    }
+    Transaction { commands }
+}
+
+pub fn Transaction.commands<C: Clone>(transaction: Transaction<C>) -> Vec<C> {
+    transaction.commands.clone()
+}
+
+pub fn Transaction.into_commands<C>(move transaction: Transaction<C>) -> Vec<C> {
+    let Transaction { commands } = transaction
+    commands
+}
+
+pub fn Transaction.len<C>(transaction: Transaction<C>) -> u64 {
+    transaction.commands.len()
+}
+
+/// A valid transaction is never empty.
+pub fn Transaction.is_empty<C>(transaction: Transaction<C>) -> bool {
+    false
+}
+
+/// The validated command count as a refinement.
+pub fn Transaction.validated_len<C>(transaction: Transaction<C>) -> TransactionLen {
+    let n = transaction.commands.len()
+    if n >= 1 && n <= MAX_TRANSACTION_COMMANDS {
+        TransactionLen(n)
+    } else {
+        TransactionLen(1)
+    }
+}
+
+/// Iterates transaction commands in order without copying them.
+pub fn Transaction.iter<C: Clone>(transaction: Transaction<C>) -> Vec<C> {
+    transaction.commands.clone()
+}

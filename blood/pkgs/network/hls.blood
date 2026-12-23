@@ -1,0 +1,979 @@
+namespace freemix.network
+
+/// Maximum byte length accepted by bounded M3U8 playlist parsers.
+pub const HLS_MAX_M3U8_BYTES: u64 = 64 * 1024
+/// Maximum number of media segments accepted in a single playlist.
+pub const HLS_MAX_M3U8_SEGMENTS: u64 = 256
+/// Largest variant count accepted in a master playlist.
+pub const HLS_MAX_MASTER_VARIANTS: u64 = 8
+/// Nanoseconds per second.
+pub const HLS_NANOS_PER_SECOND: u64 = 1_000_000_000
+
+@derive(Eq, Show)
+pub enum HlsError {
+    InvalidUri
+    EmptySegment
+    InvalidVersion
+    InvalidWindow
+    PlaylistEnded
+    WrongRendition
+    DurationExceedsTarget
+    MediaSequence
+    DiscontinuitySequence
+    TimestampOverlap
+    ZeroBandwidth
+    InsufficientVariants
+    InvalidVariantCount
+    DuplicateVariant
+    AbrSegmentNotIndependent
+    AbrSequenceMismatch
+    MalformedPlaylist { reason: str }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct HlsRenditionId { pub value: u64 }
+
+pub fn HlsRenditionId.from_u64(value: u64) -> HlsRenditionId fails { HlsError } {
+    if value == 0 { fail HlsError.InvalidUri }
+    HlsRenditionId { value }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum HlsPlaylistType { Live, Event, VideoOnDemand }
+
+@derive(Eq, Show, std.Json)
+pub struct HlsSegmentMetadata {
+    pub rendition: HlsRenditionId
+    pub media_sequence: u64
+    pub discontinuity_sequence: u64
+    pub start_ns: i64
+    pub duration_ns: u64
+    pub byte_length: u64
+    pub independent: bool
+    pub uri: str
+}
+
+pub fn HlsSegmentMetadata.new(
+    rendition: HlsRenditionId,
+    media_sequence: u64,
+    discontinuity_sequence: u64,
+    start_ns: i64,
+    duration_ns: u64,
+    byte_length: u64,
+    independent: bool,
+    uri: str,
+) -> HlsSegmentMetadata fails { HlsError } {
+    if !hls_valid_uri(uri) { fail HlsError.InvalidUri }
+    if byte_length == 0 { fail HlsError.EmptySegment }
+    if duration_ns == 0 { fail HlsError.InvalidUri }
+    HlsSegmentMetadata {
+        rendition,
+        media_sequence,
+        discontinuity_sequence,
+        start_ns,
+        duration_ns,
+        byte_length,
+        independent,
+        uri: uri.clone(),
+    }
+}
+
+pub fn HlsSegmentMetadata.render_extinf(s: HlsSegmentMetadata) -> str {
+    let nanos = s.duration_ns.saturating_add(500)
+    let total_micros = nanos / 1_000
+    if total_micros == 0 { total_micros = 1 }
+    let whole = total_micros / 1_000_000
+    let frac = total_micros % 1_000_000
+    "#EXTINF:${whole}.${hls_pad6(frac)},"
+}
+
+priv fn hls_pad6(value: u64) -> str {
+    let s = std.text.show(value)
+    let out = std.bytes.Bytes.with_capacity(8)
+    let pad: u64 = if s.len() >= 6 { 0 } else { 6 - s.len() }
+    let i: u64 = 0
+    while i < pad {
+        out.push_byte('0')
+        i += 1
+    }
+    out.push_str(s)
+    out.to_str() ?? ""
+}
+
+priv fn hls_control_free(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        if b < 0x20 || b == 0x7f { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn hls_valid_uri(uri: str) -> bool {
+    !uri.is_empty()
+        && uri.len() <= 2_048
+        && hls_control_free(uri)
+        && !uri.starts_with("#")
+        && uri.trim() == uri
+}
+
+priv fn hls_parse_digits(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        if b < '0' || b > '9' { return .None }
+        i += 1
+    }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn hls_split_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if std.text.byte(text, i) == '\n' {
+            lines.push(text[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    lines.push(text[start..text.len()].clone())
+    lines
+}
+
+priv fn hls_split_once_char(text: str, ch: u8) -> Option<(str, str)> {
+    let i: u64 = 0
+    while i < text.len() {
+        if std.text.byte(text, i) == ch {
+            return .Some((text[..i].clone(), text[i + 1..].clone()))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn hls_split_quoted_attributes(text: str) -> Vec<str> fails { HlsError } {
+    let attributes: Vec<str> = []
+    let in_quotes = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = std.text.byte(text, i)
+        if b == '"' {
+            in_quotes = !in_quotes
+        } else if b == ',' && !in_quotes {
+            attributes.push(text[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if in_quotes {
+        fail HlsError.MalformedPlaylist { reason: "unterminated quote in EXT-X-STREAM-INF" }
+    }
+    attributes.push(text[start..text.len()].clone())
+    attributes
+}
+
+// ---------------------------------------------------------------------------
+// Media playlist metadata and rendering
+
+@derive(Eq, Show, std.Json)
+pub struct HlsPlaylistMetadata {
+    pub version: u8
+    pub rendition: HlsRenditionId
+    pub target_duration_ns: u64
+    pub media_sequence: u64
+    pub discontinuity_sequence: u64
+    pub playlist_type: HlsPlaylistType
+    pub end_list: bool
+    pub segments: Vec<HlsSegmentMetadata>
+}
+
+pub fn HlsPlaylistMetadata.render_m3u8(m: HlsPlaylistMetadata) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("#EXTM3U\n")
+    out.push_str("#EXT-X-VERSION:${std.text.show(m.version)}\n")
+    let target_seconds: u64 = if m.target_duration_ns == 0 {
+        1
+    } else {
+        (m.target_duration_ns + HLS_NANOS_PER_SECOND - 1) / HLS_NANOS_PER_SECOND
+    }
+    let target_seconds = std.num.max(target_seconds, 1)
+    out.push_str("#EXT-X-TARGETDURATION:${std.text.show(target_seconds)}\n")
+    out.push_str("#EXT-X-MEDIA-SEQUENCE:${std.text.show(m.media_sequence)}\n")
+    if m.discontinuity_sequence > 0 {
+        out.push_str("#EXT-X-DISCONTINUITY-SEQUENCE:${std.text.show(m.discontinuity_sequence)}\n")
+    }
+    match m.playlist_type {
+        .Live => {}
+        .Event => out.push_str("#EXT-X-PLAYLIST-TYPE:EVENT\n"),
+        .VideoOnDemand => out.push_str("#EXT-X-PLAYLIST-TYPE:VOD\n"),
+    }
+    let all_independent = !m.segments.is_empty()
+    for segment in m.segments {
+        if !segment.independent { all_independent = false }
+    }
+    if all_independent { out.push_str("#EXT-X-INDEPENDENT-SEGMENTS\n") }
+    let current_discontinuity = m.discontinuity_sequence
+    for segment in m.segments {
+        if segment.discontinuity_sequence > current_discontinuity {
+            out.push_str("#EXT-X-DISCONTINUITY\n")
+            current_discontinuity = segment.discontinuity_sequence
+        }
+        out.push_str(segment.render_extinf())
+        out.push_byte('\n')
+        out.push_str(segment.uri)
+        out.push_byte('\n')
+    }
+    if m.end_list { out.push_str("#EXT-X-ENDLIST\n") }
+    out.to_str() ?? ""
+}
+
+priv fn hls_parse_extinf_duration(text: str) -> Option<u64> fails { HlsError } {
+    let .Some((duration_str, _title)) = hls_split_once_char(text, ',') else {
+        fail HlsError.MalformedPlaylist { reason: "EXTINF missing comma" }
+    }
+    if duration_str.is_empty() {
+        fail HlsError.MalformedPlaylist { reason: "empty EXTINF duration" }
+    }
+    let whole_str: str = duration_str.clone()
+    let frac_str: str = ""
+    let has_dot = duration_str.contains(".")
+    if has_dot {
+        let .Some((w, f)) = hls_split_once_char(duration_str, '.') else {
+            fail HlsError.MalformedPlaylist { reason: "invalid EXTINF duration" }
+        }
+        whole_str = w.clone()
+        frac_str = f.clone()
+        if whole_str.is_empty() || frac_str.is_empty() || frac_str.len() > 9 {
+            fail HlsError.MalformedPlaylist { reason: "invalid EXTINF duration" }
+        }
+    }
+    let .Some(whole) = hls_parse_digits(whole_str) else {
+        fail HlsError.MalformedPlaylist { reason: "invalid EXTINF duration" }
+    }
+    let frac_nanos: u64 = 0
+    if has_dot {
+        let .Some(parsed) = hls_parse_digits(frac_str) else {
+            fail HlsError.MalformedPlaylist { reason: "invalid EXTINF duration" }
+        }
+        frac_nanos = parsed
+        let i = frac_str.len()
+        while i < 9 {
+            frac_nanos = frac_nanos.saturating_mul(10)
+            i += 1
+        }
+    }
+    if whole > 18_446_744_073u64 {
+        fail HlsError.MalformedPlaylist { reason: "EXTINF duration overflow" }
+    }
+    let total = whole.saturating_mul(HLS_NANOS_PER_SECOND).saturating_add(frac_nanos)
+    if total == 0 {
+        fail HlsError.MalformedPlaylist { reason: "EXTINF duration must be positive" }
+    }
+    .Some(total)
+}
+
+pub fn HlsPlaylistMetadata.parse_m3u8(
+    text: str,
+    rendition: HlsRenditionId,
+    default_byte_length: u64,
+) -> HlsPlaylistMetadata fails { HlsError } {
+    if text.len() > HLS_MAX_M3U8_BYTES {
+        fail HlsError.MalformedPlaylist { reason: "playlist exceeds maximum byte length" }
+    }
+    if default_byte_length == 0 { fail HlsError.EmptySegment }
+    let lines = hls_split_lines(text)
+    if lines.is_empty() || lines[0].trim() != "#EXTM3U" {
+        fail HlsError.MalformedPlaylist { reason: "missing EXTM3U header" }
+    }
+    let version: u8 = 3
+    let target_duration: Option<u64> = .None
+    let media_sequence: u64 = 0
+    let initial_discontinuity_sequence: u64 = 0
+    let current_discontinuity: u64 = 0
+    let playlist_type = HlsPlaylistType.Live
+    let independent = false
+    let end_list = false
+    let pending_discontinuity = false
+    let pending_extinf: Option<u64> = .None
+    let cumulative_nanos: i64 = 0
+    let segments: Vec<HlsSegmentMetadata> = []
+    let index: u64 = 1
+    while index < lines.len() {
+        let line = lines[index].trim()
+        index += 1
+        if line.is_empty() { continue }
+        if end_list {
+            fail HlsError.MalformedPlaylist { reason: "content after EXT-X-ENDLIST" }
+        }
+        if line.starts_with("#EXT") {
+            if line.starts_with("#EXT-X-VERSION:") {
+                let rest = line[15..]
+                let .Some(parsed) = hls_parse_digits(rest) else {
+                    fail HlsError.MalformedPlaylist { reason: "invalid EXT-X-VERSION" }
+                }
+                if parsed == 0 { fail HlsError.InvalidVersion }
+                if parsed > 255 { fail HlsError.MalformedPlaylist { reason: "invalid EXT-X-VERSION" } }
+                version = parsed.to_u8()
+            } else if line.starts_with("#EXT-X-TARGETDURATION:") {
+                let rest = line[22..]
+                let .Some(seconds) = hls_parse_digits(rest) else {
+                    fail HlsError.MalformedPlaylist { reason: "invalid EXT-X-TARGETDURATION" }
+                }
+                if seconds == 0 {
+                    fail HlsError.MalformedPlaylist { reason: "EXT-X-TARGETDURATION must be positive" }
+                }
+                if seconds > 18_446_744_073u64 {
+                    fail HlsError.MalformedPlaylist { reason: "EXT-X-TARGETDURATION overflow" }
+                }
+                target_duration = .Some(seconds * HLS_NANOS_PER_SECOND)
+            } else if line.starts_with("#EXT-X-MEDIA-SEQUENCE:") {
+                if !segments.is_empty() || pending_extinf is .Some(_) {
+                    fail HlsError.MalformedPlaylist { reason: "EXT-X-MEDIA-SEQUENCE after segments" }
+                }
+                let rest = line[22..]
+                let .Some(parsed) = hls_parse_digits(rest) else {
+                    fail HlsError.MalformedPlaylist { reason: "invalid EXT-X-MEDIA-SEQUENCE" }
+                }
+                media_sequence = parsed
+            } else if line.starts_with("#EXT-X-DISCONTINUITY-SEQUENCE:") {
+                if !segments.is_empty() || pending_extinf is .Some(_) || pending_discontinuity {
+                    fail HlsError.MalformedPlaylist { reason: "EXT-X-DISCONTINUITY-SEQUENCE after segments" }
+                }
+                let rest = line[30..]
+                let .Some(parsed) = hls_parse_digits(rest) else {
+                    fail HlsError.MalformedPlaylist { reason: "invalid EXT-X-DISCONTINUITY-SEQUENCE" }
+                }
+                initial_discontinuity_sequence = parsed
+                current_discontinuity = parsed
+            } else if line.starts_with("#EXT-X-PLAYLIST-TYPE:") {
+                let rest = line[21..]
+                if rest == "EVENT" { playlist_type = .Event }
+                else if rest == "VOD" { playlist_type = .VideoOnDemand }
+                else if rest == "LIVE" { playlist_type = .Live }
+                else { fail HlsError.MalformedPlaylist { reason: "invalid EXT-X-PLAYLIST-TYPE" } }
+            } else if line == "#EXT-X-INDEPENDENT-SEGMENTS" {
+                independent = true
+            } else if line == "#EXT-X-DISCONTINUITY" {
+                if pending_discontinuity || pending_extinf is .Some(_) {
+                    fail HlsError.DiscontinuitySequence
+                }
+                if current_discontinuity == 18_446_744_073_709_551_615u64 {
+                    fail HlsError.DiscontinuitySequence
+                }
+                current_discontinuity += 1
+                pending_discontinuity = true
+            } else if line.starts_with("#EXTINF:") {
+                if pending_extinf is .Some(_) {
+                    fail HlsError.MalformedPlaylist { reason: "consecutive EXTINF without segment URI" }
+                }
+                let rest = line[8..]
+                let .Some(duration) = hls_parse_extinf_duration(rest)? else {
+                    fail HlsError.MalformedPlaylist { reason: "invalid EXTINF duration" }
+                }
+                pending_extinf = .Some(duration)
+            } else if line == "#EXT-X-ENDLIST" {
+                if pending_extinf is .Some(_) || pending_discontinuity {
+                    fail HlsError.MalformedPlaylist { reason: "dangling segment tag before EXT-X-ENDLIST" }
+                }
+                end_list = true
+            } else if line.starts_with("#EXT-X-ALLOW-CACHE:") {
+                // legacy FFmpeg tag
+            } else {
+                fail HlsError.MalformedPlaylist { reason: "unsupported or malformed HLS tag" }
+            }
+        } else if line.starts_with("#") {
+            // comment line
+        } else {
+            let .Some(duration_ns) = pending_extinf else {
+                fail HlsError.MalformedPlaylist { reason: "segment URI without EXTINF" }
+            }
+            pending_extinf = .None
+            if segments.len() >= HLS_MAX_M3U8_SEGMENTS {
+                fail HlsError.MalformedPlaylist { reason: "playlist exceeds maximum segment count" }
+            }
+            if media_sequence > 18_446_744_073_709_551_615u64 - segments.len() {
+                fail HlsError.MediaSequence
+            }
+            let sequence = media_sequence + segments.len()
+            if duration_ns > 9_223_372_036_854_775_807u64 {
+                fail HlsError.MalformedPlaylist { reason: "segment duration overflow" }
+            }
+            let segment = HlsSegmentMetadata.new(
+                rendition,
+                sequence,
+                current_discontinuity,
+                cumulative_nanos,
+                duration_ns,
+                default_byte_length,
+                independent,
+                line,
+            )?
+            segments.push(segment)
+            cumulative_nanos = cumulative_nanos.saturating_add(duration_ns.to_i64())
+            pending_discontinuity = false
+        }
+    }
+    if pending_extinf is .Some(_) || pending_discontinuity {
+        fail HlsError.MalformedPlaylist { reason: "dangling segment tag at EOF" }
+    }
+    let .Some(target_ns) = target_duration else {
+        fail HlsError.MalformedPlaylist { reason: "missing EXT-X-TARGETDURATION" }
+    }
+    let max_window = std.num.max(segments.len(), 1)
+    let playlist = HlsPlaylist.new(
+        version,
+        rendition,
+        target_ns,
+        media_sequence,
+        max_window,
+        playlist_type,
+    )?
+    for segment in segments {
+        hls_append_segment(mut playlist, segment, true)?
+    }
+    if end_list { playlist.finish() }
+    let metadata = playlist.metadata()
+    if metadata.segments.is_empty() {
+        metadata.discontinuity_sequence = initial_discontinuity_sequence
+    }
+    metadata
+}
+
+// ---------------------------------------------------------------------------
+// Playlist accumulator
+
+@derive(Eq, Show)
+pub struct HlsPlaylist {
+    pub version: u8
+    pub rendition: HlsRenditionId
+    pub target_duration_ns: u64
+    pub initial_media_sequence: u64
+    pub maximum_segments: u64
+    pub playlist_type: HlsPlaylistType
+    pub end_list: bool
+    pub segments: Vec<HlsSegmentMetadata>
+}
+
+pub fn HlsPlaylist.new(
+    version: u8,
+    rendition: HlsRenditionId,
+    target_duration_ns: u64,
+    initial_media_sequence: u64,
+    maximum_segments: u64,
+    playlist_type: HlsPlaylistType,
+) -> HlsPlaylist fails { HlsError } {
+    if version == 0 { fail HlsError.InvalidVersion }
+    if maximum_segments == 0 { fail HlsError.InvalidWindow }
+    HlsPlaylist {
+        version,
+        rendition,
+        target_duration_ns,
+        initial_media_sequence,
+        maximum_segments,
+        playlist_type,
+        end_list: false,
+        segments: [],
+    }
+}
+
+pub fn HlsPlaylist.append(mut p: HlsPlaylist, segment: HlsSegmentMetadata) -> () fails { HlsError } {
+    hls_append_segment(mut p, segment, false)?
+}
+
+priv fn hls_append_segment(mut p: HlsPlaylist, segment: HlsSegmentMetadata, rounded: bool) -> () fails { HlsError } {
+    if p.end_list { fail HlsError.PlaylistEnded }
+    if segment.rendition != p.rendition { fail HlsError.WrongRendition }
+    let exceeds = if rounded {
+        let rounded_seconds = segment.duration_ns.saturating_add(HLS_NANOS_PER_SECOND / 2) / HLS_NANOS_PER_SECOND
+        let target_seconds = if p.target_duration_ns == 0 { 0 } else {
+            (p.target_duration_ns + HLS_NANOS_PER_SECOND - 1) / HLS_NANOS_PER_SECOND
+        }
+        rounded_seconds > target_seconds
+    } else {
+        segment.duration_ns > p.target_duration_ns
+    }
+    if exceeds { fail HlsError.DurationExceedsTarget }
+    let expected_sequence = if p.segments.is_empty() {
+        p.initial_media_sequence
+    } else {
+        let last = p.segments[p.segments.len() - 1]
+        if last.media_sequence == 18_446_744_073_709_551_615u64 {
+            fail HlsError.MediaSequence
+        }
+        last.media_sequence + 1
+    }
+    if segment.media_sequence != expected_sequence { fail HlsError.MediaSequence }
+    if !p.segments.is_empty() {
+        let previous = p.segments[p.segments.len() - 1]
+        if segment.discontinuity_sequence < previous.discontinuity_sequence
+            || segment.discontinuity_sequence > previous.discontinuity_sequence.saturating_add(1)
+        {
+            fail HlsError.DiscontinuitySequence
+        }
+        let previous_end = previous.start_ns.saturating_add(previous.duration_ns.to_i64())
+        if segment.start_ns < previous_end { fail HlsError.TimestampOverlap }
+    }
+    if p.segments.len() >= p.maximum_segments {
+        p.segments = p.segments.slice(1, p.segments.len())
+    }
+    p.segments.push(segment.clone())
+}
+
+pub fn HlsPlaylist.finish(mut p: HlsPlaylist) -> () {
+    p.end_list = true
+}
+
+pub fn HlsPlaylist.metadata(p: HlsPlaylist) -> HlsPlaylistMetadata {
+    let media_sequence = if p.segments.is_empty() {
+        p.initial_media_sequence
+    } else {
+        p.segments[0].media_sequence
+    }
+    let discontinuity_sequence = if p.segments.is_empty() {
+        0
+    } else {
+        p.segments[0].discontinuity_sequence
+    }
+    HlsPlaylistMetadata {
+        version: p.version,
+        rendition: p.rendition,
+        target_duration_ns: p.target_duration_ns,
+        media_sequence,
+        discontinuity_sequence,
+        playlist_type: p.playlist_type,
+        end_list: p.end_list,
+        segments: p.segments.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Master playlist
+
+@derive(Eq, Show, std.Json)
+pub struct HlsMasterVariant {
+    pub bandwidth_bps: u64
+    pub width: u64
+    pub height: u64
+    pub codecs: Option<str>
+    pub playlist_uri: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HlsMasterPlaylist {
+    pub variants: Vec<HlsMasterVariant>
+}
+
+priv struct HlsStreamInf {
+    bandwidth_bps: u64
+    width: u64
+    height: u64
+    codecs: Option<str>
+}
+
+priv fn hls_parse_stream_inf(text: str) -> HlsStreamInf fails { HlsError } {
+    if text.is_empty() {
+        fail HlsError.MalformedPlaylist { reason: "empty EXT-X-STREAM-INF attributes" }
+    }
+    let attributes = hls_split_quoted_attributes(text)?
+    let bandwidth: Option<u64> = .None
+    let width: Option<u64> = .None
+    let height: Option<u64> = .None
+    let codecs: Option<str> = .None
+    for attr in attributes {
+        let .Some((key, value)) = hls_split_once_char(attr, '=') else {
+            fail HlsError.MalformedPlaylist { reason: "invalid EXT-X-STREAM-INF attribute" }
+        }
+        if key.is_empty() || value.is_empty() {
+            fail HlsError.MalformedPlaylist { reason: "empty EXT-X-STREAM-INF attribute key or value" }
+        }
+        if key == "BANDWIDTH" {
+            if bandwidth is .Some(_) {
+                fail HlsError.MalformedPlaylist { reason: "duplicate BANDWIDTH attribute" }
+            }
+            let .Some(parsed) = hls_parse_digits(value) else {
+                fail HlsError.MalformedPlaylist { reason: "invalid BANDWIDTH attribute" }
+            }
+            if parsed == 0 { fail HlsError.ZeroBandwidth }
+            bandwidth = .Some(parsed)
+        } else if key == "RESOLUTION" {
+            if width is .Some(_) {
+                fail HlsError.MalformedPlaylist { reason: "duplicate RESOLUTION attribute" }
+            }
+            let split = if value.contains("x") { hls_split_once_char(value, 'x') } else { hls_split_once_char(value, 'X') }
+            let .Some((w_str, h_str)) = split else {
+                fail HlsError.MalformedPlaylist { reason: "invalid RESOLUTION attribute" }
+            }
+            let .Some(w) = hls_parse_digits(w_str) else {
+                fail HlsError.MalformedPlaylist { reason: "invalid RESOLUTION width" }
+            }
+            let .Some(h) = hls_parse_digits(h_str) else {
+                fail HlsError.MalformedPlaylist { reason: "invalid RESOLUTION height" }
+            }
+            if w == 0 || h == 0 || w > 65_535 || h > 65_535 {
+                fail HlsError.MalformedPlaylist { reason: "invalid RESOLUTION dimensions" }
+            }
+            width = .Some(w)
+            height = .Some(h)
+        } else if key == "CODECS" {
+            if codecs is .Some(_) {
+                fail HlsError.MalformedPlaylist { reason: "duplicate CODECS attribute" }
+            }
+            if !value.starts_with("\"") || !value.ends_with("\"") || value.len() < 2 {
+                fail HlsError.MalformedPlaylist { reason: "CODECS attribute must be quoted" }
+            }
+            let unquoted = value[1..value.len() - 1]
+            if unquoted.is_empty() || unquoted.len() > 2_048 || !hls_control_free(unquoted) {
+                fail HlsError.MalformedPlaylist { reason: "invalid CODECS value" }
+            }
+            codecs = .Some(unquoted.clone())
+        }
+    }
+    let .Some(bw) = bandwidth else {
+        fail HlsError.MalformedPlaylist { reason: "missing BANDWIDTH in EXT-X-STREAM-INF" }
+    }
+    let .Some(w) = width else {
+        fail HlsError.MalformedPlaylist { reason: "missing RESOLUTION in EXT-X-STREAM-INF" }
+    }
+    let .Some(h) = height else {
+        fail HlsError.MalformedPlaylist { reason: "missing RESOLUTION in EXT-X-STREAM-INF" }
+    }
+    HlsStreamInf { bandwidth_bps: bw, width: w, height: h, codecs }
+}
+
+pub fn HlsMasterPlaylist.parse_m3u8(text: str) -> HlsMasterPlaylist fails { HlsError } {
+    if text.len() > HLS_MAX_M3U8_BYTES {
+        fail HlsError.MalformedPlaylist { reason: "playlist exceeds maximum byte length" }
+    }
+    let lines = hls_split_lines(text)
+    if lines.is_empty() || lines[0].trim() != "#EXTM3U" {
+        fail HlsError.MalformedPlaylist { reason: "missing EXTM3U header" }
+    }
+    let variants: Vec<HlsMasterVariant> = []
+    let pending = false
+    let pending_bw: u64 = 0
+    let pending_w: u64 = 0
+    let pending_h: u64 = 0
+    let pending_codecs: Option<str> = .None
+    let index: u64 = 1
+    while index < lines.len() {
+        let line = lines[index].trim()
+        index += 1
+        if line.is_empty() { continue }
+        if line.starts_with("#EXT-X-VERSION:") {
+            let rest = line[15..]
+            let .Some(version) = hls_parse_digits(rest) else {
+                fail HlsError.MalformedPlaylist { reason: "invalid EXT-X-VERSION" }
+            }
+            if version == 0 { fail HlsError.InvalidVersion }
+            if version > 255 { fail HlsError.MalformedPlaylist { reason: "invalid EXT-X-VERSION" } }
+        } else if line == "#EXT-X-INDEPENDENT-SEGMENTS" {
+            // valid master header tag
+        } else if line.starts_with("#EXT-X-STREAM-INF:") {
+            if pending {
+                fail HlsError.MalformedPlaylist { reason: "missing variant URI after EXT-X-STREAM-INF" }
+            }
+            let rest = line[18..]
+            let info = hls_parse_stream_inf(rest)?
+            pending = true
+            pending_bw = info.bandwidth_bps
+            pending_w = info.width
+            pending_h = info.height
+            pending_codecs = info.codecs
+        } else if line.starts_with("#EXT") {
+            fail HlsError.MalformedPlaylist { reason: "unsupported or unexpected tag in master playlist" }
+        } else if line.starts_with("#") {
+            // comment line
+        } else {
+            if !pending {
+                fail HlsError.MalformedPlaylist { reason: "unexpected URI line without EXT-X-STREAM-INF" }
+            }
+            if line.len() > 2_048 || !hls_control_free(line) {
+                fail HlsError.InvalidUri
+            }
+            if variants.len() >= HLS_MAX_MASTER_VARIANTS { fail HlsError.InvalidVariantCount }
+            variants.push(HlsMasterVariant {
+                bandwidth_bps: pending_bw,
+                width: pending_w,
+                height: pending_h,
+                codecs: pending_codecs,
+                playlist_uri: line.clone(),
+            })
+            pending = false
+            pending_codecs = .None
+        }
+    }
+    if pending {
+        fail HlsError.MalformedPlaylist { reason: "missing variant URI after EXT-X-STREAM-INF" }
+    }
+    if variants.is_empty() { fail HlsError.InvalidVariantCount }
+    HlsMasterPlaylist { variants }
+}
+
+pub fn HlsMasterPlaylist.render_m3u8(m: HlsMasterPlaylist) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("#EXTM3U\n")
+    out.push_str("#EXT-X-VERSION:6\n")
+    out.push_str("#EXT-X-INDEPENDENT-SEGMENTS\n")
+    for variant in m.variants {
+        out.push_str("#EXT-X-STREAM-INF:BANDWIDTH=${std.text.show(variant.bandwidth_bps)},AVERAGE-BANDWIDTH=${std.text.show(variant.bandwidth_bps)},RESOLUTION=${std.text.show(variant.width)}x${std.text.show(variant.height)},CODECS=\"")
+        match variant.codecs {
+            .Some(codecs) => out.push_str(codecs),
+            .None => {}
+        }
+        out.push_str("\"\n")
+        out.push_str(variant.playlist_uri)
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// ABR coordinator
+
+@derive(Eq, Show, std.Json)
+pub struct HlsVariantMetadata {
+    pub rendition: HlsRenditionId
+    pub name: str
+    pub bandwidth_bps: u64
+    pub width: u64
+    pub height: u64
+    pub codecs: str
+    pub playlist_uri: str
+}
+
+pub fn HlsVariantMetadata.new(
+    rendition: HlsRenditionId,
+    name: str,
+    bandwidth_bps: u64,
+    width: u64,
+    height: u64,
+    codecs: str,
+    playlist_uri: str,
+) -> HlsVariantMetadata fails { HlsError } {
+    if bandwidth_bps == 0 { fail HlsError.ZeroBandwidth }
+    if name.is_empty() || name.len() > 2_048 || !hls_control_free(name)
+        || codecs.is_empty() || codecs.len() > 2_048 || !hls_control_free(codecs)
+        || codecs.contains("\"")
+        || !hls_valid_uri(playlist_uri)
+    {
+        fail HlsError.InvalidUri
+    }
+    if width == 0 || height == 0 { fail HlsError.InvalidUri }
+    HlsVariantMetadata {
+        rendition,
+        name: name.clone(),
+        bandwidth_bps,
+        width,
+        height,
+        codecs: codecs.clone(),
+        playlist_uri: playlist_uri.clone(),
+    }
+}
+
+@derive(Eq, Show)
+pub struct HlsAbrEntry {
+    pub rendition: HlsRenditionId
+    pub playlist: HlsPlaylist
+}
+
+@derive(Eq, Show)
+pub struct HlsAbrCoordinator {
+    pub variants: Vec<HlsVariantMetadata>
+    pub playlists: Vec<HlsAbrEntry>
+}
+
+pub fn HlsAbrCoordinator.new(
+    variants: Vec<HlsVariantMetadata>,
+    version: u8,
+    target_duration_ns: u64,
+    initial_media_sequence: u64,
+    maximum_segments: u64,
+    playlist_type: HlsPlaylistType,
+) -> HlsAbrCoordinator fails { HlsError } {
+    if variants.len() < 2 { fail HlsError.InsufficientVariants }
+    let playlists: Vec<HlsAbrEntry> = []
+    let i: u64 = 0
+    while i < variants.len() {
+        let variant = variants[i]
+        let j: u64 = 0
+        while j < i {
+            if variants[j].rendition == variant.rendition || variants[j].name == variant.name {
+                fail HlsError.DuplicateVariant
+            }
+            j += 1
+        }
+        let playlist = HlsPlaylist.new(
+            version,
+            variant.rendition,
+            target_duration_ns,
+            initial_media_sequence,
+            maximum_segments,
+            playlist_type,
+        )?
+        playlists.push(HlsAbrEntry { rendition: variant.rendition, playlist })
+        i += 1
+    }
+    HlsAbrCoordinator { variants: variants.clone(), playlists }
+}
+
+pub fn HlsAbrCoordinator.append(mut c: HlsAbrCoordinator, segment: HlsSegmentMetadata) -> () fails { HlsError } {
+    if !segment.independent { fail HlsError.AbrSegmentNotIndependent }
+    let found = false
+    for entry in c.playlists {
+        if entry.rendition == segment.rendition { found = true }
+    }
+    if !found { fail HlsError.WrongRendition }
+    for entry in c.playlists {
+        if entry.rendition == segment.rendition { continue }
+        let idx: u64 = 0
+        while idx < entry.playlist.segments.len() {
+            let other = entry.playlist.segments[idx]
+            if other.media_sequence == segment.media_sequence {
+                if other.start_ns != segment.start_ns
+                    || other.duration_ns != segment.duration_ns
+                    || other.discontinuity_sequence != segment.discontinuity_sequence
+                    || !other.independent
+                {
+                    fail HlsError.AbrSequenceMismatch
+                }
+            }
+            idx += 1
+        }
+    }
+    let i: u64 = 0
+    while i < c.playlists.len() {
+        if c.playlists[i].rendition == segment.rendition {
+            hls_append_segment(mut c.playlists[i].playlist, segment, false)?
+            return
+        }
+        i += 1
+    }
+    fail HlsError.WrongRendition
+}
+
+pub fn HlsAbrCoordinator.finish(mut c: HlsAbrCoordinator) -> () {
+    for entry in mut c.playlists {
+        entry.playlist.finish()
+    }
+}
+
+pub fn HlsAbrCoordinator.playlist(c: HlsAbrCoordinator, rendition: HlsRenditionId) -> Option<HlsPlaylistMetadata> {
+    let i: u64 = 0
+    while i < c.playlists.len() {
+        if c.playlists[i].rendition == rendition {
+            return .Some(c.playlists[i].playlist.metadata())
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn HlsAbrCoordinator.render_master_m3u8(c: HlsAbrCoordinator) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("#EXTM3U\n")
+    out.push_str("#EXT-X-VERSION:6\n")
+    out.push_str("#EXT-X-INDEPENDENT-SEGMENTS\n")
+    for variant in c.variants {
+        out.push_str("#EXT-X-STREAM-INF:BANDWIDTH=${std.text.show(variant.bandwidth_bps)},AVERAGE-BANDWIDTH=${std.text.show(variant.bandwidth_bps)},RESOLUTION=${std.text.show(variant.width)}x${std.text.show(variant.height)},CODECS=\"")
+        out.push_str(variant.codecs)
+        out.push_str("\"\n")
+        out.push_str(variant.playlist_uri)
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// HLS ladder validation (ported from fm-codec-ffmpeg stream.rs)
+
+pub const HLS_MIN_LADDER_RUNGS: u64 = 2
+pub const HLS_MAX_LADDER_RUNGS: u64 = 8
+pub const HLS_MIN_LADDER_BITRATE_KBPS: u32 = 1_000
+pub const HLS_MAX_LADDER_BITRATE_KBPS: u32 = 100_000
+pub const HLS_MIN_LADDER_DIMENSION: u32 = 16
+pub const HLS_MAX_LADDER_LONG_EDGE: u32 = 7_680
+pub const HLS_MAX_LADDER_SHORT_EDGE: u32 = 4_320
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct HlsLadderRung {
+    pub video_bitrate_kbps: u32
+    pub width: u32
+    pub height: u32
+}
+
+pub fn HlsLadderRung.format(r: HlsLadderRung) -> str {
+    "${r.width}x${r.height}@${r.video_bitrate_kbps}"
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum HlsLadderError {
+    TooFewRungs
+    TooManyRungs
+    BitrateTooLow
+    BitrateTooHigh
+    DimensionTooSmall
+    DimensionTooLarge
+    OddDimension
+    BitratesNotIncreasing
+    DimensionsDecrease
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HlsLadder {
+    pub rungs: Vec<HlsLadderRung>
+}
+
+pub fn HlsLadder.new(rungs: Vec<HlsLadderRung>) -> HlsLadder fails { HlsLadderError } {
+    if rungs.len() < HLS_MIN_LADDER_RUNGS { fail HlsLadderError.TooFewRungs }
+    if rungs.len() > HLS_MAX_LADDER_RUNGS { fail HlsLadderError.TooManyRungs }
+    let previous: Option<HlsLadderRung> = .None
+    for rung in rungs {
+        if rung.video_bitrate_kbps < HLS_MIN_LADDER_BITRATE_KBPS { fail HlsLadderError.BitrateTooLow }
+        if rung.video_bitrate_kbps > HLS_MAX_LADDER_BITRATE_KBPS { fail HlsLadderError.BitrateTooHigh }
+        if rung.width < HLS_MIN_LADDER_DIMENSION || rung.height < HLS_MIN_LADDER_DIMENSION {
+            fail HlsLadderError.DimensionTooSmall
+        }
+        let long_edge = std.num.max(rung.width, rung.height)
+        let short_edge = std.num.min(rung.width, rung.height)
+        if long_edge > HLS_MAX_LADDER_LONG_EDGE || short_edge > HLS_MAX_LADDER_SHORT_EDGE {
+            fail HlsLadderError.DimensionTooLarge
+        }
+        if rung.width % 2 != 0 || rung.height % 2 != 0 { fail HlsLadderError.OddDimension }
+        if previous is .Some(prev) {
+            if rung.video_bitrate_kbps <= prev.video_bitrate_kbps { fail HlsLadderError.BitratesNotIncreasing }
+            if rung.width < prev.width || rung.height < prev.height { fail HlsLadderError.DimensionsDecrease }
+        }
+        previous = .Some(rung)
+    }
+    HlsLadder { rungs: rungs.clone() }
+}
+
+pub fn HlsLadder.top_bitrate_kbps(l: HlsLadder) -> u32 {
+    if l.rungs.is_empty() { 0 } else { l.rungs[l.rungs.len() - 1].video_bitrate_kbps }
+}
+
+pub fn HlsLadder.format(l: HlsLadder) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    let i: u64 = 0
+    while i < l.rungs.len() {
+        if i > 0 { out.push_byte(',') }
+        let r = l.rungs[i]
+        out.push_str(std.text.show(r.width))
+        out.push_byte('x')
+        out.push_str(std.text.show(r.height))
+        out.push_byte('@')
+        out.push_str(std.text.show(r.video_bitrate_kbps))
+        i += 1
+    }
+    out.to_str() ?? ""
+}

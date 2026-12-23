@@ -1,0 +1,407 @@
+namespace freemix.audio
+
+/// Maximum delay accepted by [[SampleDelay]] in frames.
+pub const MAX_SAMPLE_DELAY_FRAMES: u64 = 48_000
+/// Largest ring instance id used to derive fresh content versions.
+pub const MAX_RING_ID: u64 = 0x00FF_FFFF_FFFF_FFFF
+
+/// A ring buffer's content name and the contiguous run written since the
+/// content it was last synchronized to. Two rings of equal length whose
+/// versions are equal hold the same samples.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RingVersion {
+    pub current: u64
+    pub base: u64
+    pub start: u64
+    pub len: u64
+    pub all: bool
+}
+
+/// Fresh content name for ring `instance_id`.
+pub fn RingVersion.fresh(instance_id: u64) -> RingVersion {
+    let id = (instance_id % MAX_RING_ID) * 1_000_000 + 1
+    RingVersion { current: id, base: id, start: 0, len: 0, all: false }
+}
+
+/// Record `count` positions written from `at` into a ring of `ring_len`
+/// positions, naming the new content `new_version`. Each write call starts a
+/// fresh run over the content named by `v.current`.
+pub fn RingVersion.wrote(v: RingVersion, at: u64, count: u64, ring_len: u64, new_version: u64) -> RingVersion {
+    if count == 0 || ring_len == 0 { return v }
+    let len = if count > ring_len { ring_len } else { count }
+    RingVersion {
+        current: new_version,
+        base: v.current,
+        start: at % ring_len,
+        len: len,
+        all: len >= ring_len,
+    }
+}
+
+/// Record that the entire ring was rewritten.
+pub fn RingVersion.rewrote(v: RingVersion, new_version: u64) -> RingVersion {
+    RingVersion { current: new_version, base: v.current, start: 0, len: v.len, all: true }
+}
+
+/// Copy only the changed run when possible. Returns `(new_destination_version, samples_copied)`.
+/// `dst_version` describes `dst` (the mirror's current content), `src_version`
+/// describes `src`.
+pub fn mirror_ring(
+    mut dst: Vec<f32>,
+    dst_version: RingVersion,
+    src: [f32],
+    src_version: RingVersion,
+    per_channel: u64,
+) -> (RingVersion, u64) {
+    let total = src.len()
+    let synced = RingVersion { current: src_version.current, base: src_version.current, start: 0, len: 0, all: false }
+    if per_channel == 0 {
+        dst.clear()
+        for i in 0..total { dst.push(src[i]) }
+        return (synced, total)
+    }
+    if dst.len() != total {
+        dst.clear()
+        for i in 0..total { dst.push(src[i]) }
+        return (synced, total)
+    }
+    if dst_version.current == src_version.current {
+        return (synced, 0)
+    }
+    let channels = total / per_channel
+    if src_version.base == dst_version.current && !src_version.all && src_version.len <= per_channel {
+        let first = min_u64(src_version.len, per_channel - src_version.start)
+        let wrapped = src_version.len - first
+        let ch: u64 = 0
+        while ch < channels {
+            let base = ch * per_channel
+            let a: u64 = 0
+            while a < first {
+                dst[base + src_version.start + a] = src[base + src_version.start + a]
+                a += 1
+            }
+            let b: u64 = 0
+            while b < wrapped {
+                dst[base + b] = src[base + b]
+                b += 1
+            }
+            ch += 1
+        }
+        return (synced, src_version.len * channels)
+    }
+    for i in 0..total { dst[i] = src[i] }
+    (synced, total)
+}
+
+fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+fn next_pow2(n: u64) -> u64 {
+    let p: u64 = 1
+    while p < n { p = p * 2 }
+    p
+}
+
+/// Fixed-capacity multi-channel interleaved ring with content version tagging.
+/// All frames are `channels` interleaved samples.
+pub struct AudioRing {
+    pub channels: u64
+    capacity_frames: u64
+    samples: Vec<f32>
+    head: u64
+    len: u64
+    version: RingVersion
+    version_counter: u64
+}
+
+pub fn AudioRing.new(channels: u64, min_capacity_frames: u64, instance_id: u64) -> AudioRing fails { AudioMixError } {
+    if channels == 0 || channels > 8 {
+        fail AudioMixError.InvalidPan { milli: channels.to_i64() }
+    }
+    if min_capacity_frames == 0 {
+        fail AudioMixError.BlockFramesOutOfRange { frames: 0, maximum: MAX_BLOCK_FRAMES }
+    }
+    let cap = next_pow2(min_capacity_frames)
+    let total = cap * channels
+    let samples: Vec<f32> = Vec.with_capacity(total)
+    let i: u64 = 0
+    while i < total {
+        samples.push(0.0)
+        i += 1
+    }
+    let v = RingVersion.fresh(instance_id)
+    AudioRing {
+        channels: channels,
+        capacity_frames: cap,
+        samples: samples,
+        head: 0,
+        len: 0,
+        version: v,
+        version_counter: v.current,
+    }
+}
+
+pub fn AudioRing.capacity_frames(r: AudioRing) -> u64 { r.capacity_frames }
+
+pub fn AudioRing.len_frames(r: AudioRing) -> u64 { r.len }
+
+pub fn AudioRing.available_frames(r: AudioRing) -> u64 { r.capacity_frames - r.len }
+
+pub fn AudioRing.version_tag(r: AudioRing) -> RingVersion { r.version }
+
+pub fn AudioRing.clear(mut r: AudioRing) {
+    r.head = 0
+    r.len = 0
+    r.version_counter += 1
+    let v = r.version
+    r.version = RingVersion.rewrote(v, r.version_counter)
+}
+
+fn ring_read_pos(r: AudioRing) -> u64 {
+    if r.len == 0 { r.head } else { (r.head + r.capacity_frames - r.len) % r.capacity_frames }
+}
+
+/// Push whole interleaved frames; returns the number of frames accepted
+/// (bounded by available capacity).
+pub fn AudioRing.push_frames(mut r: AudioRing, interleaved: [f32]) -> u64 {
+    let frames = interleaved.len() / r.channels
+    if frames == 0 { return 0 }
+    let room = r.capacity_frames - r.len
+    let take = min_u64(frames, room)
+    if take == 0 { return 0 }
+    let ch = r.channels
+    let f: u64 = 0
+    while f < take {
+        let dst_frame = (r.head + f) % r.capacity_frames
+        let c: u64 = 0
+        while c < ch {
+            r.samples[dst_frame * ch + c] = interleaved[f * ch + c]
+            c += 1
+        }
+        f += 1
+    }
+    r.version_counter += 1
+    let v = r.version
+    r.version = RingVersion.wrote(v, r.head, take, r.capacity_frames, r.version_counter)
+    r.head = (r.head + take) % r.capacity_frames
+    r.len += take
+    take
+}
+
+/// Append `frames` of silence; returns frames accepted.
+pub fn AudioRing.push_silence(mut r: AudioRing, frames: u64) -> u64 {
+    let room = r.capacity_frames - r.len
+    let take = min_u64(frames, room)
+    if take == 0 { return 0 }
+    let ch = r.channels
+    let f: u64 = 0
+    while f < take {
+        let dst_frame = (r.head + f) % r.capacity_frames
+        let c: u64 = 0
+        while c < ch {
+            r.samples[dst_frame * ch + c] = 0.0
+            c += 1
+        }
+        f += 1
+    }
+    r.version_counter += 1
+    let v = r.version
+    r.version = RingVersion.wrote(v, r.head, take, r.capacity_frames, r.version_counter)
+    r.head = (r.head + take) % r.capacity_frames
+    r.len += take
+    take
+}
+
+/// Push frames, dropping the oldest audio when the ring is full.
+pub fn AudioRing.push_overwrite(mut r: AudioRing, interleaved: [f32]) -> u64 {
+    let frames = interleaved.len() / r.channels
+    if frames == 0 { return 0 }
+    let ch = r.channels
+    let start: u64 = if frames > r.capacity_frames { frames - r.capacity_frames } else { 0 }
+    let f = start
+    while f < frames {
+        if r.len == r.capacity_frames {
+            r.len -= 1
+        }
+        let dst_frame = r.head
+        let c: u64 = 0
+        while c < ch {
+            r.samples[dst_frame * ch + c] = interleaved[f * ch + c]
+            c += 1
+        }
+        r.head = (r.head + 1) % r.capacity_frames
+        r.len += 1
+        f += 1
+    }
+    r.version_counter += 1
+    let v = r.version
+    r.version = RingVersion.rewrote(v, r.version_counter)
+    frames - start
+}
+
+/// Drain up to `out.len()` interleaved samples (whole frames) into `out`.
+/// Returns frames written.
+pub fn AudioRing.drain_into(mut r: AudioRing, mut out: [f32]) -> u64 {
+    let ch = r.channels
+    let want = min_u64(out.len() / ch, r.len)
+    if want == 0 { return 0 }
+    let pos = ring_read_pos(r)
+    let f: u64 = 0
+    while f < want {
+        let src_frame = (pos + f) % r.capacity_frames
+        let c: u64 = 0
+        while c < ch {
+            out[f * ch + c] = r.samples[src_frame * ch + c]
+            c += 1
+        }
+        f += 1
+    }
+    r.len -= want
+    want
+}
+
+/// Discard up to `frames` oldest frames; returns frames discarded.
+pub fn AudioRing.discard_frames(mut r: AudioRing, frames: u64) -> u64 {
+    let take = min_u64(frames, r.len)
+    r.len -= take
+    take
+}
+
+/// Read a single sample at frame offset `offset` from the oldest frame.
+pub fn AudioRing.sample_at(r: AudioRing, offset_frames: u64, channel: u64) -> f32 {
+    if offset_frames >= r.len || channel >= r.channels { return 0.0 }
+    let pos = (ring_read_pos(r) + offset_frames) % r.capacity_frames
+    r.samples[pos * r.channels + channel]
+}
+
+/// Copy the newest `want_frames` (or all available) into `out` without
+/// removing them. Returns frames written.
+pub fn AudioRing.snapshot_tail(r: AudioRing, want_frames: u64, mut out: [f32]) -> u64 {
+    let ch = r.channels
+    let want = min_u64(min_u64(want_frames, r.len), out.len() / ch)
+    if want == 0 { return 0 }
+    let skip = r.len - want
+    let pos = ring_read_pos(r)
+    let f: u64 = 0
+    while f < want {
+        let src_frame = (pos + skip + f) % r.capacity_frames
+        let c: u64 = 0
+        while c < ch {
+            out[f * ch + c] = r.samples[src_frame * ch + c]
+            c += 1
+        }
+        f += 1
+    }
+    want
+}
+
+/// Mirror another ring into this one, copying only the changed run when
+/// versions allow. Capacity and channel count must match.
+pub fn AudioRing.mirror_from(mut dst: AudioRing, src: AudioRing) -> u64 {
+    if dst.channels != src.channels || dst.capacity_frames != src.capacity_frames {
+        return 0
+    }
+    let per_channel = dst.capacity_frames
+    let total = dst.samples.len()
+    let synced = RingVersion { current: src.version.current, base: src.version.current, start: 0, len: 0, all: false }
+    if dst.version.current == src.version.current {
+        dst.head = src.head
+        dst.len = src.len
+        dst.version = synced
+        dst.version_counter = src.version.current
+        return 0
+    }
+    let copied: u64 = if src.version.base == dst.version.current && !src.version.all && src.version.len <= per_channel {
+        let first = min_u64(src.version.len, per_channel - src.version.start)
+        let wrapped = src.version.len - first
+        let ch = dst.channels
+        let a: u64 = 0
+        while a < first {
+            let pos = src.version.start + a
+            let c: u64 = 0
+            while c < ch {
+                dst.samples[pos * ch + c] = src.samples[pos * ch + c]
+                c += 1
+            }
+            a += 1
+        }
+        let b: u64 = 0
+        while b < wrapped {
+            let c: u64 = 0
+            while c < ch {
+                dst.samples[b * ch + c] = src.samples[b * ch + c]
+                c += 1
+            }
+            b += 1
+        }
+        src.version.len * ch
+    } else {
+        for i in 0..total { dst.samples[i] = src.samples[i] }
+        total
+    }
+    dst.head = src.head
+    dst.len = src.len
+    dst.version = synced
+    dst.version_counter = src.version.current
+    copied
+}
+
+/// Deterministic allocation-free steady-state planar sample delay.
+pub struct SampleDelay {
+    pub channels: u64
+    pub delay_frames: u64
+    history: Vec<f32>
+    write: u64
+}
+
+pub fn SampleDelay.new(channels: u64, delay_frames: u64) -> SampleDelay fails { AudioMixError } {
+    if channels == 0 || channels > 8 {
+        fail AudioMixError.InvalidPan { milli: channels.to_i64() }
+    }
+    if delay_frames > MAX_SAMPLE_DELAY_FRAMES {
+        fail AudioMixError.BlockFramesOutOfRange { frames: delay_frames, maximum: MAX_SAMPLE_DELAY_FRAMES }
+    }
+    let total = delay_frames * channels
+    let history: Vec<f32> = Vec.with_capacity(total)
+    let i: u64 = 0
+    while i < total {
+        history.push(0.0)
+        i += 1
+    }
+    SampleDelay { channels: channels, delay_frames: delay_frames, history: history, write: 0 }
+}
+
+/// Clear the delay history to silence.
+pub fn SampleDelay.reset(mut d: SampleDelay) {
+    for i in 0..d.history.len() { d.history[i] = 0.0 }
+    d.write = 0
+}
+
+/// Process interleaved frames: output frame `f` is the input delayed by
+/// `delay_frames`. A zero delay copies input directly.
+pub fn SampleDelay.process(mut d: SampleDelay, input: [f32], mut output: [f32]) -> () fails { AudioMixError } {
+    let ch = d.channels
+    if input.len() != output.len() {
+        fail AudioMixError.OutputLengthMismatch { what: "delay", expected: input.len(), actual: output.len() }
+    }
+    if input.len() % ch != 0 {
+        fail AudioMixError.InputLengthMismatch { expected: input.len() - input.len() % ch, actual: input.len() }
+    }
+    if d.delay_frames == 0 {
+        for i in 0..input.len() { output[i] = input[i] }
+        return
+    }
+    let frames = input.len() / ch
+    let f: u64 = 0
+    while f < frames {
+        let w = d.write
+        let c: u64 = 0
+        while c < ch {
+            let idx = f * ch + c
+            output[idx] = d.history[w * ch + c]
+            d.history[w * ch + c] = input[idx]
+            c += 1
+        }
+        d.write = (d.write + 1) % d.delay_frames
+        f += 1
+    }
+}

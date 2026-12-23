@@ -1,0 +1,218 @@
+namespace freemix.webui
+
+// Port of apps/freemix-web/src/audio_strip.rs: bounded per-input Master strip
+// commands plus the clamping helpers the optimistic strip UI uses.
+
+pub const MIN_GAIN_MILLIDB: i64 = -96_000
+pub const MAX_GAIN_MILLIDB: i64 = 24_000
+pub const MIN_BALANCE_BASIS_POINTS: i64 = -10_000
+pub const MAX_BALANCE_BASIS_POINTS: i64 = 10_000
+pub const MAX_DELAY_SAMPLES: u64 = 48_000
+
+@derive(Copy)
+pub struct AudioStripControls {}
+
+pub fn AudioStripControls.default() -> AudioStripControls {
+    AudioStripControls {}
+}
+
+pub fn clampi64(value: i64, low: i64, high: i64) -> i64 {
+    let bounded = value
+    if bounded < low { bounded = low }
+    if bounded > high { bounded = high }
+    bounded
+}
+
+pub fn clamp_gain_millidb(value: i64) -> i64 {
+    clampi64(value, MIN_GAIN_MILLIDB, MAX_GAIN_MILLIDB)
+}
+
+pub fn clamp_balance_basis_points(value: i64) -> i64 {
+    clampi64(value, MIN_BALANCE_BASIS_POINTS, MAX_BALANCE_BASIS_POINTS)
+}
+
+pub fn clamp_pan_basis_points(value: i64) -> i64 {
+    clampi64(value, MIN_BALANCE_BASIS_POINTS, MAX_BALANCE_BASIS_POINTS)
+}
+
+pub fn clamp_delay_samples(value: u64) -> u64 {
+    if value > MAX_DELAY_SAMPLES { MAX_DELAY_SAMPLES } else { value }
+}
+
+pub fn AudioStripControls.control_state(
+    controls: AudioStripControls,
+    connection: ConnectionState,
+    session: Option<Session>,
+) -> TransitionControlState {
+    if connection == .Ready && session_grants(session, OPERATOR_AUDIO_PERMISSION) {
+        .Enabled
+    } else {
+        .Disabled
+    }
+}
+
+pub fn AudioStripControls.accessibility_label(
+    controls: AudioStripControls,
+    input: freemix.types.InputId,
+) -> str {
+    "Input ${input.value} audio strip"
+}
+
+pub fn AudioStripControls.current_state(
+    controls: AudioStripControls,
+    input: freemix.types.InputId,
+    strips: [InputAudioStripStatus],
+) -> Option<InputAudioStripStatus> {
+    for status in strips {
+        if status.input == input { return .Some(status.clone()) }
+    }
+    .None
+}
+
+pub fn AudioStripControls.command_payload(
+    controls: AudioStripControls,
+    input: freemix.types.InputId,
+    gain_millidb: i64,
+    balance_basis_points: i64,
+    pan_basis_points: i64,
+    muted: bool,
+    soloed: bool,
+    follow_video: bool,
+    delay_samples: u64,
+    sends: AudioSends,
+    connection: ConnectionState,
+    session: Option<Session>,
+) -> Option<DaemonCommand> {
+    if gain_millidb < MIN_GAIN_MILLIDB
+        || gain_millidb > MAX_GAIN_MILLIDB
+        || balance_basis_points < MIN_BALANCE_BASIS_POINTS
+        || balance_basis_points > MAX_BALANCE_BASIS_POINTS
+        || pan_basis_points < MIN_BALANCE_BASIS_POINTS
+        || pan_basis_points > MAX_BALANCE_BASIS_POINTS
+        || delay_samples > MAX_DELAY_SAMPLES
+        || !AudioSends.validate(sends)
+        || !controls.control_state(connection, session).is_enabled()
+    {
+        return .None
+    }
+    .Some(.SetInputAudioStrip {
+        input,
+        gain_millidb,
+        balance_basis_points,
+        pan_basis_points,
+        muted,
+        soloed,
+        follow_video,
+        delay_samples,
+        sends: sends.clone(),
+    })
+}
+
+/// The strip's effective gain in milli-dB after mute and solo rules.
+pub fn mix_gain_millidb(gain_millidb: i64, muted: bool, soloed: bool, any_soloed: bool) -> i64 {
+    let gain = clamp_gain_millidb(gain_millidb)
+    if muted { return MIN_GAIN_MILLIDB }
+    if any_soloed && !soloed { return MIN_GAIN_MILLIDB }
+    gain
+}
+
+pub fn any_strip_soloed(strips: [InputAudioStripStatus]) -> bool {
+    for strip in strips {
+        if strip.soloed { return true }
+    }
+    false
+}
+
+/// Applies a local UI edit to a strip, keeping every field bounded.
+pub fn strip_with_gain(
+    strip: InputAudioStripStatus,
+    gain_millidb: i64,
+) -> InputAudioStripStatus {
+    let out = strip.clone()
+    out.gain_millidb = clamp_gain_millidb(gain_millidb)
+    out
+}
+
+pub fn strip_with_balance(
+    strip: InputAudioStripStatus,
+    balance_basis_points: i64,
+) -> InputAudioStripStatus {
+    let out = strip.clone()
+    out.balance_basis_points = clamp_balance_basis_points(balance_basis_points)
+    out
+}
+
+pub fn strip_with_pan(
+    strip: InputAudioStripStatus,
+    pan_basis_points: i64,
+) -> InputAudioStripStatus {
+    let out = strip.clone()
+    out.pan_basis_points = clamp_pan_basis_points(pan_basis_points)
+    out
+}
+
+pub fn strip_with_muted(
+    strip: InputAudioStripStatus,
+    muted: bool,
+) -> InputAudioStripStatus {
+    let out = strip.clone()
+    out.muted = muted
+    out
+}
+
+pub fn strip_with_soloed(
+    strip: InputAudioStripStatus,
+    soloed: bool,
+) -> InputAudioStripStatus {
+    let out = strip.clone()
+    out.soloed = soloed
+    out
+}
+
+pub fn strip_with_follow_video(
+    strip: InputAudioStripStatus,
+    follow_video: bool,
+) -> InputAudioStripStatus {
+    let out = strip.clone()
+    out.follow_video = follow_video
+    out
+}
+
+pub fn strip_with_delay(
+    strip: InputAudioStripStatus,
+    delay_samples: u64,
+) -> InputAudioStripStatus {
+    let out = strip.clone()
+    out.delay_samples = clamp_delay_samples(delay_samples)
+    out
+}
+
+pub fn strip_with_sends(
+    strip: InputAudioStripStatus,
+    sends: AudioSends,
+) -> InputAudioStripStatus {
+    let out = strip.clone()
+    out.sends = sends.clone()
+    out
+}
+
+pub fn strip_to_command(strip: InputAudioStripStatus) -> DaemonCommand {
+    .SetInputAudioStrip {
+        input: strip.input,
+        gain_millidb: clamp_gain_millidb(strip.gain_millidb),
+        balance_basis_points: clamp_balance_basis_points(strip.balance_basis_points),
+        pan_basis_points: clamp_pan_basis_points(strip.pan_basis_points),
+        muted: strip.muted,
+        soloed: strip.soloed,
+        follow_video: strip.follow_video,
+        delay_samples: clamp_delay_samples(strip.delay_samples),
+        sends: strip.sends.clone(),
+    }
+}
+
+pub fn AudioStripControls.default_strip(
+    controls: AudioStripControls,
+    input: freemix.types.InputId,
+) -> InputAudioStripStatus {
+    InputAudioStripStatus.default_for(input)
+}

@@ -1,0 +1,700 @@
+/// Hermetic tests for `freemix.clock`: cadence, mapping, services, production clocks.
+namespace freemix.clock
+
+test "clock: cadence is exact, drift-free, and boundary consistent" {
+    let ntsc = FrameCadence.new(freemix.types.FPS_5994, ClockTime.from_nanos(0))
+    assert ntsc.time_of_frame(1)?.as_nanos() == 16_683_333
+    assert ntsc.duration_of_frame(0)?.as_nanos() == 16_683_333
+    assert ntsc.duration_of_frame(1)?.as_nanos() == 16_683_333
+    assert ntsc.duration_of_frame(2)?.as_nanos() == 16_683_334
+    let frames: u64 = 60_000 * 60 * 24
+    assert ntsc.time_of_frame(frames)?.as_nanos() == 1_441_440_000_000_000
+    let offset = FrameCadence.new(freemix.types.FPS_2997, ClockTime.from_nanos(7))
+    for frame in [0u64, 1u64, 2u64, 10u64, 1_000u64, 1_000_000u64] {
+        let t = offset.time_of_frame(frame)?
+        assert offset.frame_at_or_before(t)? == frame
+        if frame > 0 {
+            assert offset.frame_at_or_before(ClockTime.from_nanos(t.as_nanos() - 1))? == frame - 1
+        }
+    }
+    let late = FrameCadence.new(freemix.types.FPS_25, ClockTime.from_nanos(100))
+    assert try { let _ = late.frame_at_or_before(ClockTime.from_nanos(99))?; false }
+        catch { CadenceError.BeforeOrigin => true, _ => false }
+    assert late.time_of_frame(25)?.as_nanos() == 1_000_000_100
+    assert late.frame_containing(ClockTime.from_nanos(99)) is .None
+    assert late.frame_containing(ClockTime.from_nanos(100)) == .Some(0u64)
+}
+
+test "clock: long-run cadence property recovers every sampled frame" {
+    verify.property(.{ seed: 131, trials: 100 }) { mut t =>
+        let num = t.uint_span(1, 240)
+        let den = t.uint_span(1, 1001)
+        let frame = t.uint_span(0, 10_000)
+        let rate = freemix.types.FrameRate.make(num, den) ?? freemix.types.FPS_25
+        let cadence = FrameCadence.new(rate, ClockTime.from_nanos(11))
+        let at = cadence.time_of_frame(frame)?
+        cadence.frame_at_or_before(at)? == frame
+    }
+}
+
+test "clock: time, duration, deadlines, and manual clock monotonicity" {
+    assert ClockTime.ZERO.as_nanos() == 0
+    let t = ClockTime.from_nanos(10).checked_add(ClockDuration.from_nanos(5))?
+    assert t.as_nanos() == 15
+    assert ClockTime.from_nanos(10).duration_since(ClockTime.from_nanos(3)) is .Some
+    assert ClockTime.from_nanos(1).duration_since(ClockTime.from_nanos(3)) is .None
+    assert try { let _ = ClockTime.from_nanos(std.u64.MAX).checked_add(ClockDuration.from_nanos(1))?; false }
+        catch { ClockError.Overflow => true, _ => false }
+    let domain = ClockDomainId.from_u64(9)?
+    assert ClockDomainId.get(domain) == 9
+    assert try { let _ = ClockDomainId.from_u64(0)?; false } catch { ClockError.Overflow => true, _ => false }
+    let clock = ManualClock.new(domain, ClockTime.from_nanos(10))
+    assert clock.advance(ClockDuration.from_nanos(5))?.time().as_nanos() == 15
+    assert clock.now().as_nanos() == 15
+    assert clock.domain() == domain
+    assert try { let _ = clock.set(ClockTime.from_nanos(14))?; false }
+        catch { ClockError.TimeRegression { current, attempted } => current.as_nanos() == 15 && attempted.as_nanos() == 14, _ => false }
+    assert clock.now().as_nanos() == 15
+    let maxed = ManualClock.new(domain, ClockTime.from_nanos(std.u64.MAX))
+    assert try { let _ = maxed.advance(ClockDuration.from_nanos(1))?; false } catch { ClockError.Overflow => true, _ => false }
+    assert maxed.now().as_nanos() == std.u64.MAX
+    let deadline = Deadline.at(ClockTime.from_nanos(20))
+    assert deadline.status(ClockTime.from_nanos(12)) is .Pending
+    assert deadline.status(ClockTime.from_nanos(20)) is .Due
+    assert deadline.status(ClockTime.from_nanos(23)) is .Missed
+    assert deadline.is_due(ClockTime.from_nanos(20))
+    assert !deadline.is_due(ClockTime.from_nanos(19))
+    assert Deadline.after(ClockTime.from_nanos(5), ClockDuration.from_nanos(5))?.time().as_nanos() == 10
+}
+
+test "clock: manual clock service and deadline provider layers" {
+    provide { ManualClockRig } {
+        assert ClockSource.now().as_nanos() == 0
+        assert ClockSource.domain().get() == 1
+        assert ClockSource.advance(250)?.time().as_nanos() == 250
+        assert ClockSource.now().as_nanos() == 250
+        assert try { let _ = ClockSource.set(249)?; false }
+            catch { ClockError.TimeRegression { .. } => true, _ => false }
+        assert ClockSource.set(400)?.time().as_nanos() == 400
+        assert DeadlineProvider.wait_until(500) is .Pending
+        assert DeadlineProvider.wait_until(400) is .Due
+        assert DeadlineProvider.wait_until(300) is .Missed
+        assert ClockSource.now().as_nanos() == 400
+        assert DeadlineProvider.polls() == 3
+        assert DeadlineProvider.wait_for(100)?.as_nanos() == 400
+        assert DeadlineProvider.polls() == 4
+        assert try { let _ = ClockSource.advance(std.u64.MAX)?; false } catch { ClockError.Overflow => true, _ => false }
+    }
+}
+
+test "clock: simulation deadline provider advances only the simulation clock" {
+    provide { SimClockRig } {
+        assert DeadlineProvider.wait_for(1_000)?.as_nanos() == 1_000
+        assert ClockSource.now().as_nanos() == 1_000
+        assert DeadlineProvider.wait_until(1_500) is .Due
+        assert ClockSource.now().as_nanos() == 1_500
+        assert DeadlineProvider.wait_until(1_200) is .Missed
+        assert ClockSource.now().as_nanos() == 1_500
+        assert DeadlineProvider.polls() == 3
+        let d = Deadline.after(ClockSource.now(), ClockDuration.from_nanos(750))?
+        assert ClockSource.now().as_nanos() == 1_500
+        assert d.time().as_nanos() == 2_250
+    }
+}
+
+test "clock: affine mapping and drift estimator" {
+    let source = ClockDomainId.from_u64(1)?
+    let master = ClockDomainId.from_u64(2)?
+    let mapping = ClockMapping.new(
+        ClockSnapshot.new(source, ClockTime.from_nanos(1_000)),
+        ClockSnapshot.new(master, ClockTime.from_nanos(10_000)),
+        1_000_000,
+    )?
+    assert mapping.source_domain() == source
+    assert mapping.master_domain() == master
+    assert mapping.drift_ppb() == 1_000_000
+    assert mapping.map_source_nanos(2_000)? == 11_001
+    assert mapping.map_source_nanos(0)? == 8_999
+    assert mapping.source_nanos_at_master(11_001)? == 2_000
+    let source_anchor = mapping.source_anchor()
+    let master_anchor = mapping.master_anchor()
+    assert source_anchor.time().as_nanos() == 1_000
+    assert master_anchor.time().as_nanos() == 10_000
+    assert mapping.map(ClockSnapshot.new(source, ClockTime.from_nanos(2_000)))?.time().as_nanos() == 11_001
+    assert try { let _ = mapping.map(ClockSnapshot.new(master, ClockTime.from_nanos(2_000)))?; 0i64 }
+        catch { MappingError.DomainMismatch => 1i64, _ => 0i64 } == 1
+    assert try { let _ = ClockMapping.new(source_anchor, master_anchor, -1_000_000_000)?; false }
+        catch { MappingError.InvalidRate => true, _ => false }
+    let half = ClockMapping.new(source_anchor, master_anchor, 500_000_000)?
+    assert half.map_source_nanos(999)? == 9_998
+    assert half.source_nanos_at_master(9_998)? == 998
+    assert half.source_nanos_at_master(10_003)? == 1_002
+
+    let estimator = DriftEstimator.new(source, master)
+    estimator.observe(ClockSnapshot.new(source, ClockTime.from_nanos(1_000)), ClockSnapshot.new(master, ClockTime.from_nanos(5_000)))?
+    estimator.observe(ClockSnapshot.new(source, ClockTime.from_nanos(1_001_000)), ClockSnapshot.new(master, ClockTime.from_nanos(1_006_000)))?
+    let drift = estimator.estimated_drift_ppb()?
+    assert drift == std.bigint.BigInt.from_i64(1_000_000)
+    let built = estimator.mapping()?
+    assert built.drift_ppb() == 1_000_000
+    assert built.map(ClockSnapshot.new(source, ClockTime.from_nanos(2_001_000)))?.time().as_nanos() == 2_007_000
+    assert try { let _ = DriftEstimator.new(source, master).mapping()?; 0u64 }
+        catch { MappingError.InsufficientSamples => 1u64, _ => 0u64 } == 1
+    let mutating = DriftEstimator.new(source, master)
+    mutating.observe(ClockSnapshot.new(source, ClockTime.from_nanos(2)), ClockSnapshot.new(master, ClockTime.from_nanos(2)))?
+    assert try { let _ = mutating.observe(ClockSnapshot.new(source, ClockTime.from_nanos(2)), ClockSnapshot.new(master, ClockTime.from_nanos(3)))?; false }
+        catch { MappingError.NonMonotonicSamples => true, _ => false }
+    assert try { let _ = mutating.observe(ClockSnapshot.new(master, ClockTime.from_nanos(4)), ClockSnapshot.new(master, ClockTime.from_nanos(4)))?; false }
+        catch { MappingError.DomainMismatch => true, _ => false }
+}
+
+test "clock: 48 kHz sample clock against 29.97 fps uses exact remainders" {
+    let map = SampleClockMap.new(freemix.types.FPS_2997, 48_000)?
+    assert map.samples_per_frame_num() == 8_008
+    assert map.samples_per_frame_den() == 5
+    assert map.samples_per_frame_x10000() == 16_016_000
+    assert map.frame_for_sample(0)? == 0
+    assert map.frame_for_sample(1_601)? == 0
+    assert map.frame_for_sample(1_602)? == 1
+    assert map.sample_at_frame_start(1)? == 1_602
+    assert map.frames_for_samples(48_048_000)? == 30_000
+    assert map.samples_for_frames(30_000)? == 48_048_000
+    let acc = SampleClockAccumulator.new(map)
+    let total: u64 = 0
+    for _ in 0..30_000 {
+        total += acc.advance_frame()
+        assert acc.phase_remainder() < acc.phase_error_bound()
+        assert acc.phase_error_bound() == 5
+    }
+    assert total == 48_048_000
+    assert acc.samples == 48_048_000
+    assert acc.frames == 30_000
+    assert acc.phase_remainder() == 0
+    let bulk = SampleClockAccumulator.new(map)
+    assert bulk.advance_frames(30_000) == 48_048_000
+    assert bulk.samples == 48_048_000
+    assert try { let _ = SampleClockMap.new(freemix.types.FPS_25, 0)?; false }
+        catch { MappingError.InvalidRate => true, _ => false }
+}
+
+test "clock: clock value parsing, bounds, and saturation" {
+    assert parse_clock_value("90")?.as_nanos() == 90_000_000_000
+    assert parse_clock_value("1:30")?.as_nanos() == 90_000_000_000
+    assert parse_clock_value("1:02:03.5")?.as_nanos() == 3_723_500_000_000
+    assert parse_clock_value("-00:01.25")?.as_nanos() == -1_250_000_000
+    assert parse_clock_value("-0")?.as_nanos() == 0
+    assert parse_clock_value("00:00:00.000000001")?.as_nanos() == 1
+    for bad in ["", "-", "1:2", "1:60", "a", "1.1234567890", "1:2:3:4", "1..2"] {
+        let failed = try { let _ = parse_clock_value(bad)?; false } catch { ClockValueError.Syntax { .. } => true, _ => false }
+        assert failed
+    }
+    assert try { let _ = parse_clock_value("999999999999999999999")?; false }
+        catch { ClockValueError.OutOfRange => true, _ => false }
+    assert ClockValue.MAX.as_nanos() == 359_999_999_999_999_999
+    assert ClockValue.MIN.as_nanos() == -359_999_999_999_999_999
+    assert is_fail_out_of_range()
+    assert ClockValue.from_millis(1_001)?.as_nanos() == 1_001_000_000
+    assert ClockValue.from_secs(2)?.as_nanos() == 2_000_000_000
+    assert ClockValue.from_duration(ClockDuration.from_nanos(500))?.as_nanos() == 500
+    assert ClockValue.from_nanos(-1_999_999)?.as_millis() == -1
+    assert ClockValue.from_nanos(1_999_999)?.as_millis() == 1
+    assert ClockValue.from_nanos(-1)?.is_negative()
+    assert ClockValue.MAX.saturating_add(ClockValue.MAX).as_nanos() == ClockValue.MAX.as_nanos()
+    assert ClockValue.MIN.saturating_sub(ClockValue.MAX).as_nanos() == ClockValue.MIN.as_nanos()
+    assert ClockValue.ZERO.saturating_sub(ClockValue.from_secs(10)?).as_nanos() == -10_000_000_000
+    let d = ClockDuration.from_nanos(MAX_CLOCK_VALUE_NANOS.to_u64())
+    assert ClockValue.from_duration(d)?.as_nanos() == MAX_CLOCK_VALUE_NANOS
+    assert ClockValue.saturating_from_duration(ClockDuration.from_nanos(std.u64.MAX)).as_nanos() == MAX_CLOCK_VALUE_NANOS
+}
+
+priv fn is_fail_out_of_range() -> bool {
+    try { let _ = ClockValue.from_nanos(360_000_000_000_000_000)?; false } catch { ClockValueError.OutOfRange => true, _ => false }
+}
+
+test "clock: duration formatting and drop-frame timecode" {
+    let second: i64 = 1_000_000_000
+    let ms = DurationFormat.MinutesSeconds
+    assert format_duration(ClockValue.from_nanos(10 * second)?, ms, Rounding.Ceil) == "00:10"
+    assert format_duration(ClockValue.from_nanos(9 * second + 1)?, ms, Rounding.Ceil) == "00:10"
+    assert format_duration(ClockValue.from_nanos(9 * second)?, ms, Rounding.Ceil) == "00:09"
+    assert format_duration(ClockValue.from_nanos(1)?, ms, Rounding.Ceil) == "00:01"
+    assert format_duration(ClockValue.from_nanos(0)?, ms, Rounding.Ceil) == "00:00"
+    assert format_duration(ClockValue.from_nanos(-1)?, ms, Rounding.Ceil) == "00:00"
+    assert format_duration(ClockValue.from_nanos(-second)?, ms, Rounding.Ceil) == "-00:01"
+    assert format_duration(ClockValue.from_nanos(-second - 500_000_000)?, ms, Rounding.Ceil) == "-00:01"
+    assert format_duration(ClockValue.from_nanos(95 * second)?, DurationFormat.Seconds, Rounding.Floor) == "95"
+    assert format_duration(ClockValue.from_nanos(5_400 * second)?, DurationFormat.MinutesSeconds, Rounding.Floor) == "90:00"
+    assert format_duration(ClockValue.from_nanos(3_600 * second)?, DurationFormat.Compact, Rounding.Floor) == "1:00:00"
+    assert format_duration(ClockValue.from_nanos(65 * second)?, DurationFormat.Compact, Rounding.Floor) == "1:05"
+    assert format_duration(ClockValue.from_nanos(1_250_000_000)?, DurationFormat.HoursMinutesSecondsMillis, Rounding.Floor) == "00:00:01.250"
+    assert format_duration(ClockValue.from_nanos(1_250_000_000)?, DurationFormat.MinutesSecondsTenths, Rounding.Floor) == "00:01.2"
+    assert format_duration(ClockValue.from_nanos(1_250_000_000)?, DurationFormat.HoursMinutesSecondsTenths, Rounding.Floor) == "00:00:01.2"
+    let df = DurationFormat.HoursMinutesSecondsDropFrame(freemix.types.FPS_2997)
+    for case in [
+        (0u64, "00:00:00:00"),
+        (1_799u64, "00:00:59:29"),
+        (1_800u64, "00:01:00:02"),
+        (3_597u64, "00:01:59:29"),
+        (3_598u64, "00:02:00:02"),
+        (17_982u64, "00:10:00:00"),
+    ] {
+        let value = ClockValue.from_nanos(df_frame_nanos(case.0))?
+        assert format_duration(value, df, Rounding.Floor) == case.1
+    }
+    let df59 = DurationFormat.HoursMinutesSecondsDropFrame(freemix.types.FPS_5994)
+    assert format_duration(ClockValue.from_nanos(df_frame_nanos_60(3_600))?, df59, Rounding.Floor) == "00:01:00:04"
+    let non_drop = DurationFormat.HoursMinutesSecondsDropFrame(freemix.types.FPS_25)
+    let v25 = ClockValue.from_nanos(1_000_000_000)?
+    assert format_duration(v25, non_drop, Rounding.Floor) == "00:00:01:00"
+    let frames = DurationFormat.HoursMinutesSecondsFrames(freemix.types.FPS_25)
+    assert format_duration(ClockValue.from_nanos(1_200_000_000)?, frames, Rounding.Floor) == "00:00:01:05"
+    let neg_ntsc = ClockValue.from_nanos(-df_frame_nanos(1_799))?
+    assert format_duration(neg_ntsc, df, Rounding.Floor) == "-00:00:59:29"
+}
+
+test "clock: civil time and time-of-day formatting" {
+    let epoch = UtcInstant.UNIX_EPOCH
+    assert epoch.unix_seconds() == 0
+    assert epoch.subsec_nanos() == 0
+    assert epoch.to_civil(0).weekday == Weekday.Thursday
+    assert epoch.to_civil(0).weekday.short_name() == "Thu"
+    let instant = UtcInstant.from_utc_civil(2026, 3, 8, 6, 59, 59, 0)?
+    let local = instant.to_civil(-5 * 3_600)
+    assert local.year == 2026 && local.month == 3 && local.day == 8
+    assert local.hour == 1 && local.minute == 59 && local.second == 59
+    assert local.weekday == Weekday.Sunday
+    assert format_time_of_day(local, TimeOfDayFormat.Hours24) == "01:59:59"
+    assert format_time_of_day(local, TimeOfDayFormat.Hours24Minutes) == "01:59"
+    assert format_time_of_day(local, TimeOfDayFormat.Hours12) == "1:59:59 AM"
+    assert format_time_of_day(local, TimeOfDayFormat.Hours12Minutes) == "1:59 AM"
+    assert format_time_of_day(local, TimeOfDayFormat.Date) == "2026-03-08"
+    assert format_time_of_day(local, TimeOfDayFormat.Rfc3339) == "2026-03-08T01:59:59-05:00"
+    assert try { let _ = UtcInstant.new(0, 1_000_000_000)?; false } catch { CivilError.InvalidNanos => true, _ => false }
+    assert try { let _ = UtcInstant.from_unix_seconds(253_402_300_800)?; false } catch { CivilError.OutOfRange => true, _ => false }
+    let before = UtcInstant.from_unix_nanos(std.bigint.BigInt.from_i64(-1))?
+    assert before.unix_seconds() == -1 && before.subsec_nanos() == 999_999_999
+    assert days_from_civil(1970, 1, 1) == 0
+    assert days_from_civil(1, 1, 1) == -719_162
+    assert civil_from_days(0) == (1970i32, 1u8, 1u8)
+    assert is_leap_year(2024) && !is_leap_year(2025)
+    assert days_in_month(2024, 2) == 29 && days_in_month(2025, 2) == 28
+    let wall = ManualWallClock.new(epoch)
+    wall.set(instant)
+    assert wall.utc_now() == instant
+    let mc = ManualClock.new(ClockDomainId.ONE, ClockTime.from_nanos(77))
+    let reading = TimeReading.from_clock(mc, wall)
+    assert reading.monotonic.as_nanos() == 77
+    assert reading.utc.unix_seconds() == instant.unix_seconds()
+}
+
+test "clock: civil nanos/range errors are reported" {
+    assert try { let _ = UtcInstant.new(0, 1_000_000_000)?; false } catch { CivilError.InvalidNanos => true, _ => false }
+    assert try { let _ = UtcInstant.from_unix_seconds(253_402_300_800)?; false } catch { CivilError.OutOfRange => true, _ => false }
+    assert try { let _ = UtcInstant.from_utc_civil(2026, 2, 29, 0, 0, 0, 0)?; false } catch { CivilError.OutOfRange => true, _ => false }
+    assert try { let _ = UtcInstant.from_utc_civil(2026, 1, 1, 24, 0, 0, 0)?; false } catch { CivilError.OutOfRange => true, _ => false }
+}
+
+test "clock: countdown timer stops at target and records exact expiry" {
+    let one: i64 = 1_000_000_000
+    let preset = ClockValue.from_secs(3)?
+    let config = TimerConfig.countdown(preset, OverrunPolicy.StopAtTarget)
+    let timer = Timer.new(config)?
+    assert timer.config() == config
+    let snap = timer.snapshot(ClockTime.from_nanos(0))
+    assert snap.phase == TimerPhase.Idle && snap.value.as_nanos() == 3 * one && !snap.expired
+    timer.start(ClockTime.from_nanos(100))?
+    assert timer.snapshot(ClockTime.from_nanos(600_000_100)).value.as_nanos() == 2_400_000_000
+    assert timer.snapshot(ClockTime.from_nanos(3_000_000_100)).phase == TimerPhase.Expired
+    assert timer.snapshot(ClockTime.from_nanos(4_000_000_100)).value.as_nanos() == 0
+    let events = timer.poll(ClockTime.from_nanos(5_000_000_100))?
+    assert events.len() == 1
+    assert events[0] is .Expired { at } && at.as_nanos() == 3_000_000_100
+    assert timer.poll(ClockTime.from_nanos(6_000_000_100))?.len() == 0
+    assert try { let _ = timer.start(ClockTime.from_nanos(6_000_000_200))?; false }
+        catch { TimerError.Expired => true, _ => false }
+    timer.reset(ClockTime.from_nanos(7_000_000_100))?
+    assert timer.snapshot(ClockTime.from_nanos(7_000_000_100)).phase == TimerPhase.Idle
+    assert timer.snapshot(ClockTime.from_nanos(7_000_000_100)).value.as_nanos() == 3 * one
+    timer.start(ClockTime.from_nanos(8_000_000_000))?
+    timer.pause(ClockTime.from_nanos(8_500_000_000))?
+    assert timer.snapshot(ClockTime.from_nanos(9_000_000_000)).phase == TimerPhase.Paused
+    assert timer.snapshot(ClockTime.from_nanos(9_000_000_000)).value.as_nanos() == 2_500_000_000
+    timer.start(ClockTime.from_nanos(9_000_000_000))?
+    assert timer.snapshot(ClockTime.from_nanos(9_500_000_000)).value.as_nanos() == 2_000_000_000
+    assert try { let _ = timer.poll(ClockTime.from_nanos(8_999_999_999))?; 0u64 }
+        catch { TimerError.TimeRegression { .. } => 1u64, _ => 0u64 } == 1
+}
+
+test "clock: timer overrun, count-up, set_value, adjust, presets, and event cap" {
+    let one: i64 = 1_000_000_000
+    let over = Timer.new(TimerConfig.countdown(ClockValue.from_secs(2)?, OverrunPolicy.Continue))?
+    over.start(ClockTime.from_nanos(0))?
+    assert over.snapshot(ClockTime.from_nanos((3 * one).to_u64())).value.as_nanos() == -one
+    assert over.snapshot(ClockTime.from_nanos((3 * one).to_u64())).expired
+    assert over.snapshot(ClockTime.from_nanos((3 * one).to_u64())).phase == TimerPhase.Running
+    let events = over.poll(ClockTime.from_nanos((4 * one).to_u64()))?
+    assert events.len() == 1
+    let up = Timer.new(TimerConfig.count_up_to(ClockValue.ZERO, ClockValue.from_secs(2)?, OverrunPolicy.StopAtTarget))?
+    up.start(ClockTime.from_nanos(0))?
+    assert up.snapshot(ClockTime.from_nanos((2 * one).to_u64())).phase == TimerPhase.Expired
+    assert try { let _ = up.set_value(ClockTime.from_nanos((2 * one).to_u64()), ClockValue.from_secs(3)?)?; false }
+        catch { TimerError.ValueOutOfRange => true, _ => false }
+    up.reset(ClockTime.from_nanos((3 * one).to_u64()))?
+    up.set_preset(ClockTime.from_nanos((4 * one).to_u64()), ClockValue.from_secs(1)?)?
+    assert up.snapshot(ClockTime.from_nanos((4 * one).to_u64())).value.as_nanos() == one
+    up.set_value(ClockTime.from_nanos((5 * one).to_u64()), ClockValue.from_secs(2)?)?
+    assert up.snapshot(ClockTime.from_nanos((5 * one).to_u64())).expired
+    let watch = Timer.new(TimerConfig.stopwatch())?
+    watch.start(ClockTime.from_nanos(0))?
+    watch.adjust(ClockTime.from_nanos(500_000_000), ClockValue.from_secs(1)?)?
+    assert watch.snapshot(ClockTime.from_nanos(500_000_000)).value.as_nanos() == 1_500_000_000
+    watch.adjust(ClockTime.from_nanos(500_000_000), ClockValue.from_secs(-5)?)?
+    assert watch.snapshot(ClockTime.from_nanos(500_000_000)).value.as_nanos() == 0
+    assert try { let _ = Timer.new(TimerConfig.countdown(ClockValue.from_secs(-1)?, OverrunPolicy.Continue))?; false }
+        catch { TimerError.NegativePreset => true, _ => false }
+    assert try { let _ = Timer.new(TimerConfig.count_up_to(ClockValue.from_secs(2)?, ClockValue.from_secs(2)?, OverrunPolicy.Continue))?; false }
+        catch { TimerError.LimitNotAbovePreset => true, _ => false }
+    let limited = Timer.new(TimerConfig.count_up_to(ClockValue.ZERO, ClockValue.from_secs(1)?, OverrunPolicy.Continue))?
+    limited.start(ClockTime.from_nanos(0))?
+    for t in [100u64, 200u64, 300u64, 400u64, 500u64, 600u64, 700u64, 800u64, 900u64, 1_000u64] {
+        let _ = limited.set_value(ClockTime.from_nanos(t), ClockValue.from_secs(1)?)?
+        let _ = limited.reset(ClockTime.from_nanos(t))?
+    }
+    // Events cap: MAX_PENDING_TIMER_EVENTS retained.
+    limited.start(ClockTime.from_nanos(1_001))?
+    for i in 0..10u64 {
+        let at = 1_001 + i * 10
+        let _ = limited.set_value(ClockTime.from_nanos(at), ClockValue.ZERO)?
+        let _ = limited.set_value(ClockTime.from_nanos(at + 1), ClockValue.from_secs(1)?)?
+        let _ = limited.reset(ClockTime.from_nanos(at + 2))?
+    }
+    assert MAX_PENDING_TIMER_EVENTS == 8
+}
+
+test "clock: session timer tracks active and paused time across sessions" {
+    let one: u64 = 1_000_000_000
+    let timer = SessionTimer.new()
+    let s0 = timer.snapshot(ClockTime.from_nanos(0))
+    assert !s0.active && !s0.paused && s0.session.as_nanos() == 0 && s0.sessions == 0
+    timer.start(ClockTime.from_nanos(100))?
+    timer.start(ClockTime.from_nanos(200))?
+    let s1 = timer.snapshot(ClockTime.from_nanos((5 * one)))
+    assert s1.active && !s1.paused && s1.sessions == 1
+    assert s1.session.as_nanos() == (5 * one - 100).to_i64()
+    timer.pause(ClockTime.from_nanos((5 * one)))?
+    timer.pause(ClockTime.from_nanos(6 * one))?
+    let s2 = timer.snapshot(ClockTime.from_nanos(7 * one))
+    assert s2.active && s2.paused && s2.session.as_nanos() == (5 * one - 100).to_i64()
+    timer.resume(ClockTime.from_nanos(8 * one))?
+    timer.stop(ClockTime.from_nanos(9 * one))?
+    let s3 = timer.snapshot(ClockTime.from_nanos(20 * one))
+    assert !s3.active && s3.session.as_nanos() == (6 * one - 100).to_i64()
+    assert s3.total.as_nanos() == s3.session.as_nanos()
+    timer.start(ClockTime.from_nanos(21 * one))?
+    timer.stop(ClockTime.from_nanos(22 * one))?
+    let s4 = timer.snapshot(ClockTime.from_nanos(23 * one))
+    assert s4.sessions == 2
+    assert s4.session.as_nanos() == 1 * one.to_i64()
+    assert s4.total.as_nanos() == (6 * one - 100).to_i64() + one.to_i64()
+    timer.start(ClockTime.from_nanos(24 * one))?
+    timer.clear(ClockTime.from_nanos(25 * one))?
+    let s5 = timer.snapshot(ClockTime.from_nanos(26 * one))
+    assert s5.sessions == 1 && s5.active
+    assert s5.session.as_nanos() == one.to_i64()
+    assert try { let _ = timer.start(ClockTime.from_nanos(24 * one))?; false }
+        catch { SessionError.TimeRegression { .. } => true }
+}
+
+test "clock: media progress clamps, speeds, and frame conversion" {
+    let ms = MediaProgress.with_range(1_500_000_000, 10_000_000_000, 1_000_000_000, 9_000_000_000)?
+    assert ms.elapsed().as_nanos() == 500_000_000
+    assert ms.length().as_nanos() == 8_000_000_000
+    assert ms.remaining().as_nanos() == 7_500_000_000
+    assert ms.speed_basis_points() == NORMAL_PLAYBACK_BASIS_POINTS
+    assert !ms.is_finished()
+    let fast = ms.with_speed(20_000)?
+    assert fast.remaining().as_nanos() == 3_750_000_000
+    let slow = ms.with_speed(3_000)?
+    assert slow.remaining().as_nanos() == 25_000_000_000
+    let one_ns = MediaProgress.with_range(0, 1, 0, 1)?
+    assert one_ns.with_speed(3_000)?.remaining().as_nanos() == 4
+    let finished = MediaProgress.with_range(9_500_000_000, 10_000_000_000, 1_000_000_000, 9_000_000_000)?
+    assert finished.is_finished() && finished.remaining().as_nanos() == 0
+    assert finished.elapsed().as_nanos() == 8_000_000_000
+    let empty = MediaProgress.with_range(0, 0, 0, 0)?
+    assert empty.is_finished() && empty.length().as_nanos() == 0
+    let by_frames = MediaProgress.from_frames(25, 50, freemix.types.FPS_25)?
+    assert by_frames.length().as_nanos() == 2_000_000_000
+    let zero_media = MediaProgress.new(0, 0)?
+    assert try { let _ = zero_media.with_speed(1)?; false }
+        catch { MediaProgressError.InvalidSpeed => true, _ => false }
+    assert try { let _ = MediaProgress.with_range(0, 10, 5, 4)?; false }
+        catch { MediaProgressError.InvalidRange => true, _ => false }
+    assert try { let _ = MediaProgress.new(MAX_CLOCK_VALUE_NANOS.to_u64() + 1, 0)?; false }
+        catch { MediaProgressError.OutOfRange => true, _ => false }
+}
+
+priv fn push_ascii(mut v: Vec<u8>, s: str) {
+    let i: u64 = 0
+    while i < s.len() {
+        v.push(s.byte(i))
+        i += 1
+    }
+}
+
+priv fn df_frame_nanos(frame: u64) -> i64 {
+    let nanos = std.bigint.BigInt.from_u64(frame)
+        .mul(std.bigint.BigInt.from_u64(1_001))
+        .mul(std.bigint.BigInt.from_i64(1_000_000_000))
+        .div(std.bigint.BigInt.from_u64(30_000)) ?? std.bigint.BigInt.zero()
+    try { nanos.to_i64_checked()? } catch { std.Overflow {} => 0 }
+}
+
+priv fn df_frame_nanos_60(frame: u64) -> i64 {
+    let nanos = std.bigint.BigInt.from_u64(frame)
+        .mul(std.bigint.BigInt.from_u64(1_001))
+        .mul(std.bigint.BigInt.from_i64(1_000_000_000))
+        .div(std.bigint.BigInt.from_u64(60_000)) ?? std.bigint.BigInt.zero()
+    try { nanos.to_i64_checked()? } catch { std.Overflow {} => 0 }
+}
+
+test "clock: POSIX time zones resolve northern and southern daylight rules" {
+    let est = TimeZone.parse_posix("EST5EDT,M3.2.0,M11.1.0")?
+    assert est.abbreviation() == "EST"
+    assert est.utc_offset_seconds() == -18_000
+    let before = UtcInstant.from_utc_civil(2026, 3, 8, 6, 59, 59, 0)?
+    let after = UtcInstant.from_utc_civil(2026, 3, 8, 7, 0, 0, 0)?
+    let r_before = est.resolve(before)
+    let r_after = est.resolve(after)
+    assert r_before.utc_offset_seconds == -18_000 && r_before.abbreviation == "EST" && !r_before.is_dst
+    assert r_after.utc_offset_seconds == -14_400 && r_after.abbreviation == "EDT" && r_after.is_dst
+    let autumn_before = UtcInstant.from_utc_civil(2026, 11, 1, 5, 59, 59, 0)?
+    let autumn_after = UtcInstant.from_utc_civil(2026, 11, 1, 6, 0, 0, 0)?
+    assert est.resolve(autumn_before).is_dst
+    assert !est.resolve(autumn_after).is_dst
+    assert est.to_local(after).hour == 3 && est.to_local(after).minute == 0
+    let canonical = est.to_tz_string()
+    assert canonical == "EST5EDT,M3.2.0,M11.1.0"
+    let round = TimeZone.parse_posix(canonical)?
+    assert round.to_tz_string() == canonical
+    let utc = TimeZone.utc()
+    assert utc.abbreviation() == "UTC" && utc.utc_offset_seconds() == 0
+    assert utc.resolve(after).utc_offset_seconds == 0
+    let fixed = TimeZone.fixed("IST", 19_800)?
+    assert fixed.resolve(after).utc_offset_seconds == 19_800
+    let south = TimeZone.parse_posix("CET-1CEST,M3.5.0,M10.5.0/3")?
+    let january = UtcInstant.from_utc_civil(2026, 1, 15, 12, 0, 0, 0)?
+    let july = UtcInstant.from_utc_civil(2026, 7, 15, 12, 0, 0, 0)?
+    assert south.resolve(january).utc_offset_seconds == 3_600
+    assert south.resolve(july).utc_offset_seconds == 7_200
+    assert south.resolve(july).abbreviation == "CEST"
+    let parsed = TimeZone.parse_posix("AET-10AEDT,M10.1.0,M4.1.0/3")?
+    let their_summer = UtcInstant.from_utc_civil(2026, 1, 15, 0, 0, 0, 0)?
+    assert parsed.resolve(their_summer).is_dst
+    let their_winter = UtcInstant.from_utc_civil(2026, 7, 15, 0, 0, 0, 0)?
+    assert !parsed.resolve(their_winter).is_dst
+    assert try { let _ = TimeZone.parse_posix("EST5EDT")?; false }
+        catch { ZoneError.MissingRule => true, _ => false }
+    assert try { let _ = TimeZone.parse_posix("1BAD")?; false }
+        catch { ZoneError.InvalidAbbreviation => true, _ => false }
+    assert try { let _ = TimeZone.parse_posix("EST5EDT,M3.2.0,M11.1.0,extra")?; false }
+        catch { ZoneError.Syntax { .. } => true, _ => false }
+    assert try { let _ = TimeZone.fixed("A", 90_000_000)?; false }
+        catch { ZoneError.OffsetOutOfRange => true, _ => false }
+}
+
+test "clock: TZif parses minimal file and rejects malformed headers" {
+    let bytes: Vec<u8> = []
+    push_ascii(mut bytes, "TZif")
+    bytes.push(0u8)
+    for _ in 0..15 { bytes.push(0u8) }
+    // counts: ttisgmt, ttisstd, leap, timecnt, typecnt, charcnt (big-endian u32)
+    for n in [0u32, 0u32, 0u32, 0u32, 1u32, 4u32] {
+        bytes.push((n >> 24).to_u8())
+        bytes.push((n >> 16).to_u8())
+        bytes.push((n >> 8).to_u8())
+        bytes.push(n.to_u8())
+    }
+    // type: offset 3600, isdst 0, abbrev index 0
+    for b in [0u8, 0u8, 14u8, 16u8] { bytes.push(b) }
+    bytes.push(0u8)
+    bytes.push(0u8)
+    push_ascii(mut bytes, "IST")
+    bytes.push(0u8)
+    let zone = TzifZone.from_bytes(bytes)?
+    assert zone.transition_count() == 0
+    let kind = match zone.offset_at(0) {
+        .Some(k) => k,
+        .None => { assert false; return }
+    }
+    assert kind.offset_seconds == 3_600 && !kind.is_dst && kind.abbreviation == "IST"
+    assert zone.local_at(100) == .Some(3_700i64)
+    let types = zone.types()
+    assert types.len() == 1 && types[0].abbreviation == "IST"
+    assert try { let _ = TzifZone.from_bytes([1u8, 2u8])?; false }
+        catch { TzifError.Header => true, _ => false }
+}
+
+test "clock: production clock registry commands and readings" {
+    let clocks = ProductionClocks.new()
+    let name = ClockName.new("Countdown")?
+    assert name.as_str() == "Countdown"
+    assert try { let _ = ClockName.new("bad.name")?; false }
+        catch { ClockNameError.InvalidCharacter => true, _ => false }
+    assert try { let _ = ClockName.new("")?; false } catch { ClockNameError.Empty => true, _ => false }
+    let timer = ProductionClock.timer(TimerConfig.countdown(ClockValue.from_secs(5)?, OverrunPolicy.StopAtTarget), DurationFormat.MinutesSeconds)?
+    clocks.insert(name.clone(), timer)?
+    let local_name = ClockName.new("Local")?
+    let zone = TimeZone.parse_posix("EST5EDT,M3.2.0,M11.1.0")?
+    clocks.insert(local_name.clone(), ProductionClock.time_of_day(zone, TimeOfDayFormat.Hours24Minutes))?
+    let media_name = ClockName.new("Media")?
+    clocks.insert(media_name.clone(), ProductionClock.media_remaining(DurationFormat.HoursMinutesSecondsMillis))?
+    let session_name = ClockName.new("Rec")?
+    clocks.insert(session_name.clone(), ProductionClock.session(SessionKind.Recording, DurationFormat.MinutesSeconds))?
+    assert clocks.len() == 4
+    assert clocks.names()[0].as_str() == "Countdown"
+    assert clocks.names()[1].as_str() == "Local"
+    assert clocks.get(name.clone()) is .Some
+    assert try { let _ = clocks.insert(name.clone(), timer.clone())?; false }
+        catch { ProductionClockError.DuplicateClock { .. } => true, _ => false }
+    clocks.apply(name.clone(), ClockCommand.Start, ClockTime.from_nanos(0))?
+    assert clocks.reading(name.clone(), TimeReading.new(ClockTime.from_nanos(1_500_000_000), UtcInstant.UNIX_EPOCH)) is .Some
+    let timer_reading = match clocks.reading(name.clone(), TimeReading.new(ClockTime.from_nanos(1_500_000_000), UtcInstant.UNIX_EPOCH)) {
+        .Some(r) => r,
+        .None => { assert false; return }
+    }
+    assert timer_reading.kind == ClockKind.Timer
+    assert timer_reading.state == ReadingState.Running
+    assert timer_reading.text == "00:04"
+    assert timer_reading.value is .Some
+    let bindings = timer_reading.binding_values()
+    assert bindings.len() == 5
+    let utc = UtcInstant.from_utc_civil(2026, 3, 8, 7, 0, 0, 0)?
+    let reading = TimeReading.new(ClockTime.from_nanos(2_000_000_000), utc)
+    let local_reading = clocks.reading(local_name.clone(), reading)
+    assert local_reading is .Some
+    let zone_text = match local_reading { .Some(r) => r.text, .None => "" }
+    assert zone_text == "03:00"
+    let alt = clocks.reading_with_format(local_name.clone(), reading, DisplayFormat.TimeOfDay(TimeOfDayFormat.Hours12))?
+    assert alt.kind == ClockKind.TimeOfDay
+    assert try { let _ = clocks.reading_with_format(local_name.clone(), reading, DisplayFormat.Duration(DurationFormat.MinutesSeconds))?; false }
+        catch { ProductionClockError.FormatMismatch => true, _ => false }
+    clocks.apply(local_name.clone(), ClockCommand.SetFormat(DisplayFormat.TimeOfDay(TimeOfDayFormat.Hours24)), ClockTime.from_nanos(2_000_000_000))?
+    clocks.apply(media_name.clone(), ClockCommand.UpdateMedia(.Some(MediaProgress.new(2_000_000_000, 10_000_000_000)?)), ClockTime.from_nanos(2_000_000_000))?
+    let media_reading = clocks.reading(media_name.clone(), reading)
+    assert media_reading is .Some
+    let media_text = match media_reading { .Some(r) => r.text, .None => "" }
+    assert media_text == "00:00:08.000"
+    clocks.apply(session_name.clone(), ClockCommand.SessionStarted, ClockTime.from_nanos(2_000_000_000))?
+    clocks.apply(session_name.clone(), ClockCommand.SessionPaused, ClockTime.from_nanos(3_000_000_000))?
+    let session_reading = clocks.reading(session_name.clone(), TimeReading.new(ClockTime.from_nanos(4_000_000_000), utc))
+    assert session_reading is .Some
+    let s_text = match session_reading { .Some(r) => r.text, .None => "" }
+    assert s_text == "00:01"
+    clocks.apply(session_name.clone(), ClockCommand.SessionStopped, ClockTime.from_nanos(4_000_000_000))?
+    assert clocks.readings(reading).len() == 4
+    assert try { let _ = clocks.apply(name.clone(), ClockCommand.Pause, ClockTime.from_nanos(1_000_000_000))?; false }
+        catch { ProductionClockError.TimeRegression { .. } => true, _ => false }
+    let events = clocks.poll(ClockTime.from_nanos(10_000_000_000))?
+    assert events.len() == 1
+    assert try { let _ = clocks.apply(ClockName.new("Missing")?, ClockCommand.Reset, ClockTime.from_nanos(11_000_000_000))?; false }
+        catch { ProductionClockError.UnknownClock(_) => true, _ => false }
+    assert try { let _ = clocks.apply(media_name.clone(), ClockCommand.Start, ClockTime.from_nanos(11_000_000_000))?; false }
+        catch { ProductionClockError.UnsupportedCommand { .. } => true, _ => false }
+    let removed = clocks.remove(name)?
+    assert removed is .Timer { .. }
+    assert clocks.len() == 3
+}
+
+
+test "clock: project clock validation mirrors the persisted contract" {
+    let valid = ProjectClock {
+        name: "Countdown",
+        kind: ProjectClockKind.Timer {
+            direction: ProjectClockDirection.CountDown,
+            preset_nanos: 300_000_000_000,
+            limit_nanos: Option.None,
+            overrun: ProjectClockOverrun.StopAtTarget,
+            format: ProjectDurationFormat.MinutesSeconds,
+        },
+    }
+    let local = ProjectClock {
+        name: "Local",
+        kind: ProjectClockKind.TimeOfDay { zone: "EST5EDT,M3.2.0,M11.1.0", format: ProjectTimeFormat.Hours24 },
+    }
+    let initial: Vec<ProjectClock> = []
+    initial.push(valid.clone())
+    initial.push(local)
+    validate_project_clocks(initial)?
+    assert ProjectClockDirection.CountUp.token() == "count_up"
+    assert ProjectClockDirection.from_token("count_down") is .Some
+    assert ProjectClockOverrun.Continue.token() == "continue"
+    assert ProjectClockOverrun.from_token("bogus") is .None
+    assert ProjectSessionKind.MultiCorder.token() == "multicorder"
+    assert ProjectSessionKind.from_token("stream") is .Some
+    assert ProjectDurationFormat.Compact.token() == "compact"
+    assert ProjectDurationFormat.from_token("seconds") is .Some
+    assert ProjectTimeFormat.Rfc3339.token() == "rfc3339"
+    assert ProjectTimeFormat.from_token("date") is .Some
+    assert MAX_PROJECT_CLOCKS == 256 && MAX_PROJECT_CLOCK_NANOS == 359_999_999_999_999_999
+    let bad_name = ProjectClock {
+        name: "bad.name",
+        kind: ProjectClockKind.Session { kind: ProjectSessionKind.Stream, format: ProjectDurationFormat.Compact },
+    }
+    let bad_names: Vec<ProjectClock> = []
+    bad_names.push(bad_name)
+    assert try { let _ = validate_project_clocks(bad_names)?; false }
+        catch { ProjectClockError.InvalidName { .. } => true, _ => false }
+    let dupes: Vec<ProjectClock> = []
+    dupes.push(valid.clone())
+    dupes.push(valid.clone())
+    assert try { let _ = validate_project_clocks(dupes)?; false }
+        catch { ProjectClockError.DuplicateName { .. } => true, _ => false }
+    let bad_zone = ProjectClock {
+        name: "Z",
+        kind: ProjectClockKind.TimeOfDay { zone: "", format: ProjectTimeFormat.Hours24 },
+    }
+    let bad_zones: Vec<ProjectClock> = []
+    bad_zones.push(bad_zone)
+    assert try { let _ = validate_project_clocks(bad_zones)?; false }
+        catch { ProjectClockError.EmptyZone { .. } => true, _ => false }
+    let bad_value = ProjectClock {
+        name: "V",
+        kind: ProjectClockKind.Timer {
+            direction: ProjectClockDirection.CountUp,
+            preset_nanos: -1,
+            limit_nanos: Option.None,
+            overrun: ProjectClockOverrun.Continue,
+            format: ProjectDurationFormat.Seconds,
+        },
+    }
+    let bad_values: Vec<ProjectClock> = []
+    bad_values.push(bad_value)
+    assert try { let _ = validate_project_clocks(bad_values)?; false }
+        catch { ProjectClockError.ValueOutOfRange { .. } => true, _ => false }
+    let bad_limit = ProjectClock {
+        name: "L",
+        kind: ProjectClockKind.Timer {
+            direction: ProjectClockDirection.CountUp,
+            preset_nanos: 100,
+            limit_nanos: Option.Some(50),
+            overrun: ProjectClockOverrun.Continue,
+            format: ProjectDurationFormat.Seconds,
+        },
+    }
+    let bad_limits: Vec<ProjectClock> = []
+    bad_limits.push(bad_limit)
+    assert try { let _ = validate_project_clocks(bad_limits)?; false }
+        catch { ProjectClockError.InvalidLimit { .. } => true, _ => false }
+    let bad_rate = ProjectClock {
+        name: "F",
+        kind: ProjectClockKind.MediaRemaining {
+            input: Option.None,
+            format: ProjectDurationFormat.HoursMinutesSecondsDropFrame { numerator: 25, denominator: 1 },
+        },
+    }
+    let bad_rates: Vec<ProjectClock> = []
+    bad_rates.push(bad_rate)
+    assert try { let _ = validate_project_clocks(bad_rates)?; false }
+        catch { ProjectClockError.InvalidFrameRate { .. } => true, _ => false }
+}

@@ -1,0 +1,250 @@
+namespace freemix.automation
+
+priv fn st_input(v: u64) -> freemix.types.InputId {
+    freemix.types.InputId { value: v }
+}
+
+priv fn st_chord_f1() -> Chord fails { ChordError } {
+    Chord.single("F1", Modifiers.control())?
+}
+
+test "modifiers and chord conflicts" {
+    let ctrl = Modifiers.control()
+    let union = ctrl.union(Modifiers.shift())
+    assert union.has(MOD_CONTROL)
+    assert union.has(MOD_SHIFT)
+    assert !union.has(MOD_ALT)
+    assert !Modifiers.none().has(MOD_CONTROL)
+    assert Modifiers.control().union(Modifiers.alt()).bits == 3
+    let empty = try { let _ = Chord.new([])?; false } catch { ChordError.Empty => true, _ => false }
+    assert empty
+    let many = try {
+        let _ = Chord.new([
+            KeyStroke.new("a", Modifiers.none()),
+            KeyStroke.new("b", Modifiers.none()),
+            KeyStroke.new("c", Modifiers.none()),
+            KeyStroke.new("d", Modifiers.none()),
+            KeyStroke.new("e", Modifiers.none())
+        ])?
+        false
+    } catch { ChordError.TooLong { .. } => true, _ => false }
+    assert many
+    let a = Chord.single("g", Modifiers.control())?
+    let b = Chord.single("g", Modifiers.control())?
+    let prefix = Chord.new([KeyStroke.new("g", Modifiers.control()), KeyStroke.new("o", Modifiers.none())])?
+    let other = Chord.single("g", Modifiers.alt())?
+    assert a.conflict(b) is .Some(.Exact)
+    assert a.conflict(prefix) is .Some(.Prefix)
+    assert a.conflict(other) is .None
+}
+
+priv fn st_shortcut_binding(id: str, scope: ShortcutScope, chord: Chord, value: i64) -> ShortcutBinding {
+    ShortcutBinding.new(
+        id
+        scope
+        chord
+        ShortcutAction {
+            action: Action.Custom { id: 1, value }
+            class: .Discrete
+            delay_ms: 0
+        }
+    )
+}
+
+test "shortcut registry conflicts local precedence and resolve" {
+    let reg = ShortcutRegistry.new()
+    let global = st_shortcut_binding("global", .Global, st_chord_f1()?, 1)
+    reg.insert(global)?
+    assert reg.len() == 1
+    let local = st_shortcut_binding("local", .Local { name: "live" }, st_chord_f1()?, 2)
+    // A local binding on the same chord overlaps global and is refused.
+    let conflict = try { reg.insert(local)?; false }
+        catch { ShortcutError.Conflict { .. } => true, _ => false }
+    assert conflict
+    // A different chord in a local scope coexist; a different local scope can reuse chord.
+    let local2 = st_shortcut_binding("local2", .Local { name: "live" }, Chord.single("F2", Modifiers.none())?, 3)
+    reg.insert(local2)?
+    let separate = st_shortcut_binding("sep", .Local { name: "replay" }, Chord.single("F2", Modifiers.none())?, 4)
+    reg.insert(separate)?
+    // Each local scope resolves its own binding on the shared F2 chord.
+    let resolved = reg.resolve(.Some("replay"), Chord.single("F2", Modifiers.none())?)
+    match resolved {
+        .Some(binding) => assert binding.id == "sep"
+        .None => assert false
+    }
+    match reg.resolve(.Some("live"), Chord.single("F2", Modifiers.none())?) {
+        .Some(binding) => assert binding.id == "local2"
+        .None => assert false
+    }
+    match reg.resolve(.Some("nope"), st_chord_f1()?) {
+        .Some(binding) => assert binding.id == "global"
+        .None => assert false
+    }
+    assert reg.resolve(.None, Chord.single("F9", Modifiers.none())?) is .None
+    let dup = try { reg.insert(st_shortcut_binding("global", .Local { name: "x" }, Chord.single("F9", Modifiers.none())?, 9))?; false }
+        catch { ShortcutError.DuplicateId { .. } => true, _ => false }
+    assert dup
+    assert reg.remove("local2") is .Some(_)
+    assert reg.len() == 2
+}
+
+test "template expansion validates parameters and preserves json" {
+    let template = ShortcutTemplate.new(
+        "cam-go"
+        "Take Camera"
+        .Global
+        st_chord_f1()?
+        .ProgramFrom { param: "cam" }
+        .Discrete
+        [TemplateParam.required_param("cam", .Input)]
+        25
+    )?
+    let json = std.json.encode(template)
+    let decoded = std.json.decode<ShortcutTemplate>(json)?
+    assert decoded == template
+    let resolved = template.press([TemplateArgBinding { name: "cam", value: .Input(st_input(4)) }])?
+    assert resolved.template_id == "cam-go"
+    assert resolved.name == "Take Camera"
+    assert resolved.action == Action.Program { input: st_input(4) }
+    assert resolved.delay_ms == 25
+    assert resolved.class == .Discrete
+    let missing = try {
+        let _ = template.press([])?
+        false
+    } catch { TemplateError.MissingParam { .. } => true, _ => false }
+    assert missing
+    let wrong_kind = try {
+        let _ = template.press([TemplateArgBinding { name: "cam", value: .Number(3) }])?
+        false
+    } catch { TemplateError.ParamKindMismatch { .. } => true, _ => false }
+    assert wrong_kind
+    let unknown = try {
+        let _ = template.press([
+            TemplateArgBinding { name: "cam", value: .Input(st_input(4)) },
+            TemplateArgBinding { name: "extra", value: .Bool(true) }
+        ])?
+        false
+    } catch { TemplateError.UnknownParam { .. } => true, _ => false }
+    assert unknown
+}
+
+test "template number ranges optional params and fixed actions" {
+    let ranged = ShortcutTemplate.new(
+        "custom"
+        "Custom"
+        .Local { name: "live" }
+        Chord.single("F3", Modifiers.shift())?
+        .CustomFrom { id: 9, param: "level" }
+        .Continuous { stream: "custom" }
+        [TemplateParam.number_param("level", 0, 10)]
+        0
+    )?
+    let ok = ranged.press([TemplateArgBinding { name: "level", value: .Number(5) }])?
+    assert ok.action == Action.Custom { id: 9, value: 5 }
+    assert ok.class == .Continuous { stream: "custom" }
+    let out_of_range = try {
+        let _ = ranged.press([TemplateArgBinding { name: "level", value: .Number(11) }])?
+        false
+    } catch { TemplateError.ValueOutOfRange { .. } => true, _ => false }
+    assert out_of_range
+    let fixed = ShortcutTemplate.new(
+        "fixed"
+        "Fixed"
+        .Global
+        Chord.single("F4", Modifiers.none())?
+        .Fixed(Action.CueBack)
+        .Discrete
+        [TemplateParam { name: "unused", kind: .Bool, required: false, range_low: 0, range_high: 0 }]
+        0
+    )?
+    let fixed_out = fixed.press([])?
+    assert fixed_out.action == Action.CueBack
+    // Invalid definitions are refused.
+    let bad_id = try {
+        let _ = ShortcutTemplate.new("", "x", .Global, st_chord_f1()?, .Fixed(Action.CueBack), .Discrete, [], 0)?
+        false
+    } catch { TemplateError.EmptyId => true, _ => false }
+    assert bad_id
+    let bad_ref = try {
+        let _ = ShortcutTemplate.new("b", "x", .Global, st_chord_f1()?, .ProgramFrom { param: "missing" }, .Discrete, [], 0)?
+        false
+    } catch { TemplateError.UnknownParam { .. } => true, _ => false }
+    assert bad_ref
+    let wrong_kind = try {
+        let _ = ShortcutTemplate.new("c", "x", .Global, st_chord_f1()?, .GainFrom { param: "p", bus: freemix.types.BusId { value: 1 } }, .Discrete, [TemplateParam.required_param("p", .Text)], 0)?
+        false
+    } catch { TemplateError.ParamKindMismatch { .. } => true, _ => false }
+    assert wrong_kind
+    let dup_param = try {
+        let _ = ShortcutTemplate.new("d", "x", .Global, st_chord_f1()?, .Fixed(Action.CueBack), .Discrete, [
+            TemplateParam.required_param("p", .Text),
+            TemplateParam.required_param("p", .Text)
+        ], 0)?
+        false
+    } catch { TemplateError.DuplicateParam { .. } => true, _ => false }
+    assert dup_param
+}
+
+test "template registry scope conflict and chord press" {
+    let reg = ShortcutTemplateRegistry.new()
+    let global = ShortcutTemplate.new(
+        "g"
+        "Global"
+        .Global
+        Chord.single("F5", Modifiers.none())?
+        .Fixed(Action.Record { on: true })
+        .Discrete
+        []
+        0
+    )?
+    reg.insert(global)?
+    let local_same = ShortcutTemplate.new(
+        "l"
+        "Local"
+        .Local { name: "live" }
+        Chord.single("F5", Modifiers.none())?
+        .Fixed(Action.Record { on: false })
+        .Discrete
+        []
+        0
+    )?
+    let conflict = try { reg.insert(local_same)?; false }
+        catch { TemplateError.Conflict { .. } => true, _ => false }
+    assert conflict
+    let local_other = ShortcutTemplate.new(
+        "l2"
+        "Local F6"
+        .Local { name: "live" }
+        Chord.single("F6", Modifiers.none())?
+        .ProgramFrom { param: "cam" }
+        .Discrete
+        [TemplateParam.required_param("cam", .Input)]
+        0
+    )?
+    reg.insert(local_other)?
+    assert reg.len() == 2
+    let pressed = reg.press_chord(.Some("live"), Chord.single("F6", Modifiers.none())?, [
+        TemplateArgBinding { name: "cam", value: .Input(st_input(2)) }
+    ])?
+    assert pressed.action == Action.Program { input: st_input(2) }
+    let inactive = try { reg.press_by_id("l2", .Some("other"), [TemplateArgBinding { name: "cam", value: .Input(st_input(2)) }])?; false }
+        catch { TemplateError.InactiveTemplate { .. } => true, _ => false }
+    assert inactive
+    // Global template is active in any scope and pressable by explicit id.
+    let global_press = reg.press_by_id("g", .Some("anything"), [])?
+    assert global_press.action == Action.Record { on: true }
+    let unknown = try { reg.press_by_id("nope", .None, [])?; false }
+        catch { TemplateError.UnknownTemplate { .. } => true, _ => false }
+    assert unknown
+    let unknown_chord = try { reg.press_chord(.None, Chord.single("F9", Modifiers.none())?, [])?; false }
+        catch { TemplateError.UnknownChord => true, _ => false }
+    assert unknown_chord
+    let dup = try {
+        let extra = ShortcutTemplate.new("g", "Again", .Global, Chord.single("F7", Modifiers.none())?, .Fixed(Action.CueBack), .Discrete, [], 0)?
+        reg.insert(extra)?
+        false
+    } catch { TemplateError.DuplicateTemplate { .. } => true, _ => false }
+    assert dup
+    assert reg.remove("l2") is .Some(_)
+    assert reg.get("l2") is .None
+}

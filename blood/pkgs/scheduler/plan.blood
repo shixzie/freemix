@@ -1,0 +1,125 @@
+/// Generation-tagged plan activation at frame boundaries.
+namespace freemix.scheduler
+
+@derive(Copy, Eq, Show)
+pub enum PlanError {
+    StaleGeneration { current: PlanGeneration, requested: PlanGeneration }
+    BoundaryNotFuture { last: FrameNumber, requested: FrameNumber }
+    NonMonotonicBoundary { last: FrameNumber, requested: FrameNumber }
+}
+
+pub struct PendingPlan<P> {
+    pub generation: PlanGeneration
+    pub target_frame: FrameNumber
+    pub plan: P,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PlanActivation {
+    pub previous_generation: PlanGeneration
+    pub generation: PlanGeneration
+    pub target_frame: FrameNumber
+    pub activated_frame: FrameNumber
+}
+
+pub struct PlanManager<P: std.Clone> {
+    pub generation: PlanGeneration
+    pub current: P
+    pub pending: Option<PendingPlan<P>>
+    pub last_boundary: Option<FrameNumber>
+}
+
+pub fn PlanManager.new<P: std.Clone>(generation: PlanGeneration, move plan: P) -> PlanManager<P> {
+    PlanManager { generation, current: plan, pending: Option.None, last_boundary: Option.None }
+}
+
+pub fn PlanManager.restore<P: std.Clone>(
+    generation: PlanGeneration,
+    move plan: P,
+    last_boundary: Option<FrameNumber>,
+) -> PlanManager<P> {
+    PlanManager { generation, current: plan, pending: Option.None, last_boundary }
+}
+
+pub fn PlanManager.generation<P: std.Clone>(m: PlanManager<P>) -> PlanGeneration { m.generation }
+
+pub fn PlanManager.current<P: std.Clone>(m: PlanManager<P>) -> P { m.current.clone() }
+
+pub fn PlanManager.has_pending<P: std.Clone>(m: PlanManager<P>) -> bool {
+    m.pending is .Some(_)
+}
+
+pub fn PlanManager.pending_generation<P: std.Clone>(m: PlanManager<P>) -> Option<PlanGeneration> {
+    if m.pending is .Some(p) { Option.Some(p.generation) } else { Option.None }
+}
+
+pub fn PlanManager.pending_target<P: std.Clone>(m: PlanManager<P>) -> Option<FrameNumber> {
+    if m.pending is .Some(p) { Option.Some(p.target_frame) } else { Option.None }
+}
+
+priv fn plan_pending_newest<P: std.Clone>(m: PlanManager<P>) -> PlanGeneration {
+    if m.pending is .Some(p) { p.generation } else { m.generation }
+}
+
+/// Schedules an immutable plan for a future frame boundary; a new pending plan supersedes the
+/// previous pending plan.
+pub fn PlanManager.schedule<P: std.Clone>(
+    mut m: PlanManager<P>,
+    generation: PlanGeneration,
+    target_frame: FrameNumber,
+    move plan: P,
+) -> Option<PendingPlan<P>> fails { PlanError } {
+    let newest = plan_pending_newest(m)
+    if generation.get() <= newest.get() {
+        fail PlanError.StaleGeneration { current: newest, requested: generation }
+    }
+    if m.last_boundary is .Some(last) {
+        if target_frame.get() <= last.get() {
+            fail PlanError.BoundaryNotFuture { last, requested: target_frame }
+        }
+    }
+    let previous = m.pending.clone()
+    m.pending = Option.Some(PendingPlan { generation, target_frame, plan })
+    previous
+}
+
+pub fn PlanManager.cancel_pending<P: std.Clone>(mut m: PlanManager<P>) -> Option<PendingPlan<P>> {
+    let previous = m.pending.clone()
+    m.pending = Option.None
+    previous
+}
+
+/// Advances to the next observed frame boundary, activating a due pending plan.
+pub fn PlanManager.advance_boundary<P: std.Clone>(
+    mut m: PlanManager<P>,
+    frame: FrameNumber,
+) -> Option<PlanActivation> fails { PlanError } {
+    if m.last_boundary is .Some(last) {
+        if frame.get() <= last.get() {
+            fail PlanError.NonMonotonicBoundary { last, requested: frame }
+        }
+    }
+    m.last_boundary = Option.Some(frame)
+    let is_due = if m.pending is .Some(p) {
+        p.target_frame.get() <= frame.get()
+    } else {
+        false
+    }
+    if !is_due {
+        return Option.None
+    }
+    let old = m.pending.clone()
+    m.pending = Option.None
+    let .Some(pending) = old else {
+        return Option.None
+    }
+    let activation = PlanActivation {
+        previous_generation: m.generation,
+        generation: pending.generation,
+        target_frame: pending.target_frame,
+        activated_frame: frame,
+    }
+    m.generation = pending.generation
+    m.current = pending.plan
+    Option.Some(activation)
+}

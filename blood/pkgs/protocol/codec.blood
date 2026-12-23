@@ -1,0 +1,474 @@
+namespace freemix.protocol
+
+/// Maximum newline-terminated record length in UTF-8 bytes.
+pub const MAX_LINE_BYTES: u64 = 64 * 1024
+/// Most fields one record carries (96 since Protocol 2.58).
+pub const MAX_FIELDS_PER_MESSAGE: u64 = 96
+/// Longest field name in bytes.
+pub const MAX_FIELD_NAME_BYTES: u64 = 64
+/// Longest field value in bytes (63.5 KiB since Protocol 2.97).
+pub const MAX_FIELD_VALUE_BYTES: u64 = 63 * 1024 + 512
+/// Most items most list fields carry.
+pub const MAX_LIST_ITEMS: u64 = 256
+/// Most durable events in one batch.
+pub const MAX_BATCH_EVENTS: u64 = 256
+/// Most messages allowed in one stream push.
+pub const MAX_MESSAGES_PER_PUSH: u64 = 1_024
+/// Longest request id in bytes.
+pub const MAX_REQUEST_ID_BYTES: u64 = 128
+
+/// Validates a request id: 1..=128 printable ASCII bytes without spaces.
+pub fn validate_request_id(value: str) -> () fails { WireError } {
+    if value.len() == 0 || value.len() > MAX_REQUEST_ID_BYTES || !ascii_graphic(value) {
+        fail WireError.InvalidRequestId {
+            bytes: value.len(),
+            maximum: MAX_REQUEST_ID_BYTES,
+        }
+    }
+}
+
+/// Encodes one wire message as a bounded newline-terminated JSON record.
+pub fn encode_line(message: WireMessage) -> str fails { WireError } {
+    validate_wire_message(message.clone())?
+    let json = std.json.encode<WireMessage>(message)
+    let total = json.len() + 1
+    if total > MAX_LINE_BYTES {
+        fail WireError.LineTooLong { bytes: total, maximum: MAX_LINE_BYTES }
+    }
+    "${json}\n"
+}
+
+/// Decodes exactly one newline-terminated wire record with strict framing.
+pub fn decode_line(line: str) -> WireMessage fails { WireError } {
+    let body = wire_record_body(line)?
+    let parsed = try {
+        std.json.decode<WireMessage>(body)?
+    } catch {
+        std.json.Bad { .. } => fail WireError.MalformedJson { detail: "record is not a WireMessage" },
+    }
+    validate_wire_message(parsed.clone())?
+    parsed
+}
+
+pub fn encode_client_line(message: ClientMessage) -> str fails { WireError } {
+    encode_line(WireMessage.Client(message.clone()))?
+}
+
+pub fn decode_client_line(line: str) -> ClientMessage fails { WireError } {
+    match decode_line(line)? {
+        .Client(message) => message,
+        .Server(_) => fail WireError.InvalidStructure { detail: "expected a client message" },
+    }
+}
+
+pub fn encode_server_line(message: ServerMessage) -> str fails { WireError } {
+    encode_line(WireMessage.Server(message.clone()))?
+}
+
+pub fn decode_server_line(line: str) -> ServerMessage fails { WireError } {
+    match decode_line(line)? {
+        .Server(message) => message,
+        .Client(_) => fail WireError.InvalidStructure { detail: "expected a server message" },
+    }
+}
+
+priv fn wire_record_body(line: str) -> str fails { WireError } {
+    let length = line.len()
+    if length > MAX_LINE_BYTES {
+        fail WireError.LineTooLong { bytes: length, maximum: MAX_LINE_BYTES }
+    }
+    if length == 0 || std.text.byte(line, length - 1) != '\n' {
+        fail WireError.MissingNewline
+    }
+    for i in 0..length - 1 {
+        let byte = std.text.byte(line, i)
+        if byte == '\n' || byte == '\r' {
+            fail WireError.MultipleLines
+        }
+    }
+    let body: str = line[0..length - 1].clone()
+    if body.len() == 0 {
+        fail WireError.InvalidStructure { detail: "empty record" }
+    }
+    body
+}
+
+/// Enforces the bounds and invariants of one decoded message.
+pub fn validate_wire_message(message: WireMessage) -> () fails { WireError } {
+    match message {
+        .Client(client) => validate_client_message(client)?,
+        .Server(server) => validate_server_message(server)?,
+    }
+}
+
+pub fn validate_client_message(message: ClientMessage) -> () fails { WireError } {
+    match message {
+        .Command(command) => CommandMessage.validate(command)?,
+        .PagedPageRequest(req) => PagedPageRequest.validate(req)?,
+        .SlideshowSlidesRequest(req) => SlideshowSlidesRequest.validate(req)?,
+        .ReplayStatusRequest(req) => ReplayStatusRequest.validate(req)?,
+        .ReelStatusRequest(req) => ReelStatusRequest.validate(req)?,
+        .DiagnosticsRequest(req) => DiagnosticsRequest.validate(req)?,
+        .HealthAlertRequest(req) => HealthAlertRequest.validate(req)?,
+        .TitleRowSourceRequest(req) => validate_title_row_source_request(req)?,
+        .SystemAudioDevicesRequest(req) => validate_request_id(req.request_id)?,
+        .AudioOutputDevicesRequest(req) => validate_request_id(req.request_id)?,
+        .DisplayInventoryRequest(req) => validate_request_id(req.request_id)?,
+        .ScreenCaptureTargetsRequest(req) => validate_request_id(req.request_id)?,
+        .WebAccessRequest(req) => validate_web_access_request(req)?,
+        .MultiviewRequest(req) => validate_multiview_request(req)?,
+        .MultiviewFrameRequest(req) => validate_multiview_frame_request(req)?,
+        .PtzPresetsRequest(req) => {
+            check_protocol_version(req.protocol)?
+            validate_request_id(req.request_id)?
+        },
+        .Handshake(_) | .HeartbeatAcknowledgement(_) | .InputThumbnailSubscription(_) => (),
+    }
+}
+
+pub fn validate_server_message(message: ServerMessage) -> () fails { WireError } {
+    match message {
+        .HandshakeResponse(response) => validate_handshake_response(response)?,
+        .Snapshot(snapshot) => SnapshotMessage.validate(snapshot)?,
+        .Event(event) => validate_edit_history(event.edit_history, event.cursor.revision)?,
+        .RevisionDelta(delta) => RevisionDelta.validate(delta)?,
+        .DurableEventBatch(batch) => DurableEventBatch.validate(batch)?,
+        .DurableGap(gap) => DurableGap.validate(gap)?,
+        .MonitorFrame(frame) => MonitorFrameMessage.validate(frame)?,
+        .InputThumbnail(thumb) => InputThumbnailMessage.validate(thumb)?,
+        .ScopeReport(report) => validate_scope_report(report)?,
+        .AudioMeters(meters) => AudioMetersMessage.validate(meters)?,
+        .StreamStatus(status) => StreamStatusMessage.validate(status)?,
+        .RecorderStatus(status) => RecorderStatusMessage.validate(status)?,
+        .SourceSyncStatus(status) => SourceSyncStatusMessage.validate(status)?,
+        .HealthStatus(status) => HealthStatusMessage.validate(status)?,
+        .PagedState(state) => if !PagedStatus.is_valid(state.status) {
+            fail WireError.InvalidField { field: "status", value: "invalid" }
+        },
+        .PagedPage(page) => PagedPageMessage.validate(page)?,
+        .SlideshowSlides(slides) => SlideshowSlidesMessage.validate(slides)?,
+        .ReplayStatus(status) => ReplayStatusMessage.validate(status)?,
+        .ReelStatus(status) => ReelStatusMessage.validate(status)?,
+        .DiagnosticsResponse(response) => DiagnosticsResponse.validate(response)?,
+        .TitleRowSourceResponse(response) => validate_title_row_source_response(response)?,
+        .SystemAudioDevices(msg) => validate_system_audio_devices(msg)?,
+        .AudioOutputDevices(msg) => validate_audio_output_devices(msg)?,
+        .DisplayInventory(msg) => validate_display_inventory(msg)?,
+        .ScreenCaptureTargets(msg) => validate_screen_capture_targets(msg)?,
+        .WebAccess(msg) => validate_web_access_message(msg)?,
+        .MultiviewResponse(msg) => {
+            validate_request_id(msg.request_id)?
+            if msg.slots.len() > 2 {
+                fail WireError.TooManyItems { field: "slots", count: msg.slots.len(), maximum: 2 }
+            }
+            for slot in msg.slots {
+                if slot.slot < 1 || slot.slot > 2 || !WireMultiviewDefinition.is_valid(slot.definition) {
+                    fail WireError.InvalidField { field: "slots", value: "${slot.slot}" }
+                }
+            }
+        },
+        .MultiviewFrame(msg) => {
+            validate_request_id(msg.request_id)?
+            validate_monitor_frame(msg.width, msg.height, msg.part, msg.parts, msg.data.len())?
+        },
+        .LiveLanStatus(status) => {
+            if status.url.len() > MAX_LIVE_LAN_URL_BYTES || !no_control_bytes(status.url) || !(status.state is .Off) && live_lan_url_is_valid(status.url) == false {
+                fail WireError.InvalidField { field: "url", value: status.url.clone() }
+            }
+            if status.viewers > MAX_LIVE_LAN_VIEWERS {
+                fail WireError.OutOfBounds {
+                    field: "viewers",
+                    value: status.viewers.to_u64(),
+                    maximum: MAX_LIVE_LAN_VIEWERS.to_u64(),
+                }
+            }
+        },
+        .PtzPresetsResponse(response) => {
+            check_protocol_version(response.protocol)?
+            validate_request_id(response.request_id)?
+            if !PtzPresetsResponse.is_valid(response.clone()) {
+                fail WireError.InvalidField { field: "presets", value: "invalid" }
+            }
+        },
+        .Error(error) => validate_error_message(error)?,
+        .RuntimeEvent(_) | .Heartbeat(_) => (),
+    }
+}
+
+priv fn validate_handshake_response(response: HandshakeResponse) -> () fails { WireError } {
+    match response.outcome {
+        .Resume { cursor } => {
+            if cursor.revision > response.current_revision {
+                fail WireError.InvalidField {
+                    field: "resume_revision",
+                    value: "${cursor.revision}",
+                }
+            }
+            let same = cursor.server.engine_id == response.server.engine_id
+                && cursor.server.project_id == response.server.project_id
+                && cursor.server.state_epoch == response.server.state_epoch
+                && cursor.server.log_id == response.server.log_id
+            if !same {
+                fail WireError.InvalidField { field: "resume", value: "identity" }
+            }
+        }
+        .Snapshot { .. } => (),
+        .Rejected { error } => validate_structured_error(error)?,
+    }
+}
+
+priv fn validate_title_row_source_request(
+    req: TitleRowSourceRequest,
+) -> () fails { WireError } {
+    validate_request_id(req.request_id)?
+    match req.operation {
+        .Start { path, interval_ms, .. } => {
+            if path.len() == 0 || path.len() > 512 || !no_control_bytes(path) {
+                fail WireError.InvalidField { field: "path", value: path.clone() }
+            }
+            if interval_ms < 250 || interval_ms > 3_600_000 {
+                fail WireError.OutOfBounds {
+                    field: "interval_ms",
+                    value: interval_ms.to_u64(),
+                    maximum: 3_600_000,
+                }
+            }
+        }
+        .Stop | .Status => (),
+    }
+}
+
+priv fn validate_title_row_source_response(
+    resp: TitleRowSourceResponse,
+) -> () fails { WireError } {
+    validate_request_id(resp.request_id)?
+}
+
+priv fn validate_scope_report(report: ScopeReportMessage) -> () fails { WireError } {
+    try {
+        ScopeReportMessage.validate(report)?
+    } catch {
+        ScopeReportError.InvalidSettings => fail WireError.InvalidField { field: "settings", value: "invalid" },
+        ScopeReportError.MissingScope { scope } => fail WireError.InvalidField { field: "scope", value: ScopeAxis.token(scope) },
+        ScopeReportError.UnexpectedScope { scope } => fail WireError.InvalidField { field: "scope", value: ScopeAxis.token(scope) },
+        ScopeReportError.WrongCellCount { scope, expected, actual } => fail WireError.InvalidField {
+            field: "scope",
+            value: "${ScopeAxis.token(scope)}:${actual}/${expected}",
+        },
+    }
+}
+
+priv fn validate_structured_error(error: StructuredError) -> () fails { WireError } {
+    if error.code.len() == 0 || !structured_code_valid(error.code) {
+        fail WireError.InvalidField { field: "code", value: error.code.clone() }
+    }
+    for issue in error.fields {
+        if issue.field.len() > MAX_FIELD_NAME_BYTES || !ascii_graphic(issue.field) {
+            fail WireError.FieldTooLong {
+                field: "field",
+                bytes: issue.field.len(),
+                maximum: MAX_FIELD_NAME_BYTES,
+            }
+        }
+    }
+}
+
+priv fn structured_code_valid(code: str) -> bool {
+    for i in 0..code.len() {
+        let byte = std.text.byte(code, i)
+        let lower = byte >= 'a' && byte <= 'z'
+        let digit = byte >= '0' && byte <= '9'
+        if !lower && !digit && byte != '_' && byte != '-' && byte != '.' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_error_message(message: ErrorMessage) -> () fails { WireError } {
+    match message.request_id {
+        .None => (),
+        .Some(request_id) => validate_request_id(request_id)?,
+    }
+    validate_structured_error(message.error)?
+}
+
+priv fn validate_web_access_request(req: WebAccessRequest) -> () fails { WireError } {
+    validate_request_id(req.request_id)?
+    match req.action {
+        .Revoke { device } => if !valid_web_device_id(device) {
+            fail WireError.InvalidField { field: "device", value: device.clone() }
+        },
+        .Status | .Pair { .. } | .CancelPairing => (),
+    }
+}
+
+priv fn validate_multiview_request(req: MultiviewRequest) -> () fails { WireError } {
+    check_protocol_version(req.protocol)?
+    validate_request_id(req.request_id)?
+    match req.operation {
+        .Status => (),
+        .Clear { slot } => if slot < 1 || slot > 2 {
+            fail WireError.OutOfBounds { field: "slot", value: slot.to_u64(), maximum: 2 }
+        },
+        .Set { slot, definition } => {
+            if slot < 1 || slot > 2 {
+                fail WireError.OutOfBounds { field: "slot", value: slot.to_u64(), maximum: 2 }
+            }
+            if !WireMultiviewDefinition.is_valid(definition) {
+                fail WireError.InvalidField { field: "definition", value: "invalid" }
+            }
+        }
+        .Preview { slot, width, height, .. } => {
+            if slot < 1 || slot > 2 {
+                fail WireError.OutOfBounds { field: "slot", value: slot.to_u64(), maximum: 2 }
+            }
+            if !monitor_frame_size_valid(width, height) {
+                fail WireError.OutOfBounds {
+                    field: "width",
+                    value: width.to_u64(),
+                    maximum: MAX_MONITOR_FRAME_WIDTH.to_u64(),
+                }
+            }
+        }
+    }
+}
+
+priv fn validate_multiview_frame_request(req: MultiviewFrameRequest) -> () fails { WireError } {
+    check_protocol_version(req.protocol)?
+    validate_request_id(req.request_id)?
+    if req.slot < 1 || req.slot > 2 {
+        fail WireError.OutOfBounds { field: "slot", value: req.slot.to_u64(), maximum: 2 }
+    }
+    if !monitor_frame_size_valid(req.width, req.height) {
+        fail WireError.OutOfBounds {
+            field: "width",
+            value: req.width.to_u64(),
+            maximum: MAX_MONITOR_FRAME_WIDTH.to_u64(),
+        }
+    }
+}
+
+priv fn validate_system_audio_devices(msg: SystemAudioDevicesMessage) -> () fails { WireError } {
+    validate_request_id(msg.request_id)?
+    if msg.devices.len() > MAX_SYSTEM_AUDIO_DEVICES {
+        fail WireError.TooManyItems { field: "devices", count: msg.devices.len(), maximum: MAX_SYSTEM_AUDIO_DEVICES }
+    }
+    for device in msg.devices {
+        if !validate_system_audio_device(device.device)
+            || device.description.len() > MAX_SYSTEM_AUDIO_DESCRIPTION_BYTES
+            || !no_control_bytes(device.description)
+        {
+            fail WireError.InvalidField { field: "devices", value: device.device.clone() }
+        }
+        match device.channels {
+            .None => (),
+            .Some(channels) => if channels == 0 || channels > MAX_SYSTEM_AUDIO_DEVICE_CHANNELS {
+                fail WireError.OutOfBounds {
+                    field: "channels",
+                    value: channels.to_u64(),
+                    maximum: MAX_SYSTEM_AUDIO_DEVICE_CHANNELS.to_u64(),
+                }
+            },
+        }
+    }
+    if msg.errors.len() > 8 {
+        fail WireError.TooManyItems { field: "errors", count: msg.errors.len(), maximum: 8 }
+    }
+}
+
+priv fn validate_audio_output_devices(msg: AudioOutputDevicesMessage) -> () fails { WireError } {
+    validate_request_id(msg.request_id)?
+    if msg.inventory.devices.len() > MAX_AUDIO_OUTPUT_DEVICES {
+        fail WireError.TooManyItems { field: "devices", count: msg.inventory.devices.len(), maximum: MAX_AUDIO_OUTPUT_DEVICES }
+    }
+    for device in msg.inventory.devices {
+        if !audio_output_device_is_valid(device) {
+            fail WireError.InvalidField { field: "devices", value: device.name.clone() }
+        }
+    }
+}
+
+priv fn validate_display_inventory(msg: DisplayInventoryMessage) -> () fails { WireError } {
+    validate_request_id(msg.request_id)?
+    match msg.inventory.error {
+        .None => (),
+        .Some(error) => if error.len() > MAX_DISPLAY_INVENTORY_ERROR_BYTES || !no_control_bytes(error) {
+            fail WireError.FieldValueTooLong {
+                field: "error",
+                bytes: error.len(),
+                maximum: MAX_DISPLAY_INVENTORY_ERROR_BYTES,
+            }
+        },
+    }
+    if msg.inventory.displays.len() > MAX_INVENTORY_DISPLAYS {
+        fail WireError.TooManyItems { field: "displays", count: msg.inventory.displays.len(), maximum: MAX_INVENTORY_DISPLAYS }
+    }
+    for display in msg.inventory.displays {
+        if display.modes.len() > MAX_INVENTORY_DISPLAY_MODES {
+            fail WireError.TooManyItems { field: "modes", count: display.modes.len(), maximum: MAX_INVENTORY_DISPLAY_MODES }
+        }
+        for mode in display.modes {
+            if !DisplayMode.is_valid(mode) {
+                fail WireError.InvalidField { field: "modes", value: "${mode.width}" }
+            }
+        }
+    }
+}
+
+priv fn validate_screen_capture_targets(msg: ScreenCaptureTargetsMessage) -> () fails { WireError } {
+    validate_request_id(msg.request_id)?
+    if msg.inventory.screens.len() > MAX_SCREEN_CAPTURE_SCREENS {
+        fail WireError.TooManyItems { field: "screens", count: msg.inventory.screens.len(), maximum: MAX_SCREEN_CAPTURE_SCREENS }
+    }
+    if msg.inventory.windows.len() > MAX_SCREEN_CAPTURE_WINDOWS {
+        fail WireError.TooManyItems { field: "windows", count: msg.inventory.windows.len(), maximum: MAX_SCREEN_CAPTURE_WINDOWS }
+    }
+    for screen in msg.inventory.screens {
+        if screen.name.len() > MAX_SCREEN_CAPTURE_SCREEN_NAME_BYTES || !no_control_bytes(screen.name) {
+            fail WireError.FieldTooLong { field: "name", bytes: screen.name.len(), maximum: MAX_SCREEN_CAPTURE_SCREEN_NAME_BYTES }
+        }
+    }
+    for window in msg.inventory.windows {
+        if window.app.len() > MAX_SCREEN_CAPTURE_APP_BYTES
+            || window.title.len() > MAX_SCREEN_CAPTURE_TITLE_BYTES
+            || !no_control_bytes(window.app)
+            || !no_control_bytes(window.title)
+        {
+            fail WireError.InvalidField { field: "windows", value: "${window.id}" }
+        }
+    }
+}
+
+priv fn validate_web_access_message(msg: WebAccessMessage) -> () fails { WireError } {
+    validate_request_id(msg.request_id)?
+    match msg.refusal {
+        .None => (),
+        .Some(_) => if msg.gateway is .Some(_) {
+            fail WireError.InvalidStructure { detail: "refused web access cannot carry a gateway" }
+        },
+    }
+    match msg.gateway {
+        .None => (),
+        .Some(gateway) => {
+            if gateway.url.len() > MAX_WEB_URL_BYTES || !ascii_graphic(gateway.url) {
+                fail WireError.InvalidField { field: "url", value: gateway.url.clone() }
+            }
+            if gateway.urls.len() > MAX_WEB_URLS {
+                fail WireError.TooManyItems { field: "urls", count: gateway.urls.len(), maximum: MAX_WEB_URLS }
+            }
+            if gateway.devices.len() > MAX_WEB_DEVICES {
+                fail WireError.TooManyItems { field: "devices", count: gateway.devices.len(), maximum: MAX_WEB_DEVICES }
+            }
+            for i in 0..gateway.devices.len() {
+                let device = gateway.devices[i].clone()
+                if !valid_web_device_id(device.id) || !valid_web_device_name(device.name) {
+                    fail WireError.InvalidField { field: "devices", value: device.id.clone() }
+                }
+                if i > 0 && device.id <= gateway.devices[i - 1].id {
+                    fail WireError.InvalidField { field: "devices", value: "order" }
+                }
+            }
+        }
+    }
+}

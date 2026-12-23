@@ -1,0 +1,885 @@
+namespace freemix.server
+
+test "ServerCore.new validates configuration and default core requires mark_ready" {
+    let invalid = ServerConfig { max_sessions: 0, ..ServerConfig.default() }
+    let refused = try {
+        let _ = ServerCore.new(invalid)?
+        false
+    } catch {
+        ConfigError.ZeroLimit { field } => field == "max_sessions"
+        _ => false,
+    }
+    assert refused
+
+    let core = ServerCore.new(test_config())?
+    assert core.status.readiness is .Starting
+    let admission = admit_session(
+        mut core,
+        Option.Some(RoleGrant { principal_id: 7, max_role: .Operator }),
+        0,
+    )?
+    let index = find_session_index(core, admission.session_id) ?? 0
+    let prep = prepare_handshake(mut core, index, test_handshake_request(.Operator), 10)
+    match prep {
+        .Rejected { code, state } => {
+            assert code == "not_ready"
+            assert state is .Draining
+        }
+        _ => assert false,
+    }
+    let batch = take_outbound(mut core, admission.session_id)
+    assert batch.closed && batch.lines.len() == 1
+    match decode_server_message_line(batch.lines[0]) {
+        .HandshakeResponse(response) => match response.outcome {
+            .Rejected { error } => assert error.code == "not_ready" && !error.retryable,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    assert ServerCore.session_count(core) == 0
+}
+
+test "admission denies unknown tokens, enforces session and pending caps, and ids stay monotonic" {
+    let core = ready_core(ServerConfig {
+        max_sessions: 2,
+        max_pending_handshakes: 2,
+        admission_rate: RateLimit { per_second: 1_000, burst: 100 },
+        ..test_config()
+    })?
+
+    let unknown: Option<AdmissionError> = try {
+        let _ = admit_session(mut core, Option.None, 0)?
+        Option.None
+    } catch {
+        AdmissionError.Unauthorized { .. } => Option.Some(AdmissionError.Unauthorized { detail: "x" }),
+        _ => Option.None,
+    }
+    match unknown {
+        .Some(error) => {
+            assert error.code() == "permission_denied" && !error.is_retryable()
+            assert error.to_structured().code == "permission_denied"
+        }
+        .None => assert false,
+    }
+
+    let first = admit_session(
+        mut core,
+        Option.Some(RoleGrant { principal_id: 1, max_role: .Operator }),
+        0,
+    )?
+    let second = admit_session(
+        mut core,
+        Option.Some(RoleGrant { principal_id: 2, max_role: .Viewer }),
+        0,
+    )?
+    assert first.session_id == 1 && second.session_id == 2
+    assert first.state is .Handshaking
+    assert ServerCore.session_count(core) == 2
+    let third = try {
+        let _ = admit_session(
+            mut core,
+            Option.Some(RoleGrant { principal_id: 3, max_role: .Operator }),
+            0,
+        )?
+        false
+    } catch {
+        AdmissionError.Busy { detail, retryable } => {
+            retryable && detail == "server session capacity reached"
+        }
+        _ => false,
+    }
+    assert third
+    assert ServerCore.session_count(core) == 2
+
+    let pending_core = ready_core(ServerConfig {
+        max_sessions: 4,
+        max_pending_handshakes: 1,
+        admission_rate: RateLimit { per_second: 1_000, burst: 100 },
+        ..test_config()
+    })?
+    let one = admit_session(
+        mut pending_core,
+        Option.Some(RoleGrant { principal_id: 1, max_role: .Operator }),
+        0,
+    )?
+    assert one.session_id == 1
+    let second_pending = try {
+        let _ = admit_session(
+            mut pending_core,
+            Option.Some(RoleGrant { principal_id: 2, max_role: .Operator }),
+            0,
+        )?
+        false
+    } catch {
+        AdmissionError.Busy { detail, retryable } => {
+            retryable && detail == "too many pending handshakes"
+        }
+        _ => false,
+    }
+    assert second_pending
+    assert ServerCore.session_count(pending_core) == 1
+    let report = tick(mut pending_core, 1_000)
+    assert report.handshake_timeouts == 1 && report.remaining == 0
+    let after_timeout = admit_session(
+        mut pending_core,
+        Option.Some(RoleGrant { principal_id: 2, max_role: .Operator }),
+        1_001,
+    )?
+    assert after_timeout.session_id == 2
+}
+
+test "global admission rate limit is retryable and refills over time" {
+    let core = ready_core(ServerConfig {
+        max_sessions: 8,
+        admission_rate: RateLimit { per_second: 1, burst: 1 },
+        ..test_config()
+    })?
+    let grant = RoleGrant { principal_id: 7, max_role: .Operator }
+    let first = admit_session(mut core, Option.Some(grant), 0)?
+    assert first.session_id == 1
+    let denied: Option<u64> = try {
+        let _ = admit_session(mut core, Option.Some(grant), 0)?
+        Option.None
+    } catch {
+        AdmissionError.RateLimited { retry_after_ns } => Option.Some(retry_after_ns)
+        _ => Option.None,
+    }
+    match denied {
+        .Some(retry_after_ns) => assert retry_after_ns > 0,
+        .None => assert false,
+    }
+    assert core.metrics.sessions_refused_total == 1
+    let refilled = admit_session(mut core, Option.Some(grant), 2_000)?
+    assert refilled.session_id == 2
+    let limited = AdmissionError.RateLimited { retry_after_ns: 5 }
+    assert limited.code() == "resource_exhausted"
+    assert limited.is_retryable()
+    assert limited.to_structured().retryable
+}
+
+test "handshake timeout sweep expires and removes stuck sessions" {
+    let core = ready_core(test_config())?
+    let admission = admit_session(
+        mut core,
+        Option.Some(RoleGrant { principal_id: 7, max_role: .Operator }),
+        100,
+    )?
+    assert ServerCore.pending_handshake_count(core) == 1
+    let early = tick(mut core, 1_099)
+    assert early.handshake_timeouts == 0 && early.remaining == 1
+    assert ServerCore.session_info(core, admission.session_id) is Option.Some(_)
+    let expired = tick(mut core, 1_100)
+    assert expired.handshake_timeouts == 1 && expired.remaining == 0
+    assert ServerCore.session_info(core, admission.session_id).is_none()
+    assert ServerCore.session_count(core) == 0
+    let last = ServerCore.last_close(core)
+    match last {
+        .Some(event) => {
+            assert event.session_id == admission.session_id
+            assert event.reason is .HandshakeTimeout
+            assert event.at_ms == 1_100
+        }
+        .None => assert false,
+    }
+    assert core.metrics.sessions_closed_total == 1
+}
+
+test "handshake rejects a non-current protocol without consulting the authority" {
+    let core = ready_core(test_config())?
+    let admission = admit_session(
+        mut core,
+        Option.Some(RoleGrant { principal_id: 7, max_role: .Operator }),
+        0,
+    )?
+    let index = find_session_index(core, admission.session_id) ?? 0
+    let stale = freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.ProtocolVersion { major: 2, minor: 196 },
+        build: "old",
+        client_type: .Studio,
+        desired_role: .Operator,
+        resume_cursor: Option.None,
+    }
+    match prepare_handshake(mut core, index, stale, 10) {
+        .Rejected { code, state } => {
+            assert code == "unsupported_protocol_version"
+            assert state is .Draining
+        }
+        _ => assert false,
+    }
+    let batch = take_outbound(mut core, admission.session_id)
+    assert batch.closed && batch.lines.len() == 1
+    match decode_server_message_line(batch.lines[0]) {
+        .HandshakeResponse(response) => match response.outcome {
+            .Rejected { error } => {
+                assert error.code == "unsupported_protocol_version"
+                assert error.fields.len() == 1
+                assert error.fields[0].field == "protocol"
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    assert core.metrics.handshakes_rejected_total == 1
+    assert ServerCore.session_count(core) == 0
+}
+
+test "handshake clamps desired and granted roles to the policy ceiling" {
+    let core = ready_core(test_config())?
+    let admission = admit_session(
+        mut core,
+        Option.Some(RoleGrant { principal_id: 7, max_role: .Viewer }),
+        0,
+    )?
+    let index = find_session_index(core, admission.session_id) ?? 0
+    match prepare_handshake(mut core, index, test_handshake_request(.Admin), 10) {
+        .CallAuthority { caller, request } => {
+            assert caller.role is .Viewer
+            assert caller.principal_id == 7
+            assert caller.session_id == admission.session_id
+            assert request.desired_role is .Viewer
+        }
+        _ => assert false,
+    }
+    let server = test_server_identity()
+    let response = freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        granted_role: .Admin,
+        permissions: ["view_status".clone()],
+        capabilities: test_caps(),
+        server: server.clone(),
+        current_revision: 7,
+        outcome: freemix.protocol.HandshakeOutcome.Snapshot { reason: .NoCursor },
+    }
+    let state = complete_handshake(
+        mut core,
+        index,
+        freemix.ingress.HandshakeReply { response, initial: Option.None },
+        20,
+    )
+    assert state is .Active
+    let info = match ServerCore.session_info(core, admission.session_id) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            SessionInfo {
+                id: 0,
+                state: .Closed,
+                principal_id: 0,
+                max_role: .Viewer,
+                client_type: Option.None,
+                role: Option.None,
+                caller: Option.None,
+                protocol: Option.None,
+                connected_at_ms: 0,
+                handshake_deadline_ms: 0,
+                activated_at_ms: Option.None,
+                last_activity_ms: 0,
+                last_heartbeat_ms: 0,
+                last_heartbeat_sent_ms: 0,
+                heartbeat_sequence: 0,
+                consecutive_protocol_errors: 0,
+                current_revision: 0,
+                close_reason: Option.None,
+                queued_messages: 0,
+                queued_bytes: 0,
+                overflowed_durable: false,
+            }
+        }
+    }
+    assert info.state is .Active
+    match info.role {
+        .Some(role) => assert role is .Viewer,
+        .None => assert false,
+    }
+    match info.caller {
+        .Some(caller) => assert caller.role is .Viewer && caller.principal_id == 7,
+        .None => assert false,
+    }
+    assert info.client_type is Option.Some(.Studio)
+    assert info.current_revision == 7
+    let batch = take_outbound(mut core, admission.session_id)
+    assert !batch.closed && batch.lines.len() == 1
+    assert !batch.lines[0].contains("\"granted_role\":\"Admin\"")
+
+    // A handshake rejected by the authority stays draining and never
+    // becomes an active session.
+    let second = admit_session(
+        mut core,
+        Option.Some(RoleGrant { principal_id: 8, max_role: .Operator }),
+        30,
+    )?
+    let index2 = find_session_index(core, second.session_id) ?? 0
+    let _ = prepare_handshake(mut core, index2, test_handshake_request(.Operator), 31)
+    let rejected = freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        granted_role: .Operator,
+        permissions: [],
+        capabilities: test_caps(),
+        server: test_server_identity(),
+        current_revision: 7,
+        outcome: freemix.protocol.HandshakeOutcome.Rejected {
+            error: freemix.protocol.StructuredError.new("permission_denied", "role denied", false),
+        },
+    }
+    let state2 = complete_handshake(
+        mut core,
+        index2,
+        freemix.ingress.HandshakeReply { response: rejected, initial: Option.None },
+        32,
+    )
+    assert state2 is .Draining
+    let info2 = match ServerCore.session_info(core, second.session_id) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            info.clone()
+        }
+    }
+    assert info2.role is Option.None
+    assert info2.close_reason is Option.Some(.HandshakeRejected)
+}
+
+test "handshake forwards snapshot and resume initial sync records" {
+    let core = ready_core(test_config())?
+    let admission = admit_session(
+        mut core,
+        Option.Some(RoleGrant { principal_id: 7, max_role: .Operator }),
+        0,
+    )?
+    let index = find_session_index(core, admission.session_id) ?? 0
+    let _ = prepare_handshake(mut core, index, test_handshake_request(.Operator), 10)
+    let server = test_server_identity()
+    let snapshot_response = freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        granted_role: .Operator,
+        permissions: [],
+        capabilities: test_caps(),
+        server: server.clone(),
+        current_revision: 7,
+        outcome: freemix.protocol.HandshakeOutcome.Snapshot { reason: .NoCursor },
+    }
+    let state = complete_handshake(
+        mut core,
+        index,
+        freemix.ingress.HandshakeReply {
+            response: snapshot_response,
+            initial: Option.Some(freemix.ingress.InitialSync.SnapshotData(test_snapshot())),
+        },
+        20,
+    )
+    assert state is .Active
+    let batch = take_outbound(mut core, admission.session_id)
+    assert batch.lines.len() == 2
+    match decode_server_message_line(batch.lines[0]) {
+        .HandshakeResponse(_) => ()
+        _ => assert false,
+    }
+    match decode_server_message_line(batch.lines[1]) {
+        .Snapshot(snapshot) => assert snapshot.revision == 7,
+        _ => assert false,
+    }
+
+    let second = admit_session(
+        mut core,
+        Option.Some(RoleGrant { principal_id: 9, max_role: .Operator }),
+        30,
+    )?
+    let index2 = find_session_index(core, second.session_id) ?? 0
+    let _ = prepare_handshake(mut core, index2, test_handshake_request(.Operator), 31)
+    let cursor = freemix.protocol.ResumeCursor {
+        server: server.clone(),
+        revision: 5,
+    }
+    let resume_response = freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        granted_role: .Operator,
+        permissions: [],
+        capabilities: test_caps(),
+        server: server.clone(),
+        current_revision: 7,
+        outcome: freemix.protocol.HandshakeOutcome.Resume { cursor },
+    }
+    let batch_event = freemix.protocol.DurableEventBatch {
+        cursor: freemix.protocol.ResumeCursor {
+            server: server.clone(),
+            revision: 6,
+        },
+        events: [
+            freemix.protocol.DurableEvent { sequence: 0, event_type: "input_added", payload: "{}" },
+        ],
+    }
+    let batches: Vec<freemix.protocol.DurableEventBatch> = Vec.with_capacity(1)
+    batches.push(batch_event)
+    let state2 = complete_handshake(
+        mut core,
+        index2,
+        freemix.ingress.HandshakeReply {
+            response: resume_response,
+            initial: Option.Some(freemix.ingress.InitialSync.ResumeBatches(batches)),
+        },
+        32,
+    )
+    assert state2 is .Active
+    let batch2 = take_outbound(mut core, second.session_id)
+    assert batch2.lines.len() == 2
+    match decode_server_message_line(batch2.lines[1]) {
+        .DurableEventBatch(decoded) => assert decoded.cursor.revision == 6,
+        _ => assert false,
+    }
+
+    // An inconsistent initial sync is rejected and closes the session.
+    let third = admit_session(
+        mut core,
+        Option.Some(RoleGrant { principal_id: 10, max_role: .Operator }),
+        40,
+    )?
+    let index3 = find_session_index(core, third.session_id) ?? 0
+    let _ = prepare_handshake(mut core, index3, test_handshake_request(.Operator), 41)
+    let bad_snapshot = test_snapshot()
+    let changed_snapshot = bad_snapshot.clone()
+    changed_snapshot.revision = 6
+    let bad_response = freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        granted_role: .Operator,
+        permissions: [],
+        capabilities: test_caps(),
+        server: test_server_identity(),
+        current_revision: 7,
+        outcome: freemix.protocol.HandshakeOutcome.Snapshot { reason: .NoCursor },
+    }
+    let state3 = complete_handshake(
+        mut core,
+        index3,
+        freemix.ingress.HandshakeReply {
+            response: bad_response,
+            initial: Option.Some(freemix.ingress.InitialSync.SnapshotData(changed_snapshot)),
+        },
+        42,
+    )
+    assert state3 is .Draining
+    let batch3 = take_outbound(mut core, third.session_id)
+    assert batch3.closed
+    match decode_server_message_line(batch3.lines[0]) {
+        .HandshakeResponse(response) => match response.outcome {
+            .Rejected { error } => assert error.code == "invalid_authority_reply",
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+}
+
+test "heartbeat interval sends heartbeats, acknowledgements keep a session alive, idle timeout drains it" {
+    let core = ready_core(test_config())?
+    let session_id = admit_and_activate(mut core, .Operator, .Operator, 0)?
+    let first_batch = take_outbound(mut core, session_id)
+    assert !first_batch.closed && first_batch.lines.len() == 1
+
+    let early = tick(mut core, 999)
+    assert early.heartbeats_sent == 0 && early.idle_expired == 0
+    let heartbeat_tick = tick(mut core, 1_000)
+    assert heartbeat_tick.heartbeats_sent == 1
+    let heartbeat_batch = take_outbound(mut core, session_id)
+    assert heartbeat_batch.lines.len() == 1
+    match decode_server_message_line(heartbeat_batch.lines[0]) {
+        .Heartbeat(heartbeat) => assert heartbeat.sequence == 1 && heartbeat.sent_at_ms == 1_000,
+        _ => assert false,
+    }
+    let wrong_ack = freemix.protocol.HeartbeatAcknowledgementMessage {
+        server: freemix.protocol.ServerIdentity {
+            engine_id: "other",
+            project_id: "project-1",
+            state_epoch: 3,
+            log_id: "log-1",
+        },
+        heartbeat_sequence: 1,
+        received_at_ms: 1_000,
+    }
+    let index = find_session_index(core, session_id) ?? 0
+    assert !record_heartbeat_ack(mut core, index, wrong_ack, 1_100)
+    assert record_heartbeat_ack(mut core, index, test_heartbeat_ack(1), 1_100)
+    let second_tick = tick(mut core, 3_000)
+    assert second_tick.heartbeats_sent == 1 && second_tick.idle_expired == 0
+    let heartbeat_batch2 = take_outbound(mut core, session_id)
+    assert heartbeat_batch2.lines.len() == 1
+    match decode_server_message_line(heartbeat_batch2.lines[0]) {
+        .Heartbeat(heartbeat) => assert heartbeat.sequence == 2,
+        _ => assert false,
+    }
+    let idle = tick(mut core, 4_100)
+    assert idle.idle_expired == 1
+    assert ServerCore.session_count(core) == 0
+    match ServerCore.last_close(core) {
+        .Some(event) => assert event.reason is .HeartbeatTimeout && event.session_id == session_id,
+        .None => assert false,
+    }
+}
+
+test "protocol errors accumulate and close after the configured consecutive threshold" {
+    let core = ready_core(ServerConfig {
+        max_consecutive_protocol_errors: 2,
+        ..test_config()
+    })?
+    let session_id = admit_and_activate(mut core, .Operator, .Operator, 0)?
+    let _ = take_outbound(mut core, session_id)
+    let index = find_session_index(core, session_id) ?? 0
+    let first = handle_protocol_failure(
+        mut core,
+        index,
+        freemix.protocol.WireError.MalformedJson { detail: "bad" },
+        10,
+    )
+    match first {
+        .ProtocolError { consecutive, closed } => {
+            assert consecutive == 1 && !closed
+        }
+        _ => assert false,
+    }
+    assert core.metrics.protocol_errors_total == 1
+    let info = match ServerCore.session_info(core, session_id) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            core.sessions[0].info()
+        }
+    }
+    assert info.state is .Active && info.consecutive_protocol_errors == 1
+    let error_batch = take_outbound(mut core, session_id)
+    assert error_batch.lines.len() == 1 && !error_batch.closed
+    match decode_server_message_line(error_batch.lines[0]) {
+        .Error(error) => assert error.error.code == "malformed_json",
+        _ => assert false,
+    }
+    let second = handle_protocol_failure(
+        mut core,
+        index,
+        freemix.protocol.WireError.MissingNewline,
+        20,
+    )
+    match second {
+        .ProtocolError { consecutive, closed } => {
+            assert consecutive == 2 && closed
+        }
+        _ => assert false,
+    }
+    let info2 = match ServerCore.session_info(core, session_id) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            info.clone()
+        }
+    }
+    assert info2.state is .Draining && info2.close_reason is Option.Some(.ProtocolErrors)
+    let final_batch = take_outbound(mut core, session_id)
+    assert final_batch.closed && final_batch.state is .Closed
+    assert final_batch.lines.len() == 1
+    assert ServerCore.session_count(core) == 0
+    assert core.metrics.sessions_closed_total == 1
+}
+
+test "per-session command rate limit rejects retryably without admitting and refills over time" {
+    let core = ready_core(ServerConfig {
+        command_rate: RateLimit { per_second: 1, burst: 2 },
+        ..test_config()
+    })?
+    let session_id = admit_and_activate(mut core, .Operator, .Operator, 0)?
+    let _ = take_outbound(mut core, session_id)
+    let index = find_session_index(core, session_id) ?? 0
+
+    let first = admit_client_command(mut core, index, test_command("r1"), 10, 0)
+    match first {
+        .Allowed { caller } => assert caller.role is .Operator && caller.session_id == session_id,
+        _ => assert false,
+    }
+    let second = admit_client_command(mut core, index, test_command("r2"), 10, 0)
+    match second {
+        .Allowed { .. } => ()
+        _ => assert false,
+    }
+    let third = admit_client_command(mut core, index, test_command("r3"), 10, 0)
+    match third {
+        .RateLimited { result } => match result {
+            .Rejected { id, code, retryable, reason, .. } => {
+                assert id == "r3"
+                assert code == "resource_exhausted"
+                assert retryable
+                match reason {
+                    .Some(refusal) => assert refusal is .ResourceExhausted,
+                    .None => assert false,
+                }
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    assert core.metrics.commands_admitted_total == 2
+    assert core.metrics.commands_rate_limited_total == 1
+    assert core.sessions[index].state is .Active
+    let result_batch = take_outbound(mut core, session_id)
+    assert result_batch.lines.len() == 1
+    match decode_command_result_line(result_batch.lines[0]) {
+        .Rejected { id, code, retryable, .. } => {
+            assert id == "r3" && code == "resource_exhausted" && retryable
+        }
+        _ => assert false,
+    }
+
+    let deadline_command = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        id: "deadline-1",
+        idempotency_key: "idem-deadline-1",
+        expected_revision: Option.None,
+        deadline_ms: Option.Some(5),
+        payload: freemix.protocol.CommandPayload.Cut,
+    }
+    let expired = admit_client_command(mut core, index, deadline_command, 10, 10)
+    match expired {
+        .Rejected { result } => match result {
+            .Rejected { id, code, retryable, .. } => {
+                assert id == "deadline-1" && code == "deadline_exceeded" && !retryable
+            }
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    assert core.metrics.commands_admitted_total == 2
+    let _ = take_outbound(mut core, session_id)
+    let refilled = admit_client_command(mut core, index, test_command("r4"), 10, 2_000)
+    match refilled {
+        .Allowed { .. } => ()
+        _ => assert false,
+    }
+}
+
+test "telemetry coalesces latest-wins and keeps the session active under spam" {
+    let core = ready_core(ServerConfig {
+        max_outbound_messages: 2,
+        max_outbound_bytes: 1_024,
+        ..test_config()
+    })?
+    let session_id = admit_and_activate(mut core, .Operator, .Operator, 0)?
+    let _ = take_outbound(mut core, session_id)
+
+    let first = enqueue_message(mut core, session_id, test_monitor_frame(1, .Preview), 10)
+    assert first.status is .Queued
+    let replaced = enqueue_message(mut core, session_id, test_monitor_frame(2, .Preview), 11)
+    assert replaced.status is .Coalesced
+    assert core.metrics.telemetry_coalesced_total == 1
+    let second_kind = enqueue_message(mut core, session_id, test_monitor_frame(1, .Program), 12)
+    assert second_kind.status is .Queued
+    let audio = enqueue_message(mut core, session_id, test_audio_meters(1), 13)
+    assert audio.status is .Queued || audio.status is .TelemetryDropped
+
+    let index = find_session_index(core, session_id) ?? 0
+    let queue = core.sessions[index].outbound.clone()
+    assert queue.bytes_match()
+    assert queue.count <= 2 && queue.bytes <= 1_024
+    assert count_outbound_telemetry(queue, .PreviewFrame) <= 1
+    assert count_outbound_telemetry(queue, .ProgramFrame) <= 1
+    assert core.sessions[index].state is .Active
+    assert replaced.state is .Active
+
+    // A long telemetry spam run never disconnects and never breaks the caps.
+    let spam_rounds: u64 = 40
+    for i in 0..spam_rounds {
+        let frame = test_monitor_frame(i + 10, .Preview)
+        let report = enqueue_message(mut core, session_id, frame, 100 + i)
+        assert report.state is .Active
+        assert report.status is .Queued || report.status is .Coalesced || report.status is .TelemetryDropped
+        let audio_report = enqueue_message(mut core, session_id, test_audio_meters(i + 10), 100 + i)
+        assert audio_report.state is .Active
+        let state_before = core.sessions[index].outbound.clone()
+        assert state_before.bytes_match()
+        assert state_before.count <= 2 && state_before.bytes <= 1_024
+        assert count_outbound_telemetry(state_before, .PreviewFrame) == 1
+    }
+    let info = match ServerCore.session_info(core, session_id) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            core.sessions[0].info()
+        }
+    }
+    assert info.state is .Active
+    assert info.queued_messages <= 2 && info.queued_bytes <= 1_024
+    assert core.metrics.telemetry_coalesced_total > 0
+    let batch = take_outbound(mut core, session_id)
+    assert !batch.closed && batch.state is .Active
+    assert batch.lines.len() <= 2
+}
+
+test "durable overflow drains and closes the session instead of silently dropping accepted results" {
+    let core = ready_core(ServerConfig {
+        max_outbound_messages: 1,
+        max_outbound_bytes: 4_096,
+        ..test_config()
+    })?
+    let session_id = admit_and_activate(mut core, .Operator, .Operator, 0)?
+    let _ = take_outbound(mut core, session_id)
+    let accepted = freemix.protocol.CommandResult.Accepted {
+        id: "accepted-1".clone(),
+        revision: 8,
+        scheduled_frame: Option.None,
+    }
+    let first = enqueue_command_result(mut core, session_id, accepted.clone(), 10)
+    assert first.status is .Queued && first.state is .Active
+    let second_result = freemix.protocol.CommandResult.Accepted {
+        id: "accepted-2".clone(),
+        revision: 9,
+        scheduled_frame: Option.None,
+    }
+    let second = enqueue_command_result(mut core, session_id, second_result, 11)
+    assert second.status is .DurableOverflow
+    assert second.state is .Draining
+    assert core.metrics.durable_overflow_total == 1
+    let index = find_session_index(core, session_id) ?? 0
+    assert core.sessions[index].overflowed_durable
+    assert core.sessions[index].close_reason is Option.Some(.DurableOverflow)
+    let gate = admit_client_command(mut core, index, test_command("later"), 10, 12)
+    match gate {
+        .NotActive { state } => assert state is .Draining,
+        _ => assert false,
+    }
+    let batch = take_outbound(mut core, session_id)
+    assert batch.closed && batch.state is .Closed
+    assert batch.close_reason is Option.Some(.DurableOverflow)
+    assert batch.lines.len() == 1
+    match decode_command_result_line(batch.lines[0]) {
+        .Accepted { id, revision, .. } => assert id == "accepted-1" && revision == 8,
+        _ => assert false,
+    }
+    assert ServerCore.session_count(core) == 0
+    match ServerCore.last_close(core) {
+        .Some(event) => assert event.reason is .DurableOverflow && event.session_id == session_id,
+        .None => assert false,
+    }
+}
+
+test "durable records may evict queued telemetry but never the other way around" {
+    let core = ready_core(ServerConfig {
+        max_outbound_messages: 2,
+        max_outbound_bytes: 4_096,
+        ..test_config()
+    })?
+    let session_id = admit_and_activate(mut core, .Operator, .Operator, 0)?
+    let _ = take_outbound(mut core, session_id)
+    let audio = enqueue_message(mut core, session_id, test_audio_meters(1), 10)
+    assert audio.status is .Queued
+    let frame = enqueue_message(mut core, session_id, test_monitor_frame(1, .Program), 11)
+    assert frame.status is .Queued
+    let result = freemix.protocol.CommandResult.Accepted {
+        id: "r1".clone(),
+        revision: 8,
+        scheduled_frame: Option.None,
+    }
+    let accepted = enqueue_command_result(mut core, session_id, result, 12)
+    assert accepted.status is .Queued && accepted.state is .Active
+    let index = find_session_index(core, session_id) ?? 0
+    let queue = core.sessions[index].outbound.clone()
+    assert queue.count == 2 && queue.bytes_match()
+    assert count_outbound_kind(queue, .Durable) == 1
+    assert count_outbound_telemetry(queue, .AudioMeters) == 0
+    assert count_outbound_telemetry(queue, .ProgramFrame) == 1
+    let batch = take_outbound(mut core, session_id)
+    assert !batch.closed && batch.lines.len() == 2
+}
+
+test "outbound classification separates durable records from lossy telemetry" {
+    let frame_preview = classify_server_message(test_monitor_frame(1, .Preview))
+    assert frame_preview is .Telemetry(.PreviewFrame)
+    let frame_program = classify_server_message(test_monitor_frame(2, .Program))
+    assert frame_program is .Telemetry(.ProgramFrame)
+    let meters = classify_server_message(test_audio_meters(1))
+    assert meters is .Telemetry(.AudioMeters)
+    let snapshot = classify_server_message(freemix.protocol.ServerMessage.Snapshot(test_snapshot()))
+    assert snapshot is .Durable
+    let error = classify_server_message(freemix.protocol.ServerMessage.Error(
+        freemix.protocol.ErrorMessage {
+            request_id: Option.None,
+            current_revision: Option.None,
+            error: freemix.protocol.StructuredError.new("unsupported", "stub", false),
+        },
+    ))
+    assert error is .Durable
+    let result = freemix.protocol.CommandResult.Accepted {
+        id: "r".clone(),
+        revision: 1,
+        scheduled_frame: Option.None,
+    }
+    assert classify_server_outbound(ServerOutbound.CommandResult(result.clone())) is .Durable
+    assert classify_server_outbound(ServerOutbound.Message(test_audio_meters(1))) is .Telemetry(.AudioMeters)
+    let line = encode_command_result_line(result.clone())?
+    assert line.len() <= freemix.protocol.MAX_LINE_BYTES
+    let decoded = decode_command_result_line(line)
+    assert decoded == result
+}
+
+test "invalid outbound messages are reported without disconnecting the session" {
+    let core = ready_core(test_config())?
+    let session_id = admit_and_activate(mut core, .Operator, .Operator, 0)?
+    let _ = take_outbound(mut core, session_id)
+    let invalid = freemix.protocol.ServerMessage.MonitorFrame(freemix.protocol.MonitorFrameMessage {
+        server: test_server_identity(),
+        tap: .Program,
+        sequence: 1,
+        frame: 1,
+        input: freemix.protocol.WireInputId { value: 1 },
+        origin: .Simulated,
+        width: 0,
+        height: 0,
+        part: 0,
+        parts: 1,
+        data: [1u8].to_vec(),
+    })
+    let report = enqueue_message(mut core, session_id, invalid, 10)
+    assert report.status is .InvalidMessage
+    assert report.state is .Active
+    let info = match ServerCore.session_info(core, session_id) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            core.sessions[0].info()
+        }
+    }
+    assert info.queued_messages == 0
+}
+
+test "outbound queue property: byte accounting, caps, and latest-wins slots hold under random ops" {
+    verify.property(.{ seed: 4242, trials: 80 }) { mut t =>
+        let max_messages = t.uint_span(1, 6)
+        let max_bytes = t.uint_span(32, 256)
+        let q = OutboundQueue.new()
+        let ok = true
+        for _ in 0..28 {
+            let slot_index = t.uint_span(0, 3)
+            let slot: TelemetryKind = if slot_index == 0 {
+                .AudioMeters
+            } else if slot_index == 1 {
+                .HealthStatus
+            } else if slot_index == 2 {
+                .StreamStatus
+            } else {
+                .RecorderStatus
+            }
+            let size = t.uint_span(1, 100)
+            let line = std.text.repeat("z", size)
+            if t.bool() {
+                let outcome = q.enqueue_telemetry(slot, line, max_messages, max_bytes)
+                let _ = outcome
+            } else {
+                let outcome = q.enqueue_durable(line, max_messages, max_bytes)
+                let _ = outcome
+            }
+            if !q.bytes_match() || q.count > max_messages || q.bytes > max_bytes {
+                ok = false
+            }
+            if count_outbound_telemetry(q, .AudioMeters) > 1
+                || count_outbound_telemetry(q, .HealthStatus) > 1
+                || count_outbound_telemetry(q, .StreamStatus) > 1
+                || count_outbound_telemetry(q, .RecorderStatus) > 1
+            {
+                ok = false
+            }
+        }
+        ok
+    }
+}

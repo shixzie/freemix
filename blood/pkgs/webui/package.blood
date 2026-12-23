@@ -1,0 +1,10 @@
+Package {
+    name: "freemix.webui"
+    ffi: Ffi { symbols: ["fm_web_*"] }
+    deps: [
+        Dep { name: "freemix.types" }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

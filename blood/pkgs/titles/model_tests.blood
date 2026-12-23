@@ -1,0 +1,338 @@
+namespace freemix.titles
+
+priv fn model_demo_template() -> TitleTemplate {
+    let title_field = FieldDefinition.new(FieldId.new(1), "Headline", FieldValue.Text("BREAKING"))
+    let score_field = FieldDefinition.new(FieldId.new(2), "Score", FieldValue.Number(0))
+    let color_field = FieldDefinition.new(FieldId.new(3), "Accent", FieldValue.Color(COLOR_RED))
+    let image_field = FieldDefinition.new(FieldId.new(4), "Logo", FieldValue.Image("asset://logo.png"))
+    let fields: Vec<FieldDefinition> = [title_field, score_field, color_field, image_field]
+
+    let text_style = TextStyle.new("Sans", 24, COLOR_WHITE)
+    let text = Element.new_text(
+        ElementId.new(1),
+        "Headline",
+        Bounds.new(2, 2, 60, 20),
+        FieldId.new(1),
+        text_style,
+    )
+    let shape = Element.new_shape(
+        ElementId.new(2),
+        "Panel",
+        Bounds.new(0, 0, 64, 32),
+        ShapeStyle.rounded(Color.rgb(20, 30, 40), 4),
+    )
+    let image = Element.new_image(
+        ElementId.new(3),
+        "Logo",
+        Bounds.new(48, 48, 16, 16),
+        FieldId.new(4),
+        Color.rgb(80, 90, 100),
+    )
+    let panel_z = Element { z_index: 0, ..shape }
+    let headline_z = Element { z_index: 1, ..text }
+    let logo_z = Element { z_index: 2, ..image }
+    let elements: Vec<Element> = [panel_z, headline_z, logo_z]
+    TitleTemplate {
+        id: TemplateId.new(10),
+        name: "Demo".clone(),
+        width: 64,
+        height: 64,
+        background: Color.rgb(0, 0, 0),
+        fields,
+        elements,
+        animation: TitleAnimation.empty(),
+    }
+}
+
+test "template validates and instantiates with typed fields" {
+    let template = model_demo_template()
+    let report = validate_template(template.clone())
+    assert report.is_valid()
+    let scene = template.instantiate(TitleId.new(5))?
+    assert scene.id == TitleId.new(5)
+    assert scene.template_id == TemplateId.new(10)
+    assert scene.width == 64 && scene.height == 64
+    assert scene.revision() == 0
+    assert scene.value(FieldId.new(1)) == .Some(FieldValue.Text("BREAKING"))
+    assert scene.value_text(FieldId.new(2)) == .Some("0")
+    assert scene.value(FieldId.new(3)) == .Some(FieldValue.Color(COLOR_RED))
+}
+
+test "field updates are revisioned, field-scoped, and atomic" {
+    let scene = model_demo_template().instantiate(TitleId.new(5))?
+    let rev = scene.update_field(0, FieldId.new(1), FieldValue.Text("LIVE"))?
+    assert rev == 1
+    assert scene.revision() == 1
+    assert scene.value_text(FieldId.new(1)) == .Some("LIVE")
+    // Same field changed at revision 1; an edit made against 0 is stale.
+    let stale = try {
+        let _ = scene.update_field(0, FieldId.new(1), FieldValue.Text("OLD"))?
+        false
+    } catch {
+        UpdateError.StaleField { field, expected, changed } => field == FieldId.new(1) && expected == 0 && changed == 1,
+        _ => false,
+    }
+    assert stale
+    // A different field untouched at revision 0 still accepts an edit based on 0.
+    let rev2 = scene.update_field(0, FieldId.new(2), FieldValue.Number(7))?
+    assert rev2 == 2
+    assert scene.value(FieldId.new(2)) == .Some(FieldValue.Number(7))
+    // Future revision is a conflict.
+    let conflict = try {
+        let _ = scene.update_field(99, FieldId.new(2), FieldValue.Number(8))?
+        false
+    } catch {
+        UpdateError.RevisionConflict { expected, actual } => expected == 99 && actual == 2,
+        _ => false,
+    }
+    assert conflict
+    // Type mismatch and blank image asset refuse atomically.
+    let mismatch = try {
+        let _ = scene.update_field(2, FieldId.new(2), FieldValue.Text("9"))?
+        false
+    } catch {
+        UpdateError.TypeMismatch { field, expected, actual } =>
+            field == FieldId.new(2) && expected == .Number && actual == .Text,
+        _ => false,
+    }
+    assert mismatch
+    let blank = try {
+        let _ = scene.update_field(2, FieldId.new(4), FieldValue.Image("   "))?
+        false
+    } catch {
+        UpdateError.EmptyImageAsset(field) => field == FieldId.new(4),
+        _ => false,
+    }
+    assert blank
+    assert scene.revision() == 2
+    // Empty batch is a no-op.
+    let same = scene.update_fields(2, [])?
+    assert same == 2
+}
+
+test "field update bounds reject overlong text and oversized content" {
+    let scene = model_demo_template().instantiate(TitleId.new(5))?
+    let huge = std.bytes.Bytes.new()
+    for _ in 0..4_097 {
+        huge.push_str("a")
+    }
+    let text = huge.to_str()?
+    let too_long = try {
+        let _ = scene.update_field(0, FieldId.new(1), FieldValue.Text(text))?
+        false
+    } catch {
+        UpdateError.TextTooLong { field, chars } => field == FieldId.new(1) && chars == 4_097,
+        _ => false,
+    }
+    assert too_long
+    // 4096 copies of a 4-byte scalar exceed the 12 KiB content budget.
+    let wide = std.bytes.Bytes.new()
+    for _ in 0..4_096 {
+        wide.push_str("😀")
+    }
+    let wide_text = wide.to_str()?
+    assert wide_text.len() == 16_384
+    let updates: Vec<FieldUpdate> = [FieldUpdate.new(
+        FieldId.new(1),
+        FieldValue.Text(wide_text),
+    )]
+    let content = try {
+        let _ = scene.update_fields(0, updates.view_of())?
+        false
+    } catch {
+        UpdateError.ContentTooLarge { bytes } => bytes > MAX_TITLE_CONTENT_BYTES,
+        _ => false,
+    }
+    assert content
+}
+
+test "duplicate field and element ids are refused by validation" {
+    let template = model_demo_template()
+    let duplicated_field = FieldDefinition.new(FieldId.new(1), "Other", FieldValue.Text("x"))
+    let fields: Vec<FieldDefinition> = [template.fields[0].clone(), duplicated_field]
+    let mutated = TitleTemplate { fields, ..template.clone() }
+    let errors = validate_template_structure(mutated)
+    assert errors.contains(ValidationError.DuplicateFieldId(FieldId.new(1)))
+
+    let extra = Element.new_shape(
+        ElementId.new(2),
+        "Dup",
+        Bounds.new(0, 0, 4, 4),
+        ShapeStyle.rect(COLOR_RED),
+    )
+    let elements: Vec<Element> = [template.elements[0].clone(), extra]
+    let mutated = TitleTemplate { elements, ..template }
+    let errors = validate_template_structure(mutated)
+    assert errors.contains(ValidationError.DuplicateElementId(ElementId.new(2)))
+}
+
+test "validation checks names, canvas, geometry, font, colors and references" {
+    let base = model_demo_template()
+    let zero = TitleTemplate { width: 0, height: 0, ..base.clone() }
+    assert validate_template_structure(zero).contains(ValidationError.ZeroCanvas)
+
+    let empty_name = TitleTemplate { name: "  ".clone(), ..base.clone() }
+    assert validate_template_structure(empty_name).contains(ValidationError.EmptyTemplateName)
+
+    let big_canvas = TitleTemplate { width: 9_000, ..base.clone() }
+    let errors = validate_template_structure(big_canvas)
+    assert errors.contains(ValidationError.CanvasTooLarge { width: 9_000, height: 64 })
+
+    let empty_field_name = FieldDefinition.new(FieldId.new(9), " ".clone(), FieldValue.Text("x"))
+    let fields: Vec<FieldDefinition> = [empty_field_name]
+    let errors = validate_template_structure(TitleTemplate { fields, ..base.clone() })
+    assert errors.contains(ValidationError.EmptyFieldName(FieldId.new(9)))
+
+    let empty_image_asset = FieldDefinition.new(FieldId.new(9), "Img", FieldValue.Image(" ".clone()))
+    let fields: Vec<FieldDefinition> = [empty_image_asset]
+    let errors = validate_template_structure(TitleTemplate { fields, ..base.clone() })
+    assert errors.contains(ValidationError.EmptyImageAsset(FieldId.new(9)))
+
+    // Font size ranges and outline width.
+    let bad_style = TextStyle {
+        size_px: 0,
+        outline: .Some(TextOutline { color: COLOR_WHITE, width_px: 99 }),
+        ..TextStyle.default()
+    }
+    let text = Element.new_text(
+        ElementId.new(20),
+        "Bad".clone(),
+        Bounds.new(0, 0, 10, 10),
+        FieldId.new(1),
+        bad_style,
+    )
+    let errors = validate_template_structure(TitleTemplate {
+        elements: [text].to_vec(),
+        ..base.clone()
+    })
+    assert errors.contains(ValidationError.ZeroFontSize(ElementId.new(20)))
+    assert errors.contains(ValidationError.TextOutlineWidth { element: ElementId.new(20), width_px: 99 })
+
+    let too_big_style = TextStyle { size_px: 999, ..TextStyle.default() }
+    let text = Element.new_text(
+        ElementId.new(21),
+        "Big".clone(),
+        Bounds.new(0, 0, 10, 10),
+        FieldId.new(1),
+        too_big_style,
+    )
+    let errors = validate_template_structure(TitleTemplate {
+        fields: [FieldDefinition.new(FieldId.new(1), "T", FieldValue.Text("x"))].to_vec(),
+        elements: [text].to_vec(),
+        ..base.clone()
+    })
+    assert errors.contains(ValidationError.FontSizeTooLarge { element: ElementId.new(21), size_px: 999 })
+
+    // Geometry bounds and rounded corner radius.
+    let off_canvas = Element.new_shape(
+        ElementId.new(30),
+        "Far".clone(),
+        Bounds.new(40_000, 0, 10, 10),
+        ShapeStyle.rect(COLOR_RED),
+    )
+    let errors = validate_template_structure(TitleTemplate {
+        elements: [off_canvas].to_vec(),
+        ..base.clone()
+    })
+    assert errors.contains(ValidationError.GeometryOutOfRange { element: ElementId.new(30) })
+
+    let huge_radius = Element.new_shape(
+        ElementId.new(31),
+        "Round".clone(),
+        Bounds.new(0, 0, 10, 10),
+        ShapeStyle.rounded(COLOR_RED, 9),
+    )
+    let errors = validate_template_structure(TitleTemplate {
+        elements: [huge_radius].to_vec(),
+        ..base.clone()
+    })
+    assert errors.contains(ValidationError.CornerRadiusTooLarge { element: ElementId.new(31), radius_px: 9 })
+
+    // Field references and source requirements.
+    let unknown = Element.new_text(
+        ElementId.new(40),
+        "Unknown".clone(),
+        Bounds.new(0, 0, 10, 10),
+        FieldId.new(77),
+        TextStyle.default(),
+    )
+    let errors = validate_template_structure(TitleTemplate {
+        elements: [unknown].to_vec(),
+        ..base.clone()
+    })
+    assert errors.contains(ValidationError.UnknownField { element: ElementId.new(40), field: FieldId.new(77) })
+
+    let incompatible = Element.new_image(
+        ElementId.new(41),
+        "Wrong".clone(),
+        Bounds.new(0, 0, 10, 10),
+        FieldId.new(1),
+        COLOR_RED,
+    )
+    let errors = validate_template_structure(TitleTemplate {
+        elements: [incompatible].to_vec(),
+        ..base.clone()
+    })
+    assert errors.contains(ValidationError.IncompatibleField {
+        element: ElementId.new(41),
+        field: FieldId.new(1),
+        actual: .Text,
+        required: "image",
+    })
+
+    let no_runs = Element.new_text_runs(
+        ElementId.new(42),
+        "Empty".clone(),
+        Bounds.new(0, 0, 10, 10),
+        [],
+        TextStyle.default(),
+    )
+    let errors = validate_template_structure(TitleTemplate {
+        elements: [no_runs].to_vec(),
+        ..base
+    })
+    assert errors.contains(ValidationError.MissingTextSource(ElementId.new(42)))
+}
+
+test "paint order is z-index sorted and stable on ties" {
+    let template = model_demo_template()
+    let a = Element.new_shape(ElementId.new(1), "A", Bounds.new(0, 0, 4, 4), ShapeStyle.rect(COLOR_RED))
+    let b = Element.new_shape(ElementId.new(2), "B", Bounds.new(0, 0, 4, 4), ShapeStyle.rect(COLOR_RED))
+    let c = Element.new_shape(ElementId.new(3), "C", Bounds.new(0, 0, 4, 4), ShapeStyle.rect(COLOR_RED))
+    let a = Element { z_index: 5, ..a }
+    let b = Element { z_index: 1, ..b }
+    let c = Element { z_index: 1, ..c }
+    let elements: Vec<Element> = [a, b, c]
+    let mutated = TitleTemplate { elements, ..template }
+    let order = mutated.paint_order()
+    assert order.len() == 3
+    assert order[0] == ElementId.new(2)
+    assert order[1] == ElementId.new(3)
+    assert order[2] == ElementId.new(1)
+    let scene = mutated.instantiate(TitleId.new(1))?
+    let scene_order = scene.paint_order()
+    assert scene_order[2] == ElementId.new(1)
+    assert scene_order.len() == 3
+}
+
+test "animation validation catches unknown targets and bad key order" {
+    let base = model_demo_template()
+    let keys: Vec<Keyframe> = [Keyframe.linear(500, 255), Keyframe.linear(100, 0)]
+    let track = AnimationTrack.new(ElementId.new(99), .Opacity, keys)
+    let animation = TitleAnimation {
+        in_duration_ms: 1_000,
+        out_duration_ms: 500,
+        stagger_ms: 0,
+        tracks: [track].to_vec(),
+    }
+    let errors = validate_template_structure(TitleTemplate { animation, ..base })
+    assert errors.contains(ValidationError.AnimationTrackUnknownElement(ElementId.new(99)))
+    assert errors.contains(ValidationError.AnimationKeysOutOfOrder { element: ElementId.new(99) })
+}
+
+test "title template JSON round trip preserves the design" {
+    let template = model_demo_template()
+    let json = std.json.encode(template.clone())
+    let decoded = std.json.decode<TitleTemplate>(json)?
+    assert decoded == template
+}

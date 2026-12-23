@@ -1,0 +1,154 @@
+namespace freemix.data
+
+/// Maps one source path into one named output field.
+@derive(Eq, Show)
+pub struct FieldBinding {
+    pub field: str
+    pub source: DataPath
+    pub transforms: Vec<Transform>
+    pub expected: Option<ValueType>
+    pub required: bool
+}
+
+pub fn FieldBinding.new(field: str, source: DataPath) -> FieldBinding {
+    FieldBinding { field: field.clone(), source: source.clone(), transforms: [], expected: .None, required: true }
+}
+
+pub fn FieldBinding.optional(b: FieldBinding) -> FieldBinding {
+    let out = b.clone()
+    out.required = false
+    out
+}
+
+pub fn FieldBinding.with_transform(b: FieldBinding, transform: Transform) -> FieldBinding {
+    let out = b.clone()
+    out.transforms.push(transform.clone())
+    out
+}
+
+pub fn FieldBinding.with_expected(b: FieldBinding, expected: ValueType) -> FieldBinding {
+    let out = b.clone()
+    out.expected = .Some(expected)
+    out
+}
+
+@derive(Eq, Show)
+pub enum MappingStatus {
+    Mapped
+    Missing
+    TypeError { expected: ValueType, actual: ValueType }
+    Path(DataPathError)
+    Transform(TransformError)
+}
+
+pub fn MappingStatus.message(s: MappingStatus) -> str {
+    match s {
+        .Mapped => "mapped"
+        .Missing => "missing"
+        .TypeError { expected, actual } => "expected ${ValueType.name(expected)}, found ${ValueType.name(actual)}"
+        .Path(error) => DataPathError.message(error)
+        .Transform(error) => TransformError.message(error)
+    }
+}
+
+@derive(Eq, Show)
+pub struct FieldMappingReport {
+    pub field: str
+    pub status: MappingStatus
+}
+
+@derive(Eq, Show)
+pub struct MappingReport {
+    pub output: Map<str, DataValue>
+    pub fields: Vec<FieldMappingReport>
+}
+
+pub fn MappingReport.is_success(r: MappingReport) -> bool {
+    for field in r.fields {
+        match field.status {
+            .Mapped => {}
+            _ => return false
+        }
+    }
+    true
+}
+
+pub fn MappingReport.error_fields(r: MappingReport) -> Vec<FieldMappingReport> {
+    let out: Vec<FieldMappingReport> = []
+    for field in r.fields {
+        match field.status {
+            .Mapped => {}
+            _ => out.push(field.clone())
+        }
+    }
+    out
+}
+
+fn path_error_is_missing(e: DataPathError) -> bool {
+    match e {
+        .MissingField { .. } => true
+        .MissingIndex { .. } => true
+        _ => false
+    }
+}
+
+priv fn map_binding(binding: FieldBinding, root: DataValue) -> (Option<DataValue>, MappingStatus) {
+    let fallback_chain = has_fallback(binding.transforms.clone())
+    let extracted: DataValue = try {
+        DataPath.extract(binding.source.clone(), root.clone())?
+    } catch {
+        e => {
+            if path_error_is_missing(e.clone()) {
+                if fallback_chain {
+                    .Null
+                } else {
+                    return (.None, .Missing)
+                }
+            } else {
+                return (.None, .Path(e))
+            }
+        }
+    }
+    let value = extracted
+    for transform in binding.transforms {
+        let mapped: DataValue = try {
+            Transform.apply(transform.clone(), value.clone(), root.clone())?
+        } catch {
+            error => { return (.None, .Transform(error)) }
+        }
+        value = mapped
+    }
+    if value.is_null() { return (.None, .Missing) }
+    match binding.expected {
+        .Some(expected) => {
+            if value.value_type() != expected {
+                return (.None, .TypeError { expected, actual: value.value_type() })
+            }
+        }
+        .None => {}
+    }
+    (.Some(value), .Mapped)
+}
+
+@derive(Eq, Show)
+pub struct Mapper {
+    pub bindings: Vec<FieldBinding>
+}
+
+pub fn Mapper.new(move bindings: Vec<FieldBinding>) -> Mapper {
+    Mapper { bindings }
+}
+
+pub fn Mapper.map(mapper: Mapper, root: DataValue) -> MappingReport {
+    let output: Map<str, DataValue> = Map.new()
+    let fields: Vec<FieldMappingReport> = []
+    for binding in mapper.bindings {
+        let (value, status) = map_binding(binding.clone(), root.clone())
+        match value {
+            .Some(v) => { output.insert(binding.field.clone(), v) }
+            .None => {}
+        }
+        fields.push(FieldMappingReport { field: binding.field.clone(), status })
+    }
+    MappingReport { output, fields }
+}

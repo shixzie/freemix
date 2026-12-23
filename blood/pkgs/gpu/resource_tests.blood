@@ -1,0 +1,414 @@
+namespace freemix.gpu
+
+priv fn resource_test_profile() -> GpuDeviceProfile {
+    let backend = GpuSimulatedBackend.deterministic()
+    backend.default_profile()
+}
+
+test "texture formats expose byte sizes and depth classification" {
+    assert GpuTextureFormat.R8Unorm.bytes_per_texel() == 1u64
+    assert GpuTextureFormat.Rg8Unorm.bytes_per_texel() == 2u64
+    assert GpuTextureFormat.Rgba8Unorm.bytes_per_texel() == 4u64
+    assert GpuTextureFormat.Bgra8Unorm.bytes_per_texel() == 4u64
+    assert GpuTextureFormat.Rgba16Float.bytes_per_texel() == 8u64
+    assert GpuTextureFormat.Rgba32Float.bytes_per_texel() == 16u64
+    assert GpuTextureFormat.Depth32Float.bytes_per_texel() == 4u64
+    assert GpuTextureFormat.Depth32Float.is_depth()
+    assert !GpuTextureFormat.Rgba8Unorm.is_depth()
+    assert GpuTextureFormat.Rgba16Float.bytes_per_texel_u32() == 8u32
+}
+
+test "usage bitmasks compose and test coverage" {
+    let usage = GPU_TEX_USAGE_COPY_SOURCE.with(GPU_TEX_USAGE_SAMPLED)
+    assert usage.contains(GPU_TEX_USAGE_COPY_SOURCE)
+    assert usage.contains(GPU_TEX_USAGE_SAMPLED)
+    assert !usage.contains(GPU_TEX_USAGE_RENDER_ATTACHMENT)
+    assert usage.intersects(GPU_TEX_USAGE_SAMPLED)
+    assert usage.without(GPU_TEX_USAGE_SAMPLED) == GPU_TEX_USAGE_COPY_SOURCE
+    assert GPU_TEX_USAGE_NONE.is_empty()
+    assert !usage.is_empty()
+
+    let buffer = GPU_BUF_USAGE_COPY_DESTINATION.with(GPU_BUF_USAGE_UNIFORM).with(GPU_BUF_USAGE_STORAGE)
+    assert buffer.contains(GPU_BUF_USAGE_UNIFORM)
+    assert buffer.contains(GPU_BUF_USAGE_STORAGE)
+    assert !buffer.contains(GPU_BUF_USAGE_INDEX)
+    assert GPU_BUF_USAGE_NONE.is_empty()
+
+    let cat = GPU_TEX_USAGE_COPY_SOURCE.with(GPU_TEX_USAGE_COPY_DESTINATION)
+    assert cat.supports_state(.CopySrc)
+    assert cat.supports_state(.CopyDst)
+    assert !cat.supports_state(.RenderTarget)
+    assert cat.supports_state(.Undefined)
+    assert !cat.supports_state(.Present)
+}
+
+test "adapter and device profiles validate capability gating" {
+    let backend = GpuSimulatedBackend.deterministic()
+    let adapter = backend.adapter_profile()
+    assert adapter.backend is .Simulated
+    assert adapter.supports_format(.Rgba8Unorm)
+    assert adapter.supports_feature(.TimestampQueries)
+    assert adapter.supports_sample_count(1u32)
+    assert adapter.supports_sample_count(4u32)
+    assert !adapter.supports_sample_count(8u32)
+    assert adapter.supports_memory_domain(.Shared)
+    assert !adapter.supports_memory_domain(.DmaBuf)
+
+    let profile = backend.default_profile()
+    assert profile.supports_texture_format(.Rgba16Float)
+    assert profile.supports_format(.Bgra8Unorm)
+    assert profile.supports_feature(.StorageTextures)
+    profile.validate_format(.Rgba8Unorm)?
+
+    let limited_limits = GPU_CONSERVATIVE_LIMITS
+    let only_rgba = GpuAdapterProfile.new(
+        "only.rgba",
+        "Only RGBA",
+        .Vulkan,
+        limited_limits,
+        [.Rgba8Unorm],
+        [.DeviceLocal],
+    )?
+    let narrow = GpuDeviceProfile.new(only_rgba, limited_limits, [])?
+    narrow.validate_format(.Rgba8Unorm)?
+    try {
+        let _ = narrow.validate_format(.R8Unorm)?
+        assert false
+    } catch { GpuError.UnsupportedTextureFormat { .. } => (), _ => assert false }
+
+    let limited = GpuDeviceLimits.conservative()
+    assert profile.limits.supports(limited)
+    let with_sync = GpuDeviceProfile.new(adapter, limited, [.ExternalSynchronization])?
+    assert with_sync.supports_feature(.ExternalSynchronization)
+    let reduced_adapter = GpuAdapterProfile.new(
+        "reduced",
+        "Reduced",
+        .Metal,
+        limited_limits,
+        [.Rgba8Unorm],
+        [.Cpu],
+    )?
+    try {
+        let _ = GpuDeviceProfile.new(reduced_adapter, limited_limits, [.ExternalSynchronization])?
+        assert false
+    } catch { GpuProfileError.UnsupportedFeature { .. } => (), _ => assert false }
+}
+
+test "adapter profile constructor rejects invalid invariants" {
+    let limits = GPU_CONSERVATIVE_LIMITS
+    let formats: Vec<GpuTextureFormat> = [.Rgba8Unorm]
+    let domains: Vec<GpuMemoryDomain> = [.Cpu]
+    let ok = GpuAdapterProfile.new("a", "Adapter", .Metal, limits, formats, domains)?
+    assert ok.name == "Adapter"
+
+    let empty_name = try {
+        let _ = GpuAdapterProfile.new("a", "   ", .Metal, limits, formats, domains)?
+        false
+    } catch { GpuProfileError.EmptyName => true, _ => false }
+    assert empty_name
+
+    let no_formats: Vec<GpuTextureFormat> = []
+    let no_fmt = try {
+        let _ = GpuAdapterProfile.new("a", "Adapter", .Metal, limits, no_formats, domains)?
+        false
+    } catch { GpuProfileError.NoTextureFormats => true, _ => false }
+    assert no_fmt
+
+    let dup_formats: Vec<GpuTextureFormat> = [.Rgba8Unorm, .Rgba8Unorm]
+    let dup_fmt = try {
+        let _ = GpuAdapterProfile.new("a", "Adapter", .Metal, limits, dup_formats, domains)?
+        false
+    } catch { GpuProfileError.DuplicateTextureFormat { .. } => true, _ => false }
+    assert dup_fmt
+
+    let dup_domains: Vec<GpuMemoryDomain> = [.Shared, .Shared]
+    let dup_dom = try {
+        let _ = GpuAdapterProfile.new("a", "Adapter", .Metal, limits, formats, dup_domains)?
+        false
+    } catch { GpuProfileError.DuplicateMemoryDomain { .. } => true, _ => false }
+    assert dup_dom
+
+    let zero_limits = GpuDeviceLimits {
+        max_texture_dimension_1d: 0u32,
+        max_texture_dimension_2d: 8u32,
+        max_texture_dimension_3d: 8u32,
+        max_texture_array_layers: 1u32,
+        max_buffer_size: 64u64,
+        max_uniform_buffer_binding_size: 64u64,
+        max_storage_buffer_binding_size: 64u64,
+        max_video_memory_bytes: 1024u64,
+    }
+    let zero = try {
+        let _ = GpuAdapterProfile.new("a", "Adapter", .Metal, zero_limits, formats, domains)?
+        false
+    } catch { GpuProfileError.ZeroLimit => true, _ => false }
+    assert zero
+}
+
+test "texture descriptor validates extents, mips, samples, usage and limits" {
+    let profile = resource_test_profile()
+    let usage = GPU_TEX_USAGE_COPY_DESTINATION.with(GPU_TEX_USAGE_SAMPLED)
+    let desc = GpuTextureDescriptor.two_dimensional(64u32, 32u32, .Rgba8Unorm, usage)
+    desc.validate(profile)?
+    assert desc.byte_size()? == 64u64 * 32u64 * 4u64
+    assert desc.base_bytes()? == 8192u64
+    assert desc.mip_dimensions(0u32) == .Some((64u32, 32u32))
+    assert desc.mip_dimensions(1u32) == .None
+
+    let mip_desc = GpuTextureDescriptor.two_dimensional(64u32, 32u32, .Rgba8Unorm, usage).with_mips(3u32)
+    mip_desc.validate(profile)?
+    assert mip_desc.byte_size()? == 8192u64 * 3u64
+    assert mip_desc.mip_dimensions(1u32) == .Some((32u32, 16u32))
+    assert mip_desc.mip_dimensions(2u32) == .Some((16u32, 8u32))
+    assert mip_desc.mip_dimensions(3u32) == .None
+
+    let zero = GpuTextureDescriptor.two_dimensional(0u32, 32u32, .Rgba8Unorm, usage)
+    let zero_err = try {
+        let _ = zero.validate(profile)?
+        false
+    } catch { GpuDescriptorError.ZeroExtent => true, _ => false }
+    assert zero_err
+
+    let no_usage = GpuTextureDescriptor.two_dimensional(8u32, 8u32, .Rgba8Unorm, GPU_TEX_USAGE_NONE)
+    let no_usage_err = try {
+        let _ = no_usage.validate(profile)?
+        false
+    } catch { GpuDescriptorError.EmptyUsage => true, _ => false }
+    assert no_usage_err
+
+    let too_many_mips = GpuTextureDescriptor.two_dimensional(8u32, 8u32, .Rgba8Unorm, usage).with_mips(5u32)
+    let mip_err = try {
+        let _ = too_many_mips.validate(profile)?
+        false
+    } catch { GpuDescriptorError.MipLevelsExceeded { .. } => true, _ => false }
+    assert mip_err
+
+    let bad_samples = GpuTextureDescriptor.two_dimensional(8u32, 8u32, .Rgba8Unorm, usage).with_samples(3u32)
+    let sample_err = try {
+        let _ = bad_samples.validate(profile)?
+        false
+    } catch { GpuDescriptorError.InvalidSampleCount { .. } => true, _ => false }
+    assert sample_err
+
+    let huge = GpuTextureDescriptor.two_dimensional(9_000u32, 8u32, .Rgba8Unorm, usage)
+    let limit_err = try {
+        let _ = huge.validate(profile)?
+        false
+    } catch { GpuDescriptorError.LimitExceeded => true, _ => false }
+    assert limit_err
+
+    let depth_storage = GpuTextureDescriptor.two_dimensional(8u32, 8u32, .Depth32Float, GPU_TEX_USAGE_STORAGE)
+    let storage_err = try {
+        let _ = depth_storage.validate(profile)?
+        false
+    } catch { GpuDescriptorError.InvalidUsage { .. } => true, _ => false }
+    assert storage_err
+
+    let rt_usage = GPU_TEX_USAGE_RENDER_ATTACHMENT
+    let msaa = GpuTextureDescriptor.two_dimensional(8u32, 8u32, .Rgba8Unorm, rt_usage).with_samples(4u32)
+    msaa.validate(profile)?
+    let msaa_storage = GpuTextureDescriptor.two_dimensional(8u32, 8u32, .Rgba8Unorm, rt_usage.with(GPU_TEX_USAGE_STORAGE)).with_samples(4u32)
+    let msaa_err = try {
+        let _ = msaa_storage.validate(profile)?
+        false
+    } catch { GpuDescriptorError.InvalidMultisampleUsage => true, _ => false }
+    assert msaa_err
+}
+
+test "texture descriptor row layout uses checked 256-byte aligned pitch" {
+    let usage = GPU_TEX_USAGE_COPY_DESTINATION
+    let desc = GpuTextureDescriptor.two_dimensional(65u32, 3u32, .Rgba8Unorm, usage)
+    let layout = desc.aligned_row_layout(0u32)
+    let .Some(l) = layout else { assert false; return }
+    assert l.width() == 65u32
+    assert l.height() == 3u32
+    assert l.tight_bpr() == 260u64
+    assert l.aligned_bpr() == 512u64
+    assert l.total_bytes() == 1536u64
+    assert desc.aligned_row_pitch(0u32) == .Some(512u64)
+    assert desc.aligned_mip_bytes(0u32) == .Some(1536u64)
+    assert desc.tight_mip_bytes(0u32) == .Some(780u64)
+    let tight = desc.tight_row_layout(0u32)
+    let .Some(tl) = tight else { assert false; return }
+    assert tl.is_tight()
+    assert tl.total_bytes() == 780u64
+
+    let tight_buf: Vec<u8> = Vec.filled<u8>(780u64, 0u8)
+    let aligned_buf: Vec<u8> = Vec.filled<u8>(1536u64, 0u8)
+    let i: u64 = 0u64
+    while i < 780u64 {
+        tight_buf[i] = (i % 251u64).to_u8()
+        i += 1u64
+    }
+    let copied = gpu_copy_aligned_rows(mut aligned_buf, 512u64, tight_buf, 260u64, 260u64, 3u32)
+    assert copied
+    let row: u64 = 0u64
+    while row < 3u64 {
+        let j: u64 = 0u64
+        while j < 260u64 {
+            assert aligned_buf[row * 512u64 + j] == tight_buf[row * 260u64 + j]
+            j += 1u64
+        }
+        row += 1u64
+    }
+    assert aligned_buf[512u64 + 260u64] == 0u8
+}
+
+test "buffer descriptor validates usage combinations and binding limits" {
+    let profile = resource_test_profile()
+    let desc = GpuBufferDescriptor.new(1024u64, GPU_BUF_USAGE_COPY_SOURCE.with(GPU_BUF_USAGE_COPY_DESTINATION))
+    desc.validate(profile)?
+    assert desc.byte_size()? == 1024u64
+
+    let zero = GpuBufferDescriptor.new(0u64, GPU_BUF_USAGE_COPY_SOURCE)
+    let zero_err = try {
+        let _ = zero.validate(profile)?
+        false
+    } catch { GpuDescriptorError.ZeroSize => true, _ => false }
+    assert zero_err
+
+    let bad_map = GpuBufferDescriptor.new(16u64, GPU_BUF_USAGE_MAP_READ.with(GPU_BUF_USAGE_UNIFORM))
+    let bad_map_err = try {
+        let _ = bad_map.validate(profile)?
+        false
+    } catch { GpuDescriptorError.InvalidUsage { .. } => true, _ => false }
+    assert bad_map_err
+
+    let good_map = GpuBufferDescriptor.new(16u64, GPU_BUF_USAGE_MAP_READ.with(GPU_BUF_USAGE_COPY_DESTINATION))
+    good_map.validate(profile)?
+
+    let big_uniform = GpuBufferDescriptor.new(profile.limits.max_uniform_buffer_binding_size + 4u64, GPU_BUF_USAGE_UNIFORM)
+    let bind_err = try {
+        let _ = big_uniform.validate(profile)?
+        false
+    } catch { GpuDescriptorError.BindingLimitExceeded { .. } => true, _ => false }
+    assert bind_err
+
+    let huge = GpuBufferDescriptor.new(profile.limits.max_buffer_size + 1u64, GPU_BUF_USAGE_COPY_SOURCE)
+    let huge_err = try {
+        let _ = huge.validate(profile)?
+        false
+    } catch { GpuDescriptorError.LimitExceeded => true, _ => false }
+    assert huge_err
+}
+
+test "sampler descriptor validation" {
+    let d = GpuSamplerDescriptor.default()
+    d.validate()?
+    let bad_lod = GpuSamplerDescriptor {
+        address_u: .Repeat,
+        address_v: .ClampToEdge,
+        address_w: .MirrorRepeat,
+        mag_filter: .Nearest,
+        min_filter: .Linear,
+        mipmap_filter: .Linear,
+        lod_min_milli: 500u32,
+        lod_max_milli: 100u32,
+        max_anisotropy: 1u32,
+    }
+    let lod_err = try {
+        let _ = bad_lod.validate()?
+        false
+    } catch { GpuDescriptorError.InvalidUsage { .. } => true, _ => false }
+    assert lod_err
+    let bad_aniso = GpuSamplerDescriptor {
+        address_u: .ClampToEdge,
+        address_v: .ClampToEdge,
+        address_w: .ClampToEdge,
+        mag_filter: .Linear,
+        min_filter: .Linear,
+        mipmap_filter: .Linear,
+        lod_min_milli: 0u32,
+        lod_max_milli: 1000u32,
+        max_anisotropy: 3u32,
+    }
+    let aniso_err = try {
+        let _ = bad_aniso.validate()?
+        false
+    } catch { GpuDescriptorError.InvalidUsage { .. } => true, _ => false }
+    assert aniso_err
+}
+
+test "resource state machine transition table matches policy" {
+    let states: Vec<GpuResourceState> = [
+        .Undefined, .ShaderRead, .RenderTarget, .CopySrc, .CopyDst, .Present,
+    ]
+    for from in states {
+        for to in states {
+            let expected = if from == to {
+                true
+            } else if from is .Undefined {
+                true
+            } else if from is .Present {
+                to is .Undefined
+            } else if from is .RenderTarget {
+                !(to is .Undefined)
+            } else {
+                !(to is .Present || to is .Undefined)
+            }
+            assert from.can_transition(to) == expected
+        }
+    }
+    assert GpuResourceState.Undefined.can_transition(.Present)
+    assert GpuResourceState.RenderTarget.can_transition(.Present)
+    assert !GpuResourceState.ShaderRead.can_transition(.Present)
+    assert GpuResourceState.Present.can_transition(.Undefined)
+    assert !GpuResourceState.Present.can_transition(.ShaderRead)
+
+    GpuResourceState.Undefined.validate_transition(.RenderTarget)?
+    let bad = try {
+        let _ = GpuResourceState.Present.validate_transition(.ShaderRead)?
+        false
+    } catch { GpuError.InvalidTransition { .. } => true, _ => false }
+    assert bad
+}
+
+test "buffer usage supports state gating" {
+    let copy = GPU_BUF_USAGE_COPY_SOURCE.with(GPU_BUF_USAGE_COPY_DESTINATION)
+    assert copy.supports_state(.CopySrc)
+    assert copy.supports_state(.CopyDst)
+    assert !copy.supports_state(.ShaderRead)
+    assert !copy.supports_state(.RenderTarget)
+    let uniform = GPU_BUF_USAGE_UNIFORM
+    assert uniform.supports_state(.ShaderRead)
+    assert !uniform.supports_state(.CopySrc)
+    let map_read = GPU_BUF_USAGE_MAP_READ
+    assert map_read.supports_state(.CopySrc)
+    assert !map_read.supports_state(.CopyDst)
+    let map_write = GPU_BUF_USAGE_MAP_WRITE
+    assert map_write.supports_state(.CopyDst)
+    let vertex = GPU_BUF_USAGE_VERTEX
+    assert vertex.supports_state(.ShaderRead)
+    let index = GPU_BUF_USAGE_INDEX
+    assert index.supports_state(.ShaderRead)
+}
+
+test "alignment and size-class helpers refuse invalid alignments" {
+    assert gpu_align_up(1u64, 256u64) == .Some(256u64)
+    assert gpu_align_up(256u64, 256u64) == .Some(256u64)
+    assert gpu_align_up(257u64, 256u64) == .Some(512u64)
+    assert gpu_align_up(1u64, 0u64) == .None
+    assert gpu_align_up(std.u64.MAX, 256u64) == .None
+    assert gpu_is_pow2(1u64)
+    assert gpu_is_pow2(256u64)
+    assert !gpu_is_pow2(0u64)
+    assert !gpu_is_pow2(3u64)
+    assert gpu_size_class_bytes(0u64) == 0u64
+    assert gpu_size_class_bytes(1u64) == 1u64
+    assert gpu_size_class_bytes(3u64) == 4u64
+    assert gpu_size_class_bytes(1025u64) == 2048u64
+    assert gpu_budget_fits(100u64, 24u64, 124u64)
+    assert !gpu_budget_fits(100u64, 25u64, 124u64)
+    assert !gpu_budget_fits(0u64, 10u64, 9u64)
+    assert gpu_max_mip_levels(1u32, 1u32) == 1u32
+    assert gpu_max_mip_levels(64u32, 1u32) == 7u32
+    assert gpu_max_mip_levels(0u32, 8u32) == 4u32
+    assert gpu_max_mip_levels(0u32, 0u32) == 0u32
+}
+
+test "handle generation predicate rejects stale or dead slots" {
+    let handle = GpuResourceHandle { slot: 4u64, generation: 7u64, kind: .Buffer }
+    assert gpu_handle_matches(7u64, handle.generation, true)
+    assert !gpu_handle_matches(8u64, handle.generation, true)
+    assert !gpu_handle_matches(7u64, handle.generation, false)
+}

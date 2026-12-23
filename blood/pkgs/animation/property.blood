@@ -1,0 +1,251 @@
+/// Animatable properties and how each layers onto a target's static value.
+namespace freemix.animation
+
+/// Basis points meaning a scale factor of `1.0`.
+pub const SCALE_IDENTITY_BP: i64 = 10_000
+/// Largest scale, `10.0`, in basis points.
+pub const MAX_SCALE_BP: i64 = 100_000
+/// Fully opaque animated opacity: the identity factor.
+pub const OPACITY_IDENTITY: i64 = 255
+
+/// Garbage matte coordinate unit; coordinates lie in `0..=1000`.
+pub const GARBAGE_MATTE_UNIT: i64 = 1_000
+/// Maximum garbage matte polygon points.
+pub const MAX_GARBAGE_MATTE_POINTS: u64 = 8
+/// Maximum garbage matte feather radius in pixels.
+pub const MAX_GARBAGE_MATTE_FEATHER: i64 = 64
+
+/// One animatable property of a target.
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum Property {
+    PositionX
+    PositionY
+    ScaleX
+    ScaleY
+    Rotation
+    Opacity
+    CropLeft
+    CropTop
+    CropRight
+    CropBottom
+    Color
+    MattePoint1X
+    MattePoint1Y
+    MattePoint2X
+    MattePoint2Y
+    MattePoint3X
+    MattePoint3Y
+    MattePoint4X
+    MattePoint4Y
+    MattePoint5X
+    MattePoint5Y
+    MattePoint6X
+    MattePoint6Y
+    MattePoint7X
+    MattePoint7Y
+    MattePoint8X
+    MattePoint8Y
+    MatteInvert
+    MatteFeather
+}
+
+/// How an animated value combines with the static value beneath it.
+@derive(Copy, Eq, Show)
+pub enum Layering {
+    Offset
+    Factor
+    Override
+}
+
+pub const Property.ALL: [Property; 29] = [
+    Property.PositionX,
+    Property.PositionY,
+    Property.ScaleX,
+    Property.ScaleY,
+    Property.Rotation,
+    Property.Opacity,
+    Property.CropLeft,
+    Property.CropTop,
+    Property.CropRight,
+    Property.CropBottom,
+    Property.Color,
+    Property.MattePoint1X,
+    Property.MattePoint1Y,
+    Property.MattePoint2X,
+    Property.MattePoint2Y,
+    Property.MattePoint3X,
+    Property.MattePoint3Y,
+    Property.MattePoint4X,
+    Property.MattePoint4Y,
+    Property.MattePoint5X,
+    Property.MattePoint5Y,
+    Property.MattePoint6X,
+    Property.MattePoint6Y,
+    Property.MattePoint7X,
+    Property.MattePoint7Y,
+    Property.MattePoint8X,
+    Property.MattePoint8Y,
+    Property.MatteInvert,
+    Property.MatteFeather,
+]
+
+/// Stable id for UI and wire use.
+pub fn Property.id(p: Property) -> str {
+    match p {
+        .PositionX => "position-x"
+        .PositionY => "position-y"
+        .ScaleX => "scale-x"
+        .ScaleY => "scale-y"
+        .Rotation => "rotation"
+        .Opacity => "opacity"
+        .CropLeft => "crop-left"
+        .CropTop => "crop-top"
+        .CropRight => "crop-right"
+        .CropBottom => "crop-bottom"
+        .Color => "color"
+        .MattePoint1X => "matte-point-1-x"
+        .MattePoint1Y => "matte-point-1-y"
+        .MattePoint2X => "matte-point-2-x"
+        .MattePoint2Y => "matte-point-2-y"
+        .MattePoint3X => "matte-point-3-x"
+        .MattePoint3Y => "matte-point-3-y"
+        .MattePoint4X => "matte-point-4-x"
+        .MattePoint4Y => "matte-point-4-y"
+        .MattePoint5X => "matte-point-5-x"
+        .MattePoint5Y => "matte-point-5-y"
+        .MattePoint6X => "matte-point-6-x"
+        .MattePoint6Y => "matte-point-6-y"
+        .MattePoint7X => "matte-point-7-x"
+        .MattePoint7Y => "matte-point-7-y"
+        .MattePoint8X => "matte-point-8-x"
+        .MattePoint8Y => "matte-point-8-y"
+        .MatteInvert => "matte-invert"
+        .MatteFeather => "matte-feather"
+    }
+}
+
+pub fn Property.from_id(id: str) -> Option<Property> {
+    for i in 0..29u64 {
+        let p = Property.ALL[i]
+        if p.id() == id { return Option.Some(p) }
+    }
+    Option.None
+}
+
+pub fn Property.layering(p: Property) -> Layering {
+    match p {
+        .ScaleX | .ScaleY | .Opacity => Layering.Factor
+        .Color | .MattePoint1X | .MattePoint1Y | .MattePoint2X | .MattePoint2Y
+        | .MattePoint3X | .MattePoint3Y | .MattePoint4X | .MattePoint4Y
+        | .MattePoint5X | .MattePoint5Y | .MattePoint6X | .MattePoint6Y
+        | .MattePoint7X | .MattePoint7Y | .MattePoint8X | .MattePoint8Y
+        | .MatteInvert | .MatteFeather => Layering.Override
+        _ => Layering.Offset
+    }
+}
+
+/// The animated value that leaves the static value unchanged, if any.
+pub fn Property.identity(p: Property) -> Option<Value> {
+    match p {
+        .ScaleX | .ScaleY => Option.Some(Value.Scalar(SCALE_IDENTITY_BP))
+        .Opacity => Option.Some(Value.Scalar(OPACITY_IDENTITY))
+        .Color | .MattePoint1X | .MattePoint1Y | .MattePoint2X | .MattePoint2Y
+        | .MattePoint3X | .MattePoint3Y | .MattePoint4X | .MattePoint4Y
+        | .MattePoint5X | .MattePoint5Y | .MattePoint6X | .MattePoint6Y
+        | .MattePoint7X | .MattePoint7Y | .MattePoint8X | .MattePoint8Y
+        | .MatteInvert | .MatteFeather => Option.None
+        _ => Option.Some(Value.Scalar(0))
+    }
+}
+
+/// Inclusive scalar range a keyframe value must lie in; `None` for `Color`.
+pub fn Property.range(p: Property) -> Option<(i64, i64)> {
+    match p {
+        .PositionX | .PositionY | .Rotation => Option.Some((-2_147_483_648i64, 2_147_483_647i64))
+        .ScaleX | .ScaleY => Option.Some((0, MAX_SCALE_BP))
+        .Opacity => Option.Some((0, OPACITY_IDENTITY))
+        .CropLeft | .CropTop | .CropRight | .CropBottom => Option.Some((0, 2_147_483_647i64))
+        .MattePoint1X | .MattePoint1Y | .MattePoint2X | .MattePoint2Y
+        | .MattePoint3X | .MattePoint3Y | .MattePoint4X | .MattePoint4Y
+        | .MattePoint5X | .MattePoint5Y | .MattePoint6X | .MattePoint6Y
+        | .MattePoint7X | .MattePoint7Y | .MattePoint8X | .MattePoint8Y => {
+            Option.Some((0, GARBAGE_MATTE_UNIT))
+        }
+        .MatteInvert => Option.Some((0, 1))
+        .MatteFeather => Option.Some((0, MAX_GARBAGE_MATTE_FEATHER))
+        .Color => Option.None
+    }
+}
+
+/// Whether `value` is the right kind and in range for this property.
+pub fn Property.accepts(p: Property, value: Value) -> bool {
+    match (p.range(), value) {
+        (.Some(range), .Scalar(scalar)) => scalar >= range.0 && scalar <= range.1,
+        (.None, .Color(_)) => true,
+        _ => false
+    }
+}
+
+/// The garbage matte coordinate this property overrides (0..15), if any.
+pub fn Property.matte_index(p: Property) -> Option<u64> {
+    match p {
+        .MattePoint1X => Option.Some(0)
+        .MattePoint1Y => Option.Some(1)
+        .MattePoint2X => Option.Some(2)
+        .MattePoint2Y => Option.Some(3)
+        .MattePoint3X => Option.Some(4)
+        .MattePoint3Y => Option.Some(5)
+        .MattePoint4X => Option.Some(6)
+        .MattePoint4Y => Option.Some(7)
+        .MattePoint5X => Option.Some(8)
+        .MattePoint5Y => Option.Some(9)
+        .MattePoint6X => Option.Some(10)
+        .MattePoint6Y => Option.Some(11)
+        .MattePoint7X => Option.Some(12)
+        .MattePoint7Y => Option.Some(13)
+        .MattePoint8X => Option.Some(14)
+        .MattePoint8Y => Option.Some(15)
+        _ => Option.None
+    }
+}
+
+/// Clamps a sampled value into this property's range.
+pub fn Property.clamp(p: Property, value: Value) -> Value {
+    match (p.range(), value) {
+        (.Some(range), .Scalar(scalar)) => {
+            if scalar < range.0 { Value.Scalar(range.0) }
+            else if scalar > range.1 { Value.Scalar(range.1) }
+            else { value }
+        }
+        _ => value
+    }
+}
+
+/// Layers a sampled value onto a scalar static value.
+pub fn Property.layer_scalar(p: Property, base: i64, sampled: Value) -> i64 {
+    let .Scalar(value) = sampled else {
+        return base
+    }
+    match p.layering() {
+        .Offset => {
+            let sum = bi_i64(base).add(bi_i64(value))
+            sat_i64(sum)
+        }
+        .Factor => {
+            let identity = if p is .Opacity { OPACITY_IDENTITY } else { SCALE_IDENTITY_BP }
+            let product = bi_i64(base).mul(bi_i64(value))
+            let idb = bi_i64(identity)
+            let rounded = bfloor_div(product.add(bdiv(idb.clone(), bi_u64(2))), idb)
+            sat_i64(rounded)
+        }
+        .Override => base
+    }
+}
+
+/// Layers a sampled color over a static color.
+pub fn Property.layer_color(p: Property, base: Rgba, sampled: Value) -> Rgba {
+    match (p, sampled) {
+        (.Color, .Color(color)) => color,
+        _ => base
+    }
+}

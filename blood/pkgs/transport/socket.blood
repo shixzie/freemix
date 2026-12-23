@@ -1,0 +1,111 @@
+namespace freemix.transport
+
+// Raw-descriptor bridge helpers. `std.os.Fd` is linear, so sockets are kept
+// as `i32` raw descriptors inside transport structs and wrapped back into an
+// owned `std.os.Fd` only for the duration of one `std.sys.Net` call, then
+// consumed again via `std.os.into_raw` (or closed exactly once via
+// `std.sys.Net.close_quiet`). No service ever copies or silently drops an Fd.
+priv fn tcp_is_would_block(error: std.sys.IoError) -> bool {
+    match error {
+        std.sys.IoError { kind, .. } => kind is std.sys.IoKind.WouldBlock,
+    }
+}
+
+priv fn tcp_io_detail(error: std.sys.IoError) -> str {
+    match error {
+        std.sys.IoError { kind, path } => {
+            let message = std.sys.IoKind.message(kind)
+            if path.len() > 0 {
+                "${path}: ${message}"
+            } else {
+                message
+            }
+        }
+    }
+}
+
+priv fn tcp_close_raw(raw: i32) needs { std.sys.Net } {
+    if raw >= 0 {
+        let fd: std.os.Fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn tcp_connect_raw(
+    addr: std.sys.SocketAddr,
+    timeout_sec: i64,
+) -> Result<i32, std.sys.IoError> needs { std.sys.Net } {
+    let outcome: Result<i32, std.sys.IoError> = try {
+        let deadline = std.os.Timespec { sec: timeout_sec, nsec: 0 }
+        let fd: std.os.Fd = std.sys.Net.connect(addr, Option.Some(deadline))?
+        Result.Ok(std.os.into_raw(move fd))
+    } catch {
+        error => Result.Err(error)
+    }
+    outcome
+}
+
+priv fn tcp_raw_set_nonblocking(
+    raw: i32,
+    on: bool,
+) -> Option<std.sys.IoError> needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let outcome: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, on)?
+        Option.None
+    } catch {
+        error => Option.Some(error)
+    }
+    let _ = std.os.into_raw(move fd)
+    outcome
+}
+
+priv fn tcp_raw_accept_nonblocking(
+    listener_raw: i32,
+) -> Result<Option<i32>, std.sys.IoError> needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(listener_raw)
+    let outcome: Result<Option<i32>, std.sys.IoError> = try {
+        let accepted: std.os.Fd = std.sys.Net.accept_nonblocking(fd)?
+        Result.Ok(Option.Some(std.os.into_raw(move accepted)))
+    } catch {
+        error => {
+            if tcp_is_would_block(error.clone()) {
+                Result.Ok(Option.None)
+            } else {
+                Result.Err(error)
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    outcome
+}
+
+priv fn tcp_raw_recv(
+    raw: i32,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let outcome: Result<u64, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.recv_upto(fd, mut into, max_bytes)?)
+    } catch {
+        error => Result.Err(error)
+    }
+    let _ = std.os.into_raw(move fd)
+    outcome
+}
+
+priv fn tcp_raw_send_from(
+    raw: i32,
+    tx: std.bytes.Bytes,
+    from: u64,
+) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let outcome: Result<u64, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.send_from(fd, tx, from)?)
+    } catch {
+        error => Result.Err(error)
+    }
+    let _ = std.os.into_raw(move fd)
+    outcome
+}

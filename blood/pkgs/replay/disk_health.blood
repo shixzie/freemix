@@ -1,0 +1,230 @@
+namespace freemix.replay
+
+/// Replay disk capacity/health classification from configured camera bitrates
+/// with hysteresis. Ported from `disk_health.rs`; all inputs are caller supplied.
+pub const MAX_CAMERA_BITS_PER_SECOND: u64 = 4_000_000_000
+pub const MAX_OVERHEAD_PERMILLE: u64 = 1_000
+
+@derive(Copy, Eq, Show)
+pub struct CameraBitrate {
+    pub camera_id: CameraId,
+    pub video_bits_per_second: u64,
+    pub audio_bits_per_second: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct CameraLoadEntry {
+    pub camera_id: CameraId,
+    pub bytes_per_second: u64,
+}
+
+@derive(Eq, Show)
+pub struct RecordingLoad {
+    pub entries: Vec<CameraLoadEntry>,
+    pub overhead_permille: u64,
+}
+
+pub fn RecordingLoad.new(
+    bitrates: Vec<CameraBitrate>,
+    overhead_permille: u64,
+) -> RecordingLoad fails { DiskHealthError } {
+    if bitrates.len() > MAX_REPLAY_SOURCES { fail DiskHealthError.TooManyCameras(bitrates.len()) }
+    if overhead_permille > MAX_OVERHEAD_PERMILLE {
+        fail DiskHealthError.InvalidOverhead(overhead_permille)
+    }
+    let entries: Vec<CameraLoadEntry> = Vec.new()
+    for bitrate in bitrates {
+        if bitrate.video_bits_per_second > MAX_CAMERA_BITS_PER_SECOND - bitrate.audio_bits_per_second {
+            fail DiskHealthError.InvalidBitrate(bitrate.camera_id)
+        }
+        let bits = bitrate.video_bits_per_second + bitrate.audio_bits_per_second
+        if bits == 0 || bits > MAX_CAMERA_BITS_PER_SECOND {
+            fail DiskHealthError.InvalidBitrate(bitrate.camera_id)
+        }
+        let scaled = bits * (1_000u64 + overhead_permille)
+        let bytes = ceil_div_u64(scaled, 8_000u64)
+        for existing in entries {
+            if existing.camera_id == bitrate.camera_id {
+                fail DiskHealthError.DuplicateCamera(bitrate.camera_id)
+            }
+        }
+        entries.push(CameraLoadEntry { camera_id: bitrate.camera_id, bytes_per_second: bytes })
+    }
+    RecordingLoad { entries, overhead_permille }
+}
+
+pub fn RecordingLoad.overhead_permille(load: RecordingLoad) -> u64 { load.overhead_permille }
+
+pub fn RecordingLoad.camera_bytes_per_second(
+    load: RecordingLoad,
+    camera_id: CameraId,
+) -> Option<u64> {
+    for entry in load.entries {
+        if entry.camera_id == camera_id { return Option.Some(entry.bytes_per_second) }
+    }
+    Option.None
+}
+
+pub fn RecordingLoad.total_bytes_per_second(load: RecordingLoad) -> u64 {
+    let total: u64 = 0
+    for entry in load.entries {
+        total = saturating_add_u64(total, entry.bytes_per_second)
+    }
+    total
+}
+
+pub fn RecordingLoad.root_bytes_per_second(
+    load: RecordingLoad,
+    sources: SourceCatalog,
+    root: StorageRootId,
+) -> u64 fails { DiskHealthError } {
+    let total: u64 = 0
+    for entry in load.entries {
+        let source = match SourceCatalog.get(sources, entry.camera_id) {
+            Option.Some(source) => source,
+            Option.None => fail DiskHealthError.UnknownCamera(entry.camera_id),
+        }
+        if source.storage_root_id == root {
+            total = saturating_add_u64(total, entry.bytes_per_second)
+        }
+    }
+    total
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum DiskHealthLevel {
+    Healthy
+    Warning
+    Critical
+    Full
+}
+
+@derive(Copy, Eq, Show)
+pub struct DiskThresholds {
+    pub warning_seconds: u64,
+    pub critical_seconds: u64,
+    pub hysteresis_seconds: u64,
+    pub reserve_bytes: u64,
+}
+
+pub fn DiskThresholds.new(
+    warning_seconds: u64,
+    critical_seconds: u64,
+    hysteresis_seconds: u64,
+    reserve_bytes: u64,
+) -> DiskThresholds fails { DiskHealthError } {
+    if critical_seconds == 0 || critical_seconds >= warning_seconds {
+        fail DiskHealthError.InvalidThresholds
+    }
+    if warning_seconds > 18_446_744_073_709_551_615u64 - hysteresis_seconds {
+        fail DiskHealthError.InvalidThresholds
+    }
+    DiskThresholds { warning_seconds, critical_seconds, hysteresis_seconds, reserve_bytes }
+}
+
+priv fn classify_threshold(
+    thresholds: DiskThresholds,
+    usable_bytes: u64,
+    remaining_seconds: Option<u64>,
+    margin: u64,
+) -> DiskHealthLevel {
+    if usable_bytes == 0 { return DiskHealthLevel.Full }
+    match remaining_seconds {
+        Option.Some(seconds) => {
+            if seconds < saturating_add_u64(thresholds.critical_seconds, margin) {
+                DiskHealthLevel.Critical
+            } else if seconds < saturating_add_u64(thresholds.warning_seconds, margin) {
+                DiskHealthLevel.Warning
+            } else {
+                DiskHealthLevel.Healthy
+            }
+        },
+        Option.None => DiskHealthLevel.Healthy,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DiskSample {
+    pub free_bytes: u64,
+    pub sustained_write_bytes_per_second: Option<u64>,
+}
+
+@derive(Copy, Eq, Show)
+pub struct DiskHealthReport {
+    pub required_bytes_per_second: u64,
+    pub usable_bytes: u64,
+    pub remaining_seconds: Option<u64>,
+    pub level: DiskHealthLevel,
+    pub previous: DiskHealthLevel,
+    pub throughput_shortfall: Option<u64>,
+}
+
+pub fn DiskHealthReport.changed(report: DiskHealthReport) -> bool {
+    report.level != report.previous
+}
+
+@derive(Copy, Eq, Show)
+pub struct DiskHealthMonitor {
+    pub thresholds: DiskThresholds,
+    pub level: DiskHealthLevel,
+}
+
+pub fn DiskHealthMonitor.new(thresholds: DiskThresholds) -> DiskHealthMonitor {
+    DiskHealthMonitor { thresholds, level: DiskHealthLevel.Healthy }
+}
+
+pub fn DiskHealthMonitor.level(monitor: DiskHealthMonitor) -> DiskHealthLevel {
+    monitor.level
+}
+
+pub fn DiskHealthMonitor.observe(
+    mut monitor: DiskHealthMonitor,
+    required_bytes_per_second: u64,
+    sample: DiskSample,
+) -> DiskHealthReport {
+    let thresholds = monitor.thresholds
+    let usable_bytes = sample.free_bytes.saturating_sub(thresholds.reserve_bytes)
+    let remaining_seconds: Option<u64> = if required_bytes_per_second != 0 {
+        Option.Some(usable_bytes / required_bytes_per_second)
+    } else { Option.None }
+    let raw = classify_threshold(thresholds, usable_bytes, remaining_seconds, 0)
+    let previous = monitor.level
+    let next_level = if raw >= previous {
+        raw
+    } else {
+        let clearing = classify_threshold(
+            thresholds,
+            usable_bytes,
+            remaining_seconds,
+            thresholds.hysteresis_seconds,
+        )
+        if clearing < previous { clearing } else { previous }
+    }
+    monitor.level = next_level
+    let shortfall: Option<u64> = match sample.sustained_write_bytes_per_second {
+        Option.Some(measured) => {
+            if required_bytes_per_second > measured {
+                Option.Some(required_bytes_per_second - measured)
+            } else { Option.Some(0u64) }
+        },
+        Option.None => Option.None,
+    }
+    DiskHealthReport {
+        required_bytes_per_second,
+        usable_bytes,
+        remaining_seconds,
+        level: next_level,
+        previous,
+        throughput_shortfall: shortfall,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiskHealthError {
+    TooManyCameras(u64)
+    DuplicateCamera(CameraId)
+    UnknownCamera(CameraId)
+    InvalidBitrate(CameraId)
+    InvalidOverhead(u64)
+    InvalidThresholds
+}

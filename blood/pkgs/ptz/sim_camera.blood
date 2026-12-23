@@ -1,0 +1,388 @@
+namespace freemix.ptz
+
+// Deterministic simulated VISCA camera that consumes real command bytes and
+// returns real reply frames. Also used behind a VISCA-over-IP endpoint.
+
+pub struct SimViscaCamera {
+    pub address: u8
+    pub position: CameraPosition
+    pub pan_velocity: i32
+    pub tilt_velocity: i32
+    pub zoom_velocity: i32
+    pub focus_velocity: i32
+    pub focus_mode: FocusMode
+    pub presets: Map<u16, CameraPosition>
+    pub socket: u8
+}
+
+pub fn SimViscaCamera.new() -> SimViscaCamera {
+    let caps = visca_camera_capabilities()
+    SimViscaCamera {
+        address: 1,
+        position: CameraPosition { pan: 0, tilt: 0, zoom: .Some(0), focus: .Some(0) }.clamped(caps),
+        pan_velocity: 0,
+        tilt_velocity: 0,
+        zoom_velocity: 0,
+        focus_velocity: 0,
+        focus_mode: .Auto,
+        presets: Map.new(),
+        socket: 1,
+    }
+}
+
+pub fn SimViscaCamera.with_address(camera: SimViscaCamera, address: u8) -> SimViscaCamera {
+    SimViscaCamera {
+        address,
+        position: camera.position,
+        pan_velocity: camera.pan_velocity,
+        tilt_velocity: camera.tilt_velocity,
+        zoom_velocity: camera.zoom_velocity,
+        focus_velocity: camera.focus_velocity,
+        focus_mode: camera.focus_mode,
+        presets: camera.presets.clone(),
+        socket: camera.socket,
+    }
+}
+
+priv fn clamp_i64(value: i64, low: i64, high: i64) -> i32 {
+    if value < low { low.to_i32() }
+    else if value > high { high.to_i32() }
+    else { value.to_i32() }
+}
+
+/// Advances continuous pan/tilt/zoom/focus velocity by a number of ticks.
+pub fn SimViscaCamera.advance(mut camera: SimViscaCamera, ticks: u64) {
+    let caps = visca_camera_capabilities()
+    if camera.pan_velocity != 0 || camera.tilt_velocity != 0 {
+        let delta_pan: i64 = camera.pan_velocity.to_i64() * ticks.to_i64()
+        let delta_tilt: i64 = camera.tilt_velocity.to_i64() * ticks.to_i64()
+        let new_pan = clamp_i64(camera.position.pan.to_i64() + delta_pan,
+            caps.pan.position.min.to_i64(), caps.pan.position.max.to_i64())
+        let new_tilt = clamp_i64(camera.position.tilt.to_i64() + delta_tilt,
+            caps.tilt.position.min.to_i64(), caps.tilt.position.max.to_i64())
+        camera.position.pan = new_pan
+        camera.position.tilt = new_tilt
+    }
+    if camera.zoom_velocity != 0 {
+        let current: i32 = camera.position.zoom ?? 0
+        let delta: i64 = camera.zoom_velocity.to_i64() * ticks.to_i64()
+        let limit = caps.zoom ?? AxisCapabilities { position: AxisLimits { min: 0, max: 0 }, max_speed: 1 }
+        let next = clamp_i64(current.to_i64() + delta,
+            limit.position.min.to_i64(), limit.position.max.to_i64())
+        camera.position.zoom = .Some(next)
+    }
+    if camera.focus_velocity != 0 {
+        let current: i32 = camera.position.focus ?? 0
+        let delta: i64 = camera.focus_velocity.to_i64() * ticks.to_i64()
+        let limit = caps.focus ?? AxisCapabilities { position: AxisLimits { min: 0, max: 0 }, max_speed: 1 }
+        let next = clamp_i64(current.to_i64() + delta,
+            limit.position.min.to_i64(), limit.position.max.to_i64())
+        camera.position.focus = .Some(next)
+    }
+}
+
+priv fn camera_error_reply(camera: SimViscaCamera, code: ViscaErrorCode) -> Vec<u8> {
+    encode_visca_reply(camera.address, ViscaReply.Error {
+        address: camera.address,
+        socket: camera.socket,
+        code,
+    })
+}
+
+priv fn reply_header_address(address: u8) -> u8 {
+    if address == 0 { 0 } else { address }
+}
+
+priv fn encode_inquiry_data(
+    camera: SimViscaCamera,
+    inquiry: ViscaInquiry,
+) -> Vec<u8> {
+    let data: Vec<u8> = Vec.new()
+    match inquiry {
+        .PanTiltPosition => {
+            let pan_nibbles = word_to_nibbles(camera.position.pan.to_u16())
+            let tilt_nibbles = word_to_nibbles(camera.position.tilt.to_u16())
+            for nibble in pan_nibbles { data.push(nibble) }
+            for nibble in tilt_nibbles { data.push(nibble) }
+        }
+        .ZoomPosition => {
+            let zoom: i32 = camera.position.zoom ?? 0
+            let nibbles = word_to_nibbles(zoom.to_u16())
+            for nibble in nibbles { data.push(nibble) }
+        }
+        .FocusPosition => {
+            let focus: i32 = camera.position.focus ?? 0
+            let nibbles = word_to_nibbles(focus.to_u16())
+            for nibble in nibbles { data.push(nibble) }
+        }
+    }
+    data
+}
+
+priv fn apply_camera_command(
+    mut camera: SimViscaCamera,
+    command: ViscaCommand,
+) -> Option<ViscaErrorCode> {
+    let caps = visca_camera_capabilities()
+    match command {
+        .IfClearBroadcast | .AddressSetBroadcast => {}
+        .CommandCancel { .. } => {}
+        .PanTiltDrive { pan, tilt } => {
+            camera.pan_velocity = pan.to_i32()
+            camera.tilt_velocity = tilt.to_i32()
+        }
+        .PanTiltAbsolute { pan, tilt, .. } => {
+            camera.position.pan = caps.pan.position.clamp(pan)
+            camera.position.tilt = caps.tilt.position.clamp(tilt)
+            camera.pan_velocity = 0
+            camera.tilt_velocity = 0
+        }
+        .PanTiltRelative { pan, tilt, .. } => {
+            let pan_delta = caps.pan.position.clamp_delta(camera.position.pan, pan)
+            let tilt_delta = caps.tilt.position.clamp_delta(camera.position.tilt, tilt)
+            camera.position.pan = camera.position.pan + pan_delta
+            camera.position.tilt = camera.position.tilt + tilt_delta
+        }
+        .PanTiltHome => {
+            camera.position.pan = 0
+            camera.position.tilt = 0
+            camera.pan_velocity = 0
+            camera.tilt_velocity = 0
+        }
+        .PanTiltReset => {
+            camera.position.pan = 0
+            camera.position.tilt = 0
+            camera.pan_velocity = 0
+            camera.tilt_velocity = 0
+        }
+        .ZoomDrive { speed } => camera.zoom_velocity = speed.to_i32()
+        .ZoomDirect { position } => {
+            let zoom_caps = caps.zoom ?? AxisCapabilities { position: AxisLimits { min: 0, max: 0 }, max_speed: 1 }
+            camera.position.zoom = .Some(zoom_caps.position.clamp(position))
+            camera.zoom_velocity = 0
+        }
+        .FocusDrive { speed } => camera.focus_velocity = speed.to_i32()
+        .FocusDirect { position } => {
+            let focus_caps = caps.focus ?? AxisCapabilities { position: AxisLimits { min: 0, max: 0 }, max_speed: 1 }
+            camera.position.focus = .Some(focus_caps.position.clamp(position))
+            camera.focus_velocity = 0
+        }
+        .FocusMode(mode) => camera.focus_mode = mode
+        .Preset { action, slot } => {
+            match action {
+                .Set => {
+                    camera.presets.insert(slot, camera.position)
+                }
+                .Recall => match camera.presets.lookup(slot) {
+                    .Some(position) => {
+                        camera.position = position
+                        camera.pan_velocity = 0
+                        camera.tilt_velocity = 0
+                        camera.zoom_velocity = 0
+                        camera.focus_velocity = 0
+                    }
+                    .None => return .Some(.CommandNotExecutable)
+                }
+                .Reset => {
+                    match camera.presets.remove(slot) {
+                        .Some(_) => {}
+                        .None => return .Some(.CommandNotExecutable)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Handles one complete controller-to-camera VISCA frame and returns the
+/// reply frames the camera emits (ack + completion, an error, or broadcast).
+pub fn SimViscaCamera.handle(
+    mut camera: SimViscaCamera,
+    bytes: [u8],
+) -> Vec<Vec<u8>> {
+    let replies: Vec<Vec<u8>> = Vec.new()
+    let parsed: Result<ParsedViscaFrame, ViscaParseError> = try parse_visca_frame(bytes)
+    let frame = match parsed {
+        .Ok(value) => value
+        .Err(error) => {
+            let code: ViscaErrorCode = match error {
+                .TooShort | .TooLong | .MissingTerminator | .EmbeddedTerminator => .MessageLength
+                _ => .Syntax
+            }
+            replies.push(camera_error_reply(camera, code))
+            return replies
+        }
+    }
+    match frame.kind {
+        .BroadcastCommand(command) => {
+            match command {
+                .IfClearBroadcast => {
+                    replies.push(encode_visca_reply(0, ViscaReply.IfClear))
+                }
+                .AddressSetBroadcast => {
+                    let next_address: u8 = if camera.address >= 7 { 1 } else { camera.address + 1 }
+                    replies.push(encode_visca_reply(0, ViscaReply.AddressSet { next_address }))
+                }
+                _ => {}
+            }
+            return replies
+        }
+        .Inquiry(inquiry) => {
+            if frame.address != camera.address { return replies }
+            let reply_address = reply_header_address(camera.address)
+            replies.push(encode_visca_reply(reply_address, ViscaReply.Ack {
+                address: reply_address,
+                socket: camera.socket,
+            }))
+            let data = encode_inquiry_data(camera, inquiry)
+            replies.push(encode_visca_reply(reply_address, ViscaReply.Completion {
+                address: reply_address,
+                socket: camera.socket,
+                data,
+            }))
+            return replies
+        }
+        .Command(command) => {
+            if frame.address != camera.address { return replies }
+            match apply_camera_command(mut camera, command) {
+                .Some(code) => {
+                    replies.push(camera_error_reply(camera, code))
+                }
+                .None => {
+                    let reply_address = reply_header_address(camera.address)
+                    replies.push(encode_visca_reply(reply_address, ViscaReply.Ack {
+                        address: reply_address,
+                        socket: camera.socket,
+                    }))
+                    replies.push(encode_visca_reply(reply_address, ViscaReply.Completion {
+                        address: reply_address,
+                        socket: camera.socket,
+                        data: Vec.new(),
+                    }))
+                }
+            }
+            replies
+        }
+    }
+}
+
+/// A simulated VISCA-over-IP camera endpoint with sequence tracking.
+pub struct SimViscaIpCamera {
+    pub camera: SimViscaCamera
+    priv expected_sequence: u32
+    priv strict_sequence: bool
+}
+
+pub fn SimViscaIpCamera.new(camera: SimViscaCamera) -> SimViscaIpCamera {
+    SimViscaIpCamera { camera: camera.clone(), expected_sequence: 0, strict_sequence: true }
+}
+
+pub fn SimViscaIpCamera.with_strict_sequence(
+    mut endpoint: SimViscaIpCamera,
+    strict: bool,
+) -> SimViscaIpCamera {
+    endpoint.strict_sequence = strict
+    endpoint.clone()
+}
+
+/// Receives one controller datagram (header + payload) and returns encoded
+/// reply datagrams. Malformed datagrams are ignored.
+pub fn SimViscaIpCamera.receive(
+    mut endpoint: SimViscaIpCamera,
+    datagram: [u8],
+) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new()
+    let decoded: Result<ViscaIpPacket, ViscaIpError> = try ViscaIpPacket.decode(datagram)
+    let packet = match decoded {
+        .Ok(value) => value
+        .Err(_) => return out
+    }
+    if packet.payload_type == .ControlCommand {
+        let control = ViscaIpControl.decode(packet.payload_type, packet.payload)
+        if control is .Some(.Reset) {
+            if packet.sequence == 4_294_967_295 {
+                endpoint.expected_sequence = 0
+            } else {
+                endpoint.expected_sequence = packet.sequence + 1
+            }
+            let reply = ViscaIpPacket {
+                payload_type: .ControlReply,
+                sequence: packet.sequence,
+                payload: ViscaIpControl.ResetAck.payload(),
+            }
+            let encoded: Result<Vec<u8>, ViscaIpError> = try reply.encode()
+            match encoded {
+                .Ok(bytes) => out.push(bytes)
+                .Err(_) => {}
+            }
+        } else {
+            let reply = ViscaIpPacket {
+                payload_type: .ControlReply,
+                sequence: packet.sequence,
+                payload: ViscaIpControl.MessageTypeError.payload(),
+            }
+            let encoded: Result<Vec<u8>, ViscaIpError> = try reply.encode()
+            match encoded {
+                .Ok(bytes) => out.push(bytes)
+                .Err(_) => {}
+            }
+        }
+        return out
+    }
+    if packet.payload_type != .Command && packet.payload_type != .Inquiry {
+        let reply = ViscaIpPacket {
+            payload_type: .ControlReply,
+            sequence: packet.sequence,
+            payload: ViscaIpControl.MessageTypeError.payload(),
+        }
+        let encoded: Result<Vec<u8>, ViscaIpError> = try reply.encode()
+        match encoded {
+            .Ok(bytes) => out.push(bytes)
+            .Err(_) => {}
+        }
+        return out
+    }
+    if endpoint.strict_sequence && packet.sequence != endpoint.expected_sequence {
+        let reply = ViscaIpPacket {
+            payload_type: .ControlReply,
+            sequence: packet.sequence,
+            payload: ViscaIpControl.SequenceNumberError.payload(),
+        }
+        let encoded: Result<Vec<u8>, ViscaIpError> = try reply.encode()
+        match encoded {
+            .Ok(bytes) => out.push(bytes)
+            .Err(_) => {}
+        }
+        return out
+    }
+    if packet.sequence == 4_294_967_295 {
+        endpoint.expected_sequence = 0
+    } else {
+        endpoint.expected_sequence = packet.sequence + 1
+    }
+    let visca_replies = endpoint.camera.handle(packet.payload.view_of())
+    for visca_reply in visca_replies {
+        let reply = ViscaIpPacket {
+            payload_type: .Reply,
+            sequence: packet.sequence,
+            payload: visca_reply.clone(),
+        }
+        let encoded: Result<Vec<u8>, ViscaIpError> = try reply.encode()
+        match encoded {
+            .Ok(bytes) => out.push(bytes)
+            .Err(_) => {}
+        }
+    }
+    out
+}
+
+/// Decodes one encoded reply datagram from a simulated VISCA-IP camera.
+pub fn decode_sim_reply(bytes: [u8]) -> ViscaIpPacket fails { ViscaIpError } {
+    ViscaIpPacket.decode(bytes)?
+}
+
+/// Decodes one encoded VISCA frame inside a reply datagram.
+pub fn decode_sim_visca_reply(packet: ViscaIpPacket) -> ViscaReply fails { ViscaParseError } {
+    ViscaReply.parse(packet.payload.view_of())?
+}

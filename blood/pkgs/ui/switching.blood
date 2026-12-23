@@ -1,0 +1,1184 @@
+/// Pure Preview/Cut/Fade gating, manual T-bar, auto-transition panel,
+/// Fade-to-Black projection, Stinger presentation and multiview click routing.
+namespace freemix.ui
+
+pub fn wire_input(id: freemix.types.InputId) -> freemix.protocol.WireInputId {
+    freemix.protocol.WireInputId { value: id.value }
+}
+
+pub fn input_from_wire(id: freemix.protocol.WireInputId) -> freemix.types.InputId {
+    freemix.types.InputId { value: id.value }
+}
+
+pub fn input_from_u64(value: u64) -> freemix.types.InputId {
+    freemix.types.InputId { value }
+}
+
+pub fn ui_clamp_i64(value: i64, lo: i64, hi: i64) -> i64 {
+    if value < lo { lo } else if value > hi { hi } else { value }
+}
+
+pub fn ui_clamp_i32(value: i32, lo: i32, hi: i32) -> i32 {
+    if value < lo { lo } else if value > hi { hi } else { value }
+}
+
+pub fn ui_clamp_u64(value: u64, lo: u64, hi: u64) -> u64 {
+    if value < lo { lo } else if value > hi { hi } else { value }
+}
+
+/// The session permission a control depends on.
+@derive(Copy, Eq, Hash, Show)
+pub enum ControlPermission {
+    SelectPreview,
+    Transition,
+    ControlAudio,
+    EditProject,
+}
+
+pub fn ControlPermission.token(permission: ControlPermission) -> str {
+    match permission {
+        .SelectPreview => "select_preview",
+        .Transition => "transition",
+        .ControlAudio => "control_audio",
+        .EditProject => "edit_project",
+    }
+}
+
+pub fn ControlPermission.message(permission: ControlPermission) -> str {
+    match permission {
+        .SelectPreview => "this session lacks the select_preview permission",
+        .Transition => "this session lacks the transition permission",
+        .ControlAudio => "this session lacks the control_audio permission",
+        .EditProject => "this session lacks the edit_project permission",
+    }
+}
+
+/// Session permissions granted for the active connection.
+@derive(Copy, Eq, Show)
+pub struct SessionPermissions {
+    pub select_preview: bool,
+    pub transition: bool,
+    pub control_audio: bool,
+    pub edit_project: bool,
+}
+
+pub fn SessionPermissions.none() -> SessionPermissions {
+    SessionPermissions { select_preview: false, transition: false, control_audio: false, edit_project: false }
+}
+
+pub fn SessionPermissions.all() -> SessionPermissions {
+    SessionPermissions { select_preview: true, transition: true, control_audio: true, edit_project: true }
+}
+
+pub fn SessionPermissions.allows(permissions: SessionPermissions, permission: ControlPermission) -> bool {
+    match permission {
+        .SelectPreview => permissions.select_preview,
+        .Transition => permissions.transition,
+        .ControlAudio => permissions.control_audio,
+        .EditProject => permissions.edit_project,
+    }
+}
+
+/// Permissions granted to one protocol role.
+pub fn session_permissions_for_role(role: freemix.protocol.Role) -> SessionPermissions {
+    SessionPermissions {
+        select_preview: freemix.protocol.Role.allows_transition(role),
+        transition: freemix.protocol.Role.allows_transition(role),
+        control_audio: freemix.protocol.Role.allows_live(role),
+        edit_project: freemix.protocol.Role.allows_edit(role),
+    }
+}
+
+/// Why a control or switching intent is unavailable.
+@derive(Copy, Eq, Show)
+pub enum SwitchingRefusal {
+    ProtocolMismatch,
+    ConnectionFailed,
+    NoConnection,
+    NotReady,
+    NotSynchronized,
+    PermissionDenied(ControlPermission),
+    ManualTransitionInFlight,
+    TransitionInFlight,
+    NoManualActive,
+    StateDisallows,
+    PreviewOnProgram
+    UnknownInput(freemix.types.InputId),
+}
+
+pub fn switching_refusal_text(refusal: SwitchingRefusal) -> str {
+    match refusal {
+        .ProtocolMismatch => "the daemon did not select the current protocol",
+        .ConnectionFailed => "the control connection failed",
+        .NoConnection => "there is no control connection",
+        .NotReady => "the control connection is not ready yet",
+        .NotSynchronized => "project state is not synchronized yet",
+        .PermissionDenied(permission) => ControlPermission.message(permission),
+        .ManualTransitionInFlight => "a manual T-bar transition is in progress",
+        .TransitionInFlight => "a transition is in progress; wait for it to finish",
+        .NoManualActive => "no manual transition is active",
+        .StateDisallows => "the current state does not allow it",
+        .PreviewOnProgram => "this input is on Program",
+        .UnknownInput(_) => "the input no longer exists",
+    }
+}
+
+/// The control gates derived from connection, view, permissions and in-flight
+/// transition state.
+@derive(Copy, Eq, Show)
+pub struct ControlGate {
+    pub connection: UiConnectionStatus,
+    pub has_view: bool,
+    pub permissions: SessionPermissions,
+    pub manual_transition_in_flight: bool,
+    pub transition_in_flight: bool,
+}
+
+pub fn ControlGate.new(
+    connection: UiConnectionStatus,
+    has_view: bool,
+    permissions: SessionPermissions,
+) -> ControlGate {
+    ControlGate {
+        connection,
+        has_view,
+        permissions,
+        manual_transition_in_flight: false,
+        transition_in_flight: false,
+    }
+}
+
+pub fn ControlGate.with_manual_transition_in_flight(gate: ControlGate, in_flight: bool) -> ControlGate {
+    ControlGate { manual_transition_in_flight: in_flight, ..gate }
+}
+
+pub fn ControlGate.with_transition_in_flight(gate: ControlGate, in_flight: bool) -> ControlGate {
+    ControlGate { transition_in_flight: in_flight, ..gate }
+}
+
+/// First gate blocking `capability`, in operator-fix order.
+pub fn ControlGate.control_refusal(gate: ControlGate, capability: ControlPermission) -> Option<SwitchingRefusal> {
+    match gate.connection {
+        .Ready => {}
+        .ProtocolMismatch => return Option.Some(SwitchingRefusal.ProtocolMismatch),
+        .Failed => return Option.Some(SwitchingRefusal.ConnectionFailed),
+        .Disconnected => return Option.Some(SwitchingRefusal.NoConnection),
+        .Launching | .Connecting | .Synchronizing | .Backoff => return Option.Some(SwitchingRefusal.NotReady),
+    }
+    if !gate.has_view {
+        return Option.Some(SwitchingRefusal.NotSynchronized)
+    }
+    if !gate.permissions.allows(capability) {
+        return .Some(.PermissionDenied(capability))
+    }
+    match capability {
+        .SelectPreview | .Transition => {
+            if gate.manual_transition_in_flight {
+                return Option.Some(SwitchingRefusal.ManualTransitionInFlight)
+            }
+            if gate.transition_in_flight {
+                return Option.Some(SwitchingRefusal.TransitionInFlight)
+            }
+        }
+        .ControlAudio | .EditProject => {}
+    }
+    .None
+}
+
+pub fn ControlGate.preview_available(gate: ControlGate) -> bool {
+    gate.control_refusal(.SelectPreview) is .None
+}
+
+pub fn ControlGate.transition_available(gate: ControlGate) -> bool {
+    gate.control_refusal(.Transition) is .None
+}
+
+/// A toolkit-free Preview/Cut/Fade/Transition intent.
+@derive(Copy, Eq, Show)
+pub enum SwitchingIntent {
+    SelectPreview(freemix.types.InputId)
+    Cut
+    Fade { duration_frames: u32 }
+    Transition { kind: freemix.protocol.AutoTransitionKind, duration_frames: u32 }
+    SetFadeToBlack { active: bool, duration_frames: u32 }
+    SetOverlay {
+        channel: u8,
+        source: Option<freemix.types.InputId>,
+        active: bool,
+        duration_frames: u32,
+    }
+}
+
+pub fn SwitchingIntent.permission(intent: SwitchingIntent) -> ControlPermission {
+    match intent {
+        .SelectPreview(_) => .SelectPreview,
+        .Cut | .Fade { .. } | .Transition { .. } | .SetFadeToBlack { .. } => .Transition,
+        .SetOverlay { .. } => .Transition,
+    }
+}
+
+pub fn SwitchingIntent.is_ordered(_intent: SwitchingIntent) -> bool { true }
+
+/// Validates duration bounds for transition payloads.
+pub fn switching_duration_valid(duration_frames: u32, allow_zero: bool) -> bool {
+    if allow_zero {
+        duration_frames <= 3_600
+    } else {
+        duration_frames >= 1 && duration_frames <= 3_600
+    }
+}
+
+pub fn switching_intent_payload(intent: SwitchingIntent) -> Option<freemix.protocol.CommandPayload> {
+    match intent {
+        .SelectPreview(input) => .Some(freemix.protocol.CommandPayload.SelectPreview { input: wire_input(input) }),
+        .Cut => .Some(freemix.protocol.CommandPayload.Cut),
+        .Fade { duration_frames } => {
+            if !switching_duration_valid(duration_frames, false) {
+                return .None
+            }
+            .Some(freemix.protocol.CommandPayload.Fade { duration_frames })
+        }
+        .Transition { kind, duration_frames } => {
+            if !switching_duration_valid(duration_frames, false) {
+                return .None
+            }
+            .Some(freemix.protocol.CommandPayload.Transition { kind, duration_frames })
+        }
+        .SetFadeToBlack { active, duration_frames } => {
+            if !switching_duration_valid(duration_frames, true) {
+                return .None
+            }
+            .Some(freemix.protocol.CommandPayload.SetFadeToBlack { active, duration_frames })
+        }
+        .SetOverlay { channel, source, active, duration_frames } => {
+            if !switching_duration_valid(duration_frames, false) {
+                return .None
+            }
+            match freemix.protocol.WireOverlayChannelId.new(channel) {
+                .None => .None
+                .Some(id) => .Some(freemix.protocol.CommandPayload.SetOverlay {
+                    channel: id,
+                    source: match source {
+                        .Some(input) => .Some(wire_input(input)),
+                        .None => .None,
+                    },
+                    active,
+                    duration_frames,
+                }),
+            }
+        }
+    }
+}
+
+/// Coalesces adjacent switching intents: every switching command is ordered.
+pub fn coalesce_switching_intents(
+    tail: SwitchingIntent,
+    incoming: SwitchingIntent,
+) -> (SwitchingIntent, bool) {
+    (tail, false)
+}
+
+/// Resolves one switching intent against gates, input roster and routing.
+pub fn ControlGate.resolve_switching(
+    gate: ControlGate,
+    inputs: Vec<freemix.types.InputId>,
+    program: freemix.types.InputId,
+    intent: SwitchingIntent,
+) -> Result<SwitchingIntent, SwitchingRefusal> {
+    match gate.control_refusal(intent.permission()) {
+        .Some(refusal) => return .Err(refusal)
+        .None => {}
+    }
+    match intent {
+        .SelectPreview(input) => {
+            let known = false
+            for candidate in inputs {
+                if candidate == input { known = true }
+            }
+            if !known { return Result.Err(SwitchingRefusal.UnknownInput(input)) }
+            if gate.has_view && input == program {
+                return Result.Err(SwitchingRefusal.PreviewOnProgram)
+            }
+            Result.Ok(intent)
+        }
+        .Cut | .Fade { .. } | .Transition { .. } | .SetFadeToBlack { .. } | .SetOverlay { .. } => Result.Ok(intent),
+    }
+}
+
+/// Switching control availability.
+@derive(Copy, Eq, Show)
+pub struct SwitchingAvailability {
+    pub preview: bool,
+    pub cut: bool,
+    pub fade: bool,
+    pub manual_start: bool,
+    pub manual_active: bool,
+}
+
+pub fn switching_availability(gate: ControlGate, manual_active: bool) -> SwitchingAvailability {
+    let preview = gate.preview_available()
+    let transition = gate.transition_available()
+    let manual_base = gate.connection.controls_enabled()
+        && gate.has_view
+        && gate.permissions.allows(.Transition)
+    SwitchingAvailability {
+        preview,
+        cut: transition,
+        fade: transition,
+        manual_start: manual_base && !gate.manual_transition_in_flight && !gate.transition_in_flight,
+        manual_active: manual_base && manual_active,
+    }
+}
+
+/// Session gates for overlay controls (transition permission only; overlay
+/// commands are independent of an active program transition).
+@derive(Copy, Eq, Show)
+pub struct OverlayGate {
+    pub connection_status: UiConnectionStatus,
+    pub has_view: bool,
+    pub can_transition: bool,
+}
+
+pub fn OverlayGate.from_control(gate: ControlGate) -> OverlayGate {
+    OverlayGate {
+        connection_status: gate.connection,
+        has_view: gate.has_view,
+        can_transition: gate.permissions.transition,
+    }
+}
+
+pub fn OverlayGate.control_gate(gate: OverlayGate) -> ControlGate {
+    ControlGate.new(gate.connection_status, gate.has_view, SessionPermissions {
+        select_preview: false,
+        transition: gate.can_transition,
+        control_audio: false,
+        edit_project: false,
+    })
+}
+
+pub fn OverlayGate.permission_refusal(gate: OverlayGate, permission: ControlPermission) -> Option<SwitchingRefusal> {
+    match gate.connection_status {
+        .Ready => {}
+        .ProtocolMismatch => return Option.Some(SwitchingRefusal.ProtocolMismatch),
+        .Failed => return Option.Some(SwitchingRefusal.ConnectionFailed),
+        .Disconnected => return Option.Some(SwitchingRefusal.NoConnection),
+        .Launching | .Connecting | .Synchronizing | .Backoff => return Option.Some(SwitchingRefusal.NotReady),
+    }
+    if !gate.has_view { return Option.Some(SwitchingRefusal.NotSynchronized) }
+    let allowed = match permission {
+        .Transition => gate.can_transition,
+        .SelectPreview | .ControlAudio | .EditProject => false,
+    }
+    if !allowed { return Option.Some(SwitchingRefusal.PermissionDenied(permission)) }
+    Option.None
+}
+
+pub fn OverlayGate.base_refusal(gate: OverlayGate) -> Option<SwitchingRefusal> {
+    gate.permission_refusal(.Transition)
+}
+
+// ---------------------------------------------------------------------------
+// Manual T-bar
+// ---------------------------------------------------------------------------
+
+pub const T_BAR_MAX_BASIS_POINTS: u16 = 10_000
+pub const T_BAR_KEY_STEP_BASIS_POINTS: i32 = 1_000
+
+/// Exact relation between a 0..=1 travel fraction and basis points.
+pub fn t_bar_basis_points(fraction: f64) -> u16 {
+    let clamped = if std.f64.is_nan(fraction) { 0.0 } else { std.f64.clamp(fraction, 0.0, 1.0) }
+    let points = std.f64.round(clamped * T_BAR_MAX_BASIS_POINTS.to_f64()).to_i64()
+    ui_clamp_i64(points, 0, 10_000).to_u16()
+}
+
+pub fn t_bar_fraction(basis_points: u16) -> f64 {
+    let clamped = if basis_points > T_BAR_MAX_BASIS_POINTS { T_BAR_MAX_BASIS_POINTS } else { basis_points }
+    clamped.to_f64() / T_BAR_MAX_BASIS_POINTS.to_f64()
+}
+
+/// Session/state gate for manual T-bar controls.
+@derive(Copy, Eq, Show)
+pub struct ManualTransitionGate {
+    pub connection_status: UiConnectionStatus,
+    pub has_view: bool,
+    pub can_transition: bool,
+    pub manual_transition_in_flight: bool,
+    pub transition_in_flight: bool,
+}
+
+pub fn ManualTransitionGate.from_control(gate: ControlGate) -> ManualTransitionGate {
+    ManualTransitionGate {
+        connection_status: gate.connection,
+        has_view: gate.has_view,
+        can_transition: gate.permissions.transition,
+        manual_transition_in_flight: gate.manual_transition_in_flight,
+        transition_in_flight: gate.transition_in_flight,
+    }
+}
+
+pub fn ManualTransitionGate.control_gate(gate: ManualTransitionGate) -> ControlGate {
+    ControlGate.new(gate.connection_status, gate.has_view, SessionPermissions {
+        select_preview: false,
+        transition: gate.can_transition,
+        control_audio: false,
+        edit_project: false,
+    }).with_manual_transition_in_flight(gate.manual_transition_in_flight)
+        .with_transition_in_flight(gate.transition_in_flight)
+}
+
+pub fn ManualTransitionGate.base_refusal(gate: ManualTransitionGate) -> Option<SwitchingRefusal> {
+    match gate.connection_status {
+        .Ready => {}
+        .ProtocolMismatch => return Option.Some(SwitchingRefusal.ProtocolMismatch),
+        .Failed => return Option.Some(SwitchingRefusal.ConnectionFailed),
+        .Disconnected => return Option.Some(SwitchingRefusal.NoConnection),
+        .Launching | .Connecting | .Synchronizing | .Backoff => return Option.Some(SwitchingRefusal.NotReady),
+    }
+    if !gate.has_view { return Option.Some(SwitchingRefusal.NotSynchronized) }
+    if !gate.can_transition { return Option.Some(SwitchingRefusal.PermissionDenied(ControlPermission.Transition)) }
+    .None
+}
+
+pub fn ManualTransitionGate.start_refusal(gate: ManualTransitionGate) -> Option<SwitchingRefusal> {
+    match gate.base_refusal() {
+        .Some(r) => return .Some(r),
+        .None => {}
+    }
+    if gate.manual_transition_in_flight { return Option.Some(SwitchingRefusal.ManualTransitionInFlight) }
+    if gate.transition_in_flight { return Option.Some(SwitchingRefusal.TransitionInFlight) }
+    .None
+}
+
+pub fn ManualTransitionGate.active_refusal(gate: ManualTransitionGate, active: bool) -> Option<SwitchingRefusal> {
+    match gate.base_refusal() {
+        .Some(r) => return .Some(r),
+        .None => {}
+    }
+    if !active { return Option.Some(SwitchingRefusal.NoManualActive) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct ManualTransitionAvailability {
+    pub start: bool,
+    pub alpha_fade_start_exposed: bool,
+    pub active_controls: bool,
+}
+
+pub fn ManualTransitionGate.availability(gate: ManualTransitionGate, active: bool) -> ManualTransitionAvailability {
+    let base = gate.connection_status.controls_enabled() && gate.has_view && gate.can_transition
+    ManualTransitionAvailability {
+        start: base && !gate.manual_transition_in_flight && !gate.transition_in_flight,
+        alpha_fade_start_exposed: true,
+        active_controls: base && active,
+    }
+}
+
+pub fn desired_manual_position(status: freemix.protocol.ManualTransitionStatus) -> u16 {
+    match status {
+        .Inactive => 0,
+        .Active { state } => state.position.basis_points,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ManualTransitionIntent {
+    Start { kind: freemix.protocol.ManualTransitionKind }
+    SetPosition { position: freemix.protocol.ManualTransitionPosition }
+    Commit
+    Cancel
+}
+
+pub fn manual_position_new(basis_points: u16) -> Option<freemix.protocol.ManualTransitionPosition> {
+    freemix.protocol.ManualTransitionPosition.new(basis_points)
+}
+
+pub fn ManualTransitionIntent.payload(intent: ManualTransitionIntent) -> Option<freemix.protocol.CommandPayload> {
+    match intent {
+        .Start { .. } | .SetPosition { .. } | .Commit | .Cancel => .None,
+    }
+}
+
+/// Coalesces adjacent manual intents: only lever positions replace each other.
+pub fn coalesce_manual_intents(
+    tail: ManualTransitionIntent,
+    incoming: ManualTransitionIntent,
+) -> (ManualTransitionIntent, bool) {
+    match (tail, incoming) {
+        (.SetPosition { .. }, .SetPosition { position }) => (.SetPosition { position }, true),
+        _ => (tail, false),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TBarGesture {
+    Start(freemix.protocol.ManualTransitionKind)
+    MoveTo {
+        kind: freemix.protocol.ManualTransitionKind,
+        position: freemix.protocol.ManualTransitionPosition,
+    }
+    Step(i32)
+    Commit
+    Cancel
+}
+
+pub fn t_bar_intents(
+    desired: freemix.protocol.ManualTransitionStatus,
+    availability: ManualTransitionAvailability,
+    gesture: TBarGesture,
+) -> Vec<ManualTransitionIntent> {
+    let current = desired_manual_position(desired)
+    let intents: Vec<ManualTransitionIntent> = []
+    match gesture {
+        .Start(kind) => {
+            if availability.start {
+                intents.push(.Start { kind })
+            }
+        }
+        .MoveTo { kind, position } => {
+            if availability.active_controls {
+                if position.basis_points != current {
+                    intents.push(.SetPosition { position })
+                }
+            } else if availability.start {
+                intents.push(.Start { kind })
+                if position.basis_points != 0 {
+                    intents.push(.SetPosition { position })
+                }
+            }
+        }
+        .Step(delta) => {
+            if availability.active_controls {
+                let base = current.to_i32() + delta
+                let target = ui_clamp_i32(base, 0, T_BAR_MAX_BASIS_POINTS.to_i32())
+                match manual_position_new(target.to_u16()) {
+                    .Some(position) => if position.basis_points != current {
+                        intents.push(.SetPosition { position })
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .Commit => if availability.active_controls { intents.push(.Commit) },
+        .Cancel => if availability.active_controls { intents.push(.Cancel) },
+    }
+    intents
+}
+
+/// Drag state of the operator T-bar. Dragging never sends intermediate
+/// commit/cancel intents; release commits or cancels one drag.
+@derive(Copy, Eq, Hash, Show)
+pub enum TBarDragPhase {
+    Idle
+    Dragging {
+        kind: freemix.protocol.ManualTransitionKind,
+        start_basis_points: u16,
+        position_basis_points: u16,
+        dirty: bool,
+    }
+    Released
+}
+
+/// One T-bar drag gesture in basis points (0..=10000).
+@derive(Copy, Eq, Hash, Show)
+pub struct TBarDragState {
+    pub phase: TBarDragPhase,
+    pub pending_commit: bool,
+}
+
+pub fn TBarDragState.idle() -> TBarDragState {
+    TBarDragState { phase: .Idle, pending_commit: false }
+}
+
+pub fn TBarDragState.begin(drag: TBarDragState, kind: freemix.protocol.ManualTransitionKind) -> TBarDragState {
+    TBarDragState {
+        phase: .Dragging {
+            kind,
+            start_basis_points: 0,
+            position_basis_points: 0,
+            dirty: false,
+        },
+        pending_commit: false,
+    }
+}
+
+/// Moves the dragged lever to `basis_points` (clamped 0..=10000). Returns
+/// the updated state; an out-of-range drag never escapes 0..=10000.
+pub fn t_bar_drag_update(drag: TBarDragState, basis_points: u16) -> (TBarDragState, Option<u16>) {
+    let clamped = if basis_points > T_BAR_MAX_BASIS_POINTS { T_BAR_MAX_BASIS_POINTS } else { basis_points }
+    match drag.phase {
+        .Dragging { kind, start_basis_points, position_basis_points, dirty } => {
+            let next_dirty = dirty || clamped != start_basis_points
+            (
+                TBarDragState {
+                    phase: .Dragging {
+                        kind,
+                        start_basis_points,
+                        position_basis_points: clamped,
+                        dirty: next_dirty,
+                    },
+                    pending_commit: drag.pending_commit,
+                },
+                .Some(clamped),
+            )
+        }
+        _ => (drag, .None),
+    }
+}
+
+pub fn t_bar_drag_fraction_update(drag: TBarDragState, fraction: f64) -> (TBarDragState, Option<u16>) {
+    t_bar_drag_update(drag, t_bar_basis_points(fraction))
+}
+
+/// Releases the lever: `commit == true` commits at the current position,
+/// otherwise the drag cancels and clears the pending flag.
+pub fn t_bar_drag_release(drag: TBarDragState, commit: bool) -> (TBarDragState, Vec<ManualTransitionIntent>) {
+    let intents: Vec<ManualTransitionIntent> = []
+    match drag.phase {
+        .Dragging { kind, position_basis_points, .. } => {
+            if commit {
+                match manual_position_new(position_basis_points) {
+                    .Some(position) => {
+                        intents.push(.SetPosition { position })
+                        intents.push(.Commit)
+                    }
+                    .None => {}
+                }
+            } else {
+                intents.push(.Cancel)
+            }
+            (
+                TBarDragState { phase: .Released, pending_commit: false },
+                intents,
+            )
+        }
+        _ => (TBarDragState { phase: .Idle, pending_commit: false }, intents),
+    }
+}
+
+/// Presentation of desired/realized manual transition.
+@derive(Eq, Show)
+pub struct ManualSummary {
+    pub active: bool,
+    pub kind: Option<freemix.protocol.ManualTransitionKind>,
+    pub percent: u16,
+    pub confirmed: bool,
+    pub label: str,
+}
+
+pub fn manual_transition_summary(
+    desired: freemix.protocol.ManualTransitionStatus,
+    realized: freemix.protocol.ManualTransitionStatus,
+) -> ManualSummary {
+    let confirmed = manual_status_confirmed(desired, realized)
+    match desired {
+        .Inactive => ManualSummary {
+            active: false,
+            kind: .None,
+            percent: 0,
+            confirmed,
+            label: "INACTIVE",
+        },
+        .Active { state } => {
+            let percent = state.position.basis_points / 100
+            ManualSummary {
+                active: true,
+                kind: .Some(state.kind),
+                percent,
+                confirmed,
+                label: "ACTIVE ${percent}% ${state.kind.token()}",
+            }
+        }
+    }
+}
+
+pub fn manual_status_confirmed(
+    desired: freemix.protocol.ManualTransitionStatus,
+    realized: freemix.protocol.ManualTransitionStatus,
+) -> bool {
+    match (desired, realized) {
+        (.Inactive, .Inactive) => true,
+        (.Active { state: a }, .Active { state: b }) => {
+            a.kind == b.kind
+                && a.from == b.from
+                && a.to == b.to
+                && a.position == b.position
+        }
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Automatic transition panel: presets and custom duration validation
+// ---------------------------------------------------------------------------
+
+pub const AUTO_DURATION_PRESETS: [u32; 5] = [15, 30, 45, 60, 90]
+pub const MAX_TRANSITION_DURATION_FRAMES: u32 = 3_600
+pub const MIN_TRANSITION_DURATION_FRAMES: u32 = 1
+
+@derive(Eq, Show)
+pub struct TransitionPanelState {
+    pub kind: freemix.protocol.AutoTransitionKind,
+    pub duration_frames: u32,
+    pub custom_duration_text: str,
+    pub custom_error: Option<str>,
+}
+
+pub fn TransitionPanelState.new() -> TransitionPanelState {
+    TransitionPanelState {
+        kind: .Fade,
+        duration_frames: 30,
+        custom_duration_text: "30",
+        custom_error: .None,
+    }
+}
+
+pub fn TransitionPanelState.select_kind(panel: TransitionPanelState, kind: freemix.protocol.AutoTransitionKind) -> TransitionPanelState {
+    let base = panel.clone()
+    TransitionPanelState { kind, ..base }
+}
+
+pub fn TransitionPanelState.select_preset(panel: TransitionPanelState, duration_frames: u32) -> TransitionPanelState {
+    let base = panel.clone()
+    let valid = duration_frames >= MIN_TRANSITION_DURATION_FRAMES && duration_frames <= MAX_TRANSITION_DURATION_FRAMES
+    if !valid {
+        return TransitionPanelState {
+            custom_error: Option.Some("duration must be between 1 and 3600 frames"),
+            ..base
+        }
+    }
+    TransitionPanelState {
+        duration_frames,
+        custom_duration_text: "${duration_frames}",
+        custom_error: Option.None,
+        ..base
+    }
+}
+
+/// Parses and clamps a typed custom transition duration. Text that is not a
+/// positive number keeps the previous duration and records an error.
+pub fn TransitionPanelState.set_custom_text(panel: TransitionPanelState, text: str) -> TransitionPanelState {
+    let base = panel.clone()
+    let trimmed = text.trim()
+    let parsed: Option<u64> = try {
+        let value: u64 = std.num.parse_u64(trimmed)?
+        Option.Some(value)
+    } catch {
+        _ => Option.None
+    }
+    match parsed {
+        .Some(value) if value >= 1 && value <= MAX_TRANSITION_DURATION_FRAMES.to_u64() => TransitionPanelState {
+            duration_frames: value.to_u32(),
+            custom_duration_text: text.clone(),
+            custom_error: Option.None,
+            ..base
+        },
+        .Some(value) => TransitionPanelState {
+            duration_frames: ui_clamp_u64(value, 1, MAX_TRANSITION_DURATION_FRAMES.to_u64()).to_u32(),
+            custom_duration_text: text.clone(),
+            custom_error: Option.Some("duration clamped to 1..=3600 frames"),
+            ..base.clone()
+        },
+        .None => TransitionPanelState {
+            custom_duration_text: text.clone(),
+            custom_error: Option.Some("enter a whole number of frames"),
+            ..base
+        },
+    }
+}
+
+pub fn TransitionPanelState.transition_intent(panel: TransitionPanelState) -> Option<SwitchingIntent> {
+    if panel.custom_error is .Some(_) {
+        return .None
+    }
+    if panel.duration_frames < MIN_TRANSITION_DURATION_FRAMES || panel.duration_frames > MAX_TRANSITION_DURATION_FRAMES {
+        return .None
+    }
+    Option.Some(SwitchingIntent.Transition { kind: panel.kind, duration_frames: panel.duration_frames })
+}
+
+// ---------------------------------------------------------------------------
+// Fade to black projection
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub struct FadeToBlackAvailability {
+    pub to_black: bool,
+    pub to_live: bool,
+    pub duration: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct FadeToBlackGate {
+    pub connection_status: UiConnectionStatus,
+    pub has_view: bool,
+    pub can_transition: bool,
+    pub manual_transition_in_flight: bool,
+    pub transition_in_flight: bool,
+}
+
+pub fn FadeToBlackGate.from_control(gate: ControlGate) -> FadeToBlackGate {
+    FadeToBlackGate {
+        connection_status: gate.connection,
+        has_view: gate.has_view,
+        can_transition: gate.permissions.transition,
+        manual_transition_in_flight: gate.manual_transition_in_flight,
+        transition_in_flight: gate.transition_in_flight,
+    }
+}
+
+pub fn FadeToBlackGate.control_gate(gate: FadeToBlackGate) -> ControlGate {
+    ControlGate.new(gate.connection_status, gate.has_view, SessionPermissions {
+        select_preview: false,
+        transition: gate.can_transition,
+        control_audio: false,
+        edit_project: false,
+    }).with_manual_transition_in_flight(gate.manual_transition_in_flight)
+        .with_transition_in_flight(gate.transition_in_flight)
+}
+
+pub fn FadeToBlackGate.base_refusal(gate: FadeToBlackGate) -> Option<SwitchingRefusal> {
+    match gate.connection_status {
+        .Ready => {}
+        .ProtocolMismatch => return Option.Some(SwitchingRefusal.ProtocolMismatch),
+        .Failed => return Option.Some(SwitchingRefusal.ConnectionFailed),
+        .Disconnected => return Option.Some(SwitchingRefusal.NoConnection),
+        .Launching | .Connecting | .Synchronizing | .Backoff => return Option.Some(SwitchingRefusal.NotReady),
+    }
+    if !gate.has_view { return Option.Some(SwitchingRefusal.NotSynchronized) }
+    if !gate.can_transition { return Option.Some(SwitchingRefusal.PermissionDenied(ControlPermission.Transition)) }
+    .None
+}
+
+pub fn FadeToBlackGate.availability(
+    gate: FadeToBlackGate,
+    desired: Option<freemix.protocol.FadeToBlackState>,
+) -> FadeToBlackAvailability {
+    let base = gate.base_refusal() is .None
+    match desired {
+        .Some(state) if base => FadeToBlackAvailability {
+            to_black: !state.target_active,
+            to_live: state.target_active,
+            duration: true,
+        },
+        _ => FadeToBlackAvailability { to_black: false, to_live: false, duration: false },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FadeToBlackIntent {
+    Set { active: bool, duration_frames: u32 }
+    Toggle { duration_frames: u32 }
+}
+
+pub fn FadeToBlackIntent.resolve(
+    gate: FadeToBlackGate,
+    desired: Option<freemix.protocol.FadeToBlackState>,
+    intent: FadeToBlackIntent,
+) -> Result<FadeToBlackIntent, SwitchingRefusal> {
+    match intent {
+        .Set { active, duration_frames } => {
+            match gate.base_refusal() {
+                .Some(r) => return Result.Err(r)
+                .None => {}
+            }
+            let state = match desired {
+                .Some(s) => s,
+                .None => return Result.Err(SwitchingRefusal.StateDisallows),
+            }
+            if gate.manual_transition_in_flight {
+                return Result.Err(SwitchingRefusal.ManualTransitionInFlight)
+            }
+            if active && state.target_active {
+                return Result.Err(SwitchingRefusal.StateDisallows)
+            }
+            if !active && !state.target_active {
+                return Result.Err(SwitchingRefusal.StateDisallows)
+            }
+            if duration_frames > MAX_TRANSITION_DURATION_FRAMES {
+                return Result.Err(SwitchingRefusal.StateDisallows)
+            }
+            Result.Ok(FadeToBlackIntent.Set { active, duration_frames })
+        }
+        .Toggle { duration_frames } => {
+            match gate.control_gate().control_refusal(.Transition) {
+                .Some(r) => return Result.Err(r)
+                .None => {}
+            }
+            let state = match desired {
+                .Some(s) => s,
+                .None => return Result.Err(SwitchingRefusal.StateDisallows),
+            }
+            if duration_frames > MAX_TRANSITION_DURATION_FRAMES {
+                return Result.Err(SwitchingRefusal.StateDisallows)
+            }
+            Result.Ok(FadeToBlackIntent.Set { active: !state.target_active, duration_frames })
+        }
+    }
+}
+
+pub fn fade_to_black_payload(
+    intent: FadeToBlackIntent,
+    desired: Option<freemix.protocol.FadeToBlackState>,
+) -> Option<freemix.protocol.CommandPayload> {
+    match intent {
+        .Set { active, duration_frames } => .Some(freemix.protocol.CommandPayload.SetFadeToBlack {
+            active,
+            duration_frames,
+        }),
+        .Toggle { duration_frames } => match desired {
+            .Some(state) => .Some(freemix.protocol.CommandPayload.SetFadeToBlack {
+                active: !state.target_active,
+                duration_frames,
+            }),
+            .None => .None,
+        },
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FadeToBlackTone {
+    Quiet,
+    Black,
+    Pending,
+}
+
+/// Projection of desired vs realized Fade-to-Black state. `pending` means
+/// the desired target has not yet been adopted by the realized state.
+@derive(Eq, Show)
+pub struct FadeToBlackPhase {
+    pub text: str,
+    pub tone: FadeToBlackTone,
+    pub black_percent: Option<u8>,
+    pub pending: bool,
+    pub desired_target_black: bool,
+    pub realized_target_black: bool,
+    pub settled: bool,
+}
+
+pub fn fade_to_black_phase(
+    desired: Option<freemix.protocol.FadeToBlackState>,
+    realized: Option<freemix.protocol.FadeToBlackState>,
+) -> FadeToBlackPhase {
+    let realized_state = match realized {
+        .Some(state) => state,
+        .None => return FadeToBlackPhase {
+            text: "FTB STATE UNAVAILABLE",
+            tone: FadeToBlackTone.Quiet,
+            black_percent: Option.None,
+            pending: false,
+            desired_target_black: false,
+            realized_target_black: false,
+            settled: false,
+        },
+    };
+    let numerator = realized_state.position.numerator.to_u32()
+    let percent = (numerator * 100 / 65_535).to_u8()
+    let pending = match desired {
+        .Some(d) => d.target_active != realized_state.target_active,
+        .None => false,
+    }
+    let pending_only_target = pending
+    let percent_text = "${percent}%"
+    let base_text = match (realized_state.target_active, numerator) {
+        (false, 0) => "PROGRAM LIVE",
+        (true, 65_535) => "PROGRAM BLACK",
+        (true, _) => "FADING TO BLACK ${percent_text}",
+        (false, _) => "RESTORING · ${percent_text} BLACK",
+    }
+    if pending_only_target {
+        let requested = if desired is .Some(d) && d.target_active { "BLACK REQUESTED" } else { "LIVE REQUESTED" }
+        return FadeToBlackPhase {
+            text: "${base_text} · ${requested}",
+            tone: FadeToBlackTone.Pending,
+            black_percent: if numerator > 0 { Option.Some(percent) } else { Option.None },
+            pending: true,
+            desired_target_black: desired is .Some(d) && d.target_active,
+            realized_target_black: realized_state.target_active,
+            settled: false,
+        }
+    }
+    let tone = match (realized_state.target_active, numerator) {
+        (false, 0) => FadeToBlackTone.Quiet,
+        _ => FadeToBlackTone.Black,
+    }
+    FadeToBlackPhase {
+        text: base_text,
+        tone,
+        black_percent: if numerator > 0 { Option.Some(percent) } else { Option.None },
+        pending,
+        desired_target_black: desired is .Some(d) && d.target_active,
+        realized_target_black: realized_state.target_active,
+        settled: !pending,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stinger presentation
+// ---------------------------------------------------------------------------
+
+pub fn default_stinger_cut_point_frames(duration_frames: u32) -> u32 {
+    duration_frames / 2
+}
+
+@derive(Copy, Eq, Show)
+pub enum StingerReadinessView {
+    Unavailable
+    Unconfigured
+    NotRequested
+    Ready
+    Missing
+}
+
+@derive(Eq, Show)
+pub struct StingerSlotPresentation {
+    pub label: str,
+    pub tone: HealthTone,
+    pub ready: bool,
+    pub state: StingerReadinessView,
+}
+
+pub fn stinger_slot_state(configured: bool, readiness_percent: Option<u8>) -> StingerReadinessView {
+    if !configured { return .Unconfigured }
+    match readiness_percent {
+        .Some(0) => .NotRequested,
+        .Some(1) => .Ready,
+        .Some(_) => .Missing,
+        .None => .Unavailable,
+    }
+}
+
+pub fn stinger_slot_presentation(state: StingerReadinessView) -> StingerSlotPresentation {
+    match state {
+        .Unavailable => StingerSlotPresentation { label: "STATE UNAVAILABLE", tone: .Idle, ready: false, state },
+        .Unconfigured => StingerSlotPresentation { label: "UNCONFIGURED", tone: .Idle, ready: false, state },
+        .NotRequested => StingerSlotPresentation { label: "NOT REQUESTED", tone: .Pending, ready: false, state },
+        .Ready => StingerSlotPresentation { label: "READY", tone: .Ready, ready: true, state },
+        .Missing => StingerSlotPresentation { label: "MISSING", tone: .Fault, ready: false, state },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum StingerCardClick {
+    Fire,
+    Configure,
+}
+
+pub fn stinger_card_click(ready: bool, can_fire: bool) -> StingerCardClick {
+    if ready && can_fire { .Fire } else { .Configure }
+}
+
+/// Validation of a Stinger slot descriptor.
+pub fn stinger_descriptor_valid(
+    slot: u8,
+    cut_point_frames: u32,
+    duration_frames: u32,
+) -> bool {
+    slot >= 1 && slot <= 8 && cut_point_frames <= duration_frames && duration_frames >= 1
+}
+
+// ---------------------------------------------------------------------------
+// Multiview tile click routing
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum MultiviewTileSource {
+    Program
+    Preview
+    Input(freemix.types.InputId)
+    Mix(u8)
+    Empty
+}
+
+@derive(Copy, Eq, Show)
+pub enum MultiviewClickModifier {
+    None
+    Shift
+    Ctrl
+    Alt
+}
+
+@derive(Copy, Eq, Show)
+pub struct MultiviewClickModifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+pub fn MultiviewClickModifiers.none() -> MultiviewClickModifiers {
+    MultiviewClickModifiers { shift: false, ctrl: false, alt: false }
+}
+
+pub fn MultiviewClickModifiers.active(modifiers: MultiviewClickModifiers) -> MultiviewClickModifier {
+    if modifiers.alt { .Alt }
+    else if modifiers.ctrl { .Ctrl }
+    else if modifiers.shift { .Shift }
+    else { .None }
+}
+
+/// Per-console click modifier configuration: a modified click can cut the
+/// clicked input straight to Program; an unmodified click previews it.
+@derive(Copy, Eq, Show)
+pub struct MultiviewClickConfig {
+    pub cut_modifier: MultiviewClickModifier,
+}
+
+pub fn MultiviewClickConfig.default() -> MultiviewClickConfig {
+    MultiviewClickConfig { cut_modifier: .Ctrl }
+}
+
+@derive(Eq, Show)
+pub struct MultiviewClickRoute {
+    pub actions: Vec<SwitchingIntent>,
+    pub refusal: Option<SwitchingRefusal>,
+}
+
+/// Routes a multiview tile click to preview selection and/or cut.
+pub fn multiview_tile_click(
+    gate: ControlGate,
+    inputs: Vec<freemix.types.InputId>,
+    program: freemix.types.InputId,
+    preview: freemix.types.InputId,
+    tile: MultiviewTileSource,
+    modifiers: MultiviewClickModifiers,
+    config: MultiviewClickConfig,
+) -> MultiviewClickRoute {
+    let empty: Vec<SwitchingIntent> = []
+    match tile {
+        .Program | .Preview | .Mix(_) | .Empty => MultiviewClickRoute {
+            actions: empty,
+            refusal: .None,
+        },
+        .Input(input) => {
+            let active = MultiviewClickModifiers.active(modifiers)
+            let wants_cut = active == config.cut_modifier && config.cut_modifier != .None
+            if input == program {
+                return MultiviewClickRoute { actions: empty, refusal: .None }
+            }
+            if wants_cut {
+                match gate.control_refusal(.Transition) {
+                    .Some(r) => return MultiviewClickRoute { actions: empty, refusal: .Some(r) },
+                    .None => {}
+                }
+                let actions: Vec<SwitchingIntent> = []
+                if input != preview {
+                    match gate.resolve_switching(inputs, program, .SelectPreview(input)) {
+                        .Ok(intent) => actions.push(intent),
+                        .Err(refusal) => return MultiviewClickRoute { actions: empty, refusal: .Some(refusal) },
+                    }
+                }
+                actions.push(.Cut)
+                MultiviewClickRoute { actions, refusal: .None }
+            } else {
+                match gate.resolve_switching(inputs, program, .SelectPreview(input)) {
+                    .Ok(intent) => {
+                        let actions: Vec<SwitchingIntent> = []
+                        actions.push(intent)
+                        MultiviewClickRoute { actions, refusal: .None }
+                    }
+                    .Err(refusal) => MultiviewClickRoute { actions: empty, refusal: .Some(refusal) },
+                }
+            }
+        }
+    }
+}

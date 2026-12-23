@@ -1,0 +1,231 @@
+namespace freemix.host
+
+priv fn obs_test_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { ObsSinkError } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail ObsSinkError.Io { detail: kind.message() },
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        names.push(entry.name.clone())
+    }
+    names.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+    names
+}
+
+test "snapshot filenames pad parse and select oldest for pruning" {
+    assert host_sequence_padded(0u64) == "0000000000"
+    assert host_sequence_padded(42u64) == "0000000042"
+    assert host_snapshot_file_name("support", 7u64) == "support-0000000007.json"
+    assert parse_snapshot_sequence("support-0000000007.json", "support") is .Some(7u64)
+    assert parse_snapshot_sequence("health-0000000007.json", "support") is .None
+    assert parse_snapshot_sequence("support-bad.json", "support") is .None
+    assert parse_snapshot_sequence("support-.json", "support") is .None
+    assert parse_snapshot_sequence("support-123.txt", "support") is .None
+    assert obs_snapshot_path("/diag/snaps/", "health", 3u64) == "/diag/snaps/health-0000000003.json"
+    assert obs_snapshot_path("/", "health", 3u64) == "/health-0000000003.json"
+    assert host_snapshot_kind_valid("support")
+    assert host_snapshot_kind_valid("daemon-stats_2")
+    assert !host_snapshot_kind_valid("")
+    assert !host_snapshot_kind_valid("Bad")
+    assert !host_snapshot_kind_valid("../x")
+
+    let names: Vec<str> = []
+    names.push("support-0000000003.json")
+    names.push("support-0000000001.json")
+    names.push("support-0000000002.json")
+    names.push("health-0000000001.json")
+    names.push("support-bad.json")
+    names.push("notes.txt")
+    assert count_snapshot_names(names.clone(), "support") == 3u64
+    assert latest_snapshot_name(names.clone(), "support") is .Some("support-0000000003.json")
+    let pruned = select_prunable_snapshot_names(names.clone(), "support", 2u64)
+    assert pruned.len() == 1u64
+    assert pruned[0] == "support-0000000001.json"
+    assert select_prunable_snapshot_names(names.clone(), "support", 3u64).len() == 0u64
+    let all = select_prunable_snapshot_names(names.clone(), "support", 0u64)
+    assert all.len() == 3u64
+    assert all[0] == "support-0000000001.json" && all[2] == "support-0000000003.json"
+    assert select_prunable_snapshot_names(names, "missing", 1u64).len() == 0u64
+}
+
+test "support bundle snapshots write atomically and prune to retention" {
+    provide { std.sys.MemFs } {
+        let bundle = freemix.observability.SupportBundle.new()
+        let first_bundle = bundle.with_config("show", "demo").with_log_line(1000u64, "booted")
+        let first = export_support_bundle_snapshot("/diag/snaps", 2u64, 1u64, first_bundle, 65_536u64)?
+        assert first.kind == "support"
+        assert first.sequence == 1u64
+        assert first.path == "/diag/snaps/support-0000000001.json"
+        assert first.retained == 1u64
+        assert first.pruned.len() == 0u64
+        let text = std.sys.Fs.read_text(first.path.clone())?
+        assert first.bytes_written == text.len()
+        assert text.contains("fm-support-v1")
+        assert text.contains("demo")
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(text.clone())?) } catch { _ => .None }
+        assert parsed is .Some(_)
+
+        let second = export_support_bundle_snapshot("/diag/snaps", 2u64, 2u64, bundle.clone(), 65_536u64)?
+        assert second.retained == 2u64
+        let third_bundle = bundle.with_config("show", "demo").with_operator_state("revised")
+        let third = export_support_bundle_snapshot("/diag/snaps", 2u64, 3u64, third_bundle, 65_536u64)?
+        assert third.retained == 2u64
+        assert third.pruned.len() == 1u64
+        assert third.pruned[0] == "support-0000000001.json"
+        let names = obs_test_names("/diag/snaps")?
+        assert names.len() == 2u64
+        assert names[0] == "support-0000000002.json"
+        assert names[1] == "support-0000000003.json"
+        assert !std.sys.Fs.exists("/diag/snaps/support-0000000001.json")?
+
+        let overwrite_bundle = bundle.with_config("show", "overwritten").with_log_line(2000u64, "again")
+        let rewrite = export_support_bundle_snapshot("/diag/snaps", 2u64, 2u64, overwrite_bundle, 65_536u64)?
+        assert rewrite.pruned.len() == 0u64
+        assert rewrite.retained == 2u64
+        let rewritten = std.sys.Fs.read_text("/diag/snaps/support-0000000002.json")?
+        assert rewritten.len() == rewrite.bytes_written
+        assert rewritten.contains("overwritten")
+        let reparsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(rewritten.clone())?) } catch { _ => .None }
+        assert reparsed is .Some(_)
+        assert obs_test_names("/diag/snaps")?.len() == 2u64
+    }
+}
+
+test "health snapshot encodes aggregate and checks as JSON" {
+    provide { std.sys.MemFs } {
+        let health = freemix.observability.HealthRegistry.new()
+        let prior = health.update(freemix.observability.HealthCheck.new("render", true, true, .Healthy))
+        assert prior is .None
+        let prior_audio = health.update(freemix.observability.HealthCheck.new("audio", true, false, .Degraded))
+        assert prior_audio is .None
+        let report = export_health_snapshot("/diag/health", 4u64, 1u64, 1234u64, health)?
+        assert report.kind == "health"
+        assert report.path == "/diag/health/health-0000000001.json"
+        assert report.retained == 1u64
+        let text = std.sys.Fs.read_text(report.path.clone())?
+        let record = std.json.decode<HostHealthSnapshotRecord>(text)?
+        assert record.kind == "health"
+        assert record.sequence == 1u64
+        assert record.at_ms == 1234u64
+        assert record.aggregate.health is .Degraded
+        assert !record.aggregate.ready
+        assert record.checks.len() == 2u64
+        assert record.aggregate.counts.total == 2u64
+    }
+}
+
+test "statistics snapshot embeds fm-statistics-v1 text envelope" {
+    provide { std.sys.MemFs } {
+        let registry = freemix.observability.MetricRegistry.with_default_limits()
+        let mid = freemix.observability.MetricId.new("frames_rendered")?
+        let labels = freemix.observability.LabelSet.new()
+        registry.register(mid.clone(), freemix.observability.MetricDescriptor.Counter)?
+        registry.increment_counter(mid.clone(), labels, 1000u64, 5u64)?
+        let report = export_statistics_snapshot("/diag/stats", 2u64, 1u64, 999u64, registry.clone(), .None)?
+        assert report.kind == "statistics"
+        assert report.path == "/diag/stats/statistics-0000000001.json"
+        let text = std.sys.Fs.read_text(report.path.clone())?
+        let record = std.json.decode<HostStatisticsSnapshotRecord>(text)?
+        assert record.kind == "statistics"
+        assert record.at_ms == 999u64
+        assert record.statistics.contains("# fm-statistics-v1")
+        assert record.statistics.contains("frames_rendered")
+    }
+}
+
+test "generic JSON snapshot validates kind path and JSON syntax" {
+    provide { std.sys.MemFs } {
+        let report = export_json_snapshot("/diag/daemon", 3u64, "daemon", 1u64, "{\"ok\":true}")?
+        assert report.kind == "daemon"
+        assert report.bytes_written == 11u64
+        assert std.sys.Fs.read_text(report.path)?
+            == "{\"ok\":true}"
+        let bad_json = try {
+            let _ = export_json_snapshot("/diag/daemon", 3u64, "daemon", 2u64, "not json")?
+            false
+        } catch {
+            ObsSinkError.InvalidJson { .. } => true,
+            _ => false,
+        }
+        assert bad_json
+        let bad_kind = try {
+            let _ = export_json_snapshot("/diag/daemon", 3u64, "Bad Kind", 2u64, "{}")?
+            false
+        } catch {
+            ObsSinkError.InvalidKind { .. } => true,
+            _ => false,
+        }
+        assert bad_kind
+        let bad_retention = try {
+            let _ = export_json_snapshot("/diag/daemon", 0u64, "daemon", 2u64, "{}")?
+            false
+        } catch {
+            ObsSinkError.InvalidConfig { .. } => true,
+            _ => false,
+        }
+        assert bad_retention
+        let bad_dir = try {
+            let _ = export_json_snapshot("/diag/../escape", 3u64, "daemon", 2u64, "{}")?
+            false
+        } catch {
+            ObsSinkError.InvalidConfig { .. } => true,
+            _ => false,
+        }
+        assert bad_dir
+        assert obs_test_names("/diag/daemon")?.len() == 1u64
+    }
+}
+
+test "telemetry JSONL append is validated bounded and atomic" {
+    provide { std.sys.MemFs } {
+        let lines: Vec<str> = []
+        lines.push("{\"m\":\"a\",\"v\":1}")
+        lines.push("{\"m\":\"b\",\"v\":2}")
+        let first = append_telemetry_jsonl("/diag/telemetry/metrics.jsonl", 500u64, lines.clone())?
+        assert first.bytes_written == 32u64
+        assert first.appended_lines == 2u64
+        assert first.retained_lines == 2u64
+        let text = std.sys.Fs.read_text("/diag/telemetry/metrics.jsonl")?
+        assert text.contains("\"m\":\"a\"") && text.contains("\"m\":\"b\"")
+
+        let more: Vec<str> = []
+        more.push("{\"m\":\"c\",\"v\":3}")
+        let second = append_telemetry_jsonl("/diag/telemetry/metrics.jsonl", 40u64, more)?
+        assert second.bytes_written <= 40u64
+        assert second.retained_lines == 2u64
+        let bounded = std.sys.Fs.read_text("/diag/telemetry/metrics.jsonl")?
+        assert !bounded.contains("\"m\":\"a\"")
+        assert bounded.contains("\"m\":\"b\"") && bounded.contains("\"m\":\"c\"")
+        for line in bounded.split("\n") {
+            if line.len() == 0u64 { continue }
+            let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(line.clone())?) } catch { _ => .None }
+            assert parsed is .Some(_)
+        }
+
+        let before = std.sys.Fs.read_text("/diag/telemetry/metrics.jsonl")?
+        let bad: Vec<str> = []
+        bad.push("not json")
+        let rejected = try {
+            let _ = append_telemetry_jsonl("/diag/telemetry/metrics.jsonl", 500u64, bad)?
+            false
+        } catch {
+            ObsSinkError.InvalidJson { .. } => true,
+            _ => false,
+        }
+        assert rejected
+        let multiline: Vec<str> = []
+        multiline.push("{\"a\":1}\n{\"b\":2}")
+        let rejected_newline = try {
+            let _ = append_telemetry_jsonl("/diag/telemetry/metrics.jsonl", 500u64, multiline)?
+            false
+        } catch {
+            ObsSinkError.InvalidJson { .. } => true,
+            _ => false,
+        }
+        assert rejected_newline
+        let after = std.sys.Fs.read_text("/diag/telemetry/metrics.jsonl")?
+        assert after == before
+    }
+}

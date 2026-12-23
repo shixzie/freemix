@@ -1,0 +1,533 @@
+namespace freemix.social
+
+// Aggregator, content-policy, search, and provider polling tests.
+
+priv fn pid(text: str) -> ProviderId { ProviderId.new(text) }
+priv fn aid(text: str) -> AccountId { AccountId.new(text) }
+priv fn mid(text: str) -> MessageId { MessageId.new(text) }
+priv fn uid(text: str) -> AuthorId { AuthorId.new(text) }
+priv fn oid(text: str) -> OperatorId { OperatorId.new(text) }
+priv fn ts(ms: u64) -> Timestamp { Timestamp.new(ms) }
+priv fn mkey(p: str, a: str, m: str) -> MessageKey { MessageKey.new(pid(p), aid(a), mid(m)) }
+
+priv fn incoming(p: str, a: str, id: str, author: str, body: str, created: u64) -> IncomingMessage {
+    IncomingMessage {
+        provider_id: pid(p),
+        account_id: aid(a),
+        message_id: mid(id),
+        author_id: uid(author),
+        author_name: "Author ${author}",
+        author_handle: .Some("@${author}"),
+        body: body.clone(),
+        created_at: ts(created),
+        expires_at: .None,
+    }
+}
+
+priv fn aggregator(capacity: u64) -> SocialAggregator {
+    SocialAggregator.new(capacity, ContentPolicy.default())
+}
+
+test "exact duplicates are suppressed and batches ingest chronologically" {
+    let agg = aggregator(10)
+    let duplicate = incoming("fake", "channel", "one", "a", "first", 10)
+    let two = incoming("fake", "channel", "two", "b", "second", 20)
+    let batch: Vec<IncomingMessage> = Vec.new()
+    batch.push(two.clone())
+    batch.push(duplicate.clone())
+    batch.push(duplicate.clone())
+    let outcomes = agg.ingest_batch(batch, ts(30))
+    assert outcomes.len() == 3
+    assert outcomes[0] == .Done(IngestOutcome.Accepted(mkey("fake", "channel", "one")))
+    assert outcomes[1] == .Done(IngestOutcome.Duplicate(mkey("fake", "channel", "one")))
+    assert outcomes[2] == .Done(IngestOutcome.Accepted(mkey("fake", "channel", "two")))
+    let pending = agg.pending_messages()
+    assert pending.len() == 2
+    assert pending[0].key == mkey("fake", "channel", "one")
+    assert pending[1].key == mkey("fake", "channel", "two")
+    assert agg.message_count() == 2
+    assert agg.pending_len() == 2
+    assert agg.blocked_author_count() == 0
+    assert agg.queue_capacity() == 10
+}
+
+test "cross provider dedup suppresses normalized author and body within a window" {
+    let agg = aggregator(10).with_cross_provider_dedup(CrossProviderDedup.new(5_000))
+    let first = IncomingMessage {
+        provider_id: pid("a"),
+        account_id: aid("1"),
+        message_id: mid("m1"),
+        author_id: uid("u1"),
+        author_name: "Alice",
+        author_handle: .None,
+        body: "Hello  World",
+        created_at: ts(10),
+        expires_at: .None,
+    }
+    let first_key = first.key()
+    assert agg.ingest(first, ts(100))? == IngestOutcome.Accepted(first_key.clone())
+    let duplicate = IncomingMessage {
+        provider_id: pid("b"),
+        account_id: aid("2"),
+        message_id: mid("m2"),
+        author_id: uid("u2"),
+        author_name: "alice",
+        author_handle: .None,
+        body: " hello world ",
+        created_at: ts(20),
+        expires_at: .None,
+    }
+    assert agg.ingest(duplicate, ts(200))? == IngestOutcome.Duplicate(first_key)
+    assert agg.message_count() == 1
+    let same_account = IncomingMessage {
+        provider_id: pid("a"),
+        account_id: aid("1"),
+        message_id: mid("m3"),
+        author_id: uid("u1"),
+        author_name: "Alice",
+        author_handle: .None,
+        body: "hello world",
+        created_at: ts(30),
+        expires_at: .None,
+    }
+    assert agg.ingest(same_account, ts(300))? == IngestOutcome.Accepted(mkey("a", "1", "m3"))
+    let late = IncomingMessage {
+        provider_id: pid("b"),
+        account_id: aid("2"),
+        message_id: mid("m4"),
+        author_id: uid("u2"),
+        author_name: "Alice",
+        author_handle: .None,
+        body: "hello world",
+        created_at: ts(40),
+        expires_at: .None,
+    }
+    assert agg.ingest(late, ts(6_000))? == IngestOutcome.Accepted(mkey("b", "2", "m4"))
+    assert agg.message_count() == 3
+}
+
+test "moderation transitions release bounded queue space and refuse invalid states" {
+    let agg = aggregator(1)
+    let first = incoming("fake", "channel", "one", "a", "first", 1)
+    let first_key = first.key()
+    agg.ingest(first, ts(2))?
+    let second = incoming("fake", "channel", "two", "b", "second", 2)
+    let second_key = second.key()
+    let refused: Result<IngestOutcome, SocialError> = try agg.ingest(second.clone(), ts(3))
+    match refused {
+        .Err(.QueueFull { capacity }) => assert capacity == 1
+        _ => assert false
+    }
+    assert agg.message_count() == 1
+    agg.approve(first_key.clone())?
+    let retried = agg.ingest(second, ts(4))?
+    assert retried == IngestOutcome.Accepted(second_key.clone())
+    agg.reject(second_key.clone(), "off topic")?
+    let stored_first = agg.message(first_key.clone())
+    match stored_first {
+        .Some(message) => assert message.moderation == ModerationState.Approved
+        .None => assert false
+    }
+    match agg.message(second_key.clone()) {
+        .Some(message) => assert message.moderation == ModerationState.Rejected { reason: "off topic" }
+        .None => assert false
+    }
+    assert agg.pending_len() == 0
+    assert agg.message_count() == 2
+
+    let approve_again: Result<(), SocialError> = try agg.approve(first_key.clone())
+    assert approve_again.is_err()
+    let reject_again: Result<(), SocialError> = try agg.reject(first_key.clone(), "later")
+    assert reject_again.is_err()
+    let expire_again: Result<(), SocialError> = try agg.expire(first_key.clone())
+    assert expire_again.is_err()
+    let missing: Result<(), SocialError> = try agg.approve(mkey("fake", "channel", "missing"))
+    match missing {
+        .Err(.MessageNotFound(_)) => {}
+        _ => assert false
+    }
+    assert agg.transition_check(second_key) == false
+}
+
+test "block applies to future messages from the author on the same account" {
+    let agg = aggregator(3)
+    let first = incoming("fake", "channel", "one", "blocked-user", "first", 1)
+    let first_key = first.key()
+    agg.ingest(first, ts(1))?
+    agg.block(first_key.clone())?
+    let later = incoming("fake", "channel", "two", "blocked-user", "later", 2)
+    let later_key = later.key()
+    agg.ingest(later, ts(2))?
+    assert agg.message_count() == 2
+    match agg.message(first_key.clone()) {
+        .Some(message) => assert message.moderation == ModerationState.Blocked
+        .None => assert false
+    }
+    match agg.message(later_key.clone()) {
+        .Some(message) => assert message.moderation == ModerationState.Blocked
+        .None => assert false
+    }
+    assert agg.pending_len() == 0
+    assert agg.blocked_author_count() == 1
+    assert agg.is_author_blocked(pid("fake"), aid("channel"), uid("blocked-user"))
+
+    let other_account = incoming("fake", "other", "three", "blocked-user", "elsewhere", 3)
+    let other_key = other_account.key()
+    agg.ingest(other_account, ts(3))?
+    match agg.message(other_key) {
+        .Some(message) => assert message.moderation == ModerationState.Pending
+        .None => assert false
+    }
+    assert agg.unblock_author(pid("fake"), aid("channel"), uid("blocked-user"))
+    assert !agg.is_author_blocked(pid("fake"), aid("channel"), uid("blocked-user"))
+    assert !agg.unblock_author(pid("fake"), aid("channel"), uid("blocked-user"))
+    let after_unblock = incoming("fake", "channel", "four", "blocked-user", "back", 4)
+    let after_key = after_unblock.key()
+    agg.ingest(after_unblock, ts(4))?
+    match agg.message(after_key) {
+        .Some(message) => assert message.moderation == ModerationState.Pending
+        .None => assert false
+    }
+    match agg.message(first_key.clone()) {
+        .Some(message) => assert message.moderation == ModerationState.Blocked
+        .None => assert false
+    }
+    let block_non_pending: Result<(), SocialError> = try agg.block(first_key)
+    assert block_non_pending.is_err()
+    let block_missing: Result<(), SocialError> = try agg.block(mkey("fake", "channel", "none"))
+    assert block_missing.is_err()
+}
+
+test "profanity and literal redaction are applied before moderation" {
+    let terms: Vec<str> = Vec.new()
+    terms.push("heck".clone())
+    let redactions: Vec<RedactionRule> = Vec.new()
+    redactions.push(RedactionRule.new("secret@example.test", "[email]"))
+    let policy = ContentPolicy {
+        profanity: ProfanityPolicy { terms, action: ProfanityAction.Redact { replacement: "[beep]" } },
+        redactions,
+    }
+    let agg = SocialAggregator.new(2, policy)
+    let message = incoming("fake", "channel", "one", "a", "HECK secret@example.test", 1)
+    let key = message.key()
+    agg.ingest(message, ts(1))?
+    match agg.message(mkey("fake", "channel", "one")) {
+        .Some(found) => {
+            assert found.body == "[beep] [email]"
+            assert found.flags.len() == 2
+            assert found.flags[0] == ModerationFlag.Profanity("heck")
+            assert found.flags[1] == ModerationFlag.Redacted("secret@example.test")
+        }
+        .None => assert false
+    }
+}
+
+test "profanity flag allow reject and word boundaries behave" {
+    let terms: Vec<str> = Vec.new()
+    terms.push("zeta".clone())
+    terms.push("alpha".clone())
+    let flag_policy = ContentPolicy {
+        profanity: ProfanityPolicy { terms: terms.clone(), action: .Flag },
+        redactions: Vec.new(),
+    }
+    let agg = SocialAggregator.new(5, flag_policy)
+    let message = incoming("fake", "channel", "one", "a", "alpha zeta heckler", 1)
+    let key = message.key()
+    agg.ingest(message, ts(1))?
+    match agg.message(key.clone()) {
+        .Some(found) => {
+            assert found.body == "alpha zeta heckler"
+            assert found.moderation == ModerationState.Pending
+            assert found.flags.len() == 2
+            assert found.flags[0] == ModerationFlag.Profanity("alpha")
+            assert found.flags[1] == ModerationFlag.Profanity("zeta")
+        }
+        .None => assert false
+    }
+    let allow_policy = ContentPolicy {
+        profanity: ProfanityPolicy { terms: terms.clone(), action: .Allow },
+        redactions: Vec.new(),
+    }
+    let allow_agg = SocialAggregator.new(5, allow_policy)
+    let allow_msg = incoming("fake", "channel", "one", "a", "alpha!", 1)
+    let allow_key = allow_msg.key()
+    allow_agg.ingest(allow_msg, ts(1))?
+    match allow_agg.message(allow_key) {
+        .Some(found) => {
+            assert found.body == "alpha!"
+            assert found.flags.len() == 0
+        }
+        .None => assert false
+    }
+    let reject_policy = ContentPolicy {
+        profanity: ProfanityPolicy { terms, action: .Reject },
+        redactions: Vec.new(),
+    }
+    let reject_agg = SocialAggregator.new(5, reject_policy)
+    let reject_msg = incoming("fake", "channel", "one", "a", "alpha", 1)
+    let reject_key = reject_msg.key()
+    reject_agg.ingest(reject_msg, ts(1))?
+    match reject_agg.message(reject_key) {
+        .Some(found) => {
+            assert found.moderation == ModerationState.Rejected { reason: "profanity policy" }
+            assert found.body == "alpha"
+            assert found.flags.len() == 1
+        }
+        .None => assert false
+    }
+    assert reject_agg.pending_len() == 0
+}
+
+test "expiry removes due messages from the moderation queue" {
+    let agg = aggregator(2)
+    let message = incoming("fake", "channel", "one", "a", "temporary", 1)
+    message.expires_at = .Some(ts(10))
+    let key = message.key()
+    agg.ingest(message, ts(2))?
+    assert agg.expire_due(ts(9)) == 0
+    assert agg.expire_due(ts(10)) == 1
+    match agg.message(key) {
+        .Some(found) => assert found.moderation == ModerationState.Expired
+        .None => assert false
+    }
+    assert agg.pending_len() == 0
+    let already_expired = incoming("fake", "channel", "two", "b", "stale", 1)
+    already_expired.expires_at = .Some(ts(5))
+    let expired_key = already_expired.key()
+    agg.ingest(already_expired, ts(6))?
+    match agg.message(expired_key) {
+        .Some(found) => assert found.moderation == ModerationState.Expired
+        .None => assert false
+    }
+    assert agg.pending_len() == 0
+    let explicit = incoming("fake", "channel", "three", "c", "manual", 1)
+    let explicit_key = explicit.key()
+    agg.ingest(explicit, ts(7))?
+    agg.expire(explicit_key.clone())?
+    match agg.message(explicit_key) {
+        .Some(found) => assert found.moderation == ModerationState.Expired
+        .None => assert false
+    }
+}
+
+test "search filters and title mapping use moderated fields" {
+    let agg = aggregator(5)
+    let one = incoming("fake", "channel", "one", "alice", "Launch update", 7)
+    one.author_name = "Alice Cooper"
+    one.author_handle = .Some("@alice")
+    let one_key = one.key()
+    agg.ingest(one, ts(8))?
+    agg.approve(one_key.clone())?
+    let two = incoming("fake", "other", "two", "bob", "Other news", 9)
+    two.author_name = "Bob"
+    let two_key = two.key()
+    agg.ingest(two, ts(10))?
+    agg.reject(two_key, "off topic")?
+
+    let filter = MessageFilter.new()
+    filter.query = .Some("launch".clone())
+    filter.statuses.insert(.Approved)
+    let results = agg.search(filter)
+    assert results.len() == 1
+    assert results[0].key == one_key
+
+    let by_handle = MessageFilter.new()
+    by_handle.query = .Some("@ALI".clone())
+    assert agg.search(by_handle).len() == 1
+
+    let by_provider = MessageFilter.new()
+    by_provider.providers.insert(pid("fake"))
+    by_provider.accounts.insert(aid("other"))
+    let other_results = agg.search(by_provider)
+    assert other_results.len() == 1
+    assert other_results[0].key == mkey("fake", "other", "two")
+
+    let by_author = MessageFilter.new()
+    by_author.author_id = .Some(uid("alice"))
+    assert agg.search(by_author).len() == 1
+
+    let window = MessageFilter.new()
+    window.created_from = .Some(ts(8))
+    window.created_through = .Some(ts(9))
+    assert agg.search(window).len() == 1
+
+    let newest = MessageFilter.new()
+    newest.order = .NewestFirst
+    let ordered = agg.search(newest)
+    assert ordered.len() == 2
+    assert ordered[0].created_at == ts(9)
+
+    let limited = MessageFilter.new()
+    limited.limit = .Some(1)
+    assert agg.search(limited).len() == 1
+
+    let mapping = TitleFieldMapping.new()
+    mapping.bindings.push(TitleFieldBinding { title_field: "headline", source: .Body })
+    mapping.bindings.push(TitleFieldBinding { title_field: "name", source: .AuthorName })
+    mapping.bindings.push(TitleFieldBinding { title_field: "source_id", source: .MessageId })
+    mapping.bindings.push(TitleFieldBinding { title_field: "created", source: .CreatedAt })
+    match agg.message(one_key) {
+        .Some(stored) => {
+            let fields = mapping.map(stored)
+            assert fields.len() == 4
+            assert fields[0] == ("headline", "Launch update")
+            assert fields[1] == ("name", "Alice Cooper")
+            assert fields[2] == ("source_id", "one")
+            assert fields[3] == ("created", "7")
+        }
+        .None => assert false
+    }
+}
+
+@derive(Eq, Show)
+priv enum ProviderStep {
+    Batch(ProviderBatch)
+    Failure(ProviderError)
+}
+
+priv struct FakeProvider {
+    id: ProviderId
+    authorization: AuthorizationState
+    steps: Vec<ProviderStep>
+    cursors: Vec<Option<str>>
+}
+
+priv fn fake_provider(steps: Vec<ProviderStep>) -> FakeProvider {
+    FakeProvider {
+        id: pid("fake"),
+        authorization: .Authorized,
+        steps: steps.clone(),
+        cursors: Vec.new(),
+    }
+}
+
+impl SocialProvider for FakeProvider {
+    fn provider_id(s: Self) -> ProviderId { s.id.clone() }
+    fn capabilities(s: Self) -> Vec<ProviderCapability> {
+        let out: Vec<ProviderCapability> = Vec.new()
+        out.push(.LiveMessages)
+        out.push(.RateLimitStatus)
+        out
+    }
+    fn authorization_state(s: Self) -> AuthorizationState { s.authorization.clone() }
+    fn fetch(mut s: Self, cursor: Option<str>, now: Timestamp) -> ProviderBatch fails { ProviderError } {
+        s.cursors.push(cursor.clone())
+        let next = std.Vec.try_remove(mut s.steps, 0)
+        match next {
+            .Some(.Batch(batch)) => batch
+            .Some(.Failure(error)) => fail error
+            .None => ProviderBatch { messages: Vec.new(), next_cursor: cursor.clone(), rate: .None }
+        }
+    }
+}
+
+test "provider polling orders batches suppresses duplicates and advances cursor" {
+    let first = incoming("wrong-provider", "channel", "one", "a", "first", 10)
+    let duplicate = first.clone()
+    let second = incoming("wrong-provider", "channel", "two", "b", "second", 20)
+    let messages: Vec<IncomingMessage> = Vec.new()
+    messages.push(second)
+    messages.push(duplicate)
+    messages.push(first)
+    let rate = RateLimitRecord { limit: .Some(100), remaining: .Some(99), reset_at: .Some(ts(500)), observed_at: ts(30) }
+    let batch = ProviderBatch { messages, next_cursor: .Some("cursor-1".clone()), rate: .Some(rate.clone()) }
+    let steps: Vec<ProviderStep> = Vec.new()
+    steps.push(ProviderStep.Batch(batch))
+    let provider = fake_provider(steps)
+    let agg = aggregator(10)
+    let report = agg.poll_provider(mut provider, ts(30))?
+    assert report.provider_id == pid("fake")
+    assert report.outcomes.len() == 3
+    assert report.outcomes[0] == .Done(IngestOutcome.Accepted(mkey("fake", "channel", "one")))
+    assert report.outcomes[1] == .Done(IngestOutcome.Duplicate(mkey("fake", "channel", "one")))
+    assert report.outcomes[2] == .Done(IngestOutcome.Accepted(mkey("fake", "channel", "two")))
+    assert report.next_cursor == .Some("cursor-1".clone())
+    assert provider.cursors.len() == 1
+    assert provider.cursors[0] is .None
+    let state = agg.provider_state(pid("fake")) ?? ProviderState {
+        capabilities: Vec.new(), authorization: .Unknown, cursor: .None,
+        latest_rate: .None, latest_backoff: .None, last_error: .None,
+    }
+    assert state.cursor == .Some("cursor-1".clone())
+    assert state.latest_rate == .Some(rate.clone())
+    assert state.last_error is .None
+    assert agg.rate_records().len() == 1
+    assert agg.rate_records()[0].rate == rate
+    let pending = agg.pending_messages()
+    assert pending.len() == 2
+    assert pending[0].key.provider_id == pid("fake")
+    assert pending[0].key == mkey("fake", "channel", "one")
+}
+
+test "authorization rate limit and backoff failures are recorded" {
+    let rate = RateLimitRecord { limit: .Some(100), remaining: .Some(0), reset_at: .Some(ts(50)), observed_at: ts(10) }
+    let backoff = BackoffRecord { attempt: 3, retry_at: ts(80), reason: "temporary failure", observed_at: ts(20) }
+    let steps: Vec<ProviderStep> = Vec.new()
+    steps.push(ProviderStep.Failure(ProviderError.RateLimited(rate.clone())))
+    steps.push(ProviderStep.Failure(ProviderError.Backoff(backoff.clone())))
+    steps.push(ProviderStep.Failure(ProviderError.Transport("broken".clone())))
+    let provider = fake_provider(steps)
+    provider.authorization = .Required
+    let agg = aggregator(2)
+
+    let refused: Result<PollReport, ProviderError> = try agg.poll_provider(mut provider, ts(10))
+    match refused {
+        .Err(.Authorization(.Required)) => {}
+        _ => assert false
+    }
+    assert provider.cursors.len() == 0
+    let state0 = agg.provider_state(pid("fake")) ?? ProviderState {
+        capabilities: Vec.new(), authorization: .Unknown, cursor: .None,
+        latest_rate: .None, latest_backoff: .None, last_error: .None,
+    }
+    assert state0.authorization == .Required
+    assert state0.last_error is .Some(_)
+
+    provider.authorization = .Authorized
+    let limited: Result<PollReport, ProviderError> = try agg.poll_provider(mut provider, ts(11))
+    match limited {
+        .Err(.RateLimited(record)) => assert record == rate
+        _ => assert false
+    }
+    assert agg.rate_records().len() == 1
+    assert agg.rate_records()[0].rate == rate
+    let state1 = agg.provider_state(pid("fake")) ?? state0.clone()
+    assert state1.latest_rate == .Some(rate.clone())
+
+    let backed_off: Result<PollReport, ProviderError> = try agg.poll_provider(mut provider, ts(12))
+    match backed_off {
+        .Err(.Backoff(record)) => assert record == backoff
+        _ => assert false
+    }
+    assert agg.backoff_records().len() == 1
+    assert agg.backoff_records()[0].backoff == backoff
+    let state2 = agg.provider_state(pid("fake")) ?? state1.clone()
+    assert state2.latest_backoff == .Some(backoff)
+
+    let transport: Result<PollReport, ProviderError> = try agg.poll_provider(mut provider, ts(13))
+    match transport {
+        .Err(.Transport(detail)) => assert detail == "broken"
+        _ => assert false
+    }
+    let state3 = agg.provider_state(pid("fake")) ?? state2.clone()
+    assert state3.authorization == .Authorized
+    assert state3.last_error is .Some(_)
+
+    let empty_steps: Vec<ProviderStep> = Vec.new()
+    let ok_provider = fake_provider(empty_steps)
+    let report = agg.poll_provider(mut ok_provider, ts(14))?
+    assert report.outcomes.len() == 0
+    let state4 = agg.provider_state(pid("fake")) ?? state3.clone()
+    assert state4.last_error is .None
+}
+
+test "empty aggregator admits document-sized queues" {
+    let agg = SocialAggregator.empty()
+    assert agg.queue_capacity() == 65_536
+    assert agg.pending_len() == 0
+    assert agg.message_count() == 0
+    let zero = SocialAggregator.new(0, ContentPolicy.default())
+    let refused: Result<IngestOutcome, SocialError> = try zero.ingest(
+        incoming("fake", "channel", "one", "a", "body", 1), ts(1))
+    assert refused.is_err()
+}

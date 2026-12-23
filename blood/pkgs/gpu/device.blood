@@ -1,0 +1,128 @@
+/// FreeMix GPU device service contract, submission plans, fences, and statistics.
+namespace freemix.gpu
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct GpuFence {
+    pub serial: u64
+    pub device_generation: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuFenceState {
+    Pending,
+    Completed,
+    Lost,
+    Unknown,
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuCommand {
+    Barrier { resource: GpuResourceHandle, to_state: GpuResourceState }
+    FillBuffer { dst: GpuResourceHandle, offset: u64, value: u8, length: u64 }
+    CopyBuffer {
+        src: GpuResourceHandle,
+        src_offset: u64,
+        dst: GpuResourceHandle,
+        dst_offset: u64,
+        length: u64,
+    }
+    CopyBufferToTexture {
+        src: GpuResourceHandle,
+        src_offset: u64,
+        dst: GpuResourceHandle,
+        mip_level: u32,
+    }
+    CopyTextureToBuffer {
+        src: GpuResourceHandle,
+        mip_level: u32,
+        dst: GpuResourceHandle,
+        dst_offset: u64,
+    }
+}
+
+@derive(Eq, Show)
+pub struct GpuSubmitPlan {
+    pub label: str
+    pub commands: Vec<GpuCommand>
+}
+
+pub fn GpuSubmitPlan.new(commands: Vec<GpuCommand>) -> GpuSubmitPlan {
+    GpuSubmitPlan { label: "", commands: commands.clone() }
+}
+
+pub fn GpuSubmitPlan.empty() -> GpuSubmitPlan {
+    GpuSubmitPlan { label: "", commands: [] }
+}
+
+pub fn GpuSubmitPlan.with_command(p: GpuSubmitPlan, command: GpuCommand) -> GpuSubmitPlan {
+    let commands = p.commands.clone()
+    commands.push(command)
+    GpuSubmitPlan { label: p.label.clone(), commands }
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuDeviceStats {
+    pub device_generation: u64
+    pub device_active: bool
+    pub live_resources: u64,
+    pub live_buffers: u64,
+    pub live_textures: u64,
+    pub live_samplers: u64,
+    pub live_bytes: u64,
+    pub peak_live_bytes: u64,
+    pub buffers_created: u64,
+    pub textures_created: u64,
+    pub samplers_created: u64,
+    pub uploads: u64,
+    pub texture_uploads: u64,
+    pub readbacks: u64,
+    pub copies: u64,
+    pub submits: u64,
+    pub submits_failed: u64,
+    pub fences_completed: u64,
+    pub fences_lost: u64,
+    pub surface_acquires: u64,
+    pub surface_presents: u64,
+    pub device_losses: u64,
+    pub recoveries: u64,
+}
+
+/// The FreeMix GPU device authority. Backends implement this service; `GpuDevice.Sim` is the
+/// deterministic in-memory reference used by tests and higher layers.
+pub service GpuDevice default GpuDevice.Sim {
+    fn device_state() -> GpuDeviceState
+    fn device_lost() -> bool
+    fn device_generation() -> u64
+    fn profile() -> GpuDeviceProfile
+    fn create_buffer(desc: GpuBufferDescriptor) -> GpuResourceHandle fails { GpuError }
+    fn create_texture(desc: GpuTextureDescriptor) -> GpuResourceHandle fails { GpuError }
+    fn create_sampler(desc: GpuSamplerDescriptor) -> GpuResourceHandle fails { GpuError }
+    fn destroy_resource(handle: GpuResourceHandle) -> () fails { GpuError }
+    fn transition_resource(handle: GpuResourceHandle, to_state: GpuResourceState) -> () fails { GpuError }
+    fn upload_buffer(handle: GpuResourceHandle, offset: u64, bytes: [u8]) -> () fails { GpuError }
+    fn read_buffer(handle: GpuResourceHandle, offset: u64, length: u64) -> Vec<u8> fails { GpuError }
+    fn upload_texture(handle: GpuResourceHandle, mip_level: u32, bytes: [u8]) -> () fails { GpuError }
+    fn read_texture(handle: GpuResourceHandle, mip_level: u32) -> Vec<u8> fails { GpuError }
+    fn submit_passes(plan: GpuSubmitPlan) -> GpuFence fails { GpuError }
+    fn poll_fence(fence: GpuFence) -> bool
+    fn fence_state(fence: GpuFence) -> GpuFenceState
+    fn poll_fences() -> Vec<GpuFence>
+    fn complete_fence(fence: GpuFence) -> bool
+    fn advance_fences(count: u64) -> u64
+    fn set_auto_complete(on: bool) -> ()
+    fn inject_submit_failures(count: u64) -> ()
+    fn inject_upload_failures(count: u64) -> ()
+    fn clear_faults() -> ()
+    fn inject_device_loss(reason: str) -> () fails { GpuError }
+    fn begin_device_recovery() -> () fails { GpuError }
+    fn finish_device_recovery(succeeds: bool) -> () fails { GpuError }
+    fn recover_device(succeeds: bool) -> bool
+    fn configure_surface(width: u32, height: u32) -> u64 fails { GpuError }
+    fn reconfigure_surface(width: u32, height: u32) -> u64 fails { GpuError }
+    fn acquire_surface() -> GpuSwapchainAcquire fails { GpuError }
+    fn submit_surface(image: GpuSwapchainImage) -> GpuSwapchainSubmit fails { GpuError }
+    fn present(image: GpuSwapchainImage) -> GpuSwapchainPresent fails { GpuError }
+    fn complete_surface_fence(fence: GpuSwapchainFence) -> GpuSwapchainFenceOutcome
+    fn mark_surface_outdated(reason: GpuSurfaceAcquisition) -> ()
+    fn stats() -> GpuDeviceStats
+}

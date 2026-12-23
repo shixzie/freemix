@@ -1,0 +1,167 @@
+namespace freemix.studio
+
+pub const STUDIO_NOTICE_RING_CAPACITY: u64 = 64
+pub const STUDIO_NOTICE_COOLDOWN_MS: u64 = 2_000
+
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum StudioNotificationLevel {
+    Info
+    Warning
+    Error
+}
+
+pub fn StudioNotificationLevel.label(level: StudioNotificationLevel) -> str {
+    match level {
+        .Info => "info",
+        .Warning => "warning",
+        .Error => "error",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioNotification {
+    pub level: StudioNotificationLevel
+    pub key: str
+    pub message: str
+    pub at_ms: u64
+}
+
+/// Bounded ring of recent notifications with per-key cooldown dedup. A notice
+/// repeated inside the cooldown is suppressed (not extending the cooldown);
+/// the oldest retained notice is dropped once the ring exceeds capacity.
+@derive(Eq, Show)
+pub struct StudioNoticeSink {
+    pub capacity: u64
+    pub cooldown_ms: u64
+    pub entries: Vec<StudioNotification>
+    last_emitted_ms: Map<str, u64>
+    pub dropped: u64
+    pub suppressed: u64
+}
+
+pub fn StudioNoticeSink.new(capacity: u64, cooldown_ms: u64) -> StudioNoticeSink {
+    let bounded = if capacity == 0 { 1 } else { capacity }
+    StudioNoticeSink {
+        capacity: bounded
+        cooldown_ms
+        entries: Vec.new()
+        last_emitted_ms: Map.new()
+        dropped: 0
+        suppressed: 0
+    }
+}
+
+pub fn studio_notice_sink_default() -> StudioNoticeSink {
+    StudioNoticeSink.new(STUDIO_NOTICE_RING_CAPACITY, STUDIO_NOTICE_COOLDOWN_MS)
+}
+
+/// Emits a notice unless `key` was emitted less than `cooldown_ms` ago.
+pub fn studio_notice_emit(
+    mut sink: StudioNoticeSink,
+    level: StudioNotificationLevel,
+    key: str,
+    message: str,
+    now_ms: u64,
+) -> bool {
+    let last: Option<u64> = sink.last_emitted_ms.lookup(key.clone())
+    match last {
+        .Some(previous) => {
+            if now_ms >= previous && now_ms - previous < sink.cooldown_ms {
+                sink.suppressed += 1
+                return false
+            }
+        }
+        .None => (),
+    }
+    sink.entries.push(StudioNotification {
+        level
+        key: key.clone()
+        message: message.clone()
+        at_ms: now_ms
+    })
+    sink.last_emitted_ms.insert(key.clone(), now_ms)
+    while sink.entries.len() > sink.capacity {
+        sink.entries.drop_front(1)
+        sink.dropped += 1
+    }
+    true
+}
+
+/// Emits a notice without cooldown dedup (e.g. an explicit operator action).
+pub fn studio_notice_emit_force(
+    mut sink: StudioNoticeSink,
+    level: StudioNotificationLevel,
+    key: str,
+    message: str,
+    now_ms: u64,
+) -> bool {
+    sink.entries.push(StudioNotification {
+        level
+        key: key.clone()
+        message: message.clone()
+        at_ms: now_ms
+    })
+    sink.last_emitted_ms.insert(key.clone(), now_ms)
+    while sink.entries.len() > sink.capacity {
+        sink.entries.drop_front(1)
+        sink.dropped += 1
+    }
+    true
+}
+
+pub fn StudioNoticeSink.latest(sink: StudioNoticeSink) -> Option<StudioNotification> {
+    match sink.entries.get_cloned(sink.entries.len().saturating_sub(1)) {
+        .Some(notice) if sink.entries.len() > 0 => Option.Some(notice)
+        _ => Option.None,
+    }
+}
+
+pub fn StudioNoticeSink.len(sink: StudioNoticeSink) -> u64 {
+    sink.entries.len()
+}
+
+pub fn studio_notice_last_key(sink: StudioNoticeSink) -> str {
+    match sink.latest() {
+        .Some(notice) => notice.key.clone(),
+        .None => "".clone(),
+    }
+}
+
+pub fn studio_notice_has_key(sink: StudioNoticeSink, key: str) -> bool {
+    for entry in sink.entries {
+        if entry.key == key { return true }
+    }
+    false
+}
+
+pub fn StudioNoticeSink.count_for_level(sink: StudioNoticeSink, level: StudioNotificationLevel) -> u64 {
+    let count: u64 = 0
+    for i in 0..sink.entries.len() {
+        match sink.entries.get_view(i) {
+            .Some(notice) => if notice.level == level { count += 1 }
+            .None => (),
+        }
+    }
+    count
+}
+
+pub fn StudioNoticeSink.clear(mut sink: StudioNoticeSink) {
+    sink.entries.clear()
+    sink.last_emitted_ms.clear()
+}
+
+/// Deterministic repaint wakeup counter used by headless worker tests in
+/// place of the host shell's repaint signal.
+@derive(Copy, Eq, Show)
+pub struct StudioRepaintPulse {
+    pub count: u64
+}
+
+pub fn StudioRepaintPulse.new() -> StudioRepaintPulse {
+    StudioRepaintPulse { count: 0 }
+}
+
+pub fn StudioRepaintPulse.pulse(mut pulse: StudioRepaintPulse) -> u64 {
+    pulse.count += 1
+    pulse.count
+}

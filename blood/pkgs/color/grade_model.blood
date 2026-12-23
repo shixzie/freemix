@@ -1,0 +1,543 @@
+/// Bounded primary-grade model, validation, and builtin presets, ported from
+/// `fm-grade/src/model.rs` and `fm-grade/src/presets.rs`.
+namespace freemix.color
+
+pub const MAX_WHITE_BALANCE: i16 = 1000
+pub const MAX_EXPOSURE_MILLISTOPS: i16 = 4000
+pub const MAX_CONTRAST_AMOUNT: i16 = 1000
+pub const MAX_PIVOT_BP: u16 = 10_000
+pub const MAX_SATURATION_PERMILLE: u16 = 3000
+pub const MAX_WHEEL_RADIUS: i16 = 1000
+pub const MAX_WHEEL_MASTER: i16 = 1000
+pub const MAX_CURVE_COORDINATE: u16 = 10_000
+pub const MIN_CURVE_POINTS: u64 = 2
+pub const MAX_CURVE_POINTS: u64 = 16
+pub const MAX_HUE_CURVE_POINTS: u64 = 16
+pub const MAX_HUE_POSITION: u16 = 3599
+pub const MAX_LUMA_POSITION: u16 = 10_000
+pub const MAX_HUE_CURVE_VALUE: i16 = 1000
+pub const LUT_URI_PREFIX: str = "asset://luts/"
+pub const MAX_LUT_URI_BYTES: u64 = 1024
+pub const MAX_LUT_STRENGTH_PERMILLE: u16 = 1000
+
+/// White balance in per-mille units; zero is neutral.
+@derive(Copy, Eq, Show)
+pub struct WhiteBalance {
+    pub temperature: i16
+    pub tint: i16
+}
+
+pub fn WhiteBalance.neutral() -> WhiteBalance { WhiteBalance { temperature: 0, tint: 0 } }
+pub fn WhiteBalance.new(temperature: i16, tint: i16) -> WhiteBalance { WhiteBalance { temperature, tint } }
+pub fn WhiteBalance.is_neutral(wb: WhiteBalance) -> bool { wb.temperature == 0 && wb.tint == 0 }
+
+/// Linear contrast around a pivot.
+@derive(Copy, Eq, Show)
+pub struct Contrast {
+    pub amount: i16
+    pub pivot_bp: u16
+}
+
+pub fn Contrast.neutral() -> Contrast { Contrast { amount: 0, pivot_bp: 5000 } }
+pub fn Contrast.new(amount: i16, pivot_bp: u16) -> Contrast { Contrast { amount, pivot_bp } }
+pub fn Contrast.is_neutral(c: Contrast) -> bool { c.amount == 0 }
+
+/// One colour wheel: a `(Cb, Cr)` direction plus a master offset.
+@derive(Copy, Eq, Show)
+pub struct Wheel {
+    pub x: i16
+    pub y: i16
+    pub master: i16
+}
+
+pub fn Wheel.neutral() -> Wheel { Wheel { x: 0, y: 0, master: 0 } }
+pub fn Wheel.new(x: i16, y: i16, master: i16) -> Wheel { Wheel { x, y, master } }
+pub fn Wheel.is_neutral(w: Wheel) -> bool { w.x == 0 && w.y == 0 && w.master == 0 }
+
+/// The four primary wheel stages.
+@derive(Copy, Eq, Show)
+pub enum WheelKind {
+    Lift
+    Gamma
+    Gain
+    Offset
+}
+
+/// Lift, gamma, gain, and offset wheels.
+@derive(Copy, Eq, Show)
+pub struct Wheels {
+    pub lift: Wheel
+    pub gamma: Wheel
+    pub gain: Wheel
+    pub offset: Wheel
+}
+
+pub fn Wheels.neutral() -> Wheels {
+    Wheels {
+        lift: Wheel.neutral()
+        gamma: Wheel.neutral()
+        gain: Wheel.neutral()
+        offset: Wheel.neutral()
+    }
+}
+
+pub fn Wheels.is_neutral(w: Wheels) -> bool {
+    w.lift.is_neutral() && w.gamma.is_neutral() && w.gain.is_neutral() && w.offset.is_neutral()
+}
+
+pub fn Wheels.get(w: Wheels, kind: WheelKind) -> Wheel {
+    match kind {
+        WheelKind.Lift => w.lift
+        WheelKind.Gamma => w.gamma
+        WheelKind.Gain => w.gain
+        WheelKind.Offset => w.offset
+    }
+}
+
+/// An RGB-curve control point in basis points (`0..=10000`).
+@derive(Copy, Eq, Show)
+pub struct CurvePoint {
+    pub x: u16
+    pub y: u16
+}
+
+pub fn CurvePoint.new(x: u16, y: u16) -> CurvePoint {
+    CurvePoint { x, y }
+}
+
+/// A monotone-cubic transfer curve over `[0, 1]`.
+@derive(Eq)
+pub struct RgbCurve {
+    pub points: Vec<CurvePoint>
+}
+
+pub fn RgbCurve.identity() -> RgbCurve {
+    let pts: Vec<CurvePoint> = Vec.with_capacity(2)
+    pts.push(CurvePoint.new(0, 0))
+    pts.push(CurvePoint.new(MAX_CURVE_COORDINATE, MAX_CURVE_COORDINATE))
+    RgbCurve { points: pts }
+}
+
+pub fn RgbCurve.new(move points: Vec<CurvePoint>) -> RgbCurve {
+    RgbCurve { points }
+}
+
+pub fn RgbCurve.points_view(curve: RgbCurve) -> [CurvePoint] {
+    curve.points
+}
+
+pub fn RgbCurve.is_identity(curve: RgbCurve) -> bool {
+    let pts = curve.points.view_of()
+    if pts.len() != 2 { return false }
+    let p0 = CurvePoint.new(0, 0)
+    let p1 = CurvePoint.new(MAX_CURVE_COORDINATE, MAX_CURVE_COORDINATE)
+    pts[0] == p0 && pts[1] == p1
+}
+
+/// RGB curve channel selection.
+@derive(Copy, Eq, Show)
+pub enum CurveChannel {
+    Master
+    Red
+    Green
+    Blue
+}
+
+/// Master curve applied first, then per-channel curves.
+@derive(Eq)
+pub struct RgbCurves {
+    pub master: RgbCurve
+    pub red: RgbCurve
+    pub green: RgbCurve
+    pub blue: RgbCurve
+}
+
+pub fn RgbCurves.identity() -> RgbCurves {
+    RgbCurves {
+        master: RgbCurve.identity()
+        red: RgbCurve.identity()
+        green: RgbCurve.identity()
+        blue: RgbCurve.identity()
+    }
+}
+
+pub fn RgbCurves.is_identity(curves: RgbCurves) -> bool {
+    curves.master.is_identity()
+        && curves.red.is_identity()
+        && curves.green.is_identity()
+        && curves.blue.is_identity()
+}
+
+pub fn RgbCurves.get_points(curves: RgbCurves, channel: CurveChannel) -> [CurvePoint] {
+    match channel {
+        CurveChannel.Master => curves.master.points
+        CurveChannel.Red => curves.red.points
+        CurveChannel.Green => curves.green.points
+        CurveChannel.Blue => curves.blue.points
+    }
+}
+
+/// A hue- or luma-curve control point.
+@derive(Copy, Eq, Show)
+pub struct HuePoint {
+    pub position: u16
+    pub value: i16
+}
+
+pub fn HuePoint.new(position: u16, value: i16) -> HuePoint {
+    HuePoint { position, value }
+}
+
+/// `0..=16` hue- or luma-curve points; empty is identity.
+@derive(Eq)
+pub struct HueCurve {
+    pub points: Vec<HuePoint>
+}
+
+pub fn HueCurve.empty() -> HueCurve {
+    let pts: Vec<HuePoint> = []
+    HueCurve { points: pts }
+}
+
+pub fn HueCurve.new(move points: Vec<HuePoint>) -> HueCurve {
+    HueCurve { points }
+}
+
+pub fn HueCurve.points_view(curve: HueCurve) -> [HuePoint] {
+    curve.points
+}
+
+pub fn HueCurve.is_identity(curve: HueCurve) -> bool {
+    let pts = curve.points.view_of()
+    let i: u64 = 0
+    while i < pts.len() {
+        if pts[i].value != 0 { return false }
+        i += 1
+    }
+    true
+}
+
+/// Hue and luma curve kinds.
+@derive(Copy, Eq, Show)
+pub enum HueCurveKind {
+    HueVsHue
+    HueVsSaturation
+    LumaVsSaturation
+}
+
+pub fn HueCurveKind.max_position(kind: HueCurveKind) -> u16 {
+    match kind {
+        HueCurveKind.HueVsHue => MAX_HUE_POSITION
+        HueCurveKind.HueVsSaturation => MAX_HUE_POSITION
+        HueCurveKind.LumaVsSaturation => MAX_LUMA_POSITION
+    }
+}
+
+/// Complete hue/luma curve set.
+@derive(Eq)
+pub struct HueCurves {
+    pub hue_vs_hue: HueCurve
+    pub hue_vs_saturation: HueCurve
+    pub luma_vs_saturation: HueCurve
+}
+
+pub fn HueCurves.identity() -> HueCurves {
+    HueCurves {
+        hue_vs_hue: HueCurve.empty()
+        hue_vs_saturation: HueCurve.empty()
+        luma_vs_saturation: HueCurve.empty()
+    }
+}
+
+pub fn HueCurves.is_identity(curves: HueCurves) -> bool {
+    curves.hue_vs_hue.is_identity()
+        && curves.hue_vs_saturation.is_identity()
+        && curves.luma_vs_saturation.is_identity()
+}
+
+pub fn HueCurves.get_points(curves: HueCurves, kind: HueCurveKind) -> [HuePoint] {
+    match kind {
+        HueCurveKind.HueVsHue => curves.hue_vs_hue.points
+        HueCurveKind.HueVsSaturation => curves.hue_vs_saturation.points
+        HueCurveKind.LumaVsSaturation => curves.luma_vs_saturation.points
+    }
+}
+
+/// Reference to a `.cube` asset and its mix strength.
+@derive(Eq)
+pub struct GradeLut {
+    pub asset_uri: str
+    pub strength_permille: u16
+}
+
+pub fn GradeLut.new(asset_uri: str, strength_permille: u16) -> GradeLut {
+    GradeLut { asset_uri: asset_uri.clone(), strength_permille }
+}
+
+/// A complete, bounded primary grade.
+@derive(Eq)
+pub struct Grade {
+    pub enabled: bool
+    pub white_balance: WhiteBalance
+    pub exposure_millistops: i16
+    pub contrast: Contrast
+    pub saturation_permille: u16
+    pub wheels: Wheels
+    pub curves: RgbCurves
+    pub hue_curves: HueCurves
+    pub lut: Option<GradeLut>
+}
+
+pub fn Grade.identity() -> Grade {
+    Grade {
+        enabled: true
+        white_balance: WhiteBalance.neutral()
+        exposure_millistops: 0
+        contrast: Contrast.neutral()
+        saturation_permille: 1000
+        wheels: Wheels.neutral()
+        curves: RgbCurves.identity()
+        hue_curves: HueCurves.identity()
+        lut: Option.None
+    }
+}
+
+pub fn Grade.is_identity(grade: Grade) -> bool {
+    if !grade.enabled { return true }
+    if !grade.white_balance.is_neutral() { return false }
+    if grade.exposure_millistops != 0 { return false }
+    if !grade.contrast.is_neutral() { return false }
+    if grade.saturation_permille != 1000 { return false }
+    if !grade.wheels.is_neutral() { return false }
+    if !grade.curves.is_identity() { return false }
+    if !grade.hue_curves.is_identity() { return false }
+    if grade.lut is .Some(lut) {
+        if lut.strength_permille != 0 { return false }
+    }
+    true
+}
+
+/// A violated grade bound.
+@derive(Copy, Eq, Show)
+pub enum GradeError {
+    Temperature(i16)
+    Tint(i16)
+    Exposure(i16)
+    ContrastAmount(i16)
+    ContrastPivot(u16)
+    Saturation(u16)
+    WheelRadius { wheel: WheelKind, x: i16, y: i16 }
+    WheelMaster { wheel: WheelKind, master: i16 }
+    CurvePointCount { channel: CurveChannel, count: u64 }
+    CurveCoordinate { channel: CurveChannel, index: u64 }
+    CurveNotIncreasing { channel: CurveChannel, index: u64 }
+    CurveStart { channel: CurveChannel }
+    CurveEnd { channel: CurveChannel }
+    HueCurvePointCount { curve: HueCurveKind, count: u64 }
+    HueCurvePosition { curve: HueCurveKind, index: u64, position: u16 }
+    HueCurveValue { curve: HueCurveKind, index: u64, value: i16 }
+    HueCurveNotIncreasing { curve: HueCurveKind, index: u64 }
+    LutUriTooLong { bytes: u64 }
+    LutUriScheme
+    LutUriPath
+    LutStrength(u16)
+}
+
+@inline
+priv fn grade_in_symmetric(value: i16, bound: i16) -> bool {
+    value >= -bound && value <= bound
+}
+
+priv fn grade_validate_wheel(kind: WheelKind, wheel: Wheel) -> () fails { GradeError } {
+    let radius = MAX_WHEEL_RADIUS.to_i64()
+    let x = wheel.x.to_i64()
+    let y = wheel.y.to_i64()
+    if x * x + y * y > radius * radius {
+        fail GradeError.WheelRadius { wheel: kind, x: wheel.x, y: wheel.y }
+    }
+    if !grade_in_symmetric(wheel.master, MAX_WHEEL_MASTER) {
+        fail GradeError.WheelMaster { wheel: kind, master: wheel.master }
+    }
+}
+
+priv fn grade_validate_curve(channel: CurveChannel, points: [CurvePoint]) -> () fails { GradeError } {
+    let n = points.len()
+    if n < MIN_CURVE_POINTS || n > MAX_CURVE_POINTS {
+        fail GradeError.CurvePointCount { channel, count: n }
+    }
+    let i: u64 = 0
+    while i < n {
+        let p = points[i]
+        if p.x > MAX_CURVE_COORDINATE || p.y > MAX_CURVE_COORDINATE {
+            fail GradeError.CurveCoordinate { channel, index: i }
+        }
+        if i > 0 && p.x <= points[i - 1].x {
+            fail GradeError.CurveNotIncreasing { channel, index: i }
+        }
+        i += 1
+    }
+    if points[0].x != 0 { fail GradeError.CurveStart { channel } }
+    if points[n - 1].x != MAX_CURVE_COORDINATE { fail GradeError.CurveEnd { channel } }
+}
+
+priv fn grade_validate_hue_curve(kind: HueCurveKind, points: [HuePoint]) -> () fails { GradeError } {
+    let n = points.len()
+    if n > MAX_HUE_CURVE_POINTS {
+        fail GradeError.HueCurvePointCount { curve: kind, count: n }
+    }
+    let i: u64 = 0
+    let max_pos = kind.max_position()
+    while i < n {
+        let p = points[i]
+        if p.position > max_pos {
+            fail GradeError.HueCurvePosition { curve: kind, index: i, position: p.position }
+        }
+        if !grade_in_symmetric(p.value, MAX_HUE_CURVE_VALUE) {
+            fail GradeError.HueCurveValue { curve: kind, index: i, value: p.value }
+        }
+        if i > 0 && p.position <= points[i - 1].position {
+            fail GradeError.HueCurveNotIncreasing { curve: kind, index: i }
+        }
+        i += 1
+    }
+}
+
+priv fn grade_validate_lut_uri(uri: str) -> () fails { GradeError } {
+    if uri.len() > MAX_LUT_URI_BYTES { fail GradeError.LutUriTooLong { bytes: uri.len() } }
+    if !uri.starts_with(LUT_URI_PREFIX) { fail GradeError.LutUriScheme }
+    let path = uri[LUT_URI_PREFIX.len()..uri.len()].clone()
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") { fail GradeError.LutUriPath }
+    let raw: [u8] = path
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] < 0x20u8 || raw[i] == 0x7fu8 { fail GradeError.LutUriPath }
+        i += 1
+    }
+    let segs = path.split("/")
+    let s: u64 = 0
+    while s < segs.len() {
+        let segment = segs[s]
+        if segment.is_empty() || segment == "." || segment == ".." { fail GradeError.LutUriPath }
+        s += 1
+    }
+}
+
+/// Checks every documented grade bound.
+pub fn Grade.validate(grade: Grade) -> () fails { GradeError } {
+    let wb = grade.white_balance
+    if !grade_in_symmetric(wb.temperature, MAX_WHITE_BALANCE) {
+        fail GradeError.Temperature(wb.temperature)
+    }
+    if !grade_in_symmetric(wb.tint, MAX_WHITE_BALANCE) {
+        fail GradeError.Tint(wb.tint)
+    }
+    if !grade_in_symmetric(grade.exposure_millistops, MAX_EXPOSURE_MILLISTOPS) {
+        fail GradeError.Exposure(grade.exposure_millistops)
+    }
+    if !grade_in_symmetric(grade.contrast.amount, MAX_CONTRAST_AMOUNT) {
+        fail GradeError.ContrastAmount(grade.contrast.amount)
+    }
+    if grade.contrast.pivot_bp > MAX_PIVOT_BP {
+        fail GradeError.ContrastPivot(grade.contrast.pivot_bp)
+    }
+    if grade.saturation_permille > MAX_SATURATION_PERMILLE {
+        fail GradeError.Saturation(grade.saturation_permille)
+    }
+    grade_validate_wheel(WheelKind.Lift, grade.wheels.lift)?
+    grade_validate_wheel(WheelKind.Gamma, grade.wheels.gamma)?
+    grade_validate_wheel(WheelKind.Gain, grade.wheels.gain)?
+    grade_validate_wheel(WheelKind.Offset, grade.wheels.offset)?
+    grade_validate_curve(CurveChannel.Master, grade.curves.master.points)?
+    grade_validate_curve(CurveChannel.Red, grade.curves.red.points)?
+    grade_validate_curve(CurveChannel.Green, grade.curves.green.points)?
+    grade_validate_curve(CurveChannel.Blue, grade.curves.blue.points)?
+    grade_validate_hue_curve(HueCurveKind.HueVsHue, grade.hue_curves.hue_vs_hue.points)?
+    grade_validate_hue_curve(HueCurveKind.HueVsSaturation, grade.hue_curves.hue_vs_saturation.points)?
+    grade_validate_hue_curve(HueCurveKind.LumaVsSaturation, grade.hue_curves.luma_vs_saturation.points)?
+    if grade.lut is .Some(lut) {
+        grade_validate_lut_uri(lut.asset_uri)?
+        if lut.strength_permille > MAX_LUT_STRENGTH_PERMILLE {
+            fail GradeError.LutStrength(lut.strength_permille)
+        }
+    }
+}
+
+/// A built-in grade with a stable identifier.
+@derive(Eq)
+pub struct GradePreset {
+    pub id: str
+    pub name: str
+    pub grade: Grade
+}
+
+priv fn faded_curve() -> RgbCurve {
+    let pts: Vec<CurvePoint> = Vec.with_capacity(2)
+    pts.push(CurvePoint.new(0, 600))
+    pts.push(CurvePoint.new(10_000, 9400))
+    RgbCurve.new(move pts)
+}
+
+/// Built-in presets in display order.
+pub fn builtin_presets() -> Vec<GradePreset> {
+    let presets: Vec<GradePreset> = Vec.with_capacity(6)
+    presets.push(GradePreset { id: "neutral", name: "Neutral", grade: Grade.identity() })
+    let warm_base = Grade.identity()
+    let warm = Grade {
+        white_balance: WhiteBalance { temperature: 250, tint: -50 }
+        saturation_permille: 1050
+        ..warm_base
+    }
+    presets.push(GradePreset { id: "warm", name: "Warm", grade: warm })
+    let cool_base = Grade.identity()
+    let cool = Grade {
+        white_balance: WhiteBalance { temperature: -250, tint: 50 }
+        ..cool_base
+    }
+    presets.push(GradePreset { id: "cool", name: "Cool", grade: cool })
+    let punchy_base = Grade.identity()
+    let punchy = Grade {
+        contrast: Contrast { amount: 250, pivot_bp: 5000 }
+        saturation_permille: 1300
+        ..punchy_base
+    }
+    presets.push(GradePreset { id: "punchy", name: "Punchy", grade: punchy })
+    let faded_base = Grade.identity()
+    let faded = Grade {
+        contrast: Contrast { amount: -150, pivot_bp: 5000 }
+        saturation_permille: 750
+        wheels: Wheels {
+            lift: Wheel { x: 0, y: 0, master: 100 }
+            ..Wheels.neutral()
+        }
+        curves: RgbCurves {
+            master: faded_curve()
+            red: RgbCurve.identity()
+            green: RgbCurve.identity()
+            blue: RgbCurve.identity()
+        }
+        ..faded_base
+    }
+    presets.push(GradePreset { id: "faded", name: "Faded", grade: faded })
+    let bw_base = Grade.identity()
+    let bw = Grade {
+        contrast: Contrast { amount: 100, pivot_bp: 5000 }
+        saturation_permille: 0
+        ..bw_base
+    }
+    presets.push(GradePreset { id: "bw", name: "B&W", grade: bw })
+    presets
+}
+
+/// Looks up a built-in preset by stable identifier.
+pub fn builtin_preset(id: str) -> Option<GradePreset> {
+    let presets = builtin_presets()
+    let i: u64 = 0
+    while i < presets.len() {
+        let p = presets[i]
+        if p.id == id {
+            return Option.Some(GradePreset { id: p.id.clone(), name: p.name.clone(), grade: p.grade.clone() })
+        }
+        i += 1
+    }
+    Option.None
+}

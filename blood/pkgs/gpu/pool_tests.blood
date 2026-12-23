@@ -1,0 +1,319 @@
+namespace freemix.gpu
+
+priv fn pool_test_profile() -> GpuDeviceProfile {
+    let backend = GpuSimulatedBackend.deterministic()
+    backend.default_profile()
+}
+
+priv fn pool_acquire_buffer_ok(
+    mut pool: GpuResourcePool,
+    desc: GpuBufferDescriptor,
+    completed_fence: u64,
+) -> GpuPooledLease {
+    let outcome = pool.acquire_buffer(desc, completed_fence)
+    match outcome {
+        .Acquired { resource, .. } => resource,
+        .Denied { .. } => {
+            assert false
+            GpuPooledLease {
+                lease_id: 0u64,
+                resource_id: 0u64,
+                generation: 0u64,
+                kind: .Buffer,
+                byte_size: 0u64,
+                size_class: 0u64,
+                descriptor: .Buffer(GpuBufferDescriptor.new(4u64, GPU_BUF_USAGE_COPY_SOURCE)),
+            }
+        },
+    }
+}
+
+test "pool constructor validates budget and generation" {
+    let profile = pool_test_profile()
+    let zero_res = try {
+        let _ = GpuResourcePool.new(profile, GpuPoolBudget.new(0u64, 1024u64))?
+        false
+    } catch { GpuPoolError.InvalidBudget => true, _ => false }
+    assert zero_res
+    let zero_bytes = try {
+        let _ = GpuResourcePool.new(profile, GpuPoolBudget.new(2u64, 0u64))?
+        false
+    } catch { GpuPoolError.InvalidBudget => true, _ => false }
+    assert zero_bytes
+    let pooled_over = try {
+        let _ = GpuResourcePool.new(profile, GpuPoolBudget.with_pooled_cap(2u64, 1024u64, 2048u64))?
+        false
+    } catch { GpuPoolError.InvalidBudget => true, _ => false }
+    assert pooled_over
+    let bad_gen = try {
+        let _ = GpuResourcePool.with_generation(profile, GpuPoolBudget.new(2u64, 1024u64), 0u64)?
+        false
+    } catch { GpuPoolError.InvalidGeneration => true, _ => false }
+    assert bad_gen
+
+    let pool = GpuResourcePool.new(profile, GpuPoolBudget.new(2u64, 1024u64))?
+    assert pool.generation() == 1u64
+    assert pool.resource_count() == 0u64
+    assert pool.verify_accounting()
+}
+
+test "pool reuses exact descriptors only after retirement fence completes" {
+    let profile = pool_test_profile()
+    let budget = GpuPoolBudget.with_pooled_cap(4u64, 65_536u64, 32_768u64)
+    let pool = GpuResourcePool.new(profile, budget)?
+    let desc = GpuBufferDescriptor.new(1024u64, GPU_BUF_USAGE_COPY_DESTINATION)
+
+    let first = pool.acquire_buffer(desc.clone(), 0u64)
+    let lease1 = match first {
+        .Acquired { resource, reused } => {
+            assert !reused
+            assert resource.resource_id == 1u64
+            assert resource.generation == 1u64
+            assert resource.size_class == 1024u64
+            resource
+        },
+        .Denied { .. } => { assert false; return },
+    }
+    assert pool.live_bytes() == 1024u64
+    assert pool.pooled_bytes() == 0u64
+    assert pool.leased_count() == 1u64
+    assert pool.verify_accounting()
+
+    let released = pool.release(lease1, 10u64, 10u64)
+    match released {
+        .Released { resource_id, pooled_bytes } => {
+            assert resource_id == 1u64
+            assert pooled_bytes == 1024u64
+        },
+        .Rejected { .. } => assert false,
+    }
+    assert pool.live_bytes() == 0u64
+    assert pool.pooled_bytes() == 1024u64
+    assert pool.available_count() == 1u64
+    assert pool.verify_accounting()
+
+    // Fence 5 has not completed retirement fence 10: no reuse.
+    let early = pool.acquire_buffer(desc.clone(), 5u64)
+    let lease2 = match early {
+        .Acquired { resource, reused } => {
+            assert !reused
+            assert resource.resource_id == 2u64
+            resource
+        },
+        .Denied { .. } => { assert false; return },
+    }
+    assert pool.resource_count() == 2u64
+    assert pool.verify_accounting()
+    let _ = pool.release(lease2, 20u64, 20u64)
+
+    // Fence 10 completes lease1's retirement: reuse the lowest available id.
+    let later = pool.acquire_buffer(desc.clone(), 10u64)
+    match later {
+        .Acquired { resource, reused } => {
+            assert reused
+            assert resource.resource_id == 1u64
+            assert resource.byte_size == 1024u64
+        },
+        .Denied { .. } => assert false,
+    }
+    assert pool.telemetry().reuses == 1u64
+    assert pool.verify_accounting()
+}
+
+test "pool rejects double return, foreign leases and stale generations" {
+    let profile = pool_test_profile()
+    let budget = GpuPoolBudget.new(4u64, 65_536u64)
+    let pool = GpuResourcePool.new(profile.clone(), budget)?
+    let desc = GpuBufferDescriptor.new(256u64, GPU_BUF_USAGE_COPY_DESTINATION)
+    let lease = pool_acquire_buffer_ok(mut pool, desc, 0u64)
+    match pool.release(lease, 1u64, 1u64) {
+        .Released { .. } => (),
+        .Rejected { .. } => assert false,
+    }
+    // Double return of the same lease is rejected.
+    match pool.release(lease, 2u64, 2u64) {
+        .Released { .. } => assert false,
+        .Rejected { reason } => match reason {
+            .UnknownLease { .. } => (),
+            _ => assert false,
+        },
+    }
+
+    // A lease from a truncated/reconfigured pool generation is stale.
+    let lease2 = pool_acquire_buffer_ok(mut pool, desc.clone(), 0u64)
+    pool.reset_generation(2u64)?
+    assert pool.generation() == 2u64
+    assert pool.live_bytes() == 0u64
+    assert pool.pooled_bytes() == 0u64
+    assert pool.resource_count() == 0u64
+    assert pool.verify_accounting()
+    match pool.release(lease2, 3u64, 3u64) {
+        .Released { .. } => assert false,
+        .Rejected { reason } => match reason {
+            .StaleGeneration { expected, actual } => {
+                assert expected == 2u64
+                assert actual == 1u64
+            },
+            _ => assert false,
+        },
+    }
+
+    // Reset generation must strictly increase.
+    let same_gen = try {
+        let _ = pool.reset_generation(2u64)?
+        false
+    } catch { GpuPoolError.InvalidGeneration => true, _ => false }
+    assert same_gen
+    let zero_gen = try {
+        let _ = pool.reset_generation(0u64)?
+        false
+    } catch { GpuPoolError.InvalidGeneration => true, _ => false }
+    assert zero_gen
+
+    // A lease from another pool is foreign.
+    let other = GpuResourcePool.new(profile, budget)?
+    let foreign = pool_acquire_buffer_ok(mut other, desc.clone(), 0u64)
+    // Pool generation is 2, foreign lease generation 1 -> stale first; check via same-gen pool.
+    let other2 = GpuResourcePool.with_generation(pool_test_profile(), budget, 2u64)?
+    let foreign_same_gen = pool_acquire_buffer_ok(mut other2, desc, 0u64)
+    match pool.release(foreign_same_gen, 4u64, 4u64) {
+        .Released { .. } => assert false,
+        .Rejected { reason } => match reason {
+            .UnknownLease { .. } => (),
+            _ => assert false,
+        },
+    }
+    match pool.release(foreign, 4u64, 4u64) {
+        .Released { .. } => assert false,
+        .Rejected { reason } => match reason {
+            .StaleGeneration { .. } => (),
+            _ => assert false,
+        },
+    }
+}
+
+test "pool LRU idle eviction keeps pooled bytes within cache budget" {
+    let profile = pool_test_profile()
+    let budget = GpuPoolBudget.with_pooled_cap(8u64, 65_536u64, 2_048u64)
+    let pool = GpuResourcePool.new(profile, budget)?
+    let d1 = GpuBufferDescriptor.new(1_024u64, GPU_BUF_USAGE_COPY_DESTINATION)
+    let d2 = GpuBufferDescriptor.new(2_048u64, GPU_BUF_USAGE_COPY_SOURCE)
+    let d3 = GpuBufferDescriptor.new(1_024u64, GPU_BUF_USAGE_UNIFORM)
+    let l1 = pool_acquire_buffer_ok(mut pool, d1, 0u64)
+    let l2 = pool_acquire_buffer_ok(mut pool, d2, 0u64)
+    let l3 = pool_acquire_buffer_ok(mut pool, d3, 0u64)
+    assert pool.live_bytes() == 4_096u64
+    assert pool.pooled_bytes() == 0u64
+    match pool.release(l1, 1u64, 1u64) {
+        .Released { pooled_bytes, .. } => assert pooled_bytes == 1_024u64,
+        .Rejected { .. } => assert false,
+    }
+    // Releasing l2 (2048) exceeds the 2048 pooled cache budget: evict oldest l1.
+    match pool.release(l2, 2u64, 2u64) {
+        .Released { pooled_bytes, .. } => assert pooled_bytes == 2_048u64,
+        .Rejected { .. } => assert false,
+    }
+    assert pool.entry(l1.resource_id) == .None
+    assert pool.entry(l2.resource_id) is .Some(_)
+    // Releasing l3 (1024) exceeds budget: evict next oldest l2.
+    match pool.release(l3, 3u64, 3u64) {
+        .Released { pooled_bytes, .. } => assert pooled_bytes == 1_024u64,
+        .Rejected { .. } => assert false,
+    }
+    assert pool.pooled_bytes() <= 2_048u64
+    assert pool.entry(l2.resource_id) == .None
+    assert pool.entry(l3.resource_id) is .Some(_)
+    assert pool.telemetry().evictions == 2u64
+    assert pool.verify_accounting()
+
+    // Raising the retirement fence lets pending idle entries be trimmed.
+    let dropped = pool.trim(3u64)
+    assert dropped == 1u64
+    assert pool.pooled_bytes() == 0u64
+    assert pool.resource_count() == 0u64
+    assert pool.verify_accounting()
+}
+
+test "pool enforces total byte and resource budgets" {
+    let profile = pool_test_profile()
+    let budget = GpuPoolBudget.with_pooled_cap(2u64, 2_048u64, 2_048u64)
+    let pool = GpuResourcePool.new(profile, budget)?
+    let d1 = GpuBufferDescriptor.new(1_024u64, GPU_BUF_USAGE_COPY_DESTINATION)
+    let d2 = GpuBufferDescriptor.new(1_024u64, GPU_BUF_USAGE_COPY_SOURCE)
+    let l1 = pool_acquire_buffer_ok(mut pool, d1, 0u64)
+    let l2 = pool_acquire_buffer_ok(mut pool, d2, 0u64)
+    assert pool.allocated_bytes() == 2_048u64
+    let denied = pool.acquire_buffer(GpuBufferDescriptor.new(512u64, GPU_BUF_USAGE_UNIFORM), 0u64)
+    match denied {
+        .Acquired { .. } => assert false,
+        .Denied { reason } => match reason {
+            .BudgetExceeded { requested_bytes, available_bytes } => {
+                assert requested_bytes == 512u64
+                assert available_bytes == 0u64
+            },
+            _ => assert false,
+        },
+    }
+    assert pool.telemetry().denied_acquisitions == 1u64
+
+    // Releasing and then acquiring a different descriptor evicts the completed idle resource.
+    match pool.release(l1, 1u64, 1u64) {
+        .Released { .. } => (),
+        .Rejected { .. } => assert false,
+    }
+    let replacement = pool.acquire_buffer(GpuBufferDescriptor.new(512u64, GPU_BUF_USAGE_UNIFORM), 1u64)
+    match replacement {
+        .Acquired { resource, reused } => {
+            assert !reused
+            assert resource.byte_size == 512u64
+        },
+        .Denied { .. } => assert false,
+    }
+    assert pool.allocated_bytes() == 1_536u64
+    assert pool.live_bytes() == 1_536u64
+    assert pool.pooled_bytes() == 0u64
+    assert pool.verify_accounting()
+    let _ = l2
+}
+
+test "pool pools textures and invalid descriptors are denied without mutation" {
+    let profile = pool_test_profile()
+    let budget = GpuPoolBudget.new(4u64, 65_536u64)
+    let pool = GpuResourcePool.new(profile, budget)?
+    let usage = GPU_TEX_USAGE_COPY_DESTINATION.with(GPU_TEX_USAGE_SAMPLED)
+    let desc = GpuTextureDescriptor.two_dimensional(16u32, 16u32, .Rgba8Unorm, usage)
+    let outcome = pool.acquire_texture(desc.clone(), 0u64)
+    let lease = match outcome {
+        .Acquired { resource, reused } => {
+            assert !reused
+            assert resource.kind is .Texture
+            assert resource.byte_size == 1024u64
+            assert resource.size_class == 1024u64
+            resource
+        },
+        .Denied { .. } => { assert false; return },
+    }
+    match pool.release(lease, 0u64, 0u64) {
+        .Released { .. } => (),
+        .Rejected { .. } => assert false,
+    }
+    let again = pool.acquire_texture(desc.clone(), 0u64)
+    match again {
+        .Acquired { reused, .. } => assert reused,
+        .Denied { .. } => assert false,
+    }
+
+    let bad_desc = GpuTextureDescriptor.two_dimensional(0u32, 4u32, .Rgba8Unorm, usage)
+    let denied = pool.acquire_texture(bad_desc, 0u64)
+    match denied {
+        .Acquired { .. } => assert false,
+        .Denied { reason } => match reason {
+            .InvalidDescriptor { error } => match error {
+                .ZeroExtent => (),
+                _ => assert false,
+            },
+            _ => assert false,
+        },
+    }
+    assert pool.verify_accounting()
+}

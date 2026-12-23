@@ -1,0 +1,604 @@
+namespace freemix.audio
+
+priv fn dzeros(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0.0) }
+    v
+}
+
+priv fn dclose(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn sine_vec(n: u64, freq: f32, sr: f32, amp: f32) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    let w = 2.0 * std.f32.PI * freq / sr
+    for i in 0..n {
+        v.push(std.f32.sin(w * i.to_f32()) * amp)
+    }
+    v
+}
+
+priv fn sync_cfg() -> SourceSyncConfig {
+    SourceSyncConfig {
+        input_rate_hz: 48_000,
+        output_rate_hz: 48_000,
+        target_fill_frames: 64,
+        min_fill_frames: 32,
+        max_fill_frames: 256,
+        capacity_frames: 512,
+        drift_limit_ppm: 5_000,
+        drift_slew_ppm: 100,
+        declick_frames: 8,
+        max_gap_fill_frames: 16,
+        max_overlap_trim_frames: 16,
+    }
+}
+
+priv fn host_cfg(frames: u64, deadline: u64) -> HostChainConfig {
+    HostChainConfig {
+        sample_rate_hz: 48_000,
+        channels: 1,
+        block_frames: frames,
+        deadline_micros: deadline,
+        misses_before_bypass: 1,
+        bypass_ramp_frames: 4,
+    }
+}
+
+test "gain smoother configuration validation and settled start" {
+    let s = GainSmoother.new(gain_smoother_default_config(), -6_000)?
+    assert GainSmoother.is_settled(s)
+    assert dclose(GainSmoother.current(s), db_to_linear(-6_000), 0.000_01)
+    let bad_step = try {
+        let _ = GainSmoother.new(GainSmootherConfig { max_step_millionths: 0, min_ramp_samples: 8, max_ramp_samples: 64, taper: .Linear }, 0)?
+        false
+    } catch { GainSmootherError.InvalidMaxStep { .. } => true, _ => false }
+    assert bad_step
+    let bad_bounds = try {
+        let _ = GainSmoother.new(GainSmootherConfig { max_step_millionths: 1_000, min_ramp_samples: 0, max_ramp_samples: 64, taper: .Linear }, 0)?
+        false
+    } catch { GainSmootherError.InvalidRampBounds { .. } => true, _ => false }
+    assert bad_bounds
+}
+
+test "verify.property: gain smoother ramp is monotonic and slew-bounded" {
+    verify.property(.{ seed: 31, trials: 24 }) { mut t =>
+        let start = t.int_span(-96_000, 12_000)
+        let target = t.int_span(-96_000, 12_000)
+        let cfg = GainSmootherConfig {
+            max_step_millionths: 5_000,
+            min_ramp_samples: 8,
+            max_ramp_samples: 64,
+            taper: .Linear,
+        }
+        try {
+            let s = GainSmoother.new(cfg, start)?
+            let len = GainSmoother.set_target(mut s, target)
+            let bound = GainSmoother.max_step_bound(s)
+            let prev = GainSmoother.current(s)
+            let ok = true
+            let steps = if len > 64 { 64 } else { len }
+            for _ in 0..(steps + 1) {
+                let g = GainSmoother.next_gain(mut s)
+                let d = g - prev
+                if std.f32.abs(d) > bound + 0.000_2 { ok = false }
+                let rising = target >= start
+                if rising && d < -0.000_002 { ok = false }
+                if !rising && d > 0.000_002 { ok = false }
+                prev = g
+            }
+            ok && GainSmoother.is_settled(s)
+                && std.f32.abs(GainSmoother.current(s) - db_to_linear(target)) <= 0.000_2
+        } catch { _ => false }
+    }
+}
+
+test "verify.property: decibel taper monotonic and bounded slew" {
+    verify.property(.{ seed: 44, trials: 16 }) { mut t =>
+        let start = t.int_span(-60_000, 0)
+        let target = t.int_span(0, 12_000)
+        let cfg = GainSmootherConfig {
+            max_step_millionths: 2_000,
+            min_ramp_samples: 8,
+            max_ramp_samples: 64,
+            taper: .Decibel,
+        }
+        try {
+            let s = GainSmoother.new(cfg, start)?
+            let len = GainSmoother.set_target(mut s, target)
+            let bound = GainSmoother.max_step_bound(s)
+            let prev = GainSmoother.current(s)
+            let ok = true
+            let steps = if len > 64 { 64 } else { len }
+            for _ in 0..(steps + 1) {
+                let g = GainSmoother.next_gain(mut s)
+                if std.f32.abs(g - prev) > bound + 0.000_5 { ok = false }
+                if g < prev - 0.000_002 { ok = false }
+                prev = g
+            }
+            ok && GainSmoother.is_settled(s)
+        } catch { _ => false }
+    }
+}
+
+test "gain smoother retarget continuity, telemetry, skip and apply" {
+    let cfg = GainSmootherConfig {
+        max_step_millionths: 2_000,
+        min_ramp_samples: 8,
+        max_ramp_samples: 128,
+        taper: .Linear,
+    }
+    let s = GainSmoother.new(cfg, 0)?
+    let len = GainSmoother.set_target(mut s, -6_000)
+    assert len >= 8 && len <= 128
+    assert GainSmoother.remaining(s) == len
+    let c0 = GainSmoother.current(s)
+    let _ = GainSmoother.next_gain(mut s)
+    let c1 = GainSmoother.current(s)
+    assert c1 < c0
+    let len2 = GainSmoother.set_target(mut s, 6_000)
+    // Retarget starts from where the ramp currently is, not from the old start.
+    let after_retarget = GainSmoother.next_gain(mut s)
+    assert std.f32.abs(after_retarget - c1) <= GainSmoother.max_step_bound(s) + 0.000_1
+    assert len2 > 0
+    let t = GainSmoother.telemetry(s)
+    assert t.retargets == 2
+    // Re-sending the same target does not restart the ramp.
+    let rem = GainSmoother.remaining(s)
+    let same_len = GainSmoother.set_target(mut s, 6_000)
+    assert same_len == rem
+    assert GainSmoother.telemetry(s).retargets == 2
+    GainSmoother.jump_to(mut s, 0)
+    assert GainSmoother.telemetry(s).jumps == 1
+    assert dclose(GainSmoother.current(s), 1.0, 0.000_001)
+    // skip lands where next_gain would have landed.
+    let a = GainSmoother.new(cfg, 0)?
+    let b = GainSmoother.new(cfg, 0)?
+    let _ = GainSmoother.set_target(mut a, -6_000)
+    let _ = GainSmoother.set_target(mut b, -6_000)
+    GainSmoother.skip(mut a, 10)
+    for _ in 0..10 { let _ = GainSmoother.next_gain(mut b) }
+    assert dclose(GainSmoother.current(a), GainSmoother.current(b), 0.000_001)
+    // fill and apply
+    let gains = dzeros(16)
+    GainSmoother.fill(mut a, mut gains)?
+    let ones = dzeros(16)
+    for i in 0..16 { ones[i] = 1.0 }
+    GainSmoother.apply_mono(mut b, mut ones)?
+    assert dclose(ones[15], gains[15], 0.000_001)
+    let stereo: Vec<f32> = [1.0f32, 1.0, 1.0, 1.0].to_vec()
+    let sc = GainSmoother.new(cfg, -6_000)?
+    GainSmoother.apply_stereo(mut sc, mut stereo)?
+    assert dclose(stereo[0], db_to_linear(-6_000), 0.000_1)
+    let big = dzeros(MAX_BLOCK_FRAMES + 1)
+    let too_many = try {
+        GainSmoother.fill(mut sc, mut big)?
+        false
+    } catch { GainSmootherError.SampleCountOutOfRange { .. } => true, _ => false }
+    assert too_many
+}
+
+test "ring version wrote, merge, wrap and mirror" {
+    let v0 = RingVersion.fresh(1)
+    let v1 = RingVersion.wrote(v0, 0, 4, 8, v0.current + 1)
+    assert v1.len == 4 && v1.start == 0 && !v1.all && v1.base == v0.current
+    let v2 = RingVersion.wrote(v1, 4, 8, 8, v1.current + 1)
+    assert v2.len == 8 && v2.all && v2.base == v1.current
+    let w0 = RingVersion.fresh(2)
+    let w1 = RingVersion.wrote(w0, 6, 2, 8, w0.current + 1)
+    assert w1.start == 6 && w1.len == 2 && !w1.all
+    let w2 = RingVersion.wrote(w1, 0, 2, 8, w1.current + 1)
+    assert w2.start == 0 && w2.len == 2 && !w2.all
+    let w3 = RingVersion.wrote(w2, 7, 1, 8, w2.current + 1)
+    assert w3.start == 7 && w3.len == 1 && !w3.all
+    let w4 = RingVersion.rewrote(w0, w0.current + 1)
+    assert w4.all
+    // mirror_ring copy behavior
+    let src: Vec<f32> = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0].to_vec()
+    let dst = dzeros(8)
+    let (ver, copied) = mirror_ring(mut dst, RingVersion.fresh(5), src, RingVersion.fresh(6), 8)
+    assert copied == 8
+    for i in 0..8 { assert dst[i] == src[i] }
+    let (_, copied_again) = mirror_ring(mut dst, ver, src, RingVersion.fresh(6), 8)
+    assert copied_again == 0
+}
+
+test "audio ring push drain wrap snapshot and versioned mirror" {
+    let r = AudioRing.new(2, 8, 1)?
+    assert AudioRing.capacity_frames(r) == 8
+    let frame1: Vec<f32> = [1.0f32, 2.0, 3.0, 4.0].to_vec()
+    assert AudioRing.push_frames(mut r, frame1) == 2
+    assert AudioRing.len_frames(r) == 2
+    assert AudioRing.sample_at(r, 0, 0) == 1.0
+    assert AudioRing.sample_at(r, 1, 1) == 4.0
+    let out = dzeros(4)
+    assert AudioRing.drain_into(mut r, mut out) == 2
+    assert out[0] == 1.0 && out[3] == 4.0
+    assert AudioRing.len_frames(r) == 0
+    // Overwrite wraps and drops the oldest frame.
+    let many = dzeros(10 * 2)
+    for i in 0..10 {
+        many[i * 2] = i.to_f32()
+        many[i * 2 + 1] = i.to_f32() + 0.5
+    }
+    let _ = AudioRing.push_overwrite(mut r, many)
+    assert AudioRing.len_frames(r) == 8
+    assert AudioRing.sample_at(r, 0, 0) == 2.0
+    assert AudioRing.sample_at(r, 7, 0) == 9.0
+    let tail = dzeros(4)
+    assert AudioRing.snapshot_tail(r, 2, mut tail) == 2
+    assert tail[0] == 8.0 && tail[2] == 9.0
+    // Silence push and discard.
+    assert AudioRing.discard_frames(mut r, 4) == 4
+    assert AudioRing.push_silence(mut r, 3) == 3
+    assert AudioRing.sample_at(r, 0, 0) == 6.0
+    assert AudioRing.sample_at(r, 1, 0) == 7.0
+    assert AudioRing.sample_at(r, 4, 0) == 0.0
+    AudioRing.clear(mut r)
+    assert AudioRing.len_frames(r) == 0
+
+    // Versioned mirror: identity copy, then incremental copy of only the run.
+    let src = AudioRing.new(2, 8, 10)?
+    let dst = AudioRing.new(2, 8, 20)?
+    let a: Vec<f32> = [1.0f32, 2.0, 3.0, 4.0].to_vec()
+    let _ = AudioRing.push_frames(mut src, a)
+    let first_copied = AudioRing.mirror_from(mut dst, src)
+    assert first_copied == 16
+    assert AudioRing.len_frames(dst) == 2
+    assert AudioRing.sample_at(dst, 0, 0) == 1.0
+    let again = AudioRing.mirror_from(mut dst, src)
+    assert again == 0
+    let b: Vec<f32> = [5.0f32, 6.0, 7.0, 8.0].to_vec()
+    let _ = AudioRing.push_frames(mut src, b)
+    let incremental = AudioRing.mirror_from(mut dst, src)
+    assert incremental == 4
+    assert AudioRing.sample_at(dst, 3, 1) == 8.0
+}
+
+test "sample delay delays impulse and zero delay copies" {
+    let d = SampleDelay.new(2, 3)?
+    let input = dzeros(6 * 2)
+    input[0] = 1.0
+    input[1] = -1.0
+    let out = dzeros(6 * 2)
+    SampleDelay.process(mut d, input, mut out)?
+    assert out[0] == 0.0
+    assert out[2 * 3] == 1.0
+    assert out[2 * 3 + 1] == -1.0
+    assert out[2 * 2] == 0.0
+    let z = SampleDelay.new(2, 0)?
+    let inp2: Vec<f32> = [0.5f32, 0.25, -0.5, 0.75].to_vec()
+    let out2 = dzeros(4)
+    SampleDelay.process(mut z, inp2, mut out2)?
+    for i in 0..4 { assert out2[i] == inp2[i] }
+    let bad = try { let _ = SampleDelay.new(2, MAX_SAMPLE_DELAY_FRAMES + 1)?; false } catch { AudioMixError.BlockFramesOutOfRange { .. } => true, _ => false }
+    assert bad
+    let mismatch = try {
+        let d2 = SampleDelay.new(2, 2)?
+        let a = dzeros(2)
+        let b = dzeros(4)
+        SampleDelay.process(mut d2, a, mut b)?
+        false
+    } catch { AudioMixError.OutputLengthMismatch { .. } => true, _ => false }
+    assert mismatch
+}
+
+test "resampled channel and stereo resampler use audio MonoResampler" {
+    let r = RationalRate.new(48_000, 44_100)?
+    assert r.num == 160 && r.den == 147
+    assert resampled_frames(48_000, 48_000, 44_100) == 44_100
+    let ch = ResampledChannel.new(48_000, 44_100)?
+    assert ResampledChannel.input_rate(ch) == 48_000
+    assert ResampledChannel.output_rate(ch) == 44_100
+    let input = sine_vec(128, 1_000.0, 48_000.0, 0.5)
+    let out = dzeros(256)
+    let counts = ResampledChannel.process(mut ch, input, mut out)
+    assert counts.written > 0
+    assert ResampledChannel.latency_samples(ch) >= 0
+    ResampledChannel.reset(mut ch)
+    let bad_rate = try { let _ = ResampledChannel.new(1_000, 48_000)?; false } catch { AudioMixError.InvalidSampleRate { .. } => true, _ => false }
+    assert bad_rate
+    let sr = StereoResampler.new(48_000, 48_000)?
+    let inter: Vec<f32> = Vec.with_capacity(128 * 2)
+    for _ in 0..128 {
+        inter.push(0.75)
+        inter.push(-0.75)
+    }
+    let sout = dzeros(256 * 2)
+    let (consumed, written) = StereoResampler.process(mut sr, inter, mut sout)?
+    assert consumed == 128
+    assert written > 0
+    let mut_i: u64 = 0
+    while mut_i < written {
+        assert dclose(sout[mut_i * 2], -sout[mut_i * 2 + 1], 0.000_01)
+        mut_i += 1
+    }
+}
+
+test "source sync primes pulls, underruns, trims overruns and bounds drift" {
+    let cfg = sync_cfg()
+    let s = SourceSyncState.new(cfg, 1)?
+    let ramp: Vec<f32> = Vec.with_capacity(400)
+    for i in 0..400 { ramp.push((i % 100).to_f32() / 100.0) }
+    let first: Vec<f32> = ramp[0..64].to_vec()
+    let r1 = SourceSyncState.push_block(mut s, first)
+    assert r1.pushed_frames == 64 && r1.fill_frames == 64
+    let out = dzeros(32)
+    let p1 = SourceSyncState.pull_block(mut s, mut out)
+    assert !p1.underrun && p1.rendered_frames == 32
+    assert p1.fade_frames_applied == 8
+    assert SourceSyncState.fill_frames(s) < 64
+    // Underrun when starved.
+    let starve = dzeros(128)
+    let p2 = SourceSyncState.pull_block(mut s, mut starve)
+    assert p2.underrun
+    assert p2.rendered_frames == 0
+    assert SourceSyncState.telemetry(s).underruns == 1
+    // Re-prime: pushing to target fill allows playback with a declick fade.
+    let more: Vec<f32> = ramp[0..128].to_vec()
+    let _ = SourceSyncState.push_block(mut s, more)
+    let out3 = dzeros(16)
+    let p3 = SourceSyncState.pull_block(mut s, mut out3)
+    assert p3.rendered_frames == 16
+    assert p3.fade_frames_applied == 8
+    // Overrun is trimmed to the bounded window target.
+    let huge: Vec<f32> = ramp[0..399].to_vec()
+    let push_rep = SourceSyncState.push_block(mut s, huge)
+    assert push_rep.fill_frames <= cfg.max_fill_frames
+    assert push_rep.trimmed_frames > 0
+    assert SourceSyncState.telemetry(s).overruns >= 1
+    // Fill above target drives positive correction, bounded by slew and limit.
+    let fill_now = SourceSyncState.fill_frames(s)
+    if fill_now < cfg.target_fill_frames {
+        let topup = dzeros(cfg.target_fill_frames - fill_now + 40)
+        let _ = SourceSyncState.push_block(mut s, topup)
+    }
+    let one = dzeros(1)
+    let p4 = SourceSyncState.pull_block(mut s, mut one)
+    assert p4.correction_ppm > 0
+    assert p4.correction_ppm <= cfg.drift_slew_ppm
+    assert p4.correction_ppm <= cfg.drift_limit_ppm
+    assert p4.within_window
+    assert SourceSyncState.within_window(s)
+}
+
+test "source sync stamped gap conceal, overlap trim, and resync" {
+    let cfg = sync_cfg()
+    let s = SourceSyncState.new(cfg, 2)?
+    let block: Vec<f32> = dzeros(16)
+    let r0 = SourceSyncState.push_stamped(mut s, block.clone(), 0)
+    assert r0.pushed_frames == 16 && !r0.spliced
+    // Forward gap of 8 frames <= max_gap_fill 16 is concealed with silence.
+    let r1 = SourceSyncState.push_stamped(mut s, block.clone(), 24)
+    assert r1.concealed_frames == 8
+    assert r1.pushed_frames == 16
+    assert r1.fill_frames == 40
+    // Backward overlap of 4 frames is trimmed from the head.
+    let r2 = SourceSyncState.push_stamped(mut s, block.clone(), 36)
+    assert r2.trimmed_frames == 4
+    assert r2.pushed_frames == 12
+    assert r2.fill_frames == 52
+    // Large forward jump splices (flush + resync).
+    let r3 = SourceSyncState.push_stamped(mut s, block.clone(), 1_000)
+    assert r3.spliced
+    assert r3.fill_frames == 16
+    assert SourceSyncState.telemetry(s).resyncs == 1
+    assert SourceSyncState.telemetry(s).concealed_frames == 8
+    assert SourceSyncState.telemetry(s).trimmed_frames == 4
+}
+
+test "strip chain limiter clamps ceiling and reports gain reduction" {
+    let cfg = strip_chain_default_config()
+    cfg.limiter.enabled = true
+    cfg.limiter.ceiling_db_milli = -6_000
+    cfg.limiter.release_us = 1_000
+    let chain = StripDspChain.new(cfg, 48_000)?
+    let samples = dzeros(64)
+    for i in 0..64 { samples[i] = 2.0 }
+    let reading = StripDspChain.process_mono(mut chain, mut samples)
+    let ceiling = db_to_linear(-6_000)
+    let peak: f32 = 0.0
+    for i in 0..64 {
+        let a = std.f32.abs(samples[i])
+        if a > peak { peak = a }
+    }
+    assert peak <= ceiling + 0.001
+    assert reading.limiter_db_milli > 0
+    assert !reading.bypass_active
+}
+
+test "strip chain high-pass removes DC and EQ boosts band" {
+    let hp_cfg = strip_chain_default_config()
+    hp_cfg.high_pass_enabled = true
+    hp_cfg.high_pass_hz = 120
+    let hp = StripDspChain.new(hp_cfg, 48_000)?
+    let dc = dzeros(2_000)
+    for i in 0..2_000 { dc[i] = 1.0 }
+    let _ = StripDspChain.process_mono(mut hp, mut dc)
+    assert std.f32.abs(dc[1_999]) < 0.05
+    assert std.f32.abs(dc[0]) <= 1.0001
+
+    let eq_cfg = strip_chain_default_config()
+    eq_cfg.eq_enabled = true
+    eq_cfg.eq_hz = 1_000
+    eq_cfg.eq_q_milli = 1_000
+    eq_cfg.eq_gain_db_milli = 12_000
+    let eq = StripDspChain.new(eq_cfg, 48_000)?
+    let tone = sine_vec(4_800, 1_000.0, 48_000.0, 0.2)
+    let in_rms = std.f32.sqrt(sum_squares_scalar(tone) / 4_800.0)
+    let out = tone.clone()
+    let _ = StripDspChain.process_mono(mut eq, mut out)
+    let tail_sq = sum_squares_scalar(out[2_400..4_800])
+    let out_rms = std.f32.sqrt(tail_sq / 2_400.0)
+    assert out_rms > in_rms * 2.0
+}
+
+test "strip chain gate opens on loud signal and compressor reduces over threshold" {
+    let gate_cfg = strip_chain_default_config()
+    gate_cfg.gate.enabled = true
+    gate_cfg.gate.threshold_db_milli = -20_000
+    gate_cfg.gate.range_db_milli = 60_000
+    gate_cfg.gate.attack_us = 1_000
+    gate_cfg.gate.hold_us = 1_000
+    gate_cfg.gate.release_us = 5_000
+    let gate = StripDspChain.new(gate_cfg, 48_000)?
+    let quiet = dzeros(400)
+    for i in 0..400 { quiet[i] = 0.001 }
+    let rq = StripDspChain.process_mono(mut gate, mut quiet)
+    assert rq.gate_db_milli > 10_000
+    assert quiet[399] < 0.001
+    let loud = dzeros(400)
+    for i in 0..400 { loud[i] = 0.5 }
+    let rl = StripDspChain.process_mono(mut gate, mut loud)
+    assert loud[399] > 0.45
+    assert rl.gate_db_milli > 0
+    let loud2 = dzeros(400)
+    for i in 0..400 { loud2[i] = 0.5 }
+    let rl2 = StripDspChain.process_mono(mut gate, mut loud2)
+    assert loud2[0] > 0.45
+    assert rl2.gate_db_milli < 1_000
+
+    let comp_cfg = strip_chain_default_config()
+    comp_cfg.compressor.enabled = true
+    comp_cfg.compressor.threshold_db_milli = -24_000
+    comp_cfg.compressor.ratio_milli = 10_000
+    comp_cfg.compressor.attack_us = 100
+    comp_cfg.compressor.release_us = 30_000
+    comp_cfg.compressor.knee_db_milli = 0
+    comp_cfg.compressor.makeup_db_milli = 0
+    let comp = StripDspChain.new(comp_cfg, 48_000)?
+    let hot = dzeros(1_000)
+    for i in 0..1_000 { hot[i] = 1.0 }
+    let rc = StripDspChain.process_mono(mut comp, mut hot)
+    assert hot[999] < 0.2
+    assert rc.compressor_db_milli > 15_000
+}
+
+test "strip chain bypass crossfades click-free and settles dry" {
+    let cfg = strip_chain_default_config()
+    cfg.limiter.enabled = true
+    cfg.limiter.ceiling_db_milli = -6_000
+    cfg.limiter.release_us = 1_000
+    let chain = StripDspChain.new(cfg, 48_000)?
+    let warm = dzeros(64)
+    for i in 0..64 { warm[i] = 2.0 }
+    let _ = StripDspChain.process_mono(mut chain, mut warm)
+    let mut_cfg = strip_chain_default_config()
+    mut_cfg.limiter.enabled = true
+    mut_cfg.limiter.ceiling_db_milli = -6_000
+    mut_cfg.limiter.release_us = 1_000
+    mut_cfg.bypassed = true
+    StripDspChain.retarget(mut chain, mut_cfg)?
+    let block = dzeros(960)
+    for i in 0..960 { block[i] = 1.0 }
+    let r = StripDspChain.process_mono(mut chain, mut block)
+    assert r.bypass_active
+    assert StripDspChain.is_bypass_settled(chain)
+    assert dclose(StripDspChain.wet_gain(chain), 0.0, 0.000_001)
+    assert dclose(block[959], 1.0, 0.001)
+    let bad_cfg = strip_chain_default_config()
+    bad_cfg.gate.threshold_db_milli = -90_000
+    let bad = try { let _ = StripDspChain.new(bad_cfg, 48_000)?; false } catch { AudioMixError.InvalidThreshold { .. } => true, _ => false }
+    assert bad
+}
+
+test "dsp host chain one-block latency, plugins, deadline bypass and manual ramp" {
+    let cfg = host_cfg(4, 100)
+    let specs: Vec<HostPluginSpec> = Vec.with_capacity(1)
+    specs.push(HostPluginSpec { id: 7, kind: .GainTrim { gain_millidb: -6_000 }, latency_frames: 0, cost_micros: 10 })
+    let host = DspHostChain.new(cfg, specs)?
+    let input: Vec<f32> = [1.0f32, 1.0, 1.0, 1.0].to_vec()
+    let out1 = dzeros(4)
+    let r1 = DspHostChain.process_block(mut host, input.clone(), mut out1)?
+    assert !r1.has_output
+    assert r1.input_sequence == 1
+    assert r1.elapsed_micros == 10
+    assert !r1.deadline_missed
+    assert r1.bypass_reason is .None
+    for i in 0..4 { assert out1[i] == 0.0 }
+    let out2 = dzeros(4)
+    let r2 = DspHostChain.process_block(mut host, input, mut out2)?
+    assert r2.has_output
+    assert r2.output_sequence == 1
+    let g = db_to_linear(-6_000)
+    for i in 0..4 { assert dclose(out2[i], g, 0.000_1) }
+    assert DspHostChain.capacities(host).block_samples == 4
+    assert DspHostChain.slot_statuses(host).len() == 1
+
+    // Polarity + clip chain.
+    let cfg2 = host_cfg(2, 100)
+    let specs2: Vec<HostPluginSpec> = Vec.with_capacity(2)
+    specs2.push(HostPluginSpec { id: 1, kind: .Polarity, latency_frames: 0, cost_micros: 5 })
+    specs2.push(HostPluginSpec { id: 2, kind: .ClipCeiling { ceiling_millidb: -6_000 }, latency_frames: 0, cost_micros: 5 })
+    let host2 = DspHostChain.new(cfg2, specs2)?
+    let inp2: Vec<f32> = [1.5f32, -1.5].to_vec()
+    let o1 = dzeros(2)
+    let _ = DspHostChain.process_block(mut host2, inp2.clone(), mut o1)?
+    let o2 = dzeros(2)
+    let _ = DspHostChain.process_block(mut host2, inp2, mut o2)?
+    let ceil = db_to_linear(-6_000)
+    assert dclose(o2[0], -ceil, 0.001)
+    assert dclose(o2[1], ceil, 0.001)
+
+    // Deadline overrun: slot quarantined, wet restored, sticky bypass engages.
+    let cfg3 = host_cfg(4, 50)
+    let specs3: Vec<HostPluginSpec> = Vec.with_capacity(1)
+    specs3.push(HostPluginSpec { id: 9, kind: .GainTrim { gain_millidb: -6_000 }, latency_frames: 0, cost_micros: 100 })
+    let host3 = DspHostChain.new(cfg3, specs3)?
+    let dry: Vec<f32> = [0.5f32, 0.5, 0.5, 0.5].to_vec()
+    let d1 = dzeros(4)
+    let rd1 = DspHostChain.process_block(mut host3, dry.clone(), mut d1)?
+    assert rd1.deadline_missed
+    assert rd1.substitutions == 1
+    assert rd1.bypass_reason is .Some(.Deadline)
+    assert rd1.consecutive_deadline_misses == 1
+    let health = DspHostChain.slot_health(host3, 9)
+    assert health is .Some(.TimedOut)
+    let d2 = dzeros(4)
+    let _ = DspHostChain.process_block(mut host3, dry.clone(), mut d2)?
+    // After the 4-frame ramp to dry, the output is the dry delayed input.
+    assert dclose(d2[0], dry[0], 0.000_1)
+    assert dclose(d2[3], dry[3], 0.000_1)
+    assert dclose(DspHostChain.current_wet_gain(host3), 0.0, 0.000_1)
+    // Clear deadline bypass, restore the slot; bypass the expensive slot so
+    // it does not trip the deadline again, then ramp back to wet.
+    DspHostChain.clear_deadline_bypass(mut host3)
+    assert DspHostChain.bypass_reason(host3) is .None
+    assert DspHostChain.restore_slot(mut host3, 9)
+    assert DspHostChain.set_slot_bypass(mut host3, 9, true)
+    let d3 = dzeros(4)
+    let _ = DspHostChain.process_block(mut host3, dry.clone(), mut d3)?
+    assert DspHostChain.current_wet_gain(host3) > 0.0 &&
+        DspHostChain.current_wet_gain(host3) <= 1.0
+
+    // Manual bypass ramps and reports Manual.
+    DspHostChain.set_manual_bypass(mut host3, true)
+    assert DspHostChain.bypass_reason(host3) is .Some(.Manual)
+    let d4 = dzeros(4)
+    let _ = DspHostChain.process_block(mut host3, dry.clone(), mut d4)?
+    assert dclose(DspHostChain.current_wet_gain(host3), 0.0, 0.000_1)
+    DspHostChain.set_manual_bypass(mut host3, false)
+    assert DspHostChain.bypass_reason(host3) is .None
+    assert DspHostChain.slot_health(host3, 9) is .Some(.ManuallyBypassed)
+    assert DspHostChain.set_slot_bypass(mut host3, 9, false)
+
+    // Validation errors.
+    let wrong_len = try {
+        let z = dzeros(3)
+        let o = dzeros(4)
+        DspHostChain.process_block(mut host3, z, mut o)?
+        false
+    } catch { AudioMixError.InputLengthMismatch { .. } => true, _ => false }
+    assert wrong_len
+    let nonfinite = try {
+        let z: Vec<f32> = [std.f32.NAN, 0.0, 0.0, 0.0].to_vec()
+        let o = dzeros(4)
+        DspHostChain.process_block(mut host3, z, mut o)?
+        false
+    } catch { AudioMixError.NonFiniteInput { .. } => true, _ => false }
+    assert nonfinite
+    let empty_specs: Vec<HostPluginSpec> = Vec.with_capacity(0)
+    let empty = try { let _ = DspHostChain.new(cfg, empty_specs)?; false } catch { AudioMixError.InvalidRamp { .. } => true, _ => false }
+    assert empty
+}

@@ -1,0 +1,178 @@
+namespace freemix.render
+
+priv fn mt_frame_pixels(w: u64, h: u64, color: u8) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    let i: u64 = 0u64
+    while i < w * h {
+        pixels.push(color)
+        pixels.push(color)
+        pixels.push(color)
+        pixels.push(255u8)
+        i += 1u64
+    }
+    pixels
+}
+
+priv fn mt_scope_pixels() -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity(64u64 * 4u64)
+    let y: u64 = 0u64
+    while y < 8u64 {
+        let x: u64 = 0u64
+        while x < 8u64 {
+            pixels.push((x * 31u64).to_u8())
+            pixels.push((y * 29u64).to_u8())
+            pixels.push(((x + y) * 17u64).to_u8())
+            pixels.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    pixels
+}
+
+priv fn mt_scope_settings(cadence: u64) -> freemix.color.ScopeMonitorSettings {
+    freemix.color.ScopeMonitorSettings {
+        point: freemix.color.MonitoringPoint.Program,
+        scopes: [false, true, false, false],
+        split: Option.None,
+        cadence_frames: cadence,
+    }
+}
+
+test "fit_within and fit_monitor scale down preserving aspect" {
+    assert fit_within(1920u64, 1080u64, 640u64, 360u64) == Option.Some((640u16, 360u16))
+    assert fit_within(100u64, 50u64, 640u64, 360u64) == Option.Some((100u16, 50u16))
+    assert fit_within(4000u64, 100u64, 640u64, 360u64) == Option.Some((640u16, 16u16))
+    assert fit_within(0u64, 50u64, 640u64, 360u64) is .None
+    assert fit_within(100u64, 100u64, 0u64, 360u64) is .None
+    assert fit_monitor(1920u64, 1080u64) == Option.Some((640u16, 360u16))
+    assert fit_monitor(720u64, 1280u64) == Option.Some((202u16, 360u16))
+}
+
+test "latest-wins slot never grows, counts stale overwrites, and reads intact newest frame" {
+    let slot = MonitorTapSlot.new(.Program)
+    let out1 = slot.publish(1u64, 0u64, 0i64, 2u64, 1u64, mt_frame_pixels(2u64, 1u64, 10u8))
+    assert out1 is .Published { sequence: 1u64 }
+    let out2 = slot.publish(2u64, 1u64, 40_000_000i64, 2u64, 1u64, mt_frame_pixels(2u64, 1u64, 20u8))
+    assert out2 is .OverwroteUnread { sequence: 2u64, overwritten: 1u64 }
+    let out3 = slot.publish(3u64, 2u64, 80_000_000i64, 2u64, 1u64, mt_frame_pixels(2u64, 1u64, 30u8))
+    assert out3 is .OverwroteUnread { sequence: 3u64, overwritten: 2u64 }
+    assert slot.published_sequence == 3u64 && slot.published == 3u64
+    assert slot.stale_overwrites == 2u64
+    assert slot.pending_depth() == 1u64 && slot.max_pending_depth == 1u64
+    assert slot.is_fresh()
+    let newest = match slot.read_latest() {
+        .Some(frame) => frame
+        .None => return
+    }
+    assert newest.sequence == 3u64 && newest.generation == 3u64 && newest.frame == 2u64
+    assert newest.pixels.len() == 8u64 && newest.pixels[0] == 30u8
+    assert monitor_frame_intact(newest)
+    assert slot.pending_depth() == 0u64 && slot.read_latest() is .None
+    assert slot.reads == 1u64 && slot.last_read_sequence == 3u64
+    // Malformed or backwards-generation publishes are rejected without
+    // disturbing the monotonic sequence.
+    let before = slot.published_sequence
+    let torn = slot.publish(4u64, 3u64, 0i64, 2u64, 1u64, [1u8, 2, 3].to_vec())
+    assert torn is .Rejected { .. }
+    let stale = slot.publish(2u64, 3u64, 0i64, 2u64, 1u64, mt_frame_pixels(2u64, 1u64, 40u8))
+    assert stale is .Rejected { .. }
+    assert slot.published_sequence == before && slot.pending_depth() == 0u64
+    let next = slot.publish(4u64, 3u64, 120_000_000i64, 2u64, 1u64, mt_frame_pixels(2u64, 1u64, 50u8))
+    assert next is .Published { sequence: 4u64 }
+}
+
+test "monitor cadence emits immediately, on steady interval, and on change after minimum gap" {
+    let cadence = MonitorCadenceState.new()
+    assert cadence.due(false, 0u64)
+    assert cadence.emitted == 1u64
+    assert !cadence.due(false, 100u64)
+    assert !cadence.due(true, 49u64)
+    // A state change emits after the 50 ms minimum gap.
+    assert cadence.due(true, 150u64)
+    assert !cadence.due(false, 300u64)
+    assert cadence.due(false, 400u64)
+    assert cadence.emitted == 3u64
+}
+
+test "scope feed emits one report per cadence bucket and typed skips otherwise" {
+    let pixels = mt_scope_pixels()
+    let state = ScopeFeedState.new(mt_scope_settings(4u64))
+    let first = scope_feed_step(mut state, 0u64, pixels.view_of(), 8u64, 8u64)
+    match first {
+        .Reported { sequence, report } => {
+            assert sequence == 1u64
+            assert report.frame_index() == 0u64
+            assert report.has_parade()
+            assert !report.has_waveform() && !report.has_histogram()
+        }
+        _ => assert false
+    }
+    let skipped = scope_feed_step(mut state, 3u64, pixels.view_of(), 8u64, 8u64)
+    match skipped {
+        .Skipped { frame_index, cadence_frames, next_selected_frame } => {
+            assert frame_index == 3u64
+            assert cadence_frames == 4u64
+            assert next_selected_frame == 4u64
+        }
+        _ => assert false
+    }
+    let second = scope_feed_step(mut state, 4u64, pixels.view_of(), 8u64, 8u64)
+    match second {
+        .Reported { sequence, report } => {
+            assert sequence == 2u64
+            assert report.frame_index() == 4u64
+        }
+        _ => assert false
+    }
+    let skipped2 = scope_feed_step(mut state, 5u64, pixels.view_of(), 8u64, 8u64)
+    match skipped2 {
+        .Skipped { next_selected_frame, .. } => assert next_selected_frame == 8u64
+        _ => assert false
+    }
+    assert state.reports == 2u64 && state.skipped == 2u64 && state.sequence == 2u64
+    // Reconfiguring resets the bucket gate so the current bucket emits again.
+    state.set_settings(mt_scope_settings(4u64))
+    let re = scope_feed_step(mut state, 4u64, pixels.view_of(), 8u64, 8u64)
+    assert re is .Reported { sequence: 3u64, .. }
+    // Invalid settings are a typed refusal, not a silent skip.
+    let bad = ScopeFeedState.new(mt_scope_settings(0u64))
+    let invalid = scope_feed_step(mut bad, 0u64, pixels.view_of(), 8u64, 8u64)
+    assert invalid is .InvalidSettings
+    assert bad.invalid == 1u64
+}
+
+test "property: latest-wins slot sequence is strictly monotonic and pending depth stays one" (seed: u64, mut t: std.Tape) {
+    let slot = MonitorTapSlot.new(.Preview)
+    let publishes = t.uint_span(1u64, 40u64)
+    let last_seq: u64 = 0u64
+    let stale_before = slot.stale_overwrites
+    for i in 0..publishes {
+        let color = t.uint_span(0u64, 255u64).to_u8()
+        let out = slot.publish(i + 1u64, i, (i * 33_000_000u64).to_i64(), 2u64, 2u64, mt_frame_pixels(2u64, 2u64, color))
+        match out {
+            .Published { .. } => ()
+            .OverwroteUnread { .. } => ()
+            _ => assert false
+        }
+        assert slot.pending_depth() == 1u64
+        assert slot.max_pending_depth <= 1u64
+        match out {
+            .Published { sequence } | .OverwroteUnread { sequence, .. } => {
+                assert sequence == last_seq + 1u64
+                last_seq = sequence
+            }
+            _ => ()
+        }
+        if slot.stale_overwrites > stale_before {
+            assert slot.pending_depth() == 1u64
+        }
+    }
+    assert slot.published_sequence == publishes && slot.max_pending_depth == 1u64
+    let latest = match slot.read_latest() {
+        .Some(frame) => frame
+        .None => return
+    }
+    assert latest.sequence == publishes
+    assert monitor_frame_intact(latest)
+}

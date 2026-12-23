@@ -1,0 +1,430 @@
+namespace freemix.data
+
+priv fn check_data_value(name: str, value: DataValue) -> bool {
+    let _ = name
+    DataValue.is_null(value) || value.value_type() != .Null
+}
+
+test "exact decimals parse, normalize, compare and round-trip" {
+    let d = DataDecimal.parse("-12.50")?
+    assert DataDecimal.text(d) == "-12.5"
+    assert d.coefficient == -125i64 && d.scale == 1u32
+    let tiny = DataDecimal.parse("0.05")?
+    assert DataDecimal.text(tiny) == "0.05"
+    assert DataDecimal.compare(DataDecimal.parse("1.10")?, DataDecimal.parse("1.1")?) == 0i64
+    assert DataDecimal.compare(tiny, DataDecimal.parse("0.1")?) < 0i64
+    assert DataDecimal.compare(DataDecimal.parse("-2")?, DataDecimal.parse("-1.5")?) < 0i64
+    assert DataDecimal.text(DataDecimal.add(DataDecimal.parse("0.05")?, DataDecimal.parse("0.10")?)?) == "0.15"
+    assert DataDecimal.text(DataDecimal.subtract(DataDecimal.parse("1")?, DataDecimal.parse("0.25")?)?) == "0.75"
+    assert DataDecimal.text(DataDecimal.parse("-0.0")?) == "0"
+    assert DataDecimal.text(DataDecimal.parse("007.500")?) == "7.5"
+    let empty_ok: bool = try { let _ = DataDecimal.parse("")?; false } catch { _ => true }
+    let invalid_ok: bool = try { let _ = DataDecimal.parse("1.2.3")?; false } catch { _ => true }
+    let precise_ok: bool = try { let _ = DataDecimal.parse("0.1234567890123456789")?; false } catch { _ => true }
+    let range_ok: bool = try { let _ = DataDecimal.parse("99999999999999999999")?; false } catch { _ => true }
+    assert empty_ok && invalid_ok && precise_ok && range_ok
+    let min = DataDecimal.parse("-9223372036854775808")?
+    assert DataDecimal.text(min) == "-9223372036854775808"
+}
+
+test "data values expose types and scalar text" {
+    assert DataValue.scalar_text(.Null) == .Some("null".clone())
+    assert DataValue.scalar_text(.Bool(true)) == .Some("true".clone())
+    assert DataValue.scalar_text(.Integer(-3i64)) == .Some("-3".clone())
+    assert DataValue.scalar_text(.Decimal(DataDecimal.parse("2.50")?)) == .Some("2.5".clone())
+    assert DataValue.scalar_text(.String("hi".clone())) == .Some("hi".clone())
+    let list: DataValue = .List([.Integer(1i64)])
+    assert DataValue.scalar_text(list.clone()) is .None
+    assert list.value_type() == .List
+    assert check_data_value("v", list) == true
+}
+
+test "paths parse, format and extract through objects and lists" {
+    let path = DataPath.parse("players[0].name")?
+    assert DataPath.text(path.clone()) == "players[0].name"
+    let players: Map<str, DataValue> = Map.new()
+    players.insert("name".clone(), .String("Ada".clone()))
+    let root_fields: Map<str, DataValue> = Map.new()
+    root_fields.insert("players".clone(), .List([.Object(players)]))
+    let root: DataValue = .Object(root_fields)
+    let found = DataPath.extract(path, root.clone())?
+    assert found == .String("Ada".clone())
+    assert DataPath.text(DataPath.root()) == "$"
+    let bad: bool = try { let _ = DataPath.parse("a..b")?; false } catch { _ => true }
+    let bad2: bool = try { let _ = DataPath.parse(".a")?; false } catch { _ => true }
+    let bad3: bool = try { let _ = DataPath.parse("[")?; false } catch { _ => true }
+    assert bad && bad2 && bad3
+    let missing: bool = try {
+        let _ = DataPath.extract(DataPath.parse("players[3].name")?, root.clone())?
+        false
+    } catch { _ => true }
+    assert missing
+}
+
+test "value schema validates nested values and extracts typed paths" {
+    let schema = DataSchema {
+        root: .Object([
+            SchemaField { name: "active".clone(), schema: .Bool },
+            SchemaField { name: "scores".clone(), schema: .List([.Integer]) }
+        ])
+    }
+    let good_fields: Map<str, DataValue> = Map.new()
+    good_fields.insert("active".clone(), .Bool(true))
+    good_fields.insert("scores".clone(), .List([.Integer(1i64), .Integer(2i64)]))
+    let good: DataValue = .Object(good_fields)
+    DataSchema.validate(schema.clone(), good.clone())?
+    let extracted = DataSchema.extract(schema.clone(), good.clone(), DataPath.parse("scores[1]")?)?
+    assert extracted == .Integer(2i64)
+
+    let bad_fields: Map<str, DataValue> = Map.new()
+    bad_fields.insert("active".clone(), .Bool(true))
+    bad_fields.insert("scores".clone(), .List([.Integer(1i64), .String("bad".clone())]))
+    let bad: DataValue = .Object(bad_fields)
+    let bad_ok: bool = try {
+        DataSchema.validate(schema.clone(), bad)?
+        false
+    } catch { _ => true }
+    assert bad_ok
+    let message = try {
+        DataSchema.validate(schema, .Object(Map.new()))?
+        "ok".clone()
+    } catch {
+        DataTypeError { path, expected, actual } => "${DataPath.text(path)}:${ValueType.name(expected)}:${ValueType.name(actual)}"
+    }
+    assert message == "active:bool:null"
+}
+
+test "table schema coerces strict and lenient cells and reports typed errors" {
+    let raw = parse_csv("id,active,score,when\n1,true,9.5,2024-01-02\n2,1,+10.25,2024-01-03\n", CsvOptions.default())?
+    let strict_schema = TableSchema {
+        columns: [
+            ColumnSchema { name: "id".clone(), column_type: .Integer, required: true, nullable: false },
+            ColumnSchema { name: "active".clone(), column_type: .Bool, required: true, nullable: false },
+            ColumnSchema { name: "score".clone(), column_type: .Decimal, required: true, nullable: false },
+            ColumnSchema { name: "when".clone(), column_type: .Timestamp, required: true, nullable: false }
+        ]
+        mode: .Strict
+        allow_extra_columns: true
+    }
+    let strict_ok: bool = try {
+        let _ = table_from_raw(raw.clone(), .Some(strict_schema.clone()))?
+        false
+    } catch {
+        _ => true
+    }
+    assert strict_ok
+    let lenient_schema = TableSchema {
+        columns: strict_schema.columns.clone()
+        mode: .Lenient
+        allow_extra_columns: true
+    }
+    let table = table_from_raw(raw.clone(), .Some(lenient_schema.clone()))?
+    assert DataTable.cell(table.clone(), 0u64, 0u64) == .Some(.Integer(1i64))
+    assert DataTable.cell(table.clone(), 1u64, 1u64) == .Some(.Bool(true))
+    assert DataTable.cell(table.clone(), 1u64, 2u64) == .Some(.Decimal(DataDecimal.parse("10.25")?))
+    validate_table(lenient_schema, table.clone())?
+
+    let missing_schema = TableSchema {
+        columns: [ColumnSchema { name: "absent".clone(), column_type: .String, required: true, nullable: false }]
+        mode: .Strict
+        allow_extra_columns: true
+    }
+    let missing_ok: bool = try {
+        let _ = table_from_raw(raw.clone(), .Some(missing_schema))?; false
+    } catch { _ => true }
+    assert missing_ok
+    let extra_schema = TableSchema {
+        columns: [ColumnSchema { name: "id".clone(), column_type: .Integer, required: true, nullable: false }]
+        mode: .Strict
+        allow_extra_columns: false
+    }
+    let extra_ok: bool = try {
+        let _ = table_from_raw(raw, .Some(extra_schema))?; false
+    } catch { _ => true }
+    assert extra_ok
+    let bad_table = DataTable {
+        headers: ["id".clone(), "active".clone(), "score".clone(), "when".clone()]
+        rows: [[.Integer(1i64), .String("yes".clone()), .Decimal(DataDecimal.parse("1")?), .Null]]
+    }
+    let mismatch: bool = try {
+        validate_table(lenient_schema, bad_table)?
+        false
+    } catch {
+        TableSchemaError.TypeMismatch { column, .. } => column == "active"
+        _ => false
+    }
+    assert mismatch
+}
+
+test "schema inference picks bool, integer, decimal, timestamp and string" {
+    let raw = parse_csv("name,count,ratio,flag,when\nAda,7,1.5,true,2024-01-02\nGrace,9,2.25,false,2024-02-03\n", CsvOptions.default())?
+    let schema = infer_table_schema(raw.headers.clone(), raw.rows.clone())
+    assert schema.columns[0].column_type == .String
+    assert schema.columns[1].column_type == .Integer
+    assert schema.columns[2].column_type == .Decimal
+    assert schema.columns[3].column_type == .Bool
+    assert schema.columns[4].column_type == .Timestamp
+    let table = table_from_raw(raw, .None)?
+    assert DataTable.cell(table.clone(), 0u64, 1u64) == .Some(.Integer(7i64))
+    assert DataTable.cell(table.clone(), 1u64, 3u64) == .Some(.Bool(false))
+    assert infer_text_type("1e3") == .Some(.Float)
+    assert infer_text_type("hello") == .Some(.String)
+    assert infer_text_type("   ") is .None
+}
+
+test "csv parser handles quotes, embedded newlines, crlf, tsv, bom and errors" {
+    let raw = parse_csv("name,note\r\nAda,\"hello, \"\"world\"\"\nline2\"\r\n\r\nGrace,plain\r\n", CsvOptions.default())?
+    assert raw.headers == ["name".clone(), "note".clone()]
+    assert raw.rows.len() == 2u64
+    assert raw.rows[0][1] == "hello, \"world\"\nline2"
+    assert raw.rows[1][1] == "plain"
+    let serialized = serialize_csv_raw(raw.clone(), ',', true)
+    let reparsed = parse_csv(serialized, CsvOptions.default())?
+    assert reparsed == raw
+
+    let tsv = parse_csv("a\tb\n1\t2\n", CsvOptions.tsv())?
+    assert tsv.headers == ["a".clone(), "b".clone()]
+    assert tsv.rows[0][1] == "2"
+    let no_header = parse_csv("1,2\n3,4\n", CsvOptions { delimiter: ',', has_header: false, limits: ParseLimits.default() })?
+    assert no_header.headers == ["column_1".clone(), "column_2".clone()]
+    assert no_header.rows.len() == 2u64
+
+    let plain = "a,b\n1,2\n"
+    let bom: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
+    let i: u64 = 0u64
+    while i < plain.len() {
+        bom.push(std.text.byte(plain, i))
+        i += 1u64
+    }
+    let bom_raw = parse_csv(bom, CsvOptions.default())?
+    assert bom_raw.headers[0] == "a"
+
+    let err1: bool = try { let _ = parse_csv("a,b\n\"x,2\n", CsvOptions.default())?; false } catch { _ => true }
+    let err2: bool = try { let _ = parse_csv("a,b\nx\"y,2\n", CsvOptions.default())?; false } catch { _ => true }
+    let err3: bool = try { let _ = parse_csv("a,a\n1,2\n", CsvOptions.default())?; false } catch { _ => true }
+    let err4: bool = try { let _ = parse_csv("a\n1,2\n", CsvOptions.default())?; false } catch { _ => true }
+    let err5: bool = try { let _ = parse_csv(",\n1,2\n", CsvOptions.default())?; false } catch { _ => true }
+    let err6: bool = try { let _ = parse_csv("a,b\n1\n", CsvOptions.default())?; false } catch { _ => true }
+    assert err1 && err2 && err3 && err4 && err5 && err6
+    let limits = ParseLimits { max_input_bytes: 1024u64, max_rows: 1u64, max_columns: 2u64, max_field_bytes: 4u64, max_depth: 8u64, max_nodes: 100u64 }
+    let too_many: bool = try { let _ = parse_csv("a\n1\n2\n", CsvOptions { delimiter: ',', has_header: true, limits }) ?; false } catch { _ => true }
+    assert too_many
+    let too_wide: bool = try { let _ = parse_csv("a,b,c\n", CsvOptions { delimiter: ',', has_header: true, limits }) ?; false } catch { _ => true }
+    assert too_wide
+    let too_long: bool = try { let _ = parse_csv("a\nabcdef\n", CsvOptions { delimiter: ',', has_header: true, limits }) ?; false } catch { _ => true }
+    assert too_long
+}
+
+test "json parser handles objects, arrays, escapes, exact numbers and errors" {
+    let value = parse_json("{\"name\":\"Ada\",\"n\":[1,2.5,true,null],\"s\":\"\\u00e9\",\"big\":123456789012345678901234}", ParseLimits.default())?
+    let fields: Map<str, DataValue> = match value {
+        .Object(m) => m.clone()
+        _ => Map.new()
+    }
+    assert fields.get_cloned_str("name".clone()) == .Some(.String("Ada".clone()))
+    assert fields.get_cloned_str("s".clone()) == .Some(.String("é".clone()))
+    let n: Vec<DataValue> = match fields.get_cloned_str("n".clone()) {
+        .Some(.List(items)) => items.clone()
+        _ => []
+    }
+    assert n.len() == 4u64
+    assert n[0] == .Integer(1i64)
+    assert n[1] == .Decimal(DataDecimal.parse("2.5")?)
+    assert n[2] == .Bool(true)
+    assert n[3] == .Null
+    let big = try { parse_json("123456789012345678901234", ParseLimits.default())? } catch { _ => .Null }
+    assert big.value_type() == .Float
+    let dup: bool = try { let _ = parse_json("{\"a\":1,\"a\":2}", ParseLimits.default())?; false } catch { _ => true }
+    let trailing: bool = try { let _ = parse_json("1 2", ParseLimits.default())?; false } catch { _ => true }
+    let bad_escape: bool = try { let _ = parse_json("\"\\q\"", ParseLimits.default())?; false } catch { _ => true }
+    let bad_num: bool = try { let _ = parse_json("01", ParseLimits.default())?; false } catch { _ => true }
+    assert dup && trailing && bad_escape && bad_num
+    let depth_limits = ParseLimits { max_input_bytes: 1024u64, max_rows: 10u64, max_columns: 4u64, max_field_bytes: 64u64, max_depth: 2u64, max_nodes: 100u64 }
+    let deep: bool = try { let _ = parse_json("[[[1]]]", depth_limits)?; false } catch { _ => true }
+    assert deep
+}
+
+test "number formatting rounds, groups, signs and validates" {
+    let f = NumberFormat {
+        decimals: 2u32
+        rounding: .HalfAwayFromZero
+        thousands_separator: .Some(',')
+        decimal_separator: '.'
+        sign: .NegativeOnly
+        prefix: "".clone()
+        suffix: "".clone()
+    }
+    assert NumberFormat.format_decimal(f.clone(), DataDecimal.parse("1234.565")?)? == "1,234.57"
+    assert NumberFormat.format_decimal(NumberFormat { rounding: .HalfEven, ..f.clone() }, DataDecimal.parse("1234.565")?)? == "1,234.56"
+    assert NumberFormat.format_decimal(NumberFormat { rounding: .Truncate, ..f.clone() }, DataDecimal.parse("1234.565")?)? == "1,234.56"
+    let paren = NumberFormat {
+        decimals: 1u32
+        rounding: .HalfAwayFromZero
+        thousands_separator: .None
+        decimal_separator: ','
+        sign: .Parentheses
+        prefix: "$".clone()
+        suffix: "".clone()
+    }
+    assert NumberFormat.format_decimal(paren.clone(), DataDecimal.parse("-12.34")?)? == "($12,3)"
+    let always = NumberFormat {
+        decimals: 0u32
+        rounding: .HalfAwayFromZero
+        thousands_separator: .None
+        decimal_separator: '.'
+        sign: .Always
+        prefix: "".clone()
+        suffix: "%".clone()
+    }
+    assert NumberFormat.format_value(always.clone(), .Integer(5i64))? == "+5%"
+    assert NumberFormat.format_value(always.clone(), .String(" 12.4 ".clone()))? == "+12%"
+    assert NumberFormat.format_value(always.clone(), .String("-0.4".clone()))? == "0%"
+    let invalid: bool = try {
+        let bad = NumberFormat.fixed(2u32)
+        bad.decimal_separator = '1'
+        NumberFormat.validate(bad)?
+        false
+    } catch { _ => true }
+    let conflict: bool = try {
+        let bad = NumberFormat.fixed(2u32)
+        bad.thousands_separator = .Some('.')
+        NumberFormat.validate(bad)?
+        false
+    } catch { _ => true }
+    let too_big: bool = try { let _ = NumberFormat.fixed(19u32).validate()?; false } catch { _ => true }
+    let not_num: bool = try { let _ = NumberFormat.format_value(always, .String("abc".clone()))?; false } catch { _ => true }
+    assert invalid && conflict && too_big && not_num
+}
+
+test "date patterns and iso8601 parse and render with offsets and locales" {
+    let ts = parse_iso8601("2024-03-05T12:34:56Z", .None)?
+    assert ts.seconds == 1_709_642_096i64
+    let pattern = DatePattern.parse("%Y-%m-%d %H:%M:%S %a %b %p %z")?
+    assert DatePattern.render(pattern.clone(), ts, UtcOffset.utc())? == "2024-03-05 12:34:56 Tue Mar PM +0000"
+    let spanish = DateTimeFormat.new(DatePattern.parse("%A %d %B %Y %I:%M %p")?)
+        .with_locale(.Spanish)
+        .with_output_offset(UtcOffset.from_hours_minutes(2i32, 30u32)?)
+    assert DateTimeFormat.format_value(spanish, .String("2024-03-05T12:34:56Z".clone()))? == "martes 05 marzo 2024 03:04 p. m."
+    let naive = DateTimeFormat.new(DatePattern.parse("%Y-%m-%d %H:%M")?)
+        .with_naive_offset(UtcOffset.from_hours_minutes(-5i32, 0u32)?)
+    assert DateTimeFormat.format_value(naive.clone(), .String("2024-01-02 03:04".clone()))? == "2024-01-02 08:04"
+    assert DateTimeFormat.format_value(naive.clone(), .String("2024-01-02 03:04".clone()))? == "2024-01-02 08:04"
+    let unix_fmt = DateTimeFormat.new(DatePattern.parse("%Y-%m-%dT%H:%M:%SZ")?).with_input(.UnixSeconds)
+    assert DateTimeFormat.format_value(unix_fmt, .Integer(0i64))? == "1970-01-01T00:00:00Z"
+    let missing: bool = try { let _ = parse_iso8601("2024-01-02", .None)?; false } catch { _ => true }
+    let bad_day: bool = try { let _ = parse_iso8601("2024-02-30T00:00:00Z", .None)?; false } catch { _ => true }
+    let offset_ts = parse_iso8601("2024-01-02T03:04:05+02:30", .None)?
+    assert offset_ts.seconds == 1_704_155_645i64
+    let pat_err1: bool = try { let _ = DatePattern.parse("%Q")?; false } catch { _ => true }
+    let pat_err2: bool = try { let _ = DatePattern.parse("%Y%")?; false } catch { _ => true }
+    assert missing && bad_day && pat_err1 && pat_err2
+    let warp = timestamp_from_unix(DataDecimal.parse("-1.5")?)?
+    assert warp.seconds == -2i64 && warp.nanos == 500_000_000u32
+}
+
+test "zoneinfo transition table lookups and offset labels" {
+    let zone = ZoneInfo {
+        name: "Test/Eastern".clone()
+        initial_offset_minutes: -300i32
+        initial_abbreviation: "EST".clone()
+        transitions: [
+            ZoneTransition { at_seconds: 1_710_054_000i64, offset_minutes: -240i32, abbreviation: "EDT".clone() },
+            ZoneTransition { at_seconds: 1_728_270_000i64, offset_minutes: -300i32, abbreviation: "EST".clone() }
+        ]
+    }
+    ZoneInfo.validate(zone.clone())?
+    let before = ZoneInfo.offset_at(zone.clone(), 1_700_000_000i64)
+    assert before.offset_minutes == -300i32 && before.abbreviation == "EST"
+    let summer = ZoneInfo.offset_at(zone.clone(), 1_720_000_000i64)
+    assert summer.offset_minutes == -240i32 && summer.abbreviation == "EDT"
+    let parsed = ZoneInfo.parse_offset("+05:30".clone())?
+    assert parsed.initial_offset_minutes == 330i32
+    let utc = ZoneInfo.parse_offset("UTC".clone())?
+    assert utc.initial_offset_minutes == 0i32
+    let ts = parse_iso8601("2024-07-01T12:00:00Z", .None)?
+    let rendered = format_in_zone(DatePattern.parse("%Y-%m-%d %H:%M %Z %z")?, ts, zone, .English)?
+    assert rendered == "2024-07-01 08:00 EDT -0400"
+}
+
+test "xml parser decodes entities, cdata, comments and rejects malformed input" {
+    let doc = parse_xml("<?xml version=\"1.0\"?><show name=\"Demo &amp; Co\"><item id=\"1\">One</item><item id=\"2\"><![CDATA[Two & more]]></item><!-- note --><n>&#65;&#x42;</n></show>", ParseLimits.default())?
+    assert doc.name == "show"
+    assert XmlNode.attribute(doc.clone(), "name".clone()) == .Some("Demo & Co".clone())
+    let items = XmlNode.children_named(doc.clone(), "item".clone())
+    assert items.len() == 2u64
+    assert XmlNode.text_content(items[0].clone()) == "One"
+    assert XmlNode.text_content(items[1].clone()) == "Two & more"
+    let n = match XmlNode.child(doc.clone(), "n".clone()) {
+        .Some(node) => XmlNode.text_content(node)
+        .None => "".clone()
+    }
+    assert n == "AB"
+    let inline = parse_xml("<title>Second <b>bold</b></title>", ParseLimits.default())?
+    assert XmlNode.text_content(inline) == "Second bold"
+    let malformed = ["<a><b></a>", "<a b='1' b='2'/>", "<a>text</a><b/>", "<!DOCTYPE a><a/>", "<a b=1/>", "<a>&unknown;</a>", "<a>&#xZZ;</a>"]
+    for text in malformed {
+        let refused: bool = try { let _ = parse_xml(text.clone(), ParseLimits.default())?; false } catch { _ => true }
+        assert refused
+    }
+    let limits = ParseLimits { max_input_bytes: 1024u64, max_rows: 10u64, max_columns: 10u64, max_field_bytes: 64u64, max_depth: 1u64, max_nodes: 100u64 }
+    let deep: bool = try { let _ = parse_xml("<a><b><c/></b></a>", limits)?; false } catch { _ => true }
+    assert deep
+}
+
+test "xpath subset selects elements, attributes, text and predicates" {
+    let doc = parse_xml("<rss version=\"2.0\"><channel><title>News</title><item id=\"a\"><title>First</title><link>https://a.example/</link></item><item id=\"b\"><title>Second <b>bold</b></title><link>https://b.example/</link></item></channel></rss>", ParseLimits.default())?
+    assert select_xml(doc.clone(), "/rss/channel/item".clone())?.len() == 2u64
+    assert select_xml(doc.clone(), "rss/channel/item".clone())?.len() == 2u64
+    assert select_xml(doc.clone(), "channel/title".clone())?.len() == 1u64
+    assert select_xml(doc.clone(), "//item".clone())?.len() == 2u64
+    assert select_xml(doc.clone(), "/rss/channel/*".clone())?.len() == 3u64
+    assert select_xml_text(doc.clone(), "//item/@id".clone())? == ["a".clone(), "b".clone()]
+    assert select_xml_text(doc.clone(), "//item/title/text()".clone())? == ["First".clone(), "Second bold".clone()]
+    assert select_xml_text(doc.clone(), "/rss/@version".clone())? == ["2.0".clone()]
+    assert select_xml_text(doc.clone(), "//item[@id='a']/title/text()".clone())? == ["First".clone()]
+    assert select_xml_text(doc.clone(), "//item[@id=\"b\"]/title/text()".clone())? == ["Second bold".clone()]
+    assert select_xml_text(doc.clone(), "//item[2]/title/text()".clone())? == ["Second bold".clone()]
+    assert select_xml(doc.clone(), "//item[3]".clone())?.len() == 0u64
+    assert select_xml(doc.clone(), "//item[@id='c']".clone())?.len() == 0u64
+    assert select_xml_first_text(doc.clone(), "//item[@id]/title/text()".clone())? == .Some("First".clone())
+    let invalid = ["", "/", "//", "/rss/", "//item[", "//item[]", "//item[0]", "//item[10001]", "//item[last()]", "child::item", "//item | //channel", "//item[@id=a]", "//it em", "@id", "text()"]
+    for expr in invalid {
+        let refused: bool = try { let _ = select_xml(doc.clone(), expr.clone())?; false } catch { _ => true }
+        assert refused
+    }
+    let too_long: bool = try { let _ = select_xml(doc, "a".repeat(513u64))?; false } catch { _ => true }
+    assert too_long
+}
+
+test "html table extraction strips tags, decodes entities and refuses ragged rows" {
+    let table = parse_html_table("<html><body><table class=\"data\"><tr><th>Name</th><th>Score</th></tr><tr><td>Ada</td><td><b>7</b> &amp; rising</td></tr><tr><td>Grace</td><td>9</td></tr></table></body></html>", ParseLimits.default())?
+    assert table.headers == ["Name".clone(), "Score".clone()]
+    assert table.rows.len() == 2u64
+    assert DataTable.cell(table.clone(), 0u64, 0u64) == .Some(.String("Ada".clone()))
+    assert DataTable.cell(table.clone(), 0u64, 1u64) == .Some(.String("7 & rising".clone()))
+    assert DataTable.cell(table.clone(), 1u64, 0u64) == .Some(.String("Grace".clone()))
+    let empty = parse_html_table("<table></table>", ParseLimits.default())?
+    assert empty.rows.len() == 0u64 && empty.headers.len() == 0u64
+    let ragged: bool = try { let _ = parse_html_table("<table><tr><th>A</th></tr><tr><td>1</td><td>2</td></tr></table>", ParseLimits.default())?; false } catch { _ => true }
+    let dup: bool = try { let _ = parse_html_table("<table><tr><th>A</th><th>A</th></tr></table>", ParseLimits.default())?; false } catch { _ => true }
+    let notable: bool = try { let _ = parse_html_table("<p>no table</p>", ParseLimits.default())?; false } catch { _ => true }
+    let unterminated: bool = try { let _ = parse_html_table("<table><tr><td>x</table>", ParseLimits.default())?; false } catch { _ => true }
+    assert ragged && dup && notable && unterminated
+}
+
+test "rss and atom feeds become row tables with null missing fields" {
+    let rss = parse_feed("<rss version=\"2.0\"><channel><title>News</title><item><title>One</title><link>https://example.com/1</link><description>First</description><pubDate>Mon, 01 Jan 2024</pubDate><guid>a</guid></item><item><title>Two</title></item></channel></rss>", ParseLimits.default())?
+    assert rss.headers == ["title".clone(), "link".clone(), "summary".clone(), "published".clone(), "id".clone()]
+    assert rss.rows.len() == 2u64
+    assert DataTable.cell(rss.clone(), 0u64, 0u64) == .Some(.String("One".clone()))
+    assert DataTable.cell(rss.clone(), 0u64, 2u64) == .Some(.String("First".clone()))
+    assert DataTable.cell(rss.clone(), 1u64, 2u64) == .Some(.Null)
+    let atom = parse_feed("<feed xmlns=\"x\"><entry><title>One</title><link href=\"https://example.com/1\"/><summary>First</summary><updated>2024-01-01</updated><id>a</id></entry></feed>", ParseLimits.default())?
+    assert DataTable.cell(atom.clone(), 0u64, 1u64) == .Some(.String("https://example.com/1".clone()))
+    assert DataTable.cell(atom.clone(), 0u64, 3u64) == .Some(.String("2024-01-01".clone()))
+    let not_feed: bool = try { let _ = parse_feed("<root/>", ParseLimits.default())?; false } catch { _ => true }
+    assert not_feed
+    let limits = ParseLimits { max_input_bytes: 4096u64, max_rows: 1u64, max_columns: 10u64, max_field_bytes: 256u64, max_depth: 8u64, max_nodes: 100u64 }
+    let too_many: bool = try { let _ = parse_feed("<rss><channel><item/><item/></channel></rss>", limits)?; false } catch { _ => true }
+    assert too_many
+}

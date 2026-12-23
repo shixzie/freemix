@@ -1,0 +1,736 @@
+namespace freemix.model
+
+/// RGBA8 colour (straight or premultiplied depending on context).
+@derive(Copy, Eq, Ord, Show, std.Json)
+pub struct Rgba8 {
+    pub red: u8 = 0
+    pub green: u8 = 0
+    pub blue: u8 = 0
+    pub alpha: u8 = 255
+}
+
+impl std.Default for Rgba8 {
+    fn default() -> Self { Rgba8 { red: 0, green: 0, blue: 0, alpha: 255 } }
+}
+
+pub const RGBA8_OPAQUE_BLACK: Rgba8 = Rgba8 { red: 0, green: 0, blue: 0, alpha: 255 }
+
+pub fn Rgba8.is_premultiplied(c: Rgba8) -> bool {
+    c.red <= c.alpha && c.green <= c.alpha && c.blue <= c.alpha
+}
+
+pub fn Rgba8.is_opaque(c: Rgba8) -> bool {
+    c.alpha == 255
+}
+
+/// A crop rectangle in source pixels.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CropRect {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+}
+
+impl std.Default for CropRect {
+    fn default() -> Self { CropRect { x: 0, y: 0, width: 0, height: 0 } }
+}
+
+pub const MAX_SOURCE_CROP_SIDE: u32 = 16_384
+
+pub fn CropRect.fits_source(crop: CropRect) -> bool {
+    if crop.width == 0 || crop.height == 0 { return false }
+    if crop.x > MAX_SOURCE_CROP_SIDE || crop.y > MAX_SOURCE_CROP_SIDE { return false }
+    if crop.width > MAX_SOURCE_CROP_SIDE || crop.height > MAX_SOURCE_CROP_SIDE { return false }
+    crop.x + crop.width <= MAX_SOURCE_CROP_SIDE && crop.y + crop.height <= MAX_SOURCE_CROP_SIDE
+}
+
+/// A hard-edged rectangular mask in post-crop source pixels.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RectMask {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub invert: bool = false
+}
+
+impl std.Default for RectMask {
+    fn default() -> Self { RectMask { x: 0, y: 0, width: 0, height: 0, invert: false } }
+}
+
+/// One ordered video effect persisted on a scene layer (IN-020).
+@derive(Eq, Show, Default, std.Json)
+pub struct LayerEffect {
+    pub name: str = ""
+    pub parameters: Vec<i32> = []
+}
+
+pub fn layer_effect_kinds() -> Vec<str> {
+    ["levels".clone(), "brightness_contrast".clone(), "saturation".clone(), "sharpen".clone(), "flip".clone(), "deinterlace".clone(), "blur".clone()].to_vec()
+}
+
+pub fn layer_effect_default_of(name: str) -> Option<LayerEffect> {
+    match name {
+        "levels" => Option.Some(LayerEffect { name: "levels", parameters: [0, 255] }),
+        "brightness_contrast" | "flip" => Option.Some(LayerEffect { name: name.clone(), parameters: [0, 0] }),
+        "saturation" | "sharpen" | "deinterlace" | "blur" => Option.Some(LayerEffect { name: name.clone(), parameters: [0] }),
+        _ => Option.None,
+    }
+}
+
+pub fn layer_effect_parameter_count(name: str) -> Option<u64> {
+    match name {
+        "levels" | "brightness_contrast" | "flip" => Option.Some(2),
+        "saturation" | "sharpen" | "deinterlace" | "blur" => Option.Some(1),
+        _ => Option.None,
+    }
+}
+
+pub fn layer_effect_parameter_range(name: str, index: u64) -> Option<(i32, i32)> {
+    match name {
+        "levels" => if index < 2 { Option.Some((0, 255)) } else { Option.None },
+        "brightness_contrast" => if index < 2 { Option.Some((-100, 100)) } else { Option.None },
+        "saturation" => if index == 0 { Option.Some((-100, 100)) } else { Option.None },
+        "sharpen" => if index == 0 { Option.Some((0, 1000)) } else { Option.None },
+        "flip" => if index < 2 { Option.Some((0, 1)) } else { Option.None },
+        "deinterlace" => if index == 0 { Option.Some((0, 3)) } else { Option.None },
+        "blur" => if index == 0 { Option.Some((0, 16)) } else { Option.None },
+        _ => Option.None,
+    }
+}
+
+pub fn LayerEffect.validate(effect: LayerEffect) -> () fails { ModelError } {
+    let expected = match layer_effect_parameter_count(effect.name) {
+        .Some(n) => n,
+        .None => fail ModelError.Invalid { field: "layers.effects", detail: "unknown effect" },
+    }
+    if effect.parameters.len() != expected {
+        fail ModelError.Invalid { field: "layers.effects", detail: "wrong parameter count" }
+    }
+    let i = 0
+    while i < effect.parameters.len() {
+        let range = layer_effect_parameter_range(effect.name, i) ?? fail ModelError.Invalid { field: "layers.effects", detail: "no range" }
+        let value = effect.parameters[i]
+        if value < range.0 || value > range.1 {
+            fail ModelError.OutOfRange { field: "layers.effects" }
+        }
+        i += 1
+    }
+    if effect.name == "levels" && effect.parameters[0] >= effect.parameters[1] {
+        fail ModelError.Invalid { field: "layers.effects", detail: "levels black must be below white" }
+    }
+}
+
+/// Where a layer draws (SW-006). The geometry is a box turned clockwise by
+/// `rotation` quarter turns plus an optional tilt about the anchor.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LayerGeometry {
+    pub translation_x: i32 = 0
+    pub translation_y: i32 = 0
+    pub width: u32 = 1920
+    pub height: u32 = 1080
+    pub rotation: Rotation = Rotation.Deg0
+    pub tilt_millidegrees: i32 = 0
+    pub anchor: LayerAnchor = LayerAnchor { x: 5000, y: 5000 }
+}
+
+impl std.Default for LayerGeometry {
+    fn default() -> Self {
+        LayerGeometry {
+            translation_x: 0,
+            translation_y: 0,
+            width: 1920,
+            height: 1080,
+            rotation: Rotation.Deg0,
+            tilt_millidegrees: 0,
+            anchor: LayerAnchor { x: 5000, y: 5000 },
+        }
+    }
+}
+
+pub const MIN_LAYER_TILT_MILLIDEGREES: i32 = -45_000
+pub const MAX_LAYER_TILT_MILLIDEGREES: i32 = 45_000
+
+pub fn LayerGeometry.tilt_in_range(geometry: LayerGeometry) -> bool {
+    geometry.tilt_millidegrees >= MIN_LAYER_TILT_MILLIDEGREES && geometry.tilt_millidegrees < MAX_LAYER_TILT_MILLIDEGREES
+}
+
+pub fn LayerGeometry.is_storable(geometry: LayerGeometry) -> bool {
+    geometry.width >= 1 && geometry.height >= 1
+        && geometry.width.to_u64() <= MAX_VIDEO_WIDTH
+        && geometry.height.to_u64() <= MAX_VIDEO_HEIGHT
+        && geometry.tilt_in_range()
+        && geometry.anchor.is_valid()
+}
+
+pub fn LayerGeometry.rotation_millidegrees(geometry: LayerGeometry) -> i32
+    ensures { result => result >= 0 && result < 360_000 } {
+    let quarters: i32 = match geometry.rotation {
+        .Deg0 => 0,
+        .Deg90 => 1,
+        .Deg180 => 2,
+        .Deg270 => 3,
+    }
+    let raw = quarters * 90_000 + geometry.tilt_millidegrees
+    raw - floor_div(raw, 360_000) * 360_000
+}
+
+priv fn floor_div(value: i32, unit: i32) -> i32 {
+    let q = value / unit
+    let r = value % unit
+    if r != 0 && ((r < 0) != (unit < 0)) { q - 1 } else { q }
+}
+
+/// A layer's scale and rotation pivot in basis points of its box.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LayerAnchor {
+    pub x: u32 = 5000
+    pub y: u32 = 5000
+}
+
+impl std.Default for LayerAnchor {
+    fn default() -> Self { LayerAnchor { x: 5000, y: 5000 } }
+}
+
+pub fn LayerAnchor.is_valid(anchor: LayerAnchor) -> bool {
+    anchor.x <= 10_000 && anchor.y <= 10_000
+}
+
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum Rotation {
+    @std.Default(default) Deg0
+    Deg90
+    Deg180
+    Deg270
+}
+
+pub fn Rotation.quarter_turns(rotation: Rotation) -> u32 {
+    match rotation {
+        .Deg0 => 0,
+        .Deg90 => 1,
+        .Deg180 => 2,
+        .Deg270 => 3,
+    }
+}
+
+/// Spill suppression of a green or blue backing.
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum KeyDespill {
+    @std.Default(default) Off
+    Green { strength: u8 = 128 }
+    Blue { strength: u8 = 128 }
+}
+
+/// Matte refinement applied to a layer key's raw alpha.
+@derive(Copy, Eq, Show, std.Json)
+pub struct KeyRefinement {
+    pub clip_black: u8 = 0
+    pub clip_white: u8 = 255
+    pub choke: i32 = 0
+    pub edge_softness: u8 = 0
+    pub despill: KeyDespill = KeyDespill.Off
+    pub light_wrap: u8 = 0
+    pub light_wrap_width: u8 = 0
+}
+
+impl std.Default for KeyRefinement {
+    fn default() -> Self {
+        KeyRefinement {
+            clip_black: 0,
+            clip_white: 255,
+            choke: 0,
+            edge_softness: 0,
+            despill: KeyDespill.Off,
+            light_wrap: 0,
+            light_wrap_width: 0,
+        }
+    }
+}
+
+pub const MAX_KEY_CHOKE: i32 = 8
+pub const MAX_KEY_EDGE_SOFTNESS: u8 = 8
+pub const MAX_KEY_LIGHT_WRAP_WIDTH: u8 = 8
+
+pub fn KeyRefinement.is_identity(refinement: KeyRefinement) -> bool {
+    refinement.clip_black == 0 && refinement.clip_white == 255 && refinement.choke == 0
+        && refinement.edge_softness == 0 && refinement.light_wrap == 0 && refinement.light_wrap_width == 0
+}
+
+pub fn KeyRefinement.validate(refinement: KeyRefinement) -> () fails { ModelError } {
+    if refinement.clip_black >= refinement.clip_white {
+        fail ModelError.OutOfRange { field: "layers.key" }
+    }
+    if refinement.choke < -MAX_KEY_CHOKE || refinement.choke > MAX_KEY_CHOKE {
+        fail ModelError.OutOfRange { field: "layers.key" }
+    }
+    if refinement.edge_softness > MAX_KEY_EDGE_SOFTNESS {
+        fail ModelError.OutOfRange { field: "layers.key" }
+    }
+    let wrap_zero = refinement.light_wrap == 0
+    let width_zero = refinement.light_wrap_width == 0
+    if wrap_zero != width_zero || refinement.light_wrap_width > MAX_KEY_LIGHT_WRAP_WIDTH {
+        fail ModelError.OutOfRange { field: "layers.key" }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ChromaLayerKey {
+    pub red: u8 = 0
+    pub green: u8 = 255
+    pub blue: u8 = 0
+    pub similarity: u8 = 64
+    pub smoothness: u8 = 32
+    pub spill: u8 = 0
+    pub refinement: KeyRefinement = KeyRefinement {}
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct LumaLayerKey {
+    pub low: u8 = 16
+    pub high: u8 = 255
+    pub softness: u8 = 32
+    pub invert: bool = false
+    pub refinement: KeyRefinement = KeyRefinement {}
+}
+
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum KeyChannel {
+    @std.Default(default) Luma
+    Alpha
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct FillLayerKey {
+    pub key_input: freemix.types.InputId = freemix.types.InputId { value: 1 }
+    pub channel: KeyChannel = KeyChannel.Luma
+    pub low: u8 = 0
+    pub high: u8 = 255
+    pub softness: u8 = 255
+    pub invert: bool = false
+    pub refinement: KeyRefinement = KeyRefinement {}
+}
+
+impl std.Default for FillLayerKey {
+    fn default() -> Self {
+        FillLayerKey {
+            key_input: freemix.types.InputId { value: 1 },
+            channel: KeyChannel.Luma,
+            low: 0,
+            high: 255,
+            softness: 255,
+            invert: false,
+            refinement: KeyRefinement {},
+        }
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LayerKey {
+    Chroma(ChromaLayerKey)
+    Luma(LumaLayerKey)
+    Fill(FillLayerKey)
+}
+
+impl std.Default for LayerKey {
+    fn default() -> Self { LayerKey.Chroma(ChromaLayerKey {}) }
+}
+
+pub fn LayerKey.refinement(key: LayerKey) -> KeyRefinement {
+    match key {
+        .Chroma(chroma) => chroma.refinement,
+        .Luma(luma) => luma.refinement,
+        .Fill(fill) => fill.refinement,
+    }
+}
+
+pub fn LayerKey.key_input(key: LayerKey) -> Option<freemix.types.InputId> {
+    match key {
+        .Fill(fill) => Option.Some(fill.key_input),
+        _ => Option.None,
+    }
+}
+
+pub fn LayerKey.validate(key: LayerKey) -> () fails { ModelError } {
+    let band_ok = match key {
+        .Chroma(_) => true,
+        .Luma(luma) => luma.low < luma.high,
+        .Fill(fill) => fill.low < fill.high,
+    }
+    if !band_ok {
+        fail ModelError.OutOfRange { field: "layers.key" }
+    }
+    key.refinement().validate()?
+}
+
+/// Where a scene layer's picture comes from.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SourceRef {
+    Input { id: freemix.types.InputId = freemix.types.InputId { value: 1 } }
+    Scene { id: freemix.types.SceneId = freemix.types.SceneId { value: 1 } }
+}
+
+impl std.Default for SourceRef {
+    fn default() -> Self { SourceRef.Input { id: freemix.types.InputId { value: 1 } } }
+}
+
+/// One scene layer.
+@derive(Eq, Show, std.Json)
+pub struct Layer {
+    pub id: freemix.types.LayerId = freemix.types.LayerId { value: 1 }
+    pub name: str = "Layer"
+    pub source: SourceRef = SourceRef.Input { id: freemix.types.InputId { value: 1 } }
+    pub enabled: bool = true
+    pub geometry: LayerGeometry = LayerGeometry {}
+    pub crop: Option<CropRect> = Option.None
+    pub mask: Option<RectMask> = Option.None
+    pub key: Option<LayerKey> = Option.None
+    pub effects: Vec<LayerEffect> = []
+    pub opacity: u8 = 255
+    pub z_order: i32 = 0
+}
+
+impl std.Default for Layer {
+    fn default() -> Self {
+        Layer {
+            id: freemix.types.LayerId { value: 1 },
+            name: "Layer",
+            source: SourceRef.Input { id: freemix.types.InputId { value: 1 } },
+            enabled: true,
+            geometry: LayerGeometry {},
+            crop: Option.None,
+            mask: Option.None,
+            key: Option.None,
+            effects: [],
+            opacity: 255,
+            z_order: 0,
+        }
+    }
+}
+
+/// Per-layer animation track keyed by layer id (GX-011 simplified).
+@derive(Copy, Eq, Show, Default, std.Json)
+pub struct AnimationKeyframe {
+    pub frame: u64 = 0
+    pub value: i32 = 0
+}
+
+@derive(Eq, Show, Default, std.Json)
+pub struct LayerAnimationTrack {
+    pub layer: freemix.types.LayerId = freemix.types.LayerId { value: 1 }
+    pub property: str = "opacity"
+    pub keyframes: Vec<AnimationKeyframe> = []
+}
+
+@derive(Eq, Show, Default, std.Json)
+pub struct SceneAnimation {
+    pub tracks: Vec<LayerAnimationTrack> = []
+}
+
+/// Scene flatten mode (SW-018).
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum SceneFlattenMode {
+    @std.Default(default) Auto
+    Precompose
+}
+
+/// One scene with its background and ordered layers.
+@derive(Eq, Show, Default, std.Json)
+pub struct Scene {
+    pub id: freemix.types.SceneId = freemix.types.SceneId { value: 1 }
+    pub name: str = "Scene"
+    pub background: Rgba8 = Rgba8 { red: 0, green: 0, blue: 0, alpha: 255 }
+    pub layers: Vec<Layer> = []
+    pub animation: SceneAnimation = SceneAnimation {}
+}
+
+/// A scene flatten-mode entry (maps only non-default scenes).
+@derive(Copy, Eq, Show, std.Json)
+pub struct SceneFlattenEntry {
+    pub scene: freemix.types.SceneId = freemix.types.SceneId { value: 1 }
+    pub mode: SceneFlattenMode = SceneFlattenMode.Auto
+}
+
+impl std.Default for SceneFlattenEntry {
+    fn default() -> Self { SceneFlattenEntry { scene: freemix.types.SceneId { value: 1 }, mode: SceneFlattenMode.Auto } }
+}
+
+pub fn animation_property_is_known(property: str) -> bool {
+    match property {
+        "x" | "y" | "width" | "height" | "rotation" | "tilt" | "opacity" | "scale"
+        | "crop_x" | "crop_y" | "crop_width" | "crop_height" => true,
+        _ => false,
+    }
+}
+
+pub fn Scene.layer_index(scene: Scene, id: freemix.types.LayerId) -> Option<u64> {
+    let i = 0
+    while i < scene.layers.len() {
+        if scene.layers[i].id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn Scene.layer_by_id(scene: Scene, id: freemix.types.LayerId) -> Option<Layer> {
+    match scene.layer_index(id) {
+        .Some(i) => Option.Some(scene.layers[i].clone()),
+        .None => Option.None,
+    }
+}
+
+pub fn Scene.enabled_layer_count(scene: Scene) -> u64
+    ensures { result => result <= scene.layers.len() } {
+    let count = 0
+    for layer in scene.layers {
+        if layer.enabled { count += 1 }
+    }
+    count
+}
+
+pub fn Scene.can_enable_another_layer(scene: Scene) -> bool {
+    scene.enabled_layer_count() < MAX_RENDERED_LAYERS
+}
+
+pub fn Scene.next_layer_id(scene: Scene) -> u64 {
+    let max: u64 = 0
+    for layer in scene.layers {
+        if layer.id.value > max { max = layer.id.value }
+    }
+    max + 1
+}
+
+pub fn Scene.check_animation(scene: Scene) -> () fails { ModelError } {
+    for track in scene.animation.tracks {
+        if scene.layer_index(track.layer) is Option.None {
+            fail ModelError.UnknownLayer { scene: scene.id.value, layer: track.layer.value }
+        }
+        if !animation_property_is_known(track.property) {
+            fail ModelError.OutOfRange { field: "animation.property" }
+        }
+        let i = 1
+        while i < track.keyframes.len() {
+            if track.keyframes[i].frame <= track.keyframes[i - 1].frame {
+                fail ModelError.OutOfRange { field: "animation.keyframes" }
+            }
+            i += 1
+        }
+    }
+}
+
+/// Inserts a layer's id check, bounds, geometry, crop, mask, key, effects.
+pub fn check_scene_layer(layer: Layer, canvas_width: u32, canvas_height: u32) -> () fails { ModelError } {
+    if layer.name.trim().is_empty() {
+        fail ModelError.EmptyName { what: "layers.name" }
+    }
+    if !layer.geometry.is_storable() {
+        fail ModelError.OutOfRange { field: "layers.geometry" }
+    }
+    if layer.crop is .Some(crop) {
+        if !rect_fits(crop.x, crop.y, crop.width, crop.height, canvas_width, canvas_height) {
+            fail ModelError.OutOfRange { field: "layers.crop" }
+        }
+    }
+    let source_width = match layer.crop {
+        .Some(crop) => crop.width,
+        .None => canvas_width,
+    }
+    let source_height = match layer.crop {
+        .Some(crop) => crop.height,
+        .None => canvas_height,
+    }
+    if layer.mask is .Some(mask) {
+        if !rect_fits(mask.x, mask.y, mask.width, mask.height, source_width, source_height) {
+            fail ModelError.OutOfRange { field: "layers.mask" }
+        }
+    }
+    if layer.key is .Some(key) {
+        key.validate()?
+    }
+    check_effects(layer.effects)?
+}
+
+priv fn rect_fits(x: u32, y: u32, width: u32, height: u32, limit_width: u32, limit_height: u32) -> bool {
+    width != 0 && height != 0 && x <= limit_width && y <= limit_height
+        && width <= limit_width && height <= limit_height
+        && x + width <= limit_width && y + height <= limit_height
+}
+
+pub fn check_effects(effects: [LayerEffect]) -> () fails { ModelError } {
+    if effects.len() > MAX_EFFECTS_PER_LAYER {
+        fail ModelError.TooMany { what: "layers.effects", count: effects.len(), maximum: MAX_EFFECTS_PER_LAYER }
+    }
+    for effect in effects {
+        effect.validate()?
+    }
+}
+
+/// One live scene-layer edit (SW-006).
+@derive(Eq, Show, std.Json)
+pub enum SceneLayerChange {
+    Geometry { geometry: LayerGeometry = LayerGeometry {} }
+    Appearance { enabled: bool = true, opacity: u8 = 255 }
+    Crop { crop: Option<CropRect> = Option.None }
+    Mask { mask: Option<RectMask> = Option.None }
+    ZOrder { z_order: i32 = 0 }
+    Key { key: Option<LayerKey> = Option.None }
+    Effects { effects: Vec<LayerEffect> = [] }
+    Move { index: u64 = 0 }
+    Add { index: u64 = 0, @std.Json(default: true) layer: Layer }
+    Remove
+}
+
+impl std.Default for SceneLayerChange {
+    fn default() -> Self { SceneLayerChange.Move { index: 0 } }
+}
+
+/// Applies one checked edit to `scene` in place; a refused edit leaves the
+/// scene unchanged because the candidate is checked first.
+pub fn Scene.apply_layer_change(
+    mut scene: Scene,
+    id: freemix.types.LayerId,
+    change: SceneLayerChange,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> () fails { ModelError } {
+    let canvas = (canvas_width, canvas_height)
+    match change {
+        .Add { index, layer } => {
+            if layer.id != id {
+                fail ModelError.Invalid { field: "layer.id", detail: "added layer id must match edited id" }
+            }
+            if scene.layer_index(id) is Option.Some(_) {
+                fail ModelError.DuplicateId { what: "layers.id", id: id.value }
+            }
+            if index > scene.layers.len() {
+                fail ModelError.OutOfRange { field: "layer.index" }
+            }
+            check_scene_layer(layer.clone(), canvas.0, canvas.1)?
+            if layer.enabled && !scene.can_enable_another_layer() {
+                fail ModelError.Locked { what: "too_many_enabled_layers" }
+            }
+            try { scene.layers.insert(index, layer.clone())? } catch { std.NotFound { .. } => fail ModelError.OutOfRange { field: "layer.index" } }
+        },
+        .Geometry { geometry } => {
+            let index = require_layer_index(scene, id)?
+            let layer = scene.layers[index].clone()
+            layer.geometry = geometry
+            check_scene_layer(layer.clone(), canvas.0, canvas.1)?
+            scene.layers[index] = layer
+        },
+        .Appearance { enabled, opacity } => {
+            let index = require_layer_index(scene, id)?
+            let layer = scene.layers[index].clone()
+            if enabled && !layer.enabled && !scene.can_enable_another_layer() {
+                fail ModelError.Locked { what: "too_many_enabled_layers" }
+            }
+            layer.enabled = enabled
+            layer.opacity = opacity
+            scene.layers[index] = layer
+        },
+        .Crop { crop } => {
+            let index = require_layer_index(scene, id)?
+            let layer = scene.layers[index].clone()
+            layer.crop = crop
+            if layer.mask is .Some(mask) {
+                if crop is Option.Some(_) {
+                    let c = crop ?? fail ModelError.OutOfRange { field: "layers.crop" }
+                    if !rect_fits(mask.x, mask.y, mask.width, mask.height, c.width, c.height) {
+                        fail ModelError.OutOfRange { field: "layers.mask" }
+                    }
+                }
+            }
+            check_scene_layer(layer.clone(), canvas.0, canvas.1)?
+            scene.layers[index] = layer
+        },
+        .Mask { mask } => {
+            let index = require_layer_index(scene, id)?
+            let layer = scene.layers[index].clone()
+            layer.mask = mask
+            check_scene_layer(layer.clone(), canvas.0, canvas.1)?
+            scene.layers[index] = layer
+        },
+        .ZOrder { z_order } => {
+            let index = require_layer_index(scene, id)?
+            let layer = scene.layers[index].clone()
+            layer.z_order = z_order
+            scene.layers[index] = layer
+        },
+        .Key { key } => {
+            let index = require_layer_index(scene, id)?
+            let layer = scene.layers[index].clone()
+            layer.key = key
+            check_scene_layer(layer.clone(), canvas.0, canvas.1)?
+            scene.layers[index] = layer
+        },
+        .Effects { effects } => {
+            let index = require_layer_index(scene, id)?
+            let layer = scene.layers[index].clone()
+            layer.effects = effects.clone()
+            check_scene_layer(layer.clone(), canvas.0, canvas.1)?
+            scene.layers[index] = layer
+        },
+        .Move { index: target } => {
+            let from = require_layer_index(scene, id)?
+            if target >= scene.layers.len() {
+                fail ModelError.OutOfRange { field: "layer.index" }
+            }
+            if target != from {
+                let moved = scene.layers[from].clone()
+                try { let _ = scene.layers.remove(from)? } catch { std.NotFound { .. } => {} }
+                try { scene.layers.insert(target, move moved)? } catch { std.NotFound { .. } => fail ModelError.OutOfRange { field: "layer.index" } }
+            }
+        },
+        .Remove => {
+            let index = require_layer_index(scene, id)?
+            for track in scene.animation.tracks {
+                if track.layer == id {
+                    fail ModelError.Locked { what: "layer_animated" }
+                }
+            }
+            try { let _ = scene.layers.remove(index)? } catch { std.NotFound { .. } => {} }
+        },
+    }
+}
+
+priv fn require_layer_index(scene: Scene, id: freemix.types.LayerId) -> u64 fails { ModelError } {
+    match scene.layer_index(id) {
+        .Some(i) => i,
+        .None => fail ModelError.UnknownLayer { scene: scene.id.value, layer: id.value },
+    }
+}
+
+/// One row of a hot scene-layer render list, stored as `std.SoA`.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct LayerRenderRow {
+    pub layer_id: u64
+    pub source_kind: u8
+    pub source_id: u64
+    pub enabled: bool
+    pub opacity: u8
+    pub z_order: i32
+}
+
+/// Builds the SoA render rows for a scene's enabled layers in persisted order.
+pub fn Scene.render_rows(scene: Scene) -> LayerRenderRow.SoA {
+    let rows = LayerRenderRow.SoA.with_capacity(scene.layers.len())
+    for layer in scene.layers {
+        let source_kind: u8 = match layer.source {
+            .Input { .. } => 0,
+            .Scene { .. } => 1,
+        }
+        let source_id: u64 = match layer.source {
+            .Input { id } => id.value,
+            .Scene { id } => id.value,
+        }
+        rows.push(LayerRenderRow {
+            layer_id: layer.id.value,
+            source_kind,
+            source_id,
+            enabled: layer.enabled,
+            opacity: layer.opacity,
+            z_order: layer.z_order,
+        })
+    }
+    rows
+}

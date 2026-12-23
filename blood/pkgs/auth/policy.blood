@@ -1,0 +1,668 @@
+namespace freemix.auth
+
+/// Authorization roles from `crates/services/fm-auth/src/policy.rs`. The
+/// order matches the source exactly; grants are NOT a total chain (Graphics
+/// and Audio are incomparable, and Operator does not inherit EditProject).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum Role {
+    Viewer
+    Graphics
+    Audio
+    Operator
+    Admin
+}
+
+pub fn Role.token(role: Role) -> str {
+    match role {
+        .Viewer => "viewer"
+        .Graphics => "graphics"
+        .Audio => "audio"
+        .Operator => "operator"
+        .Admin => "admin"
+    }
+}
+
+pub fn Role.from_token(token: str) -> Option<Role> {
+    match token {
+        "viewer" => .Some(.Viewer)
+        "graphics" => .Some(.Graphics)
+        "audio" => .Some(.Audio)
+        "operator" => .Some(.Operator)
+        "admin" => .Some(.Admin)
+        _ => .None
+    }
+}
+
+pub fn Role.is_admin(role: Role) -> bool { role is .Admin }
+
+/// Least-privilege permissions from `policy.rs`.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum Permission {
+    ViewStatus
+    SelectPreview
+    Transition
+    ControlAudio
+    EditProject
+    ManageUsers
+}
+
+pub fn Permission.token(permission: Permission) -> str {
+    match permission {
+        .ViewStatus => "view_status"
+        .SelectPreview => "select_preview"
+        .Transition => "transition"
+        .ControlAudio => "control_audio"
+        .EditProject => "edit_project"
+        .ManageUsers => "manage_users"
+    }
+}
+
+pub fn Permission.from_token(token: str) -> Option<Permission> {
+    match token {
+        "view_status" => .Some(.ViewStatus)
+        "select_preview" => .Some(.SelectPreview)
+        "transition" => .Some(.Transition)
+        "control_audio" => .Some(.ControlAudio)
+        "edit_project" => .Some(.EditProject)
+        "manage_users" => .Some(.ManageUsers)
+        _ => .None
+    }
+}
+
+/// A target-free authorization category for an incoming command
+/// (`policy.rs`).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum CommandClass {
+    ViewStatus
+    SelectPreview
+    Transition
+    ControlAudio
+    EditProject
+    ManageUsers
+}
+
+pub fn CommandClass.required_permission(command: CommandClass) -> Permission {
+    match command {
+        .ViewStatus => .ViewStatus
+        .SelectPreview => .SelectPreview
+        .Transition => .Transition
+        .ControlAudio => .ControlAudio
+        .EditProject => .EditProject
+        .ManageUsers => .ManageUsers
+    }
+}
+
+/// Bitset of permissions (Copy, total, and suitable for model state).
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct PermissionSet { priv bits: u8 }
+
+pub fn PermissionSet.empty() -> PermissionSet { PermissionSet { bits: 0 } }
+
+pub fn PermissionSet.all() -> PermissionSet { PermissionSet { bits: 63 } }
+
+priv fn permission_bit(permission: Permission) -> u8 {
+    match permission {
+        .ViewStatus => 1
+        .SelectPreview => 2
+        .Transition => 4
+        .ControlAudio => 8
+        .EditProject => 16
+        .ManageUsers => 32
+    }
+}
+
+pub fn PermissionSet.single(permission: Permission) -> PermissionSet {
+    PermissionSet { bits: permission_bit(permission) }
+}
+
+pub fn PermissionSet.with(set: PermissionSet, permission: Permission) -> PermissionSet {
+    PermissionSet { bits: set.bits | permission_bit(permission) }
+}
+
+pub fn PermissionSet.contains(set: PermissionSet, permission: Permission) -> bool {
+    set.bits & permission_bit(permission) != 0
+}
+
+pub fn PermissionSet.union(left: PermissionSet, right: PermissionSet) -> PermissionSet {
+    PermissionSet { bits: left.bits | right.bits }
+}
+
+pub fn PermissionSet.intersect(left: PermissionSet, right: PermissionSet) -> PermissionSet {
+    PermissionSet { bits: left.bits & right.bits }
+}
+
+pub fn PermissionSet.difference(left: PermissionSet, right: PermissionSet) -> PermissionSet {
+    PermissionSet { bits: left.bits & (63 - right.bits) }
+}
+
+pub fn PermissionSet.is_empty(set: PermissionSet) -> bool { set.bits == 0 }
+
+pub fn PermissionSet.is_subset_of(subset: PermissionSet, superset: PermissionSet) -> bool {
+    subset.bits & superset.bits == subset.bits
+}
+
+pub fn PermissionSet.count(set: PermissionSet) -> u64 {
+    let n: u64 = 0
+    for p in [
+        Permission.ViewStatus,
+        Permission.SelectPreview,
+        Permission.Transition,
+        Permission.ControlAudio,
+        Permission.EditProject,
+        Permission.ManageUsers,
+    ] {
+        if set.contains(p) { n += 1 }
+    }
+    n
+}
+
+pub fn PermissionSet.permissions(set: PermissionSet) -> Vec<Permission> {
+    let out: Vec<Permission> = []
+    for p in [
+        Permission.ViewStatus,
+        Permission.SelectPreview,
+        Permission.Transition,
+        Permission.ControlAudio,
+        Permission.EditProject,
+        Permission.ManageUsers,
+    ] {
+        if set.contains(p) { out.push(p) }
+    }
+    out
+}
+
+/// Every fine-grained action the policy knows, each mapped to the permission
+/// set of its equivalent direct command. Mappings port `policy.rs` and the
+/// command-class table in `fm-control/src/lib.rs` / `action_authority.rs`.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum Action {
+    ViewStatus
+    SelectPreview
+    Transition
+    ControlAudio
+    EditProject
+    ManageUsers
+    Cut
+    Fade
+    AutoTransition
+    FadeToBlack
+    TakeOverlay
+    OverlayOff
+    TakeTitle
+    /// A title take that carries field values saves content as it switches:
+    /// primary Transition plus additional EditProject (source
+    /// `additional_command_class`), so only Admin satisfies it.
+    TakeTitleWithFields
+    TitleOffAir
+    PlaylistControl
+    Record
+    Stream
+    MediaTransport
+    ReplayLive
+    ReplayConfigure
+    AudioGain
+    AudioMute
+    AudioMixer
+    SetTitleFields
+    SetTitleAnimation
+    EditGrade
+    Undo
+    Redo
+    SetEditLock
+    ProjectSave
+    ProjectNew
+    ProjectOpen
+    ProjectClose
+    RunScript
+    CueGo
+    CueEdit
+    FireShortcut
+    DevicePairStart
+    DevicePairCancel
+    DeviceWebAccessStatus
+    DeviceRevoke
+    DeviceRename
+    DeviceEnable
+    DeviceDisable
+    RoleAssign
+    GuestViewTally
+    GuestViewProgram
+    GuestRequestTalk
+}
+
+/// The permission set `action` needs, independently of any principal.
+pub fn Action.required_permissions(action: Action) -> PermissionSet {
+    let empty: PermissionSet = PermissionSet.empty()
+    match action {
+        .ViewStatus => PermissionSet.single(.ViewStatus),
+        .SelectPreview => PermissionSet.single(.SelectPreview),
+        .Transition
+        | .Cut
+        | .Fade
+        | .AutoTransition
+        | .FadeToBlack
+        | .TakeOverlay
+        | .OverlayOff
+        | .TakeTitle
+        | .TitleOffAir
+        | .PlaylistControl
+        | .Record
+        | .Stream
+        | .MediaTransport
+        | .ReplayLive
+        | .CueGo
+        | .FireShortcut
+        | .RunScript => PermissionSet.single(.Transition),
+        .ControlAudio | .AudioGain | .AudioMute | .AudioMixer => {
+            PermissionSet.single(.ControlAudio)
+        }
+        .EditProject
+        | .ReplayConfigure
+        | .SetTitleFields
+        | .SetTitleAnimation
+        | .EditGrade
+        | .Undo
+        | .Redo
+        | .SetEditLock
+        | .ProjectSave
+        | .CueEdit => PermissionSet.single(.EditProject),
+        .ManageUsers
+        | .DevicePairStart
+        | .DevicePairCancel
+        | .DeviceWebAccessStatus
+        | .DeviceRevoke
+        | .DeviceRename
+        | .DeviceEnable
+        | .DeviceDisable
+        | .RoleAssign => PermissionSet.single(.ManageUsers),
+        .TakeTitleWithFields => {
+            PermissionSet.single(.Transition).with(.EditProject)
+        }
+        .ProjectNew | .ProjectOpen | .ProjectClose => {
+            PermissionSet.single(.EditProject).with(.ManageUsers)
+        }
+        .GuestViewTally | .GuestViewProgram | .GuestRequestTalk => {
+            PermissionSet.single(.ViewStatus)
+        }
+    }
+}
+
+/// The nearest source command class for diagnostics and legacy callers.
+pub fn Action.command_class(action: Action) -> CommandClass {
+    match action {
+        .ViewStatus | .GuestViewTally | .GuestViewProgram | .GuestRequestTalk => {
+            .ViewStatus
+        }
+        .SelectPreview => .SelectPreview,
+        .Transition
+        | .Cut
+        | .Fade
+        | .AutoTransition
+        | .FadeToBlack
+        | .TakeOverlay
+        | .OverlayOff
+        | .TakeTitle
+        | .TakeTitleWithFields
+        | .TitleOffAir
+        | .PlaylistControl
+        | .Record
+        | .Stream
+        | .MediaTransport
+        | .ReplayLive
+        | .CueGo
+        | .FireShortcut
+        | .RunScript => .Transition,
+        .ControlAudio | .AudioGain | .AudioMute | .AudioMixer => .ControlAudio,
+        .EditProject
+        | .ReplayConfigure
+        | .SetTitleFields
+        | .SetTitleAnimation
+        | .EditGrade
+        | .Undo
+        | .Redo
+        | .SetEditLock
+        | .ProjectSave
+        | .ProjectNew
+        | .ProjectOpen
+        | .ProjectClose
+        | .CueEdit => .EditProject,
+        .ManageUsers
+        | .DevicePairStart
+        | .DevicePairCancel
+        | .DeviceWebAccessStatus
+        | .DeviceRevoke
+        | .DeviceRename
+        | .DeviceEnable
+        | .DeviceDisable
+        | .RoleAssign => .ManageUsers,
+    }
+}
+
+/// The actions a remote guest may ask for even when a richer role is behind
+/// the token: tally/program status and a talk request only. Everything else
+/// is denied by a guest context regardless of role.
+pub fn Action.guest_allowed(action: Action) -> bool {
+    action is .ViewStatus | .GuestViewTally | .GuestViewProgram | .GuestRequestTalk
+}
+
+/// Explicit request context. Pairing and policy functions never read a
+/// clock; the context only marks the narrow remote-guest surface.
+@derive(Copy, Eq, Hash, Show)
+pub struct AccessContext { pub remote_guest: bool = false }
+
+pub fn AccessContext.local() -> AccessContext { AccessContext { remote_guest: false } }
+pub fn AccessContext.guest() -> AccessContext { AccessContext { remote_guest: true } }
+pub fn AccessContext.is_guest(context: AccessContext) -> bool { context.remote_guest }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PrincipalKind {
+    Authenticated
+    /// Explicit local-development identity. Production policy rejects it.
+    DevelopmentOnly
+}
+
+/// One authenticated identity and the union of its assigned roles.
+@derive(Eq, Show)
+pub struct Principal {
+    priv user_id: UserId
+    priv session_id: SessionId
+    priv roles: Vec<Role>
+    priv kind: PrincipalKind
+}
+
+fn normalize_roles(roles: Vec<Role>) -> Vec<Role> {
+    let out: Vec<Role> = []
+    for r in roles {
+        if !out.contains(r) { out.push(r) }
+    }
+    out
+}
+
+pub fn Principal.authenticated(user_id: UserId, session_id: SessionId, roles: Vec<Role>) -> Principal {
+    Principal {
+        user_id: user_id.clone(),
+        session_id: session_id.clone(),
+        roles: normalize_roles(roles.clone()),
+        kind: .Authenticated,
+    }
+}
+
+/// Creates an explicitly marked principal for local development only.
+pub fn Principal.development(user_id: UserId, session_id: SessionId, roles: Vec<Role>) -> Principal {
+    Principal {
+        user_id: user_id.clone(),
+        session_id: session_id.clone(),
+        roles: normalize_roles(roles.clone()),
+        kind: .DevelopmentOnly,
+    }
+}
+
+pub fn Principal.for_role(user_id: UserId, session_id: SessionId, role: Role) -> Principal {
+    let roles: Vec<Role> = []
+    roles.push(role)
+    Principal.authenticated(user_id, session_id, roles)
+}
+
+pub fn Principal.dev_for_role(user_id: UserId, session_id: SessionId, role: Role) -> Principal {
+    let roles: Vec<Role> = []
+    roles.push(role)
+    Principal.development(user_id, session_id, roles)
+}
+
+pub fn Principal.user_id(principal: Principal) -> UserId {
+    principal.user_id.clone()
+}
+
+pub fn Principal.session_id(principal: Principal) -> SessionId {
+    principal.session_id.clone()
+}
+
+pub fn Principal.roles(principal: Principal) -> Vec<Role> {
+    principal.roles.clone()
+}
+
+pub fn Principal.kind(principal: Principal) -> PrincipalKind { principal.kind }
+
+pub fn Principal.has_role(principal: Principal, role: Role) -> bool {
+    principal.roles.contains(role)
+}
+
+/// Role grants and the explicit development-principal switch (`policy.rs`).
+@derive(Eq, Show)
+pub struct Policy {
+    priv grants: Vec<RoleGrant>
+    priv allow_development_principals: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct RoleGrant {
+    pub role: Role
+    pub permissions: PermissionSet
+}
+
+/// The Phase 1 least-privilege production role matrix from `policy.rs`.
+pub fn Policy.production() -> Policy {
+    let grants: Vec<RoleGrant> = []
+    grants.push(RoleGrant {
+        role: .Viewer,
+        permissions: PermissionSet.single(.ViewStatus),
+    })
+    grants.push(RoleGrant {
+        role: .Graphics,
+        permissions: PermissionSet.single(.ViewStatus).with(.EditProject),
+    })
+    grants.push(RoleGrant {
+        role: .Audio,
+        permissions: PermissionSet.single(.ViewStatus).with(.ControlAudio),
+    })
+    grants.push(RoleGrant {
+        role: .Operator,
+        permissions: PermissionSet
+            .empty()
+            .with(.ViewStatus)
+            .with(.SelectPreview)
+            .with(.Transition)
+            .with(.ControlAudio),
+    })
+    grants.push(RoleGrant {
+        role: .Admin,
+        permissions: PermissionSet.all(),
+    })
+    Policy { grants, allow_development_principals: false }
+}
+
+/// The standard role matrix with explicitly enabled development identities.
+pub fn Policy.development() -> Policy {
+    Policy {
+        grants: Policy.production().grants,
+        allow_development_principals: true,
+    }
+}
+
+pub fn Policy.allow_development(policy: Policy) -> bool {
+    policy.allow_development_principals
+}
+
+pub fn Policy.permissions_for(policy: Policy, role: Role) -> PermissionSet {
+    for grant in policy.grants {
+        if grant.role == role { return grant.permissions }
+    }
+    PermissionSet.empty()
+}
+
+pub fn Policy.effective_permissions(policy: Policy, principal: Principal) -> PermissionSet {
+    let out: PermissionSet = PermissionSet.empty()
+    for role in principal.roles {
+        out = PermissionSet.union(out, policy.permissions_for(role))
+    }
+    out
+}
+
+/// Monotonicity question answered from the actual matrix: does `higher`
+/// grant every permission `lower` grants?
+pub fn Policy.role_dominates(policy: Policy, higher: Role, lower: Role) -> bool {
+    PermissionSet.is_subset_of(policy.permissions_for(lower), policy.permissions_for(higher))
+}
+
+pub fn Policy.permits(policy: Policy, principal: Principal, permission: Permission) -> bool {
+    if principal.kind is .DevelopmentOnly && !policy.allow_development_principals {
+        return false
+    }
+    policy.effective_permissions(principal).contains(permission)
+}
+
+pub fn Policy.can_command(policy: Policy, principal: Principal, command: CommandClass) -> bool {
+    policy.permits(principal, command.required_permission())
+}
+
+/// Explains a denied action without mutating any state. `None` means allowed.
+pub fn Policy.check_action(
+    policy: Policy,
+    principal: Principal,
+    action: Action,
+    context: AccessContext,
+) -> Option<DenialReason> {
+    if principal.kind is .DevelopmentOnly && !policy.allow_development_principals {
+        return .Some(.DevelopmentPrincipalDisabled)
+    }
+    if context.remote_guest && !action.guest_allowed() {
+        return .Some(.GuestActionDenied)
+    }
+    let required: PermissionSet = action.required_permissions()
+    let effective: PermissionSet = policy.effective_permissions(principal)
+    if !PermissionSet.is_subset_of(required, effective) {
+        return .Some(.MissingPermission)
+    }
+    .None
+}
+
+/// Pure, total authorization predicate over a principal.
+pub fn Policy.can(
+    policy: Policy,
+    principal: Principal,
+    action: Action,
+    context: AccessContext,
+) -> bool {
+    policy.check_action(principal, action, context) is .None
+}
+
+/// Pure role-only predicate (ignores principal kind).
+pub fn Policy.can_role(policy: Policy, role: Role, action: Action, context: AccessContext) -> bool {
+    if context.remote_guest && !action.guest_allowed() {
+        return false
+    }
+    PermissionSet.is_subset_of(action.required_permissions(), policy.permissions_for(role))
+}
+
+/// Scripts/cues/shortcut fires start automation (their own `transition`
+/// class) and may only perform actions the principal could perform directly.
+/// `action_permissions` is the union of the classes of every action the run
+/// can ask for (see `fm-control/src/action_authority.rs`).
+pub fn Policy.can_run_automation(
+    policy: Policy,
+    principal: Principal,
+    action_permissions: PermissionSet,
+    context: AccessContext,
+) -> bool {
+    if context.remote_guest {
+        return false
+    }
+    if principal.kind is .DevelopmentOnly && !policy.allow_development_principals {
+        return false
+    }
+    let required: PermissionSet = PermissionSet
+        .single(.Transition)
+        .union(action_permissions)
+    let effective: PermissionSet = policy.effective_permissions(principal)
+    PermissionSet.is_subset_of(required, effective)
+}
+
+/// Authorizes a legacy target-free command class, failing with the source's
+/// structured denial.
+pub fn Policy.authorize(
+    policy: Policy,
+    principal: Principal,
+    command: CommandClass,
+) -> () fails { AuthorizationDenial } {
+    let required: Permission = command.required_permission()
+    if principal.kind is .DevelopmentOnly && !policy.allow_development_principals {
+        fail AuthorizationDenial {
+            command,
+            required,
+            reason: .DevelopmentPrincipalDisabled,
+        }
+    }
+    if !policy.effective_permissions(principal).contains(required) {
+        fail AuthorizationDenial {
+            command,
+            required,
+            reason: .MissingPermission,
+        }
+    }
+}
+
+/// Authorizes a fine-grained action in an explicit context.
+pub fn Policy.authorize_action(
+    policy: Policy,
+    principal: Principal,
+    action: Action,
+    context: AccessContext,
+) -> () fails { ActionDenial } {
+    match policy.check_action(principal, action, context) {
+        .None => (),
+        .Some(reason) => {
+            fail ActionDenial {
+                action,
+                required: action.required_permissions(),
+                reason,
+            }
+        },
+    }
+}
+
+/// Authorizes an automation start (script run, cue GO, shortcut fire).
+pub fn Policy.authorize_automation(
+    policy: Policy,
+    principal: Principal,
+    action_permissions: PermissionSet,
+    context: AccessContext,
+) -> () fails { ActionDenial } {
+    if policy.can_run_automation(principal, action_permissions, context) {
+        return
+    }
+    let reason: DenialReason = if context.remote_guest {
+        .GuestActionDenied
+    } else if principal.kind is .DevelopmentOnly && !policy.allow_development_principals {
+        .DevelopmentPrincipalDisabled
+    } else {
+        .MissingPermission
+    }
+    fail ActionDenial {
+        action: .RunScript,
+        required: PermissionSet.single(.Transition).union(action_permissions),
+        reason,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DenialReason {
+    MissingPermission
+    DevelopmentPrincipalDisabled
+    GuestActionDenied
+}
+
+/// A target-free command denial matching the source's struct.
+@derive(Copy, Eq, Show, std.Json)
+pub struct AuthorizationDenial {
+    pub command: CommandClass
+    pub required: Permission
+    pub reason: DenialReason
+}
+
+/// A fine-grained action denial.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ActionDenial {
+    pub action: Action
+    pub required: PermissionSet
+    pub reason: DenialReason
+}

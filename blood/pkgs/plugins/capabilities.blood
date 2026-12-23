@@ -1,0 +1,145 @@
+namespace freemix.plugins
+
+// Capability negotiation between a plugin's requested grants and the host's
+// deterministic PermissionPolicy. Policy is default-deny and explicit deny
+// overrides allow; negotiation computes granted = requested ∩ effective policy
+// bits so a granted permission is always a subset of both the request and the
+// host policy's effective permission bits.
+
+/// Whether a requested capability was fully, partially, or never granted.
+@derive(Copy, Eq, Show)
+pub enum GrantStatus { Granted, Partial, Denied }
+
+/// One audited negotiation decision.
+@derive(Eq, Show)
+pub struct NegotiatedCapability {
+    pub capability: freemix.plugin_api.GrantCapability
+    pub resource: str
+    pub requested_permissions: u32
+    pub granted_permissions: u32
+    pub policy_effective_permissions: u32
+    pub status: GrantStatus
+    pub reason: freemix.plugin_api.PolicyReason
+}
+
+/// Result of negotiating every requested grant against one host policy.
+@derive(Eq, Show)
+pub struct CapabilityNegotiation {
+    pub granted: Vec<freemix.plugin_api.CapabilityGrant>
+    pub decisions: Vec<NegotiatedCapability>
+    pub requested_count: u64
+    pub granted_count: u64
+    pub denied_count: u64
+}
+
+pub fn CapabilityNegotiation.granted(negotiation: CapabilityNegotiation) -> Vec<freemix.plugin_api.CapabilityGrant> {
+    negotiation.granted.clone()
+}
+
+pub fn CapabilityNegotiation.decisions(negotiation: CapabilityNegotiation) -> Vec<NegotiatedCapability> {
+    negotiation.decisions.clone()
+}
+
+pub fn CapabilityNegotiation.granted_count(negotiation: CapabilityNegotiation) -> u64 {
+    negotiation.granted_count
+}
+
+pub fn CapabilityNegotiation.denied_count(negotiation: CapabilityNegotiation) -> u64 {
+    negotiation.denied_count
+}
+
+pub fn CapabilityNegotiation.is_empty(negotiation: CapabilityNegotiation) -> bool {
+    negotiation.granted_count == 0
+}
+
+/// Negotiates requested grants against a host policy. Invalid requests are
+/// denied with `InvalidRequest`; partial permission subsets are granted with
+/// `GrantStatus.Partial`; zero permitted bits are never added to `granted`.
+pub fn negotiate_capabilities(
+    requests: Vec<freemix.plugin_api.CapabilityGrant>,
+    policy: freemix.plugin_api.PermissionPolicy,
+) -> CapabilityNegotiation {
+    let granted: Vec<freemix.plugin_api.CapabilityGrant> = Vec.new()
+    let decisions: Vec<NegotiatedCapability> = Vec.new()
+    let granted_count: u64 = 0
+    let denied_count: u64 = 0
+    for request in requests {
+        let decision = freemix.plugin_api.PermissionPolicy.evaluate(policy.clone(), request.clone())
+        let effective = request.permissions & decision.effective_permissions
+        let status: GrantStatus = if effective == 0 {
+            .Denied
+        } else if decision.allowed && effective == request.permissions {
+            .Granted
+        } else {
+            .Partial
+        }
+        if effective != 0 {
+            let grant = freemix.plugin_api.CapabilityGrant {
+                capability: request.capability,
+                permissions: effective,
+                resource: request.resource.clone(),
+            }
+            granted.push(grant)
+        }
+        if status is .Denied { denied_count += 1 } else { granted_count += 1 }
+        decisions.push(NegotiatedCapability {
+            capability: request.capability,
+            resource: request.resource.clone(),
+            requested_permissions: request.permissions,
+            granted_permissions: effective,
+            policy_effective_permissions: decision.effective_permissions,
+            status,
+            reason: decision.reason,
+        })
+    }
+    CapabilityNegotiation {
+        granted,
+        decisions,
+        requested_count: requests.len(),
+        granted_count,
+        denied_count,
+    }
+}
+
+/// Whether one grant is fully covered by the policy's effective permissions.
+pub fn grant_within_policy(
+    policy: freemix.plugin_api.PermissionPolicy,
+    grant: freemix.plugin_api.CapabilityGrant,
+) -> bool {
+    let decision = freemix.plugin_api.PermissionPolicy.evaluate(policy, grant.clone())
+    decision.allowed
+        && (grant.permissions & decision.effective_permissions) == grant.permissions
+        && grant.permissions != 0
+}
+
+/// Whether every negotiated grant stays within the host policy ceiling.
+pub fn grants_within_policy(
+    policy: freemix.plugin_api.PermissionPolicy,
+    grants: Vec<freemix.plugin_api.CapabilityGrant>,
+) -> bool {
+    for grant in grants {
+        if !grant_within_policy(policy.clone(), grant.clone()) { return false }
+    }
+    true
+}
+
+/// Returns the subset of `grants` that remain allowed after a policy update,
+/// intersected bitwise with each grant's new effective policy bits.
+pub fn reverify_grants(
+    previous: Vec<freemix.plugin_api.CapabilityGrant>,
+    policy: freemix.plugin_api.PermissionPolicy,
+) -> Vec<freemix.plugin_api.CapabilityGrant> {
+    let out: Vec<freemix.plugin_api.CapabilityGrant> = Vec.new()
+    for grant in previous {
+        let decision = freemix.plugin_api.PermissionPolicy.evaluate(policy.clone(), grant.clone())
+        let effective = grant.permissions & decision.effective_permissions
+        if effective != 0 {
+            out.push(freemix.plugin_api.CapabilityGrant {
+                capability: grant.capability,
+                permissions: effective,
+                resource: grant.resource.clone(),
+            })
+        }
+    }
+    out
+}

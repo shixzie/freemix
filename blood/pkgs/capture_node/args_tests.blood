@@ -1,0 +1,341 @@
+namespace freemix.capture_node
+
+priv fn at_words(values: Vec<str>) -> Vec<str> {
+    values.clone()
+}
+
+priv fn at_error_of(words: Vec<str>) -> str {
+    try {
+        let _ = parse_args(words)?
+        "unexpected success".clone()
+    } catch {
+        error => ArgsError.message(error)
+    }
+}
+
+priv fn at_serve(words: Vec<str>) -> ServeConfig fails { ArgsError } {
+    match parse_args(words)? {
+        .Serve(config) => config
+        .Help => fail ArgsError.UnexpectedArgument { argument: "help".clone() }
+        .Version => fail ArgsError.UnexpectedArgument { argument: "version".clone() }
+        .Cameras(_) => fail ArgsError.UnexpectedArgument { argument: "cameras".clone() }
+        .CameraSmoke(_) => fail ArgsError.UnexpectedArgument { argument: "camera-smoke".clone() }
+        .AudioInputs(_) => fail ArgsError.UnexpectedArgument { argument: "audio-inputs".clone() }
+        .AudioSmoke(_) => fail ArgsError.UnexpectedArgument { argument: "audio-smoke".clone() }
+    }
+}
+
+test "parses help and version forms and rejects extra arguments" {
+    assert parse_args(["help"].to_vec())? == Command.Help
+    assert parse_args(["--help"].to_vec())? == Command.Help
+    assert parse_args(["-h"].to_vec())? == Command.Help
+    assert parse_args(["version"].to_vec())? == Command.Version
+    assert parse_args(["--version"].to_vec())? == Command.Version
+    assert parse_args(["-V"].to_vec())? == Command.Version
+    assert at_error_of(Vec.new<str>()) == "a command is required"
+    assert at_error_of(["frobnicate"].to_vec()) == "unknown command `frobnicate`"
+    assert at_error_of(["help", "extra"].to_vec()) == "unexpected argument `extra`"
+    assert help_text().contains("cameras [--request-permission] [--helper <PATH>]")
+    assert help_text().contains("camera-smoke --source-index <INDEX>")
+    assert help_text().contains("never prompts unless")
+    assert help_text().contains("--broker-connect")
+    assert help_text().contains("--sim")
+    assert version_text().contains("freemix-capture-node")
+    assert version_text().contains(VERSION)
+}
+
+test "cameras diagnostics parse and reject duplicates and missing values" {
+    assert parse_args(["cameras"].to_vec())? == Command.Cameras(CameraConfig {
+        request_permission: false,
+        helper: .None,
+    })
+    assert parse_args(["cameras", "--request-permission", "--helper", "/Applications/FreeMix.app/Contents/Helpers/camera"].to_vec())?
+        == Command.Cameras(CameraConfig {
+            request_permission: true,
+            helper: .Some("/Applications/FreeMix.app/Contents/Helpers/camera".clone()),
+        })
+    assert parse_args(["cameras", "--helper=/tmp/cam"].to_vec())?
+        == Command.Cameras(CameraConfig { request_permission: false, helper: .Some("/tmp/cam".clone()) })
+    assert at_error_of(["cameras", "--request-permission", "--request-permission"].to_vec()) == "option `--request-permission` was provided twice"
+    assert at_error_of(["cameras", "--helper", "a", "--helper", "b"].to_vec()) == "option `--helper` was provided twice"
+    assert at_error_of(["cameras", "--helper", "--request-permission"].to_vec()) == "missing value for camera helper path"
+    assert at_error_of(["cameras", "--helper", "-h"].to_vec()) == "missing value for camera helper path"
+    assert at_error_of(["cameras", "--helper", "   "].to_vec()) == "camera helper path must not be blank"
+    assert at_error_of(["cameras", "--bogus"].to_vec()) == "unknown option `--bogus`"
+    assert at_error_of(["cameras", "stray"].to_vec()) == "unexpected argument `stray`"
+    assert at_error_of(["cameras", "--request-permission=yes"].to_vec()).contains("does not take a value")
+}
+
+test "camera smoke configuration bounds frames timeout and required source" {
+    match parse_args(["camera-smoke", "--source-index", "2"].to_vec())? {
+        .CameraSmoke(config) => {
+            assert config.source_index == 2u64
+            assert config.format_index == 0u64
+            assert config.frames == DEFAULT_CAMERA_SMOKE_FRAMES
+            assert config.timeout_ms == DEFAULT_CAMERA_SMOKE_TIMEOUT_MS
+            assert config.helper is .None
+        }
+        _ => assert false,
+    }
+    match parse_args(["camera-smoke", "--source-index", "1", "--format-index", "3", "--frames", "2", "--timeout-ms", "1500", "--helper", "/tmp/camera-helper"].to_vec())? {
+        .CameraSmoke(config) => {
+            assert config.source_index == 1u64
+            assert config.format_index == 3u64
+            assert config.frames == 2u64
+            assert config.timeout_ms == 1_500u64
+            assert config.helper == Option.Some("/tmp/camera-helper".clone())
+        }
+        _ => assert false,
+    }
+    assert at_error_of(["camera-smoke"].to_vec()) == "required option --source-index is missing"
+    assert at_error_of(["camera-smoke", "--source-index", "0", "--frames", "0"].to_vec()).contains("must be between 1 and 300")
+    assert at_error_of(["camera-smoke", "--source-index", "0", "--frames", "301"].to_vec()).contains("must be between 1 and 300")
+    assert at_error_of(["camera-smoke", "--source-index", "x"].to_vec()) == "invalid camera source index value `x`"
+    assert at_error_of(["camera-smoke", "--source-index", "0", "--timeout-ms", "999"].to_vec()).contains("must be between 1000 and 60000")
+    assert at_error_of(["camera-smoke", "--source-index", "0", "--format-index"].to_vec()) == "missing value for camera format index"
+    assert at_error_of(["camera-smoke", "--source-index", "0", "--source-index", "1"].to_vec()) == "option `--source-index` was provided twice"
+}
+
+test "audio smoke configuration parses required fields and bounds" {
+    match parse_args(["audio-smoke", "--stable-key", "mic-1", "--sample-rate", "48000", "--channels", "2"].to_vec())? {
+        .AudioSmoke(config) => {
+            assert config.stable_key == "mic-1"
+            assert config.sample_rate == 48_000u32
+            assert config.channels == 2u8
+            assert config.blocks == DEFAULT_AUDIO_SMOKE_BLOCKS
+            assert config.timeout_ms == DEFAULT_CAMERA_SMOKE_TIMEOUT_MS
+        }
+        _ => assert false,
+    }
+    match parse_args(["audio-smoke", "--stable-key", "mic-1", "--sample-rate", "44100", "--channels", "1", "--blocks", "5", "--timeout-ms", "1500", "--helper", "/tmp/audio"].to_vec())? {
+        .AudioSmoke(config) => {
+            assert config.sample_rate == 44_100u32
+            assert config.channels == 1u8
+            assert config.blocks == 5u64
+            assert config.timeout_ms == 1_500u64
+            assert config.helper == Option.Some("/tmp/audio".clone())
+        }
+        _ => assert false,
+    }
+    assert at_error_of(["audio-smoke", "--sample-rate", "48000", "--channels", "2"].to_vec()) == "required option --stable-key is missing"
+    assert at_error_of(["audio-smoke", "--stable-key", "k", "--channels", "2"].to_vec()) == "required option --sample-rate is missing"
+    assert at_error_of(["audio-smoke", "--stable-key", "k", "--sample-rate", "48000"].to_vec()) == "required option --channels is missing"
+    assert at_error_of(["audio-smoke", "--stable-key", "k", "--sample-rate", "48000", "--channels", "300"].to_vec()) == "invalid audio channel count value `300`"
+    assert at_error_of(["audio-smoke", "--stable-key", "k", "--sample-rate", "48000", "--channels", "2", "--blocks", "1001"].to_vec()).contains("must be between 1 and 1000")
+    assert at_error_of(["audio-inputs", "--request-permission", "--request-permission"].to_vec()) == "option `--request-permission` was provided twice"
+    assert parse_args(["audio-inputs"].to_vec())? == Command.AudioInputs(AudioConfig { request_permission: false, helper: .None })
+}
+
+test "serve defaults and overrides parse with backoff validation" {
+    let config = at_serve(["serve", "--endpoint", "local.sock", "--session-id", "user-7"].to_vec())?
+    assert config.session_id == "user-7"
+    assert config.endpoint == "local.sock"
+    assert config.max_publications == DEFAULT_MAX_PUBLICATIONS
+    assert config.backoff.initial_ms == DEFAULT_INITIAL_BACKOFF_MS
+    assert config.backoff.maximum_ms == DEFAULT_MAX_BACKOFF_MS
+    assert config.node_id == "user-7"
+    assert config.node_name == DEFAULT_NODE_NAME
+    assert config.cameras.len() == 0u64
+    assert config.format is .None
+    assert config.audio_map == AudioMappingSpec.Direct
+    assert config.audio_channels == 2u64
+    assert config.audio_gain_millidb == 0i64
+    assert !config.audio_mute
+    assert config.protocol == OutputProtocol.Omt
+    assert config.broker == BrokerTransport.Connect { endpoint: BrokerEndpoint { host: "127.0.0.1".clone(), port: 9_000u16 } }
+    assert !config.simulate && !config.demo
+
+    let custom = at_serve(["serve", "--session-id", "user-7", "--endpoint", "pipe", "--max-publications", "8", "--initial-backoff-ms", "50", "--max-backoff-ms", "400"].to_vec())?
+    assert custom.max_publications == 8u64
+    assert custom.backoff == BackoffPolicy { initial_ms: 50u64, maximum_ms: 400u64 }
+
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--max-publications", "0"].to_vec()) == "publication limit 0 must be between 1 and 256"
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--max-publications", "257"].to_vec()) == "publication limit 257 must be between 1 and 256"
+    assert at_error_of(["serve", "--endpoint", "e"].to_vec()) == "required option --session-id is missing"
+    assert at_error_of(["serve", "--session-id", "u"].to_vec()) == "required option --endpoint is missing"
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--endpoint", "other"].to_vec()) == "option `--endpoint` was provided twice"
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--max-publications", "x"].to_vec()) == "invalid maximum publications value `x`"
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--initial-backoff-ms", "0"].to_vec()) == "initial reconnect backoff must be nonzero"
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--initial-backoff-ms", "500", "--max-backoff-ms", "100"].to_vec()) == "initial reconnect backoff 500 ms exceeds maximum 100 ms"
+    assert at_error_of(["serve", "--session-id", " ", "--endpoint", "e"].to_vec()) == "session id must not be blank"
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--bogus"].to_vec()) == "unknown option `--bogus`"
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "stray"].to_vec()) == "unexpected argument `stray`"
+}
+
+test "serve extended capture options parse into typed config" {
+    let config = at_serve([
+        "serve",
+        "--session-id", "user-7",
+        "--endpoint", "local.sock",
+        "--node-id", "node-a",
+        "--node-name", "Stage Left",
+        "--camera", "0",
+        "--camera", "id:12",
+        "--camera", "name:Lobby Cam",
+        "--camera", "key:fake:1",
+        "--format", "1280x720@60/1:nv12:p",
+        "--fps", "30000/1001",
+        "--audio-input", "macos.avfoundation.audio.v1.2",
+        "--audio-map", "map:0>1,1>0",
+        "--audio-channels", "2",
+        "--audio-gain-millidb", "-6000",
+        "--audio-mute",
+        "--protocol", "omt",
+        "--broker-listen", "127.0.0.1:9100",
+        "--sim",
+    ].to_vec())?
+    assert config.node_id == "node-a"
+    assert config.node_name == "Stage Left"
+    assert config.cameras == [
+        CameraSelector.Index { index: 0u64 },
+        CameraSelector.DeviceId { id: 12u64 },
+        CameraSelector.Name { name: "Lobby Cam".clone() },
+        CameraSelector.StableKey { key: "fake:1".clone() },
+    ].to_vec()
+    assert config.format == Option.Some(freemix.io.CaptureFormat {
+        width: 1280u64,
+        height: 720u64,
+        rate: freemix.types.FrameRate { num: 60u64, den: 1u64 },
+        pixel_format: .Nv12,
+        scan: .Progressive,
+    })
+    assert config.fps == Option.Some(freemix.types.FrameRate { num: 30_000u64, den: 1_001u64 })
+    assert config.audio_input == Option.Some("macos.avfoundation.audio.v1.2".clone())
+    assert config.audio_map == AudioMappingSpec.Explicit { pairs: [
+        AudioMapPair { source: 0u64, dest: 1u64 },
+        AudioMapPair { source: 1u64, dest: 0u64 },
+    ].to_vec() }
+    assert config.audio_gain_millidb == -6_000i64
+    assert config.audio_mute
+    assert config.broker == BrokerTransport.Listen { endpoint: BrokerEndpoint { host: "127.0.0.1".clone(), port: 9_100u16 } }
+    assert config.simulate && !config.demo && config.wants_simulation()
+    assert config.requested_target().width == 1280u64
+
+    let mono = at_serve(["serve", "--session-id", "u", "--endpoint", "e", "--audio-map", "mono", "--audio-channels", "2"].to_vec())?
+    assert mono.audio_map == AudioMappingSpec.MonoFold
+    let stereo = at_serve(["serve", "--session-id", "u", "--endpoint", "e", "--audio-map", "stereo", "--fps", "30"].to_vec())?
+    assert stereo.audio_map == AudioMappingSpec.StereoFold
+    assert stereo.fps == Option.Some(freemix.types.FrameRate { num: 30u64, den: 1u64 })
+    let full_token = at_serve(["serve", "--session-id", "u", "--endpoint", "e", "--format", "640x360@25/1:mjpeg:tff"].to_vec())?
+    match full_token.format {
+        .Some(format) => {
+            assert format.width == 640u64
+            assert format.pixel_format == .Mjpeg
+            assert format.scan == .InterlacedTff
+        }
+        .None => assert false,
+    }
+    let shorthand = at_serve(["serve", "--session-id", "u", "--endpoint", "e", "--format", "800x600"].to_vec())?
+    match shorthand.format {
+        .Some(format) => {
+            assert format.width == 800u64
+            assert format.height == 600u64
+            assert format.rate.num == 30u64
+            assert format.pixel_format == .Yuyv
+        }
+        .None => assert false,
+    }
+    let connect = at_serve(["serve", "--session-id", "u", "--endpoint", "e", "--broker-connect", "10.0.0.2:7000", "--demo", "--protocol", "hls"].to_vec())?
+    assert connect.broker == BrokerTransport.Connect { endpoint: BrokerEndpoint { host: "10.0.0.2".clone(), port: 7_000u16 } }
+    assert connect.demo && connect.wants_simulation()
+    assert connect.protocol == OutputProtocol.Hls
+}
+
+test "serve rejects invalid extended capture options" {
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--camera", ""].to_vec()) == "camera selector must not be blank"
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--camera", "index:x"].to_vec()).contains("is not an integer")
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--camera", "name:"].to_vec()).contains("must not be blank")
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--format", "10x10@30"].to_vec()).contains("input format")
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--format", "1920x1080@30:bad"].to_vec()).contains("input format pixel")
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--fps", "300"].to_vec()).contains("must not exceed 240 fps")
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--fps", "0"].to_vec()).contains("must be nonzero")
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--protocol", "ftp"].to_vec()).contains("expected omt, hls, rtmp, or srt")
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--audio-map", "map:0>0,1>0"].to_vec()).contains("listed twice")
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--audio-map", "map:0-1"].to_vec()).contains("must use SRC>DST")
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--audio-map", "bogus"].to_vec()).contains("unknown audio mapping")
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--audio-channels", "0"].to_vec()).contains("must be between 1 and 32")
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--audio-gain-millidb", "12001"].to_vec()).contains("between -96000 and 12000")
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--audio-gain-millidb", "x"].to_vec()) == "invalid audio gain value `x`"
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--broker-connect", "bad"].to_vec()).contains("expected HOST:PORT")
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--broker-connect", "host:0"].to_vec()).contains("between 1 and 65535")
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--broker-listen", "127.0.0.1:9000", "--broker-connect", "127.0.0.1:9001"].to_vec()).contains("cannot be combined")
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--sim", "--sim"].to_vec()) == "option `--sim` was provided twice"
+    assert at_error_of(["serve", "--session-id", "u", "--endpoint", "e", "--audio-mute", "--audio-mute"].to_vec()) == "option `--audio-mute` was provided twice"
+    let many: Vec<str> = ["serve", "--session-id", "u", "--endpoint", "e"].to_vec()
+    let i: u64 = 0u64
+    while i < 17u64 {
+        many.push("--camera".clone())
+        many.push("0".clone())
+        i += 1u64
+    }
+    assert at_error_of(many).contains("camera selector count")
+}
+
+priv fn at_token_text(pick: u64, mut t: std.Tape) -> str {
+    match pick {
+        0u64 => "serve".clone(),
+        1u64 => "cameras".clone(),
+        2u64 => "camera-smoke".clone(),
+        3u64 => "audio-inputs".clone(),
+        4u64 => "audio-smoke".clone(),
+        5u64 => "--session-id".clone(),
+        6u64 => "--endpoint".clone(),
+        7u64 => "--camera".clone(),
+        8u64 => "--format".clone(),
+        9u64 => "--audio-map".clone(),
+        10u64 => "--sim".clone(),
+        11u64 => "--bogus".clone(),
+        12u64 => "--max-publications".clone(),
+        _ => {
+            let n = t.uint_span(0u64, 5u64)
+            match n {
+                0u64 => "0".clone(),
+                1u64 => "30".clone(),
+                2u64 => "direct".clone(),
+                3u64 => "name:Cam".clone(),
+                _ => "value".clone(),
+            }
+        }
+    }
+}
+
+test "CLI parser never traps on random token sequences" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let args: Vec<str> = []
+        let count = t.uint_span(0u64, 8u64)
+        let i: u64 = 0u64
+        while i < count {
+            let pick = t.uint_span(0u64, 13u64)
+            args.push(at_token_text(pick, mut t))
+            i += 1u64
+        }
+        match (try parse_args(args)) {
+            .Ok(command) => {
+                match command {
+                    .Serve(config) => {
+                        assert config.session_id.len() > 0u64
+                        assert config.max_publications >= 1u64 && config.max_publications <= MAX_PUBLICATIONS
+                    }
+                    _ => ()
+                }
+            }
+            .Err(error) => assert ArgsError.message(error).len() > 0u64,
+        }
+    }
+}
+
+test "camera selector labels roundtrip parse results" {
+    let selectors = [
+        CameraSelector.Index { index: 0u64 },
+        CameraSelector.Index { index: 42u64 },
+        CameraSelector.DeviceId { id: 7u64 },
+        CameraSelector.Name { name: "Lobby Cam".clone() },
+        CameraSelector.StableKey { key: "fake:1".clone() },
+    ].to_vec()
+    for selector in selectors {
+        let parsed = CameraSelector.parse(selector.label())?
+        assert parsed == selector
+    }
+    assert CameraSelector.parse("3")? == CameraSelector.Index { index: 3u64 }
+    assert CameraSelector.parse("Lobby")? == CameraSelector.Name { name: "Lobby".clone() }
+}

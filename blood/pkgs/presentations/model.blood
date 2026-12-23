@@ -1,0 +1,408 @@
+namespace freemix.presentations
+
+// Presentation model errors and structural validation.
+//
+// Ported from `crates/features/fm-presentations/src/model.rs` and extended
+// with the slide content model (title/body blocks, bullets, background,
+// media placeholders, and deck slide dimensions).
+
+pub const MAX_SLIDE_TITLE_BYTES: u64 = 256
+pub const MAX_NOTES_BYTES: u64 = 8 * 1024
+
+@derive(Eq, Show)
+pub enum IdError {
+    Zero
+}
+
+pub fn IdError.message(e: IdError) -> str {
+    match e {
+        .Zero => "presentation IDs must be non-zero"
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DocumentId { pub value: u64 }
+
+pub fn DocumentId.new(value: u64) -> DocumentId fails { IdError } {
+    if value == 0 { fail IdError.Zero }
+    DocumentId { value }
+}
+
+pub fn DocumentId.one() -> DocumentId { DocumentId { value: 1 } }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DeckId { pub value: u64 }
+
+pub fn DeckId.new(value: u64) -> DeckId fails { IdError } {
+    if value == 0 { fail IdError.Zero }
+    DeckId { value }
+}
+
+pub fn DeckId.one() -> DeckId { DeckId { value: 1 } }
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SlideId { pub value: u64 }
+
+pub fn SlideId.new(value: u64) -> SlideId fails { IdError } {
+    if value == 0 { fail IdError.Zero }
+    SlideId { value }
+}
+
+pub fn SlideId.one() -> SlideId { SlideId { value: 1 } }
+
+@derive(Copy, Eq, Ord, Show)
+pub struct SlideDimensions {
+    pub width_emu: u64,
+    pub height_emu: u64,
+}
+
+pub fn SlideDimensions.new(width_emu: u64, height_emu: u64) -> SlideDimensions fails { ModelError } {
+    if width_emu == 0 || height_emu == 0 {
+        fail ModelError.InvalidDimensions { width_emu, height_emu }
+    }
+    SlideDimensions { width_emu, height_emu }
+}
+
+pub fn SlideDimensions.widescreen() -> SlideDimensions {
+    SlideDimensions { width_emu: 9_144_000, height_emu: 5_143_500 }
+}
+
+pub fn SlideDimensions.standard_4_3() -> SlideDimensions {
+    SlideDimensions { width_emu: 9_144_000, height_emu: 6_858_000 }
+}
+
+// Width-to-height ratio in milli-units (1600 for 16:10, 1777 for 16:9).
+pub fn SlideDimensions.aspect_milli(d: SlideDimensions) -> u64 {
+    if d.height_emu == 0 { return 0 }
+    d.width_emu * 1000 / d.height_emu
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextRole {
+    Body
+    Caption
+    Title
+    Subtitle
+}
+
+@derive(Eq, Show)
+pub struct Bullet {
+    pub text: str,
+    pub level: u8,
+}
+
+@derive(Eq, Show)
+pub struct TextBlock {
+    pub role: TextRole,
+    pub text: str,
+    pub bullets: Vec<Bullet>,
+}
+
+pub fn TextBlock.paragraph(role: TextRole, text: str) -> TextBlock {
+    TextBlock { role, text: text.clone(), bullets: [] }
+}
+
+pub fn TextBlock.bullet_list(role: TextRole, text: str, bullets: Vec<Bullet>) -> TextBlock {
+    TextBlock { role, text: text.clone(), bullets: bullets.clone() }
+}
+
+@derive(Eq, Show)
+pub enum SlideBackground {
+    Color { r: u8, g: u8, b: u8, a: u8 }
+    ThemeToken { token: str }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum MediaKind { Image, Video, Audio, Chart, Table }
+
+@derive(Eq, Show)
+pub struct MediaPlaceholder {
+    pub kind: MediaKind,
+    pub media_type: str,
+    pub alternative_text: str,
+}
+
+@derive(Eq, Show)
+pub struct SlideImage {
+    pub media_type: str,
+    pub bytes: Vec<u8>,
+    pub alternative_text: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct PresenterNotes {
+    pub text: str,
+}
+
+pub fn PresenterNotes.new(text: str) -> PresenterNotes {
+    PresenterNotes { text: text.clone() }
+}
+
+pub fn PresenterNotes.as_str(n: PresenterNotes) -> str {
+    n.text.clone()
+}
+
+@derive(Eq, Show)
+pub struct BuildStep {
+    pub description: str,
+}
+
+@derive(Eq, Show)
+pub enum LinkTarget {
+    Uri { uri: str }
+    Slide { slide: SlideId }
+}
+
+@derive(Eq, Show)
+pub struct SlideLink {
+    pub label: str,
+    pub target: LinkTarget,
+    pub available_after_build: u64,
+}
+
+@derive(Eq, Show)
+pub struct Slide {
+    pub id: SlideId,
+    pub title: str,
+    pub blocks: Vec<TextBlock>,
+    pub image: Option<SlideImage>,
+    pub presenter_notes: Option<PresenterNotes>,
+    pub background: Option<SlideBackground>,
+    pub media: Option<MediaPlaceholder>,
+    pub build_steps: Vec<BuildStep>,
+    pub links: Vec<SlideLink>,
+    pub auto_advance_ms: Option<u64>,
+    pub section: Option<str>,
+    pub hidden: bool,
+}
+
+// A blank slide with empty content and the given ID.
+pub fn Slide.blank(id: SlideId) -> Slide {
+    Slide {
+        id,
+        title: "",
+        blocks: [],
+        image: .None,
+        presenter_notes: .None,
+        background: .None,
+        media: .None,
+        build_steps: [],
+        links: [],
+        auto_advance_ms: .None,
+        section: .None,
+        hidden: false,
+    }
+}
+
+// A slide with a title and one body text block.
+pub fn Slide.titled(id: SlideId, title: str, body: str) -> Slide {
+    let blocks: Vec<TextBlock> = []
+    if body.len() > 0 {
+        blocks.push(TextBlock.paragraph(.Body, body))
+    }
+    Slide {
+        id,
+        title: title.clone(),
+        blocks,
+        image: .None,
+        presenter_notes: .None,
+        background: .None,
+        media: .None,
+        build_steps: [],
+        links: [],
+        auto_advance_ms: .None,
+        section: .None,
+        hidden: false,
+    }
+}
+
+@derive(Eq, Show)
+pub struct Deck {
+    pub id: DeckId,
+    pub title: str,
+    pub slides: Vec<Slide>,
+    pub looping: bool,
+    pub dimensions: SlideDimensions,
+    pub theme: str,
+}
+
+@derive(Eq, Show)
+pub struct Document {
+    pub id: DocumentId,
+    pub title: str,
+    pub decks: Vec<Deck>,
+}
+
+@derive(Eq, Show)
+pub enum ModelError {
+    NoDecks
+    DuplicateDeckId { deck: DeckId }
+    EmptyDeck { deck: DeckId }
+    DuplicateSlideId { slide: SlideId }
+    ZeroAutoAdvance { slide: SlideId }
+    InvalidDimensions { width_emu: u64, height_emu: u64 }
+    InvalidLinkBuild { slide: SlideId, available_after_build: u64, build_count: u64 }
+    MissingLinkedSlide { slide: SlideId, target: SlideId }
+}
+
+pub fn ModelError.message(e: ModelError) -> str {
+    match e {
+        .NoDecks => "presentation document has no decks"
+        .DuplicateDeckId { deck } => "duplicate deck ID ${deck.value}"
+        .EmptyDeck { deck } => "deck ${deck.value} has no slides"
+        .DuplicateSlideId { slide } => "duplicate slide ID ${slide.value}"
+        .ZeroAutoAdvance { slide } => "slide ${slide.value} has a zero auto-advance duration"
+        .InvalidDimensions { width_emu, height_emu } => "slide dimensions ${width_emu}x${height_emu} are empty"
+        .InvalidLinkBuild { slide, available_after_build, build_count } => {
+            "slide ${slide.value} link requires build ${available_after_build}, but only ${build_count} builds exist"
+        }
+        .MissingLinkedSlide { slide, target } => {
+            "slide ${slide.value} links to missing slide ${target.value}"
+        }
+    }
+}
+
+// Validates structural invariants required for deterministic navigation.
+pub fn Document.validate(d: Document) -> () fails { ModelError } {
+    if d.decks.is_empty() { fail ModelError.NoDecks }
+    let deck_ids: Vec<u64> = []
+    let slide_ids: Vec<u64> = []
+    for deck in d.decks {
+        if deck_ids.contains(deck.id.value) { fail ModelError.DuplicateDeckId { deck: deck.id } }
+        deck_ids.push(deck.id.value)
+        if deck.slides.is_empty() { fail ModelError.EmptyDeck { deck: deck.id } }
+        if deck.dimensions.width_emu == 0 || deck.dimensions.height_emu == 0 {
+            fail ModelError.InvalidDimensions {
+                width_emu: deck.dimensions.width_emu,
+                height_emu: deck.dimensions.height_emu,
+            }
+        }
+        for slide in deck.slides {
+            if slide_ids.contains(slide.id.value) { fail ModelError.DuplicateSlideId { slide: slide.id } }
+            slide_ids.push(slide.id.value)
+            if slide.auto_advance_ms is .Some(ms) && ms == 0 {
+                fail ModelError.ZeroAutoAdvance { slide: slide.id }
+            }
+            for link in slide.links {
+                if link.available_after_build > slide.build_steps.len() {
+                    fail ModelError.InvalidLinkBuild {
+                        slide: slide.id,
+                        available_after_build: link.available_after_build,
+                        build_count: slide.build_steps.len(),
+                    }
+                }
+            }
+        }
+    }
+    for deck in d.decks {
+        for slide in deck.slides {
+            for link in slide.links {
+                match link.target {
+                    .Slide { slide: target } => {
+                        if !slide_ids.contains(target.value) {
+                            fail ModelError.MissingLinkedSlide { slide: slide.id, target }
+                        }
+                    }
+                    .Uri { .. } => {}
+                }
+            }
+        }
+    }
+}
+
+pub fn Document.deck(d: Document, id: DeckId) -> Option<Deck> {
+    for deck in d.decks {
+        if deck.id == id { return .Some(deck.clone()) }
+    }
+    .None
+}
+
+pub fn Document.slide(d: Document, id: SlideId) -> Option<Slide> {
+    for deck in d.decks {
+        for slide in deck.slides {
+            if slide.id == id { return .Some(slide.clone()) }
+        }
+    }
+    .None
+}
+
+// Trims trailing ASCII whitespace of an owned string.
+pub fn trim_end(text: str) -> str {
+    let n = text.len()
+    while n > 0 {
+        let b = std.text.byte(text, n - 1)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            n -= 1
+        } else {
+            break
+        }
+    }
+    text[..n].clone()
+}
+
+// `text` without control characters (line breaks kept when `multiline`)
+// and cut to at most `maximum` bytes on a character boundary.
+pub fn bounded_paged_text(text: str, maximum: u64, multiline: bool) -> str {
+    let out: str = ""
+    let used: u64 = 0
+    for c in text.chars() {
+        let is_control = c < 32 || c == 127 || (c >= 128 && c <= 159)
+        if is_control && !(multiline && c == 10) { continue }
+        if c == 9 && !multiline { continue }
+        let width: u64 = if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+        if used + width > maximum { break }
+        out.push(std.text.from_scalar(c))
+        used += width
+    }
+    out
+}
+
+// Port of `PagedNavigation` from `fm_types::paged`: clamps any page step
+// into `0..count` (or `0` when `count == 0`).
+@derive(Copy, Eq, Hash, Show)
+pub enum PagedNavigation {
+    Next
+    Previous
+    First
+    Last
+    Goto { page: u64 }
+}
+
+pub fn PagedNavigation.token(step: PagedNavigation) -> str {
+    match step {
+        .Next => "next"
+        .Previous => "previous"
+        .First => "first"
+        .Last => "last"
+        .Goto { .. } => "goto"
+    }
+}
+
+pub fn PagedNavigation.from_token(token: str, page: Option<u64>) -> Option<PagedNavigation> {
+    match (token, page) {
+        ("next", .None) => .Some(.Next)
+        ("previous", .None) => .Some(.Previous)
+        ("first", .None) => .Some(.First)
+        ("last", .None) => .Some(.Last)
+        ("goto", .Some(p)) if p < MAX_PAGED_PAGES => .Some(.Goto { page: p })
+        _ => .None
+    }
+}
+
+pub fn PagedNavigation.target(step: PagedNavigation, current: u64, count: u64) -> u64 {
+    if count == 0 { return 0 }
+    let last = count - 1
+    let cur = if current > last { last } else { current }
+    match step {
+        .Next => if cur + 1 > last { last } else { cur + 1 }
+        .Previous => if cur == 0 { 0 } else { cur - 1 }
+        .First => 0
+        .Last => last
+        .Goto { page } => if page > last { last } else { page }
+    }
+}
+
+pub const MAX_PAGED_PAGES: u64 = 10_000
+pub const MAX_PAGED_TITLE_BYTES: u64 = 128
+pub const MAX_PAGED_NOTES_BYTES: u64 = 8 * 1024
+pub const MAX_PAGED_MESSAGE_BYTES: u64 = 160

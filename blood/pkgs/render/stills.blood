@@ -1,0 +1,275 @@
+/// Still image export seam (ported from `fm-daemon-render/stills.rs` picture
+/// handling plus the daemon still export contract): encodes Program/Preview/
+/// composited frames to PNG or PPM, assigns sequence-numbered file names,
+/// records bounded metadata with integrity digests, and provides region crop
+/// and monitor downscale helpers through `freemix.video`.
+namespace freemix.render
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StillExportFormat {
+    Png
+    Ppm
+}
+
+pub fn StillExportFormat.extension(f: StillExportFormat) -> str {
+    match f {
+        .Png => "png"
+        .Ppm => "ppm"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum StillSource {
+    Program
+    Preview
+    CleanProgram
+    Display
+    Multiview
+    CapturedFrame
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StillMetadata {
+    pub id: str
+    pub file_name: str
+    pub sequence: u64
+    pub width: u64
+    pub height: u64
+    pub format: StillExportFormat
+    pub captured_pts_ns: i64
+    pub frame_number: u64
+    pub byte_len: u64
+    pub checksum: u64
+    pub crc32: u32
+    pub source: StillSource
+}
+
+/// Exported still bytes paired with their metadata record.
+@derive(Eq, Show)
+pub struct StillRecord {
+    pub meta: StillMetadata
+    pub encoded: Vec<u8>
+}
+
+/// Bounded still export store: metadata and bytes evicted oldest-first when
+/// either the record count or total bytes budget is exceeded.
+@derive(Eq, Show)
+pub struct StillGallery {
+    pub records: Vec<StillRecord>
+    pub max_records: u64
+    pub max_bytes: u64
+    pub next_sequence: u64
+    pub total_captured: u64
+    pub evicted: u64
+}
+
+pub fn StillGallery.new() -> StillGallery {
+    StillGallery {
+        records: [],
+        max_records: MAX_STILL_RECORDS,
+        max_bytes: MAX_STILL_BYTES,
+        next_sequence: 1u64,
+        total_captured: 0u64,
+        evicted: 0u64,
+    }
+}
+
+pub fn StillGallery.with_limits(gallery: StillGallery, max_records: u64, max_bytes: u64) -> StillGallery {
+    StillGallery { max_records, max_bytes, ..gallery.clone() }
+}
+
+pub fn StillGallery.len(gallery: StillGallery) -> u64 { gallery.records.len() }
+
+pub fn StillGallery.total_bytes(gallery: StillGallery) -> u64 {
+    let total: u64 = 0u64
+    for record in gallery.records {
+        total += record.encoded.len()
+    }
+    total
+}
+
+pub fn StillGallery.metadata(gallery: StillGallery) -> Vec<StillMetadata> {
+    let out: Vec<StillMetadata> = Vec.with_capacity(gallery.records.len())
+    for record in gallery.records {
+        out.push(record.meta.clone())
+    }
+    out
+}
+
+pub fn StillGallery.find(gallery: StillGallery, id: str) -> Option<StillRecord> {
+    for record in gallery.records {
+        if record.meta.id == id { return .Some(record.clone()) }
+    }
+    .None
+}
+
+pub fn StillGallery.encoded_of(gallery: StillGallery, id: str) -> Option<Vec<u8>> {
+    match gallery.find(id) {
+        .Some(record) => .Some(record.encoded),
+        .None => .None,
+    }
+}
+
+priv fn still_pad4(value: u64) -> str {
+    let digits = "${value}"
+    let zeros: u64 = if digits.len() < 4u64 { 4u64 - digits.len() } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(4u64 + zeros)
+    let i: u64 = 0u64
+    while i < zeros {
+        out.push_byte('0')
+        i += 1u64
+    }
+    out.push_str(digits)
+    out.to_str() ?? "0000"
+}
+
+/// Canonical still file name: `still-0001.png` / `still-0001.ppm`.
+pub fn still_file_name(sequence: u64, format: StillExportFormat) -> str {
+    "still-${still_pad4(sequence)}.${format.extension()}"
+}
+
+/// Converts a packed RGBA8 `RawVideo` into the video package's strided frame.
+pub fn raw_to_frame_buffer(frame: freemix.types.RawVideo) -> freemix.video.FrameBuffer fails { RenderError } {
+    if frame.format.pixel != .Rgba8 {
+        fail RenderError.Video(freemix.video.VideoError.UnsupportedFormat { detail: "still capture needs Rgba8" })
+    }
+    let dw = frame.format.dims.width
+    let dh = frame.format.dims.height
+    if dw == 0u64 || dh == 0u64 || dw > 0xffff_ffffu64 || dh > 0xffff_ffffu64 {
+        fail RenderError.InvalidDimensions { width: dw, height: dh }
+    }
+    let w = dw.to_u32()
+    let h = dh.to_u32()
+    try {
+        freemix.video.FrameBuffer.from_packed(w, h, frame.data.clone())?
+    } catch { e => fail RenderError.Video(e) }
+}
+
+/// Encodes one RGBA8 frame as PNG (via `image` through `freemix.video`) or
+/// binary P6 PPM.
+pub fn encode_still(frame: freemix.types.RawVideo, format: StillExportFormat) -> Vec<u8> fails { RenderError } {
+    let buffer = raw_to_frame_buffer(frame)?
+    match format {
+        .Png => try { freemix.video.png_encode_rgba8(buffer)? } catch { e => fail RenderError.Video(e) }
+        .Ppm => try { freemix.video.ppm_encode_rgba8(buffer)? } catch { e => fail RenderError.Video(e) }
+    }
+}
+
+/// Checks an encoded still against its recorded metadata digests and length.
+pub fn verify_still(meta: StillMetadata, encoded: [u8]) -> bool {
+    if encoded.len() != meta.byte_len { return false }
+    if fnv1a_64(encoded) != meta.checksum { return false }
+    crc32_ieee(encoded) == meta.crc32
+}
+
+pub fn verify_still_record(record: StillRecord) -> bool {
+    verify_still(record.meta, record.encoded)
+}
+
+/// Captures `frame` into `gallery`: encodes, names, digests, and stores the
+/// still while keeping the bounded record/byte budgets. Returns its metadata.
+pub fn capture_still(
+    mut gallery: StillGallery,
+    frame: freemix.types.RawVideo,
+    format: StillExportFormat,
+    source: StillSource,
+    frame_number: u64,
+) -> StillMetadata fails { RenderError } {
+    let encoded = encode_still(frame.clone(), format)?
+    let byte_len = encoded.len()
+    if byte_len > gallery.max_bytes {
+        fail RenderError.StillTooLarge { requested_bytes: byte_len, capacity_bytes: gallery.max_bytes }
+    }
+    let sequence = gallery.next_sequence
+    let file_name = still_file_name(sequence, format)
+    let meta = StillMetadata {
+        id: file_name.clone(),
+        file_name,
+        sequence,
+        width: frame.format.dims.width,
+        height: frame.format.dims.height,
+        format,
+        captured_pts_ns: frame.pts_ns,
+        frame_number,
+        byte_len,
+        checksum: fnv1a_64(encoded),
+        crc32: crc32_ieee(encoded),
+        source,
+    }
+    gallery.next_sequence = sequence + 1u64
+    gallery.total_captured += 1u64
+    gallery.records.push(StillRecord { meta: meta.clone(), encoded })
+    // Evict oldest records until both limits hold.
+    while gallery.records.len() > gallery.max_records || gallery.total_bytes() > gallery.max_bytes {
+        if gallery.records.len() == 0u64 { break }
+        let rest: Vec<StillRecord> = []
+        let i: u64 = 1u64
+        while i < gallery.records.len() {
+            rest.push(gallery.records[i].clone())
+            i += 1u64
+        }
+        gallery.records = rest
+        gallery.evicted += 1u64
+    }
+    meta
+}
+
+/// Captures at most `width`x`height` (aspect preserved, never upscaling) by
+/// fitting `frame` — the monitor tap still/downscale path.
+pub fn downscale_monitor_frame(
+    frame: freemix.types.RawVideo,
+    max_width: u64,
+    max_height: u64,
+) -> freemix.video.FrameBuffer fails { RenderError } {
+    let dw = frame.format.dims.width
+    let dh = frame.format.dims.height
+    let fitted: Option<(u16, u16)> = fit_within(dw, dh, max_width, max_height)
+    let .Some(dims) = fitted else {
+        fail RenderError.InvalidDimensions { width: dw, height: dh }
+    }
+    let buffer = raw_to_frame_buffer(frame)?
+    if dims.0.to_u64() == buffer.width.to_u64() && dims.1.to_u64() == buffer.height.to_u64() {
+        return buffer
+    }
+    try {
+        freemix.video.fit_frame(buffer, dims.0.to_u32(), dims.1.to_u32(), .Fit)?
+    } catch { e => fail RenderError.Video(e) }
+}
+
+/// Extracts a source-pixel region from `frame` (clamped to the frame bounds).
+pub fn crop_still_region(
+    frame: freemix.types.RawVideo,
+    rect: freemix.video.CropRect,
+) -> freemix.video.FrameBuffer fails { RenderError } {
+    let buffer = raw_to_frame_buffer(frame)?
+    try {
+        freemix.video.crop_frame_clamped(buffer, rect)?
+    } catch { e => fail RenderError.Video(e) }
+}
+
+/// Crops a region and captures the cropped picture as a still (with the crop's
+/// dimensions and the original frame timing recorded).
+pub fn capture_crop_still(
+    mut gallery: StillGallery,
+    frame: freemix.types.RawVideo,
+    rect: freemix.video.CropRect,
+    format: StillExportFormat,
+    source: StillSource,
+    frame_number: u64,
+) -> StillMetadata fails { RenderError } {
+    let cropped = crop_still_region(frame.clone(), rect)?
+    let dims = freemix.types.VideoDimensions { width: cropped.width.to_u64(), height: cropped.height.to_u64() }
+    let fmt = freemix.types.VideoFormat {
+        dims,
+        rate: frame.format.rate,
+        pixel: .Rgba8,
+        scan: frame.format.scan,
+        color: frame.format.color,
+    }
+    let pts_ns = frame.pts_ns
+    let duration_ns = frame.duration_ns
+    let raw = try {
+        freemix.video.FrameBuffer.to_rgba8_raw(cropped, fmt, pts_ns, duration_ns)?
+    } catch { e => fail RenderError.Video(e) }
+    capture_still(mut gallery, raw, format, source, frame_number)?
+}

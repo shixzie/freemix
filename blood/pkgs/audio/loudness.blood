@@ -1,0 +1,740 @@
+namespace freemix.audio
+
+// ITU-R BS.1770-4 / EBU R128 loudness and true-peak metering.
+//
+// A streaming meter that accepts frames (or interleaved / planar blocks),
+// applies the two-stage BS.1770 K-weighting to every channel, accumulates
+// K-weighted energy in 100 ms hops, and reports:
+// - momentary loudness (last 400 ms, 4 hops),
+// - short-term loudness (last 3 s, 30 hops),
+// - gated integrated loudness (400 ms blocks, absolute -70 LUFS gate and
+//   relative -10 LU gate, fixed 0.05 LU histogram so memory is bounded),
+// - loudness range LRA (EBU Tech 3342: 3 s short-term values, -70 LUFS
+//   absolute gate, relative -20 LU gate, 10th..95th percentile spread),
+// - 4x oversampled true peak in dBTP (48-tap / 4-phase Kaiser-windowed sinc
+//   interpolator, 12 taps per phase, matching the FreeMix Rust reference),
+//   plus sample peak in dBFS.
+//
+// Non-finite input samples are measured as silence so no gated value ever
+// becomes NaN or infinite. Unmeasurable readings are `Option.None` (not NaN
+// and not -inf).
+
+// Absolute gate for integrated loudness and LRA, in LUFS.
+pub const LOUDNESS_ABSOLUTE_GATE_LUFS: f64 = -70.0
+/// Relative gate below the absolute-gated mean (integrated), in LU.
+pub const LOUDNESS_RELATIVE_GATE_LU: f64 = 10.0
+/// Relative gate below the absolute-gated short-term mean (LRA), in LU.
+pub const LOUDNESS_RANGE_RELATIVE_GATE_LU: f64 = 20.0
+/// Histogram bin width in LU.
+pub const LOUDNESS_BIN_WIDTH_LU: f64 = 0.05
+/// Top of the gating histogram in LUFS.
+pub const LOUDNESS_HISTOGRAM_TOP_LUFS: f64 = 10.0
+/// Number of 0.05 LU bins covering -70..+10 LUFS.
+pub const LOUDNESS_HISTOGRAM_BINS: u64 = 1_600
+/// Maximum channels a meter accepts.
+pub const LOUDNESS_MAX_CHANNELS: u64 = 64
+/// Maximum frames in one block push.
+pub const LOUDNESS_MAX_BLOCK_FRAMES: u64 = 65_536
+/// Hops in the momentary window / gating block (400 ms).
+pub const LOUDNESS_MOMENTARY_HOPS: u64 = 4
+/// Hops in the short-term window (3 s).
+pub const LOUDNESS_SHORT_TERM_HOPS: u64 = 30
+/// True-peak oversampling factor.
+pub const LOUDNESS_TRUE_PEAK_OVERSAMPLE: u64 = 4
+/// Taps per true-peak polyphase branch.
+pub const LOUDNESS_TRUE_PEAK_TAPS: u64 = 12
+/// The BS.1770 loudness offset in LUFS.
+pub const LOUDNESS_OFFSET: f64 = -0.691
+
+/// Semantic channel label used for BS.1770 channel weights.
+@derive(Copy, Eq, Hash, Ord, Show, std.Json)
+pub enum LoudnessChannelLabel {
+    Left
+    Right
+    Center
+    LowFrequency
+    LeftSurround
+    RightSurround
+    LeftRearSurround
+    RightRearSurround
+    Discrete
+}
+
+/// BS.1770 channel weight: 0 for LFE (excluded), 1.41 for surrounds, 1.0 else.
+pub fn LoudnessChannelLabel.bs1770_weight(label: LoudnessChannelLabel) -> f64 {
+    match label {
+        .LowFrequency => 0.0
+        .LeftSurround | .RightSurround | .LeftRearSurround | .RightRearSurround => 1.41
+        .Left | .Right | .Center | .Discrete => 1.0
+    }
+}
+
+/// Errors reported by the loudness meter.
+@derive(Eq, Show)
+pub enum LoudnessError {
+    InvalidSampleRate { hz: u64 }
+    ChannelCountOutOfRange { channels: u64, maximum: u64 }
+    LayoutChannelsMismatch { layout_channels: u64, channels: u64 }
+    InvalidWeight { channel: u64 }
+    ChannelCountMismatch { expected: u64, actual: u64 }
+    SampleRateMismatch { expected: u64, actual: u64 }
+    SampleCountMismatch { samples: u64, channels: u64 }
+    BufferLengthMismatch { expected: u64, actual: u64 }
+    BlockFramesOutOfRange { frames: u64, maximum: u64 }
+}
+
+/// Normalized biquad coefficients (`a0 == 1`) for a BS.1770 filter stage.
+@derive(Copy, Show)
+pub struct LoudnessBiquadCoeffs {
+    pub b0: f64
+    pub b1: f64
+    pub b2: f64
+    pub a1: f64
+    pub a2: f64
+}
+
+/// Transposed direct-form-II biquad state.
+@derive(Copy, Show)
+pub struct LoudnessBiquadState {
+    pub z1: f64
+    pub z2: f64
+}
+
+/// Process one sample through a biquad, mutating state.
+pub fn LoudnessBiquadState.process(mut s: LoudnessBiquadState, c: LoudnessBiquadCoeffs, input: f64) -> f64 {
+    let y = c.b0 * input + s.z1
+    s.z1 = c.b1 * input - c.a1 * y + s.z2
+    s.z2 = c.b2 * input - c.a2 * y
+    y
+}
+
+/// Derive the two BS.1770-4 K-weighting stages (pre-filter high shelf and
+/// RLB high-pass) for a sample rate from 8 kHz to 768 kHz. 48 kHz reproduces
+/// the standard published coefficients to within 1e-8.
+pub fn loudness_k_weighting_coeffs(sample_rate_hz: u64) -> (LoudnessBiquadCoeffs, LoudnessBiquadCoeffs) fails { LoudnessError } {
+    if sample_rate_hz < 8_000 || sample_rate_hz > 768_000 {
+        fail LoudnessError.InvalidSampleRate { hz: sample_rate_hz }
+    }
+    let rate = sample_rate_hz.to_f64()
+    // Stage 1: high shelf, about +4 dB above 1.5 kHz.
+    let f0_shelf = 1_681.974_450_955_533
+    let gain_db = 3.999_843_853_973_347
+    let q_shelf = 0.707_175_236_955_419_6
+    let k_shelf = std.f64.tan(std.f64.PI * f0_shelf / rate)
+    let vh = std.f64.pow(10.0, gain_db / 20.0)
+    let vb = std.f64.pow(vh, 0.499_666_774_154_541_6)
+    let a0_shelf = 1.0 + k_shelf / q_shelf + k_shelf * k_shelf
+    let shelf = LoudnessBiquadCoeffs {
+        b0: (vh + vb * k_shelf / q_shelf + k_shelf * k_shelf) / a0_shelf,
+        b1: 2.0 * (k_shelf * k_shelf - vh) / a0_shelf,
+        b2: (vh - vb * k_shelf / q_shelf + k_shelf * k_shelf) / a0_shelf,
+        a1: 2.0 * (k_shelf * k_shelf - 1.0) / a0_shelf,
+        a2: (1.0 - k_shelf / q_shelf + k_shelf * k_shelf) / a0_shelf,
+    }
+    // Stage 2: RLB high-pass near 38 Hz.
+    let f0_hp = 38.135_470_876_024_44
+    let q_hp = 0.500_327_037_323_877_3
+    let k_hp = std.f64.tan(std.f64.PI * f0_hp / rate)
+    let a0_hp = 1.0 + k_hp / q_hp + k_hp * k_hp
+    let high_pass = LoudnessBiquadCoeffs {
+        b0: 1.0,
+        b1: -2.0,
+        b2: 1.0,
+        a1: 2.0 * (k_hp * k_hp - 1.0) / a0_hp,
+        a2: (1.0 - k_hp / q_hp + k_hp * k_hp) / a0_hp,
+    }
+    (shelf, high_pass)
+}
+
+/// Standard channel weights for a FreeMix layout. `channels` is required for
+/// `Custom` and must match the layout's standard count otherwise.
+pub fn loudness_layout_weights(layout: freemix.types.ChannelLayout, channels: u64) -> Vec<f64> fails { LoudnessError } {
+    let standard = layout.channels()
+    let count = if layout is .Custom {
+        channels
+    } else {
+        if channels != 0 && channels != standard {
+            fail LoudnessError.LayoutChannelsMismatch { layout_channels: standard, channels: channels }
+        }
+        standard
+    }
+    if count == 0 || count > LOUDNESS_MAX_CHANNELS {
+        fail LoudnessError.ChannelCountOutOfRange { channels: count, maximum: LOUDNESS_MAX_CHANNELS }
+    }
+    let out: Vec<f64> = Vec.with_capacity(count)
+    match layout {
+        .Mono => out.push(1.0),
+        .Stereo => {
+            out.push(1.0)
+            out.push(1.0)
+        }
+        .Quad => {
+            out.push(1.0)
+            out.push(1.0)
+            out.push(1.41)
+            out.push(1.41)
+        }
+        .FiveOne => {
+            out.push(1.0)
+            out.push(1.0)
+            out.push(1.0)
+            out.push(0.0)
+            out.push(1.41)
+            out.push(1.41)
+        }
+        .SevenOne => {
+            out.push(1.0)
+            out.push(1.0)
+            out.push(1.0)
+            out.push(0.0)
+            out.push(1.41)
+            out.push(1.41)
+            out.push(1.41)
+            out.push(1.41)
+        }
+        .Custom => {
+            for _ in 0..count { out.push(1.0) }
+        }
+    }
+    out
+}
+
+/// One loudness snapshot. Option is None while a window is not full, the
+/// meter has heard only silence, or nothing passed the gates.
+@derive(Copy, Show)
+pub struct LoudnessReading {
+    pub integrated_lufs: Option<f64>
+    pub momentary_lufs: Option<f64>
+    pub short_term_lufs: Option<f64>
+    pub lra_lu: Option<f64>
+    pub true_peak_dbtp: Option<f64>
+    pub max_true_peak_dbtp: Option<f64>
+    pub sample_peak_dbfs: Option<f64>
+    pub max_sample_peak_dbfs: Option<f64>
+    /// Number of 400 ms gating blocks that passed the absolute gate.
+    pub gated_blocks: u64
+    /// Number of 100 ms hops measured since the last reset.
+    pub measured_hops: u64
+}
+
+@derive(Copy, Show)
+priv struct LoudnessChannelState {
+    weight: f64
+    shelf: LoudnessBiquadState
+    high_pass: LoudnessBiquadState
+    history: [f32; 24]
+}
+
+/// Streaming BS.1770-4 loudness and true-peak meter.
+pub struct LoudnessMeter {
+    pub sample_rate_hz: u64
+    pub channels: u64
+    shelf: LoudnessBiquadCoeffs
+    high_pass: LoudnessBiquadCoeffs
+    phases: [f32; 48]
+    channel_states: Vec<LoudnessChannelState>
+    position: u64
+    hop_samples: u64
+    hop_count: u64
+    hop_energy: f64
+    hops: [f64; 30]
+    hops_filled: u64
+    hop_next: u64
+    bin_counts: Vec<u64>
+    bin_energy: Vec<f64>
+    range_counts: Vec<u64>
+    range_energy: Vec<f64>
+    measured_hops: u64
+    partial_hop: bool
+    interval_peak: f64
+    max_peak: f64
+    interval_sample_peak: f64
+    max_sample_peak: f64
+}
+
+priv fn loudness_bessel_i0(x: f64) -> f64 {
+    let sum: f64 = 1.0
+    let term: f64 = 1.0
+    let half = x / 2.0
+    for k in 1..50 {
+        let kf = k.to_f64()
+        let r = half / kf
+        term = term * r * r
+        sum += term
+        if term < sum * 1.0e-15 { break }
+    }
+    sum
+}
+
+priv fn loudness_interpolator() -> [f32; 48] {
+    let phases: [f32; 48] = [0.0f32; 48]
+    let taps = 48u64
+    let center = (taps.to_f64() - 1.0) / 2.0
+    let i0_beta = loudness_bessel_i0(6.0)
+    for phase in 0..4 {
+        let values: [f64; 12] = [0.0f64; 12]
+        for k in 0..12 {
+            let n = (k * 4 + phase).to_f64()
+            let t = (n - center) / 4.0
+            let sinc = if std.f64.abs(t) < 1.0e-12 {
+                1.0
+            } else {
+                let pt = std.f64.PI * t
+                std.f64.sin(pt) / pt
+            }
+            let ratio = (n - center) / (center + 0.5)
+            let arg = 1.0 - ratio * ratio
+            let clamped = if arg > 0.0 { arg } else { 0.0 }
+            let window = loudness_bessel_i0(6.0 * std.f64.sqrt(clamped)) / i0_beta
+            values[k] = sinc * window
+        }
+        let sum: f64 = 0.0
+        for k in 0..12 { sum += values[k] }
+        for k in 0..12 {
+            phases[phase * 12 + k] = (values[k] / sum).to_f32()
+        }
+    }
+    phases
+}
+
+priv fn loudness_of(mean_square: f64) -> Option<f64> {
+    if mean_square > 0.0 && std.f64.is_finite(mean_square) {
+        .Some(LOUDNESS_OFFSET + 10.0 * std.f64.log10(mean_square))
+    } else {
+        .None
+    }
+}
+
+priv fn loudness_gated_bin(mean_square: f64) -> Option<u64> {
+    match loudness_of(mean_square) {
+        .None => .None,
+        .Some(loudness) => {
+            if loudness > LOUDNESS_ABSOLUTE_GATE_LUFS {
+                let raw = ((loudness - LOUDNESS_ABSOLUTE_GATE_LUFS) / LOUDNESS_BIN_WIDTH_LU).to_u64()
+                if raw >= LOUDNESS_HISTOGRAM_BINS { .Some(LOUDNESS_HISTOGRAM_BINS - 1) } else { .Some(raw) }
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn loudness_dbtp_of(peak: f64) -> Option<f64> {
+    if peak > 0.0 && std.f64.is_finite(peak) {
+        .Some(20.0 * std.f64.log10(peak))
+    } else {
+        .None
+    }
+}
+
+pub fn LoudnessMeter.new(sample_rate_hz: u64, layout: freemix.types.ChannelLayout, channels: u64) -> LoudnessMeter fails { LoudnessError } {
+    let weights = loudness_layout_weights(layout, channels)?
+    LoudnessMeter.new_with_weights(sample_rate_hz, weights)?
+}
+
+pub fn LoudnessMeter.new_with_weights(sample_rate_hz: u64, weights: [f64]) -> LoudnessMeter fails { LoudnessError } {
+    if sample_rate_hz < 8_000 || sample_rate_hz > 768_000 {
+        fail LoudnessError.InvalidSampleRate { hz: sample_rate_hz }
+    }
+    let count = weights.len()
+    if count == 0 || count > LOUDNESS_MAX_CHANNELS {
+        fail LoudnessError.ChannelCountOutOfRange { channels: count, maximum: LOUDNESS_MAX_CHANNELS }
+    }
+    let (shelf, high_pass) = loudness_k_weighting_coeffs(sample_rate_hz)?
+    let rate = sample_rate_hz.to_f64()
+    let hop_f = (rate * 0.1).round()
+    let hop_samples: u64 = if hop_f < 1.0 { 1 } else { hop_f.to_u64() }
+    let channel_states: Vec<LoudnessChannelState> = Vec.with_capacity(count)
+    for i in 0..count {
+        let w = weights[i]
+        if !std.f64.is_finite(w) || w < 0.0 {
+            fail LoudnessError.InvalidWeight { channel: i }
+        }
+        channel_states.push(LoudnessChannelState {
+            weight: w,
+            shelf: LoudnessBiquadState { z1: 0.0, z2: 0.0 },
+            high_pass: LoudnessBiquadState { z1: 0.0, z2: 0.0 },
+            history: [0.0f32; 24],
+        })
+    }
+    let bin_counts: Vec<u64> = Vec.filled(LOUDNESS_HISTOGRAM_BINS, 0u64)
+    let bin_energy: Vec<f64> = Vec.filled(LOUDNESS_HISTOGRAM_BINS, 0.0f64)
+    let range_counts: Vec<u64> = Vec.filled(LOUDNESS_HISTOGRAM_BINS, 0u64)
+    let range_energy: Vec<f64> = Vec.filled(LOUDNESS_HISTOGRAM_BINS, 0.0f64)
+    LoudnessMeter {
+        sample_rate_hz: sample_rate_hz,
+        channels: count,
+        shelf: shelf,
+        high_pass: high_pass,
+        phases: loudness_interpolator(),
+        channel_states: channel_states,
+        position: 0,
+        hop_samples: hop_samples,
+        hop_count: 0,
+        hop_energy: 0.0,
+        hops: [0.0f64; 30],
+        hops_filled: 0,
+        hop_next: 0,
+        bin_counts: bin_counts,
+        bin_energy: bin_energy,
+        range_counts: range_counts,
+        range_energy: range_energy,
+        measured_hops: 0,
+        partial_hop: false,
+        interval_peak: 0.0,
+        max_peak: 0.0,
+        interval_sample_peak: 0.0,
+        max_sample_peak: 0.0,
+    }
+}
+
+pub fn LoudnessMeter.channels(m: LoudnessMeter) -> u64 { m.channels }
+
+pub fn LoudnessMeter.sample_rate_hz(m: LoudnessMeter) -> u64 { m.sample_rate_hz }
+
+/// K-weighting coefficients used by this meter (shelf, high-pass).
+pub fn LoudnessMeter.k_weighting(m: LoudnessMeter) -> (LoudnessBiquadCoeffs, LoudnessBiquadCoeffs) {
+    (m.shelf, m.high_pass)
+}
+
+/// Measure one sample frame: one value per channel in layout order. Missing
+/// channels read as silence, extra values are ignored, and non-finite values
+/// are measured as silence.
+pub fn LoudnessMeter.push_frame(mut m: LoudnessMeter, frame: [f32]) {
+    let position = m.position
+    let channels = m.channels
+    let energy: f64 = 0.0
+    let peak: f64 = 0.0
+    let sample_peak: f64 = 0.0
+    for index in 0..channels {
+        let raw: f32 = if index < frame.len() { frame[index] } else { 0.0 }
+        let sample: f32 = if std.f32.is_finite(raw) { raw } else { 0.0 }
+        let s64 = sample.to_f64()
+        let abs_sample = std.f64.abs(s64)
+        if abs_sample > sample_peak { sample_peak = abs_sample }
+        let ch = m.channel_states[index]
+        // Stage 1: shelf biquad in transposed direct form II.
+        let y1 = m.shelf.b0 * s64 + ch.shelf.z1
+        let z1_new = m.shelf.b1 * s64 - m.shelf.a1 * y1 + ch.shelf.z2
+        let z2_new = m.shelf.b2 * s64 - m.shelf.a2 * y1
+        ch.shelf.z1 = z1_new
+        ch.shelf.z2 = z2_new
+        // Stage 2: RLB high-pass biquad.
+        let y2 = m.high_pass.b0 * y1 + ch.high_pass.z1
+        let h1_new = m.high_pass.b1 * y1 - m.high_pass.a1 * y2 + ch.high_pass.z2
+        let h2_new = m.high_pass.b2 * y1 - m.high_pass.a2 * y2
+        ch.high_pass.z1 = h1_new
+        ch.high_pass.z2 = h2_new
+        energy += ch.weight * y2 * y2
+        ch.history[position] = sample
+        ch.history[position + 12] = sample
+        if abs_sample > peak { peak = abs_sample }
+        // 4x oversampled true peak, newest sample first.
+        for branch in 0..4 {
+            let base = branch * 12
+            let sum: f64 = 0.0
+            for k in 0..12 {
+                sum += m.phases[base + k].to_f64() * ch.history[position + 12 - k].to_f64()
+            }
+            let abs_v = std.f64.abs(sum)
+            if abs_v > peak { peak = abs_v }
+        }
+        m.channel_states[index] = ch
+    }
+    m.position = (position + 1) % 12
+    if peak > m.interval_peak { m.interval_peak = peak }
+    if peak > m.max_peak { m.max_peak = peak }
+    if sample_peak > m.interval_sample_peak { m.interval_sample_peak = sample_peak }
+    if sample_peak > m.max_sample_peak { m.max_sample_peak = sample_peak }
+    m.hop_energy += energy
+    m.hop_count += 1
+    if m.hop_count == m.hop_samples {
+        LoudnessMeter.finish_hop(mut m)
+    }
+}
+
+pub fn LoudnessMeter.push_silence(mut m: LoudnessMeter, frames: u64) {
+    let silent: [f32; 1] = [0.0f32; 1]
+    for _ in 0..frames {
+        LoudnessMeter.push_frame(mut m, silent)
+    }
+}
+
+/// Push an interleaved block. `channels` must match the meter's channel
+/// count and `sample_rate_hz` its rate; frames must be <= 65_536.
+pub fn LoudnessMeter.push_interleaved(
+    mut m: LoudnessMeter,
+    samples: [f32],
+    channels: u64,
+    sample_rate_hz: u64,
+) -> () fails { LoudnessError } {
+    if sample_rate_hz != m.sample_rate_hz {
+        fail LoudnessError.SampleRateMismatch { expected: m.sample_rate_hz, actual: sample_rate_hz }
+    }
+    if channels != m.channels {
+        fail LoudnessError.ChannelCountMismatch { expected: m.channels, actual: channels }
+    }
+    if samples.len() % channels != 0 {
+        fail LoudnessError.SampleCountMismatch { samples: samples.len(), channels: channels }
+    }
+    let frames = samples.len() / channels
+    if frames > LOUDNESS_MAX_BLOCK_FRAMES {
+        fail LoudnessError.BlockFramesOutOfRange { frames: frames, maximum: LOUDNESS_MAX_BLOCK_FRAMES }
+    }
+    for f in 0..frames {
+        LoudnessMeter.push_frame(mut m, samples[f * channels..f * channels + channels])
+    }
+}
+
+/// Alias matching the block-oriented API name.
+pub fn LoudnessMeter.push_block_interleaved(
+    mut m: LoudnessMeter,
+    interleaved: [f32],
+    channels: u64,
+    sample_rate_hz: u64,
+) -> () fails { LoudnessError } {
+    LoudnessMeter.push_interleaved(mut m, interleaved, channels, sample_rate_hz)?
+}
+
+/// Push a planar (channel-major) block: channel `c` occupies
+/// `planar[c * frames .. (c + 1) * frames]`.
+pub fn LoudnessMeter.push_planar(
+    mut m: LoudnessMeter,
+    planar: [f32],
+    channels: u64,
+    frames: u64,
+    sample_rate_hz: u64,
+) -> () fails { LoudnessError } {
+    if sample_rate_hz != m.sample_rate_hz {
+        fail LoudnessError.SampleRateMismatch { expected: m.sample_rate_hz, actual: sample_rate_hz }
+    }
+    if channels != m.channels {
+        fail LoudnessError.ChannelCountMismatch { expected: m.channels, actual: channels }
+    }
+    if frames > LOUDNESS_MAX_BLOCK_FRAMES {
+        fail LoudnessError.BlockFramesOutOfRange { frames: frames, maximum: LOUDNESS_MAX_BLOCK_FRAMES }
+    }
+    let expected = channels * frames
+    if planar.len() != expected {
+        fail LoudnessError.BufferLengthMismatch { expected: expected, actual: planar.len() }
+    }
+    let frame: Vec<f32> = Vec.filled(channels, 0.0f32)
+    for f in 0..frames {
+        for c in 0..channels {
+            frame[c] = planar[c * frames + f]
+        }
+        LoudnessMeter.push_frame(mut m, frame)
+    }
+}
+
+pub fn LoudnessMeter.push_block_planar(
+    mut m: LoudnessMeter,
+    planar: [f32],
+    channels: u64,
+    frames: u64,
+    sample_rate_hz: u64,
+) -> () fails { LoudnessError } {
+    LoudnessMeter.push_planar(mut m, planar, channels, frames, sample_rate_hz)?
+}
+
+priv fn loudness_window_mean(m: LoudnessMeter, hops: u64) -> Option<f64> {
+    if m.hops_filled < hops { return .None }
+    let sum: f64 = 0.0
+    for back in 1..=hops {
+        let idx = (m.hop_next + 30 - back) % 30
+        sum += m.hops[idx]
+    }
+    .Some(sum / hops.to_f64())
+}
+
+pub fn LoudnessMeter.finish_hop(mut m: LoudnessMeter) {
+    let mean = m.hop_energy / m.hop_samples.to_f64()
+    m.hops[m.hop_next] = mean
+    m.hop_next = (m.hop_next + 1) % 30
+    if m.hops_filled < 30 { m.hops_filled += 1 }
+    m.hop_energy = 0.0
+    m.hop_count = 0
+    if m.partial_hop {
+        m.partial_hop = false
+        return
+    }
+    m.measured_hops += 1
+    if m.measured_hops >= 4 {
+        match loudness_window_mean(m, 4) {
+            .Some(block) => {
+                match loudness_gated_bin(block) {
+                    .Some(bin) => {
+                        m.bin_counts[bin] += 1
+                        m.bin_energy[bin] += block
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    if m.measured_hops >= 30 {
+        match loudness_window_mean(m, 30) {
+            .Some(short_term) => {
+                match loudness_gated_bin(short_term) {
+                    .Some(bin) => {
+                        m.range_counts[bin] += 1
+                        m.range_energy[bin] += short_term
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn loudness_integrated(m: LoudnessMeter) -> (Option<f64>, u64) {
+    let count: u64 = 0
+    let energy: f64 = 0.0
+    for bin in 0..LOUDNESS_HISTOGRAM_BINS {
+        let c = m.bin_counts[bin]
+        if c > 0 {
+            count += c
+            energy += m.bin_energy[bin]
+        }
+    }
+    let gated_total = count
+    if count == 0 { return (.None, 0) }
+    let ungated = match loudness_of(energy / count.to_f64()) {
+        .Some(v) => v,
+        .None => return (.None, 0),
+    }
+    let gate = ungated - LOUDNESS_RELATIVE_GATE_LU
+    let rel_count: u64 = 0
+    let rel_energy: f64 = 0.0
+    for bin in 0..LOUDNESS_HISTOGRAM_BINS {
+        let centre = LOUDNESS_ABSOLUTE_GATE_LUFS + (bin.to_f64() + 0.5) * LOUDNESS_BIN_WIDTH_LU
+        if centre > gate {
+            let c = m.bin_counts[bin]
+            if c > 0 {
+                rel_count += c
+                rel_energy += m.bin_energy[bin]
+            }
+        }
+    }
+    if rel_count == 0 { return (.None, gated_total) }
+    (loudness_of(rel_energy / rel_count.to_f64()), gated_total)
+}
+
+priv fn loudness_range_value(m: LoudnessMeter) -> Option<f64> {
+    let count: u64 = 0
+    let energy: f64 = 0.0
+    for bin in 0..LOUDNESS_HISTOGRAM_BINS {
+        let c = m.range_counts[bin]
+        if c > 0 {
+            count += c
+            energy += m.range_energy[bin]
+        }
+    }
+    if count == 0 { return .None }
+    let ungated = match loudness_of(energy / count.to_f64()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let gate = ungated - LOUDNESS_RANGE_RELATIVE_GATE_LU
+    let first: u64 = LOUDNESS_HISTOGRAM_BINS
+    for bin in 0..LOUDNESS_HISTOGRAM_BINS {
+        let centre = LOUDNESS_ABSOLUTE_GATE_LUFS + (bin.to_f64() + 0.5) * LOUDNESS_BIN_WIDTH_LU
+        if centre > gate {
+            first = bin
+            break
+        }
+    }
+    if first >= LOUDNESS_HISTOGRAM_BINS { return .None }
+    let gated: u64 = 0
+    for bin in first..LOUDNESS_HISTOGRAM_BINS {
+        gated += m.range_counts[bin]
+    }
+    if gated == 0 { return .None }
+    let rank_low = (((gated - 1).to_f64() * 0.10) + 0.5).to_u64()
+    let rank_high = (((gated - 1).to_f64() * 0.95) + 0.5).to_u64()
+    let low = loudness_range_value_at(m, first, rank_low)
+    let high = loudness_range_value_at(m, first, rank_high)
+    let spread = high - low
+    if spread > 0.0 { .Some(spread) } else { .Some(0.0) }
+}
+
+priv fn loudness_range_value_at(m: LoudnessMeter, first: u64, rank: u64) -> f64 {
+    let seen: u64 = 0
+    for offset in 0..(LOUDNESS_HISTOGRAM_BINS - first) {
+        let bin = first + offset
+        seen += m.range_counts[bin]
+        if seen > rank {
+            return LOUDNESS_ABSOLUTE_GATE_LUFS + (bin.to_f64() + 0.5) * LOUDNESS_BIN_WIDTH_LU
+        }
+    }
+    LOUDNESS_ABSOLUTE_GATE_LUFS + (LOUDNESS_HISTOGRAM_BINS.to_f64() - 0.5) * LOUDNESS_BIN_WIDTH_LU
+}
+
+pub fn LoudnessMeter.reset(mut m: LoudnessMeter) {
+    for i in 0..m.channel_states.len() {
+        let ch = m.channel_states[i]
+        ch.shelf = LoudnessBiquadState { z1: 0.0, z2: 0.0 }
+        ch.high_pass = LoudnessBiquadState { z1: 0.0, z2: 0.0 }
+        ch.history = [0.0f32; 24]
+        m.channel_states[i] = ch
+    }
+    m.position = 0
+    m.hop_count = 0
+    m.hop_energy = 0.0
+    m.hops = [0.0f64; 30]
+    m.hops_filled = 0
+    m.hop_next = 0
+    m.interval_peak = 0.0
+    m.interval_sample_peak = 0.0
+    m.max_peak = 0.0
+    m.max_sample_peak = 0.0
+    m.measured_hops = 0
+    m.partial_hop = false
+    LoudnessMeter.reset_measurement(mut m)
+}
+
+pub fn LoudnessMeter.reset_measurement(mut m: LoudnessMeter) {
+    for i in 0..LOUDNESS_HISTOGRAM_BINS {
+        m.bin_counts[i] = 0
+        m.bin_energy[i] = 0.0
+        m.range_counts[i] = 0
+        m.range_energy[i] = 0.0
+    }
+    m.measured_hops = 0
+    m.partial_hop = m.hop_count > 0
+    m.max_peak = 0.0
+    m.max_sample_peak = 0.0
+}
+
+pub fn LoudnessMeter.reading(m: LoudnessMeter) -> LoudnessReading {
+    let (integrated, gated_blocks) = loudness_integrated(m)
+    let momentary: Option<f64> = match loudness_window_mean(m, 4) {
+        .Some(mean) => loudness_of(mean),
+        .None => Option.None,
+    }
+    let short_term: Option<f64> = match loudness_window_mean(m, 30) {
+        .Some(mean) => loudness_of(mean),
+        .None => Option.None,
+    }
+    LoudnessReading {
+        integrated_lufs: integrated,
+        momentary_lufs: momentary,
+        short_term_lufs: short_term,
+        lra_lu: loudness_range_value(m),
+        true_peak_dbtp: loudness_dbtp_of(m.interval_peak),
+        max_true_peak_dbtp: loudness_dbtp_of(m.max_peak),
+        sample_peak_dbfs: loudness_dbtp_of(m.interval_sample_peak),
+        max_sample_peak_dbfs: loudness_dbtp_of(m.max_sample_peak),
+        gated_blocks: gated_blocks,
+        measured_hops: m.measured_hops,
+    }
+}
+
+pub fn LoudnessMeter.take_reading(mut m: LoudnessMeter) -> LoudnessReading {
+    let reading = LoudnessMeter.reading(m)
+    m.interval_peak = 0.0
+    m.interval_sample_peak = 0.0
+    reading
+}

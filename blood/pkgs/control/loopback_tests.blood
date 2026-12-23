@@ -1,0 +1,173 @@
+namespace freemix.control
+
+priv fn lb_id(value: u64) -> freemix.protocol.WireInputId {
+    freemix.protocol.WireInputId { value }
+}
+
+priv fn lb_server() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity {
+        engine_id: "eng-1".clone()
+        project_id: "42".clone()
+        state_epoch: 1
+        log_id: "log-1".clone()
+    }
+}
+
+/// Full socket-free loopback: real freemix.client ClientSession over
+/// AuthorityBridge against the real ControlLive authority layer (engine +
+/// persistence + auth), including snapshot sync, command results, durable
+/// batches, and reconnect resume at a client cursor.
+test "loopback: real client handshake commands durable batches and resume" {
+    provide { std.sys.MemFs } {
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let config = ControlConfig.demo().with_server(lb_server())
+            provide { freemix.client.ClientTransport.AuthorityBridge, freemix.ingress.Authority.ControlLive(config) } {
+                freemix.client.reset_transport()
+                let client_config = freemix.client.ClientConfig.new(
+                    "0.1.0".clone(),
+                    freemix.protocol.ClientType.Studio,
+                    freemix.protocol.Role.Operator,
+                    "client-1".clone(),
+                    freemix.types.ProjectId { value: 42 },
+                )
+                let session = freemix.client.ClientSession.new(client_config)?
+                freemix.client.client_connect(mut session, "authority://loopback", 0)?
+                match freemix.client.take_outbound_line() {
+                    .Some(line) => match freemix.protocol.decode_client_line(line)? {
+                        .Handshake(_) => ()
+                        _ => assert false,
+                    }
+                    .None => assert false,
+                }
+                let initial = freemix.client.client_drain(mut session, 0)?
+                assert initial.frame_count() == 2
+                assert session.state == freemix.client.ConnectionState.Ready
+                assert session.replica.is_installed()
+                assert session.replica.revision == 0
+                match session.replica.snapshot.clone() {
+                    .Some(snapshot) => assert snapshot.desired_preview == lb_id(2),
+                    .None => assert false,
+                }
+
+                // Queue SelectPreview through the client.
+                let c1 = freemix.client.ClientSession.queue_command(
+                    mut session,
+                    freemix.protocol.CommandPayload.SelectPreview { input: lb_id(4) },
+                    Option.None,
+                    Option.None,
+                    5,
+                )?
+                assert freemix.client.client_flush(mut session, 5)? == 1
+                match freemix.client.take_outbound_line() {
+                    .Some(line) => match freemix.protocol.decode_client_line(line)? {
+                        .Command(sent) => assert sent.id == c1.id,
+                        _ => assert false,
+                    }
+                    .None => assert false,
+                }
+                let answer1 = freemix.client.client_drain(mut session, 6)?
+                assert answer1.received_results().len() == 1
+                match session.command_record(c1.id.clone()) {
+                    .Some(record) => match record.status.clone() {
+                        .Completed { result } => match result.clone() {
+                            .Accepted { revision, .. } => assert revision == 1,
+                            _ => assert false,
+                        }
+                        _ => assert false,
+                    }
+                    .None => assert false,
+                }
+                let snap1 = freemix.ingress.Authority.snapshot()?
+                assert snap1.revision == 1
+                assert snap1.desired_preview == lb_id(4)
+
+                // Queue Cut through the client.
+                let c2 = freemix.client.ClientSession.queue_command(
+                    mut session,
+                    freemix.protocol.CommandPayload.Cut,
+                    Option.None,
+                    Option.None,
+                    7,
+                )?
+                assert freemix.client.client_flush(mut session, 7)? == 1
+                let _ = freemix.client.take_outbound_line()
+                let answer2 = freemix.client.client_drain(mut session, 8)?
+                assert answer2.received_results().len() == 1
+                match session.command_record(c2.id.clone()) {
+                    .Some(record) => match record.status.clone() {
+                        .Completed { result } => match result.clone() {
+                            .Accepted { revision, .. } => assert revision == 2,
+                            _ => assert false,
+                        }
+                        _ => assert false,
+                    }
+                    .None => assert false,
+                }
+                let snap2 = freemix.ingress.Authority.snapshot()?
+                assert snap2.revision == 2
+                assert snap2.desired_program == lb_id(4)
+
+                // Feed the retained durable batches to the client replica.
+                let page = freemix.ingress.Authority.events_page(0, 64)?
+                assert page.batches.len() == 2
+                for batch in page.batches {
+                    freemix.client.enqueue_server_message(
+                        freemix.protocol.ServerMessage.DurableEventBatch(batch.clone()),
+                    )?
+                }
+                let batch_drain = freemix.client.client_drain(mut session, 9)?
+                assert batch_drain.frame_count() == 2
+                assert session.replica.revision == 2
+                assert session.replica.durable_batches_applied == 2
+                assert session.replica.last_event_kind is Option.Some(_)
+                assert session.state == freemix.client.ConnectionState.Ready
+
+                // One more command, then reconnect with the client's revision-2
+                // cursor: server must resume with exactly revision 3's batch.
+                let c3 = freemix.client.ClientSession.queue_command(
+                    mut session,
+                    freemix.protocol.CommandPayload.SelectPreview { input: lb_id(3) },
+                    Option.None,
+                    Option.None,
+                    10,
+                )?
+                assert freemix.client.client_flush(mut session, 10)? == 1
+                let _ = freemix.client.take_outbound_line()
+                let answer3 = freemix.client.client_drain(mut session, 11)?
+                assert answer3.received_results().len() == 1
+                match session.command_record(c3.id.clone()) {
+                    .Some(record) => match record.status.clone() {
+                        .Completed { result } => match result.clone() {
+                            .Accepted { revision, .. } => assert revision == 3,
+                            _ => assert false,
+                        }
+                        _ => assert false,
+                    }
+                    .None => assert false,
+                }
+                let _ = freemix.client.client_disconnect(mut session, 12)
+                freemix.client.client_connect(mut session, "authority://loopback", 13)?
+                let resumed = freemix.client.client_drain(mut session, 13)?
+                assert resumed.frame_count() == 2
+                assert session.state == freemix.client.ConnectionState.Ready
+                assert session.replica.revision == 3
+                assert session.replica.durable_batches_applied == 3
+                match session.last_snapshot_reason {
+                    .Some(_) => ()
+                    .None => assert false,
+                }
+                let snap3 = freemix.ingress.Authority.snapshot()?
+                assert snap3.revision == 3
+                assert snap3.desired_preview == lb_id(3)
+
+                // Reconnect again with no new revisions: handshake resume at head.
+                let _ = freemix.client.client_disconnect(mut session, 14)
+                freemix.client.client_connect(mut session, "authority://loopback", 15)?
+                let resumed_head = freemix.client.client_drain(mut session, 15)?
+                assert resumed_head.frame_count() == 1
+                assert session.state == freemix.client.ConnectionState.Ready
+                assert session.replica.revision == 3
+            }
+        }
+    }
+}

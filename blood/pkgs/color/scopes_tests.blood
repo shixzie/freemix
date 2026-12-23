@@ -1,0 +1,513 @@
+namespace freemix.color
+
+priv fn t_sum_bins(bins: [u32]) -> u64 {
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < bins.len() {
+        total += bins[i].to_u64()
+        i += 1
+    }
+    total
+}
+
+priv fn t_test_pixels() -> Vec<u8> {
+    let p: Vec<u8> = []
+    p.push(10)
+    p.push(20)
+    p.push(30)
+    p.push(255)
+    p.push(200)
+    p.push(100)
+    p.push(50)
+    p.push(128)
+    p.push(0)
+    p.push(0)
+    p.push(0)
+    p.push(255)
+    p.push(255)
+    p.push(255)
+    p.push(255)
+    p.push(255)
+    p.push(128)
+    p.push(128)
+    p.push(128)
+    p.push(255)
+    p.push(64)
+    p.push(192)
+    p.push(32)
+    p.push(255)
+    p.push(30)
+    p.push(60)
+    p.push(90)
+    p.push(200)
+    p.push(1)
+    p.push(2)
+    p.push(3)
+    p.push(255)
+    p
+}
+
+test "scopes: histogram bin conservation and statistics" {
+    let pixels = t_test_pixels()
+    let config = HistogramConfig { bins: 256, color: freemix.types.BT709_LIMITED }
+    let hist = histogram_rgba(pixels, 4, 2, config)?
+    let channels: [HistogramChannel; 4] = [
+        HistogramChannel.Luma
+        HistogramChannel.Red
+        HistogramChannel.Green
+        HistogramChannel.Blue
+    ]
+    for channel in channels {
+        let bins = hist.bins(channel)
+        assert bins.len() == 256
+        let total = t_sum_bins(bins)
+        assert total == 8
+        let stats = hist.signal_statistics(channel)
+        assert stats.sample_count == 8
+        let dist = hist.bin_statistics(channel)
+        assert dist.sample_count == 8
+        assert dist.peak_count >= 1 && dist.occupied_bins >= 1 && dist.occupied_bins <= 8
+        assert hist.bin(channel, 256) is .None
+        assert hist.bin(channel, 1) is .Some(_)
+    }
+    let red = hist.signal_statistics(HistogramChannel.Red)
+    assert red.minimum == 0 && red.maximum == 255
+    assert red.sum == 10 + 200 + 0 + 255 + 128 + 64 + 30 + 1
+    assert (SignalStatistics.mean(red) - (red.sum.to_f64() / 8.0)).abs() < 1.0e-9
+    let hist64 = histogram_rgba(pixels, 4, 2, HistogramConfig { bins: 64, color: freemix.types.BT709_LIMITED })?
+    assert hist64.bin_count() == 64
+    assert hist64.bins(HistogramChannel.Luma).len() == 64
+    assert t_sum_bins(hist64.bins(HistogramChannel.Blue)) == 8
+    assert hist64.bin(HistogramChannel.Red, 64) is .None
+    let raw = freemix.types.RawVideo {
+        data: pixels.clone()
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: 4, height: 2 }
+            rate: freemix.types.FPS_25
+            pixel: freemix.types.PixelFormat.Rgba8
+            scan: freemix.types.ScanMode.Progressive
+            color: freemix.types.BT709_LIMITED
+        }
+        pts_ns: 0
+        duration_ns: 40_000_000
+    }
+    let raw_hist = histogram_raw(raw, config)?
+    assert raw_hist == hist
+}
+
+test "scopes: histogram rejects bad bins and malformed buffers" {
+    let pixels = t_test_pixels()
+    let zero = try {
+        let _ = histogram_rgba(pixels, 4, 2, HistogramConfig { bins: 0, color: freemix.types.BT709_LIMITED })?
+        false
+    } catch {
+        ScopeError.ZeroBins { .. } => true
+        _ => false
+    }
+    assert zero
+    let too_many = try {
+        let _ = histogram_rgba(pixels, 4, 2, HistogramConfig { bins: 257, color: freemix.types.BT709_LIMITED })?
+        false
+    } catch {
+        ScopeError.TooManyBins { .. } => true
+        _ => false
+    }
+    assert too_many
+    let short = try {
+        let _ = histogram_rgba([1u8, 2u8, 3u8], 2, 1, HistogramConfig { bins: 256, color: freemix.types.BT709_LIMITED })?
+        false
+    } catch {
+        ScopeError.MalformedPixelBuffer { .. } => true
+        _ => false
+    }
+    assert short
+    let bad_dims = try {
+        let _ = histogram_rgba(pixels, 0, 2, HistogramConfig { bins: 256, color: freemix.types.BT709_LIMITED })?
+        false
+    } catch {
+        ScopeError.InvalidDimensions => true
+        _ => false
+    }
+    assert bad_dims
+}
+
+test "scopes: waveform bounds, known luma binning, and downsampled sampling" {
+    let black: Vec<u8> = [0u8, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]
+    let config = WaveformConfig { horizontal_bins: 4, level_bins: 256, color: freemix.types.BT709_LIMITED }
+    let waveform = luma_waveform_rgba(black, 4, 1, config)?
+    assert waveform.horizontal_bins() == 4 && waveform.level_bins() == 256
+    assert waveform.bins().len() == 4 * 256
+    let col: u64 = 0
+    while col < 4 {
+        assert waveform.bin(col, 16) == Option.Some(1u32)
+        assert waveform.bin(col, 0) == Option.Some(0u32)
+        col += 1
+    }
+    assert waveform.bin(4, 0) is .None
+    assert waveform.bin(0, 256) is .None
+    assert waveform.bin(3, 255) is .Some(_)
+    assert t_sum_bins(waveform.bins()) == 4
+    assert waveform.signal_statistics().sample_count == 4
+    assert waveform.bin_statistics().sample_count == 4
+    assert waveform.metadata().source_width == 4 && waveform.metadata().source_height == 1
+    let white: Vec<u8> = [255u8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]
+    let wf_white = luma_waveform_rgba(white, 4, 1, config)?
+    assert wf_white.bin(0, 235) == Option.Some(1u32)
+    let big: Vec<u8> = []
+    let i: u64 = 0
+    while i < 8 * 4 {
+        big.push(0)
+        big.push(0)
+        big.push(0)
+        big.push(255)
+        i += 1
+    }
+    let down = luma_waveform_rgba_downsampled(big, 8, 4, config, 2, 2)?
+    assert down.signal_statistics().sample_count == 8
+    assert t_sum_bins(down.bins()) == 8
+    let col_down: u64 = 0
+    while col_down < 4 {
+        assert down.bin(col_down, 16) == Option.Some(2u32)
+        col_down += 1
+    }
+    let bad_stride = try {
+        let _ = luma_waveform_rgba_downsampled(big, 8, 4, config, 0, 1)?
+        false
+    } catch {
+        ScopeError.InvalidStride => true
+        _ => false
+    }
+    assert bad_stride
+    let raw = freemix.types.RawVideo {
+        data: black.clone()
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: 4, height: 1 }
+            rate: freemix.types.FPS_25
+            pixel: freemix.types.PixelFormat.Rgba8
+            scan: freemix.types.ScanMode.Progressive
+            color: freemix.types.BT709_LIMITED
+        }
+        pts_ns: 0
+        duration_ns: 40_000_000
+    }
+    assert luma_waveform_raw(raw, config)? == waveform
+}
+
+test "scopes: RGB parade planes, statistics, and bounds" {
+    let p: Vec<u8> = [10u8, 20, 30, 255, 200, 100, 50, 255, 0, 0, 0, 255, 255, 255, 255, 255]
+    let config = ParadeConfig { horizontal_bins: 4, level_bins: 256, color: freemix.types.BT709_LIMITED }
+    let parade = rgb_parade_rgba(p, 4, 1, config)?
+    assert parade.horizontal_bins() == 4 && parade.level_bins() == 256
+    let channels: [RgbChannel; 3] = [RgbChannel.Red, RgbChannel.Green, RgbChannel.Blue]
+    for channel in channels {
+        assert parade.bins(channel).len() == 4 * 256
+        assert t_sum_bins(parade.bins(channel)) == 4
+        assert parade.signal_statistics(channel).sample_count == 4
+        assert parade.bin_statistics(channel).sample_count == 4
+        assert parade.bin(channel, 4, 0) is .None
+        assert parade.bin(channel, 0, 256) is .None
+        assert parade.bin(channel, 3, 255) is .Some(_)
+    }
+    let red_stats = parade.signal_statistics(RgbChannel.Red)
+    assert red_stats.minimum == 0 && red_stats.maximum == 255 && red_stats.sum == 10 + 200 + 0 + 255
+    let blue_stats = parade.signal_statistics(RgbChannel.Blue)
+    assert blue_stats.sum == 30 + 50 + 0 + 255
+    assert parade.bin(RgbChannel.Red, 0, 10) == Option.Some(1u32)
+    let raw = freemix.types.RawVideo {
+        data: p.clone()
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: 4, height: 1 }
+            rate: freemix.types.FPS_25
+            pixel: freemix.types.PixelFormat.Rgba8
+            scan: freemix.types.ScanMode.Progressive
+            color: freemix.types.BT709_LIMITED
+        }
+        pts_ns: 0
+        duration_ns: 40_000_000
+    }
+    assert rgb_parade_raw(raw, config)? == parade
+}
+
+test "scopes: vectorscope neutral binning, conservation, and chroma polar" {
+    let gray: Vec<u8> = [128u8, 128, 128, 255, 128, 128, 128, 255, 128, 128, 128, 255, 128, 128, 128, 255]
+    let config = VectorscopeConfig { bins: 64, color: freemix.types.BT709_LIMITED }
+    let vec = vectorscope_rgba(gray, 4, 1, config)?
+    assert vec.dimension() == 64
+    assert vec.bins().len() == 64 * 64
+    assert t_sum_bins(vec.bins()) == 4
+    assert vec.bin(32, 32) == Option.Some(4u32)
+    assert vec.bin(64, 0) is .None
+    assert vec.bin(0, 64) is .None
+    assert vec.u_statistics().sample_count == 4 && vec.v_statistics().sample_count == 4
+    assert vec.bin_statistics().sample_count == 4
+    let polar0 = chroma_polar(Yuv.new(0.0, 0.75, 0.5), freemix.types.SignalRange.Full)
+    assert polar0.angle_degrees.abs() < 1.0e-4 && (polar0.radius - 0.25).abs() < 1.0e-6
+    let polar90 = chroma_polar(Yuv.new(0.0, 0.5, 0.75), freemix.types.SignalRange.Full)
+    assert (polar90.angle_degrees - 90.0).abs() < 1.0e-3 && (polar90.radius - 0.25).abs() < 1.0e-6
+    let polar_lim = chroma_polar(Yuv.new(0.0, 184.0 / 255.0, 128.0 / 255.0), freemix.types.SignalRange.Limited)
+    assert polar_lim.angle_degrees.abs() < 1.0e-3 && (polar_lim.radius - 0.25).abs() < 1.0e-3
+}
+
+test "scopes: pixel probe, false color bands, and bounds errors" {
+    let p: Vec<u8> = [10u8, 20, 30, 255, 200, 100, 50, 128, 0, 0, 0, 255, 255, 255, 255, 255]
+    let probe = pixel_probe_rgba(p, 2, 2, 1, 0, freemix.types.BT709_LIMITED)?
+    assert probe.x == 1 && probe.y == 0
+    assert probe.rgba == [200u8, 100, 50, 128]
+    assert probe.yuv_codes[0] == scope_luma_code(200, 100, 50, freemix.types.BT709_LIMITED)
+    assert probe.metadata.source_width == 2 && probe.metadata.source_height == 2
+    let oob = try {
+        let _ = pixel_probe_rgba(p, 2, 2, 2, 0, freemix.types.BT709_LIMITED)?
+        false
+    } catch {
+        ScopeError.PixelOutOfBounds { .. } => true
+        _ => false
+    }
+    assert oob
+    let short = try {
+        let _ = pixel_probe_rgba([1u8, 2u8, 3u8], 2, 1, 0, 0, freemix.types.BT709_LIMITED)?
+        false
+    } catch {
+        ScopeError.MalformedPixelBuffer { .. } => true
+        _ => false
+    }
+    assert short
+    let boundaries: [u8; 12] = [0, 15, 16, 63, 64, 127, 128, 191, 192, 234, 235, 255]
+    for luma in boundaries {
+        let band = false_color_band(luma)
+        assert luma >= band.min_code() && luma <= band.max_code()
+        assert !band.name().is_empty()
+        assert band.code() < 6
+    }
+    assert false_color_band(15) == FalseColorBand.Purple
+    assert false_color_band(16) == FalseColorBand.Blue
+    assert false_color_band(64) == FalseColorBand.Green
+    assert false_color_band(128) == FalseColorBand.Yellow
+    assert false_color_band(192) == FalseColorBand.Orange
+    assert false_color_band(235) == FalseColorBand.Red
+    let code: u64 = 0
+    while code < 256 {
+        let band = false_color_band(code.to_u8())
+        assert code >= band.min_code().to_u64() && code <= band.max_code().to_u64()
+        code += 1
+    }
+    let fc_pixels: Vec<u8> = [0u8, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255, 128, 128, 128, 255]
+    let counts = false_color_counts_rgba(fc_pixels, 4, 1, freemix.types.BT709_LIMITED)?
+    assert counts.total() == 4
+    assert counts.count(FalseColorBand.Blue) == 1
+    assert counts.count(FalseColorBand.Red) == 1
+    let gray_band = false_color_band(scope_luma_code(128, 128, 128, freemix.types.BT709_LIMITED))
+    assert counts.count(gray_band) == 2
+    let arr = counts.counts_array()
+    assert arr[0] + arr[1] + arr[2] + arr[3] + arr[4] + arr[5] == 4
+}
+
+test "scopes: monitor settings tokens roundtrip and reject noncanonical forms" {
+    let def = ScopeMonitorSettings.default()
+    assert def.tokens() == "program;waveform,parade,vectorscope,histogram;-;1"
+    assert ScopeMonitorSettings.from_tokens(def.tokens()) == Option.Some(def)
+    let custom = ScopeMonitorSettings {
+        point: MonitoringPoint.Input(freemix.types.InputId { value: 7 })
+        scopes: [true, false, true, false]
+        split: Option.Some(ScopeSplitView.new(SplitOrientation.Horizontal, 6000, 4000)?)
+        cadence_frames: 15
+    }
+    let tokens = custom.tokens()
+    assert tokens == "input:7;waveform,vectorscope;horizontal:6000:4000;15"
+    assert ScopeMonitorSettings.from_tokens(tokens) == Option.Some(custom)
+    assert custom.is_valid()
+    let bad_tokens: [str; 14] = [
+        ""
+        "program"
+        "program;-;-;0"
+        "program;-;-;3601"
+        "program;parade,waveform;-;1"
+        "program;waveform,waveform;-;1"
+        "program;-;horizontal:0:10000;1"
+        "program;-;horizontal:9999:0;1"
+        "program;-;horizontal:5000:5000;01"
+        "program;-;horizontal:5000:5000;1;x"
+        "input:0;-;-;1"
+        "input:07;-;-;1"
+        "program;histogram,waveform;-;1"
+        "program;-;-;01"
+    ]
+    for bad in bad_tokens {
+        assert ScopeMonitorSettings.from_tokens(bad) is .None
+    }
+    let bad_split = try {
+        let _ = ScopeSplitView.new(SplitOrientation.Vertical, 5000, 4999)?
+        false
+    } catch {
+        MonitorError.InvalidSplit { .. } => true
+        _ => false
+    }
+    assert bad_split
+    let view = ScopeSplitView.new(SplitOrientation.Vertical, 3000, 7000)?
+    assert view.orientation() == SplitOrientation.Vertical
+    assert view.video_basis_points() == 3000 && view.scope_basis_points() == 7000
+}
+
+test "scopes: selection ordering and scope monitor cadence gating" {
+    let sel = MonitorScopeSelection.none()
+    assert sel.is_empty() && sel.len() == 0
+    let added = sel.insert(MonitorScopeKind.Histogram)
+    assert added
+    let dup = sel.insert(MonitorScopeKind.Histogram)
+    assert !dup
+    let added2 = sel.insert(MonitorScopeKind.Waveform)
+    assert added2
+    assert sel.len() == 2
+    assert sel.contains(MonitorScopeKind.Waveform) && sel.contains(MonitorScopeKind.Histogram)
+    assert !sel.contains(MonitorScopeKind.Parade)
+    assert sel.kind_at(0) == Option.Some(MonitorScopeKind.Histogram)
+    assert sel.kind_at(1) == Option.Some(MonitorScopeKind.Waveform)
+    assert sel.kind_at(2) is .None
+    let all = MonitorScopeSelection.all()
+    assert all.len() == 4 && all.contains(MonitorScopeKind.Parade)
+    assert MonitorScopeSelection.default() == all
+    let settings = ScopeMonitorSettings {
+        point: MonitoringPoint.Input(freemix.types.InputId { value: 9 })
+        scopes: [true, false, true, false]
+        split: Option.Some(ScopeSplitView.new(SplitOrientation.Vertical, 4000, 6000)?)
+        cadence_frames: 4
+    }
+    assert settings.is_valid()
+    let config = ScopeMonitorConfig.from_settings(settings)?
+    assert config.point == settings.point
+    assert config.scopes.len() == 2
+    assert config.scopes.contains(MonitorScopeKind.Waveform)
+    assert config.scopes.contains(MonitorScopeKind.Vectorscope)
+    assert !config.scopes.contains(MonitorScopeKind.Parade)
+    assert !config.scopes.contains(MonitorScopeKind.Histogram)
+    assert config.cadence_frames == 4
+    assert config.split == settings.split
+    assert config.waveform.horizontal_bins == DEFAULT_SCOPE_BINS
+    let monitor = ScopeMonitor.new(config)?
+    assert monitor.cadence_frames() == 4
+    assert monitor.point() == settings.point
+    let pixels: Vec<u8> = [12u8, 34, 56, 255, 78, 90, 100, 255, 20, 40, 60, 255, 111, 122, 133, 255]
+    assert monitor.analyse(1, pixels, 2, 2) is .None
+    let report0 = match monitor.analyse(0, pixels, 2, 2) {
+        Option.Some(r) => r
+        Option.None => return
+    }
+    assert report0.frame_index() == 0
+    assert report0.point() == settings.point
+    assert report0.split() == settings.split
+    assert report0.has_waveform() && report0.has_vectorscope()
+    assert !report0.has_parade() && !report0.has_histogram()
+    let fc = match report0.false_color() {
+        Option.Some(c) => c
+        Option.None => return
+    }
+    assert fc.total() == 4
+    let wave = match report0.waveform() {
+        Option.Some(w) => w
+        Option.None => return
+    }
+    assert t_sum_bins(wave.bins()) == 4
+    assert report0.parade() is .None && report0.histogram() is .None
+    assert !report0.has_histogram()
+    assert monitor.analyse(4, pixels, 2, 2) is .Some(_)
+    assert cadence_selects(0, 3) && !cadence_selects(1, 3) && cadence_selects(3, 3)
+    assert !cadence_selects(0, 0)
+    let bad_cadence = try {
+        let _ = monitor.set_cadence_frames(3601)?
+        false
+    } catch {
+        MonitorError.CadenceOutOfRange { .. } => true
+        _ => false
+    }
+    assert bad_cadence
+    assert monitor.cadence_frames() == 4
+    monitor.set_cadence_frames(2)?
+    assert monitor.cadence_frames() == 2
+    monitor.set_point(MonitoringPoint.Preview)
+    assert monitor.point() == MonitoringPoint.Preview
+    assert monitor.analyse(2, pixels, 2, 2) is .Some(_)
+    let all_monitor = ScopeMonitor.new(ScopeMonitorConfig { cadence_frames: 1, ..ScopeMonitorConfig.default() })?
+    let full_report = match all_monitor.analyse(0, pixels, 2, 2) {
+        Option.Some(r) => r
+        Option.None => return
+    }
+    assert full_report.has_waveform() && full_report.has_parade()
+    assert full_report.has_vectorscope() && full_report.has_histogram()
+    let hist_opt = full_report.histogram()
+    match hist_opt {
+        Option.Some(h) => assert t_sum_bins(h.bins(HistogramChannel.Luma)) == 4
+        Option.None => assert false
+    }
+    assert full_report.parade() is .Some(_) && full_report.vectorscope() is .Some(_)
+    let bad_config = ScopeMonitorConfig { cadence_frames: 0, ..ScopeMonitorConfig.default() }
+    let rejected = try {
+        let _ = ScopeMonitor.new(bad_config)?
+        false
+    } catch {
+        MonitorError.CadenceOutOfRange { .. } => true
+        _ => false
+    }
+    assert rejected
+}
+
+test "property: scope bin conservation and bounds hold for random frames" (seed: u64, mut t: std.Tape) {
+    let trials: u64 = 6
+    let trial: u64 = 0
+    while trial < trials {
+        let width = 2 + t.uint_span(0, 6)
+        let height = 1 + t.uint_span(0, 4)
+        let pixels: Vec<u8> = Vec.with_capacity(width * height * 4)
+        let i: u64 = 0
+        while i < width * height {
+            pixels.push(t.uint_span(0, 255).to_u8())
+            pixels.push(t.uint_span(0, 255).to_u8())
+            pixels.push(t.uint_span(0, 255).to_u8())
+            pixels.push(t.uint_span(0, 255).to_u8())
+            i += 1
+        }
+        let samples = width * height
+        let wf_config = WaveformConfig { horizontal_bins: 8, level_bins: 256, color: freemix.types.BT709_LIMITED }
+        let wf = luma_waveform_rgba(pixels, width, height, wf_config)?
+        assert wf.bins().len() == 8 * 256
+        assert t_sum_bins(wf.bins()) == samples
+        assert wf.bin(8, 0) is .None && wf.bin(0, 256) is .None
+        assert wf.signal_statistics().sample_count == samples
+        let hist = histogram_rgba(pixels, width, height, HistogramConfig { bins: 256, color: freemix.types.BT709_LIMITED })?
+        let channels: [HistogramChannel; 4] = [
+            HistogramChannel.Luma
+            HistogramChannel.Red
+            HistogramChannel.Green
+            HistogramChannel.Blue
+        ]
+        for channel in channels {
+            assert t_sum_bins(hist.bins(channel)) == samples
+        }
+        let parade = rgb_parade_rgba(pixels, width, height, ParadeConfig { horizontal_bins: 8, level_bins: 256, color: freemix.types.BT709_LIMITED })?
+        let rgb_channels: [RgbChannel; 3] = [RgbChannel.Red, RgbChannel.Green, RgbChannel.Blue]
+        for channel in rgb_channels {
+            assert t_sum_bins(parade.bins(channel)) == samples
+        }
+        let vec = vectorscope_rgba(pixels, width, height, VectorscopeConfig { bins: 32, color: freemix.types.BT709_LIMITED })?
+        assert t_sum_bins(vec.bins()) == samples
+        assert vec.bin(32, 0) is .None
+        let fc = false_color_counts_rgba(pixels, width, height, freemix.types.BT709_LIMITED)?
+        assert fc.total() == samples
+        trial += 1
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_hot_sample(pixels: [u8]) -> u64 {
+    let px = scope_read_pixel(pixels, 2, 2, 1, 0, false)
+    let luma = scope_luma_code(px[0], px[1], px[2], freemix.types.BT709_LIMITED)
+    let uv = scope_chroma_codes(px[0], px[1], px[2], freemix.types.BT709_LIMITED)
+    let selected = cadence_selects(luma.to_u64(), 3)
+    let band = false_color_band(luma).code()
+    let _ = selected
+    luma.to_u64() + uv.0.to_u64() + uv.1.to_u64() + band
+}
+
+test "scopes: hot sampling helpers stay allocation-free under budget" {
+    let pixels: Vec<u8> = [1u8, 2, 3, 255, 10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255]
+    let v = t_hot_sample(pixels)
+    assert v > 0
+}

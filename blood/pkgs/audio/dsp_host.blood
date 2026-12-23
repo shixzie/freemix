@@ -1,0 +1,447 @@
+namespace freemix.audio
+
+/// Maximum chain slots in a host chain.
+pub const MAX_HOST_CHAIN_SLOTS: u64 = 128
+/// Maximum plugin latency in frames.
+pub const MAX_HOST_LATENCY_FRAMES: u64 = 60_000
+/// Maximum block frames accepted by the host chain.
+pub const MAX_HOST_BLOCK_FRAMES: u64 = 65_536
+/// Maximum channels accepted by the host chain.
+pub const MAX_HOST_CHANNELS: u64 = 64
+
+/// Built-in deterministic host plugin behaviors.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum HostPluginKind {
+    GainTrim { gain_millidb: i64 }
+    Polarity
+    ClipCeiling { ceiling_millidb: i64 }
+}
+
+/// Static specification of one chain slot.
+@derive(Copy, Eq, Show, std.Json)
+pub struct HostPluginSpec {
+    pub id: u64
+    pub kind: HostPluginKind
+    pub latency_frames: u64
+    pub cost_micros: u64
+}
+
+/// Why the host's wet path is bypassed.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum BypassReason {
+    Manual
+    Deadline
+}
+
+/// Persistent slot health after failure substitution.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum HostPluginHealth {
+    Active
+    ManuallyBypassed
+    TimedOut
+    Crashed
+}
+
+/// Snapshot of one slot's runtime status.
+@derive(Copy, Eq, Show, std.Json)
+pub struct HostPluginStatus {
+    pub id: u64
+    pub health: HostPluginHealth
+    pub substitutions: u64
+}
+
+/// Host deadline, block format, and bypass ramp policy.
+@derive(Copy, Eq, Show, std.Json)
+pub struct HostChainConfig {
+    pub sample_rate_hz: u64
+    pub channels: u64
+    pub block_frames: u64
+    pub deadline_micros: u64
+    pub misses_before_bypass: u64
+    pub bypass_ramp_frames: u64
+}
+
+/// Default host config: 48 kHz stereo 128-frame blocks, 1 ms deadline.
+pub fn host_chain_default_config() -> HostChainConfig {
+    HostChainConfig {
+        sample_rate_hz: 48_000,
+        channels: 2,
+        block_frames: 128,
+        deadline_micros: 1_000,
+        misses_before_bypass: 1,
+        bypass_ramp_frames: 64,
+    }
+}
+
+pub fn validate_host_chain_config(c: HostChainConfig) -> () fails { AudioMixError } {
+    validate_rate(c.sample_rate_hz)?
+    if c.channels == 0 || c.channels > MAX_HOST_CHANNELS {
+        fail AudioMixError.OutputLengthMismatch { what: "host channels", expected: 1, actual: c.channels }
+    }
+    if c.block_frames == 0 || c.block_frames > MAX_HOST_BLOCK_FRAMES {
+        fail AudioMixError.BlockFramesOutOfRange { frames: c.block_frames, maximum: MAX_HOST_BLOCK_FRAMES }
+    }
+    if c.deadline_micros == 0 {
+        fail AudioMixError.InvalidDecay { value: c.deadline_micros.to_i64() }
+    }
+    if c.misses_before_bypass == 0 {
+        fail AudioMixError.InvalidDecay { value: 0 }
+    }
+    if c.bypass_ramp_frames > MAX_HOST_BLOCK_FRAMES {
+        fail AudioMixError.InvalidRamp { detail: "bypass ramp too long" }
+    }
+}
+
+/// Report for one processed block.
+@derive(Copy, Eq, Show, std.Json)
+pub struct HostBlockReport {
+    pub input_sequence: u64
+    pub output_sequence: u64
+    pub has_output: bool
+    pub elapsed_micros: u64
+    pub deadline_micros: u64
+    pub deadline_missed: bool
+    pub consecutive_deadline_misses: u64
+    pub total_deadline_misses: u64
+    pub substitutions: u64
+    pub bypass_reason: Option<BypassReason>
+    pub wet_gain_millionths: i64
+}
+
+/// Host-owned capacity snapshot (no-growth rendering contract).
+@derive(Copy, Eq, Show, std.Json)
+pub struct HostCapacitySnapshot {
+    pub chain_slots: u64
+    pub block_samples: u64
+    pub delayed_samples: u64,
+    pub scratch_samples: u64,
+}
+
+pub struct HostSlotState {
+    pub spec: HostPluginSpec
+    bypassed: bool
+    health: HostPluginHealth
+    substitutions: u64
+}
+
+/// Deterministic DSP plugin host chain with block exchange, one-block latency
+/// boundary, deadline bypass, crash substitution, and click-free wet/dry ramp.
+pub struct DspHostChain {
+    pub config: HostChainConfig
+    slots: Vec<HostSlotState>
+    current_wet: Vec<f32>
+    current_dry: Vec<f32>
+    delayed_wet: Vec<f32>
+    delayed_dry: Vec<f32>
+    slot_scratch: Vec<f32>
+    has_delayed: bool
+    input_sequence: u64
+    output_sequence: u64
+    manual_bypass: bool
+    deadline_bypass: bool
+    consecutive_deadline_misses: u64
+    total_deadline_misses: u64
+    wet_current: f32
+    wet_target: f32
+    wet_step: f32
+}
+
+pub fn DspHostChain.new(config: HostChainConfig, specs: [HostPluginSpec]) -> DspHostChain fails { AudioMixError } {
+    validate_host_chain_config(config)?
+    if specs.len() == 0 {
+        fail AudioMixError.InvalidRamp { detail: "empty DSP chain" }
+    }
+    if specs.len() > MAX_HOST_CHAIN_SLOTS {
+        fail AudioMixError.DestinationLimit { maximum: MAX_HOST_CHAIN_SLOTS }
+    }
+    let block_samples = config.block_frames * config.channels
+    let slots: Vec<HostSlotState> = Vec.with_capacity(specs.len())
+    let i: u64 = 0
+    while i < specs.len() {
+        let spec = specs[i]
+        if spec.latency_frames > MAX_HOST_LATENCY_FRAMES {
+            fail AudioMixError.InvalidRamp { detail: "plugin latency too large" }
+        }
+        let j: u64 = 0
+        while j < i {
+            if specs[j].id == spec.id {
+                fail AudioMixError.DuplicateStrip { id: spec.id }
+            }
+            j += 1
+        }
+        slots.push(HostSlotState {
+            spec: spec,
+            bypassed: false,
+            health: .Active,
+            substitutions: 0,
+        })
+        i += 1
+    }
+    let cw = zero_vec(block_samples)
+    let cd = zero_vec(block_samples)
+    let dw = zero_vec(block_samples)
+    let dd = zero_vec(block_samples)
+    let ss = zero_vec(block_samples)
+    let step = if config.bypass_ramp_frames == 0 { 1.0 } else { 1.0 / config.bypass_ramp_frames.to_f32() }
+    DspHostChain {
+        config: config,
+        slots: slots,
+        current_wet: cw,
+        current_dry: cd,
+        delayed_wet: dw,
+        delayed_dry: dd,
+        slot_scratch: ss,
+        has_delayed: false,
+        input_sequence: 0,
+        output_sequence: 0,
+        manual_bypass: false,
+        deadline_bypass: false,
+        consecutive_deadline_misses: 0,
+        total_deadline_misses: 0,
+        wet_current: 1.0,
+        wet_target: 1.0,
+        wet_step: step,
+    }
+}
+
+priv fn zero_vec(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n { v.push(0.0); i += 1 }
+    v
+}
+
+pub fn DspHostChain.block_samples(c: DspHostChain) -> u64 { c.config.block_frames * c.config.channels }
+
+pub fn DspHostChain.capacities(c: DspHostChain) -> HostCapacitySnapshot {
+    let n = c.config.block_frames * c.config.channels
+    HostCapacitySnapshot {
+        chain_slots: c.slots.len(),
+        block_samples: c.current_wet.len(),
+        delayed_samples: c.delayed_wet.len(),
+        scratch_samples: c.slot_scratch.len(),
+    }
+}
+
+pub fn DspHostChain.current_wet_gain(c: DspHostChain) -> f32 { c.wet_current }
+
+pub fn DspHostChain.bypass_reason(c: DspHostChain) -> Option<BypassReason> {
+    if c.manual_bypass {
+        .Some(.Manual)
+    } else if c.deadline_bypass {
+        .Some(.Deadline)
+    } else {
+        .None
+    }
+}
+
+pub fn DspHostChain.slot_statuses(c: DspHostChain) -> Vec<HostPluginStatus> {
+    let out: Vec<HostPluginStatus> = Vec.with_capacity(c.slots.len())
+    for s in c.slots {
+        let health = if s.bypassed && s.health is .Active { HostPluginHealth.ManuallyBypassed } else { s.health }
+        out.push(HostPluginStatus { id: s.spec.id, health: health, substitutions: s.substitutions })
+    }
+    out
+}
+
+pub fn DspHostChain.slot_health(c: DspHostChain, id: u64) -> Option<HostPluginHealth> {
+    for s in c.slots {
+        if s.spec.id == id {
+            let health = if s.bypassed && s.health is .Active { HostPluginHealth.ManuallyBypassed } else { s.health }
+            return .Some(health)
+        }
+    }
+    .None
+}
+
+pub fn DspHostChain.set_slot_bypass(mut c: DspHostChain, id: u64, bypassed: bool) -> bool {
+    for s in mut c.slots {
+        if s.spec.id == id {
+            s.bypassed = bypassed
+            if bypassed && s.health is .Active { s.health = .ManuallyBypassed }
+            if !bypassed && s.health is .ManuallyBypassed { s.health = .Active }
+            return true
+        }
+    }
+    false
+}
+
+/// Restore a crashed or timed-out slot to active health.
+pub fn DspHostChain.restore_slot(mut c: DspHostChain, id: u64) -> bool {
+    for s in mut c.slots {
+        if s.spec.id == id {
+            s.health = if s.bypassed { .ManuallyBypassed } else { .Active }
+            return true
+        }
+    }
+    false
+}
+
+pub fn DspHostChain.set_manual_bypass(mut c: DspHostChain, bypassed: bool) {
+    c.manual_bypass = bypassed
+    c.wet_target = if c.manual_bypass || c.deadline_bypass { 0.0 } else { 1.0 }
+}
+
+/// Clear sticky deadline bypass and return to the wet path.
+pub fn DspHostChain.clear_deadline_bypass(mut c: DspHostChain) {
+    c.deadline_bypass = false
+    c.consecutive_deadline_misses = 0
+    c.wet_target = if c.manual_bypass { 0.0 } else { 1.0 }
+}
+
+priv fn slot_runnable(s: HostSlotState) -> bool {
+    if s.bypassed { return false }
+    s.health is .Active
+}
+
+priv fn apply_host_plugin(kind: HostPluginKind, mut block: [f32]) {
+    match kind {
+        .GainTrim { gain_millidb } => {
+            let g = db_to_linear(gain_millidb)
+            for i in 0..block.len() { block[i] = block[i] * g }
+        }
+        .Polarity => {
+            for i in 0..block.len() { block[i] = -block[i] }
+        }
+        .ClipCeiling { ceiling_millidb } => {
+            let ceil = db_to_linear(ceiling_millidb)
+            for i in 0..block.len() {
+                let v = block[i]
+                block[i] = if v > ceil { ceil } else if v < -ceil { -ceil } else { v }
+            }
+        }
+    }
+}
+
+priv fn block_all_finite(b: [f32]) -> bool {
+    for i in 0..b.len() {
+        if !std.f32.is_finite(b[i]) { return false }
+    }
+    true
+}
+
+priv fn host_next_wet(mut c: DspHostChain) -> f32 {
+    let w = c.wet_current
+    if c.wet_current < c.wet_target {
+        c.wet_current += c.wet_step
+        if c.wet_current > c.wet_target { c.wet_current = c.wet_target }
+    } else if c.wet_current > c.wet_target {
+        c.wet_current -= c.wet_step
+        if c.wet_current < c.wet_target { c.wet_current = c.wet_target }
+    }
+    w
+}
+
+/// Process one exact-format block. The first call emits silence (one-block
+/// latency boundary); each subsequent call emits the previously processed
+/// block. Plugin deadline overruns and non-finite outputs restore the signal
+/// at that slot's input and quarantine the slot.
+pub fn DspHostChain.process_block(
+    mut c: DspHostChain,
+    input: [f32],
+    mut output: [f32],
+) -> HostBlockReport fails { AudioMixError } {
+    let expected = c.config.block_frames * c.config.channels
+    if input.len() != expected {
+        fail AudioMixError.InputLengthMismatch { expected: expected, actual: input.len() }
+    }
+    if output.len() != expected {
+        fail AudioMixError.OutputLengthMismatch { what: "host output", expected: expected, actual: output.len() }
+    }
+    for i in 0..expected {
+        if !std.f32.is_finite(input[i]) {
+            fail AudioMixError.NonFiniteInput { sample: i }
+        }
+    }
+    c.input_sequence += 1
+    let sequence = c.input_sequence
+    for i in 0..expected {
+        c.current_wet[i] = input[i]
+        c.current_dry[i] = input[i]
+    }
+    let deadline = c.config.deadline_micros
+    let elapsed: u64 = 0
+    let budget_used: u64 = 0
+    let substitutions: u64 = 0
+    let s_index: u64 = 0
+    while s_index < c.slots.len() {
+        if !slot_runnable(c.slots[s_index]) {
+            s_index += 1
+            continue
+        }
+        let cost = c.slots[s_index].spec.cost_micros
+        elapsed += cost
+        for i in 0..expected { c.slot_scratch[i] = c.current_wet[i] }
+        if budget_used + cost > deadline {
+            for i in 0..expected { c.current_wet[i] = c.slot_scratch[i] }
+            c.slots[s_index].health = .TimedOut
+            c.slots[s_index].substitutions += 1
+            substitutions += 1
+            s_index += 1
+            continue
+        }
+        budget_used += cost
+        let kind = c.slots[s_index].spec.kind
+        apply_host_plugin(kind, mut c.current_wet)
+        if !block_all_finite(c.current_wet) {
+            for i in 0..expected { c.current_wet[i] = c.slot_scratch[i] }
+            c.slots[s_index].health = .Crashed
+            c.slots[s_index].substitutions += 1
+            substitutions += 1
+        }
+        s_index += 1
+    }
+    let deadline_missed = elapsed > deadline
+    if deadline_missed {
+        c.total_deadline_misses += 1
+        c.consecutive_deadline_misses += 1
+        if c.consecutive_deadline_misses >= c.config.misses_before_bypass {
+            c.deadline_bypass = true
+            c.wet_target = 0.0
+        }
+    } else {
+        c.consecutive_deadline_misses = 0
+    }
+    let has_output = false
+    let out_seq: u64 = 0
+    if c.has_delayed {
+        has_output = true
+        out_seq = c.output_sequence
+        let f: u64 = 0
+        let ch = c.config.channels
+        let frames = c.config.block_frames
+        while f < frames {
+            let wet = host_next_wet(mut c)
+            let dry = 1.0 - wet
+            let base = f * ch
+            let k: u64 = 0
+            while k < ch {
+                output[base + k] = c.delayed_wet[base + k] * wet + c.delayed_dry[base + k] * dry
+                k += 1
+            }
+            f += 1
+        }
+    } else {
+        for i in 0..expected { output[i] = 0.0 }
+    }
+    // Move the processed current block into the delayed slot in place.
+    for i in 0..expected {
+        c.delayed_wet[i] = c.current_wet[i]
+        c.delayed_dry[i] = c.current_dry[i]
+    }
+    c.output_sequence = sequence
+    c.has_delayed = true
+    HostBlockReport {
+        input_sequence: sequence,
+        output_sequence: out_seq,
+        has_output: has_output,
+        elapsed_micros: elapsed,
+        deadline_micros: deadline,
+        deadline_missed: deadline_missed,
+        consecutive_deadline_misses: c.consecutive_deadline_misses,
+        total_deadline_misses: c.total_deadline_misses,
+        substitutions: substitutions,
+        bypass_reason: DspHostChain.bypass_reason(c),
+        wet_gain_millionths: (c.wet_current * 1_000_000.0).to_i64(),
+    }
+}

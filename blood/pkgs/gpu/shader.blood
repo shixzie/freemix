@@ -1,0 +1,822 @@
+/// Shader descriptors, deterministic FNV/source-digest cache keys, explicit pipeline layout
+/// validation, hot-reload generations, and a collision-checked shader/pipeline cache.
+/// Ported from `crates/gpu/fm-gpu/src/shader.rs` and extended with bind-group validation.
+namespace freemix.gpu
+
+pub const GPU_SHADER_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+pub const GPU_SHADER_FNV_PRIME: u64 = 0x0000_0100_0000_01b3u64
+pub const GPU_MAX_BIND_GROUPS: u64 = 4u64
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GpuShaderStage {
+    Vertex,
+    Fragment,
+    Compute,
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GpuShaderLanguage {
+    Wgsl,
+    Glsl,
+    MetalShadingLanguage,
+    SpirV,
+}
+
+@derive(Eq, Show)
+pub enum GpuShaderSource {
+    Text(str)
+    Binary(Vec<u8>)
+}
+
+pub fn GpuShaderSource.source_bytes(s: GpuShaderSource) -> Vec<u8> {
+    match s {
+        .Text(text) => {
+            let out: Vec<u8> = []
+            out.push_str(text)
+            out
+        },
+        .Binary(bytes) => bytes.clone(),
+    }
+}
+
+pub fn GpuShaderSource.source_len(s: GpuShaderSource) -> u64 {
+    match s {
+        .Text(text) => text.len(),
+        .Binary(bytes) => bytes.len(),
+    }
+}
+
+pub fn GpuShaderSource.is_empty(s: GpuShaderSource) -> bool {
+    match s {
+        .Text(text) => text.is_empty(),
+        .Binary(bytes) => bytes.is_empty(),
+    }
+}
+
+pub fn GpuShaderSource.equals(a: GpuShaderSource, b: GpuShaderSource) -> bool {
+    match a {
+        .Text(x) => match b {
+            .Text(y) => x == y,
+            .Binary(_) => false,
+        },
+        .Binary(x) => match b {
+            .Binary(y) => x == y,
+            .Text(_) => false,
+        },
+    }
+}
+
+@derive(Eq, Show)
+pub struct GpuShaderDescriptor {
+    pub label: str
+    pub stage: GpuShaderStage
+    pub language: GpuShaderLanguage
+    pub entry_point: str
+    pub defines: str = ""
+    pub source: GpuShaderSource
+}
+
+pub fn GpuShaderDescriptor.new(
+    label: str,
+    stage: GpuShaderStage,
+    language: GpuShaderLanguage,
+    entry_point: str,
+    source: GpuShaderSource,
+) -> GpuShaderDescriptor {
+    GpuShaderDescriptor {
+        label: label.clone(),
+        stage,
+        language,
+        entry_point: entry_point.clone(),
+        defines: "",
+        source: source.clone(),
+    }
+}
+
+pub fn GpuShaderDescriptor.with_defines(d: GpuShaderDescriptor, defines: str) -> GpuShaderDescriptor {
+    GpuShaderDescriptor {
+        label: d.label.clone(),
+        stage: d.stage,
+        language: d.language,
+        entry_point: d.entry_point.clone(),
+        defines: defines.clone(),
+        source: d.source.clone(),
+    }
+}
+
+pub fn GpuShaderDescriptor.validate_contract(d: GpuShaderDescriptor) -> () fails { GpuShaderError } {
+    if d.label.trim().is_empty() {
+        fail GpuShaderError.EmptyLabel
+    }
+    if d.entry_point.trim().is_empty() {
+        fail GpuShaderError.EmptyEntryPoint
+    }
+    if d.source.is_empty() {
+        fail GpuShaderError.EmptySource
+    }
+    match d.source {
+        .Text(_) => match d.language {
+            .Wgsl => (),
+            .Glsl => (),
+            .MetalShadingLanguage => (),
+            .SpirV => fail GpuShaderError.SourceLanguageMismatch,
+        },
+        .Binary(bytes) => match d.language {
+            .SpirV => {
+                if (bytes.len() % 4u64) != 0u64 {
+                    fail GpuShaderError.InvalidBinaryLength
+                }
+            },
+            .Wgsl => fail GpuShaderError.SourceLanguageMismatch,
+            .Glsl => fail GpuShaderError.SourceLanguageMismatch,
+            .MetalShadingLanguage => fail GpuShaderError.SourceLanguageMismatch,
+        },
+    }
+    ()
+}
+
+pub fn GpuShaderDescriptor.matches(a: GpuShaderDescriptor, b: GpuShaderDescriptor) -> bool {
+    a.stage == b.stage
+        && a.language == b.language
+        && a.entry_point == b.entry_point
+        && a.defines == b.defines
+        && a.source.equals(b.source)
+}
+
+@budget(max_heap_allocs: 0)
+pub fn gpu_fnv1a64_bytes(bytes: [u8]) -> u64 {
+    let hash = GPU_SHADER_FNV_OFFSET
+    for byte in bytes {
+        hash = (hash ^ byte.to_u64()).wrapping_mul(GPU_SHADER_FNV_PRIME)
+    }
+    hash
+}
+
+@budget(max_heap_allocs: 0)
+pub fn gpu_fnv1a64_str(text: str) -> u64 {
+    gpu_fnv1a64_bytes(text)
+}
+
+pub fn GpuShaderDescriptor.source_fingerprint(d: GpuShaderDescriptor) -> u64 {
+    let bytes = d.source.source_bytes()
+    gpu_fnv1a64_bytes(bytes.view_of())
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct GpuShaderKey {
+    pub source_lo: u64
+    pub source_hi: u64
+    pub meta_hash: u64
+}
+
+pub fn GpuShaderDescriptor.key(d: GpuShaderDescriptor) -> GpuShaderKey {
+    let source_bytes = d.source.source_bytes()
+    let cache_key = gpu.CacheKey.hash_bytes(source_bytes.view_of())
+    let meta_bytes: Vec<u8> = []
+    match d.stage {
+        .Vertex => meta_bytes.push_byte('v'),
+        .Fragment => meta_bytes.push_byte('f'),
+        .Compute => meta_bytes.push_byte('c'),
+    }
+    match d.language {
+        .Wgsl => meta_bytes.push_byte('w'),
+        .Glsl => meta_bytes.push_byte('g'),
+        .MetalShadingLanguage => meta_bytes.push_byte('m'),
+        .SpirV => meta_bytes.push_byte('s'),
+    }
+    meta_bytes.push_byte(':')
+    meta_bytes.push_str(d.entry_point)
+    meta_bytes.push_byte(':')
+    meta_bytes.push_str(d.defines)
+    let cache_meta = gpu.CacheKey.hash_pair(meta_bytes.view_of(), source_bytes.view_of())
+    let meta_hash = cache_meta.lo ^ cache_meta.hi
+    GpuShaderKey {
+        source_lo: cache_key.lo,
+        source_hi: cache_key.hi,
+        meta_hash,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuShaderValidationLevel {
+    ContractOnly,
+    Language,
+    Device,
+}
+
+@derive(Eq, Show)
+pub struct GpuShaderValidationMetadata {
+    pub validator: str
+    pub validator_version: str
+    pub level: GpuShaderValidationLevel
+    pub source_fingerprint: u64
+    pub warnings: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct GpuValidatedShader {
+    priv descriptor: GpuShaderDescriptor
+    priv metadata: GpuShaderValidationMetadata
+}
+
+pub fn GpuValidatedShader.descriptor(s: GpuValidatedShader) -> GpuShaderDescriptor {
+    s.descriptor.clone()
+}
+
+pub fn GpuValidatedShader.metadata(s: GpuValidatedShader) -> GpuShaderValidationMetadata {
+    s.metadata.clone()
+}
+
+@derive(Eq, Show)
+pub enum GpuShaderError {
+    EmptyLabel,
+    EmptyEntryPoint,
+    EmptySource,
+    SourceLanguageMismatch,
+    InvalidBinaryLength,
+    ValidationFailed { validator: str, message: str },
+    HashCollision { source_lo: u64, source_hi: u64 },
+}
+
+pub fn GpuShaderError.text(e: GpuShaderError) -> str {
+    match e {
+        .EmptyLabel => "shader label is empty",
+        .EmptyEntryPoint => "shader entry point is empty",
+        .EmptySource => "shader source is empty",
+        .SourceLanguageMismatch => "shader source representation does not match its language",
+        .InvalidBinaryLength => "SPIR-V source length is not a multiple of four bytes",
+        .ValidationFailed { validator, message } => "shader validator ${validator} failed: ${message}",
+        .HashCollision { .. } => "shader cache key collision with different source bytes",
+    }
+}
+
+/// Seam for real language/backend validators supplied by higher layers.
+pub trait GpuShaderValidator {
+    fn validate(
+        v: Self,
+        descriptor: GpuShaderDescriptor,
+        profile: GpuDeviceProfile,
+    ) -> GpuValidatedShader fails { GpuShaderError }
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuContractShaderValidator {}
+
+impl GpuShaderValidator for GpuContractShaderValidator {
+    fn validate(
+        _v: GpuContractShaderValidator,
+        descriptor: GpuShaderDescriptor,
+        _profile: GpuDeviceProfile,
+    ) -> GpuValidatedShader fails { GpuShaderError } {
+        descriptor.validate_contract()?
+        let source_fingerprint = descriptor.source_fingerprint()
+        GpuValidatedShader {
+            descriptor: descriptor.clone(),
+            metadata: GpuShaderValidationMetadata {
+                validator: "fm-gpu-contract",
+                validator_version: "0.0.19",
+                level: .ContractOnly,
+                source_fingerprint,
+                warnings: [],
+            },
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub enum GpuShaderCacheOutcome {
+    Cached { key: GpuShaderKey, version: u64 }
+    Compiled { key: GpuShaderKey, version: u64 }
+    Rejected { error: GpuShaderError }
+}
+
+@derive(Eq, Show)
+pub struct GpuShaderCacheEntry {
+    pub key: GpuShaderKey,
+    pub version: u64,
+    pub descriptor: GpuShaderDescriptor
+}
+
+pub struct GpuShaderCache {
+    priv entries: Vec<GpuShaderCacheEntry>
+    priv next_version: u64
+    priv hits: u64
+    priv misses: u64
+    priv collisions: u64
+}
+
+pub fn GpuShaderCache.new() -> GpuShaderCache {
+    GpuShaderCache {
+        entries: [],
+        next_version: 1u64,
+        hits: 0u64,
+        misses: 0u64,
+        collisions: 0u64,
+    }
+}
+
+pub fn GpuShaderCache.len(c: GpuShaderCache) -> u64 { c.entries.len() }
+pub fn GpuShaderCache.hits(c: GpuShaderCache) -> u64 { c.hits }
+pub fn GpuShaderCache.misses(c: GpuShaderCache) -> u64 { c.misses }
+pub fn GpuShaderCache.collisions(c: GpuShaderCache) -> u64 { c.collisions }
+pub fn GpuShaderCache.next_version(c: GpuShaderCache) -> u64 { c.next_version }
+
+pub fn GpuShaderCache.clear(mut c: GpuShaderCache) {
+    c.entries.truncate(0u64)
+    ()
+}
+
+pub fn GpuShaderCache.compile_or_get(
+    mut c: GpuShaderCache,
+    descriptor: GpuShaderDescriptor,
+) -> GpuShaderCacheOutcome {
+    let validation_error: Option<GpuShaderError> = try {
+        let _ = descriptor.validate_contract()?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    match validation_error {
+        .Some(error) => return .Rejected { error },
+        .None => (),
+    }
+    let key = descriptor.key()
+    for entry in c.entries {
+        if entry.key == key {
+            if entry.descriptor.matches(descriptor) {
+                c.hits += 1u64
+                return .Cached { key, version: entry.version }
+            }
+            c.collisions += 1u64
+            return .Rejected {
+                error: GpuShaderError.HashCollision { source_lo: key.source_lo, source_hi: key.source_hi },
+            }
+        }
+    }
+    c.misses += 1u64
+    let version = c.next_version
+    c.next_version += 1u64
+    c.entries.push(GpuShaderCacheEntry { key, version, descriptor: descriptor.clone() })
+    .Compiled { key, version }
+}
+
+pub fn GpuShaderCache.version_for(c: GpuShaderCache, descriptor: GpuShaderDescriptor) -> Option<u64> {
+    let key = descriptor.key()
+    for entry in c.entries {
+        if entry.key == key && entry.descriptor.matches(descriptor) {
+            return .Some(entry.version)
+        }
+    }
+    .None
+}
+
+pub fn GpuShaderCache.stored_source_fingerprint(c: GpuShaderCache, key: GpuShaderKey) -> Option<u64> {
+    for entry in c.entries {
+        if entry.key == key {
+            return .Some(entry.descriptor.source_fingerprint())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Explicit bind-group layouts and pipeline cache
+// ---------------------------------------------------------------------------
+
+pub const GPU_STAGE_VISIBILITY_VERTEX: u32 = 1u32
+pub const GPU_STAGE_VISIBILITY_FRAGMENT: u32 = 2u32
+pub const GPU_STAGE_VISIBILITY_COMPUTE: u32 = 4u32
+
+pub fn gpu_stage_visibility(stage: GpuShaderStage) -> u32 {
+    match stage {
+        .Vertex => GPU_STAGE_VISIBILITY_VERTEX,
+        .Fragment => GPU_STAGE_VISIBILITY_FRAGMENT,
+        .Compute => GPU_STAGE_VISIBILITY_COMPUTE,
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GpuBindingKind {
+    UniformBuffer,
+    StorageBuffer,
+    SampledTexture,
+    StorageTexture,
+    Sampler,
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuBindGroupLayoutEntry {
+    pub binding: u32,
+    pub visibility: u32,
+    pub kind: GpuBindingKind,
+}
+
+pub fn GpuBindGroupLayoutEntry.new(
+    binding: u32,
+    visibility: u32,
+    kind: GpuBindingKind,
+) -> GpuBindGroupLayoutEntry {
+    GpuBindGroupLayoutEntry { binding, visibility, kind }
+}
+
+@derive(Eq, Show)
+pub struct GpuBindGroupLayout {
+    pub entries: Vec<GpuBindGroupLayoutEntry>
+}
+
+pub fn GpuBindGroupLayout.new(entries: Vec<GpuBindGroupLayoutEntry>) -> GpuBindGroupLayout {
+    GpuBindGroupLayout { entries: entries.clone() }
+}
+
+@derive(Eq, Show)
+pub struct GpuPipelineLayout {
+    pub bind_group_layouts: Vec<GpuBindGroupLayout>
+}
+
+pub fn GpuPipelineLayout.new(bind_group_layouts: Vec<GpuBindGroupLayout>) -> GpuPipelineLayout {
+    GpuPipelineLayout { bind_group_layouts: bind_group_layouts.clone() }
+}
+
+@derive(Eq, Show)
+pub enum GpuPipelineError {
+    EmptyLabel,
+    EmptyBindGroupLayout { group: u64 },
+    DuplicateBinding { group: u64, binding: u32 },
+    EmptyVisibility { group: u64, binding: u32 },
+    UnknownVisibility { group: u64, binding: u32, bits: u32 },
+    IncompatibleVisibility { group: u64, binding: u32, kind: GpuBindingKind, bits: u32 },
+    TooManyBindGroups { count: u64 },
+    UnsupportedColorFormat { format: GpuTextureFormat },
+    UnsupportedSampleCount { count: u32 },
+    InvalidDescriptor,
+    HashCollision,
+    Shader { error: GpuShaderError },
+}
+
+pub fn GpuPipelineError.text(e: GpuPipelineError) -> str {
+    match e {
+        .EmptyLabel => "pipeline label is empty",
+        .EmptyBindGroupLayout { group } => "bind group layout ${group} is empty",
+        .DuplicateBinding { group, binding } => "bind group layout ${group} repeats binding ${binding}",
+        .EmptyVisibility { group, binding } => "binding ${binding} in group ${group} has empty visibility",
+        .UnknownVisibility { group, binding, .. } => "binding ${binding} in group ${group} has unknown visibility bits",
+        .IncompatibleVisibility { group, binding, .. } => "binding ${binding} in group ${group} has visibility incompatible with its resource kind",
+        .TooManyBindGroups { count } => "pipeline layout has ${count} bind groups",
+        .UnsupportedColorFormat { .. } => "pipeline color format is not supported by the device",
+        .UnsupportedSampleCount { .. } => "pipeline sample count is not supported by the device",
+        .InvalidDescriptor => "pipeline descriptor is invalid",
+        .HashCollision => "pipeline cache key collision with a different descriptor",
+        .Shader { error } => "pipeline shader error: ${error.text()}",
+    }
+}
+
+pub fn GpuBindGroupLayout.validate(l: GpuBindGroupLayout, group: u64) -> () fails { GpuPipelineError } {
+    if l.entries.is_empty() {
+        fail GpuPipelineError.EmptyBindGroupLayout { group }
+    }
+    let seen: Vec<u32> = []
+    for entry in l.entries {
+        if contains_u32_value(seen, entry.binding) {
+            fail GpuPipelineError.DuplicateBinding { group, binding: entry.binding }
+        }
+        seen.push(entry.binding)
+        if entry.visibility == 0u32 {
+            fail GpuPipelineError.EmptyVisibility { group, binding: entry.binding }
+        }
+        let known = GPU_STAGE_VISIBILITY_VERTEX | GPU_STAGE_VISIBILITY_FRAGMENT | GPU_STAGE_VISIBILITY_COMPUTE
+        if (entry.visibility & (0xFFFF_FFFFu32 - known)) != 0u32 {
+            fail GpuPipelineError.UnknownVisibility { group, binding: entry.binding, bits: entry.visibility }
+        }
+        let has_fragment_or_compute = (entry.visibility & (GPU_STAGE_VISIBILITY_FRAGMENT | GPU_STAGE_VISIBILITY_COMPUTE)) != 0u32
+        match entry.kind {
+            .SampledTexture => {
+                if !has_fragment_or_compute {
+                    fail GpuPipelineError.IncompatibleVisibility {
+                        group,
+                        binding: entry.binding,
+                        kind: entry.kind,
+                        bits: entry.visibility,
+                    }
+                }
+            },
+            .StorageTexture => {
+                if !has_fragment_or_compute || (entry.visibility & GPU_STAGE_VISIBILITY_VERTEX) != 0u32 {
+                    fail GpuPipelineError.IncompatibleVisibility {
+                        group,
+                        binding: entry.binding,
+                        kind: entry.kind,
+                        bits: entry.visibility,
+                    }
+                }
+            },
+            .UniformBuffer => (),
+            .StorageBuffer => (),
+            .Sampler => (),
+        }
+    }
+    ()
+}
+
+pub fn GpuPipelineLayout.validate(l: GpuPipelineLayout) -> () fails { GpuPipelineError } {
+    if l.bind_group_layouts.len() > GPU_MAX_BIND_GROUPS {
+        fail GpuPipelineError.TooManyBindGroups { count: l.bind_group_layouts.len() }
+    }
+    let group: u64 = 0u64
+    while group < l.bind_group_layouts.len() {
+        l.bind_group_layouts[group].validate(group)?
+        group += 1u64
+    }
+    ()
+}
+
+pub fn GpuPipelineLayout.fingerprint(l: GpuPipelineLayout) -> u64 {
+    let bytes: Vec<u8> = []
+    for layout in l.bind_group_layouts {
+        bytes.push_byte('g')
+        for entry in layout.entries {
+            push_u32_le_vec(mut bytes, entry.binding)
+            push_u32_le_vec(mut bytes, entry.visibility)
+            match entry.kind {
+                .UniformBuffer => bytes.push_byte('u'),
+                .StorageBuffer => bytes.push_byte('s'),
+                .SampledTexture => bytes.push_byte('t'),
+                .StorageTexture => bytes.push_byte('w'),
+                .Sampler => bytes.push_byte('p'),
+            }
+        }
+    }
+    gpu_fnv1a64_bytes(bytes.view_of())
+}
+
+priv fn push_u32_le_vec(mut v: Vec<u8>, value: u32) {
+    v.push_byte((value & 0xFFu32).to_u8())
+    v.push_byte(((value >> 8u32) & 0xFFu32).to_u8())
+    v.push_byte(((value >> 16u32) & 0xFFu32).to_u8())
+    v.push_byte(((value >> 24u32) & 0xFFu32).to_u8())
+    ()
+}
+
+priv fn contains_u32_value(items: Vec<u32>, needle: u32) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub struct GpuPipelineDescriptor {
+    pub label: str
+    pub shader: GpuShaderDescriptor
+    pub layout: GpuPipelineLayout
+    pub color_format: Option<GpuTextureFormat>
+    pub samples: u32
+}
+
+pub fn GpuPipelineDescriptor.new(
+    label: str,
+    shader: GpuShaderDescriptor,
+    layout: GpuPipelineLayout,
+    color_format: Option<GpuTextureFormat>,
+) -> GpuPipelineDescriptor {
+    GpuPipelineDescriptor { label: label.clone(), shader: shader.clone(), layout: layout.clone(), color_format, samples: 1u32 }
+}
+
+pub fn GpuPipelineDescriptor.with_samples(d: GpuPipelineDescriptor, samples: u32) -> GpuPipelineDescriptor {
+    GpuPipelineDescriptor {
+        label: d.label.clone(),
+        shader: d.shader.clone(),
+        layout: d.layout.clone(),
+        color_format: d.color_format,
+        samples,
+    }
+}
+
+pub fn GpuPipelineDescriptor.validate(d: GpuPipelineDescriptor, profile: GpuDeviceProfile) -> () fails { GpuPipelineError } {
+    if d.label.trim().is_empty() {
+        fail GpuPipelineError.EmptyLabel
+    }
+    d.layout.validate()?
+    let shader_error: Option<GpuShaderError> = try {
+        let _ = d.shader.validate_contract()?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    match shader_error {
+        .Some(error) => fail GpuPipelineError.Shader { error },
+        .None => (),
+    }
+    if d.samples != 1u32 && d.samples != 2u32 && d.samples != 4u32 && d.samples != 8u32 {
+        fail GpuPipelineError.UnsupportedSampleCount { count: d.samples }
+    }
+    if !profile.supports_sample_count(d.samples) {
+        fail GpuPipelineError.UnsupportedSampleCount { count: d.samples }
+    }
+    match d.color_format {
+        .Some(format) => {
+            if format.is_depth() {
+                fail GpuPipelineError.UnsupportedColorFormat { format }
+            }
+            if !profile.supports_texture_format(format) {
+                fail GpuPipelineError.UnsupportedColorFormat { format }
+            }
+        },
+        .None => (),
+    }
+    ()
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct GpuPipelineKey {
+    pub shader_key: GpuShaderKey,
+    pub layout_hash: u64,
+    pub color_format_tag: u32,
+    pub samples: u32,
+}
+
+pub fn GpuPipelineDescriptor.key(d: GpuPipelineDescriptor) -> GpuPipelineKey {
+    let format_tag: u32 = match d.color_format {
+        .None => 0u32,
+        .Some(.R8Unorm) => 1u32,
+        .Some(.Rg8Unorm) => 2u32,
+        .Some(.Rgba8Unorm) => 3u32,
+        .Some(.Bgra8Unorm) => 4u32,
+        .Some(.Rgba16Float) => 5u32,
+        .Some(.Rgba32Float) => 6u32,
+        .Some(.Depth32Float) => 7u32,
+    }
+    GpuPipelineKey {
+        shader_key: d.shader.key(),
+        layout_hash: d.layout.fingerprint(),
+        color_format_tag: format_tag,
+        samples: d.samples,
+    }
+}
+
+pub fn GpuPipelineDescriptor.matches(a: GpuPipelineDescriptor, b: GpuPipelineDescriptor) -> bool {
+    a.shader.matches(b.shader)
+        && a.layout == b.layout
+        && a.color_format == b.color_format
+        && a.samples == b.samples
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct GpuPipelineHandle {
+    pub id: u64,
+    pub generation: u64,
+    pub key: GpuPipelineKey,
+}
+
+@derive(Eq, Show)
+pub struct GpuPipelineCacheEntry {
+    pub handle: GpuPipelineHandle,
+    pub descriptor: GpuPipelineDescriptor,
+    pub shader_version: u64,
+    pub alive: bool,
+}
+
+@derive(Eq, Show)
+pub enum GpuPipelineCacheOutcome {
+    Compiled { pipeline: GpuPipelineHandle, shader_version: u64 }
+    Reused { pipeline: GpuPipelineHandle }
+    Rejected { error: GpuPipelineError }
+}
+
+pub struct GpuPipelineCache {
+    priv shaders: GpuShaderCache
+    priv entries: Vec<GpuPipelineCacheEntry>
+    priv next_id: u64
+    priv generation: u64
+}
+
+pub fn GpuPipelineCache.new() -> GpuPipelineCache {
+    GpuPipelineCache {
+        shaders: GpuShaderCache.new(),
+        entries: [],
+        next_id: 1u64,
+        generation: 0u64,
+    }
+}
+
+pub fn GpuPipelineCache.current_generation(c: GpuPipelineCache) -> u64 { c.generation }
+pub fn GpuPipelineCache.pipeline_count(c: GpuPipelineCache) -> u64 { c.entries.len() }
+pub fn GpuPipelineCache.shader_cache(c: GpuPipelineCache) -> GpuShaderCache {
+    GpuShaderCache {
+        entries: c.shaders.entries.clone(),
+        next_version: c.shaders.next_version,
+        hits: c.shaders.hits,
+        misses: c.shaders.misses,
+        collisions: c.shaders.collisions,
+    }
+}
+
+pub fn GpuPipelineCache.compile(
+    mut c: GpuPipelineCache,
+    descriptor: GpuPipelineDescriptor,
+    profile: GpuDeviceProfile,
+) -> GpuPipelineCacheOutcome {
+    let pipeline_error: Option<GpuPipelineError> = try {
+        let _ = descriptor.validate(profile)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    match pipeline_error {
+        .Some(error) => return .Rejected { error },
+        .None => (),
+    }
+    let shader_outcome = c.shaders.compile_or_get(descriptor.shader)
+    let shader_version: u64 = match shader_outcome {
+        .Cached { version, .. } => version,
+        .Compiled { version, .. } => version,
+        .Rejected { error } => return .Rejected { error: GpuPipelineError.Shader { error } },
+    }
+    let key = descriptor.key()
+    for entry in c.entries {
+        if entry.handle.key == key {
+            if entry.descriptor.matches(descriptor) {
+                return .Reused { pipeline: entry.handle }
+            }
+            return .Rejected { error: GpuPipelineError.HashCollision }
+        }
+    }
+    let id = c.next_id
+    c.next_id += 1u64
+    c.generation += 1u64
+    let handle = GpuPipelineHandle { id, generation: c.generation, key }
+    c.entries.push(GpuPipelineCacheEntry {
+        handle,
+        descriptor: descriptor.clone(),
+        shader_version,
+        alive: true,
+    })
+    .Compiled { pipeline: handle, shader_version }
+}
+
+/// Old pipeline handles remain valid after hot reload because generations are retained.
+pub fn GpuPipelineCache.pipeline_valid(c: GpuPipelineCache, handle: GpuPipelineHandle) -> bool {
+    for entry in c.entries {
+        if entry.handle == handle && entry.alive {
+            return true
+        }
+    }
+    false
+}
+
+pub fn GpuPipelineCache.retire_pipeline(mut c: GpuPipelineCache, handle: GpuPipelineHandle) -> bool {
+    let i: u64 = 0u64
+    while i < c.entries.len() {
+        if c.entries[i].handle == handle && c.entries[i].alive {
+            c.entries[i] = GpuPipelineCacheEntry {
+                handle: c.entries[i].handle,
+                descriptor: c.entries[i].descriptor.clone(),
+                shader_version: c.entries[i].shader_version,
+                alive: false,
+            }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn GpuPipelineCache.pipeline_descriptor(
+    c: GpuPipelineCache,
+    handle: GpuPipelineHandle,
+) -> Option<GpuPipelineDescriptor> {
+    for entry in c.entries {
+        if entry.handle == handle && entry.alive {
+            return .Some(entry.descriptor.clone())
+        }
+    }
+    .None
+}
+
+pub fn GpuPipelineCache.latest_for_label(c: GpuPipelineCache, label: str) -> Option<GpuPipelineHandle> {
+    let best: Option<GpuPipelineHandle> = .None
+    for entry in c.entries {
+        if entry.descriptor.label == label && entry.alive {
+            match best {
+                .None => best = .Some(entry.handle),
+                .Some(prev) => {
+                    if entry.handle.id > prev.id {
+                        best = .Some(entry.handle)
+                    }
+                },
+            }
+        }
+    }
+    best
+}
+
+pub fn GpuPipelineCache.shader_version_for_pipeline(
+    c: GpuPipelineCache,
+    handle: GpuPipelineHandle,
+) -> Option<u64> {
+    for entry in c.entries {
+        if entry.handle == handle {
+            return .Some(entry.shader_version)
+        }
+    }
+    .None
+}

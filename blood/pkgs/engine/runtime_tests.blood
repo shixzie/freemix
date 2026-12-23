@@ -1,0 +1,481 @@
+namespace freemix.engine
+
+priv fn r_input(id: u64) -> freemix.types.InputId {
+    freemix.types.InputId { value: id }
+}
+
+priv fn r_ok(show: ShowState, cmd: EngineCommand) -> ShowState {
+    let out = step(show, cmd)
+    assert out.outcome is .Some(_)
+    assert out.rejection is .None
+    out.show
+}
+
+priv fn r_has_cue_budget(events: Vec<EngineEvent>) -> bool {
+    for event in events {
+        match event {
+            .CueBudgetExhausted { .. } => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn r_parse(source: str) -> freemix.script.Program {
+    match freemix.script.parse(source) {
+        .Ok(program) => program
+        .Err(_) => {
+            match freemix.script.parse("stop\n".clone()) {
+                .Ok(program) => program
+                .Err(_) => {
+                    assert false
+                    freemix.script.Program { statements: [] }
+                }
+            }
+        }
+    }
+}
+
+test "lifecycle prepares, schedules, realizes domains and is terminal" {
+    let runtime = EngineRuntime.new()
+    let emitted = runtime_begin(mut runtime, 5, [EngineDomain.Switcher, EngineDomain.Audio].to_vec(), 2)
+    assert emitted.len() == 2
+    assert runtime_phase(runtime) == .Some(.Scheduled)
+    match runtime.snapshot {
+        .Some(snap) => {
+            assert snap.revision == 5
+            assert snap.phase == .Scheduled
+            assert snap.scheduled.len() == 2
+            assert snap.realized.len() == 0
+        }
+        .None => assert false
+    }
+    let em = runtime_realize(mut runtime, .Switcher, 1)
+    assert em.len() == 3
+    assert runtime_phase(runtime) == .Some(.Scheduled)
+    let em = runtime_realize(mut runtime, .Audio, 2)
+    assert em.len() == 3
+    assert runtime_phase(runtime) == .Some(.Realized)
+    // Terminal Realized never transitions again.
+    let blocked = runtime_realize(mut runtime, .Audio, 3)
+    assert blocked.len() == 0
+    assert runtime_phase(runtime) == .Some(.Realized)
+    let failed = runtime_fail(mut runtime, "too late".clone(), .RolledBack)
+    assert failed.len() == 0
+    let superseded = runtime_supersede(mut runtime, 9)
+    assert superseded.len() == 0
+    assert runtime_phase(runtime) == .Some(.Realized)
+    let records = runtime_records(runtime)
+    assert records.len() == 5
+}
+
+test "lifecycle failure and supersede are terminal; newer revision supersedes active work" {
+    let runtime = EngineRuntime.new()
+    let _ = runtime_begin(mut runtime, 3, [EngineDomain.Switcher].to_vec(), 0)
+    let events = runtime_supersede(mut runtime, 4)
+    assert events.len() == 2
+    assert runtime_phase(runtime) == .Some(.Superseded)
+    let late = runtime_realize(mut runtime, .Switcher, 1)
+    assert late.len() == 0
+    let _ = runtime_begin(mut runtime, 7, [EngineDomain.Audio].to_vec(), 0)
+    let failed = runtime_fail(mut runtime, "device lost".clone(), .RetainedForRetry)
+    assert failed.len() == 2
+    assert runtime_phase(runtime) == .Some(.Failed)
+    let again = runtime_fail(mut runtime, "again".clone(), .RolledBack)
+    assert again.len() == 0
+    assert runtime_phase(runtime) == .Some(.Failed)
+    // Beginning a newer revision supersedes an active older lifecycle.
+    let runtime2 = EngineRuntime.new()
+    let first = runtime_begin(mut runtime2, 1, [EngineDomain.Switcher].to_vec(), 0)
+    assert first.len() == 2
+    let next = runtime_begin(mut runtime2, 2, [EngineDomain.Titles].to_vec(), 0)
+    assert next.len() == 3
+    assert sn_has_superseded(next)
+}
+
+priv fn sn_has_superseded(events: Vec<EngineRuntimeEvent>) -> bool {
+    for event in events {
+        match event {
+            .Superseded { .. } => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+test "scheduled_domains maps every command family" {
+    assert scheduled_domains(.SelectPreview { input: r_input(1) }) == [EngineDomain.Switcher].to_vec()
+    assert scheduled_domains(.SetStripGain { input: r_input(1), gain_millidb: -10 }) == [EngineDomain.Audio].to_vec()
+    assert scheduled_domains(.StreamStart { target: 1 }) == [EngineDomain.Stream].to_vec()
+    assert scheduled_domains(.RecordStart { recorder: 1 }) == [EngineDomain.Record].to_vec()
+    assert scheduled_domains(.TitlePlay { input: r_input(1) }) == [EngineDomain.Titles].to_vec()
+    assert scheduled_domains(.PlaylistControl { operation: .Start, frame: 0 }) == [EngineDomain.Playback].to_vec()
+    assert scheduled_domains(.ReplayControl { operation: .Play }) == [EngineDomain.Replay].to_vec()
+    assert scheduled_domains(.RunScript { script: 1, frame: 0 }) == [EngineDomain.Script].to_vec()
+    assert scheduled_domains(.CueControl { list: 1, operation: .Reset, frame: 0 }).len() == 2
+    assert scheduled_domains(.ReplaceProject { project: freemix.model.Project {} }).len() == 10
+}
+
+test "fade completes in exactly the configured number of tick frames" {
+    let s = ShowState.demo()
+    let show = r_ok(s, .SelectPreview { input: r_input(3) })
+    let show = r_ok(show, .Fade { duration_frames: 4 })
+    let before = tick_frame(show.clone(), EngineRuntime.new(), 0, 0)
+    assert before.show.current_program() == .Some(r_input(1))
+    let show = show
+    for frame in 1..=4u64 {
+        let ticked = tick_frame(show, EngineRuntime.new(), frame, frame * 33)
+        show = ticked.show
+    }
+    assert show.current_program() == .Some(r_input(3))
+    match show.switcher.mix(1) {
+        .Some(mix) => assert mix.transition is .None,
+        .None => assert false
+    }
+}
+
+test "tick completes fade-to-black after duration frames" {
+    let s = ShowState.demo()
+    let show = r_ok(s, .SetFadeToBlack { active: true, duration_frames: 3 })
+    let show = show
+    for frame in 1..=3u64 {
+        let ticked = tick_frame(show, EngineRuntime.new(), frame, frame * 33)
+        show = ticked.show
+    }
+    match show.switcher.mix(1) {
+        .Some(mix) => {
+            assert mix.fade_to_black.target == .Black
+            assert mix.fade_to_black.automatic is .None
+            assert mix.fade_to_black.position == freemix.switcher.FADE_TO_BLACK_DENOMINATOR
+        }
+        .None => assert false
+    }
+}
+
+test "tick advances title playback, media transport, replay and clocks" {
+    let s = ShowState.demo()
+    let template = freemix.titles.TitleTemplate.new(
+        freemix.titles.TemplateId.new(1),
+        "Title",
+        1280u32,
+        720u32,
+        freemix.titles.COLOR_BLACK,
+    )
+    let show = r_ok(s, .AddTitle { input: r_input(6), name: "Title".clone(), template })
+    let show = r_ok(show, .TitleTake { input: r_input(6), channel: 1 })
+    assert show.titles[0].runtime.playback.playing
+    let show = r_ok(show, .AddInput {
+        input: r_input(5)
+        name: "Media".clone()
+        source: .Media { asset_uri: "a.mp4".clone() }
+    })
+    let config = freemix.playback.MediaSourceConfig {
+        source_rate: freemix.types.FPS_30
+        output_rate: freemix.types.FPS_30
+        available_frames: 100
+        complete: true
+        audio_tracks: []
+        selected_audio: .None
+    }
+    let show = r_ok(show, .MediaConfigure { input: r_input(5), config })
+    let show = r_ok(show, .MediaControl { input: r_input(5), operation: .Play })
+    show.replay.duration_ms = 500
+    let show = r_ok(show, .ReplayControl { operation: .Seek { position_ms: 100 } })
+    let show = r_ok(show, .ReplayControl { operation: .SetSpeed { permille: 1000 } })
+    let show = r_ok(show, .ReplayControl { operation: .Play })
+    let show = r_ok(show, .ControlClock { name: "show".clone(), operation: .Start })
+    let show = r_ok(show, .ControlClock { name: "show".clone(), operation: .Set { value_ms: 100 } })
+    let ticked = tick_frame(show, EngineRuntime.new(), 1, 33)
+    let next = ticked.show
+    assert next.titles[0].runtime.playback.scene_time_ms > 0
+    assert next.media[0].playback.position().value > 0
+    assert next.replay.position_ms > 100
+    assert next.clocks[0].value_ms > 100
+    assert ticked.runtime.frame == 1
+    assert ticked.runtime.last_tick_ms == 33
+    assert ticked.diagnostics.len() == 0
+}
+
+test "tick auto-advances playlist and finishes at loop mode off" {
+    let s = ShowState.demo()
+    let entries = [
+        freemix.model.PlaylistEntry { id: 1, input: r_input(3), duration_frames: 2 },
+        freemix.model.PlaylistEntry { id: 2, input: r_input(4), duration_frames: 2 },
+    ].to_vec()
+    let show = r_ok(s, .SetPlaylist { entries, loop_mode: .Off })
+    let show = r_ok(show, .PlaylistControl { operation: .Start, frame: 0 })
+    assert show.current_program() == .Some(r_input(3))
+    let one = tick_frame(show.clone(), EngineRuntime.new(), 1, 33)
+    assert one.show.current_program() == .Some(r_input(3))
+    let two = tick_frame(one.show, EngineRuntime.new(), 2, 66)
+    assert two.show.current_program() == .Some(r_input(4))
+    assert two.show.playlist.next_take == 3
+    let four = tick_frame(two.show, EngineRuntime.new(), 4, 132)
+    assert four.show.playlist.state is .Finished { .. }
+    assert four.events.len() > 0
+}
+
+test "tick playlist loops with loop mode all" {
+    let s = ShowState.demo()
+    let entries = [
+        freemix.model.PlaylistEntry { id: 1, input: r_input(3), duration_frames: 2 },
+        freemix.model.PlaylistEntry { id: 2, input: r_input(4), duration_frames: 2 },
+    ].to_vec()
+    let show = r_ok(s, .SetPlaylist { entries, loop_mode: .All })
+    let show = r_ok(show, .PlaylistControl { operation: .Start, frame: 0 })
+    let two = tick_frame(show, EngineRuntime.new(), 2, 66)
+    let four = tick_frame(two.show, EngineRuntime.new(), 4, 132)
+    assert four.show.playlist.state is .Playing { .. }
+    assert four.show.current_program() == .Some(r_input(3))
+}
+
+test "tick advances cue pre/post waits and fires actions on the due frame" {
+    let s = ShowState.demo()
+    let steps = [
+        freemix.automation.CueStep.Action(.Preview { input: r_input(3) }),
+        freemix.automation.CueStep.Wait(2u32),
+        freemix.automation.CueStep.Action(.Program { input: r_input(3) }),
+    ].to_vec()
+    let cue = freemix.automation.StackCue.new(1, "Timed", steps, false)
+    let show = r_ok(s, .SetCueList { list: 1, cues: [cue.clone()].to_vec() })
+    let show = r_ok(show, .CueControl { list: 1, operation: .Go { cue: .None }, frame: 0 })
+    assert show.current_preview() == .Some(r_input(3))
+    assert show.current_program() == .Some(r_input(1))
+    let one = tick_frame(show.clone(), EngineRuntime.new(), 1, 33)
+    assert one.show.current_program() == .Some(r_input(1))
+    let two = tick_frame(one.show, EngineRuntime.new(), 2, 66)
+    assert two.show.current_program() == .Some(r_input(3))
+    assert two.events.len() > 0
+}
+
+test "self-triggering cue is bounded by the per-tick action budget" {
+    let s = ShowState.demo()
+    let steps = [
+        freemix.automation.CueStep.Action(.CueGo { cue: freemix.types.CueId { value: 1 } }),
+    ].to_vec()
+    let cue = freemix.automation.StackCue.new(1, "Loop", steps, false)
+    let show = r_ok(s, .SetCueList { list: 1, cues: [cue.clone()].to_vec() })
+    let out = step(show, .CueControl { list: 1, operation: .Go { cue: .None }, frame: 0 })
+    assert out.outcome is .Some(_)
+    assert out.show.action_budget_used <= MAX_AUTOMATION_ACTIONS_PER_TICK
+    assert out.show.action_budget_used == MAX_AUTOMATION_ACTIONS_PER_TICK
+    assert r_has_cue_budget(out.events)
+}
+
+test "intent_to_command maps resolved automation actions and run_intents is budgeted" {
+    let s = ShowState.demo()
+    let show = r_ok(s, .AddStream { target: 7, name: "Out".clone() })
+    let bus = freemix.switcher.bus(1)
+    let targets = [freemix.automation.ResolvedTarget.Bus(bus), freemix.automation.ResolvedTarget.None].to_vec()
+    let intent_program = freemix.automation.Intent.discrete(
+        .Program { input: r_input(3) },
+        .Input(r_input(3)),
+        0,
+    )
+    let command = intent_to_command(show.clone(), intent_program, 0)?
+    assert command == .TakeInput { input: r_input(3) }
+    let intent_transition = freemix.automation.Intent.discrete(
+        .Transition { kind: .Fade, duration_ms: 100 },
+        .None,
+        0,
+    )
+    match intent_to_command(show.clone(), intent_transition, 0)? {
+        .Fade { duration_frames } => assert duration_frames > 0
+        _ => assert false
+    }
+    let intent_stream = freemix.automation.Intent.discrete(.Stream { on: true }, .None, 0)
+    assert intent_to_command(show.clone(), intent_stream, 0)? == .StreamStart { target: 7 }
+    let custom = freemix.automation.Intent.discrete(.Custom { id: 1, value: 2 }, .None, 0)
+    assert (try { intent_to_command(show.clone(), custom, 0)?; false } catch { _ => true })
+    let _ = targets
+
+    let intents: Vec<freemix.automation.Intent> = []
+    for i in 0..40u64 {
+        intents.push(freemix.automation.Intent.discrete(
+            .AudioGain { bus, gain_millidb: -i.to_i64() },
+            .Bus(bus),
+            i,
+        ))
+    }
+    let result = run_intents(show, intents, 0)
+    assert result.applied == MAX_AUTOMATION_ACTIONS_PER_TICK
+    assert result.failure is .None
+    assert result.diagnostic is .Some(.RunawayBudget { .. })
+    assert result.show.action_budget_used == MAX_AUTOMATION_ACTIONS_PER_TICK
+}
+
+test "script wait suspensions become due on the exact frame" {
+    let base = r_ok(ShowState.demo(), .SetScript { script: 1, name: "s".clone(), source: "preview 3\n".clone() })
+    let with_run = r_ok(base, .RunScript { script: 1, frame: 0 })
+    assert with_run.script_runs[0].waiting
+    let suspended = freemix.script.Suspended {
+        path: [freemix.script.ResumePoint { statement: 1, branch: 0 }].to_vec()
+        variables: []
+        instructions: 3
+        actions: 1
+        waits: 1
+        wait_frames: 5
+    }
+    let waiting = record_script_wait(with_run, 1, 5, suspended, 0)
+    assert waiting.script_runs[0].due_frame == 5
+    let early = tick_frame(waiting.clone(), EngineRuntime.new(), 4, 132)
+    assert early.script_work.len() == 0
+    let due = tick_frame(waiting, EngineRuntime.new(), 5, 165)
+    assert due.script_work.len() == 1
+    assert due.script_work[0].run == 1
+    assert due.script_work[0].resume
+    let again = tick_frame(due.show, EngineRuntime.new(), 6, 198)
+    assert again.script_work.len() == 0
+}
+
+test "script_action_to_command maps every verb family and rejects unsupported ones" {
+    let s = ShowState.demo()
+    let template = freemix.titles.TitleTemplate.new(
+        freemix.titles.TemplateId.new(1),
+        "Title",
+        1280u32,
+        720u32,
+        freemix.titles.COLOR_BLACK,
+    )
+    let show = r_ok(s, .AddTitle { input: r_input(6), name: "Title".clone(), template })
+    let actions = [
+        freemix.script.ScriptAction.Preview(.Number(1u32)),
+        freemix.script.ScriptAction.Take { input: .None, effect: .Cut, frames: 0u32 },
+        freemix.script.ScriptAction.Take {
+            input: .Some(.Name("Camera 2".clone()))
+            effect: .Transition(.Wipe)
+            frames: 5u32
+        },
+        freemix.script.ScriptAction.Take {
+            input: .Some(.Number(2u32))
+            effect: .Stinger(1u8)
+            frames: 5u32
+        },
+        freemix.script.ScriptAction.OverlayOn { channel: 1, input: .Number(3u32) },
+        freemix.script.ScriptAction.OverlayOff { channel: 1 },
+        freemix.script.ScriptAction.TitleOn { input: .Number(5u32), channel: 2 },
+        freemix.script.ScriptAction.TitleText { input: .Number(5u32), field: 1, text: "hello".clone() },
+        freemix.script.ScriptAction.TitleNumber { input: .Number(5u32), field: 1, add: true, value: 3 },
+        freemix.script.ScriptAction.TitleOff(.Number(5u32)),
+        freemix.script.ScriptAction.FadeToBlack { active: true, frames: 12 },
+        freemix.script.ScriptAction.PlaylistStart,
+        freemix.script.ScriptAction.PlaylistStop,
+        freemix.script.ScriptAction.Gain { input: .Number(1u32), millidb: -6000 },
+        freemix.script.ScriptAction.Mute { input: .Number(1u32), muted: true },
+        freemix.script.ScriptAction.Record { recorder: 1, start: true },
+        freemix.script.ScriptAction.Record { recorder: 1, start: false },
+        freemix.script.ScriptAction.Stream { target: 7, start: true },
+        freemix.script.ScriptAction.Stream { target: 7, start: false },
+        freemix.script.ScriptAction.Media { input: .Number(1u32), operation: .Play },
+        freemix.script.ScriptAction.Media { input: .Number(1u32), operation: .Pause },
+        freemix.script.ScriptAction.Media { input: .Number(1u32), operation: .Restart },
+        freemix.script.ScriptAction.Media { input: .Number(1u32), operation: .Seek(10) },
+        freemix.script.ScriptAction.Clock { name: "show".clone(), operation: .Start },
+        freemix.script.ScriptAction.Clock { name: "show".clone(), operation: .Pause },
+        freemix.script.ScriptAction.Clock { name: "show".clone(), operation: .Reset },
+        freemix.script.ScriptAction.Clock { name: "show".clone(), operation: .Set(1000) },
+        freemix.script.ScriptAction.Clock { name: "show".clone(), operation: .Adjust(-50) },
+    ].to_vec()
+    let ok_count: u64 = 0
+    for action in actions {
+        match script_action_to_command(show.clone(), action, 0) {
+            .Ok(_) => ok_count += 1,
+            .Err(_) => {}
+        }
+    }
+    assert ok_count == 28
+    let unsupported = [
+        freemix.script.ScriptAction.Page { input: .Number(1u32), operation: .Next },
+        freemix.script.ScriptAction.Clock { name: "show".clone(), operation: .SetPreset(3600) },
+    ].to_vec()
+    let err_count: u64 = 0
+    for action in unsupported {
+        match script_action_to_command(show.clone(), action, 0) {
+            .Ok(_) => {}
+            .Err(_) => err_count += 1
+        }
+    }
+    assert err_count == 2
+    // Unknown inputs are refused instead of panicking.
+    match script_action_to_command(show, .Preview(.Name("missing".clone())), 0) {
+        .Ok(_) => assert false,
+        .Err(rejection) => assert rejection.code == freemix.command.RejectionCode.NotFound
+    }
+}
+
+test "run_script_actions applies host actions with budget and fault stop" {
+    let s = ShowState.demo()
+    let actions = [
+        freemix.script.ScriptAction.Preview(.Number(3u32)),
+        freemix.script.ScriptAction.Take { input: .None, effect: .Cut, frames: 0u32 },
+    ].to_vec()
+    let result = run_script_actions(s, actions, 0)
+    assert result.applied == 2
+    assert result.failure is .None
+    assert result.diagnostic is .None
+    assert result.events.len() == 2
+    assert result.show.current_program() == .Some(r_input(3))
+    assert result.show.history.undo.len() == 0
+
+    // Batches larger than the per-tick action budget stop at the budget.
+    let many: Vec<freemix.script.ScriptAction> = []
+    for _ in 0..70u64 {
+        many.push(freemix.script.ScriptAction.Gain { input: .Number(1u32), millidb: -100 })
+    }
+    let result = run_script_actions(ShowState.demo(), many, 0)
+    assert result.applied == MAX_SCRIPT_ACTIONS_PER_TICK
+    assert result.diagnostic is .Some(.RunawayBudget { .. })
+
+    // A refused action stops the batch and reports failure.
+    let bad = [
+        freemix.script.ScriptAction.Gain { input: .Number(1u32), millidb: -100 },
+        freemix.script.ScriptAction.Gain { input: .Number(1u32), millidb: -999_999 },
+        freemix.script.ScriptAction.Gain { input: .Number(1u32), millidb: -200 },
+    ].to_vec()
+    let result = run_script_actions(ShowState.demo(), bad, 0)
+    assert result.applied == 1
+    assert result.failure is .Some(_)
+    assert r_show_input_strip_gain(result.show, r_input(1)) == -100
+}
+
+priv fn r_show_input_strip_gain(show: ShowState, id: freemix.types.InputId) -> i64 {
+    match show.input_by_id(id) {
+        .Some(value) => value.strip.gain_millidb,
+        .None => 0
+    }
+}
+
+test "script host Memory actions drive the engine through the bridge" {
+    provide { freemix.script.ScriptHost.Memory } {
+        freemix.script.ScriptHostControl.configure(2u32, 1u32)
+        let source = "preview 3\ncut\n".clone()
+        let program = r_parse(source)
+        let report = freemix.script.run(program.clone(), freemix.script.script_limits(freemix.types.FPS_30))
+        assert report.failure is .None
+        assert report.actions == 2u32
+        let actions = freemix.script.ScriptHostControl.actions()
+        let result = run_script_actions(ShowState.demo(), actions, 0)
+        assert result.applied == 2
+        assert result.show.current_program() == .Some(r_input(3))
+
+        freemix.script.ScriptHostControl.clear_actions()
+        let wait_source = "preview 3\nwait 5\ncut\n".clone()
+        let wait_program = r_parse(wait_source)
+        let wait_report = freemix.script.run(wait_program, freemix.script.script_limits(freemix.types.FPS_30))
+        assert wait_report.failure is .None
+        match wait_report.suspension {
+            .Some(suspension) => {
+                assert suspension.frames == 5u32
+                let base = r_ok(ShowState.demo(), .SetScript {
+                    script: 1
+                    name: "wait".clone()
+                    source: "preview 3\nwait 5\ncut\n".clone()
+                })
+                let with_run = r_ok(base, .RunScript { script: 1, frame: 0 })
+                let waiting = record_script_wait(with_run, 1, suspension.frames, suspension.state.clone(), 0)
+                assert waiting.script_runs[0].due_frame == 5
+            }
+            .None => assert false
+        }
+    }
+}

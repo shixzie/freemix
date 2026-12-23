@@ -1,0 +1,1028 @@
+namespace freemix.integration
+
+test "wire interop scenario 1: no-cursor handshake installs snapshot and reaches Ready" {
+    provide { IntegrationProbe.Memory, WireAuthority, freemix.client.ClientTransport.Memory } {
+        freemix.client.reset_transport()
+        let core = integration_ready_core(integration_server_config())?
+        let session_id = integration_admit(mut core, 0)?
+        let session = freemix.client.ClientSession.new(integration_client_config())?
+        freemix.client.client_connect(mut session, "wire://integration", 0)?
+        assert freemix.client.transport_connected()
+        let line = match freemix.client.take_outbound_line() {
+            .Some(value) => value,
+            .None => {
+                assert false
+                "\n".clone()
+            }
+        }
+        match freemix.protocol.decode_client_line(line.clone())? {
+            .Handshake(request) => assert request.resume_cursor is .None,
+            _ => assert false,
+        }
+        let report = freemix.server.dispatch_line(mut core, session_id, line.clone(), 0)
+        assert report.outcome == freemix.server.SubmitOutcome.Handled
+        assert report.authority_invoked
+        assert report.state == freemix.server.SessionState.Active
+        assert IntegrationProbe.handshake_calls() == 1
+        match IntegrationProbe.handshake_request_at(0) {
+            .Some(request) => assert request.resume_cursor is .None,
+            .None => assert false,
+        }
+        match IntegrationProbe.handshake_caller_at(0) {
+            .Some(caller) => {
+                assert caller.principal_id == 7
+                assert caller.session_id == session_id
+                assert caller.role == freemix.protocol.Role.Operator
+            }
+            .None => assert false,
+        }
+        let batch = freemix.server.take_outbound(mut core, session_id)
+        assert !batch.closed
+        assert batch.lines.len() == 2
+        inject_server_lines(batch.lines.clone())?
+        let drained = freemix.client.client_drain(mut session, 1)?
+        assert drained.frame_count() == 2
+        assert drained.intakes.len() == 2
+        match drained.intakes.get_cloned(0) {
+            .Some(value) => assert value == freemix.client.Intake.Handshake,
+            .None => assert false,
+        }
+        match drained.intakes.get_cloned(1) {
+            .Some(value) => assert value == freemix.client.Intake.SnapshotApplied,
+            .None => assert false,
+        }
+        assert session.state == freemix.client.ConnectionState.Ready
+        assert session.replica.revision == 5
+        assert session.replica.durable_batches_applied == 0
+        assert session.last_snapshot_reason == Option.Some(freemix.protocol.SnapshotReason.NoCursor)
+        match session.session.clone() {
+            .Some(active) => {
+                assert active.protocol == freemix.protocol.CURRENT_PROTOCOL_VERSION
+                assert active.granted_role == freemix.protocol.Role.Operator
+                assert active.server == integration_server_identity()
+                assert active.capabilities_digest == "caps-digest"
+            }
+            .None => assert false,
+        }
+        match session.replica.snapshot.clone() {
+            .Some(snapshot) => {
+                assert snapshot.show_name == "Interop Show"
+                assert snapshot.revision == 5
+                assert snapshot.inputs.len() == 2
+                assert snapshot.desired_program == integration_input_id(1)
+                assert snapshot.desired_preview == integration_input_id(2)
+            }
+            .None => assert false,
+        }
+        match freemix.server.ServerCore.session_info(core, session_id) {
+            .Some(info) => {
+                assert info.state == freemix.server.SessionState.Active
+                assert info.current_revision == 5
+                assert info.principal_id == 7
+                assert info.role == Option.Some(freemix.protocol.Role.Operator)
+                assert info.protocol == Option.Some(freemix.protocol.CURRENT_PROTOCOL_VERSION)
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "wire interop service: SessionServer.MemoryWith drives real client transport" {
+    let core = integration_ready_core(integration_server_config())?
+    provide {
+        IntegrationProbe.Memory,
+        WireAuthority,
+        freemix.server.RolePolicy.Fixed(freemix.server.RoleTokenEntry.new(
+            "operator-token".clone(),
+            7,
+            freemix.protocol.Role.Operator,
+        )),
+        freemix.client.ClientTransport.Memory,
+        freemix.server.SessionServer.MemoryWith(core),
+    } {
+        freemix.client.reset_transport()
+        let admission = freemix.server.SessionServer.connect("operator-token", 0)?
+        assert admission.state == freemix.server.SessionState.Handshaking
+        let session = freemix.client.ClientSession.new(integration_client_config())?
+        freemix.client.client_connect(mut session, "wire://integration", 0)?
+        let reports = pump_client_lines_to_service(admission.session_id, 0)
+        assert reports.len() == 1
+        match reports.get_cloned(0) {
+            .Some(report) => {
+                assert report.outcome == freemix.server.SubmitOutcome.Handled
+                assert report.authority_invoked
+                assert report.state == freemix.server.SessionState.Active
+            }
+            .None => assert false,
+        }
+        let drained = pump_server_to_client_service(mut session, admission.session_id, 1)?
+        assert drained.frame_count() == 2
+        assert drained.intakes.len() == 2
+        match drained.intakes.get_cloned(0) {
+            .Some(value) => assert value == freemix.client.Intake.Handshake,
+            .None => assert false,
+        }
+        match drained.intakes.get_cloned(1) {
+            .Some(value) => assert value == freemix.client.Intake.SnapshotApplied,
+            .None => assert false,
+        }
+        assert session.state == freemix.client.ConnectionState.Ready
+        assert session.replica.revision == 5
+        match freemix.server.SessionServer.session_info(admission.session_id) {
+            .Some(info) => {
+                assert info.state == freemix.server.SessionState.Active
+                assert info.current_revision == 5
+                assert info.principal_id == 7
+            }
+            .None => assert false,
+        }
+        assert freemix.server.SessionServer.metrics().handshakes_total == 1
+    }
+}
+
+test "wire interop scenario 2: commands reconcile accepted, authority-refused and deadline-refused results" {
+    provide { IntegrationProbe.Memory, WireAuthority, freemix.client.ClientTransport.Memory } {
+        freemix.client.reset_transport()
+        let core = integration_ready_core(integration_server_config())?
+        let session_id = integration_admit(mut core, 0)?
+        let session = freemix.client.ClientSession.new(integration_client_config())?
+        freemix.client.client_connect(mut session, "wire://integration", 0)?
+        let _ = pump_client_lines_to_core(mut core, session_id, 0)
+        let _ = pump_server_to_client_core(mut session, mut core, session_id, 1)?
+        assert session.state == freemix.client.ConnectionState.Ready
+        assert session.replica.revision == 5
+
+        let preview_command = session.queue_command(
+            freemix.protocol.CommandPayload.SelectPreview { input: integration_input_id(1) },
+            Option.None,
+            Option.None,
+            10,
+        )?
+        assert preview_command.id == "client:1"
+        assert preview_command.idempotency_key == "client:idem:1"
+        assert session.replica.effective_desired_preview() == Option.Some(integration_input_id(1))
+        match session.replica.optimistic_preview {
+            .Some(input) => assert input == integration_input_id(1),
+            .None => assert false,
+        }
+        match session.replica.optimistic_command_id {
+            .Some(id) => assert id == preview_command.id,
+            .None => assert false,
+        }
+        assert freemix.client.client_flush(mut session, 10)? == 1
+        let preview_reports = pump_client_lines_to_core(mut core, session_id, 10)
+        assert preview_reports.len() == 1
+        match preview_reports.get_cloned(0) {
+            .Some(report) => {
+                assert report.outcome == freemix.server.SubmitOutcome.Handled
+                assert report.authority_invoked
+                assert report.state == freemix.server.SessionState.Active
+            }
+            .None => assert false,
+        }
+        assert IntegrationProbe.submission_count() == 1
+        match IntegrationProbe.submission_at(0) {
+            .Some(submitted) => {
+                assert submitted.id == preview_command.id
+                assert submitted.idempotency_key == "client:idem:1"
+                assert submitted.payload == freemix.protocol.CommandPayload.SelectPreview {
+                    input: integration_input_id(1),
+                }
+            }
+            .None => assert false,
+        }
+        match IntegrationProbe.submit_caller_at(0) {
+            .Some(caller) => {
+                assert caller.principal_id == 7
+                assert caller.session_id == session_id
+                assert caller.role == freemix.protocol.Role.Operator
+            }
+            .None => assert false,
+        }
+        let preview_result = pump_server_to_client_core(mut session, mut core, session_id, 11)?
+        assert preview_result.frame_count() == 1
+        assert preview_result.received_results().len() == 1
+        match session.command_record(preview_command.id.clone()) {
+            .Some(record) => assert record.status == freemix.client.CommandStatus.Completed {
+                result: freemix.protocol.CommandResult.Accepted {
+                    id: preview_command.id.clone(),
+                    revision: 6,
+                    scheduled_frame: Option.None,
+                },
+            },
+            .None => assert false,
+        }
+        assert session.pending_count() == 0
+        match session.replica.optimistic_preview {
+            .Some(input) => assert input == integration_input_id(1),
+            .None => assert false,
+        }
+        match session.replica.optimistic_command_id {
+            .Some(id) => assert id == preview_command.id,
+            .None => assert false,
+        }
+
+        let event_enqueued = freemix.server.enqueue_message(
+            mut core,
+            session_id,
+            freemix.protocol.ServerMessage.Event(integration_desired_switcher_event(6, 1, 1)),
+            12,
+        )
+        assert event_enqueued.status == freemix.server.EnqueueStatus.Queued
+        let event_drain = pump_server_to_client_core(mut session, mut core, session_id, 12)?
+        assert event_drain.frame_count() == 1
+        match event_drain.intakes.get_cloned(0) {
+            .Some(value) => assert value == freemix.client.Intake.EventApplied,
+            .None => assert false,
+        }
+        assert session.replica.revision == 6
+        assert session.replica.optimistic_preview is .None
+        assert session.replica.optimistic_command_id is .None
+        match session.replica.snapshot.clone() {
+            .Some(snapshot) => {
+                assert snapshot.desired_program == integration_input_id(1)
+                assert snapshot.desired_preview == integration_input_id(1)
+            }
+            .None => assert false,
+        }
+
+        IntegrationProbe.add_reject_key("deny-preview".clone())
+        let denied_command = session.queue_command_with_key(
+            freemix.protocol.CommandPayload.SelectPreview { input: integration_input_id(9) },
+            "deny-preview".clone(),
+            Option.None,
+            Option.None,
+            20,
+        )?
+        assert denied_command.id == "client:2"
+        assert session.replica.effective_desired_preview() == Option.Some(integration_input_id(9))
+        match session.replica.optimistic_preview {
+            .Some(input) => assert input == integration_input_id(9),
+            .None => assert false,
+        }
+        assert freemix.client.client_flush(mut session, 20)? == 1
+        let denied_reports = pump_client_lines_to_core(mut core, session_id, 20)
+        assert denied_reports.len() == 1
+        match denied_reports.get_cloned(0) {
+            .Some(report) => {
+                assert report.outcome == freemix.server.SubmitOutcome.Handled
+                assert report.authority_invoked
+                assert report.state == freemix.server.SessionState.Active
+            }
+            .None => assert false,
+        }
+        assert IntegrationProbe.submission_count() == 2
+        match IntegrationProbe.submission_at(1) {
+            .Some(submitted) => {
+                assert submitted.idempotency_key == "deny-preview"
+                assert submitted.payload == freemix.protocol.CommandPayload.SelectPreview {
+                    input: integration_input_id(9),
+                }
+            }
+            .None => assert false,
+        }
+        let denied_result = pump_server_to_client_core(mut session, mut core, session_id, 21)?
+        assert denied_result.frame_count() == 1
+        assert denied_result.received_results().len() == 1
+        match session.command_record(denied_command.id.clone()) {
+            .Some(record) => match record.status.clone() {
+                .Completed { result } => match result {
+                    .Rejected { id, code, fields, current_revision, retryable, reason, .. } => {
+                        assert id == denied_command.id
+                        assert code == "permission_denied"
+                        assert fields.len() == 0
+                        assert current_revision == 6
+                        assert !retryable
+                        match reason {
+                            .Some(value) => assert value == freemix.protocol.RefusalCode.PermissionDenied,
+                            .None => assert false,
+                        }
+                    }
+                    _ => assert false,
+                }
+                _ => assert false,
+            }
+            .None => assert false,
+        }
+        assert session.replica.optimistic_preview is .None
+        assert session.replica.optimistic_command_id is .None
+        assert session.replica.effective_desired_preview() == Option.Some(integration_input_id(1))
+
+        let cut_command = session.queue_command(
+            freemix.protocol.CommandPayload.Cut,
+            Option.None,
+            Option.None,
+            30,
+        )?
+        assert cut_command.id == "client:3"
+        assert cut_command.idempotency_key == "client:idem:3"
+        assert freemix.client.client_flush(mut session, 30)? == 1
+        let cut_reports = pump_client_lines_to_core(mut core, session_id, 30)
+        assert cut_reports.len() == 1
+        match cut_reports.get_cloned(0) {
+            .Some(report) => {
+                assert report.outcome == freemix.server.SubmitOutcome.Handled
+                assert report.authority_invoked
+                assert report.state == freemix.server.SessionState.Active
+            }
+            .None => assert false,
+        }
+        assert IntegrationProbe.submission_count() == 3
+        match IntegrationProbe.submission_at(2) {
+            .Some(submitted) => {
+                assert submitted.id == cut_command.id
+                assert submitted.payload == freemix.protocol.CommandPayload.Cut
+            }
+            .None => assert false,
+        }
+        let cut_result = pump_server_to_client_core(mut session, mut core, session_id, 31)?
+        assert cut_result.frame_count() == 1
+        assert cut_result.received_results().len() == 1
+        match session.command_record(cut_command.id.clone()) {
+            .Some(record) => assert record.status == freemix.client.CommandStatus.Completed {
+                result: freemix.protocol.CommandResult.Accepted {
+                    id: cut_command.id.clone(),
+                    revision: 7,
+                    scheduled_frame: Option.None,
+                },
+            },
+            .None => assert false,
+        }
+        let cut_event = freemix.server.enqueue_message(
+            mut core,
+            session_id,
+            freemix.protocol.ServerMessage.Event(integration_desired_switcher_event(7, 2, 1)),
+            32,
+        )
+        assert cut_event.status == freemix.server.EnqueueStatus.Queued
+        let cut_event_drain = pump_server_to_client_core(mut session, mut core, session_id, 32)?
+        assert cut_event_drain.frame_count() == 1
+        assert session.replica.revision == 7
+        match session.replica.snapshot.clone() {
+            .Some(snapshot) => {
+                assert snapshot.desired_program == integration_input_id(2)
+                assert snapshot.desired_preview == integration_input_id(1)
+            }
+            .None => assert false,
+        }
+
+        let late_command = session.queue_command(
+            freemix.protocol.CommandPayload.Cut,
+            Option.None,
+            Option.Some(5),
+            40,
+        )?
+        assert late_command.id == "client:4"
+        assert freemix.client.client_flush(mut session, 40)? == 1
+        let late_reports = pump_client_lines_to_core(mut core, session_id, 50)
+        assert late_reports.len() == 1
+        match late_reports.get_cloned(0) {
+            .Some(report) => match report.outcome {
+                .Refused { code } => assert code == "deadline_exceeded",
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        assert IntegrationProbe.submission_count() == 3
+        let late_result = pump_server_to_client_core(mut session, mut core, session_id, 51)?
+        assert late_result.frame_count() == 1
+        assert late_result.received_results().len() == 1
+        match session.command_record(late_command.id.clone()) {
+            .Some(record) => match record.status.clone() {
+                .Completed { result } => match result {
+                    .Rejected { id, code, current_revision, retryable, reason, .. } => {
+                        assert id == late_command.id
+                        assert code == "deadline_exceeded"
+                        assert current_revision == 7
+                        assert !retryable
+                        match reason {
+                            .Some(value) => assert value == freemix.protocol.RefusalCode.DeadlineExceeded,
+                            .None => assert false,
+                        }
+                    }
+                    _ => assert false,
+                }
+                _ => assert false,
+            }
+            .None => assert false,
+        }
+        assert session.pending_count() == 0
+    }
+}
+
+test "wire interop scenario 3: heartbeat acknowledgement over wire keeps server session active" {
+    provide { IntegrationProbe.Memory, WireAuthority, freemix.client.ClientTransport.Memory } {
+        freemix.client.reset_transport()
+        let core = integration_ready_core(integration_server_config())?
+        let session_id = integration_admit(mut core, 0)?
+        let session = freemix.client.ClientSession.new(integration_client_config())?
+        freemix.client.client_connect(mut session, "wire://integration", 0)?
+        let _ = pump_client_lines_to_core(mut core, session_id, 0)
+        let handshake_drain = pump_server_to_client_core(mut session, mut core, session_id, 1)?
+        assert handshake_drain.frame_count() == 2
+        assert session.state == freemix.client.ConnectionState.Ready
+        assert session.replica.revision == 5
+        assert freemix.client.outbound_line_count() == 0
+
+        let tick_one = freemix.server.tick(mut core, 1_000)
+        assert tick_one.heartbeats_sent == 1
+        assert tick_one.idle_expired == 0
+        let heartbeat_batch = freemix.server.take_outbound(mut core, session_id)
+        assert !heartbeat_batch.closed
+        assert heartbeat_batch.lines.len() == 1
+        assert freemix.client.outbound_line_count() == 0
+        inject_server_lines(heartbeat_batch.lines.clone())?
+        let heartbeat_drain = freemix.client.client_drain(mut session, 1_000)?
+        assert heartbeat_drain.frame_count() == 1
+        match heartbeat_drain.intakes.get_cloned(0) {
+            .Some(value) => assert value == freemix.client.Intake.HeartbeatObserved,
+            .None => assert false,
+        }
+        assert session.last_heartbeat_sequence == Option.Some(1)
+        assert session.outbound_len() == 1
+        assert freemix.client.client_flush(mut session, 1_000)? == 1
+        let ack_reports = pump_client_lines_to_core(mut core, session_id, 1_000)
+        assert ack_reports.len() == 1
+        match ack_reports.get_cloned(0) {
+            .Some(report) => {
+                assert report.outcome == freemix.server.SubmitOutcome.Handled
+                assert !report.authority_invoked
+                assert report.state == freemix.server.SessionState.Active
+            }
+            .None => assert false,
+        }
+        assert IntegrationProbe.submission_count() == 0
+        match freemix.server.ServerCore.session_info(core, session_id) {
+            .Some(info) => {
+                assert info.state == freemix.server.SessionState.Active
+                assert info.last_heartbeat_ms == 1_000
+                assert info.heartbeat_sequence == 1
+            }
+            .None => assert false,
+        }
+        let metrics = freemix.server.ServerCore.metrics(core)
+        assert metrics.heartbeats_acknowledged_total == 1
+
+        let tick_two = freemix.server.tick(mut core, 3_500)
+        assert tick_two.idle_expired == 0
+        assert tick_two.drained_closed == 0
+        assert tick_two.remaining == 1
+        assert tick_two.heartbeats_sent == 1
+        match freemix.server.ServerCore.session_info(core, session_id) {
+            .Some(info) => {
+                assert info.state == freemix.server.SessionState.Active
+                assert info.heartbeat_sequence == 2
+            }
+            .None => assert false,
+        }
+        let client_tick = session.tick(3_500)?
+        assert !client_tick.disconnected
+        assert client_tick.expired_commands.len() == 0
+    }
+}
+
+test "wire interop scenario 4: cursor resume applies batches and durable gap forces snapshot resync" {
+    provide { IntegrationProbe.Memory, WireAuthority, freemix.client.ClientTransport.Memory } {
+        freemix.client.reset_transport()
+        IntegrationProbe.set_revision(6)
+        let config = integration_server_config()
+        config.heartbeat_interval_ms = 60_000
+        config.idle_timeout_ms = 120_000
+        let core = integration_ready_core(config)?
+        let session_id = integration_admit(mut core, 0)?
+        let session = freemix.client.ClientSession.new(integration_client_config())?
+        freemix.client.client_connect(mut session, "wire://integration", 0)?
+        let initial_reports = pump_client_lines_to_core(mut core, session_id, 0)
+        assert initial_reports.len() == 1
+        let initial_drain = pump_server_to_client_core(mut session, mut core, session_id, 1)?
+        assert initial_drain.frame_count() == 2
+        assert session.state == freemix.client.ConnectionState.Ready
+        assert session.replica.revision == 6
+        assert session.last_applied_cursor() == Option.Some(freemix.protocol.ResumeCursor {
+            server: integration_server_identity(),
+            revision: 6,
+        })
+
+        let backoff = freemix.client.client_disconnect(mut session, 100)
+        assert backoff.attempt == 1
+        let closed = freemix.server.disconnect_session(
+            mut core,
+            session_id,
+            freemix.server.CloseReason.ClientDisconnect,
+        )
+        assert closed.closed
+        assert closed.state == freemix.server.SessionState.Closed
+
+        IntegrationProbe.set_revision(8)
+        let second_session = integration_admit(mut core, 200)?
+        freemix.client.client_connect(mut session, "wire://integration", 200)?
+        let resume_reports = pump_client_lines_to_core(mut core, second_session, 200)
+        assert resume_reports.len() == 1
+        assert IntegrationProbe.handshake_calls() == 2
+        match IntegrationProbe.handshake_request_at(1) {
+            .Some(request) => match request.resume_cursor {
+                .Some(cursor) => {
+                    assert cursor.revision == 6
+                    assert cursor.server == integration_server_identity()
+                }
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+        let resume_batch = freemix.server.take_outbound(mut core, second_session)
+        assert !resume_batch.closed
+        assert resume_batch.lines.len() == 3
+        inject_server_lines(resume_batch.lines.clone())?
+        let resumed = freemix.client.client_drain(mut session, 201)?
+        assert resumed.frame_count() == 3
+        assert resumed.intakes.len() == 3
+        match resumed.intakes.get_cloned(0) {
+            .Some(value) => assert value == freemix.client.Intake.Handshake,
+            .None => assert false,
+        }
+        match resumed.intakes.get_cloned(1) {
+            .Some(value) => assert value == freemix.client.Intake.BatchApplied,
+            .None => assert false,
+        }
+        match resumed.intakes.get_cloned(2) {
+            .Some(value) => assert value == freemix.client.Intake.BatchApplied,
+            .None => assert false,
+        }
+        assert session.state == freemix.client.ConnectionState.Ready
+        assert session.replica.revision == 8
+        assert session.replica.durable_batches_applied == 2
+        assert session.last_applied_cursor() == Option.Some(freemix.protocol.ResumeCursor {
+            server: integration_server_identity(),
+            revision: 8,
+        })
+
+        let gap_enqueued = freemix.server.enqueue_message(
+            mut core,
+            second_session,
+            freemix.protocol.ServerMessage.DurableGap(freemix.protocol.DurableGap {
+                server: integration_server_identity(),
+                requested_after_revision: 8,
+                available_from_revision: 10,
+                current_revision: 12,
+            }),
+            300,
+        )
+        assert gap_enqueued.status == freemix.server.EnqueueStatus.Queued
+        let gap_drain = pump_server_to_client_core(mut session, mut core, second_session, 300)?
+        assert gap_drain.frame_count() == 1
+        match gap_drain.intakes.get_cloned(0) {
+            .Some(value) => assert value == freemix.client.Intake.ResyncRequested,
+            .None => assert false,
+        }
+        assert session.state == freemix.client.ConnectionState.ResyncRequired {
+            expected_revision: 9,
+            received_revision: 10,
+        }
+        assert session.force_snapshot
+        match session.last_gap {
+            .Some(gap) => {
+                assert gap.requested_after_revision == 8
+                assert gap.available_from_revision == 10
+                assert gap.current_revision == 12
+            }
+            .None => assert false,
+        }
+
+        let _ = freemix.client.client_disconnect(mut session, 310)
+        let closed_second = freemix.server.disconnect_session(
+            mut core,
+            second_session,
+            freemix.server.CloseReason.ClientDisconnect,
+        )
+        assert closed_second.closed
+        let third_session = integration_admit(mut core, 400)?
+        freemix.client.client_connect(mut session, "wire://integration", 400)?
+        let resync_reports = pump_client_lines_to_core(mut core, third_session, 400)
+        assert resync_reports.len() == 1
+        match IntegrationProbe.handshake_request_at(2) {
+            .Some(request) => assert request.resume_cursor is .None,
+            .None => assert false,
+        }
+        let resynced = pump_server_to_client_core(mut session, mut core, third_session, 401)?
+        assert resynced.frame_count() == 2
+        assert session.state == freemix.client.ConnectionState.Ready
+        assert !session.force_snapshot
+        assert session.replica.revision == 8
+        assert session.replica.durable_batches_applied == 0
+        assert session.last_snapshot_reason == Option.Some(freemix.protocol.SnapshotReason.NoCursor)
+    }
+}
+
+test "wire interop scenario 4b: out-of-range cursor falls back to snapshot handshake" {
+    provide { IntegrationProbe.Memory, WireAuthority, freemix.client.ClientTransport.Memory } {
+        freemix.client.reset_transport()
+        IntegrationProbe.set_revision(3)
+        let config = integration_server_config()
+        config.heartbeat_interval_ms = 60_000
+        config.idle_timeout_ms = 120_000
+        let core = integration_ready_core(config)?
+        let first_session = integration_admit(mut core, 0)?
+        let session = freemix.client.ClientSession.new(integration_client_config())?
+        freemix.client.client_connect(mut session, "wire://integration", 0)?
+        let _ = pump_client_lines_to_core(mut core, first_session, 0)
+        let initial = pump_server_to_client_core(mut session, mut core, first_session, 1)?
+        assert initial.frame_count() == 2
+        assert session.replica.revision == 3
+        assert session.state == freemix.client.ConnectionState.Ready
+
+        let _ = freemix.client.client_disconnect(mut session, 100)
+        let _ = freemix.server.disconnect_session(
+            mut core,
+            first_session,
+            freemix.server.CloseReason.ClientDisconnect,
+        )
+        IntegrationProbe.set_available_from_revision(10)
+        IntegrationProbe.set_revision(12)
+        let second_session = integration_admit(mut core, 200)?
+        freemix.client.client_connect(mut session, "wire://integration", 200)?
+        let reports = pump_client_lines_to_core(mut core, second_session, 200)
+        assert reports.len() == 1
+        match IntegrationProbe.handshake_request_at(1) {
+            .Some(request) => match request.resume_cursor {
+                .Some(cursor) => assert cursor.revision == 3,
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+        let batch = freemix.server.take_outbound(mut core, second_session)
+        assert !batch.closed
+        assert batch.lines.len() == 2
+        inject_server_lines(batch.lines.clone())?
+        let drained = freemix.client.client_drain(mut session, 201)?
+        assert drained.frame_count() == 2
+        assert drained.intakes.len() == 2
+        match drained.intakes.get_cloned(0) {
+            .Some(value) => assert value == freemix.client.Intake.Handshake,
+            .None => assert false,
+        }
+        match drained.intakes.get_cloned(1) {
+            .Some(value) => assert value == freemix.client.Intake.SnapshotApplied,
+            .None => assert false,
+        }
+        assert session.state == freemix.client.ConnectionState.Ready
+        assert session.replica.revision == 12
+        assert session.last_snapshot_reason == Option.Some(freemix.protocol.SnapshotReason.HistoryUnavailable)
+    }
+}
+
+test "wire interop scenario 5: malformed and oversize client lines produce decodable server errors" {
+    provide { IntegrationProbe.Memory, WireAuthority, freemix.client.ClientTransport.Memory } {
+        freemix.client.reset_transport()
+        let core = integration_ready_core(integration_server_config())?
+        let session_id = integration_admit(mut core, 0)?
+        let session = freemix.client.ClientSession.new(integration_client_config())?
+        freemix.client.client_connect(mut session, "wire://integration", 0)?
+        let _ = pump_client_lines_to_core(mut core, session_id, 0)
+        let handshake_drain = pump_server_to_client_core(mut session, mut core, session_id, 1)?
+        assert handshake_drain.frame_count() == 2
+        assert session.state == freemix.client.ConnectionState.Ready
+
+        let malformed_report = freemix.server.dispatch_line(
+            mut core,
+            session_id,
+            "not-json\n".clone(),
+            30,
+        )
+        match malformed_report.outcome {
+            .ProtocolError { consecutive, closed } => {
+                assert consecutive == 1
+                assert !closed
+            }
+            _ => assert false,
+        }
+        assert malformed_report.state == freemix.server.SessionState.Active
+        assert !malformed_report.authority_invoked
+        let malformed_batch = freemix.server.take_outbound(mut core, session_id)
+        assert !malformed_batch.closed
+        assert malformed_batch.lines.len() == 1
+        inject_server_lines(malformed_batch.lines.clone())?
+        let malformed_drain = freemix.client.client_drain(mut session, 31)?
+        assert malformed_drain.frame_count() == 1
+        match malformed_drain.intakes.get_cloned(0) {
+            .Some(value) => assert value == freemix.client.Intake.ServerError,
+            .None => assert false,
+        }
+        assert session.state == freemix.client.ConnectionState.Ready
+        match session.last_error.clone() {
+            .Some(error) => {
+                assert error.error.code == "malformed_json"
+                assert error.current_revision == Option.Some(5)
+            }
+            .None => assert false,
+        }
+
+        core.config.max_line_bytes = 64
+        let oversized_command = session.queue_command(
+            freemix.protocol.CommandPayload.Cut,
+            Option.None,
+            Option.None,
+            40,
+        )?
+        assert oversized_command.id == "client:1"
+        assert freemix.client.client_flush(mut session, 40)? == 1
+        let oversized_line = match freemix.client.take_outbound_line() {
+            .Some(value) => value,
+            .None => {
+                assert false
+                "\n".clone()
+            }
+        }
+        assert oversized_line.len() > 64
+        let oversize_report = freemix.server.dispatch_line(
+            mut core,
+            session_id,
+            oversized_line.clone(),
+            40,
+        )
+        match oversize_report.outcome {
+            .ProtocolError { consecutive, closed } => {
+                assert consecutive == 2
+                assert !closed
+            }
+            _ => assert false,
+        }
+        assert oversize_report.state == freemix.server.SessionState.Active
+        assert !oversize_report.authority_invoked
+        assert IntegrationProbe.submission_count() == 0
+        let oversize_batch = freemix.server.take_outbound(mut core, session_id)
+        assert !oversize_batch.closed
+        assert oversize_batch.lines.len() == 1
+        inject_server_lines(oversize_batch.lines.clone())?
+        let oversize_drain = freemix.client.client_drain(mut session, 41)?
+        assert oversize_drain.frame_count() == 1
+        match oversize_drain.intakes.get_cloned(0) {
+            .Some(value) => assert value == freemix.client.Intake.ServerError,
+            .None => assert false,
+        }
+        assert session.state == freemix.client.ConnectionState.Ready
+        match session.last_error.clone() {
+            .Some(error) => {
+                assert error.error.code == "line_too_long"
+                assert error.current_revision == Option.Some(5)
+            }
+            .None => assert false,
+        }
+        let metrics = freemix.server.ServerCore.metrics(core)
+        assert metrics.protocol_errors_total == 2
+    }
+}
+
+test "wire interop property: server outbound byte streams decode across arbitrary chunk partitions" (seed: u64, mut t: std.Tape) {
+    for _ in 0..24 {
+        let expected: Vec<freemix.client.InboundFrame> = Vec.new()
+        let lines: Vec<str> = Vec.new()
+        let count = t.uint_span(1, 5)
+        let i: u64 = 0
+        while i < count {
+            let kind = t.pick(8)
+            let revision = t.uint_span(1, 200)
+            let line: str = match kind {
+                0 => {
+                    let msg = freemix.protocol.ServerMessage.HandshakeResponse(
+                        integration_handshake_snapshot(revision),
+                    )
+                    expected.push(freemix.client.InboundFrame.Server(msg.clone()))
+                    freemix.server.encode_outbound_line(
+                        freemix.server.ServerOutbound.Message(msg),
+                    )?
+                }
+                1 => {
+                    let msg = freemix.protocol.ServerMessage.Snapshot(
+                        integration_snapshot(revision),
+                    )
+                    expected.push(freemix.client.InboundFrame.Server(msg.clone()))
+                    freemix.server.encode_outbound_line(
+                        freemix.server.ServerOutbound.Message(msg),
+                    )?
+                }
+                2 => {
+                    let seq = t.uint_span(0, 10_000)
+                    let msg = freemix.protocol.ServerMessage.Heartbeat(
+                        integration_heartbeat(seq, revision),
+                    )
+                    expected.push(freemix.client.InboundFrame.Server(msg.clone()))
+                    freemix.server.encode_outbound_line(
+                        freemix.server.ServerOutbound.Message(msg),
+                    )?
+                }
+                3 => {
+                    let msg = freemix.protocol.ServerMessage.Error(
+                        integration_error_message(revision, "test_error".clone()),
+                    )
+                    expected.push(freemix.client.InboundFrame.Server(msg.clone()))
+                    freemix.server.encode_outbound_line(
+                        freemix.server.ServerOutbound.Message(msg),
+                    )?
+                }
+                4 => {
+                    let msg = freemix.protocol.ServerMessage.DurableEventBatch(
+                        integration_batch(revision, "cut".clone()),
+                    )
+                    expected.push(freemix.client.InboundFrame.Server(msg.clone()))
+                    freemix.server.encode_outbound_line(
+                        freemix.server.ServerOutbound.Message(msg),
+                    )?
+                }
+                5 => {
+                    let msg = freemix.protocol.ServerMessage.DurableGap(
+                        freemix.protocol.DurableGap {
+                            server: integration_server_identity(),
+                            requested_after_revision: revision,
+                            available_from_revision: revision + 2,
+                            current_revision: revision + 3,
+                        },
+                    )
+                    expected.push(freemix.client.InboundFrame.Server(msg.clone()))
+                    freemix.server.encode_outbound_line(
+                        freemix.server.ServerOutbound.Message(msg),
+                    )?
+                }
+                6 => {
+                    let result = freemix.protocol.CommandResult.Accepted {
+                        id: "command-${revision}".clone(),
+                        revision,
+                        scheduled_frame: Option.None,
+                    }
+                    expected.push(freemix.client.InboundFrame.CommandResult(result.clone()))
+                    freemix.server.encode_outbound_line(
+                        freemix.server.ServerOutbound.CommandResult(result),
+                    )?
+                }
+                _ => {
+                    let msg = freemix.protocol.ServerMessage.Event(
+                        integration_desired_switcher_event(revision, 1, 2),
+                    )
+                    expected.push(freemix.client.InboundFrame.Server(msg.clone()))
+                    freemix.server.encode_outbound_line(
+                        freemix.server.ServerOutbound.Message(msg),
+                    )?
+                }
+            }
+            lines.push(line.clone())
+            i += 1
+        }
+        let stream = "".clone()
+        for index in 0..lines.len() {
+            match lines.get_cloned(index) {
+                .Some(line) => stream = "${stream}${line}",
+                .None => (),
+            }
+        }
+        let bytes = std.bytes.of_str(stream)
+        let decoder = freemix.client.LineFrameDecoder.new()
+        let decoded: Vec<freemix.client.InboundFrame> = Vec.new()
+        let position: u64 = 0
+        while position < bytes.len() {
+            let remaining = bytes.len() - position
+            let limit = if remaining < 23 { remaining } else { 23 }
+            let take = t.uint_span(1, limit)
+            let frames = decoder.push_chunk(bytes[position..position + take])?
+            for j in 0..frames.len() {
+                match frames.get_cloned(j) {
+                    .Some(frame) => decoded.push(frame),
+                    .None => (),
+                }
+            }
+            position += take
+        }
+        decoder.finish()?
+        assert decoder.buffered_len() == 0
+        assert decoded.len() == expected.len()
+        for index in 0..expected.len() {
+            match (decoded.get_cloned(index), expected.get_cloned(index)) {
+                (.Some(got), .Some(want)) => assert got == want,
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "wire interop property: malformed chunks trip typed errors and valid lines recover after reset" (seed: u64, mut t: std.Tape) {
+    for _ in 0..8 {
+        let expected: Vec<freemix.client.InboundFrame> = Vec.new()
+        let lines: Vec<str> = Vec.new()
+        let count = t.uint_span(1, 3)
+        let i: u64 = 0
+        while i < count {
+            let kind = t.pick(4)
+            let message = match kind {
+                0 => freemix.protocol.ServerMessage.Heartbeat(
+                    integration_heartbeat(i + 1, i * 10),
+                ),
+                1 => freemix.protocol.ServerMessage.Error(
+                    integration_error_message(i, "test_error".clone()),
+                ),
+                2 => freemix.protocol.ServerMessage.Snapshot(
+                    integration_snapshot(i),
+                ),
+                _ => freemix.protocol.ServerMessage.HandshakeResponse(
+                    integration_handshake_snapshot(i),
+                ),
+            }
+            expected.push(freemix.client.InboundFrame.Server(message.clone()))
+            lines.push(freemix.server.encode_outbound_line(
+                freemix.server.ServerOutbound.Message(message),
+            )?)
+            i += 1
+        }
+        let stream = "".clone()
+        for index in 0..lines.len() {
+            match lines.get_cloned(index) {
+                .Some(line) => stream = "${stream}${line}",
+                .None => (),
+            }
+        }
+        let bytes = std.bytes.of_str(stream)
+        let decoder = freemix.client.LineFrameDecoder.new()
+        let recovered: Vec<freemix.client.InboundFrame> = Vec.new()
+        let position: u64 = 0
+        while position < bytes.len() {
+            let remaining = bytes.len() - position
+            let limit = if remaining < 13 { remaining } else { 13 }
+            let take = t.uint_span(1, limit)
+            let frames = decoder.push_chunk(bytes[position..position + take])?
+            for j in 0..frames.len() {
+                match frames.get_cloned(j) {
+                    .Some(frame) => recovered.push(frame),
+                    .None => (),
+                }
+            }
+            position += take
+        }
+        decoder.finish()?
+        assert decoder.buffered_len() == 0
+        assert recovered.len() == expected.len()
+        for index in 0..expected.len() {
+            match (recovered.get_cloned(index), expected.get_cloned(index)) {
+                (.Some(got), .Some(want)) => assert got == want,
+                _ => assert false,
+            }
+        }
+
+        let malformed_kind = t.pick(4)
+        let malformed: str = match malformed_kind {
+            0 => "not json at all\n".clone(),
+            1 => "{\"Server\":{\"CommandResult\":{}}}\n".clone(),
+            2 => "{\"kind\":\"wrong_kind\",\"result\":{}}\n".clone(),
+            _ => "{\"Server\":{\"Heartbeat\":{\"server\":{\"engine_id\":\"e\",\"project_id\":\"1\",\"state_epoch\":1,\"log_id\":\"l\"},\"sequence\":1,\"sent_at_ms\":1,\"last_applied\":null}}}\r\n".clone(),
+        }
+        let malformed_bytes = std.bytes.of_str(malformed)
+        let saw_error = false
+        let malformed_position: u64 = 0
+        while malformed_position < malformed_bytes.len() && !saw_error {
+            let remaining = malformed_bytes.len() - malformed_position
+            let limit = if remaining < 7 { remaining } else { 7 }
+            let take = t.uint_span(1, limit)
+            let chunk_result = try decoder.push_chunk(
+                malformed_bytes[malformed_position..malformed_position + take],
+            )
+            let accepted = match chunk_result {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+            if accepted {
+                malformed_position += take
+            } else {
+                saw_error = true
+            }
+        }
+        assert saw_error
+        assert decoder.buffered_len() == 0
+
+        let recovery_message = freemix.protocol.ServerMessage.Heartbeat(
+            integration_heartbeat(42, 420),
+        )
+        let recovery_line = freemix.server.encode_outbound_line(
+            freemix.server.ServerOutbound.Message(recovery_message.clone()),
+        )?
+        let recovery_bytes = std.bytes.of_str(recovery_line)
+        let after: Vec<freemix.client.InboundFrame> = Vec.new()
+        let recovery_position: u64 = 0
+        while recovery_position < recovery_bytes.len() {
+            let remaining = recovery_bytes.len() - recovery_position
+            let limit = if remaining < 5 { remaining } else { 5 }
+            let take = t.uint_span(1, limit)
+            let frames = decoder.push_chunk(
+                recovery_bytes[recovery_position..recovery_position + take],
+            )?
+            for j in 0..frames.len() {
+                match frames.get_cloned(j) {
+                    .Some(frame) => after.push(frame),
+                    .None => (),
+                }
+            }
+            recovery_position += take
+        }
+        decoder.finish()?
+        assert after.len() == 1
+        match after.get_cloned(0) {
+            .Some(frame) => assert frame == freemix.client.InboundFrame.Server(recovery_message),
+            .None => assert false,
+        }
+    }
+}

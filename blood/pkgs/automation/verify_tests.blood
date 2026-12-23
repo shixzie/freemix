@@ -1,0 +1,233 @@
+namespace freemix.automation
+
+@derive(Copy, Eq, Hash)
+priv struct CueModelState {
+    standby: u8
+    now: u8
+    pending_due: u8
+    armed_due: u8
+    live: u8
+    stopped: bool
+    ghost_after_stop: bool
+    fired_disabled: bool
+    go_fires: u8
+}
+
+@derive(Copy, Eq, Hash)
+priv enum CueModelAct {
+    Go
+    Tick
+    Stop
+    Arm
+    Disarm
+}
+
+@derive(Copy)
+priv struct CueModel {}
+
+impl verify.Model<CueModelState, CueModelAct> for CueModel {
+    fn init(m: Self, mut out: Vec<CueModelState>) {
+        out.push(CueModelState {
+            standby: 0
+            now: 0
+            pending_due: 0
+            armed_due: 0
+            live: 3
+            stopped: false
+            ghost_after_stop: false
+            fired_disabled: false
+            go_fires: 0
+        })
+    }
+
+    fn actions(m: Self, s: CueModelState, mut out: Vec<CueModelAct>) {
+        if s.standby != 3 && s.standby != 1 { out.push(.Go) }
+        if s.now < 4 { out.push(.Tick) }
+        if s.pending_due != 0 || s.armed_due != 0 { out.push(.Stop) }
+        if !s.stopped && s.armed_due == 0 && (s.standby == 0 || s.standby == 2) && s.now <= 2 { out.push(.Arm) }
+        if s.armed_due != 0 { out.push(.Disarm) }
+    }
+
+    fn step(m: Self, s: CueModelState, a: CueModelAct) -> Option<CueModelState> {
+        let next = s
+        match a {
+            .Go => {
+                if s.standby == 3 || s.standby == 1 { return .None }
+                next.live = s.standby
+                next.go_fires = 1
+                next.stopped = false
+                if s.standby == 0 {
+                    if s.now + 2 > 4 { return .None }
+                    next.pending_due = s.now + 2
+                    next.standby = 2
+                } else {
+                    next.pending_due = 0
+                    next.standby = 3
+                }
+                .Some(next)
+            }
+            .Tick => {
+                if s.now >= 4 { return .None }
+                next.now = s.now + 1
+                if s.pending_due != 0 && next.now >= s.pending_due {
+                    if s.stopped { next.ghost_after_stop = true }
+                    next.pending_due = 0
+                }
+                if s.armed_due != 0 && next.now >= s.armed_due {
+                    if s.stopped { next.ghost_after_stop = true }
+                    next.armed_due = 0
+                    next.live = 2
+                    next.standby = 3
+                }
+                .Some(next)
+            }
+            .Stop => {
+                next.pending_due = 0
+                next.armed_due = 0
+                next.stopped = true
+                .Some(next)
+            }
+            .Arm => {
+                if s.stopped || (s.standby != 0 && s.standby != 2) || s.now + 2 > 4 { return .None }
+                next.armed_due = s.now + 2
+                .Some(next)
+            }
+            .Disarm => {
+                next.armed_due = 0
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(m: Self, s: CueModelState, mut broken: Vec<verify.FailureId>) {
+        if s.fired_disabled {
+            broken.push(verify.FailureId.invariant("disabled_never_fires", verify.FailureKind.Custom("disabled cue fired")))
+        }
+        if s.stopped && (s.pending_due != 0 || s.armed_due != 0) {
+            broken.push(verify.FailureId.invariant("stop_cancels_timers", verify.FailureKind.Custom("timer survived stop")))
+        }
+        if s.ghost_after_stop {
+            broken.push(verify.FailureId.invariant("no_timer_after_stop", verify.FailureKind.Custom("delayed action fired")))
+        }
+        if s.standby == 1 {
+            broken.push(verify.FailureId.invariant("disabled_never_standby", verify.FailureKind.Custom("disabled on standby")))
+        }
+        if s.go_fires > 1 {
+            broken.push(verify.FailureId.invariant("go_fires_at_most_one", verify.FailureKind.Custom("multiple cues per GO")))
+        }
+    }
+}
+
+impl verify.Named<CueModelAct> for CueModel {
+    fn action_name(m: Self, a: CueModelAct) -> str {
+        match a {
+            .Go => "go"
+            .Tick => "tick"
+            .Stop => "stop"
+            .Arm => "arm"
+            .Disarm => "disarm"
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct BudgetState {
+    queued: u8
+    dispatched: u8
+    cancelled: bool
+    ghost: bool
+    tick: u8
+}
+
+@derive(Copy, Eq, Hash)
+priv enum BudgetAct {
+    Queue
+    Dispatch
+    Cancel
+    NewTick
+}
+
+@derive(Copy)
+priv struct BudgetModel {}
+
+impl verify.Model<BudgetState, BudgetAct> for BudgetModel {
+    fn init(m: Self, mut out: Vec<BudgetState>) {
+        out.push(BudgetState { queued: 0, dispatched: 0, cancelled: false, ghost: false, tick: 0 })
+    }
+
+    fn actions(m: Self, s: BudgetState, mut out: Vec<BudgetAct>) {
+        if !s.cancelled && s.queued < 2 { out.push(.Queue) }
+        if s.queued > 0 { out.push(.Dispatch) }
+        if !s.cancelled && s.queued > 0 { out.push(.Cancel) }
+        if s.tick < 3 { out.push(.NewTick) }
+    }
+
+    fn step(m: Self, s: BudgetState, a: BudgetAct) -> Option<BudgetState> {
+        let next = s
+        match a {
+            .Queue => {
+                if s.cancelled || s.queued >= 2 { return .None }
+                next.queued = s.queued + 1
+                .Some(next)
+            }
+            .Dispatch => {
+                if s.queued == 0 { return .None }
+                if s.dispatched >= 2 { return .None }
+                next.queued = s.queued - 1
+                if s.cancelled {
+                    next.ghost = true
+                } else {
+                    next.dispatched = s.dispatched + 1
+                }
+                .Some(next)
+            }
+            .Cancel => {
+                if s.cancelled || s.queued == 0 { return .None }
+                next.queued = 0
+                next.cancelled = true
+                .Some(next)
+            }
+            .NewTick => {
+                if s.tick >= 3 { return .None }
+                next.tick = s.tick + 1
+                next.dispatched = 0
+                .Some(next)
+            }
+        }
+    }
+
+    fn check(m: Self, s: BudgetState, mut broken: Vec<verify.FailureId>) {
+        if s.dispatched > 2 {
+            broken.push(verify.FailureId.invariant("dispatch_budget", verify.FailureKind.Custom("over budget")))
+        }
+        if s.cancelled && s.queued != 0 {
+            broken.push(verify.FailureId.invariant("cancel_clears_queue", verify.FailureKind.Custom("queued after cancel")))
+        }
+        if s.ghost {
+            broken.push(verify.FailureId.invariant("no_dispatch_after_cancel", verify.FailureKind.Custom("ghost dispatch")))
+        }
+    }
+}
+
+impl verify.Named<BudgetAct> for BudgetModel {
+    fn action_name(m: Self, a: BudgetAct) -> str {
+        match a {
+            .Queue => "queue"
+            .Dispatch => "dispatch"
+            .Cancel => "cancel"
+            .NewTick => "new_tick"
+        }
+    }
+}
+
+test "verify cue controller model invariants" {
+    let sp = verify.spec<CueModel, CueModelState, CueModelAct>(CueModel {})
+    let report = sp.try_explore(.{ name: "cue-controller", max_states: .Some(50_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+test "verify macro dispatch budget and cancel model" {
+    let sp = verify.spec<BudgetModel, BudgetState, BudgetAct>(BudgetModel {})
+    let report = sp.try_explore(.{ name: "macro-budget", max_states: .Some(10_000) })
+    assert report.verdict is verify.Proof.Proved { .. }
+}

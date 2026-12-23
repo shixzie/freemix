@@ -1,0 +1,267 @@
+namespace freemix.playback
+
+priv fn expect_view(view: Option<SlideView>) -> SlideView {
+    match view {
+        .Some(value) => value,
+        .None => SlideView {
+            id: SlideId.new(0),
+            local_frame: 0,
+            crop: CropRect { x: 0, y: 0, width: 0, height: 0, denominator: 1 },
+        },
+    }
+}
+
+test "slideshow validates slides and config" {
+    let cfg = SlideshowConfig.new(10)
+    let bad_name = Slide.new(SlideId.new(1), "", 10, 10)
+    assert (try Slideshow.new([bad_name], cfg)).is_err()
+    let bad_size = Slide.new(SlideId.new(1), "a.png", 0, 10)
+    assert (try Slideshow.new([bad_size], cfg)).is_err()
+    let bad_duration = Slide.new(SlideId.new(1), "a.png", 10, 10).with_duration(0)
+    assert (try Slideshow.new([bad_duration], cfg)).is_err()
+    let too_long = Slide.new(SlideId.new(1), "a.png", 10, 10).with_duration(MAX_SLIDE_DURATION_FRAMES + 1)
+    assert (try Slideshow.new([too_long], cfg)).is_err()
+    let bad_crop = Slide.new(SlideId.new(1), "a.png", 10, 10).with_ken_burns(KenBurns {
+        start: PixelRect.new(0, 0, 20, 10),
+        end: PixelRect.new(0, 0, 10, 10),
+    })
+    assert (try Slideshow.new([bad_crop], cfg)).is_err()
+    let a = Slide.new(SlideId.new(1), "a.png", 10, 10)
+    let dup = Slide.new(SlideId.new(1), "b.png", 10, 10)
+    assert (try Slideshow.new([a, dup], cfg)).is_err()
+    let empty: Vec<Slide> = []
+    assert (try Slideshow.new(empty, cfg)).is_err()
+    let bad_cfg = SlideshowConfig.new(0)
+    let good = Slide.new(SlideId.new(1), "a.png", 10, 10)
+    assert (try Slideshow.new([good.clone()], bad_cfg)).is_err()
+    let bad_fade = SlideshowConfig.new(10)
+    bad_fade.transition = .Crossfade { frames: 0 }
+    assert (try Slideshow.new([good.clone()], bad_fade)).is_err()
+    let bad_threshold = SlideshowConfig.new(10)
+    bad_threshold.large_set_threshold = 0
+    assert (try Slideshow.new([good], bad_threshold)).is_err()
+}
+
+test "slideshow hold ken burns crop interpolation" {
+    let motion = KenBurns {
+        start: PixelRect.new(0, 0, 50, 25),
+        end: PixelRect.new(25, 12, 25, 25),
+    }
+    let slide = Slide.new(SlideId.new(1), "photo.jpg", 100, 50)
+        .with_duration(10)
+        .with_ken_burns(motion)
+    let cfg = SlideshowConfig.new(10)
+    let show = Slideshow.new([slide], cfg)?
+    let first = show.tick()
+    assert first.frame == 0
+    assert first.outgoing == Option.None
+    assert first.incoming.id == SlideId.new(1)
+    assert first.incoming.local_frame == 0
+    assert first.mix_basis_points == FULL_MIX_BASIS_POINTS
+    assert !first.at_end
+    let start_rect = first.incoming.crop.as_pixel_rect()
+    assert start_rect == Option.Some(PixelRect.new(0, 0, 50, 25))
+    // Advance through the hold to the last local frame.
+    let _ = show.tick()
+    let _ = show.tick()
+    let _ = show.tick()
+    let _ = show.tick()
+    let _ = show.tick()
+    let _ = show.tick()
+    let _ = show.tick()
+    let _ = show.tick()
+    let last_hold = show.tick()
+    assert last_hold.incoming.local_frame == 9
+    assert last_hold.incoming.crop.as_pixel_rect() == Option.Some(PixelRect.new(25, 12, 25, 25))
+    let _ = show.tick()
+    let ended = show.tick()
+    assert ended.at_end
+    assert ended.incoming.local_frame == 10
+    assert ended.incoming.crop.as_pixel_rect() == Option.Some(PixelRect.new(25, 12, 25, 25))
+    // Full frame with no Ken Burns stays at the full source.
+    let still = Slide.new(SlideId.new(2), "still.png", 80, 60).with_duration(2)
+    let show2 = Slideshow.new([still], SlideshowConfig.new(2))?
+    let f = show2.tick()
+    assert f.incoming.crop.as_pixel_rect() == Option.Some(PixelRect.new(0, 0, 80, 60))
+}
+
+test "slideshow crossfade transitions and mix levels" {
+    let a = Slide.new(SlideId.new(1), "a.jpg", 100, 100).with_duration(5)
+    let b = Slide.new(SlideId.new(2), "b.jpg", 100, 100).with_duration(5)
+    let cfg = SlideshowConfig.new(5)
+    cfg.transition = .Crossfade { frames: 2 }
+    let show = Slideshow.new([a, b], cfg)?
+    let air = show.on_air()
+    assert air.len() == 1 && air[0] == SlideId.new(1)
+    assert show.peek_next() == Option.Some(SlideId.new(2))
+    let _ = show.tick()
+    let _ = show.tick()
+    let _ = show.tick()
+    let _ = show.tick()
+    let last_hold = show.tick()
+    assert last_hold.outgoing == Option.None
+    let t0 = show.tick()
+    assert t0.outgoing != Option.None
+    assert expect_view(t0.outgoing).id == SlideId.new(1)
+    assert t0.incoming.id == SlideId.new(2)
+    assert t0.mix_basis_points == 3_333
+    assert expect_view(t0.outgoing).local_frame == 7
+    assert t0.incoming.local_frame == 0
+    let t1 = show.tick()
+    assert t1.mix_basis_points == 6_666
+    assert expect_view(t1.outgoing).local_frame == 8
+    assert t1.incoming.local_frame == 1
+    let hold = show.tick()
+    assert hold.outgoing == Option.None
+    assert hold.incoming.id == SlideId.new(2)
+    assert hold.incoming.local_frame == 2
+    let _ = show.tick()
+    let _ = show.tick()
+    let _ = show.tick()
+    let _ = show.tick()
+    let end = show.tick()
+    assert end.at_end
+    assert show.current() == SlideId.new(2)
+    assert show.cycle() == 0
+}
+
+test "slideshow random order is deterministic and avoids repeat" {
+    let slides: Vec<Slide> = []
+    for i in 1..=4 {
+        slides.push(Slide.new(SlideId.new(i), "p${i}.jpg", 10, 10).with_duration(2))
+    }
+    let cfg = SlideshowConfig.new(2)
+    cfg.order = .Random { seed: 99 }
+    cfg.loop_show = true
+    let show1 = Slideshow.new(slides, cfg)?
+    let show2 = Slideshow.new(slides, cfg)?
+    assert show1.current() == show2.current()
+    let changes: Vec<SlideId> = []
+    let last: SlideId = SlideId.new(0)
+    for _ in 0..16 {
+        let frame = show1.tick()
+        let frame2 = show2.tick()
+        assert frame.incoming.id == frame2.incoming.id
+        if frame.incoming.id != last {
+            changes.push(frame.incoming.id)
+            last = frame.incoming.id
+        }
+    }
+    assert show1.cycle() >= 1
+    assert changes.len() >= 5
+    let cycle_a: Vec<SlideId> = [changes[0], changes[1], changes[2], changes[3]]
+    assert !vec_has_slide_id([changes[1]], changes[0])
+    assert !vec_has_slide_id([changes[2]], changes[0])
+    assert !vec_has_slide_id([changes[3]], changes[0])
+    assert !vec_has_slide_id([changes[1]], changes[2])
+    assert !vec_has_slide_id([changes[3]], changes[2])
+    assert changes[4] != changes[3]
+    assert cycle_a.len() == 4
+}
+
+priv fn vec_has_slide_id(ids: Vec<SlideId>, id: SlideId) -> bool {
+    for existing in ids {
+        if existing == id { return true }
+    }
+    false
+}
+
+test "slideshow jump edits browser and sync" {
+    let a = Slide.new(SlideId.new(1), "a.jpg", 10, 10).with_duration(10)
+    let b = Slide.new(SlideId.new(2), "b.jpg", 10, 10).with_duration(10)
+    let c = Slide.new(SlideId.new(3), "c.jpg", 10, 10).with_duration(10)
+    let cfg = SlideshowConfig.new(10)
+    let show = Slideshow.new([a.clone(), b.clone(), c.clone()], cfg)?
+    assert show.len() == 3
+    assert show.index_of(SlideId.new(2)) == Option.Some(1)
+    assert show.index_of(SlideId.new(9)) == Option.None
+    assert (try show.jump(SlideId.new(9))).is_err()
+    show.jump(SlideId.new(3))?
+    assert show.current() == SlideId.new(3)
+    let page = show.browser_page(0, 2)?
+    assert page.len() == 2
+    assert page[0].filename == "a.jpg"
+    assert page[0].show_thumbnail
+    assert (try show.browser_page(4, 2)).is_err()
+    assert (try show.remove(SlideId.new(3))).is_err()
+    let removed = show.remove(SlideId.new(2))?
+    assert removed.id == SlideId.new(2)
+    assert show.len() == 2
+    let inserted = Slide.new(SlideId.new(4), "d.jpg", 10, 10).with_duration(10)
+    show.insert(1, inserted)?
+    assert show.len() == 3
+    assert show.index_of(SlideId.new(4)) == Option.Some(1)
+    assert (try show.insert(0, Slide.new(SlideId.new(4), "dup.jpg", 10, 10))).is_err()
+    show.move_slide(SlideId.new(4), 2)?
+    assert show.index_of(SlideId.new(4)) == Option.Some(2)
+    assert (try show.move_slide(SlideId.new(4), 9)).is_err()
+    // Sync removes off-air slides and retires on-air ones.
+    let keep_a = Slide.new(SlideId.new(1), "a.jpg", 10, 10).with_duration(10)
+    show.sync([keep_a.clone()])?
+    assert show.len() == 2
+    assert show.is_retiring(SlideId.new(3))
+    let air2 = show.on_air()
+    assert air2.len() == 1 && air2[0] == SlideId.new(3)
+    // Large set suppresses thumbnails.
+    let small_cfg = SlideshowConfig.new(10)
+    small_cfg.large_set_threshold = 1
+    let big = Slideshow.new([keep_a.clone(), b.clone()], small_cfg)?
+    assert big.is_large_set()
+    assert big.thumbnails_suppressed()
+    let big_page = big.browser_page(0, 10)?
+    assert !big_page[0].show_thumbnail
+    // new_at starts from a chosen slide.
+    let at = Slideshow.new_at([a.clone(), b.clone(), c2()], cfg, SlideId.new(2))?
+    assert at.current() == SlideId.new(2)
+    assert at.peek_next() == Option.Some(SlideId.new(3))
+    assert (try Slideshow.new_at([a.clone()], cfg, SlideId.new(9))).is_err()
+    // jump_next walks the ordered list.
+    let jumped = big.jump_next()
+    assert jumped == Option.Some(SlideId.new(2))
+}
+
+priv fn c2() -> Slide {
+    Slide.new(SlideId.new(3), "c.jpg", 10, 10).with_duration(10)
+}
+
+test "slideshow crop and mix bounds property" (seed: u64, mut t: std.Tape) {
+    for _ in 0..16 {
+        let width = t.uint_span(16, 200)
+        let height = t.uint_span(16, 200)
+        let sx = t.uint_span(0, width / 2)
+        let sy = t.uint_span(0, height / 2)
+        let sw = t.uint_span(1, width - sx)
+        let sh = t.uint_span(1, height - sy)
+        let ex = t.uint_span(0, width / 2)
+        let ey = t.uint_span(0, height / 2)
+        let ew = t.uint_span(1, width - ex)
+        let eh = t.uint_span(1, height - ey)
+        let slides: Vec<Slide> = [
+            Slide.new(SlideId.new(1), "a.png", width.to_u32(), height.to_u32()).with_duration(5).with_ken_burns(KenBurns {
+                start: PixelRect.new(sx.to_u32(), sy.to_u32(), sw.to_u32(), sh.to_u32()),
+                end: PixelRect.new(ex.to_u32(), ey.to_u32(), ew.to_u32(), eh.to_u32()),
+            }),
+            Slide.new(SlideId.new(2), "b.png", width.to_u32(), height.to_u32()).with_duration(5),
+        ]
+        let cfg = SlideshowConfig.new(5)
+        cfg.transition = .Crossfade { frames: t.uint_span(1, 4).to_u32() }
+        let show = Slideshow.new(slides, cfg)?
+        for _ in 0..20 {
+            let frame = show.tick()
+            assert frame.mix_basis_points <= FULL_MIX_BASIS_POINTS
+            let crop = frame.incoming.crop
+            assert crop.denominator >= 1
+            assert crop.x + crop.width <= width * crop.denominator
+            assert crop.y + crop.height <= height * crop.denominator
+            match frame.outgoing {
+                .Some(out_view) => {
+                    let oc = out_view.crop
+                    assert oc.denominator >= 1
+                    assert oc.x + oc.width <= width * oc.denominator
+                    assert oc.y + oc.height <= height * oc.denominator
+                },
+                .None => {},
+            }
+        }
+    }
+}

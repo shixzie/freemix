@@ -1,0 +1,292 @@
+namespace freemix.auth
+
+/// Why `AuthGate.authenticate` or `AuthGate.authorize` refused a request.
+@derive(Eq, Show)
+pub enum AuthError {
+    InvalidToken
+    RevokedDevice { device_id: str }
+    DisabledDevice { device_id: str }
+    Unauthorized { action: Action, required: PermissionSet, reason: DenialReason }
+}
+
+/// One pre-shared control-session token: only its digest and principal are
+/// kept in the authority table (the plaintext is never stored).
+@derive(Eq, Show)
+pub struct AuthSessionEntry {
+    pub digest: TokenDigest
+    pub principal: Principal
+}
+
+/// Deterministic bundle for constructing [`AuthGate.MemoryWith`] /
+/// [`AuthGate.Development`] without ambient clocks or randomness.
+pub struct AuthSeed {
+    pub policy: Policy
+    pub registry: DeviceRegistry
+    pub sessions: Vec<AuthSessionEntry>
+}
+
+pub fn AuthSeed.new() -> AuthSeed {
+    AuthSeed {
+        policy: Policy.production(),
+        registry: DeviceRegistry.new(),
+        sessions: [],
+    }
+}
+
+pub fn AuthSeed.development() -> AuthSeed {
+    AuthSeed {
+        policy: Policy.development(),
+        registry: DeviceRegistry.new(),
+        sessions: [],
+    }
+}
+
+pub fn AuthSeed.set_policy(mut seed: AuthSeed, policy: Policy) -> () {
+    seed.policy = policy.clone()
+}
+
+pub fn AuthSeed.set_registry(mut seed: AuthSeed, registry: DeviceRegistry) -> () {
+    seed.registry = registry.clone()
+}
+
+pub fn AuthSeed.add_device(mut seed: AuthSeed, device: PairedDevice) -> () fails { DeviceError } {
+    seed.registry.add_device(device)?
+}
+
+pub fn AuthSeed.add_session_token(
+    mut seed: AuthSeed,
+    token: str,
+    principal: Principal,
+) -> () {
+    seed.sessions.push(AuthSessionEntry {
+        digest: TokenDigest.sim_from_token(token),
+        principal: principal.clone(),
+    })
+}
+
+pub fn AuthSeed.add_role_token(
+    mut seed: AuthSeed,
+    token: str,
+    user_id: UserId,
+    session_id: SessionId,
+    roles: Vec<Role>,
+) -> () {
+    seed.sessions.push(AuthSessionEntry {
+        digest: TokenDigest.sim_from_token(token),
+        principal: Principal.authenticated(user_id, session_id, roles),
+    })
+}
+
+pub fn AuthSeed.session_count(seed: AuthSeed) -> u64 {
+    seed.sessions.len()
+}
+
+/// Authority-owned mutable state: policy + live device registry + session
+/// token digest table.
+struct AuthState {
+    policy: Policy
+    registry: DeviceRegistry
+    sessions: Vec<AuthSessionEntry>
+}
+
+priv fn auth_state_from_seed(seed: AuthSeed) -> AuthState {
+    AuthState {
+        policy: seed.policy.clone(),
+        registry: seed.registry.clone(),
+        sessions: seed.sessions.clone(),
+    }
+}
+
+priv fn auth_mutex_from_seed(seed: AuthSeed) -> std.sync.Mutex<AuthState> {
+    std.sync.Mutex.new(auth_state_from_seed(seed))
+}
+
+priv fn auth_mutex_default() -> std.sync.Mutex<AuthState> {
+    std.sync.Mutex.new(auth_state_from_seed(AuthSeed.new()))
+}
+
+priv fn auth_mutex_development() -> std.sync.Mutex<AuthState> {
+    std.sync.Mutex.new(auth_state_from_seed(AuthSeed.development()))
+}
+
+priv enum AuthLookup {
+    Authenticated(Principal)
+    Invalid
+    Revoked { device_id: str }
+    Disabled { device_id: str }
+}
+
+priv fn device_principal(device: PairedDevice) -> AuthLookup {
+    let user_text: str = "device-${device.id}"
+    let session_text: str = "device-session-${device.id}"
+    let user_id: UserId = try { UserId.new(user_text)? } catch { _ => return .Invalid }
+    let session_id: SessionId = try { SessionId.new(session_text)? } catch { _ => return .Invalid }
+    let roles: Vec<Role> = device.role.granted_roles()
+    .Authenticated(Principal.authenticated(user_id, session_id, roles))
+}
+
+/// Resolves a bearer token against the live device registry (constant-time
+/// digest scan; active only) and then the session token table. Revoked and
+/// disabled device tokens fail on the very next call.
+priv fn auth_lookup(state: AuthState, token: str) -> AuthLookup {
+    let digest: TokenDigest = TokenDigest.sim_from_token(token)
+    match state.registry.find_by_digest(digest) {
+        .Some(device) => {
+            match device.state {
+                .Active => device_principal(device),
+                .Disabled => .Disabled { device_id: device.id.clone() },
+                .Revoked => .Revoked { device_id: device.id.clone() },
+            }
+        }
+        .None => {
+            let found: Option<u64> = .None
+            let i: u64 = 0
+            while i < state.sessions.len() {
+                if state.sessions[i].digest.matches(digest) {
+                    found = .Some(i)
+                }
+                i += 1
+            }
+            match found {
+                .Some(index) => .Authenticated(state.sessions[index].principal.clone()),
+                .None => .Invalid,
+            }
+        }
+    }
+}
+
+priv fn authenticate_with_state(
+    state: std.sync.Mutex<AuthState>,
+    token: str,
+) -> Principal fails { AuthError } {
+    let lookup: AuthLookup = state.with { mut s => auth_lookup(s, token) }
+    match lookup {
+        .Authenticated(principal) => principal,
+        .Invalid => fail AuthError.InvalidToken,
+        .Revoked { device_id } => fail AuthError.RevokedDevice { device_id },
+        .Disabled { device_id } => fail AuthError.DisabledDevice { device_id },
+    }
+}
+
+priv fn authorize_with_state(
+    state: std.sync.Mutex<AuthState>,
+    principal: Principal,
+    action: Action,
+) -> () fails { AuthError } {
+    let denial: Option<DenialReason> = state.with { mut s =>
+        s.policy.check_action(principal, action, AccessContext.local())
+    }
+    match denial {
+        .None => (),
+        .Some(reason) => {
+            fail AuthError.Unauthorized {
+                action,
+                required: action.required_permissions(),
+                reason,
+            }
+        },
+    }
+}
+
+/// The authority gate every command handler uses. Authorization is enforced
+/// inside this service (and its `.Memory` layer), never left to optional
+/// outer middleware; wrapping layers only delegate or add further denials.
+pub service AuthGate default AuthGate.Memory {
+    fn authenticate(token: str) -> Principal fails { AuthError }
+    fn authorize(p: Principal, action: Action) -> () fails { AuthError }
+}
+
+/// Production policy, empty device registry and empty session-token table.
+/// Downstream packages can provide this with no mocks and add real state via
+/// `AuthGate.MemoryWith(AuthSeed...)`.
+pub layer AuthGate.Memory: AuthGate {
+    let state: std.sync.Mutex<AuthState> = auth_mutex_default()
+
+    fn authenticate(token: str) -> Principal fails { AuthError } {
+        authenticate_with_state(state, token)?
+    }
+
+    fn authorize(p: Principal, action: Action) -> () fails { AuthError } {
+        authorize_with_state(state, p, action)?
+    }
+}
+
+/// Seeded in-memory authority with a custom policy, preloaded device
+/// registry (including revoked/disabled records) and session tokens.
+pub layer AuthGate.MemoryWith(seed: AuthSeed): AuthGate {
+    let state: std.sync.Mutex<AuthState> = auth_mutex_from_seed(seed)
+
+    fn authenticate(token: str) -> Principal fails { AuthError } {
+        authenticate_with_state(state, token)?
+    }
+
+    fn authorize(p: Principal, action: Action) -> () fails { AuthError } {
+        authorize_with_state(state, p, action)?
+    }
+}
+
+/// Development-policy authority: same matrix, but explicit
+/// `PrincipalKind.DevelopmentOnly` identities are accepted.
+pub layer AuthGate.Development: AuthGate {
+    let state: std.sync.Mutex<AuthState> = auth_mutex_development()
+
+    fn authenticate(token: str) -> Principal fails { AuthError } {
+        authenticate_with_state(state, token)?
+    }
+
+    fn authorize(p: Principal, action: Action) -> () fails { AuthError } {
+        authorize_with_state(state, p, action)?
+    }
+}
+
+/// Middleware wrapper example. It delegates both operations to the inner
+/// `AuthGate` authority; it cannot grant a permission or bypass a denial
+/// because the base layer still evaluates the policy and token table.
+/// Callers should always invoke `AuthGate` at the authority boundary rather
+/// than relying on optional HTTP/RPC middleware that can be omitted.
+pub layer AuthGate.Enforced: AuthGate needs { AuthGate } {
+    fn authenticate(token: str) -> Principal fails { AuthError } {
+        AuthGate.authenticate(token)?
+    }
+
+    fn authorize(p: Principal, action: Action) -> () fails { AuthError } {
+        AuthGate.authorize(p, action)?
+    }
+}
+
+/// Default bundle for downstream `provide { AuthDefault }` setups.
+pub bundle AuthDefault = { AuthGate.Memory }
+
+/// Single entry point: authenticate the bearer token, then authorize the
+/// action through the authority. A caller can never skip the check because
+/// both steps happen here inside `needs { AuthGate }`.
+pub fn authorize_token(token: str, action: Action) -> Principal needs { AuthGate } fails { AuthError } {
+    let principal: Principal = AuthGate.authenticate(token)?
+    AuthGate.authorize(principal, action)?
+    principal
+}
+
+/// Convenience for a handler that already carries a principal.
+pub fn require_action(p: Principal, action: Action) -> () needs { AuthGate } fails { AuthError } {
+    AuthGate.authorize(p, action)?
+}
+
+/// Example guarded handler: returns `"allowed"` only after token
+/// authentication and policy authorization both pass inside the authority.
+pub fn guarded_action(token: str, action: Action) -> str needs { AuthGate } fails { AuthError } {
+    let _principal: Principal = authorize_token(token, action)?
+    "allowed"
+}
+
+/// Legacy command-class helper used by `fm-control`-style callers.
+pub fn authorize_command(principal: Principal, command: CommandClass) -> () needs { AuthGate } fails { AuthError } {
+    let action: Action = match command {
+        .ViewStatus => .ViewStatus,
+        .SelectPreview => .SelectPreview,
+        .Transition => .Transition,
+        .ControlAudio => .ControlAudio,
+        .EditProject => .EditProject,
+        .ManageUsers => .ManageUsers,
+    }
+    AuthGate.authorize(principal, action)?
+}

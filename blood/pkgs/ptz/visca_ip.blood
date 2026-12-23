@@ -1,0 +1,204 @@
+namespace freemix.ptz
+
+// Pure Sony VISCA-over-IP framing (UDP port 52381 on cameras).
+// Each datagram carries an 8-byte big-endian header (payload type, payload
+// length, sequence number) followed by one VISCA or control payload.
+
+/// Length of the VISCA-over-IP header.
+pub const VISCA_IP_HEADER_LEN: u64 = 8
+
+/// Payload type in bytes 0..2 of the header.
+@derive(Copy, Eq, Hash, Show)
+pub enum ViscaIpPayloadType {
+    Command
+    Inquiry
+    Reply
+    DeviceSetting
+    ControlCommand
+    ControlReply
+}
+
+pub fn ViscaIpPayloadType.code(kind: ViscaIpPayloadType) -> u16 {
+    match kind {
+        .Command => 0x0100
+        .Inquiry => 0x0110
+        .Reply => 0x0111
+        .DeviceSetting => 0x0120
+        .ControlCommand => 0x0200
+        .ControlReply => 0x0201
+    }
+}
+
+pub fn ViscaIpPayloadType.from_code(code: u16) -> Option<ViscaIpPayloadType> {
+    match code {
+        0x0100 => .Some(.Command)
+        0x0110 => .Some(.Inquiry)
+        0x0111 => .Some(.Reply)
+        0x0120 => .Some(.DeviceSetting)
+        0x0200 => .Some(.ControlCommand)
+        0x0201 => .Some(.ControlReply)
+        _ => .None
+    }
+}
+
+/// Decoded control-channel payloads.
+@derive(Copy, Eq, Show)
+pub enum ViscaIpControl {
+    /// Control command 01: reset the camera's expected sequence number.
+    Reset
+    /// Control reply 01: reset acknowledged.
+    ResetAck
+    /// Control reply 0F 01: abnormal sequence number.
+    SequenceNumberError
+    /// Control reply 0F 02: abnormal message type.
+    MessageTypeError
+}
+
+pub fn ViscaIpControl.payload_type(control: ViscaIpControl) -> ViscaIpPayloadType {
+    match control {
+        .Reset => .ControlCommand
+        _ => .ControlReply
+    }
+}
+
+pub fn ViscaIpControl.payload(control: ViscaIpControl) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    match control {
+        .Reset => out.push(0x01)
+        .ResetAck => out.push(0x01)
+        .SequenceNumberError => {
+            out.push(0x0F)
+            out.push(0x01)
+        }
+        .MessageTypeError => {
+            out.push(0x0F)
+            out.push(0x02)
+        }
+    }
+    out
+}
+
+pub fn ViscaIpControl.decode(
+    payload_type: ViscaIpPayloadType,
+    payload: [u8],
+) -> Option<ViscaIpControl> {
+    if payload_type == .ControlCommand && payload.len() == 1 && payload[0] == 0x01 {
+        return .Some(.Reset)
+    }
+    if payload_type == .ControlReply && payload.len() == 1 && payload[0] == 0x01 {
+        return .Some(.ResetAck)
+    }
+    if payload_type == .ControlReply && payload.len() == 2 && payload[0] == 0x0F {
+        if payload[1] == 0x01 { return .Some(.SequenceNumberError) }
+        if payload[1] == 0x02 { return .Some(.MessageTypeError) }
+    }
+    .None
+}
+
+/// Framing failures.
+@derive(Eq, Show)
+pub enum ViscaIpError {
+    EmptyPayload
+    PayloadTooLong(u64)
+    TruncatedHeader(u64)
+    UnknownPayloadType(u16)
+    LengthMismatch { declared: u16, actual: u64 }
+}
+
+/// One VISCA-over-IP datagram.
+@derive(Eq, Show)
+pub struct ViscaIpPacket {
+    pub payload_type: ViscaIpPayloadType,
+    pub sequence: u32,
+    pub payload: Vec<u8>,
+}
+
+priv fn validate_payload_len(len: u64) -> u16 fails { ViscaIpError } {
+    if len == 0 { fail ViscaIpError.EmptyPayload }
+    if len > VISCA_MAX_MESSAGE_LEN { fail ViscaIpError.PayloadTooLong(len) }
+    len.to_u16()
+}
+
+pub fn ViscaIpPacket.encode(packet: ViscaIpPacket) -> Vec<u8> fails { ViscaIpError } {
+    let length: u16 = validate_payload_len(packet.payload.len())?
+    let code: u16 = packet.payload_type.code()
+    let bytes: Vec<u8> = Vec.new()
+    bytes.push((code >> 8).to_u8())
+    bytes.push((code & 0xFF).to_u8())
+    bytes.push((length >> 8).to_u8())
+    bytes.push((length & 0xFF).to_u8())
+    bytes.push((packet.sequence >> 24).to_u8())
+    bytes.push(((packet.sequence >> 16) & 0xFF).to_u8())
+    bytes.push(((packet.sequence >> 8) & 0xFF).to_u8())
+    bytes.push((packet.sequence & 0xFF).to_u8())
+    for byte in packet.payload {
+        bytes.push(byte)
+    }
+    bytes
+}
+
+pub fn ViscaIpPacket.decode(bytes: [u8]) -> ViscaIpPacket fails { ViscaIpError } {
+    if bytes.len() < VISCA_IP_HEADER_LEN {
+        fail ViscaIpError.TruncatedHeader(bytes.len())
+    }
+    let code: u16 = (bytes[0].to_u16() << 8) | bytes[1].to_u16()
+    let declared: u16 = (bytes[2].to_u16() << 8) | bytes[3].to_u16()
+    let sequence: u32 = (bytes[4].to_u32() << 24)
+        | (bytes[5].to_u32() << 16)
+        | (bytes[6].to_u32() << 8)
+        | bytes[7].to_u32()
+    let payload_type = ViscaIpPayloadType.from_code(code) ?? {
+        fail ViscaIpError.UnknownPayloadType(code)
+    }
+    let actual: u64 = bytes.len() - VISCA_IP_HEADER_LEN
+    if declared.to_u64() != actual {
+        fail ViscaIpError.LengthMismatch { declared, actual }
+    }
+    let _ = validate_payload_len(actual)?
+    let payload: Vec<u8> = Vec.new()
+    let i: u64 = VISCA_IP_HEADER_LEN
+    while i < bytes.len() {
+        payload.push(bytes[i])
+        i += 1
+    }
+    ViscaIpPacket { payload_type, sequence, payload }
+}
+
+/// Controller-side sequence counter.
+@derive(Copy, Eq, Show)
+pub struct ViscaIpSequencer {
+    priv next: u32,
+}
+
+pub fn ViscaIpSequencer.new() -> ViscaIpSequencer {
+    ViscaIpSequencer { next: 0 }
+}
+
+pub fn ViscaIpSequencer.starting_at(next: u32) -> ViscaIpSequencer {
+    ViscaIpSequencer { next }
+}
+
+pub fn ViscaIpSequencer.peek(sequencer: ViscaIpSequencer) -> u32 {
+    sequencer.next
+}
+
+/// Wraps a payload in the next sequence number.
+pub fn ViscaIpSequencer.wrap(
+    mut sequencer: ViscaIpSequencer,
+    payload_type: ViscaIpPayloadType,
+    payload: Vec<u8>,
+) -> ViscaIpPacket {
+    let sequence = sequencer.next
+    if sequence == 4_294_967_295 {
+        sequencer.next = 0
+    } else {
+        sequencer.next = sequence + 1
+    }
+    ViscaIpPacket { payload_type, sequence, payload: payload.clone() }
+}
+
+/// Restarts at zero and returns the control RESET packet.
+pub fn ViscaIpSequencer.reset(mut sequencer: ViscaIpSequencer) -> ViscaIpPacket {
+    sequencer.next = 0
+    sequencer.wrap(.ControlCommand, ViscaIpControl.Reset.payload())
+}

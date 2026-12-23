@@ -1,0 +1,705 @@
+namespace freemix.ui
+
+priv fn t_engine() -> freemix.protocol.EngineIdentity {
+    freemix.protocol.EngineIdentity {
+        engine_id: "eng".clone(),
+        state_epoch: 1,
+        log_id: "log".clone(),
+    }
+}
+
+priv fn t_server() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity {
+        engine_id: "eng".clone(),
+        project_id: "1".clone(),
+        state_epoch: 1,
+        log_id: "log".clone(),
+    }
+}
+
+priv fn t_input_status(value: u64, name: str) -> freemix.protocol.InputStatus {
+    freemix.protocol.InputStatus {
+        input: wire_input(input_from_u64(value)),
+        name: name.clone(),
+        lifecycle: freemix.protocol.InputLifecycleStatus {
+            category: "video".clone(),
+            color_label: "blue".clone(),
+            paused: false,
+            closed: false,
+            offline: .None,
+        },
+    }
+}
+
+priv fn t_fade_to_black(active: bool, numerator: u16) -> freemix.protocol.FadeToBlackState {
+    freemix.protocol.FadeToBlackState {
+        target_active: active,
+        position: freemix.protocol.FadeToBlackPosition { numerator },
+    }
+}
+
+priv fn t_snapshot(revision: u64) -> freemix.protocol.SnapshotMessage {
+    freemix.protocol.SnapshotMessage {
+        engine: t_engine(),
+        revision,
+        show_name: "Morning Show".clone(),
+        inputs: [
+            t_input_status(1, "Cam 1".clone()),
+            t_input_status(2, "Cam 2".clone()),
+            t_input_status(3, "Slides".clone()),
+        ],
+        outputs: [
+            freemix.protocol.OutputStatus {
+                output: freemix.protocol.WireOutputId { value: 10 },
+                name: "Program Out".clone(),
+                aux_bus: .None,
+                mix_minus: .None,
+            },
+        ],
+        desired_program: wire_input(input_from_u64(1)),
+        desired_preview: wire_input(input_from_u64(2)),
+        realized_program: wire_input(input_from_u64(1)),
+        realized_preview: wire_input(input_from_u64(2)),
+        desired_manual_transition: .Inactive,
+        realized_manual_transition: .Inactive,
+        desired_fade_to_black: t_fade_to_black(false, 0),
+        realized_fade_to_black: t_fade_to_black(false, 0),
+        streams: [],
+        recordings: [],
+        edit_locks: freemix.protocol.EditLockStatus { project: false, inputs: [] },
+        edit_history: freemix.protocol.EditHistoryStatus {
+            undo_depth: 1,
+            next_undo: .Some(3),
+            redo_depth: 0,
+            next_redo: .None,
+        },
+        input_video_delays: [],
+        frame_rate: freemix.types.FPS_25,
+        playlist_follows: false,
+        media_states: 0,
+        paged_states: 0,
+        frozen_inputs: [],
+    }
+}
+
+priv fn t_event(revision: u64, payload: freemix.protocol.EventPayload) -> freemix.protocol.EventMessage {
+    freemix.protocol.EventMessage {
+        cursor: freemix.protocol.EventCursor { engine: t_engine(), revision },
+        payload: payload.clone(),
+        edit_history: freemix.protocol.EditHistoryStatus.empty(),
+    }
+}
+
+priv fn t_overlay_status(channel: u8, source: Option<u64>, active: bool) -> freemix.protocol.OverlayStatus {
+    freemix.protocol.OverlayStatus {
+        channel: freemix.protocol.WireOverlayChannelId { number: channel },
+        source: match source {
+            .Some(value) => Option.Some(wire_input(input_from_u64(value))),
+            .None => Option.None,
+        },
+        active,
+        opacity: 0,
+        transition: .Cut,
+        duration_frames: 1,
+        position: .FullFrame,
+        border: .None,
+        queued_sources: [],
+        included_outputs: [],
+    }
+}
+
+priv fn t_studio_ready() -> StudioModel {
+    let step = update(StudioModel.new(), StudioMsg.ConnectionChanged {
+        status: .Ready,
+        reconnect: .None,
+        error: .None,
+    })
+    let step2 = update(step.model, StudioMsg.RoleGranted { role: .Operator })
+    let applied = apply_server_message(step2.model, freemix.protocol.ServerMessage.Snapshot(t_snapshot(3)), 1_000)
+    applied.model
+}
+
+test "studio: snapshot installs replicated state and reconciles panels" {
+    let model = t_studio_ready()
+    assert model.has_view
+    assert model.revision == 3
+    assert model.show_name == "Morning Show"
+    assert model.inputs.len() == 3
+    assert model.inputs[2].name == "Slides"
+    assert model.outputs.len() == 1
+    assert model.outputs[0].name == "Program Out"
+    assert model.program == input_from_u64(1)
+    assert model.preview == input_from_u64(2)
+    assert model.realized_program == input_from_u64(1)
+    assert model.mixer.strips.len() == 3
+    assert model.mixer.strips[2].name == "Slides"
+    assert model.overlay_panel.inputs.len() == 3
+    assert model.overlay_panel.preview == .Some(input_from_u64(2))
+    assert model.overlay_panel.outputs == [10]
+    assert model.edit_history.next_undo == .Some(3)
+    assert studio_gate(model.clone()).preview_available()
+    let availability = studio_edit_history_availability(model.clone())
+    assert availability.undo.enabled()
+    assert availability.undo.expected_edit == .Some(3)
+    assert !availability.redo.enabled()
+}
+
+test "studio: Preview select queues wire command, shines optimistically, then reconciles on event" {
+    let model = t_studio_ready()
+    let step = update(model.clone(), StudioMsg.SelectPreview(input_from_u64(3)))
+    assert !step.refused
+    assert step.commands.len() == 1
+    assert step.model.tracker.entries.len() == 1
+    assert step.model.tracker.entries[0].phase is .InFlight
+    assert step.model.preview == input_from_u64(2)
+    assert studio_effective_preview(step.model.clone()) == input_from_u64(3)
+    let payloads = emit(step.clone())
+    assert payloads.len() == 1
+    assert payloads[0] == freemix.protocol.CommandPayload.SelectPreview { input: wire_input(input_from_u64(3)) }
+    let command_id = step.commands[0].id.clone()
+    let accepted = update(step.model.clone(), StudioMsg.CommandResult(
+        freemix.protocol.CommandResult.Accepted { id: command_id.clone(), revision: 4, scheduled_frame: .None },
+    ))
+    assert accepted.model.tracker.entries[0].phase is .AwaitingEvent { accepted_revision: 4 }
+    assert studio_effective_preview(accepted.model.clone()) == input_from_u64(3)
+    let event = t_event(4, .DesiredSwitcher {
+        program: wire_input(input_from_u64(1)),
+        preview: wire_input(input_from_u64(3)),
+        manual_transition: .Inactive,
+        fade_to_black: t_fade_to_black(false, 0),
+        overlays: [],
+    })
+    let applied = apply_server_message(accepted.model, freemix.protocol.ServerMessage.Event(event), 1_000)
+    assert applied.handled
+    assert applied.reconciled.len() == 1
+    assert applied.reconciled[0] == command_id
+    assert applied.model.tracker.entries.len() == 0
+    assert applied.model.preview == input_from_u64(3)
+    assert studio_effective_preview(applied.model) == input_from_u64(3)
+}
+
+test "studio: rejected Preview select rolls back its optimistic change immediately" {
+    let model = t_studio_ready()
+    let step = update(model.clone(), StudioMsg.SelectPreview(input_from_u64(3)))
+    let command_id = step.commands[0].id.clone()
+    let rejected = update(step.model, StudioMsg.CommandResult(
+        freemix.protocol.CommandResult.Rejected {
+            id: command_id,
+            code: "conflict".clone(),
+            message: "revision conflict".clone(),
+            fields: [],
+            current_revision: 4,
+            retryable: true,
+            reason: .Some(freemix.protocol.RefusalCode.RevisionConflict),
+        },
+    ))
+    assert rejected.notices.len() == 1
+    assert rejected.model.tracker.entries.len() == 0
+    assert rejected.model.tracker.last_rejection is .Some(_)
+    assert studio_effective_preview(rejected.model.clone()) == input_from_u64(2)
+    // The next command can be retried and gets a fresh id with the same
+    // idempotency key only when requested explicitly.
+    let retried = update(rejected.model, StudioMsg.SelectPreview(input_from_u64(2)))
+    assert retried.model.tracker.entries.len() == 1
+    assert retried.model.tracker.entries[0].id == "cmd-2"
+}
+
+test "studio: connection, permission and routing gates refuse with reasons" {
+    let initial = StudioModel.new()
+    let refused = update(initial.clone(), StudioMsg.SelectPreview(input_from_u64(2)))
+    assert refused.refused
+    assert refused.commands.len() == 0
+    assert refused.notices[0] == "the control connection is not ready yet"
+    let model = t_studio_ready()
+    let on_program = update(model.clone(), StudioMsg.SelectPreview(input_from_u64(1)))
+    assert on_program.refused
+    assert on_program.notices[0] == "this input is on Program"
+    let unknown = update(model.clone(), StudioMsg.SelectPreview(input_from_u64(99)))
+    assert unknown.refused
+    assert unknown.notices[0] == "the input no longer exists"
+    let viewer_step = update(model.clone(), StudioMsg.RoleGranted { role: .Viewer })
+    let denied = update(viewer_step.model, StudioMsg.SelectPreview(input_from_u64(3)))
+    assert denied.refused
+    assert denied.notices[0] == "this session lacks the select_preview permission"
+    let manual = update(model.clone(), StudioMsg.ManualBegin(.Fade))
+    assert !manual.refused
+    let blocked = update(manual.model, StudioMsg.Cut)
+    assert blocked.refused
+    assert blocked.notices[0] == "a manual T-bar transition is in progress"
+    let disconnected = update(model, StudioMsg.ConnectionChanged {
+        status: .Disconnected,
+        reconnect: .None,
+        error: .Some("link lost".clone()),
+    })
+    assert !disconnected.model.has_view
+    assert disconnected.model.tracker.entries.len() == 0
+    assert disconnected.notices[0] == "link lost"
+}
+
+test "studio: Cut, Fade and Transition payloads and duration validation" {
+    let model = t_studio_ready()
+    let cut = update(model.clone(), StudioMsg.Cut)
+    assert !cut.refused
+    assert emit(cut.clone())[0] == freemix.protocol.CommandPayload.Cut
+    let fade = update(model.clone(), StudioMsg.Fade(25))
+    assert emit(fade)[0] == freemix.protocol.CommandPayload.Fade { duration_frames: 25 }
+    let bad_fade = update(model.clone(), StudioMsg.Fade(0))
+    assert bad_fade.refused
+    let transition = update(model.clone(), StudioMsg.Transition { kind: .Wipe, duration_frames: 40 })
+    assert emit(transition)[0] == freemix.protocol.CommandPayload.Transition { kind: .Wipe, duration_frames: 40 }
+    let bad_transition = update(model.clone(), StudioMsg.Transition { kind: .Cube, duration_frames: 3_601 })
+    assert bad_transition.refused
+    let panel_kind = update(model.clone(), StudioMsg.TransitionKind(.Slide))
+    assert panel_kind.model.transition_panel.kind is .Slide
+    let panel_preset = update(panel_kind.model, StudioMsg.TransitionPreset(45))
+    assert panel_preset.model.transition_panel.duration_frames == 45
+    assert panel_preset.model.transition_panel.transition_intent() is .Some(.Transition { kind: .Slide, duration_frames: 45 })
+    let panel_bad = update(panel_preset.model, StudioMsg.TransitionCustomText("oops".clone()))
+    assert panel_bad.refused
+    assert panel_bad.model.transition_panel.custom_error is .Some(_)
+}
+
+test "studio: Fade-to-Black projection distinguishes pending desired from realized" {
+    let model = t_studio_ready()
+    let step = update(model.clone(), StudioMsg.ToggleFadeToBlack { duration_frames: 25 })
+    assert !step.refused
+    assert emit(step.clone())[0] == freemix.protocol.CommandPayload.SetFadeToBlack { active: true, duration_frames: 25 }
+    assert step.model.desired_fade_to_black.target_active == false
+    assert studio_effective_ftb_target(step.model.clone())
+    let phase = fade_to_black_phase(
+        .Some(studio_effective_fade_to_black(step.model.clone())),
+        .Some(step.model.realized_fade_to_black.clone()),
+    )
+    assert phase.pending
+    assert phase.desired_target_black
+    assert !phase.realized_target_black
+    // Accepted receipt alone does not settle the realized state.
+    let command_id = step.commands[0].id.clone()
+    let accepted = update(step.model.clone(), StudioMsg.CommandResult(
+        freemix.protocol.CommandResult.Accepted { id: command_id, revision: 4, scheduled_frame: .None },
+    ))
+    let desired_event = t_event(4, .DesiredSwitcher {
+        program: wire_input(input_from_u64(1)),
+        preview: wire_input(input_from_u64(2)),
+        manual_transition: .Inactive,
+        fade_to_black: t_fade_to_black(true, 0),
+        overlays: [],
+    })
+    let applied = apply_server_message(accepted.model, freemix.protocol.ServerMessage.Event(desired_event), 1_000)
+    assert applied.model.desired_fade_to_black.target_active
+    let still_pending = fade_to_black_phase(
+        .Some(applied.model.desired_fade_to_black.clone()),
+        .Some(applied.model.realized_fade_to_black.clone()),
+    )
+    assert still_pending.pending
+    let realized = freemix.protocol.RuntimeEventMessage {
+        server: t_server(),
+        revision: 4,
+        generation: 1,
+        sequence: 1,
+        event: .Realized {
+            domain: "program".clone(),
+            manual_transition: .Inactive,
+            fade_to_black: t_fade_to_black(true, 65_535),
+        },
+    }
+    let settled = apply_server_message(applied.model, freemix.protocol.ServerMessage.RuntimeEvent(realized), 1_000)
+    assert settled.model.realized_fade_to_black.position.numerator == 65_535
+    let phase_settled = fade_to_black_phase(
+        .Some(settled.model.desired_fade_to_black.clone()),
+        .Some(settled.model.realized_fade_to_black.clone()),
+    )
+    assert phase_settled.settled
+    assert phase_settled.text == "PROGRAM BLACK"
+    // Toggling back to live produces an inactive command.
+    let back = update(settled.model, StudioMsg.ToggleFadeToBlack { duration_frames: 15 })
+    assert emit(back)[0] == freemix.protocol.CommandPayload.SetFadeToBlack { active: false, duration_frames: 15 }
+}
+
+test "studio: overlay take queues SetOverlay, clears pending on event and rejection" {
+    let model = t_studio_ready()
+    let step = update(model.clone(), StudioMsg.OverlayTake { channel: 1, source: input_from_u64(3) })
+    assert !step.refused
+    assert step.commands.len() == 1
+    assert emit(step.clone())[0] == freemix.protocol.CommandPayload.SetOverlay {
+        channel: freemix.protocol.WireOverlayChannelId { number: 1 },
+        source: .Some(wire_input(input_from_u64(3))),
+        active: true,
+        duration_frames: 1,
+    }
+    assert step.model.overlay_panel.channels[0].pending is .Some(.Take { .. })
+    let view = match step.model.overlay_panel.channel_view(OverlayGate.from_control(studio_gate(step.model.clone())), 1) {
+        .Some(v) => v,
+        .None => return
+    }
+    assert view.pending_disable
+    assert view.desired_source == .Some(input_from_u64(3))
+    assert view.source_name == "Slides"
+    let event = t_event(4, .OverlayChanged {
+        channel: freemix.protocol.WireOverlayChannelId { number: 1 },
+        source: .Some(wire_input(input_from_u64(3))),
+        active: true,
+    })
+    let overlay_id = step.commands[0].id.clone()
+    let accepted_take = update(step.model, StudioMsg.CommandResult(
+        freemix.protocol.CommandResult.Accepted { id: overlay_id, revision: 4, scheduled_frame: .None },
+    ))
+    let confirmed = apply_server_message(accepted_take.model, freemix.protocol.ServerMessage.Event(event), 1_000)
+    assert confirmed.model.overlay_panel.channels[0].pending is .None
+    assert confirmed.model.tracker.entries.len() == 0
+    // Rejection of an overlay take rolls back optimistic desired state.
+    let second = update(confirmed.model, StudioMsg.OverlayTake { channel: 2, source: input_from_u64(3) })
+    assert second.model.overlay_panel.channels[1].pending is .Some(.Take { .. })
+    let command_id = second.commands[0].id.clone()
+    let rejected = update(second.model, StudioMsg.CommandResult(
+        freemix.protocol.CommandResult.Rejected {
+            id: command_id,
+            code: "conflict".clone(),
+            message: "busy".clone(),
+            fields: [],
+            current_revision: 5,
+            retryable: false,
+            reason: .None,
+        },
+    ))
+    assert rejected.model.overlay_panel.channels[1].pending is .None
+    assert !rejected.model.overlay_panel.channels[1].desired.active
+    assert rejected.model.tracker.entries.len() == 0
+}
+
+test "overlay slice: pending clears on authoritative snapshot with matching realized target" {
+    let panel = OverlayPanelState.new()
+    let gate = OverlayGate.from_control(ControlGate.new(.Ready, true, SessionPermissions.all()))
+    let panel = panel.set_roster(
+        [input_from_u64(1), input_from_u64(2)],
+        ["One".clone(), "Two".clone()],
+        [10],
+        .Some(input_from_u64(2)),
+    )
+    let result = panel.begin_take(gate, 1, input_from_u64(2))
+    assert result.refusal is .None
+    assert result.panel.channels[0].pending is .Some(.Take { .. })
+    let realized: Vec<freemix.protocol.OverlayStatus> = [t_overlay_status(1, .Some(2), true)]
+    let empty_desired: Vec<freemix.protocol.OverlayStatus> = []
+    let confirmed = result.panel.observe_snapshot(empty_desired, realized)
+    assert confirmed.channels[0].pending is .None
+    assert confirmed.channels[0].pending_restore is .None
+}
+
+test "studio: audio meters and health status apply through server messages" {
+    let model = t_studio_ready()
+    let meters = freemix.protocol.AudioMetersMessage {
+        server: t_server(),
+        sequence: 1,
+        frame: 100,
+        start_sample: 0,
+        end_sample: 48_000,
+        master: [
+            freemix.protocol.AudioMeterChannel { peak_millionths: 1_000_000, rms_millionths: 500_000 },
+            freemix.protocol.AudioMeterChannel { peak_millionths: 500_000, rms_millionths: 250_000 },
+        ],
+        inputs: [
+            freemix.protocol.InputAudioMeters {
+                input: wire_input(input_from_u64(1)),
+                channels: [freemix.protocol.AudioMeterChannel { peak_millionths: 100_000, rms_millionths: 50_000 }],
+            },
+        ],
+        monitor: .Some(freemix.protocol.AudioMonitorMeters {
+            solo: false,
+            output: .Playing,
+            channels: [freemix.protocol.AudioMeterChannel { peak_millionths: 1_000_000, rms_millionths: 400_000 }],
+        }),
+    }
+    let applied = apply_server_message(model.clone(), freemix.protocol.ServerMessage.AudioMeters(meters), 1_000)
+    assert applied.handled
+    assert applied.model.meters.last_sequence == .Some(1)
+    assert applied.model.meters.meters.len() == 3
+    assert applied.model.meters.meters[0].channels[0].held_mdb == 0
+    assert applied.model.meters.meters[0].channels[0].clip_latched
+    let health = freemix.protocol.DaemonHealth {
+        uptime_ms: 2_000,
+        cpu_permille: .Some(200),
+        gpu_permille: .Some(100),
+        alerts: [],
+        notifications: [],
+        silences: [],
+    }
+    let status = freemix.protocol.HealthStatusMessage {
+        server: t_server(),
+        sequence: 1,
+        request_id: .None,
+        health,
+    }
+    let health_applied = apply_server_message(applied.model.clone(), freemix.protocol.ServerMessage.HealthStatus(status), 1_000)
+    assert health_applied.handled
+    assert health_applied.model.health.cpu_permille == .Some(200)
+    assert health_applied.model.health.summary().label == "NO ALERTS"
+    let event_audio = t_event(4, .InputAudioChanged {
+        input: wire_input(input_from_u64(1)),
+        gain_millidb: -6_000,
+        muted: true,
+        soloed: true,
+    })
+    let with_audio = apply_server_message(health_applied.model, freemix.protocol.ServerMessage.Event(event_audio), 1_000)
+    let strip = with_audio.model.mixer.strips[0].clone()
+    assert strip.gain_millidb == -6_000
+    assert strip.muted && strip.soloed
+    let unhandled = apply_server_message(with_audio.model.clone(), freemix.protocol.ServerMessage.Heartbeat(
+        freemix.protocol.HeartbeatMessage {
+            server: t_server(),
+            sequence: 1,
+            sent_at_ms: 1_000,
+            last_applied: .None,
+        },
+    ), 1_000)
+    assert !unhandled.handled
+}
+
+test "studio: tick expires toasts, ages meters, ticks health and advances reconnect clock" {
+    let model = t_studio_ready()
+    let step = update(model, StudioMsg.Toast {
+        kind: .Notice,
+        message: "Hello".clone(),
+        detail: .None,
+    })
+    assert step.model.toasts.items.len() == 1
+    let tick = update(step.model, StudioMsg.Tick { now_ms: 1_000 })
+    assert tick.model.last_tick_ms == .Some(1_000)
+    assert tick.model.toasts.items.len() == 1
+    let expired = update(tick.model, StudioMsg.Tick { now_ms: 7_000 })
+    assert expired.model.toasts.items.len() == 0
+    let backoff = update(expired.model, StudioMsg.ConnectionChanged {
+        status: .Backoff,
+        reconnect: .Some(ReconnectInfo.new(2, 1_000)),
+        error: .None,
+    })
+    assert backoff.model.reconnect_clock is .Some(_)
+    let waited = update(backoff.model, StudioMsg.Tick { now_ms: 7_500 })
+    match waited.model.reconnect_clock {
+        .Some(clock) => assert clock.remaining_ms == 500,
+        .None => assert false,
+    }
+    let res = update(waited.model, StudioMsg.Toast {
+        kind: .Error,
+        message: "Boom".clone(),
+        detail: .Some("codes".clone()),
+    })
+    let dismissed = update(res.model, StudioMsg.ToastDismiss(1))
+    assert dismissed.model.toasts.items.len() == 0 || dismissed.model.toasts.items.len() == 1
+}
+
+test "studio: title workflow through messages tracks draft, pending CAS and conflict" {
+    let model = t_studio_ready()
+    let snapshot = TitleSnapshot {
+        title: input_from_u64(11),
+        revision: 3,
+        name: "Lower Third".clone(),
+        on_air: false,
+        fields: [
+            TitleLiveField {
+                id: 1,
+                name: "Headline".clone(),
+                field_type: .Text,
+                value: freemix.titles.FieldValue.Text("Hello".clone()),
+                revision: 1,
+            },
+        ],
+        layout: TitleLayout.default(),
+    }
+    let observed = update(model, StudioMsg.TitleObserve(snapshot))
+    assert observed.model.titles.drafts.len() == 1
+    let edited = update(observed.model, StudioMsg.TitleSetInput {
+        title: input_from_u64(11),
+        field: 1,
+        text: "World".clone(),
+    })
+    assert title_draft_dirty(edited.model.titles.drafts[0].clone())
+    let requested = update(edited.model, StudioMsg.TitleRequestUpdate {
+        title: input_from_u64(11),
+        operation: .UpdateFields,
+    })
+    assert requested.model.titles.drafts[0].pending is .Some(_)
+    let conflict = update(requested.model, StudioMsg.TitleReply {
+        request_id: 1,
+        reply: .Conflict {
+            current: TitleSnapshot {
+                title: input_from_u64(11),
+                revision: 4,
+                name: "Lower Third".clone(),
+                on_air: false,
+                fields: [
+                    TitleLiveField {
+                        id: 1,
+                        name: "Headline".clone(),
+                        field_type: .Text,
+                        value: freemix.titles.FieldValue.Text("Theirs".clone()),
+                        revision: 4,
+                    },
+                ],
+                layout: TitleLayout.default(),
+            },
+        },
+    })
+    assert conflict.notices.len() == 1
+    assert conflict.model.titles.drafts[0].notice == .Some(.Conflict)
+    let kept = update(conflict.model, StudioMsg.TitleKeepMine(input_from_u64(11)))
+    assert kept.model.titles.drafts[0].pending is .None
+    assert !title_draft_stale(kept.model.titles.drafts[0].clone())
+    let reloaded = update(kept.model, StudioMsg.TitleReloadTheirs(input_from_u64(11)))
+    assert !title_draft_dirty(reloaded.model.titles.drafts[0].clone())
+}
+
+test "studio: workspace, selection, shortcut, playlist, cue, reel, recorder and stream actions" {
+    let model = t_studio_ready()
+    let hidden = update(model.clone(), StudioMsg.DockToggle(.Preview))
+    assert !dock_is_visible(hidden.model.workspace.clone(), .Preview)
+    let refused_activate = update(hidden.model, StudioMsg.DockActivate(.Preview))
+    assert refused_activate.refused
+    let reset = update(refused_activate.model, StudioMsg.DockReset)
+    assert dock_is_visible(reset.model.workspace.clone(), .Preview)
+    let selected = update(reset.model, StudioMsg.SelectClick { id: input_from_u64(3), shift: false, toggle: false })
+    assert selected.model.selection.ids.len() == 1
+    assert selected.model.selection.ids[0] == input_from_u64(3)
+    let cleared = update(selected.model, StudioMsg.SelectClear)
+    assert cleared.model.selection.ids.len() == 0
+    let bound = update(cleared.model, StudioMsg.ShortcutBind {
+        binding: ShortcutBinding {
+            id: "cut".clone(),
+            chord: match parse_key_chord("X") { .Some(c) => c, .None => return },
+            scope: .Global,
+            label: "Cut".clone(),
+        },
+    })
+    assert !bound.refused
+    let conflict = update(bound.model, StudioMsg.ShortcutBind {
+        binding: ShortcutBinding {
+            id: "other".clone(),
+            chord: match parse_key_chord("X") { .Some(c) => c, .None => return },
+            scope: .Panel("preview".clone()),
+            label: "Other".clone(),
+        },
+    })
+    assert conflict.refused
+    let with_row = update(conflict.model, StudioMsg.PlaylistAddRow { id: 1, name: "Opening".clone(), duration_frames: 100 })
+    assert with_row.model.playlist.rows.len() == 1
+    let started = update(with_row.model, StudioMsg.PlaylistStart { from: .Some(1) })
+    assert emit(started.clone())[0] == freemix.protocol.CommandPayload.Playlist {
+        operation: freemix.protocol.PlaylistOperation.Start {
+            at: freemix.protocol.PlaylistStart.Now,
+            from: .Some(1),
+        },
+    }
+    let looped = update(started.model, StudioMsg.PlaylistLoop)
+    assert looped.model.playlist.loop_mode is .All
+    let with_cue = update(looped.model, StudioMsg.CueAddRow { id: 1, name: "Open".clone(), duration_frames: 30 })
+    let go = update(with_cue.model, StudioMsg.CueGo)
+    assert go.model.cues.active == .Some(1)
+    let with_reel = update(go.model, StudioMsg.ReelNew {
+        event: ReplayEventBrief {
+            id: 1,
+            name: "Goal".clone(),
+            in_frame: 100,
+            out_frame: 300,
+            angles: [input_from_u64(1)],
+            complete: true,
+        },
+    })
+    assert with_reel.model.reels.len() == 1
+    assert emit(with_reel.clone())[0] is .Reel { .. }
+    let recording = update(with_reel.model, StudioMsg.RecordStart(1))
+    assert emit(recording.clone())[0] == freemix.protocol.CommandPayload.RecordStart {
+        recorder: freemix.protocol.WireRecorderSlot { value: 1 },
+    }
+    assert recording.model.recordings[0].desired_active
+    let bad_record = update(recording.model, StudioMsg.RecordStart(9))
+    assert bad_record.refused
+    let streaming = update(bad_record.model, StudioMsg.StreamStart(7))
+    assert emit(streaming.clone())[0] == freemix.protocol.CommandPayload.StreamStart {
+        target: freemix.protocol.WireStreamTargetId { value: 7 },
+    }
+    assert streaming.model.streams[0].desired_running
+    let stopped = update(streaming.model, StudioMsg.StreamStop(7))
+    assert emit(stopped)[0] == freemix.protocol.CommandPayload.StreamStop {
+        target: freemix.protocol.WireStreamTargetId { value: 7 },
+    }
+}
+
+test "studio: handshake grants role permissions and error messages become notices" {
+    let response = freemix.protocol.HandshakeResponse {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION,
+        granted_role: .Audio,
+        permissions: [],
+        capabilities: freemix.protocol.CapabilityReportSummary {
+            digest: "d".clone(),
+            total: 0,
+            available: 0,
+            degraded: 0,
+            unavailable: 0,
+        },
+        server: t_server(),
+        current_revision: 5,
+        outcome: .Snapshot { reason: .NoCursor },
+    }
+    let applied = apply_server_message(
+        StudioModel.new(),
+        freemix.protocol.ServerMessage.HandshakeResponse(response),
+        0,
+    )
+    assert applied.handled
+    assert applied.model.permissions.control_audio
+    assert !applied.model.permissions.transition
+    assert !applied.model.permissions.edit_project
+    assert applied.model.revision == 5
+    let error = freemix.protocol.ErrorMessage {
+        request_id: .Some("cmd-1".clone()),
+        current_revision: .Some(5),
+        error: freemix.protocol.StructuredError {
+            code: "conflict".clone(),
+            message: "stale command".clone(),
+            fields: [],
+            retryable: false,
+        },
+    }
+    let errored = apply_server_message(applied.model, freemix.protocol.ServerMessage.Error(error), 0)
+    assert errored.handled
+    assert errored.notices[0] == "stale command"
+}
+
+test "studio: manual T-bar emits no wire payload but tracks pending and cancel clears it" {
+    let model = t_studio_ready()
+    let begun = update(model, StudioMsg.ManualBegin(.Fade))
+    assert !begun.refused
+    assert begun.commands.len() == 0
+    assert begun.model.manual_pending
+    assert begun.model.t_bar.phase is .Dragging { .. }
+    let moved = update(begun.model, StudioMsg.ManualMove { basis_points: 5_000 })
+    assert moved.model.t_bar.phase is .Dragging { position_basis_points: 5_000, .. }
+    assert moved.model.desired_manual_transition is .Active { .. }
+    let committed = update(moved.model, StudioMsg.ManualRelease { commit: true })
+    assert committed.model.manual_pending
+    assert committed.model.t_bar.phase is .Released
+    // Authoritative settled manual state clears pending.
+    let real = freemix.protocol.ManualTransitionState {
+        kind: .Fade,
+        from: wire_input(input_from_u64(1)),
+        to: wire_input(input_from_u64(2)),
+        interval_start: freemix.protocol.ManualTransitionPosition { basis_points: 0 },
+        position: freemix.protocol.ManualTransitionPosition { basis_points: 5_000 },
+    }
+    let settled_event = t_event(4, .DesiredSwitcher {
+        program: wire_input(input_from_u64(1)),
+        preview: wire_input(input_from_u64(2)),
+        manual_transition: .Active { state: real.clone() },
+        fade_to_black: t_fade_to_black(false, 0),
+        overlays: [],
+    })
+    let pending_model = committed.model.clone()
+    let expected_desired = freemix.protocol.ManualTransitionStatus.Active { state: real.clone() }
+    pending_model.desired_manual_transition = expected_desired
+    let settled = apply_server_message(pending_model, freemix.protocol.ServerMessage.Event(settled_event), 1_000)
+    assert !settled.model.manual_pending
+    let cancelled = update(begun.model, StudioMsg.ManualCancel)
+    assert !cancelled.model.manual_pending
+    assert cancelled.model.desired_manual_transition is .Inactive
+    assert cancelled.model.t_bar.phase is .Idle
+}

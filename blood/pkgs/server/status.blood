@@ -1,0 +1,85 @@
+namespace freemix.server
+
+/// Operational health, independent of readiness.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum HealthState {
+    Healthy,
+    Unhealthy,
+}
+
+pub fn HealthState.as_str(state: HealthState) -> str {
+    match state {
+        .Healthy => "healthy",
+        .Unhealthy => "unhealthy",
+    }
+}
+
+/// Admission readiness. Handshakes are accepted exactly while Ready; the
+/// Starting, Draining, and Unhealthy states reject handshakes with a
+/// protocol-shaped `not_ready` response.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ReadinessState {
+    Starting,
+    Ready,
+    Draining,
+    Unhealthy,
+}
+
+pub fn ReadinessState.as_str(state: ReadinessState) -> str {
+    match state {
+        .Starting => "starting",
+        .Ready => "ready",
+        .Draining => "draining",
+        .Unhealthy => "unhealthy",
+    }
+}
+
+/// Tri-state server status ported from fm-server's `ServiceStatus`.
+/// Draining and unhealthy are terminal.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ServiceStatus {
+    pub health: HealthState,
+    pub readiness: ReadinessState,
+}
+
+pub fn ServiceStatus.new() -> ServiceStatus {
+    ServiceStatus {
+        health: .Healthy,
+        readiness: .Starting,
+    }
+}
+
+pub fn ServiceStatus.mark_ready(mut status: ServiceStatus) -> () fails { StatusTransitionError } {
+    if status.readiness != .Starting {
+        fail StatusTransitionError {
+            from: status.readiness,
+            requested: .Ready,
+        }
+    }
+    status.readiness = .Ready
+}
+
+pub fn ServiceStatus.begin_draining(mut status: ServiceStatus) -> () fails { StatusTransitionError } {
+    if status.readiness != .Ready {
+        fail StatusTransitionError {
+            from: status.readiness,
+            requested: .Draining,
+        }
+    }
+    status.readiness = .Draining
+}
+
+pub fn ServiceStatus.mark_unhealthy(mut status: ServiceStatus) {
+    status.health = .Unhealthy
+    status.readiness = .Unhealthy
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct StatusTransitionError {
+    pub from: ReadinessState,
+    pub requested: ReadinessState,
+}
+
+pub fn StatusTransitionError.message(error: StatusTransitionError) -> str {
+    "cannot transition readiness from ${error.from.as_str()} to ${error.requested.as_str()}"
+}

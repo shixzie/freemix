@@ -1,0 +1,612 @@
+/// Device capabilities, adapter/device profiles, and deterministic simulated device recovery.
+/// Ported from `crates/gpu/fm-gpu/src/capability.rs` and `simulated.rs`.
+namespace freemix.gpu
+
+pub const GPU_DEFAULT_MAX_TEXTURE_DIMENSION_1D: u32 = 8_192u32
+pub const GPU_DEFAULT_MAX_TEXTURE_DIMENSION_2D: u32 = 8_192u32
+pub const GPU_DEFAULT_MAX_TEXTURE_DIMENSION_3D: u32 = 2_048u32
+pub const GPU_DEFAULT_MAX_TEXTURE_ARRAY_LAYERS: u32 = 256u32
+pub const GPU_DEFAULT_MAX_BUFFER_SIZE: u64 = 256u64 * 1024u64 * 1024u64
+pub const GPU_DEFAULT_MAX_UNIFORM_BUFFER_BINDING_SIZE: u64 = 64u64 * 1024u64
+pub const GPU_DEFAULT_MAX_STORAGE_BUFFER_BINDING_SIZE: u64 = 128u64 * 1024u64
+pub const GPU_DEFAULT_MAX_VIDEO_MEMORY_BYTES: u64 = 512u64 * 1024u64 * 1024u64
+
+/// Portable backend family. Mirrors `NativeBackend` plus the deterministic simulation backend.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GpuBackendKind {
+    Metal,
+    Vulkan,
+    D3D12,
+    Simulated,
+}
+
+/// Portable limits advertised by an adapter or enabled on a logical device.
+@derive(Copy, Eq, Show)
+pub struct GpuDeviceLimits {
+    pub max_texture_dimension_1d: u32
+    pub max_texture_dimension_2d: u32
+    pub max_texture_dimension_3d: u32
+    pub max_texture_array_layers: u32
+    pub max_buffer_size: u64
+    pub max_uniform_buffer_binding_size: u64 = 65_536u64
+    pub max_storage_buffer_binding_size: u64 = 131_072u64
+    pub max_video_memory_bytes: u64 = 536_870_912u64
+}
+
+pub fn GpuDeviceLimits.conservative() -> GpuDeviceLimits {
+    GpuDeviceLimits {
+        max_texture_dimension_1d: GPU_DEFAULT_MAX_TEXTURE_DIMENSION_1D,
+        max_texture_dimension_2d: GPU_DEFAULT_MAX_TEXTURE_DIMENSION_2D,
+        max_texture_dimension_3d: GPU_DEFAULT_MAX_TEXTURE_DIMENSION_3D,
+        max_texture_array_layers: GPU_DEFAULT_MAX_TEXTURE_ARRAY_LAYERS,
+        max_buffer_size: GPU_DEFAULT_MAX_BUFFER_SIZE,
+        max_uniform_buffer_binding_size: GPU_DEFAULT_MAX_UNIFORM_BUFFER_BINDING_SIZE,
+        max_storage_buffer_binding_size: GPU_DEFAULT_MAX_STORAGE_BUFFER_BINDING_SIZE,
+        max_video_memory_bytes: GPU_DEFAULT_MAX_VIDEO_MEMORY_BYTES,
+    }
+}
+
+pub const GPU_CONSERVATIVE_LIMITS: GpuDeviceLimits = GpuDeviceLimits {
+    max_texture_dimension_1d: GPU_DEFAULT_MAX_TEXTURE_DIMENSION_1D,
+    max_texture_dimension_2d: GPU_DEFAULT_MAX_TEXTURE_DIMENSION_2D,
+    max_texture_dimension_3d: GPU_DEFAULT_MAX_TEXTURE_DIMENSION_3D,
+    max_texture_array_layers: GPU_DEFAULT_MAX_TEXTURE_ARRAY_LAYERS,
+    max_buffer_size: GPU_DEFAULT_MAX_BUFFER_SIZE,
+    max_uniform_buffer_binding_size: GPU_DEFAULT_MAX_UNIFORM_BUFFER_BINDING_SIZE,
+    max_storage_buffer_binding_size: GPU_DEFAULT_MAX_STORAGE_BUFFER_BINDING_SIZE,
+    max_video_memory_bytes: GPU_DEFAULT_MAX_VIDEO_MEMORY_BYTES,
+}
+
+/// Whether `self` (advertised limits) can satisfy every requested limit.
+pub fn GpuDeviceLimits.supports(limits: GpuDeviceLimits, requested: GpuDeviceLimits) -> bool {
+    requested.max_texture_dimension_1d <= limits.max_texture_dimension_1d
+        && requested.max_texture_dimension_2d <= limits.max_texture_dimension_2d
+        && requested.max_texture_dimension_3d <= limits.max_texture_dimension_3d
+        && requested.max_texture_array_layers <= limits.max_texture_array_layers
+        && requested.max_buffer_size <= limits.max_buffer_size
+        && requested.max_uniform_buffer_binding_size <= limits.max_uniform_buffer_binding_size
+        && requested.max_storage_buffer_binding_size <= limits.max_storage_buffer_binding_size
+        && requested.max_video_memory_bytes <= limits.max_video_memory_bytes
+}
+
+pub fn GpuDeviceLimits.zero_dimension(limits: GpuDeviceLimits) -> bool {
+    limits.max_texture_dimension_1d == 0u32
+        || limits.max_texture_dimension_2d == 0u32
+        || limits.max_texture_dimension_3d == 0u32
+        || limits.max_texture_array_layers == 0u32
+        || limits.max_buffer_size == 0u64
+        || limits.max_uniform_buffer_binding_size == 0u64
+        || limits.max_storage_buffer_binding_size == 0u64
+        || limits.max_video_memory_bytes == 0u64
+}
+
+/// Backend-neutral optional functionality.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GpuFeature {
+    TimestampQueries,
+    ExternalResources,
+    ExternalSynchronization,
+    StorageTextures,
+}
+
+/// Residency domain for adapter resources.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum GpuMemoryDomain {
+    Cpu,
+    Shared,
+    DeviceLocal,
+    Metal,
+    Vulkan,
+    D3D12,
+    DmaBuf,
+}
+
+/// Immutable capabilities discovered for an adapter implementation.
+@derive(Eq, Show)
+pub struct GpuAdapterProfile {
+    pub id: str
+    pub name: str
+    pub backend: GpuBackendKind
+    pub limits: GpuDeviceLimits
+    pub features: Vec<GpuFeature>
+    pub texture_formats: Vec<GpuTextureFormat>
+    pub sample_counts: Vec<u32>
+    pub memory_domains: Vec<GpuMemoryDomain>
+}
+
+pub fn GpuAdapterProfile.new(
+    id: str,
+    name: str,
+    backend: GpuBackendKind,
+    limits: GpuDeviceLimits,
+    texture_formats: Vec<GpuTextureFormat>,
+    memory_domains: Vec<GpuMemoryDomain>,
+) -> GpuAdapterProfile fails { GpuProfileError } {
+    if id.len() == 0u64 || id.trim() == "" {
+        fail GpuProfileError.EmptyId
+    }
+    if name.trim() == "" {
+        fail GpuProfileError.EmptyName
+    }
+    if limits.zero_dimension() {
+        fail GpuProfileError.ZeroLimit
+    }
+    if texture_formats.is_empty() {
+        fail GpuProfileError.NoTextureFormats
+    }
+    let formats: Vec<GpuTextureFormat> = []
+    for format in texture_formats {
+        if contains_format(formats, format) {
+            fail GpuProfileError.DuplicateTextureFormat { format }
+        }
+        formats.push(format)
+    }
+    let domains: Vec<GpuMemoryDomain> = []
+    for domain in memory_domains {
+        if contains_domain(domains, domain) {
+            fail GpuProfileError.DuplicateMemoryDomain { domain }
+        }
+        domains.push(domain)
+    }
+    GpuAdapterProfile {
+        id: id.clone(),
+        name: name.clone(),
+        backend,
+        limits,
+        features: [],
+        texture_formats: formats,
+        sample_counts: [1u32, 4u32],
+        memory_domains: domains,
+    }
+}
+
+pub fn GpuAdapterProfile.with_features(
+    p: GpuAdapterProfile,
+    features: Vec<GpuFeature>,
+) -> GpuAdapterProfile fails { GpuProfileError } {
+    let accepted: Vec<GpuFeature> = []
+    for feature in features {
+        if contains_feature(accepted, feature) {
+            fail GpuProfileError.DuplicateFeature { feature }
+        }
+        accepted.push(feature)
+    }
+    GpuAdapterProfile {
+        id: p.id.clone(),
+        name: p.name.clone(),
+        backend: p.backend,
+        limits: p.limits,
+        features: accepted,
+        texture_formats: p.texture_formats.clone(),
+        sample_counts: p.sample_counts.clone(),
+        memory_domains: p.memory_domains.clone(),
+    }
+}
+
+pub fn GpuAdapterProfile.with_sample_counts(
+    p: GpuAdapterProfile,
+    sample_counts: Vec<u32>,
+) -> GpuAdapterProfile fails { GpuProfileError } {
+    if sample_counts.is_empty() {
+        fail GpuProfileError.InvalidSampleCount { count: 0u32 }
+    }
+    let accepted: Vec<u32> = []
+    for count in sample_counts {
+        if count == 0u32 || !is_power_of_two_u32(count) {
+            fail GpuProfileError.InvalidSampleCount { count }
+        }
+        if contains_u32(accepted, count) {
+            fail GpuProfileError.DuplicateSampleCount { count }
+        }
+        accepted.push(count)
+    }
+    GpuAdapterProfile {
+        id: p.id.clone(),
+        name: p.name.clone(),
+        backend: p.backend,
+        limits: p.limits,
+        features: p.features.clone(),
+        texture_formats: p.texture_formats.clone(),
+        sample_counts: accepted,
+        memory_domains: p.memory_domains.clone(),
+    }
+}
+
+pub fn GpuAdapterProfile.supports_feature(p: GpuAdapterProfile, feature: GpuFeature) -> bool {
+    contains_feature(p.features, feature)
+}
+
+pub fn GpuAdapterProfile.supports_texture_format(p: GpuAdapterProfile, format: GpuTextureFormat) -> bool {
+    contains_format(p.texture_formats, format)
+}
+
+pub fn GpuAdapterProfile.supports_sample_count(p: GpuAdapterProfile, count: u32) -> bool {
+    contains_u32(p.sample_counts, count)
+}
+
+pub fn GpuAdapterProfile.supports_memory_domain(p: GpuAdapterProfile, domain: GpuMemoryDomain) -> bool {
+    contains_domain(p.memory_domains, domain)
+}
+
+/// Capabilities and limits enabled for one logical device.
+@derive(Eq, Show)
+pub struct GpuDeviceProfile {
+    priv adapter: GpuAdapterProfile
+    priv limits: GpuDeviceLimits
+    priv features: Vec<GpuFeature>
+}
+
+pub fn GpuDeviceProfile.new(
+    adapter: GpuAdapterProfile,
+    limits: GpuDeviceLimits,
+    features: Vec<GpuFeature>,
+) -> GpuDeviceProfile fails { GpuProfileError } {
+    if !adapter.limits.supports(limits) {
+        fail GpuProfileError.UnsupportedLimits
+    }
+    let accepted: Vec<GpuFeature> = []
+    for feature in features {
+        if !contains_feature(adapter.features, feature) {
+            fail GpuProfileError.UnsupportedFeature { feature }
+        }
+        if !contains_feature(accepted, feature) {
+            accepted.push(feature)
+        }
+    }
+    GpuDeviceProfile {
+        adapter: adapter.clone(),
+        limits,
+        features: accepted,
+    }
+}
+
+pub fn GpuDeviceProfile.adapter(p: GpuDeviceProfile) -> GpuAdapterProfile {
+    p.adapter.clone()
+}
+
+pub fn GpuDeviceProfile.adapter_name(p: GpuDeviceProfile) -> str {
+    p.adapter.name.clone()
+}
+
+pub fn GpuDeviceProfile.backend(p: GpuDeviceProfile) -> GpuBackendKind {
+    p.adapter.backend
+}
+
+pub fn GpuDeviceProfile.limits(p: GpuDeviceProfile) -> GpuDeviceLimits {
+    p.limits
+}
+
+pub fn GpuDeviceProfile.features(p: GpuDeviceProfile) -> Vec<GpuFeature> {
+    p.features.clone()
+}
+
+pub fn GpuDeviceProfile.supports_feature(p: GpuDeviceProfile, feature: GpuFeature) -> bool {
+    contains_feature(p.features, feature)
+}
+
+pub fn GpuDeviceProfile.supports_memory_domain(p: GpuDeviceProfile, domain: GpuMemoryDomain) -> bool {
+    contains_domain(p.adapter.memory_domains, domain)
+}
+
+pub fn GpuDeviceProfile.supports_texture_format(p: GpuDeviceProfile, format: GpuTextureFormat) -> bool {
+    contains_format(p.adapter.texture_formats, format)
+}
+
+pub fn GpuDeviceProfile.supports_sample_count(p: GpuDeviceProfile, count: u32) -> bool {
+    contains_u32(p.adapter.sample_counts, count)
+}
+
+/// Explicit device capability refusal.
+@derive(Copy, Eq, Show)
+pub enum GpuProfileError {
+    EmptyId,
+    EmptyName,
+    ZeroLimit,
+    NoTextureFormats,
+    DuplicateTextureFormat { format: GpuTextureFormat },
+    DuplicateMemoryDomain { domain: GpuMemoryDomain },
+    DuplicateFeature { feature: GpuFeature },
+    DuplicateSampleCount { count: u32 },
+    InvalidSampleCount { count: u32 },
+    UnsupportedLimits,
+    UnsupportedFeature { feature: GpuFeature },
+}
+
+pub fn GpuProfileError.text(e: GpuProfileError) -> str {
+    match e {
+        .EmptyId => "adapter id is empty",
+        .EmptyName => "adapter name is empty",
+        .ZeroLimit => "adapter limits must be non-zero",
+        .NoTextureFormats => "adapter supports no texture formats",
+        .DuplicateTextureFormat { .. } => "adapter texture format is duplicated",
+        .DuplicateMemoryDomain { .. } => "adapter memory domain is duplicated",
+        .DuplicateFeature { .. } => "adapter feature is duplicated",
+        .DuplicateSampleCount { .. } => "adapter sample count is duplicated",
+        .InvalidSampleCount { .. } => "sample count must be a non-zero power of two",
+        .UnsupportedLimits => "device limits exceed adapter limits",
+        .UnsupportedFeature { .. } => "device feature is not supported by adapter",
+    }
+}
+
+/// Deterministic simulated backend descriptor, mirroring `SimulatedBackend::deterministic`.
+pub struct GpuSimulatedBackend {
+    priv adapter: GpuAdapterProfile
+}
+
+pub fn GpuSimulatedBackend.deterministic() -> GpuSimulatedBackend {
+    let adapter = GpuAdapterProfile {
+        id: "gpu.simulated",
+        name: "Deterministic simulated GPU",
+        backend: .Simulated,
+        limits: GPU_CONSERVATIVE_LIMITS,
+        features: [
+            .TimestampQueries,
+            .ExternalResources,
+            .ExternalSynchronization,
+            .StorageTextures,
+        ],
+        texture_formats: [
+            .R8Unorm,
+            .Rg8Unorm,
+            .Rgba8Unorm,
+            .Bgra8Unorm,
+            .Rgba16Float,
+            .Rgba32Float,
+            .Depth32Float,
+        ],
+        sample_counts: [1u32, 4u32],
+        memory_domains: [.Cpu, .Shared],
+    }
+    GpuSimulatedBackend { adapter }
+}
+
+pub fn GpuSimulatedBackend.adapter_profile(b: GpuSimulatedBackend) -> GpuAdapterProfile {
+    b.adapter.clone()
+}
+
+
+pub fn GpuSimulatedBackend.default_profile(b: GpuSimulatedBackend) -> GpuDeviceProfile {
+    GpuDeviceProfile {
+        adapter: b.adapter.clone(),
+        limits: b.adapter.limits,
+        features: b.adapter.features.clone(),
+    }
+}
+
+pub fn GpuSimulatedBackend.request_device(
+    b: GpuSimulatedBackend,
+    limits: GpuDeviceLimits,
+    features: Vec<GpuFeature>,
+) -> GpuSimulatedDevice fails { GpuProfileError } {
+    let profile = GpuDeviceProfile.new(b.adapter.clone(), limits, features)?
+    GpuSimulatedDevice {
+        profile,
+        state: .Active,
+        generation: 1u64,
+        recovery_attempted: false,
+    }
+}
+
+pub fn GpuSimulatedBackend.request_default_device(b: GpuSimulatedBackend) -> GpuSimulatedDevice fails { GpuProfileError } {
+    let limits = b.adapter.limits
+    let features = b.adapter.features.clone()
+    b.request_device(limits, features)?
+}
+
+/// Device lifecycle state from `simulated.rs`.
+@derive(Eq, Show)
+pub enum GpuDeviceState {
+    Active,
+    Lost { reason: str },
+    Recovering { reason: str },
+    Failed { reason: str },
+}
+
+pub fn GpuDeviceState.label(s: GpuDeviceState) -> str {
+    match s {
+        .Active => "active",
+        .Lost { .. } => "lost",
+        .Recovering { .. } => "recovering",
+        .Failed { .. } => "failed",
+    }
+}
+
+pub fn GpuDeviceState.is_active(s: GpuDeviceState) -> bool {
+    s is .Active
+}
+
+pub fn GpuDeviceState.reason(s: GpuDeviceState) -> Option<str> {
+    match s {
+        .Active => .None,
+        .Lost { reason } => .Some(reason.clone()),
+        .Recovering { reason } => .Some(reason.clone()),
+        .Failed { reason } => .Some(reason.clone()),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuRecoveryPolicy {
+    OneAttempt,
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuRecoveryError {
+    NotLost,
+    AttemptAlreadyUsed,
+    NotRecovering,
+    GenerationExhausted,
+}
+
+/// Stateful deterministic device-loss simulator with one recovery attempt per loss.
+pub struct GpuSimulatedDevice {
+    priv profile: GpuDeviceProfile
+    priv state: GpuDeviceState
+    priv generation: u64
+    priv recovery_attempted: bool
+}
+
+pub fn GpuSimulatedDevice.profile(d: GpuSimulatedDevice) -> GpuDeviceProfile {
+    d.profile.clone()
+}
+
+pub fn GpuSimulatedDevice.state(d: GpuSimulatedDevice) -> GpuDeviceState {
+    d.state.clone()
+}
+
+pub fn GpuSimulatedDevice.generation(d: GpuSimulatedDevice) -> u64 {
+    d.generation
+}
+
+pub fn GpuSimulatedDevice.recovery_attempted(d: GpuSimulatedDevice) -> bool {
+    d.recovery_attempted
+}
+
+pub fn GpuSimulatedDevice.recovery_policy(d: GpuSimulatedDevice) -> GpuRecoveryPolicy {
+    GpuRecoveryPolicy.OneAttempt
+}
+
+pub fn GpuSimulatedDevice.mark_lost(mut d: GpuSimulatedDevice, reason: str) -> () fails { GpuError } {
+    if !d.state.is_active() {
+        fail GpuError.NotActive
+    }
+    d.state = .Lost { reason: reason.clone() }
+    d.recovery_attempted = false
+    ()
+}
+
+pub fn GpuSimulatedDevice.begin_recovery(mut d: GpuSimulatedDevice) -> () fails { GpuRecoveryError } {
+    if d.recovery_attempted {
+        fail GpuRecoveryError.AttemptAlreadyUsed
+    }
+    match d.state {
+        .Lost { reason } => {
+            d.recovery_attempted = true
+            d.state = .Recovering { reason: reason.clone() }
+            ()
+        },
+        _ => fail GpuRecoveryError.NotLost,
+    }
+}
+
+pub fn GpuSimulatedDevice.finish_recovery(mut d: GpuSimulatedDevice, succeeds: bool) -> () fails { GpuRecoveryError } {
+    let reason = match d.state {
+        .Recovering { reason } => reason.clone(),
+        _ => fail GpuRecoveryError.NotRecovering,
+    }
+    if succeeds {
+        if d.generation == std.u64.MAX {
+            fail GpuRecoveryError.GenerationExhausted
+        }
+        d.generation = d.generation + 1u64
+        d.state = .Active
+    } else {
+        d.state = .Failed { reason: reason.clone() }
+    }
+    ()
+}
+
+pub fn GpuSimulatedDevice.check_generation(d: GpuSimulatedDevice, generation: u64) -> () fails { GpuError } {
+    match d.state {
+        .Active => {
+            if generation != d.generation {
+                fail GpuError.StaleDeviceGeneration { expected: d.generation, actual: generation }
+            }
+            ()
+        },
+        .Lost { reason } => fail GpuError.DeviceLost { reason: reason.clone() },
+        .Recovering { reason } => fail GpuError.DeviceLost { reason: reason.clone() },
+        .Failed { reason } => fail GpuError.DeviceLost { reason: reason.clone() },
+    }
+}
+
+pub fn GpuSimulatedDevice.require_active(d: GpuSimulatedDevice) -> () fails { GpuError } {
+    match d.state {
+        .Active => (),
+        .Lost { reason } => fail GpuError.DeviceLost { reason: reason.clone() },
+        .Recovering { reason } => fail GpuError.DeviceLost { reason: reason.clone() },
+        .Failed { reason } => fail GpuError.DeviceLost { reason: reason.clone() },
+    }
+}
+
+priv fn is_power_of_two_u32(value: u32) -> bool {
+    value != 0u32 && (value & (value - 1u32)) == 0u32
+}
+
+priv fn contains_format(items: Vec<GpuTextureFormat>, needle: GpuTextureFormat) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_domain(items: Vec<GpuMemoryDomain>, needle: GpuMemoryDomain) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_feature(items: Vec<GpuFeature>, needle: GpuFeature) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_u32(items: Vec<u32>, needle: u32) -> bool {
+    for item in items {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn GpuAdapterProfile.supports_format(p: GpuAdapterProfile, format: GpuTextureFormat) -> bool {
+    contains_format(p.texture_formats, format)
+}
+
+pub fn GpuAdapterProfile.validate_format(p: GpuAdapterProfile, format: GpuTextureFormat) -> () fails { GpuError } {
+    if !contains_format(p.texture_formats, format) {
+        fail GpuError.UnsupportedTextureFormat { format }
+    }
+    ()
+}
+
+pub fn GpuDeviceProfile.supports_format(p: GpuDeviceProfile, format: GpuTextureFormat) -> bool {
+    contains_format(p.adapter.texture_formats, format)
+}
+
+pub fn GpuDeviceProfile.validate_format(p: GpuDeviceProfile, format: GpuTextureFormat) -> () fails { GpuError } {
+    if !contains_format(p.adapter.texture_formats, format) {
+        fail GpuError.UnsupportedTextureFormat { format }
+    }
+    ()
+}
+
+pub fn GpuDeviceProfile.validate_feature(p: GpuDeviceProfile, feature: GpuFeature) -> () fails { GpuError } {
+    if !contains_feature(p.features, feature) {
+        fail GpuError.UnsupportedFeature { feature }
+    }
+    ()
+}
+
+pub fn GpuDeviceProfile.validate_memory_domain(p: GpuDeviceProfile, domain: GpuMemoryDomain) -> () fails { GpuError } {
+    if !contains_domain(p.adapter.memory_domains, domain) {
+        fail GpuError.UnsupportedMemoryDomain { domain }
+    }
+    ()
+}
+
+pub fn GpuDeviceProfile.validate_sample_count(p: GpuDeviceProfile, count: u32) -> () fails { GpuError } {
+    if !contains_u32(p.adapter.sample_counts, count) {
+        fail GpuError.InvalidDescriptor { error: GpuDescriptorError.InvalidSampleCount { count } }
+    }
+    ()
+}

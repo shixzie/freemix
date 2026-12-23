@@ -1,0 +1,158 @@
+namespace freemix.plugin_api
+
+/// A stable plugin identifier.
+@derive(Eq, Show)
+pub struct PluginId { pub text: str }
+
+pub fn PluginId.new(value: str) -> PluginId { PluginId { text: value.clone() } }
+pub fn PluginId.as_str(id: PluginId) -> view str { id.text }
+
+/// A capability identifier requested by a plugin manifest.
+@derive(Eq, Show)
+pub struct CapabilityId { pub text: str }
+
+pub fn CapabilityId.new(value: str) -> CapabilityId { CapabilityId { text: value.clone() } }
+pub fn CapabilityId.as_str(id: CapabilityId) -> view str { id.text }
+
+/// Plugin API version: the host requires an exact major/minor match.
+@derive(Copy, Eq, Show)
+pub struct ApiVersion {
+    pub major: u16,
+    pub minor: u16,
+}
+
+pub fn ApiVersion.new(major: u16, minor: u16) -> ApiVersion {
+    ApiVersion { major, minor }
+}
+
+/// Plugin state schema version.
+@derive(Copy, Eq, Show)
+pub struct StateVersion { pub raw: u32 }
+
+/// Durable engine state epoch carried by the host authority.
+@derive(Copy, Eq, Show)
+pub struct StateEpoch { pub raw: u64 }
+
+pub fn StateEpoch.new(value: u64) -> StateEpoch { StateEpoch { raw: value } }
+pub fn StateEpoch.get(epoch: StateEpoch) -> u64 { epoch.raw }
+
+pub fn StateVersion.new(value: u32) -> StateVersion { StateVersion { raw: value } }
+pub fn StateVersion.get(version: StateVersion) -> u32 { version.raw }
+
+/// A plugin manifest as discovered by a host catalog.
+@derive(Eq, Show)
+pub struct PluginManifest {
+    pub id: PluginId,
+    pub api_version: ApiVersion,
+    pub state_version: StateVersion,
+    pub requested_capabilities: Vec<CapabilityId>,
+}
+
+pub fn PluginManifest.new(
+    id: PluginId,
+    api_version: ApiVersion,
+    state_version: StateVersion,
+) -> PluginManifest {
+    PluginManifest {
+        id: id.clone(),
+        api_version,
+        state_version,
+        requested_capabilities: Vec.new(),
+    }
+}
+
+pub fn PluginManifest.requesting(
+    manifest: PluginManifest,
+    capability: CapabilityId,
+) -> PluginManifest {
+    let out = manifest.clone()
+    out.requested_capabilities.push(capability.clone())
+    out
+}
+
+/// Engine-side lifecycle state of one plugin.
+@derive(Copy, Eq, Show)
+pub enum PluginState {
+    Discovered
+    Validated
+    Loaded
+    Started
+    Stopped
+    Quarantined
+}
+
+/// Effective capability decision for one plugin request.
+@derive(Copy, Eq, Show)
+pub enum CapabilityDecision { Granted, Denied }
+
+/// Why a plugin was quarantined.
+@derive(Eq, Show)
+pub enum QuarantineReason {
+    Policy(str)
+    DeadlineMissed { deadline_millis: u64 }
+    Crashed
+}
+
+/// A bounded opaque plugin-state snapshot.
+@derive(Eq, Show)
+pub struct StateSnapshot {
+    pub plugin_id: PluginId,
+    pub version: StateVersion,
+    pub data: Vec<u8>,
+}
+
+pub fn StateSnapshot.new(
+    plugin_id: PluginId,
+    version: StateVersion,
+    data: Vec<u8>,
+    limits: ProtocolLimits,
+) -> StateSnapshot fails { ExchangeError } {
+    limits.validate()?
+    ProtocolLimits.validate_identifier(limits, "plugin_id", plugin_id.text)?
+    ProtocolLimits.validate_payload("snapshot", data.len(), limits.max_snapshot_bytes)?
+    StateSnapshot { plugin_id: plugin_id.clone(), version, data: data.clone() }
+}
+
+pub fn StateSnapshot.plugin_id(snapshot: StateSnapshot) -> PluginId {
+    snapshot.plugin_id.clone()
+}
+
+pub fn StateSnapshot.version(snapshot: StateSnapshot) -> StateVersion { snapshot.version }
+
+pub fn StateSnapshot.data_len(snapshot: StateSnapshot) -> u64 { snapshot.data.len() }
+
+/// A bounded crash report.
+@derive(Eq, Show)
+pub struct CrashReport {
+    pub plugin_id: PluginId,
+    pub occurred_at_millis: u64,
+    pub summary: str,
+    pub details: Vec<u8>,
+}
+
+pub fn CrashReport.new(
+    plugin_id: PluginId,
+    occurred_at_millis: u64,
+    summary: str,
+    details: Vec<u8>,
+    limits: ProtocolLimits,
+) -> CrashReport fails { ExchangeError } {
+    limits.validate()?
+    ProtocolLimits.validate_identifier(limits, "plugin_id", plugin_id.text)?
+    ProtocolLimits.validate_identifier(limits, "crash summary", summary)?
+    ProtocolLimits.validate_payload("crash report", details.len(), limits.max_crash_report_bytes)?
+    CrashReport {
+        plugin_id: plugin_id.clone(),
+        occurred_at_millis,
+        summary: summary.clone(),
+        details: details.clone(),
+    }
+}
+
+pub fn CrashReport.plugin_id(report: CrashReport) -> PluginId {
+    report.plugin_id.clone()
+}
+
+pub fn CrashReport.occurred_at_millis(report: CrashReport) -> u64 { report.occurred_at_millis }
+pub fn CrashReport.summary(report: CrashReport) -> view str { report.summary }
+pub fn CrashReport.details_len(report: CrashReport) -> u64 { report.details.len() }

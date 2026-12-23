@@ -1,0 +1,564 @@
+namespace freemix.telestrator
+
+// Deterministic integer-buffer rasterizer for telestrator overlays.
+// All geometry is quantized once to integer pixel coordinates and every
+// brush stamp / blend is pure integer arithmetic so output is bit-for-bit
+// reproducible and bounds-checked.
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RenderError {
+    EmptyDimensions
+    DimensionsTooLarge
+}
+
+/// A tightly packed, non-premultiplied RGBA8 image.
+@derive(Eq)
+pub struct RenderLayer {
+    priv width: u64
+    priv height: u64
+    priv pixels: Vec<u8>
+}
+
+pub fn RenderLayer.blank(width: u64, height: u64) -> RenderLayer fails { RenderError } {
+    if width == 0 || height == 0 {
+        fail RenderError.EmptyDimensions
+    }
+    if width > MAX_RENDER_DIMENSION || height > MAX_RENDER_DIMENSION {
+        fail RenderError.DimensionsTooLarge
+    }
+    let pixels = width * height
+    let len = pixels * 4
+    RenderLayer { width, height, pixels: Vec.filled(len, 0u8) }
+}
+
+pub fn RenderLayer.width(layer: RenderLayer) -> u64 { layer.width }
+pub fn RenderLayer.height(layer: RenderLayer) -> u64 { layer.height }
+pub fn RenderLayer.pixels(layer: RenderLayer) -> [u8] { layer.pixels.view_of() }
+
+pub fn RenderLayer.pixel(layer: RenderLayer, x: u64, y: u64) -> Option<[u8; 4]> {
+    if x >= layer.width || y >= layer.height {
+        return .None
+    }
+    let offset = (y * layer.width + x) * 4
+    .Some([
+        layer.pixels[offset],
+        layer.pixels[offset + 1],
+        layer.pixels[offset + 2],
+        layer.pixels[offset + 3],
+    ])
+}
+
+/// Returns the layer as premultiplied RGBA8 (`c * a / 255`, rounded to nearest).
+pub fn RenderLayer.to_premultiplied_rgba(layer: RenderLayer) -> Vec<u8> {
+    let out = layer.pixels.clone()
+    let n = out.len() / 4
+    let i: u64 = 0
+    while i < n {
+        let base = i * 4
+        let alpha = out[base + 3].to_u64()
+        out[base] = divide_255(out[base].to_u64() * alpha).to_u8()
+        out[base + 1] = divide_255(out[base + 1].to_u64() * alpha).to_u8()
+        out[base + 2] = divide_255(out[base + 2].to_u64() * alpha).to_u8()
+        i += 1
+    }
+    out
+}
+
+priv const MIN_BRUSH_FIXED: i64 = 710
+
+priv fn divide_255(value: u64) -> u64 {
+    (value + 127) / 255
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+priv fn ceil_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r > 0 { q + 1 } else { q }
+}
+
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn clamp_pixel(v: i64, extent: u64) -> u64 {
+    let hi = extent.to_i64() - 1
+    clamp_i64(v, 0, hi).to_u64()
+}
+
+/// Normalized coordinate in `0..=1` to nearest pixel index `0..=extent-1`.
+pub fn norm_to_pixel(v: f32, extent: u64) -> u64 {
+    if extent <= 1 {
+        return 0
+    }
+    let max_px = extent.to_f32() - 1.0
+    let scaled = v * max_px + 0.5
+    let clamped = if scaled < 0.0 { 0.0 } else if scaled > max_px { max_px } else { scaled }
+    clamp_pixel(clamped.to_i64(), extent)
+}
+
+/// Normalized stroke width to a fixed-point (1/1000 px) brush radius.
+pub fn brush_radius_fixed(style: StrokeStyle, width: u64, height: u64) -> i64 {
+    let short = if width < height { width } else { height }
+    let r = (style.width * short.to_f32() * 500.0).to_i64()
+    if r < MIN_BRUSH_FIXED { MIN_BRUSH_FIXED } else { r }
+}
+
+pub enum Blend {
+    Over
+    Erase
+}
+
+/// Effective straight-alpha byte for one shape sample.
+pub fn effective_alpha(color_alpha: u8, opacity: f32) -> u64 {
+    let scaled = opacity * 1000.0
+    let permille = if scaled <= 0.0 {
+        0
+    } else if scaled >= 1000.0 {
+        1000
+    } else {
+        scaled.to_i64()
+    }
+    (color_alpha.to_u64() * permille.to_u64() + 500) / 1000
+}
+
+priv fn RenderLayer.blend_alpha(mut layer: RenderLayer, x: u64, y: u64, color: Color, alpha: u64, blend: Blend) -> () {
+    if alpha == 0 || x >= layer.width || y >= layer.height {
+        return
+    }
+    let source_alpha = if alpha > 255 { 255 } else { alpha }
+    let offset = (y * layer.width + x) * 4
+    let destination_alpha = layer.pixels[offset + 3].to_u64()
+    let inverse = 255 - source_alpha
+    if blend is .Erase {
+        let output_alpha = divide_255(destination_alpha * inverse)
+        if output_alpha == 0 {
+            layer.pixels[offset] = 0
+            layer.pixels[offset + 1] = 0
+            layer.pixels[offset + 2] = 0
+            layer.pixels[offset + 3] = 0
+        } else {
+            layer.pixels[offset + 3] = output_alpha.to_u8()
+        }
+        return
+    }
+    let output_alpha = source_alpha + divide_255(destination_alpha * inverse)
+    let channels = [color.red, color.green, color.blue]
+    let c: u64 = 0
+    while c < 3 {
+        let source = channels[c].to_u64()
+        let dest = layer.pixels[offset + c].to_u64()
+        let premult = source * source_alpha + divide_255(dest * destination_alpha * inverse)
+        let raw = (premult + output_alpha / 2) / output_alpha
+        let value = if raw > 255 { 255 } else { raw }
+        layer.pixels[offset + c] = value.to_u8()
+        c += 1
+    }
+    let out_a = if output_alpha > 255 { 255 } else { output_alpha }
+    layer.pixels[offset + 3] = out_a.to_u8()
+}
+
+/// Stamps a filled circle brush with fixed-point center and radius.
+pub fn RenderLayer.stamp_disc(
+    mut layer: RenderLayer,
+    cx: i64,
+    cy: i64,
+    radius: i64,
+    color: Color,
+    alpha: u64,
+    blend: Blend,
+) -> () {
+    if radius <= 0 || alpha == 0 {
+        return
+    }
+    let min_x = clamp_i64(floor_div(cx - radius, 1000), 0, layer.width.to_i64() - 1).to_u64()
+    let max_x = clamp_i64(ceil_div(cx + radius, 1000), 0, layer.width.to_i64() - 1).to_u64()
+    let min_y = clamp_i64(floor_div(cy - radius, 1000), 0, layer.height.to_i64() - 1).to_u64()
+    let max_y = clamp_i64(ceil_div(cy + radius, 1000), 0, layer.height.to_i64() - 1).to_u64()
+    let r2 = radius * radius
+    let y = min_y
+    while y <= max_y {
+        let dy = y.to_i64() * 1000 - cy
+        let dy2 = dy * dy
+        if dy2 <= r2 {
+            let x = min_x
+            while x <= max_x {
+                let dx = x.to_i64() * 1000 - cx
+                if dx * dx + dy2 <= r2 {
+                    layer.blend_alpha(x, y, color, alpha, blend)
+                }
+                x += 1
+            }
+        }
+        y += 1
+    }
+}
+
+/// Stamps a disc brush along a Bresenham line between pixel centers.
+pub fn RenderLayer.draw_brush_line(
+    mut layer: RenderLayer,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    radius: i64,
+    color: Color,
+    alpha: u64,
+    blend: Blend,
+) -> () {
+    let dx = (x1 - x0).abs()
+    let sx: i64 = if x0 < x1 { 1 } else { -1 }
+    let dy = -(y1 - y0).abs()
+    let sy: i64 = if y0 < y1 { 1 } else { -1 }
+    let err = dx + dy
+    let x = x0
+    let y = y0
+    layer.stamp_disc(x * 1000, y * 1000, radius, color, alpha, blend)
+    while x != x1 || y != y1 {
+        let e2 = 2 * err
+        if e2 >= dy {
+            err += dy
+            x += sx
+        }
+        if e2 <= dx {
+            err += dx
+            y += sy
+        }
+        layer.stamp_disc(x * 1000, y * 1000, radius, color, alpha, blend)
+    }
+}
+
+pub fn RenderLayer.paint_line(
+    mut layer: RenderLayer,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    radius: i64,
+    color: Color,
+    alpha: u64,
+    blend: Blend,
+) -> () {
+    layer.draw_brush_line(x0, y0, x1, y1, radius, color, alpha, blend)
+}
+
+/// Fills an inclusive pixel rectangle with a solid color.
+pub fn RenderLayer.paint_rectangle_filled(
+    mut layer: RenderLayer,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    color: Color,
+    alpha: u64,
+    blend: Blend,
+) -> () {
+    let min_x = clamp_i64(if x0 < x1 { x0 } else { x1 }, 0, layer.width.to_i64() - 1).to_u64()
+    let max_x = clamp_i64(if x0 < x1 { x1 } else { x0 }, 0, layer.width.to_i64() - 1).to_u64()
+    let min_y = clamp_i64(if y0 < y1 { y0 } else { y1 }, 0, layer.height.to_i64() - 1).to_u64()
+    let max_y = clamp_i64(if y0 < y1 { y1 } else { y0 }, 0, layer.height.to_i64() - 1).to_u64()
+    let y = min_y
+    while y <= max_y {
+        let x = min_x
+        while x <= max_x {
+            layer.blend_alpha(x, y, color, alpha, blend)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Draws the four edges of an axis-aligned rectangle with the circle brush.
+pub fn RenderLayer.paint_rectangle_outline(
+    mut layer: RenderLayer,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    radius: i64,
+    color: Color,
+    alpha: u64,
+    blend: Blend,
+) -> () {
+    layer.draw_brush_line(x0, y0, x1, y0, radius, color, alpha, blend)
+    layer.draw_brush_line(x1, y0, x1, y1, radius, color, alpha, blend)
+    layer.draw_brush_line(x1, y1, x0, y1, radius, color, alpha, blend)
+    layer.draw_brush_line(x0, y1, x0, y0, radius, color, alpha, blend)
+}
+
+/// Fills an ellipse bounded by `(x0, y0)..(x1, y1)` with the integer ellipse
+/// equation `dx^2 * ry^2 + dy^2 * rx^2 <= rx^2 * ry^2`.
+pub fn RenderLayer.paint_ellipse_filled(
+    mut layer: RenderLayer,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    color: Color,
+    alpha: u64,
+    blend: Blend,
+) -> () {
+    let rx = (x1 - x0).abs() / 2
+    let ry = (y1 - y0).abs() / 2
+    let cx = (x0 + x1) / 2
+    let cy = (y0 + y1) / 2
+    if rx == 0 || ry == 0 {
+        layer.draw_brush_line(x0, y0, x1, y1, MIN_BRUSH_FIXED, color, alpha, blend)
+        return
+    }
+    let rx2 = rx * rx
+    let ry2 = ry * ry
+    let limit = rx2 * ry2
+    let min_x = clamp_i64(cx - rx, 0, layer.width.to_i64() - 1).to_u64()
+    let max_x = clamp_i64(cx + rx, 0, layer.width.to_i64() - 1).to_u64()
+    let min_y = clamp_i64(cy - ry, 0, layer.height.to_i64() - 1).to_u64()
+    let max_y = clamp_i64(cy + ry, 0, layer.height.to_i64() - 1).to_u64()
+    let y = min_y
+    while y <= max_y {
+        let dy = y.to_i64() - cy
+        let dy_term = dy * dy * rx2
+        let x = min_x
+        while x <= max_x {
+            let dx = x.to_i64() - cx
+            if dx * dx * ry2 + dy_term <= limit {
+                layer.blend_alpha(x, y, color, alpha, blend)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Draws an ellipse outline by evaluating both the top/bottom and left/right
+/// boundary curves and stamping the circle brush at every symmetric boundary
+/// point.
+pub fn RenderLayer.paint_ellipse_outline(
+    mut layer: RenderLayer,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    radius: i64,
+    color: Color,
+    alpha: u64,
+    blend: Blend,
+) -> () {
+    let rx = (x1 - x0).abs() / 2
+    let ry = (y1 - y0).abs() / 2
+    let cx = (x0 + x1) / 2
+    let cy = (y0 + y1) / 2
+    if rx == 0 || ry == 0 {
+        layer.draw_brush_line(x0, y0, x1, y1, radius, color, alpha, blend)
+        return
+    }
+    let rxf = rx.to_f64()
+    let ryf = ry.to_f64()
+    let i: i64 = 0
+    while i <= rx {
+        let t = i.to_f64() / rxf
+        let inner = 1.0 - t * t
+        let yoff = (ryf * std.f64.sqrt(if inner < 0.0 { 0.0 } else { inner }) + 0.5).to_i64()
+        stamp_ellipse_sym(mut layer, cx, cy, i, yoff, radius, color, alpha, blend)
+        i += 1
+    }
+    let j: i64 = 0
+    while j <= ry {
+        let t = j.to_f64() / ryf
+        let inner = 1.0 - t * t
+        let xoff = (rxf * std.f64.sqrt(if inner < 0.0 { 0.0 } else { inner }) + 0.5).to_i64()
+        stamp_ellipse_sym(mut layer, cx, cy, xoff, j, radius, color, alpha, blend)
+        j += 1
+    }
+}
+
+priv fn stamp_ellipse_sym(
+    mut layer: RenderLayer,
+    cx: i64,
+    cy: i64,
+    x: i64,
+    y: i64,
+    radius: i64,
+    color: Color,
+    alpha: u64,
+    blend: Blend,
+) -> () {
+    layer.stamp_disc((cx + x) * 1000, (cy + y) * 1000, radius, color, alpha, blend)
+    layer.stamp_disc((cx - x) * 1000, (cy + y) * 1000, radius, color, alpha, blend)
+    layer.stamp_disc((cx + x) * 1000, (cy - y) * 1000, radius, color, alpha, blend)
+    layer.stamp_disc((cx - x) * 1000, (cy - y) * 1000, radius, color, alpha, blend)
+    if x != 0 && y != 0 {
+        layer.stamp_disc((cx + y) * 1000, (cy + x) * 1000, radius, color, alpha, blend)
+        layer.stamp_disc((cx - y) * 1000, (cy + x) * 1000, radius, color, alpha, blend)
+        layer.stamp_disc((cx + y) * 1000, (cy - x) * 1000, radius, color, alpha, blend)
+        layer.stamp_disc((cx - y) * 1000, (cy - x) * 1000, radius, color, alpha, blend)
+    }
+}
+
+pub fn RenderLayer.paint_image(
+    mut layer: RenderLayer,
+    image: ImageStamp,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    opacity: f32,
+) -> () {
+    let min_x = clamp_i64(if x0 < x1 { x0 } else { x1 }, 0, layer.width.to_i64() - 1).to_u64()
+    let max_x = clamp_i64(if x0 < x1 { x1 } else { x0 }, 0, layer.width.to_i64() - 1).to_u64()
+    let min_y = clamp_i64(if y0 < y1 { y0 } else { y1 }, 0, layer.height.to_i64() - 1).to_u64()
+    let max_y = clamp_i64(if y0 < y1 { y1 } else { y0 }, 0, layer.height.to_i64() - 1).to_u64()
+    let span_x = max_x - min_x + 1
+    let span_y = max_y - min_y + 1
+    let y = min_y
+    while y <= max_y {
+        let source_y = min_u64(((y - min_y) * image.height) / span_y, image.height - 1)
+        let x = min_x
+        while x <= max_x {
+            let source_x = min_u64(((x - min_x) * image.width) / span_x, image.width - 1)
+            let offset = (source_y * image.width + source_x) * 4
+            let alpha = effective_alpha(image.pixels[offset + 3], opacity)
+            let color = Color.rgba(
+                image.pixels[offset],
+                image.pixels[offset + 1],
+                image.pixels[offset + 2],
+                255,
+            )
+            layer.blend_alpha(x, y, color, alpha, .Over)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+pub fn RenderLayer.paint_text(
+    mut layer: RenderLayer,
+    text: TextStamp,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    style: StrokeStyle,
+) -> () {
+    let min_x = clamp_i64(if x0 < x1 { x0 } else { x1 }, 0, layer.width.to_i64() - 1).to_u64()
+    let max_x = clamp_i64(if x0 < x1 { x1 } else { x0 }, 0, layer.width.to_i64() - 1).to_u64()
+    let min_y = clamp_i64(if y0 < y1 { y0 } else { y1 }, 0, layer.height.to_i64() - 1).to_u64()
+    let max_y = clamp_i64(if y0 < y1 { y1 } else { y0 }, 0, layer.height.to_i64() - 1).to_u64()
+    let span_x = max_x - min_x + 1
+    let span_y = max_y - min_y + 1
+    let y = min_y
+    while y <= max_y {
+        let source_y = min_u64(((y - min_y) * text.height) / span_y, text.height - 1)
+        let x = min_x
+        while x <= max_x {
+            let source_x = min_u64(((x - min_x) * text.width) / span_x, text.width - 1)
+            let mask = text.coverage[source_y * text.width + source_x]
+            if mask != 0 {
+                let alpha = effective_alpha(mask, style.opacity)
+                layer.blend_alpha(x, y, style.color, alpha, .Over)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Renders one stroke into `layer` in insertion order.
+pub fn render_stroke(mut layer: RenderLayer, stroke: Stroke) -> () {
+    let w = layer.width
+    let h = layer.height
+    let kind = Stroke.kind(stroke)
+    let style = Stroke.style(stroke)
+    let blend: Blend = if kind is .Eraser { .Erase } else { .Over }
+    let radius = brush_radius_fixed(style, w, h)
+    let alpha = effective_alpha(style.color.alpha, style.opacity)
+    let color = style.color
+    let points = Stroke.points(stroke)
+    if points.len() == 0 {
+        return
+    }
+    let first = points[0]
+    let last = points[points.len() - 1]
+    let fx = norm_to_pixel(first.x, w).to_i64()
+    let fy = norm_to_pixel(first.y, h).to_i64()
+    let lx = norm_to_pixel(last.x, w).to_i64()
+    let ly = norm_to_pixel(last.y, h).to_i64()
+    match kind {
+        .Freehand | .Eraser => {
+            if points.len() == 1 {
+                layer.stamp_disc(fx * 1000, fy * 1000, radius, color, alpha, blend)
+            } else {
+                let i: u64 = 0
+                while i + 1 < points.len() {
+                    let a = points[i]
+                    let b = points[i + 1]
+                    let ax = norm_to_pixel(a.x, w).to_i64()
+                    let ay = norm_to_pixel(a.y, h).to_i64()
+                    let bx = norm_to_pixel(b.x, w).to_i64()
+                    let by = norm_to_pixel(b.y, h).to_i64()
+                    layer.draw_brush_line(ax, ay, bx, by, radius, color, alpha, blend)
+                    i += 1
+                }
+            }
+        }
+        .Line => {
+            layer.draw_brush_line(fx, fy, lx, ly, radius, color, alpha, blend)
+        }
+        .Arrow => {
+            layer.draw_brush_line(fx, fy, lx, ly, radius, color, alpha, blend)
+            let dx = (lx - fx).to_f64()
+            let dy = (ly - fy).to_f64()
+            let length = std.f64.sqrt(dx * dx + dy * dy)
+            if length > 0.000_001 {
+                let brush_px = radius.to_f64() / 1000.0
+                let head = std.f64.min(length * 0.25, std.f64.max(brush_px * 8.0, 3.0))
+                let ux = dx / length
+                let uy = dy / length
+                let base_x = lx.to_f64() - ux * head
+                let base_y = ly.to_f64() - uy * head
+                let wing = head * 0.55
+                let w1x = (base_x - uy * wing).to_i64()
+                let w1y = (base_y + ux * wing).to_i64()
+                let w2x = (base_x + uy * wing).to_i64()
+                let w2y = (base_y - ux * wing).to_i64()
+                layer.draw_brush_line(lx, ly, w1x, w1y, radius, color, alpha, blend)
+                layer.draw_brush_line(lx, ly, w2x, w2y, radius, color, alpha, blend)
+            }
+        }
+        .Rectangle => {
+            layer.paint_rectangle_outline(fx, fy, lx, ly, radius, color, alpha, blend)
+        }
+        .Ellipse => {
+            layer.paint_ellipse_outline(fx, fy, lx, ly, radius, color, alpha, blend)
+        }
+        .Image => {
+            match stroke.image.clone() {
+                .Some(image) => layer.paint_image(image, fx, fy, lx, ly, style.opacity),
+                .None => ()
+            }
+        }
+        .Text => {
+            match stroke.text.clone() {
+                .Some(text) => layer.paint_text(text, fx, fy, lx, ly, style),
+                .None => ()
+            }
+        }
+    }
+}
+
+/// Renders every stroke in insertion order into a transparent RGBA8 layer.
+pub fn render_strokes(strokes: [Stroke], width: u64, height: u64) -> RenderLayer fails { RenderError } {
+    let layer = RenderLayer.blank(width, height)?
+    for stroke in strokes {
+        render_stroke(mut layer, stroke)
+    }
+    layer
+}

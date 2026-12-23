@@ -1,0 +1,370 @@
+namespace freemix.presentations
+
+// Presentation package metadata read without an office suite.
+//
+// Ported from `crates/features/fm-presentations/src/office.rs`: `.pptx`
+// slide order through `ppt/presentation.xml` and its relationships,
+// hidden-slide skipping, notes body placeholders, `.odp` `draw:page` /
+// hidden drawing-page styles / `presentation:notes`, and `dc:title` from
+// core or meta properties. Package and part byte budgets are enforced.
+
+pub const MAX_PART_BYTES: u64 = 16 * 1024 * 1024
+pub const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024
+pub const ROOT_HEAD_BYTES: u64 = 8 * 1024
+
+// Reads the slide count, title, and notes of a `.pptx` or `.odp` package.
+pub fn probe_presentation(format: DocumentFormat, bytes: [u8]) -> DocumentInfo fails { DocumentError } {
+    return probe_presentation_within(format, bytes, MAX_PACKAGE_BYTES)?
+}
+
+// `probe_presentation` reading at most `budget` uncompressed bytes.
+pub fn probe_presentation_within(format: DocumentFormat, bytes: [u8], budget: u64) -> DocumentInfo fails { DocumentError } {
+    let package = Package.open(bytes, budget)?
+    return match format {
+        .Pptx => {
+            let core = package.optional("docProps/core.xml")?
+            let title: Option<str> = match core {
+                .Some(xml) => dc_title(xml)
+                .None => .None
+            }
+            let notes = pptx_notes(mut package)?
+            finish_probe(format, title, notes)?
+        }
+        .Odp => {
+            let meta = package.optional("meta.xml")?
+            let title: Option<str> = match meta {
+                .Some(xml) => dc_title(xml)
+                .None => .None
+            }
+            let content = package.required("content.xml")?
+            let notes = odp_notes(content)?
+            finish_probe(format, title, notes)?
+        }
+        .Pdf => { fail DocumentError.Unsupported { format } }
+        .Keynote => { fail DocumentError.Unsupported { format } }
+    }
+}
+
+fn finish_probe(format: DocumentFormat, title: Option<str>, notes: Vec<str>) -> DocumentInfo fails { DocumentError } {
+    if notes.is_empty() { fail DocumentError.Malformed { detail: "the presentation has no slides" } }
+    let page_count = notes.len()
+    if page_count > MAX_PAGED_PAGES {
+        fail DocumentError.TooManyPages { count: page_count }
+    }
+    return DocumentInfo {
+        format,
+        page_count,
+        title: title.clone(),
+        notes: notes.clone(),
+    }
+}
+
+@derive(Eq, Show)
+pub struct Package {
+    pub archive: ZipArchive,
+    pub remaining: u64,
+}
+
+pub fn Package.open(bytes: [u8], budget: u64) -> Package fails { DocumentError } {
+    let archive = try { open_zip(bytes)? } catch {
+        err => fail DocumentError.Malformed { detail: "not a presentation package: ${ZipError.message(err)}" }
+    }
+    return Package { archive, remaining: budget }
+}
+
+// At most the first `limit` bytes of part `name`, charged to the package's
+// budget.
+pub fn Package.read(mut p: Package, name: str, limit: u64) -> Option<Vec<u8>> fails { DocumentError } {
+    if !ZipArchive.has_entry(p.archive, name) { return .None }
+    let allowed = if limit < p.remaining { limit } else { p.remaining }
+    let cap = if allowed < limit { allowed + 1 } else { allowed }
+    let got_result: Result<Option<Vec<u8>>, ZipError> = try ZipArchive.read_entry(p.archive, name, cap)
+    let got = match got_result {
+        .Ok(v) => v
+        .Err(err) => { fail DocumentError.Malformed { detail: "${name} cannot be read: ${ZipError.message(err)}" } }
+    }
+    let bytes = match got {
+        .Some(v) => v
+        .None => { return .None }
+    }
+    let read = bytes.len()
+    if read > allowed && allowed < limit {
+        fail DocumentError.Malformed {
+            detail: "the presentation inflates past ${MAX_PACKAGE_BYTES / (1024 * 1024)} MiB",
+        }
+    }
+    let charged = if read < limit { read } else { limit }
+    if charged >= p.remaining {
+        p.remaining = 0
+    } else {
+        p.remaining -= charged
+    }
+    if bytes.len() > limit {
+        let trimmed: Vec<u8> = []
+        for i in 0..limit { trimmed.push(bytes[i]) }
+        return .Some(trimmed)
+    }
+    return .Some(bytes)
+}
+
+pub fn Package.optional(mut p: Package, name: str) -> Option<str> fails { DocumentError } {
+    let got = p.read(name, MAX_PART_BYTES + 1)?
+    let bytes = match got {
+        .Some(v) => v
+        .None => { return .None }
+    }
+    if bytes.len() > MAX_PART_BYTES {
+        fail DocumentError.Malformed { detail: "${name} is too large" }
+    }
+    let decoded: Result<str, std.Malformed> = try std.text.from_utf8(bytes)
+    let text = match decoded {
+        .Ok(v) => v
+        .Err(_) => { fail DocumentError.Malformed { detail: "${name} cannot be read: invalid UTF-8" } }
+    }
+    return .Some(text)
+}
+
+// The start of part `name`, enough to read its root element.
+pub fn Package.head(mut p: Package, name: str) -> Option<str> fails { DocumentError } {
+    let got = p.read(name, ROOT_HEAD_BYTES)?
+    match got {
+        .Some(bytes) => return .Some(std.text.from_utf8_lossy(bytes.view_of()))
+        .None => { return .None }
+    }
+}
+
+pub fn Package.required(mut p: Package, name: str) -> str fails { DocumentError } {
+    let got = p.optional(name)?
+    match got {
+        .Some(v) => return v
+        .None => { fail DocumentError.Malformed { detail: "the package has no ${name}" } }
+    }
+}
+
+fn malformed(part: str, detail: str) -> DocumentError {
+    DocumentError.Malformed { detail: "${part} is not valid XML: ${detail}" }
+}
+
+fn xml_error_text(err: XmlError) -> str {
+    match err {
+        .UnexpectedEof => "unexpected end of input"
+        .UnexpectedEndTag { found } => "unexpected end tag </${found}>"
+        .MismatchedTag { expected, found } => "expected </${expected}> but found </${found}>"
+        .UnclosedTag { name } => "unclosed tag <${name}>"
+        .InvalidTag { at } => "invalid tag at byte ${at}"
+        .InvalidAttribute { at } => "invalid attribute at byte ${at}"
+        .InvalidEntity { name } => "invalid entity &${name};"
+        .InvalidCharRef { value } => "invalid character reference ${value}"
+        .UnterminatedComment => "unterminated comment"
+        .UnterminatedCData => "unterminated CDATA"
+        .UnterminatedDeclaration => "unterminated declaration"
+    }
+}
+
+fn tokenize_part(part: str, xml: str) -> Vec<XmlToken> fails { DocumentError } {
+    let result: Result<Vec<XmlToken>, XmlError> = try tokenize(xml)
+    let tokens = match result {
+        .Ok(v) => v
+        .Err(err) => { fail malformed(part, xml_error_text(err)) }
+    }
+    return tokens
+}
+
+// The notes of every shown slide of a `.pptx`, in slide order.
+pub fn pptx_notes(mut package: Package) -> Vec<str> fails { DocumentError } {
+    let presentation = package.required("ppt/presentation.xml")?
+    let rels_xml = package.required("ppt/_rels/presentation.xml.rels")?
+    let rels_result: Result<Vec<Relationship>, XmlError> = try relationships(rels_xml, "ppt")
+    let rels = match rels_result {
+        .Ok(v) => v
+        .Err(err) => { fail malformed("a relationships part", xml_error_text(err)) }
+    }
+    let tokens = tokenize_part("ppt/presentation.xml", presentation)?
+    let slide_ids: Vec<str> = []
+    let in_list = false
+    for token in tokens {
+        if token.kind == .Start && token.local == "sldIdLst" {
+            in_list = true
+        } else if token.kind == .End && token.local == "sldIdLst" {
+            in_list = false
+        } else if in_list && (token.kind == .Start || token.kind == .Empty) && token.local == "sldId" {
+            match attr_endswith_colon(token, ":id") {
+                .Some(id) => slide_ids.push(id)
+                .None => {}
+            }
+        }
+        if slide_ids.len() > MAX_PAGED_PAGES {
+            fail DocumentError.TooManyPages { count: MAX_PAGED_PAGES + 1 }
+        }
+    }
+    let notes: Vec<str> = []
+    // (slide part, notes text; `.None` marks a hidden slide already read)
+    let read: Vec<(str, Option<str>)> = []
+    for id in slide_ids {
+        let rel = match find_relationship(rels.clone(), id) {
+            .Some(r) => r
+            .None => { fail DocumentError.Malformed { detail: "slide relationship ${id} names no part" } }
+        }
+        let slide = rel.target
+        let seen_index: Option<u64> = .None
+        for i in 0..read.len() {
+            if read[i].0 == slide { seen_index = .Some(i) }
+        }
+        if seen_index is .Some(at) {
+            match read[at].1 {
+                .Some(text) => notes.push(text.clone())
+                .None => {}
+            }
+            continue
+        }
+        let head_got = package.head(slide)?
+        let head = match head_got {
+            .Some(v) => v
+            .None => { fail DocumentError.Malformed { detail: "the package has no ${slide}" } }
+        }
+        let hidden_result: Result<bool, XmlError> = try slide_hidden(head)
+        let hidden = match hidden_result {
+            .Ok(v) => v
+            .Err(err) => { fail malformed("a slide", xml_error_text(err)) }
+        }
+        if hidden {
+            read.push((slide.clone(), .None))
+            continue
+        }
+        let notes_part: Option<str> = .None
+        let slide_rels_got = package.optional(rels_path(slide))?
+        match slide_rels_got {
+            .Some(xml) => {
+                let slide_rels_result: Result<Vec<Relationship>, XmlError> = try relationships(xml, directory_of(slide))
+                let slide_rels = match slide_rels_result {
+                    .Ok(v) => v
+                    .Err(err) => { fail malformed("a relationships part", xml_error_text(err)) }
+                }
+                match find_relationship_kind_suffix(slide_rels, "/notesSlide") {
+                    .Some(r) => notes_part = .Some(r.target)
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        let text: str = ""
+        match notes_part {
+            .Some(part) => {
+                let notes_got = package.optional(part)?
+                match notes_got {
+                    .Some(xml) => {
+                        let body_result: Result<str, XmlError> = try pptx_body_text(xml)
+                        text = match body_result {
+                            .Ok(v) => v
+                            .Err(err) => { fail malformed("a notes slide", xml_error_text(err)) }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        read.push((slide.clone(), .Some(text.clone())))
+        notes.push(text)
+    }
+    return notes
+}
+
+fn hidden_page_style(token: XmlToken, style: Option<str>) -> (Option<str>, Option<str>) {
+    if token.local == "style" {
+        let family = attr_local(token, "family")
+        let is_drawing_page = match family { .Some(f) => f == "drawing-page", .None => false }
+        if is_drawing_page {
+            return (attr_local(token, "name"), .None)
+        }
+        return (.None, .None)
+    }
+    if token.local == "drawing-page-properties" {
+        match style {
+            .Some(name) => {
+                let vis = attr_local(token, "visibility")
+                let hidden = match vis { .Some(v) => v == "hidden", .None => false }
+                if hidden { return (.Some(name.clone()), .Some(name.clone())) }
+                return (.Some(name.clone()), .None)
+            }
+            .None => return (.None, .None)
+        }
+    }
+    return (style.clone(), .None)
+}
+
+fn style_is_hidden(token: XmlToken, hidden_styles: Vec<str>) -> bool {
+    match attr_local(token, "style-name") {
+        .Some(name) => return hidden_styles.contains(name)
+        .None => return false
+    }
+}
+
+// The notes of every shown page of an `.odp`'s `content.xml`, in order.
+// A page whose drawing-page style is hidden
+// (`presentation:visibility="hidden"`) is skipped, as the PDF export skips it.
+pub fn odp_notes(xml: str) -> Vec<str> fails { DocumentError } {
+    let tokens = tokenize_part("content.xml", xml)?
+    let pages: Vec<str> = []
+    let in_page = false
+    let page_hidden = false
+    let in_notes: u64 = 0
+    let paragraphs: Vec<str> = []
+    let current: str = ""
+    let paragraph_depth: u64 = 0
+    let style: Option<str> = .None
+    let hidden_styles: Vec<str> = []
+    for token in tokens {
+        if (token.kind == .Start || token.kind == .Empty) && !in_page {
+            let (new_style, hidden_name) = hidden_page_style(token, style)
+            style = new_style
+            match hidden_name {
+                .Some(name) => hidden_styles.push(name)
+                .None => {}
+            }
+        }
+        if token.kind == .Start {
+            if token.local == "page" && !in_page {
+                in_page = true
+                page_hidden = style_is_hidden(token, hidden_styles)
+                paragraphs.clear()
+            } else if token.local == "notes" && in_page {
+                in_notes += 1
+            } else if (token.local == "p" || token.local == "h") && in_notes > 0 {
+                paragraph_depth += 1
+                if paragraph_depth == 1 { current = "" }
+            }
+        } else if token.kind == .Empty {
+            if token.local == "page" && !in_page {
+                if !style_is_hidden(token, hidden_styles) { pages.push("") }
+            } else if token.local == "line-break" && paragraph_depth > 0 {
+                current.push("\n")
+            } else if token.local == "tab" && paragraph_depth > 0 {
+                current.push("\t")
+            } else if token.local == "s" && paragraph_depth > 0 {
+                current.push(" ")
+            }
+        } else if token.kind == .End {
+            if token.local == "page" && in_page {
+                in_page = false
+                if !page_hidden { pages.push(bounded_notes(paragraphs.clone())) }
+            } else if token.local == "style" {
+                style = .None
+            } else if token.local == "notes" && in_notes > 0 {
+                in_notes -= 1
+            } else if (token.local == "p" || token.local == "h") && paragraph_depth > 0 {
+                paragraph_depth -= 1
+                if paragraph_depth == 0 {
+                    paragraphs.push(current.clone())
+                    current = ""
+                }
+            }
+        } else if paragraph_depth > 0 && (token.kind == .Text || token.kind == .CData) {
+            current.push(token.text)
+        }
+        if pages.len() > MAX_PAGED_PAGES {
+            fail DocumentError.TooManyPages { count: MAX_PAGED_PAGES + 1 }
+        }
+    }
+    return pages
+}

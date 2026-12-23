@@ -1,0 +1,234 @@
+namespace freemix.automation
+
+/// Switcher transition families that automation actions may request.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum TransitionKind {
+    Cut
+    Fade
+    AlphaFade
+    Wipe
+    Slide
+    Zoom
+    Stinger
+}
+
+/// A self-contained engine command value. Wave 2 maps these onto the engine.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum Action {
+    Program { input: freemix.types.InputId }
+    Preview { input: freemix.types.InputId }
+    Overlay { input: freemix.types.InputId, active: bool }
+    AudioGain { bus: freemix.types.BusId, gain_millidb: i64 }
+    BusMute { bus: freemix.types.BusId, muted: bool }
+    Transition { kind: TransitionKind, duration_ms: u64 }
+    CueGo { cue: freemix.types.CueId }
+    CueBack
+    CueStop
+    Record { on: bool }
+    Stream { on: bool }
+    Custom { id: u64, value: i64 }
+}
+
+/// Unresolved action kind carried by macro steps before target binding.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ActionKind {
+    Program
+    Preview
+    Overlay { active: bool }
+    Gain { gain_millidb: i64 }
+    Mute { muted: bool }
+    Transition { kind: TransitionKind, duration_ms: u64 }
+    CueGo { cue: freemix.types.CueId }
+    CueBack
+    CueStop
+    Record { on: bool }
+    Stream { on: bool }
+    Custom { id: u64, value: i64 }
+}
+
+/// Dynamic target binding resolved against a context snapshot at execution time.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum TargetRef {
+    FixedInput(freemix.types.InputId)
+    FixedBus(freemix.types.BusId)
+    ProgramInput
+    PreviewInput
+    TriggerSource
+    ActiveOverlay { slot: u64 }
+    RosterSlot { slot: u64 }
+    NoTarget
+}
+
+/// Resolved target of an intent.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ResolvedTarget {
+    None
+    Input(freemix.types.InputId)
+    Bus(freemix.types.BusId)
+}
+
+/// Snapshot of replicated state at the moment an action executes.
+@derive(Eq, Show, std.Json)
+pub struct ContextSnapshot {
+    pub now_ms: u64
+    pub program: Option<freemix.types.InputId>
+    pub preview: Option<freemix.types.InputId>
+    pub overlays: Vec<freemix.types.InputId>
+    pub trigger_source: Option<freemix.types.InputId>
+    pub roster: Vec<freemix.types.InputId>
+    pub flags: ConditionContext
+}
+
+pub fn ContextSnapshot.empty(now_ms: u64) -> ContextSnapshot {
+    ContextSnapshot {
+        now_ms
+        program: .None
+        preview: .None
+        overlays: []
+        trigger_source: .None
+        roster: []
+        flags: ConditionContext.new()
+    }
+}
+
+pub fn ContextSnapshot.flag_view(c: ContextSnapshot) -> ConditionContext {
+    c.flags.clone()
+}
+
+pub fn ContextSnapshot.set_flag(mut c: ContextSnapshot, field: str, value: Value) {
+    c.flags.set(field, value)
+}
+
+pub fn ContextSnapshot.set_program(mut c: ContextSnapshot, input: freemix.types.InputId) {
+    c.program = .Some(input)
+}
+
+pub fn ContextSnapshot.set_preview(mut c: ContextSnapshot, input: freemix.types.InputId) {
+    c.preview = .Some(input)
+}
+
+pub fn ContextSnapshot.push_overlay(mut c: ContextSnapshot, input: freemix.types.InputId) {
+    c.overlays.push(input)
+}
+
+pub fn ContextSnapshot.push_roster(mut c: ContextSnapshot, input: freemix.types.InputId) {
+    c.roster.push(input)
+}
+
+/// Resolves a dynamic binding against `ctx`; `None` means the target is unbound.
+pub fn TargetRef.resolve(target: TargetRef, ctx: ContextSnapshot) -> Option<ResolvedTarget> {
+    match target {
+        .FixedInput(input) => .Some(.Input(input))
+        .FixedBus(bus) => .Some(.Bus(bus))
+        .ProgramInput => match ctx.program {
+            .Some(input) => .Some(.Input(input))
+            .None => .None
+        }
+        .PreviewInput => match ctx.preview {
+            .Some(input) => .Some(.Input(input))
+            .None => .None
+        }
+        .TriggerSource => match ctx.trigger_source {
+            .Some(input) => .Some(.Input(input))
+            .None => .None
+        }
+        .ActiveOverlay { slot } => {
+            if slot < ctx.overlays.len() { .Some(.Input(ctx.overlays[slot])) } else { .None }
+        }
+        .RosterSlot { slot } => {
+            if slot >= 1 && slot <= ctx.roster.len() { .Some(.Input(ctx.roster[slot - 1])) } else { .None }
+        }
+        .NoTarget => .Some(.None)
+    }
+}
+
+/// Binds a resolved target into a concrete action, returning None when the target kind
+/// does not satisfy the action.
+pub fn ActionKind.compile(kind: ActionKind, target: ResolvedTarget) -> Option<Action> {
+    match kind {
+        .Program => match target {
+            .Input(input) => .Some(Action.Program { input })
+            _ => .None
+        }
+        .Preview => match target {
+            .Input(input) => .Some(Action.Preview { input })
+            _ => .None
+        }
+        .Overlay { active } => match target {
+            .Input(input) => .Some(Action.Overlay { input, active })
+            _ => .None
+        }
+        .Gain { gain_millidb } => match target {
+            .Bus(bus) => .Some(Action.AudioGain { bus, gain_millidb })
+            _ => .None
+        }
+        .Mute { muted } => match target {
+            .Bus(bus) => .Some(Action.BusMute { bus, muted })
+            _ => .None
+        }
+        .Transition { kind, duration_ms } => .Some(Action.Transition { kind, duration_ms })
+        .CueGo { cue } => .Some(Action.CueGo { cue })
+        .CueBack => .Some(Action.CueBack)
+        .CueStop => .Some(Action.CueStop)
+        .Record { on } => .Some(Action.Record { on })
+        .Stream { on } => .Some(Action.Stream { on })
+        .Custom { id, value } => .Some(Action.Custom { id, value })
+    }
+}
+
+/// Delivery class of one intent.
+@derive(Eq, Show, std.Json)
+pub enum IntentClass {
+    Discrete
+    Continuous { stream: str }
+    CommitContinuous { stream: str }
+}
+
+pub fn IntentClass.stream_name(c: IntentClass) -> Option<str> {
+    match c {
+        .Continuous { stream } => .Some(stream.clone())
+        .CommitContinuous { stream } => .Some(stream.clone())
+        .Discrete => .None
+    }
+}
+
+/// A typed command intent produced by controllers, triggers, and scripts.
+@derive(Eq, Show, std.Json)
+pub struct Intent {
+    pub action: Action
+    pub target: ResolvedTarget
+    pub class: IntentClass
+    pub logical_ms: u64
+}
+
+pub fn Intent.discrete(action: Action, target: ResolvedTarget, logical_ms: u64) -> Intent {
+    Intent { action, target, class: .Discrete, logical_ms }
+}
+
+pub fn Intent.continuous(action: Action, target: ResolvedTarget, stream: str, logical_ms: u64) -> Intent {
+    Intent { action, target, class: .Continuous { stream: stream.clone() }, logical_ms }
+}
+
+pub fn Intent.commit(action: Action, target: ResolvedTarget, stream: str, logical_ms: u64) -> Intent {
+    Intent { action, target, class: .CommitContinuous { stream: stream.clone() }, logical_ms }
+}
+
+/// A resolved shortcut binding's command value.
+@derive(Eq, Show, std.Json)
+pub struct ShortcutAction {
+    pub action: Action
+    pub class: IntentClass
+    pub delay_ms: u64
+}
+
+/// Run identifier for one controller execution.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct RunId { pub value: u64 }
+
+/// Terminal outcome of a macro run.
+@derive(Eq, Show, std.Json)
+pub enum RunOutcome {
+    Completed
+    Cancelled
+    Failed { reason: str }
+}

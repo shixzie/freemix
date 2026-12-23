@@ -1,0 +1,400 @@
+namespace freemix_studio_main
+
+/// One mapped `freemixd` HTTP request for a UI command.
+@derive(Eq, Show)
+pub struct StudioHttpRequest {
+    pub method: str
+    pub path: str
+    pub body: str
+}
+
+/// Rejection facts derived from an HTTP status + problem body.
+@derive(Eq, Show)
+pub struct StudioRejection {
+    pub code: str
+    pub message: str
+    pub reason: Option<freemix.protocol.RefusalCode>
+    pub retryable: bool
+}
+
+pub const STUDIO_MAX_TRANSITION_MS: u64 = 86_400_000
+
+/// Converts a UI duration in frames to the API millisecond duration that
+/// `freemix.api.api_ms_to_frames` maps back to the same frame count.
+pub fn studio_frames_to_ms(frames: u32, rate: freemix.types.FrameRate) -> u32 {
+    let num: u64 = if rate.num == 0u64 { 25u64 } else { rate.num }
+    let den: u64 = if rate.den == 0u64 { 1u64 } else { rate.den }
+    let numerator: u64 = frames.to_u64().saturating_mul(den).saturating_mul(1000u64)
+    let rounded: u64 = (numerator + num / 2u64) / num
+    let millis: u64 = if rounded == 0u64 { 1u64 } else { rounded }
+    if millis > STUDIO_MAX_TRANSITION_MS {
+        STUDIO_MAX_TRANSITION_MS.to_u32()
+    } else {
+        millis.to_u32()
+    }
+}
+
+/// Converts operator milliseconds to frames through the daemon API's own
+/// validation and rounding rules.
+pub fn studio_ms_to_frames(ms: u64, rate: freemix.types.FrameRate) -> Result<u32, str> {
+    if ms > 4_294_967_295u64 {
+        return Result.Err("duration is too large")
+    }
+    try {
+        Result.Ok(freemix.api.api_ms_to_frames(ms.to_u32(), rate)?)
+    } catch {
+        err => Result.Err(freemix.api.ApiError.message(err)),
+    }
+}
+
+priv fn studio_stream_http_request(
+    target: freemix.protocol.WireStreamTargetId,
+    path: str,
+) -> Result<StudioHttpRequest, str> {
+    if target.value == 0u64 || target.value > 255u64 {
+        return Result.Err("stream target is out of range")
+    }
+    let body: str = std.json.encode(freemix.api.ApiStreamRequest { target: target.value.to_u8() })
+    Result.Ok(StudioHttpRequest { method: "POST".clone(), path: path.clone(), body })
+}
+
+/// Maps a `freemix.ui` wire command onto the matching `freemixd` HTTP route.
+pub fn studio_command_for_http(
+    command: freemix.protocol.CommandMessage,
+    rate: freemix.types.FrameRate,
+) -> Result<StudioHttpRequest, str> {
+    let expected_revision: Option<u64> = command.expected_revision
+    match command.payload {
+        .SelectPreview { input } => {
+            let body: str = std.json.encode(freemix.api.ApiPreviewRequest { input: input.value })
+            Result.Ok(StudioHttpRequest {
+                method: "POST".clone(),
+                path: "/api/switch/preview".clone(),
+                body,
+            })
+        },
+        .Cut => {
+            let body: str = std.json.encode(freemix.api.ApiCutRequest { expected_revision })
+            Result.Ok(StudioHttpRequest {
+                method: "POST".clone(),
+                path: "/api/switch/cut".clone(),
+                body,
+            })
+        },
+        .Fade { duration_frames } => {
+            let request = freemix.api.ApiTransitionRequest {
+                kind: "fade".clone(),
+                duration_ms: .Some(studio_frames_to_ms(duration_frames, rate)),
+                input: .None,
+            }
+            Result.Ok(StudioHttpRequest {
+                method: "POST".clone(),
+                path: "/api/switch/transition".clone(),
+                body: std.json.encode(request),
+            })
+        },
+        .Transition { kind, duration_frames } => {
+            let request = freemix.api.ApiTransitionRequest {
+                kind: freemix.protocol.AutoTransitionKind.token(kind),
+                duration_ms: .Some(studio_frames_to_ms(duration_frames, rate)),
+                input: .None,
+            }
+            Result.Ok(StudioHttpRequest {
+                method: "POST".clone(),
+                path: "/api/switch/transition".clone(),
+                body: std.json.encode(request),
+            })
+        },
+        .SetFadeToBlack { .. } => {
+            // The control API exposes no dedicated FTB POST route; the daemon's
+            // vMix-compatible HTTP endpoint toggles Fade-to-Black authoritatively.
+            Result.Ok(StudioHttpRequest {
+                method: "GET".clone(),
+                path: "/api?Function=FadeToBlack".clone(),
+                body: "".clone(),
+            })
+        },
+        .SetOverlay { channel, source, active, duration_frames } => {
+            let source_id: Option<u64> = match source {
+                .Some(wire) => .Some(wire.value),
+                .None => .None,
+            }
+            let request = freemix.api.ApiOverlaySetRequest {
+                channel: channel.number,
+                source: source_id,
+                active,
+                duration_ms: .Some(studio_frames_to_ms(duration_frames, rate)),
+            }
+            Result.Ok(StudioHttpRequest {
+                method: "POST".clone(),
+                path: "/api/overlays".clone(),
+                body: std.json.encode(request),
+            })
+        },
+        .RecordStart { recorder } => {
+            let body: str = std.json.encode(freemix.api.ApiRecorderRequest { recorder: recorder.value })
+            Result.Ok(StudioHttpRequest {
+                method: "POST".clone(),
+                path: "/api/record/start".clone(),
+                body,
+            })
+        },
+        .RecordStop { recorder } => {
+            let body: str = std.json.encode(freemix.api.ApiRecorderRequest { recorder: recorder.value })
+            Result.Ok(StudioHttpRequest {
+                method: "POST".clone(),
+                path: "/api/record/stop".clone(),
+                body,
+            })
+        },
+        .StreamStart { target } => studio_stream_http_request(target, "/api/stream/start"),
+        .StreamStop { target } => studio_stream_http_request(target, "/api/stream/stop"),
+        other => {
+            let token: str = freemix.protocol.CommandPayload.token(other)
+            Result.Err("command `${token}` has no freemixd HTTP route")
+        },
+    }
+}
+
+/// Extracts the human-readable detail from an RFC 9457 problem body (or raw text).
+pub fn studio_problem_detail(response: StudioHttpResponse) -> str {
+    let decoded: Option<http.ProblemDetails> = try {
+        Option.Some(std.json.decode<http.ProblemDetails>(response.body.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    match decoded {
+        .Some(problem) => if problem.detail.len > 0u64 {
+            problem.detail.clone()
+        } else if problem.title.len > 0u64 {
+            problem.title.clone()
+        } else {
+            studio_problem_fallback(response)
+        },
+        .None => studio_problem_fallback(response),
+    }
+}
+
+priv fn studio_problem_fallback(response: StudioHttpResponse) -> str {
+    let trimmed: str = response.body.trim()
+    if trimmed.len > 0u64 {
+        trimmed.clone()
+    } else {
+        "HTTP ${response.status}"
+    }
+}
+
+/// Maps an HTTP rejection status onto the `CommandResult.Rejected` vocabulary.
+pub fn studio_rejection_for_status(status: u16, detail: str) -> StudioRejection {
+    match status {
+        401u16 => StudioRejection {
+            code: "unauthorized".clone(),
+            message: detail.clone(),
+            reason: .None,
+            retryable: false,
+        },
+        403u16 => StudioRejection {
+            code: "permission_denied".clone(),
+            message: detail.clone(),
+            reason: .Some(freemix.protocol.RefusalCode.PermissionDenied),
+            retryable: false,
+        },
+        404u16 => StudioRejection {
+            code: "not_found".clone(),
+            message: detail.clone(),
+            reason: .Some(freemix.protocol.RefusalCode.NotFound),
+            retryable: false,
+        },
+        409u16 => StudioRejection {
+            code: "revision_conflict".clone(),
+            message: detail.clone(),
+            reason: .Some(freemix.protocol.RefusalCode.RevisionConflict),
+            retryable: true,
+        },
+        422u16 => StudioRejection {
+            code: "invalid_command".clone(),
+            message: detail.clone(),
+            reason: .Some(freemix.protocol.RefusalCode.InvalidCommand),
+            retryable: false,
+        },
+        429u16 => StudioRejection {
+            code: "resource_exhausted".clone(),
+            message: detail.clone(),
+            reason: .Some(freemix.protocol.RefusalCode.ResourceExhausted),
+            retryable: true,
+        },
+        500u16 => StudioRejection {
+            code: "internal".clone(),
+            message: detail.clone(),
+            reason: .Some(freemix.protocol.RefusalCode.Internal),
+            retryable: false,
+        },
+        503u16 => StudioRejection {
+            code: "unavailable".clone(),
+            message: detail.clone(),
+            reason: .Some(freemix.protocol.RefusalCode.Unavailable),
+            retryable: true,
+        },
+        _ => StudioRejection {
+            code: "http_error".clone(),
+            message: detail.clone(),
+            reason: .None,
+            retryable: false,
+        },
+    }
+}
+
+/// Parses `/api/status` JSON into the daemon's `ApiStatusView`.
+pub fn studio_parse_status(body: str) -> Result<freemix.api.ApiStatusView, str> {
+    try {
+        Result.Ok(std.json.decode<freemix.api.ApiStatusView>(body.clone())?)
+    } catch {
+        _ => Result.Err("invalid /api/status JSON response"),
+    }
+}
+
+pub fn studio_status_frame_rate(
+    status: freemix.api.ApiStatusView,
+    fallback: freemix.types.FrameRate,
+) -> freemix.types.FrameRate {
+    if status.frame_rate_num > 0u64 && status.frame_rate_den > 0u64 {
+        freemix.types.FrameRate { num: status.frame_rate_num, den: status.frame_rate_den }
+    } else {
+        fallback
+    }
+}
+
+pub fn studio_overlay_transition_from_token(token: str) -> freemix.protocol.OverlayTransitionKind {
+    match token {
+        "cut" => .Cut,
+        "fade" => .Fade,
+        "wipe" => .Wipe,
+        "vertical_wipe" => .VerticalWipe,
+        "slide" => .Slide,
+        "vertical_slide" => .VerticalSlide,
+        "zoom" => .Zoom,
+        "fly" => .Fly,
+        "fly_rotate" => .FlyRotate,
+        "cube" => .Cube,
+        "cube_zoom" => .CubeZoom,
+        "cross_zoom" => .CrossZoom,
+        "merge" => .Merge,
+        _ => .Cut,
+    }
+}
+
+pub fn studio_overlay_status_from_view(
+    view: freemix.api.ApiOverlayView,
+) -> freemix.protocol.OverlayStatus {
+    let source: Option<freemix.protocol.WireInputId> = match view.source {
+        .Some(raw) => match freemix.protocol.WireInputId.new(raw) {
+            .Some(id) => .Some(id),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let queued: Vec<freemix.protocol.WireInputId> = Vec.with_capacity(view.queued_sources.len())
+    for raw in view.queued_sources {
+        match freemix.protocol.WireInputId.new(raw) {
+            .Some(id) => queued.push(id),
+            .None => (),
+        }
+    }
+    freemix.protocol.OverlayStatus {
+        channel: freemix.protocol.WireOverlayChannelId { number: view.channel },
+        source,
+        active: view.active,
+        opacity: view.opacity,
+        transition: studio_overlay_transition_from_token(view.transition.clone()),
+        duration_frames: view.duration_frames,
+        position: .FullFrame,
+        border: .None,
+        queued_sources: queued,
+        included_outputs: [],
+    }
+}
+
+/// Feeds an `/api/status` snapshot into the pure `freemix.ui` `StudioModel`
+/// through `apply_server_message` (Snapshot) plus the overlay projection.
+pub fn studio_apply_api_status(
+    model: freemix.ui.StudioModel,
+    status: freemix.api.ApiStatusView,
+    now_ms: u64,
+) -> freemix.ui.StudioModel {
+    let inputs: Vec<freemix.protocol.InputStatus> = Vec.with_capacity(status.inputs.len())
+    for view in status.inputs {
+        inputs.push(freemix.protocol.InputStatus {
+            input: freemix.protocol.WireInputId { value: view.id },
+            name: view.name.clone(),
+            lifecycle: freemix.protocol.InputLifecycleStatus {
+                category: view.category.clone(),
+                color_label: view.color_label.clone(),
+                paused: view.paused,
+                closed: view.closed,
+                offline: view.offline.clone(),
+            },
+        })
+    }
+    let outputs: Vec<freemix.protocol.OutputStatus> = Vec.with_capacity(model.outputs.len())
+    for entry in model.outputs {
+        outputs.push(freemix.protocol.OutputStatus {
+            output: freemix.protocol.WireOutputId { value: entry.output.value },
+            name: entry.name.clone(),
+            aux_bus: .None,
+            mix_minus: .None,
+        })
+    }
+    let ftb = freemix.protocol.FadeToBlackState {
+        target_active: status.fade_to_black_active,
+        position: freemix.protocol.FadeToBlackPosition { numerator: status.fade_to_black_numerator },
+    }
+    let snapshot = freemix.protocol.SnapshotMessage {
+        engine: freemix.protocol.EngineIdentity {
+            engine_id: "http-api".clone(),
+            state_epoch: 1u64,
+            log_id: "http-api".clone(),
+        },
+        revision: status.revision,
+        show_name: status.show_name.clone(),
+        inputs,
+        outputs,
+        desired_program: freemix.protocol.WireInputId { value: status.desired_program },
+        desired_preview: freemix.protocol.WireInputId { value: status.desired_preview },
+        realized_program: freemix.protocol.WireInputId { value: status.realized_program },
+        realized_preview: freemix.protocol.WireInputId { value: status.realized_preview },
+        desired_manual_transition: freemix.protocol.ManualTransitionStatus.Inactive,
+        realized_manual_transition: freemix.protocol.ManualTransitionStatus.Inactive,
+        desired_fade_to_black: ftb,
+        realized_fade_to_black: ftb,
+        streams: [],
+        recordings: [],
+        edit_locks: freemix.protocol.EditLockStatus { project: false, inputs: [] },
+        edit_history: freemix.protocol.EditHistoryStatus {
+            undo_depth: status.undo_depth,
+            next_undo: .None,
+            redo_depth: status.redo_depth,
+            next_redo: .None,
+        },
+        input_video_delays: [],
+        frame_rate: freemix.types.FrameRate { num: status.frame_rate_num, den: status.frame_rate_den },
+        playlist_follows: false,
+        media_states: 0u16,
+        paged_states: 0u16,
+        frozen_inputs: [],
+    }
+    let applied = freemix.ui.apply_server_message(
+        model,
+        freemix.protocol.ServerMessage.Snapshot(snapshot),
+        now_ms,
+    )
+    let desired_overlays: Vec<freemix.protocol.OverlayStatus> = Vec.with_capacity(status.overlays.len())
+    let realized_overlays: Vec<freemix.protocol.OverlayStatus> = Vec.with_capacity(status.overlays.len())
+    for view in status.overlays {
+        let converted = studio_overlay_status_from_view(view)
+        desired_overlays.push(converted.clone())
+        realized_overlays.push(converted)
+    }
+    let next = applied.model.clone()
+    next.overlay_panel = next.overlay_panel.observe_snapshot(desired_overlays, realized_overlays)
+    freemix.ui.studio_refresh_overlay_roster(next.clone())
+}

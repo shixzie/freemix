@@ -1,0 +1,872 @@
+namespace freemix.compositor
+
+// ---------------------------------------------------------------------------
+// Bounds and constants ported from fm-compositor / fm-types.
+// ---------------------------------------------------------------------------
+
+pub const MAX_SCENE_WIDTH: u64 = 16_384
+pub const MAX_SCENE_HEIGHT: u64 = 16_384
+pub const MAX_PLAN_LAYERS: u64 = 64
+pub const MAX_SAFE_AREAS: u64 = 16
+pub const MAX_GARBAGE_MATTE_POINTS: u64 = 8
+pub const MIN_GARBAGE_MATTE_POINTS: u64 = 3
+pub const GARBAGE_MATTE_UNIT: u64 = 1_000
+pub const MAX_GARBAGE_MATTE_FEATHER: u64 = 64
+pub const FEATHER_SAMPLES: i64 = 9
+pub const FULL_OPACITY_BP: u64 = 10_000
+pub const FULL_TURN_MILLIDEGREES: i64 = 360_000
+
+pub type OpacityBp = u64 where self <= 10_000
+
+/// A straight or premultiplied RGBA8 pixel.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct Rgba8 {
+    pub r: u8 = 0
+    pub g: u8 = 0
+    pub b: u8 = 0
+    pub a: u8 = 255
+}
+
+pub fn Rgba8.new(r: u8, g: u8, b: u8, a: u8) -> Rgba8 {
+    Rgba8 { r, g, b, a }
+}
+
+pub fn Rgba8.transparent() -> Rgba8 { Rgba8 { r: 0, g: 0, b: 0, a: 0 } }
+
+pub fn Rgba8.bytes(p: Rgba8) -> [u8; 4] {
+    [p.r, p.g, p.b, p.a]
+}
+
+pub fn Rgba8.from_bytes(b: [u8; 4]) -> Rgba8 {
+    Rgba8 { r: b[0], g: b[1], b: b[2], a: b[3] }
+}
+
+/// Whether every colour channel is at or below alpha (a valid premultiplied pixel).
+pub fn Rgba8.is_premultiplied(p: Rgba8) -> bool {
+    p.r <= p.a && p.g <= p.a && p.b <= p.a
+}
+
+pub fn Rgba8.from_u32(bits: u32) -> Rgba8 {
+    Rgba8 {
+        r: (bits >> 24).to_u8(),
+        g: (bits >> 16).to_u8(),
+        b: (bits >> 8).to_u8(),
+        a: bits.to_u8(),
+    }
+}
+
+pub fn Rgba8.to_u32(p: Rgba8) -> u32 {
+    (p.r.to_u32() << 24) | (p.g.to_u32() << 16) | (p.b.to_u32() << 8) | p.a.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Geometry.
+// ---------------------------------------------------------------------------
+
+/// A source-space crop rectangle. Bounds are half-open.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub struct CropRect {
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+}
+
+pub fn CropRect.new(x: u64, y: u64, width: u64, height: u64) -> CropRect {
+    CropRect { x, y, width, height }
+}
+
+pub fn CropRect.is_valid(c: CropRect, source_width: u64, source_height: u64) -> bool {
+    c.width > 0
+        && c.height > 0
+        && c.x + c.width <= source_width
+        && c.y + c.height <= source_height
+}
+
+/// Clockwise quarter-turn rotation applied after scaling.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum QuarterTurn { Deg0, Deg90, Deg180, Deg270 }
+
+pub fn QuarterTurn.swaps_axes(q: QuarterTurn) -> bool {
+    q is .Deg90 | .Deg270
+}
+
+/// Where a scaled picture lands on the canvas: translation is the top-left of
+/// the rotated footprint, `scale_width`/`scale_height` are the pre-rotation
+/// picture dimensions in canvas pixels.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Transform2D {
+    pub translation_x: i64 = 0
+    pub translation_y: i64 = 0
+    pub scale_width: u64 = 0
+    pub scale_height: u64 = 0
+    pub rotation: QuarterTurn = .Deg0
+}
+
+pub fn Transform2D.new(
+    tx: i64,
+    ty: i64,
+    width: u64,
+    height: u64,
+    rotation: QuarterTurn,
+) -> Transform2D {
+    Transform2D {
+        translation_x: tx,
+        translation_y: ty,
+        scale_width: width,
+        scale_height: height,
+        rotation,
+    }
+}
+
+/// Footprint `(width, height)` after a quarter turn swaps the scaled sides.
+pub fn Transform2D.footprint(t: Transform2D) -> (u64, u64) {
+    if t.rotation.swaps_axes() {
+        (t.scale_height, t.scale_width)
+    } else {
+        (t.scale_width, t.scale_height)
+    }
+}
+
+/// Rectangular post-crop source mask; `invert` keeps the outside.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RectMask {
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+    pub invert: bool = false
+}
+
+pub fn RectMask.new(x: u64, y: u64, width: u64, height: u64) -> RectMask {
+    RectMask { x, y, width, height, invert: false }
+}
+
+/// Sampling filter used when mapping a layer transform.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SamplingMode {
+    /// Deterministic point sampling (matches the reference `transform_nearest`).
+    Nearest
+    /// Bilinear sampling with 8-bit weights (used for tilted layers and opt-in).
+    Bilinear
+}
+
+/// How a source picture is sized inside its target rectangle.
+@derive(Copy, Eq, Show, std.Json)
+pub enum BlendMode {
+    Normal
+    Add
+    Multiply
+    Screen
+}
+
+// ---------------------------------------------------------------------------
+// Keying.
+// ---------------------------------------------------------------------------
+
+/// Chroma key with exact fixed-point BT.709 Cb/Cr distance semantics.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ChromaKey {
+    pub color: Rgba8
+    pub tolerance: u8 = 0
+    pub softness: u8 = 0
+    pub spill: u8 = 0
+}
+
+pub fn ChromaKey.new(color: Rgba8, tolerance: u8, softness: u8, spill: u8) -> ChromaKey {
+    ChromaKey { color, tolerance, softness, spill }
+}
+
+/// Luma key with fixed-point BT.709 full-range weights and optional upper bound.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LumaKey {
+    pub threshold: u8 = 0
+    pub softness: u8 = 0
+    pub invert: bool = false
+    /// Upper luma bound; 255 disables the mirrored upper ramp.
+    pub high: u8 = 255
+}
+
+pub fn LumaKey.new(threshold: u8, softness: u8, invert: bool) -> LumaKey {
+    LumaKey { threshold, softness, invert, high: 255 }
+}
+
+pub fn LumaKey.with_high(k: LumaKey, high: u8) -> LumaKey {
+    LumaKey { threshold: k.threshold, softness: k.softness, invert: k.invert, high }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum KeySpec {
+    Chroma(ChromaKey)
+    Luma(LumaKey)
+}
+
+// ---------------------------------------------------------------------------
+// Garbage matte polygon.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct MattePoint {
+    pub x: u16 = 0
+    pub y: u16 = 0
+}
+
+pub fn MattePoint.new(x: u16, y: u16) -> MattePoint {
+    MattePoint { x, y }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MatteError {
+    PointCount { actual: u64, minimum: u64, maximum: u64 }
+    OutOfRange { x: u16, y: u16, unit: u64 }
+    Flat
+    Feather { actual: u64, maximum: u64 }
+}
+
+/// A polygon in layer-normalized units (`0..=1000` on both axes), stored
+/// inline as up to eight points (matches fm-types' fixed-capacity layout).
+@derive(Copy, Eq, Show)
+pub struct GarbageMatte {
+    points: [MattePoint; 8]
+    len: u8
+    invert: bool = false
+    feather: u8 = 0
+}
+
+pub fn GarbageMatte.new(points: [MattePoint], invert: bool) -> GarbageMatte fails { MatteError } {
+    let count = points.len()
+    if count < MIN_GARBAGE_MATTE_POINTS || count > MAX_GARBAGE_MATTE_POINTS {
+        fail MatteError.PointCount {
+            actual: count,
+            minimum: MIN_GARBAGE_MATTE_POINTS,
+            maximum: MAX_GARBAGE_MATTE_POINTS,
+        }
+    }
+    for p in points {
+        if p.x.to_u64() > GARBAGE_MATTE_UNIT || p.y.to_u64() > GARBAGE_MATTE_UNIT {
+            fail MatteError.OutOfRange { x: p.x, y: p.y, unit: GARBAGE_MATTE_UNIT }
+        }
+    }
+    if is_flat(points) {
+        fail MatteError.Flat
+    }
+    let blank = MattePoint { x: 0, y: 0 }
+    let stored: [MattePoint; 8] = [blank; 8]
+    for i in 0..count {
+        stored[i] = points[i]
+    }
+    GarbageMatte { points: stored, len: count.to_u8(), invert, feather: 0 }
+}
+
+/// A quadrilateral inset `margin` units from every edge (clamped short of the centre).
+pub fn GarbageMatte.inset(margin: u64) -> GarbageMatte {
+    let limit = GARBAGE_MATTE_UNIT / 2 - 1
+    let near = if margin > limit { limit } else { margin }
+    let far = GARBAGE_MATTE_UNIT - near
+    let blank = MattePoint { x: 0, y: 0 }
+    let stored: [MattePoint; 8] = [blank; 8]
+    stored[0] = MattePoint.new(near.to_u16(), near.to_u16())
+    stored[1] = MattePoint.new(far.to_u16(), near.to_u16())
+    stored[2] = MattePoint.new(far.to_u16(), far.to_u16())
+    stored[3] = MattePoint.new(near.to_u16(), far.to_u16())
+    GarbageMatte { points: stored, len: 4u8, invert: false, feather: 0 }
+}
+
+pub fn GarbageMatte.point_count(m: GarbageMatte) -> u64 {
+    m.len.to_u64()
+}
+
+pub fn GarbageMatte.point_at(m: GarbageMatte, index: u64) -> MattePoint {
+    m.points[index]
+}
+
+pub fn GarbageMatte.points(m: GarbageMatte) -> Vec<MattePoint> {
+    let out: Vec<MattePoint> = Vec.with_capacity<MattePoint>(m.point_count())
+    for i in 0..m.point_count() {
+        out.push(m.point_at(i))
+    }
+    out
+}
+
+pub fn GarbageMatte.invert(m: GarbageMatte) -> bool { m.invert }
+
+pub fn GarbageMatte.feather(m: GarbageMatte) -> u64 { m.feather.to_u64() }
+
+pub fn GarbageMatte.with_invert(m: GarbageMatte, invert: bool) -> GarbageMatte {
+    GarbageMatte { points: m.points, len: m.len, invert, feather: m.feather }
+}
+
+pub fn GarbageMatte.with_feather(m: GarbageMatte, feather: u64) -> GarbageMatte fails { MatteError } {
+    if feather > MAX_GARBAGE_MATTE_FEATHER {
+        fail MatteError.Feather { actual: feather, maximum: MAX_GARBAGE_MATTE_FEATHER }
+    }
+    GarbageMatte { points: m.points, len: m.len, invert: m.invert, feather: feather.to_u8() }
+}
+
+/// Scale the normalized polygon to half-pixel coordinates of a `width x height` frame.
+pub fn GarbageMatte.half_pixel_points(m: GarbageMatte, width: u64, height: u64) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = Vec.with_capacity<(i64, i64)>(m.point_count())
+    for i in 0..m.point_count() {
+        let p = m.point_at(i)
+        let sx = (p.x.to_u64() * 2u64 * width + GARBAGE_MATTE_UNIT / 2) / GARBAGE_MATTE_UNIT
+        let sy = (p.y.to_u64() * 2u64 * height + GARBAGE_MATTE_UNIT / 2) / GARBAGE_MATTE_UNIT
+        out.push((sx.to_i64(), sy.to_i64()))
+    }
+    out
+}
+
+/// Even-odd point-in-polygon test at half-pixel coordinates of pixel `(x, y)`.
+pub fn polygon_contains(points: [(i64, i64)], x: u64, y: u64) -> bool {
+    contains_point(points, x.to_i64() * 2i64 + 1i64, y.to_i64() * 2i64 + 1i64)
+}
+
+fn contains_point(points: [(i64, i64)], px: i64, py: i64) -> bool {
+    if points.len() == 0 { return false }
+    let inside = false
+    let n = points.len()
+    for i in 0..n {
+        let a = points[i]
+        let b = points[(i + 1) % n]
+        let ax = a.0
+        let ay = a.1
+        let bx = b.0
+        let by = b.1
+        if (ay > py) == (by > py) {
+            continue
+        }
+        let left = (px - ax) * (by - ay)
+        let right = (py - ay) * (bx - ax)
+        let crosses = if by > ay { left < right } else { left > right }
+        if crosses { inside = !inside }
+    }
+    inside
+}
+
+/// Feathered polygon coverage in `0..=255` (9x9 box approximation over the half-pixel polygon).
+pub fn polygon_coverage(
+    points: [(i64, i64)],
+    invert: bool,
+    feather: u64,
+    width: u64,
+    height: u64,
+    x: u64,
+    y: u64,
+) -> u8 {
+    let px = x.to_i64() * 2i64 + 1i64
+    let py = y.to_i64() * 2i64 + 1i64
+    if feather == 0u64 {
+        if contains_point(points, px, py) == invert { return 0u8 }
+        return 255u8
+    }
+    let f = feather.to_i64()
+    let rw = width.to_i64() * 2i64 - 1i64
+    let bh = height.to_i64() * 2i64 - 1i64
+    let right = if rw > 1i64 { rw } else { 1i64 }
+    let bottom = if bh > 1i64 { bh } else { 1i64 }
+    let half = FEATHER_SAMPLES / 2i64
+    let kept: i64 = 0i64
+    for row in -half..=half {
+        for column in -half..=half {
+            let sx = clamp_i64(px + column * f / 2i64, 1i64, right)
+            let sy = clamp_i64(py + row * f / 2i64, 1i64, bottom)
+            if contains_point(points, sx, sy) != invert {
+                kept += 1i64
+            }
+        }
+    }
+    let total = FEATHER_SAMPLES * FEATHER_SAMPLES
+    ((kept * 255i64 + total / 2i64) / total).to_u8()
+}
+
+fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// How much of pixel `(x, y)` of a `width x height` layer the matte keeps.
+pub fn GarbageMatte.coverage(m: GarbageMatte, x: u64, y: u64, width: u64, height: u64) -> u8 {
+    let pts = m.half_pixel_points(width, height)
+    polygon_coverage(pts.view_of(), m.invert, m.feather.to_u64(), width, height, x, y)
+}
+
+pub fn GarbageMatte.keeps(m: GarbageMatte, x: u64, y: u64, width: u64, height: u64) -> bool {
+    let pts = m.half_pixel_points(width, height)
+    polygon_contains(pts.view_of(), x, y) != m.invert
+}
+
+fn is_flat(points: [MattePoint]) -> bool {
+    if points.len() == 0 { return true }
+    let first = points[0]
+    let dir_x: i64 = 0i64
+    let dir_y: i64 = 0i64
+    let found = false
+    for i in 1..points.len() {
+        let dx = points[i].x.to_i64() - first.x.to_i64()
+        let dy = points[i].y.to_i64() - first.y.to_i64()
+        if !found && (dx != 0i64 || dy != 0i64) {
+            dir_x = dx
+            dir_y = dy
+            found = true
+        }
+    }
+    if !found { return true }
+    for i in 1..points.len() {
+        let dx = points[i].x.to_i64() - first.x.to_i64()
+        let dy = points[i].y.to_i64() - first.y.to_i64()
+        if dx * dir_y != dy * dir_x { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Output routing and safe areas.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OutputTarget { Program, Preview, Record, Stream, Operator }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct OutputInclusion { pub bits: u8 = 0 }
+
+pub const INCLUSION_NONE: u8 = 0
+pub const INCLUSION_PROGRAM: u8 = 1
+pub const INCLUSION_PREVIEW: u8 = 2
+pub const INCLUSION_RECORD: u8 = 4
+pub const INCLUSION_STREAM: u8 = 8
+pub const INCLUSION_OPERATOR: u8 = 16
+pub const INCLUSION_ALL: u8 = 31
+
+pub fn OutputInclusion.from_bits(bits: u8) -> OutputInclusion fails { InclusionError } {
+    if bits > INCLUSION_ALL { fail InclusionError { bits } }
+    OutputInclusion { bits }
+}
+
+pub fn OutputInclusion.contains(inc: OutputInclusion, other: OutputInclusion) -> bool {
+    (inc.bits & other.bits) == other.bits
+}
+
+pub fn OutputInclusion.includes(inc: OutputInclusion, target: OutputTarget) -> bool {
+    match target {
+        .Program => (inc.bits & INCLUSION_PROGRAM) != 0
+        .Preview => (inc.bits & INCLUSION_PREVIEW) != 0
+        .Record => (inc.bits & INCLUSION_RECORD) != 0
+        .Stream => (inc.bits & INCLUSION_STREAM) != 0
+        .Operator => (inc.bits & INCLUSION_OPERATOR) != 0
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct InclusionError { pub bits: u8 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SafeAreaGuide {
+    pub x: u64 = 0
+    pub y: u64 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub color: Rgba8 = Rgba8 { r: 0, g: 0, b: 0, a: 0 }
+}
+
+pub fn SafeAreaGuide.new(x: u64, y: u64, width: u64, height: u64, color: Rgba8) -> SafeAreaGuide {
+    SafeAreaGuide { x, y, width, height, color }
+}
+
+/// Built-in operator guide presets, mirroring safe_area.rs.
+@derive(Copy, Eq, Show, std.Json)
+pub enum SafeAreaPreset {
+    Action
+    Title
+    Smpte
+    CenterCut { aspect_width: u64, aspect_height: u64 }
+    Custom { x_bp: u64, y_bp: u64, width_bp: u64, height_bp: u64 }
+}
+
+/// Center cross overlay options for operator outputs.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CenterCross {
+    pub enabled: bool = false
+    pub thickness: u64 = 1
+    pub color: Rgba8 = Rgba8 { r: 255, g: 255, b: 255, a: 255 }
+}
+
+/// Guide routing policy: OperatorOnly (default) or Explicit for every target.
+@derive(Copy, Eq, Show, std.Json)
+pub enum GuideRouting { OperatorOnly, Explicit }
+
+// ---------------------------------------------------------------------------
+// Layers, scenes, immutable render plans.
+// ---------------------------------------------------------------------------
+
+/// One source layer. The hot parameters are laid out as flat columns so the
+/// derived structure-of-arrays form (`LayerSpec.SoA`) stays compact.
+@derive(Copy, Eq, Show, std.SoA)
+pub struct LayerSpec {
+    /// Index into the frame inputs slice.
+    pub source_slot: u64 = 0
+    /// Stacking order; lower draws first. Equal z preserves scene order.
+    pub z: i64 = 0
+    pub translation_x: i64 = 0
+    pub translation_y: i64 = 0
+    pub scale_width: u64 = 0
+    pub scale_height: u64 = 0
+    pub rotation: QuarterTurn = .Deg0
+    /// Clockwise rotation about the footprint centre, in millidegrees.
+    pub rotation_millidegrees: i64 = 0
+    pub crop: Option<CropRect> = .None
+    pub opacity_bp: u64 = 10_000u64
+    pub alpha_mode: freemix.types.AlphaMode = .Straight
+    pub blend_mode: BlendMode = .Normal
+    pub sampling: SamplingMode = .Nearest
+    pub mask: Option<RectMask> = .None
+    pub key: Option<KeySpec> = .None
+    pub matte: Option<GarbageMatte> = .None
+    /// Draws an opaque white border inside the transformed footprint.
+    pub inset_border_width: u64 = 0
+    pub enabled: bool = true
+    /// Optional per-output overlay routing; `None` means every target.
+    pub overlay_inclusion: Option<OutputInclusion> = .None
+    /// Scene index assigned by plan compilation (stable tie-break).
+    pub scene_index: u64 = 0
+}
+
+pub fn LayerSpec.source(slot: u64, z: i64, transform: Transform2D) -> LayerSpec {
+    LayerSpec {
+        source_slot: slot,
+        z,
+        translation_x: transform.translation_x,
+        translation_y: transform.translation_y,
+        scale_width: transform.scale_width,
+        scale_height: transform.scale_height,
+        rotation: transform.rotation,
+        rotation_millidegrees: 0,
+        crop: .None,
+        opacity_bp: 10_000u64,
+        alpha_mode: .Straight,
+        blend_mode: .Normal,
+        sampling: .Nearest,
+        mask: .None,
+        key: .None,
+        matte: .None,
+        inset_border_width: 0,
+        enabled: true,
+        overlay_inclusion: .None,
+        scene_index: 0,
+    }
+}
+
+pub fn LayerSpec.transform(l: LayerSpec) -> Transform2D {
+    Transform2D {
+        translation_x: l.translation_x,
+        translation_y: l.translation_y,
+        scale_width: l.scale_width,
+        scale_height: l.scale_height,
+        rotation: l.rotation,
+    }
+}
+
+pub fn LayerSpec.with_opacity(l: LayerSpec, bp: OpacityBp) -> LayerSpec {
+    LayerSpec { opacity_bp: bp, ..l }
+}
+
+pub fn LayerSpec.with_crop(l: LayerSpec, crop: CropRect) -> LayerSpec {
+    LayerSpec { crop: .Some(crop), ..l }
+}
+
+pub fn LayerSpec.with_alpha_mode(l: LayerSpec, mode: freemix.types.AlphaMode) -> LayerSpec {
+    LayerSpec { alpha_mode: mode, ..l }
+}
+
+pub fn LayerSpec.with_blend(l: LayerSpec, blend_mode: BlendMode) -> LayerSpec {
+    LayerSpec { blend_mode, ..l }
+}
+
+pub fn LayerSpec.with_sampling(l: LayerSpec, sampling: SamplingMode) -> LayerSpec {
+    LayerSpec { sampling, ..l }
+}
+
+pub fn LayerSpec.with_mask(l: LayerSpec, mask: RectMask) -> LayerSpec {
+    LayerSpec { mask: .Some(mask), ..l }
+}
+
+pub fn LayerSpec.with_key(l: LayerSpec, key: KeySpec) -> LayerSpec {
+    LayerSpec { key: .Some(key), ..l }
+}
+
+pub fn LayerSpec.with_matte(l: LayerSpec, matte: GarbageMatte) -> LayerSpec {
+    LayerSpec { matte: .Some(matte), ..l }
+}
+
+pub fn LayerSpec.with_inset_border(l: LayerSpec, width: u64) -> LayerSpec {
+    LayerSpec { inset_border_width: width, ..l }
+}
+
+pub fn LayerSpec.with_enabled(l: LayerSpec, enabled: bool) -> LayerSpec {
+    LayerSpec { enabled, ..l }
+}
+
+pub fn LayerSpec.with_rotation_millidegrees(l: LayerSpec, angle: i64) -> LayerSpec {
+    LayerSpec { rotation_millidegrees: angle, ..l }
+}
+
+pub fn LayerSpec.as_overlay(l: LayerSpec, inclusion: u8) -> LayerSpec fails { InclusionError } {
+    let valid = OutputInclusion.from_bits(inclusion)?
+    LayerSpec { overlay_inclusion: .Some(valid), ..l }
+}
+
+/// A scene before compilation: layers in authoring order plus background and guides.
+@derive(Eq, Show)
+pub struct SceneSpec {
+    pub width: u64
+    pub height: u64
+    pub background: Rgba8
+    pub layers: Vec<LayerSpec>
+    pub safe_areas: Vec<SafeAreaGuide>
+    pub center_cross: CenterCross
+}
+
+pub fn SceneSpec.new(width: u64, height: u64, background: Rgba8) -> SceneSpec fails { CompositorError } {
+    validate_dimensions(width, height)?
+    if !background.is_premultiplied() {
+        fail CompositorError.BackgroundNotPremultiplied
+    }
+    SceneSpec {
+        width,
+        height,
+        background,
+        layers: [],
+        safe_areas: [],
+        center_cross: CenterCross { enabled: false, thickness: 1, color: Rgba8 { r: 255, g: 255, b: 255, a: 255 } },
+    }
+}
+
+pub fn SceneSpec.push_layer(mut s: SceneSpec, layer: LayerSpec) {
+    s.layers.push(layer)
+}
+
+pub fn SceneSpec.push_safe_area(mut s: SceneSpec, guide: SafeAreaGuide) {
+    s.safe_areas.push(guide)
+}
+
+/// An immutable, validated work description for a CPU or GPU backend.
+@derive(Eq, Show)
+pub struct RenderPlan {
+    pub width: u64
+    pub height: u64
+    pub background: Rgba8
+    pub target: OutputTarget
+    pub layers: Vec<LayerSpec>
+    pub safe_areas: Vec<SafeAreaGuide>
+    pub center_cross: CenterCross
+}
+
+pub fn RenderPlan.layer_count(p: RenderPlan) -> u64 { p.layers.len() }
+
+/// Plan compilation report entries.
+@derive(Copy, Eq, Show)
+pub enum ReportEntry {
+    IncludedLayer { scene_index: u64, plan_index: u64 }
+    DisabledLayer { scene_index: u64 }
+    OverlayExcluded { scene_index: u64, target: OutputTarget }
+    SafeAreasIncluded { count: u64 }
+    SafeAreasOmitted { count: u64, target: OutputTarget }
+    SafeAreasRouted { count: u64, target: OutputTarget }
+}
+
+@derive(Eq, Show)
+pub struct CompilationReport {
+    pub entries: Vec<ReportEntry>
+    pub scene_layers: u64
+    pub planned_layers: u64
+}
+
+@derive(Eq, Show)
+pub enum CompositorError {
+    ZeroWidth
+    ZeroHeight
+    DimensionsTooLarge { width: u64, height: u64 }
+    BackgroundNotPremultiplied
+    TooManyLayers { actual: u64, maximum: u64 }
+    InvalidLayer { layer: u64, reason: str }
+    InvalidCrop { layer: u64 }
+    InvalidMask { layer: u64 }
+    TooManySafeAreas { actual: u64, maximum: u64 }
+    InvalidSafeArea { guide: u64 }
+    SafeAreaColorNotPremultiplied { guide: u64 }
+    ConflictingKeys { layer: u64 }
+    MissingSource { slot: u64 }
+    UnsupportedPixelFormat { detail: str }
+    DimensionMismatch { expected_width: u64, expected_height: u64, actual_width: u64, actual_height: u64 }
+    BufferLayout { expected: u64, actual: u64 }
+    InvalidRowRange { row_start: u64, row_end: u64, height: u64 }
+}
+
+pub fn validate_dimensions(width: u64, height: u64) -> () fails { CompositorError } {
+    if width == 0 { fail CompositorError.ZeroWidth }
+    if height == 0 { fail CompositorError.ZeroHeight }
+    if width > MAX_SCENE_WIDTH || height > MAX_SCENE_HEIGHT {
+        fail CompositorError.DimensionsTooLarge { width, height }
+    }
+}
+
+/// Validate one retained layer (port of plan.rs `validate_layer`).
+pub fn validate_layer(index: u64, layer: LayerSpec) -> () fails { CompositorError } {
+    if layer.scale_width == 0 {
+        fail CompositorError.InvalidLayer { layer: index, reason: "transform scale width must be nonzero" }
+    }
+    if layer.scale_height == 0 {
+        fail CompositorError.InvalidLayer { layer: index, reason: "transform scale height must be nonzero" }
+    }
+    if layer.crop is .Some(crop) {
+        if crop.width == 0 || crop.height == 0 || crop.x + crop.width > MAX_SCENE_WIDTH || crop.y + crop.height > MAX_SCENE_HEIGHT {
+            fail CompositorError.InvalidCrop { layer: index }
+        }
+    }
+    if layer.mask is .Some(mask) {
+        if mask.width == 0 || mask.height == 0 || mask.x + mask.width > MAX_SCENE_WIDTH || mask.y + mask.height > MAX_SCENE_HEIGHT {
+            fail CompositorError.InvalidMask { layer: index }
+        }
+    }
+}
+
+/// Validate an immutable plan before execution.
+pub fn validate_plan(plan: RenderPlan) -> () fails { CompositorError } {
+    validate_dimensions(plan.width, plan.height)?
+    if !plan.background.is_premultiplied() {
+        fail CompositorError.BackgroundNotPremultiplied
+    }
+    if plan.layers.len() > MAX_PLAN_LAYERS {
+        fail CompositorError.TooManyLayers { actual: plan.layers.len(), maximum: MAX_PLAN_LAYERS }
+    }
+    if plan.safe_areas.len() > MAX_SAFE_AREAS {
+        fail CompositorError.TooManySafeAreas { actual: plan.safe_areas.len(), maximum: MAX_SAFE_AREAS }
+    }
+    for i in 0..plan.layers.len() {
+        validate_layer(i, plan.layers[i])?
+        let layer = plan.layers[i]
+        if layer.opacity_bp > FULL_OPACITY_BP {
+            fail CompositorError.InvalidLayer { layer: i, reason: "opacity basis points exceed 10000" }
+        }
+    }
+    for gi in 0..plan.safe_areas.len() {
+        let g = plan.safe_areas[gi]
+        let valid = g.width > 0
+            && g.height > 0
+            && g.x + g.width <= plan.width
+            && g.y + g.height <= plan.height
+        if !valid {
+            fail CompositorError.InvalidSafeArea { guide: gi }
+        }
+        if !g.color.is_premultiplied() {
+            fail CompositorError.SafeAreaColorNotPremultiplied { guide: gi }
+        }
+    }
+}
+
+/// Compile a scene for one output target (port of plan.rs `compile_scene_routed`).
+pub fn compile_scene(
+    scene: SceneSpec,
+    target: OutputTarget,
+    routing: GuideRouting,
+) -> (RenderPlan, CompilationReport) fails { CompositorError } {
+    validate_dimensions(scene.width, scene.height)?
+    if !scene.background.is_premultiplied() {
+        fail CompositorError.BackgroundNotPremultiplied
+    }
+    validate_safe_areas(scene, target, routing)?
+    let retained: Vec<LayerSpec> = []
+    let entries: Vec<ReportEntry> = []
+    for scene_index in 0..scene.layers.len() {
+        let layer = scene.layers[scene_index]
+        if !layer.enabled {
+            entries.push(.DisabledLayer { scene_index })
+            continue
+        }
+        if layer.overlay_inclusion is .Some(inc) {
+            if !inc.includes(target) {
+                entries.push(.OverlayExcluded { scene_index, target })
+                continue
+            }
+        }
+        validate_layer(scene_index, layer)?
+        if layer.opacity_bp > FULL_OPACITY_BP {
+            fail CompositorError.InvalidLayer { layer: scene_index, reason: "opacity basis points exceed 10000" }
+        }
+        retained.push(LayerSpec { scene_index, ..layer })
+    }
+    if retained.len() > MAX_PLAN_LAYERS {
+        fail CompositorError.TooManyLayers { actual: retained.len(), maximum: MAX_PLAN_LAYERS }
+    }
+    // Stable sort by (z, scene_index); equal z preserves scene order.
+    let sorted = sort_layers(retained)
+    let layers: Vec<LayerSpec> = Vec.with_capacity<LayerSpec>(sorted.len())
+    for plan_index in 0..sorted.len() {
+        let layer = sorted[plan_index]
+        entries.push(.IncludedLayer { scene_index: layer.scene_index, plan_index })
+        layers.push(layer)
+    }
+    let safe_areas = if target == .Operator {
+        entries.push(.SafeAreasIncluded { count: scene.safe_areas.len() })
+        scene.safe_areas.clone()
+    } else if routing == .Explicit {
+        entries.push(.SafeAreasRouted { count: scene.safe_areas.len(), target })
+        scene.safe_areas.clone()
+    } else {
+        entries.push(.SafeAreasOmitted { count: scene.safe_areas.len(), target })
+        []
+    }
+    let report = CompilationReport {
+        entries,
+        scene_layers: scene.layers.len(),
+        planned_layers: layers.len(),
+    }
+    let plan = RenderPlan {
+        width: scene.width,
+        height: scene.height,
+        background: scene.background,
+        target,
+        layers,
+        safe_areas,
+        center_cross: scene.center_cross,
+    }
+    (plan, report)
+}
+
+fn sort_layers(input: Vec<LayerSpec>) -> Vec<LayerSpec> {
+    let out = input.clone()
+    // Insertion sort is stable and keeps equal z in scene order.
+    for i in 1..out.len() {
+        let key = out[i].clone()
+        let j = i
+        while j > 0 {
+            let prev = out[j - 1]
+            let before = prev.z < key.z || (prev.z == key.z && prev.scene_index <= key.scene_index)
+            if before { break }
+            out[j] = prev
+            j -= 1
+        }
+        out[j] = key
+    }
+    out
+}
+
+fn validate_safe_areas(
+    scene: SceneSpec,
+    target: OutputTarget,
+    routing: GuideRouting,
+) -> () fails { CompositorError } {
+    let keep = target == .Operator || routing == .Explicit
+    if !keep { return }
+    if scene.safe_areas.len() > MAX_SAFE_AREAS {
+        fail CompositorError.TooManySafeAreas { actual: scene.safe_areas.len(), maximum: MAX_SAFE_AREAS }
+    }
+    for i in 0..scene.safe_areas.len() {
+        let g = scene.safe_areas[i]
+        let valid = g.width > 0
+            && g.height > 0
+            && g.x + g.width <= scene.width
+            && g.y + g.height <= scene.height
+        if !valid { fail CompositorError.InvalidSafeArea { guide: i } }
+        if !g.color.is_premultiplied() {
+            fail CompositorError.SafeAreaColorNotPremultiplied { guide: i }
+        }
+    }
+}

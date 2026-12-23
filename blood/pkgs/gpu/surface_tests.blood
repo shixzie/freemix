@@ -1,0 +1,149 @@
+namespace freemix.gpu
+
+test "surface: error helpers, labels and descriptor constructors" {
+    let err = GpuError.DeviceLost { reason: "reset".clone() }
+    assert err.text().contains("reset")
+    assert GpuError.NotActive.text().contains("not active")
+    assert GpuError.StaleHandle { slot: 2u64, generation: 3u64 }.text().contains("slot 2")
+    assert GpuPoolError.UnknownLease { lease: 4u64 }.text().contains("lease 4")
+    assert GpuGraphError.DuplicatePass { pass: GpuPassId { value: 2u64 } }.text().contains("duplicated")
+    assert GpuShaderError.EmptySource.text().contains("empty")
+    assert GpuPipelineError.InvalidDescriptor.text().contains("invalid")
+    assert GpuSwapchainError.FenceUnknown { serial: 9u64 }.text().contains("serial 9")
+    assert GpuProfileError.ZeroLimit.text().contains("non-zero")
+    assert GpuDeviceState.Active.label() == "active"
+    assert GpuDeviceState.Active.reason() == .None
+
+    let gres = GpuGraphResource.new(GpuGraphResourceId { value: 1u64 }, "r", .External, .Texture, 64u64)
+    assert gres.label == "r"
+    let zero_r = try {
+        let _ = GpuGraphResourceId.new(0u64)?
+        false
+    } catch { GpuGraphError.ZeroResourceId => true, _ => false }
+    assert zero_r
+    let zero_p = try {
+        let _ = GpuPassId.new(0u64)?
+        false
+    } catch { GpuGraphError.ZeroPassId => true, _ => false }
+    assert zero_p
+    let id = GpuGraphResourceId.new(7u64)?
+    let pid = GpuPassId.new(9u64)?
+    assert id.value == 7u64
+    assert pid.value == 9u64
+
+    let td = GpuTextureDescriptor.two_dimensional(4u32, 4u32, .Rgba8Unorm, GPU_TEX_USAGE_SAMPLED).with_label("tex")
+    assert td.label == "tex"
+    let bd = GpuBufferDescriptor.new(16u64, GPU_BUF_USAGE_UNIFORM).with_label("buf")
+    assert bd.label == "buf"
+    assert GpuTextureUsage.known_mask() == 31u32
+    assert GpuBufferUsage.known_mask() == 255u32
+    assert GpuDeviceLimits.conservative().max_texture_dimension_2d == 8_192u32
+    assert GPU_CONSERVATIVE_LIMITS.max_video_memory_bytes == 536_870_912u64
+    assert GpuSamplerDescriptor.default().max_anisotropy == 1u32
+}
+
+test "surface: graph compiled accessors and pool order accessors" {
+    let g = GpuRenderGraph.new()
+    let r1 = GpuGraphResourceId { value: 1u64 }
+    g.add_resource(graph_surface_res(1u64, .Transient))?
+    g.add_pass(GpuRenderPassDescriptor.new(GpuPassId { value: 1u64 }, "p").with_write(r1))?
+    let c = g.compile()?
+    assert c.schedules().len() == 1u64
+    assert c.transient_plan().len() == 1u64
+    assert c.lifetimes().len() == 1u64
+    assert c.final_states().len() == 1u64
+    assert c.slot_byte_size(99u64) == 0u64
+
+    let profile = pres_surface_profile()
+    let pool = GpuResourcePool.new(profile, GpuPoolBudget.with_pooled_cap(2u64, 1_024u64, 512u64))?
+    let desc = GpuBufferDescriptor.new(256u64, GPU_BUF_USAGE_COPY_DESTINATION)
+    match pool.acquire_buffer(desc.clone(), 0u64) {
+        .Acquired { resource, .. } => {
+            let _ = pool.release(resource, 0u64, 0u64)
+        },
+        .Denied { .. } => assert false,
+    }
+    assert pool.telemetry().allocated_bytes() == pool.allocated_bytes()
+    assert pool.idle_order().len() == 1u64
+    assert pool.entry(1u64) is .Some(_)
+    assert pool.available_count() == 1u64
+    assert pool.leased_count() == 0u64
+    let _ = pool.trim(0u64)
+}
+
+priv fn graph_surface_res(id: u64, origin: GpuResourceOrigin) -> GpuGraphResource {
+    GpuGraphResource {
+        id: GpuGraphResourceId { value: id },
+        label: "res",
+        origin,
+        kind: .Texture,
+        byte_size: 128u64,
+    }
+}
+
+priv fn pres_surface_profile() -> GpuDeviceProfile {
+    let backend = GpuSimulatedBackend.deterministic()
+    backend.default_profile()
+}
+
+test "surface: generator slot reuse rejects old handle and backend refuses bad limits" {
+    provide { SimGpu } {
+        let usage = GPU_BUF_USAGE_COPY_DESTINATION.with(GPU_BUF_USAGE_COPY_SOURCE)
+        let b1 = GpuDevice.create_buffer(GpuBufferDescriptor.new(16u64, usage))?
+        GpuDevice.upload_buffer(b1, 0u64, [1u8, 2u8, 3u8, 4u8].to_vec())?
+        GpuDevice.destroy_resource(b1)?
+        let b2 = GpuDevice.create_buffer(GpuBufferDescriptor.new(16u64, usage))?
+        assert b2.slot == b1.slot
+        assert b2.generation > b1.generation
+        let stale = try {
+            let _ = GpuDevice.upload_buffer(b1, 0u64, [1u8, 2u8, 3u8, 4u8].to_vec())?
+            false
+        } catch { GpuError.StaleHandle { slot, .. } => {
+            assert slot == b1.slot
+            true
+        }, _ => false }
+        assert stale
+        GpuDevice.upload_buffer(b2, 0u64, [1u8, 2u8, 3u8, 4u8].to_vec())?
+        assert GpuDevice.read_buffer(b2, 0u64, 4u64)? == [1u8, 2u8, 3u8, 4u8].to_vec()
+    }
+
+    let backend = GpuSimulatedBackend.deterministic()
+    let bad_limits = GpuDeviceLimits {
+        max_texture_dimension_1d: 8_192u32,
+        max_texture_dimension_2d: 16_384u32,
+        max_texture_dimension_3d: 2_048u32,
+        max_texture_array_layers: 256u32,
+        max_buffer_size: 1_024u64,
+        max_uniform_buffer_binding_size: 256u64,
+        max_storage_buffer_binding_size: 256u64,
+        max_video_memory_bytes: 4_096u64,
+    }
+    let refused_limits = try {
+        let _ = backend.request_device(bad_limits, [])?
+        false
+    } catch { GpuProfileError.UnsupportedLimits => true, _ => false }
+    assert refused_limits
+}
+
+test "surface: presentation accessors and swapchain geometry" {
+    let extent = GpuPresentationExtent.new(640u32, 360u32)
+    let .Some(e) = extent else { assert false; return }
+    assert e.width() == 640u32
+    assert e.height() == 360u32
+    assert e.pixels() == 230_400u64
+    assert GpuPresentationExtent.new(0u32, 1u32) == .None
+    let frame = GpuPresentationFrame.new(GpuFrameGeneration { value: 5u64 }, GPU_RESIZE_GENERATION_ZERO)
+    assert frame.frame_generation.get() == 5u64
+    assert frame.resize_generation.get() == 0u64
+    let state: GpuPresentationState = .Configured { extent: e, resize_generation: GpuResizeGeneration { value: 2u64 } }
+    assert state.resize_generation() == .Some(GpuResizeGeneration { value: 2u64 })
+    assert GpuPresentationState.Unconfigured.resize_generation() == .None
+
+    let sc = GpuSwapchain.new_with_images(e, 2u64, 4u64)?
+    assert sc.image_count() == 4u64
+    assert sc.max_frames_in_flight() == 2u64
+    assert sc.epoch() == 1u64
+    assert sc.next_serial() == 1u64
+    assert gpu_swapchain_epoch_matches(1u64, 1u64)
+    assert !gpu_swapchain_epoch_matches(1u64, 2u64)
+}

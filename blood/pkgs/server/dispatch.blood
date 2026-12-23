@@ -1,0 +1,435 @@
+namespace freemix.server
+
+priv fn dispatch_report(
+    core: ServerCore,
+    session_id: u64,
+    outcome: SubmitOutcome,
+    authority_invoked: bool,
+) -> SubmitReport {
+    match find_session_index(core, session_id) {
+        .Some(index) => SubmitReport {
+            session_id,
+            outcome: outcome.clone(),
+            state: core.sessions[index].state,
+            authority_invoked,
+            queued_messages: core.sessions[index].outbound.count,
+        },
+        .None => SubmitReport {
+            session_id,
+            outcome: outcome.clone(),
+            state: .Closed,
+            authority_invoked,
+            queued_messages: 0,
+        },
+    }
+}
+
+priv fn enqueue_error_message(
+    mut core: ServerCore,
+    index: u64,
+    request_id: Option<str>,
+    code: str,
+    message: str,
+    retryable: bool,
+    now_ms: u64,
+) {
+    let current_revision: Option<u64> = if core.sessions[index].state is .Active {
+        Option.Some(core.sessions[index].current_revision)
+    } else {
+        Option.None
+    }
+    let error = freemix.protocol.StructuredError.new(code, message.clone(), retryable)
+    let msg = freemix.protocol.ServerMessage.Error(freemix.protocol.ErrorMessage {
+        request_id: request_id.clone(),
+        current_revision,
+        error,
+    })
+    let _ = enqueue_server_message_at(mut core, index, msg, now_ms)
+}
+
+priv fn refuse_unsupported(
+    mut core: ServerCore,
+    index: u64,
+    session_id: u64,
+    request_id: Option<str>,
+    now_ms: u64,
+) -> SubmitReport {
+    enqueue_error_message(
+        mut core,
+        index,
+        request_id,
+        "unsupported",
+        "request is not supported without an attached host service",
+        false,
+        now_ms,
+    )
+    dispatch_report(core, session_id, SubmitOutcome.Refused { code: "unsupported".clone() }, false)
+}
+
+priv fn authority_error_result(
+    command_id: str,
+    error: freemix.ingress.AuthorityError,
+    current_revision: u64,
+) -> freemix.protocol.CommandResult {
+    match error {
+        .Unavailable { detail } => rejected_command_result(
+            command_id,
+            "unavailable",
+            detail,
+            current_revision,
+            true,
+            Option.Some(freemix.protocol.RefusalCode.Unavailable),
+        ),
+        .Internal { detail } => rejected_command_result(
+            command_id,
+            "internal",
+            detail,
+            current_revision,
+            false,
+            Option.Some(freemix.protocol.RefusalCode.Internal),
+        ),
+        .SessionInvalid { reason } => rejected_command_result(
+            command_id,
+            "session_invalid",
+            reason,
+            current_revision,
+            false,
+            Option.None,
+        ),
+    }
+}
+
+/// Processes one decoded client message for a live session.
+pub fn dispatch_line(
+    mut core: ServerCore,
+    session_id: u64,
+    line: str,
+    now_ms: u64,
+) -> SubmitReport needs { freemix.ingress.Authority } {
+    let index = match find_session_index(core, session_id) {
+        .Some(value) => value,
+        .None => {
+            return SubmitReport {
+                session_id,
+                outcome: .UnknownSession,
+                state: .Closed,
+                authority_invoked: false,
+                queued_messages: 0,
+            }
+        }
+    }
+    let state = core.sessions[index].state
+    if state is .Draining || state is .Closed {
+        return dispatch_report(core, session_id, SubmitOutcome.Closed, false)
+    }
+    if line.len() > core.config.max_line_bytes {
+        let error = freemix.protocol.WireError.LineTooLong {
+            bytes: line.len(),
+            maximum: core.config.max_line_bytes,
+        }
+        let outcome = handle_protocol_failure(mut core, index, error, now_ms)
+        return dispatch_report(core, session_id, outcome, false)
+    }
+    let decoded_result: Result<freemix.protocol.ClientMessage, freemix.protocol.WireError> =
+        try freemix.protocol.decode_client_line(line)
+    let decoded = match decoded_result {
+        .Err(error) => {
+            let outcome = handle_protocol_failure(mut core, index, error, now_ms)
+            return dispatch_report(core, session_id, outcome, false)
+        }
+        .Ok(value) => value,
+    }
+    core.sessions[index].consecutive_protocol_errors = 0
+    core.sessions[index].last_activity_ms = now_ms
+    if state is .Handshaking {
+        match decoded {
+            .Handshake(request) => {
+                match prepare_handshake(mut core, index, request, now_ms) {
+                    .Rejected { code, .. } => {
+                        return dispatch_report(
+                            core,
+                            session_id,
+                            SubmitOutcome.Refused { code },
+                            false,
+                        )
+                    }
+                    .NotHandshaking { .. } => {
+                        return dispatch_report(
+                            core,
+                            session_id,
+                            SubmitOutcome.Refused { code: "unexpected_message".clone() },
+                            false,
+                        )
+                    }
+                    .CallAuthority { caller, request } => {
+                        let result: Result<
+                            freemix.ingress.HandshakeReply,
+                            freemix.ingress.AuthorityError,
+                        > = try freemix.ingress.Authority.handshake(caller, request.clone())
+                        match result {
+                            .Ok(reply) => {
+                                let _ = complete_handshake(mut core, index, reply, now_ms)
+                            }
+                            .Err(error) => {
+                                let _ = fail_handshake(mut core, index, request, error, now_ms)
+                            }
+                        }
+                        return dispatch_report(core, session_id, SubmitOutcome.Handled, true)
+                    }
+                }
+            }
+            _ => {
+                enqueue_error_message(
+                    mut core,
+                    index,
+                    Option.None,
+                    "handshake_required",
+                    "first message must be handshake_request",
+                    false,
+                    now_ms,
+                )
+                let _ = drain_session_at(mut core, index, .HandshakeRequired)
+                return dispatch_report(
+                    core,
+                    session_id,
+                    SubmitOutcome.Refused { code: "handshake_required".clone() },
+                    false,
+                )
+            }
+        }
+    }
+    match decoded {
+        .Handshake(_) => {
+            enqueue_error_message(
+                mut core,
+                index,
+                Option.None,
+                "unexpected_message",
+                "handshake already completed for this session",
+                false,
+                now_ms,
+            )
+            dispatch_report(
+                core,
+                session_id,
+                SubmitOutcome.Refused { code: "unexpected_message".clone() },
+                false,
+            )
+        }
+        .HeartbeatAcknowledgement(ack) => {
+            if record_heartbeat_ack(mut core, index, ack, now_ms) {
+                return dispatch_report(core, session_id, SubmitOutcome.Handled, false)
+            }
+            enqueue_error_message(
+                mut core,
+                index,
+                Option.None,
+                "invalid_heartbeat",
+                "heartbeat acknowledgement does not match the session",
+                false,
+                now_ms,
+            )
+            dispatch_report(
+                core,
+                session_id,
+                SubmitOutcome.Refused { code: "invalid_heartbeat".clone() },
+                false,
+            )
+        }
+        .Command(command) => {
+            let admission = admit_client_command(
+                mut core,
+                index,
+                command.clone(),
+                line.len(),
+                now_ms,
+            )
+            match admission {
+                .NotActive { .. } => {
+                    dispatch_report(core, session_id, SubmitOutcome.Closed, false)
+                }
+                .RateLimited { result } => {
+                    let retryable = match result {
+                        .Rejected { retryable, .. } => retryable,
+                        _ => true,
+                    }
+                    dispatch_report(
+                        core,
+                        session_id,
+                        SubmitOutcome.RateLimited { retryable },
+                        false,
+                    )
+                }
+                .Rejected { result } => {
+                    let code = match result {
+                        .Rejected { code, .. } => code.clone(),
+                        _ => "rejected".clone(),
+                    }
+                    dispatch_report(core, session_id, SubmitOutcome.Refused { code }, false)
+                }
+                .Allowed { caller } => {
+                    let result: Result<
+                        freemix.protocol.CommandResult,
+                        freemix.ingress.AuthorityError,
+                    > = try freemix.ingress.Authority.submit(caller, command.clone())
+                    match result {
+                        .Ok(value) => {
+                            note_result_revision(mut core, index, value.clone())
+                            let _ = enqueue_command_result(mut core, session_id, value, now_ms)
+                        }
+                        .Err(error) => {
+                            core.metrics.authority_submit_errors_total =
+                                core.metrics.authority_submit_errors_total.saturating_add(1)
+                            let current_revision = core.sessions[index].current_revision
+                            let rejected = authority_error_result(
+                                command.id.clone(),
+                                error,
+                                current_revision,
+                            )
+                            let _ = enqueue_command_result(mut core, session_id, rejected, now_ms)
+                        }
+                    }
+                    dispatch_report(core, session_id, SubmitOutcome.Handled, true)
+                }
+            }
+        }
+        .InputThumbnailSubscription(_) => {
+            refuse_unsupported(mut core, index, session_id, Option.None, now_ms)
+        }
+        .PagedPageRequest(request) => {
+            refuse_unsupported(
+                mut core,
+                index,
+                session_id,
+                Option.Some(request.request_id.clone()),
+                now_ms,
+            )
+        }
+        .SlideshowSlidesRequest(request) => {
+            refuse_unsupported(
+                mut core,
+                index,
+                session_id,
+                Option.Some(request.request_id.clone()),
+                now_ms,
+            )
+        }
+        .ReplayStatusRequest(request) => {
+            refuse_unsupported(
+                mut core,
+                index,
+                session_id,
+                Option.Some(request.request_id.clone()),
+                now_ms,
+            )
+        }
+        .ReelStatusRequest(request) => {
+            refuse_unsupported(
+                mut core,
+                index,
+                session_id,
+                Option.Some(request.request_id.clone()),
+                now_ms,
+            )
+        }
+        .DiagnosticsRequest(request) => {
+            refuse_unsupported(
+                mut core,
+                index,
+                session_id,
+                Option.Some(request.request_id.clone()),
+                now_ms,
+            )
+        }
+        .HealthAlertRequest(request) => {
+            refuse_unsupported(
+                mut core,
+                index,
+                session_id,
+                Option.Some(request.request_id.clone()),
+                now_ms,
+            )
+        }
+        .TitleRowSourceRequest(request) => {
+            refuse_unsupported(
+                mut core,
+                index,
+                session_id,
+                Option.Some(request.request_id.clone()),
+                now_ms,
+            )
+        }
+        .SystemAudioDevicesRequest(request) => {
+            refuse_unsupported(
+                mut core,
+                index,
+                session_id,
+                Option.Some(request.request_id.clone()),
+                now_ms,
+            )
+        }
+        .AudioOutputDevicesRequest(request) => {
+            refuse_unsupported(
+                mut core,
+                index,
+                session_id,
+                Option.Some(request.request_id.clone()),
+                now_ms,
+            )
+        }
+        .DisplayInventoryRequest(request) => {
+            refuse_unsupported(
+                mut core,
+                index,
+                session_id,
+                Option.Some(request.request_id.clone()),
+                now_ms,
+            )
+        }
+        .ScreenCaptureTargetsRequest(request) => {
+            refuse_unsupported(
+                mut core,
+                index,
+                session_id,
+                Option.Some(request.request_id.clone()),
+                now_ms,
+            )
+        }
+        .WebAccessRequest(request) => {
+            refuse_unsupported(
+                mut core,
+                index,
+                session_id,
+                Option.Some(request.request_id.clone()),
+                now_ms,
+            )
+        }
+        .MultiviewRequest(request) => {
+            refuse_unsupported(
+                mut core,
+                index,
+                session_id,
+                Option.Some(request.request_id.clone()),
+                now_ms,
+            )
+        }
+        .MultiviewFrameRequest(request) => {
+            refuse_unsupported(
+                mut core,
+                index,
+                session_id,
+                Option.Some(request.request_id.clone()),
+                now_ms,
+            )
+        }
+        .PtzPresetsRequest(request) => {
+            refuse_unsupported(
+                mut core,
+                index,
+                session_id,
+                Option.Some(request.request_id.clone()),
+                now_ms,
+            )
+        }
+    }
+}

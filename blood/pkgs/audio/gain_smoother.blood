@@ -1,0 +1,268 @@
+namespace freemix.audio
+
+/// Largest accepted `max_ramp_samples` (one second at 48 kHz).
+pub const MAX_GAIN_SMOOTHER_RAMP_SAMPLES: u64 = 48_000
+
+/// How the smoother interpolates between two gains.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum GainTaper {
+    Linear
+    Decibel
+}
+
+/// Validation or processing failure of [[GainSmoother]].
+@derive(Eq, Show)
+pub enum GainSmootherError {
+    InvalidMaxStep { millionths: u64 }
+    InvalidRampBounds { minimum: u64, maximum: u64 }
+    SampleCountOutOfRange { actual: u64, maximum: u64 }
+    PlaneLengthMismatch { plane: u64, expected: u64, actual: u64 }
+}
+
+/// Smoothing limits. `max_step_millionths` expresses the linear gain step
+/// (`max_step = millionths / 1_000_000`, valid `1..=1_000_000`).
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct GainSmootherConfig {
+    pub max_step_millionths: u64
+    pub min_ramp_samples: u64
+    pub max_ramp_samples: u64
+    pub taper: GainTaper
+}
+
+/// Unity in 10 ms, at least 1 ms, at most 50 ms at 48 kHz.
+pub fn gain_smoother_default_config() -> GainSmootherConfig {
+    GainSmootherConfig {
+        max_step_millionths: 2_083,
+        min_ramp_samples: 48,
+        max_ramp_samples: 2_400,
+        taper: .Linear,
+    }
+}
+
+/// Validate a smoother configuration.
+pub fn validate_gain_smoother_config(config: GainSmootherConfig) -> () fails { GainSmootherError } {
+    if config.max_step_millionths == 0 || config.max_step_millionths > 1_000_000 {
+        fail GainSmootherError.InvalidMaxStep { millionths: config.max_step_millionths }
+    }
+    if config.min_ramp_samples == 0
+        || config.min_ramp_samples > config.max_ramp_samples
+        || config.max_ramp_samples > MAX_GAIN_SMOOTHER_RAMP_SAMPLES {
+        fail GainSmootherError.InvalidRampBounds {
+            minimum: config.min_ramp_samples,
+            maximum: config.max_ramp_samples,
+        }
+    }
+}
+
+/// Running counters since construction.
+@derive(Copy, Eq, Show, std.Json)
+pub struct GainSmootherTelemetry {
+    pub retargets: u64
+    pub clamped_ramps: u64
+    pub jumps: u64
+}
+
+/// Per-sample gain ramp toward the latest target, linear in amplitude or dB.
+pub struct GainSmoother {
+    pub config: GainSmootherConfig
+    start: f64
+    start_db: f64
+    target: f32
+    target_db: f64
+    current: f32
+    position: u64
+    length: u64
+    telemetry: GainSmootherTelemetry
+}
+
+fn smoother_gain_db(gain: f32) -> f64 {
+    if gain > 0.0 {
+        20.0 * std.f64.log10(gain.to_f64())
+    } else {
+        MIN_GAIN_MILLIDB.to_f64() / 1_000.0
+    }
+}
+
+fn smoother_gain_from_db(db: f64) -> f32 {
+    std.f64.pow(10.0, db / 20.0).to_f32()
+}
+
+/// Creates a settled smoother at `initial_millidb`.
+pub fn GainSmoother.new(config: GainSmootherConfig, initial_millidb: i64) -> GainSmoother fails { GainSmootherError } {
+    validate_gain_smoother_config(config)?
+    let initial = db_to_linear(initial_millidb)
+    let db = smoother_gain_db(initial)
+    GainSmoother {
+        config: config,
+        start: initial.to_f64(),
+        start_db: db,
+        target: initial,
+        target_db: db,
+        current: initial,
+        position: 0,
+        length: 0,
+        telemetry: GainSmootherTelemetry { retargets: 0, clamped_ramps: 0, jumps: 0 },
+    }
+}
+
+/// Guaranteed upper bound on the linear change between consecutive output
+/// samples for any legal target sequence.
+pub fn GainSmoother.max_step_bound(s: GainSmoother) -> f32 {
+    let step: f64 = s.config.max_step_millionths.to_f64() / 1_000_000.0
+    let max_ramp = s.config.max_ramp_samples.to_f64()
+    match s.config.taper {
+        .Linear => {
+            let clamped = MAX_GAIN_LINEAR.to_f64() / max_ramp
+            if step > clamped { step.to_f32() } else { clamped.to_f32() }
+        }
+        .Decibel => {
+            let range = (MAX_GAIN_MILLIDB - MIN_GAIN_MILLIDB).to_f64() / 1_000.0
+            let worst = MAX_GAIN_LINEAR.to_f64()
+                * (1.0 - std.f64.pow(10.0, -range / (20.0 * max_ramp)))
+            if step > worst { step.to_f32() } else { worst.to_f32() }
+        }
+    }
+}
+
+pub fn GainSmoother.current(s: GainSmoother) -> f32 { s.current }
+
+pub fn GainSmoother.target(s: GainSmoother) -> f32 { s.target }
+
+pub fn GainSmoother.remaining(s: GainSmoother) -> u64 {
+    if s.position < s.length { s.length - s.position } else { 0 }
+}
+
+pub fn GainSmoother.is_settled(s: GainSmoother) -> bool { s.position >= s.length }
+
+pub fn GainSmoother.telemetry(s: GainSmoother) -> GainSmootherTelemetry { s.telemetry }
+
+/// Retarget the ramp; returns the ramp length in samples. Re-sending the
+/// current target does not restart the ramp.
+pub fn GainSmoother.set_target(mut s: GainSmoother, target_millidb: i64) -> u64 {
+    let target = db_to_linear(target_millidb)
+    if target == s.target {
+        return s.remaining()
+    }
+    s.target = target
+    s.target_db = smoother_gain_db(target)
+    s.start = s.current.to_f64()
+    s.start_db = smoother_gain_db(s.current)
+    let distance = std.f64.abs(target.to_f64() - s.current.to_f64())
+    if distance == 0.0 {
+        s.position = 0
+        s.length = 0
+        return 0
+    }
+    let maximum = s.config.max_ramp_samples
+    let step: f64 = s.config.max_step_millionths.to_f64() / 1_000_000.0
+    let ideal: f64 = match s.config.taper {
+        .Linear => std.f64.ceil(distance / step),
+        .Decibel => {
+            let range = std.f64.abs(s.target_db - s.start_db)
+            let loud: f64 = if target > s.current { target.to_f64() } else { s.current.to_f64() }
+            if loud <= step {
+                1.0
+            } else {
+                let per_sample = -std.f64.log10(1.0 - step / loud)
+                if per_sample <= 0.0 { 1.0e18 } else { std.f64.ceil(range / (20.0 * per_sample)) }
+            }
+        }
+    }
+    let length: u64 = if ideal > maximum.to_f64() {
+        s.telemetry.clamped_ramps += 1
+        maximum
+    } else {
+        let n = ideal.to_u64()
+        if n < s.config.min_ramp_samples { s.config.min_ramp_samples } else { n }
+    }
+    s.position = 0
+    s.length = length
+    s.telemetry.retargets += 1
+    length
+}
+
+/// Jump immediately to `millidb`, cancelling any ramp (deliberate discontinuity).
+pub fn GainSmoother.jump_to(mut s: GainSmoother, millidb: i64) {
+    let g = db_to_linear(millidb)
+    let db = smoother_gain_db(g)
+    s.current = g
+    s.target = g
+    s.start = g.to_f64()
+    s.start_db = db
+    s.target_db = db
+    s.position = 0
+    s.length = 0
+    s.telemetry.jumps += 1
+}
+
+fn smoother_value_at(s: GainSmoother, position: u64) -> f32 {
+    if position >= s.length { return s.target }
+    let fraction = position.to_f64() / s.length.to_f64()
+    match s.config.taper {
+        .Linear => (s.start + (s.target.to_f64() - s.start) * fraction).to_f32(),
+        .Decibel => smoother_gain_from_db(s.start_db + (s.target_db - s.start_db) * fraction),
+    }
+}
+
+/// Produce the gain for the next sample.
+pub fn GainSmoother.next_gain(mut s: GainSmoother) -> f32 {
+    if s.position < s.length {
+        s.position += 1
+        s.current = smoother_value_at(s, s.position)
+    }
+    s.current
+}
+
+/// Advance `samples` without producing output; the ramp lands where per-sample
+/// processing would have left it.
+pub fn GainSmoother.skip(mut s: GainSmoother, samples: u64) {
+    if s.position < s.length {
+        s.position += samples
+        if s.position > s.length { s.position = s.length }
+        s.current = smoother_value_at(s, s.position)
+    }
+}
+
+/// Fill `gains` with one gain per sample. Validates length before mutating.
+pub fn GainSmoother.fill(mut s: GainSmoother, mut gains: [f32]) -> () fails { GainSmootherError } {
+    if gains.len() > MAX_BLOCK_FRAMES {
+        fail GainSmootherError.SampleCountOutOfRange { actual: gains.len(), maximum: MAX_BLOCK_FRAMES }
+    }
+    let i: u64 = 0
+    while i < gains.len() {
+        gains[i] = GainSmoother.next_gain(mut s)
+        i += 1
+    }
+}
+
+/// Apply the ramp to interleaved stereo samples in place (one gain step per frame).
+pub fn GainSmoother.apply_stereo(mut s: GainSmoother, mut interleaved: [f32]) -> () fails { GainSmootherError } {
+    let n = interleaved.len()
+    if n % 2 != 0 {
+        fail GainSmootherError.PlaneLengthMismatch { plane: 1, expected: n - 1, actual: n }
+    }
+    let frames = n / 2
+    if frames > MAX_BLOCK_FRAMES {
+        fail GainSmootherError.SampleCountOutOfRange { actual: frames, maximum: MAX_BLOCK_FRAMES }
+    }
+    let i: u64 = 0
+    while i < frames {
+        let g = GainSmoother.next_gain(mut s)
+        interleaved[i * 2] = interleaved[i * 2] * g
+        interleaved[i * 2 + 1] = interleaved[i * 2 + 1] * g
+        i += 1
+    }
+}
+
+/// Apply the ramp to one mono plane in place.
+pub fn GainSmoother.apply_mono(mut s: GainSmoother, mut samples: [f32]) -> () fails { GainSmootherError } {
+    if samples.len() > MAX_BLOCK_FRAMES {
+        fail GainSmootherError.SampleCountOutOfRange { actual: samples.len(), maximum: MAX_BLOCK_FRAMES }
+    }
+    let i: u64 = 0
+    while i < samples.len() {
+        let g = GainSmoother.next_gain(mut s)
+        samples[i] = samples[i] * g
+        i += 1
+    }
+}

@@ -1,0 +1,209 @@
+namespace freemix_cli_main
+
+// Pure argument parsing (`args` are process arguments AFTER argv[0]).
+// Failing functions return `Result<T, CliUsageError>` in Blood's `fails`
+// notation; `run_cli` converts a usage failure into exit code 2 + help hint.
+
+priv fn reject_extra(args: Vec<str>, from: u64) -> () fails { CliUsageError } {
+    if args.len() > from {
+        fail CliUsageError { message: "unexpected argument `${args[from]}`" }
+    }
+}
+
+priv fn require_arg(args: Vec<str>, index: u64, what: str) -> str fails { CliUsageError } {
+    if index >= args.len() {
+        fail CliUsageError { message: "missing ${what}" }
+    }
+    args[index].clone()
+}
+
+priv fn parse_u64_text(text: str, what: str) -> u64 fails { CliUsageError } {
+    try {
+        std.num.parse_u64(text)?
+    } catch {
+        _ => fail CliUsageError { message: "invalid ${what} `${text}`: expected a non-negative integer" }
+    }
+}
+
+priv fn parse_frames(text: str) -> u32 fails { CliUsageError } {
+    let value = parse_u64_text(text.clone(), "frames")?
+    if value > 4_294_967_295u64 {
+        fail CliUsageError { message: "invalid frames `${text}`: exceeds u32 range" }
+    }
+    value.to_u32()
+}
+
+priv fn parse_new(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
+    let path = require_arg(args, 1u64, "project path")?
+    let name = DEFAULT_SHOW_NAME
+    let at = 2u64
+    while at < args.len() {
+        let option = args[at].clone()
+        if option == "--name" {
+            if at + 1u64 >= args.len() {
+                fail CliUsageError { message: "missing value for --name" }
+            }
+            name = args[at + 1u64].clone()
+            if name.trim().is_empty() {
+                fail CliUsageError { message: "--name must not be blank" }
+            }
+            at += 2u64
+        } else {
+            fail CliUsageError { message: "unknown option `${option}`" }
+        }
+    }
+    CliInvocation.New { path, name }
+}
+
+priv fn parse_status(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
+    let path = require_arg(args, 1u64, "project path")?
+    let json = false
+    let at = 2u64
+    while at < args.len() {
+        let option = args[at].clone()
+        if option == "--json" {
+            json = true
+            at += 1u64
+        } else {
+            fail CliUsageError { message: "unknown option `${option}`" }
+        }
+    }
+    CliInvocation.Status { path, json }
+}
+
+priv fn parse_preview(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
+    let path = require_arg(args, 1u64, "project path")?
+    let input = require_arg(args, 2u64, "input id or name")?
+    reject_extra(args, 3u64)?
+    CliInvocation.Preview { path, input }
+}
+
+priv fn parse_cut(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
+    let path = require_arg(args, 1u64, "project path")?
+    reject_extra(args, 2u64)?
+    CliInvocation.Cut { path }
+}
+
+priv fn parse_fade(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
+    let path = require_arg(args, 1u64, "project path")?
+    let frames = DEFAULT_FADE_FRAMES
+    if args.len() >= 3u64 {
+        frames = parse_frames(args[2].clone())?
+        reject_extra(args, 3u64)?
+    }
+    CliInvocation.Fade { path, frames }
+}
+
+priv fn parse_render(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
+    let path = require_arg(args, 1u64, "project path")?
+    let output = require_arg(args, 2u64, "output path")?
+    let width = DEFAULT_RENDER_WIDTH
+    let height = DEFAULT_RENDER_HEIGHT
+    let preview = false
+    let at = 3u64
+    while at < args.len() {
+        let option = args[at].clone()
+        if option == "--width" {
+            if at + 1u64 >= args.len() {
+                fail CliUsageError { message: "missing value for --width" }
+            }
+            width = parse_u64_text(args[at + 1u64].clone(), "width")?
+            at += 2u64
+        } else if option == "--height" {
+            if at + 1u64 >= args.len() {
+                fail CliUsageError { message: "missing value for --height" }
+            }
+            height = parse_u64_text(args[at + 1u64].clone(), "height")?
+            at += 2u64
+        } else if option == "--target" {
+            if at + 1u64 >= args.len() {
+                fail CliUsageError { message: "missing value for --target" }
+            }
+            let target = args[at + 1u64].clone()
+            if target == "program" {
+                preview = false
+            } else if target == "preview" {
+                preview = true
+            } else {
+                fail CliUsageError { message: "invalid render target `${target}`: expected program or preview" }
+            }
+            at += 2u64
+        } else {
+            fail CliUsageError { message: "unknown option `${option}`" }
+        }
+    }
+    CliInvocation.Render { path, output, width, height, preview }
+}
+
+priv fn parse_demo(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
+    let path = require_arg(args, 1u64, "project path")?
+    let output: Option<str> = .None
+    if args.len() >= 3u64 {
+        reject_extra(args, 3u64)?
+        output = .Some(args[2].clone())
+    }
+    CliInvocation.Demo { path, output }
+}
+
+pub fn parse_cli(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
+    if args.len() == 0u64 {
+        fail CliUsageError { message: "missing command" }
+    }
+    let command = args[0].clone()
+    if command == "help" || command == "--help" || command == "-h" {
+        reject_extra(args, 1u64)?
+        return CliInvocation.Help
+    }
+    if command == "new" {
+        return parse_new(args)?
+    }
+    if command == "status" {
+        return parse_status(args)?
+    }
+    if command == "preview" {
+        return parse_preview(args)?
+    }
+    if command == "cut" {
+        return parse_cut(args)?
+    }
+    if command == "fade" {
+        return parse_fade(args)?
+    }
+    if command == "render" {
+        return parse_render(args)?
+    }
+    if command == "demo" {
+        return parse_demo(args)?
+    }
+    fail CliUsageError { message: "unknown command `${command}`" }
+}
+
+pub fn help_text() -> str {
+    let out: str = ""
+    out.push("FreeMix deterministic CLI (pure Blood)\n\n")
+    out.push("Usage:\n")
+    out.push("  freemix-cli new <show.freemix> [--name <name>]\n")
+    out.push("  freemix-cli status <show.freemix> [--json]\n")
+    out.push("  freemix-cli preview <show.freemix> <input-id|input-name>\n")
+    out.push("  freemix-cli cut <show.freemix>\n")
+    out.push("  freemix-cli fade <show.freemix> [frames]\n")
+    out.push("  freemix-cli render <show.freemix> <out.ppm|out.png> [--width N] [--height N] [--target program|preview]\n")
+    out.push("  freemix-cli demo <show.freemix> [out.ppm|out.png]\n")
+    out.push("  freemix-cli help\n\n")
+    out.push("Commands:\n")
+    out.push("  new      Create a fresh .freemix bundle with a four-input simulated show (schema 118).\n")
+    out.push("  status   Print show, revision, Program/Preview inputs, inputs table and recording summary.\n")
+    out.push("  preview  Select the Preview input by id or exact name through the engine reducer.\n")
+    out.push("  cut      Cut Preview to Program through the engine reducer.\n")
+    out.push("  fade     Run a Fade transition to completion (default 30 frames), advancing ticks.\n")
+    out.push("  render   Render the current Program (or --target preview) to binary P6 PPM or PNG.\n")
+    out.push("  demo     Create, save, reload, preview 2, cut, preview 3, fade 4 frames, reload and render.\n\n")
+    out.push("Examples:\n")
+    out.push("  freemix-cli new studio.freemix --name \"Studio Show\"\n")
+    out.push("  freemix-cli preview studio.freemix 2\n")
+    out.push("  freemix-cli cut studio.freemix\n")
+    out.push("  freemix-cli fade studio.freemix 30\n")
+    out.push("  freemix-cli render studio.freemix program.ppm --width 1280 --height 720\n")
+    out.push("  freemix-cli demo demo.freemix program.ppm\n")
+    out
+}

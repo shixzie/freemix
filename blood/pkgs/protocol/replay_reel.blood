@@ -1,0 +1,782 @@
+namespace freemix.protocol
+
+/// Most inputs one project records for replay.
+pub const MAX_REPLAY_RECORD_SOURCES: u64 = 8
+/// Shortest retention window, in seconds.
+pub const MIN_REPLAY_RETENTION_SECONDS: u32 = 10
+/// Longest retention window, in seconds.
+pub const MAX_REPLAY_RETENTION_SECONDS: u32 = 3_600
+/// The retention window of a new project, in seconds.
+pub const DEFAULT_REPLAY_RETENTION_SECONDS: u32 = 600
+/// Longest storage root path, in UTF-8 bytes.
+pub const MAX_REPLAY_STORAGE_ROOT_BYTES: u64 = 1_024
+/// Most Replay inputs one project holds.
+pub const MAX_REPLAY_INPUTS: u64 = 2
+/// Most replay events kept at once.
+pub const MAX_REPLAY_EVENTS: u64 = 64
+/// Most named replay event lists kept at once.
+pub const MAX_REPLAY_LISTS: u64 = 64
+/// Longest replay event name, in UTF-8 bytes.
+pub const MAX_REPLAY_EVENT_NAME_BYTES: u64 = 64
+/// Longest replay event list name, in UTF-8 bytes.
+pub const MAX_REPLAY_LIST_NAME_BYTES: u64 = 128
+/// Most frames one replay step (jog) moves a player either way.
+pub const MAX_REPLAY_STEP_FRAMES: u32 = 600
+/// Most entries one Replay input's playlist holds.
+pub const MAX_REPLAY_PLAYLIST_ENTRIES: u64 = 16
+/// Longest mix back to the live source when a Replay input finishes.
+pub const MAX_REPLAY_AUTO_RETURN_FRAMES: u32 = 300
+/// Longest transition that takes a Replay input to Program.
+pub const MAX_REPLAY_TRANSITION_FRAMES: u32 = 600
+
+pub fn replay_step_is_valid(frames: i32) -> bool {
+    frames != 0
+        && (if frames < 0 { -frames } else { frames }) <= MAX_REPLAY_STEP_FRAMES.to_i32()
+}
+
+pub fn replay_event_name_is_valid(name: str) -> bool {
+    name.len() > 0
+        && name.len() <= MAX_REPLAY_EVENT_NAME_BYTES
+        && no_control_bytes(name)
+        && !blank(name)
+}
+
+pub fn replay_list_name_is_valid(name: str) -> bool {
+    name.len() > 0
+        && name.len() <= MAX_REPLAY_LIST_NAME_BYTES
+        && no_control_bytes(name)
+        && !blank(name)
+}
+
+pub fn replay_storage_root_is_valid(root: str) -> bool {
+    root.len() > 0
+        && root.len() <= MAX_REPLAY_STORAGE_ROOT_BYTES
+        && absolute_path(root)
+        && no_control_bytes(root)
+}
+
+/// True when `text` is empty or only ASCII spaces/tabs/newlines.
+pub fn blank(text: str) -> bool {
+    for i in 0..text.len() {
+        let byte = std.text.byte(text, i)
+        if byte != ' ' && byte != '\t' && byte != '\n' && byte != '\r' {
+            return false
+        }
+    }
+    true
+}
+
+/// True when `path` starts with `/`, `\\`, or a Windows drive prefix.
+pub fn absolute_path(path: str) -> bool {
+    if path.len() == 0 {
+        return false
+    }
+    let first = std.text.byte(path, 0)
+    if first == '/' {
+        return true
+    }
+    if path.len() >= 2 && first == '\\' && std.text.byte(path, 1) == '\\' {
+        return true
+    }
+    if path.len() >= 3 && std.text.byte(path, 1) == ':' {
+        let third = std.text.byte(path, 2)
+        let letter = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')
+        return letter && (third == '/' || third == '\\')
+    }
+    false
+}
+
+/// A Replay input's playback speed.
+@derive(Copy, Eq, Hash, Ord, Show, std.Json)
+pub enum ReplaySpeed {
+    Quarter,
+    Half,
+    ThreeQuarters,
+    Full,
+}
+
+pub fn ReplaySpeed.percent(speed: ReplaySpeed) -> u8 {
+    match speed {
+        .Quarter => 25,
+        .Half => 50,
+        .ThreeQuarters => 75,
+        .Full => 100,
+    }
+}
+
+pub fn ReplaySpeed.quarter_frames(speed: ReplaySpeed) -> u64 {
+    match speed {
+        .Quarter => 1,
+        .Half => 2,
+        .ThreeQuarters => 3,
+        .Full => 4,
+    }
+}
+
+pub fn ReplaySpeed.from_percent(percent: u8) -> Option<ReplaySpeed> {
+    match percent {
+        25 => .Some(.Quarter),
+        50 => .Some(.Half),
+        75 => .Some(.ThreeQuarters),
+        100 => .Some(.Full),
+        _ => .None,
+    }
+}
+
+/// How a Replay input enters Program.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ReplayTransitionKind {
+    Cut,
+    Fade,
+}
+
+pub fn ReplayTransitionKind.token(kind: ReplayTransitionKind) -> str {
+    match kind {
+        .Cut => "cut",
+        .Fade => "fade",
+    }
+}
+
+pub fn ReplayTransitionKind.from_token(token: str) -> Option<ReplayTransitionKind> {
+    match token {
+        "cut" => .Some(.Cut),
+        "fade" => .Some(.Fade),
+        _ => .None,
+    }
+}
+
+/// The transition a Replay input takes to Program.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReplayTransition {
+    pub kind: ReplayTransitionKind,
+    pub duration_frames: u32,
+}
+
+pub fn ReplayTransition.cut() -> ReplayTransition {
+    ReplayTransition { kind: .Cut, duration_frames: 0 }
+}
+
+pub fn ReplayTransition.is_valid(transition: ReplayTransition) -> bool {
+    match transition.kind {
+        .Cut => transition.duration_frames == 0,
+        .Fade => transition.duration_frames >= 1
+            && transition.duration_frames <= MAX_REPLAY_TRANSITION_FRAMES,
+    }
+}
+
+/// What a project records for replay and how long it keeps it.
+@derive(Eq, Show, std.Json)
+pub struct ReplaySettings {
+    pub sources: Vec<WireInputId>,
+    pub retention_seconds: u32,
+    pub storage_root: Option<str>,
+    pub auto_return: Option<u32>,
+    pub transition: ReplayTransition,
+}
+
+pub fn ReplaySettings.default() -> ReplaySettings {
+    ReplaySettings {
+        sources: Vec.new(),
+        retention_seconds: DEFAULT_REPLAY_RETENTION_SECONDS,
+        storage_root: .None,
+        auto_return: .None,
+        transition: ReplayTransition.cut(),
+    }
+}
+
+pub fn ReplaySettings.is_valid(settings: ReplaySettings) -> bool {
+    if settings.sources.len() > MAX_REPLAY_RECORD_SOURCES {
+        return false
+    }
+    for i in 0..settings.sources.len() {
+        for j in 0..i {
+            if settings.sources[i] == settings.sources[j] {
+                return false
+            }
+        }
+    }
+    if settings.retention_seconds < MIN_REPLAY_RETENTION_SECONDS
+        || settings.retention_seconds > MAX_REPLAY_RETENTION_SECONDS
+    {
+        return false
+    }
+    match settings.storage_root {
+        .Some(root) => if !replay_storage_root_is_valid(root) {
+            return false
+        },
+        .None => (),
+    }
+    match settings.auto_return {
+        .Some(frames) => if frames > MAX_REPLAY_AUTO_RETURN_FRAMES {
+            return false
+        },
+        .None => (),
+    }
+    ReplayTransition.is_valid(settings.transition)
+}
+
+/// How the server feeds its replay recording.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ReplayFeed {
+    Synthetic,
+    Recorded,
+}
+
+pub fn ReplayFeed.token(feed: ReplayFeed) -> str {
+    match feed {
+        .Synthetic => "synthetic",
+        .Recorded => "recorded",
+    }
+}
+
+pub fn ReplayFeed.from_token(token: str) -> Option<ReplayFeed> {
+    match token {
+        "synthetic" => .Some(.Synthetic),
+        "recorded" => .Some(.Recorded),
+        _ => .None,
+    }
+}
+
+/// One entry in a Replay input's playlist.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ReplayPlaylistEntry {
+    pub event: u32,
+    pub angle: Option<WireInputId>,
+    pub speed: ReplaySpeed,
+}
+
+/// One entry when a client installs an event list.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ReplayListEntry {
+    pub event: u32,
+    pub angle: Option<WireInputId>,
+    pub marks: Option<ReplayMarks>,
+    pub speed: Option<ReplaySpeed>,
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ReplayMarks {
+    pub in_frame: u64,
+    pub out_frame: u64,
+}
+
+/// One recorded source's retained media.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReplaySourceStatus {
+    pub input: WireInputId,
+    pub segments: u32,
+    pub bytes: u64,
+    pub first_frame: Option<u64>,
+    pub last_frame: Option<u64>,
+}
+
+/// One captured replay event.
+@derive(Eq, Show, std.Json)
+pub struct ReplayEventStatus {
+    pub id: u32,
+    pub name: str,
+    pub in_frame: u64,
+    pub out_frame: u64,
+    pub angles: Vec<WireInputId>,
+    pub complete: bool,
+}
+
+/// One server event list as clients see it.
+@derive(Eq, Show, std.Json)
+pub struct ReplayListStatus {
+    pub id: u32,
+    pub name: str,
+    pub entries: Vec<ReplayListEntry>,
+}
+
+/// One Replay input's player.
+@derive(Eq, Show, std.Json)
+pub struct ReplayPlayerStatus {
+    pub input: WireInputId,
+    pub event: Option<u32>,
+    pub angle: Option<WireInputId>,
+    pub speed: ReplaySpeed,
+    pub rate_milli: i32,
+    pub shuttling: bool,
+    pub playing: bool,
+    pub frame: Option<u64>,
+    pub playlist: Vec<ReplayPlaylistEntry>,
+    pub playlist_index: Option<u32>,
+    pub linked: Option<WireInputId>,
+    pub live: bool,
+}
+
+/// How close the replay storage root is to full.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ReplayStorageLevel {
+    Ok,
+    Warning,
+    Critical,
+    Full,
+}
+
+pub fn ReplayStorageLevel.token(level: ReplayStorageLevel) -> str {
+    match level {
+        .Ok => "ok",
+        .Warning => "warning",
+        .Critical => "critical",
+        .Full => "full",
+    }
+}
+
+pub fn ReplayStorageLevel.from_token(token: str) -> Option<ReplayStorageLevel> {
+    match token {
+        "ok" => .Some(.Ok),
+        "warning" => .Some(.Warning),
+        "critical" => .Some(.Critical),
+        "full" => .Some(.Full),
+        _ => .None,
+    }
+}
+
+/// A drive's SMART self-assessment.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ReplaySmartHealth {
+    Passed,
+    Warning,
+    Failed,
+    Unknown,
+}
+
+pub fn ReplaySmartHealth.token(health: ReplaySmartHealth) -> str {
+    match health {
+        .Passed => "passed",
+        .Warning => "warning",
+        .Failed => "failed",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn ReplaySmartHealth.from_token(token: str) -> Option<ReplaySmartHealth> {
+    match token {
+        "passed" => .Some(.Passed),
+        "warning" => .Some(.Warning),
+        "failed" => .Some(.Failed),
+        "unknown" => .Some(.Unknown),
+        _ => .None,
+    }
+}
+
+/// The SMART health of the drive holding the replay root.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReplaySmartStatus {
+    pub health: ReplaySmartHealth,
+    pub temperature_celsius: Option<u16>,
+    pub percentage_used: Option<u8>,
+}
+
+/// Free space and predicted recording time of the replay root.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReplayStorageStatus {
+    pub free_bytes: u64,
+    pub bytes_per_second: u64,
+    pub remaining_seconds: Option<u64>,
+    pub level: ReplayStorageLevel,
+    pub smart: Option<ReplaySmartStatus>,
+}
+
+/// One replay command.
+@derive(Eq, Show, std.Json)
+pub enum ReplayOperation {
+    Configure { settings: ReplaySettings }
+    MarkIn
+    MarkOut
+    CaptureMarks { name: Option<str> }
+    CaptureLast { seconds: u8 }
+    RenameEvent { event: u32, name: str }
+    DeleteEvent { event: u32 }
+    Cue { input: WireInputId, event: u32, angle: Option<WireInputId> }
+    Angle { input: WireInputId, angle: WireInputId }
+    Play { input: WireInputId, speed: ReplaySpeed }
+    Pause { input: WireInputId }
+    Step { input: WireInputId, frames: i32 }
+    Link { input: WireInputId, linked: Option<WireInputId> }
+    Live { input: WireInputId, live: bool }
+    PlaylistSet { input: WireInputId, entries: Vec<ReplayPlaylistEntry> }
+    PlaylistFromList { input: WireInputId, list: u32 }
+    PlaylistNext { input: WireInputId }
+    PlaylistPrev { input: WireInputId }
+    Return { input: WireInputId, to: WireInputId }
+}
+
+pub fn ReplayOperation.token(op: ReplayOperation) -> str {
+    match op {
+        .Configure { .. } => "replay_configure",
+        .MarkIn => "replay_mark_in",
+        .MarkOut => "replay_mark_out",
+        .CaptureMarks { .. } => "replay_capture_marks",
+        .CaptureLast { .. } => "replay_capture_last",
+        .RenameEvent { .. } => "replay_event_rename",
+        .DeleteEvent { .. } => "replay_event_delete",
+        .Cue { .. } => "replay_cue",
+        .Angle { .. } => "replay_angle",
+        .Play { .. } => "replay_play",
+        .Pause { .. } => "replay_pause",
+        .Step { .. } => "replay_step",
+        .Link { .. } => "replay_link",
+        .Live { .. } => "replay_live",
+        .PlaylistSet { .. } => "replay_playlist_set",
+        .PlaylistFromList { .. } => "replay_playlist_from_list",
+        .PlaylistNext { .. } => "replay_playlist_next",
+        .PlaylistPrev { .. } => "replay_playlist_prev",
+        .Return { .. } => "replay_return",
+    }
+}
+
+/// Lossy, latest-wins replay status.
+@derive(Eq, Show, std.Json)
+pub struct ReplayStatusMessage {
+    pub server: ServerIdentity,
+    pub sequence: u64,
+    pub request_id: Option<str>,
+    pub feed: ReplayFeed,
+    pub settings: ReplaySettings,
+    pub root: str,
+    pub live_frame: Option<u64>,
+    pub mark_in: Option<u64>,
+    pub mark_out: Option<u64>,
+    pub recorded: Vec<ReplaySourceStatus>,
+    pub events: Vec<ReplayEventStatus>,
+    pub lists: Vec<ReplayListStatus>,
+    pub players: Vec<ReplayPlayerStatus>,
+    pub storage: Option<ReplayStorageStatus>,
+}
+
+pub fn ReplayStatusMessage.validate(msg: ReplayStatusMessage) -> () fails { WireError } {
+    match msg.request_id {
+        .None => (),
+        .Some(request_id) => validate_request_id(request_id)?,
+    }
+    if !ReplaySettings.is_valid(msg.settings) {
+        fail WireError.InvalidField { field: "settings", value: "invalid" }
+    }
+    if msg.recorded.len() > MAX_REPLAY_EVENTS {
+        fail WireError.TooManyItems {
+            field: "recorded",
+            count: msg.recorded.len(),
+            maximum: MAX_REPLAY_EVENTS,
+        }
+    }
+    if msg.events.len() > MAX_REPLAY_EVENTS {
+        fail WireError.TooManyItems {
+            field: "events",
+            count: msg.events.len(),
+            maximum: MAX_REPLAY_EVENTS,
+        }
+    }
+    for event in msg.events {
+        if !replay_event_name_is_valid(event.name) {
+            fail WireError.InvalidField { field: "events", value: event.name.clone() }
+        }
+        if event.out_frame <= event.in_frame {
+            fail WireError.InvalidField { field: "events", value: "${event.id}" }
+        }
+    }
+    if msg.lists.len() > MAX_REPLAY_LISTS {
+        fail WireError.TooManyItems {
+            field: "lists",
+            count: msg.lists.len(),
+            maximum: MAX_REPLAY_LISTS,
+        }
+    }
+    for list in msg.lists {
+        if !replay_list_name_is_valid(list.name) {
+            fail WireError.InvalidField { field: "lists", value: list.name.clone() }
+        }
+    }
+    if msg.players.len() > MAX_REPLAY_INPUTS {
+        fail WireError.TooManyItems {
+            field: "players",
+            count: msg.players.len(),
+            maximum: MAX_REPLAY_INPUTS,
+        }
+    }
+    for player in msg.players {
+        if player.playlist.len() > MAX_REPLAY_PLAYLIST_ENTRIES {
+            fail WireError.TooManyItems {
+                field: "players",
+                count: player.playlist.len(),
+                maximum: MAX_REPLAY_PLAYLIST_ENTRIES,
+            }
+        }
+    }
+}
+
+/// Asks for a [`ReplayStatusMessage`].
+@derive(Eq, Hash, Show, std.Json)
+pub struct ReplayStatusRequest {
+    pub request_id: str,
+}
+
+pub fn ReplayStatusRequest.validate(req: ReplayStatusRequest) -> () fails { WireError } {
+    validate_request_id(req.request_id)?
+}
+
+/// Most reels one project holds.
+pub const MAX_REELS: u64 = 8
+/// Most clips one reel holds.
+pub const MAX_REEL_CLIPS: u64 = 64
+/// Longest reel name, in UTF-8 bytes.
+pub const MAX_REEL_NAME_BYTES: u64 = 64
+/// Longest reel export path, in UTF-8 bytes.
+pub const MAX_REEL_PATH_BYTES: u64 = 1_024
+/// Largest trim before or after an event mark, in frames.
+pub const MAX_REEL_TRIM_FRAMES: u32 = 3_600 * 60
+/// Longest dissolve between two clips, in frames.
+pub const MAX_REEL_DISSOLVE_FRAMES: u32 = 600
+/// Longest music bed path, in UTF-8 bytes.
+pub const MAX_REEL_MUSIC_PATH_BYTES: u64 = 512
+/// The music bed level and ducked level, in percent.
+pub const MAX_REEL_MUSIC_PERCENT: u8 = 100
+/// Most export jobs one reel status lists.
+pub const MAX_REEL_EXPORTS: u64 = 8
+/// Longest reel status error or export failure, in UTF-8 bytes.
+pub const MAX_REEL_ERROR_BYTES: u64 = 160
+
+/// One clip of a highlight reel.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub struct ReelClip {
+    pub event: u32,
+    pub angle: WireInputId,
+    pub trim_in_frames: u32,
+    pub trim_out_frames: u32,
+    pub speed_percent: u8,
+    pub reverse: bool,
+    pub dissolve_frames: u32,
+}
+
+/// A highlight reel's music bed.
+@derive(Eq, Hash, Show, std.Json)
+pub struct ReelMusic {
+    pub path: str,
+    pub level_percent: u8,
+    pub duck_percent: u8,
+}
+
+pub fn ReelMusic.is_valid(music: ReelMusic) -> bool {
+    music.path.len() <= MAX_REEL_MUSIC_PATH_BYTES
+        && reel_export_path_is_valid(music.path)
+        && music.level_percent <= MAX_REEL_MUSIC_PERCENT
+        && music.duck_percent <= MAX_REEL_MUSIC_PERCENT
+}
+
+/// One highlight reel definition.
+@derive(Eq, Hash, Show, std.Json)
+pub struct ReelSpec {
+    pub id: u64,
+    pub name: str,
+    pub clips: Vec<ReelClip>,
+    pub music: Option<ReelMusic>,
+}
+
+pub fn clip_dissolve_is_valid(index: u64, frames: u32) -> bool {
+    if index == 0 {
+        frames == 0
+    } else {
+        frames <= MAX_REEL_DISSOLVE_FRAMES
+    }
+}
+
+pub fn reel_name_is_valid(name: str) -> bool {
+    name.len() > 0
+        && name.len() <= MAX_REEL_NAME_BYTES
+        && !blank(name)
+        && no_control_bytes(name)
+}
+
+pub fn reel_error_is_valid(text: str) -> bool {
+    text.len() > 0
+        && text.len() <= MAX_REEL_ERROR_BYTES
+        && !blank(text)
+        && no_control_bytes(text)
+}
+
+pub fn reel_export_path_is_valid(path: str) -> bool {
+    path.len() > 0
+        && path.len() <= MAX_REEL_PATH_BYTES
+        && absolute_path(path)
+        && no_control_bytes(path)
+}
+
+pub fn ReelSpec.validate(spec: ReelSpec) -> () fails { WireError } {
+    if spec.clips.len() > MAX_REEL_CLIPS {
+        fail WireError.TooManyItems {
+            field: "clips",
+            count: spec.clips.len(),
+            maximum: MAX_REEL_CLIPS,
+        }
+    }
+    if spec.clips.len() == 0 {
+        fail WireError.InvalidField { field: "clips", value: "empty" }
+    }
+    if !reel_name_is_valid(spec.name) {
+        fail WireError.InvalidField { field: "name", value: spec.name.clone() }
+    }
+    match spec.music {
+        .None => (),
+        .Some(music) => if !ReelMusic.is_valid(music) {
+            fail WireError.InvalidField { field: "music", value: music.path.clone() }
+        },
+    }
+    for i in 0..spec.clips.len() {
+        let clip = spec.clips[i]
+        if !clip_dissolve_is_valid(i, clip.dissolve_frames) {
+            fail WireError.InvalidField { field: "clips", value: "${i}" }
+        }
+        if ReplaySpeed.from_percent(clip.speed_percent) is .None {
+            fail WireError.InvalidField { field: "speed_percent", value: "${clip.speed_percent}" }
+        }
+        if clip.trim_in_frames > MAX_REEL_TRIM_FRAMES || clip.trim_out_frames > MAX_REEL_TRIM_FRAMES {
+            fail WireError.OutOfBounds {
+                field: "clips",
+                value: clip.trim_in_frames.to_u64(),
+                maximum: MAX_REEL_TRIM_FRAMES.to_u64(),
+            }
+        }
+    }
+}
+
+/// One highlight reel command.
+@derive(Eq, Show, std.Json)
+pub enum ReelOperation {
+    Set { spec: ReelSpec }
+    Delete { reel: u64 }
+    Export { job: u64, reel: u64, destination: str }
+    CancelExport { job: u64 }
+    ForgetExport { job: u64 }
+}
+
+pub fn ReelOperation.token(op: ReelOperation) -> str {
+    match op {
+        .Set { .. } => "reel_set",
+        .Delete { .. } => "reel_delete",
+        .Export { .. } => "reel_export",
+        .CancelExport { .. } => "reel_export_cancel",
+        .ForgetExport { .. } => "reel_export_forget",
+    }
+}
+
+/// One export job's state.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ReelExportState {
+    Deferred,
+    Queued,
+    Running,
+    Finalizing,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+pub fn ReelExportState.token(state: ReelExportState) -> str {
+    match state {
+        .Deferred => "deferred",
+        .Queued => "queued",
+        .Running => "running",
+        .Finalizing => "finalizing",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+pub fn ReelExportState.from_token(token: str) -> Option<ReelExportState> {
+    match token {
+        "deferred" => .Some(.Deferred),
+        "queued" => .Some(.Queued),
+        "running" => .Some(.Running),
+        "finalizing" => .Some(.Finalizing),
+        "completed" => .Some(.Completed),
+        "failed" => .Some(.Failed),
+        "cancelled" => .Some(.Cancelled),
+        _ => .None,
+    }
+}
+
+/// One project reel and the runtime facts about it.
+@derive(Eq, Show, std.Json)
+pub struct ReelStatus {
+    pub id: u64,
+    pub spec: ReelSpec,
+    pub total_frames: Option<u64>,
+    pub error: Option<str>,
+}
+
+/// One export job.
+@derive(Eq, Show, std.Json)
+pub struct ReelExportStatus {
+    pub job: u64,
+    pub reel: u64,
+    pub destination: str,
+    pub state: ReelExportState,
+    pub completed_frames: u64,
+    pub total_frames: Option<u64>,
+    pub bytes: Option<u64>,
+    pub failure: Option<str>,
+}
+
+/// Lossy, latest-wins highlight reel status.
+@derive(Eq, Show, std.Json)
+pub struct ReelStatusMessage {
+    pub server: ServerIdentity,
+    pub sequence: u64,
+    pub request_id: Option<str>,
+    pub reels: Vec<ReelStatus>,
+    pub exports: Vec<ReelExportStatus>,
+}
+
+pub fn ReelStatusMessage.validate(msg: ReelStatusMessage) -> () fails { WireError } {
+    match msg.request_id {
+        .None => (),
+        .Some(request_id) => validate_request_id(request_id)?,
+    }
+    if msg.reels.len() > MAX_REELS {
+        fail WireError.TooManyItems {
+            field: "reels",
+            count: msg.reels.len(),
+            maximum: MAX_REELS,
+        }
+    }
+    for reel in msg.reels {
+        ReelSpec.validate(reel.spec.clone())?
+        match reel.error {
+            .Some(error) => if !reel_error_is_valid(error) {
+                fail WireError.InvalidField { field: "error", value: error.clone() }
+            },
+            .None => (),
+        }
+    }
+    if msg.exports.len() > MAX_REEL_EXPORTS {
+        fail WireError.TooManyItems {
+            field: "exports",
+            count: msg.exports.len(),
+            maximum: MAX_REEL_EXPORTS,
+        }
+    }
+    for job in msg.exports {
+        if !reel_export_path_is_valid(job.destination) {
+            fail WireError.InvalidField { field: "destination", value: job.destination.clone() }
+        }
+        match job.failure {
+            .Some(failure) => if !reel_error_is_valid(failure) {
+                fail WireError.InvalidField { field: "failure", value: failure.clone() }
+            },
+            .None => (),
+        }
+    }
+}
+
+/// Asks for a [`ReelStatusMessage`].
+@derive(Eq, Hash, Show, std.Json)
+pub struct ReelStatusRequest {
+    pub request_id: str,
+}
+
+pub fn ReelStatusRequest.validate(req: ReelStatusRequest) -> () fails { WireError } {
+    validate_request_id(req.request_id)?
+}

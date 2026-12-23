@@ -1,0 +1,717 @@
+namespace freemix.audio
+
+/// What a destination take sources its audio from.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TakeSource {
+    Strip(u64)
+    Bus(MixBus)
+}
+
+/// Validate that a take does not feed a bus's own output back into itself.
+pub fn validate_take(bus: MixBus, source: TakeSource) -> () fails { AudioMixError } {
+    match source {
+        .Strip(id) => if id == 0 { fail AudioMixError.UnknownStrip { id: id } },
+        .Bus(src) => if src == bus { fail AudioMixError.SelfFeedback { bus: bus } },
+    }
+}
+
+/// Per-bus peak/RMS meter with hold and decay ballistics.
+@derive(Copy, Show)
+pub struct MeterState {
+    pub peak: f32
+    pub peak_hold: f32
+    pub hold_remaining: u64
+    pub rms: f32
+}
+
+pub fn MeterState.new() -> MeterState {
+    MeterState { peak: 0.0, peak_hold: 0.0, hold_remaining: 0, rms: 0.0 }
+}
+
+pub fn MeterState.silent() -> MeterState {
+    MeterState.new()
+}
+
+/// Return an updated meter after observing a block's peak and RMS.
+/// `decay` in (0, 1] is the per-block decay factor; `hold_blocks` keeps the
+/// held peak before decaying it.
+pub fn MeterState.observed(m: MeterState, block_peak: f32, block_rms: f32, decay: f32, hold_blocks: u64) -> MeterState {
+    let p = if block_peak > m.peak { block_peak } else { m.peak * decay }
+    let hold = m.peak_hold
+    let remaining = m.hold_remaining
+    if block_peak >= hold {
+        hold = block_peak
+        remaining = hold_blocks
+    } else if remaining > 0 {
+        remaining -= 1
+    } else {
+        hold = hold * decay
+    }
+    let rms = if block_rms > m.rms { block_rms } else { m.rms * decay + block_rms * (1.0 - decay) }
+    MeterState { peak: p, peak_hold: hold, hold_remaining: remaining, rms: rms }
+}
+
+pub fn MeterState.peak_db(m: MeterState) -> f32 {
+    if m.peak <= 0.0 { -120.0 } else { 20.0 * std.f32.log10(m.peak) }
+}
+
+pub fn MeterState.rms_db(m: MeterState) -> f32 {
+    if m.rms <= 0.0 { -120.0 } else { 20.0 * std.f32.log10(m.rms) }
+}
+
+/// Report returned by [[mix_block]].
+@derive(Show)
+pub struct MixReport {
+    pub frames: u64
+    pub strips_present: u64
+    pub strips_audible: u64
+    pub any_solo: bool
+    pub solo_listen: bool
+    pub destinations_rendered: u64
+    pub mix_minus_rendered: u64
+    pub master_peak: f32
+    pub master_rms: f32
+}
+
+fn default_buses() -> [BusState; 8] {
+    [
+        BusState { gain_millidb: 0, muted: false },
+        BusState { gain_millidb: 0, muted: false },
+        BusState { gain_millidb: 0, muted: false },
+        BusState { gain_millidb: 0, muted: false },
+        BusState { gain_millidb: 0, muted: false },
+        BusState { gain_millidb: 0, muted: false },
+        BusState { gain_millidb: 0, muted: false },
+        BusState { gain_millidb: 0, muted: false },
+    ]
+}
+
+fn default_afv_groups() -> [AfvGroup; 8] {
+    [
+        AfvGroup { video_present: false, gain_millidb: 0 },
+        AfvGroup { video_present: false, gain_millidb: 0 },
+        AfvGroup { video_present: false, gain_millidb: 0 },
+        AfvGroup { video_present: false, gain_millidb: 0 },
+        AfvGroup { video_present: false, gain_millidb: 0 },
+        AfvGroup { video_present: false, gain_millidb: 0 },
+        AfvGroup { video_present: false, gain_millidb: 0 },
+        AfvGroup { video_present: false, gain_millidb: 0 },
+    ]
+}
+
+fn default_bus_meters() -> [MeterState; 8] {
+    [
+        MeterState.new(),
+        MeterState.new(),
+        MeterState.new(),
+        MeterState.new(),
+        MeterState.new(),
+        MeterState.new(),
+        MeterState.new(),
+        MeterState.new(),
+    ]
+}
+
+/// Full deterministic mixer state machine.
+pub struct MixerState {
+    pub sample_rate_hz: u64
+    pub solo_mode: SoloMode
+    pub video_present: bool
+    pub strips: Vec<Strip>
+    pub groups: Vec<MixGroup>
+    pub buses: [BusState; 8]
+    pub afv_groups: [AfvGroup; 8]
+    pub destinations: Vec<BusDestination>
+    pub bus_meters: [MeterState; 8]
+    pub strip_meters: Vec<MeterState>
+    pub meter_decay_millionths: u64
+    pub meter_hold_blocks: u64
+    pub monitor_gain_millidb: i64
+    pub monitor_dimmed: bool
+    pub blocks_processed: u64
+}
+
+pub fn MixerState.new(sample_rate_hz: u64) -> MixerState fails { AudioMixError } {
+    validate_rate(sample_rate_hz)?
+    MixerState {
+        sample_rate_hz: sample_rate_hz,
+        solo_mode: .InPlace,
+        video_present: false,
+        strips: Vec.with_capacity(MAX_STRIPS),
+        groups: Vec.with_capacity(MAX_GROUPS),
+        buses: default_buses(),
+        afv_groups: default_afv_groups(),
+        destinations: Vec.with_capacity(MAX_DESTINATIONS),
+        bus_meters: default_bus_meters(),
+        strip_meters: Vec.with_capacity(MAX_STRIPS),
+        meter_decay_millionths: 800_000,
+        meter_hold_blocks: 4,
+        monitor_gain_millidb: 0,
+        monitor_dimmed: false,
+        blocks_processed: 0,
+    }
+}
+
+pub fn MixerState.strip_index(m: MixerState, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < m.strips.len() {
+        if m.strips[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn MixerState.group_index(m: MixerState, id: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < m.groups.len() {
+        if m.groups[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn MixerState.get_strip(m: MixerState, id: u64) -> Option<Strip> {
+    match MixerState.strip_index(m, id) {
+        .Some(i) => .Some(m.strips[i].clone()),
+        .None => .None,
+    }
+}
+
+pub fn MixerState.add_strip(mut m: MixerState, id: u64) -> u64 fails { AudioMixError } {
+    if id == 0 { fail AudioMixError.InvalidId { value: id } }
+    if MixerState.strip_index(m, id) is .Some(_) {
+        fail AudioMixError.DuplicateStrip { id: id }
+    }
+    if m.strips.len() >= MAX_STRIPS {
+        fail AudioMixError.StripLimit { maximum: MAX_STRIPS }
+    }
+    m.strips.push(strip_default(id))
+    m.strip_meters.push(MeterState.new())
+    m.strips.len() - 1
+}
+
+pub fn MixerState.remove_strip(mut m: MixerState, id: u64) -> () fails { AudioMixError } {
+    let idx = match MixerState.strip_index(m, id) {
+        .Some(i) => i,
+        .None => fail AudioMixError.UnknownStrip { id: id },
+    }
+    for d in m.destinations {
+        if d.mix_minus is .Some(x) && x == id {
+            fail AudioMixError.StripInUse { strip: id, destination: d.destination }
+        }
+    }
+    let new_strips: Vec<Strip> = Vec.with_capacity(m.strips.len())
+    let new_meters: Vec<MeterState> = Vec.with_capacity(m.strip_meters.len())
+    let i: u64 = 0
+    while i < m.strips.len() {
+        if i != idx {
+            new_strips.push(m.strips[i].clone())
+            new_meters.push(m.strip_meters[i])
+        }
+        i += 1
+    }
+    m.strips = new_strips
+    m.strip_meters = new_meters
+}
+
+pub fn MixerState.set_strip_gain(mut m: MixerState, id: u64, millidb: i64) -> () fails { AudioMixError } {
+    validate_gain(millidb)?
+    let i = match MixerState.strip_index(m, id) { .Some(i) => i, .None => fail AudioMixError.UnknownStrip { id: id } }
+    m.strips[i].gain_millidb = millidb
+}
+
+pub fn MixerState.set_strip_pan(mut m: MixerState, id: u64, milli: i64) -> () fails { AudioMixError } {
+    validate_pan(milli)?
+    let i = match MixerState.strip_index(m, id) { .Some(i) => i, .None => fail AudioMixError.UnknownStrip { id: id } }
+    m.strips[i].pan_milli = milli
+}
+
+pub fn MixerState.set_strip_balance(mut m: MixerState, id: u64, milli: i64) -> () fails { AudioMixError } {
+    validate_pan(milli)?
+    let i = match MixerState.strip_index(m, id) { .Some(i) => i, .None => fail AudioMixError.UnknownStrip { id: id } }
+    m.strips[i].balance_milli = milli
+}
+
+pub fn MixerState.set_strip_mute(mut m: MixerState, id: u64, muted: bool) -> () fails { AudioMixError } {
+    let i = match MixerState.strip_index(m, id) { .Some(i) => i, .None => fail AudioMixError.UnknownStrip { id: id } }
+    m.strips[i].muted = muted
+}
+
+pub fn MixerState.set_strip_solo(mut m: MixerState, id: u64, solo: bool) -> () fails { AudioMixError } {
+    let i = match MixerState.strip_index(m, id) { .Some(i) => i, .None => fail AudioMixError.UnknownStrip { id: id } }
+    m.strips[i].solo = solo
+}
+
+pub fn MixerState.set_strip_solo_safe(mut m: MixerState, id: u64, safe: bool) -> () fails { AudioMixError } {
+    let i = match MixerState.strip_index(m, id) { .Some(i) => i, .None => fail AudioMixError.UnknownStrip { id: id } }
+    m.strips[i].solo_safe = safe
+}
+
+pub fn MixerState.set_strip_monitor_solo(mut m: MixerState, id: u64, on: bool) -> () fails { AudioMixError } {
+    let i = match MixerState.strip_index(m, id) { .Some(i) => i, .None => fail AudioMixError.UnknownStrip { id: id } }
+    m.strips[i].monitor_solo = on
+}
+
+pub fn MixerState.set_strip_follow_video(mut m: MixerState, id: u64, follow: bool) -> () fails { AudioMixError } {
+    let i = match MixerState.strip_index(m, id) { .Some(i) => i, .None => fail AudioMixError.UnknownStrip { id: id } }
+    m.strips[i].follow_video = follow
+}
+
+pub fn MixerState.set_strip_afv_group(mut m: MixerState, id: u64, group: u64) -> () fails { AudioMixError } {
+    if group > MAX_AFV_GROUPS { fail AudioMixError.AfvGroupOutOfRange { group: group } }
+    let i = match MixerState.strip_index(m, id) { .Some(i) => i, .None => fail AudioMixError.UnknownStrip { id: id } }
+    m.strips[i].afv_group = group
+}
+
+pub fn MixerState.set_strip_group(mut m: MixerState, id: u64, group_id: u64) -> () fails { AudioMixError } {
+    if group_id != 0 && MixerState.group_index(m, group_id) is .None {
+        fail AudioMixError.UnknownGroup { id: group_id }
+    }
+    let i = match MixerState.strip_index(m, id) { .Some(i) => i, .None => fail AudioMixError.UnknownStrip { id: id } }
+    m.strips[i].group_id = group_id
+}
+
+pub fn MixerState.set_send(mut m: MixerState, id: u64, bus: MixBus, send: StripSend) -> () fails { AudioMixError } {
+    validate_gain(send.level_millidb)?
+    let i = match MixerState.strip_index(m, id) { .Some(i) => i, .None => fail AudioMixError.UnknownStrip { id: id } }
+    m.strips[i].sends[bus.index()] = send
+}
+
+pub fn MixerState.send(m: MixerState, id: u64, bus: MixBus) -> Option<StripSend> {
+    match MixerState.strip_index(m, id) {
+        .Some(i) => .Some(m.strips[i].sends[bus.index()]),
+        .None => .None,
+    }
+}
+
+pub fn MixerState.set_solo_mode(mut m: MixerState, mode: SoloMode) {
+    m.solo_mode = mode
+}
+
+pub fn MixerState.set_video_present(mut m: MixerState, present: bool) {
+    m.video_present = present
+}
+
+pub fn MixerState.set_afv_group(
+    mut m: MixerState,
+    group: u64,
+    video_present: bool,
+    gain_millidb: i64,
+) -> () fails { AudioMixError } {
+    if group == 0 || group > MAX_AFV_GROUPS { fail AudioMixError.AfvGroupOutOfRange { group: group } }
+    validate_gain(gain_millidb)?
+    m.afv_groups[group - 1] = AfvGroup { video_present: video_present, gain_millidb: gain_millidb }
+}
+
+pub fn MixerState.add_group(mut m: MixerState, id: u64, gain_millidb: i64) -> () fails { AudioMixError } {
+    if id == 0 { fail AudioMixError.InvalidId { value: id } }
+    validate_gain(gain_millidb)?
+    if MixerState.group_index(m, id) is .Some(_) { fail AudioMixError.DuplicateStrip { id: id } }
+    if m.groups.len() >= MAX_GROUPS { fail AudioMixError.GroupLimit { maximum: MAX_GROUPS } }
+    m.groups.push(MixGroup { id: id, gain_millidb: gain_millidb, muted: false, solo: false })
+}
+
+pub fn MixerState.set_group_gain(mut m: MixerState, id: u64, gain_millidb: i64) -> () fails { AudioMixError } {
+    validate_gain(gain_millidb)?
+    let i = match MixerState.group_index(m, id) { .Some(i) => i, .None => fail AudioMixError.UnknownGroup { id: id } }
+    m.groups[i].gain_millidb = gain_millidb
+}
+
+pub fn MixerState.set_group_mute(mut m: MixerState, id: u64, muted: bool) -> () fails { AudioMixError } {
+    let i = match MixerState.group_index(m, id) { .Some(i) => i, .None => fail AudioMixError.UnknownGroup { id: id } }
+    m.groups[i].muted = muted
+}
+
+pub fn MixerState.set_group_solo(mut m: MixerState, id: u64, solo: bool) -> () fails { AudioMixError } {
+    let i = match MixerState.group_index(m, id) { .Some(i) => i, .None => fail AudioMixError.UnknownGroup { id: id } }
+    m.groups[i].solo = solo
+}
+
+pub fn MixerState.set_bus_gain(mut m: MixerState, bus: MixBus, gain_millidb: i64) -> () fails { AudioMixError } {
+    validate_gain(gain_millidb)?
+    m.buses[bus.index()].gain_millidb = gain_millidb
+}
+
+pub fn MixerState.set_bus_mute(mut m: MixerState, bus: MixBus, muted: bool) {
+    m.buses[bus.index()].muted = muted
+}
+
+pub fn MixerState.set_monitor_gain(mut m: MixerState, gain_millidb: i64) -> () fails { AudioMixError } {
+    validate_gain(gain_millidb)?
+    m.monitor_gain_millidb = gain_millidb
+}
+
+pub fn MixerState.set_monitor_dim(mut m: MixerState, dimmed: bool) {
+    m.monitor_dimmed = dimmed
+}
+
+pub fn MixerState.set_meter_ballistics(mut m: MixerState, decay_millionths: u64, hold_blocks: u64) -> () fails { AudioMixError } {
+    if decay_millionths == 0 || decay_millionths > 1_000_000 {
+        fail AudioMixError.InvalidDecay { value: decay_millionths.to_i64() }
+    }
+    if hold_blocks > 1_000 {
+        fail AudioMixError.InvalidDecay { value: hold_blocks.to_i64() }
+    }
+    m.meter_decay_millionths = decay_millionths
+    m.meter_hold_blocks = hold_blocks
+}
+
+pub fn MixerState.reset_meters(mut m: MixerState) {
+    let b: u64 = 0
+    while b < 8 { m.bus_meters[b] = MeterState.new(); b += 1 }
+    let i: u64 = 0
+    while i < m.strip_meters.len() { m.strip_meters[i] = MeterState.new(); i += 1 }
+}
+
+/// Add a routed bus destination.
+pub fn MixerState.add_destination(mut m: MixerState, dest: BusDestination) -> () fails { AudioMixError } {
+    if m.destinations.len() >= MAX_DESTINATIONS {
+        fail AudioMixError.DestinationLimit { maximum: MAX_DESTINATIONS }
+    }
+    for d in m.destinations {
+        if d.destination == dest.destination {
+            fail AudioMixError.DuplicateDestination { id: dest.destination }
+        }
+    }
+    match dest.mix_minus {
+        .Some(strip) => {
+            if MixerState.strip_index(m, strip) is .None {
+                fail AudioMixError.UnknownStrip { id: strip }
+            }
+        }
+        .None => {}
+    }
+    m.destinations.push(dest)
+}
+
+pub fn MixerState.remove_destination(mut m: MixerState, id: DestinationKind) -> () fails { AudioMixError } {
+    let new_dest: Vec<BusDestination> = Vec.with_capacity(m.destinations.len())
+    let found = false
+    for d in m.destinations {
+        if d.destination == id { found = true } else { new_dest.push(d) }
+    }
+    if !found { fail AudioMixError.UnknownDestination { id: id } }
+    m.destinations = new_dest
+}
+
+pub fn MixerState.set_destination_mix_minus(mut m: MixerState, id: DestinationKind, strip: Option<u64>) -> () fails { AudioMixError } {
+    match strip {
+        .Some(s) => if MixerState.strip_index(m, s) is .None { fail AudioMixError.UnknownStrip { id: s } },
+        .None => {}
+    }
+    let found = false
+    let i: u64 = 0
+    while i < m.destinations.len() {
+        if m.destinations[i].destination == id {
+            m.destinations[i].mix_minus = strip
+            found = true
+        }
+        i += 1
+    }
+    if !found { fail AudioMixError.UnknownDestination { id: id } }
+}
+
+/// Whether any strip or group is soloed.
+pub fn MixerState.any_solo(m: MixerState) -> bool {
+    let i: u64 = 0
+    while i < m.strips.len() {
+        if m.strips[i].solo { return true }
+        i += 1
+    }
+    let g: u64 = 0
+    while g < m.groups.len() {
+        if m.groups[g].solo { return true }
+        g += 1
+    }
+    false
+}
+
+/// Whether any strip has monitor solo (PFL/AFL selection) engaged.
+pub fn MixerState.any_monitor_solo(m: MixerState) -> bool {
+    let i: u64 = 0
+    while i < m.strips.len() {
+        if m.strips[i].monitor_solo { return true }
+        i += 1
+    }
+    false
+}
+
+/// Whether a strip is soloed directly or through its group.
+pub fn MixerState.strip_soloed(m: MixerState, strip: Strip) -> bool {
+    if strip.solo { return true }
+    if strip.group_id != 0 {
+        match MixerState.group_index(m, strip.group_id) {
+            .Some(gi) => if m.groups[gi].solo { return true },
+            .None => {}
+        }
+    }
+    false
+}
+
+/// Whether a strip is hidden by AFV because its video source is absent.
+pub fn MixerState.afv_active(m: MixerState, strip: Strip) -> bool {
+    if !strip.follow_video { return true }
+    if strip.afv_group == 0 { return m.video_present }
+    if strip.afv_group > MAX_AFV_GROUPS { return true }
+    m.afv_groups[strip.afv_group - 1].video_present
+}
+
+/// Effective strip fader gain including group fader and AFV gain trim,
+/// clamped to the legal milli-dB range.
+pub fn MixerState.effective_gain_millidb(m: MixerState, strip: Strip) -> i64 {
+    let total = strip.gain_millidb
+    if strip.group_id != 0 {
+        match MixerState.group_index(m, strip.group_id) {
+            .Some(gi) => total += m.groups[gi].gain_millidb,
+            .None => {}
+        }
+    }
+    if strip.follow_video && strip.afv_group > 0 && strip.afv_group <= MAX_AFV_GROUPS {
+        let grp = m.afv_groups[strip.afv_group - 1]
+        if grp.video_present {
+            total += grp.gain_millidb
+        } else {
+            total = MIN_GAIN_MILLIDB
+        }
+    }
+    clamp_gain_millidb(total)
+}
+
+/// Whether a strip contributes to Program/Master.
+pub fn MixerState.program_audible(m: MixerState, strip: Strip) -> bool {
+    if strip.muted { return false }
+    if strip.group_id != 0 {
+        match MixerState.group_index(m, strip.group_id) {
+            .Some(gi) => if m.groups[gi].muted { return false },
+            .None => {}
+        }
+    }
+    if !MixerState.afv_active(m, strip) { return false }
+    let any = MixerState.any_solo(m)
+    let listen = SoloMode.listens(m.solo_mode) && any
+    if listen || !any { return true }
+    MixerState.strip_soloed(m, strip) || strip.solo_safe
+}
+
+/// Whether a strip contributes to an aux send (solo never gates aux sends).
+pub fn MixerState.send_audible(m: MixerState, strip: Strip) -> bool {
+    if strip.muted { return false }
+    if strip.group_id != 0 {
+        match MixerState.group_index(m, strip.group_id) {
+            .Some(gi) => if m.groups[gi].muted { return false },
+            .None => {}
+        }
+    }
+    MixerState.afv_active(m, strip)
+}
+
+/// Effective stereo channel coefficients for a strip: fader, group, AFV
+/// trim, pan, and balance combined.
+pub fn MixerState.strip_channel_gains(m: MixerState, strip: Strip) -> (f32, f32) {
+    let fader = db_to_linear(MixerState.effective_gain_millidb(m, strip))
+    let (pl, pr) = pan_coefficients(strip.pan_milli)
+    let (bl, br) = balance_coefficients(strip.balance_milli)
+    (fader * pl * bl, fader * pr * br)
+}
+
+/// Whether the monitor follows solo taps (PFL/AFL) rather than Master.
+pub fn MixerState.monitor_carries_solo(m: MixerState) -> bool {
+    SoloMode.listens(m.solo_mode) && (MixerState.any_solo(m) || MixerState.any_monitor_solo(m))
+}
+
+/// Deterministic block render. Input and output are interleaved stereo:
+/// - `input_ids` names each stereo input block in `input_data`;
+/// - `bus_outputs` is `BUS_COUNT * frames * 2` (Master first, then aux A-G);
+/// - `destination_outputs` is `destinations.len() * frames * 2`;
+/// - `monitor_output` is `frames * 2`.
+/// All outputs are zeroed then accumulated. Meters and the tick counter in
+/// `state` advance once per call.
+pub fn mix_block(
+    mut state: MixerState,
+    samples_per_frame: u64,
+    input_ids: [u64],
+    input_data: [f32],
+    mut bus_outputs: [f32],
+    mut destination_outputs: [f32],
+    mut monitor_output: [f32],
+) -> MixReport fails { AudioMixError } {
+    let frames = samples_per_frame
+    if frames == 0 || frames > MAX_BLOCK_FRAMES {
+        fail AudioMixError.BlockFramesOutOfRange { frames: frames, maximum: MAX_BLOCK_FRAMES }
+    }
+    let stereo = frames * 2
+    let expected_in = input_ids.len() * stereo
+    if input_data.len() != expected_in {
+        fail AudioMixError.InputLengthMismatch { expected: expected_in, actual: input_data.len() }
+    }
+    let expected_bus = BUS_COUNT * stereo
+    if bus_outputs.len() != expected_bus {
+        fail AudioMixError.OutputLengthMismatch { what: "bus", expected: expected_bus, actual: bus_outputs.len() }
+    }
+    let expected_dest = state.destinations.len() * stereo
+    if destination_outputs.len() != expected_dest {
+        fail AudioMixError.OutputLengthMismatch { what: "destination", expected: expected_dest, actual: destination_outputs.len() }
+    }
+    if monitor_output.len() != stereo {
+        fail AudioMixError.OutputLengthMismatch { what: "monitor", expected: stereo, actual: monitor_output.len() }
+    }
+    for i in 0..expected_in {
+        let v = input_data[i]
+        if !std.f32.is_finite(v) { fail AudioMixError.NonFiniteInput { sample: i } }
+        if std.f32.abs(v) > MAX_INPUT_MAGNITUDE { fail AudioMixError.InputOutOfRange { sample: i } }
+    }
+    for i in 0..expected_bus { bus_outputs[i] = 0.0 }
+    for i in 0..expected_dest { destination_outputs[i] = 0.0 }
+    for i in 0..stereo { monitor_output[i] = 0.0 }
+
+    let any_solo = MixerState.any_solo(state)
+    let listen = SoloMode.listens(state.solo_mode) && any_solo
+    let decay = state.meter_decay_millionths.to_f32() / 1_000_000.0
+    let hold_blocks = state.meter_hold_blocks
+    let strips_present: u64 = 0
+    let strips_audible: u64 = 0
+
+    let k: u64 = 0
+    while k < input_ids.len() {
+        let id = input_ids[k]
+        match MixerState.strip_index(state, id) {
+            .None => {}
+            .Some(si) => {
+                strips_present += 1
+                let strip = state.strips[si].clone()
+                let src_base = k * stereo
+                let src = input_data[src_base..src_base + stereo]
+                let program = MixerState.program_audible(state, strip)
+                if program { strips_audible += 1 }
+                let aux_ok = MixerState.send_audible(state, strip)
+                let (gl, gr) = MixerState.strip_channel_gains(state, strip)
+
+                // Bus sends and destination feeds.
+                let b: u64 = 0
+                while b < BUS_COUNT {
+                    let send = strip.sends[b]
+                    if send.enabled {
+                        let audible = if b == 0 { program } else { aux_ok }
+                        let bus_state = state.buses[b]
+                        if audible && !bus_state.muted {
+                            let send_gain = db_to_linear(send.level_millidb)
+                            let bus_gain = db_to_linear(bus_state.gain_millidb)
+                            let (cl, cr) = match send.tap {
+                                .PreFader => (send_gain * bus_gain, send_gain * bus_gain),
+                                .PostFader => (gl * send_gain * bus_gain, gr * send_gain * bus_gain),
+                            }
+                            mix_accumulate_stereo_at(src, cl, cr, mut bus_outputs, b * stereo)
+                            let d: u64 = 0
+                            while d < state.destinations.len() {
+                                let dest = state.destinations[d]
+                                if dest.bus.index() == b {
+                                    let excluded = false
+                                    match dest.mix_minus {
+                                        .Some(x) => if x == strip.id { excluded = true },
+                                        .None => {}
+                                    }
+                                    if !excluded {
+                                        mix_accumulate_stereo_at(src, cl, cr, mut destination_outputs, d * stereo)
+                                    }
+                                }
+                                d += 1
+                            }
+                        }
+                    }
+                    b += 1
+                }
+
+                // Strip meter follows its post-fader input contribution.
+                let raw_peak = peak_abs_simd(src)
+                let raw_sq = sum_squares_simd(src)
+                let raw_rms = std.f32.sqrt(raw_sq / stereo.to_f32())
+                let gpeak = std.f32.max(std.f32.abs(gl), std.f32.abs(gr))
+                state.strip_meters[si] = MeterState.observed(
+                    state.strip_meters[si],
+                    raw_peak * gpeak,
+                    raw_rms * gpeak,
+                    decay,
+                    hold_blocks,
+                )
+            }
+        }
+        k += 1
+    }
+
+    // Monitor bus.
+    let monitor_gain = db_to_linear(state.monitor_gain_millidb)
+        * (if state.monitor_dimmed { db_to_linear(MONITOR_DIM_MILLIDB) } else { 1.0 })
+    let setup_monitor = MixerState.monitor_carries_solo(state)
+    if setup_monitor {
+        let k2: u64 = 0
+        while k2 < input_ids.len() {
+            let id = input_ids[k2]
+            match MixerState.strip_index(state, id) {
+                .None => {}
+                .Some(si) => {
+                    let strip = state.strips[si].clone()
+                    let selected = MixerState.strip_soloed(state, strip) || strip.monitor_solo
+                    if selected {
+                        let src_base = k2 * stereo
+                        let src = input_data[src_base..src_base + stereo]
+                        let (gl, gr) = MixerState.strip_channel_gains(state, strip)
+                        let (cl, cr) = match state.solo_mode {
+                            .Pfl => (monitor_gain, monitor_gain),
+                            .Afl => (gl * monitor_gain, gr * monitor_gain),
+                            .InPlace => (monitor_gain, monitor_gain),
+                        }
+                        mix_accumulate_stereo_at(src, cl, cr, mut monitor_output, 0)
+                    }
+                }
+            }
+            k2 += 1
+        }
+    } else {
+        for i in 0..stereo { monitor_output[i] = bus_outputs[i] * monitor_gain }
+    }
+
+    // Bus meters.
+    let b2: u64 = 0
+    while b2 < BUS_COUNT {
+        let base = b2 * stereo
+        let blk = bus_outputs[base..base + stereo]
+        let peak = peak_abs_simd(blk)
+        let sq = sum_squares_simd(blk)
+        let rms = std.f32.sqrt(sq / stereo.to_f32())
+        state.bus_meters[b2] = MeterState.observed(state.bus_meters[b2], peak, rms, decay, hold_blocks)
+        b2 += 1
+    }
+
+    let destinations_rendered = state.destinations.len()
+    let mix_minus_rendered: u64 = 0
+    for d in state.destinations {
+        match d.mix_minus {
+            .Some(x) => {
+                if MixerState.strip_index(state, x) is .Some(_) {
+                    let k3: u64 = 0
+                    while k3 < input_ids.len() {
+                        if input_ids[k3] == x {
+                            mix_minus_rendered += 1
+                            break
+                        }
+                        k3 += 1
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    state.blocks_processed += 1
+    let master_meter = state.bus_meters[0]
+    MixReport {
+        frames: frames,
+        strips_present: strips_present,
+        strips_audible: strips_audible,
+        any_solo: any_solo,
+        solo_listen: listen,
+        destinations_rendered: destinations_rendered,
+        mix_minus_rendered: mix_minus_rendered,
+        master_peak: master_meter.peak,
+        master_rms: master_meter.rms,
+    }
+}

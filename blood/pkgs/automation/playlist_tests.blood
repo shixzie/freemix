@@ -1,0 +1,207 @@
+namespace freemix.automation
+
+priv fn pl_input(v: u64) -> freemix.types.InputId {
+    freemix.types.InputId { value: v }
+}
+
+priv fn pl_entry(id: u64, input: u64, duration_ms: u64) -> CuePlaylistEntry {
+    CuePlaylistEntry.cut(id, pl_input(input), duration_ms)
+}
+
+priv fn pl_three() -> CuePlaylist {
+    let e1 = pl_entry(1, 1, 100)
+    let e2 = pl_entry(2, 2, 100)
+    let e3 = pl_entry(3, 3, 100)
+    e3.enabled = false
+    CuePlaylist.new("show", [e1, e2, e3])
+}
+
+test "cue playlist json codec roundtrips and validates" {
+    let p = pl_three()
+    p.start_from = .Some(PlaylistEntryId.new(1))
+    p.standby = .Some(PlaylistEntryId.new(2))
+    p.late_policy = .JoinInProgress
+    let e1 = p.entries[0].clone()
+    p.entries[0] = CuePlaylistEntry { transition: .Fade, transition_ms: 50, label: "one", ..e1 }
+    let json = encode_cue_playlist(p.clone())?
+    let decoded = decode_cue_playlist(json)?
+    assert decoded == p
+    // Version from a future schema is refused.
+    let future = pl_three()
+    future.schema_version = 2
+    let unsupported = try { let _ = encode_cue_playlist(future)?; false }
+        catch { PlaylistError.UnsupportedSchema { .. } => true, _ => false }
+    assert unsupported
+    // Duplicate ids.
+    let dup = CuePlaylist.new("dup", [pl_entry(1, 1, 100), pl_entry(1, 2, 100)])
+    let dup_err = try { encode_cue_playlist(dup)?; false }
+        catch { PlaylistError.DuplicateEntry { .. } => true, _ => false }
+    assert dup_err
+    // Empty playlist and zero duration.
+    let empty = CuePlaylist.new("empty", [])
+    let empty_err = try { encode_cue_playlist(empty)?; false }
+        catch { PlaylistError.EmptyPlaylist => true, _ => false }
+    assert empty_err
+    let zero = CuePlaylist.new("zero", [pl_entry(1, 1, 0)])
+    let zero_err = try { encode_cue_playlist(zero)?; false }
+        catch { PlaylistError.ZeroDuration { .. } => true, _ => false }
+    assert zero_err
+    // Transition checks.
+    let bad_cut = pl_three()
+    let cut_with_ms = bad_cut.entries[0].clone()
+    bad_cut.entries[0] = CuePlaylistEntry { transition_ms: 5, ..cut_with_ms }
+    let cut_err = try { encode_cue_playlist(bad_cut)?; false }
+        catch { PlaylistError.InvalidTransition { .. } => true, _ => false }
+    assert cut_err
+    let long_fade = pl_three()
+    let fade_entry = long_fade.entries[0].clone()
+    long_fade.entries[0] = CuePlaylistEntry { transition: .Fade, transition_ms: 200, ..fade_entry }
+    let fade_err = try { encode_cue_playlist(long_fade)?; false }
+        catch { PlaylistError.TransitionLongerThanEntry { .. } => true, _ => false }
+    assert fade_err
+    // Missing references in start_from and standby are rejected.
+    let missing_start = pl_three()
+    missing_start.start_from = .Some(PlaylistEntryId.new(99))
+    let start_err = try { encode_cue_playlist(missing_start)?; false }
+        catch { PlaylistError.MissingReference { .. } => true, _ => false }
+    assert start_err
+    let missing_standby = pl_three()
+    missing_standby.standby = .Some(PlaylistEntryId.new(99))
+    let standby_err = try { encode_cue_playlist(missing_standby)?; false }
+        catch { PlaylistError.MissingReference { .. } => true, _ => false }
+    assert standby_err
+    // Decode validates the same rules and rejects malformed JSON.
+    let decoded_bad = try { let _ = decode_cue_playlist(json.replace("\"schema_version\":1", "\"schema_version\":9"))?; false }
+        catch { PlaylistError.UnsupportedSchema { .. } => true, _ => false }
+    assert decoded_bad
+    let malformed = try { let _ = decode_cue_playlist("{not json")?; false }
+        catch { std.json.Bad { .. } => true, _ => false }
+    assert malformed
+}
+
+test "playlist runner advances durations disabled entries and finishes" {
+    let r = PlaylistRunner.new(pl_three())?
+    let started = r.start(1000, .None)?
+    assert started.len() == 1
+    assert started[0].at_ms == 1000
+    assert started[0].kind == PlaylistEventKind.EntryOn {
+        entry: PlaylistEntryId.new(1)
+        input: pl_input(1)
+        transition: .Cut
+        offset_ms: 0
+        cause: .Start
+    }
+    match r.state() {
+        .Playing { entry, started_at_ms } => assert entry == PlaylistEntryId.new(1) && started_at_ms == 1000
+        _ => assert false
+    }
+    assert r.poll(1099)?.len() == 0
+    let second = r.poll(1100)?
+    assert second.len() == 1
+    assert second[0].at_ms == 1100
+    assert second[0].kind == PlaylistEventKind.EntryOn {
+        entry: PlaylistEntryId.new(2)
+        input: pl_input(2)
+        transition: .Cut
+        offset_ms: 0
+        cause: .Duration
+    }
+    let done = r.poll(1200)?
+    assert done.len() == 1
+    assert done[0].at_ms == 1200
+    assert done[0].kind == PlaylistEventKind.Finished { last: .Some(PlaylistEntryId.new(2)) }
+    assert r.state() is .Finished { .. }
+    assert r.poll(1300)?.len() == 0
+    // Restart after finish.
+    assert r.start(1400, .None)?.len() == 1
+    // Starting with an explicit disabled cue is refused.
+    let disabled = try { let _ = r.start(1500, .Some(PlaylistEntryId.new(3)))?; false }
+        catch { PlaylistError.AlreadyActive => true, _ => false }
+    assert disabled
+    let stopped = r.stop(1500)?
+    assert stopped[0].kind == PlaylistEventKind.Stopped
+    r.set_enabled(PlaylistEntryId.new(3), true)?
+    let _ = r.start(1600, .Some(PlaylistEntryId.new(3)))?
+    assert r.stop(1700)?[0].kind == PlaylistEventKind.Stopped
+    r.set_enabled(PlaylistEntryId.new(3), false)?
+    let disabled2 = try { let _ = r.start(1800, .Some(PlaylistEntryId.new(3)))?; false }
+        catch { PlaylistError.EntryDisabled { .. } => true, _ => false }
+    assert disabled2
+    let unknown = try { let _ = r.start(1900, .Some(PlaylistEntryId.new(99)))?; false }
+        catch { PlaylistError.UnknownEntry { .. } => true, _ => false }
+    assert unknown
+    let regressed = try { let _ = r.poll(1699)?; false }
+        catch { PlaylistError.ClockRegressed { .. } => true, _ => false }
+    assert regressed
+}
+
+test "playlist runner loop all one next previous jump" {
+    let p = pl_three()
+    p.loop_mode = .All
+    let r = PlaylistRunner.new(p)?
+    let _ = r.start(0, .None)?
+    let at100 = r.poll(100)?
+    assert at100[0].kind is .EntryOn { .. }
+    assert r.poll(200)?.len() == 1
+    // Ran past disabled entry 3 and wrapped to entry 1.
+    match r.state() {
+        .Playing { entry, started_at_ms } => assert entry == PlaylistEntryId.new(1) && started_at_ms == 200
+        _ => assert false
+    }
+    let next_ev = r.next(250)?
+    assert next_ev[0].at_ms == 250
+    assert next_ev[0].kind is .EntryOn { .. }
+    match r.state() {
+        .Playing { entry, .. } => assert entry == PlaylistEntryId.new(2)
+        _ => assert false
+    }
+    let prev_ev = r.previous(300)?
+    assert prev_ev[0].kind is .EntryOn { .. }
+    match r.state() {
+        .Playing { entry, .. } => assert entry == PlaylistEntryId.new(1)
+        _ => assert false
+    }
+    let jumped = r.jump(350, PlaylistEntryId.new(2))?
+    assert jumped[0].at_ms == 350
+    match r.state() {
+        .Playing { entry, .. } => assert entry == PlaylistEntryId.new(2)
+        _ => assert false
+    }
+    let disabled_jump = try { let _ = r.jump(360, PlaylistEntryId.new(3))?; false }
+        catch { PlaylistError.EntryDisabled { .. } => true, _ => false }
+    assert disabled_jump
+    // LoopMode.One restarts the current entry until next/previous move.
+    let one = pl_three()
+    one.loop_mode = .One
+    let one_runner = PlaylistRunner.new(one)?
+    let _ = one_runner.start(0, .None)?
+    let repeat = one_runner.poll(100)?
+    assert repeat.len() == 1
+    match one_runner.state() {
+        .Playing { entry, started_at_ms } => assert entry == PlaylistEntryId.new(1) && started_at_ms == 100
+        _ => assert false
+    }
+    let moved = one_runner.next(150)?
+    assert moved[0].kind is .EntryOn { .. }
+    let backed = one_runner.previous(200)?
+    assert backed[0].kind is .EntryOn { .. }
+    match one_runner.state() {
+        .Playing { entry, .. } => assert entry == PlaylistEntryId.new(1)
+        _ => assert false
+    }
+    // Off mode has no next after the last enabled entry.
+    let off = PlaylistRunner.new(pl_three())?
+    let _ = off.start(0, .Some(PlaylistEntryId.new(2)))?
+    let no_next = try { let _ = off.next(10)?; false }
+        catch { PlaylistError.NoNextEntry => true, _ => false }
+    assert no_next
+    let _ = off.jump(12, PlaylistEntryId.new(1))?
+    let no_prev = try { let _ = off.previous(13)?; false }
+        catch { PlaylistError.NoPreviousEntry => true, _ => false }
+    assert no_prev
+    let stopped = off.stop(20)?
+    assert stopped[0].kind == PlaylistEventKind.Stopped
+    let not_on_air = try { let _ = off.next(30)?; false }
+        catch { PlaylistError.NotOnAir => true, _ => false }
+    assert not_on_air
+}

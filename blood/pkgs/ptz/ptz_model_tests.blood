@@ -1,0 +1,232 @@
+namespace freemix.ptz
+
+// Exhaustive model checking of the bounded VISCA command queue state machine:
+// one in-flight command at a time, sequence-matched replies, bounded attempts,
+// bounded sequence resets, and capacity never exceeded.
+
+@derive(Copy, Eq, Hash, Show)
+priv enum QueueModelAct {
+    Enqueue
+    Schedule
+    Timeout
+    Ack
+    Complete
+    WrongSequence
+    Malformed
+    SequenceError
+    MessageTypeError
+    DeviceError
+}
+
+@derive(Copy)
+priv struct QueueModel {
+    capacity: u64
+    max_attempts: u64
+    max_resets: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct QueueModelState {
+    pending: u64
+    in_flight: bool
+    attempts: u64
+    resets: u64
+    sequence: u64
+    next_sequence: u64
+    acked: bool
+    malformed: bool
+    wrong_sequence: bool
+}
+
+priv const QUEUE_MODEL_MODULUS: u64 = 4
+
+priv fn model_in_flight_count(state: QueueModelState) -> u64 {
+    if state.in_flight { 1 } else { 0 }
+}
+
+priv fn model_cleared(state: QueueModelState) -> QueueModelState {
+    QueueModelState {
+        pending: state.pending,
+        in_flight: false,
+        attempts: 0,
+        resets: 0,
+        sequence: 0,
+        next_sequence: state.next_sequence,
+        acked: false,
+        malformed: false,
+        wrong_sequence: false,
+    }
+}
+
+impl verify.Model<QueueModelState, QueueModelAct> for QueueModel {
+    fn init(m: Self, mut out: Vec<QueueModelState>) {
+        out.push(QueueModelState {
+            pending: 0,
+            in_flight: false,
+            attempts: 0,
+            resets: 0,
+            sequence: 0,
+            next_sequence: 0,
+            acked: false,
+            malformed: false,
+            wrong_sequence: false,
+        })
+    }
+
+    fn actions(m: Self, s: QueueModelState, mut out: Vec<QueueModelAct>) {
+        if s.pending + model_in_flight_count(s) < m.capacity {
+            out.push(QueueModelAct.Enqueue)
+        }
+        if !s.in_flight && s.pending > 0 {
+            out.push(QueueModelAct.Schedule)
+        }
+        if s.in_flight {
+            out.push(QueueModelAct.Timeout)
+            out.push(QueueModelAct.Complete)
+            out.push(QueueModelAct.SequenceError)
+            out.push(QueueModelAct.MessageTypeError)
+            out.push(QueueModelAct.DeviceError)
+            if !s.acked { out.push(QueueModelAct.Ack) }
+            if !s.malformed { out.push(QueueModelAct.Malformed) }
+            if !s.wrong_sequence { out.push(QueueModelAct.WrongSequence) }
+        }
+    }
+
+    fn step(m: Self, s: QueueModelState, a: QueueModelAct) -> Option<QueueModelState> {
+        match a {
+            .Enqueue => {
+                if s.pending + model_in_flight_count(s) < m.capacity {
+                    .Some(QueueModelState { pending: s.pending + 1, ..s })
+                } else {
+                    .None
+                }
+            }
+            .Schedule => {
+                if s.in_flight || s.pending == 0 {
+                    .None
+                } else {
+                    .Some(QueueModelState {
+                        pending: s.pending - 1,
+                        in_flight: true,
+                        attempts: 1,
+                        resets: 0,
+                        sequence: s.next_sequence,
+                        next_sequence: (s.next_sequence + 1) % QUEUE_MODEL_MODULUS,
+                        acked: false,
+                        malformed: false,
+                        wrong_sequence: false,
+                    })
+                }
+            }
+            .Timeout => {
+                if !s.in_flight {
+                    .None
+                } else if s.attempts < m.max_attempts {
+                    .Some(QueueModelState { attempts: s.attempts + 1, ..s })
+                } else {
+                    .Some(model_cleared(s))
+                }
+            }
+            .Ack => {
+                if !s.in_flight || s.acked {
+                    .None
+                } else {
+                    .Some(QueueModelState { acked: true, ..s })
+                }
+            }
+            .Complete => {
+                if !s.in_flight { .None } else { .Some(model_cleared(s)) }
+            }
+            .WrongSequence => {
+                if !s.in_flight || s.wrong_sequence {
+                    .None
+                } else {
+                    .Some(QueueModelState { wrong_sequence: true, ..s })
+                }
+            }
+            .Malformed => {
+                if !s.in_flight || s.malformed {
+                    .None
+                } else {
+                    .Some(QueueModelState { malformed: true, ..s })
+                }
+            }
+            .SequenceError => {
+                if !s.in_flight {
+                    .None
+                } else if s.resets < m.max_resets {
+                    .Some(QueueModelState {
+                        attempts: 1,
+                        resets: s.resets + 1,
+                        sequence: (s.sequence + 1) % QUEUE_MODEL_MODULUS,
+                        next_sequence: (s.next_sequence + 1) % QUEUE_MODEL_MODULUS,
+                        acked: false,
+                        malformed: false,
+                        wrong_sequence: false,
+                        ..s
+                    })
+                } else {
+                    .Some(model_cleared(s))
+                }
+            }
+            .MessageTypeError => {
+                if !s.in_flight { .None } else { .Some(model_cleared(s)) }
+            }
+            .DeviceError => {
+                if !s.in_flight { .None } else { .Some(model_cleared(s)) }
+            }
+        }
+    }
+
+    fn check(m: Self, s: QueueModelState, mut broken: Vec<verify.FailureId>) {
+        if s.pending > m.capacity {
+            broken.push(verify.FailureId.invariant("queue-capacity", verify.FailureKind.Custom("pending exceeds capacity")))
+        }
+        if s.pending + model_in_flight_count(s) > m.capacity {
+            broken.push(verify.FailureId.invariant("queue-capacity", verify.FailureKind.Custom("active exceeds capacity")))
+        }
+        if s.in_flight && (s.attempts < 1 || s.attempts > m.max_attempts) {
+            broken.push(verify.FailureId.invariant("queue-attempts", verify.FailureKind.Custom("attempts out of bounds")))
+        }
+        if s.in_flight && s.resets > m.max_resets {
+            broken.push(verify.FailureId.invariant("queue-resets", verify.FailureKind.Custom("resets out of bounds")))
+        }
+        if !s.in_flight && (s.attempts != 0 || s.resets != 0) {
+            broken.push(verify.FailureId.invariant("queue-idle", verify.FailureKind.Custom("idle state retains attempt state")))
+        }
+        if s.sequence >= QUEUE_MODEL_MODULUS || s.next_sequence >= QUEUE_MODEL_MODULUS {
+            broken.push(verify.FailureId.invariant("queue-sequence", verify.FailureKind.Custom("sequence unnormalized")))
+        }
+    }
+}
+
+impl verify.Named<QueueModelAct> for QueueModel {
+    fn action_name(m: Self, a: QueueModelAct) -> str {
+        match a {
+            .Enqueue => "enqueue"
+            .Schedule => "schedule"
+            .Timeout => "timeout"
+            .Ack => "ack"
+            .Complete => "complete"
+            .WrongSequence => "wrong-sequence"
+            .Malformed => "malformed"
+            .SequenceError => "sequence-error"
+            .MessageTypeError => "message-type-error"
+            .DeviceError => "device-error"
+        }
+    }
+}
+
+test "verify model proves visca queue capacity attempts resets and progress" {
+    let model = QueueModel { capacity: 3, max_attempts: 2, max_resets: 1 }
+    let spec = verify.spec<QueueModel, QueueModelState, QueueModelAct>(model)
+    let report = spec.try_explore(.{ name: "visca-command-queue" })
+    assert report.verdict is verify.Proof.Proved { .. }
+}
+
+test "verify model proves a single-slot queue with one attempt still terminates" {
+    let model = QueueModel { capacity: 1, max_attempts: 1, max_resets: 0 }
+    let spec = verify.spec<QueueModel, QueueModelState, QueueModelAct>(model)
+    let report = spec.try_explore(.{ name: "visca-command-queue-single" })
+    assert report.verdict is verify.Proof.Proved { .. }
+}

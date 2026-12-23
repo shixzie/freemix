@@ -1,0 +1,133 @@
+namespace freemix.capture_node
+
+// Shared pure helpers for the capture-node package: percent-encoded one-line
+// diagnostic fields, strict numeric parsing, permission labels and error text.
+
+pub fn cn_encode_report_field(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        let keep = (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 32u8
+            || b == 45u8
+            || b == 95u8
+            || b == 46u8
+        if keep {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(cn_hex_digit(b >> 4))
+            out.push_byte(cn_hex_digit(b & 15u8))
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn cn_hex_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 65u8 + (v - 10u8) }
+}
+
+pub fn cn_parse_u64(text: str) -> Option<u64> {
+    try {
+        Option.Some(std.num.parse_u64(text)?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+pub fn cn_parse_i64(text: str) -> Option<i64> {
+    try {
+        Option.Some(std.num.parse_i64(text)?)
+    } catch {
+        _ => Option.None,
+    }
+}
+
+pub fn cn_is_blank(text: str) -> bool {
+    text.trim().len() == 0
+}
+
+pub fn cn_permission_label(permission: freemix.io.IoPermissionState) -> str {
+    match permission {
+        .Granted => "granted",
+        .PromptRequired { .. } => "prompt-required",
+        .Denied { .. } => "denied",
+        .Restricted { .. } => "restricted",
+    }
+}
+
+pub fn cn_io_error_message(error: freemix.io.IoError) -> str {
+    std.text.show(error)
+}
+
+/// Formats a rounded six-decimal fixed-point value without relying on printf.
+pub fn cn_fixed6(value: f32) -> str {
+    let clamped = if value < 0.0f32 { 0.0f32 } else { value }
+    let scaled_f = clamped * 1_000_000.0f32 + 0.5f32
+    let scaled = scaled_f.to_u64()
+    let whole = scaled / 1_000_000u64
+    let frac = scaled % 1_000_000u64
+    let frac_text = if frac < 10 {
+        "00000${frac}"
+    } else if frac < 100 {
+        "0000${frac}"
+    } else if frac < 1_000 {
+        "000${frac}"
+    } else if frac < 10_000 {
+        "00${frac}"
+    } else if frac < 100_000 {
+        "0${frac}"
+    } else {
+        "${frac}"
+    }
+    "${whole}.${frac_text}"
+}
+
+/// Decodes a little-endian F32 sample from four bytes.
+pub fn cn_f32_from_le(bytes: [u8], at: u64) -> f32 {
+    if at + 4u64 > bytes.len() {
+        return 0.0f32
+    }
+    let b0 = bytes[at].to_u32()
+    let b1 = bytes[at + 1u64].to_u32() << 8u32
+    let b2 = bytes[at + 2u64].to_u32() << 16u32
+    let b3 = bytes[at + 3u64].to_u32() << 24u32
+    std.f32.from_bits(b0 | b1 | b2 | b3)
+}
+
+/// Peak absolute F32 sample across little-endian samples in one block.
+pub fn cn_peak_abs_le(bytes: [u8]) -> f32 {
+    let peak: f32 = 0.0f32
+    let at: u64 = 0
+    while at + 4u64 <= bytes.len() {
+        let sample = cn_f32_from_le(bytes, at)
+        let magnitude = if sample < 0.0f32 { -sample } else { sample }
+        if magnitude > peak {
+            peak = magnitude
+        }
+        at += 4u64
+    }
+    peak
+}
+
+/// Aggregate permission for a snapshot with per-source permission records:
+/// the first non-granted permission wins, otherwise granted.
+pub fn cn_snapshot_permission(snapshot: freemix.io.IoDiscoverySnapshot) -> freemix.io.IoPermissionState {
+    for source in snapshot.sources {
+        if !source.permission.is_granted() {
+            return source.permission.clone()
+        }
+    }
+    freemix.io.IoPermissionState.Granted
+}
+
+pub fn cn_error_with_cleanup(detail: str, cleanup: Option<str>) -> str {
+    match cleanup {
+        .Some(problem) => "${detail}; cleanup failed: ${problem}"
+        .None => detail.clone(),
+    }
+}

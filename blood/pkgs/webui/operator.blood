@@ -1,0 +1,446 @@
+namespace freemix.webui
+
+// Port of apps/freemix-web/src/operator.rs: role permission gating, disabled
+// reasons, toggle command derivation, shortcut gating, and the Fade-to-Black
+// phase badge.
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum CueActionKind {
+    Preview
+    TitleText
+    TitleNumber
+    TitleHidden
+    AudioGain
+    AudioMute
+    Wait
+    Delay
+    RunScript
+    Take
+    OverlayOn
+    OverlayOff
+    TitleOn
+    TitleOff
+    FadeToBlack
+    PlaylistStart
+    PlaylistStop
+    Record
+    Stream
+    Media
+    Page
+    Clock
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CueAction {
+    pub kind: CueActionKind
+    /// The action targets the input selected on the page (RC-004).
+    pub target_selected: bool
+    /// The AudioGain action takes its value from the firing control rather
+    /// than a button (RC-004 dynamic values).
+    pub gain_fired: bool
+}
+
+/// The permission the command equivalent to one cue action needs.
+pub fn CueAction.permission(action: CueAction) -> Option<str> {
+    match action.kind {
+        .Preview => .Some(OPERATOR_PREVIEW_PERMISSION)
+        .TitleText | .TitleNumber | .TitleHidden => .Some(OPERATOR_EDIT_PERMISSION)
+        .AudioGain | .AudioMute => .Some(OPERATOR_AUDIO_PERMISSION)
+        .Wait | .Delay | .RunScript => .None
+        .Take
+        | .OverlayOn
+        | .OverlayOff
+        | .TitleOn
+        | .TitleOff
+        | .FadeToBlack
+        | .PlaylistStart
+        | .PlaylistStop
+        | .Record
+        | .Stream
+        | .Media
+        | .Page
+        | .Clock => .Some(OPERATOR_TRANSITION_PERMISSION)
+    }
+}
+
+/// An automatic Preview-to-Program transition the operator page can take.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum OperatorTransition {
+    Fade
+    AlphaFade
+    Slide
+    Zoom
+    Wipe
+}
+
+pub fn operator_transitions() -> Vec<OperatorTransition> {
+    [.Fade, .AlphaFade, .Slide, .Zoom, .Wipe]
+}
+
+pub fn OperatorTransition.payload_token(transition: OperatorTransition) -> str {
+    match transition {
+        .Fade => "fade"
+        .AlphaFade => "alpha_fade"
+        .Slide => "slide"
+        .Zoom => "zoom"
+        .Wipe => "wipe"
+    }
+}
+
+pub fn OperatorTransition.from_token(token: str) -> Option<OperatorTransition> {
+    match token {
+        "fade" => .Some(.Fade)
+        "alpha_fade" => .Some(.AlphaFade)
+        "slide" => .Some(.Slide)
+        "zoom" => .Some(.Zoom)
+        "wipe" => .Some(.Wipe)
+        _ => .None
+    }
+}
+
+pub fn OperatorTransition.label(transition: OperatorTransition) -> str {
+    match transition {
+        .Fade => "Fade"
+        .AlphaFade => "Alpha fade"
+        .Slide => "Slide"
+        .Zoom => "Zoom"
+        .Wipe => "Wipe"
+    }
+}
+
+pub fn OperatorTransition.command(
+    transition: OperatorTransition,
+    duration_frames: u32,
+) -> DaemonCommand {
+    match transition {
+        .Fade => .Fade { duration_frames }
+        .AlphaFade => .AlphaFade { duration_frames }
+        .Slide => .Slide { duration_frames }
+        .Zoom => .Zoom { duration_frames }
+        .Wipe => .Wipe { duration_frames }
+    }
+}
+
+/// One operator control.
+@derive(Copy, Eq, Show, std.Json)
+pub enum OperatorControl {
+    Preview { input: freemix.types.InputId }
+    Cut
+    Auto { transition: OperatorTransition }
+    FadeToBlack
+    Stinger { slot: u8 }
+    Overlay { channel: u8 }
+    Recorder { recorder: u8 }
+    Stream { target: StreamTargetId }
+    Mute { input: freemix.types.InputId }
+}
+
+pub fn OperatorControl.required_permission(control: OperatorControl) -> str {
+    match control {
+        .Preview { .. } => OPERATOR_PREVIEW_PERMISSION
+        .Mute { .. } => OPERATOR_AUDIO_PERMISSION
+        .Cut
+        | .Auto { .. }
+        | .FadeToBlack
+        | .Stinger { .. }
+        | .Overlay { .. }
+        | .Recorder { .. }
+        | .Stream { .. } => OPERATOR_TRANSITION_PERMISSION
+    }
+}
+
+/// Why a control is disabled.
+@derive(Eq, Show, std.Json)
+pub enum OperatorBlock {
+    NotLive
+    MissingPermission { permission: str }
+    AlreadyOnPreview
+    NotInShow
+    NoAudioStrip
+    StingerNotReady
+    OverlayNoSource
+    ShortcutDisabled
+    NoSelection
+    NeedsValue
+}
+
+pub fn OperatorBlock.reason(block: OperatorBlock) -> str {
+    match block {
+        .NotLive => "Not connected to the show"
+        .MissingPermission { permission } => "This session lacks the ${permission} permission"
+        .AlreadyOnPreview => "Already on Preview"
+        .NotInShow => "No longer in the show"
+        .NoAudioStrip => "Waiting for this input's audio state"
+        .StingerNotReady => "This Stinger is not ready"
+        .OverlayNoSource => "This overlay has no source"
+        .ShortcutDisabled => "This shortcut is disabled"
+        .NoSelection => "This shortcut acts on the selected input: select an input first"
+        .NeedsValue => "This shortcut takes its gain from the control that fires it: fire it from OSC or a fader"
+    }
+}
+
+/// Status text of a stream destination's realized state.
+pub fn stream_state_label(state: StreamRealizedState) -> str {
+    match state {
+        .Stopped => "Stopped"
+        .Starting => "Starting"
+        .Live => "LIVE"
+        .WaitingToReconnect => "Reconnecting"
+        .Congested => "Congested"
+        .Failed => "Failed"
+        .Unavailable => "Unavailable"
+    }
+}
+
+/// Converts a transition duration in milliseconds to whole frames at
+/// `numerator/denominator` frames per second, at least one frame.
+pub fn duration_frames(milliseconds: u32, numerator: u32, denominator: u32) -> u32 {
+    let den = denominator
+    if den < 1 { den = 1 }
+    let denominator_scaled = den.to_u64() * 1_000
+    let frames = (milliseconds.to_u64() * numerator.to_u64() + denominator_scaled / 2)
+        / denominator_scaled
+    if frames > 4_294_967_295 { return 4_294_967_295 }
+    let out = frames.to_u32()
+    if out == 0 { 1 } else { out }
+}
+
+/// The page's selected input while it is still in the show.
+pub fn operator_selection(
+    live: bool,
+    view: ClientView,
+    selected: Option<freemix.types.InputId>,
+) -> Option<freemix.types.InputId> {
+    if !live { return .None }
+    match selected {
+        .Some(input) => if view.has_input(input) { .Some(input) } else { .None }
+        .None => .None
+    }
+}
+
+/// Whether the control is enabled, or why it is not: a lost session first,
+/// then the role's permission, then the replicated state.
+pub fn operator_gate(
+    live: bool,
+    view: ClientView,
+    session: Option<Session>,
+    selected: Option<freemix.types.InputId>,
+    control: OperatorControl,
+) -> Result<(), OperatorBlock> {
+    if !live { return .Err(.NotLive) }
+    let permission = control.required_permission()
+    if !session_grants(session, permission) {
+        return .Err(.MissingPermission { permission })
+    }
+    match control {
+        .Preview { input } => {
+            if !view.has_input(input) { return .Err(.NotInShow) }
+            if view.switcher.desired_preview == input { return .Err(.AlreadyOnPreview) }
+        }
+        .Recorder { recorder } => {
+            match view.recording(recorder) {
+                .None => return .Err(.NotInShow),
+                .Some(_) => {}
+            }
+        }
+        .Stream { target } => {
+            match view.stream(target) {
+                .None => return .Err(.NotInShow),
+                .Some(_) => {}
+            }
+        }
+        .Stinger { slot } => {
+            match view.stinger(slot) {
+                .None => return .Err(.NotInShow),
+                .Some(stinger) => {
+                    if stinger.readiness != .Ready { return .Err(.StingerNotReady) }
+                }
+            }
+        }
+        .Overlay { channel } => {
+            match view.overlay(channel) {
+                .None => return .Err(.NotInShow),
+                .Some(overlay) => {
+                    if overlay.source.is_none() { return .Err(.OverlayNoSource) }
+                }
+            }
+        }
+        .Mute { input } => {
+            if !view.has_input(input) { return .Err(.NotInShow) }
+            match view.audio_strip(input) {
+                .None => return .Err(.NoAudioStrip),
+                .Some(_) => {}
+            }
+        }
+        .Cut | .Auto { .. } | .FadeToBlack => {}
+    }
+    selected
+    return .Ok(())
+}
+
+/// The command an enabled control sends; toggles target the opposite of the
+/// replicated desired state.
+pub fn operator_command(
+    live: bool,
+    view: ClientView,
+    session: Option<Session>,
+    selected: Option<freemix.types.InputId>,
+    control: OperatorControl,
+    duration_frames_value: u32,
+) -> Option<DaemonCommand> {
+    if operator_gate(live, view, session, selected, control).is_err() {
+        return .None
+    }
+    match control {
+        .Preview { input } => .Some(.SelectPreview { input })
+        .Cut => .Some(.Cut)
+        .Auto { transition } => .Some(transition.command(duration_frames_value))
+        .FadeToBlack => .Some(.FadeToBlack {
+            active: !view.switcher.desired_fade_to_black.target_active,
+            duration_frames: duration_frames_value,
+        })
+        .Stinger { slot } => .Some(.Stinger { slot, duration_frames: duration_frames_value })
+        .Overlay { channel } => {
+            let overlay = match view.overlay(channel) {
+                .Some(overlay) => overlay,
+                .None => return .None,
+            }
+            if overlay.active {
+                .Some(.OverlayOff { channel })
+            } else {
+                match overlay.source {
+                    .Some(source) => .Some(.TakeOverlay { channel, source }),
+                    .None => .None,
+                }
+            }
+        }
+        .Recorder { recorder } => {
+            if recorder < 1 || recorder > 2 { return .None }
+            let status = match view.recording(recorder) {
+                .Some(status) => status,
+                .None => return .None,
+            }
+            if status.desired_active {
+                .Some(.RecordStop { recorder })
+            } else {
+                .Some(.RecordStart { recorder })
+            }
+        }
+        .Stream { target } => {
+            let status = match view.stream(target) {
+                .Some(status) => status,
+                .None => return .None,
+            }
+            if status.desired_running {
+                .Some(.StreamStop { target })
+            } else {
+                .Some(.StreamStart { target })
+            }
+        }
+        .Mute { input } => {
+            let strip = match view.audio_strip(input) {
+                .Some(strip) => strip,
+                .None => return .None,
+            }
+            return .Some(.SetInputAudioStrip {
+                input,
+                gain_millidb: strip.gain_millidb,
+                balance_basis_points: strip.balance_basis_points,
+                pan_basis_points: strip.pan_basis_points,
+                muted: !strip.muted,
+                soloed: strip.soloed,
+                follow_video: strip.follow_video,
+                delay_samples: strip.delay_samples,
+                sends: strip.sends,
+            })
+        }
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ShortcutAction {
+    Actions { actions: Vec<CueAction> }
+    Go
+    Script
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ShortcutSpec {
+    pub enabled: bool
+    pub action: ShortcutAction
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ShortcutStatus {
+    pub id: u64
+    pub spec: ShortcutSpec
+}
+
+/// Whether project shortcut `shortcut`'s button is enabled, or why it is not.
+pub fn shortcut_gate(
+    live: bool,
+    view: ClientView,
+    session: Option<Session>,
+    selected: Option<freemix.types.InputId>,
+    shortcut: ShortcutStatus,
+) -> Result<(), OperatorBlock> {
+    if !live { return .Err(.NotLive) }
+    if !session_grants(session, OPERATOR_TRANSITION_PERMISSION) {
+        return .Err(.MissingPermission { permission: OPERATOR_TRANSITION_PERMISSION })
+    }
+    if !shortcut.spec.enabled { return .Err(.ShortcutDisabled) }
+    match shortcut.spec.action {
+        .Actions { actions } => {
+            for action in actions {
+                match action.permission() {
+                    .Some(permission) => {
+                        if !session_grants(session, permission) {
+                            return .Err(.MissingPermission { permission })
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if operator_selection(live, view, selected).is_none() {
+                for action in actions {
+                    if action.target_selected { return .Err(.NoSelection) }
+                }
+            }
+            for action in actions {
+                if action.kind == .AudioGain && action.gain_fired {
+                    return .Err(.NeedsValue)
+                }
+            }
+        }
+        .Go | .Script => {}
+    }
+    .Ok(())
+}
+
+/// The `shortcut_fire` an enabled shortcut button sends, carrying the page's
+/// selected input when it has one.
+pub fn shortcut_command(
+    live: bool,
+    view: ClientView,
+    session: Option<Session>,
+    selected: Option<freemix.types.InputId>,
+    shortcut: ShortcutStatus,
+) -> Option<DaemonCommand> {
+    if shortcut_gate(live, view, session, selected, shortcut).is_err() {
+        return .None
+    }
+    return .Some(.FireShortcut {
+        shortcut: shortcut.id,
+        selected: operator_selection(live, view, selected),
+        value: .None,
+    })
+}
+
+/// The Fade-to-Black phase, `None` while not live.
+pub fn operator_fade_to_black_phase(live: bool, view: ClientView) -> Option<FadeToBlackPhase> {
+    if !live { return .None }
+    .Some(FadeToBlackPhase.from_state(
+        view.switcher.desired_fade_to_black.target_active,
+        view.switcher.realized_fade_to_black.position,
+    ))
+}

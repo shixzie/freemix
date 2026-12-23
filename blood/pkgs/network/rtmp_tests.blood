@@ -1,0 +1,154 @@
+namespace freemix.network
+
+test "rtmp stream keys validate and redact" {
+    let key = RtmpStreamKey.new("livekey123")?
+    assert key.len() == 10
+    assert key.expose() == "livekey123"
+    let shown = std.text.show(key)
+    assert shown == "RtmpStreamKey(****)"
+    assert !shown.contains("livekey123")
+    assert (try { let _ = RtmpStreamKey.new("abc")?; false } catch { _ => true })
+    assert (try { let _ = RtmpStreamKey.new("live/key")?; false } catch { _ => true })
+    assert (try { let _ = RtmpStreamKey.new("bad key")?; false } catch { _ => true })
+    let qkey = RtmpStreamKey.for_protocol(.Rtmp, "abcd?x=1")?
+    assert qkey.len() == 8
+    let srt_reject = try { let _ = RtmpStreamKey.for_protocol(.Srt, "abcd?x=1")?; false } catch { _ => true }
+    assert srt_reject
+}
+
+test "rtmp destination parsing redacts secrets" {
+    let d = RtmpDestination.parse("rtmp://ingest.example:1935/live/appkey123")?
+    assert d.kind() == .Rtmp
+    assert d.key() == "appkey123"
+    assert d.redacted() == "rtmp://ingest.example:1935/live/****"
+    assert std.text.show(d) == "rtmp://ingest.example:1935/live/****"
+    assert d.local_directory() is .None
+
+    let q = RtmpDestination.parse("rtmp://host/app/key123?token=ab/cd")?
+    assert q.key() == "key123?token=ab/cd"
+    assert q.redacted() == "rtmp://host/app/****"
+
+    let srt = RtmpDestination.parse("srt://host:9000?streamid=abcd1234")?
+    assert srt.kind() == .Srt
+    assert srt.redacted() == "srt://host:9000?streamid=****"
+    assert srt.key() == "abcd1234"
+
+    let bare = RtmpDestination.parse("srt://host:9000")?
+    assert bare.kind() == .Srt
+    assert bare.redacted() == "srt://host:9000"
+    assert bare.key() == ""
+
+    let hls = RtmpDestination.parse("hls:///var/freemix/out")?
+    assert hls.kind() == .Hls
+    assert hls.redacted() == "hls:///var/freemix/out"
+    assert hls.local_directory() is .Some("/var/freemix/out")
+
+    assert (try { let _ = RtmpDestination.parse("rtmp://host/app/abc")?; false } catch { _ => true })
+    assert (try { let _ = RtmpDestination.parse("rtmp://user:pw@host/app/key123")?; false } catch { _ => true })
+    assert (try { let _ = RtmpDestination.parse("srt://host:9000?streamid=abcd&latency=20")?; false } catch { _ => true })
+    assert (try { let _ = RtmpDestination.parse("srt://host:9000?other=abcd")?; false } catch { _ => true })
+    assert (try { let _ = RtmpDestination.parse("srt://host:9000/path?streamid=abcd")?; false } catch { _ => true })
+    assert (try { let _ = RtmpDestination.parse("hls://relative/dir")?; false } catch { _ => true })
+    assert (try { let _ = RtmpDestination.parse("http://host/app/key")?; false } catch { _ => true })
+    let empty = try { let _ = RtmpDestination.parse("")?; false } catch { _ => true }
+    assert empty
+}
+
+test "rtmp url parts and tc_url derivation" {
+    let u = RtmpUrlParts.parse("rtmp://ingest.example:1935/live/streamkey?token=1")?
+    assert u.scheme == "rtmp"
+    assert u.host == "ingest.example"
+    assert u.port is .Some(1935)
+    assert u.app == "live"
+    assert u.playpath == "streamkey?token=1"
+    assert u.tc_url == "rtmp://ingest.example:1935/live"
+
+    let u2 = RtmpUrlParts.parse("rtmps://cdn.example/app/sub/name.flv")?
+    assert u2.scheme == "rtmps"
+    assert u2.port is .None
+    assert u2.app == "app/sub"
+    assert u2.playpath == "name"
+    assert u2.tc_url == "rtmps://cdn.example/app/sub"
+
+    let (app, play) = rtmp_app_and_playpath("/ondemand/video.mp4")
+    assert app == "ondemand"
+    assert play == "mp4:video"
+    let (app2, play2) = rtmp_app_and_playpath("/live/name.f4v")
+    assert app2 == "live"
+    assert play2 == "mp4:name"
+    let (app3, play3) = rtmp_app_and_playpath("/live/name.flv")
+    assert app3 == "live"
+    assert play3 == "name"
+
+    assert (try { let _ = RtmpUrlParts.parse("http://h/a/b")?; false } catch { _ => true })
+    assert (try { let _ = RtmpUrlParts.parse("rtmp://h:0/a/b")?; false } catch { _ => true })
+}
+
+test "rtmp handshake validation" {
+    assert RtmpHandshake.client_c0() == 3
+    assert RtmpHandshake.validate_version(3)
+    assert !RtmpHandshake.validate_version(2)
+    let random: [u8; 1528] = [7u8; 1528]
+    let c1 = RtmpHandshake.client_c1(1234, random)?
+    assert c1.len() == 1536
+    let response = RtmpHandshake.server_response(c1)?
+    assert response.s0 == 3
+    assert response.s1.len() == 1536
+    assert response.s2 == c1
+    assert RtmpHandshake.validate_c2(c1, response.s2)
+    assert !RtmpHandshake.validate_c2(c1, response.s1)
+    assert (try { let _ = RtmpHandshake.server_response([0u8; 10])?; false } catch { _ => true })
+}
+
+test "rtmp chunk header codec roundtrips" {
+    let h = RtmpChunkHeader.encode(RtmpChunkHeader {
+        fmt: 0,
+        chunk_stream_id: 3,
+        timestamp_or_delta: 1000,
+        message_length: 123,
+        message_type_id: 20,
+        message_stream_id: 1,
+        extended_timestamp: false,
+        consumed: 0,
+    })?
+    assert h.len() == 12
+    let d = RtmpChunkHeader.decode(h)?
+    assert d.fmt == 0 && d.chunk_stream_id == 3
+    assert d.timestamp_or_delta == 1000
+    assert d.message_length == 123
+    assert d.message_type_id == 20
+    assert d.message_stream_id == 1
+    assert d.consumed == 12
+
+    let h1 = RtmpChunkHeader.encode(RtmpChunkHeader {
+        fmt: 1,
+        chunk_stream_id: 64,
+        timestamp_or_delta: 50,
+        message_length: 4096,
+        message_type_id: 9,
+        message_stream_id: 0,
+        extended_timestamp: false,
+        consumed: 0,
+    })?
+    assert h1.len() == 9
+    let d1 = RtmpChunkHeader.decode(h1)?
+    assert d1.chunk_stream_id == 64 && d1.message_length == 4096 && d1.consumed == 9
+
+    let h_ext = RtmpChunkHeader.encode(RtmpChunkHeader {
+        fmt: 0,
+        chunk_stream_id: 400,
+        timestamp_or_delta: 0x01020304,
+        message_length: 10,
+        message_type_id: 8,
+        message_stream_id: 2,
+        extended_timestamp: true,
+        consumed: 0,
+    })?
+    assert h_ext.len() == 18
+    let de = RtmpChunkHeader.decode(h_ext)?
+    assert de.timestamp_or_delta == 0x01020304
+    assert de.extended_timestamp
+    assert de.chunk_stream_id == 400
+    assert de.consumed == 18
+    assert (try { let _ = RtmpChunkHeader.decode([])?; false } catch { _ => true })
+}

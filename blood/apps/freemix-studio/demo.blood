@@ -1,0 +1,350 @@
+namespace freemix_studio_main
+
+priv fn studio_demo_input_status(value: u64, name: str, category: str, color_label: str) -> freemix.protocol.InputStatus {
+    freemix.protocol.InputStatus {
+        input: freemix.protocol.WireInputId { value },
+        name: name.clone(),
+        lifecycle: freemix.protocol.InputLifecycleStatus {
+            category: category.clone(),
+            color_label: color_label.clone(),
+            paused: false,
+            closed: false,
+            offline: Option.None,
+        },
+    }
+}
+
+pub fn studio_demo_snapshot(
+    revision: u64,
+    program: u64,
+    preview: u64,
+    ftb: bool,
+) -> freemix.protocol.SnapshotMessage {
+    let numerator: u16 = if ftb { 65_535u16 } else { 0u16 }
+    let ftb_state = freemix.protocol.FadeToBlackState {
+        target_active: ftb,
+        position: freemix.protocol.FadeToBlackPosition { numerator },
+    }
+    freemix.protocol.SnapshotMessage {
+        engine: freemix.protocol.EngineIdentity {
+            engine_id: "eng-demo".clone(),
+            state_epoch: 1u64,
+            log_id: "log-demo".clone(),
+        },
+        revision,
+        show_name: "Morning Show".clone(),
+        inputs: [
+            studio_demo_input_status(1u64, "Cam 1".clone(), "Camera".clone(), "red".clone()),
+            studio_demo_input_status(2u64, "Cam 2".clone(), "Camera".clone(), "blue".clone()),
+            studio_demo_input_status(3u64, "Slides".clone(), "Image".clone(), "green".clone()),
+            studio_demo_input_status(4u64, "Lower Third".clone(), "Title".clone(), "purple".clone()),
+        ],
+        outputs: [
+            freemix.protocol.OutputStatus {
+                output: freemix.protocol.WireOutputId { value: 10u64 },
+                name: "Program Out".clone(),
+                aux_bus: Option.None,
+                mix_minus: Option.None,
+            },
+        ],
+        desired_program: freemix.protocol.WireInputId { value: program },
+        desired_preview: freemix.protocol.WireInputId { value: preview },
+        realized_program: freemix.protocol.WireInputId { value: program },
+        realized_preview: freemix.protocol.WireInputId { value: preview },
+        desired_manual_transition: freemix.protocol.ManualTransitionStatus.Inactive,
+        realized_manual_transition: freemix.protocol.ManualTransitionStatus.Inactive,
+        desired_fade_to_black: ftb_state,
+        realized_fade_to_black: ftb_state,
+        streams: [],
+        recordings: [],
+        edit_locks: freemix.protocol.EditLockStatus { project: false, inputs: [] },
+        edit_history: freemix.protocol.EditHistoryStatus {
+            undo_depth: 0u16,
+            next_undo: Option.None,
+            redo_depth: 0u16,
+            next_redo: Option.None,
+        },
+        input_video_delays: [],
+        frame_rate: freemix.types.FPS_25,
+        playlist_follows: false,
+        media_states: 0u16,
+        paged_states: 0u16,
+        frozen_inputs: [],
+    }
+}
+
+/// `/api/status` JSON fixture mirroring `freemix.api.ApiStatusView`.
+pub fn studio_demo_status_json(
+    revision: u64,
+    program: u64,
+    preview: u64,
+    ftb: bool,
+    overlay2_source: Option<u64>,
+) -> str {
+    let view = freemix.api.api_status_view(studio_demo_snapshot(revision, program, preview, ftb))
+    let overlays: Vec<freemix.api.ApiOverlayView> = Vec.with_capacity(8u64)
+    let channel: u8 = 1u8
+    while channel <= 8u8 {
+        let is_target: bool = channel == 2u8
+        let active: bool = is_target && match overlay2_source {
+            .Some(_) => true,
+            .None => false,
+        }
+        let source: Option<u64> = if is_target { overlay2_source } else { Option.None }
+        overlays.push(freemix.api.ApiOverlayView {
+            channel,
+            source,
+            active,
+            opacity: if active { 255u8 } else { 0u8 },
+            transition: "cut".clone(),
+            duration_frames: 1u32,
+            queued_sources: [],
+        })
+        channel += 1u8
+    }
+    view.overlays = overlays
+    std.json.encode(view)
+}
+
+pub fn studio_ack_json(accepted: bool, revision: u64) -> str {
+    std.json.encode(freemix.api.ApiCommandAck {
+        accepted,
+        id: "api-demo".clone(),
+        revision,
+        scheduled_frame: Option.None,
+    })
+}
+
+pub fn studio_problem_json(status: u16, title: str, detail: str) -> str {
+    std.json.encode(http.ProblemDetails {
+        kind: "about:blank".clone(),
+        title: title.clone(),
+        status: Option.Some(status),
+        detail: detail.clone(),
+        instance: "".clone(),
+    })
+}
+
+/// Scripts every daemon reply for the deterministic `--demo` operator session.
+pub fn studio_script_demo_routes() needs { StudioHttpMemoryCtrl } {
+    // Status responses: connect (rev 3), explicit status (rev 3), then the
+    // post-command authoritative snapshots after preview/cut/fade/overlay,
+    // with a persistent rev 7 route for the final status refresh.
+    StudioHttpMemoryCtrl.route_once("GET", "/api/status", 200u16, studio_demo_status_json(3u64, 1u64, 2u64, false, Option.None))
+    StudioHttpMemoryCtrl.route_once("GET", "/api/status", 200u16, studio_demo_status_json(3u64, 1u64, 2u64, false, Option.None))
+    StudioHttpMemoryCtrl.route_once("GET", "/api/status", 200u16, studio_demo_status_json(4u64, 1u64, 3u64, false, Option.None))
+    StudioHttpMemoryCtrl.route_once("GET", "/api/status", 200u16, studio_demo_status_json(5u64, 3u64, 1u64, false, Option.None))
+    StudioHttpMemoryCtrl.route_once("GET", "/api/status", 200u16, studio_demo_status_json(6u64, 1u64, 3u64, false, Option.None))
+    StudioHttpMemoryCtrl.route_once("GET", "/api/status", 200u16, studio_demo_status_json(7u64, 1u64, 3u64, false, Option.Some(4u64)))
+    StudioHttpMemoryCtrl.route("GET", "/api/status", 200u16, studio_demo_status_json(7u64, 1u64, 3u64, false, Option.Some(4u64)))
+
+    StudioHttpMemoryCtrl.route_once("POST", "/api/switch/preview", 200u16, studio_ack_json(true, 4u64))
+    StudioHttpMemoryCtrl.route("POST", "/api/switch/preview", 409u16, studio_problem_json(409u16, "Conflict".clone(), "revision conflict".clone()))
+    StudioHttpMemoryCtrl.route("POST", "/api/switch/cut", 200u16, studio_ack_json(true, 5u64))
+    StudioHttpMemoryCtrl.route("POST", "/api/switch/transition", 200u16, studio_ack_json(true, 6u64))
+    StudioHttpMemoryCtrl.route("POST", "/api/overlays", 200u16, studio_ack_json(true, 7u64))
+}
+
+priv fn studio_demo_call_index(calls: Vec<StudioHttpCall>, index: u64, method: str, path: str) -> bool {
+    if index >= calls.len() {
+        return false
+    }
+    calls[index].method == method && calls[index].path == path
+}
+
+/// Runs the scripted 10-line operator demo and verifies the HTTP call sequence,
+/// UI-model state, gate refusal, and rejection reconciliation.
+pub fn run_demo_session(token: str) -> StudioRunResult needs { StudioHttp, StudioHttpMemoryCtrl } {
+    studio_script_demo_routes()
+    let state = StudioConsoleState.new(Option.Some(token.clone()), freemix.protocol.Role.Operator)
+    let out: str = ""
+    let connected = studio_connect(state)
+    out.push(connected.output.clone())
+    let current = connected.state.clone()
+    let failures: Vec<str> = []
+    let lines: Vec<str> = [
+        "status".clone(),
+        "preview 3".clone(),
+        "cut".clone(),
+        "fade 1000".clone(),
+        "overlay 2 4".clone(),
+        "preview 4".clone(),
+        "role viewer".clone(),
+        "preview 2".clone(),
+        "role operator".clone(),
+        "status".clone(),
+        "quit".clone(),
+    ]
+    for line in lines.clone() {
+        if current.done {
+            break
+        }
+        let calls_before: u64 = StudioHttpMemoryCtrl.calls().len()
+        let result = handle_operator_line(current.clone(), line.clone())
+        out.push(result.output.clone())
+        if line == "preview 2" {
+            let calls_after: u64 = StudioHttpMemoryCtrl.calls().len()
+            if calls_after != calls_before {
+                failures.push("viewer-gated preview must not issue an HTTP request".clone())
+            }
+        }
+        let next_state: StudioConsoleState = result.state.clone()
+        if result.kind is .Error || result.kind is .Rejected {
+            if line != "preview 4" {
+                failures.push("unexpected ${line} outcome ${std.text.show(result.kind)}".clone())
+            }
+        }
+        current = next_state
+    }
+    // HTTP call sequence
+    let calls: Vec<StudioHttpCall> = StudioHttpMemoryCtrl.calls()
+    if calls.len() != 12u64 {
+        failures.push("expected 12 HTTP calls, got ${calls.len()}".clone())
+    }
+    let expected: Vec<(str, str)> = [
+        ("GET", "/api/status"),
+        ("GET", "/api/status"),
+        ("POST", "/api/switch/preview"),
+        ("GET", "/api/status"),
+        ("POST", "/api/switch/cut"),
+        ("GET", "/api/status"),
+        ("POST", "/api/switch/transition"),
+        ("GET", "/api/status"),
+        ("POST", "/api/overlays"),
+        ("GET", "/api/status"),
+        ("POST", "/api/switch/preview"),
+        ("GET", "/api/status"),
+    ]
+    let check_i: u64 = 0u64
+    while check_i < expected.len() {
+        let method: str = expected[check_i].0.clone()
+        let path: str = expected[check_i].1.clone()
+        if !studio_demo_call_index(calls.clone(), check_i, method.clone(), path.clone()) {
+            failures.push("call ${check_i}: expected ${method} ${path}".clone())
+        }
+        check_i += 1u64
+    }
+    for call in calls.clone() {
+        let token_ok: bool = match call.token {
+            .Some(value) => value == token,
+            .None => false,
+        }
+        if !token_ok {
+            failures.push("missing bearer token on ${call.method} ${call.path}".clone())
+        }
+    }
+    if calls.len() >= 3u64 {
+        let preview3 = try std.json.decode<freemix.api.ApiPreviewRequest>(calls[2].body.clone())
+        match preview3 {
+            .Ok(request) => if request.input != 3u64 {
+                failures.push("preview POST body input must be 3".clone())
+            },
+            .Err(_) => failures.push("preview POST body is not ApiPreviewRequest JSON".clone()),
+        }
+    }
+    if calls.len() >= 7u64 {
+        let transition = try std.json.decode<freemix.api.ApiTransitionRequest>(calls[6].body.clone())
+        match transition {
+            .Ok(body) => {
+                if body.kind != "fade" {
+                    failures.push("transition body kind must be fade".clone())
+                }
+                let duration_ok: bool = match body.duration_ms {
+                    .Some(ms) => ms == 1000u32,
+                    .None => false,
+                }
+                if !duration_ok {
+                    failures.push("transition body duration_ms must be 1000".clone())
+                }
+            },
+            .Err(_) => failures.push("transition POST body is not ApiTransitionRequest JSON".clone()),
+        }
+    }
+    if calls.len() >= 9u64 {
+        let overlay = try std.json.decode<freemix.api.ApiOverlaySetRequest>(calls[8].body.clone())
+        match overlay {
+            .Ok(body) => {
+                if body.channel != 2u8 || body.active == false {
+                    failures.push("overlay body must take active channel 2".clone())
+                }
+                match body.source {
+                    .Some(source) => if source != 4u64 {
+                        failures.push("overlay body source must be 4".clone())
+                    },
+                    .None => failures.push("overlay body source must be 4".clone()),
+                }
+            },
+            .Err(_) => failures.push("overlay POST body is not ApiOverlaySetRequest JSON".clone()),
+        }
+    }
+    // UI model state after the authoritative snapshots
+    let model: freemix.ui.StudioModel = current.model.clone()
+    if !model.has_view {
+        failures.push("model has no synchronized view".clone())
+    }
+    if model.revision != 7u64 {
+        failures.push("expected final revision 7, got ${model.revision}".clone())
+    }
+    if model.show_name != "Morning Show" {
+        failures.push("expected show name Morning Show".clone())
+    }
+    let effective_program = freemix.ui.studio_effective_program(model.clone())
+    let effective_preview = freemix.ui.studio_effective_preview(model.clone())
+    if effective_program.value != 1u64 {
+        failures.push("expected effective Program input 1, got ${effective_program.value}".clone())
+    }
+    if effective_preview.value != 3u64 {
+        failures.push("expected effective Preview input 3, got ${effective_preview.value}".clone())
+    }
+    let pending_count: u64 = freemix.ui.CommandTracker.active_ids(model.clone().tracker).len()
+    if pending_count != 0u64 {
+        failures.push("expected no pending commands, got ${pending_count}".clone())
+    }
+    match model.tracker.last_rejection.clone() {
+        .Some(record) => if record.code != "revision_conflict" {
+            failures.push("expected last rejection code revision_conflict, got ${record.code}".clone())
+        },
+        .None => failures.push("expected a recorded command rejection".clone()),
+    }
+    let gate = freemix.ui.studio_gate(model.clone())
+    match model.overlay_panel.channel_view(freemix.ui.OverlayGate.from_control(gate), 2u8) {
+        .Some(view) => {
+            if !view.desired_active {
+                failures.push("expected overlay channel 2 active".clone())
+            }
+            match view.desired_source {
+                .Some(source) => if source.value != 4u64 {
+                    failures.push("expected overlay channel 2 source 4".clone())
+                },
+                .None => failures.push("expected overlay channel 2 source 4".clone()),
+            }
+        },
+        .None => failures.push("missing overlay channel 2 view".clone()),
+    }
+    // Transcript assertions
+    let expected_texts: Vec<str> = [
+        "connected: freemixd status rev 3".clone(),
+        "accepted preview_select id=cmd-1".clone(),
+        "accepted cut id=cmd-2".clone(),
+        "accepted fade id=cmd-3".clone(),
+        "accepted overlay_set id=cmd-4".clone(),
+        "rejected preview_select revision_conflict: revision conflict".clone(),
+        "refused: this session lacks the select_preview permission".clone(),
+        "show=\"Morning Show\" rev=7".clone(),
+        "OVERLAYS ch2=on:Lower Third".clone(),
+    ]
+    for text in expected_texts {
+        if !out.contains(text.clone()) {
+            failures.push("transcript is missing `${text}`".clone())
+        }
+    }
+    if failures.len() > 0u64 {
+        let message: str = "demo verification failed:\n"
+        for failure in failures {
+            message.push("  - ${failure}\n")
+        }
+        return StudioRunResult { exit_code: 1u8, stdout: out, stderr: message }
+    }
+    out.push("demo verified: 12 HTTP calls, 4 accepted commands, 1 rejected command, 1 gate refusal, final rev 7\n")
+    StudioRunResult { exit_code: 0u8, stdout: out, stderr: "".clone() }
+}
